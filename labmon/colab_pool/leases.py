@@ -29,7 +29,7 @@ from .billing import (
     record_compute_end, _effective_job_limits, _pool_defaults_in_conn, _reserve_cu_check_in_conn, _resolve_effective_cu_rate,
 )
 from .model import (
-    effective_idle_release_s,
+    stop_kind, effective_idle_release_s,
     _pool_effective_targets, _session_matches_targets, job_targets, queued_targets, _grab_already_delivered, _is_cpu_only_hints, INFLIGHT_GRAB_STATES,
     slot_resources, card_slots, slot_items, remove_cleaned_slot, _card_submitter, ColabPoolError, GRAB_LAUNCH_GRACE_S, _ACCEL_CANON, _json_dumps, _json_loads_dict, _mapping_or_empty,
     _new_host_id_for_session, _norm_colab_grab, _provider_row,
@@ -37,7 +37,7 @@ from .model import (
     colab_pool_owner, is_colab_pool_id, lease_work_dir, is_pool_owned_session,
 )
 from .pools import _POOL_SELECT, _is_member_in_conn, _pool_grab, _require_member_in_tx, ensure_migrated
-from .guard import _vm_stopping, hold_expired_result, reconcile_guard_report_in_tx, rescue_notice, result_release_decision, supply_blocked
+from .guard import release_permit, reset_requests_release, freeze_card, _vm_stopping, hold_expired_result, reconcile_guard_report_in_tx, rescue_notice, result_release_decision, supply_blocked
 from .model import _notify_colab_grab
 from .provider import _ensure_lease_owner_checked_in_tx, flush_pool_side_effects, is_pool_dispatch_frozen
 
@@ -599,6 +599,8 @@ def _commit_launching_card_running_in_tx(
     lid = _bind_launched_attempt_in_tx(conn, attempt, card, now, sname, op_id, dict(pj, hints=j_hints), eff_tm, max_cu_v, reuse_lid)
 
     card["state"] = "busy"
+    card.pop("hold_from", None)
+    card.pop("reconcile_reason", None)
     if card.get("sync_mode") == "auto":
         card["drive_stage"] = "running"
     card["submitted_by"] = sub
@@ -880,22 +882,14 @@ def _reconcile_ephemeral_terminal_jobs(
                     and (not iid or not c.get("instance_id") or str(c["instance_id"]) == iid)
                     and str(c.get("reset_attempt_id") or "") in matched_done_aids
                 ):
-                    ep_h = _online_pool_agent_host(hid, iid, t=now)
-                    if ep_h is not None:
-                        try:
-                            from .. import link as LK
-                            LK.link_for(ep_h).op("pool_lease_reset", {
-                                "pool_id": pid,
-                                "instance_id": iid,
-                                "lease_id": str(c.get("reset_lease_id") or f"lease-{c.get('reset_attempt_id')}"),
-                                "attempt_id": str(c.get("reset_attempt_id") or ""),
-                                "gen": int(c.get("reset_gen") or c.get("lease_gen") or 1),
-                                "release": bool(c.get("reset_release")),
-                                "reason": "任务结束，重置热卡准备复用",
-                                "who": "scheduler",
-                            }, timeout=15.0)
-                        except Exception:  # noqa: BLE001 — 派发失败留由后续 colab_grab_tick 巡检重试
-                            pass
+                    try:
+                        dispatch_pool_lease_reset(
+                            pid, hid, t=now, instance_id=iid, lease_id=c.get("reset_lease_id", ""),
+                            attempt_id=c["reset_attempt_id"], gen=c.get("reset_gen") or c.get("lease_gen"),
+                            release=reset_requests_release(c),
+                            reason="任务结束，重置热卡准备复用", who="scheduler")
+                    except Exception:  # noqa: BLE001 — 由巡检按当前代次重派
+                        pass
     return finished_aids
 
 
@@ -941,7 +935,7 @@ def on_ephemeral_agent_synced(rec: Mapping[str, Any], *, t: float | None = None)
                         (
                             (sn, c) for sn, c in (grab.get("warm_cards") or {}).items()
                             if isinstance(c, dict)
-                            and c.get("state") == "launching"
+                            and DB.launch_reserved(c)
                             and str(c.get("host_id") or "") == hid
                             and _ephemeral_matches_launch_card(rec, c)
                         ),
@@ -1016,9 +1010,8 @@ def _card_matches_pool_lease_identity(
         return False
     st = str(card.get("state") or "")
     active_st = st in ("start_pending", "busy", "resetting", "draining_release", "reconcile_hold")
-    held_reset = st == "reconcile_hold" and card.get("hold_from") == "result_unconfirmed" and card.get("reset_gen")
-    use_reset_gen = (st in ("resetting", "draining_release") or (st == "releasing" and bool(card.get("reset_gen")))
-                     or (st == "reconcile_hold" and card.get("hold_from") == "reset_timeout") or held_reset)
+    use_reset_gen = (st in ("resetting", "draining_release")
+                     or (st in ("releasing", "reconcile_hold") and bool(card.get("reset_gen"))))
     c_gen_raw = card.get("reset_gen") if use_reset_gen else card.get("lease_gen")
     c_gen = int(c_gen_raw) if isinstance(c_gen_raw, int) and not isinstance(c_gen_raw, bool) else 0
     if active_st or c_gen > 0:
@@ -1053,6 +1046,26 @@ def _running_lease_matches(rec: object, card: Mapping[str, Any], hid: str, iid: 
                    card, hid=hid, iid=iid, pl_aid=item.get("attempt_id"), pl_lid=item.get("lease_id"),
                    pl_gen=item.get("lease_gen"))
                for item in reports)
+
+
+def current_idle_policy(pid, hid=None, iid=None, now=None):
+    """同步响应携带看板确认的空闲时长，派单和重置只刷新池配置。"""
+    with DB.colab_read_conn() as conn:
+        if not conn:
+            return {}
+        if not hid:
+            return dict(idle_release_s=_pool_defaults_in_conn(conn, pid)[2])
+        row = conn.execute(f"{_POOL_SELECT} WHERE pool_id=?", (pid,)).fetchone()
+    if not row:
+        return {}
+    _, grab = _pool_grab(row)
+    for vm in grab["warm_cards"].values():
+        if vm.get("host_id") == hid and vm.get("instance_id") == iid:
+            out = dict(idle_release_s=effective_idle_release_s(vm, row[8]))
+            if vm.get("state") == "warm_idle" and isinstance(vm.get("idle_since"), (float, int)):
+                out["idle_elapsed_s"] = max(0, now - vm["idle_since"])
+            return out
+    return dict(idle_release_s=row[8])
 
 
 def _bound_vm_slots(pid, hid, iid):
@@ -1225,7 +1238,7 @@ def settle_start_stop(conn, pid, grab, name, slot, now, events, *, release=False
     """先保留停机意图，再消费原派发身份。准备未撤销时仍须等待实例确认。"""
     vm = grab["warm_cards"][name]
     first = slot is vm and not _append_reservation(slot)
-    release = release or slot.get("reset_release") or vm.get("state") in ("releasing", "draining_release")
+    release = stop_kind(vm) == "manual" and (release or slot.get("reset_release") or vm.get("release_after_cancel"))
     if not settle_unstarted(conn, vm, slot, now, safe_failure=safe_failure):
         return False
     # 结转成功才消费一次尝试。撤销准备的确认只兑现释卡意图，不再计数。
@@ -1233,8 +1246,10 @@ def settle_start_stop(conn, pid, grab, name, slot, now, events, *, release=False
     if first and failure is not None:
         count = vm["start_fail_count"] = int(vm.get("start_fail_count") or 0) + 1
         if count >= 3 and not release:
-            release = True
-            reason = f"热卡连续 {count} 次启动租约失败（{failure or 'worker 启动异常'}），自动转入两阶段释放"
+            if vm.get("cancel_prepare") or vm.get("append_cancel"):
+                vm["hold_after_cancel"] = True
+            else:
+                freeze_card(vm, "start_failed", f"热卡连续 {count} 次启动租约失败，待核对环境")
     if release:
         if vm.get("cancel_prepare") or vm.get("append_cancel"):
             vm.update(state="reconcile_hold", hold_from="cancel_prepare", release_after_cancel=True, release_reason=reason)
@@ -1284,18 +1299,8 @@ def _reconcile_blocked_reset(report: _LeaseReport, stage: str, reset_err: str, d
             changed = True
         report.out["sync_failed_held"] = True
     elif report.card.get("state") != "releasing":
-        report.card["agent_drained"] = bool(drained)
-        report.card["abnormal_release"] = not bool(drained)
-        report.card.pop("hold_from", None)
-        report.card.pop("reconcile_reason", None)
-        _enter_releasing_in_tx(
-            report.pid, report.owner, report.sname, report.card, report.grab, report.now,
-            reason=f"热卡重置阻断复用（{reset_err or '显存或进程退出未收敛'}），自动转入两阶段释放",
-            events=report.events,
-        )
-        changed = True
-        need_flush = True
-        report.out["blocked_releasing"] = True
+        changed = freeze_card(report.card, "reset_blocked", f"清理未通过，待核对（{reset_err or '显存或进程未收敛'}）")
+        report.out["blocked_held"] = True
     return changed, need_flush, notify_msg
 
 
@@ -1375,7 +1380,7 @@ def _direct_stop_matches(conn, grab, pid, hid, iid, aid, lid, gen):
 
 def _accept_stop_receipt(conn, report, aid, release):
     card = report.card
-    if card and (card.get("reset_attempt_id") != aid or bool(card.get("reset_release")) != release
+    if card and (card.get("reset_attempt_id") != aid or reset_requests_release(card) != release
                  or card.get("state") not in ("resetting", "draining_release", "reconcile_hold", "releasing")):
         return False
     row = conn.execute("SELECT meta_json FROM colab_attempts WHERE attempt_id=? AND status='stopping'", (aid,)).fetchone()
@@ -1404,6 +1409,8 @@ def _record_exit(conn, aid, stage, now):
 def _clean_vm_slot(conn, report, vm, aid, releasing):
     """按各槽回执撤权，单独保留真正使整机空闲的槽，允许末槽先于邻槽送达。"""
     slot = report.card
+    # 共享卡的首槽可能已变化。只有原有明确手动申请能跨清理回执延续。
+    releasing = releasing and stop_kind(vm) == "manual"
     was_first = vm.get("attempt_id") == aid
     last = report.out["warm_state"] == "warm_idle"
     if last:
@@ -1413,10 +1420,10 @@ def _clean_vm_slot(conn, report, vm, aid, releasing):
         remove_cleaned_slot(vm, slot)
     _finish_cleaned_lease_in_tx(conn, report, aid)
     if releasing:
-        vm["state"] = "releasing"
+        vm.update(state="releasing", release_kind="manual")
         if slot is not vm and (last or (was_first and not vm.get("last_cleanup"))):
             _enter_releasing_in_tx(report.pid, report.owner, report.sname, vm, report.grab, report.now,
-                                   reason=vm["release_reason"], events=report.events)
+                                   reason=vm.get("release_reason", "已申请整机释卡"), events=report.events)
             return True, None
     elif was_first and slot is not vm:
         return False, _binding_args(vm)
@@ -1434,6 +1441,27 @@ def _cleanup_flags(
                     and (ws == "warm_idle" or (shared_cleanup and ws == "busy")
                          or (not shared_cleanup and drained and ws in ("releasing", "reset_blocked"))))
     return shared_cleanup, result_held, can_clean, late_cleanup
+
+
+def _reconcile_drained(conn, report, aid, stage, idle_s):
+    """排空只确认执行阶段，自然空闲仍由巡检核对是否有兼容任务。"""
+    card = report.card
+    permit = release_permit(card, report.grab, report.now, idle_s=idle_s)
+    if permit not in ("manual", "lifetime"):
+        return False
+    op = _enter_releasing_in_tx(report.pid, report.owner, report.sname, card, report.grab, report.now,
+                                reason=card.get("release_reason") or "排空完成", events=report.events)
+    if not op:
+        return False
+    if aid and permit == "manual":
+        fin = _record_attempt_finish_in_tx(conn, aid, status="killed", rc=143, now=report.now, inferred="drained")
+        report.out["job_status"] = fin.get("job_status") or fin["status"]
+        _set_attempt_kill_stage_in_tx(conn, aid, "released" if stage == "released" else "cleaned", release=True, now=report.now)
+    card.update(agent_drained=True, abnormal_release=False)
+    card.pop("hold_from", None)
+    card.pop("reconcile_reason", None)
+    report.out["drained_releasing"] = True
+    return True
 
 
 def _reconcile_pool_lease_sync(
@@ -1491,6 +1519,8 @@ def _reconcile_pool_lease_sync(
         vm = grab["warm_cards"][sname]
         report = _LeaseReport(pid, owner, sname, card, grab, now, out, events)
         releasing = vm.get("state") == "releasing"
+        if releasing and stop_kind(vm) != "manual":
+            return out
         if releasing and not start_safe and (stage != "cleaned" or not pl_gen or card.get("reset_gen") != pl_gen):
             return out
         if reset_release is not None and not _accept_stop_receipt(conn, report, pl_aid, reset_release):
@@ -1517,7 +1547,8 @@ def _reconcile_pool_lease_sync(
         if start_safe or (ws in ("start_failed", "start_uncertain") and may_have_started(card)):
             need_flush, notify_msg = _reconcile_start_failure_in_tx(conn, report, start_safe, pl_aid, reset_err)
             changed |= bool(notify_msg or out.get("start_failed_reconciled"))
-        elif releasing or (stage == "cleaned" and shared_cleanup and (card.get("state") == "resetting" or late_cleanup)):
+        elif releasing or (stage == "cleaned" and shared_cleanup and (
+                card.get("state") == "resetting" or late_cleanup or card.get("hold_from") in ("reset_timeout", "reset_blocked"))):
             if can_clean:
                 need_flush, sync_bind_args = _clean_vm_slot(conn, report, vm, pl_aid, releasing)
                 changed = True
@@ -1531,39 +1562,19 @@ def _reconcile_pool_lease_sync(
         elif card.get("sync_failed") or (result_held and not late_cleanup):
             blocked, need_flush, notify_msg = _reconcile_blocked_reset(report, "sync_failed", reset_err, drained)
             changed |= blocked
-        elif card is not vm or (ws == "reset_blocked" and stage == "reset_blocked" and pl.get("active_slots")):
-            # 邻槽刚退出时，仍由 Agent 持有的阻塞槽也要原代次重派。
-            out["slot_held"] = True
         elif ws == "reset_blocked":
             blocked, need_flush, notify_msg = _reconcile_blocked_reset(report, stage, reset_err, drained)
-            changed = changed or blocked
-        elif ws == "releasing":
-            # 显式释卡或空机超时须等匹配当前租约四元组的 Agent 上报 drained=True 后才允许 Provider 物化/执行 colab stop
-            if drained and card.get("state") != "releasing" and not (
-                card.get("sync_mode") == "auto" and result_release_decision(card, now=now) == "hold"
-            ):
-                if pl_aid:
-                    fin = _record_attempt_finish_in_tx(conn, pl_aid, status="killed", rc=143, now=now, inferred="drained")
-                    out["job_status"] = fin.get("job_status") or fin["status"]
-                    # 仅当该 attempt 带真实停止意图时推进 cleaned，自然结束后的空闲释卡绝不误写 kill_stage
-                    _set_attempt_kill_stage_in_tx(conn, pl_aid, "released" if stage == "released" else "cleaned", release=True, now=now)
-                card["agent_drained"] = True
-                card["abnormal_release"] = False
-                card.pop("hold_from", None)
-                card.pop("reconcile_reason", None)
-                _enter_releasing_in_tx(
-                    pid, owner, sname, card, grab, now,
-                    reason=str(card.get("release_reason") or "任务完成，正在停止"),
-                    events=events,
-                )
-                changed = True
-                need_flush = True
-                out["drained_releasing"] = True
+            changed |= blocked
+        elif card is not vm:
+            out["slot_held"] = True
+        elif ws == "releasing" and drained:
+            need_flush = _reconcile_drained(conn, report, pl_aid, stage, row[8])
+            changed |= need_flush
         elif ws == "warm_idle" and can_clean and (
             late_cleanup or card.get("state") in ("busy", "resetting", "draining_release")
-            or (card.get("state") == "reconcile_hold" and card.get("hold_from") == "reset_timeout")
+            or (card.get("state") == "reconcile_hold" and card.get("hold_from") in ("reset_timeout", "reset_blocked"))
         ):
-            if card.get("reset_release") or card.get("release_reason"):
+            if reset_requests_release(card):
                 _enter_releasing_in_tx(pid, owner, sname, card, grab, now, reason="收尾完成，执行已申请的释放", events=events)
                 need_flush = True
             else:
@@ -2170,6 +2181,7 @@ def _dispatch_reserved_pool_lease_start(
             return {"ok": False, "deferred_frozen": True, "reason": pre_why, "attempt_id": aid}
         return {"ok": False, "aborted": True, "reason": pre_why, "attempt_id": aid}
 
+    payload.update(current_idle_policy(pid))
     try:
         if dispatch_fn is not None:
             ack = dispatch_fn(hid, "pool_lease_start", payload)
@@ -2283,11 +2295,12 @@ def dispatch_pool_lease_reset(
     card = next((c for name, c in slot_items(grab) if c.get("attempt_id") == attempt_id
                  and c.get("host_id") == hid and is_pool_owned_session(name, grab, pool_id=pid)), None)
     if (not card or card.get("state") not in ("resetting", "draining_release") or card.get("sync_failed")
-            or bool(card.get("reset_release")) != release
+            or reset_requests_release(card) != release
             or not _card_matches_pool_lease_identity(card, hid=hid, iid=instance_id or card.get("instance_id"),
                                                      pl_aid=attempt_id, pl_lid=lease_id, pl_gen=eff_gen)):
         raise ColabPoolError(409, "本代租约已变化或正在抢救，取消重派重置")
     payload = {
+        **current_idle_policy(pid),
         "pool_id": pid,
         "instance_id": card["instance_id"],
         "lease_id": str(lease_id or ""),

@@ -974,7 +974,7 @@ class ColabHostDaemon:
         usage_sync_s: float = DEFAULT_USAGE_SYNC_S,
         keepalive_s: float = DEFAULT_KEEPALIVE_S,
         cli_version_check_s: float = DEFAULT_CLI_VERSION_CHECK_S,
-        offline_stop_s: float = 1500,
+        offline_stop_s: float = HG.OFFLINE_STOP_S,
         runner: CR.Runner | None = None,
         requester: HttpRequester | None = None,
         drive_auth: CD.DriveAuthProvider | None = None,
@@ -997,6 +997,7 @@ class ColabHostDaemon:
         self.recovery = HG.RecoveryMonitor(self.transport.cancel_poll)
         self.inhibitor = HG.SleepInhibitor()
         self.watchdog = HG.ProviderWatchdog(offline_stop_s)
+        self.idle_release_s = None
         self.transport.on_result = self._observe_board
         self.drive_auth = drive_auth
         self.sharing = DriveSetup(self.pool_id, root=pool_root, provider=drive_auth, previous=self.state.drive_probe())
@@ -1092,6 +1093,8 @@ class ColabHostDaemon:
         """后台心跳也跟踪恢复，只有主循环能发起安装和切换。"""
         escape = not (self.reconciled and complete)
         reachable = code == 200 and response.get("ok") is True
+        if reachable and not response.get("stale_sample") and type(response.get("idle_release_s")) is int:
+            self.idle_release_s = response["idle_release_s"]
         if escape:
             if self._unreconciled_since is None:
                 self._unreconciled_since = util.monotonic()
@@ -2143,6 +2146,8 @@ class ColabHostDaemon:
                 argv_remote.append("--require-drive-sync")
         if payload.get("high_mem"):
             argv_remote.append("--high-mem")
+        if self.idle_release_s is not None and payload.get("idle_release_s") is None:
+            payload = dict(payload, idle_release_s=self.idle_release_s)
         if payload.get("idle_release_s") is not None:
             argv_remote.extend(["--idle-release-s", str(payload["idle_release_s"])])
         if payload.get("lease_id"):
@@ -2353,6 +2358,13 @@ class ColabHostDaemon:
         return dict(local, launch_op_id=op, instance_id=iid, endpoint=endpoint,
                     adopted=_has_adoption(local, payload), attach_by=local.get("attach_by") or payload.get("attach_by"))
 
+    def _stop_needs_review(self, payload):
+        kind = stop_kind(payload)
+        if kind == "idle":
+            seconds = payload.get("idle_release_s")
+            return seconds is None or (self.idle_release_s is not None and seconds < self.idle_release_s)
+        return kind in ("automatic", "delivery_expired")
+
     def _verified_stop(self, sname, payload, *, generation=None):
         def failed(kind, *, retry=False, detail=""):
             error = CC.failure_summary(detail, kind)
@@ -2395,6 +2407,10 @@ class ColabHostDaemon:
 
             if result := check_session():
                 return result
+            if generation is None and self._stop_needs_review(payload):
+                return failed("stop_revalidate")
+            if generation is not None and (not local.get("guard_version") or self.auto_sync.blocks_delivery_check(sname)):
+                return failed("stop_pending")
             if payload.get("orphan") and (
                 (local.get("launch_op_id") and not local.get("guard_version")) or self.state.pending_ack_items()
                 or len(self.state.inflight_items()) > 1
@@ -2426,7 +2442,14 @@ class ColabHostDaemon:
                         self.state.restore_guard(sname, local, binding, self.clock())
                     if generation is not None and not self._still_offline(generation):
                         return failed("stop_recovered")
-                    state = self._vm_status(sname, {**current, **status}, claim=True)
+                    options = {}
+                    if generation is None and self._stop_needs_review(payload):
+                        return failed("stop_revalidate")
+                    if generation is not None:
+                        if any(action != "stop" for _, action in self._offline_actions(status, time.monotonic())):
+                            return failed("stop_recovered")
+                        options["offline_s"] = self.watchdog.threshold
+                    state = self._vm_status(sname, {**current, **status}, claim=True, **options)
                     if any(state.get(k) != status.get(k) for k in keys):
                         return failed("stop_changed")
                     if not state.get("release_claimed"):
@@ -2496,16 +2519,20 @@ class ColabHostDaemon:
             except (OSError, CR.ProbeError):
                 self.watchdog.observe_google(ok=False, mono=time.monotonic())
 
+    def _offline_actions(self, status, now):
+        controls = {k: status.get(k) for k in ("control_age_s", "local_busy", "control_active")}
+        return [(slot, self.watchdog.decide(dict(slot, **controls), now=now)) for slot in status.get("slots") or [status]]
+
     def _offline_session(self, name, local, generation):
+        if local.get("local_busy") or local.get("control_active") or self.auto_sync.blocks_delivery_check(name):
+            return
         with CC.session_guard(self.colab_config, name, deadline=time.monotonic() + 10):
             status = self._vm_status(name, local)
             now = time.monotonic()
             self.watchdog.observe_google(ok=True, mono=now)
-            actions = [(slot, self.watchdog.decide(slot, now=now)) for slot in status.get("slots") or [status]]
+            actions = self._offline_actions(status, now)
             if not self._still_offline(generation):
                 return
-            if any(a == "finish_then_stop" for _, a in actions) and not local.get("finish_then_stop"):
-                self.state.note_managed_session(name, {"finish_then_stop": True})
             for slot, action in actions:
                 if action != "limit":
                     continue
@@ -2521,7 +2548,7 @@ class ColabHostDaemon:
             confirmed = bool(res.get("confirmed"))
             self.state.guard_events(add={
                 "event_id": f"guard-{status['instance_id']}-{status['lease_gen']}-{int(confirmed)}", "kind": "autonomous_stop",
-                "reason": "board_unreachable_idle", "confirmed": confirmed,
+                "reason": "all_controls_offline", "confirmed": confirmed,
                 **{k: status[k] for k in ("instance_id", "attempt_id", "lease_gen")},
             })
             if confirmed:
@@ -2577,7 +2604,7 @@ class ColabHostDaemon:
                 "error_kind": "forbidden", "error": f"拒绝停止外部未纳管个人手工会话 {sname!r}",
             }
         kind = stop_kind(payload)
-        if kind == "delivery_expired":
+        if self._stop_needs_review(payload):
             return dict(op_id=op_id, op="stop", ok=False, confirmed=False, session_name=sname, error_kind="stop_revalidate")
         self.state.mark_inflight(op_id, {
             "release_kind": kind,
@@ -3195,17 +3222,9 @@ def host_service_paths(pool_id: str, *, manager: str | None = None) -> dict[str,
 
 
 def build_host_run_args(
-    *,
-    pool_id: str,
-    urls: Sequence[str],
-    token_file: Path,
-    colab_bin: str | None = None,
-    colab_config: str | None = None,
-    colab_auth: str | None = None,
-    pool_root: str | None = None,
-    ca: str | None = None,
-    python_exe: str | None = None,
-    offline_stop_s: int = 1500,
+    *, pool_id: str, urls: Sequence[str], token_file: Path,
+    colab_bin: str | None = None, colab_config: str | None = None, colab_auth: str | None = None,
+    pool_root: str | None = None, ca: str | None = None, python_exe: str | None = None, offline_stop_s: int = HG.OFFLINE_STOP_S,
 ) -> list[str]:
     """构造常驻启动参数（明文令牌绝不进命令行，仅传当前用户可读的 --token-file）。"""
     entry = [str(dist.fixed_entry())] if not python_exe and dist.installed() else [python_exe or sys.executable, "-u", "-m", "labmon"]
@@ -3222,7 +3241,7 @@ def build_host_run_args(
     auth = CR.normalize_colab_auth(colab_auth)
     if auth:
         args.extend(["--colab-auth", auth])
-    if offline_stop_s != 1500:
+    if offline_stop_s != HG.OFFLINE_STOP_S:
         args.extend(["--offline-stop-s", str(offline_stop_s)])
     if pool_root:
         args.extend(["--pool-root", str(pool_root)])
@@ -3289,17 +3308,9 @@ def _read_provider_token(token_arg: str | None, token_file: Path | None) -> str:
 
 
 def install_service(
-    *,
-    pool_id: str,
-    urls: Sequence[str],
-    token: str,
-    ca: str | None = None,
-    colab_bin: str | None = None,
-    colab_config: str | None = None,
-    colab_auth: str | None = None,
-    pool_root: str | None = None,
-    offline_stop_s: int = 1500,
-    manager: str | None = None,
+    *, pool_id: str, urls: Sequence[str], token: str, ca: str | None = None,
+    colab_bin: str | None = None, colab_config: str | None = None, colab_auth: str | None = None,
+    pool_root: str | None = None, offline_stop_s: int = HG.OFFLINE_STOP_S, manager: str | None = None,
     run_cmd: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, Any]:
     """将 `labmon colab host` 安装为 macOS launchd、Windows 计划任务或 Linux systemd --user 常驻服务。"""
@@ -3513,7 +3524,7 @@ def host_cli(argv: list[str]) -> int:
                        help="指定 google-colab-cli 认证方式（oauth2 或 adc，透传给 `colab --auth <MODE>`）")
         p.add_argument("--pool-root", default=None, help="共享池 Drive 根目录（如 labmon_pool）")
 
-        p.add_argument("--offline-stop-s", type=int, default=1500, help="看板失联多久后开始空闲止损（秒）")
+        p.add_argument("--offline-stop-s", type=int, default=HG.OFFLINE_STOP_S, help="全部控制链路失联后的止损等待秒数（最短 3600）")
 
     p_run = sub.add_parser("run", help="前台运行供给侧守护（先只读对账再接新单）")
     _add_common(p_run)

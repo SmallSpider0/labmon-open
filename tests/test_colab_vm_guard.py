@@ -25,7 +25,7 @@ class ReleaseTest(SmallTest):
             for t in (0, 2000):
                 self.assertFalse(guard.decide_release(state, ("unknown", "unknown"), now_mono=t))
             for t in (0, 119 + idle, 120 + idle):
-                self.assertEqual(guard.decide_release(state, ("ended", "confirmed"), now_mono=2001 + t), t == 120 + idle)
+                self.assertFalse(guard.decide_release(state, ("ended", "confirmed"), now_mono=2001 + t))
 
     def test_rescue_deadline(self):
         state = {}
@@ -103,6 +103,14 @@ class VmTest(MediumTest):
                        dict(final_gen="g0"), dict(ckpt_err_kind="io"), {}):
             (self.root / ".sync_state.json").write_text(json.dumps(dict(good, **change)))
             self.assertEqual(guard.delivery(self.state, obj) == "confirmed", not change)
+
+    def test_offline_claim_rechecks_control_under_lock(self):
+        state = dict(self.state, board_seen=0, control_seen=30)
+        guard.publish_guard_state(self.root, state)
+        args = dict(inspect=lambda _: ("ended", "confirmed"), immediate=True, offline_s=3600)
+        identity = guard.identity(state)
+        self.assertFalse(guard.claim_release(self.root, identity, now_mono=3629, **args))
+        self.assertTrue(guard.claim_release(self.root, identity, now_mono=3630, **args))
 
     def test_release_and_start_are_mutually_exclusive(self):
         state = self.state
@@ -412,7 +420,8 @@ class VmTest(MediumTest):
             guard._check_runtime_limit(self.root, 3620)
             self.assertFalse(reg.exists())
             self.assertFalse(guard.claim_release(self.root, guard.identity(vm), now_mono=3620))
-            self.assertTrue(guard.claim_release(self.root, guard.identity(vm), now_mono=3740))
+            self.assertFalse(guard.claim_release(self.root, guard.identity(vm), now_mono=3740))
+            self.assertTrue(guard.claim_release(self.root, guard.identity(vm), now_mono=3740, immediate=True))
 
     def test_forced_slot_stale_worker_and_restart_keep_process_evidence(self):
         folder = self.root / "hosts/demo"

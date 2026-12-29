@@ -10,6 +10,14 @@ from tests.test_colab_host import T0, _seed_pool_env, _seed_created_card, _sampl
 
 
 class HealthTest(SmallTest):
+    def test_switch_checks_reserved_launch_on_card_and_slot(self):
+        held = dict(state="reconcile_hold", hold_from="launch_failed", pending_job={"job_id": 1})
+        busy = dict(state="busy")
+        for card in (dict(held, slot_states=[busy]), dict(busy, slot_states=[held])):
+            self.assertTrue(provider._has_active_lease_switch_work(dict(warm_cards={"vm": card})))
+        held.pop("pending_job")
+        self.assertFalse(provider._has_active_lease_switch_work(dict(warm_cards={"vm": dict(busy, slot_states=[held])})))
+
     def test_boundaries_and_view(self):
         status = {"last_valid_heartbeat_at": T0, "reconciled": True}
         for age in (119, 120, 121, 179, 180, 181):
@@ -21,6 +29,16 @@ class HealthTest(SmallTest):
                 view = guard.guard_view("colab:alice", {}, health, now=T0 + age, is_owner=owner)
                 self.assertEqual("supply_alert" in view, owner)
                 self.assertEqual(view["provider_online"], age <= 120)
+
+    def test_cleanup_budget_starts_after_delivery_confirmation(self):
+        from labmon.colab_pool import sessions
+        card = dict(state="resetting", reset_since=T0, result_state="pending", sync_mode="auto", drive_verified="已核验")
+        self.assertFalse(sessions._reset_timed_out(card, T0+500))
+        report = dict(result_state="confirmed", stage="exited", guard_version=1)
+        for dt in (500, 550):
+            guard.reconcile_guard_report_in_tx(card, report, now=T0+dt)
+        self.assertFalse(sessions._reset_timed_out(card, T0+589))
+        self.assertTrue(sessions._reset_timed_out(card, T0+590))
 
     def test_result_protection_survives_repeated_reports(self):
         card = {"require_drive_sync": True}
@@ -137,13 +155,44 @@ class SupplyTest(MediumTest):
             ps["grab"]["warm_cards"][self.name].update(fields)
             conn.execute("UPDATE colab_pools SET provider_state=? WHERE pool_id=?", (json.dumps(ps), self.pid))
 
+    def test_only_known_physical_end_overrides_idle(self):
+        card = dict(state="warm_idle", born_at=T0, idle_since=T0+22*3600)
+        for age in (22, 23.5):
+            self.assertIsNone(guard.release_permit(card, {}, T0+age*3600, idle_s=86400))
+        self.assertEqual(guard.release_permit(card, {}, T0+24*3600, idle_s=86400), "lifetime")
+        card.update(adopted=True, born_at=None, created_at=T0)
+        self.assertIsNone(guard.release_permit(card, {}, T0+24*3600, idle_s=86400))
+        self.assertIsNone(guard.release_permit(card, {}, card["idle_since"]+899, idle_s=0))
+        self.assertEqual(guard.release_permit(card, {}, card["idle_since"]+900, idle_s=0), "idle")
+
+    def test_heartbeat_reloads_idle_policy(self):
+        from labmon.colab_pool import grab, pools
+        for dt, seconds in enumerate((600, 86400), 1):
+            now = T0+dt
+            pools.update_pool_config(self.pid, {"idle_release_s": seconds}, who=None, t=now)
+            body = dict(_sample(now), sessions=[], sessions_ok=True, reconciled=True)
+            for _ in range(2):
+                reply = grab.handle_provider_heartbeat(self.pid, body, provider_id="p1", t=now)
+                self.assertEqual(reply["idle_release_s"], seconds)
+
+    def test_idle_stop_rechecks_latest_pool_policy(self):
+        from labmon.colab_pool.pools import update_pool_config
+        self._prepare_card(state="releasing", stop_op_id="stop", release_kind="idle", idle_since=T0-600)
+        cmd = dict(op="stop", op_id="stop", payload=dict(session_name=self.name))
+        update_pool_config(self.pid, {"idle_release_s": 600}, who=None, t=T0)
+        self.assertIsNotNone(provider.materialize_provider_command(self.pid, cmd, t=T0))
+        with patch.object(provider, "is_pool_dispatch_frozen", return_value=True):
+            self.assertIsNone(provider.materialize_provider_command(self.pid, cmd, t=T0))
+        update_pool_config(self.pid, {"idle_release_s": 86400}, who=None, t=T0+1)
+        self.assertIsNone(provider.materialize_provider_command(self.pid, cmd, t=T0+2))
+
     def test_stop_materializes_physical_identity(self):
         self._prepare_card(state="releasing", stop_op_id="stop", vm_launch_op_id="physical", instance_id="vm",
-                           guard_version=1, endpoint="managed")
+                           guard_version=1, endpoint="managed", release_kind="idle", idle_since=T0-3600)
         cmd = dict(op="stop", op_id="stop", payload=dict(session_name=self.name))
         delivered = provider.materialize_provider_command(self.pid, cmd, t=T0)
         self.assertEqual(delivered["payload"]["vm_launch_op_id"], "physical")
-        self.assertEqual(delivered["payload"]["release_kind"], "automatic")
+        self.assertEqual(delivered["payload"]["release_kind"], "idle")
         for reason in (dict(release_kind="delivery_expired"), dict(reason="结果抢救期满")):
             old = dict(cmd, payload=dict(cmd["payload"], **reason))
             self.assertIsNone(provider.materialize_provider_command(self.pid, old, t=T0))

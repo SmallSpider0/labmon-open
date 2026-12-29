@@ -34,7 +34,7 @@
   "unknown": "unknown error",
   "stop": "Colab could not confirm shutdown after {count} attempts. Check managed sessions to avoid further CU charges.",
   "start": "Colab pool {pool}: start status unknown for warm session {session} ({reason}). Session isolated to prevent duplicate runs.",
-  "register": "Colab pool {pool}: stopped warm session {session} after {count} failed agent registrations. Reason: {reason}",
+  "register": "Colab pool {pool}: held warm session {session} for review after {count} failed agent registrations. Reason: {reason}",
   "offline": "Colab provider offline. Managed GPUs still at risk of charges: {count}. Dispatch paused. Reconnect and check jobs and results.",
   "rescue_auto": "Colab has not confirmed artifacts and full logs. Reuse paused. The provider will retry. Check connectivity, permissions and your folder mapping.",
   "rescue_missing": "Colab results have no registered destination. Run push-out with the original attempt ID.",

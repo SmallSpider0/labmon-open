@@ -11,7 +11,7 @@ from .. import util
 from ..records import log_events
 
 from .attempts import save_before_stop, _mark_card_resetting_in_tx, stopping_lease, _online_pool_agent_host
-from .leases import reconcile_reset_ack, settle_unstarted
+from .leases import current_idle_policy, reconcile_reset_ack, settle_unstarted
 from .billing import (
     _shared_seconds,
     _eval_running_cu_budget, _live_budget_rates, _pool_defaults_in_conn, _pool_observed_cu_rates_in_conn,
@@ -239,6 +239,7 @@ def _dispatch_budget_stop(
     pid, aid = cand["pool_id"], cand["attempt_id"]
     hid, iid = cand["host_id"], cand["instance_id"]
     reset_payload = {
+        **current_idle_policy(pid),
         "pool_id": pid, "instance_id": iid, "lease_id": lid, "attempt_id": aid, "gen": reset_gen,
         "release": False, "reason": f"max_cu 单任务止损（{cand['est_cu']:.2f}/{cand['max_cu']:.2f} CU）", "who": "budget_watchdog",
     }

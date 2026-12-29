@@ -454,8 +454,8 @@ class PoolFlow(MediumTest):
         self.assertIsNone(CLP.materialize_provider_command(self.pid, cmd, t=self.now+1, delivery={}))
 
         def check(conn, grab, card):
-            self.assertEqual(card["state"], "releasing")
-            self.assertTrue(card["stop_op_id"])
+            self.assertEqual((card["state"], card["hold_from"]), ("reconcile_hold", "target_revoked"))
+            self.assertNotIn("stop_op_id", card)
             self.assertEqual(conn.execute("SELECT status FROM colab_jobs WHERE job_id=?",
                                           (self.ids["train"],)).fetchone()[0], "queued")
         self.transaction(check)
@@ -646,7 +646,7 @@ class PoolFlow(MediumTest):
         res, job = self.prepared()
 
         def reject(*args, **kw):
-            CLP.queue_kill(self.member, self.proj, self.pid, "train", release=True, t=self.now+1,
+            CLP.queue_kill(self.owner, self.proj, self.pid, "train", release=True, t=self.now+1,
                            dispatch_fn=lambda *_: dict(ok=True, data=dict(stage="accepted")))
             self.assertEqual(self.saved_card()["state"], "draining_release")
             return dict(ok=False, rc=2, data=dict(unexecuted=True))
@@ -671,7 +671,7 @@ class PoolFlow(MediumTest):
         self.reserve("clone")
         self.assertEqual(self.exchange()[0]["previous_gen"], job["previous_gen"])
 
-    def test_three_prepared_refusals_release_only_after_cancel(self):
+    def test_three_prepared_refusals_hold_after_cancel(self):
         calls = []
 
         def refuse(host, op, payload):
@@ -691,15 +691,15 @@ class PoolFlow(MediumTest):
             self.assertEqual(card["state"], "reconcile_hold")
             self.assertEqual(card.get("start_fail_count"), count)
             self.assertNotIn("stop_op_id", card)
-            self.assertEqual(bool(card.get("release_after_cancel")), count == 3)
+            self.assertFalse(card.get("release_after_cancel"))
             ack = dict(cancel, state="prepare_cancelled")
             self.assertEqual(self.exchange(dict(ack, attempt_id="old")), [cancel])
             self.assertFalse(self.exchange(ack))
             self.assertFalse(self.exchange(ack))
-            self.assertEqual(self.saved_card()["state"], "warm_idle" if count < 3 else "releasing")
+            self.assertEqual(self.saved_card()["state"], "warm_idle" if count < 3 else "reconcile_hold")
             self.now += 1
-        self.assertIn("连续 3 次", self.saved_card()["release_reason"])
-        self.assertTrue(self.saved_card()["stop_op_id"])
+        self.assertEqual(self.saved_card()["hold_from"], "start_failed")
+        self.assertNotIn("stop_op_id", self.saved_card())
         with self.assertRaises(CLP.ColabPoolError):
             CLP.dispatch_pool_lease_start(self.pid, self.name, self.ids["train"], t=self.now, dispatch_fn=refuse)
         self.assertEqual(len(calls), 3)
@@ -1140,7 +1140,7 @@ class PoolFlow(MediumTest):
         self.reserve()
         job, = self.exchange()
         reservation = self.reserve_on_vm(job)
-        CLP.queue_kill(self.member, self.proj, self.pid, "train", release=True, t=self.now,
+        CLP.queue_kill(self.owner, self.proj, self.pid, "train", release=True, t=self.now,
                        dispatch_fn=lambda *a: self.fail("未启动不能重置"))
         card = self.saved_card()
         self.assertEqual(card["state"], "reconcile_hold")
@@ -1298,8 +1298,9 @@ class PoolFlow(MediumTest):
                 with patch.object(sessions, "load_json", return_value=rec), patch.object(
                         AG, "token_info", return_value=None if reason == "401" else {}):
                     self.assertTrue(self.inspect_cards(self.now))
-                    self.assertEqual(self.saved_card()["state"], "busy")
-                    self.assert_delivery_expires(job)
+                    self.assertEqual(self.saved_card()["state"], "reconcile_hold")
+                    self.assertNotIn("delivery_until", self.saved_card())
+                    self.assertNotIn("stop_op_id", self.saved_card())
 
     def test_stop_before_start(self):
         self.reserve()
@@ -2719,6 +2720,14 @@ class ManagedSession(MediumTest):
         G.publish_guard_state(self.guard, st)
         self.enterContext(patch.dict(sys.modules, labmon_agent=labmon_agent))
         ag._last_lease_identity = dict(lease_id="lease", attempt_id="att-1", lease_gen=1, project="proj")
+        for seconds in (600, 86400):
+            ag._on_sync_response(dict(idle_release_s=seconds, idle_elapsed_s=120))
+            self.assertEqual(ag.idle_release_s, seconds)
+            vm = G.read_guard_state(self.guard)
+            self.assertEqual((vm["idle_release_s"], vm["idle_since"]), (seconds, now[0]-120))
+        now[0] += 1
+        ag._on_poll_response({})
+        self.assertEqual(G.read_guard_state(self.guard)["board_seen"], now[0])
         # 1) 未确认/抢救期间不得被 idle_deadline 或 release_confirm_deadline 提前切 releasing / 退出，且拒删目录
         ag._warm_state, ag._idle_deadline, ag._release_confirm_deadline = "warm_idle", 100.0, 200.0
         self.assertFalse(ag._check_pool_deadlines())
@@ -2735,14 +2744,14 @@ class ManagedSession(MediumTest):
         ag._active_lease = dict(lease_id="lease", attempt_id="att-1", lease_gen=1, project="proj")
         self.assertFalse(ag._check_pool_deadlines())
         self.assertEqual(ag._warm_state, "resetting")
-        # 4) 确认交付且过 idle_release_s 后恢复正常释卡
+        # 4) 确认交付后仍由看板裁决空闲释放
         st = G.read_guard_state(self.guard)
         st.update(result_state="confirmed", guard_state="idle")
         G.publish_guard_state(self.guard, st)
         ag._warm_state, ag._idle_deadline, ag._release_confirm_deadline = "warm_idle", 100.0, None
         ag._managed_release = True
         self.assertFalse(ag._check_pool_deadlines())
-        self.assertEqual(ag._warm_state, "releasing")
+        self.assertEqual(ag._warm_state, "warm_idle")
         ag.stop()
         with ag._lease_cv:
             ag._lease_cv.notify_all()

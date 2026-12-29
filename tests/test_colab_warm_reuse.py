@@ -439,7 +439,8 @@ class TestEphemeralAgentWarmReuse(LargeTest):
                 self.assertTrue(r["ok"])
                 self.assertEqual(r["data"]["warm_state"], "reset_blocked")
                 self.assertIn("显存未归零", r["data"]["reset_error"])
-                self.assertTrue(ag._remote_stop.is_set())
+                self.assertFalse(ag._remote_stop.is_set())
+                self.assertFalse(ag._want_unassign)
                 self.assertFalse(ag.execute_op("pool_lease_start", {
                     "lease_id": "l2", "attempt_id": "att-next", "gen": 3,
                     "project": "proj-b", "job_name": "j2", "line": "j2|echo 2",
@@ -471,13 +472,15 @@ class TestEphemeralAgentWarmReuse(LargeTest):
             mono = [1000.0]
             ag, _ = self._mk_agent(td, mono_box=mono, idle_release_s=60.0, release_confirm_s=30.0, managed_release=True)
             try:
-                # 截止 1：空机未接活超 idle_release_s -> 进 releasing（等待两阶段确认，不立刻退出）
-                self.assertFalse(ag._check_pool_deadlines())
+                ag._on_sync_response(dict(idle_release_s=600, idle_elapsed_s=0))
+                self.assertEqual(ag._idle_deadline, 1600)
                 mono[0] = 1061.0
+                ag._on_sync_response(dict(idle_release_s=86400, idle_elapsed_s=61))
+                self.assertEqual(ag._idle_deadline, 87400)
                 self.assertFalse(ag._check_pool_deadlines())
-                self.assertEqual(ag._warm_state, "releasing")
-                self.assertTrue(ag._drained)
-                # 截止 3：收尾释放确认超 release_confirm_s -> 收敛退出
+                self.assertEqual(ag._warm_state, "warm_idle")
+                self.assertFalse(ag._want_unassign)
+                ag._begin_clean_release({}, mono[0])
                 mono[0] = 1092.0
                 self.assertTrue(ag._check_pool_deadlines())
             finally:
@@ -510,8 +513,8 @@ class TestEphemeralAgentWarmReuse(LargeTest):
 class TestServerWarmReuseCuBudgetKillAndLog(MediumTest):
     """服务端 3+ 成员热卡复用、max_cu 预留止损对账、保卡/释卡 4 态反馈与在线尾日志。"""
 
-    def test_repeated_reset_blocked_during_release_keeps_stop_identity(self):
-        """已登记停卡后，同代重置阻塞回执不能再生成停卡命令。"""
+    def test_repeated_reset_blocked_keeps_hold(self):
+        """同代重置阻塞回执保持冻结，不生成停卡命令。"""
         now = 1796000000.0
         _setup_pool_env(self, now=now)
         pid, hid, iid = "colab:alice", "labmon-pool-demo", "inst-demo"
@@ -529,14 +532,15 @@ class TestServerWarmReuseCuBudgetKillAndLog(MediumTest):
         }
         with mock.patch.object(CLP, "flush_pool_side_effects") as flush:
             first = CLP._reconcile_pool_lease_sync(pid, hid, iid, rec, now + 1)
-            self.assertTrue(first["blocked_releasing"])
+            self.assertTrue(first["blocked_held"])
             before = CLP.get_provider_state("alice")["grab"]
             repeat = CLP._reconcile_pool_lease_sync(pid, hid, iid, rec, now + 2)
             self.assertNotIn("blocked_releasing", repeat)
             self.assertEqual(CLP.get_provider_state("alice")["grab"], before)
-            flush.assert_called_once_with(pid, t=now + 1)
+            flush.assert_not_called()
+            self.assertEqual(before["warm_cards"][hid]["state"], "reconcile_hold")
 
-    def test_three_members_warm_reuse_dynamic_auth_and_reset_blocked_release(self):
+    def test_three_members_warm_reuse_dynamic_auth_and_reset_blocked_hold(self):
         now = 1796000000.0
         _, alice, bob, charlie, _ = _setup_pool_env(self, now=now)
         _register_online_pool_card("colab-pool-a1", "inst-1", now=now)
@@ -578,7 +582,7 @@ class TestServerWarmReuseCuBudgetKillAndLog(MediumTest):
                 "lease_id": r2["lease_id"], "attempt_id": r2["attempt_id"], "lease_gen": r2["gen"],
             },
         }, t=now + 140)
-        self.assertTrue(res_blk["pool_lease"].get("blocked_releasing"))
+        self.assertTrue(res_blk["pool_lease"].get("blocked_held"))
 
     def test_max_cu_concurrent_reservation_and_watchdog_stop_and_reconcile(self):
         now = 1796000000.0
@@ -833,6 +837,7 @@ class TestRedteamP0Closures(LargeTest):
             Path(ag._host_dir()).mkdir(parents=True, exist_ok=True)
             ST.write_atomic(Path(ag._host_dir()) / "status.json", json.dumps({"running": [], "queues": []}))
             _settle_on_withdraw(ag)
+            ag._vram_check_fn = mock.Mock(return_value=(True, ""))
             ag._wait_drive_sync_converged = lambda *_a, **_kw: (False, "断点上传 503")  # type: ignore[method-assign]
             try:
                 ag.execute_op("pool_lease_start", {"lease_id": "l-p3", "attempt_id": "att-p3", "gen": 1, "project": "proj-a", "job_name": "j1", "line": "j1|echo 1", "require_drive_sync": True, "sync_wait": True})
@@ -843,6 +848,9 @@ class TestRedteamP0Closures(LargeTest):
                 self.assertEqual(r["data"]["stage"], "sync_failed")
                 self.assertTrue(ckpt_f.is_file(), "sync_ok=False 严禁 rmtree 销毁未同步断点")
                 self.assertIsNotNone(ag.ckpt_dir)
+                ag._vram_check_fn.assert_called_once()
+                self.assertFalse(ag._want_unassign or ag._release_waiting)
+                self.assertIsNone(ag._release_confirm_deadline)
             finally:
                 ag.stop()
                 with ag._lease_cv:
@@ -881,7 +889,7 @@ class TestRedteamP0Closures(LargeTest):
             with self.assertRaises(CLP.ColabPoolError):
                 CLP.dispatch_pool_lease_start(pid, hid, jid, t=now+i, dispatch_fn=refuse)
         self.assertEqual(len(set(calls)), 3)
-        self.assertEqual(CLP.get_pool_host_view(pid, who=owner, t=now+5)["warm_cards"][0]["state"], "releasing")
+        self.assertEqual(CLP.get_pool_host_view(pid, who=owner, t=now+5)["warm_cards"][0]["state"], "reconcile_hold")
         self.assertEqual(CLP.queue_ls(owner, "proj-a", pool_id=pid)[0]["rows"][0]["raw_status"], "queued")
 
     def test_p0_04_start_ack_timeout_keeps_start_pending_vs_explicit_reject_rollback(self):
@@ -1387,7 +1395,7 @@ class TestRedteamR3SurgicalClosures(LargeTest):
             conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = 'colab:alice'", (json.dumps(ps),))
         AG.provider_record_heartbeat("colab:alice", {"reconciled": True, "sessions_ok": True, "boot_id": "b1", "sample_id": "s-rec", "sample_seq": 1, "observed_at": now + 120, "sessions": [{"name": "labmon-pool-alice-r3f", "accel": "A100", "high_mem": True}]}, provider_id="p1", t=now + 120)
         CLP.colab_grab_tick("colab:alice", t=now + 121)
-        self.assertEqual(CLP.get_pool_host_view("colab:alice", who=alice, t=now + 122)["warm_cards"][0]["state"], "releasing")
+        self.assertEqual(CLP.get_pool_host_view("colab:alice", who=alice, t=now + 122)["warm_cards"][0]["state"], "reconcile_hold")
 
     def test_r3_p1_b_g_h_i_k_m_and_p2_c_d_end_to_end_invariants(self):
         now = 1796300000.0

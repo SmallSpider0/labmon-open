@@ -48,14 +48,14 @@ from .model import (
 )
 from .pools import (
     _POOL_SELECT, _ensure_pool_row_in_tx, _pool_grab, _require_member_in_tx, ensure_migrated, get_pool,
-    need_pool_owner, save_drive_summary,
+    need_pool_owner, need_card_release, save_drive_summary,
 )
 from .provider import (
     public_assignment, launch_action, _sample_order,
     _advance_sample_watermark_in_tx, _ensure_lease_owner_checked_in_tx, flush_pool_side_effects,
     is_pool_dispatch_frozen,
 )
-from .guard import supply_blocked
+from .guard import freeze_card, supply_blocked
 from .sessions import (
     confirm_web_adoption, _converge_allocated_session_in_tx, _inspect_orphaned_and_idle_cards_in_tx,
     _reconcile_task_with_sessions_in_tx, _sync_warm_cards_from_sessions,
@@ -1592,12 +1592,12 @@ def _handle_launch_worker_ack(
                 _record_probe_error(card, "probe_error", now)
                 out.update(action="probe_retry", status="probe_error", session_name=eff_sname, host_id=hid, instance_id=iid)
                 _save_grab_in_tx(conn, pid, pstate, grab, now)
-            elif ok and card.get("state") == "launching":
+            elif ok and DB.launch_reserved(card):
                 ep_rec = load_json(EP._file(hid), None) if hid else None
                 # 彻底删除 body.get("online") 旁路，仅认服务端真实落盘且凭证匹配的 _ephemeral_matches_launch_card
                 agent_online = _ephemeral_matches_launch_card(ep_rec, card)
                 if not agent_online:
-                    # 远端 Popen 启动成功但 Agent 尚未完成首次同步上线：保留 launching 与 launch_deadline，绝不提前标 running
+                    # 启动回执不能代替首次同步，保留原预约和隔离状态。
                     card["process_started"] = True
                     if isinstance(body.get("pid"), int) and not isinstance(body.get("pid"), bool) and body["pid"] > 1:
                         card["remote_pid"] = int(body["pid"])
@@ -1633,29 +1633,17 @@ def _handle_launch_worker_ack(
                 }
                 _save_grab_in_tx(conn, pid, pstate, grab, now)
             else:
-                # launch_worker 失败：释放空转预留租约、登记令牌吊销，按 reclaimed/stop 止损
                 out = {"launched": False, "session_name": eff_sname, "error": detail or err_kind or "launch_failed"}
-                if hid:
-                    conn.execute(
-                        "UPDATE colab_leases SET state = 'released', released_at = COALESCE(released_at, ?) "
-                        "WHERE pool_id = ? AND host_id = ? AND job_id IS NULL AND state = 'active'",
-                        (now, pid, hid),
-                    )
-                    revoke_pair = (hid, iid)
                 if err_kind == "reclaimed":
                     _remove_warm_card(conn, grab, eff_sname, now)
                     grab.get("adopted_sessions", {}).pop(eff_sname, None)
                     _queue_cleanup_in_tx(grab, hid, iid, now)
+                    revoke_pair = (hid, iid)
                     out["action"] = "reclaimed_cleaned"
                 else:
-                    stop_op = _enter_releasing_in_tx(
-                        pid, owner, eff_sname, card, grab, now,
-                        reason=f"启动统一 Agent 失败（{detail or err_kind or 'unknown'}），自动停卡止损",
-                        events=events,
-                        release_base=_ack_provider_baseline(pid, grab, body),
-                    )
-                    out["action"] = "releasing" if stop_op else "held"
-                    out["stop_op_id"] = stop_op
+                    # 未证明实例消失，保留预约和上报通道，避免同一任务再次派发。
+                    freeze_card(card, "launch_failed", "Agent 启动失败，待核对实例和任务")
+                    out["action"] = "held"
                 _record_processed_op(grab, op_id, "launch_worker", out, ts)
                 _save_grab_in_tx(conn, pid, pstate, grab, now)
 
@@ -1770,7 +1758,7 @@ def _handle_stop_ack(
 
 
 def _handle_keepalive_ack(pid: str, op_id: str, body: Mapping[str, Any], now: float) -> dict[str, Any]:
-    """保活回执严格三态判定：probe_error 仅记录与退避绝不停卡；reclaimed 清理收敛；process_dead 才进入 releasing（P0-N03）。"""
+    """保活探测异常只记录并退避，进程死亡冻结复核，确认平台已回收才清理。"""
     ts = round(now)
     sname = str(body.get("session_name") or "").strip()
     if not sname:
@@ -1803,7 +1791,6 @@ def _handle_keepalive_ack(pid: str, op_id: str, body: Mapping[str, Any], now: fl
         row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
         if row is None:
             return out
-        owner = str(row[1])
         pstate, grab = _pool_grab(row)
         if op_id and op_id in grab["processed_ops"]:
             cached = dict((grab["processed_ops"][op_id] or {}).get("result") or {})
@@ -1840,18 +1827,10 @@ def _handle_keepalive_ack(pid: str, op_id: str, body: Mapping[str, Any], now: fl
                 if isinstance(popped, dict):
                     _queue_cleanup_in_tx(grab, popped.get("host_id"), popped.get("instance_id"), now)
                 out["action"] = "reclaimed_cleaned"
-            elif ka_status == "process_dead" and card.get("guard_version") and card.get("state") == "busy":
-                # Agent 退出不代表计算进程已结束；由实例内看门狗核对终态。
-                out["action"] = "held"
             elif ka_status == "process_dead" and card.get("state") != "releasing":
-                stop_op = _enter_releasing_in_tx(
-                    pid, owner, sname, card, grab, now,
-                    reason=f"低频保活确认远端训练进程已死亡（{detail or 'process_dead'}），自动停卡止损",
-                    events=events,
-                    release_base=_ack_provider_baseline(pid, grab, body),
-                )
-                out["action"] = "releasing" if stop_op else "held"
-                out["stop_op_id"] = stop_op
+                if card.get("state") != "reconcile_hold":
+                    freeze_card(card, "process_dead", "保活进程已退出，待核对实例")
+                out["action"] = "held"
         _record_processed_op(grab, op_id, "keepalive", out, ts)
         _save_grab_in_tx(conn, pid, pstate, grab, now)
 
@@ -2556,10 +2535,10 @@ def release_warm_card(
     who: Actor | str | None,
     t: float | None = None,
 ) -> dict[str, Any]:
-    """池主一键立即释放处于空闲待命（warm_idle）的受管热卡，复用唯一两阶段 _enter_releasing_in_tx。"""
+    """池主或池内管理员立即释放处于空闲待命（warm_idle）的受管热卡，复用唯一两阶段 _enter_releasing_in_tx。"""
     LS.need("立即释放 Colab 空闲热卡")
     ensure_migrated()
-    pid = need_pool_owner(pool_id, who)
+    pid = need_card_release(pool_id, who)
     sname_in = str(session_name or "").strip()
     hid_in = str(host_id or "").strip()
     if not sname_in and not hid_in:
@@ -2572,7 +2551,8 @@ def release_warm_card(
     stop_op: str | None = None
     matched_sname = ""
 
-    with DB.colab_write_tx("池主立即释放 Colab 空闲热卡") as conn:
+    with DB.colab_write_tx("立即释放 Colab 空闲热卡") as conn:
+        _require_member_in_tx(conn, pid, who)
         row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
         if row is None:
             raise ColabPoolError(404, f"找不到 Colab 池 {pid}")

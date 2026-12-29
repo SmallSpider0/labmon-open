@@ -1513,6 +1513,9 @@ def sync(
         "need_full_status": report.need_full_status,
         "need_full_probe": report.need_full_probe,
     }
+    if is_eph and h.get("colab_pool") and not closing:
+        from .colab_pool.leases import current_idle_policy
+        resp.update(current_idle_policy(h["colab_pool"], hid, instance_id, t))
     if eph_action:
         resp["action"] = eph_action
     return resp, wake_overview, wake_projects

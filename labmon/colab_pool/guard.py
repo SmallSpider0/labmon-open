@@ -6,7 +6,7 @@ from typing import Any, Mapping
 
 from ..i18n import notice
 from ..colab_vm_guard import RESULT_RESCUE_HARD_S, RESULT_RESCUE_S
-from .model import card_slots, managed_unconfirmed_cards, stop_kind
+from .model import _card_end, card_slots, managed_unconfirmed_cards, stop_kind, effective_idle_release_s
 
 PROVIDER_OFFLINE_FREEZE_S = 180
 SESSION_LIST_ALERT_STREAK = 2
@@ -179,6 +179,47 @@ def result_release_decision(card: Mapping[str, Any], *, now: float) -> str:
     return "allow"
 
 
+def freeze_card(card, cause, reason):
+    """保留租约、执行身份和交付证据，等同一代次回报。"""
+    if card.get("state") == "reconcile_hold" and card.get("hold_from") == cause:
+        return False
+    card.update(state="reconcile_hold", hold_from=cause, reconcile_reason=reason)
+    return True
+
+
+def reset_requests_release(card):
+    """旧版也会为普通回排设置 reset_release，只有手动整机授权可以延续。"""
+    return bool(card.get("reset_release")) and stop_kind(card) == "manual"
+
+
+def release_permit(card, grab, now, *, idle_s=None, manual=False):
+    """登记、重派、投递共用。交付和身份是前提，旧排空标志与文案均不授权。"""
+    if (card.get("shared_slot") or card.get("identity_conflict") or stop_kind(card) == "delivery_expired"
+            or result_release_decision(card, now=now) != "allow"):
+        return None
+    if manual or stop_kind(card) == "manual":
+        return "manual"
+    if grab.get("lease_frozen") or card.get("missing_count"):
+        return None
+    if card.get("orphan"):
+        if card.get("adopted") or card.get("session_name") in grab.get("adopted_sessions", {}):
+            return None
+        return "orphan"
+    if card.get("slot_states") or card.get("attempt_id") or card.get("pending_job") or card.get("cancel_prepare"):
+        return None
+    # 只有物理终点可提前结束保卡。排空和收尾缓冲均由调度端处理。
+    end = _card_end(card)
+    if end is not None and now >= end:
+        return "lifetime"
+    since = card.get("idle_since")
+    if (idle_s is not None and idle_s >= 0 and isinstance(since, (int, float))
+            and (card.get("state") == "warm_idle" or
+                 (card.get("state") == "releasing" and card.get("release_kind") == "idle"))
+            and now - since >= effective_idle_release_s(card, idle_s)):
+        return "idle"
+    return None
+
+
 def reconcile_guard_report_in_tx(card: dict[str, Any], report: Mapping[str, Any], *, now: float) -> bool:
     """调用者已在写事务中核对实例、尝试、租约和代次。"""
     if card.get("state") == "releasing":
@@ -218,6 +259,9 @@ def reconcile_guard_report_in_tx(card: dict[str, Any], report: Mapping[str, Any]
             fields["drive_stage"] = "expired"
         if fields.get("guard_reason") == "result_unconfirmed" and card.get("guard_reason"):
             fields.pop("guard_reason")
+    # 交付未确认期间暂停清理计时，确认回执只重置一次。
+    if not was_confirmed and confirmed and card.get("reset_since") is not None and (card.get("sync_mode") == "auto" or card.get("require_drive_sync")):
+        card["reset_since"] = now
     card.update(fields)
     if not confirmed and (report.get("stage") == "sync_failed" or fields.get("guard_state") == "rescuing"):
         if card.get("sync_mode") == "auto":

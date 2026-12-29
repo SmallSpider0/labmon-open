@@ -2609,7 +2609,12 @@ def guard_status(args):
             expected = module["identity"](args)
             if expected != module["identity"](state):
                 return {"error": "租约已切换"}
-            module["claim_release"](root, expected, now_mono=time.monotonic(), immediate=True)
+            options = {}
+            if args.get("offline_s") is not None:
+                if "control_age" not in module:
+                    return {"error": "无法核实看板失联时长"}
+                options["offline_s"] = args["offline_s"]
+            module["claim_release"](root, expected, now_mono=time.monotonic(), immediate=True, **options)
             state = module["read_guard_state"](root)
         finally:
             sys.path.pop(0)
@@ -2621,6 +2626,8 @@ def guard_status(args):
     if target:
         state = dict(state, **target)
     reply = {k: state.get(k) for k in fields}
+    if "control_age" in module and "board_seen" in state:
+        reply["control_age_s"] = module["control_age"](state, time.monotonic())
     if args.get("inspect_drive") and "drive_status" in module:
         reply.update(module["drive_status"](state))
     if slots:

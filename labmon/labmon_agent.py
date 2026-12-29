@@ -2606,9 +2606,7 @@ class EphemeralAgent(LabmonAgent):
         self._lease_stage: Optional[str] = None
         self._lease_reset_error: Optional[str] = None
         self._start_safe: bool = True
-        self._idle_deadline: Optional[float] = (
-            (self._mono() + self.idle_release_s) if (self.colab_pool and not self.jobs_file and self.idle_release_s > 0.0) else None
-        )
+        self._idle_deadline: Optional[float] = None
         self._task_deadline: Optional[float] = None
         self._release_confirm_deadline: Optional[float] = None
         self._release_waiting: bool = False
@@ -2921,9 +2919,8 @@ class EphemeralAgent(LabmonAgent):
                     self._start_safe = not is_uncertain
                     if op == "pool_lease_reset":
                         self._drained = False
-                        self._want_unassign = True
-                        if self._release_confirm_deadline is None:
-                            self._release_confirm_deadline = self._mono() + self.release_confirm_s
+                        self._release_waiting = self._want_unassign = False
+                        self._release_confirm_deadline = None
             finally:
                 if done_ev is not None:
                     done_ev.set()
@@ -2981,6 +2978,7 @@ class EphemeralAgent(LabmonAgent):
             if last_key == op_key and not retry:
                 if last_sig != op_sig:
                     return {"ok": False, "rc": 2, "data": {"unexecuted": False, "stale_gen": True}, "error": "同操作身份（%s/%s/gen=%d）参数不一致，拒绝覆盖" % (lid, aid, gen)}
+                self._refresh_idle_policy(p)
                 ack_dup: Dict[str, Any] = {
                     "accepted": True, "idempotent": True, **self._slot_ack_state(aid),
                     "lease_id": lid, "attempt_id": aid, "gen": gen, "instance_id": self.instance_id,
@@ -3042,6 +3040,7 @@ class EphemeralAgent(LabmonAgent):
                     cur.update(autonomous_timeout=True, prev_gen=p.get("prev_gen", gen-1))
                 if len(self._active_slots) == 1 and self._warm_state != "releasing":
                     self._warm_state = "resetting"
+            self._refresh_idle_policy(p)
             self._lease_gen = max(self._lease_gen, gen)
             self._slot_ops[aid] = op_key, op_sig
             self._lease_stage = "accepted"
@@ -3561,7 +3560,7 @@ class EphemeralAgent(LabmonAgent):
         # 核查显存归零防 OOM（纯 CPU 任务按显式标志跳过；GPU 任务未知/N/A/不可解析/非零残留一律阻断，P1-A）
         is_cpu = bool(p.get("is_cpu_only") or (al and al.get("is_cpu_only")) or p.get("skip_vram_check"))
         skip_gpu = shared or (is_cpu and not self._gpu_used)
-        vram_ok, vram_err = (True, "") if (skip_gpu or not proc_ok or not sync_ok) else self._vram_check_fn()
+        vram_ok, vram_err = (True, "") if (skip_gpu or not proc_ok) else self._vram_check_fn()
 
         self._clear_lease_queue_regs(al.get("work_dir"))
         if not shared and not p.get("release") and not self._pool_stopping() and proc_ok and sync_ok:
@@ -3582,7 +3581,7 @@ class EphemeralAgent(LabmonAgent):
                 return
             # 严守 P0-D & P2-B：sync_ok=False 严禁删目录；清理租约目录须核对成功且工作目录一并清除
             dir_ok, dir_err = True, ""
-            cleaned_ok = bool(proc_ok and sync_ok)
+            cleaned_ok = bool(proc_ok and sync_ok and vram_ok)
             if cleaned_ok:
                 aid_clean = str(aid or (al.get("attempt_id") if al else "") or "").strip()
                 ldir_target = str(al.get("lease_dir") or "").strip()
@@ -3625,43 +3624,22 @@ class EphemeralAgent(LabmonAgent):
                 self.ckpt_dir = first.get("ckpt_dir")
                 self._require_drive_sync = bool(first.get("require_drive_sync"))
                 return
-            if not proc_ok and (self._managed_release or p.get("idle_only")):
-                # 保留原槽及停止证据，同代重派可在 worker 补齐结转后恢复。
-                self._lease_stage = self._warm_state = "reset_blocked"
-                self._lease_reset_error = proc_err
-                self._active_slots[aid].update(warm_state="reset_blocked", stage="reset_blocked", reset_error=proc_err)
+            if not (proc_ok and sync_ok and vram_ok and dir_ok):
+                # 保留原槽、目录和代次。未确认的交付或清理不能进入释放等待。
+                self._lease_stage = "reset_blocked" if sync_ok else "sync_failed"
+                self._warm_state = "reset_blocked"
+                self._lease_reset_error = sync_err or proc_err or vram_err or dir_err
+                self._active_slots[aid].update(warm_state=self._warm_state, stage=self._lease_stage,
+                                               reset_error=self._lease_reset_error)
+                self._keepalive_idle = self._drained = self._want_unassign = self._release_waiting = False
+                self._release_confirm_deadline = None
                 return
             self._active_slots.pop(aid)
             self._gpu_used = False
             self._lease_gen = gen
             self._last_lease_identity = ident
             self._task_deadline = None
-            if not sync_ok:
-                self._lease_stage = "sync_failed"
-                self._warm_state = "reset_blocked"
-                self._keepalive_idle = False
-                self._lease_reset_error = sync_err
-                self._drained = False
-                self._want_unassign = True
-                self._finish_reason = "断点/产物同步失败，保留本地目录并阻断复用：%s" % sync_err
-                self._release_confirm_deadline = mnow + self.release_confirm_s
-                self._release_waiting = True
-                if not self._managed_release:
-                    self._remote_stop.set()
-            elif not proc_ok or not vram_ok or not dir_ok:
-                err_txt = proc_err if not proc_ok else (dir_err if not dir_ok else vram_err)
-                self._lease_stage = "cleaned" if (proc_ok and cleaned_ok and dir_ok) else "reset_blocked"
-                self._warm_state = "reset_blocked"
-                self._keepalive_idle = False
-                self._lease_reset_error = err_txt
-                self._drained = bool(proc_ok and dir_ok)
-                self._want_unassign = True
-                self._finish_reason = "热卡重置阻断复用，转入释卡：%s" % err_txt
-                self._release_confirm_deadline = mnow + self.release_confirm_s
-                self._release_waiting = True
-                if not self._managed_release:
-                    self._remote_stop.set()
-            elif want_release:
+            if want_release:
                 self._begin_clean_release(p, mnow)
             else:
                 self._lease_stage = "cleaned"
@@ -3670,8 +3648,15 @@ class EphemeralAgent(LabmonAgent):
                 self._lease_reset_error = None
                 self._release_waiting = False
                 self._release_confirm_deadline = None
-                idle_s = float(p["idle_release_s"]) if p.get("idle_release_s") is not None else self.idle_release_s
-                self._idle_deadline = (mnow + idle_s) if idle_s > 0.0 else None
+                self._idle_deadline = None
+
+    def _refresh_idle_policy(self, data):
+        # 仅投影看板确认的空闲时长。配置变化不重启计时，离线不凭本地时钟申请停机。
+        if self.colab_pool and data.get("idle_release_s") is not None:
+            self.idle_release_s = float(data["idle_release_s"])
+            elapsed = data.get("idle_elapsed_s")
+            self._idle_deadline = (self._mono() + self.idle_release_s - elapsed
+                                   if self._warm_state == "warm_idle" and elapsed is not None else None)
 
     def _begin_clean_release(self, p, mnow):
         self._lease_stage = "cleaned"
@@ -3700,29 +3685,17 @@ class EphemeralAgent(LabmonAgent):
                 self._lease_cv.notify_all()
 
     def _check_pool_deadlines(self) -> bool:
-        """独立核查三截止时间（空机未接活、任务执行自主超时协议、收尾释卡确认，#1171 / P1-E）。"""
+        """本地仅执行任务截止和明确释卡后的确认截止。"""
         if not self.colab_pool:
             return False
         mnow = self._mono()
         timeouts = []
         should_exit = False
-        wake = False
         with self._lease_cv:
             if self._release_confirm_deadline is not None and mnow >= self._release_confirm_deadline:
                 self._finish_reason = self._finish_reason or "收尾释卡确认超时，退出守护"
                 self._want_unassign = True
                 should_exit = True
-            elif self._warm_state == "warm_idle" and self._idle_deadline is not None and mnow >= self._idle_deadline:
-                self._warm_state = "releasing"
-                self._keepalive_idle = False
-                self._drained = True
-                self._want_unassign = True
-                self._finish_reason = "空机未接活超过 idle_release_s，自动转入两阶段释放"
-                self._release_confirm_deadline = mnow + self.release_confirm_s
-                self._release_waiting = True
-                wake = True
-                if not self._managed_release:
-                    should_exit = True
             elif self._warm_state == "busy":
                 for aid, slot in self._active_slots.items():
                     deadline = slot.get("deadline", self._task_deadline)
@@ -3730,8 +3703,6 @@ class EphemeralAgent(LabmonAgent):
                         gen = slot["lease_gen"]
                         timeouts.append(dict(lease_id=slot["lease_id"], attempt_id=aid, gen=gen+1, prev_gen=gen,
                                              autonomous_timeout=True, release=False, reason="任务执行超过截止时间"))
-        if wake:
-            self._wake_sync.set()
         for reset in timeouts:
             self._enqueue_pool_op("pool_lease_reset", reset)
         return should_exit
@@ -3847,6 +3818,8 @@ class EphemeralAgent(LabmonAgent):
         self._wake_sync.set()
 
     def _on_sync_response(self, resp: dict) -> None:
+        with self._lease_cv:
+            self._refresh_idle_policy(resp)
         if isinstance(resp, dict) and resp.get("action") == "stop":
             if not self._remote_stop.is_set():
                 _log("收到看板远程停止指令（sync），准备优雅终止并释放实例")

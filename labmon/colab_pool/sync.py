@@ -7,9 +7,9 @@ import secrets
 from .. import store as DB
 from ..colab_drive_sync import DriveSyncError, public_key, delivery_proof, valid_delivery
 from . import drive_plan as DP
-from .guard import delivery_deadline
+from .guard import delivery_deadline, freeze_card
 from .attempts import DRIVE_KEYS, settle_stopped_in_tx, record_stage, mark_not_started, rollback_prepare, clear_reset, _enter_releasing_in_tx, _is_project_archived, _update_attempt_meta_in_tx
-from .model import (remove_cleaned_slot, slot_items, GRAB_LAUNCH_GRACE_S, ColabPoolError, _json_loads_dict, _queue_outbox_in_tx,
+from .model import (stop_kind, remove_cleaned_slot, slot_items, GRAB_LAUNCH_GRACE_S, ColabPoolError, _json_loads_dict, _queue_outbox_in_tx,
                     colab_pool_owner, is_pool_owned_session, _sessions_snapshot_trustworthy)
 from .pools import _is_member_in_conn
 
@@ -196,14 +196,17 @@ def _exchange_cancel(pid, name, card, receipts, jobs, now, grab, events):
            and all(r.get(k) == pending[k] for k in DRIVE_KEYS) for r in receipts):
         if append:
             card.pop("append_cancel")
-            if not card.get("release_after_cancel"):
+            if not card.get("release_after_cancel") and not card.get("hold_after_cancel"):
                 return True
         for key in ("hold_from", "reconcile_reason", "cancel_prepare"):
             card.pop(key, None)
-        if card.pop("release_after_cancel", False):
+        if card.pop("hold_after_cancel", False):
+            freeze_card(card, "start_failed", "热卡连续启动失败，待核对环境")
+        elif card.pop("release_after_cancel", False) and stop_kind(card) == "manual":
             _enter_releasing_in_tx(pid, colab_pool_owner(pid), name, card, grab, now,
                                    reason=card.pop("release_reason"), events=events if events is not None else [])
         else:
+            card.pop("release_reason", None)
             card.update(state="warm_idle", idle_since=now, warm_agent_ready=True)
         return True
     jobs.append(dict(pending, pool_id=pid, mode="auto", drive_stage="cancel_prepare", session_name=name,

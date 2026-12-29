@@ -636,16 +636,16 @@ class ColabFairScheduleTest(MediumTest):
         t = result["card"]["launch_deadline"] + 1
         agent.provider_record_heartbeat(self.pid, dict(_sample(t), reconciled=True, sessions=[]), provider_id="p1", t=t)
         CP.colab_grab_tick(self.pid, t=t)
-        self.assertEqual(self.overview()["warm_cards"][0]["state"], "releasing")
+        self.assertEqual(self.overview()["warm_cards"][0]["state"], "reconcile_hold")
         self.assertEqual(self.overview()["waiting"][0]["name"], "exact")
 
-    def test_lifetime_releases_incompatible_idle_card_then_grabs(self):
+    def test_lifetime_keeps_incompatible_idle_card_and_grabs(self):
         CP.update_pool_config(self.pid, {"max_concurrent": 2}, who=self.owner)
         self.aged_card(21)
         self.add(True, "long | echo ok # est_min=160")
         tick = CP.colab_grab_tick(self.pid, t=self.now)["pools"][self.pid]
         card = CP.get_pool_host_view(self.pid, who=self.owner, t=self.now)["warm_cards"][0]
-        self.assertEqual(card["state"], "releasing")
+        self.assertEqual(card["state"], "warm_idle")
         self.assertEqual(card["card_deadline"], self.now + 9000)
         self.assertFalse(tick.get("absorbed"))
         self.assertEqual(len(tick["dispatched"]), 1)
@@ -657,7 +657,7 @@ class ColabFairScheduleTest(MediumTest):
         self.add(True, "unknown | echo ok")
         self.assertTrue(self.overview()["warm_cards"][0]["draining"])
         CP.colab_grab_tick(self.pid, t=self.now)
-        self.assertEqual(self.overview()["warm_cards"][0]["state"], "releasing")
+        self.assertEqual(self.overview()["warm_cards"][0]["state"], "warm_idle")
 
     def test_forecast_boundary_and_single_cold_start(self):
         from labmon.colab_pool import schedule
@@ -709,7 +709,7 @@ class ColabFairScheduleTest(MediumTest):
         tick = CP.colab_grab_tick(self.pid, t=self.now)["pools"][self.pid]
         self.assertFalse(tick.get("absorbed"))
         self.assertEqual(len(tick["dispatched"]), 1)
-        self.assertEqual(self.overview()["warm_cards"][0]["state"], "releasing")
+        self.assertEqual(self.overview()["warm_cards"][0]["state"], "warm_idle")
 
     def test_floor_stops_grab_and_reuse_without_max_cu(self):
         self.add(True, "new | echo ok # est_min=10")

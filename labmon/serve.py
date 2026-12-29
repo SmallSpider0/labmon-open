@@ -2454,7 +2454,8 @@ class Handler(BaseHTTPRequestHandler):
         if not m:
             raise U.Denied(403, CLP._DENIED_MSG)
         try:
-            CLP.need_pool_owner(unquote(m[1]), who)
+            check = CLP.need_card_release if COLAB_POOL_RELEASE_CARD_PATH.fullmatch(path) else CLP.need_pool_owner
+            check(unquote(m[1]), who)
         except CLP.ColabPoolError as e:
             raise U.Denied(e.code, e.msg) from e
         return True
@@ -2484,14 +2485,12 @@ class Handler(BaseHTTPRequestHandler):
         query = urlsplit(getattr(self, "path", None) or path).query
         path = path.partition("?")[0]
         fields = parse_qs(query, keep_blank_values=True).keys()
-        if MA.RESERVED.intersection(fields) or (r.method == "POST" and MA.RESERVED.intersection(self._body() or {})):
-            raise U.Denied(400, "普通队列接口不接受运维代操作字段")
         # 指定项目只读排障不会赋予成员资格，也不改变任何写入检查。
         def _need_target_host(hid: str, *, allow_orphan_running: bool = False, allow_orphan_reg: bool = False,
-                              root: str | None = None, jobs: str | None = None) -> None:
+                              root: str | None = None, jobs: str | None = None, release: bool = False) -> None:
             if not hid:
                 return
-            if r.method != "GET" and who.role == "admin" and hid != DOMAIN:
+            if r.method != "GET" and who.role == "admin" and hid != DOMAIN and not release:
                 U.need_host_manage(who, hid)
             if hid == DOMAIN:
                 U.need_host(who, hid)
@@ -2499,17 +2498,16 @@ class Handler(BaseHTTPRequestHandler):
             if CLP.is_colab_pool_entry(hid):
                 try:
                     cp_pool, _cp_jobs = CLP.split_colab_target(hid)
-                    CLP.need_pool_member(cp_pool, who)
+                    check = CLP.need_card_release if release else CLP.need_pool_member
+                    check(cp_pool, who)
                 except CLP.ColabPoolError as e:
                     raise U.Denied(e.code, e.msg) from e
                 return
             if is_entry(hid):
                 try:
                     pt = QCTL.resolve_pool_target(
-                        who, pid, hid,
-                        allow_orphan_running=allow_orphan_running,
-                        allow_orphan_reg=allow_orphan_reg,
-                        root=root, jobs=jobs,
+                        who, pid, hid, allow_orphan_running=allow_orphan_running,
+                        allow_orphan_reg=allow_orphan_reg, root=root, jobs=jobs,
                     )
                 except QCTL.QueueError as e:
                     raise U.Denied(e.code, e.msg) from e
@@ -2517,6 +2515,13 @@ class Handler(BaseHTTPRequestHandler):
                     U.need_host(who, pt["host_id"])
             else:
                 U.need_host(who, hid)
+        body = self._body() if r.method == "POST" else None
+        hid = _str_field(body or {}, "host").strip()
+        colab_kill = path == "/api/queue/kill" and CLP.is_colab_pool_entry(hid)
+        if colab_kill:
+            _need_target_host(hid, release=(body or {}).get("release") is True)
+        if MA.RESERVED.intersection(fields) or MA.RESERVED.intersection(body or {}):
+            raise U.Denied(400, "普通队列接口不接受运维代操作字段")
         if r.method == "GET":
             qs = {k: v[0] for k, v in parse_qs(query).items()}
             pid = (qs.get("project") or "").strip()
@@ -2532,7 +2537,6 @@ class Handler(BaseHTTPRequestHandler):
                 jobs=(qs.get("jobs") or "").strip() or None,
             )
             return True
-        body = self._body()
         if body is None:
             return False
         pid = _str_field(body, "project").strip()
@@ -2556,10 +2560,9 @@ class Handler(BaseHTTPRequestHandler):
                 jobs=_str_field(body, "from_jobs").strip() or None,
             )
             _need_target_host(_str_field(body, "to_host").strip())
-        else:
+        elif not colab_kill:
             _need_target_host(
-                _str_field(body, "host").strip(),
-                allow_orphan_running=(path == "/api/queue/kill"),
+                hid, allow_orphan_running=(path == "/api/queue/kill"),
                 allow_orphan_reg=(path == "/api/queue/rm"),
                 root=_str_field(body, "root").strip() or None,
                 jobs=_str_field(body, "jobs").strip() or None,
@@ -6364,7 +6367,7 @@ ROUTES = [
     _R("POST", COLAB_POOL_ADOPT_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool", handler="_api_colab_pool_adopt"),      # 手工热卡一键收编入池（#1170，仅池主）
     _R("POST", COLAB_POOL_GRAB_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_grab"),  # Colab 池自动抢卡控制（#1170/#1190，仅池主）
     _R("POST", COLAB_POOL_MANUAL_STOP_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_manual_stop"),
-    _R("POST", COLAB_POOL_RELEASE_CARD_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_release_card"),  # Colab 池一键释放空闲热卡（#1190，仅池主）
+    _R("POST", COLAB_POOL_RELEASE_CARD_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_release_card"),  # Colab 池主或池内管理员释放空闲热卡
     _R("POST", COLAB_POOL_SYNC_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_sync"),  # Colab 池一键同步余额与会话（#1190，仅池主）
     _R("GET", r"/api/colab/provider/poll", PROVIDER, handler="_get_colab_provider_poll"),                                      # Colab 供给侧出站 HTTPS 长轮询（#1170，专用 Provider 令牌）
     _R("POST", r"/api/colab/provider/heartbeat", PROVIDER, handler="_api_colab_provider_heartbeat"),                           # Colab 供给侧周期心跳与会话快照（#1170，专用 Provider 令牌）
