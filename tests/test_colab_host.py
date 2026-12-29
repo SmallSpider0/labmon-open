@@ -3640,6 +3640,27 @@ class UnnamedSessionsTest(MediumTest):
         self.assertEqual(self.web_calls, ["stop"])
         self.assertEqual(self.live, [("outside", "personal-b")])
 
+    def test_web_binding_survives_partial_local_launch_record(self):
+        card = self.web_adopt()
+        self.live = [("?", card["endpoint"])]
+        self.daemon.send_heartbeat()
+        name = card["session_name"]
+        receipt = dict(state="ready", attempt_id="attempt", instance_id=card["instance_id"])
+        self.daemon.state.note_managed_session(name, dict(sync_receipt=receipt))
+        self.daemon.state.mark_inflight("launch", dict(op="launch_worker", session_name=name))
+        self.daemon.send_heartbeat()
+        status = AG.provider_status(self.pid, t=self.now)
+        self.assertTrue(status["sessions_complete"] and status["reconciled"])
+        self.assertEqual(status["unnamed_session_count"], 0)
+        self.assertFalse(self.daemon._is_owned_locally(name))
+        self.live.append(("?", "unknown"))
+        self.daemon.send_heartbeat()
+        self.assertTrue(AG.provider_status(self.pid, t=self.now)["sessions_ambiguous"])
+        self.live.pop()
+        self.daemon.state.note_managed_session(name, dict(endpoint="different"))
+        self.daemon.send_heartbeat()
+        self.assertFalse(AG.provider_status(self.pid, t=self.now)["sessions_complete"])
+
     def test_idle_web_binding_survives_restart_during_new(self):
         card = self.web_adopt()
         self.live = [("?", "personal-a")]
@@ -5447,6 +5468,88 @@ class ColabPendingCreateTest(MediumTest):
         self.assertEqual(self.calls, ["new", "stop"])
         self.assertEqual(self.occupancy(), (0, 0))
         self.assertFalse(self.daemon.state.data["pending_creates"])
+
+    def test_owner_adopts_pending_web_card_in_only_slot(self):
+        CLP.update_pool_config(self.pid, {"max_concurrent": 1}, who=self.owner, t=self.now)
+        self.live = [("?", "ep-demo")]
+        self.daemon.handle_command(self.cmd)
+        self.daemon.handle_command(self.poll("sessions"))
+        self.daemon.send_heartbeat()
+        self.check_manual("未命名的网页实例")
+        view = CLP.get_pool_host_view(self.pid, who=self.owner, t=self.now)
+        self.assertTrue(view["manual_sessions"][0]["adoptable"])
+        with mock.patch.object(CLP.util, "now", return_value=self.now):
+            pool, = CLP.overview_pools_for_user(self.owner, snap={"generated": self.now})
+        self.assertTrue(pool["manual_sessions"][0]["adoptable"])
+        for action in (CLP.adopt_manual_session, CLP.stop_manual_session):
+            with self.assertRaises(CLP.ColabPoolError) as denied:
+                action(self.pid, endpoint="ep-demo", who=None, t=self.now)
+            self.assertEqual(denied.exception.code, 403)
+        result = CLP.adopt_manual_session(self.pid, endpoint="ep-demo", who=self.owner, t=self.now)
+        self.assertEqual(result["card"]["state"], "launching")
+        self.assertEqual(self.task()["status"], "done")
+        self.assertNotIn("manual_endpoint", self.task()["attempt"])
+        self.assertEqual(self.occupancy(), (1, 3))
+        self.assertTrue(CLP.adopt_manual_session(self.pid, endpoint="ep-demo", who=self.owner, t=self.now)["already_adopted"])
+        replay = CLP.handle_grab_new_result(self.pid, self.oid, {"ok": True}, t=self.now)
+        self.assertTrue(replay["idempotent_replay"])
+        self.daemon.send_heartbeat()
+        self.assertFalse(self.daemon.state.pending_creates())
+        self.assertEqual(self.calls, ["new"])
+        cmd = self.poll("launch_worker")
+        identity = {k: cmd["payload"][k] for k in ("session_name", "endpoint", "instance_id", "adopted", "attach_by")}
+        self.daemon.state.mark_inflight(cmd["op_id"], dict(identity, op="launch_worker"))
+        self.daemon.send_heartbeat()
+        status = AG.provider_status(self.pid, t=self.now)
+        self.assertTrue(status["sessions_complete"] and status["reconciled"])
+        self.assertEqual(status["unnamed_session_count"], 0)
+        self.assertEqual(self.occupancy(), (1, 3))
+
+    def test_web_stop_ack_requires_fresh_absence_before_retry(self):
+        self.live = [("?", "ep-demo")]
+        self.daemon.handle_command(self.cmd)
+        self.daemon.handle_command(self.poll("sessions"))
+        self.daemon.send_heartbeat()
+        self.check_manual("未命名的网页实例")
+        CLP.stop_manual_session(self.pid, endpoint="ep-demo", who=self.owner, t=self.now)
+        cmd = self.poll("stop")
+        ack = dict(op_id=cmd["op_id"], op="stop", session_name=cmd["payload"]["session_name"],
+                   endpoint="ep-demo", manual_stop=True, ok=True, confirmed=True)
+        CLP.handle_provider_ack(self.pid, ack, provider_id="p1", t=self.now)
+        self.assertEqual(self.occupancy(), (1, 3))
+        self.assertEqual(self.task()["status"], "needs_reconcile")
+        for action in (CLP.adopt_manual_session, CLP.stop_manual_session):
+            with self.assertRaises(CLP.ColabPoolError):
+                action(self.pid, endpoint="ep-demo", who=self.owner, t=self.now)
+        self.live.clear()
+        self.daemon.send_heartbeat()
+        self.assertEqual(self.occupancy(), (0, 0))
+        self.assertNotIn("manual_endpoint", self.task().get("attempt") or {})
+        self.assertNotEqual(self.task()["status"], "needs_reconcile")
+        self.assertEqual(self.calls, ["new"])
+
+    def test_multiple_web_candidates_and_inflight_keep_reservation(self):
+        CLP.update_pool_config(self.pid, {"max_concurrent": 1}, who=self.owner, t=self.now)
+        self.live = [("?", "ep-demo"), ("?", "ep-other")]
+        self.daemon.handle_command(self.cmd)
+        self.daemon.handle_command(self.poll("sessions"))
+        self.daemon.send_heartbeat()
+        self.check_manual("未命名的网页实例")
+        view = CLP.get_pool_host_view(self.pid, who=self.owner, t=self.now)
+        self.assertFalse(any(s["adoptable"] for s in view["manual_sessions"]))
+        for ep in ("ep-demo", "ep-other"):
+            with self.assertRaises(CLP.ColabPoolError):
+                CLP.adopt_manual_session(self.pid, endpoint=ep, who=self.owner, t=self.now)
+        self.live.pop()
+        self.daemon.state.mark_inflight(self.oid, dict(op="new", session_name=self.name))
+        self.daemon.send_heartbeat()
+        status = AG.provider_status(self.pid, t=self.now)
+        self.assertIn(self.oid, status["inflight_ops"])
+        for action in (CLP.adopt_manual_session, CLP.stop_manual_session):
+            with self.assertRaises(CLP.ColabPoolError):
+                action(self.pid, endpoint="ep-demo", who=self.owner, t=self.now)
+        self.assertEqual(self.occupancy(), (1, 3))
+        self.assertEqual(self.calls, ["new"])
 
     def test_503_with_anonymous_endpoint_cannot_reopen(self):
         self.result = (1, "", "HTTP 503")

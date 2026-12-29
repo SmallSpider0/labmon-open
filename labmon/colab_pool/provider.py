@@ -594,6 +594,11 @@ def materialize_provider_command(
         if payload.get("manual_stop") is True:
             if grab.get("manual_stops", {}).get(oid) != payload or manual_stop_conflict(grab, sname, payload["endpoint"]):
                 return None
+            from .. import agent
+            if agent.provider_status(pid, t=now, strict_read=True).get("inflight_ops"):
+                if defer_frozen:
+                    raise DispatchFrozen
+                return None
             return out
         if not sname:
             return out

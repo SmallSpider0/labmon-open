@@ -1618,7 +1618,7 @@ def session_index(sessions, cards):
             instances.add(iid)
         key = session_key(item, cards)
         card = cards.get(key, {})
-        if (key in named or session_conflict(card, item) or (raw != key and raw in cards and raw != "?")
+        if (key in named or card.get("identity_conflict") or session_conflict(card, item) or (raw != key and raw in cards and raw != "?")
                 or (card.get("endpoint") and not ep)
                 or (ep and any(k != key and c.get("endpoint") == ep for k, c in cards.items()))):
             return None
@@ -1747,6 +1747,39 @@ def pending_manual_stop(grab, name, endpoint):
                  if payload["session_name"] == name or (endpoint and payload["endpoint"] == endpoint)), None)
 
 
+def _manual_conflict_matches(task, name, endpoint):
+    """只认本次核对指定的完整端点。网页键与原申请名不同，具名冲突还须原名一致。"""
+    att = task.get("attempt") or {}
+    if task.get("status") != "needs_reconcile" or not valid_endpoint(endpoint) or att.get("manual_endpoint") != endpoint:
+        return False
+    reason = task.get("last_reason")
+    return ((reason == "identity_conflict" and att.get("session_name") == name)
+            or (reason == "anonymous_endpoint" and name == web_session_key(endpoint) and bool(att.get("op_id"))
+                and not att.get("endpoint")))
+
+
+def web_replacement_task(grab, status, endpoint):
+    """只有原申请已退出且唯一疑点正是池主指定的网页卡，才可原位接替其预留。"""
+    if not valid_endpoint(endpoint) or status.get("inflight_ops") or not status.get("has_sample_identity"):
+        return None
+    name = web_session_key(endpoint)
+    for task in grab["tasks"]:
+        if not _manual_conflict_matches(task, name, endpoint) or task["last_reason"] != "anonymous_endpoint":
+            continue
+        att = task["attempt"]
+        if not _is_sample_after_provider_baseline(att.get("prov_base"), boot_id=status.get("boot_id"),
+                sample_seq=status.get("sample_seq"), observed_at=status.get("observed_at"), reconciled=status.get("reconciled")):
+            continue
+        sessions = status["sessions"]
+        if not att.get("session_name") or any(s["name"] == att["session_name"] for s in sessions):
+            continue
+        conflicts = conflicting_anonymous_sessions(sessions, grab["warm_cards"], target_accel=att.get("accel"),
+                                                   baseline_endpoints=att.get("baseline_endpoints"))
+        if [ep for ep, _ in conflicts] == [endpoint]:
+            return task
+    return None
+
+
 def manual_stop_conflict(grab, name, endpoint):
     """按名称和端点交叉核对，避免丢名、改名或同名换卡绕过托管保护。"""
     for records in (grab["warm_cards"], grab["adopted_sessions"]):
@@ -1757,13 +1790,23 @@ def manual_stop_conflict(grab, name, endpoint):
         if task.get("status") not in INFLIGHT_GRAB_STATES:
             continue
         att = task.get("attempt") or {}
-        # 同名无归属时仅放行池主核对过的完整端点，名称单独不能授权。
-        if (task["status"] == "needs_reconcile" and task.get("last_reason") == "identity_conflict"
-                and att.get("session_name") == name and endpoint and att.get("manual_endpoint") == endpoint):
+        if _manual_conflict_matches(task, name, endpoint):
+            if any(x.get("op") == "new" and x.get("op_id") == att.get("op_id") for x in grab.get("pending_outbox", [])):
+                return True
             continue
+        if endpoint and att.get("manual_endpoint") == endpoint:
+            return True
         pending.append(att)
-    pending.extend(x.get("payload") or {} for x in grab.get("pending_outbox", []) if not (x.get("payload") or {}).get("manual_stop"))
-    return name in grab["recently_stopped"] or any(
+    for entry in grab.get("pending_outbox", []):
+        payload = entry.get("payload") or {}
+        if (entry.get("op") == "stop" and payload.get("manual_stop") is True
+                and grab.get("manual_stops", {}).get(entry.get("op_id")) == payload):
+            continue
+        pending.append(payload)
+    stopped = grab["recently_stopped"]
+    if name in stopped or (valid_endpoint(endpoint) and web_session_key(endpoint) in stopped):
+        return True
+    return any(
         p.get("session_name") == name or (endpoint and p.get("endpoint") == endpoint) for p in pending)
 
 
@@ -1794,8 +1837,8 @@ def manual_sessions(pid, grab, pstat, *, conn=None, targets=None, owner=False):
             continue
         stopping = pending_manual_stop(grab, name, item.get("endpoint"))
         allowed = (ready and not stopping and valid_endpoint(item.get("endpoint")) and not item.get("local_busy")
-                   and not manual_stop_conflict(grab, name, "") and not manual_stop_conflict(grab, name, item["endpoint"])
-                   and not (web and web_adoption_blocked(item, grab, pstat)))
+                   and not (web_adoption_blocked(item, grab, pstat) if web else
+                            manual_stop_conflict(grab, name, "") or manual_stop_conflict(grab, name, item["endpoint"])))
         items.append(dict(name=name, session_name="" if web else name, source="web" if web else "cli",
                           adoptable=bool(allowed),
                           accel=item.get("accel") or "CPU", high_mem=bool(item.get("high_mem")),

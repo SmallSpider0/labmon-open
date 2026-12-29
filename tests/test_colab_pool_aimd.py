@@ -110,6 +110,67 @@ class ColabConcurrencyTest(MediumTest):
     def start(self):
         return CP.record_attempt_start(self.pid, "proj-a", "jobs.txt", "j0", host_id="vm-a", t=T0)
 
+    def test_waiting_uses_only_remaining_slots_and_never_counts_as_inflight(self):
+        self.config(max_concurrent=2, targets=["T4"])
+        self.start()
+        op, = self.tick(0)
+        self.ack(op, 1, http_code=412)
+        for dt in range(2, 10):
+            self.assertFalse(self.tick(dt))
+        tasks = self.view(10)["tasks"]
+        self.assertEqual([(t["id"], t["status"]) for t in tasks], [(op["task_id"], "waiting")])
+        self.assertEqual(CP.next_colab_grab_due_at(T0 + 10), T0 + 31)
+        self.assertEqual(self.tick(31)[0]["task_id"], op["task_id"])
+
+    def test_shrinking_preserves_existing_intents_without_adding_more(self):
+        for dt in range(130, 133):
+            self.assertFalse(CP.colab_grab_tick(self.pid, t=T0 + dt)["pools"][self.pid]["dispatched"])
+        original = [t["id"] for t in self.view(133)["tasks"]]
+        self.assertEqual(len(original), 3)
+        self.config(max_concurrent=1)
+        dispatched, = self.tick(134)
+        self.assertIn(dispatched["task_id"], original)
+        self.assertCountEqual([t["id"] for t in self.view(134)["tasks"]], original)
+        self.assertFalse(self.tick(135))
+        self.assertIsNone(CP.next_colab_grab_due_at(T0 + 135))
+
+    def test_ready_hardware_can_pass_cooling_intents(self):
+        self.config(max_concurrent=1, targets=["T4"])
+        self.ack(self.tick(0)[0], 1, http_code=412)
+        CP.queue_add(self.owner, "proj-a", self.pid, "jobs.txt", ["cpu | echo ok # gpu=CPU"], t=T0 + 2)
+        self.assertEqual(CP.next_colab_grab_due_at(T0 + 2), T0 + 2)
+        self.assertEqual(self.view(2)["next_check_at"], T0 + 2)
+        self.assertEqual(self.tick(2)[0]["accel"], "CPU")
+        self.assertFalse(any(t["status"] == "waiting" for t in self.view(2)["tasks"]))
+        self.assertEqual(self.pool()["job_counts"]["queued"], 6)
+
+    def test_removed_job_no_longer_blocks_single_slot(self):
+        self.config(max_concurrent=1, targets=["T4"])
+        self.ack(self.tick(0)[0], 1, http_code=412)
+        CP.queue_rm(self.owner, "proj-a", self.pid, "jobs.txt", ["j0"], t=T0 + 2)
+        CP.queue_add(self.owner, "proj-a", self.pid, "jobs.txt", ["cpu | echo ok # gpu=CPU"], t=T0 + 2)
+        self.assertEqual(CP.next_colab_grab_due_at(T0 + 2), T0 + 2)
+        self.assertEqual(self.tick(2)[0]["accel"], "CPU")
+        self.assertFalse(any(t["status"] == "waiting" for t in self.view(2)["tasks"]))
+
+    def test_expired_intent_frees_slot_in_same_tick(self):
+        self.config(max_concurrent=1, targets=["T4"])
+        CP.update_colab_grab_settings(self.pid, {"default_wait_h": 1}, who=self.owner, t=T0)
+        old, = self.tick(0)
+        self.ack(old, 1, http_code=412)
+        new, = self.tick(3601)
+        self.assertNotEqual(old["task_id"], new["task_id"])
+        view = self.view(3601)
+        self.assertEqual([t["status"] for t in view["tasks"]], ["submitting"])
+        self.assertEqual([(t["id"], t["status"]) for t in view["history"]], [(old["task_id"], "expired")])
+
+    def test_ineligible_intent_stays_paused_while_other_hardware_runs(self):
+        self.config(max_concurrent=1, targets=["T4"])
+        self.ack(self.tick(0)[0], 1, http_code=400, error_kind="ineligible")
+        CP.queue_add(self.owner, "proj-a", self.pid, "jobs.txt", ["cpu | echo ok # gpu=CPU"], t=T0 + 2)
+        self.assertEqual(self.tick(2)[0]["accel"], "CPU")
+        self.assertCountEqual([t["status"] for t in self.view(2)["tasks"]], ["paused", "submitting"])
+
     def test_new_intent_ignores_previous_random_check(self):
         self.assertEqual(len(self.tick(0)), 1)
         self.assertGreater(self.view()["next_check_at"], T0 + 1)

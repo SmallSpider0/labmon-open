@@ -2216,10 +2216,10 @@ module.exports = function register(ctx) {
     ok(!!drwTryMatch && drwTryMatch[0].includes(" disabled") && drwTryMatch[0].includes("处于 Colab 限流冷却中"),
       "限流冷却中抽屉「立即试抢」必须与主卡一致禁用并带限流原因提示");
 
-    // 共享动作规格函数直接断言：供给端未完成启动核对时也禁用
+    // 共享动作规格函数直接断言：供给端正在确认实例时也禁用
     const actsUnrec = run(C, 'colabGrabActions({id: "t1", status: "waiting"}, {canManage: true, leaseFrozen: false, rateLimitUntil: null, providerOnline: true, providerReconciled: false, busy: false, now: D.generated})');
-    ok(actsUnrec[0]?.id === "try_now" && actsUnrec[0]?.disabled === true && actsUnrec[0]?.reason === "本机供给端尚未完成启动核对",
-      "供给端未完成启动核对时共享动作规格应禁用立即试抢");
+    ok(actsUnrec[0]?.id === "try_now" && actsUnrec[0]?.disabled === true && actsUnrec[0]?.reason === "供给端正在确认运行实例",
+      "供给端正在确认实例时共享动作规格应禁用立即试抢");
 
     // 2. default_wait_h 三态回显（null -> "0"、undefined/缺失 -> "0"、24 -> "24"）与保存保留 null（同时兼容旧快照 min_min 回退）
     const cfgNull = run(C, 'colabGrabSyncCfg({grab: {settings: {interval_s: 180, default_wait_h: null}}})');
@@ -3059,6 +3059,10 @@ module.exports = function register(ctx) {
     const probing = {...firstFailure, provider_status: "reconciling", supply_alert: "reconciling"};
     ok(meta(probing).label === "正在确认运行状态" && meta(probing).showBanner, "连续失败同时显示确认徽标和横幅");
     ok(meta(probing).sessionHint.includes("连接抖动"), "连续失败展示归一化脱敏短因");
+    const checking = {...probing, provider_info: {online: true, reconciled: false}};
+    ok(meta(checking).title === "正在确认运行实例", "持续在线时使用中性核对标题");
+    const held = meta({...checking, supply_alert: "rescuing", rescue_count: 1});
+    ok(held.extra.includes("正在确认运行实例") && !held.extra.includes("重连"), "抢救横幅的附加说明与核对标题一致");
     const ambiguous = {sessions_ambiguous: true, unnamed_session_count: 2};
     const banner = info => run(C, `colabSupplyBanner(${JSON.stringify({...probing, provider_info: info})}, ${now})`);
     has(banner(ambiguous), "未命名会话（?）");
@@ -3098,7 +3102,8 @@ module.exports = function register(ctx) {
     has(hOff, 'data-colab-supply="colab:offrisk" data-supply-kind="offline_risk"', "离线有卡池应渲染计费风险横幅");
     has(hOff, "仍有 2 张托管卡可能计费，已暂停新派单");
     has(hRec, 'data-colab-supply="colab:reconcile" data-supply-kind="reconciling"', "恢复确认池应渲染正在确认横幅");
-    has(hRec, "本机已重连，正在确认运行实例");
+    has(hRec, "正在确认运行实例");
+    ok(!hRec.includes("已重连"), "在线核对不能推断供给端刚重连");
     has(hMemPage, 'data-colab-supply="colab:memberoff" data-supply-kind="offline_frozen"', "普通成员视角离线池应渲染温和离线提示");
     has(hMemPage, "新任务暂停派发，当前排队记录已保留");
     // 自动恢复型 provider_frozen 严禁展示人工解冻按钮，且禁用立即试抢和收编

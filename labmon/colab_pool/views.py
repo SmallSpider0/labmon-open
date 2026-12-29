@@ -29,7 +29,7 @@ from .model import (
     card_slots, slot_resources, ColabPoolError, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
     _concurrency_summary, _card_attempt_id, _card_attempts, _card_submitter, _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
     _provider_row, canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_entry, is_colab_pool_id,
-    CREATE_CONFLICTS, manual_endpoint_short,
+    CREATE_CONFLICTS, manual_endpoint_short, web_replacement_task,
     manual_sessions, session_key, unnamed_session_count, effective_cap, is_quiet_reconciling_task, lease_work_dir, normalize_colab_grab_settings, normalize_colab_targets, task_targets, target_allowed,
 )
 from .pools import (
@@ -2525,11 +2525,17 @@ def colab_pools_sig(user: str) -> tuple[Any, ...]:
     return (DB.colab_sig(), viewer_pools_sig(user), file_sig(lf) if lf is not None else None)
 
 
-def _manual_capacity(conn, pid, grab, now, limit, manual):
+def _manual_capacity(conn, pid, grab, now, limit, manual, status=None):
     web = [s for s in manual if s["source"] == "web" and s["adoptable"]]
-    if web and (not conn or _occupied_pool_slots_in_conn(conn, pid, grab, now) >= effective_cap(limit, grab)):
+    if not web:
+        return
+    from .. import agent as AG
+    cap = effective_cap(limit, grab)
+    occupied = _occupied_pool_slots_in_conn(conn, pid, grab, now) if conn else cap + 1
+    if occupied >= cap:
+        status = status or AG.provider_status(pid, t=now)
         for item in web:
-            item["adoptable"] = False
+            item["adoptable"] = occupied == cap and bool(web_replacement_task(grab, status, item.get("endpoint")))
 
 
 def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None = None) -> dict[str, Any]:
@@ -2565,7 +2571,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
         if is_own:
             progress["web_guide"] = _web_guide(conn, pid, pstate, grab, targets, row[3] if row else 0, now,
                                                summary["provider_online"], pstat["reconciled"], summary["provider_frozen"], manual)
-        _manual_capacity(conn, pid, grab, now, row[3] if row else 0, manual)
+        _manual_capacity(conn, pid, grab, now, row[3] if row else 0, manual, pstat)
     sessions = pstat.get("sessions") or []
     prov_on = bool(summary["provider_online"])
     frozen = bool(grab.get("lease_frozen"))

@@ -896,6 +896,29 @@ def _clear_create_conflict(task, att):
         att.pop("manual_accel", None)
 
 
+def _resolve_create(grab, task, ts, action):
+    """撤销原指令并保留去重结论，迟到的创建回执不能再登记第二张卡。"""
+    cur_att_op = (task.get("attempt") or {}).get("op_id")
+    if cur_att_op:
+        _queue_cancel_in_tx(grab, cur_att_op)
+        # 先对账、后收到原回执时也要去重。任务换轮后仍能补发原操作的结论。
+        if cur_att_op not in grab["processed_ops"]:
+            _record_processed_op(grab, cur_att_op, "new", dict(action=action, task_id=task["id"]), ts)
+        if processed := grab["processed_ops"].get(cur_att_op):
+            processed["resolved"] = True
+
+
+def confirm_web_adoption(grab, task, now):
+    """池主明确认领唯一疑点后，由收编卡接替占用。既不判申请失败，也不伪造创建凭证。"""
+    ts = round(now)
+    _resolve_create(grab, task, ts, "adopted")
+    _clear_create_conflict(task, task["attempt"])
+    _queue_cancel_in_tx(grab, task.pop("reconcile_op_id", None))
+    task.pop("reconcile_warned", None)
+    task["attempt"].update(stage="adopted", reconciled_at=ts)
+    task.update(status="done", done_at=ts, updated_at=ts, rev=task["rev"] + 1, last_note="池主已收编网页实例")
+
+
 def _restore_waiting(conn, pid, task, grab, att, ts) -> bool:
     """确认未开卡后，用当前池配置替换旧申请的档位快照；同档连续超时/瞬态时短冷却该档。"""
     att_target = att if (isinstance(att, Mapping) and att.get("accel")) else task.get("matched_target")
@@ -942,7 +965,7 @@ def _manual_create_conflict(task, reason, ts, endpoint=None, accel=None):
         detail = f"（{label}）" if label else ""
         action = "（收编或停掉）" if short else ""
         note = (f"申请 {target or '实例'} 期间新出现未命名的网页实例{detail}，无法确认是本次申请的还是池主手动开的。"
-                f"请池主确认归属{action}后点「重新核对」")
+                f"请池主确认归属{action}，系统会自动核对。也可点「重新核对」")
     changed = (task.get("last_reason"), att.get("manual_endpoint"), att.get("manual_accel"), task.get("last_note")) != (
         reason, endpoint, accel, note)
     if changed:
@@ -1085,14 +1108,7 @@ def _reconcile_task_with_sessions_in_tx(
     ):
         return _manual_create_conflict(task, "anonymous_endpoint", ts, endpoint=endpoint, accel=accel)
 
-    # 完整可信快照确认不存在且非在途：先作废未领取的旧 new 指令，再安全重置回 waiting 并清理旧尝试取消标志
-    if cur_att_op:
-        _queue_cancel_in_tx(grab, cur_att_op)
-        # 先对账、后收到原回执时也要去重。任务换轮后仍能补发原操作的结论。
-        if cur_att_op not in grab["processed_ops"]:
-            _record_processed_op(grab, cur_att_op, "new", dict(action="reset_waiting", task_id=task["id"]), ts)
-        if processed := grab["processed_ops"].get(cur_att_op):
-            processed["resolved"] = True
+    _resolve_create(grab, task, ts, "reset_waiting")
     was_warned = bool(task.get("reconcile_warned"))
     prev_reason = str(task.get("last_reason") or "")
     fail_kind = str(att.get("failure_kind") or "").strip().lower()

@@ -34,7 +34,7 @@ from .model import (
     ColabPoolError, DEFAULT_IDLE_RELEASE_S, GRAB_412_COOL_S, GRAB_429_BASE_S, GRAB_429_CAP_S, GRAB_DEFAULT_SETTINGS,
     GRAB_RECONCILE_ATTENTION_GRACE_S, GRAB_STOP_ALERT_STREAK, GRAB_STOP_RETRY_BASE_S, GRAB_STOP_RETRY_CAP_S, GRAB_SUBMIT_TIMEOUT_S, _ACCEL_CANON,
     tier_eligible, grab_web_guide_state, manual_stoppable, pending_manual_stop, manual_stop_conflict,
-    anonymous_baseline, CREATE_CONFLICTS, is_quiet_reconciling_task, session_index, web_session_key, web_binding, adopted_binding, web_candidate, web_adoption_blocked, valid_endpoint, session_changes_blocked,
+    anonymous_baseline, CREATE_CONFLICTS, is_quiet_reconciling_task, session_index, web_session_key, web_binding, adopted_binding, web_candidate, web_adoption_blocked, web_replacement_task, valid_endpoint, session_changes_blocked,
     _is_sample_before_provider_baseline,
     _probe_delay, effective_cap, _record_session_cap, _ack_provider_baseline, _actor_name, _clean_str,
     _clear_tier_transient_streak, _has_provider_baseline, _json_loads_dict,
@@ -57,7 +57,7 @@ from .provider import (
 )
 from .guard import supply_blocked
 from .sessions import (
-    _converge_allocated_session_in_tx, _inspect_orphaned_and_idle_cards_in_tx,
+    confirm_web_adoption, _converge_allocated_session_in_tx, _inspect_orphaned_and_idle_cards_in_tx,
     _reconcile_task_with_sessions_in_tx, _sync_warm_cards_from_sessions,
 )
 
@@ -682,7 +682,6 @@ def _tick_pool_timeouts_and_absorb_in_tx(
         changed = True
     # 清理已不在 queued 状态的 suppressed_jobs
     sup_map = grab.get("suppressed_jobs") or {}
-    sup_jids: set[int] = set()
     if sup_map:
         q_jids = context.jobs.keys() if context.loaded else {
             int(r[0]) for r in conn.execute("SELECT job_id FROM colab_jobs WHERE pool_id = ? AND status = 'queued'", (pid,)).fetchall()
@@ -691,24 +690,13 @@ def _tick_pool_timeouts_and_absorb_in_tx(
             if not k.isdigit() or int(k) not in q_jids:
                 sup_map.pop(k, None)
                 changed = True
-            else:
-                sup_jids.add(int(k))
-
-    has_reconcile_block = any(t.get("status") == "needs_reconcile" for t in grab["tasks"])
     occupied = _new_occupancy(conn, pid, grab, now, pstat)
-    if occupied is None or occupied >= max_c or has_reconcile_block or grab.get("lease_frozen"):
-        return changed, occupied
-    active_task_jids = {
-        int(t["job_id"]) for t in grab["tasks"]
-        if t.get("status") not in FG.TERMINAL_STATUSES and isinstance(t.get("job_id"), int)
-    }
-    next_job = _next_queued_job_in_conn(
-        conn, pid, grab=grab, targets=targets, context=context,
-        exclude_job_ids=bound_jids | active_task_jids | sup_jids,
-        include_inflight_grabs=True,
-        board_jobs=board_jobs,
-        now=now,
-    )
+    next_job, displaced = _plan_enqueue(conn, pid, grab, targets, now, occupied, max_c, board_jobs, context,
+                                        bound_jids, online=prov_online)
+    for task in displaced:
+        task.update(status="cancelled", updated_at=ts, done_at=ts, rev=task["rev"] + 1,
+                    last_note="已按当前排位让出抢卡名额")
+        changed = True
     if next_job is not None:
         wait_h = (grab.get("settings") or {}).get("default_wait_h", GRAB_DEFAULT_SETTINGS["default_wait_h"])
         exp_at = (ts + int(wait_h) * 3600) if wait_h else None
@@ -739,6 +727,54 @@ def _tick_pool_timeouts_and_absorb_in_tx(
     return changed, occupied
 
 
+def _retry_due(grab, occupied, now):
+    return (grab.get("next_check_at") or 0) <= now or occupied == grab.get("detected_cap")
+
+
+def _plan_enqueue(conn, pid, grab, targets, now, occupied, max_c, board_jobs, context, bound=(), *, plan=None, online=True):
+    """只限制自动建单。守候没有预留卡或 CU，不得加入派发和签租的实占。"""
+    tasks = grab["tasks"]
+    if (occupied is None or occupied >= max_c or grab.get("lease_frozen")
+            or any(t.get("status") == "needs_reconcile" for t in tasks)):
+        return None, ()
+    waiting = [t for t in tasks if t.get("status") == "waiting" and not FG.is_expired(t, now)]
+    need = occupied + len(waiting) + 1 - max_c
+    if need > 0 and (not online or (grab.get("rate_limit_until") or 0) > now):
+        return None, ()
+    excluded = {t.get("job_id") for t in tasks if t.get("status") not in FG.TERMINAL_STATUSES}
+    excluded.update(bound)
+    excluded.update(int(k) for k in grab.get("suppressed_jobs", {}) if k.isdigit())
+    if plan is None:
+        plan = _queue_plan_in_conn(conn, pid, grab=grab, targets=targets, context=context, board_jobs=board_jobs, now=now)
+    else:
+        plan = [j for j in plan if j["eligible"]]
+    def ready(job):
+        return _select_next_colab_tier(job["targets"], grab, now)[0] is not None
+
+    first = next((j for j in plan if j["job_id"] not in excluded and ready(j)), None)
+    if need <= 0:
+        return first or next((j for j in plan if j["job_id"] not in excluded), None), ()
+    if not first:
+        return None, ()
+    # 缩容后仍有能派发的历史守候时，先消化积压，不为新单成批撤回。
+    waiting_ids = {t.get("job_id") for t in waiting}
+    ranks = {j["job_id"]: j["fair_rank"] for j in plan if j["job_id"] in waiting_ids and ready(j)}
+    if need > 1 and ranks:
+        return None, ()
+    # 当轮有更优候选才让位。只结束自动守候，原作业仍排队，不碰在途或暂停项。
+    due = _retry_due(grab, occupied, now)
+    displaced = []
+    for task in reversed(_ordered_intents(waiting, plan)):
+        jid = task.get("job_id")
+        if not isinstance(jid, int) or _mapping_or_empty(task.get("attempt")).get("submit_sent"):
+            continue
+        if jid not in ranks or (due and ranks[jid] > first["fair_rank"]):
+            displaced.append(task)
+            if len(displaced) == need:
+                return first, displaced
+    return None, ()
+
+
 @dataclass
 class _NewPlan:
     """派发与倒计时共享同一份只读决策，只有节拍会执行状态变更。"""
@@ -761,6 +797,7 @@ def _plan_new(
     *, prov_online: bool, occupied: int | None, max_c: int,
     board_jobs: Mapping[tuple[str, str], Mapping[str, Any]] | None,
     context: _QueueRound | None = None,
+    preview_enqueue: bool = False,
 ) -> _NewPlan:
     nxt = grab.get("next_check_at")
     waiting = [t for t in grab["tasks"] if t.get("status") == "waiting" and not FG.is_expired(t, now)]
@@ -775,15 +812,22 @@ def _plan_new(
         blocked_until = max(blocked_until, grab["next_probe_at"])
     if blocked_until > now:
         return _NewPlan(blocked_until, skip=True)
-    due = nxt is None or now >= nxt or occupied == grab.get("detected_cap")
+    due = _retry_due(grab, occupied, now)
+    if board_jobs is None:
+        board_jobs = _prefetch_board_deps_for_pool(pid, now)
+    plan = _queue_plan_in_conn(conn, pid, grab=grab, board_jobs=board_jobs, now=now, include_blocked=True, targets=targets, context=context)
+    if preview_enqueue:
+        # 只读预演同一轮的补位，后续与真实派发共用档位、预算和重试判定。
+        candidate, displaced = _plan_enqueue(conn, pid, grab, targets, now, occupied, max_c, board_jobs, context, plan=plan)
+        if candidate:
+            removed = {t["id"] for t in displaced}
+            waiting = [t for t in waiting if t["id"] not in removed]
+            waiting.append({"job_id": candidate["job_id"]})
     if not due:
         # 只放行首枪，不能借新意图提前重试排在前面的旧任务。
         waiting = [t for t in waiting if not _try_count(t)]
         if not waiting:
             return _NewPlan(nxt, skip=True)
-    if board_jobs is None:
-        board_jobs = _prefetch_board_deps_for_pool(pid, now)
-    plan = _queue_plan_in_conn(conn, pid, grab=grab, board_jobs=board_jobs, now=now, include_blocked=True, targets=targets, context=context)
     by_id = {j["job_id"]: j for j in plan}
     decision = _NewPlan(nxt, first_only=not due)
     cool_untils: list[float] = []
@@ -845,7 +889,7 @@ def _visible_next_check(conn: sqlite3.Connection | None, pid: str, grab: Mapping
         return None
     if conn is None or not any(t.get("status") == "waiting" for t in grab["tasks"]):
         return grab.get("next_check_at")
-    plan = _plan_new(conn, pid, grab, targets, now, prov_online=online, board_jobs=None,
+    plan = _plan_new(conn, pid, grab, targets, now, prov_online=online, board_jobs=None, preview_enqueue=True,
                      occupied=_new_occupancy(conn, pid, grab, now),
                      max_c=effective_cap(configured, grab, new_at=now))
     if plan.choice is None and plan.next_check is not None and plan.next_check <= now:
@@ -889,17 +933,9 @@ def next_colab_grab_due_at(now: float | None = None) -> float | None:
             occupied = _new_occupancy(conn, pid, grab, cur, pstat)
             if occupied is None or occupied >= max_c:
                 continue
-            sup_jids = {int(k) for k in (grab.get("suppressed_jobs") or {}) if str(k).isdigit()}
-            active_jids = {
-                int(t["job_id"]) for t in grab["tasks"]
-                if t.get("status") not in FG.TERMINAL_STATUSES and isinstance(t.get("job_id"), int)
-            }
-            board_jobs = _prefetch_board_deps_for_pool(pid, cur)
-            if _next_queued_job_in_conn(
-                conn, pid, grab=grab, targets=targets,
-                exclude_job_ids=active_jids | sup_jids, include_inflight_grabs=True,
-                board_jobs=board_jobs, now=cur,
-            ) is not None:
+            candidate, _ = _plan_enqueue(conn, pid, grab, targets, cur, occupied, max_c,
+                                         _prefetch_board_deps_for_pool(pid, cur), _QueueRound())
+            if candidate:
                 due_list.append(cur)
         return min(due_list) if due_list else None
 
@@ -1641,6 +1677,9 @@ def _handle_stop_ack(
         manual = grab.get("manual_stops", {}).pop(op_id, None)
         if manual:
             confirmed = confirmed and sname == manual["session_name"] and body.get("endpoint") == manual["endpoint"]
+            if confirmed and manual.get("source") == "web":
+                # 回执先封住旧列表上的操作。原申请仍保留占用，等完整新采样确认消失后再解冻。
+                _mark_session_stopped_in_tx(grab, sname, now, pid=pid, stop_base=_ack_provider_baseline(pid, grab, body))
             out = dict(manual_stop=True, confirmed=confirmed, session_name=manual["session_name"])
         elif op_id.startswith("manual-stop-"):
             return {"ignored": True}
@@ -2009,7 +2048,7 @@ def handle_provider_ack(
 def _manual_target(pid, grab, requested, endpoint, now, *, stopping=False):
     """收编和停卡在写事务内重读最新心跳，按名称和端点核实同一实例。"""
     from .. import agent as AG
-    status = AG.provider_status(pid, t=now)
+    status = AG.provider_status(pid, t=now, strict_read=True)
     sessions = status.get("sessions") or []
     if (not (status["online"] and status["reconciled"] and status.get("sessions_complete"))
             or status.get("provider_frozen") or grab.get("lease_frozen")):
@@ -2042,14 +2081,14 @@ def _manual_target(pid, grab, requested, endpoint, now, *, stopping=False):
                 sample_seq=status.get("sample_seq"), observed_at=status.get("observed_at")):
             raise ColabPoolError(409, "网页实例需要完整的新鲜采样")
         if existing and web_binding(name, existing) and is_pool_owned_session(name, grab, pool_id=pid):
-            return name, live
+            return name, live, status
         if not web_candidate(live):
             raise ColabPoolError(409, "请选择在线的网页 GPU 实例")
         if not stopping and web_adoption_blocked(live, grab, status):
             raise ColabPoolError(409, "实例已有在途操作或身份冲突")
     if stopping and not pending_manual_stop(grab, name, ep) and not manual_stoppable(live, grab, status):
         raise ColabPoolError(409, "请核对实例端点、托管状态与在途操作")
-    return name, live
+    return name, live, status
 
 
 def stop_manual_session(pool_id, session_name="", *, endpoint=None, who, t=None):
@@ -2072,7 +2111,7 @@ def stop_manual_session(pool_id, session_name="", *, endpoint=None, who, t=None)
         if not row:
             raise ColabPoolError(404, "未找到该池")
         ps, grab = _pool_grab(row)
-        name, live = _manual_target(pid, grab, requested, endpoint, now, stopping=True)
+        name, live, _ = _manual_target(pid, grab, requested, endpoint, now, stopping=True)
         ep = live.get("endpoint")
         oid = pending_manual_stop(grab, name, ep)
         repeated = bool(oid)
@@ -2106,6 +2145,8 @@ def adopt_manual_session(
         raise ColabPoolError(400, "endpoint 格式无效")
     if requested == "?" or (not requested and not endpoint):
         raise ColabPoolError(400, "请提供 CLI 会话名或网页实例端点")
+    if not requested and not _actor_name(who):
+        raise ColabPoolError(403, "仅池主可收编网页实例")
     if not requested and (host_id or instance_id):
         raise ColabPoolError(400, "网页实例身份由看板分配")
     now = util.now() if t is None else float(t)
@@ -2128,7 +2169,7 @@ def adopt_manual_session(
         assert row is not None
         pstate, grab = _pool_grab(row)
         targets = _pool_effective_targets(row, grab)
-        sname, live_sess = _manual_target(pid, grab, requested, endpoint, now)
+        sname, live_sess, status = _manual_target(pid, grab, requested, endpoint, now)
         web = not requested
 
         # 严禁手工收编正在自动抢卡/对账中的在途会话
@@ -2154,6 +2195,10 @@ def adopt_manual_session(
             eff_hid = _clean_str(host_id, "host_id", 64) if host_id else (str(live_sess.get("host_id") or "") or _new_host_id_for_session(sname))
             eff_iid = _clean_str(instance_id, "instance_id", 64) if instance_id else (str(live_sess.get("instance_id") or "") or f"inst-{secrets.token_hex(5)}")
             if web:
+                # 仅池主明确收编才可接替原预留。容量检查或后续登记失败，整个事务回滚。
+                replacement = web_replacement_task(grab, status, live_sess["endpoint"])
+                if replacement:
+                    confirm_web_adoption(grab, replacement, now)
                 _check_pool_capacity_in_tx(conn, pid, eff_hid, now, grab=grab)
             open_att = conn.execute(
                 "SELECT attempt_id, status FROM colab_attempts WHERE host_id = ? AND status IN ('running', 'stopping') LIMIT 1",
@@ -2367,7 +2412,7 @@ def control_colab_grab_task(
         from .. import agent as AG
         pstat = AG.provider_status(pid, t=now)
         if not (pstat.get("online") and pstat.get("reconciled")):
-            raise ColabPoolError(409, "本机供给端未连入或尚未完成启动核对，暂不可立即试抢")
+            raise ColabPoolError(409, "供给端离线或正在确认运行实例，暂不可立即试抢")
 
     deps = _prefetch_board_deps_for_pool(pid, now) if action == "try_now" and not tid else None
     with DB.colab_write_tx(f"Colab 池抢卡 {action}") as conn:
