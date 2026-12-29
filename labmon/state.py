@@ -7,7 +7,7 @@
 
 - 按文件缓存读出的内容：file_sig 判文件变没变（来自 worker.pure）；
 - JSON 状态文件：load_json、cached_json（按路径与 file_sig 缓存顶层字典并返回浅拷贝，防调用方污染）、save_json（原子写入 write_atomic：先写临时文件再改名，读的一方不会读到半截）、snapshot（委托 cached_json）；
-- JSONL（逐行记录，供 tell / series / disk / fleet 等低频纯文件使用）：parse_rows（来自 worker.pure.parse_jsonl）、load_rows、iter_rows（流式逐行读取不驻留内存）、read_rows_since（单调追加文件尾部逆向窗口读取）、cached_rows / cached_rows_state（按路径与 file_sig 增量 seek(offset) 追读缓存，带槽位与总原始字节预算及顶层 key intern）、append_rows / append_row（按保留期修剪；续写的进程内互斥按路径）。
+- JSONL（逐行记录，供 tell / series / disk / fleet 等低频纯文件使用）：parse_rows（来自 worker.pure.parse_jsonl）、load_rows、iter_rows（流式逐行读取不驻留内存）、read_rows_since / cached_rows_since（逆向窗口读取与增量滑窗）、cached_rows / cached_rows_state（按路径与 file_sig 增量 seek(offset) 追读缓存，带槽位与总原始字节预算及顶层 key intern）、append_rows / append_row（按保留期修剪；续写的进程内互斥按路径）。
   高频热表（events / hostlog / usage / history）已迁入内置 SQLite WAL（labmon/store.py）。
 """
 from __future__ import annotations
@@ -23,9 +23,9 @@ import secrets
 import sys
 import threading
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Mapping, Optional, OrderedDict as OrderedDictType, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Mapping, NamedTuple, Optional, OrderedDict as OrderedDictType, Tuple, Union
 
-from .worker.pure import file_sig, parse_jsonl as parse_rows, read_jsonl_from as _read_jsonl_from  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import file_sig, parse_jsonl as parse_rows, read_jsonl_from as _read_jsonl_from, scan_jsonl  # noqa: F401 — 与 worker 共用唯一实现
 
 # JSONL 各类事件与快照字段由调用方定义。类型别名在远端 3.8 导入时也会求值。
 _JsonRow = Dict[str, Any]
@@ -206,83 +206,149 @@ def iter_rows(path: Path) -> Iterator[_JsonRow]:
         return
 
 
-def read_rows_since(path: Path, since: float, *, ts_key: str = "t", slack: float = 3600.0) -> List[_JsonRow]:
-    """仅适用于按 ts_key 基本单调追加的 JSONL 尾部窗口读取（唯一实现，#530）：
-    - 小文件（<= 64 KiB）直接顺读；
-    - 大文件从末尾按 64 KiB 块字节级逆向扫描，按 b"\\n" 对齐拼接跨块残片（不切断多字节 UTF-8 与半行），
-      遇到有效数值时间戳 < since - slack 后停止继续往前读块；
-    - 最终仅返回 ts_key >= since 的字典行，并严格保持文件中的正序；坏行与非字典行安全跳过。
-    注意：按开始时间筛选但按结束时间写入的文件（如 usage.jsonl 按 s 筛选）存在任务时长乱序，禁止使用本函数早停。"""
-    def _row_ts(r: object) -> Optional[float]:
-        if not isinstance(r, dict):
-            return None
-        v = r.get(ts_key)
-        if isinstance(v, (int, float)) and not isinstance(v, bool):
-            return float(v)
-        return None
+def _timestamp(row: _JsonRow, key: str, default: float = 0.0) -> float:
+    v = row.get(key)
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else default
 
-    try:
-        with open(path, "rb") as fh:
-            size = os.fstat(fh.fileno()).st_size
-            if size <= 0:
-                return []
-            if size <= _TAIL_CHUNK_BYTES:
-                data = fh.read()
-                out: List[_JsonRow] = []
-                for r in parse_rows(data.decode("utf-8", errors="replace")):
-                    if not isinstance(r, dict):
-                        continue
-                    tv = _row_ts(r)
-                    if (tv if tv is not None else 0.0) >= since:
-                        out.append(r)
-                return out
-            cutoff_stop = since - slack
-            pos = size
-            carry = b""
-            blocks: List[List[_JsonRow]] = []
-            while pos > 0:
-                start = max(0, pos - _TAIL_CHUNK_BYTES)
-                fh.seek(start)
-                buf = fh.read(pos - start) + carry
-                pos = start
-                if pos > 0:
-                    nl = buf.find(b"\n")
-                    if nl < 0:
-                        carry = buf
-                        continue
-                    carry = buf[:nl]
-                    chunk = buf[nl + 1:]
-                else:
-                    carry = b""
-                    chunk = buf
-                if not chunk:
+
+def _reverse_window(path: Path, size: int, since: float, key: str, slack: float):
+    """按完整行逆向读块，保留原始字节数。只对基本有序的日志早停，发现逆序则继续向前。"""
+    pos = offset = size
+    carry = b""
+    tail: _Rows = ()
+    items: List[Tuple[_JsonRow, int]] = []
+    ordered, oldest = True, math.inf
+    with open(path, "rb") as fh:
+        while pos:
+            start = max(0, pos - _TAIL_CHUNK_BYTES)
+            fh.seek(start)
+            buf = fh.read(pos - start) + carry
+            pos = start
+            cut = buf.find(b"\n") + 1 if pos else 0
+            if pos and not cut:
+                carry = buf
+                continue
+            carry, block = buf[:cut], buf[cut:]
+            if not block:
+                continue
+            if not block.endswith(b"\n"):
+                end = block.rfind(b"\n") + 1
+                offset -= len(block) - end
+                _, _, tail = _parse_jsonl_chunk(block[end:], offset)
+                block = block[:end]
+            for line in reversed(block.split(b"\n")):
+                if not line:
                     continue
-                block: List[_JsonRow] = []
-                hit_older = False
-                for raw_line in chunk.split(b"\n"):
-                    if not raw_line:
+                for row in parse_rows(line.decode("utf-8", errors="replace")):
+                    if not isinstance(row, dict):
                         continue
-                    try:
-                        r = json.loads(raw_line.decode("utf-8", errors="replace"))
-                    except ValueError:
-                        continue
-                    if not isinstance(r, dict):
-                        continue
-                    tv = _row_ts(r)
-                    if tv is not None and tv < cutoff_stop:
-                        hit_older = True
-                    if (tv if tv is not None else 0.0) >= since:
-                        block.append(r)
-                if block:
-                    blocks.append(block)
-                if hit_older:
-                    break
+                    t = _timestamp(row, key, math.nan)
+                    if math.isnan(t):
+                        t = 0.0
+                        ordered = False
+                    else:
+                        ordered = ordered and t <= oldest
+                        oldest = t
+                    if t >= since:
+                        items.append((row, len(line) + 1))
+            if ordered and oldest < since - slack:
+                break
+    items.reverse()
+    return offset, items, tail, ordered
+
+
+def read_rows_since(path: Path, since: float, *, ts_key: str = "t", slack: float = 3600.0) -> List[_JsonRow]:
+    """基本单调追加的日志窗口。按结束写入、按开始筛选的用量明细禁止早停。"""
+    try:
+        _, items, tail, _ = _reverse_window(path, path.stat().st_size, since, ts_key, slack)
     except OSError:
         return []
-    out = []
-    for blk in reversed(blocks):
-        out.extend(blk)
-    return out
+    return [r for r, _ in items] + [r for r in tail if isinstance(r, dict) and _timestamp(r, ts_key) >= since]
+
+
+class _Window(NamedTuple):
+    sig: _FileSig
+    offset: int
+    coverage_start: float
+    rows: List[Tuple[_JsonRow, int]]
+    tail: _Rows
+    raw_bytes: int
+    ordered: bool
+
+
+_WINDOWS: OrderedDictType[tuple, _Window] = OrderedDict()
+
+
+def _advance_window(path: Path, sig: _FileSig, since: float, key: str, slack: float,
+                    hit: Optional[_Window]) -> Optional[_Window]:
+    if hit and sig == hit.sig and since == hit.coverage_start:
+        return hit
+    if hit and since >= hit.coverage_start and (sig == hit.sig or (
+            sig[0] == hit.sig[0] and sig[1] >= hit.sig[1] and sig[2] > hit.sig[2])):
+        offset, items, tail, ordered = hit.offset, hit.rows, hit.tail, hit.ordered
+        retained = hit.raw_bytes - (hit.sig[2] - offset)
+        if sig != hit.sig:
+            actual, offset, batch, stable = scan_jsonl(path, offset, sig[0])
+            if not stable or actual != sig or batch is None:
+                return None
+            tail = ()
+            if offset < sig[2]:
+                actual, chunk, stable = _read_jsonl_from(path, offset, sig[0])
+                if not stable or actual != sig or chunk is None:
+                    return None
+                _, _, tail = _parse_jsonl_chunk(chunk, offset)
+            items = items.copy()
+            for i, (at, row) in enumerate(batch):
+                end = batch[i + 1][0] if i + 1 < len(batch) else offset
+                if items and _timestamp(items[-1][0], key) > _timestamp(row, key):
+                    ordered = False
+                items.append((row, end - at))
+                retained += end - at
+        if ordered:
+            i = 0
+            while i < len(items) and _timestamp(items[i][0], key) < since:
+                retained -= items[i][1]
+                i += 1
+            if i:
+                items = items[i:]
+        else:
+            items = [pair for pair in items if _timestamp(pair[0], key) >= since]
+            retained = sum(n for _, n in items)
+    else:
+        offset, items, tail, ordered = _reverse_window(path, sig[2], since, key, slack)
+        retained = sum(n for _, n in items)
+    tail = tuple(r for r in tail if isinstance(r, dict) and _timestamp(r, key) >= since)
+    return _Window(sig, offset, since, items, tail, retained + sig[2] - offset, ordered)
+
+
+def cached_rows_since(path: Path, since: float, *, ts_key: str = "t", slack: float = 3600.0) -> List[_JsonRow]:
+    """滑窗返回独立列表，行及嵌套值只读。签名不稳时重试，不发布混合版本。"""
+    key = (os.getpid(), os.path.abspath(path), ts_key, slack)
+    retries = 0
+    while retries < 3:
+        with cache_flight((id(_WINDOWS), key)) as leader:
+            if not leader:
+                continue
+            sig = file_sig(path)
+            with _ROWS_CACHE_LOCK:
+                hit = _WINDOWS.pop(key, None)
+            if sig is None:
+                return []
+            try:
+                win = _advance_window(path, sig, since, ts_key, slack, hit)
+            except OSError:
+                win = None
+            if win is None or file_sig(path) != sig:
+                retries += 1
+                continue
+            if win.raw_bytes <= _ROWS_CACHE_MAX_BYTES:
+                with _ROWS_CACHE_LOCK:
+                    _WINDOWS[key] = win
+                    total = sum(w.raw_bytes for w in _WINDOWS.values())
+                    while len(_WINDOWS) > _ROWS_CACHE_MAX or total > _ROWS_CACHE_MAX_BYTES:
+                        total -= _WINDOWS.popitem(last=False)[1].raw_bytes
+            return [r for r, _ in win.rows] + list(win.tail)
+    return read_rows_since(path, since, ts_key=ts_key, slack=slack)
 
 
 def _intern_rows(rows: List[_JsonRow]) -> _Rows:

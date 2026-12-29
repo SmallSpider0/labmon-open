@@ -2907,7 +2907,7 @@ class ColabSeriesBoundaryTest(MediumTest):
         hid = "vm-demo-only"
         CLP.record_attempt_start(args[2], args[1], args[3], "cpu_sample", host_id=hid, accel="CPU", t=T0 - 7200)
         for t, cpu, anon in ((T0 - 3600, 6, 3), (T0, 2, 1)):
-            OV._series({"id": hid}, {"info": dict(cpu_used=cpu, mem=dict(limit=12, used=9, anon=anon))}, t)
+            OV._series({"id": hid}, {"info": dict(cpu_used=cpu, mem=dict(limit=12, used=9, anon=anon))}, t, sharded=False)
         series = self.series()
         self.assertEqual(series["members"][0]["total_gpu_h"], 0)
         self.assertEqual(series["metrics"]["mem_used"][-2:], [3, 1])
@@ -3104,7 +3104,7 @@ class ColabSeriesBoundaryTest(MediumTest):
                  "jobs": [{"id": "manual", "status": "running", "start_ts": T0 - 3600}]},
                 who="alice", who_role="user", t=T0)
         CLP.record_attempt_start(pid, "proj-a", "q.txt", "train", host_id="colab-live", instance_id="i-live", t=T0 - 1800)
-        OV._series({"id": "colab-live"}, {"info": {"gpus": [{"util": 40}]}}, T0)
+        OV._series({"id": "colab-live"}, {"info": {"gpus": [{"util": 40}]}}, T0, sharded=False)
         ser = self.series()
         self.assertEqual(ser["members"][0]["total_gpu_h"], 1)
         self.assertEqual(ser["summary"]["gpu"]["avg"], 40)

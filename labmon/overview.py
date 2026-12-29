@@ -7,7 +7,7 @@ worker 推演时用它；用户级主机清单的 [sched]（config.sched）写�
         snapshot.json   最近一次的数据        index.html   渲染好的页面（数据内联）
         health.json     各主机连通状态、最近一次见到的容器启动时间、已发过的租期提醒与 worker 异常推送记录
         disk_alerts.json、collect_alerts.json   共享盘与后台采集的异常推送记录
-        series/<主机>.jsonl   每轮一行：内存工作集、各卡显存与利用率、CPU（保留 30 天）
+        series/<主机>/   每轮一行：内存工作集、各卡显存与利用率、CPU（保留 30 天）
         colors.json     项目配色（按出现先后取色，记住后不随顺序变）
         ../labmon.db    SQLite WAL 混合存储：events（保留一年）、hostlog（30 天）、usage（30 天，occupancy 用）与 history（见 store.py）
 
@@ -31,6 +31,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Mapping, NotRequired, Protocol, Sequence, TypedDict, cast
 
+from . import host_series as HS
 from . import plan_view as PV
 from .plan_view import _renew_cut, clean_renew_lane, is_paused_stuck_reason
 from . import agent as AG
@@ -69,7 +70,7 @@ from .health import lease_notice, status_active_projects, up_notice
 from .health import DEPLOY_GRACE_S as DEPLOY_GRACE_S  # noqa: F401 — 兼容导出，唯一定义在 health.py
 from .health import ALERT_COOLDOWN_S, deploying, CollectionSample, alert_step, alert_summary, container_step, dur_notice, host_down_event_msg, host_down_why, lease_deadline, lease_due, lease_end, link_quiet, link_step, worker_alerts
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
-from .state import _lock as _state_lock, append_row, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, write_atomic
+from .state import _lock as _state_lock, load_json, parse_rows, save_json, snapshot, state_dir, write_atomic
 from .store import USAGE_KEEP_S
 from .service import log
 from .worker_history import load_board_hist_resets, resource_history
@@ -675,24 +676,25 @@ def clear_sent(hid: str) -> None:
             DB.delete_host_cursors(hid)
 
 
-def _series(h: Mapping[str, Any], st: dict, t: float) -> list[dict]:
-    """主机曲线（series/<主机>.jsonl，30 天）记这一轮一行，返回近 SHOW_S 的全部行（页面上的点由 _thin 抽稀，gpu_busy 的 24 小时平均用全部行）。"""
+def _series(h: Mapping[str, Any], st: dict, t: float, *, sharded: bool = True) -> list[dict]:
+    """主机曲线（series/<主机>/，30 天）记这一轮一行，返回近 SHOW_S 的全部行（页面上的点由 _thin 抽稀，gpu_busy 的 24 小时平均用全部行）。"""
     info = st["info"]
-    f = state_dir() / "series" / f"{h['id']}.jsonl"
-    f.parent.mkdir(parents=True, exist_ok=True)
+    base, hid = state_dir() / "series", h["id"]
+    temporary = caps_of_entry(h).source == "ephemeral"
+    sharded = sharded and not temporary
     mem, pr, busy = info.get("mem") or {}, info.get("press") or {}, st.get("gpu_busy") or {}
     # mem 是工作集，anon 是收不回的内存（放行与内存闸门看它；旧 worker 没有为 None）
     row = {"t": round(t), "mem": round(mem.get("used", 0), 2) if mem else None, "lim": round(mem.get("limit", 0), 2) if mem else None,
            "anon": round(mem["anon"], 2) if mem.get("anon") is not None else None,
            "cpu": info.get("cpu_used"),
-           **({"cpu_cap": info.get("cpu_quota") or info.get("nproc")} if caps_of_entry(h).source == "ephemeral" else {}),
+           **({"cpu_cap": info.get("cpu_quota") or info.get("nproc")} if temporary else {}),
            # 主机压力（worker 的 info.press；旧 worker 没有为 None）：CPU 被限流的周期 %、共享盘每次读写 ms、本地盘忙 %
            "thr": pr.get("thr"), "nfs": (pr.get("nfs") or {}).get("ms"), "busy": (pr.get("disk") or {}).get("busy"),
            # 各卡 [已用, 总量, 此刻利用率, 吃满程度近 10 分钟平均（worker 的 gpu_busy.m10，只有保活时按 0，#51）, 近 10 分钟占卡率]
            "gpu": [[round(g.get("used") or 0), round(g.get("total") or 0), g.get("util"), (b := busy.get(g.get("uuid")) or {}).get("m10"), b.get("alloc10")]
                    for g in info.get("gpus", []) if not info.get("gpus_stale")]}
-    append_row(f, row, SERIES_KEEP_S, t, 3600)                      # 一小时修剪一次
-    return read_rows_since(f, t - SHOW_S, ts_key="t")
+    HS.append_sample(base, hid, row, SERIES_KEEP_S, t, sharded=sharded)
+    return HS.read_window(base, hid, t - SHOW_S, sharded=sharded)
 
 
 def _thin(rows: list[dict]) -> list[dict]:
@@ -1704,7 +1706,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     不是主就停在这里、返回 None（不写快照）→ 到期的暂停、优先（_expire）→ 拆读回的几段（_host_entry）→ 补页面要的（_annotate）→ 判定与提醒（_notices）→ 快照与页面。
     projects：看板里各项目的摘要（serve.Overview.proj_info：id、title、告警、车道、里程碑、计划项、cfg 等），用来把任务链到项目页、给车道起名，
     除 running（运行中任务的进度，写 eta.json）外原样进快照的 projects，页面（项目「管理」抽屉等）读。"""
-    t = time.time()
+    t = util.now()
     projects = projects or []
     sd = state_dir()
     sd.mkdir(parents=True, exist_ok=True)

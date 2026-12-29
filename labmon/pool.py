@@ -15,12 +15,13 @@ import math
 import posixpath
 import tomllib
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from functools import lru_cache
 from itertools import groupby
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Collection, NamedTuple, cast
 
+from . import host_series as HS
 from . import plan_view as PV
 from . import caps as CP
 from . import config as CF
@@ -34,7 +35,7 @@ from . import store as DB
 from . import users as U
 from . import util
 from .records import tell
-from .state import file_sig, iter_rows, load_json, read_rows_since, save_json, snapshot, state_dir
+from .state import load_json, save_json, snapshot, state_dir
 from .worker import pure as WP
 from .worker.sched import _card_cap, card_fit
 from .worker.common import CLAIM_CAP, DOMAIN_CAP, ovr_text
@@ -3956,15 +3957,16 @@ def _read_pool_host_series(path: Path, sig: tuple, start: int, step: int, n: int
     if (step, n) == POOL_SERIES_RANGES["30d"]:
         # 月窗覆盖整份文件，顺读时每凑齐一桶就释放原始行。跨桶乱序时回退到完整分组。
         packed: dict[int, _HostBucket | list[dict]] = {}
-        for idx, group in groupby(iter_rows(path), lambda r: _host_bucket_index(r, start, step, n)):
-            if idx is None:
-                continue
-            if idx in packed:
-                break
-            packed[idx] = list(group) if idx == n - 1 else _host_bucket(list(group), mps)
-        else:
-            return packed
-    return _bucket_host_rows(read_rows_since(path, start, ts_key="t"), start, step, n, mps)
+        with closing(HS.iter_window(path.parent, path.name, start)) as rows:
+            for idx, group in groupby(rows, lambda r: _host_bucket_index(r, start, step, n)):
+                if idx is None:
+                    continue
+                if idx in packed:
+                    break
+                packed[idx] = list(group) if idx == n - 1 else _host_bucket(list(group), mps)
+            else:
+                return packed
+    return _bucket_host_rows(HS.read_window(path.parent, path.name, start), start, step, n, mps)
 
 
 def _aggregate_pool_metrics(
@@ -4000,10 +4002,10 @@ def _aggregate_pool_metrics(
     for hid in host_ids:
         snap_h = by_host.get(hid)
         cpu_cap, mps = _host_series_meta(snap_h)
-        path = sdir / f"{hid}.jsonl"
+        path = sdir / hid
         if scoped_rows is not None:
             groups = _bucket_host_rows(scoped_rows[hid], start_ts, bucket_s, visible, mps)
-        elif (sig := file_sig(path)) is not None and path.is_file():
+        elif sig := HS.series_signature(sdir, hid):
             groups = _read_pool_host_series(path, sig, start_ts, bucket_s, visible, mps)
         else:
             raw = (snap_h or {}).get("series")
@@ -4382,7 +4384,7 @@ def pool_series(
     pcfg: dict | None = None,
 ) -> dict | None:
     """构建算力池按需历史用量曲线（GET /api/pool/<id>/series.json，唯一实现，#1153）：
-    零新增采集，复用池成员主机 series/<hid>.jsonl、store.query_usage 30 天任务明细与快照 running；
+    零新增采集，复用池成员主机曲线、store.query_usage 30 天任务明细与快照 running；
     普通用户视角保留 mine 和 others，同时只给同池其他成员的显示名及曲线。"""
     if not isinstance(snap, dict) or not pid or range_key not in POOL_SERIES_RANGES:
         return None
