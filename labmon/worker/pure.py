@@ -1773,8 +1773,33 @@ JOINT_ERRORS = {
 }
 
 
-def ran_ok(h):
+STOP_LEASE, STOP_KILL, STOP_TIMEOUT, STOP_OOM = "lease_stop", "kill", "timeout", "oom"
+STOP_REASONS = (STOP_LEASE, STOP_KILL, STOP_TIMEOUT, STOP_OOM)
+
+
+def stop_reason(j, oom, requeue):
+    """只记本次实际发出的停止或已确认的 OOM。失效认领和作废行只留用量。"""
+    if j.get("fenced") or j.get("void") or j.get("squeeze") or j.get("state_gone"):
+        return None
+    if oom in ("ram", "vram"):
+        return STOP_OOM
+    # 未重排单元没有退出码，原有估时一直采信这类行，不能借记证据改变样本集。
+    if not j.get("stopping") or (j.get("kind") == "slot" and not requeue):
+        return None
+    reason = j.get("stop_reason")
+    if reason == STOP_LEASE:
+        return reason if requeue and not j.get("gang_stop") else None
+    return reason if reason in (STOP_KILL, STOP_TIMEOUT) else None
+
+
+def exit_ok(h):
+    """资源峰值沿用原退出码口径，包括响应停止后正常退出的进程。"""
     return h.get("rc") == "0" or (h.get("rc") is None and h.get("kind") == "slot")
+
+
+def ran_ok(h):
+    """成功耗时不含中断，即使进程响应停止后返回了 0。"""
+    return exit_ok(h) and not h.get("requeued") and h.get("stop_reason") not in STOP_REASONS
 
 
 def hist_keys(h, kinds, proj):
@@ -1802,7 +1827,7 @@ def add_admit_sample(groups, h):
     """只收明确归属的成功实测，乱序追加仍按结束时刻保留最近窗口。"""
     m = h.get("min")
     if not (_fin(m) and m > 0 and ran_ok(h) and h.get("name") and h.get("project")) or any(
-            h.get(k) for k in ("requeued", "fenced", "void", "oom")) or is_hold(h["name"]):
+            h.get(k) for k in ("fenced", "void", "oom")) or is_hold(h["name"]):
         return
     for k in admit_keys(h):
         rows = groups.setdefault(k, [])

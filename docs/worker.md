@@ -217,7 +217,7 @@ plot_all|python plot.py                    # gpus=0 est_min=5 after=eval_s42,eva
 
 ## 用量
 
-worker 每轮（10 秒）现读主机容量与各任务 PSS 内存、核数、显存（GPU CLI 的宿主机 PID 经 `/proc/<pid>/sched` 映射回容器 PID），按 PPID 树及独立 `sid`/`pgid` 归集任务进程树（排除 worker 与其他任务）。任务结束向 `usage.jsonl` 追加一行：含 `t0`/`t1`、项目、峰值显存（合计与单卡最高 `vram_card_peak`）、峰值内存、核数与读写峰值、平均 GPU 利用率、已扣 SIGSTOP 挂起时长的 `min` 与 `sus`、退出码、估时、GPU 型号、`cards`、竞争期切片 `c_spans`、`wait`、`requeued`/`fenced`/`attempt`、`oom`、GPU 离卡段 `v_back`/`v_tail` 及同卡/同机伴跑者。
+worker 每轮（10 秒）现读主机容量与各任务 PSS 内存、核数、显存（GPU CLI 的宿主机 PID 经 `/proc/<pid>/sched` 映射回容器 PID），按 PPID 树及独立 `sid`/`pgid` 归集任务进程树（排除 worker 与其他任务）。任务结束向 `usage.jsonl` 追加一行：含 `t0`/`t1`、项目、峰值显存（合计与单卡最高 `vram_card_peak`）、峰值内存、核数与读写峰值、平均 GPU 利用率、扣除挂起后的实跑分钟数 `min`、挂起秒数 `sus`、退出码、[终止原因](concepts/worker.md#c127) `stop_reason`、估时、GPU 型号、`cards`、竞争期切片 `c_spans`、`wait`、`requeued`/`fenced`/`attempt`、`oom`、GPU 离卡段 `v_back`/`v_tail` 及同卡/同机伴跑者。
 
 **OOM 识别**：非停下/作废的清单任务失败时，扫描本次分隔行后日志末尾 300 行 / 128 KiB 识别 CUDA、HIP、ROCm、MPS 的显存不足（`oom: "vram"`），单独出现 `out of memory` 不算；cgroup `oom_kill`/`failcnt` 增长且 `rc=137`、无退出码或日志含明确强杀证据（`SIGKILL`/`Signal 9`/`oom-killer`/`Killed`）且 `rc=1` 时记 `oom: "ram"`。被挤掉重排不记 `oom`。
 

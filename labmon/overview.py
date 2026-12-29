@@ -3032,7 +3032,7 @@ def _keep_usage(
             continue
         if r.get("proxy"):                    # 共享清单代收补的结果记录（#581）：只给依赖认跑完，不是一次真实运行，时间线、估时与份额都不用
             continue
-        st = "stop" if r.get("requeued") or r.get("void") else "unknown" if usage_unknown(r) else "done" if r.get("rc") == "0" or (r.get("rc") is None and r.get("kind") == "slot") else "failed"
+        st = "stop" if r.get("requeued") or r.get("void") else "unknown" if usage_unknown(r) else "done" if WP.exit_ok(r) else "failed"
         g = r.get("gpus") or []
         row = {"t": e, "s": s0, "n": r.get("name"), "p": r.get("project"), "root": r.get("root"), "queue": r.get("queue"),
                "g": g, "gi": [idx[u] for u in g if u in idx], "st": st, "wait": r.get("wait"),
@@ -3040,6 +3040,8 @@ def _keep_usage(
         # 追加独立主机历史转送（_hist_payload → hist_shared.json）所需估时与资源峰值字段（#114，旧行缺字段安全跳过）、累计用量口径字段（#1128），以及临时主机 accel/cu_rate（#395）、规格内存档位 mem_gb（#677）与临时 Agent 标记 eph（#739）
         if "pool" in r:
             row["pool"] = r["pool"]
+        if r.get("stop_reason") in WP.STOP_REASONS and not (r.get("fenced") or r.get("void")):
+            row["stop_reason"] = r["stop_reason"]
         for k in ("attempt", "shared", "joint", "generation", *FAIR_FIELDS, "c_spans", "c_gpu_s", "attempt_id", "min", "sus", "cards", "gpu_s", "cores_mean", "cpu_s", "est_min", "tag", "gpu", "gpu_models", "conc", "ram_peak", "vram_peak", "vram_card_peak", "cores_peak", "give", "oom", "rc", "kind", "est", "cpus", "timeout_inst", "accel", "cu_rate", "mem_gb", "eph", "v_back", "v_tail"):
             if r.get(k) is not None:
                 row[k] = r[k]

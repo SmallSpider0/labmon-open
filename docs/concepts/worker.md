@@ -217,9 +217,11 @@
 - **口径**：**自动归组前缀正则**：未归属显式 `[[groups]]` 的任务按统一正则 `worker.pure.GROUP_RE` 提取前缀成组，页面固化分组与 worker 借比值估时共用。
 
 <a id="c127"></a>
-### 127. worker 增量读用量历史与记录写入
+### 127. worker 用量历史与终止原因
 
 - **唯一实现（全量）**：worker `load_hist`（`worker.pure.scan_jsonl`、`HistRows`、`Worker.hist_since`）、`Worker._job_pool` / `Worker._add_running` / `Worker.gpu_sample` / `measure.gpu_seconds` / `resume_use`、`Worker.usage_rec`、`Worker.usage_add`
+- `fleetops._send_grace_stops` 经 `queuectl.graceful_stop_job` 发 `mode="grace_stop"`。`Worker.load_kills` 核对实例，停法生效后才记录来源。普通暂停、成组连带停和孤儿清理不算续租停。重启时 `_resume_stop_reason` 只沿用同次运行已恢复的停止状态。仅写停文件时缺少可接管的信号状态，原因退回未知。
+- `Worker.finish` 和 `drain_unsettled` 按原认领提交一次，失效时清除原因。`pure.stop_reason` 按 `STOP_REASONS` 记[终止原因](../api.md#gpu-用量字段)，不从缺失退出码推断。`pure.ran_ok` 排除重排或带终止原因的耗时样本，资源峰值仍按 `pure.exit_ok` 看进程退出码。
 - **口径**：**worker 增量读用量历史与记录写入**：按 `(inode, offset)` 增量扫 `usage.jsonl` 维护 `HistRows`（换 inode 或截短才整份重读）；任务结束、成组未跑连带失败与共享清单代收统一走 `Worker.usage_rec`。队列与单元在放行时固定执行机的 `pool`，池外写 `null`。接管沿用快照，缺归属才取当前策略。代收行只记结果，零卡秒。
 
 <a id="c128"></a>
@@ -321,7 +323,7 @@
 <a id="c182"></a>
 ### 182. 独立主机跨机历史转送与隔离
 
-- **唯一实现（全量）**：`overview._keep_usage` + `overview._hist_payload` 经 `overview.fetch` `put` 下发 `hist_shared.json`；worker `worker/common.py` `load_hist`（标 `shared_hist=True`）
+- **唯一实现（全量）**：`overview._keep_usage` 跳过代收行，按原键去重入库。`overview._hist_payload` 按项目授权调用 `worker_history.resource_history`，随 `min` 转送可选的 `stop_reason` 和 `attempt`。worker 经 `common.load_hist` 读取。
 - **口径**：**独立主机跨机历史转送与隔离**：看板经 `overview._keep_usage` 与 `_hist_payload`（按主机权限与归属过滤防跨人泄露）将同类历史通过 `overview.fetch` `put`（stdin 传参避 `ARG_MAX`）下发为独立机的 `hist_shared.json`；worker `load_hist` 将其标为 `shared_hist=True`，仅喂给资源估计 `estimate` 与时长估计 `duration`，在公平份额 `share`、依赖 `dep_state`、盘扫 `disk_ends` 与空闲休眠 `_idle_start` 中显式跳过防污染本机状态。
 
 <a id="c183"></a>

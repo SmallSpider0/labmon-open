@@ -136,7 +136,7 @@
 | 124 | 编辑态防刷与点击空白失焦 | `editing`与捕获阶段 click 监听 | [→](concepts/ui.md#c124) |
 | 125 | 拖拽排序 | `sortBind`（`SORT`、`sortMove`、`sortEnd`，common.js） | [→](concepts/ui.md#c125) |
 | 126 | 前端本地存储封装 | `mkStore(前缀, 存储)`（common.js） | [→](concepts/ui.md#c126) |
-| 127 | worker 增量读用量历史与记录写入 | worker `load_hist` / `Worker._job_pool` / `Worker.usage_rec` / `overview._keep_usage` | [→](concepts/worker.md#c127) |
+| 127 | worker 用量历史与终止原因 | worker `load_hist` / `Worker._job_pool` / `Worker.usage_rec` / `pure.stop_reason` / `pure.exit_ok` / `pure.ran_ok` | [→](concepts/worker.md#c127) |
 | 128 | 进程树归集、CPU/IO 与挂起测量 | `worker.pure.proc_tree`、worker `scan_procs` | [→](concepts/worker.md#c128) |
 | 129 | 主机 CPU/读写压力与共享盘慢基线 | worker `Worker.press`、`io_base`、`nfs_slow` | [→](concepts/worker.md#c129) |
 | 130 | 容器 CPU 限流与超核检测 | worker `thr_step`、`cpu_over`、`Worker.throttle` | [→](concepts/worker.md#c130) |
@@ -191,7 +191,7 @@
 | 179 | 独立主机目录防污染边界 | `worker.pure.sensitive_root_reason` / `rewrite_queue_env` / `external_run_dirs` / `standalone_root_inside` / `standalone_root_hint` / `project_fence_paths` / `realpath_user_prefix` / `user_fence_inside` / `standalone_project_root` | [→](concepts/worker.md#c179) |
 | 180 | 临时主机 | `ephemeral.py`、`users._ended_view` | [→](concepts/colab.md#c180) |
 | 181 | GPU 主机的保底 CPU 核 | worker `job_ngpu`、`snap_ngpus`、`gpu_cpu_reserve` | [→](concepts/worker.md#c181) |
-| 182 | 独立主机跨机历史转送与隔离 | `overview._keep_usage` + `overview._hist_payload` 经 `overview.fetch` `put` 下发 `hist_shared.json` | [→](concepts/worker.md#c182) |
+| 182 | 独立主机跨机历史转送与隔离 | `overview._keep_usage` / `overview._hist_payload` / `worker_history.resource_history` | [→](concepts/worker.md#c182) |
 | 183 | 临时盘与工作盘准入闸门（含滞回） | `worker/measure.py` `tmp_limits` / `MeasureMixin.disk_events` | [→](concepts/worker.md#c183) |
 | 184 | 独立主机本地工作盘扫描、成员分组 | worker `worker/disk.py` `WorkDisk` | [→](concepts/access.md#c184) |
 | 185 | 自管本地缓存/临时目录清理 | `Worker.expire_scratch`、`Worker._clear_scratch` | [→](concepts/worker.md#c185) |
