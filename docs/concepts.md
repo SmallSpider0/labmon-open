@@ -230,7 +230,7 @@
 | 218 | 单容器多卡模型并行运行时与异构混池调度收口 | `worker.pure.effective_excl` / `card_fit_rank` / `host_fit_rank` / `host_pref_ready` / `ANTI_FRAG_WAIT_S` / `shared_wait_tier` / `ext_other_vram_mb` / `ext_busy_cards` / `idle_gpu_cards` / `cfs_exempt_lane` / `SHM_MIN_GIB` / `shm_small_warn` | [→](concepts/pool.md#c218) |
 | 219 | 多卡主机与模型并行 GUI 展示 | `collect._enrich_job_gpu`、`common.js:gpuModelSummary` | [→](concepts/pool.md#c219) |
 | 220 | 升格入池组内 SCM 常驻主机识别与续租/worker 善后链路 | `config._host_fleet_match_kind` / `host_for_fleet_server` / `fleet_server_for_host` / `promoted_fleet_host` / `is_promoted_fleet` / `fleet_host_id` / `is_scm_slot` / `is_fleet_worker_managed` / `is_scm_managed_host` / `host_platform` | [→](concepts/fleet.md#c220) |
-| 221 | 看板侧唯一取时刻接缝与测试冻结时钟 | `labmon/util.py` | [→](concepts/core.md#c221) |
+| 221 | 看板时刻、预算与冻结时钟 | `labmon/util.py` (`remaining`) | [→](concepts/core.md#c221) |
 | 222 | 目标池自动抢卡状态机、多档位阶梯升级 | `labmon/fleetgrab.py`、`fleetgrab.js` | [→](concepts/fleet.md#c222) |
 | 223 | 项目永久累计卡·时与 CPU 核·时统计与展示 | `store.py` `project_totals` | [→](concepts/core.md#c223) |
 | 224 | 前端轻量自绘单选筛选菜单 | `common.js` | [→](concepts/ui.md#c224) |

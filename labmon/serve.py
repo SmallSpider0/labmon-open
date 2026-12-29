@@ -170,7 +170,7 @@ from .records import (RECORD_VIEWS, REPORT_BATCH, REPORT_FIXED_LIMIT, REPORT_KIN
 from .service import log, notify, rotate_log
 from .state import _lock as _state_lock, cached_json, file_sig, load_json, save_json, snapshot, state_dir, write_atomic
 from . import store as DB
-from .util import now as _now
+from .util import monotonic, now as _now, remaining
 
 if TYPE_CHECKING:
     from _socket import _RetAddress
@@ -724,13 +724,22 @@ class _OfflineHTML:
             write_atomic(source.html_path, html)
         return True
 
-    def close(self) -> None:
-        with self.cond:
+    def close(self, *, deadline: float | None = None) -> None:
+        if deadline is None:
+            deadline = monotonic() + LS.RELEASE_S
+        if not self.cond.acquire(timeout=remaining(deadline, LS.RELEASE_S)):
+            self.closed = True  # 即使队列锁未归还，导出线程写盘前也会检查此标记
+            return
+        try:
+            if self.closed:  # shutdown 和 server_close 不重复等导出线程
+                return
             self.closed = True
             self.pending.clear()
             self.cond.notify_all()
-        if self.thread:
-            self.thread.join()
+        finally:
+            self.cond.release()
+        if self.thread and (left := remaining(deadline, LS.RELEASE_S)) > 0:
+            self.thread.join(timeout=left)
 
 
 class _Collector:
@@ -771,10 +780,22 @@ class _Collector:
             self.wake.set()
             self.cond.notify_all()
 
-    def halt(self, timeout: float) -> bool:
+    def halt(self, timeout: float = LS.RELEASE_S, *, deadline: float | None = None) -> bool:
         """不再开始新的一轮，等正在做的这一轮做完（最多 timeout 秒）：停服务时先这样，再释放服务租约，免得刚释放又被这一轮续上（#163）。"""
-        self.request_stop()
-        return self.round.acquire(timeout=timeout)
+        end = monotonic() + timeout
+        if deadline is not None:
+            end = min(end, deadline)
+        if not self.cond.acquire(timeout=remaining(end, timeout)):
+            self.stop = True
+            self.wake.set()
+            return False
+        try:
+            self.stop = True
+            self.wake.set()
+            self.cond.notify_all()
+        finally:
+            self.cond.release()
+        return self.round.acquire(timeout=remaining(end, timeout))
 
     def start(self, name: str) -> None:
         self.alive = True
@@ -1676,8 +1697,10 @@ class Server(_BoardHTTPServer):
         FG.set_grab_wake_hook(self.grab_sched.wake.set)
         C.ui_version()                       # 预热前端资源与版本指纹缓存（与 HTML meta 共用 collect._asset_bundle，#559）
 
-    def begin_shutdown(self) -> None:
+    def begin_shutdown(self, *, deadline: float | None = None) -> None:
         """标记服务开始停机，立即唤醒所有在途长轮询与抢卡调度线程（/api/wait、/api/agent/poll、_GrabScheduler，#526/#1228/#1254）。"""
+        if self.shutdown_ev.is_set():
+            return
         self.shutdown_ev.set()
         for project in getattr(self, "projects", {}).values():
             stop = getattr(project, "request_stop", None)
@@ -1690,7 +1713,7 @@ class Server(_BoardHTTPServer):
         AG.wake_pollers()
         offline = getattr(self, "offline", None)
         if offline is not None:
-            offline.close()
+            offline.close(deadline=deadline)
 
     def server_close(self) -> None:
         offline = getattr(self, "offline", None)
@@ -6519,17 +6542,34 @@ def safe_next(nxt: str) -> str:
 SCHED_ACTS = {"focus": ("focus", True), "unfocus": ("focus", False), "pause": ("pause", True), "resume": ("pause", False)}    # POST /sched/<动作>
 
 
-def _halt_overview(overview: Overview, signum: int) -> None:
-    """等采集停下再判断。保留只跳过本次释放，启动仍由 tick 仲裁。"""
-    halted = overview.halt(LS.RELEASE_S)
-    try:
-        # 读盘期间意图可能过期或被撤销，返回前再核对一次。
-        if (halted and signum == signal.SIGTERM and DP.planned_restart() and LS.holds_lease()
-                and not JT.revoking() and DP.planned_restart()):
-            return
-    except (ConfigError, OSError):
-        log("未能核实部署重启条件，按正常停机释放租约")
-    LS.release()
+def _halt_overview(overview: Overview, signum: int, *, deadline: float | None = None, started: float | None = None) -> None:
+    """在途采集仍可能续租或写 worker 输入，未停稳时禁止提前交接。"""
+    begin = monotonic()
+    if deadline is None:
+        deadline = begin + LS.RELEASE_S
+    halted = overview.halt(deadline=deadline)
+    stopped = checked = monotonic()
+    result = "采集未停，跳过租约交接与释放" if not halted else "预算耗尽，未释放租约"
+    if halted and stopped < deadline:
+        try:
+            # 读盘期间意图可能过期或被撤销，保留前再核对一次。
+            keep = (signum == signal.SIGTERM and DP.planned_restart() and LS.holds_lease(deadline=deadline)
+                    and not JT.revoking() and DP.planned_restart())
+        except (ConfigError, OSError):
+            keep = False
+        checked = monotonic()
+        if checked < deadline and keep:
+            result = "部署重启保留租约"
+        elif checked < deadline:
+            try:
+                released = LS.release(deadline=deadline)
+                unknown = any(not r or r.get("bad") or r.get("lock_failed") for r in released.values())
+                result = "部分租约释放未确认" if unknown else "完成租约释放检查"
+            except (ConfigError, OSError):
+                result = "无法确认租约释放结果"
+    end = monotonic()
+    prepare = begin - started if started is not None else 0
+    log(f"停机：唤醒与离线导出 {prepare:.2f}s，采集 {stopped - begin:.2f}s，复核 {checked - stopped:.2f}s，释放 {end - checked:.2f}s，{result}")
 
 
 def serve(port: int, interval: int | None = None, public_port: int | None = None) -> int:
@@ -6573,16 +6613,19 @@ def serve(port: int, interval: int | None = None, public_port: int | None = None
     rotate_log()
     stopping = threading.Event()
 
-    def bye(signum: int, _frame: FrameType | None) -> None:
+    def bye(signum: int, _frame: FrameType | None, *, deadline: float | None = None) -> None:
         """先停采集，避免释放后又被本轮续上。"""
         if stopping.is_set():
             return
         stopping.set()
-        srv.begin_shutdown()
+        started = monotonic()
+        if deadline is None:
+            deadline = started + LS.RELEASE_S
+        srv.begin_shutdown(deadline=deadline)
         threading.Thread(target=srv.shutdown, daemon=True).start()
         if pub:
             threading.Thread(target=pub.shutdown, daemon=True).start()
-        _halt_overview(srv.overview, signum)
+        _halt_overview(srv.overview, signum, deadline=deadline, started=started)
     for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
         if sig is not None:
             signal.signal(sig, bye)

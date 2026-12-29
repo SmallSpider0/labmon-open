@@ -6102,6 +6102,23 @@ class OfflineHTMLTest(MediumTest):
         with self.queue.cond:
             self.assertTrue(self.queue.cond.wait_for(lambda: not self.queue.pending and not self.queue.active, 5))
 
+    def test_close_uses_remaining_budget_once(self):
+        from labmon import util
+        blocked = threading.Event()
+        thread = threading.Thread(target=blocked.wait, daemon=True)
+        self.queue.thread = thread
+        thread.start()
+        try:
+            with mock.patch.object(thread, "join") as join, util.freeze_monotonic(20):
+                self.queue.close(deadline=20.25)
+                self.queue.close()
+                join.assert_called_once_with(timeout=0.25)
+            self.assertTrue(self.queue.closed)
+            self.assertTrue(thread.is_alive())
+        finally:
+            blocked.set()
+            thread.join(5)
+
     def test_heartbeat_content_ui_and_missing(self):
         self.assertEqual(S.HTML_WRITE_EVERY_S, 1800)
         snap = C.collect(self.proj.cfg, self.proj.out, use_ssh=False, write_html=False)
