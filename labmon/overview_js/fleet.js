@@ -1033,7 +1033,7 @@ function hostDrawer(id) {
   if (!h) {
     const e = (D.ephemeral_ended || []).find(x => x.id === id);     // 已结束的临时实例不是主机（#677）
     return dHead(`<span class="fav">${icon(e ? "cloud" : "server")}</span>`, esc(e ? ephemeralSpec(e) : id), esc(t(e ? "member.sh_hd_eph_ended" : "member.sh_hd_title")))
-      + `<div class="db">${e ? ephEndedCard(e, "host-drw") : `<div class="card"><div class="empty">${esc(t("member.sh_hd_not_found"))}</div></div>`}</div>`;
+      + `<div class="db">${e ? ephEndedCard(e, "host-drw") : `<div class="card empty">${esc(t("member.sh_hd_not_found"))}</div>`}</div>`;
   }
   const now = D.generated || Date.now() / 1000;
   const c = hostCaps(h), isEph = c.source === "ephemeral", isLoc = c.home?.[0] === "local";

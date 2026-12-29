@@ -1834,6 +1834,10 @@ pre.tail { background: var(--soft); border-radius: 6px; padding: 6px 8px; margin
 .heat-n.mid { color: var(--heat); }
 tr.heat-hi > td:first-child { box-shadow: inset 3px 0 0 var(--heat); }
 .empty { color: var(--muted); font-size: 12px; padding: 6px 0; }
+.card.empty { padding: 14px 16px; font-size: 12.5px; line-height: 1.5; color: var(--muted); overflow-wrap: anywhere; }
+.card.empty > .rn-err:first-child { margin-top: 0; }
+.card.empty > .rn-err + .btn { margin-top: 8px; }
+@media (max-width: 640px) { .card.empty { padding: 12px 14px; } }
 details { margin-top: 8px; }
 details.card.fold { margin-top: 12px; align-self: start; }
 details.fold > summary { list-style: none; color: inherit; font-size: inherit; font-weight: inherit; margin: 0; padding: 0; }
@@ -4195,7 +4199,7 @@ body.mini .sfoot .account-acts { flex-direction: column; gap: 2px; }
 .joint-badge, .joint-lane-badge { max-width: 100%; overflow-wrap: anywhere; }
 /* 运维代操作独立抽屉 */
 .maint-body { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
-.maint-scope { padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--soft); font-size: 12.5px; line-height: 1.5; color: var(--muted); }
+.maint-scope { padding: 10px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--soft); font-size: 12.5px; line-height: 1.5; color: var(--muted); overflow-wrap: anywhere; }
 .maint-pick-row { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .maint-pick-item { display: flex; align-items: center; flex-wrap: nowrap; gap: 6px 8px; min-width: 0; }
 .maint-pick-item > .fmw { flex: 1 1 0; min-width: 0; max-width: 100%; }
@@ -4218,6 +4222,7 @@ body.mini .sfoot .account-acts { flex-direction: column; gap: 2px; }
 .maint-uncertain { padding: 9px 10px; border: 1px solid color-mix(in srgb, var(--warn) 65%, var(--line)); border-radius: 8px; background: color-mix(in srgb, var(--warn) 12%, var(--card)); font-size: 12.5px; line-height: 1.5; }
 .maint-warn { padding: 6px 9px; border-radius: 6px; background: color-mix(in srgb, var(--warn) 10%, var(--card)); border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line)); font-size: 12px; overflow-wrap: anywhere; }
 @media (max-width: 640px) {
+  .maint-scope { padding: 9px 14px; }
   .maint-pick-item { flex-direction: column; align-items: stretch; gap: 4px; }
   .maint-pick-item > .fmw { flex: none; width: 100%; }
   .maint-acts .btn { flex: 1 1 auto; justify-content: center; }

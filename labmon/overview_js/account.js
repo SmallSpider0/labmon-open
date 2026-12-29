@@ -1933,7 +1933,7 @@ function sharedDrawer(id) {
   const hint = `${esc(t("member.acct_sh_hint_pre"))}<a href="#/hosts/custom">${esc(t("member.acct_sh_hint_link"))}</a>${esc(t("member.acct_sh_hint_post"))}`;
   const head = dHead(`<span class="fav">${icon("server")}</span>`, esc(title), id ? esc(f?.label || id) : "");
   const err = st.err ? `<div class="rn-err">${esc(st.err)}</div>` : "";
-  if (!f) return head + `<div class="db">${err || (st.loading ? esc(t("member.acct_sh_loading")) : esc(t("member.acct_sh_empty")) + hint)}</div>`;
+  if (!f) return head + `<div class="db"><div class="card empty">${err || (st.loading ? esc(t("member.acct_sh_loading")) : esc(t("member.acct_sh_empty")) + hint)}</div></div>`;
   const choicesCtl = st.choices.length <= 4
     ? `<div class="wqs" role="radiogroup" aria-label="${esc(t("member.acct_sh_host_lbl"))}">${st.choices.map(h => {
         const on = h.id === st.id;
@@ -2207,7 +2207,7 @@ function extHostDrawer(id, mode = "") {
       esc(st.isNew ? t("member.acct_ext_sub_new")
         : isShareMode ? t("member.acct_ext_sub_share")
         : t(isAg ? "member.acct_ext_sub_ag" : "member.acct_ext_sub_ssh")))
-    + `<div class="db">${st.loading ? `<div class="empty">${esc(t("member.acct_ext_loading"))}</div>` : ""}${st.msg ? `<div class="rn-state">${esc(st.msg)}</div>` : ""}${st.err && !delOpen ? `<div class="rn-err">${esc(st.err)}</div>` : ""}${testRes}${sections}</div>${foot}`;
+    + `<div class="db">${st.loading ? `<div class="card empty">${esc(t("member.acct_ext_loading"))}</div>` : ""}${st.msg ? `<div class="rn-state">${esc(st.msg)}</div>` : ""}${st.err && !delOpen ? `<div class="rn-err">${esc(st.err)}</div>` : ""}${testRes}${sections}</div>${foot}`;
 }
 
 // 轻量「+ 新项目」引导抽屉（#/project/new，#690 U3b / Q16）：仅复制 AI 登记项目提示词，不新增网页直接建项目的后端写接口
