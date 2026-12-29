@@ -36,6 +36,7 @@ import sqlite3
 import threading
 import time
 import typing
+import uuid
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Tuple, TypedDict, TypeVar, Union, cast, overload
 
 from . import util
@@ -45,7 +46,7 @@ from .worker.pure import gpu_model, host_cards, is_hold, job_gpu_model_counts, w
 # issue_watch 经 records 在 Python 3.8 导入本模块，运行期别名也须兼容。
 # payload 保留各事件、用量与历史记录的原始 JSON，索引列和查询结果另行约束。
 JsonRow = Dict[str, Any]
-DbIdent = Tuple[str, int, int]
+DbIdent = Union[Tuple[str, int, int], Tuple[str, int, int, str]]
 CacheSignature = Tuple[Union[str, int], ...]
 RecordVersions = Dict[str, Tuple[int, int, int]]  # 写入代次、删除代次、最大 id
 _RecordDays = Dict[str, Tuple[int, Dict[int, int]]]
@@ -1558,6 +1559,7 @@ def _upgrade_schema(conn: sqlite3.Connection) -> bool:
     if version == 0:
         conn.executemany("INSERT OR IGNORE INTO store_meta(key, val) VALUES (?, '0')",
                          [(f"gen_{tb}",) for tb in _TABLES])
+        conn.execute("INSERT OR IGNORE INTO store_meta(key, val) VALUES ('db_id', ?)", (uuid.uuid4().hex,))
     if not row:
         conn.execute("INSERT OR IGNORE INTO store_meta(key, val) VALUES ('schema_version', ?)", (str(target),))
     else:
@@ -2643,14 +2645,17 @@ _DAY_SQL = "CAST(e.t / 86400 AS INTEGER)"     # 记录按 UTC 日分桶（record
 REC_TABLES = ("events", "hostlog")
 
 
-def db_ident() -> DbIdent | None:
-    """当前库的身份（路径、设备号、inode），库还没建时 None：换了库（恢复、删库重建、换状态目录）身份就变，行 id 从头算。"""
+def db_ident(conn: sqlite3.Connection | None = None) -> DbIdent | None:
+    """当前库的身份（路径、设备号、inode；传入连接时附 store_meta.db_id），换库或 Linux 复用 inode 后身份仍会变化。"""
     path = db_path()
     try:
         st = os.stat(path)
     except OSError:
         return None
-    return (str(path), st.st_dev, st.st_ino)
+    if conn is None:
+        return (str(path), st.st_dev, st.st_ino)
+    row = conn.execute("SELECT val FROM store_meta WHERE key='db_id'").fetchone()
+    return (str(path), st.st_dev, st.st_ino, str(row[0]) if row else "")
 
 
 def _record_ver(conn: sqlite3.Connection, table: str) -> tuple[int, int, int]:
@@ -2670,7 +2675,7 @@ def record_days(*, since: float = 0.0, host: str | None = None, who: str | None 
     out: _RecordDays = {}
     with _read_conn(path) as conn, conn:
         conn.execute("BEGIN")
-        ident = db_ident()
+        ident = db_ident(conn)
         for table in REC_TABLES:
             gen, deleted, top = ver = _record_ver(conn, table)
             if out_vers is not None:
@@ -2686,9 +2691,10 @@ def record_days(*, since: float = 0.0, host: str | None = None, who: str | None 
 
 def record_rows(table: str, *, since: float = 0.0, host: str | None = None, who: str | None = None,
                 after: int = 0, upto: int, day: int | None = None, out_vers: RecordVersions | None = None,
-                out_times: list[float] | None = None) -> list[tuple[int, str | None, JsonRow | None]]:
+                out_times: list[float] | None = None,
+                out_ident: list[DbIdent | None] | None = None) -> list[tuple[int, str | None, JsonRow | None]]:
     """record_days 那几类行里 id 在 (after, upto] 的（给了 day 只取这一 UTC 日）：[(日, hostlog 的主机或 None, 行)]，
-    解析不了的行给 None。可同时取同一快照的表版本、与返回行一一对应的时间戳。"""
+    解析不了的行给 None。可同时取同一快照的表版本、库身份、与返回行一一对应的时间戳。"""
     path = db_path()
     if not _readable_db(path):
         return []
@@ -2702,10 +2708,13 @@ def record_rows(table: str, *, since: float = 0.0, host: str | None = None, who:
         fw += " AND e.id > ? AND e.id <= ?"
         params = [*params, after, upto]
     stem = "e.host" if table == "hostlog" else "NULL"
-    with _read_conn(path) as conn, (conn if out_vers is not None else contextlib.nullcontext()):
-        if out_vers is not None:
+    with _read_conn(path) as conn, (conn if out_vers is not None or out_ident is not None else contextlib.nullcontext()):
+        if out_vers is not None or out_ident is not None:
             conn.execute("BEGIN")
-            out_vers[table] = _record_ver(conn, table)
+            if out_vers is not None:
+                out_vers[table] = _record_ver(conn, table)
+            if out_ident is not None:
+                out_ident.append(db_ident(conn))
         rows = conn.execute(f"SELECT {_DAY_SQL}, {stem}, e.payload, e.t {fw}", params).fetchall()
     out: list[tuple[int, str | None, JsonRow | None]] = []
     for d, h, raw, ts in rows:

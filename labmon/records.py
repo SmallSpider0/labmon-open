@@ -719,11 +719,12 @@ class _CatAcc:
 
         def scan(after: int, day: int | None = None) -> None:
             seen: DB.RecordVersions = {}
+            seen_id: list[DB.DbIdent | None] = []
             times: list[float] = []
             rows = DB.record_rows(table, host=host, who=who, after=after, upto=top, day=day,
-                                  out_vers=seen, out_times=times)
+                                  out_vers=seen, out_times=times, out_ident=seen_id)
             cur = seen.get(table)
-            if not cur or cur[1] != ver[1] or cur[2] < top or DB.db_ident() != self.ident:
+            if not cur or cur[1] != ver[1] or cur[2] < top or seen_id != [self.ident]:
                 raise _RecordsChanged
             for (d, stem, e), ts in zip(rows, times):
                 if day is None:

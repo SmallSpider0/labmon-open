@@ -336,6 +336,17 @@ class RecordBucketsTest(SmallTest):
         seed("failed")
         self.check_counts(groups=2)
         self.check_counts(scans=0)
+        # 模拟 Linux 删库重建后复用同一 (st_dev, st_ino)：仍靠 store_meta.db_id 即时失效。
+        real_stat = os.stat
+        fake_stat = os.stat_result((0o100600, 4242, 1, 1, 0, 0, 0, 0, 0, 0))
+        db_file = DB.db_path()
+        with mock.patch.object(os, "stat", side_effect=lambda p, *a, **kw: fake_stat if Path(p) == db_file else real_stat(p, *a, **kw)):
+            self.check_counts(groups=2)
+            DB.close_all()
+            db_file.unlink()
+            seed("config")
+            self.check_counts(groups=2)
+            self.check_counts(scans=0)
 
 
 class RecordsHttpPrivacyAndCacheTest(MediumTest):
