@@ -6136,7 +6136,7 @@ function colabEditInit(pid, section = "") {
     sub_grant_day: sub.grant_day != null ? String(sub.grant_day) : "",
     sub_monthly_cu: sub.monthly_cu != null ? String(sub.monthly_cu) : "",
     sub_start_date: String(sub.start_date || ""),
-    sub_expiry_mode: sub.expiry_mode === "monthly" ? "monthly" : "90d",
+    sub_expiry_mode: sub.expiry_mode === "90d" ? "90d" : "monthly",
   };
   const preMembers = D?._colab_members?.[pid] || null;
   const isObs = colabIsObserver(p);
@@ -7003,14 +7003,14 @@ function colabEditDrawer(pid, section = "") {
   const pubSec = colabPublicSec(st, p, owner, isOwner, canEditWeights);
 
   const showManualExp = p?.pre_open !== false;
-  const subMode = f.sub_expiry_mode === "monthly" ? "monthly" : "90d";
+  const subMode = f.sub_expiry_mode === "90d" ? "90d" : "monthly";
   const subSec = isOwner ? `<section class="card"><div class="chd wrap"><b>${esc(t("colab.ed_sub_title"))}</b><span class="sp"></span>
       <span class="colab-sub-presets sm"><span class="mut">${esc(t("colab.ed_sub_quick"))}</span><button type="button" class="btn mini-btn" data-ced="sub-preset" data-cu="100"${dis}>Pro 100 CU</button><button type="button" class="btn mini-btn" data-ced="sub-preset" data-cu="500"${dis}>Pro+ 500 CU</button><button type="button" class="btn mini-btn" data-ced="sub-preset" data-cu="2000" data-expiry-mode="monthly"${dis}>Ultra 2000 CU</button></span>
     </div>
     <div class="sm mut">${esc(t("colab.ed_sub_hint"))}</div>
     <div class="colab-adv-sec" style="margin-top:8px">
       <div class="colab-adv-sec-hd"><span class="colab-field-lbl">${esc(t("colab.ed_sub_mode_lbl"))}</span></div>
-      <div class="seg form-seg" role="radiogroup" aria-label="${esc(t("colab.ed_sub_mode_lbl"))}">${[["90d", "colab.ed_sub_mode_90d"], ["monthly", "colab.ed_sub_mode_monthly"]].map(([k, key]) => {
+      <div class="seg form-seg" role="radiogroup" aria-label="${esc(t("colab.ed_sub_mode_lbl"))}">${[["monthly", "colab.ed_sub_mode_monthly"], ["90d", "colab.ed_sub_mode_90d"]].map(([k, key]) => {
         const on = subMode === k;
         return `<button type="button" role="radio" aria-checked="${on}" class="${on ? "on" : ""}" data-ced="sub-expiry-mode" data-v="${k}"${dis}>${esc(t(key))}</button>`;
       }).join("")}</div>
@@ -7294,8 +7294,8 @@ function colabValidateEditForm(st) {
   const gdStr = String(f.sub_grant_day ?? "").trim();
   const mcuStr = String(f.sub_monthly_cu ?? "").trim();
   const startStr = String(f.sub_start_date ?? "").trim();
-  const expMode = f.sub_expiry_mode === "monthly" ? "monthly" : "90d";
-  const origExpMode = orig.sub_expiry_mode === "monthly" ? "monthly" : "90d";
+  const expMode = f.sub_expiry_mode === "90d" ? "90d" : "monthly";
+  const origExpMode = orig.sub_expiry_mode === "90d" ? "90d" : "monthly";
   if (expMode === "monthly") {
     if ((mcuStr || startStr) && !gdStr) return {err: t("colab.val_sub_day_req")};
   } else if ((gdStr || mcuStr || startStr) && !(gdStr && mcuStr)) {

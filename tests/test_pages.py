@@ -609,7 +609,7 @@ if (!driveHtml.includes("45.5<small> / 100 GiB</small>") || !driveHtml.includes(
         from labmon import ephemeral as EP
 
         now = float(time.time())
-        EP.save_colab("alice", {"subscription": {"grant_day": 15, "monthly_cu": 100.0, "start_date": None}}, t=now)
+        EP.save_colab("alice", {"subscription": {"grant_day": 15, "monthly_cu": 100.0, "start_date": None, "expiry_mode": "90d"}}, t=now)
         EP.save_colab("alice", {"balance": 145.0, "rate": 2.5}, t=now)
         cv = EP.colab_view("alice")
         self.assertIsNotNone(cv)

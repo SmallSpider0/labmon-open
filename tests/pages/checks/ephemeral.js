@@ -1221,6 +1221,10 @@ module.exports = function register(ctx) {
     has(hEdit, "Ultra 2000 CU", "订阅预设应包含 Ultra 2000 CU");
     has(hEdit, "90 天滚存", "订阅有效期模式应含 90 天滚存选项");
     has(hEdit, "按月重置", "订阅有效期模式应含按月重置选项");
+    ok(hEdit.indexOf("按月重置") < hEdit.indexOf("90 天滚存"), "默认有效期模式按月重置应排在分段开关首位");
+    ok(run(C, 'CED.form.sub_expiry_mode === "90d"'), "显式配置 expiry_mode=90d 时编辑抽屉应回显 90d");
+    ok(run(C, '(() => { const prevCed = CED; const bp = colabPoolsList().find(x => x.pool_id === "colab:boss"); const prevSub = bp.subscription; bp.subscription = null; CED = null; const hNull = colabEditDrawer("colab:boss"); const mNull = CED?.form?.sub_expiry_mode; bp.subscription = {grant_day: 15, monthly_cu: 500}; CED = null; colabEditDrawer("colab:boss"); const mLeg = CED?.form?.sub_expiry_mode; bp.subscription = prevSub; CED = prevCed; return mNull === "monthly" && mLeg === "monthly" && hNull.includes(\'data-ced="sub-expiry-mode" data-v="monthly"\') && hNull.includes(\'aria-checked="true" class="on" data-ced="sub-expiry-mode" data-v="monthly"\'); })()'),
+      "未配置订阅或历史缺省 expiry_mode 时应默认选中按月重置（monthly）");
     ok(!hEdit.includes("<select"), "设置抽屉不得使用原生 select");
     ok(run(C, 'CED.form.require_drive_sync === true && CED.form.expire_at === ""'),
       "effective_require_drive_sync=true 应真实勾选；无手填 expire_at 时保持空串不塞时间戳");

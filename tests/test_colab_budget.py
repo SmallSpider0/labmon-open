@@ -695,7 +695,7 @@ class ColabSubscriptionExpiryTest(MediumTest):
 
     def test_expiry_mode_and_monthly_cycle(self):
         base = {"grant_day": 31, "monthly_cu": 100}
-        self.assertEqual(EP._norm_subscription(base)["expiry_mode"], "90d")
+        self.assertEqual(EP._norm_subscription(base)["expiry_mode"], "monthly")
         sub = EP._norm_subscription(dict(base, expiry_mode="monthly"))
         self.assertEqual(sub["expiry_mode"], "monthly")
         for bad in ("", "30d", None, False, {}):
@@ -718,7 +718,7 @@ class ColabSubscriptionExpiryTest(MediumTest):
             self.assertEqual((nxt["grant_date"], nxt["exp_date"], nxt["exp"]), (grant, expiry, self._ts(expiry, 0)))
             self.assertEqual(EP.colab_lots(d, nxt["exp"]), [])
         old = dict(d, subscription=base)
-        self.assertEqual(EP.colab_lots(old, d["updated"]), EP.colab_lots(dict(old, subscription=dict(base, expiry_mode="90d")), d["updated"]))
+        self.assertEqual(EP.colab_lots(old, d["updated"]), lots)
 
     def test_monthly_extra_and_stale_balance(self):
         sub = {"grant_day": 31, "monthly_cu": 100, "expiry_mode": "monthly"}
@@ -731,7 +731,7 @@ class ColabSubscriptionExpiryTest(MediumTest):
         later = self._ts("2026-03-01")
         self.assertEqual(EP.colab_lots(dict(d, updated=later), later), lots[1:])
         # 按月重置可仅填 grant_day（monthly_cu=None），仍按当期发放日推算下期重置日
-        no_mcu = EP._norm_subscription({"grant_day": 31, "expiry_mode": "monthly"})
+        no_mcu = EP._norm_subscription({"grant_day": 31}, compact=True)
         self.assertEqual(no_mcu["monthly_cu"], None)
         got = EP.colab_lots({"subscription": no_mcu, "balance": 140, "updated": t}, t)
         self.assertEqual([(x["cu"], x["exp_date"], x.get("expiry_mode")) for x in got], [(140, "2026-02-28", "monthly")])
@@ -739,7 +739,7 @@ class ColabSubscriptionExpiryTest(MediumTest):
             EP._norm_subscription({"grant_day": 31, "expiry_mode": "90d"})
 
     def test_first_period_and_start_date_boundaries(self):
-        sub = {"grant_day": 15, "monthly_cu": 100.0, "start_date": "2026-03-15"}
+        sub = {"grant_day": 15, "monthly_cu": 100.0, "expiry_mode": "90d", "start_date": "2026-03-15"}
         # 早于首期订阅日：无有效订阅期，余额退回 expire_at/pre 兜底不丢数额
         d_before = {"subscription": sub, "balance": 60.0, "expire_at": "2026-04-30"}
         lots_before = EP.colab_lots(d_before, self._ts("2026-03-14"))
@@ -757,7 +757,7 @@ class ColabSubscriptionExpiryTest(MediumTest):
 
     def test_multi_period_rollover_fifo_and_long_unsynced_recovery(self):
         # 多月未同步（无 ledger），一次同步余额 235 CU → 逆序分配到最新 3 期，按 FIFO 从旧到新返回
-        sub = {"grant_day": 15, "monthly_cu": 100.0, "start_date": None}
+        sub = {"grant_day": 15, "monthly_cu": 100.0, "expiry_mode": "90d", "start_date": None}
         d = {"subscription": sub, "balance": 235.0}
         lots = EP.colab_lots(d, self._ts("2026-06-01"))
         self.assertEqual(
@@ -777,7 +777,7 @@ class ColabSubscriptionExpiryTest(MediumTest):
 
     def test_month_end_and_leap_year_alignment(self):
         # 平年 2026 年 grant_day=31：2 月对齐 2/28，4 月对齐 4/30
-        sub31 = {"grant_day": 31, "monthly_cu": 100.0, "start_date": None}
+        sub31 = {"grant_day": 31, "monthly_cu": 100.0, "expiry_mode": "90d", "start_date": None}
         lots_non_leap = EP.colab_lots({"subscription": sub31, "balance": 260.0}, self._ts("2026-05-10"))
         self.assertEqual(
             [(x["grant_date"], x["cu"], x["exp_date"]) for x in lots_non_leap],
@@ -788,7 +788,7 @@ class ColabSubscriptionExpiryTest(MediumTest):
             ],
         )
         # 闰年 2028 年 grant_day=29/31：2 月对齐 2/29
-        sub29 = {"grant_day": 29, "monthly_cu": 100.0, "start_date": None}
+        sub29 = {"grant_day": 29, "monthly_cu": 100.0, "expiry_mode": "90d", "start_date": None}
         lots_leap = EP.colab_lots({"subscription": sub29, "balance": 180.0}, self._ts("2028-04-10"))
         self.assertEqual(
             [(x["grant_date"], x["cu"], x["exp_date"]) for x in lots_leap],
@@ -800,7 +800,7 @@ class ColabSubscriptionExpiryTest(MediumTest):
 
     def test_exact_90_day_expiry_window_and_short_feb_boundary(self):
         # 2026-01-31 + 90 天 = 2026-05-01：5/1 23:59:58 仍有效（含 4 期），5/2 00:00:00 自动过期
-        sub31 = {"grant_day": 31, "monthly_cu": 100.0, "start_date": None}
+        sub31 = {"grant_day": 31, "monthly_cu": 100.0, "expiry_mode": "90d", "start_date": None}
         d = {"subscription": sub31, "balance": 350.0}
         lots_day90 = EP.colab_lots(d, self._ts("2026-05-01", 23, 59, 58))
         self.assertEqual(
@@ -825,7 +825,7 @@ class ColabSubscriptionExpiryTest(MediumTest):
 
     def test_excess_balance_topup_fallback_preserves_total(self):
         # 首期 2026-05-15，5/20 时仅有 1 期（100 CU），实时余额 160 CU（另买了 60 CU 散包）
-        sub = {"grant_day": 15, "monthly_cu": 100.0, "start_date": "2026-05-15"}
+        sub = {"grant_day": 15, "monthly_cu": 100.0, "expiry_mode": "90d", "start_date": "2026-05-15"}
         t = self._ts("2026-05-20")
         d = {"subscription": sub, "balance": 160.0, "expire_at": "2026-07-01"}
         lots = EP.colab_lots(d, t)
@@ -866,8 +866,8 @@ class ColabSubscriptionExpiryTest(MediumTest):
                     EP.save_colab("alice", {"subscription": bad})
 
             # 仅配置订阅（无余额）：colab_view 不返回 None，pre_open 为 False，不影响他人 bob
-            v0 = EP.save_colab("alice", {"subscription": {"grant_day": 10, "monthly_cu": 100, "start_date": None}})
-            self.assertEqual(v0["subscription"], {"grant_day": 10, "monthly_cu": 100.0, "start_date": None})
+            v0 = EP.save_colab("alice", {"subscription": {"grant_day": 10, "monthly_cu": 100, "expiry_mode": "90d", "start_date": None}})
+            self.assertEqual(v0["subscription"], {"grant_day": 10, "monthly_cu": 100.0, "expiry_mode": "90d", "start_date": None})
             self.assertFalse(v0["pre_open"])
             self.assertIsNotNone(EP.colab_view("alice"))
             self.assertIsNone(EP.colab_view("bob"))
@@ -889,7 +889,7 @@ class ColabSubscriptionExpiryTest(MediumTest):
     def test_snapshot_updated_time_prevents_stale_reallocation_across_grant_day(self):
         # 回归（PR #779 P2-1）：3/14 同步余额 80 CU，3/15 查询不把旧余额错误延后到 3/15 新一期；
         # 5/17 查询时 2/15 批次（5/16 到期）按查询时刻过滤过期。
-        sub = {"grant_day": 15, "monthly_cu": 100.0, "start_date": None}
+        sub = {"grant_day": 15, "monthly_cu": 100.0, "expiry_mode": "90d", "start_date": None}
         upd = self._ts("2026-03-14", 12, 0, 0)
         d = {"subscription": sub, "balance": 80.0, "updated": upd}
         lots_on_grant = EP.colab_lots(d, self._ts("2026-03-15", 12, 0, 0))
@@ -905,7 +905,7 @@ class ColabSubscriptionExpiryTest(MediumTest):
     def test_short_gap_topup_preserved_even_below_subscription_capacity(self):
         # 回归（PR #779 P2-2）：5/15 订阅 100 CU 用完后，5/20 额外买包 50 CU（短间隔同步 <= 2 天），
         # 即使总余额 50 <= 100 仍保留 5/20 买包批次（8/18 到期，不标 sub），不误归入 5/15 订阅期。
-        sub = {"grant_day": 15, "monthly_cu": 100.0, "start_date": "2026-05-15"}
+        sub = {"grant_day": 15, "monthly_cu": 100.0, "expiry_mode": "90d", "start_date": "2026-05-15"}
         t_zero = self._ts("2026-05-19", 18, 0, 0)
         t_topup = self._ts("2026-05-20", 12, 0, 0)
         led = EP._ledger_apply(None, 0.0, 0.0, None, t_zero)
@@ -947,7 +947,7 @@ class ColabSubscriptionExpiryTest(MediumTest):
             return {
                 "ok": True,
                 "colab": {
-                    "subscription": {"grant_day": 15, "monthly_cu": 100.0, "start_date": "2026-03-15"},
+                    "subscription": {"grant_day": 15, "monthly_cu": 100.0, "start_date": "2026-03-15", "expiry_mode": "90d"},
                     "lots": [{"cu": 80.0, "exp_date": "2026-06-13", "grant_date": "2026-03-15", "pre": False, "sub": True}],
                 },
             }
@@ -962,8 +962,13 @@ class ColabSubscriptionExpiryTest(MediumTest):
         self.assertEqual(calls[0][1], "/api/ephemeral/colab")
         self.assertEqual(calls[1][2], {"subscription": None})
 
+        reply = {"colab": {"subscription": {"grant_day": 15, "monthly_cu": None}}}
+        with mock.patch("labmon.client.call", return_value=reply) as call, redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(EP.colab_subscription_cli(grant_day=15), 0)
+            call.assert_called_once_with("POST", "/api/ephemeral/colab", {"subscription": {"grant_day": 15}})
+            self.assertIn("未填月度额度，按月重置", out.getvalue())
         with redirect_stderr(io.StringIO()):
-            self.assertEqual(EP.colab_subscription_cli(grant_day=15), 2)
+            self.assertEqual(EP.colab_subscription_cli(monthly_cu=100), 2)
 
 
 if __name__ == "__main__":

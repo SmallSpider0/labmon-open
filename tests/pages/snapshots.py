@@ -3340,7 +3340,7 @@ def overview_colab():
             "expire_at": None,
             "effective_expire_at": "2027-01-03",
             "pre_open": False,
-            "subscription": {"grant_day": 15, "monthly_cu": 500.0, "start_date": "2026-09-15"},
+            "subscription": {"grant_day": 15, "monthly_cu": 500.0, "start_date": "2026-09-15", "expiry_mode": "90d"},
             "lots": [
                 {"cu": 68.5, "exp": NOW + 18 * 86400, "exp_date": "2027-01-03", "pre": False, "sub": True, "grant_date": "2026-10-05"},
                 {"cu": 100.0, "exp": NOW + 48 * 86400, "exp_date": "2027-02-02", "pre": False, "sub": True, "grant_date": "2026-11-04"},
