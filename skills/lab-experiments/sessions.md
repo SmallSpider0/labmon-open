@@ -6,6 +6,8 @@ Shared workflow and rules live in [SKILL.md](SKILL.md). Only the way each client
 
 When you receive a long-queue idle-GPU hint or non-blocking notes (informational `deploy`/`report` broadcasts or a leftover `no_work:` while watched jobs are still running/queued), keep `wait` running. For idle-GPU hints, check the environment and data on the target host or pool first; if it is ready and worth switching, confirm the original job is still queued, cancel it cleanly, and only then resubmit. Otherwise ignore the hint and keep waiting.
 
+Even if `labmon status` shows all jobs finished, **never kill the background `labmon wait`**. Let it receive `no_work` or confirm the watched jobs and exit on its own. Stopping it between collections can falsely alert the owner that the AI session missed completion.
+
 ## Antigravity
 
 1. In the project directory, run `labmon wait -c monitor.toml` (add `--job <name>` to wait for specific jobs) using `run_command` with `WaitMsBeforeAsync` so it runs in the background; record the task ID.

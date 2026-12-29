@@ -257,7 +257,7 @@
 <a id="c143"></a>
 ### 143. 后台采集线程、同步与显式异步采集
 
-- **唯一实现（全量）**：`serve._Collector._target_run` / `collect_now` / `collect_async` / `collect_status`；前端 `triggerAsyncCollect`（common.js）
+- **唯一实现（全量）**：`serve.Overview.wake_moved` / `Project.wake_drained`（全局快照落盘后按单机跑空唤醒项目）、`serve._Collector._target_run` / `collect_now` / `collect_async` / `collect_status`；前端 `triggerAsyncCollect`（common.js）
 - **口径**：**后台采集线程、同步与显式异步采集**：独立巡检 `serve.collection_tick` 按 `_CollectionProgress` 的成功时刻和 `config.stale_limit` 判断过期，失败轮不刷新成功时刻。同步 `collect_now` 与显式异步 `collect_async`/`collect_status` 共用 `serve._Collector._target_run` 选轮，前端统一经 `triggerAsyncCollect` 提交与轮询；详见[接口文档](../api.md#立即采集)。
 
 <a id="c145"></a>

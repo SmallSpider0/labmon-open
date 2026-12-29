@@ -132,7 +132,7 @@ from . import fleetgrab as FG
 from . import fleetops as FO
 from . import fleetview as FV
 from . import hostcheck as HC
-from .health import CollectionSample, active_host_projects
+from .health import CollectionSample, active_host_projects, status_active_projects
 from . import hostmaint as HM
 from . import lan as L
 from . import lease as LS
@@ -881,6 +881,30 @@ class Project(_Collector):
         self.alerts: list[str] = []
         self._session_since: dict[str, float] = {}
         self.html_path = self.out / "index.html"
+        self._drain_next = 0.0
+        self._drain_pending: int | None = None
+
+    def wake_drained(self) -> None:
+        """首台跑空立即采，冷却内其他主机的收尾合并到期末，避免漏掉最后一台。"""
+        with self.cond:
+            pending, self._drain_pending = self._drain_pending, self.started
+            if pending is not None:
+                return
+            delay = self._drain_next - time.monotonic()
+            if delay > 0:
+                timer = threading.Timer(delay, self._wake_after_drain)
+                timer.daemon = True
+                timer.start()
+            else:
+                self._wake_after_drain()
+
+    def _wake_after_drain(self) -> None:
+        with self.cond:
+            pending, self._drain_pending = self._drain_pending, None
+            if self.stop or self.started != pending or not LS.primary():
+                return
+            self._drain_next = time.monotonic() + 5
+            self.wake.set()
 
     @property
     def interval(self) -> int:
@@ -1112,6 +1136,7 @@ class Overview(_Collector):
         self.sync: Callable[[], list[str]] | None = None             # 每轮采集前按 projects.json 对齐项目（Server.sync，摘下归档的、加回恢复的）
         self.deleted: frozenset[str] = frozenset()  # 永久删除已撤掉归档记录，下一次采集前仍须屏蔽旧快照行
         self.regs_seen: dict | None = None   # 上一轮各项目的登记在哪（collect.reg_sig）：变了的项目当场叫醒（wake_moved）
+        self._active_seen: dict[str, set[str]] = {}
         self.html_path = state_dir() / "index.html"
 
     def proj_info(self, only: set[str] | None = None) -> list[dict]:
@@ -1238,7 +1263,17 @@ class Overview(_Collector):
     def wake_moved(self, snap: dict) -> list[str]:
         """登记变了的项目（collect.reg_sig 比上一轮：搬、登记、撤，算力池放到某台，#78）当场叫醒它的采集线程：车道按全局快照的 regs 拼，
         不叫醒要再等一个项目采集间隔（缺省 2 分钟）才跟过去，这期间会话已收到「放到某台」、项目页与 wait --job 还停在原处。
-        服务起来后的第一轮只记不叫（各项目线程刚起，本来就在采）。返回叫醒了哪些（测试看）。"""
+        首轮只记基线。单机跑空另按项目节流，返回值只列登记发生变化的项目。"""
+        # 全局快照落盘后再叫醒项目，确保 _no_work 能读到最新的各机状态。失联不算跑空。
+        drained: set[str] = set()
+        active: dict[str, set[str]] = {}
+        for h in snap.get("hosts") or ():
+            prev = self._active_seen.get(h["id"], set())
+            st = h.get("status")
+            current = status_active_projects(st, for_wake=True) if isinstance(st, dict) else prev
+            active[h["id"]] = current
+            drained.update(prev - current)
+        self._active_seen = active
         sig, seen = C.reg_sig(snap.get("regs")), self.regs_seen
         self.regs_seen = sig
         if seen is None:
@@ -1247,6 +1282,8 @@ class Overview(_Collector):
         for p in self.projects:
             if p.id in woke:
                 p.wake.set()
+            elif p.id in drained:
+                p.wake_drained()
         return woke
 
 
