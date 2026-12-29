@@ -308,8 +308,8 @@
 <a id="c221"></a>
 ### 221. 看板侧取时刻、剩余预算与测试冻结时钟
 
-- **唯一实现（全量）**：`labmon/util.py`（`now`、`monotonic`、`remaining`、`set_clock`、`freeze_clock`、`freeze_monotonic`、`FrozenClock`、`reset_clock`）；测试 `tests/fixtures.Clock` / `Hosts`；棘轮 `tests/test_suite_ratchet.py`
-- **口径**：停机和仲裁用 `util.monotonic()` 定截止时间，`util.remaining` 按剩余时间和单次上限取较小值，到期返回零。测试用 `freeze_monotonic` 单独冻结当前线程的预算时钟。看板各模块取当前 Unix 时间统一走 `labmon/util.py` 的 `now()`（生产直调 `time.time()`），测试通过 `set_clock`/`freeze_clock`/`FrozenClock`（与 `tests/fixtures.Clock` / `Hosts` 联动，支持 `thread_local` 隔离）确定性推进时钟；防回退棘轮由 `tests/test_suite_ratchet.py` 永久守卫，除 `labmon/util.py` 外其余 `labmon/*.py` 直接调用 `time.time()` 只降不升。
+- **唯一实现（全量）**：`labmon/util.py`（`now`、`monotonic`、`remaining`、`share_deadline`、`set_clock`、`freeze_clock`、`freeze_monotonic`、`FrozenClock`、`reset_clock`）；测试 `tests/fixtures.Clock` / `Hosts`；棘轮 `tests/test_suite_ratchet.py`
+- **口径**：停机和仲裁用 `util.monotonic()` 定截止时间，`util.share_deadline` 按剩余待试项数分配本次截止时间，`util.remaining` 按剩余时间和单次上限取较小值，到期返回零。测试用 `freeze_monotonic` 单独冻结当前线程的预算时钟。看板各模块取当前 Unix 时间统一走 `labmon/util.py` 的 `now()`（生产直调 `time.time()`），测试通过 `set_clock`/`freeze_clock`/`FrozenClock`（与 `tests/fixtures.Clock` / `Hosts` 联动，支持 `thread_local` 隔离）确定性推进时钟；防回退棘轮由 `tests/test_suite_ratchet.py` 永久守卫，除 `labmon/util.py` 外其余 `labmon/*.py` 直接调用 `time.time()` 只降不升。
 
 <a id="c223"></a>
 ### 223. 项目永久累计卡·时与 CPU 核·时统计与展示

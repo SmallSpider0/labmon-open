@@ -38,6 +38,7 @@ TIMEOUT = 30                        # 一轮仲裁总预算，也是单次 SSH �
 RELEASE_S = 10                      # 停机总预算，含离线导出、采集收尾、租约复核与释放
 _LOCK = threading.Lock()
 _LOCK_FAILED = 4
+_FIRST: dict[tuple[str, str], str] = {}  # 仅在进程内记住各实例、共享域的首选主机，不参与主备判定
 
 # 服务器上跑的那段（主机的 python，与 worker 同一个，3.8 能跑）：参数 文件 实例id 动作(renew|release|take|read) ttl。
 # 退出码 0 是“现在是我的”，3 不是，4 为加锁失败。仅 read 可在无锁时返回租约内容。
@@ -304,27 +305,49 @@ def homes(hosts: list[_Host] | None = None) -> dict[str, list[_Host]]:
     return out
 
 
+def _try_home(home: str, group: list[_Host], mode: str, me: str, timeout: float, deadline: float | None) -> _TimedReading | None:
+    """上次读通的主机优先。整组失败时从下一台开始，避免每轮都从同一台耗时。"""
+    key = me, home
+    first = _FIRST.get(key)
+    start = next((i for i, h in enumerate(group) if h["id"] == first), 0)
+    for offset in range(len(group)):
+        h = group[(start + offset) % len(group)]
+        end = util.share_deadline(deadline, len(group) - offset)
+        left = util.remaining(end, timeout)
+        if left <= 0:
+            break
+        r = _run(h, mode, me, left, deadline=end)
+        if r is not None:
+            if len(group) > 1:
+                _FIRST[key] = h["id"]
+            return {**r, "at": util.now()}
+    if len(group) > 1:
+        _FIRST[key] = group[(start + 1) % len(group)]["id"]
+    return None
+
+
 def op(mode: str, hosts: list[_Host] | None = None, me: str | None = None, timeout: float = TIMEOUT, *,
        deadline: float | None = None) -> dict[str, _TimedReading | None]:
-    """每个共享域选一台可达主机。各域共用截止时间，未尝试的域也须保留 None，不能误判为全部持有。"""
+    """先按剩余共享域、再按域内候选分配预算。未尝试的域保留 None，不能误判为全部持有。"""
     hs = homes(hosts)
     out: dict[str, _TimedReading | None] = dict.fromkeys(hs)
     if util.remaining(deadline, timeout) <= 0:
         return out
     me = me or ident()
     far = any(h.get("ssh") for g in hs.values() for h in g)
-    lan = not far or L.check(deadline=deadline)["ok"]
-    for home, group in hs.items():
-        for h in group:
-            left = util.remaining(deadline, timeout)
-            if left <= 0:
-                return out
-            if h.get("ssh") and not lan:
-                continue
-            r = _run(h, mode, me, left, deadline=deadline)
-            if r is not None:
-                out[home] = {**r, "at": util.now()}
-                break
+    if far and not L.check(deadline=util.share_deadline(deadline, 2))["ok"]:
+        hs = {home: [h for h in group if not h.get("ssh")] for home, group in hs.items()}
+        hs = {home: group for home, group in hs.items() if group}
+    reserve = 0
+    for i, (home, group) in enumerate(hs.items()):
+        if util.remaining(deadline, timeout) <= 0:
+            break
+        end = util.share_deadline(deadline, len(hs) - i + reserve)
+        reading = _try_home(home, group, mode, me, timeout, end)
+        out[home] = reading
+        # 分持让出和停机复核失败后的释放仍用同一截止时间，不能让末域耗尽。
+        if mode in ("renew", "read") and reading and _mine(reading, me):
+            reserve = 1
     return out
 
 

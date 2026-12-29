@@ -218,27 +218,139 @@ def open(*args, **kwargs):
 
 
 class DeadlineTest(Base):
-    def test_four_unreachable_hosts_share_budget(self):
+    def candidates(self, count):
         self.hosts.write_text("".join(
             f'[[hosts]]\nid = "h{i}"\nssh = "192.0.2.{i}"\nworker_home = "{self.wh}"\n'
-            for i in range(1, 5)))
+            for i in range(1, count + 1)))
         hosts = config.active_hosts()
-        self.assertEqual(len(hosts), 4)
-        waits = []
+        self.assertEqual(len(hosts), count)
+        self.enterContext(mock.patch.dict(LS._FIRST, clear=True))
+        self.enterContext(mock.patch.dict(os.environ, LABMON_LAN="on"))
+        self.enterContext(mock.patch.object(LS, "active_hosts", return_value=hosts))
+        return hosts
 
-        def unreachable(cmd, *, timeout, **kw):
-            waits.append(timeout)
+    def simulate_ssh(self, clock, reachable):
+        # 黑洞最多等满 SSH 的 20 秒连接超时。可达节点在隔离目录执行真实租约脚本。
+        run = subprocess.run
+        calls = []
+
+        def connect(cmd, *, timeout, **kw):
+            target = cmd[-2]
+            calls.append((target, timeout))
+            if target not in reachable:
+                clock.advance(min(timeout, 20))
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            self.assertGreaterEqual(timeout, 1)
+            clock.advance(1)
+            return run(["bash", "-c", cmd[-1]], timeout=timeout, **kw)
+
+        self.enterContext(mock.patch.object(subprocess, "run", connect))
+        return calls
+
+    def test_tick_reaches_third_host_and_prefers_it_next_round(self):
+        hosts = self.candidates(3)
+        LS.set_marker(False, "备用")
+        self.set_lease("b-1", LS.TTL + 5)
+        with util.freeze_monotonic(100) as clock:
+            calls = self.simulate_ssh(clock, {hosts[2]["ssh"]})
+            self.assertEqual(LS.tick(), "primary")
+            self.assertEqual(calls, [(h["ssh"], 10) for h in hosts])
+            self.assertEqual(self.lease_file()["holder"], "a-1")
+            self.assertLessEqual(clock.time(), 130)
+            calls.clear()
+            self.assertEqual(LS.tick(), "primary")
+            self.assertEqual(calls, [(hosts[2]["ssh"], 10)])
+
+    def test_release_reaches_third_host_without_prior_success(self):
+        hosts = self.candidates(3)
+        LS.set_marker(True, "主")
+        self.set_lease("a-1", 0)
+        with util.freeze_monotonic(100) as clock:
+            calls = self.simulate_ssh(clock, {hosts[2]["ssh"]})
+            got = LS.release(deadline=109)
+            self.assertEqual(calls, [(h["ssh"], 3) for h in hosts])
+            self.assertEqual(got[str(self.wh)]["lease"]["holder"], "")
+            self.assertEqual(self.lease_file()["holder"], "")
+            self.assertLessEqual(clock.time(), 109)
+
+    def test_unreachable_domain_leaves_time_for_next_domain(self):
+        hosts = self.candidates(3)
+        other = self.d / "second"
+        other.mkdir()
+        hosts[2]["worker_home"] = str(other)
+        LS.set_marker(True, "主")
+        self.set_lease("a-1", 0, other)
+        with util.freeze_monotonic(100) as clock:
+            calls = self.simulate_ssh(clock, {hosts[2]["ssh"]})
+            got = LS.release(deadline=108)
+            self.assertIsNone(got[str(self.wh)])
+            self.assertEqual(self.lease_file(other)["holder"], "")
+            self.assertEqual([wait for _, wait in calls], [2, 2, 4])
+            self.assertLessEqual(clock.time(), 108)
+
+    def test_last_domain_timeout_cannot_block_split_release(self):
+        self.use("b")
+        hosts = self.candidates(3)
+        self.set_lease("a-1", 0)
+        mine = self.d / "mine"
+        mine.mkdir()
+        hosts[1]["worker_home"] = str(mine)
+        hosts[2]["worker_home"] = str(self.d / "unreachable")
+        with util.freeze_monotonic(100) as clock:
+            calls = self.simulate_ssh(clock, {h["ssh"] for h in hosts[:2]})
+            self.assertEqual(LS.tick(deadline=112), "standby")
+            self.assertEqual(self.lease_file(mine)["holder"], "")
+            self.assertEqual([target for target, _ in calls], [h["ssh"] for h in hosts] + [hosts[1]["ssh"]])
+            self.assertLessEqual(clock.time(), 112)
+
+    def test_last_domain_timeout_during_check_leaves_time_to_release(self):
+        hosts = self.candidates(2)
+        hosts[1]["worker_home"] = str(self.d / "unreachable")
+        LS.set_marker(True, "主")
+        self.set_lease("a-1", 0)
+        with mock.patch.dict(SV.DP.RESTART, {"at": None}, clear=True), util.freeze_monotonic(100) as clock:
+            self.simulate_ssh(clock, {hosts[0]["ssh"]})
+            SV.DP.local_restart("prepare", "first")
+            SV._halt_overview(SV.Overview([]), SV.signal.SIGTERM, deadline=109)
+            self.assertEqual(self.lease_file()["holder"], "")
+            self.assertLessEqual(clock.time(), 109)
+
+    def test_lan_probe_leaves_time_for_ssh_and_takeover(self):
+        host = self.candidates(1)[0]
+        LS.set_marker(False, "备用")
+        web = [("a.invalid", 80), ("b.invalid", 80)]
+        ssh = (host["ssh"], 22)
+        probes = []
+
+        def connect(target, *, timeout):
+            probes.append((target, timeout))
+            if target == ssh:
+                clock.advance(0.5)
+                return contextlib.nullcontext()
             clock.advance(timeout)
-            raise subprocess.TimeoutExpired(cmd, timeout)
+            raise TimeoutError
 
-        with mock.patch.dict(os.environ, LABMON_LAN="on"), util.freeze_monotonic(100) as clock, \
-                mock.patch.object(subprocess, "run", unreachable):
+        with util.freeze_monotonic(100) as clock, mock.patch.dict(os.environ, LABMON_LAN=""), \
+                mock.patch.object(LS.L, "targets", return_value=(web, [ssh])), \
+                mock.patch.object(LS.L.socket, "create_connection", connect):
+            calls = self.simulate_ssh(clock, {host["ssh"]})
+            self.assertEqual(LS.tick(deadline=106), "primary")
+            self.assertEqual(probes, [(target, 1) for target in [*web, ssh]])
+            self.assertEqual(calls, [(host["ssh"], 3.5)])
+            self.assertLessEqual(clock.time(), 106)
+
+    def test_four_unreachable_hosts_share_budget(self):
+        hosts = self.candidates(4)
+        with util.freeze_monotonic(100) as clock:
+            calls = self.simulate_ssh(clock, set())
             result = LS.op("read", hosts, timeout=4, deadline=106)
             self.assertEqual(result, {str(self.wh): None})
-            self.assertEqual(waits, [4, 2])
-            waits.clear()
+            self.assertEqual(calls, [(h["ssh"], 1.5) for h in hosts])
+            self.assertEqual(clock.time(), 106)
+            calls.clear()
             self.assertEqual(LS.tick(hosts), "primary")
-            self.assertEqual(waits, [LS.TIMEOUT])
+            self.assertEqual(calls, [(h["ssh"], LS.TIMEOUT / 4) for h in hosts[1:] + hosts[:1]])
+            self.assertEqual(clock.time(), 106 + LS.TIMEOUT)
 
     def test_split_domains_use_remaining_time_for_release(self):
         self.use("b")
@@ -252,17 +364,21 @@ class DeadlineTest(Base):
 
         def advance(cmd, *, timeout, **kw):
             waits.append(timeout)
+            if timeout < 2:
+                clock.advance(timeout)
+                raise subprocess.TimeoutExpired(cmd, timeout)
             clock.advance(2)
             return run(cmd, timeout=timeout, **kw)
 
         with util.freeze_monotonic(100) as clock, mock.patch.object(subprocess, "run", advance):
             self.assertEqual(LS.tick(hosts, deadline=107), "standby")
-            self.assertEqual(waits, [7, 5, 3])
+            self.assertEqual(waits, [3.5, 5, 3])
             self.assertEqual(self.lease_file(other)["holder"], "")
             waits.clear()
             got = LS.op("read", hosts, deadline=108)
-            self.assertEqual(waits, [2])
-            self.assertIsNone(got[str(other)])
+            self.assertEqual(waits, [1, 1])
+            self.assertEqual(clock.time(), 108)
+            self.assertEqual(got, {str(self.wh): None, str(other): None})
 
     def test_failed_check_and_release_share_budget(self):
         LS.tick()

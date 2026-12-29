@@ -370,17 +370,22 @@ def _reach(hp: tuple[str, int], *, deadline: float | None = None) -> bool:
 
 def _probe(deadline: float | None = None) -> bool:
     web, ts = targets()
-    reach = _reach if deadline is None else partial(_reach, deadline=deadline)
     if not web and not ts:
         return True
-    for target in web:  # 先试平台，连上就不碰各台 sshd
+    # 各平台依次试，给最后并行探测的整组 SSH 端口留一份时间。
+    batches = len(web) + bool(ts)
+    for i, target in enumerate(web):
         if deadline is not None and util.monotonic() >= deadline:
             return False
-        if reach(target):
+        end = util.share_deadline(deadline, batches - i)
+        if _reach(target, deadline=end):
             return True
-    if deadline is not None and util.monotonic() >= deadline:
+    if not ts or (deadline is not None and util.monotonic() >= deadline):
         return False
-    with ThreadPoolExecutor(max_workers=max(1, len(ts))) as ex:
+    reach = partial(_reach, deadline=deadline)
+    if len(ts) == 1:
+        return reach(ts[0])
+    with ThreadPoolExecutor(max_workers=len(ts)) as ex:
         return any(ex.map(reach, ts))
 
 
@@ -402,7 +407,8 @@ def check(t: float | None = None, force: bool = False, *, deadline: float | None
         else:
             ok = fresh or _probe(deadline)
         if deadline is not None and util.monotonic() >= deadline:
-            return {"ok": False, "since": None}  # 预算用尽不能作为离线证据写入缓存和日志
+            # 等其他端口超时不能抹掉已连通的结果。到期后不再写缓存和日志。
+            return {"ok": ok, "since": None}
         f = state_dir() / "lan.json"
         old = load_json(f, {})
         since = None if ok else ((old.get("since") or t) if old.get("ok") is False else t)    # 接着上次离线的起点

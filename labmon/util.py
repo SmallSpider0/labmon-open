@@ -35,6 +35,14 @@ def remaining(deadline: float | None, limit: float) -> float:
     return limit if deadline is None else max(0.0, min(limit, deadline - monotonic()))
 
 
+def share_deadline(deadline: float | None, pending: int) -> float | None:
+    """含当前项在内的待试项平分剩余时间，提前结束的余量留给后面的项。"""
+    if deadline is None or pending == 1:
+        return deadline
+    start = monotonic()
+    return min(deadline, start + (deadline - start) / pending)
+
+
 def _next_token() -> int:
     global _SEQ
     with _LOCK:
