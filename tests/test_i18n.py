@@ -329,7 +329,7 @@ class LanguageAssetsTest(MediumTest):
         self.assertTrue(deploy.is_page("labmon/locales/en/help.json"))
 
         auth_path, help_path = root / "locales/en/auth.json", root / "locales/en/help.json"
-        state.save_json(auth_path, {**json.loads(auth_path.read_text(encoding="utf-8")), "username": "Example</script>/*__PY:sample__*/null"})
+        state.save_json(auth_path, {**json.loads(auth_path.read_text(encoding="utf-8")), "username": "Example</script>/*__JS:sample.js__*/"})
         state.save_json(help_path, {**json.loads(help_path.read_text(encoding="utf-8")), "deep_board": "Help</script>"})
         c_name2, _, _, _ = asset("common.")
         ov_name2, tag, version, ov_script = asset("i18n-overview-en.")
@@ -342,10 +342,10 @@ class LanguageAssetsTest(MediumTest):
         self.assertNotEqual(version, old_version)
         self.assertIn(r"Help\u003c/script>", ov_script)
         self.assertNotIn("Help</script>", ov_script)
-        self.assertIn(r"Example\u003c/script>/*__PY:sample__*/null", ov_script)
+        self.assertIn(r"Example\u003c/script>/*__JS:sample.js__*/", ov_script)
         self.assertIn(r'Help\u003c/script>', collect.render_page("overview.html", {}))
         login_rendered = collect.render_page("login.html", {})
-        self.assertIn(r"Example\u003c/script>/*__PY:sample__*/null", login_rendered)
+        self.assertIn(r"Example\u003c/script>/*__JS:sample.js__*/", login_rendered)
         self.assertNotIn("Help\\u003c/script>", login_rendered)
 
         member_path = root / "locales/en/member.json"

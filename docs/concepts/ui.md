@@ -140,7 +140,7 @@
 ### 168. 页面渲染、数据注入、PWA 静态清单图标与带哈希静态资源表
 
 - **唯一实现（全量）**：`web_assets.WebAssets.render_page`（`_inline_template`、`_inline_js`、`_i18n_script`、`web_assets._login_common_js`）、`web_assets.WebAssets.static_assets`（`_build_static_assets`、`web_assets._light_minify`）、`web_assets.pwa_manifest`、`web_assets.pwa_icon_png`、`serve._OfflineHTML`、`web_assets.WebAssets.write_page`、`web_assets.fill` / `fill_raw`
-- **口径**：**页面渲染、数据注入与带哈希静态资源表**：`collect` 保留调用入口。模板按 `/*__CSS__*/` 与 `/*__JS:<路径>__*/` 装配（HTTP 按模块和语言独立轻压缩、哈希并缓存 gzip 9，工作台首屏仅同步加载当前语言词典与 `common`/`ov-core`/`ov-home`/`ov-app`，其余 10 个非首屏重模块经 `window.__LABMON_LAZY_MODULES__` 下发并由 `core.js` 的 `ensureOverviewModules` 并发去重懒加载、首屏后经 `scheduleOverviewPreheat` 空闲预热；离线单文件仍全量内联原文和双语词典），注入 `DATA`/`ME` 时将 `<` 转义为 `\u003c`。看板由 `serve._OfflineHTML` 串行导出，项目沿用 `collect.project_revisions` 生成的 `content_rev` 与 `collect.ui_version()` 判重，周期见[工作台](../workbench.md)。`labmon/types/*.d.ts` 仅作类型声明与检查，不参与渲染与版本指纹计算。
+- **口径**：`collect` 保留调用入口。`tools/gen_web_meta.py` 从 `caps.feature_meta()`、`records.REPORT_TRIAGE` 与 `REPORT_PENDING_LABEL`、`push.all_cats_meta()`、`worker.pure.wait_states_meta()` 生成 `web_meta.generated.js`。两页均在 `common.js` 前加载，文件内容计入 UI 版本。模板按 `/*__CSS__*/` 与 `/*__JS:<路径>__*/` 装配（HTTP 按模块和语言独立轻压缩、哈希并缓存 gzip 9，工作台首屏仅同步加载当前语言词典与 `web-meta`/`common`/`ov-core`/`ov-home`/`ov-app`，其余 10 个非首屏重模块经 `window.__LABMON_LAZY_MODULES__` 下发并由 `core.js` 的 `ensureOverviewModules` 并发去重懒加载、首屏后经 `scheduleOverviewPreheat` 空闲预热；离线单文件仍全量内联原文和双语词典），注入 `DATA`/`ME` 时将 `<` 转义为 `\u003c`。看板由 `serve._OfflineHTML` 串行导出，项目沿用 `collect.project_revisions` 生成的 `content_rev` 与 `collect.ui_version()` 判重，周期见[工作台](../workbench.md)。`labmon/types/*.d.ts` 仅作类型声明与检查，不参与渲染与版本指纹计算。
 
 <a id="c169"></a>
 ### 169. 页面租期文字与剩余时间格式化

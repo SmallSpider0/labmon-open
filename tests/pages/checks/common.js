@@ -1004,7 +1004,7 @@ module.exports = function register(ctx) {
 
     // 10. #690 U4：hostSupports / hostFeatures 单源读取与 hostDrawer「这台能做什么」块
     once("hostSupports"); once("hostFeatures");
-    ok(run(C, "Array.isArray(FEATURE_META) && FEATURE_META.length >= 20"), "FEATURE_META 应由后端 _py_consts 单源注入");
+    ok(run(C, "Array.isArray(FEATURE_META) && FEATURE_META.length >= 20"), "FEATURE_META 应来自生成的静态元数据");
     const drwSelf = run(C, "hostDrawer(D.hosts[0].id)");
     has(drwSelf, "这台能做什么", "hostDrawer 应渲染「这台能做什么」能力区块");
     has(drwSelf, 'id="host-caps"', "hostDrawer 能力区块应带 host-caps 标识");

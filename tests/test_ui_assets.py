@@ -97,14 +97,16 @@ class PageAssetsTest(SmallTest):
             self.assertNotIn("window.__LABMON_LAZY_MODULES__ =", inline)
             self.assertNotIn('rel="stylesheet"', inline)
             rels = web_assets._JS_SLOT.findall((C.HERE / tpl).read_text(encoding="utf-8"))
-            modules = ["common" if r == "common.js" else f"{short}-{Path(r).stem}" for r in rels]
+            self.assertEqual(rels[:2], ["web_meta.generated.js", "common.js"])
+            modules = ["web-meta", "common", *(f"{short}-{Path(r).stem}" for r in rels[2:])]
+            self.assertLess(inline.index("const LABMON_WEB_META ="), inline.index("const FEATURE_META ="))
             lazy_mods = list(web_assets._LAZY_OVERVIEW_MODULES) if stem == "overview" else []
             sync_mods = [m for m in modules if m not in web_assets._LAZY_OVERVIEW_SET] if stem == "overview" else modules
             lazy_urls = {m: prefix + names[m] for m in lazy_mods}
             for rel in [*rels, stem + ".css"]:
                 self.assertTrue(deploy.is_page("labmon/" + rel))
             for rel in rels:
-                self.assertIn(C._read_pkg_js(rel), inline)
+                self.assertIn((C.HERE / rel).read_text(encoding="utf-8"), inline)
             self.assertIn("<style>" + C._pages._page_css(tpl) + "</style>", inline)
             self.assertIn(C._pages._i18n_script(stem), inline)
             urls = {lang: prefix + names[f"i18n-{stem}-{lang}"] for lang in ("zh-CN", "en")}
@@ -159,7 +161,7 @@ class PageAssetsTest(SmallTest):
         by_stem = {k.split(".", 1)[0]: assets[k] for k in assets}
         common_raw, common_gz, _ = by_stem["common"]
         self.assertLess(len(common_gz), 200_000, f"common.js gzip 过大：{len(common_gz)} B")
-        self.assertNotIn(b"/*__PY:locales__*/", common_raw)
+        self.assertIn(b"LABMON_WEB_META.feature_meta", common_raw)
 
         def _extract_dict(raw_bytes: bytes) -> dict:
             txt = raw_bytes.decode("utf-8")
@@ -188,6 +190,7 @@ class PageAssetsTest(SmallTest):
         login_html = C.render_page("login.html", {"empty": False, "entry": "lan", "entry_name": "内网入口", "next": "", "pw_min": 8, "lock_min": 15, "fails": 5})
         login_gz = gzip.compress(login_html.encode("utf-8"), compresslevel=6)
         self.assertLess(len(login_gz), 150_000, f"login.html gzip 过大：{len(login_gz)} B")
+        self.assertNotIn("LABMON_WEB_META", login_html)
         self.assertNotIn("function morphHtml", login_html)
         self.assertNotIn('"admin":{', login_html)
         self.assertNotIn('"colab":{', login_html)
@@ -195,7 +198,7 @@ class PageAssetsTest(SmallTest):
 
         pg_inline = C.render_page("page.html", {})
         self.assertIn(C._pages._i18n_script("page"), pg_inline)
-        self.assertIn(C._read_pkg_js("common.js"), pg_inline)
+        self.assertIn((C.HERE / "common.js").read_text(encoding="utf-8"), pg_inline)
         self.assertNotIn('"admin":{', pg_inline)
         self.assertNotIn('"colab":{', pg_inline)
         self.assertNotIn('"help":{', pg_inline)

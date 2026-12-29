@@ -13,6 +13,7 @@ from pathlib import Path
 from labmon import i18n
 from tests import _repo_scan
 from tests.sizes import SmallTest
+from tools import gen_web_meta
 
 ROOT = Path(__file__).resolve().parents[1]
 BUDGET = ROOT / "tests/i18n_budget.json"
@@ -86,7 +87,9 @@ def py_notice_zh_hits():
 
 def chinese_lines():
     return {rel: sum(bool(HAN.search(line)) for line in _repo_scan.code_lines(ROOT, rel))
-            for _, rel in _repo_scan.iter_files(ROOT, "labmon", (".html", ".js", ".css"))}
+            for path, rel in _repo_scan.iter_files(ROOT, "labmon", (".html", ".js", ".css"))
+            # 仅排除与 Python 规范表逐字节一致的生成数据，手改仍计入预算。
+            if path != gen_web_meta.OUTPUT or path.read_bytes() != gen_web_meta.render().encode("utf-8")}
 
 
 def check_budget():

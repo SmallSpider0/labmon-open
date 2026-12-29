@@ -3892,7 +3892,7 @@ _WHY_NGPU_RE = re.compile(r"要\s*(\d+)\s*张\s*GPU|×\s*(\d+)\s*张")
 
 
 def wait_states_meta():
-    """导出给前端（collect._py_consts）的唯一等待状态规范列表 [[code, label, tone, safe_why], ...]。"""
+    """导出给前端（tools/gen_web_meta.py）的唯一等待状态规范列表 [[code, label, tone, safe_why], ...]。"""
     return [list(x) for x in WAIT_STATES]
 
 

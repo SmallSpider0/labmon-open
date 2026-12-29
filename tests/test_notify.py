@@ -1690,16 +1690,13 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
         self.assertEqual(self._sent_topics_msgs(), [("shared-adm-topic", "空间告急")])
         self.assertEqual(json.loads(self.reqs[0][0].data)["title"], "无主项目")
 
-        # 4. 校验前端由 collect._py_consts 统一注入 push_cats（account.js 不再手写重复列表，#812）
-        from labmon import collect as C
+        # 4. 设置页复用公共脚本的推送类别。
         acc_js = (ROOT / "labmon" / "overview_js" / "account.js").read_text(encoding="utf-8")
         self.assertNotIn("const PUSH_CATS_DEF =", acc_js)
         com_js = (ROOT / "labmon" / "common.js").read_text(encoding="utf-8")
-        self.assertIn("/*__PY:push_cats__*/null", com_js)
-        injected = json.loads(C._py_consts()["push_cats"])
-        self.assertEqual(injected, P.all_cats_meta())
+        self.assertIn("LABMON_WEB_META.push_cats", com_js)
         self.assertEqual(
-            [(c["id"], c["label"], c["desc"], c["admin"]) for c in injected if c["configurable"]],
+            [(c["id"], c["label"], c["desc"], c["admin"]) for c in P.all_cats_meta() if c["configurable"]],
             list(P.EVENT_CATS),
         )
 

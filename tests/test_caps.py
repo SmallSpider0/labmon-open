@@ -1260,7 +1260,7 @@ class HostCapsRenderTest(_CapsFixture, LargeTest):
         now = 1700003600.0
         entries, expected_by_id = self._drawer_entries(now)
 
-        # 渲染真实 overview.html（含 _py_consts 注入的 FEATURE_META），在 Node 中逐一核对 10 档案 × 全量 FEATURE_NEEDS
+        # 渲染真实 overview.html（含 静态资源中的 FEATURE_META），在 Node 中逐一核对 10 档案 × 全量 FEATURE_NEEDS
         snap = {
             "generated": now,
             "hosts": entries,

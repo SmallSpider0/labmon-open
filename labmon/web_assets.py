@@ -16,16 +16,10 @@ from typing import Any, Callable, Mapping, NamedTuple, cast
 
 from . import i18n
 from .state import file_sig, write_atomic
-from .worker.pure import WAIT_STATE_MAP, wait_state, wait_states_meta, waiting_gpu_n
+from .worker.pure import WAIT_STATE_MAP, wait_state, waiting_gpu_n
 
 
-class WebMeta(NamedTuple):
-    statuses: tuple[tuple[str, str, str], ...]
-    pending: str
-    features: list[dict[str, str]]
-    push_cats: list[dict[str, str | bool]]
-
-
+_SHARED_JS = {"web_meta.generated.js": "web-meta", "common.js": "common"}
 _JS_SLOT = re.compile(r"/\*__JS:([A-Za-z0-9_./-]+\.js)__\*/")
 _I18N_SLOT = re.compile(r"/\*__I18N:([a-z0-9_-]+)__\*/")
 _LOGIN_COMMON_SLOT = "/*__LOGIN_COMMON__*/"
@@ -48,9 +42,6 @@ class AssetSnapshot(NamedTuple):
     sig: _AssetSig
     bundle: _AssetBundle
     check_at: float
-
-
-_PY_SLOT = re.compile(r"/\*__PY:([a-z_]+)__\*/(?:null|\[\])")
 
 
 # 只在普通代码状态整理空白。字符串、正则、模板文本和 CSS 转义均原样复制。
@@ -263,10 +254,8 @@ def _normalize_waiting_rows(rows: list[Any]) -> list[Any]:
 class WebAssets:
     """HTTP 与离线页面共用一份资源快照。"""
 
-    def __init__(self, meta_fn: Callable[[], WebMeta],
-                 norm_job_hold: Callable[[dict[str, Any]], dict[str, Any]],
+    def __init__(self, norm_job_hold: Callable[[dict[str, Any]], dict[str, Any]],
                  attach_offline_storage: Callable[[dict[str, Any], float | None], dict[str, Any]]) -> None:
-        self._meta_fn = meta_fn
         self._norm_job_hold = norm_job_hold
         self._attach_offline_storage = attach_offline_storage
         self.HERE = Path(__file__).resolve().parent
@@ -275,22 +264,11 @@ class WebAssets:
         self._ASSET_CHECK_S = 2.0
         self._asset_clock = time.monotonic
 
-    def _py_consts(self) -> dict[str, str]:
-        """将后端取值表编码为页面脚本插槽所需的 JSON。"""
-        meta = self._meta_fn()
-        return {
-            "report_triage": json.dumps({"statuses": [list(x) for x in meta.statuses], "pending": meta.pending}, ensure_ascii=False),
-            "feature_meta": json.dumps(meta.features, ensure_ascii=False),
-            "push_cats": json.dumps(meta.push_cats, ensure_ascii=False),
-            "wait_states": json.dumps(wait_states_meta(), ensure_ascii=False),
-        }
-
-    def _read_pkg_js(self, rel: str) -> str:
+    def _read_script(self, rel: str) -> str:
         p = (self.HERE / rel).resolve()
         if not p.is_relative_to(self.HERE) or not p.is_file():
             raise FileNotFoundError(f"找不到内联脚本：{rel}")
-        consts = self._py_consts()
-        return _PY_SLOT.sub(lambda m: _script_json(consts[m.group(1)]), p.read_text(encoding="utf-8"))
+        return p.read_text(encoding="utf-8")
 
     def _i18n_script(self, scope: str, language: str | None = None) -> str:
         """生成单语或双语词典脚本（按页分域，先于或后于 common.js 执行均可自动合并进唯一 I18N 表）。"""
@@ -310,7 +288,7 @@ class WebAssets:
     def _inline_js(self, html: str, read_js: Callable[[str], str] | None = None) -> str:
         """把模板里的 /*__JS:...__*/、/*__I18N:...__*/ 与登录极简底座替换成对应脚本原文（单文件渲染，file:// 打开也可用）。"""
         if read_js is None:
-            read_js = self._read_pkg_js
+            read_js = self._read_script
         out = _JS_SLOT.sub(lambda m: read_js(m.group(1)), html)
         out = _I18N_SLOT.sub(lambda m: self._i18n_script(m.group(1)), out)
         if _LOGIN_COMMON_SLOT in out:
@@ -321,7 +299,8 @@ class WebAssets:
         """版本指纹、静态资源与两种页面缓存共用的运行期源文件。"""
         pages = [(self.HERE / tpl).with_suffix(ext) for tpl in _PAGE_TEMPLATES for ext in (".html", ".css")]
         locales = [p for lang in i18n.SUPPORTED_LANGS for p in sorted((self.HERE / "locales" / lang).glob("*.json"))]
-        return [*pages, *locales, self.HERE / "login.html", self.HERE / "common.js", *sorted((self.HERE / "page_js").glob("*.js")), *sorted((self.HERE / "overview_js").glob("*.js"))]
+        return [*pages, *locales, self.HERE / "login.html", *(self.HERE / name for name in _SHARED_JS),
+                *sorted((self.HERE / "page_js").glob("*.js")), *sorted((self.HERE / "overview_js").glob("*.js"))]
 
     def _page_css(self, tpl: str) -> str:
         return (self.HERE / tpl).with_suffix(".css").read_text(encoding="utf-8")
@@ -338,13 +317,12 @@ class WebAssets:
             h.update(b"\0")
             h.update(p.read_bytes())
             h.update(b"\0")
-        h.update(json.dumps(self._py_consts(), sort_keys=True).encode("utf-8"))     # 注入页面的后端常量变了也算前端变了
         h.update(json.dumps({"scopes": i18n.PAGE_I18N_SCOPES, "login_common": i18n.LOGIN_COMMON_KEYS, "canonical": i18n.CANONICAL_KEYS}, sort_keys=True).encode("utf-8"))
         return h.hexdigest()[:12]
 
     def _build_static_assets(self) -> _AssetBundle:
         """HTTP 壳、带内容哈希的预压缩资源（含独立按页分域 i18n 词典）与离线模板共用同一批脚本和样式。"""
-        read_js = functools.cache(self._read_pkg_js)
+        read_js = functools.cache(self._read_script)
         inline: dict[str, str] = {}
         assets: dict[str, tuple[bytes, bytes, str]] = {}
         ui_ver = self._compute_ui_version()
@@ -364,7 +342,7 @@ class WebAssets:
             shell = raw_html.replace(_STYLE_SLOT, "\n".join(tags), 1)
             return _SCRIPT_RE.sub(lambda _: _data_init_scripts(head_js), shell, count=1)
 
-        common_name = put("common", "js", read_js("common.js"))
+        shared = {rel: (mod, put(mod, "js", read_js(rel))) for rel, mod in _SHARED_JS.items()}
         shells: dict[tuple[str, str], str] = {}
 
         for tpl in _PAGE_TEMPLATES:
@@ -375,7 +353,7 @@ class WebAssets:
                 raise ValueError(f"{tpl} 缺少页面脚本或样式占位符")
             body = script.group(1)
             prefix = "ov" if stem == "overview" else "pg"
-            entries = [("common", common_name) if rel == "common.js"
+            entries = [shared[rel] if rel in shared
                        else (f"{prefix}-{Path(rel).stem}", put(f"{prefix}-{Path(rel).stem}", "js", read_js(rel)))
                        for rel in _JS_SLOT.findall(body)]
             if stem == "overview":

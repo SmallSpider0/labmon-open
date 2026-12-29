@@ -145,7 +145,7 @@ def event_cats(*, admin: bool = False) -> list[dict[str, str]]:
 
 
 def all_cats_meta() -> list[dict[str, str | bool]]:
-    """返回全部已登记推送类别元数据（含可静音类别与 test 特殊类别），供 collect._py_consts 一次性注入前端 common.js（#812）。"""
+    """返回全部已登记推送类别元数据（含可静音类别与 test 特殊类别），供 tools/gen_web_meta.py 生成静态资源（#812）。"""
     return [
         {"id": cid, "label": label, "desc": desc, "admin": adm, "configurable": cid in EVENT_CAT_IDS}
         for cid, label, desc, adm in ALL_CATS
