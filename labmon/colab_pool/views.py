@@ -1336,12 +1336,17 @@ def _card_rescue_summary(c: Mapping[str, Any], st: str, cur_now: float) -> dict[
     ):
         return {}
 
-    def _nums(key: str) -> list[float]:
-        return [float(s[key]) for s in slots if isinstance(s.get(key), (int, float)) and not isinstance(s.get(key), bool)]
+    def _num(slot: Mapping[str, Any], key: str) -> float | None:
+        v = slot.get(key)
+        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
-    raw_u, hard = _nums("rescue_until"), _nums("rescue_hard_until")
-    soft = [v for v in raw_u if v > cur_now]
-    eta = min(soft) if soft else (min(hard) if hard else (min(raw_u) if raw_u else None))
+    etas: list[float] = []
+    for s in slots:
+        soft, hard = _num(s, "rescue_until"), _num(s, "rescue_hard_until")
+        pick = soft if (soft is not None and soft > cur_now) else (hard if hard is not None else soft)
+        if pick is not None:
+            etas.append(pick)
+    eta = min(etas) if etas else None
     return {"rescuing": True, **({"rescue_eta": eta} if eta is not None else {})}
 
 

@@ -2970,15 +2970,17 @@ function colabRacksSec(p, liveEntries, now) {
       ? wc.cu_rate
       : (typeof h?.cu_rate === "number" && Number.isFinite(h.cu_rate) && h.cu_rate > 0 ? h.cu_rate : null);
     if (cuRate != null) guardParts.push(`<span class="colab-guard-item">${t("colab.rack_cu_rate", {rate: `<b>${fmtCu(cuRate)}</b>`})}</span>`);
-    if (isManaged && p.is_owner) {
-      const provHasGuard = typeof p?.provider_info?.guard_version === "number"
-        && Number.isFinite(p.provider_info.guard_version)
-        && p.provider_info.guard_version >= 1;
-      const wcLaunching = wc?.state === "launching" || wc?.state === "start_pending";
-      if (typeof wc?.guard_version === "number" && Number.isFinite(wc.guard_version) && wc.guard_version >= 1) {
-        guardParts.push(`<span class="colab-guard-item is-ok" ${tip(t("colab.rack_guard_ok_tip"))}>${esc(t("colab.rack_guard_ok"))}</span>`);
-      } else if (wc && Object.prototype.hasOwnProperty.call(wc, "guard_version") && !(wcLaunching && wc.guard_version == null && provHasGuard)) {
-        guardParts.push(`<span class="colab-guard-item is-warn" ${tip(t("colab.rack_guard_old_tip"))}>${esc(t("colab.rack_guard_old"))}</span>`);
+    if (isManaged) {
+      if (p.is_owner) {
+        const provHasGuard = typeof p?.provider_info?.guard_version === "number"
+          && Number.isFinite(p.provider_info.guard_version)
+          && p.provider_info.guard_version >= 1;
+        const wcLaunching = wc?.state === "launching" || wc?.state === "start_pending";
+        if (typeof wc?.guard_version === "number" && Number.isFinite(wc.guard_version) && wc.guard_version >= 1) {
+          guardParts.push(`<span class="colab-guard-item is-ok" ${tip(t("colab.rack_guard_ok_tip"))}>${esc(t("colab.rack_guard_ok"))}</span>`);
+        } else if (wc && Object.prototype.hasOwnProperty.call(wc, "guard_version") && !(wcLaunching && wc.guard_version == null && provHasGuard)) {
+          guardParts.push(`<span class="colab-guard-item is-warn" ${tip(t("colab.rack_guard_old_tip"))}>${esc(t("colab.rack_guard_old"))}</span>`);
+        }
       }
       if (isDriveExpired) {
         guardParts.push(`<span class="colab-guard-item is-bad" ${tip(holdTip)}>${esc(holdTip)}</span>`);
@@ -2987,20 +2989,9 @@ function colabRacksSec(p, liveEntries, now) {
         if (rUntil != null) {
           guardParts.push(`<span class="colab-guard-item is-bad" data-cgrab-cd="${esc(String(rUntil))}" data-cgrab-lbl="${esc(t("colab.cd_lbl_rescue"))}" data-cgrab-kind="rescue">${esc(colabGrabCountdownText(t("colab.cd_lbl_rescue"), rUntil, now, "rescue"))}</span>`);
         }
-      } else if (dStage && ["preparing", "ready", "pushing_ckpt", "finalizing", "pushing_out", "confirmed"].includes(dStage.code)) {
+      } else if (p.is_owner && dStage && ["preparing", "ready", "pushing_ckpt", "finalizing", "pushing_out", "confirmed"].includes(dStage.code)) {
         const cls = dStage.tone === "ok" ? " is-ok" : " is-acc";
         guardParts.push(`<span class="colab-guard-item${cls}" ${tip(dStage.tip)}>${esc(dStage.label)}</span>`);
-      } else if (isResetting) {
-        guardParts.push(`<span class="colab-guard-item is-warn">${esc(t("colab.rack_resetting_tip"))}</span>`);
-      }
-    } else if (isManaged) {
-      if (isDriveExpired) {
-        guardParts.push(`<span class="colab-guard-item is-bad" ${tip(holdTip)}>${esc(holdTip)}</span>`);
-      } else if (isRescuing) {
-        guardParts.push(`<span class="colab-guard-item is-bad" ${tip(holdTip)}>${esc(holdTip)}</span>`);
-        if (rUntil != null) {
-          guardParts.push(`<span class="colab-guard-item is-bad" data-cgrab-cd="${esc(String(rUntil))}" data-cgrab-lbl="${esc(t("colab.cd_lbl_rescue"))}" data-cgrab-kind="rescue">${esc(colabGrabCountdownText(t("colab.cd_lbl_rescue"), rUntil, now, "rescue"))}</span>`);
-        }
       } else if (isResetting) {
         guardParts.push(`<span class="colab-guard-item is-warn">${esc(t("colab.rack_resetting_tip"))}</span>`);
       }

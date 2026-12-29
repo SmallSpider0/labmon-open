@@ -118,3 +118,14 @@ class ColabPoolMetricsTest(MediumTest):
             self.assertNotIn("rescue_eta", exp)
             for k in owner_only:
                 self.assertNotIn(k, exp)
+
+    def test_staggered_slot_rescue_eta_picks_earliest_effective(self):
+        from labmon.colab_pool.views import _card_rescue_summary
+        card = {
+            "state": "busy",
+            "slot_states": [
+                {"attempt_id": "a1", "guard_state": "rescuing", "rescue_until": self.now - 250, "rescue_hard_until": self.now + 50},
+                {"attempt_id": "a2", "guard_state": "rescuing", "rescue_until": self.now + 500, "rescue_hard_until": self.now + 800},
+            ],
+        }
+        self.assertEqual(_card_rescue_summary(card, "busy", self.now), {"rescuing": True, "rescue_eta": self.now + 50})
