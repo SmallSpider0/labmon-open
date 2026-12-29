@@ -731,11 +731,15 @@ def record_stage(conn, card, now):
 
     def merge(meta):
         old = meta.get("drive_result") or {}
-        if old.get("state") in ("confirmed", "expired", "not_started", state):
+        if old.get("state") in ("confirmed", "not_started", state):
+            return False
+        if old.get("state") == "expired" and state != "confirmed":
             return False
         if state == "confirmed" and not old.get("folder_id"):
             return False
         meta["drive_result"] = dict(old, version=1, state=state, updated_at=now)
+        if state == "confirmed":
+            meta["drive_result"].pop("error_code", None)
         if state in ("rescuing", "expired"):
             reason = card.get("guard_reason")
             if not reason or reason == "result_unconfirmed":

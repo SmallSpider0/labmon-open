@@ -1230,6 +1230,40 @@ class PoolFlow(MediumTest):
             self.assertFalse(self.exchange())
         self.assertEqual(self.result_state(job), "expired")
 
+    def test_expired_cleanup_requires_provider_proof_and_current_guard_confirmation(self):
+        for verified in (False, True):
+            with self.subTest(verified=verified):
+                if verified:
+                    self.setup_pool()
+                _, job = self.prepared()
+                self.report(job, warm_state="busy", stage="running", guard_state="active")
+                budgets._claim_budget_stop(dict(job, host_id=self.name, max_cu=1, est_cu=1), self.now)
+                reset, = self.exchange()
+                if verified:
+                    receipt = dict(reset, state="verified", folder_id="result", generation="g", final_gen="f")
+                    accepted, = self.exchange(receipt)
+                    self.assertEqual(accepted["verified"], DS.delivery_proof("result", "g", "f"))
+                self.assert_delivery_expires(reset)
+                self.now += 1801
+                clean = dict(warm_state="warm_idle", stage="cleaned", drive_stage="confirmed", result_state="confirmed")
+                if not verified:
+                    out = self.report(reset, **clean, drive_verified="untrusted")
+                    self.assertTrue(out["sync_failed_held"])
+                    card = self.saved_card()
+                    self.assertEqual((card["state"], card["drive_stage"]), ("reconcile_hold", "expired"))
+                    self.assertNotIn("drive_verified", card)
+                    self.assertEqual(self.result_state(reset), "expired")
+                    self.assertEqual(guard.result_release_decision(dict(card, result_state="confirmed"), now=self.now), "hold")
+                    continue
+                self.assertTrue(self.report(job, **clean)["ignored_identity_mismatch"])
+                self.assertTrue(self.report(reset, **dict(clean, result_state="pending"))["sync_failed_held"])
+                self.report(reset, stage="exited", warm_state="resetting", result_state="confirmed")
+                self.assertEqual(self.saved_card()["state"], "reconcile_hold")
+                out = self.report(reset, warm_state="warm_idle", stage="cleaned", drive_stage="expired")
+                self.assertFalse(out.get("sync_failed_held"))
+                self.assertEqual(self.saved_card()["state"], "warm_idle")
+                self.assertEqual(self.result_state(reset), "confirmed")
+
     def test_reset_delivery_deadline(self):
         for action in ("budget", "remove"):
             with self.subTest(action=action):

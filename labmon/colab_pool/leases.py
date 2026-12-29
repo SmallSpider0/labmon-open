@@ -1423,6 +1423,19 @@ def _clean_vm_slot(conn, report, vm, aid, releasing):
     return False, None
 
 
+def _cleanup_flags(
+    card: dict[str, Any], vm: dict[str, Any], stage: str, ws: str, drained: bool, now: float,
+) -> tuple[bool, bool, bool, bool]:
+    # 交付确认和清理回执可分两次到达。保留隔离原因，直到本代回执真正被消费。
+    shared_cleanup = card is not vm or bool(vm.get("last_cleanup"))
+    result_held = card.get("hold_from") == "result_unconfirmed"
+    can_clean = stage == "cleaned" and result_release_decision(card, now=now) == "allow"
+    late_cleanup = (result_held and card.get("state") == "reconcile_hold" and can_clean
+                    and (ws == "warm_idle" or (shared_cleanup and ws == "busy")
+                         or (not shared_cleanup and drained and ws in ("releasing", "reset_blocked"))))
+    return shared_cleanup, result_held, can_clean, late_cleanup
+
+
 def _reconcile_pool_lease_sync(
     pid: str,
     hid: str,
@@ -1497,15 +1510,15 @@ def _reconcile_pool_lease_sync(
         _record_exit(conn, pl_aid, stage, now)
         if not releasing and stage in ("exited", "sync_failed"):
             changed |= hold_expired_result(card, now=now)
-        if changed:
+        shared_cleanup, result_held, can_clean, late_cleanup = _cleanup_flags(card, vm, stage, ws, drained, now)
+        if changed or late_cleanup:
             record_stage(conn, card, now)
 
         if start_safe or (ws in ("start_failed", "start_uncertain") and may_have_started(card)):
             need_flush, notify_msg = _reconcile_start_failure_in_tx(conn, report, start_safe, pl_aid, reset_err)
             changed |= bool(notify_msg or out.get("start_failed_reconciled"))
-        elif releasing or (stage == "cleaned" and (card is not vm or vm.get("last_cleanup"))
-                           and card.get("state") == "resetting"):
-            if result_release_decision(card, now=now) == "allow":
+        elif releasing or (stage == "cleaned" and shared_cleanup and (card.get("state") == "resetting" or late_cleanup)):
+            if can_clean:
                 need_flush, sync_bind_args = _clean_vm_slot(conn, report, vm, pl_aid, releasing)
                 changed = True
         elif ws == "busy" and stage == "running" and card.get("state") != "busy" and may_have_started(card):
@@ -1515,7 +1528,7 @@ def _reconcile_pool_lease_sync(
             out["confirmed_running"] = True
             if card is vm:
                 sync_bind_args = _binding_args(card)
-        elif card.get("sync_failed") or card.get("hold_from") == "result_unconfirmed":
+        elif card.get("sync_failed") or (result_held and not late_cleanup):
             blocked, need_flush, notify_msg = _reconcile_blocked_reset(report, "sync_failed", reset_err, drained)
             changed |= blocked
         elif card is not vm or (ws == "reset_blocked" and stage == "reset_blocked" and pl.get("active_slots")):
@@ -1546,8 +1559,8 @@ def _reconcile_pool_lease_sync(
                 changed = True
                 need_flush = True
                 out["drained_releasing"] = True
-        elif ws == "warm_idle" and stage == "cleaned" and result_release_decision(card, now=now) == "allow" and (
-            card.get("state") in ("busy", "resetting", "draining_release")
+        elif ws == "warm_idle" and can_clean and (
+            late_cleanup or card.get("state") in ("busy", "resetting", "draining_release")
             or (card.get("state") == "reconcile_hold" and card.get("hold_from") == "reset_timeout")
         ):
             if card.get("reset_release") or card.get("release_reason"):

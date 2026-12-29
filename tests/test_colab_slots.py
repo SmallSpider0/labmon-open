@@ -1879,6 +1879,65 @@ class SlotLifecycle(_SlotFixture, MediumTest):
     def test_expired_rescue_keeps_both_slots(self):
         self.check_shared_release(True)
 
+    def report_reset(self, slot, dt, **fields):
+        identity = dict(attempt_id=slot["reset_attempt_id"], lease_id=slot["reset_lease_id"], lease_gen=slot["reset_gen"])
+        return leases._reconcile_pool_lease_sync(self.pid, self.hid, self.iid,
+            dict(pool_lease=dict(identity, **fields)), self.now+dt)
+
+    def expire_legacy_reset(self, *, release=False):
+        self.change_card(lambda db, state, vm: vm.update(sync_mode="legacy", require_drive_sync=True))
+        if release:
+            pool.queue_kill(self.owner, "proj-a", self.pid, "a", release=True, t=self.now+5,
+                            dispatch_fn=lambda *_: dict(ok=True, data=dict(stage="accepted")))
+        else:
+            self.budget(self.aid, 5)
+        self.report_reset(self.card_from_disk(), 6, warm_state="reset_blocked", stage="sync_failed",
+                          guard_version=1, result_state="failed", rescue_hard_rem_s=0)
+        card = self.card_from_disk()
+        self.assertEqual((card["state"], card["hold_from"]), ("reconcile_hold", "result_unconfirmed"))
+        return card
+
+    def test_legacy_expired_delivery_accepts_only_current_confirmed_cleanup(self):
+        card = self.expire_legacy_reset()
+        clean = dict(warm_state="warm_idle", stage="cleaned", result_state="confirmed")
+        for fields in (dict(clean, lease_gen=card["reset_gen"]-1), dict(clean, lease_id="old")):
+            self.assertTrue(self.report_reset(card, 7, **fields)["ignored_identity_mismatch"])
+        self.assertTrue(self.report_reset(card, 8, **dict(clean, result_state="pending"))["sync_failed_held"])
+        self.assertEqual(self.card_from_disk()["state"], "reconcile_hold")
+        out = self.report_reset(card, 9, **clean)
+        self.assertFalse(out.get("sync_failed_held"))
+        self.assertEqual(out["settled_stopping"], [self.aid])
+        card = self.card_from_disk()
+        self.assertEqual(card["state"], "warm_idle")
+        self.assertNotIn("hold_from", card)
+        self.assertNotIn("reconcile_reason", card)
+        with store.colab_read_conn() as db:
+            meta, = db.execute("SELECT meta_json FROM colab_attempts WHERE attempt_id=?", (self.aid,)).fetchone()
+            self.assertEqual(json.loads(meta)["kill_stage"], "cleaned")
+
+    def test_expired_delivery_preserves_requested_release_until_drained(self):
+        card = self.expire_legacy_reset(release=True)
+        with patch.object(leases, "flush_pool_side_effects"):
+            self.report_reset(card, 7, warm_state="releasing", stage="cleaned", result_state="confirmed")
+            self.assertEqual(self.card_from_disk()["state"], "reconcile_hold")
+            self.report_reset(card, 8, warm_state="releasing", stage="cleaned", drained=True)
+        card = self.card_from_disk()
+        self.assertEqual(card["state"], "releasing")
+        self.assertNotIn("hold_from", card)
+
+    def test_expired_slots_accept_last_cleanup_first(self):
+        self.check_shared_release(True)
+        first, last = model.card_slots(self.card_from_disk())
+
+        self.report_reset(last, 10062, warm_state="warm_idle", stage="cleaned", result_state="confirmed")
+        self.assertEqual(leases.slot_projects(self.pid, self.hid, self.iid), {"proj-a"})
+        out = self.report_reset(first, 10063, warm_state="busy", stage="cleaned", result_state="not_required")
+        self.assertTrue(out["sync_failed_held"])
+        self.assertEqual(self.card_from_disk()["state"], "reconcile_hold")
+        self.report_reset(first, 10064, warm_state="busy", stage="cleaned", result_state="confirmed")
+        vm = self.card_from_disk()
+        self.assertEqual((vm["state"], vm["cleaned_attempt_id"]), ("warm_idle", last["attempt_id"]))
+
     def test_aggregate_reset_timeout_matches_guard(self):
         self.check_shared_release(False)
 

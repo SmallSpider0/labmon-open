@@ -166,7 +166,7 @@ def result_release_decision(card: Mapping[str, Any], *, now: float) -> str:
         return "allow"
     if delivery_expired(card, now=now) or card.get("sync_failed") or card.get("rescue_started_at") is not None:
         return "hold"
-    if card.get("sync_mode") == "auto" and card.get("result_state") != "confirmed":
+    if card.get("sync_mode") == "auto" and (card.get("result_state") != "confirmed" or not card.get("drive_verified")):
         return "hold"
     if card.get("guard_version") and card.get("state") in ("busy", "start_pending") and (
         card.get("guard_state") == "active" and not card.get("agent_drained")
