@@ -615,9 +615,9 @@ const isEphemeralHost = h => hostCaps(h).source === "ephemeral";
 const isLocalDiskHost = h => hostCaps(h).home?.[0] === "local";
 const isAgentHost = h => hostCaps(h).link === "agent";
 const isMemberHost = h => hostCaps(h).source === "member";
-// 主机能力功能元数据由 labmon/caps.py FEATURE_NEEDS 经 collect._read_pkg_js 单源注入（#690 U4）
+// 主机能力功能元数据由 labmon/caps.py FEATURE_NEEDS 生成（#690 U4）
 /** @type {{k: string, label: string, desc: string}[]} */
-const FEATURE_META = /*__PY:feature_meta__*/[];
+const FEATURE_META = LABMON_WEB_META.feature_meta;
 const FEATURE_META_MAP = Object.fromEntries(FEATURE_META.map(x => [x.k, x]));
 /** @param {string} key @param {string} [lang] @returns {boolean} */
 function hasI18nKey(key, lang) {
@@ -4209,9 +4209,9 @@ function clipNames(names, max = 3, unit = t("common.clip_unit_dep")) {
 // 推演里排在谁后面（[[项目, 任务]]）；self 是本项目时只写任务名，匿名他人前置（p 为 null）直接写任务占位，多前置时按上限截断
 const afterText = (af, self, max = 3) => clipNames(af.map(([p, n]) => !p ? (n || t("common.occ_behind_o")) : p === self ? n : t("common.dep_other_job", {p, n})), max);
 // 问题报告分类与处置回执状态（#379，唯一实现）：页面上所有报告分类徽标与处置回执文案都经这里生成。
-// 处置状态的键、文字、色调与生命周期顺序只在 records.REPORT_TRIAGE 定义，出页面时由 collect._read_pkg_js 注入（#657）
+// 处置状态的键、文字、色调与生命周期顺序只在 records.REPORT_TRIAGE 定义（#657）
 const REPORT_KIND_KEYS = {bug: ["common.rep_bug", "bad"], friction: ["common.rep_friction", "warn"], idea: ["common.rep_idea", "ok"]};
-const REPORT_TRIAGE_DEF = /*__PY:report_triage__*/null;
+const REPORT_TRIAGE_DEF = LABMON_WEB_META.report_triage;
 const REPORT_TRIAGE_META = Object.fromEntries((REPORT_TRIAGE_DEF?.statuses || []).map(([k, lab, tone]) => [k, [lab, tone]]));
 const reportKindMeta = k => { const m = REPORT_KIND_KEYS[k]; return m ? [t(m[0]), m[1]] : null; };
 const reportTriageLabel = st => {
@@ -4222,13 +4222,13 @@ const reportTriagePendingLabel = () => hasI18nKey("common.rt_pending") ? t("comm
 const reportTriageEntries = () => (REPORT_TRIAGE_DEF?.statuses || []).map(([k, , tone]) => [k, reportTriageLabel(k), tone]);
 const reportTriageMeta = st => { const m = REPORT_TRIAGE_META[st]; return m ? [reportTriageLabel(st), m[1]] : null; };
 const reportKindBadge = k => { const m = reportKindMeta(k); return m ? `<span class="badge b-${m[1]}">${esc(m[0])}</span>` : ""; };
-// 推送类别与投递结果（#812，唯一实现）：类别元数据只在 push.ALL_CATS 定义，出页面时由 collect._py_consts 注入；
+// 推送类别与投递结果（#812，唯一实现）：类别元数据只在 push.ALL_CATS 定义；
 // 设置页开关、记录页「推送」分类与 #/me/push 最近 5 条推送共用同一份中文映射与色标口径
-const PUSH_CATS_DEF = /*__PY:push_cats__*/null;
+const PUSH_CATS_DEF = LABMON_WEB_META.push_cats;
 const PUSH_CAT_MAP = Object.fromEntries((PUSH_CATS_DEF || []).map(c => [c.id, c]));
-// 等待状态唯一规范表（#859）：只在 worker.pure.WAIT_STATES 定义，出页面时由 collect._py_consts 注入；
+// 等待状态唯一规范表（#859）：只在 worker.pure.WAIT_STATES 定义；
 // 总览页、算力池页与主机页排队表共用同一短标签、色调与安全短文案口径
-const WAIT_STATES_DEF = /*__PY:wait_states__*/null;
+const WAIT_STATES_DEF = LABMON_WEB_META.wait_states;
 const WAIT_STATE_MAP = Object.fromEntries((WAIT_STATES_DEF || []).map(([code, label, tone, why]) => [code, {code, label, tone, why}]));
 const isWaitTask = w => !!(w && (w.name || w.other));
 const isBlockedQueue = w => !!(w && !w.name && !w.other);

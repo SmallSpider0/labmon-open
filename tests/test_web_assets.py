@@ -15,14 +15,9 @@ from tests.sizes import SmallTest
 
 class WebAssetsTest(SmallTest):
     def setUp(self):
-        self.meta = web.WebMeta(
-            (("done", "完成", "ok"),), "待处理",
-            [{"k": "disk", "label": "磁盘", "desc": "<容量>"}],
-            [{"key": "alert", "enabled": True}],
-        )
         self.storage = mock.Mock(side_effect=lambda data, now: {**data, "storage": {"at": now}})
         self.hold = mock.Mock(side_effect=lambda job: {**job, "hold": True})
-        self.pages = web.WebAssets(lambda: self.meta, self.hold, self.storage)
+        self.pages = web.WebAssets(self.hold, self.storage)
 
     def test_import_boundary(self):
         tree = ast.parse(Path(web.__file__).read_text(encoding="utf-8"))
@@ -47,7 +42,7 @@ class WebAssetsTest(SmallTest):
                 mock.patch.object(state, "file_sig", side_effect=fail):
             spec.loader.exec_module(module)
             cb = mock.Mock(side_effect=fail)
-            pages = module.WebAssets(cb, cb, cb)
+            pages = module.WebAssets(cb, cb)
         cb.assert_not_called()
         self.assertIsNone(pages._ASSET_CACHE)
 
@@ -55,7 +50,7 @@ class WebAssetsTest(SmallTest):
         for name in (
             "asset_snapshot", "asset_sig", "static_assets", "ui_version",
             "render_page_raw", "render_page", "write_page", "render",
-            "_py_consts", "_read_pkg_js", "_normalize_overview_waiting",
+            "_normalize_overview_waiting",
         ):
             with self.subTest(name=name):
                 method = getattr(collect, name)
@@ -73,42 +68,26 @@ class WebAssetsTest(SmallTest):
         expected = [root / name for name in ("overview.html", "overview.css", "page.html", "page.css")]
         for lang in i18n.SUPPORTED_LANGS:
             expected.extend(sorted((root / "locales" / lang).glob("*.json")))
-        expected.extend([root / "login.html", root / "common.js"])
+        expected.extend([root / "login.html", root / "web_meta.generated.js", root / "common.js"])
         for directory in ("page_js", "overview_js"):
             expected.extend(sorted((root / directory).glob("*.js")))
         self.assertEqual(self.pages._asset_sources(), expected)
 
     def test_script_read_order_and_cache_lifetime(self):
-        expected = ["common.js"]
+        expected = ["web_meta.generated.js", "common.js"]
         for template in ("overview.html", "page.html"):
             html = (self.pages.HERE / template).read_text(encoding="utf-8")
             expected.extend(web._JS_SLOT.findall(html))
         order = list(dict.fromkeys(expected))
-        with mock.patch.object(self.pages, "_read_pkg_js", wraps=self.pages._read_pkg_js) as read, \
+        with mock.patch.object(self.pages, "_read_script", wraps=self.pages._read_script) as read, \
                 mock.patch.object(web, "_light_minify", side_effect=lambda text, ext: text), \
                 mock.patch.object(web.gzip, "compress", return_value=b""):
             first = self.pages._build_static_assets()
             self.assertEqual(read.call_args_list, [mock.call(rel) for rel in order])
             read.reset_mock()
-            self.meta = self.meta._replace(pending="重新读取")
             second = self.pages._build_static_assets()
             self.assertEqual(read.call_args_list, [mock.call(rel) for rel in order])
-        self.assertNotEqual(first.ui_version, second.ui_version)
-        self.assertNotEqual(first.inline["page.html"], second.inline["page.html"])
-        self.assertIn("重新读取", second.inline["page.html"])
-
-    def test_metadata_slots(self):
-        constants = self.pages._py_consts()
-        self.assertEqual({k: json.loads(v) for k, v in constants.items()}, {
-            "report_triage": {"statuses": [["done", "完成", "ok"]], "pending": "待处理"},
-            "feature_meta": self.meta.features,
-            "push_cats": self.meta.push_cats,
-            "wait_states": pure.wait_states_meta(),
-        })
-        src = self.pages._inline_js("/*__JS:common.js__*/")
-        self.assertNotIn("/*__PY:", src)
-        self.assertIn(r"\u003c容量>", src)
-        self.assertIn("待处理", src)
+        self.assertEqual(first, second)
 
     def test_version_inputs(self):
         root = fixtures.mkdtemp(self)
@@ -123,8 +102,6 @@ class WebAssetsTest(SmallTest):
         for name in ("PAGE_I18N_SCOPES", "LOGIN_COMMON_KEYS", "CANONICAL_KEYS"):
             with self.subTest(name=name), mock.patch.object(i18n, name, {}):
                 self.assertNotEqual(self.pages._compute_ui_version([file]), version)
-        self.meta = self.meta._replace(pending="等待")
-        self.assertNotEqual(self.pages._compute_ui_version([file]), version)
 
     def _snapshot(self):
         template = "<title>labmon</title>/*__DATA__*/null|/*__ME__*/null"

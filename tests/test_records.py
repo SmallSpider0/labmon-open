@@ -877,13 +877,11 @@ class StateCacheBudgetAndRecordsTriage530Test(_RecordsState, MediumTest):
             RC.advance_reports("deployed", by="boss")
 
     def test_report_triage_single_definition(self):
-        """#657：处置状态只在 records.REPORT_TRIAGE 定义；页面经 collect._read_pkg_js 注入，common.js 里不另写文字。"""
+        """#657：处置状态只在 records.REPORT_TRIAGE 定义；页面使用生成的元数据，common.js 里不另写文字。"""
         src = (Path(ROOT) / "labmon" / "common.js").read_text(encoding="utf-8")
         for _, lab, _ in RC.REPORT_TRIAGE:
             self.assertNotIn(f'"{lab}"', src, lab)
-        js = C._read_pkg_js("common.js")
-        self.assertNotIn("/*__PY:", js)
-        self.assertIn(json.dumps([list(x) for x in RC.REPORT_TRIAGE], ensure_ascii=False), js)
+        self.assertIn("LABMON_WEB_META.report_triage", src)
         self.assertEqual(RC.REPORT_TRIAGE_STATUSES[:4], ("accepted", "fixed", "deployed", "closed"))
 
 

@@ -1322,7 +1322,7 @@ def host_unsupported(caps: HostCaps, *, runtime: HostRuntime | None = None, lang
 
 
 def feature_meta() -> list[dict]:
-    """返回 FEATURE_NEEDS 的只读元数据列表 [{k, label, desc}, ...]（供 collect._py_consts 一次性注入前端 common.js）。"""
+    """返回 FEATURE_NEEDS 的只读元数据列表 [{k, label, desc}, ...]（供 tools/gen_web_meta.py 生成静态资源）。"""
     return [
         {"k": key, "label": spec.label, "desc": spec.desc}
         for key, spec in FEATURE_NEEDS.items()

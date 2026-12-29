@@ -141,7 +141,7 @@ labmon/health.py        Alert hysteresis (alert_step), worker/resource alerts, l
 labmon/lan.py           Persistent SSH helper and LAN check; parallel gather probing
 labmon/probe.py         Project probe (stdlib only, Python 3.8+): GPU, cgroup, disk, custom checks, raw queue data
 labmon/collect.py       Run probe -> unified snapshot
-labmon/web_assets.py    Templates, assets, PWA
+labmon/web_assets.py    Templates, assets, PWA (regenerate web_meta.generated.js via tools/gen_web_meta.py; --check verifies drift)
 labmon/page.html        Project page template (page.css, page_js/*.js; standalone)
 labmon/overview.py      Overview data (health, sched_view, occupancy); writes eta.json, sched.json, returned.json; renders overview.html
 labmon/worker_history.py  Cross-host peak history and reset watermarks shared by standalone forwarding and Colab admission

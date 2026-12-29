@@ -5409,14 +5409,7 @@ def _recent_rate(ss: Sequence[Sequence[float]], t: float, seg: dict | None = Non
     return None
 
 
-def _web_meta() -> _web.WebMeta:
-    from .push import all_cats_meta
-    from .records import REPORT_PENDING_LABEL, REPORT_TRIAGE
-    return _web.WebMeta(REPORT_TRIAGE, REPORT_PENDING_LABEL, CP.feature_meta(), all_cats_meta())
-
-
 _pages = _web.WebAssets(
-    _web_meta,
     lambda job: U.norm_job_hold(job),
     lambda data, now: DK.attach_offline_storage(data, now=now),
 )
@@ -5432,8 +5425,6 @@ fill = _web.fill
 fill_raw = _web.fill_raw
 pwa_manifest = _web.pwa_manifest
 pwa_icon_png = _web.pwa_icon_png
-_py_consts = _pages._py_consts
-_read_pkg_js = _pages._read_pkg_js
 _normalize_overview_waiting = _pages._normalize_overview_waiting
 
 

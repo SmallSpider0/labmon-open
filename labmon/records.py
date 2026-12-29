@@ -151,7 +151,7 @@ def retry_audit(write: Callable, event: _Event) -> dict:
 REPORT_DAY = 30       # 普通账号 24 小时内最多交几份问题报告（#18）：长度另有上限（serve._report_text），连同保留一年，一个人撑不大 events 表
 REPORT_KINDS = ("bug", "friction", "idea")
 # 问题报告处置回执的状态（#379、#657，唯一定义）：键、页面文字、徽标色调，按生命周期排（页面下拉同序；common.js 的 REPORT_TRIAGE_META 由
-# collect._read_pkg_js 从这里注入）。没有回执的报告算「待处理」（REPORT_PENDING_LABEL）。主线：已采纳（带公开单号）→ 已修复 → 已部署 → 已完成；
+# tools/gen_web_meta.py 从这里导出）。没有回执的报告算「待处理」（REPORT_PENDING_LABEL）。主线：已采纳（带公开单号）→ 已修复 → 已部署 → 已完成；
 # 中途结束为重复、超出范围、暂不做、待补充。fixed、deployed 平时由 advance_reports 自动推进，管理员也能手工更正；closed 只由管理员标。
 REPORT_TRIAGE = (
     ("accepted", "已采纳", "ok"),
