@@ -111,9 +111,10 @@ function render() {
     for (const id of Object.keys(CH)) delete CH[id];
     if (typeof SWITCH_LOADING !== "undefined" && SWITCH_LOADING) {
       const title = typeof SWITCH_TITLE === "string" && SWITCH_TITLE ? `<b class="ell">${esc(SWITCH_TITLE)}</b>` : "";
+      const msg = typeof SWITCH_MSG === "string" && SWITCH_MSG ? SWITCH_MSG : t("member.page_switch_loading");
       const errHtml = typeof SWITCH_ERR === "string" && SWITCH_ERR
         ? `<div class="pg-loading-hd" role="alert"><span class="jdet-err">${esc(t("member.page_switch_err", {msg: SWITCH_ERR}))}</span><button type="button" class="btn" data-switch-retry>${esc(t("member.page_retry"))}</button></div>`
-        : `<div class="pg-loading-hd" role="status" aria-live="polite">${title}<span>${esc(t("member.page_switch_loading"))}</span></div><div class="pg-loading-bars" aria-hidden="true"><span></span><span></span><span></span></div>`;
+        : `<div class="pg-loading-hd" role="status" aria-live="polite">${title}<span>${esc(msg)}</span></div><div class="pg-loading-bars" aria-hidden="true"><span></span><span></span><span></span></div>`;
       app.innerHTML = `<div class="card pg-loading">${errHtml}</div>`;
       return;
     }
@@ -139,7 +140,7 @@ function render() {
   let colsMeta = null;
   const annKey = canCache ? `${EMBED ? 1 : 0}|${D.id || ""}|${PG_DATA_VER}|${lang}|${wallMin}` : null;
   const escKey = `${pgEscalationsKey(D)}|${SS.get("escFoldSig", "")}|${ESC_ERR}|${ESC_MSG}|${[...ESC_BUSY_KEYS].sort().join(",")}`;
-  const topKey = canCache ? `${EMBED ? 1 : 0}|${LIVE ? 1 : 0}|${D.id || ""}|${PG_DATA_VER}|${rev.summary || ""}|${rev.jobs || ""}|${nowMin}|${wallMin}|${stale ? 1 : 0}|${OFFLINE ? 1 : 0}|${BUSY ? 1 : 0}|${ACK_NW_ERR}|${escKey}|${SS.get("agal", false) ? 1 : 0}|${ME?.account || ""}|${ME?.name || ""}|${lang}|${theme}` : null;
+  const topKey = canCache ? `${EMBED ? 1 : 0}|${LIVE ? 1 : 0}|${D.id || ""}|${PG_DATA_VER}|${rev.summary || ""}|${rev.jobs || ""}|${nowMin}|${wallMin}|${stale ? 1 : 0}|${OFFLINE || ""}|${NET_STATE}|${BUSY ? 1 : 0}|${ACK_NW_ERR}|${escKey}|${SS.get("agal", false) ? 1 : 0}|${ME?.account || ""}|${ME?.name || ""}|${lang}|${theme}` : null;
   const pushDismissed = typeof pushRecommendDismissed === "function" ? (pushRecommendDismissed("project_push") ? 1 : 0) : 0;
   const pushKey = canCache ? `${EMBED ? 1 : 0}|${LIVE ? 1 : 0}|${D.id || ""}|${PG_DATA_VER}|${ME?.account || ""}|${ME?.name || ""}|${D.owner || ""}|${lang}|${wallMin}|${pushDismissed}` : null;
   const kpiKey = canCache ? `${D.id || ""}|${PG_DATA_VER}|${rev.summary || ""}|${rev.jobs || ""}|${rev.resources || ""}|${resStateKey()}|${KPI_OPEN || ""}|${lang}|${nowMin}|${pgNoWorkKey(D)}|${D.all_done_ts ?? ""}` : null;
@@ -383,7 +384,7 @@ onPage(document, "click", e => {
   if (FMENU && !e.target.closest?.(".fmw")) closeFilterMenu(false);
   const t = e.target.closest("[data-tl],[data-tz],[data-tlall],[data-tldep],[data-tlhf],[data-tlmode],[data-rw],[data-rv],[data-f],[data-g],[data-jstatus],[data-jlane],[data-jpage],[data-jretry],[data-res-retry],[data-switch-retry],[data-gid],[data-more],[data-less],[data-jq-clear],[data-pool-jump],[data-now],[data-ack-nw],[data-esc-toggle],[data-esc-resolve],[data-tlkey],[data-gsq],rect.j");
   if (!t) { if (e.target.closest?.("#tlbox")) depHover(null); return; }      // 点时间线空白处：取消依赖高亮（触屏）
-  if (t.matches("[data-switch-retry]")) { SWITCH_ERR = ""; render(); poll(); return; }
+  if (t.matches("[data-switch-retry]")) { SWITCH_ERR = ""; SWITCH_MSG = ""; pollNetReset(); render(); poll(); return; }
   if (t.matches("[data-ack-nw]")) { ackNoWorkClick(t); return; }
   if (t.matches("[data-esc-toggle]")) { toggleEscalationsFold(); return; }
   if (t.matches("[data-esc-resolve]")) { resolveEscalationClick(t); return; }

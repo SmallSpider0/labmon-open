@@ -356,6 +356,8 @@
   "net_say_write": "：这一下不知道做成没有，过几秒看页面，没变再点一次",
   "net_say_gave": "：自动重试了 {n} 次还没连上，过一会再试",
   "net_down": "看板服务连不上，可能正在重启",
+  "net_reconnecting": "正在重新连接，稍后自动恢复",
+  "net_updating": "服务正在更新，稍后自动恢复",
   "req_timeout": "请求超时",
   "poll_service_err": "看板服务出错（{msg}）",
   "collect_timeout": "等待采集超时，页面会自动刷新",

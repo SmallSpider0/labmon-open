@@ -317,16 +317,62 @@ async function api(url, opt = {}, {retry = false, onWait, json = false, signal, 
   }
 }
 /*__LOGIN_CORE_END__*/
-// 定时取数的结果：取到了传 null（复位，返回 null）；出错返回顶栏的字，连不上时按 NET_WAIT 提早再调 again（不等下一个 15 秒）
-let NETT = 0, NETN = 0;
-function pollNet(e, again) {
+// 后台只读快照轮询的网络状态机（#177、#1915）：成功/304 传 null 立即复位；
+// 瞬时错误（网络中断、HTTP 502/504、带 shutting_down 的 503）按 NET_WAIT 快速退避：
+// 已有快照时前 2 次静默重试不标红、第 3 次起显示温和提示、超阈值（约 18s 或退避表耗尽）升级原有断连提示；
+// 首次加载无旧数据（opt.initial）直接保留温和重连提示并有限退避，超阈值后再展示错误态且停止自动重试；
+// 非瞬时错误（401/403/普通 4xx/非重启 503/500 等）立即报错，绝不静默重试。
+const NET_GRACE_FAILS = 2;
+const NET_SOFT_MAX_MS = 18000;
+let NETT = 0, NETN = 0, NET_SINCE = 0, NET_STATE = "";
+/** @param {any} e */
+const isTransientPollError = e => !!(
+  e && (e.down === true || e.transient === true || e.status === 502 || e.status === 504 || (e.status === 503 && e.shuttingDown === true))
+);
+const pollSoftText = (shuttingDown = false) => t(shuttingDown ? "common.net_updating" : "common.net_reconnecting");
+const isSoftNetMsg = msg => !!msg && (msg === t("common.net_reconnecting") || msg === t("common.net_updating"));
+function pollNetReset() {
   clearTimeout(NETT);
-  if (!e) { NETN = 0; return null; }
-  if (!e.down) return t("common.poll_service_err", {msg: e.message || e});
-  if (!document.hidden) {
-    NETT = setTimeout(() => { if (!document.hidden) again(); }, NET_WAIT[Math.min(NETN++, NET_WAIT.length - 1)] * 1000);
+  NETT = 0; NETN = 0; NET_SINCE = 0; NET_STATE = "";
+}
+/**
+ * @param {any} e
+ * @param {(() => unknown) | undefined} [again]
+ * @param {{initial?: boolean}} [opt]
+ * @returns {string | null}
+ */
+function pollNet(e, again, opt) {
+  if (!e) { pollNetReset(); return null; }
+  clearTimeout(NETT);
+  NETT = 0;
+  if (!isTransientPollError(e)) {
+    pollNetReset();
+    NET_STATE = "err";
+    return t("common.poll_service_err", {msg: e.message || e});
   }
-  return netText("poll");
+  const now = Date.now();
+  if (!NET_SINCE) NET_SINCE = now;
+  NETN++;
+  const overLimit = now - NET_SINCE >= NET_SOFT_MAX_MS || NETN > NET_WAIT.length;
+  const initial = !!opt?.initial;
+  if (!document.hidden && typeof again === "function" && !(initial && overLimit)) {
+    const delayS = NET_WAIT[Math.min(NETN - 1, NET_WAIT.length - 1)];
+    NETT = setTimeout(() => { if (!document.hidden) again(); }, delayS * 1000);
+  }
+  if (overLimit) {
+    NET_STATE = "err";
+    return netText("poll");
+  }
+  if (initial) {
+    NET_STATE = "soft";
+    return pollSoftText(!!e.shuttingDown);
+  }
+  if (NETN <= NET_GRACE_FAILS) {
+    NET_STATE = "grace";
+    return null;
+  }
+  NET_STATE = "soft";
+  return pollSoftText(!!e.shuttingDown);
 }
 // 条件轮询（ETag / 304，#460）：请求带 If-None-Match 让浏览器透传 304，未变化时跳过 JSON.parse 与重绘；立即采集完成也走同一条条件请求
 const ETAGS = {};
@@ -337,7 +383,16 @@ async function etagFetch(url, key = url, how, shouldApply) {
     if (shouldApply && !shouldApply()) return {notModified: true, stale: true, ok: true, status: 304, r};
     return {notModified: true, ok: true, status: 304, r};
   }
-  if (!r.ok) throw new Error("HTTP " + r.status);
+  if (!r.ok) {
+    const status = r.status;
+    let shuttingDown = false;
+    if (status === 503 && typeof r.json === "function") {
+      const errBody = await r.json().catch(() => null);
+      shuttingDown = errBody?.shutting_down === true;
+    }
+    const transient = status === 502 || status === 504 || (status === 503 && shuttingDown);
+    throw Object.assign(new Error("HTTP " + status), {status, shuttingDown, transient});
+  }
   const body = await r.json();
   if (shouldApply && !shouldApply()) return {notModified: false, stale: true, ok: true, status: r.status, body, r};
   const tag = r.headers?.get?.("etag");
@@ -369,8 +424,14 @@ function visPoll(fn, ms, isActive) {
   };
   return {stop, start, dispose};
 }
-// 顶栏上连不上、出错的那句（两页同一个样式）；tail 接在后面
-const offBadge = (off, tail = "") => off ? `<span class="sm" style="color:var(--bad);font-weight:600">${esc(off)}${tail}</span>` : "";
+// 顶栏上连不上、出错或温和重连的那句（两页同一个样式）；tail 接在错误态后面
+const offBadge = (off, tail = "", kind = "") => {
+  if (!off) return "";
+  if (kind === "soft" || (!kind && isSoftNetMsg(off))) {
+    return `<span class="sm mut" data-net-soft="1">${esc(off)}</span>`;
+  }
+  return `<span class="sm" style="color:var(--bad);font-weight:600">${esc(off)}${tail}</span>`;
+};
 
 /* ---------- 写请求：页面上的 POST 都经 postJSON，一律带 JSON 类型（看板服务只认 application/json 的 POST，防别的网站用表单跨站提交，#158）；
    不另写发 POST 的 fetch：漏了类型的那个按钮会被服务拒掉（415；tests/test_pages.py 查模板里只有这一处 POST）。body 缺省 {}；
