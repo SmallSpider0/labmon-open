@@ -24,6 +24,7 @@ for p in (ROOT, HERE):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+from tools.local_slot_pool import acquire_heavy_node_lock, node_env_with_heap_limit  # noqa: E402
 from tests.fixtures import isolated  # noqa: E402
 from tests.sizes import LargeTest, SmallTest, scale_timeout  # noqa: E402
 from labmon import collect as C  # noqa: E402
@@ -32,6 +33,14 @@ from pages import snapshots as S  # noqa: E402
 
 NODE = "node"
 SCRIPT = re.compile(r"<script>(.*?)</script>", re.S)
+
+
+def _node(args, *, timeout=30, **kwargs):
+    with acquire_heavy_node_lock():
+        return subprocess.run(
+            [NODE, *args], env=node_env_with_heap_limit(os.environ), timeout=scale_timeout(timeout),
+            capture_output=True, text=True, encoding="utf-8", **kwargs,
+        )
 
 
 class PagesTest(LargeTest):
@@ -76,7 +85,7 @@ class PagesTest(LargeTest):
             C.project_revisions(full)
             with open(os.path.join(w, name + "_lite.json"), "w", encoding="utf-8") as f:
                 json.dump(SV.project_lite_projection(full), f, ensure_ascii=False)
-        r = subprocess.run([NODE, os.path.join(HERE, "pages", "check.js"), w], capture_output=True, text=True, encoding="utf-8", timeout=scale_timeout(120))
+        r = _node([os.path.join(HERE, "pages", "check.js"), w], timeout=120)
         if r.returncode != 0:
             raise AssertionError(f"check.js 跑挂了（返回 {r.returncode}）：\n{r.stderr[-3000:]}")
         cls.results = json.loads(r.stdout)
@@ -86,10 +95,7 @@ class PagesTest(LargeTest):
         self.root = isolated(self, lan="on")
 
     def _run_node(self, js, payload):
-        return subprocess.run(
-            [NODE, "-e", js], input=json.dumps(payload), cwd=ROOT,
-            capture_output=True, text=True, encoding="utf-8", timeout=scale_timeout(30),
-        )
+        return _node(["-e", js], input=json.dumps(payload), cwd=ROOT)
 
     def _group(self, g):
         rows = [x for x in self.results if x["g"] == g]
@@ -173,7 +179,7 @@ class PagesTest(LargeTest):
         for p in js_files:
             rel = p.relative_to(pkg).as_posix()
             self.assertIn(f"/*__JS:{rel}__*/", ov_tpl, f"overview.html 漏内联 {rel}")
-            r = subprocess.run([NODE, "--check", str(p)], capture_output=True, text=True, encoding="utf-8", timeout=scale_timeout(30))
+            r = _node(["--check", str(p)])
             self.assertEqual(r.returncode, 0, f"{rel} 语法错误：\n{r.stderr}")
         # 数据里带 /*__JS:common.js__*/ 时不能触发内联（_inline_js 先于 fill 执行）
         sentinel = "/*__JS:common.js__*/"
@@ -195,7 +201,7 @@ class PagesTest(LargeTest):
         for p in js_files:
             rel = p.relative_to(pkg).as_posix()
             self.assertIn(f"/*__JS:{rel}__*/", pg_tpl, f"page.html 漏内联 {rel}")
-            r = subprocess.run([NODE, "--check", str(p)], capture_output=True, text=True, encoding="utf-8", timeout=scale_timeout(30))
+            r = _node(["--check", str(p)])
             self.assertEqual(r.returncode, 0, f"{rel} 语法错误：\n{r.stderr}")
 
     def test_snapshots_have_no_real_names(self):
@@ -545,7 +551,7 @@ run(C, "ACC.at.me = 1; ACC.me = ME; ACC.colabUsageLoad = true; syncColabFromSnap
 const html = C.document.getElementById("view").innerHTML;
 if (leak(html)) throw new Error("leak: " + JSON.stringify(leak(html)));
 """ + checks
-        return subprocess.run([NODE, "-e", js_check, str(ov_js), str(snap_f), str(me_f)], capture_output=True, text=True, encoding="utf-8", cwd=ROOT, timeout=scale_timeout(30))
+        return _node(["-e", js_check, str(ov_js), str(snap_f), str(me_f)], cwd=ROOT)
 
     def test_drive_only_colab_upstream_to_frontend_e2e(self):
         """回归（#736 Codex P2）：真实 save_colab(仅 drive) → colab_view → users.view 注入 my_colab → 前端 syncColabFromSnap 与渲染不清空。"""
@@ -1695,7 +1701,7 @@ pool = "pool-pub"
         hosts = [{"id": "srv-a", "label": "主机 A", "ssh": "root@192.0.2.1", "port": 15155, "worker_home": "/root/data1/labmon", "users": ["amy"]},
                  {"id": "srv-b", "label": "主机 B", "ssh": "root@192.0.2.2", "port": 15156, "worker_home": "/root/data1/labmon"}]
         with mock.patch.object(U, "user_hosts", return_value=hosts), mock.patch.object(CF, "pools", return_value={}):
-            adm_view = U.view(boss, copy.deepcopy(raw_ov)) if "copy" in globals() else U.view(boss, json.loads(json.dumps(raw_ov)))
+            adm_view = U.view(boss, json.loads(json.dumps(raw_ov)))
             acc = U.access(amy, raw_ov)
             usr_view = U.view(amy, json.loads(json.dumps(raw_ov)), acc)
             pj_snap = {**S.project(), **AN.announcements_view(amy, UT.now())}
@@ -2498,10 +2504,7 @@ class HostMaintenancePageTest(LargeTest):
     """#1369 PR2：主机维护唯一徽标/横幅、主机卡与共享主机卡展示、详情抽屉权限隔离与离线预览。"""
 
     def _run_maint_node(self, js, payload):
-        return subprocess.run(
-            [NODE, "-e", js], input=json.dumps(payload), cwd=ROOT,
-            capture_output=True, text=True, encoding="utf-8", timeout=scale_timeout(30),
-        )
+        return _node(["-e", js], input=json.dumps(payload), cwd=ROOT)
 
     def test_host_maint_badge_banner_and_cards(self):
         from pages import snapshots as S

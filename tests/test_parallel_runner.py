@@ -1,6 +1,7 @@
 """测试 tests/run.py 多进程稳定分片、环境隔离与父进程守恒校验（Issue #970）。"""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import io
 import os
 import tempfile
@@ -12,6 +13,7 @@ from unittest import mock
 from labmon.worker import osutil
 from tests import run as runner
 from tests.sizes import LargeTest, SmallTest
+from tools.local_slot_pool import acquire_cpu_slot, child_slot_env
 
 _ATOMIC_WRITE_SNIPPET = (
     "def _atomic_write(p, text):\n"
@@ -307,6 +309,15 @@ class ParallelPartitionSmallTest(SmallTest):
             self.assertTrue(runner._is_shard_failed(res))
 
 
+@contextmanager
+def _reserved_pool(slots):
+    # 需要同时就绪的分片用独立池，外层始终先占一个槽。
+    with tempfile.TemporaryDirectory() as root, mock.patch.dict(
+        os.environ, LABMON_TEST_SLOT_POOL_DIR=root, LABMON_TEST_SLOT_POOL=str(slots), CI="", GITHUB_ACTIONS="",
+    ), acquire_cpu_slot():
+        yield
+
+
 class ParallelRunnerLargeTest(LargeTest):
     """端到端真实子进程验证并行分片守恒、隔离、异常、取消、cwd 保留与独立会话清理。"""
 
@@ -473,6 +484,11 @@ class ParallelRunnerLargeTest(LargeTest):
             self.assertTrue(r2["parallel"]["conservation_ok"])
 
     def test_parallel_sigint_terminates_all_shards_promptly(self) -> None:
+        for slots in (1, 2):
+            with self.subTest(slots=slots), _reserved_pool(slots):
+                self._interrupt_shards(slots)
+
+    def _interrupt_shards(self, slots):
         if os.name != "posix":
             self.skipTest("SIGINT 进程组中断测试仅适用于 POSIX")
         import signal
@@ -494,24 +510,26 @@ class ParallelRunnerLargeTest(LargeTest):
             )
             proc = subprocess.Popen(
                 [sys.executable, str(Path(runner.__file__).resolve()), str(mod_file), "--workers", "2", "--worker-timeout", "15", "--slowest", "0", "-q"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env=child_slot_env(os.environ), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             self.addCleanup(lambda: (proc.kill(), proc.wait(timeout=2)) if proc.poll() is None else None)
             ev, dl = threading.Event(), time.monotonic() + 8.0
-            while not (p1.is_file() and p2.is_file()) and time.monotonic() < dl:
+            paths = (p1, p2)
+            while sum(p.is_file() for p in paths) < slots and time.monotonic() < dl:
                 ev.wait(0.02)
-            self.assertTrue(p1.is_file() and p2.is_file(), "分片子进程未及时就绪")
-            shard_pids = [int(p1.read_text().strip()), int(p2.read_text().strip())]
+            shard_pids = [int(p.read_text().strip()) for p in paths if p.is_file()]
+            self.assertEqual(len(shard_pids), slots, "分片子进程未及时就绪")
             proc.send_signal(signal.SIGINT)
             rc = proc.wait(timeout=5.0)
             self.assertNotEqual(rc, 0)
+            self.assertEqual(sum(p.is_file() for p in paths), slots)
             for spid in shard_pids:
                 self.assertFalse(runner._is_pid_running(spid), f"分片进程 {spid} 成为孤儿未清理")
 
     def test_parallel_failfast_runs_addcleanup_for_independent_session_child(self) -> None:
         if os.name != "posix":
             self.skipTest("独立会话进程 addCleanup 清理测试仅适用于 POSIX")
-        with tempfile.TemporaryDirectory() as td:
+        with _reserved_pool(2), tempfile.TemporaryDirectory() as td:
             root = Path(td)
             sess_pid_f, done_f = root / "sess.pid", root / "slow.done"
             mod_file = root / "test_ff_sess.py"

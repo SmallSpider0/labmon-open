@@ -137,7 +137,7 @@ class TypeGateSmallTest(SmallTest):
             self.assertIn("未找到 pyright", err)
 
     def test_checkjs_gate_mocked_outcomes(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, LABMON_TEST_SLOT_POOL_DIR=td):
             cfg = Path(td) / "jsconfig.json"
             cfg.write_text('{"compilerOptions":{"checkJs":true,"noEmit":true}}', encoding="utf-8")
             with mock.patch.object(TG.shutil, "which", return_value=None):

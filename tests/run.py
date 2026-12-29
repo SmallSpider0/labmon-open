@@ -42,6 +42,7 @@ TESTS_DIR = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tools.local_slot_pool import acquire_cpu_slot, child_slot_env, lower_priority  # noqa: E402
 from labmon.worker import osutil as _osutil  # noqa: E402
 from tests.sizes import DISABLE_RESOURCES_ENV, VALID_SIZES, test_size_of  # noqa: E402
 
@@ -1279,11 +1280,12 @@ def _run_shard_subprocess(
 
         env = _build_shard_env(state_dir=state_dir, hosts_file=hosts_file, tmp_dir=tmp_dir, disable_resources=disable_resources)
         cmd = [sys.executable, str(Path(__file__).resolve()), "--_worker-manifest", str(manifest_path), "--_worker-report", str(report_path)]
-        popen_kwargs: dict[str, Any] = {"env": env, "stdin": subprocess.DEVNULL}
+        popen_kwargs: dict[str, Any] = {"stdin": subprocess.DEVNULL}
         if os.name == "posix":
             popen_kwargs["start_new_session"] = True
 
-        with open(log_path, "wb") as log_fh:
+        with acquire_cpu_slot(worker=True, cancel_event=cancel_event), open(log_path, "wb") as log_fh:
+            popen_kwargs["env"] = child_slot_env(env)
             if procs_lock is not None and active_procs is not None:
                 with procs_lock:
                     if cancel_event is not None and cancel_event.is_set():
@@ -1294,6 +1296,8 @@ def _run_shard_subprocess(
                     proc_entry: dict[str, Any] = {"proc": proc, "win_job": win_job, "sigterm_sent": False}
                     active_procs[shard_index] = proc_entry
             else:
+                if cancel_event is not None and cancel_event.is_set():
+                    return _make_shard_result(shard_index, allowed_ids, cancelled=True)
                 proc, win_job = _spawn_shard_process(cmd, log_fh, popen_kwargs)
                 proc_entry = {"proc": proc, "win_job": win_job, "sigterm_sent": False}
 
@@ -2229,12 +2233,12 @@ def _default_pre_pr_cmd_runner(
     stream: Any,
 ) -> int:
     if stream is None:
-        proc = subprocess.run(list(cmd), cwd=str(cwd), env=dict(env), check=False)
+        proc = subprocess.run(list(cmd), cwd=str(cwd), env=child_slot_env(env), check=False)
         return int(proc.returncode)
     proc = subprocess.run(
         list(cmd),
         cwd=str(cwd),
-        env=dict(env),
+        env=child_slot_env(env),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -2389,6 +2393,7 @@ def run_pre_pr_cli(
 
 
 def main(argv: Sequence[str] | None = None, *, stream: Any = None) -> int:
+    lower_priority()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "sim":
         return run_sim_cli(raw_argv[1:], stream=stream)

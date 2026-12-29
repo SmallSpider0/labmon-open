@@ -19,6 +19,8 @@ import time
 import unittest
 from typing import Any, Iterable
 
+from tools.local_slot_pool import ensure_process_cpu_slot, lower_priority, slot_clock
+
 VALID_SIZES: tuple[str, ...] = ("small", "medium", "large")
 
 DEFAULT_DEADLINES: dict[str, float] = {
@@ -158,6 +160,14 @@ def _patch_attr(case: unittest.TestCase, owner: Any, name: str, replacement: Any
     case.addCleanup(setattr, owner, name, orig)
 
 
+def _prepare_test(requires):
+    reason = check_requires(requires)
+    if reason is not None:
+        raise unittest.SkipTest(reason)
+    ensure_process_cpu_slot()
+    lower_priority()
+
+
 class _SizedTest(unittest.TestCase):
     """三尺寸测试的公共基类：在 setUpClass 与 _callSetUp 强制执行 REQUIRES 门控、资源硬门控与单例截止时间。"""
 
@@ -178,9 +188,7 @@ class _SizedTest(unittest.TestCase):
             fn = raw_setup_cls.__func__ if isinstance(raw_setup_cls, classmethod) else raw_setup_cls
 
             def _guarded_setup_class(sub_cls: type[_SizedTest]) -> None:
-                reason = check_requires(getattr(sub_cls, "REQUIRES", ()))
-                if reason is not None:
-                    raise unittest.SkipTest(reason)
+                _prepare_test(sub_cls.REQUIRES)
                 fn(sub_cls)
 
             wrapped = classmethod(_guarded_setup_class)
@@ -189,9 +197,7 @@ class _SizedTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        reason = check_requires(getattr(cls, "REQUIRES", ()))
-        if reason is not None:
-            raise unittest.SkipTest(reason)
+        _prepare_test(cls.REQUIRES)
         super().setUpClass()
 
     def _install_size_guards(self) -> None:
@@ -199,16 +205,15 @@ class _SizedTest(unittest.TestCase):
 
     def _finalize_deadline(self) -> None:
         """在 setUp / 测试体 / tearDown / 用户 addCleanup 全部完成后取消计时器并校验总耗时。"""
-        timer = getattr(self, "_size_timer", None)
-        if timer is not None:
-            timer.cancel()
-            self._size_timer = None
+        with self._size_timer_lock:
+            if self._size_timer is not None:
+                self._size_timer.cancel()
+                self._size_timer = None
+            elapsed = self._size_clock.now() - self._size_t0
         if getattr(self, "_size_prior_exc", False):
             return
         deadline = _effective_deadline(self)
-        t0 = getattr(self, "_size_t0", None)
-        if deadline is not None and t0 is not None:
-            elapsed = time.monotonic() - t0
+        if deadline is not None:
             if getattr(self, "_size_timed_out", False) or elapsed > deadline:
                 self.fail(
                     f"用例 {self.id()}（含清理阶段）超出 {self.TEST_SIZE} 尺寸截止时间："
@@ -216,10 +221,10 @@ class _SizedTest(unittest.TestCase):
                 )
 
     def _callSetUp(self) -> None:
-        reason = check_requires(getattr(self, "REQUIRES", ()))
-        if reason is not None:
-            self.skipTest(reason)
-        self._size_t0 = time.monotonic()
+        _prepare_test(self.REQUIRES)
+        self._size_clock = slot_clock()
+        self._size_t0 = self._size_clock.now()
+        self._size_timer_lock = threading.Lock()
         self._size_timed_out = False
         self._size_prior_exc = False
         self._size_timer: threading.Timer | None = None
@@ -231,8 +236,22 @@ class _SizedTest(unittest.TestCase):
             test_id = self.id()
             size_name = self.TEST_SIZE
 
+            def _schedule(delay: float) -> None:
+                timer = threading.Timer(delay, _on_timeout)
+                timer.daemon = True
+                self._size_timer = timer
+                _ORIG_THREAD_START(timer)
+
             def _on_timeout() -> None:
-                self._size_timed_out = True
+                with self._size_timer_lock:
+                    if self._size_timer is None:
+                        return
+                    remaining = deadline - (self._size_clock.now() - self._size_t0)
+                    if remaining > 0:
+                        # 临近截止时排队，避免频繁创建线程。
+                        _schedule(max(remaining, 0.025))
+                        return
+                    self._size_timed_out = True
                 try:
                     sys.stderr.write(
                         f"\n[timeout] 用例 {test_id}（含清理阶段）已超出 {size_name} 尺寸截止时间（>{deadline:g}s）\n"
@@ -241,10 +260,7 @@ class _SizedTest(unittest.TestCase):
                 except Exception:
                     pass
 
-            timer = threading.Timer(deadline, _on_timeout)
-            timer.daemon = True
-            _ORIG_THREAD_START(timer)
-            self._size_timer = timer
+            _schedule(deadline)
 
         self._install_size_guards()
         try:

@@ -14,6 +14,7 @@ import argparse
 import ast
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -22,6 +23,11 @@ from pathlib import Path
 from typing import Any, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.local_slot_pool import acquire_heavy_node_lock, lower_priority, node_env_with_heap_limit  # noqa: E402
+
 DEFAULT_PYRIGHT_CONFIG = REPO_ROOT / "pyrightconfig.json"
 DEFAULT_PYRIGHT_BUDGET = REPO_ROOT / "tests" / "pyright_budget.json"
 DEFAULT_JSCONFIG = REPO_ROOT / "jsconfig.json"
@@ -298,6 +304,16 @@ def resolve_pyright_command(pyright_bin: str | None = None) -> list[str] | None:
     return None
 
 
+def _run_type_command(cmd: list[str], repo_root: Path, timeout_s: int) -> subprocess.CompletedProcess[str]:
+    lower_priority()
+    with acquire_heavy_node_lock():
+        return subprocess.run(
+            cmd, cwd=str(repo_root), env=node_env_with_heap_limit(os.environ),
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout_s, check=False,
+        )
+
+
 def run_pyright_json(
     config_path: Path = DEFAULT_PYRIGHT_CONFIG,
     *,
@@ -319,16 +335,7 @@ def run_pyright_json(
         )
     cmd = [*cmd_prefix, "-p", str(config_path), "--outputjson"]
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_s,
-            check=False,
-        )
+        proc = _run_type_command(cmd, repo_root, timeout_s)
     except (OSError, subprocess.SubprocessError) as exc:
         return 1, None, f"执行 pyright 失败：{exc}"
 
@@ -406,16 +413,7 @@ def run_checkjs_gate(
         return 1, f"[checkJs 门禁失败] 缺少配置文件：{config_path}\n"
     cmd = [exe, "-p", str(config_path), "--noEmit", "--pretty", "false"]
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_s,
-            check=False,
-        )
+        proc = _run_type_command(cmd, repo_root, timeout_s)
     except (OSError, subprocess.SubprocessError) as exc:
         return 1, f"[checkJs 门禁失败] 执行 tsc 异常：{exc}\n"
 
