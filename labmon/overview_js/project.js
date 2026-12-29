@@ -548,6 +548,33 @@ function qnAutoDisabledTip(poolAuto) {
   if (poolAuto === "stale") return t("member.proj_qn_auto_stale_tip");
   return t("member.proj_qn_auto_none");
 }
+function qnGroupKey(group) {
+  return [...new Set((group || []).map(x => String(x || "").trim()).filter(Boolean))]
+    .sort().map(encodeURIComponent).join(",");
+}
+function qnFindGroupIdx(groups, savedPools) {
+  if (!Array.isArray(savedPools) || !savedPools.length || !Array.isArray(groups) || !groups.length) return -1;
+  const savedKey = qnGroupKey(savedPools);
+  if (!savedKey) return -1;
+  const exact = [];
+  for (let i = 0; i < groups.length; i++) if (qnGroupKey(groups[i]) === savedKey) exact.push(i);
+  if (exact.length === 1) return exact[0];
+  if (exact.length > 1) return -1;
+  const savedSet = new Set(savedPools);
+  const overlap = [];
+  for (let i = 0; i < groups.length; i++) if (groups[i].some(id => savedSet.has(id))) overlap.push(i);
+  return overlap.length === 1 ? overlap[0] : -1;
+}
+function qnFindUniqueKeyIdx(groups, key) {
+  if (!key || !Array.isArray(groups)) return -1;
+  let hit = -1;
+  for (let i = 0; i < groups.length; i++) {
+    if (qnGroupKey(groups[i]) !== key) continue;
+    if (hit >= 0) return -1;
+    hit = i;
+  }
+  return hit;
+}
 function qnEnsure(p) {
   const pid = p.id, meta = projPoolMeta(p);
   const {poolAuto, canAuto, driveGroups, jointGroups, hasDriveChoice} = meta;
@@ -555,7 +582,7 @@ function qnEnsure(p) {
   if (!st) {
     st = QN[pid] = {
       open: false, poolAuto, mode: canAuto ? "auto" : "", act: "new",
-      groupIdx: -1, sel: new Set(), driveIdx: -1,
+      groupPools: [], sel: new Set(), drivePools: [],
       jobs: "", root: "", par: "1", perHost: "", envFrom: "", stop: "boundary",
       busy: false, err: null, msg: null, msgOut: "", msgHint: "", msgState: "",
       lastEntry: "", lastJoint: "", lastPools: [],
@@ -571,25 +598,31 @@ function qnEnsure(p) {
   if (st.mode === "auto" && !canAuto) st.mode = "";
   if (st.mode === "drive" && !hasDriveChoice) st.mode = canAuto ? "auto" : "";
   if (st.mode === "joint" && !jointGroups.length) st.mode = "";
-  if (st.groupIdx >= jointGroups.length) { st.groupIdx = -1; st.sel = new Set(); }
-  if (st.groupIdx >= 0) {
-    const allowed = new Set(jointGroups[st.groupIdx]);
+  // 按稳定成员集合重新定位联合组与共享盘，避免轮询重排或撤权时沿用旧下标漂移到其他盘/组。
+  const groupIdx = qnFindGroupIdx(jointGroups, st.groupPools);
+  if (groupIdx < 0) {
+    st.groupPools = [];
+    if (st.sel.size) st.sel.clear();
+  } else {
+    st.groupPools = [...jointGroups[groupIdx]];
+    const allowed = new Set(st.groupPools);
     for (const id of [...st.sel]) if (!allowed.has(id)) st.sel.delete(id);
-  } else if (st.sel.size) {
-    st.sel.clear();
   }
-  if (!hasDriveChoice || !Number.isInteger(st.driveIdx) || st.driveIdx < 0 || st.driveIdx >= driveGroups.length) {
-    st.driveIdx = -1;
-  }
-  return {st, meta, groups: jointGroups, drives: driveGroups};
+  const driveIdx = hasDriveChoice ? qnFindGroupIdx(driveGroups, st.drivePools) : -1;
+  if (driveIdx < 0) st.drivePools = [];
+  else st.drivePools = [...driveGroups[driveIdx]];
+  return {st, meta, groups: jointGroups, drives: driveGroups, groupIdx, driveIdx};
 }
 function qnSelectedPools(st, meta, groups) {
   if (st.mode === "auto") return meta.poolGroups[0] || groups[0] || [];
-  if (st.mode === "drive" && st.driveIdx >= 0 && st.driveIdx < meta.driveGroups.length) {
-    return meta.driveGroups[st.driveIdx] || [];
+  if (st.mode === "drive") {
+    const idx = qnFindGroupIdx(meta.driveGroups, st.drivePools);
+    return idx >= 0 ? (meta.driveGroups[idx] || []) : [];
   }
-  if (st.mode === "joint" && st.groupIdx >= 0 && st.groupIdx < groups.length) {
-    const g = groups[st.groupIdx] || [];
+  if (st.mode === "joint") {
+    const idx = qnFindGroupIdx(groups, st.groupPools);
+    if (idx < 0) return [];
+    const g = groups[idx] || [];
     return [...st.sel].filter(id => g.includes(id));
   }
   return [];
@@ -620,7 +653,7 @@ function qnCommonNewBody(p, st, parNum, perHostVal, extra = {}) {
   return body;
 }
 function qnPayload(p) {
-  const {st, meta, groups, drives} = qnEnsure(p);
+  const {st, meta, groups, drives, groupIdx, driveIdx} = qnEnsure(p);
   const jobs = String(st.jobs || "").trim(), root = String(st.root || "").trim();
   if (!jobs) return {err: t("member.proj_qn_jobs_need")};
   if (st.act === "add" && !root) return {err: t("member.proj_qn_root_need")};
@@ -639,8 +672,8 @@ function qnPayload(p) {
     return {url: "api/queue/new", body: qnCommonNewBody(p, st, parNum, perHostVal, {host: "pool"}), jobs, act: "new"};
   }
   if (st.mode === "joint") {
-    if (st.groupIdx < 0 || st.groupIdx >= groups.length) return {err: t("member.proj_qn_group_need")};
-    const g = groups[st.groupIdx] || [];
+    if (groupIdx < 0 || groupIdx >= groups.length) return {err: t("member.proj_qn_group_need")};
+    const g = groups[groupIdx] || [];
     const picked = [...st.sel].filter(id => g.includes(id));
     if (picked.length < 2) return {err: t("member.proj_qn_pick_need2")};
     if (st.act === "add") {
@@ -650,8 +683,8 @@ function qnPayload(p) {
   }
   if (st.mode === "drive") {
     if (!meta.hasDriveChoice) return {err: qnNeedModeErr(meta.poolAuto)};
-    if (st.driveIdx < 0 || st.driveIdx >= drives.length) return {err: t("member.proj_qn_drive_need")};
-    const g = drives[st.driveIdx] || [];
+    if (driveIdx < 0 || driveIdx >= drives.length) return {err: t("member.proj_qn_drive_need")};
+    const g = drives[driveIdx] || [];
     const lead = String(g[0] || "").trim();
     if (!lead) return {err: t("member.proj_qn_drive_need")};
     const host = lead.startsWith("pool:") ? lead : `pool:${lead}`;
@@ -694,18 +727,19 @@ function qnTargetHtml(p, st, meta, da, dis) {
       const res = qnGroupPillsHtml(p, st, jointGroups[0], da, dis);
       return {canSubmit: res.canSubmit, html: res.html + upgradeNote};
     }
-    const grpOpts = jointGroups.map((g, i) => ({
-      value: String(i),
+    const groupIdx = qnFindGroupIdx(jointGroups, st.groupPools);
+    const grpOpts = jointGroups.map(g => ({
+      value: qnGroupKey(g),
       label: t("member.proj_qn_group_name", {pools: jointPoolNames(g, D.pool?.pools).join(t("common.joint_pools_sep"))}),
     }));
-    const curVal = st.groupIdx >= 0 ? String(st.groupIdx) : "";
+    const curVal = groupIdx >= 0 ? (grpOpts[groupIdx]?.value || "") : "";
     const grpCtl = jointGroups.length <= 5
       ? `<div class="seg form-seg qn-seg" role="group" aria-label="${esc(t("member.proj_qn_group_aria"))}">`
-        + grpOpts.map(o => `<button type="button" data-qn-act="grp:${o.value}" ${da} class="${curVal === o.value ? "on" : ""}" aria-pressed="${curVal === o.value ? "true" : "false"}"${dis}>${esc(o.label)}</button>`).join("") + `</div>`
+        + grpOpts.map(o => `<button type="button" data-qn-act="grp:${esc(o.value)}" ${da} class="${curVal === o.value ? "on" : ""}" aria-pressed="${curVal === o.value ? "true" : "false"}"${dis}>${esc(o.label)}</button>`).join("") + `</div>`
       : filterMenu({
           key: `qn:grp:${p.id}`,
           prefix: t("member.proj_qn_group_prefix"),
-          allLabel: st.groupIdx >= 0 ? (grpOpts[st.groupIdx]?.label || "") : t("member.proj_qn_group_ph"),
+          allLabel: groupIdx >= 0 ? (grpOpts[groupIdx]?.label || "") : t("member.proj_qn_group_ph"),
           value: curVal,
           active: false,
           options: grpOpts.map(o => ({value: o.value, label: o.label, search: o.label})),
@@ -713,25 +747,26 @@ function qnTargetHtml(p, st, meta, da, dis) {
           ariaLabel: t("member.proj_qn_group_aria"),
           searchPlaceholder: t("member.proj_qn_group_search"),
         });
-    if (st.groupIdx < 0) {
+    if (groupIdx < 0) {
       return {canSubmit: false, html: `<div class="qn-fld"><span class="sm mut">${esc(t("member.proj_qn_group_lbl"))}</span>${grpCtl}</div><div class="sm qn-warn qn-note">${esc(t("member.proj_qn_group_need"))}</div>${upgradeNote}`};
     }
-    const res = qnGroupPillsHtml(p, st, jointGroups[st.groupIdx] || [], da, dis);
+    const res = qnGroupPillsHtml(p, st, jointGroups[groupIdx] || [], da, dis);
     return {canSubmit: res.canSubmit, html: `<div class="qn-fld"><span class="sm mut">${esc(t("member.proj_qn_group_lbl"))}</span>${grpCtl}</div>${res.html}${upgradeNote}`};
   }
   if (st.mode === "drive") {
-    const dOpts = driveGroups.map((g, i) => {
+    const driveIdx = qnFindGroupIdx(driveGroups, st.drivePools);
+    const dOpts = driveGroups.map(g => {
       const label = qnDriveLabel(p, g);
-      return {value: String(i), label, search: `${label} ${g.join(" ")}`};
+      return {value: qnGroupKey(g), label, search: `${label} ${g.join(" ")}`};
     });
-    const curVal = st.driveIdx >= 0 && st.driveIdx < driveGroups.length ? String(st.driveIdx) : "";
+    const curVal = driveIdx >= 0 ? (dOpts[driveIdx]?.value || "") : "";
     const dCtl = dOpts.length <= 5
       ? `<div class="qn-pills" role="radiogroup" aria-label="${esc(t("member.proj_qn_drive_lbl"))}">`
         + dOpts.map(o => `<label class="qn-pill${curVal === o.value ? " on" : ""}"><input type="radio" name="qndrive-${esc(p.id)}" value="${esc(o.value)}" data-qn-drive ${da}${curVal === o.value ? " checked" : ""}${dis}><span>${esc(o.label)}</span></label>`).join("") + `</div>`
       : filterMenu({
           key: `qn:drive:${p.id}`,
           prefix: t("member.proj_qn_drive_prefix"),
-          allLabel: curVal ? (dOpts[st.driveIdx]?.label || "") : t("member.proj_qn_drive_ph"),
+          allLabel: curVal ? (dOpts[driveIdx]?.label || "") : t("member.proj_qn_drive_ph"),
           value: curVal,
           active: false,
           options: dOpts,
@@ -740,7 +775,7 @@ function qnTargetHtml(p, st, meta, da, dis) {
           searchPlaceholder: t("member.proj_qn_drive_search"),
         });
     const ok = !!curVal;
-    const picked = ok ? driveGroups[st.driveIdx] : [];
+    const picked = ok ? driveGroups[driveIdx] : [];
     const note = ok
       ? `<div class="sm mut qn-note">${esc(picked.length >= 2 ? t("member.proj_qn_auto_joint_desc", {pools: qnDriveLabel(p, picked)}) : t("member.proj_qn_auto_single_desc", {pool: qnDriveLabel(p, picked)}))}</div>`
       : `<div class="sm qn-warn qn-note">${esc(t("member.proj_qn_drive_need"))}</div>`;
@@ -839,18 +874,18 @@ function projQueueNewSec(p) {
 function qnInput(el) {
   const pid = el.dataset.p, p = D.projects.find(x => x.id === pid);
   if (!p || !canWrite(pid)) return;
-  const {st, groups, drives} = qnEnsure(p);
+  const {st, groups, drives, groupIdx} = qnEnsure(p);
   if (st.busy) return;
   qnClearMsg(st); st.open = true;
   if ("qnSel" in el.dataset) {
-    const id = el.dataset.qnSel, g = new Set(groups[st.groupIdx] || []);
+    const id = el.dataset.qnSel, g = new Set(groups[groupIdx] || []);
     if (!g.has(id)) return;
     if (el.checked) st.sel.add(id); else st.sel.delete(id);
     return render(false);
   }
   if ("qnDrive" in el.dataset) {
-    const idx = Number(el.value);
-    if (Number.isInteger(idx) && idx >= 0 && idx < drives.length) st.driveIdx = idx;
+    const idx = qnFindUniqueKeyIdx(drives, el.value);
+    if (idx >= 0) st.drivePools = [...drives[idx]];
     return render(false);
   }
   const f = el.dataset.qnf;
@@ -859,7 +894,7 @@ function qnInput(el) {
 async function qnAct(act, pid) {
   const p = D.projects.find(x => x.id === pid);
   if (!p || !canWrite(pid)) return;
-  const {st, meta, groups, drives} = qnEnsure(p);
+  const {st, meta, groups, drives, groupIdx} = qnEnsure(p);
   if (st.busy) return;
   st.open = true; qnClearMsg(st);
   if (act.startsWith("mode:")) {
@@ -869,20 +904,20 @@ async function qnAct(act, pid) {
       st.mode = "drive";
     } else if (next === "joint" && groups.length) {
       st.mode = "joint";
-      if (groups.length === 1 && st.groupIdx !== 0) { st.groupIdx = 0; st.sel = new Set(groups[0]); }
+      if (groups.length === 1 && groupIdx !== 0) { st.groupPools = [...groups[0]]; st.sel = new Set(groups[0]); }
     }
     return render(false);
   }
   if (act.startsWith("act:")) { st.act = act.slice(4) === "add" ? "add" : "new"; return render(false); }
   if (act.startsWith("stop:")) { st.stop = act.slice(5) === "term" ? "term" : "boundary"; return render(false); }
   if (act.startsWith("grp:")) {
-    const idx = Number(act.slice(4));
-    if (Number.isInteger(idx) && idx >= 0 && idx < groups.length) { st.groupIdx = idx; st.sel = new Set(groups[idx]); }
+    const idx = qnFindUniqueKeyIdx(groups, act.slice(4));
+    if (idx >= 0) { st.groupPools = [...groups[idx]]; st.sel = new Set(groups[idx]); }
     return render(false);
   }
   if (act.startsWith("drive:")) {
-    const idx = Number(act.slice(6));
-    if (Number.isInteger(idx) && idx >= 0 && idx < drives.length) st.driveIdx = idx;
+    const idx = qnFindUniqueKeyIdx(drives, act.slice(6));
+    if (idx >= 0) st.drivePools = [...drives[idx]];
     return render(false);
   }
   if (act === "submit") {

@@ -237,7 +237,7 @@ module.exports = function register(ctx) {
     ok((drvHtml.match(/data-qn-drive/g) || []).length === 2, "跨 2 块共享盘应仅提供 2 个共享盘选项而非逐池单选");
     has(drvHtml, "东区 A 池、西区 B 池");
     ok(!!run(USR, 'qnPayload(D.projects.find(x => x.id === "proj-b"))').err, "未选共享盘前不得提交");
-    run(USR, 'qnAct("drive:0", "proj-b");');
+    run(USR, 'qnAct("drive:pool-east,pool-west", "proj-b");');
     const drvSel = run(USR, 'qnSelectedPools(QN["proj-b"], projPoolMeta(D.projects.find(x => x.id === "proj-b")), projJointGroups(D.projects.find(x => x.id === "proj-b")))');
     ok(drvSel.join(",") === "pool-east,pool-west", `选共享盘应按整组核对能力，实际 ${JSON.stringify(drvSel)}`);
     const drvPl = run(USR, 'qnPayload(D.projects.find(x => x.id === "proj-b"))');
@@ -247,8 +247,8 @@ module.exports = function register(ctx) {
 
     // 显式指定多池隔离跨盘混选
     run(USR, 'qnAct("mode:joint", "proj-b");');
-    ok(run(USR, 'QN["proj-b"].groupIdx') === -1, "choose 切到指定多池时仍不得静默预选第一组");
-    run(USR, 'qnAct("grp:1", "proj-b");');
+    ok(run(USR, 'QN["proj-b"].groupPools.length') === 0, "choose 切到指定多池时仍不得静默预选第一组");
+    run(USR, 'qnAct("grp:pool-gpu2,pool-gpu3", "proj-b");');
     const multiPl = run(USR, 'qnPayload(D.projects.find(x => x.id === "proj-b"))');
     ok(Array.isArray(multiPl.body.pools) && multiPl.body.pools.join(",") === "pool-gpu2,pool-gpu3", `多组应仅提交当前组显式数组，实际 ${JSON.stringify(multiPl.body?.pools)}`);
     run(USR, 'QN["proj-b"].sel.add("pool-east");');
@@ -268,7 +268,7 @@ module.exports = function register(ctx) {
            pools: ["pool:pool-east", "pool:pool-west", "pool:pool-gpu2", "pool:pool-gpu3"], own: ["proj-b"]},
     });
     page(CAP, "#/p/proj-b/manage");
-    run(CAP, 'qnAct("mode:drive", "proj-b"); qnAct("drive:0", "proj-b");');
+    run(CAP, 'qnAct("mode:drive", "proj-b"); qnAct("drive:pool-east,pool-west", "proj-b");');
     has(el(CAP, "drwp").innerHTML, 'data-per-host-warn="1"', "同盘兄弟池缺 per_host1 时选共享盘必须显示升级提示");
   });
 
@@ -348,7 +348,7 @@ module.exports = function register(ctx) {
 
     // 跨盘含名为 pool 的共享盘：选盘提交 host:"pool:pool"
     page(USR, "#/p/proj-named2/manage");
-    run(USR, 'qnAct("mode:drive", "proj-named2"); qnAct("drive:0", "proj-named2"); QN["proj-named2"].jobs = "p2.txt";');
+    run(USR, 'qnAct("mode:drive", "proj-named2"); qnAct("drive:pool", "proj-named2"); QN["proj-named2"].jobs = "p2.txt";');
     nextResp = {ok: true, host: "pool:pool", entry: "pool:pool", auto_expand: true, out: "入口 pool:pool。"};
     await run(USR, 'qnAct("submit", "proj-named2")');
     ok(lastBody?.host === "pool:pool", `跨盘选中名为 pool 的共享盘应发 host:"pool:pool"，实际 ${JSON.stringify(lastBody)}`);
@@ -359,7 +359,7 @@ module.exports = function register(ctx) {
     const manyHtml = el(USR, "drwp").innerHTML;
     has(manyHtml, 'data-fmenu="qn:drive:proj-many"');
     ok(!manyHtml.includes("<select"), "多共享盘筛选不得使用原生 <select>");
-    run(USR, 'qnAct("drive:2", "proj-many");');
+    run(USR, 'qnAct("drive:p3", "proj-many");');
     ok(run(USR, 'qnPayload(D.projects.find(x => x.id === "proj-many"))').err, "未填清单名仍应拦截");
     run(USR, 'QN["proj-many"].jobs = "m6.txt";');
     ok(run(USR, 'qnPayload(D.projects.find(x => x.id === "proj-many")).body.host') === "pool:p3", "filterMenu 选盘应提交对应代表 pool:<id>");
@@ -398,8 +398,63 @@ module.exports = function register(ctx) {
     // 刷新后 pool_auto 由 joint 变为 choose 时必须收敛退出 auto；由 choose(drive) 变为 single 时收敛回 auto
     const sw = run(USR, '(() => { const p = D.projects.find(x => x.id === "proj-s"); QN["proj-s"].mode = "auto"; p.compute = {pool_groups: [["pool-east"], ["pool-west"]], joint_groups: [], pool_auto: "choose"}; return qnEnsure(p).st.mode; })()');
     ok(sw === "", `pool_auto 变为 choose 后必须收敛退出 auto，实际 "${sw}"`);
-    const sw2 = run(USR, '(() => { const p = D.projects.find(x => x.id === "proj-s"); QN["proj-s"].mode = "drive"; QN["proj-s"].driveIdx = 1; p.compute = {pool_groups: [["pool-east"]], joint_groups: [], pool_auto: "single"}; return [qnEnsure(p).st.mode, QN["proj-s"].driveIdx]; })()');
-    ok(sw2[0] === "auto" && sw2[1] === -1, `从多盘收敛为单盘时应回到 auto 并清 driveIdx，实际 ${JSON.stringify(sw2)}`);
+    const sw2 = run(USR, '(() => { const p = D.projects.find(x => x.id === "proj-s"); QN["proj-s"].mode = "drive"; QN["proj-s"].drivePools = ["pool-west"]; p.compute = {pool_groups: [["pool-east"]], joint_groups: [], pool_auto: "single"}; return [qnEnsure(p).st.mode, QN["proj-s"].drivePools.length]; })()');
+    ok(sw2[0] === "auto" && sw2[1] === 0, `从多盘收敛为单盘时应回到 auto 并清 drivePools，实际 ${JSON.stringify(sw2)}`);
+  });
+
+  t("joint", "共享盘与联合组用稳定标识保存选区：快照撤权/重排不漂移到其他盘或组", () => {
+    const snap = JSON.parse(JSON.stringify(OV));
+    snap.hosts = [];
+    snap.projects.push({
+      ...snap.projects[0], id: "proj-shift", title: "撤权漂移回归", owner: "amy", lanes: [],
+      compute: {
+        pools: ["a", "b", "c", "d"],
+        pool_groups: [["a"], ["b"], ["c"]],
+        joint_groups: [["a", "b"], ["c", "d"], ["e", "f"]],
+        pool_auto: "choose",
+      },
+    });
+    const C = mkCtx(ovSrc, snap, {
+      hash: "#/p/proj-shift/manage",
+      filename: "overview.js",
+      me: {...USER_ME, name: "amy", admin: false, account: true, write: true, hosts: [],
+           pools: ["pool:a", "pool:b", "pool:c", "pool:d", "pool:e", "pool:f"], own: ["proj-shift"]},
+    });
+    page(C, "#/p/proj-shift/manage");
+    run(C, 'qnAct("mode:drive", "proj-shift"); qnAct("drive:b", "proj-shift"); QN["proj-shift"].jobs = "shift.txt";');
+    ok(run(C, 'qnPayload(D.projects.find(x => x.id === "proj-shift")).body.host') === "pool:b", "初始应提交 pool:b");
+
+    // A 被撤权导致 B 从下标 1 变为 0：必须继续提交 pool:b，不得漂移到 pool:c
+    const afterDropA = run(C, '(() => { const p = D.projects.find(x => x.id === "proj-shift"); p.compute.pool_groups = [["b"], ["c"]]; const pl = qnPayload(p); return {host: pl.body?.host, err: pl.err, drivePools: QN["proj-shift"].drivePools}; })()');
+    ok(!afterDropA.err && afterDropA.host === "pool:b", `A 被撤权后仍应提交 pool:b，实际 ${JSON.stringify(afterDropA)}`);
+
+    // B 也被撤权，仅剩 [["c"]]（及仍为多盘 [["c"], ["d"]] 两种情况）：均清空选择且不得提交 pool:c
+    const afterDropBMulti = run(C, '(() => { const p = D.projects.find(x => x.id === "proj-shift"); p.compute.pool_groups = [["c"], ["d"]]; const pl = qnPayload(p); return {host: pl.body?.host, err: !!pl.err, drivePools: QN["proj-shift"].drivePools}; })()');
+    ok(afterDropBMulti.err && !afterDropBMulti.host && afterDropBMulti.drivePools.length === 0,
+      `原盘失效且仍为多盘时应清空选中并拦截提交，实际 ${JSON.stringify(afterDropBMulti)}`);
+
+    run(C, 'QN["proj-shift"].drivePools = ["b"];');
+    const afterDropB = run(C, '(() => { const p = D.projects.find(x => x.id === "proj-shift"); p.compute.pool_groups = [["c"]]; const pl = qnPayload(p); return {host: pl.body?.host, err: !!pl.err, drivePools: QN["proj-shift"].drivePools}; })()');
+    ok(afterDropB.err && !afterDropB.host && afterDropB.drivePools.length === 0,
+      `仅剩 [["c"]] 时应清空选中且不得错误提交 pool:c，实际 ${JSON.stringify(afterDropB)}`);
+
+    // 同盘拆成两块产生歧义时清空选择，绝不猜测落点
+    run(C, '(() => { const p = D.projects.find(x => x.id === "proj-shift"); p.compute.pool_groups = [["a", "b"], ["c"]]; qnAct("mode:drive", "proj-shift"); qnAct("drive:a,b", "proj-shift"); })()');
+    const afterSplit = run(C, '(() => { const p = D.projects.find(x => x.id === "proj-shift"); p.compute.pool_groups = [["a"], ["b"], ["c"]]; const pl = qnPayload(p); return {host: pl.body?.host, err: !!pl.err, drivePools: QN["proj-shift"].drivePools}; })()');
+    ok(afterSplit.err && !afterSplit.host && afterSplit.drivePools.length === 0,
+      `原盘拆分成多块产生歧义时应清空选中，实际 ${JSON.stringify(afterSplit)}`);
+
+    // 旧下标点击协议（如 "drive:0"）不应误选新位置上的盘
+    run(C, 'qnAct("drive:0", "proj-shift");');
+    ok(run(C, 'QN["proj-shift"].drivePools.length') === 0, "旧数组下标动作 drive:0 不得误选中任何共享盘");
+
+    // 同模式：joint_groups 重排/撤权时必须按稳定成员集合定位，不得漂移到下一组
+    run(C, '(() => { const p = D.projects.find(x => x.id === "proj-shift"); p.compute.joint_groups = [["a", "b"], ["c", "d"], ["e", "f"]]; qnAct("mode:joint", "proj-shift"); qnAct("grp:c,d", "proj-shift"); })()');
+    const grpShift = run(C, '(() => { const p = D.projects.find(x => x.id === "proj-shift"); p.compute.joint_groups = [["c", "d"], ["e", "f"]]; const pl = qnPayload(p); return {pools: pl.body?.pools, err: pl.err}; })()');
+    ok(!grpShift.err && grpShift.pools?.join(",") === "c,d", `首组撤权后应继续提交 c,d，实际 ${JSON.stringify(grpShift)}`);
+    const grpGone = run(C, '(() => { const p = D.projects.find(x => x.id === "proj-shift"); p.compute.joint_groups = [["e", "f"], ["g", "h"]]; const pl = qnPayload(p); return {pools: pl.body?.pools, err: !!pl.err, groupPools: QN["proj-shift"].groupPools, sel: [...QN["proj-shift"].sel]}; })()');
+    ok(grpGone.err && !grpGone.pools && grpGone.groupPools.length === 0 && grpGone.sel.length === 0,
+      `原联合组失效时应清空选中与勾选且不得漂移到 e,f，实际 ${JSON.stringify(grpGone)}`);
   });
 
   t("joint", "P1-6：homeWaitingData 消费 pool.my_unique_queued 精确计算个人排队与遗漏量", () => {
