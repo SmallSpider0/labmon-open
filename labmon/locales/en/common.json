@@ -1200,7 +1200,7 @@
   "htip_t_ext_outside": "When to run in place",
   "htip_t_ext_lease": "External host expiry protection",
   "htip_t_ai_onboard": "AI-assisted onboarding",
-  "htip_t_colab_overview": "How to use this pool",
+  "htip_t_colab_overview": "What is a Colab pool",
   "htip_t_colab_invite_drive": "Invites and personal Drive folders",
   "htip_t_colab_auto_sync": "Auto-sync, push, and fetch",
   "htip_t_colab_grab_progress": "Auto-Grab progress",

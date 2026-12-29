@@ -1200,7 +1200,7 @@
   "htip_t_ext_outside": "何时需要勾选「原地直跑」",
   "htip_t_ext_lease": "外租机到期保护怎么用",
   "htip_t_ai_onboard": "怎样让 AI 帮忙接入",
-  "htip_t_colab_overview": "怎么用这个池",
+  "htip_t_colab_overview": "什么是 Colab 池",
   "htip_t_colab_invite_drive": "成员邀请与个人共享云盘目录",
   "htip_t_colab_auto_sync": "自动同步、推代码与结果取回",
   "htip_t_colab_grab_progress": "自动抢卡进度",
