@@ -43,10 +43,10 @@ class MissingRoot(_Rejected):
     """新建清单时项目目录不存在。"""
 
 
-def _exchange(home: str, req: dict) -> dict:
+def _exchange(home: str, req: dict, *, snap: dict | None = None) -> dict:
     """使用盘上已部署的登记程序。旧代办不认识协议时整次失败。"""
     LS.need("同步联合授权")
-    h = W.via(WP.DOMAIN, home)
+    cands = W.via_candidates(WP.DOMAIN, home, snap=snap)
     script = LS._REMOTE_LOCK + """
 if not valid:
     sys.exit(3)
@@ -62,9 +62,17 @@ if (any(i.get("per_host") is not None for i in req.get("items", [req])) and not 
 else:
     print(json.dumps(queue.joint_update(req, me, d['renew'] + d['ttl'], clock)))
 """
-    cmd = (f"cd {CF.shell_path(home)} && LABMON_HOME=$PWD {shlex.quote(h['python'])} -B -c {shlex.quote(script)} "
-           f"{shlex.quote('./' + LS.FILE)} {shlex.quote(LS.ident())} joint {LS.TTL}")
-    rc, out = W.ssh(h, cmd, json.dumps(req), timeout=LS.TIMEOUT)
+    args = f"-B -c {shlex.quote(script)} {shlex.quote('./' + LS.FILE)} {shlex.quote(LS.ident())} joint {LS.TTL}"
+    payload = json.dumps(req)
+
+    def send(h: dict) -> tuple[int, str]:
+        LS.need("同步联合授权")
+        cmd = f"cd {CF.shell_path(home)} && LABMON_HOME=$PWD {shlex.quote(h['python'])} {args}"
+        return W.ssh(h, cmd, payload, timeout=LS.TIMEOUT)
+
+    # 发布在锁内比对版本，丢回执由 _publish 对齐相邻代次。撤权会增代，批内写入可能只完成一部分。
+    replayable = req["op"] == "publish" or (req["op"] == "batch" and all(i["op"] == "preview" for i in req["items"]))
+    rc, out = W.ssh_via(cands, send, replayable=replayable)
     if rc:
         raise CF.ConfigError("共享盘未确认联合授权，请核对主租约、登记与目录")
     reply = json.loads(out)
@@ -175,12 +183,12 @@ def _publish(index: dict, home: str, snap: dict, *, transfer: str | None = None)
         disk["until"] = 0
         _save(index)
     reply = _exchange(home, dict(op="publish", revision=disk.get("revision"), generation=disk.get("generation", 0),
-                                 grants=grants))
+                                 grants=grants), snap=snap)
     if reply.get("conflict"):
         # 只对齐版本。资格可能再次变化，重新通过盘上校验前不投影。
         disk.update(revision=reply["revision"], generation=reply["generation"], grants={}, until=0)
         _save(index)
-        reply = _exchange(home, dict(op="publish", revision=disk["revision"], grants=grants))
+        reply = _exchange(home, dict(op="publish", revision=disk["revision"], grants=grants), snap=snap)
     # 只有显式换主且新主人通过盘上围栏校验，才更换登记的读取身份。
     for rid, item in disk["lists"].items():
         if rid in grants:

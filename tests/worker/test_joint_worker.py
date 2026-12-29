@@ -36,7 +36,7 @@ class JointWorkers(JointBase):
         state.save_json(state.state_dir() / "snapshot.json", snap)
         self.enterContext(mock.patch.object(joint, "_exchange", self.exchange))
 
-    def exchange(self, home, req):
+    def exchange(self, home, req, *, snap=None):
         self.assertEqual(home, str(self.home))
         return self.m.queue.joint_update(req, lease.ident(), self.now + lease.TTL, self.hosts.now)
 

@@ -48,7 +48,7 @@
 | 36 | 清单登记全局视图 | `overview._regs` | [→](concepts/worker.md#c36) |
 | 37 | 项目配置摘要与页面编辑 `monitor.toml` | `serve.Overview.cfg_info` / `proj_info` | [→](concepts/core.md#c37) |
 | 38 | 命名存储域 | `labmon/storage.py`、`config.home_key` | [→](concepts/access.md#c38) |
-| 39 | 代理操作主机登记目录与清理临时指令/停用标记 | `workerctl.via` / `via_candidates` | [→](concepts/core.md#c39) |
+| 39 | 同盘代办与清理 | `config.home_candidates` / `rank_online`、`workerctl.via` / `via_candidates` / `ssh_via` | [→](concepts/core.md#c39) |
 | 40 | 页面搬迁与移除登记 | `serve.reg_move`、`serve.reg_rm` | [→](concepts/core.md#c40) |
 | 41 | 上一台自用主机与新机续接项目 | `fleetboot.last_mine` | [→](concepts/fleet.md#c41) |
 | 42 | 项目登记、配置版本与高危字段鉴权 | `projects.root` / `cfg_file` / `files_dir` / `out_dir` / `ver_of` / `registered` / `project_ids` / `load_cfg` / `get_config` / `check_config` / `put_config`/ `set_config` / `_reg_locked` / `GUARDED` | [→](concepts/core.md#c42) |
@@ -219,7 +219,7 @@
 | 207 | 新用户上手引导、未接本机轻提示 | `account.js`（`aiOnboardPrompt`、`aiPromptBox`）、`common.js`（`activeCliTokens`、`hasActiveCliToken`） | [→](concepts/ui.md#c207) |
 | 208 | 工作台滚动容器 | `pageScroller`、`scrollDrawerTo`、`frameFit` | [→](concepts/ui.md#c208) |
 | 209 | 调 `par` 提示 | worker `forecast.par_hints` | [→](concepts/worker.md#c209) |
-| 210 | 同盘选池、域与联合清单资格、撤权 | `queuectl.per_host_ready`、 `worker.pure.DOMAIN` / `is_shared_host` / `is_source` / `source_host` / `source_of` / `joint_meta`、`pool.submission_target` / `_submission_group` / `Submission.verify` / `joint_ready` / `joint_eligibility`、`expand.preview` / `apply` / `tick`、`joint.register` / `reg_rows` / `remove_locked` / `change`、`worker.queue.joint_left` | [→](concepts/pool.md#c210) |
+| 210 | 同盘选池、域与联合清单资格、撤权 | `queuectl.per_host_ready`、 `worker.pure.DOMAIN` / `is_shared_host` / `is_source` / `source_host` / `source_of` / `joint_meta`、`pool.submission_target` / `_submission_group` / `Submission.verify` / `joint_ready` / `joint_eligibility`、`expand.preview` / `apply` / `tick`、`joint._exchange` / `register` / `reg_rows` / `remove_locked` / `change`、`worker.queue.joint_left` | [→](concepts/pool.md#c210) |
 | 211 | 主机能力模型、功能需求声明 | `labmon/caps.py`（`host_caps`、`caps_of_entry`、`host_runtime`、`FEATURE_NEEDS`（含 `per_host1`、`scratch1`、`rocm_gpu`、`pool_host_pref`）、`supports`、`host_tags`、`CAP_PROFILES`、`host_unsupported`、`render_caps_matrix_md`） | [→](concepts/fleet.md#c211) |
 | 212 | 任务统一只读环境变量 | `worker.pure.TASK_ENV_KEYS` / `COLAB_TASK_ENV_KEYS` / `task_env` / `apply_task_env` | [→](concepts/worker.md#c212) |
 | 213 | 统一主机传输适配层与唯一远端队列操作模块 | `labmon/link.py`、`lan.targets` | [→](concepts/worker.md#c213) |

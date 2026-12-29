@@ -74,7 +74,7 @@ from .service import log
 from .worker_history import load_board_hist_resets, resource_history
 from .worker.pure import _rel_t1
 from .worker.pure import FAIR_FIELDS, JOINT_KEY, joint_meta, CRASH_PREFIX, DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DEP_STALE_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, _fin, clean_dep_pairs, consumes, crash_views, cycle_wake_key, encode_deps_board, is_hold, is_source, list_path, merge_pool_shares, path_key, peer_dep_view, person_use, pool_backlog, same_list, shared_host_of, source_host, source_of, wait_state, waiting_gpu_n  # noqa: F401 — person_use 供单测与既有调用方保持唯一实现导出
-from .workerctl import run_out, ssh
+from .workerctl import run_out, ssh, ssh_via, via_candidates
 
 if TYPE_CHECKING:
     # 两个执行器均以文本模式运行，额外选项只有 input 或 stdin。
@@ -504,8 +504,9 @@ def _shared_empty(rest: list[dict], hosts: list[dict]) -> list[dict]:
     return out
 
 
-def _project_worker_state(host: dict) -> tuple[str | None, str | None]:
+def _project_worker_state(cands: list[dict]) -> tuple[str | None, str | None]:
     """即使有 status.json，也读实际的登记文件。共享盘主机读整个 worker 目录，独立主机只读自身目录。"""
+    host = cands[0]
     home = shell_path(host["worker_home"].rstrip("/"))
     if host_caps(host).home[0] == "local":
         hd = shell_path(host["worker_home"].rstrip("/") + "/hosts/" + str(host["id"]))
@@ -518,8 +519,13 @@ def _project_worker_state(host: dict) -> tuple[str | None, str | None]:
                   f"{_reg_cmd({**host, 'regs': []})}echo {SEP}; "
                   f'for f in {home}/hosts/*/status.json {home}/hosts/*/overrides.json; do '
                   '[ -f "$f" ] || continue; printf "%s\\n" "$f"; cat "$f"; echo; ' + f'echo {SEP}; done')
+    def read(h: dict) -> tuple[int, str]:
+        # 代读机没挂上共享盘时，不能把缺目录当作项目已空闲。
+        check = "" if h is host else f"test -d {home}/hosts || exit 1; "
+        return ssh(h, check + remote, timeout=20)
+
     try:
-        rc, out = ssh(host, remote, timeout=20)
+        rc, out = ssh_via(cands, read, replayable=True)
     except (OSError, subprocess.TimeoutExpired):
         return None, "读不到 worker 目录"
     return (out, None) if rc == 0 else (None, "读不到 worker 目录")
@@ -584,15 +590,18 @@ def check_project_idle(pid: str, entry: dict, cfg: dict, local: dict, glob: dict
     targets = {}
     for key in sorted(related_keys):
         h = home_host(key, active)
-        if h is None:
-            home = key[-1]
-            raise ConfigError(f"worker 目录 {home} 没有在用主机代读，暂时无法确认任务和登记已收尾")
-        targets[key] = h
-    ssh_targets = {k: v for k, v in targets.items() if host_caps(v).link != "agent"}
-    agent_targets = {k: v for k, v in targets.items() if host_caps(v).link == "agent"}
+        # 仅全局共享盘走代办，项目自配地址和独立机仍按原目标核验。
+        if h and key[0] == "shared" and h.get("ssh") and h is known.get(h["id"]) and not is_personal_host(h):
+            targets[key] = [c for c in via_candidates(DOMAIN, key, snap=glob) if c.get("ssh")]
+        else:
+            targets[key] = [h] if h else []
+        if not targets[key]:
+            raise ConfigError(f"worker 目录 {key[-1]} 没有在用主机代读，暂时无法确认任务和登记已收尾")
+    ssh_targets = {k: v for k, v in targets.items() if host_caps(v[0]).link != "agent"}
+    agent_targets = {k: v[0] for k, v in targets.items() if host_caps(v[0]).link == "agent"}
     readings = {}
     if ssh_targets:
-        _, ssh_readings = L.gather(ssh_targets, _project_worker_state, lambda key: bool(ssh_targets[key].get("ssh")))
+        _, ssh_readings = L.gather(ssh_targets, _project_worker_state, lambda key: bool(ssh_targets[key][0].get("ssh")))
         readings.update(ssh_readings)
     for key, h in agent_targets.items():
         data, err = AG.project_worker_state(h)

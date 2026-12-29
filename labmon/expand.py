@@ -69,14 +69,6 @@ def _refused(row: dict, why: str) -> dict:
     return _result(row, "blocked" if why in ("busy", "error") else "skipped", _REASONS[why])
 
 
-def _exchange(home: str, items: list[dict]) -> list[dict]:
-    try:
-        LS.need("核对扩池登记")
-        return JT._exchange(home, dict(op="batch", items=items))["items"]
-    except _ERRORS:
-        return [dict(refused="error") for _ in items]
-
-
 class _Scan:
     """一次按盘索引。只在有可选清单时计算项目范围，同项目、原池只算一次。"""
 
@@ -118,6 +110,13 @@ class _Scan:
                     row = dict(q, project=q.get("project") or "", pool=WP.pool_id_of(host), home=home, host=host,
                                target_pools=[], auto_expand=q.get("auto_expand") is True, stale=x.get("stale"), path=path)
                     self.rows[_key(row)] = row
+
+    def exchange(self, home: str, items: list[dict]) -> list[dict]:
+        try:
+            LS.need("核对扩池登记")
+            return JT._exchange(home, dict(op="batch", items=items), snap=self.snap)["items"]
+        except _ERRORS:
+            return [dict(refused="error") for _ in items]
 
     def _group(self, row: dict) -> dict:
         project, pid, home = row["project"], row["pool"], row["home"]
@@ -223,7 +222,7 @@ class _Scan:
             row["checks"] = checks
             row["request"] = dict(source=WP.shared_key(row["host"]), reg=reg, fences=row["elig"]["fences"])
             requests.append(dict(row["request"], op="preview", **checks))
-        for row, reply in zip(rows, _exchange(rows[0]["home"], requests)):
+        for row, reply in zip(rows, self.exchange(rows[0]["home"], requests)):
             if reply.get("refused"):
                 row["retry"] = reply["refused"] == "error"
                 row["result"] = _refused(row, reply["refused"])
@@ -306,7 +305,7 @@ def _commit(scan: _Scan, home: str, rows: list[dict]) -> None:
         return
     JT._save(index)
     done = []
-    for row, req, reply in zip(prepared, requests, _exchange(home, requests)):
+    for row, req, reply in zip(prepared, requests, scan.exchange(home, requests)):
         key = row["path"]
         if reply.get("registered") == req["reg"]["joint"]["id"]:
             JT._finish(index, home, scan.snap, key, req["fences"], reply, bulk=True)
@@ -335,11 +334,12 @@ def _publish(scan: _Scan, home: str, rows: list[dict]) -> None:
         scan.data["drains"].pop(row["revision"], None)
 
 
-def _cancel(data: dict, intents: list[dict]) -> dict:
+def _cancel(scan: _Scan, intents: list[dict]) -> dict:
     """先持久化撤销，再按盘解停。断线时下一轮只重试解停。"""
     results = {}
     if not intents:
         return results
+    data = scan.data
     for intent in intents:
         intent["cancel"] = True
         intent["row"] = _result(intent["row"], "pending", "已撤销扩池，等待共享盘确认解停")
@@ -347,7 +347,7 @@ def _cancel(data: dict, intents: list[dict]) -> dict:
     for home, group in _groups(intents):
         requests = [dict(op="cancel", pause=i["pause"], state=i["state"],
                          jobs_path=WP.list_path(i["row"]["root"], i["row"]["jobs"])) for i in group]
-        for intent, reply in zip(group, _exchange(home, requests)):
+        for intent, reply in zip(group, scan.exchange(home, requests)):
             row = intent["row"]
             results[_key(row)] = row
             if reply.get("cancelled"):
@@ -370,11 +370,11 @@ def _drain(scan: _Scan, home: str, rows: list[dict]) -> None:
     # 先记意图。写暂停后即使中断，下轮也能按原身份核实或解绑。
     ST.save_json(_path(), scan.data)
     failed = []
-    for row, reply in zip(rows, _exchange(home, requests)):
+    for row, reply in zip(rows, scan.exchange(home, requests)):
         if not reply.get("draining"):
             failed.append(scan.data["drains"][row["revision"]])
             row["result"] = _refused(row, reply.get("refused", "error"))
-    _cancel(scan.data, failed)
+    _cancel(scan, failed)
 
 
 def _validated(body: dict) -> list[dict]:
@@ -432,7 +432,7 @@ def apply(body: dict, *, who: U.Ident | None = None, cancel: bool = False) -> di
                 else:
                     row["approval"] = item
                     todo.append(row)
-        results.update(_cancel(data, cancelled))
+        results.update(_cancel(scan, cancelled))
         for home, rows in _groups(todo):
             scan.inspect(rows)
             ready, drains = [], []
@@ -460,7 +460,7 @@ def _recover(scan: _Scan) -> None:
             continue
         requests = [dict(op="recover", reg=i["reg"], fences=i["fences"], source=i["source"], **i["recovery"]) for _, i in pending]
         changed = False
-        for (key, item), reply in zip(pending, _exchange(home, requests)):
+        for (key, item), reply in zip(pending, scan.exchange(home, requests)):
             if reply.get("registered") == item["reg"]["joint"]["id"]:
                 scan.data["drains"].pop(item["expansion"], None)
                 JT._finish(scan.index, home, scan.snap, key, item["fences"], reply, bulk=True)
@@ -493,7 +493,7 @@ def _waiting(scan: _Scan) -> list[dict]:
             continue
         if not any(k == "running" for k, *_ in scan.signals[row["home"], row["project"], row["path"]]):
             todo.append(row)
-    _cancel(scan.data, cancelled)
+    _cancel(scan, cancelled)
     return todo
 
 
@@ -553,7 +553,7 @@ def tick(snap: dict) -> None:
                 elif not intent and not row.get("retry"):
                     seen[row["cache_key"]] = row["cache_sig"]
             _commit(scan, home, ready)
-        _cancel(data, cancelled)
+        _cancel(scan, cancelled)
         data["seen"] = seen
         if before != _digest(data):
             ST.save_json(_path(), data)

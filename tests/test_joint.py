@@ -9,7 +9,7 @@ from unittest import mock
 from labmon import config as CF, disk as DK, joint as JT, lease as LS, overview as OV, pool as PO
 from labmon import projects as PJ, queuectl as QC, state as ST, users as U, util, workerctl as W
 from labmon.worker import common as WC, ops as WO, pure as WP, queue as WQ
-from tests.fixtures import add_account, isolated, make_token, memory_request
+from tests.fixtures import add_account, fake_status, isolated, make_token, memory_request
 from tests.sizes import LargeTest, SmallTest
 
 
@@ -35,12 +35,12 @@ class JointBase:
         PJ.put_config("demo", 'id = "demo"\n', owner="u1")
         PJ.set_compute("demo", ["pool:A", "pool:B", "pool:C"], "u1")
 
-    def configure(self, other=False, suffix=""):
+    def configure(self, other=False, suffix="", nodes="ABCD"):
         rows = []
-        for p in "ABCD":
+        for p in nodes:
             disk = self.tmp / "other" if other and p in "CD" else self.home
             rows.append(f'[[hosts]]\nid="node{p}"\nssh="node{p}.invalid"\nshare_host=true\n'
-                        f'data_root="{self.tmp}"\nworker_home="{disk}"\n')
+                        f'data_root="{self.tmp}"\nworker_home="{disk}"\npython="{sys.executable}"\n')
             members = '["u1"]' if other or p != "D" else "[]"
             prefix = self.prefix + (suffix if p == "B" else "")
             rows.append(f'[pools.{p}]\nhosts=["node{p}"]\nmembers={members}\n')
@@ -114,7 +114,9 @@ class JointCommitTest(JointBase, LargeTest):
             raw = ("\n" + OV.SEP + "\n").join([json.dumps(status), "", "", str(int(t)), "", "", "", "", ""])
             self.snap["hosts"].append(OV._host_entry(h, raw, None, False, None, ST.state_dir(), t))
         ST.save_json(ST.state_dir() / "snapshot.json", self.snap)
-        self.enterContext(mock.patch.object(W, "via", return_value={"python": sys.executable, "worker_home": str(self.home)}))
+        # 保留真实候选和各机命令，只把传输落到隔离目录。
+        ssh = W.ssh
+        self.enterContext(mock.patch.object(W, "ssh", new=lambda h, *a, **kw: ssh(dict(h, ssh=None), *a, **kw)))
         for name in ("general", "large"):
             (self.root / f"{name}.txt").write_text("")
             (self.root / f"{name}.env").write_text(QC.build_env_text(f"{name}.txt")[0])
@@ -128,6 +130,134 @@ class JointCommitTest(JointBase, LargeTest):
     def sched(self, snap=None):
         _, put = OV._to_worker([], util.now(), {}, snap or ST.snapshot())
         return {h["id"]: put(h)["sched.json"] for h in CF.active_hosts()}
+
+    def test_refresh_uses_current_online_reader_and_keeps_plan(self):
+        from labmon import collect
+        self.configure(nodes="BA")
+        hosts, lane = self.projections(1)
+        rid = lane["joint"]
+        t = util.now()
+        # 上轮只见 B 在线，本轮 B 采集失败，A 接手。
+        ST.save_json(ST.state_dir() / "snapshot.json", dict(hosts=[dict(hosts[1], worker_up=True)]))
+        b, a = CF.active_hosts()
+        down = OV._host_entry(b, None, "kex_exchange_identification: closed", False, hosts[1], ST.state_dir(), t)
+        raw = fake_status(**hosts[0]["status"])
+        live = OV._host_entry(a, dict(status=raw), None, False, None, ST.state_dir(), t)
+        OV._annotate(live, a, [], {}, {}, t)
+        self.assertTrue(live["worker_up"])
+        snap = dict(hosts=[down, live], regs=self.snap["regs"])
+        with mock.patch.object(W, "ssh", wraps=W.ssh) as run:
+            JT.refresh(snap)
+        self.assertEqual([c.args[0]["id"] for c in run.call_args_list], ["nodeA"])
+        disk = JT._index()[str(self.home)]
+        self.assertGreater(disk["until"], t)
+        self.assertEqual(disk["generation"], self.auth()["generation"])
+        view = JT.views()[rid]
+        self.assertEqual((view["joint_state"], view["pools"]), ("reduced", ["A"]))
+        self.assertEqual(list(JT.projections()), [(CF.home_key(a), "nodeA")])
+        cfg = dict(id="demo", hosts=[CF._norm_host(h) for h in (b, a)], queues=[], hide_done_hours=24)
+        q, = collect.lanes_cfg(cfg, snap, ST.state_dir(), t, save=False)["queues"]
+        self.assertEqual(q["read_via"], "nodeA")
+        for row in [*raw["shared_lists"], *raw["todo"], *raw["plan"]["lanes"]]:
+            if row.get("joint") == rid:
+                row["generation"] = disk["generation"]
+        shared = collect._shared_view(q, {e["id"]: e for e in snap["hosts"]}, t, project=cfg["id"])
+        self.assertEqual(shared["consumers"], ["nodeA"])
+        self.assertIn("row0", shared["plans"])
+
+    def test_publish_transport_fallback(self):
+        self.configure(nodes="BA")
+        rid = self.register("A,B")["joint"]["id"]
+        ssh = W.ssh
+        for failure in (255, subprocess.TimeoutExpired("publish", 1), ConnectionResetError()):
+            index = JT._index()
+            index[str(self.home)]["until"] = 0
+            JT._save(index)
+            tried = []
+
+            def send(h, *args, **kw):
+                tried.append(h["id"])
+                if h["id"] == "nodeB":
+                    if failure == 255:
+                        return 255, "connection lost"
+                    raise failure
+                return ssh(h, *args, **kw)
+
+            with self.subTest(failure=failure), mock.patch.object(W, "ssh", new=send):
+                JT.refresh(self.snap)
+                self.assertEqual(tried, ["nodeB", "nodeA"])
+                self.assertGreater(JT._index()[str(self.home)]["until"], util.now())
+                self.assertEqual(JT.views()[rid]["joint_state"], "active")
+
+    def test_publish_lost_after_write_recovers_same_generation(self):
+        self.configure(nodes="BA")
+        rid = self.register("A,B")["joint"]["id"]
+        prior = self.auth()
+        self.snap["hosts"][1]["status"] = None
+        ssh = W.ssh
+        replies = []
+
+        def send(h, *args, **kw):
+            rc, out = ssh(h, *args, **kw)
+            self.assertEqual(rc, 0)
+            replies.append((h["id"], json.loads(out)))
+            if len(replies) == 1:
+                raise subprocess.TimeoutExpired("publish", 1)
+            return rc, out
+
+        with mock.patch.object(W, "ssh", new=send):
+            JT.refresh(self.snap)
+        self.assertEqual([h for h, _ in replies[:2]], ["nodeB", "nodeA"])
+        self.assertTrue(replies[1][1]["conflict"])
+        disk = JT._index()[str(self.home)]
+        self.assertEqual(disk["generation"], prior["generation"] + 1)
+        self.assertEqual(disk["revision"], replies[0][1]["revision"])
+        self.assertEqual(self.auth()["revision"], disk["revision"])
+        self.assertEqual(JT.views()[rid]["pools"], ["A"])
+
+    def test_exchange_stops_on_remote_error(self):
+        for rc, out, error in [(3, "", CF.ConfigError), (1, "", CF.ConfigError),
+                               (0, '{"refused":"busy"}', JT._Rejected), (0, "{", json.JSONDecodeError),
+                               (0, "[]", CF.ConfigError), (0, "{}", CF.ConfigError),
+                               (255, '{"refused":"busy"}', CF.ConfigError)]:
+            with self.subTest(rc=rc, out=out), mock.patch.object(W, "ssh", return_value=(rc, out)) as run:
+                with self.assertRaises(error):
+                    JT._exchange(str(self.home), {"op": "publish"})
+                run.assert_called_once()
+        with mock.patch.object(W, "ssh", side_effect=FileNotFoundError()) as run, self.assertRaises(FileNotFoundError):
+            JT._exchange(str(self.home), {"op": "publish"})
+        run.assert_called_once()
+
+    def test_preview_batch_retries_timeout_but_not_refusal(self):
+        req = dict(op="batch", items=[dict(op="preview")])
+        reply = dict(items=[dict(refused="busy")])
+        with mock.patch.object(W, "ssh", side_effect=[subprocess.TimeoutExpired("preview", 1), (0, json.dumps(reply))]) as run:
+            self.assertEqual(JT._exchange(str(self.home), req), reply)
+            self.assertEqual(run.call_count, 2)
+
+    def test_uncertain_writes_are_not_replayed(self):
+        for op in ("deny", "register", "remove", "batch"):
+            req = dict(op=op, items=[dict(op="preview"), dict(op="register")])
+            for failure in (subprocess.TimeoutExpired(op, 1), (255, "connection lost")):
+                with self.subTest(op=op, failure=failure), mock.patch.object(W, "ssh", side_effect=[failure]) as run:
+                    with self.assertRaises((CF.ConfigError, subprocess.TimeoutExpired)):
+                        JT._exchange(str(self.home), req)
+                    run.assert_called_once()
+
+    def test_registration_retries_handshake_only(self):
+        self.configure(nodes="BA")
+        ssh = W.ssh
+        tried = []
+
+        def send(h, cmd, stdin, **kw):
+            tried.append((json.loads(stdin)["op"], h["id"]))
+            if h["id"] == "nodeB":
+                return 255, "kex_exchange_identification: Connection closed by remote host"
+            return ssh(h, cmd, stdin, **kw)
+
+        with mock.patch.object(W, "ssh", new=send):
+            self.register("A,B")
+        self.assertEqual(tried, [(op, h) for op in ("register", "publish") for h in ("nodeB", "nodeA")])
 
     def maintenance_setup(self):
         self.token = make_token("u0")
@@ -1162,8 +1292,8 @@ class JointCommitTest(JointBase, LargeTest):
     def lose_publish(self):
         exchange = JT._exchange
 
-        def lose_publish(home, req):
-            reply = exchange(home, req)
+        def lose_publish(home, req, *, snap=None):
+            reply = exchange(home, req, snap=snap)
             if req["op"] == "publish":
                 raise subprocess.TimeoutExpired("publish", LS.TIMEOUT)
             return reply

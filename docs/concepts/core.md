@@ -182,8 +182,8 @@
 <a id="c39"></a>
 ### 39. 代理操作主机登记目录与清理临时指令/停用标记
 
-- **唯一实现（全量）**：`workerctl.via` / `via_candidates`、`workerctl._cleanup_candidates`、`workerctl.clear_overrides`（`fleetops.run_swap`）、`workerctl.clear_stopped`
-- **口径**：**代理操作主机登记目录与清理临时指令/停用标记**：对已归还、失联或算力池目录的登记操作及遗留 `overrides.json`/`stopped` 清理，经 `workerctl.via_candidates` / `_cleanup_candidates` 选同 `worker_home` 在用主机代办，不连已归还主机。
+- **唯一实现（全量）**：`config.home_candidates` / `rank_online`、`workerctl.via` / `via_candidates` / `ssh_via` / `_cleanup_candidates`、`workerctl.clear_overrides`（`fleetops.run_swap`）、`workerctl.clear_stopped`
+- **口径**：同盘代办按共享域筛选在用主机，优先无采集错误且 worker 在线的候选。共享车道代读与项目空闲核验复用该排序。核验和[联合清单](pool.md#c210)经 `ssh_via` 处理传输失败。遗留临时指令与停用标记由 `_cleanup_candidates` 选机清理。
 
 <a id="c40"></a>
 ### 40. 页面搬迁与移除登记

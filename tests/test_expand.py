@@ -347,8 +347,7 @@ class ExpandTest(JointWorkers, LargeTest):
         run["running"] = [dict(name="new", project="demo", pid=123, root=str(self.root), queue=q["jobs"],
                                shared="domain", joint=got["joint"], pool="B", t0=self.now)]
         state.save_json(self.snapshot, snap)
-        with mock.patch.object(workerctl, "via", return_value=dict(python=sys.executable, worker_home=str(self.home))):
-            self.api("queue/kill", dict(q, job="new"), member=True)
+        self.api("queue/kill", dict(q, job="new"), member=True)
         self.assertTrue((self.home / "hosts/nodeB/kills.json").exists())
         run["running"] = []
         state.save_json(self.snapshot, snap)
@@ -501,8 +500,8 @@ class ExpandTest(JointWorkers, LargeTest):
         self.add("batch")
         self.refresh()
         items = self.preview()
-        def lost(home, req):
-            reply = self.exchange(home, req)
+        def lost(home, req, *, snap=None):
+            reply = self.exchange(home, req, snap=snap)
             if req["op"] == "batch" and req["items"][0]["op"] == "register":
                 raise TimeoutError()
             return reply
@@ -517,10 +516,10 @@ class ExpandTest(JointWorkers, LargeTest):
         self.add("batch")
         self.refresh()
         items = self.preview()
-        def fail_publish(home, req):
+        def fail_publish(home, req, *, snap=None):
             if req["op"] == "publish":
                 raise TimeoutError()
-            return self.exchange(home, req)
+            return self.exchange(home, req, snap=snap)
         with mock.patch.object(joint, "_exchange", side_effect=fail_publish):
             for _ in range(2):
                 self.assertEqual(self.apply(items)[0]["status"], "pending")

@@ -23,6 +23,7 @@ from __future__ import annotations
 import ast
 import base64
 import bisect
+import errno
 from functools import partial
 import inspect
 import io
@@ -44,7 +45,7 @@ from . import caps as CP
 from . import lan as L
 from . import lease as LS
 from . import link as LK
-from .config import DOMAIN, ConfigError, active_hosts, all_hosts, home_host, home_key, host_defaults, host_pool, hosts_file, is_entry, is_other_private_host, is_pool_id, is_shared_host, pool_home, public_resource_root, resolve_pool, shell_path, user_hosts
+from .config import DOMAIN, ConfigError, active_hosts, all_hosts, home_candidates, home_host, home_key, host_defaults, host_pool, hosts_file, is_entry, is_other_private_host, is_pool_id, is_shared_host, pool_home, public_resource_root, rank_online, resolve_pool, shell_path, user_hosts
 from .disk import DEFAULT_WORKER_HOME_DIR, PUBLIC_RES_DIRS
 from .state import snapshot
 from .worker import pure as WP
@@ -77,15 +78,6 @@ def host_conf(hid: str) -> dict:
     return h
 
 
-def _rank_online(cands: list[dict], snap: dict | None = None, priority: dict[str, int] | None = None) -> list[dict]:
-    """仅在在线且 worker 运行中的候选间应用优先级，其余保持原序。"""
-    snap = snapshot() if snap is None else snap
-    online = {str(e.get("id")) for e in (snap or {}).get("hosts") or [] if not e.get("error") and e.get("worker_up")}
-    ranks = priority or {}
-    cands.sort(key=lambda h: ranks.get(str(h["id"]), 2) if str(h["id"]) in online else 3)
-    return cands
-
-
 def via_candidates(hid: str, home: str | _HomeKey | None = None, *, fallback_peers: bool = False, who: _Ident | None = None,
                    snap: dict | None = None, priority: dict[str, int] | None = None) -> list[dict]:
     """返回可代办 hid 登记/共享盘操作的主机候选列表（在线且 worker 运行中的排最前，供 via、run_out、project_init 与 queuectl 共用）：
@@ -108,11 +100,8 @@ def via_candidates(hid: str, home: str | _HomeKey | None = None, *, fallback_pee
             and not is_other_private_host(x, who)
             and (not non_admin or U.may_host(cast("_Ident", who), str(x["id"])))
         ]
-        peers = []
-        while (o := home_host(key, rest)) is not None:
-            peers.append(host_conf(str(o["id"])))
-            rest.remove(o)
-        return [h0, *_rank_online(peers)]
+        peers = [host_conf(str(o["id"])) for o in home_candidates(key, rest)]
+        return [h0, *rank_online(peers)]
     from . import ephemeral as EP
     eph = EP.active_agent_host(hid)
     if eph is not None:
@@ -127,15 +116,12 @@ def via_candidates(hid: str, home: str | _HomeKey | None = None, *, fallback_pee
     if old_h and CP.host_caps(old_h).home[0] != "shared":
         raise ConfigError(f"{hid} 是独立主机且已不在用，没有共享盘代办主机：它的登记现在动不了")
     key = home_key(old_h) if old_h else (("shared", home.rstrip("/")) if isinstance(home, str) else home)
-    cands, rest = [], [x for x in act if not is_other_private_host(x, who)]
-    if key:
-        while (o := home_host(key, rest)) is not None:
-            cands.append(host_conf(str(o["id"])))
-            rest.remove(o)
+    rest = [x for x in act if not is_other_private_host(x, who)]
+    cands = [host_conf(str(o["id"])) for o in home_candidates(key, rest)] if key else []
     if not cands:
         show = key[-1] if isinstance(key, tuple) else (key or "不知道在哪")
         raise ConfigError(f"{hid} 已不在用，又没有与它共用 worker 目录（{show}）的在用主机：它的登记现在动不了")
-    return _rank_online(cands, snap, priority)
+    return rank_online(cands, snap, priority)
 
 
 def via(hid: str, home: str | _HomeKey | None = None) -> dict:
@@ -669,6 +655,30 @@ def ssh(h: dict, remote: str, stdin: str = "", timeout: float | None = None) -> 
     return r.returncode, r.stdout + sep + r.stderr
 
 
+def ssh_via(cands: list[dict], run: Callable[[dict], tuple[int, str]], *, replayable: bool) -> tuple[int, str]:
+    """只在传输失败时换代办机。255 也可能是命令执行后断线，写操作只认明确的建连失败。"""
+    for i, h in enumerate(cands):
+        last = i + 1 == len(cands)
+        try:
+            rc, out = run(h)
+        except subprocess.TimeoutExpired as exc:
+            if last or not replayable or exc.output:
+                raise
+            continue
+        except OSError as exc:
+            unreachable = isinstance(exc, ConnectionRefusedError) or exc.errno in (errno.EHOSTUNREACH, errno.ENETUNREACH)
+            if last or not (unreachable or replayable and isinstance(exc, (ConnectionError, TimeoutError))):
+                raise
+            continue
+        if last or rc != 255 or out.lstrip().startswith(("{", "[")):
+            return rc, out
+        if not replayable and not out.startswith(("ssh: connect to host ", "ssh: Could not resolve hostname ",
+                                                 "kex_exchange_identification:", "ssh_exchange_identification:",
+                                                 "Connection timed out during banner exchange")):
+            return rc, out
+    raise ConfigError("没有可用的代办主机")
+
+
 def _timed_ssh(timeout: float | None):
     """适配层显式限定时长，直接调用者沿用原命令签名。"""
     return ssh if timeout is None else partial(ssh, timeout=timeout)
@@ -718,7 +728,7 @@ def project_init(hid: str, name: str | None, *, who: _Ident | None = None, timeo
         active_set = set(active)
         cands = [c for c in via_candidates(pcfg["host_id"], pcfg.get("worker_home"), who=who) if str(c["id"]) in active_set]
         if not cands:
-            cands = _rank_online([host_conf(x) for x in active])
+            cands = rank_online([host_conf(x) for x in active])
     else:
         h = host_conf(hid)
         if who is not None and is_other_private_host(h, who):
@@ -986,9 +996,7 @@ def _cleanup_candidates(hid: str, *, home: str | None = None, skip: Iterable[str
     if me is not None:
         cands.append(me)
         rest.remove(me)
-    while (o := home_host(home, rest)) is not None:
-        cands.append(o)
-        rest.remove(o)
+    cands.extend(home_candidates(home, rest))
     if not cands:
         return [], home, f"没有与 {hid} 共用 worker 目录（{home}）的在用主机"
     return cands, home, None
@@ -1125,7 +1133,7 @@ def reset_hist(hosts: list[dict], project: str, *, tag: str | None = None, name:
     if not WP.hist_reset_rule(dict(project=project, tag=tg, name=nm, all_tags=all_tags, dur=dur), 0):
         raise ValueError("reset_hist 的项目、范围或 dur 参数无效")
     run = ssh_fn or _timed_ssh(timeout)
-    snap_hosts = {str(e.get("id")): e for e in (snapshot() or {}).get("hosts") or []}
+    snap = snapshot()
     groups: dict[tuple, list[dict]] = {}
     for raw in hosts:
         h = host_defaults(dict(raw))
@@ -1134,11 +1142,7 @@ def reset_hist(hosts: list[dict], project: str, *, tag: str | None = None, name:
     results = []
     for _key, cands in groups.items():
         ids = [str(c["id"]) for c in cands]
-        ordered = sorted(
-            cands,
-            key=lambda h: 0 if (snap_hosts.get(str(h["id"])) and not snap_hosts[str(h["id"])].get("error")
-                                and snap_hosts[str(h["id"])].get("worker_up")) else 1,
-        )
+        ordered = rank_online(cands, snap)
         home = ordered[0]["worker_home"]
         rc, out, via_id, wt, wname = 255, "", str(ordered[0]["id"]), None, None
         for cand in ordered:

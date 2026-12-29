@@ -153,6 +153,25 @@ exclusive = true
 
 
 class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
+    def test_idle_check_retries_only_unreachable_shared_reader(self):
+        from labmon import overview as OV
+        self.write_hosts()
+        first, second = CF.active_hosts()[:2]
+        cfg = dict(hosts=[first])
+        snap = dict(hosts=[dict(id=second["id"], worker_up=True)])
+
+        def check():
+            OV.check_project_idle("demo", {}, cfg, {}, snap)
+
+        with mock.patch.object(OV, "ssh", side_effect=[(255, "down"), (0, OV.SEP + "\n")]) as run:
+            check()
+            self.assertEqual([c.args[0]["id"] for c in run.call_args_list], [second["id"], first["id"]])
+        for failure in ((3, ""), (0, "broken")):
+            with mock.patch.object(OV, "ssh", return_value=failure) as run:
+                with self.assertRaisesRegex(CF.ConfigError, "未能核实"):
+                    check()
+                run.assert_called_once()
+
     def test_disk_public_cli_pool_scope(self):
         from tests import fixtures
         token = make_token("mira", "user", ("read",))

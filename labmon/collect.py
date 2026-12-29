@@ -288,7 +288,7 @@ def lanes_cfg(cfg: dict, glob_snap: dict, sd: Path, t: float, save: bool = True,
             str(e["id"]) for e in (glob_snap.get("hosts") or [])
             if e.get("id") and any(j.get("project") == pid for j in (e.get("status") or {}).get("running") or [])
         }
-    return with_queues(cfg, qs, scope_hosts=scope_hosts, extra_hosts=running_hosts)
+    return with_queues(cfg, qs, scope_hosts=scope_hosts, extra_hosts=running_hosts, snap=glob_snap)
 
 
 class _HostSample:

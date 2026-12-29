@@ -1649,13 +1649,29 @@ def all_hosts() -> list[dict]:
     return sorted((host_defaults(h) for h in user_hosts()), key=lambda h: bool(h.get("returned")))
 
 
+def rank_online(cands: list[dict], snap: dict | None = None, priority: dict[str, int] | None = None) -> list[dict]:
+    """仅在在线且 worker 运行中的候选间应用优先级，其余保持原序。"""
+    if snap is None:
+        from .state import snapshot
+        snap = snapshot()
+    online = {str(e.get("id")) for e in (snap or {}).get("hosts") or [] if not e.get("error") and e.get("worker_up")}
+    ranks = priority or {}
+    cands.sort(key=lambda h: ranks.get(str(h["id"]), 2) if str(h["id"]) in online else 3)
+    return cands
+
+
+def home_candidates(home: str | tuple, hosts: list[dict], *, snap: dict | None = None) -> list[dict]:
+    """同盘在用候选，常驻机在前。有本轮快照时优先在线 worker。"""
+    cands = sorted((h for h in hosts if _same_home(h, home)), key=_is_member_host)
+    return rank_online(cands, snap) if snap is not None else cands
+
+
 def home_host(home: str | tuple, hosts: list[dict] | None = None) -> dict | None:
     """一个 worker_home 共享域由哪台在用主机代读、代办：照主机清单顺序优先挑非 member_auto 的匹配在用主机（hosts 缺省 active_hosts），
     全为 member_auto 时再兜底挑第一台匹配机。
     home 可以是 home_key(h) 返回的元组，或共享盘 worker_home 路径字符串（仅匹配非独立主机，防独立主机默认路径撞名）。
     工作台读已归还主机留下的登记、移除已归还主机上的登记（workerctl.run_out 的 rm）都经它：没有就是 None。"""
-    cand = [h for h in (active_hosts() if hosts is None else hosts) if _same_home(h, home)]
-    return next((h for h in cand if not _is_member_host(h)), cand[0] if cand else None)
+    return next(iter(home_candidates(home, active_hosts() if hosts is None else hosts)), None)
 
 
 def _same_home(h: dict, home: str | tuple) -> bool:
@@ -3016,13 +3032,13 @@ def _resolve_hosts(cfg: dict, owner: object = _UNSET) -> None:
     cfg["hosts"] = hosts
 
 
-def _reader(q: dict, hosts: list[dict]) -> str | None:
+def _reader(q: dict, hosts: list[dict], snap: dict | None = None) -> str | None:
     """队列所在主机已归还时，找一台在用的、与它共用队列目录的主机代读队列状态（只读文件，不看进程）。
-    算力池（h 的 pool，#24）：池共享队列里的清单由与池同一个 worker_home 的在用主机代读（home_host）。"""
+    算力池（h 的 pool，#24）：池共享队列里的清单由与池同一个 worker_home 的在用主机代读（home_candidates）。"""
     h = next(x for x in hosts if x["id"] == q["host"])
     if h.get("pool"):
-        o = home_host(h["worker_home"], [x for x in hosts if not x["returned"] and not x.get("pool")])
-        return o["id"] if o else None
+        cands = home_candidates(h["worker_home"], [x for x in hosts if not x["returned"] and not x.get("pool")], snap=snap)
+        return cands[0]["id"] if cands else None
     if not h["returned"] or is_standalone(h):
         return None
     root = str(q.get("root", "")).split("*")[0]
@@ -3812,7 +3828,7 @@ def _norm_host(h: dict) -> dict:
     return h
 
 
-def _norm_queue(q: dict, hosts: list[dict], hide: float = 24) -> dict:
+def _norm_queue(q: dict, hosts: list[dict], hide: float = 24, *, snap: dict | None = None) -> dict:
     """一条队列补全（load 与 with_queues 共用）：自动发现、缺省值、所在主机、已归还时经哪台代读（_reader）。
     hide：项目顶层的 hide_done_hours（队列自己没写时用它，缺省 24）。"""
     if "id" not in q:
@@ -3826,12 +3842,12 @@ def _norm_queue(q: dict, hosts: list[dict], hide: float = 24) -> dict:
     q.setdefault("host", hosts[0]["id"])      # 项目里写的 host 已在 _resolve_hosts 转成字符串
     if q["host"] not in [h["id"] for h in hosts]:
         raise ConfigError(f"队列 {q['id']} 的 host={q['host']} 既不在 [[hosts]] 里，也不在 {hosts_file()} 里")
-    q["read_via"] = _reader(q, hosts)
+    q["read_via"] = _reader(q, hosts, snap)
     return q
 
 
 def with_queues(cfg: dict, queues: list[dict], owner: object = _UNSET,
-                scope_hosts: list[str] | None = None, extra_hosts: set[str] | None = None) -> dict:
+                scope_hosts: list[str] | None = None, extra_hosts: set[str] | None = None, *, snap: dict | None = None) -> dict:
     """项目配置换一组队列（collect.reg_queues 按 worker 登记拼的），返回新配置、不改原来的：队列用到、项目里还没有的主机
     从用户级主机清单取（同 _resolve_hosts，他人 member_auto 按项目主人降级为已归还态，#244），已在的主机不动；队列在已归还的主机上、项目里又没有能代读它的在用主机时，
     也从清单里补一台（_reader 的规则）；队列补全同 load（主机换了，代读的主机跟着重算）。用户级主机清单里也没有的主机，它的队列丢掉。
@@ -3887,7 +3903,8 @@ def with_queues(cfg: dict, queues: list[dict], owner: object = _UNSET,
             lbl = p["label"] if p else (POOL_LABEL if phid == POOL else phid)
             hosts.append(_norm_host({"id": phid, "label": lbl, "pool": True, "pool_id": p["id"] if p else pool_id_of(phid), "worker_home": home}))
         ids.add(phid)
-        if _reader({"host": phid}, hosts) is None and (r := home_host(home, [h for h in more() if not h["returned"]])):
+        if _reader({"host": phid}, hosts) is None and (readers := home_candidates(home, [h for h in more() if not h["returned"]], snap=snap)):
+            r = readers[0]
             hosts.append(dict(r, reader_only=True))   # 不是本项目的主机，只替池代读：不进项目快照（collect._hosts）
             ids.add(r["id"])
     for q in queues:
@@ -3895,7 +3912,7 @@ def with_queues(cfg: dict, queues: list[dict], owner: object = _UNSET,
             r = _reader(q, hosts + more())
             if r:
                 add(r)
-    norm_qs = [_norm_queue(q, hosts, cfg["hide_done_hours"]) for q in queues if q.get("host") is None or q["host"] in ids]
+    norm_qs = [_norm_queue(q, hosts, cfg["hide_done_hours"], snap=snap) for q in queues if q.get("host") is None or q["host"] in ids]
     if scope_hosts is not None:
         by_id = {h["id"]: h for h in hosts}
         q_hosts = {q["host"] for q in norm_qs if q.get("host")}
