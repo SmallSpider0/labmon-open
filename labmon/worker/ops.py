@@ -317,7 +317,7 @@ def rewrite_par_header(text, par=None, per_host=None):
 
 
 def check_cycle(text, project, done=(), failed=(), running=()):
-    """检查单份清单内未完成任务的 after=/afterany= 依赖是否成环或并行窗口占满死锁（唯一实现）。
+    """检查显式依赖、串行顺序与成组混合环，以及成组成员能否共同入窗。
 
     复用 worker.pure.parse_job_lines / list_par / dep_keys / par_window_blocks；
     看板写前校验（queuectl.check_local_cycle）、SSH 远端执行与 Agent 本地执行统一调用本函数。
@@ -338,9 +338,12 @@ def check_cycle(text, project, done=(), failed=(), running=()):
     order = run_order + wait_order
     active = set(order)
     adj = {n: [] for n in order}
-    deps_map = {}
+    deps_map, groups = {}, {}
     for n in wait_order:
-        for p, dn, _ in _P.dep_keys(cmds[n], project):
+        hints = _P.normalize_hold(n, _P.job_hints(cmds[n]))
+        if hints["gang"]:
+            groups.setdefault(hints["gang"], []).append(n)
+        for p, dn, _ in _P.dep_keys(hints, project):
             if p == project and dn == n:
                 return "%s → %s（自依赖成环）" % (n, n)
             if p == project and dn in active and dn not in adj[n]:
@@ -352,49 +355,40 @@ def check_cycle(text, project, done=(), failed=(), running=()):
             if v not in adj[u]:
                 adj[u].append(v)
 
-    def find_cycle(graph):
-        color, stack, pos = {}, [], {}
-
-        def dfs(u):
-            color[u] = 1
-            pos[u] = len(stack)
-            stack.append(u)
-            for v in graph.get(u, ()):
-                c = color.get(v, 0)
-                if c == 1:
-                    return " → ".join(stack[pos[v]:] + [v])
-                if c == 0:
-                    r = dfs(v)
-                    if r:
-                        return r
-            stack.pop()
-            pos.pop(u, None)
-            color[u] = 2
-            return None
-
-        for n in order:
-            if color.get(n, 0) == 0:
-                r = dfs(n)
-                if r:
-                    return r
-        return None
-
-    direct = find_cycle(adj)
-    if direct:
-        return direct
-    if par > 1:
-        win_blk = _P.par_window_blocks([(project, order, deps_map, par)], {(project, n) for n in order})
-        if 0 in win_blk:
-            win, outside = win_blk[0]
-            w_adj = {n: list(vs) for n, vs in adj.items()}
-            for o in outside:
-                for w in win:
-                    if w not in w_adj[o]:
-                        w_adj[o].append(w)
-            path = find_cycle(w_adj) or ("%s → %s → %s" % (win[0], outside[0], win[0]))
-            return "%s（并行窗口 par=%d 被占满：窗口内任务 %s 均在等窗口外靠后的任务，请将上游行挪到前面）" % (
-                path, par, "、".join(win)
-            )
+    # 同组必须同时开跑。缩成一个节点后，成员间任何显式依赖或串行顺序都形成硬环。
+    if groups:
+        leader = {n: ns[0] for ns in groups.values() for n in ns}
+        merged = {}
+        for n, deps in adj.items():
+            merged.setdefault(leader.get(n, n), []).extend(leader.get(d, d) for d in deps)
+        adj = merged
+    # 用显式栈避免长反向链超过解释器递归深度。
+    seen = set()
+    for start in adj:
+        if start in seen:
+            continue
+        stack, pos = [(start, iter(adj[start]))], {start: 0}
+        while stack:
+            n, edges = stack[-1]
+            v = next(edges, None)
+            if v is None:
+                seen.add(n)
+                del pos[n]
+                stack.pop()
+            elif v in pos:
+                path = [x for x, _ in stack[pos[v]:]] + [v]
+                return " → ".join(path) + ("（含成组约束）" if groups else "")
+            elif v not in seen:
+                pos[v] = len(stack)
+                stack.append((v, iter(adj[v])))
+    if groups and par > 1:
+        mates = {}
+        for members in groups.values():
+            keys = {(project, n) for n in members}
+            mates.update(dict.fromkeys(keys, keys))
+        lanes = [(project, order, deps_map, par)]
+        if _P.par_window_blocks(lanes, {(project, n) for n in order}, mates):
+            return "%s（par=%d）" % (_P.PAR_WIN_DEADLOCK_MARK, par)
     return None
 
 

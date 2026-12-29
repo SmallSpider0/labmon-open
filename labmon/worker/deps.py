@@ -814,7 +814,7 @@ class DepsMixin(_C.WorkerHomeMixin):
         return out
 
     def dep_waiting(self, project, h):
-        """只读判断清单行（hints h）此刻是否有未满足的依赖（查 dep_idx，不改 dep_miss）：调 par 提示挑窗口外能放的行用（forecast.par_rows）。"""
+        """只读判断清单行（hints h）此刻是否有未满足的依赖（查 dep_idx，不改 dep_miss）：真放行与调 par 提示共用。"""
         return bool(h) and any(not self.dep_met(k) for k in dep_keys(h, project))
 
     def dep_met(self, k):
@@ -920,7 +920,7 @@ class DepsMixin(_C.WorkerHomeMixin):
             for n, (g, _) in (ln.get("gang") or {}).items():
                 grp.setdefault((ln["project"], g), set()).add((ln["project"], n))
         mate = {k: ks for ks in grp.values() for k in ks}
-        win_blk = _P.par_window_blocks(lanes_in, set(self.dep_where), mate, skip_dead=dd)
+        win_blk = _P.par_window_blocks(lanes_in, self.dep_where, mate, skip_dead=dd) if mate else {}
 
         def nxt(k):                               # k 在等的：写的依赖里还会跑的、串行清单里排在它前面的、并行窗口死锁里占满窗口的、与它成组的
             for i, j in pos.get(k, []):
@@ -928,7 +928,7 @@ class DepsMixin(_C.WorkerHomeMixin):
                 yield from (((d[0], d[1]), "等") for d in (ln.get("deps") or {}).get(k[1], []) if (d[0], d[1]) in self.dep_where)
                 if (ln.get("par") or 1) <= 1:     # 串行清单：排在它前面的都要先跑完
                     yield from (((ln["project"], x), "排") for x in ln["jobs"][:j])
-                elif i in win_blk and k[1] in win_blk[i][1]:   # 并行清单窗口死锁：窗口内全部槽位均被依赖卡住，窗口外任务永远进不了窗口
+                elif i in win_blk and k[1] in win_blk[i][1]:   # 成组成员未能共同进入窗口
                     yield from (((ln["project"], x), "窗") for x in win_blk[i][0])
             yield from ((x, "组") for x in sorted(mate.get(k, ())) if x != k)
 
@@ -937,7 +937,7 @@ class DepsMixin(_C.WorkerHomeMixin):
 
     def dep_next(self):
         """依赖图里一个任务 (项目, 任务) 在等谁：返回 nxt(k) → [(等的任务, "等" 写的依赖里还会跑的 | "排" 串行清单里排在它前面的 |
-        "窗" 并行清单窗口全被依赖占满时窗口外任务等窗口内任务腾位（par_window_blocks） | "组" 与它成组的)]。
+        "窗" 成组无法共同入窗时窗外任务等窗内任务腾位（par_window_blocks） | "组" 与它成组的)]。
         清单项取 dep_lanes（本机的与别的主机 todo 里的）。dep_cycle（成环）用。"""
         return self._dep_next_cached()[0]
 
@@ -990,7 +990,7 @@ class DepsMixin(_C.WorkerHomeMixin):
         say = {
             "等": "%s 等 %s",
             "排": "%s 排在 %s 后面",
-            "窗": "%%s 排在并行窗口外，需等窗口内 %%s 腾出槽位（%s，请将上游行挪到前面）" % _P.PAR_WIN_DEADLOCK_MARK,
+            "窗": "%%s 排在并行窗口外，需等窗口内 %%s 腾出槽位（%s）" % _P.PAR_WIN_DEADLOCK_MARK,
             "组": "%s 与 %s 成组（要一起开跑）",
         }
         is_win = any(how == "窗" for _, how, _ in steps)

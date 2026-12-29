@@ -818,17 +818,11 @@ def _job_state_core(
         ln = job_lane(j)
         if j.get("blocked_why"):
             return str(j["blocked_why"]), False
-        if (ln.get("par") or 1) > 1:         # 并行清单（#147、#869、#870）：单行等不来时别的行照跑；仅窗口被不可自愈依赖占满停摆或显式触发 #334 窗口死锁时窗口外行判 blocked
+        if (ln.get("par") or 1) > 1:         # 并行清单只阻塞具名死依赖。旧 worker 明报窗口死锁时兼容窗外行。
             if name in (ln.get("bad") or {}):
                 return f"不会再跑：{where(ln)} 卡在依赖上：{ln['bad'][name]}", False
-            stall = par_dead_dep_stall(ln)
-            if stall:
-                if stall["dep"] == "cycle":
-                    if ln.get("win_deadlock"):
-                        return f"不会再跑：{where(ln)} 并行窗口已死锁：{ln.get('waiting')}", False
-                else:
-                    behind_s = f"，连带堵死后段 {stall['behind']} 行" if stall["behind"] else ""
-                    return f"不会再跑：{where(ln)} 并行窗口已被 {stall['bad_n']} 行不可自愈依赖占满（0/{stall['par']} 停摆{behind_s}）：{ln.get('waiting')}", False
+            if ln.get("dep") == "cycle" and ln.get("win_deadlock") and par_dead_dep_stall(ln):
+                return f"不会再跑：{where(ln)} 并行窗口已死锁：{ln.get('waiting')}", False
         elif ln.get("dep") in DEAD_DEPS:
             return f"不会再跑：{where(ln)} 卡在依赖上：{ln.get('waiting')}", False
         if ln.get("returned"):

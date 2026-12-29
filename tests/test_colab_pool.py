@@ -1343,8 +1343,8 @@ class ColabPoolRedTeamBillingQueueAndViewTest(MediumTest):
         self.assertEqual(res["removed"], ["a", "b"])
         self.assertEqual([r["name"] for r in QCTL.ls_queues(alice, "proj-a", host="colab:alice")["queues"][0]["rows"]], ["cleanup"])
 
-        # par=2 允许反序合法并行追加 x(after=y), y
-        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["x | echo x # after=y", "y | echo y"])
+        # par=2 允许两行都等后面的 y
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["x | echo x # after=y", "z1 | echo z1 # afterany=y", "y | echo y"])
         # 失败任务 a(after=z) 在补入 z(after=a) 后重跑制造环必须被拒 400
         QCTL.new_queue(alice, "proj-a", "colab:alice", "cyc.txt")
         QCTL.add_jobs(alice, "proj-a", "colab:alice", "cyc.txt", ["a | echo a # after=z"])

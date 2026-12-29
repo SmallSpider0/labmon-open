@@ -134,6 +134,25 @@ class SshAgentOpsParityTest(LargeTest):
         self.assertIsInstance(a_res, dict)
         return s_res, a_res
 
+    def test_parallel_reverse_order_matches_worker_ops(self):
+        """SSH 与 Agent 允许反向追加，显式环仍被拒绝。"""
+        (link, _, _, left, _), (agent, _, _, right, _) = self._pair()
+        text = "# labmon: par=2\na|true\nb|true # after=d\nc|true # afterany=d\n"
+        for root in (left, right):
+            (root / "q.txt").write_text(text)
+        spec = dict(jobs="q.txt", project="pa", items=[dict(name="d", line="d|true")])
+        cycle = dict(spec, items=[dict(name="d", line="d|true # after=b")])
+        with self.assertRaises(LK.LinkError) as err:
+            link.op("queue_add", dict(cycle, root=str(left)), ssh_fn=_local_ssh_exec)
+        self.assertEqual(err.exception.code, 400)
+        rejected = agent.execute_op("queue_add", dict(cycle, root=str(right)))
+        self.assertEqual(rejected["data"]["code"], 400)
+        self._run_both(link, agent, "queue_add", dict(spec, root=str(left)), dict(spec, root=str(right)))
+        for root in (left, right):
+            self.assertEqual((root / "q.txt").read_text(), text + "d|true\n")
+        self.assertIsNone(WOPS.check_cycle(text + "d|true", "pa"))
+        self.assertIsNotNone(WOPS.check_cycle(text + "d|true # after=b", "pa"))
+
     def test_job_limit_deployed_archive(self):
         from labmon import state, util
         from labmon.worker import pure

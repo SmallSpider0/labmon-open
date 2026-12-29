@@ -181,7 +181,11 @@ class JointWorkerTest(JointWorkers, LargeTest):
         self.assertEqual({c[3] for c in self.m.read_current(self.q["state"])}, {self.a.host, self.b.host})
 
     def test_parallel_start_and_lower_limit(self):
-        self.register("one|true", "two|true", "three|true", par=2)
+        self.register("left|true # after=three", "right|true # afterany=three", "one|true", "two|true", "three|true", par=2)
+        self.a.queue_durs([self.q])
+        self.a.dep_state([self.q], self.now)
+        _, reqs = self.a.requests([self.q], True)
+        self.assertEqual([r["name"] for r in reqs if not r.get("_window_report")], ["one", "two"])
         results = self.race("one", "two", "three")
         self.assertEqual(sum(bool(a) for a, _, _ in results), 2)
         cur = self.m.read_current(self.q["state"])

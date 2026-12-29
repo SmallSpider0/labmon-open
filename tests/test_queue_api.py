@@ -96,12 +96,12 @@ class QueueValidationTest(LargeTest):
         self.assertIsNotNone(QCTL.check_local_cycle("a | echo 1 # after=b\nb | echo 2\n", "p1"))
         # 串行清单正序依赖无环
         self.assertIsNone(QCTL.check_local_cycle("a | echo 1\nb | echo 2 # after=a\n", "p1"))
-        # 并行清单窗口未被占满时：a 等 b 且 b 无依赖不构成环；显式互环仍成环
+        # 并行清单允许反向依赖，显式互环仍拒绝
         self.assertIsNone(QCTL.check_local_cycle("# labmon: par=2\na | echo 1 # after=b\nb | echo 2\n", "p1"))
         self.assertIsNotNone(QCTL.check_local_cycle("# labmon: par=2\na | echo 1 # after=b\nb | echo 2 # afterany=a\n", "p1"))
         # b 已 done 时 a 等 b 不成环
         self.assertIsNone(QCTL.check_local_cycle("a | echo 1 # after=b\nb | echo 2\n", "p1", done={"b"}))
-        # #334：par=3 窗口内前 3 行均等窗口外上游 -> 拦截并提示挪到前面
+        # 并行清单允许多行等待靠后的上游
         cyc_p3 = QCTL.check_local_cycle(
             "# labmon: par=3\n"
             "j1 | echo 1 # after=u1\n"
@@ -111,23 +111,30 @@ class QueueValidationTest(LargeTest):
             "u2 | echo u2\n",
             "p1",
         )
-        self.assertIsNotNone(cyc_p3)
-        self.assertIn("并行窗口 par=3 被占满", cyc_p3)
-        self.assertIn("请将上游行挪到前面", cyc_p3)
-        # #334：par=2 间接依赖窗口外（a -> b -> c）-> 拦截；a 无依赖但后续窗口 [b, c] 等窗口外 d -> 拦截
-        self.assertIsNotNone(QCTL.check_local_cycle(
+        self.assertIsNone(cyc_p3)
+        self.assertIsNone(QCTL.check_local_cycle(
             "# labmon: par=2\na | echo 1 # after=b\nb | echo 2 # after=c\nc | echo 3\n", "p1"
         ))
-        self.assertIsNotNone(QCTL.check_local_cycle(
+        self.assertIsNone(QCTL.check_local_cycle(
             "# labmon: par=2\na | echo 1\nb | echo 2 # after=d\nc | echo 3 # after=d\nd | echo 4\n", "p1"
         ))
-        # #334：par=2 窗口内至少 1 行可放行（或已在 running 中）-> 不误报
+        # 在跑行不再等待自己的前置任务
         self.assertIsNone(QCTL.check_local_cycle(
             "# labmon: par=2\na | echo 1 # after=c\nb | echo 2\nc | echo 3\n", "p1"
         ))
         self.assertIsNone(QCTL.check_local_cycle(
             "# labmon: par=2\na | echo 1 # after=c\nb | echo 2 # after=c\nc | echo 3\n", "p1", running={"a"}
         ))
+
+    def test_parallel_gang_and_deep_chain(self):
+        head = "# labmon: par=2\n"
+        gang = "a|true # gang=g:2\nb|true # gang=g:2"
+        self.assertIsNone(QCTL.check_local_cycle(head + gang, "p"))
+        self.assertIsNotNone(QCTL.check_local_cycle(head + gang + " after=c\nc|true # after=a", "p"))
+        self.assertIsNotNone(QCTL.check_local_cycle(head + gang.replace(":2", ":3") + "\nc|true # gang=g:3", "p"))
+        chain = "".join(f"a{i}|true # after=a{i+1}\n" for i in range(1200))
+        self.assertIsNone(QCTL.check_local_cycle(head + chain + "a1200|true", "p"))
+        self.assertIsNotNone(QCTL.check_local_cycle(head + chain + "a1200|true # after=a0", "p"))
 
     def test_check_queue_path_and_cross_project(self):
         nr, nj = QCTL.check_queue_path("/data/alice/proj/", "queues/a.txt")
@@ -407,14 +414,12 @@ class QueueOpsAndServerTest(LargeTest):
         self.assertEqual(cm.exception.code, 400)
         self.assertEqual((self.pa_root / "q1.txt").read_text(), before_txt)
 
-        # #334：远端 _REMOTE_ADD 对 par=3 并行窗口死锁写前拦截 400、不落盘
-        (self.pa_root / "q2.txt").write_text("# labmon: par=3\na1 | echo 1 # after=u1\na2 | echo 2 # after=u1\na3 | echo 3 # after=u1\n")
-        q2_before = (self.pa_root / "q2.txt").read_text()
-        with self.assertRaises(QCTL.QueueError) as cm:
-            QCTL.add_jobs(amy, "pa", "h2", "q2.txt", ["u1 | echo u1"], snap=self.snap)
-        self.assertEqual(cm.exception.code, 400)
-        self.assertIn("并行窗口 par=3 被占满", cm.exception.msg)
-        self.assertEqual((self.pa_root / "q2.txt").read_text(), q2_before)
+        # 追加上游和批量逆序追加都按锁内完整清单的并行度校验。
+        path = self.pa_root / "q2.txt"
+        path.write_text("# labmon: par=2\na1 | echo 1 # after=u1\na2 | echo 2 # after=u1\n")
+        QCTL.add_jobs(amy, "pa", "h2", "q2.txt", ["u1 | echo u1"], snap=self.snap)
+        QCTL.add_jobs(amy, "pa", "h2", "q2.txt", ["x | echo x # after=y", "y | echo y"], snap=self.snap)
+        self.assertTrue(path.read_text().endswith("u1 | echo u1\nx | echo x # after=y\ny | echo y\n"))
 
         # 禁删运行中任务 409
         with self.assertRaises(QCTL.QueueError) as cm:
@@ -673,19 +678,15 @@ class QueueOpsAndServerTest(LargeTest):
         self.assertEqual(cm.exception.code, 400)
         self.assertEqual((self.pa_root / "q2.txt").read_text(), q2_serial)
 
-        # 9. 重排引入并行窗口死锁（par=2，把上游 u1 置尾导致前两行 a1/a2 均等窗口外 u1）-> 拒绝 400、不落盘
+        # 9. 并行清单允许把上游移到两条下游之后。
         (self.pa_root / "q2.txt").write_text(
             "# labmon: par=2\n"
             "u1 | echo u1\n"
             "a1 | echo a1  # after=u1\n"
             "a2 | echo a2  # after=u1\n"
         )
-        q2_par = (self.pa_root / "q2.txt").read_text()
-        with self.assertRaises(QCTL.QueueError) as cm:
-            QCTL.move_jobs(amy, "pa", "h2", "q2.txt", "h2", "q2.txt", ["u1"], snap=self.snap)
-        self.assertEqual(cm.exception.code, 400)
-        self.assertIn("并行窗口 par=2 被占满", cm.exception.msg)
-        self.assertEqual((self.pa_root / "q2.txt").read_text(), q2_par)
+        QCTL.move_jobs(amy, "pa", "h2", "q2.txt", "h2", "q2.txt", ["u1"], snap=self.snap)
+        self.assertTrue((self.pa_root / "q2.txt").read_text().endswith("u1 | echo u1\n"))
 
     def _assert_shared_reorder_audit(self, amy):
         # 10. 同共享盘域不同主机入口指向同一文件时同样走单锁原子重排
@@ -697,9 +698,9 @@ class QueueOpsAndServerTest(LargeTest):
         lines_sh = [ln.split("|", 1)[0].strip() for ln in (self.pa_root / "q1.txt").read_text().splitlines() if "|" in ln]
         self.assertEqual(lines_sh, ["j1", "j_fail", "t1", "t_ok_after", "t_ok_any"])
 
-        # 11. 审计日志落盘：仅对实际变更的 4 次（r1、r2、r_ok、r_shared）写入 queue_edit(action="reorder")，幂等 r3 不写
+        # 11. 审计日志落盘：仅对实际变更的 5 次（含并行清单上游置尾）写入 queue_edit(action="reorder")，幂等 r3 不写
         evs = [e for e in RC.records(cat="queue") if e.get("kind") == "queue_edit" and e.get("action") == "reorder"]
-        self.assertEqual(len(evs), 4)
+        self.assertEqual(len(evs), 5)
         self.assertEqual(evs[0]["jobs"], ["t1"])
         self.assertEqual(evs[0]["actor"], "amy")
         self.assertEqual(evs[0]["project"], "pa")
@@ -822,7 +823,7 @@ class QueueOpsAndServerTest(LargeTest):
         self.assertEqual((cleared["old_per_host"], cleared["per_host"]), (2, None))
 
     def test_set_par_update_and_window_deadlock_reject(self):
-        """#336：set_par 正常插入/更新头部、缩窄触发窗口死锁 400 拒绝不落盘、写审计日志。"""
+        """调整并发写审计日志，缩到串行会成环时拒绝落盘。"""
         amy = self._ident("amy", "user")
 
         # 1. 原清单无 # labmon: par= 头部 -> 插入首行 par=3
@@ -837,28 +838,25 @@ class QueueOpsAndServerTest(LargeTest):
         self.assertEqual(res2["par"], 2)
         self.assertTrue((self.pa_root / "q1.txt").read_text().startswith("# labmon: par=2\n"))
 
-        # 3. 缩窄 par 触发并行窗口死锁 -> 拒绝落盘返 400 且原文件不变
+        # 3. 反向排列下从 3 缩到 2 仍可放行。
         (self.pa_root / "q2.txt").write_text(
             "# labmon: par=3\n"
             "a1 | echo 1 # after=u1\n"
             "a2 | echo 2 # after=u1\n"
             "u1 | echo u1\n"
         )
+        QCTL.set_par(amy, "pa", "h2", "q2.txt", 2, snap=self.snap)
         before_q2 = (self.pa_root / "q2.txt").read_text()
-        with self.assertRaises(QCTL.QueueError) as cm:
-            QCTL.set_par(amy, "pa", "h2", "q2.txt", 2, snap=self.snap)
-        self.assertEqual(cm.exception.code, 400)
-        self.assertIn("并行窗口 par=2 被占满", cm.exception.msg)
-        self.assertEqual((self.pa_root / "q2.txt").read_text(), before_q2)
+        self.assertTrue(before_q2.startswith("# labmon: par=2"))
 
-        # 4. 缩窄为串行 par=1 同样拦截逆序依赖成环 400
+        # 4. 缩窄为串行 par=1 仍拦截逆序依赖。
         with self.assertRaises(QCTL.QueueError) as cm:
             QCTL.set_par(amy, "pa", "h2", "q2.txt", 1, snap=self.snap)
         self.assertEqual(cm.exception.code, 400)
         self.assertEqual((self.pa_root / "q2.txt").read_text(), before_q2)
 
         evs = [e for e in RC.records(cat="queue") if e.get("kind") == "queue_edit" and e.get("action") == "par"]
-        self.assertEqual(len(evs), 2)
+        self.assertEqual(len(evs), 3)
         self.assertEqual((evs[0]["old_par"], evs[0]["par"]), (3, 2))
 
     def test_new_queue_and_par_on_domain(self):

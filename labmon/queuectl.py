@@ -515,7 +515,7 @@ def build_env_text(jobs: str, base_env: str | None = None, *,
 
 def check_local_cycle(text: str, project: str, *, done: set[str] | None = None, failed: set[str] | None = None,
                       running: set[str] | None = None) -> str | None:
-    """检查单份清单内未完成任务的 after=/afterany= 依赖是否成环或并行窗口占满死锁（直接复用 worker.ops.check_cycle 唯一实现）。"""
+    """复用 worker.ops.check_cycle 检查依赖环、串行顺序和成组共同入窗。"""
     return WOPS.check_cycle(text, project, done=done or (), failed=failed or (), running=running or ())
 
 
@@ -1759,11 +1759,7 @@ def add_jobs(who: U.Ident | None, project: str, host: str, jobs: str, lines: lis
     if before_name and before_name in seen_names:
         raise QueueError(400, f"插前目标 {before_name} 不能与本次新增任务同名")
 
-    # 写前快速校验新行自身无自环/互环
-    pre_cyc = check_local_cycle("\n".join(it["line"] for it in parsed_items), project)
-    if pre_cyc:
-        raise QueueError(400, f"新增任务之间存在依赖成环：{pre_cyc}")
-
+    # 新行片段没有并发声明，统一在清单锁内按完整正文检查依赖和顺序。
     warnings = _task_lease_warnings(target, parsed_items, snap, now())
     res = _run_remote(target["host"], target["home"], "queue_add", {
         **job_limits(project, target, snap, parsed_items),

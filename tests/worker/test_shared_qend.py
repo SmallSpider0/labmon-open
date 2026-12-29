@@ -105,6 +105,21 @@ class SharedQendUnitTest(SmallTest):
         self.assertTrue(lock_f.exists())
         self.assertEqual(lock_f.read_text().strip(), "999999")
 
+    def test_waiting_for_dependencies_is_not_empty(self):
+        q = _make_shared_list(self.hosts, self.m, ["a|true # after=x", "b|true # afterany=y"], par=2)
+        sq = next(x for x in self.w.registry() if x.get("shared") and x["root"] == q["root"])
+        self.w.active.add(sq["key"])
+        windows = []
+        _, reqs = self.w.requests([sq], True, windows=windows)
+        self.assertFalse(reqs)
+        self.w.queue_durs([sq])
+        self.w.dep_state([sq], self.hosts.now())
+        reports = self.w._window_requests(windows)
+        self.assertEqual([r["name"] for r in reports if r.get("_window_report")], ["a", "b"])
+        self.assertFalse(sq.get("empty"))
+        self.assertIn(sq["key"], self.w.active)
+        self.assertEqual(_read_events(self.w, "qend"), [])
+
     def test_idle_member_never_active_does_not_emit_qend(self):
         q = _make_shared_list(self.hosts, self.m, ["j1|true   # gpus=0"])
         Path(q["state"], "j1.done").write_text("")

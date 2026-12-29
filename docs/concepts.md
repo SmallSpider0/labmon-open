@@ -55,7 +55,7 @@
 | 43 | 本地 `monitor.toml` 与看板同步 | `projsync.status` / `push` / `pull` / `sync` / `say` / `mark` / `base_of` | [→](concepts/core.md#c43) |
 | 44 | 项目归档、恢复与永久删除 | `projects.archive_block` / `archive` / `restore` / `archived` / `archived_msg` / `archived_rows` / `delete` | [→](concepts/core.md#c44) |
 | 45 | 等待放行请求：清单解析 | `worker.pure.parse_job_lines` / `parse_jobs` / `job_body` / `job_hints` / `NAME_RE` / `normalize_hold` | [→](concepts/worker.md#c45) |
-| 46 | 并行清单与并发窗口 | `worker.pure.PAR_RE` / `PAR_MAX` / `list_par` / `list_per_host` / `per_host_full`、`worker.ops.checked_par_edit` | [→](concepts/worker.md#c46) |
+| 46 | 并行清单与并发窗口 | `worker.pure.PAR_RE` / `PAR_MAX` / `list_par` / `list_per_host` / `per_host_full`、`worker.ops.checked_par_edit`、`worker.queue.window_candidates` / `next_jobs` / `pick_window_indices`、`Worker._queue_window` / `_window_requests` | [→](concepts/worker.md#c46) |
 | 47 | 临时指令阻挡、截止检查与中断下界 | `worker.sched.HistIndex.interrupt_floor` / `duration`、`worker.pure.allowed_projects` / `project_hit` / `override_hit` / `cut_block` / `fits_before` / `cutoff` | [→](concepts/worker.md#c47) |
 | 48 | 项目暂时没实验（空闲告警） | worker 队列 `empty`、`collect._no_work` | [→](concepts/worker.md#c48) |
 | 49 | 配置文件安全写回与主机清单锁 | `config._blocks` / `_set_keys` / `_write_checked` | [→](concepts/core.md#c49) |
@@ -106,7 +106,7 @@
 | 94 | 页面改动与管理员定向通知实验会话 | `records.tell`、`records.told`、`POST /api/admin/tell` | [→](concepts/core.md#c94) |
 | 95 | 资源估计与显存偏高提醒 | worker `estimate`、`hist_index`、`peak_rows`、`vram_fit` | [→](concepts/worker.md#c95) |
 | 96 | 预计时长、同卡并发 `k` 与单格准入 | worker `duration` / `HistIndex` / `pure.admit_minutes` / `pure.job_limit_hit` | [→](concepts/worker.md#c96) |
-| 97 | 任务依赖 | `worker.pure.job_hints` / `dep_keys` / `clean_dep_pairs` / `clean_dep_lane` / `filter_todo_lanes` / `peer_dep_view` / `terminal_supersedes` / `pick_newer_pending` / `after_closure` / `par_window_blocks` / `PAR_WIN_DEADLOCK_MARK` / `DEAD_DEPS` / `lane_file_key` / `lane_authority_rank` / `dedup_lane_replicas` / `on_shared_disk` / `encode_deps_board` / `parse_deps_board` / `merge_dep_state` | [→](concepts/worker.md#c97) |
+| 97 | 任务依赖 | `worker.pure.job_hints` / `dep_keys` / `clean_dep_pairs` / `clean_dep_lane` / `filter_todo_lanes` / `peer_dep_view` / `terminal_supersedes` / `pick_newer_pending` / `after_closure` / `par_window_blocks` / `PAR_WIN_DEADLOCK_MARK` / `DEAD_DEPS` / `lane_file_key` / `lane_authority_rank` / `dedup_lane_replicas` / `on_shared_disk` / `encode_deps_board` / `parse_deps_board` / `merge_dep_state`、`worker.ops.check_cycle`、`worker.deps.dead_dep_closure`、`probe.par_dead_dep_stall` | [→](concepts/worker.md#c97) |
 | 98 | 成组起跑 | worker `hints` | [→](concepts/worker.md#c98) |
 | 99 | 准入判断与每卡显存下限 | `worker.pure.job_spec`、`worker.sched.card_need` / `place` / `scratch_room` / `scratch_block` / `scratch_fields` | [→](concepts/worker.md#c99) |
 | 100 | 容器不可回收内存与页面内存五段拆分 | `worker.pure.mem_unevictable`、页面 `memParts` | [→](concepts/worker.md#c100) |
@@ -265,6 +265,7 @@
 ## 现有的兼容代码
 
 - 联合清单的旧消费者缺 `hpref1` 或 `share.admin_prio` 时，`worker.pure.host_pref_ready` 让该登记退回卡数排序。`joint_capable` 仍只核联合协议。主备看板与全部 worker 升级、调度文件和旧快照刷新后可删混跑判断。
+- 旧 worker 用 `win_deadlock` 上报位置窗口死锁，探针和 `wait --job` 继续按该标记识别受阻的窗外行。旧写端与快照退出后可删位置死锁的兼容说明，保留成组无法共同入窗的判定。
 - 旧 worker 无 `fair_scope1` 时不启用互通。旧 `current`、单元回执和四、五、八项 `share.run` 缺资格时，只认能确认的普通项目。旧池未写代次只匹配无代次历史。全部写端升级、旧任务结束且历史退出 30 天窗口后可删资格回退。存量池补齐代次并度过历史窗口后可删无代次匹配。
 - 旧池编辑器和锚定主机省略默认权重，写回保留管理员已设的 1。两处编辑器均能显式区分 1 和移除后可删 `preserve_ones`。
 

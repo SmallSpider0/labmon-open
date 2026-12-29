@@ -678,35 +678,6 @@ class AgentSecurityAndProtocolE2ETest(LargeTest):
         self.assertEqual(set(pa["queues"].keys()), {"train"})
         self.assertEqual(set(pb["queues"].keys()), {"train"})
 
-    def test_sliding_par_window_deadlock_matches_worker_pure(self):
-        """P1 回归：par=2 任务顺序 a,b,c,d 且 b,c 都依赖 d（窗口滑动后死锁）必须被 Agent 与 worker.pure 一致拒绝。"""
-        from labmon.worker import pure as WP
-        txt = (
-            "# labmon: par=2\n"
-            "a|echo a\n"
-            "b|echo b # after=d\n"
-            "c|echo c # after=d\n"
-            "d|echo d\n"
-        )
-        # 核对 worker.pure 确实判死锁
-        blk = WP.par_window_blocks([("proj-a", ["a", "b", "c", "d"], {"b": [("proj-a", "d")], "c": [("proj-a", "d")]}, 2)],
-                                   {("proj-a", n) for n in ("a", "b", "c", "d")})
-        self.assertTrue(blk)
-        # 核对唯一实现 worker.ops.check_cycle 与 Agent execute_op("queue_add") 一致拒绝
-        from labmon.worker import ops as WOPS
-        cyc = WOPS.check_cycle(txt, "proj-a", set(), set(), set())
-        self.assertIsNotNone(cyc)
-        self.assertIn("并行窗口 par=2 被占满", cyc)
-        qroot = self.boss_projects / "proj-win"
-        qroot.mkdir(parents=True, exist_ok=True)
-        (qroot / "q.txt").write_text("# labmon: par=2\na|echo a\nb|echo b # after=d\nc|echo c # after=d\n", encoding="utf-8")
-        r_add = self.agent.execute_op("queue_add", {
-            "root": str(qroot), "jobs": "q.txt", "project": "proj-a",
-            "items": [{"name": "d", "line": "d|echo d"}],
-        })
-        self.assertFalse(r_add["ok"])
-        self.assertIn("并行窗口 par=2 被占满", (r_add.get("data") or {}).get("error", ""))
-
     def test_worker_home_change_invalidates_put_sig_and_syncs_sched(self):
         """P1 回归：外部机修改 data_root 切换 worker_home 后，必须使旧 _put_sig 失效并在新目录落盘 sched.json。"""
         # 给 ag-node 放一份 sched.json 下发数据

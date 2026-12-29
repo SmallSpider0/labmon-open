@@ -41,8 +41,9 @@
 <a id="c46"></a>
 ### 46. 并行清单与并发窗口
 
-- **唯一实现（全量）**：`worker.pure.PAR_RE` / `PAR_MAX` / `list_par` / `list_per_host` / `per_host_full`、`worker.ops.checked_par_edit` / `rewrite_par_header`、`worker.sched.quota_wait`；worker `list_jobs` / `next_jobs` / `pick_window_indices` / `run_key` / `lane_key` / `Worker.lane` / `free_key` / `par_gate` / `simulate`（`gpar_until`、`card_cap_allowed`、`uwin_stale_card_cap`）；看板 `collect.parse_gpu_queue` / `_queued_times`；页面 `parPack` / `laneTail`（page_js/timeline_view.js）
-- **口径**：**并行清单与并发窗口**：可选 `per_host` 按项目和清单逐机数已认领行，跨 tag 共用。满额只跳过该机，不建预约或屏障。`# labmon: par=N`（默认 1，上限 `PAR_MAX`）按清单顺序取前 `N - 在跑数` 条未完成行入窗口；正常等依赖与 `par=1` 占格，并行清单遇不可自愈死依赖由 `next_jobs(skip_dead=True)` 跳过占格且保留前缘死依赖上报。真放行和两种精确推演共用 `sched.note_parallel`、`par_level` 与 `ramp_wait`。已有行在跑时再加行过 `par_gate`（卡吃满滞回 `UTIL_FULL`/`UTIL_FULL_CLEAR`、爬坡间隔 `PAR_STEP_S`，近 `PAR_REFILL_S` 补位免间隔，限流时不补）；推演同步建模 `GPAR_TRANSIENT_S` 与 `card_cap` 恢复。详见[worker 文档](../worker.md#准入)。
+- **唯一实现（全量）**：`worker.pure.PAR_RE` / `PAR_MAX` / `list_par` / `list_per_host` / `per_host_full`、`worker.ops.checked_par_edit` / `rewrite_par_header`、`worker.sched.quota_wait`；`worker.queue.list_jobs` / `window_marks` / `window_candidates` / `next_jobs` / `pick_window_indices`、`Worker._queue_window` / `_window_requests`、worker `run_key` / `lane_key` / `Worker.lane` / `free_key` / `par_gate` / `simulate`（`gpar_until`、`card_cap_allowed`、`uwin_stale_card_cap`）；看板 `collect.parse_gpu_queue` / `_queued_times`；页面 `parPack` / `laneTail`（page_js/timeline_view.js）
+- **口径**：**并行清单与并发窗口**：可选 `per_host` 按项目和清单逐机数已认领行，跨 tag 共用。满额只跳过该机，不建预约或屏障。`# labmon: par=N` 默认 1，上限 `PAR_MAX`。串行只看队首。并行真放行先用本轮 `dep_state` 刷新依赖和死依赖闭包，再由 `window_candidates` 按原序选满剩余名额。已认领行占格，普通依赖等待、固有死依赖和池限时阻挡均跳过，向后查找不限行数。依赖满足后恢复原位优先级。占位、缺本地文件、等成组和资源不足仍占格。等待表保留前缘死依赖、前 `par` 个普通依赖等待和每种限时原因的首行。
+- 精确推演仍由 `pick_window_indices` 选下标，普通等待行暂按原窗口处理。真放行和两种精确推演共用 `sched.note_parallel`、`par_level` 与 `ramp_wait`。已有行在跑时再加行过 `par_gate`（卡吃满滞回 `UTIL_FULL`/`UTIL_FULL_CLEAR`、爬坡间隔 `PAR_STEP_S`，近 `PAR_REFILL_S` 补位免间隔，限流时不补）；推演同步建模 `GPAR_TRANSIENT_S` 与 `card_cap` 恢复。详见[worker 文档](../worker.md#准入)。
 
 <a id="c47"></a>
 ### 47. 临时指令阻挡与截止检查
@@ -55,8 +56,8 @@
 <a id="c48"></a>
 ### 48. 项目暂时没实验（空闲告警）
 
-- **唯一实现（全量）**：worker 队列 `empty`（`requests`、`next_jobs`）；`collect._no_work`（`NO_WORK_WAKE_S`）；页面 `NO_WORK` / `noWorkTip` / `noWorkBadge`（common.js）
-- **口径**：**项目暂时没实验（空闲告警）**：队列无待跑且无在跑时标 `empty`，项目整体空闲记 `no_work_since`、压制无关主机提示，并按 `NO_WORK_WAKE_S` 给会话发 `no_work:`；若项目曾挂过 `wait`、此刻无活跃 `wait` 且会话尚未领走，则立即升级为 `to="both"` 提醒项目主人防止跑完漏收。
+- **唯一实现（全量）**：worker 队列 `empty`（`requests`、`shared_round`、`_queue_window`）；`collect._no_work`（`NO_WORK_WAKE_S`）；页面 `NO_WORK` / `noWorkTip` / `noWorkBadge`（common.js）
+- **口径**：**项目暂时没实验（空闲告警）**：清单读成功且无待办、在跑或认领才标 `empty`。全在等依赖时不发结束事件，不计空闲休眠时间。项目整体空闲记 `no_work_since`、压制无关主机提示，并按 `NO_WORK_WAKE_S` 给会话发 `no_work:`；若项目曾挂过 `wait`、此刻无活跃 `wait` 且会话尚未领走，则立即升级为 `to="both"` 提醒项目主人防止跑完漏收。
 
 <a id="c50"></a>
 ### 50. 占位任务判定
@@ -100,8 +101,10 @@
 <a id="c97"></a>
 ### 97. 任务依赖（同盘与全类主机跨主机中转）
 
-- **唯一实现（全量）**：`worker.pure.job_hints` / `dep_keys` / `clean_dep_pairs` / `clean_dep_lane` / `filter_todo_lanes` / `peer_dep_view` / `terminal_supersedes` / `pick_newer_pending` / `after_closure` / `par_window_blocks` / `PAR_WIN_DEADLOCK_MARK` / `DEAD_DEPS` / `lane_file_key` / `lane_authority_rank` / `dedup_lane_replicas` / `on_shared_disk` / `encode_deps_board` / `parse_deps_board` / `merge_dep_state`；worker `Worker.list_state` / `dep_state` / `dep_block` / `dep_waiting` / `dep_met` / `dep_next` / `dep_waiters` / `dep_base_ends` / `load_deps_board` / `compute_dead_deps`、`worker.deps.dead_dep_closure`、`fit_deps`、`dep_end`、`dep_blocked`、`dep_names`；看板 `overview._deps_board_payload` / `_cycle_wakes`、`probe.worker_view` / `aggregate_lane_waiting` / `par_dead_dep_stall`、`collect._job_times` / `_lane_dep_alerts`、`waits._lane_cycle_alerts`；页面 `depLines` / `holdGuess`（page_js/timeline_view.js、page_js/core.js）、`alertsOf` / `rankTip`
-- **口径**：**任务依赖（同盘与全类主机跨主机中转）**：`after=` 要求成功、`afterany=` 要求结束，按 `项目/任务` 认。`worker.pure.lane_file_key` 按项目和规整后的清单全路径生成键，`on_shared_disk` 认共享来源或共享挂载点。看板另按共享域分组，独立机和盘外普通清单各自保留。全类 `runner="worker"` 主机跨机依赖经看板 `overview._deps_board_payload` 按同域去重、权限裁剪与时钟偏移编码为 `deps_board.json` 下发，`worker.pure` 统一编解码并做陈旧 fail-closed 合并。固有不可自愈死依赖由 `dead_dep_closure`（Tarjan SCC + 反向 BFS，严格区分 `after=`/`afterany=`，同盘多机副本经 `dedup_lane_replicas` 选唯一拓扑）与 `par_window_blocks` 判定；不可自愈依赖（`DEAD_DEPS`）不被临时指令遮住，项目级环死锁经 `cycle_wake_key` 主动唤醒 `labmon wait`。详见[worker 文档](../worker.md#清单与状态)。 探针和 `wait --job` 只按 `win_deadlock` 识别并行窗口死锁，提示文字仅供显示。
+- **唯一实现（全量）**：`worker.pure.job_hints` / `dep_keys` / `clean_dep_pairs` / `clean_dep_lane` / `filter_todo_lanes` / `peer_dep_view` / `terminal_supersedes` / `pick_newer_pending` / `after_closure` / `par_window_blocks` / `PAR_WIN_DEADLOCK_MARK` / `DEAD_DEPS` / `lane_file_key` / `lane_authority_rank` / `dedup_lane_replicas` / `on_shared_disk` / `encode_deps_board` / `parse_deps_board` / `merge_dep_state`；worker `Worker.list_state` / `dep_state` / `dep_block` / `dep_waiting` / `dep_met` / `dep_next` / `dep_waiters` / `dep_base_ends` / `load_deps_board` / `compute_dead_deps`、`worker.ops.check_cycle`、`worker.deps.dead_dep_closure`、`fit_deps`、`dep_end`、`dep_blocked`、`dep_names`；看板 `overview._deps_board_payload` / `_cycle_wakes`、`probe.worker_view` / `aggregate_lane_waiting` / `par_dead_dep_stall`、`collect._dep_pending` / `_job_times` / `_lane_dep_alerts`、`waits._lane_cycle_alerts`；页面 `depLines` / `holdGuess`（page_js/timeline_view.js、page_js/core.js）、`alertsOf` / `rankTip`
+- **口径**：**任务依赖（同盘与全类主机跨主机中转）**：`after=` 要求成功、`afterany=` 要求结束，按 `项目/任务` 认。`worker.pure.lane_file_key` 按项目和规整后的清单全路径生成键，`on_shared_disk` 认共享来源或共享挂载点。看板另按共享域分组，独立机和盘外普通清单各自保留。全类 `runner="worker"` 主机跨机依赖经看板 `overview._deps_board_payload` 按同域去重、权限裁剪与时钟偏移编码为 `deps_board.json` 下发，`worker.pure` 统一编解码并做陈旧 fail-closed 合并。固有不可自愈死依赖由 `dead_dep_closure`（Tarjan SCC + 反向 BFS，严格区分 `after=`/`afterany=`，同盘多机副本经 `dedup_lane_replicas` 选唯一拓扑）判定。不可自愈依赖（`DEAD_DEPS`）不被临时指令遮住，项目级环经 `cycle_wake_key` 主动唤醒 `labmon wait`。
+- `check_cycle` 在编辑时检查自依赖、显式环、串行顺序环和成组混合环。并行清单允许上游排在下游之后。`par_window_blocks` 只检查成组成员能否共同入窗。
+- `par_dead_dep_stall` 只在并行清单无在跑、无认领、无普通等待且剩余有效行全部命中具名死依赖时判停摆。`collect._dep_pending` 按任务名去重，排除待核验行。探针与 `wait --job` 兼容旧 worker 上报的 `win_deadlock`，只有明确标记的窗口死锁才连带阻挡窗外行。
 
 <a id="c98"></a>
 ### 98. 成组起跑（`gang`）

@@ -367,9 +367,7 @@ class DepsTest(UnitBase, LargeTest):
         self.assertNotEqual((blk.get("y") or [None])[0], "cycle", blk)
         self.assertEqual(self.w.todo[0].get("par"), 2)                  # 写进状态的 todo：别的主机认依赖图时同样按窗口
 
-    def test_dep_cycle_par_window_deadlock(self):
-        # #334：par=3 并行清单窗口内前 3 行全部在等窗口外靠后的上游任务 -> 全部检出 cycle，并给出清晰修正提示；
-        # 间接链式依赖窗口外（A after=B, B after=C）同样检出；窗口内另有任务等待他处可解任务时不误报
+    def test_reverse_order_waits_for_ready_tail(self):
         qs = self.hosts.queues({
             "p3": [
                 "# labmon: par=3",
@@ -396,16 +394,15 @@ class DepsTest(UnitBase, LargeTest):
             ],
         }, "pa")
         blk = self.blocked(qs)
-        for name in ("J1", "J2", "J3", "A", "B"):
-            self.assertEqual((blk.get(name) or [None])[0], "cycle", blk)
-            self.assertIn("窗口内任务均在等窗口外靠后的任务，请将上游行挪到前面", blk[name][1])
-        self.assertEqual((blk.get("M1") or [None])[0], "wait", blk)
-        self.assertEqual((blk.get("M2") or [None])[0], "wait", blk)
-        # tick 写出 waiting[].dep == "cycle" 与 dep 事件
+        for name in ("J1", "J2", "J3", "A", "B", "M1", "M2"):
+            self.assertEqual(blk[name][0], "wait", blk)
+        for name in ("U1", "U2", "C", "M3"):
+            self.assertIsNone(blk[name])
         self.w.tick(qs[:1], True)
         st = json.loads(Path(self.w.p.status).read_text())
-        self.assertEqual({w["name"]: w["dep"] for w in st["waiting"]}, {"J1": "cycle", "J2": "cycle", "J3": "cycle"})
-        self.assertEqual(sorted(e["name"] for e in self.events("dep")), ["J1", "J2", "J3"])
+        self.assertEqual({w["name"]: w["dep"] for w in st["waiting"]}, dict.fromkeys(("J1", "J2", "J3"), "wait"))
+        self.assertEqual(sorted(j["name"] for j in st["running"]), ["U1", "U2"])
+        self.assertFalse(self.events("dep"))
 
 
 @unittest.skipIf(sys.platform == "win32", "Windows 文件系统不允许共享目录名含冒号 pool:<id>")
@@ -2125,11 +2122,24 @@ class ParallelListTest(UnitBase, LargeTest):
         self.w.tick(self.w.registry(), False)
         self.assertEqual([j["name"] for j in self.w.running.values()], ["j1"])
 
-    def test_dep_row_holds_its_slot(self):
-        # 窗口里等依赖的行照样占一格（par=1 时同以前：队首等依赖挡住整条清单）
+    def test_parallel_candidate_cannot_cross_serial_edit(self):
+        from contextlib import ExitStack
+
+        self.setup_list(["# labmon: par=2", "a|true # gpus=0", "b|true # gpus=0"])
+        q, = self.w.registry()
+        _, reqs = self.w.requests([q], True)
+        tail = next(r for r in reqs if r["name"] == "b")
+        path = Path(q["jobs_path"])
+        text = path.read_text()
+        for updated in (text.replace("par=2", "par=1"), text.rstrip() + " after=a"):
+            path.write_text(updated)
+            with ExitStack() as stack:
+                self.assertIs(self.w._claim_for_start(q, tail, q["state"], stack)[1], self.m.SKIP)
+
+    def test_dep_row_releases_its_slot(self):
         self.setup_list(["# labmon: par=2", "a|sleep 30   # gpus=0 after=zz", "b|sleep 30   # gpus=0", "c|sleep 30   # gpus=0"])
         self.w.tick(self.w.registry(), True)
-        self.assertEqual([j["name"] for j in self.w.running.values()], ["b"])
+        self.assertCountEqual([j["name"] for j in self.w.running.values()], ["b", "c"])
         st = json.loads(Path(self.w.p.status).read_text())
         self.assertEqual([w["name"] for w in st["waiting"]], ["a"])
 

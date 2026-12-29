@@ -383,6 +383,18 @@ def _parse_queue_log(lines: list[str], tz_offset: int | float | None = None) -> 
     return jobs
 
 
+def _dep_pending(lane: dict, jobs: Sequence[Mapping[str, Any]]) -> None:
+    """按清单行名核对等待表，排除重复行和待核验行。共享车道合并后再核一次。"""
+    bad = lane.get("bad")
+    if not bad:
+        lane.pop("dep_pending", None)
+        return
+    names = {j["id"] for j in jobs if j["status"] == "queued" and not j.get("verify")}
+    lane["dep_pending"] = len(names)
+    if names.difference(bad):
+        lane["active_wait"] = True
+
+
 def parse_gpu_queue(raw: dict, t: float, *, tz_offset: int | float | None = None) -> tuple[dict, list[dict]]:
     eff_tz = tz_offset if tz_offset is not None else raw.get("tz_offset")
     log = _parse_queue_log(raw.get("log_tail", []), tz_offset=eff_tz)
@@ -449,6 +461,10 @@ def parse_gpu_queue(raw: dict, t: float, *, tz_offset: int | float | None = None
             "cpu_wait": wk.get("cpu"),      # 队首一直因 CPU 被挡满 10 分钟（worker 定）后已挡的秒数
             **({"per_host": wk["per_host"]} if "per_host" in wk else {}),
             "par": wk.get("par") or 1, "running_n": sum(j["status"] == "running" for j in jobs)}   # 清单声明的并行数与此刻在跑几行（#147）
+    _dep_pending(lane, jobs)
+    # PID 尚未确认或收尾还没清 current 的共享认领也占格。
+    if any(c.get("attempt") for c in raw.get("current") or ()):
+        lane["claimed"] = True
     if wk.get("cycles"):
         lane["cycles"] = wk["cycles"]
     if wk.get("active_wait") and wk.get("dep") in DEAD_DEPS:
@@ -2207,6 +2223,7 @@ def summarize_lane_jobs(
     )
     if "running_n" in lane:
         lane["running_n"] = running_n
+    _dep_pending(lane, jobs)
     if "running" in lane and isinstance(lane["running"], int):
         lane["running"] = running_n
     if "queued" in lane and isinstance(lane["queued"], int):
@@ -2793,7 +2810,7 @@ def _lane_dep_alerts(cfg: dict, snap: dict, work: dict) -> None:
             # failed/missing 从局部阻塞恶化为 0/par 整车道停摆时形成新 key 再次唤醒 labmon wait（#869）
             alerts.append(alert(
                 f"dep:{ln['id']}:{ln.get('head')}:stall:{ln['dep']}", "agent",
-                f"{where} 并行窗口已被 {stall['bad_n']} 行{kind_s}占满（0/{stall['par']} 整条车道停摆{behind_s}）：{ln['waiting']}；{fix}",
+                f"{where} {stall['bad_n']} 行因{kind_s}受阻（0/{stall['par']} 整条车道停摆{behind_s}）：{ln['waiting']}；{fix}",
             ) | {"lane": ln["id"]})
         else:
             # key 带队首与依赖状态（#129）：处理完这一个、下一个队首又等不来是新的一件，6 小时内也叫醒；同一个队首卡着时不变

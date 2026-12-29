@@ -507,7 +507,7 @@ class JointCommitTest(JointBase, LargeTest):
     def test_register_par_cycle_is_atomic(self):
         from labmon import api
         path = self.root / "general.txt"
-        text = "# labmon: par=3\none|true # after=two\ntwo|true\n"
+        text = "# labmon: par=3\none|true # after=two\nother|true # afterany=two\ntwo|true\n"
         path.write_text(text)
         args = ("add", "domain", [str(self.root), path.name])
         remote = self.enterContext(mock.patch.object(QC.LK.SSHLink, "op", side_effect=self.local_op))
