@@ -357,7 +357,7 @@ class JointCommitTest(JointBase, LargeTest):
         path = "queue/ls?project=demo&host=domain&jobs=batch.txt"
         self.enterContext(mock.patch.object(QC.LK.SSHLink, "op", side_effect=self.local_op))
         for h in self.snap["hosts"]:
-            h.update(worker_up=True, error=None, home=str(self.home))
+            h.update(worker_up=True, error=None)
             h["status"].update(info=dict(gpus=[dict(i=0, total=48000)]))
         res = self.request("queue/new", dict(q, pools="auto"))
         self.assertEqual(res["pools"], ["A", "B"])
@@ -587,7 +587,7 @@ class JointCommitTest(JointBase, LargeTest):
         self.assertEqual((queue["par"], queue["counts"]["pending"], queue["pools"]), (3, 1, ["A", "B"]))
         snap = ST.snapshot()
         for i, h in enumerate(snap["hosts"]):
-            h.update(worker_up=True, error=None, home=str(self.home))
+            h.update(worker_up=True, error=None)
             h["status"].update(info=dict(gpus=[dict(i=n, total=48000) for n in range(1+i)]))
         ST.save_json(ST.state_dir() / "snapshot.json", snap)
         args = dict(host="domain", project="demo", args=[str(self.root), "batch.txt"])
@@ -613,6 +613,34 @@ class JointCommitTest(JointBase, LargeTest):
         self.assertFalse(self.auth()["grants"])
         self.assertEqual(self.request("queue/ls?project=demo")["queues"], [])
 
+    def test_kill_domain_pool_only(self):
+        reg = self.register(["A", "B"])
+        scope = PJ.compute_scope("demo")
+        self.assertFalse(scope["static_hosts"] or scope["borrowed_hosts"])
+        host = self.snap["hosts"][1]
+        host["worker_up"] = True
+        running = [dict(name="r1", project="demo", pid=123, root=str(self.root), queue=reg["jobs"],
+                        shared="domain", joint=reg["joint"]["id"], pool="B", t0=util.now())]
+        host["status"]["running"] = running
+        with mock.patch.object(QC.LK.SSHLink, "op", side_effect=self.local_op):
+            result = QC.kill_job(None, "demo", "domain", "r1", snap=self.snap)
+        self.assertEqual((result["host"], result["pid"]), (host["id"], 123))
+        self.assertTrue((self.home / "hosts" / host["id"] / "kills.json").exists())
+        running.clear()
+        with self.assertRaises(QC.QueueError) as cm:
+            QC.kill_job(None, "demo", "domain", "r1", snap=self.snap)
+        self.assertEqual((cm.exception.code, cm.exception.msg), (409, "没有找到正在运行的联合任务，请刷新清单状态"))
+
+    def test_domain_status_without_active_reg(self):
+        host = self.snap["hosts"][1]
+        q = dict(project="demo", root=str(self.root), jobs="general.txt", shared="domain")
+        host["status"].update(shared_lists=[dict(q, pool="domain", per_host=2)],
+                              running=[dict(name="r1", root=q["root"], queue=q["jobs"])])
+        regs = [dict(host="domain", home=str(self.home), queues=[q])]
+        OV._queue_limits(regs, [host], {})
+        self.assertEqual(q.get("per_host"), 2)
+        self.assertEqual(QC._snap_running_names(self.snap, q["root"], q["jobs"], host="nodeA", home=str(self.home)), {"r1"})
+
     def test_revoked_running_job(self):
         self.token = make_token("u1", "user", ("read", "project"))
         self.enterContext(mock.patch.object(QC.LK.SSHLink, "op", side_effect=lambda op, spec, **kw: WO.run_op(op, spec)))
@@ -623,7 +651,7 @@ class JointCommitTest(JointBase, LargeTest):
         (st / "current").write_text("r1 123 - - nodeB a1 t1 B 1\n")
         snap = ST.snapshot()
         host = snap["hosts"][1]
-        host.update(worker_up=True, home=str(self.home))
+        host["worker_up"] = True
         host["status"]["running"] = [dict(name="r1", project="demo", pid=123, root=str(self.root),
                                          queue=reg["jobs"], shared="domain", joint=rid, pool="B", t0=util.now())]
         ST.save_json(ST.state_dir() / "snapshot.json", snap)
