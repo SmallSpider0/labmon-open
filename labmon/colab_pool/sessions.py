@@ -8,6 +8,7 @@ from typing import Any, Mapping, Sequence
 
 from .. import colab_cli as CC
 from .. import lease as LS
+from .. import store as DB
 from ..state import load_json
 
 from .schedule import fresh_worker_status, fits_lifetime, _shortest_jobs, _QueueRound, refine_adopted_birth, session_born_at
@@ -543,7 +544,7 @@ def _inspect_launching_in_tx(
                 check.pending_finish_recs.append((hid, iid, dict(ep_rec)))
         return True
     dl = float(card.get("launch_deadline") or 0)
-    if dl and check.now >= dl:
+    if card.get("state") == "launching" and dl and check.now >= dl:
         return freeze_card(card, "launch_timeout", "启动超时，待核对实例和任务")
     return changed
 
@@ -793,7 +794,13 @@ def _inspect_orphaned_and_idle_cards_in_tx(
                 changed = True
             continue
 
-        # reconcile_hold 状态：按 hold_from 恢复收敛：
+        # 冷启隔离后仍可凭同一实例的首次同步补交，切主冻结期间继续等待。
+        if DB.launch_reserved(card):
+            if prov_online and _inspect_launching_in_tx(conn, check, sname, card, hid, iid):
+                changed = True
+            continue
+
+        # 其他 reconcile_hold 状态按 hold_from 恢复收敛：
         # - reset_timeout 在 Agent 恢复在线后按原代次重查清理；
         # - start_timeout / start_uncertain 若快照中已出现四元组匹配的 busy/running 则恢复运行态。
         if st == "reconcile_hold":
@@ -802,12 +809,6 @@ def _inspect_orphaned_and_idle_cards_in_tx(
             continue
 
         if not prov_online:
-            continue
-
-        # 1) launching 状态：切主冻结态严禁补交或强行释放（清单 6 / P1-V01）；未冻结时仅凭强凭证补交运行态并顺带恢复终态
-        if st == "launching":
-            if _inspect_launching_in_tx(conn, check, sname, card, hid, iid):
-                changed = True
             continue
 
         if _inspect_busy_or_idle_in_tx(conn, check, sname, card, hid, iid, st):

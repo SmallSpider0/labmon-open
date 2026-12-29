@@ -10,6 +10,14 @@ from tests.test_colab_host import T0, _seed_pool_env, _seed_created_card, _sampl
 
 
 class HealthTest(SmallTest):
+    def test_switch_checks_reserved_launch_on_card_and_slot(self):
+        held = dict(state="reconcile_hold", hold_from="launch_failed", pending_job={"job_id": 1})
+        busy = dict(state="busy")
+        for card in (dict(held, slot_states=[busy]), dict(busy, slot_states=[held])):
+            self.assertTrue(provider._has_active_lease_switch_work(dict(warm_cards={"vm": card})))
+        held.pop("pending_job")
+        self.assertFalse(provider._has_active_lease_switch_work(dict(warm_cards={"vm": dict(busy, slot_states=[held])})))
+
     def test_boundaries_and_view(self):
         status = {"last_valid_heartbeat_at": T0, "reconciled": True}
         for age in (119, 120, 121, 179, 180, 181):

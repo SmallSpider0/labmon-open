@@ -1592,12 +1592,12 @@ def _handle_launch_worker_ack(
                 _record_probe_error(card, "probe_error", now)
                 out.update(action="probe_retry", status="probe_error", session_name=eff_sname, host_id=hid, instance_id=iid)
                 _save_grab_in_tx(conn, pid, pstate, grab, now)
-            elif ok and card.get("state") == "launching":
+            elif ok and DB.launch_reserved(card):
                 ep_rec = load_json(EP._file(hid), None) if hid else None
                 # 彻底删除 body.get("online") 旁路，仅认服务端真实落盘且凭证匹配的 _ephemeral_matches_launch_card
                 agent_online = _ephemeral_matches_launch_card(ep_rec, card)
                 if not agent_online:
-                    # 远端 Popen 启动成功但 Agent 尚未完成首次同步上线：保留 launching 与 launch_deadline，绝不提前标 running
+                    # 启动回执不能代替首次同步，保留原预约和隔离状态。
                     card["process_started"] = True
                     if isinstance(body.get("pid"), int) and not isinstance(body.get("pid"), bool) and body["pid"] > 1:
                         card["remote_pid"] = int(body["pid"])

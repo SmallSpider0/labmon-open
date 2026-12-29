@@ -3895,6 +3895,82 @@ class UnnamedSessionsTest(MediumTest):
         self.assertEqual(self._launch_card()["state"], "reconcile_hold")
         self.assertFalse(AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"])
 
+    def _timed_out_launch(self):
+        cmd = self._cold_launch()
+        ack = dict(op="launch_worker", op_id=cmd["op_id"], ok=True, session_name=self.name,
+                   instance_id=cmd["payload"]["instance_id"])
+        self.assertTrue(CLP.handle_provider_ack(self.pid, ack, provider_id="p1", t=self.now)["detail"]["awaiting_online"])
+        self.now = self._launch_card()["launch_deadline"]
+        self.daemon.send_heartbeat()
+        grab = CLP.get_pool(self.pid)["provider_state"]["grab"]
+        card = grab["warm_cards"][self.name]
+        self.assertEqual((card["state"], card["hold_from"]), ("reconcile_hold", "launch_timeout"))
+        self.assertEqual([task["status"] for task in grab["tasks"]], ["done"])
+        self.assertFalse(grab["pending_outbox"])
+        self.assertFalse(json.loads(AG._provider_outbox_file(self.pid).read_text())["items"])
+        self.assertFalse(grab["lease_frozen"])
+        return card, ack
+
+    def _late_sync(self, card):
+        return EP.sync_agent_state(card["host_id"], status={"running": [{"name": "train", "project": "proj-a"}]},
+                                   instance_id=card["instance_id"], t=self.now + 2, defer_pool_sync=True)["_pool_sync_rec"]
+
+    def test_lease_switch_holds_late_sync_after_launch_timeout(self):
+        card, ack = self._timed_out_launch()
+        pending = card["pending_job"]
+        with mock.patch.object(LS, "ident", return_value="new-primary"):
+            frozen = CLP.is_pool_lease_frozen(self.pid, t=self.now + 1)
+            rec = self._late_sync(card)
+            result = CLP.on_ephemeral_agent_synced(rec, t=self.now + 2)
+            CLP.colab_grab_tick(self.pid, t=self.now + 3)
+            reply = CLP.handle_provider_ack(self.pid, ack, provider_id="p1", t=self.now + 4)
+            saved = CLP.get_pool(self.pid)["provider_state"]["grab"]
+            self.assertTrue(frozen)
+            self.assertTrue(saved["lease_frozen"])
+            self.assertEqual(saved["lease_owner"], "new-primary")
+            self.assertTrue(result["frozen_held"])
+            self.assertIsNone(result["committed"])
+            self.assertTrue(reply["detail"]["frozen_held"])
+            self.assertEqual(saved["warm_cards"][self.name]["pending_job"], pending)
+            self.assertEqual(DB.launching_job_ids(saved), {pending["job_id"]})
+            self.assertEqual(CLP._launching_queue_counts(saved), {pending["queue_id"]: 1})
+            with DB.colab_read_conn() as conn:
+                self.assertEqual(CLP._occupied_pool_slots_in_conn(conn, self.pid, saved, self.now + 4), 1)
+                row = conn.execute("SELECT status,current_attempt_id FROM colab_jobs WHERE job_id=?", (pending["job_id"],)).fetchone()
+                self.assertEqual(tuple(row), ("queued", None))
+                self.assertIsNone(conn.execute("SELECT 1 FROM colab_attempts WHERE attempt_id=?", (pending["attempt_id"],)).fetchone())
+            CLP.update_colab_grab_settings(self.pid, {"unfreeze": True}, who=self.owner, t=self.now + 5)
+            committed = CLP.on_ephemeral_agent_synced(rec, t=self.now + 6)["committed"]
+            self.assertEqual(committed["attempt_id"], pending["attempt_id"])
+            self.assertTrue(committed["launched"])
+
+    def test_inspection_recovers_synced_launch_after_timeout(self):
+        card, _ = self._timed_out_launch()
+        self._late_sync(card)
+        CLP.colab_grab_tick(self.pid, t=self.now + 3)
+        self.assertEqual(self._launch_card()["state"], "busy")
+        self.assertEqual(json.loads(EP._file(card["host_id"]).read_text())["attempt_id"], card["pending_job"]["attempt_id"])
+
+    def test_late_registration_failure_preserves_held_lease(self):
+        card, _ = self._timed_out_launch()
+        CLP._rollback_launch_reservation(self.pid, self.name, card["host_id"], card["instance_id"], self.now + 1,
+                                         reason="重投注册失败", launch_op_id=card["launch_op_id"])
+        with DB.colab_read_conn() as conn:
+            lease = conn.execute("SELECT state FROM colab_leases WHERE lease_id=?", (card["lease_id"],)).fetchone()
+            self.assertEqual(lease[0], "active")
+        result = CLP.on_ephemeral_agent_synced(self._late_sync(card), t=self.now + 2)
+        self.assertEqual(result["committed"]["lease_id"], card["lease_id"])
+
+    def test_late_launch_ack_requires_agent_sync_after_timeout(self):
+        card, ack = self._timed_out_launch()
+        reply = CLP.handle_provider_ack(self.pid, ack, provider_id="p1", t=self.now + 1)
+        self.assertTrue(reply["detail"].get("awaiting_online"))
+        self.assertEqual(self._launch_card()["state"], "reconcile_hold")
+        self._late_sync(card)
+        reply = CLP.handle_provider_ack(self.pid, ack, provider_id="p1", t=self.now + 3)
+        self.assertTrue(reply["detail"]["launched"])
+        self.assertEqual(reply["detail"]["attempt_id"], card["pending_job"]["attempt_id"])
+
     def test_launch_deadline_cancels_pending_probe(self):
         cmd = self._cold_launch()
         deadline = self._launch_card()["launch_deadline"]

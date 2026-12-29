@@ -10,7 +10,7 @@ from .colab_pool import guard, model, pools as pool_data, views
 SECTIONS = ("process", "caches", "storage", "hosts", "forecast", "colab", "events")
 _CODES = frozenset("""
 cold soft_throttled periodic hit changed offline slow ok error failed timeout probe_error
-alive process_dead reclaimed busy launching warm_idle releasing stopping running lost
+alive process_dead reclaimed busy launching reconcile_hold warm_idle releasing stopping running lost
 pending stopped expired blocked waiting retry transient forbidden ambiguous failed_to_start
 host_down host_up worker_slow launch_worker new stop drive_sync success denied
 """.split()) | records.EVENT_KINDS.keys()
@@ -133,7 +133,7 @@ def _probe_failed(c, receipts):
     # 启动重试只记短因，保活失败才记时间。进入 busy 后 process_started 已清除。
     failed_at = c.get("last_probe_error_at")
     if not failed_at:
-        return c.get("state") == "launching" and not c.get("process_started")
+        return store.launch_reserved(c) and not c.get("process_started")
     ka = receipts.get("ka")
     if ka and ka["at"] > failed_at and ka["result"].get("status") == "alive":
         return False
@@ -149,7 +149,8 @@ def _card(c, now, name, receipts):
     error = _tail(c.get("last_stop_error") or c.get("last_probe_error") or c.get("last_error"))
     fields = guard.guard_fields(c)
     status = c.get("state")
-    late = status == "launching" and now > (c.get("launch_deadline") or now)
+    deadline = c.get("launch_deadline")
+    late = store.launch_reserved(c) and bool(deadline and now >= deadline)
     releasing = status == "releasing" and not guard.release_in_grace(c, now=now)
     probe = _probe_failed(c, receipts)
     guard_fault = fields.get("guard_reason") or fields.get("guard_state") in ("rescuing", "fallback")

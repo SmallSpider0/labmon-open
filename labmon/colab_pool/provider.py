@@ -170,19 +170,20 @@ def _rollback_launch_reservation(
     events: list[dict[str, Any]] = []
     notify_msg: tuple[str, str] | None = None
     with DB.colab_write_tx("回滚失败的 Colab 热卡启动预留") as conn:
-        conn.execute(
-            "UPDATE colab_leases SET state = 'released', released_at = COALESCE(released_at, ?) "
-            "WHERE pool_id = ? AND host_id = ? AND job_id IS NULL AND state = 'active'",
-            (now, pid, hid),
-        )
         row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
         if row is not None:
             owner = str(row[1])
             pstate, grab = _pool_grab(row)
             card = (grab.get("warm_cards") or {}).get(sname)
-            if isinstance(card, dict) and card.get("state") == "launching" and (
-                not launch_op_id or str(card.get("launch_op_id") or "") == str(launch_op_id)
-            ):
+            # 注册在事务外执行，迟到的失败不能释放已隔离或已换代的预约。
+            if (isinstance(card, dict) and card.get("state") == "launching" and not grab.get("lease_frozen")
+                    and card.get("host_id") == hid and card.get("instance_id") == iid
+                    and (not launch_op_id or card.get("launch_op_id") == launch_op_id)):
+                conn.execute(
+                    "UPDATE colab_leases SET state = 'released', released_at = COALESCE(released_at, ?) "
+                    "WHERE pool_id = ? AND lease_id = ? AND job_id IS NULL AND state = 'active'",
+                    (now, pid, card["lease_id"]),
+                )
                 fails = int(card.get("launch_fail_count") or 0) + 1
                 from .drive_plan import clear
                 clear(card)
@@ -208,8 +209,6 @@ def _rollback_launch_reservation(
                         "msg": f"Colab 池 {pid} 热卡 {sname} 注册临时 Agent 失败（第 {fails} 次）已回滚预留：{reason}",
                     })
                 _save_grab_in_tx(conn, pid, pstate, grab, now)
-        else:
-            DB.colab_bump_gen(conn)
     flush_pool_side_effects(pid, t=now)
     if events:
         log_events(events, now)
@@ -225,8 +224,8 @@ def _has_active_lease_switch_work(grab: Mapping[str, Any]) -> bool:
         if isinstance(t, Mapping) and str(t.get("status") or "") not in FG.TERMINAL_STATUSES:
             return True
     for c in (grab.get("warm_cards") or {}).values():
-        if isinstance(c, Mapping) and (c.get("state") in ("launching", "start_pending") or any(
-                slot.get("state") == "launching" or (slot.get("state") != "busy" and may_have_started(slot))
+        if isinstance(c, Mapping) and (DB.launch_reserved(c) or c.get("state") == "start_pending" or any(
+                DB.launch_reserved(slot) or (slot.get("state") != "busy" and may_have_started(slot))
                 for slot in card_slots(c))):
             return True
     for item in grab.get("pending_outbox") or []:
@@ -244,7 +243,7 @@ def _ensure_lease_owner_checked_in_tx(
     owner: str,
     events: list[dict[str, Any]] | None = None,
 ) -> tuple[bool, list[dict[str, Any]]]:
-    """统一幂等切主检测（在所有主节点业务入口最前端调用，覆盖在途抢卡、仅剩 launching 卡与未清 pending_outbox，P1-R04）。"""
+    """各主节点业务入口统一检测切主，覆盖在途抢卡、未结冷启动预约和未清发件箱。"""
     prev_owner = grab.get("lease_owner")
     had_work = _has_active_lease_switch_work(grab)
     sw, affected = FG.apply_lease_owner_guard(

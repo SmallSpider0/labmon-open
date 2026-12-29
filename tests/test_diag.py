@@ -111,6 +111,19 @@ class DiagnosticTest(MediumTest):
             self.assertEqual(self.request("/api/admin/diag", token, overview=overview)[1]["summary"]["projects"], 1)
         self.assertEqual(state.snapshot(), snap)
 
+    def test_held_launch_remains_abnormal_until_reservation_ends(self):
+        card = dict(state="reconcile_hold", hold_from="launch_timeout", pending_job={"job_id": 1},
+                    assigned_at=self.now - 300, launch_deadline=self.now)
+        held = diag._card(card, self.now, diag._names(True), {})
+        self.assertTrue(held["launch_overdue"])
+        self.assertTrue(held["abnormal"])
+        self.assertEqual(held["state"], "reconcile_hold")
+        card.update(last_probe_error="timeout", process_started=False)
+        self.assertTrue(diag._probe_failed(card, {}))
+        card.pop("pending_job")
+        self.assertFalse(diag._probe_failed(card, {}))
+        self.assertFalse(diag._card(card, self.now + 1, diag._names(True), {})["launch_overdue"])
+
     def test_recovered_launch_and_keepalive(self):
         card = dict(state="busy", agent_launched=True, warm_agent_ready=True, host_id="node-ok",
                     instance_id="vm-x", launch_op_id="op-x", assigned_at=self.now - 100,
