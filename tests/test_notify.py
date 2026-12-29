@@ -2145,10 +2145,19 @@ class NotifyAuditAndTagGuardTest(_AuditFixture, MediumTest):
         wf_html = (ROOT / "docs" / "workflow.html").read_text(encoding="utf-8")
         self.assertLessEqual(len(agents.encode("utf-8")), 16000)
         self.assertLessEqual(len(review.encode("utf-8")), 20000)
-        for token in ("最小推送", "三问准入", 'severity="info"', "tick()", "review.md#最小推送门禁"):
+        for token in ("最小推送", "三问准入", "页面/会话已够用则禁接手机推送", 'severity="info"', "tick()", "review.md#最小推送门禁"):
             self.assertIn(token, agents, f"AGENTS.md 缺少最小推送条款: {token}")
             self.assertIn(token, wf_html, f"docs/workflow.html 缺少最小推送条款: {token}")
-        for token in ("### 最小推送门禁", "三问准入", 'severity="info"', "include_info=False", "tick()", "连续两轮不重推"):
+        for token in (
+            "### 最小推送门禁",
+            "三问准入",
+            "不足以替代推送",
+            "三问全成立才准接手机推送",
+            'severity="info"',
+            "include_info=False",
+            "tick()",
+            "连续两轮不重推",
+        ):
             self.assertIn(token, review, f"docs/workflow/review.md 缺少最小推送细则: {token}")
 
 
