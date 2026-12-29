@@ -67,6 +67,7 @@ if TYPE_CHECKING:
 HOST_VERSION = "1.0"
 DEFAULT_POLL_TIMEOUT_S = 20.0
 DEFAULT_HEARTBEAT_S = 30.0
+UPDATE_ESCAPE_GRACE_S = 300.0
 DEFAULT_USAGE_SYNC_S = float(EP.COLAB_SYNC_EVERY_S)  # 15 分钟
 DEFAULT_KEEPALIVE_S = float(CLN.DEFAULT_KEEPALIVE_S)  # 5 分钟
 DEFAULT_CLI_VERSION_CHECK_S = 6 * 3600.0  # 6 小时低频巡检 google-colab-cli 版本
@@ -420,7 +421,7 @@ class ProviderLocalState:
             "sample_seq": 0,
             "drive_attempts": {}, "drive_probe": {}, "colab_cli": {},
             "inflight_ops": {}, "pending_creates": {},
-            "pending_acks": {},
+            "pending_acks": {}, "escape_attempts": {},
             "completed_ops": {},
             "managed_sessions": {}, "web_bindings": {}, "guard_events": {}, "outage": {},
         }
@@ -443,7 +444,8 @@ class ProviderLocalState:
         st["sample_seq"] = int(raw_sseq)
         if raw.get("pool_id", self.pool_id) != self.pool_id:
             raise ValueError("供给端状态不属于本池")
-        for field in ("drive_attempts", "drive_probe", "colab_cli", "inflight_ops", "pending_creates", "pending_acks", "completed_ops", "managed_sessions", "web_bindings", "guard_events", "outage"):
+        for field in ("drive_attempts", "drive_probe", "colab_cli", "inflight_ops", "pending_creates", "pending_acks",
+                      "completed_ops", "managed_sessions", "web_bindings", "guard_events", "outage", "escape_attempts"):
             if field not in raw:
                 continue
             val = raw[field]
@@ -451,6 +453,8 @@ class ProviderLocalState:
                 raise ValueError(f"Provider 本地状态字段 {field} 损坏（非对象）：{self.path}")
             parsed_map: dict[str, dict[str, Any]] = {}
             for k, v in val.items():
+                if field == "escape_attempts" and (not config.COMMIT_RE.fullmatch(k) or v != {}):
+                    raise ValueError("供给端逃生热更新记录损坏")
                 if not isinstance(v, dict):
                     raise ValueError(f"Provider 本地状态字段 {field}[{k!r}] 损坏（非对象）：{self.path}")
                 if field == "pending_creates" and (v.get("op") != "new" or not v.get("session_name")
@@ -477,6 +481,22 @@ class ProviderLocalState:
                 rec["cli_succeeded"] = True
                 del st["managed_sessions"][name]
         return st
+
+    def escape_attempted(self, commit: str) -> bool:
+        with self._lock:
+            return commit in self.data["escape_attempts"]
+
+    def record_escape(self, commit: str | None) -> None:
+        """按目标去重，直到完整对账成功才清空。"""
+        with self._lock:
+            attempts = self.data["escape_attempts"]
+            if commit is not None:
+                attempts[commit] = {}
+            elif attempts:
+                attempts.clear()
+            else:
+                return
+            self._save_unlocked()
 
     def adoption_bindings(self, bindings=None):
         """只缓存核对用的托管键和端点，防止重启时把待命卡当作未决申请。"""
@@ -989,9 +1009,10 @@ class ColabHostDaemon:
         self._work_gate = threading.Lock()
         self._background_jobs = 0
         self._poll_busy = False
+        self._unreconciled_since: float | None = None
         self._retry_update_at = 0.0
         self._update_thread: threading.Thread | None = None
-        self._update_ready: tuple[str, dist.Installed] | None = None
+        self._update_ready: tuple[str, bool, dist.Installed] | None = None
         self.clock = clock
         self.sleep = sleep
         self.stop_ev = threading.Event()
@@ -1037,8 +1058,8 @@ class ColabHostDaemon:
             with self._work_gate:
                 self._background_jobs -= 1
 
-    def _update_idle(self, *, sync_locked: bool = False) -> bool:
-        return (self.reconciled and not self.stop_ev.is_set() and not self.recovery.pending.is_set()
+    def _update_idle(self, *, sync_locked: bool = False, allow_unreconciled: bool = False) -> bool:
+        return ((self.reconciled or allow_unreconciled) and not self.stop_ev.is_set() and not self.recovery.pending.is_set()
                 and not self._background_jobs and not self._drive_busy.locked() and self._drive_queue.empty()
                 and not (self._offline_check and self._offline_check.is_alive())
                 and not (self._public_thread and self._public_thread.is_alive())
@@ -1055,7 +1076,7 @@ class ColabHostDaemon:
             _host_log("自动升级冷却记录不可写，按进程内间隔重试")
         _host_log(f"labmon {dist.short(commit)} {reason}，冷却后重试")
 
-    def _install_update(self, commit: str) -> None:
+    def _install_update(self, commit: str, escape: bool) -> None:
         """独立安装，不占用心跳、保活与保护巡检的锁。只有主循环能切换进程。"""
         try:
             if self.stop_ev.is_set() or dist.failed_wait(commit):
@@ -1063,26 +1084,50 @@ class ColabHostDaemon:
             source = self.transport.token, self.transport.update_servers()
             got, inst = CL.install_update(commit, auto=True, source=source)
             if inst is not None and not self.stop_ev.is_set():
-                self._update_ready = got, inst
+                self._update_ready = got, escape, inst
         except Exception as exc:
             self._update_failed(commit, "下载或安装", exc)
 
-    def _try_update(self, response: Mapping[str, Any]) -> None:
-        """主循环在完整心跳末尾串行调度，安装线程结束后才读取结果。"""
+    def _update_after_heartbeat(self, code, response, complete, check_update):
+        """后台心跳也跟踪恢复，只有主循环能发起安装和切换。"""
+        escape = not (self.reconciled and complete)
+        reachable = code == 200 and response.get("ok") is True
+        if escape:
+            if self._unreconciled_since is None:
+                self._unreconciled_since = util.monotonic()
+        elif (reachable and response.get("reconcile_accepted", True)
+              and not response.get("duplicate_sample") and not response.get("stale_sample")):
+            self._unreconciled_since = None
+            self.state.record_escape(None)
+        else:
+            return
+        if check_update and reachable:
+            self._try_update(response, escape=escape)
+
+    def _update_allowed(self, commit: str, escape: bool, *, sync_locked: bool = False) -> bool:
+        since = self._unreconciled_since
+        if escape != (since is not None):
+            return False
+        if since is not None and (util.monotonic() - since < UPDATE_ESCAPE_GRACE_S
+                                  or self.state.escape_attempted(commit) or self.state.pending_creates()):
+            return False
+        return (not dist.failed_wait(commit)
+                and self._update_idle(sync_locked=sync_locked, allow_unreconciled=escape))
+
+    def _try_update(self, response: Mapping[str, Any], *, escape: bool) -> None:
         commit = response.get("commit")
-        if (self._instance is None or response.get("ok") is not True or not response.get("reconcile_accepted", True)
-                or response.get("duplicate_sample") or response.get("stale_sample")
+        if (self._instance is None
                 or response.get("client_status") not in ("outdated", "below_minimum")
                 or not isinstance(commit, str) or not config.COMMIT_RE.fullmatch(commit)
-                or not dist.installed() or commit == dist.version() or not self._update_idle()
+                or not dist.installed() or commit == dist.version() or not self._update_allowed(commit, escape)
                 or (self._update_thread and self._update_thread.is_alive())):
             return
-        if self._update_ready is None or self._update_ready[0] != commit:
-            if time.monotonic() < self._retry_update_at:
+        if self._update_ready is None or self._update_ready[:2] != (commit, escape):
+            if util.monotonic() < self._retry_update_at:
                 return
-            self._retry_update_at = time.monotonic() + CL.UPDATE_RETRY_S
+            self._retry_update_at = util.monotonic() + CL.UPDATE_RETRY_S
             self._update_ready = None
-            thread = threading.Thread(target=self._install_update, args=(commit,), name="colab-update", daemon=True)
+            thread = threading.Thread(target=self._install_update, args=(commit, escape), name="colab-update", daemon=True)
             try:
                 thread.start()
                 self._update_thread = thread
@@ -1093,14 +1138,17 @@ class ColabHostDaemon:
         # 安装期间照常接单。只在目标仍匹配、且没有新工作时封住入口切换。
         try:
             with self._work_gate, self.auto_sync.lock:
-                if not self._update_idle(sync_locked=True):
+                if not self._update_allowed(commit, escape, sync_locked=True):
                     return
-                _, inst = self._update_ready
+                _, _, inst = self._update_ready
                 self._update_ready = None
                 executable = dist.updated_executable(inst, commit)
                 self.inhibitor.close()
                 _host_log(f"已安装 labmon {dist.short(commit)}，正在切换供给端")
                 if not self.stop_ev.is_set():
+                    if escape:
+                        self.state.record_escape(commit)
+                        _host_log("对账长期未完成，执行逃生热更新")
                     self._restart(inst, executable, self._instance)
         except Exception as exc:
             self._update_failed(commit, "切换入口", exc)
@@ -1668,7 +1716,7 @@ class ColabHostDaemon:
             if usage_due:
                 self._stats_wake.set()
         with self._hb_lock:
-            check_update = check_update and self._update_idle()
+            check_update = check_update and self._update_idle(allow_unreconciled=True)
             eff_ok = sessions_ok
             eff_err = sessions_error
             eff_sid = sample_id
@@ -1792,13 +1840,13 @@ class ColabHostDaemon:
             if not reconciling:
                 self._apply_sync_reply(resp, sessions, body["sync_receipts"], complete=code == 200 and body["sessions_complete"],
                                        generation=body["recovery_gen"])
-        if check_update and code == 200 and body["sessions_complete"]:
-            self._try_update(resp)
+                self._update_after_heartbeat(code, resp, body["sessions_complete"], check_update)
         return code, resp
 
-    def reconcile_on_startup(self) -> dict[str, Any]:
+    def reconcile_on_startup(self, *, check_update: bool = False) -> dict[str, Any]:
         """进程启动/重启后先冲刷未送达 ACK，再只读核对 `colab sessions`（采样时刻即刻固化，执行过停卡等变更则强制重采新快照，P0-V03/P1-V10）。"""
         self.reconciled = False
+        check_update = check_update and self._update_idle(allow_unreconciled=True)
         self.auto_sync.reconcile(None, [])
         generation, reason = self.recovery.begin_reconcile()
         self._flush_pending_acks()
@@ -1806,7 +1854,7 @@ class ColabHostDaemon:
         sessions, ls_err, ls_kind, init_sid, init_sseq, init_obs = self._sample_sessions()
         if ls_err is not None:
             _host_log(f"reconcile 供给端对账失败（{reason}）error_kind={ls_kind}，{CC.failure_summary(ls_err, ls_kind)}")
-            self.send_heartbeat(sessions=[], sessions_ok=False, sessions_error=ls_err,
+            self.send_heartbeat(sessions=[], sessions_ok=False, sessions_error=ls_err, check_update=check_update,
                                 sample_id=init_sid, sample_seq=init_sseq, observed_at=init_obs)
             return {"ok": False, "error": ls_err, "error_kind": ls_kind, "reconciled_ops": []}
         cards = self._session_cards()
@@ -1907,7 +1955,8 @@ class ColabHostDaemon:
             blocked.append("迟到采样")
         elif not response.get("reconcile_accepted", True):
             blocked.append("看板未接受快照")
-        if not hb_ok or self._local_ambiguous(hb_sessions):
+        complete = hb_ok and not self._local_ambiguous(hb_sessions)
+        if not complete:
             blocked.append("会话列表不完整")
         if pending := self.state.pending_ack_items():
             blocked.append(f"待补发回执={len(pending)}")
@@ -1919,6 +1968,7 @@ class ColabHostDaemon:
                   f"reconciled_ops={len(reconciled_ops)}）")
         if self.reconciled:
             self._apply_sync_reply(response, hb_sessions, sent, complete=True, generation=generation)
+        self._update_after_heartbeat(code, response, complete, check_update)
         return {"ok": self.reconciled, "sessions": sessions, "reconciled_ops": reconciled_ops}
 
     def _new_result(self, op_id, name, found):
@@ -3062,7 +3112,9 @@ class ColabHostDaemon:
         try:
             while not self.stop_ev.is_set():
                 if not self.reconciled:
-                    rec = self.reconcile_on_startup()
+                    rec = self.reconcile_on_startup(check_update=not once and self._instance is not None)
+                    if self.stop_ev.is_set():
+                        break
                     if not rec.get("ok"):
                         self._fail_streak += 1
                         if once:
