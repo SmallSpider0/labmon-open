@@ -992,6 +992,7 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--full] [--jso
 
 ### `labmon wait` 的长轮询
 
+- `est_low:<queue_scope>:<class_identity>` 按项目、规范清单和任务类去重，耗时、倍率与待跑条数变化不换键。与 `ram_high:`、`cpu_high:` 一样始终为 `to="agent"`，未挂 `wait` 也不升级。同轮 `task_lease:` 仍单独发给两边。见[告警门槛](workbench.md#告警)。
 - `POST /api/wait` 可附带 `alt_hint` 字符串与可选 `notes` 对象（`{键: 文字}`）。客户端收到 `notes` 时立即输出到 stdout 并继续等待（不计入 `new`、不触发退出码 1；若同轮 `done=True` 则先打印 `notes` 再按任务终态返回 0/4）；`notes` 对应的键照常在响应写出后经 `commit_delivery()` 记入 `reported`/`last` 并清理 `pending_no_work`，不重复投递、不留红框。归入 `notes` 的唯一判定（`waits.is_quiet_wake`）：不含 `skills/` 改动的 `page:deploy`、`page:report`（含升级前缺 `quiet` 字段的旧记录），以及 `--job` 盯跑仍有活跃 `running`/`queued` 任务时的遗留 `no_work:<起点>`；含 `skills/` 改动的 `page:deploy`、其余变更/呼叫类 `page:*` 及无活跃盯跑时的 `no_work:` 仍走 `new` 立即退出 1。当 `--job` 仍有未完成任务且因 `new` 以退出码 1 退出时，客户端在末尾追加重新挂载提示（`cli.wait_reattach_hint`）。`alt_hint` 同样仅打印一行并继续等待，判定见[工作台](workbench.md)。
 - 每轮先与看板上的配置同步，再 `POST /api/wait`：第一次 `hold=0`（马上列出等的任务此刻的状态），之后 `hold=25`。看板那边有新告警、或等的任务都有了结果就回，
   否则挂着，相关文件（项目快照、全局快照、`projects.json`、被等的别的项目的快照）变了、或离上次判过 30 秒时再判一次，最多挂 25 秒（小于 TX 上 nginx 的 60 秒超时）。

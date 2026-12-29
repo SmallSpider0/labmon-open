@@ -520,6 +520,32 @@ class LockDeadAlertTest(MediumTest):
         }}]}
         return self._cfg([h_pool, h1], [q_pool], pid=pid), probes, glob_up
 
+    def test_est_low_and_task_lease(self):
+        t = time.time()
+        cfg, probes, glob = self._shared_setup(t)
+        raw = probes["h1"][0]["queues"]["l_pool"]
+        raw["jobs"][0]["est_min"] = 170
+        raw["current"] = [dict(name="j1", alive=True, t0=t - 340 * 60, host="h1")]
+        raw["worker"] = {"dur": {"j1": {"min": 600, "src": "同类历史"}}}
+        glob["hosts"][0].update(platform_kind="scm", lease_days=7, lease_end=t + 3600)
+        self.enterContext(mock.patch.object(C.PO, "claim_view", return_value={"live": {"h1"}, "returned": set()}))
+        snap = C.build(cfg, probes, self.d / "shared", {"ok": True}, glob, t=t)
+        self.assertEqual(snap["jobs"][0]["dur_min"], 600)
+        self.assertEqual([(a["key"].split(":")[0], a["to"]) for a in snap["alerts"]
+                          if a["key"].startswith(("task_lease:", "est_low:"))], [("task_lease", "both"), ("est_low", "agent")])
+
+    def test_tuning_alerts_stay_agent_without_wait(self):
+        from labmon import deploy
+        t = time.time()
+        out = self.d / "out"
+        self.enterContext(mock.patch.dict(deploy.RUNNING, started=t - 86400))
+        save_json(WT.state_file(out), {"wait_t": t - WT.WAIT_ALERT_GRACE_S - 1})
+        alerts = [C.alert(k + ":x", "agent", k) for k in ("ram_high", "cpu_high", "est_low", "cpu_low")]
+        snap = dict(alerts=alerts, lanes=[], jobs=[dict(id="a", status="running")])
+        C._wait_gone({"id": "p"}, snap, out, t)
+        self.assertEqual([a["to"] for a in alerts], ["agent", "agent", "agent", "both"])
+        self.assertEqual([k for k, _ in C.user_alerts(alerts, keys=True)], ["cpu_low:x"])
+
     def test_task_lease_whole_pool_and_execution_host(self):
         t = time.time()
         cfg, probes, glob = self._shared_setup(t)
