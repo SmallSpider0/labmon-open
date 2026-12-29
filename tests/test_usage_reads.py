@@ -6,17 +6,19 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import random
 import shutil
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import fixtures  # noqa: F401  （测试环境）
-from tests.sizes import MediumTest  # noqa: E402
+from tests.sizes import MediumTest, SmallTest  # noqa: E402
 from labmon import ephemeral as EP
 from labmon import overview as O, worker_history as WH
 from labmon import config as CF
@@ -119,6 +121,45 @@ def ref_pick(hid: str, target: set, t: float, rows: list[tuple[str, dict]] | Non
         if len(out) >= WH.HIST_SHARED_MAX:
             break
     return out
+
+
+class HistBucketsTest(SmallTest):
+    def test_only_changed_buckets_are_scanned(self):
+        """统计外层与桶内遍历，防止每个变化组合再扫一次全表。"""
+        class Counted(dict):
+            visits = 0
+
+            def setdefault(self, key, default):
+                if isinstance(default, dict):
+                    default = Counted()
+                return super().setdefault(key, default)
+
+            def items(self):
+                Counted.visits += len(self)
+                return super().items()
+
+            def __iter__(self):
+                Counted.visits += len(self)
+                return super().__iter__()
+
+            def values(self):
+                Counted.visits += len(self)
+                return super().values()
+
+        idx = Counted(), {}, {}
+        for step, size in enumerate((512, 1, 256)):
+            rows = [(step * 512 + i, f"src-{i // 16}", {"p": f"p-{i % 16}", "min": 1, "t": NOW + step})
+                    for i in range(size)]
+            Counted.visits = 0
+            start = time.perf_counter()
+            WH._hist_add(idx, rows)
+            elapsed = time.perf_counter() - start
+            logging.info("历史索引更新 %d 桶，遍历 %d 项，耗时 %.3f 毫秒", size, Counted.visits, elapsed * 1000)
+            self.assertEqual(Counted.visits, size)
+            self.assertLess(elapsed, self.perf_limit(0.1))
+            self.assertEqual(len(idx[1]), 512)
+            for rid, src, r in rows:
+                self.assertEqual(idx[1][src, r["p"]][0], (-r["t"], rid, WH._hist_key(r)))
 
 
 class UsageReadsTest(MediumTest):
@@ -237,7 +278,7 @@ class UsageReadsTest(MediumTest):
         def same(hid, target, t, count=None):
             with (count or mock.MagicMock()):
                 got = WH._hist_pick(hid, target, t)
-            self.assertEqual([(s, r["t"], r["n"]) for s, r in got], [(s, r["t"], r["n"]) for s, r in ref_pick(hid, target, t)])
+            self.assertEqual(got, ref_pick(hid, target, t))
             self.assertTrue(all(r["p"] in target for _, r in got))
         same("s00", {"proj-a"}, NOW)
         same("s01", {"proj-b", "proj-c"}, NOW)
@@ -275,6 +316,30 @@ class UsageReadsTest(MediumTest):
         self.assertTrue(swapped)
         self.assertEqual([(s, r["t"], r["n"]) for s, r in got], [(s, r["t"], r["n"]) for s, r in ref_pick("s02", set(PIDS), late)])
 
+    def test_hist_ties_across_append_and_rebuild(self):
+        """同秒先按来源、再按入库顺序截断，删除首行后应补进原先被截掉的行。"""
+        target = {"p-one", "p-two"}
+
+        def check():
+            got = WH._hist_pick("", target, NOW)
+            self.assertEqual(json.dumps(got), json.dumps(ref_pick("", target, NOW)))
+            self.assertEqual(len(got), 2 * WH.RATIO_N)
+            return DB._UIDX["hist"][2]
+
+        for src in ("src-b", "src-a"):
+            rows = [dict(wrow(src, i, NOW, self.rnd), project=p, t0=NOW - i - 1, name="task", tag="same")
+                    for i in range(WH.RATIO_N + 2) for p in sorted(target)]
+            for r in rows:
+                r["root"] = "/" + r["project"]
+            O._keep_usage(ST.state_dir(), src, rows + rows, NOW, {})
+        before = check()
+        extra = dict(rows[0], t0=NOW - 100, t1=NOW + 1)
+        O._keep_usage(ST.state_dir(), "src-b", [extra], NOW + 1, {})
+        self.assertIs(check(), before)
+        first = rows[0]
+        self.assertEqual(DB.drop_usage_rows("src-a", {(first["t0"], first["name"], first["root"], first["queue"])}), 1)
+        self.assertIsNot(check(), before)
+
     def test_hist_index_drops_expired_kinds(self):
         """长驻看板只追加、按保留期修剪时，转送索引里过期的类按保留期淘汰，不随历史上出现过的类数无界增长（#625 Codex 意见）。"""
         h, t = "c08", NOW
@@ -284,9 +349,10 @@ class UsageReadsTest(MediumTest):
             O._keep_usage(ST.state_dir(), h, [r], t, self.idx(h))
             got = WH._hist_pick("s00", {"proj-a"}, t)
             self.assertEqual([(s, x["t"], x["n"]) for s, x in got], [(s, x["t"], x["n"]) for s, x in ref_pick("s00", {"proj-a"}, t)])
-            groups, flat = DB._UIDX["hist"][2][:2]
+            buckets, flat = DB._UIDX["hist"][2][:2]
             cut = t - O.USAGE_KEEP_S
-            self.assertEqual(list(groups), [(h, WH._hist_key({"p": "proj-a", "tag": f"w{k}", "n": r["name"], "gpu": r["gpu"]}))])
+            self.assertEqual(list(buckets), [(h, "proj-a")])
+            self.assertEqual(list(buckets[h, "proj-a"]), [WH._hist_key({"p": "proj-a", "tag": f"w{k}", "n": r["name"], "gpu": r["gpu"]})])
             self.assertTrue(all(-nt >= cut for lst in flat.values() for nt, _, _ in lst))
             self.assertEqual(sorted(flat), [(h, "proj-a")])
 
