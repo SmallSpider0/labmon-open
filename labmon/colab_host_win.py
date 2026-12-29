@@ -105,11 +105,11 @@ $a = $d.Actions.Item(1)
   autostart=($t.Enabled -and $d.Triggers.Item(1).Enabled -and $d.Triggers.Item(1).Type -eq 9)
 } | ConvertTo-Json -Compress
 """.replace("TASK_NAME", info["task_name"])
-    rc, out, _ = agent._run_win_cmd(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script])
+    rc, out, err = agent._run_win_cmd(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script])
     if rc == 2:
         return None
     if rc:
-        raise RuntimeError("查询 Windows 计划任务失败，请检查任务计划程序和当前账号权限")
+        raise RuntimeError(agent._win_task_error("查询 Windows 计划任务失败", rc, out, err))
     task = json.loads(out)
     if (task["count"] != 1 or task["description"] != _DESCRIPTION
             or task["args"] != subprocess.list2cmdline([str(info["launcher"])])):
@@ -134,9 +134,9 @@ def status(info: dict[str, Any]) -> dict[str, Any]:
 
 
 def _operate(info: dict[str, Any], action: str, xml: str | None = None) -> None:
-    rc, _, _ = agent._win_task(info["task_name"], action, xml)
+    rc, out, err = agent._win_task(info["task_name"], action, xml)
     if rc:
-        raise RuntimeError(f"计划任务 {action} 失败（退出码 {rc}）")
+        raise RuntimeError(agent._win_task_error(f"计划任务 {action} 失败", rc, out, err))
 
 
 def _stop(info: dict[str, Any]) -> bool:
