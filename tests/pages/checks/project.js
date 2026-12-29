@@ -4692,6 +4692,153 @@ function registerProjectEscalations1774(ctx) {
   });
 }
 
+function registerProjectLangReload1908({ta, J, ok, has, app, el, run, mkCtx, ovSrc, pgSrc, ADMIN_ME, PJ, EVN, clone}) {
+  const mkResp = (status, body, etag = null) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: {get: k => String(k).toLowerCase() === "etag" ? etag : null},
+    json: async () => body,
+  });
+  const flush = () => new Promise(r => setImmediate(r)).then(() => new Promise(r => setImmediate(r))).then(() => new Promise(r => setImmediate(r)));
+
+  ta("project", "#1908 总览页切语言在 POST 成功后清 ETag 并重拉英文告警，连点防竞态且支持跨标签页同步", async () => {
+    const base = clone(J("overview_auth_scope.json"));
+    const p0 = base.projects[0];
+    base.projects = [{...p0, alerts: 1, alert_msgs: ["任务 j1 失败"], alert_items: [{key: "fail:1", msg: "任务 j1 失败"}]}];
+    const enSnap = {...clone(base), projects: [{...p0, alerts: 1, alert_msgs: ["Job j1 failed."], alert_items: [{key: "fail:1", msg: "Job j1 failed."}]}]};
+
+    const reqs = [];
+    const postQueue = [];
+    let frameMsgs = [];
+    const C = mkCtx(ovSrc, base, {
+      hash: "#/",
+      filename: "overview.js",
+      me: {...ADMIN_ME, via: "session", lang: "zh-CN", resolved_lang: "zh-CN"},
+      fetch: (u, opt) => {
+        const url = String(u);
+        const hdr = opt?.headers?.["If-None-Match"] || null;
+        reqs.push({url, method: opt?.method || "GET", ifNoneMatch: hdr});
+        if (url === "api/me/lang") {
+          return new Promise(resolve => postQueue.push({body: JSON.parse(opt.body), resolve}));
+        }
+        if (url.startsWith("overview.json")) return Promise.resolve(mkResp(200, enSnap, '"ov-en-1"'));
+        return Promise.resolve(mkResp(200, {rows: [], more: false}, '"r1"'));
+      },
+    });
+    run(C, 'AL_EXP = true; ETAGS["overview.json"] = \'"ov-zh-1"\'; ETAGS["overview:default"] = \'"ov-zh-d"\'; ETAGS["overview:all"] = \'"ov-zh-a"\'; ETAGS["log:a"] = \'"l1"\'; ETAGS["logc:a"] = \'"lc1"\'; if (typeof RECS !== "undefined") { RECS["k1"] = {rows: []}; ETAGS["recs:k1"] = \'"rk1"\'; }');
+    C.__fmsgs = frameMsgs;
+    run(C, 'frameNodes = () => [{dataset: {p: "proj-a"}, setAttribute() {}, removeAttribute() {}, contentWindow: {projectFrame: m => { __fmsgs.push(m); return true; }}}];');
+
+    // POST 返回前只切 UI，不抢发旧语言 overview.json GET
+    run(C, 'setLangPref("en");');
+    await flush();
+    ok(postQueue.length === 1 && postQueue[0].body.lang === "en", "应先发出 POST /api/me/lang");
+    ok(!reqs.some(r => r.url.startsWith("overview.json")), "POST 完成前不得提前重拉 overview.json");
+    const syncBefore = frameMsgs.filter(m => m.type === "sync");
+    ok(syncBefore.length === 1 && !syncBefore[0].reload, "POST 前子 frame 只做静态同步不抢拉：" + JSON.stringify(frameMsgs));
+
+    // POST 成功后清 ETag、重拉 overview.json（无 If-None-Match）并通知子 frame reload
+    postQueue[0].resolve(mkResp(200, {lang: "en", resolved_lang: "en"}));
+    await flush();
+    const ovReqs = reqs.filter(r => r.url.startsWith("overview.json"));
+    ok(ovReqs.length === 1 && !ovReqs[0].ifNoneMatch, "POST 成功后应不带旧 ETag 重拉 overview.json：" + JSON.stringify(ovReqs));
+    ok(run(C, '!ETAGS["log:a"] && !ETAGS["logc:a"] && (typeof RECS === "undefined" || !RECS["k1"])'), "应清空 records/log 相关语言缓存");
+    ok(frameMsgs.some(m => m.type === "sync" && m.reload === true && m.lang?.eff === "en"), "应通知子 frame 重拉新语言数据");
+    const ovView = el(C, "view").innerHTML;
+    has(ovView, "Job j1 failed.", "总览页应立即展示英文告警");
+    ok(!ovView.includes("任务 j1 失败"), "总览页不应残留旧中文告警");
+
+    // 连点竞态：en → zh-CN，先返回 zh-CN，晚到的 en 回包不得覆写状态也不得触发重拉
+    reqs.length = 0; postQueue.length = 0;
+    run(C, 'setLangPref("en"); setLangPref("zh-CN");');
+    await flush();
+    ok(postQueue.length === 2, "连点应先后发出两次 POST");
+    postQueue[1].resolve(mkResp(200, {lang: "zh-CN", resolved_lang: "zh-CN"}));
+    await flush();
+    const afterZh = reqs.filter(r => r.url.startsWith("overview.json")).length;
+    ok(afterZh === 1 && run(C, 'ME.lang === "zh-CN" && ME.resolved_lang === "zh-CN"'), "最新 zh-CN 回包应生效");
+    postQueue[0].resolve(mkResp(200, {lang: "en", resolved_lang: "en"}));
+    await flush();
+    ok(reqs.filter(r => r.url.startsWith("overview.json")).length === afterZh, "陈旧 en 回包不得再触发 overview.json 重拉");
+    ok(run(C, 'ME.lang === "zh-CN" && ME.resolved_lang === "zh-CN"'), "陈旧 en 回包不得覆盖 ME.lang");
+
+    // 跨标签页 storage 同步：清 ETag 并重拉 overview.json
+    reqs.length = 0;
+    run(C, 'ETAGS["overview.json"] = \'"ov-stale"\'; LANG_STO.set(LANG_STORAGE_KEY, "en"); for (const fn of winOn.storage || []) fn({type: "storage", key: "labmon_lang"});');
+    await flush();
+    const stReqs = reqs.filter(r => r.url.startsWith("overview.json"));
+    ok(stReqs.length === 1 && !stReqs[0].ifNoneMatch, "跨标签页同步后应清 ETag 并重拉 overview.json：" + JSON.stringify(stReqs));
+  });
+
+  ta("project", "#1908 项目页切语言在同结构 content_rev 下仍更新英文告警，隐藏 iframe 激活时单次重拉", async () => {
+    const zhSnap = clone(PJ);
+    zhSnap.content_rev = "rev-same";
+    zhSnap.revisions = {summary: "s1", jobs: "j1", timeline: "t1", resources: "r1"};
+    zhSnap.alerts = [{to: "user", level: "bad", page: "任务 j1 失败", msg: "任务 j1 失败"}];
+    const enSnap = clone(zhSnap);
+    enSnap.alerts = [{to: "user", level: "bad", page: "Job j1 failed.", msg: "Job j1 failed."}];
+
+    const reqs = [];
+    const postQueue = [];
+    const P1 = mkCtx(pgSrc, zhSnap, {
+      filename: "page.js",
+      path: "/p/proj-a/",
+      me: {...ADMIN_ME, via: "session", lang: "zh-CN", resolved_lang: "zh-CN"},
+      fetch: (u, opt) => {
+        const url = String(u);
+        const hdr = opt?.headers?.["If-None-Match"] || null;
+        reqs.push({url, method: opt?.method || "GET", ifNoneMatch: hdr});
+        if (url.endsWith("api/me/lang")) return new Promise(resolve => postQueue.push({resolve}));
+        if (url.includes("snapshot.json")) return Promise.resolve(mkResp(200, enSnap, '"pg-en-1"'));
+        if (url.includes("events.json")) return Promise.resolve(mkResp(200, EVN, '"ev-en-1"'));
+        return Promise.resolve(mkResp(200, {}, '"x"'));
+      },
+    });
+    P1.EV0 = EVN;
+    run(P1, 'EV = EV0; ETAGS["snapshot.json"] = \'"pg-zh-1"\'; ETAGS["events.json"] = \'"ev-zh-1"\'; render();');
+    has(app(P1), "任务 j1 失败", "初始应显示中文告警");
+
+    run(P1, 'setLangPref("en");');
+    await flush();
+    ok(!reqs.some(r => r.url.includes("snapshot.json")), "POST 完成前不得提前重拉 snapshot.json");
+    postQueue[0].resolve(mkResp(200, {lang: "en", resolved_lang: "en"}));
+    await flush();
+    const sReqs = reqs.filter(r => r.url.includes("snapshot.json"));
+    const eReqs = reqs.filter(r => r.url.includes("events.json"));
+    ok(sReqs.length === 1 && !sReqs[0].ifNoneMatch, "应清 ETag 并重拉 snapshot.json：" + JSON.stringify(sReqs));
+    ok(eReqs.length >= 1 && !eReqs[0].ifNoneMatch, "应清 ETag 并重拉 events.json：" + JSON.stringify(eReqs));
+    has(app(P1), "Job j1 failed.", "同结构键下仍应替换并渲染英文告警");
+    ok(!app(P1).includes("任务 j1 失败"), "不应残留中文告警");
+
+    // 隐藏 iframe：收到 reload: true 暂不拉取，activate 时仅发 1 次 snapshot.json 重拉
+    const hReqs = [];
+    const P2 = mkCtx(pgSrc, zhSnap, {
+      filename: "page.js",
+      embed: true,
+      path: "/p/proj-a/",
+      me: {...ADMIN_ME, via: "session", lang: "zh-CN", resolved_lang: "zh-CN"},
+      fetch: (u, opt) => {
+        const url = String(u);
+        hReqs.push({url, ifNoneMatch: opt?.headers?.["If-None-Match"] || null});
+        if (url.includes("snapshot.json")) return Promise.resolve(mkResp(200, enSnap, '"pg-en-2"'));
+        if (url.includes("events.json")) return Promise.resolve(mkResp(200, EVN, '"ev-en-2"'));
+        return Promise.resolve(mkResp(200, {}, '"x"'));
+      },
+    });
+    P2.EV0 = EVN;
+    run(P2, 'EV = EV0; ETAGS["snapshot.json"] = \'"pg-zh-2"\'; render(); lastPollOk = 0; window.projectFrame({type: "suspend"});');
+    hReqs.length = 0;
+    run(P2, 'window.projectFrame({type: "sync", lang: {pref: "en", eff: "en"}, reload: true});');
+    await flush();
+    ok(!hReqs.some(r => r.url.includes("snapshot.json")), "隐藏 iframe 收到 sync 时不应立即发请求");
+    run(P2, 'window.projectFrame({type: "activate"});');
+    await flush();
+    const hsReqs = hReqs.filter(r => r.url.includes("snapshot.json"));
+    ok(hsReqs.length === 1 && !hsReqs[0].ifNoneMatch, "激活时应清 ETag 且只发 1 次 snapshot.json 重拉：" + JSON.stringify(hsReqs));
+    has(app(P2), "Job j1 failed.", "激活后应展示英文告警");
+  });
+}
+
 module.exports = function register(ctx) {
   P = undefined;
   registerProjectOverview(ctx);
@@ -4721,4 +4868,5 @@ module.exports = function register(ctx) {
   registerProjectLiteP1B2(ctx);
   registerProjectIframeP1C(ctx);
   registerProjectEscalations1774(ctx);
+  registerProjectLangReload1908(ctx);
 };

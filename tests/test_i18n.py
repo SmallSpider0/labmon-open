@@ -149,6 +149,54 @@ class LanguageAccountTest(MediumTest):
         self.assertEqual(headers["Cache-Control"], "no-store")
         return json.loads(raw)
 
+    def test_switch_language_with_cached_project_and_overview(self):
+        from threading import Event
+        from types import SimpleNamespace
+        from labmon import projects
+
+        projects.put_config("demo", 'id = "demo"\n', owner="member")
+        proj = serve.Project("demo")
+        board = SimpleNamespace(shutdown_ev=Event(), projects={"demo": proj}, min_client_commit=None, ephemeral_urls=[], secure=False)
+        alert = collect._failure_alert({"id": "j"}, {"id": "q", "host": "h"}, "failed:j", "h 车道 2", "demo")
+        alert["to"] = "both"
+        state.save_json(proj.out / "snapshot.json", dict(id="demo", generated=1, alerts=[alert], jobs=[], lanes=[], hosts=[], groups=[]))
+        summary = dict(id="demo", title="demo", **serve._project_alert_summary([alert]))
+        state.save_json(state.state_dir() / "snapshot.json", dict(generated=time.time(), projects=[summary], hosts=[]))
+
+        def get(path, tag=None):
+            code, headers, raw = fixtures.memory_request(path, None, headers=self.headers, etag=tag, board=board)
+            self.assertEqual(code, 200, path)
+            return headers["ETag"], raw.decode() if path.endswith("/") else json.loads(raw)
+
+        paths = ["/p/demo/snapshot.json", "/p/demo/snapshot.json?lite=1", "/p/demo/resources.json", "/overview.json",
+                 "/p/demo/jobs.json", "/p/demo/events.json", "/p/demo/", "/"]
+        self.request({"lang": "zh-CN"})
+        zh = [get(path) for path in paths]
+        self.assertIn("车道 2", zh[0][1]["alerts"][0]["msg"])
+        self.request({"lang": "en"})
+        en = [get(path, old[0]) for path, old in zip(paths, zh)]
+        for old, new in zip(zh, en):
+            self.assertNotEqual(old[0], new[0])
+        for _, view in en[:2]:
+            self.assertNotRegex(json.dumps(view["alerts"], ensure_ascii=False), r"[\u4e00-\u9fff]")
+            self.assertIn("Lane 2", view["alerts"][0]["msg"])
+        self.assertNotEqual(zh[0][1]["content_rev"], en[0][1]["content_rev"])
+        self.assertEqual(en[3][1]["projects"][0]["alert_msgs"], [en[0][1]["alerts"][0]["msg"]])
+        for _, html in en[-2:]:
+            self.assertIn("Lane 2", html)
+            self.assertIn('"resolved_lang": "en"', html)
+        self.assertEqual({key[3] for key in serve._PROJ_VIEW_CACHE if key[0] == str(proj.out / "snapshot.json")}, {"zh-CN", "en"})
+
+    def test_language_alone_changes_revisions_and_validators(self):
+        viewer = users.check(self.headers, "read")
+        def signatures(lang):
+            viewer.lang = lang
+            view = serve._project_projection(dict(jobs=[], lanes=[], alerts=[]), viewer, "demo")
+            return view["content_rev"], serve._storage_response(viewer, b"{}")[2], *serve._overview_cache_parts(viewer, (1, 2, 3))
+
+        for zh, en in zip(signatures("zh-CN"), signatures("en")):
+            self.assertNotEqual(zh, en)
+
     def test_preference_round_trip(self):
         self.assertNotIn("lang", users._read()["users"]["member"])
         me = self.request()
@@ -521,3 +569,75 @@ class EnglishApiSmokeTest(MediumTest):
         self.assertIn(en_note, en_deser["page"])
         self.assertEqual(collect.localize_alert(snap["alerts"][0], "zh-CN")["page"],
                          f"任务失败：j1（{collect.NO_WAIT_NOTE}）")
+
+    def test_project_alerts_after_wait_disconnect(self):
+        from labmon import waits
+        now = 400000
+        out = fixtures.mkdtemp(self)
+        state.save_json(waits.state_file(out), dict(wait_t=now - 3600, t=now - 3600))
+        q = dict(id="q", host="h", jobs="q.txt")
+        where = "h 车道 3 train"
+        alerts = [collect._failure_alert(dict(id="j", killed=code), q, key, where, "p")
+                  for code, key in [(None, "failed:j"), (137, "killed:j")]]
+        alerts.append(collect._verify_alert(q, "v", where, "p"))
+        snap = dict(alerts=alerts, jobs=[], lanes=[])
+        row = dict(name="a", t1=now, top=[(".", 2 * collect.GIB)], b=5 * collect.GIB)
+        for count in (1, 4):
+            jobs = [dict(row, name=f"j{i}", grp=str(count), big=True, **{"with": count - 1 + (2 if count > 1 else 0)})
+                    for i in range(count)]
+            with mock.patch.object(collect, "_person_disk_burst_alert", return_value=None):
+                collect._shared_alerts({"id": "p"}, snap, {"disk": {"domain_id": "d1"}},
+                                       dict(burst=False, jobs=jobs), now, multiple=count > 1)
+        collect._no_work({"id": "p"}, snap, {}, now - 30, now)
+        snap = json.loads(json.dumps(snap))
+        with mock.patch.dict(deploy.RUNNING, {"started": 1000}):
+            collect._wait_gone({"id": "p"}, snap, out, now)
+            following = dict(alerts=[], jobs=[], lanes=[])
+            collect._wait_gone({"id": "p"}, following, out, now + 10)
+        expected = ["Lane 3 train", "137", "labmon queue retry", "5.0 GiB", "Other concurrent jobs included in this total: 2", "Experiments finished", "previous batch"]
+        items = snap["alerts"] + following["alerts"]
+        self.assertEqual(len(items), len(expected))
+        for item, fragment in zip(items, expected):
+            localized = collect.localize_alert(json.loads(json.dumps(item)), "en")
+            self.assertTrue(localized["wait_escalated"])
+            self.assertIn(fragment, localized["page"])
+            self.assertNotRegex(localized["msg"] + localized["page"], r"[\u4e00-\u9fff{}]")
+            if item["key"].endswith(":d1"):
+                self.assertIn("[d1]", localized["page"])
+                self.assertIn("4 jobs including j0, j1, j2", localized["page"])
+            if item["key"].startswith("bigwrite:"):
+                for value in ("project root", "2.0 GiB", "$LABMON_CACHE", "needs="):
+                    self.assertIn(value, localized["page"])
+
+    def test_lane_in_dependency_and_deadline_alerts(self):
+        lane = dict(id="q", label="车道 4", host="h", dep="missing", waiting="上游任务缺失", head="j")
+        snap = dict(lanes=[lane], alerts=[], jobs=[])
+        collect._lane_dep_alerts({"id": "p"}, snap, {"hcfg": {}})
+        cut = collect.host_cut_alert(lane, "h 车道 4", 2, "截止", {"borrow": {"late": True}}, {})
+        for item in [*snap["alerts"], cut]:
+            localized = collect.localize_alert(json.loads(json.dumps(item)), "en")
+            self.assertIn("Lane 4", localized["msg"])
+            self.assertNotRegex(localized["msg"] + localized.get("page", ""), r"[\u4e00-\u9fff{}]")
+        self.assertEqual(len(snap["alerts"]), 1)
+
+    def test_tuning_stays_agent_only(self):
+        from labmon import waits
+        out = fixtures.mkdtemp(self)
+        state.save_json(waits.state_file(out), dict(wait_t=396400, t=396400))
+        fit = dict(ram=32, vram=24, peak=2, sug=4, util_mean=31, give=8)
+        rows = [(dict(name="train", cpus=8), fit, "h 车道 2", "h")]
+        alerts = collect._cpu_fit_alerts({("high", "tag", "train"): rows})
+        for vram in (True, False):
+            alerts.extend(collect._ram_fit_alerts({("tag", "train"): rows}, vram=vram))
+        snap = dict(lanes=[dict(id="q", host="h", root="/work", queue="a.txt")], alerts=alerts,
+                    jobs=[dict(id="a_s1", lane="q", status="running", est_min=170, elapsed_min=340)])
+        collect._est_low_alerts(snap)
+        with mock.patch.dict(deploy.RUNNING, {"started": 1000}):
+            collect._wait_gone({"id": "p"}, snap, out, 400000)
+        self.assertEqual(len(alerts), 4)
+        for item, fragment in zip(alerts, ("cpus=4", "31%", "ram=4", "340 min")):
+            localized = collect.localize_alert(json.loads(json.dumps(item)), "en")
+            self.assertEqual(localized["to"], "agent")
+            self.assertNotIn("page", localized)
+            self.assertIn(fragment, localized["msg"])
+            self.assertNotRegex(localized["msg"], r"[\u4e00-\u9fff{}]")

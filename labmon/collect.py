@@ -886,6 +886,8 @@ def crash_wakes(hosts: list[dict], t: float) -> list[dict]:
             msg = (f"{entry['id']} 的 {h['queue']} / {h['name']} 启动后失败，已为你保留 15 分钟修复缓冲期"
                    f"至 {fmt_time(until, date=False)}（{options}）。修好后直接 labmon queue retry 即可优先续跑。"
                    f"预约 {h['id']}")
+            msg = i18n.Notice(msg, "notify.crash_hold", {"host": entry["id"], "queue": h["queue"], "job": h["name"],
+                                                           "at": fmt_time(until, date=False)})
             wakes.append(dict(key=h["id"], projects=[h["project"]], msg=msg, until=until))
     return wakes
 
@@ -1928,8 +1930,9 @@ def _state_dir_dup_alerts(snap: dict, work: dict) -> None:
         seen_st.add(st_norm)
         snap["alerts"].append(alert(
             key, "agent",
-            f"检测到 {len(uniq)} 条不同车道共用同一状态目录 {norm_path(uniq[0]['state_dir'])}：{who}。"
-            f"共用状态目录会导致 current 与完成标记互相覆盖、时间线重复显示，请用 labmon worker rm 摘除多余登记，或修改清单旁 .env 中的 QUEUE_STATE 后重新登记",
+            i18n.Notice(f"检测到 {len(uniq)} 条不同车道共用同一状态目录 {norm_path(uniq[0]['state_dir'])}：{who}。"
+                        f"共用状态目录会导致 current 与完成标记互相覆盖、时间线重复显示，请用 labmon worker rm 摘除多余登记，或修改清单旁 .env 中的 QUEUE_STATE 后重新登记",
+                        "notify.state_dir_dup", {"count": len(uniq), "path": norm_path(uniq[0]["state_dir"])}),
         ))
 
 
@@ -2107,6 +2110,21 @@ def _enrich_job_gpu(j: dict, ng: int | None, q: dict, lane: dict, pid: str, work
     return exec_host
 
 
+def _lane_location(where: str) -> str:
+    """只翻译自动编号的车道，保留主机名与自定义标签。"""
+    match = re.search(r"(?<!\S)车道 (\d+)\b", where)
+    if not match:
+        return where
+    return i18n.notice("lane_at", prefix=where[:match.start()], number=match[1], suffix=where[match.end():])
+
+
+def _verify_alert(q: dict, job: str, where: str, pid: str) -> dict:
+    queue = q.get("jobs")
+    retry = f"labmon queue retry {q['host']} {queue} --project {pid} --job {job}"
+    return alert(f"verify:{pid}:{q['id']}:{job}", "agent",
+                 i18n.notice("verify", queue=queue, job=job, where=_lane_location(where), retry=retry))
+
+
 def _failure_alert(j: dict, lane: dict, key: str, where: str, pid: str, *, detail: str | None = None, tail: str = "") -> dict:
     """物理机和原生池共用失败提示，保留车道归属供物化去重与成员裁剪。"""
     name = j["id"]
@@ -2117,7 +2135,7 @@ def _failure_alert(j: dict, lane: dict, key: str, where: str, pid: str, *, detai
     reason = f"任务被终止（退出码 {j['killed']}）" if j.get("killed") else "任务失败"
     text = f"{reason}：{name}（{where}）{detail}{tail}"
     msg = i18n.Notice(text, "notify.killed" if j.get("killed") else "notify.failed",
-                      {"job": name, "where": where, "code": j.get("killed")})
+                      {"job": name, "where": _lane_location(where), "code": j.get("killed")})
     return alert(key, "agent", msg) | {
         "host": host, "lane": lane["id"], "job": name,
     }
@@ -2300,7 +2318,9 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
     if not lane.get("paused") and not returned:
         _par_hint(q, lane, cfg, work, alerts, where)
     if lane.get("cpu_wait"):                     # 队首一直因 CPU 被挡满 10 分钟（阈值在 worker）：只报给这条车道的项目
-        alerts.append(alert(f"cpu:{q['id']}", "agent", f"{where} 因 CPU 被挡 {lane['cpu_wait'] // 60} 分钟：{lane['waiting']}"))
+        alerts.append(alert(f"cpu:{q['id']}", "agent", i18n.Notice(
+            f"{where} 因 CPU 被挡 {lane['cpu_wait'] // 60} 分钟：{lane['waiting']}", "notify.cpu_blocked",
+            {"where": _lane_location(where), "minutes": lane["cpu_wait"] // 60})))
     lane["started"] = "activity" not in raw or raw["activity"] is not None   # 从没启动过（预先登记的队列）
     plans = {j["id"]: j.get("plan") for j in jobs}      # worker 推演里的这一条（_job_times 取走，_queued_times 还要按车道排）
     ngpu_by_idx = [j.pop("ngpu", None) for j in jobs]   # 清单行声明的用卡数（#312，转由 _enrich_job_gpu 统一规约写入 gpu_n）
@@ -2311,9 +2331,7 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
         _lane_job(j, ng, q, lane, cfg, work, alerts, t, where, host_ok, hp, plans, host_art, host_is_eph, host_storage)
     for j in jobs if sv is not None else ():
         if j.get("verify"):                           # 待核验（#581）：只给实验会话，不进红色告警计数；同一行几台都看见也只有这一个 key
-            alerts.append(alert(f"verify:{cfg['id']}:{q['id']}:{j['id']}", "agent",
-                                f"共享清单 {q.get('jobs')} 的 {j['id']} 上次中断、退出结果未知（{where}），不会自动重跑：先核对它的输出，"
-                                f"要重跑执行 labmon queue retry {q['host']} {q.get('jobs')} --project {cfg['id']} --job {j['id']}"))
+            alerts.append(_verify_alert(q, j["id"], where, cfg["id"]))
     _queued_times(jobs, plans, t, cfg["id"], lane.get("par") or 1, exact=sv is not None or bool(lane.get("plan_version")))
     snap["jobs"].extend(jobs)
     work["running"] |= {f"{q['id']}/{j['id']}" for j in jobs if j["status"] == "running"}
@@ -2339,7 +2357,7 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
             # key 带主机与归还时刻（#129）：搬到别的主机、那台又还掉是新的一件；归还期间不变
             alerts.append(alert(f"returned_unfinished:{q['id']}:{q['host']}:{int(returned)}", "both",
                                 f"{left}：把这条清单 labmon worker add 到别的在用主机（车道跟着登记走，monitor.toml 不用改）",
-                                i18n.notice("returned", host=hcfg[q["host"]]["label"], queue=q["name"], count=unfinished)))
+                                i18n.notice("returned", host=hcfg[q["host"]]["label"], queue=_lane_location(q["name"]), count=unfinished)))
     elif cut_a is not None:
         alerts.append(cut_a)
     elif dead_cond and not suppressed and not any(j.get("nofit_reason") == "no_consumer" for j in jobs):
@@ -2361,7 +2379,7 @@ def _lock_dead_alert(q: dict, lane: dict, where: str, unfinished: int) -> dict:
         msg = f"{where} 的托管 worker 未运行，还有 {unfinished} 个任务没跑"
     else:
         msg = f"{where} 的队列进程不在，还有 {unfinished} 个任务没跑"
-    return alert(key, "agent", msg)
+    return alert(key, "agent", i18n.Notice(msg, "notify.lock_dead", {"where": _lane_location(where), "count": unfinished}))
 
 
 def _shared_pool_relaunching(q: dict, sv: dict, work: dict, t: float) -> float | None:
@@ -2560,9 +2578,7 @@ def _joint_limits(q: dict, lane: dict, jobs: list[dict], raw: dict, work: dict, 
                 job["blocked_why"] = why
                 confirmed += 1
         if confirmed:
-            msg = (f"{q['jobs']} 有 {confirmed} 条任务暂无符合时长要求的执行池，请核实 est_min 与同 tag/同族近期实测历史。"
-                   "若仅因长短任务混用 tag 受阻，请按实际耗时为未开跑任务细分 tag。若确实超限，请拆短任务或调整目标池。")
-            alerts.append(alert(key, "both", msg))
+            alerts.append(alert(key, "both", i18n.notice("job_limit", queue=q["jobs"], count=confirmed)))
         if len(affected) == sum(j["status"] == "queued" for j in jobs):
             lane.update(stuck="暂无符合时长要求的执行池", waiting=affected[0][1])
             lane.pop("eta_hi", None)
@@ -2810,11 +2826,13 @@ def _lane_dep_alerts(cfg: dict, snap: dict, work: dict) -> None:
             # failed/missing 从局部阻塞恶化为 0/par 整车道停摆时形成新 key 再次唤醒 labmon wait（#869）
             alerts.append(alert(
                 f"dep:{ln['id']}:{ln.get('head')}:stall:{ln['dep']}", "agent",
-                f"{where} {stall['bad_n']} 行因{kind_s}受阻（0/{stall['par']} 整条车道停摆{behind_s}）：{ln['waiting']}；{fix}",
+                i18n.Notice(f"{where} {stall['bad_n']} 行因{kind_s}受阻（0/{stall['par']} 整条车道停摆{behind_s}）：{ln['waiting']}；{fix}",
+                            "notify.dep_stall", {"where": _lane_location(where), "count": stall["bad_n"], "par": stall["par"]}),
             ) | {"lane": ln["id"]})
         else:
             # key 带队首与依赖状态（#129）：处理完这一个、下一个队首又等不来是新的一件，6 小时内也叫醒；同一个队首卡着时不变
-            alerts.append(alert(f"dep:{ln['id']}:{ln.get('head')}:{ln['dep']}", "agent", f"{where} 卡在依赖上：{ln['waiting']}") | {"lane": ln["id"]})
+            alerts.append(alert(f"dep:{ln['id']}:{ln.get('head')}:{ln['dep']}", "agent", i18n.Notice(
+                f"{where} 卡在依赖上：{ln['waiting']}", "notify.dep", {"where": _lane_location(where), "job": ln.get("head") or ln["id"]})) | {"lane": ln["id"]})
         # 混有缺失或跨项目依赖时保留独立提醒。只关联当前项目尚在场的失败任务。
         if upstream and not missing_bad and all(project == cfg["id"] for project, _ in deps):
             alerts[-1]["failed_after"] = upstream
@@ -2972,15 +2990,14 @@ def _job_progress_alerts(j: dict, al_cfg: dict, alerts: list[dict], t: float, wh
         severe = (dur_s > 0 and el >= dur_s * NOPROG_OVER_MULT) or over_s >= NOPROG_OVER_CAP_S
         tier = _silent_tier(silent_s) if severe else None
         if tier:
-            alerts.append(alert(f"noprogress:{j['id']}{run}:{tier}", "agent",
-                                f"任务 {j['id']}（{where}）已跑 {fmt_dur(el)}，超出预计 {fmt_dur(over_s)}，且日志已连续静默 {fmt_dur(silent_s)}（无有效进度更新，疑似卡死）；"
-                                "请立即通过 labmon status 核查 CPU 与日志末尾，确认卡死且不再推进时可用 labmon queue kill 受控终止并排查，避免继续阻塞依赖或同批等待"))
+            text = (f"任务 {j['id']}（{where}）已跑 {fmt_dur(el)}，超出预计 {fmt_dur(over_s)}，且日志已连续静默 {fmt_dur(silent_s)}（无有效进度更新，疑似卡死）；"
+                    "请立即通过 labmon status 核查 CPU 与日志末尾，确认卡死且不再推进时可用 labmon queue kill 受控终止并排查，避免继续阻塞依赖或同批等待")
         else:
-            alerts.append(alert(f"noprogress:{j['id']}{run}", "agent",
-                                f"任务 {j['id']}（{where}）已跑 {fmt_dur(el)}，超出预计 {fmt_dur(over_s)}，这一次的日志里一直没有有效进度更新（PROGRESS k/N，k>0），"
-                                "看板估不出它到哪了、何时跑完；先看它还在不在干活（工作台运行中任务展开看 CPU 与日志末尾），"
-                                "还没开跑的同类任务先给脚本补上随步骤推进的进度行（docs/worker.md「进度行」）"))
-        alerts[-1]["msg"] = i18n.Notice(alerts[-1]["msg"], "notify.progress", {"job": j["id"], "minutes": round(over_s / 60)})
+            text = (f"任务 {j['id']}（{where}）已跑 {fmt_dur(el)}，超出预计 {fmt_dur(over_s)}，这一次的日志里一直没有有效进度更新（PROGRESS k/N，k>0），"
+                    "看板估不出它到哪了、何时跑完；先看它还在不在干活（工作台运行中任务展开看 CPU 与日志末尾），"
+                    "还没开跑的同类任务先给脚本补上随步骤推进的进度行（docs/worker.md「进度行」）")
+        key = f"noprogress:{j['id']}{run}" + (f":{tier}" if tier else "")
+        alerts.append(alert(key, "agent", i18n.Notice(text, "notify.progress", {"job": j["id"], "minutes": round(over_s / 60)})))
     if fresh and al_cfg["log_silent_min"] and raw_silent > al_cfg["log_silent_min"] * 60:
         tier = _silent_tier(silent_s, al_cfg["log_silent_min"] * 60)
         key = f"log_silent:{j['id']}{run}:{tier}" if tier else f"log_silent:{j['id']}{run}"
@@ -3020,9 +3037,10 @@ def _par_hint(q: dict, lane: dict, cfg: dict, work: dict, alerts: list[dict], wh
               if q.get("reg_shared") else "推演按此刻的空卡与余量")
     alerts.append(alert(
         f"par:{cfg['id']}:{q['id']}:{h['par']}", "agent",
-        f"{where} 并行窗口已占满（par={h['par']}，还有 {h['left']} 行没开跑），此刻还能再放：{per}。"
-        f"要多跑就执行 labmon queue par {q['host']} {jobs} {h['n']} --project {cfg['id']} --root {root}；{gain}。"
-        f"只是估计：{caveat}，真放行照样过加行门槛（卡吃满、容器限流时不加行）"))
+        i18n.Notice(f"{where} 并行窗口已占满（par={h['par']}，还有 {h['left']} 行没开跑），此刻还能再放：{per}。"
+                    f"要多跑就执行 labmon queue par {q['host']} {jobs} {h['n']} --project {cfg['id']} --root {root}；{gain}。"
+                    f"只是估计：{caveat}，真放行照样过加行门槛（卡吃满、容器限流时不加行）",
+                    "notify.parallel", {"where": _lane_location(where), "par": h["par"], "left": h["left"], "target": h["n"]})))
 
 
 def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None, project: str | None = None,
@@ -3671,8 +3689,10 @@ def _multi_gpu_idle_alerts(hd: dict, hs: dict, st: dict, hd_gpus: list[dict], hd
             akey = f"gpu_idle:{hd['id']}:{scope_tag}:{jname}:{jsince}" if scope_tag else f"gpu_idle:{hd['id']}:{jname}:{jsince}"
             alerts.append(alert(
                 akey, "agent",
-                f"{host_tag} 任务 {jname}（{c_label}）：全部绑定卡 GPU 利用率（近 10 分钟平均，只有保活时按 0）"
-                f"已 {al_cfg['gpu_idle_min']} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%，请检查是否死锁或卡住",
+                i18n.Notice(f"{host_tag} 任务 {jname}（{c_label}）：全部绑定卡 GPU 利用率（近 10 分钟平均，只有保活时按 0）"
+                            f"已 {al_cfg['gpu_idle_min']} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%，请检查是否死锁或卡住",
+                            "notify.gpu_job_idle", {"host": hd["label"], "job": jname, "cards": c_label,
+                                                    "minutes": al_cfg["gpu_idle_min"], "util": f"{al_cfg['gpu_idle_util']:.0f}"}),
             ))
     hs["gpu_idle_jobs"] = {k: v for k, v in job_states.items() if k in live_jkeys}
     hs["gpu_idle"] = None
@@ -3721,9 +3741,12 @@ def _append_gpu_idle_alert(hd: dict, lanes: list[dict], gpu_left: dict, snap: di
                                                              "util": f"{al_cfg['gpu_idle_util']:.0f}", "count": unfinished})
         alerts.append(alert(f"gpu_idle:{hd['id']}:{since}", "both", agent_msg, page_msg))
     else:
-        alerts.append(alert(f"gpu_idle:{hd['id']}:{since}", "agent", f"{hd['label']}：还有 {unfinished} 个{'要用卡的' if any(ln.get('no_gpu') for ln in lanes) else ''}任务未完成，"
+        alerts.append(alert(f"gpu_idle:{hd['id']}:{since}", "agent", i18n.Notice(
+                            f"{hd['label']}：还有 {unfinished} 个{'要用卡的' if any(ln.get('no_gpu') for ln in lanes) else ''}任务未完成，"
                             f"GPU 利用率（近 10 分钟平均，只有保活时按 0）已 {al_cfg['gpu_idle_min']} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%"
-                            + (f"（{'；'.join(why)}）" if why else "")))
+                            + (f"（{'；'.join(why)}）" if why else ""), "notify.gpu_host_idle",
+                            {"host": hd["label"], "count": unfinished, "minutes": al_cfg["gpu_idle_min"],
+                             "util": f"{al_cfg['gpu_idle_util']:.0f}"})))
 
 
 def _worker_alerts(cfg: dict, snap: dict, hd: dict, hs: dict, st: dict | None, lanes: list[dict],
@@ -3754,8 +3777,10 @@ def _worker_alerts(cfg: dict, snap: dict, hd: dict, hs: dict, st: dict | None, l
     dr = [ln for ln in lanes if ln.get("held") == "drain" and ln.get("unfinished")]
     if dr:
         ht = max((ln.get("held_t") or 0 for ln in dr), default=0)   # 这条 drain 下的时刻（#129）：撤了再下是新的一件
-        alerts.append(alert(f"drain:{hd['id']}" + (f":{ht}" if ht else ""), "agent", f"{hd['label']} 不放新任务（{dr[0]['waiting']}），本项目还有 "
-                            f"{sum(ln['unfinished'] for ln in dr)} 个任务在等；drain 管整台主机，可能是续租预备、跑完就还或别的会话下的，看工作台的临时指令"))
+        alerts.append(alert(f"drain:{hd['id']}" + (f":{ht}" if ht else ""), "agent", i18n.Notice(
+                            f"{hd['label']} 不放新任务（{dr[0]['waiting']}），本项目还有 "
+                            f"{sum(ln['unfinished'] for ln in dr)} 个任务在等；drain 管整台主机，可能是续租预备、跑完就还或别的会话下的，看工作台的临时指令",
+                            "notify.drain", {"host": hd["label"], "count": sum(ln["unfinished"] for ln in dr)})))
     # 空闲关机风险：卡上有进程、或有任务在跑就不算空闲。任务看本项目的车道，同机别的项目的经工作台快照里 worker 的状态看
     # （刚起来还没占卡的也算）；暂停占位不算，它不占卡、只能靠保活。
     ids = {ln["id"] for ln in lanes}
@@ -3833,6 +3858,7 @@ def _cpu_fit_alerts(fits: _CpuFits) -> list[dict]:
     fits 由 _host_alerts 收集：(how, 类按什么认, 类) → [(运行中任务, cpu_fit, 在哪, 哪台)]。"""
     out = []
     for (how, by, cls), xs in fits.items():
+        names = ", ".join(x[0]["name"] for x in xs)
         if len(xs) == 1:
             subj = f"任务 {xs[0][0]['name']}（{xs[0][2]}）"
         else:                                     # 按主机车道列：本机 车道 1：a_s1、a_s2；别的主机 车道 2：a_s3
@@ -3849,19 +3875,23 @@ def _cpu_fit_alerts(fits: _CpuFits) -> list[dict]:
                 if x[3] not in best or x[1]["sug"] > best[x[3]]["sug"]:
                     best[x[3]] = x[1]
             sugs = {f["sug"] for f in best.values()}
+            advice = ", ".join(f"{host}: cpus={fit['sug']}" for host, fit in best.items())
             write = f"写 cpus={sugs.pop()}" if len(sugs) == 1 else "按主机写 " + "、".join(f"{h} 上 cpus={f['sug']}" for h, f in best.items())
             room = "；".join(_cpu_room_text(h if len(best) > 1 else "这台", f["room"]) for h, f in best.items() if f.get("room"))
             full = any(f.get("room") and f["sug"] >= f["room"]["per"] for f in best.values())   # 建议值已到每条最多能给的
             out.append(alert(f"cpu_low:{by}:{cls}", "agent",
-                             f"{subj}近 10 分钟均用 {rng('avg')}/{give} 核且卡利用率 <50%：核数可能偏少。"
-                             f"未开跑同类{write}" + (f"（{room}{'，已达上限' if full else ''}）" if room else "")
-                             + "，按 $LABMON_CPUS 设线程，在跑不必停（见 alerts.md）"))
+                             i18n.Notice(f"{subj}近 10 分钟均用 {rng('avg')}/{give} 核且卡利用率 <50%：核数可能偏少。"
+                                         f"未开跑同类{write}" + (f"（{room}{'，已达上限' if full else ''}）" if room else "")
+                                         + "，按 $LABMON_CPUS 设线程，在跑不必停（见 alerts.md）",
+                                         "notify.cpu_low", {"jobs": names, "avg": rng("avg"), "give": give.replace("、", ", "), "suggest": advice})))
         else:
             sug = max(x[1]["sug"] for x in xs)
             hint = "、".join(f"{c:g}" for c in sorted({x[0]["cpus"] for x in xs if x[0].get("cpus") is not None})) or "?"
             out.append(alert(f"cpu_high:{by}:{cls}", "agent",
-                             f"{subj}清单 cpus={hint}（给 {give} 核），1 分钟峰值仅 {rng('peak')} 核：写多了。"
-                             f"同类跑满几次后自动按实测记账，一般不必改；想立即让出核可改为 cpus={sug} 或删 cpus=，在跑不必停（见 alerts.md）"))
+                             i18n.Notice(f"{subj}清单 cpus={hint}（给 {give} 核），1 分钟峰值仅 {rng('peak')} 核：写多了。"
+                                         f"同类跑满几次后自动按实测记账，一般不必改；想立即让出核可改为 cpus={sug} 或删 cpus=，在跑不必停（见 alerts.md）",
+                                         "notify.cpu_high", {"jobs": names, "hint": hint.replace("、", ", "), "give": give.replace("、", ", "),
+                                                             "peak": rng("peak"), "suggest": sug})))
     return out
 
 
@@ -3869,6 +3899,7 @@ def _ram_fit_alerts(ram_fits: _RamFits, *, vram: bool = False) -> list[dict]:
     """手写内存或显存偏高提醒（只给实验会话）：同项目同类跨主机合并，不进工作台红点与系统通知。"""
     out = []
     for (by, cls), xs in ram_fits.items():
+        names = ", ".join(x[0]["name"] for x in xs)
         if len(xs) == 1:
             subj = f"任务 {xs[0][0]['name']}（{xs[0][2]}）"
         else:
@@ -3881,14 +3912,18 @@ def _ram_fit_alerts(ram_fits: _RamFits, *, vram: bool = False) -> list[dict]:
         if vram:
             clues = "".join(f"{r['name'] + ' ' if len(xs) > 1 else ''}独用期间平均 GPU 利用率约 {f['util_mean']:g}%。"
                             for r, f, _, _ in xs if f.get("util_mean") is not None)
+            values = ", ".join(f"{r['name']}: {f['util_mean']:g}%" for r, f, _, _ in xs if f.get("util_mean") is not None)
             out.append(alert(f"vram_high:{by}:{cls}", "agent",
-                             f"{subj}手写单卡 vram={rams} GiB，实测单卡峰值 {pk_s} GiB。{clues}"
-                             "请核对后续阶段与同族历史，再下调未开跑同类变体的 vram=。在跑任务不必停（见 alerts.md）"))
+                             i18n.Notice(f"{subj}手写单卡 vram={rams} GiB，实测单卡峰值 {pk_s} GiB。{clues}"
+                                         "请核对后续阶段与同族历史，再下调未开跑同类变体的 vram=。在跑任务不必停（见 alerts.md）",
+                                         "notify.vram_high", {"jobs": names, "hint": rams.replace("、", ", "), "peak": pk_s,
+                                                              "util": i18n.notice("vram_util", values=values) if values else ""})))
             continue
         sug = max(x[1]["sug"] for x in xs)
         out.append(alert(f"ram_high:{by}:{cls}", "agent",
-                         f"{subj}手写 ram={rams} GiB，稳定运行满 30 分钟实测峰值仅 {pk_s} GiB：提示偏高。"
-                         f"建议将未开跑同类清单下调为 ram={sug} 或删 ram=（避免影响同机排队），在跑任务不必停（见 alerts.md）"))
+                         i18n.Notice(f"{subj}手写 ram={rams} GiB，稳定运行满 30 分钟实测峰值仅 {pk_s} GiB：提示偏高。"
+                                     f"建议将未开跑同类清单下调为 ram={sug} 或删 ram=（避免影响同机排队），在跑任务不必停（见 alerts.md）",
+                                     "notify.ram_high", {"jobs": names, "hint": rams.replace("、", ", "), "peak": pk_s, "suggest": sug})))
     return out
 
 
@@ -3955,7 +3990,7 @@ def _task_notice(page: str, lane: str, rows: list[tuple], risk: dict) -> str:
     else:
         action = i18n.notice("task_running" if risk["running"] else "task_queued")
     jobs = ", ".join(r[1] for r in rows[:3]) + (f" … ({len(rows)})" if len(rows) > 3 else "")
-    return i18n.Notice(page, "notify.task", {"lane": lane, "jobs": jobs, "at": fmt_time(risk["cutoff_ts"]), "action": action})
+    return i18n.Notice(page, "notify.task", {"lane": _lane_location(lane), "jobs": jobs, "at": fmt_time(risk["cutoff_ts"]), "action": action})
 
 
 def _timed_task(j: dict) -> bool:
@@ -4006,9 +4041,9 @@ def _est_low_alerts(snap: dict) -> None:
         scope, name, tag = key
         cls = f"tag:{tag}:{name}" if tag else f"name:{name}"
         queue = lanes[job["lane"]].get("queue") or job["lane"]
-        action = (f"请调高 {count} 条未开跑同类任务的 est_min，或拆短任务。" if count else "请复核同类任务的估时。")
-        msg = (f"清单 {queue} 的 {job['id']} 手写 est_min={job['est_min']:g}，已有效运行 {job['elapsed_min']:.0f} 分钟。"
-               f"{action}在跑任务不必停。")
+        action = i18n.notice("est_pending", count=count) if count else i18n.notice("est_review")
+        msg = i18n.notice("est_low", queue=queue, job=job["id"], estimate=f"{job['est_min']:g}",
+                          elapsed=f"{job['elapsed_min']:.0f}", action=action)
         snap["alerts"].append(alert(f"est_low:{scope}:{cls}", "agent", msg))
 
 
@@ -4179,7 +4214,8 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
         art_s = f"（产物目录 {'、'.join(arts)}）" if arts else ""
         alerts.append(alert(
             f"ephemeral_dup:{cfg['id']}:{jid}", "agent",
-            f"同项目多个临时实例同时在跑任务 {jid}（{hosts_s}）{art_s}：存在云盘并发写入冲突风险，请核对并停止重复实例",
+            i18n.Notice(f"同项目多个临时实例同时在跑任务 {jid}（{hosts_s}）{art_s}：存在云盘并发写入冲突风险，请核对并停止重复实例",
+                        "notify.ephemeral_dup", {"job": jid}),
         ))
     for um in EP.unmonitored_colab(cfg["id"], t):
         extra = um["active"] - um["online"]
@@ -4246,8 +4282,7 @@ def _no_work(cfg: dict, snap: dict, glob_snap: dict, quiet: float, t: float, *, 
         # 从没跑过任务的（刚登记）不算跑空：起点每轮都是现在，不报；空了一天以上的不再报（快照里的旧任务过了保留期，起点会往前挪）
         if last and t - since < NO_WORK_WAKE_S:
             snap["alerts"].append(alert(f"no_work:{round(since)}", "agent",
-                                        f"项目从 {fmt_time(since)} 起没有活了：各车道跑空，也没有在等的任务。要接着跑就把下一批追加到各台的长期清单"
-                                        f"（先 labmon worker fit <主机> <目录> <清单> --list --project {cfg['id']} 看能开几条车道）；确实做完了不用管"))
+                                        i18n.notice("no_work", at=fmt_time(since), project=cfg["id"])))
 
 
 def recompute_view_derived_state(snap: dict, cfg: dict | None, t: float) -> None:
@@ -4311,7 +4346,7 @@ def recompute_view_derived_state(snap: dict, cfg: dict | None, t: float) -> None
 
 def dir_name(name: str) -> str:
     """项目根下一个目录在文字里的叫法（disk.project_storage 的 name）：「.」是项目根本层的文件，空串是还没拆开时的整个项目目录。页面上 dirName（page.js）同一口径。"""
-    return "项目根下的文件" if name == "." else "整个项目目录" if not name else name
+    return i18n.notice("write_root") if name == "." else i18n.notice("write_all") if not name else name
 
 
 def _legacy_disk_person(st: DK.ProjectStorage, glob_snap: dict) -> str | None:
@@ -4392,7 +4427,7 @@ def _person_disk_burst_alert(cfg: dict, snap: dict, st: DK.ProjectStorage, glob_
     msg = (head + "（来自名下共享盘其他目录或未拆分子目录，本项目单目录未超线）：请跑 labmon disk --me 排查大缓存或大中间权重，"
            "可重算缓存放 $LABMON_CACHE（用 needs= 声明），训完即评的大中间权重写本机 $LABMON_SCRATCH 并评完清理，"
            "暂停后续继续大写入的排队任务；删结果、旧 checkpoint 前先问用户")
-    return alert(f"disk_person:{pid}", "agent", msg)
+    return alert(f"disk_person:{pid}", "agent", i18n.Notice(msg, "notify.disk_person"))
 
 
 def _storage(cfg: dict, snap: dict, glob_snap: dict, t: float) -> None:
@@ -4450,12 +4485,15 @@ def _shared_alerts(cfg: dict, snap: dict, glob_snap: dict, st: DK.ProjectStorage
         if person_al is not None:
             snap["alerts"].append(person_al)
     for key, js in write_groups([j for j in st["jobs"] if j["big"] and t - j["t1"] < 86400]):
-        snap["alerts"].append(alert(f"bigwrite:{key}", "agent", write_text(js) + "：能重算的缓存放 $LABMON_CACHE（用 needs= 声明），共享盘只留数据集、代码与结果"))
+        snap["alerts"].append(alert(f"bigwrite:{key}", "agent", i18n.notice("bigwrite", usage=write_text(js))))
     if multiple:
         domain = glob_snap["disk"]["domain_id"]
         for item in snap["alerts"][start:]:
             item["key"] += ":" + domain
-            item["msg"] = f"[{domain}] {item['msg']}"
+            message = i18n.Notice(f"[{domain}] {item['msg']}", "notify.disk_domain",
+                                  {"domain": domain, "message": item.get("page") or item["msg"]})
+            item["msg"] = message
+            item["_i18n"]["msg"] = message.to_meta()
 
 
 def gb(b: float) -> str:
@@ -4474,14 +4512,16 @@ def write_groups(jobs: list[dict]) -> list[tuple[str, list[dict]]]:
     return sorted(groups.items(), key=lambda kv: -kv[1][-1]["t1"])
 
 
-def write_text(js: list[dict]) -> str:
+def write_text(js: list[dict]) -> i18n.Notice:
     """一组任务（write_groups 的一项）的写入量一句：谁跑的这段时间本项目在共享盘上净增多少、大头、同期还有几个本项目任务（bigwrite: 与 labmon disk 共用）。"""
     j, top = js[0], (js[0]["top"] or [None])[0]
-    names = "、".join(x["name"] for x in js[:3]) + (f" 等 {len(js)} 个任务" if len(js) > 3 else "")
+    names = i18n.notice_parts([x["name"] for x in js[:3]], separator="list_parts")
+    if len(js) > 3:
+        names = i18n.notice("write_names", names=names, count=len(js))
     more = max(cast(int, x["with"]) for x in js) - (len(js) - 1)
-    return (f"{names} 跑的这段时间本项目在共享盘上净{'增' if j['b'] >= 0 else '减'} {gb(abs(j['b']))} GiB"
-            + (f"，大头 {dir_name(top[0])} +{gb(top[1])} GiB" if top and top[1] > 0 else "")
-            + (f"（同期还有 {more} 个本项目任务，一起算在内）" if more > 0 else ""))
+    largest = i18n.notice("write_top", path=dir_name(top[0]), size=gb(top[1])) if top and top[1] > 0 else ""
+    return i18n.notice("write_up" if j["b"] >= 0 else "write_down", names=names, size=gb(abs(j["b"])),
+                       top=largest, more=i18n.notice("write_more", count=more) if more > 0 else "")
 
 
 TUNING_ALERT_PREFIXES = ("vram_high:", "ram_high:", "cpu_high:", "est_low:")
@@ -4489,7 +4529,7 @@ NO_WAIT_NOTE = i18n.notice("wait_note")
 NO_WORK_UNATTACHED_PAGE = i18n.notice("finished")
 
 
-def _prev_no_work_page(since: float) -> str:
+def _prev_no_work_page(since: float) -> i18n.Notice:
     """上一批跑完仍未送达会话。"""
     return i18n.notice("previous", at=fmt_time(since))
 
@@ -4612,7 +4652,9 @@ def _wait_gone(cfg: dict, snap: dict, out_dir: Path, t: float, glob_snap: dict |
         if (pnw_key and pnw_key not in cur_keys and isinstance(pnw_since, (int, float))
                 and not WT.alert_delivered(st, pnw_key, t)):
             snap["alerts"].append(
-                alert(pnw_key, "agent", str(pnw.get("msg") or f"上一批实验于 {fmt_time(float(pnw_since))} 跑完"))
+                alert(pnw_key, "agent", i18n.Notice(
+                    str(pnw.get("msg") or f"上一批实验于 {fmt_time(float(pnw_since))} 跑完"),
+                    "notify.batch_done", {"at": fmt_time(float(pnw_since))}))
                 | {"prev_no_work_since": float(pnw_since)}
             )
     has_real_active, proj_paused = _project_work_state(cfg, snap, glob_snap, t)
@@ -4694,7 +4736,7 @@ def host_cut_alert(q: dict, where: str, unfinished: int, waiting: str, hd: dict,
     - 外租短租主机（caps.platform_ops == 'remind' 且 caps.deadline，非借来）：发 host_cut:<车道>:<主机>[:<到期时刻>]；
     - SCM 预备续租截止（续租后主机还会回来）：返回 None。"""
     head = f"{where} 还有 {unfinished} 个任务不会在这台放行：{waiting}"
-    params = {"where": where, "count": unfinished}
+    params = {"where": _lane_location(where), "count": unfinished}
     bw = hd.get("borrow") or {}
     if bw.get("late"):
         ep = f"{q['host']}:{round(bw['since'])}" if bw.get("since") else q["host"]
@@ -4774,6 +4816,9 @@ def localize_alert(item: dict, lang: str) -> dict:
             out["msg"] = i18n.render_meta(meta["msg"], lang, out["msg"])
         if "page" in meta and isinstance(out.get("page"), str):
             out["page"] = i18n.render_meta(meta["page"], lang, out["page"])
+            # 只有页面摘要可翻译时，英文快照复用摘要，保留落盘的会话操作原文。
+            if "msg" not in meta:
+                out["msg"] = out["page"]
     return out
 
 
@@ -5193,9 +5238,10 @@ def _emit_skew_alerts(snap: dict, work: dict) -> None:
             why = f"近 {sk['prog_n']} 次已完成样本中 {sk['skew_n']} 次出现进度刻度失衡或尾部瞬跳（运行期线性外推偏大约 {mp:.1f}×）"
         snap["alerts"].append(alert(
             f"progress_skew:{lane_id}:{cls}", "agent",
-            f"{where} 的同类任务 {cls} {why}，导致线性 ETA 显著高估（看板已按历史实测自动夹逼）。"
-            "请调整脚本的 PROGRESS k/N 刻度使其与真实墙钟耗时大致同权，轻收尾/验证/导出折叠为 1–2 步"
-            "（见 skills/lab-experiments/lists.md「Progress lines (required)」）；连续跑完 2 条正常样本后本提醒自动解除"))
+            i18n.Notice(f"{where} 的同类任务 {cls} {why}，导致线性 ETA 显著高估（看板已按历史实测自动夹逼）。"
+                        "请调整脚本的 PROGRESS k/N 刻度使其与真实墙钟耗时大致同权，轻收尾/验证/导出折叠为 1–2 步"
+                        "（见 skills/lab-experiments/lists.md「Progress lines (required)」）；连续跑完 2 条正常样本后本提醒自动解除",
+                        "notify.progress_skew", {"where": _lane_location(where), "group": cls})))
 
 
 def _segment_eta(pr: Sequence[int] | None, samples: Sequence[Sequence[float]], seg: dict | None, el: float, floor: float | None, is_multi: bool, t: float,

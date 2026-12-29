@@ -135,7 +135,7 @@ function sendFrame(f, msg, {allowDestroying = false} = {}) {
     }
     if (msg.type === "suspend") { w.setActive?.(false); return true; }
     if (msg.type === "sync") {
-      if (msg.lang) w.langSyncFromParent?.(msg.lang.pref, msg.lang.eff);
+      if (msg.lang) w.langSyncFromParent?.(msg.lang.pref, msg.lang.eff, !!msg.reload);
       if (msg.theme) themeSyncFrame(f);
       return true;
     }
@@ -1779,7 +1779,7 @@ function syncAvatarFromSnap() {
     if (ACC.me) ACC.me = {...ACC.me, avatar_v: nextV};
   }
 }
-let overviewReads = 0, overviewSeq = 0, overviewApplied = 0, grabPollPending = false;
+let overviewReads = 0, overviewSeq = 0, overviewApplied = 0, grabPollPending = false, overviewForceRender = false;
 // 乐观更新后抬高水位并清 ETag，防在途旧 poll 回包把刚移出的项目刷回
 function invalidateOverviewPoll() {
   overviewSeq = overviewApplied = Math.max(overviewSeq, overviewApplied) + 1;
@@ -1850,12 +1850,14 @@ async function poll(signal, grabOnly = false) {
     if (OFFLINE !== was || PENDING) render(false);
     return;
   }
+  const wantForceRender = overviewForceRender;
+  overviewForceRender = false;
   const nextInvCnt = typeof D.colab_invitation_count === "number" ? D.colab_invitation_count : null;
   const invChanged = nextInvCnt !== colabInvCnt;
   if (typeof colabSyncInvitationsFromSnap === "function") colabSyncInvitationsFromSnap(colabInvCnt);
   const annChanged = JSON.stringify([D.announcements ?? null, D.announcements_all ?? null]) !== annSnap;
   const occMetaChanged = JSON.stringify(D.occ_meta ?? null) !== occMetaSnap;
-  if (D.generated !== gen || JSON.stringify(D.archived) !== archived || JSON.stringify(D.projects) !== projects || JSON.stringify(D.my_colab ?? null) !== myColab || JSON.stringify(D.colab_pools ?? null) !== colabPools || invChanged || JSON.stringify(D.avatars ?? null) !== avatars || JSON.stringify(D.reports_summary ?? null) !== repSum || annChanged || occMetaChanged || OFFLINE !== was || ME !== me || PENDING) render(false);     // PENDING：上一次被挡住没画（选区放久了也照画，见 editing）
+  if (wantForceRender || D.generated !== gen || JSON.stringify(D.archived) !== archived || JSON.stringify(D.projects) !== projects || JSON.stringify(D.my_colab ?? null) !== myColab || JSON.stringify(D.colab_pools ?? null) !== colabPools || invChanged || JSON.stringify(D.avatars ?? null) !== avatars || JSON.stringify(D.reports_summary ?? null) !== repSum || annChanged || occMetaChanged || OFFLINE !== was || ME !== me || PENDING) render(false);     // PENDING：上一次被挡住没画（选区放久了也照画，见 editing）
 }
 async function ackNoWorkClick(btn) {
   const pid = btn?.dataset?.pid || "", key = btn?.dataset?.key || "";
@@ -1913,12 +1915,30 @@ async function collectNow(fresh, targetPid) {
   });
 }
 announceBind(() => { if (setTop(topbar(route()))) tipCheck(); });
-langBind((pref, eff) => {
+langBind((pref, eff, opts) => {
   SIDE_LAST = ""; TAB_LAST = ""; TOP_LAST = ""; LAST = "";
   FRAME_SNAP.clear();
   if (typeof helpTipClose === "function") helpTipClose();
+  const wantReload = !!(opts?.reload && LIVE);
   for (const f of frameNodes()) {
-    sendFrame(f, {type: "sync", lang: {pref, eff}});
+    sendFrame(f, {type: "sync", lang: {pref, eff}, ...(wantReload ? {reload: true} : {})});
+  }
+  if (wantReload) {
+    invalidateOverviewPoll();
+    overviewForceRender = true;
+    if (typeof RECS !== "undefined" && RECS) {
+      for (const k of Object.keys(RECS)) { delete RECS[k]; etagClear("recs:" + k); }
+    }
+    if (typeof ETAGS !== "undefined" && ETAGS) {
+      for (const k of Object.keys(ETAGS)) {
+        if (k.startsWith("log:") || k.startsWith("logc:")) delete ETAGS[k];
+      }
+    }
+    const cur = route();
+    if (cur.kind === "log" && typeof logLoad === "function" && typeof LOG !== "undefined" && LOG) {
+      logLoad(cur.f || {}, "");
+    }
+    poll();
   }
   render(false);
   if (typeof helpRefreshMountedIntros === "function") helpRefreshMountedIntros(eff);

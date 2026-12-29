@@ -288,7 +288,7 @@ def _pack_response(raw: bytes, *, etag_base: str | None = None, weak: bool = Fal
 
 def _storage_response(who: U.Ident, raw: bytes) -> _Packed:
     """内容未变但查看者、归属或权限代次变化时，旧 ETag 同样失效。"""
-    scope = repr((who.name, who.role, who.view_scope, _perm_sig(who=who, for_etag=True))).encode()
+    scope = repr((who.name, who.role, who.lang, who.view_scope, _perm_sig(who=who, for_etag=True))).encode()
     return _pack_response(raw, etag_base=hashlib.sha256(scope + raw).hexdigest()[:24])
 
 
@@ -306,6 +306,7 @@ def _overview_cache_parts(who: U.Ident, snap_sig: tuple[int, int, int]) -> tuple
     hf = hosts_file()
     lkey = (str(sd), str(hf), who.name, who.role, who.lang, who.view_scope)
     ver = (
+        who.lang,
         snap_sig,
         AN.cache_sig(),
         file_sig(hf),
@@ -432,7 +433,7 @@ def _overview_packed(who: U.Ident, overview: Overview | None = None, *, need: _S
 
 def _project_scope(viewer: U.Ident, pid: str) -> tuple:
     """展示版本不包含凭据、全局队列代次或其他账号的变化。"""
-    return viewer.name, viewer.role, sorted(viewer.scopes), U.owner_of(pid), CLP.viewer_pools_sig(viewer)[1:]
+    return viewer.name, viewer.role, viewer.lang, sorted(viewer.scopes), U.owner_of(pid), CLP.viewer_pools_sig(viewer)[1:]
 
 
 def _project_projection(snap: dict, viewer: U.Ident, pid: str) -> dict:
@@ -493,22 +494,26 @@ def _proj_snap_entry(proj: "Project", viewer: U.Ident, *, kind: str = "snapshot.
     pending: list[dict] = []
     pending_sig: tuple = ()
 
+    def _view_version(u: U.Ident) -> tuple:
+        return (file_sig(path), u.lang, _perm_sig(who=u, include_queue=True), U.owner_of(proj.id),
+                u.scopes, AN.cache_sig(u), pending_sig)
+
     def _parts(u: U.Ident) -> tuple[tuple, tuple] | None:
         nonlocal pending, pending_sig
         U.need_project_read(u, proj.id)
         pending = ES.rows(proj.out, only_open=True)
         # 待办字段均为标量，补推只改投递结果也要刷新快照。
         pending_sig = tuple(tuple(item.items()) for item in pending)
-        sig = file_sig(path)
-        if sig is None:
+        version = _view_version(u)
+        if version[0] is None:
             return None
-        # 只有事件接口依赖总览占用。分页条件放入版本，同一查看者翻页只覆盖上一页。
+        # 分页条件放入版本，同一查看者翻页只覆盖上一页。
         key = (str(path), u.name, u.role, u.lang, u.view_scope, kind)
-        return key, (sig, _perm_sig(who=u, include_queue=True), U.owner_of(proj.id), u.scopes, AN.cache_sig(u), pending_sig, tuple(query.items()) if query else None)
+        return key, (*version, tuple(query.items()) if query else None)
 
     def _build(u: U.Ident) -> tuple[_Packed, str | None] | None:
         vkey = (str(path), u.name, u.role, u.lang, u.view_scope)
-        vver = (file_sig(path), _perm_sig(who=u, include_queue=True), U.owner_of(proj.id), u.scopes, AN.cache_sig(u), pending_sig)
+        vver = _view_version(u)
         if vver[0] is None:
             return None
         view = _ver_cache_get(_PROJ_VIEW_CACHE, vkey, vver)
@@ -521,8 +526,7 @@ def _proj_snap_entry(proj: "Project", viewer: U.Ident, *, kind: str = "snapshot.
             except ValueError:
                 # 已解析但无法投影的快照同样不可用，绝不将基础数据打包下发。
                 return None
-            vver_after = (file_sig(path), _perm_sig(who=u, include_queue=True), U.owner_of(proj.id), u.scopes, AN.cache_sig(u), pending_sig)
-            if vver_after == vver:
+            if _view_version(u) == vver:
                 _ver_cache_put(_PROJ_VIEW_CACHE, vkey, vver, view, _PROJ_VIEW_CACHE_MAX)
         payload = view
         tag = None
@@ -3701,7 +3705,7 @@ class Handler(BaseHTTPRequestHandler):
         self._page_version = snapshot.bundle.ui_version
         shell_sig = C.asset_sig(snapshot)
         hkey = ("overview", str(state_dir()), str(hosts_file()), who.name, who.role, self.entry, self._lang)
-        hver = (packed[2], me_sig, shell_sig)
+        hver = (self._lang, packed[2], me_sig, shell_sig)
         hpacked = _ver_cache_get(_HTML_CACHE, hkey, hver)
         if hpacked is None:
             html = C.fill_raw(C.render_page_raw("overview.html", _packed_raw(packed).decode("utf-8"), asset_prefix="assets/", snapshot=snapshot, lang=self._lang), "ME", me_json)
@@ -3874,14 +3878,14 @@ class Handler(BaseHTTPRequestHandler):
             rec_sig = project_events_sig(proj.id, ev_hosts, include_usage=(days > 7))
             vis_lkey, vis_ver = _vis_cache_parts(u, ov_sig)
             ekey = (vis_lkey, proj.id, str(proj_snap_path), days_key)
-            return ekey, (ps_sig, rec_sig, vis_ver)
+            return ekey, (u.lang, ps_sig, rec_sig, vis_ver)
 
         def _build(u: U.Ident) -> _Packed:
             U.need_project_read(u, proj.id)
             out_ev = proj_events(proj, days=days, who=u)
             out_ev.update(U.project_permissions(u, proj.id))
             raw = json.dumps(U.observation(out_ev), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            return _pack_response(raw)
+            return _storage_response(u, raw)
 
         packed, _ = _ver_cache_load(
             _EVENTS_RESP_CACHE, _EVENTS_RESP_CACHE_MAX, who, _parts, _build,
@@ -3920,7 +3924,7 @@ class Handler(BaseHTTPRequestHandler):
         self._page_version = snapshot.bundle.ui_version
         shell_sig = C.asset_sig(snapshot)
         hkey = ("page", str(proj.out / "snapshot.json"), who.name, who.role, self.entry, self._lang)
-        hver = (packed[2], title, me_sig, shell_sig)
+        hver = (self._lang, packed[2], title, me_sig, shell_sig)
         hpacked = _ver_cache_get(_HTML_CACHE, hkey, hver)
         if hpacked is None:
             html = C.fill_raw(C.render_page_raw("page.html", _packed_raw(packed).decode("utf-8"), title=title, asset_prefix="../../assets/", snapshot=snapshot, lang=self._lang), "ME", me_json)

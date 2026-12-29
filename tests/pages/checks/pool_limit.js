@@ -33,6 +33,7 @@ module.exports = function register(ctx) {
     const A = accCtx(structuredClone(snap), me, hash);
     run(A, "POSTED = []; collectNow = () => {};");
     A.fetch = (u, o) => {
+      if (String(u).startsWith("overview.json")) return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => structuredClone(snap)});
       if (u.startsWith("api/pools/options")) return Promise.resolve({ok: true, status: 200, json: async () => structuredClone(OPTS)});
       if (u === "api/pools/expand/preview") return Promise.resolve({ok: true, status: 200, json: async () => structuredClone(PEX_LIM)});
       const body = o?.body ? JSON.parse(o.body) : null;

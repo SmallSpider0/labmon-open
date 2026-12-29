@@ -115,7 +115,7 @@ function rebindProjectStores(projectId, title = "") {
 let FRAME_DESTROYED = false;
 let FRAME_GEN = 0;
 let FRAME_AC = typeof AbortController === "function" ? new AbortController() : null;
-const PENDING_SYNC = {lang: null, theme: false};
+const PENDING_SYNC = {lang: null, reload: false, theme: false};
 const PG_LISTENERS = [];
 const PG_TIMERS = new Set();
 function onPage(target, type, fn, opt) {

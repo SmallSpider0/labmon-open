@@ -97,6 +97,13 @@ class SettingsTest(JointBase, SmallTest):
         self.assertEqual(notices[0]["key"], "job_limit:lane")
         for part in ("q 有 1 条任务", "est_min", "同 tag/同族近期实测历史", "仅因长短任务混用 tag", "未开跑任务细分 tag", "拆短任务或调整目标池"):
             self.assertIn(part, notices[0]["msg"])
+        english = collect.localize_alert(notices[0], "en")["msg"]
+        for part in ("est_min", "separate tags", "split them", "different pool"):
+            self.assertIn(part, english)
+        self.assertNotRegex(english, r"[\u4e00-\u9fff{}]")
+        page, meta = collect._wait_gone_page(json.loads(json.dumps(notices[0])), is_nw=False)
+        upgraded = dict(notices[0], page=page, _i18n=dict(notices[0]["_i18n"], page=meta))
+        self.assertIn(english, collect.localize_alert(upgraded, "en")["page"])
         st["max_job_min"] = 45
         self.assertFalse(cycle(3)[1])
         self.assertFalse(work["joint_nofit"])
