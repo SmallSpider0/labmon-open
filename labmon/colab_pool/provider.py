@@ -10,8 +10,8 @@ from .. import store as DB
 from .. import util
 from ..records import log_events
 
-from .guard import guard_view, provider_health, supply_blocked, rescue_notice, result_release_decision
-from .attempts import may_have_started, _occupied_identities, _enter_releasing_in_tx, confirm_instance_stopped
+from .guard import guard_view, provider_health, supply_blocked, rescue_notice, release_permit, freeze_card
+from .attempts import may_have_started, _occupied_identities, confirm_instance_stopped
 from .model import (
     manual_stop_conflict, session_changes_blocked, session_conflict, stop_kind,
     _grab_already_delivered, _withdraw_unclaimed, _session_matches_targets, card_slots, slot_items, GRAB_LAUNCH_FAIL_TRIP, _has_provider_baseline, _json_loads_dict, _mapping_or_empty, _mem_watermark,
@@ -166,7 +166,7 @@ def _rollback_launch_reservation(
     reason: str,
     launch_op_id: str | None = None,
 ) -> None:
-    """当 ephemeral.register_agent 失败时回滚预留租约：保留原 idle_since 绝不续命，连续 3 次失败即转 releasing 停卡并告警（P1-N05）。"""
+    """当 ephemeral.register_agent 失败时回滚预留租约：保留原 idle_since 绝不续命，连续 3 次失败冻结复核并告警（P1-N05）。"""
     events: list[dict[str, Any]] = []
     notify_msg: tuple[str, str] | None = None
     with DB.colab_write_tx("回滚失败的 Colab 热卡启动预留") as conn:
@@ -195,11 +195,7 @@ def _rollback_launch_reservation(
                 card.pop("launch_deadline", None)
                 card.pop("process_started", None)
                 if fails >= GRAB_LAUNCH_FAIL_TRIP:
-                    _enter_releasing_in_tx(
-                        pid, owner, sname, card, grab, now,
-                        reason=f"注册临时 Agent 连续失败 {fails} 次（{reason}），自动熔断停卡止损",
-                        events=events,
-                    )
+                    freeze_card(card, "register_failed", f"注册 Agent 连续失败 {fails} 次，待核对实例")
                     notify_msg = (owner, notice("register", pool=pid, session=sname, count=fails, reason=reason))
                 else:
                     card["state"] = "warm_idle"
@@ -504,7 +500,8 @@ def _command_matches_card(card, payload):
 
 
 def _launch_admitted(pid, oid, sname, payload, now, defer, *, claim=False):
-    """冷启签发前与返回前复核预约，未执行的禁用实例走两阶段释放。"""
+    """冷启签发前与返回前复核预约，未执行的禁用实例冻结复核。"""
+    event = None
     with DB.colab_write_tx("复核 Colab 启动预约") as conn:
         pool = conn.execute(f"{_POOL_SELECT} WHERE pool_id=?", (pid,)).fetchone()
         if not pool or not LS.primary():
@@ -523,23 +520,26 @@ def _launch_admitted(pid, oid, sname, payload, now, defer, *, claim=False):
                     and oid not in (agent.provider_status(pid, t=now).get("inflight_ops") or ())
                     and not card.get("process_started") and not card.get("identity_conflict")
                     and not card.get("sync_failed") and card.get("result_state") not in ("pending", "failed")):
-                # 只准备过输入，没有要交付的结果。保留实例身份供停卡对账。
                 drive_plan.clear(card)
-                conn.execute("UPDATE colab_leases SET state='releasing' WHERE lease_id=? AND job_id IS NULL AND state='active'",
-                             (card["lease_id"],))
-                card["result_state"] = "not_required"
-                _enter_releasing_in_tx(pid, pool[1], sname, card, grab, now, reason="启动前池允许档位已变更", events=[])
+                conn.execute("UPDATE colab_leases SET state='released', released_at=? WHERE lease_id=? AND job_id IS NULL AND state='active'",
+                             (now, card["lease_id"]))
+                card.update(result_state="not_required", job_id=None, attempt_id=None)
+                card.pop("pending_job", None)
+                freeze_card(card, "target_revoked", "允许档位已变更，已取消启动并保留实例")
                 _save_grab_in_tx(conn, pid, ps, grab, now)
-            return False
-        if not _provider_admitted(conn, pid, now, ps, card.get("submitted_by"), defer, card=card):
-            return False
-        if claim:
-            card["launch_claimed"] = oid
-            _save_grab_in_tx(conn, pid, ps, grab, now)
-        return True
+                event = dict(kind="grab", host=pid, who=pool[1], msg=card["reconcile_reason"])
+        elif _provider_admitted(conn, pid, now, ps, card.get("submitted_by"), defer, card=card):
+            payload["idle_release_s"] = pool[8]
+            if claim:
+                card["launch_claimed"] = oid
+                _save_grab_in_tx(conn, pid, ps, grab, now)
+            return True
+    if event:
+        log_events([event], now)
+    return False
 
 
-def _materialize_stop(pid, grab, card, sname, oid, out, now, defer_frozen):
+def _materialize_stop(pid, grab, card, sname, oid, out, now, defer_frozen, idle_s):
     """停卡重投也要按当前卡核对交付、归属与手动标记。"""
     from .. import agent
     payload = out["payload"]
@@ -554,12 +554,16 @@ def _materialize_stop(pid, grab, card, sname, oid, out, now, defer_frozen):
     if stop_kind(payload) == "delivery_expired":
         return None
     if not sname:
-        return out
+        return None
     # 仅当目标热卡仍处于 releasing 且当前 stop_op_id 精确匹配时才放行投递；若热卡已删或已换新 stop_op_id 则作废过时指令
     if not isinstance(card, Mapping) or card.get("state") != "releasing" or not oid or card.get("stop_op_id") != oid:
         return None
-    if (not is_pool_owned_session(sname, grab, pool_id=pid) or stop_kind(card) == "delivery_expired"
-            or result_release_decision(card, now=now) != "allow"):
+    kind = release_permit(card, grab, now, idle_s=idle_s)
+    if not is_pool_owned_session(sname, grab, pool_id=pid) or not kind:
+        return None
+    if kind != "manual" and is_pool_dispatch_frozen(pid, t=now):
+        if defer_frozen:
+            raise DispatchFrozen
         return None
     if session_changes_blocked(agent.provider_status(pid, t=now), grab, pid):
         if defer_frozen:
@@ -569,7 +573,7 @@ def _materialize_stop(pid, grab, card, sname, oid, out, now, defer_frozen):
         with DB.colab_read_conn() as conn:
             if conn is None or _occupied_identities(conn, pid).intersection((card.get("host_id"), card.get("instance_id"))):
                 return None
-    payload["release_kind"] = stop_kind(card)
+    payload.update(release_kind=kind, idle_release_s=idle_s)
     if card.get("vm_launch_op_id"):
         payload["vm_launch_op_id"] = card["vm_launch_op_id"]
     return out
@@ -617,17 +621,16 @@ def materialize_provider_command(
                                             claim=delivery is not None, **(delivery or {}))
         return out if admitted else None
     with DB.colab_read_conn() as conn:
-        row = _provider_row(conn, pid) if conn is not None else None
+        row = conn.execute(f"{_POOL_SELECT} WHERE pool_id=?", (pid,)).fetchone() if conn is not None else None
     if row is None:
         return None
-    ps = _json_loads_dict(row[0])
-    grab = _norm_colab_grab(ps.get("grab"))
+    ps, grab = _pool_grab(row)
     sname = str(payload.get("session_name") or "").strip()
     card = grab["warm_cards"].get(sname)
     if payload.get("pool_id", pid) != pid or (card and not _command_matches_card(card, payload)):
         return None
     if op == "stop":
-        return _materialize_stop(pid, grab, card, sname, oid, out, now, defer_frozen)
+        return _materialize_stop(pid, grab, card, sname, oid, out, now, defer_frozen, row[8])
     if grab.get("lease_frozen"):
         return None
     # op == "launch_worker"：仅在对应热卡仍处于 launching 且 op_id 精确匹配时才在内存签发临时 agent_token 并绑定 expected_launch_op_id（铁律 2 / P0-Q04）

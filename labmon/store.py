@@ -1426,11 +1426,16 @@ def _settle_pending_usage_in_tx(conn: sqlite3.Connection) -> int:
 INFLIGHT_GRAB_STATES = frozenset({"submitting", "running", "handoff", "needs_reconcile"})
 
 
+def launch_reserved(card):
+    """启动结果未明的冻结卡仍占用原任务和队列名额。"""
+    return card.get("state") == "launching" or (card.get("state") == "reconcile_hold" and card.get("pending_job") is not None)
+
+
 def launching_job_ids(grab: Mapping[str, Any]) -> set[int]:
     """返回当前所有处于 launching 启动中热卡预占的 job_id 集合。"""
     out: set[int] = set()
     for card in (grab.get("warm_cards") or {}).values():
-        if isinstance(card, Mapping) and card.get("state") == "launching":
+        if isinstance(card, Mapping) and launch_reserved(card):
             pj = card.get("pending_job")
             if isinstance(pj, Mapping) and isinstance(pj.get("job_id"), int):
                 out.add(int(pj["job_id"]))
@@ -1470,10 +1475,8 @@ def colab_job_hints(job: JsonRow) -> JsonRow:
     hints = {
         k: job.get(k) for k in (
             "ngpu", "vram", "ram", "tag", "excl", "share_gpu",
-            "est_min", "cpus", "io", "gpu", "high_mem", "timeout_min", "max_cu",
-            "needs", "deps", "deps_any",
-        )
-        if job.get(k) is not None
+            "est_min", "cpus", "io", "gpu", "high_mem", "timeout_min", "max_cu", "needs", "deps", "deps_any",
+        ) if job.get(k) is not None
     }
     if job.get("gpu_conflict"):
         return {"invalid_resources": "gpu= 重复或与卡数冲突", "ngpu": 1}

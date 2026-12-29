@@ -241,7 +241,7 @@
 | 229 | Colab 池互信热卡连续复用 | `colab_pool/leases.py` / `attempts.py` | [→](concepts/colab.md#c229) |
 | 230 | Colab 池成员权重、公平选单 | `colab_pool/schedule.py` / `pools.py` | [→](concepts/colab.md#c230) |
 | 231 | Colab 池并发探测 | `colab_cli.classify_error`、`colab_pool/grab.py` | [→](concepts/colab.md#c231) |
-| 232 | Colab 供给健康、交付与释卡 | `colab_pool/guard.py`、`model.stop_kind`、`colab_vm_guard.py`、`colab.js:colabSupplyMeta` | [→](concepts/colab.md#c232) |
+| 232 | Colab 供给健康与释卡 | `colab_pool.guard.release_permit`、`model.stop_kind`、`colab_vm_guard.py`、`colab.js:colabSupplyMeta` | [→](concepts/colab.md#c232) |
 | 233 | Colab 池成员邀请确认制 | `colab_pool/sharing.py`、`colab.js`（`colabDriveSetupMeta`、`colabDriveShareMeta`） | [→](concepts/colab.md#c233) |
 | 234 | Colab 池三段 Drive 同步与回执确认 | `drive_plan.py`、`attempts.attempt_origin`、`sync._assignment_plan`、`AutoSync._authorization_failure` | [→](concepts/colab.md#c234) |
 | 235 | 全站唯一共用可拖动时间轴组件与统一抢卡巡检间隔 | `common.js`，公共样式 `overview.css` | [→](concepts/ui.md#c235) |

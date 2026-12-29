@@ -1219,7 +1219,7 @@ def stop_kind(record: Mapping[str, Any]) -> str:
         "结果抢救硬窗届满，交付未确认，执行止损", "共享槽结果抢救期满", "结果抢救期满"
     ):
         return "delivery_expired"
-    return "automatic"
+    return record["release_kind"] if record.get("release_kind") in ("idle", "lifetime", "orphan") else "automatic"
 
 
 def _queue_outbox_in_tx(
@@ -1558,6 +1558,16 @@ def job_hardware_matches(job, card):
     # 仅查询池规格的高内存能力时也接受固定高内存 TPU。队列任务已有候选档位。
     memory_only = targets is None and hints.keys() == {"high_mem"} and bool(hints["high_mem"])
     return _hardware_matches(hints, card, memory_only=memory_only)
+
+
+def card_born_at(card):
+    """手工卡建档只代表收编，只有自动申请的存量卡可沿用建档时间。"""
+    return card.get("born_at") or card.get("started_at") or (None if card.get("adopted") else card.get("created_at"))
+
+
+def _card_end(card):
+    from .. import ephemeral as EP
+    return EP.ttl_end(card_born_at(card))
 
 
 def effective_idle_release_s(card: Mapping[str, Any], pool_idle_release_s: int) -> int:
@@ -2001,7 +2011,7 @@ def _launching_queue_counts(grab: Mapping[str, Any]) -> dict[int, int]:
     """统计每条队列当前处于 launching 预占状态的任务数（计入队列 par 上限）。"""
     out: dict[int, int] = {}
     for card in (grab.get("warm_cards") or {}).values():
-        if isinstance(card, Mapping) and card.get("state") == "launching":
+        if isinstance(card, Mapping) and DB.launch_reserved(card):
             pj = card.get("pending_job")
             if isinstance(pj, Mapping) and isinstance(pj.get("queue_id"), int):
                 qid = int(pj["queue_id"])
@@ -2127,12 +2137,17 @@ def project_vm_identity(vm):
 def detach_stopped_slots(vm):
     """撤销整机所有任务绑定，保留供给端核对物理停机所需的身份。"""
     identity = project_vm_identity(vm)
+    releasing = vm.get("state") == "releasing" and vm.get("stop_op_id")
     for key in _SLOT_FIELDS:
         vm.pop(key, None)
     vm.pop("slot_states", None)
     vm.pop("append_cancel", None)
-    vm.update(state="releasing", cleaned_attempt_id=identity["attempt_id"],
-              lease_id=identity["lease_id"], lease_gen=identity["lease_gen"])
+    # 实例关闭回执仅撤销槽位。未登记停卡时等待平台列表确认消失。
+    if releasing:
+        vm["state"] = "releasing"
+    else:
+        vm.update(state="reconcile_hold", hold_from="stopped", reconcile_reason="实例已关闭，待核对平台会话")
+    vm.update(cleaned_attempt_id=identity["attempt_id"], lease_id=identity["lease_id"], lease_gen=identity["lease_gen"])
 
 
 def remove_cleaned_slot(card, slot):

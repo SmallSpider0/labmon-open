@@ -3246,7 +3246,7 @@ module.exports = function register(ctx) {
       "「热卡保留」必须紧跟并发上限位于主区");
     const keepSeg = hDef.slice(keepStart, hDef.indexOf('data-cedfold="cu_guard"'));
     ok(!keepSeg.includes("<select"), "「热卡保留」不得使用原生 <select>");
-    for (const lbl of ["热卡保留", "10 分", "1 小时", "6 小时", "24 小时", "自定义", "仅控制无任务空闲后的自动释卡时间；断联、异常收尾超时或手动释卡仍可能关机。"]) {
+    for (const lbl of ["热卡保留", "10 分", "1 小时", "6 小时", "24 小时", "自定义", "从热卡确认空闲开始计时，修改后下次同步生效。临期排空与任务异常不提前释卡；手动释卡、物理寿命到期，或全部控制链路失联满 1 小时且符合止损条件时仍可能停卡。"]) {
       has(keepSeg, lbl);
     }
     has(keepSeg, 'class="on" data-ced="idle_preset" data-v="3600"');
@@ -3300,7 +3300,7 @@ module.exports = function register(ctx) {
     const hMem = el(CMem, "drwp").innerHTML;
     has(hMem, 'data-colab-keep-ro="1"');
     has(hMem, "1 小时");
-    has(hMem, "仅控制无任务空闲后的自动释卡时间；断联、异常收尾超时或手动释卡仍可能关机。");
+    has(hMem, "从热卡确认空闲开始计时，修改后下次同步生效。临期排空与任务异常不提前释卡；手动释卡、物理寿命到期，或全部控制链路失联满 1 小时且符合止损条件时仍可能停卡。");
     ok(!hMem.includes('data-ced="idle_preset"'), "非池主不得渲染可编辑预设按钮");
 
     // 5. 英文视图断言（预设、自定义、0 值警示、保卡说明、高级策略去重）
@@ -3312,7 +3312,7 @@ module.exports = function register(ctx) {
     const hEn = el(CEn, "drwp").innerHTML;
     clean(hEn, "#2002 热卡保留（英文）");
     for (const lbl of ["Warm-GPU hold", "10 min", "1 h", "6 h", "24 h", "Custom", "Timeout 360m"]) has(hEn, lbl);
-    has(hEn, "Sets idle delay before auto-release; disconnects, recovery timeouts, or manual release may still stop it.");
+    has(hEn, "Starts when a warm GPU is confirmed idle; updates apply on next sync. Draining and job faults will not shorten it; manual release, physical lifetime limit, or 1h total control loss may still stop it.");
     await run(CEn, 'colabEditAct("idle_preset", {v: "custom"})');
     const hEnCus = el(CEn, "drwp").innerHTML;
     has(hEnCus, ">Min</button>");

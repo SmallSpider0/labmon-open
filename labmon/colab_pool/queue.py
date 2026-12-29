@@ -29,9 +29,9 @@ from .model import (
 )
 from .pools import (
     _POOL_SELECT, _ensure_pool_row_in_tx, _is_member_in_conn, _pool_grab, _require_member_in_tx,
-    ensure_migrated, need_pool_member, user_pool_ids,
+    ensure_migrated, need_pool_member, need_card_release, is_owner, user_pool_ids,
 )
-from .leases import reconcile_reset_ack, settle_start_stop
+from .leases import current_idle_policy, reconcile_reset_ack, settle_start_stop
 from .provider import flush_pool_side_effects
 
 if TYPE_CHECKING:
@@ -901,18 +901,17 @@ def _mark_stopping_in_tx(
     release: bool,
     prev_job_st: str,
 ) -> tuple[bool, bool, str | None, str | None]:
-    """合并重复请求的释卡与回排意图，同事务登记任务、尝试及租约。"""
+    """仅沿用重复请求的回排意图，释卡以本次授权为准。"""
     lease_id = None
     prev_rq_row = conn.execute("SELECT requeue_on_stop FROM colab_jobs WHERE job_id = ?", (target.job_id,)).fetchone()
     prev_requeue = bool(prev_rq_row and int(prev_rq_row[0] or 0) == 1)
-    prev_release = False
     stop_op_id: str | None = None
     if target.aid:
         am_pre_row = conn.execute("SELECT meta_json FROM colab_attempts WHERE attempt_id = ?", (target.aid,)).fetchone()
         am_pre = _json_loads_dict(am_pre_row[0]) if am_pre_row else {}
-        prev_release = bool(am_pre.get("kill_release"))
         stop_op_id = str(am_pre.get("stop_op_id") or "").strip() or None
-    eff_release = bool(release or (prev_job_st == "stopping" and prev_release))
+    # kill_release 只记录历史。重复停单不重新授予整机权限。
+    eff_release = bool(release)
     eff_requeue = bool(requeue or (prev_job_st == "stopping" and prev_requeue))
     conn.execute(
         "UPDATE colab_jobs SET status = 'stopping', requeue_on_stop = ?, updated_at = ? "
@@ -937,8 +936,6 @@ def _prepare_card_stop_in_tx(
     lease_id: str | None,
     has_live_agent: bool,
     rel_events: list[dict[str, Any]],
-    *,
-    manual_release: bool,
 ) -> tuple[str | None, int, bool]:
     """相同停止意图沿用重置代次，显式释卡先排空，离线时登记异常释卡。"""
     reset_gen = 1
@@ -955,9 +952,11 @@ def _prepare_card_stop_in_tx(
             c_aid = str(card.get("attempt_id") or card.get("reset_attempt_id") or "").strip()
             if target.aid and c_aid and c_aid != target.aid:
                 continue
+            if not release and card.get("release_kind") == "manual":
+                raise ColabPoolError(409, "该任务已申请整机释卡，正在排空")
             if release and card.get("shared_slot"):
                 raise ColabPoolError(409, "还有其他槽位，请仅停止本任务")
-            if manual_release:
+            if release:
                 card["release_kind"] = "manual"
             if settle_start_stop(conn, target.pid, grab, sname, card, now, rel_events, release=release):
                 _save_grab_in_tx(conn, target.pid, pstate, grab, now)
@@ -1020,6 +1019,7 @@ def _dispatch_kill(
     stage = "accepted"
     if target.host:
         reset_payload = {
+            **current_idle_policy(target.pid),
             "pool_id": target.pid,
             "instance_id": target.instance,
             "lease_id": lease_id or f"lease-{target.aid or target.host}",
@@ -1066,7 +1066,7 @@ def _dispatch_kill(
                 if is_agent_or_warm:
                     raise ColabPoolError(
                         409,
-                        f"任务 {target.job_name} 保卡停单未送达：实例 {target.host} 的 Agent 通道当前不可用；已保持 stopping 待重试，若需立即销毁实例请改用 --release",
+                        f"任务 {target.job_name} 保卡停单未送达：实例 {target.host} 的 Agent 通道当前不可用；已保持 stopping 待重试，如需释卡请由池主或池内管理员使用 --release",
                     )
             if stop_fn is not None:
                 res_stop = stop_fn(target.host, instance_id=target.instance, attempt_id=target.aid, who=target.actor, t=now)
@@ -1138,13 +1138,12 @@ def queue_kill(
     """受控终止 Colab 池中的运行中任务（P1-06 / #1171 / P0-03 / P1-11 / P2-03）：
     - 默认 release=False「仅停此单（保卡续跑）」：在线热卡经 pool_lease_reset 重置回 warm_idle 秒接下一兼容单；
       通道不可用时保持 stopping/resetting 待重试，绝不静默升级为整机 want_stop；
-    - 显式 release=True「停止并释卡」：严守两阶段释放先后顺序——先派发 Agent pool_lease_reset(release=True) 排空并同步，
-      待 Agent 上报 drained=True 或收尾截止时间到期后，才允许 Provider 物化并执行 colab stop；
+    - 池主或池内管理员显式 release=True 时先排空并同步。离线或超时仍需核验身份和交付状态。
     - 持久化并清晰返回 4 态反馈：accepted（停止已受理）/ exited（进程已退）/ cleaned（收尾完成）/ released（释卡已确认）。"""
     from .. import queuectl as QCTL
 
     ensure_migrated()
-    pid = need_pool_member(pool_id, who)
+    pid = need_card_release(pool_id, who) if release else need_pool_member(pool_id, who)
     try:
         jname = QCTL.validate_job_name(job)
     except QCTL.QueueError as e:
@@ -1164,15 +1163,18 @@ def queue_kill(
         target, prev_job_st, qjobs, qroot = _find_kill_target_in_tx(
             conn, pid, project, jname, jobs, attempt_id, norm_r, actor,
         )
+        if not release and not is_owner(pid, who) and getattr(who, "role", None) != "admin":
+            submitter = conn.execute("SELECT submitted_by FROM colab_jobs WHERE job_id=?", (target.job_id,)).fetchone()
+            if not submitter or str(submitter[0]).lower() != actor.lower():
+                raise ColabPoolError(403, "普通成员只能停止自己提交的任务")
         aid, stop_host, stop_inst = target.aid, target.host, target.instance
-        # 读取已有停止意图与独立 stop_op_id，重复停止绝不盲目递增代次、降级 release 或覆盖既有 requeue_on_stop
-        manual_release = release
+        # 读取已有停止意图与独立 stop_op_id，重复停单保留回排意图，释卡须本次明确授权
         release, requeue, lease_id, stop_op_id = _mark_stopping_in_tx(conn, target, now, requeue, release, prev_job_st)
         if stop_host:
             ep_host_pre = _online_pool_agent_host(stop_host, stop_inst, t=now) if (dispatch_fn is None and stop_fn is None) else None
             has_live_agent = (dispatch_fn is not None) or (ep_host_pre is not None)
             lease_id, reset_gen, need_flush_release = _prepare_card_stop_in_tx(
-                conn, target, now, release, lease_id, has_live_agent, rel_events, manual_release=manual_release)
+                conn, target, now, release, lease_id, has_live_agent, rel_events)
             if not reset_gen:
                 local_status = conn.execute("SELECT status FROM colab_jobs WHERE job_id=?", (target.job_id,)).fetchone()[0]
         DB.colab_bump_gen(conn)

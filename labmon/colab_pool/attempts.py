@@ -16,7 +16,7 @@ from ..state import load_json
 from ..worker import pure as WP
 
 from . import drive_plan as DP
-from .guard import delivery_expired, enter_result_rescue, result_release_decision
+from .guard import delivery_expired, enter_result_rescue, result_release_decision, release_permit
 from .billing import (
     _QueueBudget, _positive_finite_float, physical_occupancy, record_compute_end, _effective_job_limits, _pool_balance_cu_in_conn, _pool_defaults_in_conn, _reconcile_attempt_cu_in_tx,
     _reserve_cu_check_in_conn, _reserved_cu_in_conn,
@@ -60,7 +60,8 @@ def _occupied_identities(conn, pid):
 def may_have_started(slot):
     """启动未确认仍可能已执行。准备撤销和重置超时另有既定的对账路径。"""
     return slot.get("state") in ("busy", "start_pending") or (
-        slot.get("state") == "reconcile_hold" and slot.get("hold_from") in ("start_uncertain", "start_timeout", "stale_gen_reject"))
+        slot.get("state") == "reconcile_hold" and not slot.get("reset_gen") and
+        slot.get("hold_from") in ("start_uncertain", "start_timeout", "stale_gen_reject", "agent_offline", "process_dead"))
 
 
 def _mark_card_resetting_in_tx(
@@ -122,6 +123,8 @@ def finish_cleanup(slot, now):
     _consume_last_cleanup(slot)
     clear_reset(slot)
     DP.clear(slot)
+    for key in ("release_reason", "release_kind", "agent_drained", "abnormal_release", "release_deadline"):
+        slot.pop(key, None)
     slot.update(state="warm_idle", warm_agent_ready=True, agent_launched=True, job_id=None, attempt_id=None,
                 idle_since=round(now, 3))
     for key in ("start_binding", "start_requests", "start_accepted_at", "hold_from", "reconcile_reason", "compute_state"):
@@ -1722,6 +1725,7 @@ def _enter_releasing_in_tx(
     events: list[dict[str, Any]],
     release_base: Mapping[str, Any] | None = None,
     manual: bool = False,
+    idle_s: int | None = None,
 ) -> str | None:
     """将托管/已收编热卡原子置为 releasing 并在同事务登记唯一 stop 指令（记录供给侧同源 release_prov_base 并作废旧 stop_op_id，P0-Q03/P1-05/P1-2）。"""
     if card.get("shared_slot") or not is_pool_owned_session(sname, grab, pool_id=pid):
@@ -1730,7 +1734,8 @@ def _enter_releasing_in_tx(
     if decision == "rescue":
         enter_result_rescue(card, now=now, reason="result_unconfirmed")
         return None
-    if decision != "allow":
+    kind = release_permit(card, grab, now, idle_s=idle_s, manual=manual)
+    if not kind:
         return None
     prev_stop_op = str(card.get("stop_op_id") or "").strip() or None
     stop_op = f"stop-{secrets.token_hex(6)}"
@@ -1741,8 +1746,7 @@ def _enter_releasing_in_tx(
     )
     card["state"] = "releasing"
     card["release_reason"] = reason
-    if manual:
-        card["release_kind"] = "manual"
+    card["release_kind"] = kind
     if not card.get("releasing_since"):
         card["releasing_since"] = rel_ts
     card["releasing_at"] = rel_ts

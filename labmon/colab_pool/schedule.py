@@ -14,7 +14,7 @@ from ..worker import sched as WS, measure as WM
 from ..worker.common import CUT_EST_MARGIN, WAIT_CAP_S, UTIL_FULL, STATUS_STALE_S
 from .billing import _positive_finite_float, _QueueBudget
 from .guard import _vm_stopping, supply_blocked
-from .model import job_hardware_matches, colab_tier_key, _session_tier_key
+from .model import card_born_at, _card_end, job_hardware_matches, colab_tier_key, _session_tier_key
 from .model import _is_cpu_only_hints, MAX_VM_SLOTS, _card_attempts, slot_resources, card_slots, effective_cap, DEFAULT_TIMEOUT_MIN, WARM_CARD_ACTIVE_STATES, _json_loads_dict, _mapping_or_empty, _session_matches_targets, is_pool_owned_session
 
 
@@ -31,11 +31,6 @@ def session_born_at(session, now):
     return None
 
 
-def card_born_at(card):
-    """手工卡建档只代表收编，只有自动申请的存量卡可沿用建档时间。"""
-    return card.get("born_at") or card.get("started_at") or (None if card.get("adopted") else card.get("created_at"))
-
-
 def refine_adopted_birth(card, born):
     """只向前修正收编卡的起点，排除 Agent 注册时补写的当前时间。"""
     limit = card_born_at(card) or card.get("created_at")
@@ -43,11 +38,6 @@ def refine_adopted_birth(card, born):
         card["born_at"] = born
         return True
     return False
-
-
-def _card_end(card):
-    from .. import ephemeral as EP
-    return EP.ttl_end(card_born_at(card))
 
 
 def card_deadline(card: Mapping[str, Any]) -> float | None:

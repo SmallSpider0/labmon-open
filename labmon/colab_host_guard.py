@@ -126,9 +126,12 @@ class SleepInhibitor:
         self.update(0)
 
 
+OFFLINE_STOP_S = 3600
+
+
 class ProviderWatchdog:
-    def __init__(self, threshold=1500):
-        self.threshold = threshold
+    def __init__(self, threshold=OFFLINE_STOP_S):
+        self.threshold = max(OFFLINE_STOP_S, threshold)
         self.offline_since = None
         self.google_seen = None
 
@@ -145,10 +148,11 @@ class ProviderWatchdog:
         return self.offline_since is not None and now - self.offline_since >= self.threshold
 
     def decide(self, session, *, now):
-        if not self.due(now) or self.google_seen is None or now - self.google_seen > 60:
+        age = session.get("control_age_s")
+        if (not self.due(now) or self.google_seen is None or now - self.google_seen > 60
+                or not isinstance(age, (float, int)) or not age >= self.threshold
+                or session.get("local_busy") or session.get("control_active")):
             return "hold"
         if session.get("compute_state") == "ended":
             return "stop" if session.get("result_state") in ("confirmed", "not_required") else "rescue"
-        if self.offline_since is not None and now - self.offline_since >= 3600:
-            return "limit"
-        return "finish_then_stop"
+        return "limit" if session.get("compute_state") == "running" else "hold"

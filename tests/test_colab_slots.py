@@ -870,6 +870,7 @@ class SlotLifecycle(_SlotFixture, MediumTest):
         a, b = self.budget(self.aid, 5), self.budget("second", 6)
         if release:
             def release_vm(db, state, vm):
+                vm.update(state="releasing", release_kind="manual", release_reason="明确释卡")
                 for slot in model.card_slots(vm):
                     slot.update(compute_state="ended", result_state="not_required")
             self.change_card(release_vm)
@@ -992,7 +993,7 @@ class SlotLifecycle(_SlotFixture, MediumTest):
 
     def test_safe_failure_releasing(self):
         pl = self.reserve_single_b()
-        pool.queue_kill(self.member, "proj-b", self.pid, "b", release=True, t=self.now+63,
+        pool.queue_kill(self.owner, "proj-b", self.pid, "b", release=True, t=self.now+63,
                         dispatch_fn=lambda *_: dict(ok=True, data=dict(stage="accepted")))
         self.inspect_at(125)
         before = self.card_from_disk()
@@ -1301,6 +1302,19 @@ class SlotLifecycle(_SlotFixture, MediumTest):
         self.change_card(lambda db, state, vm: sessions._inspect_orphaned_and_idle_cards_in_tx(
             db, self.pid, self.owner.name, 120, state, self.now+dt, events=[]))
 
+    def test_reset_timeout_retries_same_generation_after_reconnect(self):
+        payload = self.budget(self.aid, 1)
+        self.inspect_at(92)
+        vm = self.card_from_disk()
+        self.assertEqual((vm["state"], vm["hold_from"]), ("reconcile_hold", "reset_timeout"))
+        retry = []
+        with patch.object(sessions, "_online_pool_agent_host", return_value={}):
+            self.change_card(lambda db, state, vm: sessions._inspect_orphaned_and_idle_cards_in_tx(
+                db, self.pid, self.owner.name, 120, state, self.now+93, events=[], pending_lease_resets=retry))
+        self.assertEqual(self.card_from_disk()["state"], "resetting")
+        self.assertEqual([(r["payload"]["gen"], r["payload"]["release"]) for r in retry], [(payload["gen"], False)])
+        self.assertNotIn("stop_op_id", self.card_from_disk())
+
     def test_deadline_wait_reset_then_requeue(self):
         wait = dict(root=f"/tmp/labmon/leases/{self.aid}/work", project="proj-a", name="a", held="deadline")
         def inspect(dt, running=(), **changes):
@@ -1316,9 +1330,9 @@ class SlotLifecycle(_SlotFixture, MediumTest):
         self.assertEqual(inspect(80)["state"], "busy")
         card = inspect(90)
         self.assertEqual(card["state"], "resetting")
-        self.assertTrue(card["reset_release"])
+        self.assertFalse(card["reset_release"])
         payload = leases.dispatch_pool_lease_reset(self.pid, self.hid, lease_id=self.lid, attempt_id=self.aid,
-            instance_id=self.iid, gen=card["reset_gen"], release=True, dispatch_fn=lambda hid, op, data: data)
+            instance_id=self.iid, gen=card["reset_gen"], release=False, dispatch_fn=lambda hid, op, data: data)
         self.assertTrue(payload["idle_only"])
         self.assertEqual(inspect(91)["reset_gen"], card["reset_gen"])
         def job():
@@ -1326,11 +1340,11 @@ class SlotLifecycle(_SlotFixture, MediumTest):
                 return tuple(db.execute("SELECT status,current_attempt_id FROM colab_jobs WHERE name='a'").fetchone())
         self.assertEqual(job(), ("stopping", self.aid))
         pl = dict(lease_id=self.lid, attempt_id=self.aid, lease_gen=card["reset_gen"],
-                  warm_state="releasing", stage="cleaned", drained=True)
-        rec = dict(self.heartbeat({}), pool_lease=pl, drained=True)
+                  warm_state="warm_idle", stage="cleaned", drained=False)
+        rec = dict(self.heartbeat({}), pool_lease=pl, drained=False)
         pool.on_ephemeral_agent_synced(rec, t=self.now+92)
         self.assertEqual(job(), ("queued", None))
-        self.assertEqual(self.card_from_disk()["state"], "releasing")
+        self.assertEqual(self.card_from_disk()["state"], "warm_idle")
 
     def test_deadline_only_resets_waiting_slot(self):
         self.append_slot()
@@ -1479,6 +1493,7 @@ class SlotLifecycle(_SlotFixture, MediumTest):
     def test_release_retargets_after_primary_cleanup(self):
         self.start_request(self.append_slot())
         def expire(db, state, vm):
+            vm.update(state="releasing", release_kind="manual", release_reason="明确释卡")
             for slot in model.card_slots(vm):
                 attempts._mark_card_resetting_in_tx(db, slot, hid=self.hid, now=self.now)
                 slot.update(compute_state="ended", result_state="not_required")
@@ -1808,7 +1823,7 @@ class SlotLifecycle(_SlotFixture, MediumTest):
             with patch.object(leases.DP, "valid_start", return_value=True):
                 start = self.start_request(self.append_slot(prepared=True))
         self.finish(self.aid, self.first["gen"], True)
-        pool.queue_kill(self.member, "proj-b", self.pid, "b", release=True, t=self.now+65,
+        pool.queue_kill(self.owner, "proj-b", self.pid, "b", release=True, t=self.now+65,
                         dispatch_fn=lambda *_: dict(ok=True, data=dict(stage="accepted")))
         self.assertTrue(leases._reject_start_ack(start, self.now+70, self.refusal())["rolled_back"])
         vm = self.card_from_disk()
@@ -1843,7 +1858,8 @@ class SlotLifecycle(_SlotFixture, MediumTest):
     def verify_provider_stop(self, payload, aid, gen):
         from labmon import colab_host
         from unittest.mock import Mock
-        daemon = Mock(colab_config=None, colab_auth=None)
+        daemon = Mock(colab_config=None, colab_auth=None, idle_release_s=None)
+        daemon._stop_needs_review = lambda p: colab_host.ColabHostDaemon._stop_needs_review(daemon, p)
         daemon.state.managed_sessions.return_value = {self.hid: dict(endpoint="demo", guard_version=1)}
         daemon._session_cards.return_value = daemon.state.managed_sessions.return_value
         daemon._vm_status.return_value = dict(attempt_id=aid, lease_gen=gen, lease_id=self.lid, release_claimed=True)
@@ -1871,9 +1887,8 @@ class SlotLifecycle(_SlotFixture, MediumTest):
                 if dt == 89:
                     self.assertNotEqual(vm["state"], "releasing")
                     continue
-                self.assertEqual(vm["state"], "releasing")
-                payload = [x["payload"] for x in state["pending_outbox"] if x["op"] == "stop"][-1]
-                self.verify_provider_stop(payload, self.aid, 2)
+                self.assertTrue(all(slot.get("hold_from") == "reset_timeout" for slot in model.card_slots(vm)))
+                self.assertFalse(any(x["op"] == "stop" for x in state["pending_outbox"]))
         self.change_card(inspect)
 
     def test_expired_rescue_keeps_both_slots(self):
@@ -2228,6 +2243,38 @@ class SlotLifecycle(_SlotFixture, MediumTest):
         ag.http.request = request
         self.enterContext(patch.object(ag, "_run_probe_spec", return_value=None))
         return ag
+
+    def test_idle_policy_follows_pool_on_sync_and_reset(self):
+        ag = self.connected_agent()
+        for seconds in (600, 86400):
+            pool.update_pool_config(self.pid, {"idle_release_s": seconds}, who=self.owner, t=self.now)
+            self.assertEqual(ag.sync_once(), (True, 200))
+            self.assertEqual(self.responses[-1]["idle_release_s"], seconds)
+            self.assertEqual(ag.idle_release_s, seconds)
+        self.assertFalse(ag._want_unassign)
+
+    def test_reset_retry_refreshes_policy_and_rejects_legacy_drain(self):
+        pool.update_pool_config(self.pid, {"idle_release_s": 600}, who=self.owner, t=self.now)
+        sent = []
+        pool.queue_kill(self.owner, "proj-a", self.pid, "a", t=self.now+1,
+                        dispatch_fn=lambda h, op, p: sent.append(p) or dict(ok=True, data=dict(stage="accepted")))
+        self.assertEqual(sent[0]["idle_release_s"], 600)
+        card = self.card_from_disk()
+        pool.update_pool_config(self.pid, {"idle_release_s": 86400}, who=self.owner, t=self.now+2)
+        again = leases.dispatch_pool_lease_reset(self.pid, self.hid, attempt_id=self.aid,
+            lease_id=self.lid, gen=card["reset_gen"], dispatch_fn=lambda h, op, p: p)
+        self.assertEqual(again["idle_release_s"], 86400)
+        self.change_card(lambda db, state, vm: vm.update(reset_release=True, release_reason="历史排空"))
+        retry = leases.dispatch_pool_lease_reset(self.pid, self.hid, attempt_id=self.aid,
+            lease_id=self.lid, gen=card["reset_gen"], dispatch_fn=lambda h, op, p: p)
+        self.assertFalse(retry["release"])
+        self.report_reset(card, 3, warm_state="releasing", stage="cleaned", drained=True)
+        self.assertNotIn("stop_op_id", self.card_from_disk())
+        self.assertNotEqual(self.card_from_disk()["state"], "releasing")
+        self.report_reset(card, 4, warm_state="warm_idle", stage="cleaned")
+        vm = self.card_from_disk()
+        self.assertEqual((vm["state"], vm["idle_since"]), ("warm_idle", self.now+4))
+        self.assertFalse(vm.get("reset_release"))
 
     def policy_agent(self):
         ag = self.connected_agent()

@@ -9,9 +9,8 @@ from typing import Any, Mapping, Sequence
 from .. import colab_cli as CC
 from .. import lease as LS
 from ..state import load_json
-from . import drive_plan as DP
 
-from .schedule import fresh_worker_status, card_deadline, draining, fits_lifetime, _shortest_jobs, _QueueRound, refine_adopted_birth, session_born_at
+from .schedule import fresh_worker_status, fits_lifetime, _shortest_jobs, _QueueRound, refine_adopted_birth, session_born_at
 from .attempts import (
     _queue_plan_in_conn, record_stage,
     unstarted_job, may_have_started, settle_unstarted, start_excluded, _occupied_identities, _occupied_pool_slots_in_conn, _enter_releasing_in_tx, _next_queued_job_in_conn, _online_pool_agent_host,
@@ -33,7 +32,7 @@ from .model import (
     conflicting_anonymous_sessions, manual_endpoint_short,
     session_key, session_index, unnamed_session_count, valid_endpoint, is_managed_session_name, is_pool_owned_session, next_colab_check_at, task_targets,
 )
-from .guard import _vm_stopping, hold_expired_result, delivery_expired, supply_blocked, result_release_decision, enter_result_rescue
+from .guard import freeze_card, release_permit, reset_requests_release, _vm_stopping, hold_expired_result, delivery_expired, supply_blocked, result_release_decision, enter_result_rescue
 from .provider import _ensure_lease_owner_checked_in_tx, _advance_sample_watermark_in_tx, _sample_fresh_for_destructive
 
 
@@ -299,8 +298,8 @@ def _enqueue_reset_retry(
             "lease_id": str(card.get("reset_lease_id") or card.get("lease_id") or f"lease-{hid}"),
             "attempt_id": str(card.get("reset_attempt_id") or card.get("attempt_id") or ""),
             "gen": int(card.get("reset_gen") or card.get("lease_gen") or 1),
-            "release": draining or bool(card.get("reset_release")),
-            "reason": str(card.get("release_reason") or "切换任务前释放") if draining else "重置后释放",
+            "release": reset_requests_release(card),
+            "reason": str(card.get("release_reason") or "手动释卡") if draining else "保卡重置",
             "who": "scheduler",
         },
     })
@@ -366,6 +365,10 @@ def _inspect_draining_in_tx(
 ) -> bool:
     from .. import ephemeral as EP
     changed = False
+    if stop_kind(card) != "manual":
+        card["reset_release"] = False
+        card.pop("release_reason", None)
+        return freeze_card(card, "reset_timeout", "排空缺少整机释卡许可，待核对清理")
     dl_rel = float(card.get("release_deadline") or 0)
     ep_rec = load_json(EP._file(hid), None) if hid else None
     pl_dr = ep_rec.get("pool_lease") if isinstance(ep_rec, Mapping) and isinstance(ep_rec.get("pool_lease"), Mapping) else None
@@ -416,7 +419,7 @@ def _slot_clear(card, status):
 
 def _reset_timed_out(card, now):
     if (card.get("state") != "resetting" or card.get("reset_since") is None
-            or now - card["reset_since"] < 90.0 or result_release_decision(card, now=now) == "hold"):
+            or now - card["reset_since"] < 90.0 or result_release_decision(card, now=now) != "allow"):
         return False
     if card.get("reset_idle_only"):
         sample = fresh_worker_status(card, now)
@@ -432,23 +435,11 @@ def _inspect_resetting_in_tx(
     hid: str,
     iid: str | None,
 ) -> bool:
-    changed = False
     if _reset_timed_out(card, check.now):
-        card["abnormal_release"] = True
-        if check.can_release:
-            _enter_releasing_in_tx(
-                check.pid, check.owner, sname, card, check.grab, check.now,
-                reason="重置超时，正在停止",
-                events=check.events,
-            )
-        else:
-            card["state"] = "reconcile_hold"
-            card["hold_from"] = "reset_timeout"
-            card["reconcile_reason"] = "热卡重置超时且 Provider 离线，已隔离待对账"
-        changed = True
+        return freeze_card(card, "reset_timeout", "热卡清理超时，待 Agent 核对")
     elif check.pending_lease_resets is not None and hid and _online_pool_agent_host(hid, iid, t=check.now) is not None:
         _enqueue_reset_retry(check.pid, card, check.pending_lease_resets, hid, iid, draining=False)
-    return changed
+    return False
 
 
 def _inspect_pending_start_in_tx(
@@ -510,19 +501,18 @@ def _inspect_held_card_in_tx(
     from .. import ephemeral as EP
     changed = False
     hf = str(card.get("hold_from") or "")
-    if hf == "reset_timeout" and check.can_release and result_release_decision(card, now=check.now) != "hold":
-        card["abnormal_release"] = True
+    if (hf in ("reset_timeout", "process_dead") and hid and card.get("reset_gen") and not check.grab.get("lease_frozen")
+            and check.pending_lease_resets is not None and _online_pool_agent_host(hid, iid, t=check.now) is not None
+            and result_release_decision(card, now=check.now) == "allow"):
+        card.update(state="resetting", reset_since=check.now)
         card.pop("hold_from", None)
         card.pop("reconcile_reason", None)
-        _enter_releasing_in_tx(
-            check.pid, check.owner, sname, card, check.grab, check.now,
-            reason="重置超时，正在停止",
-            events=check.events,
-        )
+        _enqueue_reset_retry(check.pid, card, check.pending_lease_resets, hid, iid, False)
         changed = True
-    elif may_have_started(card) and hid and not check.grab.get("lease_frozen"):
+    elif may_have_started(card) and card.get("attempt_id") and hid and not check.grab.get("lease_frozen"):
         ep_rec = load_json(EP._file(hid), None)
-        if _running_lease_matches(ep_rec, card, hid, iid):
+        if (_running_lease_matches(ep_rec, card, hid, iid) and (hf not in ("agent_offline", "process_dead")
+                or _online_pool_agent_host(hid, iid, t=check.now) is not None)):
             confirm_running(card)
             if not card.get("shared_slot") and check.pending_bindings is not None:
                 check.pending_bindings.append((hid, iid, card.get("job_id"), card.get("attempt_id"), card.get("job_name")))
@@ -553,21 +543,8 @@ def _inspect_launching_in_tx(
                 check.pending_finish_recs.append((hid, iid, dict(ep_rec)))
         return True
     dl = float(card.get("launch_deadline") or 0)
-    if check.can_release and dl and check.now >= dl:
-        if card.get("sync_mode") == "auto":
-            card.setdefault("delivery_until", check.now)
-        if hid:
-            conn.execute(
-                "UPDATE colab_leases SET state = 'releasing' "
-                "WHERE pool_id = ? AND host_id = ? AND job_id IS NULL AND state = 'active'",
-                (check.pid, hid),
-            )
-        _enter_releasing_in_tx(
-            check.pid, check.owner, sname, card, check.grab, check.now,
-            reason="启动超时，正在停止",
-            events=check.events,
-        )
-        changed = True
+    if dl and check.now >= dl:
+        return freeze_card(card, "launch_timeout", "启动超时，待核对实例和任务")
     return changed
 
 
@@ -617,14 +594,11 @@ def _inspect_deadline_in_tx(conn, check, card, rec):
         return False
     hid, iid = card["host_id"], card["instance_id"]
     target = _StopTarget(check.pid, card["job_id"], aid, hid, iid, "scheduler", card["job_name"])
-    release = not card.get("shared_slot")
-    _, _, lid, _ = _mark_stopping_in_tx(conn, target, check.now, True, release, row[0])
-    _mark_card_resetting_in_tx(conn, card, hid=hid, now=check.now, release=release, lid=lid)
+    _, _, lid, _ = _mark_stopping_in_tx(conn, target, check.now, True, False, row[0])
+    _mark_card_resetting_in_tx(conn, card, hid=hid, now=check.now, lid=lid)
     card["reset_idle_only"] = True
-    if release:
-        card["release_reason"] = "租期截止前无法放行，排空后回排并释放"
-        if check.pending_lease_resets is not None:
-            _enqueue_reset_retry(check.pid, card, check.pending_lease_resets, hid, iid, False)
+    if check.pending_lease_resets is not None and not card.get("shared_slot"):
+        _enqueue_reset_retry(check.pid, card, check.pending_lease_resets, hid, iid, False)
     return True
 
 
@@ -640,7 +614,6 @@ def _inspect_busy_or_idle_in_tx(
     from .. import ephemeral as EP
     from .. import agent as AG
     changed = False
-    reason: str | None = None
     # 已在停止或已达终态的尝试优先按身份重置，隔离槽不能凭旧运行快照重新启动。
     if may_have_started(card) and card.get("attempt_id"):
         ar = conn.execute(
@@ -673,35 +646,22 @@ def _inspect_busy_or_idle_in_tx(
             tok_missing = AG.token_info(hid) is None
             assigned_at = float(card.get("assigned_at") or card.get("created_at") or 0)
             past_launch_grace = (check.now - assigned_at) >= GRAB_LAUNCH_GRACE_S if assigned_at else True
-            if ep_rec.get("want_stop") or ep_st == "releasing":
-                reason = "已请求停止"
-            elif ep_st == "down" and not ep_rec.get("released"):
-                reason = "检测到已失联空卡仍在线烧 CU，自动停卡止损"
-            elif tok_missing and past_launch_grace and st == "busy":
-                reason = "检测到实例 Agent 令牌已失效（401 失联空卡），自动停卡止损"
-            elif st == "busy":
+            if (ep_rec.get("want_stop") or ep_st == "releasing" or (ep_st == "down" and not ep_rec.get("released"))
+                    or (tok_missing and past_launch_grace and st == "busy")):
+                return freeze_card(card, "agent_offline", "Agent 通道异常，待核对实例")
+            if st == "busy":
                 changed |= _inspect_deadline_in_tx(conn, check, card, ep_rec)
 
-    # 3) 检测 warm_idle 空闲超时释放（无匹配此卡的待跑可调度任务且空闲超过 idle_release_s）
-    if reason is None and st == "warm_idle":
-        idle_since = card.get("idle_since")
-        idle_limit = effective_idle_release_s(card, check.idle_release_s)
+    if st == "warm_idle" and check.can_release:
         compatible = check.idle_candidates.get(_session_tier_key(card))
-        can_run = compatible is not None and fits_lifetime(compatible, card, check.now)
-        if draining(card, check.now):
-            reason = "热卡已进入临期排空窗口，空闲自动释放"
-        elif compatible and not can_run and card_deadline(card) is not None:
-            reason = "热卡剩余寿命不足以跑完待派任务，空闲自动释放"
-        elif not can_run and isinstance(idle_since, (int, float)) and 0 <= idle_limit <= check.now - idle_since:
-            reason = f"热卡 {sname} 空闲满 {idle_limit} 秒且无兼容待跑任务，自动释放止损"
-
-    if (reason is not None and card.get("sync_mode") == "auto" and card.get("result_state") != "confirmed"
-            and "delivery_until" not in card):
-        DP.start_delivery(card, check.now)
-        changed = True
-    if check.can_release and reason is not None and result_release_decision(card, now=check.now) != "hold":
-        _enter_releasing_in_tx(check.pid, check.owner, sname, card, check.grab, check.now, reason=reason, events=check.events)
-        changed = True
+        if compatible is not None and fits_lifetime(compatible, card, check.now):
+            return changed
+        kind = release_permit(card, check.grab, check.now, idle_s=check.idle_release_s)
+        if kind:
+            limit = effective_idle_release_s(card, check.idle_release_s)
+            reason = "已到物理寿命上限" if kind == "lifetime" else f"空闲满 {limit} 秒且无兼容任务"
+            changed |= bool(_enter_releasing_in_tx(check.pid, check.owner, sname, card, check.grab, check.now,
+                                                   reason=reason, events=check.events, idle_s=check.idle_release_s))
     return changed
 
 
@@ -727,16 +687,11 @@ def _inspect_shared_in_tx(conn, check, name, vm, hid, iid):
             return True
         changed = True
     changed |= hold_expired_result(vm, now=check.now)
-    if (check.can_release and result_release_decision(vm, now=check.now) == "allow"
-            and all(_reset_timed_out(s, check.now) for s in vm["slot_states"])):
-        vm["abnormal_release"] = True
-        _enter_releasing_in_tx(check.pid, check.owner, name, vm, check.grab, check.now,
-                               reason="共享槽全部退出，重置超时", events=check.events)
-        return True
-    if check.pending_lease_resets is not None:
-        for slot in vm["slot_states"]:
-            if slot["state"] == "resetting" and not slot.get("sync_failed"):
-                _enqueue_reset_retry(check.pid, slot, check.pending_lease_resets, hid, iid, False)
+    for slot in vm["slot_states"]:
+        if slot["state"] == "resetting" and not slot.get("sync_failed"):
+            changed |= _inspect_resetting_in_tx(check, name, slot, hid, iid)
+        elif slot.get("hold_from") in ("reset_timeout", "process_dead"):
+            changed |= _inspect_held_card_in_tx(check, name, slot, hid, iid)
     return changed
 
 
@@ -797,27 +752,33 @@ def _inspect_orphaned_and_idle_cards_in_tx(
             changed |= _inspect_result_in_tx(conn, card, now)
             if delivery_expired(card, now=now) or (card.get("sync_failed") and card.get("sync_mode") != "auto"):
                 continue
-        # releasing 状态两阶段停卡重试恢复路径
+        # 重派前重验许可。已投递的旧指令可能已获 VM 释放锁，禁止直接恢复复用。
         if st == "releasing":
+            if not release_permit(card, grab, now, idle_s=idle_release_s):
+                if grab.get("lease_frozen"):
+                    continue
+                if op := card.pop("stop_op_id", None):
+                    _queue_cancel_in_tx(grab, op)
+                changed |= freeze_card(card, "stop_revalidate", "停卡许可已失效，待核对实例")
+                continue
             if can_release:
                 nxt_retry = float(card.get("next_stop_retry_at") or 0)
                 if now >= nxt_retry:
                     _enter_releasing_in_tx(
                         pid, owner, sname, card, grab, now,
-                        reason=str(card.get("release_reason") or "确认停止中"),
+                        reason=str(card.get("release_reason") or "确认停止中"), idle_s=idle_release_s,
                         events=events,
                     )
                     changed = True
             continue
 
-        # draining_release 状态：持续重派 reset(release=True)，严格核对匹配当前租约的 drained=True 才正常转 releasing；
-        # 仅当截止超时或 Agent 已离线确需止损强停时记录 abnormal_release=True 与明确异常证据
+        # 排空只延续明确的手动释卡，旧意图冻结后按原租约复核。
         if st == "draining_release":
             if _inspect_draining_in_tx(check, sname, card, hid, iid):
                 changed = True
             continue
 
-        # resetting 状态：若尚未收到 Agent cleaned，持续幂等重派 pool_lease_reset；超时 90s 转异常释放
+        # resetting 状态：若尚未收到 Agent cleaned，持续幂等重派 pool_lease_reset；清理超时 90s 冻结复核
         if st == "resetting":
             if _inspect_resetting_in_tx(check, sname, card, hid, iid):
                 changed = True
@@ -833,7 +794,7 @@ def _inspect_orphaned_and_idle_cards_in_tx(
             continue
 
         # reconcile_hold 状态：按 hold_from 恢复收敛：
-        # - reset_timeout 在 Provider 恢复在线后立即转异常两阶段停卡防持续计费；
+        # - reset_timeout 在 Agent 恢复在线后按原代次重查清理；
         # - start_timeout / start_uncertain 若快照中已出现四元组匹配的 busy/running 则恢复运行态。
         if st == "reconcile_hold":
             if _inspect_busy_or_idle_in_tx(conn, check, sname, card, hid, iid, st):
@@ -1161,7 +1122,7 @@ def _converge_allocated_session_in_tx(
     events: list[dict[str, Any]],
     reconciled: bool = False,
 ) -> dict[str, Any]:
-    """分配成功或对账发现已开卡后的统一收敛（切主冻结拦截 / 正常绑定 / 迟到分配转交 / 安全释卡，P1-N06/P2-N01）。"""
+    """分配成功或对账发现已开卡后的统一收敛（切主冻结拦截 / 正常绑定 / 迟到分配转交或保卡，P1-N06/P2-N01）。"""
     ts = round(now)
     sname = str(card["session_name"])
     reset_web_guide(grab, now)
@@ -1218,19 +1179,10 @@ def _converge_allocated_session_in_tx(
             return {"action": "reassigned" if reassigned else "launched", "task_id": task["id"],
                     "session_name": sname, "job_id": selected["job_id"], **bound}
 
-    stop_op = _enter_releasing_in_tx(
-        pid, owner, sname, card, grab, now,
-        reason="无待跑兼容任务或并发已满，正在自动释放",
-        events=events,
-    )
-    if not stop_op:
-        return {"action": "held", "task_id": task["id"], "session_name": sname}
-    task["status"] = "cancelled"
-    task["done_at"] = ts
-    task["updated_at"] = ts
-    task["rev"] = int(task.get("rev") or 0) + 1
-    task["last_note"] = f"原任务已分配或池已满，正在释放多开的 {sname}"
-    return {"action": "released_late", "task_id": task["id"], "session_name": sname, "stop_op_id": stop_op}
+    # 迟到分配仍是本池热卡。结清本次抢卡，统一由空闲巡检决定何时释放。
+    task.update(status="cancelled", done_at=ts, updated_at=ts, rev=int(task.get("rev") or 0) + 1,
+                last_note=f"暂时没有可派任务，保留热卡 {sname}")
+    return {"action": "held", "task_id": task["id"], "session_name": sname}
 
 
 def _reconcile_orphans(conn, pid, grab, sessions, sample, now, inflight, events):

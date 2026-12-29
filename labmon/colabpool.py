@@ -46,7 +46,7 @@ from .colab_pool.model import (
 )
 from .colab_pool.pools import (
     accept_invite, decline_invite, withdraw_invite, invitations, retry_share,
-    ensure_migrated, ensure_pool, get_pool, is_owner, is_member, need_pool_member, need_pool_read, need_pool_owner, user_pool_ids,
+    ensure_migrated, ensure_pool, get_pool, is_owner, is_member, need_pool_member, need_pool_read, need_pool_owner, need_card_release, user_pool_ids,
     list_pools_for_user, update_pool_config, add_member, user_delete_block_reason,
     get_provider_state, save_drive_summary, cu_ledger, pool_host_summary,
 )
@@ -91,7 +91,7 @@ __all__ = (
     "WARM_CARD_ACTIVE_STATES", "KILL_STAGE_LABELS", "LOG_MAX_LINES", "ColabPoolError", "is_colab_pool_entry", "is_colab_pool_id",
     "colab_pool_owner", "colab_pool_id", "canonical_pool_id", "split_colab_target", "target_allowed",
     "is_pending_legacy_colab_file", "normalize_drive_summary", "ensure_migrated", "ensure_pool", "get_pool",
-    "is_owner", "is_member", "need_pool_member", "need_pool_read", "need_pool_owner", "user_pool_ids", "list_pools_for_user",
+    "is_owner", "is_member", "need_pool_member", "need_pool_read", "need_pool_owner", "need_card_release", "user_pool_ids", "list_pools_for_user",
     "attach_pool_waiting", "update_pool_config", "add_member", "remove_member", "user_delete_block_reason", "remove_user_memberships",
     "get_provider_state", "save_provider_state", "record_ended_instance", "save_drive_summary", "cu_ledger",
     "record_attempt_start", "record_attempt_finish", "confirm_instance_stopped", "acquire_lease", "release_lease",

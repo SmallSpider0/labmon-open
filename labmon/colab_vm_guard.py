@@ -66,6 +66,8 @@ def _project_slots(vm):
     if not pending:
         last = vm["slot_states"].get(vm.pop("last_cleaned", None)) or max(slots, key=lambda s: s.get("cleaned_at", 0))
         last["board_seen"] = vm["board_seen"]
+        last["idle_release_s"] = vm["idle_release_s"]
+        last["control_seen"] = vm.get("control_seen", 0)
         for key in ("guard_pid", "agent_pid", "agent_starttime", "release_claimed", "provider_claim_until",
                     "prepare", "prepare_until", "prepare_append", "prepare_gen", "cancelled_prepares"):
             if key in vm:
@@ -242,7 +244,7 @@ def _waiting_delivery(state, now):
             and now < min(start + RESULT_RESCUE_S, state.get("progress_until", start + 180)))
 
 
-def decide_release(state, evidence, *, now_mono):
+def decide_release(state, evidence, *, now_mono, immediate=False):
     """返回整机释放许可。单槽交付截止只结束等待，仍保留原租约。"""
     compute, result = evidence
     if state.get("result_state") == "confirmed":
@@ -276,17 +278,24 @@ def decide_release(state, evidence, *, now_mono):
     state.pop("sync_fail_count", None)
     for key in ("guard_reason", "rescue_started", "delivery_expired", "takeover_until", "progress_until", "progress_action", "drive_error"):
         state.pop(key, None)
-    start = state.setdefault("idle_since", now_mono)
-    return now_mono >= max(start + state["idle_release_s"] + 120, state.get("prepare_until", 0))
+    # 计算结束不代表已清理，只有供给端持许可终检时才可认领。
+    return immediate and evidence[1] in ("confirmed", "not_required")
 
 
-def claim_release(root, expected, *, now_mono, inspect=inspect_attempt, immediate=False):
+def control_age(state, now):
+    """跨机器只传持续时长，时钟来自本 VM。"""
+    return max(0, now - max(state["board_seen"], state.get("control_seen", 0)))
+
+
+def claim_release(root, expected, *, now_mono, inspect=inspect_attempt, immediate=False, offline_s=None):
     """与启动受理共用文件锁。先占释放权，再做网络请求。"""
     with locked(root):
         state = read_guard_state(root)
         if identity(state) != expected or state.get("release_claimed") or now_mono < state.get("prepare_until", 0):
             return False
-        ready = True
+        if offline_s is not None and control_age(state, now_mono) < offline_s:
+            return False
+        ready = immediate
         changed = False
         for slot in guard_slots(state):
             before = dict(slot, stop_groups=list(slot.get("stop_groups", []))) if "stop_groups" in slot else slot.copy()
@@ -294,8 +303,7 @@ def claim_release(root, expected, *, now_mono, inspect=inspect_attempt, immediat
                 evidence = inspect(slot)
             except (OSError, ValueError):
                 evidence = ("unknown", "unknown")
-            can_release_vm = decide_release(slot, evidence, now_mono=now_mono)
-            ready &= can_release_vm or (immediate and evidence[0] == "ended" and evidence[1] in ("confirmed", "not_required"))
+            ready &= decide_release(slot, evidence, now_mono=now_mono, immediate=immediate)
             changed |= slot != before
         if ready and state.get("slot_states") and inspect is inspect_attempt:
             # 逐槽判定只覆盖已知任务，抢占整机释放权前再检查无法归属的进程与等待项。
@@ -363,7 +371,7 @@ def _check_runtime_limit(root, now):
         for slot in guard_slots(vm):
             if slot.get("compute_state") == "ended" or slot.get("cleaned"):
                 continue
-            if now < min(vm["board_seen"] + 3600, slot.get("task_limit", float("inf"))):
+            if control_age(vm, now) < 3600 and now < slot.get("task_limit", float("inf")):
                 continue
             slot.update(stop_requested=True, guard_reason="runtime_limit")
             publish_guard_state(root, vm)
@@ -447,6 +455,7 @@ def update_control(root, request, now):
         if (vm.get("release_claimed") or identity(state) != identity(request) or state.get("vm_launch_op_id") != request.get("vm_launch_op_id")
                 or state.get("release_claimed")):
             return False
+        vm["control_seen"] = now
         cancel = request.get("drive_action") == "cancel_prepare"
         if cancel and request.get("append_slot"):
             # 首槽可能已换代或清理。控制身份仍须命中当前实例，撤销依据是原准备编号与代次。
@@ -565,8 +574,7 @@ def guard_loop(root):
                         continue
                     break
                 _check_runtime_limit(root, now)
-                if claim_release(root, identity(state), now_mono=now):
-                    break
+                claim_release(root, identity(state), now_mono=now)
             except (OSError, ValueError, subprocess.SubprocessError):
                 pass
             time.sleep(5)
@@ -588,6 +596,19 @@ def _bind(state, payload, now):
         state.pop(key, None)
     if payload.get("task_deadline_s"):
         state["task_limit"] = now + payload["task_deadline_s"]
+
+
+def _record_board_contact(root, resp, now):
+    with locked(root):
+        state = read_guard_state(root)
+        state["board_seen"] = now
+        if resp.get("idle_release_s") is not None:
+            state["idle_release_s"] = resp["idle_release_s"]
+            if resp.get("idle_elapsed_s") is not None:
+                state["idle_since"] = state["board_seen"] - resp["idle_elapsed_s"]
+            else:
+                state.pop("idle_since", None)
+        publish_guard_state(root, state)
 
 
 def guarded_class(base, root):
@@ -618,7 +639,13 @@ def guarded_class(base, root):
                              or state.get("prepare_gen") != p.get("gen") or self._mono() >= state.get("prepare_until", 0))):
                     return {"ok": False, "rc": 2, "error": "本代输入尚未准备"}
                 ack = super()._enqueue_pool_op(op, dict(p, sync_wait=False))
-                if ack.get("ok") and not ack["data"].get("idempotent"):
+                if ack.get("ok"):
+                    vm["control_seen"] = self._mono()
+                    if p.get("idle_release_s") is not None:
+                        vm["idle_release_s"] = p["idle_release_s"]
+                    if ack["data"].get("idempotent"):
+                        publish_guard_state(root, vm)
+                        return ack
                     if op == "pool_lease_start":
                         bind = _append_slot if p.get("append_slot") else _bind
                         bind(vm, dict(p, ckpt_dir=os.path.join(self._safe_lease_dir(aid), "ckpt")), self._mono())
@@ -702,7 +729,6 @@ def guarded_class(base, root):
                         item.update(autonomous_timeout=True, prev_gen=state["lease_gen"]-1)
                     if item.get("stage") == "start_failed" and item.get("start_safe") and not state.get("release_claimed"):
                         state.update(cleaned=True, compute_state="ended", result_state="not_required", guard_state="idle")
-                        state.setdefault("idle_since", self._mono())
                     if item.get("stage") == "sync_failed" and not state.get("release_claimed") and state.get("sync_mode") != "auto":
                         state["drain_confirmed"] = True
                         decide_release(state, ("ended", "failed"), now_mono=self._mono())
@@ -717,7 +743,6 @@ def guarded_class(base, root):
                                 state.pop(key, None)
                             if state.get("sync_mode") == "auto" and state.get("result_state") == "confirmed":
                                 state["drive_stage"] = "confirmed"
-                            state.setdefault("idle_since", self._mono())
                     changed |= state != before
                     item.update(guard_report(state, self._mono()))
                 if changed:
@@ -742,11 +767,12 @@ def guarded_class(base, root):
             return super()._check_pool_deadlines()
 
         def _on_sync_response(self, resp):
-            with locked(root):
-                state = read_guard_state(root)
-                state["board_seen"] = self._mono()
-                publish_guard_state(root, state)
+            _record_board_contact(root, resp, self._mono())
             return super()._on_sync_response(resp)
+
+        def _on_poll_response(self, resp):
+            _record_board_contact(root, resp, self._mono())
+            return super()._on_poll_response(resp)
 
         def _wait_drive_sync_converged(self, expected_aid="", strict_aid=False):
             current = guard_slot(read_guard_state(root), expected_aid)

@@ -700,6 +700,13 @@ def need_pool_owner(pool_id: object, who: Actor | str | None) -> str:
     return pid
 
 
+def need_card_release(pool_id, who):
+    """仅池主或已加入该池的管理员可整机释卡。"""
+    if who is None or (getattr(who, "role", None) != "admin" and not is_owner(pool_id, who)):
+        raise ColabPoolError(403, "仅池主或管理员可释放整张热卡，普通成员请仅停止自己的任务")
+    return need_pool_member(pool_id, who)
+
+
 def user_pool_ids(who: Actor | str) -> set[str]:
     """返回账号 who 有权访问的全部 Colab 池 ID（含本人默认 1 人池与受邀加入的多人共享池）。"""
     uname = _actor_name(who)

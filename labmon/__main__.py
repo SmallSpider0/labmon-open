@@ -1643,7 +1643,7 @@ def _queue_parser() -> argparse.ArgumentParser:
     p_kill.add_argument("--project", help="项目 id（缺省取当前目录 monitor.toml 的 id）")
     p_kill.add_argument("-c", "--config", help="项目配置文件（缺省 monitor.toml）")
     p_kill.add_argument("--requeue", action="store_true", help="按作废重排（不写 .failed，腾出槽位后重新排队）")
-    p_kill.add_argument("--release", action="store_true", help="仅 Colab 池生效：停止此单后同时释放热卡（缺省仅停此单并保留热卡续跑下一兼容单）")
+    p_kill.add_argument("--release", action="store_true", help="仅 Colab 池主或管理员可用，停止此单后同时释放热卡（缺省仅停此单并保留热卡续跑下一兼容单）")
     p_kill.add_argument("--root", help="清单所在目录（同主机/池多条目录跑同名任务时消歧）")
     p_kill.add_argument("--json", action="store_true", help="输出原始 JSON")
 

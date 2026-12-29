@@ -10,7 +10,7 @@ from labmon import __main__ as cli
 from labmon import agent, colabpool as CP, queuectl, store
 from tests.fixtures import join_colab_pool
 from tests.sizes import MediumTest, SmallTest
-from tests.test_colab_host import T0, _ident, _seed_pool_env
+from tests.test_colab_host import T0, _ident, _sample, _seed_pool_env
 
 
 class ColabGpuHintsTest(SmallTest):
@@ -321,10 +321,10 @@ class ColabGpuOrderTest(MediumTest):
         CP.update_pool_config(self.pid, {"targets": ["L4"]}, who=self.owner, t=T0 + 2)
         return op
 
-    def assert_released(self, op):
+    def assert_unbound(self, op, expected):
         card = CP.get_provider_state("alice")["grab"]["warm_cards"][op["session_name"]]
-        self.assertEqual(card["state"], "releasing")
-        self.assertTrue(card["stop_op_id"])
+        self.assertEqual(card["state"], expected)
+        self.assertEqual(bool(card.get("stop_op_id")), expected == "releasing")
         self.assertNotIn("pending_job", card)
         with store.colab_read_conn() as conn:
             self.assertEqual(conn.execute("SELECT status FROM colab_jobs").fetchone()[0], "queued")
@@ -333,7 +333,7 @@ class ColabGpuOrderTest(MediumTest):
     def test_late_success(self):
         op = self.shrink_after_poll()
         CP.handle_grab_new_result(self.pid, op["op_id"], {"ok": True}, t=T0 + 3)
-        self.assert_released(op)
+        self.assert_unbound(op, "warm_idle")
 
     def reconcile(self, op, sessions):
         rec = CP.handle_grab_new_result(self.pid, op["op_id"], {"ok": False, "error_kind": "lost"}, t=T0 + 3)
@@ -346,7 +346,7 @@ class ColabGpuOrderTest(MediumTest):
         op = self.shrink_after_poll()
         self.reconcile(op, [dict(name=op["session_name"], origin_op_id=op["op_id"], endpoint="ep-late",
                                  accel="A100", high_mem=True)])
-        self.assert_released(op)
+        self.assert_unbound(op, "warm_idle")
 
     def test_late_reconcile_without_endpoint_requires_manual_check(self):
         op = self.shrink_after_poll()
@@ -380,9 +380,11 @@ class ColabGpuOrderTest(MediumTest):
         op = self.tick()[0]
         CP.handle_grab_new_result(self.pid, op["op_id"], {"ok": True}, t=T0 + 1)
         CP.update_pool_config(self.pid, {"targets": ["L4"]}, who=self.owner, t=T0 + 2)
-        cmds = agent.provider_poll(self.pid, timeout=0, t=T0 + 3)["commands"]
+        with patch("labmon.colab_pool.provider.log_events") as events:
+            cmds = agent.provider_poll(self.pid, timeout=0, t=T0 + 3)["commands"]
         self.assertFalse([c for c in cmds if c["op"] == "launch_worker"])
-        self.assert_released(op)
+        self.assert_unbound(op, "reconcile_hold")
+        self.assertTrue(any("档位" in row["msg"] for call in events.call_args_list for row in call.args[0]))
 
     def test_disabled_hot_card_and_idle_release(self):
         from tests.test_colab_warm_reuse import _register_online_pool_card
@@ -392,7 +394,12 @@ class ColabGpuOrderTest(MediumTest):
         with self.assertRaises(CP.ColabPoolError):
             CP.dispatch_pool_lease_start(self.pid, "colab-pool-demo", jid, t=T0 + 1, dispatch_fn=lambda *_: self.fail())
         self.tick(2)
-        self.assert_released({"session_name": "colab-pool-demo"})
+        # 首份平台列表没有该卡，先等新鲜心跳复核身份。
+        self.assert_unbound({"session_name": "colab-pool-demo"}, "warm_idle")
+        live = dict(name="colab-pool-demo", endpoint="ep-demo", accel="A100", high_mem=True)
+        agent.provider_record_heartbeat(self.pid, dict(_sample(T0+3), reconciled=True, sessions=[live]), provider_id="p1", t=T0+3)
+        self.tick(4)
+        self.assert_unbound({"session_name": "colab-pool-demo"}, "releasing")
 
     def test_hot_high_mem_not_enabled(self):
         from tests.test_colab_warm_reuse import _register_online_pool_card

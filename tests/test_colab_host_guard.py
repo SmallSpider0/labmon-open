@@ -73,13 +73,47 @@ class HostTest(MediumTest):
     def setUp(self):
         self.root = fixtures.isolated(self)
 
+    def test_heartbeat_and_last_control_gate(self):
+        daemon = host.ColabHostDaemon(pool_id="colab:demo", urls=["https://board.invalid"], token="合成",
+                                      state_path=self.root / "host.json", runner=Mock(), requester=Mock())
+        stop = dict(release_kind="idle", idle_release_s=600)
+        for seconds in (600, 86400):
+            daemon._update_after_heartbeat(200, dict(ok=True, idle_release_s=seconds), True, False)
+            self.assertEqual(daemon.idle_release_s, seconds)
+            self.assertEqual(daemon._stop_needs_review(stop), seconds > 600)
+        self.assertTrue(daemon._stop_needs_review(dict(release_reason="旧排空")))
+        daemon.watchdog.observe_board(ok=False, mono=0)
+        daemon.watchdog.observe_google(ok=True, mono=3600)
+        slot = dict(compute_state="ended", result_state="not_required")
+        status = dict(slots=[slot, dict(slot, compute_state="running")], control_age_s=3600)
+        self.assertEqual([a for _, a in daemon._offline_actions(status, 3600)], ["stop", "limit"])
+        status["control_age_s"] = 2
+        self.assertEqual([a for _, a in daemon._offline_actions(status, 3600)], ["hold", "hold"])
+
+    def test_offline_session_requires_full_hour_and_safe_exit(self):
+        daemon = host.ColabHostDaemon(pool_id="colab:demo", urls=["https://board.invalid"], token="合成",
+                                      state_path=self.root / "host.json", runner=Mock(), requester=Mock(), offline_stop_s=1500)
+        idle = dict(instance_id="vm", attempt_id="task", lease_gen=1, result_state="confirmed", compute_state="ended")
+        generation = daemon.recovery.generation
+        stop = self.enterContext(patch.object(daemon, "_verified_stop", return_value=dict(confirmed=False)))
+        probe = self.enterContext(patch.object(daemon, "_vm_status"))
+        self.enterContext(patch.object(cli, "session_guard"))
+        self.enterContext(patch.object(daemon.auto_sync, "blocks_delivery_check", return_value=False))
+        for now, age in ((1500, 1500), (3600, 2), (3600, 3599), (3600, 3600)):
+            probe.return_value = dict(idle, control_age_s=age)
+            start = time.monotonic() - now
+            daemon.watchdog.observe_board(ok=True, mono=start)
+            daemon.watchdog.observe_board(ok=False, mono=start)
+            daemon._offline_session("demo", {}, generation)
+            self.assertEqual(stop.call_count, int(age == 3600))
+
     def test_preflight_probe_retries_without_ack(self):
         send = Mock(return_value=(200, {}))
         daemon = host.ColabHostDaemon(pool_id="colab:alice", urls=["https://board.invalid"], token="合成",
                                       state_path=self.root / "host.json", runner=Mock(), requester=send,
                                       pool_root="pool", sleep=lambda _: None)
         name = "labmon-pool-alice-demo"
-        payload = dict(session_name=name, guard_version=1, endpoint="ep")
+        payload = dict(session_name=name, guard_version=1, endpoint="ep", release_kind="manual")
         daemon.state.note_managed_session(name, dict(payload, origin_op_id="new"))
         failed = ([], "暂时不可用", "transient")
         ready = ([dict(name=name, endpoint="ep")], None, None)
