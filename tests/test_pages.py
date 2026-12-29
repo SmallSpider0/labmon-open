@@ -1928,6 +1928,57 @@ console.log(JSON.stringify({sameRef, replacedRef, boxInnerSets, morphCalls, inne
         self.assertEqual(res["st1"]["jobIndexBuilds"], 1)
         self.assertFalse(res["lane1"] or res["real1"])
 
+    def test_host_cpu_display_from_worker_apply_cpu_quota(self):
+        """容器经真实 host_info + apply_cpu_quota 切为 config 后（仍有 cpu_ns）仍按 cpu_quota 展示；整机（cpu_ns=None）按 nproc + 配额展示。"""
+        from labmon import worker as W
+        w = W.Worker("h0")
+        d = Path(self.root)
+        cg1 = d / "cg_v1"
+        (cg1 / "cpu").mkdir(parents=True)
+        (cg1 / "cpu" / "cpu.cfs_quota_us").write_text("800000\n")
+        (cg1 / "cpu" / "cpu.cfs_period_us").write_text("100000\n")
+        (cg1 / "cpuacct").mkdir(parents=True)
+        (cg1 / "cpuacct" / "cpuacct.usage").write_text("123456789000\n")
+        cg2 = d / "cg_v2"
+        cg2.mkdir(parents=True)
+        (cg2 / "cpu.max").write_text("800000 100000\n")
+        (cg2 / "cpu.stat").write_text("usage_usec 987654\n")
+        cg_none = d / "cg_none"
+        cg_none.mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"LABMON_OS": "linux"}):
+            with mock.patch.object(W.common, "CG", str(cg1)), mock.patch.object(os, "cpu_count", return_value=32):
+                info_v1 = W.host_info([], str(d))
+            with mock.patch.object(W.common, "CG", str(cg2)), mock.patch.object(os, "cpu_count", return_value=32):
+                info_v2 = W.host_info([], str(d))
+            with mock.patch.object(W.common, "CG", str(cg_none)), mock.patch.object(os, "cpu_count", return_value=4):
+                info_host = W.host_info([], str(d))
+        w.apply_cpu_quota(info_v1, {"cpu_quota": 4.0})
+        w.apply_cpu_quota(info_v2, {"cpu_quota": 4.0})
+        w.apply_cpu_quota(info_host, {"cpu_quota": 2.0})
+        info_v1["cpu_used"] = info_v2["cpu_used"] = 4.0
+        info_host["cpu_used"] = 3.7
+        self.assertEqual(info_v1["cpu_quota_src"], "config")
+        self.assertIsNotNone(info_v1["cpu_ns"])
+        self.assertEqual(info_v2["cpu_quota_src"], "config")
+        self.assertIsNotNone(info_v2["cpu_ns"])
+        self.assertEqual(info_host["cpu_quota_src"], "config")
+        self.assertIsNone(info_host["cpu_ns"])
+        js = (
+            "const fs=require('fs'),{mkCtx,run}=require('./tests/pages/dom.js');"
+            "const p=JSON.parse(fs.readFileSync(0,'utf8')),src=fs.readFileSync(p.ovJs,'utf8');"
+            "const C=mkCtx(src,p.ov,{hash:'#/',filename:'overview.js'});"
+            "const out=p.items.map(it=>run(C,'hostCpuDisplay('+JSON.stringify(it)+')'));"
+            "console.log(JSON.stringify(out));"
+        )
+        r = self._run_node(js, {"ovJs": str(self.render_dir / "overview.js"), "ov": S.overview(), "items": [info_v1, info_v2, info_host]})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d_v1, d_v2, d_host = json.loads(r.stdout.strip())
+        for d_cg in (d_v1, d_v2):
+            self.assertFalse(d_cg["softQuota"])
+            self.assertEqual((d_cg["total"], d_cg["totalText"], d_cg["quotaNote"]), (4, "4.0", ""))
+        self.assertTrue(d_host["softQuota"])
+        self.assertEqual((d_host["total"], d_host["totalText"], d_host["quotaNote"]), (4, "4", "配额 2 核"))
+
     def test_zz_report_elapsed(self):
         """记录整组用时（渲染 + node 进程）：只打印耗时，不把墙钟阈值当正确性断言（#897 1d）。"""
         self.assertGreaterEqual(self.elapsed, 0.0)

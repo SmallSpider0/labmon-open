@@ -2801,12 +2801,16 @@ function registerSvgAndFilterMenu(ctx) {
 
   t("common", "Issue #1904：hostCpuDisplay、无卡 gpus_stale 语义、skipPersonalTag 与 placeTip 右缘夹紧", () => {
     const C = mkCtx(ovSrc, OV, {hash: "#/", filename: "overview.js"});
-    // 1. CPU 口径：个人机 config 软配额 < nproc 按整机 nproc 展示并附配额说明；容器 cgroup (cfs/缺省) 仍按 cpu_quota
-    const soft = run(C, 'hostCpuDisplay({cpu_used: 3.7, cpu_quota: 2.0, cpu_quota_src: "config", nproc: 4})');
+    // 1. CPU 口径：整机统计（cpu_ns == null）且 config 软配额 < nproc 按整机 nproc 展示并附配额说明；容器 cgroup（cpu_ns != null、cfs 或缺省）仍按 cpu_quota
+    const soft = run(C, 'hostCpuDisplay({cpu_used: 3.7, cpu_quota: 2.0, cpu_quota_src: "config", cpu_ns: null, nproc: 4})');
     ok(soft.softQuota === true && soft.total === 4 && soft.totalText === "4" && soft.quotaNote === "配额 2 核", JSON.stringify(soft));
     has(soft.tip, "整机共 4 核"); has(soft.tip, "调度配额 2 核");
-    const softEn = run(C, '(() => { setLangPref("en"); try { return hostCpuDisplay({cpu_used: 3.7, cpu_quota: 2.0, cpu_quota_src: "config", nproc: 4}); } finally { setLangPref("zh-CN"); } })()');
+    const softEn = run(C, '(() => { setLangPref("en"); try { return hostCpuDisplay({cpu_used: 3.7, cpu_quota: 2.0, cpu_quota_src: "config", cpu_ns: null, nproc: 4}); } finally { setLangPref("zh-CN"); } })()');
     ok(softEn.quotaNote === "Quota 2 cores", JSON.stringify(softEn));
+    const cgCfg = run(C, 'hostCpuDisplay({cpu_used: 4.0, cpu_quota: 4.0, cpu_quota_src: "config", cpu_ns: 123456789000, nproc: 32})');
+    ok(cgCfg.softQuota === false && cgCfg.total === 4 && cgCfg.totalText === "4.0" && cgCfg.quotaNote === "", JSON.stringify(cgCfg));
+    const cgCfgZero = run(C, 'hostCpuDisplay({cpu_used: 0.0, cpu_quota: 4.0, cpu_quota_src: "config", cpu_ns: 0, nproc: 32})');
+    ok(cgCfgZero.softQuota === false && cgCfgZero.total === 4 && cgCfgZero.totalText === "4.0" && cgCfgZero.quotaNote === "", JSON.stringify(cgCfgZero));
     const cfs = run(C, 'hostCpuDisplay({cpu_used: 1.5, cpu_quota: 2.0, cpu_quota_src: "cfs", nproc: 32})');
     ok(cfs.softQuota === false && cfs.total === 2 && cfs.totalText === "2.0" && cfs.quotaNote === "", JSON.stringify(cfs));
     const legacy = run(C, 'hostCpuDisplay({cpu_used: 1.5, cpu_quota: 2.0, nproc: 32})');

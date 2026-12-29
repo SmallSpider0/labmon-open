@@ -4891,7 +4891,7 @@ function gpuErrorText(code, backend = "") {
   }
   return GPU_ERROR_CODES.has(k) ? t("common.gpu_err_" + k) : t("common.gpu_err_unknown");
 }
-// 主机 CPU 展示口径唯一归一：容器 cgroup 配额（cfs 或缺省 src）按 cpu_quota；个人机配置调度软配额（cpu_quota_src === "config" 且小于整机 nproc）时 cpu_used 采自整机，分母按 nproc 展示并附柔和配额说明
+// 主机 CPU 展示口径唯一归一：容器 cgroup 计数（cpu_ns != null）、cfs 或缺省 src 按 cpu_quota；仅整机统计（cpu_ns == null 且 cpu_quota_src === "config" 且小于整机 nproc）按 nproc 展示并附柔和配额说明
 function hostCpuDisplay(info) {
   if (!info || typeof info !== "object") {
     return {used: null, total: 0, totalText: "—", quota: null, nproc: 0, softQuota: false, quotaNote: "", tip: ""};
@@ -4901,7 +4901,7 @@ function hostCpuDisplay(info) {
   const quota = rawQuota != null && rawQuota > 0 ? rawQuota : null;
   const rawNproc = finiteNum(info.nproc);
   const nproc = rawNproc != null && rawNproc > 0 ? rawNproc : 0;
-  const softQuota = info.cpu_quota_src === "config" && quota != null && nproc > 0 && quota < nproc;
+  const softQuota = info.cpu_quota_src === "config" && info.cpu_ns == null && quota != null && nproc > 0 && quota < nproc;
   const total = softQuota ? nproc : (quota || nproc || 0);
   const fmtCore = n => Number.isInteger(n) ? String(n) : n.toFixed(1);
   const totalText = total > 0 ? (softQuota ? fmtCore(total) : total.toFixed(1)) : "—";

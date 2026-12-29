@@ -2211,7 +2211,7 @@ function registerRenewAlertTier(ctx) {
       status: {
         t: NOW - 5, gpu_procs_ok: false, running: [], external: [], gpu_procs: [], queues: [], waiting: [], overrides: [],
         info: {
-          os: "windows", nproc: 4, cpu_quota: 2.0, cpu_quota_src: "config", cpu_used: 3.7,
+          os: "windows", nproc: 4, cpu_quota: 2.0, cpu_quota_src: "config", cpu_ns: null, cpu_used: 3.7,
           mem: {limit: 16.0, used: 7.2, src: "meminfo"},
           gpus: [], gpus_stale: true, gpu_error: "cli_missing",
         },
@@ -2225,10 +2225,23 @@ function registerRenewAlertTier(ctx) {
       status: {
         t: NOW - 5, gpu_procs_ok: true, running: [], external: [], gpu_procs: [], queues: [], waiting: [], overrides: [],
         info: {
-          os: "linux", nproc: 32, cpu_quota: 2.0, cpu_quota_src: "cfs", cpu_used: 1.5,
+          os: "linux", nproc: 32, cpu_quota: 2.0, cpu_quota_src: "cfs", cpu_ns: 201382373909614, cpu_used: 1.5,
           mem: {limit: 16.0, used: 4.0, src: "cgroup"}, gpus: [],
         },
         room: {ram: 12.0, cpu: 0.5, cpu_cap: 1, gpus: {}},
+      },
+    };
+    const cgCfgHost = {
+      ...base,
+      id: "srv-cg-cfg", label: "限额容器", owner: null, standalone: false, pool_id: null,
+      worker_up: true,
+      status: {
+        t: NOW - 5, gpu_procs_ok: true, running: [], external: [], gpu_procs: [], queues: [], waiting: [], overrides: [],
+        info: {
+          os: "linux", nproc: 32, cpu_quota: 4.0, cpu_quota_src: "config", cpu_ns: 123456789000, cpu_used: 4.0,
+          mem: {limit: 16.0, used: 4.0, src: "cgroup"}, gpus: [],
+        },
+        room: {ram: 12.0, cpu: 0.0, cpu_cap: 4, gpus: {}},
       },
     };
     const sharedPersonal = {
@@ -2237,7 +2250,7 @@ function registerRenewAlertTier(ctx) {
       caps: {...winCpu.caps, tenancy: "owner_shared"},
       tags: [{k: "tenancy", text: "个人·共享", tip: "共享个人主机"}, {k: "disk", text: "本机盘", tip: "独立工作盘"}],
     };
-    S.hosts = [winCpu, cfsHost, sharedPersonal];
+    S.hosts = [winCpu, cfsHost, cgCfgHost, sharedPersonal];
     const VIEWER = {...ADMIN_ME, name: "viewer", admin: true, account: true, write: true, ops: true};
     const C = accCtx(S, VIEWER, "#/hosts");
     const card = run(C, 'hostCard(D.hosts.find(x => x.id === "pc-win-cpu"), {mode: "hosts"})');
@@ -2277,11 +2290,15 @@ function registerRenewAlertTier(ctx) {
     ok(!selfCard.includes("个人 · alice"), "机主本人视角无须标「个人 · alice」");
     has(selfCard, ">个人</span>");
 
-    // 容器 cgroup 配额（cfs）仍按 cpu_quota 分母显示
+    // 容器 cgroup 配额（cfs 或经 apply_cpu_quota 改为 config 但仍有 cpu_ns）仍按 cpu_quota 分母显示
     const cfsCard = run(C, 'hostCard(D.hosts.find(x => x.id === "srv-cfs"), {mode: "hosts"})');
     const cfsNow = run(C, 'hostNowSec(D.hosts.find(x => x.id === "srv-cfs")).h');
     has(cfsCard, "1.5/2.0"); ok(!cfsCard.includes("配额 2 核"), "容器 cfs 配额不应显示软配额说明");
     has(cfsNow, "1.5 / 2.0 核");
+    const cgCfgCard = run(C, 'hostCard(D.hosts.find(x => x.id === "srv-cg-cfg"), {mode: "hosts"})');
+    const cgCfgNow = run(C, 'hostNowSec(D.hosts.find(x => x.id === "srv-cg-cfg")).h');
+    has(cgCfgCard, "4.0/4.0"); ok(!cgCfgCard.includes("4.0/32") && !cgCfgCard.includes("配额 4 核"), "带 cpu_ns 的 config 配额容器不得误用 nproc");
+    has(cgCfgNow, "4.0 / 4.0 核"); ok(!cgCfgNow.includes("4.0 / 32"), "抽屉中带 cpu_ns 的 config 配额容器不得误用 nproc");
   });
 
 }
