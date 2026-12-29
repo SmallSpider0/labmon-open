@@ -14,6 +14,9 @@ const groups = process.argv.slice(3).filter(Boolean);
 const groupFilter = groups.length ? new Set(groups) : null;
 const ctx = createHarness(W, groupFilter);
 
+const fs = require("fs");
+const path = require("path");
+
 const MODULES = [
   "./checks/home.js",
   "./checks/host.js",
@@ -39,6 +42,22 @@ const MODULES = [
   "./checks/per_host.js",
   "./checks/maintenance.js",
 ];
+
+// 防漏接自检：checks/*.js（排除公共 helpers.js）必须与 MODULES 一一对应，且无重复或死路径
+const checksDir = path.join(__dirname, "checks");
+const diskMods = fs.readdirSync(checksDir).filter(f => f.endsWith(".js") && f !== "helpers.js").sort();
+const regMods = MODULES.map(m => m.replace(/^\.\/checks\//, ""));
+const regSet = new Set(regMods);
+if (regSet.size !== regMods.length) {
+  process.stderr.write("check.js MODULES 存在重复项\n");
+  process.exit(2);
+}
+const missing = diskMods.filter(f => !regSet.has(f));
+const extra = regMods.filter(f => !diskMods.includes(f));
+if (missing.length || extra.length) {
+  process.stderr.write(`check.js MODULES 与 checks/ 不一致：漏登=${JSON.stringify(missing)} 多余=${JSON.stringify(extra)}\n`);
+  process.exit(2);
+}
 
 for (const mod of MODULES) {
   require(mod)(ctx);

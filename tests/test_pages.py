@@ -323,6 +323,59 @@ class PagesTest(LargeTest):
         """运维代操作前端闭环（Issue #1843 PR-2）：入口门禁、三步抽屉、联合缩减提示、不确定态禁重试、时间线单点、记录页与双语。"""
         self._group("maintenance")
 
+    def test_home(self):
+        """工作台总览时间线模型、分层复用与单轮 KPI 去重缓存（#1624、#1625、#1938）。"""
+        self._group("home")
+
+    def test_host(self):
+        """个人主机 CPU 软配额口径、无卡 cli_missing 中性态与不重复个人徽章（#1904）。"""
+        self._group("host")
+
+    def test_fleet(self):
+        """AMD ROCm 主机展示、缺值/缺 CLI/旧卡表与异构池卡型筛选（#1749 PR-2）。"""
+        self._group("fleet")
+
+    def test_pages_checks_registered_and_ledger(self):
+        """#1938 防漏接与稳定 ID 账本：checks/*.js 全登记、结果分组全认领、无重名且与 ledger.json 双向一致。"""
+        from collections import Counter
+
+        checks_dir = Path(HERE, "pages", "checks")
+        disk_mods = sorted(p.name for p in checks_dir.glob("*.js") if p.name != "helpers.js")
+        check_js = Path(HERE, "pages", "check.js").read_text(encoding="utf-8")
+        m_mods = re.search(r"const MODULES\s*=\s*\[(.*?)\];", check_js, re.S)
+        self.assertIsNotNone(m_mods, "check.js 缺少 MODULES 列表")
+        reg_mods = re.findall(r'"\.\/checks\/([^"]+\.js)"', m_mods.group(1))
+        self.assertEqual(len(reg_mods), len(set(reg_mods)), "check.js MODULES 存在重复项")
+        self.assertEqual(sorted(reg_mods), disk_mods, "check.js MODULES 与 checks/*.js 不一致")
+
+        src = Path(__file__).read_text(encoding="utf-8")
+        claimed = set(re.findall(r"""self\._(?:group|one)\(\s*["']([^"']+)["']""", src))
+        actual_counts = Counter(x["g"] for x in self.results)
+        self.assertEqual(set(actual_counts), claimed, "check.js 分组与 test_pages.py 认领分组不一致")
+
+        pairs = [(x["g"], x["n"]) for x in self.results]
+        dups = [k for k, v in Counter(pairs).items() if v > 1]
+        self.assertEqual(dups, [], f"check.js 存在重复 (g, n)：{dups}")
+
+        ledger = json.loads(Path(HERE, "pages", "ledger.json").read_text(encoding="utf-8"))
+        tests = ledger["tests"]
+        ids = [row["id"] for row in tests]
+        self.assertEqual(len(ids), len(set(ids)), "ledger.json 存在重复稳定 ID")
+        self.assertEqual(ledger["total"], len(tests))
+        self.assertEqual(ledger["total"], len(self.results))
+        expected_groups = {g: c for g, c in sorted(actual_counts.items())}
+        ledger_groups = {g: info["count"] for g, info in sorted(ledger["groups"].items())}
+        self.assertEqual(ledger_groups, expected_groups, "ledger.json 分组计数与实际不一致")
+        for g, info in ledger["groups"].items():
+            self.assertTrue(str(info.get("domain", "")).strip(), f"ledger.json 分组 {g} 缺少 domain 说明")
+        ledger_pairs = {(row["g"], row["n"]) for row in tests}
+        actual_pairs = set(pairs)
+        self.assertEqual(
+            ledger_pairs,
+            actual_pairs,
+            f"ledger.json 与 check.js 不一致：缺={sorted(actual_pairs - ledger_pairs)[:5]} 多={sorted(ledger_pairs - actual_pairs)[:5]}",
+        )
+
     def test_help_source_contract(self):
         """#456 防过时静态契约：页面所有 helpTip(key) 引用与 help.js 字典双向匹配（零死 key、零孤儿 key），且登记进 docs/concepts.md 与 AGENTS.md。"""
         pkg = Path(ROOT, "labmon")

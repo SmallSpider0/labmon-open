@@ -4523,4 +4523,61 @@ module.exports = function register(ctx) {
       && growRes.t2.find(([id]) => id === "next_p")?.[1] === 1,
     `无 t1 运行项随 now 1000→1100 增长须携 prevTracks 重排为 2 轨：${JSON.stringify(growRes)}`);
   });
+  t("home", "#1938 单轮 render 仅计算 1 次 homeKpiData 且快照/语言/ACC.me 变更立即失效", () => {
+    const countOn = hash => {
+      const O = accCtx(OV, ADMIN_ME, hash);
+      run(O, "render(true)");
+      return run(O, `(() => {
+        let c = 0;
+        const orig = homeKpiData;
+        homeKpiData = () => { c++; return orig(); };
+        render(false);
+        const view = document.getElementById("view").innerHTML;
+        const drwp = DKEY ? document.getElementById("drwp").innerHTML : "";
+        homeKpiData = orig;
+        const directDrw = route().drw?.k === "kpi" ? homeKpiDrawer(route().drw.id) : "";
+        return {c, view, drwp, directDrw};
+      })()`);
+    };
+    const homeR = countOn("#/");
+    ok(homeR.c === 1, `#/ 单轮 render 应调 1 次 homeKpiData，实际 ${homeR.c}`);
+    for (const h of ["#/kpi/compute", "#/kpi/work", "#/kpi/lease", "#/kpi/alerts"]) {
+      const r = countOn(h);
+      ok(r.c === 1, `${h} 单轮 render 应仅调 1 次 homeKpiData，实际 ${r.c}`);
+      ok(r.drwp === r.directDrw, `${h} 复用缓存后抽屉 DOM 应与直调 homeKpiDrawer 100% 一致`);
+    }
+    const hostsR = countOn("#/hosts");
+    ok(hostsR.c === 0, `#/hosts 无 KPI 抽屉时不应调 homeKpiData，实际 ${hostsR.c}`);
+
+    // 校验缓存失效：快照、语言或 ACC.me 引用变化后必须重算，绝不残留脏缓存
+    const M = accCtx(OV, ADMIN_ME, "#/kpi/compute");
+    const inv = run(M, `(() => {
+      let c = 0;
+      const orig = homeKpiData;
+      homeKpiData = () => { c++; return orig(); };
+      const get = createHomeKpiMemo();
+      const k1 = get();
+      const k2 = get();
+      D = {...D, generated: D.generated + 10};
+      const k3 = get();
+      const prevAcc = ACC.me;
+      ACC.me = {...(ACC.me || {}), name: "other"};
+      const k4 = get();
+      ACC.me = prevAcc;
+      const prevLang = typeof langResolved === "function" ? langResolved() : "";
+      if (typeof setLangPref === "function") setLangPref(prevLang === "en" ? "zh-CN" : "en");
+      const cBeforeLang = c;
+      const k5 = get();
+      const langRecomputed = c === cBeforeLang + 1;
+      homeKpiData = orig;
+      if (typeof setLangPref === "function") setLangPref(prevLang);
+      return {cBeforeLang, langRecomputed, sameRef: k1 === k2, afterSnap: k3 !== k2, afterAcc: k4 !== k3, afterLang: k5 !== k4, nowDiff: k3.now === k1.now + 10};
+    })()`);
+    ok(inv.sameRef && inv.afterSnap && inv.afterAcc && inv.afterLang && inv.nowDiff && inv.langRecomputed && inv.cBeforeLang >= 3,
+      `createHomeKpiMemo 必须同轮复用并在 D/ACC.me/语言变化时立即重算：${JSON.stringify(inv)}`);
+
+    // 无效 KPI 抽屉重定向回首页：单轮链仅算 1 次
+    const badR = countOn("#/kpi/not-exists");
+    ok(badR.c === 1, `#/kpi/not-exists 重定向回首页应复用同轮结果，实际 ${badR.c}`);
+  });
 };
