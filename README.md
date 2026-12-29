@@ -161,10 +161,12 @@ labmon/overview_js/     工作台脚本。core 管路由和导航，app 处理�
 labmon/overview_js/help.js  问号微提示和使用说明抽屉，按需加载 docs/intro.html 的图文
 labmon/types/           接口与页面的类型声明
 labmon/common.js        两页共用的时间线、提示、请求与后台采集逻辑
-labmon/serve.py         看板服务：采集线程、独立巡检与 HTTP；内/公网入口与 ROUTES 权限见 docs/api.md，POST 校验同源与 Host（防跨站见 docs/workbench.md）
-labmon/maintenance.py   内网管理员代重跑的预览、意图防重、结果与原主人通知（docs/api.md）
-labmon/users.py         看板账号、会话与令牌：口令哈希、登录限速、作用域、普通用户快照与记录投影（docs/api.md）
-labmon/deploy.py        看板收部署（快进 main checkout、等平台操作完重启）、运行提交及共用判断（is_doc、Traceback）
+labmon/serve.py         看板服务：采集、巡检与 HTTP；权限见 docs/api.md，防跨站见 docs/workbench.md
+labmon/http_views.py    按需查询、记录与分页
+labmon/http_project_views.py  项目页、投影、明细与事件
+labmon/maintenance.py   代重跑预览、防重、结果与通知（docs/api.md）
+labmon/users.py         账号、会话、令牌、口令与权限投影（docs/api.md）
+labmon/deploy.py        收部署、运行提交与共用判断（is_doc、Traceback）
 labmon/service.py       service install 托管 serve（launchd/systemd）、日志、弹窗与手机推送
 labmon/push.py          Bark/ntfy 配置、地址白名单与推送，纯标准库，TX 看门狗复用
 labmon/escalate.py      人工介入待办与免打扰补推

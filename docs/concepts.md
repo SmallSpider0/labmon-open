@@ -208,7 +208,7 @@
 | 196 | GPU 竖柱阵列（组内页）与全站唯一主机卡片 | `gpuTiles`、唯一主机卡 `hostCard` + `hostGpuBlock` | [→](concepts/ui.md#c196) |
 | 197 | worker 跨平台薄 OS 适配层 | `worker.pure.is_abs_path`、`norm_path`、`worker.osutil` | [→](concepts/worker.md#c197) |
 | 198 | 出站 HTTPS Agent 通道 | `agent.start_guide`、`labmon_agent.main` / `_install_service`、`config.TRANSPORT_MODES` / `host_transport` / `is_agent` / `share_host`、`labmon_agent._prefer_console_python` / `_run_child` | [→](concepts/worker.md#c198) |
-| 199 | HTTP 缓存与项目投影 | `web_assets.WebAssets.static_assets`、`web_assets.WebAssets.render_page`、`domain.project_view` | [→](concepts/core.md#c199) |
+| 199 | HTTP 缓存、按需查询与项目投影 | `serve._ver_cache_load`、`http_views`、`http_project_views`、`domain.project_view` | [→](concepts/core.md#c199) |
 | 200 | 看板内嵌两层使用说明 | `overview_js/help.js`（`helpTip`） | [→](concepts/ui.md#c200) |
 | 201 | 前端版本指纹与长驻页面安全自动刷新 | `config.UI_VERSION_HEADER` | [→](concepts/ui.md#c201) |
 | 202 | 共享队列：逻辑身份、逐行认领 | `worker.pure.ROOM_JOB`、`queuectl.py`、`worker.queue.claim_try` / `joint_current` / `settle` | [→](concepts/pool.md#c202) |

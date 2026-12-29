@@ -150,11 +150,13 @@ labmon/overview_js/     Frontend modules: core, app, account, colab, home, sched
 labmon/overview_js/help.js  Inline help tips and help drawer; lazy-loads docs/intro.html
 labmon/types/           Type declarations for APIs and pages
 labmon/common.js        Shared timeline, hints, requests, and background collection logic
-labmon/serve.py         Dashboard HTTP server and collection loops; LAN & public entries with ROUTES permission table (docs/api.md)
-labmon/users.py         Accounts, sessions, tokens, password hashing, rate limits, scopes, and filtered snapshots/records
-labmon/deploy.py        In-server deploy receiver, active commit tracking, doc/traceback helpers
-labmon/service.py       launchd (macOS) / systemd (Linux) management, service logging, desktop & mobile notifications
-labmon/push.py          Bark/ntfy push notifications, personal URL allowlist validation (stdlib only; shared with watchdog)
+labmon/serve.py         HTTP server, loops, ROUTES table (docs/api.md)
+labmon/http_views.py    On-demand queries, records, pagination
+labmon/http_project_views.py  Project pages, snapshots, events
+labmon/users.py         Accounts, sessions, tokens, scopes, projections
+labmon/deploy.py        Deploy receiver, commit tracking, helpers
+labmon/service.py       launchd/systemd, logging, notifications
+labmon/push.py          Bark/ntfy push & allowlist (stdlib)
 labmon/announcements.py Manual announcements, maintenance/pause banners, scheduled push, and CLI notices
 labmon/hostmaint.py     Host scheduling, draining, verification, and recovery (Windows tickets in winmaint.py and tools/win/)
 labmon/maint.py         Scheduled dashboard maintenance (/healthz, health check, overview card)
