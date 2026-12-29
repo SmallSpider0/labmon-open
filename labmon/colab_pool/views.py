@@ -1324,6 +1324,27 @@ def _ep_live_metrics(iid: str | None, ep_rec: Mapping[str, Any] | None,
             "mem_used": mem_used, "mem_total": mem_total}
 
 
+def _card_rescue_summary(c: Mapping[str, Any], st: str, cur_now: float) -> dict[str, Any]:
+    """面向非池主的脱敏抢救/交付未确认只读摘要，不含原因详情、日志或控制字段。"""
+    slots = card_slots(c)
+    if c.get("drive_stage") == "expired" or any(s.get("drive_stage") == "expired" for s in slots):
+        return {"delivery_unconfirmed": True}
+    if st == "releasing" or not any(
+        s.get("guard_state") == "rescuing" or s.get("rescue_until") is not None
+        or s.get("drive_stage") == "rescuing" or s.get("sync_failed")
+        for s in slots
+    ):
+        return {}
+
+    def _nums(key: str) -> list[float]:
+        return [float(s[key]) for s in slots if isinstance(s.get(key), (int, float)) and not isinstance(s.get(key), bool)]
+
+    raw_u, hard = _nums("rescue_until"), _nums("rescue_hard_until")
+    soft = [v for v in raw_u if v > cur_now]
+    eta = min(soft) if soft else (min(hard) if hard else (min(raw_u) if raw_u else None))
+    return {"rescuing": True, **({"rescue_eta": eta} if eta is not None else {})}
+
+
 def _pool_warm_cards_preview(
     conn: sqlite3.Connection | None,
     pid: str,
@@ -1407,7 +1428,7 @@ def _pool_warm_cards_preview(
     out: list[dict[str, Any]] = []
     for c in raw_cards:
         st = str(c.get("state") or "") or "warm_idle"
-        is_idle = st in ("warm_idle", "resetting")
+        is_idle = st == "warm_idle"
         pj = _mapping_or_empty(c.get("pending_job"))
         aid = None if is_idle else (_card_attempt_id(c) or None)
         att = att_by_id.get(aid) if aid else None
@@ -1442,7 +1463,8 @@ def _pool_warm_cards_preview(
             "adopted": bool(c.get("adopted")), "attach_by": c.get("attach_by", "name"),
             **({"endpoint": c["endpoint"]} if c.get("attach_by") == "endpoint" else {}),
             **({k: c.get(k) for k in ("guard_version", "guard_state", "result_state", "drive_stage", "guard_reason", "rescue_until",
-                                      "rescue_hard_until", "rescue_started_at")} if is_owner_view else {}),
+                                      "rescue_hard_until", "rescue_started_at")} if is_owner_view
+               else _card_rescue_summary(c, st, cur_now)),
             "accel": accel_s,
             "high_mem": bool(c.get("high_mem")),
             "state": st,
@@ -2474,7 +2496,8 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None) -> list[dic
                 "expire_at": raw_expire_at if is_own else None,
                 "effective_expire_at": eff_expire_at,
                 **{key: hsum.get(key) for key in ("provider_online", "provider_status", "provider_frozen", "lease_frozen")},
-                **({key: hsum.get(key) for key in ("managed_unconfirmed", "rescue_count", "rescue_until", "rescue_hard_until", "supply_alert", "guarded_count")} if is_own else {}),
+                **({key: hsum.get(key) for key in ("managed_unconfirmed", "rescue_count", "rescue_until", "rescue_hard_until", "supply_alert", "guarded_count")} if is_own
+                   else ({"supply_block": hsum["supply_block"]} if hsum.get("supply_block") else {})),
                 **sharing.capabilities(hsum["provider_info"]),
                 "provider_info": hsum["provider_info"] if is_own else {k: v for k, v in hsum["provider_info"].items() if k != "colab_cli"},
                 "warm_cards_count": hsum["warm_cards_count"],

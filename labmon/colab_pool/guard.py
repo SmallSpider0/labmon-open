@@ -254,4 +254,10 @@ def guard_view(pid: str, grab: Mapping[str, Any], health: ProviderHealth, *, now
                    rescue_until=min((c["rescue_until"] for c in rescues if c.get("rescue_until")), default=None),
                    supply_alert="release_unconfirmed" if releasing else "rescuing" if rescues else reason,
                    guarded_count=sum(c.get("guard_version") == 1 for c in cards))
+    else:
+        cards = managed_unconfirmed_cards(grab, pool_id=pid)
+        releasing = any(c.get("state") == "releasing" and not release_in_grace(c, now=now) for c in cards)
+        rescues = any(c.get("state") != "releasing" and any(s.get("sync_failed") for s in card_slots(c)) for c in cards)
+        if releasing or rescues:
+            out["supply_block"] = "release_unconfirmed" if releasing else "rescuing"
     return out
