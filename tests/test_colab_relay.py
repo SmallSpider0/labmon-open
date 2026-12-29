@@ -487,7 +487,58 @@ class TestTruncatedReadKeepsStateLines(MediumTest):
             self.assertLessEqual(count, 160 * 1024)
             self.assertEqual((tr.phase, tr._job.progress, tr._job.last_line), ("postprocess", None, "end"))
 
+    def test_first_attach_repeated_running_keeps_progress(self):
+        with tempfile.TemporaryDirectory() as td:
+            for sep in (b" ", b"\n"):
+                path = Path(td) / ("same.log" if sep == b" " else "split.log")
+                path.write_bytes(b"PHASE running" + sep + b"PROGRESS 1/2\nPHASE running\n" + b"step\n" * 8000)
+                tr = self._tracker("staging")
+                LE._LogTailer(str(path)).init_read(tr)
+                self.assertEqual((tr.phase, tr._job.progress), ("running", [1, 2]))
+
+    def test_relay_recompresses_repeated_running(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "train.log"
+            # 尾部恰好占满预算，第二个 running 会被移入摘要。
+            tail = b"PHASE running\n" + b"step\n" * 10 + b"end\n"
+            path.write_bytes(b"PHASE running\nPROGRESS 1/2\n" + tail)
+            res = LE._read_log_chunk(str(path), max_bytes=len(tail))
+            self.assertLessEqual(len(res[2]), len(tail))
+            tr = self._tracker("staging")
+            LE._LogTailer(str(path)).apply(res, tr)
+            self.assertEqual((tr.phase, tr._job.progress, tr._job.last_line), ("running", [1, 2], "end"))
+
+    def test_state_lines_matches_replay_at_every_split(self):
+        def replay(initial, data):
+            tr = self._tracker(initial)
+            tr.feed_line("PROGRESS 3/8")
+            for line in data.decode().splitlines():
+                tr.feed_line(line)
+            return tr.phase, tr._job.progress
+
+        for data in (
+            b"PHASE running PROGRESS 1/2\nPHASE running\n",
+            b"PHASE running\nPROGRESS 1/2\nPHASE running\n",
+            b"PHASE running PROGRESS 1/2\nPHASE staging\nPHASE running\n",
+            b"PHASE staging PROGRESS 1/2\nPHASE running\n",
+            b"PROGRESS 1/2\nPHASE running\n",
+            b"PHASE postprocess\nPHASE running\nPHASE grace\n",
+            b"PHASE grace PROGRESS 1/2\nPHASE staging\nPHASE grace\n",
+            b"PHASE running\nPHASE grace\nPROGRESS 4/9\rPHASE postprocess\nPHASE running\nPROGRESS 1/2\n",
+        ):
+            lines = data.splitlines(keepends=True)
+            once = LE._state_lines(lines)
+            for initial in LE._load_worker_pure().PHASES:
+                expected = replay(initial, data)
+                for i in range(len(lines) + 1):
+                    with self.subTest(initial=initial, data=data, split=i):
+                        summary = LE._state_lines((LE._state_lines(lines[:i]), *lines[i:]))
+                        self.assertEqual(summary, once)
+                        self.assertEqual(replay(initial, summary), expected)
+
     def test_state_lines_bounded_and_ordered(self):
+        cycle = b"PHASE staging\nPHASE running\nPROGRESS 2/9\nPHASE running\nPHASE grace\n"
+        self.assertLessEqual(len(LE._state_lines((cycle * 1000,)).splitlines()), 3)
         lines = LE._state_lines(iter([b"PROGRESS 1/9\nPHASE staging\nPROGRESS 2/9 a\rPROGRESS 3/9 b\n", b"x" * (LE.ATTACH_LOG_PENDING_MAX + 10),
                                       b"\nPHASE running PROGRESS 4/9\nnoise\n"]))
         self.assertEqual(lines, b"PHASE running PROGRESS 4/9\n")

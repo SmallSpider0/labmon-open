@@ -2060,29 +2060,23 @@ def _log_blocks(fh: Any, block: int = ATTACH_LOG_READ_CHUNK, limit: Optional[int
 
 
 def _state_lines(blocks: Iterable[bytes]) -> bytes:
-    """按原顺序保留有界窗口内最后的阶段和进度。中继只传标记，避免超长行撑大载荷。"""
-    last: Dict[str, Tuple[int, bytes]] = {}
-    for pos, raw in enumerate(b"".join(blocks).replace(b"\r", b"\n").split(b"\n")):
+    """保留最后一次写入或清空进度的上下文，以及之后的阶段，最多三行。"""
+    phase = saved_phase = history = b""
+    for raw in b"".join(blocks).replace(b"\r", b"\n").split(b"\n"):
         text = raw.decode("utf-8", errors="replace").strip()
         ph, pr = parse_phase(text), parse_progress(text)
         if ph:
-            marker = b"PHASE " + ph.encode()
-            prior = last.get("phase")
-            # 保留最近一次切入运行阶段的上下文，让 switch_phase 清掉准备期进度。
-            if ph == "running" and (not prior or prior[1] != marker):
-                if prior:
-                    last["before_running"] = prior
-                last["running"] = (pos, marker)
-            last["phase"] = (pos, marker)
+            marker = b"PHASE " + ph.encode() + b"\n"
+            if ph == "running" and marker != phase:
+                # 已知从别的阶段切入时必清进度。未知时保留前面的进度，由初始阶段决定。
+                history = (phase or history) + marker
+                saved_phase = marker
+            phase = marker
         if pr:
-            # 新进度已覆盖旧值，不再需要重放之前的阶段切换。
-            last.pop("before_running", None)
-            last.pop("running", None)
-            last["progress"] = (pos, b"PROGRESS %d/%d" % (pr[0], pr[1]))
-    lines: Dict[int, bytes] = {}
-    for pos, marker in sorted(set(last.values())):
-        lines[pos] = (lines.get(pos, b"") + b" " + marker).strip()
-    return b"".join(line + b"\n" for line in lines.values())
+            # 先重放进度所属阶段，重复声明 running 不能在进度之后触发切换。
+            history = (phase.rstrip() + b" " if ph else phase) + b"PROGRESS %d/%d\n" % (pr[0], pr[1])
+            saved_phase = phase
+    return history if phase == saved_phase else history + phase
 
 
 def _read_log_chunk(
