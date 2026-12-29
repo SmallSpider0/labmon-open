@@ -489,6 +489,7 @@ html { scroll-behavior: smooth; }
     <li><b>服务器重启就是容器重启</b>容器盘重置、容器内的开机自启无效，由看板拉起。</li>
     <li><b>组内别人的服务器只读</b>仅 6 项经维护者授权的例外（保活守护、借用、扫本地盘、临期强制续租、异常停机自动拉起含故障待修轻巡检与提交前退避/公用池候补、一次性目标池自动抢卡含共享随机轻巡检与先开后停），完整条件见 <a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workflow/ops.md#组内服务器例外与权限完整条款">docs/workflow/ops.md</a>；在跑实验的那台要用户勾“已说好”。</li>
     <li><b>测试不弹框、不发通知</b>带 <code>LABMON_NO_NOTIFY=1 LABMON_NO_KEYCHAIN=1</code>，内网状态用 <code>LABMON_LAN</code> 指定。</li>
+    <li><b>最小推送原则</b>增改 <code>service.notify</code> 须过三问准入（无真实损失、无需立刻手动操作或页面/会话已够用则禁接手机推送）；恢复/完成/回执/建议类标 <code>severity="info"</code>；周期 <code>tick()</code> 禁裸调无去重推送（<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workflow/review.md#最小推送门禁">细则</a>）。</li>
     <li><b>只部署 main 上已提交的版本</b>主 checkout 只放 main；分支上没合并的、工作区没提交的都不会传上服务器。</li>
   </ul>
   <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/AGENTS.md#只守真会出事的规则">只守真会出事的规则</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/AGENTS.md#一个概念只有一处实现硬约束">一个概念只有一处实现</a></p>

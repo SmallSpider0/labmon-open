@@ -46,9 +46,17 @@ Codex（另读 `docs/concepts.md` 核第 2 条）与兜底审查共守。兜底�
    - **4 条写法约定**：① 表驱动 `subTest` 优先；② 复用 `tests/scenario.py`（`World`）、`tests/fixtures.py`、`tests/worker/helpers.py`、`tests/golden.py`（`assert_golden`）与 `tests/sim/`；③ 禁墙钟耗时断言与 `time.sleep` 协调，阻塞必带 `timeout`；④ 改写被缓存读的 JSON 一律用 `state.write_atomic` 或 `fixtures.touch_changed`。
    - **三尺寸、7 项棘轮与三测试缝**：新测试继承 `SmallTest`（2s）/ `MediumTest`（15s）/ `LargeTest`（60s，标 `REQUIRES`）；新 `def test_*` ≤ 60 行；过 `tests/test_suite_ratchet.py`（7 项指标只降不升）；优先用时间缝（`labmon/util.now()` / `fixtures.Clock`）、缓存写缝、`LABMON_FAKE_DISK_FREE_GB`。测试/源码新增行比 > 2 或方法超 60 行须在 PR 写理由。
    - **巨型函数条件先拆**：仅约束 `labmon/` 业务/逻辑函数（排除 `tests/` 夹具、静态配置/路由表与纯数据装配）。向 >200 行且高嵌套/多职责核心逻辑函数新增实质逻辑（分支/状态或 ≥ 20 行）时先纯拆分提交；≤ 20 行且不增嵌套免拆；拆分明显增透传与跳转（平铺/紧耦合）允许不拆并在 PR 写一句理由，不机械打 P1。
-6. **硬约束与 GUI 防反弹铁律**：[`AGENTS.md`「只守真会出事的规则」](../../AGENTS.md#只守真会出事的规则)与[授权例外和权限](ops.md#组内服务器例外与权限完整条款)一条不破；涉及页面交互/表单须同时过[`docs/workflow/gui.md`](gui.md) 5 条铁律。
+6. **硬约束与 GUI 防反弹铁律**：[`AGENTS.md`「只守真会出事的规则」](../../AGENTS.md#只守真会出事的规则)与[授权例外和权限](ops.md#组内服务器例外与权限完整条款)一条不破；涉及页面交互/表单须同时过[`docs/workflow/gui.md`](gui.md) 5 条铁律；涉及手机推送须过下方[最小推送门禁](#最小推送门禁)。
 7. **PR 正文**：含档位、独立 `Closes`、按单分节影响清单、“按推荐先做的决定”（不混入“必须等”项）。
 8. **主机能力与 `FEATURE_NEEDS`**：新增或扩展主机功能须在 `labmon/caps.py` `FEATURE_NEEDS` 声明所需能力与不支持原因（`supports`）、补 `CAP_PROFILES` 矩阵断言、页面展示不支持原因，且过 `tests/test_caps_ratchet.py`（白名单外禁增旧谓词）。
+
+### 最小推送门禁
+
+新增或修改 `service.notify` 调用时，审查逐条核对：
+
+1. **三问准入**：① 不推是否会导致真实算力/费用/数据损失；② 接收人此刻能否且必须立刻手动操作；③ 页面或会话提示是否不足以替代推送。三问全成立才准接手机推送，任一不成立禁接。
+2. **信息类禁冒充 `warn`**：恢复通知、完成回执、进度与建议类必显式标 `severity="info"`，禁沿用默认 `warn` 绕过 `include_info=False`。
+3. **周期推送必去重与冷却**：周期 `tick()` 禁裸调 `notify()`，须具备持久化去重或冷却窗口，并配“连续两轮不重推”单测。
 
 发现影响清单缺维度或警示例子时在审查评论提出，由实现者补入 `docs/interactions.md`。
 
