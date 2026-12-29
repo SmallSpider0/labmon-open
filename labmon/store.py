@@ -36,6 +36,7 @@ import sqlite3
 import threading
 import time
 import typing
+import uuid
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Tuple, TypedDict, TypeVar, Union, cast, overload
 
 from . import util
@@ -45,8 +46,9 @@ from .worker.pure import gpu_model, host_cards, is_hold, job_gpu_model_counts, w
 # issue_watch 经 records 在 Python 3.8 导入本模块，运行期别名也须兼容。
 # payload 保留各事件、用量与历史记录的原始 JSON，索引列和查询结果另行约束。
 JsonRow = Dict[str, Any]
-DbIdent = Tuple[str, int, int]
+DbIdent = Union[Tuple[str, int, int], Tuple[str, int, int, str]]
 CacheSignature = Tuple[Union[str, int], ...]
+RecordVersions = Dict[str, Tuple[int, int, int]]  # 写入代次、删除代次、最大 id
 _RecordDays = Dict[str, Tuple[int, Dict[int, int]]]
 _RecordQuery = Tuple[str, List[Union[str, float]]]
 _EventRow = Tuple[float, int, str]
@@ -1557,6 +1559,7 @@ def _upgrade_schema(conn: sqlite3.Connection) -> bool:
     if version == 0:
         conn.executemany("INSERT OR IGNORE INTO store_meta(key, val) VALUES (?, '0')",
                          [(f"gen_{tb}",) for tb in _TABLES])
+        conn.execute("INSERT OR IGNORE INTO store_meta(key, val) VALUES ('db_id', ?)", (uuid.uuid4().hex,))
     if not row:
         conn.execute("INSERT OR IGNORE INTO store_meta(key, val) VALUES ('schema_version', ?)", (str(target),))
     else:
@@ -2055,6 +2058,8 @@ def migrate_hostlogs(*, explicit: bool = False) -> int:
             done_files.append(f)
         if done_files:
             _bump_gen(conn, "hostlog")
+            if total:
+                _bump_gen(conn, "hostlog_del")
     for f in done_files:
         _rename_migrated(f)
     _mark_clean_dir(hl_dir)
@@ -2486,16 +2491,16 @@ def latest_report_triage() -> dict[str, JsonRow]:
 
 # 不指定分类、视图时不会命中“不可能匹配”的分支，按日统计可直接解包。
 @overload
-def _rec_from(table: str, *, since: float, before: float | None = None, host: str | None = None,
+def _rec_from(table: str, *, since: float, by_id: bool = False, before: float | None = None, host: str | None = None,
               cat: None = None, view: None = None, who: str | None = None, to: str | None = None) -> _RecordQuery: ...
 
 
 @overload
-def _rec_from(table: str, *, since: float, before: float | None = None, host: str | None = None,
+def _rec_from(table: str, *, since: float, by_id: bool = False, before: float | None = None, host: str | None = None,
               cat: str | None = None, view: str | None = None, who: str | None = None, to: str | None = None) -> _RecordQuery | None: ...
 
 
-def _rec_from(table: str, *, since: float, before: float | None = None, host: str | None = None,
+def _rec_from(table: str, *, since: float, by_id: bool = False, before: float | None = None, host: str | None = None,
               cat: str | None = None, view: str | None = None, who: str | None = None,
               to: str | None = None) -> _RecordQuery | None:
     """记录两张表（events、hostlog，别名 e）按条件取行的 FROM … WHERE … 与参数（iter_records_merged 与分类计数 record_days / record_rows 共用）：
@@ -2527,17 +2532,18 @@ def _rec_from(table: str, *, since: float, before: float | None = None, host: st
     if to and table == "events":
         clauses.append("e.to_user = ?")
         params.append(to.strip().lower())
+    # 增量按主键区间驱动，避免按主机时间索引扫过全部旧行。
+    src = "FROM events e" if table == "events" else "FROM hostlog e"
+    if by_id:
+        src += " NOT INDEXED"
     if table == "events":
-        src = "FROM events e"
         if host:
-            src = "FROM event_hosts eh JOIN events e ON e.id = eh.event_id"
+            src = (src + " CROSS JOIN event_hosts eh" if by_id else "FROM event_hosts eh JOIN events e") + " ON e.id = eh.event_id"
             clauses.insert(0, "eh.host = ?")
             params.insert(0, host)
-    else:
-        src = "FROM hostlog e"
-        if host:
-            clauses.append("e.host = ?")
-            params.append(host)
+    elif host:
+        clauses.append("e.host = ?")
+        params.append(host)
     return f"{src} WHERE {' AND '.join(clauses)}", params
 
 
@@ -2639,47 +2645,60 @@ _DAY_SQL = "CAST(e.t / 86400 AS INTEGER)"     # 记录按 UTC 日分桶（record
 REC_TABLES = ("events", "hostlog")
 
 
-def db_ident() -> DbIdent | None:
-    """当前库的身份（路径、设备号、inode），库还没建时 None：换了库（恢复、删库重建、换状态目录）身份就变，行 id 从头算。"""
+def db_ident(conn: sqlite3.Connection | None = None) -> DbIdent | None:
+    """当前库的身份（路径、设备号、inode；传入连接时附 store_meta.db_id），换库或 Linux 复用 inode 后身份仍会变化。"""
     path = db_path()
     try:
         st = os.stat(path)
     except OSError:
         return None
-    return (str(path), st.st_dev, st.st_ino)
+    if conn is None:
+        return (str(path), st.st_dev, st.st_ino)
+    row = conn.execute("SELECT val FROM store_meta WHERE key='db_id'").fetchone()
+    return (str(path), st.st_dev, st.st_ino, str(row[0]) if row else "")
 
 
-def record_days(*, since: float = 0.0, host: str | None = None, who: str | None = None) -> tuple[DbIdent | None, _RecordDays]:
-    """分类计数的增量依据（records 的分类统计，#639）：同一个读事务里取 (库身份, {表: (最大 id, {日: 行数})})，
-    行数只数 id 不超过那个最大 id、过了 _rec_from 预筛的行；走 (t)、(host, t) 覆盖索引，不读 payload。库还没建时 (None, {})。"""
+def _record_ver(conn: sqlite3.Connection, table: str) -> tuple[int, int, int]:
+    gen, deleted = _get_gens(conn, (table, table + "_del"))
+    return gen, deleted, conn.execute(f"SELECT MAX(id) FROM {table}").fetchone()[0] or 0
+
+
+def record_days(*, since: float = 0.0, host: str | None = None, who: str | None = None,
+                known_ident: DbIdent | None = None, known: RecordVersions | None = None,
+                out_vers: RecordVersions | None = None) -> tuple[DbIdent | None, _RecordDays]:
+    """同一快照取库身份、版本与预筛后的日行数。传入同一筛选的版本时，省略未变或仅追加的表，版本仍全部返回。"""
     migrate_events()
     migrate_hostlogs()
     path = db_path()
     if not _readable_db(path):
         return None, {}
     out: _RecordDays = {}
-    with _read_conn(path) as conn:
+    with _read_conn(path) as conn, conn:
         conn.execute("BEGIN")
-        try:
-            ident = db_ident()
-            for table in REC_TABLES:
-                fw, params = _rec_from(table, since=since, host=host, who=who)
-                top = conn.execute(f"SELECT MAX(id) FROM {table}").fetchone()[0] or 0
-                rows = conn.execute(f"SELECT {_DAY_SQL}, COUNT(*) {fw} AND e.id <= ? GROUP BY 1", [*params, top]).fetchall()
-                out[table] = (top, dict(rows))
-        finally:
-            conn.execute("COMMIT")
+        ident = db_ident(conn)
+        for table in REC_TABLES:
+            gen, deleted, top = ver = _record_ver(conn, table)
+            if out_vers is not None:
+                prev = known.get(table) if known and known_ident == ident else None
+                out_vers[table] = ver
+                if prev == ver or (prev and deleted == prev[1] and gen != prev[0] and top > prev[2]):
+                    continue
+            fw, params = _rec_from(table, since=since, host=host, who=who)
+            rows = conn.execute(f"SELECT {_DAY_SQL}, COUNT(*) {fw} AND e.id <= ? GROUP BY 1", [*params, top]).fetchall()
+            out[table] = (top, dict(rows))
     return ident, out
 
 
 def record_rows(table: str, *, since: float = 0.0, host: str | None = None, who: str | None = None,
-                after: int = 0, upto: int, day: int | None = None) -> list[tuple[int, str | None, JsonRow | None]]:
+                after: int = 0, upto: int, day: int | None = None, out_vers: RecordVersions | None = None,
+                out_times: list[float] | None = None,
+                out_ident: list[DbIdent | None] | None = None) -> list[tuple[int, str | None, JsonRow | None]]:
     """record_days 那几类行里 id 在 (after, upto] 的（给了 day 只取这一 UTC 日）：[(日, hostlog 的主机或 None, 行)]，
-    解析不了的行给 None（record_days 也数它）。"""
+    解析不了的行给 None。可同时取同一快照的表版本、库身份、与返回行一一对应的时间戳。"""
     path = db_path()
     if not _readable_db(path):
         return []
-    fw, params = _rec_from(table, since=since, host=host, who=who)
+    fw, params = _rec_from(table, since=since, host=host, who=who, by_id=day is None and after > 0)
     if day is not None:
         t_col = "eh.t" if (table == "events" and host) else "e.t"
         # 一元 + 禁选 rowid 主键区间扫，确保按单日扫描命中时间索引（idx_events_t / idx_hostlog_t / idx_hostlog_host_t / idx_event_hosts_host_t）
@@ -2689,10 +2708,18 @@ def record_rows(table: str, *, since: float = 0.0, host: str | None = None, who:
         fw += " AND e.id > ? AND e.id <= ?"
         params = [*params, after, upto]
     stem = "e.host" if table == "hostlog" else "NULL"
-    with _read_conn(path) as conn:
-        rows = conn.execute(f"SELECT {_DAY_SQL}, {stem}, e.payload {fw}", params).fetchall()
+    with _read_conn(path) as conn, (conn if out_vers is not None or out_ident is not None else contextlib.nullcontext()):
+        if out_vers is not None or out_ident is not None:
+            conn.execute("BEGIN")
+            if out_vers is not None:
+                out_vers[table] = _record_ver(conn, table)
+            if out_ident is not None:
+                out_ident.append(db_ident(conn))
+        rows = conn.execute(f"SELECT {_DAY_SQL}, {stem}, e.payload, e.t {fw}", params).fetchall()
     out: list[tuple[int, str | None, JsonRow | None]] = []
-    for d, h, raw in rows:
+    for d, h, raw, ts in rows:
+        if out_times is not None:
+            out_times.append(ts)
         try:
             e = json.loads(raw)
         except ValueError:
@@ -2910,6 +2937,8 @@ def _write_hostlog_batch(tx: sqlite3.Connection, hid: str, todo: list[JsonRow], 
         deleted = max(0, del_cur.rowcount)
         if _has_table(tx, "wait_seen"):
             compacted = _compact_waits(tx, hid, (now - WAIT_RAW_S) // 3600 * 3600, cutoff)
+    if deleted > 0 or compacted:
+        _bump_gen(tx, "hostlog_del")
     if inserted > 0 or deleted > 0 or compacted:
         _bump_gen(tx, "hostlog")
         _bump_gen(tx, f"hostlog:{hid}")
