@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Iterator
 
 from . import config as CF
+from . import lan as L
 from . import lease as LS
 from . import pool as PO
 from . import projects as PJ
@@ -68,7 +69,7 @@ else:
     def send(h: dict) -> tuple[int, str]:
         LS.need("同步联合授权")
         cmd = f"cd {CF.shell_path(home)} && LABMON_HOME=$PWD {shlex.quote(h['python'])} {args}"
-        return W.ssh(h, cmd, payload, timeout=LS.TIMEOUT)
+        return W.ssh(h, cmd, payload, timeout=LS.TIMEOUT, purpose="core")
 
     # 发布在锁内比对版本，丢回执由 _publish 对齐相邻代次。撤权会增代，批内写入可能只完成一部分。
     replayable = req["op"] == "publish" or (req["op"] == "batch" and all(i["op"] == "preview" for i in req["items"]))
@@ -272,6 +273,7 @@ def register(project: str, root: str, jobs: str, pools: str | list[str], *, env_
         if requested_limit and not ready:
             raise CF.ConfigError(WP.PER_HOST_UPGRADE)
         item = pending.get(key)
+        fresh = item is None
         if item:
             reg = item["reg"]
             if item.get("expansion") or batch:
@@ -298,6 +300,12 @@ def register(project: str, root: str, jobs: str, pools: str | list[str], *, env_
         try:
             reply = _exchange(home, dict(op="register", reg=reg, fences=fences, env_from=env_from,
                                          create=create, source=item["source"], par=par, per_host=requested_limit, per_host_ready=ready, **limits))
+        except L.SshBusyError as exc:
+            # 本次没发出，只撤回本轮新建的意图，不能抹掉上轮丢回执的登记。
+            if fresh:
+                del pending[key]
+                _save(index)
+            raise CF.ConfigError(str(exc)) from exc
         except _Rejected:
             del pending[key]
             _save(index)
@@ -309,6 +317,8 @@ def register(project: str, root: str, jobs: str, pools: str | list[str], *, env_
         _finish(index, home, snap, key, fences, reply, who=who)
         try:
             _publish(index, home, snap)
+        except L.SshBusyError as exc:
+            raise CF.ConfigError(f"清单已登记，授权同步失败。{exc}") from exc
         except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
             raise CF.ConfigError("清单已登记，授权待确认，请稍后查看清单状态") from exc
         return reg
@@ -371,6 +381,8 @@ def remove_locked(project: str, root: str, jobs: str, home: str, who: U.Ident | 
         LS.need("移除联合清单")
         try:
             _exchange(home, dict(op="remove", reg=reg, fences=item["fences"], state=item.get("state")))
+        except L.SshBusyError as exc:
+            raise CF.ConfigError(str(exc)) from exc
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise CF.ConfigError("移除结果待确认，请重试移除登记") from exc
         del disk["lists"][rid]
@@ -378,7 +390,10 @@ def remove_locked(project: str, root: str, jobs: str, home: str, who: U.Ident | 
         disk["until"] = 0
         _save(index)
         QC.forget_reg(WP.DOMAIN, root, jobs, home=home, remember_removal=True, prune_snapshot=True)
-        _publish(index, home, ST.snapshot())
+        try:
+            _publish(index, home, ST.snapshot())
+        except L.SshBusyError as exc:
+            raise CF.ConfigError(f"清单已移除，授权同步失败。{exc}") from exc
         return True
     return False
 
@@ -522,6 +537,8 @@ def change(*, project: str | None = None, pools: set[str] | None = None,
     try:
         for home in homes:
             index[home].update(_exchange(home, {"op": "deny", "floor": index[home].get("generation", 0)}))
+    except L.SshBusyError as exc:
+        raise CF.ConfigError(f"未提交配置，已停止续发相关授权。本次撤权失败。{exc}") from exc
     except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
         raise CF.ConfigError("撤权尚未同步，未提交配置，已停止续发相关授权") from exc
     # 删除池永久切断旧登记的引用。同名重建也不能恢复。
@@ -537,6 +554,8 @@ def change(*, project: str | None = None, pools: set[str] | None = None,
         snap = ST.snapshot()
         for home in homes:
             _publish(index, home, snap, transfer=project if transfer else None)
+    except L.SshBusyError as exc:
+        raise CF.ConfigError(f"旧授权已失效，配置已保存。剩余授权同步失败。{exc}") from exc
     except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
         raise CF.ConfigError("旧授权已失效，配置已保存，剩余联合授权尚未同步") from exc
 

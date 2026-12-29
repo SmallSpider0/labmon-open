@@ -637,7 +637,7 @@ def worker_zipapp_bytes(*, from_committed: bool = False) -> bytes:
     return out
 
 
-def ssh(h: dict, remote: str, stdin: str = "", timeout: float | None = None) -> tuple[int, str]:
+def ssh(h: dict, remote: str, stdin: str = "", timeout: float | None = None, *, purpose: L.SshPurpose = "interactive") -> tuple[int, str]:
     """在主机上跑一条命令（stdin 是喂给它的文字），返回 (退出码, 输出)；输出里 stderr 接在 stdout 后面（ssh 连不上的原因也在里面）。"""
     hc = CP.host_caps(h)
     if hc.link != "ssh":
@@ -647,9 +647,9 @@ def ssh(h: dict, remote: str, stdin: str = "", timeout: float | None = None) -> 
             cmd = L.host_ssh_argv(h) + [remote]
         except ConfigError as e:
             return 255, str(e)
+        r = L.ssh_run(cmd, purpose=purpose, input=stdin, capture_output=True, text=True, encoding="utf-8", timeout=timeout)
     else:
-        cmd = ["bash", "-c", remote]     # 没有 ssh：本机（测试用）
-    r = (L.ssh_run if h.get("ssh") else subprocess.run)(cmd, input=stdin, capture_output=True, text=True, encoding="utf-8", timeout=timeout)
+        r = subprocess.run(["bash", "-c", remote], input=stdin, capture_output=True, text=True, encoding="utf-8", timeout=timeout)
     # 两条流都可能在行中间截断，不能拼出一条原本不存在的协议回执。
     sep = "\n" if r.stdout and r.stderr and not r.stdout.endswith("\n") else ""
     return r.returncode, r.stdout + sep + r.stderr
@@ -661,6 +661,8 @@ def ssh_via(cands: list[dict], run: Callable[[dict], tuple[int, str]], *, replay
         last = i + 1 == len(cands)
         try:
             rc, out = run(h)
+        except L.SshBusyError:
+            raise
         except subprocess.TimeoutExpired as exc:
             if last or not replayable or exc.output:
                 raise

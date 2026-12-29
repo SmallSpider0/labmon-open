@@ -71,6 +71,7 @@ import shlex
 import subprocess
 import threading
 import time
+from functools import partial
 from pathlib import Path
 
 from . import lan as L
@@ -554,10 +555,12 @@ def _ssh_cmd(s: dict, *extra: str) -> list[str]:
     return L.ssh_argv(s["ssh"], s["port"], *extra, known_hosts=kh)
 
 
-def ssh(s: dict, remote: str, input: str | None = None, timeout: int = 60) -> tuple[int, str, str]:
+def ssh(s: dict, remote: str, input: str | None = None, timeout: int = 60, *, purpose: L.SshPurpose = "interactive") -> tuple[int, str, str]:
     """在这一台上跑一条命令，返回 (退出码, 标准输出, 标准错误)；ssh 本身连不上时退出码是 255。"""
     try:
-        r = L.ssh_run(_ssh_cmd(s) + [remote], input=input, capture_output=True, text=True, timeout=timeout)
+        r = L.ssh_run(_ssh_cmd(s) + [remote], purpose=purpose, input=input, capture_output=True, text=True, timeout=timeout)
+    except L.SshBusyError as exc:
+        return 1, "", str(exc)
     except subprocess.TimeoutExpired:
         return 255, "", "ssh 超时"
     return r.returncode, r.stdout, r.stderr
@@ -574,12 +577,13 @@ def forget(s: dict) -> None:
         subprocess.run(["ssh-keygen", "-R", f"[{host}]:{port}" if port != 22 else host, "-f", f], capture_output=True, timeout=20)
 
 
-def fetch(s: dict, scan: float | None = None, timeout: int = 60) -> tuple[str | None, str | None]:
+def fetch(s: dict, scan: float | None = None, timeout: int = 60, *, purpose: L.SshPurpose = "background") -> tuple[str | None, str | None]:
     """一条 ssh 跑探针，返回 (原文, 错误)。认作保活的字样（[fleet] keepalive）随命令传过去：探针只读这些保活进程树的 smaps。
     scan：顺带扫根盘这个时刻（开机）以后新写的路径（scan_due 定），探针最多多跑 SCAN_S 秒。"""
     env = f"LABMON_SCAN={int(scan)} LABMON_SCAN_S={SCAN_S} " if scan else ""
     try:
-        rc, out, err = ssh(s, env + "bash -s -- " + shlex.join((conf() or {}).get("keepalive", [])), PROBE.read_text(encoding="utf-8"), timeout + (SCAN_S + 15 if scan else 0))
+        rc, out, err = ssh(s, env + "bash -s -- " + shlex.join((conf() or {}).get("keepalive", [])),
+                           PROBE.read_text(encoding="utf-8"), timeout + (SCAN_S + 15 if scan else 0), purpose=purpose)
     except UnicodeDecodeError as e:
         # 不替换探针中的路径、进程命令等结构字段；整份拒收，沿原失败记录推进轮询。
         return None, f"探针输出不是有效 UTF-8（字节位置 {e.start}–{e.end}），本次未采纳"
@@ -1317,6 +1321,13 @@ def record(s: dict, raw: str | None, err: str | None, cfg: dict, st: dict, t: fl
     """一次探测的结果：更新这台的状态、写曲线与小时累计、记事件。返回要弹通知的消息（只有掉线与恢复；suppress_up 时仅记 fleet_up 事件、不返恢复推送）。"""
     from . import fleetops as FO
 
+    if err == L.SSH_BUSY:
+        # 只推进轮询，缺样打断连续空闲证据，保留上次实测时间和连通计数。
+        st.update(ssh_busy_at=t, error=err, idle_since=None)
+        st.pop("idle_cards", None)
+        st.pop("guard_zero", None)
+        return []
+    st.pop("ssh_busy_at", None)
     out, prev = [], st.get("last")
     st["last"] = t
     a = None
@@ -2011,8 +2022,9 @@ def tick(t: float | None = None, fetch_fn: _Fetch | None = None, cfg: dict | Non
     if not cfg or not cfg["servers"]:
         return []
     probe = fetch_fn is not None or L.check(t)["ok"]     # 本机不在内网：不探（不记连不上、不报掉线），租期照常提醒
+    fetch_one = fetch_fn or (partial(fetch, purpose="interactive") if force else fetch)
     with file_lock(state_dir() / "lock"):            # 看板线程与命令行 labmon fleet probe 不同时改状态
-        return _tick(time.time() if t is None else t, fetch_fn or fetch, cfg, force, probe, fetch_fn is None,
+        return _tick(time.time() if t is None else t, fetch_one, cfg, force, probe, fetch_fn is None,
                      ssh_fn or (ssh if fetch_fn is None else None), busy, groups=groups, per_user=per_user,
                      suppress_up=suppress_up)
 
@@ -2041,6 +2053,8 @@ def _tick(t: float, fetch_fn: _Fetch, cfg: dict, force: str | None, probe: bool 
 
     def due(s: dict[str, Any]) -> float:
         st = sts.get(s["id"]) or {}
+        if "ssh_busy_at" in st:
+            return t - st["ssh_busy_at"] - TICK
         gap = TICK if st.get("fails") and not st.get("down") else cfg["interval"]
         return t - st.get("last", 0) - gap
     pick = next((s for s in cfg["servers"] if s["id"] == force), None) if force else \
@@ -2048,7 +2062,7 @@ def _tick(t: float, fetch_fn: _Fetch, cfg: dict, force: str | None, probe: bool 
     if pick and probe:
         scan = None if force else scan_due(pick, sts.get(pick["id"]) or {}, t)   # 点的、平台操作要的立即探测不顺带扫（要快）
         raw, err = fetch_fn(pick, scan) if scan else fetch_fn(pick)
-        if raw is not None or not lan or L.check(t)["ok"]:        # 连不上时先看是不是刚离开内网：是就不记
+        if raw is not None or not lan or err == L.SSH_BUSY or L.check(t)["ok"]:        # 连不上时先看是不是刚离开内网：是就不记
             st = sts.setdefault(pick["id"], {})
             _emit_link(pick, record(pick, raw, err, cfg, st, t, suppress_up=suppress_up))
             if ssh_fn and raw is not None:

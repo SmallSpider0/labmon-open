@@ -236,8 +236,10 @@ def _fetch_remote(h: dict, remote: str, stdin_data: str | None, new: dict, timeo
     try:
         kw: dict[str, str | int] = {"input": stdin_data} if stdin_data is not None else {"stdin": subprocess.DEVNULL}
         if h.get("ssh"):
-            kw["retry_mux"] = True
+            kw.update(retry_mux=True, purpose="core")
         r = cast("_TextRun", L.ssh_run if h.get("ssh") else subprocess.run)(cmd, capture_output=True, text=True, timeout=timeout, **kw)
+    except L.SshBusyError as exc:
+        return None, str(exc)
     except subprocess.TimeoutExpired:
         return None, "ssh 超时"
     if r.returncode != 0:
@@ -522,10 +524,12 @@ def _project_worker_state(cands: list[dict]) -> tuple[str | None, str | None]:
     def read(h: dict) -> tuple[int, str]:
         # 代读机没挂上共享盘时，不能把缺目录当作项目已空闲。
         check = "" if h is host else f"test -d {home}/hosts || exit 1; "
-        return ssh(h, check + remote, timeout=20)
+        return ssh(h, check + remote, timeout=20, purpose="core")
 
     try:
         rc, out = ssh_via(cands, read, replayable=True)
+    except L.SshBusyError as exc:
+        return None, str(exc)
     except (OSError, subprocess.TimeoutExpired):
         return None, "读不到 worker 目录"
     return (out, None) if rc == 0 else (None, "读不到 worker 目录")
@@ -1603,9 +1607,8 @@ def _write_host_sched(h: dict, sh: dict, *, ssh_fn: _SSH | None = None, timeout:
     if ssh_fn is not None or h.get("ssh"):
         d = shell_path(str(h["worker_home"]).rstrip("/") + "/hosts/" + hid)
         remote = f"mkdir -p {d} && cat > {d}/sched.json.tmp && mv {d}/sched.json.tmp {d}/sched.json"
-        run = ssh_fn or ssh
         try:
-            rc, out = run(h, remote, stdin=payload)
+            rc, out = ssh_fn(h, remote, stdin=payload) if ssh_fn else ssh(h, remote, stdin=payload, timeout=timeout, purpose="core")
         except Exception as e:  # noqa: BLE001
             return False, str(e)
         if rc != 0:
@@ -1683,7 +1686,7 @@ def _refresh_joint_sched(by: dict, hosts: list[dict], regs: list[dict], *, use_s
 
     def checked_ssh(h: dict, remote: str, *, stdin: str) -> tuple[int, str]:
         LS.need("补发联合调度设置")
-        return ssh(h, LS.remote_sh(h, "read") + 'test "$lok" = 0 && ' + remote, stdin=stdin, timeout=LS.TIMEOUT)
+        return ssh(h, LS.remote_sh(h, "read") + 'test "$lok" = 0 && ' + remote, stdin=stdin, timeout=LS.TIMEOUT, purpose="core")
 
     sync_sched_now(changed, snap=snap, ssh_fn=checked_ssh, clear=False)
 
@@ -2739,7 +2742,8 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
                     grace = None  # 交接后首轮连通照常结束链路宽限。
         started = ((e.get("status") or {}).get("info") or {}).get("started")
         label = e["label"]
-        step = link_step(hs, None if e.get("lan_off") else not e.get("error"), t)
+        local_busy = e.get("error") == L.SSH_BUSY
+        step = None if local_busy else link_step(hs, None if e.get("lan_off") else not e.get("error"), t)
         in_fleet = host_caps(c).source == "member" or str(e["id"]) in fids or (bool(fid) and fid in fids)
         pk = host_platform(c, fleet_ids=fids, fleet_servers=fleet_servers)
         is_scm_managed = is_scm_managed_host(c, fleet_servers=fleet_servers)
@@ -2800,7 +2804,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
         else:
             e["health"] = {"state": "down" if hs["down"] else "suspect" if hs["fails"] else "ok", "fails": hs["fails"],
                            "since": hs.get("since") if hs["fails"] else None, "why": hs["down"]}
-        if e.get("error") and e["health"]["state"] == "ok" and deploying(t):
+        if e.get("error") and not local_busy and e["health"]["state"] == "ok" and deploying(t):
             e["health"].update(state="suspect", since=t)
         if last_ok_val is not None:
             e["health"]["last_ok"] = last_ok_val

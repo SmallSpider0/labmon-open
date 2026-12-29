@@ -1194,9 +1194,11 @@ def test_external(hid: str, who: U.Ident) -> dict:
         else:
             argv = lan.host_ssh_argv(h, "-o", f"ConnectTimeout={TEST_TIMEOUT_S}")
             remote_cmd = f"{shell_path(py)} -c {shlex.quote(script)} {shell_path(dr)}"
-            r = lan.ssh_run(argv + [remote_cmd], capture_output=True, text=True, timeout=TEST_TIMEOUT_S + 5)
+            r = lan.ssh_run(argv + [remote_cmd], purpose="interactive", capture_output=True, text=True, timeout=TEST_TIMEOUT_S + 5)
     except ConfigError as e:
         return {"ok": False, "id": hid, "error": str(e), "hint": "请先生成专用公钥并授权到目标机"}
+    except lan.SshBusyError as exc:
+        return {"ok": False, "id": hid, "error": str(exc)}
     except subprocess.TimeoutExpired:
         return {"ok": False, "id": hid, "error": f"连接超时（{TEST_TIMEOUT_S} 秒）", "hint": "核对主机地址、端口与防火墙"}
     except OSError as e:

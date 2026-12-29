@@ -416,10 +416,13 @@ class SSHLink(Link):
             f"done; else cat >/dev/null; exit 1; fi"
         )
         run = ssh_fn or W.ssh
-        if ssh_fn is None and _accepts_ssh_timeout(run):
-            rc, out = cast("_TimedSSH", run)(self.host, remote, stdin=stdin_data, timeout=timeout)
-        else:
-            rc, out = run(self.host, remote, stdin=stdin_data)
+        try:
+            if ssh_fn is None and _accepts_ssh_timeout(run):
+                rc, out = cast("_TimedSSH", run)(self.host, remote, stdin=stdin_data, timeout=timeout)
+            else:
+                rc, out = run(self.host, remote, stdin=stdin_data)
+        except L.SshBusyError as exc:
+            return False, str(exc)
         if rc == 0:
             return True, ""
         return False, (out or "").strip() or f"SSH 写入控制文件失败（退出码 {rc}）"
@@ -439,11 +442,15 @@ class SSHLink(Link):
                 remaining = deadline - clock()
                 try:
                     if remaining <= 0:
-                        raise subprocess.TimeoutExpired(name, 0)
+                        if name in _READONLY_OPS:
+                            raise LinkTransportError("SSH 操作超时")
+                        raise LinkError(429, "本地准备超时，请求未发出，请稍后重试")
                     if timed:
                         rc, out = cast("_TimedSSH", run)(self.host, cmd, stdin=stdin_data, timeout=remaining)
                     else:
                         rc, out = run(self.host, cmd, stdin=stdin_data)
+                except L.SshBusyError as e:
+                    raise LinkError(429, str(e)) from e
                 except subprocess.TimeoutExpired as e:
                     msg = f"{self.host.get('id')}：SSH 操作超时"
                     if name in _READONLY_OPS:

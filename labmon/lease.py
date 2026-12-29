@@ -260,8 +260,11 @@ def _run(h: _Host, mode: str, me: str, timeout: float = TIMEOUT) -> LeaseReading
     except ConfigError:
         return None
     try:
-        r = (L.ssh_run if h.get("ssh") else subprocess.run)(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
+        if h.get("ssh"):
+            r = L.ssh_run(cmd, purpose="core", capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        else:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except (L.SshBusyError, subprocess.TimeoutExpired):
         return None
     return parse(r.stdout)
 
