@@ -33,7 +33,7 @@ from .leases import (
 from .model import (
     ColabPoolError, DEFAULT_IDLE_RELEASE_S, GRAB_412_COOL_S, GRAB_429_BASE_S, GRAB_429_CAP_S, GRAB_DEFAULT_SETTINGS,
     GRAB_RECONCILE_ATTENTION_GRACE_S, GRAB_STOP_ALERT_STREAK, GRAB_STOP_RETRY_BASE_S, GRAB_STOP_RETRY_CAP_S, GRAB_SUBMIT_TIMEOUT_S, _ACCEL_CANON,
-    tier_eligible, grab_web_guide_state, manual_sessions, manual_stoppable, pending_manual_stop, manual_stop_conflict, GRAB_WEB_GUIDE_WAIT_S,
+    tier_eligible, grab_web_guide_state, manual_stoppable, pending_manual_stop, manual_stop_conflict,
     anonymous_baseline, CREATE_CONFLICTS, is_quiet_reconciling_task, session_index, web_session_key, web_binding, adopted_binding, web_candidate, web_adoption_blocked, valid_endpoint, session_changes_blocked,
     _is_sample_before_provider_baseline,
     _probe_delay, effective_cap, _record_session_cap, _ack_provider_baseline, _actor_name, _clean_str,
@@ -1077,19 +1077,9 @@ def colab_grab_tick(
                 pstat=pstat, prov_online=prov_online, occupied=occupied,
                 board_jobs=board_jobs, now=now, pool_res=pool_res,
             )
-            guide = None
-            if "web_guide_notified_wave" not in grab and grab["tasks"] and prov_online:
-                guide = _web_guide(conn, pid, pstate, grab, targets, row[3], now, prov_online, pstat["reconciled"],
-                                   pstat.get("provider_frozen"), manual_sessions(pid, grab, pstat))
-                if guide:
-                    grab["web_guide_notified_wave"] = guide["since"]
-                    changed = True
             if changed or c1 or c2:
                 _save_grab_in_tx(conn, pid, pstate, grab, now)
 
-        if guide and LS.primary():
-            _notify_colab_grab(owner, notice("grab_web_guide", pool=row[2] or pid, minutes=GRAB_WEB_GUIDE_WAIT_S // 60,
-                                             targets=guide["targets_text"]))
         if pending_bindings:
             from .. import ephemeral as EP
             for b_hid, b_iid, b_jid, b_aid, b_jn in pending_bindings:

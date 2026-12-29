@@ -286,12 +286,9 @@ class ColabGrabStateMachineTest(MediumTest):
         with mock.patch.object(CLP, "_notify_colab_grab") as push:
             second = CLP.colab_grab_tick(pid, t=now)["pools"][pid]["dispatched"][0]
             CLP.colab_grab_tick(pid, t=now + 1)
-            push.assert_called_once()
-            self.assertEqual(push.call_args.args[0], actor.name)
-            self.assertIn("已持续 20 分钟未抢到 A100", str(push.call_args.args[1]))
+            push.assert_not_called()
         CLP.handle_grab_new_result(pid, second["op_id"], {"ok": True, "endpoint": "demo-card"}, t=now + 2)
         self.assertIsNone(progress(now + 2))
-        self.assertNotIn("web_guide_notified_wave", CLP.get_pool(pid)["provider_state"]["grab"])
 
     def test_web_guide_budget_and_success_during_wave(self):
         from labmon.colab_pool.grab import _web_guide
