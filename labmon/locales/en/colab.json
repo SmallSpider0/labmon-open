@@ -891,7 +891,7 @@
   "ed_keep_range_h": "0–24 h",
   "ed_keep_exact": "Current {dur}",
   "ed_keep_zero_warn": "Setting 0 releases the GPU right after jobs finish; avoid when GPUs are scarce.",
-  "ed_keep_note": "Won't auto-stop on job failure or brief disconnects during hold; only manual release or hard limits apply.",
+  "ed_keep_note": "Sets idle delay before auto-release; disconnects, recovery timeouts, or manual release may still stop it.",
   "keep_p_10m": "10 min",
   "keep_p_1h": "1 h",
   "keep_p_6h": "6 h",
