@@ -1277,17 +1277,28 @@ function registerPostAndNetworkRetries(ctx) {
     await run(O, 'probeNow("srv-a")');
     ok(run(O, 'N === 1 && PERR["srv-a"] === "探测失败：回到内网再操作"'), "HTTP 拒绝应直接显示服务端原因");
   });
-  ta("overview", "看板服务连不上（#177）：顶栏一句人话、提早重试、连上恢复；立即采集与读数自动重试；会改状态的写请求不重发", async () => {
+  ta("overview", "看板服务连不上（#177、#1915）：前 2 次静默宽限、第 3 次温和重连、超阈值升级错误、连上恢复；立即采集与读数自动重试；写请求不重发", async () => {
     const O = ovCtx(OV, RR);
     run(O, `SF = []; NOT = true; ${NETTIMERS.replace("NOT = false;", "")} ${NETFAIL}`);
     await run(O, "poll()");
+    ok(run(O, "OFFLINE") === null && run(O, "NET_STATE") === "grace", "第 1 次断连应静默宽限：" + run(O, "OFFLINE"));
+    ok(run(O, "T.some(ms => ms < 15000)"), "连不上时没有提早再取：" + run(O, "JSON.stringify(T)"));
+    await run(O, "poll()");
+    ok(run(O, "OFFLINE") === null && run(O, "NET_STATE") === "grace", "第 2 次断连仍应静默宽限");
+    await run(O, "poll()");
+    const soft = run(O, "OFFLINE");
+    ok(soft === "正在重新连接，稍后自动恢复" && run(O, "NET_STATE") === "soft", "第 3 次断连应显示温和提示：" + soft);
+    run(O, "render(true)"); const softTop = el(O, "top").innerHTML;
+    has(softTop, "正在重新连接，稍后自动恢复", "温和提示顶栏");
+    has(softTop, 'data-net-soft="1"', "温和提示样式");
+    ok(!/var\(--bad\)/.test(softTop), "温和提示不应标红：" + softTop);
+    for (let i = 0; i < 3; i++) await run(O, "poll()");
     const off = run(O, "OFFLINE");
-    ok(off === run(O, 'netText("poll")') && !/Load failed/.test(off), "定时取数连不上：" + off);
+    ok(off === run(O, 'netText("poll")') && !/Load failed/.test(off), "超阈值后应升级原有断连提示：" + off);
     run(O, "render(true)"); const top = el(O, "top").innerHTML;
     has(top, run(O, 'netText("poll")'), "顶栏"); ok(!/Load failed/.test(top), "顶栏露了浏览器的原始报错");
-    ok(run(O, "T.some(ms => ms < 15000)"), "连不上时没有提早再取：" + run(O, "JSON.stringify(T)"));
     run(O, `fetch = u => { SF.push(u); return Promise.resolve({ok: true, json: () => Promise.resolve(JSON.parse(JSON.stringify(D)))}); }`);
-    await run(O, "poll()"); ok(run(O, "OFFLINE") === null, "连上了还标着连不上");
+    await run(O, "poll()"); ok(run(O, "OFFLINE") === null && run(O, "NET_STATE") === "" && run(O, "NETN") === 0, "连上了还标着连不上或未清零计数");
     // 立即采集：连不上两次后连上，自动重试到成
     run(O, `SF = []; NOT = false; N = 0; fetch = u => { SF.push(u); return ++N <= 2 ? Promise.reject(new TypeError("Load failed")) : Promise.resolve({ok: true, json: async () => u.startsWith("collect") ? {state: "done"} : structuredClone(D)}); }`);
     await run(O, "collectNow()");
@@ -1314,18 +1325,104 @@ function registerPostAndNetworkRetries(ctx) {
     err = null; try { await run(O, `fleetPost("renew", {})`); } catch (e) { err = e; }
     ok(err && err.message === W && run(O, "SF.filter(u => u.startsWith('fleet/op/')).length") === 1, "平台操作连不上时重发了或说法不对");
   });
-  ta("project", "项目页：看板服务连不上（#177）时顶栏一句人话、提早重试、连上恢复；立即采集自动重试", async () => {
+  ta("project", "项目页：看板服务连不上（#177、#1915）前 2 次静默、第 3 次温和重连、超阈值升级错误；立即采集自动重试", async () => {
     const P = mkCtx(pgSrc, PJ, {filename: "page.js"});
     run(P, `SF = []; NOT = true; ${NETTIMERS.replace("NOT = false;", "")} ${NETFAIL}`);
     await run(P, "poll()");
-    ok(run(P, "OFFLINE") === run(P, 'netText("poll")'), "项目页定时取数连不上：" + run(P, "OFFLINE"));
+    await run(P, "poll()");
+    ok(run(P, "OFFLINE") === null && run(P, "NET_STATE") === "grace", "项目页前 2 次断连应静默：" + run(P, "OFFLINE"));
+    ok(run(P, "T.some(ms => ms < 15000)"), "项目页连不上时没有提早再取");
+    await run(P, "poll()");
+    ok(run(P, "OFFLINE") === "正在重新连接，稍后自动恢复" && run(P, "NET_STATE") === "soft", "项目页第 3 次断连应显示温和提示：" + run(P, "OFFLINE"));
+    run(P, "render()"); const softApp = P.document.getElementById("app").innerHTML;
+    has(softApp, 'data-net-soft="1"', "项目页温和提示样式");
+    ok(!softApp.includes("var(--bad)") || !softApp.includes(run(P, 'netText("poll")')), "项目页温和态不应显示断连红字");
+    for (let i = 0; i < 3; i++) await run(P, "poll()");
+    ok(run(P, "OFFLINE") === run(P, 'netText("poll")'), "项目页超阈值后应升级断连提示：" + run(P, "OFFLINE"));
     run(P, "render()"); const app = P.document.getElementById("app").innerHTML;
     has(app, run(P, 'netText("poll")'), "项目页顶栏"); ok(!/Load failed/.test(app), "项目页露了浏览器的原始报错");
-    ok(run(P, "T.some(ms => ms < 15000)"), "项目页连不上时没有提早再取");
     run(P, `SF = []; NOT = false; N = 0; fetch = u => { SF.push(u); return ++N <= 2 ? Promise.reject(new TypeError("Load failed"))
       : Promise.resolve({ok: true, json: () => Promise.resolve(u.startsWith("collect") ? {state: "done"} : JSON.parse(JSON.stringify(D)))}); }`);
     await run(P, "collectNow()");
     ok(run(P, "SF.filter(u => u === 'collect?async=1').length") === 3 && run(P, "OFFLINE") === null, "项目页立即采集没自动重试到成：" + run(P, "JSON.stringify([SF, OFFLINE])"));
+  });
+  ta("overview", "#1915 轮询瞬时错误分类：502/504/重启 503 静默宽限与温和升级、304 复位、时间超阈值升级、401/403 与非重启 503 及写请求即时报错", async () => {
+    const O = ovCtx(OV, RR);
+    run(O, `
+      T = [];
+      setTimeout = (f, ms) => { T.push(ms); return T.length; };
+      clearTimeout = () => {};
+      mkResp = (status, body) => Promise.resolve({
+        ok: status >= 200 && status < 300,
+        status,
+        headers: {get: () => null},
+        json: async () => body,
+      });
+    `);
+    // a) 已有快照时连续 2 次 HTTP 502 静默重试，第 3 次返回 304 立即清零且页面不标红
+    run(O, `fetch = () => mkResp(502, null);`);
+    await run(O, "poll()");
+    await run(O, "poll()");
+    ok(run(O, "OFFLINE") === null && run(O, "NET_STATE") === "grace" && run(O, "NETN") === 2, "连续 2 次 502 应静默宽限");
+    ok(run(O, "JSON.stringify(T)") === "[1000,2000]", "退避间隔应按 NET_WAIT：" + run(O, "JSON.stringify(T)"));
+    run(O, `fetch = () => mkResp(304, null);`);
+    await run(O, "poll()");
+    ok(run(O, "OFFLINE") === null && run(O, "NETN") === 0 && run(O, "NET_SINCE") === 0 && run(O, "NET_STATE") === "", "304 应立即清零失败计数");
+    // b) 重启标记 503（shutting_down: true）：第 3 次显示温和更新提示，持续超 18s 升级原有断连提示
+    run(O, `T = []; fetch = () => mkResp(503, {error: "重启中", shutting_down: true});`);
+    await run(O, "poll()");
+    await run(O, "poll()");
+    await run(O, "poll()");
+    ok(run(O, "OFFLINE") === "服务正在更新，稍后自动恢复" && run(O, "NET_STATE") === "soft", "重启 503 第 3 次应显示更新提示：" + run(O, "OFFLINE"));
+    run(O, "render(true)");
+    has(el(O, "top").innerHTML, 'data-net-soft="1"', "重启 503 顶栏应为温和样式");
+    ok(!/var\(--bad\)/.test(el(O, "top").innerHTML), "重启 503 温和态不应标红");
+    // 504 同样计入瞬时失败，持续超过 18s 立即升级原有断连错误提示
+    run(O, `NET_SINCE = Date.now() - 19000; fetch = () => mkResp(504, null);`);
+    await run(O, "poll()");
+    ok(run(O, "OFFLINE") === run(O, 'netText("poll")') && run(O, "NET_STATE") === "err", "超过 18s 后应升级原有断连提示：" + run(O, "OFFLINE"));
+    run(O, "render(true)");
+    has(el(O, "top").innerHTML, "var(--bad)", "超阈值后顶栏应恢复红错样式");
+    // d) 401/403 与非重启 503 必须即时报错、不静默、不安排自动重试；POST 写请求遇 502 不重试
+    for (const st of [401, 403, 503]) {
+      run(O, `pollNetReset(); T = []; fetch = () => mkResp(${st}, {error: "denied"});`);
+      await run(O, "poll()");
+      ok(run(O, "NET_STATE") === "err" && run(O, "T.length") === 0, `HTTP ${st} 不应静默或重试`);
+      has(run(O, "OFFLINE"), "HTTP " + st, `HTTP ${st} 报错文案`);
+    }
+    run(O, `SF = []; fetch = u => { SF.push(u); return mkResp(502, {error: "bad gateway"}); };`);
+    const postRes = await run(O, `postJSON("api/test", {a: 1})`);
+    ok(postRes.status === 502 && run(O, "SF.length") === 1, "POST 写请求遇 502 不得自动重试");
+  });
+  ta("project", "#1915 首次加载无旧数据遇 502 保留温和重连加载态并有限退避，超阈值后切错误态，401 即时报错", async () => {
+    const P = mkCtx(pgSrc, PJ, {filename: "page.js"});
+    run(P, `
+      D = null; NOW = 0; SWITCH_LOADING = true; SWITCH_TITLE = "Proj A"; SWITCH_ERR = ""; SWITCH_MSG = "";
+      T = [];
+      setTimeout = (f, ms) => { T.push(ms); return T.length; };
+      clearTimeout = () => {};
+      mkResp = (status, body) => Promise.resolve({
+        ok: status >= 200 && status < 300, status,
+        headers: {get: () => null}, json: async () => body,
+      });
+      fetch = () => mkResp(502, null);
+    `);
+    await run(P, "poll()");
+    ok(run(P, "SWITCH_ERR") === "" && run(P, "SWITCH_MSG") === "正在重新连接，稍后自动恢复" && run(P, "NET_STATE") === "soft", "首次加载 502 应保留温和重连态");
+    const html1 = P.document.getElementById("app").innerHTML;
+    has(html1, 'role="status"', "首次加载温和态 role");
+    has(html1, "正在重新连接，稍后自动恢复", "首次加载温和文案");
+    ok(!html1.includes('role="alert"'), "首次加载 502 不应立即弹红错");
+    // 有限退避 5 次后第 6 次超过阈值：转为错误态并停止继续排自动重试定时器
+    for (let i = 0; i < 4; i++) await run(P, "poll()");
+    ok(run(P, "T.length") === 5, "有限退避应恰好排 5 次：" + run(P, "T.length"));
+    await run(P, "poll()");
+    ok(run(P, "NET_STATE") === "err" && run(P, "SWITCH_ERR") === run(P, 'netText("poll")') && run(P, "T.length") === 5, "超阈值后应切错误态且不再自动重试");
+    has(P.document.getElementById("app").innerHTML, 'role="alert"', "超阈值后应显示错误 alert");
+    // 首次加载遇 401 即时报错，不静默不重试
+    run(P, `pollNetReset(); SWITCH_ERR = ""; SWITCH_MSG = ""; T = []; fetch = () => mkResp(401, null);`);
+    await run(P, "poll()");
+    ok(run(P, "NET_STATE") === "err" && run(P, "T.length") === 0 && run(P, "SWITCH_ERR").includes("HTTP 401"), "首次加载 401 必须即时报错");
   });
   ta("project", "项目页打开时 events.json 连不上（#177，Codex 审查 #179）：不等重试，先用页面里的快照画出来；取不到的事件交给下一轮定时取数补", async () => {
     const P = mkCtx(pgSrc, PJ, {filename: "page.js"});      // 桩里的 setTimeout 不触发：要是等重试，loadEvents 永远不回来

@@ -356,6 +356,8 @@
   "net_say_write": ": could not confirm if this succeeded. Check the page shortly and retry if unchanged.",
   "net_say_gave": ": still unreachable after {n} retries. Try again shortly.",
   "net_down": "Cannot reach the dashboard service; it may be restarting",
+  "net_reconnecting": "Reconnecting, will recover automatically",
+  "net_updating": "Service is updating, will recover automatically",
   "req_timeout": "Request timed out",
   "poll_service_err": "Dashboard error ({msg})",
   "collect_timeout": "Timed out waiting for collection; page will refresh automatically",

@@ -1,6 +1,7 @@
 let SWITCH_LOADING = false;
 let SWITCH_TITLE = "";
 let SWITCH_ERR = "";
+let SWITCH_MSG = "";
 let PENDING_RESTORE_SCROLL = null;
 function setData(d) {
   const prevId = D?.id || "";
@@ -10,6 +11,7 @@ function setData(d) {
   SWITCH_LOADING = false;
   SWITCH_TITLE = "";
   SWITCH_ERR = "";
+  SWITCH_MSG = "";
   if (d?.id) {
     PROJ_ID = String(d.id).trim();
     if (PROJ_PREF_ID !== PROJ_ID || (!LEGACY_KEY && d.title)) {
@@ -143,7 +145,7 @@ function resetPageProjectState(nextId = "") {
   clearPgTimers();
   clearTimeout(JQ_NET_T); JQ_NET_T = 0;
   if (JQ_T) { if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(JQ_T); JQ_T = 0; }
-  clearTimeout(NETT); NETT = 0; NETN = 0;
+  pollNetReset();
   OFFLINE = null; BUSY = false; ACK_NW_ERR = "";
   ESC_ERR = ""; ESC_MSG = ""; ESC_BUSY_KEYS.clear(); clearTimeout(ESC_MSG_T); ESC_MSG_T = 0;
   GF_AUTO_ALL = false;
@@ -190,6 +192,7 @@ function resetPageProjectState(nextId = "") {
   SWITCH_LOADING = false;
   SWITCH_TITLE = "";
   SWITCH_ERR = "";
+  SWITCH_MSG = "";
   PENDING_RESTORE_SCROLL = null;
 }
 function exportPageSnapshot() {
@@ -479,9 +482,16 @@ async function poll(signal) {
     }
   } catch (e) {
     if (FRAME_DESTROYED || gen !== FRAME_GEN || signal?.aborted || reqAc?.signal?.aborted || seq < SNAP_APPLIED) return;
-    OFFLINE = pollNet(e, poll);
-    if (!D && SWITCH_LOADING) {
-      SWITCH_ERR = OFFLINE || e?.message || String(e);
+    const isInitial = !D && SWITCH_LOADING;
+    OFFLINE = pollNet(e, poll, isInitial ? {initial: true} : undefined);
+    if (isInitial) {
+      if (NET_STATE === "soft") {
+        SWITCH_ERR = "";
+        SWITCH_MSG = OFFLINE || "";
+      } else {
+        SWITCH_MSG = "";
+        SWITCH_ERR = OFFLINE || e?.message || String(e);
+      }
       render();
       tellTop();
       return;
@@ -539,7 +549,7 @@ function collectNow(fresh) {
   );
 }
 // 嵌在看板里：看板顶栏显示这里的更新时间、采集中与连不上的提示（经 embedState 取），立即采集也由看板调 collectNow
-function embedState() { return {now: NOW, offline: OFFLINE, busy: BUSY}; }
+function embedState() { return {now: NOW, offline: OFFLINE, offlineKind: NET_STATE, busy: BUSY}; }
 function tellTop() { if (EMBED) try { parent.frameChanged?.(); } catch (e) {} }
 function syncPageTitle() {
   if (typeof document === "undefined") return;

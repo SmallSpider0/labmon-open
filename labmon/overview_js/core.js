@@ -1421,6 +1421,7 @@ let TOP_TITLE = "";
 function topbar(r, colab = null) {
   const annHtml = announceTopBar();
   const fs = r.kind === "p" ? frameState(r.id) : null, gen = fs?.now || D.generated, off = OFFLINE || fs?.offline;
+  const offKind = OFFLINE ? NET_STATE : (fs?.offlineKind || "");
   const age = Date.now() / 1000 - gen, stale = age > 300;
   let title = t("common.overview_title"), crumbs = null, extra = "", rightAct = "";
   if (r.kind === "home") {
@@ -1472,7 +1473,7 @@ function topbar(r, colab = null) {
   } else if (r.kind === "me") {
     TOP_TITLE = t("common.nav_account");
     return annHtml + `<div class="account-content account-top"><h1>${esc(TOP_TITLE)}</h1>${LIVE && ME?.account ? meTabs(r.tab) : ""}
-      ${off ? `<div class="account-feedback" role="status">${offBadge(off)}</div>` : ""}</div>`;
+      ${off ? `<div class="account-feedback" role="status">${offBadge(off, "", offKind)}</div>` : ""}</div>`;
   }
   TOP_TITLE = title;
   const upd = `<span class="sm mut nw" style="${stale ? "color:var(--bad);font-weight:600" : ""}" ${tip(t("common.core_upd_tip", {ts: ts(gen)}))}><span class="dsk">${tsMD(gen)} </span>${tsHM(gen)}<span class="dsk">${esc(t("common.core_upd_lbl"))}</span>${stale ? esc(t("common.core_upd_stale", {m: Math.round(age / 60)})) : ""}</span>`;
@@ -1500,10 +1501,10 @@ function topbar(r, colab = null) {
       ${upd}
       <div class="project-actions">${writable ? `<button class="btn" data-now ${busy ? "disabled" : ""} ${tip(t("common.core_collect_tip"))} aria-label="${esc(t("common.core_collect_now"))}">${icon("renew")}<span class="dsk">${esc(t("common.core_collect_now"))}</span></button>` : ""}
         ${manageAct}</div>
-      <div class="project-feedback" role="status">${offBadge(off) || (busy ? `<span class="sm mut">${esc(t("common.core_collect_ing"))}</span>` : "")}</div>`;
+      <div class="project-feedback" role="status">${offBadge(off, "", offKind) || (busy ? `<span class="sm mut">${esc(t("common.core_collect_ing"))}</span>` : "")}</div>`;
   }
   return annHtml + `${crumbHtml(crumbs)}<h1>${esc(title)}</h1>${extra}<span class="sp"></span>
-    ${offBadge(off)}
+    ${offBadge(off, "", offKind)}
     ${upd}
     ${rightAct}
     ${canWrite() ? collectButton(BUSY) : ""}

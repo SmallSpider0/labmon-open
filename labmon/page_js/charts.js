@@ -174,7 +174,7 @@ function topline() {
   const update = `<span class="mut sm" style="${stale ? "color:var(--bad);font-weight:600" : ""}">${esc(t("member.page_updated", {at: tsNear(NOW)}))}${stale ? esc(t("member.page_stale_min", {n: Math.round(age / 60)})) : ""}</span>`;
   const alerts = al.length ? `<span class="sm" style="color:var(--bad);font-weight:600">⚠ ${esc(t("member.page_alerts_n", {n: al.length}))}</span>` : `<span class="sm" style="color:var(--ok)">✓ ${esc(t("member.page_alerts_ok"))}</span>`;
   const meta = `<span class="sm">${hosts}</span> ${noWorkBadge(D.no_work_since)} ${waitGoneBadge(D.wait_gone_since, al.length > 0 || !!D.no_work_since)} ${alerts}`;
-  const feedback = offBadge(OFFLINE, t("member.page_offline_at", {at: tsNear(NOW)})) || (BUSY ? `<span class="sm mut">${esc(t("member.page_collecting"))}</span>` : "");
+  const feedback = offBadge(OFFLINE, t("member.page_offline_at", {at: tsNear(NOW)}), NET_STATE) || (BUSY ? `<span class="sm mut">${esc(t("member.page_collecting"))}</span>` : "");
   const s = `<div class="top">${EMBED ? meta : `${title}${actions}<div class="project-meta">${update} ${meta}</div>
     <div class="project-feedback" role="status">${feedback}</div>`}</div>`;
   return s + alertBox(D.alerts, SS.get("agal", false), {itemSuffix: pageAlertSuffix})
