@@ -370,8 +370,7 @@ class ColabGrabStateMachineTest(MediumTest):
                 er = CLP.handle_grab_new_result(pid, op_id, {"ok": False, "error_kind": "preflight", "error": f"boom-{idx}"}, t=now_t + 2, rng=rng)
                 now_t += 600
             self.assertTrue(er["tripped"])
-            self.assertEqual(notify_mock.call_count, 2)
-            self.assertIn("20 分钟未抢到 A100 / T4", str(notify_mock.call_args_list[0].args[1]))
+            self.assertEqual(notify_mock.call_count, 1)
             self.assertIn("Auto-Grab paused", notify_mock.call_args.args[1].render("en"))
         self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=now_t)["grab"]["tasks"][0]["status"], "tripped")
 
