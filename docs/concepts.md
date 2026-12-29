@@ -29,7 +29,7 @@
 | 17 | 秘密与外部机专用 SSH 密钥对 | `platform.secrets_root` / `secret` / `set_secret` / `del_secret` / `prompt_secret` / `password` | [→](concepts/core.md#c17) |
 | 18 | 看板宿主体检 | `hostcheck.enabled`、`hostcheck.tick` | [→](concepts/core.md#c18) |
 | 19 | 看板计划维护 | `maint.active`、`maint.until`、`maint.start` | [→](concepts/core.md#c19) |
-| 20 | 服务租约 | `lease.primary` / `need` / `tick` / `view` | [→](concepts/core.md#c20) |
+| 20 | 服务租约 | `lease.primary` / `need` / `tick` / `view` / `holds_lease` | [→](concepts/core.md#c20) |
 | 21 | 冷备与恢复 | `backup.make` / `make_bytes` / `pull` / `schedule` / `restore` | [→](concepts/core.md#c21) |
 | 22 | 双入口绑定、内网 TLS | `config.server`、`config.host_pair`、`config.lan_url` | [→](concepts/core.md#c22) |
 | 23 | 探活与 TX 公网/TLS 看门狗 | `serve.health`、`tools/tx/labmon-watch.py` | [→](concepts/core.md#c23) |
@@ -119,7 +119,7 @@
 | 107 | 公平份额 | `config.pool_share_scope` / `pool.fair_policies` / `worker.pure.fair_chargeable` / `worker.sched.same_pool` / `Worker.hist_share`、`worker.pure.merge_spans` / `host_cards` / `card_share` / `allocated_cards` / `solo_gpu` / `job_util` / `gpu_shares` / `pick_share(strict_scope)` / `merge_pool_shares` / `person_use` / `fair_ranks` / `pool._fair_capacity` | [→](concepts/pool.md#c107) |
 | 108 | 调度设置下发、限长与权重写回 | `config.normalize_max_job_min` / `overview.job_limit_projects` / `config.priority_admins` / `config.sched` / `set_pool_member_weight` | [→](concepts/pool.md#c108) |
 | 109 | 目标暂停、项目级暂停/优先 | `config.set_target_pause` / `worker.pure.target_pause_hit` | [→](concepts/worker.md#c109) |
-| 110 | 看板写给 worker 的文件下发通道 | `worker.queue.joint_update` / `joint_queues`、`worker.pure.joint_authorized`、`overview._to_worker`，经 `overview.fetch`或 `link.link_for(h).put`下发 | [→](concepts/worker.md#c110) |
+| 110 | 看板写给 worker 的文件下发通道 | `worker.queue.joint_update` / `joint_queues`、`worker.pure.joint_authorized`、`overview._to_worker` / `_refresh_joint_sched`，经 `overview.fetch`或 `link.link_for(h).put`下发 | [→](concepts/worker.md#c110) |
 | 111 | 分量推演与分池记账 | `worker.plan_view.topology` / `_policy_matches` / `project` / `_conflict` / `same_run`、`plan_view.queued_times` / `version`、`worker.pure.shared_components`、`worker.forecast_input.ForecastInput` / `_SimInputs` / `_BacklogInputs`、`worker.forecast_engine._DepWindows`、`worker.forecast_pool.backlog_sched` / `_BacklogRunner._windows` / `_refill_priv` / `_PoolLedger`、`fit` | [→](concepts/worker.md#c111) |
 | 112 | 依赖链空等唤醒 | `depchain.dep_chain_wakes` | [→](concepts/worker.md#c112) |
 | 113 | 工作台在跑任务预计结束 | `etaOf`（overview_js/home.js） | [→](concepts/ui.md#c113) |
@@ -184,7 +184,7 @@
 | 172 | 前端路由、历史记录与抽屉底页叠加 | `nav` / `route` / `parsePage` / `parseDrw` / `pageHref` / `baseRoute` / `BG` / `closeDrw` | [→](concepts/ui.md#c172) |
 | 173 | 测试多主机夹具与隔离缝 | `tests/fixtures.Hosts`、`touch_changed`、`no_host` | [→](concepts/core.md#c173) |
 | 174 | 测试看板鉴权与离线按身份预览 | `tests/fixtures.make_token` / `login` / `bearer_opener` | [→](concepts/core.md#c174) |
-| 175 | 部署判定、Traceback 提取 | `tools/deploy.py`、`labmon/deploy.py` | [→](concepts/core.md#c175) |
+| 175 | 部署判定、计划重启、Traceback 提取 | `tools/deploy.py`、`deploy._claim` / `planned_restart` | [→](concepts/core.md#c175) |
 | 176 | 主机其他项目聚合负载提示 | `worker.pure.other_load`、`worker.pure.other_load_text` | [→](concepts/worker.md#c176) |
 | 177 | 项目页主机 CPU 实时占用与时间线折线 | `collect._host_cpu`、`collect._add_hourly` | [→](concepts/worker.md#c177) |
 | 178 | 主机分类、传输模式 | `config.TRANSPORT_MODES` / `host_transport` / `is_agent` / `host_platform` / `host_share` / `share_host` / `is_standalone` / `host_owner` / `is_personal_host` / `is_public_standalone` / `host_shared_users` / `host_kind` / `host_ssh_key` / `home_key` / `shell_path` | [→](concepts/worker.md#c178) |
@@ -225,7 +225,7 @@
 | 213 | 统一主机传输适配层与唯一远端队列操作模块 | `labmon/link.py`、`lan.targets` | [→](concepts/worker.md#c213) |
 | 214 | 前端主机展示原语 | `common.js`、`hostCard` / `hostGpuBlock`、`hostDrawer` | [→](concepts/ui.md#c214) |
 | 215 | 全站统一存储展示组件 | `storage.js`（`storageBar`、`storageTrendSvg`、`storageOverviewCard`、`driveOwnerCard`、`driveTab`、`colabDriveResRow`、`colabDriveDrawer`） | [→](concepts/ui.md#c215) |
-| 216 | 排队去重、单池投影、时长与硬件阻塞 | `pool.limit_context` / `collect._joint_limits` / `worker.plan_view.row_key`、`plan_view._handoff` / `QueueRows`、`pool.pool_queue_all` / `_visible_count` / `joint_capacity`、`worker.pure.joint_spec` / `wait_state` | [→](concepts/pool.md#c216) |
+| 216 | 排队去重、单池投影、时长与硬件阻塞 | `pool.limit_context` / `collect._joint_limits` / `_no_consumer` / `worker.plan_view.row_key`、`plan_view._handoff` / `QueueRows`、`pool.pool_queue_all` / `_visible_count` / `joint_capacity`、`worker.pure.joint_spec` / `wait_state` | [→](concepts/pool.md#c216) |
 | 217 | Linux 看板进程 glibc 内存回收与 64 MiB arena 自诊 | `service.DEFAULT_MALLOC_ARENA_MAX` / `unit_text` / `_unit_has_arena_limit` | [→](concepts/core.md#c217) |
 | 218 | 单容器多卡模型并行运行时与异构混池调度收口 | `worker.pure.effective_excl` / `card_fit_rank` / `host_fit_rank` / `host_pref_ready` / `ANTI_FRAG_WAIT_S` / `shared_wait_tier` / `ext_other_vram_mb` / `ext_busy_cards` / `idle_gpu_cards` / `cfs_exempt_lane` / `SHM_MIN_GIB` / `shm_small_warn` | [→](concepts/pool.md#c218) |
 | 219 | 多卡主机与模型并行 GUI 展示 | `collect._enrich_job_gpu`、`common.js:gpuModelSummary` | [→](concepts/pool.md#c219) |
@@ -263,6 +263,8 @@
 | 251 | 运维代操作授权、确认与结果追踪 | `maintenance.MaintenanceContext` / `preview` / `execute` / `status` / `recover`、`joint.maintenance_grant`、`queuectl.retry_registered`、`store.save_maintenance` / `maintenance_rows`、`records.maintenance_event` | [→](concepts/access.md#c251) |
 
 ## 现有的兼容代码
+
+- 本机部署核实旧看板缺重启登记路由并确认空闲后升级。全量升级后可删 `tools/deploy.py` 的 `_legacy_board` 分支。
 
 - 联合清单的旧消费者缺 `hpref1` 或 `share.admin_prio` 时，`worker.pure.host_pref_ready` 让该登记退回卡数排序。`joint_capable` 仍只核联合协议。主备看板与全部 worker 升级、调度文件和旧快照刷新后可删混跑判断。
 - 旧 worker 用 `win_deadlock` 上报位置窗口死锁，探针和 `wait --job` 继续按该标记识别受阻的窗外行。旧写端与快照退出后可删位置死锁的兼容说明，保留成组无法共同入窗的判定。

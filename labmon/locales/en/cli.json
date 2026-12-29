@@ -19,6 +19,7 @@
   "joint_target": "Specify one queue target, such as domain.",
   "joint_added": "Registered the shared list across pools.",
   "joint_removed": "Removed the registration. The list and results are unchanged.",
+  "joint_checking": "Checking which pools can claim new jobs.",
   "joint_blocked": "No pool can claim new jobs. Check project access, membership and the shared directory, or ask an administrator to check the workers.",
   "joint_reduced": "Some pools have stopped accepting new jobs. Running jobs continue. The remaining pools can claim new jobs.",
   "joint_spec": "Check the requirement for {count} GPUs on one host and {vram} GiB per GPU, or change the available pools.",

@@ -630,6 +630,20 @@ class LockDeadAlertTest(MediumTest):
         self.assertNotIn("PID None", sh_als[0]["msg"])
         self.assertIn("共享队列", sh_als[0]["msg"])
 
+    def test_joint_no_consumer_requires_new_board_and_suppresses_lock_dead(self):
+        from labmon import joint
+        t = time.time()
+        cfg, probes, _ = self._shared_setup(t)
+        cfg["queues"][0].update(joint=dict(id="sample"))
+        with mock.patch.object(joint, "views", return_value={"sample": dict(joint_state="blocked")}):
+            for i, at in enumerate((None, None, t, t, t + 1)):
+                glob = dict(hosts=[], generated=at)
+                snap = C.build(cfg, probes, self.d / "joint", {"ok": True}, glob, t=t + 10 * i)
+                self.assertEqual(snap["jobs"][0]["nofit_reason"], "no_consumer")
+                self.assertEqual(snap["lanes"][0]["no_consumer_confirmed"], i == 4)
+                alerts = [a["key"] for a in snap["alerts"] if a["key"].startswith(("lock_dead:", "no_consumer:"))]
+                self.assertEqual(alerts, ["no_consumer:sample"] if i == 4 else [])
+
     def test_shared_queue_transient_gap_debounced_and_recovers(self):
         """#1265：共享队列在 worker 升级/拉起单轮瞬时不可达期间去抖不误报，恢复后清零可再次去抖。"""
         t0 = 1_796_010_000.0

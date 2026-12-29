@@ -25,6 +25,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Callable, Iterator, Sequence, cast
 
+from . import lease as LS
 from . import service as S
 
 ROOT = Path(__file__).resolve().parent.parent      # 看板服务跑的那份 checkout
@@ -47,7 +48,7 @@ IDLE_MAX_S = 1800        # 部署后等平台操作做完再重启，最多等�
 IDLE_POLL_S = 5
 RUNNING: dict = {"commit": None, "started": None}
 RESTART: dict = {"at": None}     # 部署后安排了重启的时刻（_claim 记）：这之后平台操作不再开始（restarting）
-RESTART_HOLD_S = 120             # 安排了这么久还没重启（服务管理没照做）就不再挡平台操作
+RESTART_HOLD_S = 90              # 服务管理未执行时自动放开，不跨进程继承
 _LOCK = threading.Lock()
 _WORKER_OPS_LOCK = threading.Lock()
 _WORKER_OPS: dict[tuple[str, str], int] = {}
@@ -127,7 +128,6 @@ def tell_sessions(commit: str, commits: Sequence[str] = (), files: Sequence[str]
                   restart: bool | None = None, worker: bool | None = None,
                   projects: list[str] | None = None) -> dict:
     """部署验收通过后经 records.tell 通知未归档的活跃实验会话（#275）：仅主服务可写，可选 projects 定向过滤。"""
-    from . import lease as LS
     from . import projects as PJ
     from . import records as RC
 
@@ -751,6 +751,8 @@ def apply(b64: str) -> dict:
     if not _LOCK.acquire(blocking=False):
         raise Refused("另一次部署正在做")
     try:
+        if restarting():
+            raise Refused("看板已安排重启")
         if (b := busy()):
             raise Refused("平台操作在做（" + "、".join(f"{k} {v}" for k, v in b.items()) + "）：做完再部署")
         if not (ROOT / ".git").exists():
@@ -797,10 +799,38 @@ def _ancestor(a: str, b: str) -> bool:
 def restarting() -> bool:
     """已安排重启、还没重启：平台操作不再开始（fleetops.start 在 op.json 的锁里问它）。安排后 RESTART_HOLD_S 还没重启的不再挡。"""
     at = RESTART["at"]
-    return bool(at) and time.time() - at < RESTART_HOLD_S
+    return at is not None and 0 <= time.monotonic() - at < RESTART_HOLD_S
 
 
-def _claim() -> dict[str, str | None]:
+def planned_restart() -> bool:
+    """只认当前进程为本机登记的部署重启。主租约另在停机时核实。"""
+    return restarting() and RESTART.get("pid") == os.getpid() and RESTART.get("holder") == LS.ident()
+
+
+def _cancel(request_id: str | None) -> None:
+    with _WORKER_OPS_LOCK:
+        if RESTART.get("request_id") == request_id:
+            RESTART.update(at=None, holder=None, pid=None, request_id=None)
+
+
+def local_restart(action: str, request_id: str) -> None:
+    """本机部署脚本调用服务管理器前登记，失败时只撤销同一次请求。"""
+    if not isinstance(request_id, str) or not 1 <= len(request_id) <= 64:
+        raise Refused("缺少有效的重启请求标识")
+    if action == "cancel":
+        return _cancel(request_id)
+    if action != "prepare":
+        raise Refused("重启动作应为 prepare 或 cancel")
+    if not _LOCK.acquire(blocking=False):
+        raise Refused("另一次部署正在做")
+    try:
+        if _claim(request_id):
+            raise Refused("已有在途操作或已安排重启")
+    finally:
+        _LOCK.release()
+
+
+def _claim(request_id: str | None = None) -> dict[str, str | None]:
     """在 op.json 与 _WORKER_OPS_LOCK 锁里（与 fleetops.start、track_worker_op 双向互斥）：
     平台操作与在途 worker 启停都没在做就记下要重启，返回空；在做就返回 {服务器: 操作}。"""
     from . import fleet as F
@@ -808,6 +838,8 @@ def _claim() -> dict[str, str | None]:
 
     def f(st: dict) -> dict[str, str | None]:
         with _WORKER_OPS_LOCK:
+            if restarting():
+                return {"—": "已安排重启"}
             b: dict[str, str | None] = {}
             if st.get("active") and FO._live(st):
                 b = {i: st.get("kind") for i in st.get("ids") or []} or {"—": st.get("kind")}
@@ -816,7 +848,7 @@ def _claim() -> dict[str, str | None]:
                 b[host] = f"{prev}、{kind}" if prev else kind
             if b:
                 return b
-            RESTART["at"] = time.time()
+            RESTART.update(holder=LS.ident(), pid=os.getpid(), request_id=request_id, at=time.monotonic())
             return {}
     return F.edit_state("op.json", f)
 
@@ -826,6 +858,8 @@ def _restart(sleep: Callable[[float], None] = time.sleep, now: Callable[[], floa
     免得被 restart_later 的那几秒延迟后的重启杀在半路），再交给服务管理重启（service.restart_later）。"""
     t0 = now()
     while (b := _claim()) and now() - t0 < IDLE_MAX_S:
+        if restarting():
+            return
         sleep(IDLE_POLL_S)
     if b:
         S.log(f"部署后等平台操作做完等了 {IDLE_MAX_S // 60} 分钟还在做（{b}），没重启：做完后 labmon service restart")
@@ -833,6 +867,5 @@ def _restart(sleep: Callable[[float], None] = time.sleep, now: Callable[[], floa
     try:
         S.restart_later()
     except OSError as e:
-        with _WORKER_OPS_LOCK:
-            RESTART["at"] = None
+        _cancel(None)
         S.log(f"部署后重启没成：{e}")

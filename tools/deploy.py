@@ -39,6 +39,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import uuid
 from email.utils import parsedate_to_datetime
 from http.client import IncompleteRead
 from pathlib import Path
@@ -467,7 +468,7 @@ def clock() -> float:
 
 
 def server_status() -> dict | None:
-    """远端：GET /api/admin/deploy（在跑的提交 commit、checkout 的 head、started、busy、tracebacks）；读不到是 None。"""
+    """GET /api/admin/deploy（在跑的提交 commit、checkout 的 head、started、busy、tracebacks）；读不到是 None。"""
     code, body = http("GET", "/api/admin/deploy")
     try:
         return json.loads(body) if code == 200 else None
@@ -486,12 +487,12 @@ def busy() -> dict:
     return fleetops.busy()
 
 
-def kickstart() -> None:
+def kickstart(*, start_only: bool = False) -> None:
     """本机模式重启看板服务（launchd 或 systemd，service.MANAGER）。"""
     if service.MANAGER == "launchd":
-        subprocess.run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{service.LABEL}"], capture_output=True, timeout=60)
+        subprocess.run(["launchctl", "kickstart", *([] if start_only else ["-k"]), f"gui/{os.getuid()}/{service.LABEL}"], capture_output=True, timeout=60, check=True)
     else:
-        subprocess.run(["systemctl", "--user", "restart", service.UNIT], capture_output=True, timeout=60)
+        subprocess.run(["systemctl", "--user", "start" if start_only else "restart", service.UNIT], capture_output=True, timeout=60, check=True)
 
 
 def worker_start(hid: str) -> tuple[int, str]:
@@ -730,9 +731,67 @@ def wait_new(new: str, started: float | None, wait_min: float) -> bool:
 
 
 # ---------- 主流程 ----------
-def _update_local(wait_min: float, checks: list) -> dict:
+def _legacy_board(commit: str, path: str) -> bool:
+    """旧版未知 POST 要求 admin，部署令牌会先收到 403。全部看板支持登记后可删。"""
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        return False
+    try:
+        routes = git("show", f"{commit}:labmon/serve.py")
+    except Stop:
+        return False
+    return "/api/admin/deploy" in routes and path not in routes
+
+
+def _restart_local(off: int, checks: list, running: str = "") -> bool:
+    """运行中的新版须确认互斥。离线只启动，旧版首次升级先核对部署状态。"""
+    path = "/api/admin/deploy/restart"
+    rid = uuid.uuid4().hex
+    up = requested = False
+    try:
+        code = None
+        if not _legacy_board(running, path):
+            requested = True
+            code, _ = http("POST", path, body=dict(action="prepare", request_id=rid))
+        if code is None or code == 404:
+            # 公网入口也会返回 404。只认内网部署接口确认的旧版，连同在途 worker 启停一起核实。
+            st = server_status() or {}
+            commit = st.get("commit") or ""
+            legacy = commit == running if code is None else _legacy_board(commit, path)
+            if not legacy or st.get("busy") != {} or busy():
+                checks.append((False, "无法确认旧看板版本和空闲状态，未重启"))
+                return False
+        elif code == 0:
+            state, pid, _, active = service._state()
+            stopped = (state in ("waiting", "not running", "exited", "spawn scheduled", "stopped", "activating（auto-restart）")
+                       or state.startswith(("inactive（", "failed（")))
+            if active or not stopped or pid not in ("—", "0") or busy():
+                checks.append((False, "连不上看板，无法确认服务已停止且无在途操作，未重启"))
+                return False
+        elif code != 200:
+            checks.append((False, f"看板未确认重启（{code}），已更新代码，未重启"))
+            return False
+        if code == 0:
+            kickstart(start_only=True)
+        else:
+            kickstart()
+        up = wait_up(off)
+        if not up:
+            checks.append((False, f"看板服务重启后 {UP_S} 秒没起来（看 {LOG}）"))
+        return up
+    except (OSError, subprocess.SubprocessError):
+        checks.append((False, "服务管理器未能完成重启"))
+        return False
+    finally:
+        if requested and not up:
+            http("POST", path, timeout=5, body=dict(action="cancel", request_id=rid))
+
+
+def _update_local(wait_min: float, checks: list, running: str = "") -> dict:
     """本机：pull，要重启的重启前再等一次平台操作做完、kickstart、等服务起来。"""
     old = git("rev-parse", "--short", "HEAD")
+    # 上次拉取后登记被拒或重启失败，再部署时仍需补上重启。
+    if running and not running.startswith(old) and code_behind(running, old):
+        old = running[:7]
     say("git pull --ff-only")
     git("pull", "--ff-only")
     auto_clean_branches()
@@ -746,10 +805,7 @@ def _update_local(wait_min: float, checks: list) -> dict:
     if u["restart"]:
         u["off"] = LOG.stat().st_size if LOG.exists() else 0
         say("重启看板服务")
-        kickstart()
-        u["up"] = wait_up(u["off"])
-        if not u["up"]:
-            checks.append((False, f"看板服务重启后 {UP_S} 秒没起来（看 {LOG}）"))
+        u["up"] = _restart_local(u["off"], checks, running)
     return u
 
 
@@ -875,7 +931,7 @@ def deploy(wait_min: float, *, notify: bool = True, tell_projects: list[str] | N
         raise Stop("主 checkout 有没提交的改动（它只放 main）")
     if not token():
         raise Stop(NEED_TOKEN)
-    code = http("GET", "/api/me", timeout=10)[0]
+    code, me = http("GET", "/api/me", timeout=10)
     if code in (401, 403):        # 看板起着、却不认这个令牌（吊销了、写错了）：核对必然不过，先别动
         raise Stop(f"看板不认部署令牌（{code}）：在「我的账号」里看它还在不在，或重建（{NEED_TOKEN.split('：', 1)[1]}）")
     if remote() and code != 200:
@@ -885,7 +941,11 @@ def deploy(wait_min: float, *, notify: bool = True, tell_projects: list[str] | N
         raise Stop(f"平台操作还在做（{what}），等了 {wait_min:g} 分钟，没更新代码")
     # 2–3. 更新代码、重启
     pulled = clock()                          # 拉代码前的服务端时刻：此前标为已修复的问题报告，修复都在这次拉到的 main 上（#657）
-    u = (_update_remote if remote() else _update_local)(wait_min, checks)
+    if remote():
+        u = _update_remote(wait_min, checks)
+    else:
+        running = json.loads(me).get("commit") if code == 200 else None
+        u = _update_local(wait_min, checks, running or "")
     files, restart = u["files"], u["restart"]
     wk_changed = D.has_worker(files)
     wk = wk_changed and restart
@@ -895,7 +955,7 @@ def deploy(wait_min: float, *, notify: bool = True, tell_projects: list[str] | N
     started: dict[str, float] = {}
     mark = clock() if restart or pend else None
     # 4–5. 采集、拉起 worker
-    if (restart and u["up"]) or pend:
+    if u["up"] and (restart or pend):
         say("采集两次")
         collect()
         snap = settle(mark, {})
@@ -927,7 +987,7 @@ def deploy(wait_min: float, *, notify: bool = True, tell_projects: list[str] | N
             mark = clock()
             settle(mark, {hid: t for hid, t in started.items() if hid not in left})
     n_doc = sum(map(D.is_doc, files))
-    out.append("重启看板：" + ("没重启（平台操作在做）" if u["held"] else "是" if restart else "否") + (f"（改了 {len(files) - n_doc} 个代码文件）" if restart or u["held"] else f"（只改了文档、测试或工具，{len(files)} 个文件）" if files else "（没有新提交）")
+    out.append("重启看板：" + ("没重启（平台操作在做）" if u["held"] else "未确认" if not u["up"] else "是" if restart else "否") + (f"（改了 {len(files) - n_doc} 个代码文件）" if restart or u["held"] else f"（只改了文档、测试或工具，{len(files)} 个文件）" if files else "（没有新提交）")
                + "｜worker：" + ("改了，拉起 " + ("、".join(started) or "没有主机") if wk else "补拉起上次没成的 " + ("、".join(started) or "（都连不上）") if pend
                           else "改了，没拉起" if wk_changed else "没改，不拉起"))
     # 7. 核对

@@ -894,7 +894,7 @@ class JointCommitTest(JointBase, LargeTest):
         self.assertEqual(self.snap["regs"][0]["queues"][0]["joint"]["pools"], ["A", "B"])
 
     def test_expiry_and_alert(self):
-        from labmon import collect
+        from labmon import collect, waits
         reg = self.register()
         rid = reg["joint"]["id"]
         sig = JT.cache_sig()
@@ -902,15 +902,118 @@ class JointCommitTest(JointBase, LargeTest):
             self.assertNotEqual(JT.cache_sig(), sig)
             self.assertEqual(JT.views()[rid]["pools"], [])
         PJ.set_compute("demo", [], "u1")
-        alerts = []
-        jobs = [dict(id=n, status="queued") for n in ("train", "train2", "starting")]
-        collect._joint_limits(reg, dict(consumers=[]), jobs, dict(current=[dict(name="starting")]), {}, alerts, util.now())
-        self.assertEqual(len(alerts), 1)
-        self.assertEqual(jobs[0]["nofit_reason"], "no_consumer")
-        self.assertNotIn("blocked_why", jobs[-1])
+        work = dict(joint_nofit={})
+        owner = U.Ident("u1", "user", frozenset({"read"}), "session", "", lang="en")
+        for count, at in enumerate((None, 0, 10, 10, 9, None, 11)):
+            alerts = []
+            jobs = [dict(id=n, status="queued", lane="batch") for n in ("train", "train2", "starting")]
+            lane = dict(id="batch", joint=rid, host=WP.DOMAIN, consumers=[])
+            work.update(previous_nofit=work["joint_nofit"], joint_nofit={}, worker_board_t=at)
+            collect._joint_limits(reg, lane, jobs, dict(current=[dict(name="starting")]), work, alerts, count + 100)
+            self.assertEqual(jobs[0]["nofit_reason"], "no_consumer")
+            self.assertNotIn("blocked_why", jobs[-1])
+            snap = dict(id="demo", lanes=[lane], jobs=jobs)
+            view = U.project_joint_view(snap, owner, set())
+            self.assertEqual(view["lanes"][0]["pools"], [])
+            self.assertEqual(view["lanes"][0]["joint_hint"], view["jobs"][0]["blocked_why"])
+            state = waits.job_state(snap, "train", [])
+            if at != 11:
+                self.assertEqual(alerts, [])
+                self.assertEqual(state["st"], "queued")
+                self.assertIn("核对", state["text"])
+                self.assertIn("Checking", view["jobs"][0]["blocked_why"])
+        self.assertEqual(state["st"], "blocked")
+        self.assertIn("No pool", view["jobs"][0]["blocked_why"])
+        self.assertEqual([a["key"] for a in alerts], ["no_consumer:" + rid])
         msg = collect.localize_alert(alerts[0], "en")["msg"]
         self.assertIn("No pool", msg)
         self.assertNotIn(str(self.root), msg)
+
+    def test_single_blocked_round_then_recovered(self):
+        from labmon import collect
+        reg = self.register()
+        saved = JT._index()
+        work = dict(joint_nofit={})
+        for at in (1, 2, 3):
+            disk = saved[str(self.home)]
+            disk["pending"] = at != 2
+            JT._save(saved)
+            work.pop("joint_views", None)
+            work.update(previous_nofit=work["joint_nofit"], joint_nofit={}, worker_board_t=at)
+            job = dict(id="task", status="queued")
+            alerts = []
+            collect._joint_limits(reg, dict(consumers=[]), [job], {}, work, alerts, at)
+            self.assertFalse(alerts)
+            self.assertEqual(bool(work["joint_nofit"]), at != 2)
+            self.assertEqual(bool(JT.projections()), at == 2)
+            if at == 3:
+                self.assertEqual(next(iter(work["joint_nofit"].values()))["first"], at)
+
+    def test_joint_grant_survives_planned_restart(self):
+        from labmon import serve
+        host = dict(CF.active_hosts()[0], ssh=None, python=sys.executable)
+        self.enterContext(mock.patch.object(LS, "active_hosts", return_value=[host]))
+        self.assertEqual(LS.tick(), "primary")
+        reg = self.register(["A", "B"])
+        grant = self.sched()["nodeA"]["joint"][0]
+        overview = mock.Mock()
+        overview.halt.return_value = True
+        with mock.patch.dict(serve.DP.RESTART, {"at": None}, clear=True):
+            serve.DP.local_restart("prepare", "deploy")
+            serve._halt_overview(overview, serve.signal.SIGTERM)
+        holder, now = WP.lease_snapshot(str(self.home))
+        self.assertTrue(WP.joint_authorized(self.auth(), grant, reg, "nodeA", "A", holder, now))
+        self.assertEqual(LS.tick(), "primary")
+        self.assertEqual(grant, self.sched()["nodeA"]["joint"][0])
+
+    def test_refresh_resends_only_changed_sched(self):
+        self.register(["A", "B"])
+        self.enterContext(mock.patch.dict(OV._SENT, clear=True))
+        # 首轮还没有能力快照，授权也已到期。先按旧输入生成空投影。
+        index = JT._index()
+        index[str(self.home)]["until"] = 0
+        JT._save(index)
+        ST.save_json(ST.state_dir() / "snapshot.json", {})
+        _, put = OV._to_worker([], util.now(), {}, {})
+        by = {h["id"]: dict(h, put=put(h), ssh=None, python=sys.executable) for h in CF.active_hosts()}
+        self.assertFalse(any(h["put"]["sched.json"].get("joint") for h in by.values()))
+        with mock.patch.object(OV, "sync_sched_now", wraps=OV.sync_sched_now) as sync:
+            OV._refresh_joint_sched(by, self.snap["hosts"], [], use_ssh=True)
+            sync.assert_called_once()
+            self.assertEqual({hid for hid, name in OV._SENT if name == "sched.json"}, {"nodeA", "nodeB"})
+            for hid, h in by.items():
+                path = self.home / "hosts" / hid / "sched.json"
+                if hid in ("nodeA", "nodeB"):
+                    sh = json.loads(path.read_text())
+                    self.assertEqual(sh["joint"][0]["generation"], self.auth()["generation"])
+                    h["put"]["sched.json"] = sh
+                else:
+                    self.assertFalse(path.exists())
+            OV._refresh_joint_sched(by, self.snap["hosts"], [], use_ssh=True)
+            sync.assert_called_once()
+            # 一台失去能力，清除本机旧授权，余下主机同步新代次。
+            self.snap["hosts"][0]["status"]["caps"] = [WC.DOMAIN_CAP]
+            OV._refresh_joint_sched(by, self.snap["hosts"], [], use_ssh=True)
+            self.assertEqual(sync.call_count, 2)
+            self.assertNotIn("joint", OV._SENT[("nodeA", "sched.json")])
+            self.assertEqual(OV._SENT[("nodeB", "sched.json")]["joint"][0]["generation"], self.auth()["generation"])
+
+    def test_resend_refuses_lost_lease(self):
+        self.register(["A", "B"])
+        _, put = OV._to_worker([], util.now(), {}, {})
+        h = CF.active_hosts()[0]
+        by = {h["id"]: dict(h, put=put(h), ssh=None, python=sys.executable)}
+        path = self.home / "hosts" / h["id"] / "sched.json"
+        for lease in ({"holder": "other", "renew": util.now(), "ttl": LS.TTL}, {},
+                      {"holder": LS.ident(), "renew": util.now() - LS.TTL - 1, "ttl": LS.TTL}):
+            ST.save_json(self.home / LS.FILE, lease)
+            OV._refresh_joint_sched(by, self.snap["hosts"], [], use_ssh=True)
+            self.assertFalse(path.exists())
+        LS.set_marker(False, "备用")
+        self.assertFalse(JT.projections())
+        with mock.patch.object(OV, "sync_sched_now") as sync:
+            OV._refresh_joint_sched(by, self.snap["hosts"], [], use_ssh=True)
+        sync.assert_not_called()
 
     def test_project_revoked_location(self):
         from labmon import serve
@@ -918,7 +1021,7 @@ class JointCommitTest(JointBase, LargeTest):
         owner = U.Ident("u1", "user", frozenset({"read"}), "session", "", lang="en")
         lane = dict(id="batch", host="domain", joint=rid, consumers=["nodeA", "nodeB"], consumer_spans={"nodeB": [0, 1]})
         job = dict(lane="batch", id="r1", status="running", exec_pool="B", host="nodeB")
-        snap = dict(id="demo", generated=util.now(), lanes=[lane], jobs=[job, dict(lane="batch", id="r2", status="queued")])
+        snap = dict(id="demo", generated=util.now(), lanes=[lane], jobs=[job, dict(lane="batch", id="r2", status="queued", wait_pool="A")])
         snap.update(compute=PJ.compute_view("demo"), history=[dict(host="nodeB")],
                     events=[dict(host="nodeB")], alerts=[dict(host="nodeB", key="hold", msg="nodeB")])
         job["plan"] = dict(host="nodeB", est_host="nodeB", wait_pool="B")
@@ -933,7 +1036,9 @@ class JointCommitTest(JointBase, LargeTest):
         PJ.set_compute("demo", [], "u1")
         view = serve._project_projection(snap, owner, "demo")
         self.assertEqual(view["lanes"][0]["pools"], [])
-        self.assertIn("No pool", view["jobs"][1]["blocked_why"])
+        self.assertFalse(view["lanes"][0]["consumers"])
+        self.assertNotIn("wait_pool", view["jobs"][1])
+        self.assertIn("Checking", view["jobs"][1]["blocked_why"])
         self.assertEqual(job["exec_pool"], "B")
 
     def test_lost_publish_receipt(self):

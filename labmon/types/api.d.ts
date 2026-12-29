@@ -75,6 +75,7 @@ export interface JointList {
   pools?: readonly string[];
   joint_state?: "active" | "reduced" | "blocked";
   joint_hint?: string;
+  no_consumer_confirmed?: boolean;
   par?: number;
   plan_version?: string;
 }

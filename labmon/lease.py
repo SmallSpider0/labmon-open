@@ -11,7 +11,7 @@
 - 门 primary()：采集（serve 的 Overview、Project）、组内服务器的探测与保活守护、平台操作（fleetops.start）、改 worker（workerctl）、
   通知（service.notify）、看板的写请求都先问它；server.json 还没有（这台没跑过租约）按主算，保持以前的行为。
 - 备用时（tick）：每个 worker_home 挑一台连得上的在用主机读一次、能拿就拿；几个 worker_home 分在两台手里时 id 大的那台把手上的放掉（不会两边同时放、同时抢）。
-- 释放：serve 收到 SIGTERM（systemd、launchd 停或重启服务都发它）时 release()；labmon service stop 另把本机标记置假（set_marker）。
+- 释放：serve 停机时 release()，仅计划部署重启且复核通过时保留原租约。labmon service stop 另把本机标记置假（set_marker）。
 """
 from __future__ import annotations
 
@@ -72,6 +72,7 @@ def clock():
         return int(time.time())
 now = clock()
 d, bad = rd()
+valid = d is not None and d["holder"] == me and 0 <= now - d["renew"] < d["ttl"]
 '''
 
 
@@ -89,6 +90,8 @@ if w is not None:
     os.replace(tmp, p)
     d, bad = rd()
 print(json.dumps({"lease": d, "bad": bad, "now": now}))
+if mode == "read":
+    sys.exit(0 if valid else 3)
 sys.exit(0 if d is not None and d["holder"] == me else 3)
 '''
 
@@ -366,6 +369,21 @@ def tick(hosts: list[_Host] | None = None, t: float | None = None) -> _Role:
         rel = op("release", [h for home, g in hs.items() if got.get(home) and _mine(cast(LeaseReading, got[home]), me) for h in g], me)
         got.update({k: v for k, v in rel.items() if v})
     return decide({home: [r] for home, r in got.items() if r}, list(hs), t)
+
+
+def holds_lease() -> bool:
+    """停机前只读复核每个仲裁点，不靠本机标记保留，也不延长租约。"""
+    if flag() is not True:
+        return False
+    me = ident()
+    readings = op("read", me=me, timeout=RELEASE_S)
+    for r in readings.values():
+        if not r or r["bad"] or not _mine(r, me):
+            return False
+        lease = cast(_Lease, r["lease"])
+        if not 0 <= r["now"] - lease["renew"] < lease["ttl"]:
+            return False
+    return bool(readings)
 
 
 def release(timeout: float = RELEASE_S) -> dict[str, _TimedReading | None]:
