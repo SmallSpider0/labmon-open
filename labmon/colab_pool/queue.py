@@ -937,6 +937,8 @@ def _prepare_card_stop_in_tx(
     lease_id: str | None,
     has_live_agent: bool,
     rel_events: list[dict[str, Any]],
+    *,
+    manual_release: bool,
 ) -> tuple[str | None, int, bool]:
     """相同停止意图沿用重置代次，显式释卡先排空，离线时登记异常释卡。"""
     reset_gen = 1
@@ -955,6 +957,8 @@ def _prepare_card_stop_in_tx(
                 continue
             if release and card.get("shared_slot"):
                 raise ColabPoolError(409, "还有其他槽位，请仅停止本任务")
+            if manual_release:
+                card["release_kind"] = "manual"
             if settle_start_stop(conn, target.pid, grab, sname, card, now, rel_events, release=release):
                 _save_grab_in_tx(conn, target.pid, pstate, grab, now)
                 return lease_id, 0, card.get("state") == "releasing"
@@ -1162,11 +1166,13 @@ def queue_kill(
         )
         aid, stop_host, stop_inst = target.aid, target.host, target.instance
         # 读取已有停止意图与独立 stop_op_id，重复停止绝不盲目递增代次、降级 release 或覆盖既有 requeue_on_stop
+        manual_release = release
         release, requeue, lease_id, stop_op_id = _mark_stopping_in_tx(conn, target, now, requeue, release, prev_job_st)
         if stop_host:
             ep_host_pre = _online_pool_agent_host(stop_host, stop_inst, t=now) if (dispatch_fn is None and stop_fn is None) else None
             has_live_agent = (dispatch_fn is not None) or (ep_host_pre is not None)
-            lease_id, reset_gen, need_flush_release = _prepare_card_stop_in_tx(conn, target, now, release, lease_id, has_live_agent, rel_events)
+            lease_id, reset_gen, need_flush_release = _prepare_card_stop_in_tx(
+                conn, target, now, release, lease_id, has_live_agent, rel_events, manual_release=manual_release)
             if not reset_gen:
                 local_status = conn.execute("SELECT status FROM colab_jobs WHERE job_id=?", (target.job_id,)).fetchone()[0]
         DB.colab_bump_gen(conn)

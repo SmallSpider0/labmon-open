@@ -2222,7 +2222,7 @@ class ColabHostFinalPassClosureTest(MediumTest):
         st_p = self.tmp / "v10_state.json"
         st0 = CH.ProviderLocalState(st_p, pid)
         st0.note_managed_session("labmon-pool-alice-s9", {"origin_op_id": "new-v10", "endpoint": "e1"})
-        st0.mark_inflight("stop-v10", {"op": "stop", "session_name": "labmon-pool-alice-s9", "host_id": "h-s9", "instance_id": "i-s9"})
+        st0.mark_inflight("stop-v10", {"op": "stop", "release_kind": "manual", "session_name": "labmon-pool-alice-s9", "host_id": "h-s9", "instance_id": "i-s9"})
         ls_calls = {"n": 0}
         hbs: list[dict] = []
         clk = [T0 + 100.0]
@@ -3337,6 +3337,7 @@ class UnnamedSessionsTest(MediumTest):
         self.now += 5
         stop, = AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"]
         self.assertEqual(stop["payload"]["session_name"], "manual")
+        self.assertEqual(stop["payload"]["release_kind"], "manual")
         self.assertTrue(self.daemon.handle_command(stop)["confirmed"])
         self.assertEqual(self.web_calls, ["stop"])
         self.assertEqual(self.live, [("outside", "external")])
@@ -3627,6 +3628,27 @@ class UnnamedSessionsTest(MediumTest):
         for key in ("adopted_sessions", "warm_cards"):
             self.assertNotIn(card["session_name"], grab[key])
 
+    def test_restart_discards_old_automatic_stop_on_live_session(self):
+        card = self.web_adopt()
+        self.setup_web_runner()
+        self.live[1] = ("outside", "personal-b")
+        expired = dict(card, pool_id=self.pid, release_kind="delivery_expired")
+        self.assertEqual(self.daemon._exec_stop("expired", expired, 1)["error_kind"], "stop_revalidate")
+        for i, kind in enumerate((None, "automatic", "delivery_expired")):
+            oid = f"old-{i}"
+            rec = dict(card, op="stop", pool_id=self.pid)
+            if kind:
+                rec["release_kind"] = kind
+            self.daemon.state.mark_inflight(oid, rec)
+            self.daemon.state = CH.ProviderLocalState(self.tmp / "host.json", self.pid)
+            ack, = self.daemon.reconcile_on_startup()["reconciled_ops"]
+            self.assertFalse(ack["confirmed"])
+            self.assertEqual(ack["error_kind"], "stop_revalidate")
+            self.assertFalse(self.daemon.state.inflight_items())
+            self.assertFalse(self.daemon.reconcile_on_startup()["reconciled_ops"])
+            self.assertFalse(self.web_calls)
+            self.assertIn(("?", "personal-a"), self.live)
+
     def test_web_stop_crash_reconcile_and_unowned_refusal(self):
         card = self.web_adopt()
         self.setup_web_runner()
@@ -3635,7 +3657,7 @@ class UnnamedSessionsTest(MediumTest):
             self.assertFalse(self.daemon.handle_command(dict(op="stop", op_id=str(p["adopted"]), payload=p))["ok"])
         self.assertFalse(self.web_calls)
         self.live[1] = ("outside", "personal-b")
-        self.daemon.state.mark_inflight("web-release", dict(card, op="stop", pool_id=self.pid))
+        self.daemon.state.mark_inflight("web-release", dict(card, op="stop", pool_id=self.pid, release_kind="manual"))
         self.assertTrue(self.daemon.reconcile_on_startup()["ok"])
         self.assertEqual(self.web_calls, ["stop"])
         self.assertEqual(self.live, [("outside", "personal-b")])

@@ -6,7 +6,7 @@ from typing import Any, Mapping
 
 from ..i18n import notice
 from ..colab_vm_guard import RESULT_RESCUE_HARD_S, RESULT_RESCUE_S
-from .model import card_slots, managed_unconfirmed_cards
+from .model import card_slots, managed_unconfirmed_cards, stop_kind
 
 PROVIDER_OFFLINE_FREEZE_S = 180
 SESSION_LIST_ALERT_STREAK = 2
@@ -108,47 +108,65 @@ def enter_result_rescue(card: dict[str, Any], *, now: float, reason: str, remain
                now + (RESULT_RESCUE_HARD_S if remaining_s is None else remaining_s))
     if card.get("sync_mode") == "auto":
         hard = min(hard, card.get("delivery_until", hard))
-    card.update(sync_failed=True, guard_reason=reason,
+    card.update(sync_failed=True, guard_reason=card.get("guard_reason") or reason,
                 rescue_until=min(start + RESULT_RESCUE_S, hard - (RESULT_RESCUE_HARD_S - RESULT_RESCUE_S)),
-                rescue_hard_until=hard, release_deadline=hard, agent_drained=False)
-    if card.get("sync_mode") == "auto" or card.get("shared_slot"):
-        # 自动上传或共享槽位保留单槽重置意图，不能升级为整机排空。
-        return first
-    card["state"] = "draining_release"
-    card.setdefault("reset_gen", card.get("lease_gen"))
-    card.setdefault("reset_attempt_id", card.get("attempt_id"))
-    card.setdefault("reset_lease_id", card.get("lease_id"))
+                rescue_hard_until=hard, agent_drained=False)
     return first
 
 
 def delivery_deadline(card: Mapping[str, Any]) -> float:
+    hard = card.get("rescue_hard_until", float("inf"))
     if "delivery_until" in card:
-        return card["delivery_until"]
+        return min(hard, card["delivery_until"])
     if card.get("state") in ("resetting", "draining_release") and card.get("reset_since") is not None:
-        return float(card["reset_since"]) + RESULT_RESCUE_HARD_S
-    return float("inf")
+        return min(hard, float(card["reset_since"]) + RESULT_RESCUE_HARD_S)
+    return hard
 
 
-def result_release_decision(card: Mapping[str, Any], *, now: float, takeover_confirmed: bool = False) -> str:
+def delivery_expired(card: Mapping[str, Any], *, now: float) -> bool:
+    """单次交付到期不代表计算已退出，也不授予物理释放权。"""
+    if card.get("result_state") == "confirmed":
+        return False
+    if card.get("drive_stage") == "expired" or card.get("hold_from") == "result_unconfirmed":
+        return True
+    if card.get("sync_mode") == "auto":
+        return now >= delivery_deadline(card)
+    return now >= card.get("rescue_hard_until", float("inf"))
+
+
+def all_slots_ended(card: Mapping[str, Any]) -> bool:
+    return all(slot.get("compute_state") == "ended" for slot in card_slots(card))
+
+
+def hold_expired_result(card: dict[str, Any], *, now: float) -> bool:
+    """只隔离过期槽。所有槽都退出后，整机才转入保留态。"""
+    if card.get("state") == "reconcile_hold" and card.get("hold_from") == "result_unconfirmed":
+        return False
+    if card.get("slot_states"):
+        if not all_slots_ended(card) or not any(delivery_expired(s, now=now) for s in card_slots(card)):
+            return False
+    else:
+        if not delivery_expired(card, now=now) and not (card.get("state") == "releasing" and stop_kind(card) == "delivery_expired"):
+            return False
+        if card.get("result_state") != "confirmed":
+            card.setdefault("guard_reason", "result_unconfirmed")
+            if card.get("sync_mode") == "auto":
+                card.update(drive_stage="expired", delivery_until=min(now, delivery_deadline(card)))
+    card.update(state="reconcile_hold", hold_from="result_unconfirmed", reconcile_reason="交付未确认，已保留实例和租约目录")
+    return True
+
+
+def result_release_decision(card: Mapping[str, Any], *, now: float) -> str:
     if card.get("identity_conflict"):
         return "hold"
     if card.get("slot_states"):
-        # 物理停卡与供给端投递终检共用逐槽证据。交付无需同步也不能证明邻槽已经退出。
-        expired = False
-        for slot in card_slots(card):
-            decision = result_release_decision(slot, now=now, takeover_confirmed=takeover_confirmed)
-            if decision == "force_expired":
-                expired = True
-            elif decision != "allow" or slot.get("compute_state") != "ended":
-                return "hold"
-        return "force_expired" if expired else "allow"
-    if card.get("sync_failed") or card.get("rescue_started_at") is not None:
-        if now >= card.get("rescue_hard_until", float("inf")) and not takeover_confirmed:
-            return "force_expired"
+        # 先核对每个槽的退出证据，交付状态不能代替进程退出。
+        if not all_slots_ended(card) or any(result_release_decision(s, now=now) != "allow" for s in card_slots(card)):
+            return "hold"
+        return "allow"
+    if delivery_expired(card, now=now) or card.get("sync_failed") or card.get("rescue_started_at") is not None:
         return "hold"
-    if card.get("sync_mode") == "auto" and card.get("result_state") != "confirmed":
-        if now >= delivery_deadline(card):
-            return "force_expired"
+    if card.get("sync_mode") == "auto" and (card.get("result_state") != "confirmed" or not card.get("drive_verified")):
         return "hold"
     if card.get("guard_version") and card.get("state") in ("busy", "start_pending") and (
         card.get("guard_state") == "active" and not card.get("agent_drained")
@@ -195,6 +213,11 @@ def reconcile_guard_report_in_tx(card: dict[str, Any], report: Mapping[str, Any]
         fields.pop("guard_reason", None)
         for key in RESCUE_KEYS:
             card.pop(key, None)
+    else:
+        if card.get("drive_stage") == "expired":
+            fields["drive_stage"] = "expired"
+        if fields.get("guard_reason") == "result_unconfirmed" and card.get("guard_reason"):
+            fields.pop("guard_reason")
     card.update(fields)
     if not confirmed and (report.get("stage") == "sync_failed" or fields.get("guard_state") == "rescuing"):
         if card.get("sync_mode") == "auto":

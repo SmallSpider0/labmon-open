@@ -13,7 +13,7 @@ from . import drive_plan as DP
 
 from .schedule import fresh_worker_status, card_deadline, draining, fits_lifetime, _shortest_jobs, _QueueRound, refine_adopted_birth, session_born_at
 from .attempts import (
-    _queue_plan_in_conn,
+    _queue_plan_in_conn, record_stage,
     unstarted_job, may_have_started, settle_unstarted, start_excluded, _occupied_identities, _occupied_pool_slots_in_conn, _enter_releasing_in_tx, _next_queued_job_in_conn, _online_pool_agent_host,
 )
 from .leases import (
@@ -23,7 +23,7 @@ from .leases import (
 from .pools import _POOL_SELECT
 from .model import (
     reset_web_guide, _launching_job_ids, _session_tier_key,
-    effective_idle_release_s,
+    effective_idle_release_s, card_slots, stop_kind,
     _pool_effective_targets, queued_targets,
     GRAB_503_COOL_S, GRAB_LAUNCH_GRACE_S, GRAB_TRANSIENT_TIER_COOL_S, GRAB_TRANSIENT_TIER_FAIL_THRESHOLD,
     _ACCEL_CANON, _clear_tier_transient_streak, _has_provider_baseline, _is_sample_after_provider_baseline,
@@ -33,7 +33,7 @@ from .model import (
     conflicting_anonymous_sessions, manual_endpoint_short,
     session_key, session_index, unnamed_session_count, valid_endpoint, is_managed_session_name, is_pool_owned_session, next_colab_check_at, task_targets,
 )
-from .guard import _vm_stopping, delivery_deadline, supply_blocked, result_release_decision, enter_result_rescue
+from .guard import _vm_stopping, hold_expired_result, delivery_expired, supply_blocked, result_release_decision, enter_result_rescue
 from .provider import _ensure_lease_owner_checked_in_tx, _advance_sample_watermark_in_tx, _sample_fresh_for_destructive
 
 
@@ -324,9 +324,37 @@ class _Inspection:
     pending_lease_resets: list[dict[str, Any]] | None
 
 
-def _awaiting_result(card, now):
-    return (card.get("sync_mode") == "auto" and card.get("result_state") != "confirmed"
-            and now < delivery_deadline(card))
+def _inspect_result_in_tx(conn, card, now):
+    """交付截止优先于排空、重置超时和离线恢复。只结转本次交付，不改计算结果。"""
+    if hold_expired_result(card, now=now):
+        record_stage(conn, card, now)
+        return True
+    if card.get("sync_failed") and card.get("rescue_started_at") is None and not delivery_expired(card, now=now):
+        return enter_result_rescue(card, now=now, reason="result_unconfirmed")
+    return False
+
+
+def _cancel_expired_stop(conn, check, card):
+    """撤回升级前已经登记的交付止损，保留其他释放原因供对账。"""
+    kind = stop_kind(card)
+    if kind == "manual":
+        return False
+    if card.get("slot_states"):
+        if kind != "delivery_expired" and not any(delivery_expired(s, now=check.now) for s in card_slots(card)):
+            return False
+        # 下方按槽巡检。仍有运行中的邻槽时保留整机忙碌状态。
+        card["state"] = "busy"
+    elif hold_expired_result(card, now=check.now):
+        record_stage(conn, card, check.now)
+    else:
+        return False
+    if op := card.pop("stop_op_id", None):
+        _queue_cancel_in_tx(check.grab, op)
+    if kind == "delivery_expired":
+        card.pop("release_reason", None)
+    for key in ("releasing_since", "releasing_at", "release_prov_base", "stop_delivered", "next_stop_retry_at", "abnormal_release"):
+        card.pop(key, None)
+    return True
 
 
 def _inspect_draining_in_tx(
@@ -363,7 +391,7 @@ def _inspect_draining_in_tx(
                 events=check.events,
             )
         changed = True
-    elif not _awaiting_result(card, check.now) and ((dl_rel and check.now >= dl_rel) or (not ep_online and not card.get("sync_failed"))):
+    elif result_release_decision(card, now=check.now) != "hold" and ((dl_rel and check.now >= dl_rel) or not ep_online):
         why_rel = str(card.get("release_reason") or "收尾释放")
         why_abn = f"{why_rel}（Agent 未确认排空或已离线，按异常释放强制停卡止损）"
         card["agent_drained"] = False
@@ -388,7 +416,7 @@ def _slot_clear(card, status):
 
 def _reset_timed_out(card, now):
     if (card.get("state") != "resetting" or card.get("reset_since") is None
-            or now - card["reset_since"] < 90.0 or _awaiting_result(card, now)):
+            or now - card["reset_since"] < 90.0 or result_release_decision(card, now=now) == "hold"):
         return False
     if card.get("reset_idle_only"):
         sample = fresh_worker_status(card, now)
@@ -482,7 +510,7 @@ def _inspect_held_card_in_tx(
     from .. import ephemeral as EP
     changed = False
     hf = str(card.get("hold_from") or "")
-    if hf == "reset_timeout" and check.can_release:
+    if hf == "reset_timeout" and check.can_release and result_release_decision(card, now=check.now) != "hold":
         card["abnormal_release"] = True
         card.pop("hold_from", None)
         card.pop("reconcile_reason", None)
@@ -685,9 +713,8 @@ def _inspect_shared_in_tx(conn, check, name, vm, hid, iid):
         changed |= inspect_delivery(conn, check.pid, slot, check.now, vm=vm)
         if slot not in vm.get("slot_states", ()):
             return True
-        if slot.get("sync_failed") and slot.get("rescue_started_at") is None:
-            changed |= enter_result_rescue(slot, now=check.now, reason="result_unconfirmed")
-        if slot.get("sync_failed") or result_release_decision(slot, now=check.now) == "force_expired":
+        changed |= _inspect_result_in_tx(conn, slot, check.now)
+        if slot.get("sync_failed") or delivery_expired(slot, now=check.now):
             continue
         if may_have_started(slot):
             changed |= _inspect_busy_or_idle_in_tx(conn, check, name, slot, hid, iid, slot["state"])
@@ -699,18 +726,16 @@ def _inspect_shared_in_tx(conn, check, name, vm, hid, iid):
                 _inspect_resetting_in_tx(check, name, vm, hid, iid)
             return True
         changed = True
-    decision = result_release_decision(vm, now=check.now)
-    timed_out = decision == "allow" and all(_reset_timed_out(s, check.now) for s in vm["slot_states"])
-    if check.can_release and (decision == "force_expired" or timed_out):
-        if timed_out:
-            vm["abnormal_release"] = True
+    changed |= hold_expired_result(vm, now=check.now)
+    if (check.can_release and result_release_decision(vm, now=check.now) == "allow"
+            and all(_reset_timed_out(s, check.now) for s in vm["slot_states"])):
+        vm["abnormal_release"] = True
         _enter_releasing_in_tx(check.pid, check.owner, name, vm, check.grab, check.now,
-                               reason="共享槽全部退出，重置超时" if timed_out else "共享槽结果抢救期满", events=check.events)
+                               reason="共享槽全部退出，重置超时", events=check.events)
         return True
     if check.pending_lease_resets is not None:
         for slot in vm["slot_states"]:
-            if (slot["state"] == "resetting" and not slot.get("sync_failed")
-                    and result_release_decision(slot, now=check.now) != "force_expired"):
+            if slot["state"] == "resetting" and not slot.get("sync_failed"):
                 _enqueue_reset_retry(check.pid, slot, check.pending_lease_resets, hid, iid, False)
     return changed
 
@@ -757,22 +782,21 @@ def _inspect_orphaned_and_idle_cards_in_tx(
         iid = str(card.get("instance_id") or "") or None
         st = str(card.get("state") or "")
 
+        if st == "releasing" and _cancel_expired_stop(conn, check, card):
+            changed = True
+            st = card["state"]
         if card.get("slot_states") and st != "releasing":
             changed |= _inspect_shared_in_tx(conn, check, sname, card, hid, iid)
             continue
         if st != "releasing" and inspect_delivery(conn, pid, card, now):
             changed = True
-            if card.get("state") == "warm_idle" or card.get("hold_from") == "cancel_prepare":
+            if card.get("drive_stage") != "expired" and (card.get("state") == "warm_idle" or card.get("hold_from") == "cancel_prepare"):
                 events.append(dict(kind="grab", host=pid, project=card["project"], msg=card["last_launch_error"]))
                 continue
-        if card.get("sync_failed") and st != "releasing" and (
-                card.get("sync_mode") != "auto" or result_release_decision(card, now=now) == "force_expired"):
-            if not card.get("rescue_started_at"):
-                changed |= enter_result_rescue(card, now=now, reason="result_unconfirmed")
-            if result_release_decision(card, now=now) == "force_expired" and can_release:
-                _enter_releasing_in_tx(pid, owner, sname, card, grab, now, reason="结果抢救期满", events=events)
-                changed = True
-            continue
+        if st != "releasing":
+            changed |= _inspect_result_in_tx(conn, card, now)
+            if delivery_expired(card, now=now) or (card.get("sync_failed") and card.get("sync_mode") != "auto"):
+                continue
         # releasing 状态两阶段停卡重试恢复路径
         if st == "releasing":
             if can_release:

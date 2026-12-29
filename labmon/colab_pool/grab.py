@@ -2142,7 +2142,7 @@ def stop_manual_session(pool_id, session_name="", *, endpoint=None, who, t=None)
         repeated = bool(oid)
         if not oid:
             oid = f"manual-stop-{secrets.token_hex(12)}"
-            payload = dict(pool_id=pid, session_name=name, endpoint=ep, manual_stop=True, source="cli" if requested else "web")
+            payload = dict(pool_id=pid, session_name=name, endpoint=ep, manual_stop=True, release_kind="manual", source="cli" if requested else "web")
             grab.setdefault("manual_stops", {})[oid] = payload
             grab["control_gen"] += 1
             _queue_outbox_in_tx(grab, "stop", payload, oid, now)
@@ -2607,7 +2607,7 @@ def release_warm_card(
             raise ColabPoolError(409, f"该热卡当前处于 {st} 状态，并非空闲待命；运行中任务请使用任务停单或释卡")
         else:
             stop_op = _enter_releasing_in_tx(
-                pid, owner, matched_sname, card, grab, now,
+                pid, owner, matched_sname, card, grab, now, manual=True,
                 reason=f"{actor} 手动立即释卡（省 CU）",
                 events=events,
             )

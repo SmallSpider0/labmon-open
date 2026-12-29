@@ -1211,6 +1211,17 @@ def _queue_cancel_in_tx(grab: dict[str, Any], op_id: str | None) -> None:
             del pcn[:-128]
 
 
+def stop_kind(record: Mapping[str, Any]) -> str:
+    """仅显式标记能证明手动停卡，旧交付止损指令结清并过备份期后可删文案识别。"""
+    if record.get("manual_stop") is True or record.get("release_kind") == "manual":
+        return "manual"
+    if record.get("release_kind") == "delivery_expired" or (record.get("release_reason") or record.get("reason")) in (
+        "结果抢救硬窗届满，交付未确认，执行止损", "共享槽结果抢救期满", "结果抢救期满"
+    ):
+        return "delivery_expired"
+    return "automatic"
+
+
 def _queue_outbox_in_tx(
     grab: dict[str, Any],
     op: str,

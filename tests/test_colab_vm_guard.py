@@ -31,7 +31,8 @@ class ReleaseTest(SmallTest):
         state = {}
         for t in (0, 1499, 1500, 1799, 1800):
             due = guard.decide_release(state, ("ended", "pending"), now_mono=t)
-            self.assertEqual(due, t == 1800)
+            self.assertFalse(due)
+            self.assertEqual(state.get("delivery_expired", False), t == 1800)
             self.assertEqual(guard.guard_report(state, t)["rescue_hard_rem_s"], 1800 - t)
 
     def test_unassign_only_fake_local_endpoint(self):
@@ -221,10 +222,11 @@ class VmTest(MediumTest):
                     live.assert_called_with(42)
                 live.return_value = False
                 for t in (3601, 5400, 5401):
-                    self.assertEqual(guard.claim_release(self.root, guard.identity(state), now_mono=t), t == 5401)
+                    self.assertFalse(guard.claim_release(self.root, guard.identity(state), now_mono=t))
                     current = guard.read_guard_state(self.root)
                     self.assertEqual((current["result_state"], current["rescue_started"]), ("pending", 3601))
-                    self.assertEqual(current["guard_state"], "releasing" if t == 5401 else "rescuing")
+                    self.assertEqual(current["guard_state"], "rescuing")
+                    self.assertEqual(current.get("delivery_expired", False), t == 5401)
                 self.assertEqual(guard.inspect_attempt(dict(current, require_drive_sync=False)), ("ended", "not_required"))
 
     def test_shared_forced_stop_rechecks_each_group_before_vm_release(self):
@@ -262,8 +264,10 @@ class VmTest(MediumTest):
             self.assertEqual(guard.inspect_attempt(b), ("running", "unknown"))
             live.clear()
             for t in (3601, 3720, 3721):
-                self.assertEqual(guard.claim_release(self.root, expected, now_mono=t), t == 3721)
-            self.assertTrue(guard.read_guard_state(self.root)["release_claimed"])
+                self.assertFalse(guard.claim_release(self.root, expected, now_mono=t))
+            current = guard.read_guard_state(self.root)
+            self.assertTrue(guard.guard_slot(current, "a")["delivery_expired"])
+            self.assertFalse(current.get("release_claimed"))
 
     def test_requeued_usage_and_live_queues_prevent_release_after_folding(self):
         folder = self.root / "hosts/demo"
@@ -486,6 +490,37 @@ class VmTest(MediumTest):
                 daemon._check_delivery("test", status)
                 self.assertEqual(probe.call_args.kwargs, {"takeover": True})
             self.assertIsNone(colab_drive.pending_push(None, "test", status, "pool", ["alice"]))
+
+    def test_expiry_finishes_wait_without_cleanup_or_release(self):
+        lease = self.root / "leases/a"
+        ckpt = lease / "ckpt"
+        ckpt.mkdir(parents=True)
+        output = ckpt / "output"
+        output.write_text("待取回")
+        cls = guard.guarded_class(labmon_agent.EphemeralAgent, self.root)
+        agent = cls(urls=["https://board.invalid"], project="demo", host_id="demo", token="", agent_token="合成",
+                    instance_id="vm", colab_pool="colab:demo", lease_id="lease", attempt_id="a", lease_gen=1,
+                    worker_dir=str(self.root), worker_home=str(self.root), mono_clock=lambda: 1900,
+                    leases_root=str(lease.parent), ckpt_dir=str(ckpt), started_at=1)
+        agent._active_lease = dict(lease_id="lease", attempt_id="a", lease_gen=1, stage="exited")
+        agent._lease_stage = "exited"
+        for mode, idle in (("auto", 86400), ("legacy", 3600)):
+            state = dict(self.state, sync_mode=mode, idle_release_s=idle, ckpt_dir=str(ckpt),
+                         guard_reason="missing_target", rescue_started=100, guard_state="rescuing")
+            guard.publish_guard_state(self.root, state)
+            with patch.object(agent._stop, "wait", side_effect=AssertionError("到期仍在等待")):
+                self.assertEqual(agent._wait_drive_sync_converged("a", True), (False, "本代交付未确认"))
+            current = guard.read_guard_state(self.root)
+            self.assertTrue(current["delivery_expired"])
+            self.assertEqual(current["guard_reason"], "missing_target")
+            if mode == "auto":
+                self.assertEqual(guard.guard_report(current, 1900)["drive_stage"], "expired")
+            for immediate in (False, True):
+                self.assertFalse(guard.claim_release(self.root, guard.identity(state), now_mono=1901,
+                                 immediate=immediate, inspect=lambda _: ("ended", "pending")))
+            self.assertFalse(agent._cleanup_lease_dir(str(lease), expected=guard.identity(state))[0])
+            self.assertEqual(output.read_text(), "待取回")
+            self.assertFalse(guard.read_guard_state(self.root).get("release_claimed"))
 
     def test_guarded_agent_uses_real_upstream(self):
         cls = guard.guarded_class(labmon_agent.EphemeralAgent, self.root)

@@ -73,7 +73,8 @@ class SyncContract(SmallTest):
         self.assertNotEqual(state["guard_state"], "rescuing")
         self.assertFalse(G.decide_release(state, ("ended", "failed"), now_mono=120))
         self.assertEqual(state["guard_state"], "rescuing")
-        self.assertTrue(G.decide_release(state, ("ended", "failed"), now_mono=1801))
+        self.assertFalse(G.decide_release(state, ("ended", "failed"), now_mono=1801))
+        self.assertTrue(state["delivery_expired"])
 
     def test_prepare_and_log(self):
         from labmon.colab_pool import drive_plan
@@ -1168,12 +1169,100 @@ class PoolFlow(MediumTest):
         self.assertEqual(card.get("delivery_until"), end)
         self.inspect_cards(end-1)
         self.assertEqual(self.saved_card()["state"], card["state"])
-        self.assertEqual(guard.result_release_decision(card, now=end), "force_expired")
+        self.assertTrue(guard.delivery_expired(card, now=end))
+        self.assertEqual(guard.result_release_decision(card, now=end), "hold")
         self.assertTrue(self.inspect_cards(end))
-        self.assertEqual(self.saved_card()["state"], "releasing")
+        held = self.saved_card()
+        self.assertEqual((held["state"], held["hold_from"]), ("reconcile_hold", "result_unconfirmed"))
+        self.assertNotIn("stop_op_id", held)
         with DB.colab_write_tx("核对交付超时") as conn:
             meta, = conn.execute("SELECT meta_json FROM colab_attempts WHERE attempt_id=?", (job["attempt_id"],)).fetchone()
             self.assertEqual(json.loads(meta)["drive_result"]["state"], "expired")
+
+    def test_expiry_preserves_compute_and_upstream_reason(self):
+        for i, (idle, rc, prior) in enumerate(((86400, 0, "resetting"), (3600, 7, "resetting"),
+                                               (3600, 0, "draining_release"), (86400, 7, "reconcile_hold"))):
+            with self.subTest(idle=idle, rc=rc, prior=prior):
+                if i:
+                    self.setup_pool()
+                _, job = self.prepared()
+                self.report(job, warm_state="busy", stage="running", guard_state="active", drive_stage="running")
+                status = "failed" if rc else "done"
+                aid = job["attempt_id"]
+                CLP.record_attempt_finish(aid, status=status, rc=rc, t=self.now)
+
+                def inspect(conn, grab, card):
+                    if card["state"] == "busy":
+                        leases._mark_card_resetting_in_tx(conn, card, hid=self.name, now=self.now)
+                    card.update(state=prior, compute_state="ended", result_state="failed", guard_reason="missing_target")
+                    if prior == "reconcile_hold":
+                        card["hold_from"] = "reset_timeout"
+                    if prior != "resetting":
+                        guard.enter_result_rescue(card, now=self.now, reason="missing_target")
+                    for dt in (90, 1799, 1800, 1861):
+                        sessions._inspect_orphaned_and_idle_cards_in_tx(
+                            conn, self.pid, self.owner.name, idle, grab, self.now+dt, events=[])
+                        self.assertFalse(any(c["op"] == "stop" for c in grab["pending_outbox"]))
+                        if dt >= 1800:
+                            self.assertEqual((card["state"], card["hold_from"]), ("reconcile_hold", "result_unconfirmed"))
+                            self.assertEqual(card["drive_stage"], "expired")
+                            self.assertEqual(card["guard_reason"], "missing_target")
+                    row = conn.execute("SELECT status,rc,meta_json FROM colab_attempts WHERE attempt_id=?", (aid,)).fetchone()
+                    self.assertEqual(tuple(row[:2]), (status, rc))
+                    result = json.loads(row[2])["drive_result"]
+                    self.assertEqual((result["state"], result["error_code"]), ("expired", "missing_target"))
+                self.transaction(inspect)
+
+    def test_expired_report_holds_before_retry_and_keeps_specific_reason(self):
+        _, job = self.prepared()
+        self.report(job, warm_state="busy", stage="running", guard_state="active")
+        self.transaction(lambda conn, grab, card: leases._mark_card_resetting_in_tx(conn, card, hid=self.name, now=self.now))
+        job["lease_gen"] += 1
+        self.report(job, stage="exited", guard_state="rescuing", result_state="failed",
+                    guard_reason="drive_auth_expired", rescue_hard_rem_s=60)
+        self.now += 60
+        for stage in ("expired", "rescuing"):
+            self.report(job, warm_state="reset_blocked", stage="sync_failed", guard_state="rescuing",
+                        result_state="failed", drive_stage=stage, guard_reason="result_unconfirmed", rescue_hard_rem_s=0)
+            card = self.saved_card()
+            self.assertEqual((card["state"], card["drive_stage"]), ("reconcile_hold", "expired"))
+            self.assertEqual(card["guard_reason"], "drive_auth_expired")
+            self.assertFalse(self.exchange())
+        self.assertEqual(self.result_state(job), "expired")
+
+    def test_expired_cleanup_requires_provider_proof_and_current_guard_confirmation(self):
+        for verified in (False, True):
+            with self.subTest(verified=verified):
+                if verified:
+                    self.setup_pool()
+                _, job = self.prepared()
+                self.report(job, warm_state="busy", stage="running", guard_state="active")
+                budgets._claim_budget_stop(dict(job, host_id=self.name, max_cu=1, est_cu=1), self.now)
+                reset, = self.exchange()
+                if verified:
+                    receipt = dict(reset, state="verified", folder_id="result", generation="g", final_gen="f")
+                    accepted, = self.exchange(receipt)
+                    self.assertEqual(accepted["verified"], DS.delivery_proof("result", "g", "f"))
+                self.assert_delivery_expires(reset)
+                self.now += 1801
+                clean = dict(warm_state="warm_idle", stage="cleaned", drive_stage="confirmed", result_state="confirmed")
+                if not verified:
+                    out = self.report(reset, **clean, drive_verified="untrusted")
+                    self.assertTrue(out["sync_failed_held"])
+                    card = self.saved_card()
+                    self.assertEqual((card["state"], card["drive_stage"]), ("reconcile_hold", "expired"))
+                    self.assertNotIn("drive_verified", card)
+                    self.assertEqual(self.result_state(reset), "expired")
+                    self.assertEqual(guard.result_release_decision(dict(card, result_state="confirmed"), now=self.now), "hold")
+                    continue
+                self.assertTrue(self.report(job, **clean)["ignored_identity_mismatch"])
+                self.assertTrue(self.report(reset, **dict(clean, result_state="pending"))["sync_failed_held"])
+                self.report(reset, stage="exited", warm_state="resetting", result_state="confirmed")
+                self.assertEqual(self.saved_card()["state"], "reconcile_hold")
+                out = self.report(reset, warm_state="warm_idle", stage="cleaned", drive_stage="expired")
+                self.assertFalse(out.get("sync_failed_held"))
+                self.assertEqual(self.saved_card()["state"], "warm_idle")
+                self.assertEqual(self.result_state(reset), "confirmed")
 
     def test_reset_delivery_deadline(self):
         for action in ("budget", "remove"):
@@ -1195,7 +1284,7 @@ class PoolFlow(MediumTest):
                 self.assert_delivery_expires(job)
                 del card["delivery_until"]
                 for state in ("resetting", "draining_release"):
-                    self.assertEqual(guard.result_release_decision(dict(card, state=state), now=self.now+1800), "force_expired")
+                    self.assertTrue(guard.delivery_expired(dict(card, state=state), now=self.now+1800))
 
     def test_busy_delivery_deadline(self):
         for reason in ("down", "401", "want_stop"):
@@ -2355,7 +2444,8 @@ class ManagedSession(MediumTest):
             self.assertEqual(state["progress_until"], 470)
             self.assertEqual(state["rescue_started"], 100)
         self.assertFalse(G.update_control(self.guard, request, 1900))
-        self.assertTrue(G.decide_release(state, ("ended", "pending"), now_mono=1900))
+        self.assertFalse(G.decide_release(state, ("ended", "pending"), now_mono=1900))
+        self.assertTrue(state["delivery_expired"])
 
     def test_cancel_during_prepare_work(self):
         from contextlib import nullcontext

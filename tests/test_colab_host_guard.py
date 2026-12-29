@@ -106,7 +106,7 @@ class HostTest(MediumTest):
                                       pool_root="pool", sleep=lambda _: None)
         name = "labmon-pool-alice-demo"
         daemon.state.note_managed_session(name, dict(origin_op_id="new", endpoint="ep"))
-        cmd = dict(op="stop", op_id="s", payload=dict(session_name=name))
+        cmd = dict(op="stop", op_id="s", payload=dict(session_name=name, release_kind="manual"))
         live = [dict(name=name, endpoint="ep")]
         failed = ([], "暂时不可用", "transient")
         with patch.object(daemon, "send_heartbeat", return_value=(200, {})), \
@@ -116,7 +116,7 @@ class HostTest(MediumTest):
             self.assertEqual(daemon.handle_command(cmd)["status"], "probe_error")
             daemon.reconcile_on_startup()
             self.assertIsNone(daemon.state.completed_result("s"))
-            self.assertTrue(daemon.state.get_inflight("s"))
+            self.assertEqual(daemon.state.get_inflight("s")["release_kind"], "manual")
             self.assertTrue(daemon.handle_command(cmd)["confirmed"])
             self.assertIsNone(daemon.state.get_inflight("s"))
             stop.assert_called_once()

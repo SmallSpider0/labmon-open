@@ -243,6 +243,7 @@ def _waiting_delivery(state, now):
 
 
 def decide_release(state, evidence, *, now_mono):
+    """返回整机释放许可。单槽交付截止只结束等待，仍保留原租约。"""
     compute, result = evidence
     if state.get("result_state") == "confirmed":
         result = "confirmed"
@@ -263,15 +264,17 @@ def decide_release(state, evidence, *, now_mono):
                 if state.get("drive_stage") not in ("pushing_ckpt", "pushing_out"):
                     state["drive_stage"] = "finalizing"
                 return False
-            state["drive_stage"] = "rescuing" if now_mono < start + RESULT_RESCUE_HARD_S else "expired"
     if result not in ("confirmed", "not_required"):
         state.pop("idle_since", None)
         state.update(guard_state="rescuing", guard_reason=state.get("guard_reason") or "result_unconfirmed")
         start = state.setdefault("rescue_started", now_mono)
-        return now_mono >= start + RESULT_RESCUE_HARD_S and now_mono >= state.get("takeover_until", 0)
+        state["delivery_expired"] = now_mono >= start + RESULT_RESCUE_HARD_S
+        if state.get("sync_mode") == "auto":
+            state["drive_stage"] = "expired" if state["delivery_expired"] else "rescuing"
+        return False
     state["guard_state"] = "idle"
     state.pop("sync_fail_count", None)
-    for key in ("guard_reason", "rescue_started", "takeover_until", "progress_until", "progress_action", "drive_error"):
+    for key in ("guard_reason", "rescue_started", "delivery_expired", "takeover_until", "progress_until", "progress_action", "drive_error"):
         state.pop(key, None)
     start = state.setdefault("idle_since", now_mono)
     return now_mono >= max(start + state["idle_release_s"] + 120, state.get("prepare_until", 0))
@@ -291,8 +294,8 @@ def claim_release(root, expected, *, now_mono, inspect=inspect_attempt, immediat
                 evidence = inspect(slot)
             except (OSError, ValueError):
                 evidence = ("unknown", "unknown")
-            due = decide_release(slot, evidence, now_mono=now_mono)
-            ready &= due or (immediate and evidence[0] == "ended" and evidence[1] in ("confirmed", "not_required"))
+            can_release_vm = decide_release(slot, evidence, now_mono=now_mono)
+            ready &= can_release_vm or (immediate and evidence[0] == "ended" and evidence[1] in ("confirmed", "not_required"))
             changed |= slot != before
         if ready and state.get("slot_states") and inspect is inspect_attempt:
             # 逐槽判定只覆盖已知任务，抢占整机释放权前再检查无法归属的进程与等待项。
@@ -531,7 +534,7 @@ def update_control(root, request, now):
                 if now >= end:
                     return False
                 state["takeover_until"] = min(now + 120, end)
-                state["guard_reason"] = "result_unconfirmed"
+                state.setdefault("guard_reason", "result_unconfirmed")
         else:
             return False
         publish_guard_state(root, vm)
@@ -572,7 +575,7 @@ def guard_loop(root):
 
 def _bind(state, payload, now):
     for key in ("prepare", "prepare_until", "prepare_append", "prepare_gen", "cancelled_prepares", "autonomous_timeout",
-                "drive_error", "sync_fail_count", "drive_stage", "delivery_accepted", "progress_until", "progress_action"):
+                "drive_error", "sync_fail_count", "drive_stage", "delivery_expired", "delivery_accepted", "progress_until", "progress_action"):
         state.pop(key, None)
     state.update(workspace_protocol=1, sync_mode=payload.get("sync_mode"), attempt_id=payload["attempt_id"], lease_id=payload["lease_id"],
                  lease_gen=payload.get("gen", payload.get("lease_gen")), guard_state="active",
@@ -762,7 +765,8 @@ def guarded_class(base, root):
                     state["drain_confirmed"] = True
                     state["require_drive_sync"] = True
                     result = delivery(state, _reader(state))
-                    expired = decide_release(state, ("ended", result), now_mono=self._mono())
+                    decide_release(state, ("ended", result), now_mono=self._mono())
+                    expired = state.get("delivery_expired", False)
                     publish_guard_state(root, vm)
                 self._wake_sync.set()
                 if result == "confirmed":

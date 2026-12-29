@@ -37,7 +37,7 @@ from .model import (
     colab_pool_owner, is_colab_pool_id, lease_work_dir, is_pool_owned_session,
 )
 from .pools import _POOL_SELECT, _is_member_in_conn, _pool_grab, _require_member_in_tx, ensure_migrated
-from .guard import _vm_stopping, reconcile_guard_report_in_tx, rescue_notice, result_release_decision, supply_blocked
+from .guard import _vm_stopping, hold_expired_result, reconcile_guard_report_in_tx, rescue_notice, result_release_decision, supply_blocked
 from .model import _notify_colab_grab
 from .provider import _ensure_lease_owner_checked_in_tx, flush_pool_side_effects, is_pool_dispatch_frozen
 
@@ -1016,8 +1016,9 @@ def _card_matches_pool_lease_identity(
         return False
     st = str(card.get("state") or "")
     active_st = st in ("start_pending", "busy", "resetting", "draining_release", "reconcile_hold")
+    held_reset = st == "reconcile_hold" and card.get("hold_from") == "result_unconfirmed" and card.get("reset_gen")
     use_reset_gen = (st in ("resetting", "draining_release") or (st == "releasing" and bool(card.get("reset_gen")))
-                     or (st == "reconcile_hold" and card.get("hold_from") == "reset_timeout"))
+                     or (st == "reconcile_hold" and card.get("hold_from") == "reset_timeout") or held_reset)
     c_gen_raw = card.get("reset_gen") if use_reset_gen else card.get("lease_gen")
     c_gen = int(c_gen_raw) if isinstance(c_gen_raw, int) and not isinstance(c_gen_raw, bool) else 0
     if active_st or c_gen > 0:
@@ -1422,6 +1423,19 @@ def _clean_vm_slot(conn, report, vm, aid, releasing):
     return False, None
 
 
+def _cleanup_flags(
+    card: dict[str, Any], vm: dict[str, Any], stage: str, ws: str, drained: bool, now: float,
+) -> tuple[bool, bool, bool, bool]:
+    # 交付确认和清理回执可分两次到达。保留隔离原因，直到本代回执真正被消费。
+    shared_cleanup = card is not vm or bool(vm.get("last_cleanup"))
+    result_held = card.get("hold_from") == "result_unconfirmed"
+    can_clean = stage == "cleaned" and result_release_decision(card, now=now) == "allow"
+    late_cleanup = (result_held and card.get("state") == "reconcile_hold" and can_clean
+                    and (ws == "warm_idle" or (shared_cleanup and ws == "busy")
+                         or (not shared_cleanup and drained and ws in ("releasing", "reset_blocked"))))
+    return shared_cleanup, result_held, can_clean, late_cleanup
+
+
 def _reconcile_pool_lease_sync(
     pid: str,
     hid: str,
@@ -1482,9 +1496,6 @@ def _reconcile_pool_lease_sync(
         if reset_release is not None and not _accept_stop_receipt(conn, report, pl_aid, reset_release):
             return out
         changed = reconcile_guard_report_in_tx(card, pl, now=now)
-        if changed:
-            record_stage(conn, card, now)
-
         _sync_attempt_paths_in_tx(conn, pl_aid, str(pl.get("work_dir") or "").strip(), str(pl.get("jobs_name") or "").strip())
         # Agent 自主超时触发的受控下一代迁移（busy/start_pending/reconcile_hold + autonomous_timeout + pl_gen == card_gen + 1）
         if auto_timeout and pl_aid and pl_gen == int(card.get("execution_gen") or card.get("lease_gen") or 0) + 1:
@@ -1497,13 +1508,17 @@ def _reconcile_pool_lease_sync(
                 card = vm
                 report = _LeaseReport(pid, owner, sname, card, grab, now, out, events)
         _record_exit(conn, pl_aid, stage, now)
+        if not releasing and stage in ("exited", "sync_failed"):
+            changed |= hold_expired_result(card, now=now)
+        shared_cleanup, result_held, can_clean, late_cleanup = _cleanup_flags(card, vm, stage, ws, drained, now)
+        if changed or late_cleanup:
+            record_stage(conn, card, now)
 
         if start_safe or (ws in ("start_failed", "start_uncertain") and may_have_started(card)):
             need_flush, notify_msg = _reconcile_start_failure_in_tx(conn, report, start_safe, pl_aid, reset_err)
             changed |= bool(notify_msg or out.get("start_failed_reconciled"))
-        elif releasing or (stage == "cleaned" and (card is not vm or vm.get("last_cleanup"))
-                           and card.get("state") == "resetting"):
-            if result_release_decision(card, now=now) == "allow":
+        elif releasing or (stage == "cleaned" and shared_cleanup and (card.get("state") == "resetting" or late_cleanup)):
+            if can_clean:
                 need_flush, sync_bind_args = _clean_vm_slot(conn, report, vm, pl_aid, releasing)
                 changed = True
         elif ws == "busy" and stage == "running" and card.get("state") != "busy" and may_have_started(card):
@@ -1513,7 +1528,7 @@ def _reconcile_pool_lease_sync(
             out["confirmed_running"] = True
             if card is vm:
                 sync_bind_args = _binding_args(card)
-        elif card.get("sync_failed"):
+        elif card.get("sync_failed") or (result_held and not late_cleanup):
             blocked, need_flush, notify_msg = _reconcile_blocked_reset(report, "sync_failed", reset_err, drained)
             changed |= blocked
         elif card is not vm or (ws == "reset_blocked" and stage == "reset_blocked" and pl.get("active_slots")):
@@ -1544,8 +1559,8 @@ def _reconcile_pool_lease_sync(
                 changed = True
                 need_flush = True
                 out["drained_releasing"] = True
-        elif ws == "warm_idle" and stage == "cleaned" and result_release_decision(card, now=now) == "allow" and (
-            card.get("state") in ("busy", "resetting", "draining_release")
+        elif ws == "warm_idle" and can_clean and (
+            late_cleanup or card.get("state") in ("busy", "resetting", "draining_release")
             or (card.get("state") == "reconcile_hold" and card.get("hold_from") == "reset_timeout")
         ):
             if card.get("reset_release") or card.get("release_reason"):

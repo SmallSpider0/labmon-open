@@ -28,8 +28,9 @@ class HealthTest(SmallTest):
         for t in (0, 60, 1500, 1799):
             guard.enter_result_rescue(card, now=T0 + t, reason="result_unconfirmed")
             self.assertEqual(guard.result_release_decision(card, now=T0 + t), "hold")
-        self.assertEqual(guard.result_release_decision(card, now=T0 + 1800), "force_expired")
-        self.assertEqual(guard.result_release_decision(card, now=T0 + 1800, takeover_confirmed=True), "hold")
+        self.assertNotEqual(card.get("state"), "draining_release")
+        self.assertTrue(guard.delivery_expired(card, now=T0 + 1800))
+        self.assertEqual(guard.result_release_decision(card, now=T0 + 1800), "hold")
         card["state"] = "releasing"
         self.assertFalse(guard.reconcile_guard_report_in_tx(card, {"stage": "sync_failed"}, now=T0 + 1810))
 
@@ -142,7 +143,30 @@ class SupplyTest(MediumTest):
         cmd = dict(op="stop", op_id="stop", payload=dict(session_name=self.name))
         delivered = provider.materialize_provider_command(self.pid, cmd, t=T0)
         self.assertEqual(delivered["payload"]["vm_launch_op_id"], "physical")
+        self.assertEqual(delivered["payload"]["release_kind"], "automatic")
+        for reason in (dict(release_kind="delivery_expired"), dict(reason="结果抢救期满")):
+            old = dict(cmd, payload=dict(cmd["payload"], **reason))
+            self.assertIsNone(provider.materialize_provider_command(self.pid, old, t=T0))
         self.assertIsNone(provider.materialize_provider_command(self.pid, dict(cmd, op_id="old"), t=T0))
+
+    def test_queued_expired_stop_is_blocked_then_cancelled(self):
+        from labmon.colab_pool import sessions
+        cmd = dict(op="stop", op_id="old", payload=dict(session_name=self.name))
+        self._prepare_card(state="releasing", stop_op_id="old", sync_mode="auto", result_state="pending",
+                           delivery_until=T0, guard_reason="drive_auth_expired", next_stop_retry_at=T0+60)
+        self.assertIsNone(provider.materialize_provider_command(self.pid, cmd, t=T0))
+        with store.colab_write_tx("复核旧停卡") as conn:
+            ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id=?", (self.pid,)).fetchone()[0])
+            grab = model._norm_colab_grab(ps["grab"])
+            card = grab["warm_cards"][self.name]
+            model._queue_outbox_in_tx(grab, "stop", cmd["payload"], "old", T0-1)
+            for dt in (0, 61):
+                sessions._inspect_orphaned_and_idle_cards_in_tx(
+                    conn, self.pid, model.colab_pool_owner(self.pid), 86400, grab, T0+dt, events=[])
+                self.assertEqual((card["state"], card["guard_reason"]), ("reconcile_hold", "drive_auth_expired"))
+                self.assertNotIn("stop_op_id", card)
+                self.assertIn("old", grab["pending_cancels"])
+                self.assertFalse(any(c["op"] == "stop" for c in grab["pending_outbox"]))
 
     def test_managed_release_alerts(self):
         from labmon import colabpool
