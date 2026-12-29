@@ -461,7 +461,7 @@ html { scroll-behavior: smooth; }
     <li>总控的等待发现报告<small>超过 15 分钟未分诊再次唤醒，冷却 30 分钟</small></li>
     <li>按需只读分诊并落私有台账<small>查原文脱敏后派只读分诊子代理做三处查重、事实核实与范围门槛裁决，结论同时写两处：<code>labmon report triage &lt;编号…&gt; &lt;状态&gt;</code> 写看板处置回执（报告人看得到），<code>issue_watch.py triage add</code> 写本地私有 <code>triage.jsonl</code>；公开 Issue 与 PR 不写报告编号与报告人</small></li>
     <li>按五态裁决推进或拦截<small><code>ACCEPT_AUTO</code>（含无“必须等”项的第 1–3 档改进）脱敏开单、登记 <code>accepted</code> 后按推荐自动修完并统一汇报；<code>ACCEPT_NEED_APPROVAL</code>（仅含“必须等”项）等维护者拍板；重复/越界/缺信息拦截留痕并一行简报维护者</small></li>
-    <li>合并与部署后的回执<small>关联单号以 completed 关闭 → 已修复（仅监听报告时按需手动执行 <code>labmon report fixed N --token-file ~/.config/labmon/reports.token</code>）；部署服务核对通过 → 已部署，并告诉报告人（实验会话的 <code>labmon wait</code> 与报告人的个人推送）</small></li>
+    <li>合并与部署后的回执<small>关联单号以 completed 关闭 → 已修复（仅监听报告时按需手动执行 <code>labmon report fixed N --token-file ~/.config/labmon/reports.token</code>）；部署服务核对通过 → 已部署，经 <code>labmon wait</code> 静默通知仍登记的项目会话</small></li>
   </ol>
   <p class="prose"><b>报告生命周期</b>（#657）：待处理 → 已采纳（带公开单号）→ 已修复 → 已部署 → 已完成；中途可结束为重复、超出范围、暂不做、待补充。五态写回执：<code>ACCEPT_AUTO</code> → <code>accepted</code> 带新单号；<code>ACCEPT_NEED_APPROVAL</code> 建了单的写 <code>accepted</code>，没建单的拍板后补；<code>DUPLICATE</code> → <code>duplicate</code> 带原单号（原单修好时跟着推进）；<code>OUT_OF_SCOPE</code> / <code>WONTFIX</code> / <code>NEED_INFO</code> → 同名回执。已修复、已部署不用手工标；已完成由管理员手标（不用改代码就解决的、确认处理完的；上线前积下的旧报告一次批量标完）。单号以 not planned 关闭或重开时不自动动。</p>
 <pre><code>labmon report "&lt;一句话现象&gt;" --host "&lt;主机 id&gt;" --at "11-13 14:30" \

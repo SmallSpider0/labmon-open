@@ -340,13 +340,17 @@ def alert_summary(kind: str, phase: str, details: list[tuple[str, str]], *, lang
     more: str = notice("alert_more", count=len(details) - 5, unit=unit) if len(details) > 5 else ""
     tip: str = notice("alert_tip_" + kind) if phase != "recover" and kind in ("slow", "missing", "broken") else ""
     msg = notice("alert_summary", heading=title, suffix=suffix, count=count, lines=lines, more=more, tip=tip)
-    return msg if lang == "zh-CN" else Notice(msg.render(lang), msg.key, msg.params)
+    if lang != "zh-CN":
+        msg = Notice(msg.render(lang), msg.key, msg.params)
+    if phase == "recover":
+        msg.severity = "info"
+    return msg
 
 
 class LinkState(TypedDict, total=False):
     ok_streak: int
     link_recovered: float
-    link_muted: bool | Literal["cooldown"]
+    link_muted: bool | Literal["cooldown", "idle"]
     fails: int
     since: float | None
     down: str | None
@@ -451,7 +455,7 @@ def down_notice(label: str, since: float, why: str, *, unreachable: bool = False
 
 
 def up_notice(label: str, seconds: float) -> str:
-    return notice("up", title="up_title", title_params={"host": label}, minutes=round(seconds / 60))
+    return notice("up", severity="info", title="up_title", title_params={"host": label}, minutes=round(seconds / 60))
 
 
 def lease_severity(end: float, t: float) -> str:

@@ -131,7 +131,7 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
     to=None 时广播给管理员，to=[] 不发送（现有的提醒都是）：macOS 上弹窗，推给已配置个人推送的管理员（#167、#405，同一目标同文只推一次）；
     to 给了几个账号（#167：主机掉线恢复给能用它的人、普通用户项目的告警给主人），只推到他们各自在「我的账号」填的，不弹窗。
     cat 为必填推送事件类别（push.EVENT_CATS，#352/#812）：入口最前强制校验，禁止漏传或野字符串逃逸类别开关；
-    单条未标严重度时沿用 severity，同批取最高级。按各配置的 mute 偏好过滤，关闭的类别静音跳过并写入轻量推送审计（30 天保留）；显式指定收件人（to 非空）但该账号未配置推送通道时
+    单条未标严重度时沿用 severity，同批取最高级，未开启例行回执时剔除夹带的信息。按各配置的 mute 偏好过滤，关闭的类别静音跳过并写入轻量推送审计（30 天保留）；显式指定收件人（to 非空）但该账号未配置推送通道时
     同样写入 suppressed/no_push 审计（to=None 广播管理员时跳过未配通道者以免刷屏）；测试推送另经独立入口（category=test）不受静音影响。
     sent 在弹窗或端点发送成功后登记收件人（空串表示本机弹窗）；only 在本轮权限范围内进一步取交集。
     handled 记录已弹窗或整批无需入队时已处置的收件人，供调用方去重，不代表手机送达。
@@ -156,8 +156,10 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
         log(f"空推送没发（{cat}，{blank} 条，来自 {Path(f.f_code.co_filename).name}:{f.f_lineno}）")
     if not valid:
         return None
-    level = max((P.severity(m.severity) if isinstance(m, i18n.Notice) and m.severity is not None else severity
-                 for m in valid), key=P.SEVERITIES.index)
+    levels = [P.severity(m.severity) if isinstance(m, i18n.Notice) and m.severity is not None else severity for m in valid]
+    level = max(levels, key=P.SEVERITIES.index)
+    important = [m for m, lvl in zip(valid, levels) if lvl != "info"]
+    filtered: dict[str, _Rendered] = {}
     from . import users
     names = users.admins() if to is None else to
     allowed = None if only is None else {n.lower() for n in only}
@@ -211,6 +213,12 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
         elif level != "urgent" and P.dnd_active(c, now):
             code, reason = "dnd", P.DND_REASON
         else:
+            if not c.get("include_info") and len(important) != len(valid):
+                if lang not in filtered:
+                    filtered[lang] = _render(important, lang)
+                batch = filtered[lang]
+                if not batch:
+                    continue
             targets.append((n, c, lang, batch, level))
             continue
         if receipt is not None:

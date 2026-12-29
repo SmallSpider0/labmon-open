@@ -1214,7 +1214,7 @@ class AuthTest(_AuthFixture, MediumTest):
         self.assertEqual(len(triage_audits), 2)
 
     def test_report_lifecycle_batch_and_auto_advance(self):
-        """#657：一次标多份（缺一份整批 404、一份不写）；reports 令牌只能按已关闭单号推进为已修复，deploy 令牌只在内网推进为已部署、告诉报告人。"""
+        """#657：一次标多份（缺一份整批 404、一份不写）；reports 令牌只能按已关闭单号推进为已修复，deploy 令牌只在内网推进为已部署、静默通知项目会话。"""
         admin = make_token("boss", role="admin", scopes=("admin",))
         watcher = make_token("boss", role="admin", scopes=("reports",))
         deployer = make_token("boss", role="admin", scopes=("deploy",))
@@ -1272,12 +1272,11 @@ class AuthTest(_AuthFixture, MediumTest):
             st, _, raw = self.call(lan_deployed, {"before": t_fixed + 1}, tok=deployer)
         self.assertEqual((st, json.loads(raw)["advanced"], json.loads(raw)["pending"]), (200, 2, 0))
         self.assertEqual(states(), {rids[0]: "deployed", rids[1]: "deployed", rids[2]: "accepted"})
-        push.assert_called_once()                                  # 同一报告人两份合成一条
-        self.assertEqual((push.call_args.kwargs["to"], push.call_args.kwargs["cat"]), (["amy"], "project_alert"))
-        self.assertIn("现象0", push.call_args.args[0][0])
+        push.assert_not_called()
         told = [r for r in RC.told() if r["projects"] == ["owned"]]
         self.assertEqual(len(told), 1)
         self.assertIn(rids[1], told[0]["msg"])
+        self.assertTrue(told[0]["quiet"])
 
     def test_report_host_pool_visibility(self):
         """#560：report --host 支持算力池入口 pool / pool:<id>，普通用户按 resolve_pool(..., who=who) 校验可见性，管理员放行。"""
@@ -3879,7 +3878,7 @@ class DiskTest(SmallTest):
         snap = {"alerts": []}
         C._storage({"id": "pa"}, snap, snap_g, e0 + 600)
         al = {a["key"]: a for a in snap["alerts"]}
-        self.assertEqual(al["disk:pa"]["to"], "both")
+        self.assertEqual(al["disk:pa"]["to"], "agent")
         self.assertIn("共享盘上本项目近 24 小时 +27 GiB（new +20 GiB）", al["disk:pa"]["msg"])
         self.assertIn("$LABMON_CACHE", al["disk:pa"]["msg"])
         self.assertNotIn("$LABMON_CACHE", al["disk:pa"]["page"])

@@ -463,7 +463,7 @@
   "esc_rel_day": "{n}d ago",
   "no_work_tip": "No queued or active jobs since {ts}. Not holding GPUs; add jobs to resume. Host alerts are silenced for this project while idle.",
   "wait_gone": "No wait",
-  "wait_gone_tip": "No active labmon wait session (last seen {ts}). Normal runs stay quiet; completion and errors still push.",
+  "wait_gone_tip": "No active labmon wait session (last seen {ts}). Completion stays on the dashboard and in the session. Actionable issues can reach your phone.",
   "util_how": "Keepalive counts as 0%: worker samples every 10s and logs 0 when only keepalive runs. Utilization reflects the backend report (kernel active share on NVIDIA, GFX activity on AMD).",
   "util_none": "Util unavailable",
   "util_now": "Now",

@@ -33,7 +33,7 @@ function registerProjectOverview(ctx) {
   t("project", "未挂会话温和灰标与升级告警（#1146）：正常在跑仅灰标不报红，跑完或异常未送达时进红框并隐藏灰标", () => {
     const Q0 = pjCtx({...PJ, alerts: PJ.alerts.filter(a => a.to === "agent"), wait_gone_since: NOW - 1800}, EVN), h0 = app(Q0); clean(h0, "项目页无告警灰标");
     has(h0, "✓ 无告警"); has(h0, '<span class="badge b-mute"'); has(h0, ">未挂会话</span>");
-    has(tips(h0), "实验正常跑时不报警，若跑完或出异常会立即推送提醒");
+    has(tips(h0), "正常跑完只在页面和会话提醒，需处理的异常可推手机");
     ok(!h0.includes('<div class="alerts">'), "正常在跑无异常不该出红框告警");
     const nwPage = "实验已跑完，但当前未挂 labmon wait，AI 会话未收到，请回会话查看或续跑";
     const Q1 = pjCtx({...PJ, wait_gone_since: NOW - 1800, alerts: [...PJ.alerts, {key: "no_work:1793600000", to: "both", msg: "项目跑空了", page: nwPage}]}, EVN), h1 = app(Q1); clean(h1, "项目页升级告警");

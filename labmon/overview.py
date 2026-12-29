@@ -2551,6 +2551,7 @@ def _alert_notice(path: Path, owner: str | None, kind: str, phase: str, recipien
                   items: list[tuple[str, float, str]]) -> AlertNotice:
     summary = alert_summary(kind, phase, [(hid, line) for hid, _, line in items])
     msg = AlertNotice(str(summary), summary.key, summary.params, title_key=summary.title_key, title_params=summary.title_params)
+    msg.severity = summary.severity
     msg.fallback_body, msg.fallback_title = summary.fallback_body, summary.fallback_title
     msg.hosts = tuple(hid for hid, _, _ in items)
     if recipients:
@@ -2744,13 +2745,21 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
         label = e["label"]
         local_busy = e.get("error") == L.SSH_BUSY
         step = None if local_busy else link_step(hs, None if e.get("lan_off") else not e.get("error"), t)
-        in_fleet = host_caps(c).source == "member" or str(e["id"]) in fids or (bool(fid) and fid in fids)
+        caps = host_caps(c)
+        in_fleet = caps.source == "member" or str(e["id"]) in fids or (bool(fid) and fid in fids)
         pk = host_platform(c, fleet_ids=fids, fleet_servers=fleet_servers)
         is_scm_managed = is_scm_managed_host(c, fleet_servers=fleet_servers)
         eff_days = c.get("lease_days") if c.get("lease_days") is not None else (fleet_lease_days if in_fleet and is_scm_managed else None)
         if eff_days is not None and is_scm_managed:
             e["lease_days"] = eff_days  # 升格机可继承组内周期，任务提醒与下方到期时间同源
         is_priv = is_personal_host(c)
+        # 掉线通常要连续多轮才确认。只记最后一次在跑的机主，等待队列不算在跑。
+        owner = host_owner(c) if is_priv and not in_fleet and not caps.pool else None
+        running = (e.get("status") or {}).get("running")
+        if not owner or (running == [] and not e.get("error") and not e.get("lan_off")):
+            hs.pop("running_owner", None)
+        elif running:
+            hs["running_owner"] = owner
         maintenance = bool(planned or e["id"] in paused)
         quiet = host_quiet_offline(c or e)
         had_down = bool(hs.get("down"))
@@ -2776,6 +2785,10 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
                     evs.append({"host": e["id"], "kind": "host_down", "msg": msg})
                 if not quiet and not fault and not in_fleet and not is_priv:
                     out.append(msg)
+                if owner and hs.get("running_owner") != owner:
+                    # 空载掉线不启动恢复冷却，避免随后真正中断时漏报。
+                    hs["link_muted"] = "idle"
+                    quiet = True
                 if not quiet and not fault and not in_fleet and per_host is not None:
                     per_host.setdefault(e["id"], []).append(msg)
         else:
@@ -2839,7 +2852,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
 
 
 TICK_SLOW_MARK = "这一轮用了"                          # worker 单轮慢时写进 worker.log 的那一行的开头（worker.core.Worker.tick，#599）
-HEALTH_KEYS = ("ok_streak", "link_muted", "link_recovered", "fails", "down", "since", "warned", "started", "miss", "lease_end", "active_projects", "last_ok", "worker")
+HEALTH_KEYS = ("ok_streak", "link_muted", "link_recovered", "fails", "down", "since", "warned", "started", "miss", "lease_end", "active_projects", "running_owner", "last_ok", "worker")
 RELAUNCH_GAP = 600
 
 

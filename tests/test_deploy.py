@@ -301,7 +301,7 @@ class DeployTest(MediumTest):
         self.assertEqual(rc, 0, out)
         self.assertEqual(r.reports, [{"before": t0}])
         self.assertLess(r.calls.index("pull"), r.calls.index("POST /api/report/deployed"))
-        self.assertIn("问题报告：2 份推进为已部署并已告诉报告人；待处理 3 份（超过 2 天 1 份，总控补写处置回执）", out)
+        self.assertIn("问题报告：2 份推进为已部署；待处理 3 份（超过 2 天 1 份，总控补写处置回执）", out)
         self.assertTrue(out[-1].startswith("结论：核对全部通过"), out)
 
         r_none = self.rig(files=[], commits=[])
@@ -761,7 +761,7 @@ class DeployTest(MediumTest):
         self.assertEqual(rc, 0, out)
         self.assertIn("main 没有新提交（aaa1111），只核对", out)
         self.assertEqual(r.reports, [{"before": t0}])
-        self.assertIn("问题报告：1 份推进为已部署并已告诉报告人；待处理 0 份", out)
+        self.assertIn("问题报告：1 份推进为已部署；待处理 0 份", out)
 
     def test_collect_failed_worker_update_kept(self):
         """改了 worker、重启了但采集没完成（504）：一台也没拉起，记下全部要补；下次跑（main 没有新提交）补拉起（Codex 审查）。"""

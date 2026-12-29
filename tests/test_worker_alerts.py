@@ -228,7 +228,7 @@ class WorkerAlertTest(MediumTest):
         names = ["a", "b", "c"]
 
         def fake_push(account):
-            return {"push": "ntfy", "server": "https://notify.invalid", "topic": account, "mute": ["fleet_ops"] if account == "c" else []}
+            return {"push": "ntfy", "include_info": True, "server": "https://notify.invalid", "topic": account, "mute": ["fleet_ops"] if account == "c" else []}
 
         def fake_send(conf, *args, **kwargs):
             if conf["topic"] == "b":

@@ -860,14 +860,15 @@ class ReloginBackoffTest(MediumTest):
         FO.auto_relogin_tick(cfg, t=now, client_factory=fac)
         # 首败无 24h 临期主机：静默不推
         self.assertEqual(FO.session_notices(cfg, hosts=[], t=now + 60), [])
-        # 首败存在 24h 内临期主机：立即推 1 次并去重
+        # 首败存在 24h 内临期主机：生成一次常规回执并去重
         F.edit_state("state.json", lambda d: d.__setitem__("a", {"started": round(now - 6.5 * 86400), "fails": 0, "down": False}))
         m_due = FO.session_notices(cfg, hosts=[], t=now + 120)
         self.assertEqual(len(m_due), 1)
         self.assertIn("瞬态故障", m_due[0])
+        self.assertEqual(m_due[0].severity, "info")
         self.assertIn("临期主机", m_due[0])
         self.assertEqual(FO.session_notices(cfg, hosts=[], t=now + 600), [])
-        # 清临期主机后第 2 次瞬态失败：立即推送且同轮去重
+        # 清临期主机后第 2 次瞬态失败：生成常规回执且同轮去重
         F.edit_state("state.json", lambda d: d.clear())
         FO.auto_relogin_tick(cfg, t=now + 3600, client_factory=fac)
         m2 = FO.session_notices(cfg, hosts=[], t=now + 3610)

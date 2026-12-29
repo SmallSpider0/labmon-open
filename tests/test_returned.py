@@ -317,7 +317,7 @@ class WaitGoneTest(IdleCheckTest):
             "no_work_since": None,
             "alerts": [
                 C.alert("failed:j1", "agent", "任务失败：j1"),
-                C.alert("disk:out", "both", "共享盘暴涨：清理缓存", "共享盘近 24 小时 +40 GiB"),
+                C.alert("disk_low:out", "both", "磁盘不足：清理缓存", "磁盘不足"),
             ],
         }
         # 1) 活跃 wait 在连（_ACTIVE 或宽限内）：不升级不附注
@@ -340,7 +340,7 @@ class WaitGoneTest(IdleCheckTest):
         (self.d / "out" / "snapshot.json").write_text(json.dumps({**s_esc, "generated": now, "hosts": []}))
         new = WT.wait_check({"id": "out", "interval": 120, "alerts": {"stale_min": 5}}, self.d / "out", WT.state_file(self.d / "out"))
         self.assertEqual(new["failed:j1"], "任务失败：j1")
-        self.waited(WT.WAIT_ALERT_GRACE_S + 60, reported=["failed:j1", "disk:out"], last={"failed:j1": now, "disk:out": now})
+        self.waited(WT.WAIT_ALERT_GRACE_S + 60, reported=["failed:j1", "disk_low:out"], last={"failed:j1": now, "disk_low:out": now})
         s_done = base_snap()
         C._wait_gone(cfg, s_done, self.d / "out", now)
         self.assertEqual([a["to"] for a in s_done["alerts"]], ["agent", "both"])

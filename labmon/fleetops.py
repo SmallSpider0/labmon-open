@@ -4263,7 +4263,7 @@ def _handle_recover_failure(sid: str, s: dict, label: str, down_since: int | Non
         scheduled, _, delay_s, _, _ = _record_recover_backoff(
             sid, down_since, now, kind="pool_full" if full else "transient", reason=str(exc))
         if scheduled:
-            note = i18n.notice("recover_watch" if full else "recover_retry", seconds=delay_s)
+            note = i18n.notice("recover_watch" if full else "recover_retry", severity="info", seconds=delay_s)
             _srv(sid, no_handoff=True)
             _clear_op_grace(sid)
             r.mark("ok", note)
@@ -4273,7 +4273,7 @@ def _handle_recover_failure(sid: str, s: dict, label: str, down_since: int | Non
                 if down_since is None or not _recover_warned(auto_recover_state(), sid, down_since, kind):
                     if down_since is not None:
                         _mark_recover_warned(sid, down_since, kind, now)
-                    alerts.append((s, i18n.notice("recover_full" if full else "recover_auth", label=label, reason=exc),
+                    alerts.append((s, i18n.notice("recover_full" if full else "recover_auth", severity="info", label=label, reason=exc),
                                    None if full else i18n.notice("recover_auth_holder", label=label, reason=exc)))
             return
         exc = P.PlatformError(i18n.notice("recover_exhausted", reason=exc))
@@ -4757,7 +4757,7 @@ def run_recover(cfg: dict, cli: P.Client | None, ids: list[str], password: Calla
                 failure(a, exc)
                 continue
             r.mark("ok", note)
-            msg = i18n.notice("recover_ok", label=a.label, note=note)
+            msg = i18n.notice("recover_ok", severity="info", label=a.label, note=note)
             log_events([{"kind": "auto_recover", "host": a.sid, "who": a.s.get("holder"), "msg": msg}])
             alerts.append((a.s, msg, None))
         if errors:
@@ -5323,7 +5323,7 @@ def run_swap(cfg: dict, cli: P.Client | None, ids: Sequence[str] = (), kind: str
             if kind == "off":
                 _mark_off(hosts, old, oj, t_stop)
                 r.done("已停；自用主机已标成归还，看板不再连它" if old.get("mine") else "已停；已从清单删掉登记（开机参数、事件与用量留着）")
-                _operation_receipt(account, i18n.notice("shutdown", holder=old['holder'], id=sid0))
+                _operation_receipt(account, i18n.notice("shutdown", severity="info", holder=old['holder'], id=sid0))
                 return
             mark_off = partial(_mark_off, hosts, old, oj, t_stop, drop=False)
         else:
@@ -6836,7 +6836,7 @@ def auto_relogin_tick(cfg: dict | None = None, *, hosts: list[dict] | None = Non
 def session_notices(cfg: dict | None = None, hosts: list[dict] | None = None, *, t: float | None = None) -> list[str]:
     """平台登录态节制提醒（#319、#748、#917、#934）：
     - 自动续登已熔断（tripped）：按 tripped:<tripped_at> 去重推一次性告警（无密码且未开自动运维且无临期主机且未曾登录时不打扰）；
-    - 自动续登退避自愈（backoff）：首次瞬态失败（attempts == 1）仅在存在 24h 内临期主机时立即推送，否则静默仅页面黄条展示；连续失败 >= 2 次立即按轮次去重推送；
+    - 自动续登退避自愈（backoff）：首轮有临期主机或抢卡任务、或连续失败至少两次时，按轮次生成常规回执；
     - 自动续登处于异地互踢冷却（cooldown）：按 cooldown:<cooldown_until> 去重推一次性告警；
     - 自动续登关闭或手动退出时，沿用临期/失效/未登录节制提醒，引导一键重连或开启自动续登（不再出现手动补登/验证码文案）。"""
     if not LS.primary():
@@ -6899,7 +6899,7 @@ def session_notices(cfg: dict | None = None, hosts: list[dict] | None = None, *,
         nkey = f"backoff:{att}:{round(next_at or 0)}{':due' if (att <= 1 and due) else ''}"
         return _emit(
             nkey,
-            i18n.notice("login_retry", attempt=att, max=mx, next=next_txt, reason=why, due=due_tail),
+            i18n.notice("login_retry", severity="info", attempt=att, max=mx, next=next_txt, reason=why, due=due_tail),
         )
     if rl_st == "cooldown":
         why = sess.get("cooldown_why") or i18n.notice("login_other")
@@ -7927,7 +7927,7 @@ def _record_recover_backoff(sid: str, since: int | None, now: float, *,
             "t": ts,
             "reason": reason,
         }
-        cd_why = i18n.notice("recover_watch" if kind == "pool_full" else "recover_retry", seconds=delay)
+        cd_why = i18n.notice("recover_watch" if kind == "pool_full" else "recover_retry", severity="info", seconds=delay)
         d.setdefault("cooldown", {})[sid] = {"until": next_at, "t": ts, "reason": cd_why}
         res.append((True, next_at, delay, att, max_att))
 
@@ -8550,7 +8550,7 @@ def _recover_tick_locked(cfg: dict | None, hosts: list[dict] | None, *, t: float
         return out
     for sid, since in batch.items():
         s, label = labels[sid]
-        audit_msg = i18n.notice("recover_fallback" if sid in live_sources else "recover_start", label=label)
+        audit_msg = i18n.notice("recover_fallback" if sid in live_sources else "recover_start", severity="info", label=label)
         log_events([{"kind": "auto_recover", "host": sid, "who": s.get("holder"), "msg": audit_msg}])
         if not _same_down(ar["retry"].get(sid), since):
             _alert_holder_and_admin(s, audit_msg)
@@ -9361,7 +9361,7 @@ def _grab_handle_failure(
         FG.update_task(task_id, _back_busy, now=now)
         r.done(msg)
         if task is not None and FG.mark_warned(task_id, "busy", now):
-            _grab_notify(task, i18n.notice("grab_skip", holder=task['holder'], reason=msg), s=old, notify_fn=notify_fn)
+            _grab_notify(task, i18n.notice("grab_skip", severity="info", holder=task['holder'], reason=msg), s=old, notify_fn=notify_fn)
         return
     if isinstance(exc, _GrabPoolGone):
         msg = str(exc)

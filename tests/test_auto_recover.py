@@ -180,7 +180,8 @@ class AutoRecoverTest(MediumTest):
         U.add("boss", "admin", "init", person="BB")
         U.add("alice", "user", by="boss", person="AA")
         called = []
-        FO.auto_recover_tick(cfg, hosts=[], t=now, start_fn=lambda kind, c, **kw: called.append((kind, kw)))
+        notices = FO.auto_recover_tick(cfg, hosts=[], t=now, start_fn=lambda kind, c, **kw: called.append((kind, kw)))
+        self.assertEqual([msg.severity for msg in notices], ["info"])
         self.assertEqual(len(called), 1)
         self.assertEqual(called[0][0], "recover")
         self.assertEqual(called[0][1]["ids"], ["a"])
@@ -202,6 +203,7 @@ class AutoRecoverTest(MediumTest):
         # 管理员通知 + 持有人 alice 通知
         self.assertTrue(any(not kw.get("to") for _, kw in notified))
         self.assertTrue(any(kw.get("to") == ["alice"] for _, kw in notified))
+        self.assertEqual({msg.severity for msgs, _ in notified for msg in msgs}, {"info"})
         # boot.json 已更新为新作业，src="自动拉起"
         b = FO.boot()["a"]
         self.assertEqual(b["src"], "自动拉起")
@@ -620,6 +622,7 @@ pool = "{PRIV}"
         # 满卡候补通知按事件去重只发 1 次
         self.assertEqual(len(notified), 1)
         self.assertIn("自动候补中", notified[0][0])
+        self.assertEqual(notified[0][0].severity, "info")
         self._init_recover_op(cfg, "b")
         FO.run_recover(cfg, cli, ["b"], pace=0, t=now + 1810, down_since=since)
         self.assertEqual(FO.auto_recover_state()["retry"]["b"]["next_at"], now + 1825)
