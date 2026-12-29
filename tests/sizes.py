@@ -136,6 +136,11 @@ def _deadline_scale() -> float:
         return 1.0
 
 
+def scale_timeout(seconds: float) -> float:
+    """按 LABMON_DEADLINE_SCALE 放宽外部子进程与性能基准的超时上限（仅放大不缩小）。"""
+    return float(seconds) * max(1.0, _deadline_scale())
+
+
 def _effective_deadline(case: unittest.TestCase) -> float | None:
     raw = getattr(case, "TEST_DEADLINE_S", None)
     if raw is None:
@@ -163,7 +168,7 @@ class _SizedTest(unittest.TestCase):
     @staticmethod
     def perf_limit(seconds: float) -> float:
         """仅缩放性能基准的绝对耗时上限，业务超时和相对耗时断言保持原值。"""
-        return seconds * max(1.0, _deadline_scale())
+        return scale_timeout(seconds)
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)

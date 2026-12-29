@@ -25,7 +25,7 @@ for p in (ROOT, HERE):
         sys.path.insert(0, p)
 
 from tests.fixtures import isolated  # noqa: E402
-from tests.sizes import LargeTest, SmallTest  # noqa: E402
+from tests.sizes import LargeTest, SmallTest, scale_timeout  # noqa: E402
 from labmon import collect as C  # noqa: E402
 from pages import preview  # noqa: E402
 from pages import snapshots as S  # noqa: E402
@@ -76,7 +76,7 @@ class PagesTest(LargeTest):
             C.project_revisions(full)
             with open(os.path.join(w, name + "_lite.json"), "w", encoding="utf-8") as f:
                 json.dump(SV.project_lite_projection(full), f, ensure_ascii=False)
-        r = subprocess.run([NODE, os.path.join(HERE, "pages", "check.js"), w], capture_output=True, text=True, encoding="utf-8", timeout=120)
+        r = subprocess.run([NODE, os.path.join(HERE, "pages", "check.js"), w], capture_output=True, text=True, encoding="utf-8", timeout=scale_timeout(120))
         if r.returncode != 0:
             raise AssertionError(f"check.js 跑挂了（返回 {r.returncode}）：\n{r.stderr[-3000:]}")
         cls.results = json.loads(r.stdout)
@@ -88,7 +88,7 @@ class PagesTest(LargeTest):
     def _run_node(self, js, payload):
         return subprocess.run(
             [NODE, "-e", js], input=json.dumps(payload), cwd=ROOT,
-            capture_output=True, text=True, encoding="utf-8", timeout=30,
+            capture_output=True, text=True, encoding="utf-8", timeout=scale_timeout(30),
         )
 
     def _group(self, g):
@@ -173,7 +173,7 @@ class PagesTest(LargeTest):
         for p in js_files:
             rel = p.relative_to(pkg).as_posix()
             self.assertIn(f"/*__JS:{rel}__*/", ov_tpl, f"overview.html 漏内联 {rel}")
-            r = subprocess.run([NODE, "--check", str(p)], capture_output=True, text=True, encoding="utf-8", timeout=30)
+            r = subprocess.run([NODE, "--check", str(p)], capture_output=True, text=True, encoding="utf-8", timeout=scale_timeout(30))
             self.assertEqual(r.returncode, 0, f"{rel} 语法错误：\n{r.stderr}")
         # 数据里带 /*__JS:common.js__*/ 时不能触发内联（_inline_js 先于 fill 执行）
         sentinel = "/*__JS:common.js__*/"
@@ -195,7 +195,7 @@ class PagesTest(LargeTest):
         for p in js_files:
             rel = p.relative_to(pkg).as_posix()
             self.assertIn(f"/*__JS:{rel}__*/", pg_tpl, f"page.html 漏内联 {rel}")
-            r = subprocess.run([NODE, "--check", str(p)], capture_output=True, text=True, encoding="utf-8", timeout=30)
+            r = subprocess.run([NODE, "--check", str(p)], capture_output=True, text=True, encoding="utf-8", timeout=scale_timeout(30))
             self.assertEqual(r.returncode, 0, f"{rel} 语法错误：\n{r.stderr}")
 
     def test_snapshots_have_no_real_names(self):
@@ -492,7 +492,7 @@ run(C, "ACC.at.me = 1; ACC.me = ME; ACC.colabUsageLoad = true; syncColabFromSnap
 const html = C.document.getElementById("view").innerHTML;
 if (leak(html)) throw new Error("leak: " + JSON.stringify(leak(html)));
 """ + checks
-        return subprocess.run([NODE, "-e", js_check, str(ov_js), str(snap_f), str(me_f)], capture_output=True, text=True, encoding="utf-8", cwd=ROOT, timeout=30)
+        return subprocess.run([NODE, "-e", js_check, str(ov_js), str(snap_f), str(me_f)], capture_output=True, text=True, encoding="utf-8", cwd=ROOT, timeout=scale_timeout(30))
 
     def test_drive_only_colab_upstream_to_frontend_e2e(self):
         """回归（#736 Codex P2）：真实 save_colab(仅 drive) → colab_view → users.view 注入 my_colab → 前端 syncColabFromSnap 与渲染不清空。"""
@@ -2447,7 +2447,7 @@ class HostMaintenancePageTest(LargeTest):
     def _run_maint_node(self, js, payload):
         return subprocess.run(
             [NODE, "-e", js], input=json.dumps(payload), cwd=ROOT,
-            capture_output=True, text=True, encoding="utf-8", timeout=30,
+            capture_output=True, text=True, encoding="utf-8", timeout=scale_timeout(30),
         )
 
     def test_host_maint_badge_banner_and_cards(self):
