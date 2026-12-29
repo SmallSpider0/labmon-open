@@ -58,6 +58,35 @@ def _share(use: dict, run=(), pool: str | None = None, pw: dict | None = None) -
 
 
 class DepChainWakesTest(SmallTest):
+    def test_blocked_chain_skips_traversal_without_usable_host(self):
+        scope, pm = self._make_scope_world({"pa": ["pool:p1"]})
+        jobs = [f"j{i}" for i in range(240)]
+        lane = {"project": "pa", "root": "/proj", "queue": "q.txt", "jobs": jobs,
+                "deps": {cur: [["pa", prev]] for prev, cur in zip(jobs, jobs[1:])}}
+        blocked = _host("srv-p1", overrides=[{"kind": "drain"}], todo=[lane])
+        for case, extra in (("全局无空闲", []), ("项目无权限", [_host("srv-p2")])):
+            with self.subTest(case=case), mock.patch.object(DC, "_affected_by_project", return_value={}) as walk:
+                with mock.patch.object(DC, "_host_allows_project", wraps=DC._host_allows_project) as allows:
+                    self.assertEqual(DC.dep_chain_wakes([blocked, *extra], NOW, scope_hosts=scope, pool_map=pm), [])
+                    self.assertEqual(walk.call_count, 0)
+                    self.assertEqual(allows.call_count, len(extra))
+
+    def test_available_host_preserves_wakes_and_group_order(self):
+        scope, pm = self._make_scope_world({"pa": ["pool:p1"]})
+        hosts = [_host("srv-p1", todo=[
+            {"project": "pa", "root": "/proj", "queue": "q.txt", "held": "drain", "jobs": ["u"]},
+            {"project": "pc", "root": "/proj", "queue": "c.txt", "jobs": ["z", "a"], "deps": {"z": [["pa", "u"]]}},
+            {"project": "pb", "root": "/proj", "queue": "b.txt", "jobs": ["b"], "deps": {"b": [["pa", "u"]]}},
+        ]), _host("srv-p1b", ngpus=2)]
+        expected = [{
+            "key": f"dep_blocked:{proj}:srv-p1:u", "projects": [proj],
+            "msg": ("下游依赖链空等：srv-p1 上 /proj/q.txt 的上游任务 u 因车道 drain 中滞留未跑，"
+                    f"导致本项目 {count} 个下游任务（{names}）空等；集群仍有空闲主机：srv-p1b（空 2 卡）；"
+                    "建议把 u 拆进共享清单由空着的主机认领（labmon queue new pool:p1 新清单.txt "
+                    "--env-from q.txt --root /proj --project pa，再用 labmon queue move --to pool:p1:新清单.txt）"),
+        } for proj, count, names in [("pb", 1, "b"), ("pc", 2, "a、z")]]
+        self.assertEqual(DC.dep_chain_wakes(hosts, NOW, scope_hosts=scope, pool_map=pm), expected)
+
     def test_dep_chain_wakes_detects_blocked_upstream_and_respects_free_capacity(self):
         """上游卡在受阻借用机/掉线致下游空等且有空位时生成 dep_blocked wake；无空位或纯串行不误报。"""
         hb_stuck = _host("B", todo=[{"project": "pa", "root": "/proj", "queue": "up.txt", "jobs": ["u1"]}])
