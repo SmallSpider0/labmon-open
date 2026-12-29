@@ -119,6 +119,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Literal, NamedTuple, Protocol, Sequence, TypeVar, TypedDict, cast, overload
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
+from . import host_series as HS
 from . import agent as AG
 from . import backup as BK
 from . import borrow as B
@@ -3568,7 +3569,7 @@ class Handler(BaseHTTPRequestHandler):
                 return None
             vis_lkey, ver = _vis_cache_parts(u, snap_sig)
             if range_key is not None and Path(hid).name == hid:
-                ver = (ver, file_sig(f.parent / "series" / f"{hid}.jsonl"), DB.usage_rev())
+                ver = (ver, HS.series_signature(f.parent / "series", hid), DB.usage_rev())
             return (vis_lkey, hid, range_key), ver
 
         def _build(u: U.Ident) -> _Packed | None:
@@ -3616,7 +3617,7 @@ class Handler(BaseHTTPRequestHandler):
                 if pcfg:
                     sdir = state_dir() / "series"
                     cfg_hs = pcfg["active_hosts"] if "active_hosts" in pcfg else (pcfg.get("hosts") or ())
-                    ser_sigs = tuple((hid, file_sig(sdir / f"{hid}.jsonl")) for hid in cfg_hs)
+                    ser_sigs = tuple((hid, HS.series_signature(sdir, hid)) for hid in cfg_hs)
             except ConfigError:
                 ser_sigs = ()
             return (vis_lkey, pid, range_key), (vis_ver, ser_sigs, DB.usage_rev())

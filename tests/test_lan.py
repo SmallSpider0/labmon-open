@@ -446,6 +446,7 @@ class LanTest(_LanFixture, MediumTest):
         self.assertEqual((h["error"], h["health"]["state"], h["status"]["running"][0]["name"]), (L.ERR, "lan", "j"))
         self.assertEqual((snap["lan"]["ok"], snap["notices"]), (False, []))
         self.assertFalse((sd / "series" / "h.jsonl").exists())
+        self.assertFalse((sd / "series" / "h").exists())
 
 
 class OfflineHealthTest(_LanFixture, SmallTest):

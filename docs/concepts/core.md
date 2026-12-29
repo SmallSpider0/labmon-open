@@ -47,7 +47,9 @@
 <a id="c8"></a>
 ### 8. JSONL 读写（低频纯文件与远端 worker 共享盘）
 
-- **唯一实现（全量）**：解析共用 `worker.pure.parse_jsonl` / `read_jsonl_from` / `scan_jsonl`；看板 `state.parse_rows` / `load_rows` / `iter_rows` / `read_rows_since` / `cached_rows_state` / `cached_rows` / `append_rows` / `append_row`；worker `load_jsonl` / `append_jsonl`（服务端热表见第 206 条 `store.py`）
+- **唯一实现（全量）**：解析共用 `worker.pure.parse_jsonl` / `read_jsonl_from` / `scan_jsonl`；看板 `state.parse_rows` / `load_rows` / `iter_rows` / `read_rows_since` / `cached_rows_since` / `cached_rows_state` / `cached_rows` / `append_rows` / `append_row`；worker `load_jsonl` / `append_jsonl`（服务端热表见第 206 条 `store.py`）
+- **滑窗**：`state.cached_rows_since` 逆向冷读基本有序的日志，追加时从最后一个换行续读。按进程、绝对路径和时间字段隔离，缓存行及其嵌套值只读。文件替换、截断或扩大窗口时重建。按结束写入、按开始筛选的用量明细不得使用早停。
+- **主机曲线**：`host_series` 统一追加、裁剪、窗口读取、流式读取、签名和清理。线程锁与旁路文件锁覆盖同一主机的迁移和读写。常规主机首次追加时按 UTC 日迁移，逐日核对行数和时间边界，连同发布标记原子改名，最后删除旧文件。中断后按发布标记选择完整版本。同一时刻的样本全部保留。所有节点常规主机及可恢复备份完成迁移后，旧单文件兼容可删。临时主机继续使用单文件。
 - **口径**：**JSONL 读写（低频纯文件与远端 worker 共享盘）**：逐行解析共用 `worker.pure.parse_jsonl`，按保留期修剪或 `keep=None` 仅追加，写侧按文件加锁。读侧按场景分层：流式 `iter_rows`、64 KiB 逆向窗口 `read_rows_since`、只追加字节偏移增量读 `scan_jsonl`、以及带内存预算与 key `sys.intern` 的 `cached_rows_state`。服务端 4 张热表已迁入内置 SQLite（见第 206 条）。
 
 <a id="c10"></a>

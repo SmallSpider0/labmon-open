@@ -220,7 +220,8 @@
 | 文件 | 内容 |
 |---|---|
 | `labmon.db`（权限 `600`） | 内置 SQLite（WAL 模式，Schema v13，需 SQLite ≥ 3.24），含热表、永久累计表、Colab 池底座表与 `store_meta`：<br>• **`events` + `event_hosts`**：看板事件与审计记录（留 1 年），按 `records.EVENT_KINDS` 动态分类；`relaunch` 原始输出仅管理员可见；`worker_slow` 记阶段耗时；`container_new` 带 `started`。<br>• **`maintenance_ops`** 保存[运维代操作](api.md#运维代操作)意图和回执。以 `operation_id` 为主键，`version` 防并发覆盖，`pending, updated` 索引待核实及待投递记录，`payload` 保存请求指纹、原主人代次、结果和投递状态。先提交意图，远端调用结束后同一事务写结果与 `project_maintenance` 事件。按项目和时间索引事件。已结单记录保留一年。旧版备机只读不建表，主节点接管后升级。<br>• **`hostlog`**：worker 事件续存（留 30 天，按 `(host, dedup)` 去重）。<br>• **`usage`**：worker 与临时主机用量历史（留 30 天，供时间线、平均等待、24h 利用率、失败尝试与写入归因共用）。<br>• **`history`**：各项目采样历史（按项目 `history_hours` 裁剪，删项目时自动清理）。<br>• **`project_totals` / `project_host_totals`**：项目永久累计卡·时与 CPU 核·时。<br>• **`colab_pools` / `colab_pool_members` / `colab_queues` / `colab_jobs` / `colab_attempts` / `colab_leases` / `colab_cu_ledger`**：统一 Colab 池（`colab:<owner>`，任意多成员与 `members_ver`）、0 VM 原生队列（含 `stopping` 停机确认态）、独立保留的执行尝试与按人万分之一 CU 整数守恒拆账（删队列行或空池定义不级联销毁历史尝试与账本；随 `backup.py` 一致冷备，旧备机只读不触发升级）。<br>升级首次读写自动按源指纹幂等无损迁入旧版 JSONL 与存量 `ephemeral/users/<账号>.json` 并改名为 `*.migrated`。 |
-| `overview/series/<主机>.jsonl` | 主机每分钟曲线（留 30 天，逐机追加时裁剪，允许 1 小时余量）：`{t, mem, lim, cpu, thr, nfs, busy, gpu [[已用, 总量, 瞬时利用率, 吃满程度 m10, 占卡率 alloc10]]}`。 |
+| `overview/series/<id>.jsonl` | 临时主机保留单文件，供 Colab 直接读取。常规主机旧单文件在首次追加时迁移，发布前读旧文件，发布后读分片。恢复时若已有独立分片，旧样本按日迁入同目录下的 `.legacy/`，随主分片一起裁剪。 |
+| `overview/series/<id>/YYYYMMDD.jsonl` | 按采样时刻的 UTC 日期追加，保留 30 天。追加时删除整日过期分片，按整点裁剪边界日，余量不足 1 小时。兼容 `YYYYMMDD-HH.jsonl` 小时分片。每分钟一行：`{t, mem, lim, cpu, thr, nfs, busy, gpu [[已用, 总量, 瞬时利用率, 吃满程度 m10, 占卡率 alloc10]]}`。 |
 | `overview/health.json` | 各主机连通与租期状态（`fails`/`down`/`since`/`warned`/`started`/`miss`/`lease_end`）。 |
 | `overview/projects.json` | 已归档项目列表 `{"archived": {id: {id, title, t, revision, by, regs, skipped}}}`。 |
 | `overview/hostcheck.json` | 看板宿主机体检状态与通知去重记录。 |

@@ -5135,13 +5135,13 @@ class PoolSeriesTest(SmallTest):
 
     def test_month_retention_keeps_overview_week(self):
         from labmon import overview as O, store as DB
-        from labmon.state import load_rows
+        from labmon import host_series as HS
         _, sd = self._setup_pool_env()
         now, day = 1795200000, 86400
         host = self._mk_snap(now)["hosts"][0]
         for age in (31, 25, 7, 0):
             recent = O._series(host, host["status"], now - age * day)
-        rows = load_rows(sd / "series/h1.jsonl")
+        rows = HS.read_window(sd / "series", "h1", 0)
         self.assertEqual([r["t"] for r in rows], [now - 25 * day, now - 7 * day, now])
         self.assertEqual(recent, rows[-1:])
         self.assertEqual((O.SERIES_KEEP_S, O.KEEP_S), (30 * day, 7 * day))
@@ -5163,7 +5163,7 @@ class PoolSeriesTest(SmallTest):
         def tail():
             return P.pool_series("p1", snap, range_key="30d")["metrics"]["cpu_used"][-2:]
 
-        with mock.patch.object(P, "iter_rows", wraps=P.iter_rows) as stream:
+        with mock.patch.object(P.HS, "iter_window", wraps=P.HS.iter_window) as stream:
             self.assertEqual(tail(), [4, 8])
             snap["generated"] += 30
             self.assertEqual(tail(), [4, 10])
@@ -5290,7 +5290,7 @@ class PoolSeriesTest(SmallTest):
         def metrics():
             return P.pool_series("p1", snap, range_key="7d")["metrics"]
 
-        with mock.patch.object(P, "read_rows_since", wraps=P.read_rows_since) as read:
+        with mock.patch.object(P.HS, "read_window", wraps=P.HS.read_window) as read:
             first = metrics()
             self.assertEqual(first["gpu"][-2:], [10, 20])
             self.assertEqual(first["vram_used"][-1], 1)
@@ -5340,7 +5340,7 @@ class PoolSeriesPerformanceTest(MediumTest):
             res = P.pool_series("week", snap, range_key="7d", pcfg={"active_hosts": hosts})
             return process_time() - start, res
 
-        with mock.patch.object(P, "read_rows_since", wraps=P.read_rows_since) as read:
+        with mock.patch.object(P.HS, "read_window", wraps=P.HS.read_window) as read:
             cold, first = load()
             self.assertEqual(read.call_count, 4)
             warms = []
@@ -5362,7 +5362,7 @@ class PoolSeriesPerformanceTest(MediumTest):
         path = sd / "series/node0.jsonl"
         for i in range(limit + 1):
             path.write_text(json.dumps({"t": now, "cpu": i}) + " " * i)
-            cache(path, S.file_sig(path), now - 604800, 3600, 168, frozenset())
+            cache(path.with_suffix(""), S.file_sig(path), now - 604800, 3600, 168, frozenset())
         self.assertEqual(cache.cache_info().currsize, limit)
 
 

@@ -29,6 +29,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Literal, Mapping, Protocol, Sequence, cast, overload
 
+from . import host_series as HS
 from . import caps as CP
 from . import colab_cli as CC
 from .colab_drive_sync import asset_categories
@@ -950,12 +951,14 @@ def _load_all_cached() -> tuple[dict, ...]:
 def _unlink_ephemeral_state(hid: str) -> None:
     """删除临时主机状态文件与曲线文件（含关联临时 Agent 令牌与通道），明确保留 SQLite usage 表中的用量历史。"""
     from . import agent as AG
-    for p in (_file(hid), state_dir() / "series" / f"{hid}.jsonl"):
-        try:
-            if p.exists():
-                p.unlink()
-        except OSError:
-            pass
+    try:
+        _file(hid).unlink(missing_ok=True)
+    except OSError:
+        pass
+    try:
+        HS.remove_series(state_dir() / "series", hid, sharded=False)
+    except OSError:
+        pass
     try:
         AG.revoke_token(hid)
         AG.clear_host(hid)
@@ -3019,7 +3022,7 @@ def overview_hosts(
         }
         _attach_colab_pool(entry, rec)
         CP.attach_caps(entry)
-        rows = O._series(entry, st, t)
+        rows = O._series(entry, st, t, sharded=False)
         entry["series"] = O._thin(rows)
         if gpus:
             entry["busy"] = O.gpu_busy(st, rows)
