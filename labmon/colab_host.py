@@ -100,6 +100,11 @@ def _valid_remote_pid(raw: object) -> int | None:
     return None
 
 
+def _has_session_fields(record: Mapping[str, Any]) -> bool:
+    """仅排除空行和纯回执。其他字段（含显式 adopted=False）仍须参与冲突检查。"""
+    return bool(record.keys() - {"sync_receipt", "slot_receipts"})
+
+
 def _has_adoption(local: Mapping[str, Any], incoming: Mapping[str, Any]) -> bool:
     return local.get("adopted") is True or incoming.get("adopted") is True
 
@@ -597,7 +602,7 @@ class ProviderLocalState:
                 self.data["inflight_ops"].pop(op)
                 self._complete_unlocked(op, dict(op_id=op, op="launch_worker", session_name=name, ok=True,
                                                  instance_id=rec["instance_id"], host_id=rec.get("host_id")), now)
-            elif not current:
+            elif not _has_session_fields(current):
                 return
             self.data["managed_sessions"][name] = {**current, **binding}
             self._save_unlocked()
@@ -713,9 +718,10 @@ class ProviderLocalState:
                 self.data["outage"] = outage
                 self._save_unlocked()
 
-    def managed_sessions(self) -> dict[str, dict[str, Any]]:
+    def managed_sessions(self, *, identities_only: bool = False) -> dict[str, dict[str, Any]]:
         with self._lock:
-            return {k: dict(v) for k, v in self.data["managed_sessions"].items()}
+            return {k: dict(v) for k, v in self.data["managed_sessions"].items()
+                    if not identities_only or _has_session_fields(v)}
 
     def prune_managed_sessions(self, before, sessions):
         """只清理完整心跳确认消失、且采样以来没有更新或在途操作的本地记录。"""
@@ -1186,7 +1192,7 @@ class ColabHostDaemon:
 
     def _session_cards(self):
         # 未启动的收编卡只需识别，不据此赋予本地停卡权。启动未回执时沿用在途证明。
-        cards = self.state.managed_sessions()
+        cards = self.state.managed_sessions(identities_only=True)
         for _, rec in self.state.inflight_items():
             name = rec.get("session_name")
             if rec.get("op") in ("launch_worker", "stop") and valid_endpoint(rec.get("endpoint")) and (
@@ -1237,7 +1243,7 @@ class ColabHostDaemon:
     def _is_owned_locally(self, session_name: str, payload: Mapping[str, Any] | None = None) -> bool:
         if session_name.strip() in ("", "?"):
             return False
-        local = self.state.managed_sessions().get(session_name) or {}
+        local = self.state.managed_sessions(identities_only=True).get(session_name) or {}
         incoming = payload or {}
         if any(rec.get("pool_id", self.pool_id) != self.pool_id for rec in (incoming, local)):
             return False
@@ -1312,7 +1318,7 @@ class ColabHostDaemon:
                     item["born_at"] = self._endpoint_births[endpoint]
 
     def _enrich_sessions(self, raw_sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        managed = self.state.managed_sessions()
+        managed = self.state.managed_sessions(identities_only=True)
         m_map = self._session_cards()
         creates = self.state.pending_creates()
         pending = {x.get("session_name") for _, x in self.state.inflight_items() + self.state.pending_ack_items()}
@@ -2404,7 +2410,7 @@ class ColabHostDaemon:
                     network = interfaces
                     if self.recovery.pending.is_set():
                         self.reconciled = False
-                    sessions = self.state.managed_sessions()
+                    sessions = self.state.managed_sessions(identities_only=True)
                     if self.runner is CC.transport:
                         active = set(sessions) if self._live_names is None else self._live_names.intersection(sessions)
                         self.inhibitor.update(len(active) + len(self.state.inflight_items()))
@@ -2714,7 +2720,7 @@ class ColabHostDaemon:
             id_fields["launch_op_id"] = lop
         if aid:
             id_fields["attempt_id"] = aid
-        local = self.state.managed_sessions().get(sname, {})
+        local = self.state.managed_sessions(identities_only=True).get(sname, {})
         if (not local or not self._is_owned_locally(sname, payload)
                 or (lop and local.get("launch_op_id") and lop != local["launch_op_id"])
                 or (local.get("adopted") and any(local.get(k) and payload.get(k, local[k]) != local[k]
@@ -2930,7 +2936,7 @@ class ColabHostDaemon:
         sname = str(rec.get("session_name") or "").strip()
         hid = str(rec.get("host_id") or "")
         iid = str(rec.get("instance_id") or "")
-        loc = self.state.managed_sessions().get(sname) or {}
+        loc = self.state.managed_sessions(identities_only=True).get(sname) or {}
         base = dict(op_id=op_id, op="launch_worker", reconciled=True, session_name=sname, host_id=hid,
                     instance_id=iid, launch_retry=rec.get("launch_retry", 0))
 
@@ -3422,7 +3428,7 @@ def service_status(
         "log": str(info["log"]),
         "control_gen": lstate.control_gen(),
         "inflight_ops": len(lstate.inflight_items()),
-        "managed_sessions": list(lstate.managed_sessions().keys()),
+        "managed_sessions": list(lstate.managed_sessions(identities_only=True).keys()),
     }
 
 

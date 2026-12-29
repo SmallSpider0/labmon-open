@@ -3400,6 +3400,102 @@ class UnnamedSessionsTest(MediumTest):
         self.assertEqual(self.web_calls, ["upload", "exec", "exec", "exec", "exec", "stop"])
         self.assertEqual(self.live, [("other", "other")])
 
+    def test_web_prepare_receipts_before_first_launch(self):
+        host = self.daemon
+        card = self.web_adopt()
+        host.send_heartbeat()
+        name = card["session_name"]
+        binding = host.state.adoption_bindings()[name]
+        live = [dict(name="?", endpoint=card["endpoint"])]
+        sync = host.auto_sync
+        job = dict(card, mode="auto", drive_stage="preparing", pool_id=self.pid, vm_launch_op_id="launch",
+                   attempt_id="attempt", lease_id="lease", lease_gen=1, job_id=1)
+        for shared in (False, True):
+            with self.subTest(shared=shared):
+                job["shared_slot"] = shared
+                key = (name, job["attempt_id"]) if shared else name
+                sync.active.add(key)
+                sync.reconcile([job], live)
+                with mock.patch.object(sync, "_transfer", return_value=dict(marker="SYNC_IN_OK", cwd_rel=".")):
+                    sync.step(sync.current[key])
+                sync.active.remove(key)
+                receipt, = sync.receipts()
+                self.assertEqual(receipt["state"], "ready")
+                self.assertEqual(host._session_cards()[name], binding)
+                self.assertFalse(host._local_ambiguous(live))
+                self.assertEqual(CH._sessions_snapshot_trustworthy(True, live, grab={"warm_cards": host._session_cards()}),
+                                 (True, None))
+                self.assertFalse(host._enrich_sessions(live)[0].get("local_busy"))
+                self.assertFalse(host._verify_reclaimed_via_sessions(name, card["endpoint"], sessions=live))
+                self.assertTrue(host._is_owned_locally(name, job))
+                self.assertEqual(host._keepalive_one("check", job)["error_kind"], "forbidden")
+                self.assertEqual(host._exec_stop("stop", dict(session_name=name), None)["error_kind"], "forbidden")
+                with mock.patch.object(host, "_launch_verified", return_value={"ok": True}) as launch:
+                    self.assertTrue(host._exec_launch_worker("launch", job)["ok"])
+                    launch.assert_called_once()
+                sync.reconcile([], live, sent=[receipt])
+                self.assertFalse(sync.receipts())
+                self.assertEqual(host._session_cards()[name], binding)
+                host.state.drop_managed_session(name)
+                self.assertNotIn(name, host._session_cards())
+                host.state.adoption_bindings({name: binding})
+
+    def test_web_receipt_restart_and_identity_conflicts(self):
+        host = self.daemon
+        card = self.web_adopt()
+        name = card["session_name"]
+        proof = dict(card, pool_id=self.pid)
+        path = self.tmp / "host.json"
+        receipt = dict(state="ready", attempt_id="attempt", instance_id=card["instance_id"])
+        bindings = host.state.adoption_bindings({name: card})
+        path.write_text(json.dumps(dict(pool_id=self.pid, sample_seq=host.state.data["sample_seq"],
+                                        managed_sessions={name: dict(sync_receipt=receipt)},
+                                        web_bindings=bindings)), encoding="utf-8")
+        host.state = CH.ProviderLocalState(path, self.pid)
+        self.assertFalse(host._local_ambiguous([dict(name="?", endpoint=card["endpoint"])]))
+        self.assertTrue(host._is_owned_locally(name, proof))
+        self.assertFalse(host._is_owned_locally(name))
+        self.assertEqual(host._exec_stop("stop", dict(session_name=name), None)["error_kind"], "forbidden")
+        for change in (dict(pool_id=None), dict(instance_id=None), dict(attach_by=None), dict(adopted=False),
+                       dict(endpoint="other"), dict(pool_id="colab:other")):
+            self.assertFalse(host._is_owned_locally(name, dict(proof, **change)))
+        self.assertTrue(host.reconcile_on_startup()["ok"])
+        for fields in (dict(identity_conflict=True), dict(adopted=False), dict(endpoint=card["endpoint"]),
+                       dict(origin_op_id="new"), dict(launch_op_id="launch"), dict(guard_version=1),
+                       dict(managed=False), dict(instance_id=card["instance_id"]), dict(unknown=None)):
+            with self.subTest(fields=fields):
+                host.state.drop_managed_session(name)
+                host.state.adoption_bindings({name: card})
+                local = dict(fields, sync_receipt=receipt)
+                host.state.note_managed_session(name, local)
+                self.assertEqual(host._session_cards()[name], local)
+                self.assertFalse(host._is_owned_locally(name, proof))
+
+    def test_web_receipt_guard_restore_needs_pending_launch(self):
+        host = self.daemon
+        card = self.web_adopt()
+        name = card["session_name"]
+        pending = dict(card, op="launch_worker", pool_id=self.pid)
+        binding = dict(card, guard_version=1, vm_launch_op_id="launch")
+        live = [dict(name="?", endpoint=card["endpoint"])]
+        local = dict(sync_receipt=None, slot_receipts={"slot": dict(state="ready")})
+        host.state.note_managed_session(name, local)
+        host.state.restore_guard(name, local, dict(binding, launch_op_id="launch"), self.now)
+        self.assertEqual(host.state.managed_sessions()[name], local)
+        host.state.mark_inflight("launch", pending)
+        self.assertEqual(host._session_cards()[name], pending)
+        host._restore_guard_bindings([binding], live)
+        restored = host.state.managed_sessions()[name]
+        self.assertEqual(restored["slot_receipts"], local["slot_receipts"])
+        self.assertEqual(restored["launch_op_id"], "launch")
+        self.assertTrue(host._is_owned_locally(name))
+        self.assertIsNone(host.state.get_inflight("launch"))
+        host.state.adoption_bindings({name: card})
+        self.assertEqual(host._session_cards()[name], restored)
+        self.assertFalse(host._is_owned_locally(name, dict(pending, instance_id="other")))
+        host.state.note_managed_session(name, dict(identity_conflict=True))
+        self.assertFalse(host._is_owned_locally(name, pending))
+
     def test_web_adopt_launch_keepalive_and_guarded_stop(self):
         card = self.web_adopt()
         name = card["session_name"]
