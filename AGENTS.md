@@ -78,6 +78,7 @@ labmon：实验室 GPU 服务器调度与监控，含看板（`labmon serve`）�
 - **组内他人机只读**：在跑实验须勾“已说好”才续租/关机；共用账号停前核作业名/池/端口。仅 6 项例外（保活守护、借用、扫本地盘、临期强续、异常停机拉起、一次性自动抢卡），见 [`ops.md`](docs/workflow/ops.md#组内服务器例外与权限完整条款)。
 - **看板登录与权限**：全登录；平台操作限管理员，公网另需 `public_ops` + `admin` 令牌（`users.can_ops`）；禁“本机放行”；新路由入 `serve.ROUTES`；部署/推 worker/池管理限 `admin=True, lan=True`；凭据不落盘不打印不进 URL。
 - **租约与测试隔离**：仅主节点主动动作，新动作过 `lease.need`/`lease.primary`（[`deploy.md`](docs/deploy.md#主与备用服务租约)），损坏不自动抢；测试带 `LABMON_NO_NOTIFY=1 LABMON_NO_KEYCHAIN=1` 与 `LABMON_LAN=on|off`。
+- **最小推送原则**：增改 `service.notify` 须过三问准入（无真实算力/费用/数据损失、无需立刻手动操作或页面/会话已够用则禁接手机推送）；恢复/完成/回执/建议类必标 `severity="info"`；周期 `tick()` 禁裸调无去重推送（[`review.md`](docs/workflow/review.md#最小推送门禁)）。
 
 ## 公开仓库中的证据
 

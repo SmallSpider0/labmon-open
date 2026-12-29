@@ -2138,6 +2138,19 @@ class NotifyAuditAndTagGuardTest(_AuditFixture, MediumTest):
         self.assertEqual(len(filtered), 1)
         self.assertEqual(filtered[0]["nid"], r["nid"])
 
+    def test_minimal_push_policy_docs_synced(self):
+        """工作流文档契约守门：AGENTS.md、review.md、workflow.html 均固化最小推送门禁且不超字节预算。"""
+        agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        review = (ROOT / "docs" / "workflow" / "review.md").read_text(encoding="utf-8")
+        wf_html = (ROOT / "docs" / "workflow.html").read_text(encoding="utf-8")
+        self.assertLessEqual(len(agents.encode("utf-8")), 16000)
+        self.assertLessEqual(len(review.encode("utf-8")), 20000)
+        for token in ("最小推送", "三问准入", 'severity="info"', "tick()", "review.md#最小推送门禁"):
+            self.assertIn(token, agents, f"AGENTS.md 缺少最小推送条款: {token}")
+            self.assertIn(token, wf_html, f"docs/workflow.html 缺少最小推送条款: {token}")
+        for token in ("### 最小推送门禁", "三问准入", 'severity="info"', "include_info=False", "tick()", "连续两轮不重推"):
+            self.assertIn(token, review, f"docs/workflow/review.md 缺少最小推送细则: {token}")
+
 
 class EncryptedAuditTest(_AuditFixture, LargeTest):
     def test_system_push_audit_sent_muted_failed_bad_config_and_test_push_zero_secrets(self):
