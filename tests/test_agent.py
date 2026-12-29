@@ -4523,6 +4523,52 @@ class TestWindowsAgentInstallAndLog(LargeTest):
             self.assertEqual(root.findtext(".//t:Principals/t:Principal/t:UserId", namespaces=ns), "S-1-5-21-8888-1001")
             self.assertNotIn("\ufffd", xmls[0])
 
+    def test_win_install_access_denied(self):
+        import argparse
+
+        with tempfile.TemporaryDirectory() as td:
+            root, home, local, py, _, src = self._windows_install_paths(td)
+            args = argparse.Namespace(host="win-demo", token="lma_synthetic", token_file=None,
+                                      url="https://example.invalid", data_root=str(root / "work"), interval=15, ca=None)
+            with (mock.patch.object(sys, "platform", "win32"), mock.patch.object(sys, "executable", str(py)),
+                  mock.patch.object(LA, "__file__", str(src)),
+                  mock.patch.dict(os.environ, HOME=str(home), USERPROFILE=str(home), LOCALAPPDATA=str(local)),
+                  mock.patch.object(LA, "_stop_win_agent"),
+                  mock.patch.object(LA, "_run_child", side_effect=self._capture_task_install()[2])):
+                for action, results in [("/Create", [(1, "", "拒绝访问")]),
+                                        ("/Run", [(0, "", ""), (1, "Access is denied.", "")])]:
+                    with self.subTest(action=action), mock.patch.object(LA, "_win_task", side_effect=results) as task, \
+                            mock.patch.object(LA, "_log") as log:
+                        self.assertEqual(LA._install_service(args), 1)
+                        self.assertEqual(task.call_args.args[1], action)
+                        message = log.call_args.args[0]
+                        self.assertIn(results[-1][2] or results[-1][1], message)
+                        self.assertIn("请以管理员身份打开 PowerShell 后重试", message)
+
+    def test_win_uninstall_only_skips_missing_task(self):
+        import argparse
+        import io
+
+        for detail, missing in [("Access is denied.", False), ("拒绝访问", False), ("服务不可用", False),
+                                ("系统找不到指定的文件。", True), ("ERROR: The system cannot find the file specified.", True)]:
+            with self.subTest(detail=detail), tempfile.TemporaryDirectory() as td:
+                home, local = Path(td) / "home", Path(td) / "local"
+                _, token, launcher, _ = self._prepare_uninstall_files(home, local)
+                with (mock.patch.object(sys, "platform", "win32"),
+                      mock.patch.dict(os.environ, HOME=str(home), USERPROFILE=str(home), LOCALAPPDATA=str(local)),
+                      mock.patch.object(LA, "_stop_win_agent"),
+                      mock.patch.object(LA, "_win_task", return_value=(1, "", detail)),
+                      mock.patch.object(sys, "stdout", new_callable=io.StringIO) as output,
+                      mock.patch.object(LA, "_log") as log):
+                    self.assertEqual(LA._uninstall_service(argparse.Namespace(host="win-rm")), 0 if missing else 1)
+                self.assertEqual("跳过" in output.getvalue(), missing)
+                self.assertEqual(token.exists(), not missing)
+                self.assertEqual(launcher.exists(), not missing)
+                if not missing:
+                    message = log.call_args.args[0]
+                    self.assertIn(detail, message)
+                    self.assertEqual("管理员身份打开 PowerShell" in message, detail != "服务不可用")
+
     def test_win_uninstall_stops_process_before_delete_and_cleans_files(self):
         """Windows uninstall 先优雅停进程（.stop → schtasks /End → 仅按 PID 兜底 taskkill 无 /T），再注销任务并清理启动器/token，保留数据目录。"""
         import argparse

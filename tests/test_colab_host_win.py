@@ -111,9 +111,21 @@ class WindowsHostTest(MediumTest):
         self.assertFalse(status["running"] or status["autostart"])
         self.assertEqual(status["state"], "disabled")
         with mock.patch.object(win.agent, "_win_task", return_value=(1, "", "拒绝访问")):
-            with self.assertRaisesRegex(RuntimeError, "/Delete"):
+            with self.assertRaisesRegex(RuntimeError, "/Delete 失败（退出码 1）：拒绝访问.*管理员身份打开 PowerShell"):
                 host.uninstall_service(self.pool)
         self.assertTrue(self.script.is_file())
+
+    def test_task_errors_preserve_output_and_hint_only_for_denial(self):
+        with mock.patch.object(win.agent, "_win_task", return_value=(5, " Access is denied.\n", "")):
+            with self.assertRaisesRegex(RuntimeError, "/Create 失败（退出码 5）：Access is denied.*管理员身份打开 PowerShell"):
+                self.install()
+        for out, err, denied in [("忽略", "拒绝访问", True), ("0X80070005", "", True), ("服务不可用", "", False)]:
+            with self.subTest(out=out), mock.patch.object(win.agent, "_run_win_cmd", return_value=(1, out, err)):
+                with self.assertRaises(RuntimeError) as caught:
+                    host.service_status(self.pool)
+                message = str(caught.exception)
+                self.assertIn("查询 Windows 计划任务失败（退出码 1）：" + (err or out), message)
+                self.assertEqual("管理员身份打开 PowerShell" in message, denied)
 
     def test_foreign_task_and_script_are_untouched(self):
         self.task = dict(count=1, description="其他", args="other.pyw", state=4)

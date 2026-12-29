@@ -5404,6 +5404,25 @@ def _build_win_task_xml(
     )
 
 
+def _win_task_error(message: str, rc: int, out: str, err: str, *,
+                    at_startup: bool = False, skip_missing: bool = False) -> str:
+    """仅卸载时可跳过明确的任务不存在错误，其他失败保留退出码和原文。"""
+    detail = (err or out).strip()
+    lower = detail.lower()
+    denied = any(s in lower for s in ("拒绝访问", "access is denied", "0x80070005"))
+    if skip_missing and not denied and any(s in lower for s in (
+        "系统找不到指定的文件", "the system cannot find the file specified", "0x80070002",
+        "指定的任务不存在", "the specified task does not exist",
+    )):
+        return ""
+    result = f"{message}（退出码 {rc}）"
+    if detail:
+        result += "：" + detail
+    if denied or at_startup:
+        result += " 请以管理员身份打开 PowerShell 后重试"
+    return result
+
+
 def _win_task(name: str, action: str, xml: Optional[str] = None) -> Tuple[int, str, str]:
     """共用计划任务操作。注册前关闭临时文件，允许 Windows 任务计划程序读取。"""
     argv = ["schtasks", action, "/TN", name]
@@ -5604,15 +5623,12 @@ def _install_service(args: argparse.Namespace) -> int:
         _stop_win_agent(hid, task_name, worker_home=eff_wh)
         rc_cr, out_cr, err_cr = _win_task(task_name, "/Create", xml_text)
         if rc_cr != 0:
-            detail = (err_cr or out_cr).strip()
-            if at_startup:
-                _log("schtasks 注册开机自启（--at-startup / S4U）任务失败，请以管理员身份运行终端后重试：%s" % detail)
-            else:
-                _log("schtasks 注册计划任务失败：%s" % detail)
+            message = "schtasks 注册开机自启（--at-startup / S4U）任务失败" if at_startup else "schtasks 注册计划任务失败"
+            _log(_win_task_error(message, rc_cr, out_cr, err_cr, at_startup=at_startup))
             return 1
         rc_run, out_run, err_run = _win_task(task_name, "/Run")
         if rc_run != 0:
-            _log("计划任务已注册但立即启动失败（%s）：%s" % (task_name, (err_run or out_run).strip()))
+            _log(_win_task_error(f"计划任务已注册但立即启动失败（{task_name}）", rc_run, out_run, err_run))
             return 1
         mode_desc = "开机自启（S4U）" if at_startup else "当前用户登录自启（免提权）"
         print("[labmon-agent] 已安装并启动 Windows 计划任务：%s（模式：%s，入口：%s，日志：%s）"
@@ -5645,10 +5661,14 @@ def _uninstall_service(args: argparse.Namespace) -> int:
     elif sys.platform == "win32":
         task_name = _win_task_name(hid)
         _stop_win_agent(hid, task_name)
-        rc_del, _, _ = _win_task(task_name, "/Delete")
+        rc_del, out, err = _win_task(task_name, "/Delete")
         if rc_del == 0:
             print("[labmon-agent] 已注销 Windows 计划任务：%s" % task_name)
         else:
+            error = _win_task_error(f"注销 Windows 计划任务失败（{task_name}）", rc_del, out, err, skip_missing=True)
+            if error:
+                _log(error)
+                return 1
             print("[labmon-agent] 未找到或已注销 Windows 计划任务：%s（跳过）" % task_name)
         launcher = _win_launcher_path(hid)
         if os.path.isfile(launcher):

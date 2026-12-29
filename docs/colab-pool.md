@@ -61,4 +61,4 @@ VM 仅在准备时下载声明的文件或目录，压缩包保持原样。`/tmp
 
 旧守护没有自动升级逻辑，旧版服务文件还可能指向特定版本的 Python。首次迁移请选没有在途操作的时段，先运行 `labmon update`，再按原配置重新运行一次 `labmon colab host install --pool <池标识>`，保留原有的地址、证书、Colab 路径和其他自定义参数。用 `labmon colab host status --pool <池标识>` 检查状态和日志。以后 macOS 的 launchd 和 Linux 的 systemd 用户服务都跟随固定入口，无需逐版重装。
 
-原生 Windows 迁移前先停用自己手工建立的旧任务，再按原参数运行 `labmon colab host install --pool <池标识>`。登录计划任务会无窗口启动守护。空闲升级时，启动器等旧守护退出并释放锁，再从固定入口定位新版。用 `status --json` 核对新 PID，详见[部署说明](deploy.md#colab-池供给侧本机常驻守护labmon-colab-host)。
+原生 Windows 迁移前先停用自己手工建立的旧任务，再按原参数运行 `labmon colab host install --pool <池标识>`。若遇拒绝访问，请以管理员身份打开 PowerShell 后重试。登录计划任务会无窗口启动守护。空闲升级时，启动器等旧守护退出并释放锁，再从固定入口定位新版。用 `status --json` 核对新 PID，详见[部署说明](deploy.md#colab-池供给侧本机常驻守护labmon-colab-host)。
