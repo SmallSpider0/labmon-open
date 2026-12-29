@@ -42,18 +42,20 @@ def _queue_projects(queues) -> set[str]:
             and not q.get("empty") and not q.get("sleeping")}
 
 
-def status_active_projects(st: dict | None) -> set[str]:
-    """从单台主机 worker status 提取当前有活跃任务（含 slot 单元申请）或未完成队列的项目集合。"""
+def status_active_projects(st: dict | None, *, for_wake: bool = False) -> set[str]:
+    """单机活跃项目。采集唤醒还跟踪占位任务和本机消费的共享清单。"""
     if not isinstance(st, dict):
         return set()
     pids: set[str] = set()
     for j in st.get("running") or []:
-        if isinstance(j, dict) and j.get("project") and not j.get("hold"):
+        if isinstance(j, dict) and j.get("project") and (for_wake or not j.get("hold")):
             pids.add(str(j["project"]))
     for j in st.get("waiting") or []:
         if isinstance(j, dict) and j.get("project"):
             pids.add(str(j["project"]))
     pids.update(_queue_projects(st.get("queues") or []))
+    if for_wake:
+        pids.update(_queue_projects(st.get("shared_lists") or []))
     for ln in (st.get("plan") or {}).get("lanes") or []:
         if isinstance(ln, dict) and ln.get("project") and ln.get("jobs") and not ln.get("proxy"):
             pids.add(str(ln["project"]))

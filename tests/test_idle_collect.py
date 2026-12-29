@@ -172,6 +172,54 @@ class IdleCollectTest(SmallTest):
         self.assertEqual(self.publish.call_count, 2)
         self.assertEqual(len(self.samples), 16)
 
+    def test_host_drained_wakes_once_and_checks_other_hosts(self):
+        project = serve.Project("demo")
+        overview = serve.Overview([project])
+        end = self.clock.time() - 10
+        self.queue.update(jobs=[{"name": "train", "cmd": "true"}], marks={"train.done": end}, activity=end)
+
+        def update(first, second):
+            self.glob["hosts"] = [
+                serve.O._host_entry(h, {"status": st} if st is not None else None, None, False,
+                                    None, self.root, self.clock.time())
+                for h, st in zip(serve.O.active_hosts(), (first, second))]
+            overview.wake_moved(self.glob)
+
+        run = {"running": [{"project": project.id}]}
+        shared = {"shared_lists": [{"project": project.id, "pool": "p", "joint": "q", "empty": False}]}
+        serve.LS.set_marker(False, "测试备用")
+        project.wake_drained()
+        self.assertFalse(project.wake.is_set())
+        serve.LS.set_marker(True, "测试主节点")
+        update(run, run)
+        update(None, run)
+        update(shared, run)
+        self.assertFalse(project.wake.is_set())
+        update({}, run)
+        self.assertTrue(project.wake.is_set())
+        project.wake.clear()
+        self.assertIsNone(project.once())
+        self.assertIsNone(project.snapshot()["no_work_since"])
+        with mock.patch.object(serve.threading, "Timer") as timer:
+            update({}, run)
+            timer.assert_not_called()
+            update({}, {})
+            update({}, shared)
+            update({}, {})
+            self.assertFalse(project.wake.is_set())
+            timer.assert_called_once()
+            project.wake_dirty()
+            self.assertTrue(project.wake.is_set())
+            project.wake.clear()
+            timer.call_args.args[1]()
+            self.assertTrue(project.wake.is_set())
+            project.wake.clear()
+            update({}, {})
+            timer.assert_called_once()
+            self.assertFalse(project.wake.is_set())
+        self.assertIsNone(project.once())
+        self.assertIn(f"no_work:{round(end)}", [a["key"] for a in project.snapshot()["alerts"]])
+
     def test_degraded_worker_skips_both_probe_paths(self):
         status = self.root / "status.json"
         for reuse, fields in ((False, {"info": {"gpus_stale": True}}), (True, {"gpu_procs_ok": False})):

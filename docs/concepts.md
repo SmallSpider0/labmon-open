@@ -152,7 +152,7 @@
 | 140 | 借用给对方的资源预留 | `borrow.reserve_for`、`borrow._keep` | [→](concepts/fleet.md#c140) |
 | 141 | 借用机对方用量、超预留让步 | worker `other`、`guest_scan`、`guest_block` | [→](concepts/fleet.md#c141) |
 | 142 | 外部内存/CPU 统计扣除保活进程树 | `worker.pure.proc_tree`、worker `mem_of` | [→](concepts/worker.md#c142) |
-| 143 | 后台采集线程、同步与显式异步采集 | `serve._Collector._target_run` / `collect_now` / `collect_async` / `collect_status` | [→](concepts/core.md#c143) |
+| 143 | 后台采集线程、同步与显式异步采集 | `serve.Overview.wake_moved` / `Project.wake_drained`、`serve._Collector._target_run` / `collect_now` / `collect_async` / `collect_status` | [→](concepts/core.md#c143) |
 | 144 | 页面断连提示与网络重试状态 | `api`、`netText`、`pollNet`、`offBadge` | [→](concepts/ui.md#c144) |
 | 145 | 看板请求来源校验与前端写请求封装 | `serve.Handler._gate`、页面 `postJSON` | [→](concepts/core.md#c145) |
 | 146 | 账号、会话、令牌 | `users.check` / `ident` / `can_ops` | [→](concepts/access.md#c146) |
