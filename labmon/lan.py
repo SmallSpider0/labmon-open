@@ -56,11 +56,27 @@ if TYPE_CHECKING:
 TTL = 20
 FRESH = 180
 TIMEOUT = 1.5
+SSH_MAX_CONCURRENT = 6
+SSH_BG_CONCURRENT = 3
 ERR = "本机不在内网"
 _lock = threading.Lock()
 _cache: dict = {"t": 0.0, "v": None}
 _ssh: dict = {"ok": 0.0, "fail": 0.0}
 CTL = os.path.expanduser("~/.ssh/cm-labmon-%C")
+_SSH_OPT_ARGS = frozenset({"-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w"})
+
+
+class _SshGate:
+    """按目标 ControlMaster 通道限制并发会话数，避免打穿 sshd MaxSessions/MaxStartups，并为交互预留槽位。"""
+    __slots__ = ("total", "bg")
+
+    def __init__(self) -> None:
+        self.total = threading.BoundedSemaphore(SSH_MAX_CONCURRENT)
+        self.bg = threading.BoundedSemaphore(SSH_BG_CONCURRENT)
+
+
+_gates_lock = threading.Lock()
+_gates: dict[tuple[str, str, str], _SshGate] = {}
 
 
 def ctl_path(ctl_tag: str | None = None) -> str:
@@ -82,7 +98,7 @@ def ext_known_hosts(host_id: str) -> Path:
 
 def ssh_argv(target: str, port: int | str, *extra: str, known_hosts: str | Path | None = None, identity: str | None = None, ctl_tag: str | None = None,
              isolated: bool = False) -> list[str]:
-    """连一台服务器的 ssh 命令（不含远端命令）：每个 sshd 只保持一条长连接，15 分钟不用才断，30 秒心跳（断网后约 90 秒失效）。
+    """连一台服务器的 ssh 命令（不含远端命令）：每个 sshd 只保持一条长连接，15 分钟不用才断，15 秒心跳连丢 2 次约 30 秒淘汰半开死连接。
     主机密钥 accept-new：第一次连（续租后 fleet.forget 删掉旧条目，新容器就算第一次）自动记下，变了照样拒连。
     known_hosts：记在这个文件里（不给就是 ssh 缺省的 ~/.ssh/known_hosts；经 fleet.ssh 连的哪台记哪份由 fleet._ssh_cmd 定）。
     identity：专用私钥路径；传入时强制 -F /dev/null -o IdentityAgent=none -i <identity> -o IdentitiesOnly=yes，
@@ -93,8 +109,8 @@ def ssh_argv(target: str, port: int | str, *extra: str, known_hosts: str | Path 
     iso = ["-F", "/dev/null", "-o", "IdentityAgent=none"] if (identity or isolated) else []
     ident = ["-i", str(identity), "-o", "IdentitiesOnly=yes"] if identity else []
     return ["ssh", *iso, "-o", "ControlMaster=auto", "-o", f"ControlPath={ctl_path(ctl_tag)}", "-o", "ControlPersist=15m",
-            "-o", "ConnectTimeout=20", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=30", "-o", "LogLevel=ERROR",
-            "-o", "StrictHostKeyChecking=accept-new", *ident, *kh, "-p", str(port), *extra, target]
+            "-o", "ConnectTimeout=20", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2",
+            "-o", "LogLevel=ERROR", "-o", "StrictHostKeyChecking=accept-new", *ident, *kh, "-p", str(port), *extra, target]
 
 
 def _host_ctl_tag(h: dict) -> str | None:
@@ -145,6 +161,60 @@ def close_host_ssh(h: dict, *, drop_known_hosts: bool = False) -> None:
             logging.getLogger(__name__).warning("主机 %s 清理 known_hosts 失败（%s）", h["id"], type(exc).__name__)
 
 
+def _ssh_slot_key(cmd: list[str]) -> tuple[str, str, str] | None:
+    """提取一条 ssh 命令对应的复用通道键 (ControlPath, port, target)；控制命令（-O）与非 ssh 命令返回 None 不占槽。"""
+    if not cmd or Path(cmd[0]).name != "ssh":
+        return None
+    ctl, port, target = "", "22", ""
+    i, n = 1, len(cmd)
+    while i < n:
+        arg = cmd[i]
+        if arg == "--":
+            if i + 1 < n:
+                target = cmd[i + 1]
+            break
+        if arg == "-O":
+            return None
+        if arg in _SSH_OPT_ARGS:
+            val = cmd[i + 1] if i + 1 < n else ""
+            if arg == "-o" and val.startswith("ControlPath="):
+                ctl = val.split("=", 1)[1]
+            elif arg == "-p":
+                port = val
+            i += 2
+            continue
+        if arg.startswith("-"):
+            if arg.startswith("-oControlPath="):
+                ctl = arg.split("=", 1)[1]
+            elif arg.startswith("-p") and len(arg) > 2:
+                port = arg[2:]
+            elif arg.startswith("-O"):
+                return None
+            i += 1
+            continue
+        target = arg
+        break
+    return (ctl, port, target) if target else None
+
+
+def _get_gate(key: tuple[str, str, str]) -> _SshGate:
+    with _gates_lock:
+        gate = _gates.get(key)
+        if gate is None:
+            gate = _SshGate()
+            _gates[key] = gate
+        return gate
+
+
+def _acquire_sem(sem: threading.BoundedSemaphore, cmd: list[str], timeout: float | None, start: float) -> None:
+    if timeout is None:
+        sem.acquire()
+        return
+    rem = timeout - (time.monotonic() - start)
+    if rem <= 0 or not sem.acquire(timeout=rem):
+        raise subprocess.TimeoutExpired(cmd, timeout)
+
+
 def _master_alive(cmd: list[str]) -> bool:
     """总览命令末两项为目标和远端脚本。只问本地复用进程，由 ssh 自己展开 %C。"""
     try:
@@ -156,30 +226,52 @@ def _master_alive(cmd: list[str]) -> bool:
 
 if TYPE_CHECKING:
     @overload
-    def ssh_run(cmd: list[str], *, retry_mux: bool = False, text: Literal[True], input: str | None = None,
+    def ssh_run(cmd: list[str], *, retry_mux: bool = False, background: bool = False, text: Literal[True], input: str | None = None,
                 **kw: Unpack[_RunCommon]) -> subprocess.CompletedProcess[str]: ...
 
     @overload
-    def ssh_run(cmd: list[str], *, retry_mux: bool = False, **kw: Unpack[_RunOptions]) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]: ...
+    def ssh_run(cmd: list[str], *, retry_mux: bool = False, background: bool = False, **kw: Unpack[_RunOptions]) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]: ...
 
 
-def ssh_run(cmd: list[str], *, retry_mux: bool = False, **kw: Unpack[_RunOptions]) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
-    """跑一条 ssh（参数同 subprocess.run），顺手记下连上没有（退出码 255 或超时算连不上）。超时照样抛 TimeoutExpired。"""
-    # 仅可重放的采集显式开启。255 也可能是远端命令的退出码，不能据此重放写操作或切断活连接。
-    reused = retry_mux and "ControlMaster=auto" in cmd and _master_alive(cmd)
+def ssh_run(cmd: list[str], *, retry_mux: bool = False, background: bool = False, **kw: Unpack[_RunOptions]) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
+    """跑一条 ssh（参数同 subprocess.run），按目标复用通道限流（background 限低并发，为交互与总览留槽），
+    顺手记下连上没有（退出码 255 或超时算连不上）。超时照样抛 TimeoutExpired。"""
     start = time.monotonic()
+    orig_timeout = kw.get("timeout")
+    key = _ssh_slot_key(cmd)
+    gate = _get_gate(key) if key is not None else None
+    got_bg = False
+    got_total = False
     try:
+        if gate is not None:
+            if background:
+                _acquire_sem(gate.bg, cmd, orig_timeout, start)
+                got_bg = True
+            _acquire_sem(gate.total, cmd, orig_timeout, start)
+            got_total = True
+        if orig_timeout is not None:
+            rem = orig_timeout - (time.monotonic() - start)
+            if rem <= 0:
+                raise subprocess.TimeoutExpired(cmd, orig_timeout)
+            kw["timeout"] = rem
+        # 仅可重放的采集显式开启。255 也可能是远端命令的退出码，不能据此重放写操作或切断活连接。
+        reused = retry_mux and "ControlMaster=auto" in cmd and _master_alive(cmd)
         r = subprocess.run(cmd, **kw)
         if reused and r.returncode == 255 and not _master_alive(cmd):
             # 原 master 已失效。auto 在重连前自动清除拒绝连接的旧套接字，不遍历或删除其他连接。
-            timeout = kw.get("timeout")
-            remaining = None if timeout is None else timeout - (time.monotonic() - start)
+            remaining = None if orig_timeout is None else orig_timeout - (time.monotonic() - start)
             if remaining is None or remaining > 0:
-                kw["timeout"] = remaining
+                if remaining is not None:
+                    kw["timeout"] = remaining
                 r = subprocess.run(cmd, **kw)
     except subprocess.TimeoutExpired:
         note(False)
         raise
+    finally:
+        if got_total and gate is not None:
+            gate.total.release()
+        if got_bg and gate is not None:
+            gate.bg.release()
     note(r.returncode != 255)
     return r
 

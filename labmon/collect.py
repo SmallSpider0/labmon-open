@@ -347,9 +347,14 @@ def _run_probe(host: dict, spec: dict) -> tuple[dict | None, str | None]:
     else:
         cmd = [host.get("python_local") or sys.executable, "-", arg]
     try:
-        r = (L.ssh_run if host["ssh"] else subprocess.run)(
-            cmd, input=standalone_source("probe.py"), capture_output=True,
-            text=True, encoding="utf-8", errors="replace", timeout=120)
+        if host["ssh"]:
+            r = L.ssh_run(
+                cmd, retry_mux=True, background=True, input=standalone_source("probe.py"),
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+        else:
+            r = subprocess.run(
+                cmd, input=standalone_source("probe.py"), capture_output=True,
+                text=True, encoding="utf-8", errors="replace", timeout=120)
     except subprocess.TimeoutExpired:
         return None, "探针超时"
     except OSError as e:

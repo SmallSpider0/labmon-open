@@ -63,6 +63,55 @@ class SshRecoveryTest(_LanFixture, SmallTest):
                 L.ssh_run(cmd, retry_mux=retry)
                 self.assertEqual(sum(c.args[0] == cmd for c in run.call_args_list), 1)
 
+    def test_ssh_argv_keepalive_and_slot_key(self):
+        cmd = L.ssh_argv("u@demo.invalid", 15001) + ["echo ok"]
+        self.assertIn("ServerAliveInterval=15", cmd)
+        self.assertIn("ServerAliveCountMax=2", cmd)
+        self.assertEqual(L._ssh_slot_key(cmd), (L.CTL, "15001", "u@demo.invalid"))
+        self.assertIsNone(L._ssh_slot_key(L.ssh_argv("u@demo.invalid", 15001, "-O", "check")))
+        self.assertIsNone(L._ssh_slot_key(["echo", "hi"]))
+
+
+class SshConcurrencyCapTest(_LanFixture, MediumTest):
+    def test_bg_cap_and_fg_reservation(self):
+        import threading
+        cmd = L.ssh_argv("u@cap.invalid", 22001) + ["probe"]
+        L._gates.pop(L._ssh_slot_key(cmd), None)
+        gate = L._get_gate(L._ssh_slot_key(cmd))
+        bg_in = threading.Event()
+        release_bg = threading.Event()
+        active_bg = max_bg = 0
+        lock = threading.Lock()
+
+        def fake_run(c, **kw):
+            nonlocal active_bg, max_bg
+            if c[-1] == "probe":
+                with lock:
+                    active_bg += 1
+                    max_bg = max(max_bg, active_bg)
+                    if active_bg == L.SSH_BG_CONCURRENT:
+                        bg_in.set()
+                release_bg.wait(timeout=3.0)
+                with lock:
+                    active_bg -= 1
+            return subprocess.CompletedProcess(c, 0, "", "")
+
+        with mock.patch.object(L.subprocess, "run", side_effect=fake_run):
+            ts = [threading.Thread(target=L.ssh_run, args=(cmd,), kwargs={"background": True}) for _ in range(5)]
+            for t in ts:
+                t.start()
+            self.assertTrue(bg_in.wait(timeout=2.0))
+            fg = L.ssh_run(L.ssh_argv("u@cap.invalid", 22001) + ["interactive"], timeout=2.0)
+            self.assertEqual(fg.returncode, 0)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                L.ssh_run(cmd, background=True, timeout=0.05)
+            release_bg.set()
+            for t in ts:
+                t.join(timeout=3.0)
+        self.assertEqual(max_bg, L.SSH_BG_CONCURRENT)
+        self.assertTrue(gate.bg.acquire(blocking=False))
+        gate.bg.release()
+
 
 class DeployGraceTest(_LanFixture, MediumTest):
     def setUp(self):
