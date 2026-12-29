@@ -71,6 +71,33 @@ def _host_allows_project(e: dict, proj: str, cfg_by_id: dict[str, dict], scope_h
     return True
 
 
+_Job = tuple[str, str]
+_Edges = dict[_Job, set[_Job]]
+
+
+def _affected_by_project(up_key: _Job, roots: set[_Job], direct_deps: _Edges, serial_next: _Edges) -> dict[str, list[str]]:
+    """从直接依赖上游的任务出发，沿依赖和串行顺序收集下游，按项目分组。"""
+    seen = {up_key}
+    stack = []
+    affected: set[_Job] = set()
+    for r in roots:
+        if r not in seen:
+            seen.add(r)
+            affected.add(r)
+            stack.append(r)
+    while stack:
+        cur = stack.pop()
+        for nxt in (direct_deps.get(cur) or set()) | (serial_next.get(cur) or set()):
+            if nxt not in seen:
+                seen.add(nxt)
+                affected.add(nxt)
+                stack.append(nxt)
+    by_proj: dict[str, list[str]] = {}
+    for dp, dn in sorted(affected):
+        by_proj.setdefault(dp, []).append(dn)
+    return by_proj
+
+
 def dep_chain_wakes(hosts: list[dict], t: float, *,
                     scope_hosts: list[dict] | None = None,
                     pool_map: dict[str, dict] | None = None) -> list[dict]:
@@ -82,9 +109,9 @@ def dep_chain_wakes(hosts: list[dict], t: float, *,
     hosts = PV.hosts(hosts)
     label = {e["id"]: e.get("label") or e["id"] for e in hosts}
     pm, _, _, pool_target = _pool_maps(hosts, pool_map)
-    blocked_up: dict[tuple[str, str], dict] = {}
-    direct_deps: dict[tuple[str, str], set[tuple[str, str]]] = {}
-    serial_next: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    blocked_up: dict[_Job, dict] = {}
+    direct_deps: _Edges = {}
+    serial_next: _Edges = {}
     free_cands: list[tuple[dict, int]] = []
     if scope_hosts is None:
         cfg_hosts = active_hosts()
@@ -163,40 +190,27 @@ def dep_chain_wakes(hosts: list[dict], t: float, *,
             elif not running_non_hold:
                 free_cands.append((e, 0))
 
-    if not blocked_up or not direct_deps:
+    if not free_cands or not blocked_up or not direct_deps:
         return []
 
-    def can_use(e: dict, proj: str) -> bool:
-        return _host_allows_project(e, proj, cfg_by_id, scope_h, scope_known, pm, owner_fn, scope_cache)
-
+    free_by_proj: dict[str, list[tuple[dict, int]]] = {}
     out: list[dict] = []
     for up_key, up in sorted(blocked_up.items()):
         roots = direct_deps.get(up_key)
         if not roots:
             continue
-        seen = {up_key}
-        stack = []
-        affected: set[tuple[str, str]] = set()
-        for r in roots:
-            if r not in seen:
-                seen.add(r)
-                affected.add(r)
-                stack.append(r)
-        while stack:
-            cur = stack.pop()
-            for nxt in (direct_deps.get(cur) or set()) | (serial_next.get(cur) or set()):
-                if nxt not in seen:
-                    seen.add(nxt)
-                    affected.add(nxt)
-                    stack.append(nxt)
-        if not affected:
-            continue
-        by_proj: dict[str, list[str]] = {}
-        for dp, dn in sorted(affected):
-            by_proj.setdefault(dp, []).append(dn)
         up_proj = up["proj"]
-        avail = [(e, ic) for e, ic in free_cands if e["id"] != up["host"] and can_use(e, up_proj)]
+        if up_proj not in free_by_proj:
+            free_by_proj[up_proj] = [
+                (e, ic) for e, ic in free_cands
+                if _host_allows_project(e, up_proj, cfg_by_id, scope_h, scope_known, pm, owner_fn, scope_cache)
+            ]
+        # 仅车道受阻时本机也可能有空卡，按上游逐个排除，保留候选顺序。
+        avail = [(e, ic) for e, ic in free_by_proj[up_proj] if e["id"] != up["host"]]
         if not avail:
+            continue
+        by_proj = _affected_by_project(up_key, roots, direct_deps, serial_next)
+        if not by_proj:
             continue
         top = [f"{label.get(e['id'], e['id'])}" + (f"（空 {ic} 卡）" if ic > 0 else "（空闲）") for e, ic in avail[:3]]
         first = avail[0][0]
