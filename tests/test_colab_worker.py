@@ -181,12 +181,15 @@ class TestZipappBundle(LargeTest):
             pyz.write_bytes(raw)
             wh = Path(td) / "work" / "labmon"
             clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-            r = subprocess.run(
-                [sys.executable, "-I", str(pyz), "ephemeral", "--help"],
-                capture_output=True, text=True, env={**clean_env, "LABMON_HOME": str(wh)}, timeout=15,
-            )
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("--unassign", r.stdout)
+            for command, flag in (("ephemeral", "--unassign"), ("worker", "--daemon")):
+                r = subprocess.run(
+                    [sys.executable, "-I", str(pyz), command, "--help"],
+                    capture_output=True, text=True, env={**clean_env, "LABMON_HOME": str(wh)}, timeout=15,
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(flag, r.stdout)
+                self.assertFalse((wh / "__pycache__").exists())
+                self.assertFalse((wh / "worker" / "__pycache__").exists())
             self.assertTrue((wh / "labmon_worker.py").is_file())
             self.assertTrue((wh / "worker" / "ops.py").is_file())
             self.assertTrue((wh / "probe.py").is_file())

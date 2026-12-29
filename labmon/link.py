@@ -65,6 +65,7 @@ _READONLY_OPS = frozenset({"queue_ls", "queue_read_env", "job_log", "ping", "pro
 # 远端单源 worker/ops.py 引导脚本（Python 3.8+ 纯标准库，绝不包含任何队列业务实现）
 _SSH_OPS_BOOTSTRAP = """
 import hashlib,json,os,sys,types,zipimport
+sys.pycache_prefix=os.devnull
 req=json.load(sys.stdin)
 wh=os.path.expanduser(req.get('wh') or '')
 names=('pure','osutil','ops')

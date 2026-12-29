@@ -5,21 +5,77 @@
 from __future__ import annotations
 
 import os
+import py_compile
+import shlex
 import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor, wait
 from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import no_git_env, skip_on_windows  # noqa: E402
+from fixtures import copy_worker, mkdtemp, no_git_env, skip_on_windows, worker_env  # noqa: E402
 from sizes import LargeTest, SmallTest  # noqa: E402
+from tests.worker.helpers import wait_until  # noqa: E402
 from labmon import workerctl  # noqa: E402
 
 
 @skip_on_windows("依赖 POSIX bash 与进程组信号")
 class StartTest(LargeTest):
+    def test_daemon_skips_bytecode_without_changing_job_python(self):
+        d = mkdtemp(self, procs=True).resolve()
+        env = worker_env(d, LABMON_DATA_ROOT=str(d))
+        # 沙箱可能不允许 stop 用 ps 核实身份，仍让测试守卫收回后台进程。
+        env.update(LABMON_TICK="1", LABMON_MAX_LIFE_S="6")
+        for key in ("PYTHONPATH", "PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX"):
+            env.pop(key, None)
+        wh = Path(env["LABMON_HOME"])
+        copy_worker(wh)
+
+        def run(*args):
+            r = subprocess.run([sys.executable, str(wh / "labmon_worker.py"), *args, "--host", "a"],
+                               cwd=d, env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+        root = d / "work"
+        root.mkdir()
+        (root / "sample.py").write_text("value = 1\n")
+        (root / "check.py").write_text(
+            "import os, sample, sys\n"
+            "if 'PYTHONDONTWRITEBYTECODE' not in os.environ and not sys.dont_write_bytecode and os.path.isfile(sample.__cached__):\n"
+            "    open('ok', 'w').close()\n")
+        (root / "jobs.txt").write_text(f"test|{shlex.quote(sys.executable)} check.py  # gpus=0\n")
+        run("add", str(root), "jobs.txt", "--project", "demo")
+        cache = wh / "worker" / "__pycache__"
+        self.assertFalse(cache.exists())
+        try:
+            run("run", "--daemon")
+            self.assertTrue(wait_until((root / "ok").exists), "后台 worker 未完成实验环境检查")
+            self.assertFalse(cache.exists())
+        finally:
+            run("stop")
+            self.assertTrue(wait_until(lambda: not (wh / "hosts/a/worker.pid").exists()), "守护进程未退出")
+
+    def test_entry_ignores_matching_bytecode_recreated_by_old_worker(self):
+        """旧进程在隔离后补写同秒同大小的字节码，单用 -B 仍会命中。"""
+        d = mkdtemp(self)
+        copy_worker(d)
+        init = d / "worker" / "__init__.py"
+        source = init.read_bytes()
+        init.write_bytes(b"raise RuntimeError('stale')".ljust(len(source)))
+        stamp = init.stat().st_mtime_ns
+        cache = init.parent / "__pycache__" / f"__init__.{sys.implementation.cache_tag}.pyc"
+        py_compile.compile(str(init), cfile=str(cache), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+        init.write_bytes(source)
+        os.utime(init, ns=(stamp, stamp))
+        old = subprocess.run([sys.executable, "-E", "-B", "-c", "import worker"], cwd=d, capture_output=True, text=True)
+        self.assertIn("RuntimeError: stale", old.stderr)
+        new = subprocess.run([sys.executable, "-I", "labmon_worker.py", "--help"], cwd=d, capture_output=True, text=True)
+        self.assertEqual(new.returncode, 0, new.stderr)
+        self.assertIn("--daemon", new.stdout)
+
     def test_crash_on_start_is_failure(self):
         """worker 拉起后 START_CHECK_S 秒内就退出了（ls 说未运行）：退出码非 0，输出带 worker.log 末尾的出错位置。"""
         with tempfile.TemporaryDirectory() as td:
@@ -263,14 +319,16 @@ class CommittedTest(LargeTest):
             ssh_calls = []
             real_ssh = workerctl.ssh
             with mock.patch.object(workerctl, "HERE", pkg), \
-                    mock.patch.object(workerctl, "host_conf", return_value=h), \
+                    mock.patch.object(workerctl, "host_conf", side_effect=lambda hid: dict(h, id=hid)), \
                     mock.patch.object(workerctl.LS, "need"), \
                     mock.patch.object(workerctl, "START_WAIT_S", 1), \
                     mock.patch.object(workerctl, "START_CHECK_S", 0.05), \
                     mock.patch.object(workerctl, "ssh", lambda hh, cmd, stdin="", timeout=None: (ssh_calls.append(cmd), real_ssh(hh, cmd, stdin, timeout))[1]):
                 rc, out = workerctl.run_out("start", "here", [])
-            self.assertEqual(rc, 0, out)
-            self.assertEqual(len(ssh_calls), 1)
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(len(ssh_calls), 1)
+                self.assertFalse((wh / "worker" / "__pycache__").exists())
+                self._deploy_peer_while_writing(wh, ssh_calls)
             self.assertIn("工作区的 labmon_worker.py、worker/ 或 ka.sh 与 main 上的不同", out)
             self.assertEqual((wh / "labmon_worker.py").read_text(), "#!/usr/bin/env python3\n# main 入口\n")
             self.assertEqual((wh / "ka.sh").read_text(), "#!/bin/sh\n# main ka\n")
@@ -278,18 +336,40 @@ class CommittedTest(LargeTest):
             self.assertEqual((wh / "worker" / "pure.py").read_text(), "# main pure\n")
             self.assertEqual((wh / "worker" / "sched.py").read_text(), "# main sched\n")
             self.assertFalse((wh / "worker" / "obsolete.py").exists())
-            self.assertFalse((wh / "worker" / "__pycache__").exists())
             self.assertEqual(list(wh.glob(".deploy.*")), [])
 
             # 解包失败（传输截断/坏数据）：不覆盖已有文件，不留临时目录
+            installed = {p: p.read_bytes() for p in wh.rglob("*") if p.is_file()}
             with mock.patch.object(workerctl, "HERE", pkg), \
                     mock.patch.object(workerctl, "host_conf", return_value=h), \
                     mock.patch.object(workerctl.LS, "need"), \
                     mock.patch.object(workerctl, "worker_bundle", return_value=("not-valid-gzip", ["__init__.py", "sched.py"])):
                 rc_bad, _ = workerctl.run_out("start", "here", [])
             self.assertNotEqual(rc_bad, 0)
-            self.assertEqual((wh / "worker" / "sched.py").read_text(), "# main sched\n")
+            self.assertEqual({p: p.read_bytes() for p in wh.rglob("*") if p.is_file()}, installed)
             self.assertEqual(list(wh.glob(".deploy.*")), [])
+
+    def _deploy_peer_while_writing(self, wh, ssh_calls):
+        """第二台推包期间，第一台旧解释器仍可能不断创建缓存文件。"""
+        cache = wh / "worker" / "__pycache__"
+        cache.mkdir()
+        stale = cache / "old.pyc"
+        stale.touch()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            deploy = pool.submit(workerctl.run_out, "start", "peer", [], timeout=15)
+            while not deploy.done():
+                try:
+                    cache.mkdir(exist_ok=True)
+                    (cache / "active.pyc").write_bytes(b"busy")
+                except FileNotFoundError:
+                    continue  # 目录刚被隔离，下次导入重建
+                wait([deploy], timeout=0.01)
+            rc, out = deploy.result()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(ssh_calls), 2)
+        self.assertNotIn(f"rm -rf {cache}", ssh_calls[-1])
+        self.assertFalse(stale.exists())
+        self.assertTrue((cache / "active.pyc").exists())
 
     def _prepare_divergent_worker_tree(self, d):
         repo = d / "repo"

@@ -7,6 +7,12 @@
 import os
 import sys
 
+if __name__ == "__main__":
+    # --daemon 会重新执行本脚本。只改当前解释器，实验子进程沿用自己的设置。
+    sys.dont_write_bytecode = True
+    # 禁写仍会读同秒同大小的旧缓存，隔离失败或旧进程补写时也只从源码加载。
+    sys.pycache_prefix = os.devnull
+
 if __package__:
     from . import worker as _worker
 else:
