@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import secrets
 import sys
+import threading
 from urllib.parse import urlsplit
 
 from . import i18n, lease, maint, service, state, users, util
@@ -194,17 +195,45 @@ def _targets(who: users.Ident, snap: dict, rows: list[dict], now: float) -> dict
     return users.announcement_scope(who, snap) if snap.get("target_pause") or scoped else {}
 
 
-def cache_sig(who: users.Ident | None = None) -> tuple:
+_PAUSE_RULES_LOCK = threading.Lock()
+_PAUSE_RULES_CACHE: dict[object, tuple[tuple, tuple[tuple[str, float | None], ...]]] = {}
+
+
+def _pause_rules(directory, snap_sig):
+    """按快照签名缓存不可变暂停规则元组，仅签名一致时写回，截止时间仍逐次判断。"""
+    with _PAUSE_RULES_LOCK:
+        hit = _PAUSE_RULES_CACHE.get(directory)
+        if hit is not None and hit[0] == snap_sig:
+            return hit[1]
+    snap_path = directory / "snapshot.json"
+    snap = state.cached_json(snap_path)
+    pauses = snap.get("target_pause") if isinstance(snap, dict) else None
+    rules = tuple((k, r.get("until")) for k, r in (pauses or {}).items() if isinstance(r, dict))
+    if state.file_sig(snap_path) == snap_sig:
+        with _PAUSE_RULES_LOCK:
+            _PAUSE_RULES_CACHE[directory] = (snap_sig, rules)
+            while len(_PAUSE_RULES_CACHE) > 2:
+                _PAUSE_RULES_CACHE.pop(next(iter(_PAUSE_RULES_CACHE)))
+    return rules
+
+
+def cache_sig(who: users.Ident | None = None, *, snap_sig: tuple | None = None) -> tuple:
     """总览另有文件签名。项目只跟随可见公告、暂停目标及期限，不能漏掉同一目标的续期。"""
     now = util.now()
     sig = state.file_sig(_path())
     rows = _manual() if sig else []
-    snap = state.snapshot()
-    view = _targets(who, snap, rows, now) if who else snap
+    if who:
+        view = _targets(who, state.snapshot(), rows, now)
+        pauses = view.get("target_pause") or {}
+        pause_items = tuple((k, r.get("until")) for k, r in pauses.items() if _paused(r, now))
+    else:
+        directory = state.state_dir()
+        snap_sig = snap_sig or state.file_sig(directory / "snapshot.json")
+        view = {}
+        rules = _pause_rules(directory, snap_sig) if snap_sig else ()
+        pause_items = tuple((k, until) for k, until in rules if _paused({"until": until}, now))
     active = tuple(r for r in rows if _active(r, now) and (not who or _visible(r["scope"], who, view)))
-    pauses = view.get("target_pause") or {}
-    return (sig if not who or who.role == "admin" else None, active, maint.active(now),
-            tuple((k, r.get("until")) for k, r in pauses.items() if _paused(r, now)))
+    return (sig if not who or who.role == "admin" else None, active, maint.active(now), pause_items)
 
 
 def _paused(rule: dict, now: float) -> bool:

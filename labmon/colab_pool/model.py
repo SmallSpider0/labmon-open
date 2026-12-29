@@ -10,7 +10,8 @@ import secrets
 import sqlite3
 import threading
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence, cast
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, Iterable, Sequence, cast
 
 from .. import fleetgrab as FG
 from .. import store as DB
@@ -499,6 +500,10 @@ def _write_provider_state_in_tx(
 
 def _json_value(raw: object) -> Any:
     if isinstance(raw, str) and raw:
+        if raw == "{}":
+            return {}
+        if raw == "[]":
+            return []
         try:
             return json.loads(raw)
         except ValueError:
@@ -1150,13 +1155,13 @@ def _norm_colab_grab(raw: object) -> dict[str, Any]:
     st["guard_event_ids"] = list(raw.get("guard_event_ids") or [])[-128:]
     st["warm_cards"] = {
         str(k): dict(v) for k, v in (raw.get("warm_cards") or {}).items()
-        if isinstance(v, Mapping) and str(k).strip()
+        if isinstance(v, (dict, Mapping)) and str(k).strip()
     } if isinstance(raw.get("warm_cards"), Mapping) else {}
     for card in st["warm_cards"].values():
         _restore_start_binding(card)
     st["adopted_sessions"] = {
         str(k): dict(v) for k, v in (raw.get("adopted_sessions") or {}).items()
-        if isinstance(v, Mapping) and str(k).strip()
+        if isinstance(v, (dict, Mapping)) and str(k).strip()
     } if isinstance(raw.get("adopted_sessions"), Mapping) else {}
     rs_norm: dict[str, Any] = {}
     if isinstance(raw.get("recently_stopped"), Mapping):
@@ -1164,7 +1169,7 @@ def _norm_colab_grab(raw: object) -> dict[str, Any]:
             ks = str(k).strip()
             if not ks:
                 continue
-            if isinstance(v, Mapping):
+            if isinstance(v, (dict, Mapping)):
                 nb = _norm_provider_baseline(v)
                 mk = v.get("marked_at")
                 if isinstance(mk, (int, float)) and not isinstance(mk, bool):
@@ -1175,20 +1180,20 @@ def _norm_colab_grab(raw: object) -> dict[str, Any]:
     st["recently_stopped"] = rs_norm
     st["processed_ops"] = {
         str(k): dict(v) for k, v in (raw.get("processed_ops") or {}).items()
-        if isinstance(v, Mapping) and str(k).strip()
+        if isinstance(v, (dict, Mapping)) and str(k).strip()
     } if isinstance(raw.get("processed_ops"), Mapping) else {}
     st["suppressed_jobs"] = {
         str(k): int(v) for k, v in (raw.get("suppressed_jobs") or {}).items()
         if str(k).strip().isdigit() and isinstance(v, (int, float)) and not isinstance(v, bool)
     } if isinstance(raw.get("suppressed_jobs"), Mapping) else {}
     po = raw.get("pending_outbox")
-    st["pending_outbox"] = [dict(x) for x in po if isinstance(x, Mapping)] if isinstance(po, list) else []
+    st["pending_outbox"] = [dict(x) for x in po if isinstance(x, (dict, Mapping))] if isinstance(po, list) else []
     pcn = raw.get("pending_cancels")
     st["pending_cancels"] = [str(x).strip() for x in pcn if str(x or "").strip()][-128:] if isinstance(pcn, list) else []
     pc = raw.get("pending_cleanups")
-    st["pending_cleanups"] = [dict(x) for x in pc if isinstance(x, Mapping)] if isinstance(pc, list) else []
+    st["pending_cleanups"] = [dict(x) for x in pc if isinstance(x, (dict, Mapping))] if isinstance(pc, list) else []
     tasks = raw.get("tasks")
-    st["tasks"] = [dict(x) for x in tasks if isinstance(x, Mapping)] if isinstance(tasks, list) else []
+    st["tasks"] = [dict(x) for x in tasks if isinstance(x, (dict, Mapping))] if isinstance(tasks, list) else []
     return st
 
 

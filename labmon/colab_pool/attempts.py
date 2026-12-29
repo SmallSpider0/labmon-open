@@ -1528,7 +1528,7 @@ def _warm_jobs_in_conn(conn, pid, grab, card, now, board_jobs, history, context,
 
 
 def _load_queue_in_conn(conn, pid, grab, eff_now, board_jobs, history, context, *, replace,
-                        targets=None, exclude_task_id=None, check_cu_budget=True, fairness=None):
+                        targets=None, exclude_task_id=None, check_cu_budget=True, fairness=None, provider_state=None):
     """只加载不随选卡变化的条件。清单占用、在途自占和余额在取队首时判断。"""
     rows = conn.execute(
         "SELECT j.job_id, j.queue_id, j.project, q.jobs_name, j.name, j.line, j.cmd, j.submitted_by, "
@@ -1547,10 +1547,12 @@ def _load_queue_in_conn(conn, pid, grab, eff_now, board_jobs, history, context, 
     # 单次候选筛选仅预取一次池余额、预留总量、可撤销抢卡自占预留与池默认配置，杜绝 N+1 与自占预算误拒
     excl_tids = {exclude_task_id} if exclude_task_id else frozenset()
     def_tm, def_cu, _ = _pool_defaults_in_conn(conn, pid)
-    prow = conn.execute(f"{_POOL_SELECT} WHERE pool_id=?", (pid,)).fetchone()
-    ps = _json_loads_dict(prow[9]) if prow else {}
-    if targets is None:
-        targets = _pool_effective_targets(prow, grab if grab is not None else _mapping_or_empty(ps.get("grab")))
+    ps = provider_state
+    if ps is None or targets is None:
+        prow = conn.execute(f"{_POOL_SELECT} WHERE pool_id=?", (pid,)).fetchone()
+        ps = _json_loads_dict(prow[9]) if prow else {}
+        if targets is None:
+            targets = _pool_effective_targets(prow, grab if grab is not None else _mapping_or_empty(ps.get("grab")))
     bal_cu = _pool_balance_cu_in_conn(conn, pid, ps=ps) if check_cu_budget else None
     self_grab_cu_by_jid: dict[int, float] = {}
     if bal_cu is not None and replace and isinstance(grab, Mapping):
@@ -1612,6 +1614,7 @@ def _queue_plan_in_conn(
     board_jobs: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
     card: Mapping[str, Any] | None = None,
     history=None,
+    provider_state=None,
     fresh: bool = False,
     check_cu_budget: bool = True,
     now: float | None = None,
@@ -1631,7 +1634,7 @@ def _queue_plan_in_conn(
     if not ctx.loaded:
         _load_queue_in_conn(conn, pid, grab, eff_now, board_jobs, history, ctx, targets=targets,
                             replace=context is not None or not include_inflight_grabs, exclude_task_id=exclude_task_id,
-                            check_cu_budget=check_cu_budget, fairness=fairness)
+                            check_cu_budget=check_cu_budget, fairness=fairness, provider_state=provider_state)
     if not ctx.jobs:
         return []
     q_busy = ctx.busy.copy()

@@ -1,6 +1,7 @@
 """看板侧跨主机资源与时长历史。worker 下发与托管池准入共用增量索引和水印。"""
 from __future__ import annotations
 
+from functools import lru_cache
 import heapq
 from typing import TYPE_CHECKING, Iterable, Iterator
 
@@ -44,9 +45,12 @@ def lane_admission(entries: dict, consumers, project: str, root: str, jobs: str)
     return result
 
 
+_hist_base_name = lru_cache(maxsize=4096)(base_name)
+
+
 def _hist_key(r: dict) -> _HistKey:
     """独立机历史转送里的“同类”：(project, tag, base_name, gpu)，每类留最近 RATIO_N 条（#282）。"""
-    return (r.get("p"), r.get("tag"), base_name(r.get("n") or ""), r.get("gpu"))
+    return (r.get("p"), r.get("tag"), _hist_base_name(r.get("n") or ""), r.get("gpu"))
 
 
 def _hist_add(idx: _HistIndex, rows: list[tuple[int, str, dict]]) -> None:
@@ -54,7 +58,10 @@ def _hist_add(idx: _HistIndex, rows: list[tuple[int, str, dict]]) -> None:
     buckets, _, _ = idx
     touched: dict[_HistPair, set[_HistKey]] = {}
     for rid, src, r in rows:
-        if not any(r.get(k) is not None for k in HIST_ROW_KEYS):
+        for field in HIST_ROW_KEYS:
+            if r.get(field) is not None:
+                break
+        else:
             continue
         key = _hist_key(r)
         pair = (src, key[0])
@@ -115,7 +122,7 @@ def _hist_pick(hid: str, target_pids: set[str], t: float) -> list[tuple[str, dic
     cut = t - USAGE_KEEP_S
     for attempt in (0, 1):
         with DB.USAGE_INDEX_LOCK:
-            idx: _HistIndex | None = DB.usage_index("hist", lambda: ({}, {}, {}), _hist_add)
+            idx: _HistIndex | None = DB.usage_index("hist", lambda: ({}, {}, {}), _hist_add, any_keys=HIST_ROW_KEYS)
             if idx is None:
                 return []
             _hist_prune(idx, cut, t)

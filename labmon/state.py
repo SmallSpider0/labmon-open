@@ -76,30 +76,69 @@ def load_json_strict(path: Path, default: object) -> Any:
     return data
 
 
-def cached_json(path: Path, default: Optional[_JsonRow] = None) -> Optional[_JsonRow]:
-    """按完整路径与 file_sig 做进程内只读缓存的 JSON 字典读取（全局快照 snapshot() 与项目快照 Project.snapshot() 共用，#526）。
-    返回顶层浅拷贝防止调用方顶层赋值污染缓存；文件不存在、损坏或顶层非 dict 时返回 default（且不缓存）。"""
-    key = str(path)
-    sig = file_sig(path)
-    if sig is None:
-        with _SNAP_CACHE_LOCK:
-            _SNAP_CACHE.pop(key, None)
-        return default
+_FLIGHT_LOCK = threading.Lock()
+_FLIGHTS: Dict[tuple, threading.Event] = {}
+
+
+@contextmanager
+def cache_flight(key: tuple) -> Iterator[bool]:
+    """同键只让一人构建。其余请求等结束后自行复核版本，不传递结果。"""
+    with _FLIGHT_LOCK:
+        event = _FLIGHTS.get(key)
+        leader = event is None
+        if event is None:
+            event = _FLIGHTS[key] = threading.Event()
+    if not leader:
+        event.wait()
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        with _FLIGHT_LOCK:
+            del _FLIGHTS[key]
+            event.set()
+
+
+def _snap_cache_get(key: str, sig: _FileSig) -> Optional[_JsonRow]:
     with _SNAP_CACHE_LOCK:
         hit = _SNAP_CACHE.get(key)
         if hit is not None and hit[0] == sig:
             _SNAP_CACHE.move_to_end(key)
             return dict(hit[1])
-    raw = load_json(path, None)
-    if not isinstance(raw, dict):
-        return default
-    if file_sig(path) == sig:
-        with _SNAP_CACHE_LOCK:
-            _SNAP_CACHE[key] = (sig, raw)
-            _SNAP_CACHE.move_to_end(key)
-            while len(_SNAP_CACHE) > _SNAP_CACHE_MAX:
-                _SNAP_CACHE.popitem(last=False)
-    return dict(raw)
+    return None
+
+
+def cached_json(path: Path, default: Optional[_JsonRow] = None) -> Optional[_JsonRow]:
+    """按完整路径与 file_sig 做进程内只读缓存的 JSON 字典读取（全局快照 snapshot() 与项目快照 Project.snapshot() 共用，#526）。
+    返回顶层浅拷贝防止调用方顶层赋值污染缓存；文件不存在、损坏或顶层非 dict 时返回 default（且不缓存）。"""
+    key = str(path)
+    while True:
+        sig = file_sig(path)
+        if sig is None:
+            with _SNAP_CACHE_LOCK:
+                _SNAP_CACHE.pop(key, None)
+            return default
+        hit = _snap_cache_get(key, sig)
+        if hit is not None:
+            return hit
+        with cache_flight((id(_SNAP_CACHE), key)) as leader:
+            if not leader:
+                continue
+            # 首次未命中到登记之间，另一读者可能已经写回。
+            hit = _snap_cache_get(key, sig)
+            if hit is not None:
+                return hit
+            raw = load_json(path, None)
+            if not isinstance(raw, dict):
+                return default
+            if file_sig(path) == sig:
+                with _SNAP_CACHE_LOCK:
+                    _SNAP_CACHE[key] = (sig, raw)
+                    _SNAP_CACHE.move_to_end(key)
+                    while len(_SNAP_CACHE) > _SNAP_CACHE_MAX:
+                        _SNAP_CACHE.popitem(last=False)
+            return dict(raw)
 
 
 def snapshot() -> _JsonRow:

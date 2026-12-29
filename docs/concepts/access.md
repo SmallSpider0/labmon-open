@@ -23,8 +23,8 @@
 <a id="c116"></a>
 ### 116. 工作台用量记录查询与独立机历史转送索引
 
-- **唯一实现（全量）**：`store.keep_usage` / `query_usage` / `has_usage` / `drop_usage_rows` / `usage_index` / `usage_index_drop` / `usage_rows_by_id`；`overview._hist_payload` 与 `worker_history.resource_history`（`_hist_pick`、`_hist_add`、`_hist_prune`、`HIST_ROW_KEYS`）；`collect._attempts`
-- **口径**：**工作台用量记录查询与独立机历史转送索引**：统一读写内置 SQLite `usage` 表（保留 30 天）；独立机历史转送在表上维护增量索引 `usage_index`，只扫新增行并按保留期定期淘汰，结果与全扫严格等价。
+- **唯一实现（全量）**：`store.keep_usage` / `query_usage` / `has_usage` / `drop_usage_rows` / `usage_index` / `usage_index_drop` / `usage_rows_by_id`；`ephemeral.spec_cu_rates`、`colab_pool.schedule.packing_histories`、`overview._hist_payload` 与 `worker_history.resource_history`（`_hist_pick`、`_hist_add`、`_hist_prune`、`HIST_ROW_KEYS`）；`collect._attempts`
+- **口径**：**工作台用量记录查询与独立机历史转送索引**：统一读写内置 SQLite `usage` 表（保留 30 天）；历史转送和规格单价用 `usage_index` 只读新增行，按键删除或修正后重建。单价按规格保留最新观测，查询时按秒裁剪。总览同一轮按项目集合复用历史，分别保留各组上限。
 
 <a id="c146"></a>
 ### 146. 账号、会话、令牌、个人 Google 邮箱、登录/设置码与用户 CLI

@@ -1015,20 +1015,18 @@ def _obs_rates_from_ep_map(ep_by_hid: Mapping[str, Mapping[str, Any]] | None) ->
     return obs
 
 
-def _live_budget_rates(now: float) -> tuple[dict[str, dict[str, Any]], dict[str, float]]:
+def _live_budget_rates(now: float, records: tuple[dict, ...] | None = None) -> tuple[dict[str, dict[str, Any]], dict[str, float]]:
     """读取当前在线未超时临时 Agent 的完整记录与按规格汇总的实测 CU/h 单价（budgets 与 views 唯一实现）。"""
     from .. import ephemeral as EP
-    from ..state import load_json
 
     ep_by_hid: dict[str, dict[str, Any]] = {}
     try:
-        for eh in EP.active_agent_hosts(t=now):
-            ehid = str(eh.get("id") or eh.get("host_id") or "").strip()
-            if not ehid:
-                continue
-            erec = load_json(EP._file(ehid), None)
-            if isinstance(erec, dict):
-                ep_by_hid[ehid] = erec
+        if records is None:
+            records = EP._load_all_cached()
+        for rec in EP._active_agent_records(records, now):
+            hid = str(rec["host_id"]).strip()
+            if hid:
+                ep_by_hid[hid] = rec
     except Exception:  # noqa: BLE001
         pass
     return ep_by_hid, _obs_rates_from_ep_map(ep_by_hid)

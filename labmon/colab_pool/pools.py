@@ -7,7 +7,8 @@ import os
 import secrets
 import sqlite3
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Mapping, Sequence
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, Sequence
 
 from .. import config as CF
 from .. import fleetgrab as FG
@@ -399,6 +400,7 @@ def _row_to_pool(
     include_ledger: bool = False,
     for_viewer: Actor | str | None = None,
     t: float | None = None,
+    overview_states: dict | None = None,
 ) -> dict[str, Any]:
     (pid, owner, label, max_c, gpu_order_s, high_mem, def_to, def_cu, idle_s, pstate_s, mver, created_at, updated_at) = row
     m_rows = conn.execute(
@@ -429,8 +431,11 @@ def _row_to_pool(
     counts = {str(st): int(cnt) for st, cnt in j_rows}
     now = util.now() if t is None else t
     grab = _norm_colab_grab(synced_ps.get("grab"))
-    eff_targets = _pool_effective_targets(row, grab)
-    host_summary = pool_host_summary(str(pid), conn=conn, targets=eff_targets, pstate=synced_ps, t=now, is_viewer_owner=is_viewer_owner)
+    if overview_states is not None:
+        overview_states[str(pid)] = (synced_ps if is_viewer_owner else raw_ps, grab)
+    gpu_order = [str(x) for x in _json_loads_list(gpu_order_s) if isinstance(x, str)]
+    eff_targets = _pool_effective_targets({"gpu_order": gpu_order, "high_mem": high_mem}, grab)
+    host_summary = pool_host_summary(str(pid), conn=conn, targets=eff_targets, grab=grab, t=now, is_viewer_owner=is_viewer_owner)
     if not is_viewer_owner:
         host_summary["provider_info"].pop("configured", None)
         host_summary["provider_info"].pop("colab_cli", None)
@@ -456,7 +461,7 @@ def _row_to_pool(
         "members_ver": int(mver or 1),
         "shared": len(members) >= 2,
         **_concurrency_summary(int(max_c), grab),
-        "gpu_order": (gpu_order := [str(x) for x in _json_loads_list(gpu_order_s) if isinstance(x, str)]),
+        "gpu_order": gpu_order,
         "high_mem": bool(high_mem),
         "accel_specs": COLAB_ACCEL_SPECS,
         "effective_targets": eff_targets,
@@ -519,6 +524,7 @@ def _virtual_default_pool(
     *,
     include_ledger: bool = False,
     t: float | None = None,
+    overview_states: dict | None = None,
 ) -> dict[str, Any]:
     canon = _canonical_user(owner)
     pid = colab_pool_id(canon)
@@ -526,6 +532,8 @@ def _virtual_default_pool(
     synced_ps, drive_sum = _sync_pstate_drive_views(dict(pstate or {}), members)
     drive_sum, storage = _drive_view(synced_ps, drive_sum, canon, canon, members)
     v_grab = _norm_colab_grab(synced_ps.get("grab") or _new_pool_state()["grab"])
+    if overview_states is not None:
+        overview_states[pid] = (synced_ps, v_grab)
     v_targets = _pool_effective_targets(None, v_grab)
     out: dict[str, Any] = {
         "pool_id": pid,
@@ -551,7 +559,7 @@ def _virtual_default_pool(
         "default_max_cu": None,
         "idle_release_s": DEFAULT_IDLE_RELEASE_S,
         "provider_state": synced_ps,
-        "host_summary": pool_host_summary(pid, pstate=synced_ps, t=t),
+        "host_summary": pool_host_summary(pid, grab=v_grab, t=t),
         "drive_summary": drive_sum,
         "drive_storage": storage,
         "queues_count": 0,
@@ -714,6 +722,11 @@ def user_pool_ids(who: Actor | str) -> set[str]:
 
 def list_pools_for_user(who: Actor | str, *, include_ledger: bool = False, t: float | None = None) -> list[dict[str, Any]]:
     """默认列出成员池，全景另含已登记的其他池。"""
+    return _list_pools_for_user(who, include_ledger, t)
+
+
+def _list_pools_for_user(who: Actor | str, include_ledger: bool, t: float | None, overview_states: dict | None = None) -> list[dict[str, Any]]:
+    """原始状态只交给本次总览计算，不写进公开池对象。"""
     from .. import users as U
     uname = _actor_name(who)
     if not uname:
@@ -730,7 +743,7 @@ def list_pools_for_user(who: Actor | str, *, include_ledger: bool = False, t: fl
                 (U.full_view(who), uname.lower(), uname.lower()),
             ).fetchall()
             for row in rows:
-                p = _row_to_pool(conn, row, include_ledger=include_ledger, for_viewer=who, t=t)
+                p = _row_to_pool(conn, row, include_ledger=include_ledger, for_viewer=who, t=t, overview_states=overview_states)
                 seen.add(p["pool_id"])
                 out.append(p)
     if USER_ID_RE.fullmatch(uname):
@@ -738,7 +751,7 @@ def list_pools_for_user(who: Actor | str, *, include_ledger: bool = False, t: fl
         if own_pid not in seen:
             legacy = _read_legacy_provider_state(uname)
             # 新用户尚未写库且无旧文件时也返回只读虚拟默认 1 人池（零写库、备机安全，与 user_pool_ids 口径对齐）
-            out.insert(0, _virtual_default_pool(uname, legacy, include_ledger=include_ledger, t=t))
+            out.insert(0, _virtual_default_pool(uname, legacy, include_ledger=include_ledger, t=t, overview_states=overview_states))
     if U.full_view(who):
         for pool in out:
             pool.update(U.management_fields(pool["owner"], U.can_manage_pool(who, pool["pool_id"])))
@@ -1169,14 +1182,15 @@ def pool_host_summary(
     *,
     pstate: Mapping[str, Any] | None = None,
     t: float | None = None,
-    is_viewer_owner: bool = True, conn=None, targets=None,
+    is_viewer_owner: bool = True, conn=None, targets=None, grab=None,
 ) -> dict[str, Any]:
     """生成附带在总览池卡中的轻量供给侧与抢卡摘要（零敏感字段）。"""
     from .. import agent as AG
     pid = canonical_pool_id(pool_id)
     now = util.now() if t is None else float(t)
     pstat = AG.provider_status(pid, t=now)
-    grab = _norm_colab_grab((pstate or {}).get("grab"))
+    if grab is None:
+        grab = _norm_colab_grab((pstate or {}).get("grab"))
     sessions = pstat.get("sessions") or []
     manual = manual_sessions(pid, grab, pstat, conn=conn, targets=targets, owner=is_viewer_owner)
     active_tasks = [x for x in grab["tasks"] if x.get("status") not in FG.TERMINAL_STATUSES]
@@ -1213,8 +1227,8 @@ def pool_host_summary(
     return {
         **gview,
         "provider_info": prov_info,
-        "warm_cards_count": sum(1 for c in (grab.get("warm_cards") or {}).values() if isinstance(c, Mapping) and c.get("state") == "warm_idle"),
-        "active_cards_count": sum(1 for c in (grab.get("warm_cards") or {}).values() if isinstance(c, Mapping) and c.get("state") in WARM_CARD_ACTIVE_STATES),
+        "warm_cards_count": sum(1 for c in (grab.get("warm_cards") or {}).values() if isinstance(c, dict) and c.get("state") == "warm_idle"),
+        "active_cards_count": sum(1 for c in (grab.get("warm_cards") or {}).values() if isinstance(c, dict) and c.get("state") in WARM_CARD_ACTIVE_STATES),
         "manual_sessions": manual,
         "adoptable_sessions_count": len(adoptable_items),
         "adoptable_sessions": adoptable_items,

@@ -41,8 +41,8 @@
 <a id="c7"></a>
 ### 7. JSON 状态文件与快照进程内缓存
 
-- **唯一实现（全量）**：`state.load_json`、`state.load_json_strict`、`state.save_json`、`state.cached_json`（`state.snapshot`、`serve.Project.snapshot` 共用）
-- `load_json_strict` 仅在文件不存在时返回默认值。读改写遇到损坏或读取错误应停止写入。`save_json` 原子写入紧凑 JSON，传 `with_sig=True` 可取本次写入的签名，签名由 `write_atomic` 在改名前取得。工作台与项目快照经 `state.cached_json` 按路径与 `file_sig` 缓存（`_SNAP_CACHE_MAX=16`），返回顶层浅拷贝。
+- **唯一实现（全量）**：`state.load_json`、`state.load_json_strict`、`state.save_json`、`state.cache_flight`、`state.cached_json`（`state.snapshot`、`serve.Project.snapshot` 共用）
+- `load_json_strict` 仅在文件不存在时返回默认值。读改写遇到损坏或读取错误应停止写入。`save_json` 原子写入紧凑 JSON，传 `with_sig=True` 可取本次写入的签名，签名由 `write_atomic` 在改名前取得。工作台与项目快照经 `state.cached_json` 按路径与 `file_sig` 缓存（`_SNAP_CACHE_MAX=16`），返回顶层浅拷贝。快照按路径、响应按缓存和查看者逻辑键合并并发构建。等待者醒来重新核对版本，响应还需核对权限。
 
 <a id="c8"></a>
 ### 8. JSONL 读写（低频纯文件与远端 worker 共享盘）

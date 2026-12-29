@@ -5,7 +5,8 @@ import bisect
 import heapq
 import sqlite3
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Mapping, Sequence
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, Sequence
 
 from ..state import snapshot
 from ..worker import pure as WP
@@ -107,15 +108,30 @@ def _job_matches_card(job: Mapping[str, Any], card: Mapping[str, Any] | None,
 def packing_history(pid, now):
     """写锁外批量取同类耗时与资源峰值。"""
     from .. import store
-    from ..worker_history import resource_history
     with store.colab_read_conn() as conn:
-        if conn is None:
-            return None
-        jobs = conn.execute("SELECT DISTINCT project,status FROM colab_jobs WHERE pool_id=? "
-                            "AND status IN ('queued','running')", (pid,)).fetchall()
-    if not any(s == "queued" for _, s in jobs):
-        return None
-    return resource_history("", {p for p, _ in jobs}, now)
+        return packing_histories(conn, [pid], now).get(pid)
+
+
+def packing_histories(conn, pids, now):
+    """同一轮按项目集合复用历史，保留每组独立的条数上限和水印。"""
+    from ..worker_history import resource_history
+    if conn is None:
+        return {}
+    projects: dict[str, set[str]] = {}
+    queued = set()
+    for start in range(0, len(pids), 500):
+        batch = pids[start:start + 500]
+        marks = ",".join("?" for _ in batch)
+        for pid, project, status in conn.execute(
+            f"SELECT DISTINCT pool_id,project,status FROM colab_jobs WHERE pool_id IN ({marks}) "
+            "AND status IN ('queued','running')", batch,
+        ):
+            projects.setdefault(pid, set()).add(project)
+            if status == "queued":
+                queued.add(pid)
+    groups = {frozenset(projects[pid]) for pid in queued}
+    histories = {group: resource_history("", set(group), now) for group in groups}
+    return {pid: histories[frozenset(projects[pid])] for pid in queued}
 
 
 def _pack_request(job, history):
