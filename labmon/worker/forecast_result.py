@@ -661,7 +661,8 @@ class ForecastMixin:
         job = running.get(key + (path,)) or running.get(key + (None,))
         if not job:
             return None, None
-        if job.get("stop") or job.get("killing") or job.get("stop_reason"):
+        # stop 是清单的停止方式，正常运行时也会发布。
+        if job.get("killing") or job.get("stop_reason"):
             return job, None
         if not pst.get("plan"):
             return job, (self.peer_ends.get(host) or {}).get(key[:2])

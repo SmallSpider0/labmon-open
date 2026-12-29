@@ -3338,7 +3338,7 @@ class ClaimSyncTest(UnitBase, MediumTest):
         q = self.q
         start = self.now if attempt == 2 else self.now - 60
         self.peer["running"] = [dict(project="p", name="up", root=q["root"], queue=q["jobs"],
-                                     pid=42, t0=start, attempt=attempt, joint=q["key"] if q.get("joint") else None)]
+                                     pid=42, t0=start, stop=q["stop"], attempt=attempt, joint=q["key"] if q.get("joint") else None)]
         row = dict(name="up", run=True, t0=start, t1=end)
         self.peer["plan"] = dict(lanes=[dict(project="p", root=q["root"], queue=q["jobs"], jobs=[row])])
         self.w.peer_ends = {"z": self.m.pure.forecast_ends(self.peer)}
