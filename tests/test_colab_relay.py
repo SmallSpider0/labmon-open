@@ -311,7 +311,7 @@ class TestAttachRelayLoopParity(LargeTest):
 
 
 class TestTruncatedReadKeepsStateLines(MediumTest):
-    """截头读取（relay 一轮超过 64 KiB、attach/relay 首轮只取末尾）不丢只出现一次的 PHASE 行与跳过段里的最后进度。"""
+    """验证补挂检查点与中继有界窗口内的阶段和进度。"""
 
     @staticmethod
     def _tracker(phase):
@@ -361,6 +361,131 @@ class TestTruncatedReadKeepsStateLines(MediumTest):
             LE._LogTailer(str(logp)).init_read(tr)
             self.assertEqual(tr.phase, "running")
             self.assertEqual(tr._job.progress, [2, 4])
+
+    @staticmethod
+    def _read_bytes(path, action):
+        """只累计目标日志描述符实际返回的字节，检查点文件单独读取。"""
+        counts = []
+
+        def counted(name, *args, **kwargs):
+            stream = open(name, *args, **kwargs)
+            if str(name) == str(path):
+                read = stream.read
+
+                def measure(n=-1):
+                    data = read(n)
+                    counts.append(len(data))
+                    return data
+
+                stream.read = measure
+            return stream
+
+        with mock.patch.object(LE, "open", counted, create=True):
+            action()
+        return sum(counts)
+
+    def test_bounded_cold_attach_and_incremental_restart(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "train.log"
+            path.write_bytes(b"PHASE running\nPROGRESS 2/9\n" + b"x" * (4 << 20) + b"\ntail\n")
+            tailer = LE._LogTailer(str(path))
+            tr = self._tracker("staging")
+            count = self._read_bytes(path, lambda: tailer.init_read(tr))
+            self.assertLessEqual(count, 160 * 1024)
+            self.assertEqual((tr.phase, tr._job.progress, tr._job.last_line), ("running", [2, 9], "tail"))
+            # 增量中的标记随后落在两个冷读窗口之外，只能靠轮询检查点恢复。
+            with path.open("ab") as fh:
+                fh.write(b"PHASE postprocess\rPROGRESS 6/9\n" + b"x\n" * 60000)
+            tailer.poll(tr)
+            for extra in (b"", b"next\n", b"PROGRESS 7/", b"9\n"):
+                with path.open("ab") as fh:
+                    fh.write(extra)
+                tr = self._tracker("staging")
+                restart = LE._LogTailer(str(path))
+                count = self._read_bytes(path, lambda: restart.init_read(tr))
+                self.assertEqual(count, len(b"PROGRESS 7/9\n") if extra == b"9\n" else len(extra))
+                self.assertEqual(tr.phase, "postprocess")
+                self.assertEqual(tr._job.progress, [7 if extra == b"9\n" else 6, 9])
+
+    def test_checkpoint_invalidated_by_truncation_and_rotation(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "train.log"
+            path.write_bytes(b"PHASE running\nPROGRESS 5/9\n" + b"x" * (4 << 20) + b"\n")
+            LE._LogTailer(str(path)).init_read(self._tracker("staging"))
+            path.write_bytes(b"new\n")
+            tr = self._tracker("staging")
+            LE._LogTailer(str(path)).init_read(tr)
+            self.assertEqual((tr.phase, tr._job.progress), ("staging", None))
+            with path.open("ab") as fh:
+                fh.write(b"PHASE grace\nPROGRESS 8/9\n")
+            LE._LogTailer(str(path)).init_read(tr)
+            other = path.with_suffix(".new")
+            other.write_bytes(b"PHASE running\n" + b"x" * (4 << 20) + b"\nrotated\n")
+            other.replace(path)
+            tr = self._tracker("staging")
+            count = self._read_bytes(path, lambda: LE._LogTailer(str(path)).init_read(tr))
+            self.assertLessEqual(count, 160 * 1024)
+            self.assertEqual((tr.phase, tr._job.progress, tr._job.last_line), ("running", None, "rotated"))
+
+    def test_relay_cap_bounds_skipped_reads(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "train.log"
+            path.write_bytes(b"first\n")
+            inode, offset, _, _ = LE._read_log_chunk(str(path))
+            with path.open("ab") as fh:
+                fh.write(b"PHASE running\nPROGRESS 1/9\n" + b"x" * (4 << 20) + b"\nPROGRESS 4/9\n")
+                fh.write(b"y" * (70 << 10) + b"\ntail\n")
+            result = []
+
+            def probe():
+                result.append(LE._read_log_chunk(str(path), inode, offset, max_bytes=CR.MAX_LOG_CHUNK_BYTES))
+
+            self.assertLessEqual(self._read_bytes(path, probe), 192 * 1024)
+            self.assertLessEqual(len(result[0][2]), CR.MAX_LOG_CHUNK_BYTES)
+            tr = self._tracker("staging")
+            LE._LogTailer(str(path)).apply(result[0], tr)
+            self.assertEqual((tr.phase, tr._job.progress, tr._job.last_line), ("running", [4, 9], "tail"))
+
+    def test_rotation_during_poll_and_invalid_checkpoint(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "train.log"
+            path.write_bytes(b"PHASE running\nPROGRESS 3/9\npartial")
+            tr = self._tracker("staging")
+            tailer = LE._LogTailer(str(path))
+            tailer.init_read(tr)
+            path.rename(path.with_suffix(".old"))
+            path.write_bytes(b"new\n")
+            tailer.poll(tr)
+            self.assertEqual((tr.phase, tr._job.progress, tr._job.last_line), ("staging", None, "new"))
+            tr = self._tracker("staging")
+            LE._LogTailer(str(path)).init_read(tr)
+            self.assertEqual((tr.phase, tr._job.progress), ("staging", None))
+            Path(tailer._checkpoint).write_bytes(b"[")
+            path.write_bytes(b"PHASE running\nPROGRESS 1/3\n")
+            LE._LogTailer(str(path)).init_read(tr)
+            self.assertEqual((tr.phase, tr._job.progress), ("running", [1, 3]))
+
+    def test_relay_state_and_tail_share_payload_budget(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "train.log"
+            path.write_bytes(b"PHASE postprocess\n" + b"PROGRESS 3/9\n" + b"x\n" * 32760 + b"end\n")
+            res = LE._read_log_chunk(str(path), max_bytes=CR.MAX_LOG_CHUNK_BYTES)
+            self.assertLessEqual(len(res[2]), CR.MAX_LOG_CHUNK_BYTES)
+            tr = self._tracker("staging")
+            LE._LogTailer(str(path)).apply(res, tr)
+            self.assertEqual((tr.phase, tr._job.progress, tr._job.last_line), ("postprocess", [3, 9], "end"))
+
+    def test_late_log_creation_clears_staging_progress(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "late.log"
+            tr = self._tracker("running")
+            tailer = LE._LogTailer(str(path))
+            tailer.init_read(tr)
+            path.write_bytes(b"PHASE staging\nPROGRESS 1/1\nPHASE running\nPHASE postprocess\n"
+                             + b"x" * (4 << 20) + b"\nend\n")
+            count = self._read_bytes(path, lambda: tailer.poll(tr))
+            self.assertLessEqual(count, 160 * 1024)
+            self.assertEqual((tr.phase, tr._job.progress, tr._job.last_line), ("postprocess", None, "end"))
 
     def test_state_lines_bounded_and_ordered(self):
         lines = LE._state_lines(iter([b"PROGRESS 1/9\nPHASE staging\nPROGRESS 2/9 a\rPROGRESS 3/9 b\n", b"x" * (LE.ATTACH_LOG_PENDING_MAX + 10),

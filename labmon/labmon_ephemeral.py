@@ -61,6 +61,7 @@ DEFAULT_MAX_HOURS = 24.0
 DEFAULT_GRACE = 15
 DEFAULT_ATTACH_POLL = 0.5
 ATTACH_LOG_TAIL_BYTES = 32 * 1024
+ATTACH_LOG_STATE_WINDOW = 64 * 1024
 ATTACH_LOG_PENDING_MAX = 64 * 1024
 ATTACH_LOG_READ_CHUNK = 64 * 1024
 LAST_LINE_MAX = 200
@@ -1104,6 +1105,7 @@ class EphemeralTracker:
         self._released = False
         self._release_reason: Optional[str] = None
         self._grace_until: Optional[float] = None
+        self._initial_phase = init_phase
         self._phase: str = init_phase
         self._warned: set = set()
         # 10 秒高频轻采滑窗与运行期累计统计（均在 _lock 下维护；finish() 时冻结）
@@ -1203,6 +1205,32 @@ class EphemeralTracker:
                 cur.progress = pr
             cur.last_line = clean[:LAST_LINE_MAX]
             cur.log_mtime = now
+
+    def _restore_log_state(self, phase: Optional[str], progress: Optional[List[int]]) -> None:
+        """轮转时回到补挂的初始阶段。恢复摘要不伪造新的日志行或更新时间。"""
+        with self._lock:
+            self._phase = phase or self._initial_phase
+            if self._job:
+                self._job.phase = self._phase
+                self._job.progress = progress
+                self._job.last_line = self._job.log_mtime = None
+
+    def _save_log_state(self, path: str, inode: Tuple[int, int], offset: int) -> None:
+        """单文件客户端只原子保存数值和阶段，不落日志原文。只读目录仍可补挂。"""
+        import tempfile
+        with self._lock:
+            progress = self._job.progress if self._job else None
+            raw = json.dumps([*inode, offset, self._phase_unlocked(), progress])
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), delete=False) as fh:
+                tmp = fh.name
+                fh.write(raw.encode())
+            os.replace(tmp, path)
+        except OSError:
+            if tmp:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
 
     def _sample_once(self, now: Optional[float] = None, *, allow_grace: bool = False) -> None:
         """每 10 秒轻采 GPU/CPU/内存写入内存滑窗并累计当前任务运行期均值与峰值；finish() 后仅在失败保修期内刷新主机实时指标，任务统计始终冻结。"""
@@ -1982,19 +2010,13 @@ def _log_open(
     *,
     tail_bytes: Optional[int] = None,
     max_bytes: Optional[int] = None,
-) -> Optional[Tuple[Any, Tuple[int, int], int, bool, bool]]:
-    """日志增量读取的上层（#577）：按 (st_dev, st_ino) 与偏移判定轮转、截断与截头，打开一次并定位到起读处。
-
-    轮转（inode 变了）或截断（变短）从头读并要求清空半行缓冲；tail_bytes 只读末尾（首轮预读），
-    max_bytes 一次最多带回这么多、多出的只留末尾（relay 远端用）；这两种截了头的返回被跳过区间的起点 skip_from（否则 None），
-    由调用方丢掉被截断的半行、从跳过的区间里补回状态行（_state_lines）。
-    返回 (fh, inode, 起读偏移, 是否清空半行缓冲, skip_from)；没有新增时 fh 为 None 且不打开文件；读不了返回 None。fh 由调用方关闭。
-    """
+) -> Optional[Tuple[Any, Tuple[int, int], int, bool, Optional[int]]]:
+    """同一描述符校验文件身份和长度，返回文件、身份、起点、是否重置半行、被跳过区间的起点。"""
     try:
         st = os.stat(path)
     except OSError:
         return None
-    if tail_bytes is None and inode is not None and (st.st_dev, st.st_ino) == tuple(inode) and st.st_size == offset:
+    if inode is not None and (st.st_dev, st.st_ino) == tuple(inode) and st.st_size == offset:
         return None, (st.st_dev, st.st_ino), int(offset), False, None
     try:
         fh = open(path, "rb")
@@ -2005,10 +2027,8 @@ def _log_open(
         cur = (fst.st_dev, fst.st_ino)
         size = fst.st_size
         reset = False
-        start = 0 if tail_bytes is not None else int(offset)
-        if tail_bytes is None and inode is not None and cur != tuple(inode):
-            start, reset = 0, True
-        elif size < start:
+        start = int(offset)
+        if (inode is not None and cur != tuple(inode)) or size < start:
             start, reset = 0, True
         base = start
         if tail_bytes is not None and size - start > tail_bytes:
@@ -2040,42 +2060,29 @@ def _log_blocks(fh: Any, block: int = ATTACH_LOG_READ_CHUNK, limit: Optional[int
 
 
 def _state_lines(blocks: Iterable[bytes]) -> bytes:
-    """截头读取时被跳过的那段里最后一条阶段行与最后一条进度行（按原先后顺序，各一行带换行），没有就是空。
-
-    PHASE 这类只出现一次的状态行不能随截头一起丢（#577）：判定只用 parse_phase / parse_progress，
-    切行同 _LogTailer（按换行与 \\r 分段，超长无换行的段按 ATTACH_LOG_PENDING_MAX 截断处理），内存不随区间长度涨。
-    """
+    """按原顺序保留有界窗口内最后的阶段和进度。中继只传标记，避免超长行撑大载荷。"""
     last: Dict[str, Tuple[int, bytes]] = {}
-    pos = 0
-    buf = b""
-
-    def scan(raw: bytes) -> None:
-        for seg in raw.split(b"\r"):
-            text = seg.decode("utf-8", errors="replace").strip()
-            if not text:
-                continue
-            if parse_phase(text) is not None:
-                last["phase"] = (pos, seg.strip())
-            if parse_progress(text) is not None:
-                last["progress"] = (pos, seg.strip())
-
-    for block in blocks:
-        buf += block
-        while True:
-            nl = buf.find(b"\n")
-            if nl < 0:
-                break
-            scan(buf[:nl])
-            pos += 1
-            buf = buf[nl + 1:]
-        if len(buf) > ATTACH_LOG_PENDING_MAX:
-            scan(buf)
-            pos += 1
-            buf = b""
-    if buf:
-        scan(buf)
-    picked = sorted(set(last.values()))
-    return b"".join(seg + b"\n" for _, seg in picked)
+    for pos, raw in enumerate(b"".join(blocks).replace(b"\r", b"\n").split(b"\n")):
+        text = raw.decode("utf-8", errors="replace").strip()
+        ph, pr = parse_phase(text), parse_progress(text)
+        if ph:
+            marker = b"PHASE " + ph.encode()
+            prior = last.get("phase")
+            # 保留最近一次切入运行阶段的上下文，让 switch_phase 清掉准备期进度。
+            if ph == "running" and (not prior or prior[1] != marker):
+                if prior:
+                    last["before_running"] = prior
+                last["running"] = (pos, marker)
+            last["phase"] = (pos, marker)
+        if pr:
+            # 新进度已覆盖旧值，不再需要重放之前的阶段切换。
+            last.pop("before_running", None)
+            last.pop("running", None)
+            last["progress"] = (pos, b"PROGRESS %d/%d" % (pr[0], pr[1]))
+    lines: Dict[int, bytes] = {}
+    for pos, marker in sorted(set(last.values())):
+        lines[pos] = (lines.get(pos, b"") + b" " + marker).strip()
+    return b"".join(line + b"\n" for line in lines.values())
 
 
 def _read_log_chunk(
@@ -2086,12 +2093,7 @@ def _read_log_chunk(
     tail_bytes: Optional[int] = None,
     max_bytes: Optional[int] = None,
 ) -> Optional[Tuple[Tuple[int, int], int, bytes, bool]]:
-    """单次读取（attach 首轮预读、colab relay 远端每轮探测）：_log_open 打开定位，_log_blocks 读到末尾。
-
-    截了头时（首轮只取末尾、relay 一轮超过 max_bytes）把跳过的那段在同一描述符上顺序读完，
-    其中最后一条 PHASE 行与最后一条 PROGRESS 行（_state_lines）放在末尾数据之前一起返回，由同一个解析入口喂给 tracker。
-    返回 (inode, 新偏移, 读到的字节, 是否要清空半行缓冲)；文件读不了返回 None。
-    """
+    """首轮和中继共用。超预算时只补扫增量起点和尾部附近，窗口之间不拼接半行。"""
     opened = _log_open(path, inode, offset, tail_bytes=tail_bytes, max_bytes=max_bytes)
     if opened is None:
         return None
@@ -2100,17 +2102,47 @@ def _read_log_chunk(
         return cur, start, b"", False
     try:
         with fh:
-            data = b"".join(_log_blocks(fh, limit=max_bytes))
-            new_off = fh.tell()
-            if skip_from is not None:
-                nl = data.find(b"\n")
-                cut_to = start + nl + 1 if nl >= 0 else start        # 被截断的半行也算跳过的那段
-                fh.seek(skip_from)
-                head = _state_lines(_log_blocks(fh, limit=cut_to - skip_from))
-                data = head + (data[nl + 1:] if nl >= 0 else data)
+            limits = [n for n in (tail_bytes, max_bytes) if n is not None]
+            limit = min(limits) if limits else None
+            if skip_from is None:
+                data = b"".join(_log_blocks(fh, limit=limit))
+                return cur, fh.tell(), data, reset
+            window = ATTACH_LOG_STATE_WINDOW
+            prefix = b""
+            left = skip_from
+            if start - left > 2 * window:
+                fh.seek(left)
+                prefix = fh.read(window)
+                prefix = prefix[:max(prefix.rfind(b"\n"), prefix.rfind(b"\r")) + 1]
+                left = start - window
+            fh.seek(left)
+            before = fh.read(start - left)
+            data = b"".join(_log_blocks(fh, limit=limit))
+            # 尾部切口跨行时，整行交给摘要解析。窗口起点的残行不能误认成阶段。
+            if not before.endswith((b"\n", b"\r")):
+                end = re.search(rb"[\r\n]", data)
+                if end:
+                    before += data[:end.end()]
+                    data = data[end.end():]
+                else:
+                    before = before[:max(before.rfind(b"\n"), before.rfind(b"\r")) + 1]
+            if left != skip_from:
+                before = re.sub(rb"^[^\r\n]*", b"", before)
+            head = _state_lines((prefix, before))
+            while max_bytes is not None and len(head) + len(data) > max_bytes:
+                # 为摘要腾出空间，移出的完整行也参与状态判定。
+                cut = len(head) + len(data) - max_bytes
+                end = re.compile(rb"[\r\n]").search(data, cut - 1)
+                if not end:
+                    if len(head) > max_bytes:
+                        head = b""
+                    data = data[max(0, len(head) + len(data) - max_bytes):]
+                    break
+                head = _state_lines((head, data[:end.end()]))
+                data = data[end.end():]
+            return cur, fh.tell(), head + data, reset
     except OSError:
         return None
-    return cur, new_off, data, reset
 
 
 class _LogTailer:
@@ -2123,6 +2155,7 @@ class _LogTailer:
         self._inode: Optional[Tuple[int, int]] = None
         self._offset: int = 0
         self._pending: bytes = b""
+        self._checkpoint = self.path + ".labmon-tail.json"
 
     @staticmethod
     def _feed_text(text: str, tracker: EphemeralTracker) -> None:
@@ -2163,6 +2196,8 @@ class _LogTailer:
             return
         inode, offset, data, reset = res
         if reset:
+            if self._inode != inode or offset < self._offset:
+                tracker._restore_log_state(None, None)
             self._pending = b""
         self._inode = (int(inode[0]), int(inode[1]))
         self._offset = int(offset)
@@ -2174,22 +2209,55 @@ class _LogTailer:
             return {"inode": None, "offset": 0, "tail_bytes": self.tail_bytes}
         return {"inode": list(self._inode) if self._inode is not None else None, "offset": self._offset, "tail_bytes": None}
 
+    def _resume(self) -> Tuple[Optional[Tuple[int, int]], int, Optional[str], Optional[List[int]]]:
+        """只接受本客户端写出的有界摘要，文件身份和长度由 _log_open 在读取时校验。"""
+        try:
+            with open(self._checkpoint, "rb") as fh:
+                dev, ino, offset, phase, progress = json.loads(fh.read(1024))
+            if not all(type(n) is int and n >= 0 for n in (dev, ino, offset)):
+                raise ValueError
+            if progress is not None:
+                if not isinstance(progress, list) or len(progress) != 2 or not all(type(n) is int for n in progress):
+                    raise ValueError
+                if progress[0] < 0 or progress[1] <= 0:
+                    raise ValueError
+            return (dev, ino), offset, normalize_phase(phase), progress
+        except (OSError, TypeError, ValueError):
+            return None, 0, None, None
+
+    def _save(self, tracker: EphemeralTracker) -> None:
+        if self._inode is not None:
+            tracker._save_log_state(self._checkpoint, self._inode, self._offset - len(self._pending))
+
     def init_read(self, tracker: EphemeralTracker) -> None:
-        """启动时预读末尾最多 tail_bytes 恢复已有 PROGRESS（文件尚未创建时静默等待）。"""
-        a = self.read_args(first=True)
-        self.apply(_read_log_chunk(self.path, a["inode"], a["offset"], tail_bytes=a["tail_bytes"]), tracker)
+        """从最后一个完整行接续。首次补挂、轮转和截断只取有界窗口。"""
+        inode, offset, phase, progress = self._resume()
+        res = _read_log_chunk(self.path, inode, offset, tail_bytes=self.tail_bytes)
+        if res is None:
+            return
+        if inode is not None and not res[3]:
+            tracker._restore_log_state(phase, progress)
+        self.apply(res, tracker)
+        if res[3] or (res[0], res[1]) != (inode, offset):
+            self._save(tracker)
 
     def poll(self, tracker: EphemeralTracker, *, flush: bool = False) -> None:
         """仅凭 os.stat 元数据判断是否增量可读，处理日志轮转与截断回退；积压在同一描述符上按 64 KiB 分块读、逐块解析。
 
         这一轮途中日志被轮转时先把旧文件读完，下一轮再按 inode 变化从新文件开头接着读。
         """
+        if self._inode is None:
+            # 补挂时日志还没创建，首次可读仍走相同的有界恢复。
+            if os.path.exists(self.path):
+                self.init_read(tracker)
+            if flush:
+                self.flush(tracker)
+            return
+        previous = self._inode, self._offset
         opened = _log_open(self.path, self._inode, self._offset)
         if opened is not None:
             fh, cur, off, reset, _skip = opened
-            if fh is None:
-                self.apply((cur, off, b"", reset), tracker)
-            else:
+            if fh is not None:
                 with fh:
                     try:
                         for data in _log_blocks(fh):
@@ -2200,6 +2268,8 @@ class _LogTailer:
                         pass
                     if reset:
                         self.apply((cur, off, b"", reset), tracker)
+        if previous != (self._inode, self._offset):
+            self._save(tracker)
         if flush:
             self.flush(tracker)
 
@@ -2766,7 +2836,7 @@ def _add_target_args(parser: argparse.ArgumentParser, *, pid_required: bool = Tr
     parser.add_argument("--pid", type=int, required=pid_required, default=None, help="要补挂监控的在跑目标进程 PID（正整数）")
     parser.add_argument(
         "--log", default=None,
-        help="可选：目标进程正在写入的日志路径（启动预读末尾 32 KiB 并补回更早的最后一条 PHASE / PROGRESS 行，随后增量追读）",
+        help="可选：目标进程正在写入的日志路径（从检查点续读，首次取末尾 32 KiB 并在有限窗口恢复阶段与进度）",
     )
 
 

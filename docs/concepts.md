@@ -189,7 +189,7 @@
 | 177 | 项目页主机 CPU 实时占用与时间线折线 | `collect._host_cpu`、`collect._add_hourly` | [→](concepts/worker.md#c177) |
 | 178 | 主机分类、传输模式 | `config.TRANSPORT_MODES` / `host_transport` / `is_agent` / `host_platform` / `host_share` / `share_host` / `is_standalone` / `host_owner` / `is_personal_host` / `is_public_standalone` / `host_shared_users` / `host_kind` / `host_ssh_key` / `home_key` / `shell_path` | [→](concepts/worker.md#c178) |
 | 179 | 独立主机目录防污染边界 | `worker.pure.sensitive_root_reason` / `rewrite_queue_env` / `external_run_dirs` / `standalone_root_inside` / `standalone_root_hint` / `project_fence_paths` / `realpath_user_prefix` / `user_fence_inside` / `standalone_project_root` | [→](concepts/worker.md#c179) |
-| 180 | 临时主机 | `ephemeral.py`、`users._ended_view` | [→](concepts/colab.md#c180) |
+| 180 | 临时主机 | `ephemeral.py`、`labmon_ephemeral._LogTailer` / `_read_log_chunk`、`users._ended_view` | [→](concepts/colab.md#c180) |
 | 181 | GPU 主机的保底 CPU 核 | worker `job_ngpu`、`snap_ngpus`、`gpu_cpu_reserve` | [→](concepts/worker.md#c181) |
 | 182 | 独立主机跨机历史转送与隔离 | `overview._keep_usage` / `overview._hist_payload` / `worker_history.resource_history` | [→](concepts/worker.md#c182) |
 | 183 | 临时盘与工作盘准入闸门（含滞回） | `worker/measure.py` `tmp_limits` / `MeasureMixin.disk_events` | [→](concepts/worker.md#c183) |
