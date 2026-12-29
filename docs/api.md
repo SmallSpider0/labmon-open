@@ -226,7 +226,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 
 ### Colab 池物理租约与任务槽位
 
-池主通过 `POST /api/colab/pools/<pid>/config` 设置热卡空闲释卡时长 `idle_release_s`，取 0–86400 的整数秒，越界回 400。新池默认 600 秒，已有池保留原值，省略字段不修改。0 表示空闲即释卡，手工收编的卡在首次租约前至少保留 900 秒。
+池主通过 `POST /api/colab/pools/<pid>/config` 设置热卡空闲释卡时长 `idle_release_s`，取 0–86400 的整数秒，越界回 400。新池默认 3600 秒（1 小时），已有池保留原值，省略字段不修改。0 表示空闲即释卡，手工收编的卡在首次租约前至少保留 900 秒。
 
 池主通过 `POST /api/colab/pools/<pid>/config` 设置 `pack_policy`。新池和缺字段的旧池默认 `pool`，同池成员可共享容器和显卡。`same_user` 要求所有槽的提交者相同，`off` 限单卡单任务。省略保持原值，非法值回 400，非池主改动回 403。池列表、详情、配置响应、供给视图和总览在顶层返回该字段。只影响后续预约，不中断在跑任务，也不重置并发探测。
 

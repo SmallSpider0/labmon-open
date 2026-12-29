@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "total": 696,
+  "total": 698,
   "groups": {
     "announcements": {"domain": "全站公告横幅与管理抽屉", "count": 9},
     "archive": {"domain": "项目归档、恢复与侧栏入口", "count": 6},
@@ -19,7 +19,7 @@
     "maintenance": {"domain": "运维代操作入口、三步抽屉与追踪", "count": 7},
     "manage": {"domain": "项目管理抽屉、登记分组与配置", "count": 19},
     "mobile": {"domain": "窄屏防溢出、表格卡片化与导航", "count": 19},
-    "overview": {"domain": "工作台路由、抽屉与总览业务回归", "count": 295},
+    "overview": {"domain": "工作台路由、抽屉与总览业务回归", "count": 297},
     "per_host": {"domain": "清单单机并发上限提示与调并发", "count": 3},
     "pool_limit": {"domain": "共有池单格任务时长上限与四态徽标", "count": 4},
     "project": {"domain": "项目页区块、KPI、任务表与刷新", "count": 104},
@@ -307,6 +307,7 @@
     {"id": "overview:90845ba7ec", "g": "overview", "n": "#1902 总览新手清单可选第 4 行接入自有主机、总览横幅去重与 4 步大卡步骤 1 补入口"},
     {"id": "overview:861e91aea2", "g": "overview", "n": "#1915 轮询瞬时错误分类：502/504/重启 503 静默宽限与温和升级、304 复位、时间超阈值升级、401/403 与非重启 503 及写请求即时报错"},
     {"id": "overview:58f924f224", "g": "overview", "n": "#1991 管理员成员角色识别、grab_attention 按钮分级、自动同步未就绪与低余额保护线警示"},
+    {"id": "overview:bc07ad1e8c", "g": "overview", "n": "#2002 Colab 热卡保留外提主区、默认 3600s、预设/自定义换算、0 值警示与中英文回归"},
     {"id": "overview:335f568030", "g": "overview", "n": "#23 人的用量合计取看板按完整用量算的 puse（含已归档、卡上不列的项目），不只加卡上列着的几行"},
     {"id": "overview:9da10dcf84", "g": "overview", "n": "#23 份额按人：几个人在用卡时调度卡按人分组、应得按人均分再按权重分，排位解释先比人；只有一人时照旧"},
     {"id": "overview:d0456efbcf", "g": "overview", "n": "#241/#395 补齐前端实用入口：我的 Colab 近期用量、本地工作盘清理、单机指令撤销与普通用户空态导航"},

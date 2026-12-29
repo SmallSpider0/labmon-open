@@ -186,7 +186,7 @@
   "tip_colab_guard_p3": "Alerts on 2 sync errors or 60s stall.",
   "tip_colab_policy_def": "Packs by free resources and par=. Same user+project shares inputs; logs split.",
   "tip_colab_policy_p1": "Set vram= or have history to pack; excl=gpu claims the whole GPU.",
-  "tip_colab_policy_p2": "Supports job timeout; idle 0 releases immediately.",
+  "tip_colab_policy_p2": "Sets default job timeout (360 min if unset).",
   "tip_colab_cu_guard_def": "Pool limits are soft: pause new jobs only, never stop running ones.",
   "tip_colab_cu_guard_p1": "Shared GPUs split evenly; floor and 7d cap block new jobs only.",
   "tip_colab_cu_guard_p2": "CLI max_cu= warns at 80% and saves checkpoints then stops at 100%.",

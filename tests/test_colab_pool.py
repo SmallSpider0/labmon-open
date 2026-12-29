@@ -1060,7 +1060,7 @@ class ColabPoolCapsScopeAndHttpTest(MediumTest):
 
     def test_idle_release_default_and_saved_value(self):
         pool = CLP.ensure_pool("alice", t=T0)
-        self.assertEqual(pool["idle_release_s"], 600)
+        self.assertEqual(pool["idle_release_s"], 3600)
         owner = _ident("alice")
         CLP.update_pool_config(pool["pool_id"], {"idle_release_s": 300}, who=owner, t=T0 + 1)
         CLP.update_pool_config(pool["pool_id"], {"max_concurrent": 2}, who=owner, t=T0 + 2)

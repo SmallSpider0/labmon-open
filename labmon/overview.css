@@ -3459,6 +3459,7 @@ body.more-open { overflow: hidden; }
 .colab-adv-sec + .colab-adv-sec { padding-top: 10px; border-top: 1px solid color-mix(in srgb, var(--line) 75%, transparent); }
 .colab-adv-sec-hd { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
 .colab-adv-num-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; align-items: start; }
+.colab-adv-num-grid.is-one { grid-template-columns: minmax(0, 1fr); max-width: 260px; }
 .colab-adv-num-grid.is-two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .colab-legacy-note { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; padding: 7px 10px; border: 1px dashed var(--line); border-radius: 7px; background: var(--card); }
 .colab-num-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
@@ -3576,6 +3577,15 @@ body.more-open { overflow: hidden; }
 .colab-cap-desc { flex: 1 1 auto; min-width: 0; line-height: 1.45; overflow-wrap: anywhere; }
 .colab-cap-probe { padding: 6px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); line-height: 1.4; overflow-wrap: anywhere; }
 .colab-cap-probe.is-warn { border-color: color-mix(in srgb, var(--warn) 45%, var(--line)); color: var(--warn); }
+.seg.form-seg.colab-keep-seg { flex-wrap: wrap; width: 100%; }
+.seg.form-seg.colab-keep-seg button { flex: 1 1 auto; white-space: nowrap; padding: 5px 8px; font-size: 12.5px; }
+.colab-keep-custom { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.seg.colab-keep-unit { flex: none; }
+.seg.colab-keep-unit button { padding: 4px 10px; font-size: 12px; white-space: nowrap; }
+.colab-keep-in { width: 96px; max-width: 100%; min-width: 0; }
+.colab-keep-warn-slot:empty { display: none; }
+.colab-keep-warn { color: var(--warn); font-size: 12px; line-height: 1.4; font-weight: 500; }
+.colab-keep-note { font-size: 11.5px; color: var(--muted); line-height: 1.45; overflow-wrap: anywhere; }
 /* #1184/#1229 Colab 双角色等高分流、极简分步上手清单与轻量状态横幅（参考 Vercel/Linear/Modal/GitHub，单层细线分隔，零盒套盒、零虚线框、零像素 flex-basis） */
 .colab-top-acts { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; max-width: 100%; }
 .colab-queue-empty { display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap; }
