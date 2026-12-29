@@ -1075,7 +1075,7 @@ function directoryDrawer(d) {
   const tabs = u && n ? `<nav class="ftabs drawer-tabs" aria-label="${esc(t("member.dir_tabs_aria"))}">${[t("member.dir_tab_account"), t("member.dir_tab_usage")].map((label, i) =>
     `<a class="ftab${i === Number(Boolean(usage)) ? " on" : ""}" href="${esc(paths[i])}"${i === Number(Boolean(usage)) ? ' aria-current="page"' : ""}>${esc(label)}</a>`).join("")}</nav>` : "";
   if (d.section === "account" && !u && !L && ACC.load.users) {
-    return dHead(pfav(n), esc(n), "") + `<div class="db"><div class="empty">${esc(t("member.dir_loading_account"))}</div></div>`;
+    return dHead(pfav(n), esc(n), "") + `<div class="db"><div class="card empty">${esc(t("member.dir_loading_account"))}</div></div>`;
   }
   const error = ME?.scopes.includes("admin") && ACC.loadError.users;
   const linkError = accErr(error);

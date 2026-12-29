@@ -3105,7 +3105,7 @@ function colabCuDrawer(pid) {
   const p = colabPoolsList().find(x => x.pool_id === pid);
   if (!p) {
     return dHead(`<span class="fav">${icon("dash")}</span>`, esc(t("colab.hd_cu_detail")), esc(pid))
-      + `<div class="db"><div class="empty">${esc(t("colab.cu_drw_empty"))}</div></div>`
+      + `<div class="db"><div class="card empty">${esc(t("colab.cu_drw_empty"))}</div></div>`
       + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>${esc(t("common.close"))}</button></div></footer>`;
   }
   const isOwner = !!p.is_owner;

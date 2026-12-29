@@ -2601,7 +2601,7 @@ function colabDriveDrawer(pid) {
   const p = raw.find(x => x && x.pool_id === pid);
   if (!p) {
     return dHead(`<span class="fav">${icon("cloud")}</span>`, esc(t("member.sh_db_colab_drive")), esc(pid))
-      + `<div class="db"><div class="empty">${esc(t("disk.drive_drw_empty"))}</div></div>`
+      + `<div class="db"><div class="card empty">${esc(t("disk.drive_drw_empty"))}</div></div>`
       + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>${esc(t("common.close"))}</button></div></footer>`;
   }
   const titleTxt = p.is_owner ? t("disk.drive_drw_title_owner") : t("member.sh_db_colab_drive");
@@ -2804,14 +2804,14 @@ function diskDrawer(d) {
         + `<div class="db">${dSec(t("disk.drw_summary"), nodeBody)}</div>${foot}`;
     }
     return dHead(`<span class="fav" style="background:${DKC(owner?.name || name)};color:var(--on-acc,#fff)">${icon("db")}</span>`, esc(name || t("disk.drw_default_title")), esc(sub))
-      + `<div class="db"><div class="empty">${esc(t("disk.drw_node_not_found"))}</div></div>${foot}`;
+      + `<div class="db"><div class="card empty">${esc(t("disk.drw_node_not_found"))}</div></div>${foot}`;
   }
   if (domObj?.kind === "local") {
     return dHead(`<span class="fav" style="background:${diskOwnerColor(name, true)};color:var(--on-acc,#fff)">${icon("db")}</span>`, esc(name ? t("disk.drw_named_title", {name}) : t("disk.drw_default_title")), esc(sub))
-      + `<div class="db"><div class="empty">${esc(t("disk.drw_local_note"))}</div></div>${foot}`;
+      + `<div class="db"><div class="card empty">${esc(t("disk.drw_local_note"))}</div></div>${foot}`;
   }
   if (!K?.df) {
-    return dHead(`<span class="fav">${icon("db")}</span>`, esc(name || t("disk.drw_default_title")), esc(sub)) + `<div class="db"><div class="empty">${esc(t("disk.drw_no_data"))}</div></div>`;
+    return dHead(`<span class="fav">${icon("db")}</span>`, esc(name || t("disk.drw_default_title")), esc(sub)) + `<div class="db"><div class="card empty">${esc(t("disk.drw_no_data"))}</div></div>`;
   }
   const canEdit = isAdm && !(LIVE && ME && !ME.admin);
   const kpis = owner ? `<div class="kpis stg-drw-kpis">

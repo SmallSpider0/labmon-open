@@ -2,7 +2,7 @@
 "use strict";
 
 module.exports = function register(ctx) {
-  const {t, ta, ok, has, run, el, ovCtx, accCtx, pjCtx, page, app, ADMIN_ME, USER_ME, PUB_ME, J, clean} = ctx;
+  const {t, ta, ok, has, run, el, ovCtx, accCtx, pjCtx, page, app, fs, path, ADMIN_ME, USER_ME, PUB_ME, J, clean} = ctx;
   const OV = J("overview_auth_scope.json");
   const PJ_M = J("project_maintenance_ro.json");
   const EV_M = J("events_maintenance.json");
@@ -158,7 +158,9 @@ module.exports = function register(ctx) {
     aEmpty.fetch = fEmpty.fn;
     page(aEmpty, "#/p/proj-amy/maintenance");
     await flush(); await flush(); await flush();
-    has(el(aEmpty, "drwp").innerHTML, "没有可代为重跑的失败任务");
+    const emptyHtml = el(aEmpty, "drwp").innerHTML;
+    has(emptyHtml, "没有可代为重跑的失败任务");
+    has(emptyHtml, 'class="card empty"', "运维代操作抽屉空态必须使用 .card.empty 卡片容器");
 
     // 2) unknown (502) → 禁重试，只保留原 operation_id + 查询当前状态
     let statusRes = {body: null, status: 200};
@@ -348,5 +350,38 @@ module.exports = function register(ctx) {
     const pmTip = run(pgEn, 'projectMaintenanceMarks(EV).map(x => x.tip).join("\\n")');
     has(pmTip, "Admin retry");
     ok(!HAN.test(pmTip), "英文时间线标记提示存在中文残留：" + pmTip);
+  });
+
+  t("maintenance", "抽屉空态与 .card.empty 留白不贴边回归（#1897）", () => {
+    const css = fs.readFileSync(path.join(__dirname, "../../../labmon/overview.css"), "utf8");
+    const emptyIdx = css.search(/^\.empty\s*\{/m);
+    const cardEmptyMatch = css.match(/^\.card\.empty\s*\{([^}]*)\}/m);
+    ok(emptyIdx >= 0 && cardEmptyMatch, "overview.css 必须定义 .empty 与权重更高的 .card.empty");
+    ok(cardEmptyMatch.index > emptyIdx, ".card.empty 必须排在 .empty 之后防止被覆盖");
+    const padMatch = cardEmptyMatch[1].match(/padding:\s*([0-9.]+)px\s+([0-9.]+)px/);
+    ok(padMatch && Number(padMatch[1]) >= 10 && Number(padMatch[2]) >= 12, `.card.empty 必须有舒适的上下左右内边距，实际：${cardEmptyMatch[1]}`);
+    has(css, ".card.empty > .rn-err:first-child { margin-top: 0; }", ".card.empty 首行 .rn-err 应清零上边距");
+    has(css, ".card.empty > .rn-err + .btn { margin-top: 8px; }", ".card.empty 内 .rn-err 与按钮间应保留间距");
+
+    const scopeMatch = css.match(/^\.maint-scope\s*\{([^}]*)\}/m);
+    ok(scopeMatch, "overview.css 必须定义 .maint-scope");
+    const scopePad = scopeMatch[1].match(/padding:\s*([0-9.]+)px\s+([0-9.]+)px/);
+    ok(scopePad && Number(scopePad[2]) === Number(padMatch[2]), `.maint-scope 左右内边距应与 .card.empty 对齐（${padMatch[2]}px），实际：${scopeMatch[1]}`);
+    has(scopeMatch[1], "border-radius: 10px;", ".maint-scope 圆角应与 .card.empty 一致");
+
+    const smBlocks = css.match(/@media\s*\(max-width:\s*640px\)\s*\{[\s\S]*?\n\}/g) || [];
+    const smSingle = css.match(/@media\s*\(max-width:\s*640px\)\s*\{\s*\.card\.empty\s*\{\s*padding:\s*([0-9.]+)px\s+([0-9.]+)px;\s*\}\s*\}/);
+    ok(smSingle && Number(smSingle[1]) >= 10 && Number(smSingle[2]) >= 12, "窄屏 .card.empty 应保持舒适的上下左右内边距");
+    ok(smBlocks.some(b => b.includes(`.maint-scope { padding: `) && b.includes(` ${smSingle[2]}px;`)), "窄屏 .maint-scope 左右内边距应与 .card.empty 对齐");
+
+    const jsDir = path.join(__dirname, "../../../labmon/overview_js");
+    for (const f of fs.readdirSync(jsDir).filter(x => x.endsWith(".js")).sort()) {
+      const src = fs.readFileSync(path.join(jsDir, f), "utf8");
+      ok(!/<div class="db">\s*(?:\$\{[^}]*\?\s*)?<div class="empty">/.test(src), `${f} 抽屉 .db 内不得直接放裸 <div class="empty">，应统一用 <div class="card empty">`);
+    }
+    const fleetSrc = fs.readFileSync(path.join(jsDir, "fleet.js"), "utf8");
+    ok(!/<div class="db">[^\n]*<div class="card"><div class="empty">/.test(fleetSrc), "fleet.js 抽屉 .db 内应直接使用 <div class=\"card empty\">");
+    const accSrc = fs.readFileSync(path.join(jsDir, "account.js"), "utf8");
+    ok(!/return head \+ `<div class="db">\$\{err \|\|/.test(accSrc), "account.js sharedDrawer 空态不得直接塞裸文本进 .db");
   });
 };
