@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import closing, contextmanager
 import http.client
 import json
 import os
+import sqlite3
 import sys
 from pathlib import Path
 from unittest import mock
@@ -166,6 +168,174 @@ class RecordsViewUnitTest(SmallTest):
         c_only, v_only = Counter(), Counter()
         self.assertEqual(RC.records(view="report", q="alpha", out_cats=c_only, out_views=v_only, cats_only=True), [])
         self.assertEqual((c_only["report"], v_only["all"]), (1, 22))
+
+
+class RecordBucketsTest(SmallTest):
+    """用真实 SQLite 语句验证命中和回退，逐行统计作为独立对照。"""
+
+    base = 20300 * 86400
+
+    def setUp(self):
+        self.root = FX.isolated(self)
+        with RC._CAT_LOCK:
+            RC._CAT_ACC.clear()
+
+    @contextmanager
+    def trace_reads(self):
+        statements = []
+        read = DB._read_conn
+
+        @contextmanager
+        def trace(path):
+            with read(path) as conn:
+                conn.set_trace_callback(statements.append)
+                try:
+                    yield conn
+                finally:
+                    conn.set_trace_callback(None)
+
+        with mock.patch.object(DB, "_read_conn", trace):
+            yield statements
+
+    def check_counts(self, since=0, view="all", *, groups=0, scans=None):
+        fast, slow = (Counter(), Counter()), (Counter(), Counter())
+        with self.trace_reads() as statements, mock.patch.object(DB, "record_rows", wraps=DB.record_rows) as spy:
+            RC.records(since=since, view=view, out_cats=fast[0], out_views=fast[1], cats_only=True)
+        RC.records(since=since, view=view, out_cats=slow[0], out_views=slow[1], see=lambda e: True)
+        self.assertEqual(fast, slow)
+        self.assertEqual(sum("GROUP BY" in sql.upper() for sql in statements), groups)
+        if scans is not None:
+            self.assertEqual(spy.call_count, scans)
+        return spy.call_args_list
+
+    def test_warm_windows_and_appends(self):
+        t = self.base
+        with DB.write_transaction():
+            pass
+        self.check_counts(groups=2)
+        DB.append_events([dict(t=t + 10, kind="config")])
+        self.check_counts(scans=1)
+        DB.keep_hostlog("h1", [dict(t=t + 20, kind="wait")], t=t + 20)
+        self.check_counts(scans=1)
+        DB.append_events([dict(t=t + 30, kind="failed"), dict(t=t + 86400, kind="config")])
+        DB.keep_hostlog("h1", [dict(t=t + 40, kind="dep"), dict(t=t + 86401, kind="gate")], t=t + 86401)
+        calls = self.check_counts(scans=2)
+        self.assertEqual([c.kwargs["after"] for c in calls], [1, 1])
+        for since in (0, t, t + 10, t + 10.5, t + 20, t + 86401, 0):
+            for view in ("key", "all"):
+                self.check_counts(since, view, scans=0)
+
+    def test_host_delta_uses_primary_key_range(self):
+        t = self.base
+        DB.append_events([dict(t=t + i, host="h1", kind="config") for i in (1, 2)])
+        DB.keep_hostlog("h1", [dict(t=t + i, kind="dep") for i in (1, 2)], t=t + 2)
+        for table in DB.REC_TABLES:
+            with self.trace_reads() as statements:
+                rows = DB.record_rows(table, host="h1", after=1, upto=2)
+            self.assertEqual(len(rows), 1)
+            sql, = [sql for sql in statements if "e.payload" in sql]
+            with DB._read_conn(DB.db_path()) as reader:
+                plans = [r[-1] for r in reader.execute("EXPLAIN QUERY PLAN " + sql)]
+            self.assertIn("INTEGER PRIMARY KEY", plans[0])
+            self.assertIn("rowid>?", plans[0])
+
+    def test_backfill_unloaded_day(self):
+        t = self.base
+        DB.append_events([dict(t=t - 20, kind="config"), dict(t=t + 10, kind="dep")])
+        self.check_counts(t, groups=2, scans=1)
+        DB.append_events([dict(t=t - 10, kind="failed"), dict(t=t + 86400, kind="gate")])
+        self.check_counts(t, scans=1)
+        calls = self.check_counts(scans=1)
+        self.assertEqual(calls[0].kwargs["day"], t // 86400 - 1)
+        self.check_counts(scans=0)
+
+    def test_retention_and_wait_compaction(self):
+        t = self.base
+        DB.append_events([dict(t=t, kind="config")])
+        DB.keep_hostlog("h1", [dict(t=t + i, kind="wait", project="p1", why="等待") for i in range(3)], t=t + 3)
+        self.check_counts(groups=2)
+        acc = next(iter(RC._CAT_ACC.values()))
+        for opts in (dict(keep_s=5), dict(kind_keep_s=((("failed",), 5),))):
+            t += 10
+            DB.append_events([dict(t=t, kind="failed" if "keep_s" in opts else "config")], t=t, **opts)
+            self.check_counts(groups=1)
+        self.assertEqual(acc.vers["events"][1], 2)
+        DB.keep_hostlog("h1", [], t=t + 2 * 86400, keep_s=30 * 86400)
+        self.check_counts(groups=1)
+        self.assertEqual(sum(acc.day_n["hostlog"].values()), 1)
+        DB.keep_hostlog("h1", [], t=t + 31 * 86400, keep_s=30 * 86400)
+        self.check_counts(groups=1)
+        self.assertEqual(acc.vers["hostlog"][1], 2)
+        self.check_counts(scans=0)
+
+    def test_other_connection_and_deletion_during_scan(self):
+        t = self.base
+        DB.append_events([dict(t=t, kind="config")])
+        self.check_counts(groups=2)
+        with closing(sqlite3.connect(DB.db_path(), isolation_level=None)) as conn:
+            row = dict(t=t + 1, kind="dep")
+            conn.execute("INSERT INTO events(t,kind,payload) VALUES(?,?,?)", (row["t"], row["kind"], json.dumps(row)))
+            self.check_counts(groups=1)
+            conn.execute("DELETE FROM events WHERE id=(SELECT MAX(id) FROM events)")
+            self.check_counts(groups=1)
+            DB.append_events([dict(t=t + 2, kind="config")])
+            read = DB.record_rows
+
+            def race(table, **kw):
+                if kw["after"]:
+                    DB.append_events([dict(t=t + 20, kind="failed")], keep_s=5, t=t + 20)
+                return read(table, **kw)
+
+            with mock.patch.object(DB, "record_rows", side_effect=race):
+                self.check_counts(groups=2)
+            self.check_counts(scans=0)
+            conn.execute("DELETE FROM events")
+            self.check_counts(groups=1)
+            self.check_counts(scans=0)
+
+    def test_versions_and_rows_share_read_snapshot(self):
+        t = self.base
+        DB.append_events([dict(t=t, kind="config")])
+        original = DB._record_ver
+        writes = []
+
+        def append_after_version(conn, table):
+            ver = original(conn, table)
+            if table == "events":
+                writes.append(DB.append_events([dict(t=t + len(writes) + 1, kind="failed")]))
+            return ver
+
+        with mock.patch.object(DB, "_record_ver", side_effect=append_after_version):
+            versions = {}
+            _, tabs = DB.record_days(out_vers=versions)
+            self.assertEqual(versions["events"][2], 1)
+            self.assertEqual(tabs["events"], (1, {t // 86400: 1}))
+            rows = DB.record_rows("events", upto=3, out_vers=versions)
+            self.assertEqual(versions["events"][2], 2)
+            self.assertEqual(len(rows), 2)
+        self.assertEqual(writes, [1, 1])
+        self.assertEqual(len(DB.record_rows("events", upto=3)), 3)
+
+    def test_state_switch_and_rebuild(self):
+        def seed(kind):
+            DB.append_events([dict(t=self.base, kind=kind)])
+
+        seed("config")
+        self.check_counts(groups=2)
+        other = {"LABMON_STATE": str(self.root / "other")}
+        with mock.patch.dict(os.environ, other):
+            self.check_counts(scans=0)
+            seed("wait")
+            self.check_counts(groups=2)
+        self.check_counts(groups=2)
+        with mock.patch.dict(os.environ, other):
+            self.check_counts(groups=2)
+        self.check_counts(groups=2)
+        DB.close_all()
+        DB.db_path().unlink()
+        seed("failed")
+        self.check_counts(groups=2)
+        self.check_counts(scans=0)
 
 
 class RecordsHttpPrivacyAndCacheTest(MediumTest):

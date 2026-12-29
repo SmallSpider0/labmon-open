@@ -5,13 +5,13 @@
 """
 from __future__ import annotations
 
+from array import array
 from collections import Counter
 from collections.abc import Iterable
 import json
 import re
 import threading
 import time
-import typing
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional, Pattern, Protocol, TypedDict, cast
@@ -34,13 +34,6 @@ class _ProjectedFilter(Protocol):
     fields: tuple[str, ...]
 
     def __call__(self, event: _Event, /) -> bool: ...
-
-
-# issue_watch 也在 3.8 导入本模块，新版 typing 符号只用于延迟求值的注解。
-class _ScanRange(TypedDict):
-    after: int
-    upto: int
-    day: typing.NotRequired[int]
 
 
 class _ReportHeader(TypedDict):
@@ -680,29 +673,90 @@ def events_sig() -> DB.CacheSignature:
     return DB.events_sig()
 
 
+class _CatDay:
+    """完整 UTC 日的预筛行数与各投影的时间戳，滑动边界只需比较当天的时间。"""
+    __slots__ = ("n", "times")
+
+    def __init__(self) -> None:
+        self.n = 0
+        self.times: dict[str, array] = {}
+
+
+class _RecordsChanged(Exception):
+    """分段读取期间发生删除或换库，丢弃本轮结果。"""
+
+
 class _CatAcc:
-    """一组筛选条件（host、who、看的人读哪几个字段）下记录分类计数的增量累加（#639、#1577）：
-    按表、按完整 UTC 日存 [这一天过了 SQL 预筛的行数, {投影: 条数}]，投影是看的人筛选要读的那几个字段（JSON 串）；
-    total 是已加载各天之和，proj 是投影解出来的字典，full 标记该表是否已按 since=0 完整装填过全部 UTC 日。
-    新行（id 比上次大）在已加载或全量装填时逐条加进它那天；某天的行数和库里对不上（保留期删了旧行等）就重算那一天。"""
-    __slots__ = ("ident", "upto", "days", "total", "proj", "full")
+    """同一筛选的日行数覆盖全历史，days 和 total 只包含已完整加载的日桶。"""
+    __slots__ = ("ident", "vers", "day_n", "days", "total", "proj", "full")
 
     def __init__(self, ident: DB.DbIdent | None) -> None:
         self.ident = ident
-        self.upto: dict[str, int] = {}
-        self.days: dict[str, dict[int, list]] = {}
+        self.vers: DB.RecordVersions = {}
+        self.day_n: dict[str, dict[int, int]] = {}
+        self.days: dict[str, dict[int, _CatDay]] = {}
         self.total: dict[str, int] = {}
         self.proj: dict[str, _Event] = {}
         self.full: dict[str, bool] = {}
 
-    def add(self, sigs: Counter[str], sign: int) -> None:
-        for sig, n in sigs.items():
-            left = self.total.get(sig, 0) + sign * n
-            if left > 0:
-                self.total[sig] = left
-            else:
-                self.total.pop(sig, None)
-                self.proj.pop(sig, None)
+    def drop(self, bucket: _CatDay) -> None:
+        for sig, times in bucket.times.items():
+            self.total[sig] -= len(times)
+            if not self.total[sig]:
+                del self.total[sig], self.proj[sig]
+
+    def refresh(self, table: str, ver: tuple[int, int, int], counts: dict[int, int] | None,
+                host: str | None, who: str | None, first: int, full: bool,
+                row_sig: Callable[[str | None, _Event | None, dict[str, _Event]], str | None]) -> None:
+        if self.full.get(table) and self.vers.get(table) == ver:
+            return
+        days = self.days.setdefault(table, {})
+        day_n = self.day_n.setdefault(table, {})
+        last = self.vers[table][2] if table in self.vers else 0
+        top = ver[2]
+        if self.full.get(table):
+            first = 0
+
+        def scan(after: int, day: int | None = None) -> None:
+            seen: DB.RecordVersions = {}
+            times: list[float] = []
+            rows = DB.record_rows(table, host=host, who=who, after=after, upto=top, day=day,
+                                  out_vers=seen, out_times=times)
+            cur = seen.get(table)
+            if not cur or cur[1] != ver[1] or cur[2] < top or DB.db_ident() != self.ident:
+                raise _RecordsChanged
+            for (d, stem, e), ts in zip(rows, times):
+                if day is None:
+                    # 旧日未加载时只能累加行数；新日的全部行都在本次增量里。
+                    load = d in days or (d >= first and d not in day_n)
+                    day_n[d] = day_n.get(d, 0) + 1
+                    if not load:
+                        continue
+                if d not in days:
+                    days[d] = _CatDay()
+                bucket = days[d]
+                bucket.n += 1
+                sig = row_sig(stem, e, self.proj)
+                if sig is not None:
+                    if sig not in bucket.times:
+                        bucket.times[sig] = array("d")
+                    bucket.times[sig].append(ts)
+                    self.total[sig] = self.total.get(sig, 0) + 1
+
+        # 回退时也先计入新增行，再核对日行数，避免同日等量删增漏掉变化。
+        if top > last and (table in self.vers or full):
+            scan(last)
+        if counts is not None:
+            self.day_n[table] = day_n = counts
+            for d in list(days):
+                if days[d].n != day_n.get(d):
+                    self.drop(days.pop(d))
+        for d in day_n:
+            if d >= first and d not in days:
+                scan(0, d)
+        self.vers[table] = ver
+        if full:
+            self.full[table] = True
 
 
 _CAT_ACC: dict[tuple, _CatAcc] = {}
@@ -715,13 +769,11 @@ def _cat_counts(host: str | None, who: str | None, name: re.Pattern[str] | str |
     """records(out_cats=… / out_views=…) 不带 q 时的分类与主视图增量计数（#639、#939、#1577）：
     结果与逐行扫一遍完全相同，且分类与主视图计数共用同一可见性函数 see(e)，严禁泄露不可见主机或项目条数。
     滑动窗口 days=1/7/30 与 since=0 共享同一套按 (host, who, see.fields) 索引的完整 UTC 日桶缓存：
-    完整 UTC 日直接从日桶累加，仅对 since 落入的那一个边界半天按精确时间范围在锁外补算，避免每分钟冷扫并挤爆 LRU。
+    完整 UTC 日按投影条数累加，边界日按时间戳精确筛选。
     返回 (cats_counter, views_counter)：cats 按当前 view 统计各分类条数，views 统计各主视图总条数。"""
     keys = tuple(dict.fromkeys(("kind", *see.fields))) if see is not None else ("kind",)
     akey = (host, who, keys)
     bd = int(since // 86400) if since > 0 else 0
-    exact_day = since <= 0 or since == bd * 86400
-    full_min = bd if exact_day else (bd + 1)
     out_c: Counter[str] = Counter()
     out_v: Counter[str] = Counter()
 
@@ -746,87 +798,36 @@ def _cat_counts(host: str | None, who: str | None, name: re.Pattern[str] | str |
                 if view_matches(k, view):
                     out_c[cat_of(k)] += n
 
-    partial_jobs: list[tuple[str, int]] = []
-    with _CAT_LOCK:                                       # 取库里各天行数与更新累加在同一把锁里：两个请求不会拿新旧两份快照交叉改同一份累加
-        ident, tabs = DB.record_days(since=0.0, host=host, who=who)
+    with _CAT_LOCK:
         acc = _CAT_ACC.pop(akey, None)
-        if acc is None or acc.ident != ident:
-            acc = _CatAcc(ident)
-        _CAT_ACC[akey] = acc                              # 放到最后（最近用过），超了丢最早的
+        while True:
+            vers: DB.RecordVersions = {}
+            ident, tabs = DB.record_days(host=host, who=who, known_ident=acc.ident if acc else None,
+                                         known=acc.vers if acc else None, out_vers=vers)
+            if acc is None or acc.ident != ident:
+                acc = _CatAcc(ident)
+            try:
+                for table, ver in vers.items():
+                    counts = tabs[table][1] if table in tabs else None
+                    acc.refresh(table, ver, counts, host, who, bd, since <= 0, _row_sig)
+                break
+            except _RecordsChanged:
+                acc = None
+        _CAT_ACC[akey] = acc
         while len(_CAT_ACC) > _CAT_ACC_MAX:
             _CAT_ACC.pop(next(iter(_CAT_ACC)))
-
-        def scan(table: str, *, keep_days: set[int] | None = None, **kw: typing.Unpack[_ScanRange]) -> dict[int, list]:
-            got: dict[int, list] = {}
-            for d, stem, e in DB.record_rows(table, since=0.0, host=host, who=who, **kw):
-                if keep_days is not None and d not in keep_days:
-                    continue
-                b = got.setdefault(d, [0, Counter()])
-                b[0] += 1
-                sig = _row_sig(stem, e, acc.proj)
-                if sig is not None:
-                    b[1][sig] += 1
-            return got
-
-        for table, (top, day_n) in tabs.items():
-            days = acc.days.setdefault(table, {})
-            last = acc.upto.get(table, 0)
-            is_full = acc.full.get(table, False)
-            if last == 0 and since <= 0:
-                if top > 0:
-                    for d, (n, sigs) in scan(table, after=0, upto=top).items():
-                        b = days.setdefault(d, [0, Counter()])
-                        b[0] += n
-                        b[1].update(sigs)
-                        acc.add(sigs, 1)
-                acc.upto[table] = top
-                acc.full[table] = True
-            elif top > last:
-                if last > 0 and (is_full or days):
-                    keep = None if is_full else set(days)
-                    for d, (n, sigs) in scan(table, keep_days=keep, after=last, upto=top).items():
-                        b = days.setdefault(d, [0, Counter()])
-                        b[0] += n
-                        b[1].update(sigs)
-                        acc.add(sigs, 1)
-                acc.upto[table] = top
-            for d in [d for d in days if d not in day_n]:
-                acc.add(days.pop(d)[1], -1)
-            for d, n in day_n.items():
-                if d < full_min:
-                    continue
-                b = days.get(d)
-                if b is not None and b[0] == n:
-                    continue
-                if b is not None:
-                    acc.add(b[1], -1)
-                nb = scan(table, after=0, upto=top, day=d).get(d) or [0, Counter()]
-                days[d] = nb
-                acc.add(nb[1], 1)
-            if since <= 0:
-                acc.full[table] = True
-            elif not exact_day and bd in day_n and top > 0:
-                partial_jobs.append((table, top))
         if since <= 0:
             _tally_counts(acc.total, acc.proj)
         else:
-            full_sigs: Counter[str] = Counter()
-            for table, (_, day_n) in tabs.items():
-                days = acc.days.get(table) or {}
-                for d in day_n:
-                    if d >= full_min and d in days:
-                        full_sigs.update(days[d][1])
-            _tally_counts(full_sigs, acc.proj)
-    if partial_jobs:
-        partial_sigs: Counter[str] = Counter()
-        partial_proj: dict[str, _Event] = {}
-        for table, top in partial_jobs:
-            for _, stem, e in DB.record_rows(table, since=since, host=host, who=who, after=0, upto=top, day=bd):
-                sig = _row_sig(stem, e, partial_proj)
-                if sig is not None:
-                    partial_sigs[sig] += 1
-        if partial_sigs:
-            _tally_counts(partial_sigs, partial_proj)
+            selected: Counter[str] = Counter()
+            for days in acc.days.values():
+                for d, bucket in days.items():
+                    if d >= bd:
+                        for sig, times in bucket.times.items():
+                            n = len(times) if d > bd or since == bd * 86400 else sum(t >= since for t in times)
+                            if n:
+                                selected[sig] += n
+            _tally_counts(selected, acc.proj)
     return out_c, out_v
 
 
