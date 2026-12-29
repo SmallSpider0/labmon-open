@@ -215,7 +215,7 @@ def fetch(h: dict, timeout: int = 60, *, status_only: bool = False) -> tuple[str
         stdin_data = None
         put = ""
     n = 3000 if (h.get("usage_catchup") or not DB.has_usage(h["id"])) else 60
-    # 服务租约（#163）：先续约，$lok 为 0（这一刻租约是这台看板服务的）才写 put；读回的租约作为倒数第二段带回（collect 交给 lease.decide）
+    # 只有持锁确认租约的退出码为 0，才写 put。加锁失败也要将读数带回，供 lease.decide 降为备用。
     lz = LS.remote_sh(h, h["lease"]) if h.get("lease") else "lease=; lok=0; "
     ix_cmd = "" if host_caps(h).home[0] == "local" else f"m=$(stat -c %Y {ix} 2>/dev/null || stat -f %m {ix} 2>/dev/null); echo \"$m\"; [ -n \"$m\" ] && [ \"$m\" != {DK.seen(storage.storage_domain_id(h) or DK.LEGACY_DOMAIN)} ] && cat {ix}; "
     remote = (f"{lz}put=; {put}{status}tail -n 40 {d}/worker.log 2>/dev/null; "
@@ -1722,7 +1722,7 @@ def _gather_hosts(hcfg: dict, put: _Put, use_ssh: bool, old: dict, t: float) -> 
     # 首轮只读 SSH 文本，随后还会往同一字典填入 Agent 的结构化回包。
     lan, got = cast("tuple[L._LanState, _Readings]", L.gather(by_lease, fetch, lambda k: LK.needs_lan(by_lease[k]), t) if by_lease else ({"ok": True, "since": None}, {}))
     readings = {home: [lease_part(cast(str | None, got[h["id"]][0])) for h in g] for home, g in homes.items()}
-    if LS.decide(readings, list(homes), t) != "primary":   # 租约在别人手里（#163）：这一轮到此为止，先确认主租约再碰不参与仲裁的独立主机
+    if LS.decide(readings, list(homes), t) != "primary":   # 仲裁未通过，跳过其余主机和 Agent 的下发
         reset_sent()
         return None
     if by_other_ssh:                                       # 已确认本轮持主租约后，再采集并向不参与仲裁的独立 SSH 主机下发 put（#114）
