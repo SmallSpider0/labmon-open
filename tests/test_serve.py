@@ -3429,7 +3429,7 @@ class RegsTest(_RegsFixture, LargeTest):
         self.assertEqual([(x["key"].split(":")[:3], x["projects"]) for x in w], [(["page", "move", "p1"], ["p1"])])
         self.assertIn("把 p1 在 gone 上的 1 条清单登记搬到 a（jobs/q.txt）", w[0]["msg"])
         self.assertIn("labmon worker add a ROOT JOBS --project p1", w[0]["msg"])
-        # 在跑的不让移除：按全局快照里这台的 running
+        (state_dir() / "snapshot.owner.json").unlink()  # 下方直接构造旧工作台快照
         save_json(state_dir() / "snapshot.json", {"hosts": [fake_host("a", status=fake_status(host="a", running=[running_job("x1", "p1", root=root, queue="jobs/q.txt")]))]})
         with self.assertRaises(K.ConfigError) as e:                                    # 一批里有一条在跑：整批拒绝，一条也不移除
             S.reg_rm("a", [{"root": root, "jobs": "jobs/none.txt"}, {"root": root, "jobs": "jobs/q.txt"}], project="p1")

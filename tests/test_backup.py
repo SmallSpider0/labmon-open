@@ -88,6 +88,34 @@ class DatabaseArchiveTest(SmallTest):
             self.assertEqual((root / "sub" / name).read_bytes(), source.read_bytes())
             self.assertFalse(backup._is_root_db_file(f"sub\\{name}"))
 
+    def test_snapshot_files_in_backup_and_old_archive(self):
+        tmp = fixtures.isolated(self)
+        root = store.db_path().parent
+        private = ("overview/snapshot.owner.json", "overview/snapshot.lock", "overview/.snapshot.json.tmp",
+                   "overview/.snapshot.owner.json.1234abcd.tmp", "overview/..snapshot.json.tmp.1234abcd.tmp")
+        keep = ("overview/snapshot.json", "overview/removed_regs.json", "overview/notes.tmp",
+                "sub/labmon.db.tmp", "sub/snapshot.owner.json", "overview/sub/snapshot.lock", "sub/.snapshot.json.tmp")
+        old = tmp / "old.tar.gz"
+        with tarfile.open(old, "w:gz") as tf:
+            for name in private + keep:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"{}")
+                tf.add(path, f"state/{name}")
+            tf.add(root / "overview/snapshot.json", "manifest.json")
+        with mock.patch.dict(backup.DP.RUNNING, commit="test"):
+            archive = backup.make(str(tmp))
+        with tarfile.open(archive, "r:gz") as tf:
+            names = set(tf.getnames())
+        with mock.patch.object(service, "installed", return_value=False):
+            backup.restore(old)
+        for name in private:
+            self.assertNotIn(f"state/{name}", names)
+            self.assertFalse((root / name).exists(), name)
+        for name in keep:
+            self.assertIn(f"state/{name}", names)
+            self.assertEqual((root / name).read_bytes(), b"{}")
+
     def test_standby_refuses_pending_legacy_without_migrating_or_replacing_backup(self):
         tmp = fixtures.isolated(self, primary=False)
         root = store.db_path().parent

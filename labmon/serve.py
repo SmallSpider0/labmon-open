@@ -139,6 +139,7 @@ from .health import CollectionSample, active_host_projects, status_active_projec
 from . import hostmaint as HM
 from . import lan as L
 from . import lease as LS
+from . import snapshot_owner as SO
 from . import link as LK
 from . import announcements as AN
 from . import maint as MT
@@ -169,7 +170,7 @@ from .config import STALE_S, normalize_max_job_min, ALERT_KEYS, HOSTS_LOCK, Conf
 from .records import (RECORD_VIEWS, REPORT_BATCH, REPORT_FIXED_LIMIT, REPORT_KINDS, REPORT_TRIAGE_STATUSES, ReportQuota, advance_reports,
                       events_sig, log_events, project_events_sig, project_timeline_events, records, records_sig, report, report_headers, report_summary, tell, triage_report)
 from .service import log, notify, rotate_log
-from .state import _lock as _state_lock, cache_flight, cached_json, file_sig, load_json, save_json, snapshot, state_dir, write_atomic
+from .state import cache_flight, cached_json, file_sig, load_json, snapshot, state_dir, write_atomic
 from . import store as DB
 from .util import monotonic, now as _now, remaining
 
@@ -1270,8 +1271,9 @@ class Overview(_Collector):
             start_migrate()                     # 可删（#511 迁移，2027-01-15 后可删）：持租约后后台一次迁完旧 JSONL（#641）
             MA.recover()
             deleted = self.deleted
-            snap = O.collect(self.proj_info(), write_html=False)
-            if snap is None:                    # 这一轮读出租约在别人手里：已转为备用，什么都不做
+            baseline = SO.begin_collect(is_primary=LS.primary)
+            snap = O.collect(self.proj_info(), write_html=False, baseline=baseline) if baseline else None
+            if snap is None or not LS.primary():                    # 这一轮读出租约在别人手里：已转为备用，什么都不做
                 trouble("工作台", None)
                 return "采集时已切换到备用看板"
             if deleted:
@@ -1300,6 +1302,9 @@ class Overview(_Collector):
             except (ConfigError, OSError):
                 log("定时公告推送未完成，请检查公告文件和主备状态")
             trouble("工作台", None)
+        except SO.Superseded:
+            self.wake_dirty()
+            return "已有更新的工作台快照，已安排重新采集"
         except Exception:  # noqa: BLE001 — 服务不因一次采集出错退出
             trouble("工作台", traceback.format_exc())
             log(f"全局页：采集出错\n{traceback.format_exc()}")
@@ -5288,23 +5293,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _sync_acked_no_work_overview(self, pid: str, out_dir: Path) -> None:
         """确认收起 no_work:* 提醒后即时同步全局快照中对应项目的告警摘要并失效响应缓存。"""
-        proj_snap = load_json(out_dir / "snapshot.json", None)
-        glob_path = state_dir() / "snapshot.json"
-        if isinstance(proj_snap, dict) and isinstance(proj_snap.get("alerts"), list) and glob_path.is_file():
-            summary = _project_alert_summary(proj_snap["alerts"])
-            with _state_lock(glob_path):
-                glob_snap = load_json(glob_path, None)
-                projs = glob_snap.get("projects") if isinstance(glob_snap, dict) else None
-                if isinstance(glob_snap, dict) and isinstance(projs, list):
-                    changed = False
-                    for entry in projs:
-                        if isinstance(entry, dict) and entry.get("id") == pid:
-                            entry.pop("alert_items", None)
-                            entry.pop("pool_alerts", None)
-                            entry.update(summary)
-                            changed = True
-                    if changed:
-                        save_json(glob_path, glob_snap)
+        with PJ._reg_locked():
+            proj_snap = load_json(out_dir / "snapshot.json", None)
+            if isinstance(proj_snap, dict) and isinstance(proj_snap.get("alerts"), list):
+                SO.replace_project_alerts(pid, _project_alert_summary(proj_snap["alerts"]), is_primary=LS.primary)
         with _RESP_CACHE_LOCK:
             _OVERVIEW_CACHE.clear()
             _HTML_CACHE.clear()
@@ -6162,18 +6154,14 @@ def tls_wrap(srv: ThreadingHTTPServer, cert: str | None, key: str | None) -> boo
 def health(t: float | None = None) -> dict:
     """GET /healthz（不要登录，#165）：给 TX 的看门狗探活，只回这四项，不出主机、项目、人员。
     ok：服务在答；primary：是不是主（服务租约 lease.flag，#163：还没跑过租约的是 None，看门狗只把 False 当异常）；
-    last_collect：工作台最后一次采集成功的时刻（全局快照文件的修改时刻，只有 overview.collect 写它：重启不清零，采集一直失败就一直变旧；只 stat、不读快照）；
+    last_collect：最近一次全量发布成功的时刻，旧快照回退到文件修改时刻；
     maint_until：计划维护到何时（maint.until，不在维护为 None）。"""
-    try:
-        last = round((state_dir() / "snapshot.json").stat().st_mtime)
-    except OSError:
-        last = None
-    return {"ok": True, "primary": LS.flag(), "last_collect": last, "maint_until": MT.until(t)}
+    return {"ok": True, "primary": LS.flag(), "last_collect": SO.last_full_at(), "maint_until": MT.until(t)}
 
 
 def live_snapshot(overview: Overview | None = None) -> dict:
     """全局快照，备用时把 server 换成此刻的主备（lease.view）：备用不采集、快照停在当主时的那一轮，横幅要按此刻的说。
-    主服务只摘掉已归档或永久删除的旧行，按采集列表补齐缺项；不回写快照文件：/healthz 的 last_collect 是它的修改时刻（#163）。"""
+    主服务只在请求视图中摘掉已归档或永久删除的旧行，按采集列表补齐缺项。"""
     snap = snapshot()
     if snap and LS.primary():
         snap["archived"] = DB.attach_archived_totals(PJ.archived_rows())

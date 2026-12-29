@@ -173,7 +173,7 @@
 
 ## 工作台的全局快照与接口
 
-工作台快照存于 `<状态根>/overview/snapshot.json`（页面经 `/overview.json` 获取），不计入项目 schema 号。核心顶层与主机字段如下：
+工作台快照存于 `<状态根>/overview/snapshot.json`（页面经 `/overview.json` 获取），不计入项目 schema 号。公开字段不变，`generated` 仍是本轮采集开始时间。同目录的 `snapshot.owner.json` 仅用于[本机提交协调](concepts/core.md#c7)，不属于公开 schema，也不随接口下发。
 
 - **`ephemeral_ended[]`**：刚结束的临时实例（不进 `hosts` 与 `occ`），含 `{id, label, project, ephemeral: true, spec, accel, instance_id, started_at, down_at, released, release_reason, error, lost_jobs, cu_rate, done}`；已结束记录统一保留 7 天。`hosts[]` 仅含在线临时主机。
 - **`hosts[]`**：每台在用主机一条。

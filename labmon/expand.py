@@ -8,7 +8,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from . import config as CF, joint as JT, lease as LS, pool as PO, projects as PJ
-from . import queuectl as QC, state as ST, users as U, util
+from . import queuectl as QC, snapshot_owner as SO, state as ST, users as U, util
 from .worker import common as WC, pure as WP
 
 LIMIT = 20
@@ -277,16 +277,9 @@ def preview(who: U.Ident | None = None) -> dict:
         return dict(items=items, limit=LIMIT)
 
 
-def _sync_regs(snap: dict) -> None:
-    """批内只合并一次落盘快照，不覆盖并行采集更新的其他字段。"""
-    path = ST.state_dir() / "snapshot.json"
-    with ST._lock(path):
-        current = ST.load_json(path, {})
-        if current:
-            regs = QC.merge_recent_regs(current.get("regs") or [], prune=False)
-            current["regs"], _ = QC.removed_regs(regs, util.now(), grace=0)
-            ST.save_json(path, current)
-    snap["regs"], _ = QC.removed_regs(snap["regs"], util.now(), grace=0)
+def _sync_regs(snap: dict, entries: list[dict]) -> None:
+    """索引先落盘，再一次提交本批已确认的登记。"""
+    SO.apply_registration_batch(snap, entries, reg_key=CF.reg_key, is_primary=LS.primary)
 
 
 def _commit(scan: _Scan, home: str, rows: list[dict]) -> None:
@@ -304,11 +297,11 @@ def _commit(scan: _Scan, home: str, rows: list[dict]) -> None:
     if not requests:
         return
     JT._save(index)
-    done = []
+    done, entries = [], []
     for row, req, reply in zip(prepared, requests, scan.exchange(home, requests)):
         key = row["path"]
         if reply.get("registered") == req["reg"]["joint"]["id"]:
-            JT._finish(index, home, scan.snap, key, req["fences"], reply, bulk=True)
+            entries.append(JT._finish(index, home, scan.snap, key, req["fences"], reply, bulk=True))
             done.append(row)
         else:
             why = reply.get("refused", "error")
@@ -317,11 +310,11 @@ def _commit(scan: _Scan, home: str, rows: list[dict]) -> None:
             row["result"] = _refused(row, why)
     JT._save(index)
     if done:
+        _sync_regs(scan.snap, entries)
         _publish(scan, home, done)
 
 
 def _publish(scan: _Scan, home: str, rows: list[dict]) -> None:
-    _sync_regs(scan.snap)
     try:
         JT._publish(scan.index, home, scan.snap)
     except _ERRORS:
@@ -401,7 +394,7 @@ def apply(body: dict, *, who: U.Ident | None = None, cancel: bool = False) -> di
     with CF.HOSTS_LOCK, PJ._reg_locked():
         data = _load()
         snap = ST.snapshot()
-        snap["regs"] = [dict(x, queues=list(x["queues"])) if x.get("queues") else dict(x) for x in snap.get("regs") or []]
+        snap["regs"] = SO.copy_regs(snap.get("regs") or [])
         scan = _Scan(snap, data, JT._index())
         if who:
             for item in items:
@@ -460,17 +453,18 @@ def _recover(scan: _Scan) -> None:
             continue
         requests = [dict(op="recover", reg=i["reg"], fences=i["fences"], source=i["source"], **i["recovery"]) for _, i in pending]
         changed = False
+        entries = []
         for (key, item), reply in zip(pending, scan.exchange(home, requests)):
             if reply.get("registered") == item["reg"]["joint"]["id"]:
                 scan.data["drains"].pop(item["expansion"], None)
-                JT._finish(scan.index, home, scan.snap, key, item["fences"], reply, bulk=True)
+                entries.append(JT._finish(scan.index, home, scan.snap, key, item["fences"], reply, bulk=True))
                 changed = True
             elif reply.get("refused") == "changed":
                 del disk["registering"][key]
                 changed = True
         if changed:
             JT._save(scan.index)
-            _sync_regs(scan.snap)
+            _sync_regs(scan.snap, entries)
             JT._publish(scan.index, home, scan.snap)
 
 

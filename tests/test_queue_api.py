@@ -817,7 +817,10 @@ class QueueOpsAndServerTest(LargeTest):
         send(self.bob_tok, 403)
         self.assertEqual(send(self.amy_tok, 200)["per_host"], 2)
         self.snap["hosts"][0]["status"]["caps"] = []
-        ST.save_json(ST.state_dir() / "snapshot.json", self.snap)
+        from labmon import snapshot_owner as SO
+        base = SO.begin_collect(is_primary=LS.primary)
+        SO.publish(dict(ST.snapshot(), hosts=self.snap["hosts"], projects=[]), base, reg_key=CF.reg_key,
+                   is_primary=LS.primary, grace=OV.REG_GONE_S, clock=OV.util.now)
         target["per_host"] = 0
         send(self.bob_tok, 403)
         cleared = send(self.amy_tok, 200)
@@ -972,7 +975,10 @@ class QueueOpsAndServerTest(LargeTest):
         a, b, r = str(self.work_home), str(self.base / "disk2" / "labmon"), str(self.pa_root)
         for home in (a, b):
             QCTL.record_reg(None, host="domain", root=r, jobs="d.txt", project="pa", home=home, is_pool=True, pool_id="domain")
-        regs = QCTL.merge_recent_regs([{"host": "domain", "home": a, "stale": False, "queues": [{"root": r, "jobs": "d.txt", "project": "pa", "shared": "domain"}]}])
+        from labmon import snapshot_owner as SO
+        baseline = SO.begin_collect(is_primary=LS.primary)
+        observed = [{"host": "domain", "home": a, "stale": False, "queues": [{"root": r, "jobs": "d.txt", "project": "pa", "shared": "domain"}]}]
+        regs = SO.publish(dict(self.snap, regs=observed, projects=[]), baseline, reg_key=CF.reg_key, is_primary=LS.primary, grace=OV.REG_GONE_S, clock=OV.util.now)["regs"]
         self.assertEqual([x["home"].rstrip("/") for x in regs if x["host"] == "domain"], [a, b])
         QCTL.forget_reg("domain", r, "d.txt", home=b)
         self.assertEqual([x["home"] for x in QCTL.merge_recent_regs([]) if x["host"] == "domain"], [])
@@ -1096,14 +1102,14 @@ class QueueOpsAndServerTest(LargeTest):
         self._assert_recent_registration_merge()
 
     def _assert_recent_registration_merge(self):
-        # 4. 模拟连接失败沿用 stale 旧快照、落盘前 prune=False 二次合并与远端未刷新前的旧采集：保护项均不被提前消费
+        # 4. 模拟连接失败沿用 stale 旧快照、落盘前二次预览与远端未刷新前的旧采集：保护项均不被提前消费
         h1_home = self.snap["regs"][0].get("home")
         prev_fallback = [{"host": "h1", "label": "H1", "state": "active", "home": h1_home, "standalone": False, "stale": True,
                           "queues": [{"root": str(self.pa_root), "jobs": "queues/immediate.txt", "project": "pa"}]}]
         QCTL.merge_recent_regs(prev_fallback)
         stale_regs = [{"host": "h1", "label": "H1", "state": "active", "home": h1_home, "standalone": False, "stale": False, "queues": []}]
         QCTL.merge_recent_regs(stale_regs)
-        QCTL.merge_recent_regs(stale_regs, prune=False)
+        QCTL.merge_recent_regs(stale_regs)
         self.assertTrue(any(q.get("jobs") == "queues/immediate.txt" for q in stale_regs[0]["queues"]))
         stale_regs_round2 = [{"host": "h1", "label": "H1", "state": "active", "home": h1_home, "standalone": False, "stale": False, "queues": []}]
         QCTL.merge_recent_regs(stale_regs_round2)

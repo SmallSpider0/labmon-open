@@ -513,6 +513,11 @@ class JointCommitTest(JointBase, LargeTest):
                 self.assertNotIn("pool:", err)
         self.assertFalse(self.directory.exists())
 
+    def legacy_snapshot(self, snap):
+        """模拟冷备里尚未采到登记的快照，验证只凭联合索引仍可操作。"""
+        ST.overview_snapshot_path().with_name("snapshot.owner.json").unlink(missing_ok=True)
+        ST.save_json(ST.overview_snapshot_path(), snap)
+
     def test_pool_only_http(self):
         self.assertFalse(PJ.compute_scope("demo")["static_hosts"])
         self._http_lifecycle("A,B")
@@ -531,8 +536,7 @@ class JointCommitTest(JointBase, LargeTest):
             h["status"].update(info=dict(gpus=[dict(i=0, total=48000)]))
         res = self.request("queue/new", dict(q, pools="auto"))
         self.assertEqual(res["pools"], ["A", "B"])
-        # 模拟登记前开始的采集在登记后才落盘。
-        ST.save_json(ST.state_dir() / "snapshot.json", self.snap)
+        self.legacy_snapshot(self.snap)
         self.assertEqual(ST.snapshot()["regs"], [])
         self.request("queue/add", dict(q, line="run | true # vram=4"))
         queue, = self.request(path)["queues"]
@@ -559,7 +563,7 @@ class JointCommitTest(JointBase, LargeTest):
         (self.root / jobs).write_text("one | true\ntwo | true\n")
         args = dict(host="domain", args=[root, jobs])
         self.assertEqual(self.request("worker/add", dict(args, project="demo", pools="auto"))["rc"], 0)
-        ST.save_json(ST.state_dir() / "snapshot.json", self.snap)
+        self.legacy_snapshot(self.snap)
         with mock.patch.object(JT, "_exchange", side_effect=subprocess.TimeoutExpired("register", 1)):
             with self.assertRaisesRegex(CF.ConfigError, "待确认"):
                 self.register(jobs="large.txt")
@@ -632,7 +636,7 @@ class JointCommitTest(JointBase, LargeTest):
         JT.refresh(snap)
         self.assertNotIn(entry["id"], [h for _, h in JT.projections()])
         self.assertTrue(JT.projections())
-        ST.save_json(ST.state_dir() / "snapshot.json", snap)
+        self.legacy_snapshot(snap)
         self.request("queue/par", dict(target, per_host=2), 409)
         self.request("queue/par", dict(target, per_host=0))
         JT.refresh(snap)
@@ -666,6 +670,7 @@ class JointCommitTest(JointBase, LargeTest):
         self.request("queue/par", target, 400)
         result = self.request("queue/par", dict(target, per_host=3))
         self.assertEqual((result["old_per_host"], result["per_host"], result["par"]), (2, 3, 5))
+        self.assertEqual(ST.snapshot()["regs"][0]["queues"][0]["per_host"], 3)
         self.request("queue/par", dict(target, par=7))
         queue, = self.request("queue/ls?project=demo&host=domain")["queues"]
         self.assertEqual((queue["per_host"], queue["par"]), (3, 7))
@@ -759,7 +764,7 @@ class JointCommitTest(JointBase, LargeTest):
         for i, h in enumerate(snap["hosts"]):
             h.update(worker_up=True, error=None)
             h["status"].update(info=dict(gpus=[dict(i=n, total=48000) for n in range(1+i)]))
-        ST.save_json(ST.state_dir() / "snapshot.json", snap)
+        self.legacy_snapshot(snap)
         args = dict(host="domain", project="demo", args=[str(self.root), "batch.txt"])
         fit = self.request("worker/fit", dict(args, list=True))
         self.assertEqual(fit["rows"][0]["fit"], {"A": "nofit", "B": "ok"})
@@ -767,11 +772,11 @@ class JointCommitTest(JointBase, LargeTest):
         run = snap["hosts"][1]["status"]
         run["running"] = [dict(name="r1", project="demo", pid=123, root=str(self.root), queue=q["jobs"],
                                shared="domain", joint=res["joint"], pool="B", t0=util.now())]
-        ST.save_json(ST.state_dir() / "snapshot.json", snap)
+        self.legacy_snapshot(snap)
         self.request("queue/kill", dict(q, job="r1"))
         self.assertTrue((self.home / "hosts/nodeB/kills.json").exists())
         run["running"] = []
-        ST.save_json(ST.state_dir() / "snapshot.json", snap)
+        self.legacy_snapshot(snap)
         state, logs = WO.joint_dirs(str(self.root), "batch.txt", [])
         (Path(state) / "r1.failed").touch()
         self.request("queue/retry", dict(q, names=["r1"]))
@@ -808,7 +813,8 @@ class JointCommitTest(JointBase, LargeTest):
                               running=[dict(name="r1", root=q["root"], queue=q["jobs"])])
         regs = [dict(host="domain", home=str(self.home), queues=[q])]
         OV._queue_limits(regs, [host], {})
-        self.assertEqual(q.get("per_host"), 2)
+        self.assertEqual(regs[0]["queues"][0]["per_host"], 2)
+        self.assertNotIn("per_host", q)
         self.assertEqual(QC._snap_running_names(self.snap, q["root"], q["jobs"], host="nodeA", home=str(self.home)), {"r1"})
 
     def test_revoked_running_job(self):

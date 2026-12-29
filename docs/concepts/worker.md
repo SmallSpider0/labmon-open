@@ -6,50 +6,52 @@
 ### 25. PID 文件、`current` 文件与跨机归属防抢
 
 - **唯一实现（全量）**：worker 的 `read_pid`、`read_current`、`drop_current`、`run_elsewhere`；探针 `probe.py`（`probe._ProcSnapshot`）
-- **口径**：**PID 文件、`current` 文件与跨机归属防抢**：损坏或缺失的 PID 文件按无进程处理。`current` 每行记一条在跑任务（名称、PID、开始时刻、放行主机、认领尝试号），并行清单有多行；放行主机非本机时本机不查其 PID 且按在跑处理。单文件探针每轮复用 `probe._ProcSnapshot` 减少 `/proc` 扫描。
+- **口径**：损坏或缺失的 PID 文件按无进程处理。`current` 每行记一条在跑任务（名称、PID、开始时刻、放行主机、认领尝试号），并行清单有多行；放行主机非本机时本机不查其 PID 且按在跑处理。单文件探针每轮复用 `probe._ProcSnapshot` 减少 `/proc` 扫描。
 
 <a id="c33"></a>
 ### 33. 队列登记、按清单文件认归属与状态目录唯一性校验
 
 - **唯一实现（全量）**：`worker.pure.list_path`、`worker.pure.list_key`、`worker.pure.same_list`；worker `qslug` / `reg_files` / `regs` / `registry` / `reg_dirs` / `queue_state_conflict`；看板 `users.reg_projects` / `conflicting_projects`、`queuectl.raise_add_conflict`、`collect._state_dir_dup_alerts`
-- **口径**：**队列登记、按清单文件认归属与状态目录唯一性校验**：登记与撤登记按 `ROOT/JOBS` 规整路径认同一清单。跨项目检查始终包含目标实机的登记，跨主机按 `worker_home` 区分共享域。独立机只查本机，`domain` 等共享入口按盘区分。`worker add` 在登记锁内校验跨主机（含共享目录）状态目录唯一性，冲突转 409；采集侧另兜底检测同项目同盘域活跃车道状态目录重复并报 `state_dir_dup:`。
+- **口径**：登记与撤登记按 `ROOT/JOBS` 规整路径认同一清单。跨项目检查始终包含目标实机的登记，跨主机按 `worker_home` 区分共享域。独立机只查本机，`domain` 等共享入口按盘区分。`worker add` 在登记锁内校验跨主机（含共享目录）状态目录唯一性，冲突转 409；采集侧另兜底检测同项目同盘域活跃车道状态目录重复并报 `state_dir_dup:`。
 
 <a id="c34"></a>
 ### 34. 清单停止请求文件
 
 - **唯一实现（全量）**：worker `queue_stop_path`、`write_queue_stop`、`Worker.send_stop`
-- **口径**：**清单停止请求文件**：清单内停止信号路径由 `queue_stop_path` 统一语法生成（远端另校验真实路径），供页面、CLI 与 worker 优雅停队列共用。
+- **口径**：清单内停止信号路径由 `queue_stop_path` 统一语法生成（远端另校验真实路径），供页面、CLI 与 worker 优雅停队列共用。
 
 <a id="c35"></a>
 ### 35. 一条清单只归一台与改名重键
 
 - **唯一实现（全量）**：worker `main`（add）、`Worker.registry`（`peer_regs`、`yielded`）、`Worker.adopt_left`、`Worker.start`、`reg_lock`、`Worker.rekey`
-- **口径**：**一条清单只归一台与改名重键**：`worker add` 搬移较旧登记、让位给较新登记，查写与开跑核归属共用 `reg_lock`。搬走或摘除后原主机接管在跑行至结束（状态目录被删时 `adopt_left` 仍凭存活进程兜底收尾且不重建已删目录）；旧登记搬回换名时经 `Worker.rekey` 重键在跑任务。
+- **口径**：`worker add` 搬移较旧登记、让位给较新登记，查写与开跑核归属共用 `reg_lock`。搬走或摘除后原主机接管在跑行至结束（状态目录被删时 `adopt_left` 仍凭存活进程兜底收尾且不重建已删目录）；旧登记搬回换名时经 `Worker.rekey` 重键在跑任务。
 
 <a id="c36"></a>
 ### 36. 清单登记全局视图
 
 - **唯一实现（全量）**：`overview._regs`（`_reg_cmd`、`_parse_regs`、`REG_KEYS`、`queuectl.removed_regs`）；页面 `projRegSec` / `regRow` / `regQuiet` / `regTally` / `tallyBar` / `tallyHtml` / `REG_ST`（overview_js/project.js）
-- **口径**：**清单登记全局视图**：全局快照 `regs` 汇总在用主机状态与非在用/共享目录代读结果（每块盘挑一台 `home_host` 代读并剔除短期已撤项），供项目抽屉主机队列视图与状态统计条共用。
+- **口径**：全局快照 `regs` 汇总在用主机状态及非在用主机、共享目录的登记。每盘选一台 `home_host` 代读，剔除近期撤项，供项目抽屉的主机队列和状态统计条共用。
+- [全局快照写端](core.md#c7) 跨进程保护新登记 90 秒，按 `config.reg_key` 和 `worker.pure.list_key` 定位，核对项目、共享盘和联合身份。只有成功发布的新鲜观测能确认登记，预览和旧数据不解除保护。
+- 采集期间的回执按位置和字段保留至全量提交，超过 90 秒仍合并。热改同步更新保护项，显式清除单机上限优先于旧观测。撤登记消失宽限 360 秒，项目车道记忆保留 24 小时。联合转换先提交索引，再按批撤销来源并登记目标。
 
 <a id="c45"></a>
 ### 45. 等待放行请求：清单解析、行尾提示与任务构造
 
 - **唯一实现（全量）**：`worker.pure.parse_job_lines` / `parse_jobs` / `job_body` / `job_hints` / `NAME_RE` / `normalize_hold`；worker `queue.row_hints` / `job_of` / `queue_req` / `job_cmd` / `first_rows` / `env_path`、`Worker.prep`
-- **口径**：**等待放行请求：清单解析、行尾提示与任务构造**：`job_hints` 只从尾注读取一次 `scratch=`，缺省 0 GiB。清单行解析统一在 `worker.pure`（未写 `gpus=` 且 `vram=0` 自动视作 `ngpu=0`；`normalize_hold` 按名称清除占位任务的用卡、独占、拼卡与成组要求），真放行、`fit` 与 `worker.ops` 共用。
+- **口径**：`job_hints` 只从尾注读取一次 `scratch=`，缺省 0 GiB。清单行解析统一在 `worker.pure`（未写 `gpus=` 且 `vram=0` 自动视作 `ngpu=0`；`normalize_hold` 按名称清除占位任务的用卡、独占、拼卡与成组要求），真放行、`fit` 与 `worker.ops` 共用。
 
 <a id="c46"></a>
 ### 46. 并行清单与并发窗口
 
 - **唯一实现（全量）**：`worker.pure.PAR_RE` / `PAR_MAX` / `list_par` / `list_per_host` / `per_host_full`、`worker.ops.checked_par_edit` / `rewrite_par_header`、`worker.sched.quota_wait`；`worker.queue.list_jobs` / `window_marks` / `window_candidates` / `next_jobs` / `pick_window_indices`、`Worker._queue_window` / `_window_requests`、`worker.forecast_engine._DepWindows` / `_LaneWindow`、worker `run_key` / `lane_key` / `Worker.lane` / `free_key` / `par_gate` / `simulate`（`gpar_until`、`card_cap_allowed`、`uwin_stale_card_cap`）；看板 `collect.parse_gpu_queue` / `_queued_times`；页面 `parPack` / `laneTail`（page_js/timeline_view.js）
-- **口径**：**并行清单与并发窗口**：可选 `per_host` 按项目和清单逐机数已认领行，跨 tag 共用。满额只跳过该机，不建预约或屏障。`# labmon: par=N` 默认 1，上限 `PAR_MAX`。串行只看队首。并行真放行先用本轮 `dep_state` 刷新依赖和死依赖闭包，再由 `window_candidates` 按原序选满剩余名额。已认领行占格，普通依赖等待、固有死依赖和池限时阻挡均跳过，向后查找不限行数。依赖满足后恢复原位优先级。占位、缺本地文件、等成组和资源不足仍占格。等待表保留前缘死依赖、前 `par` 个普通依赖等待和每种限时原因的首行。
+- **口径**：可选 `per_host` 按项目和清单逐机数已认领行，跨 tag 共用。满额只跳过该机，不建预约或屏障。`# labmon: par=N` 默认 1，上限 `PAR_MAX`。串行只看队首。并行真放行先用本轮 `dep_state` 刷新依赖和死依赖闭包，再由 `window_candidates` 按原序选满剩余名额。已认领行占格，普通依赖等待、固有死依赖和池限时阻挡均跳过，向后查找不限行数。依赖满足后恢复原位优先级。占位、缺本地文件、等成组和资源不足仍占格。等待表保留前缘死依赖、前 `par` 个普通依赖等待和每种限时原因的首行。
 - 单机与共享池推演通过 `pick_window_indices` 复用 `window_candidates`，按[增量索引](#c111)选出同一窗口。真放行和两种精确推演共用 `sched.note_parallel`、`par_level` 与 `ramp_wait`。已有行在跑时再加行过 `par_gate`（卡吃满滞回 `UTIL_FULL`/`UTIL_FULL_CLEAR`、爬坡间隔 `PAR_STEP_S`，近 `PAR_REFILL_S` 补位免间隔，限流时不补）；推演同步建模 `GPAR_TRANSIENT_S` 与 `card_cap` 恢复。详见[worker 文档](../worker.md#准入)。
 
 <a id="c47"></a>
 ### 47. 临时指令阻挡与截止检查
 
 - **唯一实现（全量）**：`worker.pure.allowed_projects` / `project_hit` / `override_hit` / `cut_block` / `fits_before` / `cutoff`、`worker.sched.cut_source` / `override_reason`、`worker.forecast._cut_bar_retry`
-- **口径**：**临时指令阻挡与截止检查**：先经 `pure.allowed_projects`/`project_hit` 核项目资格（空名单全拒、`None` 不限），再由 `pure.override_hit` 择阻挡指令（`lasting=True` 忽略瞬态退让供推演用）。占位任务免截止检查；其余任务在截止后拒放，未到点时经 `cut_block` 核对已含余量时长（`fits_before` 倍率 1），推演选卡后经 `_cut_bar_retry` 复核同卡拼入是否拖慢越界。
+- **口径**：先经 `pure.allowed_projects`/`project_hit` 核项目资格（空名单全拒、`None` 不限），再由 `pure.override_hit` 择阻挡指令（`lasting=True` 忽略瞬态退让供推演用）。占位任务免截止检查；其余任务在截止后拒放，未到点时经 `cut_block` 核对已含余量时长（`fits_before` 倍率 1），推演选卡后经 `_cut_bar_retry` 复核同卡拼入是否拖慢越界。
 - `HistIndex._index_time` 复用 `pure.sample_end` 和 `keep_recent`，只把项目、任务名明确且实跑分钟数有限为正的 `lease_stop` 记入独立窗口。排除占位、失效认领、作废和 OOM。按 `hist_keys` 的 `tag_name` 区分变体，保留同变体最近一次合格成功之后的近 `HIST_N` 次中断。乱序追加时同刻成功优先，沿用时长水印。
 - `HistIndex.interrupt_floor` 取窗口内最大实跑分钟数，异型号 GPU 仅在有 `speed_ratio` 时折算。`duration` 取常规截止值与下界的较大值。真放行、`fit` 和推演共用这个 `cut`。`forecast_rate._scaled_cut` 只放大原估时 `cut_base`，私有队列转送时以 `cb` 携带它。
 
@@ -57,19 +59,19 @@
 ### 48. 项目暂时没实验（空闲告警）
 
 - **唯一实现（全量）**：worker 队列 `empty`（`requests`、`shared_round`、`_queue_window`）；`collect._no_work`（`NO_WORK_WAKE_S`）；页面 `NO_WORK` / `noWorkTip` / `noWorkBadge`（common.js）
-- **口径**：**项目暂时没实验（空闲告警）**：清单读成功且无待办、在跑或认领才标 `empty`。全在等依赖时不发结束事件，不计空闲休眠时间。项目整体空闲记 `no_work_since`、压制无关主机提示，并按 `NO_WORK_WAKE_S` 给会话发 `no_work:`；若项目曾挂过 `wait`、此刻无活跃 `wait` 且会话尚未领走，则过宽限后升为 `to="both"`，只提醒页面和会话，不推手机。
+- **口径**：清单读成功且无待办、在跑或认领才标 `empty`。全在等依赖时不发结束事件，不计空闲休眠时间。项目整体空闲记 `no_work_since`、压制无关主机提示，并按 `NO_WORK_WAKE_S` 给会话发 `no_work:`；若项目曾挂过 `wait`、此刻无活跃 `wait` 且会话尚未领走，则过宽限后升为 `to="both"`，只提醒页面和会话，不推手机。
 
 <a id="c50"></a>
 ### 50. 占位任务判定
 
 - **唯一实现（全量）**：`worker.pure.is_hold`、`worker.pure.HOLD_RE`（`config.HOLD_RE`、`collect.is_hold` 共用）
-- **口径**：**占位任务判定**：任务名按词边界匹配 `hold` / `pause`（`worker.pure.is_hold`），worker、看板与前端只认同一口径，项目不可另配。
+- **口径**：任务名按词边界匹配 `hold` / `pause`（`worker.pure.is_hold`），worker、看板与前端只认同一口径，项目不可另配。
 
 <a id="c85"></a>
 ### 85. 项目车道来源、非配置车道收起与跑空登记自动休眠
 
 - **唯一实现（全量）**：`collect.reg_queues` / `reg_sig` / `lanes_cfg` / `_prune_out_of_scope_hosts` / `_quiet` / `_is_done_lane` / `_sync_returned_done` / `_prune_dead_reg_lanes`、`config.with_queues`、`serve.Overview.wake_moved`；休眠 `worker.pure.IDLE_REG_S`、`Worker.registry` / `requests` / `_idle_start`、`probe.queue_gpu_queue` / `_terminal_state` / `_retry_versions` / `_still_done`
-- **口径**：**项目车道来源、非配置车道收起与跑空登记自动休眠**：合并 worker 登记与 `monitor.toml` 的 `[[queues]]`（同清单以登记主机为准），并经 `projects.compute_scope` 收口、裁剪范围外僵尸主机。非 `monitor.toml` 写明且 24h 内全成功的车道不占「车道 N」编号，满 `hide_done_hours` 进 `quiet`；已摘登记无在跑任务经探针确认后提前淘汰记忆；跑空满 `IDLE_REG_S`（2 天）由 worker 自动休眠（仅用 `file_sig` 守变动，改动或重加自动唤醒）。
+- **口径**：合并 worker 登记与 `monitor.toml` 的 `[[queues]]`（同清单以登记主机为准），并经 `projects.compute_scope` 收口、裁剪范围外僵尸主机。非 `monitor.toml` 写明且 24h 内全成功的车道不占「车道 N」编号，满 `hide_done_hours` 进 `quiet`；已摘登记无在跑任务经探针确认后提前淘汰记忆；跑空满 `IDLE_REG_S`（2 天）由 worker 自动休眠（仅用 `file_sig` 守变动，改动或重加自动唤醒）。
 - **终态缓存**。探针在本机私有临时目录原子缓存标记时间、失败身份和重跑代次，预留期间复核放行凭据。macOS 批量核验标记元数据，其他平台按项核验，缓存损坏则重扫。
 - **只读代读**。非空、全成功、已收起的登记可带 `done_sig`。归还即收起，池和域沿用静置时限。登记、代读机、清单、环境文件、状态目录、标记、重跑、认领、锁、当前任务和队列日志均未变才跳过正文。目录时间精度不足时重扫标记。
 
@@ -77,13 +79,13 @@
 ### 86. 车道名与车道所属计划项
 
 - **唯一实现（全量）**：`collect._lane_specs`；页面 `laneName` / `laneLabel` / `laneFit`（common.js）、`laneGroups`（page_js/core.js）、`laneOf`（overview_js/home.js）
-- **口径**：**车道名与车道所属计划项**：同机按配置顺序编「车道 N」（全成功非配置车道叫「已跑完」不占号），告警与页面统一经 `laneName`/`laneLabel` 展示；工作台由 `laneOf` 将 worker 队列映射回项目快照车道。
+- **口径**：同机按配置顺序编「车道 N」（全成功非配置车道叫「已跑完」不占号），告警与页面统一经 `laneName`/`laneLabel` 展示；工作台由 `laneOf` 将 worker 队列映射回项目快照车道。
 
 <a id="c89"></a>
 ### 89. 任务状态核心判定、跨主机依赖聚合与任务名格式
 
 - **唯一实现（全量）**：`store.row_attempt_id`、`worker.pure.usage_unknown`、`waits._job_state_core`、`waits.job_state`、`waits.JobWatch`、`waits.board_deps_snapshot`、`worker.pure.job_key`（`waits.job_key` 共用）、`projects.load_cfg` / `out_dir`
-- **口径**：**任务状态核心判定、跨主机依赖聚合与任务名格式**：任务名统一 `项目/任务`（`worker.pure.job_key`）；`store.row_attempt_id` 从快照或 `usage.payload` 取可选尝试标识，`JobWatch` 跨轮保存并精确匹配，缺省沿用旧判定。`worker.pure.usage_unknown` 标记未确认结果，任何依赖均继续等待。状态由 `waits._job_state_core` 统一判定（还会跑优先、终态需 `JobWatch` 两份新快照确认）；`board_deps_snapshot` 聚合项目快照、SQLite `usage`、临时机与在线/宽限期 worker 的 `todo`/`plan`（单轮 SSH 瞬断沿用上轮快照保护）供跨主机依赖中转消费。
+- **口径**：任务名统一 `项目/任务`（`worker.pure.job_key`）；`store.row_attempt_id` 从快照或 `usage.payload` 取可选尝试标识，`JobWatch` 跨轮保存并精确匹配，缺省沿用旧判定。`worker.pure.usage_unknown` 标记未确认结果，任何依赖均继续等待。状态由 `waits._job_state_core` 统一判定（还会跑优先、终态需 `JobWatch` 两份新快照确认）；`board_deps_snapshot` 聚合项目快照、SQLite `usage`、临时机与在线/宽限期 worker 的 `todo`/`plan`（单轮 SSH 瞬断沿用上轮快照保护）供跨主机依赖中转消费。
 
 <a id="c95"></a>
 ### 95. 资源估计、显存/内存/核准入与记账回收、在跑 `ram=` 保守收缩、显存让出与历史重置水印

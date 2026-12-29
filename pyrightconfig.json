@@ -25,6 +25,7 @@
     "labmon/push.py",
     "labmon/records.py",
     "labmon/state.py",
+    "labmon/snapshot_owner.py",
     "labmon/store.py",
     "labmon/util.py",
     "labmon/waits.py",

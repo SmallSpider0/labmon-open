@@ -325,7 +325,7 @@ def register(project: str, root: str, jobs: str, pools: str | list[str], *, env_
 
 
 def _finish(index: dict, home: str, snap: dict, key: str, fences: list, reply: dict, *,
-            who: U.Ident | None = None, bulk: bool = False) -> None:
+            who: U.Ident | None = None, bulk: bool = False) -> dict:
     from . import queuectl as QC
     disk = index[home]
     pending = disk["registering"]
@@ -345,12 +345,10 @@ def _finish(index: dict, home: str, snap: dict, key: str, fences: list, reply: d
     if par is not None or limit is not None:
         QC.record_par(who, project, dict(host=WP.DOMAIN, root=root, jobs=jobs), reply.get("old_par"), reply.get("par", par),
                       reply.get("old_per_host"), reply.get("per_host", limit or None))
-    if item["source"]:
-        old_host = WP.shared_host_of(item["source"]) or item["source"]
-        if old_host != WP.DOMAIN:
-            QC.forget_reg(old_host, root, jobs, home=home, remember_removal=True, prune_snapshot=not bulk)
-    QC.record_reg(snap, host=WP.DOMAIN, root=root, jobs=jobs, project=project, home=home,
-                  is_pool=True, pool_id=WP.DOMAIN, joint=reg["joint"], now=reg["added_t"], stop=reg.get("stop"), persist=not bulk)
+    source = (WP.shared_host_of(item["source"]) or item["source"]) if item["source"] else None
+    return QC.record_reg(None if bulk else snap, host=WP.DOMAIN, root=root, jobs=jobs, project=project, home=home,
+                         is_pool=True, pool_id=WP.DOMAIN, joint=reg["joint"], now=reg["added_t"], stop=reg.get("stop"),
+                         persist=not bulk, source=source if source != WP.DOMAIN else None, per_host=reply.get("per_host", limit))
 
 
 def update_limit(home: str, rid: str, enabled: bool) -> None:
