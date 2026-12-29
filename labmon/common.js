@@ -7149,12 +7149,13 @@ const LANG_PREFS = Object.freeze(["auto", "zh-CN", "en"]);
 const LANG_PLACEHOLDER_RE = /\{([a-zA-Z_][a-zA-Z_0-9]*)\}/g;
 const LANG_NS_RE = /^[a-z][a-z0-9_]*$/;
 const LANG_GLOBE_SVG = '<svg class="ico lang-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>';
-/** @type {((pref: "auto" | "zh-CN" | "en", resolved: "zh-CN" | "en") => void) | null} */
+/** @type {((pref: "auto" | "zh-CN" | "en", resolved: "zh-CN" | "en", opts?: {reload?: boolean}) => void) | null} */
 let LANG_ON_CHANGE = null;
 /** @type {{btn: HTMLElement, variant: "side" | "more" | "login"} | null} */
 let LANG_POP = null;
 let LANG_INITED = false;
 let LANG_DETECTED_SYNCED = "";
+let LANG_SYNC_SEQ = 0;
 
 /**
  * @param {unknown} raw
@@ -7289,7 +7290,7 @@ function langSyncDom() {
 }
 
 /**
- * @param {(pref: "auto" | "zh-CN" | "en", resolved: "zh-CN" | "en") => void} fn
+ * @param {(pref: "auto" | "zh-CN" | "en", resolved: "zh-CN" | "en", opts?: {reload?: boolean}) => void} fn
  */
 function langBind(fn) {
   LANG_ON_CHANGE = typeof fn === "function" ? fn : null;
@@ -7454,8 +7455,11 @@ function langMeApiUrl() {
   return apiRootPrefix() + "api/me/lang";
 }
 
-/** @param {boolean} [force] */
-function langSyncDetected(force = false) {
+/**
+ * @param {boolean} [force]
+ * @param {{reloadOnSuccess?: boolean}} [opts]
+ */
+function langSyncDetected(force = false, opts = {}) {
   if (!LIVE || typeof ME === "undefined" || !ME || ME.via !== "session") return;
   if (ME.lang !== "auto") return;
   const eff = langResolved("auto");
@@ -7463,9 +7467,19 @@ function langSyncDetected(force = false) {
   if (ME.detected_lang === eff) { LANG_DETECTED_SYNCED = eff; return; }
   if (!force && LANG_DETECTED_SYNCED === eff) return;
   LANG_DETECTED_SYNCED = eff;
-  postJSON(langMeApiUrl(), {detected_lang: eff}).then(r => {
+  const seq = LANG_SYNC_SEQ;
+  postJSON(langMeApiUrl(), {detected_lang: eff}).then(async r => {
     if (!r?.ok) { if (LANG_DETECTED_SYNCED === eff) LANG_DETECTED_SYNCED = ""; return; }
-    if (typeof ME !== "undefined" && ME && ME.lang === "auto") ME.detected_lang = eff;
+    const body = await r.json?.().catch?.(() => null);
+    if (seq !== LANG_SYNC_SEQ || langPref() !== "auto") return;
+    let resolved = eff;
+    if (typeof ME !== "undefined" && ME && ME.lang === "auto") {
+      ME.detected_lang = eff;
+      if (body?.resolved_lang === "zh-CN" || body?.resolved_lang === "en") {
+        ME.resolved_lang = resolved = body.resolved_lang;
+      }
+    }
+    if (opts?.reloadOnSuccess) LANG_ON_CHANGE?.("auto", resolved, {reload: true});
   }).catch(() => {
     if (LANG_DETECTED_SYNCED === eff) LANG_DETECTED_SYNCED = "";
   });
@@ -7479,6 +7493,7 @@ function setLangPref(pref) {
   const next = langNormPref(pref);
   const eff = langResolved(next);
   if (langLoad(eff, () => setLangPref(next))) return eff;
+  const seq = ++LANG_SYNC_SEQ;
   LANG_STO.set(LANG_STORAGE_KEY, next);
   if (typeof ME !== "undefined" && ME && typeof ME === "object") {
     ME.lang = next;
@@ -7486,7 +7501,10 @@ function setLangPref(pref) {
   }
   langSyncDom();
   langSyncBtns();
-  if (LIVE && typeof ME !== "undefined" && ME && ME.via === "session") {
+  if (typeof themeSyncUi === "function") themeSyncUi();
+  const needsServerSync = !!(LIVE && typeof ME !== "undefined" && ME && ME.via === "session");
+  LANG_ON_CHANGE?.(next, eff, {reload: false});
+  if (needsServerSync) {
     const payload = next === "auto" ? {lang: next, detected_lang: eff} : {lang: next};
     if (next === "auto") LANG_DETECTED_SYNCED = eff;
     postJSON(langMeApiUrl(), payload).then(async r => {
@@ -7494,17 +7512,21 @@ function setLangPref(pref) {
         if (next === "auto" && LANG_DETECTED_SYNCED === eff) LANG_DETECTED_SYNCED = "";
         return;
       }
-      const body = await r.json().catch(() => null);
-      if (langPref() === next && ME) {
-        if (body?.resolved_lang === "zh-CN" || body?.resolved_lang === "en") ME.resolved_lang = body.resolved_lang;
+      const body = await r.json?.().catch?.(() => null);
+      // 连点切换或跨标签页同步后丢弃陈旧回包，避免覆盖最新语言状态与触发旧快照重拉
+      if (seq !== LANG_SYNC_SEQ || langPref() !== next) return;
+      let resolved = eff;
+      if (ME && typeof ME === "object") {
+        if (body?.resolved_lang === "zh-CN" || body?.resolved_lang === "en") {
+          ME.resolved_lang = resolved = body.resolved_lang;
+        }
         if (next === "auto") ME.detected_lang = eff;
       }
+      LANG_ON_CHANGE?.(next, resolved, {reload: true});
     }).catch(() => {
       if (next === "auto" && LANG_DETECTED_SYNCED === eff) LANG_DETECTED_SYNCED = "";
     });
   }
-  if (typeof themeSyncUi === "function") themeSyncUi();
-  LANG_ON_CHANGE?.(next, eff);
   return eff;
 }
 
@@ -7538,20 +7560,23 @@ function langInit() {
     if (langLoad(eff, changed)) return;
     const defer = /** @type {any} */ (window).projectFrameDefer;
     if (typeof defer === "function" && defer("lang", {pref: "auto", eff})) return;
+    LANG_SYNC_SEQ += 1;
     if (typeof ME !== "undefined" && ME && typeof ME === "object") ME.resolved_lang = eff;
     langSyncDom();
     langSyncBtns();
-    langSyncDetected();
     if (typeof themeSyncUi === "function") themeSyncUi();
-    LANG_ON_CHANGE?.("auto", eff);
+    LANG_ON_CHANGE?.("auto", eff, {reload: false});
+    langSyncDetected(false, {reloadOnSuccess: true});
   });
   listen(window, "storage", function syncedLang(e) {
     if (!e || (e.key !== null && e.key !== LANG_STORAGE_KEY)) return;
     const synced = langNormPref(LANG_STO.get(LANG_STORAGE_KEY, "auto"));
     const eff = langResolved(synced);
     if (langLoad(eff, () => syncedLang(e))) return;
+    const needsServerReload = !!(LIVE && typeof ME !== "undefined" && ME && ME.via === "session");
     const defer = /** @type {any} */ (window).projectFrameDefer;
-    if (typeof defer === "function" && defer("lang", {pref: synced, eff})) return;
+    if (typeof defer === "function" && defer("lang", {pref: synced, eff, reload: needsServerReload})) return;
+    LANG_SYNC_SEQ += 1;
     if (typeof ME !== "undefined" && ME && typeof ME === "object") {
       ME.lang = synced;
       ME.resolved_lang = eff;
@@ -7563,7 +7588,7 @@ function langInit() {
       if (el && !el.hidden) { el.innerHTML = langPopHtml(); langPopPlace(); }
     }
     if (typeof themeSyncUi === "function") themeSyncUi();
-    LANG_ON_CHANGE?.(synced, eff);
+    LANG_ON_CHANGE?.(synced, eff, {reload: needsServerReload});
   });
   listen(document, "click", e => {
     const target = /** @type {Element | null} */ (e.target);

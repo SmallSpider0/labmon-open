@@ -72,10 +72,44 @@ function applyPageLang(pref, resolved) {
   clearSections();
   rerender();
 }
+function reloadPageLangData() {
+  if (FRAME_DESTROYED || !LIVE) return;
+  invalidateSnapshotPoll();
+  PG_DATA_STRUCT_KEY = "";
+  etagClear("events.json");
+  EV_REQ += 1; EV_INFLIGHT = 0; EV_PROM = null; EVOK = false; EV_DAYS = 0;
+  etagClear("snapshot_full.json");
+  etagClear("jobs.json");
+  etagClear("resources.json");
+  if (typeof TL_OCC_HIST !== "undefined" && TL_OCC_HIST.projectId) {
+    etagClear(tlOccEtagKey(TL_OCC_HIST.projectId, OCC_MAX_DAYS));
+  }
+  PENDING = true;
+  if (D) {
+    if (D.lite && (JDET_NET.loaded || document.querySelector?.("details.jobs")?.open || SS.get("jobsOpen", false))) {
+      loadJobsPage({silent: true, forceRev: D.revisions?.jobs ?? ""});
+    }
+    if (typeof resAreaActive === "function" && resAreaActive() && RES_STATE.loaded) {
+      loadResources({force: true});
+    }
+    if (typeof tlWantsFullHist === "function" && tlWantsFullHist() && TL_FULL_HIST.loaded) {
+      resetTlFullHist(D.id);
+      ensureTlFullHist();
+    }
+    if (typeof tlWantsOccHist === "function" && tlWantsOccHist() && TL_OCC_HIST.loaded) {
+      resetTlOccHist(D.id);
+      ensureTlOccHist();
+    }
+    loadEvents(evNeedDays(), {force: true}).then(onEventsLoaded);
+  }
+  poll();
+}
 function flushPendingSync(msg = {}) {
   const langMsg = msg.lang || PENDING_SYNC.lang;
+  const needReload = !!msg.reload || PENDING_SYNC.reload;
   const needTheme = !!msg.theme || PENDING_SYNC.theme;
   PENDING_SYNC.lang = null;
+  PENDING_SYNC.reload = false;
   PENDING_SYNC.theme = false;
   let langRedrew = false;
   if (needTheme && typeof themeSync === "function") {
@@ -91,7 +125,8 @@ function flushPendingSync(msg = {}) {
       langRedrew = true;
     }
   }
-  return langRedrew;
+  if (needReload) reloadPageLangData();
+  return {langRedrew, needReload};
 }
 function abortInflightReads({recreateAc = false} = {}) {
   try { FRAME_AC?.abort?.(); } catch (e) {}
@@ -176,6 +211,7 @@ function switchPageFrame(msg) {
   rebindProjectStores(nextId, validSnap?.title || msg.title || "");
   resetPageProjectState(nextId);
   PENDING_SYNC.lang = null;
+  PENDING_SYNC.reload = false;
   PENDING_SYNC.theme = false;
   if (msg.theme && typeof themeSync === "function") {
     themeSync({force: true, skipFrames: true});
@@ -237,6 +273,7 @@ function destroyPageFrame(reason = "evict") {
   FRAME_ACTIVE = false;
   FRAME_GEN += 1;
   PENDING_SYNC.lang = null;
+  PENDING_SYNC.reload = false;
   PENDING_SYNC.theme = false;
   abortInflightReads();
   POLL_CTL?.dispose?.();
@@ -256,7 +293,10 @@ function destroyPageFrame(reason = "evict") {
 }
 window.projectFrameDefer = function projectFrameDefer(kind, payload) {
   if (!EMBED || frameVisible()) return false;
-  if (kind === "lang" && payload) PENDING_SYNC.lang = {pref: payload.pref, eff: payload.eff};
+  if (kind === "lang" && payload) {
+    PENDING_SYNC.lang = {pref: payload.pref, eff: payload.eff};
+    if (payload.reload) PENDING_SYNC.reload = true;
+  }
   if (kind === "theme") PENDING_SYNC.theme = true;
   return true;
 };
@@ -279,6 +319,7 @@ window.projectFrame = function projectFrame(msg) {
   if (type === "sync") {
     if (!frameVisible()) {
       if (msg.lang) PENDING_SYNC.lang = {pref: msg.lang.pref, eff: msg.lang.eff};
+      if (msg.reload) PENDING_SYNC.reload = true;
       if (msg.theme) PENDING_SYNC.theme = true;
       return false;
     }
@@ -317,8 +358,8 @@ window.projectFrame = function projectFrame(msg) {
       poll();
       return true;
     }
-    const langRedrew = flushPendingSync(msg);
-    const shouldPoll = Date.now() - lastPollOk >= 15000;
+    const {langRedrew, needReload} = flushPendingSync(msg);
+    const shouldPoll = !needReload && Date.now() - lastPollOk >= 15000;
     let fullRedrew = langRedrew;
     if (!fullRedrew && PENDING) {
       redraw();
@@ -505,22 +546,25 @@ function syncPageTitle() {
   const title = D?.title || (SWITCH_LOADING ? SWITCH_TITLE : "");
   document.title = (title ? `${title} · ` : "") + "labmon";
 }
-function onPageLangChange(pref, eff) {
+function onPageLangChange(pref, eff, opts) {
   if (FRAME_DESTROYED) return;
+  const wantReload = !!(opts?.reload && LIVE);
   if (EMBED && !frameVisible()) {
     PENDING_SYNC.lang = {pref: pref ?? langPref(), eff: eff ?? langResolved()};
+    if (wantReload) PENDING_SYNC.reload = true;
     return;
   }
   syncPageTitle();
   if (typeof helpTipClose === "function") helpTipClose();
   clearSections();
   rerender();
+  if (wantReload) reloadPageLangData();
 }
-window.langSyncFromParent = (pref, resolved) => {
-  window.projectFrame({type: "sync", lang: {pref, eff: resolved}});
+window.langSyncFromParent = (pref, resolved, reload = false) => {
+  window.projectFrame({type: "sync", lang: {pref, eff: resolved}, reload: !!reload});
 };
 announceBind(() => { if (!FRAME_DESTROYED) { invalidateSectionName("ann"); rerender(); } });
-langBind((pref, eff) => onPageLangChange(pref, eff));
+langBind((pref, eff, opts) => onPageLangChange(pref, eff, opts));
 function first() { syncPageTitle(); render(); window.scrollTo(0, SS.get("scroll", 0)); tellTop(); }
 if (LIVE) { first(); POLL_CTL = visPoll(poll, 15000, frameVisible); loadEvents().then(onEventsLoaded); if (D?.lite && SS.get("jobsOpen", false)) loadJobsPage(); }      // 首屏同步渲染不等待 events.json（存储已在快照 storage 中，#509），到达后仅局部重绘时间线
 else { first(); pgTimeout(() => { saveView(); location.reload(); }, (D?.refresh || 60) * 1000); }

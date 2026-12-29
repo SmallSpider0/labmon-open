@@ -2716,7 +2716,7 @@ class HostMaintenancePageTest(LargeTest):
             "const fs=require('fs'),{mkCtx,run,fire,ADMIN_ME}=require('./tests/pages/dom.js');\n"
             "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.html.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
             "const posts=[],O=mkCtx(m[1],inp.data,{filename:'overview.js',path:'/',hash:'#/',me:{...ADMIN_ME,account:true,push_configured:false,lang:'auto',resolved_lang:'zh-CN'},\n"
-            "  fetch:(u,o)=>{posts.push([u,o?.body]);return Promise.resolve({ok:true,status:200,json:()=>Promise.resolve({lang:'en',resolved_lang:'en'})});}});\n"
+            "  fetch:(u,o)=>{if(String(u).startsWith('overview.json'))return Promise.resolve({ok:true,status:200,headers:{get:()=>null},json:()=>Promise.resolve(inp.data)});posts.push([u,o?.body]);return Promise.resolve({ok:true,status:200,json:()=>Promise.resolve({lang:'en',resolved_lang:'en'})});}});\n"
             "O.navigator.language='en-US';O.navigator.languages=['en-US'];run(O,'setLangPref(\"auto\")');\n"
             "const sideEn=O.document.getElementById('side').innerHTML,tabEn=O.document.getElementById('tabbar').innerHTML,topEn=O.document.getElementById('top').innerHTML;\n"
             "O.document.body.classList.add('mini');const sideMiniEn=run(O,'side(route())');O.document.body.classList.remove('mini');\n"

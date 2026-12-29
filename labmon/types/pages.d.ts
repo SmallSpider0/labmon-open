@@ -485,7 +485,7 @@ declare global {
   function langSystemResolve(): Language | null;
   function langPref(): MeLangReq["lang"];
   function langResolved(pref?: unknown): Language;
-  function langBind(fn: (pref: MeLangReq["lang"], resolved: Language) => void): void;
+  function langBind(fn: (pref: MeLangReq["lang"], resolved: Language, opts?: {reload?: boolean}) => void): void;
   function langSyncDom(): Language;
   function setLangPref(pref: unknown): Language;
   function t(key: string, params?: Record<string, unknown>, opts?: {lang?: string}): string;
