@@ -23,7 +23,7 @@ from .billing import (
     _shared_seconds, _slot_vram, _vm_segments, _eval_running_cu_budget, _live_budget_rates, _merge_spans, _obs_rates_from_ep_map, _overlap_s,
     _pool_balance_cu_in_conn, _reserved_cu_in_conn, _reserve_cu_check_in_conn, _pool_observed_cu_rates_in_conn, _resolve_running_cu_rate,
 )
-from .guard import guard_view, provider_health, RESCUE_KEYS
+from .guard import guard_view, isolation_ready, provider_health, RESCUE_KEYS
 from .model import (
     effective_idle_release_s,
     COLAB_ACCEL_SPECS, POOL_CU_LIMITS, _is_cpu_only_hints,
@@ -1469,6 +1469,7 @@ def _pool_warm_cards_preview(
             "metrics": _ep_live_metrics(iid, eff_ep_by_hid.get(hid), (snap_hosts or {}).get(hid)) if hid else None,
             "session_name": c.get("session_name"),
             "adopted": bool(c.get("adopted")), "attach_by": c.get("attach_by", "name"),
+            "disk_block": c.get("disk_block") or "", "result_retained": bool(c.get("rescue_owner")),
             **({"endpoint": c["endpoint"]} if is_owner_view and c.get("attach_by") == "endpoint" and valid_endpoint(c.get("endpoint")) else {}),
             **({k: c.get(k) for k in ("guard_version", "guard_state", "result_state", "drive_stage", "guard_reason", "rescue_until",
                                       "rescue_hard_until", "rescue_started_at")} if is_owner_view
@@ -2306,7 +2307,7 @@ def _hide_other_jobs(cards: list[dict[str, Any]], grab: Mapping[str, Any], viewe
             for key in (() if provider else (*RESCUE_KEYS, "endpoint", "release_alerted", "origin_op_id", "guard_state", "result_state", "guard_version",
                         "drive_stage", "drive_verified", "sync_mode", "delivery_until", "cancel_prepare", "append_cancel",
                         "start_op_payload", "start_requests", "start_binding", "pending_job", "cleaned_attempt_id",
-                        "last_cleanup", "previous_lease_id", "vm_init_attempt_id", "prepared_launch", "launch_claimed", "sync_protocol")):
+                        "last_cleanup", "previous_lease_id", "vm_init_attempt_id", "prepared_launch", "launch_claimed", "sync_protocol", "isolation_protocol", "isolation_gen", "rescue_owner")):
                 item.pop(key, None)
             if hide_others:
                 owner = submitter if item is card else item.get("owner")
@@ -2605,6 +2606,8 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
         for card in cards:
             card.pop("slot_states", None)
             card.pop("slot_batch", None)
+            card["isolation_ready"] = bool(pstat["online"] and isolation_ready(pstat, card))
+            card["result_retained"] = bool(card.pop("rescue_owner", None))
         if not is_own or not _can_view_all_jobs(pid, who):
             _hide_other_jobs(cards, grab, _actor_name(who) or "", attempts, hide_others=not _can_view_all_jobs(pid, who), provider=is_own)
         manual = manual_sessions(pid, grab, pstat, conn=conn, targets=targets, owner=is_own)
@@ -2623,7 +2626,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
     ]
     history_tasks = [copy.deepcopy(x) for x in grab["tasks"] if x.get("status") in FG.TERMINAL_STATUSES]
     history_tasks.sort(key=lambda x: x.get("done_at") or x.get("updated_at") or 0, reverse=True)
-    keys = ["online", "reconciled", "last_seen", "age_s", "sessions_complete", "guard_version", "drive_available", *sharing.FIELDS]
+    keys = ["online", "reconciled", "last_seen", "age_s", "sessions_complete", "guard_version", "isolation_protocol", "drive_available", *sharing.FIELDS]
     if is_own:
         keys.extend(("token", "configured", "host_label", "version", "os", "sessions_ok", "sessions_ambiguous", "sessions_error", "unnamed_session_count",
                      "last_valid_heartbeat_at", "last_reconciled_at", "recovery_gen", "control_gen", "colab_cli"))

@@ -2860,7 +2860,8 @@ def _check_lease(cfg):
     if (state.get("release_claimed") or state.get("instance_id") != cfg["run_id"]
             or any(state.get(k) != cfg[k] for k in ("attempt_id", "lease_id", "lease_gen", "vm_launch_op_id"))
             or state.get("submitted_by") != (cfg.get("user") or cfg["submitted_by"]) or state.get("project") != cfg.get("project")
-            or state.get("sync_mode") != "auto" or state.get("cleaned")
+            or state.get("sync_mode") != "auto" or state.get("cleaned") or state.get("sync_revoked")
+            or (state.get("isolation_protocol") and state.get("job_id") != cfg.get("job_id"))
             or time.monotonic() >= state.get("rescue_started", float("inf")) + 1800):
         raise DriveSyncError("租约身份或交付窗口已变更", kind="fence")
 

@@ -183,10 +183,22 @@ def script_info(path):
     return data, hashlib.sha256(data).hexdigest()
 
 
+def guard_script_bytes() -> bytes:
+    """远端只安装 guard.py，在校验前用隔离模块源码替换相对导入。"""
+    path = Path(__file__).with_name("colab_vm_guard.py")
+    source = path.read_text(encoding="utf-8")
+    binding, = (node for node in ast.parse(source).body
+                if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module == "colab_vm_isolation")
+    lines = source.splitlines(keepends=True)
+    lines[binding.lineno - 1:binding.end_lineno] = [path.with_name("colab_vm_isolation.py").read_text(encoding="utf-8")]
+    return "".join(lines).encode("utf-8")
+
+
 def guard_payload(payload, op_id):
-    data, sha = script_info(Path(__file__).with_name("colab_vm_guard.py"))
+    data = guard_script_bytes()
+    sha = hashlib.sha256(data).hexdigest()
     fields = ("instance_id", "host_id", "worker_home", "lease_id", "attempt_id", "lease_gen", "idle_release_s",
-              "ckpt_dir", "task_deadline_s", "require_drive_sync", "sync_mode", "guard_version", "submitted_by", "project", "jobs_name")
+              "job_id", "ckpt_dir", "task_deadline_s", "require_drive_sync", "sync_mode", "guard_version", "submitted_by", "project", "jobs_name")
     return dict({key: payload.get(key) for key in fields}, vm_launch_op_id=op_id, sha=sha,
                 encoded=base64.b64encode(zlib.compress(data, 9)).decode("ascii"))
 

@@ -9,7 +9,7 @@ import threading
 import time
 
 from . import colab_cli as CC, colab_drive as CD, colab_drive_sync as DS, colab_relay as CR
-from .colab_vm_guard import IDENTITY
+from .colab_vm_guard import DRIVE_KEYS, IDENTITY
 from .colab_pool.model import session_index
 
 
@@ -46,9 +46,9 @@ def _same_assignment(current, job):
 
 
 def _pending(receipt, job):
-    if not job or job.get("drive_stage") in ("expired", "confirmed"):
+    if not job or job.get("drive_stage") in ("expired", "confirmed", "revoke"):
         return False
-    if any(receipt.get(k) != job.get(k) for k in (*IDENTITY, "vm_launch_op_id", "job_id")):
+    if any(receipt.get(k) != job.get(k) for k in DRIVE_KEYS):
         return False
     if receipt["state"] == "ready" and job.get("public"):
         if receipt.get("public_key") != DS.public_key(job["pool_id"], job["public_binding"]):
@@ -68,6 +68,7 @@ def _saved_receipt(local, job):
 def _same_grant(current, job):
     """普通续期沿用授权，撤销、暂停或切换准备阶段后不再沿用。"""
     return (_same_assignment(current, job)
+            and (current["drive_stage"] == "revoke") == (job["drive_stage"] == "revoke")
             and (current["drive_stage"] == "cancel_prepare") == (job["drive_stage"] == "cancel_prepare")
             and (current["drive_stage"] == "preparing") == (job["drive_stage"] == "preparing"))
 
@@ -106,7 +107,7 @@ class _SyncLog:
 
         self.prefix = f"Drive pool={tag('pool_id')} session={tag('session_name')} attempt={attempt}"
         self.start = time.monotonic()
-        self.stage = {"preparing": "prepare", "cancel_prepare": "cancel_prepare",
+        self.stage = {"preparing": "prepare", "cancel_prepare": "cancel_prepare", "revoke": "revoke",
                       "running": "push_ckpt"}.get(job["drive_stage"], "push_out")
         self.step = "guard_lock"
 
@@ -273,7 +274,7 @@ class AutoSync:
                 accept_only = bool(pending and pending["state"] == "verified" and job.get("verified") == self.proof(pending))
                 board_verified = bool(job.get("verified") and job["drive_stage"] != "preparing")
                 # 重启首检期间尚无可执行传输的客户端；纯收尾确认不访问 Drive，允许直接执行 guard_accept。
-                if (host.sharing.runtime is None and job["drive_stage"] != "cancel_prepare"
+                if (host.sharing.runtime is None and job["drive_stage"] not in ("cancel_prepare", "revoke")
                         and not accept_only and not board_verified):
                     continue
                 if name in self.active or time.monotonic() < self.retry.get(name, (0, 0))[1]:
@@ -325,7 +326,7 @@ class AutoSync:
             if job["drive_stage"] == "preparing":
                 if isinstance(exc, DS.DriveSyncError) and exc.kind in ("manifest", "binding_conflict", "conflict", "io", "fence"):
                     self._receipt(job, "invalid_input")
-            elif job["drive_stage"] != "cancel_prepare":
+            elif job["drive_stage"] not in ("cancel_prepare", "revoke"):
                 try:
                     with CC.session_guard(self.host.colab_config, name, deadline=min(job["deadline"], time.monotonic()+10)):
                         if not self._authorized(job) or not _same_stage(self.current.get(key), job):
@@ -350,7 +351,7 @@ class AutoSync:
         return dict(job, launch_op_id=job["vm_launch_op_id"])
 
     def _receipt(self, job, state, *, log=None, **fields):
-        info = {k: job[k] for k in (*IDENTITY, "vm_launch_op_id", "job_id")}
+        info = {k: job[k] for k in DRIVE_KEYS}
         receipt = dict(info, state=state, **fields)
         name = job["session_name"]
         with self.lock:
@@ -427,6 +428,12 @@ class AutoSync:
             return host._vm_status(name, identity, deadline=job.get("deadline"), **control)
 
         local = host.state.managed_sessions().get(name, {})
+        # reconcile 已替换旧授权。进入同一会话锁后，旧线程不能再发起上传。
+        if job["drive_stage"] == "revoke":
+            if self._authorized(job):
+                vm_status(self._identity(job), "guard_reserve", drive_action="revoke", job_id=job["job_id"],
+                          execution_gen=job["execution_gen"], rc=job.get("rc"))
+            return
         saved = _saved_receipt(local, job)
         cancel = job["drive_stage"] == "cancel_prepare"
         if cancel or job["drive_stage"] == "preparing":

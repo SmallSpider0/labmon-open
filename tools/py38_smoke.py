@@ -100,11 +100,16 @@ def _check_inproc_core_apis(tmpdir: Path, qroot: Path) -> None:
     if str(LABMON_DIR) not in sys.path:
         sys.path.insert(0, str(LABMON_DIR))
 
+    sys.path.insert(0, str(REPO))
+    from labmon import colab_vm_guard
     import labmon_agent
     import labmon_ephemeral
     import probe
     import worker.cli as wcli
     import worker.pure as wpure
+
+    if colab_vm_guard.guard_report({"isolation_protocol": 1}, 0).get("isolation_protocol") != 1:
+        raise RuntimeError("Colab 看门狗隔离协议回报异常")
 
     # worker.pure：JSONL 字节偏移增量读取（scan_jsonl -> read_jsonl_from）+ 事件时钟推进
     jpath = tmpdir / "events.jsonl"

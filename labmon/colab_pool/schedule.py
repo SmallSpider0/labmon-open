@@ -13,7 +13,7 @@ from ..worker import pure as WP
 from ..worker import sched as WS, measure as WM
 from ..worker.common import CUT_EST_MARGIN, WAIT_CAP_S, UTIL_FULL, STATUS_STALE_S
 from .billing import _positive_finite_float, _QueueBudget
-from .guard import _vm_stopping, supply_blocked
+from .guard import _vm_stopping, supply_blocked, accepts_submitter
 from .model import card_born_at, _card_end, job_hardware_matches, colab_tier_key, _session_tier_key
 from .model import _is_cpu_only_hints, MAX_VM_SLOTS, _card_attempts, slot_resources, card_slots, effective_cap, DEFAULT_TIMEOUT_MIN, WARM_CARD_ACTIVE_STATES, _json_loads_dict, _mapping_or_empty, _session_matches_targets, is_pool_owned_session
 
@@ -92,6 +92,8 @@ def _job_matches_card(job: Mapping[str, Any], card: Mapping[str, Any] | None,
         return False
     if card is None:
         return True
+    if card.get("disk_block") or not accepts_submitter(card, job):
+        return False
     return now is None or fits_lifetime(job, card, now, fresh=fresh)
 
 
@@ -514,6 +516,8 @@ class _WarmLane:
         for i in range(self.start, len(self.jobs)):
             job = self.jobs[i]
             jid = job["job_id"]
+            if not accepts_submitter(card, job):
+                continue
             if jid in ctx.jobs and job["eligible"]:
                 if not fits_lifetime(job, card, now):
                     if i == self.start and (self.shortest is None or _cut_minutes(job) < _cut_minutes(self.shortest)):
@@ -561,6 +565,8 @@ class _QueueRound:
 
     def warm_jobs(self, conn, pid, card, now, held=0.):
         """按型号缓存兼容的成员清单。每卡只推进到第一个可用队首，拼卡可继续取下一单。"""
+        if card.get("disk_block"):
+            return
         if self.tiers is None:
             # job_targets 已按硬件要求取交集，单次分桶后只需逐卡核对可用寿命。
             self.tiers = {}

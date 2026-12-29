@@ -954,6 +954,8 @@ def _prepare_card_stop_in_tx(
                 continue
             if not release and card.get("release_kind") == "manual":
                 raise ColabPoolError(409, "该任务已申请整机释卡，正在排空")
+            if release and grab["warm_cards"][sname].get("rescue_owner"):
+                raise ColabPoolError(409, "本机保留未交付结果，请仅停止本任务")
             if release and card.get("shared_slot"):
                 raise ColabPoolError(409, "还有其他槽位，请仅停止本任务")
             if release:

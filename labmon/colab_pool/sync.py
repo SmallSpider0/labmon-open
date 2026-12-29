@@ -7,8 +7,9 @@ import secrets
 from .. import store as DB
 from ..colab_drive_sync import DriveSyncError, public_key, delivery_proof, valid_delivery
 from . import drive_plan as DP
-from .guard import delivery_deadline, freeze_card
-from .attempts import DRIVE_KEYS, settle_stopped_in_tx, record_stage, mark_not_started, rollback_prepare, clear_reset, _enter_releasing_in_tx, _is_project_archived, _update_attempt_meta_in_tx
+from ..colab_vm_guard import DRIVE_KEYS
+from .guard import delivery_deadline, freeze_card, isolation_ready
+from .attempts import settle_stopped_in_tx, record_stage, mark_not_started, rollback_prepare, clear_reset, _enter_releasing_in_tx, _is_project_archived, _update_attempt_meta_in_tx
 from .model import (stop_kind, remove_cleaned_slot, slot_items, GRAB_LAUNCH_GRACE_S, ColabPoolError, _json_loads_dict, _queue_outbox_in_tx,
                     colab_pool_owner, is_pool_owned_session, _sessions_snapshot_trustworthy)
 from .pools import _is_member_in_conn
@@ -215,6 +216,32 @@ def _exchange_cancel(pid, name, card, receipts, jobs, now, grab, events):
     return False
 
 
+def _revoke_delivery(conn, pid, card, hb, jobs):
+    """只发撤权指令，不下发目录或可用于上传的计划。旧端停在原地。"""
+    if (not isolation_ready(hb, card)
+            or card.get("state") != "reconcile_hold" or card.get("hold_from") != "result_unconfirmed"
+            or card.get("compute_state") != "ended" or card.get("sync_mode") != "auto"
+            or card.get("result_state") == "confirmed" or card.get("reset_release")
+            or not card.get("execution_gen") or card.get("reset_gen") != card.get("lease_gen")
+            or not all(card.get(k) for k in DRIVE_KEYS) or not card.get("submitted_by")):
+        return False
+    row = conn.execute("SELECT rc,meta_json FROM colab_attempts WHERE pool_id=? AND attempt_id=? AND instance_id=? "
+                       "AND submitted_by=? AND project=?", (pid, card["attempt_id"], card["instance_id"],
+                                                           card["submitted_by"], card["project"])).fetchone()
+    if not row:
+        return False
+    meta = _json_loads_dict(row[1])
+    if (meta.get("lease_gen") != card["execution_gen"] or meta.get("origin_job_id") != card["job_id"]
+            or meta.get("origin_lease_id") != card["lease_id"]):
+        return False
+    job = {k: card.get(k) for k in DRIVE_KEYS + ("execution_gen", "session_name", "endpoint", "origin_op_id",
+                                                "adopted", "attach_by", "shared_slot")}
+    jobs.append(dict(job, pool_id=pid, mode="auto", drive_stage="revoke", rc=row[0]))
+    changed = card.get("isolation_gen") != card["reset_gen"]
+    card["isolation_gen"] = card["reset_gen"]
+    return changed
+
+
 def exchange(conn, pid, grab, hb, body, now, jobs, events=None, *, deferred=None):
     """跳过返回 None，完成则返回是否改动池状态。暂不能核对的尝试不视为撤销。"""
     if (not hb.get("sync_protocol") or grab.get("lease_frozen")
@@ -252,6 +279,9 @@ def exchange(conn, pid, grab, hb, body, now, jobs, events=None, *, deferred=None
         if card["state"] == "reconcile_hold" and card.get("hold_from") == "cancel_prepare":
             if card.get("cancel_prepare") and not card.get("identity_conflict"):
                 changed |= _exchange_cancel(pid, name, card, receipts, jobs, now, grab, events)
+            continue
+        if card.get("drive_stage") == "expired":
+            changed |= _revoke_delivery(conn, pid, card, hb, jobs)
             continue
         accept_only = bool(card.get("drive_verified") and card.get("drive_stage", "running") != "preparing")
         if not sync_ready and not accept_only:

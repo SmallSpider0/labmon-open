@@ -1345,6 +1345,8 @@
   "feat_colab_pool_admission_desc": "Check new requests and dispatches against card lifetime, pool balance, and 7-day member usage",
   "feat_colab_vm_slots_label": "Colab per-card isolation",
   "feat_colab_vm_slots_desc": "Available only after a managed instance reports slot protocol; dispatch remains single-task",
+  "feat_colab_result_isolation_label": "Colab output isolation",
+  "feat_colab_result_isolation_desc": "Reuse with retained local outputs requires isolation support from both the provider and instance",
   "feat_colab_runtime_guard_label": "Colab watchdog",
   "feat_colab_runtime_guard_desc": "Managed instances protect outputs per lease generation and release within time limits when reported",
   "feat_colab_warm_reuse_label": "Colab warm-card reuse",

@@ -17,6 +17,7 @@ from ..records import log_events
 
 from . import drive_plan as DP
 from .schedule import _QueueRound, fits_lifetime, packing_history, packing_room, refine_adopted_birth, session_born_at
+from ..colab_vm_guard import DRIVE_KEYS
 from .attempts import (
     attempt_origin, start_excluded, record_stage, unstarted_job, settle_unstarted, confirm_cleanup, _worker_terminal, capture_attempt_tail, finish_cleanup,
     may_have_started, _mark_card_resetting_in_tx, _check_pool_capacity_in_tx, _enter_releasing_in_tx, _expire_stale_leases_committed,
@@ -37,7 +38,7 @@ from .model import (
     colab_pool_owner, is_colab_pool_id, lease_work_dir, is_pool_owned_session,
 )
 from .pools import _POOL_SELECT, _is_member_in_conn, _pool_grab, _require_member_in_tx, ensure_migrated
-from .guard import release_permit, reset_requests_release, freeze_card, _vm_stopping, hold_expired_result, reconcile_guard_report_in_tx, rescue_notice, result_release_decision, supply_blocked
+from .guard import accepts_submitter, release_permit, reset_requests_release, freeze_card, _vm_stopping, hold_expired_result, reconcile_guard_report_in_tx, rescue_notice, result_release_decision, supply_blocked
 from .model import _notify_colab_grab
 from .provider import _ensure_lease_owner_checked_in_tx, flush_pool_side_effects, is_pool_dispatch_frozen
 
@@ -1430,13 +1431,26 @@ def _clean_vm_slot(conn, report, vm, aid, releasing):
     return False, None
 
 
+def _isolated_cleanup(card, vm, pl):
+    """撤权登记和本地隔离回执必须同代。已过期的交付状态留在原尝试。"""
+    return (pl.get("stage") == "cleaned" and pl.get("guard_state") == "idle"
+            and pl.get("warm_state") in ("busy", "warm_idle") and pl.get("drive_stage") == "expired"
+            and pl.get("result_state") in ("pending", "failed") and card.get("result_state") != "confirmed"
+            and card.get("hold_from") == "result_unconfirmed" and card.get("sync_mode") == "auto"
+            and card.get("isolation_gen") and card["isolation_gen"] == card.get("reset_gen")
+            and pl.get("guard_version") == 1 and pl.get("isolation_protocol") == 1
+            and type(pl.get("isolated_gen")) is int and pl["isolated_gen"] == card.get("execution_gen")
+            and all(card.get(k) and pl.get(k) == card[k] for k in DRIVE_KEYS)
+            and card.get("submitted_by") and vm.get("rescue_owner", card["submitted_by"]) == card["submitted_by"])
+
+
 def _cleanup_flags(
-    card: dict[str, Any], vm: dict[str, Any], stage: str, ws: str, drained: bool, now: float,
+    card: dict[str, Any], vm: dict[str, Any], stage: str, ws: str, drained: bool, now: float, isolated=False,
 ) -> tuple[bool, bool, bool, bool]:
     # 交付确认和清理回执可分两次到达。保留隔离原因，直到本代回执真正被消费。
     shared_cleanup = card is not vm or bool(vm.get("last_cleanup"))
     result_held = card.get("hold_from") == "result_unconfirmed"
-    can_clean = stage == "cleaned" and result_release_decision(card, now=now) == "allow"
+    can_clean = bool(isolated or (stage == "cleaned" and result_release_decision(card, now=now) == "allow"))
     late_cleanup = (result_held and card.get("state") == "reconcile_hold" and can_clean
                     and (ws == "warm_idle" or (shared_cleanup and ws == "busy")
                          or (not shared_cleanup and drained and ws in ("releasing", "reset_blocked"))))
@@ -1526,6 +1540,9 @@ def _reconcile_pool_lease_sync(
         if reset_release is not None and not _accept_stop_receipt(conn, report, pl_aid, reset_release):
             return out
         changed = reconcile_guard_report_in_tx(card, pl, now=now)
+        if card is not vm and "disk_block" in card and vm.get("disk_block") != card["disk_block"]:
+            vm["disk_block"] = card["disk_block"]
+            changed = True
         _sync_attempt_paths_in_tx(conn, pl_aid, str(pl.get("work_dir") or "").strip(), str(pl.get("jobs_name") or "").strip())
         # Agent 自主超时触发的受控下一代迁移（busy/start_pending/reconcile_hold + autonomous_timeout + pl_gen == card_gen + 1）
         if auto_timeout and pl_aid and pl_gen == int(card.get("execution_gen") or card.get("lease_gen") or 0) + 1:
@@ -1540,11 +1557,18 @@ def _reconcile_pool_lease_sync(
         _record_exit(conn, pl_aid, stage, now)
         if not releasing and stage in ("exited", "sync_failed"):
             changed |= hold_expired_result(card, now=now)
-        shared_cleanup, result_held, can_clean, late_cleanup = _cleanup_flags(card, vm, stage, ws, drained, now)
+        isolated = (not grab.get("lease_frozen") and not vm.get("identity_conflict") and not vm.get("missing_count")
+                    and _isolated_cleanup(card, vm, pl))
+        shared_cleanup, result_held, can_clean, late_cleanup = _cleanup_flags(card, vm, stage, ws, drained, now, isolated)
         if changed or late_cleanup:
             record_stage(conn, card, now)
 
-        if start_safe or (ws in ("start_failed", "start_uncertain") and may_have_started(card)):
+        if isolated and late_cleanup:
+            vm["rescue_owner"] = card["submitted_by"]
+            card["result_state"] = "isolated"
+            need_flush, sync_bind_args = _clean_vm_slot(conn, report, vm, pl_aid, False)
+            changed = True
+        elif start_safe or (ws in ("start_failed", "start_uncertain") and may_have_started(card)):
             need_flush, notify_msg = _reconcile_start_failure_in_tx(conn, report, start_safe, pl_aid, reset_err)
             changed |= bool(notify_msg or out.get("start_failed_reconciled"))
         elif releasing or (stage == "cleaned" and shared_cleanup and (
@@ -1681,7 +1705,7 @@ def _pack_candidate(conn, pid, grab, card, now, job_id, board_jobs, room, histor
         plan = DP.plan_for(job, policy)
         if not plan or (plan["mode"] in ("auto", "off") and not prepared and card.get("sync_protocol") != 1):
             continue
-        # 一个工作区只有一份代码。不同输入源或绑定代次须等旧任务结束，不能覆盖在跑任务。
+        # 旧协议按项目共享工作区，拼卡仍要求同一输入源和绑定代次。
         current = room.inputs.get((job["submitted_by"], job["project"]))
         if current is not None and plan.get("pull") and DP.personal_plan(current) != DP.personal_plan(plan):
             continue
@@ -1884,6 +1908,7 @@ def _reserve_online_warm_card_reuse_in_tx(
         "lease_id": lid,
         "attempt_id": aid,
         "gen": lease_gen,
+        "job_id": jid,
         "project": proj,
         "submitted_by": sub,
         "jobs_name": sched_job["jobs_name"],
@@ -1965,6 +1990,7 @@ def _verify_start_dispatch_preconditions(
         start = _StartIdentity(pid, hid, iid, lid, aid, jid, lease_gen, request_id)
         vm, c = _pending_start(grab, start)
         if (not c or not vm or c.get("project") != proj or vm.get("missing_count") or vm.get("identity_conflict")
+                or not accepts_submitter(vm, c)
                 or _vm_stopping(vm) or not is_pool_owned_session(vm.get("session_name"), grab, pool_id=pid)):
             return False, "stale_card"
         if c.get("start_deadline") and now >= c["start_deadline"]:

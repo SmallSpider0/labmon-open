@@ -209,7 +209,7 @@ labmon/colab_drive_setup.py 本机纯 Python Google Drive 目录共享与自动�
 labmon/colab_drive_sync.py 独立纯标准库 Python 3.8+ Drive v3 同步、权限管理与 4-Pass Seqlock 断点引擎（按需懒下发，不进 worker zipapp）
 labmon/colab_host.py    Colab 池供给侧本机常驻守护（`labmon colab host`）：出站 HTTPS 长轮询、轻量唤醒对账、两阶段停卡、低频保活、按需防休眠、空闲升级与 launchd/systemd/Windows 登录计划任务托管
 labmon/colab_host_guard.py  Colab 供给侧连接代次与可取消轮询、唤醒/网络恢复监督、按需 caffeinate 防休眠与半断网自主止损
-labmon/colab_vm_guard.py    独立纯标准库 Python 3.8+ Colab VM 结果优先死手看门狗（按 SHA-256 按需下发，不进 worker zipapp）：核验交付，抢救过期保留实例和目录，确认空闲后按时限兜底释放
+labmon/colab_vm_guard.py    独立纯标准库 Python 3.8+ Colab VM 结果优先死手看门狗（按 SHA-256 按需下发，不进 worker zipapp）：核验交付，交付到期保留结果，隔离后限原提交者复用，未交付时禁止释卡
 labmon/colab_launch.py  Colab 旧命令迁移提示、会话保活与停机收尾（keepalive / stop）
 labmon/colab_relay.py   纯内网无公网入口看板的本机侧 Colab 中继上报（labmon colab relay）：经 colab exec 把 labmon_ephemeral 的只读探测送去远端，结果交给 EphemeralTracker 经 client.call 上报、响应远程 stop（令牌不下发远端）
 labmon/platform.py      SCM 平台的接口（登录、作业列表、克隆、停止、提交）
