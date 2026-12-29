@@ -101,8 +101,8 @@
 <a id="c20"></a>
 ### 20. 服务租约（主/备节点主动动作门控）
 
-- **唯一实现（全量）**：`lease.remote_sh`（`overview.lease_part`）/ `homes` / `decide` / `tick` / `release` / `take` / `set_marker` / `flag` / `view` / `text`；门控 `lease.primary`、`lease.need`、`lease.recent_primary`、`lease.holds_lease`；写接口 `serve.Handler._standby` / `standby_ok` / `live_snapshot`；页面 `standbyBar`（overview_js/app.js）
-- **口径**：**服务租约（主/备节点主动动作门控）**：多看板并存时在各 `worker_home` 下的 `labmon_server.json` 上仲裁。所有写入都须先取得 `lease._REMOTE_LOCK` 的排他锁。续约复用 `overview.fetch` 的连接，`lock_failed` 使 `decide` 判为备用，无锁读数仅供查看。主机不可达时沿用本机 `server.json` 标记。分持租约时 ID 大者让出，停机时由 `serve._halt_overview` 释放。仅已确认的部署重启且 `joint.revoking()` 为假时保留有效主租约。备用节点除 `serve.standby_ok` 外拒绝一切采集、写 worker、平台操作、借用、推送与写请求；详见[部署文档](../deploy.md#主与备用服务租约)。
+- **唯一实现（全量）**：`lease.remote_sh`（`overview.lease_part`）/ `homes` / `op` / `decide` / `tick` / `release` / `take` / `set_marker` / `flag` / `view` / `text`；门控 `lease.primary`、`lease.need`、`lease.recent_primary`、`lease.holds_lease`；写接口 `serve.Handler._standby` / `standby_ok` / `live_snapshot`；页面 `standbyBar`（overview_js/app.js）
+- **口径**：**服务租约（主/备节点主动动作门控）**：多看板并存时在各 `worker_home` 下的 `labmon_server.json` 上仲裁。所有写入都须先取得 `lease._REMOTE_LOCK` 的排他锁。续约复用 `overview.fetch` 的连接，`lock_failed` 使 `decide` 判为备用，无锁读数仅供查看。主机不可达时沿用本机 `server.json` 标记。`lease.tick` 的续约与分持让出共用一次仲裁预算。停机时 `serve._OfflineHTML.close`、`_Collector.halt` 和 `_halt_overview` 共用截止时间，采集未停则不交接、不释放。仅部署重启复核通过且 `joint.revoking()` 为假时主动保留有效主租约，否则按剩余时间尝试释放。备用节点除 `serve.standby_ok` 外拒绝一切采集、写 worker、平台操作、借用、推送与写请求；详见[部署文档](../deploy.md#主与备用服务租约)。
 
 <a id="c21"></a>
 ### 21. 冷备与恢复
@@ -284,7 +284,7 @@
 <a id="c175"></a>
 ### 175. 部署判定、Traceback 提取、按需进程自诊与页面文本泄露检查
 
-- **唯一实现（全量）**：`tools/deploy.py`（`deploy`、`_update_remote`、`make_bundle`、`wait_new`）；`labmon/deploy.py`（`is_doc`、`is_worker`、`has_worker`、`is_page`、`log_text`、`tracebacks`、`apply`、`local_restart`、`_claim`、`planned_restart`、`status`、`diag`、`RUNNING`）；页面检查 `leak`（tests/pages/dom.js）
+- **唯一实现（全量）**：`tools/deploy.py`（`deploy`、`_update_remote`、`make_bundle`、`wait_new`）；`labmon/deploy.py`（`is_doc`、`is_worker`、`has_worker`、`is_page`、`log_text`、`tracebacks`、`apply`、`local_restart`、`_restart`、`_claim`、`planned_restart`、`status`、`diag`、`RUNNING`）；页面检查 `leak`（tests/pages/dom.js）
 - **口径**：**部署判定、Traceback 提取、按需进程自诊与页面文本泄露检查**：`labmon/deploy.py` 统一判定改动是否纯文档、是否需重启/拉起 worker/通知活跃会话/核对页面，并提取本次启动后 Traceback 与按需只读进程自诊 `diag`（仅内网管理员 `?diag=1`）；部署冒烟与页面单测共用 `leak` 拦截 `NaN`/`undefined`/`Infinity`。详见[部署文档](../deploy.md#部署)。
 
 <a id="c199"></a>
@@ -306,10 +306,10 @@
 - **口径**：**Linux 看板进程 glibc 内存回收与 64 MiB arena 自诊**：抑制多核 Linux（含 WSL2）下 `labmon serve` 长期运行后 glibc arena 碎片导致 RSS 膨胀：`service.unit_text` 在 Linux systemd 单元默认写入 `MALLOC_ARENA_MAX=2`（尊重 drop-in 覆盖）；`deploy.maybe_trim_memory` 在 `Overview.after_round` 空闲间隙每 300s 且 RSS ≥256 MiB 时执行 `gc.collect()` + `malloc_trim(0)`（非 Linux/musl 静默降级）；`deploy.diag` 按需流式解析 `/proc/self/status` 与 `smaps` 汇总 64 MiB 匿名 arena（不露文件路径与虚拟地址）。
 
 <a id="c221"></a>
-### 221. 看板侧唯一取时刻接缝与测试冻结时钟
+### 221. 看板侧取时刻、剩余预算与测试冻结时钟
 
-- **唯一实现（全量）**：`labmon/util.py`（`now`、`set_clock`、`freeze_clock`、`FrozenClock`、`reset_clock`）；测试 `tests/fixtures.Clock` / `Hosts`；棘轮 `tests/test_suite_ratchet.py`
-- **口径**：**看板侧唯一取时刻接缝与测试冻结时钟**：看板各模块取当前 Unix 时间统一走 `labmon/util.py` 的 `now()`（生产直调 `time.time()`），测试通过 `set_clock`/`freeze_clock`/`FrozenClock`（与 `tests/fixtures.Clock` / `Hosts` 联动，支持 `thread_local` 隔离）确定性推进时钟；防回退棘轮由 `tests/test_suite_ratchet.py` 永久守卫，除 `labmon/util.py` 外其余 `labmon/*.py` 直接调用 `time.time()` 只降不升。
+- **唯一实现（全量）**：`labmon/util.py`（`now`、`monotonic`、`remaining`、`share_deadline`、`set_clock`、`freeze_clock`、`freeze_monotonic`、`FrozenClock`、`reset_clock`）；测试 `tests/fixtures.Clock` / `Hosts`；棘轮 `tests/test_suite_ratchet.py`
+- **口径**：停机和仲裁用 `util.monotonic()` 定截止时间，`util.share_deadline` 按剩余待试项数分配本次截止时间，`util.remaining` 按剩余时间和单次上限取较小值，到期返回零。测试用 `freeze_monotonic` 单独冻结当前线程的预算时钟。看板各模块取当前 Unix 时间统一走 `labmon/util.py` 的 `now()`（生产直调 `time.time()`），测试通过 `set_clock`/`freeze_clock`/`FrozenClock`（与 `tests/fixtures.Clock` / `Hosts` 联动，支持 `thread_local` 隔离）确定性推进时钟；防回退棘轮由 `tests/test_suite_ratchet.py` 永久守卫，除 `labmon/util.py` 外其余 `labmon/*.py` 直接调用 `time.time()` 只降不升。
 
 <a id="c223"></a>
 ### 223. 项目永久累计卡·时与 CPU 核·时统计与展示

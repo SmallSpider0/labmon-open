@@ -21,6 +21,7 @@ from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
 from labmon import fleet as F  # noqa: E402
 from labmon import lan as L  # noqa: E402
 from labmon import overview as O  # noqa: E402
+from labmon import util  # noqa: E402
 from labmon import queuectl as Q  # noqa: E402
 from labmon.health import DOWN_S  # noqa: E402
 from labmon.records import records  # noqa: E402
@@ -321,6 +322,25 @@ class DeployGraceTest(_LanFixture, MediumTest):
 
 
 class LanTest(_LanFixture, MediumTest):
+    def test_budget_exhausted_without_recording_offline(self):
+        attempted = []
+
+        def unreachable(hp, *, timeout):
+            attempted.append(timeout)
+            clock.advance(timeout)
+            raise TimeoutError
+
+        targets = ([("a.invalid", 80), ("b.invalid", 80)], [("c.invalid", 22)])
+        with mock.patch.dict(os.environ, LABMON_LAN=""), mock.patch.object(L, "targets", return_value=targets), \
+                util.freeze_monotonic(10) as clock, mock.patch.object(L.socket, "create_connection", unreachable):
+            self.assertFalse(L.check(T0, deadline=10.25)["ok"])
+        self.assertEqual(len(attempted), 3)
+        for timeout in attempted:
+            self.assertAlmostEqual(timeout, 0.25 / 3)
+        self.assertEqual(clock.time(), 10.25)
+        self.assertIsNone(L._cache["v"])
+        self.assertFalse((state_dir() / "lan.json").exists())
+
     def test_since_kept(self):
         self.assertEqual(L.check(T0), {"ok": False, "since": T0, "checked": T0})
         self.assertEqual(L.check(T0 + 600)["since"], T0)              # 接着上次离线的起点
@@ -335,7 +355,7 @@ class LanTest(_LanFixture, MediumTest):
         env = {k: v for k, v in os.environ.items() if k != "LABMON_LAN"}
         self.enterContext(mock.patch.dict(os.environ, env, clear=True))
         tried, up = [], {("plat", 80)}
-        with mock.patch.object(L, "_reach", side_effect=lambda hp: tried.append(hp) or hp in up), \
+        with mock.patch.object(L, "_reach", side_effect=lambda hp, **kw: tried.append(hp) or hp in up), \
                 mock.patch.object(L, "targets", return_value=([("plat", 80)], [("a", 22), ("b", 22)])):
             L.note(True, T0)
             self.assertTrue(L.check(T0 + 10)["ok"])

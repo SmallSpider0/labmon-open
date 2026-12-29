@@ -11,7 +11,7 @@
 - 门 primary()：采集（serve 的 Overview、Project）、组内服务器的探测与保活守护、平台操作（fleetops.start）、改 worker（workerctl）、
   通知（service.notify）、看板的写请求都先问它；server.json 还没有（这台没跑过租约）按主算，保持以前的行为。
 - 备用时（tick）：每个 worker_home 挑一台连得上的在用主机读一次、能拿就拿；几个 worker_home 分在两台手里时 id 大的那台把手上的放掉（不会两边同时放、同时抢）。
-- 释放：serve 停机时 release()，仅计划部署重启且复核通过时保留原租约。labmon service stop 另把本机标记置假（set_marker）。
+- 释放：serve 停机确认采集停止后按剩余预算释放，部署重启复核通过时保留。labmon service stop 另把本机标记置假（set_marker）。
 """
 from __future__ import annotations
 
@@ -34,10 +34,11 @@ from .state import load_json, save_json, state_root
 from .worker.pure import LEASE_FILE as FILE
 
 TTL = 600                           # 租约多久不续就算没人持有（秒，按共享盘的时钟：远端脚本的 clock）
-TIMEOUT = 30                        # 备用时读一次、释放、强制拿的 ssh 限时
-RELEASE_S = 10                      # 停服务时释放租约最多等多久（systemd 缺省 90 秒、launchd 20 秒后就硬杀）
+TIMEOUT = 30                        # 一轮仲裁总预算，也是单次 SSH 的默认上限
+RELEASE_S = 10                      # 停机总预算，含离线导出、采集收尾、租约复核与释放
 _LOCK = threading.Lock()
 _LOCK_FAILED = 4
+_FIRST: dict[tuple[str, str], str] = {}  # 仅在进程内记住各实例、共享域的首选主机，不参与主备判定
 
 # 服务器上跑的那段（主机的 python，与 worker 同一个，3.8 能跑）：参数 文件 实例id 动作(renew|release|take|read) ttl。
 # 退出码 0 是“现在是我的”，3 不是，4 为加锁失败。仅 read 可在无锁时返回租约内容。
@@ -263,16 +264,19 @@ def parse(raw: str | None) -> LeaseReading | None:
     return None
 
 
-def _run(h: _Host, mode: str, me: str, timeout: float = TIMEOUT) -> LeaseReading | None:
+def _run(h: _Host, mode: str, me: str, timeout: float = TIMEOUT, *, deadline: float | None = None) -> LeaseReading | None:
     """在一台主机上单独跑一次租约（备用时读、释放、强制拿）：走它的长连接；没有 ssh 的（测试）在本机跑。"""
     remote = _cmd(h, mode, me)
     try:
         cmd = L.host_ssh_argv(h) + [remote] if h.get("ssh") else ["bash", "-c", remote]
     except ConfigError:
         return None
+    timeout = util.remaining(deadline, timeout)
+    if timeout <= 0:
+        return None
     try:
         if h.get("ssh"):
-            r = L.ssh_run(cmd, purpose="core", capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+            r = L.ssh_run(cmd, purpose="core", capture_output=True, text=True, timeout=timeout, deadline=deadline, stdin=subprocess.DEVNULL)
         else:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
     except (L.SshBusyError, subprocess.TimeoutExpired):
@@ -301,22 +305,49 @@ def homes(hosts: list[_Host] | None = None) -> dict[str, list[_Host]]:
     return out
 
 
-def op(mode: str, hosts: list[_Host] | None = None, me: str | None = None, timeout: float = TIMEOUT) -> dict[str, _TimedReading | None]:
-    """每个 worker_home 挑一台连得上的在用主机跑一次 mode：{worker_home: 读回的（读不到 None）}。本机不在内网时远程的不连。"""
-    me = me or ident()
+def _try_home(home: str, group: list[_Host], mode: str, me: str, timeout: float, deadline: float | None) -> _TimedReading | None:
+    """上次读通的主机优先。整组失败时从下一台开始，避免每轮都从同一台耗时。"""
+    key = me, home
+    first = _FIRST.get(key)
+    start = next((i for i, h in enumerate(group) if h["id"] == first), 0)
+    for offset in range(len(group)):
+        h = group[(start + offset) % len(group)]
+        end = util.share_deadline(deadline, len(group) - offset)
+        left = util.remaining(end, timeout)
+        if left <= 0:
+            break
+        r = _run(h, mode, me, left, deadline=end)
+        if r is not None:
+            if len(group) > 1:
+                _FIRST[key] = h["id"]
+            return {**r, "at": util.now()}
+    if len(group) > 1:
+        _FIRST[key] = group[(start + 1) % len(group)]["id"]
+    return None
+
+
+def op(mode: str, hosts: list[_Host] | None = None, me: str | None = None, timeout: float = TIMEOUT, *,
+       deadline: float | None = None) -> dict[str, _TimedReading | None]:
+    """先按剩余共享域、再按域内候选分配预算。未尝试的域保留 None，不能误判为全部持有。"""
     hs = homes(hosts)
+    out: dict[str, _TimedReading | None] = dict.fromkeys(hs)
+    if util.remaining(deadline, timeout) <= 0:
+        return out
+    me = me or ident()
     far = any(h.get("ssh") for g in hs.values() for h in g)
-    lan = not far or L.check()["ok"]
-    out: dict[str, _TimedReading | None] = {}
-    for home, group in hs.items():
-        out[home] = None
-        for h in group:
-            if h.get("ssh") and not lan:
-                continue
-            r = _run(h, mode, me, timeout)
-            if r is not None:
-                out[home] = {**r, "at": util.now()}
-                break
+    if far and not L.check(deadline=util.share_deadline(deadline, 2))["ok"]:
+        hs = {home: [h for h in group if not h.get("ssh")] for home, group in hs.items()}
+        hs = {home: group for home, group in hs.items() if group}
+    reserve = 0
+    for i, (home, group) in enumerate(hs.items()):
+        if util.remaining(deadline, timeout) <= 0:
+            break
+        end = util.share_deadline(deadline, len(hs) - i + reserve)
+        reading = _try_home(home, group, mode, me, timeout, end)
+        out[home] = reading
+        # 分持让出和停机复核失败后的释放仍用同一截止时间，不能让末域耗尽。
+        if mode in ("renew", "read") and reading and _mine(reading, me):
+            reserve = 1
     return out
 
 
@@ -377,38 +408,43 @@ def decide(readings: Mapping[str, Sequence[LeaseReading | None]], hs: list[str],
     return role
 
 
-def tick(hosts: list[_Host] | None = None, t: float | None = None) -> _Role:
+def tick(hosts: list[_Host] | None = None, t: float | None = None, *, deadline: float | None = None) -> _Role:
     """备用时每轮做的：每个 worker_home 读一次、能拿就拿；几个 worker_home 分在两台手里时 id 大的放掉手上的。返回定下的角色。"""
+    if deadline is None:
+        deadline = util.monotonic() + TIMEOUT
+    hosts = active_hosts() if hosts is None else hosts
     me = ident()
     hs = homes(hosts)
-    got = op("renew", hosts, me)
+    got = op("renew", hosts, me, deadline=deadline)
     others = [cast(_Lease, r["lease"])["holder"] for r in got.values() if r and r.get("lease") and cast(_Lease, r["lease"]).get("holder") not in ("", me)]
-    if others and any(o < me for o in others) and any(r and _mine(r, me) for r in got.values()):
-        rel = op("release", [h for home, g in hs.items() if got.get(home) and _mine(cast(LeaseReading, got[home]), me) for h in g], me)
-        got.update({k: v for k, v in rel.items() if v})
+    if any(o < me for o in others) and util.monotonic() < deadline:
+        mine = [h for home, g in hs.items() if (r := got.get(home)) and _mine(r, me) for h in g]
+        if mine:
+            rel = op("release", mine, me, deadline=deadline)
+            got.update({k: v for k, v in rel.items() if v})
     return decide({home: [r] for home, r in got.items() if r}, list(hs), t)
 
 
-def holds_lease() -> bool:
+def holds_lease(*, deadline: float | None = None) -> bool:
     """停机前只读复核每个仲裁点，不靠本机标记保留，也不延长租约。"""
     if flag() is not True:
         return False
     me = ident()
-    readings = op("read", me=me, timeout=RELEASE_S)
+    readings = op("read", me=me, timeout=RELEASE_S, deadline=deadline)
     for r in readings.values():
         if not r or r["bad"] or not _mine(r, me):
             return False
         lease = cast(_Lease, r["lease"])
         if not 0 <= r["now"] - lease["renew"] < lease["ttl"]:
             return False
-    return bool(readings)
+    return bool(readings) and (deadline is None or util.monotonic() < deadline)
 
 
-def release(timeout: float = RELEASE_S) -> dict[str, _TimedReading | None]:
+def release(timeout: float = RELEASE_S, *, deadline: float | None = None) -> dict[str, _TimedReading | None]:
     """停服务时：是自己的租约清空 holder（下一台立即能拿），本机标记不动（重启后照旧是主）。"""
     if not known():
         return {}
-    return op("release", timeout=timeout)
+    return op("release", timeout=timeout, deadline=deadline)
 
 
 def take() -> dict[str, _TimedReading | None]:

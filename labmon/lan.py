@@ -21,11 +21,13 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, IO, Iterator, Literal, NotRequired, TypedDict, TypeVar, Unpack, overload
 from urllib.parse import urlparse
 
 from . import caps as CP
+from . import util
 from .config import ConfigError, active_hosts, host_ssh_key
 from .records import log_events
 from .state import load_json, save_json, state_dir
@@ -222,7 +224,7 @@ def _get_gate(key: tuple[str, str, str]) -> _SshGate:
 
 
 def _remaining(deadline: float) -> float:
-    left = deadline - time.monotonic()
+    left = util.remaining(deadline, threading.TIMEOUT_MAX)
     if left <= 0:
         raise SshBusyError()
     return left
@@ -265,32 +267,37 @@ def _connection(gate: _SshGate, target: list[str], deadline: float, check: bool)
 if TYPE_CHECKING:
     @overload
     def ssh_run(cmd: list[str], *, retry_mux: bool = False, background: bool = False, purpose: SshPurpose | None = None,
-                text: Literal[True], input: str | None = None, **kw: Unpack[_RunCommon]) -> subprocess.CompletedProcess[str]: ...
+                deadline: float | None = None, text: Literal[True], input: str | None = None, **kw: Unpack[_RunCommon]) -> subprocess.CompletedProcess[str]: ...
 
     @overload
     def ssh_run(cmd: list[str], *, retry_mux: bool = False, background: bool = False, purpose: SshPurpose | None = None,
-                **kw: Unpack[_RunOptions]) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]: ...
+                deadline: float | None = None, **kw: Unpack[_RunOptions]) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]: ...
 
 
 def ssh_run(cmd: list[str], *, retry_mux: bool = False, background: bool = False, purpose: SshPurpose | None = None,
-            **kw: Unpack[_RunOptions]) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
+            deadline: float | None = None, **kw: Unpack[_RunOptions]) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
     """按目标和用途准入。排队、冷连、执行和一次可选重试共用预算。"""
-    start = time.monotonic()
+    start = util.monotonic()
+    timeout = kw.get("timeout")
+    if deadline is not None and timeout is not None:
+        deadline = min(deadline, start + timeout)
     channel = _ssh_channel(cmd)
     if channel is None:
+        if deadline is not None:
+            kw["timeout"] = _remaining(deadline)
         return subprocess.run(cmd, **kw)
     key, target_index = channel
     gate = _get_gate(key)
     if purpose is None:
         purpose = "background" if background else "interactive"
     slot = gate.slots[purpose]
-    timeout = kw.get("timeout")
     # 未限制远端运行时间的命令也只在本地等一分钟。
-    deadline = start + (60 if timeout is None else timeout)
+    bounded = deadline is not None or timeout is not None
+    end = deadline if deadline is not None else start + (60 if timeout is None else timeout)
 
     def run() -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
-        remaining = _remaining(deadline)
-        if timeout is not None:
+        remaining = _remaining(end)
+        if bounded:
             kw["timeout"] = remaining
         try:
             return subprocess.run(cmd, **kw)
@@ -298,19 +305,19 @@ def ssh_run(cmd: list[str], *, retry_mux: bool = False, background: bool = False
             note(False)
             raise
 
-    if not slot.acquire(timeout=_remaining(deadline)):
+    if not slot.acquire(timeout=_remaining(end)):
         raise SshBusyError()
     try:
         if target_index is None:
             r = run()
         else:
             target = cmd[:target_index + 1]
-            with _connection(gate, target, deadline, retry_mux) as reused:
+            with _connection(gate, target, end, retry_mux) as reused:
                 r = run()
             if retry_mux and reused and r.returncode == 255:
                 # 仅可重放的采集在原连接确已失效时重试。保留第一次真实失败，不能改报未发出。
                 try:
-                    with _connection(gate, target, deadline, True) as alive:
+                    with _connection(gate, target, end, True) as alive:
                         if alive is False:
                             r = run()
                 except SshBusyError:
@@ -348,9 +355,12 @@ def targets() -> tuple[list[tuple[str, int]], list[tuple[str, int]]]:
     return sorted(web), sorted(out - web)
 
 
-def _reach(hp: tuple[str, int]) -> bool:
+def _reach(hp: tuple[str, int], *, deadline: float | None = None) -> bool:
+    timeout = util.remaining(deadline, TIMEOUT)
+    if not timeout:
+        return False
     try:
-        with socket.create_connection(hp, timeout=TIMEOUT):
+        with socket.create_connection(hp, timeout=timeout):
             return True
     except ConnectionRefusedError:
         return True
@@ -358,19 +368,34 @@ def _reach(hp: tuple[str, int]) -> bool:
         return False
 
 
-def _probe() -> bool:
+def _probe(deadline: float | None = None) -> bool:
     web, ts = targets()
-    if not web and not ts or any(_reach(x) for x in web):          # 平台网页一个一个试；它连上了就不碰各台 sshd
+    if not web and not ts:
         return True
-    with ThreadPoolExecutor(max_workers=max(1, len(ts))) as ex:
-        return any(ex.map(_reach, ts))
+    # 各平台依次试，给最后并行探测的整组 SSH 端口留一份时间。
+    batches = len(web) + bool(ts)
+    for i, target in enumerate(web):
+        if deadline is not None and util.monotonic() >= deadline:
+            return False
+        end = util.share_deadline(deadline, batches - i)
+        if _reach(target, deadline=end):
+            return True
+    if not ts or (deadline is not None and util.monotonic() >= deadline):
+        return False
+    reach = partial(_reach, deadline=deadline)
+    if len(ts) == 1:
+        return reach(ts[0])
+    with ThreadPoolExecutor(max_workers=len(ts)) as ex:
+        return any(ex.map(reach, ts))
 
 
-def check(t: float | None = None, force: bool = False) -> _LanState:
+def check(t: float | None = None, force: bool = False, *, deadline: float | None = None) -> _LanState:
     """{"ok": 在不在内网, "since": 离线起点, "checked": 这次查的时间}。没有要连的目标就算在。
     force：不用 TTL 内的缓存（平台操作前），最近 ssh 连上过照样不连网络。"""
     t = time.time() if t is None else t
-    with _lock:
+    if not _lock.acquire(timeout=-1 if deadline is None else util.remaining(deadline, threading.TIMEOUT_MAX)):
+        return {"ok": False, "since": None}
+    try:
         env = os.environ.get("LABMON_LAN")
         fresh = env not in ("on", "off") and _ssh["ok"] > _ssh["fail"] and t - _ssh["ok"] < FRESH
         if fresh and _cache["v"] and _cache["v"]["ok"]:
@@ -380,7 +405,10 @@ def check(t: float | None = None, force: bool = False) -> _LanState:
         if env in ("on", "off"):
             ok = env == "on"
         else:
-            ok = fresh or _probe()
+            ok = fresh or _probe(deadline)
+        if deadline is not None and util.monotonic() >= deadline:
+            # 等其他端口超时不能抹掉已连通的结果。到期后不再写缓存和日志。
+            return {"ok": ok, "since": None}
         f = state_dir() / "lan.json"
         old = load_json(f, {})
         since = None if ok else ((old.get("since") or t) if old.get("ok") is False else t)    # 接着上次离线的起点
@@ -393,6 +421,8 @@ def check(t: float | None = None, force: bool = False) -> _LanState:
                          else f"本机回到内网（离开了约 {max(1, round((t - (old.get('since') or t)) / 60))} 分钟）"}], t)
         _cache.update(t=t, v=v)
         return v
+    finally:
+        _lock.release()
 
 
 def gather(items: dict[_Key, _Item], fetch: Callable[[_Item], tuple[_Raw | None, str | None]], remote: Callable[[_Key], bool],

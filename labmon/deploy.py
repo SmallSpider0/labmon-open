@@ -27,6 +27,7 @@ from typing import Callable, Iterator, Sequence, cast
 
 from . import lease as LS
 from . import service as S
+from . import util
 
 ROOT = Path(__file__).resolve().parent.parent      # 看板服务跑的那份 checkout
 BRANCH = "main"
@@ -799,7 +800,7 @@ def _ancestor(a: str, b: str) -> bool:
 def restarting() -> bool:
     """已安排重启、还没重启：平台操作不再开始（fleetops.start 在 op.json 的锁里问它）。安排后 RESTART_HOLD_S 还没重启的不再挡。"""
     at = RESTART["at"]
-    return at is not None and 0 <= time.monotonic() - at < RESTART_HOLD_S
+    return at is not None and 0 <= util.monotonic() - at < RESTART_HOLD_S
 
 
 def planned_restart() -> bool:
@@ -848,24 +849,32 @@ def _claim(request_id: str | None = None) -> dict[str, str | None]:
                 b[host] = f"{prev}、{kind}" if prev else kind
             if b:
                 return b
-            RESTART.update(holder=LS.ident(), pid=os.getpid(), request_id=request_id, at=time.monotonic())
+            RESTART.update(holder=LS.ident(), pid=os.getpid(), request_id=request_id, at=util.monotonic())
             return {}
     return F.edit_state("op.json", f)
 
 
-def _restart(sleep: Callable[[float], None] = time.sleep, now: Callable[[], float] = time.time) -> None:
+def _restart(sleep: Callable[[float], None] = time.sleep, now: Callable[[], float] = util.monotonic, *,
+             deadline: float | None = None) -> None:
     """部署后重启：平台操作在做就等它做完（最多 IDLE_MAX_S）；没在做就在同一把锁里记下要重启（之后不再开新的平台操作，
     免得被 restart_later 的那几秒延迟后的重启杀在半路），再交给服务管理重启（service.restart_later）。"""
-    t0 = now()
-    while (b := _claim()) and now() - t0 < IDLE_MAX_S:
+    start = now()
+    if deadline is None:
+        deadline = start + IDLE_MAX_S
+    while now() < deadline:
+        if not _claim():
+            if now() >= deadline:  # 等互斥锁期间已过期，撤回本次登记
+                _cancel(None)
+                break
+            try:
+                S.restart_later()
+            except OSError as e:
+                _cancel(None)
+                S.log(f"部署后重启没成：{e}")
+            return
         if restarting():
             return
-        sleep(IDLE_POLL_S)
-    if b:
-        S.log(f"部署后等平台操作做完等了 {IDLE_MAX_S // 60} 分钟还在做（{b}），没重启：做完后 labmon service restart")
-        return
-    try:
-        S.restart_later()
-    except OSError as e:
-        _cancel(None)
-        S.log(f"部署后重启没成：{e}")
+        left = deadline - now()
+        if left > 0:
+            sleep(min(IDLE_POLL_S, left))
+    S.log(f"部署等待空闲超时（{now() - start:.1f} 秒），未重启。操作结束后请执行 labmon service restart")

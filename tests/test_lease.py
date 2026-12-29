@@ -31,6 +31,7 @@ from labmon import config  # noqa: E402
 from labmon import fleetops as FO  # noqa: E402
 from labmon import lease as LS  # noqa: E402
 from labmon import overview as O  # noqa: E402
+from labmon import util  # noqa: E402
 from labmon import platform as PF  # noqa: E402
 from labmon import serve as SV  # noqa: E402
 from labmon import service as S  # noqa: E402
@@ -216,12 +217,211 @@ def open(*args, **kwargs):
             self.assertEqual(self.lease_file(), original)
 
 
+class DeadlineTest(Base):
+    def candidates(self, count):
+        self.hosts.write_text("".join(
+            f'[[hosts]]\nid = "h{i}"\nssh = "192.0.2.{i}"\nworker_home = "{self.wh}"\n'
+            for i in range(1, count + 1)))
+        hosts = config.active_hosts()
+        self.assertEqual(len(hosts), count)
+        self.enterContext(mock.patch.dict(LS._FIRST, clear=True))
+        self.enterContext(mock.patch.dict(os.environ, LABMON_LAN="on"))
+        self.enterContext(mock.patch.object(LS, "active_hosts", return_value=hosts))
+        return hosts
+
+    def simulate_ssh(self, clock, reachable):
+        # 黑洞最多等满 SSH 的 20 秒连接超时。可达节点在隔离目录执行真实租约脚本。
+        run = subprocess.run
+        calls = []
+
+        def connect(cmd, *, timeout, **kw):
+            target = cmd[-2]
+            calls.append((target, timeout))
+            if target not in reachable:
+                clock.advance(min(timeout, 20))
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            self.assertGreaterEqual(timeout, 1)
+            clock.advance(1)
+            return run(["bash", "-c", cmd[-1]], timeout=timeout, **kw)
+
+        self.enterContext(mock.patch.object(subprocess, "run", connect))
+        return calls
+
+    def test_tick_reaches_third_host_and_prefers_it_next_round(self):
+        hosts = self.candidates(3)
+        LS.set_marker(False, "备用")
+        self.set_lease("b-1", LS.TTL + 5)
+        with util.freeze_monotonic(100) as clock:
+            calls = self.simulate_ssh(clock, {hosts[2]["ssh"]})
+            self.assertEqual(LS.tick(), "primary")
+            self.assertEqual(calls, [(h["ssh"], 10) for h in hosts])
+            self.assertEqual(self.lease_file()["holder"], "a-1")
+            self.assertLessEqual(clock.time(), 130)
+            calls.clear()
+            self.assertEqual(LS.tick(), "primary")
+            self.assertEqual(calls, [(hosts[2]["ssh"], 10)])
+
+    def test_release_reaches_third_host_without_prior_success(self):
+        hosts = self.candidates(3)
+        LS.set_marker(True, "主")
+        self.set_lease("a-1", 0)
+        with util.freeze_monotonic(100) as clock:
+            calls = self.simulate_ssh(clock, {hosts[2]["ssh"]})
+            got = LS.release(deadline=109)
+            self.assertEqual(calls, [(h["ssh"], 3) for h in hosts])
+            self.assertEqual(got[str(self.wh)]["lease"]["holder"], "")
+            self.assertEqual(self.lease_file()["holder"], "")
+            self.assertLessEqual(clock.time(), 109)
+
+    def test_unreachable_domain_leaves_time_for_next_domain(self):
+        hosts = self.candidates(3)
+        other = self.d / "second"
+        other.mkdir()
+        hosts[2]["worker_home"] = str(other)
+        LS.set_marker(True, "主")
+        self.set_lease("a-1", 0, other)
+        with util.freeze_monotonic(100) as clock:
+            calls = self.simulate_ssh(clock, {hosts[2]["ssh"]})
+            got = LS.release(deadline=108)
+            self.assertIsNone(got[str(self.wh)])
+            self.assertEqual(self.lease_file(other)["holder"], "")
+            self.assertEqual([wait for _, wait in calls], [2, 2, 4])
+            self.assertLessEqual(clock.time(), 108)
+
+    def test_last_domain_timeout_cannot_block_split_release(self):
+        self.use("b")
+        hosts = self.candidates(3)
+        self.set_lease("a-1", 0)
+        mine = self.d / "mine"
+        mine.mkdir()
+        hosts[1]["worker_home"] = str(mine)
+        hosts[2]["worker_home"] = str(self.d / "unreachable")
+        with util.freeze_monotonic(100) as clock:
+            calls = self.simulate_ssh(clock, {h["ssh"] for h in hosts[:2]})
+            self.assertEqual(LS.tick(deadline=112), "standby")
+            self.assertEqual(self.lease_file(mine)["holder"], "")
+            self.assertEqual([target for target, _ in calls], [h["ssh"] for h in hosts] + [hosts[1]["ssh"]])
+            self.assertLessEqual(clock.time(), 112)
+
+    def test_last_domain_timeout_during_check_leaves_time_to_release(self):
+        hosts = self.candidates(2)
+        hosts[1]["worker_home"] = str(self.d / "unreachable")
+        LS.set_marker(True, "主")
+        self.set_lease("a-1", 0)
+        with mock.patch.dict(SV.DP.RESTART, {"at": None}, clear=True), util.freeze_monotonic(100) as clock:
+            self.simulate_ssh(clock, {hosts[0]["ssh"]})
+            SV.DP.local_restart("prepare", "first")
+            SV._halt_overview(SV.Overview([]), SV.signal.SIGTERM, deadline=109)
+            self.assertEqual(self.lease_file()["holder"], "")
+            self.assertLessEqual(clock.time(), 109)
+
+    def test_lan_probe_leaves_time_for_ssh_and_takeover(self):
+        host = self.candidates(1)[0]
+        LS.set_marker(False, "备用")
+        web = [("a.invalid", 80), ("b.invalid", 80)]
+        ssh = (host["ssh"], 22)
+        probes = []
+
+        def connect(target, *, timeout):
+            probes.append((target, timeout))
+            if target == ssh:
+                clock.advance(0.5)
+                return contextlib.nullcontext()
+            clock.advance(timeout)
+            raise TimeoutError
+
+        with util.freeze_monotonic(100) as clock, mock.patch.dict(os.environ, LABMON_LAN=""), \
+                mock.patch.object(LS.L, "targets", return_value=(web, [ssh])), \
+                mock.patch.object(LS.L.socket, "create_connection", connect):
+            calls = self.simulate_ssh(clock, {host["ssh"]})
+            self.assertEqual(LS.tick(deadline=106), "primary")
+            self.assertEqual(probes, [(target, 1) for target in [*web, ssh]])
+            self.assertEqual(calls, [(host["ssh"], 3.5)])
+            self.assertLessEqual(clock.time(), 106)
+
+    def test_four_unreachable_hosts_share_budget(self):
+        hosts = self.candidates(4)
+        with util.freeze_monotonic(100) as clock:
+            calls = self.simulate_ssh(clock, set())
+            result = LS.op("read", hosts, timeout=4, deadline=106)
+            self.assertEqual(result, {str(self.wh): None})
+            self.assertEqual(calls, [(h["ssh"], 1.5) for h in hosts])
+            self.assertEqual(clock.time(), 106)
+            calls.clear()
+            self.assertEqual(LS.tick(hosts), "primary")
+            self.assertEqual(calls, [(h["ssh"], LS.TIMEOUT / 4) for h in hosts[1:] + hosts[:1]])
+            self.assertEqual(clock.time(), 106 + LS.TIMEOUT)
+
+    def test_split_domains_use_remaining_time_for_release(self):
+        self.use("b")
+        other = self.d / "second"
+        other.mkdir()
+        self.set_lease("a-1", 0)
+        self.set_lease("b-1", 0, other)
+        hosts = [self.h(), dict(self.h(other), id="h2")]
+        run = subprocess.run
+        waits = []
+
+        def advance(cmd, *, timeout, **kw):
+            waits.append(timeout)
+            if timeout < 2:
+                clock.advance(timeout)
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            clock.advance(2)
+            return run(cmd, timeout=timeout, **kw)
+
+        with util.freeze_monotonic(100) as clock, mock.patch.object(subprocess, "run", advance):
+            self.assertEqual(LS.tick(hosts, deadline=107), "standby")
+            self.assertEqual(waits, [3.5, 5, 3])
+            self.assertEqual(self.lease_file(other)["holder"], "")
+            waits.clear()
+            got = LS.op("read", hosts, deadline=108)
+            self.assertEqual(waits, [1, 1])
+            self.assertEqual(clock.time(), 108)
+            self.assertEqual(got, {str(self.wh): None, str(other): None})
+
+    def test_failed_check_and_release_share_budget(self):
+        LS.tick()
+        waits = []
+
+        def unreachable(cmd, *, timeout, **kw):
+            waits.append(timeout)
+            clock.advance(min(3, timeout))
+            raise subprocess.TimeoutExpired(cmd, timeout)
+
+        with mock.patch.dict(SV.DP.RESTART, {"at": None}, clear=True), util.freeze_monotonic(100) as clock, \
+                mock.patch.object(LS.subprocess, "run", unreachable), mock.patch.object(SV, "log") as log:
+            SV.DP.local_restart("prepare", "first")
+            SV._halt_overview(SV.Overview([]), SV.signal.SIGTERM, deadline=105)
+        self.assertEqual(waits, [5, 2])
+        log.assert_called_once()
+        self.assertIn("复核", log.call_args.args[0])
+
+    def test_inflight_round_blocks_handoff(self):
+        LS.tick()
+        original = self.lease_file()
+        for planned in (False, True):
+            overview = SV.Overview([])
+            with self.subTest(planned=planned), mock.patch.dict(SV.DP.RESTART, {"at": None}, clear=True), \
+                    mock.patch.object(SV, "log") as log, mock.patch.object(LS, "holds_lease") as check, \
+                    mock.patch.object(LS, "release", wraps=LS.release) as release, overview.round:
+                if planned:
+                    SV.DP.local_restart("prepare", "first")
+                SV._halt_overview(overview, SV.signal.SIGTERM, deadline=0)
+                self.assertTrue(overview.stop)
+                check.assert_not_called()
+                release.assert_not_called()
+                self.assertIn("采集未停", log.call_args.args[0])
+                self.assertEqual(self.lease_file(), original)
+        self.use("b")
+        self.assertEqual(LS.tick(), "standby")
+
+
 class TwoServersTest(Base):
-    def halt(self, halted=True):
-        overview = mock.Mock()
-        overview.halt.return_value = halted
+    def halt(self):
+        overview = SV.Overview([])
         SV._halt_overview(overview, SV.signal.SIGTERM)
-        overview.halt.assert_called_once_with(LS.RELEASE_S)
+        self.assertTrue(overview.stop)
 
     def test_planned_restart_then_normal_stop(self):
         self.assertEqual(LS.tick(), "primary")
@@ -250,7 +450,7 @@ class TwoServersTest(Base):
         self.assertEqual(LS.tick(), "primary")
 
     def test_restart_requires_confirmation(self):
-        for case in ("pid", "holder", "expired", "halt", "cancel", "pending", "lost", "bad", "stale", "standby"):
+        for case in ("pid", "holder", "expired", "cancel", "pending", "lost", "bad", "stale", "standby"):
             with self.subTest(case=case), mock.patch.dict(SV.DP.RESTART, {"at": None}, clear=True):
                 self.set_lease("a-1", 1)
                 LS.tick()
@@ -271,7 +471,7 @@ class TwoServersTest(Base):
                     LS.set_marker(False, "测试备用")
                 SV.JT._save({str(self.wh): dict(pending=case == "pending")})
                 with mock.patch.object(LS, "release", wraps=LS.release) as release:
-                    self.halt(case != "halt")
+                    self.halt()
                     release.assert_called_once()
                 if case == "bad":
                     self.assertEqual((self.wh / LS.FILE).read_text(), "{")
@@ -463,16 +663,33 @@ class GatesTest(Base):
     def test_serve_settles_before_threads(self):
         # 起服务时先读一次租约定主备，再起项目、工作台、组内服务器的线程（Codex #188：恢复出的那台凭标记先当主，第一轮读租约之前组内线程已经在探）
         order = []
-        with mock.patch.object(LS, "tick", side_effect=lambda *a, **k: order.append("tick") or "standby"), \
+        deadlines = []
+        close = SV._OfflineHTML.close
+
+        def finish_export(queue, *, deadline=None):
+            deadlines.append(deadline)
+            clock.advance(3)
+            close(queue, deadline=deadline)
+
+        def interrupt(server):
+            self.addCleanup(server.server_close)
+            raise KeyboardInterrupt
+
+        # 只验证生命周期，不监听端口。导出用掉的时间不能在采集和释放时补回来。
+        with util.freeze_monotonic(100) as clock, mock.patch.object(SV.Server, "server_bind"), \
+                mock.patch.object(SV.Server, "server_activate"), mock.patch.object(SV._BoardHTTPServer, "shutdown"), \
+                mock.patch.object(LS, "tick", side_effect=lambda *a, **k: order.append("tick") or "standby"), \
                 mock.patch.object(SV.Overview, "start", lambda self, name: order.append(name)), \
                 mock.patch.object(SV.Fleet, "loop", lambda self: order.append("fleet")), \
                 mock.patch.object(SV.Server, "sync", lambda self: order.append("sync") or []), \
-                mock.patch.object(SV.Server, "serve_forever", side_effect=KeyboardInterrupt), \
-                mock.patch.object(SV.Overview, "halt", return_value=True), \
+                mock.patch.object(SV.Server, "serve_forever", interrupt), mock.patch.object(SV._OfflineHTML, "close", finish_export), \
+                mock.patch.object(LS, "release", wraps=LS.release) as release, \
                 mock.patch.object(SV.signal, "signal"), mock.patch.object(SV, "rotate_log"), mock.patch.object(SV.DP, "mark_start"):
             self.assertEqual(SV.serve(0), 0)
         self.assertEqual(order[:2], ["tick", "sync"])                          # 项目的采集线程在 sync 里起（#161）
         self.assertIn("overview", order)
+        self.assertEqual(deadlines, [100 + LS.RELEASE_S])
+        release.assert_called_once_with(deadline=deadlines[0])
 
     def test_fleet_probe_refused(self):
         # 组内服务器的探测与保活守护：看板线程、命令行 labmon fleet probe 都经 fleet.tick，备用时它什么都不做（Codex #188）

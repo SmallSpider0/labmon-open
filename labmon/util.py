@@ -25,6 +25,24 @@ def _real_time() -> float:
     return time.time()
 
 
+def monotonic() -> float:
+    """等待预算独立于 Unix 时钟，测试可单独冻结当前线程。"""
+    return getattr(_LOCAL, "monotonic", time.monotonic)()
+
+
+def remaining(deadline: float | None, limit: float) -> float:
+    """本次最多等待的秒数，不能越过整次操作的单调时钟截止时间。"""
+    return limit if deadline is None else max(0.0, min(limit, deadline - monotonic()))
+
+
+def share_deadline(deadline: float | None, pending: int) -> float | None:
+    """含当前项在内的待试项平分剩余时间，提前结束的余量留给后面的项。"""
+    if deadline is None or pending == 1:
+        return deadline
+    start = monotonic()
+    return min(deadline, start + (deadline - start) / pending)
+
+
 def _next_token() -> int:
     global _SEQ
     with _LOCK:
@@ -121,6 +139,21 @@ def freeze_clock(t0: float | None = None, *, thread_local: bool = False) -> Iter
         yield clk
     finally:
         restore()
+
+
+@contextlib.contextmanager
+def freeze_monotonic(t0: float = 0) -> Iterator[FrozenClock]:
+    """只推进当前线程的预算时钟，不改变真实锁和子进程的计时。"""
+    clock = FrozenClock(t0)
+    previous = getattr(_LOCAL, "monotonic", None)
+    _LOCAL.monotonic = clock.time
+    try:
+        yield clock
+    finally:
+        if previous is None:
+            del _LOCAL.monotonic
+        else:
+            _LOCAL.monotonic = previous
 
 
 def clip_line(s: str, limit: int = 100) -> str:

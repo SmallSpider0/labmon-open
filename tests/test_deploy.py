@@ -855,6 +855,16 @@ class PlannedRestartTest(MediumTest):
         DP.D.RESTART["at"] -= DP.D.RESTART_HOLD_S
         self.assertFalse(DP.D.planned_restart())
 
+    def test_poll_never_reclaims_after_deadline(self):
+        waits = []
+        with DP.D.track_worker_op("h1", "start"), mock.patch.object(DP.D.S, "log"), \
+                mock.patch.object(DP.D.S, "restart_later") as schedule, \
+                mock.patch.object(DP.D, "_claim", wraps=DP.D._claim) as claim:
+            DP.D._restart(sleep=waits.append, now=lambda: sum(waits), deadline=DP.D.IDLE_POLL_S + 0.5)
+        self.assertEqual(waits, [DP.D.IDLE_POLL_S, 0.5])
+        self.assertEqual(claim.call_count, 2)
+        schedule.assert_not_called()
+
 
 class HttpTest(MediumTest):
     def test_collect_retries_incomplete_response_once(self):
