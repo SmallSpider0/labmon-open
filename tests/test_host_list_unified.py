@@ -576,6 +576,30 @@ class SkillRewriteConsistencyTest(SmallTest):
             self.assertNotIn("自管保活", txt, f"{p.name} 残留旧称呼“自管保活”")
             self.assertNotIn("低频保活", txt, f"{p.name} 残留模糊称呼“低频保活”")
 
+    def test_skill_windows_ssh_tar_guidance(self):
+        skill = (ROOT / "skills/lab-experiments/SKILL.md").read_text(encoding="utf-8")
+        onboarding = (ROOT / "skills/lab-experiments/onboarding.md").read_text(encoding="utf-8")
+        alerts = (ROOT / "skills/lab-experiments/alerts.md").read_text(encoding="utf-8")
+        self.assertNotIn("to every `ssh`/`scp`", skill)
+        for tok in ("macOS/Linux/WSL Linux SSH", "Windows OpenSSH", "Git Bash/MSYS2", "ControlMaster"):
+            self.assertIn(tok, skill)
+        for tok in (
+            "macOS / Linux / WSL Linux",
+            "Git Bash / MSYS2",
+            "-o ControlMaster=no -o ControlPath=none -o ControlPersist=no",
+            "Windows native OpenSSH",
+            "PowerShell 5.1",
+            "cmd.exe /d /c",
+            r"C:\Windows\System32\OpenSSH\ssh.exe",
+            "subprocess.Popen",
+            "shlex.quote",
+        ):
+            self.assertIn(tok, onboarding)
+        win_block = onboarding.split("**Windows native OpenSSH", 1)[1].split("**Strict exit-code checking", 1)[0]
+        self.assertNotIn("ControlMaster=auto", win_block)
+        for tok in ("getsockname ... Not a socket", "Failed to connect to new control master", "local ControlMaster incompatibility", "10–15 minutes"):
+            self.assertIn(tok, alerts)
+
 
 if __name__ == "__main__":
     unittest.main()
