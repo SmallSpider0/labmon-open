@@ -152,7 +152,7 @@
 | 140 | 借用给对方的资源预留 | `borrow.reserve_for`、`borrow._keep` | [→](concepts/fleet.md#c140) |
 | 141 | 借用机对方用量、超预留让步 | worker `other`、`guest_scan`、`guest_block` | [→](concepts/fleet.md#c141) |
 | 142 | 外部内存/CPU 统计扣除保活进程树 | `worker.pure.proc_tree`、worker `mem_of` | [→](concepts/worker.md#c142) |
-| 143 | 后台采集线程、同步与显式异步采集 | `serve.Overview.wake_moved` / `Project.wake_drained`、`serve._Collector._target_run` / `collect_now` / `collect_async` / `collect_status` | [→](concepts/core.md#c143) |
+| 143 | 后台采集线程、同步与显式异步采集 | `serve.Project._initial_delay`、`serve.Overview.wake_moved` / `Project.wake_drained`、`serve._Collector._target_run` / `collect_now` / `collect_async` / `collect_status` | [→](concepts/core.md#c143) |
 | 144 | 页面断连提示与网络重试状态 | `api`、`netText`、`pollNet`、`offBadge` | [→](concepts/ui.md#c144) |
 | 145 | 看板请求来源校验与前端写请求封装 | `serve.Handler._gate`、页面 `postJSON` | [→](concepts/core.md#c145) |
 | 146 | 账号、会话、令牌 | `users.check` / `ident` / `can_ops` | [→](concepts/access.md#c146) |
@@ -257,7 +257,7 @@
 | 245 | 语言偏好与词典分包 | `labmon/i18n.py`、`common.js:t` | [→](concepts/access.md#c245) |
 | 246 | 主机探针磁盘缓存清理与采集代际/新鲜度护栏 | `state.clear_host_probe_cache`、`collect._load_last_probe` | [→](concepts/fleet.md#c246) |
 | 247 | 工作台有界项目页 iframe LRU 缓存 | `app.js`（`MAX_PROJ_FRAMES`、`FRAME_SNAP`、`sendFrame`） | [→](concepts/ui.md#c247) |
-| 248 | 项目空闲核对与同机公共采样 | `collect._host_sample` / `_idle_inputs`、`agent.probe_for_project` | [→](concepts/core.md#c248) |
+| 248 | 项目空闲核对与同机公共采样 | `collect.run_probe` / `_host_sample` / `_idle_inputs`、`agent.probe_for_project` | [→](concepts/core.md#c248) |
 | 249 | 内网只读诊断与脱敏 | `diag.system_diag`、`projection_diag`、`host_diag` | [→](concepts/core.md#c249) |
 | 250 | 项目人工介入待办、定级、消警和补推 | `escalate.change` / `rows` / `_deliver` | [→](concepts/core.md#c250) |
 | 251 | 运维代操作授权、确认与结果追踪 | `maintenance.MaintenanceContext` / `preview` / `execute` / `status` / `recover`、`joint.maintenance_grant`、`queuectl.retry_registered`、`store.save_maintenance` / `maintenance_rows`、`records.maintenance_event` | [→](concepts/access.md#c251) |

@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import base64
 import json
+import threading
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest import mock
 
-from labmon import collect as C, probe, projects as PJ, serve, state as ST, waits as WT
+from labmon import _probe_sample, collect as C, probe, projects as PJ, serve, state as ST, waits as WT
 from tests import fixtures
-from tests.sizes import SmallTest
+from tests.sizes import MediumTest, SmallTest
 
 
 class IdleCollectTest(SmallTest):
@@ -216,6 +218,44 @@ class IdleCollectTest(SmallTest):
         self.assertEqual(self.publish.call_count, 2)
         self.assertEqual(len(self.samples), 16)
 
+    def test_ssh_busy_preserves_jobs_and_link_without_sampling(self):
+        self.queue.update(jobs=[{"name": "train", "cmd": "true"}], lock_alive=True)
+        before = self.collect()
+        sd = self.out / ".labmon"
+        path = C._last_probe_path(sd, "h0")
+        sig = ST.file_sig(path)
+
+        def probe_result(cmd, **kwargs):
+            spec = json.loads(kwargs["input"].split("\n", 1)[1])
+            if spec["host"] == "h0":
+                if offline:
+                    return SimpleNamespace(returncode=255, stderr="连接中断")
+                raise C.L.SshBusyError()
+            return self.ssh(cmd, **kwargs)
+
+        self.remote.side_effect = probe_result
+        for fails in (0, 1, 2):
+            if fails:
+                offline = True
+                self.collect(force=True)
+            offline = False
+            link = ST.load_json(sd / "state.json", {})["hosts"]["h0"]
+            self.assertEqual(link["fails"], fails)
+            self.clock.advance(180)
+            self.sample["cgroup"] = {"cpu_usage_ns": self.clock.time()}
+            snap = self.collect(force=True)
+            self.assertEqual(ST.load_json(sd / "state.json", {})["hosts"]["h0"], link)
+            self.assertEqual(ST.file_sig(path), sig)
+            self.assertEqual(snap["jobs"], before["jobs"])
+            self.assertTrue(snap["lanes"][0]["stale"])
+            self.assertEqual(any(C.is_host_link_down(a) for a in snap["alerts"]), fails == 2)
+            self.assertFalse(any(r["host"] == "h0" and r["t"] == self.clock.time() for r in snap["history"]))
+            hosts = {h["id"]: h for h in snap["hosts"]}
+            self.assertEqual(hosts["h1"]["cgroup"], self.sample["cgroup"])
+            self.assertEqual(hosts["h0"]["last_ok"], before["generated"])
+            self.assertEqual(hosts["h0"]["ok"], not fails)
+            self.assertEqual(hosts["h0"]["error"], "连接中断" if fails else None)
+
     def test_host_drained_wakes_once_and_checks_other_hosts(self):
         project = serve.Project("demo")
         overview = serve.Overview([project])
@@ -412,3 +452,187 @@ class IdleCollectTest(SmallTest):
         ST.save_json(self.out / "snapshot.json", {"generated": self.clock.time()})
         self.assertTrue(self.collect()["content_rev"])
         self.assertEqual(self.publish.call_count, 3)
+
+
+class ProjectConcurrencyTest(MediumTest):
+    def setUp(self):
+        self.root = fixtures.isolated(self, primary=True, lan="on")
+        self.clock = fixtures.Clock().install(self)
+        ST.write_atomic(self.root / "hosts.toml", '[[hosts]]\nid="h0"\nssh="192.0.2.1"\n')
+        for pid in ("sample-a", "sample-b"):
+            PJ.put_config(pid, f'id="{pid}"\ninterval=120\n[[queues]]\nid="q"\nhost="h0"\nroot="/demo/{pid}"\njobs="jobs.txt"\n')
+        self.project = serve.Project("sample-a")
+
+    def test_stagger_and_coalesced_wake(self):
+        project = self.project
+        self.assertEqual(project._initial_delay(), 0)
+        for p in (project, serve.Project("sample-b")):
+            ST.save_json(p.out / "snapshot.json", {"generated": self.clock.time()})
+        delay = project._initial_delay()
+        self.assertTrue(0 < delay < project.interval)
+        self.assertEqual(delay, serve.Project(project.id)._initial_delay())
+        self.assertNotEqual(delay, serve.Project("sample-b")._initial_delay())
+        sleeping, entered, release = threading.Event(), threading.Event(), threading.Event()
+        rounds = []
+
+        class Wake(threading.Event):
+            def wait(self, timeout=None):
+                if timeout == delay:
+                    sleeping.set()
+                return super().wait(timeout)
+
+        project.wake = Wake()
+        def once():
+            rounds.append((project.started, project.woken))
+            if project.started == 1:
+                entered.set()
+                if not release.wait(5):
+                    return "等待放行超时"
+            else:
+                project.stop = True
+
+        project.once = once
+        thread = threading.Thread(target=project.loop, daemon=True)
+        thread.start()
+        with project.cond:
+            self.assertTrue(sleeping.wait(5))
+            self.assertEqual(project.started, 0)
+            for _ in range(4):
+                project.wake_dirty()
+            self.assertEqual(project.collect_async(True)["target_run"], 1)
+        try:
+            self.assertTrue(entered.wait(5))
+            self.assertEqual(project.collect_async(False)["target_run"], 1)
+            for _ in range(4):
+                project.wake.set()
+                self.assertEqual(project.collect_async(True)["target_run"], 2)
+        finally:
+            release.set()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(rounds, [(1, True), (2, True)])
+        self.assertEqual(project.runs, 2)
+        self.assertFalse(project.wake.is_set())
+
+    def test_slow_sample_shared_across_projects_and_identical_waiter(self):
+        entered, release = threading.Event(), threading.Event()
+        same, other = threading.Event(), threading.Event()
+        specs = []
+
+        def ssh(cmd, **kwargs):
+            spec = json.loads(kwargs["input"].split("\n", 1)[1])
+            specs.append(spec)
+            data = dict(host="h0", checks=spec["checks"], gpu_procs=[])
+            if "reuse_host" not in spec:
+                entered.set()
+                self.assertTrue(release.wait(5))
+                data.update(gpu=[{"util": 73}], cgroup={}, loadavg=[], mounts={})
+            return SimpleNamespace(returncode=0, stdout=json.dumps(data))
+
+        def sample(cfg, waiting=None):
+            def stopped():
+                waiting.set()
+                return False
+
+            host = dict(cfg["hosts"][0], _sample_epoch=1, _sample_stop=stopped if waiting else None,
+                        checks=[dict(id=cfg["id"], cmd="true")])
+            return C.run_probe(cfg, host)
+
+        first, second = self.project.cfg, PJ.load_cfg("sample-b")
+        with mock.patch.object(C.L, "ssh_run", side_effect=ssh), ThreadPoolExecutor(max_workers=3) as pool:
+            leader = pool.submit(sample, first)
+            try:
+                self.assertTrue(entered.wait(5), "首个项目未发出探针")
+                duplicate = pool.submit(sample, first, same)
+                follower = pool.submit(sample, second, other)
+                self.assertTrue(same.wait(5) and other.wait(5), "并发项目未进入单飞等待")
+                self.clock.advance(25)
+            finally:
+                release.set()
+            a, b, c = [f.result(timeout=5)[0] for f in (leader, duplicate, follower)]
+        self.assertEqual([s.get("reuse_host") for s in specs], [None, "h0"])
+        self.assertEqual(a, b)
+        self.assertEqual([p["checks"][0]["id"] for p in (a, b, c)], ["sample-a", "sample-a", "sample-b"])
+        a["gpu"][0]["util"] = 0
+        self.assertEqual([p["gpu"][0]["util"] for p in (b, c)], [73, 73])
+
+    def test_stop_interrupts_sample_wait_without_publishing(self):
+        entered, release, waiting = threading.Event(), threading.Event(), threading.Event()
+        first, second = self.project, serve.Project("sample-b")
+
+        def ssh(cmd, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            data = dict(host="h0", t=self.clock.time(), queues={}, gpu=[], cgroup={}, loadavg=[], mounts={})
+            return SimpleNamespace(returncode=0, stdout=json.dumps(data))
+
+        def stopped():
+            waiting.set()
+            return second.stop
+
+        with mock.patch.object(C.L, "ssh_run", side_effect=ssh) as run, ThreadPoolExecutor(max_workers=2) as pool:
+            leader = pool.submit(first.once)
+            try:
+                self.assertTrue(entered.wait(5))
+                waiter = pool.submit(C.collect, second.cfg, write_html=False, stopped=stopped)
+                self.assertTrue(waiting.wait(5))
+                second.request_stop()
+                with self.assertRaises(CancelledError):
+                    waiter.result(timeout=5)
+                self.assertIsNone(second.snapshot())
+            finally:
+                release.set()
+            self.assertIsNone(leader.result(timeout=5))
+            run.assert_called_once()
+
+    def test_wait_timeout_and_failed_leader_leave_slot_reusable(self):
+        entered, release = threading.Event(), threading.Event()
+        cfg = self.project.cfg
+        host = dict(cfg["hosts"][0], _sample_epoch=1)
+
+        def fail(cmd, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            raise RuntimeError("探针中断")
+
+        with mock.patch.object(C.L, "ssh_run", side_effect=fail) as run, ThreadPoolExecutor(max_workers=1) as pool:
+            leader = pool.submit(C.run_probe, cfg, host)
+            try:
+                self.assertTrue(entered.wait(5))
+                with mock.patch.object(_probe_sample, "PROBE_TIMEOUT", 0):
+                    self.assertEqual(C.run_probe(cfg, host), (None, C.L.SSH_BUSY))
+                run.assert_called_once()
+            finally:
+                release.set()
+            with self.assertRaisesRegex(RuntimeError, "探针中断"):
+                leader.result(timeout=5)
+            run.side_effect = None
+            run.return_value = SimpleNamespace(returncode=0, stdout='{"host":"h0"}')
+            self.assertEqual(C.run_probe(cfg, host), ({"host": "h0"}, None))
+            self.assertEqual(run.call_count, 2)
+
+    def test_archive_during_stagger_and_restore_without_wait(self):
+        project = self.project
+        ST.save_json(project.out / "snapshot.json", {"generated": self.clock.time()})
+        other = serve.Project("sample-b")
+        with mock.patch.object(serve.Server, "server_bind"), mock.patch.object(serve.Server, "server_activate"):
+            server = serve.Server(("127.0.0.1", 0), [project, other])
+        self.addCleanup(server.server_close)
+        self.addCleanup(serve.FO.clear_wake_hook, server.overview.wake.set)
+        self.addCleanup(serve.FG.clear_grab_wake_hook, server.grab_sched.wake.set)
+        self.addCleanup(server.begin_shutdown)
+        thread = threading.Thread(target=project.loop, daemon=True)
+        project.alive = True
+        thread.start()
+        PJ._save({project.id: {"id": project.id, "t": self.clock.time()}})
+        server.sync()
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(project.started, 0)
+        PJ.restore(project.id)
+        with mock.patch.object(serve.Project, "start"):
+            server.sync()
+        restored = server.projects[project.id]
+        self.assertIsNot(restored, project)
+        self.assertTrue(restored.wake.is_set())
+        self.assertFalse(other.wake.is_set())

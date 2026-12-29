@@ -26,7 +26,7 @@
 
   "hosts": [{
     "id": "29", "label": "29（A6000）", "ok": true, "error": null,   // 掉线按连续失败 ≥ 2 次且持续 150 秒判；在途平台操作期间暂停计数并透传 op_kind / op_label
-    "stale": false, "last_ok": null,           // 探针失败时复用上次数据：stale=true，last_ok 为其时刻
+    "stale": false, "last_ok": null,           // 复用上次数据时 stale=true，last_ok 为其时刻。本地 SSH 繁忙时保留上次 ok 与 error
     "returned": null,                           // 已归还时为归还时刻：不再连接，ok=false、error="已归还"
     "lease_end": 1794200000.0,                  // 可选：有平台租期的自用/池内主机到期时刻
     "borrow": null,                             // 借来主机状态：{holder, since, until, for, light, away, swap, cutoff, why, returning, now, back, tight, overdue, keep, other {vram, ram, cpu}, late, late_do}

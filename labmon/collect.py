@@ -10,7 +10,6 @@
 """
 from __future__ import annotations
 
-import copy
 import functools
 import gzip
 import hashlib
@@ -52,6 +51,7 @@ from .caps import HostCaps, caps_of_entry, host_caps, supports
 from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_PAD_S, STALE_S, ConfigError, effective_group_color, effective_project_color, fleet_server_for_host, fmt_dur, fmt_time, home_key, host_pool, host_quiet_offline, hosts_file, is_shared_host, norm_host_short, parse_time, pick_color, pools, reg_key, sched, stale_limit, user_hosts, with_queues, worker_on
 from .fleet import state_file as fleet_state_file, worker_fresh
 from .health import LEASE_WARN_H, job_needs_gpu, lease_end, link_step, tmp_space_notice
+from ._probe_sample import PROBE_TIMEOUT, host_sample as _host_sample
 from .probe_source import standalone as standalone_source
 from .probe import aggregate_lane_waiting, par_dead_dep_stall
 from .state import _lock as _state_lock, cached_json, file_sig, last_probe_path as _last_probe_path, load_json, probe_cleared_map as _cleared_map, project_state_lock as _project_state_lock, save_json, snapshot, state_dir, valid_probe_ts as _valid_probe_ts, write_atomic
@@ -316,22 +316,6 @@ def lanes_cfg(cfg: dict, glob_snap: dict, sd: Path, t: float, save: bool = True,
     return result
 
 
-class _HostSample:
-    """同机并发只等首个公共样本，慢检查或失联时放行独立探测。"""
-
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-        self.tag: tuple = ()
-        self.at = 0.0
-        self.data: dict = {}
-        self.hostname = ""
-
-
-@functools.lru_cache(maxsize=128)
-def _host_sample(root: Path, hid: str) -> _HostSample:
-    return _HostSample()
-
-
 def run_probe(cfg: dict, host: dict) -> tuple[dict | None, str | None]:
     spec = probe_spec(cfg, host)
     if "_sample_epoch" not in host:
@@ -339,27 +323,7 @@ def run_probe(cfg: dict, host: dict) -> tuple[dict | None, str | None]:
     slot = _host_sample(state_dir(), host["id"])
     tag = (host["_sample_epoch"], host["ssh"], host.get("port"), host.get("worker_home"),
            host.get("owner"), host.get("ssh_key"), host.get("known_hosts"), host.get("python"), host.get("python_local"), tuple(spec["mounts"]))
-    if not slot.lock.acquire(timeout=1):
-        return _run_probe(host, spec)
-    try:
-        now = util.now()
-        if slot.tag != tag or not 0 <= now - slot.at < 20:
-            slot.tag = ()
-            p, err = _run_probe(host, spec)
-            keys = ("gpu", "cgroup", "loadavg", "mounts")
-            if p and p.get("host") and not err and not p.get("errors") and all(k in p for k in keys):
-                slot.data = copy.deepcopy({k: p[k] for k in keys})
-                slot.tag, slot.at, slot.hostname = tag, now, p["host"]
-            return p, err
-        public = copy.deepcopy(slot.data)
-        spec["reuse_host"] = slot.hostname
-    finally:
-        slot.lock.release()
-    # 命中后各项目并发核对现场，远端主机名变化时探针会主动重采。
-    p, err = _run_probe(host, spec)
-    if p and p.get("host") == spec["reuse_host"] and "gpu" not in p:
-        p.update(public)
-    return p, err
+    return slot.probe(tag, cfg["id"], spec, lambda request: _run_probe(host, request), host.get("_sample_stop"), L.SSH_BUSY)
 
 
 def _run_probe(host: dict, spec: dict) -> tuple[dict | None, str | None]:
@@ -377,11 +341,13 @@ def _run_probe(host: dict, spec: dict) -> tuple[dict | None, str | None]:
         if host["ssh"]:
             r = L.ssh_run(
                 cmd, retry_mux=True, background=True, input=payload,
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=PROBE_TIMEOUT)
         else:
             r = subprocess.run(
                 cmd, input=payload, capture_output=True,
-                text=True, encoding="utf-8", errors="replace", timeout=120)
+                text=True, encoding="utf-8", errors="replace", timeout=PROBE_TIMEOUT)
+    except L.SshBusyError:
+        return None, L.SSH_BUSY
     except subprocess.TimeoutExpired:
         return None, "探针超时"
     except OSError as e:
@@ -1139,6 +1105,7 @@ def _hosts(
     grace_loaded = False
     boots: dict[str, Any] = {}
     boots_loaded = False
+    previous: dict[str, dict] | None = None
     cleared0 = start_cleared if start_cleared is not None else _cleared_map(state)
     cleared_set = cleared_hids if cleared_hids is not None else set()
 
@@ -1240,7 +1207,8 @@ def _hosts(
                 fid = str(fs["id"])
         bop = busy_ops.get(h["id"]) or (busy_ops.get(fid) if fid else None)
         grace: dict | None = None
-        if p is None and not bop and not (lan_off and LK.needs_lan(h, caps=hcaps)):
+        local_busy = err == L.SSH_BUSY
+        if p is None and not local_busy and not bop and not (lan_off and LK.needs_lan(h, caps=hcaps)):
             if not grace_loaded:
                 cur_op = FO.op()
                 renew_st = FO.R.state()
@@ -1250,7 +1218,7 @@ def _hosts(
         had_down = bool(hs.get("down"))
         # 掉线判定与工作台同一处（link_step：连续至少 2 次、持续 DOWN_S 秒连不上才算）；
         # 在途平台操作期间暂停计数；交接宽限期（host_op_grace）内推进计数但暂不落新的 hs["down"] 抑制误报，宽限期满仍离线自动升级（#562/#1150）
-        if not (p is None and bop):
+        if not local_busy and not (p is None and bop):
             step = link_step(hs, None if lan_off and LK.needs_lan(h, caps=hcaps) else p is not None, t)
             if step == "down" and grace is None:
                 hs["down"] = err
@@ -1267,12 +1235,12 @@ def _hosts(
             hd["stale"] = p is not None
             hd["last_ok"] = p["t"] if p else None
         raw_by_host[h["id"]] = p
-        if not hd["ok"] and faults:
+        if not local_busy and not hd["ok"] and faults:
             sid = fid or h["id"]
             if fault := FO.host_fault(sid, faults):
                 hd["platform_fault"] = fault
         if hs.get("down") and not bop and not show_grace and not hd.get("platform_fault"):
-            if down := host_down_alert(hcaps, h, fails=hs["fails"], since=hs["since"], err=err):
+            if down := host_down_alert(hcaps, h, fails=hs["fails"], since=hs["since"], err=hs["down"] if local_busy else err):
                 alerts.append(down)
         if hcaps.platform_ops == "remind" and le is not None:
             exp_a = host_expiring_lease_alert(h["id"], h["label"], float(le), t)
@@ -1286,9 +1254,17 @@ def _hosts(
             ck = {c["id"]: c for c in p.get("checks") or []}
             hd["checks"] = [{"id": c["id"], "label": c["label"], **{k: ck.get(c["id"], {}).get(k) for k in
                                                                    ("state", "out", "detail")}} for c in h["checks"]]
-        if new_rows is not None and _should_persist_hist(hist, rec, cfg["interval"], gpu_idle_util=(cfg.get("alerts") or {}).get("gpu_idle_util")):
-            new_rows.append(rec)
-        hist.append(rec)
+        if local_busy:
+            # 旧读数只展示，不入历史。通过代际检查后才沿用上次连通状态，不能把缺样算成掉线或恢复。
+            if p is not None:
+                if previous is None:
+                    previous = {x["id"]: x for x in (cached_json(sd.parent / "snapshot.json") or {}).get("hosts", [])}
+                prev = previous.get(h["id"], {})
+                hd.update(ok=prev.get("ok", not hs.get("fails")), error=prev.get("error", hs.get("down")))
+        else:
+            if new_rows is not None and _should_persist_hist(hist, rec, cfg["interval"], gpu_idle_util=(cfg.get("alerts") or {}).get("gpu_idle_util")):
+                new_rows.append(rec)
+            hist.append(rec)
         _attach_worker_summary(h, hd, w_hosts)
         _src_h = {**h, **({"borrow": hd["borrow"]} if hd.get("borrow") else {}), **({"lease_end": hd["lease_end"]} if "lease_end" in hd else {})}
         CP.attach_caps(
@@ -2298,7 +2274,7 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
     src = q.get("read_via") or q["host"]                 # 实际读数据的主机（已归还的经共享盘由别的主机代读）
     hp = raw_by_host.get(src)
     raw: DB.JsonRow | None = ((hp or {}).get("queues") or {}).get(q["id"])
-    host_ok = next((x["ok"] for x in snap["hosts"] if x["id"] in (src, q["host"])), False)     # 只替池代读的主机不在快照里：看池那张卡
+    host_ok = next((x["ok"] and not x.get("stale") for x in snap["hosts"] if x["id"] in (src, q["host"])), False)     # 只替池代读的主机不在快照里：看池那张卡
     returned = hcfg[q["host"]]["returned"]
     where = f"{hcfg[q['host']]['label']} {q['name']}"     # 告警里指明车道：主机名 + 车道名
     lane = {"id": q["id"], "label": q["name"], "host": q["host"], "type": q["type"], "stale": not host_ok and not returned and q["type"] != "ephemeral",
@@ -3417,7 +3393,7 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list[dict], glob_snap
                 vram_fits.setdefault((vf["by"], vf["cls"]), []).append((r, vf, where, h_label))
 
     for hd in snap["hosts"]:
-        if not hd["ok"] or hd.get("pool"):
+        if not hd["ok"] or hd.get("stale") or hd.get("pool"):
             continue
         hcaps = caps_of_entry(hd)
         tight_idle = supports(hcaps, "gpu_idle_tight")[0]
@@ -6205,7 +6181,7 @@ def _remember_idle(out: Path, snap: dict, inputs: tuple | None, disk: _RoundStat
 
 
 def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True, *, write_html: bool = True,
-            force: bool = False, interval: float | None = None) -> dict:
+            force: bool = False, interval: float | None = None, stopped: Callable[[], bool] | None = None) -> dict:
     """采一次、写快照与页面。out_dir 缺省是看板上这个项目的输出目录（projects.out_dir，看板服务与 labmon collect 写同一处）。
     write_html=False 由看板后台导出页面，稳态空闲项目可复用上次发布。force 用于唤醒轮，interval 为线程实际间隔。
     备用时（服务租约在别的看板服务手里，#163）报 ConfigError：看板线程与 labmon collect 都经这里。"""
@@ -6308,7 +6284,7 @@ def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True, *, wri
     if live and not write_html and not force:
         epoch = (file_sig(hosts_file()), file_sig(fleet_state_file("boot.json")))
         entries = {e["id"]: e for e in glob_snap.get("hosts", ())}
-        live = {k: dict(h, _sample_epoch=(epoch, start_cleared.get(k), _host_gen_bounds(entries.get(k), None))) for k, h in live.items()}
+        live = {k: dict(h, _sample_stop=stopped, _sample_epoch=(epoch, start_cleared.get(k), _host_gen_bounds(entries.get(k), None))) for k, h in live.items()}
     lan, probes = L.gather(live, lambda h: run_probe(cfg, h) if (use_ssh or not h["ssh"]) else (None, "未连接（--no-ssh）"),
                            lambda k: use_ssh and LK.needs_lan(live[k])) if live else ({"ok": True, "since": None}, {})     # 本机不在内网：不连，也不算探针失败
     active_agent_hids: set[str] = set()
