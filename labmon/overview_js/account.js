@@ -1290,7 +1290,7 @@ function userPickerAct(act, key) {
   }
 }
 
-let EXT = null;   // {id, mode, isNew, origNew, visit, loading, busy, testing, form, origShared, origAllMembers, userActivity, revokeConfirm, pickQ, key, agentTok, agentInfo, agentGuide, agentRT, test, msg, err, forceDel, advOpen}
+let EXT = null;   // {id, mode, isNew, origNew, visit, loading, busy, testing, form, origShared, origAllMembers, userActivity, revokeConfirm, pickQ, key, agentTok, agentInfo, agentGuide, agentRT, test, msg, err, forceDel, advOpen, agDlOpen, agRunOpen}
 function extLeave() { if (POP?.k === "ext-del") popClose(); EXT = null; }
 // 判断公共固定机的 member_weights 是否代表完整锚定池权重（未受指定成员名单裁剪，与后端 config.host_member_weights 一致）
 function extHostHasFullPoolWeights(h) {
@@ -2003,6 +2003,48 @@ async function saveSharedHost(st, act) {
   }
 }
 
+function extAgentCmdBlock(noteHtml, cmd, copyLbl) {
+  if (typeof cmd !== "string" || !cmd) return "";
+  return `<div class="secret-sub-hd"><span class="sm mut">${noteHtml}</span><button class="btn mini-btn" type="button" data-copy="${esc(cmd)}">${esc(copyLbl)}</button></div>
+    <code class="v" style="white-space:pre-wrap;word-break:break-all">${esc(cmd)}</code>`;
+}
+function extAgentGuideHtml(g, st) {
+  if (!g || typeof g !== "object") return "";
+  const s = v => (typeof v === "string" && v ? v : "");
+  const dlPath = s(g.download_path) || "/api/client/agent.py";
+  const srcHtml = `<code>${esc(dlPath)}</code>`;
+  const dstHtml = "<code>~/.local/share/labmon/labmon_agent.py</code>";
+  const cliUnix = s(g.cli_install_cmd), cliWin = s(g.win_cli_install_cmd);
+  const dlUnix = s(g.download_install_cmd), dlWin = s(g.win_download_install_cmd);
+  const legUnix = !cliUnix && !dlUnix ? s(g.install_cmd) : "";
+  const legWin = !cliWin && !dlWin ? s(g.win_install_cmd) : "";
+  const hasCli = !!(cliUnix || cliWin), hasDl = !!(dlUnix || dlWin);
+  const runUnix = s(g.cli_run_cmd) || (!hasCli ? s(g.run_cmd) : "");
+  const runWin = s(g.win_cli_run_cmd) || (!hasCli ? s(g.win_run_cmd) : "");
+  const parts = [];
+  if (hasCli) {
+    parts.push(`<div class="sm mut" style="margin:6px 0 2px">${t("member.acct_ext_ag_cli_tip", {upd: "<code>labmon update</code>"})}</div>`);
+    parts.push(extAgentCmdBlock(esc(t("member.acct_ext_ag_cli_unix_note")), cliUnix, t("member.acct_ext_ag_copy_cli_unix")));
+    parts.push(extAgentCmdBlock(esc(t("member.acct_ext_ag_cli_win_note")), cliWin, t("member.acct_ext_ag_copy_cli_win")));
+  }
+  if (hasDl) {
+    const dlBody = `<div class="sm mut" style="margin:6px 0 2px">${t("member.acct_ext_ag_dl_note", {curl: "<code>curl</code>", tok: "<code>LABMON_TOKEN</code>", agentTok: "<code>LABMON_AGENT_TOKEN</code>"})}</div>`
+      + extAgentCmdBlock(t("member.acct_ext_ag_dl_unix_note", {src: srcHtml}), dlUnix, t("member.acct_ext_ag_copy_dl"))
+      + extAgentCmdBlock(t("member.acct_ext_ag_dl_win_note", {src: srcHtml}), dlWin, t("member.acct_ext_ag_copy_dl_win"));
+    parts.push(`<details class="dfold" data-extagdl style="margin-top:8px"${st?.agDlOpen || !hasCli ? " open" : ""}><summary><span class="sm">${esc(t("member.acct_ext_ag_dl_sum"))}</span></summary>${dlBody}</details>`);
+  }
+  if (legUnix || legWin) {
+    parts.push(extAgentCmdBlock(t("member.acct_ext_ag_unix_note", {src: srcHtml, dst: dstHtml}), legUnix, t("member.acct_ext_ag_copy_cmd")));
+    parts.push(extAgentCmdBlock(t("member.acct_ext_ag_win_note", {src: srcHtml, dst: dstHtml}), legWin, t("member.acct_ext_ag_copy_win")));
+  }
+  if (runUnix || runWin) {
+    const runBody = extAgentCmdBlock(esc(t("member.acct_ext_ag_run_unix_note")), runUnix, t("member.acct_ext_ag_copy_run"))
+      + extAgentCmdBlock(esc(t("member.acct_ext_ag_run_win_note")), runWin, t("member.acct_ext_ag_copy_run_win"));
+    parts.push(`<details class="dfold" data-extagrun style="margin-top:8px"${st?.agRunOpen ? " open" : ""}><summary><span class="sm">${esc(t("member.acct_ext_ag_run_sum"))}</span></summary>${runBody}</details>`);
+  }
+  return parts.join("");
+}
+
 function extHostDrawer(id, mode = "") {
   const isNew = !id;
   if (!EXT || (isNew ? !EXT.isNew && EXT.origNew !== true : EXT.id !== id)) {
@@ -2013,6 +2055,7 @@ function extHostDrawer(id, mode = "") {
       pickQ: {owner: "", users: ""},
       key: null, agentTok: null, agentInfo: null, agentGuide: null, agentRT: null,
       test: null, msg: null, err: null, forceDel: false, advOpen: false, shareOpen: false, keyOpen: false, keyFresh: false,
+      agDlOpen: false, agRunOpen: false,
       aiGroup: "personal", aiServerType: "server_temp", manualOpen: false, formTouched: false};
     if (isNew) extSyncManualDefaults(EXT);
     if (!isNew && LIVE) extLoad(id);
@@ -2053,10 +2096,7 @@ function extHostDrawer(id, mode = "") {
         ? `<div class="secret-sub-hd"><span class="sm mut">${esc(t("member.acct_ext_ag_tok_note"))}</span><button class="btn mini-btn" type="button" data-copy="${esc(st.agentTok)}">${esc(t("member.acct_ext_ag_copy_tok"))}</button></div>
            <code class="v" style="word-break:break-all">${esc(st.agentTok)}</code>`
         : `<div class="sm mut" style="margin:4px 0">${esc(t("member.acct_ext_ag_hash_note"))}</div>`}
-      ${st.agentGuide?.install_cmd ? `<div class="secret-sub-hd"><span class="sm mut">${t("member.acct_ext_ag_unix_note", {src: "<code>/api/client/agent.py</code>", dst: "<code>~/.local/share/labmon/labmon_agent.py</code>"})}</span><button class="btn mini-btn" type="button" data-copy="${esc(st.agentGuide.install_cmd)}">${esc(t("member.acct_ext_ag_copy_cmd"))}</button></div>
-        <code class="v" style="word-break:break-all">${esc(st.agentGuide.install_cmd)}</code>` : ""}
-      ${st.agentGuide?.win_install_cmd ? `<div class="secret-sub-hd"><span class="sm mut">${t("member.acct_ext_ag_win_note", {cmd: "<code>python -m labmon.labmon_agent install …</code>"})}</span><button class="btn mini-btn" type="button" data-copy="${esc(st.agentGuide.win_install_cmd)}">${esc(t("member.acct_ext_ag_copy_win"))}</button></div>
-        <code class="v" style="word-break:break-all">${esc(st.agentGuide.win_install_cmd)}</code>` : ""}
+      ${extAgentGuideHtml(st.agentGuide, st)}
     </div>`
     : `<div class="sm mut" style="margin-top:8px">${esc(t("member.acct_ext_ag_pending"))}</div>`) : "";
   const keyCardRaw = isAg ? agentCard : (st.key ? `<div class="secret" role="status">

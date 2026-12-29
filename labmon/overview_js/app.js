@@ -997,6 +997,8 @@ document.addEventListener("toggle", e => {
   if (e.target.matches?.("details[data-extadv]") && typeof EXT !== "undefined" && EXT) EXT.advOpen = e.target.open;  // 外部主机抽屉「高级选项」开合
   if (e.target.matches?.("details[data-extshare]") && typeof EXT !== "undefined" && EXT) EXT.shareOpen = e.target.open;  // 外部主机抽屉「归属与共享成员」开合
   if (e.target.matches?.("details[data-extkey]") && typeof EXT !== "undefined" && EXT) EXT.keyOpen = e.target.open;  // 外部主机抽屉「安装命令 / 公钥授权」开合
+  if (e.target.matches?.("details[data-extagdl]") && typeof EXT !== "undefined" && EXT) EXT.agDlOpen = e.target.open;  // Agent 引导「未装 CLI 下载安装」开合
+  if (e.target.matches?.("details[data-extagrun]") && typeof EXT !== "undefined" && EXT) EXT.agRunOpen = e.target.open;  // Agent 引导「前台运行」开合
   if (e.target.matches?.("details[data-extmanual]") && typeof EXT !== "undefined" && EXT) EXT.manualOpen = e.target.open;  // 接入主机抽屉「手动填写主机配置」开合
   if (e.target.matches?.("details[data-qn-fold]")) {
     const pid = e.target.dataset.qnFold;

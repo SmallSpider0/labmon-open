@@ -4084,6 +4084,7 @@ class TestWindowsAgentInstallAndLog(LargeTest):
                 self.assertEqual(LA._install_service(argparse.Namespace(**base_args)), 0)
             plist = plistlib.loads((mac_home / "Library" / "LaunchAgents" / "com.labmon.agent.dev-01.plist").read_bytes())
             pa = plist["ProgramArguments"]
+            self.assertEqual(pa[:3], [sys.executable, str(Path(LA.__file__).absolute()), "run"])
             self.assertIn("--worker-home", pa)
             self.assertEqual(pa[pa.index("--worker-home") + 1], str(wh))
             self.assertIn("--python", pa)
@@ -4099,6 +4100,7 @@ class TestWindowsAgentInstallAndLog(LargeTest):
                     mock.patch.object(LA, "_run_child", return_value=subprocess.CompletedProcess([], 0, "", "")):
                 self.assertEqual(LA._install_service(argparse.Namespace(**lin_args)), 0)
             unit_txt = (lin_home / ".config" / "systemd" / "user" / "labmon-agent-dev-01.service").read_text(encoding="utf-8")
+            self.assertIn(f'ExecStart="{sys.executable}" "{Path(LA.__file__).absolute()}" "run"', unit_txt)
             self.assertIn(f'"--worker-home" "{wh}"', unit_txt)
             self.assertIn('"--python" "python3.11"', unit_txt)
             self.assertNotIn("lma_secret_tok_828", unit_txt)
@@ -4872,6 +4874,133 @@ class TestWindowsAgentInstallAndLog(LargeTest):
         self.assertEqual(hc_cas.current_url(), u2)
         hc_cas._rotate(u1)
         self.assertEqual(hc_cas.current_url(), u2)
+
+
+class AgentEntryTest(SmallTest):
+    def test_cli_forwards_all_arguments_and_return_code(self):
+        from labmon import __main__ as cli
+
+        with mock.patch.object(cli.dist, "hold_version"), mock.patch.object(LA, "main", return_value=7) as main:
+            for rest in (["--help"], ["install", "--help"], ["uninstall"], ["run", "--once"],
+                         ["status", "--host", "demo"], ["ephemeral", "--help"], ["--server", "https://example.org"]):
+                self.assertEqual(cli.main(["agent", *rest]), 7)
+                main.assert_called_once_with(rest)
+                main.reset_mock()
+
+    def test_guide_cli_and_download(self):
+        guide = AG.start_guide("demo", token="a'b", base_url="https://example.org/base/")
+        self.assertEqual(guide["download_path"], "/api/client/agent.py")
+        for prefix in ("", "win_"):
+            for action in ("run", "install"):
+                cmd = guide[prefix + "cli_" + action + "_cmd"]
+                env, line = cmd.splitlines()
+                self.assertEqual(env, guide[prefix + action + "_cmd"].splitlines()[0])
+                self.assertEqual(line, f"labmon agent {action} --url 'https://example.org/base' --host 'demo'")
+            download = guide[prefix + "download_install_cmd"]
+            self.assertIn("LABMON_TOKEN", download)
+            self.assertIn("Authorization", download)
+            self.assertIn("labmon_agent.py.tmp", download)
+            self.assertLess(download.index("https://example.org/base/api/client/agent.py"), download.index(env))
+            self.assertIn(guide[prefix + "install_cmd"].splitlines()[1], download)
+            self.assertNotIn("--token", download)
+
+    def test_host_add_and_token_print_cli_first(self):
+        import io
+        from labmon import __main__ as cli
+
+        guide = AG.start_guide("demo", base_url="https://example.org")
+        for args in (["add", "demo", "--transport", "agent"], ["token", "demo", "--rotate"]):
+            with mock.patch.object(cli, "_call", return_value={"agent_guide": guide}), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(cli.cmd_host(args), 0)
+            text = out.getvalue()
+            for prefix in ("", "win_"):
+                self.assertLess(text.index(guide[prefix + "cli_install_cmd"]), text.index("/api/client/agent.py"))
+                self.assertIn(guide[prefix + "download_install_cmd"], text)
+
+    def test_status_queries_service_only(self):
+        import io
+        import subprocess
+
+        for platform in ("darwin", "linux", "win32"):
+            result = subprocess.CompletedProcess([], 0, "state = running\nprivate" if platform == "darwin" else "running", "")
+            with mock.patch.object(sys, "platform", platform), mock.patch.object(os, "getuid", return_value=1, create=True), \
+                    mock.patch.object(LA, "_run_child", return_value=result) as run, \
+                    mock.patch.object(LA, "_win_task", return_value=(0, "running", "")) as task, \
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(LA.main(["status", "--host", "demo"]), 0)
+                self.assertIn("running", out.getvalue())
+                self.assertNotIn("private", out.getvalue())
+                if platform == "win32":
+                    task.assert_called_once_with("labmon-agent-demo", "/Query")
+                else:
+                    self.assertIn("demo", run.call_args.args[0][-1])
+
+
+class AgentDownloadTest(LargeTest):
+    @unittest.skipIf(os.name == "nt", "使用 POSIX shell")
+    def test_download_requires_success_before_install(self):
+        import subprocess
+
+        guide = AG.start_guide("demo", token="a'b", base_url="https://example.org/base/")
+        # 用 shell 函数代替下载和安装，验证认证头、落位、失败短路及引号。
+        script = """
+curl() {
+    read -r header
+    [ "$header" = 'Authorization: Bearer synthetic' ] || return 1
+    echo demo > "$7"
+    echo "$code"
+}
+python3() {
+    [ "$(cat "$1")" = demo ] && [ "$2" = install ] && [ "$LABMON_AGENT_TOKEN" = "a'b" ] && echo installed
+}
+""" + guide["download_install_cmd"]
+        for code in ("200", "302", "403"):
+            with tempfile.TemporaryDirectory() as td:
+                env = {"HOME": td, "LABMON_TOKEN": "synthetic", "code": code}
+                result = subprocess.run(["/bin/sh", "-c", script], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, code == "200", result.stderr)
+                self.assertEqual(result.stdout.strip(), "installed" if code == "200" else "")
+
+
+class AgentPosixInstallTest(MediumTest):
+    @unittest.skipIf(os.name == "nt", "使用 POSIX 软链")
+    def test_service_follows_fixed_entry_after_update(self):
+        import plistlib
+        import shlex
+        import subprocess
+        from labmon import dist
+
+        for platform in ("darwin", "linux"):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as td, \
+                    mock.patch.dict(os.environ, {"HOME": td, "XDG_DATA_HOME": td + "/data dir"}), \
+                    mock.patch.object(sys, "platform", platform), mock.patch.object(LA, "_ensure_linux_linger", return_value=None), \
+                    mock.patch.object(LA, "_run_child", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                fixed = dist.fixed_entry()
+                fixed.parent.mkdir(parents=True)
+                old, new = (dist._data_root() / "versions" / rev for rev in ("1111111", "2222222"))
+                for version in (old, new):
+                    (version / "bin").mkdir(parents=True)
+                    (version / "bin/labmon").touch()
+                dist._swap(fixed, old / "bin/labmon")
+                script = old / "lib/python3.11/site-packages/labmon/labmon_agent.py"
+                with mock.patch.object(LA, "__file__", str(script)), mock.patch.object(sys, "executable", str(old / "bin/python")):
+                    self.assertEqual(LA.main(["install", "--host", "demo", "--url", "https://example.org",
+                                              "--token", "synthetic", "--python", "python3"]), 0)
+                if platform == "darwin":
+                    plist = Path(td) / "Library/LaunchAgents/com.labmon.agent.demo.plist"
+                    argv = plistlib.loads(plist.read_bytes())["ProgramArguments"]
+                else:
+                    unit = Path(td) / ".config/systemd/user/labmon-agent-demo.service"
+                    argv = shlex.split(unit.read_text().split("ExecStart=")[1].splitlines()[0])
+                self.assertEqual(argv[:3], [str(fixed), "agent", "run"])
+                self.assertNotIn(str(old), " ".join(argv))
+                self.assertNotIn("synthetic", argv)
+                self.assertIn("--token-file", argv)
+                self.assertIn("--python", argv)
+                dist._swap(fixed, new / "bin/labmon")
+                shutil.rmtree(old)
+                self.assertTrue(Path(argv[0]).samefile(new / "bin/labmon"))
 
 
 if __name__ == "__main__":

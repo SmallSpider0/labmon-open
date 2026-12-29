@@ -180,7 +180,7 @@ labmon/lease.py         服务租约：每个 worker_home 下一份，只有主�
 labmon/backup.py        冷备与恢复：打包状态根（SQLite 数据库经 sqlite3.backup() 在线一致导出）与主机清单（不含秘密），笔记本经 API 取、留 14 份，labmon server restore 验库后恢复并兼容旧纯 JSONL 冷备自动迁移
 labmon/hostcheck.py     看板服务跑在 WSL 里时体检所在的 Windows 机（待装更新、待重启、开机时长、内存、隧道），到时推提醒；总览的「看板服务」小卡（labmon hostcheck）
 labmon/labmon_worker.py worker/ 入口
-labmon/labmon_agent.py  出站 HTTPS Agent 单文件客户端（零第三方依赖、兼容 Python 3.8+）：免开 SSH 穿透 NAT，承载个人电脑/外部机与 Colab 临时 Agent 双向长轮询
+labmon/labmon_agent.py  `labmon agent` 与出站 HTTPS Agent 单文件客户端（零依赖、Python 3.8+）：免 SSH 穿透 NAT，承载外部机与 Colab 长轮询
 labmon/labmon_ephemeral.py  Colab / 临时实例最薄 HTTPS Push 客户端（零第三方依赖）：用于 attach 补挂单进程、Notebook track() 与纯内网 colab relay 采样
 labmon/agent.py         服务端出站 Agent 管理（单台受限令牌签发/轮换、心跳与长轮询动作分发、安装命令生成）
 labmon/exthost.py       外部独立主机管理（零私钥 Ed25519 SSH / Agent 接入、共享与撤回、防卡顿上限与外租机截止保护）

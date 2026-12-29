@@ -890,19 +890,76 @@ module.exports = function register(ctx) {
     has(drw, "资源上限（防卡顿）");
     has(drw, 'data-extf="mem_quota_gb"');
     has(drw, 'data-extf="vram_quota_gb"');
-    run(C, 'EXT.form.transport = "agent"; EXT.agentTok = "lma_demo_token_once"; EXT.agentGuide = {install_cmd: "export LABMON_AGENT_TOKEN=... && python3 labmon_agent.py install", win_install_cmd: "$env:LABMON_AGENT_TOKEN=\'...\'\\npython \\"$HOME\\\\.local\\\\share\\\\labmon\\\\labmon_agent.py\\" install --url \'https://b\' --host \'win-pc\'"}; render(false)');
+    run(C, 'EXT.form.transport = "agent"; EXT.agentTok = "lma_demo_token_once"; EXT.agentGuide = {install_cmd: "export LABMON_AGENT_TOKEN=...\\npython3 ~/.local/share/labmon/labmon_agent.py install", win_install_cmd: "$env:LABMON_AGENT_TOKEN=\'...\'\\npython \\"$HOME\\\\.local\\\\share\\\\labmon\\\\labmon_agent.py\\" install --url \'https://b\' --host \'win-pc\'"}; render(false)');
     const agDrw = el(C, "drwp").innerHTML;
     clean(agDrw, "出站 Agent 模式抽屉");
     has(agDrw, "保存并生成 Agent 令牌");
     has(agDrw, "客户端直连令牌（免开 SSH）");
     has(agDrw, "lma_demo_token_once");
+    has(agDrw, "旧版回退");
+    has(agDrw, "~/.local/share/labmon/labmon_agent.py");
     has(agDrw, "复制常驻安装命令");
     has(agDrw, "复制 Windows 安装命令");
     has(agDrw, "$env:LABMON_AGENT_TOKEN=");
+    ok(!agDrw.includes("python -m labmon.labmon_agent"), "旧版回退不应出现误导性的 python -m labmon.labmon_agent 文案");
+    ok(!agDrw.includes("data-extagdl") && !agDrw.includes("labmon update"), "仅有旧字段时不应渲染新 CLI / 下载区");
     has(agDrw, "算力池 → 共享主机");
     ok(!/data-extseg="user_scope"|成员调度权重/.test(agDrw));
     ok(!agDrw.includes('data-extf="users"') && !agDrw.includes('data-extf="owner"'), "彻底移除手输 owner/users 文本框");
     ok(!agDrw.includes('data-extf="ssh"'), "Agent 模式不应再显示 SSH 地址输入框");
+    // 新契约（#1922）：已装 CLI 优先直展、未装 CLI 下载折叠备选、前台运行折叠、显示与复制逐字一致、缺失字段不渲染复制按钮
+    const unesc = s => s.replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&gt;/g, ">").replace(/&lt;/g, "<").replace(/&amp;/g, "&");
+    const newGuide = {
+      download_path: "/api/client/agent.py",
+      cli_install_cmd: "export LABMON_AGENT_TOKEN='tok''1'\nlabmon agent install --url 'https://b' --host 'h1'",
+      win_cli_install_cmd: "$env:LABMON_AGENT_TOKEN='tok''1'\nlabmon agent install --url 'https://b' --host 'win-1'",
+      cli_run_cmd: "export LABMON_AGENT_TOKEN='tok''1'\nlabmon agent run --url 'https://b' --host 'h1'",
+      win_cli_run_cmd: "$env:LABMON_AGENT_TOKEN='tok''1'\nlabmon agent run --url 'https://b' --host 'win-1'",
+      download_install_cmd: '(\n: "${LABMON_TOKEN:?请先设置看板只读令牌}" &&\ncurl -fSs -o ~/.local/share/labmon/labmon_agent.py.tmp \'https://b/api/client/agent.py\'\n)',
+      win_download_install_cmd: '& {\nif (!$env:LABMON_TOKEN) { throw "请先设置看板只读令牌" }\n$dir = "$HOME\\.local\\share\\labmon"\n}',
+      install_cmd: "legacy-should-be-hidden-unix",
+      win_install_cmd: "legacy-should-be-hidden-win",
+    };
+    run(C, `EXT.agentGuide = ${JSON.stringify(newGuide)}; render(false)`);
+    const newDrw = el(C, "drwp").innerHTML;
+    clean(newDrw, "Agent 新契约抽屉");
+    has(newDrw, "labmon update");
+    has(newDrw, "复制安装命令");
+    has(newDrw, "复制 Windows 命令");
+    has(newDrw, "data-extagdl");
+    ok(!/<details[^>]*data-extagdl[^>]*\bopen\b/.test(newDrw), "已装 CLI 存在时下载备选区默认折叠");
+    ok(!/<details[^>]*data-extagrun[^>]*\bopen\b/.test(newDrw), "前台运行命令区默认折叠");
+    has(newDrw, "Python 3.8+");
+    has(newDrw, "curl");
+    has(newDrw, "LABMON_TOKEN");
+    has(newDrw, "LABMON_AGENT_TOKEN");
+    ok(!/type="password"[^>]*LABMON_TOKEN|name="labmon_token"/i.test(newDrw), "前端不应索取看板只读令牌输入框");
+    ok(!newDrw.includes("legacy-should-be-hidden-"), "新字段齐全时不应再渲染旧回退命令");
+    ok(!newDrw.includes("python -m labmon.labmon_agent"), "新契约界面不应出现 python -m labmon.labmon_agent");
+    // 校验每组命令的 data-copy 与 <code> 显示内容完全一致（含换行、引号、反斜杠）
+    const pairs = [...newDrw.matchAll(/<button[^>]*data-copy="([^"]*)"[^>]*>[^<]*<\/button><\/div>\s*<code class="v"[^>]*>([\s\S]*?)<\/code>/g)];
+    ok(pairs.length === 7, `预期 1 条令牌 + 6 条命令块，实际 ${pairs.length}`);
+    for (const [k, raw] of [
+      ["cli_install_cmd", newGuide.cli_install_cmd],
+      ["win_cli_install_cmd", newGuide.win_cli_install_cmd],
+      ["download_install_cmd", newGuide.download_install_cmd],
+      ["win_download_install_cmd", newGuide.win_download_install_cmd],
+      ["cli_run_cmd", newGuide.cli_run_cmd],
+      ["win_cli_run_cmd", newGuide.win_cli_run_cmd],
+    ]) {
+      const hit = pairs.find(([, cp, txt]) => unesc(cp) === raw && unesc(txt) === raw);
+      ok(!!hit, `${k} 显示与复制字符串应逐字一致`);
+    }
+    // 缺失字段不渲染对应复制按钮；仅有下载命令时下载区默认展开
+    run(C, 'EXT.agDlOpen = false; EXT.agentGuide = {download_install_cmd: "dl-only", win_download_install_cmd: ""}; render(false)');
+    const dlOnlyDrw = el(C, "drwp").innerHTML;
+    clean(dlOnlyDrw, "Agent 仅下载命令抽屉");
+    ok(/<details[^>]*data-extagdl[^>]*\bopen\b/.test(dlOnlyDrw), "缺少 cli_install_cmd 时下载区默认展开");
+    has(dlOnlyDrw, "复制下载安装命令");
+    ok(!dlOnlyDrw.includes("复制 Windows 下载安装命令") && !dlOnlyDrw.includes("复制安装命令") && !dlOnlyDrw.includes("data-extagrun"), "缺失或空字段不应渲染复制按钮");
+    run(C, 'EXT.agentGuide = {}; render(false)');
+    const emptyGuideDrw = el(C, "drwp").innerHTML;
+    ok(!emptyGuideDrw.includes("复制安装命令") && !emptyGuideDrw.includes("复制下载安装命令") && !emptyGuideDrw.includes("复制常驻安装命令"), "空 agentGuide 不应渲染任何命令复制按钮");
     // 普通用户切到 Agent 模式：同样复用可视化选人芯片（共享给其他成员），无手输文本框
     const U = ovCtx(S, RR);
     run(U, 'ME = {name: "alice", role: "user", role_name: "普通用户", admin: false, ops: false, write: true, account: true, entry: "public", entry_name: "公网入口", scopes: ["read", "project"], own: ["proj-a"], hosts: []};');
@@ -914,8 +971,8 @@ module.exports = function register(ctx) {
     has(uDrw, 'data-upick-box="users"');
     ok(!uDrw.includes('data-extf="users"') && !uDrw.includes('data-extf="owner"'), "普通用户抽屉不应出现手输 owner/users 文本框");
     has(uDrw, "个人主机，最多 3 台；可在下方选择共享给指定成员");
-    // 恶意命令字符串转义
-    run(C, 'EXT.agentTok = "lma_" + ' + JSON.stringify(BAD) + '; EXT.agentGuide = {install_cmd: "cmd " + ' + JSON.stringify(BAD) + ', win_install_cmd: "ps " + ' + JSON.stringify(BAD) + '}; render(false)');
+    // 恶意命令字符串与 download_path 转义
+    run(C, 'EXT.agentTok = "lma_" + ' + JSON.stringify(BAD) + '; EXT.agentGuide = {download_path: "/api/" + ' + JSON.stringify(BAD) + ', cli_install_cmd: "cli " + ' + JSON.stringify(BAD) + ', download_install_cmd: "dl " + ' + JSON.stringify(BAD) + ', install_cmd: "cmd " + ' + JSON.stringify(BAD) + ', win_install_cmd: "ps " + ' + JSON.stringify(BAD) + '}; render(false)');
     clean(el(C, "drwp").innerHTML, "Agent 抽屉恶意令牌与命令转义");
   });
   t("overview", "主机页 worker 未运行时内网管理员显示「启动 worker」按钮与权限边界（#445）", () => {
