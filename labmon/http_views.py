@@ -6,7 +6,7 @@ import math
 import re
 from collections import Counter, OrderedDict
 from pathlib import Path
-from typing import Any, Callable, NamedTuple, Protocol, TypedDict, cast
+from typing import Any, Callable, NamedTuple, Protocol, TypedDict
 from urllib.parse import parse_qs, unquote, urlsplit
 
 
@@ -88,7 +88,7 @@ class Series(NamedTuple):
 
 
 class Records(NamedTuple):
-    views: tuple[str, ...]
+    parse: Callable[[str, float], Any]
     read: Callable[..., list]
     signature: Callable[..., tuple]
     record_filter: Callable[..., Callable[[dict], bool]]
@@ -431,82 +431,50 @@ def get_pool_queue(self: QueryRequest, who: Viewer, path: str, deps: ViewDeps) -
 
 
 def get_records_json(self: QueryRequest, who: Viewer, path: str, deps: ViewDeps) -> None:
-    q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
     try:
-        n, before = min(int(q.get("limit") or 200), 1000), float(q["before"]) if q.get("before") else None
-        since_q = float(q["since"]) if q.get("since") else None
-        days_q = float(q["days"]) if q.get("days") else None
-    except ValueError:
-        return self._json(400, {"error": "limit、before、since、days 要写数字"})
-    if since_q is not None and since_q < 0:
-        return self._json(400, {"error": "since 不能为负数"})
-    if days_q is not None and not (0 < days_q <= 365):
-        return self._json(400, {"error": "days 要在 0 到 365 之间"})
-    raw_view = q.get("view") or None
-    if raw_view and raw_view not in deps.records.views:
-        return self._json(400, {"error": f"view 只能是 {'、'.join(deps.records.views)}"})
-    host_q, who_q, q_str, cat, has_cats = q.get("host") or None, q.get("who") or None, q.get("q") or None, q.get("cat") or None, "cats" in q
-    project_q = (q.get("project") or "").strip() or None
-    to_q, ncat_q, nres_q = q.get("to") or None, q.get("ncat") or None, q.get("nres") or None
-    pending_raw = (q.get("pending") or "").strip().lower()
-    if pending_raw not in ("", "0", "1", "true", "false"):
-        return self._json(400, {"error": "pending 只能是 1 或 0"})
-    pending_q = pending_raw in ("1", "true")
-    cats_only_raw = (q.get("cats_only") or "").strip().lower()
-    if cats_only_raw not in ("", "0", "1", "true", "false"):
-        return self._json(400, {"error": "cats_only 只能是 1 或 0"})
-    cats_only = cats_only_raw in ("1", "true")
-    eff_view = raw_view or ("report" if cat == "report" else "all" if cat else "key")
-    if since_q is not None:
-        since_ts = since_q
-        since_key: tuple = ("s", since_q)
-    elif days_q is not None:
-        now_min = (int(deps.response.now()) // 60) * 60
-        since_ts = max(0.0, now_min - days_q * 86400)
-        since_key = ("d", days_q, now_min)
-    else:
-        since_ts = 0.0
-        since_key = ("all",)
+        query = deps.records.parse(self.path, deps.response.now())
+    except ValueError as exc:
+        return self._json(400, {"error": str(exc)})
+    n, before, cats_only = query.limit, query.before, query.cats_only
     r = self._matched_route
 
     def _parts(u: Viewer) -> tuple[tuple, tuple]:
         vis_lkey, vis_ver = deps.response.visibility(u)
         n_key = 0 if cats_only else n
         before_key = None if cats_only else before
-        cats_key = "only" if cats_only else ("1" if has_cats else "0")
-        to_key = None if cats_only else to_q
-        ncat_key = None if cats_only else ncat_q
-        nres_key = None if cats_only else nres_q
-        pending_key = False if cats_only else pending_q
-        rkey = (vis_lkey, n_key, before_key, project_q, host_q, who_q, q_str, cat, eff_view, since_key, cats_key, to_key, ncat_key, nres_key, pending_key)
+        cats_key = "only" if cats_only else ("1" if query.cats else "0")
+        extra = (None, None, None, False) if cats_only else (query.to, query.ncat, query.nres, query.pending)
+        rkey = (vis_lkey, n_key, before_key, query.project, query.host, query.who, query.q,
+                query.cat, query.view, query.since_key, cats_key, *extra)
         return rkey, (deps.records.signature(), vis_ver)
 
     def _build(u: Viewer) -> Any:
-        f = cast("_Filters", dict(host=host_q, who=who_q, q=q_str, since=since_ts, view=eff_view,
-                 to=to_q, ncat=ncat_q, nres=nres_q, pending=pending_q, see=deps.records.record_filter(u, host_q, project_q)))
+        f = _Filters(host=query.host, who=query.who, q=query.q, since=query.since, view=query.view,
+                     to=query.to, ncat=query.ncat, nres=query.nres, pending=query.pending,
+                     see=deps.records.record_filter(u, query.host, query.project))
         if cats_only:
             cats = Counter()
             views = Counter()
-            deps.records.read(**f, cat=cat, before=None, limit=None, out_cats=cats, out_views=views, cats_only=True)
+            deps.records.read(**f, cat=query.cat, before=None, limit=None, out_cats=cats, out_views=views, cats_only=True)
             payload: dict = {
-                "view": eff_view,
+                "view": query.view,
                 "cats": cats,
                 "views": views,
             }
         else:
-            cats = Counter() if has_cats else None
-            views = Counter() if has_cats else None
-            rows = deps.records.read(**f, cat=cat, before=before, limit=n + 1, out_cats=cats, out_views=views)
+            cats = Counter() if query.cats else None
+            views = Counter() if query.cats else None
+            rows = deps.records.read(**f, cat=query.cat, before=before, limit=n + 1, out_cats=cats, out_views=views)
             ev_v = deps.records.event_view(u)
             payload = {
                 "rows": [ev_v(e) for e in rows[:n]],
                 "more": len(rows) > n,
-                "view": eff_view,
+                "view": query.view,
                 "cats": cats,
                 "views": views,
             }
-        if since_ts > 0:
-            payload["since"] = since_ts
+        if query.since > 0:
+            payload["since"] = query.since
         raw = json.dumps(deps.response.observation(payload), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         return deps.response.pack(raw)
 

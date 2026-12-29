@@ -1,0 +1,2165 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "labmon 看板只读接口",
+    "version": "1.0.0"
+  },
+  "x-coverage": {
+    "frozenRoutes": 195,
+    "full": 2,
+    "projection": 1,
+    "unmigrated": 192
+  },
+  "security": [
+    {
+      "session": []
+    },
+    {
+      "bearer": []
+    }
+  ],
+  "paths": {
+    "/records.json": {
+      "get": {
+        "operationId": "get_records_json",
+        "description": "记录倒序列表或纯计数。丢弃空值后取首值。views 统计各视图，cats 统计当前视图的分类。分页、分类和列表子筛选不改变计数。支持 HEAD，无响应体。",
+        "x-coverage": "full",
+        "x-route": {
+          "handler": "_get_records_json",
+          "scope": "read",
+          "admin": false,
+          "lan": false,
+          "own": null,
+          "ops": false
+        },
+        "parameters": [
+          {
+            "in": "query",
+            "name": "scope",
+            "description": "仅管理员可用 all 查看全景。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "view",
+            "description": "缺省用 key，指定 cat 时用 all，cat=report 时用 report。",
+            "schema": {
+              "$ref": "#/components/schemas/RecordView"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cat",
+            "description": "事件分类。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "host",
+            "description": "主机标识。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project",
+            "description": "项目标识，去首尾空白。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "who",
+            "description": "相关人物。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "description": "按空白分词，全部匹配，忽略大小写。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "to",
+            "description": "通知收件人，忽略大小写。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "ncat",
+            "description": "推送类别。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "nres",
+            "description": "推送结果。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "pending",
+            "description": "只看待处理报告。去首尾空白，忽略大小写，1 或 true 开启，0、false 或空白关闭。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "description": "超过 1000 时截断，0 返回空列表。",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 200
+            }
+          },
+          {
+            "in": "query",
+            "name": "before",
+            "description": "严格早于该有限时间戳。",
+            "schema": {
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "since",
+            "description": "从该有限时间戳起，优先于 days。",
+            "schema": {
+              "type": "number",
+              "minimum": 0
+            }
+          },
+          {
+            "in": "query",
+            "name": "days",
+            "description": "按当前整分钟回溯，须为有限数，同时给出 since 仍校验。",
+            "schema": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "maximum": 365
+            }
+          },
+          {
+            "in": "query",
+            "name": "cats",
+            "description": "任意非空值（含 0）开启计数。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cats_only",
+            "description": "只返回计数，仍校验分页和筛选参数。去首尾空白，忽略大小写，1 或 true 开启，0、false 或空白关闭。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "If-None-Match",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-cache"
+                }
+              },
+              "ETag": {
+                "description": "普通和 gzip 表示分别计算。",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "schema": {
+                  "type": "string",
+                  "const": "Accept-Encoding"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordsResp"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "ETag 命中，无响应体。",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-cache"
+                }
+              },
+              "ETag": {
+                "description": "普通和 gzip 表示分别计算。",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "schema": {
+                  "type": "string",
+                  "const": "Accept-Encoding"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "查询参数不合法",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或凭据失效",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "权限或入口检查未通过",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "客户端低于最低版本",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientOutdated"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "权限或配置持续变化",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/me": {
+      "get": {
+        "operationId": "get_api_me",
+        "description": "当前身份、权限和入口。个人 Colab 状态为开放对象。支持 HEAD，无响应体。",
+        "x-coverage": "full",
+        "x-route": {
+          "handler": "_get_api_me",
+          "scope": "read",
+          "admin": false,
+          "lan": false,
+          "own": null,
+          "ops": false
+        },
+        "parameters": [
+          {
+            "in": "query",
+            "name": "primary",
+            "description": "唯一非空值为 1 时要求主节点，备用节点返回 409。",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeResp"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或凭据失效",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "权限或入口检查未通过",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "当前为备用节点",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Standby"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/overview.json": {
+      "get": {
+        "operationId": "get_overview_json",
+        "description": "首屏和记录页的部分投影。仅普通用户有 access。支持 HEAD，无响应体。",
+        "x-coverage": "projection",
+        "x-route": {
+          "handler": "_get_overview_json",
+          "scope": "read",
+          "admin": false,
+          "lan": false,
+          "own": null,
+          "ops": false
+        },
+        "parameters": [
+          {
+            "in": "query",
+            "name": "scope",
+            "description": "仅管理员可用 all 查看全景。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "If-None-Match",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-cache"
+                }
+              },
+              "ETag": {
+                "description": "普通和 gzip 表示分别计算。",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "schema": {
+                  "type": "string",
+                  "const": "Accept-Encoding"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OverviewSnap"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "ETag 命中，无响应体。",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-cache"
+                }
+              },
+              "ETag": {
+                "description": "普通和 gzip 表示分别计算。",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "schema": {
+                  "type": "string",
+                  "const": "Accept-Encoding"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或凭据失效",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "权限或入口检查未通过",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "客户端低于最低版本",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientOutdated"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "权限或配置持续变化，快照尚未生成时返回空对象",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OverviewUnavailable"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "session": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "labmon_s"
+      },
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    },
+    "schemas": {
+      "RecordView": {
+        "type": "string",
+        "enum": [
+          "key",
+          "alerts",
+          "ops",
+          "report",
+          "all"
+        ]
+      },
+      "RecordsParams": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "description": "仅管理员可用 all 查看全景。"
+          },
+          "view": {
+            "$ref": "#/components/schemas/RecordView",
+            "description": "缺省用 key，指定 cat 时用 all，cat=report 时用 report。"
+          },
+          "cat": {
+            "type": "string",
+            "description": "事件分类。"
+          },
+          "host": {
+            "type": "string",
+            "description": "主机标识。"
+          },
+          "project": {
+            "type": "string",
+            "description": "项目标识，去首尾空白。"
+          },
+          "who": {
+            "type": "string",
+            "description": "相关人物。"
+          },
+          "q": {
+            "type": "string",
+            "description": "按空白分词，全部匹配，忽略大小写。"
+          },
+          "to": {
+            "type": "string",
+            "description": "通知收件人，忽略大小写。"
+          },
+          "ncat": {
+            "type": "string",
+            "description": "推送类别。"
+          },
+          "nres": {
+            "type": "string",
+            "description": "推送结果。"
+          },
+          "pending": {
+            "type": "string",
+            "description": "只看待处理报告。去首尾空白，忽略大小写，1 或 true 开启，0、false 或空白关闭。"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "超过 1000 时截断，0 返回空列表。",
+            "minimum": 0,
+            "default": 200
+          },
+          "before": {
+            "type": "number",
+            "description": "严格早于该有限时间戳。"
+          },
+          "since": {
+            "type": "number",
+            "description": "从该有限时间戳起，优先于 days。",
+            "minimum": 0
+          },
+          "days": {
+            "type": "number",
+            "description": "按当前整分钟回溯，须为有限数，同时给出 since 仍校验。",
+            "exclusiveMinimum": 0,
+            "maximum": 365
+          },
+          "cats": {
+            "type": "string",
+            "description": "任意非空值（含 0）开启计数。"
+          },
+          "cats_only": {
+            "type": "string",
+            "description": "只返回计数，仍校验分页和筛选参数。去首尾空白，忽略大小写，1 或 true 开启，0、false 或空白关闭。"
+          }
+        },
+        "additionalProperties": false
+      },
+      "GeneralRecord": {
+        "type": "object",
+        "properties": {
+          "t": {
+            "type": "number"
+          },
+          "msg": {
+            "type": "string"
+          },
+          "host": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "project": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "who": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "detail": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "通用事件",
+            "not": {
+              "enum": [
+                "report",
+                "notify",
+                "session_notify"
+              ]
+            }
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "t",
+          "msg",
+          "kind"
+        ]
+      },
+      "ReportKind": {
+        "type": "string",
+        "enum": [
+          "bug",
+          "friction",
+          "idea"
+        ]
+      },
+      "ReportStatus": {
+        "type": "string",
+        "enum": [
+          "accepted",
+          "fixed",
+          "deployed",
+          "closed",
+          "duplicate",
+          "out_of_scope",
+          "wontfix",
+          "need_info"
+        ]
+      },
+      "ReportTriage": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/ReportStatus"
+          },
+          "by": {
+            "type": "string"
+          },
+          "t": {
+            "type": "number"
+          },
+          "note": {
+            "type": "string"
+          },
+          "issue": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "by",
+          "t"
+        ]
+      },
+      "ReportRecord": {
+        "type": "object",
+        "properties": {
+          "t": {
+            "type": "number"
+          },
+          "msg": {
+            "type": "string"
+          },
+          "host": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "project": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "who": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "detail": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "report"
+            ]
+          },
+          "report_id": {
+            "type": "string"
+          },
+          "reporter": {
+            "type": "string"
+          },
+          "report_kind": {
+            "$ref": "#/components/schemas/ReportKind"
+          },
+          "occurred": {
+            "type": "number"
+          },
+          "triage": {
+            "$ref": "#/components/schemas/ReportTriage"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "t",
+          "msg",
+          "kind",
+          "report_id",
+          "reporter"
+        ]
+      },
+      "NotifyKind": {
+        "type": "string",
+        "enum": [
+          "notify",
+          "session_notify"
+        ]
+      },
+      "NotifyResult": {
+        "type": "string",
+        "enum": [
+          "sent",
+          "suppressed",
+          "failed"
+        ]
+      },
+      "Channel": {
+        "type": "string",
+        "enum": [
+          "bark",
+          "ntfy"
+        ]
+      },
+      "Severity": {
+        "type": "string",
+        "enum": [
+          "info",
+          "warn",
+          "urgent"
+        ]
+      },
+      "NotifyRecord": {
+        "type": "object",
+        "properties": {
+          "t": {
+            "type": "number"
+          },
+          "msg": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/NotifyKind"
+          },
+          "to": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string"
+          },
+          "result": {
+            "$ref": "#/components/schemas/NotifyResult"
+          },
+          "reason_code": {
+            "type": "string"
+          },
+          "reason_cat": {
+            "type": "string"
+          },
+          "channel": {
+            "$ref": "#/components/schemas/Channel"
+          },
+          "severity": {
+            "$ref": "#/components/schemas/Severity"
+          },
+          "count": {
+            "type": "integer"
+          },
+          "host": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "project": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "who": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "detail": {
+            "type": "string"
+          },
+          "nid": {
+            "type": "string"
+          },
+          "sent": {
+            "type": "boolean"
+          },
+          "suppressed": {
+            "type": "boolean"
+          },
+          "code": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "error": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "t",
+          "msg",
+          "kind",
+          "to"
+        ],
+        "description": "管理员可见审计详情，个人回执仅含 NotifyReceipt 字段。"
+      },
+      "RecordRow": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/GeneralRecord"
+          },
+          {
+            "$ref": "#/components/schemas/ReportRecord"
+          },
+          {
+            "$ref": "#/components/schemas/NotifyRecord"
+          }
+        ]
+      },
+      "RecordCounts": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "integer"
+        }
+      },
+      "RecordList": {
+        "type": "object",
+        "properties": {
+          "view": {
+            "$ref": "#/components/schemas/RecordView"
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RecordRow"
+            }
+          },
+          "more": {
+            "type": "boolean"
+          },
+          "cats": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RecordCounts"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "views": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RecordCounts"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "since": {
+            "type": "number"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "view",
+          "rows",
+          "more",
+          "cats",
+          "views"
+        ]
+      },
+      "RecordFacets": {
+        "type": "object",
+        "properties": {
+          "view": {
+            "$ref": "#/components/schemas/RecordView"
+          },
+          "cats": {
+            "$ref": "#/components/schemas/RecordCounts"
+          },
+          "views": {
+            "$ref": "#/components/schemas/RecordCounts"
+          },
+          "since": {
+            "type": "number"
+          },
+          "rows": {
+            "not": {}
+          },
+          "more": {
+            "not": {}
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "view",
+          "cats",
+          "views"
+        ]
+      },
+      "RecordsResp": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/RecordList"
+          },
+          {
+            "$ref": "#/components/schemas/RecordFacets"
+          }
+        ]
+      },
+      "ApiError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "error"
+        ]
+      },
+      "ClientOutdated": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "client_outdated"
+            ]
+          },
+          "minimum": {
+            "type": "string"
+          },
+          "commit": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "error",
+          "reason",
+          "minimum",
+          "commit"
+        ]
+      },
+      "MeParams": {
+        "type": "object",
+        "properties": {
+          "primary": {
+            "type": "string",
+            "description": "唯一非空值为 1 时要求主节点，备用节点返回 409。"
+          }
+        },
+        "additionalProperties": false
+      },
+      "Role": {
+        "type": "string",
+        "enum": [
+          "admin",
+          "user"
+        ]
+      },
+      "Entry": {
+        "type": "string",
+        "enum": [
+          "lan",
+          "public"
+        ]
+      },
+      "TokenScope": {
+        "type": "string",
+        "enum": [
+          "read",
+          "project",
+          "deploy",
+          "backup",
+          "reports",
+          "admin"
+        ]
+      },
+      "Language": {
+        "type": "string",
+        "enum": [
+          "zh-CN",
+          "en"
+        ]
+      },
+      "PoolInfo": {
+        "type": "object",
+        "properties": {
+          "host_id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "user_root": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "host_id",
+          "label",
+          "user_root"
+        ]
+      },
+      "SshHost": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "short": {
+            "type": "string"
+          },
+          "ssh": {
+            "type": "string"
+          },
+          "port": {
+            "type": "integer"
+          },
+          "pool": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tier": {
+            "type": "integer"
+          },
+          "tag": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "label",
+          "ssh",
+          "port",
+          "pool",
+          "tier",
+          "tag"
+        ]
+      },
+      "ColabState": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": true,
+        "description": "个人额度状态由既有构造器投影，内部字段未冻结。"
+      },
+      "BoardUrls": {
+        "type": "object",
+        "properties": {
+          "lan": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "public": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "public_exact": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "lan",
+          "public",
+          "public_exact"
+        ]
+      },
+      "SessionView": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "t": {
+            "type": "number"
+          },
+          "seen": {
+            "type": "number"
+          },
+          "until": {
+            "type": "number"
+          },
+          "entry": {
+            "$ref": "#/components/schemas/Entry"
+          },
+          "entry_name": {
+            "type": "string"
+          },
+          "ua": {
+            "type": "string"
+          },
+          "this": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "t",
+          "seen",
+          "until",
+          "entry",
+          "entry_name",
+          "ua",
+          "this"
+        ]
+      },
+      "MeToken": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TokenScope"
+            }
+          },
+          "t": {
+            "type": "number"
+          },
+          "seen": {
+            "oneOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "until": {
+            "oneOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "client_commit": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "client_seen": {
+            "oneOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "client_status": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "name",
+          "scopes",
+          "t",
+          "seen",
+          "until",
+          "client_commit",
+          "client_seen",
+          "client_status"
+        ]
+      },
+      "PushTarget": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/Channel"
+          },
+          "server": {
+            "type": "string"
+          },
+          "key_preview": {
+            "type": "string"
+          },
+          "topic_preview": {
+            "type": "string"
+          },
+          "encrypted": {
+            "type": "boolean"
+          },
+          "has_token": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "server",
+          "key_preview",
+          "topic_preview",
+          "encrypted",
+          "has_token"
+        ]
+      },
+      "PushCategory": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "desc": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "label",
+          "desc"
+        ]
+      },
+      "PushView": {
+        "type": "object",
+        "properties": {
+          "set": {
+            "type": "boolean"
+          },
+          "target": {
+            "type": "string"
+          },
+          "target_meta": {
+            "$ref": "#/components/schemas/PushTarget"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/Channel"
+          },
+          "server": {
+            "type": "string"
+          },
+          "encrypted": {
+            "type": "boolean"
+          },
+          "token": {
+            "type": "boolean"
+          },
+          "mute": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "escalate_push": {
+            "type": "boolean"
+          },
+          "include_info": {
+            "type": "boolean"
+          },
+          "dnd_enabled": {
+            "type": "boolean"
+          },
+          "dnd_start": {
+            "type": "string"
+          },
+          "dnd_end": {
+            "type": "string"
+          },
+          "dnd_active": {
+            "type": "boolean"
+          },
+          "cats": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PushCategory"
+            }
+          },
+          "error": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "set",
+          "mute",
+          "escalate_push",
+          "include_info",
+          "dnd_enabled",
+          "dnd_start",
+          "dnd_end",
+          "dnd_active",
+          "cats"
+        ]
+      },
+      "MeResp": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "role_name": {
+            "type": "string"
+          },
+          "entry_name": {
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          },
+          "via": {
+            "type": "string",
+            "enum": [
+              "session",
+              "token"
+            ]
+          },
+          "entry": {
+            "$ref": "#/components/schemas/Entry"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TokenScope"
+            }
+          },
+          "admin": {
+            "type": "boolean"
+          },
+          "ops": {
+            "type": "boolean"
+          },
+          "write": {
+            "type": "boolean"
+          },
+          "account": {
+            "type": "boolean"
+          },
+          "maintenance_retry": {
+            "type": "boolean"
+          },
+          "ssh_setup": {
+            "type": "boolean"
+          },
+          "pool_member": {
+            "type": "boolean"
+          },
+          "push_configured": {
+            "type": "boolean"
+          },
+          "has_ca": {
+            "type": "boolean"
+          },
+          "lang": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "zh-CN",
+              "en"
+            ]
+          },
+          "resolved_lang": {
+            "$ref": "#/components/schemas/Language"
+          },
+          "detected_lang": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Language"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "avatar_v": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "fleet_person": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "commit": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "drive_auth_at": {
+            "oneOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "started": {
+            "oneOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "pool_info": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PoolInfo"
+            }
+          },
+          "ssh_hosts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SshHost"
+            }
+          },
+          "colab": {
+            "$ref": "#/components/schemas/ColabState"
+          },
+          "ephemeral_urls": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "board_urls": {
+            "$ref": "#/components/schemas/BoardUrls"
+          },
+          "own": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "fleet_person_error": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sessions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionView"
+            }
+          },
+          "tokens": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MeToken"
+            }
+          },
+          "token_scopes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TokenScope"
+            }
+          },
+          "scope_info": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "minItems": 2,
+              "maxItems": 2
+            }
+          },
+          "push": {
+            "$ref": "#/components/schemas/PushView"
+          },
+          "skill_changes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "role_name",
+          "entry_name",
+          "role",
+          "via",
+          "entry",
+          "scopes",
+          "admin",
+          "ops",
+          "write",
+          "account",
+          "maintenance_retry",
+          "ssh_setup",
+          "pool_member",
+          "push_configured",
+          "has_ca",
+          "lang",
+          "resolved_lang",
+          "detected_lang",
+          "avatar_v",
+          "fleet_person",
+          "commit",
+          "drive_auth_at",
+          "started",
+          "pools",
+          "pool_info",
+          "ssh_hosts",
+          "colab",
+          "ephemeral_urls",
+          "board_urls"
+        ],
+        "allOf": [
+          {
+            "oneOf": [
+              {
+                "properties": {
+                  "role": {
+                    "const": "admin"
+                  },
+                  "admin": {
+                    "const": true
+                  },
+                  "own": false,
+                  "hosts": false
+                },
+                "required": [
+                  "role",
+                  "admin",
+                  "fleet_person_error"
+                ]
+              },
+              {
+                "properties": {
+                  "role": {
+                    "const": "user"
+                  },
+                  "admin": {
+                    "const": false
+                  },
+                  "fleet_person_error": false
+                },
+                "required": [
+                  "role",
+                  "admin",
+                  "own",
+                  "hosts"
+                ]
+              }
+            ]
+          },
+          {
+            "oneOf": [
+              {
+                "properties": {
+                  "via": {
+                    "const": "session"
+                  },
+                  "account": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "via",
+                  "account",
+                  "sessions",
+                  "tokens",
+                  "token_scopes",
+                  "scope_info",
+                  "push"
+                ]
+              },
+              {
+                "properties": {
+                  "via": {
+                    "const": "token"
+                  },
+                  "account": {
+                    "const": false
+                  },
+                  "sessions": false,
+                  "tokens": false,
+                  "token_scopes": false,
+                  "scope_info": false,
+                  "push": false
+                },
+                "required": [
+                  "via",
+                  "account"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "Standby": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "standby": {
+            "type": "boolean",
+            "const": true
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "error",
+          "standby"
+        ]
+      },
+      "ScopeParams": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "description": "仅管理员可用 all 查看全景。"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ReportsSummary": {
+        "type": "object",
+        "properties": {
+          "pending": {
+            "type": "integer"
+          },
+          "total": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "pending",
+          "total"
+        ]
+      },
+      "OverviewAccess": {
+        "type": "object",
+        "properties": {
+          "own": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "pools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "own",
+          "hosts",
+          "pools"
+        ]
+      },
+      "OverviewSnap": {
+        "type": "object",
+        "properties": {
+          "generated": {
+            "type": "number"
+          },
+          "event_kinds": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "minItems": 3,
+              "maxItems": 3
+            }
+          },
+          "event_cats": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "minItems": 2,
+              "maxItems": 2
+            }
+          },
+          "reports_summary": {
+            "$ref": "#/components/schemas/ReportsSummary"
+          },
+          "access": {
+            "$ref": "#/components/schemas/OverviewAccess"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "generated",
+          "reports_summary"
+        ],
+        "description": "记录页和首屏所需的部分投影，旧快照可能缺事件字典。"
+      },
+      "MissingSnapshot": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false,
+        "description": "总览快照尚未生成。"
+      },
+      "OverviewUnavailable": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/ApiError"
+          },
+          {
+            "$ref": "#/components/schemas/MissingSnapshot"
+          }
+        ]
+      },
+      "RecordBase": {
+        "type": "object",
+        "properties": {
+          "t": {
+            "type": "number"
+          },
+          "msg": {
+            "type": "string"
+          },
+          "host": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "project": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "who": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "detail": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "t",
+          "msg",
+          "kind"
+        ]
+      },
+      "NotifyReceipt": {
+        "type": "object",
+        "properties": {
+          "t": {
+            "type": "number"
+          },
+          "msg": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/NotifyKind"
+          },
+          "to": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string"
+          },
+          "result": {
+            "$ref": "#/components/schemas/NotifyResult"
+          },
+          "reason_code": {
+            "type": "string"
+          },
+          "reason_cat": {
+            "type": "string"
+          },
+          "channel": {
+            "$ref": "#/components/schemas/Channel"
+          },
+          "severity": {
+            "$ref": "#/components/schemas/Severity"
+          },
+          "count": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "t",
+          "msg",
+          "kind",
+          "to"
+        ],
+        "description": "普通用户仅收到投递回执，历史记录可能缺少规范的投递结果。"
+      }
+    }
+  }
+}

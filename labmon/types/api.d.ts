@@ -1,5 +1,9 @@
 // 页面消费的 JSON 字段。工作台摘要与项目详情、worker 任务与项目任务分别建模。
 // 时间戳以秒计。只读数组既可接收 JSON 数组，也可校验测试生成的字面量快照。
+import type {Language, MeToken, OverviewSnap as OverviewProjection, TokenScope} from "./api.generated";
+export type {Language, MeResp, NotifyReceipt, NotifyRecord, RecordBase, RecordCounts, RecordFacets, RecordList,
+  RecordRow, RecordsParams, RecordsResp, RecordView, ReportRecord, TokenScope} from "./api.generated";
+
 export interface HostCaps {
   source: "hosts" | "member" | "guest" | "ephemeral";
   link: "ssh" | "agent" | "push";
@@ -978,8 +982,8 @@ export interface ColabPoolItem {
   cu_summary?: Readonly<Record<string, unknown>> | null;
 }
 
-export interface OverviewSnap {
-  generated: number;
+// 记录页投影以生成契约为准，其他工作台字段沿用现有声明。
+export interface OverviewSnap extends OverviewProjection {
   disk?: {domains?: readonly DiskDomain[]; public_resources?: readonly DiskPublicResource[]; by_person?: readonly {name: string; b: number}[]; [key: string]: unknown} | null;
   occ?: Readonly<Record<string, readonly {
     other?: boolean; person?: string | null; p?: string | null; n?: string | null;
@@ -1007,7 +1011,6 @@ export interface OverviewSnap {
   pool?: PoolSnap | null;
   colab_pools?: readonly ColabPoolItem[];
   colab_invitation_count?: number;
-  reports_summary?: {pending: number; total: number};
   announcements?: readonly AnnouncementItem[];
   announcements_all?: readonly AnnouncementManualRow[];
 }
@@ -1247,19 +1250,9 @@ export interface JobSnap {
   drive_result?: ColabDriveResult | null;
 }
 
-export type TokenScope = "read" | "project" | "deploy" | "backup" | "reports" | "admin";
-
-export interface TokenView {
-  id: string;
-  name: string;
-  scopes: readonly TokenScope[];
-  t: number;
-  seen: number | null;
-  until: number | null;
-  client_commit?: string | null;
-  client_seen?: number | null;
-  client_status?: string | null;
-}
+// 签发令牌的响应可省略客户端状态。
+type ClientFields = "client_commit" | "client_seen" | "client_status";
+export type TokenView = Omit<MeToken, ClientFields> & Partial<Pick<MeToken, ClientFields>>;
 
 export interface TokenAddRequest {
   name?: string;
@@ -1273,8 +1266,6 @@ export interface TokenAddResp extends TokenView {
   msg: string;
 }
 
-export type Language = "zh-CN" | "en";
-
 export interface MeLangReq {
   /** 账号偏好，auto 跟随浏览器。 */
   lang: "auto" | Language;
@@ -1284,61 +1275,6 @@ export interface MeLangReq {
 export interface MeLangResp extends MeLangReq {
   /** 按偏好与本次请求的 Accept-Language 解析。 */
   resolved_lang: Language;
-}
-
-export interface MeResp extends MeLangResp {
-  detected_lang?: Language | null;
-  name: string;
-  role: "admin" | "user";
-  role_name: string;
-  via: "session" | "token";
-  entry: "lan" | "public";
-  entry_name: string;
-  scopes: readonly TokenScope[];
-  admin: boolean;
-  maintenance_retry?: boolean;
-  ops: boolean;
-  write: boolean;
-  account: boolean;
-  own?: readonly string[];
-  hosts?: readonly string[];
-  pools: readonly string[];
-  pool_member: boolean;
-  avatar_v: string | null;
-  ssh_setup: boolean;
-  drive_auth_at: number | null;
-  fleet_person: string | null;
-  commit: string | null;
-  started: number | null;
-  tokens?: readonly TokenView[];
-  token_scopes?: readonly TokenScope[];
-  scope_info?: Readonly<Record<string, readonly [string, string]>>;
-  push_configured?: boolean;
-  push?: {
-    set: boolean;
-    target?: string;
-    target_meta?: {
-      kind: "bark" | "ntfy";
-      server: string;
-      key_preview: string;
-      topic_preview: string;
-      encrypted: boolean;
-      has_token: boolean;
-    };
-    kind?: "bark" | "ntfy";
-    server?: string;
-    encrypted?: boolean;
-    token?: boolean;
-    mute?: readonly string[];
-    escalate_push?: boolean;
-    include_info?: boolean;
-    dnd_enabled?: boolean;
-    dnd_start?: string;
-    dnd_end?: string;
-    dnd_active?: boolean;
-    cats?: readonly {id: string; label: string; desc: string; configurable?: boolean; admin?: boolean}[];
-    error?: string;
-  };
 }
 
 // 提交和轮询共享轮次。实例更换、过期及备用节点响应没有完整轮次。
@@ -1379,15 +1315,6 @@ export type FleetView =
       interval: number;
       quota: {private: number; private_max: number; public: number; public_max: number} | null;
     };
-
-export interface RecordsResp {
-  rows: readonly {t: number; kind: string; msg: string; host?: string | null; project?: string | null}[];
-  more: boolean;
-  view: "all" | "key" | "alerts" | "ops";
-  cats: Readonly<Record<string, number>> | null;
-  views: Readonly<Record<string, number>> | null;
-  since?: number;
-}
 
 export interface GrabTarget {
   pool: string;

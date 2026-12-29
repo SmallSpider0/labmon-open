@@ -5,7 +5,7 @@ from collections import OrderedDict
 from pathlib import Path
 from unittest import mock
 
-from labmon import http_project_views, http_views, serve
+from labmon import http_contract, http_project_views, http_views, serve
 from tests.sizes import SmallTest
 
 
@@ -20,7 +20,7 @@ class HttpViewsTest(SmallTest):
         self.enterContext(mock.patch.object(serve, "state_dir", return_value=Path("/synthetic")))
 
     def test_import_boundary_including_delayed_imports(self):
-        for module in (http_views, http_project_views):
+        for module in (http_contract, http_views, http_project_views):
             tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
@@ -80,6 +80,7 @@ class HttpViewsTest(SmallTest):
 
     def test_records_dynamic_reader_and_cache_dimensions(self):
         req = self.req
+        self.assertIs(serve._view_deps().records.parse, http_contract.parse_records_query)
         cache = OrderedDict()
         with (mock.patch.object(serve, "_RECORDS_CACHE", cache),
               mock.patch.object(serve, "_perm_sig", return_value=()),
