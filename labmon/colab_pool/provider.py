@@ -13,7 +13,7 @@ from ..records import log_events
 from .guard import guard_view, provider_health, supply_blocked, rescue_notice, result_release_decision
 from .attempts import may_have_started, _occupied_identities, _enter_releasing_in_tx, confirm_instance_stopped
 from .model import (
-    manual_stop_conflict, session_changes_blocked, session_conflict,
+    manual_stop_conflict, session_changes_blocked, session_conflict, stop_kind,
     _grab_already_delivered, _withdraw_unclaimed, _session_matches_targets, card_slots, slot_items, GRAB_LAUNCH_FAIL_TRIP, _has_provider_baseline, _json_loads_dict, _mapping_or_empty, _mem_watermark,
     _merge_provider_baseline, _norm_colab_grab, _notify_colab_grab, _persisted_provider_watermark,
     _provider_row, _provider_sample_baseline, _same_sample_stream, _save_grab_in_tx,
@@ -539,6 +539,42 @@ def _launch_admitted(pid, oid, sname, payload, now, defer, *, claim=False):
         return True
 
 
+def _materialize_stop(pid, grab, card, sname, oid, out, now, defer_frozen):
+    """停卡重投也要按当前卡核对交付、归属与手动标记。"""
+    from .. import agent
+    payload = out["payload"]
+    if payload.get("manual_stop") is True:
+        if grab.get("manual_stops", {}).get(oid) != payload or manual_stop_conflict(grab, sname, payload["endpoint"]):
+            return None
+        if agent.provider_status(pid, t=now, strict_read=True).get("inflight_ops"):
+            if defer_frozen:
+                raise DispatchFrozen
+            return None
+        return out
+    if stop_kind(payload) == "delivery_expired":
+        return None
+    if not sname:
+        return out
+    # 仅当目标热卡仍处于 releasing 且当前 stop_op_id 精确匹配时才放行投递；若热卡已删或已换新 stop_op_id 则作废过时指令
+    if not isinstance(card, Mapping) or card.get("state") != "releasing" or not oid or card.get("stop_op_id") != oid:
+        return None
+    if (not is_pool_owned_session(sname, grab, pool_id=pid) or stop_kind(card) == "delivery_expired"
+            or result_release_decision(card, now=now) != "allow"):
+        return None
+    if session_changes_blocked(agent.provider_status(pid, t=now), grab, pid):
+        if defer_frozen:
+            raise DispatchFrozen
+        return None
+    if card.get("orphan"):
+        with DB.colab_read_conn() as conn:
+            if conn is None or _occupied_identities(conn, pid).intersection((card.get("host_id"), card.get("instance_id"))):
+                return None
+    payload["release_kind"] = stop_kind(card)
+    if card.get("vm_launch_op_id"):
+        payload["vm_launch_op_id"] = card["vm_launch_op_id"]
+    return out
+
+
 def materialize_provider_command(
     pool_id: str,
     cmd: Mapping[str, Any],
@@ -591,37 +627,7 @@ def materialize_provider_command(
     if payload.get("pool_id", pid) != pid or (card and not _command_matches_card(card, payload)):
         return None
     if op == "stop":
-        if payload.get("manual_stop") is True:
-            if grab.get("manual_stops", {}).get(oid) != payload or manual_stop_conflict(grab, sname, payload["endpoint"]):
-                return None
-            from .. import agent
-            if agent.provider_status(pid, t=now, strict_read=True).get("inflight_ops"):
-                if defer_frozen:
-                    raise DispatchFrozen
-                return None
-            return out
-        if not sname:
-            return out
-        # 仅当目标热卡仍处于 releasing 且当前 stop_op_id 精确匹配时才放行投递；若热卡已删或已换新 stop_op_id 则作废过时指令
-        if not isinstance(card, Mapping) or card.get("state") != "releasing":
-            return None
-        if not is_pool_owned_session(sname, grab, pool_id=pid) or result_release_decision(card, now=now) in ("hold", "rescue"):
-            return None
-        from .. import agent
-        if session_changes_blocked(agent.provider_status(pid, t=now), grab, pid):
-            if defer_frozen:
-                raise DispatchFrozen
-            return None
-        if card.get("orphan"):
-            with DB.colab_read_conn() as conn:
-                if conn is None or _occupied_identities(conn, pid).intersection((card.get("host_id"), card.get("instance_id"))):
-                    return None
-        cur_stop_op = str(card.get("stop_op_id") or "").strip()
-        if cur_stop_op and oid and cur_stop_op != oid:
-            return None
-        if card.get("vm_launch_op_id"):
-            payload["vm_launch_op_id"] = card["vm_launch_op_id"]
-        return out
+        return _materialize_stop(pid, grab, card, sname, oid, out, now, defer_frozen)
     if grab.get("lease_frozen"):
         return None
     # op == "launch_worker"：仅在对应热卡仍处于 launching 且 op_id 精确匹配时才在内存签发临时 agent_token 并绑定 expected_launch_op_id（铁律 2 / P0-Q04）

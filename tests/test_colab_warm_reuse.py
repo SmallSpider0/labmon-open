@@ -861,6 +861,8 @@ class TestRedteamP0Closures(LargeTest):
             "pool_lease": {"warm_state": "releasing", "stage": "cleaned", "lease_id": a1["lease_id"], "attempt_id": a1["attempt_id"], "lease_gen": c_mid["lease_gen"]},
         }, t=now + 8)
         self.assertEqual(CLP.get_pool_host_view("colab:alice", who=alice, t=now + 9)["warm_cards"][0]["state"], "releasing")
+        stop, = [c for c in AG.provider_poll(a1["pool_id"], timeout=0, t=now + 9)["commands"] if c["op"] == "stop"]
+        self.assertEqual(stop["payload"]["release_kind"], "manual")
 
     def test_three_refusals_do_not_requeue_on_same_vm_forever(self):
         now, pid, hid = 1796100000., "colab:alice", "colab-retry"

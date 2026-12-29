@@ -16,7 +16,7 @@ from ..state import load_json
 from ..worker import pure as WP
 
 from . import drive_plan as DP
-from .guard import delivery_deadline, enter_result_rescue, result_release_decision
+from .guard import delivery_expired, enter_result_rescue, result_release_decision
 from .billing import (
     _QueueBudget, _positive_finite_float, physical_occupancy, record_compute_end, _effective_job_limits, _pool_balance_cu_in_conn, _pool_defaults_in_conn, _reconcile_attempt_cu_in_tx,
     _reserve_cu_check_in_conn, _reserved_cu_in_conn,
@@ -720,7 +720,7 @@ def record_stage(conn, card, now):
         return
     if card.get("result_state") == "confirmed" and card.get("drive_verified"):
         state = "confirmed"
-    elif card.get("drive_stage") == "expired" or now >= delivery_deadline(card):
+    elif delivery_expired(card, now=now):
         state = "expired"
     elif card.get("sync_failed"):
         state = "rescuing"
@@ -737,7 +737,10 @@ def record_stage(conn, card, now):
             return False
         meta["drive_result"] = dict(old, version=1, state=state, updated_at=now)
         if state in ("rescuing", "expired"):
-            meta["drive_result"]["error_code"] = card.get("guard_reason") or "result_unconfirmed"
+            reason = card.get("guard_reason")
+            if not reason or reason == "result_unconfirmed":
+                reason = old.get("error_code") or "result_unconfirmed"
+            meta["drive_result"]["error_code"] = reason
         DB.colab_bump_gen(conn)
         return True
 
@@ -1714,6 +1717,7 @@ def _enter_releasing_in_tx(
     reason: str,
     events: list[dict[str, Any]],
     release_base: Mapping[str, Any] | None = None,
+    manual: bool = False,
 ) -> str | None:
     """将托管/已收编热卡原子置为 releasing 并在同事务登记唯一 stop 指令（记录供给侧同源 release_prov_base 并作废旧 stop_op_id，P0-Q03/P1-05/P1-2）。"""
     if card.get("shared_slot") or not is_pool_owned_session(sname, grab, pool_id=pid):
@@ -1722,11 +1726,8 @@ def _enter_releasing_in_tx(
     if decision == "rescue":
         enter_result_rescue(card, now=now, reason="result_unconfirmed")
         return None
-    if decision == "hold":
+    if decision != "allow":
         return None
-    if decision == "force_expired":
-        reason = "结果抢救硬窗届满，交付未确认，执行止损"
-        card["abnormal_release"] = True
     prev_stop_op = str(card.get("stop_op_id") or "").strip() or None
     stop_op = f"stop-{secrets.token_hex(6)}"
     rel_ts = round(float(now), 6)
@@ -1736,6 +1737,8 @@ def _enter_releasing_in_tx(
     )
     card["state"] = "releasing"
     card["release_reason"] = reason
+    if manual:
+        card["release_kind"] = "manual"
     if not card.get("releasing_since"):
         card["releasing_since"] = rel_ts
     card["releasing_at"] = rel_ts
@@ -1760,6 +1763,7 @@ def _enter_releasing_in_tx(
             "host_id": card.get("host_id"),
             "instance_id": card.get("instance_id"),
             "reason": reason,
+            "release_kind": card.get("release_kind", "automatic"),
             "managed": is_managed_session_name(sname, owner=owner),
             "origin_op_id": card.get("origin_op_id"),
             "endpoint": card.get("endpoint"),
@@ -1776,6 +1780,6 @@ def _enter_releasing_in_tx(
         "kind": "grab",
         "host": str(card.get("host_id") or pid),
         "who": owner,
-        "msg": f"Colab 池 {pid} 对托管会话 {sname} 发起自动停卡：{reason}",
+        "msg": f"Colab 池 {pid} 对托管会话 {sname} 发起停卡：{reason}",
     })
     return stop_op

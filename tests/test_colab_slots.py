@@ -1864,7 +1864,11 @@ class SlotLifecycle(_SlotFixture, MediumTest):
                     slot.update(sync_failed=True, rescue_started_at=self.now, rescue_hard_until=self.now+10)
             for dt in (89, 10000, 10061):
                 sessions._inspect_orphaned_and_idle_cards_in_tx(db, self.pid, self.owner.name, 120, state, self.now+dt, events=[])
-                if dt == 89 and not expired:
+                if expired:
+                    self.assertEqual(vm["state"], "reconcile_hold")
+                    self.assertFalse(any(c["op"] == "stop" for c in state["pending_outbox"]))
+                    continue
+                if dt == 89:
                     self.assertNotEqual(vm["state"], "releasing")
                     continue
                 self.assertEqual(vm["state"], "releasing")
@@ -1872,7 +1876,7 @@ class SlotLifecycle(_SlotFixture, MediumTest):
                 self.verify_provider_stop(payload, self.aid, 2)
         self.change_card(inspect)
 
-    def test_expired_rescue_stop_and_retry_match_guard(self):
+    def test_expired_rescue_keeps_both_slots(self):
         self.check_shared_release(True)
 
     def test_aggregate_reset_timeout_matches_guard(self):
@@ -2027,13 +2031,19 @@ class SlotLifecycle(_SlotFixture, MediumTest):
             a, b = model.card_slots(vm)
             for s in (b, a):
                 attempts._mark_card_resetting_in_tx(db, s, hid=self.hid, now=self.now)
-                s.update(sync_mode="auto", drive_stage="rescuing", sync_failed=True, rescue_started_at=self.now,
+                s.update(sync_mode="auto", drive_stage="rescuing", sync_failed=True, rescue_started_at=self.now-1790,
                          rescue_hard_until=self.now+10, delivery_until=self.now+10)
                 self.assertTrue(sessions._inspect_orphaned_and_idle_cards_in_tx(
                     db, self.pid, self.owner.name, 120, state, self.now+11, events=[], pending_lease_resets=retry))
                 self.assertEqual(s["drive_stage"], "expired")
-                self.assertEqual(vm["state"], "busy" if s is b else "releasing")
-            self.assertEqual(len([c for c in state["pending_outbox"] if c["op"] == "stop"]), 1)
+                self.assertEqual(s["state"], "reconcile_hold")
+                self.assertEqual(vm["state"], "busy")
+            a["compute_state"] = "ended"
+            for compute in ("running", "unknown", "ended"):
+                b["compute_state"] = compute
+                sessions._inspect_orphaned_and_idle_cards_in_tx(db, self.pid, self.owner.name, 120, state, self.now+12, events=[])
+                self.assertEqual(vm["state"], "reconcile_hold" if compute == "ended" else "busy")
+            self.assertFalse(any(c["op"] == "stop" for c in state["pending_outbox"]))
             self.assertFalse(retry)
 
         self.change_card(inspect)

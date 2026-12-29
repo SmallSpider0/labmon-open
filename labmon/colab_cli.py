@@ -44,6 +44,7 @@ _MESSAGES = {
     "stop_pending": "孤立会话仍有操作待核对", "stop_recovered": "连接已恢复，取消离线停卡",
     "stop_lease": "停卡租约与远端不符", "stop_changed": "领取释放权期间租约已变化",
     "stop_guard": "未能核实远端看门狗", "stop_claim": "看门狗尚未允许释放",
+    "stop_revalidate": "会话仍在线，已跳过旧停卡指令，等待看板复核",
     "stop_guard_version": "远端看门狗版本未确认",
     "stop_missing": "缺少实例或启动编号", "stop_unconfirmed": "远端报告回收，列表尚未确认",
     "other": "调用失败", "unverified": "尚未确认新会话身份", "preflight": "开卡前检查失败",

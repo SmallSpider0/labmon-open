@@ -47,7 +47,7 @@ from .colab_pool.provider import launch_action
 from .colab_drive_setup import DriveSetup
 from .colab_pool.model import (
     COLAB_ACCEL_SPECS, SINGLE_SHAPE_ACCELS, _sessions_snapshot_trustworthy, adopted_binding,
-    session_conflict, session_index, session_key, unnamed_session_count, valid_endpoint, web_binding, web_session_key,
+    session_conflict, session_index, session_key, stop_kind, unnamed_session_count, valid_endpoint, web_binding, web_session_key,
 )
 from . import colab_drive as CD
 from . import colab_launch as CLN
@@ -1901,7 +1901,17 @@ class ColabHostDaemon:
                         "op_id": op_id, "op": "stop", "ok": True, "confirmed": True, "reconciled": True,
                         "session_name": sname, "host_id": rec.get("host_id"), "instance_id": rec.get("instance_id"),
                     }
-                elif self._is_owned_locally(sname, rec):
+                elif not self._is_owned_locally(sname, rec):
+                    ack_body = {
+                        "op_id": op_id, "op": "stop", "ok": False, "confirmed": False, "reconciled": True,
+                        "session_name": sname, "error_kind": "forbidden", "error": "拒绝停止非托管且未收编的个人手工会话",
+                    }
+                elif stop_kind(rec) != "manual":
+                    # 重启前的自动决定已过时。回执结清本地指令，保留受管身份，由看板重新核对。
+                    ack_body = dict(op_id=op_id, op="stop", reconciled=True, ok=False, confirmed=False,
+                                    session_name=sname, host_id=rec.get("host_id"), instance_id=rec.get("instance_id"),
+                                    error_kind="stop_revalidate")
+                else:
                     res = self._verified_stop(sname, rec)
                     mutated_sessions = True
                     if res.get("confirmed"):
@@ -1909,11 +1919,6 @@ class ColabHostDaemon:
                     ack_body = {
                         "op_id": op_id, "op": "stop", "reconciled": True,
                         "host_id": rec.get("host_id"), "instance_id": rec.get("instance_id"), **res,
-                    }
-                else:
-                    ack_body = {
-                        "op_id": op_id, "op": "stop", "ok": False, "confirmed": False, "reconciled": True,
-                        "session_name": sname, "error_kind": "forbidden", "error": "拒绝停止非托管且未收编的个人手工会话",
                     }
                 if ack_body.get("status") != "probe_error":
                     self._deliver_ack(op_id, ack_body, record_completed=True)
@@ -2571,7 +2576,11 @@ class ColabHostDaemon:
                 "op_id": op_id, "op": "stop", "ok": False, "confirmed": False, "session_name": sname,
                 "error_kind": "forbidden", "error": f"拒绝停止外部未纳管个人手工会话 {sname!r}",
             }
+        kind = stop_kind(payload)
+        if kind == "delivery_expired":
+            return dict(op_id=op_id, op="stop", ok=False, confirmed=False, session_name=sname, error_kind="stop_revalidate")
         self.state.mark_inflight(op_id, {
+            "release_kind": kind,
             "op": "stop", "session_name": sname, "host_id": hid, "instance_id": iid, "pool_id": self.pool_id,
             **{k: payload.get(k) for k in ("attempt_id", "lease_gen", "lease_id", "endpoint", "attach_by", "origin_op_id", "orphan", "guard_version", "vm_launch_op_id")},
             "adopted": bool(payload.get("adopted")), "started_at": round(self.clock(), 3), "control_gen": control_gen,
