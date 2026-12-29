@@ -129,7 +129,7 @@
     "labmon/fleet.py": 2149,
     "labmon/fleetboot.py": 1677,
     "labmon/fleetgrab.py": 2549,
-    "labmon/fleetops.py": 10519,
+    "labmon/fleetops.py": 10004,
     "labmon/labmon_agent.py": 5969,
     "labmon/labmon_ephemeral.py": 2947,
     "labmon/link.py": 745,
