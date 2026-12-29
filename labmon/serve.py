@@ -30,6 +30,7 @@
 部署（#164，deploy.py；管理员的 deploy 作用域）：
     GET  /api/admin/deploy[?diag=1]  只在内网入口：在跑的提交（commit）、checkout 现在的（head）、启动时刻、正在做的平台操作（busy）、这次启动以来日志里的 Traceback；带 diag=1 另附轻量只读进程自诊 diag（#536）
     POST /api/admin/deploy {"bundle": git bundle 的 base64}  只在内网入口：快进 checkout 的 main（不是快进、平台操作在做时 409），改了代码的等平台操作做完后重启
+    POST /api/admin/deploy/restart {"action", "request_id"}  只在内网入口：本机部署准备或撤销重启
     POST /api/deploy/tell {"commit", "commits"?, "files"?, "restart"?, "worker"?, "projects"?}  只在内网入口（仅主服务，#275）：部署验收通过后经 records.tell 通知未归档活跃实验会话
     POST /api/admin/tell {"project", "msg"}  管理员（admin 作用域，仅主服务，#1196）：经 records.tell 向指定活跃项目实验会话发送定向提醒并立即唤醒采集与 wait
     POST /api/report/deployed {"before"}  只在内网入口（仅主服务，#657）：服务核对通过后把 before 之前标为已修复的问题报告推进为已部署、告诉报告人，回待处理条数与未分诊摘要
@@ -1171,7 +1172,7 @@ class Overview(_Collector):
                         # 项目「管理」抽屉按 主机 + root + 清单 对上登记（全局快照的 regs），另取未完成几个（unfinished）、在跑几个（run）、主机已归还（returned）；
                         # 探针没读到时两个数写空值；失联缓存保留 stale，供移除登记时区分实时运行状态。
                         "lanes": [{**{k: ln.get(k) for k in ("host", "root", "queue", "label", "returned")},
-                                   **({k: ln[k] for k in ("joint", "par", "per_host", "shared", "plan_version") if k in ln} if ln.get("joint") else {}),
+                                   **({k: ln[k] for k in ("joint", "par", "per_host", "shared", "plan_version", "no_consumer_confirmed") if k in ln} if ln.get("joint") else {}),
                                    **({"stale": True} if ln.get("stale") else {}),
                                    **({"unfinished": None, "run": None} if ln.get("missing") else
                                       {"unfinished": ln.get("unfinished"),
@@ -4721,6 +4722,10 @@ class Handler(BaseHTTPRequestHandler):
         log(f"部署由 {who.name} 发起：{out['msg']}")
         return self._json(200, out)
 
+    def _api_deploy_restart(self, act: str, body: dict, who: U.Ident) -> None:
+        DP.local_restart(body.get("action", ""), body.get("request_id", ""))
+        return self._json(200, {"ok": True})
+
     def _api_deploy_tell(self, act: str, body: dict, who: U.Ident) -> None:
         commit = body.get("commit")
         if not isinstance(commit, str) or not commit.strip() or len(commit.strip()) > 64 or "\x00" in commit:
@@ -6195,7 +6200,7 @@ POOL_SERIES_PATH = re.compile(r"/api/pool/([^/]+)/series\.json")                
 POOL_QUEUE_PATH = re.compile(r"/api/pool/([^/]+)/queue\.json")                  # 算力池等待表分页按需只读接口（#1253）：GET，复用 pool.user_pools 与 users._waiting_rows 权限脱敏
 AVATAR_BODY_MAX_BYTES = 200 * 1024                                              # 头像上传 JSON 请求体上限（128 KiB 原图 Base64 约 171 KiB）
 CLI_READS = re.compile(r"/api/(pools/expand/preview|hosts|projects|disk|disk/public|account/google-email|colab/invitations|colab/drive-oauth-client|colab/pools(?:/colab:[^/]+(?:/members)?)?|queue/(ls|log)|project/[^/]+/(config|status|disk|records)|client/(wheel|agent\.py)|reports)")     # 命令行读的接口：备用上同样回 409 standby（_standby），命令行接着找主那台
-STANDBY_OK = re.compile(r"/api/(login|setup|logout|password|tokens/add|revoke|users/.*|admin/deploy)")
+STANDBY_OK = re.compile(r"/api/(login|setup|logout|password|tokens/add|revoke|users/.*|admin/deploy(?:/restart)?)")
 
 
 def standby_ok(path: str) -> bool:
@@ -6314,6 +6319,7 @@ ROUTES = [
     _R("GET", r"/api/admin/deploy", "deploy", admin=True, lan=True, handler="_get_admin_deploy"),   # 部署与按需只读自诊（#164、#536）：只在内网入口
     _R("GET", r"/api/admin/backup", "backup", admin=True, lan=True, handler="_get_admin_backup"),   # 冷备（#163）：笔记本每天经内网入口来取一份（backup pull），不含秘密；公网入口不给（#17）
     _R("POST", r"/api/admin/deploy", "deploy", admin=True, lan=True, handler="_api_admin_deploy"),  # 收 git bundle 快进、重启：等于在这台上跑新代码，只在内网入口
+    _R("POST", r"/api/admin/deploy/restart", "deploy", admin=True, lan=True, handler="_api_deploy_restart"),
     _R("POST", r"/api/deploy/tell", "deploy", admin=True, lan=True, handler="_api_deploy_tell"),   # 部署验收通过后经 records.tell 通知活跃实验会话（#275）
     _R("GET", r"/api/announcements", "read", handler="_get_announcements"),
     _R("POST", r"/api/announcements(?:/update|/remove)?", "admin", admin=True, lan=True, handler="_api_announcements"),
@@ -6482,6 +6488,19 @@ def safe_next(nxt: str) -> str:
 SCHED_ACTS = {"focus": ("focus", True), "unfocus": ("focus", False), "pause": ("pause", True), "resume": ("pause", False)}    # POST /sched/<动作>
 
 
+def _halt_overview(overview: Overview, signum: int) -> None:
+    """等采集停下再判断。保留只跳过本次释放，启动仍由 tick 仲裁。"""
+    halted = overview.halt(LS.RELEASE_S)
+    try:
+        # 读盘期间意图可能过期或被撤销，返回前再核对一次。
+        if (halted and signum == signal.SIGTERM and DP.planned_restart() and LS.holds_lease()
+                and not JT.revoking() and DP.planned_restart()):
+            return
+    except (ConfigError, OSError):
+        log("未能核实部署重启条件，按正常停机释放租约")
+    LS.release()
+
+
 def serve(port: int, interval: int | None = None, public_port: int | None = None) -> int:
     """起看板服务：内网入口绑 [server] 的 lan_bind（缺省 127.0.0.1）:port，配了证书就是 HTTPS；给了 public_port 另起公网入口，只绑 127.0.0.1（给隧道接）。
     两个端口都只由命令行给（labmon service 写进托管配置），哪台机器用哪个端口按那台的情况定（#165：dashboard-host 上 8765 被别的程序占着）。
@@ -6524,8 +6543,7 @@ def serve(port: int, interval: int | None = None, public_port: int | None = None
     stopping = threading.Event()
 
     def bye(signum: int, _frame: FrameType | None) -> None:
-        """停服务（systemd stop、launchd unload、kill）：等这一轮采集做完、释放服务租约，备用的那台下一轮就接管，不用等 ttl（#163）。
-        不放在 ExecStop：那时服务还在采集，释放后这一轮又续上。"""
+        """先停采集，避免释放后又被本轮续上。"""
         if stopping.is_set():
             return
         stopping.set()
@@ -6533,9 +6551,7 @@ def serve(port: int, interval: int | None = None, public_port: int | None = None
         threading.Thread(target=srv.shutdown, daemon=True).start()
         if pub:
             threading.Thread(target=pub.shutdown, daemon=True).start()
-        srv.overview.halt(LS.RELEASE_S)
-        if LS.primary():
-            LS.release()
+        _halt_overview(srv.overview, signum)
     for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
         if sig is not None:
             signal.signal(sig, bye)

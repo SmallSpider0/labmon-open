@@ -1632,7 +1632,8 @@ def anchored_standalone_hosts(pid: str, hosts: Iterable[dict] | None = None) -> 
     return [h for h in src if not h.get("returned") and host_weight_pool(h) == want]
 
 
-def sync_sched_now(hosts: Iterable[dict], *, ssh_fn: _SSH | None = None, timeout: int = 20, clear: bool = True) -> dict[str, tuple[bool, str]]:
+def sync_sched_now(hosts: Iterable[dict], *, ssh_fn: _SSH | None = None, timeout: int = 20, clear: bool = True,
+                   snap: dict | None = None) -> dict[str, tuple[bool, str]]:
     """批量立即下发最新 sched.json 到指定在用主机集合（唯一实现，#1260）：
     复用 _build_sched_ctx + _to_worker + _write_host_sched，供公共固定机保存权重、撤回共享与算力池权重双向联动共用。"""
     targets: list[dict] = []
@@ -1647,7 +1648,7 @@ def sync_sched_now(hosts: Iterable[dict], *, ssh_fn: _SSH | None = None, timeout
         return {}
     t = time.time()
     sw, pm_init, fcfg, _ = _build_sched_ctx([], t)
-    old = snapshot()
+    old = snapshot() if snap is None else snap
     _, put_for = _to_worker([], t, sw, old, pool_map=pm_init, fcfg=fcfg)
     results: dict[str, tuple[bool, str]] = {}
     for h in targets:
@@ -1657,6 +1658,25 @@ def sync_sched_now(hosts: Iterable[dict], *, ssh_fn: _SSH | None = None, timeout
         sh = put_for(h)["sched.json"]
         results[hid] = _write_host_sched(h, sh, ssh_fn=ssh_fn, timeout=timeout)
     return results
+
+
+def _refresh_joint_sched(by: dict, hosts: list[dict], regs: list[dict], *, use_ssh: bool) -> None:
+    """与本轮实际生成的逐机授权比较，补发时使用刚采到的能力和登记。"""
+    snap = dict(hosts=hosts, regs=regs)
+    JT.refresh(snap, use_ssh=use_ssh)
+    if not use_ssh or not LS.primary():
+        return
+    current = JT.projections()
+    changed = [h for hid, h in by.items() if h.get("put")
+               and h["put"]["sched.json"].get("joint", []) != current.get((home_key(h), hid), [])]
+    if not changed:
+        return
+
+    def checked_ssh(h: dict, remote: str, *, stdin: str) -> tuple[int, str]:
+        LS.need("补发联合调度设置")
+        return ssh(h, LS.remote_sh(h, "read") + 'test "$lok" = 0 && ' + remote, stdin=stdin, timeout=LS.TIMEOUT)
+
+    sync_sched_now(changed, snap=snap, ssh_fn=checked_ssh, clear=False)
 
 
 def _gather_hosts(hcfg: dict, put: _Put, use_ssh: bool, old: dict, t: float) -> tuple[dict[str, dict], dict[str, dict], L._LanState, _Readings] | None:
@@ -1786,7 +1806,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
             regs = batch_snap["regs"]
         except (OSError, ValueError, subprocess.TimeoutExpired):
             log("扩池状态未确认，等待下一轮采集")
-    JT.refresh({"hosts": hosts}, use_ssh=use_ssh)
+    _refresh_joint_sched(by, hosts, regs, use_ssh=use_ssh and lan["ok"])
     hosts = PV.hosts(hosts)
     _, wake, disk, fleet, fleet_cfg = _notices(hosts, hcfg, t, per_host, groups=notice_groups, per_user=per_user,
                                                user_groups=user_notice_groups, host_active=host_active, regs=regs,

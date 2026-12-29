@@ -19,6 +19,7 @@
   "joint_target": "指定一个清单入口，如 domain",
   "joint_added": "已登记同盘联合清单",
   "joint_removed": "已移除联合登记，清单和结果保留",
+  "joint_checking": "正在核对可接单的池。",
   "joint_blocked": "暂无可接单的池。请核对项目可用算力、池成员资格和共用目录，或请管理员检查 worker。",
   "joint_reduced": "部分池已停止接新任务。在跑任务继续，后续任务由剩余池承接。",
   "joint_spec": "请核对同机 {count} 张卡和每卡 {vram} GiB 的要求，或调整可用池",

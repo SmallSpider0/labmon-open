@@ -118,6 +118,9 @@ class Rig:
         self.calls.append(f"{method} {path}")
         if path == "/api/me":
             return (self.me, b"{}") if self.up else (0, b"")
+        if path == "/api/admin/deploy/restart":
+            self.calls.append(body["action"])
+            return 200, b'{"ok":true}'
         if method == "POST" and path == "/collect?fresh":
             self.t += 5
             if self.timeouts:
@@ -199,6 +202,8 @@ class DeployTest(MediumTest):
         self.assertEqual(r.calls.count("kickstart"), 1)
         self.assertEqual(r.calls.count("POST /collect?fresh"), 2)
         self.assertLess(r.calls.index("pull"), r.calls.index("kickstart"))
+        self.assertLess(r.calls.index("prepare"), r.calls.index("kickstart"))
+        self.assertNotIn("cancel", r.calls)
         self.assertFalse([c for c in r.calls if c.startswith("start")])
         self.assertFalse([l for l in out if l.startswith("✗")], out)
 
@@ -530,11 +535,35 @@ class DeployTest(MediumTest):
     def test_service_not_up_after_restart(self):
         """重启后日志里没有新的「服务启动」、服务也答不上：记为不过，不采集。"""
         r = self.rig(files=["labmon/serve.py"], up=False)
-        with mock.patch.object(Rig, "http", lambda self, m, p, timeout=30: (self.calls.append(f"{m} {p}"), (0, b""))[1]):
-            rc, out = r.run()
+        r.pending.write_text(json.dumps(dict(target="local", hosts=["a"])))
+        rc, out = r.run()
         self.assertEqual(rc, 1, out)
         self.assertIn("没起来", "\n".join(out))
+        self.assertIn("cancel", r.calls)
         self.assertNotIn("POST /collect?fresh", r.calls)
+        self.assertNotIn("start a", r.calls)
+        self.assertEqual(json.loads(r.pending.read_text())["hosts"], ["a"])
+
+    def test_restart_failed_or_refused(self):
+        for code in (200, 409):
+            with mock.patch.object(DP, "http", return_value=(code, b"")) as post, \
+                    mock.patch.object(DP, "kickstart", side_effect=subprocess.CalledProcessError(1, [])) as restart:
+                checks = []
+                self.assertFalse(DP._restart_local(0, checks))
+                self.assertFalse(checks[0][0])
+                self.assertEqual(restart.call_count, int(code == 200))
+                prepare, cancel = (call.kwargs["body"] for call in post.call_args_list)
+                self.assertEqual(prepare["action"], "prepare")
+                self.assertEqual(cancel, dict(prepare, action="cancel"))
+
+    def test_retry_local_restart_after_pull(self):
+        r = self.rig(files=["labmon/serve.py"])
+        r.head = "ccc3333"
+        http = r.http
+        r.http = lambda m, p, **kw: (200, b'{"commit":"aaa1111"}') if p == "/api/me" else http(m, p, **kw)
+        rc, out = r.run()
+        self.assertEqual(rc, 0, out)
+        self.assertLess(r.calls.index("prepare"), r.calls.index("kickstart"))
 
     def test_no_new_commits_only_checks(self):
         r = self.rig(files=[])
@@ -733,6 +762,47 @@ class DeployTest(MediumTest):
         text = "\n".join(DP.head("aaa", "bbb", commits, 2))
         self.assertIn("c0 提交", text)
         self.assertIn("另 19 个", text)
+
+
+class PlannedRestartTest(MediumTest):
+    def setUp(self):
+        from fixtures import isolated
+        isolated(self)
+        self.enterContext(mock.patch.dict(DP.D.RESTART, {"at": None}, clear=True))
+
+    def test_local_restart_guards_and_cancel(self):
+        from fixtures import make_token, memory_request
+        token = make_token(scopes=("deploy",))
+        body = dict(action="prepare", request_id="first")
+
+        def post(tok=token, entry="lan", **kw):
+            return memory_request("/api/admin/deploy/restart", tok, entry=entry, body=dict(body, **kw))[0]
+
+        self.assertEqual(post(entry="public"), 404)
+        self.assertEqual(post(make_token("u1", "user", ("read",))), 403)
+        self.assertEqual(post(make_token("u2", scopes=("read",))), 403)
+        with DP.D.track_worker_op("h1", "start"):
+            self.assertEqual(post(), 409)
+        self.assertFalse(DP.D.restarting())
+        self.assertEqual(post(), 200)
+        self.assertEqual(post(request_id="second"), 409)
+        self.assertEqual(post(action="cancel", request_id="second"), 200)
+        self.assertTrue(DP.D.planned_restart())
+        with self.assertRaises(DP.D.Refused), DP.D.track_worker_op("h1", "stop"):
+            pass
+        self.assertEqual(post(action="cancel"), 200)
+        self.assertFalse(DP.D.planned_restart())
+
+    def test_remote_restart_failure_and_expiry(self):
+        with mock.patch.object(DP.D.S, "restart_later", side_effect=OSError), mock.patch.object(DP.D.S, "log"):
+            DP.D._restart()
+        self.assertFalse(DP.D.restarting())
+        with mock.patch.object(DP.D.S, "restart_later") as schedule:
+            DP.D._restart()
+        schedule.assert_called_once()
+        self.assertTrue(DP.D.planned_restart())
+        DP.D.RESTART["at"] -= DP.D.RESTART_HOLD_S
+        self.assertFalse(DP.D.planned_restart())
 
 
 class HttpTest(MediumTest):
@@ -1201,6 +1271,7 @@ class RemoteTest(LargeTest):
                 FO.start("ka", {"servers": []}, ids=["s1"])
             self.assertIn("马上要重启", str(c.exception))
             self.assertFalse(FO.op().get("active"))
+            self.LD.RESTART["at"] -= self.LD.RESTART_HOLD_S
             with mock.patch.object(self.LD.S, "restart_later", side_effect=OSError("no bus")):
                 self.LD._restart(sleep=lambda s: None)
             self.assertFalse(self.LD.restarting())
@@ -1266,6 +1337,7 @@ class RemoteTest(LargeTest):
                 self.assertIn("马上要重启", d.get("error", ""))
             ro.assert_not_called()
             self.assertEqual(self.LD.busy(), {})
+            self.LD.RESTART["at"] -= self.LD.RESTART_HOLD_S
             with mock.patch.object(self.LD.S, "restart_later", side_effect=OSError("no bus")):
                 self.LD._restart(sleep=lambda s: None)
             self.assertFalse(self.LD.restarting())

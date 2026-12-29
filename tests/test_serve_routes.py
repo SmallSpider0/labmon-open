@@ -123,6 +123,7 @@ class ServeRoutesTableSmallTest(SmallTest):
             ("/api/fleet/register", "admin", True, True, None, False),
             ("/api/fleet/adopt", "admin", True, True, None, False),
             ("/api/admin/deploy", "deploy", True, True, None, False),
+            ("/api/admin/deploy/restart", "deploy", True, True, None, False),
             ("/api/deploy/tell", "deploy", True, True, None, False),
             ("/api/admin/tell", "admin", True, False, None, False),
             ("/api/report/deployed", "deploy", True, True, None, False),

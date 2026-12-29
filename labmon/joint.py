@@ -44,7 +44,7 @@ def _exchange(home: str, req: dict) -> dict:
     LS.need("同步联合授权")
     h = W.via(WP.DOMAIN, home)
     script = LS._REMOTE_LOCK + """
-if bad or not d or d['holder'] != me or not 0 <= now - d['renew'] < d['ttl']:
+if not valid:
     sys.exit(3)
 sys.pycache_prefix = os.devnull
 from worker import queue
@@ -407,6 +407,11 @@ def read_fences(row: dict) -> list[str]:
     return item["fences"]
 
 
+def revoking() -> bool:
+    """任一盘撤权未完成时不能跨部署保留主租约。"""
+    return any(disk.get("pending") for disk in _index().values())
+
+
 def _valid(disk: dict) -> bool:
     return not disk.get("pending") and disk.get("holder") == LS.ident() and disk.get("until", 0) > util.now()
 
@@ -470,6 +475,8 @@ def views(visible: set[str] | None = None, *, lang: str = "zh-CN") -> dict:
 
 def projections() -> dict:
     """仅下发已确认的正向资格，按盘和主机建索引，旧 claim 不承载联合清单。"""
+    if not LS.primary():
+        return {}
     result: dict = {}
     for home, disk in _index().items():
         if not _valid(disk):

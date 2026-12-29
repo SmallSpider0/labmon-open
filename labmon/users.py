@@ -5579,9 +5579,17 @@ def pool_members(cfg: dict, users_map: dict) -> list[str]:
     return [name.lower() for name in users_map if _pool_member_account(name, cfg, users_map)]
 
 
-def _joint_views(visible: set[str] | None, lang: str) -> dict:
+def _joint_views(visible: set[str] | None, lang: str, projects: Iterable[dict]) -> dict:
     from . import joint
-    return joint.views(visible, lang=lang) if joint.index_file().exists() else {}
+    if not joint.index_file().exists():
+        return {}
+    views = joint.views(visible, lang=lang)
+    confirmed = {ln["joint"] for p in projects for ln in p.get("lanes") or ()
+                 if ln.get("no_consumer_confirmed")}
+    for rid, view in views.items():
+        if view["joint_state"] == "blocked" and rid not in confirmed:
+            view["joint_hint"] = i18n.t("cli.joint_checking", lang)
+    return views
 
 
 def _joint_row(row: dict, views: dict, hosts: set | None = None) -> dict:
@@ -5591,12 +5599,17 @@ def _joint_row(row: dict, views: dict, hosts: set | None = None) -> dict:
     rid = meta.get("id") if isinstance(meta, dict) else meta
     clean = {k: v for k, v in row.items() if k not in ("pools", "allowed_pools", "joint_fences", "fences", "hosts", "plan_meta")}
     clean.update(views.get(rid, dict(joint=rid, pools=[], joint_state="blocked")))
+    if clean["joint_state"] != "blocked":
+        clean.pop("no_consumer_confirmed", None)
     if rid not in views:
         for key in ("root", "queue", "jobs", "read_via", "where"):
             clean.pop(key, None)
+    if hosts is not None and clean.get("read_via") not in hosts:
+        clean.pop("read_via", None)
+    # 授权可能先于项目快照撤回。旧车道不能再列出消费机。
+    if clean["joint_state"] == "blocked":
+        hosts = set()
     if hosts is not None:
-        if clean.get("read_via") not in hosts:
-            clean.pop("read_via", None)
         if "consumers" in clean:
             clean["consumers"] = [h for h in clean["consumers"] if h in hosts]
         if "consumer_spans" in clean:
@@ -5611,7 +5624,7 @@ def project_joint_view(snap: dict, viewer: Ident, hidden: set[str]) -> dict:
     visible = None if full_view(viewer) else set(_visible_pools(viewer))
     acc = access(viewer) if viewer.role != "admin" else None
     hosts = acc.hosts if acc else None
-    views = _joint_views(visible, viewer.lang)
+    views = _joint_views(visible, viewer.lang, [snap])
     out = dict(snap)
     for key in ("lanes", "quiet"):
         if key in snap:
@@ -5641,8 +5654,10 @@ def project_joint_view(snap: dict, viewer: Ident, hidden: set[str]) -> dict:
             for key in ("exec_pool", "wait_pool", "pool_id"):
                 if job.get(key) not in visible:
                     job.pop(key, None)
+        if job.get("status") == "queued" and job.get("wait_pool") not in lane["pools"]:
+            job.pop("wait_pool", None)
         if job.get("status") == "queued" and not job.get("verify") and lane.get("joint_state") == "blocked":
-            job.update(blocked_why=i18n.t("cli.joint_blocked", viewer.lang), nofit_reason="no_consumer")
+            job.update(blocked_why=lane.get("joint_hint") or i18n.t("cli.joint_checking", viewer.lang), nofit_reason="no_consumer", plan=None)
         elif job.get("nofit_reason") == "no_consumer":
             job.pop("blocked_why", None)
             job.pop("nofit_reason", None)
@@ -5727,7 +5742,7 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
     pool_view = pool_module.summary(snap.get("pool"), who, pool_map=pool_map, exclude_projs=exclude_projs)
     visible_map = _admin_pool_filter(who, pool_map)
     pool_ids = set(visible_map) if visible_map is not None else None
-    joint_views = _joint_views(pool_ids, who.lang)
+    joint_views = _joint_views(pool_ids, who.lang, snap.get("projects") or [])
     entries = _pool_entries(visible_map) if visible_map is not None else None
     if visible_map is not None:
         hidden.update(p["host_id"] for pid, p in pool_map.items() if pid not in visible_map)
@@ -6031,7 +6046,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     pm = _pool_configs()
     u_pools = PO.user_pools(who, pm)
     my_pool_ids = set(u_pools)
-    joint_views = _joint_views(my_pool_ids, who.lang)
+    joint_views = _joint_views(my_pool_ids, who.lang, snap.get("projects") or [])
     my_pools = _pool_entries(u_pools)
     people = _ProjectPeople(snap, u_pools)
     pool_view = PO.summary(snap.get("pool"), who, acc, pool_map=pm, people=people)

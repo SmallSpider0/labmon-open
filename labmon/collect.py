@@ -1790,7 +1790,7 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
             "ratios": {},                                            # 计划项 → {同类名: 实际/估时}，任务里汇，计划项里取
             "running": set(),                                        # 运行中任务的 车道/任务 键
             "hcfg": {h["id"]: h for h in cfg["hosts"]},
-            "worker_board_t": (glob_snap or {}).get("generated") or t,
+            "worker_board_t": _valid_probe_ts((glob_snap or {}).get("generated")),
             "regs": (glob_snap or {}).get("regs") or [],
             "pool_map": all_pm,
             "all_hosts": all_hs,
@@ -2504,8 +2504,24 @@ def _private_plan(lane: dict, jobs: list[dict], entry: dict, project: str) -> No
             job["plan"] = row
 
 
+def _no_consumer(q: dict, lane: dict, jobs: list[dict], work: dict, alerts: list[dict]) -> None:
+    """同一登记只记一次。重读、倒退或缺少全局时刻都不升级。"""
+    key = "no_consumer:" + q["joint"]["id"]
+    at = _valid_probe_ts(work.get("worker_board_t"))
+    first = work.get("previous_nofit", {}).get(key, {}).get("first") or at
+    if first is not None:
+        work["joint_nofit"][key] = dict(first=first)
+    confirmed = at is not None and first is not None and at > first
+    lane["no_consumer_confirmed"] = confirmed
+    why = i18n.t("cli.joint_blocked" if confirmed else "cli.joint_checking", "zh-CN")
+    for job in jobs:
+        job.update(nofit_reason="no_consumer", blocked_why=why, plan=None)
+    if confirmed:
+        alerts.append(alert(key, "both", i18n.notice("joint_blocked", jobs=q["jobs"])))
+
+
 def _joint_limits(q: dict, lane: dict, jobs: list[dict], raw: dict, work: dict, alerts: list[dict], t: float) -> None:
-    """连续两次完整采集都证明规格不足才唤醒。未决认领与待核验行不参加。"""
+    """无消费池、规格和时长阻塞均需持续两轮才唤醒。未决认领与待核验行不参加。"""
     from . import joint
     from .worker_history import lane_admission
     rid = (q.get("joint") or {}).get("id")
@@ -2518,23 +2534,19 @@ def _joint_limits(q: dict, lane: dict, jobs: list[dict], raw: dict, work: dict, 
     if not rid and not any(job_policy((entries.get(h) or {}).get("status") or {}, {"shared": source_id}).get("max_job_min")
                            for h in consumers):
         return
+    pending = {r["name"] for r in raw.get("current") or ()}
+    queued = [j for j in jobs if j["status"] == "queued" and j["id"] not in pending and not j.get("verify") and not is_hold(j["id"])]
+    if not queued:
+        return
+    if blocked:
+        return _no_consumer(q, lane, queued, work, alerts)
     evidence = {}
     if q.get("project") and q.get("root") and q.get("jobs"):
         evidence = lane_admission(entries, consumers, q["project"], q["root"], q["jobs"])
     affected = []
-    notified = False
-    pending = {r["name"] for r in raw.get("current") or ()}
     source = {j["name"]: j for j in raw.get("jobs") or ()}
-    for job in jobs:
+    for job in queued:
         name = job["id"]
-        if job["status"] != "queued" or name in pending or job.get("verify") or is_hold(name):
-            continue
-        if blocked:
-            job.update(nofit_reason="no_consumer", blocked_why=i18n.t("cli.joint_blocked", "zh-CN"), plan=None)
-            if not notified:
-                alerts.append(alert(f"no_consumer:{rid}", "both", i18n.notice("joint_blocked", jobs=q["jobs"])))
-                notified = True
-            continue
         hints = job_hints(source.get(name, {}).get("cmd") or "")
         floor = hints.get("vram") or 0
         gpu_n = job.get("ngpu")
@@ -2556,7 +2568,7 @@ def _joint_limits(q: dict, lane: dict, jobs: list[dict], raw: dict, work: dict, 
         key = f"{rid}:{name}"
         spec = [gpu_n, floor, reason]
         old = work["previous_nofit"].get(key) or {}
-        at = work["worker_board_t"]
+        at = work["worker_board_t"] or t
         first = old.get("first", at) if old.get("spec") == spec else at
         work["joint_nofit"][key] = dict(first=first, spec=spec)
         if at > first:
@@ -2567,7 +2579,7 @@ def _joint_limits(q: dict, lane: dict, jobs: list[dict], raw: dict, work: dict, 
 
     if affected:
         key = "job_limit:" + str(rid or q["id"])
-        at = work["worker_board_t"]
+        at = work["worker_board_t"] or t
         old = work["previous_nofit"].get(key, {})
         previous = old.get("since", {})
         since = {j["id"]: previous.get(j["id"], at) for j, _ in affected}
@@ -2903,7 +2915,7 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
         # 采样与日志用执行机时钟，挂起区间与预计结束保留看板时钟。
         hid = exec_host or j.get("host") or (work.get("lane_host") or {}).get(lane_id)
         entry = (work.get("wst") or {}).get(hid) or {}
-        skew = host_skew(entry, work.get("worker_board_t", t))
+        skew = host_skew(entry, work.get("worker_board_t") or t)
         host_t = t + skew
         sr = _suspend_track(work["susp"], key, j, t, skew=skew, paused=bool(j.get("suspended") or in_prep), prep=in_prep)
         el = max(1.0, host_t - j["start_ts"] - sr["s"])             # 已用时间不含挂起与非 running 准备阶段
@@ -5131,7 +5143,7 @@ def _record_prog_hist(j: dict, key: str, lane_id: str, where: str, work: dict, t
             rows.sort(key=_prog_hist_sort_key)
             del rows[:-PROG_HIST_KEEP]
     entry = (work.get("wst") or {}).get(host_val) or {}
-    host_t = t + host_skew(entry, work.get("worker_board_t", t))
+    host_t = t + host_skew(entry, work.get("worker_board_t") or t)
     if fresh and host_t - float(j.get("end_ts") or host_t) <= SKEW_ALERT_COOLDOWN_S:
         work.setdefault("skew_alerts", {}).setdefault((lane_id, cls), where)
 

@@ -110,6 +110,67 @@ class RemoteTest(Base):
 
 
 class TwoServersTest(Base):
+    def halt(self, halted=True):
+        overview = mock.Mock()
+        overview.halt.return_value = halted
+        SV._halt_overview(overview, SV.signal.SIGTERM)
+        overview.halt.assert_called_once_with(LS.RELEASE_S)
+
+    def test_planned_restart_then_normal_stop(self):
+        self.assertEqual(LS.tick(), "primary")
+        original = self.lease_file()
+        with mock.patch.dict(SV.DP.RESTART, {"at": None}, clear=True):
+            SV.DP.local_restart("prepare", "first")
+            self.halt()
+        self.assertEqual(self.lease_file(), original)
+        self.use("b")
+        self.assertEqual(LS.tick(), "standby")
+        self.use("a")
+        self.assertEqual(LS.tick(), "primary")
+        self.halt()
+        self.assertEqual(self.lease_file()["holder"], "")
+        self.use("b")
+        self.assertEqual(LS.tick(), "primary")
+
+    def test_no_restart_after_shutdown_expires_normally(self):
+        LS.tick()
+        with mock.patch.dict(SV.DP.RESTART, {"at": None}, clear=True):
+            SV.DP.local_restart("prepare", "first")
+            self.halt()
+        self.use("b")
+        self.assertEqual(LS.tick(), "standby")
+        self.set_lease("a-1", LS.TTL + 1)
+        self.assertEqual(LS.tick(), "primary")
+
+    def test_restart_requires_confirmation(self):
+        for case in ("pid", "holder", "expired", "halt", "cancel", "pending", "lost", "bad", "stale", "standby"):
+            with self.subTest(case=case), mock.patch.dict(SV.DP.RESTART, {"at": None}, clear=True):
+                self.set_lease("a-1", 1)
+                LS.tick()
+                SV.DP.local_restart("prepare", "first")
+                if case in ("pid", "holder"):
+                    SV.DP.RESTART[case] = "different"
+                elif case == "expired":
+                    SV.DP.RESTART["at"] -= SV.DP.RESTART_HOLD_S
+                elif case == "cancel":
+                    SV.DP.local_restart("cancel", "first")
+                elif case == "lost":
+                    self.set_lease("b-1", 1)
+                elif case == "bad":
+                    (self.wh / LS.FILE).write_text("{")
+                elif case == "stale":
+                    self.set_lease("a-1", LS.TTL + 1)
+                elif case == "standby":
+                    LS.set_marker(False, "测试备用")
+                SV.JT._save({str(self.wh): dict(pending=case == "pending")})
+                with mock.patch.object(LS, "release", wraps=LS.release) as release:
+                    self.halt(case != "halt")
+                    release.assert_called_once()
+                if case == "bad":
+                    self.assertEqual((self.wh / LS.FILE).read_text(), "{")
+                else:
+                    self.assertEqual(self.lease_file()["holder"], "b-1" if case == "lost" else "")
+
     def test_only_primary_collects(self):
         # 两个看板服务：先跑的成为主、写快照与 worker 的输入；另一台读出租约在别人手里，不写快照、不写 worker 的文件
         snap = O.collect([], use_ssh=False)

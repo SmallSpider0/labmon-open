@@ -816,7 +816,7 @@ def _job_state_core(
 
     def stuck(j: DB.JsonRow) -> tuple[str | None, bool]:
         ln = job_lane(j)
-        if j.get("blocked_why"):
+        if j.get("blocked_why") and (j.get("nofit_reason") != "no_consumer" or ln.get("no_consumer_confirmed")):
             return str(j["blocked_why"]), False
         if (ln.get("par") or 1) > 1:         # 并行清单只阻塞具名死依赖。旧 worker 明报窗口死锁时兼容窗外行。
             if name in (ln.get("bad") or {}):
@@ -1003,7 +1003,8 @@ def job_state(
         if j["status"] != "queued" or not j.get("lane"):
             return {"st": st, "text": "正在分配运行资源"}
         head = next((x for x in snap.get("jobs", []) if x.get("lane") == j["lane"] and x["status"] == "queued"), None) is j
-        why = f"（{ln['waiting']}）" if head and ln.get("waiting") else ""
+        hint = j.get("blocked_why") or (ln.get("waiting") if head else None)
+        why = f"（{hint}）" if hint else ""
         start = f"，预计 {fmt_time(j['plan_start_ts'])} 开始" if j.get("plan_start_ts") else ""
         return {"st": "queued", "text": f"在 {where(ln)} 排队{start}{why}"}
     if st in ("done", "failed") and core["job"] is not None:

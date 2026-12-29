@@ -101,8 +101,8 @@
 <a id="c20"></a>
 ### 20. 服务租约（主/备节点主动动作门控）
 
-- **唯一实现（全量）**：`lease.remote_sh`（`overview.lease_part`）/ `homes` / `decide` / `tick` / `release` / `take` / `set_marker` / `flag` / `view` / `text`；门控 `lease.primary`、`lease.need`、`lease.recent_primary`；写接口 `serve.Handler._standby` / `standby_ok` / `live_snapshot`；页面 `standbyBar`（overview_js/app.js）
-- **口径**：**服务租约（主/备节点主动动作门控）**：多看板并存时在各 `worker_home` 下的 `labmon_server.json` 用远端 `flock` 竞选主节点，续约夹带在 `overview.fetch` 同连接里，读不到退回本机 `server.json`，脑裂时 ID 大者让出，SIGTERM 释放。备用节点除 `serve.standby_ok` 外拒绝一切采集、写 worker、平台操作、借用、推送与写请求；详见[部署文档](../deploy.md#主与备用服务租约)。
+- **唯一实现（全量）**：`lease.remote_sh`（`overview.lease_part`）/ `homes` / `decide` / `tick` / `release` / `take` / `set_marker` / `flag` / `view` / `text`；门控 `lease.primary`、`lease.need`、`lease.recent_primary`、`lease.holds_lease`；写接口 `serve.Handler._standby` / `standby_ok` / `live_snapshot`；页面 `standbyBar`（overview_js/app.js）
+- **口径**：**服务租约（主/备节点主动动作门控）**：多看板并存时在各 `worker_home` 下的 `labmon_server.json` 用远端 `flock` 竞选主节点，续约夹带在 `overview.fetch` 同连接里，读不到退回本机 `server.json`，脑裂时 ID 大者让出，停机时由 `serve._halt_overview` 释放。仅已确认的部署重启且 `joint.revoking()` 为假时保留有效主租约。备用节点除 `serve.standby_ok` 外拒绝一切采集、写 worker、平台操作、借用、推送与写请求；详见[部署文档](../deploy.md#主与备用服务租约)。
 
 <a id="c21"></a>
 ### 21. 冷备与恢复
@@ -283,7 +283,7 @@
 <a id="c175"></a>
 ### 175. 部署判定、Traceback 提取、按需进程自诊与页面文本泄露检查
 
-- **唯一实现（全量）**：`tools/deploy.py`（`deploy`、`_update_remote`、`make_bundle`、`wait_new`）；`labmon/deploy.py`（`is_doc`、`is_worker`、`has_worker`、`is_page`、`log_text`、`tracebacks`、`apply`、`status`、`diag`、`RUNNING`）；页面检查 `leak`（tests/pages/dom.js）
+- **唯一实现（全量）**：`tools/deploy.py`（`deploy`、`_update_remote`、`make_bundle`、`wait_new`）；`labmon/deploy.py`（`is_doc`、`is_worker`、`has_worker`、`is_page`、`log_text`、`tracebacks`、`apply`、`local_restart`、`_claim`、`planned_restart`、`status`、`diag`、`RUNNING`）；页面检查 `leak`（tests/pages/dom.js）
 - **口径**：**部署判定、Traceback 提取、按需进程自诊与页面文本泄露检查**：`labmon/deploy.py` 统一判定改动是否纯文档、是否需重启/拉起 worker/通知活跃会话/核对页面，并提取本次启动后 Traceback 与按需只读进程自诊 `diag`（仅内网管理员 `?diag=1`）；部署冒烟与页面单测共用 `leak` 拦截 `NaN`/`undefined`/`Infinity`。详见[部署文档](../deploy.md#部署)。
 
 <a id="c199"></a>
