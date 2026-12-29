@@ -468,7 +468,7 @@ def clock() -> float:
 
 
 def server_status() -> dict | None:
-    """远端：GET /api/admin/deploy（在跑的提交 commit、checkout 的 head、started、busy、tracebacks）；读不到是 None。"""
+    """GET /api/admin/deploy（在跑的提交 commit、checkout 的 head、started、busy、tracebacks）；读不到是 None。"""
     code, body = http("GET", "/api/admin/deploy")
     try:
         return json.loads(body) if code == 200 else None
@@ -487,12 +487,12 @@ def busy() -> dict:
     return fleetops.busy()
 
 
-def kickstart() -> None:
+def kickstart(*, start_only: bool = False) -> None:
     """本机模式重启看板服务（launchd 或 systemd，service.MANAGER）。"""
     if service.MANAGER == "launchd":
-        subprocess.run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{service.LABEL}"], capture_output=True, timeout=60, check=True)
+        subprocess.run(["launchctl", "kickstart", *([] if start_only else ["-k"]), f"gui/{os.getuid()}/{service.LABEL}"], capture_output=True, timeout=60, check=True)
     else:
-        subprocess.run(["systemctl", "--user", "restart", service.UNIT], capture_output=True, timeout=60, check=True)
+        subprocess.run(["systemctl", "--user", "start" if start_only else "restart", service.UNIT], capture_output=True, timeout=60, check=True)
 
 
 def worker_start(hid: str) -> tuple[int, str]:
@@ -731,17 +731,49 @@ def wait_new(new: str, started: float | None, wait_min: float) -> bool:
 
 
 # ---------- 主流程 ----------
-def _restart_local(off: int, checks: list) -> bool:
-    """只在当前服务确认互斥后重启。请求丢回执也按原标识撤销。"""
+def _legacy_board(commit: str, path: str) -> bool:
+    """旧版未知 POST 要求 admin，部署令牌会先收到 403。全部看板支持登记后可删。"""
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        return False
+    try:
+        routes = git("show", f"{commit}:labmon/serve.py")
+    except Stop:
+        return False
+    return "/api/admin/deploy" in routes and path not in routes
+
+
+def _restart_local(off: int, checks: list, running: str = "") -> bool:
+    """运行中的新版须确认互斥。离线只启动，旧版首次升级先核对部署状态。"""
     path = "/api/admin/deploy/restart"
     rid = uuid.uuid4().hex
-    up = False
+    up = requested = False
     try:
-        code, _ = http("POST", path, body=dict(action="prepare", request_id=rid))
-        if code != 200:
-            checks.append((False, f"看板未确认重启（{code or '连不上'}），已更新代码，未重启"))
+        code = None
+        if not _legacy_board(running, path):
+            requested = True
+            code, _ = http("POST", path, body=dict(action="prepare", request_id=rid))
+        if code is None or code == 404:
+            # 公网入口也会返回 404。只认内网部署接口确认的旧版，连同在途 worker 启停一起核实。
+            st = server_status() or {}
+            commit = st.get("commit") or ""
+            legacy = commit == running if code is None else _legacy_board(commit, path)
+            if not legacy or st.get("busy") != {} or busy():
+                checks.append((False, "无法确认旧看板版本和空闲状态，未重启"))
+                return False
+        elif code == 0:
+            state, pid, _, active = service._state()
+            stopped = (state in ("waiting", "not running", "exited", "spawn scheduled", "stopped", "activating（auto-restart）")
+                       or state.startswith(("inactive（", "failed（")))
+            if active or not stopped or pid not in ("—", "0") or busy():
+                checks.append((False, "连不上看板，无法确认服务已停止且无在途操作，未重启"))
+                return False
+        elif code != 200:
+            checks.append((False, f"看板未确认重启（{code}），已更新代码，未重启"))
             return False
-        kickstart()
+        if code == 0:
+            kickstart(start_only=True)
+        else:
+            kickstart()
         up = wait_up(off)
         if not up:
             checks.append((False, f"看板服务重启后 {UP_S} 秒没起来（看 {LOG}）"))
@@ -750,7 +782,7 @@ def _restart_local(off: int, checks: list) -> bool:
         checks.append((False, "服务管理器未能完成重启"))
         return False
     finally:
-        if not up:
+        if requested and not up:
             http("POST", path, timeout=5, body=dict(action="cancel", request_id=rid))
 
 
@@ -773,7 +805,7 @@ def _update_local(wait_min: float, checks: list, running: str = "") -> dict:
     if u["restart"]:
         u["off"] = LOG.stat().st_size if LOG.exists() else 0
         say("重启看板服务")
-        u["up"] = _restart_local(u["off"], checks)
+        u["up"] = _restart_local(u["off"], checks, running)
     return u
 
 

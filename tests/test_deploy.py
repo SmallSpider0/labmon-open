@@ -140,7 +140,9 @@ class Rig:
             return self.reports_resp
         raise AssertionError(f"没想到的请求 {method} {path}")
 
-    def kickstart(self):
+    def kickstart(self, *, start_only=False):
+        if start_only:
+            self.calls.append("只启动")
         self.calls.append("kickstart")
         if self.up:
             with self.log.open("a") as f:
@@ -203,6 +205,7 @@ class DeployTest(MediumTest):
         self.assertEqual(r.calls.count("POST /collect?fresh"), 2)
         self.assertLess(r.calls.index("pull"), r.calls.index("kickstart"))
         self.assertLess(r.calls.index("prepare"), r.calls.index("kickstart"))
+        self.assertNotIn("只启动", r.calls)
         self.assertNotIn("cancel", r.calls)
         self.assertFalse([c for c in r.calls if c.startswith("start")])
         self.assertFalse([l for l in out if l.startswith("✗")], out)
@@ -544,8 +547,56 @@ class DeployTest(MediumTest):
         self.assertNotIn("start a", r.calls)
         self.assertEqual(json.loads(r.pending.read_text())["hosts"], ["a"])
 
+    def test_offline_deploy_recovers_stopped_service(self):
+        r = self.rig(files=["labmon/serve.py"])
+        http = r.http
+
+        def offline(method, path, **kw):
+            if "kickstart" not in r.calls and path in ("/api/me", "/api/admin/deploy/restart"):
+                return 0, b""
+            return http(method, path, **kw)
+
+        r.http = offline
+        with mock.patch.object(DP.service, "_state", return_value=("waiting", "—", "1", False)):
+            rc, out = r.run()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(r.calls.count("kickstart"), 1)
+        self.assertIn("只启动", r.calls)
+        self.assertNotIn("cancel", r.calls)
+
+    def test_offline_restart_requires_stopped_and_idle(self):
+        for state, pid, ops in [("waiting", "—", {"srv": "renew"}), ("未加载", "—", {}),
+                                ("activating（start）", "123", {})]:
+            with self.subTest(state=state), mock.patch.object(DP.service, "_state", return_value=(state, pid, "1", False)), \
+                    mock.patch.object(DP, "busy", return_value=ops), mock.patch.object(DP, "http", return_value=(0, b"")), \
+                    mock.patch.object(DP, "kickstart") as restart:
+                self.assertFalse(DP._restart_local(0, []))
+                restart.assert_not_called()
+
+    def test_legacy_restart(self):
+        # 旧版未知 POST 对部署令牌要求 admin，须在发请求前识别。未读到运行提交时再核对旧版 404。
+        commit = "a" * 40
+        old = '"/api/admin/deploy"'
+        for running, routes, status, ok in [
+            (commit, old, {"commit": commit, "busy": {}}, True),
+            ("", old, {"commit": commit, "busy": {}}, True),
+            ("", old + '"/api/admin/deploy/restart"', {"commit": commit, "busy": {}}, False),
+            (commit, old, {"commit": commit, "busy": {"srv": "worker-start"}}, False),
+            (commit, old, {"commit": "b" * 40, "busy": {}}, False),
+            (commit, old, None, False),
+        ]:
+            with self.subTest(status=status, running=running), mock.patch.object(DP, "git", return_value=routes), \
+                    mock.patch.object(DP, "server_status", return_value=status), mock.patch.object(DP, "busy", return_value={}), \
+                    mock.patch.object(DP, "http", return_value=(404, b"")) as post, mock.patch.object(DP, "kickstart") as restart, \
+                    mock.patch.object(DP, "wait_up", return_value=True):
+                self.assertEqual(DP._restart_local(0, [], running), ok)
+                self.assertEqual(restart.call_count, int(ok))
+                if running:
+                    post.assert_not_called()
+
     def test_restart_failed_or_refused(self):
-        for code in (200, 409):
+        self.enterContext(mock.patch.object(DP.service, "_state", return_value=("running", "123", "0", True)))
+        for code in (200, 0, 401, 403, 409, 500, 503):
             with mock.patch.object(DP, "http", return_value=(code, b"")) as post, \
                     mock.patch.object(DP, "kickstart", side_effect=subprocess.CalledProcessError(1, [])) as restart:
                 checks = []
