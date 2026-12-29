@@ -85,37 +85,89 @@ def _sync_dir(directory):
         os.close(fd)
 
 
-def archive_attempt(root, state, slot, *, sync_dir):
-    """整份租约原子移交。目标冲突、跨盘、路径改道或清单落盘失败都停止，不复制或删除。"""
+def verify_archive(root, state, slot, *, allow_source=False):
+    """源与目标只能有一处持有启动时登记的工作区。已记隔离后不允许退回源目录。"""
     import labmon_agent as agent
     iid, aid, gen = state["instance_id"], state["attempt_id"], state["execution_gen"]
+    isolated = state.get("isolated_gen", gen)
     if (not re.fullmatch(r"[a-zA-Z0-9_-]+", iid) or not agent._ATTEMPT_ID_RE.fullmatch(aid)
-            or type(gen) is not int or not 0 < gen < state["lease_gen"]):
+            or type(gen) is not int or type(isolated) is not int or isolated != gen
+            or type(state["lease_gen"]) is not int or not 0 < gen < state["lease_gen"]
+            or type(state.get("job_id")) is not int or state["job_id"] <= 0 or not state.get("vm_launch_op_id")
+            or any(slot.get(k) != state[k] for k in ("attempt_id", "lease_id", "lease_gen", "submitted_by", "project"))):
         raise ValueError("隔离身份非法")
     base = root.parent.parent.resolve()
     source = base / "leases" / aid
-    stat = source.stat()
-    if (source.resolve() != source or (stat.st_dev, stat.st_ino) != slot.get("workspace_id")
+    target = base / "rescue" / iid / aid / str(gen)
+    try:
+        source.lstat()
+    except FileNotFoundError:
+        current = target
+    else:
+        if not allow_source or "isolated_gen" in state or os.path.lexists(target):
+            raise ValueError("隔离后原目录仍存在")
+        current = source
+    stat = current.stat()
+    if (source.parent.resolve() != source.parent or current.resolve() != current
+            or (stat.st_dev, stat.st_ino) != slot.get("workspace_id")
             or Path(slot["lease_dir"]) != source or state["ckpt_dir"] != str(source / "ckpt")
-            or any(Path(slot[k + "_dir"]) != source / k or (source / k).resolve() != source / k
-                   or not (source / k).is_dir() for k in ("work", "out", "ckpt"))
-            or not slot.get("submitted_by") or slot["submitted_by"] != state.get("submitted_by")
-            or slot["project"] != state.get("project")):
+            or any(Path(slot[k + "_dir"]) != source / k or (current / k).resolve() != current / k
+                   or not (current / k).is_dir() for k in ("work", "out", "ckpt"))
+            or not slot.get("submitted_by")):
         raise ValueError("无法证明租约目录归属")
-    parent = base
-    for key, reuse in (("rescue", True), (iid, True), (aid, False)):
-        parent = parent / key
-        parent.mkdir(mode=0o700, exist_ok=reuse)
-        if parent.resolve() != parent or parent.stat().st_dev != stat.st_dev:
-            raise ValueError("隔离目录不能改道或跨盘")
-        sync_dir(parent.parent)
-    manifest = {k: state.get(k) for k in DRIVE_KEYS + ("execution_gen", "rc", "result_state", "submitted_by", "project")}
-    manifest.update(isolated_at=datetime.datetime.now(datetime.timezone.utc).isoformat(), reset_gen=state["lease_gen"])
-    with (source / "manifest.json").open("x", encoding="utf-8") as stream:
+    if current == target:
+        _check_manifest(target / "manifest.json", state)
+    return source, target, current == target
+
+
+def _manifest_identity(state):
+    fields = {k: state[k] for k in DRIVE_KEYS + ("execution_gen", "submitted_by", "project")}
+    fields["reset_gen"] = state["lease_gen"]
+    return fields
+
+
+def _check_manifest(path, state, *, sync=False):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("缺少隔离清单或路径改道")
+    with path.open(encoding="utf-8") as stream:
+        data = json.load(stream)
+        if not isinstance(data, dict) or any(k not in data or type(data[k]) is not type(v) or data[k] != v
+                                            for k, v in _manifest_identity(state).items()):
+            raise ValueError("隔离清单身份不匹配")
+        if sync:
+            os.fsync(stream.fileno())
+
+
+def _prepare_manifest(path, state):
+    if os.path.lexists(path):
+        _check_manifest(path, state, sync=True)
+        return
+    manifest = _manifest_identity(state)
+    manifest.update(isolated_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    rc=state.get("rc"), result_state=state.get("result_state"))
+    with path.open("x", encoding="utf-8") as stream:
         json.dump(manifest, stream)
         stream.flush()
         os.fsync(stream.fileno())
-    sync_dir(source)
-    source.rename(parent / str(gen))
-    sync_dir(parent)
+
+
+def archive_attempt(root, state, slot, *, sync_dir):
+    """清单已写可续移，目录已移可补回执。冲突或归属不明时保留现场。"""
+    source, target, moved = verify_archive(root, state, slot, allow_source=True)
+    if "isolated_gen" in state:
+        return
+    if not moved:
+        parent = source.parent.parent
+        for key in target.parent.relative_to(parent).parts:
+            parent = parent / key
+            parent.mkdir(mode=0o700, exist_ok=True)
+            if parent.resolve() != parent or parent.stat().st_dev != slot["workspace_id"][0]:
+                raise ValueError("隔离目录不能改道或跨盘")
+            sync_dir(parent.parent)
+        if any(parent.iterdir()):
+            raise ValueError("隔离目标冲突")
+        _prepare_manifest(source / "manifest.json", state)
+        sync_dir(source)
+        source.rename(target)
+    sync_dir(target.parent)
     sync_dir(source.parent)

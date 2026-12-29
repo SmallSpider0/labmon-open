@@ -67,6 +67,12 @@ class IsolationVM:
     def run_reset(self):
         self.agent._run_pool_lease_reset(self.reset)
 
+    def retry_reset(self):
+        ack = self.agent._enqueue_pool_op("pool_lease_reset", self.reset)
+        if not ack["ok"] or ack["data"].get("idempotent"):
+            raise AssertionError(ack)
+        self.agent._run_pool_lease_reset(self.agent._lease_q.pop()[1])
+
     def report(self):
         return ephemeral._norm_pool_lease_meta(self.agent._build_ephemeral_meta()["pool_lease"])
 
@@ -97,6 +103,160 @@ class IsolationGuard(MediumTest):
         self.calls = []
         self.vm = IsolationVM(self, self.job, lambda: (self.calls.append(1) is None, ""))
         self.reset = dict(self.job, lease_gen=2, execution_gen=1, drive_action="revoke")
+
+    def authorize_isolation(self):
+        self.vm.expire(self.reset)
+        self.assertTrue(guard.update_control(self.vm.root, self.reset, 2000))
+        return self.vm
+
+    def block_on_vram(self):
+        vm = self.authorize_isolation()
+        with patch.object(vm.agent, "_vram_check_fn", return_value=(False, "查询失败")):
+            vm.run_reset()
+        report = vm.report()
+        self.assertEqual((report["stage"], report["warm_state"]), ("reset_blocked", "reset_blocked"))
+        self.assertEqual(report["isolated_gen"], 1)
+        self.assertFalse(vm.source.exists())
+        self.assertEqual((vm.dest / "out/result").read_text(), "唯一结果")
+        return vm
+
+    def assert_recovered(self, vm, manifest):
+        report = vm.report()
+        self.assertEqual((report["stage"], report["warm_state"]), ("cleaned", "warm_idle"))
+        self.assertEqual((report["isolated_gen"], report["drive_stage"]), (1, "expired"))
+        self.assertIn(report["result_state"], ("pending", "failed"))
+        self.assertEqual((vm.dest / "manifest.json").read_bytes(), manifest)
+        self.assertEqual((vm.dest / "out/result").read_text(), "唯一结果")
+        self.assertFalse(vm.source.exists())
+        self.assertFalse(vm.agent._lease_env)
+        self.assertFalse(vm.agent._active_slots)
+
+    def test_retry_isolated_after_vram_recovers(self):
+        vm = self.block_on_vram()
+        manifest = (vm.dest / "manifest.json").read_bytes()
+        self.assertEqual(json.loads(manifest)["execution_gen"], 1)
+        with patch.object(Path, "rename", side_effect=AssertionError("不能重复隔离")):
+            vm.run_reset()
+        self.assertEqual(self.calls, [1])
+        self.assert_recovered(vm, manifest)
+
+    def test_requeued_reset_rechecks_process_and_cleanup(self):
+        vm = self.block_on_vram()
+        manifest = (vm.dest / "manifest.json").read_bytes()
+        with patch.object(vm.agent, "_stop_slot_compute", return_value=(False, "进程尚未退出")):
+            vm.retry_reset()
+        self.assertEqual(vm.report()["warm_state"], "reset_blocked")
+        self.assertFalse(self.calls)
+        with patch.object(vm.agent, "_clear_pool_drain", side_effect=OSError()):
+            vm.retry_reset()
+        self.assertEqual(vm.report()["warm_state"], "reset_blocked")
+        vm.retry_reset()
+        self.assertEqual(self.calls, [1, 1])
+        self.assert_recovered(vm, manifest)
+
+    def test_retry_checks_full_manifest_identity(self):
+        vm = self.block_on_vram()
+        path = vm.dest / "manifest.json"
+        original = json.loads(path.read_text())
+        for key in (*guard.DRIVE_KEYS, "execution_gen", "reset_gen", "submitted_by", "project"):
+            with self.subTest(key=key):
+                value = original[key]
+                path.write_text(json.dumps(dict(original, **{key: value + 1 if type(value) is int else "other"})))
+                vm.run_reset()
+                self.assertEqual(vm.report()["warm_state"], "reset_blocked")
+        for data in ("{", "[]", "{}", json.dumps(dict(original, execution_gen=True))):
+            with self.subTest(data=data):
+                path.write_text(data)
+                vm.run_reset()
+                self.assertEqual(vm.report()["warm_state"], "reset_blocked")
+        self.assertEqual((vm.dest / "out/result").read_text(), "唯一结果")
+
+    def test_cleanup_rechecks_manifest_after_vram(self):
+        vm = self.authorize_isolation()
+
+        def check_vram():
+            (vm.dest / "manifest.json").write_text("{}")
+            return True, ""
+
+        with patch.object(vm.agent, "_vram_check_fn", check_vram):
+            vm.run_reset()
+        self.assertEqual(vm.report()["warm_state"], "reset_blocked")
+        self.assertFalse(guard.read_guard_state(vm.root).get("cleaned"))
+        self.assertEqual((vm.dest / "out/result").read_text(), "唯一结果")
+
+    def test_recorded_archive_cannot_change_generation_or_move_back(self):
+        vm = self.block_on_vram()
+        state = guard.read_guard_state(vm.root)
+        for gen in (True, 2):
+            guard.publish_guard_state(vm.root, dict(state, isolated_gen=gen))
+            vm.run_reset()
+            self.assertEqual(vm.report()["warm_state"], "reset_blocked")
+        guard.publish_guard_state(vm.root, state)
+        vm.dest.rename(vm.source)
+        vm.run_reset()
+        self.assertEqual(vm.report()["warm_state"], "reset_blocked")
+        self.assertEqual((vm.source / "out/result").read_text(), "唯一结果")
+        self.assertFalse(vm.dest.exists())
+
+    def test_retry_requires_original_archive_and_absent_source(self):
+        vm = self.block_on_vram()
+        path = vm.dest / "manifest.json"
+        vm.source.mkdir()
+        (vm.source / "new").write_text("新文件")
+        vm.run_reset()
+        self.assertEqual(vm.report()["warm_state"], "reset_blocked")
+        self.assertEqual((vm.source / "new").read_text(), "新文件")
+        vm.source.rename(vm.base / "new")
+        saved = path.rename(vm.base / "saved")
+        vm.run_reset()
+        self.assertEqual(vm.report()["warm_state"], "reset_blocked")
+        path.symlink_to(saved)
+        vm.run_reset()
+        self.assertEqual(vm.report()["warm_state"], "reset_blocked")
+        path.unlink()
+        saved.rename(path)
+        vm.dest.rename(vm.base / "archive")
+        vm.run_reset()
+        self.assertEqual(vm.report()["warm_state"], "reset_blocked")
+        vm.dest.mkdir()
+        for directory in ("out", "work", "ckpt"):
+            (vm.dest / directory).mkdir()
+        (vm.dest / "manifest.json").write_bytes((vm.base / "archive/manifest.json").read_bytes())
+        vm.run_reset()
+        self.assertEqual(vm.report()["warm_state"], "reset_blocked")
+        self.assertEqual((vm.base / "archive/out/result").read_text(), "唯一结果")
+
+    def test_resume_after_manifest_before_rename(self):
+        vm = self.authorize_isolation()
+        with patch.object(Path, "rename", side_effect=OSError()):
+            vm.run_reset()
+        self.assertEqual(vm.report()["warm_state"], "reset_blocked")
+        path = vm.source / "manifest.json"
+        manifest = path.read_bytes()
+        path.write_text("{}")
+        vm.retry_reset()
+        self.assertEqual(vm.report()["warm_state"], "reset_blocked")
+        self.assertFalse(vm.dest.exists())
+        path.write_bytes(manifest)
+        vm.retry_reset()
+        self.assert_recovered(vm, manifest)
+
+    def test_resume_after_rename_before_receipt(self):
+        vm = self.authorize_isolation()
+        publish = guard.publish_guard_state
+
+        def fail_receipt(root, state):
+            if state.get("isolated_gen"):
+                raise OSError("回执写入失败")
+            publish(root, state)
+
+        with patch.object(guard, "publish_guard_state", side_effect=fail_receipt):
+            vm.run_reset()
+        self.assertEqual(vm.report()["warm_state"], "reset_blocked")
+        self.assertNotIn("isolated_gen", guard.read_guard_state(vm.root))
+        manifest = (vm.dest / "manifest.json").read_bytes()
+        vm.retry_reset()
+        self.assert_recovered(vm, manifest)
 
     def test_lock_and_stale_authorization(self):
         vm = self.vm

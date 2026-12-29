@@ -15,7 +15,7 @@ import urllib.request
 
 from .colab_vm_isolation import (
     DRIVE_KEYS, IDENTITY, RESULT_RESCUE_HARD_S, RESULT_RESCUE_S, _bind, _sync_dir, archive_attempt,
-    disk_block, guard_report, guard_slot, guard_slots, identity,
+    disk_block, guard_report, guard_slot, guard_slots, identity, verify_archive,
 )
 
 VERSION = 1
@@ -646,7 +646,10 @@ def guarded_class(base, root):
                         bind = _append_slot if p.get("append_slot") else _bind
                         bind(vm, dict(p, ckpt_dir=os.path.join(self._safe_lease_dir(aid), "ckpt")), self._mono())
                     else:
-                        state.update(lease_gen=p["gen"], compute_state="ended" if state.get("cleaned") else "resetting")
+                        # 同代撤权后原同步目录可能已移走，重试仍由 Agent 重新核实进程退出。
+                        if state.get("sync_revoked") != p["gen"]:
+                            state["compute_state"] = "ended" if state.get("cleaned") else "resetting"
+                        state["lease_gen"] = p["gen"]
                         if p.get("autonomous_timeout"):
                             state["autonomous_timeout"] = True
                     publish_guard_state(root, vm)
@@ -715,6 +718,10 @@ def guarded_class(base, root):
                 if isolated:
                     if os.path.lexists(ldir) or state.get("sync_revoked") != expected[-1]:
                         return False, "隔离后发现原目录或租约变化"
+                    try:
+                        verify_archive(root, state, al)
+                    except (OSError, ValueError):
+                        return False, "隔离目录或清单核验失败"
                     result = state["result_state"]
                 else:
                     result = "confirmed" if state.get("result_state") == "confirmed" else delivery(state, _reader(state))
