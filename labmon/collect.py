@@ -405,6 +405,8 @@ def parse_gpu_queue(raw: dict, t: float, *, tz_offset: int | float | None = None
         if ngpu is None and h is not None:
             ngpu = h["ngpu"]
         row = {"id": name, "est_min": j.get("est_min"), "dur": durs.get(name), "plan": plan.get(name), "ngpu": ngpu}
+        if tag := j.get("tag") or (h and h["tag"]):
+            row["_est_tag"] = tag
         if aid := DB.row_attempt_id(j) or DB.row_attempt_id(curs.get(name, {})):
             row["attempt_id"] = aid
         if h and (h["deps"] or h["deps_any"]):
@@ -837,6 +839,7 @@ def build(
             snap["alerts"].append(dict(alert(wake["key"], "agent", wake["msg"]), until=wake["until"]))
     _ephemeral_alerts(cfg, snap, raw_by_host, t)
     _task_lease_alerts(cfg, snap, glob_snap, state, raw_by_host, t)
+    _est_low_alerts(snap)
     _no_work(cfg, snap, glob_snap, quiet, t, state=state)
     state.pop("idle_regs", None)                     # #164 已改由 worker 自动休眠，删除旧 idle_regs: 状态字段
     _storage(cfg, snap, glob_snap, t)
@@ -3928,6 +3931,60 @@ def _task_notice(page: str, lane: str, rows: list[tuple], risk: dict) -> str:
     return i18n.Notice(page, "notify.task", {"lane": lane, "jobs": jobs, "at": fmt_time(risk["cutoff_ts"]), "action": action})
 
 
+def _timed_task(j: dict) -> bool:
+    """租期和估时提醒只看可计时的真实任务。"""
+    return (j["status"] in ("running", "queued") and _is_real_job(j)
+            and not (j.get("verify") or j.get("suspended") or j.get("frozen"))
+            and EP.is_running_phase(j.get("phase") or None))
+
+
+def _est_low_alerts(snap: dict) -> None:
+    """单项目内按规范清单和同类归并。每条待跑行最多参与有标签和无标签两次计数。"""
+    lanes = {ln["id"]: ln for ln in snap["lanes"]}
+    scopes = {lid: F.queue_scope(ln) for lid, ln in lanes.items()
+              if not any(ln.get(k) for k in ("stale", "sync_cached", "returned", "missing", "done_lane", "paused"))}
+    queued: dict[tuple, dict] = {}
+    running: dict[tuple, dict] = {}
+    severe: dict[tuple, dict] = {}
+    for j in snap["jobs"]:
+        tag = j.pop("_est_tag", None) or j.get("tag")
+        scope = scopes.get(j["lane"])
+        if not scope or not _timed_task(j) or j.get("paused"):
+            continue
+        name = base_name(j["id"])
+        key = (scope, name, tag)
+        est = j.get("est_min")
+        if j["status"] == "queued":
+            queued.setdefault((scope, name, None), {})[j["id"]] = est
+            if tag:
+                queued.setdefault(key, {})[j["id"]] = est
+            continue
+        elapsed = j.get("elapsed_min") or 0
+        if not isinstance(est, (int, float)) or isinstance(est, bool) or not math.isfinite(est) or est <= 0:
+            continue
+        if elapsed < 1.5 * est or elapsed - est < 60:
+            continue
+        # 同类取已跑最久的一条，覆盖所有仍低估的待跑行。无待跑时单独保留严重偏差样本。
+        if key not in running or elapsed > running[key]["elapsed_min"]:
+            running[key] = j
+        if elapsed >= 2 * est and elapsed - est >= 120:
+            severe[key] = j
+
+    for key, job in running.items():
+        count = sum(e is None or e < job["elapsed_min"] for e in queued.get(key, {}).values())
+        if not count:
+            if key not in severe:
+                continue
+            job = severe[key]
+        scope, name, tag = key
+        cls = f"tag:{tag}:{name}" if tag else f"name:{name}"
+        queue = lanes[job["lane"]].get("queue") or job["lane"]
+        action = (f"请调高 {count} 条未开跑同类任务的 est_min，或拆短任务。" if count else "请复核同类任务的估时。")
+        msg = (f"清单 {queue} 的 {job['id']} 手写 est_min={job['est_min']:g}，已有效运行 {job['elapsed_min']:.0f} 分钟。"
+               f"{action}在跑任务不必停。")
+        snap["alerts"].append(alert(f"est_low:{scope}:{cls}", "agent", msg))
+
+
 def _task_lease_alerts(cfg: dict, snap: dict, glob: dict, state: dict, probes: dict, t: float) -> None:
     prev = state.pop("lease_progress", {})
     windows = FO.task_lease_windows(glob, t)
@@ -3954,9 +4011,7 @@ def _task_lease_alerts(cfg: dict, snap: dict, glob: dict, state: dict, probes: d
     periods = state["lease_periods"] = {k: end for k, end in state.get("lease_periods", {}).items() if end > t}
     groups: dict[tuple, list[tuple[str, str, dict, str]]] = {}
     for j in snap["jobs"]:
-        if (j["lane"] not in scopes or j["status"] not in ("running", "queued") or not _is_real_job(j)
-                or j.get("verify") or j.get("suspended") or j.get("frozen")
-                or (j.get("phase") and not EP.is_running_phase(j["phase"]))):
+        if j["lane"] not in scopes or not _timed_task(j):
             continue
         lane = lanes[j["lane"]]
         seg = (state.get("segments") or {}).get(f"{j['lane']}/{j['id']}") if j["status"] == "running" else None
@@ -4402,6 +4457,7 @@ def write_text(js: list[dict]) -> str:
             + (f"（同期还有 {more} 个本项目任务，一起算在内）" if more > 0 else ""))
 
 
+TUNING_ALERT_PREFIXES = ("ram_high:", "cpu_high:", "est_low:")
 NO_WAIT_NOTE = i18n.notice("wait_note")
 NO_WORK_UNATTACHED_PAGE = i18n.notice("finished")
 
@@ -4506,7 +4562,7 @@ def _wait_gone(cfg: dict, snap: dict, out_dir: Path, t: float, glob_snap: dict |
     3. 当项目曾挂过 wait 且此刻无活跃 wait（满 waits.WAIT_ALERT_GRACE_S）时，将尚未被会话领走（waits.alert_delivered 为 False）的告警升级：
        - 全暂停项目压制非 no_work 噪音升级，但有效未送达的 no_work（含上一批短暂跑空后新任务已开始的情形）仍单独兜底升级；
        - no_work:<起点> 升为 to="both"（标 wait_escalated=True），page 明确提示实验已跑完但 AI 会话未收到；
-       - 除 ram_high、cpu_high 调优建议外，其余 to="agent" 告警升为 to="both"（标 wait_escalated=True），page 末尾附注未挂 labmon wait 提醒；
+       - 除 TUNING_ALERT_PREFIXES 中的调优建议外，其余 to="agent" 告警升为 to="both"（标 wait_escalated=True），page 末尾附注未挂 labmon wait 提醒；
        - to="both" 告警在原 page 末尾附注同一提醒（同 key 不重复推两条）；
        msg 保持原给会话文案不变，重挂 wait 领走后自动恢复。"""
     from . import waits as WT                     # waits 经 overview 在上层 import 本模块，这里只能延迟 import
@@ -4545,8 +4601,8 @@ def _wait_gone(cfg: dict, snap: dict, out_dir: Path, t: float, glob_snap: dict |
         if to not in ("agent", "both"):
             continue
         key = str(a.get("key") or "")
-        if key.startswith(("ram_high:", "cpu_high:")):
-            continue  # 参数偏高只供会话调优，不随未挂 wait 升级。
+        if key.startswith(TUNING_ALERT_PREFIXES):
+            continue  # 只供会话调优，不随未挂 wait 升级。
         is_nw = key.startswith("no_work:")
         if proj_paused and not is_nw:
             continue
