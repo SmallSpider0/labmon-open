@@ -178,7 +178,7 @@ class FitHost:
 
     def spec(self, r, e, d, allowed):
         r["admit_min"] = (d or {}).get("admit_min", r.get("est_min"))
-        d = d if d and d["min"] is not None else None
+        d = _S.cut_info(d)
         x = _P.job_spec(self.info, r["name"], r, e, d and d["min"], cut=d and d["cut"], c_ref=_S.dur_c_ref(d))
         return dict(x, **_S.quota_fields(r.get("q")), **({"shared": r["q"]["shared"]} if (r.get("q") or {}).get("shared") else {}), key="fit:%s" % r["name"], project=r["project"], allowed=allowed, cut_src=_S.cut_source(d))
 
@@ -304,7 +304,7 @@ class FitHost:
         if code:
             self.last_nofit = True
             return None, _S.WHY[code][1]
-        hit = None if why else _S.override_reason(self.ovr, x, t, ("deadline",), (x.get("cut"), x.get("cut_src")))    # 续租、约定归还的截止前跑不完的不放（同真放行，按这一行的预计时长）
+        hit = None if why else _S.override_reason(self.ovr, x, t, ("deadline",), (x.get("cut"), x.get("cut_src")), known=x["dur"] is not None)
         if why or hit:
             return None, why or hit[1]
         if "" in self.solo:
@@ -604,7 +604,8 @@ def fit_list(p, root, jobs, project, hosts):
                 fh.why = _P.per_host_wait(limit, used)
                 return None
             r, e, x = fh.req(q, n, c, None)
-            if joint and not host_can_hold(fh.st, q["shared"], q["project"], key, n, now=now, dur_min=x.get("cut"), joint_q=q, scratch=x.get("scratch")):
+            if joint and not host_can_hold(fh.st, q["shared"], q["project"], key, n, now=now, dur_min=x.get("cut"),
+                                           known=x["dur"] is not None, joint_q=q, scratch=x.get("scratch")):
                 return None
             say, why = fh.open(r, e, x, now)
             if say:

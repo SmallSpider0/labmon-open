@@ -1,4 +1,6 @@
 """推演：拼卡动态速率、时长、截止检查与远景流体估算。"""
+from typing import Optional, Union
+
 from . import common as _C
 from . import crash as _CR
 from . import pure as _P
@@ -91,7 +93,7 @@ def _fluid_spec_id(r, allowed=None, par_gate=False, models=(), cache=None, sig_m
         round(float(r.get("cpus") or 0.0), 3), r.get("cpu_src"), r.get("scratch", 0.0), r.get("scratch_error"),
         r.get("excl"), bool(r.get("share_gpu")), r.get("tag"),
         r.get("admit_min"), round(float(r.get("dur") or 0.0), 4),
-        None if r.get("cut") is None else round(float(r["cut"]), 4),
+        None if r.get("cut") is None else round(float(r["cut"]), 4), r.get("cut_base"),
         None if r.get("util") is None else round(float(r["util"]), 2), cr_r,
         _fluid_dk_sig(r, models=models, cache=cache, sig_memo=sig_memo), al, bool(par_gate),
     )
@@ -106,7 +108,7 @@ def _cut_bar_retry(rx, S, t, cs, *, cut_u=None, bar_u=None, model=None, cache=No
         _check_budget()
         d_t, c_t = _dur_cut_on(rx_t, S, cs, model=model, cache=cache)
         bad_cut = bool(cut_u and not rx_t["hold"] and (
-            _P.cut_block(t, cut_u, c_t)
+            _P.cut_block(t, cut_u, c_t, known=d_t is not None)
             or _ps_would_exceed(rx_t, cs, S["jobs"], t, cut_u[0], model=model, cache=cache)
         ))
         limit = _CR.backfill_limit(S["holds"], rx_t, cs, t, bar_u)
@@ -167,16 +169,17 @@ def _fluid_probe_host(S_base, persist_jobs, sample_x, t, max_par, *, model=None,
     if not placed:
         return None
     if sample_x.get("durk") and not sample_x.get("hold"):
-        d1, c1, _ = _ps_dur_info(sample_x["durk"], 1, model, sample_x.get("dur"), sample_x.get("cut"), ps_cache, fallback_cr=sample_x.get("c_ref", 1.0))
+        d1, c1, _, base = _ps_dur_parts(sample_x["durk"], 1, model, sample_x.get("dur"), sample_x.get("cut"), ps_cache,
+                                       fallback_cr=sample_x.get("c_ref", 1.0))
     else:
-        d1, c1 = sample_x.get("dur"), _S.cut_min(sample_x)
+        d1, c1, base = sample_x.get("dur"), _S.cut_min(sample_x), sample_x.get("cut_base")
     d_base_s = float(d1) * 60.0 if (_fin(d1) and float(d1) > 0.0) else float(sample_x["dur"]) * 60.0
-    c_base_s = float(c1) * 60.0 if (_fin(c1) and float(c1) > 0.0) else d_base_s * _C.DUR_MARGIN
+    c1 = c1 if c1 is not None and _fin(c1) and c1 > 0 else d_base_s * _C.DUR_MARGIN / 60
     slots, inv_sum, max_cut_s = [], 0.0, 0.0
     for yj, cs in placed:
         f_ps = _ps_factor(yj, S_p["jobs"], model=model, cache=ps_cache)
         dur_s = d_base_s * float(f_ps)
-        cut_s = c_base_s * max(1.0, float(f_ps))
+        cut_s = _scaled_cut(c1, base, f_ps) * 60
         slots.append((cs, dur_s, d_base_s, float(f_ps)))
         inv_sum += 1.0 / dur_s
         if cut_s > max_cut_s:
@@ -330,8 +333,13 @@ def _fluid_cacc_rows(sim_cacc, rows, t, t_jump):
                 sim_cacc.add(p, n, s0, e_c, t_jump)
 
 
+def _scaled_cut(cut, base, factor):
+    """拼卡只放大常规截止估时，不再给中断实跑下界乘倍率。"""
+    return max(cut, (base if base is not None else cut) * factor)
+
+
 def _resolve_model_dur_info(durk, k, model, fallback_dur=None, fallback_cut=None, fallback_cr=1.0):
-    """按目标机型号 model 与并发数 k 解析 (dur, cut, c_ref)（唯一实现，spec_for、_ps_dur_info 与 _dur_cut_on 共用，#920/#962）：
+    """按目标机型号 model 与并发数 k 解析 (dur, cut, c_ref, cut_base)（#920/#962）：
     目标型号仅得纯清单兜底/它类比值/无解（dur_tier < 3）且推演机存在更高置信证据时，
     保留推演机真实历史估时并将 cut 保守抬升至 CUT_EST_MARGIN，绝不以纯清单覆盖真实历史。"""
     d_tgt = _call_durk(durk, k, model)
@@ -340,22 +348,24 @@ def _resolve_model_dur_info(durk, k, model, fallback_dur=None, fallback_cut=None
         d_base = _call_durk(durk, k)
         if _S.dur_tier(d_base) > t_tgt:
             dm = d_base["min"]
-            return dm, max(d_base.get("cut") or 0.0, float(dm) * _C.CUT_EST_MARGIN), _S.dur_c_ref(d_base)
+            # 借用推演机的估时，实跑下界仍按目标型号判。
+            base = max(d_base.get("cut_base", d_base.get("cut")) or 0.0, float(dm) * _C.CUT_EST_MARGIN)
+            floor = d_tgt["cut"] if d_tgt and "cut_base" in d_tgt else 0
+            return dm, max(base, floor), _S.dur_c_ref(d_base), base if floor > base else None
     if d_tgt is not None and d_tgt.get("min") is not None:
         dm = d_tgt["min"]
-        return dm, d_tgt.get("cut", dm * _C.DUR_MARGIN), _S.dur_c_ref(d_tgt)
+        return dm, d_tgt.get("cut", dm * _C.DUR_MARGIN), _S.dur_c_ref(d_tgt), d_tgt.get("cut_base")
     cr_fb = _cr_at(fallback_cr, k)
     if fallback_dur is not None:
         if model is None:
-            return fallback_dur, fallback_cut, cr_fb
-        return fallback_dur, max(fallback_cut or 0.0, float(fallback_dur) * _C.CUT_EST_MARGIN), cr_fb
-    return None, None, 1.0
+            return fallback_dur, fallback_cut, cr_fb, None
+        return fallback_dur, max(fallback_cut or 0.0, float(fallback_dur) * _C.CUT_EST_MARGIN), cr_fb, None
+    return None, d_tgt.get("cut") if d_tgt else None, 1.0, None
 
 
 def _resolve_model_dur(durk, k, model, fallback_dur=None, fallback_cut=None):
     """按目标机型号 model 与并发数 k 解析 (dur, cut)（保持 2 元组签名兼容，委托 _resolve_model_dur_info）。"""
-    d, c, _ = _resolve_model_dur_info(durk, k, model, fallback_dur, fallback_cut)
-    return d, c
+    return _resolve_model_dur_info(durk, k, model, fallback_dur, fallback_cut)[:2]
 
 
 def _exclude_cards(rx, S, cs):
@@ -520,16 +530,21 @@ def _cr_coarse(val):
     return round(float(val), 1) if (_fin(val) and float(val) > 1.05) else None
 
 
-def _ps_dur_info(durk, k, model, fallback_dur=None, fallback_cut=None, cache=None, fallback_cr=1.0):
-    """按目标型号与并发数查表并缓存 (dur, cut, c_ref)（唯一实现，#920/#962）。"""
+def _ps_dur_parts(durk, k, model, fallback_dur=None, fallback_cut=None, cache=None, fallback_cr: Optional[Union[float, dict]] = 1.0):
+    """按目标型号与并发数查表。需要缩放截止时同时取抬高前的分钟数。"""
     kk = _S.conc_key(k)
     cr_fb = round(_cr_at(fallback_cr, kk), 2)
-    if cache is None:
-        return _resolve_model_dur_info(durk, kk, model, fallback_dur, fallback_cut, cr_fb)
     ck = (id(durk), kk, model, fallback_dur, fallback_cut, cr_fb)
-    if ck not in cache:
-        cache[ck] = _resolve_model_dur_info(durk, kk, model, fallback_dur, fallback_cut, cr_fb)
-    return cache[ck]
+    result = cache.get(ck) if cache is not None else None
+    if result is None:
+        result = _resolve_model_dur_info(durk, kk, model, fallback_dur, fallback_cut, cr_fb)
+        if cache is not None:
+            cache[ck] = result
+    return result
+
+
+def _ps_dur_info(durk, k, model, fallback_dur=None, fallback_cut=None, cache=None, fallback_cr=1.0):
+    return _ps_dur_parts(durk, k, model, fallback_dur, fallback_cut, cache, fallback_cr)[:3]
 
 
 def _ps_dur_cached(durk, k, model, fallback_dur=None, fallback_cut=None, cache=None):
@@ -662,7 +677,7 @@ def _ps_would_exceed(x, cs, jobs, t, lim_t, model=None, cache=None):
 def _dur_cut_on(r, S, cs, model=None, cache=None):
     """一行开跑时按选中那几张卡上活跃 labmon 任务数 k（含自己，排除已 vrel 离卡）与 PS 饱和度取 (dur, cut)（#67/#920/#962）；
     复用 _ps_dur_info 与 _ps_util_factor，推演时长 d 按 c_ref 归一化（k < c_ref 允许提速），cut 严格按 max(1.0, fac) 保守守卫。"""
-    d, c = r["dur"], _S.cut_min(r)
+    d, c, base = r["dur"], _S.cut_min(r), r.get("cut_base")
     if not cs or r["hold"]:
         return d, c
     gs = [c0["uuid"] for c0 in cs]
@@ -672,7 +687,7 @@ def _dur_cut_on(r, S, cs, model=None, cache=None):
     has_dk_diff = False
     if r.get("durk"):
         d1, _, cr1 = _ps_dur_info(r["durk"], 1, model, d, c, cache, fallback_cr=cr_raw)
-        d, c, crk = _ps_dur_info(r["durk"], k, model, d, c, cache, fallback_cr=cr_raw)
+        d, c, crk, base = _ps_dur_parts(r["durk"], k, model, d, c, cache, fallback_cr=cr_raw)
         has_dk_diff = k > 1.0 + 1e-9 and _fin(d1) and _fin(d) and d1 > 0 and abs(float(d) - float(d1)) > 1e-6
         c_ref = crk if crk > 1.05 else cr1
     u_val = r.get("util")
@@ -681,7 +696,7 @@ def _dur_cut_on(r, S, cs, model=None, cache=None):
         if abs(fac - 1.0) > 1e-9:
             d = float(d) * fac
             if _fin(c) and fac > 1.0 + 1e-9:
-                c = float(c) * fac
+                c = _scaled_cut(c, base, fac)
     return d, c
 
 
@@ -711,7 +726,7 @@ def _ps_cr_of(durk, dur1, model, dkc, fallback_cr=1.0):
     return _norm_cr_spec(cr_map)
 
 
-def _make_pk_durk(du, cu, pk, c_ref=1.0):
+def _make_pk_durk(du, cu, pk, c_ref=1.0, base=None):
     km = {int(k): float(v) for k, v in pk.items() if str(k).isdigit() and _fin(v) and float(v) > 0}
     cr_n = _norm_cr_spec(c_ref)
     def f(k):
@@ -719,6 +734,8 @@ def _make_pk_durk(du, cu, pk, c_ref=1.0):
         mv = km.get(kk, 1.0)
         cr_k = _cr_at(cr_n, kk)
         out = {"min": du * mv, "cut": (cu if cu is not None else du * _C.DUR_MARGIN) * mv}
+        if base is not None and _fin(base) and cu is not None:
+            out.update(cut=_scaled_cut(cu, base, mv), cut_base=base * mv)
         if cr_k > 1.05:
             out["c_ref"] = cr_k
         return out

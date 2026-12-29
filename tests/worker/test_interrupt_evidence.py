@@ -223,15 +223,16 @@ class SchedulingParityTest(UnitBase, SmallTest):
         lane = dict(key="q", kind="queue", project="p", since=now, jobs=[spec], par=1, run=[], hosts=["t", "u"], allowed=None)
         snap = w.snapshot({}, now=now)
         placed = m.place(dict(spec, key="q", project="p", allowed=None), snap, now)
-        single = m.simulate(now, snap, [lane], set(), cut=(now + 1800, False))
-        shared = m.backlog_sched(now, [lane], {h: view((0, 40), cut=(30, False)) for h in lane["hosts"]})
+        single = m.simulate(now, snap, [lane], set(), cut=(now + 18000, False))
+        shared = m.backlog_sched(now, [lane], {h: view((0, 40), cut=(300, False)) for h in lane["hosts"]})
         self.assertTrue(placed[0] and single[0] and shared[0])
         share = w.share_pair(now, m.POLICY)
         self.assertGreater(share[0]["p"], 0)
         self.assertGreater(share[1]["p"], 0)
-        return est, d, m.cut_min(spec), placed, single, shared, share
+        self.assertEqual(m.cut_min(spec), 300 if rows[-1].get("stop_reason") else (3 if resets else 12))
+        return est, {k: v for k, v in d.items() if not k.startswith("cut")}, placed, single, shared, share
 
-    def test_long_interruption_is_only_evidence(self):
+    def test_long_interruption_only_changes_cut(self):
         now = self.hosts.freeze(1_000_000)
         self.cards(40000)
         ok = usage_row("step", "p", now - 20600, now - 20000, gpu="A", est_min=2)

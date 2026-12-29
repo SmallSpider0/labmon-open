@@ -331,7 +331,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if (not kinds or "deadline" in kinds) and not _C.is_hold(r.get("name")) and any(o["kind"] == "deadline" and o.get("at") for o in ovr):
             dur = self.req_dur(r, src=True, cut=True)
         block = self.guest_block() if not lasting and (not kinds or "guest" in kinds) and self.guest() else None
-        return _S.override_reason(ovr, r, _C.time.time() if now is None else now, kinds, dur, block, forecast=lasting)
+        known = dur[0] is not None and self.req_dur(r) is not None
+        return _S.override_reason(ovr, r, _C.time.time() if now is None else now, kinds, dur, block, forecast=lasting, known=known)
 
     def _arm_kill(self, j, requeue, actor, now, kind, *, mono_now=None):
         """登记终止/清理宽限状态（全仓唯一构造入口，stop_job/void_job/begin_kill 共用），供 poll_kills 在 KILL_GRACE_S 后自动升级 SIGKILL（#889/#1171）。"""
@@ -1672,7 +1673,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                # 运行期间同卡、同机有没有别的任务或进程：计时结果据此核对是否真的独占
                # void 只记重排了的作废（成组的作废记失败，不带 void：依赖与看板据此认失败）
                "with_gpu": u.get("with_gpu", []), "with_host": u.get("with_host", []), "void": j.get("void") if requeue else None,
-               # 估时与 GPU 型号给 duration 算 实际/估时；停下重排的（暂停、作废、被挤掉）只跑了一段，不进时长
+               # 停下重排的行不进成功估时，只有租约中断的实跑分钟数可作截止下界。
                "est_min": j.get("est_min"), "gpu": gpu_main,
                **({"gpu_models": gmc} if len(gmc) >= 2 else {}),
                "ngpu": limit, "cards": cards, "gpu_s": gpu_s,
@@ -2634,7 +2635,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if _P.per_host_full(q.get("per_host"), q.get("_claimed_by", {}).get(h, 0)):
                 continue
             if not _FC.host_can_hold(st, q["shared"], project, list_pk, r.get("name"),
-                                     now=now, dur_min=r.get("cut"), joint_q=q, admit_min=r.get("admit_min"), scratch=x.get("scratch")):
+                                     now=now, dur_min=r.get("cut"), known=r.get("dur") is not None, joint_q=q, admit_min=r.get("admit_min"), scratch=x.get("scratch")):
                 continue
             pt = st["t"]
             if h not in peer_snaps:
@@ -2776,7 +2777,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             r_dur = r["cut"] if "cut" in r else self.req_dur(r, cut=True)
             peers_ok = [h for h, st in sorted((self.peer_st or {}).items())
                         if h not in self.gone and not _P.per_host_full(q.get("per_host"), q.get("_claimed_by", {}).get(h, 0))
-                        and _FC.host_can_hold(st, pid, proj, list_pk, r["name"], now=now, dur_min=r_dur, joint_q=q, admit_min=r.get("admit_min"), scratch=r.get("scratch"))]
+                        and _FC.host_can_hold(st, pid, proj, list_pk, r["name"], now=now, dur_min=r_dur, known=r.get("dur") is not None,
+                                              joint_q=q, admit_min=r.get("admit_min"), scratch=r.get("scratch"))]
             if not peers_ok and not q.get("joint"):
                 continue                          # 单机池或无其他健康候选：本机直接承接，零模拟开销
             x = self.as_job(r)
@@ -3693,7 +3695,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                      **({"ram_oom_until": round(self.ram_oom_until)} if (getattr(self, "ram_oom_until", 0.0) or 0.0) > now else {})},
             "queues": [{"root": q["root"], "jobs": q["jobs"], "gpus": q["gpus"], "project": q["project"], "stop": q["stop"],
                         "empty": q.get("empty", False), "sleeping": bool(q.get("sleeping")), "empty_since": q.get("empty_since"),
-                        "added_t": q.get("added_t"), "dur": self.durs.get(q["key"], {}),
+                        "added_t": q.get("added_t"), "dur": {n: d for n, d in self.durs.get(q["key"], {}).items() if d["min"] is not None},
                         "per_host": q.get("per_host"), "par": q.get("par") or 1} for q in queues if not q.get("shared")],   # 清单声明的并行数（list_par，#147）：看板车道写“并行 k/N”
             # 这台在消费的本池共享清单（#581）：不是这台的登记（登记在池的 shared/），不进 queues，免得看板当成落到这台的池清单去搬
             # take：这台领不领这条（有要领的行、没被持久的临时指令挡住）：积压推演机只派给领的台，逐行能不能放由 place 判（#671 PR2）；

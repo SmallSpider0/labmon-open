@@ -1823,23 +1823,34 @@ def admit_keys(r):
                 yield k
 
 
-def add_admit_sample(groups, h):
-    """只收明确归属的成功实测，乱序追加仍按结束时刻保留最近窗口。"""
+def sample_end(h):
+    """可归属、有效的实跑样本结束时间。成功与中断分别判定。"""
     m = h.get("min")
-    if not (_fin(m) and m > 0 and ran_ok(h) and h.get("name") and h.get("project")) or any(
+    if not (_fin(m) and m > 0 and h.get("name") and h.get("project")) or any(
             h.get(k) for k in ("fenced", "void", "oom")) or is_hold(h["name"]):
-        return
+        return None
+    t = h.get("t1") or h.get("e") or 0
+    return t if _fin(t) else None
+
+
+def keep_recent(rows, t, value):
+    """按结束时刻保留最近 HIST_N 次，允许乱序追加。"""
+    i = len(rows)
+    while i and rows[i-1][0] > t:
+        i -= 1
+    rows.insert(i, (t, value))
+    if len(rows) > HIST_N:
+        rows.pop(0)
+
+
+def add_admit_sample(groups, h):
+    """只收明确归属的成功实测，返回该次成功的结束时刻。"""
+    t = sample_end(h) if ran_ok(h) else None
+    if t is None:
+        return None
     for k in admit_keys(h):
-        rows = groups.setdefault(k, [])
-        t = h.get("t1") or h.get("e") or 0
-        if not _fin(t):
-            continue
-        i = len(rows)
-        while i and rows[i-1][0] > t:
-            i -= 1
-        rows.insert(i, (t, m))
-        if len(rows) > HIST_N:
-            rows.pop(0)
+        keep_recent(groups.setdefault(k, []), t, h["min"])
+    return t
 
 
 def admit_minutes(groups, r, deps=None):
@@ -1991,10 +2002,10 @@ def renew_resume(overrides, window):
         return window[1]
 
 
-def cut_block(t, cut, minutes):
-    """截止用的分钟数已含余量；恰好跑完允许，已到截止时刻不再启动。"""
+def cut_block(t, cut, minutes, *, known=True):
+    """恰好跑完允许。只有实跑下界时，仍须满足截止对已知估时的要求。"""
     at, allow = cut
-    return t >= at or (not allow if minutes is None else not fits_before(t, minutes, at, 1))
+    return t >= at or (not allow and (not known or minutes is None)) or (minutes is not None and not fits_before(t, minutes, at, 1))
 
 
 def target_pause_view(rule, own):
@@ -2027,7 +2038,7 @@ def override_code(hit):
         return "pool_pause" if hit["kind"] == "target_pause" else hit["kind"]
 
 
-def override_hit(overrides, project, now, minutes=None, *, kinds=None, guest_block=None, shared=None,
+def override_hit(overrides, project, now, minutes=None, *, known=True, kinds=None, guest_block=None, shared=None,
                  skip_deadline=False, forecast=False):
     """返回首条阻挡指令。保留不同指令间的位置，截止之间按时刻、严格者优先；now=None 跳过截止（占位）。"""
     overrides = tuple(overrides)
@@ -2052,7 +2063,7 @@ def override_hit(overrides, project, now, minutes=None, *, kinds=None, guest_blo
             if deadlines is None:
                 deadlines = iter(sorted((x for x in overrides if x.get("kind") == k and x.get("at")), key=_deadline))
             dl = next(deadlines)
-            if cut_block(now, _deadline(dl), minutes):
+            if cut_block(now, _deadline(dl), minutes, known=known):
                 return dl
 
 

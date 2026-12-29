@@ -810,7 +810,7 @@ def consumer_list(st, q, host):
     return row
 
 
-def host_can_hold(st, pid, project, list_pk=None, name=None, *, now=None, dur_min=_UNSET, joint_q=None, admit_min=None, scratch=0.0):
+def host_can_hold(st, pid, project, list_pk=None, name=None, *, now=None, dur_min=_UNSET, known=True, joint_q=None, admit_min=None, scratch=0.0):
     """共有算力池/域单点预约排空（#798/#908）的候选主机资格唯一判定：
     主机状态 st 健康且正在消费来源 pid 下项目 project 的共享清单、已报 shared_room，无满盘闸门（disk_gate）、
     内存闸门（gate）、借用整机退让（guest.block）或挡住该项目的持久临时指令（drain / pause / guest target / 已过或不足以跑完的 deadline），
@@ -849,7 +849,7 @@ def host_can_hold(st, pid, project, list_pk=None, name=None, *, now=None, dur_mi
             return False
         if dur_min is _UNSET or (not t_ref and dur_min is not None):
             dur_min = 0
-        if _P.cut_block(t_ref, cut, dur_min):
+        if _P.cut_block(t_ref, cut, dur_min, known=known):
             return False
     if list_pk:
         for sl in st.get("shared_lists") or ():
