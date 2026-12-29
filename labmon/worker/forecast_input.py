@@ -463,6 +463,21 @@ def _backlog_share(worker, now, pol, speers) -> Optional[dict]:
                 wait=worker.peer_wait_projs(expanded), hist=_share_signatures(pool))
 
 
+def _missing_files(worker, wait, queues, speers):
+    """只带上准入已经检查出的缺文件行，不重扫磁盘，也不传文件名。"""
+    missing = {(_C.lane_key(r), r["name"]): [worker.host] for r in wait if r.get("miss")}
+    for q in queues:
+        for h in speers[q["key"]]:
+            if h == worker.host:
+                continue
+            for r in worker.peer_st[h].get("waiting") or ():
+                if (r.get("miss") and r.get("name") and r.get("project") == q["project"]
+                        and r.get("root") and r.get("queue") and _P.same_list(q, r["root"], r["queue"])
+                        and (not q.get("joint") or (r.get("joint") == q["key"] and r.get("generation") == q["generation"]))):
+                    missing.setdefault((q["key"], r["name"]), []).append(h)
+    return {k: tuple(sorted(v)) for k, v in missing.items()}
+
+
 def _forecast_samples(worker, queues, wait, now, pol):
     """采集主机门控、共享清单与份额。每份认领同时用于比较和排除已认领行。"""
     running = worker.running
@@ -515,6 +530,7 @@ def _forecast_samples(worker, queues, wait, now, pol):
                     (_P.file_sig(q["jobs_path"]), _P.file_sig(q["state"])) if q.get("_proxy") else None)
                    for q in all_sh_qs)
     events = {
+        "missing_files": _missing_files(worker, wait, all_sh_qs, speers),
         "host_pref": frozenset(q["key"] for q in all_sh_qs if q.get("joint")
                                and worker.host_pref_enabled(q, pol, now, speers[q["key"]])),
         "joint_wait": tuple(sorted((h, w["joint"], w["name"], w["wait_pool"])
@@ -599,6 +615,7 @@ def _forecast_plan_key(fc, pending=None):
         return _plan_sample((pa or {}).get("wait"), wait_next, k, r["dur"], RUN_TOT_PLAN_STEP_M)
 
     key: dict = {
+        "missing_files": fc.events.get("missing_files", {}),
         "pool_ledgers": (),
         "host_pref": fc.events.get("host_pref", frozenset()),
         "missing_joint": fc.events.get("missing_joint", False),
@@ -919,7 +936,7 @@ def _expand_forecast(w, fc, queues, wait, ctx, resume):
     reg = base["reg"]
     held = {_C.lane_key(r) for r in wait if r["held"] for h in [w.override_hit(r, lasting=True, now=now, pol=pol)]
             if h and not (h[0] == "deadline" and (resume or ((r.get("q") or {}).get("par") or 1) > 1))}
-    ctx = dict(ctx, claims=fc.claims, requests={r["key"]: r for r in fc.requests})
+    ctx = dict(ctx, claims=fc.claims, requests={r["key"]: r for r in fc.requests}, missing_files=fc.events["missing_files"])
     lanes = w._forecast_collect_queues(queues, wait, now, pol, held, ctx, bool(ctx["g_whole"] and reg and reg[4]))
     qs, shl = lanes[:2]
     for k, lane in shl.items():

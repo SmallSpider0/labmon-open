@@ -331,21 +331,30 @@ class ForecastMixin:
 
     @staticmethod
     def _shared_wait(shl, book, waits):
-        blog = {(q["project"], x["name"]) for q in shl.values() for x in q["jobs"]}
+        # 只为确实依赖共享任务的本机预订展开上游，避免给整条共享长链构造传递闭包。
+        local = {(e["project"], e["name"]): {(p, n) for p, n, _ in waits.get((e["key"], e["name"])) or ()} for e in book}
+        if not any(local.values()):
+            return {}
         up = {(q["project"], x["name"]): {(p, n) for p, n, _ in _DP.dep_keys(x, q["project"])} for q in shl.values() for x in q["jobs"]}
-        up.update({(e["project"], e["name"]): {(p, n) for p, n, _ in waits.get((e["key"], e["name"])) or ()} for e in book})
-        wait = {k: ds & blog for k, ds in up.items()}
-        grow = True
-        while grow:
-            _check_budget()
-            grow = False
-            for k, ds in up.items():
+        blog = set(up)
+        if not any(ds & blog for ds in local.values()):
+            return {}
+        up.update(local)
+        wait = {}
+        for k, ds in local.items():
+            if not ds or k in blog:
+                continue
+            seen, stack = set(), list(ds)
+            while stack:
                 _check_budget()
-                more = set().union(*(wait.get(d, ()) for d in ds)) - wait[k]
-                if more:
-                    wait[k] |= more
-                    grow = True
-        return {k: sorted([p, n] for p, n in v) for k, v in wait.items() if v and k not in blog}
+                d = stack.pop()
+                if d not in seen:
+                    seen.add(d)
+                    stack.extend(up.get(d, ()))
+            shared = seen & blog
+            if shared:
+                wait[k] = sorted([p, n] for p, n in shared)
+        return wait
 
     def _private_refs(self, shl, priv_qs, dead_deps):
         if not priv_qs:
@@ -799,7 +808,14 @@ class ForecastMixin:
                     ix = _S.hist_index(self.hist, getattr(self, "hist_resets", None), dur=True)
                     minutes = _P.admit_minutes(ix.admit, dict(h, project=q["project"], name=n))
                 hints = dict(h, q=q, admit_min=max(minutes or 0, h.get("admit_min") or 0, h.get("est_min") or 0) or None)
-                jobs.append(self.job_spec(n, hints, est_r, dur_r, dk_r, cut_r, v_tail=_vtail_for(n, h), c_ref=cr_r))
+                job = self.job_spec(n, hints, est_r, dur_r, dk_r, cut_r, v_tail=_vtail_for(n, h), c_ref=cr_r)
+                missing = ctx["missing_files"].get((k, n))
+                if missing:
+                    if q.get("shared"):
+                        job["miss_hosts"] = missing
+                    else:
+                        job["miss"] = "缺依赖文件"
+                jobs.append(job)
             par, wpar, allowed, gpar, gpar_until, gpar_empty, par_lvl = q.get("par") or 1, None, q["gpus"], None, None, False, 0
             if par > 1 and not is_prx:
                 if cur and shut and throttled:

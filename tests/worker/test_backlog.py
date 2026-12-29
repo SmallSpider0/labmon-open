@@ -473,7 +473,7 @@ class BacklogSchedTest(UnitBase, SmallTest):
         got, stuck = self.sched([{"key": "q", "par": 3, "jobs": [row("j1", 60, vram=30.0), row("j2", 30, vram=30.0, deps=["j1"]),
                                                                   row("h", None, hold=True, deps=["j2"]), row("j3", 30, vram=30.0)]}],
                                 {"a": view((0, 40), (0, 40))})
-        self.assertEqual(got, {"j1": (0, 60), "j2": (60, 90), "h": (90, 90), "j3": (60, 90)})   # 等依赖的行占着窗口（同 simulate 与认领）
+        self.assertEqual(got, {"j1": (0, 60), "j2": (60, 90), "h": (90, 90), "j3": (0, 30)})   # 等依赖的行让出窗口，独立行当场开跑
         od = {}
         got, stuck = self.sched([{"key": "q", "jobs": [row("j2", 30, deps=["x"])]}], {"a": view((0, 40))}, dead={("pa", "x")}, on_dep=od)
         self.assertEqual(got, {})

@@ -888,25 +888,18 @@ def next_jobs(q, busy=(), rows=None, skip_dead=None, return_dead=False, blocked=
     return (out, reports) if return_dead else out
 
 
-def pick_window_indices(indices, jobs, project, par, cap, dead_deps=None, blocked=None):
-    """两种精确推演共用下标选择。尚未接入事件就绪状态，普通等待仍由推演处理。"""
+def pick_window_indices(indices, jobs, project, par, cap, dead_deps=None, blocked=None, waiting=None):
+    """推演按下标复用真放行选窗。已按依赖建好索引且无额外策略时直接取前缀。"""
     n = max(0, int(cap))
-    if (par or 1) <= 1 or not (dead_deps or blocked):
+    if (par or 1) <= 1 or not (dead_deps or blocked or waiting):
         return list(indices[:n]), None
     win, first_dead = [], None
-    for i in indices:
-        if blocked and blocked(jobs[i]):
-            continue
-        if dead_deps and (project, jobs[i]["name"]) in dead_deps:
-            if first_dead is None:
-                first_dead = i
-            continue
-        if len(win) < n:
+    items = ((i, jobs[i]) for i in indices)
+    for i, _, kind, _ in window_candidates(items, project, par, n, dead_deps, blocked, waiting):
+        if kind == "ready":
             win.append(i)
-            if len(win) >= n:
-                break
-        else:
-            break
+        elif kind == "dead" and first_dead is None:
+            first_dead = i
     return win, first_dead
 
 

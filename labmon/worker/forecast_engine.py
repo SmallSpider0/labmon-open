@@ -1,5 +1,6 @@
 """推演：单机事件模拟、阻塞归因与依赖推进。"""
 import bisect
+import heapq
 import math
 from . import common as _C
 from . import crash as _CR
@@ -102,6 +103,106 @@ def _resume_at(snapshot, lane, now, pool=None):
     return now
 
 
+class _LaneWindow:
+    """下标始终指向原清单。串行保留全部行，只在队首复核依赖。"""
+
+    def __init__(self, par):
+        self.par = par
+        self.ready, self.dk, self.pending = [], [], {}
+        self.met = {}
+        self.first_dead = None
+
+    def blocked(self):
+        return min(self.pending) if self.pending else self.first_dead
+
+
+class _DepWindows:
+    """一次推演共用一份反向索引。事件到时才解锁，拼卡改期后旧事件失效。"""
+
+    def __init__(self, lanes, now, ends, dead, dset):
+        self.t, self.ends, self.dead, self.dset = now, ends, dead, dset
+        self.lanes, self.downstream, self.events = {}, {}, []
+        self.seq = 0
+        self.wake = None
+        # 本轮待排上游只能由本轮放行写入完成时间，不能沿用上轮的排期。
+        for q in lanes:
+            for job in q["jobs"]:
+                ends.pop((q["project"], job["name"]), None)
+            for name in q.get("_priv_nms") or ():
+                ends.pop((q["project"], name), None)
+        for q in lanes:
+            self.lanes[q["key"]] = _LaneWindow(q.get("par") or 1)
+            for job in q["jobs"]:
+                self.add(q, job)
+
+    def add(self, q, job):
+        lane = self.lanes[q["key"]]
+        i = len(lane.dk)
+        keys = _DP.dep_keys(job, q["project"])
+        lane.dk.append(keys)
+
+        def waiting(project, row):
+            for edge in keys:
+                end = _DP.dep_end((edge,), 0, self.ends, self.dead)
+                if end is not None and end <= self.t:
+                    lane.met[i] = max(lane.met.get(i, 0), end)
+                    continue
+                key = edge[:2]
+                if key not in self.downstream and end is not None:
+                    self._event(key, end)
+                self.downstream.setdefault(key, []).append((lane, i))
+                lane.pending[i] = lane.pending.get(i, 0) + 1
+            return i in lane.pending
+
+        ready, dead = _Q.pick_window_indices([i], q["jobs"], q["project"], lane.par, 1, self.dset, waiting=waiting)
+        lane.ready.extend(ready)
+        if lane.first_dead is None:
+            lane.first_dead = dead
+
+    def ready_at(self, lane, i, since):
+        """并行只读取已解锁的行，多上游任务受资源阻挡时不必反复遍历依赖。"""
+        if not lane.dk[i]:
+            return None
+        if lane.par == 1:
+            return _DP.dep_end(lane.dk[i], since, self.ends, self.dead)
+        return max(since, lane.met[i])
+
+    def _event(self, key, end):
+        self.seq += 1
+        heapq.heappush(self.events, (end, self.seq, key))
+
+    def set_end(self, key, end):
+        self.ends[key] = end
+        if key in self.downstream and end is not None:
+            self._event(key, end)
+
+    def advance(self, t):
+        self.t = t
+        while self.events and self.events[0][0] <= t:
+            at, _, key = heapq.heappop(self.events)
+            if self.ends.get(key) != at:
+                continue
+            for lane, i in self.downstream.pop(key, ()):
+                lane.pending[i] -= 1
+                if not lane.pending[i]:
+                    del lane.pending[i]
+                    lane.met[i] = at
+                    bisect.insort(lane.ready, i)
+
+    def schedule(self, push):
+        # 外部依赖可能没有本机资源释放事件。只向公共时钟登记最近一次唤醒。
+        if self.events and self.events[0][0] != self.wake:
+            self.wake = self.events[0][0]
+            push(self.wake)
+
+    def fluid_limit(self, horizon):
+        """等待行和就绪行交错时逐事件重选。整条车道都在等时，其他车道最多推进到最近的解锁点。"""
+        for w in self.lanes.values():
+            if w.par > 1 and w.ready and (w.pending or w.dk[w.ready[0]]):
+                return self.t
+        return min(horizon, self.events[0][0]) if self.events else horizon
+
+
 class _SimRunner:
     """单机混合推演状态机（近景精确 DES + 远景流体批聚合，#920）。"""
 
@@ -137,13 +238,11 @@ class _SimRunner:
                                                     mem={"oom_kill": S.get("oom_kill")} if S.get("oom_kill") is not None else None,
                                                     skip_local=bool(S.get("ram_oom_cool")) or _S.ram_in_oom_cool(S, now)))
         self.dset = _sim_dead_deps(queues, self.ends, dead, dead_deps)
-        self.out, self.freed, self.last, self.blocked, self.dead_blocked, self.late_blocked = [], [], {}, {}, {}, {}
+        self.out, self.freed, self.last, self.blocked = [], [], {}, {}
         self.gstuck, self.stuck_res = {}, {}
-        self.put = {q["key"]: set() for q in queues}
         self.row_since = {q["key"]: {} for q in queues}
         self.base_rs_map = {q["key"]: dict(q["row_since"]) if isinstance(q.get("row_since"), dict) else None for q in queues}
         self.init_done = False
-        self.dead_idx = {q["key"]: {i for i, x in enumerate(q["jobs"]) if (q.get("par") or 1) > 1 and (q["project"], x["name"]) in self.dset} for q in queues}
         self.init_unk_n = sum(1 for y in S["jobs"] if not y.get("hold") and y.get("est_end"))
         self.init_ext_n = max(int(S.get("ext_n") or 0), 1 if (S.get("_ext_reg") and S["_ext_reg"][4]) else 0)
         self.r_wait, self.r_caps, self.r_fair, self.r_cut = set(), {}, {}, set()
@@ -155,10 +254,13 @@ class _SimRunner:
         self.t, self.prev_t, self.prev_contended = now, now, False
         self.push_fn, self.rest, self.first_tick = None, (), True
         self._init_live_jobs()
+        self.deps = _DepWindows(queues, now, self.ends, dead, self.dset)
 
     def _init_live_jobs(self):
         S, now, live_out, _ext_adj = self.S, self.now, self.live_out, self._ext_adj
         for y in S["jobs"]:
+            if y.get("project") and y.get("name"):
+                self.ends.setdefault((y["project"], y["name"]), y.get("t1"))
             y["_fair_key"] = _P.fair_project(self.pol, y.get("project"), y.get("fair_owner"))
             if not _S.same_source(y, self.pol) or not _P.fair_chargeable(self.pol, y.get("project"), y, legacy=True):
                 # 仅清推演副本的份额，绑卡与资源占用保留到任务结束。
@@ -261,7 +363,7 @@ class _SimRunner:
         return u
 
     def _sync_ps_sim(self, y, new_t1, new_vrel_t):
-        _ps_apply_t1(y, new_t1, new_vrel_t, self.ends, ends_at=self.ends_at, live_out=self.live_out)
+        _ps_apply_t1(y, new_t1, new_vrel_t, self.deps.set_end, ends_at=self.ends_at, live_out=self.live_out)
         self.smemo.clear()
         if self.push_fn is not None:
             for ts_p in (new_t1, new_vrel_t):
@@ -269,13 +371,14 @@ class _SimRunner:
                     self.push_fn(ts_p)
 
     def _launch(self, r, cs):
-        S, t, ends, dead, book = self.S, self.t, self.ends, self.dead, self.book
+        S, t, book = self.S, self.t, self.book
+        window = self.deps.lanes[r["lane"]]
+        dk = window.dk[r["_i"]]
         d = dur_on(r, S, cs, cache=self.ps_cache)
         e = {"key": r["key"], "lane": r["lane"], "_i": r["_i"], "name": r["name"], "project": r["project"], "t0": t,
              "gpus": [c["uuid"] for c in cs],
-             "t1": _DP.dep_end(_DP.dep_keys(r), t, ends, dead) if r["hold"] and _DP.dep_keys(r) else t + d * 60 if d is not None else None,
+             "t1": _DP.dep_end(dk, t, self.ends, self.dead) if r["hold"] and dk else t + d * 60 if d is not None else None,
              "after": [f for f in self.freed][:3] if t > r["since"] else [], **({"gang": r["gang"]} if r.get("gang") else {})}
-        ends[(r["project"], r["name"])] = e["t1"]
         yj = _S.apply_charge(r, pol=self.pol, S=S, cs=cs, t=t, end=e["t1"])
         if yj.get("fair_charge") is False:
             yj["cards"] = 0.0
@@ -293,19 +396,20 @@ class _SimRunner:
         S["jobs"].append(yj)
         self.out.append(e)
         self.ends_at.append(e["t1"])
-        self.put[r["lane"]].add(r["_i"])
+        window.ready.remove(r["_i"])
         _ps_launch_hook(yj, r, cs, S["jobs"], t, e["t1"], None, self.ps_cache, self._sync_ps_sim)
         if book is not None and yj.get("_ps"):
             yj["_book"]["_ps_d0"] = float(yj["_ps"][2])
         adj = self._ext_adj.get((r["key"], r["name"])) if self._ext_adj else None
         if adj and adj[0] is not None and adj[0] > t and not r["hold"]:
-            e["t1"] = yj["t1"] = self.ends_at[yj["_ea_i"]] = ends[(r["project"], r["name"])] = adj[0]
+            e["t1"] = yj["t1"] = self.ends_at[yj["_ea_i"]] = adj[0]
             if adj[1] is not None and yj.get("reclaim"):
                 for ev in yj["reclaim"]:
                     if ev[1] == "vram":
                         ev[0] = adj[1]
                         break
             yj.pop("_ps", None)
+        self.deps.set_end((r["project"], r["name"]), e["t1"])
         if self.push_fn is not None:
             for ts_p in ([e["t1"]] if e["t1"] is not None else []) + [ev[0] for ev in (yj.get("reclaim") or ())]:
                 self.push_fn(ts_p)
@@ -474,6 +578,7 @@ class _SimRunner:
 
     def _collect_reqs(self, push):
         t, S = self.t, self.S
+        self.deps.advance(t)
         busy, reqs = {}, []
         for y in S["jobs"]:
             busy[y.get("lane") or y["key"]] = busy.get(y.get("lane") or y["key"], 0) + 1
@@ -488,7 +593,8 @@ class _SimRunner:
             eff_gpar = q.get("gpar") if gactive else None
             eff_gpar_empty = bool(gactive and q.get("gpar_empty"))
             eff_allowed = q["allowed"]
-            has_live = len(self.put[k]) + len(self.dead_idx[k]) < len(q["jobs"])
+            window = self.deps.lanes[k]
+            has_live = bool(window.ready or window.pending)
             if gu is not None and t < gu and (q.get("wpar") or q.get("gpar") or q.get("gpar_empty")) and has_live:
                 push(gu)
             xb = sum(1 for e in q.get("ext") or () if e is None or e > t)
@@ -496,18 +602,14 @@ class _SimRunner:
                 for e in q.get("ext") or ():
                     if e is not None and e > t:
                         push(e)
-            rem = [i for i in range(len(q["jobs"])) if i not in self.put[k]]
             win_par = par_q if (eff_gpar_empty and eff_wpar is not None) else (eff_wpar or par_q)
             def blocked(job):
                 return _P.job_block(self.pol, job, q["project"], q)
             limited = _P.job_policy(self.pol, q).get("max_job_min") or self.pol.get("job_limit_error")
-            win, first_dead = _Q.pick_window_indices(rem, q["jobs"], q["project"], par_q, win_par - busy.get(k, 0) - xb,
-                                                      self.dset, blocked if limited else None)
-            if first_dead is not None and k not in self.dead_blocked:
-                self.dead_blocked[k] = dict(q["jobs"][first_dead], project=q["project"])
+            win, _ = _Q.pick_window_indices(window.ready, q["jobs"], q["project"], par_q, win_par - busy.get(k, 0) - xb,
+                                             blocked=blocked if limited else None)
             if win:
                 self.blocked.pop(k, None)
-                self.late_blocked.pop(k, None)
             base_rs = self.base_rs_map[k]
             for i in win:
                 r_job = q["jobs"][i]
@@ -524,17 +626,19 @@ class _SimRunner:
                          gpar_empty=bool(eff_gpar_empty and eff_wpar is not None),
                          **({"cap_new": True} if q.get("cap_new") else {}))
                 r["charge"] = _S.charge_hours(r["cards"], r["dur"])
-                d = _DP.dep_end(_DP.dep_keys(r), rs, self.ends, self.dead) if _DP.dep_keys(r) else None
-                if _DP.dep_keys(r) and d is None:
+                dk = window.dk[i]
+                d = self.deps.ready_at(window, i, rs)
+                if dk and d is None:
                     self.blocked.setdefault(k, r)
                 elif d is not None and d > t:
                     if d > self.now + self.horizon:
-                        self.late_blocked.setdefault(k, r)
+                        self.blocked.setdefault(k, r)
                     push(d)
                 else:
                     if d is not None:
                         self.row_since[k][i] = r["since"] = max(rs, d)
                     reqs.append(r)
+        self.deps.schedule(push)
         self.init_done = True
         return reqs
 
@@ -582,7 +686,7 @@ class _SimRunner:
                         self._launch(h["x"], h["cards"])
                 else:
                     push(g["at"])
-            if not any(len(self.put[q["key"]]) + len(self.dead_idx[q["key"]]) < len(q["jobs"]) for q in self.queues) and not _ps_needs_clock(S["jobs"], t):
+            if not any(w.ready or w.pending for w in self.deps.lanes.values()) and not _ps_needs_clock(S["jobs"], t):
                 return False
             if self.cap_until:
                 for cu in self.cap_until.values():
@@ -600,12 +704,14 @@ class _SimRunner:
         if (not FLUID_ENABLED or t - self.now < _C.FLUID_NEAR_S or len(self.out) < _C.FLUID_NEAR_EV
                 or self.gangs or S.get("holds") or S.get("gholds") or self._ext_adj):
             return None
+        t_mile = self.deps.fluid_limit(min(float(self.now + self.horizon), S.get("renew_resume", float("inf"))))
+        if t_mile <= t:
+            return None
         if any(y.get("hold") or _rel_t1(y) is None or y.get("_uf_init") or "_cc_init" in y for y in S["jobs"]):
             return None
         rp = S.get("_ext_reg")
         if rp and rp[4] and t < rp[0]:
             return None
-        t_mile = min(float(self.now + self.horizon), S.get("renew_resume", float("inf")))
         if rp and rp[0] > t:
             t_mile = min(t_mile, float(rp[0]))
         for cu in (self.cap_until or {}).values():
@@ -622,8 +728,8 @@ class _SimRunner:
         fl_rem, fl_spec = {}, {}
         for q in self.queues:
             k = q["key"]
-            rem = [i for i in range(len(q["jobs"])) if i not in self.put[k] and i not in self.dead_idx[k]]
-            if not rem or k in self.blocked or k in self.dead_blocked or k in self.gstuck:
+            rem = self.deps.lanes[k].ready
+            if not rem or k in self.blocked or k in self.gstuck:
                 continue
             if self.resume and t < self.resume[k]:
                 t_mile = min(t_mile, self.resume[k])
@@ -650,11 +756,11 @@ class _SimRunner:
             r0 = q["jobs"][rem[0]]
             if _P.job_block(pol, r0, q["project"], q):
                 return None
-            dk0 = _DP.dep_keys(r0, q["project"])
-            if dk0:
-                d0 = _DP.dep_end(dk0, self.row_since[k].get(rem[0], q["since"]), self.ends, self.dead)
+            window = self.deps.lanes[k]
+            if window.dk[rem[0]]:
+                d0 = self.deps.ready_at(window, rem[0], self.row_since[k].get(rem[0], q["since"]))
                 if d0 is not None and d0 > t:
-                    t_mile = min(t_mile, float(d0))
+                    t_mile = min(t_mile, d0)
                 continue
             if not _fluid_job_ok(r0, q["project"], self.dep_targets, self.sim_live_ram):
                 if self.stuck_res.get(k, True):
@@ -735,7 +841,7 @@ class _SimRunner:
                      "t0": t0_j, "gpus": [c["uuid"] for c in cs], "t1": t1_j, "after": []}
                 self.out.append(e)
                 self.ends[(q["project"], r["name"])] = t1_j
-                self.put[lid].add(idx_j)
+                self.deps.lanes[lid].ready.remove(idx_j)
                 pr_l = dom_info[fl_spec[lid][0]][2]
                 if book is not None:
                     book.append(dict(e, **_S.acct_job(dict(r, key=rk, lane=lid, project=q["project"], cards=pr_l["cards"]), cs, t0_j, t1_j, S["cpu_cap"], _S.snap_ngpus(S))))
@@ -767,7 +873,7 @@ class _SimRunner:
                 self.out.append(e)
                 self.ends_at.append(t1_j)
                 self.ends[(q["project"], r["name"])] = t1_j
-                self.put[lid].add(idx_j)
+                self.deps.lanes[lid].ready.remove(idx_j)
                 push(t1_j)
                 if self.cuse0 is not None and fl_cont and q["project"] and pr_l["cards"] > 0 and t_jump > max(t, t0_j):
                     self.sim_cacc.add(q["project"], pr_l["cards"], max(t, t0_j), t_jump, t_jump)
@@ -897,16 +1003,20 @@ class _SimRunner:
         unknown = "、".join(y["name"] for y in never.values() if not y["hold"])
         stuck = {}
         for q in self.queues:
-            if len(self.put[q["key"]]) >= len(q["jobs"]):
-                continue
             k = q["key"]
-            y, b, g = never.get(k), self.blocked.get(k) or self.dead_blocked.get(k) or self.late_blocked.get(k), self.gstuck.get(k)
+            window = self.deps.lanes[k]
+            bi = window.blocked()
+            if not window.ready and bi is None:
+                continue
+            y, b, g = never.get(k), self.blocked.get(k), self.gstuck.get(k)
+            if bi is not None:
+                b = dict(q["jobs"][bi], project=q["project"])
             fallback = ("等 %s 腾出资源，它不知道要跑多久" % unknown if unknown and self.stuck_res.get(k)
                         else "推演到 %d 天后还没轮到" % (self.horizon / 86400) if hit_end
                         else "一直排不上，" + (self.last.get(k) or "原因不明"))
             stuck[k] = _stuck_reason(k, y, b, g, self.on_dep, b["project"] if b else q["project"], _DP.dep_keys(b) if b else (),
                                      ends=self.ends, dead=self.dead, dead_deps=self.dset, horizon_end=self.now + self.horizon,
-                                     ext_unk=(None in (q.get("ext") or ()) and not self.put[k]), fallback=fallback)
+                                     ext_unk=(None in (q.get("ext") or ()) and len(window.ready) == len(q["jobs"])), fallback=fallback)
         if self.reasons is not None:
             end_by = {}
             for e in self.out:
