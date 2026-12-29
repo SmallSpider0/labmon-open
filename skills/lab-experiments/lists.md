@@ -120,7 +120,8 @@ Every job must print `PROGRESS k/N` advancing with real steps inside its code (a
 ## Estimates: set by the session
 
 - `est_min` 按独占单卡的运行分钟数如实填写。worker 会参考历史调整预计时长。缺少 `est_min` 时不回填。
-- 如实填写 `vram=` 和 `ram=`。换用更大的模型时，显存需求和耗时仍在原量级才沿用原 `tag`，并按实际需求调高估值。收到 `ram_high:` 后及时调低排队任务的 `ram=`。OOM 后 worker 会调高该类任务的估值，排除代码问题后运行 `labmon queue retry`。
+- `vram=` 按单卡峰值如实填写。收到 `vram_high:` 后先核对后续阶段和同族历史，再下调未开跑同类变体的申报。联合清单还用它作为每卡准入下限，保留必要余量。
+- `ram=` 按实际需求填写，收到 `ram_high:` 后及时调低待跑行的申报。换用更大的模型时，显存需求和耗时仍在原量级才沿用原 `tag`，并按实际需求调高估值。OOM 后 worker 会调高该类任务的估值，排除代码问题后运行 `labmon queue retry`。
 - `cpus=`: follow `labmon worker status <host>` quota (not host `nproc`). Declare `cpus=` up front for multithreaded/DataLoader runs and read `$LABMON_CPUS` to prevent throttling. Prefer `$LABMON_ACCEL` (`cuda|mps|cpu`) for device selection. CPU-only jobs are capped and lowered in priority; never set `cpus=0`.
 
 ### 共有池单格时长

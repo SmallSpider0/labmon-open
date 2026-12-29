@@ -390,10 +390,19 @@ class AlertKeysUnificationTest(MediumTest):
                  "ram_fit": {"peak": 2.8, "ram": 24.0, "sug": 5, "by": "tag", "cls": "big_hint"}},
             ]}},
         ]}
+        for host in glob["hosts"]:
+            for r in host["status"]["running"]:
+                r["vram_fit"] = dict(by="tag", cls="big_hint", vram=24, peak=2)
+        glob["hosts"][0]["status"]["running"][0]["vram_fit"]["util_mean"] = 12
         probe_ok = {"t": t0, "gpu": [], "gpu_procs": [], "checks": [], "mounts": {}, "queues": {}}
         probes = {"h1": (probe_ok, None), "h2": (probe_ok, None)}
         with mock.patch.object(C.time, "time", return_value=t0):
             snap = C.build(cfg, probes, out_dir, {"ok": True, "since": None}, glob)
+        vf, = [a for a in snap["alerts"] if a["key"].startswith(("vram_high:", "gpu_low:"))]
+        self.assertEqual((vf["key"], vf["to"]), ("vram_high:tag:big_hint", "agent"))
+        for text in ("exp_s1", "exp_s2", "单卡 vram=24", "独用期间平均 GPU 利用率约 12%", "在跑任务不必停"):
+            self.assertIn(text, vf["msg"])
+        self.assertNotIn("other_s1", vf["msg"])
         ram_als = [a for a in snap["alerts"] if a["key"].startswith("ram_high:")]
         self.assertEqual(len(ram_als), 1)
         a = ram_als[0]
@@ -423,6 +432,9 @@ class AlertKeysUnificationTest(MediumTest):
         h2 = {"id": "h2", "label": "成员机 2", "ssh": "u@192.0.2.32", "transport": "ssh", "returned": None,
               "mounts": [], "checks": [], "shared": [], "worker_home": "/data/labmon"}
         glob = self._pool_snapshot(t0)
+        for host in glob["hosts"]:
+            r = host["status"]["running"][0]
+            r["vram_fit"] = dict(by="tag", cls=r["ram_fit"]["cls"], peak=1.5, vram=36)
         probe_h1 = {"t": t0, "gpu": [], "gpu_procs": [], "checks": [], "mounts": {}, "queues": {"l_pool": raw_q}}
         probe_h2 = {"t": t0, "gpu": [], "gpu_procs": [], "checks": [], "mounts": {}, "queues": {}}
 
@@ -452,6 +464,13 @@ class AlertKeysUnificationTest(MediumTest):
         self.assertIn("exp_s2", by2["ram_high:tag:pool_big"]["msg"])
         self.assertIn("cpu_high:tag:pool_big", by2)
         self.assertNotIn("ram_high:tag:stale_only", by2)
+        for alerts in (by1, by2):
+            vf = alerts["vram_high:tag:pool_big"]
+            self.assertEqual(vf["to"], "agent")
+            self.assertIn("exp_s1", vf["msg"])
+            self.assertIn("exp_s2", vf["msg"])
+            self.assertNotIn("利用率", vf["msg"])
+            self.assertNotIn("vram_high:tag:stale_only", alerts)
 
     def _pool_snapshot(self, t0):
         glob = {"hosts": [
@@ -540,10 +559,10 @@ class LockDeadAlertTest(MediumTest):
         out = self.d / "out"
         self.enterContext(mock.patch.dict(deploy.RUNNING, started=t - 86400))
         save_json(WT.state_file(out), {"wait_t": t - WT.WAIT_ALERT_GRACE_S - 1})
-        alerts = [C.alert(k + ":x", "agent", k) for k in ("ram_high", "cpu_high", "est_low", "cpu_low")]
+        alerts = [C.alert(k + ":x", "agent", k) for k in ("ram_high", "vram_high", "cpu_high", "est_low", "cpu_low")]
         snap = dict(alerts=alerts, lanes=[], jobs=[dict(id="a", status="running")])
         C._wait_gone({"id": "p"}, snap, out, t)
-        self.assertEqual([a["to"] for a in alerts], ["agent", "agent", "agent", "both"])
+        self.assertEqual([a["to"] for a in alerts], ["agent", "agent", "agent", "agent", "both"])
         self.assertEqual([k for k, _ in C.user_alerts(alerts, keys=True)], ["cpu_low:x"])
 
     def test_task_lease_whole_pool_and_execution_host(self):

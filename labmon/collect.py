@@ -96,13 +96,8 @@ if TYPE_CHECKING:
         sug: int
         room: NotRequired[dict]
 
-    class _RamFit(TypedDict):
-        peak: float
-        ram: float
-        sug: float
-
     _CpuFits = dict[tuple[str, str, str], list[tuple[dict, _CpuFit, str, str]]]
-    _RamFits = dict[tuple[str, str], list[tuple[dict, _RamFit, str, str]]]
+    _RamFits = dict[tuple[str, str], list[tuple[dict, dict, str, str]]]
 
 
 HERE = Path(__file__).resolve().parent
@@ -3288,6 +3283,7 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list[dict], glob_snap
     al_cfg, alerts, hstate = cfg["alerts"], snap["alerts"], state.setdefault("hosts", {})
     fits: _CpuFits = {}                                     # (how, 类按什么认, 类) → [(运行中任务, cpu_fit, 在哪, 哪台)]：cpu_low:、cpu_high: 跨主机合并（_cpu_fit_alerts）
     ram_fits: _RamFits = {}                                 # (类按什么认, 类) → [(运行中任务, ram_fit, 在哪, 哪台)]：ram_high: 跨主机合并（_ram_fit_alerts，#873）
+    vram_fits: _RamFits = {}
     spec_rates: dict[str, float] | None = None    # 仅在按时计费临时主机缺 cu_rate 时惰性查询近 30 天规格速率（S7，#726）
     lane_host_map = {ln["id"]: ln["host"] for ln in snap["lanes"]}
     gpu_jobs_by_host: dict[str, list[dict]] = {}
@@ -3323,6 +3319,9 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list[dict], glob_snap
             if rf and rf.get("sug"):
                 by, cls = (rf.get("by") or "name", rf["cls"]) if rf.get("cls") else ("job", r["name"])
                 ram_fits.setdefault((by, cls), []).append((r, rf, where, h_label))
+            vf = r.get("vram_fit")
+            if vf:
+                vram_fits.setdefault((vf["by"], vf["cls"]), []).append((r, vf, where, h_label))
 
     for hd in snap["hosts"]:
         if not hd["ok"] or hd.get("pool"):
@@ -3339,7 +3338,7 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list[dict], glob_snap
         _worker_alerts(cfg, snap, hd, hs, st, lanes, all_proj_run_gpu, t, alerts, _collect_fits)
 
     if shared_by_sq or shared_by_q:
-        # 项目仅配共享算力池（物理成员机不在 snap["hosts"] 中，如 reader_only）时，从全局在线 worker 状态补采共享清单的 cpu_fit / ram_fit
+        # 项目仅配共享算力池（物理成员机不在 snap["hosts"] 中，如 reader_only）时，从全局在线 worker 状态补采共享清单的资源调优建议
         for e in glob_snap.get("hosts", []):
             ehid = e.get("id")
             if not ehid or ehid in snap_host_ids or e.get("error") or e.get("ok") is False or not e.get("status"):
@@ -3350,6 +3349,7 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list[dict], glob_snap
 
     alerts.extend(_cpu_fit_alerts(fits))
     alerts.extend(_ram_fit_alerts(ram_fits))
+    alerts.extend(_ram_fit_alerts(vram_fits, vram=True))
 
 
 def _recent_gpu_progress(j: dict | None, segments: dict, t: float, win: float, skew: float) -> bool:
@@ -3728,7 +3728,7 @@ def _worker_alerts(cfg: dict, snap: dict, hd: dict, hs: dict, st: dict | None, l
                             "确实要更多核就在清单那一行写 cpus=，下次放行按它记账",
                             i18n.Notice(say, "notify.throttle", {"host": hd["label"], "rate": thr,
                                                                 "jobs": ", ".join(o["name"] for o in over)})))
-    # 开跑给的核数给少了、给多了（#46）与手写 ram= 虚高（#873）：worker 判的（cpu_fit / ram_fit），本项目的清单任务才报、只给会话；
+    # worker 判断核数是否合适、手写内存和显存是否偏高。本项目的清单任务才报，只给会话。
     # 车道按清单认（目录 + 清单，list_key），同时支持共有池/同盘域共享清单车道（lane.host 为 pool/pool:<id>/domain）。
     # 按类（cls：tag，否则去种子号同名）跨主机合并、循环后一起报（#91）
     by_q = {list_key(ln["root"], ln["queue"]): ln for ln in lanes if ln.get("root") and ln.get("queue")}
@@ -3848,8 +3848,8 @@ def _cpu_fit_alerts(fits: _CpuFits) -> list[dict]:
     return out
 
 
-def _ram_fit_alerts(ram_fits: _RamFits) -> list[dict]:
-    """运行中手写 ram= 提示远高于实测峰值的告警（只给实验会话 to=agent，#873）：同项目同类跨主机合并，不进工作台红点与系统通知。"""
+def _ram_fit_alerts(ram_fits: _RamFits, *, vram: bool = False) -> list[dict]:
+    """手写内存或显存偏高提醒（只给实验会话）：同项目同类跨主机合并，不进工作台红点与系统通知。"""
     out = []
     for (by, cls), xs in ram_fits.items():
         if len(xs) == 1:
@@ -3859,7 +3859,15 @@ def _ram_fit_alerts(ram_fits: _RamFits) -> list[dict]:
             subj = f"{'同 tag' if by == 'tag' else '同类'} {cls} 的 {len(xs)} 个任务（{who}）"
         a, b = min(x[1]["peak"] for x in xs), max(x[1]["peak"] for x in xs)
         pk_s = f"{a:.1f}" if round(a, 1) == round(b, 1) else f"{a:.1f}–{b:.1f}"
-        rams = "、".join(f"{v:g}" for v in sorted({x[1]["ram"] for x in xs}))
+        field = "vram" if vram else "ram"
+        rams = "、".join(f"{v:g}" for v in sorted({x[1][field] for x in xs}))
+        if vram:
+            clues = "".join(f"{r['name'] + ' ' if len(xs) > 1 else ''}独用期间平均 GPU 利用率约 {f['util_mean']:g}%。"
+                            for r, f, _, _ in xs if f.get("util_mean") is not None)
+            out.append(alert(f"vram_high:{by}:{cls}", "agent",
+                             f"{subj}手写单卡 vram={rams} GiB，实测单卡峰值 {pk_s} GiB。{clues}"
+                             "请核对后续阶段与同族历史，再下调未开跑同类变体的 vram=。在跑任务不必停（见 alerts.md）"))
+            continue
         sug = max(x[1]["sug"] for x in xs)
         out.append(alert(f"ram_high:{by}:{cls}", "agent",
                          f"{subj}手写 ram={rams} GiB，稳定运行满 30 分钟实测峰值仅 {pk_s} GiB：提示偏高。"
@@ -4459,7 +4467,7 @@ def write_text(js: list[dict]) -> str:
             + (f"（同期还有 {more} 个本项目任务，一起算在内）" if more > 0 else ""))
 
 
-TUNING_ALERT_PREFIXES = ("ram_high:", "cpu_high:", "est_low:")
+TUNING_ALERT_PREFIXES = ("vram_high:", "ram_high:", "cpu_high:", "est_low:")
 NO_WAIT_NOTE = i18n.notice("wait_note")
 NO_WORK_UNATTACHED_PAGE = i18n.notice("finished")
 

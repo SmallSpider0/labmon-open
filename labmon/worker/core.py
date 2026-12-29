@@ -1643,6 +1643,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                "vram": j.get("vram"), "est": j.get("est"), "excl": j.get("excl"),
                # 失败是不是 OOM（oom_of："vram" / "ram"，不是为 None；被挤掉的不算）：estimate 不把它的峰值当历史，按 est 与峰值抬高同类的估计（#62）
                "oom": oom,
+               **({"vram_estimated": True} if u.get("vram_estimated") else {}),
                "ram_peak": u.get("ram_peak"), "vram_peak": u.get("vram_peak"), "vram_card_peak": u.get("vram_card_peak"), "gpu_util": u.get("util_mean"),
                # GPU 段（#582，measure 记的）：v_back 离卡满 VRAM_REL_S 后又回卡几次（vram_tail_ok 据此判同类能不能让出显存），v_tail 最后一次离卡到结束几分钟；没用过卡的都为 None
                "v_back": u.get("v_back", 0) if gpu_used else None,
@@ -2212,6 +2213,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 measured = apps_ok and not stale and all(x in util for x in j["gpus"])
                 cards_on[id(j)] = self.measure(j, mine[id(j)], procs, observed_gp, util, ovram, jobs, t, unacct=unacct,
                                                 mps_cards=mps_cards, gp_ok=measured, batch=True)
+            elif j.get("use"):
+                _M.reset_vram_clock(j["use"])
         self.info = h
         for d in h.get("disk") or []:
             if isinstance(d, dict):
@@ -3710,6 +3713,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                              # 这一次运行判过的开跑核数给少、给多（cpu_hints，#46）：看板据此出只给实验会话的 cpu_low:、cpu_high:，按 cls 合并同类（#91）
                              cpu_fit=dict(j["cpu_fit"], **_S.cpu_cls(j)) if j.get("cpu_fit") else None,
                              **({"ram_fit": dict(j["ram_fit"], **_S.cpu_cls(j))} if j.get("ram_fit") else {}),
+                             **({"vram_fit": dict(j["vram_fit"], **_S.cpu_cls(j))} if j.get("vram_fit") else {}),
                              # 成组（#180）：组名、人数、一起开跑的同伴 [[主机, 任务]]、跟着同伴停下的 {kind, why, sent}（接管时找回）
                              gang=j.get("gang"), gn=j.get("gn"), gang_with=j.get("gang_with"), gang_stop=j.get("gang_stop"),
                              # 受控人工终止进行中状态（#340，仅含 epoch 秒，接管时找回）

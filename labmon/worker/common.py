@@ -429,6 +429,14 @@ CPU_FIT_WARM_S = 600     # cpu_fit 核数给多/给少告警与 gpu_slack 的防
 CPU_LIVE_SHRINK_S = CPU_FIT_WARM_S   # 同变体在跑任务作为排队 cpu_shrink 实测峰值轨迹的稳定观察期（秒，#292）
 
 
+# 手写显存偏高提醒，仅用于诊断。
+VRAM_FIT_WARM_S = 3600
+VRAM_STABLE_S = 1800
+VRAM_PEAK_STEP_GB = 0.5
+VRAM_PEAK_STEP_FRAC = 0.1
+VRAM_HIGH_FRAC = 0.4
+VRAM_HIGH_GAP_GB = 8
+
 RAM_CODES = _P.RAM_CODES
 RAM_SHRINK_WARM_S = 1800             # 在跑手写 ram= 提示允许保守收缩的有效观察期（秒，30 分钟，扣除 SIGSTOP 挂起，#873）
 RAM_STABLE_S = 600                   # 收缩前要求实测峰值 ram_peak 最近这么久（10 分钟）未再显著攀升（#873）
