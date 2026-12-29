@@ -35,7 +35,7 @@ from . import platform as P
 from .config import ConfigError, fleet_server_for_host, fmt_dur, fmt_time, is_scm_managed_host, parse_time, pools as list_pools
 from .records import log_events
 from .service import log
-from .state import load_json, save_json, state_dir
+from .state import file_sig, load_json_strict, save_json, state_dir
 from .util import now as board_now
 from .worker.pure import card_fit_rank
 from .workerctl import override_each, run_out
@@ -180,15 +180,41 @@ def _file() -> Path:
     return state_dir() / "renew.json"
 
 
-def state() -> dict:
-    st = load_json(_file(), {})
-    st.setdefault("res", {})
-    st.setdefault("kept", {})
-    st.setdefault("loss", {})
-    st.setdefault("renewing", {})
-    st.setdefault("done", {})
-    st.setdefault("wakes", [])
-    return st
+class _StateError(P.PlatformError):
+    def __init__(self, action: str, exc: Exception) -> None:
+        msg = f"续租状态{action}失败（{type(exc).__name__}），已停止写入，请检查 renew.json"
+        log(msg)
+        super().__init__(msg)
+
+
+def state(*, strict: bool = False) -> dict:
+    """只有只读视图允许降级。操作前和提交时都要确认状态可读。"""
+    empty = {"res": {}, "kept": {}, "loss": {}, "renewing": {}, "done": {}, "wakes": []}
+    try:
+        st = load_json_strict(_file(), {})
+        for key, default in empty.items():
+            rows = st.setdefault(key, default)
+            if not isinstance(rows, type(default)):
+                raise ValueError
+            if key != "wakes" and any(not isinstance(r, dict) and not (key == "loss" and r is None) for r in rows.values()):
+                raise ValueError
+        for w in st["wakes"]:
+            if not isinstance(w, dict) or not isinstance(w.get("t"), (int, float)) or "msg" not in w:
+                raise ValueError
+        return st
+    except (OSError, ValueError, RecursionError) as exc:
+        if strict:
+            raise _StateError("读取", exc) from None
+        return empty
+
+
+def _signature() -> tuple[int, int, int] | None:
+    try:
+        return file_sig(_file(), strict=True)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise _StateError("核验", exc) from None
 
 
 def _add_wake(st: dict, hid: str, msg: str, now: int) -> None:
@@ -204,21 +230,40 @@ def wakes(t: float | None = None) -> list[dict]:
             for w in state().get("wakes") or [] if w.get("key") and w.get("host") and now - (w.get("t") or 0) < WAKE_KEEP_S]
 
 
-def _update(fn: Callable[[dict[str, Any]], _T]) -> _T:
+def _save(st: dict, batch: _RenewRound | None = None) -> None:
+    """调用方持有 LOCK。保存成功后在同一锁内更新版本。"""
     global _REVISION
+    try:
+        sig = save_json(_file(), st, with_sig=batch is not None)
+    except OSError as exc:
+        raise _StateError("保存", exc) from None
+    _REVISION += 1
+    if batch:
+        batch.revision, batch.sig = _REVISION, sig
+
+
+def _update(fn: Callable[[dict[str, Any]], _T]) -> _T:
     with LOCK:
-        st = state()
+        st = state(strict=True)
         out = fn(st)
-        state_dir().mkdir(parents=True, exist_ok=True)
-        save_json(_file(), st)
-        _REVISION += 1
+        _save(st)
         return out
+
+
+def _stage_or_update(batch: _RenewRound | None, put: Callable[[dict], None], hid: str, msg: str) -> None:
+    """巡检时与本机依赖、排空结果一并提交，单独操作立即写回。"""
+    if batch is None:
+        _update(put)
+        _event(hid, msg)
+    else:
+        put(batch.st)
+        batch.events.append(msg)
 
 
 @_serialized
 def forget(hid: str) -> None:
     """主机删登记时清理同一主机的所有续租记录，等在途指令落盘后再清。"""
-    if any(hid in v for v in state().values() if isinstance(v, dict)):
+    if any(hid in v for v in state(strict=True).values() if isinstance(v, dict)):
         _update(lambda st: [v.pop(hid, None) for v in st.values() if isinstance(v, dict)])
 
 
@@ -247,11 +292,12 @@ def _release(hid: str, ovr: Override = _ovr) -> int:
 
 
 @_serialized
-def reserve(hid: str, lease_end: float | None, auto: bool = False, ovr: Override = _ovr, drain_s: float | None = None) -> str:
+def reserve(hid: str, lease_end: float | None, auto: bool = False, ovr: Override = _ovr, drain_s: float | None = None,
+            *, _batch: _RenewRound | None = None) -> str:
     from .config import maintenance_hosts
     if hid in maintenance_hosts(renewal=True):
         raise P.PlatformError("主机已安排维护")
-    if hid in state()["res"]:
+    if hid in (_batch.st if _batch else state(strict=True))["res"]:
         return "已经预备过了"
     margin = float(MARGIN_S) if drain_s is None else float(drain_s)
     until = lease_end + EXTRA_S if lease_end else None
@@ -271,13 +317,20 @@ def reserve(hid: str, lease_end: float | None, auto: bool = False, ovr: Override
                           "deadline": dl, "drain_s": round(margin),
                           "end": round(lease_end) if lease_end else None}
         st["kept"].pop(hid, None)
-    _update(put)
-    _event(hid, msg)
+    _stage_or_update(_batch, put, hid, msg)
     return msg
 
 
 def _unchanged(hid: str, before: dict, current: dict, fields: tuple[str, ...]) -> bool:
     return all(before[k].get(hid) == current[k].get(hid) for k in fields)
+
+
+def _merge_host(hid: str, src: dict, dst: dict, fields: Iterable[str]) -> None:
+    for key in fields:
+        if hid in src[key]:
+            dst[key][hid] = src[key][hid]
+        else:
+            dst[key].pop(hid, None)
 
 
 _CONTAINER = ("renewing", "done")
@@ -297,7 +350,7 @@ def _legacy_grab(rec: dict) -> bool:
 @_serialized
 def forget_stopped_grab(hid: str) -> None:
     """已确认源容器停止，旧版抢卡只剩本地记录，无需连接 worker。"""
-    if _legacy_grab(state()["res"].get(hid) or {}):
+    if _legacy_grab(state(strict=True)["res"].get(hid) or {}):
         _update(lambda st: st["res"].pop(hid, None))
 
 
@@ -309,7 +362,7 @@ def lock_drain(hid: str, lease_end: float | None, *, reason: str = "auto", ovr: 
     from .config import maintenance_hosts
     if hid in maintenance_hosts(renewal=True):
         return False, {}
-    current = state()
+    current = state(strict=True)
     if expected is not None and not _unchanged(hid, expected, current, _CONTAINER + _RESERVATION):
         return False, {}
     prior = current["res"].get(hid) or {}
@@ -387,13 +440,13 @@ def lock_drain(hid: str, lease_end: float | None, *, reason: str = "auto", ovr: 
 
 @_serialized
 def unlock_idle_drain(hid: str, lease_end: float | None, *, ovr: Override | None = None, drain_s: float | None = None,
-                      t: float | None = None, reasons: tuple[str, ...] = ("idle_fast",)) -> bool:
+                      t: float | None = None, reasons: tuple[str, ...] = ("idle_fast",), _batch: _RenewRound | None = None) -> bool:
     """未到硬排空时刻（t < end - drain_h）提前排空锁的安全解挂（#908 唯一实现）：
     仅当主机处于 mode == 'drain' 且 drain_reason 命中 reasons（默认仅 'idle_fast'，S4-b 回滚可传 ('grace_stop',)）
     且非 'held' 时解除提前排空。续租恢复 S1 截止，抢卡只撤自己添加的临时排空。"""
     if "grab" in reasons:
         return _grab_drain("rm", hid, ovr)
-    cur = state()["res"].get(hid)
+    cur = (_batch.st if _batch else state(strict=True))["res"].get(hid)
     ovr = ovr or _ovr
     if not isinstance(cur, dict) or cur.get("mode") != "drain" or cur.get("drain_reason") not in reasons or cur.get("state") == "held":
         return False
@@ -408,12 +461,12 @@ def unlock_idle_drain(hid: str, lease_end: float | None, *, ovr: Override | None
     def put(st: dict[str, Any]) -> None:
         r = st["res"].get(hid)
         if isinstance(r, dict) and r.get("state") != "held":
+            r = st["res"][hid] = dict(r)
             r.update(mode="deadline", stage="deadline", state="waiting",
                      why=f"截止 {fmt_time(dl)} 前跑得完的照常放行（平台暂不可续租，已解除提前排空锁）" if dl else "已解除提前排空锁")
             r.pop("drain_reason", None)
             r.pop("drain_at", None)
-    _update(put)
-    _event(hid, "平台暂不可续租且尚未到硬排空时刻，已自动解除提前排空锁、恢复软截止控流")
+    _stage_or_update(_batch, put, hid, "平台暂不可续租且尚未到硬排空时刻，已自动解除提前排空锁、恢复软截止控流")
     return True
 
 
@@ -429,7 +482,7 @@ def release(hid: str, expected: object, lease_end: float | None = None, ovr: Ove
 
 @_serialized
 def _remove(hid: str, lease_end: float | None, ovr: Override, t: float | None, *, held: bool, expected: object = None) -> str:
-    st = state()
+    st = state(strict=True)
     cur = st["res"].get(hid)
     if held:
         if (not cur or cur.get("state") != "held" or type(expected) not in (int, float)
@@ -503,18 +556,27 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn: _Reserve = reserve
     """每轮全局采集后调用：到期前自动预备（S1 软截止控流 → S2 排空）；预备中的主机判断阶段与能否续租。给每台主机填 e["renew"] 与 e["auto_res"]
     （自动预备的时刻 at、这一期取消过不再自动预备 off；页面据此决定「取消预备」要不要先确认），返回要弹通知的消息。
     busy：正在做平台操作的主机（fleetops.busy()，调用方给）：不预备。每台主机的依赖与预备状态变了才写，在处理下一台前提交。"""
-    batch = _RenewRound(cfg, t, reserve_fn, ovr, busy)
+    try:
+        batch = _RenewRound(cfg, t, reserve_fn, ovr, busy)
+    except _StateError:
+        return []
     # 先解析每台有效 lease_end，再按 lease_end 最早优先遍历（满足多机池 max_draining=1 最早到期者优先）
     ordered = sorted(hosts, key=lambda item: (item.get("lease_end") is None, item.get("lease_end") or 0.0, str(item.get("id") or "")))
+    out: list[str] = []
     for e in ordered:
-        batch.check_host(e)
-    return batch.out
+        try:
+            out.extend(batch.check_host(e))
+        except _StateError:
+            e["renew"] = None
+            break
+    return out
 
 
 class _RenewRound:
     """一轮检查共用配置与租期快照。每台主机都能看到前面主机刚做的排空决定。"""
 
     out: list[str]
+    events: list[str]
     st: dict
 
     def __init__(self, cfg: dict, t: float, reserve_fn: _Reserve, ovr: Override, busy: Iterable[str]) -> None:
@@ -523,9 +585,10 @@ class _RenewRound:
         from . import fleetops as FO
         self.cfg, self.t, self.reserve_fn, self.ovr = cfg, t, reserve_fn, ovr
         self.FB, self.FO = FB, FO
-        self.out, self.boot = [], FO.boot()
+        self.boot = FO.boot()
         with LOCK:
-            self.st, self.revision = state(), _REVISION
+            self.revision, self.sig = -1, None
+            self.refresh()
         # 本轮每台主机的原始记录。后续读到的状态用于同池错峰，不能取代判断采集归属的依据。
         self.initial = {k: self.st[k].copy() for k in _CONTAINER + _RESERVATION + ("loss",)}
         try:
@@ -556,38 +619,49 @@ class _RenewRound:
                     self.slot_by_hid[shid] = s
         self.fcfg = fcfg
 
-    def check_host(self, e: dict) -> None:
+    def refresh(self) -> dict:
+        """仅在 LOCK 内调用。版本识别进程内写入，签名识别其它写端替换文件。"""
+        sig = _signature()
+        if self.revision != _REVISION or self.sig != sig:
+            self.st = state(strict=True)
+            self.revision, self.sig = _REVISION, sig
+        return self.st
+
+    def check_host(self, e: dict) -> list[str]:
         """从核验到远端操作和提交持有同一把主机锁。取消先完成则只采依赖，后完成则能撤掉刚下的指令。"""
         hid = str(e["id"])
         with _host_lock(hid):
             with LOCK:
-                if self.revision != _REVISION:
-                    self.st, self.revision = state(), _REVISION
+                self.refresh()
             same_container = _unchanged(hid, self.initial, self.st, _CONTAINER)
             same_res = _unchanged(hid, self.initial, self.st, _RESERVATION)
-            old_loss = self.st["loss"].get(hid)
-            old_res = self.st["res"].get(hid)
+            self.before = {key: self.st[key].get(hid) for key in _RESERVATION + ("loss",)}
             self.wake: str | None = None
+            self.out, self.events = [], []
             self._check_host(e, same_container, same_res)
-            self.commit(hid, old_loss, old_res)
+            if not self.commit(hid):
+                e["renew"] = self.st["res"].get(hid)
+                return []
+            for msg in self.events:
+                _event(hid, msg)
+            return self.out
 
-    def commit(self, hid: str, old_loss: dict | None, old_res: dict | None) -> None:
+    def commit(self, hid: str) -> bool:
         """本机仍在锁内，只写本机变更的字段，保留其它主机在网络等待期间的写入。"""
-        loss, res = self.st["loss"].get(hid), self.st["res"].get(hid)
-        if loss == old_loss and res == old_res:
-            return
-
-        def put(st: dict) -> None:
-            if loss != old_loss:
-                st["loss"][hid] = loss
-            if res != old_res:
-                if res is None:
-                    st["res"].pop(hid, None)
-                else:
-                    st["res"][hid] = res
+        pending = self.st
+        changed = [key for key, old in self.before.items() if pending[key].get(hid) != old]
+        if not changed:
+            return True
+        with LOCK:
+            st = self.refresh()
+            if st is not pending:  # 等指令期间有并发写入，已重新读盘。
+                if not _unchanged(hid, pending, st, _CONTAINER) or any(st[k].get(hid) != old for k, old in self.before.items()):
+                    return False  # 同机记录也已变化，旧采样不能撤掉新的保护。
+                _merge_host(hid, pending, st, changed)
             if self.wake:
                 _add_wake(st, hid, self.wake, round(self.t))
-        _update(put)
+            _save(st, self)
+            return True
 
     def _check_host(self, e: dict, same_container: bool, same_res: bool) -> None:
         """校正租期，检查自动预备，处理已挂起或已换租期的预备记录。"""
@@ -629,7 +703,9 @@ class _RenewRound:
                 (sampled_end and ref_end and sampled_end < ref_end - 600))):
             return
         if scm and e.get("status") is not None and not e.get("lan_off") and self.initial["loss"].get(hid) == st["loss"].get(hid):
-            st["loss"][hid] = loss_of(e["status"])
+            loss = loss_of(e["status"])
+            if loss is not None or hid in st["loss"]:
+                st["loss"][hid] = loss
         grace = done_rec and done_rec.get("end") is None and t - done_rec["t"] < DONE_GRACE_S
         if not same_res:
             return
@@ -654,12 +730,17 @@ class _RenewRound:
                 and not e.get("error") and not is_busy and not is_skipped):    # 正在续租/本期不续的不预备；刚续租完且快照仍持旧租期的不预备
             try:
                 if self.reserve_fn is reserve:
-                    rmsg = reserve(hid, end, auto=True, ovr=self.ovr, drain_s=self.margin_s)
+                    rmsg = reserve(hid, end, auto=True, ovr=self.ovr, drain_s=self.margin_s, _batch=self)
                 else:
                     rmsg = self.reserve_fn(hid, end, auto=True)
+                    # 外部预备函数自行落盘，后续合并以它提交的记录为准。
+                    latest = state(strict=True)
+                    _merge_host(hid, latest, st, _RESERVATION)
+                    self.before.update({k: latest[k].get(hid) for k in _RESERVATION})
                 self.out.append(i18n.notice("renew_reserve_wrap", severity="info", label=e["label"], msg=rmsg,
                                             tail=i18n.notice("renew_reserve_tail", note=lt) if lt else ""))
-                st["res"][hid] = state()["res"].get(hid)      # reserve 自己写了文件：取它写的
+            except _StateError:
+                raise
             except P.PlatformError as x:
                 self.out.append(i18n.notice("renew_reserve_fail", label=e["label"], reason=x))
         r = st["res"].get(hid)
@@ -677,7 +758,7 @@ class _RenewRound:
             if _release(hid, self.ovr) == 0:
                 self.wake = f"{e['label']} 已换新租期（约到 {fmt_time(end)}），旧预备续租已自动解除、可恢复安排任务"
                 st["res"].pop(hid, None)
-                _event(hid, f"{e['label']} 已换新租期（约到 {fmt_time(end)}），自动解除旧预备续租")
+                self.events.append(f"{e['label']} 已换新租期（约到 {fmt_time(end)}），自动解除旧预备续租")
                 e["renew"] = None
                 return
         self._check_reservation(e, hid, fid, end, lt, dict(r), r_margin, is_busy, auto_en, pid, is_skipped, gentle_failed)
@@ -746,7 +827,7 @@ class _RenewRound:
                 why = f"截止 {fmt_time(cast(float, dl))} 前跑得完的照常放行（超长任务 {late_desc}，晚于截止）"
                 ready, stage = False, "deadline"
                 if not r.get("late_warned"):
-                    _event(hid, f"{e['label']} 软截止控流预警：{late_desc}，晚于截止 {fmt_time(cast(float, dl))}（其余空卡照常接短任务）")
+                    self.events.append(f"{e['label']} 软截止控流预警：{late_desc}，晚于截止 {fmt_time(cast(float, dl))}（其余空卡照常接短任务）")
                     r["late_warned"] = True
             else:
                 why = ("、".join(f"{j.get('name')} 预计 {fmt_time(cast(float, eta_of(j)), date=False)} 跑完" for j in late)
@@ -770,7 +851,7 @@ class _RenewRound:
             msg = (f"{e['label']} 可以续租了：{why}" + (f"（{fmt_time(end)} 到期）" if end else "")
                    + (f"；{lt}" if lt else ""))
             self.out.append(msg)
-            _event(hid, msg)
+            self.events.append(msg)
         now_upd = {"state": "ready" if ready else "waiting", "stage": stage, "why": why,
                    "interrupt": names if ready else [], "late": late_meta}
         r.update(now_upd)
@@ -787,22 +868,19 @@ class _RenewRound:
         # 提前锁的 drain（idle_fast / 未实际发出的 grace_stop）在 t < dl 的安全收敛：
         # 1) idle_fast 命中 defer_idle_in_dl → 撤回 deadline，与下方空卡分支互斥零乒乓；中途关自动续租空卡原地转 manual_ready；
         # 2) grace_stop 若未到硬排空且无实际已发优雅停任务（如崩溃残留/全跳过/本期不续/关开关）→ 撤回 deadline 防提前数小时锁死空卡。
-        if r.get("mode") == "drain" and r.get("drain_reason") == "idle_fast" and dl and t < dl and not is_busy:
-            if defer_idle_in_dl or (not auto_en and (run or ext_busy)):
-                if unlock_idle_drain(hid, end, ovr=self.ovr, drain_s=r_margin, t=t):
-                    r = state()["res"].get(hid) or r
-                    self.st["res"][hid] = r
-            elif not auto_en:
-                r["drain_reason"] = "manual_ready"
-        elif (r.get("mode") == "drain" and r.get("drain_reason") == "grace_stop"
-                and dl and t < dl and not is_busy and not gs_active):
-            if defer_idle_in_dl or run or ext_busy:
-                if unlock_idle_drain(hid, end, ovr=self.ovr, drain_s=r_margin, t=t, reasons=("grace_stop",)):
-                    r = state()["res"].get(hid) or r
-                    self.st["res"][hid] = r
-            else:
-                next_reason = "idle_fast" if auto_en else "manual_ready"
-                r["drain_reason"] = next_reason
+        reason = r.get("drain_reason")
+        if r.get("mode") != "drain" or not dl or t >= dl or is_busy:
+            return r
+        if reason == "idle_fast":
+            unlock = defer_idle_in_dl or (not auto_en and (run or ext_busy))
+        elif reason == "grace_stop" and not gs_active:
+            unlock = defer_idle_in_dl or run or ext_busy
+        else:
+            return r
+        if not unlock:
+            r["drain_reason"] = "idle_fast" if auto_en else "manual_ready"
+        elif unlock_idle_drain(hid, end, ovr=self.ovr, drain_s=r_margin, t=t, reasons=(reason,), _batch=self):
+            r = self.st["res"][hid]
         return r
 
     def _idle_stage(self, r: dict, dl: float | None, is_skipped: bool, pid: str | None, other_dr: list[str],
@@ -873,7 +951,7 @@ def _same_job(rec: dict, job: dict) -> bool:
 @_serialized
 def confirm_running(hid: str, job: dict) -> None:
     """平台按作业名、池、端口核对后确认原作业还在运行，合入期间新发现的依赖。"""
-    prior = state()["renewing"].get(hid)
+    prior = state(strict=True)["renewing"].get(hid)
     if prior and _same_job(prior, job):
         begin(hid, job)
 
@@ -891,7 +969,7 @@ def abort(hid: str, created: dict) -> None:
 def after(hid: str, label: str, lease_end: float | None,
           start_worker: Callable[[str], tuple[int, str]] = _start_worker, ovr: Override = _ovr, t: float | None = None) -> str:
     """新容器 ssh 已连上：本地文件已丢的先挡住，再拉起 worker；预备过的撤掉指令恢复放行。返回说明，worker 拉不起来就报错。"""
-    loss = (state()["renewing"].get(hid) or {}).get("loss") or {}
+    loss = (state(strict=True)["renewing"].get(hid) or {}).get("loss") or {}
     notes = []
     if loss.get("fatal"):                     # 先挡住再拉 worker：这些任务要的本地文件已随容器重启清空
         if ovr("add", "drain", hid, lease_end + EXTRA_S if lease_end else None):
@@ -907,7 +985,7 @@ def after(hid: str, label: str, lease_end: float | None,
     drop_res = False
     if loss.get("fatal"):
         notes.append(i18n.notice("worker_held", jobs=_names(loss["fatal"])))
-    elif (reservation := state()["res"].get(hid)) is not None:
+    elif (reservation := state(strict=True)["res"].get(hid)) is not None:
         if reservation.get("state") == "held":
             raise P.PlatformError("启动期间主机进入保持不放行状态，请核对本地依赖后继续恢复")
         rc = _release(hid, ovr)
