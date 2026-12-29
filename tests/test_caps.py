@@ -19,7 +19,7 @@ from labmon import config as CF
 from labmon import ephemeral as EP
 from labmon import overview as OV
 from labmon import projects as PJ
-from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
+from tests.sizes import LargeTest, MediumTest, SmallTest, scale_timeout  # noqa: E402
 from tests.fixtures import isolated  # noqa: E402
 
 T0 = 1765000000.0
@@ -1274,7 +1274,7 @@ class HostCapsRenderTest(_CapsFixture, LargeTest):
         self.assertIsNotNone(m)
         js_code = m.group(1)
         probe_js = self._drawer_probe(expected_by_id, js_code)
-        r = subprocess.run(["node"], input=probe_js, capture_output=True, text=True, timeout=20)
+        r = subprocess.run(["node"], input=probe_js, capture_output=True, text=True, timeout=scale_timeout(20))
         self.assertEqual(r.returncode, 0, f"前端 10 档案单源校验失败：\n{r.stderr}\n{r.stdout}")
         self.assertIn(f"OK:{len(CP.CAP_PROFILES)}", r.stdout)
 

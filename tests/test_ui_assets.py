@@ -21,7 +21,7 @@ from unittest import mock
 
 from labmon import caps, collect as C, config as CF, deploy, dist, fleetview, overview, pool as PL, records, serve, state, users
 from tests import fixtures
-from tests.sizes import LargeTest, MediumTest, SmallTest
+from tests.sizes import LargeTest, MediumTest, SmallTest, scale_timeout
 
 
 def _scan_svg_non_scaling(html):
@@ -759,5 +759,5 @@ class PageContractTest(LargeTest):
                 self.fail("已启用 LABMON_REQUIRE_TSC=1，但未找到 tsc，禁止跳过 TypeScript 结构赋值检查")
             self.skipTest("没有 tsc，跳过 TypeScript 结构赋值检查")
         result = subprocess.run(["tsc", "--strict", "--noEmit", "--target", "ES2022", "check.ts"],
-                                cwd=root, capture_output=True, text=True, encoding="utf-8", timeout=30)
+                                cwd=root, capture_output=True, text=True, encoding="utf-8", timeout=scale_timeout(30))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

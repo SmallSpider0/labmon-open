@@ -154,6 +154,19 @@ class SmallTestGuardsTest(sizes.SmallTest):
         with mock.patch.object(sizes.shutil, "which", return_value="/usr/bin/node"):
             self.assertIsNone(sizes.check_requires(("node",), disabled=()))
 
+    def test_scale_timeout_only_relaxes(self) -> None:
+        with mock.patch.dict(os.environ, {sizes.DEADLINE_SCALE_ENV: ""}):
+            self.assertEqual(sizes.scale_timeout(120), 120.0)
+            self.assertEqual(self.perf_limit(120), 120.0)
+        with mock.patch.dict(os.environ, {sizes.DEADLINE_SCALE_ENV: "2.5"}):
+            self.assertEqual(sizes.scale_timeout(120), 300.0)
+            self.assertEqual(self.perf_limit(30), 75.0)
+        with mock.patch.dict(os.environ, {sizes.DEADLINE_SCALE_ENV: "0.5"}):
+            self.assertEqual(sizes.scale_timeout(120), 120.0)
+            self.assertEqual(self.perf_limit(120), 120.0)
+        with mock.patch.dict(os.environ, {sizes.DEADLINE_SCALE_ENV: "bad"}):
+            self.assertEqual(sizes.scale_timeout(30), 30.0)
+
 
 class MediumTestGuardsTest(sizes.MediumTest):
     """验证 MediumTest 允许本机回环 HTTP 与线程，但禁止子进程与对外网络连接。"""

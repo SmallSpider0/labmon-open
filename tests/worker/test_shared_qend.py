@@ -21,7 +21,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
 
 from fixtures import Hosts, add_account, isolated  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
-from sizes import LargeTest, SmallTest  # noqa: E402
+from sizes import LargeTest, SmallTest, scale_timeout  # noqa: E402
 
 
 def read_eio(*suffixes):
@@ -345,7 +345,7 @@ process.stdout.write(JSON.stringify(why));
 """
         cfg_path = self.d / "e2e_cfg.json"
         cfg_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        res = subprocess.run([NODE, "-e", runner, str(cfg_path)], capture_output=True, text=True, encoding="utf-8", timeout=30)
+        res = subprocess.run([NODE, "-e", runner, str(cfg_path)], capture_output=True, text=True, encoding="utf-8", timeout=scale_timeout(30))
         self.assertEqual(res.returncode, 0, res.stderr[-2000:])
         return json.loads(res.stdout)
 
