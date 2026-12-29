@@ -1909,7 +1909,7 @@ class PoolContentionForecastTest(UnitBase, MediumTest):
         def run_with_peer_running(running_list):
             self.w.peer_st = {"z2": {
                 "t": now, "caps": list(self.m.CAPS), "shared_pools": ["a100"], "shared_scope": {"a100": None},
-                "shared_lists": [], "info": {"gpus": p2_gpus}, "running": running_list,
+                "shared_lists": [], "info": {"gpus": p2_gpus}, "running": [dict(j, attempt=1) for j in running_list],
                 "shared_room": {"cards": [[i, 40960.0, 40960.0, ""] for i in range(4)], "ng": 4, "cap": 16.0, "cpu": 16.0, "mem": None, "tags": {}, "jobs": []},
             }}
             self.w.peer_ends = {"z2": {("pa", "eval_s1"): now + 3600}}
@@ -3309,6 +3309,162 @@ class StuckDepFilterTest(UnitBase, SmallTest):
         self.assertIn("等 a、b、c 等 5 个前置任务 跑成功", txt)
         self.assertNotIn("secret1", txt)
         self.assertNotIn("secret2", txt)
+
+
+class ClaimSyncTest(UnitBase, MediumTest):
+    def setUp(self):
+        super().setUp()
+        self.now = self.hosts.freeze(1_700_000_000.0)
+        self.cards(40000)
+        self.pol = dict(self.m.POLICY, pool="pool", pool_hosts=["t", "z"], claim=[dict(pool="pool", projects=None)])
+        self.q, = self.hosts.queues({"lane": ["# labmon: par=2", "up|true # gpus=0 est_min=2",
+                                              "down|true # gpus=0 after=up est_min=1"]}, "p")
+        q = self.q
+        q["shared"] = "pool"
+        self.state = Path(q["state"])
+        self.state.mkdir(parents=True, exist_ok=True)
+        self.w.queue_durs([q])
+        self.write_claim(0)
+        room = self.m.shared_room(self.w.snapshot({}, now=self.now), [], self.now, nrun=0)
+        self.peer = dict(t=self.now - 1, caps=list(self.m.CAPS), shared_pools=["pool"], shared_scope={"pool": None},
+                         shared_lists=[dict(root=q["root"], jobs=q["jobs"], project="p", pool="pool", take=True)],
+                         shared_room=room, share=dict(pool="pool"))
+        self.w.peer_st = {"z": self.peer}
+
+    def write_claim(self, pid, attempt=2):
+        (self.state / "current").write_text(self.m.cur_line("up", pid, self.now, "z", attempt) + "\n")
+
+    def publish(self, attempt, end):
+        q = self.q
+        start = self.now if attempt == 2 else self.now - 60
+        self.peer["running"] = [dict(project="p", name="up", root=q["root"], queue=q["jobs"],
+                                     pid=42, t0=start, attempt=attempt, joint=q["key"] if q.get("joint") else None)]
+        row = dict(name="up", run=True, t0=start, t1=end)
+        self.peer["plan"] = dict(lanes=[dict(project="p", root=q["root"], queue=q["jobs"], jobs=[row])])
+        self.w.peer_ends = {"z": self.m.pure.forecast_ends(self.peer)}
+        self.w.dep_where = {("p", "up"): ("z", 0, None)}
+
+    def forecast(self, elapsed=0):
+        self.w.forecast([self.q], [], {}, self.now + elapsed, self.pol)
+        self.assertFalse(self.w.forecast_diag["aborted"])
+        return next((l for l in self.w.plan["lanes"] if l["project"] == "p"), {})
+
+    def assert_wait(self, lane, alert=False):
+        self.assertFalse(lane.get("jobs"))
+        self.assertEqual(bool(lane.get("stuck")), alert, lane.get("stuck"))
+        self.assertEqual(lane.get("stuck_dep"), "down" if alert else None)
+        self.assertIsNone(self.w.ends.get(("p", "up")))
+
+    def test_handshake_and_refresh(self):
+        self.assert_wait(self.forecast())
+        self.write_claim(42)
+        self.assert_wait(self.forecast(1))
+        self.assertEqual(self.w.forecast_diag["reason"], "hit")
+        self.peer["t"] = self.now + 2
+        self.publish(2, self.now + 120)
+        lane = self.forecast(2)
+        self.assertEqual(self.w.forecast_diag["reason"], "changed")
+        self.assertFalse(lane.get("stuck") or lane.get("stuck_dep"))
+        self.assertEqual([(r["name"], r["t0"]) for r in lane["jobs"]], [("down", self.now + 120)])
+
+    def test_expire_on_cache_hit(self):
+        grace = self.m.CLAIM_SYNC_GRACE_S
+        self.assert_wait(self.forecast())
+        self.assert_wait(self.forecast(grace - 1))
+        self.assertEqual(self.w.forecast_diag["reason"], "hit")
+        self.assert_wait(self.forecast(grace), True)
+        self.assertIn("shared.claims", self.w.forecast_diag["changed"])
+
+    def test_previous_attempt_and_missing_estimate(self):
+        self.write_claim(42)
+        self.publish(1, self.now + 60)
+        self.assert_wait(self.forecast())
+        self.publish(2, None)
+        self.assert_wait(self.forecast(1), True)
+        self.assertEqual(self.w.forecast_diag["reason"], "changed")
+
+    def test_confirmed_without_eta_then_first_end(self):
+        self.write_claim(42)
+        self.assert_wait(self.forecast())
+        self.peer["t"] = self.now + 1
+        self.publish(2, None)
+        self.assert_wait(self.forecast(1), True)
+        self.publish(2, self.now + 75)
+        self.assertEqual(self.forecast(2)["jobs"][0]["t0"], self.now + 75)
+        self.assertEqual(self.w.forecast_diag["reason"], "changed")
+
+    def test_active_stop_is_not_an_end(self):
+        self.write_claim(42)
+        self.publish(2, self.now + 60)
+        self.peer["running"][0]["killing"] = self.now
+        self.assert_wait(self.forecast(), True)
+
+    def test_peer_lost_or_refreshed_without_run(self):
+        self.assert_wait(self.forecast())
+        self.peer["t"] = self.now
+        self.assert_wait(self.forecast(1), True)
+        self.peer["t"] -= 1
+        self.assert_wait(self.forecast(2))
+        self.w.peer_st.clear()
+        self.assert_wait(self.forecast(3), True)
+
+
+    def test_joint_and_per_host(self):
+        q = self.q
+        q.update(joint=dict(id=q["key"]), shared=self.m.DOMAIN, generation=1,
+                 _hosts={"t": "pool", "z": "pool"}, per_host=1)
+        self.peer.update(joint_scope={q["key"]: "p"})
+        self.peer["shared_lists"][0].update(joint=q["key"], generation=1, pool=self.m.DOMAIN)
+        self.publish(1, self.now + 60)
+        self.assert_wait(self.forecast())
+        self.assertTrue(self.w.shq[q["key"]]["fc"])
+        self.peer["shared_lists"][0]["generation"] = 2
+        self.assert_wait(self.forecast(1), True)
+        self.peer["shared_lists"][0]["generation"] = 1
+        self.publish(2, self.now + 120)
+        self.assertEqual(self.forecast(2)["jobs"][0]["t0"], self.now + 120)
+
+    def test_no_grace_without_identity_or_consumer(self):
+        self.write_claim(42, None)
+        self.assert_wait(self.forecast(), True)
+        self.write_claim(42)
+        self.peer["shared_lists"].clear()
+        self.assert_wait(self.forecast(1), True)
+
+    def test_no_history_without_matching_run(self):
+        self.publish(1, self.now + 60)
+        self.peer["t"] = self.now
+        self.peer["running"].clear()
+        self.assert_wait(self.forecast(), True)
+        self.publish(2, self.now + 60)
+        self.peer["running"][0].pop("attempt")
+        self.assert_wait(self.forecast(1), True)
+        self.peer["running"][0]["attempt"] = 2
+        self.peer["plan"]["lanes"][0]["jobs"][0]["t0"] -= 60
+        self.assert_wait(self.forecast(2), True)
+
+    def test_terminal_mark(self):
+        (self.state / "up.failed").touch()
+        self.assert_wait(self.forecast(), True)
+
+    def test_many_claims_read_current_once(self):
+        q = self.q
+        names = ["up"] + ["up%d" % i for i in range(self.m.PAR_MAX - 1)]
+        rows = ["# labmon: par=%d" % self.m.PAR_MAX] + [n + "|true # gpus=0 est_min=1" for n in names]
+        rows.extend("d%d|true # gpus=0 after=%s est_min=1" % (i, names[i % len(names)]) for i in range(1000))
+        Path(q["jobs_path"]).write_text("\n".join(rows) + "\n")
+        self.w.queue_durs([q])
+        (self.state / "current").write_text("".join(self.m.cur_line(n, 0, self.now, "z", 2) + "\n" for n in names))
+        self.peer["running"] = [dict(name=n, project="p", attempt=1, root=q["root"], queue=q["jobs"]) for n in names]
+        with mock.patch.object(self.m.queue, "read_current", wraps=self.m.read_current) as read:
+            data = self.m.forecast.build_forecast_input(self.w, [q], [], {}, self.now, self.pol)
+            read.assert_called_once_with(q["state"])
+        self.assertEqual(len(data.dependencies["syncing"]), len(names))
+        self.assertEqual(len(data.queues[1][q["key"]]["jobs"]), 1000)
+        with mock.patch("builtins.open", side_effect=AssertionError("求解重复读盘")), \
+                mock.patch("os.listdir", side_effect=AssertionError("求解重新扫盘")):
+            result = self.m.forecast.solve_forecast(data)
+        self.assertFalse(any(l.get("stuck") or l.get("stuck_dep") for l in result["plan"]["lanes"]))
 
 
 if __name__ == "__main__":

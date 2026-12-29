@@ -165,6 +165,7 @@ PEER_EVERY = 60          # 别的主机在跑的任务（各自状态里的 shar
 
 
 PEER_EVERY_POOL = 15     # 共有算力池内跨主机状态重读周期（秒，复用 fsig 跳过未变文件，#797）
+CLAIM_SYNC_GRACE_S = PEER_EVERY_POOL + TICK  # 认领写入后，等同伴发布运行状态和本机刷新
 
 
 DEP_MISS_S = 120         # 依赖等的任务哪里都找不到要持续这么久才报找不到（#56）：两边清单同时加行时，被等的那台还没认出、或这台读别的主机状态的缓存（PEER_EVERY）还是旧的

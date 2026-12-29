@@ -348,9 +348,10 @@ class _BacklogRunner:
 
     def __init__(self, now, lists, views, ends=None, dead=(), horizon=None, on_dep=None, pol=None, focus=None,
                  use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, live_ram=None,
-                 reasons=None, init_holds=None, live_out=None, use_priv=True, priv_out=None, priv_host=None, prev_place=None, peer_out=None, host_pool=None, pools=None):
+                 reasons=None, init_holds=None, live_out=None, use_priv=True, priv_out=None, priv_host=None, prev_place=None, peer_out=None, host_pool=None, pools=None, syncing=()):
         self.now, self.lists, self.views, self.dead = now, lists, views, dead
         self.prev_place = prev_place or {}
+        self.syncing = syncing
         self.horizon = _C.FORECAST_S if horizon is None else horizon
         self.on_dep, self.focus = on_dep, set(focus or ())
         self.local = _PoolLedger(now, pol or _C.POLICY, use, cuse, peer_runs, peer_wait)
@@ -603,6 +604,10 @@ class _BacklogRunner:
                     ent = ((run_host_nm.get((h_id, nm)) if hc.get(nm) == 1 else None)
                            or (run_any_nm.get(nm) if all_nm_cnt.get(nm) == 1 else None))
                 if ent:
+                    # 同伴房间可能还是旧尝试。拼卡改期只能更新其资源占用，不能补写未知的认领结束。
+                    if ent[1][2] is None and _rel_t1(y) is not None:
+                        y["est_t1"], y["t1"] = _rel_t1(y), None
+                        continue
                     y["lane"], y["_run_ref"] = ent
                     if pr_y is None:
                         y["project"] = ent[1][0]
@@ -1885,8 +1890,24 @@ class _BacklogRunner:
             return None
         return self._fluid_commit_bl(t, t_jump, fl_cont, fl_info, st_by_k, host_doms, per_dom_res, tot_emitted, push)
 
+    def _sync_only(self, s, waiting):
+        """认领仍占全局和单机额度。只有全被同步中的行挡住时才暂缓归因。"""
+        if not self.syncing or not s["hosts"] or s["never"] or s["gang"] is not None or s.get("limited"):
+            return False
+        lane = s["L"]
+        live = [r for r in s["run"] if r[2] is None or r[2] > self.now + self.horizon]
+        full = len(live) >= (lane.get("par") or 1)
+        limit = lane.get("per_host")
+        if not full and limit:
+            used = Counter(r[3] for r in live)
+            full = all(_P.per_host_full(limit, used[h]) for h in s["hosts"])
+        if full and any((r[0], r[1]) not in self.syncing for r in live):
+            return False
+        return self.deps.sync_only(lane, waiting, self.now + self.horizon, full, s["hosts"])
+
     def _build_result(self):
         stuck = {}
+        waiting = self.deps.sync_waits(self.syncing)
         for s in self.st:
             is_p = bool(s["L"].get("_priv"))
             if is_p:
@@ -1894,6 +1915,8 @@ class _BacklogRunner:
                     continue
                 self._refill_priv(s, 1)
             elif not self._hl(s) and s["window"].first_dead is None:
+                continue
+            if self._sync_only(s, waiting):
                 continue
             L, never, k = s["L"], s["never"], s["L"]["key"]
             bi = s["window"].blocked()
@@ -1953,12 +1976,12 @@ class _BacklogRunner:
 
 
 def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=None,
-                  pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, live_ram=None, reasons=None, init_holds=None, live_out=None, use_priv=True, priv_out=None, priv_host=None, prev_place=None, peer_out=None, host_pool=None, pools=None):
+                  pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, live_ram=None, reasons=None, init_holds=None, live_out=None, use_priv=True, priv_out=None, priv_host=None, prev_place=None, peer_out=None, host_pool=None, pools=None, syncing=()):
     """算力池共享清单与私有队列统一堆多机推演（详述见 docs/scheduler.md）。"""
     return _BacklogRunner(now, lists, views, ends=ends, dead=dead, horizon=horizon, on_dep=on_dep, pol=pol, focus=focus,
                           use=use, cuse=cuse, peer_runs=peer_runs, peer_wait=peer_wait, dead_deps=dead_deps,
                           live_ram=live_ram, reasons=reasons, init_holds=init_holds,
-                          live_out=live_out, use_priv=use_priv, priv_out=priv_out, priv_host=priv_host, prev_place=prev_place, peer_out=peer_out, host_pool=host_pool, pools=pools).run()
+                          live_out=live_out, use_priv=use_priv, priv_out=priv_out, priv_host=priv_host, prev_place=prev_place, peer_out=peer_out, host_pool=host_pool, pools=pools, syncing=syncing).run()
 
 
 def backlog_next(now, q, view, running=()):

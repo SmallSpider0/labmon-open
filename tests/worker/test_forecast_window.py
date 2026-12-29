@@ -79,6 +79,78 @@ class ForecastWindowTest(MediumTest):
             self.assertFalse(out)
             self.assertIn("live", stuck["q"])
 
+    def test_sync_only_and_mixed_blockers(self):
+        sync = {("pa", "up")}
+        dead = {("pa", "failed")}
+        for pool in (False, True):
+            for par in (1, 2):
+                for job, alert in ((self.job("down", "up"), False),
+                                   (self.job("down", deps_any=["up", "failed"]), False),
+                                   (self.job("down", deps=["up", "failed"]), True),
+                                   (self.job("down", deps=["up", "unknown"]), True),
+                                   (self.job("down", deps=["up", "late"]), True),
+                                   (self.job("down", deps=["up", "down"]), True)):
+                    with self.subTest(pool=pool, par=par, deps=job["deps"]):
+                        on_dep = {}
+                        out, stuck = self.solve(pool, [self.lane([job], par=par)], syncing=sync,
+                                                ends={("pa", "late"): self.now + 200}, horizon=100,
+                                                dead=dead, on_dep=on_dep)
+                        self.assertFalse(out)
+                        self.assertEqual("q" in stuck, alert)
+                        self.assertEqual(on_dep, {"q": "down"} if alert else {})
+                out, stuck = self.solve(pool, [self.lane([self.job("any", deps_any=["failed"])], par=par)],
+                                        syncing=sync, dead=dead)
+                self.assertFalse(stuck)
+                self.assertEqual([e["name"] for e in out], ["any"])
+
+    def test_parallel_sync_does_not_hide_other_rows(self):
+        first = self.job("first", "up")
+        for pool in (False, True):
+            for other in (self.job("second", "failed"), self.job("second", "second"),
+                          self.job("second", "unknown"), self.job("second", ngpu=3, cards=3)):
+                with self.subTest(pool=pool, deps=other["deps"]):
+                    on_dep = {}
+                    out, stuck = self.solve(pool, [self.lane([first, other])], syncing={("pa", "up")},
+                                            dead={("pa", "failed")}, on_dep=on_dep)
+                    self.assertFalse(out)
+                    self.assertIn("q", stuck)
+                    self.assertIn("q", on_dep)
+
+    def test_sync_chain_and_cycle(self):
+        chain = [self.job("mid", "up"), self.job("down", "mid")]
+        cycle = [self.job("mid", deps=["up", "down"]), self.job("down", "mid")]
+        for pool in (False, True):
+            for jobs, alert in ((chain, False), (cycle, True)):
+                on_dep = {}
+                out, stuck = self.solve(pool, [self.lane(jobs)], syncing={("pa", "up")}, on_dep=on_dep)
+                self.assertFalse(out)
+                self.assertEqual(bool(stuck), alert)
+                self.assertEqual(bool(on_dep), alert)
+
+    def test_old_room_update_cannot_complete_a_new_claim(self):
+        lane = dict(self.lane([self.job("down", "up")]), run=[("pa", "up", None)], run_hosts=["t"])
+        old = dict(name="up", t0=self.now - 60, t1=self.now + 60)
+        view = dict(self.view, jobs=[old], nrun=1, proj={"0": "pa"})
+        runner = self.m.forecast._BacklogRunner(self.now, [lane], {"t": view})
+        host = runner.H["t"]
+        runner._make_ps_updater("t", host, lambda t: None)(host.own[0], self.now + 90, None)
+        self.assertIsNone(runner.ends["pa", "up"])
+        self.assertIsNone(runner.st[0]["run"][0][2])
+        out, stuck = runner.run()
+        self.assertFalse(out)
+        self.assertIn("q", stuck)
+
+    def test_sync_claim_keeps_quota(self):
+        for par, limit in ((1, None), (2, 1)):
+            lane = dict(self.lane([self.job("free")], par=par), per_host=limit,
+                        run=[("pa", "up", None)], run_hosts=["t"])
+            self.assertEqual(self.solve(True, [lane], syncing={("pa", "up")}), ([], {}))
+            missing = dict(lane, jobs=[self.job("missing", miss_hosts=("t",))])
+            self.assertIn("q", self.solve(True, [missing], syncing={("pa", "up")})[1])
+            out, stuck = self.solve(True, [lane])
+            self.assertFalse(out)
+            self.assertIn("q", stuck)
+
     def test_external_wakeup_and_multiple_dependencies(self):
         ends = {("pb", "a"): self.now + 10, ("pb", "b"): self.now + 20, ("pb", "unknown"): None}
         jobs = [self.job("first", deps=["pb/a", "pb/b"], deps_any=["pb/failed"]),

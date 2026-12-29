@@ -478,6 +478,38 @@ def _missing_files(worker, wait, queues, speers):
     return {k: tuple(sorted(v)) for k, v in missing.items()}
 
 
+def _claim_samples(worker, queues, claims, speers, now, ends, blocked):
+    """用同一份认领核对运行身份、依赖结束和告警宽限。握手不重置计时。"""
+    index, matches, syncing, seen = {}, {}, set(), set()
+    for q in queues:
+        k = q["key"]
+        for c in claims[k]:
+            name, _, start, host, attempt = c
+            if host == worker.host:
+                continue
+            st = worker.peer_st.get(host) or {}
+            job, end = worker._claim_job(q, c, st, index)
+            matches[k, name] = job, end
+            pair = q["project"], name
+            # 显式依赖只带项目和任务名。不同清单同名时，不能据其中一次认领暂缓整条依赖。
+            if pair in seen:
+                syncing.discard(pair)
+                continue
+            seen.add(pair)
+            if worker.dep_idx.get(pair) in ("done", "failed", "stale") or pair in blocked or pair in worker.dead:
+                continue
+            # 基础表可能含同名旧预测，单机下游和没有待排行的共享清单也要核对。
+            ends[pair] = end
+            if not attempt or not host:
+                continue
+            stamp = st.get("t")
+            if (job is None and host in speers[k] and host not in worker.gone and not q.get("drain")
+                    and stamp and start and now - _C.STATUS_STALE_S <= stamp < start <= now
+                    and now - start < _C.CLAIM_SYNC_GRACE_S):
+                syncing.add(pair)
+    return matches, syncing
+
+
 def _forecast_samples(worker, queues, wait, now, pol):
     """采集主机门控、共享清单与份额。每份认领同时用于比较和排除已认领行。"""
     running = worker.running
@@ -568,7 +600,7 @@ def _forecast_samples(worker, queues, wait, now, pol):
     ctx = {"members": members, "fchs": fchs, "proxy_qs": proxy_qs, "speers": speers, "cards": cards, "shut": shut,
            "throttled": throttled, "gpar_empty_lanes": gpar_empty_lanes, "lvl": lvl,
            "g_whole": g_whole, "g_gpus": g_gpus, "stale_cap_cards": stale_cap_cards, "ext_prof": ext_prof,
-           "claims": claims, "disk_gate": events["disk_gate"], "gate": events["gate"]}
+           "claims": claims, "shared_queues": all_sh_qs, "disk_gate": events["disk_gate"], "gate": events["gate"]}
     share = dict(runs=peer_runs, use=hist_use, cuse=hist_cuse, wait=peer_wait, extra=extra, expanded=bool(expanded),
                  hist=_share_signatures(worker))
     return events, ctx, shared, share
@@ -670,7 +702,7 @@ def _forecast_plan_key(fc, pending=None):
     claim_prev = None if pa is None else pa.get("claims")
     claim_next = {}
     peer_st = fc.hosts
-    peer_ends = dep["peer_ends"]
+    claim_ends = dep["claim_ends"]
 
     def peer_key_for(h):
         if h not in room_keys:
@@ -678,16 +710,17 @@ def _forecast_plan_key(fc, pending=None):
             room_keys[h] = room_key(peer_st[h].get("shared_room"), (pa or {}).get("rooms", {}).get(h), room_next[h], scratch=scratch)
         return room_keys[h]
 
-    def claim_end_tok(qk, project, c):
-        if c[3] == fc.host or c[3] not in peer_st:
-            return False
-        ev = (peer_ends.get(c[3]) or {}).get((project, c[0])) or 0
-        if not ev:
-            return 0
+    def claim_key(qk, project, c):
+        key = qk, c[0]
+        ev = claim_ends.get(key)
+        # 最后一项是连续估计，其余均为硬事件，同步到期不受软节流影响。
+        state = (c[0], c[3], c[4], (project, c[0]) in dep["syncing"], key in claim_ends, ev is not None)
+        if ev is None:
+            return state + (0,)
         ak = (qk, c[0], c[3])
         tok, anch = _deadband_item(claim_prev, ak, ev, ETA_PLAN_STEP_S, fresh=fresh)
         claim_next[ak] = anch
-        return tok
+        return state + (tok,)
 
     key.update({
         "todo": fc.events["todo"],
@@ -725,7 +758,7 @@ def _forecast_plan_key(fc, pending=None):
         "stale_cap_cards": fc.events["stale_cap_cards"],
         "ext_profile": fc.events["ext_profile"],
         "shared": tuple((k, fch, sig,
-                         tuple(sorted((c[0], c[3], c[4], claim_end_tok(k, project, c)) for c in fc.claims[k])),
+                         tuple(sorted(claim_key(k, project, c) for c in fc.claims[k])),
                          tuple(sorted((h, bool(x.get("take")), peer_key_for(h))
                                       for h, x in fc.speers[k].items() if h != fc.host)) if fch == fc.host else ())
                         for k, project, fch, sig in fc.shared),
@@ -829,6 +862,7 @@ class _SimInputs:
     peer_runs: Optional[Sequence] = None
     peer_wait: Optional[AbstractSet] = None
     dead_deps: Optional[Collection] = None
+    syncing: Collection = ()
     live_ram: Optional[dict] = None
     card_cap_until: Optional[dict] = None
     ext_reg: Optional[list] = None
@@ -849,6 +883,7 @@ class _BacklogInputs:
     peer_runs: Optional[Sequence] = None
     peer_wait: Optional[AbstractSet] = None
     dead_deps: Optional[Collection] = None
+    syncing: Collection = ()
     live_ram: Optional[dict] = None
     init_holds: Optional[dict] = None
     host_pool: Optional[dict] = None
@@ -990,7 +1025,11 @@ def build_forecast_input(worker, queues, reqs, limits, now, pol, *, samples=None
     # 满载标记仅供共享房间编码。本机模拟由 caps 控制宽限期。
     peers[w.host] = dict(base, epoch=epoch, model=w.model(), room_full=w.ufull, pool_holds=w.pool_holds,
                          reg=reg, caps=caps, spare=w.spare_cards(ctx["cards"], now))
-    deps = dict(ends=w.dep_base_ends(), peer_ends=w.peer_ends, index=w.dep_idx, dead=w.dead, blocked=dd,
+    ends = w.dep_base_ends()
+    matches, syncing = _claim_samples(w, ctx["shared_queues"], ctx["claims"], ctx["speers"], now, ends, dd)
+    ctx.update(matches=matches, syncing=syncing)
+    deps = dict(ends=ends, claim_ends={k: end for k, (job, end) in matches.items() if job}, syncing=syncing,
+                index=w.dep_idx, dead=w.dead, blocked=dd,
                 stale=frozenset(getattr(w, "dep_board_stale", None) or ()),
                 running={(k, j["name"]): _DP.dep_keys(j) for k, j in w.running.items()},
                 lanes=getattr(w, "dep_lanes", None) or w.peer_todo)
