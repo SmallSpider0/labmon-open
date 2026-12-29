@@ -6821,6 +6821,7 @@ function colabEditDrawer(pid, section = "") {
   const subSec = isOwner ? `<section class="card"><div class="chd wrap"><b>${esc(t("colab.ed_sub_title"))}</b><span class="sp"></span>
       <span class="colab-sub-presets sm"><span class="mut">${esc(t("colab.ed_sub_quick"))}</span><button type="button" class="btn mini-btn" data-ced="sub-preset" data-cu="100"${dis}>Pro 100 CU</button><button type="button" class="btn mini-btn" data-ced="sub-preset" data-cu="500"${dis}>Pro+ 500 CU</button></span>
     </div>
+    <div class="sm mut">${esc(t("colab.ed_sub_hint"))}</div>
     <div class="aform">
       <label>${esc(t("colab.ed_sub_day_lbl"))}<input class="ain" type="number" min="1" max="31" step="1" data-cedf="sub_grant_day" value="${esc(f.sub_grant_day)}" placeholder="${esc(t("colab.ed_sub_day_ph"))}"${dis}></label>
       <label>${esc(t("colab.ed_sub_cu_lbl"))}<input class="ain" type="number" min="0.01" max="100000" step="any" data-cedf="sub_monthly_cu" value="${esc(f.sub_monthly_cu)}" placeholder="${esc(t("colab.ed_sub_cu_ph"))}"${dis}></label>
