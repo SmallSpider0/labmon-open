@@ -2256,11 +2256,12 @@ module.exports = function register(ctx) {
     const amdCard = run(A, 'hostCard(D.hosts.find(x => x.id === "amd-1"), {mode: "wall"})');
     const amdCompact = run(A, 'hostCompactRow(D.hosts.find(x => x.id === "amd-1"))');
     const amdRes = run(A, 'resCard(D.hosts.find(x => x.id === "amd-1"))');
-    const amdNow = run(A, 'hostNowSec(D.hosts.find(x => x.id === "amd-1")).h');
+    const amdNow = run(A, 'hostNowSec(D.hosts.find(x => x.id === "amd-1"))');
     has(amdCard, ">ROCm<"); has(amdCompact, ">ROCm<");
     has(amdRes, "利用率暂不可用"); ok(!amdRes.includes("width:0%"), "util=null 不应画假 0% 进度条");
     has(amdNow, "利用率暂不可用"); has(amdNow, "ROCm");
-    ok(!amdCard.includes("0%") && !amdNow.includes("<b>0%</b>"), "缺利用率不得显示假 0%");
+    has(amdCard, '<span class="mut">利用</span> <b>—</b>', "缺利用率的主机卡应显示利用 —");
+    ok(!/利用[^<]*<b>\s*0%\s*<\/b>|利用\s*0%/.test(amdCard) && !amdNow.includes("<b>0%</b>"), "缺利用率不得显示假 0%");
 
     const missCard = run(A, 'hostCard(D.hosts.find(x => x.id === "amd-miss"), {mode: "wall"})');
     const missCompact = run(A, 'hostCompactRow(D.hosts.find(x => x.id === "amd-miss"))');

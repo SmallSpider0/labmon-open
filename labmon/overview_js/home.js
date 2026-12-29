@@ -1507,7 +1507,23 @@ function homeKpiData() {
 }
 
 const homeKpiValidIds = (kd = homeKpiData()) => new Set(kd.cards.map(c => c.id));
-const canOpenKpiDrawer = id => !!id && homeKpiValidIds().has(id);
+const canOpenKpiDrawer = (id, kd) => !!id && homeKpiValidIds(kd).has(id);
+
+// 单轮 render 惰性复用 homeKpiData()：仅按快照/身份/ACC.me/语言引用匹配，严禁跨刷新残留脏缓存
+function createHomeKpiMemo() {
+  let snap = null;
+  return () => {
+    const d = D, me = ME, live = LIVE;
+    const accMe = typeof ACC !== "undefined" ? ACC.me : null;
+    const lang = typeof langResolved === "function" ? langResolved() : "";
+    if (snap && snap.d === d && snap.me === me && snap.live === live && snap.accMe === accMe && snap.lang === lang) {
+      return snap.data;
+    }
+    const data = homeKpiData();
+    snap = {d, me, live, accMe, lang, data};
+    return data;
+  };
+}
 
 function homeKpiBuildCards(kd) {
   const {selfView, now, allHosts, hostsUp, gUsed, gTot, vramPct, totalGpus, freeGpus, U,
@@ -1976,8 +1992,7 @@ function kpiAlertsDrawer(kd) {
     + `<div class="dft kdrw-ft"><span class="sm mut">${esc(t("member.home_kpi_alerts_ft_hint"))}</span><div class="kdrw-ft-acts">${footBtns}</div></div>`;
 }
 
-function homeKpiDrawer(id) {
-  const kd = homeKpiData();
+function homeKpiDrawer(id, kd = homeKpiData()) {
   if (!kd.cards.some(c => c.id === id)) return "";
   if (id === "compute") return kpiComputeDrawer(kd);
   if (id === "work") return kpiWorkDrawer(kd);
@@ -2128,12 +2143,12 @@ function homeChecklistCard() {
     + `</section>`;
 }
 
-function home(opts = {}) {
+function home(opts = {}, getKpi = null) {
   const {show: showOb, noHost, poolAllReturned, colabPoolN, colabInvN, hasColabCompute} = homeOnboardState();
   const fleetSrvs = D.fleet?.servers || [], fleetN = fleetSrvs.length;
   const optOutN = fleetSrvs.filter(s => s.manage?.opt_out).length;
   const intro = showOb ? homeOnboardCard({noHost, poolAllReturned, colabPoolN, colabInvN, hasColabCompute, fleetN, optOutN}) : "";
-  const kd = homeKpiData();
+  const kd = getKpi ? getKpi() : homeKpiData();
   const {allJobs, allw, waitMeta, alerts} = kd;
   let alertsHtml = "";
   if (alerts.na) {

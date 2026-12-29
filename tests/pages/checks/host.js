@@ -2312,9 +2312,9 @@ function registerRenewAlertTier(ctx) {
     const C = accCtx(S, VIEWER, "#/hosts");
     const card = run(C, 'hostCard(D.hosts.find(x => x.id === "pc-win-cpu"), {mode: "hosts"})');
     const row = run(C, 'hostCompactRow(D.hosts.find(x => x.id === "pc-win-cpu"))');
-    const nowSec = run(C, 'hostNowSec(D.hosts.find(x => x.id === "pc-win-cpu")).h');
+    const nowSec = run(C, 'hostNowSec(D.hosts.find(x => x.id === "pc-win-cpu"))');
     const res = run(C, 'resCard(D.hosts.find(x => x.id === "pc-win-cpu"))');
-    const lab = run(C, 'cardLab(D.hosts.find(x => x.id === "pc-win-cpu"), null, 0, 20, {L: 120})');
+    const lab = run(C, '(() => { const prev = TLH; TLH = {hs: D.hosts, showHost: true}; try { return cardLab(D.hosts.find(x => x.id === "pc-win-cpu"), null, 0, 20, {L: 120}); } finally { TLH = prev; } })()');
 
     for (const [nm, html] of [["卡片", card], ["紧凑行", row], ["抽屉", nowSec], ["主机页", res]]) {
       clean(html, `#1904 ${nm}`);
@@ -2349,11 +2349,11 @@ function registerRenewAlertTier(ctx) {
 
     // 容器 cgroup 配额（cfs 或经 apply_cpu_quota 改为 config 但仍有 cpu_ns）仍按 cpu_quota 分母显示
     const cfsCard = run(C, 'hostCard(D.hosts.find(x => x.id === "srv-cfs"), {mode: "hosts"})');
-    const cfsNow = run(C, 'hostNowSec(D.hosts.find(x => x.id === "srv-cfs")).h');
+    const cfsNow = run(C, 'hostNowSec(D.hosts.find(x => x.id === "srv-cfs"))');
     has(cfsCard, "1.5/2.0"); ok(!cfsCard.includes("配额 2 核"), "容器 cfs 配额不应显示软配额说明");
     has(cfsNow, "1.5 / 2.0 核");
     const cgCfgCard = run(C, 'hostCard(D.hosts.find(x => x.id === "srv-cg-cfg"), {mode: "hosts"})');
-    const cgCfgNow = run(C, 'hostNowSec(D.hosts.find(x => x.id === "srv-cg-cfg")).h');
+    const cgCfgNow = run(C, 'hostNowSec(D.hosts.find(x => x.id === "srv-cg-cfg"))');
     has(cgCfgCard, "4.0/4.0"); ok(!cgCfgCard.includes("4.0/32") && !cgCfgCard.includes("配额 4 核"), "带 cpu_ns 的 config 配额容器不得误用 nproc");
     has(cgCfgNow, "4.0 / 4.0 核"); ok(!cgCfgNow.includes("4.0 / 32"), "抽屉中带 cpu_ns 的 config 配额容器不得误用 nproc");
   });

@@ -3,7 +3,7 @@
 改了页面时怎么测，规则见 [运维与测试细则「怎么测与离线预览」](../../docs/workflow/ops.md#怎么测与离线预览)。
 
 - `tests.test_pages` 会渲染工作台、项目页与登录页、编译脚本，再在 node 的 DOM 桩（`dom.js`）里逐个路由渲染并断言（不漏 NaN/undefined、恶意字符串都转义、各处回归）。
-  快照在 `snapshots.py`，加了字段或页面分支就补进去，断言按页面/主题分在 `checks/`（统一入口 `check.js`）。部署脚本的冒烟检查 `smoke.js` 与它共用 `dom.js` 的 `leak`。
+  快照在 `snapshots.py`，加了字段或页面分支就补进去，断言按页面/主题分在 `checks/`（统一入口 `check.js`），稳定测试 ID 与分组覆盖域账本在 `ledger.json`（`check.js` 与 `test_pages_checks_registered_and_ledger` 双向校验防漏接与重名）。部署脚本的冒烟检查 `smoke.js` 与它共用 `dom.js` 的 `leak`。
 
 编码代理与 CLI 代理严禁启动本机 Chrome、Chromium、Safari、Playwright 或任何无头浏览器。没有内置浏览器的环境只跑 `python3.11 tests/run.py tests/test_pages.py`（Node DOM 桩）和静态检查，宽屏与窄屏的视觉验收交总控通过内置浏览器或安排人工完成。
 

@@ -498,7 +498,7 @@ function requestLazyMods(names, how, targetKey) {
     if (rkey(route()) === targetKey || (route().drw && targetKey.startsWith("drw:"))) render(false);
   });
 }
-function render(how) {
+function render(how, _kpiMemo = null) {
   // how：true 是换了页（滚回顶上），"keep" 是只开关了抽屉，false 是定时刷新。
   // 定时刷新时：用户正选着文字就先不重画，选区一取消再补；内容没变就不动页面
   if (!how && selecting()) {
@@ -541,12 +541,13 @@ function render(how) {
     }
   }
   const drwNeed = overviewMissingModules(overviewModulesForDrawer(r.drw));
-  if (!drwNeed.length && ["kpi", "colaboauth"].includes(r.drw?.k) && !canOpenDrawer(r)) {
+  const getKpi = typeof _kpiMemo === "function" ? _kpiMemo : createHomeKpiMemo();
+  if (!drwNeed.length && ["kpi", "colaboauth"].includes(r.drw?.k) && !canOpenDrawer(r, getKpi)) {
     const target = pageHref(r);
     dStackPrune();
     history.replaceState(withBg(history.state || {}, parsePage(target)), "", target);
     RHASH = location.hash;
-    return render(how);
+    return render(how, getKpi);
   }
   if (r.redirectFrom) {
     history.replaceState(withBg(history.state || {}, {kind: "colab"}), "", "#/colab");
@@ -560,7 +561,7 @@ function render(how) {
   if (r.kind !== "log" && POP?.k?.startsWith("menu:fm:lg:")) popClose();
   accLeave(r);
   standaloneLeave(r);
-  clearNewWizIfLeaving(!drwNeed.length && canOpenDrawer(r) ? r.drw : null);
+  clearNewWizIfLeaving(!drwNeed.length && canOpenDrawer(r, getKpi) ? r.drw : null);
   if (r.kind !== "pool" && typeof poolHistClear === "function") poolHistClear(true);
   if (r.kind !== "colab" && typeof colabHistClear === "function") colabHistClear(true);
   const nm = navModel(r);
@@ -611,14 +612,14 @@ function render(how) {
     if (justSwitched) frameChanged();
     if (how === true) pageScroller().scrollTop = 0;
     if (back && !justSwitched) try { if (typeof f.contentWindow?.projectFrame !== "function") f.contentWindow?.drawTimeline?.(); } catch (e) {}       // 兼容旧测试桩
-    drawer(r);
+    drawer(r, getKpi);
     scheduleOverviewPreheat();
     return fitPops();                                   // 项目页的「管理」抽屉里也有弹窗（#143：以前这条路不量，靠右的伸出屏幕）
   }
   syncFrameActive(null);
   FRAME = null; frameFit(); view.hidden = false; setFramesVisible(frames, false); TLH = null;
   const html = standbyBar() + lanBar() + (r.kind === "home" || r.kind === "hosts" ? sessionBar() : "") + (r.kind === "hosts" ? hostsPage() : r.kind === "host" ? hostPage(r.id) : r.kind === "pool" ? poolPage() : r.kind === "colab" ? colabPage(colab) : r.kind === "disk" ? diskPage(r) : r.kind === "people" ? peoplePage() : r.kind === "log" ? logPage(r.f)
-    : r.kind === "me" ? `<div class="account-content">${mePage(r.tab, r)}</div>` : home());
+    : r.kind === "me" ? `<div class="account-content">${mePage(r.tab, r)}</div>` : home({}, getKpi));
   if (how === true || !LAST) {                          // 换了页：整块换、滚回顶上
     view.innerHTML = LAST = html;
     pageScroller().scrollTop = 0;
@@ -626,7 +627,7 @@ function render(how) {
     morphHtml(view, html); LAST = html;
   }
   if (r.kind === "log") logSync(r.f);                  // 记录页的列表归它自己按天局部更新（#604）
-  drawer(r);
+  drawer(r, getKpi);
   if (FFOCUS) { const el = document.getElementById(FFOCUS); el?.focus({preventScroll: true}); if (el?.type === "search") el.selectionStart = el.selectionEnd = el.value.length; FFOCUS = null; }
   if (FSCROLL) { const el = document.getElementById(FSCROLL); FSCROLL = null; el?.scrollIntoView({block: "nearest"}); }      // 不用平滑滚动：预览回来再重画会把它打断
   if (r.kind === "pool" || r.kind === "colab") syncEntitySwitcherScroll();
@@ -677,14 +678,14 @@ function renewLeave() { if (typeof RPICK !== "undefined") RPICK = null; }     //
 function clearNewWizIfLeaving(nextDrw) {
   if (DKEY?.startsWith("new:") && (!nextDrw || nextDrw.k !== "new") && FWIZ?.kind === "open" && !FWIZ.sid) FWIZ = null;
 }
-function canOpenDrawer(r) {
+function canOpenDrawer(r, getKpi = null) {
   if (!r.drw) return false;
   const k = r.drw.k;
   if (k === "colaboauth") return ME?.role === "admin";
   if (k === "colabedit") return colabPoolVisible(r.drw.id) || colabCanEdit(r.drw.id);
   if (k === "colabgrab" || k === "colabcu" || k === "colabdrive" || k === "colabevents") return colabPoolVisible(r.drw.id);
   if (k === "logtail") return logTailVisible(logTailNorm(Object.fromEntries(new URLSearchParams(r.drw.id))));
-  if (k === "kpi") return canOpenKpiDrawer(r.drw.id);
+  if (k === "kpi") return canOpenKpiDrawer(r.drw.id, getKpi ? getKpi() : undefined);
   if (k === "proj" || k === "arch" || k === "newproj" || k === "homecust" || k === "ext" || k === "host" || k === "help") return true;
   if (k === "maint") return canOpenMaintenance(r.drw.id);
   if (k === "otherproj") return canUseFullScope();
@@ -742,7 +743,7 @@ function leaveDrawer(nextDrw, nextKey, {closing = false} = {}) {
   if (((k.startsWith("maint:") && (nk !== "maint" || k !== nextKey)) || (typeof MAINT !== "undefined" && MAINT && (nk !== "maint" || MAINT.project !== nid))) && typeof maintLeave === "function") maintLeave();
   if (!keepDraft && (k === "announce:" || (typeof ANN_DRW !== "undefined" && ANN_DRW)) && nk !== "announce" && typeof announceLeave === "function") announceLeave();
 }
-function drawer(r) {
+function drawer(r, getKpi = null) {
   const el = document.getElementById("drw"), pane = document.getElementById("drwp");
   const drwNeed = overviewMissingModules(overviewModulesForDrawer(r.drw));
   if (r.drw && drwNeed.length) {
@@ -760,7 +761,7 @@ function drawer(r) {
     requestLazyMods(drwNeed, "keep", "drw:" + r.drw.k);
     return;
   }
-  const d = canOpenDrawer(r) ? r.drw : null;
+  const d = canOpenDrawer(r, getKpi) ? r.drw : null;
   if (!d) {
     if (!DKEY) { leaveDrawer(null, null, {closing: true}); return; }
     const k = DKEY, prevSec = pane.dataset.section || "", back = pane.contains(document.activeElement) || document.activeElement === document.body;
@@ -781,7 +782,7 @@ function drawer(r) {
   const key = d.k === "colabedit" && d.section ? `${d.k}:${d.id}:${d.section}` : d.k === "disk" ? `disk:${d.domain || ""}:${d.id}:${d.nodeId || ""}` : `${d.k}:${d.id}`;
   leaveDrawer(d, key);
   const html = d.k === "srv" ? srvDrawer(d.id) : d.k === "new" ? newDrawer(d.id) : d.k === "renew" ? renewDrawer(d.id) : d.k === "merge" ? mergeDrawer(d.id) : d.k === "auto" ? autoOpsDrawer() : d.k === "recover" ? recoverDrawer(d.id) : d.k === "grab" ? grabDrawer(d.id) : d.k === "proj" ? projDrawer(d.id) : d.k === "maint" ? maintDrawer(d.id)
-    : d.k === "arch" ? archDrawer() : d.k === "otherproj" ? otherProjsDrawer() : d.k === "announce" ? announceDrawer() : d.k === "newproj" ? newProjectDrawer() : d.k === "homecust" ? homeCustomDrawer() : d.k === "kpi" ? homeKpiDrawer(d.id) : d.k === "colaboauth" ? colabDriveOauthDrawer() : d.k === "colabedit" ? colabEditDrawer(d.id, d.section) : d.k === "colabgrab" ? colabGrabDrawer(d.id) : d.k === "colabcu" ? colabCuDrawer(d.id) : d.k === "colabdrive" ? colabDriveDrawer(d.id) : d.k === "colabevents" ? colabEventsDrawer(d.id) : d.k === "logtail" ? logTailDrawer(d.id) : d.k === "shared" ? sharedDrawer(d.id) : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "poolexpand" ? poolExpandDrawer() : d.k === "pool" ? poolDrawer(d.id) : d.k === "disk" ? diskDrawer(d) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
+    : d.k === "arch" ? archDrawer() : d.k === "otherproj" ? otherProjsDrawer() : d.k === "announce" ? announceDrawer() : d.k === "newproj" ? newProjectDrawer() : d.k === "homecust" ? homeCustomDrawer() : d.k === "kpi" ? homeKpiDrawer(d.id, getKpi ? getKpi() : undefined) : d.k === "colaboauth" ? colabDriveOauthDrawer() : d.k === "colabedit" ? colabEditDrawer(d.id, d.section) : d.k === "colabgrab" ? colabGrabDrawer(d.id) : d.k === "colabcu" ? colabCuDrawer(d.id) : d.k === "colabdrive" ? colabDriveDrawer(d.id) : d.k === "colabevents" ? colabEventsDrawer(d.id) : d.k === "logtail" ? logTailDrawer(d.id) : d.k === "shared" ? sharedDrawer(d.id) : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "poolexpand" ? poolExpandDrawer() : d.k === "pool" ? poolDrawer(d.id) : d.k === "disk" ? diskDrawer(d) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
   el.dataset.dk = d.k;
   const section = d.section || "";
   const previous = pane.dataset.section;
