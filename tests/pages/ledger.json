@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "total": 694,
+  "total": 695,
   "groups": {
     "announcements": {"domain": "全站公告横幅与管理抽屉", "count": 9},
     "archive": {"domain": "项目归档、恢复与侧栏入口", "count": 6},
@@ -19,7 +19,7 @@
     "maintenance": {"domain": "运维代操作入口、三步抽屉与追踪", "count": 7},
     "manage": {"domain": "项目管理抽屉、登记分组与配置", "count": 19},
     "mobile": {"domain": "窄屏防溢出、表格卡片化与导航", "count": 19},
-    "overview": {"domain": "工作台路由、抽屉与总览业务回归", "count": 293},
+    "overview": {"domain": "工作台路由、抽屉与总览业务回归", "count": 294},
     "per_host": {"domain": "清单单机并发上限提示与调并发", "count": 3},
     "pool_limit": {"domain": "共有池单格任务时长上限与四态徽标", "count": 4},
     "project": {"domain": "项目页区块、KPI、任务表与刷新", "count": 104},
@@ -373,6 +373,7 @@
     {"id": "overview:4a03342c26", "g": "overview", "n": "WSL2 外部占卡暂停放行、共享模式、不报异常与抽屉 9p 路径提醒（#114 P3）"},
     {"id": "overview:dfb032fd33", "g": "overview", "n": "afterText / occItems / hostTags / hostShort / noWorkBadge"},
     {"id": "overview:86ebb88b12", "g": "overview", "n": "alertsOf：可续租时有 [fleet] 段说到主机页点，没有就说去平台；掉线、旧状态、租期将到"},
+    {"id": "overview:2fb9964c7e", "g": "overview", "n": "alertsOf：内存闸门滞回区间一致性与个人独立机空载降噪"},
     {"id": "overview:ecd5b0900c", "g": "overview", "n": "etaOf：进度 → 推演的 run 条 → worker 的预计时长 → 清单估时 → 没有"},
     {"id": "overview:a9e44a85fa", "g": "overview", "n": "fleetAlerts / guardText / gdIcon"},
     {"id": "overview:25ee19edc0", "g": "overview", "n": "fleetops 与 fleetgrab 英文 preview 按 code / pending / reason_codes / block_code 判定"},

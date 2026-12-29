@@ -1346,15 +1346,28 @@ def card_conc(j, on, jobs):
     return sum(len({id(o) for o in jobs if not _C.is_hold(o["name"]) and g in (o.get("gpus") or [])} | {id(j)}) for g in on) / len(on)
 
 
+def _mem_ratio(mem):
+    if isinstance(mem, dict):
+        lim, anon = mem.get("limit"), mem.get("anon")
+        if _mfin(lim) and lim > 0 and _mfin(anon):
+            return anon / lim
+    return None
+
+
+def mem_gate_step(prev, m):
+    """收不回的内存达到上限的 90% 暂停放行，降至 85% 恢复。"""
+    ratio = _mem_ratio(m)
+    if ratio is None or ratio <= _C.GATE_OFF:
+        return False
+    return ratio >= _C.GATE or bool(prev)
+
+
 def ram_shrink_gate_step(was, mem):
     """整机物理内存水位滞回熔断唯一实现（#873，measure.mem_events 与 sched.ram_shrink_off_reason 共用）：
     anon/limit >= RAM_SHRINK_STOP 停缩，< RAM_SHRINK_RESUME 恢复；中间带或单轮 mem 瞬态缺失保留原状态 was（对齐 thr_step）。"""
-    if not isinstance(mem, dict):
+    ratio = _mem_ratio(mem)
+    if ratio is None:
         return bool(was)
-    lim, anon = mem.get("limit"), mem.get("anon")
-    if not (_mfin(lim) and lim > 0 and _mfin(anon)):
-        return bool(was)
-    ratio = float(anon) / float(lim)
     if ratio >= _C.RAM_SHRINK_STOP - 1e-9:
         return True
     if ratio < _C.RAM_SHRINK_RESUME - 1e-9:
@@ -1673,6 +1686,7 @@ class MeasureMixin:
           时间窗内继续递增则折叠累计，窗满记一条带累计增量与高压峰值的摘要；
         - 发生 oom_kill：立即记录（合并窗口内尚未输出的增量），不受时间窗延迟；跨重启恢复基线，容器重建计数归零平滑衔接（#873）。
         不改 oom_of 判定，也不改 status.json 里的原始 failcnt / oom_kill 字段。"""
+        prev_gate = self.gate
         cur_st = started if started is not None else (self.info.get("started") if isinstance(getattr(self, "info", None), dict) else None)
         if _mfin(cur_st) and cur_st > 0:
             prev_st = getattr(self, "_prev_started", None)
@@ -1682,15 +1696,13 @@ class MeasureMixin:
                 self.failcnt = None
                 self.ram_oom_until = 0.0
                 self.ram_shrink_hi = False
+                prev_gate = False
             self._prev_started = float(cur_st)
         self.ram_shrink_hi = ram_shrink_gate_step(getattr(self, "ram_shrink_hi", False), m)
-        if not m or not m.get("limit"):
+        if _mem_ratio(m) is None:
+            self.gate = False
             return
         now = _C.time.time() if t is None else t
-        on = m["anon"] / m["limit"] >= _C.GATE
-        if on != self.gate:
-            self.event("gate", "内存闸门%s：收不回的内存 %.1f / %.1f GiB" % ("关闭，停止放行" if on else "打开，恢复放行", m["anon"], m["limit"]))
-            self.gate = on
         raw_fc, raw_oom = m.get("failcnt"), m.get("oom_kill")
         fc = float(raw_fc) if _mfin(raw_fc) and raw_fc >= 0 else None
         oom = int(raw_oom) if _mfin(raw_oom) and raw_oom >= 0 else None
@@ -1704,8 +1716,13 @@ class MeasureMixin:
                 self.ram_oom_until = 0.0
                 self.failcnt = None
                 self.ram_shrink_hi = ram_shrink_gate_step(False, m)
+                prev_gate = False
             # 仅有效数值更新基线（容器重建无 started 时 oom < prev 平滑归新值）；单轮缺失或脏值保留原基线不抹零
             self.failcnt_oom = oom
+        on = mem_gate_step(prev_gate, m)
+        if on != self.gate:
+            self.event("gate", "内存闸门%s：收不回的内存 %.1f / %.1f GiB" % ("关闭，停止放行" if on else "打开，恢复放行", m["anon"], m["limit"]))
+            self.gate = on
         if oom_delta > 0:
             self.ram_oom_until = max(getattr(self, "ram_oom_until", 0.0) or 0.0, now + _C.RAM_OOM_COOL_S)
             tot = self.failcnt_pend + fc_delta
@@ -1720,7 +1737,7 @@ class MeasureMixin:
             self.failcnt_t, self.failcnt_pend, self.failcnt_peak, self.failcnt_last_fc = now, 0, None, None
             return
         had_pend = self.failcnt_pend > 0
-        if fc_delta > 0 and on:
+        if fc_delta > 0 and mem_gate_step(False, m):  # 只按当轮高压计数，忽略滞回
             self.failcnt_pend += fc_delta
             self.failcnt_peak = max(self.failcnt_peak, m["anon"]) if self.failcnt_peak is not None else m["anon"]
             self.failcnt_last_fc = fc
