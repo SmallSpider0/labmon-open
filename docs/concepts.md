@@ -36,7 +36,7 @@
 | 24 | 服务端相对路径跳转回看板根 | `serve.root_rel`（`serve.login_url`） | [→](concepts/core.md#c24) |
 | 25 | PID 文件 | worker 的 `read_pid`、`read_current`、`drop_current` | [→](concepts/worker.md#c25) |
 | 26 | 跨平台文件锁 | `worker.osutil.lock_file` / `unlock_file` / `file_lock`、`worker.common.flock`、`worker.queue.reg_lock` | [→](concepts/core.md#c26) |
-| 27 | 告警受众、规范告警键、估时调优、wait 唤醒 | `collect.alert` / `session_first` / `_est_low_alerts` / `TUNING_ALERT_PREFIXES`、`serve.Project.push_owner`、`failures.alert_key`、`waits.wait_check` | [→](concepts/core.md#c27) |
+| 27 | 告警受众、规范告警键、资源与估时调优、wait 唤醒 | `collect.alert` / `session_first` / `_ram_fit_alerts` / `_est_low_alerts` / `TUNING_ALERT_PREFIXES`、`serve.Project.push_owner`、`failures.alert_key`、`waits.wait_check` | [→](concepts/core.md#c27) |
 | 28 | 问题报告、处置回执自动推进 | `records.report` / `triage_report`、`tools/issue_watch.py` | [→](concepts/core.md#c28) |
 | 29 | 事件记录、种类/主视图降噪 | `records.log_events` / `records`、`store.iter_records_merged` / `aggregate_wait_events`、`waitHitsIn` | [→](concepts/core.md#c29) |
 | 30 | 主机缺省值、worker 过期门槛 | `config.host_defaults`、`config.PORT` | [→](concepts/core.md#c30) |
@@ -104,7 +104,7 @@
 | 92 | `labmon wait` 长轮询 | `waits.wait`、`__main__.cmd_wait` | [→](concepts/core.md#c92) |
 | 93 | wait 活跃追踪 | `failures.retried` / `advance` / `obsolete` / `reconcile` / `_complete_lanes` / `_reject_cache` / `_compact` / `receipts` | [→](concepts/core.md#c93) |
 | 94 | 页面改动与管理员定向通知实验会话 | `records.tell`、`records.told`、`POST /api/admin/tell` | [→](concepts/core.md#c94) |
-| 95 | 资源估计 | worker `estimate`、`hist_index`、`peak_rows` | [→](concepts/worker.md#c95) |
+| 95 | 资源估计与显存偏高提醒 | worker `estimate`、`hist_index`、`peak_rows`、`vram_fit` | [→](concepts/worker.md#c95) |
 | 96 | 预计时长、同卡并发 `k` 与单格准入 | worker `duration` / `HistIndex` / `pure.admit_minutes` / `pure.job_limit_hit` | [→](concepts/worker.md#c96) |
 | 97 | 任务依赖 | `worker.pure.job_hints` / `dep_keys` / `clean_dep_pairs` / `clean_dep_lane` / `filter_todo_lanes` / `peer_dep_view` / `terminal_supersedes` / `pick_newer_pending` / `after_closure` / `par_window_blocks` / `PAR_WIN_DEADLOCK_MARK` / `DEAD_DEPS` / `lane_file_key` / `lane_authority_rank` / `dedup_lane_replicas` / `on_shared_disk` / `encode_deps_board` / `parse_deps_board` / `merge_dep_state` | [→](concepts/worker.md#c97) |
 | 98 | 成组起跑 | worker `hints` | [→](concepts/worker.md#c98) |

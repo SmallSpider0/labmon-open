@@ -57,6 +57,7 @@ labmon escalate resolve --project demo --key eval:scope
 - `cpu_low:<source>:<class>`: under-provisioned cores. Raise `cpus=` on queued jobs in this class and confirm code respects `$LABMON_CPUS`; if single-threaded is intended, setting `OMP_NUM_THREADS=1` suppresses the alert.
 - `cpu_high:<source>:<class>`: declared `cpus=` far exceeds usage. The worker converges automatically; to free cores immediately, lower `cpus=` on queued rows (no need to split train-then-CPU-summary rows).
 - `ram_high:<source>:<class>`: manual `ram=` far exceeds steady-state usage. Leave running jobs alone and lower or remove `ram=` on queued rows in this class.
+- `vram_high:<来源>:<类>` 表示手写单卡显存明显高于实测。先核对后续阶段和同族历史的最高用量，确认有余量再调低未开跑同类变体的 `vram=`。在跑任务不必停，记账不变。独用期间利用率低只是一条排查线索。
 - `est_low:<清单>:<类>` 提醒手写估时偏低。在跑任务不必停。先用 `labmon status` 核对进度，按实跑耗时调高同清单未开跑同类任务的 `est_min`，或拆短任务。没有待跑同类时，复核下次提单的估时。同轮有 `task_lease:` 时先处理租期风险。
 - `noprogress:<job>:…`: past estimate with no real progress (`k > 0`); silence wakes again on a backoff ladder. Check `labmon status`: if running fine, do not kill — add real `PROGRESS k/N` to queued scripts (no fake shell progress). If stuck, run `labmon queue kill`.
 - `progress_skew:<lane>:<class>`: progress ticks are severely skewed against wall time. Leave running jobs alone; fold lightweight validation/export/packaging into 1–2 steps per [lists.md](lists.md#progress-lines-required) instead of 1:1 with heavy training.

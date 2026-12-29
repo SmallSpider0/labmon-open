@@ -1294,9 +1294,28 @@ def job_sus(j, now):
     return min(wall, max(0.0, float((j.get("use") or {}).get("sus_s") or 0.0)))
 
 
+def reset_vram_clock(u):
+    for key in ("vram_pk0", "vram_peak_t", "vram_peak_ref"):
+        u.pop(key, None)
+
+
+def _vram_clock(u, t, peak_mb):
+    """只计连续可测区间，参考峰值用 GiB。失测不清记账峰值。"""
+    if not peak_mb:
+        reset_vram_clock(u)
+        return
+    peak = peak_mb / 1024
+    ref = u.get("vram_peak_ref")
+    if ref is None or t - u["t"] > _C.STATUS_STALE_S:
+        u.update(vram_pk0=t, vram_peak_t=t, vram_peak_ref=peak)
+    elif peak > ref + max(_C.VRAM_PEAK_STEP_GB, ref * _C.VRAM_PEAK_STEP_FRAC):
+        u.update(vram_peak_t=t, vram_peak_ref=peak)
+
+
 def resume_use(old, t0, status_t):
     """接管保留积分和已确认的挂起秒数，重新观测挂起。旧状态缺卡秒时仅衔接一次。"""
     u = dict(old.get("use") or {})
+    reset_vram_clock(u)
     u.pop("sus_on", None)
     if old.get("hold") or _C.is_hold(old.get("name")):
         u["gpu_s"] = 0.0
@@ -1632,6 +1651,9 @@ class MeasureMixin:
             prev_cp = max(float(prev_vp) / ng_pk, max((float(v) for v in (u.get("vram_by") or {}).values()), default=0.0))
         new_vp = (prev_vp or None) if vram_unmeasured else max(vram, prev_vp)
         new_cp = (prev_cp or None) if vram_unmeasured else max(card_now, prev_cp or 0.0, (float(new_vp) / ng_pk) if new_vp else 0.0)
+        measured = (not stopped and not vram_unmeasured and not u.get("vram_estimated")
+                    and vram > 0 and len(on) == 1 and not on.intersection(obs))
+        _vram_clock(u, t, new_cp if measured else None)
         u.update(t=t, ticks=ticks, rchar=rd, wchar=wr, nproc=len(pids), ram=ram_r, ram_peak=new_pk,
                  vram=None if vram_unmeasured else vram,
                  vram_peak=new_vp,

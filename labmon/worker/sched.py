@@ -609,6 +609,40 @@ def ram_fit(j, now=None, *, hist_peak=None, mem=None, oom_cool=False):
     return None
 
 
+def vram_fit(j, now, *, hist=(), resets=None):
+    """只提醒仍影响占用或联合准入的手写单卡显存，不改记账。"""
+    u, e = j.get("use") or {}, j.get("est") or {}
+    cards, hint = j.get("gpus") or (), j.get("vram") or 0
+    if (j.get("kind") != "queue" or j.get("ext") or job_ngpu(j) != 1 or len(cards) != 1
+            or j.get("excl") in ("gpu", "host") or j.get("vrel") or not hint
+            or str(cards[0]).startswith("mps-") or u.get("vram_estimated") or u.get("sus_on")
+            or not u.get("vram") or u.get("vram_pk0") is None or u.get("vram_peak_t") is None
+            or now - u["t"] > _C.STATUS_STALE_S
+            or now - u["vram_pk0"] < _C.VRAM_FIT_WARM_S or now - u["vram_peak_t"] < _C.VRAM_STABLE_S):
+        return None
+    joint = (j.get("q") or {}).get("joint") or j.get("joint")
+    if not (is_hint_src(e.get("src")) and e.get("vram") == hint) and not (joint and hint > e.get("vram", 0)):
+        return None
+    peak = _peak_val(u, "vram_peak")
+    limit = min(hint * _C.VRAM_HIGH_FRAC, hint - _C.VRAM_HIGH_GAP_GB)
+    if not peak or peak > limit:
+        return None
+    if hist:
+        ix = hist_index(hist, resets)
+        _, _, vpeak, floor, _, _ = _resource_history(ix, _resource_keys(j, queue=False), j, tuning=True)
+        if floor["vram"][0]:
+            return None
+        if vpeak:
+            peak = max(peak, max(_peak_val(h, "vram_peak") for h in vpeak[1]))
+            if peak > limit:
+                return None
+    out = {"peak": round(peak, 2), "vram": hint}
+    util = u.get("util_mean")
+    if _P.solo_gpu(u) and isinstance(util, (int, float)) and not isinstance(util, bool) and _num_ok(util) and 0 <= util < 20:
+        out["util_mean"] = util
+    return out
+
+
 def _hint_guard_hit(r, kind, hist_val, hint_val, min_diff):
     """是否触发跨模型粗粒度历史保守保护（#785）：仅当任务声明了 tag、无自身 tag_name 精确历史而回退到粗粒度历史档（tag / name），
     且清单显式申报的提示值显著高于旧历史估算值（hint >= HINT_GUARD_MULT * hist 且 hint - hist >= min_diff）时生效。
@@ -2151,39 +2185,18 @@ def hist_after_reset(rows, resets, *, dur=False):
     return out
 
 
-def estimate(hist, r, live=None, resets=None, deps=None):
-    """资源估计：显存、内存取同类任务最近几次峰值的最大值 × 1.1，及单跑（同卡没有别的任务）时的平均 GPU 利用率。只看量到了用量的记录。worker 准入、推演与 fit 都用它。
-    显存、内存逐项依次看（#61、#282、#785）：同 tag 下去种子同名（tag_name）› 同 tag › 去掉种子编号后同名的历史 › 清单写的提示值（vram=、ram=，> 0 才算写了）
-    › 同一条队列的历史（同一份清单里可以是完全不同的任务，最弱，不盖过明写的提示值）› 0。这样同一批次 tag 下的轻量变体已有自身历史时不被重变体污染，
-    尚无自身历史的新变体仍可回退到同 tag；但若带 tag 的新变体尚无自身 tag_name 精确历史而回退到粗粒度历史档（tag / name），且清单显式申报的 vram= / ram=
-    显著高于该旧历史估算值（vram >= 2×hist 且差值 >= 4 GiB；ram >= 2×hist 且差值 >= 8 GiB，_hint_guard_hit），则改按清单提示值保守估算（util 置空，
-    fit / par_more 经 is_hint_src 按无实测提示值隔离），跑出首条自身实测后自动命中 tag_name 切回实测历史。“近几次”按跑成功的数，跑满 5 分钟后失败的（非 OOM）
-    只在比这几次里最旧的新时参与取最大值：没跑完的峰值只是下限，只能抬高、不占名额（peak_rows，#134）。
-    连续瘦身离群淘汰（#294）：内存/显存窗口内若最近连续 OUTLIER_DROP_N（3）次跑成功且非 OOM 的记录（及期间/之后非 OOM 记录）峰值均严格低于窗口全量最大值的 OUTLIER_DROP_FRAC（50%），
-    且这批记录之间及之后没有同资源 OOM，认定负载已稳定瘦身，截断旧离群高点、仅按瘦身后的连续低峰计算 max × 1.1。来源：显存 src、内存 ram_src；util 跟着显存的来源走
-    （显存用的是提示值时为 None，不拿别的任务的利用率）。
-    CPU（cpus 整数核，job_cpus 取整；cpu_src 来源）：清单的 cpus= 优先（来源“提示值”），否则同类（同 tag 同名 › 同 tag › 同名 › 同队列）近几次 1 分钟峰值核数（cores_peak，
-    期 1 起才记，旧行当没有历史）的最大值 × 1.1，都没有按 CPU_DEFAULT（#4 维护者定：cpus= 优先于历史，历史优先于缺省）。
-    写了的 cpus= 同类实测明显低于它时只收小记账（cpu_shrink，#91、#292）：支持完赛历史（≥ CPU_SHRINK_N 次）与同变体在跑满稳定观察期的实测轨迹（live，live_cpu_rows），
-    cpus 是记账核数，cpus_set 记下清单写的值（开跑仍按它给，cpu_threads）。
-    OOM 后抬高（#62、#282）：用量行标了 oom 的（finish 经 oom_of 记）不进历史（它的峰值是被当时可用的量截住的）；同 tag 同名、同 tag、同名各档里，
-    取这一档最近一次跑成功之后的 OOM 记录，给 OOM 的那一项（vram 或 ram）一个下限 max(那次放行时的估计 est × 2, 那次的峰值 × 1.1)，几条取大；
-    其中粗粒度同 tag 档的 OOM 下限仅在该变体在同 tag 同名档尚无自身画像（无跑成功记录、且对该项无有效峰值及自身 OOM）时才回退采纳，避免重变体 OOM 污染已有自身样本的轻变体；
-    这一项的估计 = max(上面按顺序取的值, 下限)，提示值写小了的同样抬高。连续 OOM 连续翻倍（每条的 est 已含上一次的下限），封顶照 card_need、ram_need；
-    这一档有一次新的跑成功（退出码 0；跑了 5 分钟后被停下、别的错误退出的不算）就回到按实测估。同队列一档的 OOM 不算（同一份清单里可以是完全不同的任务）。来源是下限时 util 为 None。"""
-    ix = hist_index(hist, resets)
-    mk = (r["project"], r.get("tag"), _C.base_name(r["name"]), r.get("root"), r.get("queue"), r.get("cpus"), r.get("vram"), r.get("ram"),
-          tuple((x.get("project"), x.get("tag"), x["name"], x.get("cores_peak"), x.get("give")) for x in live or ()) if r.get("cpus") is not None else None)
-    keys = _C.hist_keys(r, (("tag_name", "tag") if r.get("tag") else ()) + ("name",) + (("queue",) if r.get("queue") else ()))
-    if deps is not None:                          # 用到的历史组（推演的缓存键按它取版本，#612）
-        deps.update(keys)
-    if mk in ix.est:                              # 输入全在键里（在跑轨迹只在写了 cpus= 时用到）
-        return dict(ix.est[mk])
+def _resource_keys(r, queue=True):
+    kinds = (("tag_name", "tag") if r.get("tag") else ()) + ("name",)
+    return _C.hist_keys(r, kinds + (("queue",) if queue and r.get("queue") else ()))
+
+
+def _resource_history(ix, keys, r, *, tuning=False):
+    """估算与显存提醒共用历史窗口和 OOM 下限。仅提醒排除估算显存。"""
     ok = lambda h: not h.get("oom") and (ran_ok(h) or (h.get("min") or 0) >= 5)     # noqa: E731 — 跑成功的，或跑了 5 分钟以上、不是 OOM 的（没跑成功的只能抬高：peak_rows）
     label = {"tag_name": "同 tag 同名", "tag": "同 tag", "name": "同名", "queue": "同队列"}
     rpeak = None                                  # 内存取自的那一档历史：(档, 记录)
     vpeak = None                                  # 显存取自的那一档历史：(档, 记录)（跳过 MPS 等 vram_peak=None 的记录）
-    floor = {"vram": (0.0, None), "ram": (0.0, None)}   # OOM 后的下限：(GiB, 来源)
+    floor = {"vram": (0.0, ""), "ram": (0.0, "")}         # OOM 后的下限：(GiB, 来源)
     tn_has = {"vram": False, "ram": False}        # tag_name 档对该资源是否已有自身画像（跑成功 / 有效峰值 / 自身 OOM）：有则不继承粗粒度 tag 档 OOM 下限
     cpu = (_M.job_cpus(r["cpus"]), "提示值") if r.get("cpus") is not None else None
     shrink = None                                 # 写了 cpus= 时，同 tag 同名 › 同 tag › 同名第一档有峰值的历史：(kind, 中文标签, rows)
@@ -2194,7 +2207,11 @@ def estimate(hist, r, live=None, resets=None, deps=None):
         hrs = peak_rows(same, "ram_peak", rows)
         if hrs and rpeak is None:
             rpeak = (kind, hrs)
-        hvs = peak_rows(same, "vram_peak", rows)
+        vs = same
+        if tuning:
+            vs = [h for h in same if not h.get("vram_estimated")
+                  and not any(str(g).startswith("mps-") for g in h.get("gpus") or ())]
+        hvs = peak_rows(vs, "vram_peak", rows)
         if hvs and vpeak is None:
             vpeak = (kind, hvs)
         cr = peak_rows(same, "cores_peak")
@@ -2224,6 +2241,38 @@ def estimate(hist, r, live=None, resets=None, deps=None):
             for v, s in ((2 * e, "放行时估 %.1f GiB ×2" % e), (1.1 * pk, "OOM 时峰值 %.1f GiB ×1.1" % pk)):
                 if round(v, 2) > floor[f][0]:
                     floor[f] = (round(v, 2), "%s 上次 OOM：%s" % (label[kind], s))
+    return label, rpeak, vpeak, floor, cpu, shrink
+
+
+def estimate(hist, r, live=None, resets=None, deps=None):
+    """资源估计：显存、内存取同类任务最近几次峰值的最大值 × 1.1，及单跑（同卡没有别的任务）时的平均 GPU 利用率。只看量到了用量的记录。worker 准入、推演与 fit 都用它。
+    显存、内存逐项依次看（#61、#282、#785）：同 tag 下去种子同名（tag_name）› 同 tag › 去掉种子编号后同名的历史 › 清单写的提示值（vram=、ram=，> 0 才算写了）
+    › 同一条队列的历史（同一份清单里可以是完全不同的任务，最弱，不盖过明写的提示值）› 0。这样同一批次 tag 下的轻量变体已有自身历史时不被重变体污染，
+    尚无自身历史的新变体仍可回退到同 tag；但若带 tag 的新变体尚无自身 tag_name 精确历史而回退到粗粒度历史档（tag / name），且清单显式申报的 vram= / ram=
+    显著高于该旧历史估算值（vram >= 2×hist 且差值 >= 4 GiB；ram >= 2×hist 且差值 >= 8 GiB，_hint_guard_hit），则改按清单提示值保守估算（util 置空，
+    fit / par_more 经 is_hint_src 按无实测提示值隔离），跑出首条自身实测后自动命中 tag_name 切回实测历史。“近几次”按跑成功的数，跑满 5 分钟后失败的（非 OOM）
+    只在比这几次里最旧的新时参与取最大值：没跑完的峰值只是下限，只能抬高、不占名额（peak_rows，#134）。
+    连续瘦身离群淘汰（#294）：内存/显存窗口内若最近连续 OUTLIER_DROP_N（3）次跑成功且非 OOM 的记录（及期间/之后非 OOM 记录）峰值均严格低于窗口全量最大值的 OUTLIER_DROP_FRAC（50%），
+    且这批记录之间及之后没有同资源 OOM，认定负载已稳定瘦身，截断旧离群高点、仅按瘦身后的连续低峰计算 max × 1.1。来源：显存 src、内存 ram_src；util 跟着显存的来源走
+    （显存用的是提示值时为 None，不拿别的任务的利用率）。
+    CPU（cpus 整数核，job_cpus 取整；cpu_src 来源）：清单的 cpus= 优先（来源“提示值”），否则同类（同 tag 同名 › 同 tag › 同名 › 同队列）近几次 1 分钟峰值核数（cores_peak，
+    期 1 起才记，旧行当没有历史）的最大值 × 1.1，都没有按 CPU_DEFAULT（#4 维护者定：cpus= 优先于历史，历史优先于缺省）。
+    写了的 cpus= 同类实测明显低于它时只收小记账（cpu_shrink，#91、#292）：支持完赛历史（≥ CPU_SHRINK_N 次）与同变体在跑满稳定观察期的实测轨迹（live，live_cpu_rows），
+    cpus 是记账核数，cpus_set 记下清单写的值（开跑仍按它给，cpu_threads）。
+    OOM 后抬高（#62、#282）：用量行标了 oom 的（finish 经 oom_of 记）不进历史（它的峰值是被当时可用的量截住的）；同 tag 同名、同 tag、同名各档里，
+    取这一档最近一次跑成功之后的 OOM 记录，给 OOM 的那一项（vram 或 ram）一个下限 max(那次放行时的估计 est × 2, 那次的峰值 × 1.1)，几条取大；
+    其中粗粒度同 tag 档的 OOM 下限仅在该变体在同 tag 同名档尚无自身画像（无跑成功记录、且对该项无有效峰值及自身 OOM）时才回退采纳，避免重变体 OOM 污染已有自身样本的轻变体；
+    这一项的估计 = max(上面按顺序取的值, 下限)，提示值写小了的同样抬高。连续 OOM 连续翻倍（每条的 est 已含上一次的下限），封顶照 card_need、ram_need；
+    这一档有一次新的跑成功（退出码 0；跑了 5 分钟后被停下、别的错误退出的不算）就回到按实测估。同队列一档的 OOM 不算（同一份清单里可以是完全不同的任务）。来源是下限时 util 为 None。"""
+    ix = hist_index(hist, resets)
+    mk = (r["project"], r.get("tag"), _C.base_name(r["name"]), r.get("root"), r.get("queue"), r.get("cpus"), r.get("vram"), r.get("ram"),
+          tuple((x.get("project"), x.get("tag"), x["name"], x.get("cores_peak"), x.get("give")) for x in live or ()) if r.get("cpus") is not None else None)
+    keys = _resource_keys(r)
+    if deps is not None:                          # 用到的历史组（推演的缓存键按它取版本，#612）
+        deps.update(keys)
+    if mk in ix.est:                              # 输入全在键里（在跑轨迹只在写了 cpus= 时用到）
+        return dict(ix.est[mk])
+    label, rpeak, vpeak, floor, cpu, shrink = _resource_history(ix, keys, r)
     cpu = cpu or (_C.CPU_DEFAULT, "缺省 %d 核" % _C.CPU_DEFAULT)
     set_ = None
     if is_hint_src(cpu[1]):
@@ -4055,11 +4104,14 @@ class SchedMixin(_C.WorkerHomeMixin):
         return None
 
     def ram_hints(self, now):
-        """更新运行中任务手写 ram= 虚高检测结果 j["ram_fit"]（#873，供 status.json 与看板 ram_high: 告警）。"""
+        """更新手写内存和显存偏高提醒。"""
         mem = self.info.get("mem")
         oom_cool = (getattr(self, "ram_oom_until", 0.0) or 0.0) > now
+        gpu_ok = getattr(self, "gpu_sample_ok", lambda: True)()
         for j in self.running.values():
             j["ram_fit"] = ram_fit(j, now, hist_peak=self.ram_hist_peak(j), mem=mem, oom_cool=oom_cool)
+            j["vram_fit"] = (vram_fit(j, now, hist=self.hist, resets=getattr(self, "hist_resets", None))
+                             if gpu_ok else None)
 
     def cpu_hist_peak(self, j):
         """运行中任务 j 同类历史完成记录的最高 1 分钟核数峰值（同 tag 同名 › 同 tag › 去种子号同名第一档，跑成功、非 OOM 的近 HIST_N 条）：
