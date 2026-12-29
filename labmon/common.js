@@ -849,7 +849,7 @@ if (LIVE && ME) {
 
 /* ---------- 悬停提示（两个页面同一套外壳）：#tip 元素、显示与收起、鼠标与触屏的绑定；页面只在 tipBind 里给自己的悬停（曲线十字线、嵌着的另一页） ---------- */
 const TIP = document.getElementById("tip") || document.body.appendChild(Object.assign(document.createElement("div"), {id: "tip"}));
-const TIPS = {el: null, t: 0, hover: null, hide: null, avoid: null, txt: null, w: 0, h: 0, raf: 0, ev: null, pin: false};     // el：正显示提示的元素（重画后它不在页面上了就收起）；t：flashTip 的定时器；avoid：避让矩形回调；txt/w/h：同文本宽高缓存防 60Hz 布局抖动（#519）；pin：触屏固定可滚动态（#733）
+const TIPS = {el: null, t: 0, hover: null, hide: null, avoid: null, txt: null, w: 0, h: 0, vw: 0, raf: 0, ev: null, pin: false};     // el：正显示提示的元素（重画后它不在页面上了就收起）；t：flashTip 的定时器；avoid：避让矩形回调；txt/w/h/vw：同文本与视口宽缓存防 60Hz 布局抖动（#519）；pin：触屏固定可滚动态（#733）
 // 本页视口里真正看得见的竖向范围 [上, 下]（本页视口坐标）：窄屏项目页的 iframe 跟内容一样高（#660），它的视口就是整页内容，按外层窗口里露出来的那段算。
 // 悬停提示往哪放、时间线拖着时画哪一段都按它
 function viewBand() {
@@ -863,16 +863,31 @@ function viewBand() {
 function placeTip(e, text, {pin = false} = {}) {
   const isPin = !!pin, [vt, vh] = isPin ? visualViewBand() : viewBand();
   const bandH = vh > vt ? vh - vt - 16 : 0;
+  const pad = 4, dx = 12, dy = 14;
+  // 横向可视区优先扣掉滚动条（clientWidth）并兼容 visualViewport，避免贴右缘时被滚动条或视口右界裁切
+  const winW = typeof innerWidth === "number" && innerWidth > 0 ? innerWidth : 0;
+  const docW = document.documentElement?.clientWidth || 0;
+  let vl = 0, vw = winW && docW ? Math.min(winW, docW) : (docW || winW || 0);
+  if (typeof visualViewport === "object" && visualViewport && visualViewport.width > 0) {
+    const vvL = Math.max(0, visualViewport.offsetLeft || 0);
+    const vvR = vvL + visualViewport.width;
+    if (vw > 0) { vl = vvL; vw = Math.max(0, Math.min(vw, vvR) - vvL); }
+    else { vl = vvL; vw = visualViewport.width; }
+  }
+  const maxW = vw > 24 ? Math.min(460, Math.floor(vw - 24)) : vw > pad * 2 ? Math.floor(vw - pad * 2) : 0;
   TIP.style.maxHeight = bandH > 0 ? Math.min(Math.max(120, Math.round(bandH * 0.85)), 560) + "px" : "";
-  const same = TIP.style.display === "block" && TIPS.txt === text && TIPS.pin === isPin && TIPS.w > 0 && TIPS.h > 0;
+  TIP.style.maxWidth = maxW > 0 ? maxW + "px" : "";
+  const same = TIP.style.display === "block" && TIPS.txt === text && TIPS.pin === isPin && TIPS.vw === vw && TIPS.w > 0 && TIPS.h > 0;
   if (!same) {
+    // 测量宽高前先归零 left/top，避免沿用上一次靠右缘的位置导致浮层被挤窄折行误测
+    TIP.style.left = "0px"; TIP.style.top = "0px";
     TIP.textContent = text; TIP.style.display = "block";
     TIP.classList.toggle("pin", isPin);
     TIP.scrollTop = 0;
-    TIPS.txt = text; TIPS.pin = isPin; TIPS.w = TIP.offsetWidth; TIPS.h = TIP.offsetHeight;
+    TIPS.txt = text; TIPS.pin = isPin; TIPS.vw = vw; TIPS.w = TIP.offsetWidth; TIPS.h = TIP.offsetHeight;
   }
-  const w = TIPS.w, hgt = TIPS.h, vw = innerWidth, pad = 4, dx = 12, dy = 14;
-  const cx = x => Math.max(pad, Math.min(Math.max(pad, vw - w - pad), x));
+  const w = TIPS.w, hgt = TIPS.h;
+  const cx = x => Math.max(vl + pad, Math.min(Math.max(vl + pad, vl + vw - w - pad), x));
   const cy = y => Math.max(vt + pad, Math.min(Math.max(vt + pad, vh - hgt - pad), y));
   const av = isPin ? null : TIPS.avoid?.(e, TIPS.el);
   if (!av?.length) {
@@ -889,7 +904,7 @@ function placeTip(e, text, {pin = false} = {}) {
   let best = null, bestS = Infinity;
   for (let i = 0; i < cands.length; i++) {
     const [rx, ry] = cands[i], x = cx(rx), y = cy(ry);
-    const ov = Math.max(0, pad - rx) + Math.max(0, rx + w - (vw - pad)) + Math.max(0, vt + pad - ry) + Math.max(0, ry + hgt - (vh - pad));
+    const ov = Math.max(0, vl + pad - rx) + Math.max(0, rx + w - (vl + vw - pad)) + Math.max(0, vt + pad - ry) + Math.max(0, ry + hgt - (vh - pad));
     let hit = 0;
     for (const b of av) {
       const ox = Math.max(0, Math.min(x + w, b.x1) - Math.max(x, b.x0));
@@ -910,8 +925,8 @@ function flashTip(e, text, el = null) { clearTimeout(TIPS.t); showTip(e, text, e
 function hideTip() {
   clearTimeout(TIPS.t); TIPS.t = 0;
   if (TIPS.raf) { if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(TIPS.raf); TIPS.raf = 0; }
-  TIPS.ev = null; TIPS.txt = null; TIPS.w = 0; TIPS.h = 0; TIPS.pin = false;
-  TIP.classList.remove("pin"); TIP.style.maxHeight = ""; TIP.scrollTop = 0;
+  TIPS.ev = null; TIPS.txt = null; TIPS.w = 0; TIPS.h = 0; TIPS.vw = 0; TIPS.pin = false;
+  TIP.classList.remove("pin"); TIP.style.maxHeight = ""; TIP.style.maxWidth = ""; TIP.style.left = ""; TIP.style.top = ""; TIP.scrollTop = 0;
   if (TIP.style.display === "none") return;
   TIP.style.display = "none"; TIPS.el = null;
   TIPS.hide?.();
@@ -1124,12 +1139,18 @@ const actorDisplayName = by => {
   if (!raw || raw === t("common.dashboard", undefined, {lang: "zh-CN"})) return t("common.dashboard");
   return raw;
 };
-function hostTagList(h, {max = 4, only = null, exclude = null} = {}) {
+function _isPlainPersonalTag(tag) {
+  if (!tag || tag.k !== "tenancy") return false;
+  const txt = String(tag.text || "").trim();
+  return txt === t("common.htag_personal", undefined, {lang: "zh-CN"}) || txt === t("common.htag_personal", undefined, {lang: "en"});
+}
+function hostTagList(h, {max = 4, only = null, exclude = null, skipPersonalTag = false} = {}) {
   if (!h || typeof h !== "object") return [];
   const raw = Array.isArray(h.tags) ? h.tags : _fallbackHostTags(h);
   let xs = raw.filter(t => t && typeof t.text === "string" && t.text);
   if (only) { const set = new Set(only); xs = xs.filter(t => set.has(t.k)); }
   if (exclude) { const set = new Set(exclude); xs = xs.filter(t => !set.has(t.k)); }
+  if (skipPersonalTag) xs = xs.filter(t => !_isPlainPersonalTag(t));
   return xs.slice(0, max).map(tag => _localizeHostTag(tag, h));
 }
 // 借用标签文案、配色与悬停的唯一计算（#690 U3a / #723）：供 hostTags 常规态、平台卡详版（borrowDetail）与机主借出态（borrowSelf）共用
@@ -4870,28 +4891,57 @@ function gpuErrorText(code, backend = "") {
   }
   return GPU_ERROR_CODES.has(k) ? t("common.gpu_err_" + k) : t("common.gpu_err_unknown");
 }
+// 主机 CPU 展示口径唯一归一：容器 cgroup 配额（cfs 或缺省 src）按 cpu_quota；个人机配置调度软配额（cpu_quota_src === "config" 且小于整机 nproc）时 cpu_used 采自整机，分母按 nproc 展示并附柔和配额说明
+function hostCpuDisplay(info) {
+  if (!info || typeof info !== "object") {
+    return {used: null, total: 0, totalText: "—", quota: null, nproc: 0, softQuota: false, quotaNote: "", tip: ""};
+  }
+  const used = finiteNum(info.cpu_used);
+  const rawQuota = finiteNum(info.cpu_quota);
+  const quota = rawQuota != null && rawQuota > 0 ? rawQuota : null;
+  const rawNproc = finiteNum(info.nproc);
+  const nproc = rawNproc != null && rawNproc > 0 ? rawNproc : 0;
+  const softQuota = info.cpu_quota_src === "config" && quota != null && nproc > 0 && quota < nproc;
+  const total = softQuota ? nproc : (quota || nproc || 0);
+  const fmtCore = n => Number.isInteger(n) ? String(n) : n.toFixed(1);
+  const totalText = total > 0 ? (softQuota ? fmtCore(total) : total.toFixed(1)) : "—";
+  const quotaTxt = quota != null ? fmtCore(quota) : "";
+  const nprocTxt = nproc > 0 ? fmtCore(nproc) : "";
+  const quotaNote = softQuota ? t("common.cpu_soft_quota_note", {n: quotaTxt}) : "";
+  const tipTxt = softQuota ? t("common.cpu_soft_quota_tip", {nproc: nprocTxt, quota: quotaTxt}) : "";
+  return {used, total, totalText, quota, nproc, softQuota, quotaNote, tip: tipTxt};
+}
 // 主机 GPU 后端与采样异常唯一归一（消费 PR-1 status.info.gpu_backend / gpu_error / gpus_stale / gpu_procs_ok）
 function hostGpuDiag(h) {
   const st = h?.status;
   const info = st?.info;
   if (!info || typeof info !== "object") {
-    return {backend: "", stale: false, error: "", errorText: "", procsUnavail: false, hasIssue: false, badge: "", tip: ""};
+    return {backend: "", stale: false, error: "", errorText: "", procsUnavail: false, hasIssue: false, badge: "", badgeCls: "b-mute", tip: ""};
   }
   const gs = Array.isArray(info.gpus) ? info.gpus : [];
+  const hasCards = gs.length > 0;
   const backend = info.gpu_backend === "rocm" || gs.some(g => g?.backend === "rocm") ? "rocm"
     : info.gpu_backend === "cuda" || gs.some(g => g?.backend === "cuda") ? "cuda"
     : gs.length && gs.every(g => g?.backend === "mps") ? "mps" : "";
-  const stale = !!info.gpus_stale;
+  const rawStale = !!info.gpus_stale;
+  // 无任何历史卡表（gpus 为空）时不得标「上次采样」或拼「显存沿用上次采样」
+  const stale = rawStale && hasCards;
   const error = typeof info.gpu_error === "string" ? info.gpu_error.trim() : "";
   const procsUnavail = st?.gpu_procs_ok === false;
   const errorText = error ? gpuErrorText(error, backend)
     : procsUnavail ? gpuErrorText("process_unavailable", backend) : "";
+  const isNoCardCliMissing = !hasCards && error === "cli_missing";
   const parts = [];
   if (errorText) parts.push(errorText);
   if (stale) parts.push(t("common.gpu_stale_tip"));
+  else if (rawStale && !hasCards && !errorText && !procsUnavail) parts.push(t("common.gpu_no_cards_stale_tip"));
   else if (procsUnavail && !error) parts.push(t("common.gpu_procs_unavail_tip"));
-  const badge = stale ? t("common.gpu_stale_badge") : (errorText || procsUnavail) ? t("common.gcell_sample_fail") : "";
-  return {backend, stale, error, errorText, procsUnavail, hasIssue: !!(stale || error || procsUnavail), badge, tip: parts.join("\n")};
+  const badge = stale ? t("common.gpu_stale_badge")
+    : isNoCardCliMissing ? t("common.gpu_unavail_badge")
+    : (errorText || procsUnavail) ? t("common.gcell_sample_fail")
+    : rawStale ? t("common.gpu_unavail_badge") : "";
+  const badgeCls = stale || (!isNoCardCliMissing && (errorText || procsUnavail)) ? "b-warn" : "b-mute";
+  return {backend, stale, error, errorText, procsUnavail, hasIssue: !!(rawStale || error || procsUnavail), badge, badgeCls, tip: parts.join("\n")};
 }
 // 同构/异构卡型归并汇总（同构如 A100 ×4 / H100 ×8，异构如 2×A100 + 2×L40）；输入支持 GPU 对象数组或卡名字符串数组
 function gpuModelSummary(gpus, {singleCount = false, fallback = ""} = {}) {

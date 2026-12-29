@@ -1229,7 +1229,7 @@ function poolVramSegs(totMb, byProj, otherMb, extMb, showLabels, projColor = col
 function poolCpuState(h, eh) {
   if (!h.online || !eh?.status?.info) return null;
   const st = eh.status, info = st.info;
-  const rawTot = Number(info.cpu_quota || info.nproc || 0);
+  const rawTot = hostCpuDisplay(info).total;
   const tot = Number.isFinite(rawTot) && rawTot > 0 ? rawTot : 0;
   const rawUsed = info.cpu_used;
   const used = rawUsed != null && Number.isFinite(Number(rawUsed)) ? Math.max(0, Number(rawUsed)) : null;
@@ -2029,7 +2029,7 @@ function poolRackCard(h, eh, cards, cpu, mem, admin, now, gpuMatch = null) {
   const stBadge = h.returned ? `<span class="badge b-mute">${esc(t("common.hst_returned"))}</span>`
     : !h.online ? (mtBadge || `<span class="badge b-bad">${esc(t("common.offline"))}</span>`)
     : mtBadge || rnBadge || (gpuDiag?.stale ? `<span class="badge b-warn" ${tip(gpuDiag.tip)}>${esc(t("common.gpu_stale_badge"))}</span>`
-    : gpuDiag?.errorText ? `<span class="badge b-warn" ${tip(gpuDiag.tip)}>${esc(gpuDiag.badge)}</span>`
+    : gpuDiag?.errorText ? `<span class="badge ${gpuDiag.badgeCls || "b-warn"}" ${tip(gpuDiag.tip)}>${esc(gpuDiag.badge)}</span>`
     : h.drain ? `<span class="badge b-warn">${esc(t("admin.pool_rack_draining"))}</span>`
     : h.deadline ? `<span class="badge b-mute">${esc(t("admin.pool_rack_deadline"))}</span>` : "");
   const etaTag = h.online && h.gpus > 0
@@ -2044,7 +2044,7 @@ function poolRackCard(h, eh, cards, cpu, mem, admin, now, gpuMatch = null) {
   else if (!h.online) slotsHtml = `<div class="prc-empty sm mut">${esc(t("admin.pool_rack_empty_offline"))}</div>`;
   else if (cards && !cards.length) {
     slotsHtml = gpuDiag?.hasIssue
-      ? `<div class="prc-empty sm mut" ${tip(gpuDiag.tip)}>${esc(gpuDiag.errorText || t("common.gpu_stale_tip"))}</div>`
+      ? `<div class="prc-empty sm mut" ${tip(gpuDiag.tip)}>${esc(gpuDiag.errorText || gpuDiag.tip)}</div>`
       : `<div class="prc-empty sm mut">${esc(t("admin.pool_rack_empty_cpu_only"))}</div>`;
   } else if (cards && cards.length) {
     const colCls = cards.length <= 2 ? " c2" : cards.length <= 4 ? " c4" : " c8";

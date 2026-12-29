@@ -939,8 +939,10 @@
   "gpu_util_unavail": "利用率暂不可用",
   "gpu_stale_badge": "上次采样",
   "gpu_stale_tip": "显存沿用上次采样，不计为当前可用容量",
+  "gpu_unavail_badge": "GPU 不可用",
+  "gpu_no_cards_stale_tip": "未采集到 GPU 信息，暂不可调度 GPU 任务",
   "gpu_procs_unavail_tip": "无法核实 GPU 进程，暂不把空列表视为无占用",
-  "gpu_err_cli_missing": "未找到 GPU 监控工具，GPU 暂不可用",
+  "gpu_err_cli_missing": "未检测到 GPU 监控工具，仅可跑 CPU 任务",
   "gpu_err_cli_missing_rocm": "未找到 amd-smi，GPU 暂不可用",
   "gpu_err_cli_missing_cuda": "未找到 nvidia-smi，GPU 暂不可用",
   "gpu_err_timeout": "GPU 查询超时，暂停放行",
@@ -1557,5 +1559,7 @@
   "per_host_par_bad": "并行数需为 1–{max} 的整数",
   "per_host_cap_warn": "部分执行端未声明 per_host1，设置上限前请先升级 worker（填 0 清除不受限）。",
   "per_host_cap_unsup": "该队列类型不支持每机上限。",
-  "per_host_clear_sum": "清除每机上限"
+  "per_host_clear_sum": "清除每机上限",
+  "cpu_soft_quota_note": "配额 {n} 核",
+  "cpu_soft_quota_tip": "整机共 {nproc} 核（CPU 用量为整机统计），调度配额 {quota} 核"
 }

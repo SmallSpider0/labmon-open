@@ -223,7 +223,7 @@
 <a id="c214"></a>
 ### 214. 前端主机展示原语、唯一主机卡与统一主机抽屉
 
-- **唯一实现（全量）**：`common.js`（`isEphemeralHost`、`isLocalDiskHost`、`isAgentHost`、`isMemberHost`、`hostTagList`、`_borrowTagSpec`、`hostTags`、`HOST_STATE_WORDS`、`hostState`、`hostStateBadge`、`expiryOf`、`expiryHtml`、`expiryLine`、`expiryLegend`、`diskLine`）；`hostCard` / `hostGpuBlock`（overview_js/home.js）；`hostDrawer`（overview_js/fleet.js）；`csEphemerals`（overview_js/project.js）
+- **唯一实现（全量）**：`common.js`（`isEphemeralHost`、`isLocalDiskHost`、`isAgentHost`、`isMemberHost`、`hostTagList`、`_borrowTagSpec`、`hostTags`、`hostCpuDisplay`、`HOST_STATE_WORDS`、`hostState`、`hostStateBadge`、`expiryOf`、`expiryHtml`、`expiryLine`、`expiryLegend`、`diskLine`）；`hostCard` / `hostGpuBlock`（overview_js/home.js）；`hostDrawer`（overview_js/fleet.js）；`csEphemerals`（overview_js/project.js）
 - **口径**：**前端主机展示原语、唯一主机卡与统一主机抽屉**：主机展示原语统一收口于 `common.js`（`hostTags` 承接服务端标签与全部借用警示徽标、`hostState`/`hostStateBadge` 统一全站 5 状态词、`expiryOf`/`expiryLine` 统一到期显示与时间线唯一到期线、`diskLine` 统一盘摘要）。全站共用唯一主机卡 `hostCard`（点击区 `.hc-main` 与操作区 `.hc-acts` 物理分离，危险操作入 `.hc-danger` 经 `popConfirm` 确认），默认点击主机入口就地打开增强版右侧抽屉 `hostDrawer`（支持 `DSTACK` 返回与上下台切换）；完整单机页与项目页顶栏统一用可点击面包屑 `crumbHtml`。
 
 <a id="c215"></a>
