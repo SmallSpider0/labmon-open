@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import json
+from unittest import mock
 
 from labmon import colabpool as CLP
 from labmon import store as DB
-from labmon.colab_pool import billing
+from labmon.colab_pool import attempts, billing
 from tests import fixtures
-from tests.sizes import SmallTest
+from tests.sizes import MediumTest, SmallTest
 
 T0 = 1_796_000_000.0
 
@@ -166,3 +167,115 @@ class ColabPoolBillingAttributionTest(SmallTest):
         })
         idle_order = [r["user"] for r in rows if r["kind"] == "pool_idle"]
         self.assertEqual(idle_order, ["owner", "mem-a", "mem-b"])
+
+
+class BalanceRefreshTest(MediumTest):
+    def setUp(self):
+        fixtures.isolated(self)
+        self.sample(0)
+
+    def sample(self, offset, balance=100):
+        billing.save_provider_state("owner", {"balance": balance, "updated": T0 + offset},
+                                    explicit_updated=True, t=T0 + offset)
+
+    def insert(self, db, key, start, end, **meta):
+        db.execute("INSERT INTO colab_attempts(attempt_id,pool_id,project,job_name,status,start_ts,end_ts,meta_json) "
+                   "VALUES (?,'colab:owner','p','job',?,?,?,?)",
+                   (key, "running" if end is None else "done", T0 + start, None if end is None else T0 + end,
+                    json.dumps(dict(marker=key, cu_rate=3.6, **meta))))
+
+    def meta(self, key):
+        with DB.colab_read_conn() as db:
+            return json.loads(db.execute("SELECT meta_json FROM colab_attempts WHERE attempt_id=?", (key,)).fetchone()[0])
+
+    def measured_sample(self, offset, balance, expected):
+        decoded = []
+        steps = []
+        loads = billing._json_loads_dict
+
+        def count(raw):
+            meta = loads(raw)
+            if "marker" in meta:
+                decoded.append(meta["marker"])
+            return meta
+
+        # 同一常驻写连接上计 SQLite 指令，防止只把全扫移到 SQL 过滤。
+        with DB.colab_write_tx() as writer:
+            writer.set_progress_handler(lambda: steps.append(1), 10)
+        try:
+            with mock.patch.object(billing, "_json_loads_dict", count):
+                self.sample(offset, balance)
+        finally:
+            writer.set_progress_handler(None, 0)
+        self.assertCountEqual(decoded, expected)
+        self.assertGreater(len(steps), 0)
+        self.assertLess(len(steps), 500)
+
+    def test_balance_advances_touch_only_pending_attempts(self):
+        with DB.colab_write_tx() as db:
+            for i in range(2050):
+                self.insert(db, str(i), -200, -100, shared=True, cu_estimated=False, provisional_cu=0)
+            for key in ("a", "b"):
+                self.insert(db, key, 0, 100, shared=True, cu_estimated=True, provisional_cu=0.1)
+        self.measured_sample(0, 100, [])
+        self.measured_sample(50, 100, ["a", "b"])
+        self.measured_sample(100, 98, ["a", "b"])
+        for key in ("a", "b"):
+            meta = self.meta(key)
+            self.assertEqual((meta["reconciled_cu"], meta["provisional_cu"], meta["cu_estimated"]), (1, 0, False))
+        self.measured_sample(110, 98, [])
+        self.measured_sample(120, 97, [])
+
+    def test_late_finish_and_cutoff_replay(self):
+        with DB.colab_write_tx() as db:
+            self.insert(db, "late", -10000, None)
+            self.insert(db, "peer", 0, 100)
+        self.sample(100, 98)
+        with DB.colab_write_tx() as db:
+            finish = attempts._record_attempt_finish_in_tx
+            finish(db, "late", status="done", now=T0 + 200, end_ts=T0 + 100, worker=True)
+            self.assertEqual(db.execute("SELECT SUM(cu) FROM colab_cu_ledger WHERE attempt_id='late'").fetchone()[0], 1)
+            finish(db, "late", status="done", now=T0 + 300, end_ts=T0 + 25, worker=True)
+        self.assertEqual(self.meta("late")["reconciled_cu"], 0.4)
+        self.assertEqual(self.meta("peer")["reconciled_cu"], 1.6)
+        self.measured_sample(400, 98, [])
+
+    def test_late_provisional_before_previous_watermark(self):
+        self.sample(100)
+        with DB.colab_write_tx() as db:
+            self.insert(db, "late", -10000, None)
+            attempts._record_attempt_finish_in_tx(db, "late", status="done", now=T0 + 200, end_ts=T0 + 10, worker=True)
+        self.assertTrue(self.meta("late")["cu_estimated"])
+        self.sample(201)
+        self.assertEqual(self.meta("late")["provisional_cu"], 0)
+        self.assertFalse(self.meta("late")["cu_estimated"])
+
+    def test_existing_database_backfills_pending_and_shared_tail(self):
+        with DB.colab_write_tx() as db:
+            db.execute("DROP INDEX idx_colab_pending_cu")
+            db.execute("DROP INDEX idx_colab_cu_end")
+            self.insert(db, "flag", -100, -10, cu_estimated=True)
+            self.insert(db, "value", -100, -10, provisional_cu=1.5)
+            self.insert(db, "shared", 0, 200, shared=True)
+            self.insert(db, "final", -100, -10, reconciled_at=T0 - 1, reconciled_cu=3)
+        DB.close_all()
+        self.measured_sample(100, 100, ["flag", "value", "shared"])
+        for key in ("flag", "value"):
+            meta = self.meta(key)
+            self.assertEqual((meta["cu_estimated"], meta["provisional_cu"], meta["reconciled_at"]), (False, 0, T0 + 100))
+        self.assertEqual(self.meta("final")["reconciled_at"], T0 - 1)
+        self.assertEqual(self.meta("shared")["provisional_cu"], 0.1)
+        self.measured_sample(200, 100, ["shared"])
+        self.assertFalse(self.meta("shared")["cu_estimated"])
+        self.measured_sample(300, 100, [])
+
+    def test_pending_index_without_builtin_json(self):
+        with DB.colab_write_tx() as db:
+            DB._cu_index_json_fallback(db)
+            self.insert(db, "flag", -1, 1, cu_estimated=True)
+            self.insert(db, "amount", -1, 1, provisional_cu=0.01)
+            self.insert(db, "final", -1, 1, cu_estimated=False, provisional_cu=0)
+        DB.close_all()
+        self.measured_sample(10, 100, ["flag", "amount"])
+        self.assertFalse(self.meta("flag")["cu_estimated"])
+        self.assertEqual(self.meta("amount")["provisional_cu"], 0)
