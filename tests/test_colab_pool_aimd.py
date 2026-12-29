@@ -218,6 +218,35 @@ class ColabConcurrencyTest(MediumTest):
         self.assertEqual(self.view(2)["next_check_at"], T0 + 2)
         self.assertEqual(self.tick(2)[0]["task_id"], ids[-1])
 
+    def test_task_backoff_survives_replacement_and_trips(self):
+        self.config(max_concurrent=1, targets=["T4"])
+        op, = self.tick(0)
+        tid = op["task_id"]
+        dt = 0
+        for expected in (1, 2):
+            self.assertEqual(self.ack(op, dt + 1, error_kind="preflight", error="bad env")["action"], "error_retry")
+            task, = self.view(dt + 1)["tasks"]
+            self.assertEqual((task["id"], task["err_count"]), (tid, expected))
+            retry_dt = int(task["next_retry_at"] - T0)
+            self.assertGreater(retry_dt, dt + 1)
+            for probe in (dt + 2, dt + 4, dt + 6, dt + 8):
+                self.assertFalse(self.tick(probe))
+            op, = self.tick(retry_dt)
+            self.assertEqual(op["task_id"], tid)
+            dt = retry_dt
+        self.assertEqual(self.ack(op, dt + 1, error_kind="preflight", error="bad env")["action"], "tripped")
+        task, = self.view(dt + 1)["tasks"]
+        self.assertEqual((task["id"], task["status"], task["err_count"]), (tid, "tripped", 3))
+
+    def test_task_backoff_not_replaced_by_better_rank(self):
+        state = dict(tasks=[dict(id="1", job_id=1, status="waiting", err_count=1, next_retry_at=T0 + 120)], next_check_at=T0)
+        plan = [
+            dict(job_id=2, eligible=True, fair_rank=0, targets=[{"accel": "T4"}]),
+            dict(job_id=1, eligible=True, fair_rank=1, targets=[{"accel": "T4"}]),
+        ]
+        self.assertEqual(G._plan_enqueue(None, self.pid, state, [], T0 + 10, 0, 1, {}, None, plan=plan), (None, []))
+
+
     def test_ready_hardware_can_pass_cooling_intents(self):
         self.config(max_concurrent=1, targets=["T4"])
         self.ack(self.tick(0)[0], 1, http_code=412)

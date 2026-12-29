@@ -777,12 +777,17 @@ def _plan_enqueue(conn, pid, grab, targets, now, occupied, max_c, board_jobs, co
     ranks = {j["job_id"]: j["fair_rank"] for j in plan if j["job_id"] in waiting_ids and ready(j)}
 
     def blocked(task):
-        return task["job_id"] not in ranks or (task.get("next_retry_at") or 0) > now
+        # 仅将档位受阻或已失效作业视为可替换；任务级错误退避须保留 err_count 与熔断计数。
+        return task["job_id"] not in ranks
 
     ordered.sort(key=blocked)
     if can_replace and first:
         tail = ordered[keep - 1]
-        if blocked(tail) or (_retry_due(grab, occupied, now) and ranks[tail["job_id"]] > first["fair_rank"]):
+        if blocked(tail) or (
+            _retry_due(grab, occupied, now)
+            and (tail.get("next_retry_at") or 0) <= now
+            and ranks[tail["job_id"]] > first["fair_rank"]
+        ):
             return first, ordered[keep - 1:]
     return None, ordered[keep:]
 
