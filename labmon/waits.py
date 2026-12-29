@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
 
 from . import plan_view as PV
+from .cli_contract import HOLD_MAX, JOB_BAD_RC  # noqa: F401 — 保留原入口
 from .i18n import notice
 from . import caps as CP
 from . import deploy as DP
@@ -121,8 +122,6 @@ class DependencySnapshot(TypedDict):
 
 JOB_CONFIRM = 2       # wait --job：没见过它在跑、排队就已结束、找不到、不会再跑的，要连着这么多份开始等之后写出的快照都这样才报（#135）
 LIVE_SLACK_S = 600    # wait --job 见过它在跑或排队后，早于那份快照这么久以上结束的用量记录才算以前跑的（#614）：generated 是整轮采集结束时刻，记录的 t 是那台容器的时钟，留一轮采集与几分钟时钟差
-JOB_BAD_RC = 4        # wait --job 都有了结果、但不全是成功（失败、作废、找不到、不会再跑）的退出码；1 是新告警，2、3 已被参数错、配置错占着
-HOLD_MAX = 25         # 长轮询一次最多挂这么久（秒）：小于 TX 上 nginx 的 proxy_read_timeout（60 秒）
 POLL_S = 30           # 挂着时文件没变也至少这么久再判一次（collector_stale 按时间判，同以前每 30 秒读一次）
 SLOTS = 32            # 同时挂着的长轮询最多几个：每个占一个处理线程
 ACCOUNT_SLOTS = 8     # 一个普通账号同时最多挂几个（#18）：一个人占不满 SLOTS，别人照样能等；管理员只受 SLOTS 限

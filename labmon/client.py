@@ -37,7 +37,7 @@ from urllib.parse import quote, urlsplit
 
 from . import config, i18n
 from . import dist
-from .link import unique_reply_fields
+from .reply_contract import unique_reply_fields
 from .state import write_atomic
 from .worker import osutil
 
@@ -415,7 +415,7 @@ def run(method: str, path: str, body: dict[str, Any] | None = None, *, admin: bo
     if r.get("usage") and ap is not None:
         ap.error(r["usage"])
     if not as_json and r.get("announcements"):
-        from .announcements import hint
+        from .cli_notice import hint
         hint(r)
     sys.stdout.write(json.dumps(r.get("data"), ensure_ascii=False, indent=1) + "\n" if as_json else r.get("out") or "")
     sys.stdout.flush()

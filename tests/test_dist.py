@@ -351,6 +351,38 @@ class ClientDistTest(LargeTest):
         with self.assertRaises(dist.Unavailable):
             dist.wheel(branch)
 
+    def test_offline_client_boundary(self):
+        from configparser import ConfigParser
+        from email.parser import BytesParser
+        from tests.test_client_import_ratchet import import_guard
+
+        project = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        self.assertEqual(project["name"], "labmon")
+        self.assertEqual(project["dependencies"], [])
+        self.assertEqual(project["scripts"], {"labmon": "labmon.__main__:main"})
+        wheel, = self._tpl_root.glob("*.whl")
+        with zipfile.ZipFile(wheel) as archive:
+            metadata = BytesParser().parsebytes(archive.read(next(n for n in archive.namelist() if n.endswith(".dist-info/METADATA"))))
+            self.assertFalse(metadata.get_all("Requires-Dist"))
+            entries = ConfigParser()
+            entries.read_string(archive.read(next(n for n in archive.namelist() if n.endswith(".dist-info/entry_points.txt"))).decode())
+            self.assertEqual(dict(entries["console_scripts"]), project["scripts"])
+        python = self._tpl_venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        script = import_guard() + """
+if len(sys.argv) > 1:
+    sys.path.insert(0, sys.argv[1])
+from labmon.__main__ import main
+from unittest.mock import patch
+with patch("labmon.client.call", return_value=dict(out="完成", rc=0)):
+    assert main(["status", "demo"]) == 0
+assert main(["--version"]) == 0
+"""
+        for args in ([sys.executable, "-IBS", "-c", script, str(wheel)], [str(python), "-IB", "-c", script]):
+            result = subprocess.run(args, cwd=self.root, capture_output=True, text=True,
+                                    env=dict(os.environ, HOME=str(self.root), USERPROFILE=str(self.root), LABMON_STATE=str(self.root)))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("完成", result.stdout)
+
     def test_standalone_client_locales(self):
         name, data, _ = dist.wheel(self.commit)
         wheel = self.root / name

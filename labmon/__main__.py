@@ -88,30 +88,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict, Unpack, cast
 from urllib.parse import quote, urlencode
 
-from . import backup as BK
-from . import client, dist, i18n
-from . import collect as C
-from . import fleet as F
-from . import fleetops as FO
-from . import fleetview as FV
-from . import lease
-from .link import RETRY_UNCERTAIN, valid_retry_success
-from . import maint as MT
-from . import announcements as AN, util
-from . import projects as PJ
+from . import client, dist, i18n, util
+from . import cli_notice as AN
+from . import project_contract as PJ
 from . import projsync as PS
-from . import service as S
-from . import users as U
-from .api import (
-    OVR, WORKER_ACTS, borrow_text, colab_pool_summary, filter_available_colab_pools,
-    format_colab_pools, lease_text, render_table,
-)
+from .caps import borrow_text, lease_text
+from .cli_contract import HOLD_MAX, JOB_BAD_RC, OVR, WORKER_ACTS, parse_queue_target
+from .cli_format import filter_available_colab_pools, render_table
 from .config import PORT, ConfigError, brief, check_future, fmt_time, parse_time, stale_limit
-from .platform import PlatformError
-from .serve import serve
+from .reply_contract import RETRY_UNCERTAIN, valid_retry_success
 from .state import load_json, write_atomic
 from .worker.pure import PAR_MAX
-from .waits import JOB_BAD_RC, HOLD_MAX
 
 GAP = 0              # wait：一轮问下来没有消息时隔多久再问（长轮询已在看板那边等过，0；测试改它的 sleep 推进场景）
 
@@ -165,6 +152,7 @@ def _cmd_colab_pools(*, as_json: bool, show_all: bool) -> int:
     r = _call("GET", "/api/colab/pools", timeout=30)
     if isinstance(r, int):
         return r
+    from .api import colab_pool_summary, format_colab_pools
     raw = r.get("pools") if isinstance(r, dict) else None
     pools = filter_available_colab_pools(raw if isinstance(raw, list) else (), include_uninitialized=show_all)
     invitations = r.get("invitations", []) if isinstance(r, dict) else []
@@ -213,7 +201,10 @@ def _cmd_host_list(rest: list[str]) -> int:
             print(f"[labmon] 没有用户级主机清单 {r['missing']}")
         return 1
     if a.json:
-        print(json.dumps({**r, "colab_pools": [colab_pool_summary(p) for p in colab_pools]}, ensure_ascii=False, indent=2))
+        if colab_pools:
+            from .api import colab_pool_summary
+            colab_pools = [colab_pool_summary(p) for p in colab_pools]
+        print(json.dumps({**r, "colab_pools": colab_pools}, ensure_ascii=False, indent=2))
         return 0
     printed = False
     if isinstance(cs, dict):
@@ -295,6 +286,7 @@ def _cmd_host_list(rest: list[str]) -> int:
     if colab_pools:
         if printed:
             print()
+        from .api import format_colab_pools
         print(format_colab_pools(colab_pools, section=True))
         print("  Colab 池按任务分配项目目录，$LABMON_PUBLIC 以实例挂载为准。")
     if a.project and not hosts_list and not pools_list and not eph_list and not colab_pools:
@@ -476,7 +468,7 @@ def _cmd_host_remove(rest: list[str]) -> int:
 
 
 def _cmd_host_maint(rest: list[str]) -> int:
-    from .hostmaint import ACTIONS
+    from .cli_contract import HOST_MAINT_ACTIONS as ACTIONS
     ap = argparse.ArgumentParser(prog="labmon host maint")
     ap.add_argument("id")
     ap.add_argument("op", choices=("start", "schedule", "cancel", "finish", "reset"), nargs="?")
@@ -560,6 +552,8 @@ def cmd_borrow(argv: list[str]) -> int:
 def cmd_user(argv: list[str]) -> int:
     """labmon user：看板账号（#160，users.py）。在看板服务这台机器上直接改 users.json，只认服务的账号本人（users.local_ok）：
     建第一个管理员、忘了口令时重置、给脚本建令牌。别的账号操作（加人、改角色、吊销）在页面「人员与账号」。"""
+    from . import users as U
+    from .platform import PlatformError
     ap = argparse.ArgumentParser(prog="labmon user", description="看板账号：在看板服务这台机器上直接改，只认服务的账号本人")
     sub = ap.add_subparsers(dest="act", required=True)
     p = sub.add_parser("add", help="加账号，打出设置码（24 小时有效）：打开看板登录页「用设置码激活」设口令")
@@ -635,6 +629,7 @@ def cmd_server(argv: list[str]) -> int:
     """labmon server maint：看板服务的计划维护（#165，maint.py）。装更新、重启常驻机之前开，期间 TX 的看门狗（经 /healthz 的 maint_until）与体检不推。
     labmon server lease：服务租约（#163，lease.py）；labmon server restore：从冷备恢复成这台的看板服务（backup.restore）。"""
     if argv[:1] == ["lease"]:
+        from . import lease
         return lease.cli(argv[1:])
     ap = argparse.ArgumentParser(prog="labmon server", description="看板服务这台机器上的事")
     sub = ap.add_subparsers(dest="act", required=True)
@@ -647,12 +642,14 @@ def cmd_server(argv: list[str]) -> int:
     p.add_argument("--public-port", type=int, help="公网入口端口（给隧道接；不给就不开）")
     a = ap.parse_args(argv)
     if a.act == "restore":
+        from . import backup as BK
         try:
             print(f"[labmon] {BK.restore(a.archive)}", flush=True)
         except ConfigError as e:
             print(f"[labmon] {e}", file=sys.stderr)
             return 3
         return BK.install_service(a.port, a.public_port)
+    from . import maint as MT
     try:
         if not a.until:
             print(f"[labmon] {MT.show()}")
@@ -678,6 +675,7 @@ def cmd_secret(argv: list[str]) -> int:
     ap.add_argument("kind", choices=["platform"], help="platform：平台密码")
     ap.add_argument("--user", help="平台账号（缺省取主机清单 [fleet] 或自用主机的 platform_user）")
     a = ap.parse_args(argv)
+    from . import fleet as F, fleetops as FO
     from . import platform as P
     try:
         user = a.user or FO.platform_conf(F.conf() or {})[1]
@@ -687,7 +685,7 @@ def cmd_secret(argv: list[str]) -> int:
             P.del_secret(a.kind, user)
             P.drop_session(user)
             print(f"[labmon] 删了平台账号 {user} 存着的密码与登录令牌")
-    except (PlatformError, ConfigError) as e:
+    except (P.PlatformError, ConfigError) as e:
         print(f"[labmon] {e}", file=sys.stderr)
         return 3
     except (KeyboardInterrupt, EOFError):
@@ -1253,6 +1251,7 @@ def cmd_notify(argv: list[str]) -> int:
     sp_t.add_argument("--user", help="要测试的看板账号名（缺省为唯一管理员账号）")
     sp_t.add_argument("text", nargs="?", help="试推文字（有空格加引号）")
     a = ap.parse_args(argv)
+    from . import service as S
     return S.notify_test(a.text, user=a.user)
 
 
@@ -1512,11 +1511,8 @@ def cmd_read(argv: list[str]) -> int:
     return client.run("GET", f"/api/project/{quote(pid, safe='')}/{what}" + (f"?{q}" if q else ""), ap=ap, timeout=60, as_json=a.json)
 
 
-from .queuectl import parse_queue_target
-
-
 def cmd_escalate(argv: list[str]) -> int:
-    from .escalate import HOLDINGS, REASONS
+    from .cli_contract import ESCALATE_HOLDINGS as HOLDINGS, ESCALATE_REASONS as REASONS
 
     ap = argparse.ArgumentParser(prog="labmon escalate", description="项目人工介入待办")
     sub = ap.add_subparsers(dest="action", required=True)
@@ -1691,8 +1687,7 @@ def _queue_output(a: argparse.Namespace, r: dict | int, field: str = "out") -> i
 
 
 def _maintenance_request(a: argparse.Namespace, ap: argparse.ArgumentParser, *, status: bool = False) -> int:
-    from .maintenance import ID, validate_reason
-    from .users import Denied
+    from .cli_contract import MAINTENANCE_ID as ID, Denied, validate_reason
     from .worker.osutil import valid_state_id
     if status:
         if not re.fullmatch(ID, a.operation_id):
@@ -1992,13 +1987,16 @@ def _cmd_fleet(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int:
     if a.sub not in (None, "status", "probe", "boot", "import") or (a.sub in ("probe", "import") and not a.target) \
             or (a.sub == "import" and len(a.rest) != 1):
         ap.error(i18n.cli("fleet_usage"))
+    from .platform import PlatformError
     try:
-        if a.sub == "boot":
-            return FO.show_boot(a.target)
-        if a.sub == "import":
+        if a.sub in ("boot", "import"):
+            from . import fleetops as FO
+            if a.sub == "boot":
+                return FO.show_boot(a.target)
             e = FO.import_json(a.target, Path(a.rest[0]).expanduser().read_text(encoding="utf-8"))
             print(i18n.cli("fleet_import", host=a.target, image=e.get('image'), ports=e.get('ports'), cpu=e.get('cpu'), memory=e.get('memory')))
             return 0
+        from . import fleetview as FV
         return FV.show(a.target, probe=a.sub == "probe")
     except PlatformError as e:
         print(f"[labmon] {e}", file=sys.stderr)
@@ -2109,10 +2107,12 @@ def _run_main_command(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int
     if a.cmd == "serve":
         if a.config:
             ap.error(i18n.cli("serve_config"))
+        from .serve import serve
         return serve(a.port or PORT, a.interval, a.public_port or None)
     if a.cmd == "service":
         if a.config:
             ap.error(i18n.cli("service_config"))
+        from . import service as S
         fn = {"install": lambda: S.install(a.port, a.interval, a.public_port),
               "status": S.status, "restart": S.restart, "stop": S.stop}.get(a.sub or "status")
         if fn is None:
@@ -2130,7 +2130,8 @@ def _run_main_command(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int
         except ConfigError as e:
             print(i18n.cli("config_error", reason=e), file=sys.stderr)
             return 3
-        out = Path(a.out or PJ.out_dir(pid)).expanduser()
+        from . import collect as C, projects
+        out = Path(a.out or projects.out_dir(pid)).expanduser()
         snap = load_json(out / "snapshot.json", None)
         if snap is None:
             print(i18n.cli("snapshot", path=out / 'snapshot.json'), file=sys.stderr)
@@ -2169,7 +2170,7 @@ def cmd_diag(argv: list[str]) -> int:
         if a.as_user:
             q["as_user"] = a.as_user
     else:
-        from .diag import SECTIONS
+        from .cli_contract import DIAG_SECTIONS as SECTIONS
         q.update(sections=a.sections or (",".join(SECTIONS) if a.mode == "bundle" else ""),
                  since_s=a.since, only_abnormal=int(not a.all))
     result = _call("GET", path + "?" + urlencode(q), admin=True)
@@ -2237,6 +2238,7 @@ def _dispatch(argv: list[str]) -> int:
     if argv[:1] == ["secret"]:
         return cmd_secret(argv[1:])
     if argv[:1] == ["backup"]:
+        from . import backup as BK
         return BK.cli(argv[1:])
     if argv[:1] == ["login"]:
         lp = argparse.ArgumentParser(prog="labmon login", description=i18n.cli("login_help"))

@@ -9,11 +9,15 @@ from __future__ import annotations
 import json
 import math
 import time
-import unicodedata
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Sequence, TypedDict, Unpack, cast
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence, TypedDict, Unpack, cast
 from urllib.parse import parse_qsl
 
+from .cli_contract import OVR, WORKER_ACTS
+from .cli_format import (  # noqa: F401 — 保留原展示入口
+    _as_mapping, _nonneg_int_or_zero, disp_width, filter_available_colab_pools,
+    is_colab_pool_available, pad_cell, render_table,
+)
 from . import agent as AG
 from . import borrow as B
 from . import collect as C
@@ -33,7 +37,7 @@ from . import queuectl as QCTL
 from . import storage
 from . import users as U
 from . import workerctl as W
-from .caps import caps_of_entry, caps_to_dict, host_caps, host_runtime, host_tags, supports
+from .caps import borrow_text, lease_text, caps_of_entry, caps_to_dict, host_caps, host_runtime, host_tags, supports
 from .config import DOMAIN_LABEL, GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, default_weight_pool, fmt_dur, fmt_time, home_peers, host_kind, host_weight_fields, host_owner, host_platform, host_quiet_offline, host_pool, host_share, host_shared_users, host_ssh_key, host_transport, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, is_public_standalone, own_hosts, pool_host_id, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, set_target_pause, user_hosts, worker_on
 from .health import lease_end as _lease_end
 from .probe import par_dead_dep_stall
@@ -62,10 +66,6 @@ if TYPE_CHECKING:
 
     class _HostPools(TypedDict, total=False):
         host_pools: dict[str, str]
-
-OVR = {"pause": ("add", "pause"), "resume": ("rm", "pause"), "focus": ("add", "focus"), "unfocus": ("rm", "focus"),
-       "drain": ("add", "drain"), "undrain": ("rm", "drain")}
-WORKER_ACTS = ("start", "stop", "status", "add", "rm", "limit", "fit", "clean", "reset-hist")
 
 
 def set_me_lang(who: U.Ident, body: dict, accept_language: str) -> dict[str, str]:
@@ -98,96 +98,6 @@ class Out:
 def usage(msg: str) -> dict:
     """参数错：客户端照旧 ap.error（退出码 2）。"""
     return {"rc": 2, "out": "", "err": "", "usage": msg}
-
-
-def disp_width(s: str) -> int:
-    """计算终端等宽显示宽度（全角/宽字符按 2 计，唯一实现）。"""
-    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in s)
-
-
-def pad_cell(s: str, width: int) -> str:
-    """按终端显示宽度右补空格（唯一实现）。"""
-    return s + (" " * max(0, width - disp_width(s)))
-
-
-def render_table(headers: Sequence[str], rows: Sequence[Sequence[str]], *, indent: str = "  ") -> list[str]:
-    """统一终端中文宽字符对齐表格渲染（`labmon host list` 与 `labmon colab pools` 共用）。"""
-    widths = [disp_width(h) for h in headers]
-    for row in rows:
-        for i, cell in enumerate(row):
-            if i < len(widths):
-                widths[i] = max(widths[i], disp_width(cell))
-
-    def _fmt(cols: Sequence[str]) -> str:
-        return indent + " | ".join(
-            pad_cell(cols[i], widths[i]) if i < len(cols) - 1 else cols[i]
-            for i in range(len(cols))
-        ).rstrip()
-
-    sep = indent + "-+-".join("-" * w for w in widths)
-    return [_fmt(headers), sep, *(_fmt(r) for r in rows)]
-
-
-def _as_mapping(val: object) -> Mapping[str, Any]:
-    return val if isinstance(val, Mapping) else {}
-
-
-def _nonneg_int_or_zero(val: object) -> int:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        return 0
-    return max(0, int(val))
-
-
-def is_colab_pool_available(pool: Mapping[str, Any]) -> bool:
-    """判断一条 Colab 池记录是否属于已接入/可用的池（唯一实现）：
-    - 合法 pool_id 须为 `colab:<账号>`；
-    - 服务端为全新账号合成的未落盘虚拟默认池（virtual=True）若无供给端配置/在线、无余额、无队列、无租约且非共享，则不计入可用池；
-    - 已持久化池（virtual=False 或旧版未带 virtual 字段）一律视为可用池。"""
-    if not isinstance(pool, Mapping):
-        return False
-    pid = pool.get("pool_id")
-    if not isinstance(pid, str) or not pid.startswith("colab:") or len(pid) <= 6:
-        return False
-    if pool.get("virtual") is not True:
-        return True
-    if pool.get("shared") or pool.get("is_owner") is False or str(pool.get("role") or "").lower() == "member":
-        return True
-    hsum = _as_mapping(pool.get("host_summary"))
-    pinfo = _as_mapping(hsum.get("provider_info"))
-    if (
-        hsum.get("provider_online")
-        or pool.get("provider_online")
-        or pinfo.get("online")
-        or pinfo.get("configured")
-        or _nonneg_int_or_zero(hsum.get("warm_cards_count")) > 0
-        or _nonneg_int_or_zero(hsum.get("active_cards_count")) > 0
-    ):
-        return True
-    pstate = _as_mapping(pool.get("provider_state"))
-    if pstate.get("balance") is not None or pstate.get("updated") or pool.get("balance") is not None:
-        return True
-    if _nonneg_int_or_zero(pool.get("queues_count")) > 0 or _nonneg_int_or_zero(pool.get("active_leases")) > 0:
-        return True
-    jc = _as_mapping(pool.get("job_counts"))
-    return any(_nonneg_int_or_zero(v) > 0 for v in jc.values())
-
-
-def filter_available_colab_pools(
-    pools: Iterable[object],
-    *,
-    include_uninitialized: bool = False,
-) -> list[dict[str, Any]]:
-    """筛选合法且可用的 Colab 池列表（唯一实现；`include_uninitialized=True` 时保留未接入虚拟默认池）。"""
-    out: list[dict[str, Any]] = []
-    for p in pools:
-        if not isinstance(p, Mapping):
-            continue
-        pid = p.get("pool_id")
-        if not isinstance(pid, str) or not pid.startswith("colab:") or len(pid) <= 6:
-            continue
-        if include_uninitialized or is_colab_pool_available(p):
-            out.append(dict(p))
-    return out
 
 
 def colab_pool_summary(pool: Mapping[str, Any]) -> dict[str, Any]:
@@ -324,35 +234,6 @@ def format_colab_pools(pools: Sequence[Mapping[str, Any]], *, section: bool = Fa
         head = f"可用 Colab 池（共 {len(items)} 个，投放用 labmon queue new/add colab:<池主> ...；详查用 labmon colab pools）："
         return "\n".join([head, *lines])
     return "\n".join(lines)
-
-
-def borrow_text(b: dict | None) -> str:
-    """借来的主机那一句（labmon host list、labmon borrow 列表、labmon status 的主机行共用）。"""
-    if not b:
-        return ""
-    if b.get("swap"):
-        head = "换给自己借来的"
-    else:
-        who = f"借 {b['holder']}" if b.get("holder") else "借用主机"
-        head = f"{who}（{fmt_time(b['since'])} 起）" if b.get("since") else who
-    return head + (f"，约定 {fmt_time(b['until'])} 还" if b.get("until") else "") \
-        + (f"，只给 {'、'.join(b['for'])} 用" if b.get("for") else "")
-
-
-def lease_text(h: dict, fallback_end: float | None = None) -> str:
-    """主机行的租期说明。项目快照缺时刻时沿用全局快照，约定归还时间由 borrow_text 单列。"""
-    end = h.get("lease_end") or fallback_end
-    if not end:
-        return ""
-    when = fmt_time(end)
-    caps = caps_of_entry(h)
-    if caps.tenancy == "borrowed" or h.get("borrow"):
-        return f"主机租期到 {when}"
-    if caps.platform_ops == "remind":
-        return f"外租到期 {when}"
-    if caps.platform_ops == "scm":
-        return f"租期到 {when}（续租重启容器，非收回）"
-    return f"租期到 {when}"
 
 
 def unknown_project(pid: str, *, require: bool = False) -> str | None:

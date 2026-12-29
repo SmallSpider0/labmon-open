@@ -44,7 +44,6 @@ from . import i18n
 from .config import COMMIT_RE, ConfigError, _blocks, _set_keys, _toml_val, fmt_time, host_pair
 from .state import load_json, save_json, write_atomic
 from .worker import osutil
-from .workerctl import DEPLOY_REF
 
 HERE = Path(__file__).resolve().parent
 NAME = "labmon"
@@ -164,6 +163,7 @@ def wheel(commit: str | None) -> tuple[str, bytes, str]:
     with _LOCK:
         if _CACHE.get("commit") == commit:
             return _CACHE["name"], _CACHE["data"], commit
+        from .workerctl import DEPLOY_REF
         try:
             _git("merge-base", "--is-ancestor", commit, DEPLOY_REF)
         except Unavailable as e:

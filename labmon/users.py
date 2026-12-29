@@ -38,6 +38,7 @@ from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, TypeVar, cast
 
+from .cli_contract import Denied, observation_text, _SECRET_TEXT  # noqa: F401 — 保留原入口
 from . import caps as CP
 from . import disk as DK
 from . import i18n
@@ -82,17 +83,6 @@ AVATAR_MAX_BYTES = 128 * 1024                        # 头像文件体积上限�
 AVATAR_MAX_DIM = 512                                 # 头像宽高硬上限（1..512 像素，防像素炸弹）
 AVATAR_MIME = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
-
-
-class Denied(Exception):
-    """不让做：code 是 HTTP 状态码（401 没登录或凭据失效、403 没权限或改口令时原口令不对、400/404/409 输入不对或不能做、429 锁着），
-    msg 是给人看的一句；extra 为可选附加字段（如 need_setup / setup_expired，绝不含凭据原文）。"""
-
-    lang = "auto"
-
-    def __init__(self, code: int, msg: str, extra: dict | None = None):
-        super().__init__(msg)
-        self.code, self.msg, self.extra = code, msg, dict(extra) if extra else {}
 
 
 @dataclass
@@ -2224,11 +2214,6 @@ _SECRET_FIELDS = frozenset({
     "password", "passwd", "pw", "secret", "token", "api_key", "private_key", "ssh_key", "webhook",
     "webhook_url", "oauth", "credentials", "authorization", "cookie", "push_key", "push_url",
 })
-_SECRET_TEXT = re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"
-    r"|\b(?:lm|lmcp|lma)_[\w-]{32,}|\bGOCSPX-[\w-]+|\bBearer\s+[\w.~+/=-]+"
-    r"|(?:\b[\w-]{0,48}(?:password|passwd|api[_-]?key|token|secret|webhook(?:_url)?)['\"]?\s*[:=]\s*|"
-    r"--(?:password|api-key|token|secret|webhook)\s+)(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)", re.I | re.S)
 
 
 _T = TypeVar("_T")
@@ -2237,9 +2222,7 @@ _T = TypeVar("_T")
 def observation(value: _T) -> _T:
     """输出前清理凭据。只复制有变动的分支，不改写共享快照与原始事件。"""
     if isinstance(value, str):
-        if len(value) < 6 or not any(c in value for c in ("=", ":", "-", " ", "_", "\t")):
-            return value
-        return cast(_T, _SECRET_TEXT.sub("[已隐藏]", value))
+        return cast(_T, observation_text(value))
     if isinstance(value, dict):
         result: dict = value
         for key, item in value.items():

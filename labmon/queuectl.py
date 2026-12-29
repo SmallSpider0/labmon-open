@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Callable, Iterator, Literal, Protocol, cast, o
 from . import agent as AG
 from . import caps as CP
 from . import config as CF
+from .cli_contract import parse_queue_target  # noqa: F401 — 保留原入口
 from . import disk as DK
 from . import joint as JT
 from . import i18n
@@ -2290,36 +2291,6 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
     if same_file:
         return _reorder_jobs(who, project, src, dst, clean_names, before_name, snap, ssh_fn)
     return _QueueMove(who, project, src, dst, clean_names, before_name, ssh_fn)._run(snap)
-
-
-def parse_queue_target(spec: str) -> tuple[str, str]:
-    """解析 <host|pool|pool:<id>|colab:<owner>>:<jobs> 目标写法（queue move 的 --from/--to 与 queue new 的 --env-from 共用）。"""
-    s = (spec or "").strip()
-    if s.startswith("colab:"):
-        parts = s.split(":", 2)
-        if len(parts) == 3 and parts[1].strip() and parts[2].strip():
-            return f"colab:{parts[1].strip()}", parts[2].strip()
-        if len(parts) == 2 and parts[1].strip():
-            raise ValueError(f"目标缺少清单文件名：{spec}（Colab 池应写为 colab:<账号名>:<清单文件名>，如 {spec}:jobs.txt）")
-        raise ValueError(f"目标格式不对：{spec}（应为 <主机|pool|pool:<id>|colab:<账号名>>:<清单文件名>）")
-    if s.startswith("pool:"):
-        parts = s.split(":", 2)
-        if len(parts) == 3 and parts[1] and parts[2]:
-            return f"pool:{parts[1]}", parts[2]
-        if len(parts) == 2 and parts[1]:
-            p1 = parts[1].strip()
-            try:
-                pm = CF.pools()
-            except CF.ConfigError:
-                pm = {}
-            if p1 in pm or (".txt" not in p1 and "/" not in p1):
-                raise ValueError(f"目标缺少清单文件名：{spec}（命名池应写为 pool:<id>:<清单文件名>，如 {spec}:jobs.txt）")
-            return "pool", p1
-        raise ValueError(f"目标格式不对：{spec}（应为 <主机|pool|pool:<id>>:<清单文件名>）")
-    host, sep, jobs = s.partition(":")
-    if not sep or not host.strip() or not jobs.strip():
-        raise ValueError(f"目标格式不对：{spec}（应为 <主机|pool|pool:<id>>:<清单文件名>）")
-    return host.strip(), jobs.strip()
 
 
 def set_par(who: U.Ident | None, project: str, host: str, jobs: str, par: str | float | None = None, *, per_host: int | None = None,

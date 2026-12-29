@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
 from urllib.parse import quote
 
 from . import client
-from . import projects as PJ
+from . import project_contract as PJ
 from .config import ConfigError, brief, done_key
 from .state import load_json, save_json, write_atomic
 

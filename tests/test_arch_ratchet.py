@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import ast
+from collections import defaultdict, deque
 import json
 import tempfile
 import tomllib
@@ -45,11 +46,50 @@ INFRA_MODS: frozenset[str] = frozenset({
     "labmon.config",
     "labmon.storage",
     "labmon.link",
+    "labmon.reply_contract",
     "labmon.caps",
 })
 
 Edge = tuple[str, str]
 RuleViolations = dict[str, dict[str, set[Edge]]]
+
+
+# config → records → store 仍共用记录和存储入口。worker 子模块会初始化门面，
+# 此处仅检查显式顶层边，实际包初始化由独立进程验证。
+CLIENT_ROOTS = frozenset({
+    "labmon", "labmon.__main__", "labmon.client", "labmon.dist", "labmon.projsync",
+    "labmon.cli_contract", "labmon.cli_format", "labmon.cli_notice", "labmon.project_contract", "labmon.reply_contract",
+})
+SERVER_ONLY = frozenset("labmon." + name for name in (
+    "serve", "api", "collect", "overview", "backup", "deploy", "service", "users", "projects",
+    "workerctl", "queuectl", "waits", "fleet", "fleetops", "fleetview", "fleetboot", "pool", "agent",
+    "platform", "lease", "lan", "probe", "maintenance", "maint", "hostmaint", "announcements",
+    "colabpool", "colab_pool", "link", "diag", "escalate", "hostcheck", "labmon_agent",
+))
+
+
+def is_server_only(mod: str) -> bool:
+    return ".".join(mod.split(".", 2)[:2]) in SERVER_ONLY
+
+
+def client_import_errors(top_edges: set[Edge]) -> list[str]:
+    """多源广度优先遍历，每个越界模块只报一条最短路径。"""
+    graph: dict[str, list[str]] = defaultdict(list)
+    for src, dst in sorted(top_edges):
+        graph[src].append(dst)
+    paths = {root: [root] for root in sorted(CLIENT_ROOTS)}
+    queue = deque(paths)
+    errors = []
+    while queue:
+        src = queue.popleft()
+        for dst in graph[src]:
+            if dst in paths:
+                continue
+            paths[dst] = [*paths[src], dst]
+            if is_server_only(dst):
+                errors.append("客户端顶层导入服务端：" + " → ".join(paths[dst]))
+            queue.append(dst)
+    return errors
 
 
 def _is_remote_mod(mod: str) -> bool:
@@ -204,6 +244,7 @@ class ArchRatchetTest(SmallTest):
 
     def test_repo_arch_ratchet(self) -> None:
         top_edges, func_edges = scan_import_graphs(ROOT)
+        self.assertEqual(client_import_errors(top_edges), [])
         actual = collect_layer_violations(top_edges, func_edges)
         budget = load_budget(BUDGET_PATH)
         errors = check_arch_budget(actual, budget)

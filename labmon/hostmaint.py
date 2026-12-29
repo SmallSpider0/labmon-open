@@ -10,6 +10,7 @@ from typing import Callable
 
 from . import health, i18n, users
 from . import caps, config as C, fleetboot, hostcheck, lease, maint, renew, service, state, util, workerctl
+from .cli_contract import HOST_MAINT_ACTIONS as ACTIONS
 from .worker.common import maintenance_override
 from .worker.measure import unacct_vram
 from .worker.osutil import file_lock
@@ -17,7 +18,6 @@ from .worker.osutil import file_lock
 WATCHDOG_WAIT_S = 360
 DASHBOARD_MAINT_S = 2700
 MAX_FAILURES = 2
-ACTIONS = ("manual", "install_and_reboot", "refresh_pause")
 PRE = ("scheduled", "draining", "watchdog_wait")
 REASONS = {"idle": "没有维护", "scheduled": "已预约维护", "draining": "等待排空",
            "watchdog_wait": "等待看门狗轮询", "executing": "维护中", "rebooting": "等待重启",
