@@ -208,16 +208,16 @@ def _no_window_kwargs() -> dict:
     return {}
 
 
-def _run_child(argv, *, timeout=None, env=None, binary=False):
+def _run_child(argv, *, timeout=None, env=None, binary=False, input_text=None):
     """同步执行子命令。超时先清理整棵进程树，避免虚拟环境启动器退出后仍有子进程持锁。"""
     windows = os.name == "nt"
     options = {} if binary else {"encoding": "utf-8", "errors": "replace"}
     with subprocess.Popen(
-        argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        argv, env=env, stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         start_new_session=not windows, **_no_window_kwargs(), **options,
     ) as proc:
         try:
-            out, err = proc.communicate(timeout=timeout)
+            out, err = proc.communicate(input=input_text, timeout=timeout)
         except subprocess.TimeoutExpired:
             try:
                 if windows:
@@ -1111,14 +1111,21 @@ class LabmonAgent:
         if sp.get("worker_status"):
             sp["worker_status"] = _expand(sp["worker_status"])
         sp["mounts"] = [_expand(m) for m in (sp.get("mounts") or [])]
-        arg = base64.b64encode(json.dumps(sp, ensure_ascii=False).encode("utf-8")).decode("ascii")
         penv = self._clean_child_env()
         penv["PYTHONIOENCODING"] = "utf-8"
+        payload = json.dumps(sp, ensure_ascii=False, separators=(",", ":"))
+        use_stdin = False
         try:
-            r = _run_child(
-                [self._effective_python(), "-B", ppath, arg],
-                env=penv, timeout=60,
-            )
+            with open(ppath, "r", encoding="utf-8", errors="ignore") as f:
+                use_stdin = "--stdin" in f.read()
+        except OSError:
+            use_stdin = False
+        try:
+            if use_stdin:
+                r = _run_child([self._effective_python(), "-B", ppath, "--stdin"], input_text=payload, env=penv, timeout=60)
+            else:
+                arg = base64.b64encode(payload.encode("utf-8")).decode("ascii")
+                r = _run_child([self._effective_python(), "-B", ppath, arg], env=penv, timeout=60)
         except (OSError, subprocess.SubprocessError):
             return None
         if r.returncode != 0 or not r.stdout.strip():

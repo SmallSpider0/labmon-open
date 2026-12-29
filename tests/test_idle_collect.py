@@ -41,7 +41,7 @@ class IdleCollectTest(SmallTest):
         return {"ok": True, "since": None}, {k: fetch(h) for k, h in items.items()}
 
     def ssh(self, cmd, **kwargs):
-        spec = json.loads(base64.b64decode(cmd[-1].split()[-1]))
+        spec = json.loads(kwargs["input"].split("\n", 1)[1])
         result = {"t": self.clock.time(), "host": spec["host"], "gpu_procs": [],
                   "checks": spec["checks"], "queues": {q["id"]: self.queue for q in spec["queues"]}}
         if "reuse_host" not in spec:
@@ -54,6 +54,50 @@ class IdleCollectTest(SmallTest):
 
     def collect(self, **kwargs):
         return C.collect(self.cfg, write_html=False, **kwargs)
+
+    def test_shared_done_requires_quiet_and_same_registration(self):
+        sd = self.root / "cache"
+        sd.mkdir()
+        self.enterContext(mock.patch.object(probe, "_cache_path", return_value=str(sd / "marks.cache")))
+        home = self.cfg["hosts"][0]["worker_home"]
+        entry = dict(project="demo", root=str(self.root), jobs="old.txt", added_t=1)
+        snap = {"regs": [dict(host=C.DOMAIN, state="active", home=home, queues=[entry])]}
+        ST.write_atomic(self.root / "old.txt", "j|true")
+        ST.write_atomic(self.root / "old.env", "QUEUE_STATE=marks")
+        marks = self.root / "marks"
+        marks.mkdir()
+        (marks / "j.done").touch()
+
+        def config():
+            cfg = C.lanes_cfg(self.cfg, snap, sd, self.clock.time(), apply_scope=False)
+            q = next(q for q in cfg["queues"] if q.get("reg"))
+            reader = next(h for h in cfg["hosts"] if h["id"] == q["read_via"])
+            spec = next(x for x in C.probe_spec(cfg, reader)["queues"] if x["id"] == q["id"])
+            return cfg, reader["id"], spec
+
+        cfg, reader, spec = config()
+        self.assertTrue(spec["readonly"] and spec["pool"])
+        raw = probe.queue_gpu_queue(spec)
+        data = {reader: {"queues": {spec["id"]: raw}}}
+        C._sync_returned_done(cfg, data, sd, raw["activity"])
+        self.assertNotIn("done_sig", config()[2])
+        later = raw["activity"] + 3 * 86400
+        for patch in ({"current": [{"name": "j"}]}, {"jobs_err": True}, {"lock_pid": 1},
+                      {"marks": {"j.done": 1, "j.verify": 2}}, {"marks": {"j.done": 1, "j.failed": 2}},
+                      {"jobs": []}, {"marks": {}}):
+            data[reader]["queues"][spec["id"]] = dict(raw, **patch)
+            C._sync_returned_done(cfg, data, sd, later)
+            self.assertNotIn("done_sig", config()[2])
+        data[reader]["queues"][spec["id"]] = raw
+        C._sync_returned_done(cfg, data, sd, later)
+        self.assertTrue(probe.queue_gpu_queue(config()[2])["readonly_done"])
+        snap["hosts"] = [{"id": reader, "status": {"starting": [{"root": entry["root"], "queue": entry["jobs"]}]}}]
+        self.assertNotIn("done_sig", config()[2])
+        snap.pop("hosts")
+        entry["added_t"] += 1
+        self.assertNotIn("done_sig", config()[2])
+        C._sync_returned_done(cfg, data, sd, later)
+        self.assertNotIn("done_sig", config()[2])
 
     def test_many_projects_one_sample_per_host_and_independent_checks(self):
         configs = [self.config(f"p{i}") for i in range(24)]

@@ -10,7 +10,6 @@
 """
 from __future__ import annotations
 
-import base64
 import copy
 import functools
 import gzip
@@ -121,20 +120,23 @@ SHARED_DEAD_GRACE_S = 120     # 共享队列联合登记同步、worker 升级/�
 # ---------------- 探针 ----------------
 def probe_spec(cfg: dict, host: dict) -> dict:
     explicit: dict[str, str] = {}
-    for q in cfg["queues"]:
-        if not q["discover"]:
-            path = list_path(q["root"], q["jobs"])
-            explicit.setdefault(path_key(path), path)
+    target = [q for q in cfg["queues"] if (q["read_via"] or q["host"]) == host["id"]]
+    if any(AG._is_wildcard_queue(q) for q in target):
+        for q in cfg["queues"]:
+            if not AG._is_wildcard_queue(q):
+                path = list_path(q["root"], q["jobs"])
+                explicit.setdefault(path_key(path), path)
     return {"mounts": [m["path"] for m in host["mounts"]],
             "checks": [{k: c[k] for k in ("id", "if", "cmd", "detail", "timeout") if k in c} for c in host["checks"]],
             # 本机的队列，以及已归还主机上由本机经共享盘代读的队列（readonly：只读文件，PID 属于别的机器，不查进程；已确认全跑完的带 done_sig 短路，#164）；
             # 算力池里的（pool，#78）同样代读，但清单是刚从别处搬回池里的：那边手上在跑的还在跑，current 里放行的主机不是这台的照 #95 按在跑算
-            "queues": [{k: v for k, v in q.items() if k not in ("label", "host", "read_via", "reg", "reg_t", "reg_live", "reg_sleeping", "reg_stop", "reg_shared", "reg_home", "done_sig", "done_act")}
+            "queues": [{k: v for k, v in q.items() if k not in ("label", "host", "read_via", "reg", "reg_gen", "reg_t", "reg_live", "reg_sleeping", "reg_stop", "reg_shared", "reg_home", "done_sig", "done_act")}
                        | ({"sleep_skip": True} if q.get("reg") else {})
                        | ({"check_idle": True} if cfg.get("_check_idle") and (q.get("reg") or q["discover"]) else {})
-                       | ({"readonly": True, **({"done_sig": q["done_sig"], "done_act": q.get("done_act")} if q.get("done_sig") else {})} if q["read_via"] else {})
+                       | ({"readonly": True} if q["read_via"] else {})
+                       | ({"done_sig": q["done_sig"], "done_act": q.get("done_act")} if q["read_via"] and q.get("done_sig") else {})
                        | ({"pool": True} if is_shared_host(q["host"]) else {})
-                       for q in cfg["queues"] if (q["read_via"] or q["host"]) == host["id"]],
+                       for q in target],
             # 所有主机上显式登记的清单：共享盘上别的主机登记过的，自动发现时也要跳过
             "explicit_jobs": sorted(explicit.values()),
             # worker 的状态：它在管、空着等资源的队列没有锁，不算掉了，显示它说的等待原因；被临时指令挡住的按暂停算
@@ -186,10 +188,15 @@ def reg_queues(cfg: dict, regs: list[dict] | None, mem: dict, t: float, slow: se
     new = {}
     for k, (_, hid, st, q, xhome) in found.items():
         om = mem.get(k) or {}
-        # done_sig 仅对同一台仍处于已归还状态且同一份登记的清单有效；主机恢复使用（active）或重新登记后立即失效（#164）
-        keep_done = st == "returned" and om.get("host") == hid and om.get("done_sig") is not None and om.get("reg_added") == q.get("added")
+        # 代读缓存跟随登记代次。迁盘、换归属、恢复使用和重新登记都从完整采集开始。
+        gen = _project_hash([hid, st, xhome, q.get("added"), q.get("added_t"), q.get("joint"),
+                             q.get("shared"), q.get("stop"), q.get("sleeping"), q.get("generation")])
+        if (not (q.get("added") or q.get("added_t") or q.get("generation"))
+                or any(q.get(field) for field in ("running", "starting", "waiting", "queued"))):
+            gen = None
+        keep_done = gen and om.get("reg_gen") == gen and om.get("done_sig")
         new[k] = {"id": om.get("id"), "host": hid, "root": q["root"], "jobs": q["jobs"], "first": om.get("first", t), "seen": t,
-                  "reg_t": q.get("added_t"), "reg_added": q.get("added"), "reg_stop": q.get("stop"),
+                  "reg_gen": gen, "reg_t": q.get("added_t"), "reg_stop": q.get("stop"),
                   "reg_shared": q.get("shared"),
                   **({"joint": q["joint"]} if "joint" in q else {}),
                   **({"reg_home": xhome} if hid == DOMAIN else {}),   # 域每个 worker_home 一份（#671 B4）：config.with_queues 按它补域的合成主机
@@ -206,6 +213,8 @@ def reg_queues(cfg: dict, regs: list[dict] | None, mem: dict, t: float, slow: se
         removed_home = marker[1] if hid in active_homes and (marker in removed or m.get("removed_home") == marker[1]) else None
         if (removed_home and k not in static_paths) or t - m.get("seen", 0) <= REG_KEEP_S:
             new[k] = {**m, "removed_home": removed_home}
+            for field in ("done_sig", "done_act", "reg_gen"):
+                new[k].pop(field, None)
     # 登记视图里一项按 config.reg_key 认（域每块盘一项）：同一个 host 的几项不互相顶
     unread = {reg_key(cast(str, x.get("host")), x.get("home")) for x in regs or [] if x.get("queues") is None}
     home = {reg_key(x["host"], x["home"]): home_key({"id": x["host"], "worker_home": x["home"], "standalone": bool(x.get("standalone"))})
@@ -245,7 +254,7 @@ def reg_queues(cfg: dict, regs: list[dict] | None, mem: dict, t: float, slow: se
         # reg：只在登记里有的车道，收起由 _quiet 判；reg_live：这一轮登记还在（确认撤登记或登记消失满 REG_GONE_S 为 False，收起见 _quiet，#164、#431、#463；
         # 暂时看不到的不误标为已摘，live_of）；reg_sleeping：worker 已将该登记转休眠
         live = live_of(k, m)
-        out.append({"id": m["id"], "host": m["host"], "root": m["root"], "jobs": m["jobs"], "reg": True, "reg_t": m.get("reg_t"), "reg_live": live,
+        out.append({"id": m["id"], "host": m["host"], "root": m["root"], "jobs": m["jobs"], "reg": True, "reg_gen": m.get("reg_gen"), "reg_t": m.get("reg_t"), "reg_live": live,
                     "reg_sleeping": bool(m.get("sleeping")) if k in found else False, "reg_stop": m.get("reg_stop"), "reg_shared": m.get("reg_shared"), **rh(m),
                     **({"done_sig": m["done_sig"], "done_act": m.get("done_act")} if m.get("done_sig") else {})})
     return out, new
@@ -288,7 +297,23 @@ def lanes_cfg(cfg: dict, glob_snap: dict, sd: Path, t: float, save: bool = True,
             str(e["id"]) for e in (glob_snap.get("hosts") or [])
             if e.get("id") and any(j.get("project") == pid for j in (e.get("status") or {}).get("running") or [])
         }
-    return with_queues(cfg, qs, scope_hosts=scope_hosts, extra_hosts=running_hosts, snap=glob_snap)
+    result = with_queues(cfg, qs, scope_hosts=scope_hosts, extra_hosts=running_hosts, snap=glob_snap)
+    if not any(q.get("reg") and q.get("read_via") for q in result["queues"]):
+        return result
+    busy = {list_key(j["root"], j.get("queue") or j["jobs"]) for e in glob_snap.get("hosts") or []
+            for kind in ("running", "waiting", "starting") for j in (e.get("status") or {}).get(kind) or []
+            if isinstance(j, dict) and j.get("root") and (j.get("queue") or j.get("jobs"))}
+    for q in result["queues"]:
+        if not q.get("reg") or not q.get("read_via"):
+            continue
+        if list_key(q["root"], q["jobs"]) in busy:
+            q["reg_gen"] = None
+        sig = q.get("done_sig")
+        if sig and (not q.get("reg_gen") or sig.get("gen") != q["reg_gen"]
+                    or sig.get("reader") != q["read_via"] or sig.get("hide") != q["hide_done_hours"]):
+            q.pop("done_sig")
+            q.pop("done_act", None)
+    return result
 
 
 class _HostSample:
@@ -338,22 +363,24 @@ def run_probe(cfg: dict, host: dict) -> tuple[dict | None, str | None]:
 
 
 def _run_probe(host: dict, spec: dict) -> tuple[dict | None, str | None]:
-    arg = base64.b64encode(json.dumps(spec).encode()).decode()
+    # 首行是 JSON 字符串，余下字节交给同一个 --stdin 入口。按行分隔兼容 Windows 换行。
+    bootstrap = "import json,sys;exec(json.loads(sys.stdin.buffer.readline()))"
+    payload = json.dumps(standalone_source("probe.py"), ensure_ascii=False) + "\n" + json.dumps(spec, ensure_ascii=False, separators=(",", ":"))
     if host["ssh"]:
         try:
-            cmd = L.host_ssh_argv(host) + [f"{host['python']} - {arg}"]
+            cmd = L.host_ssh_argv(host) + [f"{host['python']} -c {shlex.quote(bootstrap)} --stdin"]
         except ConfigError as e:
             return None, str(e)
     else:
-        cmd = [host.get("python_local") or sys.executable, "-", arg]
+        cmd = [host.get("python_local") or sys.executable, "-c", bootstrap, "--stdin"]
     try:
         if host["ssh"]:
             r = L.ssh_run(
-                cmd, retry_mux=True, background=True, input=standalone_source("probe.py"),
+                cmd, retry_mux=True, background=True, input=payload,
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
         else:
             r = subprocess.run(
-                cmd, input=standalone_source("probe.py"), capture_output=True,
+                cmd, input=payload, capture_output=True,
                 text=True, encoding="utf-8", errors="replace", timeout=120)
     except subprocess.TimeoutExpired:
         return None, "探针超时"
@@ -559,7 +586,7 @@ def _sleeping_of(q: dict, raw: dict | None) -> bool:
 def _quiet(q: dict, raw: dict | None, returned: bool, t: float, *, stale: bool = False) -> bool:
     """不是 monitor.toml 写明的车道（只在登记里有的、通配符自动发现的）收不收起（#117、#164、#431、#463）：
     - 这一轮没有这条清单的数据（刚登记、探针还没读到）：不收；
-    - 探针已确认休眠短路（raw.sleeping）或已归还且确认全跑完短路（readonly_done）：立即收起；
+    - 探针已确认休眠短路（raw.sleeping）或只读历史队列确认全跑完短路（readonly_done）：立即收起；
     - 已摘登记且仅有失联缓存：立即收起；
     - 队列进程还在跑（已归还无代读除外）：不收；
     - 清单里还有在跑的任务：不收；
@@ -650,8 +677,7 @@ def _lane_specs(cfg: dict, raw_by_host: dict, t: float, *, stale_hosts: set[str]
 
 
 def _sync_returned_done(cfg: dict, raw_by_host: dict, sd: Path, t: float) -> None:
-    """已归还主机经在用主机代读（read_via）的登记队列：全量读到后若确认无未完成无失败（立即收起），把清单 file_sig 与活动时刻记进 reg_lanes.json，
-    后续探针只 stat 清单文件短路；若清单变动有了新行则清除 done_sig，及时报 returned_unfinished（#164）。"""
+    """只缓存代读登记里已经收起、非空且全成功的队列。活跃池沿用原有收起时限。"""
     f = sd / "reg_lanes.json"
     if not f.exists():
         return
@@ -662,24 +688,27 @@ def _sync_returned_done(cfg: dict, raw_by_host: dict, sd: Path, t: float) -> Non
         mem = load_json(f, {}) or {}
         changed = False
         for q in cfg["queues"]:
-            if not (q.get("reg") and q.get("read_via") and returned.get(q["host"])):
+            if not (q.get("reg") and q.get("read_via") and not q.get("discover")):
                 continue
             k = list_key(q.get("root"), q.get("jobs"))
             m = mem.get(k)
-            if not isinstance(m, dict) or m.get("host") != q["host"]:
+            if not isinstance(m, dict) or m.get("host") != q["host"] or (q.get("reg_gen") and m.get("reg_gen") != q["reg_gen"]):
                 continue
-            raw = ((raw_by_host.get(q["read_via"]) or {}).get("queues") or {}).get(q["id"])
-            if raw is None or raw.get("readonly_done") or raw.get("jobs_err"):
+            raw = ((raw_by_host.get(q["read_via"]) or {}).get("queues") or {}).get(q["id"]) or {}
+            if raw.get("readonly_done") and q.get("done_sig"):
                 continue
-            sig = raw.get("jobs_sig")
-            jobs = QUEUE_PARSERS[q["type"]](raw, t)[1]
-            done = not any(j["status"] in ("running", "queued", "failed") for j in jobs)
-            if done and sig:
+            ret = returned.get(q["host"], False)
+            sig = raw.get("done_sig")
+            if (sig and q.get("reg_gen") and not raw.get("jobs_err") and not raw.get("current") and not raw.get("worker")
+                    and not raw.get("lock_pid") and not raw.get("failures")
+                    and not any(name.endswith((".failed", ".verify")) for name in raw.get("marks") or {})
+                    and _is_done_lane(q, raw, ret, t) and _quiet(q, raw, ret, t)):
+                sig = dict(sig, reader=q["read_via"], hide=q["hide_done_hours"], gen=q["reg_gen"])
                 act = round(_last_act(q, raw))
                 if m.get("done_sig") != sig or m.get("done_act") != act:
                     mem[k] = dict(m, done_sig=sig, done_act=act)
                     changed = True
-            elif not done and "done_sig" in m:
+            elif "done_sig" in m:
                 mem[k] = {kk: vv for kk, vv in m.items() if kk not in ("done_sig", "done_act")}
                 changed = True
         if changed:
@@ -847,7 +876,7 @@ def build(
     snap["gpu_mine"] = gpu_mine(cfg["id"], [h["id"] for h in snap["hosts"]], glob_snap, t)
     ratios, quiet = _lanes(cfg, snap, state, raw_by_host, t, glob_snap, ephs=ephs)
     _prune_out_of_scope_hosts(snap, cfg["id"], glob_snap)
-    _sync_returned_done(cfg, raw_by_host, sd, t)
+    _sync_returned_done(cfg, {hid: raw_by_host.get(hid) for hid, (p, err) in probes.items() if p and not err}, sd, t)
     _prune_dead_reg_lanes(cfg, probes, sd, t)
     _groups(cfg, snap, state, ratios)
     _host_alerts(cfg, snap, state, hist, glob_snap, t)

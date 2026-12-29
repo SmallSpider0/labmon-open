@@ -707,17 +707,23 @@ def _probe_checks_map(probe: dict | None) -> dict[str, dict]:
 
 def _find_probe_queue(p_qs: dict, q: dict) -> dict | None:
     """只按唯一探针 ID 或路径键匹配当前项目队列，绝不误拿其他项目同名 id 的结果（probe_for_project 与 sync_wakes 共用）。"""
+    def current(row: dict) -> dict | None:
+        # 旧代或其他项目收起的结果缺少任务正文，按缺失处理并触发即时采集。
+        if row.get("readonly_done") and (not q.get("done_sig") or row.get("done_sig") != q["done_sig"]):
+            return None
+        return row
+
     mid = _merged_queue_id(q)
     if mid in p_qs and isinstance(p_qs[mid], dict):
-        return p_qs[mid]
+        return current(p_qs[mid])
     qk = f"{q.get('root')}|{q.get('jobs')}"
     for qv in p_qs.values():
         if isinstance(qv, dict) and qv.get("_key") == qk:
-            return qv
+            return current(qv)
     # 兼容单项目未合并探针（条目未打 _key 时按原 id 回退）
     qid = q.get("id")
     if qid and qid in p_qs and isinstance(p_qs[qid], dict) and not p_qs[qid].get("_key"):
-        return p_qs[qid]
+        return current(p_qs[qid])
     return None
 
 
@@ -963,6 +969,9 @@ def _merged_probe_spec(hid: str, h: dict, allowed: set[str] | None = None) -> di
                 queues_by_key[qk] = q_copy
             elif prev.get("sleep_skip") and not q_copy.get("sleep_skip"):
                 queues_by_key[qk] = q_copy
+            if prev is not None and prev.get("done_sig") != q_copy.get("done_sig"):
+                queues_by_key[qk].pop("done_sig", None)
+                queues_by_key[qk].pop("done_act", None)
         for ej in sp.get("explicit_jobs") or []:
             explicit_jobs.add(str(ej))
     wh = h["worker_home"].rstrip("/")

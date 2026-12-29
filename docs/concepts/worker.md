@@ -68,9 +68,10 @@
 <a id="c85"></a>
 ### 85. 项目车道来源、非配置车道收起与跑空登记自动休眠
 
-- **唯一实现（全量）**：`collect.reg_queues` / `reg_sig` / `lanes_cfg` / `_prune_out_of_scope_hosts` / `_quiet` / `_is_done_lane` / `_sync_returned_done` / `_prune_dead_reg_lanes`、`config.with_queues`、`serve.Overview.wake_moved`；休眠 `worker.pure.IDLE_REG_S`、`Worker.registry` / `requests` / `_idle_start`、`probe.queue_gpu_queue` / `_terminal_state` / `_retry_versions`
+- **唯一实现（全量）**：`collect.reg_queues` / `reg_sig` / `lanes_cfg` / `_prune_out_of_scope_hosts` / `_quiet` / `_is_done_lane` / `_sync_returned_done` / `_prune_dead_reg_lanes`、`config.with_queues`、`serve.Overview.wake_moved`；休眠 `worker.pure.IDLE_REG_S`、`Worker.registry` / `requests` / `_idle_start`、`probe.queue_gpu_queue` / `_terminal_state` / `_retry_versions` / `_still_done`
 - **口径**：**项目车道来源、非配置车道收起与跑空登记自动休眠**：合并 worker 登记与 `monitor.toml` 的 `[[queues]]`（同清单以登记主机为准），并经 `projects.compute_scope` 收口、裁剪范围外僵尸主机。非 `monitor.toml` 写明且 24h 内全成功的车道不占「车道 N」编号，满 `hide_done_hours` 进 `quiet`；已摘登记无在跑任务经探针确认后提前淘汰记忆；跑空满 `IDLE_REG_S`（2 天）由 worker 自动休眠（仅用 `file_sig` 守变动，改动或重加自动唤醒）。
-- **终态缓存**。探针把标记原始时间、失败身份、最近标记时间与重跑代次原子写入用户独占的临时目录。目录或重跑文件签名变化时重建，重跑预留期间复核逐行放行凭据。原地覆写不改变父目录时间，命中前还要校验标记名与元数据。macOS 用 `getattrlistbulk` 批量核验，其他平台或批量读取不可用时用 `scandir` 逐项核验。缓存不可用或损坏时直接扫描。日志、锁、当前任务和时钟偏差每轮现取，收起清单跳过标记表展开。
+- **终态缓存**。探针在本机私有临时目录原子缓存标记时间、失败身份和重跑代次，预留期间复核放行凭据。macOS 批量核验标记元数据，其他平台按项核验，缓存损坏则重扫。
+- **只读代读**。非空、全成功、已收起的登记可带 `done_sig`。归还即收起，池和域沿用静置时限。登记、代读机、清单、环境文件、状态目录、标记、重跑、认领、锁、当前任务和队列日志均未变才跳过正文。目录时间精度不足时重扫标记。
 
 <a id="c86"></a>
 ### 86. 车道名与车道所属计划项
