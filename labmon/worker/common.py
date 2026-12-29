@@ -521,10 +521,16 @@ def read(p, default=None, strict=False):
 
 
 def write(p, s):
-    tmp = (p + ".tmp.%d" % os.getpid()) if _OS.is_windows() else (p + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(s)
-    _OS.atomic_replace(tmp, p)
+    tmp = "%s.tmp.%d.%s" % (p, os.getpid(), os.urandom(8).hex())
+    f = open(tmp, "x", encoding="utf-8")
+    try:
+        with f:
+            f.write(s)
+        _OS.atomic_replace(tmp, p)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def queue_stop_path(mode, root=None):
