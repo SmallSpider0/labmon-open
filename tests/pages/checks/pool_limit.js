@@ -117,7 +117,7 @@ module.exports = function register(ctx) {
     has(pHtml, 'data-nofit="job_too_long" data-limit-block="1"');
     has(pHtml, "预计运行 180 分钟，超过本池单格上限 60 分钟");
     has(pHtml, 'data-nofit="job_time_unknown" data-limit-block="1"');
-    has(pHtml, "请填写 est_min 或选择不限时长的算力池");
+    has(pHtml, "请填写 est_min 或选择不限时长的授权池。");
 
     const qnHtml = run(A, '(() => { const p = D.projects[0]; return qnTargetHtml(p, {mode: "single", sel: new Set(), groupIdx: -1, singlePool: ""}, projPoolMeta(p), ["pool-limit-4h", "pool-open"], "", "").html; })()');
     has(qnHtml, "（≤ 4 小时）");
@@ -126,7 +126,7 @@ module.exports = function register(ctx) {
     const expHtml = el(A, "drwp").innerHTML;
     clean(expHtml, "扩池限长预览");
     has(expHtml, 'data-pex-limit="1"'); has(expHtml, "限长 限长 4h 池 ≤ 4 小时");
-    has(expHtml, "请填写 est_min 或选择不限时长的算力池");
+    has(expHtml, "请填写 est_min 或选择不限时长的授权池。");
   });
 
   ta("pool_limit", "英文模式限长徽标、抽屉 5 档、阻塞兜底与扩池徽标零汉字残留", async () => {
@@ -140,7 +140,13 @@ module.exports = function register(ctx) {
     has(cHtml, "≤ 90 min/job · Pending"); has(cHtml, "Too long"); has(cHtml, "No duration");
     ok(!HAN.test(cHtml.match(/data-pool-limit="90"[^>]*>[^<]+/)[0]), "英文池卡限长徽标不得含汉字");
     ok(!HAN.test(run(E, 'poolJobLimitBadge({max_job_min: 120, job_limit_status: "upgrade"})')), "英文需升级徽标不得含汉字");
-    ok(!HAN.test(run(E, 'waitRawWhyText({state: "job_time_unknown", why: "请填写 est_min 或选择不限时长的算力池"}, waitStateMeta({state: "job_time_unknown"}))')), "英文默认等待原因不得含汉字");
+    const items = enSnap.pool.pools.flatMap(p => p.queue.items);
+    for (const state of ["job_time_unknown", "job_too_long"]) {
+      const {why} = items.find(x => x.state === state);
+      const translated = run(E, `waitRawWhyText({state: "${state}", why: ${JSON.stringify(why)}}, waitStateMeta({state: "${state}"}))`);
+      has(translated, "est_min");
+      ok(!HAN.test(translated), `${state} 英文默认等待原因不得含汉字`);
+    }
 
     const enDrw = run(E, 'poolLimitSectionHtml({limitMode: "custom", limitCustom: "90"}, false, "", {max_job_min: 90, job_limit_status: "error"})');
     ok(!HAN.test(enDrw), "英文抽屉限长区块不得含汉字：" + enDrw);
@@ -149,7 +155,8 @@ module.exports = function register(ctx) {
 
     const enP = pjCtx(structuredClone(PJ), []);
     run(enP, 'setLangPref("en");');
-    const enBlk = run(enP, 'jobBlockedHtml({nofit_reason: "job_time_unknown", blocked_why: "请填写 est_min 或选择不限时长的算力池"})');
+    const blockedWhy = items.find(x => x.state === "job_time_unknown").why;
+    const enBlk = run(enP, `jobBlockedHtml({nofit_reason: "job_time_unknown", blocked_why: ${JSON.stringify(blockedWhy)}})`);
     has(enBlk, "Set est_min"); ok(!HAN.test(enBlk), "英文项目页阻塞兜底不得含汉字：" + enBlk);
   });
 };

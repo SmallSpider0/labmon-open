@@ -23,6 +23,7 @@ from labmon.fleet import local_writes
 from labmon import hostcheck as HC
 from labmon.overview import EVENT_CATS, EVENT_KINDS, gpu_busy, occ_meta
 from labmon.users import Access, Ident, view
+from labmon.worker.pure import wait_state_info
 
 BAD = "<i id=x>&\"'<!--<script>alert(1)</script>"
 H = 3600.0
@@ -5108,7 +5109,7 @@ def overview_pool_limit() -> dict:
     skip_item = {
         "name": "j_skip", "project": "proj-a", "root": "/shared/proj-a", "queue": "jobs/lim.txt",
         "pool_rank": 1, "state": "job_too_long", "joint": "jreg-lim", "joint_status": "skipped",
-        "shared": "domain", "why": "预计运行时长超过当前池允许值", "gpu_n": 1, "since": NOW - 120,
+        "shared": "domain", "why": wait_state_info("job_too_long")["why"], "gpu_n": 1, "since": NOW - 120,
     }
     open_item = {
         "name": "j_skip", "project": "proj-a", "root": "/shared/proj-a", "queue": "jobs/lim.txt",
@@ -5118,7 +5119,7 @@ def overview_pool_limit() -> dict:
     unk_item = {
         "name": "j_unk", "project": "proj-a", "root": "/shared/proj-a", "queue": "jobs/lim.txt",
         "pool_rank": 2, "state": "job_time_unknown", "nofit_reason": "job_time_unknown",
-        "why": "请填写 est_min 或选择不限时长的算力池", "gpu_n": 1, "since": NOW - 180,
+        "why": wait_state_info("job_time_unknown")["why"], "gpu_n": 1, "since": NOW - 180,
     }
     def _mk_pool(pid, lbl, hid, hlbl, *, limit=None, st=None, owner=None, items=()):
         row = {
@@ -5195,7 +5196,7 @@ def pool_limit_expand_preview() -> dict:
              "auto_expand": False, "revision": "rev-lim-1", "status": "ready", "reason": "所有待跑任务均存在合规池"},
             {"project": "proj-a", "pool": "pool-limit-4h", "root": "/example/proj-a", "jobs": "exp_skip.txt",
              "target_pools": ["pool-limit-4h"], "limits": {"pool-limit-4h": 240},
-             "auto_expand": False, "revision": None, "status": "skipped", "reason": "请填写 est_min 或选择不限时长的算力池"},
+             "auto_expand": False, "revision": None, "status": "skipped", "reason": wait_state_info("job_time_unknown")["why"]},
         ],
     }
 
