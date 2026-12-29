@@ -18,7 +18,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
 
 from tests import _repo_scan as scan
-from tests.test_arch_ratchet import Edge, scan_import_graphs
+from tests.test_arch_ratchet import Edge, client_import_errors, scan_import_graphs
 
 LAYERS = ("domain", "infra", "app", "api")
 # 过渡期只准应用层调用这些旧模块，迁移后逐项移除。
@@ -121,6 +121,7 @@ def check(root: Path = ROOT, *, update: bool = False) -> list[str]:
             gc.enable()
     groups = components(top | delayed)
     errors = cycle_errors(groups, baseline["cycles"])
+    errors.extend(client_import_errors(top))
     limits = {}
     for _, rel in scan.iter_files(root, "labmon"):
         errors.extend(layer_errors(root, rel))

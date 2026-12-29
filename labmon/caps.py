@@ -479,6 +479,35 @@ def caps_of_entry(entry: Mapping[str, Any] | None, *, pool_map: dict[str, dict] 
     return _derive_caps(entry, from_entry=True, pool_map=pool_map)
 
 
+def borrow_text(b: dict | None) -> str:
+    """借来的主机那一句（labmon host list、labmon borrow 列表、labmon status 的主机行共用）。"""
+    if not b:
+        return ""
+    if b.get("swap"):
+        head = "换给自己借来的"
+    else:
+        who = f"借 {b['holder']}" if b.get("holder") else "借用主机"
+        head = f"{who}（{CF.fmt_time(b['since'])} 起）" if b.get("since") else who
+    return head + (f"，约定 {CF.fmt_time(b['until'])} 还" if b.get("until") else "") \
+        + (f"，只给 {'、'.join(b['for'])} 用" if b.get("for") else "")
+
+
+def lease_text(h: dict, fallback_end: float | None = None) -> str:
+    """主机行的租期说明。项目快照缺时刻时沿用全局快照，约定归还时间由 borrow_text 单列。"""
+    end = h.get("lease_end") or fallback_end
+    if not end:
+        return ""
+    when = CF.fmt_time(end)
+    caps = caps_of_entry(h)
+    if caps.tenancy == "borrowed" or h.get("borrow"):
+        return f"主机租期到 {when}"
+    if caps.platform_ops == "remind":
+        return f"外租到期 {when}"
+    if caps.platform_ops == "scm":
+        return f"租期到 {when}（续租重启容器，非收回）"
+    return f"租期到 {when}"
+
+
 def shared_home_of_entry(entry: Mapping[str, Any] | None) -> str | None:
     """从主机快照条目提取共享盘域路径（非共享盘或无共享盘元数据返回 None，唯一实现）。
     优先复用 caps_of_entry(entry).home；若快照仅含精简 caps.home 同样按共享盘口径规整，

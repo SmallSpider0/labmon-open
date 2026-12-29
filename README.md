@@ -40,7 +40,7 @@ labmon 帮实验室统一调度和监控 GPU 实验。[图文指南](docs/intro.
 
 首次自建看板：克隆本仓库，在 Python 3.11 或更新环境执行 `python -m pip install -e .`，复制并修改 `examples/hosts.toml`，运行 `labmon user person <人员名>`、`labmon user add <账号> --person <人员名> --admin`，再运行 `labmon service install`。主机地址、共享目录和可选平台接口须按部署环境填写；通用 SSH 调度无需配置 SCM。
 
-本机需要 Python ≥ 3.11（用到内置的 `tomllib`），没有第三方依赖。服务器端只需要系统自带的 `python3`（≥ 3.8）。
+客户端和看板服务都需要 Python ≥ 3.11。客户端零第三方运行时依赖，可用看板分发的 wheel 离线安装。远端 worker 独立下发，只需 Python ≥ 3.8 标准库。
 
 新组员的完整首次接入流程（领账号与一次性设置码、AI 一键安装、可选配本机 SSH 与手机推送）见 [新组员接入指南](docs/onboarding.md)。公网入口默认零客户端证书直连，内网自签 HTTPS 按提示信任看板 CA；客户端版本管理与 `labmon update` / `labmon skill sync` 见 [api.md「客户端分发」](docs/api.md#客户端分发)。
 

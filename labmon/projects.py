@@ -19,7 +19,6 @@ from __future__ import annotations
 
 from .worker.osutil import file_lock
 from collections import OrderedDict
-import hashlib
 import re
 import shutil
 import threading
@@ -28,7 +27,7 @@ import tomllib
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Iterator, TypedDict, TypeVar, cast
+from typing import TYPE_CHECKING, Callable, Iterator, TypeVar, cast
 from stat import S_ISDIR
 
 from . import caps as CP
@@ -38,30 +37,13 @@ from . import workerctl as W
 from .config import (DOMAIN, HOSTS_LOCK, POOL, POOL_PREFIX, ConfigError, _write_checked, active_hosts, done_files, done_key, fmt_dur, fmt_time,
                      host_allows_user, host_owner, is_admin_private_host, is_entry, is_other_private_host, load, pool_host_id, pool_id_of, pools, resolve_pool, sched,
                      set_project, set_sched_ovr, set_weight)
+from .project_contract import ProjectFiles, PushResult, Refused, RemoteConfig, _Stored, ver_of  # noqa: F401 — 保留原入口
 from .records import log_events, tell
 from .state import file_sig, load_json, save_json, snapshot, state_dir, state_root, write_atomic
 
 if TYPE_CHECKING:
     from .config import Actor
     from .users import Ident
-
-    ProjectFiles = dict[str, str | None]
-
-    class RemoteConfig(TypedDict):
-        id: str
-        ver: str
-        text: str
-        files: dict[str, str]
-        archived: bool
-
-    class _Stored(TypedDict):
-        id: str
-        ver: str
-        created: bool
-        changed: list[str]
-
-    class PushResult(_Stored):
-        archived: bool
 
     _Check = Callable[[], object]
     _T = TypeVar("_T")
@@ -163,14 +145,6 @@ GUARDED = ("hosts", "queues")   # 配置里连主机、在主机或本机上跑�
 _REG = threading.Lock()
 
 
-class Refused(Exception):
-    """推、取配置不成：code 是 HTTP 状态码（400 配置不对、403 改了 GUARDED 又没有平台操作的权限、404 没登记、409 已归档、412 版本对不上、428 没带版本），msg 给人看，ver 是看板上现在的版本（412、428 时带）。"""
-
-    def __init__(self, code: int, msg: str, ver: str | None = None) -> None:
-        super().__init__(msg)
-        self.code, self.msg, self.ver = code, msg, ver
-
-
 def root() -> Path:
     return state_root() / "projects"
 
@@ -191,11 +165,6 @@ def files_dir(pid: str) -> Path:
 def out_dir(pid: str) -> Path:
     """项目的输出目录（快照、页面、.labmon/ 的记忆）：看板服务、labmon collect、labmon wait 都按它找。"""
     return root() / pid / "out"
-
-
-def ver_of(data: str | bytes) -> str:
-    """版本号：内容的 SHA-256 前 16 位（一样的内容版本一样，两边改成同一份不算冲突）。配置文本与 done_when 的文件同一个算法。"""
-    return hashlib.sha256(data.encode() if isinstance(data, str) else data).hexdigest()[:16]
 
 
 @contextmanager

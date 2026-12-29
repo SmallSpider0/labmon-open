@@ -51,7 +51,7 @@
 | 39 | 同盘代办与清理 | `config.home_candidates` / `rank_online`、`workerctl.via` / `via_candidates` / `ssh_via` | [→](concepts/core.md#c39) |
 | 40 | 页面搬迁与移除登记 | `serve.reg_move`、`serve.reg_rm` | [→](concepts/core.md#c40) |
 | 41 | 上一台自用主机与新机续接项目 | `fleetboot.last_mine` | [→](concepts/fleet.md#c41) |
-| 42 | 项目登记、配置版本与高危字段鉴权 | `projects.root` / `cfg_file` / `files_dir` / `out_dir` / `ver_of` / `registered` / `project_ids` / `load_cfg` / `get_config` / `check_config` / `put_config`/ `set_config` / `_reg_locked` / `GUARDED` | [→](concepts/core.md#c42) |
+| 42 | 项目登记、配置版本与高危字段鉴权 | `projects.root` / `cfg_file` / `files_dir` / `out_dir` / `registered` / `project_ids` / `load_cfg` / `get_config` / `check_config` / `put_config`/ `set_config` / `_reg_locked` / `GUARDED`；`project_contract.ver_of` / `Refused` | [→](concepts/core.md#c42) |
 | 43 | 本地 `monitor.toml` 与看板同步 | `projsync.status` / `push` / `pull` / `sync` / `say` / `mark` / `base_of` | [→](concepts/core.md#c43) |
 | 44 | 项目归档、恢复与永久删除 | `projects.archive_block` / `archive` / `restore` / `archived` / `archived_msg` / `archived_rows` / `delete` | [→](concepts/core.md#c44) |
 | 45 | 等待放行请求：清单解析 | `worker.pure.parse_job_lines` / `parse_jobs` / `job_body` / `job_hints` / `NAME_RE` / `normalize_hold` | [→](concepts/worker.md#c45) |
@@ -100,7 +100,7 @@
 | 88 | 给 `labmon wait` 的全局唤醒消息与非阻塞通知分类 | 全局快照 `wake` | [→](concepts/core.md#c88) |
 | 89 | 任务状态核心判定 | `store.row_attempt_id`、`worker.pure.usage_unknown` | [→](concepts/worker.md#c89) |
 | 90 | 看板客户端 | `client.call` / `run` / `ca_hint` / `login` / `urls` / `url_info` / `sync_public_server` / `sync_public_server_from_board` / `public_sync_note` / `opener` | [→](concepts/core.md#c90) |
-| 91 | CLI 看板侧接口、单机状态渲染 | `api.host` / `borrow` / `override` / `worker` / `project_init` / `project_list` / `check` / `hosts` / `status` / `disk` / `records` / `borrow_text` / `lease_text` / `_worker_status_text` / `disp_width` / `pad_cell` / `render_table` / `is_colab_pool_available` / `filter_available_colab_pools` / `colab_pool_summary` / `format_colab_pools` | [→](concepts/core.md#c91) |
+| 91 | CLI 看板侧接口、单机状态渲染 | `api.host` / `worker` / `status`；`cli_contract.OVR` / `WORKER_ACTS`；`caps.borrow_text` / `lease_text`；`cli_format.render_table` / `filter_available_colab_pools`；`api.colab_pool_summary` / `format_colab_pools` | [→](concepts/core.md#c91) |
 | 92 | `labmon wait` 长轮询 | `waits.wait`、`__main__.cmd_wait` | [→](concepts/core.md#c92) |
 | 93 | wait 活跃追踪 | `failures.retried` / `advance` / `obsolete` / `reconcile` / `_complete_lanes` / `_reject_cache` / `_compact` / `receipts` | [→](concepts/core.md#c93) |
 | 94 | 页面改动与管理员定向通知实验会话 | `records.tell`、`records.told`、`POST /api/admin/tell` | [→](concepts/core.md#c94) |
@@ -247,7 +247,7 @@
 | 235 | 全站唯一共用可拖动时间轴组件与统一抢卡巡检间隔 | `common.js`，公共样式 `overview.css` | [→](concepts/ui.md#c235) |
 | 236 | 全站唯一 4 档浅深主题控制器 | `common.js`，首屏防闪白内联 `<script id="theme-init">`，样式驱动 `:root[data-theme="dark"]` + 无 JS 降级 | [→](concepts/ui.md#c236) |
 | 237 | 离线测试运行器 | `tests/run.py`、`tests/sizes.py`、`tools/local_slot_pool.py` | [→](concepts/core.md#c237) |
-| 238 | 全站公告、系统横幅、公告推送 | 后端与 CLI `announcements.change` / `announcements_view` / `cache_sig` / `push_due` / `hint` | [→](concepts/ui.md#c238) |
+| 238 | 全站公告、系统横幅、公告推送 | `announcements.change` / `announcements_view` / `cache_sig` / `push_due`；`cli_notice.hint` | [→](concepts/ui.md#c238) |
 | 239 | Colab 物理租约 | `colab_pool/leases.py` / `billing.py` | [→](concepts/colab.md#c239) |
 | 240 | 主机维护 | `hostmaint.py`、`winmaint.py`、`common.js:hostMaintState` | [→](concepts/fleet.md#c240) |
 | 241 | PR 自动请审与进度监听 | `tools/codex_auto_review.py` 的 `is_review_request` / `is_codex_bot_login` / `parse_codex_review_state` | [→](concepts/core.md#c241) |

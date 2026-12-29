@@ -7,6 +7,8 @@ name = "labmon"
 version = "0.1.0"
 description = "本机各科研项目在实验室 GPU 服务器上跑实验的统一工具：项目看板、工作台与排期、服务器端 worker、组内服务器管理"
 requires-python = ">=3.11"
+# 客户端与看板共用一个离线 wheel 和命令入口，客户端不依赖第三方包。
+# 服务端按命令加载采集与运维模块，远端 worker 独立下发，使用 Python 3.8+ 标准库。
 dependencies = []
 
 [project.scripts]

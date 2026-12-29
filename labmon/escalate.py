@@ -7,12 +7,10 @@ from collections.abc import Callable
 from pathlib import Path
 
 from . import lease, service, users, util, waits
+from .cli_contract import ESCALATE_HOLDINGS as HOLDINGS, ESCALATE_REASONS as REASONS
 from .state import cached_json, load_json_strict, save_json
 from .worker.osutil import file_lock
 
-REASONS = {"auth_or_external": "授权或外部操作", "decision_gate": "等待决策",
-           "stalled": "进展停滞", "safety_stop": "安全暂停"}
-HOLDINGS = {"blocked": "warn", "partial": "info"}
 TTL = 86400
 
 

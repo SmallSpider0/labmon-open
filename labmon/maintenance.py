@@ -7,18 +7,17 @@ import re
 import secrets
 import sqlite3
 import threading
-import unicodedata
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Callable
 
 from . import caps, config as CF, i18n, joint, lease, pool, projects, queuectl as QC
 from . import records, service, state, store, users, util, waits, workerctl
+from .cli_contract import MAINTENANCE_ID as ID, validate_reason
 from .worker import ops, pure, queue
 
 TTL = 120
 MAX_BYTES = 8192
-ID = r"[a-zA-Z0-9_-]{8,96}"
 ACTIONS = frozenset({"retry"})
 PREVIEW = {"action", "project", "host", "root", "jobs", "job"}
 SUBMIT = {"preview_id", "operation_id", "confirmed", "reason"}
@@ -195,15 +194,6 @@ def _validate(body: dict) -> str:
             or any(not isinstance(body[k], str) or not re.fullmatch(ID, body[k]) for k in ("operation_id", "preview_id"))):
         raise users.Denied(400, "请提供预览编号、操作编号、原因并明确确认")
     return validate_reason(reason)
-
-
-def validate_reason(reason: object) -> str:
-    if (not isinstance(reason, str) or not 4 <= len(reason.strip()) <= 200
-            or any(unicodedata.category(c).startswith("C") or c in "\u2028\u2029" for c in reason)
-            or users.observation(reason) != reason
-            or re.search(r"(?i)(?:密码|口令|令牌|密钥|cookie|authorization|token|secret|password|api[_-]?key)\s*[:：= ]|\b(?:gh[pousr]_|sk-)[\w-]{8,}", reason)):
-        raise users.Denied(400, "原因须为 4–200 字的单行文字，请勿填写凭据")
-    return reason.strip()
 
 
 def _load(oid: str) -> dict | None:

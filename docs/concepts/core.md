@@ -197,7 +197,7 @@
 <a id="c42"></a>
 ### 42. 项目登记、配置版本与高危字段鉴权
 
-- **唯一实现（全量）**：`projects.root` / `cfg_file` / `files_dir` / `out_dir` / `ver_of` / `registered` / `project_ids` / `load_cfg` / `get_config` / `check_config` / `put_config`（`_store`、`Refused`）/ `set_config` / `_reg_locked` / `GUARDED`；`config.done_key` / `done_files`；`GET/PUT /api/project/<id>/config`
+- **唯一实现（全量）**：`projects.root` / `cfg_file` / `files_dir` / `out_dir` / `registered` / `project_ids` / `load_cfg` / `get_config` / `check_config` / `put_config`（`_store`）/ `set_config` / `_reg_locked` / `GUARDED`；`project_contract.ver_of` / `Refused` / `RemoteConfig` / `ProjectFiles` / `PushResult`；`config.done_key` / `done_files`；`GET/PUT /api/project/<id>/config`
 - **口径**：**项目登记、配置版本与高危字段鉴权**：项目配置登记于 `<state_root>/projects/<id>/`，以内容哈希为版本号（冲突返回 412），`put_config` 与页面编辑共锁；经接口修改 `[[hosts]]`/`[[queues]]`（`projects.GUARDED`）须具平台操作权限；详见[接口文档](../api.md#项目配置)。
 
 <a id="c43"></a>
@@ -233,13 +233,13 @@
 <a id="c91"></a>
 ### 91. CLI 看板侧接口、单机状态渲染、`host list` 单表、`colab pools` 摘要与能力校验
 
-- **唯一实现（全量）**：`api.host` / `borrow` / `override` / `worker` / `project_init` / `project_list`（`GET /api/projects`，`users.visible_project_owners` 与 `access`、`admin_projects` 共用） / `check` / `hosts` / `status` / `disk` / `records` / `borrow_text` / `lease_text` / `_worker_status_text` / `disp_width` / `pad_cell` / `render_table` / `is_colab_pool_available` / `filter_available_colab_pools` / `colab_pool_summary` / `format_colab_pools`（输出 `pools`、`invitations`、五项 Drive 体检字段与本人 `my_drive`）、`users.visible_ephemeral` / `check_host_feature`、worker `format_status`、`__main__.cmd_host`（含 `hosts` 别名） / `cmd_colab`（`pools` 与 `drive-setup` 子命令）
+- **唯一实现（全量）**：`cli_contract.OVR` / `WORKER_ACTS` / `HOST_MAINT_ACTIONS` / `ESCALATE_REASONS` / `ESCALATE_HOLDINGS` / `DIAG_SECTIONS`；`api.host` / `borrow` / `override` / `worker` / `project_init` / `project_list`（`GET /api/projects`，`users.visible_project_owners` 与 `access`、`admin_projects` 共用） / `check` / `hosts` / `status` / `disk` / `records` / `_worker_status_text`；`caps.borrow_text` / `lease_text`；`cli_format.disp_width` / `pad_cell` / `render_table` / `is_colab_pool_available` / `filter_available_colab_pools`；`api.colab_pool_summary` / `format_colab_pools`（输出 `pools`、`invitations`、五项 Drive 体检字段与本人 `my_drive`）、`users.visible_ephemeral` / `check_host_feature`、worker `format_status`、`__main__.cmd_host`（含 `hosts` 别名） / `cmd_colab`（`pools` 与 `drive-setup` 子命令）
 - **口径**：**CLI 看板侧接口、单机状态渲染、`host list` 单表与能力校验**：写操作接口统一返回 `{rc, out, err}`（只读命令附 `data` 供 `--json`）；`labmon host list` 渲染 4 列单表 `算力 | 状态 | 卡 | 标签`，不支持目标经 `users.check_host_feature` → `caps.supports` 返回自然中文原因；远端 `worker ls` 与普通用户脱敏视图共用 `format_status`。详见[接口文档](../api.md)。
 
 <a id="c92"></a>
 ### 92. `labmon wait` 长轮询
 
-- **唯一实现（全量）**：`waits.wait`（`POST /api/wait`）、`__main__.cmd_wait`；长排队空卡提示 `wait_hint.poll` / `observe` / `_capacities` / `_choose`
+- **唯一实现（全量）**：`cli_contract.HOLD_MAX` / `JOB_BAD_RC`；`waits.wait`（`POST /api/wait`）、`__main__.cmd_wait`；长排队空卡提示 `wait_hint.poll` / `observe` / `_capacities` / `_choose`
 - **口径**：**`labmon wait` 长轮询**：有新告警或目标任务有结果即返回，否则最多挂 `HOLD_MAX` 秒；并发受全局 `SLOTS` 与单账号 `ACCOUNT_SLOTS` 限制（超限回 429）；`rid` 缓存 `RID_KEEP_S` 秒防断线重发重复消费。
 
 <a id="c93"></a>

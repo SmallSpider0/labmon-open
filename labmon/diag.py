@@ -5,9 +5,9 @@ from collections import Counter, defaultdict
 import re
 
 from . import agent, collect, config, deploy, ephemeral, fleetops, projects, records, state, store, users, util
+from .cli_contract import DIAG_SECTIONS as SECTIONS
 from .colab_pool import guard, model, pools as pool_data, views
 
-SECTIONS = ("process", "caches", "storage", "hosts", "forecast", "colab", "events")
 _CODES = frozenset("""
 cold soft_throttled periodic hit changed offline slow ok error failed timeout probe_error
 alive process_dead reclaimed busy launching reconcile_hold warm_idle releasing stopping running lost

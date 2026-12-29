@@ -81,6 +81,27 @@ class ArchGateTest(SmallTest):
             limits = json.loads(self.path.read_text())["line_limits"]
             self.assertEqual(limits.get("labmon/old.py"), cap)
 
+    def test_client_imports(self) -> None:
+        self.source("serve.py", "")
+        self.source("serve_tools.py", "")
+        self.source("colab_pool/model.py", "")
+        self.source("client.py", "import labmon.serve_tools\ndef delayed():\n    from . import serve\n"
+                                 "async def later():\n    from .serve import serve")
+        self.assertEqual(gate.check(self.root), [])
+        before = self.path.read_bytes()
+        for code in ("import labmon.serve", "from . import serve", "from .serve import serve",
+                     "try:\n    from . import serve\nexcept ImportError: pass", "if False:\n    import labmon.serve"):
+            with self.subTest(code=code):
+                self.source("client.py", code)
+                self.assertEqual(gate.check(self.root), ["客户端顶层导入服务端：labmon.client → labmon.serve"])
+                self.assertEqual(self.path.read_bytes(), before)
+        self.source("client.py", "from . import a, b")
+        self.source("a.py", "from . import b")
+        self.source("b.py", "from .colab_pool import model")
+        self.assertEqual(gate.check(self.root), [
+            "客户端顶层导入服务端：labmon.client → labmon.b → labmon.colab_pool.model"])
+        self.assertEqual(self.path.read_bytes(), before)
+
     def test_repository(self) -> None:
         errors = gate.check()
         self.assertEqual(errors, [], "\n".join(errors))
