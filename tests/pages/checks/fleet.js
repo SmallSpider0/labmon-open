@@ -1404,7 +1404,7 @@ module.exports = function register(ctx) {
     has(hCustomG, 'class="fs bad"', "disk_gate 摘要项应标 bad 色");
     has(page(OWD, "#/host/ext-quota-1"), "磁盘闸门已触发", "单机页应共用 workDiskAlertState 显示 work_disk.disk_gate");
     // fleetops onFleetPage()：#/hosts/scm 与 #/people 上触发 #fpanel 自动滚动，其余页不误触发（#775 预审回归）
-    for (const [hsh, want] of [["#/hosts/scm", true], ["#/people", true], ["#/hosts", false], ["#/", false]]) {
+    for (const [hsh, want] of [["#/hosts/scm", true], ["#/people", true], ["#/hosts", false], ["#/colab", false], ["#/", false]]) {
       const OFP = ovCtx(OV_OK, RR, hsh);
       ok(run(OFP, "onFleetPage()") === want, `onFleetPage() 在 ${hsh} 预期=${want}`);
     }
@@ -3708,6 +3708,18 @@ function registerFleetGrab(ctx) {
     ok(run(E500, "GRAB.at > 0 && GRAB.retryAfter > Date.now()"), "失败后应记录 GRAB.at 与退避截止 GRAB.retryAfter");
     await run(E500, 'grabAct("refresh")');
     ok(errFetchN === 2, "人工点击刷新按钮必须允许立即重试，实际请求次数=" + errFetchN);
+
+    // 回归（#1983）：#/colab 点击「立即采集」回调经 poll() -> grabPollIfDue() -> onFleetPage() 不得报错
+    {
+      const OCN = mkCtx(ovSrc, SG, {hash: "#/colab", filename: "overview.js", me: ADMIN_ME, fetch: async (u) => {
+        const s = String(u);
+        if (s.includes("collect?async=1")) return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({state: "done"})};
+        if (s.includes("overview.json")) return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({...SG, generated: SG.generated + 1})};
+        return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({})};
+      }});
+      await run(OCN, "collectNow()");
+      ok(run(OCN, "OFFLINE") === null, "#/colab 点击立即采集回调经 poll() -> grabPollIfDue() -> onFleetPage() 不得报错");
+    }
 
     // (3) P2：快捷进入向导时尚未加载 GRAB.data，异步 grabLoad 返回真实 default_wait_h（null 无限 / 72h）自动同步且不覆盖用户手改值
     const SSync = JSON.parse(JSON.stringify(SG));

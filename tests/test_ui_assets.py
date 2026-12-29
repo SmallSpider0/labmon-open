@@ -414,6 +414,51 @@ const tick = () => new Promise(r => setImmediate(r));
   assert.equal(run(oCtx, "COLAB_OAUTH.clientSecret"), "");
   assert.equal(run(oCtx, "COLAB_OAUTH.appName"), "");
   assert.equal(run(oCtx, "COLAB_OAUTH.draftId"), prevDraftId + 1);
+
+  // 回归（#1983）：凡包含 ov-fleetgrab 的页面/抽屉清单须先加载 ov-fleetops；且即便仅加载 ov-fleetgrab 时点击「立即采集」亦不得报 onFleetPage ReferenceError
+  const pageKinds = ["home", "p", "hosts", "host", "pool", "colab", "disk", "people", "me", "log", "__other__"];
+  for (const kind of pageKinds) {
+    const mods = run(oCtx, `overviewModulesForPage(${JSON.stringify({kind})})`);
+    const gi = mods.indexOf("ov-fleetgrab");
+    if (gi >= 0) {
+      const oi = mods.indexOf("ov-fleetops");
+      assert.ok(oi >= 0 && oi < gi, `page=${kind} 含 ov-fleetgrab 时须在其前包含 ov-fleetops: ${mods.join(",")}`);
+    }
+  }
+  const drwKinds = ["homecust", "kpi", "help", "announce", "proj", "maint", "arch", "otherproj", "newproj", "ext", "shared", "srv", "new", "renew", "merge", "auto", "recover", "grab", "colabedit", "colabgrab", "colabcu", "colabdrive", "colabevents", "colaboauth", "logtail", "disk", "pool", "poolexpand", "person", "host", "__other__"];
+  for (const k of drwKinds) {
+    const mods = run(oCtx, `overviewModulesForDrawer(${JSON.stringify({k})})`);
+    const gi = mods.indexOf("ov-fleetgrab");
+    if (gi >= 0) {
+      const oi = mods.indexOf("ov-fleetops");
+      assert.ok(oi >= 0 && oi < gi, `drawer=${k} 含 ov-fleetgrab 时须在其前包含 ov-fleetops: ${mods.join(",")}`);
+    }
+  }
+  const cCtx = mkCtx(init, snaps[0][0], {me: adminMe, hash: "#/colab"});
+  cCtx.navigator.language = "zh-CN";
+  cCtx.document.head = {appendChild: () => {}};
+  for (const n of sync_names) compiled.get(n).runInContext(cCtx);
+  compiled.get(lazy_map["ov-fleetgrab"].split("/").pop()).runInContext(cCtx);
+  run(cCtx, 'OV_LAZY_LOADED.add("ov-fleetgrab");');
+  assert.equal(run(cCtx, "typeof onFleetPage"), "function");
+  assert.equal(run(cCtx, "typeof grabPollIfDue"), "function");
+  let collectHit = 0, pollHit = 0;
+  cCtx.fetch = async (u) => {
+    const s = String(u);
+    if (s.includes("collect?async=1")) {
+      collectHit++;
+      return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({state: "done"})};
+    }
+    if (s.includes("overview.json")) {
+      pollHit++;
+      return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({...snaps[0][0], generated: snaps[0][0].generated + 1})};
+    }
+    return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({})};
+  };
+  await cCtx.collectNow();
+  assert.equal(collectHit, 1);
+  assert.equal(pollHit, 1);
+  assert.equal(run(cCtx, "OFFLINE"), null);
 })().catch(e => { console.error(e); process.exit(1); });
 """
 

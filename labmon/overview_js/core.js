@@ -1590,7 +1590,7 @@ function overviewModulesForPage(r) {
   if (r.kind === "hosts") return ["ov-fleet", "ov-fleetops", "ov-fleetgrab", "ov-storage", "ov-sched", "ov-account", "ov-project"];
   if (r.kind === "host") return ["ov-storage", "ov-fleet", "ov-fleetops", "ov-fleetgrab", "ov-sched", "ov-account", "ov-project"];
   if (r.kind === "pool") return ["ov-sched", "ov-fleet", "ov-fleetops", "ov-storage", "ov-project"];
-  if (r.kind === "colab") return ["ov-colab", "ov-storage", "ov-fleet", "ov-fleetgrab", "ov-account", "ov-sched"];
+  if (r.kind === "colab") return ["ov-colab", "ov-storage", "ov-fleet", "ov-fleetops", "ov-fleetgrab", "ov-account", "ov-sched"];
   if (r.kind === "disk") return ["ov-storage", "ov-fleet", "ov-colab", "ov-account"];
   if (r.kind === "people") return ["ov-fleet", "ov-account", "ov-storage", "ov-fleetops", "ov-sched"];
   if (r.kind === "me") return ["ov-account", "ov-fleet", "ov-storage", "ov-colab"];
@@ -1608,7 +1608,7 @@ function overviewModulesForDrawer(drw) {
     return ["ov-fleet", "ov-fleetops", "ov-fleetgrab", "ov-sched", "ov-storage", "ov-account"];
   }
   if (k === "colabedit" || k === "colabgrab" || k === "colabcu" || k === "colabdrive" || k === "colabevents" || k === "colaboauth" || k === "logtail") {
-    return ["ov-colab", "ov-storage", "ov-fleet", "ov-fleetgrab", "ov-account", "ov-sched"];
+    return ["ov-colab", "ov-storage", "ov-fleet", "ov-fleetops", "ov-fleetgrab", "ov-account", "ov-sched"];
   }
   if (k === "disk") return ["ov-storage", "ov-fleet", "ov-colab", "ov-account"];
   if (k === "pool" || k === "poolexpand") return ["ov-sched", "ov-fleet", "ov-fleetops", "ov-storage", "ov-project"];
@@ -2106,6 +2106,7 @@ let FSCROLL = null;
 let FFOCUS = null;
 let FWIZ = null;
 const fopsListSep = () => (langResolved() === "en" ? ", " : "、");
+const onFleetPage = () => (route().kind === "hosts" && route().tab === "scm") || route().kind === "people";
 function fops(includeSelf = true) {
   const ops = OPS && (!D.fleet?.ops || OPS.t >= D.fleet.ops.t) ? OPS : D.fleet?.ops || {};
   const me = ME?.fleet_person, people = ops.people || {};
