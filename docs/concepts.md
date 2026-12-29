@@ -1,8 +1,8 @@
 # 唯一实现表
 
-[AGENTS.md「一个概念只有一处实现」](../AGENTS.md#一个概念只有一处实现硬约束)的紧凑索引（审查清单第 2 条按本表核对）。
-先在本表搜概念或主模块；完整符号与口径见 `docs/concepts/*.md`。
-[唯一入口棘轮](../tests/test_single_source_ratchet.py)校验高频入口及主表↔分域子页编号一致性。
+[AGENTS.md「一个概念只有一处实现」](../AGENTS.md#一个概念只有一处实现硬约束)索引（审查清单第 2 条）。
+按概念或模块查表，详见 `docs/concepts/*.md`。
+[唯一入口棘轮](../tests/test_single_source_ratchet.py)核对高频入口和各页编号。
 
 分域：[核心基建(56)](concepts/core.md) · [权限与存储(20)](concepts/access.md) · [Worker 与调度(62)](concepts/worker.md) · [组内与平台(46)](concepts/fleet.md) · [算力池(11)](concepts/pool.md) · [Colab 池(12)](concepts/colab.md) · [前端组件(43)](concepts/ui.md)
 
@@ -328,11 +328,11 @@
 - 2027-06-01 历史旧色板与中性灰 `#888780` 迁移兼容（`config.LEGACY_GRAY_COLOR` / `is_legacy_gray`、`config.LEGACY_PALETTE_MAP` / `migrate_palette_color`、`common.js:_LEGACY_PALETTE_MAP`）：`colors.json` 与 `disk/state.json` 迁入新色板并过冷备保留期后可删。
 - 旧跨池意图由 `_normalize_fallback` 还原作业名与尝试后缀，缺 `target_gpus` 按池上限预留，`_match_fallback` 核实后计实占；旧回迁缺原机快照时 `_retire_recovery_origin` 与 `_bound_known_id` 核实，无法核实则保留原机。旧意图与回迁结清且冷备过期后可删。
 
-- 2027-06-01 历史 `auto_recover.json` 中缺少 `submit_sent` 字段的旧失败 `tried` 记录保守硬熔断兼容（`fleetops._is_submit_hard_tripped` 的 `"submit_sent" not in rec` 分支）：存量节点均写过新格式状态且旧记录滚出后于 2027-06-01 后可删。
-- 2027-06-01 历史单池 `grab.json` 任务缺少 `targets` 数组兼容归一化（`fleetgrab._normalize_task` 回退 `target_pool`/`target_spec` 补单元素 `targets`）：存量单池任务全部结束并滚出 `MAX_HISTORY=100` 后于 2027-06-01 后可删。
-- 2027-06-01 存量个人 Colab JSON 文件自动无损迁入 SQLite v5 统一 1 人池（`colab_pool.pools.ensure_migrated` 与备机只读回退 `colab_pool.pools._read_legacy_provider_state`，迁完后原 `ephemeral/users/<user>.json` 改名为 `*.migrated`）：全节点迁移完成并过冷备保留期后于 2027-06-01 后可删。
+- `auto_recover.json` 的失败 `tried` 记录缺 `submit_sent` 时硬熔断（`fleetops._is_submit_hard_tripped` 的 `"submit_sent" not in rec` 分支）：各节点已写新格式、旧记录滚出且已过 2027-06-01 可删。
+- 单池 `grab.json` 任务缺 `targets` 时归一化（`fleetgrab._normalize_task` 回退 `target_pool`/`target_spec` 补单元素 `targets`）：旧单池任务均结束并滚出 `MAX_HISTORY=100` 且已过 2027-06-01 可删。
+- 个人 Colab JSON 自动无损迁入 SQLite v5 单人池（`colab_pool.pools.ensure_migrated` 与备机只读回退 `colab_pool.pools._read_legacy_provider_state`，迁完后原 `ephemeral/users/<user>.json` 改名为 `*.migrated`）：全节点迁移完成并过冷备保留期且已过 2027-06-01 可删。
 - 旧单槽启动预约由 `colab_pool.model._restore_start_binding` 按原指令恢复执行身份，既有投递标为未知。旧预约全部结束且可恢复备份不再包含旧预约后可删。
 - 旧版抢卡锁创建与排空同刻，覆盖已有自动预备时保留原创建时间。迁移仅删除纯锁，叠加锁恢复软截止。旧版抢卡在 `res` 写入的 `drain_reason=grab` 全部结清后，可删 `renew.lock_drain` 中先加独立锁再撤旧锁的迁移分支及已停机清理 `forget_stopped_grab`。
-- 2027-06-01 历史抢卡配置缺少 `interval_s` 时的单向只读兼容回退（`fleetgrab.normalize_grab_settings` 与前端 `common.js:grabIntervalNormSec` 依次回退 `min_s` / `min_min * 60` 并钳位至 `[15, 3600]`）：存量 `grab.json`、SQLite `colab_pools` 与离线旧快照均重存单一 `interval_s` 格式并过冷备保留期后于 2027-06-01 后可删。
-- 升级前已落盘的 `overview/tell.jsonl`（最多保留 7 天）可能缺 `quiet` 字段。`waits.is_quiet_wake` 对缺字段的旧 `page:report:` 与不含 `skill` 更新提示的旧 `page:deploy:` 暂按纯信息通知处理；旧行自然滚出 7 天保留期后可删该回退分支。
+- 抢卡配置缺 `interval_s` 时只读回退（`fleetgrab.normalize_grab_settings` 与前端 `common.js:grabIntervalNormSec` 依次回退 `min_s` / `min_min * 60` 并钳位至 `[15, 3600]`）：存量 `grab.json`、SQLite `colab_pools` 与离线旧快照均重存单一 `interval_s` 格式并过冷备保留期且已过 2027-06-01 可删。
+- 旧 `overview/tell.jsonl` 可能缺 `quiet`。`waits.is_quiet_wake` 对缺字段的旧 `page:report:` 与不含 `skill` 更新提示的旧 `page:deploy:` 暂按纯信息通知处理；旧行滚出 7 天保留期后可删。
 - 项目页本地视图偏好旧键 `labmon:<title>`（`page_js/core.js` `mkProjectStore` / `LEGACY_KEY`）在稳定项目 ID 与查看者作用域新键 `labmon:p:<id>[:u:<viewer>]:` 缺失时做一次性只读回退并迁入新键，不删旧键以免影响同名未迁移项目。所有活跃浏览器完成迁移后可删 `mkProjectStore` 与 `LEGACY_KEY` 回退分支，直接复用 `mkStore(KEY, ...)`。

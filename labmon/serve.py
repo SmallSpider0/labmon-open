@@ -1680,7 +1680,9 @@ class Server(_BoardHTTPServer):
         """标记服务开始停机，立即唤醒所有在途长轮询与抢卡调度线程（/api/wait、/api/agent/poll、_GrabScheduler，#526/#1228/#1254）。"""
         self.shutdown_ev.set()
         for project in getattr(self, "projects", {}).values():
-            project.request_stop()
+            stop = getattr(project, "request_stop", None)
+            if stop is not None:
+                stop()
         grab_sched = getattr(self, "grab_sched", None)
         if grab_sched is not None:
             grab_sched.wake.set()
