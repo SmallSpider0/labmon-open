@@ -52,6 +52,7 @@
     "labmon/maint.py",
     "labmon/domain/host_access.py",
     "labmon/domain/project_view.py",
+    "labmon/domain/user_view.py",
     "labmon/collect.py",
     "labmon/service.py",
     "labmon/workerctl.py",

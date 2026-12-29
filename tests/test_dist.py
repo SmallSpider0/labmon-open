@@ -334,7 +334,7 @@ class ClientDistTest(LargeTest):
             self.assertLessEqual({"labmon/skills/lab-experiments/SKILL.md", "labmon/docs/api.md", "labmon/README.md",
                                   "labmon/README.en.md", "labmon/docs/onboarding.en.md",
                                   "labmon/examples/monitor.toml", "labmon/domain/__init__.py", "labmon/domain/host_access.py", "labmon/domain/project_view.py",
-                                  "labmon/domain/fleet_jobs.py", "labmon/domain/fleet_lifecycle.py",
+                                  "labmon/domain/fleet_jobs.py", "labmon/domain/fleet_lifecycle.py", "labmon/domain/user_view.py",
                                   "labmon/worker/__init__.py", "labmon/worker/pure.py", "labmon/worker/core.py",
                                   "labmon/colab_pool/__init__.py",
                                   "labmon/overview.css", "labmon/page.css", "labmon/page_js/core.js", "labmon/page_js/app.js", "labmon/types/api.d.ts",
