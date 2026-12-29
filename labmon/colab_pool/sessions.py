@@ -11,7 +11,7 @@ from .. import lease as LS
 from ..state import load_json
 from . import drive_plan as DP
 
-from .schedule import fresh_worker_status, card_deadline, draining, fits_lifetime, _job_matches_card, refine_adopted_birth, session_born_at
+from .schedule import fresh_worker_status, card_deadline, draining, fits_lifetime, _shortest_jobs, _QueueRound, refine_adopted_birth, session_born_at
 from .attempts import (
     _queue_plan_in_conn,
     unstarted_job, may_have_started, settle_unstarted, start_excluded, _occupied_identities, _occupied_pool_slots_in_conn, _enter_releasing_in_tx, _next_queued_job_in_conn, _online_pool_agent_host,
@@ -22,7 +22,7 @@ from .leases import (
 )
 from .pools import _POOL_SELECT
 from .model import (
-    reset_web_guide,
+    reset_web_guide, _launching_job_ids, _session_tier_key,
     effective_idle_release_s,
     _pool_effective_targets, queued_targets,
     GRAB_503_COOL_S, GRAB_LAUNCH_GRACE_S, GRAB_TRANSIENT_TIER_COOL_S, GRAB_TRANSIENT_TIER_FAIL_THRESHOLD,
@@ -317,7 +317,7 @@ class _Inspection:
     now: float
     can_release: bool
     events: list[dict[str, Any]]
-    idle_candidates: list[dict[str, Any]]
+    idle_candidates: dict
     pending_bindings: list[tuple[str, str | None, int | None, str | None, str | None]] | None
     pending_finish_recs: list[tuple[str, str | None, dict[str, Any]]] | None
     pending_lease_starts: list[dict[str, Any]] | None
@@ -658,8 +658,8 @@ def _inspect_busy_or_idle_in_tx(
     if reason is None and st == "warm_idle":
         idle_since = card.get("idle_since")
         idle_limit = effective_idle_release_s(card, check.idle_release_s)
-        compatible = [j for j in check.idle_candidates if _job_matches_card(j, card)]
-        can_run = any(fits_lifetime(j, card, check.now) for j in compatible)
+        compatible = check.idle_candidates.get(_session_tier_key(card))
+        can_run = compatible is not None and fits_lifetime(compatible, card, check.now)
         if draining(card, check.now):
             reason = "热卡已进入临期排空窗口，空闲自动释放"
         elif compatible and not can_run and card_deadline(card) is not None:
@@ -728,6 +728,7 @@ def _inspect_orphaned_and_idle_cards_in_tx(
     events: list[dict[str, Any]],
     board_jobs: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
     history=None,
+    context: _QueueRound | None = None,
     pending_bindings: list[tuple[str, str | None, int | None, str | None, str | None]] | None = None,
     pending_finish_recs: list[tuple[str, str | None, dict[str, Any]]] | None = None,
     pending_lease_starts: list[dict[str, Any]] | None = None,
@@ -740,12 +741,13 @@ def _inspect_orphaned_and_idle_cards_in_tx(
     warm = grab.get("warm_cards") or {}
     changed, _ = _ensure_lease_owner_checked_in_tx(grab, LS.ident(), now, pid=pid, owner=owner, events=events)
     changed |= bool(consume_terminals(conn, pid, grab, now, events=events))
+    before = conn.total_changes, _launching_job_ids(grab)
     candidates = []
     if any(c.get("state") == "warm_idle" for c in warm.values()):
-        candidates = _queue_plan_in_conn(conn, pid, grab=grab, board_jobs=board_jobs, now=now, history=history)
+        candidates = _queue_plan_in_conn(conn, pid, grab=grab, board_jobs=board_jobs, now=now, history=history, context=context)
     can_release = prov_online and allow_release
     check = _Inspection(
-        pid, owner, idle_release_s, grab, now, can_release, events, candidates,
+        pid, owner, idle_release_s, grab, now, can_release, events, _shortest_jobs(candidates),
         pending_bindings, pending_finish_recs, pending_lease_starts, pending_lease_resets,
     )
     for sname, card in list(warm.items()):
@@ -825,6 +827,9 @@ def _inspect_orphaned_and_idle_cards_in_tx(
 
         if _inspect_busy_or_idle_in_tx(conn, check, sname, card, hid, iid, st):
             changed = True
+    # 巡检可能结案、回排或解除冷启预占，此时吸收必须以变更后的队列为准。
+    if context is not None and before != (conn.total_changes, _launching_job_ids(grab)):
+        context.invalidate()
     return changed
 
 

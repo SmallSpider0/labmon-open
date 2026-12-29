@@ -16,12 +16,12 @@ from .. import util
 from ..records import log_events
 
 from . import drive_plan as DP
-from .schedule import fits_lifetime, packing_history, packing_room, refine_adopted_birth, session_born_at
+from .schedule import _QueueRound, fits_lifetime, packing_history, packing_room, refine_adopted_birth, session_born_at
 from .attempts import (
     start_excluded, record_stage, unstarted_job, settle_unstarted, confirm_cleanup, _worker_terminal, capture_attempt_tail, finish_cleanup,
     may_have_started, _mark_card_resetting_in_tx, _check_pool_capacity_in_tx, _enter_releasing_in_tx, _expire_stale_leases_committed,
     _extract_ephemeral_job_log, _save_tail_in_tx, _sync_lease_scope_aid, _is_project_archived, _job_matches_card,
-    _job_schedulable_in_conn, _online_pool_agent_host, _prefetch_board_deps_for_pool,
+    _warm_jobs_in_conn, _job_schedulable_in_conn, _online_pool_agent_host, _prefetch_board_deps_for_pool,
     _record_attempt_finish_in_tx, _replaceable_grab_task_ids_for_job, _require_project_active,
     _row_to_sched_job, _set_attempt_kill_stage_in_tx, _update_attempt_meta_in_tx,
 )
@@ -247,6 +247,13 @@ def _enqueue_worker_launch_in_tx(
     _queue_outbox_in_tx(grab, "launch_worker", payload, launch.op_id, now)
 
 
+def _recheck_warm_job(conn, pid, grab, card, jid, now, board_jobs, history, context):
+    """只重读选中行。复核成员、清单、依赖和卡，预算留给各预约路径按实际增量终检。"""
+    return _job_schedulable_in_conn(
+        conn, pid, jid, grab=grab, card=card, now=now, board_jobs=board_jobs, history=history,
+        check_cu_budget=False, include_inflight_grabs=False, context=context)
+
+
 def _reserve_warm_card_launch_in_tx(
     conn: sqlite3.Connection,
     pid: str,
@@ -256,6 +263,8 @@ def _reserve_warm_card_launch_in_tx(
     now: float,
     *,
     fresh: bool = False,
+    context: _QueueRound | None = None,
+    board_jobs=None, history=None,
     exclude_task_ids: set[str] | frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """阶段 A：独占签发空转预留租约（全新 instance_id + 仅对未投递且可原子撤销的旧抢卡释放占槽 + 不污染正常完成任务，P0-V01/P0-V04/P1-N01/P2-N01）。"""
@@ -268,6 +277,11 @@ def _reserve_warm_card_launch_in_tx(
     iid = f"inst-{secrets.token_hex(6)}"
     aid = f"att-{uuid.uuid4().hex[:12]}"
     jid = int(job["job_id"])
+    if context:
+        checked = _recheck_warm_job(conn, pid, grab, card, jid, now, board_jobs, history, context)
+        if not checked:
+            return {"bound": False, "reason": "任务不再满足调度条件"}
+        job = checked
     sub = str(job["submitted_by"] or colab_pool_owner(pid) or "")
 
     pool = conn.execute(f"{_POOL_SELECT} WHERE pool_id=?", (pid,)).fetchone()
@@ -304,6 +318,7 @@ def _reserve_warm_card_launch_in_tx(
     eff_tm, max_cu_v = _effective_job_limits(job.get("hints"), default_timeout_min=def_tm, default_max_cu=def_cu)
     cu_ok, res_cu, cu_why = _reserve_cu_check_in_conn(
         conn, pid, max_cu_v, now, submitted_by=sub, grab=grab, exclude_attempt_id=aid, exclude_task_ids=excl_tids,
+        budget=context.budget if context else None,
     )
     if not cu_ok:
         return {"bound": False, "budget_blocked": True, "reason": cu_why}
@@ -362,6 +377,8 @@ def _reserve_warm_card_launch_in_tx(
 
     DP.reserve(card, plan, now, hot=False, conn=conn, pid=pid)
     _enqueue_worker_launch_in_tx(conn, launch, grab, card, now, job, lid, init_gen, idle_s)
+    if context:
+        context.bound(grab, jid, hid, res_cu, launching=True)
     return {
         "bound": True,
         "launching": True,
@@ -1626,15 +1643,12 @@ def _append_target(conn, pid, grab, card, now, lease_id, instance_id):
     return _json_loads_dict(lease[0]), live
 
 
-def _pack_candidate(conn, pid, grab, card, now, job_id, board_jobs, room, history, prepared, held_cu):
+def _pack_candidate(conn, pid, grab, card, now, job_id, board_jobs, room, history, prepared, held_cu, context):
     """定向派发复核单个任务，自动派发共用公平队列，按同一物理租约增量预筛 CU。"""
-    from .attempts import _queue_plan_in_conn
     if job_id is None:
-        jobs = _queue_plan_in_conn(conn, pid, grab=grab, board_jobs=board_jobs, card=card, now=now,
-                                   held_cu=held_cu, history=history, include_inflight_grabs=False)
+        jobs = _warm_jobs_in_conn(conn, pid, grab, card, now, board_jobs, history, context, held_cu)
     else:
-        job = _job_schedulable_in_conn(conn, pid, job_id, grab=grab, card=card, now=now,
-                                       board_jobs=board_jobs, history=history, check_cu_budget=False, include_inflight_grabs=False)
+        job = _recheck_warm_job(conn, pid, grab, card, job_id, now, board_jobs, history, context)
         jobs = [job] if job else []
     policy = DP.policy(conn, pid, now)
     for job in jobs:
@@ -1653,6 +1667,8 @@ def _pack_candidate(conn, pid, grab, card, now, job_id, board_jobs, room, histor
         replaceable = _replaceable_grab_task_ids_for_job(pid, grab, jid) if replaced else set()
         if any(t["status"] in INFLIGHT_GRAB_STATES and t["id"] not in replaceable for t in replaced):
             continue
+        if job_id is None and not _recheck_warm_job(conn, pid, grab, card, jid, now, board_jobs, history, context):
+            continue
         job["drive_plan"] = plan
         return job, request, replaced, replaceable
     raise ColabPoolError(409, "当前没有符合拼卡策略、调度条件和实时余量的任务")
@@ -1666,7 +1682,7 @@ def _fill_reservation(meta, request):
 
 
 def append_slot_in_tx(conn, pid, grab, card, job_id, now, *, attempt_id, lease_id, instance_id,
-                      board_jobs=None, prepared=False, history=((), ())):
+                      board_jobs=None, prepared=False, history=((), ()), context=None):
     """在同一写事务内完成准入和绑定。自动选单只允许在写入前跳过不可拼的卡。"""
     hid, name = card.get("host_id"), card.get("session_name")
     try:
@@ -1674,8 +1690,10 @@ def append_slot_in_tx(conn, pid, grab, card, job_id, now, *, attempt_id, lease_i
         room = packing_room(conn, pid, grab, card, now, history)
         if not room:
             raise ColabPoolError(409, "策略或实时资源不允许拼卡")
+        if job_id is None and context is None:
+            context = _QueueRound()
         job, request, replaced, replaceable = _pack_candidate(
-            conn, pid, grab, card, now, job_id, board_jobs, room, history, prepared, meta.get("reserved_cu") or 0)
+            conn, pid, grab, card, now, job_id, board_jobs, room, history, prepared, meta.get("reserved_cu") or 0, context)
         _require_project_active(job["project"])
     except ColabPoolError:
         if job_id is not None:
@@ -1684,7 +1702,8 @@ def append_slot_in_tx(conn, pid, grab, card, job_id, now, *, attempt_id, lease_i
     job_id, plan = job["job_id"], job["drive_plan"]
     tm, cu, idle = _pool_defaults_in_conn(conn, pid)
     timeout, limit = _effective_job_limits(job["hints"], default_timeout_min=tm, default_max_cu=cu)
-    ok, increment, reason = _reserve_cu_check_in_conn(conn, pid, limit, now, submitted_by=job["submitted_by"], grab=grab, lease_id=lease_id, exclude_task_ids=replaceable)
+    ok, increment, reason = _reserve_cu_check_in_conn(conn, pid, limit, now, submitted_by=job["submitted_by"], grab=grab, lease_id=lease_id,
+                                                      exclude_task_ids=replaceable, budget=context.budget if context else None)
     if not ok:
         raise ColabPoolError(409, reason)
     meta["reserved_cu"] = round((meta.get("reserved_cu") or 0) + increment, 4)
@@ -1721,16 +1740,18 @@ def append_slot_in_tx(conn, pid, grab, card, job_id, now, *, attempt_id, lease_i
     _reserve_start(slot, payload, now, job)
     if plan["mode"] == "auto" and not prepared:
         DP.reserve(slot, plan, now, hot=True, conn=conn, pid=pid)
+    if context:
+        context.bound(grab, job_id, hid, max(meta["reserved_cu"], limit or 0.), append=True)
     return dict(payload)
 
 
-def reserve_packed_in_tx(conn, pid, grab, card, now, board_jobs, history, *, job_id=None):
+def reserve_packed_in_tx(conn, pid, grab, card, now, board_jobs, history, *, job_id=None, context=None):
     """自动调度与定向派发共用追加槽的唯一绑定和派发协议。"""
     if not _online_pool_agent_host(card.get("host_id"), card.get("instance_id"), t=now):
         return None
     payload = append_slot_in_tx(conn, pid, grab, card, job_id, now, attempt_id=f"att-{uuid.uuid4().hex[:12]}",
                                 lease_id=card.get("lease_id"), instance_id=card.get("instance_id"),
-                                board_jobs=board_jobs, history=history)
+                                board_jobs=board_jobs, history=history, context=context)
     if payload:
         return dict(payload, bound=True, warm_reuse=True, payload=payload)
     return None
@@ -1771,6 +1792,7 @@ def _reserve_online_warm_card_reuse_in_tx(
     *,
     ep_host: Mapping[str, Any] | None = None,
     history=None,
+    context: _QueueRound | None = None,
     board_jobs: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
     exclude_task_ids: set[str] | frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
@@ -1792,11 +1814,7 @@ def _reserve_online_warm_card_reuse_in_tx(
     replaced_tasks = _superseded_grabs(grab, exclude_task_ids, jid)
     unpolled_replaceable = _replaceable_grab_task_ids_for_job(pid, grab, jid, exclude_task_ids=exclude_task_ids)
     excl_tids = set(exclude_task_ids) | unpolled_replaceable
-    # 先复核清单与热卡条件，CU 在下方预约时统一检查并返回具体阻断原因。
-    sched_job = _job_schedulable_in_conn(
-        conn, pid, jid, grab=grab, include_inflight_grabs=False,
-        exclude_task_ids=excl_tids, board_jobs=board_jobs, card=card, now=now, history=history, check_cu_budget=False,
-    )
+    sched_job = _recheck_warm_job(conn, pid, grab, card, jid, now, board_jobs, history, context)
     if sched_job is None:
         return {"bound": False, "reason": "任务不再满足调度条件"}
     proj = sched_job["project"]
@@ -1811,6 +1829,7 @@ def _reserve_online_warm_card_reuse_in_tx(
     lid = f"lease-{uuid.uuid4().hex[:12]}"
     cu_ok, res_cu, cu_why = _reserve_cu_check_in_conn(
         conn, pid, max_cu_v, now, submitted_by=sub, grab=grab, exclude_attempt_id=aid, exclude_task_ids=excl_tids,
+        budget=context.budget if context else None,
     )
     if not cu_ok:
         return {"bound": False, "budget_blocked": True, "reason": cu_why}
@@ -1871,6 +1890,8 @@ def _reserve_online_warm_card_reuse_in_tx(
         assigned_at=round(now, 3),
     )
     DP.reserve(card, plan, now, hot=True, conn=conn, pid=pid)
+    if context:
+        context.bound(grab, jid, hid, res_cu)
     DB.colab_bump_gen(conn)
     return {
         "bound": True,

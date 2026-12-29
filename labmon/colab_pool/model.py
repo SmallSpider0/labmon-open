@@ -1516,16 +1516,18 @@ def _pool_effective_targets(
     return derived or [{"accel": "T4", "high_mem": high_mem}]
 
 
+def _session_tier_key(card: Mapping[str, Any]) -> str | None:
+    acc = _ACCEL_CANON.get(str(card.get("accel") or "").strip().lower())
+    return colab_tier_key({"accel": acc, "high_mem": card.get("high_mem")}) if acc else None
+
+
 def _session_matches_targets(card: Mapping[str, Any], targets: Sequence[Mapping[str, Any]], *, pool=False) -> bool:
     if not targets:
         return False
-    acc = _ACCEL_CANON.get(str(card.get("accel") or "").strip().lower())
-    if pool and acc == "CPU" and not any(t.get("accel") == "CPU" for t in targets):
+    if pool and str(card.get("accel") or "").strip().lower() == "cpu" and not any(t.get("accel") == "CPU" for t in targets):
         return True
-    if not acc:
-        return False
-    key = colab_tier_key({"accel": acc, "high_mem": card.get("high_mem")})
-    return any(colab_tier_key(t) == key for t in targets)
+    key = _session_tier_key(card)
+    return key is not None and any(colab_tier_key(t) == key for t in targets)
 
 
 def job_hardware_matches(job, card):
