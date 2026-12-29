@@ -15,7 +15,6 @@ function fleetNoteText(note) {
   return note;
 }
 const fopsSemiSep = () => (langResolved() === "en" ? "; " : "；");
-const onFleetPage = () => (route().kind === "hosts" && route().tab === "scm") || route().kind === "people";
 async function startOp(act, body, pop = false) {          // 直接发起平台操作（无有效会话时后端第一步自动无感登录，不再弹验证码）
   const anchor = POP, wiz = FWIZ;
   OPS = await fleetPost(act, body);
