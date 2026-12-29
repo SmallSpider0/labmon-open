@@ -315,7 +315,8 @@ class TickDecodeTest(LargeTest):
         isolated(self, lan="on")
 
     def test_bad_stderr_is_not_replaced_or_returned_as_probe_data(self):
-        def run(cmd, **kw):
+        def run(cmd, *, purpose, **kw):
+            self.assertIn(purpose, ("background", "interactive"))
             return subprocess.run([sys.executable, '-c',
                 "import os; os.write(1, b'@@ info\\n'); os.write(2, b'private-path-\\xff')"], **kw)
         with unittest.mock.patch.object(F.L, 'ssh_run', side_effect=run), \
@@ -329,7 +330,8 @@ class TickDecodeTest(LargeTest):
 
     def test_bad_probe_bytes_reject_node_and_advance_polling(self):
         calls = []
-        def run(cmd, **kw):
+        def run(cmd, *, purpose, **kw):
+            self.assertEqual(purpose, "background")
             calls.append(cmd)
             if len(calls) == 1:
                 # 真正触发 subprocess 的文本解码；不启动 SSH、不接触生产。
@@ -359,6 +361,21 @@ class TickTest(SmallTest):
         self.calls.append(s["id"])
         r = self.out[s["id"]]
         return (r, None) if r else (None, "Connection refused")
+
+    def test_busy_skips_stale_sample_and_rotates(self):
+        c = cfg()
+        F.tick(T0, self.fetch, c, force="a")
+        F.tick(T0 + 1, lambda s: (None, F.L.SSH_BUSY), c, force="a")
+        st = F._load_state()["a"]
+        self.assertEqual(st["last"], T0)
+        self.assertFalse(st.get("fails"))
+        self.assertEqual(FO._probe_sample("a", None), (None, F.L.SSH_BUSY))
+        F.tick(T0 + 2, self.fetch, c)
+        self.assertEqual(self.calls, ["a", "b"])
+        F.tick(T0 + 1 + F.TICK, self.fetch, c)
+        self.assertEqual(self.calls, ["a", "b", "a"])
+        self.assertNotIn("ssh_busy_at", F._load_state()["a"])
+        self.assertEqual(FO._probe_sample("a", None)[0], "keepalive")
 
     def test_maintenance_end_rechecks_failure_once(self):
         from labmon import maint
@@ -2100,7 +2117,7 @@ class ServeTest(MediumTest):
     def setUp(self):
         d = isolated(self, lan="on")
         (d / "hosts.toml").write_text('[fleet]\n[[fleet.servers]]\nid = "s1"\nholder = "H"\nssh = "root@h"\nport = 1\npool = "P"\n')
-        self.enterContext(unittest.mock.patch.object(F, "fetch", lambda s, timeout=60: (KA, None)))
+        self.enterContext(unittest.mock.patch.object(F, "fetch", lambda s, timeout=60, **kw: (KA, None)))
         from labmon.serve import Server
         self.srv = Server(("127.0.0.1", 0), [])
         self.addCleanup(self.srv.server_close)

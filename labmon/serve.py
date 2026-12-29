@@ -4341,6 +4341,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(404, {"error": f"不认识的动作 {act}"})
         try:
             return getattr(self, r.handler)(act, body, who)
+        except L.SshBusyError as x:
+            return self._json(429, {"error": str(x)})
         except QCTL.QueueError as x:
             return self._json(x.code, {"error": x.msg, **({"maybe": True} if x.maybe else {})})
         except EP.EphemeralError as x:

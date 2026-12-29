@@ -165,6 +165,24 @@ class JointCommitTest(JointBase, LargeTest):
         self.assertEqual(shared["consumers"], ["nodeA"])
         self.assertIn("row0", shared["plans"])
 
+    def test_busy_drops_only_new_intent(self):
+        home = str(self.home)
+        with mock.patch.object(W, "ssh", side_effect=JT.L.SshBusyError()) as run:
+            with self.assertRaisesRegex(CF.ConfigError, "请求未发出"):
+                self.register()
+            self.assertEqual(run.call_args.kwargs["purpose"], "core")
+            run.assert_called_once()
+            self.assertFalse(JT._index()[home]["registering"])
+        with mock.patch.object(W, "ssh", side_effect=subprocess.TimeoutExpired("register", 1)):
+            with self.assertRaisesRegex(CF.ConfigError, "登记结果待确认"):
+                self.register()
+        pending = JT._index()[home]["registering"]
+        self.assertTrue(pending)
+        with mock.patch.object(W, "ssh", side_effect=JT.L.SshBusyError()):
+            with self.assertRaisesRegex(CF.ConfigError, "请求未发出"):
+                self.register()
+        self.assertEqual(JT._index()[home]["registering"], pending)
+
     def test_publish_transport_fallback(self):
         self.configure(nodes="BA")
         rid = self.register("A,B")["joint"]["id"]

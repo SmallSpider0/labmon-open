@@ -6,7 +6,7 @@
 ### 1. ssh 参数与执行；按主机隔离长连接与专用密钥
 
 - **唯一实现（全量）**：`lan.ssh_argv`（`ctl_path`、`ext_known_hosts`）、`lan.host_ssh_argv`、`lan.close_host_ssh`、`lan.ssh_run`（`_master_alive`）
-- **口径**：**ssh 参数与执行；按主机隔离长连接与专用密钥**：按主机隔离 ControlMaster 长连接，支持外部机专用 SSH 密钥与独立 `ext_known_hosts`，避免多主机频繁新建连接触发限流。
+- **口径**：外部机隔离密钥与 `ext_known_hosts`。看板进程按 (ControlPath, port, target) 给背景、核心、交互各留 2 槽，不互借。默认交互，`background=True` 兼容背景。冷连单飞，活连接并发复用。排队计入原超时，未发出抛 `lan.SshBusyError`，不记断网。仅可重放采集在原连接失效后原槽重试一次。
 
 <a id="c2"></a>
 ### 2. 远端持久化代码仅取 main 已提交版本；轻量 zipapp 打包

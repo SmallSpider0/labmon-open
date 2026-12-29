@@ -7,8 +7,10 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -19,6 +21,7 @@ from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
 from labmon import fleet as F  # noqa: E402
 from labmon import lan as L  # noqa: E402
 from labmon import overview as O  # noqa: E402
+from labmon import queuectl as Q  # noqa: E402
 from labmon.health import DOWN_S  # noqa: E402
 from labmon.records import records  # noqa: E402
 from labmon.state import state_dir  # noqa: E402
@@ -73,44 +76,204 @@ class SshRecoveryTest(_LanFixture, SmallTest):
 
 
 class SshConcurrencyCapTest(_LanFixture, MediumTest):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.dict(L._gates, clear=True))
+        self.cmd = L.ssh_argv("cap.invalid", 22001) + ["probe"]
+        self.gate = L._get_gate(L._ssh_slot_key(self.cmd))
+
+    def assert_released(self):
+        self.assertFalse(self.gate.connect_lock.locked())
+        for slot in self.gate.slots.values():
+            for _ in range(2):
+                self.assertTrue(slot.acquire(blocking=False))
+            slot.release(2)
+
     def test_bg_cap_and_fg_reservation(self):
-        import threading
-        cmd = L.ssh_argv("u@cap.invalid", 22001) + ["probe"]
-        L._gates.pop(L._ssh_slot_key(cmd), None)
-        gate = L._get_gate(L._ssh_slot_key(cmd))
-        bg_in = threading.Event()
-        release_bg = threading.Event()
-        active_bg = max_bg = 0
+        ready = threading.Barrier(21)
+        release = threading.Event()
         lock = threading.Lock()
+        active, peak = {}, {}
+        full = {k: threading.Event() for k in ("probe", "other", "interactive", "core")}
 
-        def fake_run(c, **kw):
-            nonlocal active_bg, max_bg
-            if c[-1] == "probe":
-                with lock:
-                    active_bg += 1
-                    max_bg = max(max_bg, active_bg)
-                    if active_bg == L.SSH_BG_CONCURRENT:
-                        bg_in.set()
-                release_bg.wait(timeout=3.0)
-                with lock:
-                    active_bg -= 1
-            return subprocess.CompletedProcess(c, 0, "", "")
+        def fake_run(cmd, **kw):
+            kind = cmd[-1]
+            with lock:
+                active[kind] = active.get(kind, 0) + 1
+                peak[kind] = max(peak.get(kind, 0), active[kind])
+                if active[kind] == 2:
+                    full[kind].set()
+            self.assertTrue(release.wait(5))
+            with lock:
+                active[kind] -= 1
+            return subprocess.CompletedProcess(cmd, 0)
 
-        with mock.patch.object(L.subprocess, "run", side_effect=fake_run):
-            ts = [threading.Thread(target=L.ssh_run, args=(cmd,), kwargs={"background": True}) for _ in range(5)]
-            for t in ts:
-                t.start()
-            self.assertTrue(bg_in.wait(timeout=2.0))
-            fg = L.ssh_run(L.ssh_argv("u@cap.invalid", 22001) + ["interactive"], timeout=2.0)
-            self.assertEqual(fg.returncode, 0)
-            with self.assertRaises(subprocess.TimeoutExpired):
-                L.ssh_run(cmd, background=True, timeout=0.05)
-            release_bg.set()
-            for t in ts:
-                t.join(timeout=3.0)
-        self.assertEqual(max_bg, L.SSH_BG_CONCURRENT)
-        self.assertTrue(gate.bg.acquire(blocking=False))
-        gate.bg.release()
+        def background():
+            ready.wait(3)
+            return L.ssh_run(self.cmd, background=True, timeout=5)
+
+        other = L.ssh_argv("other.invalid", 22001) + ["other"]
+        with mock.patch.object(L, "_master_alive", return_value=True), mock.patch.object(L.subprocess, "run", new=fake_run), ThreadPoolExecutor(26) as pool:
+            pending = [pool.submit(background) for _ in range(20)]
+            try:
+                ready.wait(3)
+                self.assertTrue(full["probe"].wait(2))
+                for kind, cmd, kw in (("other", other, {"purpose": "background"}),
+                                      ("interactive", self.cmd[:-1] + ["interactive"], {}),
+                                      ("core", self.cmd[:-1] + ["core"], {"background": True, "purpose": "core"})):
+                    pending.extend(pool.submit(L.ssh_run, cmd, timeout=5, **kw) for _ in range(2))
+                    self.assertTrue(full[kind].wait(2), kind)
+                with mock.patch.object(L, "note") as note:
+                    for purpose in ("background", "interactive", "core"):
+                        with self.assertRaisesRegex(L.SshBusyError, "请求未发出"):
+                            L.ssh_run(self.cmd, purpose=purpose, timeout=0.02)
+                    note.assert_not_called()
+            finally:
+                release.set()
+            for f in pending:
+                self.assertEqual(f.result().returncode, 0)
+        self.assertEqual(peak, dict.fromkeys(full, 2))
+        self.assert_released()
+
+    def test_cold_start_then_reuse_while_first_command_runs(self):
+        first = threading.Event()
+        waiting = threading.Event()
+        live = threading.Event()
+        release = threading.Event()
+        started = []
+
+        def check(*args):
+            if first.is_set():
+                waiting.set()
+            return live.is_set()
+
+        def run(cmd, **kw):
+            started.append(cmd[-1])
+            if cmd == self.cmd:
+                first.set()
+                self.assertTrue(release.wait(5))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch.object(L, "_master_alive", new=check), mock.patch.object(L.subprocess, "run", new=run), ThreadPoolExecutor(3) as pool:
+            leader = pool.submit(L.ssh_run, self.cmd, background=True, retry_mux=True)
+            try:
+                self.assertTrue(first.wait(2))
+                follow = pool.submit(L.ssh_run, self.cmd[:-1] + ["write"], purpose="interactive", timeout=3)
+                self.assertTrue(waiting.wait(2))
+                with mock.patch.object(L, "note") as note:
+                    with self.assertRaises(L.SshBusyError):
+                        L.ssh_run(self.cmd[:-1] + ["short"], purpose="core", timeout=0.02)
+                    note.assert_not_called()
+                self.assertEqual(started, ["probe"])
+                live.set()
+                self.assertEqual(follow.result(2).returncode, 0)
+                self.assertEqual(started, ["probe", "write"])
+            finally:
+                release.set()
+            leader.result()
+        self.assert_released()
+
+    def test_wait_and_recovery_share_one_budget(self):
+        slot = self.gate.slots["core"]
+        started = threading.Event()
+        acquire = slot.acquire
+        budgets = []
+        entered = []
+
+        def wait(*, timeout):
+            entered.append(time.monotonic())
+            started.set()
+            return acquire(timeout=timeout)
+
+        def run(cmd, **kw):
+            if "-O" in cmd:
+                return subprocess.CompletedProcess(cmd, 255 if budgets else 0)
+            budgets.append(kw["timeout"])
+            self.assertFalse(acquire(blocking=False))
+            return subprocess.CompletedProcess(cmd, 255 if len(budgets) == 1 else 0)
+
+        with ThreadPoolExecutor(1) as pool, slot, mock.patch.object(L.subprocess, "run", new=run):
+            with slot, mock.patch.object(slot, "acquire", new=wait):
+                f = pool.submit(L.ssh_run, self.cmd, purpose="core", timeout=5, retry_mux=True)
+                self.assertTrue(started.wait(2))
+                before_release = time.monotonic()
+            self.assertEqual(f.result(2).returncode, 0)
+        self.assertEqual(len(budgets), 2)
+        self.assertLessEqual(budgets[0], 5 - (before_release - entered[0]))
+        self.assertLess(budgets[1], budgets[0])
+        self.assert_released()
+
+    def test_timeout_and_exception_release_cold_lock_and_slots(self):
+        for error in (subprocess.TimeoutExpired("ssh", 1), OSError(), KeyboardInterrupt()):
+            with mock.patch.object(L.subprocess, "run", side_effect=error) as run, mock.patch.object(L, "note") as note:
+                with self.assertRaises(type(error)):
+                    L.ssh_run(self.cmd, timeout=1)
+                self.assertEqual([c.args[0] for c in run.call_args_list], [self.cmd])
+                if isinstance(error, subprocess.TimeoutExpired):
+                    note.assert_called_once_with(False)
+                self.assert_released()
+
+    def test_control_fake_and_separate_keys_bypass_saturated_channel(self):
+        slot = self.gate.slots["interactive"]
+        with slot, slot, mock.patch.object(L.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
+            for cmd in (["echo", "test"], L.ssh_argv("cap.invalid", 22001, "-O", "check"),
+                        L.ssh_argv("cap.invalid", 22001, "-O", "exit"), L.ssh_argv("cap.invalid", 22002) + ["test"],
+                        L.ssh_argv("cap.invalid", 22001, ctl_tag="isolated") + ["test"]):
+                self.assertEqual(L.ssh_run(cmd, timeout=1).returncode, 0)
+        self.assert_released()
+
+
+class SshBusyTest(_LanFixture, SmallTest):
+    def test_master_check_timeout_cannot_authorize_replay(self):
+        cmd = L.ssh_argv("check.invalid", 22) + ["probe"]
+        with mock.patch.object(L.subprocess, "run") as run, mock.patch.object(L, "note") as note:
+            run.side_effect = [subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 255),
+                               subprocess.TimeoutExpired("check", 1)]
+            self.assertEqual(L.ssh_run(cmd, retry_mux=True, timeout=3).returncode, 255)
+            self.assertEqual(run.call_count, 3)
+            note.assert_called_once_with(False)
+
+    def test_queue_write_unsent_and_real_timeout(self):
+        h = dict(id="node", ssh="demo.invalid", port=22)
+        with mock.patch.object(Q.W, "via_candidates", return_value=[h, h]), mock.patch.object(L, "ssh_run") as run:
+            for op in ("queue_retry", "queue_add"):
+                run.reset_mock()
+                run.side_effect = L.SshBusyError()
+                with self.assertRaisesRegex(Q.QueueError, "请求未发出") as busy:
+                    Q._run_remote("node", None, op, {})
+                self.assertEqual((busy.exception.code, busy.exception.maybe), (429, False))
+                run.assert_called_once()
+                self.assertEqual(run.call_args.kwargs["purpose"], "interactive")
+            run.reset_mock()
+            run.side_effect = subprocess.TimeoutExpired("ssh", 1)
+            with self.assertRaises(Q.QueueError) as timeout:
+                Q._run_remote("node", None, "queue_retry", {})
+            self.assertTrue(timeout.exception.maybe)
+            run.assert_called_once()
+            run.side_effect = [subprocess.CompletedProcess([], 255, "", "断开"), L.SshBusyError()]
+            with self.assertRaises(Q.QueueError) as prior:
+                Q._run_remote("node", None, "queue_add", {})
+            self.assertTrue(prior.exception.maybe)
+
+    def test_no_link_failure_for_busy_probe(self):
+        h = dict(id="node", ssh="demo.invalid", port=22, python="python3", worker_home="/demo")
+        with mock.patch.object(L, "ssh_run", side_effect=L.SshBusyError()) as run, mock.patch.object(F, "conf", return_value=cfg()):
+            self.assertIsNone(O.LS._run(h, "read", "test"))
+            self.assertEqual(run.call_args.kwargs["purpose"], "core")
+            raw, err = O._fetch_remote(h, "test", None, {}, 10)
+            self.assertEqual((raw, err), (None, L.SSH_BUSY))
+            self.assertEqual(run.call_args.kwargs["purpose"], "core")
+            for t in (T0, T0 + DOWN_S + 1):
+                e = O._host_entry(h, raw, err, False, None, state_dir(), t)
+                self.assertFalse(O.health([e], {"node": h}, t, fleet_ids=set()))
+                self.assertEqual(e["health"]["fails"], 0)
+            st = {"fails": 1}
+            raw, err = F.fetch(h)
+            self.assertEqual(run.call_args.kwargs["purpose"], "background")
+            self.assertEqual((raw, err), (None, L.SSH_BUSY))
+            self.assertFalse(F.record(h, raw, err, cfg(), st, T0))
+            self.assertEqual(st["fails"], 1)
+            self.assertNotIn("last", st)
 
 
 class DeployGraceTest(_LanFixture, MediumTest):

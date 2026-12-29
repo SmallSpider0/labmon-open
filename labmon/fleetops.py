@@ -2793,6 +2793,8 @@ def _probe(sid: str, *, suppress_up: bool = False, grab: bool = False) -> tuple[
 def _probe_sample(sid: str, since: float | None) -> tuple[str | None, str]:
     """抢卡只接受有效的 GPU 样本。提交前读缓存，停旧前要求本次探测。"""
     st = F._load_state().get(sid) or {}
+    if "ssh_busy_at" in st:
+        return None, st["error"]
     if st.get("fails"):
         return "down", st.get("error") or "连不上"
     smp = st.get("sample") or {}

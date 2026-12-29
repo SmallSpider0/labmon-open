@@ -20,6 +20,7 @@ from . import config as CF
 from . import disk as DK
 from . import joint as JT
 from . import i18n
+from . import lan as L
 from . import lease as LS
 from . import link as LK
 from . import pool as PO
@@ -51,7 +52,7 @@ _QUEUE_SEG_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 
 class QueueError(Exception):
-    """队列受控操作拒绝或失败：code 为 HTTP 状态码（400/403/404/409/502/504），msg 为中文说明。"""
+    """队列受控操作拒绝或失败：code 为 HTTP 状态码（400/403/404/409/429/502/504），msg 为中文说明。"""
 
     def __init__(self, code: int, msg: str, *, maybe: bool = False) -> None:
         super().__init__(msg)
@@ -1418,6 +1419,8 @@ def _run_remote(hid: str, home: str | None, op: str, spec: dict, *, ssh_fn: CF.S
                 if timeout <= 0:
                     break
             return lk.op(op, spec, ssh_fn=ssh_fn, timeout=timeout, clock=clock)
+        except L.SshBusyError as e:
+            raise refused(429, str(e)) from e
         except (OSError, UnicodeError) as e:
             if op != "queue_retry":
                 raise
@@ -3255,7 +3258,7 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
             "worker_home": target_home, "host": th, "req": req,
         }, ssh_fn=ssh_fn, who=who)
     except QueueError as exc:
-        if hidden:
+        if hidden and exc.msg != L.SSH_BUSY:
             raise QueueError(exc.code, "停止请求未确认，请先刷新清单状态", maybe=exc.maybe) from exc
         raise
 

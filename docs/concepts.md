@@ -10,7 +10,7 @@
 
 | # | 概念 | 主模块与入口 | 口径 |
 |---|---|---|---|
-| 1 | ssh 参数与执行 | `lan.ssh_argv`、`lan.host_ssh_argv` | [→](concepts/core.md#c1) |
+| 1 | ssh 参数与执行 | `lan.ssh_argv`、`lan.host_ssh_argv`、`lan.ssh_run` | [→](concepts/core.md#c1) |
 | 2 | 远端持久化代码仅取 main 已提交版本 | `workerctl.committed`、`workerctl.worker_zipapp_bytes` | [→](concepts/core.md#c2) |
 | 3 | 本机是否在内网、主机是否需要内网 | `lan.check`、`lan.gather`、`link.needs_lan` | [→](concepts/core.md#c3) |
 | 4 | 整文件原子覆盖写 | `state.write_atomic` | [→](concepts/core.md#c4) |
