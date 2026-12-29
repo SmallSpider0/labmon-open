@@ -3442,10 +3442,14 @@ def _grant_date(day: datetime.date, grant_day: int, offset: int = 0) -> datetime
     return datetime.date(y, m, min(grant_day, calendar.monthrange(y, m)[1]))
 
 
+def _subscription_mode(sub: dict) -> Any:
+    return sub.get("expiry_mode", "monthly")
+
+
 def apply_monthly_reset(ps: dict, previous: float | None, old_rate: float | None, t0: float, t1: float) -> bool:
     """只在发放日及随后三天识别一次异常下降，按余额样本时间判断，允许延迟同步。"""
     sub = ps.get("subscription")
-    if previous is None or not isinstance(sub, dict) or sub.get("expiry_mode") != "monthly":
+    if previous is None or not isinstance(sub, dict) or _subscription_mode(sub) != "monthly":
         return False
     balance = ps["balance"]
     quota = sub.get("monthly_cu")
@@ -3483,12 +3487,12 @@ def colab_lots(d: dict, t: float) -> list[dict]:
     """个人摘要里的 CU 各批（唯一实现，页面、labmon status、告警与续航共用，#700、#742）：
     按 FIFO 先用顺序返回 [{cu, exp, exp_date, pre, (sub?, grant_date?)}]，已过期的不列。
     - 已配置月度订阅（subscription）且 balance > 0：
-      1) 以余额采样时刻还原有效订阅批（不早于 start_date）。按月重置仅取当期，默认按发放后 90 天计算。
+      1) 以余额采样时刻还原有效订阅批（不早于 start_date）。默认按月重置仅取当期，90d 模式按发放后 90 天计算。
       2) 短间隔（≤ 2 天）且远离发放日的加量包保留原到期日。按月重置先分配订阅额度，其余按从新到旧分配。
       3) 超额部分沿用 ledger / expire_at 兜底，按查询时刻过滤过期批次。
     - 未配置订阅：沿用既有 ledger / expire_at 批次账逻辑。"""
     sub = d.get("subscription")
-    if not isinstance(sub, dict) or not sub.get("grant_day") or (sub.get("expiry_mode") != "monthly" and not sub.get("monthly_cu")):
+    if not isinstance(sub, dict) or not sub.get("grant_day") or (_subscription_mode(sub) != "monthly" and not sub.get("monthly_cu")):
         return _legacy_colab_lots(d, t)
     bal = _fnum(d.get("balance"))
     if bal is None or bal < 0.005:
@@ -3503,7 +3507,7 @@ def colab_lots(d: dict, t: float) -> list[dict]:
             start_d = datetime.date.fromisoformat(start_s)
         except ValueError:
             start_d = None
-    monthly = sub.get("expiry_mode") == "monthly"
+    monthly = _subscription_mode(sub) == "monthly"
     upd = _fnum(d.get("updated"))
     led = d.get("ledger")
     if monthly:
@@ -3620,12 +3624,12 @@ def _norm_date_str(raw: object, field: str) -> str | None:
 
 
 def _norm_subscription(raw: object, *, compact: bool = False) -> dict | None:
-    """校验订阅。落盘和对外读取时省略默认模式，保留旧结构；按月重置允许不填 monthly_cu。"""
+    """校验订阅。紧凑格式仅在原字段缺失时省略模式，避免部分更新覆盖已有模式；按月重置允许不填 monthly_cu。"""
     if raw is None:
         return None
     if not isinstance(raw, dict):
         raise EphemeralError(400, "subscription 须为对象或 null")
-    mode = raw.get("expiry_mode", "90d")
+    mode = _subscription_mode(raw)
     if mode not in ("90d", "monthly"):
         raise EphemeralError(400, "subscription.expiry_mode 须为 90d 或 monthly")
     gd = raw.get("grant_day")
@@ -3640,7 +3644,7 @@ def _norm_subscription(raw: object, *, compact: bool = False) -> dict | None:
             raise EphemeralError(400, "subscription.monthly_cu 须大于 0")
     sd = _norm_date_str(raw.get("start_date"), "subscription.start_date")
     result: dict[str, Any] = {"grant_day": gd, "monthly_cu": round(mcu, 2) if mcu is not None else None, "start_date": sd}
-    if not compact or mode != "90d":
+    if not compact or "expiry_mode" in raw:
         result["expiry_mode"] = mode
     return result
 
@@ -5220,11 +5224,13 @@ def colab_subscription_cli(
             print("[labmon] 已清除个人 Colab 月度订阅配置，已回退原批次账/手动到期日模式。")
             return 0
         if grant_day is not None or monthly_cu is not None or start_date is not None:
-            if grant_day is None or monthly_cu is None:
-                print("[labmon] 设置订阅须同时提供 --grant-day（1–31）与 --monthly-cu（>0）。", file=sys.stderr)
+            if grant_day is None:
+                print("[labmon] 设置订阅须提供 --grant-day（1–31）。", file=sys.stderr)
                 return 2
             sub = _norm_subscription({"grant_day": grant_day, "monthly_cu": monthly_cu, "start_date": start_date}, compact=True)
-            resp = client.call("POST", "/api/ephemeral/colab", {"subscription": sub})
+            assert sub is not None
+            patch = {k: v for k, v in sub.items() if v is not None}
+            resp = client.call("POST", "/api/ephemeral/colab", {"subscription": patch})
             c = resp.get("colab") if isinstance(resp, dict) else {}
         else:
             c = client.call("GET", "/api/ephemeral/colab")
@@ -5238,12 +5244,12 @@ def colab_subscription_cli(
     sub = c.get("subscription") if isinstance(c, dict) else None
     if sub:
         sd = f"，首期 {sub['start_date']}" if sub.get("start_date") else ""
-        if sub.get("expiry_mode") == "monthly":
+        if _subscription_mode(sub) == "monthly":
             sd += "，按月重置"
         mcu_txt = f"发放 {sub['monthly_cu']:g} CU" if sub.get("monthly_cu") is not None else "未填月度额度"
         print(f"[labmon] 当前 Colab 月度订阅：每月 {sub['grant_day']} 日{mcu_txt}{sd}")
     else:
-        print("[labmon] 当前未配置 Colab 月度订阅（可用 --grant-day <1-31> --monthly-cu <CU> [--start-date YYYY-MM-DD] 设置）。")
+        print("[labmon] 当前未配置 Colab 月度订阅（可用 --grant-day <1-31> [--monthly-cu <CU>] [--start-date YYYY-MM-DD] 设置）。")
     lots = (c.get("lots") or []) if isinstance(c, dict) else []
     for x in lots:
         gd = f"{x['grant_date']} 发放 · " if x.get("grant_date") else ""

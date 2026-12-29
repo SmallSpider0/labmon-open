@@ -75,6 +75,25 @@ class MonthlyResetTest(MediumTest):
         self.owner = "fixture0"
         fixtures.add_account(self.owner, "admin", t=self.t)
 
+    def test_default_subscription_and_validation(self):
+        token = fixtures.make_token(self.owner, "admin", ("read", "project"))
+        path = "/api/ephemeral/colab"
+        for mode, field in (("90d", "monthly_cu"), (None, "expiry_mode"), ("invalid", "expiry_mode")):
+            patch = {"grant_day": 31, "expiry_mode": mode}
+            code, _, data = fixtures.memory_request(path, token, body={"subscription": patch})
+            self.assertEqual(code, 400)
+            self.assertIn(field, json.loads(data)["error"])
+        code, _, data = fixtures.memory_request(path, token, body={"subscription": {"grant_day": 31}})
+        self.assertEqual(code, 200)
+        sub = json.loads(data)["colab"]["subscription"]
+        self.assertEqual(sub, {"grant_day": 31, "monthly_cu": None, "start_date": None})
+        self.assertEqual(EP.get_colab(self.owner)["subscription"], sub)
+
+    def test_legacy_subscription_reset(self):
+        ps = {"subscription": {"grant_day": 31, "monthly_cu": 100}, "balance": 90}
+        self.assertTrue(EP.apply_monthly_reset(ps, 180, 1, self.t - 3600, self.t))
+        self.assertEqual(ps["monthly_reset_date"], "2028-02-29")
+
     def test_subscription_http_patch(self):
         token = fixtures.make_token(self.owner, "admin", ("read", "project"))
         path = "/api/ephemeral/colab"
@@ -104,7 +123,13 @@ class MonthlyResetTest(MediumTest):
         self.assertEqual(view["subscription"], got["subscription"])
         self.assertEqual(view["next_lot"]["exp_date"], "2028-03-31")
         back = EP.save_colab(self.owner, {"subscription": {"expiry_mode": "90d"}}, t=self.t + 4)
-        self.assertEqual(back["subscription"], {"grant_day": 31, "monthly_cu": 120, "start_date": None})
+        expected = dict(self.sub, expiry_mode="90d", monthly_cu=120, start_date=None)
+        self.assertEqual(back["subscription"], expected)
+        self.assertEqual(EP.get_colab(self.owner)["subscription"], expected)
+        for patch in ({"grant_day": 15}, {"monthly_cu": 150}, {"start_date": "2028-02-15"}):
+            EP.save_colab(self.owner, {"subscription": patch}, t=self.t + 5)
+            expected.update(patch)
+            self.assertEqual(EP.get_colab(self.owner)["subscription"], expected)
 
     def test_reset_rebases_fifo_once_and_logs(self):
         EP.save_colab(self.owner, {"subscription": self.sub, "balance": 200, "rate": 1}, t=self.t - 60)
@@ -2511,7 +2536,7 @@ class ColabPoolRecheckRegressionTest(MediumTest):
             ps = json.loads(row[0] or "{}")
             ps["drive_sync"] = True
             conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = 'colab:alice'", (json.dumps(ps),))
-        p_own = CLP.overview_pools_for_user(alice)[0]
+        p_own = CLP.overview_pools_for_user(alice, snap={"generated": T0 + 3})[0]
         self.assertIsNone(p_own["expire_at"])
         self.assertTrue(bool(p_own["effective_expire_at"]))
         self.assertIsNone(p_own["require_drive_sync"])
