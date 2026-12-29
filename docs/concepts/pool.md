@@ -59,9 +59,9 @@
 
 `queuectl.execution_hosts` 和 `joint_eligibility` 给出候选执行机。设置单机上限前由 `queuectl.per_host_ready` 或 `joint.register` 核对全体的 `per_host1`。扩池在预览和安装时复查。能力回退后，`joint._grants` 按清单撤销资格，旧共享协议的 `claim_sources` 按来源和项目暂停认领，普通登记用 `allowed_projects` 收紧。已在跑的行正常收尾。
 
-新建与登记共用 `pool.submission_target`。以项目主人 `compute_scope` 为上限，`submission_groups` 按操作人权限和共享盘分组，`submission_options` 汇总界面选项。裸 `pool` 先判跨盘，再判整池能力。同盘单池登记写 `auto_expand=true`，显式 `pool:<id>` 写 `pool_locked=true`，旧登记缺失时不推断意图。多池与 `domain --pools auto|A,B` 共用 `joint_eligibility` 和 `joint.register`，提交锁内 `Submission.verify` 复核原范围并校验实际目录。纯池成员无需自用机。普通 `domain` 保持原有范围。
+新建与登记共用 `pool.submission_target`。以项目主人 `compute_scope` 为上限，`submission_groups` 按操作人权限和共享盘分组，`submission_options` 汇总界面选项。`_submission_group` 供提交、锁内复核与扩池共用。`pool` 要求唯一盘，`pool:<id>` 选盘，均覆盖该盘全部有权池。单池登记写 `auto_expand=true`。多池与 `domain --pools auto|A,B` 共用 `joint_eligibility` 和 `joint.register`，提交锁内 `Submission.verify` 复核原范围并校验实际目录。纯池成员无需自用机。普通 `domain` 保持原有范围。
 
-- `expand.preview`、`apply` 和采集中的 `tick` 共用 `_Scan`，按盘核对登记、项目主人及代次、权限、暂停与未完成行规格。显式锁定、可能失去借用代领、指定型号、缺可靠显存或原暂停范围不明时跳过。`invalidate` 只记本地代次。自动扩池只处理正向标记。软排空按预览版本绑定，换主、撤权、归档或原登记失效时撤销。见[接口](../api.md#存量单池扩池)。
+- `expand.preview`、`apply` 和采集中的 `tick` 共用 `_Scan`，按盘核对登记、项目主人及代次、权限、暂停与未完成行规格。可能失去借用代领、指定型号、缺可靠显存或原暂停范围不明时跳过。`invalidate` 只记本地代次。自动扩池只处理正向标记，旧登记可逐份确认。软排空按预览版本绑定，换主、撤权、归档或原登记失效时撤销。见[接口](../api.md#存量单池扩池)。
 - `joint.reg_rows` 先读已提交的 `lists`，再读快照登记，供域定位、队列操作与清单归属核对共用。待确认的 `registering` 不参与定位，归档仍由 `joint.project_regs` 拦截。
 - `pool.joint_eligibility` 通过项目主人的 `projects.compute_scope` 取逻辑池，按当前成员资格、`config.home_key`、目录围栏和整池协议能力过滤。独占池也只走逻辑引用。账号失效不能按管理员求值，无主项目限实验室池。登记和显式换主通过 `users.account_uid` 绑定账号代次，换主需盘上确认资格和目录后才更新读取身份。有主人的旧登记缺少 UID 时无法证明账号连续性，停止授权和读取。同名重建不继承授权。
 - `auto` 在登记时展开，显式列表不得夹带未授权池。新登记至少两个不同池，跨盘要指定同盘子集。每份清单独立保存上界，增池不扩大，撤权后可剩一个池或暂时没有消费机。删除池时在 `overview/joint.json` 按登记永久移除其资格，同名重建不继承。最后一个消费池沿用默认删除阻拦。

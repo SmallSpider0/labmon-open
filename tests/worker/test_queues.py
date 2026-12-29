@@ -443,6 +443,8 @@ class PoolListTest(UnitBase, LargeTest):
         self.assertEqual(rc, 0, out)
         reg, = self.regs()
         self.assertEqual((reg["project"], reg.get("stop"), reg.get("pool")), ("pa", None, None))
+        self.assertTrue(reg["auto_expand"])
+        self.assertNotIn("pool_locked", reg)
         self.assertIsNone(reg.get("gpus"))
         self.assertEqual(self.regs("queues"), [])                                  # 不再写池待放目录
         rc, out = self.add("--stop", "boundary")
@@ -465,6 +467,11 @@ class PoolListTest(UnitBase, LargeTest):
     def test_add_pool_writes_shared_and_drops_old_copies(self):
         # #671 PR4a：登记到池只写共享目录；同一条清单在某台上的旧登记一并搬走（同一个文件名，状态目录不变）
         on_t = self.hosts.register("t", "p", "pa")
+        rc, out = self.add("--expect-project", "pa", "--no-move")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("其他入口", out)
+        self.assertTrue(on_t.exists())
+        self.assertEqual(self.regs(), [])
         os.utime(on_t, (time.time() - 60, time.time() - 60))   # 这次之前登记的（同一秒里登记，按修改时间认先后）
         rc, out = self.add()
         self.assertEqual(rc, 0, out)

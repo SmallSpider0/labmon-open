@@ -79,7 +79,7 @@
   "sec_pool_b1_2": "Multi-GPU jobs run on a single host. Joint jobs try standard pools first. Admin projects prefer admin-priority pools. If the preferred pool is busy, another pool can take the job. Shared pools can cap job duration for new jobs; admin projects are exempt.",
   "sec_pool_b1_3": "Jobs freeze after 10 minutes offline. For joint queues, use labmon queue retry --force only for unconfirmed starts after verifying the old process has exited.",
   "sec_pool_b1_4": "LAN admins can revoke fixed-host status in host details after removing it from the pool and letting jobs finish.",
-  "sec_pool_b1_5": "Run labmon queue new pool ... to cover eligible same-drive pools by default, or pool:<id> to pin one pool. Project Manage offers Auto, Single pool, and Multi-pool.",
+  "sec_pool_b1_5": "Run labmon queue new pool to combine eligible pools on one drive. Use pool:<id> to select the drive. A single pool can expand automatically later.",
   "sec_pool_b2_h": "Weights, usage & history",
   "sec_pool_b2_1": "Under Shared hosts click “+ Add shared host” to pick a server and members. Click Edit to adjust weights or revoke sharing without removing the host.",
   "sec_pool_b2_2": "The fair-share table shows rank, weight, average wait, and cumulative usage per pool or host. Shared pools on the same drive can share fair-share usage by group; admins count only with an explicit weight (including ×1).",

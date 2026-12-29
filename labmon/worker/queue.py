@@ -336,7 +336,7 @@ def _expand_check(req, q, old, cache):
     _, path, prev = old[0]
     st = q["state"]
     sig = list(_P.file_sig(path, strict=True)) + [os.path.realpath(st), os.path.realpath(q["logs"])]
-    if (prev.get("pool_locked") or prev.get("lease") or prev.get("stop") != req["reg"].get("stop")
+    if (prev.get("lease") or prev.get("stop") != req["reg"].get("stop")
             or req["auto"] != (prev.get("auto_expand") is True) or req.get("sig", sig)[:5] != sig):
         return {"refused": "changed"}
     try:
@@ -478,8 +478,9 @@ def _joint_edit(directory, req, index=None, valid=None, cache=None):
     if create:
         if (create["root"], create["jobs"]) != (root, jobs) or any(not _P.user_fence_inside(root, prefix, True) for prefix in fences):
             return {"refused": "path"}
-        if not _OP.run_op("queue_new", create).get("ok"):
-            return {"refused": "exists"}
+        res = _OP.run_op("queue_new", create)
+        if not res.get("ok"):
+            return {"refused": "root" if res.get("code") == 404 else "exists"}
     try:
         q = joint_check(reg, fences, req.get("env_from"))
         if index:

@@ -39,6 +39,10 @@ class _Rejected(CF.ConfigError):
     """远端明确拒绝，未写入登记。"""
 
 
+class MissingRoot(_Rejected):
+    """新建清单时项目目录不存在。"""
+
+
 def _exchange(home: str, req: dict) -> dict:
     """使用盘上已部署的登记程序。旧代办不认识协议时整次失败。"""
     LS.need("同步联合授权")
@@ -66,6 +70,8 @@ else:
     reply = json.loads(out)
     if not isinstance(reply, dict):
         raise CF.ConfigError("联合授权回执无效")
+    if reply.get("refused") == "root":
+        raise MissingRoot("清单目录不存在，请核对 --root")
     if reply.get("refused"):
         raise _Rejected({
             "per_host": WP.PER_HOST_UPGRADE,

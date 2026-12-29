@@ -66,12 +66,14 @@ class JointScopeTest(JointBase, SmallTest):
             PO.submission_target("demo", "pool:D", None, admin, {})
         PJ.set_compute("demo", ["pool:A"], "u1")
         selected = PO.submission_target("demo", "pool", None, member, {})
-        fixed = PO.submission_target("demo", "pool:A", None, member, {})
+        named = PO.submission_target("demo", "pool:A", None, member, {})
+        self.assertEqual(selected.entry, named.entry)
         self.assertTrue(selected.auto_expand)
-        self.assertFalse(fixed.auto_expand)
+        self.assertTrue(named.auto_expand)
         PJ.set_compute("demo", ["pool:A", "pool:B"], "u1")
         with CF.HOSTS_LOCK, PJ._reg_locked():
-            fixed.verify("demo", member)
+            with self.assertRaisesRegex(CF.ConfigError, "已变化"):
+                named.verify("demo", member)
             with self.assertRaisesRegex(CF.ConfigError, "已变化"):
                 selected.verify("demo", member)
         PJ.put_config("free", 'id = "free"\n')
@@ -283,14 +285,15 @@ class JointCommitTest(JointBase, LargeTest):
             return next(r for r in QC.merge_recent_regs(regs) if r["host"] == "pool:A")["queues"][0]
         self.assertTrue(refresh()["auto_expand"])
         self.assertTrue(self.request("worker/add", args)["auto_expand"])
-        fixed = self.request("worker/add", dict(args, host="pool:A"))
-        self.assertFalse(fixed["auto_expand"])
-        self.assertNotIn("auto_expand", ST.snapshot()["regs"][0]["queues"][0])
-        self.assertNotIn("auto_expand", refresh())
-        self.assertNotEqual(self.request("worker/add", args)["rc"], 0)
+        named = self.request("worker/add", dict(args, host="pool:A"))
+        self.assertTrue(named["auto_expand"])
+        self.assertTrue(ST.snapshot()["regs"][0]["queues"][0]["auto_expand"])
+        self.assertTrue(refresh()["auto_expand"])
+        self.assertEqual(self.request("worker/add", args)["rc"], 0)
         PJ.set_compute("demo", ["pool:A", "pool:B"], "u1")
-        self.assertNotEqual(self.request("worker/add", args)["rc"], 0)
-        self.assertNotIn("auto_expand", refresh())
+        for host_id in ("pool", "pool:A"):
+            self.assertNotEqual(self.request("worker/add", dict(args, host=host_id))["rc"], 0)
+        self.assertTrue(refresh()["auto_expand"])
         self.assertFalse(JT.projections())
 
     def test_auto_joint_http_and_named_default(self):
@@ -309,13 +312,31 @@ class JointCommitTest(JointBase, LargeTest):
         CF.hosts_file().write_text(CF.hosts_file().read_text().replace("[pools.C]", "[pools.pool]"))
         PJ.set_compute("demo", None, "u1")
         self.assertEqual(CF.resolve_pool("pool")["id"], "pool")
-        member = U.Ident("u1", "user", frozenset(), "scope", "")
-        fixed = PO.submission_target("demo", "pool:pool", None, member, self.snap)
-        self.assertEqual((fixed.entry, fixed.auto_expand), ("pool:pool", False))
-        args = dict(project="demo", host="pool", args=[str(self.root), "general.txt"])
+        args = dict(project="demo", host="pool:pool", args=[str(self.root), "general.txt"])
         reg = self.request("worker/add", args)
         self.assertEqual((reg["entry"], reg["pools"]), ("domain", ["A", "B", "pool"]))
         self.assertIn("domain", reg["out"])
+
+    def test_named_pool_selects_all_eligible_pools_on_its_disk(self):
+        self.token = make_token("u1", "user", ("read", "project"))
+        q = dict(project="demo", host="pool:B", jobs="all.txt", root=str(self.root))
+        res = self.request("queue/new", q)
+        self.assertEqual((res["entry"], res["pools"]), ("domain", list("ABC")))
+        self.assertNotIn("auto_expand", res)
+        self.configure(other=True)
+        res = self.request("queue/new", dict(q, jobs="same.txt"))
+        self.assertEqual((res["host"], res["pools"]), ("domain", ["A", "B"]))
+        args = dict(project="demo", host="pool:A", args=[str(self.root), "general.txt"])
+        added = self.request("worker/add", args)
+        self.assertEqual((added["rc"], added["entry"], added["pools"]), (0, "domain", ["A", "B"]))
+        member = U.Ident("u1", "user", frozenset(), "scope", "")
+        single = PO.submission_target("demo", "pool:C", None, member, self.snap)
+        self.assertEqual((single.entry, single.auto_expand), ("pool:C", True))
+        with CF.HOSTS_LOCK, PJ._reg_locked():
+            single.verify("demo", member)
+        PJ.set_compute("demo", ["pool:A", "pool:B", "pool:C", "pool:D"], "u1")
+        with CF.HOSTS_LOCK, PJ._reg_locked(), self.assertRaisesRegex(CF.ConfigError, "已变化"):
+            single.verify("demo", member)
 
     def test_auto_disks_before_caps_and_no_enumeration(self):
         self.token = make_token("u1", "user", ("read", "project"))
@@ -334,7 +355,8 @@ class JointCommitTest(JointBase, LargeTest):
             self.assertIn("同盘", self.request(path, data, 409)["error"])
         self.configure()
         self.assertEqual(PJ.compute_view("demo")["pool_auto"], "upgrade")
-        self.assertIn("升级", self.request("queue/new", q, 409)["error"])
+        for host in ("pool", "pool:A"):
+            self.assertIn("升级", self.request("queue/new", dict(q, host=host), 409)["error"])
         PJ.set_compute("demo", [], "u1")
         self.assertEqual(PJ.compute_view("demo")["pool_auto"], "none")
         for path, data in (("queue/new", q), ("worker/add", args)):

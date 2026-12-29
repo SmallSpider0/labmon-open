@@ -2,7 +2,7 @@
 
 项目输出目录里的 `snapshot.json`（位于登记目录 `<状态根>/projects/<id>/out/`），也内联在 `index.html` 中。时刻一律为 Unix 秒（`*_ts`、`generated`、`t`、`t0`/`t1`、`last_ok`、`frozen_at`、`returned`），时长为分钟（`*_min`），容量为 GiB（`*_gb`，存储与本地盘扫描除外，使用字节）。不再成立或取不到的字段为 `null` 或缺省；改字段含义时递增 `collect.SCHEMA`。
 
-`projects[].compute` 的 `pool_groups` 按盘列出有权池，`joint_groups` 仅含可联合子集。默认入口看 [`pool_auto`](api.md)。普通单池登记文件与 `regs[].queues[]` 仅在自动选中单池时记录 `"auto_expand":true`。显式单池写 `"pool_locked":true`。两标记互斥。历史登记两者皆无时只能逐份确认。联合登记沿用 `joint`。
+`projects[].compute` 的 `pool_groups` 按盘列出有权池，`joint_groups` 仅含可联合子集。默认入口看 [`pool_auto`](api.md)。`pool` 与选盘的 `pool:<id>` 都覆盖同盘有权池。新单池登记文件与 `regs[].queues[]` 均记录 `"auto_expand":true`，供主节点采集时自动扩池。缺此标志的历史登记可由管理员逐份确认。联合登记沿用 `joint`。
 
 `overview/pool_expand.json` 保存配置代次 `epochs`、自动检查签名 `seen` 和逐份软排空 `drains`。排空项绑定原登记、主人、共享盘、目标范围与本次暂停标记。`overview/joint.json` 中扩池产生的登记用 `expansion` 标明批准版本，未确认时保留 `recovery` 供对账。
 

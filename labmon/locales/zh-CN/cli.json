@@ -11,7 +11,7 @@
   "joint_counts": "共 {total}，待跑 {pending} / 在跑 {running} / 完成 {done} / 失败 {failed} / 待核验 {verify}",
   "joint_wait": "等待允许池认领",
   "joint_nofit": "规格不足，请核对单机卡数和每卡显存",
-  "submission_host": "pool 自动分配同盘池，pool:<id> 锁定单池，也可指定主机、domain 或 Colab 池",
+  "submission_host": "pool 自动联合同盘有权池，跨盘用 pool:<id> 选盘。也可指定主机、domain 或 Colab 池",
   "pool_auto_joint": "已自动选择同盘算力池，后续使用 {entry} 管理清单。",
   "queue_entry": "后续使用 {entry} 管理清单。",
   "joint_option": "同盘联合清单，填 auto 或至少两个池名，如 A,B",

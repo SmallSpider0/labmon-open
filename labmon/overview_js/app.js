@@ -867,7 +867,7 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("regto" in d && POP) { POP.to = d.regto; POP.err = null; return render(false); }   // 换到哪台
   if ("csmode" in d) return csAct("mode:" + t.value, d.p);                             // 项目可用算力：不限 / 指定范围
   if ("csel" in d) return csInput(t);                                                  // 项目可用算力：勾选主机或算力池
-  if ("qnSel" in d || "qnSingle" in d) return qnInput(t);                              // 同盘联合清单选池
+  if ("qnSel" in d || "qnDrive" in d) return qnInput(t);                               // 同盘联合清单选盘/选池
   if ("adopt" in d && typeof ADOPT !== "undefined" && ADOPT) { ADOPT.sel[d.adopt] = t.checked; return render(false); }    // 接上卡的勾选
   if ("extf" in d) return extInput(t, "change");
   if ("annf" in d) return announceInput(t, "change");
@@ -1281,9 +1281,9 @@ document.addEventListener("click", e => {
       FFOCUS = trig;
       return qnAct("grp:" + val, key.slice(7));
     }
-    if (key.startsWith("qn:pool:")) {
+    if (key.startsWith("qn:drive:")) {
       FFOCUS = trig;
-      return qnAct("single:" + val, key.slice(8));
+      return qnAct("drive:" + val, key.slice(9));
     }
     if (key === "ann:scope") {
       FFOCUS = trig;

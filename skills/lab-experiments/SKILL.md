@@ -21,7 +21,7 @@ Skip snapshot hashing and step-by-step confirmations.
 实验会话只用项目权限。遇到 403 先核对项目和算力授权，禁止自动切换管理员令牌或使用 `--as-maintainer`。收到运维代操作提醒时按[告警处理](alerts.md#changes-made-on-the-dashboard)核对，避免重复提交。
 
 - Queue formal training, eval and batches via `labmon queue` and watch with `labmon wait` (incl. personal, non-SSH, Colab). Only seconds-long checks run directly. Never bypass errors silently. Report labmon defects, friction or suggestions via `labmon report` [here](#reporting-labmon-issues-and-suggestions); never use `gh issue create`.
-- 临时文件写入 `$LABMON_SCRATCH`。需要大空间时在行尾写一次 `# scratch=90`（单任务峰值 GiB，非负，默认 0）。共享清单先确认消费者支持 `scratch1`。
+- 临时文件写本机 `$LABMON_SCRATCH`。大空间标 `# scratch=90`（单任务峰值 GiB，默认 0），共享清单先核 `scratch1`。仿真或评测的 GB 级逐 step 轨迹（`trace.csv`、全量策略调用 JSON）和冗长调试 `.log` 禁止裸写共享盘 `results/`。本机汇总后只回写紧凑指标。轨迹留档须压缩（`.csv.gz`、`.parquet`、`.json.gz`），禁止跨实验重复拷贝基线轨迹。
 - Respect `$LABMON_CPUS` for threads and workers. Reserve `cpus=0` for near-idle watchers.
 - Stop jobs only via `labmon queue kill`, never SSH. Manage lists, `.env` and frozen shared claims (`--force`) via [queue commands](lists.md#commands). Never edit `.txt`/`.env` or delete `.failed` manually.
 - Never rename jobs, change tags or split lists to evade estimates, OOM, stale peaks or alerts. Follow [alerts.md](alerts.md). After slimming jobs run `labmon worker reset-hist`; add `--dur` only for stale durations.
@@ -41,7 +41,7 @@ Check first. Reuse one project per topic across runs, ablations and sweeps. Neve
 
 1. Run `labmon host list [--project <id>]` (alias `labmon hosts`). Respect project scope, recheck after `page:compute:` and apply tags below. SCM “Lease until” means periodic renewal (default 7 days). Container and local disk reset; Shared Drive persists. Restore with `needs=`.
 2. Read [lists.md](lists.md) before writing scripts. Check roots and `$LABMON_SHARED`. Shared lists require `needs=` or rebuild guards for local dependencies. Pin unique files to one host.
-   - 复用清单和回执入口。共享盘用 `pool` 自动选池，跨盘用 `pool:<id>` 或 `domain --pools A,B`。联合清单中，普通项目先用常规池，管理员项目先用管理员优先池，忙时可在其他池运行。核对 `gpus`/`vram`，`gpus=N` 限单机。先跑 `labmon worker fit … --list`，再用 `labmon queue par` 调并发，不拆清单、不轮询搬任务。CPU 汇总与训练同清单。
+   - 优先复用清单。新建用 `labmon queue new pool <list>`，跨盘用 `pool:<id>` 选盘。同盘有权池自动联合，指定子集用 `domain --pools A,B`。普通项目先用常规池，管理员项目先用优先池，忙时互补。核对 `gpus`/`vram`，`gpus=N` 限单机。先跑 `labmon worker fit … --list`，再用 `labmon queue par` 给足独立批并发上限，不拆清单、不轮询搬任务。CPU 汇总与训练同清单。
    - Order across workers via `after=`/`afterany=` (push instances may be upstream); use `gang=group:count` for multi-host DDP.
    - 共有池 `max_job_min` 只限准入。逐行如实填 `est_min`（分钟），同族实测也计入。禁改名、换 tag 或低报绕限。[超限处置](lists.md#共有池单格时长)。联合清单逐行核硬件和时长，扩池先跑 `labmon pool expand --preview`。
 3. Tar-sync code, then `labmon queue new / add / rm / par / retry`. See [queue move and worker add](lists.md#advanced-and-appendix).
@@ -61,8 +61,8 @@ Check `labmon host list` and `labmon status` before submission:
 | Tag in `labmon host list` | Extra step / difference |
 |---|---|
 | (none) | Persistent Shared Drive host. Leave **GPU idle keepalive** to the worker. |
-| `Pool · <name>` (exclusive / open) | Register via `pool` and operate via the returned `pool:<id>` or `domain` (exclusive pools disallow direct single-host submission). `par=N` covers the whole pool; `--gpus` and `gang=` are disallowed. Sync code via the entry SSH host. |
-| `From <who>` / `Borrowed` | Borrowing/returning is controlled on the dashboard. When on the same Shared Drive with no special hardware or multi-GPU needs, **submit to `pool[:<id>]` and raise `par` instead of adding a direct borrowed-host list** (the borrowed host claims jobs automatically and returns cleanly). Use a direct list only for different storage, unique hardware, or `gang=`/`--gpus`. The worker handles the owner's **GPU idle keepalive**. |
+| `Pool · <name>` (exclusive / open) | Use the returned `pool:<id>` or `domain` (exclusive pools disallow direct single-host submission). `par=N` covers the whole list. `--gpus` and `gang=` are disallowed. Sync code via the entry SSH host. |
+| `From <who>` / `Borrowed` | 看板管理借还，worker 负责机主 GPU 空载保活。同盘优先复用清单调高 `par`。联合清单不向借用机扩散。跨盘、专用硬件或 `gang=`/`--gpus` 才单独建清单。 |
 | `Personal` / `Personal · Shared` | Available to the owner and invited members; owner has non-preemptive priority. Optional `--cpu-quota`/`--mem-quota`/`--vram-quota` prevent desktop lag. Running in place on a private local machine requires `--allow-outside-root`. |
 | `Timed return` / `External · Timed` / `External` | Always set `est_min=` for deadline admission. Pull and verify artifacts early before expiry. Renew with `labmon host edit --until`; before returning, run `worker rm` then `host return`. |
 | `Metered` | Hourly/CU billing, 24h cap. Run `labmon colab pools --json` silently and follow [pool selection](colab.md#10-multi-pool-discovery-and-transparent-routing). Submit only to `colab:<owner>`. |

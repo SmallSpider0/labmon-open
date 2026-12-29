@@ -120,7 +120,7 @@ module.exports = function register(ctx) {
     has(pHtml, 'data-nofit="job_time_unknown" data-limit-block="1"');
     has(pHtml, "请填写 est_min 或选择不限时长的授权池。");
 
-    const qnHtml = run(A, '(() => { const p = D.projects[0]; return qnTargetHtml(p, {mode: "single", sel: new Set(), groupIdx: -1, singlePool: ""}, projPoolMeta(p), ["pool-limit-4h", "pool-open"], "", "").html; })()');
+    const qnHtml = run(A, '(() => { const p = D.projects[0]; return qnTargetHtml(p, {mode: "auto", sel: new Set(), groupPools: [], drivePools: []}, projPoolMeta(p), "", "").html; })()');
     has(qnHtml, "（≤ 4 小时）");
 
     page(A, "#/pool/expand"); await tick();

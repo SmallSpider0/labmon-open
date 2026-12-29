@@ -329,16 +329,26 @@ def submission_groups(sc: dict, pm: dict, who: CF.Actor | None = None) -> list[l
 
 
 def submission_options(groups: list[list[str]], ready: Collection[str]) -> dict:
-    """项目算力和按查看者裁剪的快照共用，不下发共享盘路径。"""
+    """每个 pool_groups 分组对应一个自动选盘入口，joint_groups 只供显式选择子集。"""
     joint = [ids for group in groups if len(ids := [p for p in group if p in ready]) >= 2]
     mode = ("none" if not groups else "choose" if len(groups) > 1 else "single" if len(groups[0]) == 1
             else "joint" if joint == groups else "upgrade")
     return dict(pool_groups=groups, joint_groups=joint, pool_auto=mode)
 
 
+def _submission_group(groups: list[list[str]], hid: str) -> list[str]:
+    """裸入口必须能唯一选盘。具名入口只定位盘，不能缩小同盘范围。"""
+    if hid == POOL:
+        if len(groups) > 1:
+            raise CF.ConfigError("可用算力池跨共享盘，请用 pool:<id> 选定共享盘，或用 domain --pools A,B 选择同盘池")
+        return groups[0] if groups else []
+    pid = WP.pool_id_of(hid)
+    return next((group for group in groups if pid in group), [])
+
+
 class Submission(NamedTuple):
     """已选目标只在请求内部传递。锁内核实身份与原范围，不随配置变化改投。"""
-    automatic: bool
+    pool_entry: str | None      # 原选盘入口，显式 domain 子集为 None
     configs: list[dict]
     actor: CF.Actor | None
     owner_key: list[str | None] | None
@@ -349,8 +359,12 @@ class Submission(NamedTuple):
         return DOMAIN if self.eligibility else WP.POOL_PREFIX + self.configs[0]["id"]
 
     @property
+    def automatic(self) -> bool:
+        return self.pool_entry is not None
+
+    @property
     def auto_expand(self) -> bool:
-        return self.automatic and not self.eligibility
+        return self.eligibility is None
 
     def verify(self, project: str, who: U.Ident | None) -> None:
         from . import joint
@@ -360,10 +374,14 @@ class Submission(NamedTuple):
             raise CF.ConfigError("项目或归属已变化，请刷新后重试")
         pm = CF.pools()
         scope = PJ.compute_scope(project, pool_map=pm)
-        allowed = {p for g in submission_groups(scope, pm, who) for p in g}
+        groups = submission_groups(scope, pm, who)
         ids = {pc["id"] for pc in self.configs}
-        if (PJ._scope_actor(project, strict=True) != self.actor or not ids <= allowed
-                or (self.automatic and ids != allowed) or any(pm[pc["id"]] != pc for pc in self.configs)):
+        if self.pool_entry:
+            valid = ids == set(_submission_group(groups, self.pool_entry))
+        else:
+            valid = ids <= {p for group in groups for p in group}
+        if (not valid or PJ._scope_actor(project, strict=True) != self.actor
+                or any(pm[pc["id"]] != pc for pc in self.configs)):
             raise CF.ConfigError("项目或可用算力已变化，请刷新后重试")
 
 
@@ -376,30 +394,26 @@ def submission_target(project: str, hid: str, pools: str | list[str] | None, who
     snap = snapshot() if snap is None else snap
     sc = PJ.compute_scope(project, hosts=hs, pool_map=pm)
     actor = PJ._scope_actor(project, strict=True)
-    automatic = hid == POOL
-    if automatic and who is None:
+    pool_entry = hid if pools is None else None
+    if hid == POOL and who is None:
         raise U.Denied(403, "自动选池需要登录")
     owner_key = joint._owner_key(project)
     if pools is None:
-        groups = submission_groups(sc, pm, who)
-        if automatic and len(groups) > 1:
-            raise CF.ConfigError("可用算力池跨共享盘，请用 pool:<id> 指定单池，或用 domain --pools A,B 选择同盘池")
-        pid = WP.pool_id_of(hid)
-        if not automatic and (who is None or who.role == "admin") and pid not in pm:
+        if hid != POOL and (who is None or who.role == "admin") and WP.pool_id_of(hid) not in pm:
             raise U.Denied(400, f"找不到算力池 {hid}（hosts.toml 尚未配置 [pools.<id>]）")
-        if not groups or (not automatic and not any(pid in group for group in groups)):
+        pools = _submission_group(submission_groups(sc, pm, who), hid)
+        if not pools:
             raise U.Denied(403, "没有可用的算力池或不在项目可用算力范围内")
-        if not automatic or len(groups[0]) == 1:
-            pc = pm[groups[0][0] if automatic else str(pid)]
+        if len(pools) == 1:
+            pc = pm[pools[0]]
             if not pc.get("active_hosts"):
                 raise CF.ConfigError("所选算力池目前没有在用主机")
-            return Submission(automatic, [pc], actor, owner_key, None)
-        pools = groups[0]
+            return Submission(hid, [pc], actor, owner_key, None)
     elig = joint_eligibility(project, pools, hosts=hs, pool_map=pm, scope=lambda _: sc,
                              snap=snap, caps=joint.worker_caps(snap))
     if who and not all(may_use_pool(who, pc) for pc in elig["configs"]):
         raise U.Denied(403, "联合范围含未授权或不存在的算力池")
-    return Submission(automatic, elig["configs"], actor, owner_key, elig)
+    return Submission(pool_entry, elig["configs"], actor, owner_key, elig)
 
 
 def limit_capable(entry: dict) -> bool:

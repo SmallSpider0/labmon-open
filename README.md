@@ -64,7 +64,7 @@ ln -s /path/to/labmon/skills/lab-experiments ~/.claude/skills/lab-experiments
 
 ## 用法
 
-主机配置 `~/.config/labmon/hosts.toml` 可用 `LABMON_HOSTS` 覆盖（[示例](examples/hosts.toml)）。`labmon queue new pool <list> --project P` 自动选同盘池。联合任务优先在常规池运行，管理员项目优先用管理员优先池，忙时可互补。跨盘用 `pool:<id>` 或 `domain --pools A,B`（[联合清单](docs/worker.md#同盘联合清单)）。
+主机配置 `~/.config/labmon/hosts.toml` 可用 `LABMON_HOSTS` 覆盖（[示例](examples/hosts.toml)）。`labmon queue new pool <list> --project P` 自动联合同盘有权池。联合任务优先在常规池运行，管理员项目优先用管理员优先池，忙时可互补。跨盘用 `pool:<id>` 选盘，指定子集用 `domain --pools A,B`（[联合清单](docs/worker.md#同盘联合清单)）。
 
 一篇论文 / 课题建一个项目，根目录放 `monitor.toml`（见 [examples/monitor.toml](examples/monitor.toml)）；车道由 `labmon worker add --project <id>`（或 `queue new`）动态登记；项目覆盖项写在 `[[hosts]] id = "…"` 下合并。
 
@@ -87,7 +87,7 @@ labmon wait    -c monitor.toml --take   # 一个项目只让一个会话等：�
 
 labmon worker start srv-a               # 启 worker（私有独立机可自助，集群主机需管理员令牌）
 labmon worker add srv-a ROOT JOBS --project <id>   # 登记队列；之后改清单即可
-labmon worker add pool[:<池id>] ROOT JOBS --project <id>  # 算力池登记（裸 pool 自动同盘联合，docs/fleet.md）
+labmon worker add pool[:<池id>] ROOT JOBS --project <id>  # 算力池登记（同盘自动联合，docs/fleet.md）
 labmon worker status srv-a | fit srv-a 任务名… | fit srv-a ROOT JOBS --list --project P | limit srv-a heavy=2 | rm srv-a ROOT JOBS | stop srv-a   # 查状态、试排、限流、移除或停止
 labmon pool expand --preview              # 预览存量扩池（内网管理员，docs/api.md）
 labmon pool pause pool:lab --minutes 30 --allow proj-a --reason "腾空四卡"  # 暂停池/主机（内网管理员）

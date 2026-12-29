@@ -4979,9 +4979,9 @@ def pool_expand_preview(p0: str = "pool-east", p1: str = "pool-west") -> dict:
             {"project": "proj-a", "pool": p0, "root": "/example/proj-a", "jobs": "exp_blocked.txt",
              "target_pools": target, "auto_expand": False, "revision": None,
              "status": "blocked", "reason": "请先升级池内所有 worker，再扩池"},
-            {"project": "proj-b", "pool": p0, "root": "/example/proj-b", "jobs": "exp_locked.txt",
+            {"project": "proj-b", "pool": p0, "root": "/example/proj-b", "jobs": "exp_stale.txt",
              "target_pools": [], "auto_expand": False, "revision": None,
-             "status": "skipped", "reason": "已明确锁定单池"},
+             "status": "skipped", "reason": "原登记缺失、陈旧或不唯一"},
         ],
     }
 

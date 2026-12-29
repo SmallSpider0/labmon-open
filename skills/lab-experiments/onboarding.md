@@ -29,10 +29,10 @@ First check `command -v labmon` (Windows PowerShell: `Get-Command labmon`) and `
    date = "2026-12-20 20:00"   # Beijing time
    ```
 3. Validate with `labmon check -c monitor.toml`, then register with `labmon project push -c monitor.toml`. The dashboard copy is authoritative; `labmon wait` syncs bidirectionally (on conflict, merge after `labmon project pull`).
-4. Create the first queue and run a 10-second `gpus=0` smoke test (`--root` may be omitted when only one canonical `project init` directory exists):
+4. 用 `labmon queue new pool <list>` 新建清单。跨盘用 `pool:<id>` 选盘，同盘有权池自动联合。单机任务将 `pool` 换成主机标识。项目目录唯一时可省略 `--root`。把下方 `<entry>` 换成新建回执中的入口，跑一次 `gpus=0` 冒烟测试。
    ```bash
-   labmon queue new <pool[:<id>]|host> jobs.txt --root <project-dir> --project <id>
-   labmon queue add <pool[:<id>]|host> jobs.txt --project <id> --line 'smoke | python3 -c "import time; print(\"PROGRESS 1/2\", flush=True); time.sleep(2); print(\"PROGRESS 2/2\", flush=True)"  # gpus=0 est_min=1'
+   labmon queue new pool jobs.txt --root <project-dir> --project <id>
+   labmon queue add <entry> jobs.txt --project <id> --line 'smoke | python3 -c "import time; print(\"PROGRESS 1/2\", flush=True); time.sleep(2); print(\"PROGRESS 2/2\", flush=True)"  # gpus=0 est_min=1'
    ```
 
 **Organizing multiple experiment groups in one project.** Keep remote lists and outputs under `projects/<topic>/`. Prefix job names with `main_`, `abl_`, etc. — `auto_groups` is enabled by default and groups them into plan items automatically, or keep multiple long-lived lists per resource class.

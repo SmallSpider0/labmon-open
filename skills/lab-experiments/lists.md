@@ -6,11 +6,11 @@ Expansion of [SKILL.md](SKILL.md) [Unified experiment workflow](SKILL.md#unified
 
 ## Commands
 
-Use one project per topic and long-lived lists per resource class. Create lists, generate isolated `.env` files, and register them with `labmon queue new` (prefer `pool[:<pool-id>]` or `domain` for multi-host Shared Drives):
+每个课题一个项目，按资源类型复用清单。算力池用 `labmon queue new pool <list>` 新建并登记，自动生成独立的 `.env`。后续用回执中的 `entry`。
 
 ```bash
 labmon project init <pool[:<id>]|host> <topic>                  # Create project dir and list shared resources
-labmon queue new <pool[:<id>]|domain|host> <list> [--env-from <existing>] [--par N] [--root <dir>] [--project <id>]
+labmon queue new pool <list> [--env-from <existing>] [--par N] [--root <dir>] [--project <id>]
 labmon queue ls --project <id> [--host <host|pool>] [--jobs <list>] [--all] [--full]  # Include completed jobs / show uncut commands
 labmon queue par <pool[:<id>]|domain|host> <list> <N> [--project <id>] [--root <dir>]
 labmon queue add <pool[:<id>]|domain|host> <list> --project <id> --line "name | cmd" [--before <job>]
@@ -40,7 +40,7 @@ labmon worker fit domain <dir> batch.txt --list --project P
 labmon queue par domain batch.txt 3 --project P
 ```
 
-- `pool` 一次选定同盘有权池。跨盘时用 `pool:<id>` 锁定单池，或用 `domain --pools A,B` 选至少两个同盘池。确保代码、数据、环境及状态目录在各池均可用，本机缓存用 `needs=` 准备。`gpus` 是单机卡数，`vram` 是每卡需求。`fit` 按待跑行列各池规格，不保证立即开跑。
+- 跨盘时用 `pool:<id>` 选盘。两种入口都自动联合该盘全部有权池，仅有一个池时后续可自动扩池。指定子集用 `domain --pools A,B`，至少两个同盘池。确保代码、数据、环境及状态目录在各池均可用，本机缓存用 `needs=` 准备。`gpus` 是单机卡数，`vram` 是每卡需求。`fit` 按待跑行列各池规格，不保证立即开跑。
 - 登记已有文件用 `labmon worker add pool <dir> batch.txt --project P`。重试沿用原入口。把空闲的普通清单转成联合清单用 `labmon worker add domain <dir> batch.txt --project P --pools A,B`。有认领或待核验结果时先完成收尾。`worker rm domain <dir> batch.txt --project P` 仅撤登记。
 - `add/par/rm/retry/kill/log` 沿用登记，不再传 `--pools`。用原项目的一条 `labmon wait` 接收提醒，不复制任务、不分池轮询。见[联合清单诊断](alerts.md#联合清单)。
 
@@ -70,6 +70,7 @@ Query `project_root` and `public_root` via `labmon host list --json`. Reference 
   - **Open-source pretrained base weights**: check `$LABMON_PUBLIC/weights/` first; if absent, place them in public `weights/` as below (on cold/hot dual-disk fixed hosts, write to cold disk and symlink `weights/` into the work root). Never point `HF_HOME` or `TORCH_HOME` at `$LABMON_CACHE` (`.tmp/cache`) to store base weights long term.
   - **`datasets/`, `weights/` (static assets)**: write into a sibling `<name>.tmp`, verify integrity, then rename atomically without nesting — on Linux run `mv -Tn <name>.tmp <name> && test ! -e <name>.tmp` (`-T` prevents nesting into an existing directory, `-n` prevents overwriting, and `test ! -e` fails immediately if the target already existed so `.tmp` stays for cleanup; on macOS without `-T`, verify the target does not exist before renaming).
   - **`envs/` (absolute install prefixes)**: **never** create `.tmp` and rename (shebangs and hardcoded prefixes bake `.tmp`). After checking duplicates, reserve atomically with `mkdir envs/<name>` (fails if it exists), build directly at that final path (`uv venv envs/<name>` / `python3 -m venv`), and smoke-test entrypoints. Only run `rm -rf envs/<name>` if this session created the placeholder and creation then failed (for `conda-pack`, extract to the final path and run `conda-unpack`).
+- 仿真和评测的 GB 级逐 step 原始轨迹（`trace.csv`、全量策略调用 JSON）与冗长调试 `.log` 禁止裸写共享盘 `results/`。先写本机 `$LABMON_SCRATCH`，在任务内汇总，只回写紧凑指标。轨迹确需留档时用 `.csv.gz`、压缩的 `.parquet` 或 `.json.gz`。跨实验引用同一份基线轨迹，禁止重复拷贝。
 - **Large intermediate weights on local disk; delete archives after extraction**: write run-then-evaluate intermediate weights, probes, mappers, or ablation checkpoints (> 5–10 GiB per run or > 30 GiB per sweep total) to local `$LABMON_SCRATCH`, evaluate in-job, copy back only metrics and a few representative weights to the Shared Drive, and clean up intermediates. Before launching a batch sweep, run `labmon disk` and verify estimated total output is ≤ 15% of free Shared Drive space. Delete `.tar`/`.zip` archives right after verifying extraction; for > 20 GiB cross-host staging, add an `after=<downstream>` `gpus=0` cleanup row in the same list.
 - **Shared-list local-disk guard**: jobs sent to `pool[:<id>]`/`domain` may land on different physical hosts (and renewals wipe container local disk while `.done` remains on the Shared Drive). Any dependency on local disk or `$LABMON_CACHE` **must declare `needs=<local><primary-copy>` or start with `[ -f path ] || rebuild`**. Bind jobs requiring one machine's unique unrecomputable local files to a single-host list.
 
@@ -137,7 +138,7 @@ Every job must print `PROGRESS k/N` advancing with real steps inside its code (a
 
 - **Heterogeneous routing**: with personal machines, standalone hosts, GPU Pools, and Colab pools available, route by workload per [SKILL.md](SKILL.md#heterogeneous-compute-routing) (CPU-only and small GPU/MPS jobs during pool congestion go to personal/idle standalone hosts; large-VRAM/multi-GPU/heavy Shared Drive runs go to pools), chaining cross-host steps with `after=`.
 - **Append to long-lived lists**: keep adding rows to the matching resource-class list using prefixes like `main_` and `abl_`. Remove obsolete lists with `labmon worker rm`.
-- **Scale concurrency with `par`**: adjust independent jobs via `labmon queue par` instead of splitting lists. Run `labmon worker fit <compute> <dir> <list> --list --project <id>` before new batches, rerun and raise `par` on the shared list when a borrowed host arrives on the same drive (no separate borrowed-host list), and follow `par:` hints directly.
+- **用 `par` 控并发上限**：`par` 只是并发配额上限而非硬塞路数，防爆由显存账本与 GPU 利用率门控（`UTIL_FULL`）兜底。独立、无串行依赖的批次不要保守按“1 卡 1 路”设小，应按总卡数 × 单卡显存可容路数给足宽裕上限（多卡小显存池可设 `8–16` 交由 worker 动态收敛），仅在确需串行或限流时才设小值。新批次先跑 `labmon worker fit <compute> <dir> <list> --list --project <id>`，用 `labmon queue par` 调大而不拆清单；扩成多池或同盘加借用机时同步放大 `par`（不另建借用机清单），并按 `par:` 提示调整。
 - **Check bottlenecks**: if GPUs stay underutilized with pegged cores, raise `cpus=`; if throttled, reduce code threads/workers.
 
 ## Dependencies, gangs, and placeholders

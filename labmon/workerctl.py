@@ -1237,8 +1237,8 @@ def _worker_cmd(hc: dict, user_fence: str | None = None, user_fence_child: bool 
 
 
 def _registration_result(sub: str, h: dict, hid: str, args: list[str], expect_project: bool, rc: int, out: str) -> tuple[int, str]:
-    if sub == "add" and rc and "unrecognized arguments: --auto-expand" in out:
-        return rc, "代办程序不支持自动选池，请管理员升级 worker 后重试"
+    if sub == "add" and rc and "unrecognized arguments: --no-move" in out:
+        return rc, "代办程序不支持安全登记，请管理员升级 worker 后重试"
     if expect_project and rc != 0 and "unrecognized arguments: --expect-project" in out:
         return rc, "这台主机的 worker 还不支持按项目核对登记，请让管理员更新 worker 后再试"
     if sub == "rm" and rc == 0 and len(args) == 2:
@@ -1412,7 +1412,7 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
     extra = " ".join(shlex.quote(a) for a in args) + (f" --gpus {shlex.quote(gpus)}" if gpus else "")
     extra += " --idle" if opts.pop("idle", False) else ""
     extra += " --per-host-ready" if opts.pop("per_host_ready", False) else ""
-    extra += " --auto-expand" if opts.pop("auto_expand", False) else ""
+    extra += " --no-move" if opts.pop("no_move", False) else ""
     extra += " --list" if opts.pop("list", False) else ""    # fit --list（#35 B）：位置参数是 ROOT JOBS，hosts 是看哪几台
     extra += " --cache" if opts.pop("cache", False) else ""
     extra += " --scratch" if opts.pop("scratch", False) else ""
