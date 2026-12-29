@@ -127,7 +127,7 @@ def plan_for(job, policy_data):
         return dict(version=1, mode="legacy" if required else "unavailable")
     plan = dict(version=1, mode="auto", pull=opts.get("pull") != "none",
                 relative_dir=opts.get("drive") or "projects/" + job["project"],
-                binding_id=binding["binding_id"], binding_generation=binding["binding_generation"])
+                binding_id=binding["binding_id"], binding_generation=binding["binding_generation"], folder_id=binding["folder_id"])
     if public:
         plan.update(public=DS.public_assets(public)[:], public_binding=DS.public_binding(binding["public_binding"]),
                     public_generation=binding["public_generation"])
@@ -184,7 +184,8 @@ def ready(binding):
 
 
 def matches(plan, binding):
-    return bool(ready(binding) and all(binding[k] == plan.get(k) for k in ("binding_id", "binding_generation")))
+    return bool(ready(binding) and plan.get("folder_id", binding["folder_id"]) == binding["folder_id"]
+                and all(binding[k] == plan.get(k) for k in ("binding_id", "binding_generation")))
 
 
 def valid_start(conn, pid, card):
@@ -236,13 +237,17 @@ def _project(row, viewer):
         view["confirmed_at"] = result.get("updated_at")
     private = (user.lower() == viewer.lower() and matches(plan, dict(binding_id=bid, binding_generation=gen,
                                                                      folder_id=fid, state=shared)))
-    if private and state == "confirmed":
+    if private and jid is not None and state == "confirmed":
         link = web_link(result["folder_id"])
         view.update(relative_dir=f"{plan['relative_dir']}/runs/{jid}", folder_id=result["folder_id"],
                     webViewLink=link, web_url=link, generation=result["generation"], run_id=iid,
                     fetch_command=shlex.join(["labmon", "colab", "drive", "fetch", pid, "--project", project,
                                               "--job", str(jid), "--attempt-id", aid, "--dst", "./results"]))
     return dict(job_id=jid, attempt_id=aid, pool_id=pid, drive_result=view)
+
+
+# 仅交付投影回读原编号。当前队列仍须通过外键和 current_attempt_id 核对。
+_RESULT_JOB_ID = "COALESCE(a.job_id, CASE WHEN json_valid(a.meta_json) THEN json_extract(a.meta_json,'$.origin_job_id') END)"
 
 
 def results(project, viewer, *, attempts=(), pool=None, job_id=None, attempt_id=None, current=False, history=False):
@@ -259,7 +264,7 @@ def results(project, viewer, *, attempts=(), pool=None, job_id=None, attempt_id=
     if current:
         clause += " AND EXISTS (SELECT 1 FROM colab_jobs j WHERE j.job_id=a.job_id AND j.current_attempt_id=a.attempt_id)"
     if pool:
-        clause += " AND a.pool_id=? AND a.job_id=? AND lower(a.submitted_by)=?"
+        clause += f" AND a.pool_id=? AND {_RESULT_JOB_ID}=? AND lower(a.submitted_by)=?"
         args.extend([pool, job_id, user.lower()])
         if attempt_id:
             clause += " AND a.attempt_id=?"
@@ -275,8 +280,8 @@ def results(project, viewer, *, attempts=(), pool=None, job_id=None, attempt_id=
     with DB.colab_read_conn() as conn:
         if conn is None or not DB._has_table(conn, "colab_drive_shares"):
             return {}
-        rows = conn.execute("""
-            SELECT a.attempt_id,a.job_id,a.pool_id,a.project,a.submitted_by,a.instance_id,a.status,a.meta_json,
+        rows = conn.execute(f"""
+            SELECT a.attempt_id,{_RESULT_JOB_ID},a.pool_id,a.project,a.submitted_by,a.instance_id,a.status,a.meta_json,
                    s.binding_id,s.generation,s.state,s.folder_id,m.user,a.host_id,a.job_name
             FROM colab_attempts a
             LEFT JOIN colab_drive_shares s ON s.pool_id=a.pool_id AND s.user=a.submitted_by
@@ -320,8 +325,8 @@ def delivery_alerts(project, viewer):
     with DB.colab_read_conn() as conn:
         if conn is None or not DB._has_table(conn, "colab_drive_shares"):
             return {}
-        rows = conn.execute("""
-            SELECT a.attempt_id,a.job_id,a.job_name,a.meta_json
+        rows = conn.execute(f"""
+            SELECT a.attempt_id,{_RESULT_JOB_ID},a.job_name,a.meta_json
               FROM colab_attempts a JOIN colab_pool_members m
                 ON m.pool_id=a.pool_id AND lower(m.user)=lower(a.submitted_by)
              WHERE a.project=? AND lower(a.submitted_by)=? AND a.meta_json LIKE '%"drive_result"%'

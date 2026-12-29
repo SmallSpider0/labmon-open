@@ -408,6 +408,11 @@ def _build_kill_stages(stage: str, *, release: bool) -> dict[str, Any]:
     }
 
 
+def attempt_origin(job_id: int, lease_id: str) -> dict[str, Any]:
+    """队列行可删除，物理租约的当前槽也会变化。签发时固定本次执行的来源。"""
+    return dict(origin_job_id=job_id, origin_lease_id=lease_id)
+
+
 def record_attempt_start(
     pool_id: str,
     project: str,
@@ -503,6 +508,7 @@ def record_attempt_start(
                 raise ColabPoolError(409, f"任务 {job_name} 当前状态为 {jrow[2]}，不能启动新尝试")
 
             _max_c, reuse_lid = _check_pool_capacity_in_tx(conn, pid, host_id, now, allow_upgrade_idle_host=True)
+            meta.update(attempt_origin(job_id, reuse_lid or lid))
             try:
                 conn.execute(
                     "INSERT INTO colab_attempts(attempt_id, job_id, pool_id, project, jobs_name, job_name, "

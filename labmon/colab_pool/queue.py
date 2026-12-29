@@ -422,6 +422,19 @@ def queue_add(
     }
 
 
+def _preserve_delivery_ids(conn, ids):
+    """只从尚存的外键补齐旧版自动同步计划。旧库和备份均升级后可删。"""
+    qs = ",".join("?" for _ in ids)
+    rows = conn.execute(f"""SELECT attempt_id,job_id,meta_json FROM colab_attempts
+                            WHERE job_id IN ({qs}) AND meta_json NOT LIKE '%"origin_job_id"%'""", ids)
+    updates = []
+    for aid, jid, raw in rows:
+        meta = _json_loads_dict(raw)
+        if (meta.get("drive_plan") or {}).get("mode") == "auto":
+            updates.append((_json_dumps(dict(meta, origin_job_id=jid)), aid))
+    conn.executemany("UPDATE colab_attempts SET meta_json=? WHERE attempt_id=?", updates)
+
+
 def queue_rm(
     who: Actor | None,
     project: str,
@@ -501,6 +514,7 @@ def queue_rm(
         if not dry_run:
             # 物理删除 colab_jobs 行；colab_attempts.job_id 为 ON DELETE SET NULL，执行历史与未结算账本完整保留
             qs = ",".join("?" for _ in ordered_targets)
+            _preserve_delivery_ids(conn, [by_name[n]["job_id"] for n in ordered_targets])
             conn.execute(f"DELETE FROM colab_jobs WHERE queue_id = ? AND name IN ({qs})", [qid, *ordered_targets])
             rem_ids = [r["job_id"] for r in existing if r["name"] not in targets]
             _reindex_positions(conn, qid, rem_ids)

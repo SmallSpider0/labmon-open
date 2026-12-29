@@ -243,7 +243,7 @@
 | 231 | Colab 池并发探测 | `colab_cli.classify_error`、`colab_pool/grab.py` | [→](concepts/colab.md#c231) |
 | 232 | Colab 供给侧四层鲁棒 | `colab_pool/guard.py`、`colab_vm_guard.py`、`colab.js:colabSupplyMeta` | [→](concepts/colab.md#c232) |
 | 233 | Colab 池成员邀请确认制 | `colab_pool/sharing.py`、`colab.js`（`colabDriveSetupMeta`、`colabDriveShareMeta`） | [→](concepts/colab.md#c233) |
-| 234 | Colab 池三段 Drive 同步与回执确认 | `colab_pool/drive_plan.py`、`colab_pool.sync.exchange`、`ColabHostDaemon._apply_sync_reply`、`AutoSync.reconcile` | [→](concepts/colab.md#c234) |
+| 234 | Colab 池三段 Drive 同步与回执确认 | `drive_plan.py`、`attempts.attempt_origin`、`sync._assignment_plan`、`AutoSync._authorization_failure` | [→](concepts/colab.md#c234) |
 | 235 | 全站唯一共用可拖动时间轴组件与统一抢卡巡检间隔 | `common.js`，公共样式 `overview.css` | [→](concepts/ui.md#c235) |
 | 236 | 全站唯一 4 档浅深主题控制器 | `common.js`，首屏防闪白内联 `<script id="theme-init">`，样式驱动 `:root[data-theme="dark"]` + 无 JS 降级 | [→](concepts/ui.md#c236) |
 | 237 | 离线测试运行器 | `tests/run.py`、`tests/sizes.py`、`tools/local_slot_pool.py` | [→](concepts/core.md#c237) |
@@ -271,7 +271,7 @@
 - 旧 worker 无 `fair_scope1` 时不启用互通。旧 `current`、单元回执和四、五、八项 `share.run` 缺资格时，只认能确认的普通项目。旧池未写代次只匹配无代次历史。全部写端升级、旧任务结束且历史退出 30 天窗口后可删资格回退。存量池补齐代次并度过历史窗口后可删无代次匹配。
 - 旧池编辑器和锚定主机省略默认权重，写回保留管理员已设的 1。两处编辑器均能显式区分 1 和移除后可删 `preserve_ones`。
 
-- 旧 `usage.jsonl` 缺 `pool`，无法还原开跑时归属。`Worker.hist_share` 在池内仅接纳当前成员主机近 7 天的缺键行，按任务结束时刻到期。最后一个旧写端退出满 7 天后可删池内缺键回退。池外继续接纳缺键和空值。旧同伴快照缺 `share.pool` 时按主机范围判定，全部升级且旧快照过期后可删该回退。
+- 旧 `usage.jsonl` 缺 `pool` 时，`Worker.hist_share` 池内仅接纳当前成员机近 7 天缺键行，池外仍接纳。旧写端退出满 7 天后可删。旧同伴快照缺 `share.pool` 按主机范围判，升级并过期后可删。
 
 - 旧供给端在开卡成功后先记 `origin_op_id`，再查端点。`ProviderLocalState._load` 将仍在途的同一操作的无端点记录还原为 `cli_succeeded`，等完整列表确权。旧申请全部结清且备份过期后可删此分支。
 
@@ -293,8 +293,9 @@
 - 只读备机可能仍为 SQLite v5/v6。`queue_ls` 经 `store.has_queue_gpu` 投影空默认值，所有备机与可恢复备份升级到 v7 后可删缺列分支。
 
 - `model._norm_colab_grab` 处理 Colab 旧池 `:hm`、`-hm` 的冷却、瞬态计数和资格限制。G4、H100 因误传 `--high-mem` 丢弃旧键，保留原有 `:std`。L4、v5e1、v6e1 并入 `:std`，冷却取较晚时刻，计数取较大值。各池写回新键且旧申请全部结案后可删。
-- Colab 历史落盘池 `provider_state.grab.concurrency_mode` 可能存有旧值 `"manual"` 或缺失。`colab_pool.model._norm_colab_grab` 加载时统一规范为 `"auto"`，`_concurrency_summary` 暂固定输出 `"auto"` 作只读兼容，写接口拒绝 `"manual"` 等非 `"auto"` 值（省略或 `"auto"` 等价）。存量池全部写回 `"auto"` 且外部只读调用方不再依赖该字段后可删。
+- 旧 `provider_state.grab.concurrency_mode` 兼容 `"manual"`/缺失：`_norm_colab_grab` 规范为 `"auto"`，只读暂输出 `"auto"`，写拒非 `"auto"`。存量写回且外部不再依赖后可删。
 - 旧版单槽 Guard 的 `cancelled_prepares` 只存尝试号。`_cancel_prepare` 首次写入时转为按代记录，旧实例全部换租后可删列表转换。
+- 旧自动同步计划缺原任务号时，`queue._preserve_delivery_ids` 删队前从外键补齐；单槽核租约指向，拼卡核槽租约；缺目录号仍核绑定代次。旧尝试结清、迁移完且不恢复旧备份后可删。
 - Colab 旧账缺原始在线实例采样。`billing._replay_windows` 跳过这类窗口，避免用当前实例追溯历史。旧窗口全部早于活动尝试后可删。
 - `failures.remember` / `_bind_legacy_failures` 为裸键和无目录时间键保存清单、任务、目录和标记证据。旧裸键还要求失败行唯一，已知清单不按车道编号或同名任务回退。精确时间直接比对，旧探针校时舍入每侧最多 0.05 秒。旧时间键按截断的秒区间匹配。裸键缺标记时间且两次日志结束秒相同时，兼容同秒写标记或标记先于日志不超过一秒。`failure_aliases` 把迟到回执归到原事件，`failure_migrations` 随渠道回收。旧快照和等待状态迁完、旧探针全部退出后可删上述兼容。
 

@@ -468,6 +468,7 @@ Schema v10 新增 `colab_public_submissions`。池配置的 `provider_state.publ
     }
     ```
   - `drive_result.state` 取 `off`、`preparing`、`running`、`pushing_ckpt`、`finalizing`、`pushing_out`、`rescuing`、`expired`、`not_started`、`confirmed`；异常态附 `error_code`（默认 `prepare_failed` / `result_unconfirmed` / `drive_auth_expired` 等）。
+  - 计算结束后，移除队列中的任务不取消正在回传或抢救的结果。用原 `job_id` 和 `attempt_id` 查询交付，同名重提会分配新编号。原编号已丢失的历史尝试无法续传。
   - **严格按查看者与绑定裁剪**：仅任务提交者本人且仍为当前正式池成员、目录绑定及代次一致且 `state === "confirmed"` 时，才附带 `relative_dir`/`folder_id`/`webViewLink`（同 `web_url`）/`generation`/`run_id`/`fetch_command`；其他有权查看任务的成员或管理员最多可见状态、时间或错误码；公共快照与等待游标绝不写入目录链接，`/api/wait` 去重键区分用户、项目与池/绑定签名。
   - `labmon wait --job` 独立保留计算状态 `st`（`done`/`failed`/`voided` 均可交付成功）：计算结束但交付处于 `preparing`/`pushing_ckpt`/`finalizing`/`pushing_out`/`rescuing` 时 `final=false` 继续等待；确认交付后直接打印 `fetch_command` 与 `webViewLink`；交付 `expired` 退出码返回 `1`；定向告警仅发给本人（`drive:<attempt_id>:<rescuing|expired>`）。
 - **成员本机 AI 优先推拉 CLI（看板零文件中转，纯 Python Drive OAuth）**：

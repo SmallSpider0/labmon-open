@@ -18,7 +18,7 @@ from ..records import log_events
 from . import drive_plan as DP
 from .schedule import _QueueRound, fits_lifetime, packing_history, packing_room, refine_adopted_birth, session_born_at
 from .attempts import (
-    start_excluded, record_stage, unstarted_job, settle_unstarted, confirm_cleanup, _worker_terminal, capture_attempt_tail, finish_cleanup,
+    attempt_origin, start_excluded, record_stage, unstarted_job, settle_unstarted, confirm_cleanup, _worker_terminal, capture_attempt_tail, finish_cleanup,
     may_have_started, _mark_card_resetting_in_tx, _check_pool_capacity_in_tx, _enter_releasing_in_tx, _expire_stale_leases_committed,
     _extract_ephemeral_job_log, _save_tail_in_tx, _sync_lease_scope_aid, _is_project_archived, _job_matches_card,
     _warm_jobs_in_conn, _job_schedulable_in_conn, _online_pool_agent_host, _prefetch_board_deps_for_pool,
@@ -421,11 +421,13 @@ def _bind_active_attempt_in_tx(
     conn: sqlite3.Connection,
     attempt: _Attempt,
     now: float,
-    active_meta: str,
+    meta: dict[str, Any],
     reuse_lid: str | None,
     new_lid: str | None,
     *, append_to: str | None = None,
 ) -> str:
+    lid = append_to or reuse_lid or new_lid or f"lease-{uuid.uuid4().hex[:12]}"
+    active_meta = _json_dumps(dict(meta, **attempt_origin(attempt.job_id, lid)))
     conn.execute(
         "INSERT INTO colab_attempts(attempt_id, job_id, pool_id, project, jobs_name, job_name, "
         "host_id, instance_id, submitted_by, status, start_ts, meta_json) "
@@ -435,14 +437,12 @@ def _bind_active_attempt_in_tx(
     if append_to:
         return append_to
     if reuse_lid is not None:
-        lid = reuse_lid
         conn.execute(
             "UPDATE colab_leases SET project = ?, job_id = ?, attempt_id = ?, instance_id = COALESCE(?, instance_id), "
             "holder = ?, heartbeat_at = ?, meta_json = ? WHERE lease_id = ? AND state = 'active'",
             (attempt.project, attempt.job_id, attempt.attempt_id, attempt.instance_id, attempt.submitted_by, now, active_meta, lid),
         )
     else:
-        lid = new_lid if new_lid is not None else f"lease-{uuid.uuid4().hex[:12]}"
         conn.execute(
             "INSERT INTO colab_leases(lease_id, pool_id, project, job_id, attempt_id, host_id, "
             "instance_id, holder, state, acquired_at, heartbeat_at, meta_json) "
@@ -484,9 +484,7 @@ def _bind_launched_attempt_in_tx(
         if raw and (plan := _json_loads_dict(raw[0]).get("drive_plan")):
             att_meta_d["drive_plan"] = plan
     att_meta_d.update(slot_resources(pj["hints"]))
-    active_meta = _json_dumps(att_meta_d)
-    lid = _bind_active_attempt_in_tx(conn, attempt, now, active_meta, reuse_lid, None)
-    return lid
+    return _bind_active_attempt_in_tx(conn, attempt, now, att_meta_d, reuse_lid, None)
 
 
 def _commit_launching_card_running_in_tx(
@@ -1582,7 +1580,7 @@ def _reuse_attempt_meta_in_tx(
     eff_tm: float | None,
     max_cu_v: float | None,
     res_cu: float,
-) -> tuple[str, bool, int, bool, str]:
+) -> tuple[str, bool, int, bool, dict[str, Any]]:
     accel = str(card.get("accel") or (ep_host.get("accel") if ep_host else None) or "CPU")
     hm = bool(card.get("high_mem"))
     cu_r, cu_src = _resolve_effective_cu_rate(accel, cu_rate=(ep_host.get("cu_rate") if ep_host else None))
@@ -1604,8 +1602,7 @@ def _reuse_attempt_meta_in_tx(
     if res_cu > 0.0:
         att_meta["reserved_cu"] = res_cu
     att_meta.update(slot_resources(sched_job["hints"]))
-    meta_s = _json_dumps(att_meta)
-    return accel, hm, lease_gen, req_drive, meta_s
+    return accel, hm, lease_gen, req_drive, att_meta
 
 
 def _append_target(conn, pid, grab, card, now, lease_id, instance_id):
@@ -1718,11 +1715,11 @@ def append_slot_in_tx(conn, pid, grab, card, job_id, now, *, attempt_id, lease_i
             conn.execute("UPDATE colab_attempts SET meta_json=? WHERE attempt_id=?", (_json_dumps(am), aid))
     conn.execute("UPDATE colab_leases SET meta_json=?, heartbeat_at=? WHERE lease_id=?", (_json_dumps(meta), now, lease_id))
     attempt = _Attempt(pid, attempt_id, job_id, job["project"], job["jobs_name"], job["job_name"], hid, instance_id, job["submitted_by"])
-    _, _, _, required, raw = _reuse_attempt_meta_in_tx(conn, pid, card, meta, attempt_id, job, timeout, limit, limit or 0)
+    _, _, _, required, am = _reuse_attempt_meta_in_tx(conn, pid, card, meta, attempt_id, job, timeout, limit, limit or 0)
     gen = max(c.get("lease_gen") or 1 for c in card_slots(card)) + 1
-    am = dict(_json_loads_dict(raw), shared=True, lease_id=lease_id, lease_gen=gen)
+    am.update(shared=True, lease_id=lease_id, lease_gen=gen)
     _fill_reservation(am, request)
-    _bind_active_attempt_in_tx(conn, attempt, now, _json_dumps(am), None, None, append_to=lease_id)
+    _bind_active_attempt_in_tx(conn, attempt, now, am, None, None, append_to=lease_id)
     if not card.get("slot_states"):
         card["slot_batch"] = True
         card["slot_states"] = [dict(card, shared_slot=True)]
@@ -1847,10 +1844,10 @@ def _reserve_online_warm_card_reuse_in_tx(
     if not _claim_queued_job_in_tx(conn, aid, hid, jid, now):
         return {"bound": False, "reason": "任务状态并发变更"}
 
-    accel, hm, lease_gen, req_drive, meta_s = _reuse_attempt_meta_in_tx(conn, pid, card, ep_host, aid, sched_job, eff_tm, max_cu_v, res_cu)
+    accel, hm, lease_gen, req_drive, attempt_meta = _reuse_attempt_meta_in_tx(conn, pid, card, ep_host, aid, sched_job, eff_tm, max_cu_v, res_cu)
     card.update(require_drive_sync=req_drive, result_state="unknown")
     attempt = _Attempt(pid, aid, jid, proj, sched_job["jobs_name"], jname, hid, iid, sub)
-    lid = _bind_active_attempt_in_tx(conn, attempt, now, meta_s, reuse_lid, lid)
+    lid = _bind_active_attempt_in_tx(conn, attempt, now, attempt_meta, reuse_lid, lid)
 
     _absorb_grabs_in_tx(grab, now, replaced_tasks, sname, unpolled_replaceable, online=True)
 

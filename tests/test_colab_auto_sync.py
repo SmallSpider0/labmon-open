@@ -412,6 +412,16 @@ class PoolFlow(MediumTest):
         job, = reply["sync_assignments"]
         self.assertEqual((job["session_name"], job["drive_stage"]), (self.name, "preparing"))
 
+    def assert_origin(self, job):
+        with DB.colab_read_conn() as conn:
+            raw, = conn.execute("SELECT meta_json FROM colab_attempts WHERE attempt_id=?", (job["attempt_id"],)).fetchone()
+        meta = json.loads(raw)
+        self.assertEqual((meta["origin_job_id"], meta["origin_lease_id"]), (job["job_id"], job["lease_id"]))
+
+    def test_direct_attempt_origin(self):
+        job = CLP.record_attempt_start(self.pid, self.proj, "jobs.txt", "train", host_id="test-host", t=self.now)
+        self.assert_origin(job)
+
     def test_cold(self):
         self.reserve(hot=False)
         job, = self.exchange()
@@ -431,6 +441,7 @@ class PoolFlow(MediumTest):
         active, = self.exchange()
         self.assertEqual(active["drive_stage"], "running")
         self.assertEqual(active["attempt_id"], job["attempt_id"])
+        self.assert_origin(active)
 
     def test_shrink_after_cold_input_ready(self):
         self.reserve(hot=False)
@@ -863,6 +874,157 @@ class PoolFlow(MediumTest):
         self.transaction(lambda conn, g, c: conn.execute("DELETE FROM colab_pool_members WHERE user=?", (self.member.name,)))
         self.assertNotIn("fetch_command", json.dumps(U.view(self.member, snap)))
         self.assertNotIn("private-folder", json.dumps(DP.attach_history(snap, self.member)))
+
+    def pushing_delivery(self):
+        _, job = self.prepared()
+        self.report(job, warm_state="busy", stage="running", guard_state="active", drive_stage="running")
+        self.now += 3
+        CLP.record_attempt_finish(job["attempt_id"], status="failed", rc=7, t=self.now)
+        self.transaction(lambda conn, g, card: leases._mark_card_resetting_in_tx(conn, card, hid=self.name, now=self.now))
+        job, = self.exchange()
+        for stage in ("finalizing", "pushing_out"):
+            self.report(job, warm_state="resetting", stage="exited", result_state="pending", drive_stage=stage)
+            job, = self.exchange()
+            self.assertEqual(job["drive_stage"], stage)
+        return job
+
+    def remove_and_readd(self, job):
+        CLP.queue_rm(self.member, self.proj, self.pid, "jobs.txt", ["train"], t=self.now)
+        with DB.colab_read_conn() as conn:
+            self.assertIsNone(conn.execute("SELECT job_id FROM colab_attempts WHERE attempt_id=?",
+                                           (job["attempt_id"],)).fetchone()[0])
+        new = CLP.queue_add(self.member, self.proj, self.pid, "jobs.txt", ["train|echo new"], t=self.now)
+        self.assertNotEqual(new["job_ids"]["train"], job["job_id"])
+        return new["job_ids"]["train"]
+
+    def test_removed_delivery(self):
+        from labmon.colab_auto_sync import AutoSync
+        job = self.pushing_delivery()
+        local = dict(instance_id=job["instance_id"], launch_op_id=job["vm_launch_op_id"])
+        host = SimpleNamespace(reconciled=True, stop_ev=Event(), pool_id=self.pid, sharing=SimpleNamespace(runtime=None),
+                               _session_cards=lambda: {}, _is_owned_locally=lambda *args: True,
+                               state=SimpleNamespace(managed_sessions=lambda: {self.name: local},
+                                                     note_managed_session=lambda name, fields: local.update(fields)))
+        engine = AutoSync(host)
+        self.addCleanup(engine.pool.shutdown)
+        live = [dict(name=self.name, endpoint=job["endpoint"])]
+        engine.reconcile([job], live)
+        active = engine.current[self.name]
+        new_id = self.remove_and_readd(job)
+        self.assert_origin(job)
+        engine.reconcile(self.exchange(), live)
+        self.assertTrue(engine._authorized(active))
+        self.report(job, warm_state="resetting", stage="exited", guard_state="rescuing",
+                    drive_stage="rescuing", rescue_hard_rem_s=100, result_state="failed")
+        retry, = self.exchange()
+        self.assertEqual(retry["drive_stage"], "rescuing")
+        self.assertEqual(retry["job_id"], job["job_id"])
+        engine.reconcile([retry], live)
+        self.assertTrue(engine._authorized(active))
+        result = dict(active, final_ok=True, marker="SYNC_OUT_OK", stage="ok", run_id=active["instance_id"],
+                      member_folder_id=active["folder_id"], folder_id="result", generation="g", final_gen="f")
+        engine._save_output(active, result, self.fail)
+        receipt, = engine.receipts()
+        self.assertEqual(receipt["state"], "verified")
+        verified, = self.exchange(receipt)
+        self.assertEqual(verified["verified"], engine.proof(receipt))
+        self.assertNotEqual(self.result_state(job), "confirmed")
+        self.report(job, warm_state="warm_idle", stage="cleaned", guard_state="idle",
+                    result_state="confirmed", drive_stage="confirmed")
+        self.assertEqual(self.result_state(job), "confirmed")
+        rows = DP.results(self.proj, self.member, pool=self.pid, job_id=job["job_id"])
+        row = rows[job["attempt_id"]]
+        self.assertEqual(row["job_id"], job["job_id"])
+        self.assertIn(f"--job {job['job_id']} ", row["drive_result"]["fetch_command"])
+        self.assertFalse(DP.results(self.proj, self.member, pool=self.pid, job_id=new_id))
+        with DB.colab_read_conn() as conn:
+            self.assertEqual(tuple(conn.execute("SELECT status,current_attempt_id FROM colab_jobs WHERE job_id=?",
+                                                (new_id,)).fetchone()), ("queued", None))
+
+    def assert_denied(self, reason):
+        with self.assertLogs(sync.__name__, level="DEBUG") as logs:
+            self.assertFalse(self.exchange())
+        self.assertEqual(logs.records[-1].getMessage(), "同步未授权 reason=" + reason)
+
+    def test_legacy_delivery_keeps_link_before_delete(self):
+        job = self.pushing_delivery()
+        def legacy(meta):
+            meta.pop("origin_job_id")
+            meta.pop("origin_lease_id")
+            meta["drive_plan"].pop("folder_id")
+            return True
+        with DB.colab_write_tx("还原旧同步计划") as conn:
+            sync._update_attempt_meta_in_tx(conn, job["attempt_id"], legacy)
+        self.remove_and_readd(job)
+        self.assertEqual(self.exchange(), [job])
+        with DB.colab_write_tx("旧租约不再指向本次尝试") as conn:
+            conn.execute("UPDATE colab_leases SET attempt_id=NULL WHERE lease_id=?", (job["lease_id"],))
+        self.assert_denied("identity_mismatch")
+
+    def test_removed_delivery_permissions(self):
+        self.remove_and_readd(self.pushing_delivery())
+        for change in ("generation=generation+1", "binding_id='other'", "folder_id='other'", "state='revoked'"):
+            with self.subTest(change=change):
+                with DB.colab_write_tx("更换目录绑定") as conn:
+                    conn.execute(f"UPDATE colab_drive_shares SET {change} WHERE user=?", (self.member.name,))
+                self.assert_denied("binding_changed")
+                with DB.colab_write_tx("还原目录绑定") as conn:
+                    conn.execute("""UPDATE colab_drive_shares SET generation=1,binding_id='bind',folder_id='home',
+                                    state='shared' WHERE user=?""", (self.member.name,))
+                self.assertTrue(self.exchange())
+        with DB.colab_write_tx("撤销成员") as conn:
+            conn.execute("DELETE FROM colab_pool_members WHERE pool_id=? AND user=?", (self.pid, self.member.name))
+        self.assert_denied("member_revoked")
+
+    def test_removed_delivery_requires_origin_and_exit(self):
+        job = self.pushing_delivery()
+        new_id = self.remove_and_readd(job)
+        self.transaction(lambda db, grab, card: card.update(compute_state="running"))
+        self.assert_denied("job_deleted")
+        self.transaction(lambda db, grab, card: card.update(compute_state="ended", job_id=new_id))
+        self.assert_denied("identity_mismatch")
+        self.transaction(lambda db, grab, card: card.update(job_id=job["job_id"]))
+        with DB.colab_write_tx("模拟旧尝试缺少原编号") as conn:
+            sync._update_attempt_meta_in_tx(conn, job["attempt_id"], lambda meta: bool(meta.pop("origin_job_id")))
+        self.assert_denied("origin_job_missing")
+        self.assertFalse(DP.results(self.proj, self.member, pool=self.pid, job_id=job["job_id"]))
+
+    def test_removed_delivery_fences(self):
+        job = self.pushing_delivery()
+        self.remove_and_readd(job)
+        card = self.saved_card()
+        for field, wrong in (("reset_attempt_id", "other"), ("reset_lease_id", "other"),
+                             ("instance_id", "other"), ("project", "other"), ("host_id", "other")):
+            with self.subTest(field=field):
+                self.transaction(lambda db, grab, slot: slot.update({field: wrong}))
+                self.assert_denied("identity_mismatch")
+                self.transaction(lambda db, grab, slot: slot.update({field: card[field]}))
+        self.assertTrue(self.exchange())
+        self.now = guard.delivery_deadline(card)
+        self.assert_denied("deadline_expired")
+
+    def test_preparing_requires_queue_row(self):
+        for hot in (True, False):
+            if not hot:
+                self.setup_pool()
+            self.reserve(hot=hot)
+            job, = self.exchange()
+            with self.assertRaises(CLP.ColabPoolError):
+                CLP.queue_rm(self.member, self.proj, self.pid, "jobs.txt", ["train"], t=self.now)
+            # 正常删队会拒绝启动中的任务，直接制造外键置空验证同步层自己的门禁。
+            with DB.colab_write_tx("模拟启动中队列行丢失") as conn:
+                conn.execute("DELETE FROM colab_jobs WHERE job_id=?", (job["job_id"],))
+            self.assert_denied("job_deleted")
+
+    def test_running_requires_current_attempt(self):
+        _, job = self.prepared()
+        self.report(job, warm_state="busy", stage="running", guard_state="active", drive_stage="running")
+        with DB.colab_write_tx("模拟任务状态错位") as conn:
+            conn.execute("UPDATE colab_jobs SET status='failed' WHERE job_id=?", (job["job_id"],))
+        self.assert_denied("job_state_ineligible")
+        with DB.colab_write_tx("模拟当前尝试错位") as conn:
+            conn.execute("UPDATE colab_jobs SET status='running',current_attempt_id=NULL WHERE job_id=?", (job["job_id"],))
+        self.assert_denied("identity_mismatch")
 
     def confirm_delivery(self, job):
         aid = job["attempt_id"]
@@ -1721,6 +1883,41 @@ class ManagedSession(MediumTest):
         self.assertIn("step=guard_verify", str(self.messages.call_args_list))
         self.assertFalse(self.engine.receipts())
         self.assertNotIn("delivery_accepted", G.read_guard_state(self.guard))
+
+    def test_output_authorization_reasons(self):
+        from labmon.colab_auto_sync import _SyncLog
+        job = dict(self.job, drive_stage="pushing_out", _grant=object(), deadline=time.monotonic()+60)
+        result = dict(final_ok=True, folder_id="result", generation="g")
+        fresh = dict(job, sync_mode="auto", compute_state="ended", final_gen="f",
+                     receipt=dict(result, job_id=job["job_id"]))
+        log = _SyncLog(job, 1)
+        for reason, change in (
+            ("unreconciled", lambda: setattr(self.host, "reconciled", False)),
+            ("provider_stopping", self.host.stop_ev.set),
+            ("grant_missing", self.engine.current.clear),
+            ("deadline_expired", lambda: self.engine.current[self.name].update(deadline=0)),
+            ("grant_replaced", lambda: self.engine.current[self.name].update(_grant=object())),
+            ("grant_changed", lambda: self.engine.current[self.name].update(binding_id="changed")),
+        ):
+            def revoke_during_probe(*args, **kwargs):
+                change()
+                return fresh
+
+            with self.subTest(reason=reason), patch("labmon.colab_host._host_log") as messages:
+                self.host.reconciled = True
+                self.host.stop_ev.clear()
+                self.engine.current[self.name] = dict(job)
+                self.assertTrue(self.engine._authorized(job))
+                self.engine._save_output(job, result, revoke_during_probe, log)
+                self.assertFalse(self.engine._authorized(job))
+                self.assertEqual(self.engine._authorization_failure(job), reason)
+                self.engine._save_output(job, result, self.fail, log)
+                self.assertFalse(self.engine._receipt(job, "verified", log=log))
+                self.assertFalse(self.engine.receipts())
+                self.assertEqual(messages.call_count, 3)
+                for call in messages.call_args_list:
+                    self.assertIn("step=verify_skip", call.args[0])
+                    self.assertTrue(call.args[0].endswith("reason=" + reason))
 
     def test_revoked_after_upload(self):
         def revoked(action, cfg, **kwargs):
