@@ -12,7 +12,6 @@ import importlib.util
 import io
 import json
 import os
-import shutil
 import socket
 import sys
 import tempfile
@@ -49,15 +48,11 @@ def closed_port() -> int:
 # 客户端构造请求头时，源码版 dist.version() 首次取版本会调用 Git。尺寸不能依赖缓存命中。
 class _Base(LargeTest):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.d = Path(self.tmp.name).resolve()
-        self.env = mock.patch.dict(os.environ, {"LABMON_STATE": str(self.d / "state"), "LABMON_HOSTS": NO_HOSTS, "LABMON_LAN": "on",
-                                                "LABMON_CLIENT": str(self.d / "client.toml"), "LABMON_TOKEN": "t0k"})
-        self.env.start()
-
-    def tearDown(self):
-        self.env.stop()
-        self.tmp.cleanup()
+        self.d = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.dict(os.environ, {
+            "LABMON_STATE": str(self.d / "state"), "LABMON_HOSTS": NO_HOSTS, "LABMON_LAN": "on",
+            "LABMON_CLIENT": str(self.d / "client.toml"), "LABMON_TOKEN": "t0k",
+        }))
 
     def servers(self, *urls):
         (self.d / "client.toml").write_text("".join(f'[[servers]]\nurl = "{u}"\n' for u in urls))
@@ -848,6 +843,36 @@ class BoardTest(_Base):
             client.call("POST", "/api/wait", {"project": "nope", "hold": 0}, idem=True)
         self.assertEqual(e.exception.code, 404)
 
+    def test_board_waits_for_delivery_before_cleanup(self):
+        # 客户端已收到告警，让同一请求线程直到停服才提交回执。
+        entered = threading.Event()
+        handler = None
+        commit = W.commit_delivery
+        sf = W.state_file(PJ.out_dir("p1"))
+
+        def delayed_commit(*args, **kwargs):
+            nonlocal handler
+            handler = threading.current_thread()
+            entered.set()
+            if srv.shutdown_ev.wait(5) and self.d.is_dir():
+                commit(*args, **kwargs)
+
+        def check_closed():
+            if handler is None:  # 启动或请求失败时保留原始错误。
+                return
+            self.assertTrue(self.d.is_dir(), "停服前已删除项目目录")
+            self.assertFalse(handler.is_alive())
+            self.assertIn("a1", W.load_json(sf, {})["reported"])
+
+        self.addCleanup(check_closed)
+        srv = board(self)
+        self.snap([{"key": "a1", "msg": "一"}])
+        with mock.patch.object(W, "commit_delivery", delayed_commit):
+            r = client.call("POST", "/api/wait", {"project": "p1", "hold": 0}, idem=True)
+            self.assertEqual(r["new"], {"a1": "一"})
+            self.assertTrue(entered.wait(5))
+            self.assertFalse(handler.daemon)
+
     def test_one_reply_per_request(self):
         # 命令行的接口回一次就完：不在 200 之后再补一个 404（原始 socket 收全部字节，只有一个状态行）
         board(self)
@@ -1072,17 +1097,13 @@ class EphemeralUrlsTest(LargeTest):
     """#435：[server].ephemeral_urls 校验、GET /api/me 下发与 labmon url 自动拼接展示及离线降级。"""
 
     def setUp(self):
-        self.d = Path(tempfile.mkdtemp(prefix="labmon_ephemeral_urls_"))
-        self.old = dict(os.environ)
-        os.environ["LABMON_STATE"] = str(self.d / "state")
-        os.environ["LABMON_HOSTS"] = str(self.d / "hosts.toml")
-        os.environ["LABMON_CLIENT"] = str(self.d / "client.toml")
+        self.d = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="labmon_ephemeral_urls_")))
+        self.enterContext(mock.patch.dict(os.environ, {
+            "LABMON_STATE": str(self.d / "state"),
+            "LABMON_HOSTS": str(self.d / "hosts.toml"),
+            "LABMON_CLIENT": str(self.d / "client.toml"),
+        }))
         os.environ.pop("LABMON_TOKEN", None)
-
-    def tearDown(self):
-        os.environ.clear()
-        os.environ.update(self.old)
-        shutil.rmtree(self.d, ignore_errors=True)
 
     def _write_hosts(self, text: str):
         (self.d / "hosts.toml").write_text(text, encoding="utf-8")
@@ -1446,23 +1467,17 @@ class SyncPublicServerTest(LargeTest):
     """#867：client.sync_public_server 与 wait/update 自动无损同步精确公网入口到本地 client.toml（含真实上游集成断言）。"""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.d = Path(self.tmp.name).resolve()
+        self.d = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.hosts_path = self.d / "hosts.toml"
         self.hosts_path.write_text("", encoding="utf-8")
         self.client_path = self.d / "client.toml"
-        self.env = mock.patch.dict(os.environ, {
+        self.enterContext(mock.patch.dict(os.environ, {
             "LABMON_STATE": str(self.d / "state"),
             "LABMON_HOSTS": str(self.hosts_path),
             "LABMON_LAN": "on",
             "LABMON_CLIENT": str(self.client_path),
             "LABMON_TOKEN": "tok",
-        })
-        self.env.start()
-
-    def tearDown(self):
-        self.env.stop()
-        self.tmp.cleanup()
+        }))
 
     def _mode(self, p: Path) -> int:
         return p.stat().st_mode & 0o777

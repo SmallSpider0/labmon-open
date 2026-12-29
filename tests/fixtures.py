@@ -517,15 +517,19 @@ def board(case, scopes=("project",), name: str = "boss", role: str = "admin"):
     for p in (mock.patch.object(SV.Project, "start", lambda self, name: None), mock.patch.object(SV, "log", lambda msg: None)):
         p.start()
         case.addCleanup(p.stop)
-    srv = SV.Server(("127.0.0.1", 0))
-    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()   # shutdown 不用等缺省 0.5 秒的轮询
-    case.addCleanup(srv.server_close)
-    case.addCleanup(srv.shutdown)
     d = mkdtemp(case, prefix="labmon-client-")
-    (d / "client.toml").write_text(f'[[servers]]\nurl = "http://127.0.0.1:{srv.server_address[1]}"\n')
     env = mock.patch.dict(os.environ, {"LABMON_CLIENT": str(d / "client.toml"), "LABMON_TOKEN": make_token(name, role, scopes)})
     env.start()
     case.addCleanup(env.stop)
+    srv = SV.Server(("127.0.0.1", 0))
+    # /api/wait 发完响应还要写回执，server_close 只等待非守护请求线程。
+    srv.daemon_threads = False
+    case.addCleanup(srv.server_close)
+    thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    case.addCleanup(thread.join)
+    case.addCleanup(srv.shutdown)
+    (d / "client.toml").write_text(f'[[servers]]\nurl = "http://127.0.0.1:{srv.server_address[1]}"\n')
     return srv
 
 
