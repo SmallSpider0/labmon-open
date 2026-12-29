@@ -19,6 +19,8 @@ import time
 import unittest
 from typing import Any, Iterable
 
+from tools.local_slot_pool import ensure_process_cpu_slot, lower_priority
+
 VALID_SIZES: tuple[str, ...] = ("small", "medium", "large")
 
 DEFAULT_DEADLINES: dict[str, float] = {
@@ -158,6 +160,14 @@ def _patch_attr(case: unittest.TestCase, owner: Any, name: str, replacement: Any
     case.addCleanup(setattr, owner, name, orig)
 
 
+def _prepare_test(requires):
+    reason = check_requires(requires)
+    if reason is not None:
+        raise unittest.SkipTest(reason)
+    ensure_process_cpu_slot()
+    lower_priority()
+
+
 class _SizedTest(unittest.TestCase):
     """三尺寸测试的公共基类：在 setUpClass 与 _callSetUp 强制执行 REQUIRES 门控、资源硬门控与单例截止时间。"""
 
@@ -178,9 +188,7 @@ class _SizedTest(unittest.TestCase):
             fn = raw_setup_cls.__func__ if isinstance(raw_setup_cls, classmethod) else raw_setup_cls
 
             def _guarded_setup_class(sub_cls: type[_SizedTest]) -> None:
-                reason = check_requires(getattr(sub_cls, "REQUIRES", ()))
-                if reason is not None:
-                    raise unittest.SkipTest(reason)
+                _prepare_test(sub_cls.REQUIRES)
                 fn(sub_cls)
 
             wrapped = classmethod(_guarded_setup_class)
@@ -189,9 +197,7 @@ class _SizedTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        reason = check_requires(getattr(cls, "REQUIRES", ()))
-        if reason is not None:
-            raise unittest.SkipTest(reason)
+        _prepare_test(cls.REQUIRES)
         super().setUpClass()
 
     def _install_size_guards(self) -> None:
@@ -216,9 +222,7 @@ class _SizedTest(unittest.TestCase):
                 )
 
     def _callSetUp(self) -> None:
-        reason = check_requires(getattr(self, "REQUIRES", ()))
-        if reason is not None:
-            self.skipTest(reason)
+        _prepare_test(self.REQUIRES)
         self._size_t0 = time.monotonic()
         self._size_timed_out = False
         self._size_prior_exc = False

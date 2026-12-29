@@ -246,7 +246,7 @@
 | 234 | Colab 池三段 Drive 同步与回执确认 | `colab_pool/drive_plan.py`、`colab_pool.sync.exchange`、`ColabHostDaemon._apply_sync_reply`、`AutoSync.reconcile` | [→](concepts/colab.md#c234) |
 | 235 | 全站唯一共用可拖动时间轴组件与统一抢卡巡检间隔 | `common.js`，公共样式 `overview.css` | [→](concepts/ui.md#c235) |
 | 236 | 全站唯一 4 档浅深主题控制器 | `common.js`，首屏防闪白内联 `<script id="theme-init">`，样式驱动 `:root[data-theme="dark"]` + 无 JS 降级 | [→](concepts/ui.md#c236) |
-| 237 | 离线测试运行器 | `tests/run.py`、`tests/sizes.py` | [→](concepts/core.md#c237) |
+| 237 | 离线测试运行器 | `tests/run.py`、`tests/sizes.py`、`tools/local_slot_pool.py` | [→](concepts/core.md#c237) |
 | 238 | 全站公告、系统横幅、公告推送 | 后端与 CLI `announcements.change` / `announcements_view` / `cache_sig` / `push_due` / `hint` | [→](concepts/ui.md#c238) |
 | 239 | Colab 物理租约 | `colab_pool/leases.py` / `billing.py` | [→](concepts/colab.md#c239) |
 | 240 | 主机维护 | `hostmaint.py`、`winmaint.py`、`common.js:hostMaintState` | [→](concepts/fleet.md#c240) |
