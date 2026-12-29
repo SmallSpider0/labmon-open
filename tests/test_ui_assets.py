@@ -19,6 +19,7 @@ from threading import Event
 from types import SimpleNamespace
 from unittest import mock
 
+from labmon import web_assets
 from labmon import caps, collect as C, config as CF, deploy, dist, fleetview, overview, pool as PL, records, serve, state, users
 from tests import fixtures
 from tests.sizes import LargeTest, MediumTest, SmallTest, scale_timeout
@@ -95,17 +96,17 @@ class PageAssetsTest(SmallTest):
             self.assertNotIn("window.__LABMON_I18N_ASSETS__ =", inline)
             self.assertNotIn("window.__LABMON_LAZY_MODULES__ =", inline)
             self.assertNotIn('rel="stylesheet"', inline)
-            rels = C._JS_SLOT.findall((C.HERE / tpl).read_text(encoding="utf-8"))
+            rels = web_assets._JS_SLOT.findall((C.HERE / tpl).read_text(encoding="utf-8"))
             modules = ["common" if r == "common.js" else f"{short}-{Path(r).stem}" for r in rels]
-            lazy_mods = list(C._LAZY_OVERVIEW_MODULES) if stem == "overview" else []
-            sync_mods = [m for m in modules if m not in C._LAZY_OVERVIEW_SET] if stem == "overview" else modules
+            lazy_mods = list(web_assets._LAZY_OVERVIEW_MODULES) if stem == "overview" else []
+            sync_mods = [m for m in modules if m not in web_assets._LAZY_OVERVIEW_SET] if stem == "overview" else modules
             lazy_urls = {m: prefix + names[m] for m in lazy_mods}
             for rel in [*rels, stem + ".css"]:
                 self.assertTrue(deploy.is_page("labmon/" + rel))
             for rel in rels:
                 self.assertIn(C._read_pkg_js(rel), inline)
-            self.assertIn("<style>" + C._page_css(tpl) + "</style>", inline)
-            self.assertIn(C._i18n_script(stem), inline)
+            self.assertIn("<style>" + C._pages._page_css(tpl) + "</style>", inline)
+            self.assertIn(C._pages._i18n_script(stem), inline)
             urls = {lang: prefix + names[f"i18n-{stem}-{lang}"] for lang in ("zh-CN", "en")}
             for lang, url in urls.items():
                 http = C.render_page(tpl, data, asset_prefix=prefix, lang=lang)
@@ -138,7 +139,7 @@ class PageAssetsTest(SmallTest):
 
         ++b
         ''' + literal
-        result = C._light_minify(js, "js")
+        result = web_assets._light_minify(js, "js")
         self.assertNotIn("删除", result)
         self.assertIn(literal.replace("/* 删除 */", ""), result)
         self.assertIn(r"""/[/*'"]+\/\//.test(a);""", result)
@@ -148,7 +149,7 @@ class PageAssetsTest(SmallTest):
         self.assertIn("return\n123", result)
         self.assertIn("let b = 1\n++b", result)
         css = '  /* 删除 */\n  a { content: "/* 保留 */";  \n\n    color: red; }  '
-        self.assertEqual(C._light_minify(css, "css"), 'a { content: "/* 保留 */";\ncolor: red; }')
+        self.assertEqual(web_assets._light_minify(css, "css"), 'a { content: "/* 保留 */";\ncolor: red; }')
 
     def test_i18n_split_budgets_and_domain_isolation(self):
         """#1710：独立词典与按页拆域体积预算、域隔离及离线单文件自包含。"""
@@ -193,7 +194,7 @@ class PageAssetsTest(SmallTest):
         self.assertIn("registerI18n", login_html)
 
         pg_inline = C.render_page("page.html", {})
-        self.assertIn(C._i18n_script("page"), pg_inline)
+        self.assertIn(C._pages._i18n_script("page"), pg_inline)
         self.assertIn(C._read_pkg_js("common.js"), pg_inline)
         self.assertNotIn('"admin":{', pg_inline)
         self.assertNotIn('"colab":{', pg_inline)
@@ -204,9 +205,9 @@ class PageAssetsTest(SmallTest):
         manifest = (C.HERE.parent / "pyproject.toml").read_text(encoding="utf-8")
         patterns = tomllib.loads(manifest)["tool"]["setuptools"]["package-data"]["labmon"]
         packaged = {p for pattern in patterns for p in C.HERE.glob(pattern)}
-        required = {*C._asset_sources(), C.HERE / "types/api.d.ts", C.HERE / "types/pages.d.ts"}
+        required = {*C._pages._asset_sources(), C.HERE / "types/api.d.ts", C.HERE / "types/pages.d.ts"}
         self.assertLessEqual(required, packaged)
-        self.assertNotIn(C.HERE / "types/api.d.ts", C._asset_sources())
+        self.assertNotIn(C.HERE / "types/api.d.ts", C._pages._asset_sources())
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w") as tar:
             for p in packaged:
@@ -223,8 +224,8 @@ class PageAssetsTest(SmallTest):
                 member = "labmon/" + src.relative_to(C.HERE).as_posix()
                 self.assertEqual(z.read(member), src.read_bytes())
                 z.extract(member, tmp)
-            with mock.patch.object(C, "HERE", (Path(tmp) / "labmon").resolve()):
-                self.assertEqual(set(C._build_static_assets()[0]), expected)
+            with mock.patch.object(C._pages, "HERE", (Path(tmp) / "labmon").resolve()):
+                self.assertEqual(set(C._pages._build_static_assets()[0]), expected)
 
     def test_pwa_manifest_icon_and_head_tags(self):
         """#1111 PWA 清单、PNG 图标、OPEN 路由与两页模板头标签。"""
@@ -538,7 +539,7 @@ class ScriptAssetsTest(LargeTest):
         sync_names = re.findall(r'<script src="assets/([^"]+)" defer></script>', http)
         init, = re.findall(r"<script>(.*?)</script>", http, re.S)
         lazy_map = json.loads(re.search(r"window\.__LABMON_LAZY_MODULES__ = (\{.*?\});", init).group(1))
-        for mod in C._LAZY_OVERVIEW_MODULES:
+        for mod in web_assets._LAZY_OVERVIEW_MODULES:
             self.assertIn(mod, lazy_map)
             self.assertNotIn(lazy_map[mod].removeprefix("assets/"), sync_names)
         sync_gz = sum(len(assets[n][1]) for n in css + sync_names)
@@ -584,8 +585,8 @@ class PageVersionTest(MediumTest):
     def test_hot_window_skips_source_stats_and_refreshes_304(self):
         root = fixtures.isolated(self, primary=True)
         tok = fixtures.make_token()
-        clock = self.enterContext(fixtures.page_assets(root, check_s=C._ASSET_CHECK_S))
-        sources = set(C._asset_sources())
+        clock = self.enterContext(fixtures.page_assets(root, check_s=C._pages._ASSET_CHECK_S))
+        sources = set(C._pages._asset_sources())
         before = C.asset_snapshot()
         path = "/assets/" + next(n for n in C.static_assets() if n.startswith("common."))
         _, headers, _ = fixtures.memory_get(path, tok)
@@ -608,14 +609,14 @@ class PageVersionTest(MediumTest):
         code, h, _ = fixtures.memory_request(path, tok, etag=headers["ETag"])
         self.assertEqual(code, 304)
         self.assertNotEqual(h["X-Labmon-UI-Version"], before.bundle.ui_version)
-        self.assertEqual(h["X-Labmon-UI-Version"], C._compute_ui_version())
+        self.assertEqual(h["X-Labmon-UI-Version"], C._pages._compute_ui_version())
         self.assertIn("/* 新版 */", C.render_page("page.html", {}))
 
     def test_readers_keep_complete_bundle_during_refresh(self):
         root = fixtures.isolated(self, primary=True)
-        clock = self.enterContext(fixtures.page_assets(root, check_s=C._ASSET_CHECK_S))
+        clock = self.enterContext(fixtures.page_assets(root, check_s=C._pages._ASSET_CHECK_S))
         old = C.asset_snapshot()
-        css = C.HERE / "page.css"
+        css = C._pages.HERE / "page.css"
         css.write_text("/* 新版 */", encoding="utf-8")
         clock.set(old.check_at)
         started, resume = Event(), Event()

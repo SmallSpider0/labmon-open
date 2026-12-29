@@ -149,7 +149,8 @@ labmon/lan.py           连服务器的 ssh（共用长连接）与“本机在�
 labmon/probe_source.py  复用 worker/amd.py 组装探针和接入自检脚本
 labmon/probe.py         项目页远端探针（Python 3.8 标准库）：GPU、cgroup、磁盘、自定义检查、队列原始数据
 labmon/domain/          纯计算：project_view / host_access
-labmon/collect.py       项目页：跑探针 → 统一快照（hosts / lanes / jobs / groups / alerts / history）→ 渲染 page.html
+labmon/collect.py       项目采集、统一快照、告警与历史数据
+labmon/web_assets.py    页面模板、词典、静态资源构建与离线导出
 labmon/page.html        项目页模板，样式和脚本在 page.css、page_js/*.js，离线导出为单文件
 labmon/overview.py      工作台数据：worker 状态与租期（health）、sched_view、occupancy；写 eta/sched/returned.json，渲染 overview.html
 labmon/worker_history.py  跨主机资源、时长历史与重置水印，供独立机转送和 Colab 拼卡准入共用

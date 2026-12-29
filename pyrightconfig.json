@@ -54,6 +54,7 @@
     "labmon/domain/project_view.py",
     "labmon/domain/user_view.py",
     "labmon/collect.py",
+    "labmon/web_assets.py",
     "labmon/service.py",
     "labmon/workerctl.py",
     "labmon/__main__.py",

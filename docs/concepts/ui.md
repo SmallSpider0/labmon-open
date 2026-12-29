@@ -139,8 +139,8 @@
 <a id="c168"></a>
 ### 168. 页面渲染、数据注入、PWA 静态清单图标与带哈希静态资源表
 
-- **唯一实现（全量）**：`collect.render_page`（`_inline_template`、`_inline_js`、`_i18n_script`、`_login_common_js`）、`collect.static_assets`（`_build_static_assets`、`_light_minify`）、`collect.pwa_manifest`、`collect.pwa_icon_png`、`serve._OfflineHTML`、`collect.write_page`、`collect.fill` / `fill_raw`
-- **口径**：**页面渲染、数据注入与带哈希静态资源表**：模板按 `/*__CSS__*/` 与 `/*__JS:<路径>__*/` 装配（HTTP 按模块和语言独立轻压缩、哈希并缓存 gzip 9，工作台首屏仅同步加载当前语言词典与 `common`/`ov-core`/`ov-home`/`ov-app`，其余 10 个非首屏重模块经 `window.__LABMON_LAZY_MODULES__` 下发并由 `core.js` 的 `ensureOverviewModules` 并发去重懒加载、首屏后经 `scheduleOverviewPreheat` 空闲预热；离线单文件仍全量内联原文和双语词典），注入 `DATA`/`ME` 时将 `<` 转义为 `\u003c`。看板由 `serve._OfflineHTML` 串行导出，项目沿用 `collect.project_revisions` 生成的 `content_rev` 与 `collect.ui_version()` 判重，周期见[工作台](../workbench.md)。`labmon/types/*.d.ts` 仅作类型声明与检查，不参与渲染与版本指纹计算。
+- **唯一实现（全量）**：`web_assets.WebAssets.render_page`（`_inline_template`、`_inline_js`、`_i18n_script`、`web_assets._login_common_js`）、`web_assets.WebAssets.static_assets`（`_build_static_assets`、`web_assets._light_minify`）、`web_assets.pwa_manifest`、`web_assets.pwa_icon_png`、`serve._OfflineHTML`、`web_assets.WebAssets.write_page`、`web_assets.fill` / `fill_raw`
+- **口径**：**页面渲染、数据注入与带哈希静态资源表**：`collect` 保留调用入口。模板按 `/*__CSS__*/` 与 `/*__JS:<路径>__*/` 装配（HTTP 按模块和语言独立轻压缩、哈希并缓存 gzip 9，工作台首屏仅同步加载当前语言词典与 `common`/`ov-core`/`ov-home`/`ov-app`，其余 10 个非首屏重模块经 `window.__LABMON_LAZY_MODULES__` 下发并由 `core.js` 的 `ensureOverviewModules` 并发去重懒加载、首屏后经 `scheduleOverviewPreheat` 空闲预热；离线单文件仍全量内联原文和双语词典），注入 `DATA`/`ME` 时将 `<` 转义为 `\u003c`。看板由 `serve._OfflineHTML` 串行导出，项目沿用 `collect.project_revisions` 生成的 `content_rev` 与 `collect.ui_version()` 判重，周期见[工作台](../workbench.md)。`labmon/types/*.d.ts` 仅作类型声明与检查，不参与渲染与版本指纹计算。
 
 <a id="c169"></a>
 ### 169. 页面租期文字与剩余时间格式化
@@ -193,8 +193,8 @@
 <a id="c201"></a>
 ### 201. 前端版本指纹与长驻页面安全自动刷新
 
-- **唯一实现（全量）**：`config.UI_VERSION_HEADER`、`collect.asset_snapshot` / `_source_sig` / `asset_sig` / `_compute_ui_version` / `ui_version` / `_asset_bundle`、`serve.Handler._send` / `_is_ui_bust`；前端 `UI_VER` / `UI_STO` / `UI_WRITES` / `uiReloadCleanUrl` / `uiReloadBusy` / `uiReloadBar` / `uiReloadGo` / `uiReloadDo` / `uiReloadTry` / `uiVerSeen` / `checkUiVersion` / `uiProbeVersion`（common.js）
-- **口径**：**前端版本指纹与长驻页面安全自动刷新**：`collect.asset_snapshot` 统一发布源文件签名、12 位内容指纹、静态资源、HTTP 壳与内联模板。2 秒内无锁复用，到期由首个访问者检查，变更时重建并复核签名，其余请求沿用旧快照。首屏缓存键、HTML 和响应头共用一次取到的快照。`serve.Handler._send` 对所有已鉴权响应（含 304）附带 `X-Labmon-UI-Version`，带 `_ui` 参数的 HTML 壳强制 200 + `no-store`。前端 `common.js` 检测到版本变化后仅在非编辑态、无待提交防抖写入与无在途写请求时安全重载，利用 `sessionStorage` 防刷新死循环并在 `pageshow` bfcache 恢复时主动探测。
+- **唯一实现（全量）**：`config.UI_VERSION_HEADER`、`web_assets.WebAssets.asset_snapshot` / `_source_sig` / `asset_sig` / `_compute_ui_version` / `ui_version` / `_asset_bundle`、`serve.Handler._send` / `_is_ui_bust`；前端 `UI_VER` / `UI_STO` / `UI_WRITES` / `uiReloadCleanUrl` / `uiReloadBusy` / `uiReloadBar` / `uiReloadGo` / `uiReloadDo` / `uiReloadTry` / `uiVerSeen` / `checkUiVersion` / `uiProbeVersion`（common.js）
+- **口径**：**前端版本指纹与长驻页面安全自动刷新**：`web_assets.WebAssets.asset_snapshot` 统一发布源文件签名、12 位内容指纹、静态资源、HTTP 壳与内联模板。2 秒内无锁复用，到期由首个访问者检查，变更时重建并复核签名，其余请求沿用旧快照。首屏缓存键、HTML 和响应头共用一次取到的快照。`serve.Handler._send` 对所有已鉴权响应（含 304）附带 `X-Labmon-UI-Version`，带 `_ui` 参数的 HTML 壳强制 200 + `no-store`。前端 `common.js` 检测到版本变化后仅在非编辑态、无待提交防抖写入与无在途写请求时安全重载，利用 `sessionStorage` 防刷新死循环并在 `pageshow` bfcache 恢复时主动探测。
 
 <a id="c204"></a>
 ### 204. 页面局部 DOM 差异更新与记录按天对齐

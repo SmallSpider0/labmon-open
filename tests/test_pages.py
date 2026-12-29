@@ -111,7 +111,7 @@ class PagesTest(LargeTest):
 
     # ---- 渲染（Python 侧） ----
     def _page_sources(self):
-        return [p.relative_to(C.HERE).as_posix() for p in C._asset_sources() if p.suffix in (".js", ".html")]
+        return [p.relative_to(C._pages.HERE).as_posix() for p in C._pages._asset_sources() if p.suffix in (".js", ".html")]
 
     def test_write_page_escapes_data_and_title(self):
         """数据里的 < 转成 \\u003c、标题转义：恶意字符串进不了页面结构。"""
@@ -166,8 +166,8 @@ class PagesTest(LargeTest):
         self.assertEqual(compact, '{"a":1,"b":["x","\\u003ctag>"]}')
         self.assertIn(f'"sentinel":"{sentinel}"', ov_ext)
         self.assertNotIn("login.", " ".join(assets))
-        lg1 = C._inline_template("login.html")
-        lg2 = C._inline_template("login.html")
+        lg1 = C._pages._inline_template("login.html")
+        lg2 = C._pages._inline_template("login.html")
         self.assertIs(lg1, lg2)
 
     def test_overview_js_split_and_inlining(self):
@@ -188,7 +188,7 @@ class PagesTest(LargeTest):
         # 路径越界或不存在的脚本立即报错
         for bad in ("/*__JS:../tests/pages/dom.js__*/", "/*__JS:overview_js/missing.js__*/"):
             with self.assertRaises(FileNotFoundError, msg=bad):
-                C._inline_js(bad)
+                C._pages._inline_js(bad)
 
     def test_page_js_split_and_inlining(self):
         """#1711：page_js/*.js 全部内联进 page.html、可单独通过语法检查，且旧单文件已移除。"""
