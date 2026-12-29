@@ -1671,7 +1671,9 @@ class QueueOpsAndServerTest(LargeTest):
         with mock.patch.object(SV.W, "run_out", return_value=(0, "ok")) as run:
             code, _, raw = fixtures.memory_request("/api/worker/add", self.amy_tok, body=body)
             self.assertEqual(code, 403, raw)
-            self.assertNotIn("pb", json.loads(raw)["error"])
+            # 随机临时目录名可能包含 pb，只去掉开头的目录前缀。
+            error = json.loads(raw)["error"].removeprefix(WP.norm_path(self.base) + "/")
+            self.assertNotIn("pb", error)
             run.assert_not_called()
             code, _, raw = fixtures.memory_request("/api/worker/add", self.amy_tok, body=dict(body, host="h1"))
             self.assertEqual(code, 200, raw)
