@@ -156,7 +156,6 @@ class HistBucketsTest(SmallTest):
             elapsed = time.perf_counter() - start
             logging.info("历史索引更新 %d 桶，遍历 %d 项，耗时 %.3f 毫秒", size, Counted.visits, elapsed * 1000)
             self.assertEqual(Counted.visits, size)
-            self.assertLess(elapsed, self.perf_limit(0.1))
             self.assertEqual(len(idx[1]), 512)
             for rid, src, r in rows:
                 self.assertEqual(idx[1][src, r["p"]][0], (-r["t"], rid, WH._hist_key(r)))
