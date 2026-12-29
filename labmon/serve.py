@@ -112,6 +112,7 @@ import traceback
 import zlib
 from collections import Counter, OrderedDict
 from collections.abc import Callable
+from concurrent.futures import CancelledError
 from contextlib import ExitStack, nullcontext, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -764,10 +765,15 @@ class _Collector:
     def after_round(self) -> None:
         """一轮采集完成、释放 round 锁并唤醒等待方之后的空闲钩子（子类按需覆盖，不阻塞 /collect）。"""
 
-    def halt(self, timeout: float) -> bool:
-        """不再开始新的一轮，等正在做的这一轮做完（最多 timeout 秒）：停服务时先这样，再释放服务租约，免得刚释放又被这一轮续上（#163）。"""
+    def request_stop(self) -> None:
         with self.cond:
             self.stop = True
+            self.wake.set()
+            self.cond.notify_all()
+
+    def halt(self, timeout: float) -> bool:
+        """不再开始新的一轮，等正在做的这一轮做完（最多 timeout 秒）：停服务时先这样，再释放服务租约，免得刚释放又被这一轮续上（#163）。"""
+        self.request_stop()
         return self.round.acquire(timeout=timeout)
 
     def start(self, name: str) -> None:
@@ -820,7 +826,7 @@ class _Collector:
         """配置或状态已变更：记下变更发生时的轮次并唤醒后台立即采一轮，供前端非 fresh /collect 复用该轮而不再触发第二轮。"""
         with self.cond:
             self._dirty_after = self.started
-        self.wake.set()
+            self.wake.set()
 
     def _target_run(self, fresh: bool) -> int:
         """持 cond 选轮并唤醒。返回已完成轮号表示命中缓存，配置变更后至少等变更之后开始的一轮。"""
@@ -835,10 +841,13 @@ class _Collector:
         """请求立即采集并等它完成：返回 "done"（这一轮做完了）、"cached"（离上一轮不到 MIN_GAP 秒，没采，拿现有快照）或 None（超时）。
         fresh：页面刚改了配置或状态，不受 MIN_GAP 限制，且要等请求之后才开始的那一轮（正在进行的那轮读的是改之前的）。"""
         with self.cond:
+            if self.stop:
+                return None
             target = self._target_run(fresh)
             if target == self.runs:
                 return "cached"
-            return "done" if self.cond.wait_for(lambda: self.runs >= target, timeout if timeout is not None else self.TIMEOUT) else None
+            self.cond.wait_for(lambda: self.stop or self.runs >= target, timeout if timeout is not None else self.TIMEOUT)
+            return "done" if self.runs >= target else None
 
     @staticmethod
     def removed() -> dict:
@@ -889,6 +898,19 @@ class Project(_Collector):
         self._drain_next = 0.0
         self._drain_pending: int | None = None
 
+    def _initial_delay(self) -> float:
+        """已有快照的项目按固定相位错峰。无快照时先让项目页可用。"""
+        if not (self.out / "snapshot.json").is_file():
+            return 0
+        phase = int.from_bytes(hashlib.sha256(self.id.encode()).digest()[:4], "big")
+        return self.interval * phase / (1 << 32)
+
+    def loop(self) -> None:
+        # 与轮间等待共用事件，显式采集、配置变更和归档都能打断。只在锁内开轮时消费一次。
+        if not self.stop and (delay := self._initial_delay()):
+            self.wake.wait(delay)
+        super().loop()
+
     def wake_drained(self) -> None:
         """首台跑空立即采，冷却内其他主机的收尾合并到期末，避免漏掉最后一台。"""
         with self.cond:
@@ -937,7 +959,8 @@ class Project(_Collector):
         self._reload()
         try:
             ES.rows(self.out, retry=True)
-            snap = C.collect(self.cfg, self.out, write_html=False, force=self.woken, interval=self.interval)
+            snap = C.collect(self.cfg, self.out, write_html=False, force=self.woken, interval=self.interval,
+                             stopped=lambda: self.stop)
             if self.offline:
                 self.offline.submit(self, snap)
             trouble(f"项目 {self.id} ", None)
@@ -946,6 +969,8 @@ class Project(_Collector):
                 log(f"{self.id}：告警 {len(al)} 条" + ("：" + "；".join(al) if al else "，都已消失"))
                 self.alerts = al
             self.push_owner(snap["alerts"])
+        except CancelledError:
+            return "项目已停止采集"
         except Exception:  # noqa: BLE001 — 服务不因一次采集出错退出
             err = traceback.format_exc()
             trouble(f"项目 {self.id} ", err)
@@ -1654,6 +1679,10 @@ class Server(_BoardHTTPServer):
     def begin_shutdown(self) -> None:
         """标记服务开始停机，立即唤醒所有在途长轮询与抢卡调度线程（/api/wait、/api/agent/poll、_GrabScheduler，#526/#1228/#1254）。"""
         self.shutdown_ev.set()
+        for project in getattr(self, "projects", {}).values():
+            stop = getattr(project, "request_stop", None)
+            if stop is not None:
+                stop()
         grab_sched = getattr(self, "grab_sched", None)
         if grab_sched is not None:
             grab_sched.wake.set()
@@ -1688,9 +1717,7 @@ class Server(_BoardHTTPServer):
                         self.leaving.pop(lid, None)
             gone, msgs = PJ.archived(), []
             for p in [p for p in self.projects.values() if p.id in gone]:
-                with p.cond:
-                    p.stop = True
-                    p.wake.set()
+                p.request_stop()
                 AG.unregister_project(p.id)
                 self.held.add(p.id)
                 self.leaving[p.id] = p
@@ -1725,6 +1752,8 @@ class Server(_BoardHTTPServer):
                 self.bad.pop(pid, None)
                 self.projects = {**self.projects, pid: p}
                 p.offline = self.offline
+                if back:
+                    p.wake.set()
                 p.start(f"collect-{pid}")
                 msgs.append(f"{pid}：已恢复，接着采集" if back else f"{pid}：开始采集")
             if msgs:

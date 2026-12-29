@@ -260,8 +260,8 @@
 <a id="c143"></a>
 ### 143. 后台采集线程、同步与显式异步采集
 
-- **唯一实现（全量）**：`serve.Overview.wake_moved` / `Project.wake_drained`（全局快照落盘后按单机跑空唤醒项目）、`serve._Collector._target_run` / `collect_now` / `collect_async` / `collect_status`；前端 `triggerAsyncCollect`（common.js）
-- **口径**：**后台采集线程、同步与显式异步采集**：独立巡检 `serve.collection_tick` 按 `_CollectionProgress` 的成功时刻和 `config.stale_limit` 判断过期，失败轮不刷新成功时刻。同步 `collect_now` 与显式异步 `collect_async`/`collect_status` 共用 `serve._Collector._target_run` 选轮，前端统一经 `triggerAsyncCollect` 提交与轮询；详见[接口文档](../api.md#立即采集)。
+- **唯一实现（全量）**：`serve.Project._initial_delay`、`serve.Overview.wake_moved` / `Project.wake_drained`（全局快照落盘后按单机跑空唤醒项目）、`serve._Collector._target_run` / `collect_now` / `collect_async` / `collect_status`；前端 `triggerAsyncCollect`（common.js）
+- **口径**：已有快照的项目按 ID 稳定散列，在一个采集间隔内错峰启动。无快照或归档恢复时立即采集。首轮和轮间共用一个唤醒事件，开轮前的唤醒合并，进行中的多次唤醒只补一轮。独立巡检 `serve.collection_tick` 按 `_CollectionProgress` 的成功时刻和 `config.stale_limit` 判断过期，失败轮不刷新成功时刻。同步 `collect_now` 与显式异步 `collect_async`/`collect_status` 共用 `serve._Collector._target_run` 选轮，前端统一经 `triggerAsyncCollect` 提交与轮询；详见[接口文档](../api.md#立即采集)。
 
 <a id="c145"></a>
 ### 145. 看板请求来源校验与前端写请求封装
@@ -332,8 +332,8 @@
 <a id="c248"></a>
 ### 248. 项目空闲核对与同机公共采样
 
-- **唯一实现（全量）**：`collect._host_sample` / `run_probe`、`probe._gpu_procs`、`agent.probe_for_project`、`collect._idle_inputs` / `_idle_probe_sig` / `_reuse_idle` / `_remember_idle`、`store.has_unsettled_usage`
-- **口径**：**项目空闲核对与同机公共采样**。后台 SSH 探针经 `collect.run_probe` 复用同一主机同代、同连接与挂载配置的公共样本，`probe._gpu_procs` 与项目检查、队列仍现场读取。Agent 经 `agent._load_state(readonly=True)` 复用同一文件版本，叠加心跳后由 `probe_for_project` 裁剪并复制。池入口沿用物理机代读。`collect._RoundState.read_locked` 在原有叶子锁内复核文件签名，整轮只在磁盘变化时重读。`_idle_inputs` 复用 `worker.pure.probe_hashes`、`_hist_gpu_active_mask`、`_probe_mounts`、`health.status_active_projects`、`_worker_has_work`、权限与事件版本和结算检查。`_remember_idle` 只记成功发布的无告警空闲快照，`_reuse_idle` 用 `_storage` 重算存储告警并核对磁盘版本与心跳期限。唤醒轮走完整发布，见[快照新鲜度](../api.md#项目快照新鲜度)。
+- **唯一实现（全量）**：`collect.run_probe` / `_host_sample`（`_probe_sample.host_sample` / `_HostSample.probe`）、`collect._hosts`、`probe._gpu_procs`、`agent.probe_for_project`、`collect._idle_inputs` / `_idle_probe_sig` / `_reuse_idle` / `_remember_idle`、`store.has_unsettled_usage`
+- **口径**：后台 SSH 探针按状态目录和主机单飞。同代、连接和挂载配置相同时，等待方复用刚完成的 GPU、cgroup、负载和挂载读数。公共读数缓存 20 秒。跨项目的进程、检查、队列仍现场读取，只有同项目同规格的在途请求可共用整份结果。停止采集可中断等待。等待超时或 SSH 配额满按 `lan.SSH_BUSY` 处理，跳过 `link_step` 和历史写入，沿用通过代际与时效校验的项目探针。Agent 经 `agent._load_state(readonly=True)` 复用同一文件版本，叠加心跳后由 `probe_for_project` 裁剪并复制。池入口沿用物理机代读。`collect._RoundState.read_locked` 在原有叶子锁内复核文件签名，整轮只在磁盘变化时重读。`_idle_inputs` 复用 `worker.pure.probe_hashes`、`_hist_gpu_active_mask`、`_probe_mounts`、`health.status_active_projects`、`_worker_has_work`、权限与事件版本和结算检查。`_remember_idle` 只记成功发布的无告警空闲快照，`_reuse_idle` 用 `_storage` 重算存储告警并核对磁盘版本与心跳期限。唤醒轮走完整发布，见[快照新鲜度](../api.md#项目快照新鲜度)。
 
 <a id="c249"></a>
 ### 249. 内网只读诊断与脱敏

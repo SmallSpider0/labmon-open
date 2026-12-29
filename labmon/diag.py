@@ -85,7 +85,7 @@ def _host(h, maintenance, now, generated, name):
     with agent._HUB_LOCK:
         channel = agent._HUBS.get(channel_key)
     slot = collect._host_sample(state.state_dir(), hid)
-    inflight = bool(slot.lock.locked() or h.get("op_kind") or h.get("inflight") or h.get("singleflight")
+    inflight = bool(slot.flight is not None or h.get("op_kind") or h.get("inflight") or h.get("singleflight")
                     or channel and (channel.sync_lock.locked() or channel.inflight))
     flags = dict(offline=bool(h.get("error") or h.get("lan_off") or (h.get("health") or {}).get("state") == "offline"),
                  slow=bool(h.get("worker_slow") or config.worker_slow(h)), maintenance=hid in maintenance or bool(h.get("maintenance")),
