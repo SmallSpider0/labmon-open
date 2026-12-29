@@ -144,7 +144,7 @@
     "labmon/serve.py": 6644,
     "labmon/service.py": 958,
     "labmon/store.py": 4101,
-    "labmon/users.py": 6259,
+    "labmon/users.py": 5795,
     "labmon/waits.py": 2117,
     "labmon/worker/cli.py": 931,
     "labmon/worker/common.py": 1286,
