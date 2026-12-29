@@ -8,6 +8,7 @@ from labmon import colab_cli as CC
 from labmon import colab_host as CH
 from labmon import colabpool as CP
 from labmon import store as DB
+from labmon.colab_pool import grab as G
 from tests.fixtures import join_colab_pool
 from tests.sizes import MediumTest, SmallTest
 from tests.test_colab_host import _enqueue_pool_job, _sample, T0, _ident, _seed_pool_env
@@ -122,17 +123,100 @@ class ColabConcurrencyTest(MediumTest):
         self.assertEqual(CP.next_colab_grab_due_at(T0 + 10), T0 + 31)
         self.assertEqual(self.tick(31)[0]["task_id"], op["task_id"])
 
-    def test_shrinking_preserves_existing_intents_without_adding_more(self):
+    def queued_rows(self):
+        with DB.colab_read_conn() as conn:
+            return [tuple(r) for r in conn.execute("SELECT * FROM colab_jobs WHERE pool_id=? ORDER BY job_id", (self.pid,))]
+
+    def seed_waiting(self, count, **patch):
+        with DB.colab_write_tx("模拟升级前积压") as conn:
+            ps, state = G._pool_grab(conn.execute(f"{G._POOL_SELECT} WHERE pool_id=?", (self.pid,)).fetchone())
+            jobs = G._queue_plan_in_conn(conn, self.pid, now=T0)[:count]
+            tasks = [dict(id=str(j["job_id"]), job_id=j["job_id"], rev=1, status="waiting",
+                          created_at=T0, targets=j["targets"], submitted_by=j["submitted_by"]) for j in jobs]
+            state.update(tasks=list(reversed(tasks)), **patch)
+            G._save_grab_in_tx(conn, self.pid, ps, state, T0)
+            return [t["id"] for t in tasks]
+
+    def test_legacy_backlog_keeps_fair_front_and_requeues_after_capacity_returns(self):
+        CP.queue_add(self.owner, "proj-a", self.pid, "jobs.txt", [f"x{i} | echo ok" for i in range(6)], t=T0)
+        self.config(max_concurrent=3)
+        self.start()
+        ids = self.seed_waiting(10)
+        self.assertEqual(len(ids), 10)
+        before = self.queued_rows()
+        CP.colab_grab_tick(self.pid, t=T0 + 130)
+        with DB.colab_read_conn() as conn:
+            _, state = G._pool_grab(conn.execute(f"{G._POOL_SELECT} WHERE pool_id=?", (self.pid,)).fetchone())
+        self.assertFalse(state.get("suppressed_jobs"))
+        kept = [t["id"] for t in state["tasks"] if t["status"] == "waiting"]
+        self.assertCountEqual(kept, ids[:2])
+        trimmed = [t for t in state["tasks"] if t["status"] == "cancelled"]
+        self.assertCountEqual([t["id"] for t in trimmed], ids[2:])
+        for t in trimmed:
+            self.assertEqual((t["done_at"], t["updated_at"], t["rev"]), (T0 + 130, T0 + 130, 2))
+            self.assertIn("并发", t["last_note"])
+        self.assertEqual(self.queued_rows(), before)
+        self.config(max_concurrent=4)
+        CP.colab_grab_tick(self.pid, t=T0 + 131)
+        self.assertCountEqual([str(t["job_id"]) for t in self.view(131)["tasks"]], ids[:3])
+
+    def test_shrinking_trims_tail_before_dispatch(self):
         for dt in range(130, 133):
             self.assertFalse(CP.colab_grab_tick(self.pid, t=T0 + dt)["pools"][self.pid]["dispatched"])
         original = [t["id"] for t in self.view(133)["tasks"]]
         self.assertEqual(len(original), 3)
         self.config(max_concurrent=1)
         dispatched, = self.tick(134)
-        self.assertIn(dispatched["task_id"], original)
-        self.assertCountEqual([t["id"] for t in self.view(134)["tasks"]], original)
+        self.assertEqual(dispatched["task_id"], original[0])
+        self.assertEqual([t["id"] for t in self.view(134)["tasks"]], original[:1])
+        self.assertCountEqual([t["id"] for t in self.view(134)["history"]], original[1:])
         self.assertFalse(self.tick(135))
         self.assertIsNone(CP.next_colab_grab_due_at(T0 + 135))
+
+    def test_trim_protects_manual_sent_frozen_and_inflight(self):
+        tasks = [dict(id=str(i), job_id=i, status="waiting") for i in range(8)]
+        tasks[0]["job_id"] = None
+        tasks[1]["attempt"] = dict(submit_sent=True)
+        tasks[2]["status"] = "submitting"
+        tasks[3]["status"] = "paused"
+        tasks[4]["status"] = "tripped"
+        tasks[7]["attempt"] = dict(submit_sent=True, refused=True)
+        state = dict(tasks=tasks)
+        plan = [dict(job_id=i, eligible=True, fair_rank=i, targets=[{"accel": "T4"}]) for i in range(1, 8)]
+
+        def trim(occupied):
+            return G._plan_enqueue(None, self.pid, state, [], T0, occupied, 4, {}, None, plan=plan)[1]
+
+        self.assertFalse(trim(None))
+        state["lease_frozen"] = True
+        self.assertFalse(trim(1))
+        state["lease_frozen"] = False
+        tasks[2]["status"] = "needs_reconcile"
+        self.assertFalse(trim(1))
+        tasks[2]["status"] = "submitting"
+        with DB.colab_read_conn() as conn:
+            occupied = G._occupied_pool_slots_in_conn(conn, self.pid, state, T0)
+        self.assertEqual(occupied, 1)
+        self.assertCountEqual(trim(occupied), tasks[6:])
+
+    def test_shrinking_keeps_retry_deadline_when_all_tiers_cool(self):
+        self.config(max_concurrent=1, targets=["T4"])
+        ids = self.seed_waiting(4, tier_cool={"T4:std": T0 + 30}, next_check_at=T0 + 200)
+        self.assertEqual(CP.next_colab_grab_due_at(T0 + 2), T0 + 30)
+        self.assertFalse(self.tick(2))
+        view = self.view(2)
+        self.assertEqual([t["id"] for t in view["tasks"]], ids[:1])
+        self.assertEqual(view["next_check_at"], T0 + 30)
+        self.assertEqual(CP.next_colab_grab_due_at(T0 + 3), T0 + 30)
+        self.assertEqual(self.tick(30)[0]["task_id"], ids[0])
+
+    def test_shrinking_keeps_ready_tail_over_cooling_front(self):
+        self.config(max_concurrent=1, targets=["T4"])
+        CP.queue_add(self.owner, "proj-a", self.pid, "jobs.txt", ["cpu | echo ok # gpu=CPU"], t=T0)
+        ids = self.seed_waiting(6, tier_cool={"T4:std": T0 + 30})
+        self.assertEqual(CP.next_colab_grab_due_at(T0 + 2), T0 + 2)
+        self.assertEqual(self.view(2)["next_check_at"], T0 + 2)
+        self.assertEqual(self.tick(2)[0]["task_id"], ids[-1])
 
     def test_ready_hardware_can_pass_cooling_intents(self):
         self.config(max_concurrent=1, targets=["T4"])
@@ -269,6 +353,10 @@ class ColabConcurrencyTest(MediumTest):
         self.assertEqual(self.pool()["job_counts"]["queued"], 4)
         self.assertTrue(all(t["status"] == "waiting" for t in self.view(3)["tasks"]))
         self.assertFalse(self.tick(3))
+        self.assertFalse(self.view(3)["tasks"])
+        self.assertIsNone(self.view(3)["next_check_at"])
+        self.assertCountEqual([t["id"] for t in self.view(3)["history"]], [first["task_id"], pending["task_id"]])
+        self.assertEqual(CP.next_colab_grab_due_at(T0 + 3), T0 + 1802)
         self.assertNotIn(pending["op_id"], [c["op_id"] for c in AG.provider_poll(self.pid, timeout=0, t=T0 + 4)["commands"]])
 
     def test_429_and_tier_cooldown_do_not_reduce_or_raise_cap(self):

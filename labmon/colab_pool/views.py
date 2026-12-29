@@ -27,7 +27,7 @@ from .model import (
     effective_idle_release_s,
     COLAB_ACCEL_SPECS, POOL_CU_LIMITS, _is_cpu_only_hints,
     card_slots, slot_resources, ColabPoolError, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
-    _concurrency_summary, _card_attempt_id, _card_attempts, _card_submitter, _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
+    _pending_submission, _concurrency_summary, _card_attempt_id, _card_attempts, _card_submitter, _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
     _provider_row, canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_entry, is_colab_pool_id,
     CREATE_CONFLICTS, manual_endpoint_short, web_replacement_task,
     manual_sessions, session_key, unnamed_session_count, effective_cap, is_quiet_reconciling_task, lease_work_dir, normalize_colab_grab_settings, normalize_colab_targets, task_targets, target_allowed,
@@ -1504,7 +1504,7 @@ def _grab_progress_view(
     tasks_out: list[dict[str, Any]] = []
     for t in active_raw[:10]:
         att = t.get("attempt") if isinstance(t.get("attempt"), Mapping) else None
-        sent = bool(att and att.get("submit_sent") and not att.get("refused"))
+        sent = _pending_submission(t)
         t_targets = task_targets(t, eff_targets)
         mt = t.get("matched_target") if isinstance(t.get("matched_target"), Mapping) else None
         try_n = _try_count(t)

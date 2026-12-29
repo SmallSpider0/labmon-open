@@ -36,7 +36,7 @@ from .model import (
     tier_eligible, grab_web_guide_state, manual_stoppable, pending_manual_stop, manual_stop_conflict,
     anonymous_baseline, CREATE_CONFLICTS, is_quiet_reconciling_task, session_index, web_session_key, web_binding, adopted_binding, web_candidate, web_adoption_blocked, web_replacement_task, valid_endpoint, session_changes_blocked,
     _is_sample_before_provider_baseline,
-    _probe_delay, effective_cap, _record_session_cap, _ack_provider_baseline, _actor_name, _clean_str,
+    _pending_submission, _probe_delay, effective_cap, _record_session_cap, _ack_provider_baseline, _actor_name, _clean_str,
     _clear_tier_transient_streak, _has_provider_baseline, _json_loads_dict,
     _mapping_or_empty, _mark_session_stopped_in_tx, _merge_provider_baseline, _new_host_id_for_session,
     _new_managed_session_name, _norm_colab_grab, _norm_provider_baseline, _notify_colab_grab,
@@ -135,10 +135,7 @@ def _schedule_colab_next_check(
     - 无未过期 waiting 任务时交 _ensure_colab_waiting_next_check 清理或维持；
     - 所有可用档位均在冷却时对齐最早冷却到期时刻，不被固定巡检间隔拉长；
     - 仍有未冷却可用档位时，immediate_if_ready=True 立即顺延（round(now)），否则按 Colab 固定 interval_s 排期。"""
-    waiting = [
-        x for x in (grab.get("tasks") or [])
-        if x.get("status") == "waiting" and not FG.is_expired(x, now)
-    ]
+    waiting = _waiting_intents(grab, now)
     if not waiting:
         return _ensure_colab_waiting_next_check(grab, now, force_recalc=force_recalc)
     has_ready = False
@@ -529,8 +526,7 @@ def _expire_pending_grabs(
                 events.append({"kind": "grab", "host": pid, "who": owner,
                                "msg": f"Colab 池 {pid} 抢卡任务 {gt['id']} {why}"})
         elif gt.get("status") in FG.EDITABLE_STATUSES and FG.is_expired(gt, now):
-            att = _mapping_or_empty(gt.get("attempt"))
-            if not (att.get("submit_sent") and not att.get("refused")):
+            if not _pending_submission(gt):
                 gt["status"] = "expired"
                 gt["done_at"] = ts
                 gt["updated_at"] = ts
@@ -694,8 +690,8 @@ def _tick_pool_timeouts_and_absorb_in_tx(
     next_job, displaced = _plan_enqueue(conn, pid, grab, targets, now, occupied, max_c, board_jobs, context,
                                         bound_jids, online=prov_online)
     for task in displaced:
-        task.update(status="cancelled", updated_at=ts, done_at=ts, rev=task["rev"] + 1,
-                    last_note="已按当前排位让出抢卡名额")
+        task.update(status="cancelled", updated_at=ts, done_at=ts, rev=int(task.get("rev") or 0) + 1,
+                    last_note="超出池并发上限，已让出自动抢卡名额，原作业仍在队列中")
         changed = True
     if next_job is not None:
         wait_h = (grab.get("settings") or {}).get("default_wait_h", GRAB_DEFAULT_SETTINGS["default_wait_h"])
@@ -724,55 +720,71 @@ def _tick_pool_timeouts_and_absorb_in_tx(
             "attempt": None,
         })
         changed = True
+    if displaced and next_job is None and not _waiting_intents(grab, now):
+        _ensure_colab_waiting_next_check(grab, now)
     return changed, occupied
+
+
+def _pending_probe(grab, occupied, now):
+    if occupied == grab.get("detected_cap") and grab["next_probe_at"] > now:
+        return max(grab["next_probe_at"], grab.get("rate_limit_until") or 0)
+    return None
 
 
 def _retry_due(grab, occupied, now):
     return (grab.get("next_check_at") or 0) <= now or occupied == grab.get("detected_cap")
 
 
+def _waiting_intents(grab, now):
+    return [t for t in grab.get("tasks") or () if t.get("status") == "waiting" and not FG.is_expired(t, now)]
+
+
 def _plan_enqueue(conn, pid, grab, targets, now, occupied, max_c, board_jobs, context, bound=(), *, plan=None, online=True):
-    """只限制自动建单。守候没有预留卡或 CU，不得加入派发和签租的实占。"""
+    """守候只占建单名额。按可用档位和公平顺序保留前排，至多补一单。"""
     tasks = grab["tasks"]
-    if (occupied is None or occupied >= max_c or grab.get("lease_frozen")
+    if (occupied is None or grab.get("lease_frozen")
             or any(t.get("status") == "needs_reconcile" for t in tasks)):
         return None, ()
-    waiting = [t for t in tasks if t.get("status") == "waiting" and not FG.is_expired(t, now)]
-    need = occupied + len(waiting) + 1 - max_c
-    if need > 0 and (not online or (grab.get("rate_limit_until") or 0) > now):
+    waiting = _waiting_intents(grab, now)
+    slots = max(0, max_c - occupied)
+    can_replace = online and (grab.get("rate_limit_until") or 0) <= now
+    reserved = DB.launching_job_ids(grab).union(bound)
+    waiting = [t for t in waiting if t.get("job_id") not in reserved]
+    automatic = [t for t in waiting if isinstance(t.get("job_id"), int) and not _pending_submission(t)]
+    # 手工和提交未决的守候各留一个名额，热卡预留已计入实占。
+    keep = max(0, slots - (len(waiting) - len(automatic)))
+    if not keep:
+        return None, automatic
+    if len(automatic) == keep and not can_replace:
         return None, ()
     excluded = {t.get("job_id") for t in tasks if t.get("status") not in FG.TERMINAL_STATUSES}
-    excluded.update(bound)
+    excluded.update(reserved)
     excluded.update(int(k) for k in grab.get("suppressed_jobs", {}) if k.isdigit())
     if plan is None:
         plan = _queue_plan_in_conn(conn, pid, grab=grab, targets=targets, context=context, board_jobs=board_jobs, now=now)
     else:
         plan = [j for j in plan if j["eligible"]]
+
     def ready(job):
         return _select_next_colab_tier(job["targets"], grab, now)[0] is not None
 
     first = next((j for j in plan if j["job_id"] not in excluded and ready(j)), None)
-    if need <= 0:
+    if len(waiting) < slots:
         return first or next((j for j in plan if j["job_id"] not in excluded), None), ()
-    if not first:
-        return None, ()
-    # 缩容后仍有能派发的历史守候时，先消化积压，不为新单成批撤回。
-    waiting_ids = {t.get("job_id") for t in waiting}
+
+    ordered = _ordered_intents(automatic, plan)
+    waiting_ids = {t["job_id"] for t in automatic}
     ranks = {j["job_id"]: j["fair_rank"] for j in plan if j["job_id"] in waiting_ids and ready(j)}
-    if need > 1 and ranks:
-        return None, ()
-    # 当轮有更优候选才让位。只结束自动守候，原作业仍排队，不碰在途或暂停项。
-    due = _retry_due(grab, occupied, now)
-    displaced = []
-    for task in reversed(_ordered_intents(waiting, plan)):
-        jid = task.get("job_id")
-        if not isinstance(jid, int) or _mapping_or_empty(task.get("attempt")).get("submit_sent"):
-            continue
-        if jid not in ranks or (due and ranks[jid] > first["fair_rank"]):
-            displaced.append(task)
-            if len(displaced) == need:
-                return first, displaced
-    return None, ()
+
+    def blocked(task):
+        return task["job_id"] not in ranks or (task.get("next_retry_at") or 0) > now
+
+    ordered.sort(key=blocked)
+    if can_replace and first:
+        tail = ordered[keep - 1]
+        if blocked(tail) or (_retry_due(grab, occupied, now) and ranks[tail["job_id"]] > first["fair_rank"]):
+            return first, ordered[keep - 1:]
+    return None, ordered[keep:]
 
 
 @dataclass
@@ -800,16 +812,14 @@ def _plan_new(
     preview_enqueue: bool = False,
 ) -> _NewPlan:
     nxt = grab.get("next_check_at")
-    waiting = [t for t in grab["tasks"] if t.get("status") == "waiting" and not FG.is_expired(t, now)]
+    waiting = _waiting_intents(grab, now)
     if not waiting:
         return _NewPlan(nxt, skip=True)
     if occupied is None or not prov_online or grab.get("lease_frozen") or any(t.get("status") == "needs_reconcile" for t in grab["tasks"]):
         return _NewPlan(None, skip=True)
     blocked_until = grab.get("rate_limit_until") or 0
     if occupied >= max_c:
-        if occupied != grab.get("detected_cap") or grab["next_probe_at"] <= now:
-            return _NewPlan(None, skip=True)
-        blocked_until = max(blocked_until, grab["next_probe_at"])
+        return _NewPlan(_pending_probe(grab, occupied, now), skip=True)
     if blocked_until > now:
         return _NewPlan(blocked_until, skip=True)
     due = _retry_due(grab, occupied, now)
@@ -819,10 +829,14 @@ def _plan_new(
     if preview_enqueue:
         # 只读预演同一轮的补位，后续与真实派发共用档位、预算和重试判定。
         candidate, displaced = _plan_enqueue(conn, pid, grab, targets, now, occupied, max_c, board_jobs, context, plan=plan)
-        if candidate:
+        if displaced:
             removed = {t["id"] for t in displaced}
             waiting = [t for t in waiting if t["id"] not in removed]
+        if candidate:
             waiting.append({"job_id": candidate["job_id"]})
+    waiting = [t for t in waiting if not _pending_submission(t)]
+    if not waiting:
+        return _NewPlan(None, skip=True)
     if not due:
         # 只放行首枪，不能借新意图提前重试排在前面的旧任务。
         waiting = [t for t in waiting if not _try_count(t)]
@@ -918,7 +932,7 @@ def next_colab_grab_due_at(now: float | None = None) -> float | None:
                 continue
             targets = _pool_effective_targets(row, grab)
             if any(t.get("status") == "waiting" for t in grab["tasks"]):
-                if any(t.get("status") == "waiting" and FG.is_expired(t, cur) for t in grab["tasks"]):
+                if any(t.get("status") == "waiting" and FG.is_expired(t, cur) and not _pending_submission(t) for t in grab["tasks"]):
                     due_list.append(cur)
                     continue
                 nxt = _visible_next_check(conn, pid, grab, targets, cur, int(row[3]), True)
@@ -931,7 +945,13 @@ def next_colab_grab_due_at(now: float | None = None) -> float | None:
                 continue
             max_c = effective_cap(int(row[3]), grab, new_at=cur)
             occupied = _new_occupancy(conn, pid, grab, cur, pstat)
-            if occupied is None or occupied >= max_c:
+            if occupied is None:
+                continue
+            if occupied >= max_c:
+                # 守候裁空后，排队作业仍需在探测窗口开启时唤醒。
+                probe = _pending_probe(grab, occupied, cur)
+                if probe is not None and occupied < int(row[3]):
+                    due_list.append(probe)
                 continue
             candidate, _ = _plan_enqueue(conn, pid, grab, targets, cur, occupied, max_c,
                                          _prefetch_board_deps_for_pool(pid, cur), _QueueRound())
@@ -2433,7 +2453,7 @@ def control_colab_grab_task(
         tid = str(task.get("id") or tid)
         st = str(task.get("status") or "")
         att = task.get("attempt") if isinstance(task.get("attempt"), dict) else None
-        sent = bool(att and att.get("submit_sent") and not att.get("refused"))
+        sent = _pending_submission(task)
 
         if action == "pause":
             if st in FG.TERMINAL_STATUSES:
