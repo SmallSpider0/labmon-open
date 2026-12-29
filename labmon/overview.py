@@ -468,7 +468,7 @@ def _queue_limits(regs: list[dict], hosts: list[dict], prev: dict) -> None:
         st = e.get("status") or {}
         for q in [*(st.get("queues") or ()), *(st.get("shared_lists") or ())]:
             if "per_host" in q and q.get("root") and q.get("jobs"):
-                k = reg_key(q.get("pool") or e["id"], homes.get(e["id"]) or e.get("home")), key(q)
+                k = reg_key(q.get("pool") or e["id"], homes.get(e["id"]) or CP.shared_home_of_entry(e)), key(q)
                 limits[k] = q["per_host"] or limits.get(k)
     for r in regs:
         old = prev.get(reg_key(r["host"], r.get("home"))) or {}

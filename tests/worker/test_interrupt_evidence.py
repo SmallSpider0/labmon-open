@@ -43,14 +43,17 @@ class InterruptEvidenceTest(UnitBase, MediumTest):
 
     def test_renew_to_worker_and_authorized_history(self):
         def local_op(hid, home, op, spec, **kw):
+            self.assertEqual(home, self.m.HOME)
             return self.m.run_op(op, spec)
 
         self.w.write_status([self.q], [], {}, self.m.POLICY, {}, self.now)
         status = json.loads(Path(self.w.p.status).read_text())
         pending, _ = fleetops._pending_grace_jobs(status["running"], set())
+        cfg = config.host_defaults(dict(id=self.w.host, ssh="", worker_home=self.m.HOME))
+        entry = overview._host_entry(cfg, None, None, False, None, self.board, self.now)
         with patch.object(queuectl, "_run_remote", local_op):
             sent, _, _, errors = fleetops._send_grace_stops(
-                pending, self.w.host, dict(worker_home=self.m.HOME), None, status["caps"], queuectl.graceful_stop_job)
+                pending, self.w.host, {}, entry, status["caps"], queuectl.graceful_stop_job)
         self.assertEqual((sent, errors), (["step"], []))
         self.assertTrue(self.w.load_kills())
         self.assertTrue(Path(self.q["root"], ".stop").exists())

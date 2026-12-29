@@ -1286,8 +1286,7 @@ def _snap_running_names(snap: dict | None, root: str, jobs: str, *,
     out: set[str] = set()
     for e in (snap or {}).get("hosts") or []:
         eh = str(e.get("id") or "")
-        ehome_raw = e.get("home")
-        ehome = ehome_raw.rstrip("/") if isinstance(ehome_raw, str) and ehome_raw else reg_meta.get(eh, (None, False))[0]
+        ehome = CP.shared_home_of_entry(e) or reg_meta.get(eh, (None, False))[0]
         e_sa = bool(e.get("standalone")) or reg_meta.get(eh, (None, False))[1]
         if standalone:
             if host and eh != str(host):
@@ -3053,10 +3052,10 @@ def _kill_targets(who: U.Ident | None, project: str, hid: str, snap: dict | None
     if hid == WP.DOMAIN:                       # 域（#671 B4）：在会领这个项目域清单的那几台上找：可用算力里、在它的域盘上（pool.domain_home、domain_hosts）
         # 再加上快照里在跑本项目域行、在这块盘上的主机：已从可用算力里去掉、还在收尾的主机上的行照样终止得了
         _, dom_home = _entry_target(who, project, hid, snap=snap)
-        dk = CF.home_key({"id": WP.DOMAIN, "worker_home": dom_home})
+        domain_path = CP.norm_shared_home_path(dom_home)
         target_hosts = list(dict.fromkeys([str(h["id"]) for h in PO.domain_hosts(project, home=dom_home)] + [
-            str(e["id"]) for e in (snap or {}).get("hosts") or [] if e.get("id") and e.get("home")
-            and CF.home_key({"id": WP.DOMAIN, "worker_home": e["home"]}) == dk
+            str(e["id"]) for e in (snap or {}).get("hosts") or [] if e.get("id") and domain_path
+            and CP.shared_home_of_entry(e) == domain_path
             and any(isinstance(j, dict) and j.get("project") == project and j.get("shared") == WP.DOMAIN for j in (e.get("status") or {}).get("running") or [])]))
         if not target_hosts and any(q.get("project") == project and q.get("joint")
                                     for x in JT.reg_rows(snap, project) for q in x.get("queues") or []):
@@ -3178,7 +3177,7 @@ def _locate_kill_job(who: U.Ident | None, project: str, hid: str, snap: dict | N
         check_user_root_fence(who, chosen["root"], eff_pool, hid=th, project=project, snap=snap, existing=True)
 
     hc = next((CF.host_defaults(h) for h in CF.active_hosts() if str(h.get("id")) == th), None) or _host_cfg_for(th)
-    target_home = (hc or {}).get("worker_home") or e.get("home") or (pcfg.get("worker_home") if pcfg else None)
+    target_home = (hc or {}).get("worker_home") or e.get("worker_home") or (pcfg.get("worker_home") if pcfg else None)
     if hidden and not target_home:
         raise QueueError(409, "暂时无法停止联合任务，请刷新状态后重试")
     if not target_home:

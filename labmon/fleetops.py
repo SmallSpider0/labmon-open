@@ -7023,7 +7023,7 @@ def _send_grace_stops(pending_jobs: list[tuple[str, dict]], hid: str, hc: dict, 
     for jkey, j in pending_jobs:
         jname = str(j.get("name") or "?")
         try:
-            res = stop_fn(hid, j, actor="auto_renew", home=hc.get("worker_home") or (e_host or {}).get("home"), caps=caps)
+            res = stop_fn(hid, j, actor="auto_renew", home=hc.get("worker_home") or (e_host or {}).get("worker_home"), caps=caps)
             if isinstance(res, dict) and res.get("ok"):
                 new_sent_names.append(jname)
                 new_sent_keys.add(jkey)

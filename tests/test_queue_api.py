@@ -26,6 +26,7 @@ from tests.sizes import LargeTest, SmallTest  # noqa: E402
 from labmon import __main__ as CLI  # noqa: E402
 from labmon import api as A  # noqa: E402
 from labmon import config as CF  # noqa: E402
+from labmon import overview as OV  # noqa: E402
 from labmon import lease as LS  # noqa: E402
 from labmon import store as DB  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
@@ -986,8 +987,16 @@ class QueueOpsAndServerTest(LargeTest):
 
         def row(name, pid, queue, shared=None):
             return {"project": "pa", "name": name, "pid": pid, "t0": 1730000000.0, "root": str(self.pa_root), "queue": queue, **({"shared": shared} if shared else {})}
-        snap = {"hosts": [{"id": "h1", "worker_up": True, "home": str(self.work_home), "status": {"running": [row("d1", 4001, "dom.txt", "domain")], "waiting": []}},
-                          {"id": "h2", "worker_up": True, "home": str(self.work_home), "status": {"running": [row("d2", 4002, "q2.txt")], "waiting": []}}],
+
+        def entry(hid, job, home=self.work_home):
+            cfg = CF.host_defaults(dict(id=hid, ssh="", worker_home=str(home)))
+            e = OV._host_entry(cfg, None, None, False, None, ST.state_dir(), time.time())
+            e.update(worker_up=True, status={"running": [job], "waiting": []})
+            return e
+
+        job = row("d1", 4001, "dom.txt", "domain")
+        snap = {"hosts": [entry("h1", job), entry("h2", row("d2", 4002, "q2.txt")),
+                          entry("h3", job, self.base / "other")],
                 "regs": [{"host": "domain", "home": str(self.work_home), "queues": [
                     {"root": str(self.pa_root), "jobs": "dom.txt", "project": "pa", "shared": "domain"}]}]}
         with mock.patch.object(PJ, "compute_scope", return_value=scope("h2")):          # h1 已不在可用算力里、还在收尾
@@ -999,6 +1008,10 @@ class QueueOpsAndServerTest(LargeTest):
         with mock.patch.object(PJ, "compute_scope", return_value=scope()):
             r = QCTL.kill_job(amy, "pa", "domain", "d1", snap=snap)
             self.assertEqual(r["host"], "h1")
+
+        # 已移出配置的收尾主机，定位时只能从快照取下发目录。
+        snap["hosts"] = [entry("retired", job)]
+        self.assertEqual(QCTL._locate_kill_job(None, "pa", "domain", snap, True, "d1", None)[2], str(self.work_home))
 
     def test_new_queue_empty_env_from_no_overwrite_and_rollback(self):
         """#336：new_queue 新建空清单、--env-from 独立 QUEUE_STATE/QUEUE_LOGS、防覆盖 409 与登记失败回滚。"""

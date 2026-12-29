@@ -212,6 +212,7 @@ class QueueRmForceTest(SmallTest):
         make_token(who.name, role="user", scopes=("project",))
         config.hosts_file().write_text(
             '[[hosts]]\nid = "srv-a"\nreturned = "2026-12-03 10:00:00"\n'
+            f'worker_home = "{self.root}"\n'
             '[[hosts]]\nid = "srv-b"\nssh = "srv-b.example.invalid"\nusers = ["demo-user"]\n'
             f'worker_home = "{self.root}"\n',
         )
