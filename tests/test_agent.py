@@ -1,6 +1,7 @@
 """出站 HTTPS Agent 主机接入通道测试（#402）：配置与权限模型、安全隔离、协议端到端闭环、混合多主机与资源上限。"""
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shutil
@@ -2342,7 +2343,8 @@ class AgentWindowsNoWindowTest(MediumTest):
         with tempfile.TemporaryDirectory() as td:
             wh = Path(td) / "wh"
             wh.mkdir(parents=True, exist_ok=True)
-            (wh / "probe.py").write_text("print('{}')\n", encoding="utf-8")
+            probe = wh / "probe.py"
+            probe.write_text("# 支持 --stdin\nprint('{}')\n", encoding="utf-8")
             (wh / "labmon_worker.py").write_text("print('ok')\n", encoding="utf-8")
             ag = LA.LabmonAgent(["https://127.0.0.1:8765"], "win-ag", "lma_test", data_root=td, worker_home=str(wh))
 
@@ -2359,7 +2361,7 @@ class AgentWindowsNoWindowTest(MediumTest):
                 proc.returncode = 0
                 proc.communicate.side_effect = [(out, "") for out in (
                     '{"t": 1, "host": "win-ag"}', "RTX 4090, 24564 MiB",
-                    "", "ok", "worker：运行中 (pid 1234)", "ok", "ok", "ok",
+                    "", "ok", "worker：运行中 (pid 1234)", "ok", "ok", "ok", "{}",
                 )]
                 # 1) _run_probe_spec
                 out = ag._run_probe_spec({"mounts": []})
@@ -2379,8 +2381,13 @@ class AgentWindowsNoWindowTest(MediumTest):
                 # 8) _op_override
                 res_ovr = ag._op_override({"action": "add", "kind": "pause", "target": "p1", "worker_home": str(wh)})
                 self.assertTrue(res_ovr["ok"], res_ovr)
+                # 9) 旧探针通过命令行接收 Base64 参数
+                probe.write_text("print('{}')\n", encoding="utf-8")
+                self.assertEqual(ag._run_probe_spec({"mounts": []}), {})
 
-            self.assertEqual(spawn.call_count, 8)
+            self.assertEqual(spawn.call_count, 9)
+            self.assertEqual(spawn.call_args_list[0].args[0][-1], "--stdin")
+            self.assertEqual(json.loads(base64.b64decode(spawn.call_args.args[0][-1])), {"mounts": []})
             for i, call in enumerate(spawn.call_args_list):
                 self.assertEqual(call.kwargs["creationflags"], 0x08000000)
                 self.assertEqual(call.kwargs["stdin"], LA.subprocess.PIPE if i == 0 else LA.subprocess.DEVNULL)
