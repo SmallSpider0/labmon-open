@@ -151,6 +151,7 @@ class DeadDepParallelWindowTest(MediumTest):
             if status == "pending" or age:
                 self.assertCountEqual(launched, ["e", "f"] if age else ["c", "d"])
                 self.assertEqual({x["name"]: x["dep"] for x in host.status_dict()["waiting"]}, {"a": "wait", "b": "wait"})
+                self.assertFalse({"a", "b"} & {j["name"] for ln in host.status_dict()["plan"]["lanes"] for j in ln["jobs"]})
                 host.worker.running.clear()
                 q.done(*launched).clear_current()
             else:
@@ -180,6 +181,7 @@ class DeadDepParallelWindowTest(MediumTest):
         q = world.queue("pa", "reserve", rows, on=host)
         self.assertEqual(world.tick(host, queues=[q]), ["hold_x"])
         self.assertEqual([x["name"] for x in host.status_dict()["waiting"]], ["miss"])
+        self.assertEqual([j["name"] for ln in host.status_dict()["plan"]["lanes"] for j in ln["jobs"]], ["hold_x"])
         q2 = world.queue("pa", "resource", ["# labmon: par=2", "big|true # gpus=4", "mate|true # gpus=0 gang=g:2",
                                              "tail|true # gpus=0"], on=host)
         self.assertEqual(world.tick(host, queues=[q2], first=False), [])
@@ -285,7 +287,7 @@ class DeadDepParallelWindowTest(MediumTest):
             self.assertEqual(wmap[nm]["dep"], "wait")
         self.assertEqual((wmap["d1"]["dep"], wmap["w1"]["dep"]), ("failed", "wait"))
 
-    def test_unknown_duration_upstream_still_holds_slot_in_simulate_and_backlog(self):
+    def test_unknown_duration_skips_waiters_in_simulate_and_backlog(self):
         w = World(self)
         t = w.host("t").shared().gpus(1, total_mb=40000)
         est = {"vram": 0, "src": "", "ram": 1, "ram_src": "", "cpus": 1, "cpu_src": ""}
@@ -294,13 +296,13 @@ class DeadDepParallelWindowTest(MediumTest):
         q_sim = {"key": "q1", "kind": "queue", "project": "pa", "allowed": None, "since": w.now, "par": 2,
                  "jobs": [spec("w1", "true # gpus=0 est_min=10 after=unk_up"), spec("w2", "true # gpus=0 est_min=10 after=unk_up"), spec("u1", "true # gpus=0 est_min=10")]}
         out, stuck = t.m.simulate(w.now, snap, [q_sim], set(), ends={("pa", "unk_up"): None}, dead=set())
-        self.assertEqual(out, [])
-        self.assertIn("q1", stuck)
+        self.assertEqual([(e["name"], e["t0"]) for e in out], [("u1", w.now)])
+        self.assertIn("unk_up", stuck["q1"])
 
         view = t.m.shared_room(t.m.sim_snapshot(snap, None), [], w.now)
         bout1, bstuck1 = t.m.backlog_sched(w.now, [{"key": "s1", "project": "pa", "par": 2, "since": w.now, "run": [], "hosts": ["t"], "jobs": q_sim["jobs"]}], {"t": view}, ends={("pa", "unk_up"): None}, dead=set())
-        self.assertEqual(bout1, [])
-        self.assertIn("s1", bstuck1)
+        self.assertEqual([(e["name"], e["t0"]) for e in bout1], [("u1", w.now)])
+        self.assertIn("unk_up", bstuck1["s1"])
 
         bl_dead = [{"key": "s2", "project": "pa", "par": 2, "since": w.now, "run": [], "hosts": ["t"], "jobs": [
             spec("w1", "true # gpus=0 est_min=10 after=root_fail"), spec("w2", "true # gpus=0 est_min=10 after=w1"),

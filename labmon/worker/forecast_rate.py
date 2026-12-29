@@ -37,7 +37,7 @@ def _fluid_dep_targets(lanes):
 
 def _fluid_job_ok(r, proj, dep_targets, live_ram=None, has_waiter=False):
     """单行是否满足远景流体推进全部安全护栏（非占位/非成组/无依赖/非依赖目标/有限正时长/无稳态回收，#920）。"""
-    if has_waiter or r.get("hold") or r.get("gang") or r.get("deps") or r.get("deps_any") or r.get("v_tail"):
+    if has_waiter or r.get("miss") or r.get("miss_hosts") or r.get("hold") or r.get("gang") or r.get("deps") or r.get("deps_any") or r.get("v_tail"):
         return False
     du = r.get("dur")
     if not (_fin(du) and float(du) > 0.0):
@@ -451,7 +451,7 @@ def _ps_launch_hook(yj, r, cs, active_jobs, t, t1, model, cache, on_update):
     _ps_recalc(active_jobs, t, {c["uuid"] for c in cs}, model=model, cache=cache, skip=yj, on_update=on_update)
 
 
-def _ps_apply_t1(y, new_t1, new_vrel_t, ends, rows=None, ends_at=None, live_out=None):
+def _ps_apply_t1(y, new_t1, new_vrel_t, set_end, rows=None, ends_at=None, live_out=None):
     """PS 速率重算后同步写回任务结束时刻及关联索引（simulate 与 backlog_sched 共用，#920）。"""
     has_real = y.get("t1") is not None
     if has_real:
@@ -479,7 +479,7 @@ def _ps_apply_t1(y, new_t1, new_vrel_t, ends, rows=None, ends_at=None, live_out=
     pr = eo["project"] if eo is not None else (y.get("project") or (y["_run_ref"][0] if y.get("_run_ref") is not None else None))
     nm = eo["name"] if eo is not None else y.get("name")
     if has_real and pr and nm and not y.get("hold"):
-        ends[(pr, nm)] = new_t1
+        set_end((pr, nm), new_t1)
     if rows is not None and y.get("_row_i") is not None:
         rows[y["_row_i"]][3] = new_t1
     if ends_at is not None and y.get("_ea_i") is not None:
