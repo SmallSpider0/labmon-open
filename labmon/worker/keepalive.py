@@ -28,28 +28,14 @@ def ka_log_time(ts):
 
 # ---- 保活看门狗：会把 worker 停掉的 GPU 保活又拉起来的进程（借来的主机上暂停，还卡时恢复）----
 KA_REF = re.compile(r"(?i)keep_?alive\w*\.(?:py|sh)\b|\bka\.sh\b")   # 提到保活程序：train_keep_alive.py、keepalive_guard.sh、ka.sh 这类文件名
-
-
 LOOP_RE = re.compile(r"\bwhile\b|\buntil\b|\bsleep\b|\bwatch\b|schedule\.every")  # 在循环里、隔一会儿再看
-
-
 GPU_RE = re.compile(r"nvidia-smi|pynvml|gpustat|nvitop")                   # 盯着 GPU
 
-
 WATCH_SKIP = ("ka.sh", "gpu_queue.sh", "labmon_worker.py", "fleet_guard.sh")   # labmon 自己的：保活停启入口、旧队列、worker、保活守护
-
-
 WATCH_EVERY = 600        # 借来的主机多久找一遍看门狗
-
-
 SURE_WAIT = "；确定的：要卡时它把保活拉起来就暂停，还卡时恢复"   # 找到、还没暂停的确定的看门狗（frozen.json 的 seen）后面接的说明（#31）
-
-
 LOCK_WAIT_S = 60         # 看门狗一直持着平时不持的锁这么久：记一次事件（照样不暂停，#38）
-
-
 FIGHT_S = 3600           # 保活被重开的次数按这么久算（状态的 kafight、看板告警）
-
 
 KA_QUERY_S = 10
 KA_START_S = 30
@@ -59,12 +45,8 @@ KA_TIMEOUT_RC = 124
 KA_COOLING_RC = 125
 KA_COOLING = "保活命令超时后等待复查"
 
-
 KA_STUCK_S = 120         # 要卡时停保活连着失败这么久（且至少两次）算 worker 停不了它：ka_stuck 事件、状态的 keepalive.stuck（#102）
-
-
 KA_LOG_LAG = (-5, 30)    # ka.sh 记 RESTORED 的时刻比保活进程启动晚多少秒（它起来后最多等 20 秒才记；前后各留余量）：ka_caller 按它认这台的那条
-
 
 CRON = ("/etc/crontab", "/etc/cron.d", "/var/spool/cron")   # cron 在跑时看这些定时任务里有没有拉起保活的（暂停不了，只提醒）
 
