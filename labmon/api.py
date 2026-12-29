@@ -1195,7 +1195,7 @@ def _worker_queue_fence(sub: str, hid: str, rest: list[str], project: str | None
 
 
 def _worker_record_reg(hid: str, rest: list[str], project: str, stop: str | None, rm_home: str | None,
-                       add_pool: dict | None, add_host_cfg: dict | None, auto_expand: bool, per_host: int | None) -> None:
+                       add_pool: dict | None, add_host_cfg: dict | None, per_host: int | None) -> None:
     """在登记锁内记录已生效的清单。"""
     dom = hid == DOMAIN
     want_pool = add_pool is not None or dom
@@ -1212,7 +1212,7 @@ def _worker_record_reg(hid: str, rest: list[str], project: str, stop: str | None
         is_pool=want_pool,
         pool_id=(DOMAIN if dom else add_pool["id"] if add_pool else None),
         platform_pool=(None if want_pool else (add_host_cfg.get("platform_pool") if add_host_cfg else None)),
-        stop=stop, auto_expand=auto_expand, per_host=per_host,
+        stop=stop, per_host=per_host,
     )
 
 
@@ -1346,7 +1346,6 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
         if sub == "add" and project and not submission:
             if err := PJ.check_compute_target(project, hid, who=who):
                 return {"rc": 2, "out": "", "err": f"[labmon] {err}\n"}
-        auto_expand = bool(submission and submission.auto_expand)
         with HOSTS_LOCK if submission and not _locked_submission else nullcontext(), \
                 PJ._reg_locked() if sub in ("add", "rm") and not _locked_submission else nullcontext():
             if submission and project and not _locked_submission:
@@ -1369,15 +1368,15 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
             rc, out = W.run_out(sub, hid, rest, gpus, project=project if sub != "rm" else None, stop=stop,
                                 **({"who": who} if who is not None and (sub in ("add", "rm") or (sub == "fit" and lst)) else {}),
                                 **({"home": rm_home} if rm_home else {}),
-                                **({"expect_project": project} if (own or non_owner_personal or auto_expand) and sub in ("add", "rm") and project else {}),
-                                **({"auto_expand": True} if auto_expand else {}),
+                                **({"expect_project": project} if (own or non_owner_personal or submission) and sub in ("add", "rm") and project else {}),
+                                **({"no_move": True} if submission else {}),
                                 **fl, **cl, **add_fence)
             if sub == "add" and rc != 0:
                 QCTL.raise_add_conflict(out)
             if sub == "add" and rc == 0 and len(rest) == 2 and project:
                 out, receipt = _add_receipt(out, who, project, hid, rest)
                 if not _locked_submission:
-                    _worker_record_reg(hid, rest, project, stop, rm_home, add_pool, add_host_cfg, auto_expand, receipt.get("per_host"))
+                    _worker_record_reg(hid, rest, project, stop, rm_home, add_pool, add_host_cfg, receipt.get("per_host"))
             if sub == "add" and rc and "原清单未修改" in out:
                 return dict(rc=rc, out="", err=out)
     except ConfigError as e:

@@ -528,7 +528,6 @@ class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
         add_account(self.alice.name, "user")
         self.write_hosts()
         self._check_fallback_and_target()
-        self._check_new_queue_root()
         self._check_fit_fallback()
         self._check_status_privacy()
 
@@ -568,49 +567,9 @@ class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
             QCTL.parse_queue_target("pool:a100")
         self.assertIn("pool:<id>:<清单文件名>", str(ve.exception))
 
-    def _check_new_queue_root(self):
-        # 5d. new_queue 未传 --root 且无已有登记目录时：
-        #     - 规范目录尚未初始化（远端 404）时转 400 并提示示例 --root 与 project init 命令；
-        #     - 规范目录已存在且无歧义时自动推导 --root 直接创建并登记（#825）。
-        #     同时校验真实上游 users.me() 附带 pool_info（含展开后的 user_root 围栏摘要）。
-        PJ.put_config("pa", 'id = "pa"\n', owner="ALICE")
-        ST.save_json(DK._f("owners.json"), {"owners": {"alice_work": "ALICE"}, "limits": {}})
-        me_alice = U.me(self.alice, "lan")
-        pinfo = {x["host_id"]: x for x in (me_alice.get("pool_info") or [])}
-        self.assertIn("pool:a100", pinfo)
-        self.assertEqual(pinfo["pool:a100"]["user_root"], f"{self.shared / 'alice_work'}")
-
-        from labmon.worker import ops as WOPS
-        import json as _json
-
-        def _local_op_ssh(h, cmd, stdin=""):
-            req = _json.loads(stdin)
-            res = WOPS.run_op(req["op"], req["spec"])
-            return (0, _json.dumps(res, ensure_ascii=False))
-
-        with mock.patch.object(LS, "primary", return_value=True):
-            with self.assertRaises(QCTL.QueueError) as qe:
-                QCTL.new_queue(self.alice, "pa", "pool:a100", "q1.txt", snap={"regs": []}, ssh_fn=_local_op_ssh)
-        self.assertEqual(qe.exception.code, 400)
-        self.assertIn(f"--root {self.shared / 'alice_work'}/projects/pa", qe.exception.msg)
-        self.assertIn("labmon project init pool:a100 pa", qe.exception.msg)
-
-        # 规范目录由 project init 建好后，省略 --root 自动推导成功
-        pa_dir = self.shared / "alice_work" / "projects" / "pa"
-        pa_dir.mkdir(parents=True, exist_ok=True)
-        w_calls = []
-        with mock.patch.object(LS, "primary", return_value=True):
-            r_auto = QCTL.new_queue(
-                self.alice, "pa", "pool:a100", "q1.txt", snap={"regs": []},
-                ssh_fn=_local_op_ssh,
-                worker_fn=lambda *a, **k: w_calls.append(a) or {"rc": 0, "out": "added\n", "err": ""},
-            )
-        self.assertEqual(r_auto["root"], str(pa_dir))
-        self.assertTrue((pa_dir / "q1.txt").is_file())
-        self.assertTrue((pa_dir / "q1.env").is_file())
-        self.assertEqual(len(w_calls), 1)
-
     def _check_fit_fallback(self):
+        PJ.put_config("pa", 'id = "pa"\n', owner=self.alice.name)
+        DK.set_owner("alice_work", self.alice.name)
         # 5e. api.worker fit 仅在 rc == 255 时回退下一台，遇业务错（rc == 2）立即返回
         alice_root = f"{self.shared / 'alice_work'}/projects/pa"
         fit_calls = []
@@ -870,6 +829,76 @@ users = ["carol"]
 class PoolOnlyUserShellTest(_PoolFixture, LargeTest):
     REQUIRES = frozenset({"bash", "posix"})
 
+    def _joint_disk(self):
+        """临时共享盘运行真实联合登记程序，连接只走本地。"""
+        from labmon import overview as OV
+        from labmon.worker import common as WC, queue as WQ
+
+        home = self.shared / "labmon"
+        home.mkdir()
+        (home / "worker").symlink_to(Path(WQ.__file__).parent, target_is_directory=True)
+        ST.save_json(ST.state_root() / "server.json", {"id": "test-instance", "primary": True})
+        now = int(time.time())
+        ST.save_json(home / LS.FILE, {"holder": LS.ident(), "renew": now, "ttl": LS.TTL})
+        hosts = []
+        for h in CF.active_hosts():
+            if h["id"] in ("h1", "h2", "h3"):
+                status = dict(t=now, host=h["id"], caps=list(WC.CAPS), running=[], external=[], waiting=[], info={})
+                raw = ("\n" + OV.SEP + "\n").join([json.dumps(status), "", "", str(now), "", "", "", "", ""])
+                hosts.append(OV._host_entry(h, raw, None, False, None, ST.state_dir(), now))
+                OV._annotate(hosts[-1], h, [], {}, {}, now)
+        self.assertEqual({h["id"] for h in hosts if h["worker_up"]}, {"h1", "h2", "h3"})
+        ST.save_json(ST.state_dir() / "snapshot.json", {"hosts": hosts, "regs": []})
+
+        real_ssh = W.ssh
+
+        def local_ssh(h, cmd, stdin="", **kw):
+            if stdin:
+                req = json.loads(stdin)
+                if req.get("create"):
+                    self.assertEqual(req["create"]["user_fence"], req["fences"][0])
+            return real_ssh(dict(h, ssh=None, python=sys.executable), cmd, stdin, **kw)
+
+        self.enterContext(mock.patch.object(W, "ssh", side_effect=local_ssh))
+
+    def test_new_queue_root(self):
+        add_account(self.boss.name, "admin")
+        add_account(self.alice.name, "user")
+        self.write_hosts()
+        PJ.put_config("pa", 'id = "pa"\n', owner="ALICE")
+        ST.save_json(DK._f("owners.json"), {"owners": {"alice_work": "ALICE"}, "limits": {}})
+        me_alice = U.me(self.alice, "lan")
+        pinfo = {x["host_id"]: x for x in (me_alice.get("pool_info") or [])}
+        self.assertIn("pool:a100", pinfo)
+        self.assertEqual(pinfo["pool:a100"]["user_root"], f"{self.shared / 'alice_work'}")
+
+        self._joint_disk()
+        pa_dir = self.shared / "alice_work" / "projects" / "pa"
+        with self.assertRaises(QCTL.QueueError) as qe:
+            QCTL.new_queue(self.alice, "pa", "pool:a100", "q1.txt")
+        self.assertEqual(qe.exception.code, 400, qe.exception.msg)
+        self.assertIn(f"--root {pa_dir}", qe.exception.msg)
+        self.assertIn("labmon project init pool:a100 pa", qe.exception.msg)
+        with self.assertRaises(QCTL.QueueError) as explicit:
+            QCTL.new_queue(self.alice, "pa", "pool:a100", "q1.txt", root=str(pa_dir))
+        self.assertEqual(explicit.exception.code, 404)
+        rc, out = W.project_init("pool:a100", "pa", who=self.alice)
+        self.assertEqual(rc, 0, out)
+        (pa_dir / "q1.txt").write_text("keep")
+        with self.assertRaises(QCTL.QueueError) as conflict:
+            QCTL.new_queue(self.alice, "pa", "pool:a100", "q1.txt")
+        self.assertEqual(conflict.exception.code, 409)
+        self.assertEqual((pa_dir / "q1.txt").read_text(), "keep")
+        (pa_dir / "q1.txt").unlink()
+        r_auto = QCTL.new_queue(self.alice, "pa", "pool:a100", "q1.txt")
+        self.assertEqual(r_auto["root"], str(pa_dir))
+        self.assertEqual((r_auto["entry"], r_auto["pools"]), ("domain", ["a100", "h800"]))
+        self.assertTrue((pa_dir / "q1.txt").is_file())
+        self.assertTrue((pa_dir / "q1.env").is_file())
+        reg, = ST.snapshot()["regs"]
+        queue, = reg["queues"]
+        self.assertEqual((reg["host"], queue["joint"]["id"]), ("domain", r_auto["joint"]))
+
     def test_init_and_new_account_collides_with_another_person(self):
         add_account("boss", "admin", person="ALICE")
         add_account("ALICE", "user", person="BOB")
@@ -886,11 +915,10 @@ class PoolOnlyUserShellTest(_PoolFixture, LargeTest):
         self._check_pool_init_and_new("pool:h800", "my_work", "admin")
 
     def _check_pool_init_and_new(self, pool, own_dir, other_dir):
-        from labmon.worker import ops as WOPS
-        PJ.put_config("pa", 'id = "pa"\n', owner="ALICE")
-        real_ssh = W.ssh
-        with mock.patch.object(W, "ssh", side_effect=lambda h, *a, **kw: real_ssh({**h, "ssh": None}, *a, **kw)):
-            rc, out = W.project_init(pool, "pa", who=self.alice)
+        from labmon import joint as JT
+        PJ.put_config("pa", 'id = "pa"\n', owner=self.alice.name)
+        self._joint_disk()
+        rc, out = W.project_init(pool, "pa", who=self.alice)
         self.assertEqual(rc, 0, out)
         own = self.shared / own_dir
         self.assertTrue((own / "projects/pa").is_dir(), out)
@@ -899,19 +927,14 @@ class PoolOnlyUserShellTest(_PoolFixture, LargeTest):
         info = {p["host_id"]: p["user_root"] for p in U.me(self.alice, "lan")["pool_info"]}
         self.assertEqual(info[pool], str(own))
 
-        def local_op(h, cmd, stdin=""):
-            req = json.loads(stdin)
-            self.assertEqual(req["spec"]["user_fence"], str(own))
-            return 0, json.dumps(WOPS.run_op(req["op"], req["spec"]))
-
-        with mock.patch.object(LS, "primary", return_value=True):
-            res = QCTL.new_queue(self.alice, "pa", pool, "a.txt", snap={"regs": []}, ssh_fn=local_op,
-                                 worker_fn=lambda *a, **kw: {"rc": 0})
+        res = QCTL.new_queue(self.alice, "pa", pool, "a.txt")
+        self.assertEqual(res["pools"], ["a100", "h800"])
+        item = JT._index()[str(self.shared / "labmon")]["lists"][res["joint"]]
+        self.assertEqual(item["fences"], [str(own)])
         self.assertEqual(res["root"], str(own / "projects/pa"))
         self.assertTrue((own / "projects/pa/a.txt").exists())
         with self.assertRaises(QCTL.QueueError) as cm:
-            QCTL.new_queue(self.alice, "pa", pool, "other.txt", root=str(self.shared / other_dir / "projects/pa"),
-                           snap={"regs": []}, ssh_fn=local_op)
+            QCTL.new_queue(self.alice, "pa", pool, "other.txt", root=str(self.shared / other_dir / "projects/pa"))
         self.assertEqual(cm.exception.code, 403)
 
     def test_admin_queue_default_and_explicit_maintenance(self):
@@ -919,6 +942,8 @@ class PoolOnlyUserShellTest(_PoolFixture, LargeTest):
         self.write_hosts()
         DK.set_owner("admin", "first")
         PJ.put_config("demo", 'id = "demo"\n', owner="boss")
+        # 单池维护允许管理员显式指定旧目录，联合清单仍须遵守所有池的围栏。
+        PJ.set_compute("demo", ["pool:h800"], self.boss.name)
         original = self.shared / "admin/projects/demo"
         with mock.patch.object(QCTL, "_run_remote", return_value={}) as run:
             for root, expected in ((None, self.shared / "boss/projects/demo"), (str(original), original)):

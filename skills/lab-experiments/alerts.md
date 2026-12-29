@@ -95,6 +95,7 @@ labmon escalate resolve --project demo --key eval:scope
   1. Run `labmon disk` and `labmon disk --me` to pinpoint large directories/files (never run `du`/`find` on a Shared Drive);
   2. Pause or remove queued large-write jobs (`labmon pause` or `labmon queue rm`) to halt further growth;
   3. Fix by source: move **open-source base weights / public datasets** into public `weights/`/`datasets/` (check duplicates first and use non-nesting atomic rename); move **recomputable caches** into `$LABMON_CACHE` (with `needs=`); move **run-then-evaluate large intermediate weights / probes / ablation checkpoints** to local `$LABMON_SCRATCH` (evaluate in-job, write back only metrics and representative weights, and clean up); add an `after=<downstream>` `gpus=0` cleanup row for large cross-host staging files;
+     - 仿真或评测若把 GB 级逐 step 轨迹（`trace.csv`、全量策略调用 JSON）或冗长调试 `.log` 裸写到共享盘 `results/`，立即改为先写本机 `$LABMON_SCRATCH`，汇总后只回写紧凑指标。轨迹留档须压缩（`.csv.gz`、`.parquet`、`.json.gz`），禁止跨实验重复拷贝基线轨迹。
   4. **List paths and sizes for user confirmation before deleting old results or checkpoints**; never delete user artifacts unprompted.
 - `idle:<host>:<check>`: GPU stays idle and the **GPU idle keepalive** check failed. Check blocked jobs, worker status, and stale host checks in `monitor.toml`.
 - `throttle:<host>:<start>`: sustained container CPU throttling. Find hardcoded oversized thread counts and switch to `$LABMON_CPUS`.

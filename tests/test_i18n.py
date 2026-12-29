@@ -606,7 +606,7 @@ class EnglishApiSmokeTest(MediumTest):
                 self.assertIn("[d1]", localized["page"])
                 self.assertIn("4 jobs including j0, j1, j2", localized["page"])
             if item["key"].startswith("bigwrite:"):
-                for value in ("project root", "2.0 GiB", "$LABMON_CACHE", "needs="):
+                for value in ("project root", "2.0 GiB", "$LABMON_CACHE", "needs=", "$LABMON_SCRATCH", "results/", ".csv.gz", "baseline"):
                     self.assertIn(value, localized["page"])
 
     def test_lane_in_dependency_and_deadline_alerts(self):

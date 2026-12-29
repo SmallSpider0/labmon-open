@@ -11,7 +11,7 @@
   "joint_counts": "{total} total, {pending} pending / {running} running / {done} done / {failed} failed / {verify} to verify",
   "joint_wait": "Waiting for an eligible pool.",
   "joint_nofit": "No eligible host fits. Check GPUs per host and memory per GPU.",
-  "submission_host": "Use pool for automatic allocation on one drive, pool:<id> for one fixed pool, or specify a host, domain or Colab pool.",
+  "submission_host": "Use pool to combine eligible pools on one drive. Use pool:<id> to choose the drive. You can also specify a host, domain or Colab pool.",
   "pool_auto_joint": "Selected pools on the same drive automatically. Manage this list via {entry}.",
   "queue_entry": "Manage this list via {entry}.",
   "joint_option": "Use auto or two or more pools on one shared drive, such as A,B.",

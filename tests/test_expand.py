@@ -170,11 +170,29 @@ class ExpandTest(JointWorkers, LargeTest):
             queuectl.add_jobs(None, "demo", "pool:A", "dst.txt", ["new|true # gpus=0 est_min=31"])
         self.assertEqual((src.read_text(), dst.read_text()), previous)
 
+    def test_legacy_registration_expands_after_admin_confirmation(self):
+        self.add("legacy", pool_locked=True)
+        self.add("plain")
+        self.refresh()
+        snap = state.snapshot()
+        for q in snap["regs"][0]["queues"]:
+            self.assertNotIn("pool_locked", q)
+            if q["jobs"] == "legacy.txt":
+                # 升级前生成的快照也能直接预览，无需等下一次采集。
+                q["pool_locked"] = True
+        state.save_json(self.snapshot, snap)
+        expand.tick(snap)
+        self.assertFalse(joint.projections())
+        rows = self.preview()
+        self.assertEqual([(r["status"], r["auto_expand"]) for r in rows], [("ready", False)] * 2)
+        self.assertEqual([r["status"] for r in self.apply(rows)], ["expanded"] * 2)
+        self.assertFalse(list(self.registry.glob("*.json")))
+        self.assertEqual([len(items) for items in joint.projections().values()], [2, 2])
+
     def test_classify_and_recheck(self):
         self.add("ready")
         self.add("model", "gpu=L4 vram=2")
         self.add("missing", "gpus=1")
-        self.add("fixed", pool_locked=True)
         for name, marker, value in [("verify", "first.verify", ""), ("exit", "first.a1.rc", "0"),
                                     ("pending", "current", "first 0"), ("frozen", "current", "first 22 a b gone"),
                                     ("paused", "paused", "")]:
@@ -183,7 +201,7 @@ class ExpandTest(JointWorkers, LargeTest):
         self.running()
         rows = {r["jobs"][:-4]: r for r in self.preview()}
         self.assertEqual({k: v["status"] for k, v in rows.items()}, dict(
-            ready="ready", run="running", model="skipped", missing="skipped", fixed="skipped", paused="skipped",
+            ready="ready", run="running", model="skipped", missing="skipped", paused="skipped",
             verify="blocked", exit="blocked", pending="blocked", frozen="blocked"))
         self.api("pools/expand/apply", dict(items=[rows["ready"]] * 21), 400)
         self.api("pools/expand/apply", dict(items=[rows["ready"]], drain_running=1), 400)
@@ -401,11 +419,17 @@ class ExpandTest(JointWorkers, LargeTest):
         projects.set_compute("demo", None, "u1")
         CF.remove_pool("B")
         CF.remove_pool("C")
-        for host, jobs in (("pool", "bare.txt"), ("pool:A", "fixed.txt")):
+        for host, jobs in (("pool", "bare.txt"), ("pool:A", "named.txt")):
             q = dict(host=host, project="demo", jobs=jobs, root=str(self.root))
             res = self.api("queue/new", q, member=True)
-            self.assertEqual(res["auto_expand"], host == "pool")
+            self.assertTrue(res["auto_expand"])
+            self.assertEqual(res["entry"], "pool:A")
             self.api("queue/add", dict(q, line="work|true # vram=3"), member=True)
+        regs = [json.loads(p.read_text()) for p in self.registry.glob("*.json")]
+        self.assertCountEqual([r["jobs"] for r in regs], ["bare.txt", "named.txt"])
+        for r in regs:
+            self.assertTrue(r["auto_expand"])
+            self.assertNotIn("pool_locked", r)
         with mock.patch.object(joint, "_exchange", side_effect=AssertionError("配置保存不应扫描")):
             CF.save_pool("B", hosts=["nodeB"], members=[], user_root_prefix=self.prefix, create=True)
             self.collect()
@@ -413,7 +437,7 @@ class ExpandTest(JointWorkers, LargeTest):
         self.assertFalse(joint.projections())
         snap = self.collect()
         self.assertEqual({q["jobs"]: x["host"] for x in snap["regs"] for q in x["queues"] or []},
-                         {"bare.txt": "domain", "fixed.txt": "pool:A"})
+                         {"bare.txt": "domain", "named.txt": "domain"})
         self.assertEqual(len(joint.projections()), 2)
         with mock.patch.object(joint, "_exchange", side_effect=AssertionError("无变化不查盘")):
             expand.tick(snap)
@@ -629,8 +653,9 @@ class ExpandTest(JointWorkers, LargeTest):
         root = self.tmp / "u0/projects/other"
         root.mkdir(parents=True)
         other = dict(host="pool:B", project="other", jobs="admin.txt", root=str(root))
-        self.api("queue/new", other)
-        self.api("queue/add", dict(other, line="urgent|true # vram=2 excl=gpu"))
+        admin = self.api("queue/new", other)
+        self.assertEqual(admin["entry"], "domain")
+        self.api("queue/add", dict(other, host=admin["entry"], line="urgent|true # vram=2 excl=gpu"))
         self.push()
         self.assertEqual(self.a.policy().get("owner_projects", []), [])
         self.assertEqual(self.b.policy()["owner_projects"], ["other"])
@@ -644,7 +669,7 @@ class ExpandTest(JointWorkers, LargeTest):
         self.assertEqual(self.complete(self.b)["pool"], "B")
         self.assertEqual(self.dispatch(self.b), ["row3"])
         self.assertEqual(self.dispatch(self.a), ["row4"])
-        batch, = self.a.registry()
+        batch, = [q for q in self.a.registry() if q["key"] == res["joint"]]
         self.assertEqual(len(self.m.read_current(batch["state"])), 2)
         records.extend([self.complete(self.b), self.complete(self.a)])
         self.assertEqual([r["pool"] for r in records], list("AAABA"))

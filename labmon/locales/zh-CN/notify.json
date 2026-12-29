@@ -56,7 +56,7 @@
   "write_all": "整个项目目录",
   "write_up": "{names} 跑的这段时间本项目在共享盘上净增 {size} GiB{top}{more}",
   "write_down": "{names} 跑的这段时间本项目在共享盘上净减 {size} GiB{top}{more}",
-  "bigwrite": "{usage}：能重算的缓存放 $LABMON_CACHE（用 needs= 声明），共享盘只留数据集、代码与结果",
+  "bigwrite": "{usage}：仿真或评测的 GB 级逐 step 轨迹（trace.csv、全量策略调用 JSON）和冗长调试 .log 禁止裸写共享盘 results/。先写本机 $LABMON_SCRATCH，汇总后只回写紧凑指标。原始轨迹留档须压缩（.csv.gz、.parquet 或 .json.gz），禁止跨实验重复拷贝基线轨迹。可重算缓存放 $LABMON_CACHE（用 needs= 声明）。",
   "disk_domain": "[{domain}] {message}",
   "disk_person": "名下共享盘近 24 小时暴涨，请跑 labmon disk --me 排查",
   "est_pending": "请调高 {count} 条未开跑同类任务的 est_min，或拆短任务。",

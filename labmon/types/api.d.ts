@@ -119,7 +119,6 @@ export interface PoolRegQueue {
   root?: string;
   jobs?: string;
   auto_expand?: boolean;
-  pool_locked?: boolean;
 }
 export interface JointQueue extends JointList {
   host: "domain";

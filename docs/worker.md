@@ -111,13 +111,13 @@ test "$LABMON_ACCEL" = cuda && test -n "$LABMON_GPU_INDICES" && CUDA_DEVICE_ORDE
 
 ### 同盘联合清单
 
-新建用 `labmon queue new pool batch.txt --project P`，登记已有文件用 `labmon worker add pool <dir> batch.txt --project P`。有权池都在一块盘时，单池直接登记，多池自动联合。跨盘须用 `pool:<id>` 固定单池，或用 `domain --pools A,B` 选同盘池。回执给出后续入口。裸 `pool` 重试不能覆盖固定或旧登记。
+新建用 `labmon queue new pool batch.txt --project P`，登记已有文件用 `labmon worker add pool <dir> batch.txt --project P`。有权池都在一块盘时，单池直接登记，多池自动联合。跨盘用 `pool:<id>` 选盘，该盘内仍自动覆盖全部有权池。指定同盘子集用 `domain --pools A,B`。回执给出后续入口。池提交重试不会搬走其他入口的登记。
 
 `domain --pools auto` 仍要求至少两个同盘池。每条任务在单机满足卡数与每卡显存的池中认领，所有池共用 `par`。用 `labmon worker fit domain <dir> batch.txt --list --project P` 查规格，后续用原项目与 `domain` 操作。由单池转换的清单也可继续用原 `pool:<id>` 执行 `ls/add/rm/par/retry/kill/log`。仅在原池仍获授权、项目与同盘清单路径唯一匹配时有效。重名时用 `domain` 和 `--root` 指明清单。
 
-裸 `pool` 只命中一个池时，后续获得同盘池资格会在安全空闲时自动扩池。显式指定单池会锁定范围。历史无标记清单只接受[逐份确认](api.md#存量单池扩池)。软排空只暂停该清单补位，原任务继续跑。认领归零且结果已结算后，剩余任务共用原状态、日志和并发上限。撤销排空恢复旧池补位。详见[接口](api.md)与[权限](concepts/pool.md#联合登记与撤权)。
+新单池清单获得同盘其他池资格后，会在安全空闲时自动扩池。历史无标记清单只接受[逐份确认](api.md#存量单池扩池)。软排空只暂停该清单补位，原任务继续跑。认领归零且结果已结算后，剩余任务共用原状态、日志和并发上限。撤销排空恢复旧池补位。详见[接口](api.md)与[权限](concepts/pool.md#联合登记与撤权)。
 
-先升级共享盘登记程序和所选池的全部 worker。批量与自动扩池要求整池上报 `expand1`，保证旧池认领在锁内复查暂停和转换标记。已有普通清单用 `worker add domain <dir> <list> --project P --pools A,B` 空闲转换。若仍有运行、启动、冻结或待核验任务，先等原机结清并核对结果。回滚前停止追加、排空并逐份 `worker rm domain <dir> <list> --project P`，确认没有联合登记后再降级。撤登记保留清单、任务状态和结果。项目目录、清单或环境文件已删也可撤登记。若改过 `QUEUE_STATE`，登记时和当前的状态目录都须结清任务。改范围时空闲撤下再登记。
+先升级共享盘登记程序和所选池的全部 worker。新单池提交会校验登记程序支持防搬移参数 `--no-move`。批量与自动扩池要求整池上报 `expand1`，保证旧池认领在锁内复查暂停和转换标记。已有普通清单用 `worker add domain <dir> <list> --project P --pools A,B` 空闲转换。若仍有运行、启动、冻结或待核验任务，先等原机结清并核对结果。回滚前停止追加、排空并逐份 `worker rm domain <dir> <list> --project P`，确认没有联合登记后再降级。撤登记保留清单、任务状态和结果。项目目录、清单或环境文件已删也可撤登记。若改过 `QUEUE_STATE`，登记时和当前的状态目录都须结清任务。改范围时空闲撤下再登记。
 
 支持 `joint1` 的 worker 按 `sched.json.joint[]` 逐条读取[联合授权](concepts/worker.md#c110)。无下发项不扫描联合目录。启动时在租约锁、登记锁和清单锁内复核授权，各池共用一份 `current` 和 `attempts.json`，启动中的 PID 0 也占 `par`。锁或状态不可核实时暂停新认领。
 
@@ -125,7 +125,7 @@ test "$LABMON_ACCEL" = cuda && test -n "$LABMON_GPU_INDICES" && CUDA_DEVICE_ORDE
 
 多卡必须由同一台主机提供。物理显存与每卡配额取小，至少满足申报值加 1 GiB。历史画像不能降低下限。联合清单不能用 `gpu=` 指定型号，无画像时要填写 `vram`。低配机不留卡、不设屏障、不计竞争。同一行只在一个池计等待，其他合格主机仍可先跑。
 
-联合清单按项目归属选池。普通项目先用常规池，管理员项目先用开启管理员优先的池。首选池现在放不下时，其他合格池可立即接单。纯 CPU 和整机独占也按此选池，占位行不让步。固定单池与普通同盘域沿用原规则。
+联合清单按项目归属选池。普通项目先用常规池，管理员项目先用开启管理员优先的池。首选池现在放不下时，其他合格池可立即接单。纯 CPU 和整机独占也按此选池，占位行不让步。单池与普通同盘域沿用原规则。
 
 共有池通过 `sched.json.admin_prio` 和 `share.admin_prio` 传递有效模式，优先资格取本池 `owner_projects`。同一登记的有效消费者都声明 `hpref1` 且策略齐备后启用。混跑期间按原卡数规则选机，仍可认领。热更新只影响未认领行。
 

@@ -540,9 +540,6 @@ def _merge_reg_into_regs(regs: list, entry: dict) -> None:
         for i, cur in enumerate(qs):
             if isinstance(cur, dict) and WP.same_list(cur, nr, nj):
                 qs[i] = {**cur, **q}
-                for flag in ("auto_expand", "pool_locked"):
-                    if not q.get(flag):
-                        qs[i].pop(flag, None)
                 return
         qs.append(q)
         return
@@ -570,7 +567,7 @@ def record_reg(snap: dict | None, *, host: str, root: str, jobs: str, project: s
                short: str | None = None,
                is_pool: bool = False, pool_id: str | None = None,
                platform_pool: str | None = None, stop: str | None = None, joint: dict | None = None,
-               now: float | None = None, auto_expand: bool = False, persist: bool = True, per_host: int | None = None) -> None:
+               now: float | None = None, persist: bool = True, per_host: int | None = None) -> None:
     """worker add / queue new 登记成功后立即同步写入内存快照、磁盘 snapshot.json 与短期保护窗口（#471、#560），
     确保紧随其后的 queue add / par / rm / ls / move / log 零延迟命中，且不被远端未刷新前的旧采集覆盖。"""
     t = time.time() if now is None else float(now)
@@ -591,7 +588,7 @@ def record_reg(snap: dict | None, *, host: str, root: str, jobs: str, project: s
         q_entry["joint"] = WP.joint_meta(joint)
     if is_pool and pool_id:
         if pool_id != WP.DOMAIN and joint is None:
-            q_entry["auto_expand" if auto_expand else "pool_locked"] = True
+            q_entry["auto_expand"] = True
         q_entry["shared"] = pool_id                 # 池里的清单只登记在共享队列（#671 PR4a），与采集到的共享登记同一个样子
     sd_key = str(ST.state_dir())
     norm_short = CF.norm_host_short(short, str(host)) if not is_pool else None
@@ -754,13 +751,9 @@ def merge_recent_regs(regs: list[dict], now: float | None = None, *, prune: bool
                         if isinstance(cur, dict) and WP.same_list(cur, nr, nj):
                             already = True
                             if (cur.get("project") == q["project"] and cur.get("shared") == q.get("shared")
-                                    and any(cur.get(k) != q.get(k) for k in ("auto_expand", "pool_locked"))
+                                    and q.get("auto_expand") and not cur.get("auto_expand")
                                     and (x_stale or (x.get("t") or 0) < entry["t"])):
-                                for flag in ("auto_expand", "pool_locked"):
-                                    if q.get(flag):
-                                        cur[flag] = True
-                                    else:
-                                        cur.pop(flag, None)
+                                cur["auto_expand"] = True
                                 break
                             if not x_stale:
                                 fresh = True
@@ -2513,6 +2506,20 @@ def _resolve_queue_target(
     }
 
 
+def _root_hint(hid: str, pool_cfg: dict | None, project: str, purpose: str, sample: str | None, *, missing: bool = False) -> QueueError:
+    # project init 不接受域入口，联合清单沿用推导目录的池。
+    if hid == WP.DOMAIN and pool_cfg:
+        hid = pool_cfg["host_id"]
+    hints = []
+    if sample:
+        if missing:
+            hints.append(f"规范目录 {sample} 尚未初始化")
+        hints.append(f"例如 --root {sample}")
+    if hid != WP.DOMAIN:
+        hints.append(f"尚未建目录可先运行：labmon project init {hid} {project}")
+    return QueueError(400, f"请用 --root 明确指定{purpose}所在目录" + (f"（{'；'.join(hints)}）" if hints else ""))
+
+
 def _infer_project_root(
     who: U.Ident | None,
     project: str,
@@ -2567,11 +2574,7 @@ def _infer_project_root(
     sample_root = WP.list_path(base, project) if base else None
     if sample_root and WP.is_abs_path(sample_root):
         return sample_root, True
-    hint = (
-        f"（例如 --root {sample_root}；尚未建目录可先运行：labmon project init {target_hid} {project}）"
-        if sample_root else f"（尚未建目录可先运行：labmon project init {target_hid} {project}）"
-    )
-    raise QueueError(400, f"请用 --root 明确指定{purpose}所在目录{hint}")
+    raise _root_hint(target_hid, eff_pool, project, purpose, sample_root)
 
 
 def _check_standalone_data_root(nr: str, data_root: str | None, host_urp: str | None) -> None:
@@ -2971,6 +2974,10 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
         try:
             reg = JT.register(project, nr, nj, eligibility["pools"], who=who, create=new_spec,
                               env_from=env_path, stop=stop, submission=submission)
+        except JT.MissingRoot as exc:
+            if auto_inferred:
+                raise _root_hint(target.hid, target.eff_pool, project, "新清单", inferred_root, missing=True) from exc
+            raise QueueError(404, str(exc)) from exc
         except CF.ConfigError as exc:
             raise QueueError(409, str(exc)) from exc
         receipt = registration_receipt(submission, who, reg)
@@ -2989,10 +2996,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
                 new_res = _run_remote(target.hid, target.home, "queue_new", new_spec, ssh_fn=ssh_fn, who=who)
             except QueueError as e:
                 if auto_inferred and e.code == 404:
-                    raise QueueError(
-                        400,
-                        f"请用 --root 明确指定新清单所在目录（规范目录 {inferred_root} 尚未初始化，例如 --root {inferred_root}；尚未建目录可先运行：labmon project init {target.hid} {project}）",
-                    ) from e
+                    raise _root_hint(target.hid, target.eff_pool, project, "新清单", inferred_root, missing=True) from e
                 raise
             if isinstance(new_res, dict):
                 if new_res.get("queue_state"):
@@ -3015,7 +3019,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
                 is_pool=target.want_pool,
                 pool_id=(WP.DOMAIN if hid == WP.DOMAIN else target.eff_pool["id"] if target.want_pool and target.eff_pool else None),
                 platform_pool=(None if target.want_pool else (target.hc.get("platform_pool") if target.hc else None)),
-                stop=stop, auto_expand=bool(submission and submission.auto_expand), per_host=per_host,
+                stop=stop, per_host=per_host,
             )
 
     actor = who.name if who else "system"

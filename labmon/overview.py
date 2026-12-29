@@ -304,11 +304,11 @@ def _reg_cmd(h: dict) -> str:
             f"echo \"{REG} {JOINT_KEY} ${{f##*/}}\"; cat \"$f\"; echo; done; ")
 
 
-REG_KEYS = ("root", "jobs", "project", "stop", "gpus", "auto_expand", "pool_locked")     # 登记的全局视图里一条登记带的字段（状态里的 queues 与登记文件共有的）
+REG_KEYS = ("root", "jobs", "project", "stop", "gpus", "auto_expand")     # 登记的全局视图里一条登记带的字段（状态里的 queues 与登记文件共有的）
 
 
 def _reg_fields(reg: dict) -> dict:
-    return {k: reg.get(k) for k in REG_KEYS if k not in ("auto_expand", "pool_locked") or reg.get(k) is True}
+    return {k: reg.get(k) for k in REG_KEYS if k != "auto_expand" or reg.get(k) is True}
 
 
 def _parse_regs(text: str, *, strict: bool = False) -> dict:

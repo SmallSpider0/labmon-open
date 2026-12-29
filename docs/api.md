@@ -615,11 +615,11 @@ Schema v10 新增 `colab_public_submissions`。池配置的 `provider_state.publ
 
 - 第一次推一个新项目时成为项目主人。已登记项目的读取、推送、等待、立即采集、项目级暂停与优先、配置、归档和恢复都要核对主人。没有有效主人账号的项目归管理员。管理员改主人后，下一次请求按新主人核对。
 - 主机清单的自用主机项可写 `users = ["账号名"]`，按账号名授权。带主机的调度指令及 `worker status`、`fit`、`project init` 都要通过主机权限核对。只能开放经 SSH 访问的远端主机。本机执行型主机和回环 SSH 主机仅供管理员使用。同一台远端主机上的任务以共享的系统账号运行，只给可以相互信任的人开这台主机。获准的已归还主机可通过代办移除该账号自己项目的登记。在用共享盘主机 SSH 失联时，`POST /api/worker/rm` 与 `POST /reg/rm` 只尝试调用者有权使用的同盘在用主机。
-- `POST /api/queue/new` 和 `POST /api/worker/add` 传 `host:"pool"` 时，按项目主人可用范围和操作人权限的交集选池。没有可用池或指定无权池统一回 403。先按共享盘分组，跨盘回 409，须指定 `pool:<id>` 或用 `domain` 选同盘子集。同盘只有一个池时登记单池，有多个时全部联合，包括名为 `pool` 的池。整池能力不齐或目录不合要求时拒绝提交。指定 `pool:pool` 可锁定名为 `pool` 的池。
-- 新建成功看 `ok`，登记成功看 `rc=0`。两者均返回 `entry` 供后续管理。单池为 `pool:<id>`，`host` 沿用池伪主机标识，`auto_expand` 仅自动选中单池时为真。联合返回 `host=entry=domain` 及联合字段。`auto_expand` 由服务端判定。配置引用与旧清单管理仍由 `config.resolve_pool` 解析单池，见[算力池](fleet.md#算力池)。池成员同时获准只读查看所属池内主机（`status`/`fit` 与页面主机页），当池为 `exclusive = true`（缺省）时，`worker add <单台>`、`POST /reg/move` 与 `POST /project/compute` 勾选单台对所有人（含管理员）一律拦截并引导改用池入口。
+- `POST /api/queue/new` 和 `POST /api/worker/add` 按项目主人可用范围与操作人权限的交集分盘。无可用池或指定无权池回 403。`host:"pool"` 要求只有一块盘，跨盘回 409。`host:"pool:<id>"` 选该池所在盘，包括 `pool:pool`。两种入口都覆盖该盘全部有权池。单池直接登记，多池自动联合。整池能力不齐或目录不合要求时拒绝提交。
+- 新建成功看 `ok`，登记成功看 `rc=0`。两者均返回 `entry` 供后续管理。单池为 `pool:<id>`，`host` 沿用池伪主机标识，并返回 `auto_expand:true`。联合返回 `host=entry=domain` 及联合字段，省略 `auto_expand`。请求不得指定该标志。配置引用与旧清单管理仍由 `config.resolve_pool` 解析单池，见[算力池](fleet.md#算力池)。池成员同时获准只读查看所属池内主机（`status`/`fit` 与页面主机页），当池为 `exclusive = true`（缺省）时，`worker add <单台>`、`POST /reg/move` 与 `POST /project/compute` 勾选单台对所有人（含管理员）一律拦截并引导改用池入口。
 - 显式联合用 `labmon queue new domain batch.txt --project P --pools auto --par 2`。`POST /api/queue/new` 示例为 `{"host":"domain","project":"P","jobs":"batch.txt","pools":["A","B"],"par":2}`。已有文件用 `labmon worker add domain <dir> batch.txt --project P --pools A,B`，对应 `POST /api/worker/add`，请求用 `args:[目录,清单]` 代替 `jobs`。登记成功即可操作清单，无需等待采集。只允许空闲转换。可选 `par` 与登记一起校验，显式环、`par=1` 顺序环、成组混合环或成组无法共同入窗时不登记。回执丢失后须按原操作和并发数重试。登记与撤销见[联合清单](worker.md#同盘联合清单)。
-- 仅 `host:"domain"` 的新建和登记可传 `pools`，接受 `"auto"`、`"A,B"` 或字符串数组。显式选择须至少两个不同的同盘授权池。`auto` 在登记时确定上界，涉及多块盘需改传同盘子集。纯池成员可用。普通 `domain` 与 `pool:<id>` 不变。后续 `add/ls/par/rm/retry/kill/log`、`worker rm` 和归档沿用已有登记。
-- `GET /api/hosts?project=P` 的 `compute_scope`、`POST /project/compute` 的 `compute` 和总览 `projects[].compute` 共用选池字段。`pool_groups` 是按共享盘分组的有权池 ID 二维数组，保留单池盘与尚未就绪的池。`pool_auto` 取 `none`（无池）、`single`（自动单池）、`joint`（自动联合）、`choose`（跨盘须选）或 `upgrade`（同盘多池未全部就绪）。仅 `single/joint` 默认提交 `pool`。旧快照缺字段时刷新获取。
+- 仅 `host:"domain"` 的新建和登记可传 `pools`，接受 `"auto"`、`"A,B"` 或字符串数组。显式选择须至少两个不同的同盘授权池。`auto` 在登记时确定上界，涉及多块盘需改传同盘子集。纯池成员可用。普通 `domain` 不变。后续 `add/ls/par/rm/retry/kill/log`、`worker rm` 和归档沿用已有登记。
+- `GET /api/hosts?project=P` 的 `compute_scope`、`POST /project/compute` 的 `compute` 和总览 `projects[].compute` 共用选池字段。`pool_groups` 是按共享盘分组的有权池 ID 二维数组，保留单池盘与尚未就绪的池。`pool_auto` 取 `none`（无池）、`single`（自动单池）、`joint`（自动联合）、`choose`（跨盘须选）或 `upgrade`（同盘多池未全部就绪）。每组对应一个自动分配选项。`single/joint` 提交 `pool`，`choose` 选盘后用该组任一 `pool:<id>` 提交。多池组须全部就绪，禁止自动缩小范围。旧快照缺字段时刷新获取。
 - 新建、登记与 `GET /api/queue/ls` 的清单、总览登记和项目车道共用 `joint`（登记标识）、`pools`（当前可见的允许池）、`joint_state`（`active/reduced/blocked`）和 `joint_hint`。`projects[].compute.joint_groups` 是按共享盘分组的候选池 ID 数组，分组内选至少两个，提交时再核对目录。任务的 `exec_pool` 和 `host` 表示可见的实际落点。`queue/ls` 中 `pending_start=true` 表示启动未决，仍计入 `running` 并占用一个名额。人工确认旧进程已退出后才可点名提交 `queue/retry` 并传 `force=true`。`blocked_why` 是操作提示，`nofit_reason` 区分规格不足、离线、排空、未知和无可用池。
 - 联合清单无可接单的池时，立即按当前授权裁剪 `pools`。待跑任务标记 `nofit_reason="no_consumer"`，车道 `no_consumer_confirmed=false` 时，`joint_hint` 和 `blocked_why` 提示正在核对，`wait --job` 仍为排队。下一份时间更新的全局快照仍无消费池，才置为 `true` 并报 `no_consumer:<登记标识>`。恢复即清除，重读、时刻缺失或倒退不升级。
 - `labmon worker fit domain <dir> batch.txt --list --project P` 对应 `POST /api/worker/fit`，提交 `{"host":"domain","project":"P","args":["/shared/demo","batch.txt"],"list":true}`。按登记一次读清单，用已有快照核对待跑行。`rc/out/err` 外返回 `rows[]`，每项含 `name/gpu_n/vram/fit`。`fit` 以池 ID 为键，普通域用 `domain`，值为 `ok/nofit/vram/model/profile/offline/drain/unknown`。显存按物理容量和配额取小。联合任务的 `model` 表示不支持型号限制，`profile` 表示缺少显存画像，暂时核实不了报 `unknown`。联合预检先列规格匹配的池，按项目的选池偏好、可承接主机卡数排序。规格匹配不代表已有空卡。
@@ -764,7 +764,7 @@ labmon maintenance status <操作编号> --json
 
 ## 存量单池扩池
 
-三个接口均限内网主节点管理员，沿用原池管理权。目标范围取项目主人有权使用、在项目算力范围内的同盘池。先升级共享盘登记程序与池内 worker。
+三个接口均限内网主节点管理员，沿用原池管理权。目标范围取项目主人有权使用、在项目算力范围内的同盘池。先升级共享盘登记程序与池内 worker。主节点采集时只自动处理 `auto_expand:true` 的清单。其余历史单池登记均可预览并逐份确认。
 
 - `GET /api/pools/expand/preview` 返回 `{items, limit: 20}`。每项含项目 `project`、原池 `pool`、目录 `root`、清单 `jobs`、含原池的目标数组 `target_pools`（池均用裸 ID）、自动扩池标志 `auto_expand`、不透明版本 `revision`、状态 `status` 和中文说明 `reason`。无法执行的项可能没有可用版本或目标。
 - `ready` 可立即扩池。`running` 可选软排空。`blocked` 等待未决启动、冻结、核验或结算等问题消除。`skipped` 见具体原因。`draining` 已停补位，可取消。`pending` 等待共享盘确认。

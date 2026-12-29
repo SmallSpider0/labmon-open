@@ -56,7 +56,7 @@
   "write_all": "the entire project directory",
   "write_up": "Shared drive usage for this project grew by {size} GiB while running {names}.{top}{more}",
   "write_down": "Shared drive usage for this project fell by {size} GiB while running {names}.{top}{more}",
-  "bigwrite": "{usage} Store reproducible caches in $LABMON_CACHE (declare them with needs=). Keep only datasets, code and results on the shared drive.",
+  "bigwrite": "{usage} Never write raw GB-scale simulation or evaluation traces (per-step trace.csv or full policy-call JSON) or verbose debug .log files directly to shared results/. Stage them in local $LABMON_SCRATCH and write back only compact metrics. Compress archived traces (.csv.gz, .parquet or .json.gz) and reuse one baseline across experiments. Store reproducible caches in $LABMON_CACHE (declare with needs=).",
   "disk_domain": "[{domain}] {message}",
   "disk_person": "Shared drive usage across your directories rose sharply in the last 24 hours. Run labmon disk --me to check for large caches and checkpoints.",
   "est_pending": "Increase est_min for similar queued jobs ({count}) or split them into shorter jobs.",

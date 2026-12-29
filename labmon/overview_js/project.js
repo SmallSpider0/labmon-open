@@ -502,8 +502,9 @@ async function csAct(act, pid) {
 }
 /* 清单新建/登记表单（统一算力池入口，内嵌于项目「管理 → 主机与队列」，不另造重复抽屉）：
    - 严格以后端 pool_auto（none/single/joint/choose/upgrade）决定默认选项，严禁由 joint_groups 数量反推默认选盘；
-   - single/joint 默认「自动分配」提交 host:"pool"（不传 pools、auto_expand）；choose/upgrade/旧快照不预选第一块盘；
-   - 指定单池提交 host:"pool:<id>"（含 pool:pool），指定多池提交 host:"domain"+pools；worker/add 显式核查 rc === 0。 */
+   - single/joint 默认「自动分配」提交 host:"pool"（不传 pools）；choose/upgrade/旧快照不预选第一块盘；
+   - 跨共享盘按 pool_groups 每块盘提供统一选项，提交组内任一 pool:<id> 覆盖该盘全部有权池（含 pool:pool）；
+   - 指定多池提交 host:"domain"+pools；worker/add 显式核查 rc === 0。 */
 const QN = Object.create(null);
 const QN_AUTO_MODES = new Set(["none", "single", "joint", "choose", "upgrade"]);
 function normPoolGroups(raw, minLen = 1) {
@@ -527,18 +528,10 @@ function projPoolMeta(p) {
   const rawAuto = typeof c?.pool_auto === "string" ? c.pool_auto : "";
   const poolAuto = QN_AUTO_MODES.has(rawAuto) ? rawAuto : "stale";
   const canAuto = poolAuto === "single" || poolAuto === "joint";
-  const seen = new Set(), singles = [];
-  if (hasGroups) {
-    for (const g of poolGroups) for (const id of g) if (!seen.has(id)) { seen.add(id); singles.push(id); }
-  } else {
-    for (const g of jointGroups) for (const id of g) if (!seen.has(id)) { seen.add(id); singles.push(id); }
-    for (const pl of csPoolOpts()) {
-      const id = String(pl?.id || "").trim();
-      if (id && !seen.has(id)) { seen.add(id); singles.push(id); }
-    }
-  }
+  const driveGroups = hasGroups ? poolGroups : [];
+  const hasDriveChoice = driveGroups.length > 1;
   const hasMultiCandidate = jointGroups.length > 0 || poolGroups.some(g => g.length >= 2);
-  return {poolAuto, canAuto, hasGroups, poolGroups, jointGroups, singles, hasMultiCandidate};
+  return {poolAuto, canAuto, hasGroups, poolGroups, driveGroups, jointGroups, hasDriveChoice, hasMultiCandidate};
 }
 function qnClearMsg(st) {
   st.err = null; st.msg = null; st.msgOut = ""; st.msgHint = ""; st.msgState = "";
@@ -557,15 +550,15 @@ function qnAutoDisabledTip(poolAuto) {
 }
 function qnEnsure(p) {
   const pid = p.id, meta = projPoolMeta(p);
-  const {poolAuto, canAuto, jointGroups, singles} = meta;
+  const {poolAuto, canAuto, driveGroups, jointGroups, hasDriveChoice} = meta;
   let st = QN[pid];
   if (!st) {
     st = QN[pid] = {
       open: false, poolAuto, mode: canAuto ? "auto" : "", act: "new",
-      groupIdx: -1, sel: new Set(), singlePool: "",
+      groupIdx: -1, sel: new Set(), driveIdx: -1,
       jobs: "", root: "", par: "1", perHost: "", envFrom: "", stop: "boundary",
       busy: false, err: null, msg: null, msgOut: "", msgHint: "", msgState: "",
-      lastEntry: "", lastJoint: "", lastAutoExpand: null, lastPools: [],
+      lastEntry: "", lastJoint: "", lastPools: [],
     };
   }
   // 快照更新导致 pool_auto 变化时收敛失效的自动选项，避免继续提交过期的 pool 入口。
@@ -576,8 +569,8 @@ function qnEnsure(p) {
     else if (canAuto && !wasCanAuto && !st.mode) st.mode = "auto";
   }
   if (st.mode === "auto" && !canAuto) st.mode = "";
+  if (st.mode === "drive" && !hasDriveChoice) st.mode = canAuto ? "auto" : "";
   if (st.mode === "joint" && !jointGroups.length) st.mode = "";
-  if (st.mode === "single" && !singles.length) st.mode = "";
   if (st.groupIdx >= jointGroups.length) { st.groupIdx = -1; st.sel = new Set(); }
   if (st.groupIdx >= 0) {
     const allowed = new Set(jointGroups[st.groupIdx]);
@@ -585,16 +578,20 @@ function qnEnsure(p) {
   } else if (st.sel.size) {
     st.sel.clear();
   }
-  if (st.singlePool && !singles.includes(st.singlePool)) st.singlePool = "";
-  return {st, meta, groups: jointGroups, singles};
+  if (!hasDriveChoice || !Number.isInteger(st.driveIdx) || st.driveIdx < 0 || st.driveIdx >= driveGroups.length) {
+    st.driveIdx = -1;
+  }
+  return {st, meta, groups: jointGroups, drives: driveGroups};
 }
 function qnSelectedPools(st, meta, groups) {
   if (st.mode === "auto") return meta.poolGroups[0] || groups[0] || [];
+  if (st.mode === "drive" && st.driveIdx >= 0 && st.driveIdx < meta.driveGroups.length) {
+    return meta.driveGroups[st.driveIdx] || [];
+  }
   if (st.mode === "joint" && st.groupIdx >= 0 && st.groupIdx < groups.length) {
     const g = groups[st.groupIdx] || [];
     return [...st.sel].filter(id => g.includes(id));
   }
-  if (st.mode === "single" && st.singlePool) return [st.singlePool];
   return [];
 }
 function qnPerHostCap(st, meta, groups) {
@@ -623,7 +620,7 @@ function qnCommonNewBody(p, st, parNum, perHostVal, extra = {}) {
   return body;
 }
 function qnPayload(p) {
-  const {st, meta, groups, singles} = qnEnsure(p);
+  const {st, meta, groups, drives} = qnEnsure(p);
   const jobs = String(st.jobs || "").trim(), root = String(st.root || "").trim();
   if (!jobs) return {err: t("member.proj_qn_jobs_need")};
   if (st.act === "add" && !root) return {err: t("member.proj_qn_root_need")};
@@ -651,10 +648,13 @@ function qnPayload(p) {
     }
     return {url: "api/queue/new", body: qnCommonNewBody(p, st, parNum, perHostVal, {host: DOMAIN_ID, pools: picked}), jobs, act: "new"};
   }
-  if (st.mode === "single") {
-    const sp = String(st.singlePool || "").trim();
-    if (!sp || !singles.includes(sp)) return {err: t("member.proj_qn_single_need")};
-    const host = sp.startsWith("pool:") ? sp : `pool:${sp}`;
+  if (st.mode === "drive") {
+    if (!meta.hasDriveChoice) return {err: qnNeedModeErr(meta.poolAuto)};
+    if (st.driveIdx < 0 || st.driveIdx >= drives.length) return {err: t("member.proj_qn_drive_need")};
+    const g = drives[st.driveIdx] || [];
+    const lead = String(g[0] || "").trim();
+    if (!lead) return {err: t("member.proj_qn_drive_need")};
+    const host = lead.startsWith("pool:") ? lead : `pool:${lead}`;
     if (st.act === "add") {
       return {url: "api/worker/add", body: {host, project: p.id, args: [root, jobs], ...addExtra}, jobs, act: "add"};
     }
@@ -666,6 +666,9 @@ function qnPoolLabel(p, id) {
   const txt = poolJobLimitText(p?.compute?.pool_job_limits?.[id]);
   return jointPoolLabel(id, D.pool?.pools) + (txt ? t("member.pool_limit_sfx", {dur: txt}) : "");
 }
+function qnDriveLabel(p, group) {
+  return (group || []).map(id => qnPoolLabel(p, id)).join(t("common.joint_pools_sep"));
+}
 function qnGroupPillsHtml(p, st, curGroup, da, dis) {
   const pickedN = [...st.sel].filter(id => curGroup.includes(id)).length;
   const ok = pickedN >= 2;
@@ -676,17 +679,15 @@ function qnGroupPillsHtml(p, st, curGroup, da, dis) {
       + `<div class="sm ${ok ? "mut" : "qn-warn"} qn-note">${esc(t(ok ? "member.proj_qn_pick_hint" : "member.proj_qn_pick_need2"))}</div>`,
   };
 }
-function qnTargetHtml(p, st, meta, singles, da, dis) {
-  const {poolAuto, poolGroups, jointGroups} = meta;
+function qnTargetHtml(p, st, meta, da, dis) {
+  const {poolAuto, poolGroups, driveGroups, jointGroups} = meta;
   const upgradeNote = poolAuto === "upgrade" ? `<div class="sm mut qn-note">${esc(t("member.proj_qn_upgrade_sub"))}</div>` : "";
   if (st.mode === "auto") {
     if (poolAuto === "joint") {
-      const ids = poolGroups[0]?.length ? poolGroups[0] : (jointGroups[0] || singles);
-      const names = ids.map(id => qnPoolLabel(p, id)).join(t("common.joint_pools_sep"));
-      return {canSubmit: true, html: `<div class="sm mut qn-note">${esc(t("member.proj_qn_auto_joint_desc", {pools: names}))}</div>`};
+      const ids = poolGroups[0]?.length ? poolGroups[0] : (jointGroups[0] || []);
+      return {canSubmit: true, html: `<div class="sm mut qn-note">${esc(t("member.proj_qn_auto_joint_desc", {pools: qnDriveLabel(p, ids)}))}</div>`};
     }
-    const nm = qnPoolLabel(p, poolGroups[0]?.[0] || singles[0] || "");
-    return {canSubmit: true, html: `<div class="sm mut qn-note">${esc(t("member.proj_qn_auto_single_desc", {pool: nm}))}</div>`};
+    return {canSubmit: true, html: `<div class="sm mut qn-note">${esc(t("member.proj_qn_auto_single_desc", {pool: qnDriveLabel(p, poolGroups[0] || [])}))}</div>`};
   }
   if (st.mode === "joint") {
     if (jointGroups.length === 1) {
@@ -718,24 +719,32 @@ function qnTargetHtml(p, st, meta, singles, da, dis) {
     const res = qnGroupPillsHtml(p, st, jointGroups[st.groupIdx] || [], da, dis);
     return {canSubmit: res.canSubmit, html: `<div class="qn-fld"><span class="sm mut">${esc(t("member.proj_qn_group_lbl"))}</span>${grpCtl}</div>${res.html}${upgradeNote}`};
   }
-  if (st.mode === "single") {
-    const sOpts = singles.map(id => ({value: id, label: qnPoolLabel(p, id)}));
-    const sCtl = sOpts.length <= 4
-      ? `<div class="qn-pills" role="radiogroup" aria-label="${esc(t("member.proj_qn_single_lbl"))}">`
-        + sOpts.map(o => `<label class="qn-pill${st.singlePool === o.value ? " on" : ""}"><input type="radio" name="qnpool-${esc(p.id)}" value="${esc(o.value)}" data-qn-single ${da}${st.singlePool === o.value ? " checked" : ""}${dis}><span>${esc(o.label)}</span></label>`).join("") + `</div>`
+  if (st.mode === "drive") {
+    const dOpts = driveGroups.map((g, i) => {
+      const label = qnDriveLabel(p, g);
+      return {value: String(i), label, search: `${label} ${g.join(" ")}`};
+    });
+    const curVal = st.driveIdx >= 0 && st.driveIdx < driveGroups.length ? String(st.driveIdx) : "";
+    const dCtl = dOpts.length <= 5
+      ? `<div class="qn-pills" role="radiogroup" aria-label="${esc(t("member.proj_qn_drive_lbl"))}">`
+        + dOpts.map(o => `<label class="qn-pill${curVal === o.value ? " on" : ""}"><input type="radio" name="qndrive-${esc(p.id)}" value="${esc(o.value)}" data-qn-drive ${da}${curVal === o.value ? " checked" : ""}${dis}><span>${esc(o.label)}</span></label>`).join("") + `</div>`
       : filterMenu({
-          key: `qn:pool:${p.id}`,
-          prefix: t("member.proj_qn_single_prefix"),
-          allLabel: st.singlePool ? qnPoolLabel(p, st.singlePool) : t("member.proj_qn_single_ph"),
-          value: st.singlePool,
+          key: `qn:drive:${p.id}`,
+          prefix: t("member.proj_qn_drive_prefix"),
+          allLabel: curVal ? (dOpts[st.driveIdx]?.label || "") : t("member.proj_qn_drive_ph"),
+          value: curVal,
           active: false,
-          options: sOpts.map(o => ({value: o.value, label: o.label, search: `${o.label} ${o.value}`})),
-          open: POP?.k === `menu:fm:qn:pool:${p.id}`,
-          ariaLabel: t("member.proj_qn_single_lbl"),
-          searchPlaceholder: t("member.proj_qn_single_search"),
+          options: dOpts,
+          open: POP?.k === `menu:fm:qn:drive:${p.id}`,
+          ariaLabel: t("member.proj_qn_drive_lbl"),
+          searchPlaceholder: t("member.proj_qn_drive_search"),
         });
-    const ok = !!st.singlePool && singles.includes(st.singlePool);
-    return {canSubmit: ok, html: `<div class="qn-fld"><span class="sm mut">${esc(t("member.proj_qn_single_lbl"))}</span>${sCtl}</div>${ok ? "" : `<div class="sm qn-warn qn-note">${esc(t("member.proj_qn_single_need"))}</div>`}${upgradeNote}`};
+    const ok = !!curVal;
+    const picked = ok ? driveGroups[st.driveIdx] : [];
+    const note = ok
+      ? `<div class="sm mut qn-note">${esc(picked.length >= 2 ? t("member.proj_qn_auto_joint_desc", {pools: qnDriveLabel(p, picked)}) : t("member.proj_qn_auto_single_desc", {pool: qnDriveLabel(p, picked)}))}</div>`
+      : `<div class="sm qn-warn qn-note">${esc(t("member.proj_qn_drive_need"))}</div>`;
+    return {canSubmit: ok, html: `<div class="qn-fld"><span class="sm mut">${esc(t("member.proj_qn_drive_lbl"))}</span>${dCtl}</div>${note}${upgradeNote}`};
   }
   return {canSubmit: false, html: `<div class="sm qn-warn qn-note">${esc(qnNeedModeErr(poolAuto))}</div>`};
 }
@@ -756,15 +765,12 @@ function qnBuildReceiptMsg(j, jobs, act) {
     if (pools.length) notes.push(t("member.proj_qn_ok_joint_pools", {pools: jointPoolNames(pools, D.pool?.pools).join(t("common.joint_pools_sep"))}));
     if (entry) notes.push(t("member.proj_qn_ok_entry", {entry}));
   } else if (entry) {
-    if (autoExpand) notes.push(t("member.proj_qn_ok_entry_expand", {entry}));
-    else if (j.auto_expand === false) notes.push(t("member.proj_qn_ok_entry_fixed", {entry}));
-    else notes.push(t("member.proj_qn_ok_entry", {entry}));
+    notes.push(t(autoExpand ? "member.proj_qn_ok_entry_expand" : "member.proj_qn_ok_entry", {entry}));
   }
   if (j.per_host != null) notes.push(t("member.proj_qn_ok_per_host", {val: j.per_host}));
   else if (j.old_per_host != null) notes.push(t("member.proj_qn_ok_per_host", {val: t("member.proj_reg_par_none")}));
   return {
     entry, jointId, pools,
-    autoExpand: jointId ? null : (typeof j.auto_expand === "boolean" ? j.auto_expand : null),
     msg: t(act === "add" ? "member.proj_qn_ok_add" : "member.proj_qn_ok_new", {jobs}) + notes.join(""),
     msgOut: typeof j.out === "string" ? j.out.trim() : "",
     msgHint: typeof j.joint_hint === "string" ? j.joint_hint.trim() : "",
@@ -773,23 +779,30 @@ function qnBuildReceiptMsg(j, jobs, act) {
 }
 function projQueueNewSec(p) {
   if (!LIVE || !canWrite(p.id)) return "";
-  const {st, meta, groups, singles} = qnEnsure(p);
-  if (!singles.length && !groups.length) return "";
+  const {st, meta, groups} = qnEnsure(p);
+  if (!meta.driveGroups.length && !groups.length && !(meta.poolAuto === "stale" && p?.compute?.pools?.length)) return "";
   const da = `data-p="${esc(p.id)}"`, dis = st.busy ? " disabled" : "";
   const isOpen = !!(st.open || st.err || st.msg);
   const autoDis = st.busy || !meta.canAuto ? " disabled" : "";
   const autoTip = !meta.canAuto ? ` ${tip(qnAutoDisabledTip(meta.poolAuto))}` : "";
+  const driveBtn = meta.hasDriveChoice
+    ? `<button type="button" data-qn-act="mode:drive" ${da} class="${st.mode === "drive" ? "on" : ""}" aria-pressed="${st.mode === "drive" ? "true" : "false"}"${dis}>${esc(t("member.proj_qn_mode_drive"))}</button>`
+    : "";
   const multiBtn = meta.hasMultiCandidate
     ? `<button type="button" data-qn-act="mode:joint" ${da} class="${st.mode === "joint" ? "on" : ""}" aria-pressed="${st.mode === "joint" ? "true" : "false"}"${st.busy || !groups.length ? " disabled" : ""}${!groups.length ? ` ${tip(t("member.proj_qn_multi_upgrade_tip"))}` : ""}>${esc(t("member.proj_qn_mode_joint"))}</button>`
     : "";
-  const modeSeg = `<div class="seg form-seg qn-seg" role="group" aria-label="${esc(t("member.proj_qn_mode_aria"))}">`
-    + `<button type="button" data-qn-act="mode:auto" ${da} class="${st.mode === "auto" ? "on" : ""}" aria-pressed="${st.mode === "auto" ? "true" : "false"}"${autoDis}${autoTip}>${esc(t("member.proj_qn_mode_auto"))}</button>`
-    + `<button type="button" data-qn-act="mode:single" ${da} class="${st.mode === "single" ? "on" : ""}" aria-pressed="${st.mode === "single" ? "true" : "false"}"${st.busy || !singles.length ? " disabled" : ""}>${esc(t("member.proj_qn_mode_single"))}</button>`
-    + `${multiBtn}</div>`;
+  const modeBtns = [
+    `<button type="button" data-qn-act="mode:auto" ${da} class="${st.mode === "auto" ? "on" : ""}" aria-pressed="${st.mode === "auto" ? "true" : "false"}"${autoDis}${autoTip}>${esc(t("member.proj_qn_mode_auto"))}</button>`,
+    driveBtn,
+    multiBtn,
+  ].filter(Boolean);
+  const modeSeg = modeBtns.length >= 2
+    ? `<div class="seg form-seg qn-seg" role="group" aria-label="${esc(t("member.proj_qn_mode_aria"))}">${modeBtns.join("")}</div>`
+    : "";
   const actSeg = `<div class="seg form-seg qn-seg" role="group" aria-label="${esc(t("member.proj_qn_act_aria"))}">`
     + `<button type="button" data-qn-act="act:new" ${da} class="${st.act === "new" ? "on" : ""}" aria-pressed="${st.act === "new" ? "true" : "false"}"${dis}>${esc(t("member.proj_qn_act_new"))}</button>`
     + `<button type="button" data-qn-act="act:add" ${da} class="${st.act === "add" ? "on" : ""}" aria-pressed="${st.act === "add" ? "true" : "false"}"${dis}>${esc(t("member.proj_qn_act_add"))}</button></div>`;
-  const tgt = qnTargetHtml(p, st, meta, singles, da, dis);
+  const tgt = qnTargetHtml(p, st, meta, da, dis);
   const phRaw = String(st.perHost || "").trim();
   const phCap = qnPerHostCap(st, meta, groups);
   const phSum = phRaw === "0" ? t("common.per_host_clear_sum") : queuePerHostText(Number(phRaw)) || (phRaw ? phRaw : "");
@@ -826,7 +839,7 @@ function projQueueNewSec(p) {
 function qnInput(el) {
   const pid = el.dataset.p, p = D.projects.find(x => x.id === pid);
   if (!p || !canWrite(pid)) return;
-  const {st, groups, singles} = qnEnsure(p);
+  const {st, groups, drives} = qnEnsure(p);
   if (st.busy) return;
   qnClearMsg(st); st.open = true;
   if ("qnSel" in el.dataset) {
@@ -835,8 +848,9 @@ function qnInput(el) {
     if (el.checked) st.sel.add(id); else st.sel.delete(id);
     return render(false);
   }
-  if ("qnSingle" in el.dataset) {
-    if (singles.includes(el.value)) st.singlePool = el.value;
+  if ("qnDrive" in el.dataset) {
+    const idx = Number(el.value);
+    if (Number.isInteger(idx) && idx >= 0 && idx < drives.length) st.driveIdx = idx;
     return render(false);
   }
   const f = el.dataset.qnf;
@@ -845,15 +859,14 @@ function qnInput(el) {
 async function qnAct(act, pid) {
   const p = D.projects.find(x => x.id === pid);
   if (!p || !canWrite(pid)) return;
-  const {st, meta, groups, singles} = qnEnsure(p);
+  const {st, meta, groups, drives} = qnEnsure(p);
   if (st.busy) return;
   st.open = true; qnClearMsg(st);
   if (act.startsWith("mode:")) {
     const next = act.slice(5);
     if (next === "auto" && meta.canAuto) st.mode = "auto";
-    else if (next === "single" && singles.length) {
-      st.mode = "single";
-      if (singles.length === 1) st.singlePool = singles[0];
+    else if (next === "drive" && meta.hasDriveChoice) {
+      st.mode = "drive";
     } else if (next === "joint" && groups.length) {
       st.mode = "joint";
       if (groups.length === 1 && st.groupIdx !== 0) { st.groupIdx = 0; st.sel = new Set(groups[0]); }
@@ -867,9 +880,9 @@ async function qnAct(act, pid) {
     if (Number.isInteger(idx) && idx >= 0 && idx < groups.length) { st.groupIdx = idx; st.sel = new Set(groups[idx]); }
     return render(false);
   }
-  if (act.startsWith("single:")) {
-    const id = act.slice(7);
-    if (singles.includes(id)) st.singlePool = id;
+  if (act.startsWith("drive:")) {
+    const idx = Number(act.slice(6));
+    if (Number.isInteger(idx) && idx >= 0 && idx < drives.length) st.driveIdx = idx;
     return render(false);
   }
   if (act === "submit") {
@@ -888,7 +901,7 @@ async function qnAct(act, pid) {
       const rcpt = qnBuildReceiptMsg(j, pl.jobs, pl.act);
       st.busy = false; st.jobs = ""; st.envFrom = ""; st.perHost = "";
       st.lastEntry = rcpt.entry; st.lastJoint = rcpt.jointId;
-      st.lastAutoExpand = rcpt.autoExpand; st.lastPools = rcpt.pools;
+      st.lastPools = rcpt.pools;
       st.msg = rcpt.msg; st.msgOut = rcpt.msgOut; st.msgHint = rcpt.msgHint; st.msgState = rcpt.msgState;
       render(false);
       return collectNow(true, pid);

@@ -130,7 +130,7 @@ class _Scan:
             raise CF.ConfigError("项目已有联合登记在另一共享盘")
         sc = PJ.compute_scope(project, hosts=self.hs, pool_map=self.pm)
         groups = PO.submission_groups(sc, self.pm)
-        ids = next((g for g in groups if pid in g), [])
+        ids = PO._submission_group(groups, WP.POOL_PREFIX + pid)
         if not ids or PO._dom_key(self.pm[pid]["worker_home"]) != PO._dom_key(home):
             raise CF.ConfigError("原池已撤权、已换盘或不在项目算力范围内")
         if len(ids) < 2:
@@ -165,8 +165,6 @@ class _Scan:
 
     def prepare(self, row: dict) -> dict | None:
         p, path, home = row["project"], row["path"], row["home"]
-        if row.get("pool_locked"):
-            return _result(row, "skipped", "已明确锁定单池")
         if (not home or row.get("shared") != row["pool"] or row.get("gpus")
                 or len(self.by_path[home, path]) != 1 or self.by_path.get(("", path))):
             return _result(row, "skipped", "原登记缺失、陈旧或不唯一")

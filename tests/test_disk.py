@@ -538,6 +538,9 @@ class PublicDirsPolicyTest(SmallTest):
         skill = (repo / "skills" / "lab-experiments" / "SKILL.md").read_text(encoding="utf-8")
         lists = (repo / "skills" / "lab-experiments" / "lists.md").read_text(encoding="utf-8")
         alerts = (repo / "skills" / "lab-experiments" / "alerts.md").read_text(encoding="utf-8")
+        for text in (skill, lists, alerts):
+            for tok in ("trace.csv", ".log", "results/", ".csv.gz", ".parquet", ".json.gz", "基线"):
+                self.assertIn(tok, text)
         for tok in ("open-source pretrained base weights", "labmon project init", "$LABMON_SCRATCH", "15%", "disk_person:"):
             self.assertIn(tok, skill)
         for tok in ("open-source pretrained base weights", "$LABMON_SCRATCH", "15%"):
