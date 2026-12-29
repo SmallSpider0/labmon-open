@@ -1225,6 +1225,40 @@ def physical_occupancy(conn, pid, now):
         "WHERE pool_id=? AND status IN ('running','stopping')", (pid, now, pid))
 
 
+@dataclass
+class _QueueBudget:
+    """本轮只有物理租约和在途申请变动，已拆账的成员用量和未对账历史不变。"""
+
+    ps: Mapping[str, Any]
+    balance: float | None
+    usage: dict[str, float]
+    reserved: float = 0.0
+    provisional: float = 0.0
+    held: dict[str, float] = field(default_factory=dict)
+    replaceable: dict[int, float] = field(default_factory=dict)
+
+    def total(self, grab, exclude_task_ids=frozenset()):
+        return round(_with_grab_reservations(sum(self.held.values()), grab, exclude_task_ids) + self.provisional, 6)
+
+    def bound(self, grab, host, amount, *, append):
+        if self.balance is not None:
+            self.held[host] = max(self.held.get(host, 0.), amount) if append else amount
+            self.reserved = self.total(grab)
+
+    def allows(self, conn, pid, now, job, limit, *, replace, held=0., preview=False, explain=False):
+        own = self.replaceable.get(job["job_id"], 0.) if replace else 0.
+        reserved = max(0., self.reserved - own)
+        used = job["member_cu_7d"]
+        ok, _, why = _reserve_cu_check_in_conn(
+            conn, pid, limit, now, ps=self.ps, submitted_by=job["submitted_by"], used_cu=used,
+            balance_cu=self.balance, held_cu=held, reserved_cu=reserved)
+        if not ok and (preview or explain):
+            job["budget_block_reason"] = why
+        if preview:
+            job["available_cu"] = available_cu(self.ps, self.balance, reserved, used)
+        return ok
+
+
 def _reserved_cu_in_conn(
     conn: sqlite3.Connection,
     pid: str,
@@ -1233,6 +1267,7 @@ def _reserved_cu_in_conn(
     grab: Mapping[str, Any] | None = None,
     exclude_attempt_id: str | None = None,
     exclude_task_ids: set[str] | frozenset[str] = frozenset(),
+    budget: _QueueBudget | None = None,
 ) -> float:
     """汇总当前池内所有并发预留 CU（活跃/释放中租约 + 在途抢卡任务 new 预留，P1-08）。"""
     held: dict[str, float] = {}
@@ -1259,6 +1294,27 @@ def _reserved_cu_in_conn(
             bal_updated = float(bu)
         elif has_balance:
             bal_updated = 0.0
+    total = _with_grab_reservations(total, eff_grab, exclude_task_ids)
+    # 余额滞后时，已结案但未对账的暂估用量也占预算。
+    before = total
+    if bal_updated is not None:
+        for u_aid, u_mjson in conn.execute(
+            "SELECT attempt_id, meta_json FROM colab_attempts "
+            "WHERE pool_id = ? AND status IN ('done', 'failed', 'killed', 'unknown') AND end_ts IS NOT NULL AND end_ts > ?",
+            (pid, bal_updated + 1e-3),
+        ):
+            if exclude_attempt_id and str(u_aid) == exclude_attempt_id:
+                continue
+            um = _json_loads_dict(u_mjson)
+            if um.get("cu_estimated") is True:
+                total += _positive_finite_float(um.get("provisional_cu")) or 0.0
+    if budget is not None:
+        budget.held = held
+        budget.provisional = total - before
+    return round(total, 6)
+
+
+def _with_grab_reservations(total, eff_grab, exclude_task_ids):
     if isinstance(eff_grab, Mapping):
         for gt in eff_grab.get("tasks") or []:
             if not isinstance(gt, Mapping):
@@ -1270,25 +1326,8 @@ def _reserved_cu_in_conn(
             att = _mapping_or_empty(gt.get("attempt"))
             if att.get("refused"):
                 continue
-            rcu = att.get("reserved_cu")
-            if isinstance(rcu, (int, float)) and not isinstance(rcu, bool) and math.isfinite(float(rcu)) and float(rcu) > 0.0:
-                total += float(rcu)
-    # 余额滞后期间，将尚未被真实余额差分对账的近期已结案 attempt 的 provisional_cu 保留为占用，防基于旧余额超订
-    if bal_updated is not None:
-        unrec_rows = conn.execute(
-            "SELECT attempt_id, meta_json FROM colab_attempts "
-            "WHERE pool_id = ? AND status IN ('done', 'failed', 'killed', 'unknown') AND end_ts IS NOT NULL AND end_ts > ?",
-            (pid, bal_updated + 1e-3),
-        ).fetchall()
-        for u_aid, u_mjson in unrec_rows:
-            if exclude_attempt_id and str(u_aid) == exclude_attempt_id:
-                continue
-            um = _json_loads_dict(u_mjson)
-            if um.get("cu_estimated") is True:
-                pcu = um.get("provisional_cu")
-                if isinstance(pcu, (int, float)) and not isinstance(pcu, bool) and math.isfinite(float(pcu)) and float(pcu) > 0.0:
-                    total += float(pcu)
-    return round(total, 6)
+            total += _positive_finite_float(att.get("reserved_cu")) or 0.0
+    return total
 
 
 def _job_max_cu(hints: Mapping[str, Any] | None) -> float | None:
@@ -1326,8 +1365,14 @@ def _reserve_cu_check_in_conn(
     reserved_cu: float | None = None,
     lease_id: str | None = None,
     held_cu: float = 0.0,
+    budget: _QueueBudget | None = None,
 ) -> tuple[bool, float, str]:
     """分配/绑定/抢卡前做并发 CU 余额预留防超订（支持候选筛选单次预取防 N+1 查询，#1171 / P1-08 / P2-02）。"""
+    if budget is not None:
+        ps, balance_cu = budget.ps, budget.balance
+        used_cu = budget.usage.get(submitted_by.lower())
+        # 本轮新尝试尚未入库，按终检时实际可撤销的申请扣回自占。
+        reserved_cu = budget.total(grab, exclude_task_ids)
     if ps is None:
         prow = _provider_row(conn, pid)
         ps = _json_loads_dict(prow[0]) if prow else {}

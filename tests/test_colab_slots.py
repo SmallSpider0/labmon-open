@@ -663,8 +663,10 @@ class Packing(_SlotFixture, MediumTest):
         self.sample_room()
         warm._register_online_pool_card("colab-spare", "inst-spare", now=self.now)
         self.report_cards(self.hid, "colab-spare")
-        with patch.object(agent, "dispatch", return_value=dict(ok=True)) as send:
+        with patch.object(agent, "dispatch", return_value=dict(ok=True)) as send, \
+                patch.object(attempts, "_pool_dep_status_maps_in_conn", wraps=attempts._pool_dep_status_maps_in_conn) as deps:
             result = pool.colab_grab_tick(self.pid, t=self.now+1)["pools"][self.pid]
+        self.assertEqual(deps.call_count, 1)
         self.assertFalse(result["dispatched"])
         self.assertTrue(result["absorbed"][0]["append_slot"])
         self.assertEqual(send.call_args.args[0], self.hid)
@@ -3294,3 +3296,143 @@ class AgentSlots(LargeTest):
 
     def test_managed_shutdown_shared(self):
         self.check_shutdown("ab")
+
+
+class WarmQueueRound(MediumTest):
+    """同一写事务内比较共享候选与逐卡独立选单。"""
+
+    def setUp(self):
+        self.now = 1796000000.
+        _, self.owner, self.member, self.third, _ = warm._setup_pool_env(self, now=self.now)
+        self.pid = "colab:" + self.owner.name
+        pool.update_pool_config(self.pid, dict(max_concurrent=12, member_weights={self.member.name: 3}),
+                                who=self.owner, t=self.now)
+
+    def cards(self, *models):
+        for i, accel in enumerate(models):
+            warm._register_online_pool_card(f"colab-demo-{i}", f"inst-{i}", accel=accel,
+                                            high_mem=accel == "A100", now=self.now)
+        db = self.enterContext(store.colab_write_tx("合成热卡吸收"))
+        state = model._norm_colab_grab(json.loads(model._provider_row(db, self.pid)[0])["grab"])
+        for i, card in enumerate(state["warm_cards"].values()):
+            card["warm_agent_ready"] = i % 2 == 0
+        return db, state
+
+    def absorb(self, db, state):
+        result = {}
+        grab._absorb_waiting_jobs_in_tx(db, self.pid, state, self.now, True, state["targets"], {}, [], result)
+        return result.get("absorbed", [])
+
+    def test_one_scan_for_many_cards(self):
+        pool.queue_new(self.owner, "proj-a", self.pid, "jobs.txt", par=8, t=self.now)
+        pool.save_provider_state(self.owner.name, dict(balance=50., updated=self.now), t=self.now)
+        db, state = self.cards(*(["A100", "T4"] * 4))
+        db.executemany("""INSERT INTO colab_jobs(queue_id,pool_id,project,name,line,cmd,pos,status,submitted_by,created_at)
+            SELECT queue_id,pool_id,project,?,?, 'echo ok',?,?,created_by,? FROM colab_queues""",
+            ((f"batch{i}", f"batch{i}|echo ok", i, "done" if i < 1000 else "queued", self.now) for i in range(1300)))
+        with patch.object(attempts, "_pool_dep_status_maps_in_conn", wraps=attempts._pool_dep_status_maps_in_conn) as deps, \
+                patch.object(attempts, "_row_to_sched_job", wraps=attempts._row_to_sched_job) as parse, \
+                patch.object(attempts, "_reserved_cu_in_conn", wraps=attempts._reserved_cu_in_conn) as reserved, \
+                patch.object(attempts, "_queue_busy_counts_in_conn", wraps=attempts._queue_busy_counts_in_conn) as busy:
+            absorbed = self.absorb(db, state)
+        self.assertEqual(len(absorbed), 8)
+        self.assertEqual(len({r["job_id"] for r in absorbed}), 8)
+        self.assertEqual(deps.call_count, 1)
+        self.assertEqual(busy.call_count, 1)
+        self.assertEqual(reserved.call_count, 1)
+        self.assertLessEqual(parse.call_count, 300 + len(absorbed))
+
+    def test_matches_independent_selection(self):
+        import copy
+        for actor, project, par, lines in (
+            (self.owner, "proj-a", 3, ["a|echo ok # gpu=T4 max_cu=2", "b|echo ok # gpu=A100 max_cu=2",
+                                      "c|echo ok # after=a max_cu=1", "d|echo ok # max_cu=5"]),
+            (self.member, "proj-b", 1, ["e|echo ok # gpu=A100 max_cu=2", "f|echo ok # max_cu=1"]),
+            (self.third, "proj-c", 2, ["g|echo ok # max_cu=4", "h|echo ok # max_cu=1", "i|echo ok # max_cu=1"]),
+        ):
+            args = actor, project, self.pid, "jobs.txt"
+            pool.queue_new(*args, par=par, t=self.now)
+            pool.queue_add(*args, lines, t=self.now)
+        pool.save_provider_state(self.owner.name, dict(balance=7., updated=self.now), t=self.now)
+        db, state = self.cards("A100", "T4", "A100", "T4", "A100", "T4")
+        db.executemany("INSERT INTO colab_cu_ledger(pool_id,t0,t1,kind,user,cu) VALUES (?,?,?,'pool_job',?,?)",
+                       [(self.pid, self.now-20, self.now-10, actor.name, cu)
+                        for actor, cu in ((self.owner, 1), (self.member, 2), (self.third, 4))])
+        names = dict(db.execute("SELECT job_id,name FROM colab_jobs"))
+        db.execute("SAVEPOINT independent")
+        expected = []
+        reference = copy.deepcopy(state)
+        for name, card in reference["warm_cards"].items():
+            job = attempts._next_queued_job_in_conn(db, self.pid, grab=reference, include_inflight_grabs=False,
+                                                    card=card, now=self.now)
+            if not job:
+                continue
+            if card["warm_agent_ready"]:
+                bound = leases._reserve_online_warm_card_reuse_in_tx(db, self.pid, card, job, reference, self.now)
+            else:
+                bound = leases._reserve_warm_card_launch_in_tx(db, self.pid, card, job, reference, self.now)
+            self.assertTrue(bound["bound"])
+            expected.append((name, job["job_name"], card["state"]))
+        db.execute("ROLLBACK TO independent")
+        db.execute("RELEASE independent")
+        self.assertEqual([r[1] for r in expected], ["e", "a", "b", "h"])
+        actual = [(r["session_name"], names[r["job_id"]], state["warm_cards"][r["session_name"]]["state"])
+                  for r in self.absorb(db, state)]
+        self.assertEqual(actual, expected)
+        self.assertEqual(billing._reserved_cu_in_conn(db, self.pid, self.now, grab=state), 7)
+
+    def test_short_lifetime_and_released_reservation_restore_skipped_heads(self):
+        args = self.owner, "proj-a", self.pid, "jobs.txt"
+        pool.queue_new(*args, par=3, t=self.now)
+        jobs = pool.queue_add(*args, ["long|echo ok # est_min=240 max_cu=2", "costly|echo ok # max_cu=3",
+                                     "small|echo ok # max_cu=1"], t=self.now)["job_ids"]
+        pool.save_provider_state(self.owner.name, dict(balance=6., updated=self.now), t=self.now)
+        db, state = self.cards("A100", "A100", "A100")
+        cards = list(state["warm_cards"].values())
+        cards[0]["born_at"] = self.now - 21*3600
+        state["tasks"].append(dict(id="intent", status="submitting", job_id=jobs["small"],
+                                   attempt=dict(reserved_cu=6., op_id="pending")))
+        self.assertEqual([r["job_id"] for r in self.absorb(db, state)], [jobs[k] for k in ("small", "long", "costly")])
+        self.assertEqual(state["tasks"][0]["status"], "cancelled")
+        self.assertEqual(billing._reserved_cu_in_conn(db, self.pid, self.now, grab=state), 6.)
+
+    def test_tick_shares_scan_with_inspection_and_new_request(self):
+        args = self.owner, "proj-a", self.pid, "jobs.txt"
+        pool.queue_new(*args, par=3, t=self.now)
+        pool.queue_add(*args, ["one|echo ok", "two|echo ok", "three|echo ok"], t=self.now)
+        cards = []
+        for i in range(2):
+            hid = f"colab-demo-{i}"
+            warm._register_online_pool_card(hid, f"inst-{i}", now=self.now)
+            cards.append(dict(name=hid, accel="A100", high_mem=True, status="ACTIVE"))
+        agent.provider_record_heartbeat(self.pid, dict(sessions=cards, sample_id="存在", observed_at=self.now+1),
+                                        provider_id="p1", t=self.now+1)
+        with patch.object(attempts, "_pool_dep_status_maps_in_conn", wraps=attempts._pool_dep_status_maps_in_conn) as deps:
+            result = pool.colab_grab_tick(self.pid, t=self.now+1)["pools"][self.pid]
+        self.assertEqual(len(result["absorbed"]), 2)
+        self.assertEqual(len(result["dispatched"]), 1)
+        self.assertEqual(deps.call_count, 1)
+
+    def test_exhausted_budget_skips_repeated_prefix_checks(self):
+        args = self.owner, "proj-a", self.pid, "jobs.txt"
+        pool.queue_new(*args, par=8, t=self.now)
+        lines = [f"job{i}|echo ok # max_cu=1" for i in range(80)]
+        pool.queue_add(*args, lines, t=self.now)
+        pool.save_provider_state(self.owner.name, dict(balance=1., updated=self.now), t=self.now)
+        db, state = self.cards(*(["A100"] * 8))
+        with patch.object(billing, "_reserve_cu_check_in_conn", wraps=billing._reserve_cu_check_in_conn) as check:
+            result = self.absorb(db, state)
+        self.assertEqual(len(result), 1)
+        self.assertLessEqual(check.call_count, len(lines) + 2)
+
+    def test_failed_reservation_keeps_the_job_and_budget(self):
+        args = self.owner, "proj-a", self.pid, "jobs.txt"
+        pool.queue_new(*args, par=1, t=self.now)
+        first = pool.queue_add(*args, ["first|echo ok # max_cu=2", "next|echo ok"], t=self.now)["job_ids"]["first"]
+        pool.save_provider_state(self.owner.name, dict(balance=2., updated=self.now), t=self.now)
+        db, state = self.cards("T4", "T4", "T4")
+        cards = list(state["warm_cards"].values())
+        cards[0]["append_cancel"] = True
+        result = self.absorb(db, state)
+        self.assertEqual([(r["session_name"], r["job_id"]) for r in result], [(cards[1]["session_name"], first)])
+        self.assertEqual([card["state"] for card in cards], ["warm_idle", "launching", "warm_idle"])

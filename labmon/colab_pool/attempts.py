@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import math
 import secrets
 import sqlite3
 import uuid
@@ -19,7 +18,7 @@ from ..worker import pure as WP
 from . import drive_plan as DP
 from .guard import delivery_deadline, enter_result_rescue, result_release_decision
 from .billing import (
-    available_cu, physical_occupancy, record_compute_end, _effective_job_limits, _pool_balance_cu_in_conn, _pool_defaults_in_conn, _reconcile_attempt_cu_in_tx,
+    _QueueBudget, _positive_finite_float, physical_occupancy, record_compute_end, _effective_job_limits, _pool_balance_cu_in_conn, _pool_defaults_in_conn, _reconcile_attempt_cu_in_tx,
     _reserve_cu_check_in_conn, _reserved_cu_in_conn,
 )
 from .model import (
@@ -32,7 +31,7 @@ from .model import (
     _provider_sample_baseline, _provider_row, _queue_cancel_in_tx, _queue_outbox_in_tx, canonical_pool_id, log_snapshot, colab_pool_id,
     colab_pool_owner, is_colab_pool_id, is_managed_session_name, is_pool_owned_session,
 )
-from .schedule import estimate_job, _job_matches_card, _rank_and_forecast, _Forecast
+from .schedule import estimate_job, _job_matches_card, _rank_and_forecast, _Forecast, _QueueRound
 from .pools import _POOL_SELECT, _member_fairness, _ensure_pool_row_in_tx, _is_member_in_conn, _require_member_in_tx, ensure_migrated, is_owner
 
 
@@ -1355,22 +1354,22 @@ def _queue_busy_counts_in_conn(
         for qid, cnt in _launching_queue_counts(grab).items():
             busy[qid] = busy.get(qid, 0) + cnt
         if include_inflight_grabs:
-            inflight_jids: list[int] = []
-            for gt in grab.get("tasks") or []:
-                if not isinstance(gt, Mapping):
-                    continue
-                if exclude_task_id and str(gt.get("id") or "") == exclude_task_id:
-                    continue
-                if gt.get("status") in INFLIGHT_GRAB_STATES and isinstance(gt.get("job_id"), int):
-                    inflight_jids.append(int(gt["job_id"]))
-            if inflight_jids:
-                qs = ",".join("?" for _ in inflight_jids)
-                for qid, cnt in conn.execute(
-                    f"SELECT queue_id, COUNT(*) FROM colab_jobs WHERE pool_id = ? AND status = 'queued' AND job_id IN ({qs}) GROUP BY queue_id",
-                    [pid, *inflight_jids],
-                ).fetchall():
-                    busy[int(qid)] = busy.get(int(qid), 0) + int(cnt)
+            _add_inflight(conn, pid, grab, busy, exclude_task_id)
     return busy
+
+
+def _add_inflight(conn, pid, grab, busy, exclude_task_id):
+    inflight_jids = {int(gt["job_id"]) for gt in grab.get("tasks") or []
+                     if isinstance(gt, Mapping) and gt.get("status") in INFLIGHT_GRAB_STATES
+                     and isinstance(gt.get("job_id"), int)
+                     and not (exclude_task_id and str(gt.get("id") or "") == exclude_task_id)}
+    if inflight_jids:
+        qs = ",".join("?" for _ in inflight_jids)
+        for qid, cnt in conn.execute(
+            f"SELECT queue_id, COUNT(*) FROM colab_jobs WHERE pool_id = ? AND status = 'queued' AND job_id IN ({qs}) GROUP BY queue_id",
+            [pid, *inflight_jids],
+        ):
+            busy[int(qid)] = busy.get(int(qid), 0) + int(cnt)
 
 
 def _row_to_sched_job(r: tuple[Any, ...], pid: str) -> dict[str, Any]:
@@ -1439,6 +1438,7 @@ def _job_schedulable_in_conn(
     card: Mapping[str, Any] | None = None,
     history=None,
     check_cu_budget: bool = True,
+    context: _QueueRound | None = None,
     now: float | None = None,
 ) -> dict[str, Any] | None:
     """复核指定 queued 任务当前是否合法且可立即调度（成员、项目未归档、队列 par、硬件兼容、CU 余额预留与前置依赖，P1-08/P1-N07/#1171）。"""
@@ -1483,14 +1483,14 @@ def _job_schedulable_in_conn(
         )
         if not ok_cu:
             return None
-    q_busy = _queue_busy_counts_in_conn(
+    q_busy = context.busy if context is not None else _queue_busy_counts_in_conn(
         conn, pid, grab,
         include_inflight_grabs=include_inflight_grabs,
         exclude_task_id=exclude_task_id,
     )
     if q_busy.get(job["queue_id"], 0) >= job["par"]:
         return None
-    by_q, by_proj = _pool_dep_status_maps_in_conn(conn, pid)
+    by_q, by_proj = context.deps if context is not None else _pool_dep_status_maps_in_conn(conn, pid)
     if not _deps_satisfied_for_job(job["queue_id"], job["project"], job["hints"], by_q, by_proj, board_jobs=board_jobs):
         return None
     return job
@@ -1510,14 +1510,95 @@ def _next_queued_job_in_conn(
     fresh: bool = False,
     check_cu_budget: bool = True,
     now: float | None = None,
+    context: _QueueRound | None = None,
     targets: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """真实选单只取统一排位中的首个可运行候选。"""
     plan = _queue_plan_in_conn(
-        conn, pid, grab=grab, exclude_job_ids=exclude_job_ids, include_inflight_grabs=include_inflight_grabs,
+        conn, pid, grab=grab, context=context, exclude_job_ids=exclude_job_ids, include_inflight_grabs=include_inflight_grabs,
         exclude_task_id=exclude_task_id, board_jobs=board_jobs, card=card, history=history, fresh=fresh, check_cu_budget=check_cu_budget, now=now, targets=targets,
     )
     return plan[0] if plan else None
+
+
+def _warm_jobs_in_conn(conn, pid, grab, card, now, board_jobs, history, context, held=0.):
+    if not context.loaded:
+        _load_queue_in_conn(conn, pid, grab, now, board_jobs, history, context, replace=True)
+    return context.warm_jobs(conn, pid, card, now, held)
+
+
+def _load_queue_in_conn(conn, pid, grab, eff_now, board_jobs, history, context, *, replace,
+                        targets=None, exclude_task_id=None, check_cu_budget=True, fairness=None):
+    """只加载不随选卡变化的条件。清单占用、在途自占和余额在取队首时判断。"""
+    rows = conn.execute(
+        "SELECT j.job_id, j.queue_id, j.project, q.jobs_name, j.name, j.line, j.cmd, j.submitted_by, "
+        "j.created_at, j.pos, j.est_min, j.hints_json, q.par, j.last_host, j.current_attempt_id, j.gpu_n "
+        "FROM colab_jobs j JOIN colab_queues q ON j.queue_id = q.queue_id "
+        "WHERE j.pool_id = ? AND j.status = 'queued' "
+        "ORDER BY j.queue_id ASC, j.pos ASC, j.job_id ASC",
+        (pid,),
+    ).fetchall()
+    context.loaded = True
+    if not rows:
+        return
+    context.busy = _queue_busy_counts_in_conn(conn, pid, grab, include_inflight_grabs=False)
+    context.deps = _pool_dep_status_maps_in_conn(conn, pid)
+    excl = _launching_job_ids(grab) if grab is not None else set()
+    # 单次候选筛选仅预取一次池余额、预留总量、可撤销抢卡自占预留与池默认配置，杜绝 N+1 与自占预算误拒
+    excl_tids = {exclude_task_id} if exclude_task_id else frozenset()
+    def_tm, def_cu, _ = _pool_defaults_in_conn(conn, pid)
+    prow = conn.execute(f"{_POOL_SELECT} WHERE pool_id=?", (pid,)).fetchone()
+    ps = _json_loads_dict(prow[9]) if prow else {}
+    if targets is None:
+        targets = _pool_effective_targets(prow, grab if grab is not None else _mapping_or_empty(ps.get("grab")))
+    bal_cu = _pool_balance_cu_in_conn(conn, pid, ps=ps) if check_cu_budget else None
+    self_grab_cu_by_jid: dict[int, float] = {}
+    if bal_cu is not None and replace and isinstance(grab, Mapping):
+        from .. import agent as AG
+        prov_inflight_s = frozenset(str(x) for x in (AG.provider_status(pid).get("inflight_ops") or []) if x)
+        for gt in grab.get("tasks") or []:
+            if not isinstance(gt, Mapping) or gt.get("job_id") is None:
+                continue
+            gt_id = str(gt.get("id") or "")
+            if gt_id in excl_tids or str(gt.get("status") or "") not in ("submitting", "running"):
+                continue
+            att_g = _mapping_or_empty(gt.get("attempt"))
+            if att_g.get("refused"):
+                continue
+            if not _grab_already_delivered(pid, gt, prov_inflight_s):
+                rcu_g = _positive_finite_float(att_g.get("reserved_cu"))
+                if rcu_g:
+                    gjid = int(gt["job_id"])
+                    self_grab_cu_by_jid[gjid] = self_grab_cu_by_jid.get(gjid, 0.0) + rcu_g
+
+    policy = DP.policy(conn, pid, eff_now, ps)
+    if fairness is None:
+        members = [binding["user"] for binding in policy[1].values()]
+        if not any(is_owner(pid, member) for member in members):
+            members.append(colab_pool_owner(pid) or "")
+        fairness = _member_fairness(conn, pid, eff_now, members, ps)
+    weights = {k.lower(): w for k, w in fairness["member_weights"].items()}
+    usage = {k.lower(): u for k, u in fairness["member_cu_7d"].items()}
+    if check_cu_budget:
+        context.budget = _QueueBudget(ps, bal_cu, usage, replaceable=self_grab_cu_by_jid)
+        if bal_cu is not None:
+            context.budget.reserved = _reserved_cu_in_conn(
+                conn, pid, eff_now, grab=grab, exclude_task_ids=excl_tids, budget=context.budget)
+    archived = PJ.archived()
+    for r in rows:
+        job = _row_to_sched_job(r, pid)
+        jid, qid, project = job["job_id"], job["queue_id"], job["project"]
+        user = job["submitted_by"].lower()
+        estimate_job(job, history)
+        timeout, max_cu = _effective_job_limits(job["hints"], default_timeout_min=def_tm, default_max_cu=def_cu)
+        job["targets"], job["target_block_reason"] = job_targets(job["hints"], targets)
+        eligible = (DP.plan_for(job, policy) is not None and jid not in excl and user in weights
+                    and project not in archived and _job_matches_card(job, None)
+                    and _deps_satisfied_for_job(qid, project, job["hints"], *context.deps, board_jobs=board_jobs))
+        job.update(eligible=eligible, timeout_min=timeout, member_weight=weights.get(user, 1.0),
+                   member_cu_7d=usage.get(user, 0.0), last_host=r[13], attempt_id=r[14], gpu_n=r[15])
+        context.jobs[jid] = job
+        context.limits[jid] = max_cu
 
 
 def _queue_plan_in_conn(
@@ -1538,95 +1619,36 @@ def _queue_plan_in_conn(
     forecast: _Forecast | None = None,
     fairness: Mapping[str, Any] | None = None,
     include_blocked: bool = False,
+    context: _QueueRound | None = None,
     targets: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """批量判定准入。真放行按当前容量筛选，预览额外保留受阻任务并模拟队列并行度。"""
     excl = set(exclude_job_ids)
     if grab is not None:
         excl |= _launching_job_ids(grab)
-    rows = conn.execute(
-        "SELECT j.job_id, j.queue_id, j.project, q.jobs_name, j.name, j.line, j.cmd, j.submitted_by, "
-        "j.created_at, j.pos, j.est_min, j.hints_json, q.par, j.last_host, j.current_attempt_id, j.gpu_n "
-        "FROM colab_jobs j JOIN colab_queues q ON j.queue_id = q.queue_id "
-        "WHERE j.pool_id = ? AND j.status = 'queued' "
-        "ORDER BY j.queue_id ASC, j.pos ASC, j.job_id ASC",
-        (pid,),
-    ).fetchall()
-    if not rows:
-        return []
-    q_busy = _queue_busy_counts_in_conn(
-        conn, pid, grab,
-        include_inflight_grabs=include_inflight_grabs,
-        exclude_task_id=exclude_task_id,
-    )
-    by_q, by_proj = _pool_dep_status_maps_in_conn(conn, pid)
     eff_now = util.now() if now is None else float(now)
-    # 单次候选筛选仅预取一次池余额、预留总量、可撤销抢卡自占预留与池默认配置，杜绝 N+1 与自占预算误拒
-    excl_tids = {exclude_task_id} if exclude_task_id else frozenset()
-    def_tm, def_cu, _ = _pool_defaults_in_conn(conn, pid)
-    prow = conn.execute(f"{_POOL_SELECT} WHERE pool_id=?", (pid,)).fetchone()
-    ps = _json_loads_dict(prow[9]) if prow else {}
-    if targets is None:
-        targets = _pool_effective_targets(prow, grab if grab is not None else _mapping_or_empty(ps.get("grab")))
-    bal_cu = _pool_balance_cu_in_conn(conn, pid, ps=ps) if check_cu_budget else None
-    res_cu = _reserved_cu_in_conn(conn, pid, eff_now, grab=grab, exclude_task_ids=excl_tids) if (check_cu_budget and bal_cu is not None) else 0.0
-    self_grab_cu_by_jid: dict[int, float] = {}
-    if check_cu_budget and bal_cu is not None and not include_inflight_grabs and isinstance(grab, Mapping):
-        from .. import agent as AG
-        prov_inflight_s = frozenset(str(x) for x in (AG.provider_status(pid).get("inflight_ops") or []) if x)
-        for gt in grab.get("tasks") or []:
-            if not isinstance(gt, Mapping) or gt.get("job_id") is None:
-                continue
-            gt_id = str(gt.get("id") or "")
-            if gt_id in excl_tids or str(gt.get("status") or "") not in ("submitting", "running"):
-                continue
-            att_g = _mapping_or_empty(gt.get("attempt"))
-            if att_g.get("refused"):
-                continue
-            if not _grab_already_delivered(pid, gt, prov_inflight_s):
-                rcu_g = att_g.get("reserved_cu")
-                if isinstance(rcu_g, (int, float)) and not isinstance(rcu_g, bool) and math.isfinite(float(rcu_g)) and float(rcu_g) > 0.0:
-                    gjid = int(gt["job_id"])
-                    self_grab_cu_by_jid[gjid] = self_grab_cu_by_jid.get(gjid, 0.0) + float(rcu_g)
-
-    policy = DP.policy(conn, pid, eff_now, ps)
-    if fairness is None:
-        members = [binding["user"] for binding in policy[1].values()]
-        if not any(is_owner(pid, member) for member in members):
-            members.append(colab_pool_owner(pid) or "")
-        fairness = _member_fairness(conn, pid, eff_now, members, ps)
-    weights = {k.lower(): w for k, w in fairness["member_weights"].items()}
-    usage = {k.lower(): u for k, u in fairness["member_cu_7d"].items()}
-    archived = PJ.archived()
+    ctx = context or _QueueRound()
+    if not ctx.loaded:
+        _load_queue_in_conn(conn, pid, grab, eff_now, board_jobs, history, ctx, targets=targets,
+                            replace=context is not None or not include_inflight_grabs, exclude_task_id=exclude_task_id,
+                            check_cu_budget=check_cu_budget, fairness=fairness)
+    if not ctx.jobs:
+        return []
+    q_busy = ctx.busy.copy()
+    if include_inflight_grabs and grab is not None:
+        _add_inflight(conn, pid, grab, q_busy, exclude_task_id)
     jobs = []
-    for r in rows:
-        job = _row_to_sched_job(r, pid)
-        jid, qid, project = job["job_id"], job["queue_id"], job["project"]
-        user = job["submitted_by"].lower()
-        estimate_job(job, history)
-        timeout, max_cu = _effective_job_limits(job["hints"], default_timeout_min=def_tm, default_max_cu=def_cu)
-        job["targets"], job["target_block_reason"] = job_targets(job["hints"], targets)
-        eligible = (
-            DP.plan_for(job, policy) is not None and jid not in excl and user in weights and project not in archived
-            and (forecast is not None or q_busy.get(qid, 0) < job["par"])
-            and _job_matches_card(job, card, eff_now, fresh=fresh)
-            and _deps_satisfied_for_job(qid, project, job["hints"], by_q, by_proj, board_jobs=board_jobs)
-        )
-        if check_cu_budget and (eligible or forecast is not None):
-            reserved = max(0.0, res_cu - self_grab_cu_by_jid.get(jid, 0.0))
-            used = usage.get(user, 0.0)
-            ok, _, why = _reserve_cu_check_in_conn(
-                conn, pid, max_cu, eff_now, ps=ps, submitted_by=user, used_cu=used,
-                balance_cu=bal_cu, held_cu=held_cu, reserved_cu=reserved,
-            )
-            if not ok:
-                eligible = False
-                job["budget_block_reason"] = why
-            if forecast is not None:
-                job["available_cu"] = available_cu(ps, bal_cu, reserved, used)
+    for jid, base in ctx.jobs.items():
+        job = base.copy() if context is not None else base
+        eligible = (job["eligible"] and jid not in excl
+                    and (forecast is not None or q_busy.get(job["queue_id"], 0) < job["par"])
+                    and (card is None or _job_matches_card(job, card, eff_now, fresh=fresh)))
+        if ctx.budget and (eligible or forecast is not None):
+            ok = ctx.budget.allows(conn, pid, eff_now, job, ctx.limits[jid], replace=not include_inflight_grabs,
+                                   held=held_cu, preview=forecast is not None, explain=include_blocked)
+            eligible = eligible and ok
         if eligible or forecast is not None or include_blocked:
-            job.update(eligible=eligible, timeout_min=timeout, member_weight=weights.get(user, 1.0),
-                       member_cu_7d=usage.get(user, 0.0), last_host=r[13], attempt_id=r[14], gpu_n=r[15])
+            job["eligible"] = eligible
             jobs.append(job)
     return _rank_and_forecast(jobs, eff_now, forecast, q_busy, excl)
 

@@ -11,9 +11,9 @@ from ..state import snapshot
 from ..worker import pure as WP
 from ..worker import sched as WS, measure as WM
 from ..worker.common import CUT_EST_MARGIN, WAIT_CAP_S, UTIL_FULL, STATUS_STALE_S
-from .billing import _positive_finite_float
+from .billing import _positive_finite_float, _QueueBudget
 from .guard import _vm_stopping, supply_blocked
-from .model import job_hardware_matches
+from .model import job_hardware_matches, colab_tier_key, _session_tier_key
 from .model import _is_cpu_only_hints, MAX_VM_SLOTS, _card_attempts, slot_resources, card_slots, effective_cap, DEFAULT_TIMEOUT_MIN, WARM_CARD_ACTIVE_STATES, _json_loads_dict, _mapping_or_empty, _session_matches_targets, is_pool_owned_session
 
 
@@ -79,9 +79,13 @@ def estimate_job(job, history):
         job["lifetime_warning"] = f"超过单卡 {limit / 60:g} 小时，可能中途需换卡或超时"
 
 
-def fits_lifetime(job, card, start, *, fresh=False):
+def _cut_minutes(job):
     # 历史估时已含同类慢样本下限，纯清单按 worker 的无历史余量。
-    minutes = job.get("cut_min") or (job.get("est_min") or 0) * CUT_EST_MARGIN
+    return job.get("cut_min") or (job.get("est_min") or 0) * CUT_EST_MARGIN
+
+
+def fits_lifetime(job, card, start, *, fresh=False):
+    minutes = _cut_minutes(job)
     deadline = card_deadline(card)
     if deadline is None:
         # 未知起点不能推断临期，复用时只检查单卡连续上限。
@@ -410,11 +414,56 @@ def _assign_slot(job: dict[str, Any], forecast: _Forecast, queue: _Releases) -> 
                eta_rough=slot.rough)
 
 
+def _shortest_jobs(jobs):
+    """巡检只问是否有单能跑完，同规格只需检查最短的一单。"""
+    shortest = {}
+    for job in jobs:
+        for target in job["targets"]:
+            key = colab_tier_key(target)
+            if key not in shortest or _cut_minutes(job) < _cut_minutes(shortest[key]):
+                shortest[key] = job
+    return shortest
+
+
+def _lane(job):
+    return job["queue_id"], job["submitted_by"].lower()
+
+
+def _merge_lanes(lanes, now):
+    """只让每条清单中每位成员的首个合格任务竞争。显式调序后不能按提交时刻重排队内。"""
+    heads = {key: job for key, lane in lanes.items() if (job := next(lane, None)) is not None}
+    entries = {user: (j["member_cu_7d"], j["member_weight"]) for (_, user), j in heads.items()}
+    ranks = WP.fair_ranks(entries)
+    contenders = len(set(ranks.values())) > 1
+
+    def priority(j):
+        guard = int(now - j["created_at"]) >= WAIT_CAP_S
+        score = ranks.get(j["submitted_by"].lower(), 0)
+        return (not guard, 0 if guard else score, j["created_at"], j["job_id"])
+
+    heap = [(priority(job), key) for key, job in heads.items()]
+    heapq.heapify(heap)
+    first = True
+    while heap:
+        order, key = heapq.heappop(heap)
+        job = heads[key]
+        following = next(lanes[key], None)
+        if following is not None:
+            heads[key] = following
+            heapq.heappush(heap, (priority(following), key))
+        reason = "fair" if contenders else "fifo"
+        if first and not heap:
+            reason = "direct"
+        elif not order[0]:
+            reason = "starvation_guard"
+        first = False
+        yield job, reason
+
+
 def _rank_and_forecast(jobs: list[dict[str, Any]], now: float, forecast: _Forecast | None,
                        busy: dict[int, int], reserved: set[int]) -> list[dict[str, Any]]:
-    """唯一选单顺序。按成员与清单保留显式 pos，跨队首按防饿死、成员份额、提交时间归并。"""
+    """预览与实际派发共用队首归并，只有预览会推演释放窗口。"""
     lanes: dict[tuple[int, str], list[dict[str, Any]]] = {}
-    entries = {}
     locked, blocked = [], []
     for job in jobs:
         job.update(fair_rank=None, rank_reason=None, wait_s=max(0, int(now - job["created_at"])),
@@ -423,34 +472,10 @@ def _rank_and_forecast(jobs: list[dict[str, Any]], now: float, forecast: _Foreca
         if not job["eligible"]:
             (locked if job["job_id"] in reserved else blocked).append(job)
             continue
-        user = job["submitted_by"].lower()
-        entries[user] = (job["member_cu_7d"], job["member_weight"])
-        lanes.setdefault((job["queue_id"], user), []).append(job)
-    ranks = WP.fair_ranks(entries)
-    contenders = len(set(ranks.values())) > 1
-    single = sum(map(len, lanes.values())) == 1
-
-    def priority(j: dict[str, Any]) -> tuple:
-        guard = j["wait_s"] >= WAIT_CAP_S
-        score = ranks.get(j["submitted_by"].lower(), 0)
-        return (not guard, 0 if guard else score, j["created_at"], j["job_id"])
-
+        lanes.setdefault(_lane(job), []).append(job)
     queues: dict[int, _Releases] = {}
     ordered = []
-    # 显式 --before 后各清单不保证按提交时刻有序，只把当前队首放进堆。
-    heads = [(priority(lane[0]), key, 0) for key, lane in lanes.items()]
-    heapq.heapify(heads)
-    while heads:
-        _, key, index = heapq.heappop(heads)
-        lane = lanes[key]
-        job = lane[index]
-        if index + 1 < len(lane):
-            heapq.heappush(heads, (priority(lane[index + 1]), key, index + 1))
-        reason = "fair" if contenders else "fifo"
-        if single:
-            reason = "direct"
-        elif job["wait_s"] >= WAIT_CAP_S:
-            reason = "starvation_guard"
+    for job, reason in _merge_lanes({k: iter(v) for k, v in lanes.items()}, now):
         job.update(fair_rank=len(ordered) + 1, rank_reason=reason, eta_state="waiting_grab")
         if forecast is not None:
             qid = job["queue_id"]
@@ -459,6 +484,93 @@ def _rank_and_forecast(jobs: list[dict[str, Any]], now: float, forecast: _Foreca
             _assign_slot(job, forecast, queues[qid])
         (ordered if job["fair_rank"] else blocked).append(job)
     return locked + ordered + blocked
+
+
+@dataclass
+class _WarmLane:
+    """只跳过连续受阻的前缀。后续卡寿命更长或可用预算增加时重新检查。"""
+
+    jobs: list[dict] = field(default_factory=list)
+    start: int = 0
+    shortest: dict | None = None
+    reserved: float = 0.
+    held: float = 0.
+
+    def candidates(self, ctx, conn, pid, card, now, held):
+        if ctx.busy.get(self.jobs[0]["queue_id"], 0) >= self.jobs[0]["par"]:
+            return
+        budget = ctx.budget
+        reserved = budget.reserved if budget else 0.
+        if (held > self.held or reserved < self.reserved
+                or self.shortest is not None and fits_lifetime(self.shortest, card, now)):
+            self.start, self.shortest = 0, None
+        self.held, self.reserved = held, reserved
+        for i in range(self.start, len(self.jobs)):
+            job = self.jobs[i]
+            jid = job["job_id"]
+            if jid in ctx.jobs and job["eligible"]:
+                if not fits_lifetime(job, card, now):
+                    if i == self.start and (self.shortest is None or _cut_minutes(job) < _cut_minutes(self.shortest)):
+                        self.shortest = job
+                elif not budget or budget.allows(conn, pid, now, job, ctx.limits[jid], replace=True, held=held):
+                    yield job
+                    continue
+            if i == self.start:
+                self.start += 1
+
+
+@dataclass
+class _QueueRound:
+    """单池写事务内的候选。预约只能让 queued 变为预占或运行，两者都不会解锁后继。"""
+
+    jobs: dict[int, dict] = field(default_factory=dict)
+    limits: dict[int, float | None] = field(default_factory=dict)
+    busy: dict[int, int] = field(default_factory=dict)
+    deps: tuple[dict, dict] = field(default_factory=lambda: ({}, {}))
+    budget: _QueueBudget | None = None
+    loaded: bool = False
+    tiers: dict[str, dict[tuple[int, str], _WarmLane]] | None = None
+
+    def invalidate(self):
+        self.loaded = False
+        self.jobs.clear()
+        self.limits.clear()
+        self.busy.clear()
+        self.deps = {}, {}
+        self.tiers = self.budget = None
+
+    def bound(self, grab, jid, host, amount, *, launching=False, append=False):
+        job = self.jobs[jid]
+        if launching:
+            job["eligible"] = False  # 冷启仍在 queued，后续抢卡意图要能区分预占和离队。
+        else:
+            del self.jobs[jid]
+            self.deps[0][job["queue_id"], job["job_name"]] = "running"
+            self.deps[1][job["project"], job["job_name"]] = "running"
+        qid = job["queue_id"]
+        self.busy[qid] = self.busy.get(qid, 0) + 1
+        if self.budget:
+            # 同机追加只占最大值，旧抢卡是否真正撤销以预约后的租约和在途状态为准。
+            self.budget.bound(grab, host, amount, append=append)
+
+    def warm_jobs(self, conn, pid, card, now, held=0.):
+        """按型号缓存兼容的成员清单。每卡只推进到第一个可用队首，拼卡可继续取下一单。"""
+        if self.tiers is None:
+            # job_targets 已按硬件要求取交集，单次分桶后只需逐卡核对可用寿命。
+            self.tiers = {}
+            for job in self.jobs.values():
+                if not job["eligible"]:
+                    continue
+                key = _lane(job)
+                for target in job["targets"]:
+                    index = self.tiers.setdefault(colab_tier_key(target), {})
+                    if key not in index:
+                        index[key] = _WarmLane()
+                    index[key].jobs.append(job)
+        index = self.tiers.get(_session_tier_key(card) or "", {})
+        lanes = {key: lane.candidates(self, conn, pid, card, now, held) for key, lane in index.items()}
+        for rank, (job, reason) in enumerate(_merge_lanes(lanes, now), 1):
+            yield dict(job, fair_rank=rank, rank_reason=reason, eta_state="waiting_grab")
 
 
 def _ordered_intents(tasks: list[dict[str, Any]], plan: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
