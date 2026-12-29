@@ -106,8 +106,9 @@ def _resume_at(snapshot, lane, now, pool=None):
 class _LaneWindow:
     """下标始终指向原清单。串行保留全部行，只在队首复核依赖。"""
 
-    def __init__(self, par):
-        self.par = par
+    def __init__(self, q):
+        self.q = q
+        self.par = q.get("par") or 1
         self.ready, self.dk, self.pending = [], [], {}
         self.met = {}
         self.first_dead = None
@@ -131,7 +132,7 @@ class _DepWindows:
             for name in q.get("_priv_nms") or ():
                 ends.pop((q["project"], name), None)
         for q in lanes:
-            self.lanes[q["key"]] = _LaneWindow(q.get("par") or 1)
+            self.lanes[q["key"]] = _LaneWindow(q)
             for job in q["jobs"]:
                 self.add(q, job)
 
@@ -195,6 +196,48 @@ class _DepWindows:
             self.wake = self.events[0][0]
             push(self.wake)
 
+    def sync_waits(self, syncing):
+        """沿未解锁的依赖边传播。只作归因，所有前置都在等同步才传给下一行，环不会解开。"""
+        if not syncing or not self.downstream:
+            return syncing
+        waiting = set(syncing)
+        todo, counts = list(waiting), {}
+        while todo:
+            for w, i in self.downstream.get(todo.pop(), ()):
+                counts[w, i] = counts.get((w, i), 0) + 1
+                if counts[w, i] != w.pending[i]:
+                    continue
+                job = w.q["jobs"][i]
+                pair = w.q["project"], job["name"]
+                if pair in waiting or pair in self.dset or not job.get("dur") or job.get("miss") or job.get("gang"):
+                    continue
+                waiting.add(pair)
+                todo.append(pair)
+        return waiting
+
+    def sync_only(self, q, syncing, horizon_end, quota=False, hosts=()):
+        """只看实际挡住窗口的行。串行只查队首，并行不能靠第一条依赖替整条车道下结论。"""
+        w = self.lanes[q["key"]]
+        if not syncing or w.first_dead is not None:
+            return False
+        if w.par > 1 and w.ready and not quota:
+            return False
+        indices = w.ready[:1] if w.par == 1 else w.pending
+        if quota and w.par > 1:
+            indices = list(indices) + w.ready
+        for i in indices:
+            job = q["jobs"][i]
+            if (q["project"], job["name"]) in self.dset or job.get("miss") or job.get("gang"):
+                return False
+            if job.get("miss_hosts") and hosts and not set(hosts).difference(job["miss_hosts"]):
+                return False
+            failed, unknown, late = _DP.dep_blocked(w.dk[i], self.ends, self.dead, self.dset, horizon_end)
+            if failed or late or not (unknown or quota):
+                return False
+            if any(d[:2] not in syncing or d[:2] in self.dset for d in unknown):
+                return False
+        return bool(indices or quota)
+
     def fluid_limit(self, horizon):
         """等待行和就绪行交错时逐事件重选。整条车道都在等时，其他车道最多推进到最近的解锁点。"""
         for w in self.lanes.values():
@@ -209,9 +252,10 @@ class _SimRunner:
     def __init__(self, now, snap, queues, focus, cut=None, horizon=None, pol=None, use=None, ends=None, dead=(),
                  on_dep=None, gangs=None, first=None, card_cap=None, owner_extra=None, book=None, cuse=None,
                  peer_runs=None, peer_wait=None, dead_deps=None, live_ram=None,
-                 card_cap_until=None, reasons=None, live_out=None, _ext_adj=None, ext_reg=None, keep_owner=False, prev_place=None):
+                 card_cap_until=None, reasons=None, live_out=None, _ext_adj=None, ext_reg=None, keep_owner=False, prev_place=None, syncing=()):
         self.now, self.snap, self.queues, self.focus, self.cut = now, snap, queues, focus, cut
         self.prev_place = prev_place or {}
+        self.syncing = syncing
         self.resume = {q["key"]: _resume_at(snap, q, now) for q in queues} if snap.get("target_pause") else {}
         self.horizon = _C.FORECAST_S if horizon is None else horizon
         self.pol = pol or _C.POLICY
@@ -1002,6 +1046,7 @@ class _SimRunner:
         never = {y.get("lane") or y["key"]: y for y in self.S["jobs"] if _rel_t1(y) is None}
         unknown = "、".join(y["name"] for y in never.values() if not y["hold"])
         stuck = {}
+        waiting = self.deps.sync_waits(self.syncing)
         for q in self.queues:
             k = q["key"]
             window = self.deps.lanes[k]
@@ -1011,6 +1056,9 @@ class _SimRunner:
             y, b, g = never.get(k), self.blocked.get(k), self.gstuck.get(k)
             if bi is not None:
                 b = dict(q["jobs"][bi], project=q["project"])
+            if (not y and not g and not q.get("ext") and self.resume.get(k, self.now) <= self.now + self.horizon
+                    and self.deps.sync_only(q, waiting, self.now + self.horizon)):
+                continue
             fallback = ("等 %s 腾出资源，它不知道要跑多久" % unknown if unknown and self.stuck_res.get(k)
                         else "推演到 %d 天后还没轮到" % (self.horizon / 86400) if hit_end
                         else "一直排不上，" + (self.last.get(k) or "原因不明"))
@@ -1049,11 +1097,11 @@ class _SimRunner:
         return self._build_result(hit_end)
 
 
-def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=None, ends=None, dead=(), on_dep=None, gangs=None, first=None, card_cap=None, owner_extra=None, book=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, live_ram=None, card_cap_until=None, reasons=None, live_out=None, _ext_adj=None, ext_reg=None, keep_owner=False, prev_place=None):
+def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=None, ends=None, dead=(), on_dep=None, gangs=None, first=None, card_cap=None, owner_extra=None, book=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, live_ram=None, card_cap_until=None, reasons=None, live_out=None, _ext_adj=None, ext_reg=None, keep_owner=False, prev_place=None, syncing=()):
     """单机离散事件推演：按 admit / place 规则从 now 推进至排完或 now+horizon（含 PS 拼卡动态加减速、UTIL_FULL 吃满门控、外部占用统计回归与稳态资源回收事件，详述见 docs/scheduler.md）。
     返回 (排上列表, 排不上原因字典)。"""
     return _SimRunner(now, snap, queues, focus, cut=cut, horizon=horizon, pol=pol, use=use, ends=ends, dead=dead,
                       on_dep=on_dep, gangs=gangs, first=first, card_cap=card_cap, owner_extra=owner_extra, book=book,
                       cuse=cuse, peer_runs=peer_runs, peer_wait=peer_wait, dead_deps=dead_deps,
                       live_ram=live_ram, card_cap_until=card_cap_until, reasons=reasons, live_out=live_out,
-                      _ext_adj=_ext_adj, ext_reg=ext_reg, keep_owner=keep_owner, prev_place=prev_place).run()
+                      _ext_adj=_ext_adj, ext_reg=ext_reg, keep_owner=keep_owner, prev_place=prev_place, syncing=syncing).run()

@@ -51,7 +51,7 @@ def _with_par(queues, pars, drop):
 def _backlog_base(sim: _SimInputs, hist_use, peer_wait):
     # 单机已预记同伴在跑用量，积压按事件推进，起点只取历史。
     return _BacklogInputs(pol=sim.pol, focus=sim.focus, use=hist_use, cuse=sim.cuse,
-                          peer_wait=peer_wait, dead_deps=sim.dead_deps, live_ram=sim.live_ram)
+                          peer_wait=peer_wait, dead_deps=sim.dead_deps, live_ram=sim.live_ram, syncing=sim.syncing)
 
 
 def _simulate(sim: _SimInputs, **outputs):
@@ -162,6 +162,7 @@ class ForecastMixin:
         hist: list
         info: dict
         gone: set
+        peer_ends: dict
 
     pool_holds: list
     excl_hold: dict
@@ -431,7 +432,7 @@ class ForecastMixin:
     def _solve_backlog(self, now, bl: _BacklogInputs, **outputs):
         return backlog_sched(now=now, lists=bl.lists, views=bl.views, ends=bl.ends, dead=self.dead,
                              pol=bl.pol, focus=bl.focus, use=bl.use, cuse=bl.cuse, peer_runs=bl.peer_runs,
-                             peer_wait=bl.peer_wait, dead_deps=bl.dead_deps, live_ram=bl.live_ram,
+                             peer_wait=bl.peer_wait, dead_deps=bl.dead_deps, live_ram=bl.live_ram, syncing=bl.syncing,
                              init_holds=bl.init_holds, host_pool=bl.host_pool, pools=bl.pools, **outputs)
 
     def _main_backlog(self, sim, bl, shl, shq, speers, book, waits, reg_lanes, peer_runs, live_out, fc, **outputs):
@@ -642,13 +643,36 @@ class ForecastMixin:
                                    now, recent_end=recent_gpu_ends.get(u))
         )
 
-    @staticmethod
-    def _claim_job(q, c, pst):
-        return next((j for j in pst.get("running") or ()
-                   if isinstance(j, dict) and j.get("kind", "queue") == "queue"
-                   and j.get("name") == c[0] and j.get("project") == q["project"]
-                   and (not q.get("joint") or (j.get("joint") == q["key"] and j.get("attempt") == c[4]))
-                   and (not j.get("queue") or _P.same_list(q, j.get("root"), j.get("queue")))), None)
+    def _claim_job(self, q, c, pst, index):
+        """同伴每轮只建一次索引。计划可能复用旧版，须与本次在跑行对得上。"""
+        host = c[3]
+        if host not in index:
+            running = {}
+            for j in pst.get("running") or ():
+                if not isinstance(j, dict) or j.get("kind", "queue") != "queue":
+                    continue
+                path = _P.list_key(j.get("root"), j["queue"]) if j.get("queue") else None
+                running[j.get("project"), j.get("name"), j.get("attempt"), j.get("joint"), path] = j
+            index[host] = running
+        running = index[host]
+        attempt = c[4] if len(c) > 4 else None
+        key = (q["project"], c[0], attempt, q["key"] if q.get("joint") else None)
+        path = _P.list_key(q["root"], q["jobs"]) if q.get("jobs") else None
+        job = running.get(key + (path,)) or running.get(key + (None,))
+        if not job:
+            return None, None
+        # stop 是清单的停止方式，正常运行时也会发布。
+        if job.get("killing") or job.get("stop_reason"):
+            return job, None
+        if not pst.get("plan"):
+            return job, (self.peer_ends.get(host) or {}).get(key[:2])
+        if (host, "plan") not in index:
+            index[host, "plan"] = {_PV.row_key(ln, j): j for ln in _PV._lanes(pst)
+                                   for j in ln.get("jobs") or () if j.get("run")}
+        plan = index[host, "plan"].get((q["project"], path, c[0]))
+        if not plan or not _PV.same_run(plan, job.get("t0")) or not _fin(plan.get("t1")):
+            return job, None
+        return job, plan["t1"]
 
     @staticmethod
     def _claim_cards(pj, peer_info):
@@ -665,51 +689,57 @@ class ForecastMixin:
             return _P.host_cards(peer_info, ng, vr if _fin(vr) else 0.0, pj.get("excl"), _P.job_util(pj))
         return None
 
-    def _claim_end(self, q, c, pst, pj, now, pol):
-        pr_rm = pst.get("shared_room") or {}
+    @staticmethod
+    def _claim_estimates(pr_rm):
+        """同伴的统计释放时刻按原始行号解码一次，只供资源释放使用。"""
         pr_et = pr_rm.get("est_t1")
         pr_proj = pr_rm.get("proj")
         pr_et = pr_et if isinstance(pr_et, dict) else {}
         pr_proj = pr_proj if isinstance(pr_proj, dict) else {}
         pr_nrun = _room_count(pr_rm, "nrun")
-        cand_et = []
-        pj_t0 = pj.get("t0") if _fin(pj.get("t0")) else None
+        estimates = {}
         for jidx, rj in _P.decode_room_jobs(pr_rm.get("jobs") if pr_et else None, pr_nrun):
-            if rj["name"] == c[0] and rj["t1"] is None and str(jidx) in pr_et:
-                if str(jidx) in pr_proj and pr_proj[str(jidx)] != q["project"]:
-                    continue
-                ev_raw = pr_et[str(jidx)]
-                if not _fin(ev_raw):
-                    continue
-                if pj_t0 is not None and rj["t0"] is not None and abs(rj["t0"] - pj_t0) > 2.0:
-                    continue
-                cand_et.append(float(ev_raw))
+            end = pr_et.get(str(jidx))
+            if rj["t1"] is None and end is not None and _fin(end):
+                estimates.setdefault(rj["name"], []).append((pr_proj.get(str(jidx)), rj["t0"], float(end)))
+        return estimates
+
+    def _claim_end(self, q, c, pst, pj, now, pol, estimates):
+        pr_rm = pst.get("shared_room") or {}
+        if c[3] not in estimates:
+            estimates[c[3]] = self._claim_estimates(pr_rm)
+        pj_t0 = pj.get("t0") if _fin(pj.get("t0")) else None
+        cand_et = [end for project, start, end in estimates[c[3]].get(c[0], ())
+                   if project in (None, q["project"]) and (pj_t0 is None or start is None or abs(start - pj_t0) <= 2.0)]
         if len(cand_et) == 1:
             return cand_et[0]
         pm = pr_rm.get("model") or _P.gpu_model(pst.get("info") or {})
         return _S.fallback_run_end(pj, now, self.hist, host=c[3], model=pm, pol=pol,
                                    resets=getattr(self, "hist_resets", None))
 
-    def _forecast_ext_claims(self, q, cl, now, pol):
-        """汇总其他主机的活跃认领。联合认领必须匹配本次尝试。"""
-        ext, ext_hosts = [], []
+    def _forecast_ext_claims(self, q, cl, now, pol, matches=None, estimates=None):
+        """汇总其他主机的活跃认领，只用本次运行的预计结束。"""
+        ext, ext_hosts, index = [], [], {}
+        if estimates is None:
+            estimates = {}
         for c in cl:
             host = c[3]
             if host == self.host and not (q.get("joint") or q.get("per_host")):
                 continue
             pst = self.peer_st.get(host)
-            pj = self._claim_job(q, c, pst) if pst is not None else None
-            end = cards = None
+            if matches is None:
+                pj, end = self._claim_job(q, c, pst or {}, index)
+            else:
+                pj, end = matches.get((q["key"], c[0]), (None, None))
+            cards = None
             estimated = False
-            if pst is not None and (pj is not None or not q.get("joint")):
-                end = (self.peer_ends.get(host) or {}).get((q["project"], c[0]))
             if pst is not None and pj is not None:
                 if _C.is_hold(c[0]):
                     cards = 0.0
                 else:
                     cards = self._claim_cards(pj, pst.get("info") or {})
                     if end is None and not q.get("per_host"):
-                        end = self._claim_end(q, c, pst, pj, now, pol)
+                        end = self._claim_end(q, c, pst, pj, now, pol, estimates)
                         estimated = end is not None
             row = (q["project"], c[0], end)
             ext.append(row + (cards, True) if estimated else row if cards is None else row + (cards,))
@@ -717,11 +747,12 @@ class ForecastMixin:
         return ext, ext_hosts
 
     def _forecast_collect_queues(self, queues, wait, now, pol, held, ctx, g_whole_reg):
-        """组装推演队列输入 (qs, shl, shq, full, info, guest_stuck_lanes, reg_lanes)。"""
+        """组装推演队列，复用本轮标记排除已收尾或待核验的认领。"""
         fchs, proxy_qs = ctx["fchs"], ctx["proxy_qs"]
         shut, throttled = ctx["shut"], ctx["throttled"]
         gpar_empty_lanes, lvl, g_whole = ctx["gpar_empty_lanes"], ctx["lvl"], ctx["g_whole"]
         qs, info, guest_stuck_lanes, reg_lanes = [], {}, {}, set()
+        syncing, estimates = set(ctx["syncing"]), {}
         heads, row_since_by, lanes = {}, {}, {}
         for r in sorted(wait, key=lambda r: -r["since"]):
             lk = _C.lane_key(r)
@@ -736,7 +767,7 @@ class ForecastMixin:
             fck = is_prx or (bool(q.get("shared")) and not q.get("drain") and fchs.get(backlog_group(q["shared"], q["project"], q.get("joint"))) == self.host)
             if not is_prx and ((k in held and not fck) or (k not in lanes and k not in heads and not q.get("shared")) or k not in self.qlists):
                 continue
-            cur = [] if is_prx else lanes.get(k, [])
+            cur = set() if is_prx else set(lanes.get(k, ()))
             cl = [c for c in ctx["claims"].get(k, ()) if c[0] not in cur]
             if q.get("_forward"):
                 marks, pend = set(), q["_forward"]["rows"]
@@ -752,7 +783,10 @@ class ForecastMixin:
                 pend = []
             ext, ext_hosts = None, None
             if q.get("shared") and not q.get("drain"):
-                ext, ext_hosts = self._forecast_ext_claims(q, cl, now, pol)
+                for c in cl:
+                    if _Q.marked(marks, c[0]):
+                        syncing.discard((q["project"], c[0]))
+                ext, ext_hosts = self._forecast_ext_claims(q, cl, now, pol, ctx["matches"], estimates)
                 fch = fchs.get(backlog_group(q["shared"], q["project"], q.get("joint")))
                 shq[k] = {"next": None, "take": False, "fc": fch == self.host, "fch": fch, "pool": q["shared"], "project": q["project"],
                           "pk": _P.path_key(_P.list_path(q["root"], q["jobs"])), **({"_proxy": True} if is_prx else {})}
@@ -766,7 +800,7 @@ class ForecastMixin:
                     continue
             host_gated = ctx["disk_gate"] or ctx["gate"]
             take = (not is_prx) and (k not in held) and (not host_gated)
-            hit = (not is_prx) and (cur or k not in heads) and pend and self.override_hit(dict(pend[0][1], q=q, key=k, kind="queue", name=pend[0][0], project=q["project"]), lasting=True, now=now, pol=pol)
+            hit = (not is_prx) and (bool(cur) or k not in heads) and pend and self.override_hit(dict(pend[0][1], q=q, key=k, kind="queue", name=pend[0][0], project=q["project"]), lasting=True, now=now, pol=pol)
             if hit and hit[0] != "deadline":
                 take = False
                 if not fck:
@@ -864,7 +898,7 @@ class ForecastMixin:
                             {"root": jq["root"], "queue": jq["jobs"], "project": j.get("project"), "kind": "queue", "shared": jq["shared"]})
         for r in wait:
             info.setdefault(r["key"], {"root": None, "queue": None, "project": r["project"], "kind": r["kind"]})
-        return qs, shl, shq, full, info, guest_stuck_lanes, reg_lanes
+        return qs, shl, shq, full, info, guest_stuck_lanes, reg_lanes, syncing
 
     def _forecast_card_caps(self, base, cards, shut, throttled, stale_cap_cards, now):
         """非 CFS 限流期按此刻不可加行的卡计算卡级满载并发容量基线 (card_cap, card_cap_until)。"""
@@ -1107,7 +1141,7 @@ class _ForecastRun(ForecastMixin):
         g_gpus = fc.events["guest_gpus"]
         peer_wait, peer_runs = fc.fair_share["wait"], fc.fair_share["runs"]
         hist_use, hist_cuse = fc.fair_share["use"], fc.fair_share["cuse"]
-        qs, shl, shared, full, info, guest_stuck_lanes, reg_lanes = fc.queues
+        qs, shl, shared, full, info, guest_stuck_lanes, reg_lanes, syncing = fc.queues
         shq = {k: dict(v) for k, v in shared.items()}
         more = self.par_more({k: q for k, q in full.items() if k not in shq or shq[k]["take"]}, base, now,
                              base["spare"], fc.events["shut"] and fc.events["throttled"]) if full else {}
@@ -1136,7 +1170,7 @@ class _ForecastRun(ForecastMixin):
         sim_run = sim_base
         sim = _SimInputs(now, sim_base, qs, focus, cut=self.cutoff(), pol=pol, use=use, dead=self.dead,
                          card_cap=card_cap, owner_extra=g_gpus, cuse=cuse, peer_runs=peer_runs,
-                         peer_wait=sim_peer_wait, dead_deps=dd, live_ram=live_ram,
+                         peer_wait=sim_peer_wait, dead_deps=dd, live_ram=live_ram, syncing=syncing,
                          card_cap_until=card_cap_until, ext_reg=ext_reg)
         bl = bl_base = _backlog_base(sim, hist_use, bl_peer_wait)
         prev_place = fc.prev_place
