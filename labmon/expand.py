@@ -190,8 +190,25 @@ class _Scan:
                                    row["auto_expand"], row.get("stop"), row["limits"], row["context"])
         except (CF.ConfigError, QC.QueueError, U.Denied) as exc:
             return _result(row, "skipped", str(exc))
-        if any(frozen or verify for _, _, _, frozen, verify in self.signals[home, p, path]):
-            return _refused(row, "busy")
+        verify_items: set[str] = set()
+        frozen_items: set[str] = set()
+        verify_any = frozen_any = False
+        for _, _, _, frozen, verify in self.signals[home, p, path]:
+            if frozen:
+                frozen_any = True
+                if isinstance(frozen, (list, tuple, set)):
+                    frozen_items.update(str(x) for x in frozen if x)
+            if verify:
+                verify_any = True
+                if isinstance(verify, (list, tuple, set)):
+                    verify_items.update(str(x) for x in verify if x)
+        if verify_any or frozen_any:
+            parts = []
+            if verify_any:
+                parts.append(f"存在待核验结果（.verify，{len(verify_items)} 条）" if verify_items else "存在待核验结果（.verify）")
+            if frozen_any:
+                parts.append(f"存在冻结认领（frozen，{len(frozen_items)} 条）" if frozen_items else "存在冻结认领（frozen）")
+            return _result(row, "blocked", "；".join(parts))
         if row["stale"] or row["unready"]:
             return _result(row, "blocked" if row.get("intent") else "skipped", row["unready"] or "原登记未刷新")
         return None

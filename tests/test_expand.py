@@ -193,6 +193,33 @@ class ExpandTest(JointWorkers, LargeTest):
         self.add("ready")
         self.assertEqual(self.apply([rows["ready"]])[0]["status"], "skipped")
 
+    def test_prepare_distinguishes_verify_and_frozen(self):
+        cases = [("only_v", ["v1", "v2"], []), ("only_f", [], ["f1"]), ("both_vf", ["v1", "v2"], ["f1"])]
+        for name, _, _ in cases:
+            self.add(name)
+        _, st_disk = self.add("disk_v")
+        (st_disk / "first.verify").write_text("")
+        self.refresh()
+        snap = state.snapshot()
+        for host in snap["hosts"][:2]:
+            todo = []
+            for name, verify, frozen in cases:
+                lane = dict(project="demo", root=str(self.root), queue=f"{name}.txt", jobs=[])
+                if verify:
+                    lane["verify"] = verify
+                if frozen:
+                    lane["frozen"] = frozen
+                todo.append(lane)
+            host["status"]["todo"] = todo
+        state.save_json(self.snapshot, snap)
+        rows = {r["jobs"][:-4]: r for r in self.preview()}
+        self.assertEqual({k: rows[k]["status"] for k in ("only_v", "only_f", "both_vf", "disk_v")},
+                         dict(only_v="blocked", only_f="blocked", both_vf="blocked", disk_v="blocked"))
+        self.assertEqual(rows["only_v"]["reason"], "存在待核验结果（.verify，2 条）")
+        self.assertEqual(rows["only_f"]["reason"], "存在冻结认领（frozen，1 条）")
+        self.assertEqual(rows["both_vf"]["reason"], "存在待核验结果（.verify，2 条）；存在冻结认领（frozen，1 条）")
+        self.assertEqual(rows["disk_v"]["reason"], expand._REASONS["busy"])
+
     def test_cli_and_permissions(self):
         from labmon import __main__ as cli
         self.running()
