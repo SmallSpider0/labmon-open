@@ -101,7 +101,8 @@ ROOTFS = os.environ.get("LABMON_ROOTFS") or _OS.default_rootfs()           # 容
 SLOTS = os.environ.get("LABMON_SLOTS", os.path.join(LOCAL, "slots"))   # 单元申请的交换目录：容器本地盘，不走 NFS
 
 
-GATE = 0.9               # 容器里收不回的内存（mem.anon，不算页缓存）超过上限的这个比例就停止放行
+GATE = 0.9               # 容器里收不回的内存（mem.anon，不算页缓存）达到上限的这个比例就停止放行
+GATE_OFF = 0.85          # 降至这个比例恢复放行
 
 
 FAILCNT_WIN_S = 300      # 高压期间容器 memory.failcnt 事件的聚合折叠时间窗（秒）：每窗最多记一条带累计增量的摘要（#262）

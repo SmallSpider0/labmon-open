@@ -308,6 +308,36 @@ class AdmissionUnitTest(UnitBase, MediumTest):
         self.assertTrue(self.w.gate)
         self.assertIn("收不回的内存 115.0 / 122.0 GiB", self.events("gate")[-1]["msg"])
 
+    def test_mem_gate_hysteresis(self):
+        for anon, blocked in [(89, False), (90, True), (88, True), (86, True), (85, False)]:
+            self.w.mem_events({"limit": 100, "anon": anon, "failcnt": int(anon <= 88)})
+            self.assertIs(self.w.gate, blocked, anon)
+        events = self.events("gate")
+        self.assertEqual(len(events), 2)
+        self.assertIn("关闭", events[0]["msg"])
+        self.assertIn("恢复放行", events[1]["msg"])
+        self.assertEqual(self.events("failcnt"), [])  # 滞回区间不算新的高压峰值
+
+    def test_mem_gate_container_reset(self):
+        for started, oom in [(221, 1), (160, 0)]:
+            with self.subTest(started=started, oom=oom):
+                self.w.mem_events({"limit": 100, "anon": 91, "oom_kill": 1}, started=100)
+                self.w.mem_events({"limit": 100, "anon": 88, "oom_kill": 1}, started=160)
+                self.assertTrue(self.w.gate)
+                self.w.mem_events({"limit": 100, "anon": 88, "oom_kill": oom}, started=started)
+                self.assertFalse(self.w.gate)
+
+    def test_mem_gate_restart(self):
+        now = self.hosts.now()
+        self.w.info = {"mem": {"limit": 100, "anon": 90}, "gpus": []}
+        self.w.mem_events(self.w.info["mem"])
+        self.w.write_status([], [], {}, self.m.POLICY, {}, now)
+        worker = self.m.Worker("t")
+        worker.mem_events({"limit": 100, "anon": 88})
+        self.assertTrue(worker.gate)
+        worker.mem_events({"limit": 0, "anon": 88})
+        self.assertFalse(worker.gate)
+
     def test_failcnt_page_cache_suppressed_and_high_pressure_throttled(self):
         # 1) 纯文件页缓存回收（高 used、低 anon < GATE、无 oom_kill）：连续多轮 failcnt 增长不刷屏
         t = 1000.0

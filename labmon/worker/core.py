@@ -1771,6 +1771,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.thr_since = _d(og("throttle")).get("since") if fresh else None   # 限流的起算时刻：升级、重启不从头计时
             bs_old = _d(_d(og("guest")).get("back_since")) if fresh else {}
             self.back_since = {str(k): float(v) for k, v in bs_old.items() if _f(v)}
+            self.gate = fresh and _d(og("gate")).get("on") is True
             dg = og("disk_gate")
             if fresh and isinstance(dg, dict):
                 self.disk_gate = {k: dg.get(k) for k in ("on", "why", "free_gb", "stop_gb", "quota_gb", "work_gb", "tmp", "work", "tmp_space", "tmp_io")}
@@ -2696,7 +2697,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     return why
             if self.gate:
                 m = self.info["mem"]
-                return "内存闸门：收不回的内存 %.0f / %.0f GiB 超过 %d%%，暂停放行" % (m["anon"], m["limit"], _C.GATE * 100)
+                return "内存闸门：收不回的内存 %.0f / %.0f GiB，暂停放行，降至 %d%% 恢复" % (m["anon"], m["limit"], _C.GATE_OFF * 100)
             return None
 
         # 选机让步必须在触发 stage_bg 拷依赖与修改 S["holds"] 之前无副作用探测并裁决，防白拷本地盘或误删预约（#889）

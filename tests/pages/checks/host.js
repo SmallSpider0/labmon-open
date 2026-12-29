@@ -241,7 +241,7 @@ module.exports = function register(ctx) {
   t("overview", "CPU 记账、页缓存、让路与读写拥塞嫌疑：主机页的 CPU 与内存两行、任务详情与等待表的估计、CPU 被挡的告警、记录页的分类", () => {
     const a = page(O, "#/host/srv-a"), ta = tips(a);
     has(a, "记账 4.0 / 17"); has(a, "可放 12.5"); has(ta, "放行按 CPU 记账"); has(ta, "alpha_train_s1：记账还没占上的 3.0 核"); has(ta, "$LABMON_CPUS 是开跑时给它记的核数");
-    has(a, "收不回 4.5"); has(ta, "页缓存 15.4 GiB"); has(ta, "放行与内存闸门不算它"); has(ta, "红线 90% 是内存闸门");
+    has(a, "收不回 4.5"); has(ta, "页缓存 15.4 GiB"); has(ta, "放行与内存闸门不算它"); has(ta, "红线 90% 暂停放行，降至 85% 恢复");
     has(ta, "共享盘扫描与拷本地依赖先让路"); has(ta, "此刻：慢"); has(ta, "先不开始新的扫描，同一件最多推迟 30 分钟");
     const b = page(O, "#/host/srv-b"); has(b, "记账 1.2 / 7"); has(b, "可放 4.8"); ok(!tips(b).includes("此刻：慢"), "共享盘不慢也写了慢");
     const S = ovCtx(OVS, RR), old = page(S, "#/host/srv-old"); ok(!old.includes("记账 ") && !old.includes("可放 "), "旧 worker 没有 room 也画了记账、可放");
@@ -2356,6 +2356,51 @@ function registerRenewAlertTier(ctx) {
     const cgCfgNow = run(C, 'hostNowSec(D.hosts.find(x => x.id === "srv-cg-cfg"))');
     has(cgCfgCard, "4.0/4.0"); ok(!cgCfgCard.includes("4.0/32") && !cgCfgCard.includes("配额 4 核"), "带 cpu_ns 的 config 配额容器不得误用 nproc");
     has(cgCfgNow, "4.0 / 4.0 核"); ok(!cgCfgNow.includes("4.0 / 32"), "抽屉中带 cpu_ns 的 config 配额容器不得误用 nproc");
+  });
+
+  t("overview", "alertsOf：内存闸门滞回区间一致性与个人独立机空载降噪", () => {
+    const C = accCtx(JSON.parse(JSON.stringify(OV)), {...ADMIN_ME, name: "viewer", admin: true, account: true, write: true, ops: true}, "#/hosts");
+    const mkHost = ({standalone = false, mem = {used: 92, anon: 92, limit: 100}, gateOn = true, running = [], external = [], waiting = []}) => ({
+      id: standalone ? "pc-mem-test" : "srv-mem-test",
+      label: standalone ? "pc-mem-test" : "srv-mem-test",
+      standalone,
+      worker_up: true,
+      worker_slow: false,
+      error: null,
+      status_error: null,
+      health: {state: "ok"},
+      status: {t: NOW - 5, info: {mem, gpus: []}, gate: {on: gateOn, at: 0.9}, running, external, waiting, overrides: []},
+    });
+    const memMsgs = h => run(C, `alertsOf(${JSON.stringify(h)}).map(a => a.msg)`).filter(m => m.includes("收不回的内存") || m.includes("内存闸门"));
+
+    // 1. 个人独立机空载（无在跑无排队）：高内存与滞回态闸门关闭均不推总览告警，但主机状态与卡片仍保留提示
+    const idleHi = mkHost({standalone: true, mem: {used: 92, anon: 92, limit: 100}, gateOn: true});
+    const idleHyst = mkHost({standalone: true, mem: {used: 88, anon: 88, limit: 100}, gateOn: true});
+    ok(memMsgs(idleHi).length === 0, "standalone 空载 92%+gate.on 不应进总览告警");
+    ok(memMsgs(idleHyst).length === 0, "standalone 空载 88%+gate.on 不应进总览告警");
+    has(run(C, `hostState(${JSON.stringify(idleHi)}).tip`), "内存闸门已触发", "主机状态仍应保留闸门提示");
+    has(run(C, `hostCard(${JSON.stringify(idleHi)}, {mode: "hosts"})`), "color:var(--bad)", "主机卡片仍应保留内存高水位样式");
+
+    // 2. 个人独立机有在跑（running / external）或排队任务（waiting）：90%+ 与滞回区间（88%+gate.on）正常告警
+    const runJob = {project: "alpha", name: "j1", t0: NOW - 60};
+    const waitJob = {project: "alpha", name: "j2", why: "内存闸门"};
+    for (const [tag, extra] of [["running", {running: [runJob]}], ["external", {external: [runJob]}], ["waiting", {waiting: [waitJob]}]]) {
+      const m92 = memMsgs(mkHost({standalone: true, mem: {used: 92, anon: 92, limit: 100}, gateOn: true, ...extra}));
+      ok(m92.length === 1 && m92[0].includes("已暂停放行，降至 85% 恢复"), `standalone ${tag} 92% 应告警：` + JSON.stringify(m92));
+      const m88 = memMsgs(mkHost({standalone: true, mem: {used: 88, anon: 88, limit: 100}, gateOn: true, ...extra}));
+      ok(m88.length === 1 && m88[0].includes("已暂停放行，降至 85% 恢复") && !m88[0].includes("90%"), `standalone ${tag} 88% 滞回态应告警且不写 90%：` + JSON.stringify(m88));
+    }
+
+    // 3. 非 standalone 主机空载：90%+（开/未开闸门）、88% 滞回保持、85% 恢复、缺 mem 读数兜底
+    const srv92Gate = memMsgs(mkHost({standalone: false, mem: {used: 92, anon: 92, limit: 100}, gateOn: true}));
+    ok(srv92Gate.length === 1 && srv92Gate[0].includes("已暂停放行，降至 85% 恢复"), "非 standalone 92%+gate.on 文案：" + JSON.stringify(srv92Gate));
+    const srv92NoGate = memMsgs(mkHost({standalone: false, mem: {used: 92, anon: 92, limit: 100}, gateOn: false}));
+    ok(srv92NoGate.length === 1 && srv92NoGate[0].includes("达到 90%") && !srv92NoGate[0].includes("暂停放行"), "非 standalone 92%+!gate.on 文案：" + JSON.stringify(srv92NoGate));
+    const srv88Hyst = memMsgs(mkHost({standalone: false, mem: {used: 88, anon: 88, limit: 100}, gateOn: true}));
+    ok(srv88Hyst.length === 1 && srv88Hyst[0].includes("已暂停放行，降至 85% 恢复") && !srv88Hyst[0].includes("90%"), "非 standalone 88% 滞回态：" + JSON.stringify(srv88Hyst));
+    ok(memMsgs(mkHost({standalone: false, mem: {used: 85, anon: 85, limit: 100}, gateOn: false})).length === 0, "85% 且闸门打开不应告警");
+    const srvNoMem = memMsgs(mkHost({standalone: false, mem: null, gateOn: true}));
+    ok(srvNoMem.length === 1 && srvNoMem[0].includes("内存闸门已触发") && !srvNoMem[0].includes("undefined") && !srvNoMem[0].includes("NaN"), "gate.on 但缺 mem 时应兜底提示：" + JSON.stringify(srvNoMem));
   });
 
 }

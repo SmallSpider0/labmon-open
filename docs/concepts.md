@@ -104,7 +104,7 @@
 | 92 | `labmon wait` 长轮询 | `waits.wait`、`__main__.cmd_wait` | [→](concepts/core.md#c92) |
 | 93 | wait 活跃追踪 | `failures.retried` / `advance` / `obsolete` / `reconcile` / `_complete_lanes` / `_reject_cache` / `_compact` / `receipts` | [→](concepts/core.md#c93) |
 | 94 | 页面改动与管理员定向通知实验会话 | `records.tell`、`records.told`、`POST /api/admin/tell` | [→](concepts/core.md#c94) |
-| 95 | 资源估计与显存偏高提醒 | worker `estimate`、`hist_index`、`peak_rows`、`vram_fit` | [→](concepts/worker.md#c95) |
+| 95 | 资源估计、内存闸门与显存偏高提醒 | `worker.measure.mem_gate_step`、worker `estimate`、`hist_index`、`peak_rows`、`vram_fit` | [→](concepts/worker.md#c95) |
 | 96 | 预计时长、同卡并发 `k` 与单格准入 | worker `duration` / `HistIndex` / `pure.admit_minutes` / `pure.job_limit_hit` | [→](concepts/worker.md#c96) |
 | 97 | 任务依赖 | `worker.pure.job_hints` / `dep_keys` / `clean_dep_pairs` / `clean_dep_lane` / `filter_todo_lanes` / `peer_dep_view` / `terminal_supersedes` / `pick_newer_pending` / `after_closure` / `par_window_blocks` / `PAR_WIN_DEADLOCK_MARK` / `DEAD_DEPS` / `lane_file_key` / `lane_authority_rank` / `dedup_lane_replicas` / `on_shared_disk` / `encode_deps_board` / `parse_deps_board` / `merge_dep_state`、`worker.ops.check_cycle`、`worker.deps.dead_dep_closure`、`probe.par_dead_dep_stall` | [→](concepts/worker.md#c97) |
 | 98 | 成组起跑 | worker `hints` | [→](concepts/worker.md#c98) |

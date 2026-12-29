@@ -720,8 +720,16 @@ function alertsOf(h) {
   if (maintSt && (maintSt.state === "blocked" || maintSt.state === "failed" || maintSt.state === "foreign")) {
     add("user", `${h.label}${langResolved() === "en" ? ": " : "："}${maintSt.label} (${maintSt.summary})`);
   }
-  const m = h.status?.info?.mem;
-  if (m && m.limit && m.anon / m.limit >= 0.9) add("user", t(h.status?.gate?.on ? "common.core_al_mem_gate" : "common.core_al_mem", {host: h.label, anon: g1(m.anon), limit: g1(m.limit)}));
+  const m = h.status?.info?.mem, gateOn = !!h.status?.gate?.on;
+  const hasMemAlert = gateOn || (m && m.limit && m.anon / m.limit >= 0.9);
+  const hostActive = jobsOf(h).length > 0 || (h.status?.waiting || []).length > 0;
+  if (hasMemAlert && !(h.standalone && !hostActive)) {
+    if (m && m.limit) {
+      add("user", t(gateOn ? "common.core_al_mem_gate" : "common.core_al_mem", {host: h.label, anon: g1(m.anon), limit: g1(m.limit)}));
+    } else {
+      add("user", `${h.label}${langResolved() === "en" ? ": " : "："}${t("common.hst_mem_gate")}`);
+    }
+  }
   const wda = workDiskAlertState(h);
   if (wda) add("both", wda.msg);
   for (const w of missW(h)) {
