@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import heapq
-from typing import TYPE_CHECKING, Iterator
+from typing import TYPE_CHECKING, Iterable, Iterator
 
 from . import store as DB
 from .state import load_json, state_dir
@@ -13,8 +13,9 @@ from .worker.pure import base_name, normalize_hist_resets
 if TYPE_CHECKING:
     _HistKey = tuple[str | None, str | None, str, str | None]
     _HistFlat = list[tuple[float, int, _HistKey]]
-    _HistIndex = tuple[dict[tuple[str, _HistKey], list[tuple[float, int]]],
-                       dict[tuple[str, str | None], _HistFlat], dict[str, float]]
+    _HistPair = tuple[str, str | None]
+    _HistBucket = dict[_HistKey, list[tuple[float, int]]]
+    _HistIndex = tuple[dict[_HistPair, _HistBucket], dict[_HistPair, _HistFlat], dict[str, float]]
 
 HIST_SHARED_MAX = 300                # 转送给独立主机 hist_shared.json 的历史总条数封顶（#114）
 
@@ -49,32 +50,34 @@ def _hist_key(r: dict) -> _HistKey:
 
 
 def _hist_add(idx: _HistIndex, rows: list[tuple[int, str, dict]]) -> None:
-    """独立机历史转送的增量索引（store.usage_index 的 "hist"）：idx = (groups, flat, meta)。
-    groups {(来源主机, 同类键): [(-t, 行 id)]} 每台每类只留最近 RATIO_N 条；flat {(来源主机, 项目): [(-t, 行 id, 同类键)]} 是该台该项目各类留下的合在一起、从新到旧排好；
-    meta {"pruned": 上次按保留期淘汰的时刻}（_hist_prune）。"""
-    groups, flat, _ = idx
-    touched = set()
+    """按（来源主机，项目）分桶，每类留最近 RATIO_N 条，批末只重排有变化的桶。"""
+    buckets, _, _ = idx
+    touched: dict[_HistPair, set[_HistKey]] = {}
     for rid, src, r in rows:
         if not any(r.get(k) is not None for k in HIST_ROW_KEYS):
             continue
-        key = (src, _hist_key(r))
-        groups.setdefault(key, []).append((-(r.get("t") or 0), rid))
-        touched.add(key)
-    for key in touched:
-        groups[key].sort()
-        del groups[key][RATIO_N:]
-    _hist_flat(idx, {(key[0], key[1][0]) for key in touched})
+        key = _hist_key(r)
+        pair = (src, key[0])
+        buckets.setdefault(pair, {}).setdefault(key, []).append((-(r.get("t") or 0), rid))
+        touched.setdefault(pair, set()).add(key)
+    for pair, keys in touched.items():
+        for key in keys:
+            group = buckets[pair][key]
+            group.sort()
+            del group[RATIO_N:]
+    _hist_flat(idx, touched)
 
 
-def _hist_flat(idx: _HistIndex, pairs: set[tuple[str, str | None]]) -> None:
-    """按 groups 重排这几个 (来源主机, 项目) 的 flat；一类都不剩的去掉。"""
-    groups, flat, _ = idx
-    for src, p in pairs:
-        lst = sorted((nt, rid, key[1]) for key, g in groups.items() if key[0] == src and key[1][0] == p for nt, rid in g)
-        if lst:
-            flat[(src, p)] = lst
+def _hist_flat(idx: _HistIndex, pairs: Iterable[_HistPair]) -> None:
+    """按结束时刻倒序、行 id 升序合并桶内各类，空桶连同排序结果一起移除。"""
+    buckets, flat, _ = idx
+    for pair in pairs:
+        bucket = buckets[pair]
+        if bucket:
+            flat[pair] = sorted((nt, rid, key) for key, group in bucket.items() for nt, rid in group)
         else:
-            flat.pop((src, p), None)
+            del buckets[pair]
+            flat.pop(pair, None)
 
 
 HIST_PRUNE_S = 3600     # 转送索引按保留期淘汰过期项的间隔：表里按保留期删最旧的行不让 usage_index 重建，不淘汰的话过期的类会一直留在内存里
@@ -82,20 +85,20 @@ HIST_PRUNE_S = 3600     # 转送索引按保留期淘汰过期项的间隔：表
 
 def _hist_prune(idx: _HistIndex, cut: float, t: float) -> None:
     """把结束时刻早于 cut（保留期外）的项从转送索引里去掉，一类都不剩的整类删掉；每 HIST_PRUNE_S 秒至多一次。"""
-    groups, _, meta = idx
+    buckets, _, meta = idx
     if t - meta.get("pruned", 0.0) < HIST_PRUNE_S:
         return
     meta["pruned"] = t
     pairs = set()
-    for key in list(groups):
-        lst = groups[key]
-        keep = [e for e in lst if -e[0] >= cut]
-        if len(keep) != len(lst):
-            pairs.add((key[0], key[1][0]))
-            if keep:
-                groups[key] = keep
-            else:
-                del groups[key]
+    for pair, bucket in buckets.items():
+        for key, group in list(bucket.items()):
+            keep = [e for e in group if -e[0] >= cut]
+            if len(keep) != len(group):
+                pairs.add(pair)
+                if keep:
+                    bucket[key] = keep
+                else:
+                    del bucket[key]
     _hist_flat(idx, pairs)
 
 
