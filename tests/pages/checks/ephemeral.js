@@ -2130,15 +2130,18 @@ module.exports = function register(ctx) {
     has(hEdit, "历史单任务止损上限：30 CU（不再建议按池统一设置）", "存在历史 default_max_cu 时应展示只读提示");
     has(hEdit, 'data-ced="clear-legacy-max-cu"', "池主应看到历史止损上限一键清除按钮");
     ok(!hEdit.includes('data-cedf="default_max_cu"'), "GUI 必须移除 default_max_cu 输入框");
-    ok(hEdit.indexOf('data-colab-cap-edit="1"') < hEdit.indexOf('data-cedfold="cu_guard"')
+    ok(hEdit.indexOf('data-colab-cap-edit="1"') < hEdit.indexOf('data-colab-keep-edit="1"')
+      && hEdit.indexOf('data-colab-keep-edit="1"') < hEdit.indexOf('data-cedfold="cu_guard"')
       && hEdit.indexOf('data-cedfold="cu_guard"') < hEdit.indexOf('data-cedfold="adv"'),
-      "「CU 额度与保护」应位于并发上限下方、高级策略上方");
-    const advPart = hEdit.slice(hEdit.indexOf('data-cedfold="adv"'));
-    ok(!/data-cedf="(min_balance_cu|member_cu_limit)"/.test(advPart), "高级策略不得再包含 CU 限额输入框");
-    has(hEdit, 'class="colab-adv-num-grid is-two"', "双输入框分区应采用 2 列等宽网格");
+      "「热卡保留」应紧跟并发上限并位于「CU 额度与保护」与高级策略上方");
+    const advIdx = hEdit.indexOf('data-cedfold="adv"');
+    const advPart = hEdit.slice(advIdx, hEdit.indexOf("</details>", advIdx));
+    ok(!/data-cedf="(min_balance_cu|member_cu_limit|idle_release_s|idle_custom)"/.test(advPart), "高级策略不得再包含 CU 限额或旧空闲释卡输入框");
+    ok(!advPart.includes("热卡空闲释卡") && !advPart.includes("空闲 "), "高级策略摘要与内容不得重复出现空闲释卡");
+    has(hEdit, 'class="colab-adv-num-grid is-two"', "CU 保护双输入框分区应采用 2 列等宽网格");
     has(hEdit, "单任务超时（分）", "超时数字框应使用短单行标签");
-    has(hEdit, "热卡空闲释卡（秒）", "热卡空闲释卡框应使用短单行标签");
-    ok(!hEdit.includes("默认单任务超时（1–1440 分钟）") && !hEdit.includes("热卡空闲自动释卡时长（0–3600 秒"), "应彻底清除旧长标签防孤字换行");
+    has(hEdit, "热卡保留", "主区应展示「热卡保留」设置");
+    ok(!hEdit.includes("默认单任务超时（1–1440 分钟）") && !hEdit.includes("热卡空闲释卡（秒）") && !hEdit.includes("热卡空闲自动释卡时长（0–3600 秒"), "应彻底清除旧长标签与旧秒数输入框标签");
     has(hEdit, 'class="colab-switch"', "高级策略开关应采用现代 pill toggle 开关");
     has(hEdit, 'class="colab-eff-targets sm"', "当前生效抢卡档位应对齐展示");
     await run(C, 'colabEditAct("clear-legacy-max-cu")');
@@ -3205,6 +3208,116 @@ module.exports = function register(ctx) {
     ok(run(C, "CGRAB === null"), "权限角色变化后 colabPruneAccess 必须立即清空旧 CGRAB 缓存防敏感字段串用");
   });
 
+  ta("overview", "#2002 Colab 热卡保留外提主区、默认 3600s、预设/自定义换算、0 值警示与中英文回归", async () => {
+    const snap = JSON.parse(JSON.stringify(J("overview_colab.json")));
+    const calls = [];
+    const bossMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, ops: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project", "admin"]};
+    const memMe = {name: "amy", role: "user", role_name: "普通用户", account: true, admin: false, write: true, ops: false, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project"]};
+    const mkFetch = (poolRef) => async (u, o) => {
+      const body = o?.body ? JSON.parse(o.body) : null;
+      calls.push([u, body]);
+      if (u === "api/colab/pools/colab:boss/host") return {ok: true, status: 200, json: async () => structuredClone(snap._colab_host["colab:boss"])};
+      if (u === "api/colab/pools/colab:boss/config" && body) {
+        if (typeof body.idle_release_s === "number") poolRef.idle_release_s = body.idle_release_s;
+        return {ok: true, status: 200, json: async () => ({ok: true, pool: structuredClone(poolRef)})};
+      }
+      if (u === "api/me") return {ok: true, status: 200, json: async () => structuredClone(bossMe)};
+      if (u === "overview.json" || u.startsWith("overview.json?")) return {ok: true, status: 200, json: async () => structuredClone(snapDef)};
+      return {ok: true, status: 200, json: async () => ({ok: true})};
+    };
+
+    // 1. 新池默认 3600s，高亮「1 小时」，无 <select>，主区紧跟并发上限，高级策略不含旧输入框/摘要
+    const snapDef = structuredClone(snap);
+    snapDef.colab_pools[0].idle_release_s = 3600;
+    const C = mkCtx(ovSrc, snapDef, {hash: "#/colab/edit/colab%3Aboss", filename: "overview.js", fetch: mkFetch(snapDef.colab_pools[0]), me: bossMe});
+    C.RR = RR;
+    ok(run(C, "COLAB_POOL_DEFAULTS.idle_release_s") === 3600, "前端默认 idle_release_s 必须为 3600");
+    run(C, 'nav("#/colab/edit/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
+    const hDef = el(C, "drwp").innerHTML;
+    clean(hDef, "#2002 热卡保留默认态（中文）");
+    const keepStart = hDef.indexOf('data-colab-keep-edit="1"');
+    const advStart = hDef.indexOf('data-cedfold="adv"');
+    ok(keepStart > hDef.indexOf('data-colab-cap-edit="1"') && keepStart < hDef.indexOf('data-cedfold="cu_guard"') && hDef.indexOf('data-cedfold="cu_guard"') < advStart,
+      "「热卡保留」必须紧跟并发上限位于主区");
+    const keepSeg = hDef.slice(keepStart, hDef.indexOf('data-cedfold="cu_guard"'));
+    ok(!keepSeg.includes("<select"), "「热卡保留」不得使用原生 <select>");
+    for (const lbl of ["热卡保留", "10 分", "1 小时", "6 小时", "24 小时", "自定义", "保卡期内不因任务失败或短暂断联自动关机，仅响应手动释卡与硬底线。"]) {
+      has(keepSeg, lbl);
+    }
+    has(keepSeg, 'class="on" data-ced="idle_preset" data-v="3600"');
+    ok(!keepSeg.includes('data-colab-keep-custom="1"') && !keepSeg.includes('data-colab-keep-zero="1"'), "命中预设时默认收起自定义区且无 0 值警示");
+    const advOnly = hDef.slice(advStart);
+    ok(!advOnly.includes('data-cedf="idle_release_s"') && !advOnly.includes("热卡空闲释卡") && advOnly.includes("超时 360m"), "高级策略必须移除旧输入框与重复空闲摘要");
+
+    // 2. 切换预设 -> 自定义分钟/小时换算 -> 0 值警告 -> 越界校验 -> 保存提交秒数
+    await run(C, 'colabEditAct("idle_preset", {v: "21600"})');
+    ok(run(C, "CED.form.idle_release_s") === "21600", "点「6 小时」应更新 idle_release_s=21600");
+    has(el(C, "drwp").innerHTML, 'class="on" data-ced="idle_preset" data-v="21600"');
+    await run(C, 'colabEditAct("idle_preset", {v: "custom"})');
+    const hCus = el(C, "drwp").innerHTML;
+    clean(hCus, "#2002 热卡保留自定义展开");
+    has(hCus, 'data-colab-keep-custom="1"');
+    has(hCus, 'data-ced="idle_unit" data-v="m"');
+    has(hCus, 'data-ced="idle_unit" data-v="h"');
+    await run(C, 'colabEditAct("idle_unit", {v: "m"})');
+    run(C, 'colabEditInput({type: "number", dataset: {cedf: "idle_custom"}, value: "15"})');
+    ok(run(C, "CED.form.idle_release_s") === "900", "自定义 15 分钟应换算为 900 秒");
+    await run(C, 'colabEditAct("idle_unit", {v: "h"})');
+    ok(run(C, "CED.form.idle_release_s") === "900" && run(C, "CED.idleCustomVal") === "0.25", "切至小时应保持 900 秒并回显 0.25");
+    run(C, 'colabEditInput({type: "number", dataset: {cedf: "idle_custom"}, value: "0"})');
+    ok(run(C, "CED.form.idle_release_s") === "0", "输入 0 应换算为 0 秒");
+    has(run(C, 'colabEditKeepSec(CED, true, "")'), 'data-colab-keep-zero="1"', "设为 0 必须显示风险提示");
+    run(C, 'colabEditInput({type: "number", dataset: {cedf: "idle_custom"}, value: "25"})');
+    ok(run(C, "colabValidateEditForm(CED).err") === "热卡保留时长须在 0–24 小时（0–86400 秒）之间", "超 24 小时必须拦截校验");
+    run(C, 'colabEditInput({type: "number", dataset: {cedf: "idle_custom"}, value: "2"})');
+    await run(C, "colabSave(CED)");
+    ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/config" && b?.idle_release_s === 7200), "保存自定义 2 小时必须向后端传 idle_release_s=7200");
+
+    // 3. 存量非预设值（300s）：打开即高亮「自定义」并回显 5 分钟，不静默改写原值
+    const snapOld = structuredClone(snap);
+    snapOld.colab_pools[0].idle_release_s = 300;
+    const COld = mkCtx(ovSrc, snapOld, {hash: "#/colab/edit/colab%3Aboss", filename: "overview.js", fetch: mkFetch(snapOld.colab_pools[0]), me: bossMe});
+    COld.RR = RR;
+    run(COld, 'nav("#/colab/edit/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
+    const hOld = el(COld, "drwp").innerHTML;
+    has(hOld, 'class="on" data-ced="idle_preset" data-v="custom"');
+    has(hOld, 'data-cedf="idle_custom" value="5"');
+    ok(run(COld, "CED.form.idle_release_s === '300' && CED.idleUnit === 'm'"), "存量 300s 应保留原值并回显 5 分钟");
+
+    // 4. 非池主只读态复用 colabKeepDurText
+    const snapMem = structuredClone(snap);
+    snapMem.colab_pools[0] = {...snapMem.colab_pools[0], is_owner: false, idle_release_s: 3600};
+    const CMem = mkCtx(ovSrc, snapMem, {hash: "#/colab/edit/colab%3Aboss", filename: "overview.js", me: memMe});
+    CMem.RR = RR;
+    run(CMem, 'nav("#/colab/edit/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
+    const hMem = el(CMem, "drwp").innerHTML;
+    has(hMem, 'data-colab-keep-ro="1"');
+    has(hMem, "1 小时");
+    has(hMem, "保卡期内不因任务失败或短暂断联自动关机，仅响应手动释卡与硬底线。");
+    ok(!hMem.includes('data-ced="idle_preset"'), "非池主不得渲染可编辑预设按钮");
+
+    // 5. 英文视图断言（预设、自定义、0 值警示、保卡说明、高级策略去重）
+    const snapEn = structuredClone(snapDef);
+    const CEn = mkCtx(ovSrc, snapEn, {hash: "#/colab/edit/colab%3Aboss", filename: "overview.js", fetch: mkFetch(snapEn.colab_pools[0]), me: {...bossMe, lang: "en", resolved_lang: "en"}});
+    CEn.RR = RR;
+    run(CEn, 'nav("#/colab/edit/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
+    const hEn = el(CEn, "drwp").innerHTML;
+    clean(hEn, "#2002 热卡保留（英文）");
+    for (const lbl of ["Warm-GPU hold", "10 min", "1 h", "6 h", "24 h", "Custom", "Timeout 360m"]) has(hEn, lbl);
+    has(hEn, "auto-stop on job failure or brief disconnects during hold; only manual release or hard limits apply.");
+    await run(CEn, 'colabEditAct("idle_preset", {v: "custom"})');
+    const hEnCus = el(CEn, "drwp").innerHTML;
+    has(hEnCus, ">Min</button>");
+    has(hEnCus, ">Hr</button>");
+    run(CEn, 'colabEditInput({type: "number", dataset: {cedf: "idle_custom"}, value: "0"})');
+    has(run(CEn, 'colabEditKeepSec(CED, true, "")'), "Setting 0 releases the GPU right after jobs finish; avoid when GPUs are scarce.");
+    ok(!hEn.slice(hEn.indexOf('data-cedfold="adv"')).includes("Release after"), "英文高级策略摘要不得再包含 Release after");
+  });
+
   ta("overview", "#1216 Colab 池成员邀请确认、接受填邮箱、三分区成员管理、分级 Drive 体检、退出与脱敏防串用", async () => {
     const snap = JSON.parse(JSON.stringify(J("overview_colab_invite.json")));
     const calls = [];
@@ -4132,7 +4245,7 @@ module.exports = function register(ctx) {
         pool_id: "colab:carol", owner: "carol", label: "carol 的 Colab 池",
         members: ["carol"], member_weights: {carol: 1.0}, member_cu_7d: {carol: 0.0},
         shared: false, is_owner: true, concurrency_mode: "auto", max_concurrent: 5, effective_cap: 5,
-        gpu_order: [], high_mem: false, default_timeout_min: 360, default_max_cu: null, idle_release_s: 600,
+        gpu_order: [], high_mem: false, default_timeout_min: 360, default_max_cu: null, idle_release_s: 3600,
         require_drive_sync: null, effective_require_drive_sync: false,
         job_counts: {queued: 0, running: 0, stopping: 0, done: 0, failed: 0, verify: 0},
         active_leases: 0, warm_cards_count: 0, warm_cards: [], manual_online: [], adoptable_sessions: [],
@@ -4558,7 +4671,7 @@ module.exports = function register(ctx) {
       pool_id: "colab:zoe", owner: "zoe", label: "zoe 的 Colab 池",
       members: ["zoe"], member_weights: {zoe: 1.0}, member_cu_7d: {zoe: 0.0},
       shared: false, is_owner: true, concurrency_mode: "auto", max_concurrent: 5, effective_cap: 5,
-      gpu_order: [], high_mem: false, default_timeout_min: 360, default_max_cu: null, idle_release_s: 600,
+      gpu_order: [], high_mem: false, default_timeout_min: 360, default_max_cu: null, idle_release_s: 3600,
       require_drive_sync: null, effective_require_drive_sync: false, has_custom_config: false,
       job_counts: {queued: 0, running: 0, stopping: 0, done: 0, failed: 0, verify: 0},
       active_leases: 0, warm_cards_count: 0, warm_cards: [], manual_online: [], adoptable_sessions: [],
@@ -4859,7 +4972,7 @@ module.exports = function register(ctx) {
       pool_id: "colab:alice", owner: "alice", label: "Alice 共享池",
       members: ["alice", "bob"], shared: true, is_owner: true,
       max_concurrent: 2, effective_cap: 2, concurrency_mode: "auto",
-      gpu_order: ["L4"], high_mem: false, default_timeout_min: 180, default_max_cu: null, idle_release_s: 600,
+      gpu_order: ["L4"], high_mem: false, default_timeout_min: 180, default_max_cu: null, idle_release_s: 3600,
       queues_count: 1, job_counts: {queued: 0, running: 0, stopping: 0, done: 2, failed: 0, verify: 0},
       active_leases: 0, balance: 80, rate: 0, active: 0, updated: now - 30, sync_stale: false,
       provider_online: true, provider_status: "online", provider_frozen: false, lease_frozen: false,

@@ -4041,7 +4041,7 @@ const COLAB_POOL_DEFAULTS = {
   pack_policy: "pool",
   max_concurrent: 5,
   default_timeout_min: 360,
-  idle_release_s: 600,
+  idle_release_s: 3600,
 };
 /**
  * 判定 Colab 池本机供给端是否当前在线或曾成功接通过（唯一实现）：

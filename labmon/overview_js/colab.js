@@ -6118,6 +6118,8 @@ function colabEditInit(pid, section = "") {
   const sub = p.subscription || {};
   const effDriveSync = colabPoolRequiresDriveSync(p);
   const rawExpStr = typeof p.expire_at === "string" && /^\d{4}-\d{2}-\d{2}$/.test(p.expire_at.trim()) ? p.expire_at.trim() : "";
+  const initIdleNum = Number(p.idle_release_s ?? COLAB_POOL_DEFAULTS.idle_release_s);
+  const initKeep = colabKeepToUnit(Number.isFinite(initIdleNum) ? initIdleNum : COLAB_POOL_DEFAULTS.idle_release_s);
   const initForm = {
     label: String(p.label || ""),
     pack_policy: p.pack_policy ?? COLAB_POOL_DEFAULTS.pack_policy,
@@ -6156,6 +6158,9 @@ function colabEditInit(pid, section = "") {
     note: null,
     cuGuardOpen: false,
     advOpen: false,
+    idleCustomOpen: !(Number.isFinite(initIdleNum) && COLAB_KEEP_PRESETS.includes(initIdleNum)),
+    idleUnit: initKeep.unit,
+    idleCustomVal: initKeep.val,
     pickQ: "",
     tokenOnce: null,
     hostView: null,
@@ -6411,9 +6416,83 @@ function colabCuGuardSummary(f) {
   return parts.length ? parts.join(" · ") : t("colab.cu_guard_sum_none");
 }
 
+/** @type {ReadonlyArray<number>} */
+const COLAB_KEEP_PRESETS = [600, 3600, 21600, 86400];
+const COLAB_KEEP_PRESET_KEYS = {
+  600: "colab.keep_p_10m",
+  3600: "colab.keep_p_1h",
+  21600: "colab.keep_p_6h",
+  86400: "colab.keep_p_24h",
+};
+/**
+ * 统一格式化 Colab 热卡保留时长（预设、自定义精确回显与只读展示共用）。
+ * @param {number | string | null | undefined} raw
+ */
+function colabKeepDurText(raw) {
+  const s = Number(raw);
+  if (!Number.isFinite(s) || s < 0) return "—";
+  const sec = Math.round(s);
+  if (sec === 0) return t("colab.keep_val_zero");
+  if (Object.prototype.hasOwnProperty.call(COLAB_KEEP_PRESET_KEYS, sec)) {
+    return t(COLAB_KEEP_PRESET_KEYS[/** @type {keyof typeof COLAB_KEEP_PRESET_KEYS} */ (sec)]);
+  }
+  if (sec % 3600 === 0) return t("colab.keep_val_h", {n: sec / 3600});
+  if (sec % 60 === 0) return t("colab.keep_val_m", {n: sec / 60});
+  return t("colab.keep_val_s", {n: sec});
+}
+/**
+ * 根据秒数推导自定义热卡保留输入的单位与显示值（不改写原秒数）。
+ * @param {number} sec
+ * @param {"m" | "h"} [forceUnit]
+ * @returns {{unit: "m" | "h", val: string}}
+ */
+function colabKeepToUnit(sec, forceUnit) {
+  if (!Number.isFinite(sec) || sec < 0) return {unit: forceUnit || "m", val: ""};
+  const clean = Math.round(sec);
+  const unit = forceUnit || (clean > 0 && clean % 3600 === 0 ? "h" : "m");
+  const mult = unit === "h" ? 3600 : 60;
+  if (clean === 0) return {unit, val: "0"};
+  const exact = clean / mult;
+  if (clean % mult === 0) return {unit, val: String(exact)};
+  const rounded = +(exact.toFixed(2));
+  return {unit, val: String(rounded > 0 ? rounded : +(exact.toFixed(4)))};
+}
+/**
+ * 将自定义输入与单位换算为后端 idle_release_s 整数秒字符串（空串保留供校验）。
+ * @param {string} rawVal
+ * @param {"m" | "h"} unit
+ * @returns {string}
+ */
+function colabKeepFromUnit(rawVal, unit) {
+  const s = String(rawVal ?? "").trim();
+  if (s === "") return "";
+  const n = Number(s);
+  if (!Number.isFinite(n)) return s;
+  return String(Math.round(n * (unit === "h" ? 3600 : 60)));
+}
+/** @param {string} rawIdle */
+function colabKeepZeroWarnHtml(rawIdle) {
+  return rawIdle === "0"
+    ? `<div class="colab-keep-warn sm" data-colab-keep-zero="1">${esc(t("colab.ed_keep_zero_warn"))}</div>`
+    : "";
+}
+/**
+ * @param {string} rawVal
+ * @param {"m" | "h"} unit
+ * @param {string} rawIdle
+ */
+function colabKeepExactText(rawVal, unit, rawIdle) {
+  const s = String(rawVal ?? "").trim();
+  const secStr = String(rawIdle ?? "").trim();
+  if (!s || !/^\d+$/.test(secStr)) return "";
+  const sec = Number(secStr);
+  if (sec <= 0 || sec > 86400) return "";
+  const mult = unit === "h" ? 3600 : 60;
+  return Math.abs(Number(s) * mult - sec) > 0.5 ? ` · ${t("colab.ed_keep_exact", {dur: colabKeepDurText(sec)})}` : "";
+}
 /** @param {any} f */
 function colabAdvSummary(f) {
-  return t("colab.adv_summary", {tm: f.default_timeout_min || 360, idle: dur(Number(f.idle_release_s) || 0)});
+  return t("colab.adv_summary", {tm: f.default_timeout_min || 360});
 }
 function colabCanEdit(pid) {
   const p = colabPoolsList().find(x => x.pool_id === pid);
@@ -6584,6 +6663,52 @@ function colabEditCapSec(st, p, isOwner, dis, now) {
       <div class="colab-cap-desc sm mut">${esc(t("colab.cap_desc_auto"))}</div>
     </div>
     ${probeLine}
+  </div>`;
+}
+/**
+ * 渲染编辑抽屉主区「热卡保留」区块：池主可选预设/自定义（分钟/小时换算），非池主只读复用同一时长格式。
+ * @param {any} st
+ * @param {boolean} isOwner
+ * @param {string} dis
+ */
+function colabEditKeepSec(st, isOwner, dis) {
+  const f = st.form;
+  const rawIdle = String(f.idle_release_s ?? "").trim();
+  if (!isOwner) {
+    return `<div class="colab-cap-sec colab-keep-sec is-ro" data-colab-keep-ro="1">
+      <div class="colab-cap-hd"><b class="sm">${esc(t("colab.ed_keep_title"))}</b><span class="badge b-mute tag-sm num">${esc(colabKeepDurText(rawIdle))}</span></div>
+      <div class="colab-keep-note">${esc(t("colab.ed_keep_note"))}</div>
+    </div>`;
+  }
+  const idleNum = /^\d+$/.test(rawIdle) ? Number(rawIdle) : NaN;
+  const isPreset = Number.isInteger(idleNum) && COLAB_KEEP_PRESETS.includes(idleNum);
+  const customOpen = !!st.idleCustomOpen || (rawIdle !== "" && !isPreset);
+  const unit = st.idleUnit === "h" ? "h" : "m";
+  const customVal = st.idleCustomVal != null ? String(st.idleCustomVal) : colabKeepToUnit(idleNum, unit).val;
+  const segBtns = [
+    ...COLAB_KEEP_PRESETS.map(sec => [String(sec), t(COLAB_KEEP_PRESET_KEYS[/** @type {keyof typeof COLAB_KEEP_PRESET_KEYS} */ (sec)])]),
+    ["custom", t("colab.ed_keep_custom")],
+  ].map(([val, lbl]) => {
+    const on = val === "custom" ? customOpen : (!customOpen && idleNum === Number(val));
+    return `<button type="button" role="radio" aria-checked="${on}" class="${on ? "on" : ""}" data-ced="idle_preset" data-v="${val}"${dis}>${esc(lbl)}</button>`;
+  }).join("");
+  const rangeKey = unit === "h" ? "colab.ed_keep_range_h" : "colab.ed_keep_range_m";
+  const customRow = customOpen
+    ? `<div class="colab-keep-custom" data-colab-keep-custom="1">
+        <div class="seg colab-keep-unit" role="radiogroup" aria-label="${esc(t("colab.ed_keep_unit_aria"))}">
+          <button type="button" role="radio" aria-checked="${unit === "m"}" class="${unit === "m" ? "on" : ""}" data-ced="idle_unit" data-v="m"${dis}>${esc(t("colab.ed_keep_unit_m"))}</button>
+          <button type="button" role="radio" aria-checked="${unit === "h"}" class="${unit === "h" ? "on" : ""}" data-ced="idle_unit" data-v="h"${dis}>${esc(t("colab.ed_keep_unit_h"))}</button>
+        </div>
+        <input class="ain num colab-keep-in" type="number" min="0" max="${unit === "h" ? 24 : 1440}" step="any" data-cedf="idle_custom" value="${esc(customVal)}" aria-label="${esc(t("colab.ed_keep_in_aria"))}"${dis}>
+        <span class="colab-field-hint" id="ced-keep-range">${esc(t(rangeKey))}${esc(colabKeepExactText(customVal, unit, rawIdle))}</span>
+      </div>`
+    : "";
+  return `<div class="colab-cap-sec colab-keep-sec" data-colab-keep-edit="1">
+    <div class="colab-cap-hd"><b class="sm">${esc(t("colab.ed_keep_title"))}</b></div>
+    <div class="seg form-seg colab-keep-seg" role="radiogroup" aria-label="${esc(t("colab.ed_keep_aria"))}">${segBtns}</div>
+    ${customRow}
+    <div id="ced-keep-warn" class="colab-keep-warn-slot">${colabKeepZeroWarnHtml(rawIdle)}</div>
+    <div class="colab-keep-note">${esc(t("colab.ed_keep_note"))}</div>
   </div>`;
 }
 
@@ -6831,6 +6956,7 @@ function colabEditDrawer(pid, section = "") {
       <label>${esc(t("colab.ed_label_lbl"))}<input class="ain" data-cedf="label" value="${esc(f.label)}" maxlength="60" autocomplete="off"${dis}></label>
     </div>
     ${colabEditCapSec(st, p, isOwner, dis, now)}
+    ${colabEditKeepSec(st, isOwner, dis)}
     ${cuGuardSec}
     <details class="dfold pl-adv" data-cedfold="adv"${st.advOpen ? " open" : ""}>
       <summary><b>${esc(t("colab.ed_adv_title"))}</b>${helpTip("colab_policy")}<span class="sm mut">${esc(colabAdvSummary(f))}</span></summary>
@@ -6847,16 +6973,11 @@ function colabEditDrawer(pid, section = "") {
           <span id="ced-pack-hint" class="sm mut">${colabPackHintHtml(f.pack_policy)}</span>
         </div>
         <div class="colab-adv-sec colab-adv-nums">
-          <div class="colab-adv-num-grid is-two">
+          <div class="colab-adv-num-grid is-one">
             <label class="colab-num-field">
               <span class="colab-field-lbl">${esc(t("colab.ed_timeout_lbl"))}</span>
               <input class="ain" type="number" min="1" max="1440" step="1" data-cedf="default_timeout_min" value="${esc(f.default_timeout_min)}" placeholder="${esc(t("colab.ed_timeout_ph"))}"${dis}>
               <span class="colab-field-hint">1–1440</span>
-            </label>
-            <label class="colab-num-field">
-              <span class="colab-field-lbl">${esc(t("colab.ed_idle_lbl"))}</span>
-              <input class="ain" type="number" min="0" max="86400" step="30" data-cedf="idle_release_s" value="${esc(f.idle_release_s)}" placeholder="${esc(t("colab.ed_idle_ph"))}"${dis}>
-              <span class="colab-field-hint">${esc(t("colab.ed_idle_hint"))}</span>
             </label>
           </div>
         </div>
@@ -6992,6 +7113,19 @@ function colabEditInput(el) {
   if (el.type === "checkbox") {
     CED.form[k] = !!el.checked;
     render(false);
+    return;
+  }
+  if (k === "idle_custom") {
+    const unit = CED.idleUnit === "h" ? "h" : "m";
+    CED.idleCustomVal = el.value;
+    CED.form.idle_release_s = colabKeepFromUnit(el.value, unit);
+    const warn = document.getElementById("ced-keep-warn");
+    if (warn) warn.innerHTML = colabKeepZeroWarnHtml(String(CED.form.idle_release_s ?? "").trim());
+    const rng = document.getElementById("ced-keep-range");
+    if (rng) {
+      const rangeKey = unit === "h" ? "colab.ed_keep_range_h" : "colab.ed_keep_range_m";
+      rng.textContent = t(rangeKey) + colabKeepExactText(el.value, unit, String(CED.form.idle_release_s ?? "").trim());
+    }
     return;
   }
   CED.form[k] = el.value;
@@ -7350,6 +7484,37 @@ async function colabEditAct(act, d = {}) {
   if (act === "sub-expiry-mode" && (d.v === "90d" || d.v === "monthly")) {
     if (!LIVE || !isOwner) return;
     f.sub_expiry_mode = d.v;
+    return render(false);
+  }
+  if (act === "idle_preset" && d.v) {
+    if (!LIVE || !isOwner) return;
+    if (d.v === "custom") {
+      st.idleCustomOpen = true;
+      const curStr = String(f.idle_release_s ?? "").trim();
+      if (/^\d+$/.test(curStr)) {
+        const u = colabKeepToUnit(Number(curStr));
+        st.idleUnit = u.unit;
+        st.idleCustomVal = u.val;
+      }
+      return render(false);
+    }
+    const sec = Number(d.v);
+    if (!COLAB_KEEP_PRESETS.includes(sec)) return;
+    st.idleCustomOpen = false;
+    f.idle_release_s = String(sec);
+    const u = colabKeepToUnit(sec);
+    st.idleUnit = u.unit;
+    st.idleCustomVal = u.val;
+    return render(false);
+  }
+  if (act === "idle_unit" && (d.v === "m" || d.v === "h")) {
+    if (!LIVE || !isOwner) return;
+    const unit = d.v === "h" ? "h" : "m";
+    st.idleUnit = unit;
+    const curStr = String(f.idle_release_s ?? "").trim();
+    if (/^\d+$/.test(curStr)) {
+      st.idleCustomVal = colabKeepToUnit(Number(curStr), unit).val;
+    }
     return render(false);
   }
   if (act === "sub-preset" && d.cu) {

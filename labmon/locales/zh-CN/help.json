@@ -186,7 +186,7 @@
   "tip_colab_guard_p3": "自动同步临时失败两次或满 60 秒提醒。",
   "tip_colab_policy_def": "按资源余量和 par= 并行。同用户同项目共享输入，日志和断点按任务分开。",
   "tip_colab_policy_p1": "写 vram= 或有峰值才拼卡，excl=gpu 独占。",
-  "tip_colab_policy_p2": "可设单任务超时，空闲设 0 立即释卡。",
+  "tip_colab_policy_p2": "可设单任务超时，留空按默认 360 分钟。",
   "tip_colab_cu_guard_def": "池限额为软上限，仅拦新单，不强停在跑实验。",
   "tip_colab_cu_guard_p1": "拼卡按并发平摊；低余额线与 7 天限额仅拦新单。",
   "tip_colab_cu_guard_p2": "CLI max_cu= 达 80% 预警，达 100% 保存断点停单。",
