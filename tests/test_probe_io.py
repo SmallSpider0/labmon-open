@@ -3,6 +3,9 @@ import base64
 import io
 import json
 import os
+import shlex
+import subprocess
+import sys
 import tempfile
 from collections import Counter
 from pathlib import Path
@@ -11,7 +14,7 @@ from unittest import mock
 
 from labmon import collect, labmon_agent, probe, probe_source
 from labmon.worker import ops, osutil
-from tests.sizes import SmallTest
+from tests.sizes import LargeTest, SmallTest
 
 
 class ProbeIOTest(SmallTest):
@@ -22,7 +25,9 @@ class ProbeIOTest(SmallTest):
 
     def test_probe_stdin_is_utf8_for_local_and_ssh(self):
         def run(cmd, *, input, **kwargs):
-            source = input.encode(kwargs.get("encoding", "ascii"))
+            line, body = input.split("\n", 1)
+            self.assertEqual(json.loads(body), {})
+            source = json.loads(line).encode(kwargs.get("encoding", "ascii"))
             self.assertEqual(source, probe_source.standalone("probe.py").encode("utf-8"))
             compile(source, "probe.py", "exec")
             return SimpleNamespace(returncode=0, stdout='{"ok":true}')
@@ -34,6 +39,64 @@ class ProbeIOTest(SmallTest):
             for ssh in (None, "node"):
                 with self.subTest(ssh=ssh):
                     self.assertEqual(collect.run_probe({}, dict(ssh=ssh, python="python")), ({"ok": True}, None))
+
+    def test_explicit_paths_only_for_reader_with_globs(self):
+        host = dict(id="reader", worker_home="/demo", mounts=[], checks=[])
+        q = dict(self.queue, host="reader", read_via=None, discover=False)
+        glob = dict(q, jobs="*.txt", host="other", discover=True)
+        cfg = {"queues": [q, glob]}
+        spec = collect.probe_spec(cfg, host)
+        self.assertEqual(spec["explicit_jobs"], [])
+        with mock.patch.object(os.path, "realpath", side_effect=AssertionError):
+            self.assertIs(probe.expand_queues(spec["queues"], ["unused"]), spec["queues"])
+        glob["read_via"] = "reader"
+        spec = collect.probe_spec(cfg, host)
+        self.assertEqual(spec["explicit_jobs"], [str(self.root / "q.txt")])
+        self.assertEqual(probe.expand_queues(spec["queues"], spec["explicit_jobs"]), spec["queues"][:1])
+
+    def test_history_rechecks_metadata_before_skipping(self):
+        state = self.root / "state"
+        state.mkdir()
+        jobs = self.root / "q.txt"
+        env = self.root / "q.env"
+        env.write_text("QUEUE_STATE=state")
+        marker = state / "j.done"
+        marker.touch()
+        (state / "current").write_text("\n")
+        (state / "attempts.json").write_text("{}")
+        self.enterContext(mock.patch.object(probe, "_cache_path", return_value=str(self.root / "cache")))
+        q = dict(self.queue, readonly=True)
+        raw = probe.queue_gpu_queue(q)
+        q.update(done_sig=raw["done_sig"], done_act=raw["activity"])
+        with mock.patch.object(probe, "read", side_effect=AssertionError), \
+                mock.patch.object(probe, "_tail", side_effect=AssertionError), \
+                mock.patch.object(probe, "queue_dirs", side_effect=AssertionError), \
+                mock.patch.object(os, "scandir", wraps=os.scandir) as scan:
+            self.assertTrue(probe.queue_gpu_queue(q)["readonly_done"])
+            if state.stat().st_ctime_ns % 1000000:
+                scan.assert_not_called()
+        replacement = self.root / "next.txt"
+        replacement.write_bytes(jobs.read_bytes())
+        os.utime(replacement, ns=(0, jobs.stat().st_mtime_ns))
+        replacement.replace(jobs)
+        refreshed = probe.queue_gpu_queue(q)
+        self.assertTrue(refreshed["jobs"])
+        q["done_sig"] = refreshed["done_sig"]
+        for file, content in [(state / "attempts.json", '{"j":1}'), (state / "current", "j 1"), (state / "lock", "1"),
+                              (state / "queue.log", "变化"), (state / "j.failed", ""), (state / "j.verify", ""),
+                              (state / probe.RETRY_FILE, '{"seq":1,"jobs":{"j":1}}'), (state / "other", ""),
+                              (marker, "覆盖"), (env, "QUEUE_STATE=state\n"), (jobs, "j|echo ok\nk|echo next")]:
+            with self.subTest(file=file.name):
+                file.write_text(content, encoding="utf-8")
+                fresh = probe.queue_gpu_queue(q)
+                self.assertTrue(fresh["jobs"])
+                if file == jobs:
+                    self.assertEqual(fresh["jobs"][-1]["name"], "k")
+                if file.name == probe.RETRY_FILE:
+                    self.assertEqual(fresh["retry_seq"], 1)
+                if file.parent == state and file != marker:
+                    file.unlink()
+                q["done_sig"] = probe.queue_gpu_queue(dict(q, done_sig=None))["done_sig"]
 
     def test_phase_log_directory_matches_probe(self):
         (self.root / "q.env").write_text('BASE="my logs"\nexport QUEUE_LOGS="${BASE}/输出"\n', encoding="utf-8")
@@ -291,3 +354,34 @@ class ProbeIOTest(SmallTest):
             parent = {"1000": "10", "1001": "1000"}.get(pid, "1")
             return io.StringIO("%s (a) b) %s %s 0" % (pid, state if pid == "1001" else "S", parent))
         return proc_open
+
+
+class ProbeTransportTest(LargeTest):
+    def test_large_stdin_round_trip(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "q.txt").write_text("j|echo ok")
+        qid = "测试" * 40000
+        spec = {"queues": [dict(root=str(root), jobs="q.txt", type="gpu_queue", id=qid)]}
+        commands = []
+
+        def ssh(cmd, *, retry_mux, background, **kwargs):
+            self.assertTrue(retry_mux and background)
+            commands.append(cmd[-1])
+            self.assertLess(len(cmd[-1].encode()), 1024)
+            return subprocess.run([sys.executable, *shlex.split(cmd[-1])[1:]], **kwargs)
+
+        with mock.patch.object(collect.L, "host_ssh_argv", return_value=["ssh"]), \
+                mock.patch.object(collect.L, "ssh_run", side_effect=ssh):
+            host = dict(ssh="test", python="python3")
+            self.assertIsNone(collect._run_probe(host, {})[1])
+            for h in (host, {"ssh": ""}):
+                raw, err = collect._run_probe(h, spec)
+                self.assertIsNone(err)
+                self.assertEqual(raw["queues"][qid]["jobs"][0]["name"], "j")
+            self.assertEqual(commands[0], commands[1])
+        agent = labmon_agent.EphemeralAgent.__new__(labmon_agent.EphemeralAgent)
+        agent.worker_home = str(root)
+        agent.python_bin, agent._host_cfg = sys.executable, {}
+        (root / "probe.py").write_text(probe_source.standalone("probe.py"), encoding="utf-8")
+        with mock.patch.object(agent, "_enrich_probe_phases"):
+            self.assertEqual(agent._run_probe_spec(spec)["queues"][qid]["jobs"][0]["name"], "j")

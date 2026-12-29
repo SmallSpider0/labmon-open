@@ -2383,12 +2383,19 @@ class AgentWindowsNoWindowTest(MediumTest):
             self.assertEqual(spawn.call_count, 8)
             for i, call in enumerate(spawn.call_args_list):
                 self.assertEqual(call.kwargs["creationflags"], 0x08000000)
-                self.assertEqual(call.kwargs["stdin"], LA.subprocess.DEVNULL)
+                self.assertEqual(call.kwargs["stdin"], LA.subprocess.PIPE if i == 0 else LA.subprocess.DEVNULL)
                 if i != 1:  # 第二次是显卡查询
                     self.assertEqual(call.args[0][0], str(console))
 
 
 class AgentChildTest(SmallTest):
+    def test_short_probe_requires_current_registration(self):
+        q = dict(id="q", root="/demo", jobs="q.txt", done_sig={"gen": "a"})
+        row = dict(readonly_done=True, done_sig=q["done_sig"])
+        self.assertIs(AG._find_probe_queue({"q": row}, q), row)
+        self.assertIsNone(AG._find_probe_queue({"q": row}, dict(q, done_sig=None)))
+        self.assertIsNone(AG._find_probe_queue({"q": row}, dict(q, done_sig={"gen": "b"})))
+
     def test_explicit_python_and_fallback(self):
         with tempfile.TemporaryDirectory() as td, mock.patch.object(sys, "platform", "win32"):
             pyw = Path(td) / "pythonw.exe"
@@ -2417,7 +2424,7 @@ class AgentChildTest(SmallTest):
                 with self.assertRaises(LA.subprocess.TimeoutExpired):
                     LA._run_child(["demo"], timeout=1)
                 self.assertEqual(spawn.call_args.kwargs["stdin"], LA.subprocess.DEVNULL)
-                proc.communicate.assert_called_once_with(timeout=1)
+                proc.communicate.assert_called_once_with(input=None, timeout=1)
                 if platform == "nt":
                     self.assertEqual(cleanup.call_args.args[0], ["taskkill", "/F", "/T", "/PID", "123"])
                     self.assertEqual(cleanup.call_args.kwargs["creationflags"], 0x08000000)

@@ -67,6 +67,11 @@ def _check_cli_entrypoints(py: str, tmpdir: Path) -> Path:
     spec_b64 = base64.b64encode(json.dumps(spec).encode("utf-8")).decode("ascii")
     probe_out = _run_cmd([py, str(LABMON_DIR / "probe.py"), spec_b64])
     data = json.loads(probe_out)
+    # 旧位置参数与大规格标准输入都交给同一份远端脚本。
+    spec["padding"] = "x" * 220000
+    large = _run_cmd([py, str(LABMON_DIR / "probe.py"), "--stdin"], stdin_text=json.dumps(spec))
+    if json.loads(large)["queues"]["demo"]["jobs"] != data["queues"]["demo"]["jobs"]:
+        raise RuntimeError("探针两种入口的任务不一致")
     for key in ("t", "host", "mounts", "queues", "errors"):
         if key not in data:
             raise RuntimeError("probe.py 输出缺少字段：{}".format(key))

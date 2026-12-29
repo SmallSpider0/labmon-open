@@ -779,22 +779,29 @@ class RegLanesTest(Base):
         self.assertEqual([ln["id"] for ln in snap["lanes"]], ["kept"])              # slp 和 gold 都立即收起
         quiet = {(x["host"], x["queue"]): x["sleeping"] for x in snap["quiet"]}
         self.assertEqual(quiet, {("here", "jobs/slp.txt"): True, ("gone", "jobs/gold.txt"): False})
-        # gold 已确认全跑完：reg_lanes.json 记下了 done_sig，下一轮探针走 readonly_done 短路（不读 .env/状态目录）
+        # gold 已确认全跑完：reg_lanes.json 记下了 done_sig，下一轮探针走 readonly_done 短路（不读 .env 正文）
         mem = load_json(sd / "reg_lanes.json", {})
         gk = C.list_path(str(gold), "jobs/gold.txt")
         self.assertTrue(mem[gk].get("done_sig"))
-        (gold / "jobs" / "gold.env").unlink()                                       # 删掉 .env，如果走全量读会找不到 state/gold_*.done 从而误判 queued
         snap2 = C.collect(cfg)
         self.assertEqual([ln["id"] for ln in snap2["lanes"]], ["kept"])
         self.assertFalse(any(a["key"].startswith("returned_unfinished:") for a in snap2["alerts"]))
-        # 往已归还清单追加一行新任务（清掉 .env 恢复后）：file_sig 变了，探针不再短路，立即重新浮现并报 returned_unfinished
+        # 删除 .env 改变状态目录，必须重新解析。恢复后重新缓存，再核对追加任务。
+        (gold / "jobs" / "gold.env").unlink()
+        self.assertIn("gold/jobs/gold.txt", [ln["id"] for ln in C.collect(cfg)["lanes"]])
         (gold / "jobs" / "gold.env").write_text("QUEUE_STATE=state\nQUEUE_LOGS=logs\n")
+        self.assertEqual([ln["id"] for ln in C.collect(cfg)["lanes"]], ["kept"])
         with (gold / "jobs" / "gold.txt").open("a") as f:
             f.write("gold_extra|echo extra\n")
         snap3 = C.collect(cfg)
         self.assertIn("gold/jobs/gold.txt", [ln["id"] for ln in snap3["lanes"]])
         self.assertTrue(any(a["key"].startswith("returned_unfinished:gold/jobs/gold.txt:gone:") for a in snap3["alerts"]))
         self.assertNotIn("done_sig", load_json(sd / "reg_lanes.json", {})[gk])
+
+    def test_status_folds_done_lanes(self):
+        from labmon.state import save_json
+        now = time.time()
+        self.cfg()
         # api.status 对超过 2 条（或有活跃车道时）的 done_lane 自动折成一条汇总
         from labmon import api as A
         fake = {"id": "p1", "title": "测试", "generated": now, "hosts": [{"id": "here", "ok": True, "gpus": []}],

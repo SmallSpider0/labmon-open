@@ -168,7 +168,8 @@ class WindowsPathTest(SmallTest):
         e = C.lanes_cfg(cfg, {"regs": regs}, self.d, 100, apply_scope=False)
         self.assertEqual([x["id"] for x in e["queues"]], ["P1/queues/jobs.txt"])
         dup = dict(e["queues"][0], **other)
-        spec = C.probe_spec(dict(e, queues=[*e["queues"], dup]), e["hosts"][0])
+        glob = dict(dup, jobs="queues/*.txt", discover=True)
+        spec = C.probe_spec(dict(e, queues=[*e["queues"], dup, glob]), e["hosts"][0])
         self.assertEqual(spec["explicit_jobs"], ["D:/work/P1/queues/jobs.txt"])
         old = {"D:/work/P1/queues/jobs.txt": dict(q, id="lane", host="h1", first=5)}
         queues, mem = C.reg_queues(cfg, regs, old, 101)

@@ -1,7 +1,7 @@
 """labmon 探针：在被监控的主机上运行（经 ssh 送入标准输入，或本机直接运行），向标准输出打印一行 JSON。
 
 只读队列，不碰任何进程，终态缓存只写本机临时目录。只用标准库，兼容 Python 3.8（服务器镜像常只有系统自带的 python3）。
-参数是一个 base64 编码的 JSON 规格（由 collect.py 按配置生成）：
+--stdin 读取 UTF-8 JSON 规格，旧入口仍接受 Base64 位置参数（由 collect.py 按配置生成）：
 
     {"mounts": ["/data", "/tmp"],
      "checks": [{"id": "keepalive", "if": "test -x ka.sh", "cmd": "ka.sh running", "detail": ["tail -n1 ka.log"]}],
@@ -944,6 +944,10 @@ def _mark_key(name, ino, mtime, ctime, size):
     return struct.pack("=QqqQI", ino, mtime, ctime, size, len(raw)) + raw
 
 
+def _marker_key(name, marker):
+    return _mark_key(name, marker.st_ino, marker.st_mtime_ns, marker.st_ctime_ns, marker.st_size)
+
+
 def _mark_digest(keys):
     return hashlib.sha256(b"\0".join(sorted(keys))).hexdigest()
 
@@ -1001,7 +1005,7 @@ def _scan_marks(state):
             entries.append((name, marker))
             if keys is not None:
                 try:
-                    keys.append(_mark_key(name, marker.st_ino, marker.st_mtime_ns, marker.st_ctime_ns, marker.st_size))
+                    keys.append(_marker_key(name, marker))
                 except (AttributeError, struct.error):
                     keys = None
     return entries, _mark_digest(keys) if keys is not None else None
@@ -1026,7 +1030,7 @@ def _terminal_rows(entries, versions):
     return out
 
 
-def _terminal_state(state):
+def _terminal_state(state, proof=None):
     """缓存盘上原始时间。前后核对重跑代次，避免拼接两轮标记。"""
     directory = _signature(state)
     path = _cache_path(state) if directory else None
@@ -1050,7 +1054,60 @@ def _terminal_state(state):
     if not hit and path and digest is not None:
         cache.update(format=1, directory=directory, digest=digest)
         _save_marks(path, cache)
+    if proof is not None and path and digest and not versions.get("pending"):
+        proof.update(digest=digest, versions=versions)
     return cache["rows"]
+
+
+def _done_meta(jpath, envf, state):
+    # 目录时间只覆盖增删。联合队列跑空时 current 仍有一行空行，首次按正文确认。
+    try:
+        directory = _signature(state)
+        if not directory or _signature(os.path.join(state, "lock")):
+            return None
+        meta = {name: _signature(os.path.join(state, name)) for name in (RETRY_FILE, "attempts.json", "queue.log", "paused", "current")}
+        meta.update(directory=directory, jobs=_signature(jpath), env=_signature(envf))
+        return meta
+    except OSError:
+        return None
+
+
+def _done_sig(state, meta, proof):
+    data = json.dumps([meta, proof], sort_keys=True, separators=(",", ":"))
+    return {"state": state, "digest": hashlib.sha256(data.encode()).hexdigest()}
+
+
+def _still_done(sig, jpath, envf):
+    """沿用终态缓存的标记名，逐项核验原地覆写。目录变化或缓存缺失时回到完整采集。"""
+    if not isinstance(sig, dict) or not isinstance(sig.get("state"), str):
+        return False
+    state = sig["state"]
+    meta = _done_meta(jpath, envf, state)
+    if not meta:
+        return False
+    cache = _load_marks(_cache_path(state))
+    if cache.get("directory") != meta["directory"] or cache.get("retry") != meta[RETRY_FILE]:
+        return False
+    try:
+        versions = _retry_versions(state, cache)
+        proof = {"versions": versions, "digest": cache["digest"]}
+        if versions.get("pending") or _done_sig(state, meta, proof)["digest"] != sig.get("digest"):
+            return False
+        digest = _bulk_digest(state)
+        # 粗粒度目录时间不能可靠反映同一刻新增的失败、待核验标记。
+        if digest is None and not meta["directory"][4] % 1000000:
+            _, digest = _scan_marks(state)
+            if digest is None:
+                return False
+        if digest is None:
+            keys = []
+            for name in json.loads(cache["rows"]["marks"]):
+                marker = os.stat(os.path.join(state, name))
+                keys.append(_marker_key(name, marker))
+            digest = _mark_digest(keys)
+        return digest == proof["digest"] and meta == _done_meta(jpath, envf, state)
+    except (OSError, ValueError, struct.error):
+        return False
 
 
 def queue_gpu_queue(q, proc=None):
@@ -1073,16 +1130,17 @@ def queue_gpu_queue(q, proc=None):
         jsig = None
     # 后台核对不能让旧休眠状态盖过刚追加的清单。
     changed = q.get("check_idle") and (not jsig or jsig[1] / 1e9 > (wk.get("empty_since") or 0))
-    if q.get("sleep_skip") and wk.get("sleeping") and not changed:   # 仅只在登记里有的车道在 worker 休眠后短路（monitor.toml 显式配置的车道始终保留任务与统计，#164）
+    if not q.get("readonly") and q.get("sleep_skip") and wk.get("sleeping") and not changed:   # 仅只在登记里有的车道在 worker 休眠后短路（monitor.toml 显式配置的车道始终保留任务与统计，#164）
         return {"jobs": [], "marks": {}, "state_dir": None, "logs_dir": None, "worker": q.get("worker"),
                 "lock_pid": None, "lock_alive": False, "paused": None, "activity": wk.get("empty_since"),
                 "current": [], "log_tail": [], "sleeping": True, "jobs_sig": jsig}
     ro = q.get("readonly")                       # 队列在已归还的机器上：PID 属于那台机器，在这里查进程没有意义
-    if ro and q.get("done_sig") and jsig == q["done_sig"]:   # 已归还且已确认全跑完的清单没变动：省掉状态目录与 .env 读取（#164）
+    envf = os.path.join(root, re.sub(r"\.txt$", ".env", q["jobs"]))
+    if ro and jsig and not wk and _still_done(q.get("done_sig"), jpath, envf):
         return {"jobs": [], "marks": {}, "state_dir": None, "logs_dir": None, "worker": None,
                 "lock_pid": None, "lock_alive": False, "paused": None, "activity": q.get("done_act"),
-                "current": [], "log_tail": [], "readonly_done": True}
-    envf = os.path.join(root, re.sub(r"\.txt$", ".env", q["jobs"]))
+                "current": [], "log_tail": [], "readonly_done": True, "done_sig": q["done_sig"]}
+    before = (_signature(jpath), _signature(envf)) if ro and jsig else None
     try:
         with open(envf, encoding="utf-8", errors="replace") as fh:
             env_raw = fh.read()
@@ -1113,7 +1171,9 @@ def queue_gpu_queue(q, proc=None):
     horizon = q.get("hide_done_hours", 24) * 3600
     recent_list = q.get("check_idle") and jsig and time.time() - jsig[1] / 1e9 <= horizon
     can_skip = "discovered" in q and not recent_list and not out["lock_alive"] and not out["worker"]
-    terminal = _terminal_state(state)
+    meta = _done_meta(jpath, envf, state) if before else None
+    proof = {}
+    terminal = _terminal_state(state, proof if meta else None)
     marks = terminal.pop("marks")
     out.update(terminal)
     # 日志、锁和当前任务可原地更新，始终在本轮校时。
@@ -1131,7 +1191,8 @@ def queue_gpu_queue(q, proc=None):
         marks = json.loads(marks)
     out["marks"] = {name: t - skew for name, t in marks.items()} if skew else marks
     out["current"] = []
-    for cl in (read(os.path.join(state, "current"), "") or "").splitlines():   # 一行一个在跑的任务（并行清单有几行，#147）
+    current = read(os.path.join(state, "current"), None)
+    for cl in (current or "").splitlines():   # 一行一个在跑的任务（并行清单有几行，#147）
         p = cl.split()
         if not p:
             continue
@@ -1200,6 +1261,10 @@ def queue_gpu_queue(q, proc=None):
                 pass
     raw_lines = _tail(qlog, QLOG_TAIL_MAX_BYTES, QLOG_LINES).splitlines()[-QLOG_LINES:]
     out["log_tail"] = [_attach_local_tz(l) for l in raw_lines]
+    if (proof and out.get("jobs_sig") and (not meta["current"] or current == "")
+            and before == (meta["jobs"], meta["env"])
+            and meta == _done_meta(jpath, envf, state)):
+        out["done_sig"] = _done_sig(state, meta, proof)
     return out
 
 
@@ -1207,12 +1272,14 @@ QUEUE_ADAPTERS = {"gpu_queue": queue_gpu_queue}
 
 
 def _is_glob(q):
-    return any(c in q["root"] + q.get("jobs", "") for c in "*?[")
+    return q.get("discover") or any(c in q["root"] + q.get("jobs", "") for c in "*?[")
 
 
 def expand_queues(qs, explicit_jobs=()):
     """root 或 jobs 含通配符的队列在这里展开：每个匹配到的清单一条，id 为 `<队列 id>:<清单名>`。
     与显式登记的清单重复的跳过；root 匹配到多个目录时，清单名前加目录名。"""
+    if not any(_is_glob(q) for q in qs):
+        return qs
     explicit = set(os.path.realpath(os.path.join(q["root"], q.get("jobs", ""))) for q in qs if not _is_glob(q))
     explicit |= set(os.path.realpath(p) for p in explicit_jobs)
     out = []
@@ -1448,7 +1515,10 @@ def main():
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         except Exception:  # noqa: BLE001
             pass
-    spec = json.loads(base64.b64decode(sys.argv[1]).decode()) if len(sys.argv) > 1 else {}
+    if sys.argv[1:] == ["--stdin"]:
+        spec = json.load(sys.stdin.buffer)
+    else:
+        spec = json.loads(base64.b64decode(sys.argv[1])) if len(sys.argv) > 1 else {}
     OUT["t"] = time.time()
     OUT["tz_offset"] = _local_tz_offset(OUT["t"])
     proc = _ProcSnapshot()
@@ -1494,6 +1564,9 @@ def main():
         k = os.path.normcase(os.path.normpath(os.path.join(q["root"], q.get("jobs", ""))))
         if not q.get("readonly") and k in wv:
             q = dict(q, worker=wv[k])
+        elif q.get("readonly") and k in wv and not wv[k].get("sleeping"):
+            # 代读机已接管这份登记。不能拿旧归属的历史结果遮住新工作。
+            q = dict(q, done_sig=None)
         q = dict(q, me=spec.get("host"))         # 这台主机的 id：current 里放行的主机不是它时不查 PID
         try:
             OUT["queues"][q["id"]] = fn(q, proc)
