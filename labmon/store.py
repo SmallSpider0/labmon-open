@@ -544,7 +544,7 @@ _SCHEMA_STEPS = {
             high_mem INTEGER NOT NULL DEFAULT 0,
             default_timeout_min INTEGER NOT NULL DEFAULT 360,
             default_max_cu REAL,
-            idle_release_s INTEGER NOT NULL DEFAULT 300,
+            idle_release_s INTEGER NOT NULL DEFAULT 600,
             provider_state TEXT NOT NULL DEFAULT '{}',
             members_ver INTEGER NOT NULL DEFAULT 1,
             created_at REAL NOT NULL DEFAULT 0,

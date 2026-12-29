@@ -3472,8 +3472,8 @@ class UnnamedSessionsTest(MediumTest):
         self.live = self.live[:1]
         web = self.web_adopt()
         self.assertIsNone(web["born_at"])
-        CLP.update_pool_config(self.pid, {"idle_release_s": 1200}, who=self.owner, t=self.now)
-        self.assertEqual(self._launch_card()["idle_release_s"], 1200)
+        CLP.update_pool_config(self.pid, {"idle_release_s": 86400}, who=self.owner, t=self.now)
+        self.assertEqual(self._launch_card()["idle_release_s"], 86400)
         CLP.update_pool_config(self.pid, {"idle_release_s": 180}, who=self.owner, t=self.now)
         _enqueue_pool_job(self.pid, "proj-a", "jobs.txt", "job | echo ok # est_min=1", self.owner, t=self.now)
         view, = CLP.overview_pools_for_user(self.owner, snap={"generated": self.now, "hosts": []})

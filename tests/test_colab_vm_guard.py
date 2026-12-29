@@ -20,7 +20,7 @@ from tests.sizes import SmallTest, MediumTest
 
 class ReleaseTest(SmallTest):
     def test_idle_needs_positive_evidence(self):
-        for idle in (0, 180):
+        for idle in (0, 180, 86400):
             state = dict(idle_release_s=idle)
             for t in (0, 2000):
                 self.assertFalse(guard.decide_release(state, ("unknown", "unknown"), now_mono=t))

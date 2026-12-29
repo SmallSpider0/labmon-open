@@ -2978,7 +2978,7 @@ function colabRacksSec(p, liveEntries, now) {
       const idleS = Math.max(0, Math.round(now - Number(wc.idle_since)));
       if (limS > 0) {
         const remS = Math.max(0, limS - idleS);
-        guardParts.push(`<span class="colab-guard-item">${esc(t("colab.rack_idle_release", {idle: Math.floor(idleS / 60), rem: Math.ceil(remS / 60)}))}</span>`);
+        guardParts.push(`<span class="colab-guard-item">${esc(t("colab.rack_idle_release", {idle: dur(idleS), rem: dur(remS)}))}</span>`);
       }
     }
     const guardHtml = guardParts.length ? `<div class="colab-card-guard sm num">${guardParts.join('<span class="mut">·</span>')}</div>` : "";
@@ -6032,7 +6032,7 @@ function colabEditInit(pid, section = "") {
     members: [pid.replace(/^colab:/, "")], is_owner: true,
     max_concurrent: 5, effective_cap: 5,
     detected_cap: null, detected_cap_at: null, next_probe_at: null,
-    default_timeout_min: 360, default_max_cu: null, idle_release_s: 300, require_drive_sync: false,
+    default_timeout_min: 360, default_max_cu: null, idle_release_s: COLAB_POOL_DEFAULTS.idle_release_s, require_drive_sync: false,
     subscription: null, expire_at: null, pre_open: true, provider_online: false, provider_info: null,
     member_weights: {}, member_cu_7d: {},
   };
@@ -6062,7 +6062,7 @@ function colabEditInit(pid, section = "") {
     min_balance_cu: String(p.min_balance_cu ?? ""),
     member_cu_limit: String(p.member_cu_limit ?? ""),
     default_max_cu: p.default_max_cu != null ? String(p.default_max_cu) : "",
-    idle_release_s: String(p.idle_release_s ?? 300),
+    idle_release_s: String(p.idle_release_s ?? COLAB_POOL_DEFAULTS.idle_release_s),
     require_drive_sync: effDriveSync,
     weights: initWeights,
     editW: null,
@@ -6348,8 +6348,7 @@ function colabCuGuardSummary(f) {
 
 /** @param {any} f */
 function colabAdvSummary(f) {
-  const idleM = Math.round((Number(f.idle_release_s) || 0) / 60);
-  return t("colab.adv_summary", {tm: f.default_timeout_min || 360, idle: idleM});
+  return t("colab.adv_summary", {tm: f.default_timeout_min || 360, idle: dur(Number(f.idle_release_s) || 0)});
 }
 function colabCanEdit(pid) {
   const p = colabPoolsList().find(x => x.pool_id === pid);
@@ -6791,7 +6790,7 @@ function colabEditDrawer(pid, section = "") {
             </label>
             <label class="colab-num-field">
               <span class="colab-field-lbl">${esc(t("colab.ed_idle_lbl"))}</span>
-              <input class="ain" type="number" min="0" max="3600" step="30" data-cedf="idle_release_s" value="${esc(f.idle_release_s)}" placeholder="${esc(t("colab.ed_idle_ph"))}"${dis}>
+              <input class="ain" type="number" min="0" max="86400" step="30" data-cedf="idle_release_s" value="${esc(f.idle_release_s)}" placeholder="${esc(t("colab.ed_idle_ph"))}"${dis}>
               <span class="colab-field-hint">${esc(t("colab.ed_idle_hint"))}</span>
             </label>
           </div>
@@ -7085,7 +7084,7 @@ function colabValidateEditForm(st) {
   const toStr = String(f.default_timeout_min ?? "").trim();
   if (!/^\d+$/.test(toStr) || Number(toStr) < 1 || Number(toStr) > 1440) return {err: t("colab.val_timeout")};
   const idleStr = String(f.idle_release_s ?? "").trim();
-  if (!/^\d+$/.test(idleStr) || Number(idleStr) < 0 || Number(idleStr) > 3600) return {err: t("colab.val_idle")};
+  if (!/^\d+$/.test(idleStr) || Number(idleStr) < 0 || Number(idleStr) > 86400) return {err: t("colab.val_idle")};
 
   const gdStr = String(f.sub_grant_day ?? "").trim();
   const mcuStr = String(f.sub_monthly_cu ?? "").trim();
