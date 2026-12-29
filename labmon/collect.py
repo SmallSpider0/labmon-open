@@ -57,6 +57,7 @@ from .probe_source import standalone as standalone_source
 from .probe import aggregate_lane_waiting, par_dead_dep_stall
 from .state import _lock as _state_lock, cached_json, file_sig, last_probe_path as _last_probe_path, load_json, probe_cleared_map as _cleared_map, project_state_lock as _project_state_lock, save_json, snapshot, state_dir, valid_probe_ts as _valid_probe_ts, write_atomic
 from .worker.measure import UNACCT_FIELDS
+from .worker import pure as WP
 from .worker.pure import JOB_LIMIT_CODES, job_policy, clean_dep_pairs, list_key, norm_path, override_hit, path_key, probe_hashes
 from .worker.sched import dur_tier
 from .worker.pure import JOINT_ERRORS, joint_spec, DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, SKEW_MIN_SAMPLES, SKEW_PROJ_RATIO, WAIT_STATE_MAP, base_name, clamp_progress_eta, clean_eta_hi, clean_eta_reasons, consumes, crash_views, dep_keys, is_hold, job_hints, list_path, merge_eta_reasons, mixed_gpu_clamp_ok, overrun_left, same_list, shm_small_warn, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
@@ -114,7 +115,7 @@ IDLE_GRACE_S = 5 * 60         # 保活与任务都不在要连续这么久才报
 AUDIENCE = ("user", "agent", "both")
 REG_GONE_S = 2 * STALE_S      # 登记“暂时看不到”不算没了（#614）：在用主机的登记取自它的 worker 状态，比共享盘上的登记文件最多晚 STALE_S，全局快照再晚至多一轮
 REG_KEEP_S = 24 * 3600        # 从快照消失的登记，按上次见到的主机保留车道记忆的常规时限
-SHARED_DEAD_GRACE_S = 120     # 共享队列 worker 升级/拉起或单轮瞬时不可达去抖宽限（秒，#1265）：连续至少 2 轮且满此窗仍无在线 worker 才报 lock_dead
+SHARED_DEAD_GRACE_S = 120     # 共享队列联合登记同步、worker 升级/拉起或瞬时不可达的宽限（秒，#1265）：连续至少 2 轮且满此窗仍无在线 worker 才报 lock_dead
 
 
 # ---------------- 探针 ----------------
@@ -2425,7 +2426,7 @@ def _shared_lock_dead_suppressed(
     - 池内有在线 worker（sv['up']）或因非成员阻挡托管（lane['managed']）时清零不可达计时，并记录是否处于新鲜在线态（sv['fresh_up']）；
     - 从新鲜在线态进入不可达，或失联期间发生更新的 overview.relaunch 成功拉起（latest_rt > rec['relaunch_t']）时，
       均按 SHARED_DEAD_GRACE_S 宽限（连续至少 2 轮且满窗）再报 lock_dead；同一次拉起仅记一次，超窗仍未上线照报；
-    - 从未在线且无新拉起，或已退化为 worker_slow（状态已超 STALE_S 过期）后进程消失的共享队列不进入去抖，及时告警。"""
+    - 新联合清单有在线候选时从登记起等 joint_scope 同步；其余从未在线或由慢转停且无新拉起的队列立即告警。"""
     sdead = work.setdefault("shared_dead", {})
     qid = q["id"]
     rec = sdead.get(qid)
@@ -2455,6 +2456,17 @@ def _shared_lock_dead_suppressed(
         rec["down_n"] = 1
         return True
     down_since = rec.get("down_since")
+    # 首次托管前，登记可能比 joint_scope 先到。每轮核对候选，避免宽限掩盖中途停机。
+    reg_t = _valid_probe_ts(q.get("reg_t")) if q.get("joint") else None
+    if reg_t is not None and -5.0 <= t - reg_t < SHARED_DEAD_GRACE_S and "was_fresh" not in rec and prev_rt is None:
+        candidates = (work["wst"].get(h) for h in sv.get("consumers") or ())
+        if not any(worker_on(e) and not e.get("error") and WP.joint_capable((e.get("status") or {}).get("caps"))
+                   for e in candidates):
+            return False
+        if down_since is None:
+            rec["down_since"] = min(reg_t, t)
+            rec["down_n"] = 1
+            return True
     if isinstance(down_since, (int, float)) and not isinstance(down_since, bool):
         since = float(down_since)
         if t < since:

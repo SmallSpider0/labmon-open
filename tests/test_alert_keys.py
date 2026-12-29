@@ -27,7 +27,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
 from labmon import agent as AG, labmon_agent as LA, probe as PR  # noqa: E402
-from labmon.worker import ops as OPS, queue as WQ  # noqa: E402
+from labmon.worker import ops as OPS, pure as WP, queue as WQ  # noqa: E402
 from labmon import collect as C  # noqa: E402
 from labmon import ephemeral as EP  # noqa: E402
 from labmon import overview as O  # noqa: E402
@@ -629,6 +629,40 @@ class LockDeadAlertTest(MediumTest):
         self.assertEqual([a["key"] for a in sh_als], ["lock_dead:l_pool"])
         self.assertNotIn("PID None", sh_als[0]["msg"])
         self.assertIn("共享队列", sh_als[0]["msg"])
+
+    def test_joint_lock_dead_waits_for_scope_only_with_online_candidate(self):
+        """联合登记先于全局快照到达，宽限从登记时算，候选离线立即告警。"""
+        t = time.time()
+        cfg, probes, glob = self._shared_setup(t)
+        cfg["hosts"][0]["id"] = WP.DOMAIN
+        probes[WP.DOMAIN] = probes.pop("pool:p1")
+        q = cfg["queues"][0]
+        q.update(host=WP.DOMAIN, reg_shared=WP.DOMAIN, joint=dict(id="sample"), reg_t=t)
+        entry = glob["hosts"][0]
+        entry["status"]["caps"].append(WP.JOINT_CAP)
+        self.enterContext(mock.patch.object(C.PO, "shared_consumer_view", return_value=(["h1"], {})))
+
+        def dead(out, offset, hosts):
+            snap = C.build(cfg, probes, self.d / out, {"ok": True}, {"hosts": hosts}, t=t + offset)
+            self.assertFalse(snap["lanes"][0]["managed"])
+            return [a["key"] for a in snap["alerts"] if a["key"].startswith("lock_dead:")]
+
+        self.assertEqual(dead("sync", 10, [entry]), [])
+        state = load_json(self.d / "sync" / ".labmon" / "state.json", {})["shared_dead"][q["id"]]
+        self.assertEqual((state["down_since"], state["down_n"]), (t, 1))
+        self.assertEqual(dead("sync", C.SHARED_DEAD_GRACE_S - 1, [entry]), [])
+        self.assertEqual(dead("sync", C.SHARED_DEAD_GRACE_S, [entry]), ["lock_dead:l_pool"])
+        self.assertEqual(dead("lost", 10, [entry]), [])
+        self.assertEqual(dead("lost", 20, []), ["lock_dead:l_pool"])
+        for i, hosts in enumerate(([], [dict(entry, worker_up=False)], [dict(entry, id="h2")],
+                                   [dict(entry, status={"caps": []})])):
+            with self.subTest(case=i):
+                self.assertEqual(dead(f"offline{i}", 10, hosts), ["lock_dead:l_pool"])
+
+        self.assertEqual(dead("skew", -5, [entry]), [])
+        self.assertEqual(dead("future", -6, [entry]), ["lock_dead:l_pool"])
+        q.pop("reg_t")
+        self.assertEqual(dead("missing", 10, [entry]), ["lock_dead:l_pool"])
 
     def test_joint_no_consumer_requires_new_board_and_suppresses_lock_dead(self):
         from labmon import joint
