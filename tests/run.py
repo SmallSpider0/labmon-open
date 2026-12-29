@@ -1975,14 +1975,15 @@ def discover_ratchet_targets(
     *,
     repo_root: Path = ROOT,
 ) -> list[str]:
-    """动态发现全套全仓棘轮（test_*ratchet*.py + test_utf8_encoding.py），确保新增棘轮自动纳入。"""
+    """动态发现全套全仓棘轮（另含架构门禁和编码检查），确保新增棘轮自动纳入。"""
     found: list[Path] = sorted(
         (p for p in tests_dir.glob("test_*ratchet*.py") if p.is_file()),
         key=lambda p: p.name,
     )
-    utf8_guard = tests_dir / "test_utf8_encoding.py"
-    if utf8_guard.is_file() and utf8_guard not in found:
-        found.append(utf8_guard)
+    for name in ("test_arch_gate.py", "test_utf8_encoding.py"):
+        guard = tests_dir / name
+        if guard.is_file():
+            found.append(guard)
     root_res = repo_root.resolve()
     targets: list[str] = []
     for path in found:
@@ -2141,7 +2142,7 @@ def build_pre_pr_steps(
                 key="ratchets",
                 title="全套全仓棘轮与 UTF-8 编码守门",
                 commands=(),
-                missing_error=f"未在 {t_dir} 下发现任何 test_*ratchet*.py 或 test_utf8_encoding.py",
+                missing_error=f"未在 {t_dir} 下发现任何棘轮或编码检查",
             )
         )
 
