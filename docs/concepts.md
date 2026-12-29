@@ -67,7 +67,7 @@
 | 55 | 服务器持有人鉴权 | `users.need_holder` | [→](concepts/fleet.md#c55) |
 | 56 | 租期到期、组内有效启动时间同步 | `health.lease_end`、`health.lease_deadline` | [→](concepts/fleet.md#c56) |
 | 57 | 持续异常推送、掉线/恢复判定 | 共用状态机 `health.alert_step` / `link_step`，组内机 `fleet.notify_tick` / `_link_accounts`，缺文件 `overview._missing_file_notices`，主机判定 `health.worker_alerts` / `_resource_hits` / `_oom_window`，采集巡检 `serve.collection_tick` / `overview.collection_notices`，摘要与回执 `health.alert_summary` / `overview._alert_notice` / `_alert_sent` | [→](concepts/fleet.md#c57) |
-| 58 | 平台操作、登录态续登、自动续租 | `fleetops.run_*`、`fleetops.auto_renew_tick` / `auto_recover_tick`、`_ignore_renew_lw` / `_auto_renew_blocked_with_i18n`（`blocked_quiet`）→ `renewAlertMeta` | [→](concepts/fleet.md#c58) |
+| 58 | 平台操作、登录态续登、自动续租 | `fleetops.run_*`、`domain.fleet_jobs`、`domain.fleet_lifecycle` | [→](concepts/fleet.md#c58) |
 | 59 | 组内服务器操作风险与二次确认 | `fleetops._risk`、`fleetops._need_ack` | [→](concepts/fleet.md#c59) |
 | 60 | 换人/换节点/开机参数校验 | `fleetboot.taken_jobs` / `job_name` / `back_port` / `pick_port` / `used_ports` / `parse_gpus` / `gpus_of_clone` / `server_gpus` / `pool_avail_gpus` / `quota_usage` / `pool_specs` / `spec_of` / `spec_name` / `specs_from_pools` / `merge_pool_rows` / `strict_spec_complete` / `check_spec` | [→](concepts/fleet.md#c60) |
 | 61 | worker 停启保活 | worker `keepalive`、`ka`、`ka_stop_for_launch` | [→](concepts/fleet.md#c61) |
@@ -76,7 +76,7 @@
 | 64 | 保活被拉起对抗检测 | worker `ka_restarted` / `ka_caller` / `ka_others` / `Worker.ka_fought` / `ka_gone` / `ka_groups_by_gpu` / `ka_groups` / `started_at` / `Worker.load_prev` | [→](concepts/fleet.md#c64) |
 | 65 | 停保活失败逐卡判定与可回收保活显存 | worker `Worker.ka_stop` / `ka_note` / `ka_stuck` | [→](concepts/fleet.md#c65) |
 | 66 | 保活看门狗冻结与解冻 | worker `watchdogs`、`freeze`、`thaw`、`Worker.watch` | [→](concepts/fleet.md#c66) |
-| 67 | 平台在途操作判定、操作交接宽限期 | `fleetops._live`、`fleetops._busy_ids` | [→](concepts/fleet.md#c67) |
+| 67 | 平台忙态与交接宽限 | `fleetops._live`、`domain.fleet_lifecycle._busy_ids` | [→](concepts/fleet.md#c67) |
 | 68 | 自用主机映射为组内台与 worker 侧平台探测状态 | `fleetboot.mine`、`fleetboot.worker_probe_state` | [→](concepts/fleet.md#c68) |
 | 69 | 服务器池类型文字 | `fKind`（overview_js/fleet.js） | [→](concepts/ui.md#c69) |
 | 70 | 人员缩写、自定义头像与账号转人员名 | 后端 `users.parse_avatar` / `set_avatar` / `clear_avatar` / `avatar_meta` / `read_avatar` / `avatars_map` / `avatar_path` | [→](concepts/access.md#c70) |
@@ -330,7 +330,7 @@
 - 2027-06-01 历史旧色板与中性灰 `#888780` 迁移兼容（`config.LEGACY_GRAY_COLOR` / `is_legacy_gray`、`config.LEGACY_PALETTE_MAP` / `migrate_palette_color`、`common.js:_LEGACY_PALETTE_MAP`）：`colors.json` 与 `disk/state.json` 迁入新色板并过冷备保留期后可删。
 - 旧跨池意图由 `_normalize_fallback` 还原作业名与尝试后缀，缺 `target_gpus` 按池上限预留，`_match_fallback` 核实后计实占；旧回迁缺原机快照时 `_retire_recovery_origin` 与 `_bound_known_id` 核实，无法核实则保留原机。旧意图与回迁结清且冷备过期后可删。
 
-- `auto_recover.json` 的失败 `tried` 记录缺 `submit_sent` 时硬熔断（`fleetops._is_submit_hard_tripped` 的 `"submit_sent" not in rec` 分支）：各节点已写新格式、旧记录滚出且已过 2027-06-01 可删。
+- `auto_recover.json` 失败的 `tried` 缺 `submit_sent` 时硬熔断（`domain.fleet_lifecycle._is_submit_hard_tripped`）。各节点已写新格式、旧记录滚出且已过 2027-06-01 可删。
 - 单池 `grab.json` 任务缺 `targets` 时归一化（`fleetgrab._normalize_task` 回退 `target_pool`/`target_spec` 补单元素 `targets`）：旧单池任务均结束并滚出 `MAX_HISTORY=100` 且已过 2027-06-01 可删。
 - 个人 Colab JSON 自动无损迁入 SQLite v5 单人池（`colab_pool.pools.ensure_migrated` 与备机只读回退 `colab_pool.pools._read_legacy_provider_state`，迁完后原 `ephemeral/users/<user>.json` 改名为 `*.migrated`）：全节点迁移完成并过冷备保留期且已过 2027-06-01 可删。
 - 旧单槽启动预约由 `colab_pool.model._restore_start_binding` 按原指令恢复执行身份，既有投递标为未知。旧预约全部结束且可恢复备份不再包含旧预约后可删。
