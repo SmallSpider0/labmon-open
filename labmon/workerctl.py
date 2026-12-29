@@ -293,6 +293,9 @@ def main():
     extract_bundle(zip_path, target_home)
     if target_home not in sys.path:
         sys.path.insert(0, target_home)
+    # 这里直接导入解包后的入口，不经过脚本的 __main__。
+    sys.dont_write_bytecode = True
+    sys.pycache_prefix = os.devnull
     if argv[:1] == ["worker"]:
         import labmon_worker as lw
         sys.argv = [os.path.join(target_home, "labmon_worker.py")] + argv[1:]
@@ -1333,7 +1336,7 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
         sh = f" --shared {shlex.quote(h['shared'][0])}" if h["shared"] and hcaps.disk_scan == "shared" else ""      # 共享盘用量由这台的 worker 统计
         sa = " --standalone" if hcaps.home[0] == "local" else ""
         # 一条连接：把 main 上已提交的 labmon_worker.py、worker/*.py 与停启保活的 ka.sh 打成 tar.gz 经标准输入送出，
-        # 先在 worker_home 下建临时目录解包（失败则清理退出、不破坏现有文件），再替换 worker/*.py、清掉已删模块与旧 __pycache__、替换 ka.sh 与入口脚本，
+        # 先在 worker_home 下建临时目录解包（失败则清理退出、不破坏现有文件），再替换 worker/*.py、清掉已删模块、替换 ka.sh 与入口脚本，
         # 最后后台拉起（--replace 让旧 worker 退出、由新进程接管任务）。后台那句单独写、不接在 cd 或 && 后面，否则 ssh 会挂到进程结束。
         # deploy="if_missing"（主服务后台自动拉起 member_auto，#224）：远端已有 labmon_worker.py 时绝不覆盖共享盘代码也不 --replace，
         # 仅在首次尚未安装时落地 main 已提交版本，彻底将常规自动拉起与管理员内网代码升级分离。
@@ -1364,7 +1367,8 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
                 f"mkdir -p {hq_home}/worker && "
                 f'for f in "$d"/worker/*.py; do [ -f "$f" ] || continue; mv "$f" {hq_home}/worker/ || exit 1; done && '
                 f'for f in {hq_home}/worker/*.py; do [ -f "$f" ] || continue; case {shlex.quote(keep)} in *" $(basename "$f") "*) ;; *) rm -f "$f";; esac; done && '
-                f"rm -rf {hq_home}/worker/__pycache__ && "
+                # 同盘旧进程可能仍在写缓存。只清理移入本次临时目录的旧缓存，改名失败不阻断安装。
+                f'{{ mv {hq_home}/worker/__pycache__ "$d/" 2>/dev/null || :; }} && '
             )
         else:
             sync_pkg = ""
@@ -1377,7 +1381,7 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
                 f'  if ! ({b64_dec} > "$d/.pkg.tgz" && tar -xzf "$d/.pkg.tgz" -C "$d" && {sync_pkg}'
                 f'mv "$d/ka.sh" {hq_home}/ka.sh && '
                 f'mv "$d/labmon_worker.py" {hq_home}/labmon_worker.py); then rm -rf "$d"; exit 1; fi\n'
-                f'  rm -rf "$d"\n'
+                f'  rm -rf "$d" 2>/dev/null || :\n'
                 f"else\n"
                 f"  cat >/dev/null\n"
                 f"fi\n"
@@ -1398,7 +1402,7 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
                 f'if ! ({b64_dec} > "$d/.pkg.tgz" && tar -xzf "$d/.pkg.tgz" -C "$d" && {sync_pkg}'
                 f'mv "$d/ka.sh" {hq_home}/ka.sh && '
                 f'mv "$d/labmon_worker.py" {hq_home}/labmon_worker.py); then rm -rf "$d"; exit 1; fi\n'
-                f'rm -rf "$d"\n'
+                f'rm -rf "$d" 2>/dev/null || :\n'
                 + old_pid +
                 f"{w} run --host {hq} --replace --daemon{sh}{sa}\n" + check
             )

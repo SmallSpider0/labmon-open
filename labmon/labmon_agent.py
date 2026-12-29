@@ -943,7 +943,11 @@ class LabmonAgent:
                             os.unlink(os.path.join(wdir, fn))
                         except OSError:
                             pass
-                shutil.rmtree(os.path.join(wdir, "__pycache__"), ignore_errors=True)
+                # 旧缓存随本次临时目录回收，不递归删除其他进程仍在写的目录。
+                try:
+                    os.rename(os.path.join(wdir, "__pycache__"), os.path.join(tmp_dir, "__pycache__"))
+                except OSError:
+                    pass
             for fname in ("ka.sh", "labmon_worker.py"):
                 src = os.path.join(tmp_dir, fname)
                 if os.path.isfile(src):
@@ -1112,7 +1116,7 @@ class LabmonAgent:
         penv["PYTHONIOENCODING"] = "utf-8"
         try:
             r = _run_child(
-                [self._effective_python(), ppath, arg],
+                [self._effective_python(), "-B", ppath, arg],
                 env=penv, timeout=60,
             )
         except (OSError, subprocess.SubprocessError):
@@ -5846,4 +5850,6 @@ def main(argv: Optional[List[str]] = None, *, ephemeral_cls=EphemeralAgent) -> i
 
 
 if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    sys.pycache_prefix = os.devnull
     raise SystemExit(main())

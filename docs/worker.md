@@ -2,6 +2,8 @@
 
 [`labmon/worker/`](../labmon/worker/) 与入口脚本 [`labmon/labmon_worker.py`](../labmon/labmon_worker.py) 一起打包部署到服务器上运行（单条 SSH 传 `worker_home/labmon_worker.py` 与 `worker_home/worker/`）。每台主机一个 worker，统一调度本机登记的所有队列：准入、公平份额、独占、临时指令与保活。仅依赖 Python 3.8 标准库，不 import 本包其余模块。
 
+同盘多机可依次部署。安装时将旧字节码缓存移入本次临时目录后清理，隔离或清理失败不影响启动。worker 前后台进程直接加载源码，不读写共享目录的字节码缓存，实验进程的 Python 设置不变。
+
 设计与依据见 [scheduler.md](scheduler.md)；工作台呈现见 [workbench.md](workbench.md)；状态字段契约见 [schema.md](schema.md)。
 
 ## 命令

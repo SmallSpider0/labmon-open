@@ -46,6 +46,7 @@ def _exchange(home: str, req: dict) -> dict:
     script = LS._REMOTE_LOCK + """
 if bad or not d or d['holder'] != me or not 0 <= now - d['renew'] < d['ttl']:
     sys.exit(3)
+sys.pycache_prefix = os.devnull
 from worker import queue
 req = json.load(sys.stdin)
 if (any(i.get("per_host") is not None for i in req.get("items", [req])) and not hasattr(queue, "_joint_limits") or
@@ -57,7 +58,7 @@ if (any(i.get("per_host") is not None for i in req.get("items", [req])) and not 
 else:
     print(json.dumps(queue.joint_update(req, me, d['renew'] + d['ttl'], clock)))
 """
-    cmd = (f"cd {CF.shell_path(home)} && LABMON_HOME=$PWD {shlex.quote(h['python'])} -c {shlex.quote(script)} "
+    cmd = (f"cd {CF.shell_path(home)} && LABMON_HOME=$PWD {shlex.quote(h['python'])} -B -c {shlex.quote(script)} "
            f"{shlex.quote('./' + LS.FILE)} {shlex.quote(LS.ident())} joint {LS.TTL}")
     rc, out = W.ssh(h, cmd, json.dumps(req), timeout=LS.TIMEOUT)
     if rc:
