@@ -1956,9 +1956,11 @@ function colabExpireInfo(expireAt, nowSec, lot) {
   if (!expireAt || typeof expireAt !== "string") return null;
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(expireAt.trim());
   if (!m) return null;
-  const target = new Date(+m[1], +m[2] - 1, +m[3], 23, 59, 59).getTime() / 1000;
-  const days = Math.floor((target - (nowSec || Date.now() / 1000)) / 86400);
   const isMonthly = !!(lot && lot.sub && lot.expiry_mode === "monthly");
+  const target = isMonthly && lot.exp != null && Number.isFinite(Number(lot.exp))
+    ? Number(lot.exp)
+    : new Date(+m[1], +m[2] - 1, +m[3], 23, 59, 59).getTime() / 1000;
+  const days = Math.floor((target - (nowSec || Date.now() / 1000)) / 86400);
   const what = lot ? t(lot.sub ? (isMonthly ? "common.cu_lot_monthly" : "common.cu_lot_sub") : "common.cu_lot_est", {cu: lot.cu}) : "";
   const src = lot && lot.sub
     ? (isMonthly

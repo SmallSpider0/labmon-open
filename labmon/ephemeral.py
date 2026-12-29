@@ -4197,7 +4197,8 @@ def colab_budget_text(b: dict, t: float) -> str:
     if nl:
         tag = "（手填）" if nl["pre"] else ""
         approx = "" if nl.get("sub") else "约 "
-        s += f"；最近一批{approx}{nl['cu']:g} CU {nl['exp_date']} 到期{tag}"
+        exp_lbl = "重置" if nl.get("expiry_mode") == "monthly" else "到期"
+        s += f"；最近一批{approx}{nl['cu']:g} CU {nl['exp_date']} {exp_lbl}{tag}"
     return s
 
 

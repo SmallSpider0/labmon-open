@@ -1252,8 +1252,12 @@ module.exports = function register(ctx) {
     // 确认按月重置批次文案显示「重置」而非「到期」
     const monthlyLots = run(C, 'colabLotsHtml({lots: [{cu: 1500, exp: 1893456000, exp_date: "2030-01-01", pre: false, sub: true, grant_date: "2029-12-01", expiry_mode: "monthly"}], showSingle: true}, 1892592000)');
     has(monthlyLots, "2030-01-01 重置", "按月重置批次应显示重置而非到期");
-    const monthlyTip = run(C, 'colabExpireInfo(null, 1892592000, {cu: 1500, exp_date: "2030-01-01", pre: false, sub: true, grant_date: "2029-12-01", expiry_mode: "monthly"}).text');
+    const monthlyTip = run(C, 'colabExpireInfo(null, 1892592000, {cu: 1500, exp: 1893456000, exp_date: "2030-01-01", pre: false, sub: true, grant_date: "2029-12-01", expiry_mode: "monthly"}).text');
     has(monthlyTip, "2030-01-01 重置", "按月重置到期提醒应显示重置而非到期");
+    // 临近零点重置（剩 12 小时）应按服务端 lot.exp 算为 days=0（红色今日重置），与 colabLotsHtml 一致
+    const monthlyZeroExp = run(C, 'colabExpireInfo(null, 1893412800, {cu: 1500, exp: 1893456000, exp_date: "2030-01-01", pre: false, sub: true, grant_date: "2029-12-01", expiry_mode: "monthly"})');
+    ok(monthlyZeroExp.level === "bad" && monthlyZeroExp.text.includes("今日重置"),
+      "按月重置临近零点应按 lot.exp 显示红色今日重置：" + JSON.stringify(monthlyZeroExp));
     // 令牌轮换应走 rotate（读 configured=true）
     for (const [act, action] of [["tok-issue", "rotate"], ["tok-revoke", "revoke"]]) {
       await run(C, `colabEditAct("${act}")`);
