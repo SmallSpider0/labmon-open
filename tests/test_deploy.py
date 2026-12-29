@@ -1510,7 +1510,7 @@ class SmokeTest(LargeTest):
 
     def test_external_assets_site_and_page_check(self):
         """#460：smoke.js 与 deploy.page_check 兼容 HTTP 外链静态资源模式（assets/<name>）。"""
-        from labmon import collect as C
+        from labmon import collect as C, web_assets
         ov = json.loads((self.site / "overview.json").read_text())
         rec = (self.site / "records.json").read_bytes()
         assets = C.static_assets()
@@ -1541,7 +1541,7 @@ class SmokeTest(LargeTest):
         self.assertTrue(any(p.startswith("/assets/common.") for p in seen), seen)
         self.assertTrue(any(p.startswith("/assets/overview.") for p in seen), seen)
         self.assertTrue(any(p.startswith("/assets/page.") for p in seen), seen)
-        for mod in C._LAZY_OVERVIEW_MODULES:
+        for mod in web_assets._LAZY_OVERVIEW_MODULES:
             self.assertTrue(any(p.startswith(f"/assets/{mod}.") for p in seen), (mod, seen))
 
     def test_smoke_http_external_assets_renders_lazy_routes(self):

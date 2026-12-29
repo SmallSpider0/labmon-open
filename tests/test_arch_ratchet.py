@@ -61,7 +61,7 @@ CLIENT_ROOTS = frozenset({
     "labmon.cli_contract", "labmon.cli_format", "labmon.cli_notice", "labmon.project_contract", "labmon.reply_contract",
 })
 SERVER_ONLY = frozenset("labmon." + name for name in (
-    "serve", "api", "collect", "overview", "backup", "deploy", "service", "users", "projects",
+    "serve", "api", "collect", "web_assets", "overview", "backup", "deploy", "service", "users", "projects",
     "workerctl", "queuectl", "waits", "fleet", "fleetops", "fleetview", "fleetboot", "pool", "agent",
     "platform", "lease", "lan", "probe", "maintenance", "maint", "hostmaint", "announcements",
     "colabpool", "colab_pool", "link", "diag", "escalate", "hostcheck", "labmon_agent",

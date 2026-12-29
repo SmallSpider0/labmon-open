@@ -68,7 +68,7 @@ git clone -b main /tmp/labmon-main.bundle ~/labmon && git -C ~/labmon remote rem
 看板需要登录：下面的 `curl` 都带部署令牌（`-H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)"`）。
 
 看板服务那份 checkout 前进本身就是部署的一部分（远端模式是 dashboard-host 上的 `~/labmon` 快进：它只放 main、不连 GitHub，只收部署传来的 bundle；本机模式是主 checkout 的 `git pull`）：
-一落地，后台采集下一轮就用新模板出页面（`collect.write_page` 每次从磁盘读），续租收尾、借用、看板自动拉起与 `POST /api/worker/start` 推上去的也都是新 worker（`workerctl.committed` 读那份 checkout 的 main）。
+后台导出与 HTTP 渲染共用 `web_assets` 的资源快照，2 秒复检窗口到期后首次访问时检查源文件，有变化才重建。续租收尾、借用、看板自动拉起与 `POST /api/worker/start` 推送新 worker（`workerctl.committed` 读取该 checkout 的 main）。
 所以前进之前先确认没有平台操作，前进之后紧接着重启，中间不停（远端模式下服务端收 bundle 时自己查、自己等）。下面的命令先设好这两个（本机模式括号里写了不同处）：
 
 ```bash

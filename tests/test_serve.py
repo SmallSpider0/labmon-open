@@ -7383,7 +7383,7 @@ class UiVersionHeader559Test(MediumTest):
         self.assertRegex(v1, r"^[0-9a-f]{12}$")
         self.assertEqual(v1, C.ui_version())
         # 仅覆盖前端静态资源与页面模板，不含 .py 后端文件
-        srcs = C._asset_sources()
+        srcs = C._pages._asset_sources()
         self.assertTrue(all(p.suffix in (".html", ".js", ".css") or (p.suffix == ".json" and p.parent.parent == C.HERE / "locales") for p in srcs))
         self.assertIn(C.HERE / "common.js", srcs)
         self.assertIn(C.HERE / "overview.html", srcs)
@@ -7394,12 +7394,12 @@ class UiVersionHeader559Test(MediumTest):
             f2 = Path(td) / "b.html"
             f1.write_text("console.log(1);", encoding="utf-8")
             f2.write_text("<p>v1</p>", encoding="utf-8")
-            h1 = C._compute_ui_version([f1, f2])
-            h2 = C._compute_ui_version([f1, f2])
+            h1 = C._pages._compute_ui_version([f1, f2])
+            h2 = C._pages._compute_ui_version([f1, f2])
             self.assertEqual(h1, h2)
             self.assertRegex(h1, r"^[0-9a-f]{12}$")
             f1.write_text("console.log(2);", encoding="utf-8")
-            h3 = C._compute_ui_version([f1, f2])
+            h3 = C._pages._compute_ui_version([f1, f2])
             self.assertNotEqual(h1, h3)
 
     def test_ui_version_header_on_authed_200_304_and_omitted_when_unauthed(self):

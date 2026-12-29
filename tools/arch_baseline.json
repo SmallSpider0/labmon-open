@@ -117,7 +117,7 @@
     "labmon/colab_pool/views.py": 2793,
     "labmon/colab_relay.py": 890,
     "labmon/colab_vm_guard.py": 906,
-    "labmon/collect.py": 6333,
+    "labmon/collect.py": 5823,
     "labmon/config.py": 4171,
     "labmon/deploy.py": 951,
     "labmon/disk.py": 2728,

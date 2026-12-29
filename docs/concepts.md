@@ -177,7 +177,7 @@
 | 165 | 组内 GPU 负载归类与按路径归人 | `fleet.classify`、`fleet.mark_keepalive`、`disk.whose` | [→](concepts/fleet.md#c165) |
 | 166 | 进程脚本解析 | `worker.pure.script_arg`、`ka.sh` `ka_procs` | [→](concepts/fleet.md#c166) |
 | 167 | 固定配色分配 | `config.PALETTE`、`config.PRIMARY_PALETTE_SIZE` | [→](concepts/ui.md#c167) |
-| 168 | 页面渲染、数据注入与模块静态资源 | `collect.render_page`、`collect.static_assets` | [→](concepts/ui.md#c168) |
+| 168 | 页面渲染、数据注入与模块静态资源 | `web_assets.WebAssets.render_page`、`web_assets.WebAssets.static_assets` | [→](concepts/ui.md#c168) |
 | 169 | 页面租期文字与剩余时间格式化 | `leaseLeft`、`leaseSoon`、`leaseRem`、`leaseText` | [→](concepts/ui.md#c169) |
 | 170 | 悬停提示与双页 KPI 明细抽屉 | `TIP` / `placeTip` / `viewBand` / `showTip` / `pinTip` / `flashTip` / `hideTip` / `tipCheck` / `tipBind` | [→](concepts/ui.md#c170) |
 | 171 | 工作台导航 | `isAdminView`（common.js）、`navModel` / `addHostItem` / `canAddHost` / `tabbarDefaults` / `tabbarCatalog` / `tabbarSlots` / `tabbarEditAct` / `projPop` | [→](concepts/ui.md#c171) |
@@ -208,7 +208,7 @@
 | 196 | GPU 竖柱阵列（组内页）与全站唯一主机卡片 | `gpuTiles`、唯一主机卡 `hostCard` + `hostGpuBlock` | [→](concepts/ui.md#c196) |
 | 197 | worker 跨平台薄 OS 适配层 | `worker.pure.is_abs_path`、`norm_path`、`worker.osutil` | [→](concepts/worker.md#c197) |
 | 198 | 出站 HTTPS Agent 通道 | `agent.start_guide`、`labmon_agent.main` / `_install_service`、`config.TRANSPORT_MODES` / `host_transport` / `is_agent` / `share_host`、`labmon_agent._prefer_console_python` / `_run_child` | [→](concepts/worker.md#c198) |
-| 199 | HTTP 缓存与项目投影 | `collect.static_assets`、`collect.render_page`、`domain.project_view` | [→](concepts/core.md#c199) |
+| 199 | HTTP 缓存与项目投影 | `web_assets.WebAssets.static_assets`、`web_assets.WebAssets.render_page`、`domain.project_view` | [→](concepts/core.md#c199) |
 | 200 | 看板内嵌两层使用说明 | `overview_js/help.js`（`helpTip`） | [→](concepts/ui.md#c200) |
 | 201 | 前端版本指纹与长驻页面安全自动刷新 | `config.UI_VERSION_HEADER` | [→](concepts/ui.md#c201) |
 | 202 | 共享队列：逻辑身份、逐行认领 | `worker.pure.ROOM_JOB`、`queuectl.py`、`worker.queue.claim_try` / `joint_current` / `settle` | [→](concepts/pool.md#c202) |

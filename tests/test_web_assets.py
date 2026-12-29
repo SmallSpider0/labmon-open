@@ -1,0 +1,254 @@
+"""页面构建器的依赖边界、快照发布与离线渲染契约。"""
+import ast
+import copy
+import importlib.util
+import json
+import sys
+from pathlib import Path
+from unittest import mock
+
+from labmon import collect, i18n, state, web_assets as web
+from labmon.worker import pure
+from tests import fixtures
+from tests.sizes import SmallTest
+
+
+class WebAssetsTest(SmallTest):
+    def setUp(self):
+        self.meta = web.WebMeta(
+            (("done", "完成", "ok"),), "待处理",
+            [{"k": "disk", "label": "磁盘", "desc": "<容量>"}],
+            [{"key": "alert", "enabled": True}],
+        )
+        self.storage = mock.Mock(side_effect=lambda data, now: {**data, "storage": {"at": now}})
+        self.hold = mock.Mock(side_effect=lambda job: {**job, "hold": True})
+        self.pages = web.WebAssets(lambda: self.meta, self.hold, self.storage)
+
+    def test_import_boundary(self):
+        tree = ast.parse(Path(web.__file__).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertIn(alias.name.split(".")[0], sys.stdlib_module_names)
+            elif isinstance(node, ast.ImportFrom):
+                if not node.level:
+                    self.assertIn(node.module.split(".")[0], sys.stdlib_module_names)
+                else:
+                    self.assertEqual(node.level, 1)
+                    modules = [node.module] if node.module else [a.name for a in node.names]
+                    self.assertLessEqual(set(modules), {"i18n", "state", "worker.pure"})
+
+    def test_import_has_no_build_io(self):
+        spec = importlib.util.spec_from_file_location("labmon._web_test", web.__file__)
+        module = importlib.util.module_from_spec(spec)
+        fail = AssertionError("导入或初始化时读取了页面资源")
+        with mock.patch.object(Path, "open", side_effect=fail), \
+                mock.patch.object(Path, "glob", side_effect=fail), \
+                mock.patch.object(state, "file_sig", side_effect=fail):
+            spec.loader.exec_module(module)
+            cb = mock.Mock(side_effect=fail)
+            pages = module.WebAssets(cb, cb, cb)
+        cb.assert_not_called()
+        self.assertIsNone(pages._ASSET_CACHE)
+
+    def test_collect_exports(self):
+        for name in (
+            "asset_snapshot", "asset_sig", "static_assets", "ui_version",
+            "render_page_raw", "render_page", "write_page", "render",
+            "_py_consts", "_read_pkg_js", "_normalize_overview_waiting",
+        ):
+            with self.subTest(name=name):
+                method = getattr(collect, name)
+                self.assertIs(method.__self__, collect._pages)
+                self.assertIs(method.__func__, getattr(web.WebAssets, name))
+        for name in ("fill", "fill_raw", "pwa_manifest", "pwa_icon_png"):
+            self.assertIs(getattr(collect, name), getattr(web, name))
+        for name in ("_ASSET_CACHE", "_ASSET_LOCK", "_asset_clock", "_ASSET_CHECK_S"):
+            self.assertFalse(hasattr(collect, name))
+            self.assertTrue(hasattr(collect._pages, name))
+        self.assertEqual(collect._pages.HERE, Path(web.__file__).resolve().parent)
+
+    def test_source_inventory_and_order(self):
+        root = self.pages.HERE
+        expected = [root / name for name in ("overview.html", "overview.css", "page.html", "page.css")]
+        for lang in i18n.SUPPORTED_LANGS:
+            expected.extend(sorted((root / "locales" / lang).glob("*.json")))
+        expected.extend([root / "login.html", root / "common.js"])
+        for directory in ("page_js", "overview_js"):
+            expected.extend(sorted((root / directory).glob("*.js")))
+        self.assertEqual(self.pages._asset_sources(), expected)
+
+    def test_script_read_order_and_cache_lifetime(self):
+        expected = ["common.js"]
+        for template in ("overview.html", "page.html"):
+            html = (self.pages.HERE / template).read_text(encoding="utf-8")
+            expected.extend(web._JS_SLOT.findall(html))
+        order = list(dict.fromkeys(expected))
+        with mock.patch.object(self.pages, "_read_pkg_js", wraps=self.pages._read_pkg_js) as read, \
+                mock.patch.object(web, "_light_minify", side_effect=lambda text, ext: text), \
+                mock.patch.object(web.gzip, "compress", return_value=b""):
+            first = self.pages._build_static_assets()
+            self.assertEqual(read.call_args_list, [mock.call(rel) for rel in order])
+            read.reset_mock()
+            self.meta = self.meta._replace(pending="重新读取")
+            second = self.pages._build_static_assets()
+            self.assertEqual(read.call_args_list, [mock.call(rel) for rel in order])
+        self.assertNotEqual(first.ui_version, second.ui_version)
+        self.assertNotEqual(first.inline["page.html"], second.inline["page.html"])
+        self.assertIn("重新读取", second.inline["page.html"])
+
+    def test_metadata_slots(self):
+        constants = self.pages._py_consts()
+        self.assertEqual({k: json.loads(v) for k, v in constants.items()}, {
+            "report_triage": {"statuses": [["done", "完成", "ok"]], "pending": "待处理"},
+            "feature_meta": self.meta.features,
+            "push_cats": self.meta.push_cats,
+            "wait_states": pure.wait_states_meta(),
+        })
+        src = self.pages._inline_js("/*__JS:common.js__*/")
+        self.assertNotIn("/*__PY:", src)
+        self.assertIn(r"\u003c容量>", src)
+        self.assertIn("待处理", src)
+
+    def test_version_inputs(self):
+        root = fixtures.mkdtemp(self)
+        self.pages.HERE = root
+        file = root / "source"
+        file.write_bytes(b"a\r\n")
+        version = self.pages._compute_ui_version([file])
+        file.write_bytes(b"a\n")
+        self.assertNotEqual(self.pages._compute_ui_version([file]), version)
+        file.write_bytes(b"a\r\n")
+        self.assertEqual(self.pages._compute_ui_version([file]), version)
+        for name in ("PAGE_I18N_SCOPES", "LOGIN_COMMON_KEYS", "CANONICAL_KEYS"):
+            with self.subTest(name=name), mock.patch.object(i18n, name, {}):
+                self.assertNotEqual(self.pages._compute_ui_version([file]), version)
+        self.meta = self.meta._replace(pending="等待")
+        self.assertNotEqual(self.pages._compute_ui_version([file]), version)
+
+    def _snapshot(self):
+        template = "<title>labmon</title>/*__DATA__*/null|/*__ME__*/null"
+        bundle = web._AssetBundle(
+            {}, {("page.html", "en"): "__LABMON_ASSET_PREFIX__" + template}, "old",
+            {"page.html": template, "overview.html": template, "login.html": template},
+        )
+        return web.AssetSnapshot(((1, 2, 3),), bundle, 0.0)
+
+    def test_shell_snapshot_identity(self):
+        old = self._snapshot()
+        with mock.patch.object(self.pages, "asset_snapshot", side_effect=AssertionError("重复读取快照")):
+            self.assertIs(self.pages.asset_sig(old), old.sig)
+            rendered = self.pages.render_page_raw(
+                "page.html", '{"a":1}', asset_prefix="../", snapshot=old, lang="en",
+            )
+        self.assertEqual(rendered, '../<title>labmon</title>{"a":1}|/*__ME__*/null')
+
+    def test_failed_refresh_keeps_old_bundle(self):
+        old = self._snapshot()
+        self.pages._ASSET_CACHE = old
+        with mock.patch.object(self.pages, "_source_sig", return_value=(None,)), \
+                mock.patch.object(self.pages, "_build_static_assets", side_effect=FileNotFoundError) as build:
+            self.assertIs(self.pages.asset_snapshot(), old)
+            build.assert_called_once_with()
+        self.assertIs(self.pages._ASSET_CACHE, old)
+        self.assertFalse(self.pages._ASSET_LOCK.locked())
+
+    def test_changed_during_build(self):
+        old = self._snapshot()
+        for current in (old, None):
+            self.pages._ASSET_CACHE = current
+            with mock.patch.object(self.pages, "_source_sig", side_effect=[(None,), ((4, 5, 6),)]), \
+                    mock.patch.object(self.pages, "_build_static_assets", return_value=old.bundle._replace(ui_version="new")):
+                if current is None:
+                    with self.assertRaisesRegex(RuntimeError, "构建期间"):
+                        self.pages.asset_snapshot()
+                else:
+                    self.assertIs(self.pages.asset_snapshot(), old)
+            self.assertIs(self.pages._ASSET_CACHE, current)
+            self.assertFalse(self.pages._ASSET_LOCK.locked())
+
+    def test_cold_start_failure(self):
+        self.pages.HERE = fixtures.mkdtemp(self)
+        with self.assertRaises(FileNotFoundError):
+            self.pages.asset_snapshot()
+        self.assertIsNone(self.pages._ASSET_CACHE)
+        self.assertFalse(self.pages._ASSET_LOCK.locked())
+
+    def test_offline_normalization(self):
+        status = {
+            "waiting": [{"ngpu": 3}],
+            "running": [{"name": "a"}],
+            "external": [{"name": "b"}],
+        }
+        data = {
+            "hosts": [{"status": status}],
+            "pool": {"pools": [{"queue": {"items": [{"ngpu": 2}]}}]},
+        }
+        before = copy.deepcopy(data)
+        out = self.pages._normalize_overview_waiting(data)
+        normalized = out["hosts"][0]["status"]
+        for key in ("running", "external"):
+            self.assertIs(normalized[key][0]["hold"], True)
+        self.assertEqual(self.hold.call_count, 2)
+        queue = out["pool"]["pools"][0]["queue"]["items"]
+        for row, count in ((normalized["waiting"][0], 3), (queue[0], 2)):
+            self.assertEqual(row["gpu_n"], count)
+            self.assertEqual(row["state"], pure.wait_state({"ngpu": count}))
+        self.assertEqual(data, before)
+
+    def test_storage_offline_only(self):
+        data = {"generated": 123}
+        with mock.patch.object(self.pages, "render_page_raw", side_effect=lambda tpl, raw, **kw: raw):
+            for tpl in ("page.html", "login.html"):
+                self.pages.render_page(tpl, data)
+            for prefix in ("", "assets/"):
+                self.pages.render_page("overview.html", data, asset_prefix=prefix)
+            self.storage.assert_not_called()
+            out = self.pages.render_page("overview.html", data)
+        self.storage.assert_called_once_with(data, 123)
+        self.assertEqual(json.loads(out)["storage"], {"at": 123})
+        self.assertEqual(data, {"generated": 123})
+
+    def test_data_me_escape(self):
+        value = '中文</script><!--&>"'
+        with mock.patch.object(self.pages, "asset_snapshot", return_value=self._snapshot()):
+            html = self.pages.render_page("page.html", {"v": value}, title="标题<&>")
+        self.assertTrue(html.startswith("<title>标题&lt;&amp;&gt;</title>"))
+        data, me = web.fill(html, "ME", [value]).split("</title>")[1].split("|")
+        self.assertEqual(json.loads(data), {"v": value})
+        self.assertEqual(json.loads(me), [value])
+        for text in (data, me):
+            self.assertNotIn("<", text)
+            self.assertIn(r"\u003c/script>", text)
+        for key in ("DATA", "ME"):
+            slot = f"/*__{key}__*/null"
+            self.assertEqual(web.fill_raw(slot * 2, key, '"<"'), r'"\u003c"' + slot)
+
+    def test_write_page_atomic(self):
+        root = fixtures.mkdtemp(self)
+        target = root / "index.html"
+        data = {"title": "测试"}
+        with mock.patch.object(self.pages, "asset_snapshot", return_value=self._snapshot()), \
+                mock.patch.object(web, "write_atomic", wraps=state.write_atomic) as write:
+            result = self.pages.render(data, root)
+            expected = self.pages.render_page("page.html", data, "测试")
+        self.assertEqual(result, target)
+        write.assert_called_once_with(target, expected)
+        self.assertEqual(target.read_bytes(), expected.encode("utf-8"))
+
+    def test_preview_build(self):
+        from tests.pages import preview
+        root = fixtures.isolated(self, primary=True)
+        out = root / "preview"
+        ids = preview.build(out, who=preview.accounts("admin"))
+        self.assertTrue(ids)
+        for page in (out / "index.html", out / "p" / ids[0] / "index.html"):
+            source = page.read_text(encoding="utf-8")
+            self.assertNotIn("/*__DATA__*/null", source)
+            self.assertNotIn("/*__ME__*/null", source)
+            self.assertIn("boss", source)
+        login = (out / "login.html").read_text(encoding="utf-8")
+        self.assertNotIn("/*__LOGIN_COMMON__*/", login)
+        self.assertIn("<script>", login)
+        self.assertEqual((out / "manifest.webmanifest").read_bytes(), web.pwa_manifest())
+        self.assertEqual((out / "apple-touch-icon.png").read_bytes(), web.pwa_icon_png())
