@@ -38,7 +38,7 @@ SCRIPT = re.compile(r"<script>(.*?)</script>", re.S)
 def _node(args, *, timeout=30, **kwargs):
     with acquire_heavy_node_lock():
         return subprocess.run(
-            [NODE, *args], env=node_env_with_heap_limit(os.environ), timeout=scale_timeout(timeout),
+            [NODE, *args], env=node_env_with_heap_limit(os.environ, default_mb=3072), timeout=scale_timeout(timeout),
             capture_output=True, text=True, encoding="utf-8", **kwargs,
         )
 
