@@ -116,10 +116,11 @@ from concurrent.futures import CancelledError
 from contextlib import ExitStack, nullcontext, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable, Literal, NamedTuple, Protocol, Sequence, TypeVar, TypedDict, cast, overload
+from typing import TYPE_CHECKING, Any, Iterable, Literal, NamedTuple, Protocol, Sequence, TypeVar, cast, overload
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import host_series as HS
+from . import http_project_views, http_views
 from . import agent as AG
 from . import backup as BK
 from . import borrow as B
@@ -185,18 +186,6 @@ if TYPE_CHECKING:
 
     class _Guard(Protocol):
         def __call__(self, host: str | None = None) -> None: ...
-
-    class _Filters(TypedDict):
-        host: str | None
-        who: str | None
-        q: str | None
-        since: float
-        view: str | None
-        to: str | None
-        ncat: str | None
-        nres: str | None
-        pending: bool
-        see: Callable[[dict], bool]
 
 OFFLINE = "本机不在内网：平台与各服务器都连不上，回到内网再操作"
 MIN_GAP = 10                   # 两次“立即采集”至少相隔这么多秒，更频繁的请求直接返回现有快照（页面改了配置后的那次除外）
@@ -435,121 +424,65 @@ def _overview_packed(who: U.Ident, overview: Overview | None = None, *, need: _S
     return _overview_packed_with_ident(who, overview, need=need, admin=admin)[0]
 
 
-def _project_scope(viewer: U.Ident, pid: str) -> tuple:
-    """展示版本不包含凭据、全局队列代次或其他账号的变化。"""
-    return viewer.name, viewer.role, viewer.lang, sorted(viewer.scopes), U.owner_of(pid), CLP.viewer_pools_sig(viewer)[1:]
+def _responses() -> http_views.Responses:
+    return http_views.Responses(
+        state_dir, file_sig, _now, _vis_cache_parts, _ver_cache_load, _pack_response, _storage_response, U.observation,
+    )
+
+
+def _view_deps() -> http_views.ViewDeps:
+    caches = http_views.QueryCaches(
+        (_DISK_DETAIL_CACHE, _DISK_DETAIL_CACHE_MAX), (_OVERVIEW_OCC_CACHE, _OVERVIEW_OCC_CACHE_MAX),
+        (_HOST_SERIES_CACHE, _HOST_SERIES_CACHE_MAX), (_POOL_SERIES_CACHE, _POOL_SERIES_CACHE_MAX),
+        (_POOL_QUEUE_CACHE, _POOL_QUEUE_CACHE_MAX), (_RECORDS_CACHE, _RECORDS_CACHE_MAX),
+    )
+    return http_views.ViewDeps(
+        _responses(), caches, snapshot, ConfigError, DB.usage_rev,
+        http_views.Disk(A.my_disk, A.disk_query_params, A.disk_query, DK._f, U.view_disk),
+        http_views.Occupancy(U.occ_days, U._occ_now, U.occ_needs_usage, U.view_occ),
+        http_views.Series(HOST_SERIES_PATH, POOL_SERIES_PATH, POOL_QUEUE_PATH,
+                          PO.POOL_QUEUE_ITEMS_MAX, PO.POOL_QUEUE_PAGE_LIMIT_MAX, HS.series_signature,
+                          list_pools, PO.user_pools, U.view_host_series, U.view_pool_series, U.view_pool_queue),
+        http_views.Records(RECORD_VIEWS, records, records_sig, U.record_filter, U.event_view),
+    )
+
+
+def _project_view_deps() -> http_project_views.ProjectDeps:
+    caches = http_project_views.ProjectCaches(
+        _ver_cache_get, _ver_cache_put, _perm_sig, _packed_raw,
+        (_PROJ_VIEW_CACHE, _PROJ_VIEW_CACHE_MAX), (_PROJ_SNAP_CACHE, _PROJ_SNAP_CACHE_MAX),
+        (_EVENTS_RESP_CACHE, _EVENTS_RESP_CACHE_MAX), (_HTML_CACHE, _HTML_CACHE_MAX),
+    )
+    view = http_project_views.Projection(
+        U.owner_of, U.read_viewer, U.project_permissions, U.need_project_read,
+        CLP.viewer_pools_sig, CLP.filter_project_snapshot_for_viewer, C.localize_alert,
+        AN.announcements_view, AN.cache_sig, C.project_revisions, project_lite_projection,
+        C.PROJECT_JOB_STATES, ES.rows, PJ.ver_of,
+    )
+    assets = http_project_views.Assets(C.asset_snapshot, C.asset_sig, C.render_page_raw, C.fill_raw)
+    return http_project_views.ProjectDeps(_responses(), caches, view, assets, _project_projection, _proj_snap_entry,
+                                          _proj_event_hosts, project_events_sig, proj_events)
 
 
 def _project_projection(snap: dict, viewer: U.Ident, pid: str) -> dict:
-    """在线项目页与 JSON 共用的查看者视图，基础快照只读。"""
-    view = CLP.filter_project_snapshot_for_viewer(snap, U.read_viewer(viewer, "all"))
-    view.update(U.project_permissions(viewer, pid))
-    if isinstance(view.get("alerts"), list):
-        view["alerts"] = [C.localize_alert(a, viewer.lang) if isinstance(a, dict) else a for a in view["alerts"]]
-    view.pop("announcements_all", None)
-    view.update(AN.announcements_view(viewer, _now()))
-    view = U.observation(view)
-    C.project_revisions(view, base=snap, scope=_project_scope(viewer, pid))
-    return view
+    return http_project_views.project_projection(_project_view_deps(), snap, viewer, pid)
 
 
 def _project_jobs(view: dict, query: dict) -> dict:
-    """先筛选再定位。定位与分页共用明细表顺序，等序项沿用快照次序。"""
-    lane, group, status = query.get("lane"), query.get("group"), query.get("status")
-    term = query.get("q", "").casefold()
-    offset, limit = query["offset"], query["limit"]
-    rows = []
-    for j in view["jobs"]:
-        if (lane and j.get("lane") != lane) or (group and j.get("group") != group):
-            continue
-        if status == "active":
-            if j.get("status") == "done":
-                continue
-        elif status and status != "all" and j.get("status") != status:
-            continue
-        if term and not any(term in str(j.get(k) or "").casefold() for k in
-                            ("id", "cmd", "command", "reason", "fail_reason", "last_line", "artifact_dir")):
-            continue
-        rows.append(j)
-    order = {"running": 0, "failed": 1, "queued": 2, "done": 4}
-    rows.sort(key=lambda j: (order.get(j.get("status"), 3), -(j.get("end_ts") or 0) if j.get("status") == "done" else 0))
-    index = None
-    if "focus_id" in query:
-        focus = query["focus_lane"], query["focus_id"]
-        index = next((i for i, j in enumerate(rows) if (j.get("lane"), j.get("id")) == focus), None)
-        if index is not None:
-            offset = index // limit * limit
-    rev = view["revisions"]["jobs"]
-    return dict(jobs_rev=rev, total=len(rows), offset=offset, limit=limit, has_more=offset + limit < len(rows),
-                items=rows[offset:offset + limit], focus_index=index, rev_mismatch="rev" in query and query["rev"] != rev)
+    return http_project_views._project_jobs(view, query)
 
 
 def _project_resources(view: dict) -> dict:
-    """曲线只附主机标识与显示名，瞬时读数仍从首屏读取。"""
-    hosts = [{k: h[k] for k in ("id", "label") if k in h} for h in view.get("hosts") or []]
-    return dict(resources_rev=view["revisions"]["resources"], hosts=hosts, history=view.get("history") or [],
-                history_step=view.get("history_step"), util_hourly=view.get("util_hourly") or {}, cpu_hourly=view.get("cpu_hourly") or {})
+    return http_project_views._project_resources(view)
+
+
+def _project_jobs_query(qs: dict[str, list[str]]) -> dict:
+    return http_project_views._project_jobs_query(_project_view_deps(), qs)
 
 
 def _proj_snap_entry(proj: "Project", viewer: U.Ident, *, kind: str = "snapshot.json",
                      query: dict | None = None) -> tuple[U.Ident, _Packed | None, str | None]:
-    """按当前项目归属、权限、池、公告和语言复核，返回最新身份及同一投影的响应和标题。"""
-    path = proj.out / "snapshot.json"
-    pending: list[dict] = []
-    pending_sig: tuple = ()
-
-    def _view_version(u: U.Ident) -> tuple:
-        return (file_sig(path), u.lang, _perm_sig(who=u, include_queue=True), U.owner_of(proj.id),
-                u.scopes, AN.cache_sig(u), pending_sig)
-
-    def _parts(u: U.Ident) -> tuple[tuple, tuple] | None:
-        nonlocal pending, pending_sig
-        U.need_project_read(u, proj.id)
-        pending = ES.rows(proj.out, only_open=True)
-        # 待办字段均为标量，补推只改投递结果也要刷新快照。
-        pending_sig = tuple(tuple(item.items()) for item in pending)
-        version = _view_version(u)
-        if version[0] is None:
-            return None
-        # 分页条件放入版本，同一查看者翻页只覆盖上一页。
-        key = (str(path), u.name, u.role, u.lang, u.view_scope, kind)
-        return key, (*version, tuple(query.items()) if query else None)
-
-    def _build(u: U.Ident) -> tuple[_Packed, str | None] | None:
-        vkey = (str(path), u.name, u.role, u.lang, u.view_scope)
-        vver = _view_version(u)
-        if vver[0] is None:
-            return None
-        view = _ver_cache_get(_PROJ_VIEW_CACHE, vkey, vver)
-        if view is None:
-            snap = proj.snapshot()
-            if not snap:
-                return None
-            try:
-                view = _project_projection(dict(snap, escalations=pending), u, proj.id)
-            except ValueError:
-                # 已解析但无法投影的快照同样不可用，绝不将基础数据打包下发。
-                return None
-            if _view_version(u) == vver:
-                _ver_cache_put(_PROJ_VIEW_CACHE, vkey, vver, view, _PROJ_VIEW_CACHE_MAX)
-        payload = view
-        tag = None
-        if kind == "lite":
-            payload = project_lite_projection(view)
-        elif kind in ("jobs.json", "resources.json"):
-            payload = dict(id=proj.id, generated=view.get("generated"), content_rev=view["content_rev"], **U.project_permissions(u, proj.id))
-            if kind == "jobs.json":
-                assert query is not None
-                payload.update(_project_jobs(view, query))
-            else:
-                payload.update(_project_resources(view))
-                # 资源条件请求只验证曲线，心跳及其他分区的变化不触发重传。
-                tag = PJ.ver_of(repr((proj.id, _project_scope(u, proj.id), payload["resources_rev"])))
-        raw = json.dumps(U.observation(payload), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        return _pack_response(raw, etag_base=tag, weak=tag is not None), view.get("title") or None
-
-    result, fresh = _ver_cache_load(_PROJ_SNAP_CACHE, _PROJ_SNAP_CACHE_MAX, viewer, _parts, _build, need="read")
-    return (fresh, *result) if result is not None else (fresh, None, None)
+    return http_project_views.proj_snap_entry(_project_view_deps(), proj, viewer, kind=kind, query=query)
 
 
 def _compressible(ctype: str) -> bool:
@@ -1876,45 +1809,6 @@ def _gunzip_limited(raw: bytes, limit: int) -> bytes:
     return bytes(out)
 
 
-def _queue_page(qs: dict[str, list[str]], default: int, maximum: int, *, clamp: bool = False, strict: bool = False) -> tuple[int, int]:
-    """项目明细严格校验，两个池沿用原来的上下限处理。"""
-    def number(name: str, fallback: int, minimum: int) -> int:
-        values = qs.get(name)
-        if values is None:
-            return fallback
-        if len(values) != 1 or (strict and not re.fullmatch(r"[0-9]+", values[0])):
-            raise ValueError(f"{name} 参数不合法")
-        if not values[0].strip():
-            return fallback
-        try:
-            value = int(values[0])
-        except ValueError:
-            raise ValueError(f"{name} 必须为整数") from None
-        if value < minimum and not clamp:
-            raise ValueError(f"{name} 不能小于 {minimum}")
-        return max(value, minimum)
-
-    offset, limit = number("offset", 0, 0), number("limit", default, 1)
-    if strict and limit > maximum:
-        raise ValueError(f"limit 不能大于 {maximum}")
-    return offset, min(limit, maximum)
-
-
-def _project_jobs_query(qs: dict[str, list[str]]) -> dict:
-    offset, limit = _queue_page(qs, 12, 200, strict=True)
-    query: dict = {"offset": offset, "limit": limit}
-    for name in ("lane", "group", "status", "q", "focus_lane", "focus_id", "rev"):
-        if name in qs:
-            if len(qs[name]) != 1:
-                raise ValueError(f"{name} 参数不合法")
-            query[name] = qs[name][0]
-    if query.get("status") and query["status"] not in (*C.PROJECT_JOB_STATES, "active", "all"):
-        raise ValueError("status 参数不合法")
-    if ("focus_lane" in query or "focus_id" in query) and not (query.get("focus_lane") and query.get("focus_id")):
-        raise ValueError("focus_lane 和 focus_id 须同时提供")
-    return query
-
-
 class Handler(BaseHTTPRequestHandler):
     server: Server | Listener
     server_version = "labmon"
@@ -3147,7 +3041,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(404, {"error": "池不存在"})
         qs = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
         try:
-            offset, limit = _queue_page(qs, 50, 200, clamp=True)
+            offset, limit = http_views.queue_page(qs, 50, 200, clamp=True)
         except ValueError as x:
             return self._json(400, {"error": str(x)})
         try:
@@ -3419,27 +3313,10 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, got, cache="private, no-cache", etag=True)
 
     def _get_api_disk(self, who: U.Ident, path: str) -> None:
-        return self._json(200, A.my_disk(who, snapshot()))
+        return http_views.get_api_disk(self, who, path, _view_deps())
 
     def _get_disk_query(self, who: U.Ident, path: str) -> None:
-        query = A.disk_query_params(urlsplit(self.path).query)
-        public = path == "/api/disk/public"
-
-        def parts(u: U.Ident) -> tuple[tuple, tuple]:
-            key, ver = _vis_cache_parts(u)
-            return (*key, path, tuple(sorted(query.items()))), (*ver, file_sig(DK._f("cleanup.json")), int(_now()))
-
-        def build(u: U.Ident) -> _Packed:
-            data = A.disk_query(u, snapshot(), query, public=public)
-            return _storage_response(u, json.dumps(U.observation(data), ensure_ascii=False, separators=(",", ":")).encode())
-
-        try:
-            packed, _ = _ver_cache_load(_DISK_DETAIL_CACHE, _DISK_DETAIL_CACHE_MAX, who, parts, build, need="read")
-        except (ConfigError, OSError, ValueError):
-            return self._json(503, {"error": "存储数据暂不可用"})
-        if packed is None:
-            return self._json(503, {"error": "存储数据暂不可用"})
-        return self._send_packed(packed, "application/json")
+        return http_views.get_disk_query(self, who, path, _view_deps())
 
     def _api_disk_cleanup(self, act: str, body: dict, who: U.Ident) -> None:
         try:
@@ -3451,250 +3328,22 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, result)
 
     def _get_disk_detail(self, who: U.Ident, path: str) -> None:
-        f = state_dir() / "snapshot.json"
-        r = self._matched_route
-        domain = parse_qs(urlsplit(self.path).query).get("domain", [None])[0]
-
-        def _parts(u: U.Ident) -> tuple[tuple, tuple] | None:
-            snap_sig = file_sig(f)
-            if snap_sig is None:
-                return None
-            key, ver = _vis_cache_parts(u, snap_sig)
-            return (*key, domain), ver
-
-        def _build(u: U.Ident) -> _Packed:
-            snap = snapshot()
-            data = {"disk": U.view_disk(u, snap, lite=False, domain=domain), "generated": (snap or {}).get("generated")}
-            raw = json.dumps(U.observation(data), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            return _storage_response(u, raw)
-
-        packed, _ = _ver_cache_load(
-            _DISK_DETAIL_CACHE, _DISK_DETAIL_CACHE_MAX, who, _parts, _build,
-            need=r.scope if r else "read", admin=bool(r and r.admin),
-        )
-        if packed is None:
-            return self._send(503, "{}", "application/json")
-        return self._send_packed(packed, "application/json", cache="private, no-cache")
+        return http_views.get_disk_detail(self, who, path, _view_deps())
 
     def _get_overview_occ(self, who: U.Ident, path: str) -> None:
-        f = state_dir() / "snapshot.json"
-        r = self._matched_route
-        q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
-        plan_only = (q.get("plan_only") or "").strip().lower() in ("1", "true", "yes")
-        project = q.get("project")
-        days = U.occ_days(q.get("days"))
-        days_key = 0 if plan_only else days
-
-        def _parse_float(key: str) -> float | None:
-            raw_v = q.get(key)
-            if raw_v is None:
-                return None
-            try:
-                fv = float(raw_v)
-                return fv if math.isfinite(fv) else None
-            except (ValueError, TypeError):
-                return None
-
-        raw_fh = _parse_float("plan_from_h")
-        raw_uh = _parse_float("plan_until_h")
-        raw_ft = _parse_float("plan_from")
-        raw_ut = _parse_float("plan_until")
-
-        def _plan_bucket(snap_obj: dict | None) -> tuple[int | None, int | None, float | None, float | None]:
-            now_t = U._occ_now(snap_obj)
-            fh: int | None = None
-            if raw_fh is not None:
-                fh = max(0, min(720, int(math.floor(raw_fh))))
-            elif raw_ft is not None:
-                fh = max(0, min(720, int(math.floor((raw_ft - now_t) / 3600.0))))
-            uh: int | None = None
-            if raw_uh is not None:
-                if 0 < raw_uh <= 720:
-                    uh = int(math.ceil(raw_uh))
-            elif raw_ut is not None:
-                dh = (raw_ut - now_t) / 3600.0
-                if dh <= 720:
-                    uh = max((fh or 0) + 1, int(math.ceil(dh)))
-            if fh is not None and uh is not None and uh <= fh:
-                uh = fh + 1
-            eff_from = (now_t + fh * 3600.0) if fh is not None else None
-            eff_until = (now_t + uh * 3600.0) if uh is not None else None
-            return fh, uh, eff_from, eff_until
-
-        def _parts(u: U.Ident) -> tuple[tuple, tuple] | None:
-            snap_sig = file_sig(f)
-            if snap_sig is None:
-                return None
-            vis_lkey, ver = _vis_cache_parts(u, snap_sig)
-            snap_obj = snapshot() if (raw_ft is not None or raw_ut is not None) else None
-            fh, uh, _, _ = _plan_bucket(snap_obj)
-            if U.occ_needs_usage(days_key, project):
-                ver = (*ver, DB.usage_rev())
-            return (vis_lkey, project, days_key, plan_only, fh, uh), ver
-
-        def _build(u: U.Ident) -> _Packed:
-            snap_obj = snapshot()
-            _, _, eff_from, eff_until = _plan_bucket(snap_obj)
-            raw = json.dumps(
-                U.observation(U.view_occ(u, snap_obj, days=days, project=project, plan_only=plan_only, plan_from=eff_from, plan_until=eff_until)),
-                ensure_ascii=False, separators=(",", ":"),
-            ).encode("utf-8")
-            return _pack_response(raw)
-
-        packed, _ = _ver_cache_load(
-            _OVERVIEW_OCC_CACHE, _OVERVIEW_OCC_CACHE_MAX, who, _parts, _build,
-            need=r.scope if r else "read", admin=bool(r and r.admin),
-        )
-        if packed is None:
-            return self._send(503, "{}", "application/json")
-        return self._send_packed(packed, "application/json", cache="private, no-cache")
+        return http_views.get_overview_occ(self, who, path, _view_deps())
 
     def _series_range(self, default: str | None) -> str | None:
-        raw = parse_qs(urlsplit(self.path).query, keep_blank_values=True).get("range")
-        if raw is None:
-            return default
-        return raw[0].strip() if len(raw) == 1 and raw[0].strip() in PO.POOL_SERIES_RANGES else ""
+        return http_views.series_range(self, default, PO.POOL_SERIES_RANGES)
 
     def _get_host_series(self, who: U.Ident, path: str) -> None:
-        hm = HOST_SERIES_PATH.fullmatch(path)
-        if not hm:
-            return self._get_not_found(path)
-        f = state_dir() / "snapshot.json"
-        if file_sig(f) is None:
-            return self._send(503, "{}", "application/json")
-        r = self._matched_route
-        hid = unquote(hm[1])
-        range_key = self._series_range(None)
-        if range_key == "":
-            return self._json(400, {"error": "range 参数仅支持 24h、7d 或 30d"})
-        missing_snap = False
-
-        def _parts(u: U.Ident) -> tuple[tuple, tuple] | None:
-            nonlocal missing_snap
-            snap_sig = file_sig(f)
-            if snap_sig is None:
-                missing_snap = True
-                return None
-            vis_lkey, ver = _vis_cache_parts(u, snap_sig)
-            if range_key is not None and Path(hid).name == hid:
-                ver = (ver, HS.series_signature(f.parent / "series", hid), DB.usage_rev())
-            return (vis_lkey, hid, range_key), ver
-
-        def _build(u: U.Ident) -> _Packed | None:
-            data = U.view_host_series(u, snapshot(), hid, range_key=range_key)
-            if data is None:
-                return None
-            raw = json.dumps(U.observation(data), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            return _storage_response(u, raw) if range_key is not None else _pack_response(raw)
-
-        packed, _ = _ver_cache_load(
-            _HOST_SERIES_CACHE, _HOST_SERIES_CACHE_MAX, who, _parts, _build,
-            need=r.scope if r else "read", admin=bool(r and r.admin),
-        )
-        if packed is None:
-            if missing_snap:
-                return self._send(503, "{}", "application/json")
-            return self._json(404, {"error": "没有这台主机或无权查看"})
-        return self._send_packed(packed, "application/json", cache="private, no-cache")
+        return http_views.get_host_series(self, who, path, _view_deps())
 
     def _get_pool_series(self, who: U.Ident, path: str) -> None:
-        pm_m = POOL_SERIES_PATH.fullmatch(path)
-        if not pm_m:
-            return self._get_not_found(path)
-        range_key = self._series_range("24h")
-        if not range_key:
-            return self._json(400, {"error": "range 参数仅支持 24h、7d 或 30d"})
-        f = state_dir() / "snapshot.json"
-        if file_sig(f) is None:
-            return self._send(503, "{}", "application/json")
-        r = self._matched_route
-        pid = unquote(pm_m[1])
-        missing_snap = False
-
-        def _parts(u: U.Ident) -> tuple[tuple, tuple] | None:
-            nonlocal missing_snap
-            snap_sig = file_sig(f)
-            if snap_sig is None:
-                missing_snap = True
-                return None
-            vis_lkey, vis_ver = _vis_cache_parts(u, snap_sig)
-            ser_sigs: tuple = ()
-            try:
-                pm_cfg = list_pools()
-                pcfg = pm_cfg.get(pid) if (u.role == "admin" or pid in PO.user_pools(u, pm_cfg)) else None
-                if pcfg:
-                    sdir = state_dir() / "series"
-                    cfg_hs = pcfg["active_hosts"] if "active_hosts" in pcfg else (pcfg.get("hosts") or ())
-                    ser_sigs = tuple((hid, HS.series_signature(sdir, hid)) for hid in cfg_hs)
-            except ConfigError:
-                ser_sigs = ()
-            return (vis_lkey, pid, range_key), (vis_ver, ser_sigs, DB.usage_rev())
-
-        def _build(u: U.Ident) -> _Packed | None:
-            data = U.view_pool_series(u, snapshot(), pid, range_key=range_key)
-            if data is None:
-                return None
-            raw = json.dumps(U.observation(data), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            return _storage_response(u, raw)
-
-        packed, _ = _ver_cache_load(
-            _POOL_SERIES_CACHE, _POOL_SERIES_CACHE_MAX, who, _parts, _build,
-            need=r.scope if r else "read", admin=bool(r and r.admin),
-        )
-        if packed is None:
-            if missing_snap:
-                return self._send(503, "{}", "application/json")
-            return self._json(404, {"error": "没有这个算力池或无权查看"})
-        return self._send_packed(packed, "application/json", cache="private, no-cache")
+        return http_views.get_pool_series(self, who, path, _view_deps())
 
     def _get_pool_queue(self, who: U.Ident, path: str) -> None:
-        pm_m = POOL_QUEUE_PATH.fullmatch(path)
-        if not pm_m:
-            return self._get_not_found(path)
-        qs = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
-
-        try:
-            offset, limit = _queue_page(qs, PO.POOL_QUEUE_ITEMS_MAX, PO.POOL_QUEUE_PAGE_LIMIT_MAX)
-        except ValueError as x:
-            return self._json(400, {"error": str(x)})
-        proj_flt = ((qs.get("project") or [""])[0]).strip()[:128] or None
-        mem_flt = ((qs.get("member") or [""])[0]).strip()[:128] or None
-
-        f = state_dir() / "snapshot.json"
-        if file_sig(f) is None:
-            return self._send(503, "{}", "application/json")
-        r = self._matched_route
-        pid = unquote(pm_m[1])
-        missing_snap = False
-
-        def _parts(u: U.Ident) -> tuple[tuple, tuple] | None:
-            nonlocal missing_snap
-            snap_sig = file_sig(f)
-            if snap_sig is None:
-                missing_snap = True
-                return None
-            vis_lkey, vis_ver = _vis_cache_parts(u, snap_sig)
-            return (vis_lkey, u.lang, pid, offset, limit, proj_flt or "", (mem_flt or "").lower()), vis_ver
-
-        def _build(u: U.Ident) -> _Packed | None:
-            data = U.view_pool_queue(
-                u, snapshot(), pid, offset=offset, limit=limit,
-                project=proj_flt, member=mem_flt,
-            )
-            if data is None:
-                return None
-            raw = json.dumps(U.observation(data), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            return _pack_response(raw)
-
-        packed, _ = _ver_cache_load(
-            _POOL_QUEUE_CACHE, _POOL_QUEUE_CACHE_MAX, who, _parts, _build,
-            need=r.scope if r else "read", admin=bool(r and r.admin),
-        )
-        if packed is None:
-            if missing_snap:
-                return self._send(503, "{}", "application/json")
-            return self._json(404, {"error": "没有这个算力池或无权查看"})
-        return self._send_packed(packed, "application/json", cache="private, no-cache")
+        return http_views.get_pool_queue(self, who, path, _view_deps())
 
     def _get_queue_ls(self, who: U.Ident, path: str) -> None:
         qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
@@ -3777,91 +3426,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._send_page(hpacked)
 
     def _get_records_json(self, who: U.Ident, path: str) -> None:
-        q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
-        try:
-            n, before = min(int(q.get("limit") or 200), 1000), float(q["before"]) if q.get("before") else None
-            since_q = float(q["since"]) if q.get("since") else None
-            days_q = float(q["days"]) if q.get("days") else None
-        except ValueError:
-            return self._json(400, {"error": "limit、before、since、days 要写数字"})
-        if since_q is not None and since_q < 0:
-            return self._json(400, {"error": "since 不能为负数"})
-        if days_q is not None and not (0 < days_q <= 365):
-            return self._json(400, {"error": "days 要在 0 到 365 之间"})
-        raw_view = q.get("view") or None
-        if raw_view and raw_view not in RECORD_VIEWS:
-            return self._json(400, {"error": f"view 只能是 {'、'.join(RECORD_VIEWS)}"})
-        host_q, who_q, q_str, cat, has_cats = q.get("host") or None, q.get("who") or None, q.get("q") or None, q.get("cat") or None, "cats" in q
-        project_q = (q.get("project") or "").strip() or None
-        to_q, ncat_q, nres_q = q.get("to") or None, q.get("ncat") or None, q.get("nres") or None
-        pending_raw = (q.get("pending") or "").strip().lower()
-        if pending_raw not in ("", "0", "1", "true", "false"):
-            return self._json(400, {"error": "pending 只能是 1 或 0"})
-        pending_q = pending_raw in ("1", "true")
-        cats_only_raw = (q.get("cats_only") or "").strip().lower()
-        if cats_only_raw not in ("", "0", "1", "true", "false"):
-            return self._json(400, {"error": "cats_only 只能是 1 或 0"})
-        cats_only = cats_only_raw in ("1", "true")
-        eff_view = raw_view or ("report" if cat == "report" else "all" if cat else "key")
-        if since_q is not None:
-            since_ts = since_q
-            since_key: tuple = ("s", since_q)
-        elif days_q is not None:
-            now_min = (int(_now()) // 60) * 60
-            since_ts = max(0.0, now_min - days_q * 86400)
-            since_key = ("d", days_q, now_min)
-        else:
-            since_ts = 0.0
-            since_key = ("all",)
-        r = self._matched_route
-
-        def _parts(u: U.Ident) -> tuple[tuple, tuple]:
-            vis_lkey, vis_ver = _vis_cache_parts(u)
-            n_key = 0 if cats_only else n
-            before_key = None if cats_only else before
-            cats_key = "only" if cats_only else ("1" if has_cats else "0")
-            to_key = None if cats_only else to_q
-            ncat_key = None if cats_only else ncat_q
-            nres_key = None if cats_only else nres_q
-            pending_key = False if cats_only else pending_q
-            rkey = (vis_lkey, n_key, before_key, project_q, host_q, who_q, q_str, cat, eff_view, since_key, cats_key, to_key, ncat_key, nres_key, pending_key)
-            return rkey, (records_sig(), vis_ver)
-
-        def _build(u: U.Ident) -> _Packed:
-            f = cast("_Filters", dict(host=host_q, who=who_q, q=q_str, since=since_ts, view=eff_view,
-                     to=to_q, ncat=ncat_q, nres=nres_q, pending=pending_q, see=U.record_filter(u, host_q, project_q)))
-            if cats_only:
-                cats = Counter()
-                views = Counter()
-                records(**f, cat=cat, before=None, limit=None, out_cats=cats, out_views=views, cats_only=True)
-                payload: dict = {
-                    "view": eff_view,
-                    "cats": cats,
-                    "views": views,
-                }
-            else:
-                cats = Counter() if has_cats else None
-                views = Counter() if has_cats else None
-                rows = records(**f, cat=cat, before=before, limit=n + 1, out_cats=cats, out_views=views)
-                ev_v = U.event_view(u)
-                payload = {
-                    "rows": [ev_v(e) for e in rows[:n]],
-                    "more": len(rows) > n,
-                    "view": eff_view,
-                    "cats": cats,
-                    "views": views,
-                }
-            if since_ts > 0:
-                payload["since"] = since_ts
-            raw = json.dumps(U.observation(payload), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            return _pack_response(raw)
-
-        packed, _ = _ver_cache_load(
-            _RECORDS_CACHE, _RECORDS_CACHE_MAX, who, _parts, _build,
-            need=r.scope if r else "read", admin=bool(r and r.admin),
-        )
-        assert packed is not None
-        return self._send_packed(packed, "application/json", cache="private, no-cache")
+        return http_views.get_records_json(self, who, path, _view_deps())
 
     def _get_overview_json(self, who: U.Ident, path: str) -> None:
         r = self._matched_route
@@ -3919,81 +3484,10 @@ class Handler(BaseHTTPRequestHandler):
         return self._get_not_found(path)
 
     def _get_project_events(self, who: U.Ident, proj: Project) -> None:
-        q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
-        days: int | float = 30
-        if "days" in q:
-            try:
-                d = float(q["days"])
-                if math.isfinite(d):
-                    days = max(1, min(30, d))
-            except (ValueError, TypeError):
-                pass
-        sd = state_dir()
-        proj_snap_path = proj.out / "snapshot.json"
-        days_key = round(float(days), 3)
-        r = self._matched_route
-
-        def _parts(u: U.Ident) -> tuple[tuple, tuple]:
-            ps_sig = file_sig(proj_snap_path)
-            ov_sig = file_sig(sd / "snapshot.json")
-            ps = proj.snapshot() or {}
-            ev_hosts = _proj_event_hosts(ps, U.owner_of(proj.id), admin=u.role == "admin")
-            rec_sig = project_events_sig(proj.id, ev_hosts, include_usage=(days > 7))
-            vis_lkey, vis_ver = _vis_cache_parts(u, ov_sig)
-            ekey = (vis_lkey, proj.id, str(proj_snap_path), days_key)
-            return ekey, (u.lang, ps_sig, rec_sig, vis_ver)
-
-        def _build(u: U.Ident) -> _Packed:
-            U.need_project_read(u, proj.id)
-            out_ev = proj_events(proj, days=days, who=u)
-            out_ev.update(U.project_permissions(u, proj.id))
-            raw = json.dumps(U.observation(out_ev), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            return _storage_response(u, raw)
-
-        packed, _ = _ver_cache_load(
-            _EVENTS_RESP_CACHE, _EVENTS_RESP_CACHE_MAX, who, _parts, _build,
-            need=r.scope if r else "read", admin=bool(r and r.admin),
-        )
-        assert packed is not None
-        return self._send_packed(packed, "application/json", cache="private, no-cache")
+        return http_project_views.get_project_events(self, who, proj, _project_view_deps())
 
     def _get_project_page(self, who: U.Ident, path: str) -> None:
-        _, proj, rest = self._route()
-        if proj is None:
-            return self._get_not_found(path)
-        if not path.endswith("/") and rest == "":
-            return self._redirect(path.rsplit("/", 1)[-1] + "/")        # /p/<id> → <id>/：相对地址，反代加了前缀也对（#165）
-        if rest == "events.json":
-            return self._get_project_events(who, proj)
-        if rest not in ("", "index.html", "snapshot.json", "jobs.json", "resources.json"):
-            return self._send(404, "not found", "text/plain; charset=utf-8")
-        if rest.endswith(".json"):
-            qs = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
-            kind = "lite" if rest == "snapshot.json" and qs.get("lite") == ["1"] else rest
-            try:
-                query = _project_jobs_query(qs) if kind == "jobs.json" else None
-            except ValueError as x:
-                return self._json(400, {"error": str(x)})
-            _, packed, _ = _proj_snap_entry(proj, who, kind=kind, query=query)
-            if packed is None:
-                return self._send(503, "{}", "application/json")
-            return self._send_packed(packed, "application/json", cache="private, no-cache")
-        who, packed, snap_title = _proj_snap_entry(proj, viewer=who, kind="lite")
-        if packed is None:
-            return self._waiting_page(who)
-        title = snap_title or proj.cfg.get("title") or proj.id
-        me_json, me_sig = self._me_packed(who)
-        snapshot = C.asset_snapshot()
-        self._page_version = snapshot.bundle.ui_version
-        shell_sig = C.asset_sig(snapshot)
-        hkey = ("page", str(proj.out / "snapshot.json"), who.name, who.role, self.entry, self._lang)
-        hver = (self._lang, packed[2], title, me_sig, shell_sig)
-        hpacked = _ver_cache_get(_HTML_CACHE, hkey, hver)
-        if hpacked is None:
-            html = C.fill_raw(C.render_page_raw("page.html", _packed_raw(packed).decode("utf-8"), title=title, asset_prefix="../../assets/", snapshot=snapshot, lang=self._lang), "ME", me_json)
-            hpacked = _pack_response(html.encode("utf-8"))
-            _ver_cache_put(_HTML_CACHE, hkey, hver, hpacked, _HTML_CACHE_MAX)
-        return self._send_page(hpacked)
+        return http_project_views.get_project_page(self, who, path, _project_view_deps())
 
     def _project_read(self, pid: str, what: str, who: U.Ident) -> None:
         """GET /api/project/<id>/(status|disk|records)（#52，api.status、api.disk、api.records）：回 {rc, out, err, data}；没登记 404。

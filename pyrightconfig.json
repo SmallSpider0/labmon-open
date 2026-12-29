@@ -58,6 +58,8 @@
     "labmon/domain/user_view.py",
     "labmon/collect.py",
     "labmon/web_assets.py",
+    "labmon/http_views.py",
+    "labmon/http_project_views.py",
     "labmon/service.py",
     "labmon/workerctl.py",
     "labmon/__main__.py",

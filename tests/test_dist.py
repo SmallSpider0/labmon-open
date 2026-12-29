@@ -338,6 +338,7 @@ class ClientDistTest(LargeTest):
                                   "labmon/domain/fleet_jobs.py", "labmon/domain/fleet_lifecycle.py", "labmon/domain/user_view.py",
                                   "labmon/worker/__init__.py", "labmon/worker/pure.py", "labmon/worker/core.py",
                                   "labmon/colab_pool/__init__.py",
+                                  "labmon/http_views.py", "labmon/http_project_views.py",
                                   "labmon/web_assets.py", "labmon/overview.css", "labmon/page.css", "labmon/page_js/core.js", "labmon/page_js/app.js", "labmon/types/api.d.ts",
                                   "labmon/overview.html", "labmon/common.js", "labmon/overview_js/core.js", "labmon/overview_js/app.js"}, names)
             self.assertFalse({"labmon/docs/intro.html", "labmon/docs/sub/deep.md", "labmon/skills/other/SKILL.md"} & names)

@@ -141,7 +141,7 @@
     "labmon/queuectl.py": 3474,
     "labmon/records.py": 1109,
     "labmon/renew.py": 1014,
-    "labmon/serve.py": 6644,
+    "labmon/serve.py": 6193,
     "labmon/service.py": 958,
     "labmon/store.py": 4101,
     "labmon/users.py": 5795,

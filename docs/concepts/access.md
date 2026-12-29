@@ -36,7 +36,7 @@
 ### 147. 路由权限单源表、HTTP 分派、登录跳转与 Cookie 属性
 
 - **唯一实现（全量）**：`serve.ROUTES`（`Route.handler`，含 `/api/account/google-email`、`/api/colab/invitations`、`/api/colab/pools/<pool>/members` 及 `withdraw`/`accept`/`decline`/`leave`/`retry-share`）、`serve.route_of`、`serve.Handler._allow` / `_cookie`、`serve.login_url`、`serve.safe_next`
-- **口径**：**路由权限单源表、HTTP 分派、登录跳转与 Cookie 属性**：全量路由权限与分派方法单一收口在 `serve.ROUTES`（未登记 GET 按 `read`、写方法按 `admin`）；平台操作路由在公网入口直接 404；登录跳转 `next` 限本站相对路径。详见[接口文档](../api.md#路由要的权限)。
+- **口径**：**路由权限单源表、HTTP 分派、登录跳转与 Cookie 属性**：全量路由权限与分派方法单一收口在 `serve.ROUTES`（未登记 GET 按 `read`、写方法按 `admin`）；`Handler` 鉴权后按表分派，看板按需查询委托 `http_views`，项目页与明细委托 `http_project_views`。平台操作路由在公网入口直接 404；登录跳转 `next` 限本站相对路径。详见[接口文档](../api.md#路由要的权限)。
 
 <a id="c148"></a>
 ### 148. 对象所有权、主机使用/管理权与表驱动对象鉴权
