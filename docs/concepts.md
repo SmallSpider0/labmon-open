@@ -198,7 +198,7 @@
 | 186 | 外部主机双入口配置 | `exthost.py`、`account.js` | [→](concepts/fleet.md#c186) |
 | 187 | 逐卡显存估算、归属与外部占卡 | `worker.amd.process_rows` / `worker.keepalive.gpu_owners` / `worker.measure.unacct_vram` | [→](concepts/worker.md#c187) |
 | 188 | WSL2 环境检测与 `/mnt/[a-z]/` 9p 路径预警 | `worker/pure.py` `is_wsl_mnt` / `wsl_mnt_warn` | [→](concepts/worker.md#c188) |
-| 189 | 组员服务器自动接入、他人私有机隔离 | `config.check_fleet_manage` / `member_manage_state` / `member_host` / `member_owner` / `host_owner` / `is_personal_host` / `host_shared_users` / `host_kind` / `is_other_member_auto` / `is_other_private_host` / `own_hosts` / `project_host_for_owner` / `stopped_blocks_relaunch` / `relaunch_state` / `set_fleet_holder` | [→](concepts/fleet.md#c189) |
+| 189 | 组员服务器自动接入、他人私有机隔离 | `domain.host_access`、`config.check_fleet_manage` / `member_manage_state` / `member_host` / `member_owner` / `host_owner` / `is_personal_host` / `host_shared_users` / `host_kind` / `is_other_member_auto` / `is_other_private_host` / `own_hosts` / `project_host_for_owner` / `stopped_blocks_relaunch` / `relaunch_state` / `set_fleet_holder` | [→](concepts/fleet.md#c189) |
 | 190 | macOS 轻量 POSIX 采集回退 | `worker/common.py` `posix_fallback_ok` / `parse_lstart` / `parse_boottime` / `MACOS_RESERVE_CPUS` | [→](concepts/worker.md#c190) |
 | 191 | 任务绑卡环境变量、ROCm 物理卡与 MPS 单逻辑卡互斥 | `worker/measure.py` `gpu_table` / `mps_gpu` / `accel_kind` / `recover_binding` / `accel_env` | [→](concepts/worker.md#c191) |
 | 192 | 项目页多主机/多卡调色板 | `CC`、`HIST_MAP`、`summaryChart`、`clipTipLines` | [→](concepts/ui.md#c192) |
@@ -208,7 +208,7 @@
 | 196 | GPU 竖柱阵列（组内页）与全站唯一主机卡片 | `gpuTiles`、唯一主机卡 `hostCard` + `hostGpuBlock` | [→](concepts/ui.md#c196) |
 | 197 | worker 跨平台薄 OS 适配层 | `worker.pure.is_abs_path`、`norm_path`、`worker.osutil` | [→](concepts/worker.md#c197) |
 | 198 | 出站 HTTPS Agent 通道 | `agent.start_guide`、`labmon_agent.main` / `_install_service`、`config.TRANSPORT_MODES` / `host_transport` / `is_agent` / `share_host`、`labmon_agent._prefer_console_python` / `_run_child` | [→](concepts/worker.md#c198) |
-| 199 | HTTP 静态哈希缓存 | `collect.static_assets`、`collect.render_page` | [→](concepts/core.md#c199) |
+| 199 | HTTP 缓存与项目投影 | `collect.static_assets`、`collect.render_page`、`domain.project_view` | [→](concepts/core.md#c199) |
 | 200 | 看板内嵌两层使用说明 | `overview_js/help.js`（`helpTip`） | [→](concepts/ui.md#c200) |
 | 201 | 前端版本指纹与长驻页面安全自动刷新 | `config.UI_VERSION_HEADER` | [→](concepts/ui.md#c201) |
 | 202 | 共享队列：逻辑身份、逐行认领 | `worker.pure.ROOM_JOB`、`queuectl.py`、`worker.queue.claim_try` / `joint_current` / `settle` | [→](concepts/pool.md#c202) |
@@ -305,7 +305,7 @@
 - `push.load` 忽略旧个人推送配置中的 `[session]` 和 `mute` 里的 `session_action`，存量文件全部重存后可删旧静音项过滤。历史 `session_notify` 仅供查询，沿用收件人隔离和脱敏规则，旧记录及可恢复备份过保留期后可删。
 
 - 旧 worker 缺 `plan_meta` 时由 `worker.plan_view._candidate` 按整份计划合成版本，缺私有行索引时不猜测对应关系。所有 worker 升级并刷新旧快照后可删旧版合成与无车道时的等待时刻回退。
-- 旧 worker 将续租排空视作永久截止。`overview.clean_renew_lane` 统一清理旧推演的截止原因，所有 worker 升级并刷新快照后可删此函数及代推清单匹配，保留等待状态投影。
+- 旧 worker 将续租排空视作永久截止。`plan_view.clean_renew_lane` 统一清理旧推演的截止原因，所有 worker 升级并刷新快照后可删此函数及代推清单匹配，保留等待状态投影。
 - 主机分组折叠由 `overview_js/core.js` 的 `poolFold` 统一读写。总览和主机页首次操作前沿用 `tblPoolFold`，两页都已写入独立偏好后可删旧键回退。
 - 混版期 `worker.pure.decode_room_job` 旧 13 列位置数组读取分支：所有受支持读取端（含可回退版本）均支持字典格式后才切换写端，待最后受支持的旧 worker 退出且旧备份恢复窗口关闭后删除。
 - 2026-12-27 项目页旧快照缺 `hosts[].cpu` 回退（`page_js/core.js` `cpuView` 回退 `h.cpu_pct` / `cgroup.cpu_quota`）与旧状态缺 `cpu_h` 回填（`collect._long_term`）：活跃项目采过一轮新快照即不再产生，2026-12-27 后可删。

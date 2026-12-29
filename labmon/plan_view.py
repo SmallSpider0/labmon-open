@@ -1,4 +1,6 @@
 """看板计划投影入口。只对同盘快照选版，保留原探针与 worker 状态。"""
+import re
+
 from . import caps
 from .worker import plan_view as protocol, pure as WP
 from .worker.pure import _num
@@ -202,3 +204,40 @@ class QueueRows:
                 if not w.get("joint") and w.get("pos") and (scope is None or w.get("project") in scope):
                     counts.setdefault(w.get("project"), [0, 0])[1] += 1
         return counts
+
+
+def _renew_cut(entry: dict) -> int | None:
+    window = (entry.get("renew") or {}).get("forecast_window")
+    if window and WP.renew_resume((entry.get("status") or {}).get("overrides") or (), window):
+        return round(window[0])
+    return None
+
+
+def clean_renew_lane(lane: dict, entry: dict, *, deadlines: list[int] | None = None) -> None:
+    """旧 worker 全部升级后可删。只清理续租截止本身造成的推演结论，保留实际等待原因。"""
+    if not deadlines:
+        at = _renew_cut(entry)
+        if at is None:
+            return
+        deadlines = [at]
+    rs = lane.get("eta_reasons") or []
+    cuts = [r for r in rs if r.get("k") == "host_cut"]
+    if cuts and any(r.get("at") not in deadlines or r.get("n", 1) > len(deadlines) for r in cuts):
+        return
+    if cuts:
+        rest = [r for r in rs if r not in cuts]
+        if rest:
+            lane["eta_reasons"] = rest
+        else:
+            lane.pop("eta_reasons", None)
+    if not lane.get("stuck_dep") and re.fullmatch(
+            r"一直排不上，截止前跑不完|推演到 [0-9]+ 天后还没轮到（最后一次：截止前跑不完）", lane.get("stuck") or ""):
+        lane["stuck"] = None
+
+
+def is_paused_stuck_reason(reason: object, *, stuck_dep: object = None) -> bool:
+    """判断一条推演 stuck 原因是否属于「领清单主机无容量 / 被临时指令挡住」的 fallback（#1200）。
+    若存在 stuck_dep（依赖/占位/成组阻塞）或属于其他真实失败/缺估时/放不下原因，一律返回 False，不误删真实告警。"""
+    if stuck_dep or not isinstance(reason, str) or not reason:
+        return False
+    return ("领这条共享清单的主机都没报能接多少" in reason) or ("都被临时指令挡住" in reason)

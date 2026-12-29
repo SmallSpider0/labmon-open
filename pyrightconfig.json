@@ -49,6 +49,8 @@
     "labmon/hostcheck.py",
     "labmon/link.py",
     "labmon/maint.py",
+    "labmon/domain/host_access.py",
+    "labmon/domain/project_view.py",
     "labmon/collect.py",
     "labmon/service.py",
     "labmon/workerctl.py",

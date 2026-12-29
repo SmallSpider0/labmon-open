@@ -31,6 +31,9 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, NamedTuple, NotRequired, Sequence, TypedDict, cast, overload
 
 from . import plan_view as PV
+from .domain import project_view
+from .domain.project_view import project_job_counts
+from .domain.project_view import PROJECT_JOB_STATES, project_parts as _project_parts  # noqa: F401 — 兼容旧入口
 from . import agent as AG
 from . import caps as CP
 from . import disk as DK
@@ -50,7 +53,7 @@ from . import util
 from .caps import HostCaps, caps_of_entry, host_caps, supports
 from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_PAD_S, STALE_S, ConfigError, effective_group_color, effective_project_color, fleet_server_for_host, fmt_dur, fmt_time, home_key, host_pool, host_quiet_offline, hosts_file, is_shared_host, norm_host_short, parse_time, pick_color, pools, reg_key, sched, stale_limit, user_hosts, with_queues, worker_on
 from .fleet import state_file as fleet_state_file, worker_fresh
-from .health import LEASE_WARN_H, job_needs_gpu, lease_end, link_step, tmp_space_notice
+from .health import LEASE_WARN_H, job_needs_gpu, lease_end, link_step, status_active_projects, tmp_space_notice
 from ._probe_sample import PROBE_TIMEOUT, host_sample as _host_sample
 from .probe_source import standalone as standalone_source
 from .probe import aggregate_lane_waiting, par_dead_dep_stall
@@ -2315,10 +2318,9 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
     if sv is not None:                               # 算力池共享队列（#581）：池内各台逐行认领，一条逻辑车道；预计时刻按各台 plan 合（在跑的取所在那台，积压只有推演机推）
         _apply_shared_view(q, lane, jobs, sv, cfg, work)
     else:
-        from . import overview as OV
         entry = work["wst"].get(q["host"]) or {}
         _private_plan(lane, jobs, entry, cfg["id"])
-        OV.clean_renew_lane(lane, entry)
+        PV.clean_renew_lane(lane, entry)
         wk_bd = (raw_in.get("worker") or {}).get("bad_deps")
         if not lane.get("paused") and wk_bd:
             work.setdefault("bad_deps", {})[q["id"]] = wk_bd
@@ -2620,9 +2622,8 @@ def _joint_limits(q: dict, lane: dict, jobs: list[dict], raw: dict, work: dict, 
 
 def _apply_shared_view(q: dict, lane: dict, jobs: list[dict], sv: dict, cfg: dict, work: dict) -> None:
     """把池内合并的等待与推演结果写回共享车道和各任务。"""
-    from . import overview as OV
     paused = bool(lane.get("paused"))
-    stuck_val = None if (paused and OV.is_paused_stuck_reason(sv["stuck"])) else sv["stuck"]
+    stuck_val = None if (paused and PV.is_paused_stuck_reason(sv["stuck"])) else sv["stuck"]
     lane.update(pool=True, shared=q["reg_shared"], managed=sv["up"], alive=False, per_host=sv.get("per_host"), par=sv["par"] or lane.get("par") or 1,
                 waiting=None if paused else sv["waiting"], dep=None if paused else sv["dep"],
                 head=None if paused else sv["head"], bad={} if paused else sv["bad"],
@@ -3227,62 +3228,8 @@ def _recompute_all_done_ts(snap: dict, t: float) -> None:
                 snap["eta_hi"] = proj_hi
 
 
-PROJECT_JOB_STATES = ("done", "failed", "running", "queued", "unknown")
-
-
-def project_job_counts(jobs: list[dict]) -> dict[str, int]:
-    """采集计划项与在线首屏按同一组状态计数，其他状态也计入总数。"""
-    counts = dict.fromkeys(PROJECT_JOB_STATES, 0)
-    for job in jobs:
-        status = job.get("status")
-        if status in PROJECT_JOB_STATES:
-            counts[status] += 1
-    return {"total": len(jobs), **counts}
-
-
 def project_lite_projection(view: dict, *, window_s: int = 48 * 3600) -> dict:
-    """只裁剪已授权的完整视图。窗口锚定采集时间，版本与完整视图一致。"""
-    jobs = view.get("jobs") or []
-    since = (view.get("generated") or 0) - window_s
-    lanes = {lane["id"]: dict(total=0, done=0, active=0) for lane in view.get("lanes") or [] if "id" in lane}
-    by_group: dict[str, list[dict]] = {}
-    deps: set[str] = set()
-    included = []
-    for j in jobs:
-        done = j.get("status") == "done"
-        if (lane := j.get("lane")) is not None:
-            if lane not in lanes:
-                lanes[lane] = dict(total=0, done=0, active=0)
-            lanes[lane]["total"] += 1
-            lanes[lane]["done" if done else "active"] += 1
-        if (gid := j.get("group")) is not None:
-            by_group.setdefault(gid, []).append(j)
-        keep = not done or any(j.get(k) is not None and j[k] >= since for k in ("start_ts", "end_ts", "log_mtime"))
-        included.append(keep)
-        if keep:
-            for key in ("deps", "wait"):
-                deps.update(name for p, name in clean_dep_pairs(j.get(key)) if p == view.get("id"))
-
-    groups = []
-    for g in view.get("groups") or []:
-        members = by_group.get(g["id"], [])
-        # 与 page.js 的 buildGroupFinMap 一致，取所有正结束时间中的最大值。
-        fin = max((j.get("end_ts") or 0 for j in members), default=0)
-        groups.append({**g, **project_job_counts(members), "fin_ts": max(0, fin)})
-    kept = []
-    for j, keep in zip(jobs, included):
-        if keep:
-            kept.append(j)
-        elif j.get("id") in deps:
-            ref = {k: j[k] for k in ("id", "lane", "host", "group", "hold", "status", "start_ts", "end_ts") if k in j}
-            kept.append(dict(ref, dep_ref=True))
-    curves = ("history", "util_hourly", "cpu_hourly")
-    meta = dict(window_s=window_s, timeline_since=since, jobs_total=len(jobs), jobs_included=len(kept),
-                jobs_omitted=len(jobs) - len(kept), history_omitted=any(view.get(k) for k in curves),
-                lane_job_counts=lanes, kpi_jobs=project_job_counts([j for j in jobs if not j.get("hold")]))
-    lite = {k: v for k, v in view.items() if k not in curves}
-    lite.update(jobs=kept, groups=groups, lite=True, lite_meta=meta)
-    return lite
+    return project_view.project_lite_projection(view, dep_pairs=clean_dep_pairs, window_s=window_s)
 
 
 def _groups(cfg: dict, snap: dict, state: dict, ratios: dict, *, prev_groups: dict[str, dict] | None = None) -> None:
@@ -6004,45 +5951,9 @@ def _project_hash(data: object) -> str:
     return PJ.ver_of(json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
 
 
-def _project_parts(snap: dict) -> dict[str, dict]:
-    """每个字段只进入一个分区。新增展示字段默认归摘要，公告和权限在合成总版本时加入。"""
-    parts: dict[str, dict] = {"jobs": {}, "timeline": {}, "resources": {}, "summary": {}}
-    for key, value in snap.items():
-        if key in ("generated", "content_rev", "revisions", "announcements", "announcements_all", "owner", "can_manage", "readonly"):
-            continue
-        # 连续采集区间的右端点及从未跑过任务时的空闲起点都随心跳前进。
-        if key == "spans" and value:
-            value = [*value[:-1], value[-1][:1]]
-        elif key == "no_work_since" and value and snap.get("spans") and round(value) == snap["spans"][-1][1]:
-            value = True
-        if key in ("jobs", "lanes", "groups"):
-            parts["jobs"][key] = value
-        elif key in ("history", "history_step", "util_hourly", "cpu_hourly"):
-            parts["resources"][key] = value
-        elif key in ("attempts", "markers", "spans", "events"):
-            parts["timeline"][key] = value
-        else:
-            parts["summary"][key] = value
-    return parts
-
-
 def project_revisions(snap: dict, *, base: dict | None = None, scope: tuple = ()) -> None:
-    """为待发布快照或独立的查看者投影写版本。只重算内容变化的分区，任务大列表只哈希一次。"""
-    parts = _project_parts(snap)
-    previous = _project_parts(base) if base else {}
-    old = (base or {}).get("revisions") or {}
-
-    def section(name: str, jobs: str | None = None) -> str:
-        if (isinstance(old, dict) and isinstance(old.get(name), str) and
-                (jobs is None or jobs == old.get("jobs")) and parts[name] == previous.get(name)):
-            return old[name]
-        return _project_hash((jobs, parts[name]))
-
-    jobs = section("jobs")
-    rev = {"jobs": jobs, "summary": section("summary", jobs), "timeline": section("timeline", jobs),
-           "resources": section("resources")}
-    snap["revisions"] = rev
-    snap["content_rev"] = _project_hash((rev, scope, snap.get("announcements"), snap.get("announcements_all")))
+    """保持采集和查看者投影的原地写入接口。"""
+    snap["revisions"], snap["content_rev"] = project_view.project_revisions(snap, digest=_project_hash, base=base, scope=scope)
 
 
 class _IdleStamp(NamedTuple):
@@ -6093,7 +6004,6 @@ def _idle_inputs(cfg: dict, probes: dict, glob: dict, out: Path, t: float) -> tu
     """核对本项目的现场输入。运行态、待结算、失联或读不全时一律走完整构建。"""
     from . import colabpool as CLP
     from . import waits as WT
-    from .overview import status_active_projects
 
     pid = cfg["id"]
     hosts = {h["id"]: h for h in cfg["hosts"]}

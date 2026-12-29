@@ -6010,7 +6010,7 @@ def reg_move(to: str, items: list, own: bool = False, *, who: U.Ident | None = N
             holder = to_h.get("member_holder") or host_owner(to_h) or "他人"
             raise ConfigError(f"{to} 是 {holder} 的个人私有主机，不能把他人项目的登记搬过去")
         if is_personal_host(to_h):
-            to_ma_allowed = O._host_allowed_projects(to_h)
+            to_ma_allowed = U.host_allowed_projects(to_h)
     done, moved = [], {}
     try:
         for it in items:

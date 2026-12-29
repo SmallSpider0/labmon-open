@@ -36,7 +36,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
-from typing import Any, Iterable, Mapping, TypeVar, cast
+from typing import Any, Callable, Iterable, Mapping, TypeVar, cast
 
 from . import caps as CP
 from . import disk as DK
@@ -44,6 +44,7 @@ from . import i18n
 from . import storage
 from . import lease as LS
 from . import projects as PJ
+from .domain import host_access
 from . import store as DB
 from . import util
 from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_allows_user, host_owner, host_shared_users, host_users, is_entry, is_other_private_host, is_personal_host, is_public_standalone, member_owner, norm_host_short, pause_by, pools, remove_pool_member, resolve_person_colors, resolve_pool, sched, set_host_users, share_host, user_hosts
@@ -1739,6 +1740,42 @@ def ephemeral_projects(h: Mapping[str, Any], *, who: Ident | None = None) -> set
             return {pid for pid in slots if can_write_project(who, pid)}
     pid = str(h.get("project") or "")
     return {pid} if pid and (who is None or can_write_project(who, pid)) else set()
+
+
+def projects_for_accounts(accts: set[str], *, accounts: dict | None = None, unowned: bool = True, projects=None) -> set[str]:
+    if not accts:
+        return set()
+    selected = {u: account(u) if accounts is None else accounts.get(u) for u in accts}
+    pids = PJ.registered() if projects is None else projects
+    owners = ((pid, owner_of(pid) if accounts is None else owner_of(pid, accounts)) for pid in pids)
+    return host_access.projects_for_accounts(selected, owners, unowned=unowned)
+
+
+def member_allowed_projects(acct: str | None, *, resolve: Callable[[set[str]], set[str]] = projects_for_accounts) -> set[str]:
+    accounts = host_access.member_accounts(acct)
+    return resolve(accounts) if accounts else set()
+
+
+def host_allowed_projects(h: dict, *, resolve: Callable[[set[str]], set[str]] = projects_for_accounts) -> set[str] | None:
+    """按需读取槽位、账号库和项目归属，避免不限项目时扫描登记表。"""
+    source = CP.host_caps(h).source
+    if source == "ephemeral":
+        return host_access.host_project_scope(source, bound=ephemeral_projects(h)).projects
+    personal = is_personal_host(h)
+    public = not personal and is_public_standalone(h)
+    users = host_users(h) if public or (personal and source != "member") else []
+    scope = host_access.host_project_scope(
+        source, personal=personal, owner=host_owner(h) if personal else None, users=users, public=public,
+        admins=admins() if public and "*" not in users and any_user() else None)
+    return resolve(scope.accounts) if scope.accounts is not None else scope.projects
+
+
+def host_owner_projects(h: dict) -> list[str] | None:
+    source = CP.host_caps(h).source
+    personal = is_personal_host(h)
+    shared = bool(host_shared_users(h))
+    owner = host_access.priority_owner(source, personal=personal, shared=shared, owner=host_owner(h) if shared else None)
+    return sorted(member_allowed_projects(owner)) if owner else None
 
 
 def may_host(who: Ident, hid: str) -> bool:

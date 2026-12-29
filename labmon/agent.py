@@ -937,9 +937,8 @@ def _merged_probe_spec(hid: str, h: dict, allowed: set[str] | None = None) -> di
             ch.probe_specs.pop(pid, None)
         registered = dict(ch.probe_specs)
     if registered and CP.host_caps(h).source == "ephemeral":
-        from . import overview as OV
         if allowed is None:
-            allowed = OV._host_allowed_projects(h) or set()
+            allowed = U.host_allowed_projects(h) or set()
         specs = [sp for pid, sp in registered.items() if pid in allowed]
     else:
         specs = list(registered.values())

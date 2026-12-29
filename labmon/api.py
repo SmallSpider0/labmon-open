@@ -1146,8 +1146,7 @@ def _worker_add_error(hid: str, who: U.Ident | None, project: str | None) -> dic
         return {"rc": 2, "out": "",
                 "err": f"[labmon] 主机 {hid} 是 {holder} 的个人私有主机，不能给他人项目使用\n"}
     if hc and is_personal_host(hc) and project:
-        from . import overview as O
-        allowed = O._host_allowed_projects(hc)
+        allowed = U.host_allowed_projects(hc)
         if allowed is not None and project not in allowed:
             return {"rc": 2, "out": "",
                     "err": f"[labmon] 主机 {hid} 仅限机主及已授权成员名下的项目使用，不能登记项目 {project}\n"}
