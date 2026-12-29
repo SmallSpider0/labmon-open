@@ -155,23 +155,29 @@ class PureBehaviorTest(SmallTest):
         self.assertIsNone(P.script_arg(["/usr/bin/sleep", "10"], "/w"))
 
     def test_par_window_blocks_and_cycle_wake_key(self):
-        # par=3 窗口内 3 个任务均依赖窗口外上游 -> 检出窗口死锁
+        # par=3 窗口内 3 个任务均依赖窗口外上游 -> 可推进
         lanes = [("p1", ["J1", "J2", "J3", "U1", "U2"],
                   {"J1": [("p1", "U1")], "J2": [("p1", "U1")], "J3": [("p1", "U2")]}, 3)]
         act = {("p1", n) for n in ("J1", "J2", "J3", "U1", "U2")}
-        self.assertEqual(P.par_window_blocks(lanes, act), {0: (["J1", "J2", "J3"], ["U1", "U2"])})
-        # par=2 间接链式依赖窗口外（A -> B -> C）-> 检出窗口死锁
+        self.assertEqual(P.par_window_blocks(lanes, act), {})
+        # par=2 间接链式依赖窗口外（A -> B -> C）-> 可推进
         lanes2 = [("p1", ["A", "B", "C"], {"A": [("p1", "B")], "B": [("p1", "C")]}, 2)]
-        self.assertEqual(P.par_window_blocks(lanes2, {("p1", n) for n in ("A", "B", "C")}), {0: (["A", "B"], ["C"])})
+        self.assertEqual(P.par_window_blocks(lanes2, {("p1", n) for n in ("A", "B", "C")}), {})
         # par=2 窗口内 B 等另一条清单可解任务 Y -> 不误报
         lanes3 = [
             ("p1", ["A", "B", "U"], {"A": [("p1", "U")], "B": [("p1", "Y")]}, 2),
             ("p1", ["Y"], {}, 1),
         ]
         self.assertEqual(P.par_window_blocks(lanes3, {("p1", n) for n in ("A", "B", "U", "Y")}), {})
-        # par=2 先跑完无依赖行 A 后，剩余 [B, C, D] 窗口死锁 -> 提前检出
+        # par=2 先跑完无依赖行 A 后，剩余 [B, C, D] 仍能推进
         lanes4 = [("p1", ["A", "B", "C", "D"], {"B": [("p1", "D")], "C": [("p1", "D")]}, 2)]
-        self.assertEqual(P.par_window_blocks(lanes4, {("p1", n) for n in ("A", "B", "C", "D")}), {0: (["B", "C"], ["D"])})
+        self.assertEqual(P.par_window_blocks(lanes4, {("p1", n) for n in ("A", "B", "C", "D")}), {})
+        # 成组成员必须同时进入窗口。显式依赖未解的行不能挤掉同伴。
+        gang = {("p1", n) for n in ("A", "B", "C")}
+        mates = dict.fromkeys(gang, gang)
+        lane = ("p1", ["A", "B", "C"], {}, 2)
+        self.assertEqual(P.par_window_blocks([lane], gang, mates), {0: (["A", "B"], ["C"])})
+        self.assertFalse(P.par_window_blocks([(*lane[:3], 3)], gang, mates))
         # cycle_wake_key 规范化路径与去重排序任务名
         self.assertEqual(
             P.cycle_wake_key("h1", "/r/proj/", "./sub/../q.txt", ["J2", "J1", "J2"]),

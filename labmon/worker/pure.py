@@ -2282,26 +2282,15 @@ def job_hints(cmd):
             "gang": gg.group(1) if gg else None, "gn": int(gg.group(2)) if gg and gg.group(2) else None}
 
 
-PAR_WIN_DEADLOCK_MARK = "窗口内任务均在等窗口外靠后的任务"   # 并行窗口死锁的提示语，判定用 win_deadlock
+PAR_WIN_DEADLOCK_MARK = "成组成员无法同时进入并行窗口"   # 并行窗口死锁的提示语，判定用 win_deadlock
 
 
 def par_window_blocks(lanes, active, gangs=None, skip_dead=None):
-    """并行清单（par > 1）窗口死锁判定（唯一实现：worker/deps.py 与 queuectl.py 共用，Python 3.8 纯函数）。
-
-    参数：
-    - lanes：[(project, jobs, deps, par), ...]
-      - jobs：该清单未完成任务列表（在跑的在前，其余按清单顺序）
-      - deps：{任务名: [(依赖项目, 依赖任务), ...]}（只列仍有未满足依赖的任务；在跑任务不列）
-      - par：清单并行数（>= 1）
-    - active：{(项目, 任务), ...}，当前所有仍在排/在跑的活跃任务集合（仅关心落在此集合内的依赖）
-    - gangs：可选 {(项目, 任务): {(项目, 任务), ...}}，同组成组任务集合
-    - skip_dead：可选 {(项目, 任务), ...}，固有不可自愈死依赖集合（#870，由 deps.dead_dep_closure 唯一计算）：
-      在 par > 1 车道中不占窗口槽位（避免因死依赖占格对正常等待行误报窗口死锁），且自身永不可放行（不进入 ok）。
-
-    通过可放行性不动点迭代：每轮将「所有 active 内依赖已解、且在所在每条清单剩余未完成列表中下标 < par
-    （成组时同组活跃成员须同时满足）」的任务移入可解集 ok；收敛后，凡 par > 1 且剩余未完成数 > par 的清单，
-    其前 par 格（窗口）已全部卡住、窗口外任务（索引 >= par）永远无法滑入窗口，返回 {清单下标: (win, outside)}。
-    """
+    """检查成组成员能否共同进入窗口，返回 {车道下标: (占格行, 窗外行)}。
+    按轮移走所有可完成的行，成组须同时就绪。串行只看队首，并行跳过显式依赖未解的行。
+    没有成组约束时，显式依赖与串行顺序环已由依赖图检出，无需再模拟窗口。"""
+    if not gangs:
+        return {}
     act = set(active or ())
     gang_map = gangs or {}
     dead_set = set(skip_dead or ())
@@ -2321,13 +2310,14 @@ def par_window_blocks(lanes, active, gangs=None, skip_dead=None):
                     ds.add(dk)
     nodes = set(node_lanes)
     ok = set()
-    changed = True
-    while changed:
-        changed = False
-        in_win = []
-        for i, (proj, _jobs, _deps, par) in enumerate(lanes):
-            p_eff = par if par and par > 1 else 1
-            in_win.append({(proj, n) for n in rems[i][:p_eff]})
+    while True:
+        windows = []
+        for i, (proj, _, _, par) in enumerate(lanes):
+            rows = rems[i]
+            if (par or 1) > 1:
+                rows = [n for n in rows if node_deps[proj, n] <= ok]
+            windows.append(rows)
+        in_win = [{(proj, n) for n in windows[i][:par or 1]} for i, (proj, _, _, par) in enumerate(lanes)]
         ready = set()
         for k in nodes - ok:
             if k in dead_set:
@@ -2350,14 +2340,13 @@ def par_window_blocks(lanes, active, gangs=None, skip_dead=None):
         if not add:
             break
         ok |= add
-        changed = True
         for i, (proj, _jobs, _deps, _par) in enumerate(lanes):
             rems[i] = [n for n in rems[i] if (proj, n) not in ok]
     out = {}
     for i, (_proj, _jobs, _deps, par) in enumerate(lanes):
         p_eff = par if par and par > 1 else 1
-        if p_eff > 1 and len(rems[i]) > p_eff:
-            out[i] = (rems[i][:p_eff], rems[i][p_eff:])
+        if p_eff > 1 and len(windows[i]) > p_eff:
+            out[i] = (windows[i][:p_eff], windows[i][p_eff:])
     return out
 
 

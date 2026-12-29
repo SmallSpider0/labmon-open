@@ -53,7 +53,7 @@ def _check_queue_cycle(
     par: int,
     rows: Sequence[tuple[str, str, str]],
 ) -> str | None:
-    """复用 worker.ops.check_cycle 按真实并行数 par 检查同队列环与并行窗口死锁。"""
+    """复用 worker.ops.check_cycle 按真实并行数 par 检查显式依赖环和串行顺序环。"""
     text = _build_queue_text(par, [(r[0], r[1]) for r in rows])
     done = {r[0] for r in rows if r[2] == "done"}
     failed = {r[0] for r in rows if r[2] in ("failed", "killed")}
@@ -373,7 +373,7 @@ def queue_add(
                     raise ColabPoolError(404, f"找不到插前目标任务：{before_name}")
                 insert_idx = pos_map[before_name]
 
-            # 事务内按真实 par 执行唯一防环与并行窗口死锁检查
+            # 事务内按真实 par 校验依赖环和串行顺序
             combined_rows: list[tuple[str, str, str]] = [(r["name"], r["line"], r["status"]) for r in existing]
             for off, it in enumerate(parsed):
                 combined_rows.insert(insert_idx + off, (it["name"], it["line"], "queued"))
@@ -779,7 +779,7 @@ def queue_par(
     *,
     t: float | None = None,
 ) -> dict[str, Any]:
-    """调整 Colab 池原生队列并行度 par（复用 worker.ops.check_cycle 校验窗口死锁）。"""
+    """调整 Colab 池原生队列并行度 par（复用 worker.ops.check_cycle 校验依赖环和串行顺序）。"""
     from .. import queuectl as QCTL
 
     ensure_migrated()

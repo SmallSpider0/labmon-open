@@ -209,8 +209,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.dep_idx, self.dead = {}, set()   # 各任务的状态 {(项目, 任务): pending|done|failed|stale}（dep_state）、其中可触发 afterany 的失败集
         self.dead_deps, self._dead_deps_now, self._slot_deps = {}, None, {}   # 固有不可自愈死依赖传递闭包（#870，deps.dead_dep_closure）
         self._cycle_nodes, self._dep_in_lanes, self._lane_dep_edges = set(), set(), {}   # 本轮固有环、车道任务集与显式依赖边集（dep_block 无环快速路径）
-        self._dep_next_cache = None           # 本轮 dep_next / par_window_blocks 单轮缓存
-        self._par_ctx = {}                    # 本轮可刷新并行清单窗口的 (q, rows, busy) 缓存（供 tick 在 dep_state 后同轮同步窗口）
+        self._dep_next_cache = None           # 本轮依赖图邻接缓存
         self.marks, self.todo = {}, []        # 本机各清单标完的 {(项目, 任务): done|failed} 与还会跑的（list_state；todo 写进状态给别的主机）
         self.dep_where, self.dep_lanes = {}, []   # 还会跑的任务在哪 {(项目, 任务): (主机（本机为 None）, 状态已多久没更新, 清单暂停的种类)}；清单项（dep_cycle 找环）
         self.dep_miss = {}                    # 依赖等的、哪里都找不到的任务 {(项目, 任务): 起算时刻}：满 DEP_MISS_S 才报找不到（dep_block；写进状态，接管时找回）
@@ -909,17 +908,22 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     limit = _P.list_per_host(text)
                 except ValueError as exc:
                     return None, (str(exc), False)
-                if limit != q.get("per_host") or _P.per_host_full(limit, len(mine)) or len(mine) >= _Q.list_par(text):
+                par = _Q.list_par(text)
+                if limit != q.get("per_host") or _P.per_host_full(limit, len(mine)) or len(mine) >= par:
+                    return None, _S.SKIP
+                if q.get("_jobs_ok") and par != q["par"]:  # 候选生成后缩成串行，旧窗口的后排行不能越过队首
                     return None, _S.SKIP
                 rows = _Q.first_rows(_Q.parse_jobs(text))
                 current_cmd = rows.get(job["name"], "").strip()
                 if current_cmd != job.get("cmd", "").strip():
+                    if q.get("_jobs_ok") and job["name"] in rows and "cmd" in job:
+                        return None, _S.SKIP  # 锁外选行后命令可能新增了依赖
                     hints = _Q.row_hints(job["name"], current_cmd)
                     if hints.get("scratch_error") or hints["scratch"] != job.get("scratch", 0.0):
                         return None, _S.SKIP
                 if job["name"] not in rows or (job.get("_limit_rev") and
                         (rows.get(job["name"], "").strip() != job["cmd"].strip()
-                         or _Q.list_par(text or "") != (q.get("par") or 1))):
+                         or par != (q.get("par") or 1))):
                     return None, ("%s 已不在清单里，这次不放" % job["name"], False)
             if not self._job_recheck(job):
                 return None, _S.SKIP
@@ -2847,7 +2851,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         lap = _C.Laps()                           # 各阶段耗时：整轮超过 TICK_SLOW_S 记一行（#599）
         limits, pol = self.settle(queues)
         lap("收尾")
-        waiting, reqs = self.requests(queues, first, pol=pol)
+        windows = []
+        waiting, slots = self.requests(queues, first, pol=pol, windows=windows)
         lap("读请求")
         try:
             self.sample(queues)                   # 先读主机现状：准入要用当前的内存与各任务实测
@@ -2866,19 +2871,17 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         lap("采样")
         self.queue_durs(queues)                   # 截止前的准入（req_dur）也要用各清单的估时
         now = _C.time.time()
-        prev_dead = set(getattr(self, "dead_deps", None) or ())
-        self.dep_state(queues, now, reqs)         # 本机各清单的状态（写进状态的 todo）与依赖等的任务各自的状态（prep 的 dep_block 与推演用）
-        cur_dead = set(getattr(self, "dead_deps", None) or ())
-        if cur_dead != prev_dead and getattr(self, "_par_ctx", None):
-            reqs = self._refresh_par_reqs(reqs, cur_dead)
+        self.dep_state(queues, now, slots)       # todo 已含清单全量依赖，单元申请另传
+        reqs = self._window_requests(windows) + slots
         self.gang_sync(now)                       # 成组：认组、读同伴的 gang.json，在跑的成员该停的跟着停（gang_watch）
         reqs = self.gang_doomed(reqs, now)        # 同一次开跑的同伴在这边跟上之前就失败了：没开跑的也记失败
         prep_snap = self.snapshot(limits, now=now) if reqs else None
         for r in reqs:
             self.prep(r, now, limits, snap=prep_snap)
         lap("依赖与预处理")
-        admit_reqs = [r for r in reqs if not r["held"] and not r["dep"]]
-        eligible = [r for r in reqs if r.get("code") not in _P.JOB_LIMIT_CODES and r.get("code") != "job_policy"]
+        candidates = [r for r in reqs if not r.get("_window_report")]
+        admit_reqs = [r for r in candidates if not r["held"] and not r["dep"]]
+        eligible = [r for r in candidates if r.get("code") not in _P.JOB_LIMIT_CODES and r.get("code") != "job_policy"]
         peer_snaps = self.assign_pool_holds(eligible, limits, now, pol)
         contended, self._joint_since = self.competition(now, pol, admit_reqs)
         self._contended = contended
@@ -3034,9 +3037,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         """与重跑共用清单短锁。抢不到锁留到下轮，拿到后重查放行条件，避免缓存清理前的空队列。"""
         try:
             with _OS.file_lock(q["jobs_path"] + ".lock", nonblocking=True):
-                if _P.file_sig(q["jobs_path"]) != signature:
-                    return None
                 if _Q.next_jobs(q, rows=rows) or not q.get("_state_ok"):
+                    return None
+                if _P.file_sig(q["jobs_path"]) != signature:
                     return None
                 return self._mark_snapshot(q["state"], rows)
         except OSError:
@@ -3059,12 +3062,11 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     pass
         return was_active
 
-    def requests(self, queues, first, pol=None):
+    def requests(self, queues, first, pol=None, *, windows=None):
         """各队列这一轮的请求：休眠中的跳过；目录不在、旧 gpu_queue.sh 还在跑、已暂停的直接进等待表；清单跑空的标 empty（项目暂时没实验）、收掉 lock，
         空满 IDLE_REG_S（2 天，#164）转休眠；其余取队首拼请求（new_req），加上单元申请（slot_reqs）。状态目录里有不是本机在盯的 current 时：
         别的主机放行的（run_elsewhere）不动、进等待表，其余接管（adopt：第一轮是上一个 worker 留下的；之后是那台被看板标成已归还以后留下的）。返回 (等待表, 请求)。"""
         waiting, reqs = [], []
-        self._par_ctx = {}
         self._job_pol = self.policy() if pol is None else pol
         now = _C.time.time()
         self.peers(now, every=self.peer_every(pol))  # 第一轮也要知道看板说哪些主机已归还（gone）；池内按 15s 刷新
@@ -3074,6 +3076,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         for q in queues:
             if q.get("sleeping"):                    # 已休眠：每轮只由 registry 用 file_sig 查清单文件，不再读状态目录与标记
                 continue
+            q.pop("empty", None)
+            q.pop("empty_since", None)
             if not os.path.isdir(q["root"]):
                 self.reg_idle.pop(q["key"], None)
                 self.sleep_marks.pop(q["key"], None)
@@ -3090,7 +3094,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             rows = _CR.order(self.excl_hold, q, rows, now)
             self.rekey(q)
             if q.get("shared"):                      # 算力池共享清单：逐行认领，不按整条归属等（#581）
-                w, rq = self.shared_round(q, rows)
+                w, rq = self.shared_round(q, rows, windows=windows)
                 waiting += [w] if w else []
                 reqs += rq
                 continue
@@ -3133,17 +3137,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     waiting.append({"key": q["key"], "q": q, "name": None, "why": "已暂停（状态目录有 paused）"})
                 continue
             busy_names = {j["name"] for j in run}
-            dd = getattr(self, "dead_deps", None) or None
-            jobs, dead_jobs = self._window(q, busy_names, rows, dd)   # 窗口：串行清单在跑时为空，并行清单跳过固有死依赖不占格（#870）
-            all_jobs = dead_jobs + jobs
-            if (q.get("par") or 1) > 1 and (all_jobs or run):
-                self._par_ctx[q["key"]] = (q, rows, busy_names)
-            if run:
-                self.reg_idle.pop(q["key"], None)
-                self.sleep_marks.pop(q["key"], None)
-                reqs += [_Q.queue_req(q, job) for job in all_jobs]
-                continue
-            if not all_jobs:
+            pending, items = self._queue_window(q, busy_names, rows, windows)
+            if not run and not pending:
                 if not cur_ok or pending_adopt or not q.get("_jobs_ok") or not q.get("_state_ok", True):   # current/清单/状态目录临时读取失败或接管未收尾：不能当成跑空，更不能进休眠（#164、#943）
                     continue
                 q["empty"] = True                 # 空着：清单里没有待办（项目暂时没实验），状态里标出来，别的项目不当它在抢卡
@@ -3165,48 +3160,46 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 continue
             self.reg_idle.pop(q["key"], None)
             self.sleep_marks.pop(q["key"], None)
-            reqs += [_Q.queue_req(q, job) for job in all_jobs]
+            reqs.extend(items)
         self.elsewhere = elsewhere
         return waiting, reqs + self.slot_reqs()
 
-    def _window(self, q, busy, rows, dead):
+    def _queue_window(self, q, busy, rows, windows):
+        """先判有无待办。tick 收集清单快照，等 dep_state 刷新后再选行；独立调用用当前依赖表。"""
+        marks = _Q.window_marks(q)
+        if marks is None or not (busy or any(not _Q.marked(marks, n) for n, _ in rows)):
+            return False, []
+        ctx = (q, busy, rows, marks)
+        if windows is None:
+            return True, self._window_requests([ctx])
+        windows.append(ctx)
+        return True, []
+
+    def _window_requests(self, windows):
+        reqs = []
+        for q, busy, rows, marks in windows:
+            jobs, reports = _Q.next_jobs(q, busy, rows, skip_dead=self.dead_deps, return_dead=True,
+                                         blocked=self._window_policy(q), waiting=self.dep_waiting, marks=marks)
+            reqs.extend(dict(_Q.queue_req(q, job), _window_report=True) for job in reports)
+            reqs.extend(_Q.queue_req(q, job) for job in jobs)
+        return reqs
+
+    def _window_policy(self, q):
         pol = getattr(self, "_job_pol", {})
         if (q.get("par") or 1) <= 1 or not _P.job_policy(pol, q).get("max_job_min"):
-            return _Q.next_jobs(q, busy, rows, skip_dead=dead, return_dead=True)
+            return None
         groups = _S.hist_index(self.hist, getattr(self, "hist_resets", None), dur=True).admit
 
         def blocked(job):
-            job["admit_min"] = _P.admit_minutes(groups, dict(job, project=q["project"]))
-            return _P.job_block(pol, job, q["project"], q)
-        return _Q.next_jobs(q, busy, rows, skip_dead=dead, return_dead=True, blocked=blocked)
+            item = dict(job, project=q["project"])
+            item["admit_min"] = _P.admit_minutes(groups, item)
+            return _P.job_block(pol, item, q=q)
+        return blocked
 
-    def _refresh_par_reqs(self, reqs, dead_set):
-        """dep_state 算出本轮最新 dead_deps 后，当轮同步刷新活跃并行清单的窗口请求（消除 1-tick 滞后，#870）。"""
-        par_ctx = getattr(self, "_par_ctx", None) or {}
-        if not par_ctx:
-            return reqs
-        rebuilt = {}
-        for k, (q, rows, busy_names) in par_ctx.items():
-            jobs, dead_jobs = self._window(q, busy_names, rows, dead_set or None)
-            rebuilt[k] = [_Q.queue_req(q, job) for job in (dead_jobs + jobs)]
-        out, placed = [], set()
-        for r in reqs:
-            lk = _C.lane_key(r) if r.get("kind") == "queue" else None
-            if lk in rebuilt:
-                if lk not in placed:
-                    placed.add(lk)
-                    out.extend(rebuilt[lk])
-            else:
-                out.append(r)
-        for k, items in rebuilt.items():
-            if k not in placed:
-                out.extend(items)
-        return out
-
-    def shared_round(self, q, rows):
+    def shared_round(self, q, rows, *, windows=None):
         """共享清单这一轮（requests 调，#581）：current 逐行看，本机留下的接管（adopt：worker 重启、启动握手没做完的），
         放它的主机看板已标归还（gone）的由这台在清单锁内代为收尾（settle_gone），别的主机正认领着的只排出窗口、不挡整条清单。
-        窗口是前 par − 全池已认领行数 行没认领、没标完、没待核验的（next_jobs 的 busy 给全池在跑的行名）。返回 (等待项或 None, 请求)。
+        窗口余量扣除全池已认领行。返回 (等待项或 None, 请求)。
         别的成员认领着行在跑、本机领不到（剩下的行都已被认领，或全池已跑满 par）是这条清单在正常跑，同整条清单跑满窗口一样不报等待（#635）；
         只有暂停这种整条清单真被挡住的才回等待项。
         仅当全池无待办且无任何主机认领、且清单/状态目录/current 均读成功时，与普通队列共用 _emit_qend 发出结束边沿（#943）；
@@ -3268,14 +3261,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             for c in others:
                 counts[c[3]] = counts.get(c[3], 0) + 1
         busy_names = {j["name"] for j in run} | {c[0] for c in others}
-        dd = getattr(self, "dead_deps", None) or None
-        jobs, dead_jobs = self._window(q, busy_names, rows, dd)
-        all_jobs = dead_jobs + jobs
-        if (q.get("par") or 1) > 1 and (all_jobs or run or others):
-            self._par_ctx[q["key"]] = (q, rows, busy_names)
+        pending, items = self._queue_window(q, busy_names, rows, windows)
         has_unsettled = any(uk[0] == q["key"] for uk in self.unsettled)
-        if all_jobs or run or others or pending_settle or has_unsettled:
-            return None, [_Q.queue_req(q, job) for job in all_jobs]
+        if pending or run or others or pending_settle or has_unsettled:
+            return None, items
         if cur_ok and q.get("_jobs_ok") and q.get("_state_ok", True):
             q["empty"] = True
             self._emit_qend(q)

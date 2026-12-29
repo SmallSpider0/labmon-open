@@ -403,8 +403,8 @@ class SimContext:
             busy = [j["name"] for j in w.lane(q["key"])]
             if q.get("shared"):
                 busy = list(busy) + m.queue.claimed(q, busy)
-            win, dead_win = m.queue.next_jobs(q, busy, skip_dead=dd, return_dead=True)
-            for item in list(win) + list(dead_win):
+            win, reports = m.queue.next_jobs(q, busy, skip_dead=dd, return_dead=True, waiting=w.dep_waiting)
+            for item in win + reports:
                 req = m.queue.queue_req(q, item)
                 blk = w.dep_block(req, now)
                 entry_map[(q["project"], item["name"])] = {"req": req, "block": blk}

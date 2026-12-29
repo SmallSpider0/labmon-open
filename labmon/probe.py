@@ -1352,9 +1352,8 @@ def aggregate_lane_waiting(items, ovt=None, shared=False):
 
 
 def par_dead_dep_stall(ln):
-    """并行车道窗口被不可自愈依赖（DEAD_DEPS）占满致 0/par 停摆的唯一判定（collect._lane、api._lane_state、waits 共用，#869、#870）。
-    当 par > 1、dep in DEAD_DEPS、running_n == 0 且 len(bad) >= par 时命中（若已有健康任务跳过死依赖滑入活跃窗口等待且非 #334 窗口死锁则不判停摆），
-    返回 {"dep", "par", "bad_n", "behind", "running_n"}（兼容旧快照缺 unfinished / running_n 简写）；否则返回 None。"""
+    """并行车道没有在跑或认领，且所有剩余有效行都等不来时才判停摆。
+    旧 worker 明报窗口死锁时保留窗外受阻数。缺 unfinished 的旧快照按具名等待项判断。"""
     if not isinstance(ln, dict):
         return None
     par = int(ln.get("par") or 1)
@@ -1362,12 +1361,12 @@ def par_dead_dep_stall(ln):
     bad = ln.get("bad") or {}
     bad_n = len(bad)
     running_n = int(ln.get("running_n") or 0)
-    if par <= 1 or dep not in _DEAD_DEP_RANK or running_n != 0 or bad_n < par:
+    if par <= 1 or dep not in _DEAD_DEP_RANK or not bad_n or running_n or ln.get("claimed"):
         return None
-    if ln.get("active_wait") and not ln.get("win_deadlock"):
-        return None
-    raw_unfin = ln.get("unfinished")
+    raw_unfin = ln.get("dep_pending", ln.get("unfinished"))
     unfinished = int(raw_unfin) if raw_unfin is not None else bad_n
+    if not (dep == "cycle" and ln.get("win_deadlock")) and (ln.get("active_wait") or unfinished != bad_n):
+        return None
     return {
         "dep": dep,
         "par": par,

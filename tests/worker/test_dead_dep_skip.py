@@ -1,4 +1,4 @@
-"""并行清单与共享清单遇不可自愈 after= 死依赖跳过窗口占格全面离线测试。
+"""并行清单与共享清单的依赖等待、放行与停摆判定离线测试。
 
 已迁至 SmallTest / MediumTest + World + subTest 表驱动，所有测试方法 <= 60 行。
 """
@@ -42,10 +42,9 @@ def _board_deps_with_psnap(w: World, ov_snap: dict, homes: dict, *, pa_snap: dic
         return W.board_deps_snapshot(ov_snap, t=w.now, ephemeral_recs=[], host_homes=homes)
 
 
-def _parse_lane_from_wv(wv: dict, q: dict, rows: list[str], lid: str, now: float):
+def _parse_lane_from_wv(wv: dict, q: dict, lid: str, now: float):
     k = os.path.normcase(os.path.normpath(os.path.join(q["root"], q["jobs"])))
-    raw = {"jobs": [{"name": r.split("|")[0], "cmd": r.split("|", 1)[1]} for r in rows if "|" in r],
-           "marks": [], "current": [], "worker": wv[k]}
+    raw = P.queue_gpu_queue(dict(q, worker=wv[k], me="observer"))
     ln, jobs = CL.parse_gpu_queue(raw, now)
     ln["id"], ln["host"], ln["label"] = lid, "t", lid
     for j in jobs:
@@ -92,8 +91,19 @@ class DeadDepClosureUnitTest(SmallTest):
         mix2 = [("pa", ["D1", "W1", "U1"], {"D1": [["pa", "U1"]], "W1": [["pa", "U1"]]}, 2)]
         self.assertEqual(WP.par_window_blocks(mix1, act_mix, skip_dead={("pa", "D1")}), {})
         self.assertEqual(WP.par_window_blocks(mix1, act_mix, skip_dead=set()), {})
-        self.assertEqual(WP.par_window_blocks(mix2, act_mix, skip_dead=set()), {0: (["D1", "W1"], ["U1"])})
+        self.assertEqual(WP.par_window_blocks(mix2, act_mix, skip_dead=set()), {})
         self.assertEqual(WP.par_window_blocks(mix2, act_mix, skip_dead={("pa", "D1")}), {})
+
+    def test_candidate_classes_and_serial_head(self):
+        m = World(self)._default_worker_mod()
+        jobs = [m.queue.job_of(n, "true") for n in ("wait", "dead", "limit", "free", "later")]
+        def select(par):
+            result = m.queue.window_candidates(enumerate(jobs), "pa", par, 1, {("pa", "dead")},
+                                               lambda j: "job_too_long" if j["name"] == "limit" else None,
+                                               lambda p, j: j["name"] in ("wait", "dead"))
+            return [(i, kind, code) for i, _, kind, code in result]
+        self.assertEqual(select(2), [(0, "wait", None), (1, "dead", None), (2, "policy", "job_too_long"), (3, "ready", None)])
+        self.assertEqual(select(1), [(0, "ready", None)])
 
     def test_deep_chain_no_recursion_error(self):
         m = World(self)._default_worker_mod()
@@ -108,6 +118,72 @@ class DeadDepClosureUnitTest(SmallTest):
 
 class DeadDepParallelWindowTest(MediumTest):
     """并行清单与共享并行清单真放行、推演、fit 与告警联动测试。"""
+
+    def test_long_chain_and_same_tick_refill_in_order(self):
+        world = World(self)
+        host = world.host("t").shared()
+        rows = ["# labmon: par=2", "A1|true # gpus=0"]
+        rows.extend(f"A{i}|true # gpus=0 after=A{i-1}" for i in range(2, 21))
+        rows += ["B1|true # gpus=0", "B2|true # gpus=0 after=B1", "C|true # gpus=0"]
+        q = world.queue("pa", "chains", rows, on=host)
+        self.assertCountEqual(world.tick(host), ["A1", "B1"])
+        self.assertFalse(host.worker.dead_deps)
+        # 同一轮由 pending 变为 done，死依赖集合没变，A2 仍须抢在 C 前面。
+        running = host.worker.running
+        del running[next(k for k, j in running.items() if j["name"] == "A1")]
+        q.done("A1").running("B1", pid=os.getpid())
+        world.advance(10)
+        self.assertEqual(world.tick(host, first=False), ["A2"])
+        self.assertFalse(host.worker.dead_deps)
+
+    def test_stale_board_and_unknown_eta_do_not_release_dependents(self):
+        world = World(self)
+        host = world.host("t").standalone()
+        q = world.queue("pa", "deps", ["# labmon: par=2", "a|true # gpus=0 after=pb/x",
+                        "b|true # gpus=0 afterany=pb/y", "c|true # gpus=0", "d|true # gpus=0",
+                        "e|true # gpus=0", "f|true # gpus=0"], on=host)
+        path = Path(host.worker.p.deps_board)
+        for age, status in ((0, "pending"), (WP.DEPS_BOARD_STALE_S + 1, "done"), (0, "done")):
+            jobs = {("pb", "x"): dict(st=status, host="o"),
+                    ("pb", "y"): dict(st="pending" if status == "pending" else "failed", host="o")}
+            FX.touch_changed(path, json.dumps(WP.encode_deps_board(jobs, [], world.now - age)))
+            launched = world.tick(host, queues=[q])
+            if status == "pending" or age:
+                self.assertCountEqual(launched, ["e", "f"] if age else ["c", "d"])
+                self.assertEqual({x["name"]: x["dep"] for x in host.status_dict()["waiting"]}, {"a": "wait", "b": "wait"})
+                host.worker.running.clear()
+                q.done(*launched).clear_current()
+            else:
+                self.assertCountEqual(launched, ["a", "b"])
+            world.advance(10)
+
+    def test_wait_only_never_ends_or_sleeps_and_serial_stays_fifo(self):
+        world = World(self)
+        host = world.host("t").shared()
+        up = world.queue("pa", "up", ["up|true # gpus=0"], on=host).paused("暂停")
+        q = world.queue("pa", "all", ["# labmon: par=2", "a|true # after=up", "b|true # afterany=up"], on=host)
+        serial = world.queue("pa", "serial", ["x|true # gpus=0 after=up", "tail|true # gpus=0"], on=host)
+        worker = host.worker
+        worker.active.add(q.q["key"])
+        for first in (True, False):
+            self.assertEqual(world.tick(host, queues=[up, q, serial], first=first), [])
+            self.assertIn(q.q["key"], worker.active)
+            self.assertNotIn(q.q["key"], worker.reg_idle)
+            self.assertFalse(q.q.get("empty") or q.q.get("sleeping"))
+            self.assertEqual({x["name"] for x in host.status_dict()["waiting"] if x["dep"]}, {"a", "b", "x"})
+            world.advance(WP.IDLE_REG_S + 5)
+
+    def test_non_dependency_blocks_keep_slots(self):
+        world = World(self)
+        host = world.host("t").shared().gpus(1, total_mb=40000)
+        rows = ["# labmon: par=2", "hold_x|true # gpus=0", f"miss|true # gpus=0 needs={world.root}/absent.dat", "free|true # gpus=0"]
+        q = world.queue("pa", "reserve", rows, on=host)
+        self.assertEqual(world.tick(host, queues=[q]), ["hold_x"])
+        self.assertEqual([x["name"] for x in host.status_dict()["waiting"]], ["miss"])
+        q2 = world.queue("pa", "resource", ["# labmon: par=2", "big|true # gpus=4", "mate|true # gpus=0 gang=g:2",
+                                             "tail|true # gpus=0"], on=host)
+        self.assertEqual(world.tick(host, queues=[q2], first=False), [])
+        self.assertEqual({x["name"] for x in host.status_dict()["waiting"]}, {"big", "mate"})
 
     def test_par_list_skips_multiwave_dead_deps_and_keeps_alerts_stable(self):
         w = World(self)
@@ -158,7 +234,7 @@ class DeadDepParallelWindowTest(MediumTest):
         wmap5 = {x["name"]: x for x in t.status_dict()["waiting"] if x["root"] == str(q_mix.root)}
         self.assertEqual({k: v["dep"] for k, v in wmap5.items()}, {"w1": "wait", "w2": "wait"})
 
-    def test_normal_wait_still_holds_slot_and_serial_never_skips(self):
+    def test_parallel_skips_normal_wait_and_serial_never_skips(self):
         w = World(self)
         t = w.host("t").shared().gpus(1, total_mb=40000)
         q_up = w.queue("pa", "up", ["root_fail|true   # gpus=0 est_min=1", "live_up|true   # gpus=0 est_min=30"], on=t).failed("root_fail")
@@ -166,7 +242,7 @@ class DeadDepParallelWindowTest(MediumTest):
         q_ser = w.queue("pa", "serial", ["sd1|true   # gpus=0 est_min=10 after=root_fail", "su1|true   # gpus=0 est_min=10"], on=t)
         q_any = w.queue("pa", "any_par", ["# labmon: par=2", "b_any|true   # gpus=0 est_min=10 afterany=root_fail", "c_ok|true   # gpus=0 est_min=10 after=b_any", "u_after|true   # gpus=0 est_min=10"], on=t)
         launched = w.tick(t, queues=[q_up, q_mix, q_ser, q_any])
-        self.assertEqual(sorted(launched), ["b_any", "live_up", "u1"])
+        self.assertEqual(sorted(launched), ["b_any", "live_up", "u1", "u2", "u_after"])
         st = t.status_dict()
         wmap = {x["name"]: x["dep"] for x in st["waiting"]}
         self.assertEqual({k: wmap[k] for k in ("d1", "w_ok", "sd1", "c_ok")}, {"d1": "failed", "w_ok": "wait", "sd1": "failed", "c_ok": "wait"})
@@ -178,20 +254,20 @@ class DeadDepParallelWindowTest(MediumTest):
         w = World(self)
         t = w.host("t").shared().gpus(1, total_mb=40000)
         q = w.queue("pa", "miss", ["# labmon: par=2", "m1|true   # gpus=0 est_min=10 after=ghost_x", "m2|true   # gpus=0 est_min=10 after=m1", "u1|true   # gpus=0 est_min=10", "u2|true   # gpus=0 est_min=10"], on=t)
-        self.assertEqual(w.tick(t, queues=[q]), [])
+        self.assertCountEqual(w.tick(t, queues=[q]), ["u1", "u2"])
         st1 = t.status_dict()
         self.assertEqual({x["name"]: x["dep"] for x in st1["waiting"]}, {"m1": "wait", "m2": "wait"})
-        self.assertEqual(st1["plan"]["lanes"][0]["jobs"], [])
+        self.assertCountEqual([j["name"] for j in st1["plan"]["lanes"][0]["jobs"]], ["u1", "u2"])
 
         w.advance(t.m.DEP_MISS_S - 5)
         self.assertEqual(w.tick(t, queues=[q], first=False), [])
         w.advance(6)
-        self.assertEqual(sorted(w.tick(t, queues=[q], first=False)), ["u1", "u2"])
+        self.assertEqual(w.tick(t, queues=[q], first=False), [])
         st2 = t.status_dict()
         self.assertEqual({x["name"]: x["dep"] for x in st2["waiting"]}, {"m1": "missing", "m2": "missing"})
         self.assertEqual([j["name"] for j in st2["plan"]["lanes"][0]["jobs"]], ["u1", "u2"])
 
-    def test_intrinsic_cycle_skips_while_window_deadlock_still_blocks(self):
+    def test_intrinsic_cycle_skips_and_reverse_chain_runs(self):
         w = World(self)
         t = w.host("t").shared().gpus(1, total_mb=40000)
         qs = [
@@ -201,12 +277,12 @@ class DeadDepParallelWindowTest(MediumTest):
             w.queue("pa", "mix_ok", ["# labmon: par=2", "d1|true   # gpus=0 est_min=10 after=root_fail", "w1|true   # gpus=0 est_min=10 after=u3", "u3|true   # gpus=0 est_min=10"], on=t),
         ]
         launched = w.tick(t, queues=qs)
-        self.assertEqual(sorted(launched), ["u1", "u2", "u3"])
+        self.assertEqual(sorted(launched), ["c", "u1", "u2", "u3"])
         wmap = {x["name"]: x for x in t.status_dict()["waiting"]}
-        for nm in ("x", "y", "tail", "a", "b"):
+        for nm in ("x", "y", "tail"):
             self.assertEqual(wmap[nm]["dep"], "cycle")
         for nm in ("a", "b"):
-            self.assertIn("窗口内任务均在等窗口外靠后的任务", wmap[nm]["why"])
+            self.assertEqual(wmap[nm]["dep"], "wait")
         self.assertEqual((wmap["d1"]["dep"], wmap["w1"]["dep"]), ("failed", "wait"))
 
     def test_unknown_duration_upstream_still_holds_slot_in_simulate_and_backlog(self):
@@ -299,12 +375,12 @@ class DeadDepParallelWindowTest(MediumTest):
         old_caps = [c for c in t.m.CAPS if c != t.m.DEPS_ANY_CAP]
 
         old_h.write_status(todo=old_todo, caps=old_caps)
-        self.assertEqual(w.tick(t, queues=[ql]), ["u1"])
+        self.assertCountEqual(w.tick(t, queues=[ql]), ["u1", "u2"])
         self.assertNotIn(("pa", "mid"), t.worker.dead_deps)
         self.assertEqual(next(x["dep"] for x in t.status_dict()["waiting"] if x["name"] == "j_down"), "wait")
 
         old_h.write_status(todo=old_todo, caps=list(t.m.CAPS))
-        self.assertEqual(w.tick(t, queues=[ql], first=False), ["u2"])
+        self.assertEqual(w.tick(t, queues=[ql], first=False), [])
         self.assertIn(("pa", "j_down"), t.worker.dead_deps)
 
         ov_old = {"hosts": [
@@ -326,17 +402,16 @@ class DeadDepParallelWindowTest(MediumTest):
         rows_par = ["# labmon: par=2", "A|true   # gpus=0 est_min=5 after=B", "B|true   # gpus=0 est_min=5 after=A", "W|true   # gpus=0 est_min=5 after=slow_up"]
         rows_wl = ["# labmon: par=2", "a1|true   # gpus=0 est_min=5 after=b1", "b1|true   # gpus=0 est_min=5 after=c1", "c1|true   # gpus=0 est_min=5"]
         qs = [w.queue("pa", "up", ["slow_up|true   # gpus=0"], on=t), w.queue("pa", "par", rows_par, on=t), w.queue("pa", "wlock", rows_wl, on=t)]
-        self.assertEqual(w.tick(t, queues=qs), ["slow_up"])
+        self.assertCountEqual(w.tick(t, queues=qs), ["slow_up", "c1"])
         wv = P.worker_view(t.worker.p.status, 180)
-        v_par, ln_par, jobs_par = _parse_lane_from_wv(wv, qs[1].q, rows_par, "l_par", w.now)
-        v_wl, ln_wl, jobs_wl = _parse_lane_from_wv(wv, qs[2].q, rows_wl, "l_wl", w.now)
-        self.assertEqual((v_par["win_deadlock"], v_wl["win_deadlock"], ln_par["dep"], ln_par["running_n"]), (False, True, "cycle", 0))
+        v_par, ln_par, jobs_par = _parse_lane_from_wv(wv, qs[1].q, "l_par", w.now)
+        v_wl, ln_wl, jobs_wl = _parse_lane_from_wv(wv, qs[2].q, "l_wl", w.now)
+        self.assertEqual((v_par["win_deadlock"], v_wl["win_deadlock"], ln_par["dep"], ln_par["running_n"]), (False, False, "cycle", 0))
         self.assertIsNone(next(j for j in jobs_par if j["id"] == "W").get("eta_ts"))
         snap_par = {"hosts": [{"id": "t", "label": "t"}], "lanes": [ln_par], "jobs": jobs_par}
         self.assertEqual((W.job_state(snap_par, "A", [])["st"], W.job_state(snap_par, "B", [])["st"], W.job_state(snap_par, "W", [])["st"]), ("blocked", "blocked", "queued"))
         st_c1 = W.job_state({"hosts": [{"id": "t", "label": "t"}], "lanes": [ln_wl], "jobs": jobs_wl}, "c1", [])
-        self.assertEqual(st_c1["st"], "blocked")
-        self.assertIn("并行窗口已死锁", st_c1["text"])
+        self.assertEqual(st_c1["st"], "running")
 
         st_old = t.status_dict()
         for item in st_old["waiting"]:
@@ -387,13 +462,13 @@ class DeadDepParallelWindowTest(MediumTest):
         l1 = w.tick(w1)
         for nm in ("mid", "d1", "d2"):
             self.assertNotIn(("pa", nm), w1.worker.dead_deps)
-        self.assertNotIn("free1", l1)
+        self.assertIn("free1", l1)
         self.assertEqual(w1.worker.dead_deps.get(("pa", "other_x")), ("failed", ("pa", "root_fail"), ("pa", "root_fail")))
 
         st1_fresh = dict(w1.status_dict(), t=w.now - 1)
         FX.touch_changed(Path(w1.worker.p.status), json.dumps(st1_fresh))
         q_w3 = w.queue("pa", "w3dn", ["# labmon: par=2", "w3a|true   # gpus=0 after=mid", "w3b|true   # gpus=0 after=mid", "w3free|true   # gpus=0"], on=w3, register=False)
-        self.assertNotIn("w3free", w.tick(w3, queues=[q_w3]))
+        self.assertIn("w3free", w.tick(w3, queues=[q_w3]))
         self.assertNotIn(("pa", "mid"), w3.worker.dead_deps)
 
         glob = {"t": w.now, "hosts": [
@@ -418,7 +493,7 @@ class DeadDepParallelWindowTest(MediumTest):
 
         for h, qs in ((w3, [q_m3]), (w2, [q_m2])):
             w.tick(h, queues=qs)
-        self.assertEqual(w.tick(w1, queues=[q_m1, q_2h, q_fr]), [])
+        self.assertCountEqual(w.tick(w1, queues=[q_m1, q_2h, q_fr]), ["free1", "free2", "free_hold"])
         self.assertEqual(w1.worker.dead_deps, {})
         self.assertTrue({("pa", "typo"), ("pa", "typo2"), ("pa", "brand_new")} <= set(w1.worker.dep_miss))
 
@@ -435,14 +510,14 @@ class DeadDepParallelWindowTest(MediumTest):
         l1 = w.tick(w1, queues=[q_m1, q_2h])
         self.assertEqual(w1.worker.dead_deps.get(("pa", "d1")), ("missing", ("pa", "mid"), ("pa", "typo")))
         self.assertEqual(w1.worker.dead_deps.get(("pa", "e1")), ("missing", ("pa", "r1"), ("pa", "typo2")))
-        self.assertEqual(sorted(l1), ["free1", "free2"])
+        self.assertEqual(l1, [])
 
         w4 = w.host("m4").shared()
         q_off = w.queue("pa", "offq", ["off_mid|true   # gpus=0 after=off_ghost"], on=w4, register=False)
         w.tick(w4, queues=[q_off])
         FX.touch_changed(Path(w4.worker.p.status), json.dumps(dict(w4.status_dict(), t=w.now - (w1.m.STATUS_STALE_S + 60))))
         q_m1_off = w.queue("pa", "m1_off", ["# labmon: par=2", "g1|true   # gpus=0 after=off_mid", "g2|true   # gpus=0 after=off_mid", "free_off|true   # gpus=0"], on=w1, register=False)
-        self.assertEqual(w.tick(w1, queues=[q_m1_off]), [])
+        self.assertEqual(w.tick(w1, queues=[q_m1_off]), ["free_off"])
         self.assertNotIn(("pa", "off_ghost"), w1.worker.dep_miss)
         self.assertNotIn(("pa", "off_mid"), w1.worker.dead_deps)
 
@@ -463,7 +538,7 @@ class DeadDepPreReviewRegressionTest(MediumTest):
         for step in (0, 30, w1.m.DEP_MISS_S + 60, 3 * w1.m.DEP_MISS_S):
             w.set_time(t0 + step)
             self.assertEqual(w.tick(w2, queues=[q_m2a, q_m2b], first=(step == 0)), [])
-            self.assertEqual(w.tick(w1, queues=[q_dn, q_dn2], first=(step == 0)), [])
+            self.assertCountEqual(w.tick(w1, queues=[q_dn, q_dn2], first=(step == 0)), ["free1", "free2"] if step == 0 else [])
             m2_deps = {n: ds for ln in w2.worker.todo for n, ds in ln["deps"].items()}
             self.assertEqual((m2_deps.get("r_mid"), m2_deps.get("r_any")), ([["pa", "f0"]], [["pa", "f1"]]))
             self.assertNotIn(("pa", "f0"), w1.worker.dep_miss)
@@ -512,13 +587,13 @@ class DeadDepPreReviewRegressionTest(MediumTest):
         self.assertEqual((wmap["h1"]["dep"], wmap["h1"]["held"]), (None, "deadline"))
 
         wv = P.worker_view(t.worker.p.status, 180)
-        v_d, ln_d, jobs_d = _parse_lane_from_wv(wv, qs[1].q, rows_dead, "l_dead", w.now)
+        v_d, ln_d, jobs_d = _parse_lane_from_wv(wv, qs[1].q, "l_dead", w.now)
         self.assertEqual((set(v_d["bad"]), bool(v_d.get("active_wait")), bool(P.par_dead_dep_stall(ln_d))), ({"b1", "b2", "b3"}, False, True))
         snap_d = {"hosts": [{"id": "t", "label": "t"}], "lanes": [ln_d], "jobs": jobs_d}
         for nm in ("b1", "b2", "b3"):
             self.assertEqual(W.job_state(snap_d, nm, [])["st"], "blocked", nm)
 
-        v_m, ln_m, jobs_m = _parse_lane_from_wv(wv, qs[2].q, rows_mix, "l_mix", w.now)
+        v_m, ln_m, jobs_m = _parse_lane_from_wv(wv, qs[2].q, "l_mix", w.now)
         self.assertEqual((set(v_m["bad"]), bool(v_m.get("active_wait")), v_m["held"], v_m["dep"], P.par_dead_dep_stall(ln_m)), ({"c1", "c2"}, True, None, "failed", None))
         snap_m = {"hosts": [{"id": "t", "label": "t"}], "lanes": [ln_m], "jobs": jobs_m}
         self.assertEqual((W.job_state(snap_m, "h1", [])["st"], W.job_state(snap_m, "c2", [])["st"]), ("queued", "blocked"))
@@ -635,9 +710,8 @@ class DeadDepScalePerfTest(MediumTest):
 
         t0 = time.monotonic()
         with mock.patch.object(p_mod, "par_window_blocks", counted):
+            t.worker.dep_state([q.q], w.now)
             _, reqs = t.worker.requests([q.q], True)
-            t.worker.dep_state([q.q], w.now, reqs)
-            reqs = t.worker._refresh_par_reqs(reqs, set(t.worker.dead_deps))
             snap = t.worker.snapshot({})
             for r in reqs:
                 t.worker.prep(r, w.now, {}, snap=snap)

@@ -167,8 +167,8 @@ class AggregateAndStallUnitTest(SmallTest):
         self.assertIs(C.DEAD_DEPS, WP.DEAD_DEPS)
         self.assertIs(W.DEAD_DEPS, WP.DEAD_DEPS)
         self.assertIs(PO.DEAD_DEPS, WP.DEAD_DEPS)
-        cyc_state = A._lane_state({"par": 2, "dep": "cycle", "bad": {"c1": "环", "c2": "环"}, "running_n": 0, "unfinished": 3})
-        self.assertIn("依赖死锁占满", cyc_state)
+        cyc_state = A._lane_state({"par": 2, "dep": "cycle", "bad": {"c1": "环", "c2": "环"}, "running_n": 0, "unfinished": 2})
+        self.assertIn("2 行因依赖死锁受阻", cyc_state)
         self.assertIn("labmon queue rm --cascade-after --dry-run", cyc_state)
         self.assertNotIn("labmon queue retry", cyc_state)
 
@@ -214,6 +214,18 @@ class AggregateAndStallUnitTest(SmallTest):
                 agg = P.aggregate_lane_waiting(items, ovt=ovt, shared=shared)
                 self.assertEqual((agg["dep"], agg["head"], agg["held"], agg["held_t"], agg["active_wait"]), expect)
 
+    def test_claim_and_pending_names_from_queue(self):
+        wk = dict(par=2, dep="failed", bad={"a": "失败"})
+        raw = dict(worker=wk, jobs=[dict(name=n) for n in ("a", "a", "b")], marks={"b.verify": T0})
+        lane, jobs = C.parse_gpu_queue(raw, T0)
+        C.summarize_lane_jobs(lane, jobs)
+        self.assertEqual(P.par_dead_dep_stall(lane)["bad_n"], 1)
+        raw["current"] = [dict(name="a", pid=0, attempt=1, alive=False)]
+        self.assertIsNone(P.par_dead_dep_stall(C.parse_gpu_queue(raw, T0)[0]))
+        raw["current"] = []
+        raw["marks"] = {"a.done": T0}
+        self.assertIsNone(P.par_dead_dep_stall(C.parse_gpu_queue(raw, T0)[0]))
+
     def test_par_dead_dep_stall_boundaries_and_legacy_compat(self):
         cases = [
             ("par1", {"par": 1, "dep": "failed", "bad": {"a": "x"}, "running_n": 0, "unfinished": 3}, None),
@@ -223,7 +235,10 @@ class AggregateAndStallUnitTest(SmallTest):
             ("active_failed", {"par": 2, "dep": "failed", "bad": {"a": "x", "b": "y"}, "running_n": 0, "unfinished": 3, "active_wait": True}, None),
             ("active_cycle", {"par": 2, "dep": "cycle", "bad": {"a": "x", "b": "y"}, "running_n": 0, "unfinished": 3, "active_wait": True}, None),
             ("win_deadlock", {"par": 2, "dep": "cycle", "bad": {"a": "x", "b": "y"}, "running_n": 0, "unfinished": 3, "active_wait": True, "win_deadlock": True}, {"dep": "cycle", "par": 2, "bad_n": 2, "behind": 1, "running_n": 0}),
-            ("failed_stall", {"par": 2, "dep": "failed", "bad": {"a": "x", "b": "y"}, "running_n": 0, "unfinished": 5}, {"dep": "failed", "par": 2, "bad_n": 2, "behind": 3, "running_n": 0}),
+            ("healthy_tail", {"par": 2, "dep": "failed", "bad": {"a": "x", "b": "y"}, "unfinished": 5}, None),
+            ("claimed", {"par": 2, "dep": "failed", "bad": {"a": "x"}, "unfinished": 1, "claimed": ["b"]}, None),
+            ("last_bad", {"par": 3, "dep": "failed", "bad": {"a": "x"}, "unfinished": 1},
+             {"dep": "failed", "par": 3, "bad_n": 1, "behind": 0, "running_n": 0}),
             ("legacy_compat", {"par": 3, "dep": "cycle", "bad": {"a": "x", "b": "y", "c": "z"}}, {"dep": "cycle", "par": 3, "bad_n": 3, "behind": 0, "running_n": 0}),
         ]
         for label, lane, expect in cases:
@@ -265,13 +280,19 @@ class SharedDepStallIntegrationTest(MediumTest):
         }, out_dir=w.root / "out2", t=T0)
         ln2 = snap2["lanes"][0]
         self.assertEqual((ln2["dep"], ln2["head"], ln2["unfinished"], ln2["running_n"], set(ln2["bad"])), ("failed", "b1", 4, 0, {"b1", "b2"}))
-        self.assertIn("并行窗口已被 2 行不可自愈依赖占满（0/2 停摆，连带堵死后段 2 行无法放行", A._lane_state(ln2))
-        jst = W._job_state_core(snap2, "free1", [])
-        self.assertEqual(jst["st"], "blocked")
-        self.assertIn("0/2 停摆，连带堵死后段 2 行", jst["blocked_why"])
+        self.assertNotIn("停摆", A._lane_state(ln2))
+        self.assertEqual(W._job_state_core(snap2, "free1", [])["st"], "queued")
+        for name in ("free1", "free2"):
+            (root / "state" / f"{name}.done").touch()
+        snap3 = _build_shared_snap(root, {
+            "m1": _member_entry("m1", root, "jobs/q.txt", [
+                dict(root=str(root), queue="jobs/q.txt", name=n, dep="failed", why="等的 prep 跑失败了") for n in ("b1", "b2")
+            ])
+        }, out_dir=w.root / "out3")
+        self.assertIn("0/2 停摆", A._lane_state(snap3["lanes"][0]))
 
         w1, sf = self._run_wait_check(w, "rewake", snap1)
-        w2, _ = self._run_wait_check(w, "rewake", snap2, sf=sf)
+        w2, _ = self._run_wait_check(w, "rewake", snap3, sf=sf)
         self.assertIn("dep:pool_lane:b1:failed", w1)
         self.assertIn("dep:pool_lane:b1:stall:failed", w2)
 
@@ -300,7 +321,7 @@ class SharedDepStallIntegrationTest(MediumTest):
         self.assertEqual(jst["st"], "blocked")
         self.assertIn("并行窗口已死锁", jst["blocked_why"])
 
-    def test_single_host_missing_dep_stall_via_worker_view(self):
+    def test_single_host_missing_dep_with_healthy_tail(self):
         w = World(self)
         now = w.now
         root = _make_queue_dir(w.root / "miss_q", ["# par=2", "m1|echo 1  # after=ghost", "m2|echo 2  # after=ghost", "ok1|echo 3"])
@@ -318,9 +339,9 @@ class SharedDepStallIntegrationTest(MediumTest):
         with mock.patch.object(C.EP, "duplicate_jobs", return_value={}):
             snap = C.build(cfg, {"h1": ({"t": now, "gpu": [], "gpu_procs": [], "mounts": [], "checks": [], "queues": {"q1": raw_q}, "errors": []}, None)}, w.root / "out_s")
         dep_al = [a for a in snap["alerts"] if a["key"].startswith("dep:")]
-        self.assertEqual([a["key"] for a in dep_al], ["dep:q1:m1:stall:missing"])
-        self.assertIn("0/2 整条车道停摆，连带堵死后段 1 行无法放行", dep_al[0]["msg"])
-        self.assertEqual(W._job_state_core(snap, "ok1", [])["st"], "blocked")
+        self.assertEqual([a["key"] for a in dep_al], ["dep:q1:m1:missing"])
+        self.assertNotIn("停摆", dep_al[0]["msg"])
+        self.assertEqual(W._job_state_core(snap, "ok1", [])["st"], "queued")
 
     def _collect_retry_alert_cases(self, w: World) -> dict[str, dict]:
         """构造 15 种死依赖停摆与重试/移除命令场景表，返回标准化后的 {case: {key, msg}} 供黄金文件比对。"""
@@ -373,27 +394,27 @@ class SharedDepStallIntegrationTest(MediumTest):
             return {"key": al[0]["key"], "msg": _norm_msg(al[0]["msg"], roots_map)}
 
         out = {
-            "cross_lane_failed": run_case("cross", ["# par=2", "b1|echo 1  # after=prep", "b2|echo 2  # after=prep", "free1|echo 3"], [{"name": "b1", "dep": "failed", "why": "等的 prep 跑失败了"}, {"name": "b2", "dep": "failed", "why": "等的 prep 跑失败了"}], dn_jobs="jobs/train.txt", up_specs=[("up_l", "h_prep", "jobs/prepare.txt", ["prep|echo f"], ("prep",), (), None, {})], dn_first=True),
-            "cross_project_failed": run_case("xproj", ["# par=2", "b1|echo 1  # after=other_p/ext_prep", "b2|echo 2  # after=other_p/ext_prep", "free1|echo 3"], [{"name": "b1", "dep": "failed", "why": "等的 other_p/ext_prep 跑失败了"}, {"name": "b2", "dep": "failed", "why": "等的 other_p/ext_prep 跑失败了"}]),
-            "multi_root_two_jobs": run_case("mroot", ["# par=2", "b1|echo 1  # after=prep1", "b2|echo 2  # after=prep2", "free1|echo 3"], [{"name": "b1", "dep": "failed", "why": "等的 prep1 跑失败了"}, {"name": "b2", "dep": "failed", "why": "等的 prep2 跑失败了"}], up_specs=[("up_a", "h1", "jobs/q.txt", ["prep1|echo 1", "prep2|echo 2", "dup_up|echo d"], ("prep1", "prep2", "dup_up"), (), None, {}), ("up_b", "h1", "jobs/q.txt", ["dup_up|echo d2"], ("dup_up",), (), None, {})]),
-            "multi_root_ambiguous_dup": run_case("mdup", ["# par=2", "d1|echo 1  # after=dup_up", "d2|echo 2  # after=dup_up", "free1|echo 3"], [{"name": "d1", "dep": "failed", "why": "等的 dup_up 跑失败了"}, {"name": "d2", "dep": "failed", "why": "等的 dup_up 跑失败了"}], up_specs=[("up_a", "h1", "jobs/q.txt", ["dup_up|echo d1"], ("dup_up",), (), None, {}), ("up_b", "h1", "jobs/q.txt", ["dup_up|echo d2"], ("dup_up",), (), None, {})], expected_key="dep:dn_l:d1:stall:failed"),
+            "cross_lane_failed": run_case("cross", ["# par=2", "b1|echo 1  # after=prep", "b2|echo 2  # after=prep"], [{"name": "b1", "dep": "failed", "why": "等的 prep 跑失败了"}, {"name": "b2", "dep": "failed", "why": "等的 prep 跑失败了"}], dn_jobs="jobs/train.txt", up_specs=[("up_l", "h_prep", "jobs/prepare.txt", ["prep|echo f"], ("prep",), (), None, {})], dn_first=True),
+            "cross_project_failed": run_case("xproj", ["# par=2", "b1|echo 1  # after=other_p/ext_prep", "b2|echo 2  # after=other_p/ext_prep"], [{"name": "b1", "dep": "failed", "why": "等的 other_p/ext_prep 跑失败了"}, {"name": "b2", "dep": "failed", "why": "等的 other_p/ext_prep 跑失败了"}]),
+            "multi_root_two_jobs": run_case("mroot", ["# par=2", "b1|echo 1  # after=prep1", "b2|echo 2  # after=prep2"], [{"name": "b1", "dep": "failed", "why": "等的 prep1 跑失败了"}, {"name": "b2", "dep": "failed", "why": "等的 prep2 跑失败了"}], up_specs=[("up_a", "h1", "jobs/q.txt", ["prep1|echo 1", "prep2|echo 2", "dup_up|echo d"], ("prep1", "prep2", "dup_up"), (), None, {}), ("up_b", "h1", "jobs/q.txt", ["dup_up|echo d2"], ("dup_up",), (), None, {})]),
+            "multi_root_ambiguous_dup": run_case("mdup", ["# par=2", "d1|echo 1  # after=dup_up", "d2|echo 2  # after=dup_up"], [{"name": "d1", "dep": "failed", "why": "等的 dup_up 跑失败了"}, {"name": "d2", "dep": "failed", "why": "等的 dup_up 跑失败了"}], up_specs=[("up_a", "h1", "jobs/q.txt", ["dup_up|echo d1"], ("dup_up",), (), None, {}), ("up_b", "h1", "jobs/q.txt", ["dup_up|echo d2"], ("dup_up",), (), None, {})], expected_key="dep:dn_l:d1:stall:failed"),
             "four_failed_upstreams_skips_done": run_case("four", ["# par=2", "b1|echo 1  # after=prep_ok,prep1,prep2", "b2|echo 2  # after=prep3,prep4"], [{"name": "b1", "dep": "failed", "why": "等的 prep1、prep2 跑失败了"}, {"name": "b2", "dep": "failed", "why": "等的 prep3、prep4 跑失败了"}], up_specs=[("up_l", "m1", "jobs/q.txt", ["prep_ok|echo ok", "prep1|echo 1", "prep2|echo 2", "prep3|echo 3", "prep4|echo 4"], ("prep1", "prep2", "prep3", "prep4"), ("prep_ok",), None, {})]),
-            "push_ephemeral_only": run_case("push_ephemeral_only", ["# par=2", "b1|echo 1  # after=prep_eph", "b2|echo 2  # after=prep_eph", "free1|echo 3"], [{"name": "b1", "dep": "failed", "why": "等的 prep_eph 跑失败了"}, {"name": "b2", "dep": "failed", "why": "等的 prep_eph 跑失败了"}], with_eph=True),
-            "mixed_worker_and_ephemeral": run_case("mix_eph", ["# par=2", "b1|echo 1  # after=prep_w", "b2|echo 2  # after=prep_eph", "free1|echo 3"], [{"name": "b1", "dep": "failed", "why": "等的 prep_w 跑失败了"}, {"name": "b2", "dep": "failed", "why": "等的 prep_eph 跑失败了"}], up_specs=[("w_l", "m1", "jobs/q.txt", ["prep_w|echo f"], ("prep_w",), (), None, {})], with_eph=True),
-            "returned_host_only": run_case("ret_only", ["# par=2", "b1|echo 1  # after=prep", "b2|echo 2  # after=prep", "free1|echo 3"], [{"name": "b1", "dep": "failed", "why": "等的 prep 跑失败了"}, {"name": "b2", "dep": "failed", "why": "等的 prep 跑失败了"}], up_specs=[("old_l", "h_old", "jobs/q.txt", ["prep|echo old"], ("prep",), (), {"prep.failed": now - 600}, {"read_via": "m1"})], ret_hosts={"h_old"}),
-            "returned_and_live_host": run_case("ret_live", ["# par=2", "b1|echo 1  # after=prep", "b2|echo 2  # after=prep", "free1|echo 3"], [{"name": "b1", "dep": "failed", "why": "等的 prep 跑失败了"}, {"name": "b2", "dep": "failed", "why": "等的 prep 跑失败了"}], up_specs=[("old_l", "h_old", "jobs/q.txt", ["prep|echo old"], ("prep",), (), {"prep.failed": now - 600}, {"read_via": "m1"}), ("new_l", "m1", "jobs/q.txt", ["prep|echo new"], ("prep",), (), {"prep.failed": now - 300}, {})], ret_hosts={"h_old"}),
-            "mixed_cap_ephemeral_newer": run_case("cap_eph", ["# par=2", "b1|echo 1  # after=prep", "b2|echo 2  # after=prep", "free1|echo 3"], [{"name": "b1", "dep": "failed", "why": "等的 prep 跑失败了"}, {"name": "b2", "dep": "failed", "why": "等的 prep 跑失败了"}], up_specs=[("new_l", "m1", "jobs/q.txt", ["prep|echo new"], ("prep",), (), {"prep.failed": now - 300}, {})], with_eph=True),
-            "mixed_cap_worker_newer": run_case("cap_w", ["# par=2", "b1|echo 1  # after=prep", "b2|echo 2  # after=prep", "free1|echo 3"], [{"name": "b1", "dep": "failed", "why": "等的 prep 跑失败了"}, {"name": "b2", "dep": "failed", "why": "等的 prep 跑失败了"}], up_specs=[("new_l", "m1", "jobs/q.txt", ["prep|echo new"], ("prep",), (), {"prep.failed": now - 5}, {})], with_eph=True),
-            "mixed_failed_and_cross_proj_missing": run_case("mix_fm", ["# par=2", "b1|echo 1  # after=prep_bad", "b2|echo 2  # after=other_p/ghost", "free1|echo 3"], [{"name": "b1", "dep": "failed", "why": "等的 prep_bad 跑失败了"}, {"name": "b2", "dep": "missing", "why": "找不到等的 other_p/ghost"}], up_specs=[("up_l", "m1", "jobs/q.txt", ["prep_bad|echo f"], ("prep_bad",), (), None, {})]),
+            "push_ephemeral_only": run_case("push_ephemeral_only", ["# par=2", "b1|echo 1  # after=prep_eph", "b2|echo 2  # after=prep_eph"], [{"name": "b1", "dep": "failed", "why": "等的 prep_eph 跑失败了"}, {"name": "b2", "dep": "failed", "why": "等的 prep_eph 跑失败了"}], with_eph=True),
+            "mixed_worker_and_ephemeral": run_case("mix_eph", ["# par=2", "b1|echo 1  # after=prep_w", "b2|echo 2  # after=prep_eph"], [{"name": "b1", "dep": "failed", "why": "等的 prep_w 跑失败了"}, {"name": "b2", "dep": "failed", "why": "等的 prep_eph 跑失败了"}], up_specs=[("w_l", "m1", "jobs/q.txt", ["prep_w|echo f"], ("prep_w",), (), None, {})], with_eph=True),
+            "returned_host_only": run_case("ret_only", ["# par=2", "b1|echo 1  # after=prep", "b2|echo 2  # after=prep"], [{"name": "b1", "dep": "failed", "why": "等的 prep 跑失败了"}, {"name": "b2", "dep": "failed", "why": "等的 prep 跑失败了"}], up_specs=[("old_l", "h_old", "jobs/q.txt", ["prep|echo old"], ("prep",), (), {"prep.failed": now - 600}, {"read_via": "m1"})], ret_hosts={"h_old"}),
+            "returned_and_live_host": run_case("ret_live", ["# par=2", "b1|echo 1  # after=prep", "b2|echo 2  # after=prep"], [{"name": "b1", "dep": "failed", "why": "等的 prep 跑失败了"}, {"name": "b2", "dep": "failed", "why": "等的 prep 跑失败了"}], up_specs=[("old_l", "h_old", "jobs/q.txt", ["prep|echo old"], ("prep",), (), {"prep.failed": now - 600}, {"read_via": "m1"}), ("new_l", "m1", "jobs/q.txt", ["prep|echo new"], ("prep",), (), {"prep.failed": now - 300}, {})], ret_hosts={"h_old"}),
+            "mixed_cap_ephemeral_newer": run_case("cap_eph", ["# par=2", "b1|echo 1  # after=prep", "b2|echo 2  # after=prep"], [{"name": "b1", "dep": "failed", "why": "等的 prep 跑失败了"}, {"name": "b2", "dep": "failed", "why": "等的 prep 跑失败了"}], up_specs=[("new_l", "m1", "jobs/q.txt", ["prep|echo new"], ("prep",), (), {"prep.failed": now - 300}, {})], with_eph=True),
+            "mixed_cap_worker_newer": run_case("cap_w", ["# par=2", "b1|echo 1  # after=prep", "b2|echo 2  # after=prep"], [{"name": "b1", "dep": "failed", "why": "等的 prep 跑失败了"}, {"name": "b2", "dep": "failed", "why": "等的 prep 跑失败了"}], up_specs=[("new_l", "m1", "jobs/q.txt", ["prep|echo new"], ("prep",), (), {"prep.failed": now - 5}, {})], with_eph=True),
+            "mixed_failed_and_cross_proj_missing": run_case("mix_fm", ["# par=2", "b1|echo 1  # after=prep_bad", "b2|echo 2  # after=other_p/ghost"], [{"name": "b1", "dep": "failed", "why": "等的 prep_bad 跑失败了"}, {"name": "b2", "dep": "missing", "why": "找不到等的 other_p/ghost"}], up_specs=[("up_l", "m1", "jobs/q.txt", ["prep_bad|echo f"], ("prep_bad",), (), None, {})]),
             "cycle_stall_rm_guidance": run_case("cyc_rm", ["# par=2", "c1|echo 1  # after=c2", "c2|echo 2  # after=c1"], [{"name": "c1", "dep": "cycle", "why": "依赖成环：c1 -> c2 -> c1"}, {"name": "c2", "dep": "cycle", "why": "依赖成环：c2 -> c1 -> c2"}], expected_key="dep:dn_l:c1:stall:cycle"),
         }
-        r_same = _make_queue_dir(w.root / "c_same_real", ["# par=2", "prep|echo f", "b1|echo 1  # after=prep", "b2|echo 2  # after=prep", "free1|echo 3", "free2|echo 4"], failed=("prep",))
+        r_same = _make_queue_dir(w.root / "c_same_real", ["# par=2", "prep|echo f", "b1|echo 1  # after=prep", "b2|echo 2  # after=prep"], failed=("prep",))
         s_same = _build_shared_snap(r_same, {"m1": _member_entry("m1", r_same, "jobs/q.txt", [{"root": str(r_same), "queue": "jobs/q.txt", "name": "b1", "dep": "failed", "why": "等的 prep 跑失败了"}, {"root": str(r_same), "queue": "jobs/q.txt", "name": "b2", "dep": "failed", "why": "等的 prep 跑失败了"}], par=2, t=now)}, out_dir=w.root / "out_same_real", t=now)
         al_same = next(a for a in s_same["alerts"] if a["key"] == "dep:pool_lane:b1:stall:failed")
         out["same_lane_failed"] = {"key": al_same["key"], "msg": _norm_msg(al_same["msg"], {"<ROOT_DN>": r_same})}
 
         r_up = _make_queue_dir(w.root / "sq_up", ["prep_bad|echo f"], failed=("prep_bad",))
-        r_s = _make_queue_dir(w.root / "sq_dn", ["# par=2", "b1|echo 1  # after=prep_bad,quiet_fail", "b2|echo 2  # after=other_p/ghost", "free1|echo 3"])
+        r_s = _make_queue_dir(w.root / "sq_dn", ["# par=2", "b1|echo 1  # after=prep_bad,quiet_fail", "b2|echo 2  # after=other_p/ghost"])
         st_f = w.root / "sq_status.json"
         write_atomic(st_f, json.dumps({"t": now, "queues": [{"root": str(r_s), "jobs": "jobs/q.txt", "par": 2}], "waiting": [{"root": str(r_s), "queue": "jobs/q.txt", "name": "b1", "dep": "failed", "why": "等的 prep_bad、quiet_fail 跑失败了"}, {"root": str(r_s), "queue": "jobs/q.txt", "name": "b2", "dep": "missing", "why": "找不到等的 other_p/ghost"}]}))
         wv = P.worker_view(str(st_f), 180)
@@ -537,7 +558,7 @@ class SharedDepStallIntegrationTest(MediumTest):
         """含冒号的通配符队列 id（exp:train）发生 cycle 停摆时，wait_check 精确去重为唯一 cycle_wake_key。"""
         w = World(self)
         now = w.now
-        root_wc = _make_queue_dir(w.root / "wc_cyc", ["# par=2", "c1|echo 1  # after=c2", "c2|echo 2  # after=c1", "tail1|echo 3"])
+        root_wc = _make_queue_dir(w.root / "wc_cyc", ["# labmon: par=2", "c1|echo 1  # after=c2", "c2|echo 2  # after=c1"])
         st_file = w.root / "wc_status.json"
         write_atomic(st_file, json.dumps({
             "t": now, "queues": [{"root": str(root_wc), "jobs": "jobs/q.txt", "par": 2}],
@@ -604,25 +625,23 @@ class SharedDepStallIntegrationTest(MediumTest):
         msg = next(a["msg"] for a in snap_s["alerts"] if a["key"] == "dep:dn_lane:b1:stall:failed")
         self.assertIn(f"labmon queue retry m1 jobs/q.txt --project p1 --root {shlex.quote(str(q_up.root))} --job prep_fail", msg)
 
-    def test_shared_pool_intrinsic_cycle_skip_vs_window_deadlock(self):
-        """共享车道固有环+健康等待不误报 0/2 停摆，真实 #334 窗口死锁透传 win_deadlock 并对齐 cycle_wake_key。"""
+    def test_shared_pool_intrinsic_cycle_and_reverse_chain(self):
+        """共享车道固有环+健康等待不误报 0/2 停摆，反向链从末尾启动，仅固有环产生 cycle_wake_key。"""
         w, m1, _, qmap, use_pool, sid, host_id = self._setup_shared_world({
             "up": ["slow_up|true   # gpus=0"],
             "cyc": ["# labmon: par=2", "A|true   # gpus=0 after=B", "B|true   # gpus=0 after=A", "W|true   # gpus=0 after=slow_up"],
             "wl": ["# labmon: par=2", "a1|true   # gpus=0 after=b1", "b1|true   # gpus=0 after=c1", "c1|true   # gpus=0"],
         }, pool_qs={"cyc", "wl"}, host_qs={"m1": ["up"]})
-        self.assertEqual(w.tick(m1), ["slow_up"])
+        self.assertCountEqual(w.tick(m1), ["slow_up", "c1"])
         snap = self._build_pair_snap(w, m1, None, [("cyc_lane", qmap["cyc"]), ("wl_lane", qmap["wl"])], use_pool=use_pool, sid=sid, host_id=host_id, out_sub="out_cvw")
         ln_c = next(x for x in snap["lanes"] if x["id"] == "cyc_lane")
         ln_w = next(x for x in snap["lanes"] if x["id"] == "wl_lane")
         self.assertEqual((bool(ln_c.get("win_deadlock")), bool(ln_c.get("active_wait")), P.par_dead_dep_stall(ln_c)), (False, True, None))
         self.assertEqual((W._job_state_core(snap, "W", [])["st"], W._job_state_core(snap, "A", [])["st"]), ("queued", "blocked"))
-        self.assertTrue(ln_w.get("win_deadlock"))
-        self.assertEqual(P.par_dead_dep_stall(ln_w), {"dep": "cycle", "par": 2, "bad_n": 2, "behind": 1, "running_n": 0})
-        st_c1 = W._job_state_core(snap, "c1", [])
-        self.assertEqual(st_c1["st"], "blocked")
-        self.assertIn("并行窗口已死锁", st_c1["blocked_why"])
-        self.assertTrue(any(a["key"] == "dep:wl_lane:a1:stall:cycle" for a in snap["alerts"]))
+        self.assertFalse(ln_w.get("win_deadlock"))
+        self.assertIsNone(P.par_dead_dep_stall(ln_w))
+        self.assertEqual(W._job_state_core(snap, "c1", [])["st"], "running")
+        self.assertFalse(any(a["key"].startswith("dep:wl_lane:") for a in snap["alerts"]))
         glob_hosts = [{"id": "m1", "label": "m1（A100）", "ok": True, "worker_up": True, "status": m1.status_dict()}]
         self.assertEqual({x["key"] for x in O._cycle_wakes(glob_hosts)}, set(W._lane_cycle_alerts(snap)[0].keys()))
 
