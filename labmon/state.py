@@ -2,11 +2,11 @@
 
     状态根目录：$LABMON_STATE（缺省 ~/.local/state/labmon）（state_root；tools/issue_watch.py 的已见列表直接放这里）
     状态目录：<状态根目录>/overview/（state_dir）
-        snapshot.json   工作台最近一次的全局快照（overview.collect 写，各处经 snapshot() 读）
+        snapshot.json   工作台最近一次的全局快照（snapshot_owner 写，各处经 snapshot() 读）
         其余文件见 overview.py、fleet.py、records.py 的说明
 
 - 按文件缓存读出的内容：file_sig 判文件变没变（来自 worker.pure）；
-- JSON 状态文件：load_json、cached_json（按路径与 file_sig 缓存顶层字典并返回浅拷贝，防调用方污染）、save_json（原子写入 write_atomic：先写临时文件再改名，读的一方不会读到半截）、snapshot（委托 cached_json）；
+- JSON 状态文件：load_json、cached_json（按路径与 file_sig 缓存顶层字典并返回浅拷贝，嵌套内容只读）、save_json（原子写入 write_atomic：先写临时文件再改名，读的一方不会读到半截）、snapshot（委托 cached_json）；
 - JSONL（逐行记录，供 tell / series / disk / fleet 等低频纯文件使用）：parse_rows（来自 worker.pure.parse_jsonl）、load_rows、iter_rows（流式逐行读取不驻留内存）、read_rows_since / cached_rows_since（逆向窗口读取与增量滑窗）、cached_rows / cached_rows_state（按路径与 file_sig 增量 seek(offset) 追读缓存，带槽位与总原始字节预算及顶层 key intern）、append_rows / append_row（按保留期修剪；续写的进程内互斥按路径）。
   高频热表（events / hostlog / usage / history）已迁入内置 SQLite WAL（labmon/store.py）。
 """
@@ -141,10 +141,14 @@ def cached_json(path: Path, default: Optional[_JsonRow] = None) -> Optional[_Jso
             return dict(raw)
 
 
+def overview_snapshot_path() -> Path:
+    return state_dir() / "snapshot.json"
+
+
 def snapshot() -> _JsonRow:
-    """工作台的全局快照（overview.collect 上一轮写的）；还没有就是空字典。
+    """工作台的全局快照（嵌套对象由缓存共享，改动前须复制）；还没有就是空字典。
     按完整路径与 file_sig 做进程内只读缓存，返回顶层浅拷贝防止 live_snapshot() 等调用方顶层赋值污染缓存。"""
-    got = cached_json(state_dir() / "snapshot.json", None)
+    got = cached_json(overview_snapshot_path(), None)
     return got if isinstance(got, dict) else {}
 
 

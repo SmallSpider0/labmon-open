@@ -1075,12 +1075,12 @@ def _worker_queue_fence(sub: str, hid: str, rest: list[str], project: str | None
 
 
 def _worker_record_reg(hid: str, rest: list[str], project: str, stop: str | None, rm_home: str | None,
-                       add_pool: dict | None, add_host_cfg: dict | None, per_host: int | None) -> None:
+                       add_pool: dict | None, add_host_cfg: dict | None, per_host: int | None, snap: dict | None = None) -> None:
     """在登记锁内记录已生效的清单。"""
     dom = hid == DOMAIN
     want_pool = add_pool is not None or dom
     QCTL.record_reg(
-        None,
+        snap,
         host=hid,
         root=rest[0],
         jobs=rest[1],
@@ -1109,7 +1109,7 @@ def _add_receipt(out: str, who: U.Ident | None, project: str, hid: str, rest: li
 
 def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project: str | None = None, stop: str | None = None, own: bool = False,
            lst: bool = False, may: _May | None = None, who: U.Ident | None = None, *,
-           _locked_submission: P.Submission | None = None,
+           _locked_submission: P.Submission | None = None, _new_queue: tuple[dict, int | None] | None = None,
            par: str | float | None = None, per_host: int | None = None, pools: str | list[str] | None = None, cache: bool = False, scratch: bool = False, dry_run: bool = False, yes: bool = False) -> dict:
     """labmon worker start|stop|status|add|rm|limit|fit|clean：经 workerctl.run_out 一次 ssh；输出是 worker 打印的原文。
     status 成功时末尾补一行与这台共用 worker 目录的在用主机（home_text，#35 A）；may：普通用户能用哪台（None 不限），只列他能用的。
@@ -1256,7 +1256,8 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
             if sub == "add" and rc == 0 and len(rest) == 2 and project:
                 out, receipt = _add_receipt(out, who, project, hid, rest)
                 if not _locked_submission:
-                    _worker_record_reg(hid, rest, project, stop, rm_home, add_pool, add_host_cfg, receipt.get("per_host"))
+                    caller, initial = _new_queue or (None, None)
+                    _worker_record_reg(hid, rest, project, stop, rm_home, add_pool, add_host_cfg, receipt.get("per_host", initial), caller)
             if sub == "add" and rc and "原清单未修改" in out:
                 return dict(rc=rc, out="", err=out)
     except ConfigError as e:

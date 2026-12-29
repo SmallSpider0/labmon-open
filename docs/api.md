@@ -65,7 +65,7 @@ ephemeral_urls = ["https://edge.example.com"]               # 可选：海外推
 {"ok": true, "primary": true, "last_collect": 1762770000, "maint_until": null}
 ```
 
-`ok` 服务在答；`primary` 是不是主（[服务租约](deploy.md#主与备用服务租约)，`lease.flag`：还没跑过租约的是 `null`，看门狗只把 `false` 当异常）；`last_collect` 工作台最后一次采集的时刻（全局快照文件的修改时刻，重启不清零；没采集过为 `null`）；`maint_until` 计划维护到何时（`labmon server maint`，不在维护为 `null`）。时刻是 epoch 秒。
+`ok` 服务在答；`primary` 是不是主（[服务租约](deploy.md#主与备用服务租约)，`lease.flag`：还没跑过租约的是 `null`，看门狗只把 `false` 当异常）；`last_collect` 工作台最近一次全量采集成功发布的时刻。局部登记、上限调整和告警确认不刷新这个时间。旧快照无协调记录时取文件修改时刻，没采集过为 `null`；`maint_until` 计划维护到何时（`labmon server maint`，不在维护为 `null`）。时刻是 epoch 秒。
 
 ## 账号与角色
 

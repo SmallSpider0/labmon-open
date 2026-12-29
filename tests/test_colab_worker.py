@@ -2032,6 +2032,7 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
             "queues": [{"root": q_root, "jobs": "jobs.txt", "project": "proj-a"}],
         })
         ST.save_json(snap_path, disk_snap)
+        snap_path.with_name("snapshot.owner.json").unlink()  # 模拟没有协调记录的旧快照
         with mock.patch("labmon.overview.time.time", return_value=reg_t0 + 25):
             snap3 = O.collect([{"id": "proj-a", "title": "A"}], use_ssh=False, write_html=False)
         rows3 = [r for r in snap3["regs"] if r.get("host") == "colab-regs-853"]
@@ -2054,9 +2055,9 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
         self.assertEqual(len(rows4), 1, f"record_reg + eph_regs 合并后仍应只有 1 条 host 记录：{rows4}")
         q_names = sorted(q["jobs"] for q in rows4[0]["queues"])
         self.assertEqual(q_names, ["jobs.txt", "jobs2.txt"])
-        # jobs.txt 已被 eph_regs 确认并 prune，只剩未上报的 jobs2.txt 留在 _RECENT_REGS
-        with QCTL._RECENT_REGS_LOCK:
-            rem_jobs = [v["queue"]["jobs"] for k, v in QCTL._RECENT_REGS.items() if k[0] == str(ST.state_dir()) and v["host"] == "colab-regs-853"]
+        # 远端已确认第一项，只保留未上报的第二项。
+        from labmon import snapshot_owner
+        rem_jobs = [v["queue"]["jobs"] for v in snapshot_owner.recent_regs_view().values() if v["host"] == "colab-regs-853"]
         self.assertEqual(rem_jobs, ["jobs2.txt"])
 
         # 4. 临时主机下线后：清除未上报的短期保护项并释放下线，snap["regs"] 零僵尸残留

@@ -765,7 +765,8 @@ class BackupTest(_ServerSections, Base):
         self.tok = make_token("boss", scopes=("backup",))
         (self.root / "overview").mkdir(exist_ok=True)
         (self.root / "overview" / "snapshot.json").write_text('{"generated": 1}')
-        (self.root / "overview" / "x.lock").write_text("")
+        for name in ("x.lock", "snapshot.lock", "snapshot.owner.json", ".snapshot.json.tmp"):
+            (self.root / "overview" / name).write_text("{}")
         (self.root / "labmon.log").write_text("log")
         (self.root / "projects.json").write_text("{}")
 
@@ -781,7 +782,8 @@ class BackupTest(_ServerSections, Base):
         self.assertIn("state/overview/snapshot.json", m)
         self.assertIn("state/users.json", m)
         self.assertEqual(m["hosts.toml"], self.hosts.read_bytes())
-        self.assertFalse({"state/server.json", "state/labmon.log", "state/overview/x.lock"} & set(m))
+        self.assertFalse({"state/server.json", "state/labmon.log", "state/overview/x.lock", "state/overview/snapshot.lock",
+                          "state/overview/snapshot.owner.json", "state/overview/.snapshot.json.tmp"} & set(m))
         self.assertFalse(any(self.tok.encode() in v for v in m.values()))
         man = json.loads(m["manifest.json"])
         self.assertEqual((man["id"], man["files"]), ("a-1", len([k for k in m if k.startswith("state/")])))

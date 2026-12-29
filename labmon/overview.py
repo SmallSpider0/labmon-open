@@ -48,6 +48,7 @@ from . import hostcheck as HC
 from . import lan as L
 from . import joint as JT
 from . import lease as LS
+from . import snapshot_owner as SO
 from . import link as LK
 from . import pool as PO
 from . import depchain as DC
@@ -476,16 +477,18 @@ def _queue_limits(regs: list[dict], hosts: list[dict], prev: dict) -> None:
                 limits[k] = q["per_host"] or limits.get(k)
     for r in regs:
         old = prev.get(reg_key(r["host"], r.get("home"))) or {}
-        previous = {key(q): q["per_host"] for q in old.get("queues") or () if q.get("per_host")}
+        previous = {(key(q), (q.get("joint") or {}).get("id")): q["per_host"] for q in old.get("queues") or () if "per_host" in q}
+        if r.get("queues"):
+            r["queues"] = [dict(q) for q in r["queues"]]
         for q in r.get("queues") or ():
             if q.get("root") and q.get("jobs"):
                 k = key(q)
                 scope = reg_key(q.get("shared") or r["host"], r.get("home"))
-                limit = limits.get((scope, k), previous.get(k))
-                if limit:
-                    q["per_host"] = limit
-                else:
-                    q.pop("per_host", None)
+                identity = k, (q.get("joint") or {}).get("id")
+                if (scope, k) in limits:
+                    q["per_host"] = limits[scope, k]
+                elif identity in previous:
+                    q["per_host"] = previous[identity]
 
 
 def _shared_empty(rest: list[dict], hosts: list[dict]) -> list[dict]:
@@ -1701,11 +1704,13 @@ def project_rows(projects: list[dict], totals: dict) -> list[dict]:
             for p in projects]
 
 
-def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_html: bool = True) -> dict | None:
+def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_html: bool = True,
+            baseline: SO.Baseline | None = None) -> dict | None:
     """工作台的一轮采集：各台并行 fetch（本机不在内网：不连、不算连不上，页面沿用上一次采到的；顺带续服务租约）→ 按读回的租约定主备（lease.decide，#163），
     不是主就停在这里、返回 None（不写快照）→ 到期的暂停、优先（_expire）→ 拆读回的几段（_host_entry）→ 补页面要的（_annotate）→ 判定与提醒（_notices）→ 快照与页面。
     projects：看板里各项目的摘要（serve.Overview.proj_info：id、title、告警、车道、里程碑、计划项、cfg 等），用来把任务链到项目页、给车道起名，
     除 running（运行中任务的进度，写 eta.json）外原样进快照的 projects，页面（项目「管理」抽屉等）读。"""
+    baseline = baseline or SO.begin_collect(is_primary=LS.primary)
     t = util.now()
     projects = projects or []
     sd = state_dir()
@@ -1743,12 +1748,9 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     user_notice_groups: dict[str, dict[str, list[str]]] = {}
     host_active: dict[str, list[str]] = {}
     notice_groups: dict[str, list[str]] = {}
-    from . import queuectl as QCTL
-    regs = QCTL.merge_recent_regs(
-        _regs(hosts, {k: v for k, v in by.items() if k in hcfg}, got, old, t, fcfg or None) + eph_regs,
-        t,
-    )
-    regs, _ = QCTL.removed_regs(regs, t, grace=REG_GONE_S, confirm=True)
+    observed = _regs(hosts, {k: v for k, v in by.items() if k in hcfg}, got, old, t, fcfg or None) + eph_regs
+    regs = SO.merge_recent_regs(list(observed), t, reg_key=reg_key)
+    regs, _ = SO.removed_regs(regs, t, grace=REG_GONE_S)
     if use_ssh and lan["ok"]:
         from . import expand
         batch_snap = dict(hosts=hosts, regs=regs)
@@ -1856,13 +1858,21 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     for pid in active_ids + seen_pids:                # 看板上的项目与主机上发现的未登记项目均有配色且避开活跃已用色
         pick_color(colors, pid, active=_active_color_list(colors, active_ids, exclude=pid))
     save_json(sd / "colors.json", colors)
-    snap_path = sd / "snapshot.json"
-    with _state_lock(snap_path):
-        QCTL.merge_recent_regs(snap["regs"], t, prune=False)
-        snap["regs"], _ = QCTL.removed_regs(snap["regs"], t, grace=REG_GONE_S)
-        save_json(snap_path, snap)
+    return _publish(snap, baseline, observed, write_html, by_other_agent, pm, old, prog, projects, put)
+
+
+def _publish(snap: dict, baseline: SO.Baseline | None, observed: list, write_html: bool, by_other_agent: dict,
+             pm: dict, old: dict, prog: dict, projects: list, put: _Put) -> dict | None:
+    """只有成功发布的一轮才用最终快照写页面和下发依赖。"""
+    if baseline is None:
+        return None
+    result = SO.publish(snap, baseline, observed=observed, clock=util.now, grace=REG_GONE_S, reg_key=reg_key, is_primary=LS.primary)
+    if result is None or not LS.primary():
+        reset_sent()
+        return None
+    snap, t = result, result["generated"]
     if write_html:
-        write_page("overview.html", snap, sd / "index.html")
+        write_page("overview.html", snap, state_dir() / "index.html")
     # 本轮采完新状态与用量落盘后，若跨主机依赖快照有变化，立即经 link.AgentLink.put 唤醒在线 Agent（含临时 Agent）拉取（零额外 SSH 连接，#731/#739）
     eph_agent_map = {str(h["id"]): h for h in EP.active_agent_hosts(t)}
     all_agent_post = {**by_other_agent, **eph_agent_map}

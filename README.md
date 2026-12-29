@@ -140,7 +140,8 @@ labmon/caps.py          唯一主机能力模型（host_caps / caps_of_entry / h
 labmon/link.py          统一主机传输适配层（Link / SSHLink / AgentLink / PushLink / link_for / needs_lan / ensure_lan），
                         消费 caps.host_caps(h).link 分发拉取、推送与受控队列操作（调用 worker/ops.py）
 labmon/util.py          看板统一取时与离线测试时钟
-labmon/state.py         状态目录、JSON 与 JSONL 文件读写和全局快照
+labmon/state.py         状态目录、JSON/JSONL 读写与快照缓存
+labmon/snapshot_owner.py 全局快照唯一写端（发布/登记/告警确认）
 labmon/store.py         SQLite 事件、主机日志、用量与历史数据的索引、查询和备份
 labmon/records.py       事件/平台/配置改动写入（log_events）与读取（records）；事件表 EVENT_KINDS / EVENT_CATS；tell / told
 labmon/health.py        持续异常与恢复 alert_step、worker 与资源告警 worker_alerts、掉线与恢复 link_step、换容器 container_step、到期时刻 lease_end、提醒档 lease_due
@@ -150,8 +151,7 @@ labmon/probe.py         项目页远端探针（Python 3.8 标准库）：GPU、
 labmon/domain/          纯计算：project_view / host_access
 labmon/collect.py       项目页：跑探针 → 统一快照（hosts / lanes / jobs / groups / alerts / history）→ 渲染 page.html
 labmon/page.html        项目页模板，样式和脚本在 page.css、page_js/*.js，离线导出为单文件
-labmon/overview.py      工作台的数据：读各主机 worker 的状态、连通与租期（health）、调度卡 sched_view、各卡被谁占着 occupancy；
-                        写给各主机 worker 的 eta.json、sched.json 与 returned.json；渲染 overview.html
+labmon/overview.py      工作台数据：worker 状态与租期（health）、sched_view、occupancy；写 eta/sched/returned.json，渲染 overview.html
 labmon/worker_history.py  跨主机资源、时长历史与重置水印，供独立机转送和 Colab 拼卡准入共用
 labmon/overview.html    工作台模板，样式在 overview.css，离线导出为单文件
 labmon/overview_js/     工作台脚本。core 管路由和导航，app 处理渲染与事件，account 管账号与安装，colab 管 Colab 池独立页与全站任务尾日志抽屉

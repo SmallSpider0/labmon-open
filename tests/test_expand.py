@@ -1,6 +1,7 @@
 """合成双池经真实采集条目、登记、授权与 worker 清单锁验证扩池。"""
 import io
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -315,6 +316,8 @@ class ExpandTest(JointWorkers, LargeTest):
         install = self.m.queue._joint_install
         with mock.patch.object(self.m.queue, "_joint_install", side_effect=refuse):
             self.assertEqual([i["status"] for i in self.apply(items)], ["blocked", "expanded"])
+        self.assertEqual({q["jobs"]: r["host"] for r in state.snapshot()["regs"] for q in r["queues"]},
+                         {"first.txt": "pool:A", "second.txt": "domain"})
         self.assertEqual([i["status"] for i in self.apply(items)], ["expanded", "expanded"])
         self.assertEqual(len(joint._index()[str(self.home)]["lists"]), 2)
 
@@ -329,7 +332,9 @@ class ExpandTest(JointWorkers, LargeTest):
             self.refresh()
             self.assertEqual(self.apply([dict(rows[0], target_pools=["A", "C"])])[0]["status"], "skipped")
             index.reset_mock()
-            self.assertEqual([i["status"] for i in self.apply(rows)], ["expanded"] * 20)
+            with mock.patch.object(os, "replace", wraps=os.replace) as replace:
+                self.assertEqual([i["status"] for i in self.apply(rows)], ["expanded"] * 20)
+            self.assertEqual(sum(Path(c.args[1]) == self.snapshot for c in replace.call_args_list), 1)
             self.assertEqual(index.call_count, 2)
         self.assertEqual([p.name for p in self.registry.glob("*.json")], ["future.json"])
 
@@ -508,7 +513,10 @@ class ExpandTest(JointWorkers, LargeTest):
         with mock.patch.object(joint, "_exchange", side_effect=lost):
             self.assertEqual(self.apply(items)[0]["status"], "blocked")
         key, = joint._index()[str(self.home)]["registering"].values()
-        expand.tick(state.snapshot())
+        with mock.patch.object(os, "replace", wraps=os.replace) as replace:
+            expand.tick(state.snapshot())
+            expand.tick(state.snapshot())
+        self.assertEqual(sum(Path(c.args[1]) == self.snapshot for c in replace.call_args_list), 1)
         self.assertEqual(self.apply(items)[0]["status"], "expanded")
         self.assertEqual(list(joint._index()[str(self.home)]["lists"]), [key["reg"]["joint"]["id"]])
 

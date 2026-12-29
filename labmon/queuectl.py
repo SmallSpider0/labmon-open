@@ -5,9 +5,7 @@
 """
 from __future__ import annotations
 
-import json
 import re
-import threading
 import time
 import uuid
 from contextlib import nullcontext
@@ -26,7 +24,7 @@ from . import lease as LS
 from . import link as LK
 from . import pool as PO
 from . import projects as PJ
-from . import state as ST
+from . import snapshot_owner as SO, util
 from . import storage
 from .storage import projects_dir
 from . import users as U
@@ -522,57 +520,15 @@ def check_local_cycle(text: str, project: str, *, done: set[str] | None = None, 
 
 
 # ---------- 已登记队列解析与远端执行 ----------
-_RECENT_REG_TTL = 90.0
-_RECENT_REGS_LOCK = threading.Lock()
-_RECENT_REGS: dict[tuple[str, str, str], dict] = {}   # (state_dir, host, list_path_key) -> entry
-
-
-def _merge_reg_into_regs(regs: list, entry: dict) -> None:
-    """将单条新建队列登记原地合入快照 regs 列表（去重，不破坏既有条目）。"""
-    hid = str(entry["host"])
-    q = dict(entry["queue"])
-    nr, nj = q["root"], q["jobs"]
-    rk = CF.reg_key(hid, entry.get("home"))            # 域 domain 每个 worker_home 一项（config.reg_key）
-    row = next((x for x in regs if isinstance(x, dict) and CF.reg_key(str(x.get("host") or ""), x.get("home")) == rk), None)
-    if row is not None:
-        qs = row.get("queues")
-        if not isinstance(qs, list):
-            qs = []
-            row["queues"] = qs
-        for i, cur in enumerate(qs):
-            if isinstance(cur, dict) and WP.same_list(cur, nr, nj):
-                qs[i] = {**cur, **q}
-                return
-        qs.append(q)
-        return
-    new_row: dict = {
-        "host": hid,
-        "label": entry.get("label") or hid,
-        **({"short": entry["short"]} if entry.get("short") else {}),
-        "state": "pool" if entry.get("is_pool") else "active",
-        "returned": None,
-        "home": entry.get("home"),
-        "standalone": bool(entry.get("standalone")),
-        "stale": False,
-        "t": q.get("added_t"),
-        "queues": [q],
-    }
-    if entry.get("is_pool") and entry.get("pool_id"):
-        new_row["pool_id"] = entry["pool_id"]
-    elif entry.get("platform_pool"):
-        new_row["pool"] = entry["platform_pool"]
-    regs.append(new_row)
-
-
 def record_reg(snap: dict | None, *, host: str, root: str, jobs: str, project: str,
                home: str | None = None, standalone: bool = False, label: str | None = None,
                short: str | None = None,
                is_pool: bool = False, pool_id: str | None = None,
                platform_pool: str | None = None, stop: str | None = None, joint: dict | None = None,
-               now: float | None = None, persist: bool = True, per_host: int | None = None) -> None:
-    """worker add / queue new 登记成功后立即同步写入内存快照、磁盘 snapshot.json 与短期保护窗口（#471、#560），
-    确保紧随其后的 queue add / par / rm / ls / move / log 零延迟命中，且不被远端未刷新前的旧采集覆盖。"""
-    t = time.time() if now is None else float(now)
+               now: float | None = None, persist: bool = True, per_host: int | None = None,
+               source: str | None = None) -> dict:
+    """登记回执交给全局快照写端。批内只构造登记，提交成功后才更新调用方视图。"""
+    t = util.now() if now is None else float(now)
     nr, nj = WP.norm_path(root), WP.norm_path(jobs)
     q_entry: dict = {
         "root": nr,
@@ -592,7 +548,6 @@ def record_reg(snap: dict | None, *, host: str, root: str, jobs: str, project: s
         if pool_id != WP.DOMAIN and joint is None:
             q_entry["auto_expand"] = True
         q_entry["shared"] = pool_id                 # 池里的清单只登记在共享队列（#671 PR4a），与采集到的共享登记同一个样子
-    sd_key = str(ST.state_dir())
     norm_short = CF.norm_host_short(short, str(host)) if not is_pool else None
     entry = {
         "t": t,
@@ -606,85 +561,15 @@ def record_reg(snap: dict | None, *, host: str, root: str, jobs: str, project: s
         "platform_pool": platform_pool,
         "queue": q_entry,
     }
-    k = (sd_key, CF.reg_key(str(host), home), WP.path_key(WP.list_path(nr, nj)))
-    with _RECENT_REGS_LOCK:
-        _RECENT_REGS[k] = entry
-
-    if isinstance(snap, dict):
-        regs = snap.get("regs")
-        if not isinstance(regs, list):
-            regs = []
-            snap["regs"] = regs
-        _merge_reg_into_regs(regs, entry)
-
-    if not persist:
-        return
-    snap_path = ST.state_dir() / "snapshot.json"
-    with ST._lock(snap_path):
-        if snap_path.exists():
-            disk = ST.load_json(snap_path, None)
-            if isinstance(disk, dict):
-                regs = disk.get("regs")
-                if not isinstance(regs, list):
-                    regs = []
-                    disk["regs"] = regs
-                _merge_reg_into_regs(regs, entry)
-                ST.save_json(snap_path, disk)
+    if source:
+        entry["source"] = source
+    SO.record_registration(snap, entry, reg_key=CF.reg_key, is_primary=LS.primary, persist=persist)
+    return entry
 
 
-def removed_reg_key(host: str, home: str | None, path: str) -> tuple[str, str, str]:
-    """一次撤登记仅影响目标主机、共享盘及清单。"""
-    return host, str(home or "").rstrip("/"), WP.path_key(path)
-
-
-def _write_removed_reg(host: str, home: str | None, root: str, jobs: str, *, remove: bool) -> None:
-    f = ST.state_dir() / "removed_regs.json"
-    key = removed_reg_key(host, home, WP.list_path(root, jobs))
-    k = json.dumps(key, ensure_ascii=False)
-    with ST._lock(f):
-        old = ST.load_json(f, {}) or {}
-        if remove:
-            old[k] = {"t": now()}
-            ST.save_json(f, old)
-        elif k in old:
-            del old[k]
-            ST.save_json(f, old)
-
-
-def removed_regs(regs: list[dict], t: float, *, grace: float, confirm: bool = False) -> tuple[list[dict], set[tuple[str, str, str]]]:
-    """用成功撤登记的记录过滤旧快照。真实采集确认撤掉后，再给项目端留一个宽限窗口。"""
-    f = ST.state_dir() / "removed_regs.json"
-    with ST._lock(f):
-        old = ST.load_json(f, {}) or {}
-        if not old:
-            return regs, set()
-        active = {tuple(json.loads(k)): m for k, m in old.items()}
-        by_host: dict[tuple[str, str], set[tuple[str, str, str]]] = {}
-        for k in active:
-            by_host.setdefault((k[0], k[1]), set()).add(k)
-        out = []
-        for x in regs:
-            if x.get("queues") is None or x.get("standalone"):
-                out.append(x)
-                continue
-            key = removed_reg_key(x["host"], x.get("home"), "")
-            keys = by_host.get(key[:2])
-            if not keys:
-                out.append(x)
-                continue
-            keyed = [(removed_reg_key(x["host"], x.get("home"), WP.list_path(q.get("root"), q.get("jobs"))), q) for q in x["queues"]]
-            if confirm and not x.get("stale"):
-                for k in keys.difference(k for k, _ in keyed):
-                    m = active[k]
-                    if t > m["t"] and "confirmed" not in m:
-                        active[k] = {**m, "confirmed": t}
-            out.append({**x, "queues": [q for k, q in keyed if k not in active]})
-        if confirm:
-            saved = {json.dumps(k, ensure_ascii=False): m for k, m in active.items()
-                     if m.get("confirmed") is None or t - m["confirmed"] < grace}
-            if saved != old:
-                ST.save_json(f, saved)
-        return out, set(active)
+# 项目车道继续使用原有查询入口，撤销表由快照写端统一维护。
+removed_reg_key = SO.removed_reg_key
+removed_regs = SO.removed_regs
 
 
 def forget_reg(host: str, root: str, jobs: str, *, home: str | None = None, peer_only: bool = False,
@@ -695,86 +580,13 @@ def forget_reg(host: str, root: str, jobs: str, *, home: str | None = None, peer
         nr, nj = WP.norm_path(root), WP.norm_path(jobs)
     except Exception:
         return
-    sd_key = str(ST.state_dir())
-    h_norm = home.rstrip("/") if isinstance(home, str) and home else None
-    with _RECENT_REGS_LOCK:
-        for k, entry in list(_RECENT_REGS.items()):
-            if k[0] != sd_key or not WP.same_list(entry["queue"], nr, nj):
-                continue
-            if peer_only:
-                if not h_norm or entry.get("standalone"):
-                    continue
-                eh = entry.get("home")
-                eh_norm = eh.rstrip("/") if isinstance(eh, str) and eh else None
-                if eh_norm == h_norm and k[1] != str(host):
-                    _RECENT_REGS.pop(k, None)
-            elif k[1] == CF.reg_key(str(host), home):
-                _RECENT_REGS.pop(k, None)
-    if remember_removal or peer_only:
-        _write_removed_reg(host, home, nr, nj, remove=remember_removal)
-    if prune_snapshot:
-        path = ST.state_dir() / "snapshot.json"
-        with ST._lock(path):
-            disk = ST.load_json(path, None)
-            if isinstance(disk, dict) and disk.get("regs"):
-                disk["regs"], _ = removed_regs(disk["regs"], now(), grace=0)
-                ST.save_json(path, disk)
+    SO.forget_registration(dict(host=host, home=home, root=nr, jobs=nj), now(), reg_key=CF.reg_key, is_primary=LS.primary,
+                           peer_only=peer_only, remember_removal=remember_removal, prune_snapshot=prune_snapshot)
 
 
-def merge_recent_regs(regs: list[dict], now: float | None = None, *, prune: bool = True) -> list[dict]:
-    """供 overview 合并短期新登记：仅当 prune=True 且本轮非 stale 真实远端读取已确认该登记（本机已上报，
-    或非独立共享盘清单已出现在同 worker_home 其他非独立主机）时清除保护项；stale 旧快照与落盘锁内 prune=False 均不提前消费。"""
-    t = time.time() if now is None else float(now)
-    sd_key = str(ST.state_dir())
-    with _RECENT_REGS_LOCK:
-        for k, entry in list(_RECENT_REGS.items()):
-            if t - float(entry.get("t") or 0) > _RECENT_REG_TTL:
-                _RECENT_REGS.pop(k, None)
-                continue
-            if k[0] != sd_key:
-                continue
-            hid = str(entry["host"])
-            rk = CF.reg_key(hid, entry.get("home"))
-            q = entry["queue"]
-            nr, nj = q["root"], q["jobs"]
-            e_sa = bool(entry.get("standalone"))
-            eh = entry.get("home")
-            eh_norm = eh.rstrip("/") if isinstance(eh, str) and eh else None
-            already = False
-            fresh = False
-            moved_elsewhere = False
-            for x in regs:
-                if not isinstance(x, dict):
-                    continue
-                xh = str(x.get("host") or "")
-                x_stale = bool(x.get("stale"))
-                if CF.reg_key(xh, x.get("home")) == rk:
-                    for cur in x.get("queues") or []:
-                        if isinstance(cur, dict) and WP.same_list(cur, nr, nj):
-                            already = True
-                            if (cur.get("project") == q["project"] and cur.get("shared") == q.get("shared")
-                                    and q.get("auto_expand") and not cur.get("auto_expand")
-                                    and (x_stale or (x.get("t") or 0) < entry["t"])):
-                                cur["auto_expand"] = True
-                                break
-                            if not x_stale:
-                                fresh = True
-                            break
-                elif prune and not e_sa and eh_norm and not x_stale and not x.get("standalone"):
-                    xhm = x.get("home")
-                    if isinstance(xhm, str) and xhm and xhm.rstrip("/") == eh_norm:
-                        for cur in x.get("queues") or []:
-                            if isinstance(cur, dict) and WP.same_list(cur, nr, nj):
-                                moved_elsewhere = True
-                                break
-            if already:
-                if prune and fresh:
-                    _RECENT_REGS.pop(k, None)
-            elif moved_elsewhere:
-                _RECENT_REGS.pop(k, None)
-            else:
-                _merge_reg_into_regs(regs, entry)
-    return regs
+def merge_recent_regs(regs: list[dict], now: float | None = None) -> list[dict]:
+    """仅预览本轮保护项。只有全量发布成功才确认远端登记。"""
+    return SO.merge_recent_regs(regs, util.now() if now is None else now, reg_key=CF.reg_key)
 
 
 def _reg_pool_id(reg_host: str, q: dict) -> str | None:
@@ -1162,7 +974,7 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
                 continue
             if qp == project:
                 matches.append((x_stale, {
-                    **({"joint": q["joint"]} if "joint" in q else {}),
+                    **{k: q[k] for k in ("joint", "key", "added_t") if k in q},
                     "host": xh, "root": str(qr), "jobs": str(qj), "project": project,
                     "pool": _reg_pool_id(xh, q), "home": xhome, "standalone": bool(x.get("standalone")),
                     "is_pool": bool(WP.is_shared_host(xh)),
@@ -2327,8 +2139,7 @@ def set_par(who: U.Ident | None, project: str, host: str, jobs: str, par: str | 
                 raise QueueError(409, WP.PER_HOST_UPGRADE)
             if target.get("joint"):
                 JT.update_limit(target["home"], target["joint"]["id"], bool(per_host))
-            else:
-                _record_limit(target, res["per_host"])
+            _record_limit(target, res["per_host"])
 
     old_par = int(res.get("old_par") or 1)
     return record_par(who, project, target, old_par, res["par"], res.get("old_per_host"), res.get("per_host"))
@@ -2336,18 +2147,7 @@ def set_par(who: U.Ident | None, project: str, host: str, jobs: str, par: str | 
 
 def _record_limit(target: dict, limit: int | None) -> None:
     """热改后同步登记视图，避免下一轮资格下发仍按旧上限授权。"""
-    path = ST.state_dir() / "snapshot.json"
-    key = CF.reg_key(target["host"], target["home"])
-    with ST._lock(path):
-        disk = ST.load_json(path, {}) or {}
-        for r in disk.get("regs") or ():
-            if CF.reg_key(r["host"], r.get("home")) != key:
-                continue
-            for q in r.get("queues") or ():
-                if q.get("project") == target["project"] and WP.same_list(q, target["root"], target["jobs"]):
-                    q["per_host"] = limit
-                    ST.save_json(path, disk)
-                    return
+    SO.update_limit(target, limit, reg_key=CF.reg_key, is_primary=LS.primary)
 
 
 def record_par(who: U.Ident | None, project: str, target: dict, old_par: int | None, par_val: int,
@@ -2955,7 +2755,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
             raise QueueError(409, str(exc)) from exc
         receipt = registration_receipt(submission, who, reg)
     else:
-        wfn = worker_fn or API.worker
+        wfn = worker_fn or partial(API.worker, _new_queue=(snap, per_host))
         with CF.HOSTS_LOCK if submission else nullcontext(), PJ._reg_locked() if submission else nullcontext():
             if submission:
                 try:
@@ -2979,21 +2779,22 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
 
             _register_new_queue(who, project, hid, nr, nj, stop, target, ssh_fn, wfn)
 
-            record_reg(
-                snap,
-                host=target.hid,
-                root=nr,
-                jobs=nj,
-                project=project,
-                home=target.home,
-                standalone=target.standalone,
-                label=(CF.DOMAIN_LABEL if hid == WP.DOMAIN else target.eff_pool["label"] if target.want_pool else (target.hc.get("label") or target.hid)),
-                short=(None if target.want_pool else (target.hc.get("short") if target.hc else None)),
-                is_pool=target.want_pool,
-                pool_id=(WP.DOMAIN if hid == WP.DOMAIN else target.eff_pool["id"] if target.want_pool and target.eff_pool else None),
-                platform_pool=(None if target.want_pool else (target.hc.get("platform_pool") if target.hc else None)),
-                stop=stop, per_host=per_host,
-            )
+            if worker_fn or submission:  # 默认普通入口已在 API.worker 的登记锁内提交
+                record_reg(
+                    snap,
+                    host=target.hid,
+                    root=nr,
+                    jobs=nj,
+                    project=project,
+                    home=target.home,
+                    standalone=target.standalone,
+                    label=(CF.DOMAIN_LABEL if hid == WP.DOMAIN else target.eff_pool["label"] if target.want_pool else (target.hc.get("label") or target.hid)),
+                    short=(None if target.want_pool else (target.hc.get("short") if target.hc else None)),
+                    is_pool=target.want_pool,
+                    pool_id=(WP.DOMAIN if hid == WP.DOMAIN else target.eff_pool["id"] if target.want_pool and target.eff_pool else None),
+                    platform_pool=(None if target.want_pool else (target.hc.get("platform_pool") if target.hc else None)),
+                    stop=stop, per_host=per_host,
+                )
 
     actor = who.name if who else "system"
     src_desc = f"{src_reg['host']}:{src_reg['jobs']}" if src_reg else None

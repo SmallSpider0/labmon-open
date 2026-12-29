@@ -56,13 +56,23 @@ def _is_root_db_file(rel: str) -> bool:
     return "/" not in rel and "\\" not in rel and DB.is_db_file(rel)
 
 
+def _local_only(rel: str) -> bool:
+    """只在状态根和总览目录识别本机文件，子目录可有同名业务文件。"""
+    path = Path(rel)
+    if path.parent not in (Path("."), Path("overview")):
+        return False
+    return (path.as_posix() in ("overview/snapshot.owner.json", "overview/.snapshot.json.tmp")
+            or path.name.endswith(".lock")
+            or re.fullmatch(r"\..+\.[0-9a-f]{8}\.tmp", path.name) is not None)  # state.write_atomic
+
+
 def _skip(p: Path, rel: str) -> bool:
     """不进包的：本机身份、服务日志（Linux 上在状态根下）、锁与临时文件、SQLite 活库、附属文件与升级快照（仅打包在线导出的单文件）、迁移留档 *.migrated、非普通文件。"""
     n = p.name
     return (
         n in SKIP
         or n.startswith("labmon.log")
-        or n.endswith((".lock", ".tmp"))
+        or _local_only(rel)
         or _is_root_db_file(rel)
         or DB.is_migrated_file(n)
         or not p.is_file()
@@ -356,7 +366,7 @@ def restore(archive: str, t: float | None = None) -> str:
                     dest = hf
                 elif m.name.startswith("state/"):
                     rel = m.name[len("state/"):]
-                    if _is_root_db_file(rel):
+                    if _local_only(rel) or _is_root_db_file(rel):
                         continue                     # SQLite 统一走下方 sqlite3.backup() 恢复，忽略任何残留附属文件
                     dest = root / rel
                 else:
