@@ -501,9 +501,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self._arm_kill(j, requeue, actor, now, kind, mono_now=mono_now)
         if kind != "orphan":
             j["stopping"] = True
+        finished = kind == "kill" and self._has_exit_file(j)
         try:
             self.send_signal(j, signal.SIGTERM)
-            if kind == "kill" and not j.get("fenced"):
+            if kind == "kill" and not finished and not j.get("fenced"):
                 j["stop_reason"] = _P.STOP_KILL
             return True
         except (OSError, ValueError) as e:

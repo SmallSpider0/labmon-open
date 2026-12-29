@@ -1,5 +1,6 @@
 """用合成任务验证停止证据、接管和历史转送。"""
 import json
+import signal
 from pathlib import Path
 from unittest.mock import patch
 
@@ -73,6 +74,18 @@ class InterruptEvidenceTest(UnitBase, MediumTest):
         self.assertTrue(self.request(stop_reason="lease_stop"))
         rec = self.finish("0")
         self.assertEqual((rec["stop_reason"], rec["rc"], rec["requeued"]), ("kill", None, False))
+
+    def test_already_exited_before_manual_kill(self):
+        (self.st / "step.rc").write_text("0")
+        with patch.object(self.w, "send_signal") as send:
+            self.assertTrue(self.request())
+            send.assert_called_once_with(self.j, signal.SIGTERM)
+        self.assertIsNone(self.w.usage_rec(self.j, "0", None, False)["stop_reason"])
+        rec = self.finish()
+        self.assertIsNone(rec["stop_reason"])
+        self.assertIsNone(rec["rc"])
+        self.assertFalse(rec["requeued"])
+        self.assertTrue((self.st / "step.failed").exists())
 
     def test_timeout_overrides_file_stop(self):
         self.assertTrue(self.request(mode="grace_stop"))
