@@ -693,6 +693,51 @@ class ColabSubscriptionExpiryTest(MediumTest):
         y, m, d = (int(x) for x in date_s.split("-"))
         return datetime.datetime(y, m, d, hour, minute, second).timestamp()
 
+    def test_expiry_mode_and_monthly_cycle(self):
+        base = {"grant_day": 31, "monthly_cu": 100}
+        self.assertEqual(EP._norm_subscription(base)["expiry_mode"], "90d")
+        sub = EP._norm_subscription(dict(base, expiry_mode="monthly"))
+        self.assertEqual(sub["expiry_mode"], "monthly")
+        for bad in ("", "30d", None, False, {}):
+            with self.assertRaisesRegex(EP.EphemeralError, "expiry_mode"):
+                EP._norm_subscription(dict(base, expiry_mode=bad))
+        for today, grant, expiry in (
+            ("2026-01-31", "2026-01-31", "2026-02-28"),
+            ("2028-01-31", "2028-01-31", "2028-02-29"),
+            ("2028-02-29", "2028-02-29", "2028-03-31"),
+            ("2026-03-30", "2026-02-28", "2026-03-31"),
+            ("2026-03-31", "2026-03-31", "2026-04-30"),
+            ("2026-04-30", "2026-04-30", "2026-05-31"),
+            ("2026-12-31", "2026-12-31", "2027-01-31"),
+        ):
+            # 发放日零点旧批过期，同一时刻的新采样属于新一期。
+            d = {"subscription": sub, "balance": 80, "updated": self._ts(today, 0)}
+            lots, nxt, pre = EP.colab_lot_view(d, d["updated"])
+            self.assertEqual(lots, [nxt])
+            self.assertFalse(pre)
+            self.assertEqual((nxt["grant_date"], nxt["exp_date"], nxt["exp"]), (grant, expiry, self._ts(expiry, 0)))
+            self.assertEqual(EP.colab_lots(d, nxt["exp"]), [])
+        old = dict(d, subscription=base)
+        self.assertEqual(EP.colab_lots(old, d["updated"]), EP.colab_lots(dict(old, subscription=dict(base, expiry_mode="90d")), d["updated"]))
+
+    def test_monthly_extra_and_stale_balance(self):
+        sub = {"grant_day": 31, "monthly_cu": 100, "expiry_mode": "monthly"}
+        t = self._ts("2026-02-15")
+        d = {"subscription": sub, "balance": 125, "expire_at": "2026-04-01"}
+        self.assertEqual([(x["cu"], x["exp_date"]) for x in EP.colab_lots(d, t)], [(100, "2026-02-28"), (25, "2026-04-01")])
+        d["ledger"] = {"at": t, "lots": [{"cu": 75, "pre": True}, {"cu": 50, "t": t, "pre": False, "gap": 60}]}
+        lots = EP.colab_lots(d, t)
+        self.assertEqual([(x["cu"], x["exp"]) for x in lots], [(100, self._ts("2026-02-28", 0)), (25, t + EP.CU_LOT_TTL_S)])
+        later = self._ts("2026-03-01")
+        self.assertEqual(EP.colab_lots(dict(d, updated=later), later), lots[1:])
+        # 按月重置可仅填 grant_day（monthly_cu=None），仍按当期发放日推算下期重置日
+        no_mcu = EP._norm_subscription({"grant_day": 31, "expiry_mode": "monthly"})
+        self.assertEqual(no_mcu["monthly_cu"], None)
+        got = EP.colab_lots({"subscription": no_mcu, "balance": 140, "updated": t}, t)
+        self.assertEqual([(x["cu"], x["exp_date"], x.get("expiry_mode")) for x in got], [(140, "2026-02-28", "monthly")])
+        with self.assertRaisesRegex(EP.EphemeralError, "monthly_cu"):
+            EP._norm_subscription({"grant_day": 31, "expiry_mode": "90d"})
+
     def test_first_period_and_start_date_boundaries(self):
         sub = {"grant_day": 15, "monthly_cu": 100.0, "start_date": "2026-03-15"}
         # 早于首期订阅日：无有效订阅期，余额退回 expire_at/pre 兜底不丢数额

@@ -1058,8 +1058,9 @@ function colabLotsHtml(C, now) {
     if (x.exp_date) {
       const days = x.exp != null ? Math.floor((x.exp - now) / 86400) : null;
       const cls = days != null && days <= 0 ? "color:var(--bad);font-weight:600" : (days != null && days <= 3 ? "color:var(--warn);font-weight:600" : "");
-      const left = days == null ? "" : (days < 0 ? t("member.acct_lot_expired", {days: -days}) : (days === 0 ? t("member.acct_lot_today") : t("member.acct_lot_left", {days})));
-      expTxt = `<span${cls ? ` style="${cls}"` : ""}>${esc(t("member.acct_lot_exp_lbl", {date: x.exp_date, left}))}</span>`;
+      const isMonthly = x.expiry_mode === "monthly";
+      const left = days == null ? "" : (days < 0 ? t(isMonthly ? "member.acct_lot_reset_past" : "member.acct_lot_expired", {days: -days}) : (days === 0 ? t(isMonthly ? "member.acct_lot_reset_today" : "member.acct_lot_today") : t("member.acct_lot_left", {days})));
+      expTxt = `<span${cls ? ` style="${cls}"` : ""}>${esc(t(isMonthly ? "member.acct_lot_reset_lbl" : "member.acct_lot_exp_lbl", {date: x.exp_date, left}))}</span>`;
     }
     return `<span class="colab-lot-item"><span class="mut">${src}</span> · <b>${esc(String(x.cu))} CU</b> · ${expTxt}</span>`;
   }).join("");

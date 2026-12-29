@@ -1,6 +1,7 @@
 """Issue #1169：统一 Colab 池模型、SQLite Schema v5、任意多成员权限、Drive 按人摘要、CU 守恒拆账与 0 VM 原生队列单测。"""
 from __future__ import annotations
 
+import datetime
 import http.client
 import json
 import sqlite3
@@ -10,6 +11,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
+from labmon import records
 from labmon import agent as AG
 from labmon import backup as BK
 from labmon import caps as CP
@@ -62,6 +64,100 @@ def _seed_accounts_and_projects(tc) -> None:
     write_atomic(CF.hosts_file(), '[[hosts]]\nid = "h1"\nssh = "u@192.0.2.1"\nusers = ["alice", "bob"]\n')
     PJ.put_config("proj-a", 'id = "proj-a"\ntitle = "项目 A"\n', owner="alice")
     PJ.put_config("proj-b", 'id = "proj-b"\ntitle = "项目 B"\n', owner="bob")
+
+
+class MonthlyResetTest(MediumTest):
+    sub = {"grant_day": 31, "monthly_cu": 100, "expiry_mode": "monthly"}
+
+    def setUp(self):
+        fixtures.isolated(self, reset_overview=True)
+        self.t = datetime.datetime(2028, 2, 29).timestamp()
+        self.owner = "fixture0"
+        fixtures.add_account(self.owner, "admin", t=self.t)
+
+    def test_subscription_http_patch(self):
+        token = fixtures.make_token(self.owner, "admin", ("read", "project"))
+        path = "/api/ephemeral/colab"
+        for patch in (self.sub, {"monthly_cu": 150}):
+            code, _, data = fixtures.memory_request(path, token, body={"subscription": patch})
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(data)["colab"]["subscription"]["expiry_mode"], "monthly")
+        code, _, data = fixtures.memory_request(path, token, body={"subscription": {"expiry_mode": None}})
+        self.assertEqual(code, 400)
+        self.assertIn("expiry_mode", json.loads(data)["error"])
+        code, _, data = fixtures.memory_request(path, token)
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(data)["subscription"], dict(self.sub, monthly_cu=150, start_date=None))
+
+    def test_owner_subscription_patch_and_projection(self):
+        EP.save_colab(self.owner, {"subscription": self.sub, "balance": 90}, t=self.t)
+        for patch in ({"monthly_cu": 120}, {"grant_day": 31, "monthly_cu": 120}):
+            got = EP.save_colab(self.owner, {"subscription": patch}, t=self.t + 1)
+            self.assertEqual(got["subscription"]["expiry_mode"], "monthly")
+        with self.assertRaisesRegex(EP.EphemeralError, "expiry_mode") as caught:
+            EP.save_colab(self.owner, {"subscription": {"expiry_mode": "invalid"}}, t=self.t + 2)
+        self.assertEqual(caught.exception.code, 400)
+        who = _ident(self.owner)
+        pool = CLP.get_pool(CLP.colab_pool_id(self.owner), for_viewer=who)
+        self.assertEqual(pool["provider_state"]["subscription"], got["subscription"])
+        view = CLP.overview_pools_for_user(who, snap={"generated": self.t + 3})[0]
+        self.assertEqual(view["subscription"], got["subscription"])
+        self.assertEqual(view["next_lot"]["exp_date"], "2028-03-31")
+        back = EP.save_colab(self.owner, {"subscription": {"expiry_mode": "90d"}}, t=self.t + 4)
+        self.assertEqual(back["subscription"], {"grant_day": 31, "monthly_cu": 120, "start_date": None})
+
+    def test_reset_rebases_fifo_once_and_logs(self):
+        EP.save_colab(self.owner, {"subscription": self.sub, "balance": 200, "rate": 1}, t=self.t - 60)
+        for offset in (0, 0, 1):
+            EP.save_colab(self.owner, {"balance": 100}, t=self.t + offset)
+        ps = CLP.get_provider_state(self.owner)
+        self.assertEqual(ps["ledger"]["lots"], [{"cu": 100, "t": self.t, "pre": False}])
+        self.assertEqual(ps["balance_updated"], self.t + 1)
+        pid = CLP.colab_pool_id(self.owner)
+        self.assertEqual(CLP.cu_ledger(pid, who=_ident(self.owner))["rows"], [])
+        for offset, bal in enumerate((99, 98, 50), 2):
+            EP.save_colab(self.owner, {"balance": bal}, t=self.t + offset)
+        self.assertEqual(CLP.cu_ledger(pid, who=_ident(self.owner))["by_kind"]["external"], 50)
+        events = records.records(q="按月重置")
+        self.assertEqual([(e["kind"], e.get("host")) for e in events], [("pool", pid)])
+
+    def test_start_date_and_new_period(self):
+        sub = dict(self.sub, start_date="2028-03-31")
+        EP.save_colab(self.owner, {"subscription": sub, "balance": 200}, t=self.t - 60)
+        EP.save_colab(self.owner, {"balance": 90}, t=self.t)
+        for month, day in ((3, 31), (4, 30)):
+            t = datetime.datetime(2028, month, day).timestamp()
+            EP.save_colab(self.owner, {"balance": 180}, t=t - 60)
+            EP.save_colab(self.owner, {"balance": 0}, t=t)
+            self.assertEqual(CLP.get_provider_state(self.owner)["ledger"]["lots"], [])
+        self.assertEqual(len(records.records(q="按月重置")), 2)
+        ledger = CLP.cu_ledger(CLP.colab_pool_id(self.owner), who=_ident(self.owner))
+        self.assertEqual(ledger["by_kind"]["external"], 110)
+
+    def test_reset_boundaries(self):
+        for i, (days, mode, old, new, rate, expected, has_mcu) in enumerate((
+            (3, "monthly", 180, 90, 1, 0, True),
+            (4, "monthly", 180, 90, 1, 90, True),
+            (1, "monthly", 180, 101, 1, 79, True),
+            (1, "monthly", 100, 80, 18, 20, True),
+            (1, "monthly", 100, 99, 0, 1, True),
+            (1, "monthly", 100, 90, 0, 10, True),
+            (1, "monthly", 100, 70, 10, 30, True),
+            (1, "monthly", 90, 100, 0, 0, True),
+            (1, "monthly", 180, 90, 1, 90, False),
+            (1, "90d", 180, 90, 1, 90, True),
+            (1, None, 180, 90, 1, 90, True),
+        )):
+            with self.subTest(i=i):
+                owner = f"sample{i}"
+                fixtures.add_account(owner, "user", t=self.t)
+                t = self.t + days * 86400
+                sub = dict(self.sub, expiry_mode=mode, monthly_cu=100 if has_mcu else None) if mode else None
+                EP.save_colab(owner, {"subscription": sub, "balance": old, "rate": rate}, t=t - 3600)
+                EP.save_colab(owner, {"balance": new, "rate": 0}, t=t)
+                ledger = CLP.cu_ledger(CLP.colab_pool_id(owner), who=_ident(owner))
+                self.assertEqual(ledger["by_kind"]["external"], expected)
+                self.assertEqual("monthly_reset_date" in CLP.get_provider_state(owner), i == 0)
 
 
 class ProviderCommitTest(MediumTest):
