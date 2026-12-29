@@ -160,6 +160,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self._press_sig, self._ext_prof_cache = _P.file_sig(self.p.press), None
         self.ka_stop_by, self._ka_stop_t, self.ka_hits, self.fight = {}, 0.0, [], None   # 要卡的这段里逐卡停着的保活 {gpu_idx: 停时刻}、上次停时刻、近 FIGHT_S 秒被重开的时刻、最近一次被重开（load_prev 找回，#124/#889）
         self.ka_mine_by = {}                  # worker 自己用 ka.sh start 拉起、此刻还在的逐卡保活：{gpu_idx: {g 进程组, born 组长出生时钟, t 启动时刻}}（ka_mark；状态的 keepalive.mine，#102/#889）
+        self._ka_timeout_cards = set()        # 本轮启停超时，等下轮采样再放行
+        self._ka_timeouts = {}               # 卡号 → (动作、连续超时次数、下次允许重试时刻)
+        self._ka_query_error = None           # 同轮查询失败时不再逐个任务重查
         self.ka_fails = {}                    # 逐卡停保活没停成：{gpu_idx: {t0, n, why, said}}（#102/#889）
         self._ka_tried_fail = set()           # 本轮已试停失败的卡（#889）
         self._tick_ka_buf = None              # 本轮放行期 (gpus, apps) 缓冲，保持 launch(r, gpus) 两参兼容
@@ -3358,6 +3361,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         多卡未限卡请求延至 launch 前由 ka_stop_for_launch 精准停选中卡。返回 (各卡空闲, GPU 进程)。"""
         now = _C.time.time() if now is None else now
         self._ka_tried_fail = set()
+        self._ka_timeout_cards.clear()
+        self._ka_query_error = None
         all_cards = self.ka_cards()
         all_set = set(all_cards)
         u2i = self._ka_uuid_map()
