@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Mapping, NotRequired, Protocol, Sequence, TypedDict, cast
 
 from . import plan_view as PV
+from .plan_view import _renew_cut, clean_renew_lane, is_paused_stuck_reason
 from . import agent as AG
 from . import borrow as B
 from . import caps as CP
@@ -59,7 +60,7 @@ from .caps import caps_of_entry, host_caps
 from .projects import archived_rows, registered
 from .collect import REG_GONE_S, crash_wakes, eta_by_progress, write_page
 from .worker import pure as WP
-from .worker.pure import normalize_hist_resets, plan_skew, renew_resume, target_pause_hit, target_pause_view
+from .worker.pure import normalize_hist_resets, plan_skew, target_pause_hit, target_pause_view
 from . import storage
 from .config import CLUSTER_DATA_ROOT, DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_online, host_member_weights, host_owner, host_platform, host_quiet_offline, host_pool, host_share, host_shared_users, host_transport, host_users, host_weight_fields, host_weight_pool, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, maintenance_hosts, member_owner, norm_host_short, parse_time, pause_by, pick_color, pool_id_of, pools, priority_admins, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts, worker_slow
 from . import i18n
@@ -738,31 +739,8 @@ def _expire(t: float) -> None:
             log(f"到期的暂停、优先没删掉（不影响生效）：{e}")
 
 
-def _projects_for_accounts(accts: set[str], *, accounts: dict | None = None, unowned: bool = True, projects=None) -> set[str]:
-    """解析给定账号集合名下全部已登记项目（唯一口径，#481）：
-    普通账号取其名下项目；管理员账号含其名下项目与历史无主项目，绝不含未授权他人的私人项目。"""
-    if not accts:
-        return set()
-    want_names: set[str] = set()
-    allow_unowned = False
-    for u in accts:
-        acc = U.account(u) if accounts is None else accounts.get(u)
-        if acc:
-            want_names.add(acc.get("name", u))
-            if acc.get("role") == "admin":
-                allow_unowned = True
-        else:
-            want_names.add(u)
-    want_low = {x.lower() for x in want_names}
-    out: set[str] = set()
-    for pid in registered() if projects is None else projects:
-        po = U.owner_of(pid) if accounts is None else U.owner_of(pid, accounts)
-        if po is None:
-            if unowned and allow_unowned:
-                out.add(pid)
-        elif po in want_names or po.lower() in want_low:
-            out.add(pid)
-    return out
+_projects_for_accounts = U.projects_for_accounts
+_host_owner_projects = U.host_owner_projects
 
 
 def job_limit_projects(accounts: dict, projects=None) -> set[str]:
@@ -796,52 +774,11 @@ def _job_limits(sh, hp, pm, hid, caps, admins, scope, allowed, now, previous):
 
 
 def _member_allowed_projects(acct: str | None) -> set[str]:
-    """自动接入组员服务器持有人账号名下允许保留/放行的项目集合（唯一口径，供 _host_allowed_projects、borrow、fleetops 共用）。"""
-    return _projects_for_accounts({acct}) if acct else set()
+    return U.member_allowed_projects(acct, resolve=_projects_for_accounts)
 
 
 def _host_allowed_projects(h: dict) -> set[str] | None:
-    """独立主机与自动接入组员服务器（#224/#479/#481）允许下发历史/eta/sched 及放行的项目集合：
-    - 临时主机取当前实例已绑定的拼卡槽位项目，未拼卡时沿用单项目绑定。
-    - 个人主机（个人独立主机或自动接入组员服务器）：
-      - 自动接入组员服务器（member_auto）：仅限持有人本人名下项目；
-      - 个人独立主机（含已共享给他人/管理员的个人机）：取机主本人与 host_users(h) 全部授权账号名下项目并集
-        （普通账号含其名下项目；管理员账号含其名下与历史无主项目，绝不含未授权他人的私人项目）。
-    - 公共固定独立机（is_public_standalone）：
-      - 未启用账号库或 users 含 "*"：返回 None（不限）；
-      - 否则取全部管理员账号与 host_users(h) 授权账号名下项目并集，确保撤权后 worker 立即停放被撤回成员的待跑队列。
-    - 其他非独立公共主机（集群机、借用机）：返回 None（不限）。"""
-    c = host_caps(h)
-    if c.source == "ephemeral":
-        return U.ephemeral_projects(h)
-    if is_personal_host(h):
-        owner = host_owner(h)
-        if c.source == "member":
-            return _member_allowed_projects(owner)
-        accts: set[str] = set()
-        if owner:
-            accts.add(owner)
-        accts.update(host_users(h))
-        return _projects_for_accounts(accts)
-    if is_public_standalone(h):
-        u = host_users(h)
-        if "*" in u or not U.any_user():
-            return None
-        accts = set(U.admins()) | {x for x in u if x}
-        return _projects_for_accounts(accts)
-    return None
-
-
-def _host_owner_projects(h: dict) -> list[str] | None:
-    """个人共享独立主机上享有非抢占优先权的机主本人项目列表（唯一口径，#481）：
-    - 仅对已共享给他人的个人独立主机（is_personal_host 且非 member_auto 且 host_shared_users 非空）返回机主本人名下项目排序列表；
-    - 其余主机（纯个人私有机、member_auto、公共机、借用机）返回 None（不下发或显式清除残留）。"""
-    if host_caps(h).source == "member" or not is_personal_host(h) or not host_shared_users(h):
-        return None
-    owner = host_owner(h)
-    if not owner:
-        return None
-    return sorted(_projects_for_accounts({owner}))
+    return U.host_allowed_projects(h, resolve=_projects_for_accounts)
 
 
 def save_board_hist_reset(project: str, tag: str | None, name: str | None, t: float, *,
@@ -2186,35 +2123,6 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
             **({"_corrupt_pks": corrupt_pks} if corrupt_pks else {})}
 
 
-def _renew_cut(entry: dict) -> int | None:
-    window = (entry.get("renew") or {}).get("forecast_window")
-    if window and renew_resume((entry.get("status") or {}).get("overrides") or (), window):
-        return round(window[0])
-    return None
-
-
-def clean_renew_lane(lane: dict, entry: dict, *, deadlines: list[int] | None = None) -> None:
-    """旧 worker 全部升级后可删。只清理续租截止本身造成的推演结论，保留实际等待原因。"""
-    if not deadlines:
-        at = _renew_cut(entry)
-        if at is None:
-            return
-        deadlines = [at]
-    rs = lane.get("eta_reasons") or []
-    cuts = [r for r in rs if r.get("k") == "host_cut"]
-    if cuts and any(r.get("at") not in deadlines or r.get("n", 1) > len(deadlines) for r in cuts):
-        return
-    if cuts:
-        rest = [r for r in rs if r not in cuts]
-        if rest:
-            lane["eta_reasons"] = rest
-        else:
-            lane.pop("eta_reasons", None)
-    if not lane.get("stuck_dep") and re.fullmatch(
-            r"一直排不上，截止前跑不完|推演到 [0-9]+ 天后还没轮到（最后一次：截止前跑不完）", lane.get("stuck") or ""):
-        lane["stuck"] = None
-
-
 def strip_renew_stuck(hosts: list[dict]) -> None:
     """在池等待表、共享车道与时间线汇总前统一处理，含由同伴代推的清单。"""
     shared = {}
@@ -2238,14 +2146,6 @@ def strip_renew_stuck(hosts: list[dict]) -> None:
             if ln.get("shared") and ln.get("root") and ln.get("queue"):
                 deadlines = shared.get((ln["shared"], ln.get("project"), path_key(list_path(ln["root"], ln["queue"]))))
             clean_renew_lane(ln, e, deadlines=deadlines)
-
-
-def is_paused_stuck_reason(reason: object, *, stuck_dep: object = None) -> bool:
-    """判断一条推演 stuck 原因是否属于「领清单主机无容量 / 被临时指令挡住」的 fallback（#1200）。
-    若存在 stuck_dep（依赖/占位/成组阻塞）或属于其他真实失败/缺估时/放不下原因，一律返回 False，不误删真实告警。"""
-    if stuck_dep or not isinstance(reason, str) or not reason:
-        return False
-    return ("领这条共享清单的主机都没报能接多少" in reason) or ("都被临时指令挡住" in reason)
 
 
 def _host_consumes_pool(h: Mapping[str, Any], shared: str, project: str) -> bool:

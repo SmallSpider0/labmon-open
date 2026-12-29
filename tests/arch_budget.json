@@ -28,7 +28,6 @@
         ["labmon.link", "labmon.overview"],
         ["labmon.pool", "labmon.overview"],
         ["labmon.projects", "labmon.overview"],
-        ["labmon.queuectl", "labmon.overview"],
         ["labmon.users", "labmon.overview"]
       ]
     },

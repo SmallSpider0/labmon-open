@@ -2474,8 +2474,7 @@ def _resolve_queue_target(
         except U.Denied as e:
             raise QueueError(e.code, e.msg) from e
         if CF.is_personal_host(hc):
-            from . import overview as O
-            allowed = O._host_allowed_projects(hc)
+            allowed = U.host_allowed_projects(hc)
             if allowed is not None and project not in allowed:
                 raise QueueError(403, f"主机 {hid} 仅限机主及已授权成员名下的项目使用，不能登记项目 {project}")
         target_hid = str(hc["id"])

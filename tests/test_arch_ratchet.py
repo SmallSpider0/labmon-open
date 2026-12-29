@@ -35,7 +35,6 @@ ENTRY_MODS: frozenset[str] = frozenset({"labmon.serve", "labmon.__main__"})
 OVERVIEW_ALLOWED_CALLERS: frozenset[str] = frozenset({
     "labmon.serve",
     "labmon.__main__",
-    "labmon.collect",
 })
 INFRA_MODS: frozenset[str] = frozenset({
     "labmon.util",

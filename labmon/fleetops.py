@@ -5238,10 +5238,10 @@ def _mine_host_spec(hid: str, tgt: dict) -> dict:
 
 def _reset_member_host(new: dict, conn: dict, kind: str, ovr_fn: _Clear, ovr_run: _RunSSH | None) -> None:
     from . import overview as O
-    from .users import people_of, person_account
+    from .users import member_allowed_projects, people_of, person_account
     if kind == "swap" or conn.get("reused"):    # 换人、开回关机删掉的同一个 id：前任留在这台目录下的队列与临时指令清掉，只留新使用人的
         acct = person_account(new.get("holder"), people_of())
-        q_pol = {"keep_projects": O._member_allowed_projects(acct) if acct else set(), "rm_sched": True}
+        q_pol = {"keep_projects": member_allowed_projects(acct), "rm_sched": True}
         mine_h = _mine_host_spec(new["id"], new)
         ovr_fn(new["id"], home=mine_h["worker_home"], borrow_only=not conn.get("reused"), target=mine_h, ssh_fn=ovr_run, clear_queues=q_pol)
     O.clear_sent(new["id"])

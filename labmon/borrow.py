@@ -490,11 +490,11 @@ def _return_queue_policy(s: dict) -> dict:
     - 持有人绑定的普通账号：仅保留持有人本人名下项目（彻底隔离借用方遗留队列，同时不误删持有人原有登记）；
     - 持有人未开账号：清空全部借用遗留登记；
     - 持有人为管理员：删除借用期间（borrow_for 或 borrow_since 之后）登记的队列。"""
-    from . import overview as O
+    from .users import member_allowed_projects
     acct = person_account(s.get("holder"), people_of())
     if not acct:
         return {"keep_projects": set(), "rm_sched": True}
-    allowed = O._member_allowed_projects(acct)
+    allowed = member_allowed_projects(acct)
     if allowed is not None:
         return {"keep_projects": allowed, "rm_sched": True}
     bfor = s.get("borrow_for")

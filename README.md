@@ -142,11 +142,12 @@ labmon/link.py          统一主机传输适配层（Link / SSHLink / AgentLink
 labmon/util.py          看板统一取时与离线测试时钟
 labmon/state.py         状态目录、JSON 与 JSONL 文件读写和全局快照
 labmon/store.py         SQLite 事件、主机日志、用量与历史数据的索引、查询和备份
-labmon/records.py       记录：事件、平台操作、配置改动的写入（log_events）与按条件读取（records，底层走 store.py 索引与归并）；事件种类表 EVENT_KINDS / EVENT_CATS；页面改动给会话的消息 tell / told（tell.jsonl）
+labmon/records.py       事件/平台/配置改动写入（log_events）与读取（records）；事件表 EVENT_KINDS / EVENT_CATS；tell / told
 labmon/health.py        持续异常与恢复 alert_step、worker 与资源告警 worker_alerts、掉线与恢复 link_step、换容器 container_step、到期时刻 lease_end、提醒档 lease_due
 labmon/lan.py           连服务器的 ssh（共用长连接）与“本机在不在内网”；按主机并行探测 gather
 labmon/probe_source.py  复用 worker/amd.py 组装探针和接入自检脚本
 labmon/probe.py         项目页远端探针（Python 3.8 标准库）：GPU、cgroup、磁盘、自定义检查、队列原始数据
+labmon/domain/          纯计算：project_view / host_access
 labmon/collect.py       项目页：跑探针 → 统一快照（hosts / lanes / jobs / groups / alerts / history）→ 渲染 page.html
 labmon/page.html        项目页模板，样式和脚本在 page.css、page_js/*.js，离线导出为单文件
 labmon/overview.py      工作台的数据：读各主机 worker 的状态、连通与租期（health）、调度卡 sched_view、各卡被谁占着 occupancy；
