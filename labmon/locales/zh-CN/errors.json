@@ -123,6 +123,7 @@
   "standby_view": "这台看板服务是备用：页面上的数据可能不是最新的，要动东西到主看板做",
   "standby_blocked": "{what}没做：{detail}",
   "collect": "当前为备用看板，暂不可采集",
+  "standby_lock_failed": "这台看板服务是备用，未取得 {home} 下的服务租约排他锁。请检查共享盘锁服务。",
   "standby_unknown": "这台看板服务是备用（租约不在这台手里）：要动东西到主那台做；确认没有别的看板服务在跑时 labmon server lease --take",
   "standby_bad": "这台看板服务是备用：{home} 下的租约文件写坏了（{reason}），两边都不自动抢；确认没有别的看板服务在跑后，在这台上 labmon server lease --take",
   "standby_holder": "这台看板服务是备用：主是 {holder}，最后续约 {renew}；它停了的话最晚 {until} 起这台自动接管。要动东西到主那台做",

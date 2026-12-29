@@ -102,7 +102,7 @@
 ### 20. 服务租约（主/备节点主动动作门控）
 
 - **唯一实现（全量）**：`lease.remote_sh`（`overview.lease_part`）/ `homes` / `decide` / `tick` / `release` / `take` / `set_marker` / `flag` / `view` / `text`；门控 `lease.primary`、`lease.need`、`lease.recent_primary`、`lease.holds_lease`；写接口 `serve.Handler._standby` / `standby_ok` / `live_snapshot`；页面 `standbyBar`（overview_js/app.js）
-- **口径**：**服务租约（主/备节点主动动作门控）**：多看板并存时在各 `worker_home` 下的 `labmon_server.json` 用远端 `flock` 竞选主节点，续约夹带在 `overview.fetch` 同连接里，读不到退回本机 `server.json`，脑裂时 ID 大者让出，停机时由 `serve._halt_overview` 释放。仅已确认的部署重启且 `joint.revoking()` 为假时保留有效主租约。备用节点除 `serve.standby_ok` 外拒绝一切采集、写 worker、平台操作、借用、推送与写请求；详见[部署文档](../deploy.md#主与备用服务租约)。
+- **口径**：**服务租约（主/备节点主动动作门控）**：多看板并存时在各 `worker_home` 下的 `labmon_server.json` 上仲裁。所有写入都须先取得 `lease._REMOTE_LOCK` 的排他锁。续约复用 `overview.fetch` 的连接，`lock_failed` 使 `decide` 判为备用，无锁读数仅供查看。主机不可达时沿用本机 `server.json` 标记。分持租约时 ID 大者让出，停机时由 `serve._halt_overview` 释放。仅已确认的部署重启且 `joint.revoking()` 为假时保留有效主租约。备用节点除 `serve.standby_ok` 外拒绝一切采集、写 worker、平台操作、借用、推送与写请求；详见[部署文档](../deploy.md#主与备用服务租约)。
 
 <a id="c21"></a>
 ### 21. 冷备与恢复

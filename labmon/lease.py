@@ -5,8 +5,8 @@
 
 - 续约夹在 overview.fetch 那条 ssh 里（remote_sh）：先读改写租约，再按它的退出码决定写不写给 worker 的文件（put），不加连接。
   规则：holder 是自己、文件不存在、holder 空、或 renew 已过 ttl 才写；写完再读一次确认。文件写坏了不写（bad），要人 labmon server lease --take。
-  读改写在旁边 .lock 上 flock（同 worker 的 flock：共享盘没起 lockd 时锁不上照做）；renew 取那台主机的时钟，只拿同一处的时钟比。
-- 谁算主（decide）：这一轮读到的各 worker_home 都是自己的 → 主，本机标记置真；读到任一个在别人手里或写坏了 → 备用，标记置假；
+  读改写必须先取得旁边 .lock 的排他锁；加锁失败只允许查看租约，不能授权写入。renew 与 now 都取共享盘时钟。
+- 谁算主（decide）：这一轮读到的各 worker_home 都是自己的 → 主，本机标记置真；任一个加锁失败、在别人手里或写坏了 → 备用，标记置假；
   有的读不到（没有在用主机、都连不上、本机不在内网）且没读到别人的 → 照本机标记（容器重启、租期到了停机时主还是主：照样报掉线、能续租）。
 - 门 primary()：采集（serve 的 Overview、Project）、组内服务器的探测与保活守护、平台操作（fleetops.start）、改 worker（workerctl）、
   通知（service.notify）、看板的写请求都先问它；server.json 还没有（这台没跑过租约）按主算，保持以前的行为。
@@ -37,10 +37,11 @@ TTL = 600                           # 租约多久不续就算没人持有（秒
 TIMEOUT = 30                        # 备用时读一次、释放、强制拿的 ssh 限时
 RELEASE_S = 10                      # 停服务时释放租约最多等多久（systemd 缺省 90 秒、launchd 20 秒后就硬杀）
 _LOCK = threading.Lock()
+_LOCK_FAILED = 4
 
 # 服务器上跑的那段（主机的 python，与 worker 同一个，3.8 能跑）：参数 文件 实例id 动作(renew|release|take|read) ttl。
-# 打一行 JSON {"lease": 文件内容或 null, "bad": 写坏了的原因或 null, "now": 那台的 epoch 秒}；退出码 0 是“现在是我的”，3 不是。
-_REMOTE_LOCK = r'''
+# 退出码 0 是“现在是我的”，3 不是，4 为加锁失败。仅 read 可在无锁时返回租约内容。
+_REMOTE_LOCK = f"LOCK_FAILED = {_LOCK_FAILED}\n" + r'''
 import fcntl, json, os, sys, time
 p, me, mode, ttl = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
 def rd():
@@ -55,13 +56,6 @@ def rd():
     except ValueError:
         ok = False
     return (d, None) if ok else (None, "不是 holder、renew、ttl 三项：" + s[:80])
-os.makedirs(os.path.dirname(p), exist_ok=True)
-lk = open(p + ".lock", "a")
-try:
-    fcntl.flock(lk, fcntl.LOCK_EX)
-except OSError:
-    if mode == "joint":
-        raise
 def clock():
     # 共享盘的时钟：同一个 worker_home 下几台的时钟未必一样，renew 与 now 都取它，比较才在同一个基准上。
     # 改锁文件的修改时刻为“现在”（NFS 上由服务器定时刻），再读回来；改不了的退回这台的时钟
@@ -70,6 +64,16 @@ def clock():
         return int(os.stat(p + ".lock").st_mtime)
     except OSError:
         return int(time.time())
+os.makedirs(os.path.dirname(p), exist_ok=True)
+try:
+    lk = open(p + ".lock", "a")
+    fcntl.flock(lk, fcntl.LOCK_EX)
+except OSError:
+    # read 的退出码也用于联合调度补发。无锁读数仅供查看，不能返回成功。
+    d, bad = rd() if mode == "read" else (None, None)
+    now = clock() if mode == "read" else int(time.time())
+    print(json.dumps({"lease": d, "bad": bad, "now": now, "lock_failed": True}))
+    sys.exit(LOCK_FAILED)
 now = clock()
 d, bad = rd()
 valid = d is not None and d["holder"] == me and 0 <= now - d["renew"] < d["ttl"]
@@ -111,6 +115,7 @@ class LeaseReading(TypedDict):
     lease: _Lease | None
     bad: str | None
     now: float
+    lock_failed: NotRequired[bool]
 
 
 class _TimedReading(LeaseReading):
@@ -126,6 +131,7 @@ class LeaseView(TypedDict):
     holder: str | None
     renew: float | None
     until: float | None
+    lock_failed: NotRequired[bool]
     say: NotRequired[str]
 
 
@@ -190,6 +196,9 @@ def view(t: float | None = None, *, lang: str = "zh-CN") -> LeaseView | None:
         return None
     out: LeaseView = {"role": st["role"], "id": st.get("id"), "since": st.get("since"), "holder": None, "renew": None, "until": None, "bad": None, "home": None}
     for home, r in sorted((st.get("homes") or {}).items()):
+        if r.get("lock_failed"):
+            out.update(home=home, lock_failed=True)
+            break
         if r.get("bad") or (r.get("holder") and r["holder"] != st.get("id")):
             skew = (r.get("at") or 0) - (r.get("now") or 0)          # 本机时钟 − 共享盘的时钟
             out.update(home=home, bad=r.get("bad"), holder=r.get("holder"),
@@ -206,7 +215,9 @@ def text(v: LeaseView | None = None, *, lang: str = "zh-CN") -> str:
     if not v or v["role"] != "standby":
         return ""
     from .service import standby_notice
-    if v.get("bad"):
+    if v.get("lock_failed"):
+        msg = standby_notice("standby_lock_failed", home=v["home"])
+    elif v.get("bad"):
         msg = standby_notice("standby_bad", home=v["home"], reason=v["bad"])
         msg.severity = "urgent"
     elif v.get("holder"):
@@ -236,12 +247,12 @@ def _cmd(h: _Host, mode: str, me: str) -> str:
 
 
 def remote_sh(h: _Host, mode: str = "renew") -> str:
-    """overview.fetch 那条命令开头的一段：跑租约，读回的那行存进 $lease，$lok 为 0 是“现在是我的”（后面写 put 前看它）。"""
+    """读数存进 $lease。只有 $lok 为 0 才能写 worker 输入，包括只读复核后的联合调度补发。"""
     return f"lease=$({_cmd(h, mode, ident())} 2>&1); lok=$?; "
 
 
 def parse(raw: str | None) -> LeaseReading | None:
-    """远端那行 → {"lease", "bad", "now"}；没跑成（python 不在、共享盘写不了）是 None（当这一轮读不到）。"""
+    """解析远端读数。加锁失败保留 lock_failed，没收到读数才返回 None。"""
     for line in reversed((raw or "").strip().splitlines()):
         try:
             r = json.loads(line)
@@ -311,7 +322,7 @@ def op(mode: str, hosts: list[_Host] | None = None, me: str | None = None, timeo
 
 # ---------------- 谁算主 ----------------
 def _mine(r: LeaseReading, me: str) -> bool:
-    return bool(r.get("lease")) and cast(_Lease, r["lease"]).get("holder") == me
+    return not r.get("lock_failed") and bool(r.get("lease")) and cast(_Lease, r["lease"]).get("holder") == me
 
 
 def decide(readings: Mapping[str, Sequence[LeaseReading | None]], hs: list[str], t: float | None = None) -> _Role:
@@ -331,11 +342,15 @@ def decide(readings: Mapping[str, Sequence[LeaseReading | None]], hs: list[str],
             if not rs:
                 continue
             got += 1
-            pick = next((r for r in rs if r.get("bad")), None) or next((r for r in rs if not _mine(r, me)), None) or rs[-1]
+            pick = (next((r for r in rs if r.get("lock_failed")), None) or next((r for r in rs if r.get("bad")), None)
+                    or next((r for r in rs if not _mine(r, me)), None) or rs[-1])
             ls = pick.get("lease") or {}
             seen[home] = {"holder": ls.get("holder"), "renew": ls.get("renew"), "ttl": ls.get("ttl"), "now": pick.get("now"),
                           "at": round(cast(float | None, pick.get("at")) or t), "bad": pick.get("bad")}
-            if pick.get("bad"):
+            if pick.get("lock_failed"):
+                seen[home]["lock_failed"] = True
+                lost = True
+            elif pick.get("bad"):
                 bad = bad or (home, pick["bad"])
                 lost = True
             elif not _mine(pick, me):
@@ -397,11 +412,11 @@ def release(timeout: float = RELEASE_S) -> dict[str, _TimedReading | None]:
 
 
 def take() -> dict[str, _TimedReading | None]:
-    """labmon server lease --take：各 worker_home 强制写成自己（坏文件、确认没有别的服务在跑时），本机标记置真。"""
+    """人工接管可覆盖坏文件。任何仲裁点加锁失败时都不能提前将本机标为主。"""
     got = op("take")
-    set_marker(True, "labmon server lease --take")
-    hs = homes()
-    decide({home: [r] for home, r in got.items() if r}, list(hs))
+    if not any(r and r.get("lock_failed") for r in got.values()):
+        set_marker(True, "labmon server lease --take")
+    decide({home: [r] for home, r in got.items() if r}, list(got))
     return got
 
 
@@ -420,10 +435,16 @@ def cli(argv: list[str]) -> int:
     else:
         got = op("read")
     me = ident()
+    rc = 0
     for home, r in got.items():
         if r is None:
             print(f"  {home}：读不到（在用主机都连不上，或本机不在内网）")
             continue
+        if r.get("lock_failed"):
+            print(f"  {home}：未取得服务租约排他锁")
+            if a.take or a.release:
+                rc = _LOCK_FAILED
+                continue
         ls = r.get("lease") or {}
         who = "这台" if ls.get("holder") == me else ls.get("holder") or "没人"
         print(f"  {home}：" + (f"写坏了（{r['bad']}）" if r.get("bad") else
@@ -433,4 +454,4 @@ def cli(argv: list[str]) -> int:
     st = _load()
     print(f"[labmon] 这台是 {me}，" + ({"primary": "主", "standby": "备用"}.get(st.get("role"), "还没跑过租约（按主算）"))
           + f"；本机标记 {'主' if st.get('primary', True) else '备用'}")
-    return 0
+    return rc

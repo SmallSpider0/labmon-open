@@ -29,7 +29,7 @@
 | 17 | 秘密与外部机专用 SSH 密钥对 | `platform.secrets_root` / `secret` / `set_secret` / `del_secret` / `prompt_secret` / `password` | [→](concepts/core.md#c17) |
 | 18 | 看板宿主体检 | `hostcheck.enabled`、`hostcheck.tick` | [→](concepts/core.md#c18) |
 | 19 | 看板计划维护 | `maint.active`、`maint.until`、`maint.start` | [→](concepts/core.md#c19) |
-| 20 | 服务租约 | `lease.primary` / `need` / `tick` / `view` / `holds_lease` | [→](concepts/core.md#c20) |
+| 20 | 服务租约 | `lease.primary` / `need` / `decide` / `tick` / `view` / `holds_lease` | [→](concepts/core.md#c20) |
 | 21 | 冷备与恢复 | `backup.make` / `make_bytes` / `pull` / `schedule` / `restore` | [→](concepts/core.md#c21) |
 | 22 | 双入口绑定、内网 TLS | `config.server`、`config.host_pair`、`config.lan_url` | [→](concepts/core.md#c22) |
 | 23 | 探活与 TX 公网/TLS 看门狗 | `serve.health`、`tools/tx/labmon-watch.py` | [→](concepts/core.md#c23) |

@@ -109,6 +109,113 @@ class RemoteTest(Base):
         self.assertEqual(O._SENT, {})
 
 
+class LockFailureTest(Base):
+    # 只让远端脚本的排他锁报错，租约文件和 worker 输入仍走真实读写。
+    FAILURE = """
+import fcntl
+def fail_lock(file, op):
+    assert op == fcntl.LOCK_EX
+    raise OSError("锁服务不可用")
+fcntl.flock = fail_lock
+"""
+
+    def test_two_contenders_cannot_both_win(self):
+        # 旧实现中，甲读到空租约后暂停，让乙先写完并回读，甲再按空租约写入并回读。
+        pause = """
+import builtins, sys
+def open(*args, **kwargs):
+    try:
+        return builtins.open(*args, **kwargs)
+    except FileNotFoundError:
+        if args[0] == sys.argv[1]:
+            print("空租约", flush=True)
+            sys.stdin.readline()
+        raise
+"""
+        home = str(self.wh)
+        script = self.FAILURE + LS.REMOTE_PY
+
+        def cmd(code):
+            return [sys.executable, "-c", code, LS.path(home), LS.ident(), "renew", str(LS.TTL)]
+
+        with subprocess.Popen(cmd(pause + script), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as first:
+            line = first.stdout.readline()
+            self.use("b")
+            second = subprocess.run(cmd(script), capture_output=True, text=True, timeout=10)
+            rest, _ = first.communicate("\n", timeout=10)
+        roles = []
+        for name, raw in (("a", line + rest), ("b", second.stdout)):
+            self.use(name)
+            roles.append(LS.decide({home: [LS.parse(raw)]}, [home]))
+        self.assertEqual(roles, ["standby", "standby"])
+        self.assertEqual((first.returncode, second.returncode), (4, 4))
+        self.assertFalse((self.wh / LS.FILE).exists())
+
+    def test_collect_loses_primary_and_recovers(self):
+        self.addCleanup(O.reset_sent)
+        self.assertEqual(LS.tick(), "primary")
+        self.set_lease("a-1", 30)
+        original = self.lease_file()
+        sched = self.wh / "hosts" / "h1" / "sched.json"
+        with mock.patch.object(LS, "REMOTE_PY", self.FAILURE + LS.REMOTE_PY):
+            self.assertIsNone(O.collect([], use_ssh=False))
+            self.assertFalse(LS.primary())
+            self.assertFalse(LS.recent_primary(time.time()))
+            self.assertIn("排他锁", LS.text())
+            with self.assertRaisesRegex(ConfigError, "排他锁"):
+                LS.need()
+            self.assertFalse(sched.exists())
+            self.assertEqual(O._SENT, {})
+            self.assertEqual(self.lease_file(), original)
+            self.assertEqual(LS.tick(), "standby")
+        self.assertEqual(LS.tick(), "primary")
+        self.assertIsNotNone(O.collect([], use_ssh=False))
+        self.assertTrue(sched.exists())
+
+    def test_lock_open_failure_overrides_same_home_success(self):
+        home = str(self.wh)
+        lock = self.wh / (LS.FILE + ".lock")
+        lock.mkdir()
+        failed = LS._run(self.h(), "renew", LS.ident())
+        self.assertTrue(failed["lock_failed"])
+        self.assertIsNone(failed["bad"])
+        lock.rmdir()
+        success = LS._run(self.h(), "renew", LS.ident())
+        self.assertEqual(success["lease"]["holder"], LS.ident())
+        for readings in ([failed, success], [success, failed]):
+            self.assertEqual(LS.decide({home: readings}, [home]), "standby")
+            self.assertTrue(LS.view()["lock_failed"])
+        self.assertEqual(LS.decide({home: [None]}, [home]), "standby")
+
+    def test_read_only_does_not_authorize_writes(self):
+        self.assertEqual(LS.tick(), "primary")
+        original = self.lease_file()
+        with mock.patch.object(LS, "REMOTE_PY", self.FAILURE + LS.REMOTE_PY):
+            h = dict(self.h(), lease="read", put={"sched.json": {"t": 1}})
+            raw, err = O.fetch(h)
+            self.assertIsNone(err)
+            reading = O.lease_part(raw)
+            self.assertEqual(reading["lease"], original)
+            self.assertTrue(reading["lock_failed"])
+            self.assertFalse((self.wh / "hosts" / "h1" / "sched.json").exists())
+            self.assertFalse(LS.holds_lease())
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(LS.cli([]), 0)
+            self.assertIn("这台持有", output.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(LS.cli(["--release"]), 4)
+            self.assertIn("排他锁", output.getvalue())
+            self.assertEqual(self.lease_file(), original)
+            self.use("b")
+            LS.set_marker(False, "测试备用")
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(LS.cli(["--take"]), 4)
+            self.assertIn("排他锁", output.getvalue())
+            self.assertFalse(LS.primary())
+            self.assertFalse(any("记为主" in e["msg"] for e in records() if e["kind"] == "server"))
+            self.assertEqual(self.lease_file(), original)
+
+
 class TwoServersTest(Base):
     def halt(self, halted=True):
         overview = mock.Mock()
