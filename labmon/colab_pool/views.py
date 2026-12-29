@@ -29,7 +29,7 @@ from .model import (
     card_slots, slot_resources, ColabPoolError, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
     _pending_submission, _concurrency_summary, _card_attempt_id, _card_attempts, _card_submitter, _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
     _provider_row, canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_entry, is_colab_pool_id,
-    CREATE_CONFLICTS, manual_endpoint_short, web_replacement_task,
+    CREATE_CONFLICTS, manual_endpoint_short, valid_endpoint, web_replacement_task,
     manual_sessions, session_key, unnamed_session_count, effective_cap, is_quiet_reconciling_task, lease_work_dir, normalize_colab_grab_settings, normalize_colab_targets, task_targets, target_allowed,
 )
 from .pools import (
@@ -655,7 +655,7 @@ def _filter_budget_for_viewer(
     # 6. 过滤与脱敏 colab_budget（按查看者执行池主/普通成员共享字段白名单，绝不向非池主泄露 subscription/drive 等个人明细）
     _SHARED_BUDGET_KEYS = (
         "user", "pool_id", "balance", "rate", "updated", "sync_stale",
-        "expire_at", "until", "run_end", "queued_n", "queued_cu",
+        "effective_expire_at", "until", "run_end", "queued_n", "queued_cu",
         "queued_unknown", "short", "low",
     )
 
@@ -1440,7 +1440,7 @@ def _pool_warm_cards_preview(
             "metrics": _ep_live_metrics(iid, eff_ep_by_hid.get(hid), (snap_hosts or {}).get(hid)) if hid else None,
             "session_name": c.get("session_name"),
             "adopted": bool(c.get("adopted")), "attach_by": c.get("attach_by", "name"),
-            **({"endpoint": c["endpoint"]} if c.get("attach_by") == "endpoint" else {}),
+            **({"endpoint": c["endpoint"]} if is_owner_view and c.get("attach_by") == "endpoint" and valid_endpoint(c.get("endpoint")) else {}),
             **({k: c.get(k) for k in ("guard_version", "guard_state", "result_state", "drive_stage", "guard_reason", "rescue_until",
                                       "rescue_hard_until", "rescue_started_at")} if is_owner_view else {}),
             "accel": accel_s,
@@ -1559,11 +1559,15 @@ def _grab_progress_view(
     }
 
 
+_SHARED_CONFLICT_NOTE = "有实例需要池主确认归属，确认后才能继续申请"
+
+
 def _grab_attention_view(
     grab: Mapping[str, Any],
     *,
     now: float | None = None,
     provider_online: bool = False,
+    is_owner: bool = True,
 ) -> dict[str, Any] | None:
     """提炼需人工关注的抢卡暂停/切主冻结/待核对状态（无内部术语），正常态返回 None。"""
     cur_now = util.now() if now is None else float(now)
@@ -1581,7 +1585,6 @@ def _grab_attention_view(
     tripped = any(x.get("status") == "tripped" for x in att_tasks)
     reconcile = any(x.get("status") in ("needs_reconcile", "cleanup_failed") for x in att_tasks)
     paused_only = (not att_tasks) and (not frozen) and bool(paused_tasks)
-    first_why = str((tasks[0].get("last_err") or tasks[0].get("last_note") or tasks[0].get("reason") or "") if tasks else "").strip()
     if tripped and reconcile:
         title = "自动抢卡已暂停，有实例需确认"
     elif tripped:
@@ -1592,10 +1595,21 @@ def _grab_attention_view(
         title = "主备切换后已冻结自动申请"
     else:
         title = "自动申请已暂停"
-    default_msg = (
-        "主备切换后已暂缓自动申请，请打开状态抽屉核实后解冻"
-        if frozen else ("可随时打开自动申请状态抽屉查看原因并恢复" if paused_only else "请打开抢卡状态抽屉查看详情并恢复")
-    )
+    if is_owner:
+        first_why = str((tasks[0].get("last_err") or tasks[0].get("last_note") or tasks[0].get("reason") or "") if tasks else "").strip()
+        default_msg = (
+            "主备切换后已暂缓自动申请，请打开状态抽屉核实后解冻"
+            if frozen else ("可随时打开自动申请状态抽屉查看原因并恢复" if paused_only else "请打开抢卡状态抽屉查看详情并恢复")
+        )
+        msg = first_why or default_msg
+    elif tasks and tasks[0].get("last_reason") in CREATE_CONFLICTS:
+        msg = _SHARED_CONFLICT_NOTE
+    elif frozen:
+        msg = "主备切换后已暂缓自动申请，等待池主核实处理"
+    elif paused_only:
+        msg = "自动申请已暂停，等待池主核对处理"
+    else:
+        msg = "自动申请遇到异常，等待池主核对处理"
     return {
         "tripped": tripped,
         "needs_reconcile": reconcile,
@@ -1604,7 +1618,7 @@ def _grab_attention_view(
         "paused_only": paused_only,
         "count": max(1, len(tasks)),
         "title": title,
-        "msg": first_why or default_msg,
+        "msg": msg,
     }
 
 
@@ -2253,13 +2267,13 @@ def _hide_other_jobs(cards: list[dict[str, Any]], grab: Mapping[str, Any], viewe
             for key in ("baseline_endpoints", "manual_endpoint", "manual_accel"):
                 attempt.pop(key, None)
             if conflict:
-                task["last_note"] = "有实例需要池主确认归属，确认后才能继续申请"
+                task["last_note"] = _SHARED_CONFLICT_NOTE
     for card in cards:
         submitter = _card_submitter(card, attempts)
         if submitter:
             card["submitted_by"] = submitter
         for item in [card, *card.get("slots", [])]:
-            for key in (() if provider else (*RESCUE_KEYS, "release_alerted", "origin_op_id", "guard_state", "result_state", "guard_version",
+            for key in (() if provider else (*RESCUE_KEYS, "endpoint", "release_alerted", "origin_op_id", "guard_state", "result_state", "guard_version",
                         "drive_stage", "drive_verified", "sync_mode", "delivery_until", "cancel_prepare", "append_cancel",
                         "start_op_payload", "start_requests", "start_binding", "pending_job", "cleaned_attempt_id",
                         "last_cleanup", "previous_lease_id", "vm_init_attempt_id", "prepared_launch", "launch_claimed", "sync_protocol")):
@@ -2309,6 +2323,7 @@ def _overview_pool_fields(p, is_own, raw_ps, hsum) -> dict[str, Any]:
     return {
         "pool_id": p["pool_id"],
         "owner": p["owner"],
+        "role": p["role"],
         "label": p["label"],
         "members": p["members"],
         "member_weights": p["member_weights"],
@@ -2407,7 +2422,7 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None) -> list[dic
             _card_admission(conn, p, raw_ps, warm_cards, now)
             grab["tasks"] = _ordered_intents(grab["tasks"], waiting)
             prov_on = bool(hsum["provider_online"])
-            grab_att = _grab_attention_view(grab, now=now, provider_online=prov_on)
+            grab_att = _grab_attention_view(grab, now=now, provider_online=prov_on, is_owner=is_own)
             grab_prog = _grab_progress_view(grab, eff_targets, now, provider_online=prov_on)
             if is_own:
                 grab_prog["web_guide"] = _web_guide(conn, pid, raw_ps, grab, eff_targets, p["max_concurrent"], now,
@@ -2459,11 +2474,6 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None) -> list[dic
             sync_stale = EP.colab_sync_stale(ps_for_stale, live_n, now)
             lots, next_lot, pre_open = EP.colab_lot_view(raw_ps, now)
             raw_expire_at = raw_ps.get("expire_at")
-            eff_expire_at = (
-                next_lot.get("exp_date")
-                if (isinstance(next_lot, Mapping) and next_lot.get("exp_date"))
-                else (raw_expire_at if pre_open else None)
-            )
             item: dict[str, Any] = {
                 **_overview_pool_fields(p, is_own, raw_ps, hsum),
                 "balance": raw_ps.get("balance"),
@@ -2472,7 +2482,7 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None) -> list[dic
                 "updated": raw_ps.get("updated"),
                 "sync_stale": sync_stale,
                 "expire_at": raw_expire_at if is_own else None,
-                "effective_expire_at": eff_expire_at,
+                "effective_expire_at": EP.colab_effective_expire_at(next_lot, raw_expire_at, pre_open),
                 **{key: hsum.get(key) for key in ("provider_online", "provider_status", "provider_frozen", "lease_frozen")},
                 **({key: hsum.get(key) for key in ("managed_unconfirmed", "rescue_count", "rescue_until", "rescue_hard_until", "supply_alert", "guarded_count")} if is_own else {}),
                 **sharing.capabilities(hsum["provider_info"]),

@@ -622,6 +622,16 @@ function colabIsObserver(p) {
 }
 
 /**
+ * 统一解析 Colab 池余额与低余额保护线命中状态（资源卡 CU 行与卡头副行共用）。
+ * @param {any} p
+ */
+function colabBalanceFloorState(p) {
+  const bal = typeof p?.balance === "number" && Number.isFinite(p.balance) ? p.balance : null;
+  const minBal = typeof p?.min_balance_cu === "number" && Number.isFinite(p.min_balance_cu) && p.min_balance_cu > 0 ? p.min_balance_cu : null;
+  return {bal, minBal, hit: bal != null && minBal != null && bal <= minBal};
+}
+
+/**
  * 统一判定当前会话是否可执行 Colab 池主写操作（收编、停卡、改权重等：须为池主、非观察者、对象可管理且会话可写）。
  * @param {any} p
  */
@@ -2526,7 +2536,7 @@ function colabCompactResBars(p, liveEntries, now) {
   const mPct = mTot > 0 && hasMemUsed ? Math.min(100, Math.round(100 * mUsed / mTot)) : null;
   const uAvg = uVals.length ? Math.round(uVals.reduce((a, b) => a + b, 0) / uVals.length) : null;
   const utilChip = uAvg != null ? `<span class="pres-chip${tone(uAvg)}">${t("colab.res_util_chip", {pct: `<b class="num">${uAvg}%</b>`})}</span>` : "";
-  const bal = typeof p.balance === "number" && Number.isFinite(p.balance) ? p.balance : null;
+  const {bal, minBal, hit: cuFloorHit} = colabBalanceFloorState(p);
   const stale = colabSyncStale(
     {updated: p.updated, sync_stale: p.sync_stale, rate: p.rate, active: p.active},
     {managed: !p._legacy_fallback, isOwner: !!p.is_owner, providerOnline: !!p.provider_online},
@@ -2534,10 +2544,10 @@ function colabCompactResBars(p, liveEntries, now) {
   const rate = !stale && typeof p.rate === "number" && Number.isFinite(p.rate) && p.rate > 0 ? p.rate : null;
   const nextLot = p.next_lot || (Array.isArray(p.lots) ? p.lots[0] : null) || null;
   const exp = colabExpireFor({expire_at: p.expire_at, effective_expire_at: p.effective_expire_at, lots: p.lots, next_lot: p.next_lot, pre_open: p.pre_open}, now);
-  const cuLow = bal != null && (bal < 10 || (rate && bal / rate < 24));
+  const cuLow = bal != null && (bal < 10 || cuFloorHit || (rate && bal / rate < 24));
   const cuExpTxt = nextLot?.exp_date ? t("colab.res_exp_date", {date: nextLot.exp_date}) : (exp ? exp.text : "");
   const cuShort = bal != null
-    ? `${fmtCu(bal)} CU${rate ? ` · ${fmtCu(rate)}/h` : ""}${stale ? t("colab.res_stale") : (cuExpTxt ? ` · ${cuExpTxt}` : "")}`
+    ? `${fmtCu(bal)} CU${rate ? ` · ${fmtCu(rate)}/h` : ""}${stale ? t("colab.res_stale") : (cuExpTxt ? ` · ${cuExpTxt}` : "")}${cuFloorHit ? ` · ${t("colab.res_cu_floor_short")}` : ""}`
     : t("colab.res_unsynced");
   const unsyncedCuTip = !p.is_owner
     ? t("colab.res_unsynced_tip_mem")
@@ -2552,6 +2562,7 @@ function colabCompactResBars(p, liveEntries, now) {
   const cuTipParts = [
     bal != null ? t("colab.res_cu_tip_bal", {cu: fmtCu(bal)}) : unsyncedCuTip,
     rate ? t("colab.res_cu_tip_rate", {rate: fmtCu(rate)}) : "",
+    cuFloorHit && minBal != null ? t("colab.res_cu_tip_floor", {cu: fmtCu(minBal)}) : "",
     stale ? stale.tip : "",
     exp ? exp.text : "",
   ].filter(Boolean);
@@ -5349,11 +5360,17 @@ function colabGrabProgressSec(p, now) {
   const ineligSet = _colabIneligibleSet(gp.ineligible_tiers);
   const coolEntries = Object.entries(gp.tier_cool || {}).filter(([tk, until]) => !ineligSet.has(tk) && Number(until) > now);
   const hasRichProgress = (gp.tasks || []).length > 0 || gp.lease_frozen || gp.has_reconcile_block || inRateLimit || coolEntries.length > 0;
-  if (!hasRichProgress && att) {
-    return `<div class="lanbar${att.tripped ? " bad" : ""} colab-att-bar"><b>${esc(colabGrabAttTitle(att))}</b><span>${esc(colabFriendlyErr(att.msg, t("colab.gp_fallback_tip")))}</span><span class="sp"></span><button type="button" class="btn mini-btn pri" data-drw="${esc(DH.colabGrab(p.pool_id))}">${esc(t("colab.gp_view_recover"))}</button></div>`;
-  }
   const isOwner = !!p.is_owner;
   const isObs = colabIsObserver(p);
+  if (!hasRichProgress && att) {
+    const attBtn = isObs
+      ? ""
+      : isOwner
+        ? `<button type="button" class="btn mini-btn pri" data-drw="${esc(DH.colabGrab(p.pool_id))}">${esc(t("colab.gp_view_recover"))}</button>`
+        : `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(p.pool_id))}">${esc(t("colab.gp_view_detail"))}</button>`;
+    const attMsg = colabFriendlyErr(att.msg, t(isOwner ? "colab.gp_fallback_tip" : "colab.gp_fallback_tip_mem"));
+    return `<div class="lanbar${att.tripped ? " bad" : ""} colab-att-bar"><b>${esc(colabGrabAttTitle(att))}</b><span>${esc(attMsg)}</span><span class="sp"></span>${attBtn}</div>`;
+  }
   const canWriteGrab = isOwner && !isObs && LIVE && ME?.write !== false;
   const busy = !!COLAB_GRAB_BUSY[p.pool_id];
   const nextInfo = colabGrabNextInfo(gp, now, p);
@@ -5790,8 +5807,8 @@ function colabPoolCard(p, hostsById, now) {
   if (driveNeedsTop) subParts.push(esc(modeTxt));
   else if (!p.is_owner && upgradeSt.needed) {
     subParts.push(`<span class="colab-sub-status is-mute">${esc(t("colab.pc_sub_prov_up"))}</span>`);
-  } else if (!p.is_owner && driveSetup.known && !driveSetup.ready) {
-    subParts.push(`<span class="colab-sub-status is-mute">${esc(t("colab.pc_sub_drive_wait"))}</span>`);
+  } else if (!p.is_owner && driveSetup.known && !(driveSetup.ready && (!colabPoolRequiresDriveSync(p) || driveSetup.autoSyncReady))) {
+    subParts.push(`<span class="colab-sub-status is-mute">${esc(t(driveSetup.ready ? "colab.pc_sub_autosync_wait" : "colab.pc_sub_drive_wait"))}</span>`);
   } else if (driveSetup.known) {
     subParts.push(`<span class="colab-sub-status is-${driveSetup.level}" data-colab-drive-badge="${esc(p.pool_id)}" ${tip(driveSetup.label)}>${esc(driveSetup.badge)}</span>`);
   }
@@ -5809,6 +5826,10 @@ function colabPoolCard(p, hostsById, now) {
           ? t("colab.pc_stale_legacy", {cmd: "<code>labmon colab sync</code>"})
           : esc(p.provider_online ? t("colab.pc_stale_on") : t("colab.pc_stale_off")),
     );
+  }
+  const cuFloor = colabBalanceFloorState(p);
+  if (cuFloor.hit && cuFloor.minBal != null) {
+    subParts.push(`<span class="colab-exp-warn">${esc(t("colab.pc_sub_cu_floor", {cu: fmtCu(cuFloor.minBal)}))}</span>`);
   }
   if (exp && (exp.level === "warn" || exp.level === "bad")) {
     subParts.push(`<span class="colab-exp-${esc(exp.level)}">${esc(exp.text)}</span>`);
@@ -6899,12 +6920,9 @@ function colabEditDrawer(pid, section = "") {
   })) : "";
 
   const saveBtn = `<button type="button" class="btn pri" data-ced="save"${actionDis}>${esc(st.busy ? t("common.saving") : t("colab.ed_save_settings"))}</button>`;
-  const goMembersBtn = !isOwner && hasMemEntry
-    ? `<button type="button" class="btn" data-drw="${esc(DH.colabEdit(pid, "members"))}">${icon("users")}${esc(t("colab.hd_members"))}</button>`
-    : "";
   const footBtns = isOwner
     ? `${saveBtn}<button type="button" class="btn" data-dclose>${esc(t("common.close"))}</button>`
-    : `${goMembersBtn}<button type="button" class="btn" data-dclose>${esc(t("common.close"))}</button>`;
+    : `<button type="button" class="btn" data-dclose>${esc(t("common.close"))}</button>`;
   const drwTitle = isOwner ? t("colab.ed_title_edit") : t("colab.ed_title_view");
 
   return dHead(`<span class="fav">${icon("cloud")}</span>`, `${esc(drwTitle)} · ${esc(f.label || pid)}`, esc(t("colab.ed_sub_owner", {pid, owner})))

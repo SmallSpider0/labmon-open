@@ -524,6 +524,12 @@ class ColabPoolMembersDriveAndLedgerTest(MediumTest):
         self.assertGreater(led["by_user"]["bob"]["pool_job"], 0.0)
         self.assertGreater(led["by_user"]["carol"]["pool_job"], 0.0)
         self.assertGreater(led["by_kind"]["external"], 0.0)
+        pool = CLP.get_pool("colab:alice", include_ledger=True, for_viewer=bob)
+        for summary in (led, pool["cu_summary"]):
+            rows = {r["user"]: r for r in summary["rows"] if r["kind"] == "pool_job"}
+            self.assertEqual(rows["bob"]["attempt_id"], a1["attempt_id"])
+            for key in ("project", "job_name", "attempt_id"):
+                self.assertIsNone(rows["carol"][key])
         # 绝不向 usage 表重复累计
         self.assertEqual(DB.query_usage(), [])
 
@@ -2641,6 +2647,107 @@ class ColabPoolRecheckRegressionTest(MediumTest):
             p_zero = CLP.overview_pools_for_user(alice)[0]
         self.assertFalse(p_zero["pre_open"])
         self.assertIsNone(p_zero["effective_expire_at"])
+
+
+class ColabViewerPrivacyTest(MediumTest):
+    pid = "colab:alice"
+
+    def setUp(self):
+        _seed_accounts_and_projects(self)
+        self.owner = _ident("alice")
+        self.member = _ident("bob")
+        self.admin = U.read_viewer(_ident("boss", "admin"), "all")
+        CLP.ensure_pool("alice", t=T0)
+        join_colab_pool(self.pid, "bob", who=self.owner, t=T0)
+
+    def overview(self, viewer):
+        pools = CLP.overview_pools_for_user(viewer, snap={"generated": T0, "hosts": []})
+        return next(p for p in pools if p["pool_id"] == self.pid)
+
+    def test_role_endpoint_and_attention(self):
+        name = "labmon-pool-alice-01"
+        card = dict(session_name=name, host_id="vm-test", accel="T4", state="warm_idle",
+                    attach_by="endpoint", endpoint="ep-test", origin_op_id="new-test", idle_since=T0)
+        task = dict(id="cg-test", status="paused", submitted_by="bob", last_err="原始原因")
+        with DB.colab_write_tx("写入合成热卡与暂停任务") as conn:
+            grab = CLP._norm_colab_grab(None)
+            grab.update(warm_cards={name: card}, tasks=[task])
+            CLP._save_grab_in_tx(conn, self.pid, {}, grab, T0)
+        own = self.overview(self.owner)
+        self.assertEqual(own["role"], "owner")
+        self.assertEqual(own["warm_cards"][0]["endpoint"], "ep-test")
+        for viewer, role in [(self.member, "member"), (self.admin, "observer"), (self.admin, "member")]:
+            if viewer is self.admin and role == "member":
+                join_colab_pool(self.pid, viewer.name, who=self.owner, t=T0)
+            pool = self.overview(viewer)
+            self.assertEqual(pool["role"], role)
+            self.assertFalse(pool["is_owner"])
+            self.assertNotIn("endpoint", pool["warm_cards"][0])
+            self.assertEqual(pool["grab_attention"]["msg"], "自动申请已暂停，等待池主核对处理")
+            host = CLP.get_pool_host_view(self.pid, who=viewer)
+            self.assertNotIn("endpoint", host["warm_cards"][0])
+
+    def test_preview_requires_safe_endpoint_and_owner(self):
+        card = dict(state="warm_idle", accel="T4", attach_by="endpoint", host_id="vm-test")
+        grab = dict(warm_cards={"demo": card})
+        with DB.colab_read_conn() as conn:
+            for owner, attach, endpoint in [(True, "endpoint", None), (True, "endpoint", "bad?query"),
+                                            (True, "name", "ep-test"), (False, "endpoint", "ep-test")]:
+                card["attach_by"] = attach
+                if endpoint is not None:
+                    card["endpoint"] = endpoint
+                preview, = CLP._pool_warm_cards_preview(conn, self.pid, grab, now=T0, is_owner_view=owner)
+                self.assertNotIn("endpoint", preview)
+
+    def test_effective_expiry_in_shared_budget(self):
+        lane = dict(id="q", host=self.pid, type="colab_pool")
+        snap = dict(id="proj-a", generated=T0, hosts=[], lanes=[lane], jobs=[], summary={})
+        raw = "2020-01-01"
+        for offset, balance in enumerate((60, 0)):
+            EP.save_colab("alice", dict(balance=balance, expire_at=raw,
+                                        subscription=dict(grant_day=10, monthly_cu=100)), t=T0 - 1 + offset)
+            own = self.overview(self.owner)
+            self.assertEqual(own["balance"], balance)
+            expected = own["next_lot"]["exp_date"] if balance else None
+            self.assertEqual(own["effective_expire_at"], expected)
+            budget = EP.colab_budget("proj-a", snap, T0, rates=False)
+            self.assertEqual(budget["expire_at"], raw)
+            self.assertEqual(budget["effective_expire_at"], expected)
+            for viewer in (self.member, self.admin):
+                result = CLP.filter_project_snapshot_for_viewer(dict(snap, colab_budget=budget), viewer)
+                shared = result["colab_budget"]
+                for item in (shared, shared["pools"][0]):
+                    self.assertNotIn("expire_at", item)
+                    self.assertEqual(item["effective_expire_at"], expected)
+
+
+class ColabViewFieldsTest(SmallTest):
+    def test_manual_expiry_requires_open_balance(self):
+        raw = "2030-01-01"
+        self.assertEqual(EP.colab_effective_expire_at(None, raw, True), raw)
+        self.assertIsNone(EP.colab_effective_expire_at(None, raw, False))
+        self.assertEqual(EP.colab_effective_expire_at({"exp_date": "2029-01-01"}, raw, True), "2029-01-01")
+
+    def test_strip_card_and_slot_endpoint(self):
+        from labmon.colab_pool.views import _hide_other_jobs
+        card = dict(endpoint="ep-card", slots=[dict(endpoint="ep-slot")])
+        _hide_other_jobs([card], {"tasks": []}, "viewer", hide_others=False)
+        self.assertEqual(card, {"slots": [{}]})
+
+    def test_attention_defaults(self):
+        from labmon.colab_pool.views import _grab_attention_view
+        for status, frozen, action, hint in [
+            ("paused", True, "核实后解冻", "主备切换后已暂缓自动申请，等待池主核实处理"),
+            ("paused", False, "查看原因并恢复", "自动申请已暂停，等待池主核对处理"),
+            ("tripped", False, "查看详情并恢复", "自动申请遇到异常，等待池主核对处理"),
+        ]:
+            task = dict(status=status)
+            grab = dict(tasks=[task], lease_frozen=frozen)
+            self.assertIn(action, _grab_attention_view(grab)["msg"])
+            self.assertEqual(_grab_attention_view(grab, is_owner=False)["msg"], hint)
+            task["last_note"] = "内部说明"
+            self.assertEqual(_grab_attention_view(grab)["msg"], "内部说明")
+            self.assertEqual(_grab_attention_view(grab, is_owner=False)["msg"], hint)
 
 
 class ColabSeriesBoundaryTest(MediumTest):

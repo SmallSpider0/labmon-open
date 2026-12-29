@@ -7041,4 +7041,53 @@ module.exports = function register(ctx) {
     has(hOwnEn, "Web runtime · a1b2c3d4");
     has(hOwnEn, 'data-colab-short="99887766"');
   });
+  t("overview", "#1991 管理员成员角色识别、grab_attention 按钮分级、自动同步未就绪与低余额保护线警示", () => {
+    const now = 1770000000;
+    const basePool = {
+      pool_id: "colab:alice", owner: "alice", label: "Alice 池", members: ["alice", "boss"], shared: true,
+      max_concurrent: 1, effective_cap: 1, gpu_order: ["T4"], high_mem: false,
+      provider_online: true, provider_status: "online", provider_frozen: false, lease_frozen: false,
+      effective_require_drive_sync: true, require_drive_sync: true,
+      drive_share_protocol: 1, drive_scope_level: "full", drive_share_ready: true, sync_protocol: 1, drive_sync_ready: false,
+      balance: 20, min_balance_cu: 25, rate: 0, updated: now - 30,
+      warm_cards: [], manual_online: [], manual_sessions: [], waiting: [], waiting_total: 0,
+      grab_progress: {active: false, lease_frozen: false, has_reconcile_block: false, has_reconcile_attention: false, targets: [{accel: "T4", high_mem: false}], tasks: []},
+      grab_attention: {tripped: false, needs_reconcile: false, frozen: false, paused: true, paused_only: true, count: 1, title: "自动申请已暂停", msg: "自动申请已暂停，等待池主核对处理"},
+    };
+    const adminMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, ops: true, entry: "lan", entry_name: "内网", own: [], hosts: [], scopes: ["read", "admin"]};
+    const ownerMe = {name: "alice", role: "user", role_name: "普通用户", account: true, admin: false, write: true, ops: false, entry: "lan", entry_name: "内网", own: [], hosts: [], scopes: ["read", "project"]};
+    const memberPool = {...basePool, is_owner: false, role: "member", readonly: true};
+    const obsPool = {...basePool, is_owner: false, role: "observer", readonly: true};
+    const ownerPool = {...basePool, is_owner: true, role: "owner", readonly: false, grab_attention: {...basePool.grab_attention, msg: "可随时打开自动申请状态抽屉查看原因并恢复"}};
+    const CM = mkCtx(ovSrc, {generated: now, hosts: [], projects: [], colab_pools: [memberPool], colab_invitation_count: 0}, {hash: "#/colab", filename: "overview.js", me: adminMe});
+    ok(run(CM, "colabIsObserver(D.colab_pools[0])") === false, "管理员+共享池正式成员在 readonly 下不应被误判为观察者");
+    const hMem = page(CM, "#/colab");
+    clean(hMem, "#1991 管理员正式成员视角");
+    has(hMem, "查看详情", "非池主成员 grab_attention 应显示「查看详情」");
+    ok(!hMem.includes("查看与恢复") && !hMem.includes('btn mini-btn pri" data-drw="#/colab/grab/colab%3Aalice"'), "非池主成员不得显示主操作「查看与恢复」");
+    has(hMem, "自动同步待池主开启", "要求自动同步但未就绪时成员副行不得误标绿色就绪");
+    ok(!hMem.includes('data-colab-drive-badge="colab:alice"'), "自动同步未就绪时成员副行不得渲染就绪徽标");
+    has(hMem, "已触及保护线", "余额低于保护线时资源卡应提示");
+    has(hMem, "已触及低余额保护线（25.0 CU）", "余额低于保护线时卡头副行应提示");
+    has(hMem, 'colab-cu-strip is-low');
+    run(CM, 'nav("#/colab/edit/colab%3Aalice")');
+    ok(!el(CM, "drwp").innerHTML.includes('data-drw="#/colab/edit/colab%3Aalice/members"'), "非池主编辑抽屉不应再包含死分支成员入口按钮");
+    const CObs = mkCtx(ovSrc, {generated: now, hosts: [], projects: [], colab_pools: [obsPool], colab_invitation_count: 0}, {hash: "#/colab", filename: "overview.js", me: adminMe});
+    ok(run(CObs, "colabIsObserver(D.colab_pools[0])") === true, "role=observer 应判定为观察者");
+    const hObs = page(CObs, "#/colab");
+    ok(!hObs.includes('data-drw="#/colab/grab/colab%3Aalice">查看详情</button>') && !hObs.includes("查看与恢复"), "观察者应隐藏 grab_attention 抽屉按钮");
+    const COwn = mkCtx(ovSrc, {generated: now, hosts: [], projects: [], colab_pools: [ownerPool], colab_invitation_count: 0}, {hash: "#/colab", filename: "overview.js", me: ownerMe});
+    const hOwn = page(COwn, "#/colab");
+    has(hOwn, 'btn mini-btn pri" data-drw="#/colab/grab/colab%3Aalice">查看与恢复</button>', "池主应保留「查看与恢复」主按钮");
+    const safePool = {...memberPool, balance: 30, min_balance_cu: 25};
+    const CSafe = mkCtx(ovSrc, {generated: now, hosts: [], projects: [], colab_pools: [safePool], colab_invitation_count: 0}, {hash: "#/colab", filename: "overview.js", me: adminMe});
+    const hSafe = page(CSafe, "#/colab");
+    ok(!hSafe.includes("已触及保护线") && !hSafe.includes("已触及低余额保护线"), "余额高于保护线不应误报警");
+    const CE = mkCtx(ovSrc, {generated: now, hosts: [], projects: [], colab_pools: [{...memberPool, label: "Alice Pool"}], colab_invitation_count: 0}, {hash: "#/colab", filename: "overview.js", me: {...adminMe, lang: "en", resolved_lang: "en"}});
+    const hMemEn = page(CE, "#/colab");
+    has(hMemEn, "Details");
+    has(hMemEn, "Auto-sync awaiting owner setup");
+    has(hMemEn, "Floor reached");
+    has(hMemEn, "Low balance floor reached (25.0 CU)");
+  });
 };
