@@ -2548,7 +2548,9 @@ def _joint_limits(q: dict, lane: dict, jobs: list[dict], raw: dict, work: dict, 
                 job["blocked_why"] = why
                 confirmed += 1
         if confirmed:
-            alerts.append(alert(key, "both", f"{q['jobs']} 有 {confirmed} 条任务暂无符合时长要求的执行池，请核实 est_min 或调整目标池"))
+            msg = (f"{q['jobs']} 有 {confirmed} 条任务暂无符合时长要求的执行池，请核实 est_min 与同 tag/同族近期实测历史。"
+                   "若仅因长短任务混用 tag 受阻，请按实际耗时为未开跑任务细分 tag。若确实超限，请拆短任务或调整目标池。")
+            alerts.append(alert(key, "both", msg))
         if len(affected) == sum(j["status"] == "queued" for j in jobs):
             lane.update(stuck="暂无符合时长要求的执行池", waiting=affected[0][1])
             lane.pop("eta_hi", None)

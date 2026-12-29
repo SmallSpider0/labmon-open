@@ -1724,7 +1724,7 @@ def job_limits(project: str, target: dict, snap: dict, items: list[dict] | None 
                 job = item["job"]
                 minutes = job.get("est_min")
                 if minutes and not WP.is_hold(item["name"]) and not sched.accepts_job(spec["job_limit"], job, minutes):
-                    raise CF.ConfigError("任务没有同时满足硬件与单格时长上限的主机，请核实 est_min 或改投其他池")
+                    raise CF.ConfigError(WP.JOB_LIMIT_REJECTION)
         return {**spec, **guard}
     except CF.ConfigError as exc:
         raise QueueError(409, str(exc)) from exc

@@ -79,7 +79,8 @@ Query `project_root` and `public_root` via `labmon host list --json`. Reference 
   `x4_s20|{ [ -f $LABMON_CACHE/w0.pt ] || $PY $LABMON_PROJ/cap.py --out $LABMON_CACHE/w0.pt; } && $PY $LABMON_PROJ/e4.py --w0 $LABMON_CACHE/w0.pt --out $LABMON_PROJ/runs/x4_s20   # est_min=216 vram=20 ram=30 tag=x4 needs=$LABMON_CACHE/w0.pt`
 - Common hints:
   - `gpus=`: card count (default 1; `gpus=0` or omitted `gpus=` with `vram=0` means CPU-only).
-  - `vram=` / `ram=` / `est_min=` / `tag=` / `cpus=`: per-GPU VRAM (GiB), RAM (GiB), single-GPU estimated minutes, class tag, CPU cores.
+  - `vram=` / `ram=` / `est_min=` / `cpus=` 分别填写单卡显存（GiB）、内存（GiB）、单卡预计分钟数和 CPU 核数。
+  - `tag=` 是任务分类。同一 `tag` 共享显存与时长准入历史，只有显存需求和耗时都在同一量级的任务才共用。长评测与短探针应分用不同的 `tag`。
   - `needs=`: local cache dependency (`needs=local` or `needs=local<primary`); `after=` / `afterany=`: job dependencies (cross-list/cross-project: `project/job`); `gang=group:count`: multi-host DDP gang.
   - `exclusive=gpu|host|none`: exclusivity (`gpus >= 2` implies `exclusive=gpu`; set `exclusive=none` explicitly to allow sharing); `io=heavy|light`: I/O hint.
   - `timeout_min=` (trailing `#` only, all hosts): monotonic hard timeout in minutes surviving worker restarts; gracefully kills the process group, records `.failed`, and logs a `timeout` event.
@@ -118,9 +119,18 @@ Every job must print `PROGRESS k/N` advancing with real steps inside its code (a
 
 ## Estimates: set by the session
 
-- `est_min`: set to exclusive single-GPU runtime (the worker adjusts from history; missing `est_min` disables backfill). Edit the list directly instead of renaming jobs or tags.
-- `vram=` / `ram=`: estimate honestly without inflating `ram=`. When reusing a `tag` on a larger model, enter the larger hint directly (the worker guards conservatively without needing a new tag). Lower queued `ram=` promptly after `ram_high:`. After OOM, the worker raises the class estimate — run `labmon queue retry` once code bugs are ruled out.
+- `est_min` 按独占单卡的运行分钟数如实填写。worker 会参考历史调整预计时长。缺少 `est_min` 时不回填。
+- 如实填写 `vram=` 和 `ram=`。换用更大的模型时，显存需求和耗时仍在原量级才沿用原 `tag`，并按实际需求调高估值。收到 `ram_high:` 后及时调低排队任务的 `ram=`。OOM 后 worker 会调高该类任务的估值，排除代码问题后运行 `labmon queue retry`。
 - `cpus=`: follow `labmon worker status <host>` quota (not host `nproc`). Declare `cpus=` up front for multithreaded/DataLoader runs and read `$LABMON_CPUS` to prevent throttling. Prefer `$LABMON_ACCEL` (`cuda|mps|cpu`) for device selection. CPU-only jobs are capped and lowered in priority; never set `cpus=0`.
+
+### 共有池单格时长
+
+`max_job_min` 是单格准入上限。运行中超过该时长不会因此被强杀。准入取声明的 `est_min` 与同项目内同族（同基础名）或同 `tag` 任务近期成功实测时长的最大值。
+
+同一 `tag` 共享显存与时长准入历史，只给显存需求和耗时都同量级的任务共用。禁止给同一长任务换 `tag`、改名或故意低估 `est_min` 规避限时。若未开跑任务的真实 `est_min` 未超限，仅因与其他长任务混用粗粒度 `tag` 被其历史拦住，应按真实量级细分未开跑任务的 `tag`。同族历史仍计入准入。
+
+- `job_time_unknown`：缺少 `est_min` 且无上述历史。补填 `est_min`，或改投不限时长的授权池。
+- `job_too_long`：拆短任务或改投能接收的其他授权池。确属不可拆分的长单步且无其他不限时长的授权池时，联系管理员。
 
 ## Placement and concurrency
 
