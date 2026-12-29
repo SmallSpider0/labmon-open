@@ -1020,6 +1020,7 @@ class _AuthFixture:
         self.srv = Server(("127.0.0.1", 0), [])
         self.pub = Listener(("127.0.0.1", 0), self.srv)
         for s in (self.srv, self.pub):
+            s.daemon_threads = False  # 同 fixtures.board，等响应后的回执落盘再清理。
             threading.Thread(target=s.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         self.lan = f"http://127.0.0.1:{self.srv.server_address[1]}"
         self.wan = f"http://127.0.0.1:{self.pub.server_address[1]}"
