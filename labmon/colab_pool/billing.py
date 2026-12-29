@@ -92,28 +92,33 @@ def _shared_balance_through(conn, pid):
     return through if type(through) in (int, float) else None
 
 
-def _refresh_provisional_in_tx(conn: sqlite3.Connection, pid: str, covered_until: float) -> None:
-    """零差额和零分摊也推进覆盖边界。已结案共享槽的未覆盖部分按新水位重新切段。"""
+def _attempt_meta(cache, aid, raw):
+    """单个余额窗口内复用同一份尝试元数据，重放下一窗时重新读取。"""
+    if aid not in cache:
+        cache[aid] = _json_loads_dict(raw)
+    return cache[aid]
+
+
+def _refresh_provisional_in_tx(conn: sqlite3.Connection, pid: str, covered_until: float, *, cache=None) -> None:
+    """全覆盖按暂估索引清账，部分覆盖按截止索引重切共享尾段。"""
+    if cache is None:
+        cache = {}
+    bounds = (pid, covered_until, covered_until + 1e-3)
     rows = conn.execute(
-        "SELECT attempt_id, meta_json, end_ts FROM colab_attempts "
-        "WHERE pool_id = ? AND status IN ('done', 'failed', 'killed', 'unknown') "
-        "AND end_ts IS NOT NULL AND start_ts < ?",
-        (pid, covered_until),
+        "SELECT attempt_id, meta_json FROM colab_attempts INDEXED BY idx_colab_pending_cu "
+        f"WHERE pool_id=? AND start_ts<? AND end_ts<=? AND {DB.COLAB_PENDING_CU}", bounds,
     ).fetchall()
-    partial = []
-    for aid_c, mraw_c, end in rows:
-        am_c = _json_loads_dict(mraw_c)
-        if end > covered_until + 1e-3:
-            if am_c.get("shared"):
-                partial.append(aid_c)
-            continue
-        if am_c.get("cu_estimated") is True or float(am_c.get("provisional_cu") or 0.0) > 0.0:
-            am_c["cu_estimated"] = False
-            am_c["provisional_cu"] = 0.0
-            am_c["reconciled_at"] = round(covered_until, 3)
-            conn.execute("UPDATE colab_attempts SET meta_json = ? WHERE attempt_id = ?", (_json_dumps(am_c), str(aid_c)))
+    for aid, raw in rows:
+        meta = _attempt_meta(cache, aid, raw)
+        meta.update(cu_estimated=False, provisional_cu=0.0, reconciled_at=round(covered_until, 3))
+        conn.execute("UPDATE colab_attempts SET meta_json=? WHERE attempt_id=?", (_json_dumps(meta), aid))
+    # 共享槽即使此前没有暂估或本窗分到零，也要按真实余额水位重算。
+    partial = [aid for aid, raw in conn.execute(
+        "SELECT attempt_id, meta_json FROM colab_attempts INDEXED BY idx_colab_cu_end "
+        f"WHERE pool_id=? AND start_ts<? AND {DB.COLAB_CU_END}>? AND {DB.COLAB_FINISHED}", bounds,
+    ) if _attempt_meta(cache, aid, raw).get("shared")]
     if partial:
-        _refresh_settled_attempts_in_tx(conn, [], [], covered_until, covered_until, previous_aids=partial)
+        _refresh_settled_attempts_in_tx(conn, [], [], covered_until, covered_until, previous_aids=partial, cache=cache)
 
 
 if TYPE_CHECKING:
@@ -125,6 +130,7 @@ if TYPE_CHECKING:
 class _CuWindow:
     """同一余额区间内按实例累计的权重及已计费时段。桶的顺序决定最大余数并列时的分配。"""
 
+    meta: dict[str, dict[str, Any]] = field(default_factory=dict)
     buckets: list[dict[str, Any]] = field(default_factory=list)
     job_spans: _Spans = field(default_factory=dict)
     covered: _Spans = field(default_factory=dict)
@@ -162,14 +168,18 @@ def _vm_segments(rows):
         prev = t
 
 
-def _shared_seconds(conn, pid, start, end):
+def _shared_seconds(conn, pid, start, end, *, cache=None):
     """批量计算拼卡尝试的等效独占秒数，供预算、暂估和视图共用。"""
+    if cache is None:
+        cache = {}
+    # 一元 + 排除按开始时间回扫历史，旧只读库没有截止索引也能查询。
     groups = {}
     for aid, hid, iid, lo, hi, raw in conn.execute(
         "SELECT attempt_id,host_id,instance_id,start_ts,end_ts,meta_json FROM colab_attempts "
-        "WHERE pool_id=? AND start_ts<? AND (end_ts IS NULL OR end_ts>?)", (pid, end, start)
+        f"WHERE pool_id=? AND +start_ts<? AND {DB.COLAB_CU_END}>? "
+        "ORDER BY +start_ts,end_ts,rowid", (pid, end, start)
     ):
-        meta = _json_loads_dict(raw)
+        meta = _attempt_meta(cache, aid, raw)
         if not meta.get("shared"):
             continue
         span = max(start, lo), min(end, hi if hi is not None else end)
@@ -191,9 +201,11 @@ def _add_job_weights(
     active_recs: Sequence[Mapping[str, Any]],
     window: _CuWindow,
 ) -> None:
+    # 按截止时间定位重叠行，仍按原开始时间索引的顺序分配并列余数。
     att_rows = conn.execute(
         "SELECT attempt_id, project, job_name, host_id, instance_id, submitted_by, start_ts, end_ts, meta_json "
-        "FROM colab_attempts WHERE pool_id = ? AND start_ts < ? AND (end_ts IS NULL OR end_ts > ?)",
+        f"FROM colab_attempts INDEXED BY idx_colab_cu_end WHERE pool_id=? AND start_ts<? AND {DB.COLAB_CU_END}>? "
+        "ORDER BY start_ts,end_ts,rowid",
         (pool_id, t1, t0),
     ).fetchall()
 
@@ -211,7 +223,7 @@ def _add_job_weights(
         ov = _overlap_s(t0, t1, s0, s1)
         if ov <= 0:
             continue
-        meta = _json_loads_dict(mjson)
+        meta = _attempt_meta(window.meta, aid, mjson)
         hs = str(hid or "")
         iid_s = str(aiid or "")
         ikey = (hs, iid_s)
@@ -513,7 +525,7 @@ def _refresh_settled_attempts_in_tx(
     allocated: list[float],
     t0: float,
     t1: float,
-    *, previous_aids: Sequence[str] = (),
+    *, cache: dict[str, dict[str, Any]], previous_aids: Sequence[str] = (),
 ) -> None:
     # 余额差分实际落账后，按单次 GROUP BY 批量刷新关联 attempt 的对账进度（仅账本覆盖过 end_ts 才清暂估，未覆盖尾段保留 provisional_cu）
     settled_aids = sorted(set(previous_aids) | {
@@ -540,17 +552,17 @@ def _refresh_settled_attempts_in_tx(
     ).fetchall()
     # 旧窗口重放会改写同池其他实例的分摊，尾段仍从最新余额水位开始。
     through = t1
-    shared_ends = [r[3] for r in att_rows_s if r[3] is not None and _json_loads_dict(r[4]).get("shared")]
+    shared_ends = [r[3] for r in att_rows_s if r[3] is not None and _attempt_meta(cache, r[0], r[4]).get("shared")]
     tails = {}
     if shared_ends:
         pid = conn.execute("SELECT pool_id FROM colab_attempts WHERE attempt_id=?", (settled_aids[0],)).fetchone()[0]
         through = max(t1, _shared_balance_through(conn, pid) or t1)
         if max(shared_ends) > through:
-            tails = _shared_seconds(conn, pid, through, max(shared_ends))
+            tails = _shared_seconds(conn, pid, through, max(shared_ends), cache=cache)
     for aid_s, a_st, st0, st1, am_raw in att_rows_s:
         aid_k = str(aid_s)
         tot_cu, led_max_t1 = led_totals.get(aid_k, (0.0, None))
-        am = _json_loads_dict(am_raw)
+        am = _attempt_meta(cache, aid_s, am_raw)
         am["reconciled_cu"] = tot_cu
         if am.get("shared") and st1 is not None:
             led_max_t1 = max(through, led_max_t1 or through)
@@ -588,11 +600,12 @@ def _settle_cu_delta_in_tx(
     active_count: int | None,
     active_recs: Sequence[Mapping[str, Any]],
     previous_aids: Sequence[str] = (),
+    cache=None,
 ) -> list[dict[str, Any]]:
     """按余额差分与区间实测权重将 delta_cu 以万分之一 CU 整数守恒拆账至 colab_cu_ledger（不写 usage 表）。"""
     if round(delta_cu * CU_UNIT_SCALE) <= 0 or t1 <= t0:
         return []
-    window = _CuWindow()
+    window = _CuWindow(meta={} if cache is None else cache)
     # 1. 收集区间内池内任务尝试（pool_job）：速率、占用区间与已认领集合统一按 (host_id, instance_id) 区分
     _add_job_weights(conn, pool_id, owner, t0, t1, active_recs, window)
 
@@ -628,7 +641,7 @@ def _settle_cu_delta_in_tx(
             ),
         )
         inserted.append({**b, "cu": cu_val, "t0": round(t0, 3), "t1": round(t1, 3), "estimated": True})
-    _refresh_settled_attempts_in_tx(conn, buckets, allocated, t0, t1, previous_aids=previous_aids)
+    _refresh_settled_attempts_in_tx(conn, buckets, allocated, t0, t1, previous_aids=previous_aids, cache=window.meta)
     return inserted
 
 
@@ -842,6 +855,7 @@ def save_provider_state(
         synced_ps, _ = _sync_pstate_drive_views(merged, members)
         _write_provider_state_in_tx(conn, pid, synced_ps, updated_at=now)
 
+        cache: dict[str, dict[str, Any]] = {}
         if balance_settled and settle_t0 is not None and delta_cu > 0:
             new_act = synced_ps.get("active")
             combined_recs: list[Mapping[str, Any]] = list(active_recs)
@@ -852,10 +866,10 @@ def save_provider_state(
                 t0=settle_t0, t1=req_t,
                 delta_cu=delta_cu,
                 active_count=int(new_act) if isinstance(new_act, int) else None,
-                active_recs=combined_recs,
+                active_recs=combined_recs, cache=cache,
             )
         if balance_settled:
-            _refresh_provisional_in_tx(conn, pid, req_t)
+            _refresh_provisional_in_tx(conn, pid, req_t, cache=cache)
         DB.colab_bump_gen(conn, kind="balance")
     return synced_ps
 

@@ -95,6 +95,18 @@ class StoreStats(TypedDict):
 
 
 SCHEMA_VERSION = 13
+COLAB_FINISHED = "status IN ('done', 'failed', 'killed', 'unknown') AND end_ts IS NOT NULL"
+# 只索引需清暂估的终态。旧库建索引时一次回填，迟到回执和重放写回时自动维护。
+COLAB_PENDING_CU = (
+    f"{COLAB_FINISHED} AND CASE WHEN json_valid(meta_json) THEN "
+    "json_type(meta_json,'$.cu_estimated')='true' OR CAST(json_extract(meta_json,'$.provisional_cu') AS REAL)>0 END"
+)
+# 未结束的尝试与所有后续窗口重叠，按正无穷排在索引末尾。
+COLAB_CU_END = "ifnull(end_ts,1e999)"
+_CU_INDEXES = (
+    f"CREATE INDEX IF NOT EXISTS idx_colab_pending_cu ON colab_attempts(pool_id,start_ts) WHERE {COLAB_PENDING_CU}",
+    f"CREATE INDEX IF NOT EXISTS idx_colab_cu_end ON colab_attempts(pool_id,{COLAB_CU_END},start_ts)",
+)
 _ACTIVE_VM_INDEX = "CREATE INDEX IF NOT EXISTS idx_colab_attempts_vm_active ON colab_attempts(host_id, instance_id) WHERE status IN ('running', 'stopping')"
 UNKNOWN_GPU_LABEL = "未知型号"
 _TOTALS_EPS = 1e-12              # 微量副卡型与归零判定阈值，防吞掉微量混卡贡献（#1131）
@@ -280,6 +292,24 @@ def _managed(conn: sqlite3.Connection | None) -> typing.TypeGuard[_Writer]:
     return isinstance(conn, _Writer) and conn.rollback_only is not None
 
 
+def _cu_index_json_fallback(conn: sqlite3.Connection) -> None:
+    """未编入 JSON1 的 SQLite 也能维护同一索引。只补索引所用的顶层标量操作。"""
+    def fields(raw):
+        try:
+            value = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        return value if isinstance(value, dict) else {}
+
+    def scalar(raw, path):
+        value = (fields(raw) or {}).get(path[2:])
+        return value if isinstance(value, (str, int, float)) else None
+
+    conn.create_function("json_valid", 1, lambda raw: fields(raw) is not None, deterministic=True)
+    conn.create_function("json_type", 2, lambda raw, path: "true" if scalar(raw, path) is True else None, deterministic=True)
+    conn.create_function("json_extract", 2, scalar, deterministic=True)
+
+
 def _open_conn(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
     _require_sqlite_version()
     # check_same_thread=False：常驻连接会在线程间传递，同一时刻只由一个线程使用（写连接靠按库写锁，只读连接靠借还）
@@ -288,6 +318,12 @@ def _open_conn(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
     try:
         conn = sqlite3.connect(target, uri=readonly, timeout=_BUSY_TIMEOUT_MS / 1000.0, isolation_level=None,
                                check_same_thread=False, factory=sqlite3.Connection if readonly else _Writer)
+        try:
+            conn.execute("SELECT json_valid('{}')")
+        except sqlite3.OperationalError as exc:
+            if "no such function" not in str(exc):
+                raise
+            _cu_index_json_fallback(conn)
         conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
         conn.execute("PRAGMA temp_store = MEMORY")
         conn.execute(f"PRAGMA cache_size = -{_CACHE_KB}")
@@ -1468,6 +1504,13 @@ def _migrate_colab_hints_v7(conn: sqlite3.Connection) -> None:
             update_colab_hints(conn, jid, hints)
 
 
+def _ensure_attempt_indexes(conn: sqlite3.Connection) -> None:
+    if _has_table(conn, "colab_attempts"):
+        conn.execute(_ACTIVE_VM_INDEX)
+        for stmt in _CU_INDEXES:
+            conn.execute(stmt)
+
+
 def _upgrade_schema(conn: sqlite3.Connection) -> bool:
     """持 BEGIN IMMEDIATE 后再认版本。返回能否缓存初始化成功，备用的 v1 库接管后还要重试。"""
     from . import lease
@@ -1484,8 +1527,8 @@ def _upgrade_schema(conn: sqlite3.Connection) -> bool:
         # 存量 v5 库幂等补建 colab_cu_ledger(attempt_id) 索引（P2-D），不破坏旧 schema 兼容性
         if lease.primary() and _has_table(conn, "colab_cu_ledger"):
             conn.execute("CREATE INDEX IF NOT EXISTS idx_colab_cu_ledger_attempt ON colab_cu_ledger(attempt_id)")
-        if lease.primary() and _has_table(conn, "colab_attempts"):
-            conn.execute(_ACTIVE_VM_INDEX)
+        if lease.primary():
+            _ensure_attempt_indexes(conn)
         return True
 
     # lease.set_marker / decide 在转备后仍要写本机审计。空目录仅建审计所需的 v1 基线，既有库不升级。
@@ -1501,8 +1544,8 @@ def _upgrade_schema(conn: sqlite3.Connection) -> bool:
         _migrate_colab_hints_v7(conn)
     if version < 11 <= target and _has_table(conn, "account_google") and not has_account_drive_auth(conn):
         conn.execute("ALTER TABLE account_google ADD COLUMN drive_auth_at REAL")
-    if version == 5 and target >= 6 and _has_table(conn, "colab_attempts"):
-        conn.execute(_ACTIVE_VM_INDEX)
+    if target >= 5:
+        _ensure_attempt_indexes(conn)
     if version < 3 <= target:
         if not _has_usage_settled(conn):
             conn.execute("ALTER TABLE usage ADD COLUMN settled INTEGER NOT NULL DEFAULT 0")
