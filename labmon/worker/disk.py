@@ -1,5 +1,6 @@
 """worker 共享盘（Disk）与容器本地盘（LocalDisk）的限速轮流扫描。"""
 import json
+import math
 import os
 import re
 import shutil
@@ -405,6 +406,7 @@ class Disk:
     容器根盘的新写入（LocalDisk）用同一套调度，只换根、租约、索引的位置、限速与“变了很多”的算法。"""
     key = "scan"             # io_yield 推迟这件事用的键
     iops = SCAN_IOPS
+    shared = True
 
     def __init__(self, root, host):
         self.root, self.host = _P.norm_path(root), host
@@ -415,25 +417,60 @@ class Disk:
         self.link_thread = None
         self.roots, self.lsplit = set(), set()   # 登记了清单的项目根（want）；这次列目录用的拆开的目录（列完并进索引的 split）
 
+        self.lease_file = os.path.join(self.dir, "lease")
+        self.gen = 0
+
+    def _read_lease(self):
+        """锁内读取。只有文件不存在才算空，旧租约首次续写后升级到第一代。"""
+        raw = _C.read(self.lease_file, strict=True)
+        if raw is None:
+            return None, 0, 0
+        if "\ufffd" in raw:
+            raise ValueError("扫描租约编码无效")
+        if not raw.startswith("{"):
+            # 旧 worker 全部退出且文本租约已换代后可删。
+            holder, stamp = raw.split()
+            if not stamp.isdecimal():
+                raise ValueError("扫描租约时间无效")
+            return holder, int(stamp), 0
+        row = json.loads(raw)
+        holder, t, gen = row.get("holder"), row.get("t"), row.get("gen", 0)
+        if (not isinstance(holder, str) or not holder.strip()
+                or type(t) not in (int, float) or not math.isfinite(t) or t < 0
+                or type(gen) is not int or gen < 0):
+            raise ValueError("扫描租约损坏")
+        return holder, t, gen
+
     def lease(self, now):
-        """每分钟看一次租约：别的主机 SCAN_LEASE_S 内续过就不扫；否则（或本来就是本机）续上。"""
-        if now - self.lease_t < 60:
+        """每分钟争抢或续租一次。锁忙、读写失败或租约损坏时让出扫描资格。"""
+        if self.lease_t and 0 <= now - self.lease_t < 60:
             return self.mine
         self.lease_t = now
-        f = os.path.join(self.dir, "lease")
-        who = (_C.read(f, "") or "").split()
-        mine = not who or who[0] == self.host or len(who) < 2 or now - float(who[1]) > SCAN_LEASE_S
-        if mine:
+        was_mine, self.mine = self.mine, False
+        try:
             os.makedirs(self.dir, exist_ok=True)
-            _C.write(f, "%s %d" % (self.host, now))
-            if not self.mine:                   # 刚接手：读上一个扫描者留下的索引
-                self.load()
-        self.mine = mine
-        return mine
+            with _C.flock(self.lease_file, required=True, timeout=0):
+                holder, t, gen = self._read_lease()
+                same = (holder, gen) == (self.host, self.gen)
+                if holder is not None and not same and now - t <= SCAN_LEASE_S:
+                    return False
+                if not (was_mine and same):
+                    if self.job and self.job[0].is_alive():
+                        return False
+                    self.load()
+                    self.job, self.dirty = None, False
+                # 时间独占第二个空白分隔字段，旧扫描者仍能判断是否过期。
+                row = {"t": int(now), "holder": self.host, "gen": gen + 1}
+                _C.write(self.lease_file, json.dumps(row, separators=(" ,", ": ")))
+                self.gen = gen + 1
+        except (OSError, ValueError, OverflowError, RecursionError):
+            return False
+        self.mine = True
+        return True
 
     def load(self):
         try:
-            self.ix = json.loads(_C.read(self.ixf, "") or "{}")
+            self.ix = json.loads(_C.read(self.ixf, "", strict=self.shared) or "{}")
         except ValueError:
             self.ix = {}
 
@@ -615,6 +652,21 @@ class Disk:
         self.dirty = True
 
     def save(self, now):
+        if not self.shared:
+            return self._save_index(now)
+        if not self.mine:
+            return
+        try:
+            with _C.flock(self.lease_file, required=True, timeout=0):
+                holder, t, gen = self._read_lease()
+                if (holder, gen) != (self.host, self.gen) or now - t > SCAN_LEASE_S:
+                    self.mine = False
+                    return
+                self._save_index(now)
+        except (OSError, ValueError, OverflowError, RecursionError):
+            self.mine = False
+
+    def _save_index(self, now):
         ix = self.ix
         ix.update(root=self.root, host=self.host, t=round(now))
         os.makedirs(os.path.dirname(self.ixf), exist_ok=True)
@@ -637,6 +689,7 @@ class LocalDisk(Disk):
     根盘不是 overlay、或不知道开机时刻（info.rootfs 测不准）时只扫 LOCAL；借来的主机上 since 是借来的时刻（只数借用期间的新写入，给归还确认）。"""
     key = "lscan"
     iops = LOCAL_IOPS
+    shared = False
     slack = LOCAL_DRIFT
 
     def __init__(self, host):
@@ -763,6 +816,7 @@ class WorkDisk(Disk):
     索引本地化存于 <HOME>/disk/index.json（无需跨机扫描租约），仅将精简汇总 storage.work 写入 status.json 带回看板。"""
     key = "wscan"
     iops = LOCAL_IOPS
+    shared = False
     slack = LOCAL_DRIFT
 
     def __init__(self, host, root=None):
