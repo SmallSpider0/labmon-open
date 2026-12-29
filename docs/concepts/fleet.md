@@ -138,7 +138,8 @@
 ### 76. 预备续租、先锁排空、续租后恢复 worker 与唤醒
 
 - **唯一实现（全量）**：`renew.drain_margin_s` / `reserve` / `lock_drain` / `unlock_idle_drain` / `cancel` / `release` / `begin` / `abort` / `confirm_running` / `after` / `wakes`、`fleetops._pending_service` / `_restore_worker` / `recover_pending_worker` / `_finish_service`；页面 `renewOpDone` / `renewOpFailedFor` / `renewOp` / `renewChip` / `renewBtns` / `goRenewSpec` / `goRenew`（overview_js/sched.js）、`renewOpForHost`（overview_js/fleet.js）
-- **口径**：**预备续租、先锁排空、续租后恢复 worker 与唤醒**：同一主机经 `renew._host_lock` 串行核验、发 drain 指令与提交；抢卡临时排空由 `_grab_drain` 指定独立目标 `grab`，释放时不创建预备或覆盖续租排空。取消预备记下本期不再自动触发；续租起新容器后经 `_restore_worker` 拉起 worker、清待恢复标记并发出 `renew_ready:` 唤醒。详见[工作台文档](../workbench.md#平台续租)。
+- `renew.state` 只读失败时返回空视图。操作与巡检严格读取 `renew.json`，仅缺文件时从空状态开始，损坏或读失败时记录错误并停止写入。`_RenewRound` 按到期先后检查，`_host_lock` 串行保护同机核验、指令和提交。单独操作经 `_update` 立即写回，巡检每台有变化才写一次，两者共用 `_save`。锁内同步版本与文件签名，同池下一台可见刚提交的排空。发现外部写入先重读，同机记录有冲突时保留外部更新。
+- 抢卡临时排空由 `_grab_drain` 指定独立目标 `grab`，释放时保留续租排空。取消预备后本期不再自动触发。新容器经 `_restore_worker` 拉起 worker、清待恢复标记并发出 `renew_ready:` 唤醒。详见[工作台文档](../workbench.md#平台续租)。
 
 <a id="c77"></a>
 ### 77. 在跑任务预计结束与 SCM 长任务提醒

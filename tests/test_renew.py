@@ -8,12 +8,14 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import KEY, fake_host, isolated, rsa_decrypt, running_job  # noqa: E402
+from fixtures import KEY, fake_host, fake_status, host_entry, isolated, rsa_decrypt, running_job  # noqa: E402
 from tests.sizes import SmallTest  # noqa: E402
 from labmon import platform as P  # noqa: E402
 from labmon import renew as R  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 
 
 class RsaTest(SmallTest):
@@ -84,7 +86,6 @@ class ReserveTest(SmallTest):
         self.assertIn("不再等", e["renew"]["why"])
 
     def test_legacy_renew_forecast(self):
-        from unittest import mock
         from labmon import fleetboot, fleetops, overview
         now = 1_800_000_000
         end = now + 20000
@@ -178,18 +179,17 @@ class ReserveTest(SmallTest):
 
     def test_check_writes_once(self):
         """每轮 renew.json 只读一次；状态没变不写，变了一次写完。"""
-        from unittest import mock
         t = time.time()
         end = t + 30 * 3600
         R.reserve("29", end, ovr=self.ovr)
         cfg = {"29": {"platform": "http://x/"}}
         e = self.host([("x1", t + 3600)], end)
         e["status"]["local"] = {"t": t, "jobs": [{"job": "x1", "files": ["/tmp/a/b.pt"], "heal": False}]}
-        with mock.patch.object(R, "save_json", wraps=R.save_json) as sv, mock.patch.object(R, "load_json", wraps=R.load_json) as ld:
+        with mock.patch.object(R, "save_json", wraps=R.save_json) as sv, mock.patch.object(R, "load_json_strict", wraps=R.load_json_strict) as ld:
             R.check([e], cfg, t)                                                     # 第一次：依赖与预备状态都变了
-            self.assertEqual((sv.call_count, ld.call_count), (1, 2))                 # 读两次是开头一次、写回时一次
+            self.assertEqual((sv.call_count, ld.call_count), (1, 1))
             R.check([self.host([("x1", t + 3600)], end) | {"status": e["status"]}], cfg, t + 60)
-            self.assertEqual((sv.call_count, ld.call_count), (1, 3))                 # 没变：只读不写
+            self.assertEqual((sv.call_count, ld.call_count), (1, 2))                 # 没变：只读不写
         self.assertEqual(R.state()["res"]["29"]["state"], "waiting")
         self.assertEqual(R.state()["loss"]["29"]["fatal"], ["x1"])
 
@@ -294,6 +294,144 @@ class ReserveTest(SmallTest):
         self.assertEqual(calls, [])
         R.check([self.host([], old_end)], cfg, t + R.DONE_GRACE_S + 10, reserve_fn=fn, ovr=self.ovr, busy=())
         self.assertEqual(calls, [old_end])
+
+
+class RenewStateTest(SmallTest):
+    def setUp(self):
+        isolated(self)
+        self.now = 1_800_000_000
+        self.path = R._file()
+        self.cfg = {}
+        self.ovr = mock.Mock(return_value=0)
+        self.event = self.enterContext(mock.patch.object(R, "_event"))
+
+    def entry(self, hid, offset=0):
+        self.cfg[hid] = dict(id=hid, platform="https://example.invalid")
+        status = fake_status(local={"jobs": [{"job": hid, "heal": True}]})
+        e = host_entry(self.cfg[hid], status, now=self.now)
+        e["lease_end"] = self.now + 36000 + offset
+        return e
+
+    def test_twenty_reservations_share_one_read(self):
+        entries = [self.entry(f"node{i}", i) for i in range(20)]
+        R.save_json(self.path, {"kept": {hid: {"t": 1, "end": 2} for hid in self.cfg}})
+        read = Path.read_text
+        for phase in ("自动预备", "依赖清空", "无变化"):
+            with self.subTest(phase=phase):
+                with mock.patch.object(Path, "read_text", autospec=True, side_effect=read) as reads, \
+                        mock.patch.object(R, "save_json", wraps=R.save_json) as saves:
+                    R.check(entries, self.cfg, self.now, ovr=self.ovr)
+                self.assertEqual(sum(c.args[0] == self.path for c in reads.call_args_list), 1)
+                self.assertEqual(saves.call_count, 0 if phase == "无变化" else len(entries))
+                st = R.state()
+                self.assertEqual(st["kept"], {})
+                self.assertEqual(st["res"], {e["id"]: e["renew"] for e in entries})
+                self.assertEqual(st["loss"], {e["id"]: R.loss_of(e["status"]) for e in entries})
+                for e in entries:
+                    rec = st["res"][e["id"]]
+                    self.assertEqual((rec["end"], rec["mode"], rec["state"]), (e["lease_end"], "drain", "ready"))
+                    e["status"]["local"] = None
+
+    def assert_unreadable(self, raw):
+        write_atomic(self.path, raw)
+        e = self.entry("node")
+        with mock.patch.object(R, "log") as log, mock.patch.object(R, "save_json") as save:
+            self.assertEqual(R.state()["res"], {})
+            self.assertEqual(R.wakes(self.now), [])
+            self.assertEqual(R.check([e], self.cfg, self.now, ovr=self.ovr), [])
+            with self.assertRaisesRegex(P.PlatformError, "续租状态"):
+                R.begin("node")
+            with self.assertRaises(P.PlatformError):
+                R.reserve("node", e["lease_end"], ovr=self.ovr)
+            self.assertIn("renew.json", log.call_args.args[0])
+            self.ovr.assert_not_called()
+            save.assert_not_called()
+            self.assertEqual(self.path.read_bytes(), raw)
+
+    def test_bad_file_is_read_only(self):
+        for raw in (b'{', b'[]', b'{"res":[]}', b'{"wakes":[null]}'):
+            with self.subTest(raw=raw):
+                self.assert_unreadable(raw)
+
+    def test_read_error_preserves_held(self):
+        read = Path.read_text
+
+        def read_state(path, *args, **kwargs):
+            if path == self.path:
+                raise OSError("模拟读失败")
+            return read(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", read_state):
+            self.assert_unreadable(b'{"res":{"node":{"state":"held"}}}')
+        self.assertEqual(R.state()["res"]["node"]["state"], "held")
+
+    def test_same_pool_sees_earlier_drain_and_concurrent_cancellation(self):
+        first, second, third = [self.entry(hid, i) for i, hid in enumerate(("early", "next", "last"))]
+        R.reserve("last", third["lease_end"], auto=True, ovr=self.ovr)
+
+        def during_drain(action, kind, hid, *args):
+            if hid == "early" and kind == "drain":
+                R.cancel("last", third["lease_end"], ovr=self.ovr, t=self.now)
+            return 0
+
+        with mock.patch.object(R, "list_pools", return_value={"pool": {"hosts": list(self.cfg)}}):
+            R.check([third, second, first], self.cfg, self.now, ovr=during_drain)
+        st = R.state()
+        self.assertEqual(st["res"]["early"]["mode"], "drain")
+        self.assertEqual(st["res"]["next"]["mode"], "deadline")
+        self.assertIn("错峰", second["renew"]["why"])
+        self.assertNotIn("last", st["res"])
+        self.assertEqual(st["kept"]["last"]["end"], third["lease_end"])
+        self.assertEqual(set(st["loss"]), set(self.cfg))
+
+    def test_corruption_during_remote_call_stops_round(self):
+        entries = [self.entry("first"), self.entry("next", 1)]
+        R.reserve("first", entries[0]["lease_end"], auto=True, ovr=self.ovr)
+        raw = b'{"done":'
+
+        def corrupt(*args):
+            write_atomic(self.path, raw)
+            return 0
+
+        with mock.patch.object(R, "log") as log, mock.patch.object(R, "save_json") as save:
+            self.assertEqual(R.check(entries, self.cfg, self.now, ovr=corrupt), [])
+        self.assertTrue(log.called)
+        save.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), raw)
+        self.assertNotIn("renew", entries[1])
+
+    def test_external_replacement_just_after_save(self):
+        entries = [self.entry("first"), self.entry("next", 1)]
+        save = R.save_json
+
+        def replace_after_save(path, st, **kwargs):
+            result = save(path, st, **kwargs)
+            if "next" not in st["res"]:
+                latest = R.state()
+                latest["res"]["next"] = {"state": "held"}
+                save(path, latest)
+            return result
+
+        with mock.patch.object(R, "save_json", side_effect=replace_after_save):
+            R.check(entries, self.cfg, self.now, ovr=self.ovr)
+        self.assertEqual(entries[1]["renew"]["state"], "held")
+        self.assertEqual(R.state()["res"]["next"], {"state": "held"})
+        self.assertEqual({call.args[2] for call in self.ovr.call_args_list}, {"first"})
+
+    def test_external_hold_wins_during_drain(self):
+        e = self.entry("node")
+        R.reserve("node", e["lease_end"], auto=True, ovr=self.ovr)
+
+        def hold(*args):
+            st = R.state()
+            st["res"]["node"] = {"state": "held"}
+            R.save_json(self.path, st)
+            return 0
+
+        self.assertEqual(R.check([e], self.cfg, self.now, ovr=hold), [])
+        self.assertEqual(R.state()["res"]["node"], {"state": "held"})
+        self.assertEqual(e["renew"]["state"], "held")
+        self.event.assert_called_once()  # 只有巡检前的预备，不能提前记下就绪。
 
 
 if __name__ == "__main__":

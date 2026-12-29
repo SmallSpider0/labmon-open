@@ -109,7 +109,8 @@ def snapshot() -> _JsonRow:
     return got if isinstance(got, dict) else {}
 
 
-def write_atomic(path: Path, text: Union[str, bytes, bytearray], mode: Optional[int] = None) -> None:
+def write_atomic(path: Path, text: Union[str, bytes, bytearray], mode: Optional[int] = None, *,
+                 with_sig: bool = False) -> Optional[_FileSig]:
     """整文件覆盖写（状态文件、JSONL 修剪、主机清单、页面、头像等二进制文件）：先写临时文件再改名，读的一方不会读到半截，
     进程被杀在半途也不会丢整个文件。目录没有就建。mode：临时文件一建出来就是这个权限（账号文件 users.json、头像写 0o600，
     不先以缺省权限落盘再改）。临时文件名带随机串、以点开头：不占同目录里别的文件的名字（推上来的 done_when 文件可以叫 x.tmp，#161），
@@ -129,12 +130,15 @@ def write_atomic(path: Path, text: Union[str, bytes, bytearray], mode: Optional[
             os.fchmod(fd, mode)                   # umask 会削掉 os.open 给的权限，这里按 mode 定死（Windows 无 fchmod 时跳过）
         with os.fdopen(fd, "wb" if raw else "w", encoding=None if raw else "utf-8", newline=None if raw else "\n") as f:
             f.write(text)
+    # 从本次写出的文件取签名，避免改名后误取另一写端刚替换的版本。
+    sig = file_sig(tmp, strict=True) if with_sig else None
     os.replace(tmp, path)
+    return sig
 
 
-def save_json(path: Path, obj: object) -> None:
-    """写状态文件（紧凑 JSON + 原子写入，见 write_atomic）。"""
-    write_atomic(path, json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+def save_json(path: Path, obj: object, *, with_sig: bool = False) -> Optional[_FileSig]:
+    """原子写入紧凑 JSON。需要复用本次写入的内容时可同时取文件签名。"""
+    return write_atomic(path, json.dumps(obj, ensure_ascii=False, separators=(",", ":")), with_sig=with_sig)
 
 
 _LOCKS: Dict[str, threading.Lock] = {}          # 续写 JSONL 的进程内锁，按路径（看板的几个线程会同时记事件）
