@@ -468,6 +468,18 @@ def _project_projection(snap: dict, viewer: U.Ident, pid: str) -> dict:
     return http_project_views.project_projection(_project_view_deps(), snap, viewer, pid)
 
 
+def _project_jobs(view: dict, query: dict) -> dict:
+    return http_project_views._project_jobs(view, query)
+
+
+def _project_resources(view: dict) -> dict:
+    return http_project_views._project_resources(view)
+
+
+def _project_jobs_query(qs: dict[str, list[str]]) -> dict:
+    return http_project_views._project_jobs_query(_project_view_deps(), qs)
+
+
 def _proj_snap_entry(proj: "Project", viewer: U.Ident, *, kind: str = "snapshot.json",
                      query: dict | None = None) -> tuple[U.Ident, _Packed | None, str | None]:
     return http_project_views.proj_snap_entry(_project_view_deps(), proj, viewer, kind=kind, query=query)
