@@ -348,12 +348,12 @@ def _member_fairness(
 
 
 def _visible_ledger(ledger: dict[str, Any], viewer: Actor | str | None) -> dict[str, Any]:
-    """成员共享按人统计，明细隐去其他提交者的项目和任务。"""
+    """成员共享按人统计，明细隐去其他提交者的项目、任务和尝试标识。"""
     name = _actor_name(viewer)
     if name and getattr(viewer, "role", None) != "admin":
         for row in ledger["rows"]:
             if row["user"].lower() != name.lower():
-                row.update(project=None, job_name=None)
+                row.update(project=None, job_name=None, attempt_id=None)
     return ledger
 
 

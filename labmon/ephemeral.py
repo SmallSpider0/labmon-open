@@ -3845,6 +3845,13 @@ def colab_lot_view(d: dict, t: float) -> tuple[list[dict], dict | None, bool]:
     return lots, next_lot, any(x["pre"] for x in lots) or (not lots and not d.get("subscription"))
 
 
+def colab_effective_expire_at(next_lot: Mapping | None, raw_expire_at: str | None, pre_open: bool) -> str | None:
+    """优先展示最近批次，仅记账前余额仍有效时沿用手填日期。"""
+    if next_lot and next_lot.get("exp_date"):
+        return next_lot["exp_date"]
+    return raw_expire_at if pre_open else None
+
+
 def _colab_with_context(user: str, t: float | None = None, *, keep_ledger: bool = False) -> tuple[dict, bool]:
     """get_colab() 与 colab_view() 共用的无锁只读内部实现（#520）：
     合并落盘与现存已结束 Colab 实例的最大结束时间戳，派生只读 last_ended_at（绝不覆写 rate/active），
@@ -4110,6 +4117,7 @@ def colab_budget(pid: str, snap: dict, t: float, *, rates: bool = True) -> dict 
             "user": acc["name"], "pool_id": pool_id,
             "balance": bal, "rate": rate, "updated": upd, "sync_stale": d.get("sync_stale"),
             "expire_at": d.get("expire_at"), "subscription": d.get("subscription"),
+            "effective_expire_at": colab_effective_expire_at(d["next_lot"], d.get("expire_at"), d["pre_open"]),
             "until": until, "waste": waste, "next_lot": d["next_lot"], "pre_open": d["pre_open"],
             "run_end": run_end,
             "queued_n": queued_n, "queued_cu": round(queued_cu, 1), "queued_unknown": unknown,
