@@ -44,7 +44,7 @@ labmon queue par domain batch.txt 3 --project P
 - 登记已有文件用 `labmon worker add pool <dir> batch.txt --project P`。重试沿用原入口。把空闲的普通清单转成联合清单用 `labmon worker add domain <dir> batch.txt --project P --pools A,B`。有认领或待核验结果时先完成收尾。`worker rm domain <dir> batch.txt --project P` 仅撤登记。
 - `add/par/rm/retry/kill/log` 沿用登记，不再传 `--pools`。用原项目的一条 `labmon wait` 接收提醒，不复制任务、不分池轮询。见[联合清单诊断](alerts.md#联合清单)。
 
-- **Make all queue changes via `labmon queue *`**: validates syntax, duplicates, cycles, and window deadlocks, enforces directory scope, wakes sleeping workers, and writes atomically under lock. Never edit `.txt`/`.env` or delete `.failed` manually. After `project restore` or `worker rm`, `queue new --env-from <src>:<old.txt>` reuses the on-disk `.env` inside the same project scope and isolates `QUEUE_STATE`/`QUEUE_LOGS` (404 if absent).
+- **Make all queue changes via `labmon queue *`**: validates syntax, duplicates, cycles (including `par=1` order cycles and gang window conflicts), enforces directory scope, wakes sleeping workers, and writes atomically under lock. Never edit `.txt`/`.env` or delete `.failed` manually. After `project restore` or `worker rm`, `queue new --env-from <src>:<old.txt>` reuses the on-disk `.env` inside the same project scope and isolates `QUEUE_STATE`/`QUEUE_LOGS` (404 if absent).
 - **Failures and dropped rows**: failures leave `.failed` and are skipped; fix and run `labmon queue retry`. When dropping a row with `after=` downstreams, use `labmon queue rm ... --cascade-after` (preview with `--dry-run`) to remove transitive downstreams and stale markers while keeping `.done` and `afterany=` rows.
 - **Frozen claims on shared lists (offline/returned host，联合清单除外)**: after verifying outputs, rerun with `labmon queue retry --force` or drop with `labmon queue rm --force` (supports `--cascade-after`/`--dry-run`). For active claims, run `labmon queue kill` first.
 - For in-list reordering, legacy single-host migrations (`queue move`), and manual registration (`worker add`), see [Advanced and appendix](#advanced-and-appendix).
@@ -142,7 +142,7 @@ Every job must print `PROGRESS k/N` advancing with real steps inside its code (a
 
 ## Dependencies, gangs, and placeholders
 
-- **Dependencies**: trailing `after=upstream` (on success) or `afterany=upstream` (on exit); cross-list/cross-project uses `project/job`. All worker hosts (including standalone SSH/Agent and Colab workers) support cross-host dependencies via the dashboard; push-mode ephemeral instances can serve as upstreams. Parallel lists skip unrecoverable dead dependencies so independent rows still run, leaving a `dep:` alert. Never create cycles, window deadlocks, or sleep-poll inside GPU commands.
+- **Dependencies**: trailing `after=upstream` (on success) or `afterany=upstream` (on exit); cross-list/cross-project uses `project/job`. All worker hosts (including standalone SSH/Agent and Colab workers) support cross-host dependencies via the dashboard; push-mode ephemeral instances can serve as upstreams. `par=1` stays strict FIFO; `par > 1` skips all unsatisfied dependency rows (including normal waits and unrecoverable dead deps, leaving a `dep:` alert for dead deps) to fill slots in list order without starting skipped rows early, and restores their original priority once met (holds, missing local files, gang waits, and resource waits still keep slots; acyclic reverse order no longer triggers a window deadlock). Never create explicit cycles, `par=1` order cycles, gang window conflicts, or sleep-poll inside GPU commands.
 - **Gangs (multi-host DDP)**: add `gang=group:count` to each Shared Drive host's list and register with `--stop term` (unsupported on Local disk hosts and GPU Pools). If one member fails, the whole gang marks `.failed`; fix and run `queue retry`.
 - **Placeholders**: insert a row whose word matches `hold`/`pause` (with `est_min=`) to wait for humans or external data; exit cleanly once ready instead of killing.
 - **Slot requests**: external supervisors launching short jobs dynamically can use `labmon_worker.py slot` ([docs/worker.md](../../docs/worker.md#单元申请)).
@@ -155,7 +155,7 @@ Fallback operations only:
   ```bash
   labmon queue move --project <id> --from <pool|host>:<list> --to <pool|host>:<list> --job <job> [--before <target>]
   ```
-  Using the same list for `--from` and `--to` reorders atomically under one lock (omitting `--before` moves to tail), checking cycles and window deadlocks.
+  Using the same list for `--from` and `--to` reorders atomically under one lock (omitting `--before` moves to tail), checking cycles (`par=1` order and gang window conflicts).
 - **Manual registration of an existing list (`labmon worker add`)**:
   ```bash
   labmon worker add <pool[:<id>]|domain|host> <dir> <list> --project <id> [--stop term] [--par N]

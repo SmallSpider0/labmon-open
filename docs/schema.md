@@ -66,7 +66,7 @@
     "stuck": null, "cpu_wait": null,             // 推演排不上原因；因 CPU 被挡满 10 分钟的累计秒数
     "par": 1, "per_host": null, "running_n": 1,  // 总并发、每机上限和当前在跑行数
     "bad": {}, "cycles": [],                     // 不可自愈死依赖 {任务: 原因}；可选死锁成员排序列表
-    "win_deadlock": true, "active_wait": true,   // 可选：并行窗口死锁标记；跳过死依赖后仍有活跃等待标记
+    "win_deadlock": true, "active_wait": true,   // 可选：成组无法共同入窗或旧版位置死锁标记；跳过死依赖后仍有活跃等待标记
     "holding": false, "has_hold": false, "prep": false,   // 占位运行中 / 含占位 / 临时主机非 running 阶段
     "state_dir": "/root/…/results/_queue", "logs_dir": "/root/…/results/_logs",
     "returned": null, "read_via": null,          // 所在主机归还时刻与代读主机
