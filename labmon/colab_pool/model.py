@@ -1457,6 +1457,11 @@ def _withdraw_unclaimed(grab, task, ts):
     grab["next_check_at"] = ts
 
 
+def _pending_submission(task: Mapping[str, Any]) -> bool:
+    att = _mapping_or_empty(task.get("attempt"))
+    return bool(att.get("submit_sent") and not att.get("refused"))
+
+
 def _refresh_unsubmitted_task_targets(conn: sqlite3.Connection, pid: str, grab: dict[str, Any], new_targets: list[dict[str, Any]],
                                       ts: int) -> int:
     """批量刷新待抢档位。尚未领取的旧申请可以撤回，已投递的保留原规格供对账。"""
@@ -1475,7 +1480,6 @@ def _refresh_unsubmitted_task_targets(conn: sqlite3.Connection, pid: str, grab: 
             choices, reason = job_targets(by_id[jid], new_targets) if jid in by_id else ([], "任务已离开队列")
         if gt.get("targets") == choices and gt.get("target_block_reason") == reason:
             continue
-        att = _mapping_or_empty(gt.get("attempt"))
         if gt.get("status") == "submitting":
             if inflight is None:
                 from .. import agent as AG
@@ -1483,7 +1487,7 @@ def _refresh_unsubmitted_task_targets(conn: sqlite3.Connection, pid: str, grab: 
             if gt.get("cancel_requested") or _grab_already_delivered(pid, gt, inflight):
                 continue
             _withdraw_unclaimed(grab, gt, ts)
-        elif att.get("submit_sent") and not att.get("refused"):
+        elif _pending_submission(gt):
             continue
         gt.update(targets=copy.deepcopy(choices), target_block_reason=reason, updated_at=ts, rev=int(gt.get("rev") or 0) + 1)
         updated += 1
