@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import plistlib
 import signal
@@ -11,7 +12,7 @@ from email.message import Message
 from types import SimpleNamespace
 from unittest import mock
 
-from labmon import agent, client, colab_host as host, config, dist, serve
+from labmon import agent, client, colab_host as host, config, dist, serve, util
 from tests.sizes import MediumTest
 from tests.test_colab_host import _seed_pool_env, EMPTY
 
@@ -206,10 +207,10 @@ class HostUpdateTest(MediumTest):
     def test_busy_and_both_ack_queues_defer_until_fresh_heartbeat(self):
         d = self.daemon
         with mock.patch.object(client, "install_update", return_value=(NEW, None)) as update:
-            d.state.mark_inflight("op", {"op": "new"})
+            d.state.mark_inflight("op", {"op": "new", "session_name": "s"})
             self.heartbeat()
             for op in ("new", "drive_grant"):
-                d.state.queue_pending_ack("op", {"op": op}, now=1)
+                d.state.queue_pending_ack("op", {"op": op, "op_id": "op"}, now=1)
                 self.heartbeat()
                 d.state.clear_pending_ack("op")
             with d._drive_busy:
@@ -220,6 +221,8 @@ class HostUpdateTest(MediumTest):
             self.heartbeat()
             d.auto_sync.active.clear()
             update.assert_not_called()
+            # 常规已对账更新仍允许在 pending_creates 核对期间重启。
+            self.assertTrue(d.state.pending_creates())
             self.heartbeat()
             self.heartbeat()
             self.wait_install()
@@ -270,6 +273,12 @@ class HostUpdateTest(MediumTest):
             self.assertFalse(d._update_idle())
             with d.auto_sync.lock:
                 self.assertFalse(d._update_idle(sync_locked=True))
+            d.reconciled = False
+            d._unreconciled_since = host.time.monotonic() - 300
+            self.assertFalse(d._update_allowed(NEW, True))
+            with d.auto_sync.lock:
+                self.assertFalse(d._update_allowed(NEW, True, sync_locked=True))
+            d.reconciled = True
             # runtime 缺失但已落 verified 回执（只需纯 guard_accept）必须暂缓升级
             d.sharing.runtime = None
             d.state.note_managed_session("s1", dict(sync_receipt=receipt))
@@ -287,6 +296,185 @@ class HostUpdateTest(MediumTest):
             d.auto_sync.current["s1"] = dict(job, drive_stage="running")
             d.sharing.runtime = (mock.Mock(), {})
             self.assertTrue(d._update_idle())
+
+    def test_escape_startup_grace_and_final_decision(self):
+        d = self.daemon
+        self.reply["reconcile_accepted"] = False
+        with (util.freeze_monotonic() as clock,
+              mock.patch.object(d, "_refresh_usage_and_drive_cache"),
+              mock.patch.object(client, "install_update", return_value=(NEW, self.inst)) as install,
+              mock.patch.object(d, "_restart") as restart):
+            for elapsed in (0, 299):
+                clock.set(elapsed)
+                self.assertFalse(d.reconcile_on_startup(check_update=True)["ok"])
+                self.assertIsNone(d._update_thread)
+            clock.set(300)
+            self.assertFalse(d.reconcile_on_startup(check_update=True)["ok"])
+            self.wait_install()
+            install.assert_called_once()
+            self.reply["reconcile_accepted"] = True
+            self.assertTrue(d.reconcile_on_startup(check_update=True)["ok"])
+            restart.assert_not_called()
+            self.assertIsNone(d._unreconciled_since)
+
+    def test_once_never_escapes(self):
+        d = self.daemon
+        d.reconciled = False
+        d._unreconciled_since = util.monotonic() - 300
+        with (mock.patch.object(d, "_sample_sessions", return_value=([], "失败", "unknown", "s", 1, 1)),
+              mock.patch.object(client, "install_update") as install):
+            self.assertEqual(d.run_forever(once=True), 3)
+            self.assertIsNone(d._update_thread)
+            install.assert_not_called()
+
+    def test_escape_main_loop_list_error(self):
+        d = self.daemon
+
+        def advance():
+            if clock.time() == 0:
+                clock.set(300)
+            elif clock.time() == 300:
+                self.wait_install()
+                clock.advance(1)
+            else:
+                self.fail("切换后不应继续退避")
+
+        d.reconciled = False
+        with (util.freeze_monotonic() as clock,
+              mock.patch.object(d, "_sample_sessions", return_value=([], "失败", "unknown", "s", 1, 1)),
+              mock.patch.object(d, "_backoff_sleep_on_failure", side_effect=advance),
+              mock.patch.object(d, "_drive_loop"), mock.patch.object(d, "_guard_loop"),
+              mock.patch.object(d, "_stats_loop"), mock.patch.object(d, "_heartbeat_loop"),
+              mock.patch.object(d, "_keepalive_loop"),
+              mock.patch.dict(os.environ, {host.HW.SUPERVISED: "1"}),
+              mock.patch.object(dist, "_is_win", return_value=True),
+              mock.patch.object(client, "install_update", return_value=(NEW, self.inst)) as install):
+            self.assertEqual(d.run_forever(), host.HW.RELOAD)
+            install.assert_called_once()
+
+    def incomplete(self):
+        self.daemon.send_heartbeat(sessions=[], sessions_ok=False, check_update=True)
+
+    def test_escape_requires_live_board_and_idle(self):
+        d = self.daemon
+        self.reply.update(duplicate_sample=True, stale_sample=True)
+        with (util.freeze_monotonic() as clock,
+              mock.patch.object(client, "install_update", return_value=(NEW, self.inst)) as install):
+            self.incomplete()
+            clock.set(300)
+            for code, ok in ((0, True), (503, True), (200, False)):
+                with mock.patch.object(d.transport, "request", return_value=(code, dict(self.reply, ok=ok))):
+                    self.incomplete()
+            for op in ("new", "stop", "launch_worker"):
+                d.state.mark_inflight(op, {"op": op})
+                self.incomplete()
+                d.state.mark_completed(op, {}, now=1)
+            for op in ("new", "drive_grant"):
+                d.state.queue_pending_ack(op, {"op": op}, now=1)
+                self.incomplete()
+                d.state.clear_pending_ack(op)
+            d.state.mark_inflight("pc", dict(op="new", session_name="s"))
+            d.state.queue_pending_ack("pc", dict(op="new", op_id="pc"), now=1)
+            d.state.clear_pending_ack("pc")
+            self.assertTrue(d.state.pending_creates())
+            self.incomplete()
+            d.state.clear_pending_ack(resolved=["pc"])
+            with d._background():
+                self.incomplete()
+            d.auto_sync.active.add("s")
+            self.incomplete()
+            d.auto_sync.active.clear()
+            self.assertIsNone(d._update_thread)
+            self.incomplete()
+            self.wait_install()
+            install.assert_called_once()
+
+    def test_escape_rechecks_at_switch(self):
+        d = self.daemon
+        d.reconciled = False
+        with (util.freeze_monotonic() as clock,
+              mock.patch.object(client, "install_update", return_value=(NEW, self.inst)),
+              mock.patch.object(d, "_restart") as restart):
+            self.heartbeat()
+            clock.set(300)
+            self.heartbeat()
+            self.wait_install()
+            d.state.mark_inflight("n", dict(op="new", session_name="s"))
+            d.state.queue_pending_ack("n", dict(op="new", op_id="n"), now=1)
+            d.state.clear_pending_ack("n")
+            self.assertTrue(d.state.pending_creates())
+            self.heartbeat()
+            d.state.clear_pending_ack(resolved=["n"])
+            with mock.patch.object(d.auto_sync, "has_pending_work", side_effect=lambda *, locked: locked):
+                self.heartbeat()
+            with mock.patch.object(d.state, "escape_attempted", side_effect=[False, True]):
+                self.heartbeat()
+            def at_switch():
+                return {"n": {}} if d._work_gate.locked() else {}
+
+            with mock.patch.object(d.state, "pending_creates", side_effect=at_switch):
+                self.heartbeat()
+            restart.assert_not_called()
+            self.heartbeat()
+            restart.assert_called_once()
+
+    def test_escape_once_per_target_until_accepted(self):
+        d = self.daemon
+        def on_restart(*args):
+            saved = host.ProviderLocalState(d.state.path, d.pool_id)
+            self.assertTrue(saved.escape_attempted(self.reply["commit"]))
+        with (util.freeze_monotonic() as clock,
+              mock.patch.object(client, "install_update", side_effect=lambda target, **kw: (target, self.inst)) as install,
+              mock.patch.object(dist, "updated_executable", return_value=self.exe),
+              mock.patch.object(d, "_restart", side_effect=on_restart) as restart):
+            self.incomplete()
+            clock.set(300)
+            self.incomplete()
+            self.wait_install()
+            self.incomplete()
+            restart.assert_called_once()
+            self.daemon = rebuilt = host.ColabHostDaemon(
+                pool_id=d.pool_id, state_path=d.state.path, urls=d.transport.urls, token=d.transport.token,
+                runner=lambda *_: (0, EMPTY, ""), requester=lambda *_: (200, self.reply))
+            rebuilt._instance = d._instance
+            self.incomplete()
+            clock.set(600)
+            with mock.patch.object(rebuilt, "_restart") as switch:
+                self.incomplete()
+                self.assertIsNone(rebuilt._update_thread)
+                self.reply["commit"] = "c" * 40
+                self.incomplete()
+                self.wait_install()
+                self.incomplete()
+                switch.assert_called_once()
+                self.reply["commit"] = NEW
+                clock.set(900)
+                self.incomplete()
+                self.wait_install()
+                self.assertEqual(install.call_count, 2)
+                rebuilt.reconciled = True
+                rebuilt.send_heartbeat(sessions=[])
+                self.assertIsNone(rebuilt._unreconciled_since)
+                self.assertFalse(host.ProviderLocalState(d.state.path, d.pool_id).escape_attempted(NEW))
+                self.incomplete()
+                clock.advance(299)
+                self.incomplete()
+                self.assertEqual(install.call_count, 2)
+                clock.advance(1)
+                self.incomplete()
+                self.wait_install()
+                self.assertEqual(install.call_count, 3)
+
+    def test_escape_state_validation(self):
+        d = self.daemon
+        path = d.state.path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}", encoding="utf-8")
+        self.assertFalse(host.ProviderLocalState(path, d.pool_id).escape_attempted(NEW))
+        for bad in (None, [], {"bad": {}}, {NEW: None}, {NEW: {"extra": True}}):
+            path.write_text(json.dumps({"escape_attempts": bad}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                host.ProviderLocalState(path, d.pool_id)
 
     def test_source_unknown_stale_and_cooldown(self):
         with mock.patch.object(client, "install_update") as update:
