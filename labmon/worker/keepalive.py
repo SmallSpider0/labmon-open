@@ -10,6 +10,7 @@ import tempfile
 
 from . import common as _C
 from . import measure as _M
+from . import osutil as _OS
 from . import pure as _P
 from .pure import script_arg
 
@@ -27,34 +28,25 @@ def ka_log_time(ts):
 
 # ---- 保活看门狗：会把 worker 停掉的 GPU 保活又拉起来的进程（借来的主机上暂停，还卡时恢复）----
 KA_REF = re.compile(r"(?i)keep_?alive\w*\.(?:py|sh)\b|\bka\.sh\b")   # 提到保活程序：train_keep_alive.py、keepalive_guard.sh、ka.sh 这类文件名
-
-
 LOOP_RE = re.compile(r"\bwhile\b|\buntil\b|\bsleep\b|\bwatch\b|schedule\.every")  # 在循环里、隔一会儿再看
-
-
 GPU_RE = re.compile(r"nvidia-smi|pynvml|gpustat|nvitop")                   # 盯着 GPU
 
-
 WATCH_SKIP = ("ka.sh", "gpu_queue.sh", "labmon_worker.py", "fleet_guard.sh")   # labmon 自己的：保活停启入口、旧队列、worker、保活守护
-
-
 WATCH_EVERY = 600        # 借来的主机多久找一遍看门狗
-
-
 SURE_WAIT = "；确定的：要卡时它把保活拉起来就暂停，还卡时恢复"   # 找到、还没暂停的确定的看门狗（frozen.json 的 seen）后面接的说明（#31）
-
-
 LOCK_WAIT_S = 60         # 看门狗一直持着平时不持的锁这么久：记一次事件（照样不暂停，#38）
-
-
 FIGHT_S = 3600           # 保活被重开的次数按这么久算（状态的 kafight、看板告警）
 
+KA_QUERY_S = 10
+KA_START_S = 30
+KA_STOP_S = 40           # 脚本先等 30 秒，再给清理和确认退出留时间
+KA_RETRY_S = 60
+KA_TIMEOUT_RC = 124
+KA_COOLING_RC = 125
+KA_COOLING = "保活命令超时后等待复查"
 
 KA_STUCK_S = 120         # 要卡时停保活连着失败这么久（且至少两次）算 worker 停不了它：ka_stuck 事件、状态的 keepalive.stuck（#102）
-
-
 KA_LOG_LAG = (-5, 30)    # ka.sh 记 RESTORED 的时刻比保活进程启动晚多少秒（它起来后最多等 20 秒才记；前后各留余量）：ka_caller 按它认这台的那条
-
 
 CRON = ("/etc/crontab", "/etc/cron.d", "/var/spool/cron")   # cron 在跑时看这些定时任务里有没有拉起保活的（暂停不了，只提醒）
 
@@ -584,31 +576,71 @@ class KeepaliveMixin:
             return subprocess.CompletedProcess([], 1, "", "AMD GPU 不支持保活")
         env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
         env.update(KA_CALLER="labmon-worker:" + self.host, KA_ENV=_C.KA_ENV)
-        cmd = ["bash", _C.KA_SH, action] + ([str(int(i)) for i in sorted({int(x) for x in gpus})] if gpus is not None else [])
-        if action == "start":
-            # 旧脚本的后台进程可能同时继承标准输出和错误，避免等管道关闭。
-            try:
-                with tempfile.TemporaryFile(dir="/tmp") as out, tempfile.TemporaryFile(dir="/tmp") as err:
-                    try:
-                        result = subprocess.run(cmd, env=env, stdout=out, stderr=err, text=True)
-                    except OSError as e:
-                        return subprocess.CompletedProcess(cmd, 1, "", "保活脚本执行失败：%s" % e)
-                    out.seek(0)
-                    err.seek(0)
-                    result.stdout = out.read().decode("utf-8", "replace")
-                    result.stderr = err.read().decode("utf-8", "replace")
-                    return result
-            except OSError as e:
-                return subprocess.CompletedProcess(cmd, 1, "", "%s（%s）" % (self._tmp_failed(), e.strerror or type(e).__name__))
-        return subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE if action == "stop" else subprocess.DEVNULL, text=True)
+        cards = sorted({int(x) for x in gpus}) if gpus is not None else []
+        cmd = ["bash", _C.KA_SH, action] + list(map(str, cards))
+        change = action in ("start", "stop")
+        if change and not cards:
+            cards = [0] if action == "start" else self.ka_cards()
+        if change and self._ka_cooling(action).intersection(cards):
+            return subprocess.CompletedProcess(cmd, KA_COOLING_RC, "", KA_COOLING)
+        try:
+            if action == "start":
+                result = self._ka_start(cmd, env)
+            else:
+                result = _OS.run_bounded(cmd, KA_STOP_S if change else KA_QUERY_S, env=env,
+                                         stderr=subprocess.PIPE if change else subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            why = "ka.sh %s 超时（timeout），结果未知" % action
+            if change:
+                self._ka_timeout_cards.update(cards)
+                for c in cards:
+                    prev, n, _ = self._ka_timeouts.get(c, (None, 0, 0))
+                    n = n + 1 if prev == action else 1
+                    self._ka_timeouts[c] = (action, n, _C.time.time() + KA_RETRY_S * min(n, 3))
+                    self.ka_stop_by.pop(c, None)
+                why += "，卡 %s 等待复查" % ",".join(map(str, cards))
+            self.wlog(why)
+            return subprocess.CompletedProcess(cmd, KA_TIMEOUT_RC, "", why)
+        except OSError as e:
+            return subprocess.CompletedProcess(cmd, 2, "", "保活脚本执行失败：%s" % e)
+        if change and result.returncode == 0:
+            for c in cards:
+                self._ka_timeouts.pop(c, None)
+        return result
+
+    def _ka_cooling(self, action):
+        now = _C.time.time()
+        return {c for c, (act, _, until) in self._ka_timeouts.items() if act == action and now < until}
+
+    def _ka_start(self, cmd, env):
+        # 旧脚本的后台进程可能继承输出。先重定向再原位执行控制脚本，超时只回收该 PID。
+        try:
+            with tempfile.TemporaryFile(dir="/tmp") as out, tempfile.TemporaryFile(dir="/tmp") as err:
+                fds = (out.fileno(), err.fileno())
+                redirect = 'exec "$@" 1>&%d 2>&%d' % fds
+                try:
+                    result = _OS.run_bounded(["bash", "-c", redirect, "_"] + cmd, KA_START_S,
+                                             env=env, pass_fds=fds, stderr=subprocess.DEVNULL)
+                except OSError as e:
+                    return subprocess.CompletedProcess(cmd, 2, "", "保活脚本执行失败：%s" % e)
+                out.seek(0)
+                err.seek(0)
+                return subprocess.CompletedProcess(cmd, result.returncode, out.read().decode("utf-8", "replace"),
+                                                   err.read().decode("utf-8", "replace"))
+        except OSError as e:
+            return subprocess.CompletedProcess(cmd, 1, "", "%s（%s）" % (self._tmp_failed(), e.strerror or type(e).__name__))
 
     def ka_stop(self, gpus=None):
         """ka.sh stop [gpu...]：停了返 None，否则返报错末行。"""
         r = self.ka("stop", gpus=gpus)
+        if r.returncode in (KA_TIMEOUT_RC, KA_COOLING_RC) and r.stderr:
+            return r.stderr
         return None if r.returncode == 0 else "ka.sh stop 退出码 %d%s" % (r.returncode, _ka_error_suffix(r.stderr))
 
     def ka_note(self, why, gpus=None, all_stop=False):
         """逐卡记录停保活结果（#102/#889）：连着满 KA_STUCK_S 且 >=2 次标为停不了并记 ka_stuck 事件。"""
+        if why == KA_COOLING:
+            return
         cards = self.ka_cards()
         target = sorted(cards) if gpus is None else sorted({int(i) for i in gpus})
         if not target:
@@ -696,6 +728,8 @@ class KeepaliveMixin:
         if not watch:
             return None
         after = self.ka_groups_by_gpu() or {}
+        if self._ka_query_error:
+            return self._ka_query_error
         live = {pg for d in after.values() for pg in d}
         still = sorted(watch & live)
         if still:
@@ -703,7 +737,8 @@ class KeepaliveMixin:
         return None
 
     def ka_groups_by_gpu(self):
-        """按物理卡查当前保活进程组：{gpu_idx|'*': {pgid: t0}}，无为 None；旧 ka.sh 回退 running。"""
+        """按物理卡查当前保活进程组：{gpu_idx|'*': {pgid: t0}}，无为 None；查询失败另置 _ka_query_error，保留原登记。旧 ka.sh 回退 running。"""
+        self._ka_query_error = None
         self._ka_rehomed = {}
         if "ka_groups" in self.__dict__ or type(self).ka_groups is not KeepaliveMixin.ka_groups:
             g = self.ka_groups()
@@ -720,11 +755,26 @@ class KeepaliveMixin:
             if tmp:
                 by, parsed = tmp, True
         if not parsed:
-            r2 = self.ka("running")
-            by = {"*": {int(g): _C.started_at(int(g)) for g in r2.stdout.split() if g.isdigit()}} if r2.returncode == 0 else None
+            if r.returncode != KA_TIMEOUT_RC:
+                r = self.ka("running")
+            if r.returncode not in (0, 1):
+                self._ka_query_error = r.stderr or "保活状态未知，等待下轮复查"
+                return None
+            by = {"*": {int(g): _C.started_at(int(g)) for g in r.stdout.split() if g.isdigit()}} if r.returncode == 0 else None
         self._ka_prune_mine(by)
         if parsed:
             self._ka_rehome_mine(by)
+        restored = []
+        for c, (action, _, _) in list(self._ka_timeouts.items()):
+            running = bool(by and (c in by or "*" in by))
+            if action == "start" and running:
+                restored.append(c)
+                self._ka_timeouts.pop(c)
+            elif action == "stop" and not running and self.gp_ok and not self._ka_occupied(c):
+                self._ka_timeouts.pop(c)
+                self.ka_note(None, gpus=[c])
+        if restored:
+            self._ka_mark_groups(by, restored)
         return by
 
     @staticmethod
@@ -768,7 +818,9 @@ class KeepaliveMixin:
 
     def ka_mark(self, target_gpus=None):
         """按实测进程组与 events.log 调用者核对并登记本 worker 拉起的保活（ka_mine_by）。"""
-        by = self.ka_groups_by_gpu()
+        self._ka_mark_groups(self.ka_groups_by_gpu(), target_gpus)
+
+    def _ka_mark_groups(self, by, target_gpus):
         if not by:
             return
         me = "labmon-worker:" + self.host
@@ -792,6 +844,10 @@ class KeepaliveMixin:
                         **({"scoped": True} if g not in star_pgs else {}),
                     }
 
+    def _ka_occupied(self, card):
+        u2i = self._ka_uuid_map()
+        return any(g.get("owner") == "keepalive" and u2i.get(g.get("uuid"), card) == card for g in self.gp)
+
     def ka_stop_for_launch(self, sel_cards, excl=None, gpus_buf=None, apps_buf=None):
         """放行前精准停选中卡保活（#889）；凡停前未 stuck 的目标卡停失败一律拒绝沿用过期快照放行防 OOM。"""
         if not self.ka_reg or _M.amd.has_rocm(self.info):
@@ -800,19 +856,27 @@ class KeepaliveMixin:
         target = set(all_set) if excl == "host" else ({int(c["i"]) for c in (sel_cards or ()) if isinstance(c, dict) and c.get("i") is not None} & all_set)
         if not target:
             return None
-        u2i = self._ka_uuid_map()
-        if target <= set(self.ka_stop_by) and not any(g.get("owner") == "keepalive" and (len(all_set) <= 1 or u2i.get(g.get("uuid")) in target) for g in self.gp):
+        if self._tick_ka_buf:
+            if self._ka_query_error:
+                return self._ka_query_error, False
+            if target.intersection(self._ka_timeout_cards):
+                return KA_COOLING, False
+        gp_ka_cards = {c for c in target if self._ka_occupied(c)}
+        if target <= set(self.ka_stop_by) and not gp_ka_cards and not target.intersection(self._ka_timeouts):
             return None
         if not self._ka_pidf(True):
             return self.ka_why, False
         ks_before, tried = self.ka_stuck(), self._ka_tried()
         by = self.ka_groups_by_gpu()
+        if self._ka_query_error:
+            return self._ka_query_error, False
         rehomed = dict(getattr(self, "_ka_rehomed", None) or {})
         hit_cards, _, has_unscoped = self._ka_on_cards(by, target)
         stop_cards = {c for c in hit_cards if not ka_card_stuck(ks_before, c) and c not in tried}
         still_stuck, now, single = hit_cards - stop_cards, _C.time.time(), len(all_set) <= 1
-        gp_ka_cards = {c for c in target if any(
-            g.get("owner") == "keepalive" and (single or u2i.get(g.get("uuid")) == c) for g in self.gp)}
+        pending = target.intersection(self._ka_timeouts) - stop_cards
+        if pending and (not self.gp_ok or pending.intersection(gp_ka_cards | still_stuck)):
+            return KA_COOLING, False
         ghost_cards = {c for c in gp_ka_cards - hit_cards if not ka_card_stuck(ks_before, c) and c not in tried}
         full_stopped = False
         if stop_cards:
@@ -885,8 +949,11 @@ class KeepaliveMixin:
         by, by_loaded, rehomed, full_stop_failed = None, False, {}, False
         if need_set:
             by, by_loaded = self.ka_groups_by_gpu(), True
+            if self._ka_query_error:
+                return
             rehomed = dict(getattr(self, "_ka_rehomed", None) or {})
-            hit_cards, hit_groups, has_unscoped = self._ka_on_cards(by, need_set)
+            # 同批中仍在冷却的卡不拖住其他卡，旧脚本只能全停时由 ka 统一拦截。
+            hit_cards, hit_groups, has_unscoped = self._ka_on_cards(by, need_set - self._ka_cooling("stop"))
             if hit_cards:
                 restarted = sorted(c for c in hit_cards if c in self.ka_stop_by)
                 if restarted:
@@ -923,7 +990,7 @@ class KeepaliveMixin:
                         self.ka_stop_by.pop(c, None)
                     self._ka_tried().update(hit_cards)
                     self.ka_note(why, gpus=sorted(hit_cards), all_stop=(stop_arg is None))
-            quiet_need = sorted(need_set - hit_cards)
+            quiet_need = sorted(need_set - hit_cards - set(self._ka_timeouts))
             if quiet_need:
                 if not hit_cards and self.ka_wait and any(c in self.ka_stop_by for c in quiet_need):
                     self.ka_gone()
@@ -942,11 +1009,13 @@ class KeepaliveMixin:
         self.ka_checked = now
         if not by_loaded:
             by = self.ka_groups_by_gpu()
+            if self._ka_query_error:
+                return
             rehomed = dict(getattr(self, "_ka_rehomed", None) or {})
 
         idle_running, _, idle_unscoped = self._ka_on_cards(by, idle_set)
         unacct, yield_cards, yield_failed = self.other.get("unacct") or {}, {}, set()
-        for c in sorted(idle_running):
+        for c in sorted(idle_running - self._ka_cooling("stop")):
             uu = i2u.get(c)
             busy_c = ([_C.gp_label(g) for g in self.gp if g["owner"] != "keepalive" and (single or not uu or not g.get("uuid") or g.get("uuid") == uu)]
                       + self._ka_unacct(uu, single, unacct))
@@ -985,12 +1054,12 @@ class KeepaliveMixin:
 
         self._ka_clear_idle(idle_running - set(yield_cards))
         for c in sorted(idle_set):
-            if c in self.ka_fails and c not in yield_failed:
+            if c in self.ka_fails and c not in yield_failed and c not in self._ka_timeouts:
                 uu = i2u.get(c)
                 if not any(g["owner"] == "keepalive" and (single or not uu or g.get("uuid") == uu) for g in self.gp):
                     self.ka_note(None, gpus=[c])
 
-        need_start = sorted(idle_set - idle_running - set(yield_cards))
+        need_start = sorted(idle_set - idle_running - set(yield_cards) - self._ka_cooling("start"))
         if need_start:
             others = self.ka_others()
             patched_apps = _M.gpu_apps() if _M.gpu_apps is not _M._ORIG_GPU_APPS else None
@@ -1029,10 +1098,11 @@ class KeepaliveMixin:
             if ready:
                 result = self.ka("start", None if (single and ready == [0]) else ready)
                 msg = "拉起 GPU 保活" if single else "拉起 GPU 保活（卡 %s）" % ",".join(map(str, ready))
-                if result.returncode:
-                    msg += "失败（退出码 %d）%s" % (result.returncode, _ka_error_suffix(result.stderr))
-                self.wlog(msg)
-                self.ka_mark(ready)
+                if result.returncode != KA_TIMEOUT_RC:
+                    if result.returncode:
+                        msg += "失败（退出码 %d）%s" % (result.returncode, _ka_error_suffix(result.stderr))
+                    self.wlog(msg)
+                    self.ka_mark(ready)
                 self._ka_clear_idle(ready)
 
         if self.ka_why_by:
