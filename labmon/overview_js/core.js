@@ -3850,7 +3850,7 @@ function colabPoolsList() {
     high_mem: false,
     default_timeout_min: 360,
     default_max_cu: null,
-    idle_release_s: 300,
+    idle_release_s: COLAB_POOL_DEFAULTS.idle_release_s,
     require_drive_sync: false,
     queues_count: 0,
     job_counts: {queued: 0, running: ephHosts.reduce((a, h) => a + jobsOf(h).length, 0), stopping: 0, done: 0, failed: 0, verify: 0},
@@ -4019,12 +4019,12 @@ function colabManualSessions(src) {
       };
     });
 }
-/** 与后端 labmon/colab_pool/model.py 对齐的 Colab 池默认策略常量（仅作离线/合成快照缺 has_custom_config 时的兜底比对）。 */
+/** 与后端 labmon/colab_pool/model.py 对齐的 Colab 池默认策略常量。 */
 const COLAB_POOL_DEFAULTS = {
   pack_policy: "pool",
   max_concurrent: 5,
   default_timeout_min: 360,
-  idle_release_s: 300,
+  idle_release_s: 600,
 };
 /**
  * 判定 Colab 池本机供给端是否当前在线或曾成功接通过（唯一实现）：

@@ -490,7 +490,7 @@ class SharingTest(MediumTest):
         cases = [
             ({"max_concurrent": 1}, {"max_concurrent": 5}),
             ({"default_timeout_min": 60}, {"default_timeout_min": 360}),
-            ({"idle_release_s": 0}, {"idle_release_s": 300}),
+            ({"idle_release_s": 0}, {"idle_release_s": 600}),
             ({"label": "我的训练池"}, {"label": ""}),
             ({"require_drive_sync": False}, None),
         ]

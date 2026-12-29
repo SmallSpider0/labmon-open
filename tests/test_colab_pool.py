@@ -956,6 +956,24 @@ class ColabPoolCapsScopeAndHttpTest(MediumTest):
     def setUp(self) -> None:
         _seed_accounts_and_projects(self)
 
+    def test_idle_release_default_and_saved_value(self):
+        pool = CLP.ensure_pool("alice", t=T0)
+        self.assertEqual(pool["idle_release_s"], 600)
+        owner = _ident("alice")
+        CLP.update_pool_config(pool["pool_id"], {"idle_release_s": 300}, who=owner, t=T0 + 1)
+        CLP.update_pool_config(pool["pool_id"], {"max_concurrent": 2}, who=owner, t=T0 + 2)
+        self.assertEqual(CLP.ensure_pool("alice", t=T0 + 3)["idle_release_s"], 300)
+
+    def test_idle_release_limit_http(self):
+        pool = CLP.ensure_pool("alice", t=T0)
+        token = fixtures.make_token("alice", "user", ("read", "project"))
+        path = f"/api/colab/pools/{pool['pool_id']}/config"
+        status, _, body = fixtures.memory_request(path, token, body={"idle_release_s": 86400})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["pool"]["idle_release_s"], 86400)
+        self.assertEqual(fixtures.memory_request(path, token, body={"idle_release_s": 86401})[0], 400)
+        self.assertEqual(CLP.ensure_pool("alice")["idle_release_s"], 86400)
+
     def test_colab_pool_caps_fleet_usage_exclusion_and_projection_equivalence(self) -> None:
         EP.register_agent({
             "host_id": "colab-p-1", "instance_id": "i-cp-1", "project": "proj-a",
