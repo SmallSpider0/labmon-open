@@ -16,7 +16,9 @@ from .colab_pool.model import session_index
 UPDATE_DEFER_S = 120.0
 UPDATE_DEFER_MAX_FAILS = 3
 _FINISHING_STAGES = frozenset(("preparing", "cancel_prepare", "pushing_ckpt", "finalizing", "pushing_out"))
-_VERIFY_SKIP_REASONS = frozenset(("final_ok_false", "unauthorized", "verify_mismatch", "invalid_delivery"))
+_VERIFY_SKIP_REASONS = frozenset(("final_ok_false", "verify_mismatch", "invalid_delivery",
+                                  "unreconciled", "provider_stopping", "grant_missing", "deadline_expired",
+                                  "grant_replaced", "grant_changed"))
 
 
 def _failure_reason(exc):
@@ -283,11 +285,27 @@ class AutoSync:
     def proof(receipt):
         return DS.delivery_proof(receipt["folder_id"], receipt["generation"], receipt["final_gen"])
 
-    def _authorized(self, job):
-        now = self.current.get(_sync_key(job))
-        return (self.host.reconciled and not self.host.stop_ev.is_set() and now is not None
-                and time.monotonic() < min(now["deadline"], job["deadline"])
-                and now.get("_grant") is job.get("_grant") and _same_grant(now, job))
+    def _authorization_failure(self, job):
+        current = self.current.get(_sync_key(job))
+        if not self.host.reconciled:
+            return "unreconciled"
+        if self.host.stop_ev.is_set():
+            return "provider_stopping"
+        if current is None:
+            return "grant_missing"
+        if not time.monotonic() < min(current["deadline"], job["deadline"]):
+            return "deadline_expired"
+        if current.get("_grant") is not job.get("_grant"):
+            return "grant_replaced"
+        if not _same_grant(current, job):
+            return "grant_changed"
+        return None
+
+    def _authorized(self, job, log=None):
+        reason = self._authorization_failure(job)
+        if reason and log:
+            log("verify_skip", reason=reason)
+        return reason is None
 
     def _work(self, key, job):
         name = job["session_name"]
@@ -331,12 +349,12 @@ class AutoSync:
     def _identity(job):
         return dict(job, launch_op_id=job["vm_launch_op_id"])
 
-    def _receipt(self, job, state, **fields):
+    def _receipt(self, job, state, *, log=None, **fields):
         info = {k: job[k] for k in (*IDENTITY, "vm_launch_op_id", "job_id")}
         receipt = dict(info, state=state, **fields)
         name = job["session_name"]
         with self.lock:
-            if not self._authorized(job):
+            if not self._authorized(job, log):
                 return False
             if state == "verified":
                 # 计划绑定的成员根与产物目录是两个不同的 folder_id。前者只留在本地。
@@ -359,9 +377,7 @@ class AutoSync:
             if log:
                 log("verify_skip", reason="final_ok_false")
             return
-        if not self._authorized(job):
-            if log:
-                log("verify_skip", reason="unauthorized")
+        if not self._authorized(job, log):
             return
         if not (result.get("marker") == "SYNC_OUT_OK" and result.get("stage") == "ok"
                 and result.get("run_id") == job["instance_id"] and result.get("member_folder_id") == job["folder_id"]
@@ -380,9 +396,9 @@ class AutoSync:
                 if log:
                     log("verify_skip", reason="invalid_delivery")
                 return
-        saved = self._receipt(job, "verified", **{k: result[k] for k in ("final_gen", "folder_id", "generation")})
-        if log:
-            log("verified" if saved else "verify_skip", reason=None if saved else "unauthorized")
+        saved = self._receipt(job, "verified", log=log, **{k: result[k] for k in ("final_gen", "folder_id", "generation")})
+        if saved and log:
+            log("verified")
 
     def _discard_rejected(self, job, proof):
         name = job["session_name"]

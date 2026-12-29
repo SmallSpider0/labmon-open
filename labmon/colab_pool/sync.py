@@ -1,6 +1,7 @@
 """受限供给端心跳携带准备许可和交付回执。所有写入都沿用心跳的主节点事务。"""
 from __future__ import annotations
 
+import logging
 import secrets
 
 from .. import store as DB
@@ -41,49 +42,92 @@ def _owner_binding(conn, pid, fid, now):
     DB.colab_bump_gen(conn)
 
 
+def _assignment_plan(conn, pid, card, stage):
+    """仅已结束计算的交付可脱离队列。拼卡的物理租约当前槽可能已经改变。"""
+    jid, aid, sub = card["job_id"], card["attempt_id"], card["submitted_by"]
+    cold = card["state"] == "launching"
+    if cold:
+        row = conn.execute("""SELECT meta_json FROM colab_leases WHERE pool_id=? AND lease_id=?
+                              AND instance_id=? AND project=? AND holder=? AND state='active'""",
+                           (pid, card["lease_id"], card["instance_id"], card["project"], sub)).fetchone()
+    else:
+        row = conn.execute(f"""SELECT a.meta_json,a.job_id,a.status,l.attempt_id,a.host_id,({DB.COLAB_FINISHED})
+                              FROM colab_attempts a
+                              JOIN colab_leases l ON l.pool_id=a.pool_id AND l.host_id=a.host_id AND l.instance_id=a.instance_id
+                              WHERE a.pool_id=? AND a.attempt_id=? AND a.instance_id=? AND a.project=?
+                              AND a.submitted_by=? AND l.lease_id=?""",
+                           (pid, aid, card["instance_id"], card["project"], sub, card["lease_id"])).fetchone()
+    if not row:
+        return None, "identity_mismatch"
+    meta = _json_loads_dict(row[0])
+    plan = meta.get("drive_plan") or {}
+    if cold:
+        expected = "queued"
+        if meta.get("reserved_job_id") != jid:
+            return None, "identity_mismatch"
+    else:
+        _, linked_id, status, lease_attempt, host, finished = row
+        expected = "verify" if status == "unknown" else status
+        origin = meta.get("origin_job_id", linked_id)
+        if origin is None:
+            return None, "origin_job_missing"
+        # 旧版单槽由租约反查，拼卡已有独立槽绑定。旧尝试全部结束后可删回退。
+        lease = meta.get("origin_lease_id", meta.get("lease_id"))
+        same_lease = lease == card["lease_id"] if lease is not None else lease_attempt == aid
+        if type(origin) is not int or origin != jid or linked_id not in (None, jid) or not same_lease:
+            return None, "identity_mismatch"
+        if finished and card.get("compute_state") == "ended" and stage in ("finalizing", "pushing_out", "rescuing"):
+            from .leases import _card_matches_pool_lease_identity
+            if not _card_matches_pool_lease_identity(card, hid=host, iid=card["instance_id"], pl_aid=aid,
+                                                     pl_lid=card["lease_id"], pl_gen=meta.get("lease_gen"), upload=True):
+                return None, "identity_mismatch"
+            if (meta.get("drive_result") or {}).get("state") in ("expired", "confirmed", "not_started"):
+                return None, "job_state_ineligible"
+            return plan, None
+        if linked_id is None:
+            return None, "job_deleted"
+    job = conn.execute("SELECT status,current_attempt_id,project,submitted_by FROM colab_jobs WHERE pool_id=? AND job_id=?",
+                       (pid, jid)).fetchone()
+    if not job:
+        return None, "job_deleted"
+    if job[2] != card["project"] or job[3] != sub or job[1] != (None if cold else aid):
+        return None, "identity_mismatch"
+    if job[0] != expected or (stage == "preparing" and not cold and job[0] != "running"):
+        return None, "job_state_ineligible"
+    return plan, None
+
+
 def _assignment(conn, pid, card, shares, now):
-    if card.get("identity_conflict") or card.get("sync_mode") != "auto" or card["state"] in ("warm_idle", "releasing") or not card.get("attempt_id"):
-        return None
+    def reject(reason):
+        logging.getLogger(__name__).debug("同步未授权 reason=%s", reason)
+
+    if card.get("identity_conflict") or not card.get("attempt_id"):
+        return reject("identity_mismatch")
     stage = card.get("drive_stage", "running")
-    if card.get("result_state") == "confirmed" or stage == "confirmed":
-        return None
-    if (stage == "ready" and card["state"] == "start_pending" and not card.get("drive_verified")
-            and card.get("compute_state") not in ("running", "ended")):
-        return None
+    if (card.get("sync_mode") != "auto" or card["state"] in ("warm_idle", "releasing")
+            or card.get("result_state") == "confirmed" or stage in ("confirmed", "expired")
+            or (stage == "ready" and card["state"] == "start_pending" and not card.get("drive_verified")
+                and card.get("compute_state") not in ("running", "ended"))):
+        return reject("job_state_ineligible")
     sub = card["submitted_by"]
     if not _is_member_in_conn(conn, pid, sub):
-        return None
-    if card["state"] == "launching":
-        row = conn.execute("""SELECT l.meta_json,j.status,j.current_attempt_id FROM colab_leases l
-                              JOIN colab_jobs j ON j.pool_id=l.pool_id AND j.job_id=?
-                              WHERE l.pool_id=? AND l.lease_id=? AND l.instance_id=? AND l.project=?
-                              AND j.project=l.project AND l.holder=? AND j.submitted_by=l.holder""",
-                           (card["job_id"], pid, card["lease_id"], card["instance_id"], card["project"], sub)).fetchone()
-    else:
-        row = conn.execute("""SELECT a.meta_json,j.status,j.current_attempt_id FROM colab_attempts a
-                              JOIN colab_jobs j ON j.pool_id=a.pool_id AND j.job_id=a.job_id
-                              JOIN colab_leases l ON l.pool_id=a.pool_id AND l.host_id=a.host_id AND l.instance_id=a.instance_id
-                              WHERE a.pool_id=? AND a.attempt_id=? AND a.instance_id=? AND a.job_id=? AND a.project=?
-                              AND a.submitted_by=? AND j.submitted_by=a.submitted_by AND j.project=a.project AND l.lease_id=?""",
-                           (pid, card["attempt_id"], card["instance_id"], card["job_id"], card["project"], sub, card["lease_id"])).fetchone()
-    if not row:
-        return None
-    plan = _json_loads_dict(row[0]).get("drive_plan") or {}
+        return reject("member_revoked")
+    plan, reason = _assignment_plan(conn, pid, card, stage)
+    if plan is None:
+        return reject(reason)
     binding = shares.get(sub.lower())
-    if not DP.matches(plan, binding):
-        return None
+    if (plan.get("mode") != "auto" or not DP.matches(plan, binding)
+            or (stage == "preparing" and not DP.public_matches(plan, binding))):
+        return reject("binding_changed")
     if stage == "preparing":
-        if not DP.public_matches(plan, binding):
-            return None
-        if card.get("prepare_failed") or now >= card["prepare_until"] or _is_project_archived(card["project"]):
-            return None
-        if card["state"] == "launching":
-            if row[1] != "queued":
-                return None
-        elif card["state"] != "start_pending" or row[1] != "running" or row[2] != card["attempt_id"]:
-            return None
-    elif card["state"] == "launching" or now >= delivery_deadline(card):
-        return None
+        if now >= card["prepare_until"]:
+            return reject("deadline_expired")
+        if card["state"] not in ("launching", "start_pending") or card.get("prepare_failed") or _is_project_archived(card["project"]):
+            return reject("job_state_ineligible")
+    elif card["state"] == "launching":
+        return reject("job_state_ineligible")
+    elif now >= delivery_deadline(card):
+        return reject("deadline_expired")
     keys = DRIVE_KEYS + ("session_name", "submitted_by", "project", "job_name", "jobs_name", "origin_op_id",
                     "endpoint", "adopted", "attach_by", "assigned_at")
     job = {k: card.get(k) for k in keys}
