@@ -318,6 +318,21 @@ def _cmd_host_return(sub: str, rest: list[str]) -> int:
     return client.run("POST", f"/api/host/{sub}", {"id": a.id, "at": at, "now": bool(getattr(a, "now", False))}, admin=True, ap=ap)
 
 
+def _print_agent_guide(g: object) -> None:
+    if not isinstance(g, dict):
+        return
+    for prefix, platform in (("", "macOS / Linux"), ("win_", "Windows PowerShell")):
+        if cmd := g.get(prefix + "cli_install_cmd"):
+            print(f"  {platform} 已装 CLI，直接安装：\n{cmd}")
+    path = g.get("download_path") or "/api/client/agent.py"
+    print(f"  未装 CLI：用看板只读令牌设置 LABMON_TOKEN，从 {path} 下载独立脚本并安装（Python 3.8+）。")
+    for prefix, platform in (("", "macOS / Linux"), ("win_", "Windows PowerShell")):
+        if cmd := g.get(prefix + "download_install_cmd"):
+            print(f"  {platform}：\n{cmd}")
+        elif cmd := g.get(prefix + "install_cmd"):
+            print(f"  {platform}：先登录看板下载并保存为 ~/.local/share/labmon/labmon_agent.py，再运行：\n{cmd}")
+
+
 def _cmd_host_save(sub: str, rest: list[str]) -> int:
     ap = argparse.ArgumentParser(prog=f"labmon host {sub}", description="新增或修改外部主机（支持入站 SSH 零私钥上传或出站 HTTPS Agent）")
     ap.add_argument("id", help="主机 id（小写字母/数字/-/_，如 ext-4090）")
@@ -392,12 +407,7 @@ def _cmd_host_save(sub: str, rest: list[str]) -> int:
         print(f"  目标机一行授权命令：\n    {r.get('auth_cmd')}")
     if r.get("agent_token"):
         print(f"  一次性 Agent 主机令牌（仅显示这一次，请妥善保存）：\n    {r['agent_token']}")
-    if isinstance(r.get("agent_guide"), dict):
-        g = r["agent_guide"]
-        if g.get("install_cmd"):
-            print(f"  目标机常驻安装命令（macOS / Linux）：\n    {g['install_cmd']}")
-        if g.get("win_install_cmd"):
-            print(f"  目标机常驻安装命令（Windows PowerShell）：\n    {g['win_install_cmd']}")
+    _print_agent_guide(r.get("agent_guide"))
     return 0
 
 
@@ -415,12 +425,7 @@ def _cmd_host_token(rest: list[str]) -> int:
         print(f"  一次性 Agent 主机令牌（仅显示这一次）：\n    {r['agent_token']}")
     elif isinstance(r.get("token_info"), dict):
         print(f"  当前令牌前缀：{r['token_info'].get('prefix') or '-'}…（明文不落盘，如需重新获取请加 --rotate）")
-    if isinstance(r.get("agent_guide"), dict):
-        g = r["agent_guide"]
-        if g.get("install_cmd"):
-            print(f"  目标机常驻安装命令（macOS / Linux）：\n    {g['install_cmd']}")
-        if g.get("win_install_cmd"):
-            print(f"  目标机常驻安装命令（Windows PowerShell）：\n    {g['win_install_cmd']}")
+    _print_agent_guide(r.get("agent_guide"))
     return 0
 
 
@@ -1946,7 +1951,7 @@ def _main_parser() -> argparse.ArgumentParser:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-V", "--version", action="version", version=f"labmon {dist.version()}", help=i18n.cli("version"))
     # pause 等临时指令、borrow、user、server、secret、backup、login、url、update、skill、status、disk、records 有自己的参数解析（上面先截走），列在这里只为 --help 能看到
-    ap.add_argument("cmd", choices=["collect", "render", "check", "serve", "wait", "service", "host", "worker", "queue", "pool", "project", "fleet", "notify", "tell", "hostcheck", *OVR, "borrow", "user",
+    ap.add_argument("cmd", choices=["collect", "render", "check", "serve", "wait", "service", "host", "agent", "worker", "queue", "pool", "project", "fleet", "notify", "tell", "hostcheck", *OVR, "borrow", "user",
                                     "server", "secret", "backup", "login", "url", "update", "skill", "escalate", "report", "colab", "announce", *READS],
                     help=i18n.cli("commands"))
     ap.add_argument("sub", nargs="?", choices=["install", "add", "status", "restart", "stop", "list", "return", "restore", "start", "rm", "init", "limit", "probe", "boot", "import", "fit", "clean", "reset-hist",
@@ -2216,6 +2221,9 @@ def _dispatch(argv: list[str]) -> int:
         ap = argparse.ArgumentParser(prog="labmon project list", description=i18n.cli("projects"))
         ap.add_argument("--json", action="store_true", help=i18n.cli("project_json"))
         return client.run("GET", "/api/projects", as_json=ap.parse_args(argv[2:]).json)
+    if argv[:1] == ["agent"]:
+        from . import labmon_agent
+        return labmon_agent.main(argv[1:])
     if argv[:1] == ["host"]:
         return cmd_host(argv[1:])
     if argv[:1] == ["hosts"]:

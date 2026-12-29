@@ -5002,16 +5002,18 @@ def _norm_python_arg(py_arg: str) -> str:
     return raw
 
 
-def _win_dist_root() -> str:
-    """Windows 客户端安装根目录（与 labmon.dist._data_root 同口径）。"""
+def _dist_root() -> str:
+    """客户端安装根目录（与 labmon.dist._data_root 同口径）。"""
     if os.environ.get("XDG_DATA_HOME"):
         return _expand(os.path.join(os.environ["XDG_DATA_HOME"], "labmon"))
+    if sys.platform != "win32":
+        return _expand("~/.local/share/labmon")
     base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
     return _expand(os.path.join(base, "labmon"))
 
 
 def _win_launcher_path(host_id: str) -> str:
-    return os.path.join(_win_dist_root(), "agent-launcher-%s.py" % host_id)
+    return os.path.join(_dist_root(), "agent-launcher-%s.py" % host_id)
 
 
 def _stable_agent_script_path() -> str:
@@ -5023,7 +5025,9 @@ def _win_task_name(host_id: str) -> str:
 
 
 def _is_in_dist_versions(script_path: str, dist_root: Optional[str] = None) -> bool:
-    root = dist_root or _win_dist_root()
+    root = dist_root or _dist_root()
+    if sys.platform != "win32":
+        return os.path.abspath(script_path).startswith(os.path.abspath(os.path.join(root, "versions")) + os.sep)
     ver_dir = os.path.abspath(os.path.join(root, "versions")).replace("\\", "/").rstrip("/").lower() + "/"
     scr = os.path.abspath(script_path).replace("\\", "/").lower()
     return scr.startswith(ver_dir)
@@ -5540,7 +5544,13 @@ def _install_service(args: argparse.Namespace) -> int:
     log_parent = os.path.dirname(log_file)
     if log_parent:
         os.makedirs(log_parent, exist_ok=True)
-    argv = [py, script] + list(run_args)
+    dist_root = _dist_root()
+    in_dist = _is_in_dist_versions(script, dist_root)
+    entry = [py, script]
+    if in_dist and (sys.platform == "darwin" or sys.platform.startswith("linux")):
+        # 保留安装器切换的软链，不能解析到随更新清理的旧版 venv。
+        entry = [os.path.join(dist_root, "bin", "labmon"), "agent"]
+    argv = entry + run_args
 
     if sys.platform == "darwin":
         label = "com.labmon.agent.%s" % hid
@@ -5598,10 +5608,8 @@ def _install_service(args: argparse.Namespace) -> int:
     if sys.platform == "win32":
         task_name = _win_task_name(hid)
         at_startup = bool(getattr(args, "at_startup", False))
-        dist_root = _win_dist_root()
         dist_bin = os.path.join(dist_root, "bin")
         stable_script = _stable_agent_script_path()
-        in_dist = _is_in_dist_versions(script, dist_root)
         if in_dist:
             launcher = _win_launcher_path(hid)
             _write_atomic(launcher, _build_win_launcher_source(dist_bin, stable_script))
@@ -5643,6 +5651,28 @@ def _install_service(args: argparse.Namespace) -> int:
 
     print("[labmon-agent] 当前平台（%s）请使用对应平台任务计划运行：%s" % (sys.platform, " ".join(argv)))
     return 0
+
+
+def _service_status(host: str) -> int:
+    hid = _validate_host_id(host)
+    if sys.platform == "win32":
+        rc, out, err = _win_task(_win_task_name(hid), "/Query")
+        print((out or err).strip())
+        return rc
+    if sys.platform == "darwin":
+        cmd = ["launchctl", "print", "gui/%d/com.labmon.agent.%s" % (os.getuid(), hid)]
+    elif sys.platform.startswith("linux"):
+        cmd = ["systemctl", "--user", "is-active", "labmon-agent-%s.service" % hid]
+    else:
+        print("当前平台不支持查询 Agent 服务")
+        return 1
+    result = _run_child(cmd)
+    out = result.stdout.strip()
+    if sys.platform == "darwin":
+        # launchctl 完整输出含环境变量，只显示服务状态。
+        out = next((line.strip() for line in out.splitlines() if line.strip().startswith("state = ")), "")
+    print(out or result.stderr.strip() or "未查到服务状态")
+    return result.returncode
 
 
 def _uninstall_service(args: argparse.Namespace) -> int:
@@ -5721,6 +5751,8 @@ def main(argv: Optional[List[str]] = None, *, ephemeral_cls=EphemeralAgent) -> i
         elif name == "install":
             p.add_argument("--at-startup", action="store_true", help="仅 Windows：注册当前用户 S4U 开机自启任务（无人登录也可自启，需以管理员身份运行）")
 
+    status = sub.add_parser("status", help="查询本机 Agent 服务状态")
+    status.add_argument("--host", required=True, help="host_id")
     p_un = sub.add_parser("uninstall", help="卸载本机常驻 Agent 服务并清理令牌文件")
     p_un.add_argument("--host", required=True, help="host_id")
 
@@ -5733,11 +5765,13 @@ def main(argv: Optional[List[str]] = None, *, ephemeral_cls=EphemeralAgent) -> i
 
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     # 兼容 Windows 计划任务脚本（tools/win/install-worker-task.ps1）省略 run 子命令直接传 --host/--server 的写法
-    if raw_argv and raw_argv[0] not in ("run", "install", "uninstall", "ephemeral", "-h", "--help"):
+    if raw_argv and raw_argv[0] not in ("run", "install", "uninstall", "status", "ephemeral", "-h", "--help"):
         raw_argv = ["run"] + raw_argv
     args = ap.parse_args(raw_argv)
     if args.cmd == "install":
         return _install_service(args)
+    if args.cmd == "status":
+        return _service_status(args.host)
     if args.cmd == "uninstall":
         return _uninstall_service(args)
     if args.cmd == "ephemeral":

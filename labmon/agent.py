@@ -354,17 +354,6 @@ def auth(headers: Message | Mapping[str, str], *, t: float | None = None, sync_o
     )
 
 
-def bootstrap_cmd(hid: str, *, token: str | None = None, base_url: str | None = None) -> str:
-    """生成给用户复制的免 SSH Agent 启动/安装引导命令（不把令牌写死进常驻命令行参数）。"""
-    url = (base_url or "https://<看板地址>").rstrip("/")
-    tok_val = token or "<主机Agent令牌>"
-    return (
-        f"export LABMON_AGENT_TOKEN='{tok_val}' && "
-        f"curl -fsSL '{url}/api/client/agent.py' -H \"Authorization: Bearer <你的read令牌>\" -o ~/.local/bin/labmon_agent.py || "
-        f"python3 -m labmon.labmon_agent install --url '{url}' --host '{hid}'"
-    )
-
-
 def _sh_quote(val: str) -> str:
     return "'" + str(val).replace("'", "'\\''") + "'"
 
@@ -374,22 +363,42 @@ def _ps_quote(val: str) -> str:
 
 
 def start_guide(hid: str, *, token: str | None = None, base_url: str | None = None) -> dict:
-    """返回结构化接入指引：前台测试命令与常驻安装命令（macOS launchd / Linux systemd / Windows Task Scheduler）。"""
+    """已装 CLI 优先，独立下载需看板读令牌。保留旧版已下载脚本的命令。"""
     url = (base_url or "https://<看板地址>").rstrip("/")
-    tok_placeholder = token or "<主机Agent令牌>"
-    env_line = f"export LABMON_AGENT_TOKEN={_sh_quote(tok_placeholder)}"
-    run_cmd = f"{env_line}\npython3 ~/.local/share/labmon/labmon_agent.py run --url {_sh_quote(url)} --host {_sh_quote(hid)}"
-    install_cmd = f"{env_line}\npython3 ~/.local/share/labmon/labmon_agent.py install --url {_sh_quote(url)} --host {_sh_quote(hid)}"
-    win_env_line = f"$env:LABMON_AGENT_TOKEN={_ps_quote(tok_placeholder)}"
-    win_run_cmd = f'{win_env_line}\npython "$HOME\\.local\\share\\labmon\\labmon_agent.py" run --url {_ps_quote(url)} --host {_ps_quote(hid)}'
-    win_install_cmd = f'{win_env_line}\npython "$HOME\\.local\\share\\labmon\\labmon_agent.py" install --url {_ps_quote(url)} --host {_ps_quote(hid)}'
-    return {
-        "run_cmd": run_cmd,
-        "install_cmd": install_cmd,
-        "win_run_cmd": win_run_cmd,
-        "win_install_cmd": win_install_cmd,
-        "download_path": "/api/client/agent.py",
-    }
+    tok = token or "<主机Agent令牌>"
+    path = "/api/client/agent.py"
+    guide = {"download_path": path}
+    for prefix, quote, env, script in (
+        ("", _sh_quote, "export LABMON_AGENT_TOKEN=", "python3 ~/.local/share/labmon/labmon_agent.py"),
+        ("win_", _ps_quote, "$env:LABMON_AGENT_TOKEN=", r'python "$HOME\.local\share\labmon\labmon_agent.py"'),
+    ):
+        args = f"--url {quote(url)} --host {quote(hid)}"
+        for action in ("install", "run"):
+            tail = f"{action} {args}"
+            guide[f"{prefix}{action}_cmd"] = f"{env}{quote(tok)}\n{script} {tail}"
+            guide[f"{prefix}cli_{action}_cmd"] = f"{env}{quote(tok)}\nlabmon agent {tail}"
+
+    download = url + path
+    guide["download_install_cmd"] = (
+        '(\n: "${LABMON_TOKEN:?请先设置看板只读令牌}" &&\n'
+        'mkdir -p ~/.local/share/labmon &&\n'
+        'code=$(printf "Authorization: Bearer %s\\n" "$LABMON_TOKEN" |\n'
+        'curl -fSs -H @- -w "%{http_code}" -o ~/.local/share/labmon/labmon_agent.py.tmp '
+        f'{_sh_quote(download)}) && [ "$code" = 200 ] &&\n'
+        'mv ~/.local/share/labmon/labmon_agent.py.tmp ~/.local/share/labmon/labmon_agent.py &&\n'
+        + "{\n" + guide["install_cmd"] + "\n}\n)"
+    )
+    guide["win_download_install_cmd"] = (
+        '& {\n$ErrorActionPreference = "Stop"\n'
+        'if (!$env:LABMON_TOKEN) { throw "请先设置看板只读令牌" }\n'
+        '$dir = "$HOME\\.local\\share\\labmon"\n'
+        'New-Item -ItemType Directory -Force -Path $dir | Out-Null\n'
+        f'Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -Uri {_ps_quote(download)} '
+        '-Headers @{Authorization="Bearer $env:LABMON_TOKEN"} -OutFile "$dir\\labmon_agent.py.tmp"\n'
+        'Move-Item -Force "$dir\\labmon_agent.py.tmp" "$dir\\labmon_agent.py"\n'
+        + guide["win_install_cmd"] + "\n}"
+    )
+    return guide
 
 
 # ---------------- 磁盘状态与按 state_dir() 隔离的运行时通道 ----------------
