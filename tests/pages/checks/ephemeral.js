@@ -1218,21 +1218,42 @@ module.exports = function register(ctx) {
     has(hEdit, "labmon colab host run --pool colab:boss", "供给端启动命令须为真实 CLI 命令 labmon colab host run --pool");
     ok(!hEdit.includes("colab provider run"), "严禁出现不存在的 labmon colab provider run 命令");
     has(hEdit, "轮换供给端令牌", "configured=true 时按钮应为轮换供给端令牌");
+    has(hEdit, "Ultra 2000 CU", "订阅预设应包含 Ultra 2000 CU");
+    has(hEdit, "90 天滚存", "订阅有效期模式应含 90 天滚存选项");
+    has(hEdit, "按月重置", "订阅有效期模式应含按月重置选项");
+    ok(!hEdit.includes("<select"), "设置抽屉不得使用原生 select");
     ok(run(C, 'CED.form.require_drive_sync === true && CED.form.expire_at === ""'),
       "effective_require_drive_sync=true 应真实勾选；无手填 expire_at 时保持空串不塞时间戳");
     // 订阅只填一半时应拦截报错且保留草稿不清空
     run(C, 'CED.form.sub_grant_day = "15"; CED.form.sub_monthly_cu = ""; colabEditAct("save")');
     ok(run(C, 'Boolean(CED.err && CED.err.includes("同时填写"))'), "订阅只填发放日不填月赠额应拦截报错");
     ok(run(C, 'CED.form.sub_grant_day === "15"'), "校验报错后应保留表单草稿");
-    // 非法发放日拦截
+    // 点选 Ultra 2000 CU 预设自动填入 monthly_cu=2000 与 expiry_mode="monthly"
+    run(C, 'colabEditAct("sub-preset", {cu: "2000", expiryMode: "monthly"})');
+    ok(run(C, 'CED.form.sub_monthly_cu === "2000" && CED.form.sub_expiry_mode === "monthly"'),
+      "Ultra 2000 CU 预设应同时填入 2000 与按月重置");
+    // 切回 90d 并测非法发放日拦截
+    run(C, 'colabEditAct("sub-expiry-mode", {v: "90d"})');
+    ok(run(C, 'CED.form.sub_expiry_mode === "90d"'), "分段开关应能切回 90d");
     run(C, 'CED.form.sub_grant_day = "35"; CED.form.sub_monthly_cu = "500"; colabEditAct("save")');
     ok(run(C, 'Boolean(CED.err && CED.err.includes("1–31"))'), "非法发放日 35 应拦截报错");
-    // 恢复订阅并改并发上限 + 显式取消 Drive 同步 -> 有订阅无手填 expire_at 不误报错，只提交脏字段
-    run(C, 'CED.form.sub_grant_day = "15"; CED.form.sub_monthly_cu = "500"; CED.form.max_concurrent = "4"; CED.form.require_drive_sync = false');
+    // 切到按月重置且仅填发放日允许提交订阅（不强求填 monthly_cu）
+    run(C, 'colabEditAct("sub-expiry-mode", {v: "monthly"}); CED.form.sub_grant_day = "15"; CED.form.sub_monthly_cu = ""');
+    await run(C, 'colabEditAct("save")');
+    const subCall = calls.find(([u, b]) => u === "api/ephemeral/colab" && b?.subscription);
+    ok(subCall && subCall[1].subscription.expiry_mode === "monthly" && subCall[1].subscription.monthly_cu === null,
+      "按月重置允许仅填 grant_day 并透传 expiry_mode=monthly：" + JSON.stringify(subCall));
+    // 恢复订阅并改并发上限 + 显式取消 Drive 同步 -> 仅提交实际修改的脏字段
+    run(C, 'CED.form.sub_grant_day = "15"; CED.form.sub_monthly_cu = "500"; CED.form.sub_expiry_mode = "90d"; CED.form.max_concurrent = "4"; CED.form.require_drive_sync = false');
     await run(C, 'colabEditAct("save")');
     const cfgCall = calls.find(([u]) => u === "api/colab/pools/colab:boss/config");
     ok(cfgCall && cfgCall[1].max_concurrent === 4 && cfgCall[1].require_drive_sync === false && Object.keys(cfgCall[1]).length === 2,
       "编辑保存应仅提交实际修改的脏字段（含显式关闭 require_drive_sync）：" + JSON.stringify(cfgCall));
+    // 确认按月重置批次文案显示「重置」而非「到期」
+    const monthlyLots = run(C, 'colabLotsHtml({lots: [{cu: 1500, exp: 1893456000, exp_date: "2030-01-01", pre: false, sub: true, grant_date: "2029-12-01", expiry_mode: "monthly"}], showSingle: true}, 1892592000)');
+    has(monthlyLots, "2030-01-01 重置", "按月重置批次应显示重置而非到期");
+    const monthlyTip = run(C, 'colabExpireInfo(null, 1892592000, {cu: 1500, exp_date: "2030-01-01", pre: false, sub: true, grant_date: "2029-12-01", expiry_mode: "monthly"}).text');
+    has(monthlyTip, "2030-01-01 重置", "按月重置到期提醒应显示重置而非到期");
     // 令牌轮换应走 rotate（读 configured=true）
     for (const [act, action] of [["tok-issue", "rotate"], ["tok-revoke", "revoke"]]) {
       await run(C, `colabEditAct("${act}")`);

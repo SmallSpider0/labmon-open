@@ -9,9 +9,10 @@ from dataclasses import dataclass, field
 from .. import lease as LS
 from .. import store as DB
 from .. import util
+from ..records import log_events
 
 from .model import (
-    POOL_CU_LIMITS, INFLIGHT_GRAB_STATES, CU_LEDGER_NOTE, CU_UNIT_SCALE, DEFAULT_IDLE_RELEASE_S, DEFAULT_TIMEOUT_MIN, USER_ID_RE,
+    ColabPoolError, POOL_CU_LIMITS, INFLIGHT_GRAB_STATES, CU_LEDGER_NOTE, CU_UNIT_SCALE, DEFAULT_IDLE_RELEASE_S, DEFAULT_TIMEOUT_MIN, USER_ID_RE,
     _ACCEL_CANON, _UNSET_BAL, _canonical_user, _cu_grant_tol, _json_dumps, _json_loads_dict, _mapping_or_empty,
     _norm_colab_grab, _provider_row, _sync_pstate_drive_views, _write_provider_state_in_tx, colab_pool_id,
     normalize_drive_summary,
@@ -714,7 +715,15 @@ def _merge_provider_metrics(
             continue
         if skip_stale_metrics and k in ("rate", "active", "active_at"):
             continue
-        if k == "drive_summary":
+        if k == "subscription":
+            from .. import ephemeral as EP
+            old = cur_ps.get(k)
+            raw = {**old, **v} if isinstance(old, dict) and isinstance(v, dict) else v
+            try:
+                merged[k] = EP._norm_subscription(raw, compact=True)
+            except EP.EphemeralError as exc:
+                raise ColabPoolError(exc.code, exc.msg) from exc
+        elif k == "drive_summary":
             if v is not None:
                 merged["drive_summary"] = normalize_drive_summary(v, members, at=now, owner=owner)
             else:
@@ -814,7 +823,11 @@ def save_provider_state(
         skip_stale_metrics = _merge_provider_metrics(now, cur_ps, req_t, explicit_updated, src, is_older_sample, merged, members, canon_owner)
 
         # 仅在有效推进高水位的余额变化时同步推进 FIFO 账本（与按人拆账共享同一有效余额样本）
-        if balance_settled and fifo_fn is not None:
+        from .. import ephemeral as EP
+        reset = balance_settled and settle_t0 is not None and EP.apply_monthly_reset(merged, cur_hwm_bal, cur_rate, settle_t0, req_t)
+        if reset:
+            delta_cu = 0.0
+        elif balance_settled and fifo_fn is not None:
             fifo_fn(
                 merged,
                 float(cur_hwm_bal) if isinstance(cur_hwm_bal, (int, float)) else None,
@@ -871,6 +884,8 @@ def save_provider_state(
         if balance_settled:
             _refresh_provisional_in_tx(conn, pid, req_t, cache=cache)
         DB.colab_bump_gen(conn, kind="balance")
+    if reset:
+        log_events([{"kind": "pool", "host": pid, "msg": "Colab 余额按月重置，本次差额未计入消费"}], req_t)
     return synced_ps
 
 
@@ -1237,7 +1252,7 @@ class _QueueBudget:
     held: dict[str, float] = field(default_factory=dict)
     replaceable: dict[int, float] = field(default_factory=dict)
 
-    def total(self, grab, exclude_task_ids=frozenset()):
+    def total(self, grab, exclude_task_ids: set[str] | frozenset[str] = frozenset()):
         return round(_with_grab_reservations(sum(self.held.values()), grab, exclude_task_ids) + self.provisional, 6)
 
     def bound(self, grab, host, amount, *, append):

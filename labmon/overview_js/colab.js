@@ -2545,7 +2545,7 @@ function colabCompactResBars(p, liveEntries, now) {
   const nextLot = p.next_lot || (Array.isArray(p.lots) ? p.lots[0] : null) || null;
   const exp = colabExpireFor({expire_at: p.expire_at, effective_expire_at: p.effective_expire_at, lots: p.lots, next_lot: p.next_lot, pre_open: p.pre_open}, now);
   const cuLow = bal != null && (bal < 10 || cuFloorHit || (rate && bal / rate < 24));
-  const cuExpTxt = nextLot?.exp_date ? t("colab.res_exp_date", {date: nextLot.exp_date}) : (exp ? exp.text : "");
+  const cuExpTxt = nextLot?.exp_date ? t(nextLot.expiry_mode === "monthly" ? "colab.res_reset_date" : "colab.res_exp_date", {date: nextLot.exp_date}) : (exp ? exp.text : "");
   const cuShort = bal != null
     ? `${fmtCu(bal)} CU${rate ? ` · ${fmtCu(rate)}/h` : ""}${stale ? t("colab.res_stale") : (cuExpTxt ? ` · ${cuExpTxt}` : "")}${cuFloorHit ? ` · ${t("colab.res_cu_floor_short")}` : ""}`
     : t("colab.res_unsynced");
@@ -6091,6 +6091,7 @@ function colabEditInit(pid, section = "") {
     sub_grant_day: sub.grant_day != null ? String(sub.grant_day) : "",
     sub_monthly_cu: sub.monthly_cu != null ? String(sub.monthly_cu) : "",
     sub_start_date: String(sub.start_date || ""),
+    sub_expiry_mode: sub.expiry_mode === "monthly" ? "monthly" : "90d",
   };
   const preMembers = D?._colab_members?.[pid] || null;
   const isObs = colabIsObserver(p);
@@ -6838,13 +6839,22 @@ function colabEditDrawer(pid, section = "") {
   const pubSec = colabPublicSec(st, p, owner, isOwner, canEditWeights);
 
   const showManualExp = p?.pre_open !== false;
+  const subMode = f.sub_expiry_mode === "monthly" ? "monthly" : "90d";
   const subSec = isOwner ? `<section class="card"><div class="chd wrap"><b>${esc(t("colab.ed_sub_title"))}</b><span class="sp"></span>
-      <span class="colab-sub-presets sm"><span class="mut">${esc(t("colab.ed_sub_quick"))}</span><button type="button" class="btn mini-btn" data-ced="sub-preset" data-cu="100"${dis}>Pro 100 CU</button><button type="button" class="btn mini-btn" data-ced="sub-preset" data-cu="500"${dis}>Pro+ 500 CU</button></span>
+      <span class="colab-sub-presets sm"><span class="mut">${esc(t("colab.ed_sub_quick"))}</span><button type="button" class="btn mini-btn" data-ced="sub-preset" data-cu="100"${dis}>Pro 100 CU</button><button type="button" class="btn mini-btn" data-ced="sub-preset" data-cu="500"${dis}>Pro+ 500 CU</button><button type="button" class="btn mini-btn" data-ced="sub-preset" data-cu="2000" data-expiry-mode="monthly"${dis}>Ultra 2000 CU</button></span>
     </div>
     <div class="sm mut">${esc(t("colab.ed_sub_hint"))}</div>
+    <div class="colab-adv-sec" style="margin-top:8px">
+      <div class="colab-adv-sec-hd"><span class="colab-field-lbl">${esc(t("colab.ed_sub_mode_lbl"))}</span></div>
+      <div class="seg form-seg" role="radiogroup" aria-label="${esc(t("colab.ed_sub_mode_lbl"))}">${[["90d", "colab.ed_sub_mode_90d"], ["monthly", "colab.ed_sub_mode_monthly"]].map(([k, key]) => {
+        const on = subMode === k;
+        return `<button type="button" role="radio" aria-checked="${on}" class="${on ? "on" : ""}" data-ced="sub-expiry-mode" data-v="${k}"${dis}>${esc(t(key))}</button>`;
+      }).join("")}</div>
+      <span class="sm mut">${esc(t(subMode === "monthly" ? "colab.ed_sub_mode_monthly_hint" : "colab.ed_sub_mode_90d_hint"))}</span>
+    </div>
     <div class="aform">
       <label>${esc(t("colab.ed_sub_day_lbl"))}<input class="ain" type="number" min="1" max="31" step="1" data-cedf="sub_grant_day" value="${esc(f.sub_grant_day)}" placeholder="${esc(t("colab.ed_sub_day_ph"))}"${dis}></label>
-      <label>${esc(t("colab.ed_sub_cu_lbl"))}<input class="ain" type="number" min="0.01" max="100000" step="any" data-cedf="sub_monthly_cu" value="${esc(f.sub_monthly_cu)}" placeholder="${esc(t("colab.ed_sub_cu_ph"))}"${dis}></label>
+      <label>${esc(t(subMode === "monthly" ? "colab.ed_sub_cu_lbl_opt" : "colab.ed_sub_cu_lbl"))}<input class="ain" type="number" min="0.01" max="100000" step="any" data-cedf="sub_monthly_cu" value="${esc(f.sub_monthly_cu)}" placeholder="${esc(t("colab.ed_sub_cu_ph"))}"${dis}></label>
       <label>${esc(t("colab.ed_sub_start_lbl"))}<input class="ain" type="date" data-cedf="sub_start_date" value="${esc(f.sub_start_date)}"${dis}></label>
       ${showManualExp ? `<label>${esc(p?.subscription ? t("colab.ed_sub_exp_extra") : t("colab.ed_sub_exp_pre"))}<input class="ain" type="date" data-cedf="expire_at" value="${esc(f.expire_at)}"${dis}></label>` : ""}
     </div>
@@ -7107,18 +7117,26 @@ function colabValidateEditForm(st) {
   const gdStr = String(f.sub_grant_day ?? "").trim();
   const mcuStr = String(f.sub_monthly_cu ?? "").trim();
   const startStr = String(f.sub_start_date ?? "").trim();
-  if ((gdStr || mcuStr || startStr) && !(gdStr && mcuStr)) {
+  const expMode = f.sub_expiry_mode === "monthly" ? "monthly" : "90d";
+  const origExpMode = orig.sub_expiry_mode === "monthly" ? "monthly" : "90d";
+  if (expMode === "monthly") {
+    if ((mcuStr || startStr) && !gdStr) return {err: t("colab.val_sub_day_req")};
+  } else if ((gdStr || mcuStr || startStr) && !(gdStr && mcuStr)) {
     return {err: t("colab.val_sub_pair")};
   }
   /** @type {Record<string, any>} */
   const subPatch = {};
-  if (gdStr && mcuStr) {
-    const gd = Number(gdStr), mcu = Number(mcuStr);
+  if (gdStr && (mcuStr || expMode === "monthly")) {
+    const gd = Number(gdStr);
     if (!/^\d+$/.test(gdStr) || !Number.isInteger(gd) || gd < 1 || gd > 31) return {err: t("colab.val_sub_day")};
-    if (!Number.isFinite(mcu) || mcu < 0.01 || mcu > 100000) return {err: t("colab.val_sub_cu")};
+    let mcu = null;
+    if (mcuStr) {
+      mcu = Number(mcuStr);
+      if (!Number.isFinite(mcu) || mcu < 0.01 || mcu > 100000) return {err: t("colab.val_sub_cu")};
+    }
     if (startStr && !/^\d{4}-\d{2}-\d{2}$/.test(startStr)) return {err: t("colab.val_sub_start")};
-    if (gdStr !== orig.sub_grant_day || mcuStr !== orig.sub_monthly_cu || startStr !== orig.sub_start_date) {
-      subPatch.subscription = {grant_day: gd, monthly_cu: mcu, start_date: startStr || null};
+    if (gdStr !== orig.sub_grant_day || mcuStr !== orig.sub_monthly_cu || startStr !== orig.sub_start_date || expMode !== origExpMode) {
+      subPatch.subscription = {grant_day: gd, monthly_cu: mcu, start_date: startStr || null, expiry_mode: expMode};
     }
   } else if (orig.sub_grant_day) {
     subPatch.subscription = null;
@@ -7233,7 +7251,7 @@ async function colabSave(st) {
     }
     if (hasSub) {
       await colabPost("api/ephemeral/colab", subPatch, t("colab.act_save_sub"));
-      for (const key of ["sub_grant_day", "sub_monthly_cu", "sub_start_date", "expire_at"]) st.origForm[key] = form[key];
+      for (const key of ["sub_grant_day", "sub_monthly_cu", "sub_start_date", "sub_expiry_mode", "expire_at"]) st.origForm[key] = form[key];
       done.push(t("colab.done_sub"));
     }
     st.note = t("colab.msg_cfg_saved");
@@ -7286,8 +7304,14 @@ async function colabEditAct(act, d = {}) {
     f.pack_policy = /** @type {ColabPackPolicy} */ (d.v);
     return render(false);
   }
+  if (act === "sub-expiry-mode" && (d.v === "90d" || d.v === "monthly")) {
+    if (!LIVE || !isOwner) return;
+    f.sub_expiry_mode = d.v;
+    return render(false);
+  }
   if (act === "sub-preset" && d.cu) {
     f.sub_monthly_cu = String(d.cu);
+    if (d.expiryMode === "monthly" || d.expiryMode === "90d") f.sub_expiry_mode = d.expiryMode;
     return render(false);
   }
   if (act === "pwe" && d.u) {

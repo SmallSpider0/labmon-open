@@ -1958,15 +1958,18 @@ function colabExpireInfo(expireAt, nowSec, lot) {
   if (!m) return null;
   const target = new Date(+m[1], +m[2] - 1, +m[3], 23, 59, 59).getTime() / 1000;
   const days = Math.floor((target - (nowSec || Date.now() / 1000)) / 86400);
-  const what = lot ? t(lot.sub ? "common.cu_lot_sub" : "common.cu_lot_est", {cu: lot.cu}) : "";
+  const isMonthly = !!(lot && lot.sub && lot.expiry_mode === "monthly");
+  const what = lot ? t(lot.sub ? (isMonthly ? "common.cu_lot_monthly" : "common.cu_lot_sub") : "common.cu_lot_est", {cu: lot.cu}) : "";
   const src = lot && lot.sub
-    ? (lot.grant_date ? t("common.cu_tip_sub_dt", {dt: lot.grant_date}) : t("common.cu_tip_sub"))
+    ? (isMonthly
+        ? (lot.grant_date ? t("common.cu_tip_monthly_dt", {dt: lot.grant_date}) : t("common.cu_tip_monthly"))
+        : (lot.grant_date ? t("common.cu_tip_sub_dt", {dt: lot.grant_date}) : t("common.cu_tip_sub")))
     : (lot && !lot.pre ? t("common.cu_tip_inferred") : t(lot ? "common.cu_tip_pre" : "common.cu_tip_manual"));
   const tipText = `${src}${langResolved() === "en" ? ": " : "："}${expireAt}`;
-  if (days < 0) return {text: t("common.cu_expired", {what, d: -days, dt: expireAt}), level: "bad", tip: tipText};
-  if (days === 0) return {text: t("common.cu_today", {what, dt: expireAt}), level: "bad", tip: tipText};
-  if (days <= 3) return {text: t("common.cu_soon", {what, d: days, dt: expireAt}), level: "warn", tip: tipText};
-  return {text: lot ? t("common.cu_ok_lot", {what, dt: expireAt, d: days}) : t("common.cu_ok_manual", {dt: expireAt, d: days}), level: null, tip: tipText};
+  if (days < 0) return {text: t(isMonthly ? "common.cu_reset_past" : "common.cu_expired", {what, d: -days, dt: expireAt}), level: "bad", tip: tipText};
+  if (days === 0) return {text: t(isMonthly ? "common.cu_reset_today" : "common.cu_today", {what, dt: expireAt}), level: "bad", tip: tipText};
+  if (days <= 3) return {text: t(isMonthly ? "common.cu_reset_soon" : "common.cu_soon", {what, d: days, dt: expireAt}), level: "warn", tip: tipText};
+  return {text: lot ? t(isMonthly ? "common.cu_ok_monthly" : "common.cu_ok_lot", {what, dt: expireAt, d: days}) : t("common.cu_ok_manual", {dt: expireAt, d: days}), level: null, tip: tipText};
 }
 /**
  * 个人 Colab 同步快照过时提示（#520/#1283）：判定只在服务端 ephemeral.colab_sync_stale，

@@ -936,7 +936,7 @@ export interface ColabPoolItem {
   expire_at?: string | number | null;
   effective_expire_at?: string | number | null;
   pre_open?: boolean | null;
-  subscription?: Readonly<{grant_day?: number; monthly_cu?: number; start_date?: string | null}> | null;
+  subscription?: Readonly<{grant_day?: number; monthly_cu?: number | null; expiry_mode?: "90d" | "monthly"; start_date?: string | null}> | null;
   lots?: readonly Readonly<Record<string, unknown>>[];
   next_lot?: Readonly<Record<string, unknown>> | null;
   provider_online?: boolean;
