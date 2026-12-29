@@ -257,11 +257,11 @@ def child_slot_env(env):
     return _child_env(env, _CPU)
 
 
-def node_env_with_heap_limit(env=None):
+def node_env_with_heap_limit(env=None, *, default_mb: int = 1536):
     result = _child_env(os.environ if env is None else env, _NODE)
     if _enabled(os.environ) and _enabled(result):
         options = result.get("NODE_OPTIONS", "")
         if not re.search(r"(?<!\S)--max-old-space-size(?:=|\s|$)", options.replace("_", "-")):
-            mb = _positive(result.get("LABMON_NODE_MAX_MB", ""), 1536)
+            mb = _positive(result.get("LABMON_NODE_MAX_MB", ""), default_mb)
             result["NODE_OPTIONS"] = f"{options} --max-old-space-size={mb}".strip()
     return result

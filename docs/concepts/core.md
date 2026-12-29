@@ -325,7 +325,7 @@
 
 - **唯一实现（全量）**：`tests/run.py`（`_make_isolated_env`、`isolated_test_env`、`_build_shard_env`、`discover_tests`、`filter_suite`、`run_tests`、`run_sim_cli`、`PrePrStep`、`discover_ratchet_targets`、`build_pre_pr_env`、`resolve_flake8_cmd`、`build_pre_pr_steps`、`run_pre_pr_cli`）、`tests/sizes.py`（`SmallTest`、`MediumTest`、`LargeTest`）；本机资源限制 `tools/local_slot_pool.py`；类型门禁 `tools/type_gate.py`；Py3.8 远端冒烟 `tools/py38_smoke.py`
 - **口径**：**离线测试运行器、确定性多机模拟与本地开 PR 前一键预检入口**。`tests/run.py` 为全仓唯一的离线测试、模拟与开 PR 前预检 CLI 入口（禁止另起平行零散预检脚本）。`isolated_test_env`、`_build_shard_env` 和 `build_pre_pr_env` 共用 `_make_isolated_env` 设置状态目录、主机配置、禁通知、禁钥匙串、关闭内网与主机检查、默认磁盘余量。常规模式按 `tests/sizes.py` 过滤，未指定目标时默认 `--workers auto`，按历史耗时或文件大小与用例数分片。`sim` 执行确定性多机模拟。`pre-pr` 先查工作区和暂存区空白，再并行检查全尺寸棘轮与 UTF-8、flake8、pyright、checkJs 和 Python 3.8 冒烟。通过后跑快测（`--ratchets-only` 可省略）与附加定向目标。参数和失败处理见[开发流程](../workflow/ops.md#怎么测与离线预览)。
-- 本机各工作树默认共享 6 个测试槽位（`LABMON_TEST_SLOT_POOL`），类型门禁与页面 Node 进程串行，默认堆上限 1536 MB（`LABMON_NODE_MAX_MB`）。槽位数设为 0、CI 或无 `fcntl` 时不限制。
+- 本机各工作树默认共享 6 个测试槽位（`LABMON_TEST_SLOT_POOL`），类型门禁与页面测试的 Node 进程串行，默认堆上限分别为 1536 MB 和 3072 MB。`LABMON_NODE_MAX_MB` 可覆盖默认值，`NODE_OPTIONS` 中显式指定的 `--max-old-space-size` 优先。槽位数设为 0、CI 或无 `fcntl` 时不限制。
 
 <a id="c241"></a>
 ### 241. PR 自动请审与进度监听

@@ -66,6 +66,19 @@ class SlotTest(SmallTest):
                 env["NODE_OPTIONS"] = options
             self.assertEqual(pool.node_env_with_heap_limit(env)["NODE_OPTIONS"], expected)
 
+    def test_page_node_heap_limit(self):
+        from tests.test_pages import _node
+
+        for overrides, expected in (
+            ({}, "--max-old-space-size=3072"),
+            ({"LABMON_NODE_MAX_MB": "0"}, "--max-old-space-size=3072"),
+            ({"LABMON_NODE_MAX_MB": "2048"}, "--max-old-space-size=2048"),
+            ({"LABMON_NODE_MAX_MB": "2048", "NODE_OPTIONS": "--max-old-space-size=4096"}, "--max-old-space-size=4096"),
+        ):
+            with mock.patch.dict(os.environ, overrides), mock.patch.object(subprocess, "run") as invoke:
+                _node(["check.js"])
+                self.assertEqual(invoke.call_args.kwargs["env"]["NODE_OPTIONS"], expected)
+
     def test_bypass(self):
         def check():
             with pool.acquire_cpu_slot() as cpu, pool.acquire_heavy_node_lock() as node:
