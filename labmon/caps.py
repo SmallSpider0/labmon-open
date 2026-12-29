@@ -261,6 +261,7 @@ class HostRuntime:
     accel: str | None = None    # "cuda" | "rocm" | "mps" | "tpu" | "cpu" | None
     win_maint_ready: bool = False
     gpu_error: str | None = None
+    isolation_ready: bool = False
 
 
 def caps_to_dict(caps: HostCaps) -> dict:
@@ -660,7 +661,8 @@ def host_runtime(entry: Mapping[str, Any] | None) -> HostRuntime:
             error = "invalid"
         if not error and (not isinstance(st, dict) or st.get("gpu_procs_ok") is not True):
             error = "process_unavailable"
-    return HostRuntime(os=os_name, accel=accel, gpu_error=error, win_maint_ready=entry.get("win_maint_ready") is True)
+    return HostRuntime(os=os_name, accel=accel, gpu_error=error, win_maint_ready=entry.get("win_maint_ready") is True,
+                       isolation_ready=entry.get("isolation_ready") is True)
 
 
 def _cap_notice(key: str, **params: object) -> i18n.Notice:
@@ -1240,6 +1242,11 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
     "colab_vm_slots": FeatureSpec(
         "Colab 同卡任务隔离", "仅受管实例上报槽位协议后可用，调度仍按单任务派发",
         lambda c, rt: FEATURE_NEEDS["colab_warm_reuse"].check(c, rt),
+    ),
+    "colab_result_isolation": FeatureSpec(
+        "Colab 未交付产物隔离", "供给端和受管实例均确认隔离协议后才可保留本地结果并复用",
+        lambda c, rt: (FEATURE_NEEDS["colab_runtime_guard"].check(c, rt) if rt and rt.isolation_ready
+                       else (False, _cap_notice("unsup_colab_result_isolation"))),
     ),
     "colab_runtime_guard": FeatureSpec(
         "Colab 池独立看门狗",

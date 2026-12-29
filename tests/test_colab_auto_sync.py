@@ -595,7 +595,7 @@ class PoolFlow(MediumTest):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "guard" / cancel["instance_id"]
         root.mkdir(parents=True)
         script = root / "guard.py"
-        script.write_bytes(Path(G.__file__).read_bytes())
+        script.write_bytes(CR.guard_script_bytes())
         prev = dict(instance_id=cancel["instance_id"], vm_launch_op_id=cancel["vm_launch_op_id"],
                     lease_gen=cancel["previous_gen"], lease_id="prev", attempt_id="prev", guard_version=1,
                     cleaned=True, guard_state="idle", compute_state="ended", idle_release_s=600)
@@ -1178,6 +1178,146 @@ class PoolFlow(MediumTest):
         with DB.colab_write_tx("核对交付超时") as conn:
             meta, = conn.execute("SELECT meta_json FROM colab_attempts WHERE attempt_id=?", (job["attempt_id"],)).fetchone()
             self.assertEqual(json.loads(meta)["drive_result"]["state"], "expired")
+
+    def isolate_expired(self, rc, vram=None):
+        from tests.test_colab_isolation import IsolationVM
+        _, job = self.prepared()
+        vm = IsolationVM(self, job, vram)
+        self.report(job, stage="running", warm_state="busy", guard_state="active", drive_stage="running")
+        CLP.record_attempt_finish(job["attempt_id"], status="failed" if rc else "done", rc=rc, t=self.now)
+        self.transaction(lambda conn, g, c: leases._mark_card_resetting_in_tx(conn, c, hid=self.name, now=self.now))
+        reset, = self.exchange()
+        vm.expire(reset)
+        self.now += 1801
+        self.receive(vm)
+        self.assertEqual(self.saved_card()["state"], "reconcile_hold")
+        self.assertFalse(self.exchange())
+        self.hb.update(guard_version=1, isolation_protocol=1)
+        revoke, = self.exchange()
+        self.assertEqual(revoke["drive_stage"], "revoke")
+        self.assertNotIn("folder_id", revoke)
+        self.assertEqual(revoke["execution_gen"], job["lease_gen"])
+        vm.revoke(self, reset, revoke)
+        return vm
+
+    def receive(self, vm):
+        pl = vm.report()
+        return leases._reconcile_pool_lease_sync(self.pid, self.name, pl["instance_id"], dict(pool_lease=pl), self.now)
+
+    def test_local_results_survive_reuse_for_any_exit_code(self):
+        for rc in (0, 7):
+            if rc:
+                self.setup_pool()
+            vm = self.isolate_expired(rc)
+            with G._drive_lock(vm.root, vm.report()["instance_id"]):
+                vm.run_reset()
+                self.receive(vm)
+                self.assertEqual(self.saved_card()["state"], "reconcile_hold")
+                self.assertFalse(vm.dest.exists())
+            with patch("shutil.rmtree", side_effect=AssertionError("禁止删除未确认结果")):
+                vm.run_reset()
+            manifest = json.loads((vm.dest / "manifest.json").read_text())
+            self.assertEqual(manifest["rc"], rc)
+            self.assertEqual(manifest["execution_gen"] + 1, manifest["reset_gen"])
+            self.assertEqual((vm.dest / "work/.logs/job.log").read_text(), "输出")
+            self.assertTrue((vm.dest / "ckpt/.sync_token").exists())
+            self.assertFalse(vm.source.exists())
+            pl = vm.report()
+            for k in ("job_id", "isolated_gen", "vm_launch_op_id", "isolation_protocol"):
+                bad = dict(pl)
+                bad.pop(k)
+                leases._reconcile_pool_lease_sync(self.pid, self.name, pl["instance_id"], dict(pool_lease=bad), self.now)
+                self.assertEqual(self.saved_card()["state"], "reconcile_hold")
+            with patch.object(leases, "finish_cleanup", wraps=leases.finish_cleanup) as finish:
+                self.receive(vm)
+                self.receive(vm)
+                finish.assert_called_once()
+            card = self.saved_card()
+            self.assertEqual((card["state"], card["result_state"]), ("warm_idle", "isolated"))
+            self.assertEqual(self.result_state(pl), "expired")
+            self.assertIsNone(guard.release_permit(card, {}, self.now+9000, idle_s=0))
+            self.assertIsNone(guard.release_permit(card, {}, self.now, manual=True))
+            self.assertFalse(G.claim_release(vm.root, G.identity(pl), now_mono=10000, immediate=True,
+                                             inspect=lambda _: ("ended", "confirmed")))
+            self.assertFalse(guard.release_permit(dict(card, result_state="confirmed"), {}, self.now+9000, idle_s=0))
+            self.hb.update(sample_id="接单", observed_at=self.now)
+            AG.provider_record_heartbeat(self.pid, self.hb, provider_id="p1", t=self.now)
+            self.assertFalse(guard.accepts_submitter(card, dict(submitted_by="another")))
+            self.assertFalse(vm.agent._enqueue_pool_op("pool_lease_start", dict(submitted_by="another"))["ok"])
+            self.reserve("clone")
+            job, = self.exchange()
+            vm.launch(job)
+            state = G.read_guard_state(vm.root)
+            self.assertEqual(state["rescue_owner"], job["submitted_by"])
+            self.assertFalse({"sync_revoked", "isolated_gen", "rescue_started"} & state.keys())
+            self.assertNotEqual(vm.agent.ckpt_dir, str(vm.source / "ckpt"))
+            self.assertEqual(vm.report()["stage"], "running")
+            self.assertEqual((vm.dest / "out/result").read_text(), "唯一结果")
+
+    def test_low_disk_pauses_dispatch_and_recovers(self):
+        from labmon.colab_pool import views, schedule
+        vm = self.isolate_expired(0)
+        vm.run_reset()
+        vm.disk.f_bavail = 9
+        self.receive(vm)
+        card = self.saved_card()
+        self.assertEqual((card["state"], card["disk_block"]), ("warm_idle", "low"))
+        self.assertFalse(schedule._job_matches_card(dict(submitted_by=self.member.name), card))
+        self.assertTrue(guard._vm_stopping(card))
+        with DB.colab_read_conn() as conn:
+            row, = views._pool_warm_cards_preview(conn, self.pid, dict(warm_cards={self.name: card}), now=self.now)
+        self.assertEqual(row["disk_block"], "low")
+        self.assertTrue(row["result_retained"])
+        self.assertNotIn("rescue_owner", row)
+        self.assertFalse(vm.agent._enqueue_pool_op("pool_lease_start", dict(submitted_by=self.member.name))["ok"])
+        vm.disk.f_bavail = 10
+        self.receive(vm)
+        self.assertFalse(self.saved_card()["disk_block"])
+        self.assertTrue((vm.dest / "out/result").exists())
+
+    def test_failed_isolation_or_gpu_check_stays_held(self):
+        from labmon import labmon_agent
+        for error in ("显存残留", "查询失败", "写入失败"):
+            if error != "显存残留":
+                self.setup_pool()
+            vm = self.isolate_expired(7, None if error == "写入失败" else labmon_agent._check_vram_zero)
+            if error == "写入失败":
+                with patch.object(G, "_sync_dir", side_effect=OSError()):
+                    vm.run_reset()
+                self.assertTrue((vm.source / "out/result").exists())
+            else:
+                query = ["", "0, 128"] if error == "显存残留" else OSError()
+                with patch("shutil.which", return_value="nvidia-smi"), patch.object(labmon_agent, "_gpu_output", side_effect=query):
+                    vm.run_reset()
+                self.assertTrue((vm.dest / "out/result").exists())
+            self.assertEqual(vm.report()["warm_state"], "reset_blocked")
+            self.receive(vm)
+            self.assertEqual(self.saved_card()["state"], "reconcile_hold")
+
+    def test_negotiated_isolation_in_host_view(self):
+        from labmon import caps, ephemeral
+        vm = self.isolate_expired(7)
+        vm.run_reset()
+        self.receive(vm)
+        profile = caps.host_caps(ephemeral._agent_host_cfg(self.rec))
+        for i, protocol in enumerate((None, True, 1, 0)):
+            self.now += 1
+            hb = dict(self.hb, sample_id=str(i), observed_at=self.now, isolation_protocol=protocol)
+            AG.provider_record_heartbeat(self.pid, hb, provider_id="p1", t=self.now)
+            view = CLP.get_pool_host_view(self.pid, who=self.owner, t=self.now)
+            row, = view["warm_cards"]
+            self.assertNotIn("rescue_owner", row)
+            self.assertTrue(row["result_retained"])
+            self.assertIs(row["isolation_ready"], i == 2)
+            ok, _ = caps.supports(profile, "colab_result_isolation", runtime=caps.host_runtime(row))
+            self.assertEqual(ok, row["isolation_ready"])
+
+    def test_new_provider_old_vm_cannot_isolate(self):
+        job = self.pushing_delivery()
+        self.hb.update(guard_version=1, isolation_protocol=1)
+        self.assert_delivery_expires(job)
+        self.assertFalse(self.exchange())
+        self.assertNotIn("isolation_gen", self.saved_card())
 
     def test_expiry_preserves_compute_and_upstream_reason(self):
         for i, (idle, rc, prior) in enumerate(((86400, 0, "resetting"), (3600, 7, "resetting"),

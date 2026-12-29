@@ -553,7 +553,7 @@ def _deadline_sample(card, rec, now):
     """只认本代租约的单任务清单。等待行缺尝试编号时由槽位工作目录定位。"""
     aid = card.get("attempt_id")
     if (not aid or not card.get("job_id") or not card.get("assigned_at") or rec.get("state") != "online"
-            or _vm_stopping(card, rec) or card.get("identity_conflict") or card.get("compute_state") == "ended"
+            or _vm_stopping(card, rec, dispatch=False) or card.get("identity_conflict") or card.get("compute_state") == "ended"
             or card.get("drive_stage") in ("finishing", "finalizing", "rescuing")
             or card.get("rescue_started_at") or card.get("delivery_until") or card.get("sync_failed")
             or not _running_lease_matches(rec, card, card["host_id"], card.get("instance_id"))):

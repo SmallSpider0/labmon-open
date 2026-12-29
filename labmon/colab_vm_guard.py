@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 from pathlib import Path
 import runpy
 import subprocess
@@ -12,15 +13,13 @@ import time
 import urllib.parse
 import urllib.request
 
+from .colab_vm_isolation import (
+    DRIVE_KEYS, IDENTITY, RESULT_RESCUE_HARD_S, RESULT_RESCUE_S, _bind, _sync_dir, archive_attempt,
+    disk_block, guard_report, guard_slot, guard_slots, identity, verify_archive,
+)
+
 VERSION = 1
 PUBLIC_PROTOCOL = 1
-IDENTITY = ("instance_id", "attempt_id", "lease_id", "lease_gen")
-RESULT_RESCUE_S = 1500
-RESULT_RESCUE_HARD_S = 1800
-
-
-def identity(state):
-    return tuple(state.get(k) for k in IDENTITY)
 
 
 @contextlib.contextmanager
@@ -33,17 +32,6 @@ def locked(root):
 
 def read_guard_state(root):
     return json.loads((root / "guard.json").read_text(encoding="utf-8"))
-
-
-def guard_slots(state):
-    """同一把锁下持久化所有槽的交付证据，旧实例沿用根记录。"""
-    return list(state["slot_states"].values()) if state.get("slot_states") else [state]
-
-
-def guard_slot(state, aid):
-    if state.get("slot_states"):
-        return state["slot_states"].get(aid, {})
-    return state
 
 
 def _append_slot(vm, payload, now):
@@ -65,6 +53,8 @@ def _project_slots(vm):
     # 末槽清理后沿用其身份接下一租约。仍有邻槽时不对外声明整机空闲。
     if not pending:
         last = vm["slot_states"].get(vm.pop("last_cleaned", None)) or max(slots, key=lambda s: s.get("cleaned_at", 0))
+        if vm.get("rescue_owner"):
+            last["rescue_owner"] = vm["rescue_owner"]
         last["board_seen"] = vm["board_seen"]
         last["idle_release_s"] = vm["idle_release_s"]
         last["control_seen"] = vm.get("control_seen", 0)
@@ -93,19 +83,6 @@ def publish_guard_state(root, state):
     tmp = root / "guard.tmp"
     tmp.write_text(json.dumps(state), encoding="utf-8")
     tmp.replace(root / "guard.json")
-
-
-def guard_report(state, now):
-    out = {k: state[k] for k in ("guard_version", "guard_state", "result_state", "guard_reason") if k in state}
-    out["sync_protocol"] = 1
-    if state.get("sync_mode") == "auto":
-        out["sync_fail_count"] = state.get("sync_fail_count", 0)
-        out["drive_stage"] = state.get("drive_stage", "running")
-    if state.get("rescue_started") is not None:
-        elapsed = now - state["rescue_started"]
-        out.update(rescue_rem_s=max(0, int(RESULT_RESCUE_S - elapsed)),
-                   rescue_hard_rem_s=max(0, int(RESULT_RESCUE_HARD_S - elapsed)))
-    return out
 
 
 def _delivery_failed(state):
@@ -247,6 +224,8 @@ def _waiting_delivery(state, now):
 def decide_release(state, evidence, *, now_mono, immediate=False):
     """返回整机释放许可。单槽交付截止只结束等待，仍保留原租约。"""
     compute, result = evidence
+    if state.get("isolated_gen"):
+        return False
     if state.get("result_state") == "confirmed":
         result = "confirmed"
     state.update(compute_state=compute, result_state=result)
@@ -295,7 +274,7 @@ def claim_release(root, expected, *, now_mono, inspect=inspect_attempt, immediat
             return False
         if offline_s is not None and control_age(state, now_mono) < offline_s:
             return False
-        ready = immediate
+        ready = immediate and not state.get("rescue_owner")
         changed = False
         for slot in guard_slots(state):
             before = dict(slot, stop_groups=list(slot.get("stop_groups", []))) if "stop_groups" in slot else slot.copy()
@@ -404,16 +383,28 @@ def _release_runtime(root, wait=time.sleep):
             publish_guard_state(root, state)
 
 
-def _cancel_prepare(root, state, aid, gen):
-    """持有看门狗锁，等独立同步进程退出后才确认撤销。同一物理代次拒绝迟到的旧请求。"""
+@contextlib.contextmanager
+def _drive_lock(root, iid):
+    """与受管同步进程共用实例互斥。调用方已持有 guard.lock，禁止反向等待。"""
     import fcntl
-    if not aid or state.get("prepare") not in (None, aid):
-        return False
-    path = root.parent.parent / ("drive-" + state["instance_id"] + ".lock")
-    with path.open("a", encoding="utf-8") as stream:
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", iid):
+        raise ValueError("非法实例标识")
+    path = root.parent.parent / ("drive-" + iid + ".lock")
+    with os.fdopen(os.open(str(path), os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "w") as stream:
         try:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
+def _cancel_prepare(root, state, aid, gen):
+    """持有看门狗锁，等独立同步进程退出后才确认撤销。同一物理代次拒绝迟到的旧请求。"""
+    if not aid or state.get("prepare") not in (None, aid):
+        return False
+    with _drive_lock(root, state["instance_id"]) as acquired:
+        if not acquired:
             return False
         if Path(aid).name != aid or aid in (".", ".."):
             return False
@@ -471,6 +462,8 @@ def update_control(root, request, now):
             # 撤销也可能先于准备到达。持锁记住原尝试，随后到达的准备不得重新占用实例。
             return _cancel_prepare(root, vm, aid, gen)
         if request.get("prepare") or cancel:
+            if not cancel and vm.get("isolation_protocol") and disk_block(root):
+                return False
             if _stop_blocks_start(vm):
                 return False
             append = bool(request.get("append_slot"))
@@ -495,8 +488,17 @@ def update_control(root, request, now):
                     return False
                 budget = max(300, request.get("public_prepare_s", 0))
                 state.update(prepare=request["prepare"], prepare_until=now+budget+120, prepare_append=append, prepare_gen=request["next_gen"])
+        elif request.get("drive_action") == "revoke":
+            if (state.get("isolation_protocol") != 1 or state.get("sync_mode") != "auto"
+                    or state.get("cleaned") or state.get("result_state") not in ("pending", "failed")
+                    or state.get("compute_state") != "ended" or not state.get("delivery_expired")
+                    or now < state.get("rescue_started", float("inf")) + RESULT_RESCUE_HARD_S
+                    or any(not state.get(k) or state[k] != request.get(k) for k in DRIVE_KEYS + ("execution_gen",))
+                    or state["execution_gen"] >= state["lease_gen"]):
+                return False
+            state.update(sync_revoked=state["lease_gen"], rc=request.get("rc"))
         elif request.get("drive_action"):
-            if state.get("sync_mode") != "auto" or state.get("cleaned") or state.get("result_state") == "confirmed":
+            if state.get("sync_revoked") or state.get("sync_mode") != "auto" or state.get("cleaned") or state.get("result_state") == "confirmed":
                 return False
             if now >= state.get("rescue_started", float("inf")) + RESULT_RESCUE_HARD_S:
                 return False
@@ -581,23 +583,6 @@ def guard_loop(root):
         _release_runtime(root)
 
 
-def _bind(state, payload, now):
-    for key in ("prepare", "prepare_until", "prepare_append", "prepare_gen", "cancelled_prepares", "autonomous_timeout",
-                "drive_error", "sync_fail_count", "drive_stage", "delivery_expired", "delivery_accepted", "progress_until", "progress_action"):
-        state.pop(key, None)
-    state.update(workspace_protocol=1, sync_mode=payload.get("sync_mode"), attempt_id=payload["attempt_id"], lease_id=payload["lease_id"],
-                 lease_gen=payload.get("gen", payload.get("lease_gen")), guard_state="active",
-                 compute_state="starting", result_state="unknown", require_drive_sync=bool(payload.get("require_drive_sync")),
-                 project=payload.get("project"), submitted_by=payload.get("submitted_by"), jobs_name=payload.get("jobs_name"),
-                 idle_release_s=payload.get("idle_release_s", state.get("idle_release_s", 0)),
-                 ckpt_dir=payload["ckpt_dir"])
-    for key in ("forced_end", "stop_requested", "stop_groups", "withdrawn_at", "cleaned_ids", "cleaned_roots",
-                "cleaned", "drain_confirmed", "idle_since", "rescue_started", "guard_reason", "task_limit", "terminal", "cursor", "takeover_until"):
-        state.pop(key, None)
-    if payload.get("task_deadline_s"):
-        state["task_limit"] = now + payload["task_deadline_s"]
-
-
 def _record_board_contact(root, resp, now):
     with locked(root):
         state = read_guard_state(root)
@@ -611,17 +596,28 @@ def _record_board_contact(root, resp, now):
         publish_guard_state(root, state)
 
 
+def _archive_attempt(root, state, slot):
+    archive_attempt(root, state, slot, sync_dir=_sync_dir)
+
+
 def guarded_class(base, root):
     class GuardedEphemeralAgent(base):
+        _private_workspace = hasattr(base, "_prepare_slot_cleanup")
+
         def _enqueue_pool_op(self, op, p):
             with self._lease_cv, locked(root):
                 state = read_guard_state(root)
+                if op == "pool_lease_start" and (state.get("rescue_owner") and state["rescue_owner"] != p.get("submitted_by")
+                                                  or state.get("isolation_protocol") and disk_block(root)):
+                    return {"ok": False, "rc": 2, "data": {"unexecuted": True}, "error": "实例保留未确认结果或磁盘余量不足"}
                 if (state.get("release_claimed") or state["instance_id"] != self.instance_id
                         or (op == "pool_lease_start" and _stop_blocks_start(state))):
                     return {"ok": False, "rc": 2, "error": "实例已进入止损释放，禁止接单"}
                 vm = state
                 aid = p.get("attempt_id")
                 if op == "pool_lease_reset":
+                    if vm.get("rescue_owner") and p.get("release"):
+                        return {"ok": False, "rc": 2, "error": "实例保留未确认结果，禁止释卡"}
                     state = guard_slot(vm, aid)
                     old = self._active_slots.get(aid) or self._completed_slots.get(aid) or self._last_lease_identity or {}
                     if not self._active_slots and p.get("release") and not (
@@ -650,7 +646,10 @@ def guarded_class(base, root):
                         bind = _append_slot if p.get("append_slot") else _bind
                         bind(vm, dict(p, ckpt_dir=os.path.join(self._safe_lease_dir(aid), "ckpt")), self._mono())
                     else:
-                        state.update(lease_gen=p["gen"], compute_state="ended" if state.get("cleaned") else "resetting")
+                        # 同代撤权后原同步目录可能已移走，重试仍由 Agent 重新核实进程退出。
+                        if state.get("sync_revoked") != p["gen"]:
+                            state["compute_state"] = "ended" if state.get("cleaned") else "resetting"
+                        state["lease_gen"] = p["gen"]
                         if p.get("autonomous_timeout"):
                             state["autonomous_timeout"] = True
                     publish_guard_state(root, vm)
@@ -680,6 +679,30 @@ def guarded_class(base, root):
                     publish_guard_state(root, vm)
                 return valid
 
+        def _prepare_slot_cleanup(self, aid, al, expected, reason):
+            with self._lease_cv, locked(root):
+                vm = read_guard_state(root)
+                state = guard_slot(vm, aid)
+                if (not state.get("delivery_expired") or state.get("isolation_protocol") != 1
+                        or state.get("sync_mode") != "auto" or state.get("compute_state") != "ended"
+                        or state.get("result_state") not in ("pending", "failed") or vm.get("release_claimed")
+                        or identity(state) != expected or self._active_slots.get(aid, {}).get("lease_gen") != expected[-1]
+                        or vm.get("rescue_owner", al.get("submitted_by")) != al.get("submitted_by")
+                        or state.get("stop_groups", []) != al.get("stop_groups", [])):
+                    return False, reason
+                if state.get("sync_revoked") != expected[-1]:
+                    return None, "等待供给端撤销同步授权"
+                if any(not s.get("cleaned") and s.get("submitted_by") != state.get("submitted_by") for s in guard_slots(vm)):
+                    return None, "等待其他成员的槽位清理"
+                with _drive_lock(root, self.instance_id) as acquired:
+                    if not acquired:
+                        return None, "等待旧同步退出"
+                    _archive_attempt(root, state, al)
+                    state["isolated_gen"] = state["execution_gen"]
+                    vm["rescue_owner"] = state["submitted_by"]
+                    publish_guard_state(root, vm)
+                    return True, ""
+
         def _cleanup_lease_dir(self, ldir, work_dir=None, *, expected):
             aid = os.path.basename(ldir)
             with self._lease_cv, locked(root):
@@ -691,17 +714,33 @@ def guarded_class(base, root):
                     return False, "租约已变化，拒绝清理"
                 if any(group not in al.get("stop_groups", []) for group in state.get("stop_groups", [])):
                     return False, "看门狗发现新的进程组，须重新核实退出"
-                result = "confirmed" if state.get("result_state") == "confirmed" else delivery(state, _reader(state))
-                if result not in ("confirmed", "not_required"):
+                isolated = state.get("isolated_gen")
+                if isolated:
+                    if os.path.lexists(ldir) or state.get("sync_revoked") != expected[-1]:
+                        return False, "隔离后发现原目录或租约变化"
+                    try:
+                        verify_archive(root, state, al)
+                    except (OSError, ValueError):
+                        return False, "隔离目录或清单核验失败"
+                    result = state["result_state"]
+                else:
+                    result = "confirmed" if state.get("result_state") == "confirmed" else delivery(state, _reader(state))
+                if not isolated and result not in ("confirmed", "not_required"):
                     return False, "交付状态未确认，拒绝清理租约目录"
                 if vm.get("slot_states"):
                     vm["last_cleaned"] = aid
                 state.update(drain_confirmed=True, cleaned=True, cleaned_at=self._mono())
-                decide_release(state, ("ended", result), now_mono=self._mono())
+                if isolated:
+                    state.update(guard_state="idle", compute_state="ended")
+                    state.pop("stop_requested", None)
+                else:
+                    decide_release(state, ("ended", result), now_mono=self._mono())
                 if state.get("shared"):
                     al["guard_report"] = guard_report(state, self._mono())
                 publish_guard_state(root, vm)
                 # 从清理授权到真实删除共用文件锁，其他进程不能在中途切换代次。
+                if isolated:
+                    return True, ""
                 ok, err = super()._cleanup_lease_dir(ldir, work_dir=work_dir)
                 if not ok:
                     guard_slot(vm, aid).pop("cleaned", None)
@@ -720,7 +759,10 @@ def guarded_class(base, root):
                 pl = meta["pool_lease"]
                 vm = read_guard_state(root)
                 changed = False
+                disk = disk_block(root) if vm.get("isolation_protocol") else None
                 for item in [pl] + pl.get("active_slots", []) + pl.get("completed_slots", []):
+                    if disk is not None:
+                        item["disk_block"] = disk
                     state = guard_slot(vm, item.get("attempt_id"))
                     if identity(item) != identity(state):
                         continue
@@ -745,9 +787,16 @@ def guarded_class(base, root):
                                 state["drive_stage"] = "confirmed"
                     changed |= state != before
                     item.update(guard_report(state, self._mono()))
+                    if not self._private_workspace:
+                        item.pop("isolation_protocol", None)
                 if changed:
                     publish_guard_state(root, vm)
                 return meta
+
+        def _wait_vm_delivery(self, slots):
+            if read_guard_state(root).get("rescue_owner"):
+                return False, "本机尚有未交付产物"
+            return super()._wait_vm_delivery(slots)
 
         def _check_pool_deadlines(self):
             with self._lease_cv:

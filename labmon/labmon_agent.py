@@ -118,7 +118,6 @@ COLAB_POOL_OPS = frozenset({
     "pool_lease_reset",
 })
 _ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
-_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 _VRAM_ZERO_MAX_MB = 0.0
 DEFAULT_RELEASE_CONFIRM_S = 120.0
 
@@ -2670,6 +2669,8 @@ class EphemeralAgent(LabmonAgent):
                     if public_key:
                         self._lease_env["LABMON_PUBLIC_ROOT"] = self._slot_public(slot, public_key)
                     self._lease_env["LABMON_WORK_DIR"] = self._prepare_workspace(slot, cold=True)
+                    self._lease_env["TMPDIR"] = self._lease_tmp(init_ldir)
+                    slot["env"] = self._lease_env
                 self._last_lease_identity = {
                     "lease_id": init_lid,
                     "attempt_id": init_aid,
@@ -2731,9 +2732,12 @@ class EphemeralAgent(LabmonAgent):
         public = env.get("LABMON_PUBLIC_ROOT") or os.environ.get("LABMON_PUBLIC_ROOT") or self.drive_root
         if public:
             env["LABMON_PUBLIC_ROOT"] = _expand(public)
-        if self.ckpt_dir:
+        if self.ckpt_dir and not self.colab_pool:
             env["LABMON_CKPT_DIR"] = self.ckpt_dir
         if self.colab_pool:
+            _slot_queue().clear_lease_env(env)
+            if self.drive_root:
+                env["LABMON_PUBLIC_ROOT"] = self.drive_root
             env["LABMON_COLAB_POOL"] = self.colab_pool
             env["LABMON_HIGH_MEM"] = "1" if self.high_mem else "0"
         if include_lease and self._lease_env:
@@ -2769,11 +2773,12 @@ class EphemeralAgent(LabmonAgent):
             meta["released"] = self._released
         if self._release_reason:
             meta["release_reason"] = self._release_reason
-        if self.ckpt_dir:
+        if self.ckpt_dir and not self.colab_pool:
             meta["drive_sync"] = self._read_drive_sync_state()
         if self.colab_pool:
             with self._lease_cv:
                 al = dict(self._active_lease or self._last_lease_identity or {})
+                meta["drive_sync"] = self._read_drive_sync_state() if self._active_lease else None
                 mnow = self._mono()
                 pl: Dict[str, Any] = {
                     "pool_id": self.colab_pool,
@@ -3137,14 +3142,33 @@ class EphemeralAgent(LabmonAgent):
             raise ValueError("公共资源尚未就绪")
         return root
 
+    @staticmethod
+    def _lease_tmp(directory):
+        path = os.path.join(os.path.realpath(directory), "tmp")
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        if os.path.realpath(path) != os.path.abspath(path):
+            raise ValueError("租约临时目录不能经链接改道")
+        return path
+
     def _prepare_workspace(self, slot, *, cold=False):
-        """Drive 只发布到尝试根。首次启动移交输入，后来者复用，清单和环境留在原队列。"""
+        """新协议直接使用尝试根。旧版把输入移交同项目工作区，清单和环境留在原队列。"""
         queue = slot["work_dir"]
         owner = slot.get("submitted_by")
         if not owner:
             return queue
         if os.path.realpath(queue) != os.path.join(self._safe_lease_dir(slot["attempt_id"]), "work"):
             raise ValueError("输入目录不能经符号链接改道")
+        if getattr(self, "_private_workspace", False):
+            # 新协议输入随整份尝试移交，不把相对路径写入其他任务的项目根。
+            marker = os.path.join(slot["lease_dir"], "input.json")
+            if os.path.isfile(marker):
+                with open(marker, encoding="utf-8") as stream:
+                    if json.load(stream).get("shared"):
+                        raise ValueError("共享输入无法确定归属")
+            os.makedirs(queue, mode=0o700, exist_ok=True)
+            stat = os.stat(slot["lease_dir"])
+            slot["workspace_id"] = (stat.st_dev, stat.st_ino)
+            return queue
         workspace = project_work_dir(owner, slot["project"], self.leases_root)
         if os.path.isdir(workspace):
             return workspace
@@ -3173,7 +3197,7 @@ class EphemeralAgent(LabmonAgent):
         """调用方持有租约锁。已受理、启动中、运行中和待交付的同项目任务都持有引用。"""
         slot = self._active_slots.get(aid) or {}
         owner, project = slot.get("submitted_by"), slot.get("project")
-        if not owner or any(key != aid and other.get("submitted_by") == owner and other["project"] == project
+        if getattr(self, "_private_workspace", False) or not owner or any(key != aid and other.get("submitted_by") == owner and other["project"] == project
                             for key, other in self._active_slots.items()):
             return
         workspace = project_work_dir(owner, project, self.leases_root)
@@ -3314,31 +3338,13 @@ class EphemeralAgent(LabmonAgent):
         _write_atomic(jobs_path, "# labmon: par=1\n%s\n" % mat_line)
         hm_flag = self.high_mem if p.get("high_mem") is None else bool(p.get("high_mem"))
         pool_id = str(p.get("pool_id") or self.colab_pool or "")
-        env_lines = [
-            "QUEUE_STATE=%s" % st_dir,
-            "QUEUE_LOGS=%s" % log_dir,
-            "LABMON_COLAB_POOL=%s" % pool_id,
-            "LABMON_HIGH_MEM=%s" % ("1" if hm_flag else "0"),
-            "LABMON_WORK_DIR=%s" % workspace,
-            "LABMON_OUT_DIR=%s" % out_dir,
-            "LABMON_CKPT_DIR=%s" % ckpt_dir,
-            "LABMON_LEASE_ID=%s" % lid,
-            "LABMON_ATTEMPT_ID=%s" % aid,
-            "LABMON_LEASE_GEN=%d" % gen,
-        ]
-        extra_env = p.get("env") if isinstance(p.get("env"), dict) else {}
-        for ek, ev in extra_env.items():
-            if (isinstance(ek, str) and _ENV_KEY_RE.fullmatch(ek) and ek not in ("LABMON_TOKEN", "LABMON_AGENT_TOKEN")
-                    and not any(line.startswith(ek + "=") for line in env_lines)):
-                env_lines.append("%s=%s" % (ek, str(ev).replace("\n", " ").replace("\r", " ")))
-        env_path = re.sub(r"\.txt$", ".env", jobs_path)
-        _write_atomic(env_path, "\n".join(env_lines) + "\n")
-
+        tmp_dir = self._lease_tmp(lease_dir)
         if not p.get("append_slot"):
             self.project = proj
             self.ckpt_dir = ckpt_dir
             self._require_drive_sync = bool(p.get("require_drive_sync"))
         lease_env = {
+            "TMPDIR": tmp_dir,
             "LABMON_COLAB_POOL": pool_id,
             "LABMON_HIGH_MEM": "1" if hm_flag else "0",
             "LABMON_WORK_DIR": workspace,
@@ -3348,6 +3354,12 @@ class EphemeralAgent(LabmonAgent):
             "LABMON_ATTEMPT_ID": aid,
             "LABMON_LEASE_GEN": str(gen),
         }
+        env_fields = dict(lease_env, QUEUE_STATE=st_dir, QUEUE_LOGS=log_dir)
+        extra_env = p.get("env") if isinstance(p.get("env"), dict) else {}
+        if extra_env.get("PIP_CACHE_DIR"):
+            env_fields["PIP_CACHE_DIR"] = str(extra_env["PIP_CACHE_DIR"])
+        env_path = re.sub(r"\.txt$", ".env", jobs_path)
+        _write_atomic(env_path, "".join("%s=%s\n" % (key, shlex.quote(val)) for key, val in env_fields.items()))
         if p.get("public_key"):
             lease_env["LABMON_PUBLIC_ROOT"] = self._slot_public(self._active_slots[aid], p["public_key"])
         if not p.get("append_slot"):
@@ -3397,6 +3409,7 @@ class EphemeralAgent(LabmonAgent):
             self._gpu_used |= not is_cpu
             self._active_slots[aid] = {
                 "env": lease_env, "submitted_by": p.get("submitted_by"),
+                "workspace_id": self._active_slots[aid].get("workspace_id"),
                 "stage": "running",
                 "lease_id": lid,
                 "attempt_id": aid,
@@ -3519,6 +3532,10 @@ class EphemeralAgent(LabmonAgent):
                 continue
             time.sleep(0.1)
 
+    def _prepare_slot_cleanup(self, aid, al, expected, reason):
+        """独立看门狗可在确认撤权后隔离未交付结果。旧协议保持阻断。"""
+        return False, reason
+
     def _run_pool_lease_reset(self, p: dict) -> None:
         """按代次撤登记，确认进程退出、结转与交付。末任务复核显存后保卡或释放。"""
         lid = str(p.get("lease_id") or "").strip()
@@ -3537,7 +3554,7 @@ class EphemeralAgent(LabmonAgent):
             slot.setdefault("stop_groups", [])
             al = dict(slot)
             shared = len(self._active_slots) > 1
-        if shared and al.get("stage") == "exited":
+        if shared and al.get("stage") == "exited" and not getattr(self, "_private_workspace", False):
             proc_ok, proc_err = True, ""
         else:
             proc_ok, proc_err = self._stop_slot_compute(p, al, aid, shared)
@@ -3556,9 +3573,25 @@ class EphemeralAgent(LabmonAgent):
             if sync_ok is None:
                 self._schedule_slot_retry(p)
                 return
+        isolate = not sync_ok and not p.get("release") and getattr(self, "_private_workspace", False)
+        # 先让本槽以 exited 身份送完尾记录，再允许看门狗删目录、看板按 cleaned 撤权。
+        if proc_ok and (sync_ok or isolate) and not self._flush_pending_tails(budget_s=15.0, include_log=False, shared=shared):
+            if shared:
+                self._schedule_slot_retry(p)
+                return
+            proc_ok = False
+            proc_err = "旧租约增量记录未排空确认，阻断复用"
+        if proc_ok and isolate:
+            try:
+                sync_ok, sync_err = self._prepare_slot_cleanup(aid, al, expected, sync_err)
+            except (OSError, ValueError):
+                sync_ok, sync_err = False, "隔离目录写入或归属核验失败"
+            if sync_ok is None:
+                self._schedule_slot_retry(p)
+                return
 
         # 核查显存归零防 OOM（纯 CPU 任务按显式标志跳过；GPU 任务未知/N/A/不可解析/非零残留一律阻断，P1-A）
-        is_cpu = bool(p.get("is_cpu_only") or (al and al.get("is_cpu_only")) or p.get("skip_vram_check"))
+        is_cpu = al.get("is_cpu_only") is True
         skip_gpu = shared or (is_cpu and not self._gpu_used)
         vram_ok, vram_err = (True, "") if (skip_gpu or not proc_ok) else self._vram_check_fn()
 
@@ -3568,13 +3601,6 @@ class EphemeralAgent(LabmonAgent):
                 self._clear_pool_drain()
             except (OSError, ValueError, RuntimeError) as exc:
                 proc_ok, proc_err = False, "无法撤销旧排空指令：%s" % exc
-        # 先让本槽以 exited 身份送完尾记录，再允许看门狗删目录、看板按 cleaned 撤权。
-        if proc_ok and sync_ok and not self._flush_pending_tails(budget_s=15.0, include_log=False, shared=shared):
-            if shared:
-                self._schedule_slot_retry(p)
-                return
-            proc_ok = False
-            proc_err = "旧租约增量记录未排空确认，阻断复用"
         # 按原指令四元组核验。清理、撤销身份与代次升级共用一把锁。
         with self._lease_cv:
             if not matches():
@@ -3618,7 +3644,7 @@ class EphemeralAgent(LabmonAgent):
                 self._completed_slots[aid] = dict(self._slot_report(dict(ident, stage="cleaned")), **finished.get("guard_report", {}))
                 self._warm_state = "busy"
                 first = self._active_lease or {}
-                self._lease_env = first.get("env", self._lease_env)
+                self._lease_env = first.get("env") or {}
                 self.project = first.get("project", self.project)
                 self._task_deadline = first.get("deadline")
                 self.ckpt_dir = first.get("ckpt_dir")

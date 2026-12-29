@@ -62,9 +62,9 @@ def dispatch_block_reason(grab: Mapping[str, Any], health: ProviderHealth) -> st
     return None if health.online else "stale"
 
 
-def _vm_stopping(card, rec=None):
+def _vm_stopping(card, rec=None, *, dispatch=True):
     """预约、追加与实际投递共用停止门禁，迟到的旧实例心跳不影响新实例。"""
-    if (card.get("state") in ("draining_release", "releasing") or card.get("guard_state") in ("releasing", "fallback")
+    if ((dispatch and card.get("disk_block")) or card.get("state") in ("draining_release", "releasing") or card.get("guard_state") in ("releasing", "fallback")
             or any(card.get(k) for k in ("reset_release", "release_claimed", "agent_drained", "release_reason"))):
         return True
     if rec is None and card.get("instance_id") and card.get("host_id"):
@@ -75,8 +75,19 @@ def _vm_stopping(card, rec=None):
         return False
     pl = rec.get("pool_lease") or {}
     # 旧 Agent 未传 drained 时，临时机为历史收尾兼容默认记真，不能据此阻止全新实例启动。
-    return (any(rec.get(k) for k in ("want_stop", "closing", "release_pending")) or bool(pl and rec.get("drained"))
+    return ((dispatch and bool(pl.get("disk_block"))) or any(rec.get(k) for k in ("want_stop", "closing", "release_pending")) or bool(pl and rec.get("drained"))
             or pl.get("warm_state") == "releasing" or bool(pl.get("drained") or pl.get("release_claimed")))
+
+
+def isolation_ready(hb, card):
+    """两端均报告支持才允许发出隔离指令。"""
+    return all(peer.get("guard_version") == 1 and type(peer.get("isolation_protocol")) is int
+               and peer["isolation_protocol"] == 1 for peer in (hb, card))
+
+
+def accepts_submitter(card, job):
+    """同系统账号不能隔离跨成员读取。未确认副本在机时只给原提交者。"""
+    return not card.get("rescue_owner") or card["rescue_owner"] == job.get("submitted_by")
 
 
 def supply_blocked(pid: str, now: float) -> bool:
@@ -84,7 +95,7 @@ def supply_blocked(pid: str, now: float) -> bool:
     return not agent.provider_online(pid, t=now)
 
 
-def guard_fields(raw: Mapping[str, Any]) -> dict[str, Any]:
+def guard_fields(raw: Mapping[str, Any], *, lease_meta: bool = False) -> dict[str, Any]:
     out = {}
     for key, allowed in (("guard_state", GUARD_STATES), ("result_state", RESULT_STATES),
                          ("guard_reason", ("result_unconfirmed", "drive_auth_expired", "missing_target", "runtime_limit", "release_failed"))):
@@ -92,10 +103,19 @@ def guard_fields(raw: Mapping[str, Any]) -> dict[str, Any]:
             out[key] = raw[key]
     if raw.get("drive_stage") in ("running", "pushing_ckpt", "finalizing", "pushing_out", "confirmed", "rescuing", "expired"):
         out["drive_stage"] = raw["drive_stage"]
-    for key in ("guard_version", "sync_protocol", "sync_fail_count", "rescue_rem_s", "rescue_hard_rem_s"):
+    for key in ("guard_version", "sync_protocol", "isolation_protocol", "sync_fail_count", "rescue_rem_s", "rescue_hard_rem_s"):
         val = raw.get(key)
         if type(val) is int and val >= 0:
             out[key] = val
+    if raw.get("disk_block") in ("low", "unknown", ""):
+        out["disk_block"] = raw["disk_block"]
+    # 仅租约回执携带隔离身份，对账时不能用上报字段覆盖卡片身份。
+    if lease_meta and out.get("isolation_protocol") == 1 and type(raw.get("isolated_gen")) is int:
+        for key in ("isolated_gen", "job_id"):
+            if type(raw.get(key)) is int and raw[key] > 0:
+                out[key] = raw[key]
+        if isinstance(raw.get("vm_launch_op_id"), str):
+            out["vm_launch_op_id"] = raw["vm_launch_op_id"][:128]
     return out
 
 
@@ -194,7 +214,7 @@ def reset_requests_release(card):
 
 def release_permit(card, grab, now, *, idle_s=None, manual=False):
     """登记、重派、投递共用。交付和身份是前提，旧排空标志与文案均不授权。"""
-    if (card.get("shared_slot") or card.get("identity_conflict") or stop_kind(card) == "delivery_expired"
+    if (card.get("rescue_owner") or card.get("shared_slot") or card.get("identity_conflict") or stop_kind(card) == "delivery_expired"
             or result_release_decision(card, now=now) != "allow"):
         return None
     if manual or stop_kind(card) == "manual":
@@ -226,6 +246,13 @@ def reconcile_guard_report_in_tx(card: dict[str, Any], report: Mapping[str, Any]
         return False
     before = card.copy()
     fields = guard_fields(report)
+    if "guard_version" in fields and "isolation_protocol" not in fields:
+        card.pop("isolation_protocol", None)
+    if card.get("rescue_owner") and card.get("state") == "warm_idle" and not card.get("attempt_id"):
+        # 末槽 cleaned 会重复上报。只更新物理盘状态，不能把上一单抢救标记带回空卡。
+        if report.get("attempt_id") == card.get("cleaned_attempt_id") and "disk_block" in fields:
+            card["disk_block"] = fields["disk_block"]
+        return card != before
     if report.get("stage") in ("exited", "sync_failed", "cleaned"):
         fields["compute_state"] = "ended"
     failures = fields.pop("sync_fail_count", None)

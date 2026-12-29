@@ -4357,7 +4357,7 @@ class UnnamedSessionsTest(MediumTest):
         self.enterContext(mock.patch.dict(sys.modules, labmon_agent=labmon_agent))
         self.enterContext(mock.patch.object(CH.LE, "_guard_script", return_value=str(root / "guard.py")))
         self.enterContext(mock.patch.object(CR, "exec_remote", side_effect=remote))
-        (root / "guard.py").write_bytes(Path(guard.__file__).read_bytes())
+        (root / "guard.py").write_bytes(CR.guard_script_bytes())
         write_atomic(worker / "status.json", '{"running":[{"attempt_id":"other"}]}')
         self.assertEqual(self.daemon.handle_command(stop)["error_kind"], "stop_claim")
         self.assertFalse(self.calls)

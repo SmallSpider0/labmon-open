@@ -1761,7 +1761,7 @@ class ColabHostDaemon:
                 "guard_events": self.state.guard_events(),
                 "sessions_complete": bool(eff_ok and not ambiguous),
                 "control_gen": self.state.control_gen(),
-                **self.sharing.report, "sync_protocol": 1,
+                **self.sharing.report, "sync_protocol": 1, "isolation_protocol": 1,
                 "public_binding": self.sharing.public,
                 "owner_folder_id": self.sharing.runtime[1]["owner_id"] if self.sharing.runtime else None,
                 "sync_receipts": self.auto_sync.receipts() if sync_receipts is None else sync_receipts,

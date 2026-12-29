@@ -16,7 +16,8 @@ from ..state import load_json
 from ..worker import pure as WP
 
 from . import drive_plan as DP
-from .guard import delivery_expired, enter_result_rescue, result_release_decision, release_permit
+from ..colab_vm_guard import DRIVE_KEYS
+from .guard import RESCUE_KEYS, delivery_expired, enter_result_rescue, result_release_decision, release_permit
 from .billing import (
     _QueueBudget, _positive_finite_float, physical_occupancy, record_compute_end, _effective_job_limits, _pool_balance_cu_in_conn, _pool_defaults_in_conn, _reconcile_attempt_cu_in_tx,
     _reserve_cu_check_in_conn, _reserved_cu_in_conn,
@@ -105,7 +106,7 @@ def _mark_card_resetting_in_tx(
 
 def clear_reset(slot):
     """解绑指令和原执行身份一同失效。"""
-    for key in ("reset_attempt_id", "reset_lease_id", "reset_gen", "execution_gen", "reset_release", "reset_since", "reset_idle_only", "deadline_sample"):
+    for key in ("reset_attempt_id", "reset_lease_id", "reset_gen", "execution_gen", "isolation_gen", "reset_release", "reset_since", "reset_idle_only", "deadline_sample"):
         slot.pop(key, None)
 
 
@@ -121,6 +122,8 @@ def finish_cleanup(slot, now):
     """经同步回执或心跳确认清理后，统一撤销本次绑定。"""
     slot["cleaned_attempt_id"] = slot.get("attempt_id")
     _consume_last_cleanup(slot)
+    for key in RESCUE_KEYS:
+        slot.pop(key, None)
     clear_reset(slot)
     DP.clear(slot)
     for key in ("release_reason", "release_kind", "agent_drained", "abnormal_release", "release_deadline"):
@@ -129,9 +132,6 @@ def finish_cleanup(slot, now):
                 idle_since=round(now, 3))
     for key in ("start_binding", "start_requests", "start_accepted_at", "hold_from", "reconcile_reason", "compute_state"):
         slot.pop(key, None)
-
-
-DRIVE_KEYS = ("instance_id", "attempt_id", "job_id", "lease_id", "lease_gen", "vm_launch_op_id")
 
 
 def rollback_prepare(card, *, vm=None):

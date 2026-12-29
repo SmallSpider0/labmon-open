@@ -236,7 +236,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 
 并发上限按物理 VM 计数。热卡摘要保留单任务字段，另有 `slots`、`reserved_vram_gb`、`reserved_ram_gb`、`reserved_cpus`。空卡的 `slots` 为空。每项含 `attempt_id`、`job_id`、`owner`、`state`、`started_at`、`vram_gb`、`ram_gb`、`cpus` 和 `excl`。可见任务另有 `project`、`jobs_name`、`job_name`。拼卡时按实例和尝试关联实占 `used_vram_gb` 及进度 `progress`（当前步、总步数），缺采样为 `null`。普通成员在等待队列、热卡、槽位、抢卡任务和历史中均看不到其他任务的编号、尝试、项目、队列与失败说明，也看不到池主专属的同步阶段与交付凭据，但可见纯硬件机型顺位（`targets` / `accel`）。已加入该池的管理员可像算力池一样查看同池任务详情，但仍剥离池主供给端内部字段。
 
-同一实例以 `submitted_by` 和 `project` 分隔执行目录 `/tmp/labmon/workspaces/<用户>/<项目>/work`。同项目同用户共享代码、输入和缓存，同源 Drive 输入只拉一次，断点独立恢复。`LABMON_PROJ` 与 `LABMON_WORK_DIR` 均指向工作区根，解压只有一个顶层目录时命令的 `PWD` 进入该子目录。再次上传不刷新已有输入。依赖检查、补齐、执行和写回共用工作区的 `.cache`（`LABMON_CACHE`）与独立队列根下的 `.scratch`（`LABMON_SCRATCH`，成功后删除）。协议 `work_dir` 仍指向 `leases/<attempt_id>/work`，存独立清单、环境、日志与退出记录。输出和断点各用本次的 `LABMON_OUT_DIR` 和 `LABMON_CKPT_DIR`。自动交付只收输出目录和日志。从受理到交付确认均计入引用，最后一项清理时回收共享区。保卡撤任务登记，复用前按 worker 文件锁清除旧版无署名无期限排空。释卡才整机排空，停止中的实例拒绝预约与投递。
+新受管实例按尝试独立拉取个人输入，在 `leases/<attempt_id>/work` 执行，`TMPDIR` 指向同租约的 `tmp`。旧协议按提交者和项目共用执行目录。`LABMON_PROJ` 与 `LABMON_WORK_DIR` 均指向工作区根，解压只有一个顶层目录时命令的 `PWD` 进入该子目录。再次上传不刷新已有输入。依赖检查、补齐、执行和写回共用工作区的 `.cache`（`LABMON_CACHE`）与独立队列根下的 `.scratch`（`LABMON_SCRATCH`，成功后删除）。协议 `work_dir` 仍指向 `leases/<attempt_id>/work`，存独立清单、环境、日志与退出记录。输出和断点各用本次的 `LABMON_OUT_DIR` 和 `LABMON_CKPT_DIR`。自动交付只收输出目录和日志。旧协议从受理到交付确认均计入引用，最后一项清理时回收共享区。保卡撤任务登记，复用前按 worker 文件锁清除旧版无署名无期限排空。释卡才整机排空，停止中的实例拒绝预约与投递。
 
 受管 Agent 在 `pool_lease` 保留首任务摘要，同时声明 `slot_protocol=1`，上报 `active_slots`、`active_attempt_ids` 和 `completed_slots`。仅在当前实例按此协议确认在跑槽后，才可预约同租约的追加任务并下发 `append_slot=true`。旧 Agent 保留单槽绑定与上传权限。
 
@@ -359,7 +359,7 @@ k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超
   - 有效心跳 `≤ 120s`（`PROVIDER_STALE_S`）视为在线；超过 `120s` 暂停普通新派发（`stale`）；达到 `180s`（`PROVIDER_OFFLINE_FREEZE_S`）进入供给端自动离线冻结（`provider_frozen: true`），冻结所有新派单入口（冷启、热复用、立即试抢、收编接单与发件箱物化延后），不阻断停止、对账与结果补传；仅新鲜且完整的重连对账（`sessions_complete: true`）自动解除供给端冻结，重复旧样本不刷新有效心跳时间。主备切换冻结 `lease_frozen` 保持独立，须人工核实解冻。
   - 离线满 180s 且本池存在仍可能计费的托管卡（`managed_unconfirmed > 0`）时，事务内登记唯一事件并在事务外定向推送给池主（`service.notify(..., to=[owner], cat="host_lease")`），按离线周期、单代抢救与单次释放分别去重，无活跃托管卡不推手机。
   - `labmon colab host run / install --offline-stop-s <秒>` 默认和下限均为 3600 秒。供给端与看板失联、VM 上的看板同步和控制操作均中断满该时长，且能核实平台状态、没有在途操作、所有槽已结束并确认交付或无需交付时，本机守护才可自主停卡。缺少控制链路证据时保留。
-  - 独立 VM 看门狗（`colab_vm_guard.py`）记录控制间隔，持锁复核停卡，不按本地空闲时间自主释放。自动交付在[正常等待窗](colab-pool.md#自动交付与抢救)内保持 `pending` 和 `active`。不可重试或等待超时才进入结果抢救，固定 `rescue_started_at`（后续报告只可缩短不顺延），常规抢救窗 `1500s`，交付截止 `1800s`。到期时 VM 在本地记 `delivery_expired=true` 并结束等待。自动交付记 `drive_stage=expired`，保留计算退出码和上游错误，缺少原因时用 `result_unconfirmed`。看板将对应槽置为 `reconcile_hold`（`hold_from=result_unconfirmed`），保留原租约目录，暂停复用。到期或等待期间重置超时均不触发整机释放。同代交付确认后仍接收迟到的清理回执，按槽恢复复用或继续已申请的释放。自动模式须有供给端核验回执。同代租约一旦进入 `result_state="confirmed"` 即双端单调锁定（仅绑定新租约重置），清理租约目录前先持锁原子持久化终态与 `cleaned=True`（未确认拒绝删目录），且交付未确认或抢救窗内阻断 Agent 提前空闲/释卡超时退出。
+  - 独立 VM 看门狗（`colab_vm_guard.py`）记录控制间隔，持锁复核停卡，不按本地空闲时间自主释放。自动交付在[正常等待窗](colab-pool.md#自动交付与抢救)内保持 `pending` 和 `active`。不可重试或等待超时才进入结果抢救，固定 `rescue_started_at`（后续报告只可缩短不顺延），常规抢救窗 `1500s`，交付截止 `1800s`。到期时 VM 在本地记 `delivery_expired=true` 并结束等待。自动交付记 `drive_stage=expired`，保留计算退出码和上游错误，缺少原因时用 `result_unconfirmed`。看板将对应槽置为 `reconcile_hold`（`hold_from=result_unconfirmed`），暂停复用。供给端和 VM 均上报 `isolation_protocol=1` 时，在线实例详情显示 `isolation_ready=true`。自动交付到期且协议就绪后可签发 `drive_stage=revoke`，携带原六项同步身份及 `execution_gen`。`cleaned` 必须回显当前重置代次及匹配的 `isolated_gen`、任务和物理启动身份。核验通过后可复用，原记录仍为 `expired`。交付到期和重置超时均不触发整机释放。同代交付确认后仍接收迟到的清理回执，按槽恢复复用或继续已申请的释放。自动模式须有供给端核验回执。同代租约一旦进入 `result_state="confirmed"` 即双端单调锁定（仅绑定新租约重置），清理租约目录前先持锁原子持久化终态与 `cleaned=True`（未确认拒绝删目录），且交付未确认或抢救窗内阻断 Agent 提前空闲/释卡超时退出。
 
 - **内部协议增量（白名单可选字段，向后兼容旧客户端）**：
   - 供给端请求带 `X-Labmon-Client`（运行中的 labmon 提交号）。心跳成功响应附 `commit` 与 `client_status`，沿用 `wait` 的版本判断。只有 `outdated`、`below_minimum` 允许[空闲升级](colab-pool.md)，`current`、`unknown` 或缺少信号均跳过。最低版本不阻断供给端对账与回执。
@@ -397,7 +397,7 @@ k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超
 | 仅池主可见（`provider_info` / `provider`） | `unnamed_session_count`、`sessions_ambiguous`、`sessions_error` | 服务端按列表重算尚未收编的未命名会话数。身份无法核实时标记歧义，查询失败时提供脱敏短因。 |
 | 仅池主可见（池顶层） | `managed_unconfirmed`、`guarded_count`、`rescue_count`、`rescue_until`、`rescue_hard_until`、`supply_alert` | 按受管实例去重计数；两项截止为最早看板 Unix 秒或 `null`；`supply_alert` 取 `rescuing`/`release_unconfirmed`/`offline`/`stale`/`reconciling`/`null`；任一托管卡停卡失败或待确认满 60 秒时优先显示 `release_unconfirmed`；普通成员响应不含上述字段 |
 | 仅池主可见（`warm_cards[]`） | `guard_version`、`guard_state`、`result_state`、`drive_stage`、`guard_reason`、`rescue_started_at`、`rescue_until`、`rescue_hard_until` | 未知或缺少 `guard_version` 时不可展示为已启用离线看门狗保护；`drive_stage` 展示供给端同步阶段（`preparing`/`ready`/`running`/`pushing_ckpt`/`finalizing`/`pushing_out`/`confirmed`/`rescuing`/`expired`），普通成员响应一律剥离 |
-| 池主与成员共有（`warm_cards[]` 非池主脱敏摘要） | `state`、`rescuing`、`rescue_eta`、`delivery_unconfirmed` | 非池主仅在抢救保护或交付未确认时获上述只读布尔与截止秒，不含 `guard_reason`、他人任务名或控制按钮 |
+| 池主与成员共有（`warm_cards[]` 非池主脱敏摘要） | `state`、`rescuing`、`rescue_eta`、`delivery_unconfirmed`、`result_retained`、`disk_block` | 本地保留标记跨任务有效，磁盘余量不足为 `low`、无法核实为 `unknown`、正常为空。非池主仅见状态和截止秒，不含 `guard_reason`、他人任务名或控制按钮 |
 | 非池主可选（池顶层） | `supply_block` | 仅在池内存在抢救保护（`rescuing`）或释放待确认（`release_unconfirmed`）实例时向非池主返回脱敏阻塞标识，不含计数与敏感诊断，不计入侧栏红点 |
 
 ### Colab 池成员邀请确认制、Google 邮箱与 Drive 自动共享
@@ -436,7 +436,7 @@ Schema v10 新增 `colab_public_submissions`。池配置的 `provider_state.publ
   - 池主未关闭同步且任务未指定目录，供给端具备自动同步（`drive_sync_ready=true`）且本人目录已共享：自动预拉 `<本人目录>/projects/<project_id>/`、运行中按 `.sync_token` 自动增量回传断点、结束后自动回传产物与完整日志（确认项目目录不存在时按空输入启动）；
   - 在默认项目目录或 `drive=` 指定目录下，自动同步只从 `checkpoints/<job_id>/` 恢复、增量写入和清理断点。同一任务重试沿用该分区，新任务即使同名也使用新分区。旧 `checkpoints/` 根下的断点保留供显式取回，自动同步不读取或迁移。
   - `public=datasets/flowers-v1,weights/orbit-v2` 声明 1 至 32 个互异的 `分类/名称`，分类限 `datasets`、`weights`、`envs`。禁止空段、保留名、子路径与重复键。与 `needs=` 独立，不能和 `drive=none` 同用。准备计划冻结目录绑定和授权代次，回执带 `public_key`。公共授权未就绪只阻止依赖它的任务。
-  - `pull=none`：跳过个人输入与历史断点拉取，仍准备声明的公共资源，可复用已有工作区，仍回传新断点与产物；
+  - `pull=none`：跳过个人输入与历史断点拉取，仍准备声明的公共资源并回传新断点与产物。新实例不继承上一单工作区。
   - `drive=none`：优先级最高，完全关闭本次三段同步与交付等待；
   - `drive=<相对子目录>`：相对本人目录，与 `drive push --drive` 共用校验。上传成功返回清单参数（JSON 的 `queue_hint`）和复用提示。目录名不可用 `none`，严格拦截空值、空白、逗号、重复键、绝对路径、远端前缀、反斜杠、`..`/`.` 段、重复分隔符与非法 `pull` 值（回 400）；
   - `POST /api/queue/add` 对 Colab 池新增返回 `job_ids`（任务名到数字 `job_id` 映射）；冷启与热卡复用统一注入共享下载缓存 `PIP_CACHE_DIR=/tmp/labmon/pip-cache`。

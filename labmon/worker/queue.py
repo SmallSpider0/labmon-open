@@ -1474,7 +1474,12 @@ def expand(s, env):
 TaskDirs = namedtuple("TaskDirs", "queue_root project_root execution_cwd cache_dir scratch_dir shared_root public_root")
 
 
-_LEASE_KEYS = _P.COLAB_TASK_ENV_KEYS + ("LABMON_ATTEMPT_ID", "LABMON_LEASE_ID", "LABMON_LEASE_GEN", "LABMON_PUBLIC_ROOT")
+_LEASE_KEYS = _P.COLAB_TASK_ENV_KEYS + ("LABMON_ATTEMPT_ID", "LABMON_LEASE_ID", "LABMON_LEASE_GEN", "LABMON_PUBLIC_ROOT", "TMPDIR")
+
+
+def clear_lease_env(env):
+    for key in _LEASE_KEYS + ("LABMON_WORKSPACE_OWNER", "LABMON_PREPARED_PUBLIC", "LABMON_SYNC_TOKEN", "QUEUE_STATE", "QUEUE_LOGS"):
+        env.pop(key, None)
 
 
 def task_lease(env):
@@ -1501,6 +1506,8 @@ def task_environment(q, dirs, **hardware):
     """依赖检查和实际启动共用初始环境及加载 .env 后需要恢复的键。"""
     env = dict(os.environ, QUEUE_ROOT=dirs.queue_root, LABMON_CACHE=dirs.cache_dir)
     lease = q.get("lease") or task_lease(os.environ)
+    if lease:
+        clear_lease_env(env)
     env.update(lease)
     if dirs.scratch_dir:
         env["LABMON_SCRATCH"] = dirs.scratch_dir

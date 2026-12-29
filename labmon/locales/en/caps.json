@@ -130,6 +130,7 @@
   "unsup_compute_scope": "Ephemeral instances launch per project and are not controlled by the project's compute scope toggle.",
   "unsup_task_env": "Push-reporting instances (Notebook track/attach) do not launch subprocesses through a worker, so $LABMON_PROJ, $LABMON_PUBLIC, $LABMON_SHARED, and hardware variables are not injected. Use `labmon queue new colab:<owner> jobs.txt` for a managed queue.",
   "unsup_colab_drive_share": "Available only for Colab pools.",
+  "unsup_colab_result_isolation": "Output isolation support has not been confirmed for both the provider and instance.",
   "unsup_colab_warm_reuse": "Warm reusable leases (pool_lease_start / pool_lease_reset) require managed Colab pool agent instances.",
   "hc_au_off": "Automatic updates disabled",
   "hc_au_default": "Automatic install (Windows default)",

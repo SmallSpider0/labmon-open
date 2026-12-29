@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
 import sys
 import threading
 import time
@@ -86,10 +87,13 @@ class VmTest(MediumTest):
         for encoded in (data["encoded"], None):
             self.assertTrue(labmon_ephemeral.install_verified_script(script, data["sha"], encoded))
         ast.parse(Path(script).read_text(), feature_version=(3, 8))
+        standalone = runpy.run_path(script)
+        self.assertEqual(standalone["DRIVE_KEYS"], guard.DRIVE_KEYS)
+        self.assertTrue(callable(standalone["_archive_attempt"]))
         bundle = workerctl.worker_zipapp_bytes()
         self.assertLessEqual(len(bundle), workerctl.WORKER_ZIPAPP_MAX_BYTES)
         with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
-            self.assertFalse(any("colab_vm_guard" in n for n in archive.namelist()))
+            self.assertFalse(any("colab_vm_guard" in n or "colab_vm_isolation" in n for n in archive.namelist()))
 
     def test_strict_final_receipt(self):
         obj = guard._reader(self.state)

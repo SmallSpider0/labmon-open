@@ -5676,6 +5676,15 @@ module.exports = function register(ctx) {
     ok(!hDrainPlain.includes("结果抢救中"), "无 drive_stage 的 draining_release 也不得误报结果抢救中");
 
     // 2. drive_stage=expired 且残留 rescue_until / guard_state=rescuing：交付未确认优先，不被结果抢救中覆盖
+    const retained = renderCards([
+      {host_id: "held", session_name: "held", state: "warm_idle", result_retained: true,
+       idle_since: now - 20, idle_release_s: 60, disk_block: "low"},
+    ]);
+    has(retained, "磁盘余量不足，暂停派单");
+    has(retained, "本地保留未交付结果");
+    ok(!retained.includes('data-cp-act="release-warm"'), "保留结果禁止普通释卡");
+    has(renderCards([{host_id: "unknown", state: "busy", disk_block: "unknown"}]), "磁盘余量未知");
+
     const hExpired = renderCards([
       {host_id: "colab-exp", session_name: "labmon-exp", accel: "A100", state: "draining_release",
        guard_version: 1, guard_state: "rescuing", result_state: "failed", drive_stage: "expired",

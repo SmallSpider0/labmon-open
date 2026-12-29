@@ -1422,7 +1422,7 @@ function colabJobKey(act, pid, project, jobs, job, aid = "") {
  * @param {string} label
  */
 function colabWarmReleaseSpec(p, wc, hid, label) {
-  if (!wc || wc.state !== "warm_idle" || wc.guard_state === "rescuing" || !LIVE || !p?.is_owner || ME?.write === false) return null;
+  if (!wc || wc.result_retained || wc.state !== "warm_idle" || wc.guard_state === "rescuing" || !LIVE || !p?.is_owner || ME?.write === false) return null;
   const sname = String(wc.session_name || "").trim();
   const safeHid = String(hid || wc.host_id || "").trim();
   const keyId = sname || safeHid;
@@ -2941,7 +2941,7 @@ function colabRacksSec(p, liveEntries, now) {
     }
     const {ltBtn, stopKeepBtn, canPoolKill, relBtn: taskRelease} = colabRackActions(p, hid,
       {qProj, qJobs, qJob, qAid, isManaged, wcActive, curJ, h, shared});
-    let relBtn = taskRelease;
+    let relBtn = wc?.result_retained ? "" : taskRelease;
     if (isManaged && wc?.state === "warm_idle" && !isRescuing && !isDriveExpired && LIVE && p.is_owner && !colabIsObserver(p) && ME?.write !== false) {
       const wSpec = colabWarmReleaseSpec(p, wc, hid, label);
       if (wSpec) {
@@ -2968,6 +2968,8 @@ function colabRacksSec(p, liveEntries, now) {
     }
     // 运行中热卡：直接展示估算单价 CU/h 与 max_cu / timeout_min 保护余量；空闲热卡展示参考单价与空闲自动释卡余量；池主附加实例离线兜底与抢救状态
     const guardParts = [];
+    if (wc?.result_retained) guardParts.push(`<span class="colab-guard-item is-warn">${esc(t("colab.rack_retained"))}</span>`);
+    if (wc?.disk_block) guardParts.push(`<span class="colab-guard-item is-warn">${esc(t(wc.disk_block === "low" ? "colab.rack_disk_low" : "colab.rack_disk_unknown"))}</span>`);
     if (wc?.budget_block_reason) guardParts.push(`<span class="colab-guard-item is-warn">${esc(t("colab.rack_budget_pause", {reason: wc.budget_block_reason}))}</span>`);
     if (!shared && wc?.slots?.length) {
       const risk = colabDeadlineHtml(wc.slots[0]);
@@ -3026,7 +3028,7 @@ function colabRacksSec(p, liveEntries, now) {
         const remMin = Math.max(0, Math.round(tmMin - elMin));
         guardParts.push(`<span class="colab-guard-item${tmRatio >= 0.85 ? " is-warn" : ""}" ${tip(t("colab.rack_tm_tip", {el: elMin, max: Math.round(tmMin), rem: remMin}))}>${t("colab.rack_tm_lbl", {el: `<b>${elMin}`, max: `${Math.round(tmMin)}</b>`})}</span>`);
       }
-    } else if (!wc?.draining && wc?.idle_since && (wc?.idle_release_s ?? p.idle_release_s) != null) {
+    } else if (!wc?.result_retained && !wc?.draining && wc?.idle_since && (wc?.idle_release_s ?? p.idle_release_s) != null) {
       const limS = Number(wc.idle_release_s ?? p.idle_release_s);
       const idleS = Math.max(0, Math.round(now - Number(wc.idle_since)));
       if (limS > 0) {
