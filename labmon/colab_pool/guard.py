@@ -244,20 +244,17 @@ def guard_view(pid: str, grab: Mapping[str, Any], health: ProviderHealth, *, now
         reason = None if health.quiet_session_failure else "reconciling"
     out: dict[str, Any] = {"provider_online": block is None, "provider_frozen": health.offline_frozen,
                            "provider_status": reason or "online", "lease_frozen": bool(grab.get("lease_frozen"))}
+    cards = managed_unconfirmed_cards(grab, pool_id=pid)
+    rescues = [s for c in cards if c.get("state") != "releasing" for s in card_slots(c) if s.get("sync_failed")]
+    releasing = any(c.get("state") == "releasing" and not release_in_grace(c, now=now) for c in cards)
+    card_alert = "release_unconfirmed" if releasing else "rescuing" if rescues else None
     if is_owner:
-        cards = managed_unconfirmed_cards(grab, pool_id=pid)
-        rescues = [s for c in cards if c.get("state") != "releasing" for s in card_slots(c) if s.get("sync_failed")]
-        releasing = any(c.get("state") == "releasing" and not release_in_grace(c, now=now) for c in cards)
         out.update(rescue_hard_until=min((c["rescue_hard_until"] for c in rescues if c.get("rescue_hard_until")), default=None),
                    managed_unconfirmed=len(cards), rescue_count=sum(c.get("state") != "releasing" and
                        any(s.get("sync_failed") for s in card_slots(c)) for c in cards),
                    rescue_until=min((c["rescue_until"] for c in rescues if c.get("rescue_until")), default=None),
-                   supply_alert="release_unconfirmed" if releasing else "rescuing" if rescues else reason,
+                   supply_alert=card_alert or reason,
                    guarded_count=sum(c.get("guard_version") == 1 for c in cards))
-    else:
-        cards = managed_unconfirmed_cards(grab, pool_id=pid)
-        releasing = any(c.get("state") == "releasing" and not release_in_grace(c, now=now) for c in cards)
-        rescues = any(c.get("state") != "releasing" and any(s.get("sync_failed") for s in card_slots(c)) for c in cards)
-        if releasing or rescues:
-            out["supply_block"] = "release_unconfirmed" if releasing else "rescuing"
+    elif card_alert:
+        out["supply_block"] = card_alert
     return out

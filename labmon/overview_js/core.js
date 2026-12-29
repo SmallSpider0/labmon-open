@@ -3545,7 +3545,7 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
   } else if (unnamed && providerOnline && providerStatus === "online" && !provInfo?.sessions_ambiguous) {
     sessionHint = t("colab.supply_sess_skipped", {n: unnamed});
   }
-  const blocked = !providerOnline || providerFrozen || leaseFrozen || providerStatus !== "online" || !!supplyBlock;
+  const blocked = !providerOnline || providerFrozen || leaseFrozen || providerStatus !== "online";
   /** @param {Record<string, any>} fields */
   const mk = fields => ({
     kind: "ok",
@@ -3637,14 +3637,13 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
     });
   }
 
-  // 3b. 非池主脱敏池级抢救/释放阻塞（无计数与操作，不计入侧栏红点）
+  // 3b. 非池主脱敏实例级抢救/释放阻塞（无计数与操作，不计入侧栏红点，不误标整池暂停派单）
   if (!isOwner && (supplyBlock === "rescuing" || supplyBlock === "release_unconfirmed")) {
     const isRel = supplyBlock === "release_unconfirmed";
     return mk({
       kind: supplyBlock,
       level: "warn",
       label: t(isRel ? "colab.supply_rel_unconf_lbl" : "colab.supply_rescuing_lbl"),
-      bannerBadge: t("colab.supply_pause_dispatch"),
       title: t(isRel ? "colab.supply_rel_unconf_mem_title" : "colab.supply_rescuing_title"),
       message: t(isRel ? "colab.supply_member_rel_msg" : "colab.supply_member_rescuing_msg"),
       extra: extraParts.join(t("colab.sep_semi")),

@@ -5637,10 +5637,11 @@ module.exports = function register(ctx) {
     const pBlk = {pool_id: "colab:boss", is_owner: false, provider_online: true, provider_status: "online", supply_block: "rescuing"};
     const CBlk = mkCtx(ovSrc, {...structuredClone(snap), hosts: [], colab_pools: [{...structuredClone(snap.colab_pools[0]), ...pBlk}]}, {hash: "#/colab", filename: "overview.js", me: memMe});
     const smBlk = run(CBlk, `colabSupplyMeta(${JSON.stringify(pBlk)}, ${now})`);
-    ok(smBlk.kind === "rescuing" && smBlk.level === "warn" && smBlk.showBanner === true && smBlk.attention === false && smBlk.blocked === true);
+    ok(smBlk.kind === "rescuing" && smBlk.level === "warn" && smBlk.showBanner === true && smBlk.attention === false && smBlk.blocked === false);
     const hBlk = page(CBlk, "#/colab");
     has(hBlk, 'data-colab-supply="colab:boss" data-supply-kind="rescuing"');
-    has(hBlk, "等待池主处理完成");
+    has(hBlk, "其余可用实例不受影响");
+    ok(!hBlk.includes("暂停派单"));
   });
 
   // #1420/#1426 Colab 池卡片顶栏外置成员与邀请一级入口 + 独立成员与邀请抽屉拆分
