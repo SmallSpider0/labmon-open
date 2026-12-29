@@ -602,7 +602,7 @@ function srvWorkSec(x, {allowKaMark = true} = {}) {
 function hostNowSec(h) {
   const c = hostCaps(h), isEph = c.source === "ephemeral", isLoc = c.home?.[0] === "local";
   const hasInfo = !!h.status?.info, info = h.status?.info || {}, gs = info.gpus || [];
-  const cpuTot = info.cpu_quota || info.nproc || 0, mem = info.mem;
+  const cpuDisp = hostCpuDisplay(info), cpuTot = cpuDisp.total, mem = info.mem;
   const now = D.generated || Date.now() / 1000, t0 = now - RANGE * 3600;
   const lazySer = hasInfo && !Array.isArray(h.series) && !!h.series_omitted && LIVE;
   if (lazySer) ensureHostSeries(h.id);
@@ -726,16 +726,17 @@ function hostNowSec(h) {
       hasTot ? `${hasUsed ? mb2g(vUsed) : "—"} / ${mb2g(vTot)} GiB${vStatusBadge}` : `—${vStatusBadge}`, vSpk, gpuTip + (gpuDiag.hasIssue ? "\n" + gpuDiag.tip : ""));
   } else if (gpuDiag.hasIssue) {
     const bkBadge = gpuDiag.backend === "rocm" ? `<span class="badge b-mute tag-sm">${esc(t("common.gpu_rocm_badge"))}</span> ` : "";
-    r += resBarRow("GPU", fbar([], 1, "big"), `${bkBadge}<span class="badge b-warn tag-sm">${esc(gpuDiag.badge)}</span>`, `<span class="mut">${esc(gpuDiag.errorText || t("common.gpu_stale_tip"))}</span>`, gpuDiag.tip);
+    r += resBarRow("GPU", fbar([], 1, "big"), `${bkBadge}<span class="badge ${gpuDiag.badgeCls || "b-mute"} tag-sm">${esc(gpuDiag.badge)}</span>`, `<span class="mut">${esc(gpuDiag.errorText || gpuDiag.tip)}</span>`, gpuDiag.tip);
   } else if (isEph && h.accel) {
     r += resBarRow(esc(t("member.sh_res_accel")), fbar([[0, "var(--accent)"]], 1, "big"), `<b>${esc(h.accel)}</b>`, `<span class="mut">${esc(t("member.sh_wait_sample"))}</span>`);
   }
-  if (info.cpu_used != null || cpuTot) {
+  if (cpuDisp.used != null || cpuTot) {
     const thr = thrTag(h);
-    const cFb = thr || (h.cpu_quota != null ? esc(t("member.sh_cap_core", {n: h.cpu_quota})) : "");
+    const cFb = thr || (!cpuDisp.quotaNote && h.cpu_quota != null ? esc(t("member.sh_cap_core", {n: h.cpu_quota})) : "");
     const cSpk = hasSerCap && cpuTot ? sp(x => x.cpu != null ? 100 * x.cpu / cpuTot : null, {}, cFb) : cFb;
-    r += resBarRow("CPU", fbar([[info.cpu_used || 0, "var(--accent)", t("member.sh_res_used_core", {v: g1(info.cpu_used)})]], cpuTot || Math.max(info.cpu_used || 1, 1), "big"),
-      `${info.cpu_used != null ? g1(info.cpu_used) : "—"} / ${cpuTot ? g1(cpuTot) : "—"} ${esc(t("member.sh_unit_core"))}${thr ? ` ${thr}` : ""}`, cSpk);
+    const cQuotaHtml = cpuDisp.quotaNote ? `<span class="mut"${cpuDisp.tip ? " " + tip(cpuDisp.tip) : ""}>${esc(cpuDisp.quotaNote)}</span>` : "";
+    r += resBarRow("CPU", fbar([[cpuDisp.used || 0, "var(--accent)", t("member.sh_res_used_core", {v: g1(cpuDisp.used)})]], cpuTot || Math.max(cpuDisp.used || 1, 1), "big"),
+      `${cpuDisp.used != null ? g1(cpuDisp.used) : "—"} / ${cpuDisp.totalText} ${esc(t("member.sh_unit_core"))}${cQuotaHtml}${thr ? ` ${thr}` : ""}`, cSpk, cpuDisp.tip);
   }
   if (mem) {
     const hi = mem.limit && (mem.anon ?? mem.used) / mem.limit >= 0.9;

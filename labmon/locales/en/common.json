@@ -939,8 +939,10 @@
   "gpu_util_unavail": "Util unavailable",
   "gpu_stale_badge": "Stale sample",
   "gpu_stale_tip": "Using previous VRAM sample; not counted as free capacity",
+  "gpu_unavail_badge": "GPU unavailable",
+  "gpu_no_cards_stale_tip": "No GPU data collected; GPU scheduling unavailable",
   "gpu_procs_unavail_tip": "GPU processes unverified; empty list does not mean idle",
-  "gpu_err_cli_missing": "GPU CLI not found; GPU unavailable",
+  "gpu_err_cli_missing": "GPU CLI not detected; CPU tasks only",
   "gpu_err_cli_missing_rocm": "amd-smi missing; GPU unavailable",
   "gpu_err_cli_missing_cuda": "nvidia-smi missing; GPU unavailable",
   "gpu_err_timeout": "GPU query timed out; admission paused",
@@ -1557,5 +1559,7 @@
   "per_host_par_bad": "Concurrency must be an integer in 1–{max}",
   "per_host_cap_warn": "Some workers lack per_host1. Upgrade workers before setting a limit (0 to clear is always allowed).",
   "per_host_cap_unsup": "This queue type does not support per-host limits.",
-  "per_host_clear_sum": "Clear per-host cap"
+  "per_host_clear_sum": "Clear per-host cap",
+  "cpu_soft_quota_note": "Quota {n} cores",
+  "cpu_soft_quota_tip": "{nproc} host cores total (CPU usage is host-wide); scheduling quota {quota} cores"
 }

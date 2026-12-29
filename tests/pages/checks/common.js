@@ -2798,4 +2798,75 @@ function registerSvgAndFilterMenu(ctx) {
     ok(!enUtilHow.includes("nvidia-smi") && enUtilHow.includes("GFX") && enUtilNone === "Util unavailable", "英文利用率文案不得写死 nvidia-smi");
     ok(!run(C, 't("cli.gpus")').includes("nvidia-smi") && !run(C, 't("cli.gpus", {}, {lang: "en"})').includes("nvidia-smi"), "cli.gpus 中英均不得写死 nvidia-smi");
   });
+
+  t("common", "Issue #1904：hostCpuDisplay、无卡 gpus_stale 语义、skipPersonalTag 与 placeTip 右缘夹紧", () => {
+    const C = mkCtx(ovSrc, OV, {hash: "#/", filename: "overview.js"});
+    // 1. CPU 口径：整机统计（cpu_ns == null）且 config 软配额 < nproc 按整机 nproc 展示并附配额说明；容器 cgroup（cpu_ns != null、cfs 或缺省）仍按 cpu_quota
+    const soft = run(C, 'hostCpuDisplay({cpu_used: 3.7, cpu_quota: 2.0, cpu_quota_src: "config", cpu_ns: null, nproc: 4})');
+    ok(soft.softQuota === true && soft.total === 4 && soft.totalText === "4" && soft.quotaNote === "配额 2 核", JSON.stringify(soft));
+    has(soft.tip, "整机共 4 核"); has(soft.tip, "调度配额 2 核");
+    const softEn = run(C, '(() => { setLangPref("en"); try { return hostCpuDisplay({cpu_used: 3.7, cpu_quota: 2.0, cpu_quota_src: "config", cpu_ns: null, nproc: 4}); } finally { setLangPref("zh-CN"); } })()');
+    ok(softEn.quotaNote === "Quota 2 cores", JSON.stringify(softEn));
+    const cgCfg = run(C, 'hostCpuDisplay({cpu_used: 4.0, cpu_quota: 4.0, cpu_quota_src: "config", cpu_ns: 123456789000, nproc: 32})');
+    ok(cgCfg.softQuota === false && cgCfg.total === 4 && cgCfg.totalText === "4.0" && cgCfg.quotaNote === "", JSON.stringify(cgCfg));
+    const cgCfgZero = run(C, 'hostCpuDisplay({cpu_used: 0.0, cpu_quota: 4.0, cpu_quota_src: "config", cpu_ns: 0, nproc: 32})');
+    ok(cgCfgZero.softQuota === false && cgCfgZero.total === 4 && cgCfgZero.totalText === "4.0" && cgCfgZero.quotaNote === "", JSON.stringify(cgCfgZero));
+    const cfs = run(C, 'hostCpuDisplay({cpu_used: 1.5, cpu_quota: 2.0, cpu_quota_src: "cfs", nproc: 32})');
+    ok(cfs.softQuota === false && cfs.total === 2 && cfs.totalText === "2.0" && cfs.quotaNote === "", JSON.stringify(cfs));
+    const legacy = run(C, 'hostCpuDisplay({cpu_used: 1.5, cpu_quota: 2.0, nproc: 32})');
+    ok(legacy.softQuota === false && legacy.total === 2 && legacy.quotaNote === "", JSON.stringify(legacy));
+    const eqCfg = run(C, 'hostCpuDisplay({cpu_used: 3.0, cpu_quota: 4.0, cpu_quota_src: "config", nproc: 4})');
+    ok(eqCfg.softQuota === false && eqCfg.total === 4 && eqCfg.quotaNote === "", JSON.stringify(eqCfg));
+
+    // 2. 无卡主机 gpus_stale：不标「上次采样」也不拼「显存沿用上次采样」；cli_missing 用中性 b-mute，真实故障保留 b-warn
+    const noGpuCli = run(C, 'hostGpuDiag({status: {info: {gpus: [], gpus_stale: true, gpu_error: "cli_missing"}}})');
+    ok(noGpuCli.hasIssue && !noGpuCli.stale && noGpuCli.badge === "GPU 不可用" && noGpuCli.badgeCls === "b-mute", JSON.stringify(noGpuCli));
+    ok(!noGpuCli.tip.includes("上次采样") && !noGpuCli.tip.includes("显存沿用"), JSON.stringify(noGpuCli));
+    has(noGpuCli.tip, "未检测到 GPU 监控工具，仅可跑 CPU 任务");
+    const noGpuTimeout = run(C, 'hostGpuDiag({status: {info: {gpus: [], gpus_stale: true, gpu_error: "timeout"}}})');
+    ok(noGpuTimeout.hasIssue && !noGpuTimeout.stale && noGpuTimeout.badge === "采样失败" && noGpuTimeout.badgeCls === "b-warn", JSON.stringify(noGpuTimeout));
+    ok(!noGpuTimeout.tip.includes("上次采样") && !noGpuTimeout.tip.includes("显存沿用"), JSON.stringify(noGpuTimeout));
+    has(noGpuTimeout.tip, "超时");
+    const noGpuBare = run(C, 'hostGpuDiag({status: {info: {gpus: [], gpus_stale: true}}})');
+    ok(noGpuBare.hasIssue && !noGpuBare.stale && noGpuBare.badge === "GPU 不可用" && noGpuBare.badgeCls === "b-mute", JSON.stringify(noGpuBare));
+    ok(!noGpuBare.tip.includes("上次采样") && !noGpuBare.tip.includes("显存沿用"), JSON.stringify(noGpuBare));
+    const hasGpuStale = run(C, 'hostGpuDiag({status: {info: {gpus: [{i: 0, uuid: "g0", total: 24576, used: 0}], gpus_stale: true}}})');
+    ok(hasGpuStale.stale && hasGpuStale.badge === "上次采样" && hasGpuStale.badgeCls === "b-warn", JSON.stringify(hasGpuStale));
+    has(hasGpuStale.tip, "显存沿用上次采样");
+
+    // 3. skipPersonalTag 在 slice(0, max) 前过滤纯「个人」/「Personal」，保留「个人·共享」与其他标签
+    const tSkip = run(C, 'hostTagList({tags: [{k: "tenancy", text: "个人"}, {k: "disk", text: "本机盘"}]}, {max: 1, skipPersonalTag: true})');
+    ok(tSkip.length === 1 && tSkip[0].k === "disk", JSON.stringify(tSkip));
+    const tShared = run(C, 'hostTagList({tags: [{k: "tenancy", text: "个人·共享"}, {k: "disk", text: "本机盘"}]}, {max: 1, skipPersonalTag: true})');
+    ok(tShared.length === 1 && tShared[0].text === "个人·共享", JSON.stringify(tShared));
+
+    // 4. placeTip 测量前归零 left/top、扣滚动条 clientWidth 并设 maxWidth、防右缘越界与改视口宽失效缓存
+    const tipRes = run(C, `(() => {
+      const prevW = innerWidth, prevH = innerHeight, prevCw = document.documentElement.clientWidth;
+      innerWidth = 1280; innerHeight = 800; document.documentElement.clientWidth = 1265;
+      const seenLeftOnMeasure = [];
+      let curW = 380, curH = 60;
+      Object.defineProperty(TIP, "offsetWidth", {configurable: true, get() { seenLeftOnMeasure.push(TIP.style.left); return curW; }});
+      Object.defineProperty(TIP, "offsetHeight", {configurable: true, get() { return curH; }});
+      try {
+        TIP.style.left = "1150px";
+        TIP.style.top = "700px";
+        showTip({clientX: 1240, clientY: 120}, "右缘提示文本", null);
+        const r1 = {left: parseFloat(TIP.style.left), w: TIPS.w, maxW: TIP.style.maxWidth, vw: TIPS.vw};
+        // 窄屏宽度变更后即使文本相同也必须重新测量并收窄 maxWidth
+        innerWidth = 375; document.documentElement.clientWidth = 360; curW = 336;
+        showTip({clientX: 350, clientY: 120}, "右缘提示文本", null);
+        const r2 = {left: parseFloat(TIP.style.left), w: TIPS.w, maxW: TIP.style.maxWidth, vw: TIPS.vw};
+        hideTip();
+        const afterHide = {left: TIP.style.left, maxW: TIP.style.maxWidth, vw: TIPS.vw};
+        return {seenLeftOnMeasure, r1, r2, afterHide};
+      } finally {
+        innerWidth = prevW; innerHeight = prevH; document.documentElement.clientWidth = prevCw;
+      }
+    })()`);
+    ok(tipRes.seenLeftOnMeasure[0] === "0px" && tipRes.seenLeftOnMeasure[1] === "0px", `测量前应归零 left：${JSON.stringify(tipRes)}`);
+    ok(tipRes.r1.vw === 1265 && tipRes.r1.left >= 4 && tipRes.r1.left + tipRes.r1.w <= 1261 && tipRes.r1.maxW === "460px", `宽屏右缘应贴边夹紧且扣滚动条：${JSON.stringify(tipRes.r1)}`);
+    ok(tipRes.r2.vw === 360 && tipRes.r2.left >= 4 && tipRes.r2.left + tipRes.r2.w <= 356 && tipRes.r2.maxW === "336px", `窄屏右缘应重测并限制 maxWidth：${JSON.stringify(tipRes.r2)}`);
+    ok(tipRes.afterHide.left === "" && tipRes.afterHide.maxW === "" && tipRes.afterHide.vw === 0, `hideTip 应清理样式与宽度缓存：${JSON.stringify(tipRes.afterHide)}`);
+  });
 }

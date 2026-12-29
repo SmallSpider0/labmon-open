@@ -2197,4 +2197,108 @@ function registerRenewAlertTier(ctx) {
       "D.pool 尚未加载时应保留锚定徽标展示");
   });
 
+  t("host", "Issue #1904：个人机 CPU 软配额口径、无卡 cli_missing 中性态与不重复个人徽章", () => {
+    const S = JSON.parse(JSON.stringify(OV));
+    const base = JSON.parse(JSON.stringify(OV.hosts[0]));
+    const winCpu = {
+      ...base,
+      id: "pc-win-cpu", label: "Alice 工作机", owner: "alice", host_kind: "personal", standalone: true,
+      transport: "agent", platform: null, platform_kind: "none", share: "private", pool_id: null,
+      worker_up: true, lease_end: null, renew: null, borrow: null, lw: null, work_disk: null,
+      cpu_quota: 2,
+      caps: {...base.caps, link: "agent", home: ["local", "pc-win-cpu"], disk_scan: "work", claim: false, lifetime: "owned", deadline: false, platform_ops: "none", tenancy: "personal", keepalive: "none", pool: null},
+      tags: [{k: "tenancy", text: "个人", tip: "个人私有主机"}, {k: "disk", text: "本机盘", tip: "独立工作盘"}],
+      status: {
+        t: NOW - 5, gpu_procs_ok: false, running: [], external: [], gpu_procs: [], queues: [], waiting: [], overrides: [],
+        info: {
+          os: "windows", nproc: 4, cpu_quota: 2.0, cpu_quota_src: "config", cpu_ns: null, cpu_used: 3.7,
+          mem: {limit: 16.0, used: 7.2, src: "meminfo"},
+          gpus: [], gpus_stale: true, gpu_error: "cli_missing",
+        },
+        room: {ram: 8.8, cpu: 2.0, cpu_cap: 2, gpus: {}},
+      },
+    };
+    const cfsHost = {
+      ...base,
+      id: "srv-cfs", label: "CFS 容器", owner: null, standalone: false, pool_id: null,
+      worker_up: true,
+      status: {
+        t: NOW - 5, gpu_procs_ok: true, running: [], external: [], gpu_procs: [], queues: [], waiting: [], overrides: [],
+        info: {
+          os: "linux", nproc: 32, cpu_quota: 2.0, cpu_quota_src: "cfs", cpu_ns: 201382373909614, cpu_used: 1.5,
+          mem: {limit: 16.0, used: 4.0, src: "cgroup"}, gpus: [],
+        },
+        room: {ram: 12.0, cpu: 0.5, cpu_cap: 1, gpus: {}},
+      },
+    };
+    const cgCfgHost = {
+      ...base,
+      id: "srv-cg-cfg", label: "限额容器", owner: null, standalone: false, pool_id: null,
+      worker_up: true,
+      status: {
+        t: NOW - 5, gpu_procs_ok: true, running: [], external: [], gpu_procs: [], queues: [], waiting: [], overrides: [],
+        info: {
+          os: "linux", nproc: 32, cpu_quota: 4.0, cpu_quota_src: "config", cpu_ns: 123456789000, cpu_used: 4.0,
+          mem: {limit: 16.0, used: 4.0, src: "cgroup"}, gpus: [],
+        },
+        room: {ram: 12.0, cpu: 0.0, cpu_cap: 4, gpus: {}},
+      },
+    };
+    const sharedPersonal = {
+      ...winCpu,
+      id: "pc-bob-sh", label: "Bob 共享机", owner: "bob", host_kind: "owner_shared",
+      caps: {...winCpu.caps, tenancy: "owner_shared"},
+      tags: [{k: "tenancy", text: "个人·共享", tip: "共享个人主机"}, {k: "disk", text: "本机盘", tip: "独立工作盘"}],
+    };
+    S.hosts = [winCpu, cfsHost, cgCfgHost, sharedPersonal];
+    const VIEWER = {...ADMIN_ME, name: "viewer", admin: true, account: true, write: true, ops: true};
+    const C = accCtx(S, VIEWER, "#/hosts");
+    const card = run(C, 'hostCard(D.hosts.find(x => x.id === "pc-win-cpu"), {mode: "hosts"})');
+    const row = run(C, 'hostCompactRow(D.hosts.find(x => x.id === "pc-win-cpu"))');
+    const nowSec = run(C, 'hostNowSec(D.hosts.find(x => x.id === "pc-win-cpu")).h');
+    const res = run(C, 'resCard(D.hosts.find(x => x.id === "pc-win-cpu"))');
+    const lab = run(C, 'cardLab(D.hosts.find(x => x.id === "pc-win-cpu"), null, 0, 20, {L: 120})');
+
+    for (const [nm, html] of [["卡片", card], ["紧凑行", row], ["抽屉", nowSec], ["主机页", res]]) {
+      clean(html, `#1904 ${nm}`);
+      ok(!html.includes("3.7/2.0") && !html.includes("3.7 / 2.0"), `${nm} 不得再出现 3.7/2.0：${html}`);
+      has(html, "配额 2 核", `${nm} 应显示柔和配额说明`);
+      ok(!html.includes("上次采样") && !html.includes("显存沿用上次采样"), `${nm} 无卡主机不得出现上次采样/显存沿用`);
+      has(html, "GPU 不可用", `${nm} 无卡 cli_missing 应标 GPU 不可用`);
+      ok(!html.includes("b-warn"), `${nm} 无卡 cli_missing 不得用告警黄 b-warn`);
+    }
+    has(card, "3.7/4"); has(row, "3.7/4"); has(nowSec, "3.7 / 4 核"); has(res, "3.7 / 4 核");
+    has(card, "未检测到 GPU 监控工具，仅可跑 CPU 任务");
+    has(nowSec, "未检测到 GPU 监控工具，仅可跑 CPU 任务");
+    has(res, "未检测到 GPU 监控工具，仅可跑 CPU 任务");
+    ok(!nowSec.includes("上限 2 核"), "抽屉已显示配额 2 核时不应再重复上限 2 核");
+    has(lab, "3.7 / 4 核"); ok(!lab.includes("3.7 / 2.0"), "时间线 CPU 行悬停不得再出现 3.7 / 2.0");
+
+    // 标题含「个人 · alice」时不再重复绿色「个人」徽章，保留「本机盘」
+    has(card, "个人 · alice"); has(row, "个人 · alice");
+    ok(!card.includes('data-tag-k="tenancy"'), "他人视角卡片已有「个人 · alice」时不得重复渲染个人徽章");
+    ok(!row.includes('data-tag-k="tenancy"'), "他人视角紧凑行已有「个人 · alice」时不得重复渲染个人徽章");
+    has(card, ">本机盘</span>"); has(row, ">本机盘</span>");
+
+    // 个人·共享机保留「个人·共享」徽章
+    const shCard = run(C, 'hostCard(D.hosts.find(x => x.id === "pc-bob-sh"), {mode: "hosts"})');
+    has(shCard, "个人 · bob"); has(shCard, ">个人·共享</span>");
+
+    // 机主本人视角无「个人 · alice」标题徽标，仍保留「个人」徽章
+    const SELF = accCtx(S, {...OWNER_ME, name: "alice", admin: false, write: true, hosts: ["pc-win-cpu"]}, "#/hosts");
+    const selfCard = run(SELF, 'hostCard(D.hosts.find(x => x.id === "pc-win-cpu"), {mode: "hosts"})');
+    ok(!selfCard.includes("个人 · alice"), "机主本人视角无须标「个人 · alice」");
+    has(selfCard, ">个人</span>");
+
+    // 容器 cgroup 配额（cfs 或经 apply_cpu_quota 改为 config 但仍有 cpu_ns）仍按 cpu_quota 分母显示
+    const cfsCard = run(C, 'hostCard(D.hosts.find(x => x.id === "srv-cfs"), {mode: "hosts"})');
+    const cfsNow = run(C, 'hostNowSec(D.hosts.find(x => x.id === "srv-cfs")).h');
+    has(cfsCard, "1.5/2.0"); ok(!cfsCard.includes("配额 2 核"), "容器 cfs 配额不应显示软配额说明");
+    has(cfsNow, "1.5 / 2.0 核");
+    const cgCfgCard = run(C, 'hostCard(D.hosts.find(x => x.id === "srv-cg-cfg"), {mode: "hosts"})');
+    const cgCfgNow = run(C, 'hostNowSec(D.hosts.find(x => x.id === "srv-cg-cfg")).h');
+    has(cgCfgCard, "4.0/4.0"); ok(!cgCfgCard.includes("4.0/32") && !cgCfgCard.includes("配额 4 核"), "带 cpu_ns 的 config 配额容器不得误用 nproc");
+    has(cgCfgNow, "4.0 / 4.0 核"); ok(!cgCfgNow.includes("4.0 / 32"), "抽屉中带 cpu_ns 的 config 配额容器不得误用 nproc");
+  });
+
 }

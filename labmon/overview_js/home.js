@@ -447,13 +447,16 @@ function hostGpuBlock(h, gs, {compact = false, isEph = false, extraOut = null} =
   const diag = hostGpuDiag(h);
   if (!gs.length) {
     if (diag.hasIssue) {
-      const lbl = diag.errorText || t("common.gpu_stale_tip");
+      const lbl = diag.errorText || t("common.gpu_no_cards_stale_tip");
       const bkBadge = diag.backend === "rocm" ? `<span class="badge b-mute tag-sm">${esc(t("common.gpu_rocm_badge"))}</span>` : "";
-      const stBadge = `<span class="badge ${diag.stale || diag.error ? "b-warn" : "b-mute"} tag-sm">${esc(diag.badge)}</span>`;
+      const stCls = diag.badgeCls || "b-mute";
+      const stBadge = `<span class="badge ${stCls} tag-sm">${esc(diag.badge)}</span>`;
       if (compact) {
         if (extraOut) {
           if (bkBadge) extraOut.push(bkBadge);
-          extraOut.push(`<span class="badge ${diag.stale || diag.error ? "b-warn" : "b-mute"} tag-sm" ${tip(diag.tip || lbl)}>${esc(diag.errorText || diag.badge)}</span>`);
+          if (diag.error !== "cli_missing" || diag.backend) {
+            extraOut.push(`<span class="badge ${stCls} tag-sm" ${tip(diag.tip || lbl)}>${esc(diag.errorText || diag.badge)}</span>`);
+          }
         }
         return `<div class="hrow-gpu hrow-nogpu" ${tip(diag.tip || lbl)}><span class="hrow-vram sm">${bkBadge}${bkBadge ? " " : ""}${stBadge}</span><span class="hrow-bar-col"></span><span class="hrow-util sm mut">—</span></div>`;
       }
@@ -590,13 +593,16 @@ function hostCard(h, opts = {}) {
   const isPage = mode === "page", isCustom = mode === "custom", isHosts = mode === "hosts", now = D.generated || Date.now() / 1000;
   const c = hostCaps(h), isEph = c.source === "ephemeral", isLoc = c.home?.[0] === "local";
   const info = h.status?.info, gs = info?.gpus || [], m = info?.mem;
-  const st = hostState(h, now), tagsHtml = hostTags(h, {now});
+  const roPersonal = isOtherPersonalHost(h), roHost = isReadonlyHost(h);
+  const pTag = roPersonal ? personalOwnerTagHtml(h) : "";
+  const st = hostState(h, now), tagsHtml = hostTags(h, {now, skipPersonalTag: !!pTag});
   const maintBadge = !isEph ? hostMaintBadge(h, now, {compact: !isPage, noRiskExtra: !isPage}) : "";
   const maintBanner = !isEph ? hostMaintBanner(h, now) : "";
   const sx = (isEph || isLoc) ? null : (opts.shared !== undefined ? opts.shared : (typeof sharedParts === "function" ? sharedParts() : null));
   const dl = diskLine(h, {shared: sx, compact: !isPage});
-  const cpuTot = info ? (info.cpu_quota || info.nproc || 0) : 0, cpuThr = thrTag(h);
-  const cpuSpan = info ? `<span class="hc-rv num"><b>CPU</b> ${info.cpu_used != null ? g1(info.cpu_used) : "—"}/${cpuTot ? g1(cpuTot) : "—"}${cpuThr ? ` ${cpuThr}` : ""}</span>` : "";
+  const cpuDisp = info ? hostCpuDisplay(info) : null, cpuThr = thrTag(h);
+  const cpuQuotaHtml = cpuDisp?.quotaNote ? ` <span class="mut"${cpuDisp.tip ? " " + tip(cpuDisp.tip) : ""}>${esc(cpuDisp.quotaNote)}</span>` : "";
+  const cpuSpan = cpuDisp ? `<span class="hc-rv num"><b>CPU</b> ${cpuDisp.used != null ? g1(cpuDisp.used) : "—"}/${cpuDisp.totalText}${cpuQuotaHtml}${cpuThr ? ` ${cpuThr}` : ""}</span>` : "";
   const memSpan = info ? `<span class="hc-rv num"><b>${esc(t("member.home_lbl_mem"))}</b> ${m ? `<span style="${m.limit && m.used / m.limit >= 0.9 ? "color:var(--bad)" : ""}">${g1(m.used)}/${g1(m.limit)}G</span>` : "—"}</span>` : "";
   const diskSpan = dl ? `<span class="hc-rv hc-disk"><b>${esc(t("member.home_lbl_disk_short"))}</b> ${dl.html}</span>` : "";
   const {jobSum, metaTail, stNote, offInner} = hostRowCommon(h, now, st, isEph, "hc-stnote");
@@ -658,7 +664,6 @@ function hostCard(h, opts = {}) {
   }
   // 独立操作区（严格在 .hc-main 点击区之外，防误触；#1109：卡片墙/全部/独立主机页去除平铺管理与停 worker 按钮，仅留离线拉起与临时实例止损）
   const safeActs = [], dangerActs = [];
-  const roPersonal = isOtherPersonalHost(h), roHost = isReadonlyHost(h);
   if (roHost) {
     // 他人个人主机或只读排障主机：绝不渲染任何写操作按钮
   } else if (isPage) {
@@ -735,7 +740,6 @@ function hostCard(h, opts = {}) {
     ? `<div class="hc-acts">${safeActs.join("")}${dangerActs.length ? `<span class="hc-danger">${dangerActs.join("")}</span>` : ""}</div>` : "";
   const sel = !isPage && opts.curDrw?.k === "host" && opts.curDrw.id === h.id ? " sel" : "";
   const offCls = !info || (!h.worker_up && !h.worker_slow) ? " off" : "";
-  const pTag = roPersonal ? personalOwnerTagHtml(h) : "";
   const roTag = pTag
     ? ` ${pTag}`
     : (isAdminRoHost(h) && canUseFullScope() ? ` <span class="badge b-mute tag-sm">${esc(t("common.hst_other_ro_tag"))}</span>` : "");
@@ -917,7 +921,9 @@ function hostCompactRow(h, opts = {}) {
   const c = hostCaps(h), isEph = c.source === "ephemeral";
   const info = h.status?.info, gs = info?.gpus || [];
   const st = hostState(h, now);
-  const tagOpts = {now, max: 1, compact: true};
+  const roPersonal = isOtherPersonalHost(h);
+  const roTag = roPersonal ? personalOwnerTagHtml(h) : "";
+  const tagOpts = {now, max: 1, compact: true, skipPersonalTag: !!roTag};
   if (opts.inPoolGroup && (c.pool || h.pool_label)) tagOpts.exclude = ["tenancy"];
   const tagsHtml = hostTags(h, tagOpts);
   const {jobSum, metaTail, stNote, offInner} = hostRowCommon(h, now, st, isEph, "hrow-stnote");
@@ -925,16 +931,18 @@ function hostCompactRow(h, opts = {}) {
   const gpuHtml = info
     ? hostGpuBlock(h, gs, {compact: true, isEph, extraOut: gpuExtra})
     : `<div class="hrow-gpu hrow-off-gpu"><span class="hrow-vram sm mut">—</span><span class="hrow-bar-col"></span><span class="hrow-util sm mut">—</span></div>`;
+  const cpuDisp = info ? hostCpuDisplay(info) : null;
+  const cpuCompactHtml = cpuDisp && !gs.length && (cpuDisp.used != null || cpuDisp.total > 0)
+    ? `<span class="num"${cpuDisp.tip ? " " + tip(cpuDisp.tip) : ""}><b>CPU</b> ${cpuDisp.used != null ? g1(cpuDisp.used) : "—"}/${cpuDisp.totalText}${cpuDisp.quotaNote ? ` <span class="mut">${esc(cpuDisp.quotaNote)}</span>` : ""}</span>`
+    : "";
   const thrHtml = !isEph ? thrTag(h) : "";
   const ephDl = isEph ? diskLine(h, {shared: null, compact: true}) : null;
   const ephDiskHtml = ephDl ? `<span class="sm hrow-disk" ${tip(ephDl.tip)}>${ephDl.html}</span>` : "";
-  const subParts = info ? [...gpuExtra, thrHtml, ephDiskHtml, stNote].filter(Boolean) : [offInner, stNote].filter(Boolean);
+  const subParts = info ? [cpuCompactHtml, ...gpuExtra, thrHtml, ephDiskHtml, stNote].filter(Boolean) : [offInner, stNote].filter(Boolean);
   const subHtml = `<div class="hrow-sub${info ? "" : " hrow-off-sub sm"}">${subParts.join("")}</div>`;
   const sel = opts.curDrw?.k === "host" && opts.curDrw.id === h.id ? " sel" : "";
   const offCls = !info || (!h.worker_up && !h.worker_slow) ? " off" : "";
   const clickTarget = DH.host(h.id);
-  const roPersonal = isOtherPersonalHost(h);
-  const roTag = roPersonal ? personalOwnerTagHtml(h) : "";
   const pinHtml = opts.pinnable !== false ? pinBtn("host", h.id, h.label || h.id, !!opts.pinned) : "";
   return `<div class="hrow${offCls}${sel}${opts.pinned ? " pinned" : ""}" data-hid="${esc(h.id)}" data-mk="hr:${esc(h.id)}"><div class="hrow-main" tabindex="0" role="button" data-go="${esc(clickTarget)}" aria-label="${esc(t("member.home_host_detail_aria", {name: h.label || h.id}))}">`
     + `<div class="hrow-l">${pinHtml}<span class="cdot" style="background:${hostDot(h)}"></span><b class="hrow-name">${esc(h.label || h.id)}</b>${hostStateBadge(h, now)}${roTag}${tagsHtml ? `<span class="hrow-tags">${tagsHtml}</span>` : ""}</div>`
@@ -4482,9 +4490,9 @@ function poolWaitRow(p, view, y, hh, c, farLine = "", vpDataRev = "", entryRev =
 }
 // 一张卡（g 为空是纯 CPU）一行的左栏行名（时间线的 lab，#650：拖着平移时不跟着绘图区挪）
 function cardLab(h, g, y, hh, c, isFirst = true) {
-  const info = h.status?.info, q = info?.cpu_quota || info?.nproc;
+  const info = h.status?.info, cpuDisp = info ? hostCpuDisplay(info) : null, q = cpuDisp?.total || 0;
   const rowTip = g ? t("member.home_tl_card_tip", {host: h.label, i: g.i, used: mb2g(g.used), tot: mb2g(g.total)})
-    : t("member.home_tl_cpu_tip", {host: h.label, now: info?.cpu_used != null && q ? t("member.home_tl_cpu_now", {used: g1(info.cpu_used), quota: g1(q)}) : ""});
+    : t("member.home_tl_cpu_tip", {host: h.label, now: cpuDisp?.used != null && q ? t("member.home_tl_cpu_now", {used: g1(cpuDisp.used), quota: cpuDisp.totalText}) : ""});
   const suf = g ? t("member.home_tl_card_suf", {i: g.i}) : "CPU";
   if (!TLH.showHost) return `<text x="0" y="${y + hh / 2 + 3.5}" style="font-size:10.5px" ${tip(rowTip)}>${esc(fit(suf, c.L - 6))}</text>`;
   const hn = hostShort(h), fullLab = `${hn} ${suf}`, tx = 9;
@@ -5601,8 +5609,8 @@ function resCard(h) {
   let s = "", hasGpuAnonOther = false, hasUnknownVram = false, hasUnavailVram = false, hasExtVram = false;
   if (!gs.length && gpuDiag.hasIssue) {
     const bkBadge = gpuDiag.backend === "rocm" ? `<span class="badge b-mute tag-sm">${esc(t("common.gpu_rocm_badge"))}</span> ` : "";
-    const stBadge = `<span class="badge b-warn tag-sm">${esc(gpuDiag.badge)}</span>`;
-    s += row("GPU", big([]), `${bkBadge}${stBadge}<span class="mut"> ${esc(gpuDiag.errorText || t("common.gpu_stale_tip"))}</span>`, `<span class="sm mut">—</span>`, gpuDiag.tip);
+    const stBadge = `<span class="badge ${gpuDiag.badgeCls || "b-mute"} tag-sm">${esc(gpuDiag.badge)}</span>`;
+    s += row("GPU", big([]), `${bkBadge}${stBadge}<span class="mut"> ${esc(gpuDiag.errorText || gpuDiag.tip)}</span>`, `<span class="sm mut">—</span>`, gpuDiag.tip);
   }
   gs.forEach((g, k) => {
     const isMps = g.backend === "mps", isRocm = g.backend === "rocm", room = st.room?.gpus?.[g.uuid], nm = gs.length > 1 ? `GPU ${g.i} ` : "GPU ";
@@ -5664,8 +5672,8 @@ function resCard(h) {
   }
   const pr = info.press || {}, PSI = {cpu: "CPU", io: t("member.home_res_psi_io"), memory: t("member.home_res_psi_mem")};
   const psiT = k => pr.psi?.[k] != null ? t("member.home_res_psi_tip", {what: PSI[k], pct: g1(pr.psi[k])}) : "";
-  const q = info.cpu_quota || info.nproc;
-  if (info.cpu_used != null && q) {
+  const cpuDisp = hostCpuDisplay(info), q = cpuDisp.total;
+  if (cpuDisp.used != null && q) {
     const js = jobsOf(h), acct = js.reduce((a, j) => a + (j.acct?.cpu || 0), 0), rc = st.room?.cpu;
     const ov = Object.fromEntries((st.throttle?.over || []).map(o => [o.project + "|" + o.name, o]));   // 限流中超核的任务（#39）
     const csegs = [], cpuResvLines = [];
@@ -5713,9 +5721,10 @@ function resCard(h) {
       ? `<b class="acct-mark" style="left:${acctCpuPct}%" ${tip(t("member.home_res_cpu_acct_tip", {acct: g1(acctCpu), q: g1(q), resv: g1(cpuResvSum), lines: cpuResvLines.join("\n")}))}></b>` : "";
     const cpuHeadTip = info.os === "darwin"
       ? t("member.home_res_cpu_head_mac", {nproc: info.nproc ?? "—", quota: info.cpu_quota ? t("member.home_res_cpu_quota_n", {n: g1(info.cpu_quota)}) : t("member.home_res_cpu_quota_unset"), def: info.cpu_quota_src === "macos_default" ? t("member.home_res_cpu_mac_def") : ""})
+      : cpuDisp.softQuota ? cpuDisp.tip
       : t("member.home_res_cpu_head_linux", {nproc: info.nproc ?? "—", quota: info.cpu_quota ? " " + t("member.home_res_cpu_quota_n", {n: g1(info.cpu_quota)}) : t("member.home_res_cpu_linux_unread")});
     s += row("CPU", big(csegs, cpuMark),
-      `${esc(t("member.home_res_cpu_val_cores", {used: g1s(info.cpu_used), q: g1(q)}))}${st.room?.cpu_cap != null ? `<span class="mut" ${tip(t("member.home_res_cpu_acct_tip_long"))}>${esc(t("member.home_res_cpu_acct_lbl", {acct: g1(acct), cap: st.room.cpu_cap}))}</span>` : ""}${rc != null ? `<span class="mut" ${tip(t("member.home_res_cpu_room_tip"))}>${esc(t("member.home_res_room_v", {gb: g1(Math.max(0, rc))}))}</span>` : ""}${thrTag(h, "mut")}`,
+      `${esc(t("member.home_res_cpu_val_cores", {used: g1s(cpuDisp.used), q: cpuDisp.totalText}))}${cpuDisp.quotaNote ? `<span class="mut" ${tip(cpuDisp.tip)}>${esc(cpuDisp.quotaNote)}</span>` : ""}${st.room?.cpu_cap != null ? `<span class="mut" ${tip(t("member.home_res_cpu_acct_tip_long"))}>${esc(t("member.home_res_cpu_acct_lbl", {acct: g1(acct), cap: st.room.cpu_cap}))}</span>` : ""}${rc != null ? `<span class="mut" ${tip(t("member.home_res_cpu_room_tip"))}>${esc(t("member.home_res_room_v", {gb: g1(Math.max(0, rc))}))}</span>` : ""}${thrTag(h, "mut")}`,
       sp(r => r.cpu != null ? 100 * r.cpu / q : null),
       t("member.home_res_cpu_full_tip", {head: cpuHeadTip, psi: psiT("cpu")}));
   }
