@@ -190,6 +190,7 @@ class ClientDistTest(LargeTest):
         source = dist.HERE
         for p in (*source.glob("*.py"), *source.glob("*.html"), *source.glob("*.js"), *source.glob("*.css")):
             shutil.copy(p, package / p.name)
+        shutil.copytree(source / "domain", package / "domain", ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copytree(source / "worker", package / "worker", ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copytree(source / "colab_pool", package / "colab_pool", ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copytree(source / "locales", package / "locales")
@@ -332,7 +333,8 @@ class ClientDistTest(LargeTest):
             names = set(z.namelist())
             self.assertLessEqual({"labmon/skills/lab-experiments/SKILL.md", "labmon/docs/api.md", "labmon/README.md",
                                   "labmon/README.en.md", "labmon/docs/onboarding.en.md",
-                                  "labmon/examples/monitor.toml", "labmon/worker/__init__.py", "labmon/worker/pure.py", "labmon/worker/core.py",
+                                  "labmon/examples/monitor.toml", "labmon/domain/__init__.py", "labmon/domain/host_access.py", "labmon/domain/project_view.py",
+                                  "labmon/worker/__init__.py", "labmon/worker/pure.py", "labmon/worker/core.py",
                                   "labmon/colab_pool/__init__.py",
                                   "labmon/overview.css", "labmon/page.css", "labmon/page_js/core.js", "labmon/page_js/app.js", "labmon/types/api.d.ts",
                                   "labmon/overview.html", "labmon/common.js", "labmon/overview_js/core.js", "labmon/overview_js/app.js"}, names)
