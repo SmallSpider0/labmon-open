@@ -1,6 +1,7 @@
 """本机测试槽位、进程退出和门禁接入。"""
 from __future__ import annotations
 
+import io
 import os
 import signal
 import subprocess
@@ -10,6 +11,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, redirect_stderr
 from pathlib import Path
 from unittest import mock
 
@@ -83,6 +85,14 @@ class SlotTest(SmallTest):
             pool.lower_priority()
             pool.lower_priority()
             nice.assert_called_once_with(10)
+
+    def test_pre_pr_forwards_reservation(self):
+        cmd = [sys.executable, run.__file__, "--size", "small"]
+        with pool.acquire_cpu_slot(), mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(cmd, 0)) as invoke:
+            for stream in (None, io.StringIO()):
+                run._default_pre_pr_cmd_runner(cmd, cwd=ROOT, env=os.environ, stream=stream)
+                env = invoke.call_args.kwargs["env"]
+                self.assertEqual(env["LABMON_TEST_SLOT_HELD"], f"{os.getpid()}:{self.root}")
 
     def test_type_commands_under_lock(self):
         def execute(cmd, *, env, timeout, **kwargs):
@@ -278,3 +288,58 @@ with pool.acquire_heavy_node_lock(timeout_s=0):
         with mock.patch.object(sizes, "ensure_process_cpu_slot", side_effect=queue):
             result = Example().run()
         self.assertTrue(result.wasSuccessful(), (result.errors, result.failures))
+
+    @contextmanager
+    def _occupied_node(self, delay=0):
+        held, release = threading.Event(), threading.Event()
+
+        def occupy():
+            with pool.acquire_heavy_node_lock(timeout_s=2):
+                held.set()
+                release.wait(3)
+                if delay:
+                    threading.Event().wait(delay)
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(occupy)
+            try:
+                self.assertTrue(held.wait(2))
+                yield release
+            finally:
+                release.set()
+                future.result(timeout=2)
+
+    def _check_wait(self, base):
+        class Example(base):
+            TEST_DEADLINE_S = 0.2
+
+            def runTest(self):
+                started = time.monotonic()
+                release.set()
+                with pool.acquire_heavy_node_lock(timeout_s=2):
+                    self.assertGreaterEqual(time.monotonic() - started, 0.3)
+
+        stderr = io.StringIO()
+        with self._occupied_node(0.35) as release, redirect_stderr(stderr), \
+                mock.patch.dict(os.environ, LABMON_DEADLINE_SCALE="1"), \
+                mock.patch.object(sizes, "ensure_process_cpu_slot"):
+            case = Example()
+            result = case.run()
+        self.assertNotIn("[timeout]", stderr.getvalue())
+        self.assertIsNone(case._size_timer)
+        self.assertTrue(result.wasSuccessful(), (result.errors, result.failures))
+
+    def test_small_wait_excluded(self):
+        self._check_wait(SmallTest)
+
+    def test_large_wait_reschedules_timer(self):
+        self._check_wait(LargeTest)
+
+    def test_mocked_checkjs_ignores_occupied_pool(self):
+        from tests.test_type_gate import TypeGateSmallTest
+
+        with self._occupied_node(), mock.patch.object(sizes, "ensure_process_cpu_slot"):
+            started = time.monotonic()
+            result = TypeGateSmallTest("test_checkjs_gate_mocked_outcomes").run()
+            self.assertLess(time.monotonic() - started, 1)
+            self.assertTrue(result.wasSuccessful(), (result.errors, result.failures))

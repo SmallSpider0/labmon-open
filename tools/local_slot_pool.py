@@ -7,7 +7,7 @@ import re
 import tempfile
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -21,6 +21,39 @@ _OFF = {"0", "false", "off", "no"}
 _CPU = "LABMON_TEST_SLOT_HELD"
 _NODE = "LABMON_HEAVY_NODE_HELD"
 _DIR = "LABMON_TEST_SLOT_POOL_DIR"
+
+
+class _SlotClock:
+    """用例线程与它的超时计时器共读，排队期间停表。"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._paused = 0.0
+        self._waiting = None
+
+    def now(self):
+        with self._lock:
+            return (self._waiting if self._waiting is not None else time.monotonic()) - self._paused
+
+    @contextmanager
+    def pause(self):
+        with self._lock:
+            self._waiting = time.monotonic()
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._paused += time.monotonic() - self._waiting
+                self._waiting = None
+
+
+_local = threading.local()
+
+
+def slot_clock():
+    if not hasattr(_local, "clock"):
+        _local.clock = _SlotClock()
+    return _local.clock
 
 
 def _enabled(env):
@@ -61,6 +94,7 @@ _lowered = False
 def _after_fork() -> None:
     # 只关闭副本，显式 LOCK_UN 会连父进程的锁一起解除。
     global _guard, _pid
+    _local.clock = _SlotClock()
     _guard = threading.RLock()
     _pid = os.getpid()
     for lease in _held.values():
@@ -157,18 +191,24 @@ def _acquire(kind, timeout_s, *, worker=False, cancel_event=None, pin=False):
     deadline = None if timeout_s is None else time.monotonic() + timeout_s
     count = _positive(os.environ.get("LABMON_TEST_SLOT_POOL", ""), 6)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    while True:
-        if cancel_event is not None and cancel_event.is_set():
-            yield None
-            return
-        with _guard:
-            acquired = _try_acquire(key, process_key, worker, inherited, count)
-        if acquired is not None:
-            key, lease = acquired
-            break
-        if deadline is not None and time.monotonic() >= deadline:
-            raise TimeoutError("等待本机测试锁超时")
-        _sleep(0.025)
+    acquired = None
+    with ExitStack() as wait:
+        waiting = False
+        while cancel_event is None or not cancel_event.is_set():
+            with _guard:
+                acquired = _try_acquire(key, process_key, worker, inherited, count)
+            if acquired is not None:
+                break
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("等待本机测试锁超时")
+            if not waiting:
+                wait.enter_context(slot_clock().pause())
+                waiting = True
+            _sleep(0.025)
+    if acquired is None:
+        yield None
+        return
+    key, lease = acquired
     try:
         if pin:
             with _guard:

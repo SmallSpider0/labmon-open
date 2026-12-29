@@ -2233,12 +2233,12 @@ def _default_pre_pr_cmd_runner(
     stream: Any,
 ) -> int:
     if stream is None:
-        proc = subprocess.run(list(cmd), cwd=str(cwd), env=dict(env), check=False)
+        proc = subprocess.run(list(cmd), cwd=str(cwd), env=child_slot_env(env), check=False)
         return int(proc.returncode)
     proc = subprocess.run(
         list(cmd),
         cwd=str(cwd),
-        env=dict(env),
+        env=child_slot_env(env),
         capture_output=True,
         text=True,
         encoding="utf-8",
