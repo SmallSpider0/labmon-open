@@ -427,6 +427,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 return False
         return True
 
+    @staticmethod
+    def _has_exit_file(j):
+        q = j.get("q")
+        return (j.get("kind") != "slot" and bool(q) and not j.get("state_gone")
+                and os.path.exists(_Q.rc_path(q["state"], j["name"], j.get("attempt"))))
+
     def load_kills(self, now=None):
         """消费 hosts/<host>/kills.json 中的受控终止请求（#340）：锁内读并清空，精确核对运行中任务与进程身份后发 SIGTERM。"""
         if not os.path.exists(self.p.kills):
@@ -468,8 +474,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 if stop_mode != "term" and not stop_mode.startswith("file:"):
                     self.wlog("忽略续租优雅停请求：%s 停法为 %s（非可中断停法，不提前打断）" % (target["name"], stop_mode))
                     continue
+                # 主命令可能已写完退出码、外层尚未退出。仍按原流程停，不把已结束的运行记成租约中断。
+                finished = self._has_exit_file(target)
                 self.stop_job(target)
                 if target.get("stopping"):
+                    if not finished:
+                        target["stop_reason"] = _P.STOP_LEASE
                     handled = True
                     if target.get("kind") != "slot" and not target.get("state_gone") and os.path.isdir(target["q"]["state"]):
                         self.qlog(target["q"], "续租优雅停 %s（触发方 %s，按 %s 停下，退出后干净重排）" % (target["name"], actor, stop_mode))
@@ -493,6 +503,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             j["stopping"] = True
         try:
             self.send_signal(j, signal.SIGTERM)
+            if kind == "kill" and not j.get("fenced"):
+                j["stop_reason"] = _P.STOP_KILL
             return True
         except (OSError, ValueError) as e:
             j.pop("killing", None)
@@ -574,10 +586,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if elapsed < float(tm) * 60.0:
                 continue
             # 主任务已写出 .rc 或已自然退出/PID 已复用：交给 settle() 按自然结束+孤儿清理处理，绝不误标 timeout_hit（P1-J）
-            if j.get("kind") != "slot" and j.get("q") and not j.get("state_gone"):
-                if os.path.exists(_Q.rc_path(j["q"]["state"], j["name"], j.get("attempt"))):
-                    continue
-            if self._pid_reused(j) or not self.alive_job(j):
+            if self._has_exit_file(j) or self._pid_reused(j) or not self.alive_job(j):
                 continue
             j["timeout_hit"] = {"limit_min": float(tm), "elapsed_s": round(elapsed, 1)}
             self._arm_kill(j, False, "timeout", now, "timeout", mono_now=mn)
@@ -591,6 +600,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 j.pop("timeout_hit", None)
                 self.wlog("硬超时终止 %s 发送 SIGTERM 失败：%s" % (j["name"], e))
                 continue
+            j["stop_reason"] = _P.STOP_TIMEOUT
             msg = "硬超时终止 %s（已运行 %.1f 分钟，超过 timeout_min=%g，已发 SIGTERM）" % (j["name"], elapsed / 60.0, tm)
             if j.get("kind") != "slot" and not j.get("state_gone") and os.path.isdir(j["q"]["state"]):
                 self.qlog(j["q"], msg)
@@ -1406,6 +1416,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             state_ok = not j.get("state_gone") and os.path.isdir(q["state"])
             att = j.get("attempt")
             shared = _Q.shared_row(q, att)       # 共享清单的一格（#581）：标记攒着，最后在清单锁内核对行身份再写
+            if shared and not state_ok:
+                j.pop("stop_reason", None)        # 无法核实认领归属
             rcf = _Q.rc_path(q["state"], name, att)
             rc = rc if state_ok else None         # 开头已严格读过
             marks, notes = [], []
@@ -1580,7 +1592,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if not hit:
                 j["fenced"] = True
                 self.void_note(j, rec.get("rc"), "补写标记时发现")
-                rec = dict(rec, rc=None, requeued=True, fenced=True)
+                rec = dict(rec, rc=None, requeued=True, fenced=True, stop_reason=None)
             self.after_commit(j, u["gang"], u["done"] and hit, u["mins"], u["notes"])
             self.usage_add(rec)
 
@@ -1642,7 +1654,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                "project": j.get("project"), "pool": self._job_pool(j), **_P.fair_fields(j), "name": j["name"], "tag": j.get("tag"), "rc": rc, "gpus": j["gpus"],
                "vram": j.get("vram"), "est": j.get("est"), "excl": j.get("excl"),
                # 失败是不是 OOM（oom_of："vram" / "ram"，不是为 None；被挤掉的不算）：estimate 不把它的峰值当历史，按 est 与峰值抬高同类的估计（#62）
-               "oom": oom,
+               "oom": oom, "stop_reason": _P.stop_reason(j, oom, requeue),
                **({"vram_estimated": True} if u.get("vram_estimated") else {}),
                "ram_peak": u.get("ram_peak"), "vram_peak": u.get("vram_peak"), "vram_card_peak": u.get("vram_card_peak"), "gpu_util": u.get("util_mean"),
                # GPU 段（#582，measure 记的）：v_back 离卡满 VRAM_REL_S 后又回卡几次（vram_tail_ok 据此判同类能不能让出显存），v_tail 最后一次离卡到结束几分钟；没用过卡的都为 None
@@ -1788,6 +1800,14 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.gang_known = {((p, gn), (p, n)): (h, t) for p, gn, n, h, t in (k for k in g.get("known") or [] if isinstance(k, list) and len(k) == 5)
                            if now_t - (t or 0) <= _C.GANG_LATE_S}
 
+    @staticmethod
+    def _resume_stop_reason(job, old):
+        """只接续同一尝试已恢复的停止状态。仅写停文件时没有 killing，不据此改变收尾。"""
+        if (job.get("stopping") and old.get("stop_reason") in _P.STOP_REASONS
+                and old.get("project") == job.get("project") and old.get("attempt") == job.get("attempt")
+                and _P._fin(old.get("t0")) and _P.epoch_tok(old["t0"]) == _P.epoch_tok(job["t0"])):
+            job["stop_reason"] = old["stop_reason"]
+
     def adopt(self, q, cur, state_gone=False, *, now=None, mono_now=None):
         """接管上一个 worker 留下的一个任务（current 的一行 cur，read_current；并行清单逐行调，#147；别的主机放行的不接管，requests 先过 run_elsewhere）：
         还在跑的继续盯；跑完了的按 .rc 记账；进程没了又没有 .rc 的（服务器重启）重跑。
@@ -1874,6 +1894,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         # 停止/人工终止/作废请求已发时收尾照原规则记；但 orphan 孤儿清理绝不置 stopping=True，避免重启后把正常完赛任务误重排（#889）
         if (job["gang_stop"] and job["gang_stop"].get("sent")) or (job.get("killing") and job["killing"].get("kind") != "orphan"):
             job["stopping"] = True
+        if local and same_boot:
+            self._resume_stop_reason(job, old)
         job["est"] = old.get("est") or _S.estimate(self.hist, dict(job, root=q["root"], queue=q["jobs"]), resets=getattr(self, "hist_resets", None))
         k = job["key"] = self.free_key(q, name)
         match = ("labmon-job:" + name,)
@@ -2033,6 +2055,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 self._add_running(_P.normalize_hold(req["name"], job))
                 if old.get("killing") and old["killing"].get("kind") != "orphan":
                     self.running[key]["stopping"] = True
+                    self._resume_stop_reason(self.running[key], old)
                 continue
             out.append(req)
         return out
@@ -3773,6 +3796,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 "project": j.get("project"), "name": j["name"], "pid": j["pid"], "gpus": j["gpus"], "tag": j.get("tag"),
                 "hold": _C.is_hold(j["name"]),
                 "stop": j.get("stop"), "use": j.get("use", {}), "cmd": j.get("cmd", ""), "public_refs": _P.public_refs(j, self.public_root()), "est": j.get("est"),
+                **({"stop_reason": j["stop_reason"]} if j.get("stop_reason") else {}),
                 "acct": {"ram": round(a["ram"], 2), "vram": round(sum(a["vram"].values())), "cpu": round(a["cpu"], 2)} if a else None,
                 **({"ram_shrunk": a["ram_shrunk"]} if a and a.get("ram_shrunk") else {}),
                 "vrel": j.get("vrel"),            # 显存已让出：GPU 段结束的时刻（#582，vram_release），没让出为 None

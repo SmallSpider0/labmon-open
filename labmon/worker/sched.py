@@ -1923,7 +1923,7 @@ class HistIndex:
             for k in ks:
                 self.by.setdefault(k, []).append(h)
             _, proj, bn = ks[2]                    # name 键：(name, 项目, 同类名)
-            if _P._fin(h.get("min")) and h["min"] > 0 and ran_ok(h) and not h.get("requeued"):
+            if _P._fin(h.get("min")) and h["min"] > 0 and ran_ok(h):
                 self.ok.setdefault(proj, []).append(h)
                 self.ok_cls.setdefault((proj, bn), []).append(h)
                 if not _C.is_hold(h.get("name")):
@@ -1941,7 +1941,7 @@ class HistIndex:
                 _ins(self.by.setdefault(k, []), h)
             touched.update(ks)
             _, proj, bn = ks[2]
-            if _P._fin(h.get("min")) and h["min"] > 0 and ran_ok(h) and not h.get("requeued"):
+            if _P._fin(h.get("min")) and h["min"] > 0 and ran_ok(h):
                 _ins(self.ok.setdefault(proj, []), h)
                 _ins(self.ok_cls.setdefault((proj, bn), []), h)
                 if not _C.is_hold(h.get("name")):
@@ -2192,7 +2192,7 @@ def _resource_keys(r, queue=True):
 
 def _resource_history(ix, keys, r, *, tuning=False):
     """估算与显存提醒共用历史窗口和 OOM 下限。仅提醒排除估算显存。"""
-    ok = lambda h: not h.get("oom") and (ran_ok(h) or (h.get("min") or 0) >= 5)     # noqa: E731 — 跑成功的，或跑了 5 分钟以上、不是 OOM 的（没跑成功的只能抬高：peak_rows）
+    ok = lambda h: not h.get("oom") and (_P.exit_ok(h) or (h.get("min") or 0) >= 5)     # noqa: E731 — 跑成功的，或跑了 5 分钟以上、不是 OOM 的（没跑成功的只能抬高：peak_rows）
     label = {"tag_name": "同 tag 同名", "tag": "同 tag", "name": "同名", "queue": "同队列"}
     rpeak = None                                  # 内存取自的那一档历史：(档, 记录)
     vpeak = None                                  # 显存取自的那一档历史：(档, 记录)（跳过 MPS 等 vram_peak=None 的记录）
@@ -2375,7 +2375,7 @@ def _peak_val(h, f):
 
 def peak_rows(rows, f, full=None):
     """estimate 取峰值 f（ram_peak、vram_peak、cores_peak）的那几条：rows 是同一档跑成功或跑满 5 分钟、非 OOM 的记录（按结束排好）。
-    取有 f 的里最近 HIST_N 次跑成功的（ran_ok），比其中最旧那条新的没跑成功的也带上：没跑完的峰值只是下限，只能抬高、不占近几次的名额（#134）；
+    取有 f 的里最近 HIST_N 次跑成功的（exit_ok），比其中最旧那条新的没跑成功的也带上：没跑完的峰值只是下限，只能抬高、不占近几次的名额（#134）；
     这一档没有跑成功的，照旧取最近 HIST_N 条。
     连续瘦身离群淘汰（#294，仅内存/显存）：若窗口内自最后一个 >= max × OUTLIER_DROP_FRAC 的记录（且不早于该档全量 full 中最近一次同资源 OOM）
     之后至少有连续 OUTLIER_DROP_N 条跑成功的记录，且期间及之后无高点与同资源 OOM，则截断旧离群高点，仅返回这段连续低峰记录。"""
@@ -2383,7 +2383,7 @@ def peak_rows(rows, f, full=None):
         hs = [h for h in rows if h.get("vram_card_peak") is not None or h.get("vram_peak") is not None]
     else:
         hs = [h for h in rows if h.get(f) is not None]
-    good = [i for i, h in enumerate(hs) if ran_ok(h)][-_C.HIST_N:]
+    good = [i for i, h in enumerate(hs) if _P.exit_ok(h)][-_C.HIST_N:]
     win = hs[good[0]:] if good else hs[-_C.HIST_N:]
     if not win or f not in ("ram_peak", "vram_peak"):
         return win
@@ -2399,7 +2399,7 @@ def peak_rows(rows, f, full=None):
             after_oom = {id(h) for h in full[last_oom + 1:]}
             cut = max(cut, next((i for i, h in enumerate(win) if id(h) in after_oom), len(win)))
     tail = win[cut:]
-    if sum(1 for h in tail if ran_ok(h)) >= _C.OUTLIER_DROP_N:
+    if sum(1 for h in tail if _P.exit_ok(h)) >= _C.OUTLIER_DROP_N:
         return tail
     return win
 
@@ -2951,7 +2951,7 @@ def cpu_hist_rows(hist, j, resets=None):
         return []
     ix = hist_index(hist, resets)
     for kind in (("tag_name", "tag", "name") if j.get("tag") else ("name",)):
-        same = [h for h in ix.rows(_C.hist_key(j, kind)) if ran_ok(h) and not h.get("oom") and h.get("cores_peak") is not None]
+        same = [h for h in ix.rows(_C.hist_key(j, kind)) if _P.exit_ok(h) and not h.get("oom") and h.get("cores_peak") is not None]
         if same:
             return same
     return []
@@ -4098,7 +4098,7 @@ class SchedMixin(_C.WorkerHomeMixin):
             return None
         ix = hist_index(self.hist, getattr(self, "hist_resets", None))
         for kind in (("tag_name", "tag", "name") if j.get("tag") else ("name",)):
-            same = [h for h in ix.rows(_C.hist_key(j, kind)) if ran_ok(h) and not h.get("oom") and h.get("ram_peak") is not None][-_C.HIST_N:]
+            same = [h for h in ix.rows(_C.hist_key(j, kind)) if _P.exit_ok(h) and not h.get("oom") and h.get("ram_peak") is not None][-_C.HIST_N:]
             if same:
                 return max(h["ram_peak"] for h in same)
         return None

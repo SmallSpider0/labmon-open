@@ -159,7 +159,7 @@ def resource_history(hid: str, target_pids: set[str], t: float) -> tuple[list[di
             row["est"] = r["est"]
         if r.get("cpus") is not None:
             row["cpus"] = r["cpus"]
-        for k in ("v_back", "v_tail"):         # GPU 段（#582）：独立主机的 vram_tail_ok 按 v_back 判同类能不能让出显存
+        for k in ("stop_reason", "attempt", "v_back", "v_tail"):
             if r.get(k) is not None:
                 row[k] = r[k]
         if r.get("root"):

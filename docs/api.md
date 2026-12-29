@@ -587,6 +587,8 @@ Schema v10 新增 `colab_public_submissions`。池配置的 `provider_state.publ
 - worker 的 `status.json` 在首次推演后带 [`forecast_diag`](worker.md#推演缓存诊断)，仅保留最近一轮摘要。看板的主机状态白名单不下发该字段。
 - worker 状态 `running[].cards` 表示当前分摊的卡数，`gpu_s` 是已累计卡秒。离卡或挂起后当前卡数为零，累计值保留。`shared_room.live_cards` 按运行行号给出推演用的即时卡数。
 - worker 的 `running[].pool` 和 `usage.jsonl` 的 `pool` 记录开跑时的池 ID，池外为 `null`。`share.pool` 表示当前份额所属池，`share.run` 只列归属相符的在跑任务。主机换池不转移[历史份额](worker.md#准入)。
+- `usage.jsonl` 的 `stop_reason` 记录本次运行的终止原因。`lease_stop` 表示续租前按声明停法发出请求并重排，`kill` 表示人工终止，`timeout` 表示硬超时，`oom` 由原字段 `oom` 细分显存和内存。正常退出、普通代码失败、作废、代收或证据不足时为 `null`，旧行缺键等同未知。未重排的单元沿用原无退出码口径，暂不标原因。
+- `min` 是扣除挂起秒数 `sus` 后的实跑分钟数，保留一位小数。中断行不参与成功耗时统计，资源峰值、截止、重置水印和公平份额口径不变。独立主机仅收到授权项目的[裁剪历史](concepts/worker.md#c182)。
 - `share.run` 保留前五项 `[项目, 当前卡数, 起点, 预计结束, c_spans]`，有积分时追加 `[gpu_s, 积分截止时刻, c_gpu_s]`。竞争卡秒缺测可为 `null`。新行再追加 `[fair_charge, fair_owner, pool, fair_epoch, 运行标识]`。兼容四、五、八项旧行。普通成员只收到本人项目的前八项。
 - `status.share` 的 `use`、`cuse` 是当前比较范围的项目总量和竞争期用量，`local_use`、`local_cuse` 只含本池来源。互通时 `fair_scope` 含 `pools`、按池列出的 `hosts` 与 `epochs`、版本 `revision`。普通视图不返回原始范围、资格列表及运行身份。
 - 完成记录 `usage.jsonl` 的 `cards` 是扣除挂起后每秒平均占卡数，保留三位小数。看板按 `gpu_s / 3600` 累计 `gpu_h`，旧记录沿用原卡数与时长。项目 `gpu_mine.card_s` 按任务在近 24 小时内的时长比例折算，利用率样本仍是整卡读数。详见[调度记账](scheduler.md#资源模型)。
