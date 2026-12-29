@@ -1227,6 +1227,8 @@ class ColabHostDaemon:
     def _local_ambiguous(self, sessions: Sequence[Mapping[str, Any]]) -> bool:
         pending = self.state.inflight_items() + self.state.pending_ack_items()
         cards = self._session_cards()
+        if any(card.get("identity_conflict") for card in cards.values()):
+            return True
         # 未决创建的同名冲突由看板逐笔处理，不能给替换端点补上原操作号。
         creating = self.state.pending_creates()
         for item in sessions:

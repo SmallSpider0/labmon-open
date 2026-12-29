@@ -122,6 +122,16 @@ class ColabGpuOrderTest(MediumTest):
         self.assertEqual(reply["next_tier"], 2)
         self.assertEqual(self.tick(2)[0]["accel"], "A100")
 
+    def test_single_slot_can_replace_intent_after_target_change(self):
+        CP.update_pool_config(self.pid, {"max_concurrent": 1}, who=self.owner, t=T0)
+        self.add("a|echo ok # gpu=A100", "b|echo ok # gpu=T4")
+        first, = self.tick()
+        CP.handle_grab_new_result(self.pid, first["op_id"], {"ok": False, "http_code": 412}, t=T0 + 1)
+        CP.update_pool_config(self.pid, {"targets": ["T4"]}, who=self.owner, t=T0 + 2)
+        self.assertEqual(CP.next_colab_grab_due_at(T0 + 2), T0 + 2)
+        self.assertEqual(self.tick(2)[0]["accel"], "T4")
+        self.assertCountEqual([t["status"] for t in self.tasks()], ["cancelled", "submitting"])
+
     def test_vram_and_refresh(self):
         self.add("a|echo ok # vram=20G")
         first = self.tick()[0]

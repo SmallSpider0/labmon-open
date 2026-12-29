@@ -3570,7 +3570,7 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
   /** @type {string[]} */
   const extraParts = [];
   if (providerFrozen) extraParts.push(t("colab.supply_extra_frozen"));
-  else if (reconciling) extraParts.push(sessionHint || t("colab.supply_extra_reconciling"));
+  else if (reconciling) extraParts.push(sessionHint || t("colab.supply_reconciling_title"));
   else if (providerStatus === "stale" && !isUnconfigured) extraParts.push(t("colab.supply_extra_stale"));
   if (leaseFrozen) extraParts.push(t("colab.supply_extra_lease_frozen"));
 
@@ -3651,7 +3651,7 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
     });
   }
 
-  // 5a. 恢复核对中
+  // 5a. 在线核对中
   if (reconciling) {
     return mk({
       kind: "reconciling",
