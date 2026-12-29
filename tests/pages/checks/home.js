@@ -4163,6 +4163,74 @@ module.exports = function register(ctx) {
     has(hRead, "已接入 1 个项目");
   });
 
+  t("overview", "#1902 总览新手清单可选第 4 行接入自有主机、总览横幅去重与 4 步大卡步骤 1 补入口", () => {
+    const S = clone(OV);
+    S.hosts = [clone(OV.hosts[0])];
+    S.hosts[0].standalone = false; S.hosts[0].owner = null; S.hosts[0].host_kind = "public";
+    S.projects = [clone(OV.projects[0])];
+    S.disk = null; S.colab_pools = []; S.colab_invitation_count = 0; S.pool = {pools: []};
+    const baseMe = {...OWNER_ME, push_configured: false, push: {set: false}, tokens: []};
+    // 1) 普通可写用户（必填未全完、无自有个人主机）：展示第 4 行可选行 + 进度仍为 1/3 + 不重复渲染 personalHostHintBanner("home") + 无第二颗 btn pri
+    const U1 = accCtx(S, baseMe, "#/");
+    const h1 = page(U1, "#/");
+    clean(h1, "#1902 清单第 4 行可选");
+    has(h1, "data-home-checklist");
+    has(h1, "1 / 3");
+    has(h1, 'aria-valuemax="3"');
+    has(h1, "接入自己的电脑 / 主机");
+    has(h1, '<span class="badge b-mute ob-ck-opt">可选</span>');
+    has(h1, 'data-personal-hint-copy="checklist"');
+    has(h1, "目标机器是我的自用日常机");
+    has(h1, 'data-drw="#/ext/new">+ 接入主机</button>');
+    ok(!h1.includes('data-personal-host-hint="home"'), "展示新手上手清单时总览不得重复渲染个人主机横幅");
+    const ckHtml = h1.match(/<section class="card ob-ck[\s\S]*?<\/section>/)?.[0] || "";
+    ok((ckHtml.match(/btn pri/g) || []).length === 1, "新手上手清单内仅允许推送行保留 1 颗 btn pri 主按钮");
+    const optRow = ckHtml.slice(ckHtml.indexOf("is-opt"));
+    ok(optRow.includes("ob-ck-opt") && optRow.includes('data-personal-hint-copy="checklist"') && !optRow.includes("btn pri"), "可选第 4 行不得放 btn pri");
+    // 主机页横幅不受影响
+    has(page(U1, "#/hosts"), 'data-personal-host-hint="hosts"', "主机页个人主机提示条应保持原样");
+
+    // 2) 已有自有个人主机：第 4 行显示已完成状态文案且无按钮，进度仍按 3 项必填计算（1 / 3）
+    const SOwn = clone(S);
+    SOwn.hosts.push({
+      ...clone(OV.hosts[0]), id: "amy-mac", label: "我的 Mac", standalone: true,
+      owner: "AMY", host_kind: "personal",
+      caps: {...(OV.hosts[0].caps || {}), source: "hosts", link: "agent", home: ["local", "amy-mac"], tenancy: "personal"},
+    });
+    const hOwn = page(accCtx(SOwn, baseMe, "#/"), "#/");
+    has(hOwn, "data-home-checklist");
+    has(hOwn, "1 / 3");
+    has(hOwn, "已接入自有主机");
+    ok(!hOwn.includes('data-personal-hint-copy="checklist"'), "已接入自有主机时可选行不应再显示接入按钮");
+    ok(!hOwn.includes('data-personal-host-hint="home"'), "已接入自有主机时不展示个人主机横幅");
+
+    // 3) 3 项必填全部完成但未接入个人主机：清单自动收起（不卡在 3 / 4），总览仅露出单次轻量横条
+    const meAllDone = {...OWNER_ME, push_configured: true, push: {set: true, target: "Bark · abc…xyz"}, tokens: [{id: "t1", name: "cli", scopes: ["project"], until: null}]};
+    const hDone = page(accCtx(S, meAllDone, "#/"), "#/");
+    ok(!hDone.includes("data-home-checklist"), "3 项必填完成时清单应自动收起，不因可选行未做而卡住");
+    ok(!hDone.includes("3 / 4"), "进度分母不得变成 4");
+    has(hDone, 'data-personal-host-hint="home"', "清单收起且仍未接个人主机时总览应保留单次横条");
+
+    // 4) 管理员与只读普通用户不展示可选第 4 行
+    const hAdm = page(accCtx(S, {...ADMIN_ME, push_configured: false, push: {set: false}, tokens: []}, "#/"), "#/");
+    has(hAdm, "data-home-checklist");
+    ok(!hAdm.includes("ob-ck-opt") && !hAdm.includes("接入自己的电脑 / 主机"), "管理员清单不应展示可选第 4 行");
+    const hRo = page(accCtx(S, {...USER_ME, write: false, scopes: ["read"], own: ["proj-a"], push_configured: false, push: {set: false}, tokens: []}, "#/"), "#/");
+    has(hRo, "data-home-checklist");
+    ok(!hRo.includes("ob-ck-opt"), "只读普通用户无接入权限，清单不应展示可选第 4 行");
+
+    // 5) 纯新手 4 步「开始使用」大卡：步骤 1 已分配算力且无自有个人主机时也露出「接入主机」，已有个人主机时不重复露出
+    const SOb = clone(S); SOb.projects = [];
+    const hObNoOwn = page(accCtx(SOb, {...baseMe, own: []}, "#/"), "#/");
+    has(hObNoOwn, "开始使用");
+    has(hObNoOwn, 'data-drw="#/ext/new">接入主机</button>');
+    ok(!hObNoOwn.includes('data-personal-host-hint="home"'), "展示 4 步大卡时不重复渲染个人主机横幅");
+    const SObOwn = clone(SOwn); SObOwn.projects = [];
+    const hObOwn = page(accCtx(SObOwn, {...baseMe, own: []}, "#/"), "#/");
+    has(hObOwn, "开始使用");
+    ok(!hObOwn.includes('data-drw="#/ext/new">接入主机</button>'), "已有自有个人主机时步骤 1 无需再露出接入主机按钮");
+  });
+
   t("overview", "#1619 总览时间线估时可信度、超时外推、计划年龄与 par 受限空卡提示", async () => {
     const T = clone(ctx.J("overview_timeline_trust.json"));
     const TNow = T.generated;

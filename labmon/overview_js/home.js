@@ -1202,7 +1202,9 @@ function homeOnboardCard({noHost, poolAllReturned, colabPoolN = 0, colabInvN = 0
     const actBtns = [];
     if (mh.length || poolInfos.length) actBtns.push(`<a class="btn mini-btn" href="#/hosts">${esc(t("member.home_ob_view_compute"))}</a>`);
     if (colabPoolN > 0 || colabInvN > 0) actBtns.push(`<a class="btn mini-btn" href="#/colab">${esc(t("member.home_ob_go_colab"))}</a>`);
-    s1Acts = actBtns.join(" ") || `<a class="btn mini-btn" href="#/hosts">${esc(t("member.home_ob_view_compute"))}</a>`;
+    if (!actBtns.length) actBtns.push(`<a class="btn mini-btn" href="#/hosts">${esc(t("member.home_ob_view_compute"))}</a>`);
+    if (!M?.admin && canAddHost() && !hasOwnPersonalHost()) actBtns.push(`<button type="button" class="btn mini-btn" data-drw="#/ext/new">${esc(t("member.home_add_host_btn"))}</button>`);
+    s1Acts = actBtns.join(" ");
   } else {
     s1Desc = colabInvN > 0
       ? t("member.home_ob_s1_inv", {n: colabInvN, link: `<a href="#/colab">${esc(t("member.home_kpi_sec_colab"))}</a>`, hosts: esc(ONBOARD.hosts)})
@@ -1998,19 +2000,22 @@ function dismissPersonalHostHint() {
   PERSONAL_HINT_MEM.add(k);
   ST.set(k, 1);
 }
-function personalHostHintBanner(scene = "home", {checkOnboard = false} = {}) {
-  if (!LIVE || !ME || ME.admin || !canAddHost()) return "";
-  if (hasOwnPersonalHost() || personalHostHintDismissed()) return "";
-  if (checkOnboard && showHomeOnboard()) return "";
-  const M = (typeof ACC !== "undefined" && ACC.me) || ME;
+function personalHostPrompt(M = (typeof ACC !== "undefined" && ACC.me) || ME) {
   const urls = guideBoardUrls(null, {me: M});
-  const prompt = aiOnboardPrompt(urls.primary, M?.entry, {
+  return aiOnboardPrompt(urls.primary, M?.entry, {
     kind: "host",
     scene: "personal",
     hasCa: urls.hasCa,
     lanUrl: urls.lanUrl,
     publicUrl: urls.pubUrl,
   });
+}
+function personalHostHintBanner(scene = "home", {checkOnboard = false} = {}) {
+  if (!LIVE || !ME || ME.admin || !canAddHost()) return "";
+  if (hasOwnPersonalHost() || personalHostHintDismissed()) return "";
+  if (checkOnboard && showHomeOnboard()) return "";
+  const M = (typeof ACC !== "undefined" && ACC.me) || ME;
+  const prompt = personalHostPrompt(M);
   return `<div class="push-rec-bar personal-host-hint" role="status" data-personal-host-hint="${esc(scene)}">`
     + `<div class="push-rec-body">`
     + `<span class="push-rec-title">${esc(t("member.home_phint_title"))}</span>`
@@ -2084,7 +2089,21 @@ function homeChecklistCard() {
       act: st.projOk ? "" : (canNewProject() ? `<button type="button" class="btn mini-btn nw" data-drw="#/project/new">${esc(t("member.home_ck_proj_go"))}</button>` : `<span class="sm mut nw">${esc(t("member.home_ck_proj_ro"))}</span>`),
     },
   ];
-  const rowsHtml = rows.map(r => `<div class="ob-ck-row${r.ok ? " done" : ""}${r.pri ? " is-pri" : ""}">`
+  const M = (typeof ACC !== "undefined" && ACC.me) || ME;
+  if (M && !M.admin && canAddHost()) {
+    const hostOk = hasOwnPersonalHost();
+    rows.push({
+      ok: hostOk,
+      pri: false,
+      opt: true,
+      title: t("member.home_ck_host_title"),
+      badge: `<span class="badge b-mute ob-ck-opt">${esc(t("member.home_ck_opt_badge"))}</span>`,
+      desc: esc(hostOk ? t("member.home_ck_host_ok") : t("member.home_phint_reason")),
+      act: hostOk ? "" : `<button type="button" class="btn mini-btn nw" data-copy="${esc(personalHostPrompt(M))}" data-personal-hint-copy="checklist">${esc(t("member.home_phint_copy_ai"))}</button>`
+        + `<button type="button" class="btn mini-btn nw" data-drw="#/ext/new">${esc(t("member.home_phint_add"))}</button>`,
+    });
+  }
+  const rowsHtml = rows.map(r => `<div class="ob-ck-row${r.ok ? " done" : ""}${r.pri ? " is-pri" : ""}${r.opt ? " is-opt" : ""}">`
     + `<span class="ob-ck-ico" aria-hidden="true">${r.ok ? "✓" : ""}</span>`
     + `<div class="ob-ck-body"><div class="ob-ck-title"><b>${esc(r.title)}</b>${r.badge}</div><div class="ob-ck-desc sm">${r.desc}</div></div>`
     + (r.act ? `<div class="ob-ck-act">${r.act}</div>` : "")
@@ -2155,9 +2174,9 @@ function home(opts = {}) {
   const activeOrder = order.filter(id => !hidden.has(id));
   const svcAlertHtml = homeModAllowed("svc") && hidden.has("svc") ? svcHiddenAlertBar() : "";
   const safetyHtml = baseSafetyHtml + svcAlertHtml;
-  const personalHintHtml = !showOb ? personalHostHintBanner("home", {checkOnboard: true}) : "";
-  const topSlotHtml = safetyHtml + personalHintHtml;
   const checklistHtml = !showOb ? homeChecklistCard() : "";
+  const personalHintHtml = !showOb && !checklistHtml ? personalHostHintBanner("home", {checkOnboard: true}) : "";
+  const topSlotHtml = safetyHtml + personalHintHtml;
   const alertsAfterKpi = activeOrder[0] === "kpi";
   let s = intro + checklistHtml + (topSlotHtml && !alertsAfterKpi ? topSlotHtml : "");
   let shownMods = 0;

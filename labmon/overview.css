@@ -1121,6 +1121,7 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .ob-ck-row:first-child { border-top: 0; }
 .ob-ck-row.is-pri { margin: 4px -4px 0; padding: 10px 10px; border-top: 0; border-radius: 8px; background: color-mix(in srgb, var(--accent) 6%, var(--card)); border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--line)); }
 .ob-ck-row.is-pri + .ob-ck-row { border-top: 0; }
+.ob-ck-row.is-opt { border-top-style: dashed; }
 .ob-ck-row.done { opacity: .66; }
 .ob-ck-ico { width: 18px; height: 18px; border-radius: 50%; border: 1.5px solid color-mix(in srgb, var(--muted) 55%, var(--line)); background: var(--card); display: inline-flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700; line-height: 1; color: #fff; flex: none; }
 .ob-ck-row.is-pri .ob-ck-ico { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--card)); }
@@ -1128,9 +1129,10 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .ob-ck-body { min-width: 0; }
 .ob-ck-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; color: var(--fg); line-height: 1.35; }
 .ob-ck-row.done .ob-ck-title b { color: var(--muted); font-weight: 550; }
-.ob-ck-req { font-size: 10.5px; padding: 1px 6px; line-height: 1.35; }
+.ob-ck-req, .ob-ck-opt { font-size: 10.5px; padding: 1px 6px; line-height: 1.35; }
 .ob-ck-desc { margin-top: 2px; color: var(--muted); line-height: 1.45; overflow-wrap: anywhere; }
-.ob-ck-act { flex: none; display: flex; align-items: center; justify-content: flex-end; }
+.ob-ck-act { flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; min-width: 0; max-width: 100%; }
+.ob-ck-act .btn { max-width: 100%; }
 .ai-box { display: flex; flex-direction: column; gap: 8px; }
 .ai-desc, .ai-never { margin: 0; line-height: 1.5; }
 .ai-acts { gap: 8px; align-items: center; }
@@ -2604,7 +2606,7 @@ body.more-open { overflow: hidden; }
   .ob-ck-row { grid-template-columns: 18px minmax(0, 1fr); align-items: start; gap: 6px 10px; padding: 10px 2px; }
   .ob-ck-row.is-pri { margin: 4px -2px 0; padding: 10px 8px; }
   .ob-ck-ico { margin-top: 2px; }
-  .ob-ck-act { grid-column: 2; justify-content: flex-start; margin-top: 2px; }
+  .ob-ck-act { grid-column: 2; justify-content: flex-start; margin-top: 2px; min-width: 0; max-width: 100%; }
   .push-rec-bar { padding: 9px 10px; gap: 8px 10px; }
   .push-rec-acts { width: 100%; justify-content: flex-start; }
 }
