@@ -168,7 +168,7 @@ from .config import STALE_S, normalize_max_job_min, ALERT_KEYS, HOSTS_LOCK, Conf
 from .records import (RECORD_VIEWS, REPORT_BATCH, REPORT_FIXED_LIMIT, REPORT_KINDS, REPORT_TRIAGE_STATUSES, ReportQuota, advance_reports,
                       events_sig, log_events, project_events_sig, project_timeline_events, records, records_sig, report, report_headers, report_summary, tell, triage_report)
 from .service import log, notify, rotate_log
-from .state import _lock as _state_lock, cached_json, file_sig, load_json, save_json, snapshot, state_dir, write_atomic
+from .state import _lock as _state_lock, cache_flight, cached_json, file_sig, load_json, save_json, snapshot, state_dir, write_atomic
 from . import store as DB
 from .util import monotonic, now as _now, remaining
 
@@ -307,18 +307,14 @@ def _overview_cache_parts(who: U.Ident, snap_sig: tuple[int, int, int]) -> tuple
     sd = state_dir()
     hf = hosts_file()
     lkey = (str(sd), str(hf), who.name, who.role, who.lang, who.view_scope)
+    pools = CLP.viewer_pools_sig(who)
     ver = (
         who.lang,
         snap_sig,
-        AN.cache_sig(),
-        file_sig(hf),
-        U.perm_sig(who),
-        file_sig(PJ._file()),
-        PJ.registry_sig(),
-        JT.cache_sig(),
-        EP.colab_sig(who.name),
+        AN.cache_sig(snap_sig=snap_sig),
+        *_perm_sig(hf, who=who, include_queue=True, pools=pools),
+        EP.colab_sig(who.name, pools=pools),
         file_sig(LS._file()),
-        DK.owners_sig(),
         events_sig(),
     )
     return lkey, ver
@@ -345,10 +341,11 @@ def _clear_disk_view_caches() -> None:
         _HTML_CACHE.clear()
 
 
-def _perm_sig(hf: Path | None = None, *, who: U.Ident | None = None, for_etag: bool = False, include_queue: bool = False) -> tuple:
+def _perm_sig(hf: Path | None = None, *, who: U.Ident | None = None, for_etag: bool = False, include_queue: bool = False, pools: tuple | None = None) -> tuple:
     """所有影响身份、角色与主机/项目/共享盘可见边界的状态签名（唯一实现，#968）。"""
     hfile = hosts_file() if hf is None else hf
-    pools = CLP.viewer_pools_sig(who) if who is not None else ()
+    if pools is None:
+        pools = CLP.viewer_pools_sig(who) if who is not None else ()
     return (
         file_sig(hfile),
         # 鉴权续期只改 seen/client_seen/滑动 until，不影响 perm_sig；ETag 只绑定查看者、角色与实际投影及配置。
@@ -361,51 +358,54 @@ def _perm_sig(hf: Path | None = None, *, who: U.Ident | None = None, for_etag: b
     )
 
 
-def _ver_cache_load(
-    cache: OrderedDict[tuple, tuple[tuple, _V]],
-    limit: int,
-    who: U.Ident,
-    parts_fn: Callable[[U.Ident], tuple[tuple, tuple] | None],
-    build_fn: Callable[[U.Ident], _V | None],
-    *,
-    need: _Scope | None = None,
-    admin: bool = False,
-) -> tuple[_V | None, U.Ident]:
-    """带完整版本签名写回复核与请求中途撤权保护的响应缓存加载器（唯一实现，#968）。
+def _recheck_viewer(cur: U.Ident, need: _Scope | None, admin: bool) -> U.Ident:
+    fresh = U.recheck(cur, need=need, admin=admin)
+    fresh.lang = cur.lang
+    return U.read_viewer(fresh, cur.view_scope)
 
-    - 读缓存与写回前使用同一份 parts_fn 生成的完整签名元组复核，杜绝部分维度漏检导致陈旧投影写回；
-    - 计算中途若任意签名变化，绝不写回旧结果；若 users.json 同步变化，立即调用 users.recheck()
-      校验账号/凭据/角色与路由权限（已撤权/降权失去权限直接抛 Denied 拒绝）；
-    - 最多执行 3 轮计算：若最后一轮仍签名变化且涉及权限/可见性维度（_perm_sig 变化），绝不返回
-      复核前构建的旧投影字节，直接抛 Denied(503) 拒绝；仅非权限数据高频变化时不写缓存返回最新投影。"""
+
+def _ver_cache_load(
+    cache: OrderedDict[tuple, tuple[tuple, _V]], limit: int, who: U.Ident,
+    parts_fn: Callable[[U.Ident], tuple[tuple, tuple] | None], build_fn: Callable[[U.Ident], _V | None],
+    *, need: _Scope | None = None, admin: bool = False,
+) -> tuple[_V | None, U.Ident]:
+    """同身份同键只构建一份，等待不计重试。写回前核对完整版本，凭据变化立即复核。
+    第三次仍有变化时不写缓存，仅权限或可见性变化拒绝返回。"""
     cur = who
-    for attempt in range(3):
+    attempt = 0
+    while True:
+        identity = U.perm_sig(cur)
         parts = parts_fn(cur)
         if parts is None:
             return None, cur
-        lkey, ver = parts
+        key, ver = parts
+        lkey = (*key, cur.name, cur.role, cur.lang, cur.view_scope, cur.scopes)
         packed = _ver_cache_get(cache, lkey, ver)
         if packed is not None:
             return packed, cur
-        perm_before = _perm_sig(who=cur)
-        packed = build_fn(cur)
-        if packed is None:
-            return None, cur
-        parts_after = parts_fn(cur)
-        if parts_after is not None and parts_after == (lkey, ver):
-            _ver_cache_put(cache, lkey, ver, packed, limit)
-            return packed, cur
-        perm_after = _perm_sig(who=cur)
-        perm_changed = perm_after != perm_before
-        if perm_after[1] != perm_before[1]:
-            fresh = U.recheck(cur, need=need, admin=admin)
-            fresh.lang = cur.lang  # 本次请求采用鉴权时协商的展示语言
-            cur = U.read_viewer(fresh, cur.view_scope)
-        if attempt == 2:
-            if perm_changed:
-                raise U.Denied(503, "权限或配置正在并发变更，请稍后重试")
-            return packed, cur
-    return None, cur
+        with cache_flight((id(cache), lkey)) as leader:
+            if not leader:
+                if U.perm_sig(cur) != identity:
+                    cur = _recheck_viewer(cur, need, admin)
+                continue
+            packed = _ver_cache_get(cache, lkey, ver)
+            if packed is not None:
+                return packed, cur
+            perm_before = _perm_sig(who=cur)
+            packed = build_fn(cur)
+            if packed is None:
+                return None, cur
+            if parts_fn(cur) == parts:
+                _ver_cache_put(cache, lkey, ver, packed, limit)
+                return packed, cur
+            perm_after = _perm_sig(who=cur)
+            if perm_after[1] != perm_before[1]:
+                cur = _recheck_viewer(cur, need, admin)
+            attempt += 1
+            if attempt == 3:
+                if perm_after != perm_before:
+                    raise U.Denied(503, "权限或配置正在并发变更，请稍后重试")
+                return packed, cur
 
 
 def _overview_packed_with_ident(who: U.Ident, overview: Overview | None = None, *, need: _Scope = "read", admin: bool = False) -> tuple[_Packed | None, U.Ident]:

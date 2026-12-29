@@ -16,7 +16,7 @@
 | 4 | 整文件原子覆盖写 | `state.write_atomic` | [→](concepts/core.md#c4) |
 | 5 | 本机状态根目录与 `overview/` 目录 | `state.state_root`、`state.state_dir` | [→](concepts/core.md#c5) |
 | 6 | 文件缓存变更签名 | `worker.pure.file_sig` | [→](concepts/core.md#c6) |
-| 7 | JSON 状态文件与快照进程内缓存 | `state.load_json`、`state.save_json` | [→](concepts/core.md#c7) |
+| 7 | JSON 状态文件与快照进程内缓存 | `state.load_json`、`state.save_json`、`state.cache_flight` | [→](concepts/core.md#c7) |
 | 8 | JSONL 读写 | 解析共用 `worker.pure.parse_jsonl` / `read_jsonl_from` / `scan_jsonl` | [→](concepts/core.md#c8) |
 | 9 | 组内服务器状态 JSON 跨进程读改写 | `fleet.edit_state` | [→](concepts/fleet.md#c9) |
 | 10 | 时刻文字与解析 | `worker.pure.parse_tz_offset` / `tz_from_offset` / `local_tz_offset` / `fmt_tz_time` / `parse_iso_time` / `epoch_tok` / `parse_epoch_tok` | [→](concepts/core.md#c10) |

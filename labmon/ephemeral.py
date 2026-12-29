@@ -1005,15 +1005,15 @@ def _agent_host_cfg(rec: Mapping[str, Any]) -> CP.HostConfig:
 def active_agent_hosts(t: float | None = None) -> list[dict]:
     """返回当前在线且未超时的全部临时 Agent 主机配置字典（走无锁只读 file_sig 缓存）。"""
     t = time.time() if t is None else float(t)
+    return [dict(_agent_host_cfg(rec)) for rec in _active_agent_records(_load_all_cached(), t)]
+
+
+def _active_agent_records(records: Iterable[dict], t: float) -> Iterator[dict]:
+    """主机清单和池预算共用在线判定，返回只读缓存记录。"""
     started = float(DP.RUNNING.get("started") or 0)
-    out: list[dict] = []
-    for rec in _load_all_cached():
-        if rec.get("state") != "online" or not _is_agent_rec(rec):
-            continue
-        if t > _online_deadline(rec, started):
-            continue
-        out.append(dict(_agent_host_cfg(rec)))
-    return out
+    for rec in records:
+        if rec.get("state") == "online" and _is_agent_rec(rec) and t <= _online_deadline(rec, started):
+            yield rec
 
 
 def active_agent_host(hid: str, t: float | None = None) -> dict | None:
@@ -3869,14 +3869,20 @@ def get_colab(user: str) -> dict:
     return _colab_with_context(user)[0]
 
 
-def colab_sig(user: str) -> tuple:
+@functools.lru_cache(maxsize=128)
+def _has_saved_colab(user: str, db: DB.DbIdent | None, cp_sig: tuple) -> bool:
+    """同一库、池版本和旧文件下只需解析一次个人摘要。"""
+    return _has_colab_data(_read_colab_file(user))
+
+
+def colab_sig(user: str, *, pools: tuple | None = None) -> tuple:
     """个人 colab_view(user) 依赖状态与 SQLite 版本号的轻量签名（零 flock，供 /overview.json 响应缓存键精确失效，#511/#1169）。"""
     if not isinstance(user, str) or not USER_ID_RE.fullmatch(user):
         return ("invalid",)
     from . import colabpool as CLP
-    cp_sig = CLP.colab_pools_sig(user)
+    cp_sig = CLP.colab_pools_sig(user, pools=pools)
     ep_sig = _load_all_cached_with_sig()[0]
-    if _has_colab_data(_read_colab_file(user)):
+    if _has_saved_colab(user, DB.db_ident(), cp_sig):
         return ("pool", cp_sig, ep_sig)
     return ("hosts", cp_sig, ep_sig, DB.usage_sig())
 
@@ -3895,15 +3901,16 @@ def spec_cu_rates(t: float, days: int = SPEC_RATE_DAYS) -> dict[str, float]:
     """各规格最近观测到的 CU/hr（colab_budget 估排队任务用，#700）：最近 days 天 usage 里带 cu_rate 的 Colab 行，同规格取结束最晚的那条。
     只是 Google 的计价，不带项目与人，所以不按看的人筛。"""
     since = t - days * 86400
-    best = _latest_spec_rates(DB.usage_sig(), math.floor(since / 86400) * 86400)
-    return {sp: rate for sp, (end, rate) in best.items() if end >= since}
+    with DB.USAGE_INDEX_LOCK:
+        best = DB.usage_index("spec_cu_rates", dict, _add_spec_rates, any_keys=("cu_rate",))
+        return {sp: rate for sp, (end, rate) in (best or {}).items() if end >= since}
 
 
-@functools.lru_cache(maxsize=2)
-def _latest_spec_rates(sig: DB.CacheSignature, since: int) -> dict[str, tuple[float, float]]:
-    """按用量版本与起始日复用扫描结果，调用方再按秒裁剪滑窗。"""
-    best: dict[str, tuple[float, float]] = {}
-    for _hid, r in DB.query_usage(ephemeral_only=True, ephemeral_queue=EPHEMERAL_QUEUE, since_t=since):
+def _add_spec_rates(best: dict[str, tuple[float, float]], rows: list[tuple[int, str, dict]]) -> None:
+    # 延续原查询的下界窗口，不排除晚于快照的观测。同秒取后写入的行。
+    for _, _, r in rows:
+        if r.get("queue") != EPHEMERAL_QUEUE and not r.get("eph"):
+            continue
         rate, e = _valid_cu_rate(r.get("cu_rate")), r.get("t")
         if not rate or isinstance(e, bool) or not isinstance(e, (int, float)):
             continue
@@ -3912,7 +3919,6 @@ def _latest_spec_rates(sig: DB.CacheSignature, since: int) -> dict[str, tuple[fl
         sp = cu_spec_key(sp)
         if sp != SPEC_UNKNOWN and (sp not in best or e >= best[sp][0]):
             best[sp] = (float(e), rate)
-    return best
 
 
 def _day_end(date_s: str | None) -> float | None:

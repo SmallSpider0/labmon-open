@@ -3805,11 +3805,13 @@ _UIDX: dict[str, tuple[CacheSignature, int, object]] = {}          # usage_index
 USAGE_INDEX_LOCK = threading.RLock()    # 读 usage_index 返回的索引对象时持着它：下一次增量会原地改同一个对象
 
 
-def usage_index(name: str, new: Callable[[], _Index], add: Callable[[_Index, list[tuple[int, str, JsonRow]]], None]) -> _Index | None:
+def usage_index(name: str, new: Callable[[], _Index], add: Callable[[_Index, list[tuple[int, str, JsonRow]]], None],
+                *, any_keys: tuple[str, ...] = ()) -> _Index | None:
     """usage 表的增量索引（唯一实现，#609 的按文件索引搬到 SQLite 上）：按 name 缓存调用方自己的索引对象，只存定位（行 id）不存整行。
     表只插入时只把 id 比上次大的新行 [(id, 主机, 行)] 交给 add(idx, rows)（AUTOINCREMENT 的 id 单调，写事务串行，提交次序即 id 次序）；
     换了库（恢复、测试换状态目录）或按键删过中间的行（usage_del 代号变了：替换、重连修正）就 idx = new() 从头 add。
     按保留期删最旧的行不让索引失效：调用方挑行时自己按保留期截断，挑出的 id 取回时不在了（usage_rows_by_id 少了）就 usage_index_drop 后重挑。
+    同名索引固定使用同一组 any_keys。只跳过肯定不含这些字段的行，转义键仍解码交给 add 判定。
     返回 idx，库还没建返回 None。"""
     migrate_usage()
     path = db_path()
@@ -3830,8 +3832,11 @@ def usage_index(name: str, new: Callable[[], _Index], add: Callable[[_Index, lis
                 last, idx = 0, new()
             cur = conn.execute("SELECT id, host, payload FROM usage WHERE id > ? ORDER BY id", (last,))
             rows: list[tuple[int, str, JsonRow]] = []
+            markers = tuple(f'"{k}"' for k in any_keys)
             for rid, h, raw in cur:
                 last = rid
+                if markers and markers[0] not in raw and r"\u" not in raw and not any(m in raw for m in markers[1:]):
+                    continue
                 try:
                     r = json.loads(raw)
                 except ValueError:

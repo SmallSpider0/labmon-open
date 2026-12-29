@@ -5,7 +5,8 @@ import copy
 import math
 import re
 import sqlite3
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Sequence, Tuple
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, Dict, List, Sequence, Tuple
 
 from .. import fleetgrab as FG
 from .. import projects as PJ
@@ -17,7 +18,7 @@ from ..worker import pure as WP
 from . import contributions, sharing
 from .attempts import _occupied_pool_slots_in_conn, _prefetch_board_deps_for_pool, _queue_plan_in_conn, active_pool_hosts_map
 from .grab import _web_guide, _try_count, _visible_next_check
-from .schedule import card_deadline, draining, packing_history, _forecast_slots, _ordered_intents, _running_end
+from .schedule import card_deadline, draining, packing_histories, packing_history, _forecast_slots, _ordered_intents, _running_end
 from .billing import (
     _shared_seconds, _slot_vram, _vm_segments, _eval_running_cu_budget, _live_budget_rates, _merge_spans, _obs_rates_from_ep_map, _overlap_s,
     _pool_balance_cu_in_conn, _reserved_cu_in_conn, _reserve_cu_check_in_conn, _pool_observed_cu_rates_in_conn, _resolve_running_cu_rate,
@@ -33,7 +34,7 @@ from .model import (
     manual_sessions, session_key, unnamed_session_count, effective_cap, is_quiet_reconciling_task, lease_work_dir, normalize_colab_grab_settings, normalize_colab_targets, task_targets, target_allowed,
 )
 from .pools import (
-    _POOL_SELECT, _is_member_in_conn, ensure_migrated, is_owner, list_pools_for_user, need_pool_owner, need_pool_read, pool_host_summary,
+    _POOL_SELECT, _is_member_in_conn, ensure_migrated, is_owner, _list_pools_for_user, need_pool_owner, need_pool_read, pool_host_summary,
     get_pool, user_pool_ids,
 )
 from .queue import _check_queue_cycle, _load_queue_rows_in_conn
@@ -1039,7 +1040,7 @@ def _pool_waiting_preview(
     pool: Mapping[str, Any] | None = None,
     now: float | None = None,
     online: Mapping[str, Mapping[str, Any]] | None = None,
-    pool_obs=None, specs=None,
+    pool_obs=None, specs=None, histories=None, provider_state=None,
 ) -> tuple[list[dict[str, Any]], int, dict[str, int]]:
     """统一排位后再截取预览，保留全量按人计数；普通成员公开纯硬件规格并隐藏他人实验隐私。"""
     if conn is None:
@@ -1055,7 +1056,8 @@ def _pool_waiting_preview(
             return [], 0, {}
         targets, max_concurrent = _pool_effective_targets(row, grab), int(row[3])
     else:
-        targets, max_concurrent = _pool_effective_targets(pool, grab), int(pool["max_concurrent"])
+        targets = pool["effective_targets"] if provider_state is not None else _pool_effective_targets(pool, grab)
+        max_concurrent = int(pool["max_concurrent"])
     occupied = _occupied_pool_slots_in_conn(conn, pid, grab, now, include_idle_web=False)
     forecast = _forecast_slots(conn, pid, grab, now, online or {}, targets, max_concurrent, occupied)
     if timeline is not None:
@@ -1064,7 +1066,8 @@ def _pool_waiting_preview(
         return [], 0, {}
     plan = _queue_plan_in_conn(
         conn, pid, grab=grab, now=now, forecast=forecast, fairness=pool, targets=targets, include_inflight_grabs=False,
-        board_jobs=_prefetch_board_deps_for_pool(pid, now), history=packing_history(pid, now),
+        board_jobs=_prefetch_board_deps_for_pool(pid, now), provider_state=provider_state,
+        history=packing_history(pid, now) if histories is None else histories.get(pid),
     )
     if pool_obs is None:
         pool_obs = _pool_observed_cu_rates_in_conn(conn, pid, _obs_rates_from_ep_map(online or {}))
@@ -1476,7 +1479,7 @@ def _grab_progress_view(
     provider_online: bool = False,
 ) -> dict[str, Any]:
     """生成 #/colab 主卡直显的脱敏自动抢卡进度摘要（池主与共享成员均可见，零内部术语与凭据）。"""
-    raw_tasks = [x for x in (grab.get("tasks") or []) if isinstance(x, Mapping)]
+    raw_tasks = [x for x in (grab.get("tasks") or []) if isinstance(x, (dict, Mapping))]
     active_raw = [x for x in raw_tasks if x.get("status") not in FG.TERMINAL_STATUSES]
     frozen = bool(grab.get("lease_frozen"))
     has_reconcile_block = any(x.get("status") == "needs_reconcile" for x in active_raw)
@@ -1567,7 +1570,7 @@ def _grab_attention_view(
 ) -> dict[str, Any] | None:
     """提炼需人工关注的抢卡暂停/切主冻结/待核对状态（无内部术语），正常态返回 None。"""
     cur_now = util.now() if now is None else float(now)
-    raw_tasks = [x for x in (grab.get("tasks") or []) if isinstance(x, Mapping)]
+    raw_tasks = [x for x in (grab.get("tasks") or []) if isinstance(x, (dict, Mapping))]
     frozen = bool(grab.get("lease_frozen"))
     att_tasks = [
         x for x in raw_tasks
@@ -2333,14 +2336,15 @@ def _overview_pool_fields(p, is_own, raw_ps, hsum) -> dict[str, Any]:
     }
 
 
-def _pool_schedule_preview(conn, p, who, now, grab, ep_by_hid, obs_rates_by_accel, specs, snap_hosts):
+def _pool_schedule_preview(conn, p, who, now, grab, ep_by_hid, obs_rates_by_accel, specs, snap_hosts, histories=None, provider_state=None):
     """总览与单池历史共用同一份排队推演和热卡视图。"""
     pid = p["pool_id"]
     is_own = is_owner(pid, who)
     pool_obs = _pool_observed_cu_rates_in_conn(conn, pid, obs_rates_by_accel)
     projection: dict = {}
     waiting, waiting_total, queued_by_user = _pool_waiting_preview(
-        conn, pid, p["label"], grab, viewer=who, pool=p, now=now, online=ep_by_hid, pool_obs=pool_obs, specs=specs, timeline=projection)
+        conn, pid, p["label"], grab, viewer=who, pool=p, now=now, online=ep_by_hid, pool_obs=pool_obs, specs=specs, timeline=projection,
+        histories=histories, provider_state=provider_state)
     warm_cards = _pool_warm_cards_preview(
         conn, pid, grab,
         now=now,
@@ -2380,27 +2384,26 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None) -> list[dic
     from .. import users as U
     # 同一快照跨凭据重建时，排队时长、推演和时间线须共用采集时刻。
     now = U._occ_now(snap) if snap is not None else util.now()
-    pools = list_pools_for_user(who, include_ledger=True, t=now)
+    states: dict = {}
+    pools = _list_pools_for_user(who, include_ledger=True, t=now, overview_states=states)
     snap_hosts = _timeline_hosts(snapshot() if snap is None else snap) if pools else {}
     ep_recs = EP._load_all_cached()
-    ep_by_hid, obs_rates_by_accel = _live_budget_rates(now)
+    ep_by_hid, obs_rates_by_accel = _live_budget_rates(now, ep_recs)
     specs = EP.spec_cu_rates(now) if pools else {}
     lease_map = active_pool_hosts_map(t=now)
     out: list[dict[str, Any]] = []
     with DB.colab_read_conn() as conn:
+        histories = packing_histories(conn, [p["pool_id"] for p in pools if p["job_counts"]["queued"]], now)
         for p in pools:
             pid = p["pool_id"]
             is_own = is_owner(pid, who)
-            raw_ps = _overview_provider_state(conn, p, is_own)
-            grab = _norm_colab_grab(raw_ps.get("grab"))
-            hsum = p.get("host_summary")
-            if not isinstance(hsum, Mapping):
-                hsum = pool_host_summary(pid, conn=conn, targets=_pool_effective_targets(p, grab), pstate=raw_ps, t=now, is_viewer_owner=is_own)
+            raw_ps, grab = states[pid]
+            hsum = p["host_summary"]
             manual = hsum.get("manual_sessions", [])
             _manual_capacity(conn, pid, grab, now, p["max_concurrent"], manual)
             waiting, waiting_total, queued_by_user, warm_cards, projection, pool_obs = _pool_schedule_preview(
-                conn, p, who, now, grab, ep_by_hid, obs_rates_by_accel, specs, snap_hosts)
-            eff_targets = _pool_effective_targets(p, grab)
+                conn, p, who, now, grab, ep_by_hid, obs_rates_by_accel, specs, snap_hosts, histories, raw_ps)
+            eff_targets = p["effective_targets"]
             grab["next_check_at"] = _visible_next_check(conn, pid, grab, eff_targets, now, p["max_concurrent"], hsum["provider_online"])
             if not is_own or not _can_view_all_jobs(pid, who):
                 _hide_other_jobs(warm_cards, grab, who.name, hide_others=not _can_view_all_jobs(pid, who), provider=is_own)
@@ -2519,10 +2522,10 @@ def viewer_pools_sig(who: Actor | str | None) -> tuple[Any, ...]:
     return (DB.colab_queue_sig(), tuple((str(r[0]), int(r[1])) for r in rows), shares)
 
 
-def colab_pools_sig(user: str) -> tuple[Any, ...]:
+def colab_pools_sig(user: str, *, pools: tuple | None = None) -> tuple[Any, ...]:
     """供 /overview.json 缓存键使用的 Colab 池全量版本签名（零写锁）。"""
     lf = _find_legacy_file(user) if isinstance(user, str) and USER_ID_RE.fullmatch(user) else None
-    return (DB.colab_sig(), viewer_pools_sig(user), file_sig(lf) if lf is not None else None)
+    return (DB.colab_sig(), viewer_pools_sig(user) if pools is None else pools, file_sig(lf) if lf is not None else None)
 
 
 def _manual_capacity(conn, pid, grab, now, limit, manual, status=None):
