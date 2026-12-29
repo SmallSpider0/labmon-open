@@ -2825,8 +2825,24 @@ function colabRacksSec(p, liveEntries, now) {
       : "";
     const reuseBadge = shared ? `<span class="badge b-acc tag-sm num">${esc(t("colab.rack_parallel", {n: wc.slots.length}))}</span>` : reuseN > 1 ? `<span class="badge b-ok tag-sm num">${esc(t("colab.rack_reused", {n: reuseN}))}</span>` : "";
     const dStage = p.is_owner && typeof colabDriveStageMeta === "function" ? colabDriveStageMeta(wc?.drive_stage) : null;
-    const isDriveExpired = !!(p.is_owner && wc?.drive_stage === "expired");
-    const isRescuing = !!(p.is_owner && !isDriveExpired && (wc?.guard_state === "rescuing" || wc?.rescue_until != null || wc?.drive_stage === "rescuing"));
+    const isDriveExpired = !!(wc?.delivery_unconfirmed || (p.is_owner && wc?.drive_stage === "expired"));
+    const isRescuing = !!(!isDriveExpired && (wc?.rescuing || (p.is_owner && (wc?.guard_state === "rescuing" || wc?.rescue_until != null || wc?.drive_stage === "rescuing"))));
+    const isResetting = !!(!isDriveExpired && !isRescuing && wc?.state === "resetting");
+    const isHold = isManaged && (isDriveExpired || isRescuing || isResetting);
+    const holdLbl = isDriveExpired ? t("colab.rack_expired_lbl") : isRescuing ? t("colab.supply_rescuing_lbl") : isResetting ? t("colab.rack_st_resetting") : "";
+    const holdTip = isDriveExpired
+      ? ((p.is_owner && colabGuardReasonText(wc?.guard_reason)) || t("colab.rack_expired_tip"))
+      : isRescuing
+      ? ((p.is_owner && colabGuardReasonText(wc?.guard_reason)) || t("colab.rack_rescue_fallback"))
+      : isResetting ? t("colab.rack_resetting_tip") : "";
+    const rUntilRaw = isRescuing
+      ? (p.is_owner
+          ? ((typeof wc?.rescue_until === "number" && Number.isFinite(wc.rescue_until) && wc.rescue_until > now)
+              ? wc.rescue_until
+              : (typeof wc?.rescue_hard_until === "number" && Number.isFinite(wc.rescue_hard_until) ? wc.rescue_hard_until : wc?.rescue_until))
+          : wc?.rescue_eta)
+      : null;
+    const rUntil = typeof rUntilRaw === "number" && Number.isFinite(rUntilRaw) ? rUntilRaw : null;
     const phaseBadge = h && typeof ephemeralPhaseBadge === "function" ? ephemeralPhaseBadge(h) : "";
     const stBadge = isDriveExpired
       ? `<span class="badge b-bad tag-sm" ${tip(dStage?.tip || t("colab.rack_expired_tip"))}>${esc(t("colab.rack_expired_lbl"))}</span>`
@@ -2844,23 +2860,36 @@ function colabRacksSec(p, liveEntries, now) {
       ? `<span class="badge b-warn tag-sm">${esc(t("colab.rack_st_accepting"))}</span>`
       : wc?.state === "reconcile_hold"
       ? `<span class="badge b-warn tag-sm">${esc(t("colab.supply_reconciling_badge"))}</span>`
+      : wc?.state === "resetting"
+      ? `<span class="badge b-warn tag-sm">${esc(t("colab.rack_st_resetting"))}</span>`
+      : wc?.state === "stopping"
+      ? `<span class="badge b-warn tag-sm">${esc(t("colab.rack_st_stopping"))}</span>`
       : wc?.state === "draining_release"
       ? `<span class="badge b-warn tag-sm">${esc(t("colab.rack_st_draining"))}</span>`
       : wc?.state === "releasing"
       ? `<span class="badge b-warn tag-sm">${esc(t("colab.rack_st_releasing"))}</span>`
       : wc?.state === "warm_idle"
       ? `<span class="badge b-ok tag-sm">${esc(t("colab.rack_st_warm_idle"))}</span>`
-      : curJ || wc?.state === "busy" ? `<span class="badge b-acc tag-sm">${esc(t("colab.rack_slot_running"))}</span>`
+      : curJ || wc?.state === "busy" || wc?.state === "running" ? `<span class="badge b-acc tag-sm">${esc(t("colab.rack_slot_running"))}</span>`
       : `<span class="badge b-mute tag-sm">${esc(t("colab.rack_st_online"))}</span>`;
 
-    const wcIdle = isManaged && (wc?.state === "warm_idle" || wc?.state === "resetting");
+    const wcIdle = isManaged && wc?.state === "warm_idle" && !isRescuing && !isDriveExpired;
     const wcActive = isManaged && ["busy", "running", "stopping"].includes(wc?.state || "");
     const qProj = wcIdle ? "" : (wc?.project || wc?.current_project || curJ?.project || (!isManaged ? h?.project : "") || "");
     const qJobs = wcIdle ? "" : (wc?.jobs_name || wc?.current_jobs || curJ?.queue || "");
     const qJob = wcIdle ? "" : (wc?.job_name || wc?.current_job || curJ?.name || "");
     const qUser = wcIdle ? "" : (wc?.submitted_by || wc?.current_user || "");
     const qAid = wcIdle ? "" : (wc?.attempt_id || curJ?.attempt_id || "");
-    const activeJobLabel = shared ? t("colab.rack_shared_lbl") : wcIdle ? "" : (qProj && qJob ? `${qProj}/${qJob}` : (!isManaged && curJ ? `${curJ.project || ""}/${curJ.name || t("colab.ended_task_fallback")}` : ""));
+    const isOtherBusy = !shared && !isHold && wcActive && !(qProj && qJob);
+    const activeJobLabel = shared
+      ? t("colab.rack_shared_lbl")
+      : wcIdle
+      ? ""
+      : (qProj && qJob
+          ? `${qProj}/${qJob}`
+          : (isOtherBusy
+              ? t("colab.rack_other_busy_lbl")
+              : (!isManaged && curJ ? `${curJ.project || ""}/${curJ.name || t("colab.ended_task_fallback")}` : "")));
     const rsvParts = shared ? colabReservedParts(wc) : [];
     const pslotTip = shared
       ? [
@@ -2873,14 +2902,24 @@ function colabRacksSec(p, liveEntries, now) {
       : "";
     const slotHtml = gpus.length
       ? `<div class="pslots c2">${gpus.map((g, i) => {
+          if (isHold) {
+            const holdCls = (isDriveExpired || isRescuing) ? "hold bad" : "hold";
+            const holdEta = rUntil != null ? `<span class="ps-eta num">${esc(tsHM(rUntil))}</span>` : "";
+            const holdFullTip = [holdTip, t("colab.rack_hold_no_new"), rUntil != null ? colabGrabCountdownText(t("colab.cd_lbl_rescue"), rUntil, now, "rescue") : ""].filter(Boolean).join("\n");
+            return `<div class="pslot ${holdCls}" ${tip(holdFullTip)}>
+              <div class="ps-top"><span class="ps-id num">#${i}</span><span class="ps-nm">${esc(holdLbl)}</span>${holdEta}</div>
+              <div class="ps-hsub ell">${esc(t("colab.rack_hold_no_new"))}</div>
+            </div>`;
+          }
           const uPct = g.util !== null ? Math.max(0, Math.min(100, g.util)) : 0;
           const hasTotal = g.total !== null && g.total > 0;
           const vPct = hasTotal && g.used !== null ? Math.max(0, Math.min(100, 100 * g.used / g.total)) : 0;
           const vTxt = hasTotal ? `${g.used !== null ? Math.round(g.used / 1024) : "—"}/${Math.round(g.total / 1024)}G` : "—";
           const lbl = activeJobLabel || (wcIdle ? t("colab.rack_st_warm_idle") : t("colab.mem_act_idle"));
           const isBusy = !!activeJobLabel;
-          const bg = isBusy ? color(qProj || curJ?.project) : "var(--ok)";
-          return `<div class="pslot ${isBusy ? "run" : "free"}"${isBusy ? ` style="--sc:${bg}"` : ""}${pslotTip ? ` ${tip(pslotTip)}` : ""}>
+          const slotCls = isOtherBusy ? "other" : (isBusy ? "run" : "free");
+          const bg = isOtherBusy ? "var(--faint)" : (isBusy ? color(qProj || curJ?.project) : "var(--ok)");
+          return `<div class="pslot ${slotCls}"${isBusy && !isOtherBusy ? ` style="--sc:${bg}"` : ""}${pslotTip ? ` ${tip(pslotTip)}` : ""}>
             <div class="ps-top"><span class="ps-id num">#${i}</span><span class="ps-nm">${esc(lbl)}</span></div>
             <div class="ps-bars">
               <div class="ps-brow"><span class="ps-blbl">${esc(t("colab.rack_bar_compute"))}</span>${segBar([{w: uPct, bg}], {cls: "bar ps-bar ps-bar-u"})}<span class="ps-bval num">${g.util !== null ? `${Math.round(uPct)}%` : "—"}</span></div>
@@ -2888,6 +2927,8 @@ function colabRacksSec(p, liveEntries, now) {
             </div>
           </div>`;
         }).join("")}</div>`
+      : isHold
+      ? `<div class="prc-empty sm mut" ${tip(holdTip)}>${esc(t("colab.rack_empty_hold", {st: holdLbl}))}</div>`
       : `<div class="prc-empty sm mut">${activeJobLabel ? esc(t("colab.rack_empty_run", {lbl: activeJobLabel})) : (accel && String(accel).toUpperCase() !== "CPU" ? esc(t("colab.rack_empty_warm", {accel, st: wc?.state === "warm_idle" ? t("colab.rack_empty_standby") : t("colab.rack_empty_wait_host")})) : esc(t("colab.rack_empty_cpu")))}</div>`;
     const resRows = [];
     if (hm.cTot !== null && hm.cTot > 0) {
@@ -2901,7 +2942,7 @@ function colabRacksSec(p, liveEntries, now) {
     const {ltBtn, stopKeepBtn, canPoolKill, relBtn: taskRelease} = colabRackActions(p, hid,
       {qProj, qJobs, qJob, qAid, isManaged, wcActive, curJ, h, shared});
     let relBtn = taskRelease;
-    if (isManaged && wc?.state === "warm_idle" && LIVE && p.is_owner && !colabIsObserver(p) && ME?.write !== false) {
+    if (isManaged && wc?.state === "warm_idle" && !isRescuing && !isDriveExpired && LIVE && p.is_owner && !colabIsObserver(p) && ME?.write !== false) {
       const wSpec = colabWarmReleaseSpec(p, wc, hid, label);
       if (wSpec) {
         relBtn = popMenu(
@@ -2916,6 +2957,8 @@ function colabRacksSec(p, liveEntries, now) {
       relBtn = `<button type="button" class="btn mini-btn dz" disabled ${tip(t("colab.rack_expired_btn_tip"))}>${esc(t("colab.rack_expired_lbl"))}</button>`;
     } else if (isManaged && isRescuing && LIVE && p.is_owner) {
       relBtn = `<button type="button" class="btn mini-btn dz" disabled ${tip(t("colab.rack_rescuing_btn_tip"))}>${esc(t("colab.rack_rescuing_btn"))}</button>`;
+    } else if (isManaged && isResetting && LIVE && p.is_owner) {
+      relBtn = `<button type="button" class="btn mini-btn" disabled ${tip(t("colab.rack_resetting_btn_tip"))}>${esc(t("colab.rack_st_resetting"))}</button>`;
     } else if (isManaged && wc?.state === "draining_release" && LIVE && p.is_owner) {
       relBtn = `<button type="button" class="btn mini-btn" disabled ${tip(t("colab.rack_draining_btn_tip"))}>${esc(t("colab.rack_st_draining"))}</button>`;
     } else if (isManaged && !canPoolKill && wc?.state !== "warm_idle" && LIVE && p.is_owner) {
@@ -2938,31 +2981,30 @@ function colabRacksSec(p, liveEntries, now) {
       ? wc.cu_rate
       : (typeof h?.cu_rate === "number" && Number.isFinite(h.cu_rate) && h.cu_rate > 0 ? h.cu_rate : null);
     if (cuRate != null) guardParts.push(`<span class="colab-guard-item">${t("colab.rack_cu_rate", {rate: `<b>${fmtCu(cuRate)}</b>`})}</span>`);
-    if (isManaged && p.is_owner) {
-      const provHasGuard = typeof p?.provider_info?.guard_version === "number"
-        && Number.isFinite(p.provider_info.guard_version)
-        && p.provider_info.guard_version >= 1;
-      const wcLaunching = wc?.state === "launching" || wc?.state === "start_pending";
-      if (typeof wc?.guard_version === "number" && Number.isFinite(wc.guard_version) && wc.guard_version >= 1) {
-        guardParts.push(`<span class="colab-guard-item is-ok" ${tip(t("colab.rack_guard_ok_tip"))}>${esc(t("colab.rack_guard_ok"))}</span>`);
-      } else if (wc && Object.prototype.hasOwnProperty.call(wc, "guard_version") && !(wcLaunching && wc.guard_version == null && provHasGuard)) {
-        guardParts.push(`<span class="colab-guard-item is-warn" ${tip(t("colab.rack_guard_old_tip"))}>${esc(t("colab.rack_guard_old"))}</span>`);
+    if (isManaged) {
+      if (p.is_owner) {
+        const provHasGuard = typeof p?.provider_info?.guard_version === "number"
+          && Number.isFinite(p.provider_info.guard_version)
+          && p.provider_info.guard_version >= 1;
+        const wcLaunching = wc?.state === "launching" || wc?.state === "start_pending";
+        if (typeof wc?.guard_version === "number" && Number.isFinite(wc.guard_version) && wc.guard_version >= 1) {
+          guardParts.push(`<span class="colab-guard-item is-ok" ${tip(t("colab.rack_guard_ok_tip"))}>${esc(t("colab.rack_guard_ok"))}</span>`);
+        } else if (wc && Object.prototype.hasOwnProperty.call(wc, "guard_version") && !(wcLaunching && wc.guard_version == null && provHasGuard)) {
+          guardParts.push(`<span class="colab-guard-item is-warn" ${tip(t("colab.rack_guard_old_tip"))}>${esc(t("colab.rack_guard_old"))}</span>`);
+        }
       }
       if (isDriveExpired) {
-        const gReason = colabGuardReasonText(wc?.guard_reason) || t("colab.rack_expired_tip");
-        guardParts.push(`<span class="colab-guard-item is-bad" ${tip(gReason)}>${esc(gReason)}</span>`);
+        guardParts.push(`<span class="colab-guard-item is-bad" ${tip(holdTip)}>${esc(holdTip)}</span>`);
       } else if (isRescuing) {
-        const gReason = colabGuardReasonText(wc?.guard_reason) || t("colab.rack_rescue_fallback");
-        const rUntil = (typeof wc?.rescue_until === "number" && Number.isFinite(wc.rescue_until) && wc.rescue_until > now)
-          ? wc.rescue_until
-          : (typeof wc?.rescue_hard_until === "number" && Number.isFinite(wc.rescue_hard_until) ? wc.rescue_hard_until : wc?.rescue_until);
-        guardParts.push(`<span class="colab-guard-item is-bad" ${tip(gReason)}>${esc(gReason)}</span>`);
-        if (typeof rUntil === "number" && Number.isFinite(rUntil)) {
+        guardParts.push(`<span class="colab-guard-item is-bad" ${tip(holdTip)}>${esc(holdTip)}</span>`);
+        if (rUntil != null) {
           guardParts.push(`<span class="colab-guard-item is-bad" data-cgrab-cd="${esc(String(rUntil))}" data-cgrab-lbl="${esc(t("colab.cd_lbl_rescue"))}" data-cgrab-kind="rescue">${esc(colabGrabCountdownText(t("colab.cd_lbl_rescue"), rUntil, now, "rescue"))}</span>`);
         }
-      } else if (dStage && ["preparing", "ready", "pushing_ckpt", "finalizing", "pushing_out", "confirmed"].includes(dStage.code)) {
+      } else if (p.is_owner && dStage && ["preparing", "ready", "pushing_ckpt", "finalizing", "pushing_out", "confirmed"].includes(dStage.code)) {
         const cls = dStage.tone === "ok" ? " is-ok" : " is-acc";
         guardParts.push(`<span class="colab-guard-item${cls}" ${tip(dStage.tip)}>${esc(dStage.label)}</span>`);
+      } else if (isResetting) {
+        guardParts.push(`<span class="colab-guard-item is-warn">${esc(t("colab.rack_resetting_tip"))}</span>`);
       }
     }
     if (!wcIdle && !shared) {
@@ -2994,7 +3036,8 @@ function colabRacksSec(p, liveEntries, now) {
     }
     const guardHtml = guardParts.length ? `<div class="colab-card-guard sm num">${guardParts.join('<span class="mut">·</span>')}</div>` : "";
     const cardDrHtml = typeof colabDriveResultHtml === "function" && curJ?.drive_result ? colabDriveResultHtml(curJ, {compact: true}) : "";
-    const dotBg = (isRescuing || isDriveExpired) ? "var(--bad)" : (h ? hostDot(h) : (wc?.state === "releasing" || wc?.state === "draining_release" ? "var(--warn)" : "var(--ok)"));
+    const isTransWarn = isResetting || ["launching", "start_pending", "reconcile_hold", "stopping", "releasing", "draining_release"].includes(wc?.state || "");
+    const dotBg = (isRescuing || isDriveExpired) ? "var(--bad)" : (isTransWarn ? "var(--warn)" : (h ? hostDot(h) : "var(--ok)"));
     const canOpenHost = !!(h && Array.isArray(D.hosts) && D.hosts.includes(h));
     const dhHost = canOpenHost ? DH.host(hid) : "";
     const hdAttrs = canOpenHost

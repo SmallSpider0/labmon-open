@@ -1507,6 +1507,8 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .pslot.free { border: 1px dashed color-mix(in srgb, var(--ok) 48%, var(--line)); background: color-mix(in srgb, var(--ok) 6%, var(--card)); }
 .pslot.hold { border: 1px dashed color-mix(in srgb, var(--warn) 65%, var(--line)); background: color-mix(in srgb, var(--warn) 9%, var(--card)); }
 .pslot.hold .ps-nm { color: var(--warn); font-weight: 600; }
+.pslot.hold.bad { border-color: color-mix(in srgb, var(--bad) 65%, var(--line)); background: color-mix(in srgb, var(--bad) 9%, var(--card)); }
+.pslot.hold.bad .ps-nm, .pslot.hold.bad .ps-eta { color: var(--bad); }
 .ps-eta { flex: none; font-size: 10px; font-weight: 600; color: var(--warn); white-space: nowrap; }
 .ps-hsub { font-size: 10px; line-height: 1.3; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ps-mg { flex: none; font-size: 9.5px; font-weight: 650; line-height: 14px; padding: 0 4px; border-radius: 4px; color: var(--sc, var(--accent)); background: color-mix(in srgb, var(--sc, var(--accent)) 14%, var(--card)); border: 1px solid color-mix(in srgb, var(--sc, var(--accent)) 32%, transparent); white-space: nowrap; }

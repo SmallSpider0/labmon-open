@@ -3505,8 +3505,9 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
   const lastSeen = provInfo && typeof provInfo.last_seen === "number" && Number.isFinite(provInfo.last_seen) ? provInfo.last_seen : null;
   const isUnconfigured = !providerOnline && !providerFrozen && configured === false && lastSeen == null;
 
-  // 普通成员严格不读池主风险字段，绝不从其他缓存推断或补齐
+  // 普通成员严格不读池主风险字段，绝不从其他缓存推断或补齐；仅读脱敏 supply_block（不计入侧栏红点）
   const supplyAlert = isOwner && typeof pool?.supply_alert === "string" ? pool.supply_alert : null;
+  const supplyBlock = !isOwner && typeof pool?.supply_block === "string" ? pool.supply_block : null;
   const managedUnconfirmed = isOwner && typeof pool?.managed_unconfirmed === "number" && Number.isFinite(pool.managed_unconfirmed)
     ? Math.max(0, Math.round(pool.managed_unconfirmed))
     : 0;
@@ -3632,6 +3633,21 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
       message: t("colab.supply_off_risk_msg", {n: managedUnconfirmed}),
       extra: offExtra.join(t("colab.sep_semi")),
       attention: true,
+      showBanner: true,
+    });
+  }
+
+  // 3b. 非池主脱敏实例级抢救/释放阻塞（无计数与操作，不计入侧栏红点，不误标整池暂停派单）
+  if (!isOwner && (supplyBlock === "rescuing" || supplyBlock === "release_unconfirmed")) {
+    const isRel = supplyBlock === "release_unconfirmed";
+    return mk({
+      kind: supplyBlock,
+      level: "warn",
+      label: t(isRel ? "colab.supply_rel_unconf_lbl" : "colab.supply_rescuing_lbl"),
+      title: t(isRel ? "colab.supply_rel_unconf_mem_title" : "colab.supply_rescuing_title"),
+      message: t(isRel ? "colab.supply_member_rel_msg" : "colab.supply_member_rescuing_msg"),
+      extra: extraParts.join(t("colab.sep_semi")),
+      attention: false,
       showBanner: true,
     });
   }

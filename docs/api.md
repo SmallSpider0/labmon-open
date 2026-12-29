@@ -397,6 +397,8 @@ k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超
 | 仅池主可见（`provider_info` / `provider`） | `unnamed_session_count`、`sessions_ambiguous`、`sessions_error` | 服务端按列表重算尚未收编的未命名会话数。身份无法核实时标记歧义，查询失败时提供脱敏短因。 |
 | 仅池主可见（池顶层） | `managed_unconfirmed`、`guarded_count`、`rescue_count`、`rescue_until`、`rescue_hard_until`、`supply_alert` | 按受管实例去重计数；两项截止为最早看板 Unix 秒或 `null`；`supply_alert` 取 `rescuing`/`release_unconfirmed`/`offline`/`stale`/`reconciling`/`null`；任一托管卡停卡失败或待确认满 60 秒时优先显示 `release_unconfirmed`；普通成员响应不含上述字段 |
 | 仅池主可见（`warm_cards[]`） | `guard_version`、`guard_state`、`result_state`、`drive_stage`、`guard_reason`、`rescue_started_at`、`rescue_until`、`rescue_hard_until` | 未知或缺少 `guard_version` 时不可展示为已启用离线看门狗保护；`drive_stage` 展示供给端同步阶段（`preparing`/`ready`/`running`/`pushing_ckpt`/`finalizing`/`pushing_out`/`confirmed`/`rescuing`/`expired`），普通成员响应一律剥离 |
+| 池主与成员共有（`warm_cards[]` 非池主脱敏摘要） | `state`、`rescuing`、`rescue_eta`、`delivery_unconfirmed` | 非池主仅在抢救保护或交付未确认时获上述只读布尔与截止秒，不含 `guard_reason`、他人任务名或控制按钮 |
+| 非池主可选（池顶层） | `supply_block` | 仅在池内存在抢救保护（`rescuing`）或释放待确认（`release_unconfirmed`）实例时向非池主返回脱敏阻塞标识，不含计数与敏感诊断，不计入侧栏红点 |
 
 ### Colab 池成员邀请确认制、Google 邮箱与 Drive 自动共享
 

@@ -5585,6 +5585,90 @@ module.exports = function register(ctx) {
     has(hRescue, "colab-guard-item is-bad", "真实抢救应展示红色抢救原因");
   });
 
+  t("overview", "#1990 Colab 热卡 resetting/rescuing 非空闲警示与池主/成员/非池主管理员只读视角", () => {
+    const snap = structuredClone(J("overview_colab.json"));
+    const now = snap.generated || 1700000000;
+    const bossMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, ops: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project", "admin"]};
+    const memMe = {name: "amy", role: "user", role_name: "成员", account: true, admin: false, write: true, ops: false, entry: "lan", entry_name: "内网", own: ["proj-b"], hosts: [], scopes: ["read", "project"]};
+    const gpus = [{used: 0, total: 16384, util: 0}];
+    const renderCards = (warmCards, {isOwner, me}) => {
+      const pool = {
+        ...structuredClone(snap.colab_pools[0]),
+        pool_id: "colab:boss", owner: "boss", is_owner: isOwner,
+        provider_online: true, provider_status: "online", provider_frozen: false, lease_frozen: false,
+        supply_alert: null, rescue_count: 0, grab_attention: null,
+        provider_info: {online: true, reconciled: true, configured: true, last_seen: now - 5, sessions_complete: true, guard_version: 1},
+        warm_cards: warmCards, warm_cards_count: warmCards.length,
+      };
+      const C = mkCtx(ovSrc, {...structuredClone(snap), hosts: [], colab_pools: [pool]}, {hash: "#/colab", filename: "overview.js", me});
+      C.RR = RR;
+      const html = page(C, "#/colab");
+      clean(html, "#1990 colab resetting/rescuing");
+      return html.slice(html.indexOf('<div class="prc">'));
+    };
+
+    const hOwnRst = renderCards([{host_id: "c-rst", session_name: "s-rst", accel: "T4", state: "resetting", metrics: {gpus}}], {isOwner: true, me: bossMe});
+    has(hOwnRst, '<span class="badge b-warn tag-sm">环境重置中</span>');
+    has(hOwnRst, 'class="pslot hold"');
+    has(hOwnRst, "暂不接新单");
+    has(hOwnRst, 'class="btn mini-btn" disabled');
+    has(hOwnRst, "background:var(--warn)");
+    ok(!hOwnRst.includes("热卡待命") && !hOwnRst.includes("pslot free") && !hOwnRst.includes(">在线</span>"), "resetting 不可误显示为绿框热卡待命或普通在线");
+    ok(!hOwnRst.includes("尚未确认池内运行任务身份"), "resetting 禁用按钮文案不应误导为未知任务");
+
+    const hOwnRstNoGpu = renderCards([{host_id: "c-rst2", session_name: "s-rst2", accel: "T4", state: "resetting"}], {isOwner: true, me: bossMe});
+    has(hOwnRstNoGpu, "环境重置中 · 暂不接新单");
+    ok(!hOwnRstNoGpu.includes("等待主机上报") && !hOwnRstNoGpu.includes("热卡待命"));
+
+    const hMemRst = renderCards([{host_id: "c-rst", session_name: "s-rst", accel: "T4", state: "resetting", metrics: {gpus}}], {isOwner: false, me: memMe});
+    has(hMemRst, '<span class="badge b-warn tag-sm">环境重置中</span>');
+    has(hMemRst, 'class="pslot hold"');
+    has(hMemRst, "暂不接新单");
+    ok(!hMemRst.includes("热卡待命") && !hMemRst.includes("pslot free") && !hMemRst.includes(">在线</span>"));
+    ok(!hMemRst.includes('<div class="prc-acts">'), "非池主成员视角不可展示抢救或释放操作按钮");
+
+    for (const viewer of [memMe, bossMe]) {
+      const hMemRsc = renderCards([{host_id: "c-rsc", session_name: "s-rsc", accel: "A100", state: "resetting", rescuing: true, rescue_eta: now + 600, metrics: {gpus}}], {isOwner: false, me: viewer});
+      has(hMemRsc, '<span class="badge b-bad tag-sm">结果抢救中</span>');
+      has(hMemRsc, 'class="pslot hold bad"');
+      has(hMemRsc, "暂不接新单");
+      has(hMemRsc, 'data-cgrab-lbl="剩余抢救"');
+      has(hMemRsc, "background:var(--bad)");
+      ok(!hMemRsc.includes("热卡待命") && !hMemRsc.includes("pslot free") && !hMemRsc.includes("data-colab-drive-stage="));
+      ok(!hMemRsc.includes('<div class="prc-acts">'), "非池主视角不可展示抢救操作按钮");
+    }
+
+    const hMemExp = renderCards([{host_id: "c-exp", session_name: "s-exp", accel: "L4", state: "draining_release", delivery_unconfirmed: true, metrics: {gpus}}], {isOwner: false, me: memMe});
+    has(hMemExp, '<span class="badge b-bad tag-sm"');
+    has(hMemExp, ">交付未确认</span>");
+    has(hMemExp, 'class="pslot hold bad"');
+    has(hMemExp, "暂不接新单");
+    ok(!hMemExp.includes("结果抢救中") && !hMemExp.includes("热卡待命") && !hMemExp.includes('<div class="prc-acts">'));
+
+    // #737: 他人单槽忙碌卡不误画绿框空闲；stopping/running/launching/reconcile_hold 状态徽标与黄灯；非池主 supply_block
+    const hMemBusy = renderCards([{host_id: "c-busy", session_name: "s-busy", accel: "T4", state: "busy", project: null, job_name: null, metrics: {gpus}}], {isOwner: false, me: memMe});
+    has(hMemBusy, '<span class="badge b-acc tag-sm">运行中</span>');
+    has(hMemBusy, 'class="pslot other"');
+    has(hMemBusy, "成员占用");
+    ok(!hMemBusy.includes("pslot free") && !hMemBusy.includes(">空闲</span>"));
+
+    for (const [st, bdg] of [["running", "运行中"], ["stopping", "停止中"], ["launching", "启动中"], ["reconcile_hold", "确认中"]]) {
+      const hSt = renderCards([{host_id: `c-${st}`, session_name: `s-${st}`, accel: "T4", state: st, metrics: {gpus}}], {isOwner: false, me: memMe});
+      has(hSt, `${bdg}</span>`);
+      has(hSt, st === "running" ? "background:var(--ok)" : "background:var(--warn)");
+      ok(!hSt.includes(">在线</span>"));
+    }
+
+    const pBlk = {pool_id: "colab:boss", is_owner: false, provider_online: true, provider_status: "online", supply_block: "rescuing"};
+    const CBlk = mkCtx(ovSrc, {...structuredClone(snap), hosts: [], colab_pools: [{...structuredClone(snap.colab_pools[0]), ...pBlk}]}, {hash: "#/colab", filename: "overview.js", me: memMe});
+    const smBlk = run(CBlk, `colabSupplyMeta(${JSON.stringify(pBlk)}, ${now})`);
+    ok(smBlk.kind === "rescuing" && smBlk.level === "warn" && smBlk.showBanner === true && smBlk.attention === false && smBlk.blocked === false);
+    const hBlk = page(CBlk, "#/colab");
+    has(hBlk, 'data-colab-supply="colab:boss" data-supply-kind="rescuing"');
+    has(hBlk, "其余可用实例不受影响");
+    ok(!hBlk.includes("暂停派单"));
+  });
+
   // #1420/#1426 Colab 池卡片顶栏外置成员与邀请一级入口 + 独立成员与邀请抽屉拆分
   ta("overview", "#1420/#1426 Colab 池卡顶栏外置成员与邀请入口及独立成员抽屉拆分", async () => {
     const snap = {

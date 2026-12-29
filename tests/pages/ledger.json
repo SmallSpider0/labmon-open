@@ -279,6 +279,7 @@
     {"id": "overview:b192affd87", "g": "overview", "n": "#1398 已配置 Colab 池短暂离线或自动升级时不重弹「② 首次安装引导卡」且不误锁步骤 ③"},
     {"id": "overview:20a3620a5e", "g": "overview", "n": "#1412 Colab 启动中托管实例不误标旧实例无离线兜底"},
     {"id": "overview:523ff8f7df", "g": "overview", "n": "#1416 Colab 热卡 draining_release 不误报抢救、expired 优先于 rescuing、真实抢救保持保护"},
+    {"id": "overview:7aade20183", "g": "overview", "n": "#1990 Colab 热卡 resetting/rescuing 非空闲警示与池主/成员/非池主管理员只读视角"},
     {"id": "overview:03aa9f82ab", "g": "overview", "n": "#1420/#1426 Colab 池卡顶栏外置成员与邀请入口及独立成员抽屉拆分"},
     {"id": "overview:6c43175d07", "g": "overview", "n": "#1479 总览主页新手上手清单（3 步勾选 + 24h 收起）与侧边栏/移动端未配推送常驻红点"},
     {"id": "overview:6a725eeb36", "g": "overview", "n": "#1509 平台故障自动拉起 13 态进度、保底回迁跳转与独立策略抽屉（中英双语、无 select）"},

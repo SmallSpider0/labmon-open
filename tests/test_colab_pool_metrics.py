@@ -63,3 +63,69 @@ class ColabPoolMetricsTest(MediumTest):
         self.assertIsNone(metrics(dict(instance_id="i-hot"), {}))
         bad = dict(gpus=[dict(used="/private", total=False, util=101)], cpu_used=float("nan"))
         self.assertIsNone(metrics({}, dict(instance_id="i-hot", status={"info": bad})))
+
+    def test_resetting_and_rescuing_projection_visibility(self):
+        from labmon.colab_pool.guard import RESCUE_KEYS
+        owner_only = (*RESCUE_KEYS, "guard_state", "drive_stage", "guard_version", "result_state", "drive_verified")
+        cards = {
+            "s-own": dict(host_id="colab-own", instance_id="i-own", session_name="s-own", accel="T4",
+                          state="resetting", project="proj-a", jobs_name="j.txt", job_name="job-a",
+                          submitted_by="alice", attempt_id="att-a"),
+            "s-rst": dict(host_id="colab-rst", instance_id="i-rst", session_name="s-rst", accel="T4",
+                          state="resetting", project="proj-b", jobs_name="j.txt", job_name="job-b",
+                          submitted_by="bob", attempt_id="att-b"),
+            "labmon-pool-alice-rsc": dict(host_id="colab-rsc", instance_id="i-rsc", session_name="labmon-pool-alice-rsc", accel="A100",
+                          state="resetting", project="proj-b", jobs_name="j.txt", job_name="job-r",
+                          submitted_by="bob", attempt_id="att-r", guard_version=1, guard_state="rescuing",
+                          drive_stage="rescuing", result_state="failed", guard_reason="result_unconfirmed",
+                          sync_failed=True, rescue_started_at=self.now - 30,
+                          rescue_until=self.now + 600, rescue_hard_until=self.now + 900),
+            "s-exp": dict(host_id="colab-exp", instance_id="i-exp", session_name="s-exp", accel="L4",
+                          state="draining_release", guard_state="rescuing", drive_stage="expired",
+                          sync_failed=True, rescue_until=self.now + 600, rescue_hard_until=self.now + 900),
+        }
+        with DB.colab_write_tx("写入 resetting/rescuing 热卡") as conn:
+            conn.execute("UPDATE colab_pools SET provider_state=? WHERE pool_id='colab:alice'",
+                         (json.dumps({"grab": {"warm_cards": cards}}),))
+        snap = dict(hosts=[], projects=[{"id": "proj-a"}, {"id": "proj-b"}], generated=self.now)
+        own_pool = next(p for p in users.view(self.owner, snap, lite=True)["colab_pools"] if p["pool_id"] == "colab:alice")
+        own_by_id = {w["host_id"]: w for w in own_pool["warm_cards"]}
+        self.assertEqual((own_by_id["colab-own"]["state"], own_by_id["colab-own"]["job_name"]), ("resetting", "job-a"))
+        self.assertEqual((own_by_id["colab-rst"]["state"], own_by_id["colab-rst"]["job_name"]), ("resetting", None))
+        self.assertEqual((own_by_id["colab-rsc"]["guard_state"], own_by_id["colab-rsc"]["rescue_until"]), ("rescuing", self.now + 600))
+        self.assertNotIn("rescuing", own_by_id["colab-rst"])
+
+        for who, is_admin in ((_ident("carol"), False), (_ident("boss", "admin"), True)):
+            mem_pool = next(p for p in users.view(who, snap, lite=True)["colab_pools"] if p["pool_id"] == "colab:alice")
+            self.assertNotIn("supply_alert", mem_pool)
+            self.assertEqual(mem_pool["supply_block"], "rescuing")
+            mem_by_id = {w["host_id"]: w for w in mem_pool["warm_cards"]}
+            self.assertEqual(mem_by_id["colab-own"]["state"], "resetting")
+            self.assertEqual(mem_by_id["colab-rst"]["state"], "resetting")
+            rsc = mem_by_id["colab-rsc"]
+            self.assertEqual((rsc["state"], rsc["rescuing"], rsc["rescue_eta"]), ("resetting", True, self.now + 600))
+            if not is_admin:
+                self.assertIsNone(mem_by_id["colab-own"]["job_name"])
+                self.assertIsNone(mem_by_id["colab-rst"]["job_name"])
+                self.assertIsNone(rsc["project"])
+                self.assertIsNone(rsc["job_name"])
+                self.assertNotIn("attempt_id", rsc)
+            for k in owner_only:
+                self.assertNotIn(k, rsc)
+            exp = mem_by_id["colab-exp"]
+            self.assertTrue(exp["delivery_unconfirmed"])
+            self.assertNotIn("rescuing", exp)
+            self.assertNotIn("rescue_eta", exp)
+            for k in owner_only:
+                self.assertNotIn(k, exp)
+
+    def test_staggered_slot_rescue_eta_picks_earliest_effective(self):
+        from labmon.colab_pool.views import _card_rescue_summary
+        card = {
+            "state": "busy",
+            "slot_states": [
+                {"attempt_id": "a1", "guard_state": "rescuing", "rescue_until": self.now - 250, "rescue_hard_until": self.now + 50},
+                {"attempt_id": "a2", "guard_state": "rescuing", "rescue_until": self.now + 500, "rescue_hard_until": self.now + 800},
+            ],
+        }
+        self.assertEqual(_card_rescue_summary(card, "busy", self.now), {"rescuing": True, "rescue_eta": self.now + 50})
