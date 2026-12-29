@@ -605,7 +605,8 @@ def _forecast_plan_key(fc, pending=None):
         "joint_wait": fc.events.get("joint_wait", ()),
         "wait": tuple(sorted((r["key"], r["name"], bool(r["held"]), wait_dur(r),
                               tuple((r.get("est") or {}).get(x) for x in ("vram", "ram", "cpus", "util")), bool(r.get("dep")),
-                              (r.get("ngpu"), r.get("scratch"), r.get("scratch_error"), r.get("excl"), r.get("share_gpu"), r.get("tag"), r.get("wait_pool"))) for r in wait)),
+                              (r.get("ngpu"), r.get("scratch"), r.get("scratch_error"), r.get("excl"), r.get("share_gpu"),
+                               r.get("tag"), r.get("wait_pool"), r.get("slot_cut"))) for r in wait)),
         "running": tuple(run_rows),
         "live_ram": live_ram_key,
         "ram_off": ram_off,
@@ -977,8 +978,11 @@ def build_forecast_input(worker, queues, reqs, limits, now, pol, *, samples=None
                 running={(k, j["name"]): _DP.dep_keys(j) for k, j in w.running.items()},
                 lanes=getattr(w, "dep_lanes", None) or w.peer_todo)
     models = dict(key=w.durs_key, eta=(w.eta, w.eta_prog, w.eta_verified, w.eta_t))
+    # 单元申请不在清单的 durs_key 里。截止下界单独变化时，等卡后的放行时刻也要重算。
+    deadline = w.cutoff()
     rows = tuple(dict({k: r[k] for k in ("key", "name", "project", "held", "wait_pool", "dur", "est", "dep", "ngpu", "scratch", "scratch_error", "excl", "share_gpu", "tag")
-                       if k in r}, lane=_C.lane_key(r), joint=bool((r.get("q") or {}).get("joint"))) for r in wait)
+                       if k in r}, lane=_C.lane_key(r), joint=bool((r.get("q") or {}).get("joint")),
+                      slot_cut=r.get("cut") if deadline and r.get("kind") == "slot" else None) for r in wait)
     data = dict(as_of=now, host=w.host, hosts=peers, reqs=rows, requests=requests,
                 shared=shared, claims=ctx["claims"], speers=ctx["speers"], dependencies=deps,
                 duration_models=models, fair_share=share, policy=pol,

@@ -178,7 +178,7 @@ class ForecastMixin:
 
     def as_job(self, r, now=None):
         """补全过的请求（prep）→ place 认的任务：job_spec 加 key、project 与能用的卡（清单登记的 --gpus）。"""
-        cr = r.get("c_ref")
+        cr, d_j = r.get("c_ref"), None
         if cr is None and not _C.is_hold(r["name"]) and r.get("ngpu", 0) > 0:
             if r.get("kind", "queue") == "queue":
                 lk = (r.get("q") or {}).get("key") or r.get("key")
@@ -187,6 +187,7 @@ class ForecastMixin:
                 d_j = _S.duration(getattr(self, "hist", ()), r, self.model(), 1, require_eta=True, resets=getattr(self, "hist_resets", None))
             cr = _S.dur_c_ref(d_j)
         return dict(self.job_spec(r["name"], r, r["est"], r["dur"], cut=r.get("cut"), c_ref=cr if cr is not None else 1.0), key=r["key"], project=r["project"],
+                    **({"cut_base": d_j["cut_base"]} if d_j and "cut_base" in d_j else {}),
                     **({"shared": r["q"]["shared"]} if (r.get("q") or {}).get("shared") else {}),
                     **(_S.quota_fields(r.get("q")) or ({"lane": _C.lane_key(r)} if _CR.match(self.excl_hold, r, _C.time.time() if now is None else now) else {})), allowed=r["q"]["gpus"] if r["kind"] == "queue" else None)
 

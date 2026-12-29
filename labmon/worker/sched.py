@@ -1455,7 +1455,7 @@ def _place(x, S, t, pre=None):
         x = dict(x, src=x["src"] + "，超过整卡按整卡算")          # 原因里写明
     cut = S["cut"]
     why = (x.get("miss") or scratch_block(x, S) or nofit(x, S)
-           or (w("cut") if cut and _P.cut_block(t, cut, cut_min(x)) else None)
+           or (w("cut") if cut and _P.cut_block(t, cut, cut_min(x), known=x.get("dur") is not None) else None)
            or tag_full(x, S) or (pre() if pre else None))
     if why:                                   # 缺文件、放不下、截止前跑不完、tag 到上限、在拷本地依赖、内存闸门：走不到留卡这一步，留着的也放掉
         S["holds"].pop(x["key"], None)
@@ -1906,20 +1906,21 @@ class HistIndex:
     各组里的行保持原来的先后（同整份过滤），结果与逐行过滤一样。新行经 add 归并进各组（#612），不整份重建。
     - by：hist_keys 的四种键（tag_name、tag、name、queue）→ 行；
     - ok：项目 → duration 认的行（有用时、跑成功、没被停下重排）；ok_cls：(项目, 同类名) → 其中的同类；
+    - interrupts：按 tag_name 保留最近 HIST_N 次租约中断；completed：同变体最近的合格成功时刻；
     - split(项目, 型号)：duration 的同型号 / 别的型号两份（缓存，ratio_dur 的分档 tiers 也挂在它们上面）；
     - est：estimate 的结果按它的全部输入记下，est_dep 记它用到的组：add 只让碰到的组上的估计失效；
     - kv：各组最后一次有新行时的版本（四种键，加 ("ok", 项目)、("cls", 项目, 同类名)），推演的缓存键按本机排队行用到的组取（ver）。"""
 
     def __init__(self, rows, v=0, base=None):
-        self.admit = {}
+        self.admit, self.interrupts, self.completed = {}, {}, {}
         self.by, self.ok, self.ok_cls, self.ok_all, self.ok_host = {}, {}, {}, [], {}
         self._split, self._tiers, self._sr = {}, {}, {}
         self.est, self.est_dep, self.kv = {}, {}, {}
         self.v, self.base = v, base            # 跟到的 HistRows 版本（整份历史的 v、base；普通列表为 None）
         self.uid = next(_IXN)
         for h in rows:
-            _P.add_admit_sample(self.admit, h)
             ks = _C.hist_keys(h)
+            self._index_time(ks[0], h)
             for k in ks:
                 self.by.setdefault(k, []).append(h)
             _, proj, bn = ks[2]                    # name 键：(name, 项目, 同类名)
@@ -1935,8 +1936,8 @@ class HistIndex:
         """新行归并进各组（按结束时刻，同一时刻排在已有的后面，与 HistRows.add 一致）；碰到的组记版本 v，用到它们的估计与分档缓存失效。"""
         touched, projs = set(), set()
         for h in rows:
-            _P.add_admit_sample(self.admit, h)
             ks = _C.hist_keys(h)
+            self._index_time(ks[0], h)
             for k in ks:
                 _ins(self.by.setdefault(k, []), h)
             touched.update(ks)
@@ -1960,6 +1961,43 @@ class HistIndex:
             for hs in self._split.pop(sk):
                 self._tiers.pop(id(hs), None)
         self.v = v
+
+    def _index_time(self, key, h):
+        """按 tag_name 分开记中断和最近成功时刻，迟到的中断不能越过成功水印。"""
+        if h.get("stop_reason") == _P.STOP_LEASE:
+            t = _P.sample_end(h)
+            if t is not None and t > self.completed.get(key, -1):
+                _P.keep_recent(self.interrupts.setdefault(key, []), t, h)
+            return
+        t = _P.add_admit_sample(self.admit, h)
+        if t is not None and t > self.completed.get(key, -1):
+            self.completed[key] = t
+            if key in self.interrupts:
+                newer = [row for row in self.interrupts.pop(key) if row[0] > t]
+                if newer:
+                    self.interrupts[key] = newer
+
+    def interrupt_floor(self, r, model, deps):
+        """同变体只取实跑分钟数。异型号仅按已有共同任务的速度比换算。"""
+        if not r.get("project"):
+            return 0
+        key = _C.hist_key(r, "tag_name")
+        if deps is not None:
+            deps.add(key)
+        floor = 0
+        for _, h in self.interrupts.get(key, ()):
+            minutes, src = h["min"], h.get("gpu")
+            if model and src and model != src:
+                if not job_ngpu(r):
+                    continue
+                if deps is not None:
+                    deps.add(("sr",))
+                ratio = self.speed_ratio(model, src)
+                if ratio is None:
+                    continue
+                minutes *= ratio
+            floor = max(floor, minutes)
+        return floor
 
     def speed_ratio(self, target, src):
         """跨卡型相对速度比 target/src（#920）：对同时在两种卡型跑过的非占位 GPU 共同任务类取中位数比值，
@@ -2723,18 +2761,32 @@ def fallback_run_end(j, now, hist, host=None, model=None, pol=None, sus=0.0, res
 
 
 def duration(hist, r, model=None, k=1, run=None, deps=None, host=None, resets=None, *, require_eta=False):
-    """保留未按申报或卡型换算的准入依据，截止和 ETA 沿用原估时。"""
+    """成功估时、池上限和截止各用自己的依据。中断只抬高截止，拼卡只缩放原估时。"""
     ix = hist_index(hist, resets, dur=True)
     evidence = _P.admit_minutes(ix.admit, r, deps)
     e = r.get("est_min")
     if e is not None and not (_P._fin(e) and e > 0):
         r = dict(r, est_min=None)
     d = _duration(ix, r, model, k, run, deps, host)
+    if d is None and require_eta:
+        return None
+    floor = ix.interrupt_floor(r, model, deps)
     if d is None:
-        # 跨型号或只有标签实测时可能仍无可信 ETA，绝不能把准入上界记作计费、截止或预测。
-        return None if require_eta or not evidence else dict(min=None, cut=None, admit_min=evidence)
+        # 只有下界也能排除过短的租期，但不能冒充 ETA 或放宽要求已知估时的截止。
+        if not floor:
+            return dict(min=None, cut=None, admit_min=evidence) if evidence else None
+        d = dict(min=None, cut=0.0, src="无完赛估时", same=False)
     d["admit_min"] = evidence
+    cut = d["cut"]
+    if isinstance(cut, (int, float)) and floor > cut:
+        d["cut_base"], d["cut"] = cut, floor
+        d["cut_src"] = "同变体租约中断实跑下界"
     return d
+
+
+def cut_info(d):
+    """调度保留只有截止下界的行，忽略只有池上限依据的行。"""
+    return d if d and d["cut"] is not None else None
 
 
 def _duration(ix, r, model, k, run, deps, host):
@@ -3025,11 +3077,11 @@ def cut_source(d):
     return d and "%s；%s" % (d["cut_src"], d["src"])
 
 
-def override_reason(overrides, r, now, kinds, dur=(None, None), block=None, forecast=False):
+def override_reason(overrides, r, now, kinds, dur=(None, None), block=None, forecast=False, *, known=True):
     """给纯判定命中的指令补上说明；真放行与 fit 只在时长、时钟和瞬态退让的来源上有别。"""
     d, why = dur
     project = r.get("project")
-    o = _P.override_hit(overrides, project, now, d, kinds=kinds, guest_block=block, forecast=forecast,
+    o = _P.override_hit(overrides, project, now, d, kinds=kinds, guest_block=block, forecast=forecast, known=known,
                         shared=_P.pause_scope(r.get("q") or {}), skip_deadline=_C.is_hold(r.get("name")))
     if not o:
         return None
@@ -3046,7 +3098,7 @@ def override_reason(overrides, r, now, kinds, dur=(None, None), block=None, fore
     lab, at = _C.deadline_name(o), _C.short_tz(o["at"])
     if now >= o["at"]:
         msg = "%s %s 已到，不再放行" % (lab, at)
-    elif d is None:
+    elif d is None or (not known and not _P._deadline(o)[1]):
         msg = "%s %s 前：没有估时，不放行" % (lab, at)
     else:
         msg = "%s %s 前跑不完（估 %.0f 分钟 = %s）" % (lab, at, d, why)
@@ -3391,8 +3443,8 @@ class SchedMixin(_C.WorkerHomeMixin):
         """在跑与单元估时。公平份额对在跑任务的预记始终取完整历史。"""
         if r.get("kind", "queue") == "queue":
             return (self.dur_k(r, for_share=True) if for_share else self.dur_k(r))(k)
-        return duration(self.hist, r, self.model(), k, host=self.host, require_eta=True,
-                        resets=None if for_share else getattr(self, "hist_resets", None))
+        return cut_info(duration(self.hist, r, self.model(), k, host=self.host,
+                                 resets=None if for_share else getattr(self, "hist_resets", None)))
 
     def req_dur(self, r, k=None, src=False, cut=False, *, now=None):
         """请求或运行中任务的预计时长（分钟，duration；估不出为 None）：清单任务取 queue_durs 算好的（按 k_now），单元现算（k 为 1）；
@@ -3473,7 +3525,8 @@ class SchedMixin(_C.WorkerHomeMixin):
             for n, h in lists.get(q["key"], (0, []))[1]:
                 d = self.dur_k(mine[n][0], dd)(mine[n][1]) if n in mine else self.dur_k(dict(h, name=n, project=q["project"], root=q["root"], queue=q["jobs"]), dd)(kn)
                 if d:
-                    out[n] = dict(d, min=round(d["min"], 1))
+                    minutes = d["min"]
+                    out[n] = dict(d, min=round(minutes, 1)) if isinstance(minutes, (int, float)) else d
                 h["admit_min"] = d.get("admit_min") if d else _P.admit_minutes(ixd.admit, dict(h, project=q["project"], name=n))
                 k = (q["key"], h["tag"], _C.base_name(n), h["ram"], h["vram"], h["cpus"])      # 同类任务的估计一样，清单长时省得每个都扫一遍历史
                 if k not in memo:
@@ -3525,7 +3578,8 @@ class SchedMixin(_C.WorkerHomeMixin):
         q = r.get("q") or {}
         x = {"name": r["name"], "project": r.get("project"), "est_min": r.get("est_min"), "tag": r.get("tag"),
              "ngpu": r.get("ngpu", 1), "root": r.get("root") or q.get("root"), "queue": r.get("queue") or q.get("jobs")}
-        bn = _C.base_name(x["name"])
+        variant = _C.hist_key(x, "tag_name")
+        bn = variant[-1]
         run = [(m, rm) for n, m, rm in self.run_tot(with_model=True).get((x["project"], bn), []) if n != x["name"]]
         rs = None if for_share else getattr(self, "hist_resets", None)
         # 在跑预记与推演会交替查同一行，分开存放完整历史和水印后的结果。
@@ -3539,7 +3593,7 @@ class SchedMixin(_C.WorkerHomeMixin):
             c = self.durk.get(ck + (k, m_eff, h_eff))
             if c is None or c[0] != ix.uid or ix.ver(c[1]) != c[2]:   # 用到的组有了新行才重算（#612）
                 dp = set()
-                d = duration(self.hist, x, m_eff, k, run, deps=dp, host=h_eff, resets=rs, require_eta=True)
+                d = cut_info(duration(self.hist, x, m_eff, k, run, deps=dp, host=h_eff, resets=rs))
                 c = self.durk[ck + (k, m_eff, h_eff)] = (ix.uid, dp, ix.ver(dp), d)
             if deps is not None:
                 deps.update(c[1])
@@ -3547,7 +3601,7 @@ class SchedMixin(_C.WorkerHomeMixin):
         f._has_model = True
         f._est_min = x["est_min"]
         pre = (_C.GROUP_RE.match(x["name"] or "") or [None])[0]
-        cls_k = bn if ((x["project"], bn) in ix.ok_cls or run) else None
+        cls_k = bn if ((x["project"], bn) in ix.ok_cls or run or variant in ix.interrupts) else None
         est_k = None if x["est_min"] is None else round(float(x["est_min"]), 4)
         f._fluid_ck = ("dk", ix.uid, ix.v, x["project"], cls_k, pre, est_k, x["tag"], x["ngpu"], x["root"], x["queue"], tuple(run))
         return f
@@ -3584,8 +3638,10 @@ class SchedMixin(_C.WorkerHomeMixin):
         sus = _M.job_sus(j, now)
         if e and self.eta_t >= j["t0"]:
             if ek not in (getattr(self, "eta_verified", None) or ()) and e > now:
-                if di and di.get("same") and (di.get("hist_n") or 0) >= _C.SKEW_MIN_SAMPLES and self._gpu_ok(j, di):
-                    cr, hit = _C.clamp_progress_eta(max(0.0, now - j["t0"] - sus), e - now, di["min"] * 60.0, (di.get("hist_max") or di["min"]) * 60.0, di["hist_n"])
+                hist_n = int(di.get("hist_n") or 0) if di else 0
+                if di and di.get("same") and isinstance(d, (int, float)) and hist_n >= _C.SKEW_MIN_SAMPLES and self._gpu_ok(j, di):
+                    longest = float(di.get("hist_max") or d)
+                    cr, hit = _C.clamp_progress_eta(max(0.0, now - j["t0"] - sus), e - now, d * 60.0, longest * 60.0, hist_n)
                     if hit:
                         e = now + cr
             end = e
@@ -4161,10 +4217,13 @@ class SchedMixin(_C.WorkerHomeMixin):
                 continue
             d = duration(self.hist, {"name": j["name"], "project": j.get("project"), "est_min": j.get("est_min"), "kind": j.get("kind", "queue")}, self.model(),
                          self.k_of(j), resets=getattr(self, "hist_resets", None), require_eta=True)  # 按它自己的同卡并行数比：挤着跑的不和单跑的记录比（#86）
-            if not d or not d["same"] or now - j["t0"] < _C.SLOW_RATIO * d["min"] * 60:
+            if not d or not d["same"]:
+                continue
+            minutes = d["min"]
+            if not isinstance(minutes, (int, float)) or now - j["t0"] < _C.SLOW_RATIO * minutes * 60:
                 continue
             j["io_sus"] = round(now)
             box = [x["name"] for x in self.running.values() if x is not j and not _C.is_hold(x["name"])] + ["%s 的 %s" % (h, n) for h, _, n in self.peer_box]
             self.event("io_suspect", "读写拥塞嫌疑：%s 已跑 %.0f 分钟，同类历史约 %.0f 分钟（%s）；共享盘此刻 %.0f ms/次（本机基线 %.0f），%.1f 次/秒；同一物理机上还在跑：%s" % (
-                j["name"], (now - j["t0"]) / 60, d["min"], d["src"], nf["ms"], nf["base"], nf["ops"], "、".join(box[:6]) or "没有别的任务"),
+                j["name"], (now - j["t0"]) / 60, minutes, d["src"], nf["ms"], nf["base"], nf["ops"], "、".join(box[:6]) or "没有别的任务"),
                 name=j["name"], project=j.get("project"), ms=nf["ms"], base=nf["base"], box=box[:12])

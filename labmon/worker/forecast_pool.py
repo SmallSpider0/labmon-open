@@ -17,7 +17,7 @@ from .forecast_base import (
 )
 from .forecast_rate import (
     _cr_wire, _fluid_agg_add, _fluid_agg_flush, _fluid_attach_ps, _fluid_dep_targets,
-    _fluid_job_ok, _fluid_probe_host_domains, _fluid_spec_id, _make_pk_durk, _ps_apply_t1, _ps_cr_of, _ps_dur_info,
+    _fluid_job_ok, _fluid_probe_host_domains, _fluid_spec_id, _make_pk_durk, _ps_apply_t1, _ps_cr_of, _ps_dur_parts,
     _ps_factor, _ps_init_job, _ps_init_live, _ps_job_meta, _ps_k_of, _ps_launch_hook, _ps_needs_clock, _ps_recalc,
 )
 from .forecast_room import (
@@ -48,14 +48,14 @@ def _pack_priv(qs, run_by_lane=None, model=None, ref_names=None, dkc=None, dead_
             fl = (("h" if hd else "") + ("s" if x.get("share_gpu") else "") + ("V" if _S.is_hint_src(x.get("src")) else "")
                   + ("G" if _S.is_ram_hint_guard(x.get("ram_src")) else "R" if _S.is_hint_src(x.get("ram_src")) else "")
                   + ("C" if _S.is_hint_src(x.get("cpu_src")) else ""))
-            du_s, cu_s = x.get("dur"), x.get("cut")
+            du_s, cu_s, base = x.get("dur"), x.get("cut"), x.get("cut_base")
             if not hd:
                 for ok, xk, rd in (("u", "util", 0), ("vt", "v_tail", 1)):
                     if _fin(x.get(xk)) and float(x[xk]) > 0:
                         opt[ok] = round(float(x[xk]), rd) if rd else round(float(x[xk]))
                 cr_s = _norm_cr_spec(x.get("c_ref"))
                 if (x.get("ngpu") or 0) > 0 and x.get("durk") is not None:
-                    d1, c1, _ = _ps_dur_info(x["durk"], 1, model, du_s, cu_s, dkc, fallback_cr=cr_s)
+                    d1, c1, _, base = _ps_dur_parts(x["durk"], 1, model, du_s, cu_s, dkc, fallback_cr=cr_s)
                     if _fin(d1) and d1 > 0:
                         du_s = float(d1)
                         if _fin(c1) and c1 > 0:
@@ -65,6 +65,8 @@ def _pack_priv(qs, run_by_lane=None, model=None, ref_names=None, dkc=None, dead_
                         opt["pk"] = km
                     cr_s = _ps_cr_of(x["durk"], du_s, model, dkc, fallback_cr=cr_s)
                 if (x.get("ngpu") or 0) > 0:
+                    if base is not None:
+                        opt["cb"] = base
                     cr_w = _cr_wire(cr_s)
                     if cr_w is not None:
                         opt["cr"] = cr_w
@@ -146,7 +148,8 @@ def _unpack_priv(h_id, priv, V, now):
                     "ram": rm, "ram_src": "提示值（保守）" if "G" in fl else ("提示值" if "R" in fl else "历史"),
                     "excl": None if hd else ex, "share_gpu": "s" in fl, "cpus": 0.0 if hd else cp,
                     "cpu_src": "提示值" if "C" in fl else "历史", "tag": tg, "dur": du_f,
-                    "durk": _make_pk_durk(du_f, cu_f, opt["pk"], c_ref=cr_f) if (not hd and du_f is not None and isinstance(opt.get("pk"), dict)) else None,
+                    "durk": _make_pk_durk(du_f, cu_f, opt["pk"], c_ref=cr_f, base=opt.get("cb")) if (not hd and du_f is not None and isinstance(opt.get("pk"), dict)) else None,
+                    **({"cut_base": opt["cb"]} if _fin(opt.get("cb")) else {}),
                     "cut": cu_f, "hold": hd, "deps": fd(opt.get("d")), "deps_any": fd(opt.get("da")), "gang": opt.get("g"),
                     "cards": 0.0 if hd else _S.card_share(ng, vr, ex, V.hw_vram, ng_h, opt.get("u")),
                     **({"util": float(opt["u"])} if _fin(opt.get("u")) and float(opt["u"]) > 0 else {}),

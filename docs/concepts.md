@@ -56,7 +56,7 @@
 | 44 | 项目归档、恢复与永久删除 | `projects.archive_block` / `archive` / `restore` / `archived` / `archived_msg` / `archived_rows` / `delete` | [→](concepts/core.md#c44) |
 | 45 | 等待放行请求：清单解析 | `worker.pure.parse_job_lines` / `parse_jobs` / `job_body` / `job_hints` / `NAME_RE` / `normalize_hold` | [→](concepts/worker.md#c45) |
 | 46 | 并行清单与并发窗口 | `worker.pure.PAR_RE` / `PAR_MAX` / `list_par` / `list_per_host` / `per_host_full`、`worker.ops.checked_par_edit` | [→](concepts/worker.md#c46) |
-| 47 | 临时指令阻挡与截止检查 | `worker.pure.allowed_projects` / `project_hit` / `override_hit` / `cut_block` / `fits_before` / `cutoff` | [→](concepts/worker.md#c47) |
+| 47 | 临时指令阻挡、截止检查与中断下界 | `worker.sched.HistIndex.interrupt_floor` / `duration`、`worker.pure.allowed_projects` / `project_hit` / `override_hit` / `cut_block` / `fits_before` / `cutoff` | [→](concepts/worker.md#c47) |
 | 48 | 项目暂时没实验（空闲告警） | worker 队列 `empty`、`collect._no_work` | [→](concepts/worker.md#c48) |
 | 49 | 配置文件安全写回与主机清单锁 | `config._blocks` / `_set_keys` / `_write_checked` | [→](concepts/core.md#c49) |
 | 50 | 占位任务判定 | `worker.pure.is_hold`、`worker.pure.HOLD_RE` | [→](concepts/worker.md#c50) |
