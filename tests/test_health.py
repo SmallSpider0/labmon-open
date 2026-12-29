@@ -20,6 +20,28 @@ class LinkNotificationTest(SmallTest):
         self.assertEqual(users.get("a", []), msgs)
         return e["health"]["state"], msgs
 
+    def test_personal_down_uses_last_running_not_waiting(self):
+        self.h.update(standalone=True, owner="demo", share="private")
+
+        def sample(t, running=None, error=None):
+            raw = None if running is None else {"status": {"running": running, "waiting": [{"project": "demo"}]}}
+            e = O._host_entry(self.h, raw, error, False, None, state_dir(), t)
+            users = {}
+            self.assertFalse(O.health([e], {"a": self.h}, t, fleet_ids=set(), per_host=users))
+            return e["health"]["state"], users.get("a", [])
+
+        sample(10, [{"project": "demo"}])
+        sample(20, [])
+        sample(30, error="断开")
+        self.assertEqual(sample(230, error="断开"), ("down", []))
+        sample(240, [])
+        sample(250, [])
+        start = 300
+        sample(start, [{"project": "demo"}])
+        sample(start + 10, error="断开")
+        state, messages = sample(start + 210, [], "断开")
+        self.assertEqual((state, messages[0].severity), ("down", "urgent"))
+
     def test_two_good_samples_and_cooldown(self):
         self.sample(100, False)
         state, msgs = self.sample(300, False)

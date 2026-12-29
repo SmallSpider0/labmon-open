@@ -4511,7 +4511,7 @@ def _shared_alerts(cfg: dict, snap: dict, glob_snap: dict, st: DK.ProjectStorage
         top = max(st["dirs"], key=lambda d: d["d24"] or 0, default=None)
         head = (f"共享盘上本项目近 24 小时 +{gb(st['d24'])} GiB" + (f"（{dir_name(top['name'])} +{gb(top['d24'])} GiB）" if top and top["d24"] > 0 else "")
                 + (f"，共享盘剩 {gb(cast(float, st['free']))} GiB，按这个速度约 {cast(float, st['free']) / st['d24']:.1f} 天占满" if st.get("free") else ""))
-        snap["alerts"].append(alert(f"disk:{cfg['id']}", "both",
+        snap["alerts"].append(alert(f"disk:{cfg['id']}", "agent",
                                     head + "：能重算的缓存放 $LABMON_CACHE（用 needs= 声明），不再用的中间结果清掉；删结果、旧 checkpoint 前先问用户",
                                     i18n.Notice(head, "notify.project_disk", {"delta": gb(st["d24"])})))
     else:
@@ -4558,7 +4558,14 @@ def write_text(js: list[dict]) -> i18n.Notice:
                        top=largest, more=i18n.notice("write_more", count=more) if more > 0 else "")
 
 
-TUNING_ALERT_PREFIXES = ("vram_high:", "ram_high:", "cpu_high:", "est_low:")
+TUNING_ALERT_PREFIXES = ("vram_high:", "ram_high:", "cpu_high:", "est_low:", "par:", "bigwrite:", "disk:", "disk_person:")
+# 页面升级不等于手机推送。新告警须确认需要人工处理后才加入。
+OWNER_PUSH_PREFIXES = (
+    F.PREFIX, "verify:", "dep:", "lock_dead:", "no_consumer:", "nofit:", "job_limit:", "returned_unfinished:",
+    "state_dir_dup:", "host_down:", "host_cut:", "host_expiring:", "task_lease:", "disk_low:",
+    "ephemeral_dup:", "ephemeral_unmonitored:", "colab_budget:", "gpu_idle:", "throttle:", "shm_small:",
+    "noprogress:", "log_silent:",
+)
 NO_WAIT_NOTE = i18n.notice("wait_note")
 NO_WORK_UNATTACHED_PAGE = i18n.notice("finished")
 

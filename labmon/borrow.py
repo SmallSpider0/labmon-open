@@ -576,6 +576,7 @@ def finish(sid: str, ssh: Callable[[dict, str], tuple[int, str, str]] | None = N
         why_gone = i18n.notice("borrow_off" if stopped else "borrow_new")
         msg = i18n.notice("borrow_gone", id=sid, who=s["holder"], took=took, reason=why_gone, extra=ovr_note or "")
         if not ovr_note:
+            msg.severity = "info"
             msg.only = _borrow_recipient(s, cfg)
         _update(lambda st: st.setdefault(sid, {}).update(returning=None, done=round(time.time())))
         log_events([{"kind": "borrow_return", "host": sid, "who": s["holder"], "msg": msg}])
@@ -602,6 +603,7 @@ def finish(sid: str, ssh: Callable[[dict, str], tuple[int, str, str]] | None = N
              wd, wrote_note(wrote, s["holder"])]
     msg = i18n.notice("borrow_ok", id=sid, who=s["holder"], took=took, details=i18n.notice_parts([x for x in notes if x]))
     if res == "ok" and rc == 0 and not stuck and ad != "unsure":
+        msg.severity = "info"
         msg.only = _borrow_recipient(s, cfg)
     _update(lambda st: st.setdefault(sid, {}).update(returning=None, done=round(time.time())))
     log_events([{"kind": "borrow_return", "host": sid, "who": s["holder"], "msg": msg}])
@@ -834,7 +836,7 @@ def _check_borrowed_host(e: dict, b: dict, hid: str, t: float, lease: float | No
             _mark_returned(e, st, t, done, msgs, out)
             return True
         except ConfigError as x:                 # 多半是连不上：这一次要还只说一次，连上还掉了再报结果
-            say(f"nofin:{st['returning']}", "borrow_return", i18n.notice("borrow_retry", name=name, reason=x))
+            say(f"nofin:{st['returning']}", "borrow_return", i18n.notice("borrow_retry", severity="info", name=name, reason=x))
     out += msgs
     ps = b.get("for")
     ep = f"{hid}:{round(b['since'])}" if b.get("since") else hid      # wake 的 key 带这一次借用（#109）：还了又借是新的一次，6 小时内也叫醒；换给自己的没有起点

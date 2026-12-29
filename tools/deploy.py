@@ -896,7 +896,7 @@ def reports_deployed(before: float, allow_pending: bool) -> tuple[bool, str]:
         say(f"警告：推进问题报告失败（不影响部署）：{msg}")
         return True, f"问题报告：推进为已部署失败（不影响部署）：{msg}"
     n, pend, stale = d.get("advanced") or 0, d.get("pending") or 0, d.get("stale") or 0
-    summary = ("问题报告：" + (f"{n} 份推进为已部署并已告诉报告人" if n else "没有要推进为已部署的")
+    summary = ("问题报告：" + (f"{n} 份推进为已部署" if n else "没有要推进为已部署的")
                + f"；待处理 {pend} 份" + (f"（超过 {REPORT_STALE_S // 86400} 天 {stale} 份，总控补写处置回执）" if stale else ""))
     now = clock()
     overdue, recent = [], []

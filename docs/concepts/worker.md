@@ -57,7 +57,7 @@
 ### 48. 项目暂时没实验（空闲告警）
 
 - **唯一实现（全量）**：worker 队列 `empty`（`requests`、`shared_round`、`_queue_window`）；`collect._no_work`（`NO_WORK_WAKE_S`）；页面 `NO_WORK` / `noWorkTip` / `noWorkBadge`（common.js）
-- **口径**：**项目暂时没实验（空闲告警）**：清单读成功且无待办、在跑或认领才标 `empty`。全在等依赖时不发结束事件，不计空闲休眠时间。项目整体空闲记 `no_work_since`、压制无关主机提示，并按 `NO_WORK_WAKE_S` 给会话发 `no_work:`；若项目曾挂过 `wait`、此刻无活跃 `wait` 且会话尚未领走，则立即升级为 `to="both"` 提醒项目主人防止跑完漏收。
+- **口径**：**项目暂时没实验（空闲告警）**：清单读成功且无待办、在跑或认领才标 `empty`。全在等依赖时不发结束事件，不计空闲休眠时间。项目整体空闲记 `no_work_since`、压制无关主机提示，并按 `NO_WORK_WAKE_S` 给会话发 `no_work:`；若项目曾挂过 `wait`、此刻无活跃 `wait` 且会话尚未领走，则过宽限后升为 `to="both"`，只提醒页面和会话，不推手机。
 
 <a id="c50"></a>
 ### 50. 占位任务判定

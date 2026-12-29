@@ -283,5 +283,6 @@ class BackendNoticeBilingualTest(SmallTest):
                 mock.patch("labmon.service.notify", side_effect=lambda ms, **kw: sent.extend(ms)), \
                 mock.patch.object(RC, "tell") as tell:
             RC._tell_deployed({"r1": {"project": "p1", "reporter": "alice", "msg": "r1 · alice：bug"}}, {"r1": {"issue": 42}})
-        self.assertNotRegex(sent[0].render("en"), han)
+        self.assertEqual(sent, [])
+        self.assertTrue(tell.call_args.kwargs["quiet"])
         self.assertNotRegex(tell.call_args.args[2].render("en"), han)

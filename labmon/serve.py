@@ -33,7 +33,7 @@
     POST /api/admin/deploy/restart {"action", "request_id"}  只在内网入口：本机部署准备或撤销重启
     POST /api/deploy/tell {"commit", "commits"?, "files"?, "restart"?, "worker"?, "projects"?}  只在内网入口（仅主服务，#275）：部署验收通过后经 records.tell 通知未归档活跃实验会话
     POST /api/admin/tell {"project", "msg"}  管理员（admin 作用域，仅主服务，#1196）：经 records.tell 向指定活跃项目实验会话发送定向提醒并立即唤醒采集与 wait
-    POST /api/report/deployed {"before"}  只在内网入口（仅主服务，#657）：服务核对通过后把 before 之前标为已修复的问题报告推进为已部署、告诉报告人，回待处理条数与未分诊摘要
+    POST /api/report/deployed {"before"}  只在内网入口（仅主服务，#657）：服务核对通过后把 before 之前标为已修复的问题报告推进为已部署、静默通知项目会话，回待处理条数与未分诊摘要
     POST /api/worker/start {"host"}  双路径鉴权（#483）：管理员限内网入口 + deploy/admin 作用域，普通用户限本人名下独立外部主机（不限入口），回 {"rc", "out"}
     GET  /api/me 另带 commit、started：在跑的代码是哪个提交、何时启动
 
@@ -1007,7 +1007,8 @@ class Project(_Collector):
         - 未挂 wait 升级告警（wait_escalated=True）：发通知前锁外原子复核最新活跃与领取态防竞态误推，
           推送记录持久化于 wait_state.json.escalated_pushed（按 PUSH_AGAIN_S 清理），跨重启防重推且首轮晚于宽限不永久吞推送。"""
         t = time.time() if t is None else t
-        raw = [x for x in alerts if not C.is_host_link_down(x) and x.get("to") != "agent"]
+        raw = [x for x in alerts if x.get("to") != "agent" and x["key"].startswith(C.OWNER_PUSH_PREFIXES)
+               and not C.is_host_link_down(x)]
         # 原生池的归属可能在采集后变化。无主项目的管理员兜底也不能收到私人池明细。
         private = any(CLP.is_colab_pool_id(x.get("pool_id")) for x in raw)
         account = U.account(U.owner_of(self.id)) if private else None
@@ -6325,7 +6326,7 @@ ROUTES = [
     _R("POST", r"/api/report", "project", own="report", handler="_api_report"),
     _R("POST", r"/api/report/triage", "reports", admin=True, handler="_api_report_triage"),            # 问题报告分诊回执：管理员的 reports 作用域（admin 令牌与页面会话兼容，#782）
     _R("POST", r"/api/report/fixed", "reports", admin=True, handler="_api_report_advance"),             # 总控等待按已关闭的公开单号把回执推进为已修复（#657）
-    _R("POST", r"/api/report/deployed", "deploy", admin=True, lan=True, handler="_api_report_advance"),   # 部署脚本在服务核对通过后推进为已部署并告诉报告人（#657）
+    _R("POST", r"/api/report/deployed", "deploy", admin=True, lan=True, handler="_api_report_advance"),   # 部署脚本在服务核对通过后推进为已部署并静默通知项目会话（#657）
     _R("POST", r"/api/ephemeral/push", "project", own="body", handler="_api_ephemeral_push"),          # 推模式临时主机心跳上报（#213，ephemeral.py）
     _R("POST", r"/api/ephemeral/register", ("project", U.ACCOUNT), own="body", handler="_api_ephemeral_register"),  # 临时 Agent 统一 worker 实例注册与受限令牌颁发（#690 C4 / #739）
     _R("GET", r"/api/ephemeral/colab", "read", handler="_get_ephemeral_colab"),                         # 个人 Colab 额度摘要读取（#281，仅本人）

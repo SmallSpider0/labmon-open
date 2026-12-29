@@ -255,7 +255,7 @@ def advance_reports(to: str, *, by: str, issues: Iterable[int | str] | None = No
     - to="fixed"：最新回执在 REPORT_FIXED_FROM、关联单号在 issues（已关闭且为 completed 的公开单号）里的推进为已修复
       （总控等待经 POST /api/report/fixed；匹配只在看板里做，调用方拿不到报告编号）；
     - to="deployed"：最新回执是 fixed、且标为已修复的时刻不晚于 before（部署脚本拉代码前的服务端时刻）的推进为已部署，
-      再告诉报告人：报告带的项目还登记着就经 tell 让实验会话的 labmon wait 报一次（每项目一条），并推给报告人本人（每人一条，project_alert 类别）。
+      项目仍登记时经 tell 静默通知实验会话，每项目一条。
     返回推进编号、未分诊报告头及其总数和超过 REPORT_STALE_S 的份数。"""
     from . import lease as LS
     if to not in ("fixed", "deployed"):
@@ -281,24 +281,18 @@ def advance_reports(to: str, *, by: str, issues: Iterable[int | str] | None = No
 
 
 def _tell_deployed(origs: dict[str, _Event], latest: dict[str, _Event]) -> None:
-    """已部署的报告告诉报告人：项目还登记着的经 tell 给实验会话，报告人本人经个人推送（推送失败只记日志，不影响状态）。"""
+    """已部署回执只静默告诉仍登记的项目会话。"""
     from . import i18n, projects as PJ
-    from .service import notify
     active = set(PJ.project_ids())
     by_proj: dict[str, list[str]] = {}
-    by_user: dict[str, list[str]] = {}
     for rid, o in origs.items():
         iss = latest[rid].get("issue")
         issue_tail = i18n.notice("deployed_issue", issue=iss) if iss is not None else ""
         line = i18n.notice("deployed_item", id=rid, subject=_report_title(o)[:40], issue=issue_tail)
         if o.get("project") in active:
             by_proj.setdefault(o["project"], []).append(line)
-        if o.get("reporter"):
-            by_user.setdefault(o["reporter"], []).append(line)
     for pid, lines in by_proj.items():
         tell(pid, "report", i18n.notice("deployed_tell", reports=i18n.notice_parts(lines)), src="部署", quiet=True)
-    for name, lines in by_user.items():
-        notify([i18n.notice("deployed", title="deployed_title", reports=i18n.notice_parts(lines))], to=[name], cat="project_alert")
 
 
 def _collect_triage(events: Iterable[_Event]) -> dict[str, _Event]:

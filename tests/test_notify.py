@@ -183,13 +183,7 @@ class LocalizedNotifyTest(NotifyBase, MediumTest):
         orig = {rid: {"reporter": "Ann", "msg": rid + "：原文"} for rid in ("r1", "r2")}
         with mock.patch.object(projects, "project_ids", return_value=[]), mock.patch.object(S, "notify") as send:
             records._tell_deployed(orig, {"r1": {"issue": 12}, "r2": {}})
-            send.assert_called_once()
-            self.assertEqual(send.call_args.kwargs, {"to": ["Ann"], "cat": "project_alert"})
-            msg = send.call_args.args[0][0]
-        self.assertIn("r2", msg)
-        self.assertIn("#12", msg)
-        self.assert_buckets(msg, "project_alert", "Fixes deployed")
-        self.assertIn("原文", msg.render("en"))
+            send.assert_not_called()
 
     def test_announcement_buckets(self):
         from labmon import announcements
@@ -1459,23 +1453,33 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
         a = {"id": "a", "lane": "q1", "status": "failed"}
         b = {"id": "b", "lane": "q2", "status": "queued", "deps": [["demo", "a"]]}
         fail = C._failure_alert(a, up, "failed:a", "h", "demo")
-        tuning = [C.alert(k, "agent", k) for k in ("ram_high:tag:x", "cpu_high:tag:x")]
+        tuning = [C.alert(k, "agent", k) for k in ("ram_high:tag:x", "cpu_high:tag:x", "vram_high:q:x",
+                                                 "par:p:q:1", "bigwrite:x:1", "disk:p", "disk_person:p", "est_low:q:x")]
         snap = {"lanes": [up, down], "jobs": [a, b], "alerts": [fail, *tuning]}
         C._lane_dep_alerts(project.cfg, snap, {"hcfg": {}})
         C._wait_gone(project.cfg, snap, project.out, 2000)
         alerts = snap["alerts"]
-        self.assertEqual([x["to"] for x in alerts], ["both", "agent", "agent", "both"])
+        self.assertEqual([x["to"] for x in alerts], ["both", *(["agent"] * len(tuning)), "both"])
         self.assertEqual(alerts[-1]["failed_after"], ["a"])
         with mock.patch.object(SV, "notify", return_value=threading.Thread()):
             self.assertEqual(project.push_owner(alerts, t=2000), [alerts[0]["page"]])
             self.assertEqual(project.push_owner(alerts, t=2001), [])
             self.assertEqual(project.push_owner([dict(alerts[0], to="agent"), *alerts[1:]], t=2002), [])
             self.assertEqual(project.push_owner(alerts[1:], t=2003), [alerts[-1]["page"]])
-        self.assertEqual(len(alerts), 4)
+        self.assertEqual(len(alerts), len(tuning) + 2)
         for deps in ([["other", "a"]], [["demo", "a", "any"]]):
             b["deps"] = deps
             C._lane_dep_alerts(project.cfg, snap, {"hcfg": {}})
             self.assertFalse(alerts[-1].get("failed_after"))
+
+    def test_owner_only_pushes_actionable_keys(self):
+        from labmon import collect as C, serve as SV
+        project, _, _ = self._owner_alert()
+        project.push_owner([], 1900)
+        keys = ["no_consumer:q", "nofit:q", "job_limit:q", "verify:p:q:j", "task_lease:q"]
+        alerts = [C.alert(k, "both", k) for k in keys + ["unknown:x", "no_work:1", "par:p:q:1", "bigwrite:j:2"]]
+        with mock.patch.object(SV, "notify", return_value=threading.Thread()):
+            self.assertEqual(project.push_owner(alerts, 2000), keys)
 
     def test_owner_no_push_once(self):
         S.user_push_file("boss1").unlink()
@@ -1521,7 +1525,7 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
         self.assertEqual([r["result"] for r in RC.records(cat="notify")], ["sent"])
 
     def test_unattached_wait_escalation_and_push_owner(self):
-        """#1146 方案 A：正常在跑无异常不推手机；未挂 wait 时未领走 agent/no_work 立即升级推人，both 附注不双推。"""
+        """#1146 方案 A：正常在跑无异常不推手机；未挂 wait 时失败推人、跑空只留页面，both 附注不双推。"""
         from labmon import collect as C
         from labmon import deploy as DP
         from labmon import serve as SV
@@ -1546,21 +1550,21 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
             pi_ok = SV.Overview([p]).proj_info()[0]
             self.assertEqual((pi_ok["alerts"], pi_ok["alert_msgs"], pi_ok["wait_gone_since"]), (0, [], now - 3600))
             # 2) agent 失败 + both 告警在无活跃 wait 时：各只推 1 条（both 合并附注不双推），次轮按 PUSH_AGAIN_S 去重
-            s_err = {**s_ok, "alerts": [C.alert("failed:j1", "agent", "失败 j1"), C.alert("disk:p-amy", "both", "详述", "共享盘暴涨")]}
+            s_err = {**s_ok, "alerts": [C.alert("failed:j1", "agent", "失败 j1"), C.alert("disk_low:h", "both", "详述", "磁盘不足")]}
             C._wait_gone({"id": "p-amy"}, s_err, out, now + 60)
             pushed = p.push_owner(s_err["alerts"], t=now + 60)
             self.assertEqual(len(pushed), 2)
             self.assertTrue(all(C.NO_WAIT_NOTE in m for m in pushed))
             self.assertEqual(p.push_owner(s_err["alerts"], t=now + 120), [])
-            # 3) 实验跑完（no_work）且无活跃 wait：立即升级推人且进 proj_info
+            # 3) 实验跑完（no_work）且无活跃 wait：只进 proj_info
             s_nw = {"lanes": [], "jobs": [], "no_work_since": now + 150, "alerts": [C.alert(f"no_work:{round(now + 150)}", "agent", "跑空了")]}
             C._wait_gone({"id": "p-amy"}, s_nw, out, now + 180)
-            self.assertEqual(p.push_owner(s_nw["alerts"], t=now + 180), [C.NO_WORK_UNATTACHED_PAGE])
+            self.assertEqual(p.push_owner(s_nw["alerts"], t=now + 180), [])
             (out / "snapshot.json").write_text(json.dumps(s_nw))
             pi_nw = SV.Overview([p]).proj_info()[0]
             self.assertEqual((pi_nw["alerts"], pi_nw["alert_msgs"], pi_nw["wait_gone_since"]), (1, [C.NO_WORK_UNATTACHED_PAGE], None))
-        self.assertEqual(len(sent), 2)
-        self.assertIn("Experiments finished", S._render(sent[1], "en")[0][1])
+        self.assertEqual(len(sent), 1)
+        self.assertIn("Experiments finished", C.NO_WORK_UNATTACHED_PAGE.render("en"))
 
     def test_wait_deliver_failure_rid_expiry_restart_and_reattach(self):
         """P1-1：响应写出 socket 失败不提交 reported/rid，超 RID_KEEP_S 与服务重启后仍可升级或重挂领走，写出成功才提交。"""
@@ -1615,20 +1619,21 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
         with mock.patch.object(SV, "notify", side_effect=lambda msgs, **kw: sent.append(list(msgs)) or threading.Thread()), \
                 mock.patch.dict(DP.RUNNING, {"started": 1000.0}):
             p1 = SV.Project("p-rst")
-            # 1) 重启首轮晚于宽限（pushed=None）：常规 disk 保持首轮静默，未推过的升级 no_work 照推并落盘
+            # 1) 重启首轮晚于宽限（pushed=None）：失败照推，跑空不记推送账
             s1 = {"lanes": [], "jobs": [], "no_work_since": now - 20,
-                  "alerts": [C.alert("disk:p-rst", "both", "详述", "共享盘涨"), C.alert(nw1, "agent", "跑空 1")]}
+                  "alerts": [C.alert("failed:j", "agent", "失败"), C.alert(nw1, "agent", "跑空 1")]}
             C._wait_gone({"id": "p-rst"}, s1, out, now)
-            self.assertEqual(p1.push_owner(s1["alerts"], t=now), [C.NO_WORK_UNATTACHED_PAGE])
-            # 2) 重启后 30s→190s：因 escalated_pushed 已持久化，同一 nw1 绝不重推
+            self.assertEqual(p1.push_owner(s1["alerts"], t=now), [s1["alerts"][0]["page"]])
+            self.assertNotIn(nw1, json.loads(sf.read_text())["escalated_pushed"])
+            # 2) 重启后 30s→190s：因 escalated_pushed 已持久化，同一失败不重推
             DP.RUNNING["started"] = now + 30
             p2 = SV.Project("p-rst")
             p2.push_owner([], t=now + 60)
-            s1_r = {"lanes": [], "jobs": [], "no_work_since": now - 20, "alerts": [C.alert(nw1, "agent", "跑空 1")]}
+            s1_r = {"lanes": [], "jobs": [], "no_work_since": now - 20, "alerts": [C.alert("failed:j", "agent", "失败"), C.alert(nw1, "agent", "跑空 1")]}
             C._wait_gone({"id": "p-rst"}, s1_r, out, now + 220)
             self.assertEqual(p2.push_owner(s1_r["alerts"], t=now + 220), [])
             # 3) P2-2 竞态复核：采集已升级但推送前会话刚变为活跃或刚领走，不发推送
-            s2 = {"lanes": [], "jobs": [], "no_work_since": now + 400, "alerts": [C.alert(nw2, "agent", "跑空 2")]}
+            s2 = {"lanes": [], "jobs": [], "no_work_since": now + 400, "alerts": [C.alert("failed:k", "agent", "失败"), C.alert(nw2, "agent", "跑空 2")]}
             C._wait_gone({"id": "p-rst"}, s2, out, now + 420)
             with mock.patch.dict(WT._ACTIVE, {"p-rst": 1}):
                 self.assertEqual(p2.push_owner(s2["alerts"], t=now + 420), [])
@@ -1795,6 +1800,23 @@ class NotifyAuditAndTagGuardTest(_AuditFixture, MediumTest):
             with self.assertRaises(ConfigError):
                 S.set_user_push("amy", bad)
         self.assertEqual(S.user_push("amy")["dnd_start"], "06:00")
+
+    def test_recovery_filtered_even_in_mixed_batch(self):
+        from labmon import health, overview
+        name = "amy"
+        S.set_user_push(name, {"push": "ntfy", "ntfy": {"topic": "demo"}})
+        up = health.up_notice("demo", 300)
+        summary = overview._alert_notice(Path("."), None, "slow", "recover", (name,), [("demo", 1, "正常")])
+        self.assertEqual((up.severity, summary.severity), ("info", "info"))
+        self.assertIsNone(S.notify([up, summary], to=[name], cat="host_lease"))
+        self.assertFalse(self.reqs)
+        down = health.down_notice("other", 100, "连接失败")
+        for include, count in [(False, 1), (True, 3)]:
+            S.set_user_push(name, {"include_info": include})
+            S.notify([up, summary, down], to=[name], cat="host_lease").join(5)
+            row = self.RC.records(cat="notify")[0]
+            self.assertEqual((row["severity"], row.get("count", 1)), ("urgent", count))
+            self.assertEqual("恢复连接" in json.loads(self.reqs[-1][0].data)["message"], include)
 
     def test_severity_batch_and_receipt(self):
         from labmon import health, i18n
@@ -2115,28 +2137,14 @@ class NotifyAuditAndTagGuardTest(_AuditFixture, MediumTest):
         self.assertEqual(len(self.RC.records(cat="notify", to="boss2", nres="sent")), 1)
         self.assertEqual(self.RC.records(cat="notify", to="boss"), [])
 
-    def test_tell_deployed_no_push_writes_audit_and_query_hits(self):
+    def test_deployed_keeps_event_without_push_attempt(self):
         # 真实上游流程：amy 提报问题报告 -> 标为 fixed -> advance_reports("deployed") 触发 _tell_deployed
         rid = self.RC.report("amy", "推送审计漏记复现", "现象与证据", "proj-amy", "g1", None)
         self.RC.triage_report(rid, "fixed", by="boss", issue=847)
         res = self.RC.advance_reports("deployed", by="deploy", before=time.time() + 10)
         self.assertIn(rid, res["advanced"])
-        rows = self.RC.records(cat="notify", to="amy", nres="suppressed")
-        self.assertEqual(len(rows), 1)
-        r = rows[0]
-        self.assertEqual(r["kind"], "notify")
-        self.assertEqual(r["category"], "project_alert")
-        self.assertEqual(r["result"], "suppressed")
-        self.assertEqual(r["code"], P.NO_PUSH_CODE)
-        self.assertEqual(r["reason"], P.NO_PUSH_REASON)
-        self.assertIsNone(r.get("channel"))
-        self.assertEqual(r["title"], "问题报告已部署")
-        self.assertIn(rid, r["detail"])
-        self.assertIn("#847", r["detail"])
-        # 按 cat=notify + ncat=project_alert + nres=suppressed 组合筛选正常命中
-        filtered = self.RC.records(cat="notify", to="amy", ncat="project_alert", nres="suppressed")
-        self.assertEqual(len(filtered), 1)
-        self.assertEqual(filtered[0]["nid"], r["nid"])
+        self.assertEqual(self.RC.records(cat="notify"), [])
+        self.assertEqual(self.RC.report_headers()[0]["status"], "deployed")
 
     def test_minimal_push_policy_docs_synced(self):
         """工作流文档契约守门：AGENTS.md、review.md、workflow.html 均固化最小推送门禁且不超字节预算。"""
@@ -2272,7 +2280,7 @@ class EncryptedAuditTest(_AuditFixture, LargeTest):
             p = SV.Project("p-ack")
             s1 = {"lanes": [], "jobs": [], "no_work_since": now - 30, "alerts": [C.alert(nw1, "agent", "跑空 1")]}
             C._wait_gone({"id": "p-ack"}, s1, out, now)
-            self.assertEqual(p.push_owner(s1["alerts"], t=now), [C.NO_WORK_UNATTACHED_PAGE])
+            self.assertEqual(p.push_owner(s1["alerts"], t=now), [])
             (out / "snapshot.json").write_text(json.dumps(s1))
             pi1 = SV.Overview([p]).proj_info()[0]
             self.assertEqual(pi1["alert_items"], [{"key": nw1, "msg": C.NO_WORK_UNATTACHED_PAGE, "wait_escalated": True}])
@@ -2297,7 +2305,7 @@ class EncryptedAuditTest(_AuditFixture, LargeTest):
             s2 = {"lanes": [], "jobs": [], "no_work_since": now + 1800, "alerts": [C.alert(nw2, "agent", "跑空 2")]}
             C._wait_gone({"id": "p-ack"}, s2, out, now + 1860)
             self.assertTrue(s2["alerts"][0].get("wait_escalated"))
-            self.assertEqual(p.push_owner(s2["alerts"], t=now + 1860), [C.NO_WORK_UNATTACHED_PAGE])
+            self.assertEqual(p.push_owner(s2["alerts"], t=now + 1860), [])
 
 
 if __name__ == "__main__":

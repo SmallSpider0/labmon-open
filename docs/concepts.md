@@ -36,7 +36,7 @@
 | 24 | 服务端相对路径跳转回看板根 | `serve.root_rel`（`serve.login_url`） | [→](concepts/core.md#c24) |
 | 25 | PID 文件 | worker 的 `read_pid`、`read_current`、`drop_current` | [→](concepts/worker.md#c25) |
 | 26 | 跨平台文件锁 | `worker.osutil.lock_file` / `unlock_file` / `file_lock`、`worker.common.flock`、`worker.queue.reg_lock` | [→](concepts/core.md#c26) |
-| 27 | 告警受众、规范告警键、资源与估时调优、wait 唤醒 | `collect.alert` / `session_first` / `_ram_fit_alerts` / `_est_low_alerts` / `TUNING_ALERT_PREFIXES`、`serve.Project.push_owner`、`failures.alert_key`、`waits.wait_check` | [→](concepts/core.md#c27) |
+| 27 | 告警受众、规范告警键、资源与估时调优、wait 唤醒 | `collect.alert` / `session_first` / `_ram_fit_alerts` / `_est_low_alerts` / `TUNING_ALERT_PREFIXES` / `OWNER_PUSH_PREFIXES`、`serve.Project.push_owner`、`failures.alert_key`、`waits.wait_check` | [→](concepts/core.md#c27) |
 | 28 | 问题报告、处置回执自动推进 | `records.report` / `triage_report`、`tools/issue_watch.py` | [→](concepts/core.md#c28) |
 | 29 | 事件记录、种类/主视图降噪 | `records.log_events` / `records`、`store.iter_records_merged` / `aggregate_wait_events`、`waitHitsIn` | [→](concepts/core.md#c29) |
 | 30 | 主机缺省值、worker 过期门槛 | `config.host_defaults`、`config.PORT` | [→](concepts/core.md#c30) |

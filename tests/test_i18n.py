@@ -599,15 +599,20 @@ class EnglishApiSmokeTest(MediumTest):
         self.assertEqual(len(items), len(expected))
         for item, fragment in zip(items, expected):
             localized = collect.localize_alert(json.loads(json.dumps(item)), "en")
-            self.assertTrue(localized["wait_escalated"])
-            self.assertIn(fragment, localized["page"])
-            self.assertNotRegex(localized["msg"] + localized["page"], r"[\u4e00-\u9fff{}]")
-            if item["key"].endswith(":d1"):
-                self.assertIn("[d1]", localized["page"])
-                self.assertIn("4 jobs including j0, j1, j2", localized["page"])
             if item["key"].startswith("bigwrite:"):
+                self.assertEqual(localized["to"], "agent")
+                self.assertNotIn("wait_escalated", localized)
+                text = localized["msg"]
                 for value in ("project root", "2.0 GiB", "$LABMON_CACHE", "needs=", "$LABMON_SCRATCH", "results/", ".csv.gz", "baseline"):
-                    self.assertIn(value, localized["page"])
+                    self.assertIn(value, text)
+                if item["key"].endswith(":d1"):
+                    self.assertIn("[d1]", text)
+                    self.assertIn("4 jobs including j0, j1, j2", text)
+            else:
+                self.assertTrue(localized["wait_escalated"])
+                text = localized["page"]
+            self.assertIn(fragment, text)
+            self.assertNotRegex(localized["msg"] + text, r"[\u4e00-\u9fff{}]")
 
     def test_lane_in_dependency_and_deadline_alerts(self):
         lane = dict(id="q", label="车道 4", host="h", dep="missing", waiting="上游任务缺失", head="j")

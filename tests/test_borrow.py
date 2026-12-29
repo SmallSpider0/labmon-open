@@ -682,6 +682,7 @@ class BorrowTest(_BorrowFixture, MediumTest):
             self.assertNotIn(no, cmds[0])
         self.assertEqual(probed, [SID])
         self.assertIn("容器换了", out)
+        self.assertEqual(out.severity, "info")
         self.assertTrue(self.server()["borrow_returned"])
 
     def test_finish_gone_unreachable_falls_back_to_peer_and_no_peer(self):
@@ -742,6 +743,7 @@ class BorrowTest(_BorrowFixture, MediumTest):
         self.assertIn("rm -rf /tmp/labmon", cmds[0])
         self.assertIn("保活还在（借来时就在、是 BOB 的，归还不停它）", out)
         self.assertNotIn("停不了", out)
+        self.assertEqual(out.severity, "info")
 
     def test_finish_says_stuck_keepalive(self):
         """#102：借用期间 worker 要卡时停不了卡上的保活（状态的 keepalive.stuck）：归还的结果照实写，不只说“借来时就是对方的”；
@@ -820,6 +822,7 @@ class BorrowTest(_BorrowFixture, MediumTest):
             return "已还"
         msgs, _ = B.check([self.host_entry()], t, finish_fn=fin, ovr=self.ovr)
         self.assertTrue(any("没还成" in m and "连上了会自动再还" in m for m in msgs))
+        self.assertEqual([m.severity for m in msgs if "没还成" in m], ["info"])
         msgs, _ = B.check([self.host_entry()], t + 60, finish_fn=fin, ovr=self.ovr)
         self.assertEqual(msgs, [])
         msgs, _ = B.check([self.host_entry()], t + 120, finish_fn=fin, ovr=self.ovr)
