@@ -4,14 +4,33 @@ import time
 from types import SimpleNamespace
 from unittest import mock
 
-from labmon import collect, config as CF, overview, pool, projects, state, users
-from labmon.worker import common, pure
+from labmon import collect, config as CF, overview, pool, projects, queuectl, state, users
+from labmon.worker import common, ops, pure, sched
 from tests.fixtures import fake_status, memory_request, make_token
 from tests.sizes import MediumTest, SmallTest
 from tests.test_joint import JointBase
 
 
 class SettingsTest(JointBase, SmallTest):
+    def test_limit_hints(self):
+        unknown = pure.wait_state_info("job_time_unknown")["why"]
+        for part in ("缺少 est_min", "近期成功", "请填写 est_min", "不限时长"):
+            self.assertIn(part, unknown)
+        self.save(max_job_min=30)
+        ctx = dict(project="p", exempt=False, targets={"a": dict(limit=30, cards=[])})
+        item = queuectl.validate_line("task|true # gpus=0 est_min=45", is_pool=True)
+        with mock.patch.object(queuectl, "execution_hosts", return_value={"a"}), \
+                mock.patch.object(pool, "limit_context", return_value=dict(job_limit=ctx)), \
+                self.assertRaises(queuectl.QueueError) as pre:
+            queuectl.job_limits("p", dict(host="a"), {}, [item])
+        with mock.patch.object(sched, "limit_history", return_value={}), self.assertRaises(ops._OpError) as batch:
+            sched.check_limits(ctx, [("task", "true # gpus=0 est_min=45")])
+        self.assertEqual((pre.exception.code, batch.exception.code), (409, 409))
+        self.assertIn("1 条任务", str(batch.exception))
+        for msg in (sched.WHY["job_too_long"][1], str(pre.exception), str(batch.exception)):
+            for part in ("est_min", "同项目", "同基础名", "同 tag", "近期成功", "最大值", "运行中", "拆短", "其他授权池", "不可拆分", "联系管理员"):
+                self.assertIn(part, msg)
+
     def save(self, **kw):
         return CF.save_pool("A", hosts=["nodeA"], members=["u1"], **kw)["pool"]
 
@@ -76,6 +95,8 @@ class SettingsTest(JointBase, SmallTest):
         job, notices = cycle(2)
         self.assertTrue(job["blocked_why"])
         self.assertEqual(notices[0]["key"], "job_limit:lane")
+        for part in ("q 有 1 条任务", "est_min", "同 tag/同族近期实测历史", "仅因长短任务混用 tag", "未开跑任务细分 tag", "拆短任务或调整目标池"):
+            self.assertIn(part, notices[0]["msg"])
         st["max_job_min"] = 45
         self.assertFalse(cycle(3)[1])
         self.assertFalse(work["joint_nofit"])

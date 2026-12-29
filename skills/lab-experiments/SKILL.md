@@ -43,7 +43,7 @@ Check first. Reuse one project per topic across runs, ablations and sweeps. Neve
 2. Read [lists.md](lists.md) before writing scripts. Check roots and `$LABMON_SHARED`. Shared lists require `needs=` or rebuild guards for local dependencies. Pin unique files to one host.
    - 复用清单和回执入口。共享盘用 `pool` 自动选池，跨盘用 `pool:<id>` 或 `domain --pools A,B`。联合清单中，普通项目先用常规池，管理员项目先用管理员优先池，忙时可在其他池运行。核对 `gpus`/`vram`，`gpus=N` 限单机。先跑 `labmon worker fit … --list`，再用 `labmon queue par` 调并发，不拆清单、不轮询搬任务。CPU 汇总与训练同清单。
    - Order across workers via `after=`/`afterany=` (push instances may be upstream); use `gang=group:count` for multi-host DDP.
-   - 共有池设 `max_job_min` 时逐行如实填 `est_min`（分钟），同项目同标签或同族近期成功实测也计入。`job_time_unknown` 补时长，`job_too_long` 拆短或换可接收的授权池。联合清单逐行核硬件和时长，扩池先跑 `labmon pool expand --preview`。
+   - 共有池 `max_job_min` 只限准入。逐行如实填 `est_min`（分钟），同族实测也计入。禁改名、换 tag 或低报绕限。[超限处置](lists.md#共有池单格时长)。联合清单逐行核硬件和时长，扩池先跑 `labmon pool expand --preview`。
 3. Tar-sync code, then `labmon queue new / add / rm / par / retry`. See [queue move and worker add](lists.md#advanced-and-appendix).
 4. Background `labmon wait -c monitor.toml [--job <name>]`. Exit 1: **reattach first, resolve every [alert](alerts.md) this turn**. 0/4 finishes; 5: `labmon update` (source install exits 3: git pull).
 5. Use `labmon status [project]` for simulated ETA, never extrapolate `est_min`. Inspect with `labmon worker status`, `labmon disk [--me]` and `labmon records [--full]`. Yield with `labmon pause/resume`. Clean via `labmon worker clean`.

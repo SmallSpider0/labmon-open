@@ -123,6 +123,11 @@ SCRATCH_UPGRADE = "请先将所有执行主机的 worker 升级到支持 scratch
 JOB_LIMIT_CAP = "joblimit1"
 HIST_N = 5
 JOB_LIMIT_CODES = ("job_time_unknown", "job_too_long")
+_JOB_HISTORY = "同项目内同基础名或同 tag 任务的近期成功实测时长"
+_JOB_LIMIT_HINT = ("单格准入取声明的 est_min 与%s的最大值。运行中超限不会因此被终止。"
+                   "超限请拆短任务或改投其他授权池。确属不可拆分的长单步，请联系管理员。" % _JOB_HISTORY)
+JOB_LIMIT_REJECTION = ("任务没有同时满足硬件与单格时长上限的主机，整批未提交。"
+                       "缺少时长依据请填写 est_min。" + _JOB_LIMIT_HINT)
 JOINT_CAP = "joint1"
 HOST_PREF_CAP = "hpref1"
 FAIR_SCOPE_CAP = "fair_scope1"
@@ -3818,8 +3823,8 @@ def parse_iso_time(s, tz_offset=None):
 # 每项：(状态短码, 短标签, 色调 bad|warn|info|mute, 普通用户匿名占位安全短文案——绝不含项目名/任务名/路径/主机名)
 WAIT_STATES = (
     ("per_host", "本机并发已满", "info", "等本机这条清单的任务收尾，其他主机仍可接单"),
-    ("job_time_unknown", "缺少时长", "bad", "请填写 est_min 或选择不限时长的算力池"),
-    ("job_too_long", "超过时长上限", "bad", "预计运行时长超过当前池允许值"),
+    ("job_time_unknown", "缺少时长", "bad", "缺少 est_min，且无%s。请填写 est_min 或选择不限时长的授权池。" % _JOB_HISTORY),
+    ("job_too_long", "超过时长上限", "bad", "超过本池单格时长上限。" + _JOB_LIMIT_HINT),
     ("dep_fail", "依赖失败", "bad", "前置依赖失败或成环"),
     ("miss", "缺文件", "bad", "缺少依赖文件"),
     ("lease", "超租期", "bad", "截止前跑不完"),

@@ -2108,8 +2108,7 @@ def check_limits(ctx, lines):
         if not accepts_job(ctx, hints, minutes):
             bad.append(name)
     if bad:
-        raise _OP._OpError(409, "%d 条任务没有同时满足硬件与单格时长上限的主机，请核实 est_min 或改投其他池（%s）" %
-                       (len(bad), "、".join(bad[:5])))
+        raise _OP._OpError(409, "%d 条%s（%s）" % (len(bad), _P.JOB_LIMIT_REJECTION, "、".join(bad[:5])))
 
 
 def hist_after_reset(rows, resets, *, dur=False):
