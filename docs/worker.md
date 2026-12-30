@@ -380,10 +380,12 @@ worker 每轮（10 秒）现读主机容量与各任务 PSS 内存、核数、�
 
 - `reason` 取 `cold`（首次）、`hit`（命中）、`soft_throttled`（软变化等待刷新）、`backoff`（硬超时退避，`timeouts` 记连续次数，`backoff_s` 记剩余秒数）、`changed`（输入变化重算）或 `periodic`（周期刷新）。到期和输入变化同时发生时记 `periodic`。首次和命中时 `changed` 为空，其余情况列出相对上一版的差异，如 `wait.dur`、`peer_share.cards`、`peer_room.mem`、`peer_room.run_clocks`、`fit` 和 `pool_holds`。节流时保留原排期，`passes` 为 0。
 - `periodic` 标记到期刷新，`prev_age_s` 是上一版计划年龄。以同伴快照的 `t` 为版本，`peer_version` 取最新时间戳，`peer_age_max_s` 取最旧快照的年龄。没有对应样本时为 `null`。
-- `elapsed_ms` 计整轮推演，不含事后差异分析。`collect_ms` 计采集和初次冻结，`key_ms` 计初次构键，`publish_ms` 计结果装配。`main_ms` 含重算展开 `expand_ms`、选主探测 `next_ms` 和主推演。`eta_hi_ms` 和 `par_hints_ms` 分别计上界估算与并发提示。`passes` 是进入主循环的遍数。`aborted` 表示预算中止，此时仍记录本轮触发原因，任务数和漂移按保留的计划统计。
+- `elapsed_ms` 计整轮推演，含联合占用差分。`collect_ms` 计采集和初次冻结，`key_ms` 计初次构键，`publish_ms` 计结果装配。`main_ms` 含重算展开 `expand_ms`、选主探测 `next_ms` 和主推演。`eta_hi_ms` 和 `par_hints_ms` 分别计上界估算与并发提示。`passes` 是进入主循环的遍数。`aborted` 表示预算中止，此时仍记录本轮触发原因，任务数和漂移按保留的计划统计。
 - `input_jobs`、`input_lanes`、`dep_edges` 计本轮实际展开的待排行、非空车道和依赖边，含联合堆接管的同伴私有行。命中不展开。非发布者不计共享行，仍探测本机最早接单时间。每条清单的规格共用释放事件，独立试放，不建预约。同轮反馈中容量和在跑行未变时复用结果。`pass_started` 同 `passes`，`pass_completed` 只计推完的遍数。`abort_phase` 记硬截止阶段，`partial` 表示本轮发布近景。
 - `ticks`、`launched`、`max_candidates` 记录共享主推演累计事件数、放行数和候选峰值。`horizon_covered_s` 取最后一遍已完成事件距起点的秒数。`fit_calls` 与 `ready_calls` 分别计实际试放与预约前瞻调用，含选主探测和提示重推。
-- `jobs` 只数已排期且未开跑的任务。`common_jobs` 按项目和任务名匹配两版未来任务。每个共有任务依次判断跨机 `moved_host`、同机卡集合变化 `moved_gpu`、仅起止变化 `time_only`，最多计一次。`first_diverge` 给出最早发生变化的共有任务类别 `kind` 和新版按车道遍历未来任务的零基序号 `index`，按新版开始时间排序，同秒取序号小的。没有变化时为 `null`。
+- `solver` 记实际求解器，`fallback` 记回退原因。默认 `exact_des`。环境变量 `LABMON_FORECAST_SOLVER` 只选静态登记项，不影响真实准入。未知或不支持时沿用本轮预算回退。
+- 按项目、清单和任务匹配相邻发布的联合计划，含同伴私有行。`jobs` 只数未开跑行，`common_jobs` 记两版共有行。共有行依次归入换机 `moved_host`、同机换卡集合 `moved_gpu` 或仅改时间 `time_only`。`first_diverge` 记新版最早变化的类别与车道遍历序号，同秒取序号小的。命中保留上次发布差分。
+- `order_flips` 按物理卡数起点严格逆序的任务对，同秒不计。`tail_churn` 统计新增和消失的未启动行，首次为零。`max_dt0_s`、`max_dt1_s` 取两版共有行已知起止时刻的最大绝对偏移。
 
 ## 保活
 

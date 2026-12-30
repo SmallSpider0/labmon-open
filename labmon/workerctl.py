@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Literal, cast
 
 from . import agent as AG
+from .labmon_agent import _install_tree
 from . import caps as CP
 from . import lan as L
 from . import lease as LS
@@ -155,9 +156,14 @@ def committed_tree(subdir: str) -> list[str]:
     return sorted(p for p in r.stdout.splitlines() if p.endswith(".py"))
 
 
+def worker_tree_files() -> list[str]:
+    """与提交版相同的递归相对路径，兼作打包缓存签名。"""
+    return sorted(p.relative_to(HERE).as_posix() for p in (HERE / "worker").rglob("*.py") if p.is_file())
+
+
 def worker_bundle() -> tuple[str, list[str]]:
-    """把 main 上已提交的 labmon_worker.py、worker/*.py 与 ka.sh 打成 tar.gz 再 base64，经一条 ssh 的 stdin 送出。
-    返回 (base64 文字, worker/*.py 的文件名列表)；全部文件内容仍只经 committed() 读取。"""
+    """把 main 上已提交的 labmon_worker.py、worker/**/*.py 与 ka.sh 打成 tar.gz 再 base64，经一条 ssh 的 stdin 送出。
+    返回 (base64 文字, worker/**/*.py 的文件名列表)；全部文件内容仍只经 committed() 读取。"""
     now = int(time.time())
     pkg = committed_tree("worker")
     items = [("labmon_worker.py", 0o755), ("ka.sh", 0o755)] + [(p, 0o644) for p in pkg]
@@ -174,7 +180,7 @@ def worker_bundle() -> tuple[str, list[str]]:
 
 
 # 轻量零依赖临时 worker/agent zipapp 引导入口（Python 3.8+ 纯标准库，#690 C4 / #739）：
-# 启动时将包内 labmon_worker.py、worker/*.py、probe.py、labmon_agent.py 原子解包到容器本地盘（绝不落 Drive FUSE），
+# 启动时将包内 labmon_worker.py、worker/**/*.py、probe.py、labmon_agent.py 原子解包到容器本地盘（绝不落 Drive FUSE），
 # 再按首个子命令分发给 labmon_worker.py 或 labmon_agent.py（缺省直接进 labmon_agent.py）。
 _ZIPAPP_MAIN = """#!/usr/bin/env python3
 import hashlib
@@ -182,7 +188,10 @@ import os
 import sys
 import tempfile
 import zipfile
+import shutil
 
+
+from labmon_agent import _install_tree
 
 def _find_flag(argv, names):
     for i, tok in enumerate(argv):
@@ -222,7 +231,9 @@ def extract_bundle(zip_path, target_home):
         if os.path.isfile(stamp) and os.path.isfile(wpath) and os.path.isfile(apath) and os.path.isfile(ppath):
             with open(stamp, "r", encoding="utf-8") as sf:
                 if sf.read().strip() == sha:
-                    return target_home
+                    with zipfile.ZipFile(zip_path) as zf:
+                        if all(os.path.isfile(os.path.join(target_home, n)) for n in zf.namelist() if n.startswith("worker/")):
+                            return target_home
     except OSError:
         pass
     tmp_dir = tempfile.mkdtemp(prefix=".unpack.", dir=target_home)
@@ -234,39 +245,17 @@ def extract_bundle(zip_path, target_home):
                     continue
                 if nm.startswith("/") or ".." in nm.replace("\\\\", "/").split("/"):
                     continue
-                dst = os.path.join(target_home, nm)
-                parent = os.path.dirname(dst)
-                if parent:
-                    os.makedirs(parent, exist_ok=True)
-                tmp_f = os.path.join(tmp_dir, os.path.basename(nm) + ".tmp")
-                with zf.open(info, "r") as src, open(tmp_f, "wb") as out:
-                    out.write(src.read())
+                dst = zf.extract(info, tmp_dir)
                 if nm in ("labmon_worker.py", "labmon_agent.py", "ka.sh"):
-                    try:
-                        os.chmod(tmp_f, 0o755)
-                    except OSError:
-                        pass
-                os.replace(tmp_f, dst)
+                    os.chmod(dst, 0o755)
+            names = [n[7:] for n in zf.namelist() if n.startswith("worker/") and n.endswith(".py")]
+        _install_tree(tmp_dir, target_home, names)
         tmp_s = os.path.join(tmp_dir, ".zipapp_sha.tmp")
         with open(tmp_s, "w", encoding="utf-8") as sf:
             sf.write(sha + "\\n")
         os.replace(tmp_s, stamp)
     finally:
-        for root_d, dirs, files in os.walk(tmp_dir, topdown=False):
-            for fn in files:
-                try:
-                    os.unlink(os.path.join(root_d, fn))
-                except OSError:
-                    pass
-            for dn in dirs:
-                try:
-                    os.rmdir(os.path.join(root_d, dn))
-                except OSError:
-                    pass
-        try:
-            os.rmdir(tmp_dir)
-        except OSError:
-            pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
     return target_home
 
 
@@ -286,6 +275,7 @@ def main():
         import labmon_worker as lw
         sys.argv = [os.path.join(target_home, "labmon_worker.py")] + argv[1:]
         return lw.main()
+    sys.modules.pop("labmon_agent", None)  # 入口需使用解包后的 __file__
     import labmon_agent as la
     return la.main(argv)
 
@@ -469,8 +459,15 @@ def _comment_strip_edits(
     return edits
 
 
+def _compact_gap(prev: tokenize.TokenInfo, tok: tokenize.TokenInfo) -> bool:
+    # 点号可能接数字，两个运算符合并可能变成新 token。保留这些边界。
+    if tokenize.OP not in (prev.type, tok.type) or "." in (prev.string, tok.string):
+        return False
+    return prev.type != tok.type or prev.string + tok.string not in tokenize.EXACT_TOKEN_TYPES
+
+
 def _compress_py_indent(src: str) -> str:
-    """无损压缩缩进、括号续行前导空白与逗号后空白（完整保护三引号多行字符串与 Python 3.12+ 多行 f-string，保真行号，#1171 / P2-A）。"""
+    """无损压缩缩进、括号续行前导空白与分隔符和运算符旁空白（完整保护三引号多行字符串与 Python 3.12+ 多行 f-string，保真行号，#1171 / P2-A）。"""
     lines = src.splitlines(keepends=True)
     if not lines:
         return src
@@ -479,10 +476,10 @@ def _compress_py_indent(src: str) -> str:
     fstart = getattr(tokenize, "FSTRING_START", None)
     fend = getattr(tokenize, "FSTRING_END", None)
     fstack: list[int] = []
-    # 仅去掉同一行逗号后的空白。调试 f-string 会输出表达式原文，内部必须原样保留。
+    # 仅去掉同一行的安全空白。调试 f-string 会输出表达式原文，内部必须原样保留。
     gaps: dict[int, list[tuple[int, int]]] = {}
     for i, tok in enumerate(toks):
-        if i and not fstack and toks[i - 1].string == ",":
+        if i and not fstack and _compact_gap(toks[i - 1], tok):
             line, col = tok.start
             prev_line, end = toks[i - 1].end
             if prev_line == line and col > end:
@@ -585,7 +582,7 @@ def _strip_py_source(src: str) -> str:
 
 
 def worker_zipapp_bytes(*, from_committed: bool = False) -> bytes:
-    """将统一 worker 包（labmon_worker.py、worker/*.py、probe.py、labmon_agent.py、ka.sh）
+    """将统一 worker 包（labmon_worker.py、worker/**/*.py、probe.py、labmon_agent.py、ka.sh）
     打包为纯标准库零依赖轻量 zipapp（唯一实现，#690 C4 / #739 / #958）。
 
     - 缺省读取本包当前安装版本（无需目标机或本机有 git）；
@@ -600,8 +597,7 @@ def worker_zipapp_bytes(*, from_committed: bool = False) -> bytes:
         names = ["labmon_worker.py", "probe.py", "labmon_agent.py", "ka.sh"] + pkg
         entries = [(nm, committed(nm).encode("utf-8")) for nm in names]
     else:
-        wdir = HERE / "worker"
-        pkg = sorted(f"worker/{p.name}" for p in wdir.glob("*.py") if p.is_file())
+        pkg = worker_tree_files()
         names = ["labmon_worker.py", "probe.py", "labmon_agent.py", "ka.sh"] + pkg
         sig = tuple((nm, _WP.file_sig(str(HERE / nm))) for nm in names)
         with _ZIPAPP_LOCK:
@@ -626,7 +622,11 @@ def worker_zipapp_bytes(*, from_committed: bool = False) -> bytes:
             zi.external_attr = (mode & 0xFFFF) << 16
             zf.writestr(zi, data, compresslevel=9)
 
-        _add("__main__.py", _ZIPAPP_MAIN.encode("utf-8"), 0o755)
+        main = _ZIPAPP_MAIN
+        if not any(n == "labmon_agent.py" and b"def _install_tree(" in data for n, data in entries):
+            # 从旧提交打包时，旧版独立 Agent 没有递归安装器。
+            main = main.replace("from labmon_agent import _install_tree", inspect.getsource(_install_tree))
+        _add("__main__.py", main.encode("utf-8"), 0o755)
         for nm, data in entries:
             mode = 0o755 if nm in ("labmon_worker.py", "labmon_agent.py", "ka.sh") else 0o644
             _add(nm, data, mode)
@@ -1237,6 +1237,12 @@ def _worker_targets(sub: str, hid: str, home: str | None, who: _Ident | None, *,
     return cands, None
 
 
+def _install_cmd(python: str, home: str, names: list[str]) -> str:
+    code = ("import os, sys\n" + inspect.getsource(_install_tree)
+            + "\n_install_tree(sys.argv[1], sys.argv[2], sys.argv[3:])")
+    return f'{shlex.quote(python)} -I -c {shlex.quote(code)} "$d" {home} {shlex.join(names)}'
+
+
 def _worker_cmd(hc: dict, user_fence: str | None = None, user_fence_child: bool = False) -> str:
     we = CP.host_env_sh(hc, user_fence=user_fence, user_fence_child=user_fence_child)
     return (f"env {we} " if we else "env ") + f"{shlex.quote(hc['python'])} {shell_path(hc['worker_home'].rstrip('/') + '/labmon_worker.py')}"
@@ -1341,8 +1347,8 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
         hcaps = CP.host_caps(h)
         sh = f" --shared {shlex.quote(h['shared'][0])}" if h["shared"] and hcaps.disk_scan == "shared" else ""      # 共享盘用量由这台的 worker 统计
         sa = " --standalone" if hcaps.home[0] == "local" else ""
-        # 一条连接：把 main 上已提交的 labmon_worker.py、worker/*.py 与停启保活的 ka.sh 打成 tar.gz 经标准输入送出，
-        # 先在 worker_home 下建临时目录解包（失败则清理退出、不破坏现有文件），再替换 worker/*.py、清掉已删模块、替换 ka.sh 与入口脚本，
+        # 一条连接：把 main 上已提交的 labmon_worker.py、worker/**/*.py 与停启保活的 ka.sh 打成 tar.gz 经标准输入送出，
+        # 先在 worker_home 下建临时目录解包（失败则清理退出、不破坏现有文件），再替换 worker/**/*.py、清掉已删模块、替换 ka.sh 与入口脚本，
         # 最后后台拉起（--replace 让旧 worker 退出、由新进程接管任务）。后台那句单独写、不接在 cd 或 && 后面，否则 ssh 会挂到进程结束。
         # deploy="if_missing"（主服务后台自动拉起 member_auto，#224）：远端已有 labmon_worker.py 时绝不覆盖共享盘代码也不 --replace，
         # 仅在首次尚未安装时落地 main 已提交版本，彻底将常规自动拉起与管理员内网代码升级分离。
@@ -1367,26 +1373,14 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
         )
         hq_home = shell_path(home.rstrip("/"))
         b64, pkg_names = worker_bundle()
-        if pkg_names:
-            keep = " " + " ".join(pkg_names) + " "
-            sync_pkg = (
-                f"mkdir -p {hq_home}/worker && "
-                f'for f in "$d"/worker/*.py; do [ -f "$f" ] || continue; mv "$f" {hq_home}/worker/ || exit 1; done && '
-                f'for f in {hq_home}/worker/*.py; do [ -f "$f" ] || continue; case {shlex.quote(keep)} in *" $(basename "$f") "*) ;; *) rm -f "$f";; esac; done && '
-                # 同盘旧进程可能仍在写缓存。只清理移入本次临时目录的旧缓存，改名失败不阻断安装。
-                f'{{ mv {hq_home}/worker/__pycache__ "$d/" 2>/dev/null || :; }} && '
-            )
-        else:
-            sync_pkg = ""
+        install = _install_cmd(h["python"], hq_home, pkg_names)
         b64_dec = "(base64 -d < /dev/null >/dev/null 2>&1 && base64 -d || base64 -D)"
         if deploy == "if_missing":
             remote = (
                 f"mkdir -p {hq_home}\n"
                 f"if [ ! -f {hq_home}/labmon_worker.py ]; then\n"
                 f"  d=$(mktemp -d {hq_home}/.deploy.XXXXXX) || exit 1\n"
-                f'  if ! ({b64_dec} > "$d/.pkg.tgz" && tar -xzf "$d/.pkg.tgz" -C "$d" && {sync_pkg}'
-                f'mv "$d/ka.sh" {hq_home}/ka.sh && '
-                f'mv "$d/labmon_worker.py" {hq_home}/labmon_worker.py); then rm -rf "$d"; exit 1; fi\n'
+                f'  if ! ({b64_dec} > "$d/.pkg.tgz" && tar -xzf "$d/.pkg.tgz" -C "$d" && {install}); then rm -rf "$d"; exit 1; fi\n'
                 f'  rm -rf "$d" 2>/dev/null || :\n'
                 f"else\n"
                 f"  cat >/dev/null\n"
@@ -1405,9 +1399,7 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
         else:
             remote = (
                 f"mkdir -p {hq_home} && d=$(mktemp -d {hq_home}/.deploy.XXXXXX) || exit 1\n"
-                f'if ! ({b64_dec} > "$d/.pkg.tgz" && tar -xzf "$d/.pkg.tgz" -C "$d" && {sync_pkg}'
-                f'mv "$d/ka.sh" {hq_home}/ka.sh && '
-                f'mv "$d/labmon_worker.py" {hq_home}/labmon_worker.py); then rm -rf "$d"; exit 1; fi\n'
+                f'if ! ({b64_dec} > "$d/.pkg.tgz" && tar -xzf "$d/.pkg.tgz" -C "$d" && {install}); then rm -rf "$d"; exit 1; fi\n'
                 f'rm -rf "$d" 2>/dev/null || :\n'
                 + old_pid +
                 f"{w} run --host {hq} --replace --daemon{sh}{sa}\n" + check

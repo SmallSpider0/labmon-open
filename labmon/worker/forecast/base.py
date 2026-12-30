@@ -1,12 +1,12 @@
 """推演：两种推演共用的预算、死区采样、位置偏好与准入门控。"""
 from contextvars import ContextVar
-from typing import Optional
+from typing import Optional, Any
 import math
 import time as _time
-from . import common as _C
-from . import pure as _P
-from .pure import _rel_t1
-from . import sched as _S
+from .. import common as _C
+from .. import pure as _P
+from ..pure import _rel_t1
+from .. import sched as _S
 
 
 RESERVE_REUSE = True    # 推演里屏障的预约在只有回填时沿用（simulate 的 shadow，#598）；测试关掉它与每步重推的结果比
@@ -32,6 +32,7 @@ _SIM_EPHEMERAL_KEYS = ("_out", "_book", "_row_i", "_ea_i", "_run_ref", "_asim", 
 
 # 只约束 Worker.forecast 这一轮，嵌套的 shadow、backlog_next 和提示重推共用起点。
 # 独立调用的真准入、fit 与其他线程不继承这一轮预算。
+_limits: "ContextVar[Any]" = ContextVar("forecast_limits", default=None)
 _forecast_start = ContextVar("forecast_start", default=math.inf)
 _forecast_work: "ContextVar[Optional[dict]]" = ContextVar("forecast_work", default=None)  # 试放计数包含选主探测与提示重推。
 
@@ -42,13 +43,15 @@ class _ForecastTimeout(Exception):
 
 def _check_budget():
     start = _forecast_start.get()
-    if start != math.inf and 0 <= _C.FORECAST_BUDGET_S <= _time.monotonic() - start:
+    limit = _limits.get()
+    if start != math.inf and 0 <= (limit.hard_s if limit else _C.FORECAST_BUDGET_S) <= _time.monotonic() - start:
         raise _ForecastTimeout
 
 
 def _soft_expired():
     start = _forecast_start.get()
-    return start != math.inf and 0 <= _C.FORECAST_SOFT_BUDGET_S <= _time.monotonic() - start
+    limit = _limits.get()
+    return start != math.inf and 0 <= (limit.soft_s if limit else _C.FORECAST_SOFT_BUDGET_S) <= _time.monotonic() - start
 
 
 STICKY_NEAR_S = 30               # 近景与远景沿用原位置的开跑时间容差
@@ -377,3 +380,13 @@ def _apply_sim_gates(x, S, t, *, lane_n=None, card_cap=None, cap_until=None, cap
 
 def _priv_lanes(qs):
     return [q for q in (qs or ()) if q.get("jobs") and not any(x.get("gang") for x in q["jobs"])]
+
+
+SPEC_ID = ("name", "deps", "deps_any", "durk")   # job_spec 里不进 spec_key 的：身份、依赖（积压推演另判）与开跑后才用的时长函数（dur_on）
+
+
+def spec_key(r):
+    """积压推演里“同一类行”的键（job_spec 的一行）：除 SPEC_ID 外 job_spec 的全部字段，job_spec 加了字段自动跟上，不手列 place 看哪些。
+    backlog_sched 的放不下缓存（同一类的在一台放不下，到那台下一次变之前不再问 place）与 backlog_next 的去重都按它。"""
+    return tuple((f, tuple(sorted(v.items())) if isinstance(v, dict) else tuple(v) if isinstance(v, list) else v)
+                 for f, v in sorted(r.items()) if f not in SPEC_ID)

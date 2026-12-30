@@ -168,7 +168,8 @@ class TestZipappBundle(LargeTest):
         with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
             names = set(zf.namelist())
             for req in ("__main__.py", "labmon_worker.py", "labmon_agent.py", "probe.py",
-                        "worker/__init__.py", "worker/pure.py", "worker/ops.py", "worker/core.py"):
+                        "worker/__init__.py", "worker/pure.py", "worker/ops.py", "worker/core.py",
+                        "worker/forecast/pool/dispatch.py", "worker/forecast/solvers/exact.py"):
                 self.assertIn(req, names, f"zipapp 缺少 {req}")
             # 包内所有 .py 均兼容 Python 3.8 语法
             for nm in names:
@@ -181,13 +182,21 @@ class TestZipappBundle(LargeTest):
             pyz.write_bytes(raw)
             wh = Path(td) / "work" / "labmon"
             clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+            (wh / "worker").mkdir(parents=True)
+            legacy = wh / "worker/forecast.py"
+            legacy.touch()
+            nested = wh / "worker/forecast/solvers/exact.py"
             for command, flag in (("ephemeral", "--unassign"), ("worker", "--daemon")):
+                if command == "worker":
+                    nested.unlink()  # 同一包摘要也要补回损坏的子包。
                 r = subprocess.run(
                     [sys.executable, "-I", str(pyz), command, "--help"],
                     capture_output=True, text=True, env={**clean_env, "LABMON_HOME": str(wh)}, timeout=15,
                 )
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertIn(flag, r.stdout)
+                self.assertFalse(legacy.exists())
+                self.assertTrue(nested.is_file())
                 self.assertFalse((wh / "__pycache__").exists())
                 self.assertFalse((wh / "worker" / "__pycache__").exists())
             self.assertTrue((wh / "labmon_worker.py").is_file())
@@ -201,17 +210,17 @@ class TestZipappStripSource(SmallTest):
     def test_strip_py_source_syntax_and_preservation_table(self):
         cases = [
             ("shebang_and_coding_l2", "#!/usr/bin/env python3\n# -*- coding: utf-8 -*-\n'''mod\ndoc'''\nx = 1  # drop\n",
-             ["#!/usr/bin/env python3", "# -*- coding: utf-8 -*-", "x = 1"], ["mod", "drop"]),
+             ["#!/usr/bin/env python3", "# -*- coding: utf-8 -*-", "x=1"], ["mod", "drop"]),
             ("coding_l1_only", "# coding=utf-8\n# normal\nx = '# keep'\n",
              ["# coding=utf-8", "'# keep'"], ["normal"]),
             ("sole_class_func_async", "class C:\n    '''only'''\ndef f():\n    '''a\nb'''\nasync def g():\n    ('c'\n     'd')\n",
              ["pass"], ["only"]),
             ("single_line_suite_and_semi", "'mdoc'; x = 1\ndef f(): 'd1'\ndef g(): 'd2'; return 2\ndef h():\n    '''m1\n    m2'''; return 3\n",
-             ["pass; x = 1", "def f(): pass", "def g(): pass; return 2", "pass; return 3"], ["mdoc", "d1", "d2", "m1"]),
+             ["pass;x=1", "def f():pass", "def g():pass;return 2", "pass;return 3"], ["mdoc", "d1", "d2", "m1"]),
             ("future_after_semi", "'mdoc'; from __future__ import annotations\nx: int = 1\n",
-             ["from __future__ import annotations", "x: int = 1"], ["mdoc"]),
+             ["from __future__ import annotations", "x:int=1"], ["mdoc"]),
             ("future_after_bslash_doc", "'''mod1\nmod2''' \\\n\nfrom __future__ import annotations\nx: int = 1\n",
-             ["from __future__ import annotations", "x: int = 1"], ["mod1", "mod2", "pass", "\\"]),
+             ["from __future__ import annotations", "x:int=1"], ["mod1", "mod2", "pass", "\\"]),
             ("future_after_double_bslash_doc", "'''mod1''' \\\n\\\n\nfrom __future__ import annotations\n",
              ["from __future__ import annotations"], ["mod1", "pass", "\\"]),
             ("paren_and_backslash_doc", "def f():\n    (\n        'p1'  # in\n        'p2'\n    )  # out\n    return 1\ndef g():\n    'b1' \\\n    'b2'\n    return 2\ndef h(): \\\n    '''c1\n    c2'''; return 3\n",
@@ -274,7 +283,7 @@ class TestZipappBundleFullAudit(MediumTest):
         raw_fs = W.worker_zipapp_bytes(from_committed=False)
         self.assertLessEqual(len(raw_fs), W.WORKER_ZIPAPP_MAX_BYTES)
         # from_committed=True 路径走同一剥离入口，同源码应产出逐字节一致的确定性 zipapp
-        pkg_files = sorted(f"worker/{p.name}" for p in (W.HERE / "worker").glob("*.py") if p.is_file())
+        pkg_files = sorted(p.relative_to(W.HERE).as_posix() for p in (W.HERE / "worker").rglob("*.py") if p.is_file())
         with mock.patch.object(W, "committed_tree", return_value=pkg_files), \
                 mock.patch.object(W, "committed", side_effect=lambda nm: (W.HERE / nm).read_text(encoding="utf-8")):
             raw_cm = W.worker_zipapp_bytes(from_committed=True)
@@ -293,6 +302,12 @@ class TestZipappBundleFullAudit(MediumTest):
                 defs_o = [(type(n).__name__, n.name, n.lineno) for n in ast.walk(t_orig) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
                 defs_n = [(type(n).__name__, n.name, n.lineno) for n in ast.walk(t_new) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
                 self.assertEqual(defs_o, defs_n, f"{nm} 函数/类定义行号偏移")
+                for owner, doc in W._iter_doc_stmts(t_orig):
+                    if len(owner.body) == 1 and not isinstance(owner, ast.Module):
+                        owner.body = [ast.Pass()]
+                    else:
+                        owner.body.remove(doc)
+                self.assertEqual(ast.dump(t_orig), ast.dump(t_new), nm)
             # 实测 worker/pure.py 约第 1970 行抛错的 Traceback 行号与仓库原源码 100% 一致
             pure_orig = (W.HERE / "worker" / "pure.py").read_text(encoding="utf-8")
             pure_zip = zf.read("worker/pure.py").decode("utf-8")

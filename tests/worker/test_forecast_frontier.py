@@ -3,7 +3,8 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from labmon.worker import deps, forecast as fc, forecast_engine, forecast_frontier as frontier, forecast_input, queue
+from labmon.worker import deps, forecast as fc, queue
+from labmon.worker.forecast import engine as forecast_engine, frontier as frontier, input as forecast_input
 from tests.sizes import MediumTest, SmallTest
 from tests.worker.helpers import UnitBase
 from tests.worker.test_backlog import T, row, view
@@ -260,12 +261,12 @@ class FrozenFrontierTest(UnitBase, MediumTest):
     def test_real_capture_and_solve(self):
         m, results, capture = self.m, [], self.sample(270)
         for enabled in (False, True):
-            with patch.object(m.forecast_frontier, "FORECAST_FRONTIER", enabled), patch.object(m.forecast, "_time") as clock:
+            with patch.object(m.forecast.frontier, "FORECAST_FRONTIER", enabled), patch.object(m.forecast, "_time") as clock:
                 clock.monotonic.return_value = 0
                 data = capture()
                 self.assertIsInstance(data, m.forecast.ForecastInput)
                 q, = data.queues[1].values()
-                self.assertEqual(isinstance(q["jobs"], m.forecast_frontier.LazyLaneView), enabled)
+                self.assertEqual(isinstance(q["jobs"], m.forecast.frontier.LazyLaneView), enabled)
                 self.assertEqual(q["jobs"][-1]["name"], "sample_s269")
                 self.assertEqual(q["jobs"][2]["deps"], ["sample_s0"])
                 with self.assertRaises(TypeError):
@@ -287,7 +288,7 @@ class FrozenFrontierTest(UnitBase, MediumTest):
         m = self.m
 
         def expand(snapshot, key):
-            return m.forecast_input._freeze_lanes(lanes, data.sim_base, data.views, {})
+            return m.forecast.input._freeze_lanes(lanes, data.sim_base, data.views, {})
 
         def initialize():
             frozen = replace(data, expand=expand)
@@ -299,7 +300,7 @@ class FrozenFrontierTest(UnitBase, MediumTest):
         return initialize
 
     def test_initialization_scale(self):
-        with patch.object(self.m.forecast_frontier, "FORECAST_FRONTIER", True):
+        with patch.object(self.m.forecast.frontier, "FORECAST_FRONTIER", True):
             for n in (10000, 100000):
                 frozen, runner, indices = self.scaled(n)()
                 state, = runner.st

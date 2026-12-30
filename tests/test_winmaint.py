@@ -266,5 +266,5 @@ class LocalTask(MediumTest):
 
 class WorkerSyntax(MediumTest):
     def test_worker_py38(self):
-        for path in (ROOT / "labmon/worker").glob("*.py"):
+        for path in (ROOT / "labmon/worker").rglob("*.py"):
             ast.parse(path.read_text(encoding="utf-8"), feature_version=(3, 8))

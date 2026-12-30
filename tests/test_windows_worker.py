@@ -305,7 +305,7 @@ class _FakeKernel32:
 class NoTopLevelFcntlTest(MediumTest):
     def test_worker_package_has_no_top_level_fcntl_import(self):
         """确保 labmon/worker/*.py 不再在模块顶层硬 import fcntl（Windows 导入不抛 ModuleNotFoundError）。"""
-        for py in sorted((REPO_ROOT / "labmon" / "worker").glob("*.py")):
+        for py in sorted((REPO_ROOT / "labmon" / "worker").rglob("*.py")):
             tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
             for node in tree.body:
                 if isinstance(node, ast.Import):

@@ -445,6 +445,60 @@ def run_checkjs_gate(
     return 1, f"[checkJs 门禁拦截] {config_path.name} 检测到类型报错（exit={proc.returncode}）：\n{combined}\n"
 
 
+def _functions(source: str) -> dict[str, str]:
+    """限定名与函数语法树。文件拆包时只搬运完整、唯一匹配的旧指纹。"""
+    scopes = {}
+
+    def visit(node, prefix):
+        for child in ast.iter_child_nodes(node):
+            path = prefix
+            if isinstance(child, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                path += child.name + "."
+                if not isinstance(child, ast.ClassDef):
+                    scopes[path[:-1]] = ast.dump(child)
+            visit(child, path)
+
+    visit(ast.parse(source), "")
+    return scopes
+
+
+def _package_moves(root, base, old, new, previous):
+    """原模块确已删除、同名子包全覆盖且旧函数一个不少，才按拆包处理。"""
+    removed = old - new
+    for rel in sorted(old - new):
+        path = root / rel
+        directory = path.with_suffix("")
+        if path.exists() or not (directory / "__init__.py").is_file():
+            continue
+        files = {p.relative_to(root).as_posix() for p in directory.rglob("*.py")}
+        if not files <= new - old:
+            continue
+        group = {p for p in removed if p == rel or p.startswith(str(Path(rel).with_suffix("")) + "_")}
+        if any((root / p).exists() for p in group):
+            continue
+        before = {(p, s): body for p in group for s, body in _functions(base_text(root, base, p)).items()}
+        after = {(p, s): body for p in files for s, body in _functions((root / p).read_text()).items()}
+        def names(items):
+            return Counter(s.split(".")[-1] for _, s in items)
+        if not before or names(before) - names(after):
+            continue
+        removed -= group
+        unique = Counter(before.values())
+        destinations = {body: key for key, body in after.items()}
+        counts = Counter(after.values())
+        for fp, n in list(previous.items()):
+            p, scope, rule, message = fp
+            body = before.get((p, scope))
+            if body and unique[body] == counts[body] == 1:
+                target, dest = destinations[body]
+                # 提取基类会改变 pyright 诊断中的所属类名。
+                if "." in scope and "." in dest:
+                    message = message.replace('"' + scope.split(".")[0] + '*"', '"' + dest.split(".")[0] + '*"')
+                previous[target, dest, rule, message] += n
+                del previous[fp]
+    return removed
+
+
 def baseline_errors(repo_root: Path, budget: Counter[Fingerprint], config_path: Path,
                     base_ref: str | None = None) -> list[str]:
     """与基准提交比较，防止提交代码时一并扩大预算或让已有模块退出检查。"""
@@ -458,15 +512,16 @@ def baseline_errors(repo_root: Path, budget: Counter[Fingerprint], config_path: 
     config = json.loads(config_path.read_text(encoding="utf-8"))
     old = json.loads(base_text(repo_root, base, "pyrightconfig.json"))
     errors = []
+    removed = _package_moves(repo_root, base, set(old["include"]), set(config["include"]), previous)
     for item in compare_pyright_budget(budget, previous)["regressions"]:
         errors.append(f"预算扩大：{item['file']} [{item['scope']}] {item['rule']} +{item['added']}")
-    for path in sorted(set(old["include"]) - set(config["include"])):
+    for path in sorted(removed):
         errors.append(f"覆盖缩减：include 移除 {path}")
     for key in ("exclude", "ignore"):
         for pattern in sorted(set(config.get(key, [])) - set(old.get(key, []))):
             # 只检查已登记路径和祖先目录，不按配置中的通配符递归扫盘。
             patterns = {pattern, pattern.replace("**/", "")}
-            if any(candidate.match(glob) for path in old["include"]
+            if any(candidate.match(glob) for path in set(old["include"]) | set(config["include"])
                    for candidate in (Path(path), *Path(path).parents) for glob in patterns if glob):
                 errors.append(f"覆盖缩减：{key} 新增 {pattern}")
     return errors

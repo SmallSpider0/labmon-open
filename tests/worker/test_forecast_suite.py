@@ -179,19 +179,26 @@ class ForecastSuite(FirstDispatchMixin, UnitBase, MediumTest):
 class ForecastModules(SmallTest):
     def test_layers_and_exports(self):
         root = Path(worker.forecast.__file__).parent
-        order = ["forecast_" + name for name in ("base", "wake", "frontier", "rate", "room", "engine", "pool", "input", "result")] + ["forecast"]
-        self.assertEqual({p.stem for p in root.glob("forecast*.py")}, set(order))
-        modules = {"labmon.worker." + name for name in order + ["core"]}
+        order = ("base wake frontier rate snapshot windows fluid engine room keys input pool.peer "
+                 "pool.placement pool.dispatch pool.bulk pool passes collect result protocol solvers.exact "
+                 "solvers runtime").split() + [""]
+        self.assertFalse(list(root.parent.glob("forecast*.py")))
+        files = {".".join(p.relative_to(root).with_suffix("").parts if p.stem != "__init__"
+                           else p.parent.relative_to(root).parts): p for p in root.rglob("*.py")}
+        self.assertEqual(set(files), set(order))
+        prefix = worker.forecast.__name__
+        modules = {(prefix + "." + name).rstrip(".") for name in order} | {"labmon.worker.core"}
         seen = set()
         for name in order:
-            mod = "labmon.worker." + name
-            tree = ast.parse((root / (name + ".py")).read_text(), feature_version=(3, 8))
+            mod = (prefix + "." + name).rstrip(".")
+            parts = mod.split(".") if files[name].stem == "__init__" else mod.split(".")[:-1]
+            tree = ast.parse(files[name].read_text(), feature_version=(3, 8))
             for node in ast.walk(tree):
                 if isinstance(node, (ast.Import, ast.ImportFrom)):
-                    deps = _resolve_import_node(node, pkg_parts=["labmon", "worker"], known_mods=modules, mod=mod)
+                    deps = _resolve_import_node(node, pkg_parts=parts, known_mods=modules, mod=mod)
                     self.assertLessEqual(deps, seen, name)
                     self.assertNotIn("Worker", [a.name for a in node.names])
-                if name not in ("forecast_input", "forecast_result") and isinstance(node, (ast.Name, ast.arg, ast.Attribute)):
+                if name not in ("input", "result", "runtime") and isinstance(node, (ast.Name, ast.arg, ast.Attribute)):
                     symbol = node.id if isinstance(node, ast.Name) else node.arg if isinstance(node, ast.arg) else node.attr
                     self.assertNotIn(symbol, ("Worker", "worker"))
             seen.add(mod)
@@ -209,5 +216,8 @@ class ForecastModules(SmallTest):
                      "HIST_SHARE_PLAN_STEP_H SPEC_ID lane_end _BacklogRunner _SimRunner _ForecastRun").split():
             self.assertTrue(hasattr(fc, name), name)
         with patch.object(worker, "FLUID_ENABLED", False):
-            self.assertFalse(worker.forecast_engine.FLUID_ENABLED)
-            self.assertFalse(worker.forecast_pool.FLUID_ENABLED)
+            self.assertFalse(fc.engine.FLUID_ENABLED)
+            self.assertFalse(fc.pool.FLUID_ENABLED)
+        for name, mod in [("FORECAST_WAKE_INDEX", fc.wake), ("FORECAST_FRONTIER", fc.frontier)]:
+            with patch.object(worker, name, False):
+                self.assertIs(getattr(mod, name), False)

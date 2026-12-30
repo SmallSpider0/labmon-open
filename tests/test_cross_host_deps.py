@@ -726,7 +726,7 @@ class WorkerPy38AndPerfTest(MediumTest):
 
     def test_worker_python38_compatibility_and_no_labmon_imports(self):
         worker_dir = Path(ROOT) / "labmon" / "worker"
-        for fp in sorted(worker_dir.glob("*.py")) + [Path(ROOT) / "labmon" / "labmon_worker.py"]:
+        for fp in sorted(worker_dir.rglob("*.py")) + [Path(ROOT) / "labmon" / "labmon_worker.py"]:
             tree = ast.parse(fp.read_text(encoding="utf-8"), filename=str(fp))
             for node in ast.walk(tree):
                 if hasattr(ast, "Match") and isinstance(node, ast.Match):

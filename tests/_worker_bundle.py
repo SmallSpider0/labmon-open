@@ -10,7 +10,7 @@ from labmon import workerctl as W
 def _key():
     digest = hashlib.sha256(b"local-v1:deflate-9")
     files = [W.HERE / name for name in ("workerctl.py", "labmon_worker.py", "probe.py", "labmon_agent.py", "ka.sh")]
-    for path in [*files, *sorted((W.HERE / "worker").glob("*.py"))]:
+    for path in [*files, *(W.HERE / name for name in W.worker_tree_files())]:
         if path.is_file():
             digest.update(path.relative_to(W.HERE).as_posix().encode("utf-8") + b"\0")
             digest.update(hashlib.sha256(path.read_bytes()).digest())

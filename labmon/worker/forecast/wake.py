@@ -3,9 +3,9 @@ import heapq
 import os
 from typing import NamedTuple
 
-from . import common as _C
-from . import pure as _P
-from .forecast_base import _add_cap, _forecast_work
+from .. import common as _C
+from .. import pure as _P
+from .base import _add_cap, _forecast_work
 
 
 FORECAST_WAKE_INDEX = os.getenv("LABMON_FORECAST_WAKE_INDEX", "1").strip().lower() not in ("0", "false", "off")

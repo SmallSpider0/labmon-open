@@ -3303,6 +3303,9 @@ class Handler(BaseHTTPRequestHandler):
     def _get_agent_bundle(self, who: AG.AgentIdent, path: str) -> None:
         try:
             out = AG.bundle()
+            # 旧版只复制顶层文件，还会删除原来的平铺模块。保留可运行版本。
+            if self.headers.get("X-Labmon-Worker-Tree") != "1" and any("/" in n for n in out.get("pkg_names", ())):
+                return self._json(426, {"error": "请先升级 Agent，再安装含子包的 worker"})
         except Exception as x:  # noqa: BLE001
             return self._json(503, {"error": f"打包 worker 代码失败：{x}"})
         return self._json(200, out)

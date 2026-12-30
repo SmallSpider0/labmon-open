@@ -149,7 +149,7 @@ class AdmitTest(UnitBase, SmallTest):
                       "ram": 1.0, "cpus": 1, "src": "提示值", "ram_src": "提示值", "cpu_src": "提示值", "excl": None, "tag": None,
                       "hold": False, "allowed": None, "dur": 20.0, "cut": 24.0, "cards": 1.0, "charge": 0.33, "since": self.NOW - wait_s}],
         }
-        # 确保 pol 可被 forecast.py 的 json.dumps(pol, sort_keys=True) 序列化
+        # 确保 pol 可被 forecast 的 json.dumps(pol, sort_keys=True) 序列化
         json.dumps(pol, sort_keys=True)
         sim_out, stuck = self.m.simulate(
             self.NOW, snap_busy,
