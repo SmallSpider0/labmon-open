@@ -724,6 +724,8 @@
   "home_tl_card_suf": "卡 {i}",
   "home_tl_cards_join": "卡 {list}",
   "home_tl_wait_after": "\n等 {after} 跑完才轮到",
+  "home_tl_wait_dep_at": "\n等待 {host} 的 {job} 完成，预计 {at} 解锁",
+  "home_tl_wait_after_at": "\n等待 {after} 完成，预计 {at} 解锁",
   "home_tl_plan_budget": "{host} 推演超时，沿用旧计划（{age}前）",
   "home_tl_plan_budget_tip": "上次推演：{ts}（{age}前）· 本轮推演超预算中止，暂沿用上次完整计划",
   "home_tl_plan_old": "{host} 计划已过 {age}",

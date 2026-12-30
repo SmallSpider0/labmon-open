@@ -1907,8 +1907,31 @@ bindAxisSlider("proj-markers", {
 
 /* ---------- 独立单一职责抽屉：「运维代操作」（#/p/<id>/maintenance，#1843 PR-2） ----------
    仅内网主看板管理员在他人活跃项目上可打开；预检→确认→回执三步走，不确定态严禁一键重试，原因与确认不落本地存储或 URL。 */
+const MAINT_STATUS_DELAYS = [1500, 3000, 6000];
 let MAINT = null;
-function maintLeave() { MAINT = null; }
+function maintStopStatusPoll(st) {
+  if (st && st.statusTimer) {
+    clearTimeout(st.statusTimer);
+    st.statusTimer = 0;
+  }
+}
+function maintScheduleStatusPoll(st) {
+  if (!st || MAINT !== st || !st.submitUncertain || !st.operationId || st.statusBusy || st.statusAutoDone || st.statusTimer) return;
+  if (st.statusAutoTries >= MAINT_STATUS_DELAYS.length) {
+    st.statusAutoDone = true;
+    return;
+  }
+  const opSeq = st.opSeq, oid = st.operationId, delay = MAINT_STATUS_DELAYS[st.statusAutoTries];
+  const timer = setTimeout(() => {
+    st.statusTimer = 0;
+    if (MAINT !== st || st.opSeq !== opSeq || st.operationId !== oid || !st.submitUncertain || st.statusAutoDone) return;
+    st.statusAutoTries += 1;
+    void maintQueryStatus({auto: true});
+  }, delay);
+  if (timer && typeof timer.unref === "function") timer.unref();
+  st.statusTimer = timer;
+}
+function maintLeave() { maintStopStatusPoll(MAINT); MAINT = null; }
 function maintNewOpId() {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
   const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
@@ -1925,15 +1948,16 @@ function maintFresh(pid) {
     previewBusy: false, preview: null, previewAt: 0, previewErr: "",
     reason: "", confirmed: false,
     submitBusy: false, submitErr: "", submitUncertain: false, operationId: "", receipt: null,
-    statusBusy: false, statusErr: "",
+    statusBusy: false, statusErr: "", statusTimer: 0, statusAutoTries: 0, statusAutoDone: false,
   };
 }
 function maintResetForm(st) {
+  maintStopStatusPoll(st);
   st.opSeq += 1;
   st.previewBusy = false; st.preview = null; st.previewAt = 0; st.previewErr = "";
   st.reason = ""; st.confirmed = false;
   st.submitBusy = false; st.submitErr = ""; st.submitUncertain = false; st.operationId = ""; st.receipt = null;
-  st.statusBusy = false; st.statusErr = "";
+  st.statusBusy = false; st.statusErr = ""; st.statusAutoTries = 0; st.statusAutoDone = false;
 }
 function maintExtractQueues(snap) {
   const lanes = Array.isArray(snap?.lanes) ? snap.lanes : [];
@@ -2102,46 +2126,69 @@ async function maintSubmit() {
       st.submitUncertain = true; st.preview = null; st.confirmed = false;
       st.receipt = complete ? body : null;
       st.submitErr = (body && typeof body.error === "string" && body.error) || t("admin.maint_drw_err_network");
+      st.statusAutoTries = 0; st.statusAutoDone = false;
+      maintScheduleStatusPoll(st);
     } else if (r.ok && body.result === "succeeded") {
       st.submitUncertain = false; st.receipt = body; st.preview = null; st.reason = ""; st.confirmed = false;
+      maintStopStatusPoll(st);
     } else {
       st.submitUncertain = false; st.receipt = body;
       st.submitErr = body.error || t("admin.maint_drw_err_http", {status: r.status});
       if (body.error_code === "stale_preview") { st.preview = null; st.confirmed = false; }
+      maintStopStatusPoll(st);
     }
   } catch (e) {
     if (!alive()) return;
     st.submitUncertain = true; st.preview = null; st.confirmed = false; st.receipt = null;
     st.submitErr = e?.message || t("admin.maint_drw_err_network");
+    st.statusAutoTries = 0; st.statusAutoDone = false;
+    maintScheduleStatusPoll(st);
   } finally {
     if (alive()) { st.submitBusy = false; render("keep"); }
   }
 }
-async function maintQueryStatus() {
+async function maintQueryStatus(opts = {}) {
   const st = MAINT;
   if (!st || !st.operationId || st.statusBusy) return;
+  if (!opts.auto) maintStopStatusPoll(st);
   const opSeq = st.opSeq, oid = st.operationId;
   const alive = () => MAINT === st && st.opSeq === opSeq && st.operationId === oid;
   st.statusBusy = true; st.statusErr = "";
   render("keep");
+  let stopAuto = false;
   try {
     const r = await api(`api/maintenance/operations/${encodeURIComponent(oid)}`, {cache: "no-store"}, {retry: false, timeoutMs: 15000});
     const body = await r.json().catch(() => null);
     if (!alive()) return;
     if (r.status === 404) {
       st.submitUncertain = true; st.statusErr = t("admin.maint_drw_status_missing");
+      stopAuto = true;
     } else if (!r.ok || !maintIsCompleteReceipt(body, oid)) {
       st.submitUncertain = true; st.statusErr = (body && typeof body.error === "string" && body.error) || t("admin.maint_drw_err_network");
     } else {
       st.receipt = body;
-      if (body.result === "succeeded" || body.result === "rejected") st.submitUncertain = false;
-      else st.submitUncertain = true;
+      if (body.result === "succeeded" || body.result === "rejected") {
+        st.submitUncertain = false;
+        stopAuto = true;
+      } else {
+        st.submitUncertain = true;
+      }
     }
   } catch (e) {
     if (!alive()) return;
     st.submitUncertain = true; st.statusErr = e?.message || t("admin.maint_drw_err_network");
   } finally {
-    if (alive()) { st.statusBusy = false; render("keep"); }
+    if (alive()) {
+      st.statusBusy = false;
+      if (stopAuto) {
+        st.statusAutoDone = true;
+        maintStopStatusPoll(st);
+      } else if (st.submitUncertain) {
+        if (st.statusAutoTries < MAINT_STATUS_DELAYS.length && !st.statusAutoDone) maintScheduleStatusPoll(st);
+        else st.statusAutoDone = true;
+      }
+      render("keep");
+    }
   }
 }
 function maintAct(act) {
@@ -2210,8 +2257,12 @@ function maintReceiptCard(st) {
     rc?.state_warning ? `<div class="maint-warn">${esc(t("admin.maint_drw_warn_state", {msg: rc.state_warning}))}</div>` : "",
     st.statusErr ? `<div class="rn-err">${esc(st.statusErr)}</div>` : "",
   ].filter(Boolean).join("");
+  const autoPolling = !!(st.submitUncertain && !st.statusAutoDone && (st.statusTimer || st.statusBusy));
+  const uncMsg = autoPolling
+    ? t("admin.maint_drw_uncertain_polling", {n: Math.min(MAINT_STATUS_DELAYS.length, Math.max(1, st.statusAutoTries + (st.statusBusy ? 0 : 1))), max: MAINT_STATUS_DELAYS.length})
+    : t("admin.maint_drw_uncertain_warn");
   const uncHtml = st.submitUncertain
-    ? `<div class="maint-uncertain" role="alert" data-maint-uncertain="1">${esc(t("admin.maint_drw_uncertain_warn"))}</div>`
+    ? `<div class="maint-uncertain" role="alert" data-maint-uncertain="1"${autoPolling ? ' data-maint-polling="1"' : ""}>${esc(uncMsg)}</div>`
       + `<div class="maint-acts"><button type="button" class="btn pri" data-maint="status"${st.statusBusy ? " disabled" : ""}>${esc(t(st.statusBusy ? "admin.maint_drw_status_busy" : "admin.maint_drw_status_btn"))}</button></div>`
     : "";
   return dSec(esc(t("admin.maint_drw_step3_title")), `${uncHtml}${warns}${rows.length ? `<dl class="maint-kv">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join("")}</dl>` : ""}`);

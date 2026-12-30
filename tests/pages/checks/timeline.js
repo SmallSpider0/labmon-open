@@ -802,6 +802,28 @@ module.exports = function register(ctx) {
     run(C, `TL_POOL = ""; drawTimeline()`);
     has(el(C, "tlbox").innerHTML, "池待领", "切回全部时池待领泳道应重新显示");
   });
+  t("timeline", "总览时间线 wait 悬停展示上游主机/任务与预计解锁时间，脱敏依赖不泄露，occItemEq 比较 wait", () => {
+    const D0 = clone(J("overview_pool_timeline.json"));
+    const now = D0.generated;
+    const upEnd = now + 5400;
+    const hostA = D0.hosts[0].id;
+    D0.occ[hostA] = [
+      {p: "proj-a", n: "A1", lane: "q", t0: now, t1: upEnd, g: [0], st: "run"},
+      {p: "proj-a", n: "B1", lane: "q", t0: upEnd, t1: upEnd + 1800, g: [0], st: "plan", pool_plan: true, wait: [["proj-a", "A1"]]},
+      {p: "proj-a", n: "B_anon", lane: "q", t0: upEnd + 1800, t1: upEnd + 3600, g: [0], st: "plan", pool_plan: true, wait: [[null, "他人任务"]]},
+    ];
+    const C = ovCtx(D0, RR, "#/");
+    run(C, "render(true); drawTimeline()");
+    const svg = el(C, "tlbox").innerHTML;
+    const expectedAt = run(C, `tsMD(${upEnd}) === tsMD(${now}) ? tsHM(${upEnd}) : ts(${upEnd})`);
+    const hostLabel = run(C, "hostShort(D.hosts[0])");
+    has(svg, `等待 ${hostLabel} 的 A1 完成，预计 ${expectedAt} 解锁`, "单一可见上游依赖应展示主机、任务与预计解锁时间");
+    has(svg, "等 他人任务 跑完才轮到", "脱敏依赖应仅显示他人任务占位");
+    // occItemEq 必须识别 wait 与 3 元素 any 差异
+    ok(run(C, 'occItemEq({st:"plan",p:"a",n:"b",wait:[["a","u"]]}, {st:"plan",p:"a",n:"b",wait:[["a","u"]]}) === true'), "相同 wait 应相等");
+    ok(run(C, 'occItemEq({st:"plan",p:"a",n:"b",wait:[["a","u"]]}, {st:"plan",p:"a",n:"b",wait:[["a","u","any"]]}) === false'), "不同长度 wait 项不得误判相等");
+    ok(run(C, 'occItemEq({st:"plan",p:"a",n:"b",wait:[["a","u"]]}, {st:"plan",p:"a",n:"b",wait:[["a","v"]]}) === false'), "不同 wait 依赖不得误判相等");
+  });
   t("timeline", "#1081 总览共享清单时间线（普通用户）：他人匿名斜纹虚线、队列数口径与零隐私泄露", () => {
     const D0 = clone(J("overview_pool_timeline_user.json"));
     const C = ovCtx(D0, RR, "#/");

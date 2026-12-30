@@ -724,6 +724,8 @@
   "home_tl_card_suf": "GPU {i}",
   "home_tl_cards_join": "GPU {list}",
   "home_tl_wait_after": "\nWaiting for {after}",
+  "home_tl_wait_dep_at": "\nWaiting for {job} on {host}, est. unlock {at}",
+  "home_tl_wait_after_at": "\nWaiting for {after}, est. unlock {at}",
   "home_tl_plan_budget": "{host}: forecast timed out, reusing prior plan ({age} ago)",
   "home_tl_plan_budget_tip": "Last forecast: {ts} ({age} ago) · Hit time budget; reusing the last complete plan",
   "home_tl_plan_old": "{host}: plan is {age} old",

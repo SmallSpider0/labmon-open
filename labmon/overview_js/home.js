@@ -2767,7 +2767,8 @@ const occArrEq = (a, b) => {
     const ai = a[i], bi = b[i];
     if (ai === bi) continue;
     if (Array.isArray(ai) && Array.isArray(bi)) {
-      if (ai.length !== bi.length || ai[0] !== bi[0] || ai[1] !== bi[1]) return false;
+      if (ai.length !== bi.length) return false;
+      for (let j = 0; j < ai.length; j++) if (ai[j] !== bi[j]) return false;
     } else return false;
   }
   return true;
@@ -2780,7 +2781,7 @@ const occItemEq = (a, b) => a === b || !!(a && b
   && a.ph === b.ph && a.gpu_n === b.gpu_n && a.host === b.host
   && a.root === b.root && a.queue === b.queue
   && (a.uid ?? a.task_uid) === (b.uid ?? b.task_uid)
-  && occArrEq(a.g, b.g) && occArrEq(a.after, b.after));
+  && occArrEq(a.g, b.g) && occArrEq(a.after, b.after) && occArrEq(a.wait, b.wait));
 const occHostListSame = (a, b) => {
   if (a === b) return true;
   if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
@@ -4486,6 +4487,41 @@ function ovRowLayout(rowKey, view, y, hh, c, vpDataRev, entryRev = 0) {
   }
   return rowLay;
 }
+function occWaitDepTip(x) {
+  const wait = Array.isArray(x?.wait) && x.wait.length ? x.wait : null;
+  if (!wait) return x?.after ? t("member.home_tl_wait_after", {after: afterText(x.after)}) : "";
+  const occ = D?.occ && typeof D.occ === "object" ? D.occ : null;
+  let latest = null, allMatched = !!occ;
+  if (occ) {
+    for (const dep of wait) {
+      if (!Array.isArray(dep) || dep.length < 2 || !dep[0] || !dep[1]) {
+        allMatched = false;
+        continue;
+      }
+      const [dp, dn] = dep;
+      let hit = null;
+      for (const [hid, rows] of Object.entries(occ)) {
+        if (!Array.isArray(rows) || hid.startsWith("pool:")) continue;
+        for (const r of rows) {
+          if (!r || r.other || r.p !== dp || r.n !== dn) continue;
+          const end = tlNum(r.t1);
+          if (end == null) continue;
+          if (!hit || end > hit.t1) hit = {dep, hid, t1: end};
+        }
+      }
+      if (!hit) allMatched = false;
+      else if (!latest || hit.t1 > latest.t1) latest = hit;
+    }
+  }
+  if (!allMatched || !latest) return t("member.home_tl_wait_after", {after: afterText(wait, x.p)});
+  const at = D.generated && tsMD(latest.t1) === tsMD(D.generated) ? tsHM(latest.t1) : ts(latest.t1);
+  if (wait.length === 1) {
+    const hObj = (D.hosts || []).find(item => item.id === latest.hid);
+    const host = hObj ? hostShort(hObj) : latest.hid;
+    return t("member.home_tl_wait_dep_at", {host, job: afterText([latest.dep], x.p), at});
+  }
+  return t("member.home_tl_wait_after_at", {after: afterText(wait, x.p), at});
+}
 function poolWaitRow(p, view, y, hh, c, farLine = "", vpDataRev = "", entryRev = 0) {
   const {nearTasks, aggs, lay, nearIdx, aggIdx} = view;
   const af = tlActiveFocusKey(), rowKey = `pool:${p.id}`;
@@ -4499,7 +4535,8 @@ function poolWaitRow(p, view, y, hh, c, farLine = "", vpDataRev = "", entryRev =
     text: x => x._farAgg ? tlFarTip(x._farAgg) : (x.other || !x.p ? otherJobLabel(x) : `${projName(x.p, {always: true, plain: true})}${x.lane ? x.lane + " · " : ""}${x.n || ""}`)
       + `\n${t("member.home_tl_pool_wait_bar_tip", {time: occTimeText(x, D.generated), gpu: poolWaitGpuDesc(x)})}`
       + (occEstNote(x) ? ` · ${occEstNote(x)}` : "")
-      + (occStaleNote(x) ? ` · ${occStaleNote(x)}` : "")});
+      + (occStaleNote(x) ? ` · ${occStaleNote(x)}` : "")
+      + occWaitDepTip(x)});
   s += tlFarBarsSvg(aggs, lay, y, hh, c, af, aggIdx || null);
   return s;
 }
@@ -4536,7 +4573,7 @@ function cardRow(h, g, view, y, hh, c, farLine = "", vpDataRev = "", entryRev = 
     label: x => x._farAgg ? tlFarLabel(x._farAgg) : (x.other || !x.p ? otherJobLabel(x) : (x.n || "")),
     text: x => x._farAgg ? tlFarTip(x._farAgg) : (x.other || !x.p ? otherJobLabel(x) : `${projName(x.p, {always: true, plain: true})}${x.lane ? x.lane + " · " : ""}${x.n || ""}`)
       + `\n${occState(x)} · ${occTimeText(x, D.generated)}· ${x.g?.length ? t("member.home_tl_cards_join", {list: x.g.join(",")}) : t("member.home_tl_cpu_only")}`
-      + (x.after ? t("member.home_tl_wait_after", {after: afterText(x.after)}) : "")});
+      + occWaitDepTip(x)});
   s += tlFarBarsSvg(aggs, lay, y, hh, c, af, aggIdx || null);
   s += expiryLine(h, y, hh, c, D.generated);
   return s;

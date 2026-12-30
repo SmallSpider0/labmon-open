@@ -14,8 +14,17 @@ function sessionMeta() {
         const h = (D.hosts || []).find(item => item.id === ph.id);
         return !!(h && (h.platform_kind === "scm" || h.platform));
       })));
-  const autoOn = !!(renewOn || rec.enabled);
-  const autoLabel = t(renewOn && rec.enabled ? "common.app_auto_both" : rec.enabled ? "common.app_auto_recover" : "common.app_auto_renew");
+  const gc = o.grab?.counts || {};
+  const grabOn = Number(gc.waiting || 0) > 0 || Number(gc.running || 0) > 0;
+  const autoOn = !!(renewOn || rec.enabled || grabOn);
+  const autoKey = renewOn && rec.enabled && grabOn ? "common.app_auto_all"
+    : renewOn && rec.enabled ? "common.app_auto_both"
+    : renewOn && grabOn ? "common.app_auto_renew_grab"
+    : rec.enabled && grabOn ? "common.app_auto_recover_grab"
+    : grabOn ? "common.app_auto_grab"
+    : rec.enabled ? "common.app_auto_recover"
+    : "common.app_auto_renew";
+  const autoLabel = t(autoKey);
   const autoReloginOn = s.auto_relogin !== false;
   const rlState = reloginState(s, autoReloginOn);
   const tripped = rlState === "tripped", backoff = rlState === "backoff", cool = rlState === "cooldown", manualOut = rlState === "manual_logout";

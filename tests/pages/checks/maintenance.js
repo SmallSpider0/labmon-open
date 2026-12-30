@@ -404,4 +404,91 @@ module.exports = function register(ctx) {
     const accSrc = fs.readFileSync(path.join(jsDir, "account.js"), "utf8");
     ok(!/return head \+ `<div class="db">\$\{err \|\|/.test(accSrc), "account.js sharedDrawer 空态不得直接塞裸文本进 .db");
   });
+
+  ta("maintenance", "不确定态自动按 operationId 只读轮询直至终态、遇 404 停手且严禁重发写请求，关抽屉取消定时器", async () => {
+    const mkFakeTimers = c => {
+      let seq = 0;
+      const pollSet = new Set([1500, 3000, 6000]);
+      const jobs = new Map();
+      const delays = [];
+      const cleared = [];
+      c.setTimeout = (fn, ms) => {
+        const id = ++seq;
+        if (pollSet.has(ms)) { delays.push(ms); jobs.set(id, fn); }
+        return id;
+      };
+      c.clearTimeout = id => { if (jobs.delete(id)) cleared.push(id); };
+      return {
+        delays, cleared,
+        pending: () => jobs.size,
+        fireNext: () => { const it = jobs.entries().next(); if (it.done) return false; const [id, fn] = it.value; jobs.delete(id); fn(); return true; },
+      };
+    };
+    // 1) 回包 502 后自动轮询：第 1 次查单仍 in_progress，第 2 次 succeeded 自动解不确定态；写请求仅 1 次
+    let qn = 0;
+    const fAuto = makeFetch((u, m, b) => {
+      if (u.startsWith("api/me")) return {body: {entry: "lan", maintenance_retry: true}};
+      if (u.includes("snapshot.json")) return {body: PJ_M};
+      if (u === "api/maintenance/preview") return {body: {ok: true, eligible: true, preview_id: "pv-auto", expires_in: 120, actor: "boss", owner: "amy", project: "proj-amy", host: "srv-a", root: "/data/amy/proj-amy", queue: "jobs/q1.txt", job: "amy_failed_s1", status: "failed", effect: "重排队"}};
+      if (u === "api/maintenance/retry") return {status: 502, body: {operation_id: b.operation_id, result: "unknown", ok: false, maybe: true}};
+      if (u.startsWith("api/maintenance/operations/")) {
+        qn += 1;
+        const oid = decodeURIComponent(u.split("/").pop());
+        if (qn === 1) return {status: 200, body: {operation_id: oid, result: "in_progress", ok: false, maybe: true}};
+        return {status: 200, body: {operation_id: oid, result: "succeeded", ok: true, maybe: false, before: "failed", after: "queued", notification: "sent", wake: "sent"}};
+      }
+      return {status: 404, body: {}};
+    });
+    const aAuto = makeAdm(); aAuto.fetch = fAuto.fn;
+    const tAuto = mkFakeTimers(aAuto);
+    page(aAuto, "#/p/proj-amy/maintenance");
+    await flush(); await flush(); await flush();
+    run(aAuto, 'maintAct("preview");'); await flush(); await flush();
+    run(aAuto, 'MAINT.reason = "自动查单测试"; MAINT.confirmed = true; maintAct("submit");');
+    await flush(); await flush();
+    ok(run(aAuto, "MAINT.submitUncertain === true && !!MAINT.statusTimer"), "不确定态应启动自动只读轮询");
+    has(el(aAuto, "drwp").innerHTML, "正在自动按原操作编号查询");
+    ok(tAuto.delays.join(",") === "1500", `首轮轮询延迟应为 1500ms，实得 ${tAuto.delays}`);
+    ok(tAuto.fireNext(), "应存在待发第 1 次查单定时器"); await flush(); await flush();
+    ok(run(aAuto, "MAINT.submitUncertain === true && MAINT.statusAutoTries === 1"), "in_progress 后应保持不确定态并排第 2 次");
+    ok(tAuto.delays.join(",") === "1500,3000", `第 2 轮轮询延迟应退避至 3000ms，实得 ${tAuto.delays}`);
+    ok(tAuto.fireNext(), "应存在待发第 2 次查单定时器"); await flush(); await flush();
+    ok(run(aAuto, "MAINT.submitUncertain === false && MAINT.receipt?.result === 'succeeded'"), "自动查单终态后应自动解除不确定态并展示结果");
+    ok(tAuto.pending() === 0, "终态后不得遗留定时器");
+    ok(fAuto.calls.filter(c => c.url === "api/maintenance/retry").length === 1, "自动轮询严禁重发写请求");
+    ok(fAuto.calls.filter(c => c.url.startsWith("api/maintenance/operations/")).length === 2, "应自动完成 2 次只读查单后停手");
+
+    // 2) 查单返回 404 时保持不确定态并停止自动轮询；3) 关抽屉取消待发定时器
+    const f404 = makeFetch((u, m, b) => {
+      if (u.startsWith("api/me")) return {body: {entry: "lan", maintenance_retry: true}};
+      if (u.includes("snapshot.json")) return {body: PJ_M};
+      if (u === "api/maintenance/preview") return {body: {ok: true, eligible: true, preview_id: "pv-404", expires_in: 120, actor: "boss", owner: "amy", project: "proj-amy", host: "srv-a", root: "/data/amy/proj-amy", queue: "jobs/q1.txt", job: "amy_failed_s1", status: "failed", effect: "重排队"}};
+      if (u === "api/maintenance/retry") return {throwErr: new TypeError("lost")};
+      if (u.startsWith("api/maintenance/operations/")) return {status: 404, body: {error: "missing"}};
+      return {status: 404, body: {}};
+    });
+    const a404 = makeAdm(); a404.fetch = f404.fn;
+    const t404 = mkFakeTimers(a404);
+    page(a404, "#/p/proj-amy/maintenance");
+    await flush(); await flush(); await flush();
+    run(a404, 'maintAct("preview");'); await flush(); await flush();
+    run(a404, 'MAINT.reason = "查无记录测试"; MAINT.confirmed = true; maintAct("submit");');
+    await flush(); await flush();
+    ok(t404.fireNext(), "网络丢包后应排自动查单"); await flush(); await flush();
+    ok(run(a404, "MAINT.submitUncertain === true && MAINT.statusAutoDone === true && !MAINT.statusTimer"), "404 必须停轮询且保持不确定态");
+    ok(t404.pending() === 0, "404 后不得遗留定时器");
+    ok(f404.calls.filter(c => c.url.startsWith("api/maintenance/operations/")).length === 1, "404 后不得继续自动查单");
+    ok(f404.calls.filter(c => c.url === "api/maintenance/retry").length === 1, "404 后严禁重提写请求");
+
+    const aClose = makeAdm(); aClose.fetch = f404.fn;
+    const tClose = mkFakeTimers(aClose);
+    page(aClose, "#/p/proj-amy/maintenance");
+    await flush(); await flush(); await flush();
+    run(aClose, 'maintAct("preview");'); await flush(); await flush();
+    run(aClose, 'MAINT.reason = "关闭抽屉测试"; MAINT.confirmed = true; maintAct("submit");');
+    await flush(); await flush();
+    ok(tClose.pending() === 1, "提交丢包后应有 1 个待发定时器");
+    run(aClose, "maintLeave();");
+    ok(tClose.pending() === 0 && tClose.cleared.length === 1, "关闭抽屉必须取消待发轮询定时器");
+  });
 };
