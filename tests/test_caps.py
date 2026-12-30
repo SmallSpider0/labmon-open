@@ -1276,10 +1276,12 @@ class HostCapsRenderTest(_CapsFixture, LargeTest):
             "ephemeral_ended": [],
         }
         html_text = CL.render_page("overview.html", snap, title="测试工作台")
+        dm = re.search(r'<script id="labmon-offline-data" type="application/json">([\s\S]*?)</script>', html_text)
+        self.assertIsNotNone(dm)
         m = re.search(r"<script>([\s\S]*?)</script>", html_text)
         self.assertIsNotNone(m)
         js_code = m.group(1)
-        probe_js = self._drawer_probe(expected_by_id, js_code)
+        probe_js = self._drawer_probe(expected_by_id, js_code, dm.group(1))
         r = subprocess.run(["node"], input=probe_js, capture_output=True, text=True, timeout=scale_timeout(20))
         self.assertEqual(r.returncode, 0, f"前端 10 档案单源校验失败：\n{r.stderr}\n{r.stdout}")
         self.assertIn(f"OK:{len(CP.CAP_PROFILES)}", r.stdout)
@@ -1334,11 +1336,12 @@ class HostCapsRenderTest(_CapsFixture, LargeTest):
             }
         return entries, expected_by_id
 
-    def _drawer_probe(self, expected_by_id, js_code):
+    def _drawer_probe(self, expected_by_id, js_code, offline_json="null"):
         probe_js = (
             "const vm = require('vm');\n"
             "const exp = " + json.dumps(expected_by_id, ensure_ascii=False) + ";\n"
             "const featKeys = " + json.dumps(list(CP.FEATURE_NEEDS.keys()), ensure_ascii=False) + ";\n"
+            "const offlineRaw = " + json.dumps(offline_json, ensure_ascii=False) + ";\n"
             "const sandbox = {\n"
             "  console, Date, Math, JSON, Object, Array, Map, Set, RegExp, Number, String, Boolean, Error, Promise, URL, URLSearchParams,\n"
             "  encodeURIComponent, decodeURIComponent, setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},\n"
@@ -1351,7 +1354,7 @@ class HostCapsRenderTest(_CapsFixture, LargeTest):
             "    title: '', hidden: false, activeElement: null,\n"
             "    body: {classList: {contains: () => false, toggle: () => {}, add: () => {}, remove: () => {}}, appendChild: () => {}},\n"
             "    documentElement: {dataset: {}, style: {setProperty: () => {}}, addEventListener: () => {}, classList: {contains: () => false, toggle: () => {}, add: () => {}, remove: () => {}}},\n"
-            "    getElementById: () => ({innerHTML: '', children: [], offsetHeight: 48, style: {}, classList: {contains: () => false, toggle: () => {}, add: () => {}, remove: () => {}}, querySelector: () => null, querySelectorAll: () => [], addEventListener: () => {}, setAttribute: () => {}}),\n"
+            "    getElementById: id => id === 'labmon-offline-data' ? {textContent: offlineRaw} : ({innerHTML: '', children: [], offsetHeight: 48, style: {}, classList: {contains: () => false, toggle: () => {}, add: () => {}, remove: () => {}}, querySelector: () => null, querySelectorAll: () => [], addEventListener: () => {}, setAttribute: () => {}}),\n"
             "    querySelector: () => null, querySelectorAll: () => [],\n"
             "    addEventListener: () => {},\n"
             "    createElement: () => ({style: {}, classList: {add: () => {}, remove: () => {}}, setAttribute: () => {}, appendChild: () => {}}),\n"

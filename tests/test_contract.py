@@ -121,11 +121,14 @@ class ContractTest(LargeTest):
         return snaps, info, O.collect(info)
 
     def check_js(self, html: Path):
-        """抽出页面里的 <script>，node --check 能过（数据内联后仍是合法脚本）。"""
+        """抽出页面里的可执行 <script>，node --check 能过；离线 JSON 数据块单独校验可解析。"""
         node = shutil.which("node")
         if not node:
             self.skipTest("没有 node")
-        for i, body in enumerate(re.findall(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", html.read_text(), re.S)):
+        text = html.read_text()
+        for raw in re.findall(r'<script\b[^>]*\btype=["\']?application/json\b[^>]*>(.*?)</script>', text, re.S):
+            json.loads(raw)
+        for i, body in enumerate(re.findall(r"<script(?![^>]*\b(?:src=|type=[\"']?application/json\b))[^>]*>(.*?)</script>", text, re.S)):
             f = html.with_name(f"{html.stem}_{i}.js")
             f.write_text(body)
             r = subprocess.run([node, "--check", str(f)], capture_output=True, text=True)
