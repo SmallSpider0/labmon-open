@@ -1374,6 +1374,7 @@
   "rt_wontfix": "Won't fix",
   "rt_need_info": "Needs info",
   "evk_project_maintenance": "Admin maintenance",
+  "evk_job_overrun": "Sibling guard",
   "evk_report": "Report",
   "evk_host_down": "Offline",
   "evk_host_up": "Recovered",

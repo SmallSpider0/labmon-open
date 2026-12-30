@@ -1233,7 +1233,10 @@ def claim_try(q, name, host, t0, *, stack=None, cmd=None, fair=None, recheck=Non
 
 def pool_claims(q, bindings):
     """联合清单按 current 中固化的执行池分开试跑，授权变化不改变存量归属。"""
-    return [c[0] for c, binding in bindings.items() if binding["pool"] == q["_grant"]["pool"]]
+    pool = (q.get("_grant") or {}).get("pool")
+    if not pool:
+        return []
+    return [c[0] for c, binding in bindings.items() if binding["pool"] == pool]
 
 
 def _claim_limit(q, host, name, cmd, fair):

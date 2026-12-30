@@ -1374,6 +1374,7 @@
   "rt_wontfix": "暂不做",
   "rt_need_info": "待补充",
   "evk_project_maintenance": "运维代操作",
+  "evk_job_overrun": "同类限流",
   "evk_report": "问题报告",
   "evk_host_down": "掉线",
   "evk_host_up": "恢复",
