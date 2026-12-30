@@ -16,7 +16,7 @@ from typing import Any
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from tools.codex_auto_review import (
-    PR_RUN_CLOCK_SKEW, is_codex_bot_login, is_review_request, parse_codex_review_state, parse_iso8601,
+    CODEX_STATE_RE, PR_RUN_CLOCK_SKEW, is_codex_bot_login, is_review_request, parse_codex_review_state, parse_iso8601,
 )
 
 QUERY = """
@@ -26,15 +26,17 @@ query($owner: String!, $name: String!, $number: Int!) {
       number title url state isDraft createdAt headRefOid mergeable mergeStateStatus
       reactions(first: 50) { ...Reactions }
       comments(last: 100) {
-        nodes { author { login } authorAssociation body createdAt reactions(first: 50) { ...Reactions } }
+        pageInfo { hasPreviousPage }
+        nodes { author { login } authorAssociation body createdAt lastEditedAt reactions(first: 50) { ...Reactions } }
       }
-      reviews(last: 100) { nodes { author { login } state body submittedAt commit { oid } } }
+      reviews(last: 100) { pageInfo { hasPreviousPage } nodes { author { login } state body submittedAt commit { oid } } }
       commits(last: 1) {
         nodes {
           commit {
             oid pushedDate
             statusCheckRollup {
               contexts(first: 100) {
+                pageInfo { hasNextPage }
                 nodes {
                   __typename
                   ... on CheckRun { name status conclusion detailsUrl startedAt completedAt }
@@ -48,7 +50,7 @@ query($owner: String!, $name: String!, $number: Int!) {
     }
   }
 }
-fragment Reactions on ReactionConnection { nodes { content createdAt user { login } } }
+fragment Reactions on ReactionConnection { pageInfo { hasNextPage } nodes { content createdAt user { login } } }
 """
 FAILED = {"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE", "ERROR"}
 REQUIRED_CHECKS = {"tests (3.11)", "worker-py38"}
@@ -77,73 +79,124 @@ def _head_floor(data: dict[str, Any]) -> datetime | None:
     return max(head, parse_iso8601(data.get("createdAt")) or head)
 
 
+def _reactions(target: dict[str, Any]):
+    for item in target.get("reactions") or []:
+        content = item.get("content")
+        if content in ("THUMBS_UP", "EYES") and is_codex_bot_login((item.get("user") or {}).get("login")):
+            if at := parse_iso8601(item.get("createdAt")):
+                yield at, content
+
+
 def _latest_reaction(data: dict[str, Any]) -> str | None:
     floor = _head_floor(data)
     requests = [c for c in data.get("comments") or []
                 if not _by_bot(c) and is_review_request(c.get("authorAssociation"), c.get("body"))]
-    if floor is None and len(requests) != 1:
-        return None
-    # 请审可能早于检查启动，只有匹配请审评论时允许这段时差。
+    # 请审和 EYES 可能早于检查启动。新请审只让旧的赞失效，不能抹掉本轮 EYES。
     current = [(at, c) for c in requests if (at := parse_iso8601(c.get("createdAt")))
                and (floor is None or at >= floor - PR_RUN_CLOCK_SKEW)]
-    targets = []
-    if current:
-        req_at, request = max(current, key=lambda pair: pair[0])
-        targets.append((request, req_at))
-        floor = max(req_at, floor) if floor is not None else req_at
-    if floor is None:
-        return None
-    targets.append((data, floor))
-
+    since, latest = floor, None
+    if current and (floor or len(requests) == 1):
+        at, latest = max(current, key=lambda pair: pair[0])
+        since = max(at, floor) if floor else at
     events = []
-    for target, since in targets:
-        for item in target.get("reactions") or []:
-            content = item.get("content")
-            if content not in ("THUMBS_UP", "EYES") or not is_codex_bot_login((item.get("user") or {}).get("login")):
+    for start, target in [*current, (floor, data)]:
+        for at, content in _reactions(target):
+            if start and at < start:
                 continue
-            at = parse_iso8601(item.get("createdAt"))
-            if at and at >= since:
+            if content == "EYES" or target is latest or (target is data and since and at >= since):
                 events.append((at, content))
-    return max(events)[1] if events else None
+    return max(events, key=lambda event: (event[0], event[1] == "EYES"))[1] if events else None
 
 
-def _review_status(data: dict[str, Any], overdue: bool) -> str:
+def _has_opinion(review: dict[str, Any]) -> bool:
+    return review.get("state") in ("CHANGES_REQUESTED", "COMMENTED")
+
+
+def _comment_status(body: str, sha: str, reviews: list[dict[str, Any]]) -> str | None:
+    state = parse_codex_review_state(body, sha)
+    if state is None:
+        if "codex-review-receipt" not in body or not any(sha.startswith(item) for item in re.findall(r"\b[0-9a-f]{7,40}\b", body)):
+            return None
+        flagged = re.search(r'has_(?:any|unresolved)_findings"?\s*[:=]\s*true', body, re.I)
+        return "codex_findings" if reviews or flagged else "ready_to_merge"
+    if state.get("status") == "completed":
+        written = any(_has_opinion(r) and (r.get("body") or "").strip() for r in reviews)
+        if state.get("has_any_findings") is True or state.get("has_unresolved_findings") is True or written:
+            return "codex_findings"
+        return "ready_to_merge"
+    if state.get("status") in ("failed", "error", "errored", "cancelled"):
+        return "codex_failed"
+    return "codex_running"
+
+
+def _review_status(data: dict[str, Any]) -> str:
     head = data.get("headRefOid") or ""
     reviews = [r for r in data.get("reviews") or []
                if head and _by_bot(r) and (r.get("commit") or {}).get("oid") == head]
     for comment in reversed(data.get("comments") or []):
-        if not _by_bot(comment):
-            continue
-        body = comment.get("body") or ""
-        state = parse_codex_review_state(body, head)
-        if state is None:
-            if "codex-review-receipt" in body and any(head.startswith(sha) for sha in re.findall(r"\b[0-9a-f]{7,40}\b", body)):
-                if reviews:
-                    return "codex_findings"
-                flagged = re.search(r'has_(?:any|unresolved)_findings"?\s*[:=]\s*true', body, re.I)
-                return "codex_findings" if flagged else "ready_to_merge"
-            continue
-        status = state.get("status")
-        if status == "completed":
-            if state.get("has_any_findings") is True or state.get("has_unresolved_findings") is True:
-                return "codex_findings"
-            if any(r.get("state") in ("CHANGES_REQUESTED", "COMMENTED") and (r.get("body") or "").strip() for r in reviews):
-                return "codex_findings"
-            return "ready_to_merge"
-        if status in ("failed", "error", "errored", "cancelled"):
-            return "codex_failed"
-        return "codex_timeout" if overdue else "codex_running"
+        if _by_bot(comment) and (status := _comment_status(comment.get("body") or "", head, reviews)):
+            return status
     if reviews:
         return "codex_findings"
     reaction = _latest_reaction(data)
     if reaction == "THUMBS_UP":
         return "ready_to_merge"
-    if overdue:
-        return "codex_timeout"
     return "codex_running" if reaction == "EYES" else "codex_waiting"
 
 
-def evaluate_pr(data: dict[str, Any], *, ci_green_since: float | None, now: float, codex_timeout: float) -> dict[str, Any]:
+def _prior_comment_status(body: str, head: str, reviews: list[dict[str, Any]]) -> str | None:
+    latest = None
+    for match in re.finditer(r"<!--\s*codex-review-(?:state|receipt)\b.*?-->", body, re.S):
+        marker = match.group()
+        if CODEX_STATE_RE.fullmatch(marker):
+            shas = re.findall(r'"commit_sha"\s*:\s*"([0-9a-f]{7,40})"', marker)
+        else:
+            shas = re.findall(r"\b[0-9a-f]{7,40}\b", marker)
+        if len(shas) != 1 or head.startswith(shas[0]):
+            continue
+        sha = shas[0]
+        matching = [r for r in reviews if ((r.get("commit") or {}).get("oid") or "").startswith(sha)]
+        status = _comment_status(marker, sha, matching)
+        if status:
+            latest = status
+    return latest
+
+
+def _prior_clean_review(data: dict[str, Any]) -> bool:
+    """仅在本轮尚未启动时调用。跨来源同秒有分歧时不沿用。"""
+    head = data.get("headRefOid")
+    if not head or data.get("incomplete"):
+        return False
+    floor = _head_floor(data)
+    opinions = [r for r in data.get("reviews") or [] if _by_bot(r) and _has_opinion(r)]
+    events = [(parse_iso8601(review.get("submittedAt")), False) for review in opinions]
+    if floor:
+        events.extend((at, content == "THUMBS_UP") for at, content in _reactions(data) if at < floor)
+
+    comments = []
+    for item in data.get("comments") or []:
+        body = item.get("body") or ""
+        at = parse_iso8601(item.get("createdAt"))
+        if not _by_bot(item):
+            if floor and at and at < floor - PR_RUN_CLOCK_SKEW and is_review_request(item.get("authorAssociation"), body):
+                # 明确属于旧轮的请审即使迟到获赞，也只能作为前序结论。
+                events.extend((t, kind == "THUMBS_UP") for t, kind in _reactions(item) if t >= at)
+            continue
+        status = _prior_comment_status(body, head, opinions)
+        if status:
+            comments.append((parse_iso8601(item.get("lastEditedAt")) or at, status == "ready_to_merge"))
+    # 没有时间戳时只能依赖评论顺序，不能据此覆盖其他来源的意见。
+    if comments and any(at is None for at, _ in comments):
+        comments = comments[-1:]
+    events.extend(comments)
+    if not events or any(at is None for at, _ in events):
+        return bool(events) and all(clean for _, clean in events)
+    latest = max(at for at, _ in events)
+    return all(clean for at, clean in events if at == latest)
+
+
+def evaluate_pr(data: dict[str, Any], *, ci_green_since: float | None, now: float, codex_timeout: float,
+                allow_prior_clean_review: bool = False) -> dict[str, Any]:
     """只评估一次快照，调用方负责换提交时清空计时。"""
     result = {"number": data.get("number"), "url": data.get("url") or "", "head_sha": data.get("headRefOid") or "",
               "ci_green_since": None}
@@ -167,13 +220,19 @@ def evaluate_pr(data: dict[str, Any], *, ci_green_since: float | None, now: floa
             green = False
     if failures:
         return dict(result, status="ci_failed", failures=failures)
+    review = _review_status(data)
     if pending or not green:
-        review = _review_status(data, overdue=False)
         if review in ("codex_findings", "codex_failed"):
             return dict(result, status=review)
         return dict(result, status="ci_running")
     since = now if ci_green_since is None else ci_green_since
-    return dict(result, status=_review_status(data, now - since >= codex_timeout), ci_green_since=since)
+    if review == "codex_waiting" and _prior_clean_review(data):
+        result["prior_clean_review"] = True
+        if allow_prior_clean_review:
+            review = "ready_to_merge"
+    if review in ("codex_waiting", "codex_running") and now - since >= codex_timeout:
+        review = "codex_timeout"
+    return dict(result, status=review, ci_green_since=since)
 
 
 def fetch(pr: int, repo: str) -> dict[str, Any]:
@@ -192,6 +251,8 @@ def fetch(pr: int, repo: str) -> dict[str, Any]:
         data = payload["data"]["repository"]["pullRequest"]
         if data["number"] != pr:
             raise ValueError("PR 编号不符")
+        connections = [data["comments"], data["reviews"], data["reactions"]]
+        connections.extend(c["reactions"] for c in data["comments"]["nodes"])
         for key in ("comments", "reviews", "reactions"):
             data[key] = data[key]["nodes"]
         for comment in data["comments"]:
@@ -202,6 +263,10 @@ def fetch(pr: int, repo: str) -> dict[str, Any]:
             raise ValueError("当前提交不符")
         data["headCommitTime"] = commit.get("pushedDate")
         rollup = commit.get("statusCheckRollup")
+        if rollup:
+            connections.append(rollup["contexts"])
+        if any(any(conn.get("pageInfo", {}).values()) for conn in connections):
+            data["incomplete"] = True
         data["statusCheckRollup"] = rollup["contexts"]["nodes"] if rollup else []
     except (KeyError, TypeError) as exc:
         raise ValueError("PR 数据无效") from exc
@@ -216,6 +281,11 @@ def _output(rows: list[dict[str, Any]], as_json: bool, *, terminal_only: bool = 
         if not terminal_only or code in (0, 2, 3):
             codes.add(code)
         if not as_json:
+            if row.get("prior_clean_review"):
+                if status == "ready_to_merge":
+                    message = "CI 通过，沿用前序无意见审查"
+                elif status in ("codex_waiting", "codex_timeout"):
+                    message += "。前序审查无意见，核对变基或微调后可用 --allow-prior-clean-review"
             links = " ".join(f"{f['name']} {f['url']}" for f in row.get("failures", []))
             print(f"#{row['number']} [{status}] {row['head_sha'][:7] or '-'} {message} {links or row['url']}".rstrip())
     if as_json:
@@ -246,7 +316,8 @@ def watch(args: argparse.Namespace, clock=time.monotonic, sleep=time.sleep) -> i
                 rows.append(dict(old, number=pr, status="query_failed", head_sha=old.get("head_sha", ""), url=old.get("url", "")))
                 continue
             since = old.get("ci_green_since") if old.get("head_sha") == data.get("headRefOid") else None
-            row = evaluate_pr(data, ci_green_since=since, now=clock(), codex_timeout=args.codex_timeout)
+            row = evaluate_pr(data, ci_green_since=since, now=clock(), codex_timeout=args.codex_timeout,
+                              allow_prior_clean_review=args.allow_prior_clean_review)
             previous[pr] = row
             rows.append(row)
         done = [RESULTS[row["status"]][0] in (0, 2, 3) for row in rows]
@@ -281,6 +352,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--every", type=float, default=20, help="查询间隔，默认 20 秒")
     parser.add_argument("--timeout", type=float, default=2400, help="总等待时间，默认 2400 秒")
     parser.add_argument("--codex-timeout", type=float, default=1800, help="CI 全绿后等待审查的时间，默认 1800 秒")
+    parser.add_argument("--allow-prior-clean-review", action="store_true",
+                        help="已核对无冲突变基或微调，CI 全绿且本轮未启动时沿用前序无意见审查")
     parser.add_argument("--all", action="store_true", help="等全部 PR 出结果")
     parser.add_argument("--once", action="store_true", help="只查一轮")
     parser.add_argument("--json", action="store_true", help="输出 JSON")

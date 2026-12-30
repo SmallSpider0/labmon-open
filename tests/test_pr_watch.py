@@ -33,8 +33,9 @@ def opinion(sha=HEAD, state="COMMENTED", body="请补测试", login=BOT):
     return dict(comment(body, login), state=state, commit={"oid": sha})
 
 
-def evaluate(since=None, **fields):
-    return watch.evaluate_pr(snapshot(**fields), ci_green_since=since, now=10, codex_timeout=10)
+def evaluate(since=None, *, allow_prior_clean_review=False, **fields):
+    return watch.evaluate_pr(snapshot(**fields), ci_green_since=since, now=10, codex_timeout=10,
+                             allow_prior_clean_review=allow_prior_clean_review)
 
 
 class ReviewTest(SmallTest):
@@ -177,6 +178,13 @@ class ReactionTest(SmallTest):
         failed = GREEN + [{"state": "FAILURE"}]
         self.assertEqual(evaluate(statusCheckRollup=failed, reviews=[opinion()])["status"], "ci_failed")
 
+    def test_request_before_checks(self):
+        checks = [dict(check, startedAt="2026-01-01T00:10:45Z") for check in GREEN]
+        early = request(START, [reaction("2026-01-01T00:10:30Z")])
+        row = evaluate(statusCheckRollup=checks, comments=[early])
+        self.assertEqual(row["status"], "ready_to_merge")
+        self.assertNotIn("prior_clean_review", row)
+
     def test_thumbs_up(self):
         for fields in ({"comments": [request(reactions=[reaction()])]}, {"reactions": [reaction()]},
                        {"comments": [request()], "reactions": [reaction(REQUEST)]}):
@@ -253,6 +261,117 @@ class ReactionTest(SmallTest):
         self.assertEqual(evaluate(**result)["status"], "ready_to_merge")
 
 
+PRIOR = "b" * 40
+RECEIPT = f"<!-- codex-review-receipt {PRIOR[:7]} -->"
+
+
+class PriorReviewTest(SmallTest):
+    def test_clean(self):
+        for fields in (dict(comments=[comment(marker(sha=PRIOR))]), dict(comments=[comment(RECEIPT)]),
+                       dict(reactions=[reaction(OLD)]), dict(comments=[request(OLD, [reaction(START)])]),
+                       dict(comments=[request(OLD, [reaction(LATER)])])):
+            with self.subTest(fields=fields):
+                fields["headCommitTime"] = LATER
+                for since, expected in ((None, "codex_waiting"), (0, "codex_timeout")):
+                    strict = evaluate(since, **fields)
+                    self.assertEqual(strict["status"], expected)
+                    self.assertTrue(strict["prior_clean_review"])
+                    allowed = evaluate(since, allow_prior_clean_review=True, **fields)
+                    self.assertEqual(allowed["status"], "ready_to_merge")
+                    self.assertTrue(allowed["prior_clean_review"])
+                for checks, expected in ((GREEN[:1], "ci_running"), (GREEN + [{"state": "ERROR"}], "ci_failed")):
+                    row = evaluate(0, allow_prior_clean_review=True, statusCheckRollup=checks, **fields)
+                    self.assertEqual(row["status"], expected)
+
+    def test_not_clean(self):
+        clean = comment(marker(sha="ccccccc"))
+        for body in (marker("failed", PRIOR), marker("running", PRIOR), marker(sha=PRIOR, has_any_findings=True),
+                     marker(sha=PRIOR, has_unresolved_findings=True), RECEIPT.replace("-->", "has_any_findings=true -->")):
+            for comments in ([comment(body)], [clean, comment(body)], [comment(clean["body"] + body)]):
+                with self.subTest(comments=comments):
+                    row = evaluate(allow_prior_clean_review=True, comments=comments)
+                    self.assertEqual(row["status"], "codex_waiting")
+                    self.assertNotIn("prior_clean_review", row)
+        for body, review_item in ((marker(sha=PRIOR[:7]), opinion(PRIOR)), (RECEIPT, opinion(PRIOR, body="")),
+                                  (marker(sha=PRIOR), opinion(PRIOR, "CHANGES_REQUESTED"))):
+            row = evaluate(allow_prior_clean_review=True, comments=[comment(body)], reviews=[review_item])
+            self.assertEqual(row["status"], "codex_waiting")
+
+    def test_order(self):
+        clean = dict(comment(marker(sha=PRIOR)), createdAt=START)
+        failed = dict(comment(marker("failed", "ccccccc")), createdAt=REQUEST)
+        for fields in (dict(comments=[failed, clean]), dict(comments=[failed], reactions=[reaction(START)]),
+                       dict(comments=[clean], reviews=[dict(opinion("ccccccc"), submittedAt=REQUEST)]),
+                       dict(comments=[failed, request(OLD, [reaction(START)])]),
+                       dict(reactions=[reaction(START), reaction(REQUEST, "EYES")]),
+                       dict(comments=[comment(RECEIPT, "其他")]), dict(reactions=[reaction(OLD, login="其他")]),
+                       dict(comments=[request(OLD, [reaction(START)], association="NONE")])):
+            with self.subTest(fields=fields):
+                row = evaluate(allow_prior_clean_review=True, headCommitTime=LATER, **fields)
+                self.assertEqual(row["status"], "codex_waiting")
+        row = evaluate(allow_prior_clean_review=True, comments=[clean, dict(failed, createdAt=OLD)])
+        self.assertEqual(row["status"], "ready_to_merge")
+
+    def test_superseded_request_at_skew_boundary(self):
+        early = request(START, [reaction("2026-01-01T00:10:30Z")])
+        row = evaluate(allow_prior_clean_review=True, headCommitTime=REQUEST, comments=[early, request()])
+        self.assertEqual(row["status"], "codex_waiting")
+        self.assertNotIn("prior_clean_review", row)
+
+    def test_inline_review_after_receipt(self):
+        clean = dict(comment(RECEIPT), createdAt=START)
+        for state in ("COMMENTED", "CHANGES_REQUESTED"):
+            with self.subTest(state=state):
+                item = dict(opinion("ccccccc", state, body=""), submittedAt=REQUEST)
+                row = evaluate(allow_prior_clean_review=True, comments=[clean], reviews=[item])
+                self.assertEqual(row["status"], "codex_waiting")
+                self.assertNotIn("prior_clean_review", row)
+        for state in ("APPROVED", "DISMISSED"):
+            item = dict(opinion(PRIOR, state), submittedAt=REQUEST)
+            row = evaluate(allow_prior_clean_review=True, comments=[clean], reviews=[item])
+            self.assertEqual(row["status"], "ready_to_merge")
+        # 同一提交的空正文行内意见不能被更晚到达的同提交回执洗白。
+        same = dict(opinion(PRIOR, "COMMENTED", body=""), submittedAt=START)
+        later_receipt = dict(comment(RECEIPT), createdAt=REQUEST)
+        row = evaluate(allow_prior_clean_review=True, comments=[later_receipt], reviews=[same])
+        self.assertEqual(row["status"], "codex_waiting")
+        self.assertNotIn("prior_clean_review", row)
+
+    def test_clean_after_inline_review(self):
+        for sha, fields in (("ccccccc", dict(comments=[dict(comment(RECEIPT), createdAt=REQUEST)])),
+                            (PRIOR, dict(comments=[dict(comment(marker(sha=PRIOR)), createdAt=REQUEST)])),
+                            (PRIOR, dict(reactions=[reaction(REQUEST)]))):
+            with self.subTest(fields=fields):
+                item = dict(opinion(sha, body=""), submittedAt=START)
+                row = evaluate(allow_prior_clean_review=True, headCommitTime=LATER, reviews=[item], **fields)
+                self.assertEqual(row["status"], "ready_to_merge")
+                self.assertTrue(row["prior_clean_review"])
+
+    def test_parallel_request(self):
+        # 新请审晚于本轮 EYES，不能把正在审查误判为尚未启动。
+        for target in (dict(reactions=[reaction(START, "EYES")]),
+                       dict(comments=[request(START, [reaction(START, "EYES")])])):
+            comments = [comment(RECEIPT), *target.pop("comments", []), request()]
+            row = evaluate(allow_prior_clean_review=True, headCommitTime=START, comments=comments, **target)
+            self.assertEqual(row["status"], "codex_running")
+
+    def test_current_round(self):
+        for fields, expected in ((dict(comments=[comment(marker())]), "ready_to_merge"),
+                                 (dict(comments=[comment(marker("failed"))]), "codex_failed"),
+                                 (dict(comments=[comment(marker(has_any_findings=True))]), "codex_findings"),
+                                 (dict(reviews=[opinion()]), "codex_findings"),
+                                 (dict(comments=[comment(marker("running"))]), "codex_running"),
+                                 (dict(comments=[request(reactions=[reaction(content="EYES")])]), "codex_running"),
+                                 (dict(reactions=[reaction(content="EYES")]), "codex_running")):
+            with self.subTest(fields=fields):
+                fields["comments"] = [comment(RECEIPT), *fields.get("comments", [])]
+                for since in (None, 0):
+                    row = evaluate(since, allow_prior_clean_review=True, headCommitTime=START, **fields)
+                    overdue = since == 0 and expected == "codex_running"
+                    self.assertEqual(row["status"], "codex_timeout" if overdue else expected)
+                    self.assertNotIn("prior_clean_review", row)
+
+
 class WatchTest(SmallTest):
     def invoke(self, args, responses):
         ticks = 0
@@ -272,6 +391,26 @@ class WatchTest(SmallTest):
             with redirect_stdout(out), redirect_stderr(err):
                 code = watch.main(args.split())
         return code, out.getvalue(), err.getvalue(), query.call_args_list
+
+    def test_prior_cli(self):
+        for args, expected, status in (("--once", 4, "codex_waiting"), ("--codex-timeout 0", 3, "codex_timeout"),
+                                       ("--once --allow-prior-clean-review", 0, "ready_to_merge")):
+            with self.subTest(args=args):
+                code, out, _, _ = self.invoke(f"1 {args} --json", [snapshot(comments=[comment(RECEIPT)])])
+                row, = json.loads(out)
+                self.assertEqual((code, row["status"]), (expected, status))
+                self.assertTrue(row["prior_clean_review"])
+                code, out, _, _ = self.invoke(f"1 {args}", [snapshot(comments=[comment(RECEIPT)])])
+                self.assertEqual(code, expected)
+                self.assertIn("沿用前序无意见审查" if code == 0 else "--allow-prior-clean-review", out)
+
+    def test_incomplete_history(self):
+        payload = graphql(snapshot(comments=[comment(RECEIPT)]))
+        payload["data"]["repository"]["pullRequest"]["reviews"]["pageInfo"] = {"hasPreviousPage": True}
+        reply = subprocess.CompletedProcess([], 0, json.dumps(payload))
+        code, out, _, _ = self.invoke("1 --once --allow-prior-clean-review", [reply])
+        self.assertEqual(code, 4)
+        self.assertIn("codex_waiting", out)
 
     def test_review_before_ci(self):
         fields = {"comments": [request(reactions=[reaction()])]}
