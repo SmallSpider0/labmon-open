@@ -1,9 +1,12 @@
-"""全量循环、四层依赖和行数预算的仓库与合成回归。"""
+"""全量循环、四层依赖和文件增长提示的仓库与合成回归。"""
+import io
 import json
 import tempfile
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
-from tests.sizes import SmallTest
+from tests.sizes import LargeTest, SmallTest
 from tools import arch_gate as gate
 
 
@@ -17,8 +20,8 @@ class ArchGateTest(SmallTest):
         self.path.parent.mkdir()
         self.baseline()
 
-    def baseline(self, cycles=(), **limits) -> None:
-        data = {"cycles": cycles, "line_limits": limits}
+    def baseline(self, cycles=()) -> None:
+        data = {"cycles": cycles}
         self.path.write_text(json.dumps(data), encoding="utf-8")
 
     def source(self, name: str, text: str) -> None:
@@ -43,7 +46,7 @@ class ArchGateTest(SmallTest):
         self.assertIn("合并", gate.check(self.root)[0])
         self.source("c.py", "")
         self.assertEqual(gate.check(self.root, update=True), [])
-        self.assertEqual(json.loads(self.path.read_text())["cycles"], [["labmon.a", "labmon.b"]])
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["cycles"], [["labmon.a", "labmon.b"]])
 
     def test_layers(self) -> None:
         self.source("api.py", "from . import serve")
@@ -66,20 +69,39 @@ class ArchGateTest(SmallTest):
             "labmon/infra/db.py:1 infra 禁止依赖 labmon.app",
         ])
 
-    def test_limits_never_increase(self) -> None:
-        self.baseline(**{"labmon/old.py": 800})
-        self.source("old.py", "\n" * 801)
-        self.source("worker/new.py", "\n" * 601)
-        self.assertEqual(gate.check(self.root, update=True), [
-            "labmon/old.py 共 801 行，上限 800 行",
-            "labmon/worker/new.py 共 601 行，上限 600 行",
-        ])
-        self.source("worker/new.py", "\n" * 600)
-        for lines, cap in [(800, 800), (650, 730), (600, None)]:
-            self.source("old.py", "\n" * lines)
-            self.assertEqual(gate.check(self.root, update=True), [])
-            limits = json.loads(self.path.read_text())["line_limits"]
-            self.assertEqual(limits.get("labmon/old.py"), cap)
+    def test_growth_never_blocks_or_writes_caps(self) -> None:
+        old = "work()\n" * 800
+        self.source("old.py", old + "fix()\nsave()\n")
+        self.source("new.py", "work()\n" * 601)
+        with redirect_stdout(io.StringIO()) as out:
+            errors = gate.check(self.root, update=True, previous={"labmon/old.py": old, "labmon/new.py": None})
+        self.assertEqual(errors, [])
+        self.assertNotIn("old.py", out.getvalue())
+        self.assertIn("new.py", out.getvalue())
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), {"cycles": []})
+
+    def test_growth_thresholds(self) -> None:
+        for before, after, warn in [(600, 680, False), (600, 681, True), (1800, 1890, False),
+                                    (1800, 1891, True), (1499, 1500, True), (2999, 3000, True),
+                                    (4999, 5000, True), (5001, 5000, False)]:
+            with self.subTest(before=before, after=after):
+                self.assertEqual(bool(gate.size_hint("a.py", before, after)), warn)
+
+    def test_expanding_existing_cycle_fails(self) -> None:
+        self.baseline([["labmon.a", "labmon.b"]])
+        self.source("a.py", "import labmon.b")
+        self.source("b.py", "import labmon.a, labmon.c")
+        self.source("c.py", "import labmon.b")
+        self.assertEqual(gate.check(self.root), ["新增循环模块：labmon.c"])
+
+    def test_enlarging_baseline_cannot_approve_a_cycle(self) -> None:
+        self.source("a.py", "import labmon.b")
+        self.source("b.py", "import labmon.a")
+        self.baseline([["labmon.a", "labmon.b"]])
+        with patch.object(gate, "resolve_base", return_value="base"), \
+                patch.object(gate, "base_text", return_value='{"cycles": []}'), \
+                patch.object(gate, "changed_sources", return_value={}):
+            self.assertIn("新增循环模块", gate.check(self.root, base_ref="base")[0])
 
     def test_client_imports(self) -> None:
         self.source("serve.py", "")
@@ -102,6 +124,8 @@ class ArchGateTest(SmallTest):
             "客户端顶层导入服务端：labmon.client → labmon.b → labmon.colab_pool.model"])
         self.assertEqual(self.path.read_bytes(), before)
 
+
+class RepositoryArchTest(LargeTest):
     def test_repository(self) -> None:
         errors = gate.check()
         self.assertEqual(errors, [], "\n".join(errors))

@@ -1,4 +1,4 @@
-"""Python pyright（三边界/48 模块）零新增类型报错棘轮与前端 checkJs 零报错硬门禁（Issue #1114，纯标准库）。
+"""Python pyright 零新增类型报错棘轮与前端 checkJs 零报错硬门禁（Issue #1114，纯标准库）。
 
 职责：
 1. `pyright`：执行 `pyright -p pyrightconfig.json --outputjson`，将每条 error 诊断归约为
@@ -26,6 +26,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from tools.gate_base import base_text, resolve_base
 from tools.local_slot_pool import acquire_heavy_node_lock, lower_priority, node_env_with_heap_limit  # noqa: E402
 
 DEFAULT_PYRIGHT_CONFIG = REPO_ROOT / "pyrightconfig.json"
@@ -167,7 +168,11 @@ def fingerprints_to_files_dict(counts: Counter[Fingerprint]) -> dict[str, list[d
 
 def load_pyright_budget(path: Path = DEFAULT_PYRIGHT_BUDGET) -> tuple[Counter[Fingerprint], dict[str, Any]]:
     """读取并校验 pyright 存量基线文件，返回 `(指纹多重集, 原始顶层字典)`。"""
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    return _parse_budget(path.read_text(encoding="utf-8"), path.name)
+
+
+def _parse_budget(text: str, path: str) -> tuple[Counter[Fingerprint], dict[str, Any]]:
+    raw = json.loads(text)
     if not isinstance(raw, dict) or not isinstance(raw.get("files"), dict):
         raise ValueError(f"pyright 基线格式错误：{path}")
     counts: Counter[Fingerprint] = Counter()
@@ -423,6 +428,33 @@ def run_checkjs_gate(
     return 1, f"[checkJs 门禁拦截] {config_path.name} 检测到类型报错（exit={proc.returncode}）：\n{combined}\n"
 
 
+def baseline_errors(repo_root: Path, budget: Counter[Fingerprint], config_path: Path,
+                    base_ref: str | None = None) -> list[str]:
+    """与基准提交比较，防止提交代码时一并扩大预算或让已有模块退出检查。"""
+    if not (repo_root / ".git").exists() and not base_ref:
+        return []
+    base = resolve_base(repo_root, base_ref)
+    if not base:
+        return []
+    rel = "tests/pyright_budget.json"
+    previous, _ = _parse_budget(base_text(repo_root, base, rel), rel)
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    old = json.loads(base_text(repo_root, base, "pyrightconfig.json"))
+    errors = []
+    for item in compare_pyright_budget(budget, previous)["regressions"]:
+        errors.append(f"预算扩大：{item['file']} [{item['scope']}] {item['rule']} +{item['added']}")
+    for path in sorted(set(old["include"]) - set(config["include"])):
+        errors.append(f"覆盖缩减：include 移除 {path}")
+    for key in ("exclude", "ignore"):
+        for pattern in sorted(set(config.get(key, [])) - set(old.get(key, []))):
+            # 只检查已登记路径和祖先目录，不按配置中的通配符递归扫盘。
+            patterns = {pattern, pattern.replace("**/", "")}
+            if any(candidate.match(glob) for path in old["include"]
+                   for candidate in (Path(path), *Path(path).parents) for glob in patterns if glob):
+                errors.append(f"覆盖缩减：{key} 新增 {pattern}")
+    return errors
+
+
 def check_pyright_gate(
     *,
     config_path: Path = DEFAULT_PYRIGHT_CONFIG,
@@ -431,6 +463,7 @@ def check_pyright_gate(
     pyright_bin: str | None = None,
     from_json: Path | None = None,
     update: bool = False,
+    base_ref: str | None = None,
 ) -> tuple[int, str]:
     """执行 pyright 零新增类型报错棘轮检查或刷新基线。"""
     if from_json is not None:
@@ -451,6 +484,13 @@ def check_pyright_gate(
         return 1, f"[pyright 门禁失败] {exc}\n"
 
     ver = str(payload.get("version") or PINNED_PYRIGHT_VERSION)
+    try:
+        budget = actual if update else load_pyright_budget(budget_path)[0]
+        errors = baseline_errors(repo_root, budget, config_path, base_ref)
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+        return 1, f"[pyright 门禁失败] 读取基线失败：{exc}\n"
+    if errors:
+        return 1, "[pyright 门禁拦截] " + "\n".join(errors) + "\n"
     if update:
         try:
             cfg_rel = config_path.resolve().relative_to(repo_root.resolve()).as_posix()
@@ -467,13 +507,6 @@ def check_pyright_gate(
             f"总计 {written['total_errors']} 条错误 / {written['unique_fingerprints']} 条唯一指纹"
             f"（涉及 {len(written['files'])} 个文件）。\n"
         )
-
-    if not budget_path.is_file():
-        return 1, f"[pyright 门禁失败] 缺少基线文件：{budget_path}\n"
-    try:
-        budget, _raw = load_pyright_budget(budget_path)
-    except (OSError, ValueError) as exc:
-        return 1, f"[pyright 门禁失败] 读取基线失败：{exc}\n"
 
     result = compare_pyright_budget(actual, budget)
     text = format_pyright_report(result, details=details, pyright_version=ver)
@@ -500,6 +533,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_all.add_argument("--pyright-config", default=str(DEFAULT_PYRIGHT_CONFIG), help="pyrightconfig.json 路径")
     p_all.add_argument("--pyright-budget", default=str(DEFAULT_PYRIGHT_BUDGET), help="pyright 基线路径")
     p_all.add_argument("--jsconfig", default=str(DEFAULT_JSCONFIG), help="jsconfig.json 路径")
+    for cmd in (p_py, p_all):
+        cmd.add_argument("--base", "--base-ref", help="本地可用的基准分支或提交")
     return parser
 
 
@@ -511,6 +546,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             budget_path=Path(args.budget),
             from_json=Path(args.from_json) if args.from_json else None,
             update=bool(args.update),
+            base_ref=args.base,
         )
         stream = sys.stdout if rc == 0 else sys.stderr
         print(text, end="", file=stream)
@@ -525,6 +561,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     rc_py, text_py = check_pyright_gate(
         config_path=Path(args.pyright_config),
         budget_path=Path(args.pyright_budget),
+        base_ref=args.base,
     )
     print(text_py, end="", file=(sys.stdout if rc_py == 0 else sys.stderr))
     rc_js, text_js = run_checkjs_gate(config_path=Path(args.jsconfig))

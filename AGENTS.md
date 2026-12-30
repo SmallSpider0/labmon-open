@@ -47,7 +47,7 @@ labmon：实验室 GPU 服务器调度与监控，含看板（`labmon serve`）�
   1. **文档五件套**：行为/交互/权限变动核 `docs/workbench.md`、`docs/api.md`、`docs/intro.html`、`help.js`；入口/模块核 `README.md`。
   2. **上游集成单测**：消费 `_host_entry()`、`collect()` 等补真实上游构造器断言（配置/快照等价），不只用 mock dict。
   3. **判定与能力棘轮**：概念判定变动全仓 `/usr/bin/grep` 清残余；主机新功能声明 `FEATURE_NEEDS` 并过 `tests/test_caps_ratchet.py`。
-  4. **测试防膨胀与条件先拆**：继承 `SmallTest`/`MediumTest`/`LargeTest`、单方法 ≤ 60 行、过 `tests/test_suite_ratchet.py`。向 `labmon/` >200 行高嵌套/多职责业务函数增实质逻辑（分支/状态或 ≥ 20 行）先纯拆分；≤ 20 行不增嵌套免拆，平铺/紧耦合增透传可豁免并在 PR 写理由（不机械打 P1）。
+  4. **测试与条件先拆**：继承 `SmallTest`/`MediumTest`/`LargeTest`，单方法 ≤ 60 行，过 `tests/test_suite_ratchet.py`。`labmon/` 新函数超限、存量超限函数加深或明显恶化先拆，见[审查清单](docs/workflow/review.md#审查清单18-条)。文件长度只提示。
 - **报问题与工作流**：实验会话用 `labmon report` 上报，不改 `main`、不绕开。改工作流打 `workflow` 标签并守[`改工作流三条铁律`](docs/dev-workflow.md#改工作流三条铁律)。
 
 ## 审查要点
@@ -67,7 +67,7 @@ labmon：实验室 GPU 服务器调度与监控，含看板（`labmon serve`）�
 2. **不够用就扩展**：加参数或拆共用，只差一条件也合并。
 3. **同提交删旧**：路由/字段/分支/文档/测试一起删；仅补不出来的历史数据暂留兼容并标“何时可删”，登记[`现有的兼容代码`](docs/concepts.md#现有的兼容代码)，动附近代码顺手 `/usr/bin/grep -rn '可删' labmon`。
 4. **前端同理**：双页共用进 `labmon/common.js`，同类文案唯一函数。
-5. **改完自查**：提交前复搜，新复用概念同步补入主表与域子页。
+5. **改完自查**：提交前复搜，新复用概念同步补入主表与域子页。导入图、函数复杂度、文档预算共用[静态门禁入口](docs/concepts/core.md#c252)。
 
 ## 只守真会出事的规则
 

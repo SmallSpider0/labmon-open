@@ -360,3 +360,8 @@
 ### 250. 项目人工介入待办
 
 `escalate.change` 按项目和键登记、定级、消警。`escalate.rows` 统一做过期处理和项目页投影，`Project.once` 调它巡检补推。项目输出目录下的 `.labmon/escalations.json` 独立加锁、原子写入。`_deliver` 只计成功投递，个人开关复用 `push.preferences`，类别、常规回执和免打扰沿用 `service.notify`。见[接口](../api.md#人工介入待办)。
+
+<a id="c252"></a>
+### 252. 静态门禁的导入图、函数复杂度与文档预算
+
+[导入图](../../tools/import_graph.py) 的 `scan_import_graphs` 分开返回顶层和仅延迟导入的边。架构、客户端和池边界共用这份判定。[函数复杂度](../../tools/complexity_gate.py) 的 `measure` 逐函数计分，`compare` 判定增量和豁免。架构、复杂度和类型检查共用 [Git 基准](../../tools/gate_base.py)。文档容量只在 [文档预算表](../../tests/test_doc_budget_ratchet.py) 定义，由 `check_document` 分级处理。

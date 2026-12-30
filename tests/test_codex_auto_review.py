@@ -18,7 +18,6 @@ import tools.codex_auto_review as CAR
 
 REPO = Path(__file__).resolve().parent.parent
 WORKFLOW_FILE = REPO / ".github" / "workflows" / "codex-auto-review.yml"
-AGENTS_FILE = REPO / "AGENTS.md"
 
 
 class FakeGitHubClient:
@@ -1096,29 +1095,6 @@ class TestWorkflowAndDocsContract(SmallTest):
         self.assertIn("CODEX_REVIEW_PAT: ${{ secrets.CODEX_REVIEW_PAT }}", comment_section)
         self.assertIn("EXPECTED_HEAD_SHA: ${{ steps.decide.outputs.head_sha }}", comment_section)
         self.assertIn("GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}", comment_section)
-
-    def test_agents_md_under_20kb_limit(self) -> None:
-        size = AGENTS_FILE.stat().st_size
-        self.assertLessEqual(size, 16000, f"AGENTS.md 字节数 {size} 超过 16000 字节上限")
-
-    def test_workflow_doc_budgets(self) -> None:
-        budgets = {
-            "AGENTS.md": 16000,
-            "docs/concepts.md": 56000,
-            "docs/dev-workflow.md": 14000,
-            "CONTRIBUTING.md": 8000,
-            ".github/pull_request_template.md": 3500,
-        }
-        for rel, limit in budgets.items():
-            size = (REPO / rel).stat().st_size
-            with self.subTest(doc=rel):
-                self.assertLessEqual(size, limit, f"{rel} 字节数 {size} 超过预算 {limit}")
-        for folder, limit in (("docs/workflow", 20000), ("docs/concepts", 80000)):
-            pages = sorted((REPO / folder).glob("*.md"))
-            self.assertTrue(pages, f"{folder} 下应至少有一个子页")
-            for p in pages:
-                with self.subTest(subdoc=str(p.relative_to(REPO))):
-                    self.assertLessEqual(p.stat().st_size, limit, f"{p.name} 超过单子页上限 {limit}")
 
     def test_workflow_docs_no_date_or_issue_archaeology(self) -> None:
         targets = [

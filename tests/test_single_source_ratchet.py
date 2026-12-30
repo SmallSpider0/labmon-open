@@ -364,7 +364,6 @@ class SingleSourceContractTest(SmallTest):
 
     def test_concepts_index_and_domain_docs_in_sync(self):
         main_path = ROOT / "docs" / "concepts.md"
-        self.assertLessEqual(main_path.stat().st_size, 56000, "docs/concepts.md 主索引超出 56 KB 上限")
         main_lines = main_path.read_text(encoding="utf-8").splitlines()
         idx_nums: list[int] = []
         idx_links: dict[int, tuple[str, str]] = {}

@@ -1,16 +1,15 @@
 """统一 Colab 池的导入边界与旧入口覆盖、恢复契约。"""
 from __future__ import annotations
 
-import ast
 from graphlib import TopologicalSorter
 from pathlib import Path
 from unittest import mock
 
 from labmon import colabpool as CLP
 from labmon.colab_pool import attempts, billing, grab, leases, model, pools, provider, views
-from tests import _repo_scan as scan
 from tests.sizes import SmallTest
-from tests.test_arch_ratchet import scan_import_graphs
+from tools import complexity_gate
+from tools.import_graph import scan_context, scan_import_graphs
 
 
 class ColabPoolStructureTest(SmallTest):
@@ -27,13 +26,21 @@ class ColabPoolStructureTest(SmallTest):
                     graph.add(src, dst)
         self.assertIn("labmon.colab_pool.model", tuple(graph.static_order()))
 
-    def test_pool_function_sizes(self) -> None:
+    def test_pool_uses_shared_function_metrics(self) -> None:
+        """真实池函数只按增量管控，验证统一扫描涵盖池子包和新增逻辑。"""
         root = Path(__file__).resolve().parents[1]
-        for path in (root / "labmon" / "colab_pool").glob("*.py"):
-            tree = scan.parse_ast(root, path.relative_to(root).as_posix())
-            for node in ast.walk(tree):
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    self.assertLessEqual(node.end_lineno - node.lineno + 1, 150, f"{path.name} / {node.name}")
+        pool = root / "labmon/colab_pool"
+        scanned = set(scan_context(root).files)
+        self.assertFalse({p.relative_to(root).as_posix() for p in pool.rglob("*.py")} - scanned)
+        rel = "labmon/colab_pool/model.py"
+        source = (root / rel).read_text(encoding="utf-8")
+        self.assertTrue(complexity_gate.measure(source, rel))
+        padding = "\n" + "# 注释\n" * 151
+        self.assertEqual(complexity_gate.compare({rel: source}, {rel: padding + source}), [])
+        extra = "\ndef added(x):\n" + "    if x: return x\n" * 16
+        errors = complexity_gate.compare({rel: source}, {rel: source + extra})
+        self.assertIn(rel, errors[0])
+        self.assertIn(":added ", errors[0])
 
     def test_facade_patches_and_restores_consumers(self) -> None:
         for name, consumers in (

@@ -39,7 +39,7 @@ python3 tests/run.py sim --seeds 20 --steps 8   # 确定性多机模拟
 1. **职责边界**：不平台化实验代码、环境、源码快照/哈希或池内依赖编排（归 [`skills/lab-experiments/SKILL.md`](skills/lab-experiments/SKILL.md)）。
 2. **公开脱敏**：仅用合成数据与离线预览，禁提交真实主机/池/项目/人名/地址/凭据/生产日志/私有报告编号。
 3. **唯一实现与能力声明**：动手前查 [`docs/concepts.md`](docs/concepts.md)，新取代旧同提交删旧；主机新功能在 `labmon/caps.py` `FEATURE_NEEDS` 声明并过 `tests/test_caps_ratchet.py`。
-4. **测试防膨胀与条件先拆**：继承三尺寸基类、单方法 ≤ 60 行、过 `tests/test_suite_ratchet.py`；`labmon/` >200 行高嵌套/多职责业务函数新增实质逻辑先纯拆分（平铺/紧耦合可豁免并写一句理由）。
+4. **测试防膨胀与条件先拆**：继承三尺寸基类、单方法 ≤ 60 行、过 `tests/test_suite_ratchet.py`；`labmon/` 函数按[增量复杂度](docs/workflow/review.md#审查清单18-条)判定是否先拆，豁免须限期登记。
 5. **文档五件套**：可见行为/交互/权限变动核 `docs/workbench.md`、`docs/api.md`、`docs/intro.html`、`labmon/overview_js/help.js`；入口/部署/模块变动核 `README.md`；介绍页图文同更、删旧控长。
 6. **全中文与去 AI 味**：遵循 [`AGENTS.md`「语言」](AGENTS.md#语言)。
 

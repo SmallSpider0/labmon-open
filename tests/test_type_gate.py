@@ -136,6 +136,28 @@ class TypeGateSmallTest(SmallTest):
             self.assertEqual(rc_miss, 2)
             self.assertIn("未找到 pyright", err)
 
+    def test_base_blocks_budget_increase_and_reduced_coverage(self):
+        fp = ("labmon/a.py", "f", "reportReturnType", "错误")
+        previous = Counter({fp: 1})
+        raw = json.dumps(TG.build_pyright_budget_payload(previous))
+        old_cfg = {"include": ["labmon/a.py", "labmon/b.py"]}
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(TG, "resolve_base", return_value="base"), \
+                mock.patch.object(TG, "base_text", side_effect=lambda root, base, path:
+                                  raw if path.endswith("budget.json") else json.dumps(old_cfg)):
+            root = Path(td)
+            cfg = root / "pyrightconfig.json"
+            cfg.write_text(json.dumps(old_cfg), encoding="utf-8")
+            self.assertEqual(TG.baseline_errors(root, Counter(), cfg, "base"), [])
+            for extra in (fp, ("labmon/b.py", "g", "rule", "错误")):
+                errors = TG.baseline_errors(root, previous + Counter({extra: 1}), cfg, "base")
+                self.assertIn("预算扩大", errors[0])
+            for new_cfg in ({"include": ["labmon/a.py"]}, {**old_cfg, "exclude": ["labmon/*.py"]},
+                            {**old_cfg, "ignore": ["labmon"]}, {**old_cfg, "exclude": ["labmon/**/*.py"]}):
+                cfg.write_text(json.dumps(new_cfg), encoding="utf-8")
+                self.assertIn("覆盖缩减", TG.baseline_errors(root, previous, cfg, "base")[0])
+            with mock.patch.object(TG, "resolve_base", return_value=None):
+                self.assertEqual(TG.baseline_errors(root, previous, cfg, "missing"), [])
+
     def test_checkjs_gate_mocked_outcomes(self) -> None:
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, LABMON_TEST_SLOT_POOL_DIR=td):
             cfg = Path(td) / "jsconfig.json"
@@ -161,6 +183,11 @@ class TypeGateSmallTest(SmallTest):
 
 class TypeGateLargeTest(LargeTest):
     """端到端验证 pyright 与前端 checkJs 真实子进程阻断能力（CI 3.11 带 LABMON_REQUIRE_TSC=1 必跑）。"""
+
+    def test_repo_budget_against_base(self):
+        # 完整检出的测试任务也检查一次，覆盖静态检查任务只能浅检出的场景。
+        counts, _ = TG.load_pyright_budget()
+        self.assertEqual(TG.baseline_errors(REPO, counts, TG.DEFAULT_PYRIGHT_CONFIG), [])
 
     def test_real_pyright_blocks_new_type_error_when_available(self) -> None:
         if not TG.resolve_pyright_command():
