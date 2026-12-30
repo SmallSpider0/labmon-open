@@ -1476,7 +1476,7 @@
   "pool_drw_pri_lbl": "Admin scheduling",
   "pool_drw_pri_fair": "Fair share (default)",
   "pool_drw_pri_on": "Admin non-preemptive priority",
-  "pool_drw_pri_hint": "Admin projects prefer this pool. Other joint jobs try standard pools first. If the preferred pool is busy, another pool can run the job. Running jobs continue.",
+  "pool_drw_pri_hint": "Admin projects get first access to free GPUs in this pool. Running jobs continue.",
   "pool_drw_pri_mem_intro": "Select standard members to adjust weights for this pool (default ×1; normalized to 100% across standard members only).",
   "pool_drw_share_lbl": "Fair-share accounting",
   "pool_drw_share_ind": "Isolated",

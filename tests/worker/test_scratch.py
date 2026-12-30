@@ -408,11 +408,11 @@ class JointScratchTest(joint.JointWorkers, LargeTest):
             small.write_status(small.registry(), [], {}, small.policy(), {}, self.now)
             large.peers(self.now, every=0)
             large.assign_pool_holds([r], {}, self.now, pol)
-            reason = large._host_pref_yield(r, large.as_job(r), self.now, pol)
+            reason = large._host_pref_yield(r, large.as_job(r), self.now)
             self.assertEqual(reason is None, occupied)
         s = large.snapshot({})
         for i in range(4):
             def launch(req, cs):
                 s["jobs"].append(self.m.acct_job(large.as_job(req), cs, self.now, None, 16))
-            self.assertIsNone(large.place(dict(r, name=f"task{i}"), s, pol=pol, launch=launch))
+            self.assertIsNone(large.place(dict(r, name=f"task{i}"), s, launch=launch))
         self.assertEqual(len(s["jobs"]), 4)

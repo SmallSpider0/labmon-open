@@ -489,7 +489,7 @@ def fit_list(p, root, jobs, project, hosts):
     行取清单文件里没标完（.done、.failed）、不在哪台跑着的（rows_left）；单列、不分的：前置还没满足的（after= 没跑成功、afterany= 没跑完、等不来、成环，
     同真放行的 dep_block，fit_deps）、有别的行写了依赖等着它的（挪走后等它的何时开始会变，dep_waiters）、gang=、占位任务（#144）。
     主机是 hosts（看板按共用 worker 目录的在用主机给，config.home_peers；不给只看这台），在这台上读它们的 status.json（共享 HOME，不多连 ssh），
-    状态过期的写明没算。联合清单仅试放获授权的主机，按池偏好、卡数和已分车道数排序，判断同单行的 fit（FitHost.open）；
+    状态过期的写明没算。联合清单仅试放获授权的主机，按卡数和已分车道数排序，判断同单行的 fit（FitHost.open）；
     哪台都放不下的到此为止，其余排在后面。只回答此刻放得下多少：怎么拆清单、开不开由实验会话定。"""
     now = _C.time.time()
     if not _P.is_abs_path(root):
@@ -528,7 +528,6 @@ def fit_list(p, root, jobs, project, hosts):
     running, by_host, trial_cache = set(), {}, {}
     limit = q.get("per_host")
     joint = bool(q.get("joint"))
-    pref = joint
     for h in dict.fromkeys(hosts or [p.host]):
         hp = _C.Paths(h)
         if limit and reg and not q.get("shared") and h != reg[0]:
@@ -549,7 +548,6 @@ def fit_list(p, root, jobs, project, hosts):
         if joint:
             if fh.pol.get("pool") != q["_hosts"][h] or consumer_list(st, q, h) is None:
                 continue
-            pref = pref and _P.host_pref_ready(fh.pol, st.get("caps")) and _P.host_pref_ready(st.get("share"), st.get("caps"))
         hit = fh.project_hit(q["project"])
         if hit or (not joint and not limit and not fh.cards):
             skip[h] = "%s：%s" % (h, hit[1] if hit else "看不到 GPU")
@@ -622,7 +620,6 @@ def fit_list(p, root, jobs, project, hosts):
         n, c, _ = left[0]
         ng_need = _Q.job_of(n, c)["ngpu"]
         ordered = _S.eligible_hosts(fhs, ng_need, lambda f: len(f.cards), explain=True,
-                                    joint=pref, policy=lambda f: f.pol, project=q["project"],
                                     tie=lambda f: (len(f.lanes), f.other["running"] + f.other["queued"], f.other["until"] or 0.0))
 
         guarded = []

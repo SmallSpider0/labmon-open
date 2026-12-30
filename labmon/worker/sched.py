@@ -1721,9 +1721,7 @@ def eligible_hosts(hosts, need, count, *, tie=None, repair=None, explain=False, 
         return hosts
 
     def rank(h):
-        pref, cards = _P.host_fit_rank(count(h), need, pol=policy(h) if joint and policy else None,
-                                       project=project, joint=joint)
-        return (pref, not repair(h) if repair else False, cards, tie(h) if tie else 0)
+        return (not repair(h) if repair else False, _P.card_fit_rank(count(h), need), tie(h) if tie else 0)
     return sorted(hosts, key=rank)
 
 
@@ -1778,10 +1776,8 @@ def needs_reservation(r, now, pol):
 
 
 def reservation_hosts(cands, project, policy):
-    """普通联合任务只在没有常规候选时才到管理员优先池排空。即时试放不受限。"""
-    regular = {h: v for h, v in cands.items()
-               if _P.host_fit_rank(0, 0, pol=policy(h), project=project, joint=True)[0] <= 0}
-    return regular or cands
+    """联合推演在全部合格主机中选预约点。"""
+    return cands
 
 
 def pool_reservation(waits, holders):

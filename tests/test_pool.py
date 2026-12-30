@@ -1997,7 +1997,7 @@ member_weights = { testmember = 4 }
             PJ.put_config(pid, f'id = "{pid}"\n', owner=user)
         return {pid: F.share_key(F.account_person(user)) for pid, user in owners.items()}
 
-    def test_joint_preference_uses_all_effective_admins(self):
+    def test_pool_priority_uses_all_effective_admins(self):
         make_token("u2", role="admin")
         PJ.put_config("p2", 'id = "p2"\n', owner="u2")
         owners = self._priority_projects()

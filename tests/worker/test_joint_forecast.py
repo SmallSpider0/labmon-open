@@ -398,7 +398,7 @@ class PlanStabilityTest(SmallTest):
         free = (0, 40)
         rooms = {"a": dict(view(free, free), model="a"), "b": dict(view(free, free, free, (0, 36)), model="b")}
         for duration, limit, priority, expected in ((11, 20, False, "b"), (12, 20, False, "a"),
-                                                    (10, 5, False, "a"), (10, 20, True, "a")):
+                                                    (10, 5, False, "a"), (10, 20, True, "b")):
             def estimate(k, model=None):
                 return {"min": duration if model == "b" else 10, "cut": 15}
             estimate._has_model = True
@@ -458,11 +458,11 @@ class SpilloverTest(SmallTest):
             pools={"B": ledger(policy("B", admin_prio=True, owner_projects=["q"]))},
             host_pool={"a": "A", "b": "B"}, **kw)
 
-    def test_limit_with_shared_usage_and_preference(self):
+    def test_limit_with_shared_usage_and_equal_fit(self):
         scope = dict(pools=["A", "B"], hosts={"A": ["a"], "B": ["b"]}, revision="v1")
-        for project, minutes, want in (("p", 10, "a"), ("p", 11, "b"), ("q", 10, "b")):
+        for project, minutes, want in (("p", 10, "a"), ("p", 11, "b"), ("q", 10, "a"), ("q", 11, "a")):
             jobs = [lane("k", project, [task("x", admit_min=minutes)])]
-            a = policy("A", admin_prio=False, fair_scope=scope, max_job_min=10)
+            a = policy("A", admin_prio=False, fair_scope=scope, max_job_min=10, job_limit_exempt_projects=["q"])
             b = policy("B", admin_prio=True, owner_projects=["q"], fair_scope=scope, max_job_min=20)
             runner = forecast_pool._BacklogRunner(
                 T, jobs, {h: view((0, 40)) for h in "ab"}, pol=a,
@@ -477,17 +477,17 @@ class SpilloverTest(SmallTest):
         for projects in ("pqp", "qpq"):
             lanes = [lane(str(i), p, [task(str(i))]) for i, p in enumerate(projects)]
             runner = self.runner(lanes, [(0, 40)], [(0, 40)], live_ram={"p": 1})
-            for s, p in zip(runner.st, projects):
+            for s in runner.st:
                 x = runner._cand_job(s, s["L"]["jobs"][0], T)
                 got = runner._fit(s, x, T, s["sk"][0])
-                want, old = ("a", "b") if p == "p" else ("b", "a")
-                self.assertEqual(got[0], want)
-                self.assertEqual(runner._prefer_place(x, T, got, (old, (0,), T + 60), False, joint=True)[0], want)
-            self.assertEqual(len(runner.host_order), 2)
+                self.assertEqual(got[0], "a")
+                sticky = runner._fit(s, x, T, s["sk"][0], pref=("b", (0,), T + 60))
+                self.assertEqual(sticky[0], "b")
+            self.assertEqual({tuple(order) for order in runner.host_order.values()}, {("a", "b")})
 
-    def test_preference_before_packing_and_instant_fallback(self):
+    def test_packing_and_instant_fallback(self):
         free = [(0, 40)]
-        for p, a, b, want in (("p", free * 4, free, "a"), ("q", free, free * 4, "b"),
+        for p, a, b, want in (("p", free * 4, free, "b"), ("q", free, free * 4, "a"),
                               ("p", [(5, 40)], free, "b"), ("q", free, [(5, 40)], "a"),
                               ("p", [(0, 2)], free, "b"), ("q", free, [(0, 2)], "a")):
             runner = self.runner([lane("k", p, [task("x")])], a, b)
@@ -496,8 +496,8 @@ class SpilloverTest(SmallTest):
 
     def test_reservation_and_direct_spill(self):
         free, soon = (0, 40), (1, 40)
-        for a, b, want in (([(9, 40), free], [soon, free], "a"),
-                           ([(None, 40), free], [soon, free], "a"),
+        for a, b, want in (([(9, 40), free], [soon, free], "b"),
+                           ([(None, 40), free], [soon, free], "b"),
                            ([free], [soon, free], "b"),
                            ([(9, 40), free], [free, free], None)):
             runner = self.runner([lane("k", "p", [task("pair", ngpu=2)])], a, b)
@@ -508,7 +508,7 @@ class SpilloverTest(SmallTest):
             else:
                 self.assertEqual([(j["host"], j["t0"]) for j in runner.out], [("b", T)])
 
-    def test_reserve_priority_pool_when_regular_misses_cut(self):
+    def test_reserve_only_host_meeting_cut(self):
         lanes = [lane("k", "p", [task("pair", ngpu=2)]),
                  lane("z", "p", [task("fill", dur=30, cut=36)], hosts=("b",))]
         free = (0, 40)
@@ -526,30 +526,22 @@ class SpilloverTest(SmallTest):
         self.assertFalse(runner.H["a"].reserved)
 
     def test_joint_tail_exact_and_non_joint_unchanged(self):
-        for joint, want in (("k", "a"), (None, "b")):
+        for joint in ("k", None):
             jobs = [task(str(i)) for i in range(140)]
             runner = self.runner([dict(lane("k", "p", jobs), joint=joint)], [(0, 40)] * 2, [(0, 40)])
             runner._try_fluid_bl = lambda *args: self.fail("联合推演不能跳步")
             for i in range(len(jobs)):
                 runner._tick(T + i * 600, [].append)
-            self.assertEqual([j["host"] for j in runner.out], [want] * len(jobs))
+            self.assertEqual([j["host"] for j in runner.out], ["b"] * len(jobs))
 
-    def test_scope_and_rank_contract(self):
-        priority = dict(pool="B", admin_prio=True, owner_projects=["p", "q"])
-        standard = dict(pool="A", admin_prio=False)
-        for project in ("p", "q", "r"):
-            def rank(pol, joint=True):
-                return worker.host_fit_rank(4, 1, joint=joint, project=project, pol=pol)
-            self.assertEqual(rank(priority), (-1 if project in ("p", "q") else 1, (0, 4)))
-            self.assertEqual(rank(standard), (0, (0, 4)))
-            self.assertEqual(rank(priority, False), rank(standard))
-            self.assertEqual(rank(dict(owner_projects=["p"])), rank(standard))
-            self.assertEqual(rank(dict(standard, pw={"u": 1})), rank(standard))
-        self.assertEqual(worker.card_fit_rank(1, 2), (1, 1))
-        self.assertEqual(worker.host_fit_rank(1, 0, pol=priority, project="p", joint=True), (-1, (0, 0)))
+    def test_joint_order_is_independent_of_role(self):
         counts = {"a": 4, "b": 2, "c": 2, "d": 1}
-        policies = {"a": standard, "b": priority, "c": standard, "d": priority}
-        for joint, order in ((False, "bca"), (True, "cab")):
+        for owners in ([], ["p"]):
+            policies = {"b": policy("B", admin_prio=True, owner_projects=owners)}
             ordered = sched.eligible_hosts(list(counts), 2, counts.get, policy=policies.get,
-                                           project="r", joint=joint, repair=lambda h: h == "b")
-            self.assertEqual(ordered, list(order))
+                                           project="p", joint=True)
+            self.assertEqual(ordered, list("bca"))
+            self.assertEqual(sched.eligible_hosts(list(counts), 2, counts.get,
+                                                  repair=lambda h: h == "a"), list("abc"))
+        self.assertEqual(worker.card_fit_rank(1, 2), (1, 1))
+        self.assertEqual(worker.card_fit_rank(1, 0), (0, 0))

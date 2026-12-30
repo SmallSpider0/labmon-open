@@ -1290,8 +1290,6 @@
   "feat_gang_cross_host_desc": "跨多台共享盘主机同步起跑与联动终止",
   "feat_joint_claim_label": "联合清单授权",
   "feat_joint_claim_desc": "共有池成员可接收清单级授权，另需 worker 声明联合协议",
-  "feat_pool_host_pref_label": "联合清单选机偏好",
-  "feat_pool_host_pref_desc": "同一登记的消费者均支持时，按项目优先选择执行池",
   "feat_pool_fair_scope_label": "同盘公平份额互通",
   "feat_pool_fair_scope_desc": "共有池成员可互通公平用量，另需组内在用 worker 均声明互通协议",
   "feat_pool_job_limit_label": "单格任务时长上限",

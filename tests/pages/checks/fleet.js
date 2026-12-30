@@ -6255,7 +6255,7 @@ function registerRecoverPolicy(ctx) {
     clean(priHtml, "#1817 管理员优先池卡片与公平份额表");
     has(priHtml, 'data-pool-pri="1"');
     has(priHtml, "管理员优先");
-    has(priHtml, "普通联合任务先用常规池。管理员项目在本池优先，不打断在跑任务。");
+    has(priHtml, "管理员项目在本池优先，不打断在跑任务。");
     const priRank = (priHtml.split('<div class="pm-sec">')[1] || "").split('<div class="pool-res-box">')[0];
     has(priRank, "管理员优先");
     ok(!priRank.includes("×0") && !priRank.includes("Boss：权重"), "成员实时排行不得将优先管理员显示为 ×0：" + priRank);
@@ -6318,7 +6318,7 @@ function registerRecoverPolicy(ctx) {
     has(newDrw, 'data-pl="admin_priority" data-v="0"');
     has(newDrw, 'data-pl="admin_priority" data-v="1"');
     has(newDrw, "公平份额（默认）"); has(newDrw, "管理员非抢占优先");
-    has(newDrw, "管理员项目优先使用本池，普通联合任务先用常规池。首选池忙时可由其他池接单，不打断在跑任务。");
+    has(newDrw, "本池有空卡时优先放行管理员项目，不打断在跑任务。");
     ok(run(A, "PM.form.admin_priority === false"), "新建默认 admin_priority 应为 false");
     ok(!/<select\b/i.test(newDrw), "抽屉不使用原生 <select>");
 

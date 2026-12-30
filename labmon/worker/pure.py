@@ -149,7 +149,6 @@ _JOB_LIMIT_HINT = ("单格准入取声明的 est_min 与%s的最大值。运行�
 JOB_LIMIT_REJECTION = ("任务没有同时满足硬件与单格时长上限的主机，整批未提交。"
                        "缺少时长依据请填写 est_min。" + _JOB_LIMIT_HINT)
 JOINT_CAP = "joint1"
-HOST_PREF_CAP = "hpref1"
 FAIR_SCOPE_CAP = "fair_scope1"
 JOINT_STATE = ".joint-id"
 LEASE_FILE = "labmon_server.json"
@@ -2339,17 +2338,13 @@ def card_fit_rank(host_ngpus, need_ngpu):
 
 
 def host_pref_ready(pol, caps):
-    """旧 worker 全部升级且策略刷新后可删混跑降级。缺省模式不能当作常规池。"""
-    return bool(pol and pol.get("pool") and isinstance(pol.get("admin_prio"), bool)
-                and HOST_PREF_CAP in (caps or ()))
+    """联合推演保留原落点时需能识别执行池。"""
+    return bool(pol and pol.get("pool"))
 
 
 def host_fit_rank(host_ngpus, need_ngpu, *, pol=None, project=None, joint=False):
-    """联合清单按项目选执行池，同档再按单机卡数装箱。"""
-    pref = 0
-    if joint and project and pol and pol.get("pool") and pol.get("admin_prio") is True:
-        pref = -1 if project in (pol.get("owner_projects") or ()) else 1
-    return pref, card_fit_rank(host_ngpus, need_ngpu)
+    """推演按两段键比较原落点，所有池同档。"""
+    return 0, card_fit_rank(host_ngpus, need_ngpu)
 
 
 def shm_small_warn(rootfs, ngpu=None, running=None):
