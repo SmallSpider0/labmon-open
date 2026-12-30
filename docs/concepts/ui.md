@@ -139,7 +139,7 @@
 <a id="c168"></a>
 ### 168. 页面渲染、数据注入、PWA 静态清单图标与带哈希静态资源表
 
-- **唯一实现（全量）**：`web_assets.WebAssets.online_shell` / `render_offline` / `render_login`（`_inline_template`、`_inline_js`、`_i18n_script`、`web_assets._login_common_js`）、`web_assets.WebAssets.static_assets`（`_build_static_assets`、`web_assets._light_minify`、`web_assets._V2_ISLAND_MODULES`）、`web_assets.pwa_manifest`、`web_assets.pwa_icon_png`、`serve._OfflineHTML`、`web_assets.WebAssets.write_page`、`labmon/web_boot.js`（`loadOverviewBootstrap`、`loadProjectBootstrap`、`labmonToLogin`、`readOfflineBootstrapData`）、`web/src/api/client.ts`（`createApiClient`）、`web/src/entries/v2-log.ts`（`window.__LABMON_V2__`）
+- **唯一实现（全量）**：`web_assets.WebAssets.online_shell` / `render_offline` / `render_login`（`_inline_template`、`_inline_js`、`_i18n_script`、`web_assets._login_common_js`）、`web_assets.WebAssets.static_assets`（`_build_static_assets`、`web_assets._light_minify`、`web_assets._V2_ISLAND_MODULES`）、`web_assets.pwa_manifest`、`web_assets.pwa_icon_png`、`serve._OfflineHTML`、`web_assets.WebAssets.write_page`、`labmon/web_boot.js`（`loadOverviewBootstrap`、`loadProjectBootstrap`、`labmonToLogin`、`readOfflineBootstrapData`）、`web/src/api/client.ts`（`createApiClient`）、`web/src/entries/v2-{runtime,log,people,disk,overview}.ts`（`window.__LABMON_V2__`）
 - **口径**：`collect` 保留调用入口。`tools/gen_web_meta.py` 从 `caps.feature_meta()`、`records.REPORT_TRIAGE` 与 `REPORT_PENDING_LABEL`、`push.all_cats_meta()`、`worker.pure.wait_states_meta()` 生成 `web_meta.generated.js`。两页均在 `common.js` 前加载，文件内容计入 UI 版本。模板按 `/*__CSS__*/` 与 `/*__JS:<路径>__*/` 装配（HTTP 按模块和语言独立轻压缩、哈希并缓存 gzip 9）：在线总览（`/`、`/index.html`）与项目页（`/p/<id>/`）均仅下发按语言共享的轻壳，不再内联 `DATA`/`ME`，通过 `<link rel="preload">` 与 `window.__LABMON_BOOT_SCRIPTS__` / `__LABMON_BOOT_LANG__`（项目页另设 `__LABMON_BOOT_MODE__ = "project"`）交由 `web_boot.js` 并发拉取身份与首屏快照（总览拉 `api/me` + `overview.json` 并校验 `admin` 与 `access` 一致；项目页拉 `../../api/me` + `snapshot.json?lite=1` 并客户端设置标题与处理 401/403/404/503），按需补载目标语言词典后按序执行启动脚本；总览其余 10 个重模块与预构建 Vue 3 岛（`web/` 经 Vite 构建至 `labmon/web_dist/*.js` 单文件 IIFE、零 `.map`，由 `web_assets.py` 跳过 `_light_minify` 直接按原始字节算 12 位 sha256 哈希与 gzip 9 并计入 UI 版本，离线单文件与登录页不内联）经 `window.__LABMON_LAZY_MODULES__` 按需懒加载与空闲预热。503 等待页不含账号信息，仅留静态提示与 5 秒自动刷新。两页离线单文件全量内联原文与双语词典，统一改用不可执行的 `#labmon-offline-data`（`ME = null`，零网络请求），注入时 `<` 转义为 `\u003c`；匿名登录页走专用 `render_login`。`web/src/api/client.ts` 与 `web/` 源码不进入 wheel 运行依赖或 worker zipapp（生产零 Node 依赖，由 `tests/test_web_dist_ratchet.py` 与 CI `web-gates` 守门防漂移）。看板由 `serve._OfflineHTML` 串行导出，项目沿用 `collect.project_revisions` 生成的 `content_rev` 与 `collect.ui_version()` 判重，周期见[工作台](../workbench.md)。`labmon/types/*.d.ts` 仅作类型声明与检查，不参与渲染与版本指纹计算。
 
 <a id="c169"></a>
@@ -175,14 +175,14 @@
 <a id="c195"></a>
 ### 195. 全站分段进度条与主机页实测/记账竖标分离
 
-- **唯一实现（全量）**：`segBar`（common.js）；工作台 `seg` / `gpuSegs` / `memSegs` / `resCard`（overview_js/home.js）、`sharedBar` / `lwBar` / `diskBar` / `diskBarSelf` / `workDiskBar`（overview_js/storage.js）、`fbar`（overview_js/fleet.js）、`tallyBar`（overview_js/project.js）、`shareBar` / `personBar`（overview_js/sched.js）、项目页 `.meter`（page.css）
+- **唯一实现（全量）**：`segBar`（common.js）；工作台 `seg`（overview_js/home.js）、`gpuSegs` / `memSegs` / `resCard` / `sharedBar` / `lwBar` / `diskBar` / `diskBarSelf` / `workDiskBar`（overview_js/storage.js）、`fbar`（overview_js/fleet.js）、`tallyBar`（overview_js/project.js）、`shareBar` / `personBar`（overview_js/sched.js）、项目页 `.meter`（page.css）
 - **口径**：**全站分段进度条与主机页实测/记账竖标分离**：全站 `.bar`/`.meter` 统一经 `common.js:segBar` 渲染（过滤空段、内层定宽防总宽漂移、内阴影分隔）；主机页 GPU/内存/CPU 分段条仅画实测占用，记账预留超实测时以 `<b class="acct-mark">` 竖标标在放行口径位置（内存为 `anon + sum(resv)` 不叠页缓存）。
 
 <a id="c196"></a>
 ### 196. GPU 竖柱阵列（组内页）与全站唯一主机卡片
 
 - **唯一实现（全量）**：`gpuTiles`（common.js，供 `fleetGpuTiles` overview_js/fleet.js 唯一调用）；唯一主机卡 `hostCard` + `hostGpuBlock`（overview_js/home.js）
-- **口径**：**GPU 竖柱阵列（组内页）与全站唯一主机卡片**：组内页 GPU 竖柱唯一走 `common.js:gpuTiles`（按卡数三档自适应柱宽）。总览首屏按 7 模块（`HOME_MOD_IDS`）经 `homeModAllowed` 解耦角色许可与数据可用性、按端形态 × 角色提供差异化默认顺序与显隐（`defaultHomePrefs`），并支持轻量分端自定义（`homePrefs:<role>:<name>:<d|m>`，任务时间线/列表与主机紧凑/卡片直接内嵌模块行、拖拽跨断点防护）与跨端关注置顶（`homePins`），安全告警框永远置顶不可隐藏；主机墙默认高密度紧凑条 `hostCompactRow` 并支持一键切卡片复用唯一 `hostCard`；触屏 `:hover` 统一收进 `@media (hover: hover) and (pointer: fine)`。
+- **口径**：**GPU 竖柱阵列（组内页）与全站唯一主机卡片**：组内页 GPU 竖柱唯一走 `common.js:gpuTiles`（按卡数三档自适应柱宽）。总览首屏按 7 模块（`HOME_MOD_IDS`）经 `homeModAllowed` 解耦角色许可与数据可用性、按端形态 × 角色提供差异化默认顺序与显隐（`defaultHomePrefs`），并支持轻量分端自定义（`homePrefs:<role>:<name>:<d|m>`，任务时间线/列表与主机紧凑/卡片直接内嵌模块行、拖拽跨断点防护）与跨端关注置顶（`homePins`），安全告警框永远置顶不可隐藏；在线 `#/` 首屏后由空闲预热首优先加载 `v2-overview`（`web/src/pages/overview/`）无感接管总览页壳、告警区、KPI 概览卡、看板服务健康卡与时间线控制栏（单一视图模型：`homeAlertsModel`/`homeKpiViewModel`/`homeSvcCardModel`/`tlCtlViewModel`/`tasksCardParts`，时间线画布经 `[data-own]` 桥接 `drawTimeline()`，离线单文件复用同源模型渲染）；主机墙默认高密度紧凑条 `hostCompactRow` 并支持一键切卡片复用唯一 `hostCard`；触屏 `:hover` 统一收进 `@media (hover: hover) and (pointer: fine)`。
 
 <a id="c200"></a>
 ### 200. 看板内嵌两层使用说明、按需图文展开与抽屉返回栈
@@ -235,7 +235,7 @@
 <a id="c224"></a>
 ### 224. 前端轻量自绘单选筛选菜单（无原生 `<select>`、无图标叠加、超 8 项自动搜索）
 
-- **唯一实现（全量）**：旧壳 `common.js`（`filterMenuDomId`、`filterMenuQuery`、`filterMenu`、`filterMenuSearch`、`filterMenuKey`、`visualViewBand`、`placePopVert`、`filterMenuPlace`、`filterMenuViewportBind`、`filterMenuFocusOpen`）；Vue 3 岛共享 `web/src/components/FilterMenu.vue`（经 `v2-runtime` 全局 `__LABMON_V2_SHARED__` 供 `v2-log`、`v2-disk` 等岛共用）
+- **唯一实现（全量）**：旧壳 `common.js`（`filterMenuDomId`、`filterMenuQuery`、`filterMenu`、`filterMenuSearch`、`filterMenuKey`、`visualViewBand`、`placePopVert`、`filterMenuPlace`、`filterMenuViewportBind`、`filterMenuFocusOpen`）；Vue 3 岛共享 `web/src/components/FilterMenu.vue`（经 `v2-runtime` 全局 `__LABMON_V2_SHARED__` 供 `v2-log`、`v2-disk`、`v2-overview` 等岛共用）
 - **口径**：**前端轻量自绘单选筛选菜单（无原生 `<select>`、无图标叠加、超 8 项自动搜索）**：工作台记录页（分类、服务器、成员及推送子维度）、项目页（>5 台时间线主机、>5 项任务明细计划项）、共享盘目录归属（`storage.js`）以及动态项超 4 个的公告可见范围（`announce.js`）与共享主机共有池/独立主机选择器（`account.js`）共用 `common.js:filterMenu` 渲染单层可点击选项浮层（带 `aria-haspopup="listbox"`、`aria-expanded`、`role="listbox"`/`role="option"`、`aria-selected`），选项超 8 项自动在浮层顶部附即时搜索框由 `filterMenuSearch` 就地过滤、键盘上下/Home/End/Enter/Esc 由 `filterMenuKey` 统一处理、定位统一走 `visualViewBand` + `filterMenuPlace` + `filterMenuViewportBind` 同时兼容软键盘 `visualViewport` 缩小与窄屏高 iframe 父滚动，彻底消除二级筛选下拉与 macOS/Safari 原生 `<select>` 忽略左内边距导致的图标叠加问题。
 
 <a id="c235"></a>

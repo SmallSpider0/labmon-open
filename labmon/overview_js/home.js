@@ -1267,16 +1267,31 @@ function homeKpiBuildCards(kd) {
   return cards;
 }
 
-function homeKpiCards(kd, curDrw) {
-  const cls = kd.cards.length <= 3 ? "k3" : "k4";
+// 首页 KPI 卡片纯视图模型（在线 Vue 3 与离线单文件共用唯一 homeKpiBuildCards）
+function homeKpiViewModel(kd, curDrw) {
   const openId = curDrw?.k === "kpi" ? curDrw.id : "";
-  return `<div class="kpis ${cls}">` + kd.cards.map(c => {
-    const on = openId === c.id;
-    return `<div class="kpi kpi-go${on ? " on" : ""}" tabindex="0" role="button" data-drw="${esc(DH.kpi(c.id))}" data-hkpi="${esc(c.id)}" aria-haspopup="dialog" aria-expanded="${on ? "true" : "false"}" ${tip(c.tip)}>`
-      + `<div class="k"><span class="kt">${esc(c.title)}</span><span class="kh">${esc(t("member.home_kpi_details_lbl"))}</span></div>`
-      + `<div class="v"${c.valStyle ? ` style="${c.valStyle}"` : ""}>${c.valHtml}</div>`
-      + `<div class="s">${c.subHtml}</div></div>`;
-  }).join("") + `</div>`;
+  return {
+    colsCls: kd.cards.length <= 3 ? "k3" : "k4",
+    openId,
+    cards: kd.cards.map(c => ({
+      id: c.id,
+      title: c.title,
+      valHtml: c.valHtml,
+      valStyle: c.valStyle || "",
+      subHtml: c.subHtml,
+      tip: c.tip || "",
+      href: DH.kpi(c.id),
+      active: openId === c.id,
+    })),
+  };
+}
+function homeKpiCards(kd, curDrw) {
+  const vm = homeKpiViewModel(kd, curDrw);
+  return `<div class="kpis ${vm.colsCls}">` + vm.cards.map(c =>
+    `<div class="kpi kpi-go${c.active ? " on" : ""}" tabindex="0" role="button" data-drw="${esc(c.href)}" data-hkpi="${esc(c.id)}" aria-haspopup="dialog" aria-expanded="${c.active ? "true" : "false"}" ${tip(c.tip)}>`
+    + `<div class="k"><span class="kt">${esc(c.title)}</span><span class="kh">${esc(t("member.home_kpi_details_lbl"))}</span></div>`
+    + `<div class="v"${c.valStyle ? ` style="${c.valStyle}"` : ""}>${c.valHtml}</div>`
+    + `<div class="s">${c.subHtml}</div></div>`).join("") + `</div>`;
 }
 
 // 总览 KPI 右侧明细抽屉（#/kpi/<id>，复用站内唯一 drawer 框架；s 字段统一自动 esc 防 XSS）
@@ -1594,13 +1609,6 @@ function homeKpiDrawer(id, kd = homeKpiData()) {
   return "";
 }
 
-function homeReportNotice(selfView) {
-  if (!LIVE || selfView) return "";
-  const {pending} = reportsSummary();
-  if (!pending) return "";
-  return `<div class="home-rpt-note" id="home-report-notice" role="status">${icon("flag")}<span class="hrn-txt">${t("member.home_rpt_pending", {n: `<b>${pending}</b>`})}</span><a class="hrn-go" href="#/log?view=report&pending=1">${esc(t("member.home_rpt_go"))}</a></div>`;
-}
-
 // 普通用户未接个人独立主机时的轻量引导条（唯一实现，#1259）：复用 storage.js isOwnStandalone、account.js aiOnboardPrompt 与 .push-rec-bar 样式；
 // 仅已登录且有写权限、名下 0 台个人独立主机的普通用户可见（管理员、只读账号、离线快照、已有任意个人本机、点击「暂不提醒」或总览新手首屏态均静默）
 const PERSONAL_HINT_MEM = new Set();
@@ -1735,75 +1743,134 @@ function homeChecklistCard() {
     + `</section>`;
 }
 
-function home(opts = {}, getKpi = null) {
+// 首页告警与顶部安全提示单一模型（在线 v2-overview 与离线单文件共用）
+function homeAlertsModel(kd, svcHidden = false) {
+  const {alerts} = kd;
+  const n = alerts.na ? alerts.items.length : 0;
+  const fleetOnly = (kd.selfView && D.fleet?.scope !== "self" ? [] : (D.fleet?.servers || [])).filter(x => !hostForSrv(x)?.platform_fault);
+  const pend = LIVE && !kd.selfView ? (reportsSummary().pending || 0) : 0;
+  return {
+    na: alerts.na,
+    expanded: !!AL_EXP,
+    items: alerts.na ? alerts.items.map((x, i) => ({html: x.html, hasAct: !!x.hasAct, tier: i >= 5 ? "more" : i >= 3 ? "dsk" : "top"})) : [],
+    toggleMode: n > 5 ? "all" : n > 3 ? "mob" : "",
+    toggleMoreN: Math.max(0, n - 5),
+    toggleMobN: Math.max(0, n - 3),
+    ackErr: ACK_NW_ERR || "",
+    platformFaultHtml: platformFaultNotes([...D.hosts, ...fleetOnly]),
+    reportPending: pend,
+    reportHref: "#/log?view=report&pending=1",
+    svcHidden: svcHidden ? svcHiddenAlertModel() : null,
+  };
+}
+function homeAlertsHtml(am) {
+  let s = "";
+  if (am.na) {
+    const rows = am.items.map(x => `<div class="al-it${x.hasAct ? " al-has-act" : ""}${x.tier === "more" ? " al-more" : x.tier === "dsk" ? " al-dsk" : ""}">${x.html}</div>`).join("");
+    const tgl = am.toggleMode ? `<div class="al-tgl${am.toggleMode === "mob" ? " mob-only" : ""}"><button class="lnk sm" type="button" data-alexp aria-expanded="${am.expanded}">${am.expanded ? esc(t("member.home_al_collapse")) : am.toggleMode === "all" ? `<span class="dsk">${esc(t("member.home_al_expand", {n: am.toggleMoreN}))}</span><span class="mob">${esc(t("member.home_al_expand", {n: am.toggleMobN}))}</span>` : esc(t("member.home_al_expand", {n: am.toggleMobN}))}</button></div>` : "";
+    s += `<div class="alerts${am.expanded ? " al-open" : ""}" id="home-alerts">${rows}${tgl}</div>`;
+  }
+  if (am.ackErr) s += `<div class="rn-err al-ack-err" role="alert">${esc(am.ackErr)}</div>`;
+  s += am.platformFaultHtml;
+  if (am.reportPending > 0) s += `<div class="home-rpt-note" id="home-report-notice" role="status">${icon("flag")}<span class="hrn-txt">${t("member.home_rpt_pending", {n: `<b>${am.reportPending}</b>`})}</span><a class="hrn-go" href="${am.reportHref}">${esc(t("member.home_rpt_go"))}</a></div>`;
+  if (am.svcHidden) s += `<div class="alerts svc-hidden-bar" id="home-svc-alert" role="alert"><div class="al-it svc-hb-row"><span class="svc-hb-msg">${t("member.home_svc_alert_bar", {title: `<b>${esc(am.svcHidden.title)}</b>`, parts: am.svcHidden.parts})}</span><button type="button" class="btn mini-btn" data-hact="svc-show">${esc(t("member.home_svc_show_btn"))}</button></div></div>`;
+  return s;
+}
+function homeRecCard() {
+  const d = [...D.hosts.flatMap(h => (h.done || []).map(r => ({...r, h}))),
+    ...(D.ephemeral_ended || []).flatMap(e => (e.done || []).map(r => ({...r, h: e, hostText: t("member.home_rec_eph_host", {spec: ephemeralSpec(e), state: t(e.releasing ? "member.home_eph_releasing" : "member.home_eph_closed")})})))]
+    .sort((a, b) => b.t1 - a.t1).slice(0, 10);
+  const ovr = D.hosts.flatMap(h => (h.status?.overrides || []).map(o => ({...o, h})))
+    .filter((o, i, a) => !o.global || a.findIndex(x => x.global && x.kind === o.kind && x.target === o.target) === i);
+  return recCard("home", [
+    {id: "done", name: t("member.home_rec_done_tab"), note: d.length ? `${ts(d[0].t1)} ${esc(d[0].name || "")}` : esc(t("member.home_rec_none")), body: () => doneTable(d, true)},
+    {id: "events", name: t("member.home_rec_events_tab"), note: typeof recNote === "function" ? recNote({}, 20) : "", body: () => typeof recSlice === "function" ? recSlice({}, 20) : `<div class="empty">${esc(t("common.loading"))}</div>`},
+    {id: "ovr", name: t("member.home_rec_ovr_tab"), note: ovr.length ? esc(t("member.home_rec_ovr_cnt", {n: ovr.length})) : esc(t("member.home_rec_none")), body: () => typeof ovrTable === "function" ? ovrTable(ovr, true) : `<div class="empty">${esc(t("common.loading"))}</div>`}]);
+}
+function homeOverviewContext(opts = {}, getKpi = null) {
   const {show: showOb, noHost, poolAllReturned, colabPoolN, colabInvN, hasColabCompute} = homeOnboardState();
   const fleetSrvs = D.fleet?.servers || [], fleetN = fleetSrvs.length;
   const optOutN = fleetSrvs.filter(s => s.manage?.opt_out).length;
-  const intro = showOb ? homeOnboardCard({noHost, poolAllReturned, colabPoolN, colabInvN, hasColabCompute, fleetN, optOutN}) : "";
+  const introHtml = showOb ? homeOnboardCard({noHost, poolAllReturned, colabPoolN, colabInvN, hasColabCompute, fleetN, optOutN}) : "";
   const kd = getKpi ? getKpi() : homeKpiData();
-  const {allJobs, allw, waitMeta, alerts} = kd;
-  let alertsHtml = "";
-  if (alerts.na) {
-    const rows = alerts.items.map((x, i) => `<div class="al-it${x.hasAct ? " al-has-act" : ""}${i >= 5 ? " al-more" : i >= 3 ? " al-dsk" : ""}">${x.html}</div>`).join("");
-    let toggle = "";
-    if (alerts.items.length > 3) {
-      const mobOnly = alerts.items.length <= 5 ? " mob-only" : "";
-      const lbl = AL_EXP ? esc(t("member.home_al_collapse"))
-        : alerts.items.length > 5 ? `<span class="dsk">${esc(t("member.home_al_expand", {n: alerts.items.length - 5}))}</span><span class="mob">${esc(t("member.home_al_expand", {n: alerts.items.length - 3}))}</span>`
-        : esc(t("member.home_al_expand", {n: alerts.items.length - 3}));
-      toggle = `<div class="al-tgl${mobOnly}"><button class="lnk sm" type="button" data-alexp aria-expanded="${AL_EXP}">${lbl}</button></div>`;
-    }
-    alertsHtml = `<div class="alerts${AL_EXP ? " al-open" : ""}" id="home-alerts">${rows}${toggle}</div>`;
+  const emptyOnboardOnly = !!(introHtml && !D.hosts.length && !D.projects.length && !(D.pool?.pools?.length));
+  if (emptyOnboardOnly) {
+    return {
+      live: !!LIVE, isAdmin: isAdminView(), emptyOnboardOnly: true, introHtml, checklistHtml: "", personalHintHtml: "",
+      alerts: homeAlertsModel(kd, false), activeOrder: [], alertsAfterKpi: false, allHidden: false, customHref: DH.homeCustom(),
+      kpis: {colsCls: "k4", cards: []}, svc: null, projectsHtml: "", hostsHtml: "", recHtml: "",
+      tasks: {visible: false, title: "", helpHtml: "", headHtml: "", hasTl: false, tlOpen: false, listOpen: false, tlKeyOpen: false, dispMenuHtml: "", listHtml: "", showNoTlEmpty: false, tlCtl: null},
+    };
   }
-  const fleetOnly = (kd.selfView && D.fleet?.scope !== "self" ? [] : (D.fleet?.servers || [])).filter(x => !hostForSrv(x)?.platform_fault);
-  const ackErrHtml = ACK_NW_ERR ? `<div class="rn-err al-ack-err" role="alert">${esc(ACK_NW_ERR)}</div>` : "";
-  const baseSafetyHtml = alertsHtml + ackErrHtml + platformFaultNotes([...D.hosts, ...fleetOnly]) + homeReportNotice(kd.selfView);
-  if (intro && !D.hosts.length && !D.projects.length && !(D.pool?.pools?.length)) return baseSafetyHtml + intro;
   const prefs = homePrefs();
   const effHostMode = opts.hostMode === "card" || opts.hostMode === "compact" ? opts.hostMode : prefs.hostMode;
   const effTlOpen = opts.tlOpen != null ? !!opts.tlOpen : prefs.tlOpen;
   const effTaskListOpen = opts.taskListOpen != null ? !!opts.taskListOpen : prefs.taskListOpen;
   const srcOrder = Array.isArray(opts.order) && opts.order.length ? opts.order : prefs.order;
-  const order = [...new Set([...srcOrder.filter(id => homeModAllowed(id)), ...prefs.order.filter(id => homeModAllowed(id))])];
-  const hidden = new Set(Array.isArray(opts.hidden) ? opts.hidden.filter(id => homeModAllowed(id)) : prefs.hidden);
-  const kpiHtml = homeKpiCards(kd, route().drw);
-  const renderRec = () => {
-    const d = [...D.hosts.flatMap(h => (h.done || []).map(r => ({...r, h}))),      // 刚结束临时实例上跑完的也算，主机列写规格（#677）
-      ...(D.ephemeral_ended || []).flatMap(e => (e.done || []).map(r => ({...r, h: e, hostText: t("member.home_rec_eph_host", {spec: ephemeralSpec(e), state: t(e.releasing ? "member.home_eph_releasing" : "member.home_eph_closed")})})))]
-      .sort((a, b) => b.t1 - a.t1).slice(0, 10);
-    const ovr = D.hosts.flatMap(h => (h.status?.overrides || []).map(o => ({...o, h})))       // 项目级的（global）每台都有一份，只列一次
-      .filter((o, i, a) => !o.global || a.findIndex(x => x.global && x.kind === o.kind && x.target === o.target) === i);
-    return recCard("home", [
-      {id: "done", name: t("member.home_rec_done_tab"), note: d.length ? `${ts(d[0].t1)} ${esc(d[0].name || "")}` : esc(t("member.home_rec_none")), body: () => doneTable(d, true)},
-      {id: "events", name: t("member.home_rec_events_tab"), note: typeof recNote === "function" ? recNote({}, 20) : "", body: () => typeof recSlice === "function" ? recSlice({}, 20) : `<div class="empty">${esc(t("common.loading"))}</div>`},
-      {id: "ovr", name: t("member.home_rec_ovr_tab"), note: ovr.length ? esc(t("member.home_rec_ovr_cnt", {n: ovr.length})) : esc(t("member.home_rec_none")), body: () => typeof ovrTable === "function" ? ovrTable(ovr, true) : `<div class="empty">${esc(t("common.loading"))}</div>`}]);
-  };
-  const renderMod = {
-    kpi: () => kpiHtml,
-    projects: () => projectsSchedCard(),
-    tasks: () => tasksCard(D.hosts, allJobs, allw, true, {tlOpen: effTlOpen, taskListOpen: effTaskListOpen, waitMeta}),
-    hosts: () => homeHostsCard({hostMode: effHostMode}),
-    svc: () => svcCard(),
-    rec: () => renderRec(),
-  };
+  const order = [...new Set([...srcOrder.filter(homeModAllowed), ...prefs.order.filter(homeModAllowed)])];
+  const hidden = new Set(Array.isArray(opts.hidden) ? opts.hidden.filter(homeModAllowed) : prefs.hidden);
   const activeOrder = order.filter(id => !hidden.has(id));
-  const svcAlertHtml = homeModAllowed("svc") && hidden.has("svc") ? svcHiddenAlertBar() : "";
-  const safetyHtml = baseSafetyHtml + svcAlertHtml;
+  const hasMod = new Set(activeOrder);
+  const kpis = hasMod.has("kpi") ? homeKpiViewModel(kd, route().drw) : {colsCls: "k4", openId: "", cards: []};
+  const projectsHtml = hasMod.has("projects") ? projectsSchedCard() : "";
+  const hostsHtml = hasMod.has("hosts") ? homeHostsCard({hostMode: effHostMode}) : "";
+  const svc = hasMod.has("svc") ? homeSvcCardModel() : null;
+  const recHtml = hasMod.has("rec") ? homeRecCard() : "";
+  const tasks = hasMod.has("tasks")
+    ? tasksCardParts(D.hosts, kd.allJobs, kd.allw, true, {tlOpen: effTlOpen, taskListOpen: effTaskListOpen, waitMeta: kd.waitMeta})
+    : ((TLH = null), {visible: false, title: "", helpHtml: "", headHtml: "", hasTl: false, tlOpen: false, listOpen: false, tlKeyOpen: false, dispMenuHtml: "", listHtml: "", showNoTlEmpty: false, tlCtl: null});
+  const shown = (hasMod.has("kpi") && kpis.cards.length) || projectsHtml || tasks.visible || hostsHtml || svc || recHtml;
   const checklistHtml = !showOb ? homeChecklistCard() : "";
-  const personalHintHtml = !showOb && !checklistHtml ? personalHostHintBanner("home", {checkOnboard: true}) : "";
-  const topSlotHtml = safetyHtml + personalHintHtml;
-  const alertsAfterKpi = activeOrder[0] === "kpi";
-  let s = intro + checklistHtml + (topSlotHtml && !alertsAfterKpi ? topSlotHtml : "");
-  let shownMods = 0;
-  for (const id of activeOrder) {
-    const body = renderMod[id]();
+  return {
+    live: !!LIVE, isAdmin: isAdminView(), emptyOnboardOnly: false,
+    introHtml, checklistHtml, personalHintHtml: !showOb && !checklistHtml ? personalHostHintBanner("home", {checkOnboard: true}) : "",
+    alerts: homeAlertsModel(kd, homeModAllowed("svc") && hidden.has("svc")),
+    activeOrder, alertsAfterKpi: activeOrder[0] === "kpi", allHidden: !shown, customHref: DH.homeCustom(),
+    kpis, svc, projectsHtml, hostsHtml, recHtml, tasks,
+  };
+}
+let V2_TL_CTL_CB = null;
+let V2_TL_CTL_SIG = "";
+function buildOverviewHomeBridge() {
+  return {
+    t: (k, p) => t(k, p),
+    lang: () => langResolved(),
+    nav: href => nav(href),
+    toggleAlerts: () => { AL_EXP = !AL_EXP; render(false); },
+    runHomeAction: act => {
+      if (act === "svc-show") homeCustomAct("vis", {id: "svc", on: true});
+      else if (act === "reset-prefs") homeCustomAct("reset", {});
+    },
+    selectTlPool: key => { TL_POOL = key || ""; render(false); if (PENDING) drawTimeline(); },
+    setTlFarMode: mode => { TL_FAR = mode === "detail" ? "detail" : "agg"; drawTimeline(); },
+    toggleTlIdle: () => { ST.set("tlIdle", !ST.get("tlIdle", true)); if (POP?.k === "menu:home-tasks-disp") popClose(); render(false); },
+    drawTimeline: () => drawTimeline(),
+    registerTlCtl: cb => { V2_TL_CTL_CB = typeof cb === "function" ? cb : null; V2_TL_CTL_SIG = ""; },
+    syncTopHeight: () => syncTopHeight(),
+    fitPops: () => fitPops(),
+    hideTip: () => { if (typeof hideTip === "function") hideTip(); },
+    iconSvg: name => icon(name),
+    morphHtml: (el, html) => morphHtml(el, html),
+    onFlush: () => flushV2FocusAndPops("home"),
+  };
+}
+function home(opts = {}, getKpi = null) {
+  const ctx = homeOverviewContext(opts, getKpi);
+  const amHtml = homeAlertsHtml(ctx.alerts);
+  if (ctx.emptyOnboardOnly) return amHtml + ctx.introHtml;
+  const topSlot = amHtml + ctx.personalHintHtml;
+  const modHtml = id => id === "kpi" ? (ctx.kpis.cards.length ? homeKpiCards({cards: ctx.kpis.cards}, route().drw) : "")
+    : id === "projects" ? ctx.projectsHtml : id === "tasks" ? (ctx.tasks.visible ? tasksCardFromParts(ctx.tasks) : "")
+    : id === "hosts" ? ctx.hostsHtml : id === "svc" ? svcCardFromModel(ctx.svc) : ctx.recHtml;
+  let s = ctx.introHtml + ctx.checklistHtml + (topSlot && !ctx.alertsAfterKpi ? topSlot : "");
+  for (const id of ctx.activeOrder) {
+    const body = modHtml(id);
     if (!body) continue;
-    shownMods++;
     s += `<section class="home-mod" id="hmod-${id}" data-hmod="${id}">${body}</section>`;
-    if (id === "kpi" && topSlotHtml && alertsAfterKpi) s += topSlotHtml;
+    if (id === "kpi" && topSlot && ctx.alertsAfterKpi) s += topSlot;
   }
-  if (!shownMods) {
-    s += `<div class="card home-all-hidden"><div class="empty">${esc(t("member.home_all_hidden"))}<div class="row wrap" style="justify-content:center;gap:8px;margin-top:8px"><button type="button" class="btn pri mini-btn" data-drw="${esc(DH.homeCustom())}">${esc(t("member.home_custom_btn"))}</button><button type="button" class="btn mini-btn" data-hact="reset-prefs">${esc(t("member.home_reset_prefs"))}</button></div></div></div>`;
+  if (ctx.allHidden) {
+    s += `<div class="card home-all-hidden"><div class="empty">${esc(t("member.home_all_hidden"))}<div class="row wrap" style="justify-content:center;gap:8px;margin-top:8px"><button type="button" class="btn pri mini-btn" data-drw="${esc(ctx.customHref)}">${esc(t("member.home_custom_btn"))}</button><button type="button" class="btn mini-btn" data-hact="reset-prefs">${esc(t("member.home_reset_prefs"))}</button></div></div></div>`;
   }
   return s;
 }
@@ -1817,16 +1884,14 @@ function svcAlertState(V = D.hostcheck, now = D.generated) {
   const inMaint = !!(V.maint && V.maint > now);
   return {warns, errs, old, inMaint, hasAlert: warns.length > 0 || errs.length > 0 || old};
 }
-function svcHiddenAlertBar() {
-  if (!homeModAllowed("svc")) return "";
+function svcHiddenAlertModel() {
+  if (!homeModAllowed("svc")) return null;
   const V = D.hostcheck, st = svcAlertState(V, D.generated);
-  if (!st || !st.hasAlert) return "";
-  const parts = [
-    ...st.warns.map(m => esc(m)),
-    ...st.errs.map(x => esc(x.msg)),
-    ...(st.old ? [esc(t("member.home_svc_stale", {ts: tsNear(V.t)}))] : []),
-  ];
-  return `<div class="alerts svc-hidden-bar" id="home-svc-alert" role="alert"><div class="al-it svc-hb-row"><span class="svc-hb-msg">${t("member.home_svc_alert_bar", {title: `<b>${esc(t("member.home_svc_alert_title"))}</b>`, parts: parts.join("；")})}</span><button type="button" class="btn mini-btn" data-hact="svc-show">${esc(t("member.home_svc_show_btn"))}</button></div></div>`;
+  if (!st || !st.hasAlert) return null;
+  return {
+    title: t("member.home_svc_alert_title"),
+    parts: [...st.warns.map(esc), ...st.errs.map(x => esc(x.msg)), ...(st.old ? [esc(t("member.home_svc_stale", {ts: tsNear(V.t)}))] : [])].join("；"),
+  };
 }
 // 总览页轻量自定义抽屉（#/home/custom，#790、#1121）：模块显隐、排序与内嵌子选项（tasks 时间线/列表开关、hosts 紧凑/卡片切换）、关注置顶管理与恢复本端默认
 function homeCustomDrawer() {
@@ -1954,52 +2019,65 @@ sortBind({handle: ".hcust-hd[data-hsort]", row: ".hcust-row[data-hmod-row]", cov
 
 // 看板服务小卡（#166）：看板服务跑在 WSL 里时，体检所在的 Windows 机与 WSL（快照的 hostcheck，hostcheck.view）；不是 WSL 时没有这张卡。
 // 一格一项，提醒成立（V.warn 的 key）的那格染色，下面逐条列提醒原文（与推到手机的同一句）；门槛取 V.lim，不另写一份；计划维护中（V.maint，#165）格子上面一行说明
-function svcCard() {
-  if (!homeModAllowed("svc")) return "";
+// 看板服务小卡单一模型（在线 Vue 3 与离线单文件共用）
+function homeSvcCardModel() {
+  if (!homeModAllowed("svc")) return null;
   const V = D.hostcheck;
-  if (!V) return "";
+  if (!V) return null;
+  const title = t("member.home_svc_title");
+  if (!V.t) return {state: "empty", title, roleLabel: "", sumBitsHtml: "", howTip: "", badgeText: "", badgeCls: "", expand: false, inMaint: false, maintText: "", tiles: [], warns: [], errs: []};
   const now = D.generated, L = V.lim || {}, W = V.warn || {}, nw = Object.keys(W).length;
   const dot = c => `<span class="cdot" style="background:var(--${c})"></span>`;
-  const tile = (k, v, sub, keys, tp, cls = "") => {
+  const mk = (key, k, v, s, keys, tipTxt = "", cls = "") => {
     const hit = keys.some(x => W[x]);
-    return `<div class="svc-t${hit ? " hit" : ""}${cls ? " " + cls : ""}" ${tp ? tip(tp) : ""}><div class="k">${dot(hit ? "warn" : cls === "off" ? "faint" : "ok")}${k}</div>`
-      + `<div class="v">${v}</div><div class="s">${sub || "&nbsp;"}</div></div>`;
+    return {key, kHtml: `${dot(hit ? "warn" : cls === "off" ? "faint" : "ok")}${k}`, vHtml: v, sHtml: s, hit, cls, tip: tipTxt};
   };
   const gib = mb => mb == null ? "—" : `${mb2g(mb)}<small>GiB</small>`;
-  if (!V.t) return `<div class="card"><div class="chd"><b>${esc(t("member.home_svc_title"))}</b><span class="sm mut">${esc(t("member.home_svc_not_checked"))}</span></div></div>`;
   const u = V.updates || {}, ul = u.list, sec = (ul || []).filter(x => x.sec).length, au = V.au, tn = V.tunnel || {}, wm = V.win_mem || {}, sm = V.wsl_mem || {};
   const src = t(u.src === "task" ? "member.home_svc_src_task" : "member.home_svc_src_offline");
   const pause = V.pause_until && V.pause_until > now ? V.pause_until : null;
   const tnMap = {active: t("member.home_svc_tn_active"), down: t("member.home_svc_tn_down"), none: t("member.home_svc_tn_none"), unknown: "—"};
   const tiles = [
-    tile(esc(t("member.home_svc_tile_uptime")), V.boot ? dur(now - V.boot) : "—", V.boot ? esc(t("member.home_since_ts", {ts: ts(V.boot)})) : "", ["uptime"], t("member.home_svc_uptime_tip", {d: L.uptime_d})),
-    tile(esc(t("member.home_svc_tile_reboot")), esc(V.reboot_risk ? t("member.home_svc_reboot_risk") : V.reboot ? t("member.home_svc_reboot_yes") : V.boot ? t("member.home_svc_reboot_no") : "—"), esc(V.reboot ? t("member.home_svc_reboot_waited", {dur: dur(now - V.reboot)}) : V.reboot_risk ? t("member.home_svc_reboot_auto") : t("member.home_svc_reboot_none")), ["reboot", "reboot_risk"], t("member.home_svc_reboot_tip", {dur: dur(L.reboot_s)})),
-    tile(esc(t("member.home_svc_tile_updates")), ul == null ? "—" : ul.length ? t("member.home_svc_updates_cnt", {n: ul.length, open: "<small>", close: "</small>"}) : esc(t("member.home_rec_none")), esc(u.err && ul == null ? t("member.home_svc_no_read") : ul && ul.length ? (sec ? t("member.home_svc_sec_updates", {n: sec}) : t("member.home_svc_no_sec_updates")) : u.at ? `${src} ${tsNear(u.at)}` : ""),
+    mk("uptime", esc(t("member.home_svc_tile_uptime")), V.boot ? dur(now - V.boot) : "—", V.boot ? esc(t("member.home_since_ts", {ts: ts(V.boot)})) : "", ["uptime"], t("member.home_svc_uptime_tip", {d: L.uptime_d})),
+    mk("reboot", esc(t("member.home_svc_tile_reboot")), esc(V.reboot_risk ? t("member.home_svc_reboot_risk") : V.reboot ? t("member.home_svc_reboot_yes") : V.boot ? t("member.home_svc_reboot_no") : "—"), esc(V.reboot ? t("member.home_svc_reboot_waited", {dur: dur(now - V.reboot)}) : V.reboot_risk ? t("member.home_svc_reboot_auto") : t("member.home_svc_reboot_none")), ["reboot", "reboot_risk"], t("member.home_svc_reboot_tip", {dur: dur(L.reboot_s)})),
+    mk("updates", esc(t("member.home_svc_tile_updates")), ul == null ? "—" : ul.length ? t("member.home_svc_updates_cnt", {n: ul.length, open: "<small>", close: "</small>"}) : esc(t("member.home_rec_none")), esc(u.err && ul == null ? t("member.home_svc_no_read") : ul && ul.length ? (sec ? t("member.home_svc_sec_updates", {n: sec}) : t("member.home_svc_no_sec_updates")) : u.at ? `${src} ${tsNear(u.at)}` : ""),
       ["updates"], [t("member.home_svc_updates_tip_head", {src, at: u.at ? ` ${ts(u.at)}` : "", sec: dur(L.sec_s), any: dur(L.any_s)}), ...(ul || []).map(x => `${x.sec ? t("member.home_svc_sec_prefix") : ""}${x.title}${x.since ? t("member.home_svc_hung_paren", {dur: dur(now - x.since)}) : ""}`),
         u.err ? t("member.home_svc_upd_err_line", {err: u.err}) : ""].filter(Boolean).join("\n")),
-    tile(esc(t("member.home_svc_tile_au")), esc(au ? (au.manual ? t("member.home_svc_au_manual") : t("member.home_svc_au_auto")) : "—"), pause ? esc(t("member.home_svc_pause_until", {md: tsMD(pause)})) : au ? esc(au.text) : "", ["pause", "pause_expired"],
+    mk("au", esc(t("member.home_svc_tile_au")), esc(au ? (au.manual ? t("member.home_svc_au_manual") : t("member.home_svc_au_auto")) : "—"), pause ? esc(t("member.home_svc_pause_until", {md: tsMD(pause)})) : au ? esc(au.text) : "", ["pause", "pause_expired"],
       [au ? (au.manual ? au.text : t("member.home_svc_au_auto_tip", {text: au.text})) : "", pause ? t("member.home_svc_pause_tip", {ts: ts(pause), dur: dur(L.pause_s)}) : ""].filter(Boolean).join("\n"), au && !au.manual ? "cau subhit" : "subhit"),
-    tile(esc(t("member.home_svc_tile_win_mem")), gib(wm.free), wm.total ? esc(t("member.home_svc_win_mem_sub", {tot: mb2g(wm.total)})) : "", ["win_mem"], t("member.home_svc_win_mem_tip", {mb: mb2g(L.win_free_mb), dur: dur(L.low_s)})),
-    tile(esc(t("member.home_svc_tile_wsl_mem")), gib(sm.avail), sm.total ? esc(t("member.home_svc_wsl_mem_sub", {tot: mb2g(sm.total), oom: V.oom?.n ? t("member.home_svc_oom_cnt", {n: V.oom.n}) : ""})) : "", ["wsl_mem", "oom"],
+    mk("win_mem", esc(t("member.home_svc_tile_win_mem")), gib(wm.free), wm.total ? esc(t("member.home_svc_win_mem_sub", {tot: mb2g(wm.total)})) : "", ["win_mem"], t("member.home_svc_win_mem_tip", {mb: mb2g(L.win_free_mb), dur: dur(L.low_s)})),
+    mk("wsl_mem", esc(t("member.home_svc_tile_wsl_mem")), gib(sm.avail), sm.total ? esc(t("member.home_svc_wsl_mem_sub", {tot: mb2g(sm.total), oom: V.oom?.n ? t("member.home_svc_oom_cnt", {n: V.oom.n}) : ""})) : "", ["wsl_mem", "oom"],
       t("member.home_svc_wsl_mem_tip", {pct: Math.round(L.wsl_frac * 100), dur: dur(L.low_s), oomDur: dur(L.oom_s)}) + (V.oom?.last ? t("member.home_svc_oom_last", {ts: ts(V.oom.last)}) : "")),
-    tile(esc(t("member.home_svc_tile_rss")), V.rss == null ? "—" : V.rss < 1024 ? `${Math.round(V.rss)}<small>MiB</small>` : gib(V.rss), esc(t("member.home_svc_rss_sub")), ["rss"], t("member.home_svc_rss_tip", {mb: mb2g(L.rss_mb)})),
-    tile(esc(t("member.home_svc_tile_tunnel")), esc(tnMap[tn.state] || "—"),
+    mk("rss", esc(t("member.home_svc_tile_rss")), V.rss == null ? "—" : V.rss < 1024 ? `${Math.round(V.rss)}<small>MiB</small>` : gib(V.rss), esc(t("member.home_svc_rss_sub")), ["rss"], t("member.home_svc_rss_tip", {mb: mb2g(L.rss_mb)})),
+    mk("tunnel", esc(t("member.home_svc_tile_tunnel")), esc(tnMap[tn.state] || "—"),
       esc(tn.state === "down" && tn.since ? t("member.home_svc_tn_down_sub", {dur: dur(now - tn.since)}) : tn.state === "none" ? t("member.home_svc_tn_none_sub") : tn.state === "active" ? t("member.home_svc_tn_active_sub") : ""),
       ["tunnel"], t("member.home_svc_tn_tip", {unit: tn.unit || "", dur: dur(L.tunnel_s)}), tn.state === "none" ? "off" : "")];
-  const how = t("member.home_svc_how", {tick: dur(V.tick), upd: dur(V.upd_every), d0: V.day[0], d1: V.day[1]});
-  const st = svcAlertState(V, now), old = st.old, inMaint = st.inMaint;
-  const errs = st.errs.map(x => `<div class="mut">${esc(x.msg)}</div>`);
-  const expand = st.hasAlert || inMaint;
-  const sumBits = [V.name ? esc(V.name) : "", "Windows + WSL", old ? `<span style="color:var(--warn)">${esc(t("member.home_svc_stale", {ts: tsNear(V.t)}))}</span>` : esc(t("member.home_svc_checked_at", {ts: tsNear(V.t)}))].filter(Boolean).join(" · ");
-  const statusBadge = nw ? `<span class="badge b-warn">${esc(t("member.home_svc_warn_cnt", {n: nw}))}</span>` : inMaint ? `<span class="badge b-acc">${esc(t("member.home_svc_maint_badge"))}</span>` : `<span class="badge b-ok">${esc(t("member.home_svc_ok_badge"))}</span>`;
-  return `<div class="card"><details class="dfold svc-fold"${expand ? " open" : ""}><summary class="chd wrap svc-sum"><b>${esc(t("member.home_svc_title"))}</b><span class="sm mut">${sumBits} <span class="ii" ${tip(how)}>ⓘ</span></span>`
-    + `${V.role ? `<span class="badge b-mute">${esc(t(V.role === "primary" ? "member.home_svc_role_primary" : "member.home_svc_role_standby"))}</span>` : ""}<span class="sp"></span>${statusBadge}</summary>`
-    + `<div class="svc-body">`
-    + (inMaint ? `<div class="svc-m sm">${esc(t("member.home_svc_maint_bar", {ts: tsNear(V.maint)}))}</div>` : "")
-    + `<div class="svc">${tiles.join("")}</div>`
-    + (nw || errs.length ? `<div class="svc-w">${Object.values(W).map(m => `<div class="w">⚠ ${esc(m)}</div>`).join("")}${errs.join("")}</div>` : "")
-    + `</div></details></div>`;
+  const st = svcAlertState(V, now);
+  return {
+    state: "ready", title,
+    roleLabel: V.role ? t(V.role === "primary" ? "member.home_svc_role_primary" : "member.home_svc_role_standby") : "",
+    sumBitsHtml: [V.name ? esc(V.name) : "", "Windows + WSL", st.old ? `<span style="color:var(--warn)">${esc(t("member.home_svc_stale", {ts: tsNear(V.t)}))}</span>` : esc(t("member.home_svc_checked_at", {ts: tsNear(V.t)}))].filter(Boolean).join(" · "),
+    howTip: t("member.home_svc_how", {tick: dur(V.tick), upd: dur(V.upd_every), d0: V.day[0], d1: V.day[1]}),
+    badgeText: nw ? t("member.home_svc_warn_cnt", {n: nw}) : st.inMaint ? t("member.home_svc_maint_badge") : t("member.home_svc_ok_badge"),
+    badgeCls: nw ? "b-warn" : st.inMaint ? "b-acc" : "b-ok",
+    expand: st.hasAlert || st.inMaint,
+    inMaint: st.inMaint,
+    maintText: st.inMaint ? t("member.home_svc_maint_bar", {ts: tsNear(V.maint)}) : "",
+    tiles,
+    warns: Object.values(W),
+    errs: st.errs.map(x => x.msg),
+  };
 }
+function svcCardFromModel(m) {
+  if (!m) return "";
+  if (m.state === "empty") return `<div class="card"><div class="chd"><b>${esc(m.title)}</b><span class="sm mut">${esc(t("member.home_svc_not_checked"))}</span></div></div>`;
+  const tiles = m.tiles.map(x => `<div class="svc-t${x.hit ? " hit" : ""}${x.cls ? " " + x.cls : ""}" ${x.tip ? tip(x.tip) : ""}><div class="k">${x.kHtml}</div><div class="v">${x.vHtml}</div><div class="s">${x.sHtml || "&nbsp;"}</div></div>`).join("");
+  return `<div class="card"><details class="dfold svc-fold"${m.expand ? " open" : ""}><summary class="chd wrap svc-sum"><b>${esc(m.title)}</b><span class="sm mut">${m.sumBitsHtml} <span class="ii" ${tip(m.howTip)}>ⓘ</span></span>`
+    + `${m.roleLabel ? `<span class="badge b-mute">${esc(m.roleLabel)}</span>` : ""}<span class="sp"></span><span class="badge ${m.badgeCls}">${esc(m.badgeText)}</span></summary>`
+    + `<div class="svc-body">${m.inMaint ? `<div class="svc-m sm">${esc(m.maintText)}</div>` : ""}<div class="svc">${tiles}</div>`
+    + `${m.warns.length || m.errs.length ? `<div class="svc-w">${m.warns.map(w => `<div class="w">⚠ ${esc(w)}</div>`).join("")}${m.errs.map(e => `<div class="mut">${esc(e)}</div>`).join("")}</div>` : ""}</div></details></div>`;
+}
+function svcCard() { return svcCardFromModel(homeSvcCardModel()); }
 // worker 推演（status.plan）：各车道的任务何时开始结束。planEnd 是这台最晚的结束；stuckWhy 是等待中的任务排不上的原因（它那条车道的 stuck：队列按目录与清单认，单元按项目）
 // 共享清单（l.shared，#581）的积压只记在池里那台推演机的推演里、由哪台认领还不定：全局与项目的“全部跑完”照算一次，按主机算（租期）时只算本机在跑的
 // laneEnd 是一条车道最晚的结束（own：共享清单只算在跑的）：/overview.json 的车道带汇总 end、jobs 只留在跑的行（users._lite_plan_todo，#603）；离线导出是全量、按行算
@@ -2226,20 +2304,38 @@ function tlVisibleState(hs, showHost) {
 }
 // 任务卡（总览与主机页共用）：占用时间线 + 运行中 + 等待中（没有在等的就只在标题里写 0）；
 // 总览顶栏收敛为：运行/等待精简计数 + 时间窗分段 .seg + 轻量「显示 ▾」（用 popMenu 收纳时间线/列表/隐藏空闲卡）
-function tasksCard(hs, jobs, allw, showHost, opts = {}) {
+function tlCtlViewModel(o) {
+  const poolGroups = o.showPoolFilter ? o.pGroups.map(g => ({key: o.grpKey(g), label: g.label})) : [];
+  const sig = `${o.showHost ? 1 : 0}|${o.showPoolFilter ? 1 : 0}|${o.pool}|${o.hasFarPlan ? 1 : 0}|${o.tlFar}|${o.canHideIdle ? 1 : 0}|${o.hideIdle ? 1 : 0}|${o.idleCount}|${o.hiddenIdle}|${poolGroups.map(g => `${g.key}:${g.label}`).join(",")}|${o.occHintHtml}`;
+  return {sig, showHost: !!o.showHost, showPoolFilter: !!o.showPoolFilter, poolGroups, pool: o.pool || "", hasFarPlan: !!o.hasFarPlan, tlFar: o.tlFar === "detail" ? "detail" : "agg", canHideIdle: !!o.canHideIdle, hideIdle: !!o.hideIdle, idleCount: o.idleCount || 0, hiddenIdle: o.hiddenIdle || 0, occHintHtml: o.occHintHtml || ""};
+}
+function tlCtlHtml(vm) {
+  const pflt = vm.showPoolFilter
+    ? `<div class="seg" role="group" aria-label="${esc(t("member.home_tl_pool_filter_aria"))}"><button type="button" data-tlpool="" class="${!vm.pool ? "on" : ""}">${esc(t("member.home_log_days_all"))}</button>`
+      + vm.poolGroups.map(g => `<button type="button" data-tlpool="${esc(g.key)}" class="${vm.pool === g.key ? "on" : ""}">${esc(g.label)}</button>`).join("") + `</div>` : "";
+  const farSeg = vm.hasFarPlan
+    ? `<div class="seg tl-far-seg" role="group" aria-label="${esc(t("member.home_tl_far_aria"))}">`
+      + `<button type="button" data-tl-far-mode="agg" class="${vm.tlFar !== "detail" ? "on" : ""}" aria-pressed="${vm.tlFar !== "detail"}">${esc(t("member.home_tl_far_agg"))}</button>`
+      + `<button type="button" data-tl-far-mode="detail" class="${vm.tlFar === "detail" ? "on" : ""}" aria-pressed="${vm.tlFar === "detail"}">${esc(t("member.home_tl_far_detail"))}</button></div>` : "";
+  const idleBtn = !vm.showHost && vm.canHideIdle && vm.idleCount > 0
+    ? (vm.hideIdle ? `<button type="button" class="lnk sm" data-tlidle aria-pressed="true">${esc(t("member.home_tl_idle_hidden_btn", {n: vm.hiddenIdle}))}</button>`
+      : `<button type="button" class="lnk sm" data-tlidle aria-pressed="false">${esc(t("member.home_tl_idle_hide_btn", {n: vm.idleCount}))}</button>`)
+    : vm.showHost && vm.canHideIdle && vm.hideIdle && vm.hiddenIdle > 0
+    ? `<span class="sm mut">${esc(t("member.home_tl_idle_hidden_note", {n: vm.hiddenIdle}))}</span>` : "";
+  return pflt + farSeg + idleBtn + vm.occHintHtml;
+}
+function tasksCardParts(hs, jobs, allw, showHost, opts = {}) {
   const tlOpen = !showHost ? true : (opts.tlOpen != null ? !!opts.tlOpen : homeTlOpen());
   const listOpen = !showHost ? true : (opts.taskListOpen != null ? !!opts.taskListOpen : homeTaskListOpen());
   if (showHost && !tlOpen && !listOpen) {
     TLH = null;
-    return "";
+    return {visible: false, title: "", helpHtml: "", headHtml: "", hasTl: false, tlOpen, listOpen, tlKeyOpen: false, dispMenuHtml: "", listHtml: "", showNoTlEmpty: false, tlCtl: null};
   }
-  // 队列只数有待办的（含算力池去重共享清单）；清单跑空了的（项目暂时没实验）不算，免得别人以为有人在抢卡
   const {active: qn, empty: qe} = countTaskQueues(hs, showHost);
   const waits = allw.filter(isWaitTask);
   const waitMeta = opts.waitMeta || null;
   const waitTotal = waitMeta ? waitMeta.waitTotal : waits.length;
   const waitOmitted = waitMeta ? (waitMeta.omitted || 0) : 0;
-  // 全部跑完：推演里最晚的结束；排到租期之后的主机标红，推演里排不上的车道单独写
   const end = Math.max(0, ...hs.map(h => planEnd(h))), late = hs.filter(h => h.lease_end && planEnd(h, true) > h.lease_end), prep = hs.some(h => planPrep(h));
   const visPoolsAll = showHost ? (D.pool?.pools || []) : [];
   const {warn: stuckWarn, horizon: stuckHorizon} = splitTimelineStuck(collectTimelineStuck(hs, visPoolsAll, {selfOnly: !!(showHost && LIVE && ME)}));
@@ -2248,7 +2344,7 @@ function tasksCard(hs, jobs, allw, showHost, opts = {}) {
   const endTip = prep ? t("member.home_tk_end_prep", {prep: prepEnd(), late: late.length ? t("member.home_tk_late_paren", {hosts: lateHosts}) : ""})
     : end > D.generated ? t("member.home_tk_end_eta", {ts: ts(end), late: late.length ? t("member.home_tk_late_renew_paren", {hosts: lateHosts}) : ""}) : "";
   const sumTip = [queueTip, endTip].filter(Boolean).join("\n");
-  const head = [
+  const headHtml = [
     `<span ${sumTip ? tip(sumTip) : ""}>${esc(t("member.home_tk_run_wait_sum", {run: jobs.length, wait: waitTotal, omit: waitOmitted ? t("member.home_tk_omit_first", {n: waits.length}) : ""}))}</span>`,
     !showHost ? `<span ${qe ? tip(t("member.home_tk_empty_extra_tip", {qe})) : ""}>${esc(t("member.home_tk_queue_cnt", {qn, empty: qe ? t("member.home_tk_empty_short", {qe}) : ""}))}</span>` : "",
     !showHost && prep ? `<span style="${late.length ? "color:var(--bad)" : ""}">${esc(t("member.home_tk_end_prep", {prep: prepEnd(), late: late.length ? t("member.home_tk_late_paren", {hosts: lateHosts}) : ""}))}</span>`
@@ -2261,22 +2357,27 @@ function tasksCard(hs, jobs, allw, showHost, opts = {}) {
   const hasTl = hasPoolTl || hs.some(h => h.status?.info?.gpus?.length || occOf(h.id).some(isCpuOcc) || (LIVE && !!h.occ_cpu_omitted));
   TLH = hasTl && tlOpen ? {hs, showHost} : null;
   const tlVis = TLH ? tlVisibleState(hs, showHost) : null;
-  const canHideIdle = !!tlVis?.canHideIdle;
-  const hideIdle = !!tlVis?.hideIdle;
-  const dispMenu = showHost ? popMenu("home-tasks-disp", "", {label: t("member.home_tk_disp_btn"), cls: "mini-btn"}, [
+  const dispMenuHtml = showHost ? popMenu("home-tasks-disp", "", {label: t("member.home_tk_disp_btn"), cls: "mini-btn"}, [
     hasTl ? {label: t(tlOpen ? "member.home_tk_tl_collapse" : "member.home_tk_tl_expand"), checked: tlOpen, attrs: 'data-hact="tl-toggle"'} : null,
     {label: t(listOpen ? "member.home_tk_list_collapse" : "member.home_tk_list_expand"), checked: listOpen, attrs: 'data-hact="tasklist-toggle"'},
-    canHideIdle ? {sep: true} : null,
-    canHideIdle ? {label: t("member.home_tk_hide_idle"), checked: hideIdle, attrs: "data-tlidle", tip: t("member.home_tk_hide_idle_tip")} : null,
+    tlVis?.canHideIdle ? {sep: true} : null,
+    tlVis?.canHideIdle ? {label: t("member.home_tk_hide_idle"), checked: !!tlVis.hideIdle, attrs: "data-tlidle", tip: t("member.home_tk_hide_idle_tip")} : null,
   ]) : "";
-  const tlHtml = TLH ? `<div class="tl-ctl" id="tlctl" data-own></div><div class="tl-stuck sm" id="tlstuck" data-own></div><div class="tl-stuck is-horizon sm" id="tlhorizon" data-own></div><div class="tl-meta sm" id="tlmeta" data-own></div><div class="sm" id="tllegend" data-own></div><div id="tlbox" data-own></div><div id="tlkey" class="tlkey${TL.key ? " open" : ""}" data-own></div>` : "";
-  const listHtml = listOpen
-    ? `${jobsTable(jobs, showHost, hs.length > 1)}${(allw.length || waitTotal > 0) ? `<div class="sub">${esc(t("member.home_tk_waiting_sub"))}</div>${waitingTable(allw, showHost, {fold: hs.length > 1, waitMeta})}` : ""}`
-    : (!TLH ? `<div class="empty">${esc(t("member.home_tk_no_tl"))}</div>` : "");
-  return `<div class="card"><div class="chd wrap"><b>${esc(t("member.home_tk_card_title"))}</b>${helpTip("home_tl")}<span class="sm mut">${head}</span>
-      ${TLH ? `<span id="tlbar" data-own></span>` : `<span class="sp"></span>`}${dispMenu}</div>
-    ${tlHtml}${listHtml}</div>`;
+  const listHtml = listOpen ? `${jobsTable(jobs, showHost, hs.length > 1)}${(allw.length || waitTotal > 0) ? `<div class="sub">${esc(t("member.home_tk_waiting_sub"))}</div>${waitingTable(allw, showHost, {fold: hs.length > 1, waitMeta})}` : ""}` : "";
+  return {
+    visible: true, title: t("member.home_tk_card_title"), helpHtml: helpTip("home_tl"), headHtml,
+    hasTl, tlOpen, listOpen, tlKeyOpen: !!TL.key, dispMenuHtml, listHtml, showNoTlEmpty: !listOpen && !TLH,
+    tlCtl: tlVis ? tlCtlViewModel({showHost, pGroups: tlVis.pGroups, showPoolFilter: tlVis.showPoolFilter, grpKey: tlVis.grpKey, pool: tlVis.pool, hasFarPlan: false, tlFar: TL_FAR, canHideIdle: tlVis.canHideIdle, hideIdle: tlVis.hideIdle, idleCount: 0, hiddenIdle: 0, occHintHtml: ""}) : null,
+  };
 }
+function tasksCardFromParts(p) {
+  if (!p.visible) return "";
+  const tlHtml = p.hasTl && p.tlOpen ? `<div class="tl-ctl" id="tlctl" data-own></div><div class="tl-stuck sm" id="tlstuck" data-own></div><div class="tl-stuck is-horizon sm" id="tlhorizon" data-own></div><div class="tl-meta sm" id="tlmeta" data-own></div><div class="sm" id="tllegend" data-own></div><div id="tlbox" data-own></div><div id="tlkey" class="tlkey${p.tlKeyOpen ? " open" : ""}" data-own></div>` : "";
+  const body = p.listOpen ? p.listHtml : p.showNoTlEmpty ? `<div class="empty">${esc(t("member.home_tk_no_tl"))}</div>` : "";
+  return `<div class="card"><div class="chd wrap"><b>${esc(p.title)}</b>${p.helpHtml}<span class="sm mut">${p.headHtml}</span>`
+    + `${p.hasTl && p.tlOpen ? `<span id="tlbar" data-own></span>` : `<span class="sp"></span>`}${p.dispMenuHtml}</div>${tlHtml}${body}</div>`;
+}
+function tasksCard(hs, jobs, allw, showHost, opts = {}) { return tasksCardFromParts(tasksCardParts(hs, jobs, allw, showHost, opts)); }
 // 总览任务卡的行数上限（#605）：等待表每台主机先列排位最前的 TK_WAIT 条，在跑表超过 TK_RUN 行时先列前 TK_RUN 行（按主机顺序）；
 // 要人看的行一直列（tkPinW、tkPinJ）。其余折成一行「还有 M 条」，点「展开」才拼（展开记在 cardOpen 的 tk:…，同收起）；只多藏一行时不折。
 // 主机页的任务卡只一台，不折：它就是完整明细
@@ -3651,21 +3752,13 @@ function drawTimeline() {
   }
   const ctl = document.getElementById("tlctl");
   if (ctl) {
-    const pflt = showPoolFilter
-      ? `<div class="seg" role="group" aria-label="${esc(t("member.home_tl_pool_filter_aria"))}"><button type="button" data-tlpool="" class="${!TL_POOL ? "on" : ""}">${esc(t("member.home_log_days_all"))}</button>`
-        + pGroups.map(g => `<button type="button" data-tlpool="${esc(grpKey(g))}" class="${TL_POOL === grpKey(g) ? "on" : ""}">${esc(g.label)}</button>`).join("") + `</div>` : "";
-    const farSeg = hasFarPlan
-      ? `<div class="seg tl-far-seg" role="group" aria-label="${esc(t("member.home_tl_far_aria"))}">`
-        + `<button type="button" data-tl-far-mode="agg" class="${TL_FAR !== "detail" ? "on" : ""}" aria-pressed="${TL_FAR !== "detail"}">${esc(t("member.home_tl_far_agg"))}</button>`
-        + `<button type="button" data-tl-far-mode="detail" class="${TL_FAR === "detail" ? "on" : ""}" aria-pressed="${TL_FAR === "detail"}">${esc(t("member.home_tl_far_detail"))}</button></div>` : "";
-    const idleBtn = !TLH.showHost && canHideIdle && idleCount > 0
-      ? (hideIdle ? `<button type="button" class="lnk sm" data-tlidle aria-pressed="true">${esc(t("member.home_tl_idle_hidden_btn", {n: hiddenIdle}))}</button>`
-        : `<button type="button" class="lnk sm" data-tlidle aria-pressed="false">${esc(t("member.home_tl_idle_hide_btn", {n: idleCount}))}</button>`)
-      : TLH.showHost && canHideIdle && hideIdle && hiddenIdle > 0
-      ? `<span class="sm mut">${esc(t("member.home_tl_idle_hidden_note", {n: hiddenIdle}))}</span>` : "";
-    const occHint = occStatusHint();
-    const h = pflt + farSeg + idleBtn + occHint;
-    if (ctl._tlh !== h) ctl.innerHTML = ctl._tlh = h;     // 拖着时每帧都画：没变不写
+    const vm = tlCtlViewModel({showHost: TLH.showHost, pGroups, showPoolFilter, grpKey, pool: TL_POOL, hasFarPlan, tlFar: TL_FAR, canHideIdle, hideIdle, idleCount, hiddenIdle, occHintHtml: occStatusHint()});
+    if (V2_TL_CTL_CB && (ctl.dataset?.v2Owned === "1" || ctl.getAttribute?.("data-v2-owned") === "1")) {
+      if (V2_TL_CTL_SIG !== vm.sig) { V2_TL_CTL_SIG = vm.sig; V2_TL_CTL_CB(vm); }
+    } else {
+      const h = tlCtlHtml(vm);
+      if (ctl._tlh !== h) ctl.innerHTML = ctl._tlh = h;     // 拖着时每帧都画：没变不写
+    }
   }
   const stuckEl = document.getElementById("tlstuck");
   const horizonEl = document.getElementById("tlhorizon");
@@ -4916,208 +5009,7 @@ function doneTable(d, showHost) {
 /* ---------- 主机页 ---------- */
 const seg = (w, bg, t = "", label = "", cls = "") => ({w, bg, tip: t, label, cls});
 
-function splitOtherCardVram(otherJobProcs, cardOtherJobs, gpuUuid) {
-  const byPerson = new Map();
-  let anonMb = 0, unattrMb = 0;
-  for (const p of otherJobProcs) {
-    const mb = Math.max(0, Number(p.mb || 0));
-    const who = otherPersonName(p);
-    if (who) byPerson.set(who, (byPerson.get(who) || 0) + mb);
-    else unattrMb += mb;
-  }
-  if (!(unattrMb > 0)) return {byPerson, anonMb};
-  if (!cardOtherJobs.length) return {byPerson, anonMb: anonMb + unattrMb};
-
-  const hasAttributedProc = byPerson.size > 0;
-  const namedEst = new Map(), namedCnt = new Map();
-  let anonEst = 0, anonCnt = 0;
-  for (const j of cardOtherJobs) {
-    const vb = finiteNum(j.use?.vram_by?.[gpuUuid]);
-    const ng = Math.max(1, (j.gpus || []).length);
-    const raw = Number(j.use?.vram || 0) / ng;
-    const est = vb != null && vb > 0 ? vb : (Number.isFinite(raw) && raw > 0 ? raw : 0);
-    const who = otherPersonName(j);
-    if (who) {
-      namedEst.set(who, (namedEst.get(who) || 0) + est);
-      namedCnt.set(who, (namedCnt.get(who) || 0) + 1);
-    } else {
-      anonEst += est;
-      anonCnt += 1;
-    }
-  }
-  if (!hasAttributedProc) {
-    // 兼容老快照（gpu_procs 均未带 person）：按本卡他人任务显存估计（缺省按任务数均分）分摊
-    const estSum = [...namedEst.values()].reduce((a, v) => a + v, 0) + anonEst;
-    const useEst = estSum > 0;
-    const denom = useEst ? estSum : cardOtherJobs.length;
-    for (const [who, cnt] of namedCnt.entries()) {
-      const wt = useEst ? (namedEst.get(who) || 0) : cnt;
-      if (wt > 0) byPerson.set(who, (byPerson.get(who) || 0) + unattrMb * wt / denom);
-    }
-    const aWt = useEst ? anonEst : anonCnt;
-    if (aWt > 0) anonMb += unattrMb * aWt / denom;
-    return {byPerson, anonMb};
-  }
-  // 新快照已存在具名 gpu_procs：仅按各具名成员尚未被具名进程覆盖的正缺口分摊，绝不将匿名显存重复加到已归属成员头上
-  const namedGap = new Map();
-  let namedGapSum = 0;
-  for (const [who, est] of namedEst.entries()) {
-    const gap = Math.max(0, est - (byPerson.get(who) || 0));
-    if (gap > 0) {
-      namedGap.set(who, gap);
-      namedGapSum += gap;
-    }
-  }
-  if (namedGapSum > 0) {
-    const totGap = namedGapSum + anonEst;
-    const scale = totGap > 0 ? Math.min(1, unattrMb / totGap) : 0;
-    let usedForNamed = 0;
-    for (const [who, gap] of namedGap.entries()) {
-      const add = gap * scale;
-      if (add > 0) {
-        byPerson.set(who, (byPerson.get(who) || 0) + add);
-        usedForNamed += add;
-      }
-    }
-    anonMb += Math.max(0, unattrMb - usedForNamed);
-  } else {
-    anonMb += unattrMb;
-  }
-  return {byPerson, anonMb};
-}
-
-function gpuSegs(h, g) {
-  // 实测条只画实际占用（各任务实测＋labmon 之外的进程＋未归属/外部显存差额）；记账预留用竖标（acct-mark）标在记账位置
-  const procs = h.status.gpu_procs || [], jobs = jobsOf(h), mine = procs.filter(p => p.uuid === g.uuid);
-  const uInfo = gpuUnacctInfo(h, g);
-  const segs = [], resvLines = [];
-  let resvSum = 0, accounted = mine.reduce((a, p) => a + (p.mb || 0), 0), hasAnonOther = false;
-  if (isEphemeralHost(h) && !mine.length) {
-    // 推模式临时主机不采进程级 gpu_procs：按运行中使用该卡的任务显存画彩色段，避免整段画灰误报「没有对应进程的显存」（#365）
-    const ephJobs = jobs.filter(j => (j.gpus || []).includes(g.uuid));
-    if (ephJobs.length && g.used > 0 && g.total > 0) {
-      const j = ephJobs[0], u = j.use || {}, anon = isOtherJob(j);
-      const pk = u.vram_peak ? t("member.home_seg_peak_paren", {gb: mb2g(u.vram_peak)}) : "";
-      accounted += g.used;
-      const oLbl = anon ? otherJobLabel(j) : "";
-      segs.push(seg(100 * g.used / g.total, anon ? otherPersonColor(j) : color(j.project),
-        anon ? `${oLbl} · ${mb2g(g.used)} GiB${pk}` : t("member.home_seg_eph_vram_tip", {proj: j.project, name: j.name, gb: mb2g(g.used), pk}),
-        anon ? oLbl : j.name));
-    }
-  } else {
-    // 计算单个多卡/单卡任务在本卡尚未占满的预留显存（#889）：不再把总记账 acct.vram 盲目除以卡数，
-    // 优先用每卡估时 est.vram（已为每卡 GiB）或按 vram_by 扣除已实测差额，防止显存不均衡多卡任务误画假预留
-    const cardResvMb = (j, cardActualMb) => {
-      if (j.vrel) return 0;
-      const ng = Math.max(1, (j.gpus || []).length);
-      const estV = finiteNum(j.est?.vram);
-      if (estV != null && estV > 0) {
-        return Math.max(0, estV * 1024 - cardActualMb);
-      }
-      const acctTot = finiteNum(j.acct?.vram) ?? 0;
-      if (!(acctTot > 0)) return 0;
-      const vb = j.use?.vram_by;
-      if (ng > 1 && vb && typeof vb === "object") {
-        const vbVals = Object.values(vb).map(finiteNum).filter(v => v != null);
-        const vbSum = vbVals.reduce((a, v) => a + v, 0);
-        const totRem = Math.max(0, acctTot - vbSum);
-        if (totRem <= 0) return 0;
-        const thisMb = finiteNum(vb[g.uuid]) ?? cardActualMb;
-        return Math.min(totRem, Math.max(0, acctTot / ng - thisMb));
-      }
-      return Math.max(0, acctTot / ng - cardActualMb);
-    };
-    const otherJobProcs = mine.filter(p => p.owner === "other_job");
-    const cardOtherJobs = jobs.filter(x => isOtherJob(x) && (x.gpus || []).includes(g.uuid));
-    const {byPerson: otherMbByPerson, anonMb: initAnonMb} = splitOtherCardVram(otherJobProcs, cardOtherJobs, g.uuid);
-    let otherAnonMb = initAnonMb;
-    const cardOtherNamedCnt = new Map();
-    let cardOtherAnonCnt = 0;
-    for (const j of cardOtherJobs) {
-      const who = otherPersonName(j);
-      if (who) cardOtherNamedCnt.set(who, (cardOtherNamedCnt.get(who) || 0) + 1);
-      else cardOtherAnonCnt += 1;
-    }
-    const otherResvByPerson = new Map();
-    let otherResvAnon = 0;
-    for (const j of jobs) {
-      if (isOtherJob(j)) {
-        if ((j.gpus || []).includes(g.uuid)) {
-          const vb = j.use?.vram_by;
-          const vbOther = vb ? finiteNum(vb[g.uuid]) : null;
-          const who = otherPersonName(j);
-          if (!otherJobProcs.length && vbOther != null && vbOther > 0) {
-            accounted += vbOther;
-            if (who) otherMbByPerson.set(who, (otherMbByPerson.get(who) || 0) + vbOther);
-            else otherAnonMb += vbOther;
-          }
-          const omb = vbOther != null ? vbOther
-            : who ? ((otherMbByPerson.get(who) || 0) / Math.max(1, cardOtherNamedCnt.get(who) || 1))
-            : (otherAnonMb / Math.max(1, cardOtherAnonCnt));
-          const rMb = cardResvMb(j, omb);
-          if (who) otherResvByPerson.set(who, (otherResvByPerson.get(who) || 0) + rMb);
-          else otherResvAnon += rMb;
-        }
-        continue;
-      }
-      const ps = mine.filter(p => p.owner === "job" && p.job === j.name && (!p.project || p.project === j.project));
-      const procMb = ps.reduce((a, p) => a + p.mb, 0);
-      const vbMb = finiteNum(j.use?.vram_by?.[g.uuid]) ?? 0;
-      const mb = procMb > 0 ? procMb : vbMb;
-      if (!ps.length && !(j.gpus || []).includes(g.uuid)) continue;
-      if (mb > 0) {
-        if (!procMb) accounted += mb;
-        const srcDesc = procMb > 0 ? t("member.home_seg_proc_src", {pids: ps.map(p => p.pid).join(","), hpids: ps.map(p => p.hpid).join(",")}) : t("member.home_seg_per_card_src");
-        segs.push(seg(100 * mb / g.total, color(j.project), `${j.project} · ${j.name}\n${mb2g(mb)} GiB（${srcDesc}）`, j.name));
-      }
-      const resv = (uInfo.isUnsplit && !(mb > 0)) ? 0 : cardResvMb(j, mb);
-      if (resv > 256) {
-        resvSum += resv;
-        resvLines.push(t("member.home_seg_resv_gpu", {name: j.name, gb: mb2g(resv), src: j.est?.src || ""}));
-      }
-    }
-    for (const [who, mb] of otherMbByPerson.entries()) {
-      if (mb > 0) segs.push(seg(100 * mb / g.total, personColor(who), `${who} · ${mb2g(mb)} GiB`, who));
-    }
-    if (otherAnonMb > 0) {
-      hasAnonOther = true;
-      segs.push(seg(100 * otherAnonMb / g.total, "var(--faint)", t("member.home_seg_other_vram_tip", {gb: mb2g(otherAnonMb)}), t("member.home_other_usage")));
-    }
-    for (const [who, rMb] of otherResvByPerson.entries()) {
-      if (rMb > 256) {
-        resvSum += rMb;
-        resvLines.push(t("member.home_seg_resv_other_gpu", {who, gb: mb2g(rMb)}));
-      }
-    }
-    if (otherResvAnon > 256) {
-      resvSum += otherResvAnon;
-      resvLines.push(t("member.home_seg_resv_other_gpu", {who: t("member.home_other_usage"), gb: mb2g(otherResvAnon)}));
-    }
-    for (const p of mine.filter(p => p.owner !== "job" && p.owner !== "other_job")) {
-      const lab = p.owner === "keepalive" ? t("member.home_seg_gpu_ka")
-        : p.comm || p.hpid != null ? t("member.home_seg_ext_proc_pid", {comm: p.comm || "", hpid: p.hpid}) : t("member.home_seg_ext_proc");
-      segs.push(seg(100 * p.mb / g.total, p.owner === "keepalive" ? "var(--faint)" : "var(--muted)", `${lab}\n${mb2g(p.mb)} GiB`, p.owner === "keepalive" ? t("member.home_tag_keepalive") : p.comm || "", "hatch"));
-    }
-  }
-  const rest = (g.used || 0) - accounted;
-  if (uInfo.active && g.total > 0) {
-    const show = uInfo.mb > 0 ? Math.min(uInfo.barMb, Math.max(0, rest)) : Math.max(0, rest);
-    if (show > 0) {
-      segs.push(seg(100 * show / g.total, uInfo.segBg, uInfo.tip, uInfo.segLabel, uInfo.segCls));
-    }
-  } else if (rest > 256 && g.total > 0) {
-    const restTip = g.backend === "mps"
-      ? t("member.home_seg_rest_mps", {gb: mb2g(rest)})
-      : t("member.home_seg_rest_vram", {gb: mb2g(rest)});
-    segs.push(seg(100 * rest / g.total, "var(--line)", restTip));
-  }
-  const sumW = Math.min(100, segs.filter(x => x.w > 0).reduce((a, x) => a + x.w, 0));
-  const acctMb = g.used + resvSum, acctPct = g.total ? Math.min(100, 100 * acctMb / g.total) : 0;
-  const mark = resvSum > 0 && acctPct > sumW
-    ? `<b class="acct-mark" style="left:${acctPct}%" ${tip(t("member.home_seg_acct_gpu_tip", {acct: mb2g(acctMb), tot: mb2g(g.total), resv: mb2g(resvSum), lines: resvLines.join("\n")}))}></b>` : "";
-  return {segs, mark, hasAnonOther};
-}
-
+// splitOtherCardVram / gpuSegs / memSegs / spark / ensureHostSeries / loadHostSeries / resCard 已下沉至懒模块 overview_js/storage.js。
 // 一台主机内存的拆分（唯一实现，主机页 memSegs 与算力池 poolMemState 共用，#662）：
 // 收不回 = anon（老 worker 没有时退回 used）；任务实测合计封顶到收不回；系统与其他 = 收不回 − 任务；页缓存 = 用量 − 收不回；空闲 = 上限 − 用量
 function memParts(m, jobRam = 0) {
@@ -5126,332 +5018,9 @@ function memParts(m, jobRam = 0) {
   const jobCap = Math.min(anon, jr);
   return {lim, used, anon, jobCap, scale: jr > 0 ? jobCap / jr : 0, sys: anon - jobCap, cache: used - anon, free: Math.max(0, lim - used)};
 }
-function memSegs(h) {
-  const m = h.status.info.mem, jobs = jobsOf(h).filter(j => j.use && (j.use.ram || j.acct));
-  const segs = [], resvLines = [];
-  const otherByPerson = new Map(), otherAnon = {ram: 0, resv: 0};
-  let resvSum = 0, hasAnonOther = false;
-  for (const j of jobs) {
-    const r = j.use.ram || 0, anon = isOtherJob(j);
-    const resv = j.acct ? Math.max(0, j.acct.ram - r) : 0;
-    if (anon) {
-      const who = otherPersonName(j);
-      if (who) {
-        const cur = otherByPerson.get(who) || {ram: 0, resv: 0};
-        cur.ram += r; cur.resv += resv;
-        otherByPerson.set(who, cur);
-      } else {
-        otherAnon.ram += r; otherAnon.resv += resv;
-      }
-      continue;
-    }
-    if (r > 0) segs.push(seg(100 * r / m.limit, color(j.project),
-      j.kind === "ephemeral" ? t("member.home_seg_mem_eph_tip", {proj: j.project, name: j.name, gb: g1(r), pk: j.use.ram_peak != null ? g1(j.use.ram_peak) : "—"})
-        : t("member.home_seg_mem_tip", {proj: j.project, name: j.name, gb: g1(r), pk: g1(j.use.ram_peak), nproc: j.use.nproc}),
-      j.name));
-    if (resv > 0.2) {
-      resvSum += resv;
-      resvLines.push(t("member.home_seg_resv_ram", {name: j.name, gb: g1(resv), src: j.est?.ram_src || ""}));
-    }
-  }
-  for (const [who, info] of otherByPerson.entries()) {
-    if (info.ram > 0) segs.push(seg(100 * info.ram / m.limit, personColor(who), `${who} · ${g1(info.ram)} GiB`, who));
-    if (info.resv > 0.2) {
-      resvSum += info.resv;
-      resvLines.push(t("member.home_seg_resv_other_gpu", {who, gb: g1(info.resv)}));
-    }
-  }
-  if (otherAnon.ram > 0) {
-    hasAnonOther = true;
-    segs.push(seg(100 * otherAnon.ram / m.limit, "var(--faint)", t("member.home_seg_other_vram_tip", {gb: g1(otherAnon.ram)}), t("member.home_other_usage")));
-  }
-  if (otherAnon.resv > 0.2) {
-    resvSum += otherAnon.resv;
-    resvLines.push(t("member.home_seg_resv_other_gpu", {who: t("member.home_other_usage"), gb: g1(otherAnon.resv)}));
-  }
-  const mp = memParts(m, jobs.reduce((a, j) => a + (j.use.ram || 0), 0)), anon = mp.anon;
-  if (mp.sys > 0.2) segs.push(seg(100 * mp.sys / m.limit, "var(--muted)", t("member.home_seg_mem_sys", {gb: g1(mp.sys)}), "", "hatch"));
-  if (mp.cache > 0.2) segs.push(seg(100 * mp.cache / m.limit, "var(--line)", t("member.home_seg_mem_cache", {gb: g1(mp.cache)})));
-  // 记账标线按放行口径（anon + sum(resv)）定位，不叠加页缓存
-  const sumW = Math.min(100, segs.filter(x => x.w > 0).reduce((a, x) => a + x.w, 0));
-  const acctRam = anon + resvSum, acctPct = m.limit ? Math.min(100, 100 * acctRam / m.limit) : 0;
-  const mark = resvSum > 0 && acctPct > sumW
-    ? `<b class="acct-mark" style="left:${acctPct}%" ${tip(t("member.home_seg_acct_ram_tip", {acct: g1(acctRam), lim: g1(m.limit), resv: g1(resvSum), lines: resvLines.join("\n")}))}></b>` : "";
-  return {segs, mark, hasAnonOther};
-}
-
-// 小曲线：每种资源一条；鼠标移上去，同组（同一台主机）的小曲线一起显示十字线，提示里给那一刻的全部数值
 const SPKG = {};
 let RANGE = ST.get("range", 24);                  // 小曲线看近 6 / 24 小时
-function spark(grp, t0, t1, pts, {lo = 0, hi = 100, ref = null, gap = 600} = {}) {
-  const W = 200, H = 22, X = t => (W * (t - t0) / Math.max(1, t1 - t0)).toFixed(1);
-  const Y = v => (H - 1.5 - (H - 3) * (Math.max(lo, Math.min(hi, v)) - lo) / Math.max(1e-9, hi - lo)).toFixed(1);
-  let d = "", prev = null;
-  for (const [t, v] of pts) {                     // 值缺失、或相邻两点隔太久（本机睡眠、看板停了）就断开
-    if (v == null) { prev = null; continue; }
-    d += `${prev != null && t - prev <= gap ? "L" : "M"}${X(t)},${Y(v)}`;
-    prev = t;
-  }
-  const ns = `vector-effect="non-scaling-stroke"`;
-  return `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" data-grp="${esc(grp)}" aria-hidden="true">
-    <line x1="0" x2="${W}" y1="${H - 0.5}" y2="${H - 0.5}" stroke="var(--line)" ${ns}/>
-    ${ref != null ? `<line x1="0" x2="${W}" y1="${Y(ref)}" y2="${Y(ref)}" stroke="var(--bad)" stroke-dasharray="3 3" opacity=".55" ${ns}/>` : ""}
-    <path d="${d}" fill="none" stroke="var(--accent)" stroke-width="1.5" stroke-linejoin="round" ${ns}/>
-    <line class="xh" x1="0" x2="0" y1="0" y2="${H}" stroke="var(--muted)" ${ns} visibility="hidden"/></svg>`;
-}
 const nearest = (rows, t, k = r => r.t) => rows.reduce((b, r) => !b || Math.abs(k(r) - t) < Math.abs(k(b) - t) ? r : b, null);
 
 // 单机 24h 资源曲线按需缓存（#528）：HTTP 轻量化视图下 h.series 省略（series_omitted: true），进入 #/host/<id> 时经 etagFetch 懒加载并随 D.generated 刷新
 let HSER = {};
-function ensureHostSeries(id) {
-  if (!LIVE || !id) return;
-  const sc = viewScope(), hk = sc === "all" ? `${id}:all` : id, c = HSER[hk], gen = D.generated;
-  if (c && (c.busy || c.gen === gen || (c.err && c.errGen === gen))) return;
-  setTimeout(() => loadHostSeries(id));
-}
-async function loadHostSeries(id) {
-  const sc = viewScope(), hk = sc === "all" ? `${id}:all` : id, gen = D.generated, cur = HSER[hk];
-  if (!LIVE || !id || (cur && (cur.busy || cur.gen === gen || (cur.err && cur.errGen === gen)))) return;
-  const key = "hser:" + hk;
-  if (!cur?.rows) etagClear(key);
-  const prevRows = cur?.rows || null, hadErr = !!cur?.err;
-  HSER[hk] = {rows: prevRows, gen: cur?.gen ?? null, busy: true, err: null, errGen: null};
-  let changed = false;
-  try {
-    const res = await etagFetch(withScope(`api/host/${encodeURIComponent(id)}/series.json`, sc), key, {retry: true});
-    if (res.notModified) {
-      HSER[hk] = {rows: prevRows || [], gen, busy: false, err: null, errGen: null};
-      changed = prevRows == null || hadErr;
-    } else {
-      const rows = Array.isArray(res.body?.series) ? res.body.series : [];
-      HSER[hk] = {rows, gen, busy: false, err: null, errGen: null};
-      changed = true;
-    }
-  } catch (e) {
-    HSER[hk] = {rows: prevRows, gen: cur?.gen ?? null, busy: false, err: e.message || String(e), errGen: gen};
-    changed = prevRows == null;
-  }
-  const cr = route();
-  if (changed && ((cr.kind === "host" && cr.id === id) || (cr.drw?.k === "host" && cr.drw.id === id))) render(false);
-}
-
-function resCard(h) {
-  const st = h.status, info = st.info, now = D.generated, t0 = now - RANGE * 3600;
-  const lazySer = !Array.isArray(h.series) && !!h.series_omitted && LIVE;
-  if (lazySer) ensureHostSeries(h.id);
-  const hser = HSER[viewScope() === "all" ? `${h.id}:all` : h.id], serRows = Array.isArray(h.series) ? h.series : (hser?.rows || []);
-  const serLoading = lazySer && hser?.rows == null && !hser?.err, serErr = lazySer && hser?.rows == null && !!hser?.err;
-  const rows = serRows.filter(r => r.t >= t0), grp = "h:" + h.id, gs = info.gpus || [];
-  SPKG[grp] = {t0, t1: now, at: tv => { const r = nearest(rows, tv); return r ? `${ts(r.t)}\n${t("member.home_res_sp_mem", {mem: g1(r.mem), lim: g1(r.lim), anon: r.anon != null ? t("member.home_res_sp_anon", {anon: g1(r.anon)}) : ""})}`
-    + (r.gpu || []).map((g, k) => t("member.home_res_sp_gpu", {i: gs[k]?.i ?? k, used: mb2g(g[0]), tot: mb2g(g[1]), util: pctText(g[3])})).join("")
-    + (r.cpu != null ? t("member.home_res_sp_cpu", {cpu: g1(r.cpu), thr: r.thr ? t("member.home_res_sp_thr", {thr: g1(r.thr)}) : ""}) : "")
-    + (r.nfs != null ? t("member.home_res_sp_nfs", {ms: g1(r.nfs)}) : "") + (r.busy != null ? t("member.home_res_sp_busy", {pct: Math.round(r.busy)}) : "") : ""; }};
-  const sp = (f, opt) => rows.length > 1 ? spark(grp, t0, now, rows.map(r => [r.t, f(r)]), opt)
-    : serLoading ? `<span class="sm mut">${esc(t("member.home_res_sp_loading"))}</span>` : serErr ? `<span class="sm mut">${esc(t("member.home_res_sp_err"))}</span>` : `<span>${esc(t("member.home_res_sp_few"))}</span>`;
-  const row = (l, bar, v, spk, lt = "") => `<span class="l" ${lt ? tip(lt) : ""}>${l}</span>${bar}<span class="v">${v}</span><div class="spk">${spk}</div>`;
-  const big = (segs, marks = "") => segBar(segs, {cls: "bar big", marks});
-  const hCards = hostGpuCards(h, {isOtherJob, visibleProject, projLabel: p => pname(p), projColor: p => color(p), etaOf, admin: !LIVE});
-  const gpuDiag = hostGpuDiag(h);
-  let s = "", hasGpuAnonOther = false, hasUnknownVram = false, hasUnavailVram = false, hasExtVram = false;
-  if (!gs.length && gpuDiag.hasIssue) {
-    const bkBadge = gpuDiag.backend === "rocm" ? `<span class="badge b-mute tag-sm">${esc(t("common.gpu_rocm_badge"))}</span> ` : "";
-    const stBadge = `<span class="badge ${gpuDiag.badgeCls || "b-mute"} tag-sm">${esc(gpuDiag.badge)}</span>`;
-    s += row("GPU", big([]), `${bkBadge}${stBadge}<span class="mut"> ${esc(gpuDiag.errorText || gpuDiag.tip)}</span>`, `<span class="sm mut">—</span>`, gpuDiag.tip);
-  }
-  gs.forEach((g, k) => {
-    const isMps = g.backend === "mps", isRocm = g.backend === "rocm", room = st.room?.gpus?.[g.uuid], nm = gs.length > 1 ? `GPU ${g.i} ` : "GPU ";
-    const uInfo = gpuUnacctInfo(h, g), up = uInfo.paused, umb = uInfo.mb;
-    if (uInfo.isUnknown) hasUnknownVram = true;
-    else if (uInfo.isUnavailable) hasUnavailVram = true;
-    else if (uInfo.isExternal && uInfo.active) hasExtVram = true;
-    const cardSt = hCards?.cards?.[k];
-    const holdBadge = cardSt?.holdText ? ` <span class="badge b-warn" ${tip(cardSt.holdText)}>${esc(t("member.home_res_hold_badge"))}</span>` : "";
-    const ownerBadge = !up && cardSt?.ownerPaused ? ` <span class="badge b-warn" ${tip(t("member.home_res_owner_paused_tip"))}>${esc(t("member.home_res_owner_paused"))}</span>` : "";
-    const hostExclBadge = !up && cardSt?.hostExclLocked ? ` <span class="badge b-warn" ${tip(t("member.home_res_host_excl_tip"))}>${esc(t("member.home_res_host_excl"))}</span>` : "";
-    const kaBadge = gs.length > 1 && cardSt?.state === "ka" ? ` <span class="badge b-mute" ${tip(t("member.home_res_ka_tip"))}>${esc(t("member.home_tag_keepalive"))}</span>` : "";
-    const rocmBadge = isRocm ? ` <span class="badge b-mute">${esc(t("common.gpu_rocm_badge"))}</span>` : "";
-    const diagBadge = gpuDiag.stale ? ` <span class="badge b-warn" ${tip(gpuDiag.tip)}>${esc(t("common.gpu_stale_badge"))}</span>`
-      : (gpuDiag.hasIssue && !(uInfo.isUnavailable && up)) ? ` <span class="badge b-warn" ${tip(gpuDiag.tip)}>${esc(gpuDiag.errorText || gpuDiag.badge)}</span>` : "";
-    const neutralBadge = (uInfo.isUnsplit || uInfo.isUnavailable)
-      ? ` <span class="badge ${uInfo.badgeCls}" ${tip(uInfo.tip)}>${esc(uInfo.badge)}</span>`
-      : "";
-    const uNote = isMps
-      ? ` <span class="badge b-mute" ${tip(t("member.home_res_mps_tip"))}>MPS</span>`
-        + (room != null ? `<span class="mut" ${tip(t("member.home_res_room_mps_tip"))}>${esc(t("member.home_res_room_v", {gb: mb2g(room)}))}</span>` : "")
-      : (uInfo.isExternal && up)
-      ? `${rocmBadge}${diagBadge} <span class="badge b-warn" ${tip(uInfo.tip)}>${esc(t("member.home_res_ext_paused"))}</span>`
-      : (uInfo.isUnavailable && up)
-      ? `${rocmBadge}${neutralBadge}${diagBadge}`
-      : rocmBadge + diagBadge + (room != null && !gpuDiag.stale ? `<span class="mut" ${tip(t("member.home_res_room_gpu_tip"))}>${esc(t("member.home_res_room_v", {gb: mb2g(room)}))}</span>` : "")
-        + (uInfo.isExternal && umb >= UNACCT_VRAM_MIN_MB ? `<span class="mut" ${tip(uInfo.tip)}>${esc(t("member.home_res_ext_used", {gb: mb2g(umb)}))}</span>` : "")
-        + neutralBadge + ownerBadge + hostExclBadge + holdBadge + kaBadge;
-    const gsBar = gpuSegs(h, g);
-    if (gsBar.hasAnonOther) hasGpuAnonOther = true;
-    const vramTxt = finiteNum(g.total) > 0
-      ? `${finiteNum(g.used) != null ? mb2g(g.used) : "—"} / ${mb2g(g.total)} GiB`
-      : "—";
-    s += row(nm + esc(t(isMps ? "member.home_res_vram_mps_lbl" : "member.home_res_vram_lbl")), big(gsBar.segs, gsBar.mark), `${vramTxt}${uNote}`,
-      sp(r => r.gpu?.[k] ? 100 * r.gpu[k][0] / r.gpu[k][1] : null), `GPU ${g.i}：${g.name || ""}${isRocm ? " · ROCm" : ""}${isMps ? t("member.home_res_gpu_tip_mps") : ""}`);
-    const U = utilText(gpuBusy(h, g.i), g.util);      // 吃满程度（只有保活时按 0，#51）：条、数与小曲线都是近 10 分钟平均（小曲线是 series 卡的第 4 项，#665）
-    if (isMps) {
-      s += row(nm + esc(t("member.home_res_util_lbl")), big([]), `—<span class="mut">${esc(t("member.home_res_mps_no_util"))}</span>`, `<span class="sm mut">—</span>`,
-        `${g.name || "Apple Silicon (MPS)"}\n${t("member.home_res_mps_no_util_tip")}`);
-    } else if (U.v == null) {
-      s += row(nm + esc(t("member.home_res_util_lbl")), big([]), `—<span class="mut"> ${esc(t("common.gpu_util_unavail"))}</span>`,
-        sp(r => r.gpu?.[k]?.[3]), U.tip);
-    } else {
-      s += row(nm + esc(t("member.home_res_util_lbl")), big([{w: U.v, bg: "var(--accent)", op: 0.6}]), `${U.big}${U.sub ? `<span class="mut">${esc(U.sub)}</span>` : ""}`,
-        sp(r => r.gpu?.[k]?.[3]), t("member.home_res_util_tip", {span: U.span, tip: U.tip}));
-    }
-  });
-  const m = info.mem;
-  if (m) {
-    const peakExtra = m.peak ? t("member.home_res_mem_peak", {gb: g1(m.peak)}) : null;
-    const badExtra = [m.failcnt ? t("member.home_res_mem_failcnt", {n: m.failcnt}) : null, m.oom_kill ? t("member.home_res_mem_oom", {n: m.oom_kill}) : null].filter(Boolean);
-    const extra = [peakExtra, ...badExtra].filter(Boolean);
-    const mLbl = esc(t(m.src === "cgroup" ? "member.home_res_mem_cgroup" : m.src === "vm_stat" ? "member.home_res_mem_macos" : "member.home_lbl_mem"));
-    const msBar = memSegs(h);
-    const gateMark = `<b style="left:90%" ${tip(t("member.home_res_mem_gate_tip"))}></b>`;
-    s += row(mLbl, big(msBar.segs, msBar.mark + gateMark),
-      `${g1(m.used)} / ${g1(m.limit)} GiB${m.anon != null ? `<span class="mut" ${tip(t("member.home_res_mem_anon_tip"))}>${esc(t("member.home_res_mem_anon_v", {gb: g1(m.anon)}))}</span>` : ""}${st.room?.ram != null ? `<span class="mut" ${tip(t("member.home_res_mem_room_tip"))}>${esc(t("member.home_res_room_v", {gb: g1(st.room.ram)}))}</span>` : ""}${badExtra.length ? ` <span style="color:var(--bad)">${esc(badExtra.join("，"))}</span>` : ""}`,
-      sp(r => r.lim ? 100 * (r.anon ?? r.mem) / r.lim : null, {ref: 90}), [t(m.src === "vm_stat" ? "member.home_res_mem_src_mac" : "member.home_res_mem_src_cg"), t("member.home_res_mem_spark_note"), ...extra].join("\n"));
-  }
-  const pr = info.press || {}, PSI = {cpu: "CPU", io: t("member.home_res_psi_io"), memory: t("member.home_res_psi_mem")};
-  const psiT = k => pr.psi?.[k] != null ? t("member.home_res_psi_tip", {what: PSI[k], pct: g1(pr.psi[k])}) : "";
-  const cpuDisp = hostCpuDisplay(info), q = cpuDisp.total;
-  if (cpuDisp.used != null && q) {
-    const js = jobsOf(h), acct = js.reduce((a, j) => a + (j.acct?.cpu || 0), 0), rc = st.room?.cpu;
-    const ov = Object.fromEntries((st.throttle?.over || []).map(o => [o.project + "|" + o.name, o]));   // 限流中超核的任务（#39）
-    const csegs = [], cpuResvLines = [];
-    const otherCpuByPerson = new Map(), otherCpuAnon = {cores: 0, resv: 0};
-    let cpuResvSum = 0;
-    for (const j of js) {
-      const c = j.use?.cores || 0, anon = isOtherJob(j);
-      const resv = Math.max(0, (j.acct?.cpu || 0) - c);
-      if (anon) {
-        const who = otherPersonName(j);
-        if (who) {
-          const cur = otherCpuByPerson.get(who) || {cores: 0, resv: 0};
-          cur.cores += c; cur.resv += resv;
-          otherCpuByPerson.set(who, cur);
-        } else {
-          otherCpuAnon.cores += c; otherCpuAnon.resv += resv;
-        }
-        continue;
-      }
-      if (c > 0) csegs.push(seg(100 * c / q, color(j.project),
-        t("member.home_res_cpu_job_tip", {proj: j.project, name: j.name, cores: g1s(c), over: ov[j.project + "|" + j.name] ? t("member.home_res_cpu_over", {give: ov[j.project + "|" + j.name].give, meas: g1(ov[j.project + "|" + j.name].cores)}) : ""}),
-        j.name));
-      if (resv > 0.05) {
-        cpuResvSum += resv;
-        cpuResvLines.push(t("member.home_res_cpu_resv_line", {name: j.name, gb: g1(resv), src: j.est?.cpu_src || ""}));
-      }
-    }
-    for (const [who, infoC] of otherCpuByPerson.entries()) {
-      if (infoC.cores > 0) csegs.push(seg(100 * infoC.cores / q, personColor(who), t("member.home_res_cpu_who_tip", {who, cores: g1(infoC.cores)}), who));
-      if (infoC.resv > 0.05) {
-        cpuResvSum += infoC.resv;
-        cpuResvLines.push(t("member.home_seg_resv_other_gpu", {who, gb: g1(infoC.resv)}));
-      }
-    }
-    if (otherCpuAnon.cores > 0) csegs.push(seg(100 * otherCpuAnon.cores / q, "var(--faint)", t("member.home_res_cpu_who_tip", {who: t("member.home_other_usage"), cores: g1(otherCpuAnon.cores)}), t("member.home_other_usage")));
-    if (otherCpuAnon.resv > 0.05) {
-      cpuResvSum += otherCpuAnon.resv;
-      cpuResvLines.push(t("member.home_seg_resv_other_gpu", {who: t("member.home_other_usage"), gb: g1(otherCpuAnon.resv)}));
-    }
-    const otherCpu = info.cpu_used - js.reduce((a, j) => a + (j.use?.cores || 0), 0);
-    if (otherCpu > 0.05) csegs.push(seg(100 * otherCpu / q, "var(--muted)", t("member.home_res_cpu_other_proc", {n: g1(otherCpu)}), "", "hatch"));
-    const cpuSumW = Math.min(100, csegs.filter(x => x.w > 0).reduce((a, x) => a + x.w, 0));
-    const acctCpu = info.cpu_used + cpuResvSum, acctCpuPct = q ? Math.min(100, 100 * acctCpu / q) : 0;
-    const cpuMark = cpuResvSum > 0 && acctCpuPct > cpuSumW
-      ? `<b class="acct-mark" style="left:${acctCpuPct}%" ${tip(t("member.home_res_cpu_acct_tip", {acct: g1(acctCpu), q: g1(q), resv: g1(cpuResvSum), lines: cpuResvLines.join("\n")}))}></b>` : "";
-    const cpuHeadTip = info.os === "darwin"
-      ? t("member.home_res_cpu_head_mac", {nproc: info.nproc ?? "—", quota: info.cpu_quota ? t("member.home_res_cpu_quota_n", {n: g1(info.cpu_quota)}) : t("member.home_res_cpu_quota_unset"), def: info.cpu_quota_src === "macos_default" ? t("member.home_res_cpu_mac_def") : ""})
-      : cpuDisp.softQuota ? cpuDisp.tip
-      : t("member.home_res_cpu_head_linux", {nproc: info.nproc ?? "—", quota: info.cpu_quota ? " " + t("member.home_res_cpu_quota_n", {n: g1(info.cpu_quota)}) : t("member.home_res_cpu_linux_unread")});
-    s += row("CPU", big(csegs, cpuMark),
-      `${esc(t("member.home_res_cpu_val_cores", {used: g1s(cpuDisp.used), q: cpuDisp.totalText}))}${cpuDisp.quotaNote ? `<span class="mut" ${tip(cpuDisp.tip)}>${esc(cpuDisp.quotaNote)}</span>` : ""}${st.room?.cpu_cap != null ? `<span class="mut" ${tip(t("member.home_res_cpu_acct_tip_long"))}>${esc(t("member.home_res_cpu_acct_lbl", {acct: g1(acct), cap: st.room.cpu_cap}))}</span>` : ""}${rc != null ? `<span class="mut" ${tip(t("member.home_res_cpu_room_tip"))}>${esc(t("member.home_res_room_v", {gb: g1(Math.max(0, rc))}))}</span>` : ""}${thrTag(h, "mut")}`,
-      sp(r => r.cpu != null ? 100 * r.cpu / q : null),
-      t("member.home_res_cpu_full_tip", {head: cpuHeadTip, psi: psiT("cpu")}));
-  }
-  const hc = hostCaps(h), isEph = hc.source === "ephemeral", isLoc = hc.home?.[0] === "local";
-  const x = (isEph || isLoc) ? null : sharedParts();
-  if (isEph) {
-    for (const d of h.storage || []) {
-      const used = Math.max(0, (d.total_gb || 0) - (d.avail_gb || 0));
-      const pctUsed = d.total_gb > 0 ? Math.min(100, 100 * used / d.total_gb) : 0;
-      const low = d.kind === "cloud" && d.avail_gb < 1;
-      const kindTag = t(d.kind === "cloud" ? "member.home_res_disk_cloud" : "member.home_res_disk_temp");
-      s += row(`${esc(d.label)} <span class="mut sm">[${esc(kindTag)}]</span>`,
-        big([{w: pctUsed, bg: `var(${low ? "--bad" : "--accent"})`, op: 0.65}]),
-        `<span style="${low ? "color:var(--bad);font-weight:600" : ""}">${esc(t("member.home_res_disk_avail", {avail: g1(d.avail_gb), tot: g1(d.total_gb)}))}</span>`,
-        `<span class="sm mut">${esc(t(d.kind === "cloud" ? "member.home_res_disk_persist" : "member.home_res_disk_ephem"))}</span>`,
-        t(d.kind === "cloud" ? "member.home_res_disk_cloud_tip" : "member.home_res_disk_temp_tip", {path: d.path}));
-    }
-  } else if (isLoc && h.work_disk) {
-    const wd = h.work_disk, recN = (wd.reclaimable || []).length, gOn = !!(wd.disk_gate?.on || h.status?.disk_gate?.on);
-    const badge = gOn ? ` <span class="badge b-bad">${esc(t("member.home_res_wd_paused"))}</span>` : recN ? ` <span class="badge b-warn">${esc(t("member.home_res_wd_reclaim", {n: recN}))}</span>` : "";
-    s += row(esc(t("member.home_res_wd_lbl")), workDiskBar(wd, false),
-      `<span style="${wd.low || gOn ? "color:var(--bad)" : ""}">${esc(t("member.home_res_disk_avail", {avail: Math.round((wd.free || 0) / GIB), tot: Math.round((wd.total || 0) / GIB)}))}</span><span class="mut">${esc(t("member.home_res_wd_ws", {ws: wd.work_b != null ? GB(wd.work_b) + " GiB" : t("member.home_res_wd_pending"), quota: wd.quota_gb ? t("member.home_res_wd_quota", {gb: wd.quota_gb}) : ""}))}</span>${badge}`,
-      `<span class="sm mut">${esc(t("member.home_res_wd_only_this"))}</span>`,
-      t("member.home_res_wd_tip", {root: wd.root, warn: wd.warn_gb, stop: wd.stop_gb}));
-  } else if (x) {
-    const dkLazy = !!D.disk?.detail_omitted && LIVE;
-    if (dkLazy) ensureDiskDetail();
-    const dkFull = diskDetailData();
-    const pts = (dkFull?.hist || []).filter(r => r[0] >= now - 7 * 86400).map(r => [r[0], x.dk.total - r[1] / GIB]), dg = "d:" + h.id;
-    SPKG[dg] = {t0: now - 7 * 86400, t1: now, at: tv => { const r = nearest(pts, tv, r => r[0]); return r ? t("member.home_res_dk_sp_tip", {ts: ts(r[0]), gb: g1(r[1])}) : ""; }};
-    const lo = Math.min(x.dk.warn_gb || 0, ...pts.map(r => r[1])) * 0.9, hi = Math.max(1, ...pts.map(r => r[1])) * 1.05;
-    const eta = x.dk.eta_days;
-    const dkSpk = pts.length > 1 ? spark(dg, now - 7 * 86400, now, pts, {lo, hi, ref: x.dk.warn_gb, gap: 3 * 3600}) + esc(t("member.home_res_dk_7d"))
-      : dkLazy && !DISK_DET.d ? (DISK_DET.err ? `<span class="sm mut">${esc(t("member.home_res_dk_7d_err"))}</span>` : `<span class="sm mut">${esc(t("member.home_res_dk_7d_loading"))}</span>`) : esc(t("member.home_res_dk_7d_wait"));
-    s += row(`<a href="#/disk">${esc(t("member.home_shared_drive"))}</a>`, sharedBar(x, false), `<span style="${x.dk.free < x.dk.warn_gb ? "color:var(--bad)" : ""}">${esc(t("member.home_res_dk_free_int", {free: Math.round(x.dk.free), tot: Math.round(x.dk.total)}))}</span>${eta != null ? `<span class="mut" style="${eta < 3 ? "color:var(--bad)" : ""}">${esc(t("member.home_res_dk_eta_days", {d: eta}))}</span>` : ""}`,
-      dkSpk,
-      t("member.home_res_dk_tip", {path: x.dk.path, prog: diskProg(dkFull || D.disk), warn: x.dk.warn_gb, who: LIVE && ME && !ME.admin ? (D.disk?.by_person?.length ? t("member.home_res_dk_tip_user_all") : t("member.home_res_dk_tip_user_me")) : t("member.home_res_dk_tip_adm")}));
-  }
-  const nf = h.standalone ? null : pr.nfs;
-  if (nf) {                                       // 共享盘读写延迟：条的一半是近 14 天基线（竖线），超过基线变红
-    const hi = 2 * nf.base, w = nf.ms == null ? 0 : Math.min(100, 100 * nf.ms / hi);
-    s += row(esc(t("member.home_res_nfs_lbl")), big([{w, bg: `var(${nf.slow ? "--bad" : "--accent"})`, op: 0.6}], `<b style="left:50%" ${tip(t("member.home_res_nfs_base_tip", {ms: g1(nf.base)}))}></b>`),
-      `${nf.ms == null ? `<span class="mut">${esc(t("member.home_res_nfs_idle"))}</span>` : esc(t("member.home_res_nfs_val", {ms: g1(nf.ms)}))}<span class="mut">${esc(t("member.home_res_nfs_base_sub", {ms: g1(nf.base)}))}</span>`,
-      sp(r => r.nfs, {lo: 0, hi: Math.max(hi, ...rows.map(r => r.nfs || 0)), ref: nf.base}),
-      t("member.home_res_nfs_tip", {
-        path: nf.path, addr: nf.addr || "—", ops: g1(nf.ops), mib: g1(nf.mib), minOps: nf.min_ops, floor: nf.floor,
-        samp: nf.n < nf.need ? t("member.home_res_nfs_samp_low", {n: nf.n, need: nf.need, floor: nf.floor}) : t("member.home_res_nfs_samp_ok", {n: nf.n}),
-        slow: nf.slow ? t("member.home_res_nfs_slow_now") : "", psi: psiT("io"),
-      }));
-  }
-  const sg = st.storage || {}, L = hostLw(h);
-  if (L) {
-    const ht = heatTag(lwHeat(L));
-    s += row(esc(t("member.home_res_lw_lbl")), lwBar(L, sg.local), lwVal(L) + (ht ? " " + ht : ""), esc(t(h.borrow ? "member.home_res_lw_borrow_wipe" : "member.home_res_lw_renew_wipe")),
-      t("member.home_res_lw_tip", {base: LW_TIP}));
-  }
-  const dk = pr.disk;
-  if (dk) s += row(esc(t("member.home_res_dk_io_lbl")), big([{w: dk.busy ?? 0, bg: "var(--accent)", op: 0.6}]),
-    dk.busy == null ? "—" : `${esc(t("member.home_res_dk_busy", {pct: Math.round(dk.busy)}))}${dk.await != null ? `<span class="mut">${esc(t("member.home_res_dk_await", {ms: g1(dk.await)}))}</span>` : ""}`, sp(r => r.busy),
-    t("member.home_res_dk_io_tip", {dev: dk.dev, psi: psiT("io")}));
-  const ps = [...new Set([...jobsOf(h).map(j => j.project).filter(Boolean), ...Object.keys(x?.byP || {}), ...Object.keys(sg.local || {})])];
-  const any = k => (st.gpu_procs || []).some(p => p.owner === k);
-  const otherJobsH = jobsOf(h).filter(isOtherJob);
-  const otherGpsH = (st.gpu_procs || []).filter(p => p.owner === "other_job");
-  const otherPeople = [...new Set([...otherJobsH, ...otherGpsH].map(otherPersonName).filter(Boolean))];
-  const hasAnonOther = hasGpuAnonOther || otherJobsH.some(j => !otherPersonName(j));
-  const hasScratch = Object.values(sg.local || {}).some(v => v?.scratch);
-  const lg = `<div class="legend">${ps.map(p => `<span><span class="dot" style="background:${color(p)}"></span>${esc(p)}</span>`).join("")}
-    ${otherPeople.map(who => `<span><span class="dot" style="background:${personColor(who)}"></span>${esc(who)}</span>`).join("")}
-    ${hasAnonOther ? `<span><span class="dot" style="background:var(--faint)"></span>${esc(t("member.home_other_usage"))}</span>` : ""}
-    <span><span class="mark-dot"></span>${esc(t("member.home_res_lg_mark"))}</span>
-    ${hasScratch ? `<span><span class="dot" style="background:var(--muted);opacity:.4"></span>${esc(t("member.home_res_lg_scratch"))}</span>` : ""}
-    ${any("keepalive") ? `<span><span class="dot" style="background:var(--faint)"></span>${esc(t("member.home_seg_gpu_ka"))}</span>` : ""}
-    ${hasUnknownVram ? `<span><span class="dot hatch-soft" style="background:var(--vram-unknown)"></span>${esc(t("member.home_res_lg_unknown"))}</span>` : ""}
-    ${hasUnavailVram ? `<span><span class="dot hatch-soft" style="background:var(--vram-unavail)"></span>${esc(t("member.home_query_fail"))}</span>` : ""}
-    ${hasExtVram ? `<span><span class="dot hatch" style="background:var(--warn)"></span>${esc(t("member.home_ext_gpu"))}</span>` : ""}
-    ${x?.common.length ? `<span><span class="dot" style="background:var(--faint)"></span>${esc(t("member.home_res_lg_common"))}</span>` : ""}
-    ${x?.rest.length ? `<span><span class="dot" style="background:var(--muted)"></span>${esc(t("member.home_res_lg_rest"))}</span>` : ""}
-    <span><span class="dot hatch" style="background:var(--muted)"></span>${esc(t("member.home_res_lg_hatch"))}</span>
-    ${L?.risk ? `<span><span class="dot hatch" style="background:var(--heat)"></span>${esc(t("member.home_res_lg_lw_risk"))}</span>` : ""}<span>${esc(t("member.home_res_lg_hover"))}</span></div>`;
-  return `<div class="card"><div class="chd"><b>${esc(t("member.home_res_title"))}</b><span class="sm mut">${esc(t("member.home_res_range_sub", {r: RANGE}))}</span>
-    <span class="seg">${[6, 24].map(r => `<button data-range="${r}" class="${r === RANGE ? "on" : ""}">${esc(t("member.home_res_range_btn", {r}))}</button>`).join("")}</span></div>
-    <div class="rs">${s}</div>${lg}</div>`;
-}

@@ -507,7 +507,7 @@ function requestLazyMods(names, how, targetKey) {
     if (rkey(route()) === targetKey || (route().drw && targetKey.startsWith("drw:"))) render(false);
   });
 }
-// V2 Vue 3 岛托管句柄（仅当前页处于在线 #/log、#/people 或 #/disk 且对应岛已加载时非空，避免筛选/轮询重建 Vue 实例）。
+// V2 Vue 3 岛托管句柄（仅当前页处于在线 #/、#/log、#/people 或 #/disk 且对应岛已加载时非空，避免筛选/轮询重建 Vue 实例）。
 let V2_ACTIVE = null;
 let V2_FOCUS_SEQ = 0;
 function unmountV2Island() {
@@ -518,6 +518,7 @@ function unmountV2Island() {
 function v2MountFn(kind) {
   const reg = window.__LABMON_V2__;
   if (!reg) return null;
+  if (kind === "home") return reg.mountOverview || null;
   if (kind === "log") return reg.mountLog || null;
   if (kind === "people") return reg.mountPeople || null;
   if (kind === "disk") return reg.mountDisk || null;
@@ -528,18 +529,21 @@ function flushV2FocusAndPops(kind) {
   if (FFOCUS) { const f = document.getElementById(FFOCUS); if (f) { f.focus({preventScroll: true}); FFOCUS = null; } }
   tipCheck();
   fitPops();
+  if (kind === "home") drawTimeline();
 }
-function mountOrUpdateV2Island(kind, r, view, bannersHtml, how = false) {
+function mountOrUpdateV2Island(kind, r, view, bannersHtml, how = false, getKpi = null) {
   const mountFn = v2MountFn(kind);
   const mountId = `v2-mount-${kind}`;
   const nextProps = kind === "log"
     ? {lang: langResolved(), filter: r.f || {}, context: buildOverviewV2Context()}
     : kind === "people"
       ? {lang: langResolved(), context: buildOverviewPeopleContext()}
-      : {lang: langResolved(), context: {...buildOverviewDiskContext(r), focusToken: how === true ? ++V2_FOCUS_SEQ : V2_FOCUS_SEQ}};
+      : kind === "home"
+        ? {lang: langResolved(), context: homeOverviewContext({}, getKpi)}
+        : {lang: langResolved(), context: {...buildOverviewDiskContext(r), focusToken: how === true ? ++V2_FOCUS_SEQ : V2_FOCUS_SEQ}};
   const nextKey = kind === "log"
     ? new URLSearchParams(Object.entries(nextProps.filter).filter(([, v]) => v).sort()).toString()
-    : kind === "disk" ? `${r.tab || "all"}:${r.id || ""}` : "people";
+    : kind === "disk" ? `${r.tab || "all"}:${r.id || ""}` : kind;
   if (V2_ACTIVE && V2_ACTIVE.kind === kind && V2_ACTIVE.el?.isConnected && V2_ACTIVE.view === view) {
     const bEl = V2_ACTIVE.bEl;
     if (bEl && bEl._html !== bannersHtml) { morphHtml(bEl, bannersHtml); bEl._html = bannersHtml; }
@@ -565,7 +569,7 @@ function mountOrUpdateV2Island(kind, r, view, bannersHtml, how = false) {
   LAST = "";
   pageScroller().scrollTop = 0;
   if (mountFn) {
-    const bridge = kind === "log" ? buildOverviewV2Bridge() : kind === "people" ? buildOverviewPeopleBridge() : buildOverviewDiskBridge();
+    const bridge = kind === "log" ? buildOverviewV2Bridge() : kind === "people" ? buildOverviewPeopleBridge() : kind === "home" ? buildOverviewHomeBridge() : buildOverviewDiskBridge();
     V2_ACTIVE = {kind, view, bEl, el, filterKey: nextKey, handle: mountFn(el, bridge, nextProps)};
   }
   return false;
@@ -787,6 +791,22 @@ function render(how, _kpiMemo = null) {
   }
   syncFrameActive(null);
   FRAME = null; frameFit(); view.hidden = false; setFramesVisible(frames, false); TLH = null;
+  if (r.kind === "home" && LIVE && v2MountFn("home")) {
+    const updated = mountOrUpdateV2Island("home", r, view, standbyBar() + lanBar() + sessionBar(), how, getKpi);
+    drawer(r, getKpi);
+    if (updated) {
+      Promise.resolve().then(() => Promise.resolve()).then(() => flushV2FocusAndPops("home"));
+    } else {
+      flushV2FocusAndPops("home");
+    }
+    scheduleOverviewPreheat();
+    const homeNeed = overviewMissingModules([
+      ...(homeHostMode() === "card" ? ["ov-storage"] : []),
+      ...(!homePrefs().hidden.includes("rec") ? ["ov-sched"] : []),
+    ]);
+    if (homeNeed.length) ensureOverviewModules(homeNeed, {silent: true}).then(() => { if (route().kind === "home") render(false); }, () => {});
+    return;
+  }
   if (r.kind === "log" || r.kind === "people" || (r.kind === "disk" && LIVE && (!!v2MountFn("disk") || !!overviewLazyManifest()))) {
     const bannersHtml = standbyBar() + lanBar();
     const mountFn = LIVE ? v2MountFn(r.kind) : null;

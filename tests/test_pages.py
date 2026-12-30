@@ -3069,5 +3069,52 @@ class HostMaintenancePageTest(LargeTest):
         for k, v in res.items():
             self.assertTrue(v, f"admin browser polish fix 失败 {k}: {res}")
 
+    def test_v2_overview_island_e2e_and_lang_switch(self):
+        """M3-4a：在线 #/ 挂载 v2-overview 岛（真实快照 → homeOverviewContext → Vue 渲染、KPI 抽屉高亮、时间线控制栏、XSS 与双语切换）。"""
+        ov_data = S.overview()
+        evil_data = S.overview_evil()
+        ov_html = C.render_offline("overview.html", ov_data)
+        js = (
+            "const fs=require('fs'),vm=require('vm'),{mkCtx,run,leak,ADMIN_ME}=require('./tests/pages/dom.js');\n"
+            "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.ov.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
+            "const keyRe=/\\b(?:common|auth|member|disk|colab|onboard)\\.(?!md\\b|txt\\b|json\\b|py\\b|sh\\b|research\\.google\\.com\\b)[a-z0-9_]+\\b/;\n"
+            "const mount=data=>{const O=mkCtx(m[1],data,{filename:'overview.js',path:'/',hash:'#/',me:{...ADMIN_ME,account:true,lang:'zh-CN',resolved_lang:'zh-CN'}});\n"
+            "  new vm.Script(fs.readFileSync('labmon/web_dist/v2-runtime.js','utf8'),{filename:'v2-runtime.js'}).runInContext(O);\n"
+            "  new vm.Script(fs.readFileSync('labmon/web_dist/v2-overview.js','utf8'),{filename:'v2-overview.js'}).runInContext(O);\n"
+            "  run(O,'render(true);');return O;};\n"
+            "(async()=>{\n"
+            "  const O=mount(inp.data);\n"
+            "  const htmlZh=O.document.getElementById('view').innerHTML;\n"
+            "  const hasActive=run(O,'V2_ACTIVE?.kind===\"home\"');\n"
+            "  const hasTlSvg=!!O.document.getElementById('tlbox')?.innerHTML.includes('<svg ');\n"
+            "  const tlOwned=O.document.getElementById('tlctl')?.getAttribute?.('data-v2-owned')==='1';\n"
+            "  run(O,'location.hash=\"#/kpi/compute\";render(\"keep\");');await Promise.resolve();await Promise.resolve();\n"
+            "  const htmlKpi=O.document.getElementById('view').innerHTML;\n"
+            "  run(O,'location.hash=\"#/\";AL_EXP=true;render(false);');await Promise.resolve();await Promise.resolve();\n"
+            "  const htmlExp=O.document.getElementById('view').innerHTML;\n"
+            "  run(O,'setLangPref(\"en\");');await Promise.resolve();await Promise.resolve();\n"
+            "  const htmlEn=O.document.getElementById('view').innerHTML;\n"
+            "  run(O,'location.hash=\"#/log\";render(true);');\n"
+            "  const unmounted=run(O,'V2_ACTIVE===null');\n"
+            "  const E=mount(inp.evil);\n"
+            "  const htmlEvil=E.document.getElementById('view').innerHTML;\n"
+            "  const rawEvil=/<i id=x>|<script>|<!--(?!(?:v-if)?-->)/.test(htmlEvil);\n"
+            "  console.log(JSON.stringify({\n"
+            "    hasActive,unmounted,hasTlSvg,tlOwned,\n"
+            "    zhOk:htmlZh.includes('class=\"kpis ')&&htmlZh.includes('data-hkpi=\"compute\"')&&htmlZh.includes('data-v2-owned=\"1\"')&&!leak(htmlZh)&&!keyRe.test(htmlZh),\n"
+            "    kpiOn:htmlKpi.includes('kpi-go on')&&htmlKpi.includes('data-hkpi=\"compute\"')&&htmlKpi.includes('aria-expanded=\"true\"'),\n"
+            "    alOpen:!htmlZh.includes('id=\"home-alerts\"')||!htmlZh.includes('data-alexp')||htmlExp.includes('al-open'),\n"
+            "    svcOk:htmlZh.includes('svc-fold')&&htmlZh.includes('svc-t'),\n"
+            "    enOk:htmlEn.includes('Details')&&!leak(htmlEn)&&!keyRe.test(htmlEn),\n"
+            "    evilSafe:!rawEvil&&!leak(htmlEvil),\n"
+            "  }));\n"
+            "})().catch(e=>{console.error(e);process.exit(1);});\n"
+        )
+        p = self._run_maint_node(js, {"ov": ov_html, "data": ov_data, "evil": evil_data})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout.strip())
+        for k, v in res.items():
+            self.assertTrue(v, f"v2-overview e2e 断言失败 {k}: {res}")
+
 if __name__ == "__main__":
     unittest.main()

@@ -1636,7 +1636,7 @@ function topbar(r, colab = null) {
 /* ---------- 非首屏重模块按需懒加载与空闲预热（#1796 PR-2） ---------- */
 // HTTP 在线模式仅同步加载 i18n、common、ov-core、ov-home、ov-app，其余重模块经 __LABMON_LAZY_MODULES__ 并发去重懒加载并在首屏后空闲预热；
 // 离线单文件（inline=True）不注入清单，全部模块已就位，ensureOverviewModules 立即 resolve。
-const OV_LAZY_ALL = ["v2-runtime", "ov-help", "ov-account", "ov-sched", "ov-storage", "ov-fleet", "ov-fleetops", "ov-fleetgrab", "ov-project", "ov-colab", "ov-announce", "v2-log", "v2-people", "v2-disk"];
+const OV_LAZY_ALL = ["v2-runtime", "v2-overview", "ov-help", "ov-account", "ov-sched", "ov-storage", "ov-fleet", "ov-fleetops", "ov-fleetgrab", "ov-project", "ov-colab", "ov-announce", "v2-log", "v2-people", "v2-disk"];
 const OV_LAZY_LOADED = new Set();
 const OV_LAZY_PROM = new Map();
 const OV_LAZY_ERR = new Set();
@@ -1750,7 +1750,14 @@ function scheduleOverviewPreheat() {
     if (!rest.length) return;
     const batch = rest.slice(0, 2);
     const nextIdx = OV_LAZY_ALL.indexOf(batch[batch.length - 1]) + 1;
-    ensureOverviewModules(batch, {silent: true}).catch(() => {}).finally(() => {
+    ensureOverviewModules(batch, {silent: true}).then(() => {
+      if (batch.includes("v2-overview") && typeof LIVE !== "undefined" && LIVE && typeof route === "function" && route().kind === "home"
+        && typeof v2MountFn === "function" && v2MountFn("home") && !(typeof V2_ACTIVE !== "undefined" && V2_ACTIVE?.kind === "home")
+        && !(typeof tlBusy === "function" && tlBusy()) && !(typeof selecting === "function" && selecting())
+        && !(typeof editing === "function" && editing()) && !(typeof POP !== "undefined" && POP)) {
+        render(false);
+      }
+    }, () => {}).finally(() => {
       if (nextIdx >= OV_LAZY_ALL.length) return;
       if (typeof requestIdleCallback === "function") requestIdleCallback(() => runBatch(nextIdx), {timeout: 2000});
       else setTimeout(() => runBatch(nextIdx), 800);
