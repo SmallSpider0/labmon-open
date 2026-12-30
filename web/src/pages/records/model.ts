@@ -1,5 +1,5 @@
 import type { RecordRow, RecordView, RecordsParams } from "../../../../labmon/types/api.generated";
-import type { OpGroup, RecordsFilter, RecordsHostContext, SharedRecGroup, TranslateFn } from "../../bridge/types";
+import type { OpGroup, RecordsFilter, SharedRecGroup, TranslateFn } from "../../bridge/types";
 
 export const LOG_LIMIT = 200;
 export const LOG_CATS_TTL_MS = 60000;
@@ -241,56 +241,6 @@ export function groupByDay(rows: ReadonlyArray<RecordRow>): DayGroup[] {
     }
   }
   return out;
-}
-
-export function recName(id: string, e: RecordRow | null, ctx: RecordsHostContext): string {
-  return ctx.hostLabels[id] || (e?.who && ctx.serverIds.includes(id) ? e.who : ctx.hostHolders[id] || id);
-}
-
-export function recText(e: RecordRow, ctx: RecordsHostContext): string {
-  const hs = hostsOf(e);
-  if (hs.length !== 1) return e.msg;
-  const id = hs[0] ?? "";
-  const names = [id, e.who || "", ctx.hostHolders[id] || "", ctx.hostLabels[id] || ""].filter(Boolean);
-  if (!names.length) return e.msg;
-  const escaped = names.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  const re = new RegExp(`^(?:${escaped.join("|")})(?:\uff08[^\uff09]*\uff09)?\\s*`);
-  return e.msg.replace(re, "") || e.msg;
-}
-
-export function recDest(e: RecordRow, ctx: RecordsHostContext, catOf: (kind: string) => string): string | null {
-  const hs = hostsOf(e);
-  if (hs.length === 1) {
-    const id = hs[0] ?? "";
-    const enc = encodeURIComponent(id);
-    return ctx.hostIds.includes(id) ? `#/host-drw/${enc}` : ctx.serverIds.includes(id) ? `#/hosts/scm/srv/${enc}` : null;
-  }
-  if (!hs.length) {
-    if (catOf(e.kind) === "keepalive" || /\u4fdd\u6d3b\u5b88\u62a4/.test(e.msg)) return "#/hosts/scm/auto";
-    if (e.who && ctx.people.includes(e.who)) return `#/people/${encodeURIComponent(e.who)}`;
-    if (e.project && ctx.visibleProjectIds.includes(e.project)) return `#/p/${encodeURIComponent(e.project)}`;
-  }
-  return null;
-}
-
-export interface SplitDetail {
-  readonly full: string;
-  readonly preview: string;
-  readonly collapsible: boolean;
-}
-
-export function splitNotifyDetail(bodyDet: string): SplitDetail {
-  if (!bodyDet) return { full: "", preview: "", collapsible: false };
-  const lines = bodyDet.split("\n");
-  const chars = Array.from(bodyDet);
-  if (lines.length <= 2 && chars.length <= 120) {
-    return { full: bodyDet, preview: bodyDet, collapsible: false };
-  }
-  const two = lines.slice(0, 2).join("\n");
-  const twoChars = Array.from(two);
-  const preview =
-    twoChars.length > 120 ? `${twoChars.slice(0, 120).join("")}…` : lines.length > 2 ? `${two}…` : two;
-  return { full: bodyDet, preview, collapsible: true };
 }
 
 export interface FilterChipItem {

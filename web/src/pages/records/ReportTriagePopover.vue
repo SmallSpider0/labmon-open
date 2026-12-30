@@ -25,10 +25,6 @@ const errMsg = ref("");
 const rt = (k: string, p?: Readonly<Record<string, unknown>>) => props.bridge.t(`admin.sched_rt_${k}`, p);
 const statusEntries = computed(() => { void props.lang; return props.bridge.reportTriageEntries?.() ?? []; });
 
-function onDocClick(ev: Event): void {
-  if (props.open && !busy.value && !rootRef.value?.contains(ev.target as Node | null)) props.onToggle("");
-}
-
 function onDocKey(ev: KeyboardEvent): void {
   if (!props.open || ev.key !== "Escape") return;
   ev.preventDefault();
@@ -38,7 +34,6 @@ function onDocKey(ev: KeyboardEvent): void {
 
 const bindDoc = (on: boolean) => {
   const fn = on ? document.addEventListener : document.removeEventListener;
-  fn.call(document, "pointerdown", onDocClick, true);
   fn.call(document, "keydown", onDocKey as EventListener, true);
 };
 
@@ -95,7 +90,7 @@ async function onSave(): Promise<void> {
     <button type="button" class="btn mini-btn" data-rtriage="open" :data-rid="reportId" @click="onToggle(reportId)">
       {{ rt(current ? "edit" : "open") }}
     </button>
-    <div v-if="open" class="pop pop-c" role="dialog" :aria-label="rt('title', { rid: reportId })">
+    <div v-if="open" class="pop pop-c keep" role="dialog" :aria-label="rt('title', { rid: reportId })">
       <div class="rt-form">
         <b>{{ rt("title", { rid: reportId }) }}</b>
         <div class="rt-fld">

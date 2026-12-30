@@ -4,7 +4,7 @@ import type { Language, RecordRow, ReportTriage, ReportsSummary } from "../../..
 import type { RecordsApiClient } from "../../api/client";
 import type { OverviewHostBridge, RecordsHostContext } from "../../bridge/types";
 import ReportTriagePopover from "./ReportTriagePopover.vue";
-import { type GroupedRecord, RCAT_ICON, hostsOf, numField, recDest, recName, recText, rowKey, splitNotifyDetail, strField } from "./model";
+import { type GroupedRecord, RCAT_ICON, hostsOf, numField, rowKey, strField } from "./model";
 
 const props = defineProps<{
   item: GroupedRecord;
@@ -35,8 +35,11 @@ const rKey = computed(() => {
   return (e.kind === "project_maintenance" && strField(e as Readonly<Record<string, unknown>>, "operation_id")) || rowKey(e);
 });
 const open = computed(() => props.expandedKeys.has(rKey.value));
+const rName = (hid: string, e: RecordRow | null) => b.recName?.(hid, e) ?? hid;
+const rText = (e: RecordRow) => b.recText?.(e) ?? e.msg;
+const sDetail = (body: string) => b.splitNotifyDetail?.(body) ?? { full: body, preview: body, collapsible: false };
 const href = computed(() => {
-  const dest = recDest(primary.value, props.context, (k) => evk(k).cat);
+  const dest = b.recDest?.(primary.value) ?? null;
   return dest && dest !== props.context.currentHash ? dest : null;
 });
 const isDrw = computed(() => !!href.value && /^#\/(?:host-drw|hosts\/scm|people)\//.test(href.value));
@@ -74,8 +77,8 @@ const v = computed(() => {
       m: "notify" as const, tm: tm(e.t), tn: nt, cls: sev === "info" && nt === "ok" ? "rr-info" : "", cat: "notify", lbl: nl,
       sev: sev === "urgent" ? { t: t("common.notify_sev_urgent"), c: "b-bad tag-sm" } : sev === "info" ? { t: t("common.notify_sev_info"), c: "b-mute tag-sm" } : null,
       cid, cl: b.pushCatLabel?.(cid) ?? cid, ch: ch ? (b.notifyChanLabel?.(ch) ?? ch) : "", cnt: cnt > 1 ? cnt : 0,
-      to: c.isAdmin ? strField(raw, "to") : "", txt: en ? sm : tt || rd.split("\n")[0] || sm || recText(e, c),
-      why: b.notifyReasonText?.(raw) ?? "", sd: splitNotifyDetail(body), hs: [] as ReadonlyArray<string>, p: e.project || null, kids: null,
+      to: c.isAdmin ? strField(raw, "to") : "", txt: en ? sm : tt || rd.split("\n")[0] || sm || rText(e),
+      why: b.notifyReasonText?.(raw) ?? "", sd: sDetail(body), hs: [] as ReadonlyArray<string>, p: e.project || null, kids: null,
     };
   }
   if (e.kind === "project_maintenance") {
@@ -85,7 +88,7 @@ const v = computed(() => {
       txt: b.maintenanceText?.(raw) ?? e.msg, det: b.maintenanceDetail?.(raw) ?? (e.detail || ""), hs: props.showHost ? hostsOf(e) : [], p: e.project || null, kids: null,
     };
   }
-  const txt = recText(e, c), rep = e.kind === "report", n = rows.length, occ = rep ? numField(raw, "occurred") : null;
+  const txt = rText(e), rep = e.kind === "report", n = rows.length, occ = rep ? numField(raw, "occurred") : null;
   const tr = rep ? (raw.triage as ReportTriage | undefined) : undefined;
   const rk = rep ? strField(raw, "report_kind") : "";
   return {
@@ -133,7 +136,7 @@ function onProjClick(ev: MouseEvent, pid: string): void {
       <div class="rr-m">
         <span v-if="v.lbl" class="rr-k">{{ v.lbl }}</span>
         <button v-if="v.m === 'notify' && v.to" type="button" class="rchip" :data-rto="v.to" :data-tip="t('member.sh_rec_to_tip', { to: v.to })" @click.stop="onTo(v.to)">→ {{ v.to }}</button>
-        <button v-for="hid in v.hs" :key="hid" type="button" class="rchip" :data-rf="hid" :data-tip="t('member.sh_rec_host_tip', { name: recName(hid, primary, context), id: hid })" @click.stop="onHost(hid)">{{ recName(hid, primary, context) }}</button>
+        <button v-for="hid in v.hs" :key="hid" type="button" class="rchip" :data-rf="hid" :data-tip="t('member.sh_rec_host_tip', { name: rName(hid, primary), id: hid })" @click.stop="onHost(hid)">{{ rName(hid, primary) }}</button>
         <span class="rr-x">
           <template v-if="v.p">
             <span class="nw"><span class="dot" :style="{ background: projCol(v.p) }" /><a v-if="visProj(v.p)" :href="`#/p/${encodeURIComponent(v.p)}`" @click.stop="onProjClick($event, v.p)">{{ v.p }}</a><span v-else>{{ v.p }}</span></span>

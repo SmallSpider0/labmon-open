@@ -10,14 +10,13 @@ import {
   mergeRows,
   normalizeFilterPatch,
   rowKey,
-  splitNotifyDetail,
   tabFilter,
   toRenderGroups,
 } from "../src/pages/records/model";
 import { createRecordsStore } from "../src/pages/records/store";
-import { loadCoreRecGroup } from "./helpers/recGroup";
+import { loadCoreRecHelpers } from "./helpers/recGroup";
 
-const groupRecords = loadCoreRecGroup();
+const { recGroup: groupRecords, splitNotifyDetail } = loadCoreRecHelpers();
 
 const NOW = 1_760_000_000;
 

@@ -2,38 +2,96 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import type { RecordRow } from "../../../labmon/types/api.generated";
-import type { SharedRecGroup } from "../../src/bridge/types";
+import type { RecordsHostContext, SharedRecGroup, SplitDetail } from "../../src/bridge/types";
 
 const CORE_JS_PATH = path.resolve(__dirname, "../../../labmon/overview_js/core.js");
 
-let cachedFn:
-  | ((rows: ReadonlyArray<RecordRow>, catOf?: (kind: string) => string) => ReadonlyArray<SharedRecGroup>)
-  | null = null;
+export interface CoreRecHelpers {
+  readonly recGroup: (
+    rows: ReadonlyArray<RecordRow>,
+    catOf?: (kind: string) => string,
+  ) => ReadonlyArray<SharedRecGroup>;
+  readonly recName: (id: string, row: RecordRow | null) => string;
+  readonly recText: (row: RecordRow) => string;
+  readonly recDest: (row: RecordRow) => string | null;
+  readonly splitNotifyDetail: (bodyDet: string) => SplitDetail;
+}
 
-/** 直接从 labmon/overview_js/core.js 加载唯一实现的 recGroup，避免测试复制分组逻辑。 */
-export function loadCoreRecGroup(): (
-  rows: ReadonlyArray<RecordRow>,
-  catOf?: (kind: string) => string,
-) => ReadonlyArray<SharedRecGroup> {
-  if (cachedFn) return cachedFn;
+function readSnippet(): string {
   const src = readFileSync(CORE_JS_PATH, "utf8");
   const start = src.indexOf("const rowKey =");
   const end = src.indexOf("const LANOFF =");
   if (start < 0 || end <= start) {
-    throw new Error("未在 labmon/overview_js/core.js 中找到 rowKey/hostsOf/recGroup 片段");
+    throw new Error("未在 labmon/overview_js/core.js 中找到记录共享函数片段");
   }
-  const snippet = src.slice(start, end);
+  return src.slice(start, end);
+}
+
+/** 直接从 labmon/overview_js/core.js 加载记录展示唯一实现，避免测试复制业务规则。 */
+export function loadCoreRecHelpers(
+  hostCtx?: () => RecordsHostContext,
+  catOfFn?: (kind: string) => string,
+): CoreRecHelpers {
+  const snippet = readSnippet();
+  const getCtx: () => RecordsHostContext = hostCtx ?? (() => ({
+    live: true,
+    isAdmin: false,
+    canFullScope: false,
+    generated: 0,
+    currentHash: "#/log",
+    reportsSummary: null,
+    hosts: [],
+    hostIds: [],
+    serverIds: [],
+    hostLabels: {},
+    hostHolders: {},
+    eventCats: [],
+    projects: [],
+    visibleProjectIds: [],
+    projectColors: {},
+    accounts: [],
+    people: [],
+    opNames: {},
+  }));
+  const D = {};
+  const syncD = () => {
+    const c = getCtx();
+    const target = D as Record<string, unknown>;
+    target.generated = c.generated;
+    target.hosts = c.hosts.map((h) => ({ id: h.id, label: h.label }));
+    target.fleet = {
+      servers: c.serverIds.map((id) => ({ id, holder: c.hostHolders[id] ?? "" })),
+      mine: [],
+    };
+  };
+  syncD();
   const ctx = vm.createContext({
-    evk: () => ["", "mute", "board"],
+    D,
+    DH: {
+      host: (id: string) => `#/host-drw/${encodeURIComponent(id)}`,
+      srv: (id: string) => `#/hosts/scm/srv/${encodeURIComponent(id)}`,
+      person: (n: string) => `#/people/${encodeURIComponent(n)}`,
+      auto: () => "#/hosts/scm/auto",
+    },
+    eventKindMeta: (k: string) => ["", "mute", catOfFn ? catOfFn(k) : "board"],
+    fops: () => ({ people: Object.fromEntries(getCtx().people.map((p) => [p, {}])) }),
+    visibleProject: (pid: string | null | undefined) => !!pid && getCtx().visibleProjectIds.includes(pid),
+    __syncD: syncD,
   });
   vm.runInContext(
-    `${snippet}\nthis.__recGroup = (rows, catOf) => recGroup(rows, catOf, rowKey);`,
+    `${snippet}\nthis.__helpers = {
+      recGroup: (rows, catOf) => recGroup(rows, catOf, rowKey),
+      recName: (id, e) => { __syncD(); return recName(id, e); },
+      recText: (e) => { __syncD(); return recText(e); },
+      recDest: (e) => { __syncD(); return recDest(e); },
+      splitNotifyDetail: (body) => splitNotifyDetail(body),
+    };`,
     ctx,
-    { filename: "overview_js/core.js#recGroup" },
+    { filename: "overview_js/core.js#recHelpers" },
   );
-  cachedFn = ctx.__recGroup as (
-    rows: ReadonlyArray<RecordRow>,
-    catOf?: (kind: string) => string,
-  ) => ReadonlyArray<SharedRecGroup>;
-  return cachedFn;
+  return ctx.__helpers as CoreRecHelpers;
+}
+
+export function loadCoreRecGroup() {
+  return loadCoreRecHelpers().recGroup;
 }

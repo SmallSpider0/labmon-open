@@ -7,9 +7,7 @@ import type { Language, RecordRow, RecordsResp, ReportTriageResp } from "../../l
 import { createRecordsApiClient } from "../src/api/client";
 import type { OverviewHostBridge, RecordsFilter, RecordsHostContext } from "../src/bridge/types";
 import RecordsPage from "../src/pages/records/RecordsPage.vue";
-import { loadCoreRecGroup } from "./helpers/recGroup";
-
-const coreGroupRecords = loadCoreRecGroup();
+import { loadCoreRecHelpers } from "./helpers/recGroup";
 
 const REPO_ROOT = path.resolve(__dirname, "../..");
 const NOW = Math.floor(new Date(2026, 5, 10, 12, 0, 0).getTime() / 1000);
@@ -90,8 +88,18 @@ function makeBridge(
   onUnauthorized = vi.fn(),
   selectingSpy = vi.fn(() => false),
   fitPopsSpy = vi.fn(),
+  hostCtx?: () => RecordsHostContext,
 ): OverviewHostBridge {
   const t = makeT(lang);
+  const eventKind = (kind: string) => {
+    if (kind === "host_down") return { label: t("common.evk_host_down"), tone: "bad", cat: "link" };
+    if (kind === "op_start" || kind === "op_done") return { label: t("common.evk_op_done"), tone: "ok", cat: "op" };
+    if (kind === "project_maintenance") return { label: t("common.evk_project_maintenance"), tone: "warn", cat: "op" };
+    if (kind === "report") return { label: t("common.evk_report"), tone: "warn", cat: "report" };
+    if (kind === "report_triage") return { label: t("common.evk_report_triage"), tone: "ok", cat: "report" };
+    return { label: kind, tone: "mute", cat: "queue" };
+  };
+  const recHelpers = loadCoreRecHelpers(hostCtx, (k) => eventKind(k).cat);
   const statuses: ReadonlyArray<readonly [string, string, string]> = [
     ["accepted", t("common.rt_accepted"), "warn"],
     ["fixed", t("common.rt_fixed"), "ok"],
@@ -110,21 +118,18 @@ function makeBridge(
     selecting: selectingSpy,
     fitPops: fitPopsSpy,
     syncTopHeight: vi.fn(),
-    groupRecords: coreGroupRecords,
+    groupRecords: recHelpers.recGroup,
+    recName: recHelpers.recName,
+    recText: recHelpers.recText,
+    recDest: recHelpers.recDest,
+    splitNotifyDetail: recHelpers.splitNotifyDetail,
     apiClient: createRecordsApiClient({ fetch: fetchFn, onUnauthorized }),
     iconSvg: () => "<svg></svg>",
     helpTipHtml: (k) => `<button data-htip="${k}">?</button>`,
     ts: (sec) => `06-10 ${new Date(sec * 1000).toTimeString().slice(0, 5)}`,
     tsHM: (sec) => new Date(sec * 1000).toTimeString().slice(0, 5),
     tsMD: (sec) => `${String(new Date(sec * 1000).getMonth() + 1).padStart(2, "0")}-${String(new Date(sec * 1000).getDate()).padStart(2, "0")}`,
-    eventKind: (kind) => {
-      if (kind === "host_down") return { label: t("common.evk_host_down"), tone: "bad", cat: "link" };
-      if (kind === "op_start" || kind === "op_done") return { label: t("common.evk_op_done"), tone: "ok", cat: "op" };
-      if (kind === "project_maintenance") return { label: t("common.evk_project_maintenance"), tone: "warn", cat: "op" };
-      if (kind === "report") return { label: t("common.evk_report"), tone: "warn", cat: "report" };
-      if (kind === "report_triage") return { label: t("common.evk_report_triage"), tone: "ok", cat: "report" };
-      return { label: kind, tone: "mute", cat: "queue" };
-    },
+    eventKind,
     eventCatLabel: (cat, fb) => t(`common.ecat_${cat}`) !== `common.ecat_${cat}` ? t(`common.ecat_${cat}`) : (fb || cat),
     fleetOpLabel: (name) => (name === "续租" || name === "renew" ? t("common.fop_renew") : name),
     pushCats: () => [
@@ -217,13 +222,14 @@ function mountPage(opts: {
   const navSpy = opts.navSpy ?? vi.fn();
   const selectingSpy = opts.selectingSpy ?? vi.fn(() => false);
   const fitPopsSpy = opts.fitPopsSpy ?? vi.fn();
-  const bridge = makeBridge(lang, fetchFn, navSpy, opts.patchSummary, opts.onUnauthorized, selectingSpy, fitPopsSpy);
+  const hostCtx = opts.context ?? makeContext();
+  const bridge = makeBridge(lang, fetchFn, navSpy, opts.patchSummary, opts.onUnauthorized, selectingSpy, fitPopsSpy, () => hostCtx);
   const w = mount(RecordsPage, {
     attachTo: document.body,
     props: {
       lang,
       filter: opts.filter ?? {},
-      context: opts.context ?? makeContext(),
+      context: hostCtx,
       bridge,
     },
   });
@@ -742,5 +748,24 @@ describe("RecordsPage migrated ledger cases", () => {
     expect(plainEv.defaultPrevented).toBe(true);
     expect(navSpy).toHaveBeenCalledWith("#/p/proj-a");
     wProj.unmount();
+  });
+
+  it("处置表单带 keep：点击外部不关闭也不丢失未保存草稿，按 Esc 或取消关闭", async () => {
+    const { w } = mountPage({
+      rows: [{ t: NOW - 10, kind: "report", report_id: "R-keep-1", reporter: "amy", report_kind: "bug", msg: "keep test" }],
+    });
+    await flushPromises();
+    await w.find('[data-rtriage="open"][data-rid="R-keep-1"]').trigger("click");
+    await nextTick();
+    expect(w.find(".pop.keep").exists()).toBe(true);
+    await w.find('[data-pop-field="note"]').setValue("未保存草稿");
+    document.body.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    await nextTick();
+    expect(w.find('[data-pop-field="note"]').exists()).toBe(true);
+    expect((w.find('[data-pop-field="note"]').element as HTMLInputElement).value).toBe("未保存草稿");
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await nextTick();
+    expect(w.find(".pop.keep").exists()).toBe(false);
+    w.unmount();
   });
 });

@@ -4327,62 +4327,9 @@ const recNote = (f, n) => { const r = RECS[recQ(f, n)]?.rows; return r?.length ?
 // 连同期间与结束后 5 分钟里这几台的连接、平台类记录合成一条；挨着的同一类、同一台的合成一条（×N）。点 ×N 展开
 const RCAT = {link: "wifi", op: "cloud", config: "gear", lease: "hourglass", keepalive: "shield", disk: "db", sched: "zap", queue: "list", notify: "bell", board: "dash", report: "flag"};
 const REXP = new Set();            // 展开着的合并记录（按其中最新一条的 rowKey）
-// hostsOf / recGroup 已上收至 overview_js/core.js 作为总览片段与 Vue 记录页唯一实现
-let _REC_IDX = null;
-function _recIdx() {
-  const hs = D.hosts || [], fl = D.fleet || null, gen = D.generated;
-  const hLen = hs.length, sLen = fl?.servers?.length || 0, mLen = fl?.mine?.length || 0;
-  if (_REC_IDX && _REC_IDX.gen === gen && _REC_IDX.hosts === hs && _REC_IDX.fleet === fl
-      && _REC_IDX.hLen === hLen && _REC_IDX.sLen === sLen && _REC_IDX.mLen === mLen) return _REC_IDX;
-  const hostMap = new Map(), fleetMap = new Map(), srvIds = new Set();
-  for (const h of hs) if (h && !hostMap.has(h.id)) hostMap.set(h.id, h);
-  if (fl) {
-    for (const s of (fl.servers || [])) {
-      if (!s) continue;
-      srvIds.add(s.id);
-      if (!fleetMap.has(s.id)) fleetMap.set(s.id, s);
-    }
-    for (const m of (fl.mine || [])) {
-      if (m && !fleetMap.has(m.id)) fleetMap.set(m.id, m);
-    }
-  }
-  _REC_IDX = {gen, hosts: hs, fleet: fl, hLen, sLen, mLen, hostMap, fleetMap, srvIds, reMap: new Map()};
-  return _REC_IDX;
-}
-// 这条记录说的是哪台：组内服务器取当时的使用人（who），自用主机取标签
-function recName(id, e) {
-  const idx = _recIdx(), h = idx.hostMap.get(id), x = idx.fleetMap.get(id);
-  return h ? h.label : x ? (e?.who || x.holder) : id;
-}
-// 正文：只说一台的，去掉正文开头重复的「名字（id）」（记录页前面有它的小签，主机页、抽屉里本来就是它）
-function recText(e) {
-  const hs = hostsOf(e);
-  if (hs.length !== 1) return e.msg;
-  const idx = _recIdx(), x = idx.fleetMap.get(hs[0]), h = idx.hostMap.get(hs[0]);
-  const ns = [hs[0], e.who, x?.holder, h?.label].filter(Boolean);
-  if (!ns.length) return e.msg;
-  const rk = ns.join("\0");
-  let re = idx.reMap.get(rk);
-  if (!re) {
-    const escNs = ns.map(n => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-    re = new RegExp(`^(?:${escNs.join("|")})(?:（[^）]*）)?\\s*`);
-    if (idx.reMap.size < 256) idx.reMap.set(rk, re);
-  }
-  const t = e.msg.replace(re, "");
-  return t || e.msg;
-}
-// 点一行去哪：在用主机打开主机详情抽屉，未登记的组内服务器开平台服务器抽屉，保活守护的设置开守护抽屉，人员的改动开这人的抽屉；已经在那儿了就不链（recDest 是不看当前地址的去处）
+// hostsOf / recGroup / _recIdx / recName / recText / recDest / splitNotifyDetail 已上收至 overview_js/core.js 作为总览片段与 Vue 记录页唯一实现
+// 点一行去哪：已经在那儿了就不链（recDest 是不看当前地址的去处）
 const recTarget = e => { const h = recDest(e); return h && h !== location.hash ? h : null; };
-function recDest(e) {
-  const hs = hostsOf(e), id = hs[0];
-  let h = null;
-  if (hs.length === 1) {
-    const idx = _recIdx();
-    h = idx.hostMap.has(id) ? DH.host(id) : idx.srvIds.has(id) ? DH.srv(id) : null;
-  } else if (!hs.length) h = evk(e.kind)[2] === "keepalive" || /保活守护/.test(e.msg) ? DH.auto() : e.who && fops().people?.[e.who] ? DH.person(e.who)
-    : visibleProject(e.project) ? "#/p/" + encodeURIComponent(e.project) : null;
-  return h;
-}
 const recNav = h => !h ? "" : `${parseDrw(h) ? "data-drw" : "data-go"}="${esc(h)}" tabindex="0" role="link"`;
 function reportTriagePop(e) {
   if (!LIVE || !ME?.admin || !e.report_id) return "";
@@ -4447,18 +4394,11 @@ async function reportTriageAct(act, rid) {
   render(false);
 }
 function notifyDetailHtml(bodyDet, key) {
-  if (!bodyDet) return "";
-  const lines = bodyDet.split("\n");
-  const chars = Array.from(bodyDet);
-  if (lines.length <= 2 && chars.length <= 120) return `<div class="rr-d">${esc(bodyDet)}</div>`;
+  const sd = splitNotifyDetail(bodyDet);
+  if (!sd.full) return "";
+  if (!sd.collapsible) return `<div class="rr-d">${esc(sd.full)}</div>`;
   const open = REXP.has(key);
-  let shown = bodyDet;
-  if (!open) {
-    const two = lines.slice(0, 2).join("\n");
-    const twoChars = Array.from(two);
-    shown = twoChars.length > 120 ? twoChars.slice(0, 120).join("") + "…" : (lines.length > 2 ? two + "…" : two);
-  }
-  return `<div class="rr-d${open ? "" : " rr-d-clip"}">${esc(shown)}</div>`
+  return `<div class="rr-d${open ? "" : " rr-d-clip"}">${esc(open ? sd.full : sd.preview)}</div>`
     + `<button type="button" class="rr-n rr-d-btn${open ? " on" : ""}" data-rexp="${esc(key)}" aria-expanded="${open}">${esc(t(open ? "common.notify_det_collapse" : "common.notify_det_expand"))}${icon("chev")}</button>`;
 }
 function recList(rows, o = {}) {

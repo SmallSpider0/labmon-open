@@ -9,7 +9,7 @@ const hostsOf = e => (Array.isArray(e?.hosts) && e.hosts.length ? e.hosts.filter
 // 一次平台操作（开始到完成或停下）连同期间与结束后 5 分钟里这几台的连接/平台类记录合成一条；
 // 同日同主机同项目的 wait 允许跨多机交错合并（#939）；挨着且同日同类的普通记录合成一条（×N），notify/pmaint/report 各自隔离。
 /** @param {any[]} rows @param {(kind: string) => string} [catOf] @param {(row: any) => string} [keyOf] @returns {any[]} */
-function recGroup(rows, catOf = k => evk(k)[2], keyOf = rowKey) {
+function recGroup(rows, catOf = k => eventKindMeta(k)[2], keyOf = rowKey) {
   const ops = [], inOp = new Map(), out = [];
   for (let i = rows.length - 1; i >= 0; i--) {
     const e = rows[i], o = ops.at(-1);
@@ -45,6 +45,69 @@ function recGroup(rows, catOf = k => evk(k)[2], keyOf = rowKey) {
     else out.push({k, rows: [e]});
   }
   return out;
+}
+let _REC_IDX = null;
+function _recIdx() {
+  const hs = D.hosts || [], fl = D.fleet || null, gen = D.generated;
+  const hLen = hs.length, sLen = fl?.servers?.length || 0, mLen = fl?.mine?.length || 0;
+  if (_REC_IDX && _REC_IDX.gen === gen && _REC_IDX.hosts === hs && _REC_IDX.fleet === fl
+      && _REC_IDX.hLen === hLen && _REC_IDX.sLen === sLen && _REC_IDX.mLen === mLen) return _REC_IDX;
+  const hostMap = new Map(), fleetMap = new Map(), srvIds = new Set();
+  for (const h of hs) if (h && !hostMap.has(h.id)) hostMap.set(h.id, h);
+  if (fl) {
+    for (const s of (fl.servers || [])) {
+      if (!s) continue;
+      srvIds.add(s.id);
+      if (!fleetMap.has(s.id)) fleetMap.set(s.id, s);
+    }
+    for (const m of (fl.mine || [])) {
+      if (m && !fleetMap.has(m.id)) fleetMap.set(m.id, m);
+    }
+  }
+  _REC_IDX = {gen, hosts: hs, fleet: fl, hLen, sLen, mLen, hostMap, fleetMap, srvIds, reMap: new Map()};
+  return _REC_IDX;
+}
+// 记录行名称、正文去前缀、跳转去处与长通知正文截断唯一实现（总览片段与 Vue 记录页经桥接共用）
+function recName(id, e) {
+  const idx = _recIdx(), h = idx.hostMap.get(id), x = idx.fleetMap.get(id);
+  return h ? h.label : x ? (e?.who || x.holder) : id;
+}
+function recText(e) {
+  const hs = hostsOf(e);
+  if (hs.length !== 1) return e.msg;
+  const idx = _recIdx(), x = idx.fleetMap.get(hs[0]), h = idx.hostMap.get(hs[0]);
+  const ns = [hs[0], e.who, x?.holder, h?.label].filter(Boolean);
+  if (!ns.length) return e.msg;
+  const rk = ns.join("\0");
+  let re = idx.reMap.get(rk);
+  if (!re) {
+    const escNs = ns.map(n => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    re = new RegExp(`^(?:${escNs.join("|")})(?:（[^）]*）)?\\s*`);
+    if (idx.reMap.size < 256) idx.reMap.set(rk, re);
+  }
+  const t = e.msg.replace(re, "");
+  return t || e.msg;
+}
+function recDest(e) {
+  const hs = hostsOf(e), id = hs[0];
+  let h = null;
+  if (hs.length === 1) {
+    const idx = _recIdx();
+    h = idx.hostMap.has(id) ? DH.host(id) : idx.srvIds.has(id) ? DH.srv(id) : null;
+  } else if (!hs.length) h = eventKindMeta(e.kind)[2] === "keepalive" || /\u4fdd\u6d3b\u5b88\u62a4/.test(e.msg) ? DH.auto() : e.who && fops().people?.[e.who] ? DH.person(e.who)
+    : visibleProject(e.project) ? "#/p/" + encodeURIComponent(e.project) : null;
+  return h;
+}
+/** @param {string} bodyDet @returns {{full: string; preview: string; collapsible: boolean}} */
+function splitNotifyDetail(bodyDet) {
+  if (!bodyDet) return {full: "", preview: "", collapsible: false};
+  const lines = bodyDet.split("\n");
+  const chars = Array.from(bodyDet);
+  if (lines.length <= 2 && chars.length <= 120) return {full: bodyDet, preview: bodyDet, collapsible: false};
+  const two = lines.slice(0, 2).join("\n");
+  const twoChars = Array.from(two);
+  const preview = twoChars.length > 120 ? twoChars.slice(0, 120).join("") + "…" : (lines.length > 2 ? two + "…" : two);
+  return {full: bodyDet, preview, collapsible: true};
 }
 const LANOFF = () => D.lan?.ok === false;          // 本机不在内网（看板连不上平台与任何一台服务器）
 const canUseFullScope = () => !!(LIVE && ME?.admin);

@@ -88,6 +88,12 @@ export type SharedRecGroup =
   | { readonly op: OpGroup; readonly k?: undefined; readonly rows?: undefined }
   | { readonly k: string; readonly rows: RecordRow[]; readonly op?: undefined };
 
+export interface SplitDetail {
+  readonly full: string;
+  readonly preview: string;
+  readonly collapsible: boolean;
+}
+
 export interface OverviewHostBridge {
   readonly t: TranslateFn;
   readonly lang: () => Language;
@@ -99,6 +105,10 @@ export interface OverviewHostBridge {
     rows: ReadonlyArray<RecordRow>,
     catOf?: (kind: string) => string,
   ) => ReadonlyArray<SharedRecGroup>;
+  readonly recName?: (id: string, row: RecordRow | null) => string;
+  readonly recText?: (row: RecordRow) => string;
+  readonly recDest?: (row: RecordRow) => string | null;
+  readonly splitNotifyDetail?: (bodyDet: string) => SplitDetail;
   readonly apiClient?: RecordsApiClient;
   readonly iconSvg?: (name: string) => string;
   readonly helpTipHtml?: (key: string) => string;

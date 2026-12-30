@@ -563,6 +563,10 @@ function buildOverviewV2Bridge() {
     fitPops: () => fitPops(),
     syncTopHeight: () => syncTopHeight(),
     groupRecords: (rows, catOf) => recGroup(rows, catOf, rowKey),
+    recName: (id, e) => recName(id, e),
+    recText: e => recText(e),
+    recDest: e => recDest(e),
+    splitNotifyDetail: body => splitNotifyDetail(body),
     iconSvg: name => icon(name),
     helpTipHtml: key => helpTip(key),
     ts: sec => ts(sec),
@@ -602,11 +606,16 @@ function buildOverviewV2Bridge() {
     onUnauthorized: () => { if (typeof labmonToLogin === "function") labmonToLogin(); },
   };
 }
-function mountOrUpdateLogIsland(r, view, bannersHtml) {
+function mountOrUpdateLogIsland(r, view, bannersHtml, how = false) {
   const nextProps = {lang: langResolved(), filter: r.f || {}, context: buildOverviewV2Context()};
+  const nextKey = new URLSearchParams(Object.entries(nextProps.filter).filter(([, v]) => v).sort()).toString();
   if (V2_ACTIVE && V2_ACTIVE.kind === "log" && V2_ACTIVE.el?.isConnected && document.getElementById("v2-mount-log") === V2_ACTIVE.el) {
     const bEl = document.getElementById("v2-banners");
     if (bEl && bEl._html !== bannersHtml) { morphHtml(bEl, bannersHtml); bEl._html = bannersHtml; }
+    if (how === true || V2_ACTIVE.filterKey !== nextKey) {
+      pageScroller().scrollTop = 0;
+      V2_ACTIVE.filterKey = nextKey;
+    }
     V2_ACTIVE.handle.update(nextProps);
     return;
   }
@@ -617,7 +626,7 @@ function mountOrUpdateLogIsland(r, view, bannersHtml) {
   pageScroller().scrollTop = 0;
   const el = document.getElementById("v2-mount-log");
   if (el && window.__LABMON_V2__?.mountLog) {
-    V2_ACTIVE = {kind: "log", el, handle: window.__LABMON_V2__.mountLog(el, buildOverviewV2Bridge(), nextProps)};
+    V2_ACTIVE = {kind: "log", el, filterKey: nextKey, handle: window.__LABMON_V2__.mountLog(el, buildOverviewV2Bridge(), nextProps)};
   }
 }
 function render(how, _kpiMemo = null) {
@@ -743,7 +752,7 @@ function render(how, _kpiMemo = null) {
   if (r.kind === "log") {
     const bannersHtml = standbyBar() + lanBar();
     if (LIVE && window.__LABMON_V2__?.mountLog) {
-      mountOrUpdateLogIsland(r, view, bannersHtml);
+      mountOrUpdateLogIsland(r, view, bannersHtml, how);
       drawer(r, getKpi);
       if (FFOCUS) { const el = document.getElementById(FFOCUS); el?.focus({preventScroll: true}); FFOCUS = null; }
       tipCheck();
