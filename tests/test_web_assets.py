@@ -239,7 +239,8 @@ class WebAssetsTest(SmallTest):
                 self.assertTrue(line.startswith(f"window.__LABMON_{key}__ = ") and line.endswith(";"))
             self.assertEqual(lines[-1], f'window.__LABMON_BOOT_LANG__ = "{lang}";')
             lazy = json.loads(lines[1].split(" = ")[1][:-1])
-            self.assertEqual(list(lazy.keys())[-len(web._V2_ISLAND_MODULES):], list(web._V2_ISLAND_MODULES))
+            self.assertEqual(list(lazy.keys())[-len(web._V2_OVERVIEW_ISLANDS):], list(web._V2_OVERVIEW_ISLANDS))
+            self.assertNotIn("v2-project", lazy)
             island = lazy["v2-log"]
             runtime = lazy["v2-runtime"]
             self.assertRegex(runtime, r"^assets/v2-runtime\.[0-9a-f]{12}\.js$")
@@ -252,10 +253,12 @@ class WebAssetsTest(SmallTest):
         with mock.patch.object(pages, "_attach_offline_storage", side_effect=lambda d, now: d):
             offline = pages.render_offline("overview.html", data)
         for mod in web._V2_ISLAND_MODULES:
-            self.assertNotIn(lazy[mod], offline)
+            self.assertNotIn(f"assets/{mod}.", offline)
             self.assertNotIn((pages.HERE / f"web_dist/{mod}.js").read_text(encoding="utf-8"), offline)
             self.assertNotIn(mod, pages.render_login({}))
-            self.assertNotIn(mod, pages.online_shell("page.html", asset_prefix="assets/"))
+        for mod in web._V2_OVERVIEW_ISLANDS:
+            if mod != "v2-runtime":
+                self.assertNotIn(mod, pages.online_shell("page.html", asset_prefix="assets/"))
         raw, = re.findall(r'<script id="labmon-offline-data" type="application/json">(.*?)</script>', offline, re.S)
         self.assertEqual(json.loads(raw), data)
         self.assertNotIn("<", raw)
@@ -274,8 +277,9 @@ class WebAssetsTest(SmallTest):
                 html = pages.online_shell("page.html", asset_prefix="../../assets/", lang=lang)
             self.assertIn("<title>labmon</title>", html)
             self.assertNotRegex(html, r'labmon-(?:offline-)?data|let (?:ME|D)\b|/\*__(?:DATA|ME)__')
-            self.assertNotIn("window.__LABMON_LAZY_MODULES__", html)
             self.assertIn('window.__LABMON_BOOT_MODE__ = "project";', html)
+            pg_lazy = json.loads(re.search(r"window\.__LABMON_LAZY_MODULES__ = (.*);", html)[1])
+            self.assertEqual(list(pg_lazy.keys()), list(web._V2_PAGE_ISLANDS))
             self.assertIn(f'window.__LABMON_BOOT_LANG__ = "{lang}";', html)
             names = re.findall(r'<script src="../../assets/([^.]+)\.[a-f0-9]{12}\.js" defer>', html)
             self.assertEqual(names, [f"i18n-page-{lang}", "web-meta", "web-boot"])

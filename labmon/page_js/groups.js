@@ -11,6 +11,18 @@ function tapTwice(st, id) {
 }
 function gsqClick(id) {
   if (!tapTwice(GSQ, id)) return false;
+  if (typeof V2_PG_ACTIVE !== "undefined" && V2_PG_ACTIVE) {
+    SS.set("gdone", true);
+    render();
+    afterProjectV2Flush(() => {
+      const row = document.querySelector?.(`details.gdone [data-gid="${CSS.escape(id)}"]`);
+      if (!row) return;
+      row.classList?.add?.("hl");
+      row.scrollIntoView?.({block: "center"});
+      pgTimeout(() => row.classList?.remove?.("hl"), 2500);
+    });
+    return true;
+  }
   const d = document.querySelector("details.gdone"); if (!d) return false;
   d.open = true; SS.set("gdone", true);
   hydrateLazy(d);
@@ -18,16 +30,21 @@ function gsqClick(id) {
   row.classList.add("hl"); row.scrollIntoView({block: "center"}); pgTimeout(() => row.classList.remove("hl"), 2500);
   return true;
 }
-function groupRowHtml(g) {
+function groupRowModel(g) {
   const gf = LS.get("gfilter", ""), active = gf === g.id;
   const gBar = segBar([[g.done, 1], [g.running, .5], [g.failed, 1, "var(--bad)"], [g.queued, .16]].map(([cnt, op, c]) => ({w: g.total ? cnt / g.total * 100 : 0, bg: c || g.color, op})), {cls: "meter", style: "margin:0;height:8px"});
   const st = g.status === "有失败" ? badge(t("member.page_grp_st_fail"), "b-bad") : g.status === "跑完待汇总" ? badge(t("member.page_grp_st_sum"), "b-warn") : g.status === "完成" ? badge(t("member.page_st_done"), "b-ok")
     : g.status === "未排队" ? `<span class="mut sm">${esc(t("member.page_grp_st_unq"))}</span>` : `<span class="sm num">${tsNear(g.eta_ts)}</span>`;
-  return `<div class="grow${active ? " on" : ""}" data-gid="${esc(g.id)}" role="button" tabindex="0" aria-pressed="${active ? "true" : "false"}" ${tip(t("member.page_grp_tip", {label: g.label, done: g.done, run: g.running, q: g.queued, fail: g.failed}) + (g.eta_ts ? "\n" + t("member.page_grp_eta", {at: ts(g.eta_ts)}) : "") + (g.ratios.length ? "\n" + t("member.page_grp_ratios") + "\n" + g.ratios.map(ratioText).join("\n") : "")
-    + (g.status === "跑完待汇总" && g.done_when ? "\n" + t("member.page_grp_done_when", {file: g.done_when.file, pat: g.done_when.pattern}) : "") + "\n" + t(active ? "member.page_grp_unfilt" : "member.page_grp_filt"))}>
-    <span class="row" style="gap:6px"><span class="dot" style="background:${g.color}"></span><span class="ell">${esc(g.label)}</span></span>
-    ${gBar}
-    <span class="mono num nw" style="text-align:right">${g.done}/${g.total}</span><span class="nw" style="text-align:right">${st}</span></div>`;
+  const rowTip = t("member.page_grp_tip", {label: g.label, done: g.done, run: g.running, q: g.queued, fail: g.failed}) + (g.eta_ts ? "\n" + t("member.page_grp_eta", {at: ts(g.eta_ts)}) : "") + (g.ratios.length ? "\n" + t("member.page_grp_ratios") + "\n" + g.ratios.map(ratioText).join("\n") : "")
+    + (g.status === "跑完待汇总" && g.done_when ? "\n" + t("member.page_grp_done_when", {file: g.done_when.file, pat: g.done_when.pattern}) : "") + "\n" + t(active ? "member.page_grp_unfilt" : "member.page_grp_filt");
+  return {id: String(g.id), label: String(g.label), color: g.color, active, barHtml: gBar, countText: `${g.done}/${g.total}`, statusHtml: st, tip: rowTip};
+}
+function groupRowHtml(g) {
+  const r = groupRowModel(g);
+  return `<div class="grow${r.active ? " on" : ""}" data-gid="${esc(r.id)}" role="button" tabindex="0" aria-pressed="${r.active ? "true" : "false"}" ${tip(r.tip)}>
+    <span class="row" style="gap:6px"><span class="dot" style="background:${r.color}"></span><span class="ell">${esc(r.label)}</span></span>
+    ${r.barHtml}
+    <span class="mono num nw" style="text-align:right">${esc(r.countText)}</span><span class="nw" style="text-align:right">${r.statusHtml}</span></div>`;
 }
 let GF_AUTO_ALL = false;   // 点全已完成计划项时临时展示全部，不覆盖用户持久化「未完成」偏好
 function effectiveJobFilter(gf, q) {
@@ -63,7 +80,8 @@ function selectGroupFilter(gid) {
       if (det) {
         det.open = true;
         SS.set("jobsOpen", true);
-        hydrateLazy(det, true);
+        if (typeof V2_PG_ACTIVE !== "undefined" && V2_PG_ACTIVE) render();
+        else hydrateLazy(det, true);
         det.scrollIntoView?.({behavior: "smooth", block: "start"});
       }
       loadJobsPage();
@@ -87,8 +105,8 @@ function selectGroupFilter(gid) {
     if (det) {
       det.open = true;
       SS.set("jobsOpen", true);
-      hydrateLazy(det);
-      patchJobDetails();
+      if (typeof V2_PG_ACTIVE !== "undefined" && V2_PG_ACTIVE) render();
+      else { hydrateLazy(det); patchJobDetails(); }
       det.scrollIntoView?.({behavior: "smooth", block: "start"});
     } else {
       patchJobDetails();
@@ -116,45 +134,93 @@ function groupsDoneList() {
   return {fin, many, old, nextFlipTs, done};
 }
 const groupsDoneRowsHtml = () => groupsDoneList().done.map(groupRowHtml).join("");
-function groupsCard(doneList = null) {
-  if (!D.groups.length) return "";
+function projectGroupsCardModel(doneList = null) {
+  if (!D.groups.length) return null;
   const order = {"运行中": 0, "排队中": 1, "有失败": 2, "跑完待汇总": 3, "未排队": 4, "完成": 5};   // 未完成的在上，完成的沉到下面
   const {fin, many, old, done} = doneList || groupsDoneList();
   const gs = [...D.groups].sort((a, b) => (order[a.status] ?? 4) - (order[b.status] ?? 4));
   // 收起的那一行（#115）：每项一个配色小方块，按跑完时刻从早到晚、与展开的列表同序；每格自己的悬停，点一格定位到列表里那一行（gsqClick）
   // 多于 COMPACT.sq 项时只画最近跑完的那些，最前面一个“…”
   const hov = !matchMedia("(hover: none)").matches, cut = Math.max(0, done.length - COMPACT.sq);
-  const sq = (cut ? `<span class="mut" ${tip(t("member.page_grp_sq_more", {n: cut}))}>…</span>` : "")
-    + done.slice(cut).map(g => `<span class="gsq" data-gsq="${esc(g.id)}" style="background:${g.color}" ${tip(t("member.page_grp_sq_tip", {label: g.label, done: g.done, total: g.total}) + (fin(g) ? t("member.page_grp_sq_fin", {at: ts(fin(g))}) : "") + "\n" + t(hov ? "member.page_grp_sq_click" : "member.page_grp_sq_tap"))}></span>`).join("");
-  const dtip = t(many ? "member.page_grp_dtip_many" : "member.page_grp_dtip_old", {n: COMPACT.groups}) + t(hov ? "member.page_grp_dtip_hov" : "member.page_grp_dtip_tap");
-  const gdoneOpen = !!SS.get("gdone", false);
-  const rows = gs.filter(g => !old(g)).map(groupRowHtml).join("") + (done.length ? `<details class="gdone" ${gdoneOpen ? "open" : 'data-lazy="gdone"'}>
-    <summary class="sm mut" style="cursor:pointer;padding:4px 0" ${tip(dtip)}>${esc(t("member.page_grp_done_sum", {n: done.length, jobs: sum(done.map(g => g.total))}) + (many ? "" : t("member.page_grp_done_old")))}<span class="sqs">${sq}</span></summary><div class="gdl">${gdoneOpen ? done.map(groupRowHtml).join("") : ""}</div></details>` : "");
+  const doneSquares = done.slice(cut).map(g => ({
+    id: String(g.id),
+    color: g.color,
+    tip: t("member.page_grp_sq_tip", {label: g.label, done: g.done, total: g.total}) + (fin(g) ? t("member.page_grp_sq_fin", {at: ts(fin(g))}) : "") + "\n" + t(hov ? "member.page_grp_sq_click" : "member.page_grp_sq_tap"),
+  }));
+  const doneTip = t(many ? "member.page_grp_dtip_many" : "member.page_grp_dtip_old", {n: COMPACT.groups}) + t(hov ? "member.page_grp_dtip_hov" : "member.page_grp_dtip_tap");
+  const doneOpen = !!SS.get("gdone", false);
   const ks = g => (g.ratios.some(x => x.open) ? g.ratios.filter(x => x.open) : g.ratios).map(x => x.k);   // 范围只算还有任务没跑完的类
   const span = g => Math.min(...ks(g)) === Math.max(...ks(g)) ? f1(ks(g)[0], 2) : `${f1(Math.min(...ks(g)), 2)}–${f1(Math.max(...ks(g)), 2)}`;
   const withR = D.groups.filter(g => g.ratios.length && !old(g));
-  const cal = withR.map(g => `${esc(g.label)} ×${span(g)}`).join(" · ");
-  const calTip = t("member.page_grp_cal_tip") + "\n"
-    + withR.map(g => g.label + "\n" + g.ratios.map(x => "  " + ratioText(x) + (x.open ? "" : t("member.page_grp_cal_done"))).join("\n")).join("\n");
+  const calHtml = withR.map(g => `${esc(g.label)} ×${span(g)}`).join(" · ");
+  const calTip = withR.length
+    ? t("member.page_grp_cal_tip") + "\n"
+      + withR.map(g => g.label + "\n" + g.ratios.map(x => "  " + ratioText(x) + (x.open ? "" : t("member.page_grp_cal_done"))).join("\n")).join("\n")
+    : "";
   const maxCnt = Math.max(5, ...D.groups.map(g => `${g.done}/${g.total}`.length));
-  return `<div class="card" style="--gcnt-w:max(46px, calc(${maxCnt}ch + 4px))"><div class="row"><span class="hd">${esc(t("member.page_grp_title"))}</span>${helpTip("p_groups")}<span class="sp"></span><span class="sm mut">${esc(t("member.page_grp_hdr"))}</span></div>${rows}
-    ${cal ? `<div class="sm mut" style="margin-top:4px" ${tip(calTip)}>${esc(t("member.page_grp_cal_lbl"))}${cal}</div>` : ""}</div>`;
+  return {
+    cntWidth: `max(46px, calc(${maxCnt}ch + 4px))`,
+    helpHtml: helpTip("p_groups"),
+    activeRows: gs.filter(g => !old(g)).map(groupRowModel),
+    doneCount: done.length,
+    doneJobs: sum(done.map(g => g.total)),
+    doneMany: many,
+    doneOpen,
+    doneTip,
+    doneCut: cut,
+    doneCutTip: cut ? t("member.page_grp_sq_more", {n: cut}) : "",
+    doneSquares,
+    doneRows: doneOpen ? done.map(groupRowModel) : [],
+    calHtml,
+    calTip,
+  };
+}
+function groupsCard(doneList = null) {
+  const m = projectGroupsCardModel(doneList);
+  if (!m) return "";
+  const rowHtml = r => `<div class="grow${r.active ? " on" : ""}" data-gid="${esc(r.id)}" role="button" tabindex="0" aria-pressed="${r.active ? "true" : "false"}" ${tip(r.tip)}>
+    <span class="row" style="gap:6px"><span class="dot" style="background:${r.color}"></span><span class="ell">${esc(r.label)}</span></span>
+    ${r.barHtml}
+    <span class="mono num nw" style="text-align:right">${esc(r.countText)}</span><span class="nw" style="text-align:right">${r.statusHtml}</span></div>`;
+  const sq = (m.doneCut ? `<span class="mut" ${tip(m.doneCutTip)}>…</span>` : "")
+    + m.doneSquares.map(s => `<span class="gsq" data-gsq="${esc(s.id)}" style="background:${s.color}" ${tip(s.tip)}></span>`).join("");
+  const rows = m.activeRows.map(rowHtml).join("") + (m.doneCount ? `<details class="gdone" ${m.doneOpen ? "open" : 'data-lazy="gdone"'}>
+    <summary class="sm mut" style="cursor:pointer;padding:4px 0" ${tip(m.doneTip)}>${esc(t("member.page_grp_done_sum", {n: m.doneCount, jobs: m.doneJobs}) + (m.doneMany ? "" : t("member.page_grp_done_old")))}<span class="sqs">${sq}</span></summary><div class="gdl">${m.doneOpen ? m.doneRows.map(rowHtml).join("") : ""}</div></details>` : "");
+  return `<div class="card" style="--gcnt-w:${m.cntWidth}"><div class="row"><span class="hd">${esc(t("member.page_grp_title"))}</span>${m.helpHtml}<span class="sp"></span><span class="sm mut">${esc(t("member.page_grp_hdr"))}</span></div>${rows}
+    ${m.calHtml ? `<div class="sm mut" style="margin-top:4px" ${tip(m.calTip)}>${esc(t("member.page_grp_cal_lbl"))}${m.calHtml}</div>` : ""}</div>`;
 }
 
 /* ---------- 运行中 ---------- */
-function runningCard() {
+function projectRunningCardModel() {
   // 一条车道里在跑的每一条都列（并行清单、同一临时实例上同时跑的几条，#674）
   const run = D.jobs.filter(j => !j.dep_ref && j.status === "running"), many = run.length > COMPACT.run, compact = many && LS.get("runview", "compact") === "compact";
-  const items = compact ? "" : D.lanes.map(l => {
+  const compactHintsHtml = compact ? D.lanes.map(laneJointHintHtml).filter(Boolean).join("") : "";
+  const cmp = compact ? runCompactModel(run) : null;
+  const fullHtml = compact ? "" : D.lanes.map(l => {
     const rs = jobsOf(l.id).filter(x => x.status === "running");
     const jBadge = laneJointBadge(l), jHint = laneJointHintHtml(l);
     if (!rs.length) return l.unfinished ? `<div class="job sm" style="color:${l.paused ? "var(--warn)" : l.alive || l.managed || l.started === false ? "var(--muted)" : "var(--bad)"}">${esc(laneName(l, D.hosts))}${jBadge ? ` ${jBadge}` : ""}${t("member.page_colon")}${l.paused ? "⏸ " + esc(laneState(l)) : l.alive ? esc(t("member.page_run_wait_next")) : esc(laneState(l))}${jHint}</div>` : (jHint ? `<div class="job sm">${esc(laneName(l, D.hosts))}${jBadge ? ` ${jBadge}` : ""}${jHint}</div>` : "");
     return jHint + rs.map(j => runItem(j, l)).join("");
   }).join("");
-  const compactHints = compact ? D.lanes.map(laneJointHintHtml).filter(Boolean).join("") : "";
-  const sw = many ? `<div class="seg">${[["compact", t("member.page_run_compact")], ["full", t("member.page_run_full")]].map(([k, v]) => `<button data-rv="${k}" class="${(compact ? "compact" : "full") === k ? "on" : ""}">${esc(v)}</button>`).join("")}</div>` : "";
-  return `<div class="card"><div class="row"><span class="hd">${esc(t("member.page_st_running"))}</span>${helpTip("p_running")}${many ? `<span class="sm mut">${esc(t("member.page_n_items", {n: run.length}))}</span>` : ""}<span class="sp"></span>${sw || `<span class="sm mut">${esc(t("member.page_run_hdr"))}</span>`}</div>
-    ${compactHints}${compact ? runCompact(run) : items ? `<div class="rfull">${items}</div>` : `<div class="sm mut">${esc(t("member.page_run_empty"))}</div>`}</div>`;
+  return {
+    helpHtml: helpTip("p_running"),
+    many,
+    runCount: run.length,
+    compact,
+    compactHintsHtml,
+    groups: cmp ? cmp.groups : [],
+    idleText: cmp ? cmp.idleText : "",
+    idleBad: cmp ? cmp.idleBad : false,
+    idleTip: cmp ? cmp.idleTip : "",
+    fullHtml,
+  };
+}
+function runningCard() {
+  const m = projectRunningCardModel();
+  const sw = m.many ? `<div class="seg">${[["compact", t("member.page_run_compact")], ["full", t("member.page_run_full")]].map(([k, v]) => `<button data-rv="${k}" class="${(m.compact ? "compact" : "full") === k ? "on" : ""}">${esc(v)}</button>`).join("")}</div>` : "";
+  const body = m.compact ? runCompactHtml(m) : m.fullHtml ? `<div class="rfull">${m.fullHtml}</div>` : `<div class="sm mut">${esc(t("member.page_run_empty"))}</div>`;
+  return `<div class="card"><div class="row"><span class="hd">${esc(t("member.page_st_running"))}</span>${m.helpHtml}${m.many ? `<span class="sm mut">${esc(t("member.page_n_items", {n: m.runCount}))}</span>` : ""}<span class="sp"></span>${sw || `<span class="sm mut">${esc(t("member.page_run_hdr"))}</span>`}</div>
+    ${m.compactHintsHtml}${body}</div>`;
 }
 // 运行中卡详细视图的一条在跑任务
 function runItem(j, l) {
@@ -195,7 +261,7 @@ function runItem(j, l) {
 // 运行中占位任务悬停里放行的那一句（详细视图与紧凑行共用）：写了依赖的是推演的放行时刻，没写的给估时
 const holdLine = j => holdDepEta(j) && j.eta_ts ? "\n" + t("member.page_hold_line_dep", {at: ts(j.eta_ts), src: clipWaitWhy(j.dur_src)}) : j.est_min ? "\n" + t("member.page_hold_line_est", {dur: dur(j.est_min * 60)}) : "";
 // 紧凑视图：按计划项分组（组按最早结束排，没分组的归「未分组」），组头一行汇总、可收起；组内一个任务一行，速度与依据放悬停；没在跑的车道合成一行
-function runCompact(run) {
+function runCompactModel(run) {
   const by = new Map();
   for (const j of [...run].sort((a, b) => (a.eta_ts ?? Infinity) - (b.eta_ts ?? Infinity))) {
     const k = j.group || "";
@@ -203,7 +269,7 @@ function runCompact(run) {
     by.get(k).push(j);
   }
   const closed = SS.get("rclosed", []), lane = j => D.lanes.find(l => l.id === j.lane) || {id: j.lane, label: j.lane, host: ""};
-  const row = j => {
+  const mkRow = j => {
     const l = lane(j), ln = jobLane(j, l), f = jobFrac(j), c = gcolor(j.group), ph = ephemeralPhase(j), inPrep = !!(ph && ph.key !== "running");
     const sp = (j.speed || []).filter(p => p[0] >= NOW - 6 * 3600);
     const jHostGpus = hostOf(j.host || l.host)?.gpus || [];
@@ -217,32 +283,57 @@ function runCompact(run) {
       + (inPrep ? "" : j.hold ? holdLine(j) || "\n" + t("member.page_run_hold_def") : j.suspended ? "\n" + t("member.page_run_susp_tip") : j.eta_source ? "\n" + t("member.page_run_eta_tip", {at: ts(j.eta_ts), src: j.eta_source}) : "")
       + (j.artifact_dir ? "\n" + t("member.page_job_art", {dir: j.artifact_dir}) : "")
       + (j.last_line ? "\n" + j.last_line : "");
-    const right = inPrep ? `<span style="color:var(--warn)">${esc(t("member.page_run_prep_r", {phase: ph.label}))}</span>` : j.hold ? `<span style="color:var(--warn)">⏸ ${esc(t("member.page_run_waited_plain", {dur: dur(j.elapsed_min * 60)}))}</span>` : j.suspended ? `<span style="color:var(--warn)">⏸ ${esc(t("member.page_run_susp_r", {at: tsNear(j.log_mtime)}))}</span>`
+    const rightHtml = inPrep ? `<span style="color:var(--warn)">${esc(t("member.page_run_prep_r", {phase: ph.label}))}</span>` : j.hold ? `<span style="color:var(--warn)">⏸ ${esc(t("member.page_run_waited_plain", {dur: dur(j.elapsed_min * 60)}))}</span>` : j.suspended ? `<span style="color:var(--warn)">⏸ ${esc(t("member.page_run_susp_r", {at: tsNear(j.log_mtime)}))}</span>`
       : j.overrun_min ? `<span style="color:var(--warn)">${esc(t("member.page_run_ovr_plain", {dur: dur(j.overrun_min * 60)}))}</span>` : `${t("member.page_run_left", {dur: `<b>${dur(j.remaining_min * 60)}</b>`})} · ${tsNear(j.eta_ts)}`;
-    const mgTag = jGpuTxt ? ` <span class="sm mut num">[${esc(jGpuTxt)}]</span>` : "";
-    const unbalTag = jVd?.unbalanced ? ` <span class="badge b-warn tag-sm">${esc(t("member.page_unbalanced"))}</span>` : "";
-    const ltBtn = pageJobLogTailBtn(j, l, {cls: "jr-lt"});
-    return `<div class="jr" ${tip(tt)}><span class="mono ell">${esc(barName(j))}${mgTag}${unbalTag}</span><span class="sm mut ell hide-sm">${esc(ln)}</span>
-      ${segBar([{w: (j.hold || inPrep ? 0 : f) * 100, bg: j.suspended ? "var(--muted)" : c, cls: j.overrun_min ? "ovr" : ""}], {cls: "meter", style: "margin:0"})}
-      <span class="sm num ell" style="text-align:right">${right}</span>${ltBtn}</div>`;
+    return {
+      id: `${j.lane || ""}\0${j.id || ""}`,
+      name: barName(j),
+      lane: ln,
+      barHtml: segBar([{w: (j.hold || inPrep ? 0 : f) * 100, bg: j.suspended ? "var(--muted)" : c, cls: j.overrun_min ? "ovr" : ""}], {cls: "meter", style: "margin:0"}),
+      rightHtml,
+      mgTag: jGpuTxt,
+      unbalLabel: jVd?.unbalanced ? t("member.page_unbalanced") : "",
+      ltBtnHtml: pageJobLogTailBtn(j, l, {cls: "jr-lt"}),
+      tip: tt,
+    };
   };
-  let s = "";
+  const groups = [];
   for (const [k, js] of by) {
     const g = GROUPS[k], ends = js.filter(j => !j.hold).map(j => j.eta_ts).filter(Boolean), first = ends.length ? Math.min(...ends) : null;   // 占位任务的放行不算“结束”
     const gt = t("member.page_rgrp_tip", {name: g ? g.label : t("member.page_ungrouped_tip"), n: js.length}) + (ends.length ? "\n" + t("member.page_rgrp_ends", {first: ts(first), last: ts(Math.max(...ends))}) : "")
       + "\n" + t("member.page_rgrp_lanes", {list: [...new Set(js.map(lane).map(l => laneName(l, D.hosts)))].join(t("member.page_list_sep"))});
-    s += `<details class="rgrp" data-rg="${esc(k)}" ${closed.includes(k) ? "" : "open"}><summary ${tip(gt)}><span class="dot" style="background:${g ? g.color : "var(--faint)"}"></span>
-      <b class="ell">${esc(g ? g.label : t("member.page_ungrouped"))}</b><span class="sm mut nw">${esc(t("member.page_rgrp_run_n", {n: js.length}) + (first ? t("member.page_rgrp_first", {at: tsNear(first)}) : ""))}</span></summary><div class="rjobs">${js.map(row).join("")}</div></details>`;
+    groups.push({
+      key: k,
+      label: g ? g.label : t("member.page_ungrouped"),
+      color: g ? g.color : "var(--faint)",
+      open: !closed.includes(k),
+      metaText: t("member.page_rgrp_run_n", {n: js.length}) + (first ? t("member.page_rgrp_first", {at: tsNear(first)}) : ""),
+      tip: gt,
+      rows: js.map(mkRow),
+    });
   }
   const idle = D.lanes.filter(l => l.unfinished && !run.some(j => j.lane === l.id));
+  let idleText = "", idleBad = false, idleTip = "";
   if (idle.length) {
     const KN = {returned: t("member.page_kn_ret"), paused: t("member.page_kn_paused"), holding: t("member.page_st_hold_run"), alive: t("member.page_st_queued"), waiting: t("member.page_kn_wait"), unstarted: t("member.page_kn_unstart"), managed: t("member.page_st_queued"), gone: t("member.page_kn_gone"), done: t("member.page_kn_done")};
     const cnt = {}; for (const l of idle) cnt[KN[laneKind(l)]] = (cnt[KN[laneKind(l)]] || 0) + 1;
-    const bad = idle.some(l => laneKind(l) === "gone");
-    s += `<div class="sm" style="margin-top:6px;color:${bad ? "var(--bad)" : "var(--muted)"}" ${tip(idle.map(l => `${laneName(l, D.hosts)}${t("member.page_colon")}${laneState(l)}`).join("\n"))}>${esc(t("member.page_idle_lanes", {n: idle.length, detail: Object.entries(cnt).map(([k, n]) => `${k} ${n}`).join(" · ")}))}</div>`;
+    idleBad = idle.some(l => laneKind(l) === "gone");
+    idleText = t("member.page_idle_lanes", {n: idle.length, detail: Object.entries(cnt).map(([k, n]) => `${k} ${n}`).join(" · ")});
+    idleTip = idle.map(l => `${laneName(l, D.hosts)}${t("member.page_colon")}${laneState(l)}`).join("\n");
   }
+  return {groups, idleText, idleBad, idleTip};
+}
+function runCompactHtml(m) {
+  let s = "";
+  for (const g of m.groups) {
+    const rows = g.rows.map(r => `<div class="jr" ${tip(r.tip)}><span class="mono ell">${esc(r.name)}${r.mgTag ? ` <span class="sm mut num">[${esc(r.mgTag)}]</span>` : ""}${r.unbalLabel ? ` <span class="badge b-warn tag-sm">${esc(r.unbalLabel)}</span>` : ""}</span><span class="sm mut ell hide-sm">${esc(r.lane)}</span>${r.barHtml}<span class="sm num ell" style="text-align:right">${r.rightHtml}</span>${r.ltBtnHtml}</div>`).join("");
+    s += `<details class="rgrp" data-rg="${esc(g.key)}" ${g.open ? "open" : ""}><summary ${tip(g.tip)}><span class="dot" style="background:${g.color}"></span>
+      <b class="ell">${esc(g.label)}</b><span class="sm mut nw">${esc(g.metaText)}</span></summary><div class="rjobs">${rows}</div></details>`;
+  }
+  if (m.idleText) s += `<div class="sm" style="margin-top:6px;color:${m.idleBad ? "var(--bad)" : "var(--muted)"}" ${tip(m.idleTip)}>${esc(m.idleText)}</div>`;
   return s;
 }
+const runCompact = run => runCompactHtml(runCompactModel(run));
 
 // 运行中任务的速度小图：浅底、计划项颜色的面积，标题写明是什么、看的哪段时间，右边是现在与这段的平均
 function speedTile(j, sp) {

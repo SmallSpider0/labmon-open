@@ -456,7 +456,7 @@ function focusJob(lane, id) {
   if (!id) return false;
   const det = document.querySelector("details.jobs");
   if (D?.lite && LIVE) {
-    if (det) { det.open = true; SS.set("jobsOpen", true); hydrateLazy(det, true); }
+    if (det && !(typeof V2_PG_ACTIVE !== "undefined" && V2_PG_ACTIVE)) { det.open = true; SS.set("jobsOpen", true); hydrateLazy(det, true); }
     else { SS.set("jobsOpen", true); render(); }
     JDET_NET.focusNote = "";
     const curRev = D.revisions?.jobs || "";
@@ -464,11 +464,21 @@ function focusJob(lane, id) {
       ? JDET_NET.items.findIndex(x => (!lane || x.lane === lane) && x.id === id) : -1;
     if (localIdx >= 0) {
       const hit = JDET_NET.items[localIdx];
+      const targetIdx = JDET_NET.offset + localIdx;
+      const hlKey = `${hit.lane}\0${hit.id}`;
       JDET_NET.focus = null;
-      JDET_NET.focusIdx = JDET_NET.offset + localIdx;
-      JDET_NET.focusHlKey = `${hit.lane}\0${hit.id}`;
-      patchJobDetails();
-      highlightFocusedJobRow(hit.lane, hit.id);
+      JDET_NET.focusIdx = targetIdx;
+      JDET_NET.focusHlKey = hlKey;
+      if (typeof V2_PG_ACTIVE !== "undefined" && V2_PG_ACTIVE) {
+        afterProjectV2Flush(() => {
+          if (JDET_NET.focusHlKey !== hlKey || JDET_NET.focusIdx !== targetIdx) return;
+          patchJobDetails();
+          highlightFocusedJobRow(hit.lane, hit.id);
+        });
+      } else {
+        patchJobDetails();
+        highlightFocusedJobRow(hit.lane, hit.id);
+      }
       return true;
     }
     const targetLane = lane || (tlJobsOf(D).find(x => x.id === id && !x.dep_ref)?.lane || "");
@@ -495,11 +505,15 @@ function focusJob(lane, id) {
   const o = new Set(SS.get("open", D.lanes.map(l => l.id))); o.add(j.lane); SS.set("open", [...o]);
   if (D.lanes.find(l => l.id === j.lane)?.done_lane) SS.set("dlaneOpen", true);
   SS.set("jobsOpen", true); render();
-  const row = document.getElementById("job-" + id);
-  if (row) {
-    for (let p = row.closest?.("details"); p; p = p.parentElement?.closest?.("details")) p.open = true;
-    row.classList.add("hl"); row.scrollIntoView({block: "center"}); pgTimeout(() => row.classList.remove("hl"), 2500);
-  }
+  const focusRow = () => {
+    const row = document.getElementById("job-" + id);
+    if (row) {
+      for (let p = row.closest?.("details"); p; p = p.parentElement?.closest?.("details")) p.open = true;
+      row.classList.add("hl"); row.scrollIntoView({block: "center"}); pgTimeout(() => row.classList.remove("hl"), 2500);
+    }
+  };
+  if (typeof V2_PG_ACTIVE !== "undefined" && V2_PG_ACTIVE) afterProjectV2Flush(focusRow);
+  else focusRow();
   return true;
 }
 window.focusJobDetail = focusJob;
@@ -579,11 +593,16 @@ function jobDetailsInner(tables) {
     ${gFiltHtml}</div>
     <div id="jdet-body">${jobDetailsBody(filt, gf, q, tables)}</div>`;
 }
-function jobDetails(tables) {
+function projectJobsShellModel(tables) {
   const sumN = D.lite && D.lite_meta ? (Number(D.lite_meta.jobs_total) || 0) : realJobsOf(D).length;
-  if (!sumN) return "";
+  if (!sumN) return null;
   const open = !!SS.get("jobsOpen", false);
-  return `<details class="jobs" ${open ? "open" : 'data-lazy="jobs"'}><summary>${esc(t("member.page_jdet_sum", {n: sumN}))}</summary><div class="lazy-body">${open ? jobDetailsInner(tables) : ""}</div></details>`;
+  return {total: sumN, open, innerHtml: open ? jobDetailsInner(tables) : ""};
+}
+function jobDetails(tables) {
+  const m = projectJobsShellModel(tables);
+  if (!m) return "";
+  return `<details class="jobs" ${m.open ? "open" : 'data-lazy="jobs"'}><summary>${esc(t("member.page_jdet_sum", {n: m.total}))}</summary><div class="lazy-body">${m.innerHtml}</div></details>`;
 }
 function hydrateLazy(det, skipNet = false) {
   const kind = det?.dataset?.lazy;

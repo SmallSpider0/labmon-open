@@ -1,10 +1,13 @@
 /* ---------- 指标块与点击详情抽屉（唯一数据构造 KPI_MAP，#733） ---------- */
 let KPI_MAP = {}, KPI_OPEN = null, KPI_TRIGGER = null, KPI_VP = null;
 const kpiTipText = (...parts) => [...parts.filter(Boolean), t("member.page_kpi_more_tip")].join("\n");
-const kpiCardHtml = (id, titleHtml, valHtml, midHtml, subHtml, hoverText, valStyle = "") =>
-  `<div class="kpi${KPI_OPEN === id ? " on" : ""}" data-kpi="${id}" role="button" tabindex="0" aria-haspopup="dialog" aria-expanded="${KPI_OPEN === id ? "true" : "false"}" ${tip(hoverText)}>`
-  + `<div class="k"><span class="kt">${titleHtml}</span><span class="kh">${esc(t("member.page_kpi_detail"))}</span></div>`
-  + `<div class="v"${valStyle ? ` style="${valStyle}"` : ""}>${valHtml}</div>${midHtml}${subHtml ? `<div class="s">${subHtml}</div>` : ""}</div>`;
+const kpiCardModel = (id, titleHtml, valHtml, midHtml, subHtml, hoverText, valStyle = "") => ({
+  id, titleHtml, valHtml, valStyle, midHtml, subHtml, tip: hoverText, open: KPI_OPEN === id,
+});
+const kpiCardHtml = c =>
+  `<div class="kpi${c.open ? " on" : ""}" data-kpi="${c.id}" role="button" tabindex="0" aria-haspopup="dialog" aria-expanded="${c.open ? "true" : "false"}" ${tip(c.tip)}>`
+  + `<div class="k"><span class="kt">${c.titleHtml}</span><span class="kh">${esc(t("member.page_kpi_detail"))}</span></div>`
+  + `<div class="v"${c.valStyle ? ` style="${c.valStyle}"` : ""}>${c.valHtml}</div>${c.midHtml}${c.subHtml ? `<div class="s">${c.subHtml}</div>` : ""}</div>`;
 const kpiSecHtml = (title, itemsHtml, count = null) =>
   `<div class="kpop-sec"><div class="kpop-sh">${esc(title)}${count != null ? ` <span class="badge b-mute">${count}</span>` : ""}</div><div class="kpop-list">${itemsHtml}</div></div>`;
 const kpiItemHtml = ({main, val = "", valCls = "", sub = "", cmd = "", level = "", meter = ""}) =>
@@ -84,7 +87,7 @@ function kpiUsageCard(map) {
     help: usageAccountingText() + t("member.page_usage_help_sfx"),
     body: ovHtml + detailHtml,
   };
-  return kpiCardHtml("usage", esc(t("member.page_usage_title")), valHtml, multiBar, subHtml, kpiTipText(projTotalsTip(D.totals)));
+  return kpiCardModel("usage", esc(t("member.page_usage_title")), valHtml, multiBar, subHtml, kpiTipText(projTotalsTip(D.totals)));
 }
 
 function kpiDoneCard(map) {
@@ -233,7 +236,7 @@ function kpiDoneCard(map) {
     body: kpiOvHtml({stats: doneStats, tags: doneTags, viz: mileViz}) + doneSections.join(""),
   };
   const endValHtml = end && endParts.hi ? `<span class="kpi-eta"><span>${esc(endParts.base)}</span><span class="kpi-hi"> ~ ${esc(endParts.hi)}</span></span>` : esc(endBase);
-  return kpiCardHtml("done", esc(title), endValHtml, meter, sub, kpiTipText(doneNotes.join("\n")));
+  return kpiCardModel("done", esc(title), endValHtml, meter, sub, kpiTipText(doneNotes.join("\n")));
 }
 
 function kpiGpuCard(map, gl, {multi, gpuSum, gname, dot, runN, since}) {
@@ -302,7 +305,7 @@ function kpiGpuCard(map, gl, {multi, gpuSum, gname, dot, runN, since}) {
       sub: [utv.sub ? esc(utv.sub) : "", esc(t("member.page_gpu_temp", {v: f1(g.temp, 0)})), esc(t("member.page_gpu_pwr", {v: f1(g.power, 0), lim: f1(g.power_limit, 0)}))].filter(Boolean).join(" · "),
     })).join(""), gRanked.length),
   };
-  return kpiCardHtml("gpu", esc(t("member.page_gpu_title", {n: gl.length})),
+  return kpiCardModel("gpu", esc(t("member.page_gpu_title", {n: gl.length})),
     `${U.big.replace("%", "")}<small>%${U.span && U.span !== t("common.util_now") ? " " + esc(U.span) : ""}${gl.length > 1 ? " " + esc(t("member.page_avg")) : ""}</small>`,
     gChart, gSub.join("<br>"), kpiTipText(gpuNotes.join("\n")));
 }
@@ -383,7 +386,7 @@ function kpiMemCard(map, gl, {multi, gpuSum, gname, dot, runN}) {
         cmd: esc(p.cmd || "—"),
       })).join("") : `<div class="kpop-note" style="margin:0">${esc(t("member.page_no_gpu_proc"))}</div>`, mProcs.length),
   };
-  return kpiCardHtml("mem", esc(memTitle),
+  return kpiCardModel("mem", esc(memTitle),
     `${f1(used, 0)}<small> / ${f1(tot, 0)} GiB</small>`, memBar, memSub, kpiTipText(memNotes.join("\n")));
 }
 
@@ -472,7 +475,7 @@ function kpiCpuCard(map, hostColorIdx, since) {
       });
     }).join(""), cRanked.length),
   };
-  return kpiCardHtml("cpu", esc(cpuTitle),
+  return kpiCardModel("cpu", esc(cpuTitle),
     big, cChart, cSub, kpiTipText(cpuNotes.join("\n")), worst ? `color:var(--${worst})` : "");
 }
 
@@ -518,7 +521,7 @@ function kpiJobsCard(map) {
       foot: t("member.page_jobs_foot", {total, act: actL.length}) + (doneL.length ? t("member.page_jobs_foot_done", {n: doneL.length}) : ""),
     }) + jobSecs.join(""),
   };
-  return kpiCardHtml("jobs", esc(title), `${n("done")}<small> / ${total} ${esc(t("member.page_st_done"))}</small>`, bar,
+  return kpiCardModel("jobs", esc(title), `${n("done")}<small> / ${total} ${esc(t("member.page_st_done"))}</small>`, bar,
     `${esc(t("member.page_jobs_sub", {run: n("running"), q: n("queued")}))}${n("failed") ? ` · <span style="color:var(--bad)">${esc(t("member.page_jobs_failed_n", {n: n("failed")}))}</span>` : ""}`,
     kpiTipText(jobsNotes.join("\n")));
 }
@@ -560,15 +563,15 @@ function kpiDiskCard(map) {
       });
     }).join(""), ms.length),
   };
-  return kpiCardHtml("disk", esc(t("member.page_disk_title")), `${f1(m.avail)}<small> GiB</small>`,
+  return kpiCardModel("disk", esc(t("member.page_disk_title")), `${f1(m.avail)}<small> GiB</small>`,
     segBar([{w: m.used_pct, bg: low ? "var(--bad)" : "var(--muted)"}], {cls: "meter", marks: m.min != null && m.total ? `<b style="left:${Math.max(0, Math.min(100, (1 - m.min / m.total) * 100))}%"></b>` : ""}),
     `${D.hosts.filter(h => !h.pool).length > 1 && m.host ? esc(hostShort(m.host)) + " " : ""}${esc(m.label)}${m.min != null ? esc(t("member.page_disk_line_short", {min: f1(m.min, 0)})) : ""}`,
     kpiTipText(diskNotes.join("\n")), low ? "color:var(--bad)" : "");
 }
 
-function kpis() {
-  const out = [], map = {}, since = NOW - 6 * 3600;
-  out.push(kpiDoneCard(map));
+function projectKpisModel() {
+  const cards = [], map = {}, since = NOW - 6 * 3600;
+  cards.push(kpiDoneCard(map));
   // 2) GPU 与 3) 显存：≤ 3 卡逐卡显示，≥ 4 卡自动切换多机摘要模式（#259）；使用顶层唯一调色板 CC，同台主机三卡同色
   // 保留每张卡在所属主机 h.gpus 内的位置下标 _gi，修复非连续卡号下按物理编号索引错位取值的 Bug（#889）
   const gl = D.hosts.flatMap(h => h.ok ? (h.gpus || []).map((g, gi) => ({...g, _gi: gi, host: h})) : []);
@@ -581,15 +584,16 @@ function kpis() {
     const dot = (k, txt) => `<span class="nw"><span class="cdot" style="background:${CC[k % CC.length]}"></span> ${txt}</span>`;
     const runN = D.lite && D.lite_meta?.kpi_jobs ? (Number(D.lite_meta.kpi_jobs.running) || 0) : D.jobs.filter(j => !j.dep_ref && j.status === "running" && !j.hold).length;
     const ctx = {multi, gpuSum, gname, dot, runN, since};
-    out.push(kpiGpuCard(map, gl, ctx));
-    out.push(kpiMemCard(map, gl, ctx));
+    cards.push(kpiGpuCard(map, gl, ctx));
+    cards.push(kpiMemCard(map, gl, ctx));
   }
-  for (const html of [kpiCpuCard(map, hostColorIdx, since), kpiJobsCard(map), kpiDiskCard(map), kpiUsageCard(map)]) {
-    if (html) out.push(html);
+  for (const card of [kpiCpuCard(map, hostColorIdx, since), kpiJobsCard(map), kpiDiskCard(map), kpiUsageCard(map)]) {
+    if (card) cards.push(card);
   }
   KPI_MAP = map;
-  return `<div class="kpis">${out.join("")}</div>`;
+  return {cards};
 }
+function kpis() { return `<div class="kpis">${projectKpisModel().cards.map(kpiCardHtml).join("")}</div>`; }
 
 function placeKpiModal() {
   const bg = document.getElementById("kpi-modal");

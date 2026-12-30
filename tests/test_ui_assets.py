@@ -109,7 +109,7 @@ class PageAssetsTest(SmallTest):
             self.assertEqual(rels[:2], ["web_meta.generated.js", "common.js"])
             modules = [web_assets._SHARED_JS.get(r, f"{short}-{Path(r).stem}") for r in rels]
             self.assertLess(inline.index("const LABMON_WEB_META ="), inline.index("const FEATURE_META ="))
-            lazy_mods = [*web_assets._LAZY_OVERVIEW_MODULES, *web_assets._V2_ISLAND_MODULES] if stem == "overview" else []
+            lazy_mods = [*web_assets._LAZY_OVERVIEW_MODULES, *web_assets._V2_OVERVIEW_ISLANDS] if stem == "overview" else list(web_assets._V2_PAGE_ISLANDS)
             sync_mods = ["web-meta", "web-boot"]
             lazy_urls = {m: prefix + names[m] for m in lazy_mods}
             for rel in [*rels, stem + ".css"]:
@@ -124,11 +124,11 @@ class PageAssetsTest(SmallTest):
                 self.assertNotIn("<style>", http)
                 self.assertIn(f'href="{prefix}{names[stem]}"', http)
                 self.assertIn(f'window.__LABMON_I18N_ASSETS__ = {json.dumps(urls)};', http)
-                if lazy_urls:
+                if stem == "overview":
                     self.assertIn(f'window.__LABMON_LAZY_MODULES__ = {json.dumps(lazy_urls)};', http)
                     self.assertNotIn("__LABMON_BOOT_MODE__", http)
                 else:
-                    self.assertNotIn("window.__LABMON_LAZY_MODULES__ =", http)
+                    self.assertIn(f'window.__LABMON_LAZY_MODULES__ = {json.dumps(lazy_urls)};', http)
                     self.assertIn('window.__LABMON_BOOT_MODE__ = "project";', http)
                 boot = [prefix + names[m] for m in modules if m not in sync_mods and m not in lazy_mods]
                 self.assertIn(f'window.__LABMON_BOOT_SCRIPTS__ = {json.dumps(boot)};', http)

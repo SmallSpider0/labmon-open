@@ -1661,7 +1661,8 @@ pool = "pool-pub"
             ".grow { grid-template-columns: minmax(56px, 8.5em) minmax(28px, 1fr) var(--gcnt-w, auto) auto;",
             src,
         )
-        self.assertIn("--gcnt-w:max(46px, calc(${maxCnt}ch + 4px))", src)
+        self.assertIn("cntWidth: `max(46px, calc(${maxCnt}ch + 4px))`", src)
+        self.assertIn('style="--gcnt-w:${m.cntWidth}"', src)
         self.assertNotIn('style="width:92px;text-align:right"', src)
         self.assertIn('style="min-width:92px;flex:none;text-align:right"', src)
         self.assertIn("64px minmax(140px, max-content)", src)
@@ -3201,6 +3202,113 @@ class HostMaintenancePageTest(LargeTest):
         css = (C.HERE / "overview.css").read_text(encoding="utf-8")
         self.assertIn(".rs > .spk, .rs-range-sub, .rs-range-seg { display: none; }", css)
         self.assertIn("minmax(6.8em, 8em)", css)
+
+    def test_v2_project_island_e2e_and_hrow_mid_css(self):
+        """M3-5a：在线项目页挂载 v2-project 岛（顶栏/待办/KPI/时间线槽位/计划项/运行中/资源/任务明细、热切复用、XSS、双语与卸载）及中屏主机行不裁切 CSS。"""
+        pj_data = S.project()
+        pj_data_b = {**S.project(), "id": "proj-b", "title": "Project Beta"}
+        pj_evil = S.project_evil()
+        pj_html = C.render_offline("page.html", pj_data, title=pj_data["title"])
+        js = (
+            "const fs=require('fs'),vm=require('vm'),{mkCtx,run,leak,ADMIN_ME}=require('./tests/pages/dom.js');\n"
+            "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.pg.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
+            "const keyRe=/\\b(?:common|auth|member|disk|colab|onboard)\\.(?!md\\b|txt\\b|json\\b|py\\b|sh\\b|research\\.google\\.com\\b)[a-z0-9_]+\\b/;\n"
+            "const mount=data=>{const P=mkCtx(m[1],data,{filename:'page.js',path:'/p/'+data.id+'/',me:{...ADMIN_ME,account:true,lang:'zh-CN',resolved_lang:'zh-CN'}});\n"
+            "  new vm.Script(fs.readFileSync('labmon/web_dist/v2-runtime.js','utf8'),{filename:'v2-runtime.js'}).runInContext(P);\n"
+            "  new vm.Script(fs.readFileSync('labmon/web_dist/v2-project.js','utf8'),{filename:'v2-project.js'}).runInContext(P);\n"
+            "  run(P,'render();');return P;};\n"
+            "(async()=>{\n"
+            "  const P=mount(inp.data);\n"
+            "  const htmlZh=P.document.getElementById('app').innerHTML;\n"
+            "  const mounted=run(P,'!!V2_PG_ACTIVE');\n"
+            "  const hasTl=!!P.document.getElementById('tlbox')?.getAttribute?.('data-own')!==null&&htmlZh.includes('id=\"tlbox\"');\n"
+            "  run(P,'switchPageFrame({projectId:\"proj-b\",title:\"Project Beta\",snap:'+JSON.stringify(inp.b)+'});');\n"
+            "  await Promise.resolve();await Promise.resolve();\n"
+            "  const hotKept=run(P,'!!V2_PG_ACTIVE');\n"
+            "  const htmlB=P.document.getElementById('app').innerHTML;\n"
+            "  run(P,'setLangPref(\"en\");');await Promise.resolve();await Promise.resolve();\n"
+            "  const htmlEn=P.document.getElementById('app').innerHTML;\n"
+            "  run(P,'destroyPageFrame(\"test\");');\n"
+            "  const unmounted=run(P,'V2_PG_ACTIVE===null');\n"
+            "  const E=mount(inp.evil);\n"
+            "  const htmlEvil=E.document.getElementById('app').innerHTML;\n"
+            "  const rawEvil=/<i id=x>|<script>|<!--(?!(?:v-if)?-->)/.test(htmlEvil);\n"
+            "  console.log(JSON.stringify({\n"
+            "    mounted,hasTl,hotKept,unmounted,\n"
+            "    zhOk:htmlZh.includes('class=\"kpis\"')&&htmlZh.includes('class=\"top\"')&&!leak(htmlZh)&&!keyRe.test(htmlZh),\n"
+            "    bOk:htmlB.includes('Project Beta'),\n"
+            "    enOk:htmlEn.includes('Project Beta')&&!leak(htmlEn)&&!keyRe.test(htmlEn),\n"
+            "    evilSafe:!rawEvil&&!leak(htmlEvil),\n"
+            "  }));\n"
+            "})().catch(e=>{console.error(e);process.exit(1);});\n"
+        )
+        p = self._run_maint_node(js, {"pg": pj_html, "data": pj_data, "b": pj_data_b, "evil": pj_evil})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout.strip())
+        for k, v in res.items():
+            self.assertTrue(v, f"v2-project e2e 断言失败 {k}: {res}")
+        css = (C.HERE / "overview.css").read_text(encoding="utf-8")
+        self.assertIn("minmax(138px, max-content)", css)
+
+    def test_v2_project_r1_fixes_regression(self):
+        """PR #2113 R1 回归：合并每轮 Vue 时间线刷新为 1 次、首次挂载重绑资源观察器、缓存任务定位等 Vue 刷新后执行。"""
+        pj_data = S.project()
+        base_h = next(h for h in pj_data["hosts"] if not h.get("pool") and not h.get("returned"))
+        four_hosts = [{**base_h, "id": f"srv-r{i}", "label": f"srv-r{i}"} for i in range(4)]
+        pj_lite = {**pj_data, "hosts": four_hosts, "lite": True, "revisions": {"jobs": "rev1", "resources": "r1"}, "lite_meta": {"jobs_total": 1, "history_omitted": True}}
+        pj_html = C.render_offline("page.html", pj_data, title=pj_data["title"])
+        js = (
+            "const fs=require('fs'),vm=require('vm'),{mkCtx,run,ADMIN_ME}=require('./tests/pages/dom.js');\n"
+            "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.pg.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
+            "const mk=(data,extra={})=>{const P=mkCtx(m[1],data,{filename:'page.js',path:'/p/'+data.id+'/',me:{...ADMIN_ME,account:true,lang:'zh-CN',resolved_lang:'zh-CN'},...extra});\n"
+            "  P.loadV2=()=>{new vm.Script(fs.readFileSync('labmon/web_dist/v2-runtime.js','utf8'),{filename:'v2-runtime.js'}).runInContext(P);\n"
+            "    new vm.Script(fs.readFileSync('labmon/web_dist/v2-project.js','utf8'),{filename:'v2-project.js'}).runInContext(P);};\n"
+            "  return P;};\n"
+            "(async()=>{\n"
+            "  // 1) 首次挂载重绑资源可见性观察器到新 #tlbox\n"
+            "  const L=mk(inp.lite);\n"
+            "  const observed=[];\n"
+            "  L.IntersectionObserver=class{constructor(cb){this.cb=cb;}observe(el){observed.push(el);}disconnect(){}};\n"
+            "  run(L,'RES_STATE.ioEl={id:\"old-tlbox\"};RES_STATE.io={disconnect(){}};');\n"
+            "  L.loadV2();run(L,'render();');\n"
+            "  const rebound=run(L,'RES_STATE.ioEl===document.getElementById(\"tlbox\")&&RES_STATE.ioEl!==null');\n"
+            "  const obsRebound=observed.length>=1&&observed[observed.length-1]===L.document.getElementById('tlbox');\n"
+            "  // 2) 连续 5 轮 await render() 每轮只画 1 次时间线（而非 3 次）；同步连续 5 次仅合并为 1 次\n"
+            "  let tlDraws=0;const origDraw=L.drawTimeline;L.drawTimeline=()=>{tlDraws++;return origDraw();};\n"
+            "  for(let i=0;i<5;i++){run(L,'NOW+='+(i+1)+';render();');await Promise.resolve();await Promise.resolve();}\n"
+            "  const draws5Async=tlDraws;\n"
+            "  tlDraws=0;\n"
+            "  run(L,'for(let i=0;i<5;i++){NOW+=1;render();}');\n"
+            "  await Promise.resolve();await Promise.resolve();\n"
+            "  const draws5Sync=tlDraws;\n"
+            "  // 3) 收起态点击缓存页任务后，等待 Vue 创建 #jdet-body 再补丁并高亮目标行\n"
+            "  let hiCalled=false,scrolled=false;\n"
+            "  const origGet=L.document.getElementById.bind(L.document);\n"
+            "  L.focusHit=inp.job;\n"
+            "  run(L,'SS.set(\"jobsOpen\",false);JDET_NET.loaded=true;JDET_NET.jobsRev=\"rev1\";JDET_NET.items=[focusHit];JDET_NET.total=1;JDET_NET.offset=0;render();');\n"
+            "  await Promise.resolve();await Promise.resolve();\n"
+            "  const origPatch=L.patchJobDetails,origHi=L.highlightFocusedJobRow;\n"
+            "  let patchSawBody=false;\n"
+            "  L.patchJobDetails=()=>{patchSawBody=!!origGet('jdet-body');return origPatch();};\n"
+            "  L.highlightFocusedJobRow=(lane,id)=>{hiCalled=lane===inp.job.lane&&id===inp.job.id&&!!origGet('jdet-body');scrolled=true;return origHi(lane,id);};\n"
+            "  run(L,'focusJob(focusHit.lane,focusHit.id);');\n"
+            "  const syncHiBeforeFlush=hiCalled;\n"
+            "  await Promise.resolve();await Promise.resolve();\n"
+            "  console.log(JSON.stringify({rebound,obsRebound,draws5Async,draws5Sync,syncHiBeforeFlush,patchSawBody,hiCalled,scrolled}));\n"
+            "})().catch(e=>{console.error(e);process.exit(1);});\n"
+        )
+        job = next(j for j in pj_data["jobs"] if not j.get("dep_ref"))
+        p = self._run_maint_node(js, {"pg": pj_html, "lite": pj_lite, "job": job})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout.strip())
+        self.assertTrue(res["rebound"], res)
+        self.assertTrue(res["obsRebound"], res)
+        self.assertEqual(res["draws5Async"], 5, res)
+        self.assertEqual(res["draws5Sync"], 1, res)
+        self.assertFalse(res["syncHiBeforeFlush"], res)
+        self.assertTrue(res["patchSawBody"], res)
+        self.assertTrue(res["hiCalled"], res)
+        self.assertTrue(res["scrolled"], res)
 
 if __name__ == "__main__":
     unittest.main()

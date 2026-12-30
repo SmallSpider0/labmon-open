@@ -143,8 +143,10 @@ _LAZY_OVERVIEW_MODULES = (
 )
 _LAZY_OVERVIEW_SET = frozenset(_LAZY_OVERVIEW_MODULES)
 
-# 预构建共享 runtime 与业务岛只供在线总览按需加载，不走模板内联和轻压缩；runtime 必须排在首位保证装载顺序。
-_V2_ISLAND_MODULES = ("v2-runtime", "v2-log", "v2-people", "v2-disk", "v2-overview")
+# 预构建共享 runtime 与业务岛只供在线页按需加载，不走模板内联和轻压缩；runtime 必须排在首位保证装载顺序。
+_V2_OVERVIEW_ISLANDS = ("v2-runtime", "v2-log", "v2-people", "v2-disk", "v2-overview")
+_V2_PAGE_ISLANDS = ("v2-runtime", "v2-project")
+_V2_ISLAND_MODULES = (*_V2_OVERVIEW_ISLANDS, "v2-project")
 
 
 def _login_common_js(common_src: str) -> str:
@@ -343,6 +345,7 @@ class WebAssets:
             return _SCRIPT_RE.sub(lambda _: init, shell, count=1)
 
         shared = {rel: (mod, put(mod, "js", read_js(rel))) for rel, mod in _SHARED_JS.items()}
+        v2_urls: dict[str, str] = {}
         shells: dict[tuple[str, str], str] = {}
 
         for tpl in _PAGE_TEMPLATES:
@@ -368,17 +371,19 @@ class WebAssets:
                     lazy_urls[mod] = _ASSET_PREFIX_SLOT + name
                 else:
                     boot_scripts.append(_ASSET_PREFIX_SLOT + name)
-            if stem == "overview":
-                for mod in _V2_ISLAND_MODULES:
+            page_v2_mods = _V2_OVERVIEW_ISLANDS if stem == "overview" else _V2_PAGE_ISLANDS
+            for mod in page_v2_mods:
+                if mod not in v2_urls:
                     island = (self.HERE / "web_dist" / f"{mod}.js").read_bytes()
-                    lazy_urls[mod] = _ASSET_PREFIX_SLOT + put_bytes(mod, "js", island)
+                    v2_urls[mod] = _ASSET_PREFIX_SLOT + put_bytes(mod, "js", island)
+                lazy_urls[mod] = v2_urls[mod]
             inline[tpl] = self._inline_js(offline, read_js).replace(_STYLE_SLOT, f"<style>{style}</style>", 1)
             css = put(stem, "css", style)
             dictionaries = {lang: put(f"i18n-{stem}-{lang}", "js", self._i18n_script(stem, lang)) for lang in i18n.SUPPORTED_LANGS}
             urls = {lang: _ASSET_PREFIX_SLOT + name for lang, name in dictionaries.items()}
             i18n_js = f"window.__LABMON_I18N_ASSETS__ = {json.dumps(urls)};"
             mode_js = (f"window.__LABMON_LAZY_MODULES__ = {json.dumps(lazy_urls)};" if stem == "overview"
-                       else 'window.__LABMON_BOOT_MODE__ = "project";')
+                       else f'window.__LABMON_BOOT_MODE__ = "project";\nwindow.__LABMON_LAZY_MODULES__ = {json.dumps(lazy_urls)};')
             for lang, name in dictionaries.items():
                 init = (f"<script>\n{i18n_js}\n{mode_js}\n"
                         f"window.__LABMON_BOOT_SCRIPTS__ = {json.dumps(boot_scripts)};\n"

@@ -97,10 +97,183 @@ function refreshProjectTip() {
     else hideTip();
   } else if (el?.dataset?.tip != null && el.dataset.tip !== TIPS.txt) hideTip();
 }
+// V2 项目页 Vue 3 岛托管句柄（仅在线模式且 __LABMON_LAZY_MODULES__ 含 v2-runtime/v2-project 时挂载；离线单文件保持薄 HTML 渲染零请求）。
+let V2_PG_ACTIVE = null;
+let PG_V2_PROM = null;
+let PG_V2_ERR = false;
+let PG_V2_FLUSH_QUEUED = false;
+const PG_V2_AFTER_FLUSH = [];
+function pgLazyManifest() {
+  const m = typeof window !== "undefined" ? window.__LABMON_LAZY_MODULES__ : null;
+  return m && typeof m === "object" ? m : null;
+}
+function pgMountFn() {
+  const fn = typeof window !== "undefined" ? window.__LABMON_V2__?.mountProject : null;
+  return typeof fn === "function" ? fn : null;
+}
+function unmountProjectV2Island() {
+  PG_V2_FLUSH_QUEUED = false;
+  PG_V2_AFTER_FLUSH.length = 0;
+  if (!V2_PG_ACTIVE) return;
+  try { V2_PG_ACTIVE.handle.unmount(); } catch (e) {}
+  V2_PG_ACTIVE = null;
+}
+function runProjectV2Flush() {
+  if (FRAME_DESTROYED || !V2_PG_ACTIVE) {
+    PG_V2_AFTER_FLUSH.length = 0;
+    return;
+  }
+  if (KPI_OPEN) renderKpiModal(true);
+  drawTimeline();
+  refreshProjectTip();
+  syncResourcesObserver();
+  while (PG_V2_AFTER_FLUSH.length && !FRAME_DESTROYED && V2_PG_ACTIVE) {
+    const fn = PG_V2_AFTER_FLUSH.shift();
+    try { fn(); } catch (e) {}
+  }
+}
+function flushProjectV2() {
+  if (FRAME_DESTROYED || !V2_PG_ACTIVE || PG_V2_FLUSH_QUEUED) return;
+  PG_V2_FLUSH_QUEUED = true;
+  Promise.resolve().then(() => {
+    Promise.resolve().then(() => {
+      PG_V2_FLUSH_QUEUED = false;
+      runProjectV2Flush();
+    });
+  });
+}
+function afterProjectV2Flush(fn) {
+  if (typeof V2_PG_ACTIVE !== "undefined" && V2_PG_ACTIVE) {
+    PG_V2_AFTER_FLUSH.push(fn);
+    flushProjectV2();
+  } else {
+    fn();
+  }
+}
+function ensureProjectV2Island() {
+  if (FRAME_DESTROYED || !LIVE || pgMountFn() || PG_V2_PROM || PG_V2_ERR) return;
+  const m = pgLazyManifest();
+  if (!m || !m["v2-runtime"] || !m["v2-project"]) return;
+  const head = document.head || document.getElementsByTagName?.("head")?.[0] || document.documentElement;
+  if (!head || typeof document.createElement !== "function") return;
+  const loadOne = name => new Promise((resolve, reject) => {
+    const el = document.createElement("script");
+    el.src = m[name];
+    el.async = false;
+    el.dataset.pgLazy = name;
+    const clear = () => { el.onload = el.onerror = null; };
+    el.onload = () => { clear(); resolve(); };
+    el.onerror = () => { clear(); try { el.remove?.(); } catch (e) {} reject(new Error(name)); };
+    head.appendChild(el);
+  });
+  PG_V2_PROM = loadOne("v2-runtime").then(() => loadOne("v2-project")).then(() => {
+    PG_V2_PROM = null;
+    if (FRAME_DESTROYED || !pgMountFn()) return;
+    if (editing("app", "kpi-modal") || FMENU || TL.d) { PENDING = true; return; }
+    const y = window.scrollY || 0;
+    render();
+    window.scrollTo(0, y);
+  }, () => {
+    PG_V2_PROM = null;
+    PG_V2_ERR = true;
+  });
+}
+function buildProjectPageBridge() {
+  return {
+    t: (k, p) => t(k, p),
+    lang: () => (typeof langResolved === "function" ? langResolved() : "zh-CN"),
+    morphHtml: (el, html) => morphHtml(el, html),
+    onToggleDetails(kind, open, key) {
+      if (kind === "res") {
+        SS.set("resOpen", !!open);
+        if (open && D?.lite && LIVE) { RES_STATE.active = true; maybeLoadResources(); }
+        render();
+      } else if (kind === "jobs") {
+        SS.set("jobsOpen", !!open);
+        if (open && D?.lite && LIVE && jdetNeedsLoad()) loadJobsPage();
+        render();
+      } else if (kind === "gdone") {
+        SS.set("gdone", !!open);
+        render();
+      } else if (kind === "rgrp" && key != null) {
+        const cur = new Set(SS.get("rclosed", []));
+        if (open) cur.delete(key); else cur.add(key);
+        SS.set("rclosed", [...cur]);
+      }
+    },
+    onFlush: () => flushProjectV2(),
+  };
+}
+function projectEmptyContext() {
+  if (typeof SWITCH_LOADING !== "undefined" && SWITCH_LOADING) {
+    if (typeof SWITCH_ERR === "string" && SWITCH_ERR) {
+      return {mode: "error", switchTitle: String(SWITCH_TITLE || ""), switchMsg: "", switchErr: SWITCH_ERR,
+        annHtml: "", topline: null, pushHtml: "", kpis: null, timeline: null, colsStack: false, groups: null, running: null, resources: null, jobs: null, footText: ""};
+    }
+    return {mode: "loading", switchTitle: String(SWITCH_TITLE || ""), switchMsg: String(SWITCH_MSG || ""), switchErr: "",
+      annHtml: "", topline: null, pushHtml: "", kpis: null, timeline: null, colsStack: false, groups: null, running: null, resources: null, jobs: null, footText: ""};
+  }
+  return {mode: "empty", switchTitle: "", switchMsg: "", switchErr: "",
+    annHtml: "", topline: null, pushHtml: "", kpis: null, timeline: null, colsStack: false, groups: null, running: null, resources: null, jobs: null, footText: ""};
+}
+function projectPageContext() {
+  if (!D) return projectEmptyContext();
+  if (!D.lanes.length) {
+    DEPH.id = DEPH.ch = DEPH.pos = DEPH.edges = null;
+  }
+  const lanes = D.lanes.length > 0;
+  const doneList = D.groups.length ? groupsDoneList() : null;
+  const groups = D.groups.length ? projectGroupsCardModel(doneList) : null;
+  const running = lanes ? chartSection("run", projectRunningCardModel) : null;
+  return {
+    mode: "ready",
+    switchTitle: "",
+    switchMsg: "",
+    switchErr: "",
+    annHtml: EMBED ? "" : announceBannerHtml(D.announcements, {snap: D, inProjectPage: true}),
+    topline: projectToplineModel(),
+    pushHtml: projectPushBanner(),
+    kpis: chartSection("", projectKpisModel),
+    timeline: {helpHtml: helpTip("p_tl")},
+    colsStack: colsStack(doneList),
+    groups,
+    running,
+    resources: chartSection("res", projectResourcesShellModel),
+    jobs: projectJobsShellModel(null),
+    footText: t(LIVE ? "member.page_foot_live" : "member.page_foot_offline", {refresh: D.refresh, interval: D.interval}),
+  };
+}
 function render() {
   if (FRAME_DESTROYED) return;
   const app = document.getElementById("app");
   chartIds.clear();
+  const lang = typeof langResolved === "function" ? langResolved() : "zh-CN";
+  const mountFn = LIVE ? pgMountFn() : null;
+  if (mountFn) {
+    if (!D) {
+      disconnectResObserver();
+      TL.box = null; TL.pb = null; TLH = {};
+      DEPH.id = DEPH.ch = DEPH.pos = DEPH.edges = null;
+      clearSections();
+      if (KPI_OPEN) closeKpi();
+      hideTip();
+      for (const id of Object.keys(CH)) delete CH[id];
+    }
+    const nextProps = {lang, context: projectPageContext()};
+    for (const id of Object.keys(CH)) if (!chartIds.has(id)) delete CH[id];
+    if (V2_PG_ACTIVE && V2_PG_ACTIVE.el === app) {
+      V2_PG_ACTIVE.handle.update(nextProps);
+      flushProjectV2();
+    } else {
+      unmountProjectV2Island();
+      clearSections();
+      app.textContent = "";
+      V2_PG_ACTIVE = {el: app, handle: mountFn(app, buildProjectPageBridge(), nextProps)};
+      runProjectV2Flush();
+    }
+    return;
+  }
+  if (V2_PG_ACTIVE) unmountProjectV2Island();
   if (!D) {
     disconnectResObserver();
     TL.box = null; TL.pb = null; TLH = {};
@@ -116,9 +289,11 @@ function render() {
         ? `<div class="pg-loading-hd" role="alert"><span class="jdet-err">${esc(t("member.page_switch_err", {msg: SWITCH_ERR}))}</span><button type="button" class="btn" data-switch-retry>${esc(t("member.page_retry"))}</button></div>`
         : `<div class="pg-loading-hd" role="status" aria-live="polite">${title}<span>${esc(msg)}</span></div><div class="pg-loading-bars" aria-hidden="true"><span></span><span></span><span></span></div>`;
       app.innerHTML = `<div class="card pg-loading">${errHtml}</div>`;
+      ensureProjectV2Island();
       return;
     }
     app.textContent = t("member.page_no_data");
+    ensureProjectV2Island();
     return;
   }
   if (!D.lanes.length) {
@@ -126,7 +301,6 @@ function render() {
   }
   const canCache = pgCanUseContentCache(D);
   const rev = D.revisions || {};
-  const lang = typeof langResolved === "function" ? langResolved() : "zh-CN";
   const theme = typeof document !== "undefined" ? (document.documentElement?.dataset?.theme || "") : "";
   const nowMin = Math.floor((NOW || 0) / 60);
   const wallMin = Math.floor(Date.now() / 60000);
@@ -181,6 +355,7 @@ function render() {
   drawTimeline();
   refreshProjectTip();
   syncResourcesObserver();
+  ensureProjectV2Island();
 }
 
 /* ---------- 交互 ---------- */
@@ -422,9 +597,20 @@ onPage(document, "click", e => {
     loadJobsPage();
   }
   else if (t.matches("[data-pool-jump]")) {
+    const poolName = t.dataset.poolJump;
+    if (typeof V2_PG_ACTIVE !== "undefined" && V2_PG_ACTIVE) {
+      SS.set("resOpen", true);
+      if (D?.lite && LIVE) RES_STATE.active = true;
+      render();
+      afterProjectV2Flush(() => {
+        if (D?.lite && LIVE) maybeLoadResources();
+        const target = (poolName && [...document.querySelectorAll("#res-sec .hgrp")].find(x => x.dataset.pool === poolName)) || document.querySelector("details.res") || document.getElementById("res-sec");
+        target?.scrollIntoView?.({behavior: "smooth", block: "start"});
+      });
+      return;
+    }
     const res = document.querySelector("details.res");
     if (res) { res.open = true; SS.set("resOpen", true); if (D?.lite && LIVE) RES_STATE.active = true; hydrateLazy(res); if (D?.lite && LIVE) maybeLoadResources(); }
-    const poolName = t.dataset.poolJump;
     const target = (poolName && [...document.querySelectorAll("#res-sec .hgrp")].find(x => x.dataset.pool === poolName)) || res || document.getElementById("res-sec");
     target?.scrollIntoView?.({behavior: "smooth", block: "start"});
   }
