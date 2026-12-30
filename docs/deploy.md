@@ -441,13 +441,13 @@ labmon server restore ~/Library/Application\ Support/labmon/backups/labmon-backu
 
 在目标机运行 `labmon agent uninstall --host <主机id>`。独立脚本用 `python3 labmon_agent.py uninstall --host <主机id>`，Windows 用 `python`。看板删除主机和认证失败均不会触发本机卸载。
 
-每次安装生成新的安装编号。`~/.local/state/labmon/agent-<主机id>.install.json` 记录服务名、专属文件的身份摘要、卸载进度和错误码。卸载只清理核验通过的服务、默认令牌、启动器、进程标记和更新副本。共享入口、另存的脚本、原始令牌文件、证书、日志、CLI、worker 和实验数据保留。旧安装没有清单时仍照常运行，卸载时会保留文件并报告 `manifest_missing`。
+每次安装生成新的安装编号。写入 plist、unit 或注册计划任务后，即使启动失败，也能按该编号核验并卸载。`~/.local/state/labmon/agent-<主机id>.install.json` 记录服务名、专属文件的身份摘要、卸载进度和错误码。卸载只清理核验通过的服务、默认令牌、启动器、进程标记和更新副本。共享入口、另存的脚本、原始令牌文件、证书、日志、CLI、worker 和实验数据保留。旧安装没有清单时仍照常运行，卸载时会保留文件并报告 `manifest_missing`。
 
 卸载中断后，启动器优先检查本地进度，停止同步和更新。可再次执行同一卸载命令收尾。
 
 - Windows 核对用户 SID 和计划任务入口。外部卸载先停 Agent，自卸载只注销任务。专属文件被锁时，辅助进程等待原进程退出，按 2、5、15、60、300 秒退避，最多重试五次。S4U 权限不足时不会自动提权。
-- macOS 先禁用当前用户的 LaunchAgent。自身无法安全执行 `bootout` 时记录 `bootout_pending`，需在终端执行卸载命令。重装会重新启用服务。
-- Linux 先禁用用户服务。worker 同组、组内还有其他进程或无法核实隔离时，保留 unit 并停在 `autostart_disabled`。新 unit 只向主进程发停止信号，退出码 78 阻止自动重启。等同组任务自然结束后可再次卸载。
+- macOS 先禁用当前用户的 LaunchAgent。自身无法安全执行 `bootout` 时记录 `bootout_pending`，需在终端执行卸载命令。若服务已卸载或从未加载，可直接收尾。重装会重新启用服务。
+- Linux 先禁用用户服务。worker 同组、组内还有其他进程或无法核实隔离时，保留 unit 并停在 `autostart_disabled`。新 unit 只向主进程发停止信号，退出码 78 阻止自动重启。等同组任务自然结束后可再次卸载。若删除 unit 后刷新失败，重试会核实主进程和控制组已清空，再刷新配置。
 
 ## 原生 Windows Worker 常驻计划任务（不依赖 WSL2）
 

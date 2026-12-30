@@ -46,7 +46,7 @@ class UninstallTest(SmallTest):
         out = ""
         if "show" in cmd:
             out = (f"MainPID={self.pid}\nControlGroup={self.group}\nDropInPaths=\n"
-                   f"FragmentPath={self.paths['service']}\nKillMode=process\n")
+                   f"FragmentPath={getattr(self, 'fragment', self.paths['service'])}\nKillMode=process\n")
         if "print" in cmd:
             out = self.data()["install_id"]
         return subprocess.CompletedProcess(cmd, int(bool(set(cmd) & self.fail)), out, "")
@@ -75,6 +75,88 @@ class UninstallTest(SmallTest):
 
     def remove(self):
         return agent._uninstall_service(self.args, self_uninstall=True, install_id=self.identity)
+
+    def failed_start(self, platform, command):
+        self.enterContext(mock.patch.object(sys, "platform", platform))
+        self.fail = {command}
+        self.paths = agent._owned_paths(self.host)
+        run = self.windows if platform == "win32" else self.command
+
+        def check(cmd, **kwargs):
+            if command in cmd:
+                self.identity = self.data()["install_id"]
+            return run(cmd, **kwargs)
+
+        target = "_run_win_cmd" if platform == "win32" else "_run_child"
+        with mock.patch.object(agent, target, side_effect=check):
+            self.assertEqual(agent._install_service(self.args), 1)
+        self.assertFalse(agent._resume_uninstall(self.host, self.identity))
+        self.fail.clear()
+        self.calls.clear()
+
+    def test_windows_run_failure_keeps_registered_identity(self):
+        self.failed_start("win32", "/Run")
+        self.assertIn(self.identity, self.xml)
+        self.assertEqual(agent._uninstall_service(self.args), 0)
+        self.assertIsNone(self.xml)
+        self.assertFalse(self.paths["token"].exists())
+
+    def test_linux_restart_failure_keeps_unit_identity(self):
+        self.failed_start("linux", "restart")
+        self.pid, self.group = 0, ""
+        with mock.patch.object(agent, "_proc_group", return_value="/shell"):
+            self.assertEqual(agent._uninstall_service(self.args), 0)
+        self.assertFalse(self.paths["service"].exists())
+        self.assertEqual(self.calls[-1][2], "daemon-reload")
+
+    def test_launchd_bootstrap_failure_keeps_plist_identity(self):
+        self.failed_start("darwin", "bootstrap")
+        with mock.patch.object(agent, "_run_child", side_effect=[
+            subprocess.CompletedProcess([], 0, "", ""), subprocess.CompletedProcess([], 113, "", "")
+        ]) as run:
+            self.assertEqual(agent._uninstall_service(self.args), 0)
+        self.assertEqual([c.args[0][1] for c in run.call_args_list], ["disable", "print"])
+        self.assertFalse(self.paths["service"].exists())
+        self.assertEqual(self.data()["uninstall_state"], "completed")
+
+    def test_launchd_resume_after_bootout(self):
+        self.install("darwin")
+        self.assertEqual(self.remove(), 1)
+        for rc, expected in ((1, 1), (0, 1), (113, 0)):
+            with mock.patch.object(agent, "_run_child", return_value=subprocess.CompletedProcess(
+                    [], rc, "other", "")) as run:
+                self.assertEqual(agent._uninstall_service(self.args), expected)
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args[0][1], "print")
+        self.assertEqual(self.data()["uninstall_state"], "completed")
+
+    def test_windows_resume_after_delete(self):
+        self.install("win32")
+        agent._save_manifest(self.data(), uninstall_state="files_cleaned")
+        self.assertEqual(agent._uninstall_service(self.args), 1)
+        self.assertEqual(self.data()["last_error_code"], "task_present")
+        self.xml = None
+        self.assertEqual(agent._uninstall_service(self.args), 0)
+        self.assertEqual([c[1] for c in self.calls], ["/Query", "/Query"])
+
+    def test_linux_resume_after_failed_reload(self):
+        self.linux()
+        self.fail = {"daemon-reload"}
+        with mock.patch.object(agent, "_proc_group", side_effect=[self.group, self.group, "/other"]):
+            self.assertEqual(self.remove(), 1)
+        self.assertEqual(self.data()["last_error_code"], "reload_failed")
+        self.assertEqual(self.data()["uninstall_state"], "files_cleaned")
+        self.assertFalse(self.paths["service"].exists())
+        self.fail.clear()
+        for pid, group, fragment in ((1, "", self.paths["service"]), (0, self.group, self.paths["service"]),
+                                     (0, "", "/other.service")):
+            self.pid, self.group, self.fragment = pid, group, fragment
+            self.assertEqual(agent._uninstall_service(self.args), 1)
+            self.assertEqual(self.calls[-1][2], "show")
+        self.fragment = self.paths["service"]
+        self.assertEqual(agent._uninstall_service(self.args), 0)
+        self.assertEqual([cmd[2] for cmd in self.calls[-2:]], ["show", "daemon-reload"])
+        self.assertEqual(self.data()["uninstall_state"], "completed")
 
     def test_install_reinstall_and_stale_request(self):
         self.install("linux")

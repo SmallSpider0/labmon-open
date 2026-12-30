@@ -5808,10 +5808,7 @@ def _install_service(args: argparse.Namespace) -> int:
                 old = previous["owned_files"].get(role)
                 if old and _file_id(_owned_paths(host)[role]) == old["identity"]:
                     data["owned_files"][role] = old
-        rc = _register_service(args, data)
-        if not rc:
-            _save_manifest(data)
-        return rc
+        return _register_service(args, data)
 
 
 def _register_service(args, data):
@@ -5839,6 +5836,7 @@ def _register_service(args, data):
         if explicit_log and str(explicit_log).strip():
             argv.extend(["--log-file", log_file])
         return _install_systemd(data, argv)
+    _save_manifest(data)
     print("[labmon-agent] 当前平台（%s）请使用对应平台任务计划运行：%s" % (sys.platform, " ".join(argv)))
     return 0
 
@@ -5871,12 +5869,13 @@ def _install_launchd(data, argv, log_file):
     label = data["service_name"]
     obj = dict(Label=label, ProgramArguments=argv, RunAtLoad=True, KeepAlive=True,
                StandardOutPath=log_file, StandardErrorPath=log_file)
-    plist = _install_file(data, "service", plistlib.dumps(obj))
     target = _launch_target(label)
     if _run_child(["launchctl", "bootout", target]).returncode:
         if _run_child(["launchctl", "print", target]).returncode == 0:
             _log("launchctl bootout 失败，旧服务仍已加载")
             return 1
+    plist = _install_file(data, "service", plistlib.dumps(obj))
+    _save_manifest(data)
     if _run_child(["launchctl", "enable", target]).returncode:
         _log("launchctl enable 失败")
         return 1
@@ -5897,6 +5896,7 @@ def _install_systemd(data, argv):
         "KillMode=process\nRestartPreventExitStatus=%d\n\n[Install]\nWantedBy=default.target\n"
     ) % (data["host_id"], exec_s, AGENT_UNINSTALLED_EXIT_CODE)
     _install_file(data, "service", unit.encode())
+    _save_manifest(data)
     for cmd in (["daemon-reload"], ["enable", unit_name], ["restart", unit_name]):
         if _run_child(["systemctl", "--user"] + cmd).returncode:
             _log("systemctl --user %s 失败" % cmd[0])
@@ -5955,6 +5955,7 @@ def _install_windows(args, data, script, in_dist, run_args, log_file):
         message = "schtasks 注册开机自启（--at-startup / S4U）任务失败" if at_startup else "schtasks 注册计划任务失败"
         _log(_win_task_error(message, rc_cr, out_cr, err_cr, at_startup=at_startup))
         return 1
+    _save_manifest(data)
     rc_run, out_run, err_run = _win_task(task_name, "/Run")
     if rc_run != 0:
         _log(_win_task_error(f"计划任务已注册但立即启动失败（{task_name}）", rc_run, out_run, err_run))
@@ -6127,12 +6128,14 @@ def _systemd_group(data, *, removed=False):
     output = _service_command(["systemctl", "--user", "show", name, "--all",
                                "--property=MainPID,ControlGroup,FragmentPath,DropInPaths,KillMode"], "cgroup_unknown")
     values = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+    path = str(_owned_paths(data["host_id"])["service"])
     if removed:
-        if values.get("MainPID") != "0" or values.get("ControlGroup") != "" or values.get("FragmentPath") != "":
+        # unit 已删除，刷新前 systemd 仍可能保留原路径。
+        if (values.get("MainPID") != "0" or values.get("ControlGroup") != ""
+                or values.get("FragmentPath") not in ("", path) or values.get("DropInPaths")):
             raise _UninstallError("cgroup_unknown")
         return 0, ""
-    if (values.get("FragmentPath") != str(_owned_paths(data["host_id"])["service"])
-            or values.get("DropInPaths") or values.get("KillMode") != "process"):
+    if values.get("FragmentPath") != path or values.get("DropInPaths") or values.get("KillMode") != "process":
         raise _UninstallError("service_mismatch")
     return int(values["MainPID"]), values["ControlGroup"]
 
@@ -6194,18 +6197,18 @@ def _clean_owned(data):
                 path.unlink()
 
 
-def _finish_service(data, self_uninstall, resuming):
+def _finish_service(data, self_uninstall):
     kind = data["service_kind"]
     if kind == "launchd":
         if self_uninstall:
             raise _UninstallError("bootout_pending")
         target = _launch_target(data["service_name"])
-        if resuming:
-            # plist 已移除。人工收尾前核验仍加载的同代服务。
-            status = _run_child(["launchctl", "print", target], timeout=15)
+        status = _run_child(["launchctl", "print", target], timeout=15)
+        # 113 表示服务未加载，可能从未启动或上次已完成 bootout。
+        if status.returncode != 113:
             if status.returncode or data["install_id"] not in status.stdout.split():
                 raise _UninstallError("service_mismatch")
-        _service_command(["launchctl", "bootout", target], "bootout_failed")
+            _service_command(["launchctl", "bootout", target], "bootout_failed")
     elif kind == "systemd_user":
         _service_command(["systemctl", "--user", "daemon-reload"], "reload_failed")
     _save_progress(data, uninstall_state="completed", last_error_code=None, retry_at=0)
@@ -6235,7 +6238,7 @@ def _uninstall_steps(data, self_uninstall):
                 _systemd_group(data, removed=True)
         if service:
             service.unlink()
-    _finish_service(data, self_uninstall, resuming)
+    _finish_service(data, self_uninstall)
 
 
 def _uninstall_failure(data, code):
@@ -6327,7 +6330,7 @@ def _cleanup_after_exit(host, install_id, pid, stamp, *, sleep=time.sleep):
 def _resume_uninstall(host, install_id=None):
     try:
         if install_id:
-            # 安装命令先启动服务再提交清单。新进程必须等同一把锁，避免读到重装前的状态。
+            # 等待安装或卸载释放锁，再核对当前代次。
             with _install_lock(host):
                 data = _read_manifest(host)
         else:
