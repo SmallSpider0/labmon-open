@@ -1,7 +1,7 @@
 """两个页面（overview.html、page.html）的渲染测试：用 collect.write_page 渲染，抽出脚本编译，再在 node 里装进最小 DOM 桩按路由渲染并断言。
 
 快照由 tests/pages/snapshots.py 构造（正常、恶意字符串、字段大量缺省），DOM 桩在 tests/pages/dom.js，断言在 tests/pages/check.js：
-node 只起一个进程，所有断言跑完后把结果以 JSON 回给这里，按分组落到各个测试方法（subTest 是每条断言）。
+node 按分组并行，所有断言跑完后把结果以 JSON 回给这里，按分组落到各个测试方法（subTest 是每条断言）。
 没有 node 时整组跳过。
 """
 import json
@@ -44,7 +44,7 @@ def _node(args, *, timeout=30, **kwargs):
 
 
 class PagesTest(LargeTest):
-    """渲染一次、node 跑一次，结果按分组分到各测试方法。"""
+    """渲染一次、分组并行，结果按分组分到各测试方法。"""
 
     REQUIRES = frozenset({"node"})
 
@@ -85,7 +85,7 @@ class PagesTest(LargeTest):
             C.project_revisions(full)
             with open(os.path.join(w, name + "_lite.json"), "w", encoding="utf-8") as f:
                 json.dump(SV.project_lite_projection(full), f, ensure_ascii=False)
-        r = _node([os.path.join(HERE, "pages", "check.js"), w], timeout=120)
+        r = _node([os.path.join(HERE, "pages", "check_parallel.js"), w], timeout=120)
         if r.returncode != 0:
             raise AssertionError(f"check.js 跑挂了（返回 {r.returncode}）：\n{r.stderr[-3000:]}")
         cls.results = json.loads(r.stdout)

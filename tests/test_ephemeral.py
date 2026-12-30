@@ -3994,6 +3994,7 @@ class TestEphemeralFailGrace(MediumTest):
 
         def server_post(url, token, body, timeout=15.0, ca=None):
             b = json.loads(json.dumps(body))
+            arrived = time.monotonic()  # 保修截止在上报前计算，服务端采集也消耗保修时间。
             sent.append(b)
             # 模拟真实时间推进（保修期心跳可能间隔很短，跳过 5s 节流仅在状态变更时放行）
             cur_t = base_t[0]
@@ -4004,7 +4005,7 @@ class TestEphemeralFailGrace(MediumTest):
                 mid_snap.append(self._collect_snap(cur_t))
                 mid_ov.append(EP.overview_hosts([{"id": "proj-a"}], {}, {}, cur_t)[0])
             tag = "close" if b.get("closing") else f"open:{b['jobs'][0]['status']}"
-            events.append((tag, time.monotonic()))
+            events.append((tag, arrived))
             return 200, resp
 
         with mock.patch.object(LE, "collect_gpus", return_value=[]), \

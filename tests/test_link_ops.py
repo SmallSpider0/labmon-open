@@ -19,6 +19,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests._worker_bundle import worker_bundle
 from tests.sizes import LargeTest, MediumTest
 from labmon import agent as AG
 from labmon import caps as CP
@@ -158,7 +159,7 @@ class SshAgentOpsParityTest(LargeTest):
         from labmon.worker import pure
 
         (link, home, _, root, _), _ = self._pair()
-        (home / "labmon_worker.py").write_bytes(W.worker_zipapp_bytes())
+        (home / "labmon_worker.py").write_bytes(worker_bundle())
         policy = dict(pool="p", max_job_min=30, job_limit_exempt_projects=[], job_limit_until=util.now() + 300)
         policy["job_limit_revision"] = pure.limit_revision(policy)
         directory = home / "hosts" / "a"
@@ -452,7 +453,7 @@ class SshAgentOpsParityTest(LargeTest):
         wh, _, root, _ = _setup_queue_workspace(self.tmp / "archive")
         link = LK.link_for({"id": "node", "python": sys.executable, "worker_home": str(wh)})
         spec = {"root": str(root), "jobs": "q.txt", "job": "j_done"}
-        (wh / "labmon_worker.py").write_bytes(W.worker_zipapp_bytes())
+        (wh / "labmon_worker.py").write_bytes(worker_bundle())
         run = mock.Mock(wraps=_local_ssh_exec)
         result = link.op("job_log", spec, ssh_fn=run)
         self.assertIn("line1", result["lines"])

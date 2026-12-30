@@ -4,6 +4,8 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,7 +13,7 @@ from unittest import mock
 
 import tools.ci_summary as CS
 from tests import run as test_runner
-from tests.sizes import SmallTest
+from tests.sizes import LargeTest, SmallTest
 
 REPO = Path(__file__).resolve().parent.parent
 CHECKS_YML = REPO / ".github" / "workflows" / "checks.yml"
@@ -76,7 +78,7 @@ def _write_json(path: Path, data: dict) -> Path:
     return path
 
 
-_STATIC_OK = dict.fromkeys(("flake8", "ruff", "pkg", "pyright", "checkjs"), "success")
+_STATIC_OK = dict.fromkeys(("ruff", "pkg", "pyright", "checkjs"), "success")
 
 
 def _evaluate(**kwargs):
@@ -389,18 +391,26 @@ class CiSummarySmallTest(SmallTest):
             self.assertIn("pyright=PASS", md_s)
             self.assertIn("checkJs=PASS", md_s)
 
+    def test_checks_yml_contract(self):
         text = CHECKS_YML.read_text(encoding="utf-8")
         self.assertNotIn("pyright-trial", text)
+        self.assertNotIn("-m flake8", text)
+        self.assertIn("    name: tests (${{ matrix.python-version }})", text)
+        self.assertIn("shard: [0, 1, 2, 3, pages]", text)
+        self.assertEqual(text.count("--ci-shard-index"), 2)
+        self.assertIn("if: matrix.shard == 0", text)
+        self.assertIn("if: matrix.python-version == '3.11' && matrix.shard == 0", text)
+        self.assertIn("    if: always()", text.split("  tests:\n")[1])
         for needle in (
             "name: checks", "tests-fast:", "tests-large:", "  tests:", "  worker-py38:",
             "--size small,medium --workers 4",
             "ruff check labmon tools", "ruff check --target-version py38 --select F",
             "tools/check_installed_pkg.py", "pyright==1.1.414", "tools/type_gate.py pyright",
             "typescript@7.0.2", "tools/type_gate.py checkjs", "LABMON_REQUIRE_TSC",
-            "tools/ci_summary.py write-large-gate", "--large-gate", "--static-outcomes", "--web-result", "LABMON_REQUIRE_PYRIGHT",
+            "tools/ci_summary.py write-large-gate", "--artifacts", "--static-outcomes", "--web-result", "LABMON_REQUIRE_PYRIGHT",
             "tools/py38_smoke.py", "tests/run.py sim --seeds 20 --steps 8",
             "--size large --include-unclassified --workers 4", "include-hidden-files: true",
-            "needs: [static-gates, web-gates, tests-fast, tests-large]", "tools/ci_summary.py summarize",
+            "needs: [static-gates, web-gates, tests-fast, tests-large, worker-py38]", "tools/ci_summary.py summarize",
         ):
             self.assertIn(needle, text, f"checks.yml 缺少关键配置：{needle}")
 
@@ -411,7 +421,7 @@ class CiSummarySmallTest(SmallTest):
             self.assertIn(cmd, static)
             self.assertNotIn(cmd, matrix)
         self.assertIn("toJSON(needs.static-gates.outputs)", matrix)
-        for cmd in ("tools/type_gate.py checkjs", "tools/type_gate.py pyright", "ruff check", "tools/check_installed_pkg.py", "-m flake8"):
+        for cmd in ("tools/type_gate.py checkjs", "tools/type_gate.py pyright", "ruff check", "tools/check_installed_pkg.py"):
             self.assertIn(cmd, static)
             self.assertNotIn(cmd, matrix)
         self.assertIn("typescript@7.0.2", matrix)
@@ -425,22 +435,159 @@ class CiSummarySmallTest(SmallTest):
                      '"$PY38" -m py_compile', 'import labmon_worker', 'tools/issue_watch.py seen', '"$PY38" tools/py38_smoke.py'):
             self.assertIn(step, worker)
 
+    def _matrix(self, root, version):
+        cases = []
+        for base, count in ((LargeTest, 18), (SmallTest, 9)):
+            for i in range(count):
+                cls = type(f"Case{i}", (base,), {"__module__": base.__name__, "test_a": lambda self: None})
+                cases.append(cls("test_a"))
+        for key in sorted(test_runner.TYPE_CLASSES | {test_runner.PAGE_CLASS}):
+            mod, name = key.split(".")
+            cls = type(name, (LargeTest,), {"__module__": mod, "test_a": lambda self: None})
+            cases.append(cls("test_a"))
+        plan, digests = test_runner.ci_plan(cases, version, {})
+        self.enterContext(mock.patch.object(CS.runner, "discover_tests", side_effect=lambda: unittest.TestSuite(cases)))
+        self.enterContext(mock.patch.dict(os.environ, GITHUB_SHA="demo", GITHUB_RUN_ATTEMPT="2", CI_SLA_STRICT="0"))
+        for suite, runners in plan.items():
+            for i, slots in enumerate(runners):
+                identity = dict(commit="demo", python_version=version, run_attempt=1, suite=suite, shard_index=i, shard_count=len(runners))
+                directory = root / f"test-report-{suite}-py{version}-shard-{i}-attempt-1"
+                gate = dict(identity, tests_ok=True)
+                if (suite, i) == ("fast", 0):
+                    gate["sim_ok"] = True
+                elif suite == "fast":
+                    gate["sim_outcome"] = "skipped"
+                _write_json(directory / ".gate.json", gate)
+                ids = [tid for slot in slots for tid in slot]
+                results = []
+                for j, slot in enumerate(slots):
+                    records = [dict(id=tid, size="large", status="passed", duration_s=.1) for tid in slot]
+                    results.append(test_runner._make_shard_result(j, slot, returncode=0, duration_s=1,
+                                   report=dict(ok=True, tests=records)))
+                report = test_runner._aggregate_parallel_report(
+                    shard_results=results, duration_s=1, slowest_n=10, size_spec=suite, filtered_out=len(cases)-len(ids),
+                    selected_ids=ids, discovered_total=len(cases), workers=4, conservation_ok=True, shard_errors=[])
+                _write_json(directory / ".report.json", dict(report, **identity, **digests))
+        return plan
+
+    def test_matrix_conservation_and_attempts(self):
+        version = f"{sys.version_info.major}.{sys.version_info.minor}"
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        plan = self._matrix(root, version)
+        self.assertEqual(set(plan), {"fast", "large", "pages"} if version == "3.11" else {"fast", "large"})
+        for runner_index, slots in enumerate(plan["large"]):
+            for slot in slots:
+                if any(t.rsplit(".", 1)[0] in test_runner.TYPE_CLASSES for t in slot):
+                    self.assertEqual(runner_index, 0)
+        errors = []
+        self.assertEqual(len(CS.read_matrix(root, version, errors)), sum(map(len, plan.values())))
+        self.assertEqual(errors, [])
+        original = root / f"test-report-fast-py{version}-shard-0-attempt-1"
+        newer = original.with_name(original.name[:-1] + "2")
+        rep, gate = (json.loads((original / f".{k}.json").read_text(encoding="utf-8")) for k in ("report", "gate"))
+        rep["run_attempt"] = gate["run_attempt"] = 2
+        ids = rep["selected_ids"]
+        for field, bad in [("selected_ids", ids[:-1]), ("selected_ids", ids + ids[:1]),
+                           ("selected_ids", ["replacement", *ids[1:]]), ("tests", []),
+                           ("commit", "other"), ("plan_digest", "other"), ("discovered_ids_digest", "other"),
+                           ("python_version", "3.9"), ("parallel", None), ("run_attempt", 1)]:
+            _write_json(newer / ".report.json", dict(rep, **{field: bad}))
+            _write_json(newer / ".gate.json", gate)
+            CS.read_matrix(root, version, errors := [])
+            self.assertTrue(errors, field)
+        path = _write_json(newer / ".report.json", rep)
+        for bad in (dict(gate, run_attempt=1), dict(gate, commit="other"), {}):
+            _write_json(newer / ".gate.json", bad)
+            CS.read_matrix(root, version, errors := [])
+            self.assertTrue(errors)
+        _write_json(newer / ".gate.json", gate)
+        self.assertEqual(CS.read_matrix(root, version, errors := [])["fast", 0][0]["run_attempt"], 2)
+        self.assertEqual(errors, [])
+        for raw in ("", "{", "{}"):
+            path.write_text(raw, encoding="utf-8")
+            CS.read_matrix(root, version, errors := [])
+            self.assertTrue(errors)
+        path.unlink()
+        CS.read_matrix(root, version, errors := [])
+        self.assertTrue(errors)
+
+    def test_missing_shard_duplicate_sim_and_skipped_resource(self):
+        version = f"{sys.version_info.major}.{sys.version_info.minor}"
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self._matrix(root, version)
+        folder = root / f"test-report-large-py{version}-shard-0-attempt-1"
+        gate = folder / ".gate.json"
+        payload = json.loads(gate.read_text(encoding="utf-8"))
+        _write_json(gate, dict(payload, sim_ok=True))
+        CS.read_matrix(root, version, errors := [])
+        self.assertIn("sim 重复", str(errors))
+        _write_json(gate, payload)
+        if version == "3.11":
+            path = folder / ".report.json"
+            report = json.loads(path.read_text(encoding="utf-8"))
+            for row in report["tests"]:
+                if "TypeGateLargeTest" in row["id"]:
+                    row["status"] = "skipped"
+                    report["passed"] -= 1
+                    report["skipped"] += 1
+            _write_json(path, report)
+            CS.read_matrix(root, version, errors := [])
+            self.assertIn("资源测试未通过", str(errors))
+        folder.rename(root / "gone")
+        CS.read_matrix(root, version, errors := [])
+        self.assertIn("缺少矩阵片", str(errors))
+
+    def test_clock_separates_initial_queue_slowest_job_and_summary(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        start = "2026-01-01T00:00:00Z"
+        jobs = [
+            dict(name="tests-fast (3.11, 0)", started_at="2026-01-01T00:00:08Z", completed_at="2026-01-01T00:01:08Z"),
+            dict(name="tests-large (3.11, 1)", started_at="2026-01-01T00:00:10Z", completed_at="2026-01-01T00:02:10Z"),
+            dict(name="tests (3.11)", started_at="2026-01-01T00:02:15Z", completed_at=None),
+        ]
+        (root / "jobs.json").write_text(json.dumps(jobs), encoding="utf-8")
+        with mock.patch.dict(os.environ, CI_RUN_CREATED_AT=start):
+            wall, job, queue = CS._workflow_clocks(root)
+            self.assertGreaterEqual(wall, 0)
+            self.assertEqual((job, queue), (120, 8))
+
+    def test_gate_records_real_attempt_and_sim_owner(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for index, outcome in (("0", "success"), ("1", "skipped")):
+            with mock.patch.dict(os.environ, CI_INDEX=index, CI_COUNT="2", PY_VER="3.11", GITHUB_SHA="demo",
+                                 CI_SUITE="fast", GITHUB_RUN_ATTEMPT="3"):
+                payload = CS.write_test_gate(root / "gate", matrix=True, tests="success", sim=outcome)
+                self.assertEqual(payload["run_attempt"], 3)
+                self.assertEqual(payload["shard_index"], int(index))
+                self.assertEqual(payload.get("sim_ok"), True if index == "0" else None)
+                if index == "1":
+                    self.assertEqual(payload["sim_outcome"], "skipped")
+
+    def test_sla_thresholds_and_strict_mode(self):
+        self.assertEqual([CS.sla_level(v) for v in (150, 150.1, 180, 180.1)], ["🟢", "🟡", "🟡", "🔴"])
+        for strict in ("0", "1"):
+            with mock.patch.dict(os.environ, CI_SLA_STRICT=strict, GITHUB_EVENT_NAME="pull_request", GITHUB_RUN_ATTEMPT="1"), mock.patch.object(CS, "_workflow_clocks", return_value=(181, 120, 8)), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                md = CS._performance(REPO, [], errors := [])
+                self.assertIn("::warning", out.getvalue())
+                self.assertIn("🔴", md)
+                self.assertEqual(bool(errors), strict == "1")
+
     def test_summary_cli_requires_all_static_outcomes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
+            version = f"{sys.version_info.major}.{sys.version_info.minor}"
+            self._matrix(root, version)
             args = [
-                "summarize", "--python-version", "3.12",
+                "summarize", "--python-version", version,
                 "--static-result", "success", "--fast-result", "success", "--large-result", "success",
-                "--fast-report", str(_write_json(root / "fast", _make_report())),
-                "--large-report", str(_write_json(root / "large", _make_report(selected_ids=["c", "d"]))),
-                "--fast-gate", str(_write_json(root / "fg", {"tests_ok": True, "sim_ok": True})),
-                "--large-gate", str(_write_json(root / "lg", {"tests_ok": True})),
+                "--artifacts", str(root), "--worker-result", "success", "--web-result", "success",
             ]
             for payload, expected in ((json.dumps(_STATIC_OK), 0), ("", 1), ("{}", 1), ("null", 1)):
                 out = io.StringIO()
                 with self.subTest(payload=payload), contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(CS.main([*args, "--static-outcomes", payload]), expected)
-                    for key in ("flake8", "ruff", "pkg-install", "pyright", "checkJs"):
+                    for key in ("ruff", "pkg-install", "pyright", "checkJs"):
                         self.assertIn(key + ("=FAIL" if expected else "=PASS"), out.getvalue())
 
     def test_type_gates_block_failure_and_missing_when_required(self) -> None:
@@ -453,7 +600,7 @@ class CiSummarySmallTest(SmallTest):
                 fast_gate_path=_write_json(root / "fg.json", {"tests_ok": True, "sim_ok": True}),
             )
             for key, label in (
-                ("flake8", "flake8 检查"), ("ruff", "ruff 检查"), ("pkg", "安装包导入校验"),
+                ("ruff", "ruff 检查"), ("pkg", "安装包导入校验"),
                 ("pyright", "pyright 零新增类型门禁"), ("checkjs", "前端 checkJs 零报错门禁"),
             ):
                 for result in ("failure", "skipped", "cancelled", None):

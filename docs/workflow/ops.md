@@ -27,21 +27,23 @@
 ## 怎么测与离线预览
 
 ```bash
-python3.11 tests/run.py pre-pr                     # 开 PR 前一键预检（空白/全套棘轮/flake8/type_gate/py38_smoke/快测）
-python3.11 tests/run.py pre-pr --ratchets-only     # 仅跑空白、全套棘轮、flake8、type_gate 与 py38_smoke
+python3.11 tests/run.py pre-pr                     # 开 PR 前一键预检（空白/全套棘轮/Ruff F/type_gate/py38_smoke/快测）
+python3.11 tests/run.py pre-pr --ratchets-only     # 仅跑空白、全套棘轮、Ruff F、type_gate 与 py38_smoke
 python3.11 tests/run.py --size small,medium        # 日常快跑（自动隔离 LABMON_STATE 等）
 python3.11 tests/run.py --size all --slowest 20    # 全量回归并打印最慢 20 项
 python3.11 tests/run.py sim --seeds 20 --steps 8   # 确定性多机调度不变量模拟
-~/.local/bin/flake8 --select=F --max-line-length=200 labmon tools
+ruff check labmon tools
 python3.11 -I tools/type_gate.py all               # 类型门禁（pyright + checkJs）
 ```
 
-- **本地预检 `pre-pr`**：自动设 `LABMON_REQUIRE_TSC=1` 并补齐 `~/.local/bin`、`~/.npm/_npx`。① 先跑工作区与暂存区 `git diff --check`；② 并行跑自动发现的 `tests/test_*ratchet*.py`、`tests/test_utf8_encoding.py`（全尺寸）、`flake8`、`type_gate`（pyright 与 checkJs）、`python3.8 -IBS tools/py38_smoke.py`；③ 通过后跑快测（`--ratchets-only` 省略）与附加目标。
+- **本地预检 `pre-pr`** 先查工作区和暂存区空白，再并行跑全尺寸棘轮、架构与编码检查、Ruff F（缺失回退 flake8）、pyright、checkJs 和 Python 3.8 冒烟。自动补齐本机工具目录并要求 tsc。锁定版原生 tsc 走 CPU 槽，其余重型 Node 工具互斥。通过后快测只排除本轮成功报告中的精确用例 ID，独立快测仍跑全部 small、medium。附加目标单独跑。
+- **历史耗时** 多进程默认读取 `tests/ci_timings.json`，按组从重到轻分给最空的槽。快照只收录至少 0.10 秒的用例 ID 和秒数，保留两位小数。`--timings` 可指定报告或映射。损坏或缺失时按文件大小和尺寸估算，入选集合不变。默认按类归组，有模块夹具时整模块同槽。仅无自定义共享夹具的类可显式声明 `CI_SPLIT_BY_METHOD = True`。
 - **测试隔离与并发**：`--workers auto` 默认取 `LABMON_TEST_WORKERS` 或本机 `CPU-2`（1–6，CI ≤ 4）；定向测试默认串行，`-j 1` 复现。运行器隔离 `LABMON_STATE`/`LABMON_HOSTS` 并置 `LABMON_NO_NOTIFY=1`、`LABMON_NO_KEYCHAIN=1`、`LABMON_LAN=off`、`LABMON_FAKE_DISK_FREE_GB=200`，单片独享临时目录与进程组。支持 `--timings`、`--worker-timeout`、`--report`、`--summary-md`、`--slowest`、`--disable-resource`、`--include-unclassified`。
 - **PR 状态与前台等 CI**：开 PR 或推新提交先查 `gh pr view <N> --json mergeable,mergeStateStatus`（冲突则先变基，解过冲突须复审）；再前台 `gh pr checks <N> --watch` 等完。推完约 5 分钟仍 `no checks reported` 立即排查，不干等。
 - **脆测试顺手修（无需请示）**：单跑 `-j 1` 核归属；确属墙钟抖动、竞态、未隔离或顺序耦合且与当前改动无关时，不重跑凑绿、不混入功能 PR，直接另开独立小 PR 修稳（改用 CPU 时间、事件同步、完全隔离），`/usr/bin/grep` 扫同模式隐患一并修，禁删测试、加 `skip` 或放宽断言。
-- **CI 并行门禁（`.github/workflows/checks.yml`）**：PR 跑 3.11；推 `main`、定时（UTC 20:00）及手动跑 3.11/3.12/3.13。`static-gates`（flake8/ruff/装包/pyright/checkJs）跑一次；`tests-fast`（small/medium + 20 种子 sim）与 `tests-large`（large + 未分类，3.11 强制真实类型单测）并行 `--workers 4`；`tests` 汇总并经 `tools/ci_summary.py` 严核分片守恒与报告（PR 展示测试/源码新增行比与帮助文档提醒，不阻断）；`worker-py38` 经 Python 3.8 编译导入及 `tools/py38_smoke.py` 冒烟。macOS 专用用例用 `skipUnless(sys.platform == "darwin")`。
-- **Windows 边界**：无需借道 WSL `/mnt/<盘符>`；原生跑 `flake8` 与涉及单测（改页面跑 `tests.test_pages`），Linux 全量由 CI 兜底。确需 WSL 复现请放原生 ext4 目录。
+- **CI 并行门禁** PR 的 3.11 快测 2 路、慢测 4 路，每路 4 个进程，另设页面任务按账本分 3 路跑 Node。仅快测首片跑 20 种子模拟，仅慢测首片安装并强制运行类型反例。静态门禁、前端和 Python 3.8 冒烟并行。推 main 或手动运行加测 3.12、3.13，各一路快测和慢测。
+- **汇总与排障** `tests (3.11)` 和 `worker-py38` 仍为必需检查。汇总在上游失败时也运行，逐片取最新轮，核对提交、版本、计划、独立发现全集及执行结果。缺片、混轮、漏跑、重复或取消均阻断。摘要列出从创建到汇总的墙钟估算、首批排队、最长作业和测试阶段、慢测、夹具与未归因时间。PR 超过 150 秒标黄、180 秒标红。观察期仅告警，仓库变量 `CI_SLA_STRICT=1` 时首轮 PR 超 180 秒阻断，重跑不计入硬门禁。
+- **Windows 边界**：无需借道 WSL `/mnt/<盘符>`；原生跑 `ruff check labmon tools` 与涉及单测（改页面跑 `tests.test_pages`），Linux 全量由 CI 兜底。确需 WSL 复现请放原生 ext4 目录。
 - **公共夹具与页面测试**：多机场景复用 `tests/scenario.py` `World` 或 `tests/fixtures.Hosts`，大结构回归用 `tests/golden.py` `assert_golden`（`LABMON_UPDATE_GOLDEN=1` 更新）。改页面跑 `tests.test_pages`（快照在 `tests/pages/snapshots.py`，断言在 `tests/pages/checks/`）。
 - **SVG 防拉伸门禁（CI 阻断）**：`preserveAspectRatio="none"` 的 `<svg>` 禁嵌 `<text>`/`<tspan>`/`<circle>`/`<ellipse>`，内部带可见描边图形必声明 `vector-effect="non-scaling-stroke"`（由 `tests/pages/check.js` 与 `tests/test_ui_assets.py` 双校验）。
 - **视觉验收与禁调浏览器红线**：编码代理与 CLI 严禁拉起本机 Chrome、Chromium、Safari、Playwright 或任何无头浏览器。视觉验收由总控通过客户端内置浏览器（或人工）检查 `tests/pages/preview.py` 合成离线预览（桌面宽屏、375 像素窄屏、控制台，涉及身份时三种 `--as` 全看），步骤见 [`tests/pages/README.md`](../../tests/pages/README.md)。截图不进分支。

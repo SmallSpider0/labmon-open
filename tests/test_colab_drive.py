@@ -32,6 +32,7 @@ from labmon import drive_oauth as DO
 from labmon import ephemeral as EP
 from labmon import labmon_agent as LA
 from labmon import workerctl as WCTL
+from tests._worker_bundle import worker_bundle
 from tests.sizes import LargeTest, MediumTest, SmallTest
 
 
@@ -1795,7 +1796,7 @@ class ConcurrencyAndAgentHandshakeTest(MediumTest):
             self.assertGreaterEqual(res["t2"]["expires_at"] - now_box[0], 3000.0)
 
     def test_worker_zipapp_excludes_drive_sync_and_ast_py38(self) -> None:
-        raw = WCTL.worker_zipapp_bytes()
+        raw = worker_bundle()
         self.assertLessEqual(len(raw), WCTL.WORKER_ZIPAPP_MAX_BYTES, f"worker_zipapp 超出安全上限：{len(raw)} B")
         with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
             names = set(zf.namelist())

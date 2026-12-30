@@ -1,22 +1,23 @@
-"""CI 按尺寸并行测试汇总门控与测试/源码增量比统计（Part of #897 T6，纯标准库）。
-
-职责：
-1. `write-fast-gate` / `write-large-gate`：按各测试步骤的真实 outcome 写入门控标记；
-2. `summarize`：校验三个上游作业、静态门禁的步骤输出、快慢两路的报告与门控标记，
-   两路用例总数满足零漏跑零重叠断言，合并尺寸耗时表与全局最慢 20 项写入 `$GITHUB_STEP_SUMMARY`，
-   并在 pull_request（Python 3.11）下展示测试/源码新增行数比与帮助文档核对提醒（不阻断 CI）。
-"""
+"""校验 CI 矩阵、执行结果与模拟门禁，输出耗时、回归与 PR 增量摘要。"""
 from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
+import time
+from collections import Counter
+from datetime import datetime
 import re
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Sequence
 
-ALL_SIZE_BUCKETS: tuple[str, ...] = ("small", "medium", "large", "unclassified")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tests import run as runner  # noqa: E402
+
+ALL_SIZE_BUCKETS = runner.ALL_SIZE_BUCKETS
 _RENAME_BRACE_RE = re.compile(r"\{[^{}]*=>\s*([^{}]*)\}")
 _SOURCE_PREFIXES: tuple[str, ...] = ("labmon/", "tools/")
 _TEST_PREFIX: str = "tests/"
@@ -46,7 +47,6 @@ def _write_utf8_lf(path: Path, text: str, *, append: bool = False) -> None:
 
 
 _STATIC_GATES = {
-    "flake8": ("flake8", "flake8 检查"),
     "ruff": ("ruff", "ruff 检查"),
     "pkg": ("pkg-install", "安装包导入校验"),
     "pyright": ("pyright", "pyright 零新增类型门禁"),
@@ -54,9 +54,16 @@ _STATIC_GATES = {
 }
 
 
-def write_test_gate(output_path: Path, **outcomes: str) -> dict[str, bool]:
+def write_test_gate(output_path: Path, *, matrix=False, **outcomes: str) -> dict[str, Any]:
     """仅明确成功的步骤可通过，跳过、取消和空结果均阻断。"""
     payload = {f"{key}_ok": value == "success" for key, value in outcomes.items()}
+    if matrix:
+        env = os.environ
+        payload.update(suite=env["CI_SUITE"], python_version=env["PY_VER"], shard_index=int(env["CI_INDEX"]),
+                       shard_count=int(env["CI_COUNT"]), run_attempt=int(env["GITHUB_RUN_ATTEMPT"]), commit=env["GITHUB_SHA"])
+        if "sim" in outcomes and payload["shard_index"] != 0:
+            del payload["sim_ok"]
+            payload["sim_outcome"] = outcomes["sim"]
     _write_utf8_lf(output_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     return payload
 
@@ -304,54 +311,205 @@ def _check_parallel_health(
     }
 
 
-def _check_zero_miss_zero_overlap(
-    fast: dict[str, Any],
-    large: dict[str, Any],
-    errors: list[str],
-) -> dict[str, int]:
-    """基于发现口径（不受 setUpClass/setUpModule 整类跳过压缩影响）执行零漏跑与零重叠断言。"""
-    f_slice = _parse_discovery_slice(fast, "tests-fast 报告", errors)
-    l_slice = _parse_discovery_slice(large, "tests-large 报告", errors)
-    if f_slice is None or l_slice is None:
-        return {"fast_selected": 0, "large_selected": 0, "discovered_fast": 0, "discovered_large": 0}
-
-    discovered_fast, fast_selected, _fast_filtered, fast_ids_list = f_slice
-    discovered_large, large_selected, _large_filtered, large_ids_list = l_slice
-    combined_selected = fast_selected + large_selected
-
-    if discovered_fast != discovered_large:
-        errors.append(
-            f"两路用例发现总数不一致：fast({discovered_fast}) != large({discovered_large})"
-        )
-    if combined_selected != discovered_fast:
-        errors.append(
-            f"零漏跑/零重叠断言失败：fast.selected_total({fast_selected}) + large.selected_total({large_selected}) = {combined_selected} "
-            f"!= discovered_total({discovered_fast})"
-        )
-    if combined_selected <= 0:
-        errors.append("合并后发现并选中的总用例数为 0，疑似测试发现异常")
-
-    overlap = sorted(set(fast_ids_list) & set(large_ids_list))
-    if overlap:
-        sample = ", ".join(overlap[:5])
-        errors.append(f"检测到 fast 与 large 存在重复选中的用例（共 {len(overlap)} 项，示例：{sample}）")
-
-    return {
-        "fast_selected": fast_selected,
-        "large_selected": large_selected,
-        "discovered_fast": discovered_fast,
-        "discovered_large": discovered_large,
-    }
+def _artifact_paths(root, version, plan, attempt, errors):
+    """只取同片最新轮。最新轮缺文件或失败时禁止借旧轮补绿。"""
+    expected = {(suite, i) for suite, runners in plan.items() for i in range(len(runners))}
+    latest = {}
+    seen = set()
+    for path in root.glob("test-report-*"):
+        m = re.fullmatch(r"test-report-(\w+)-py([\d.]+)-shard-(\d+)-attempt-(\d+)", path.name)
+        if not m:
+            errors.append("报告目录名称不合法")
+            continue
+        suite, python, index, number = m.groups()
+        key, n = (suite, int(index)), int(number)
+        if python != version or key not in expected or not 1 <= n <= attempt or (key, n) in seen:
+            errors.append(f"重复或意外矩阵片 {path.name}")
+            continue
+        seen.add((key, n))
+        if key not in latest or n > latest[key][0]:
+            latest[key] = n, path
+    if expected != latest.keys():
+        errors.append(f"缺少矩阵片 {sorted(expected - latest.keys())}")
+    return latest
 
 
-def merge_reports(
-    fast: dict[str, Any] | None,
-    large: dict[str, Any] | None,
-    *,
-    slowest_n: int = 20,
-) -> dict[str, Any]:
-    """合并 fast 与 large 两份测试报告的发现计数、结果记录统计、尺寸耗时与全局最慢列表。"""
-    reports = [r for r in (fast, large) if isinstance(r, dict)]
+def _validate_execution(report, slots, cases, version):
+    """用真实发现的作用域复核结果，保留整类/模块跳过的压缩语义。"""
+    ids = [tid for slot in slots for tid in slot]
+    par = report["parallel"]
+    rows = report["tests"]
+    if not isinstance(rows, list) or not isinstance(report["selected_ids"], list):
+        raise ValueError("用例清单格式不符")
+    if (not ids or Counter(report["selected_ids"]) != Counter(ids)
+            or report["discovered_total"] != len(cases) or report["total"] != len(rows)
+            or not isinstance(report["fixture_timings"], list)
+            or par["workers"] != 4 or par["shards_total"] != len(slots)
+            or par["shards_ok"] != len(slots) or par["shard_errors"] != []
+            or report["selected_total"] != len(ids) or report["filtered_out"] != len(cases) - len(ids)
+            or sorted((s["index"], s["selected"]) for s in par["shards"]) != list(enumerate(map(len, slots)))):
+        raise ValueError("执行槽或 ID 与计划不符")
+    counts = Counter(r["status"] for r in rows)
+    if (report["passed"] != counts["passed"] + counts["xfail"] or report["skipped"] != counts["skipped"]
+            or report["subtest_errors"] or report["subtest_failures"]):
+        raise ValueError("结果计数与记录不符")
+    for r in rows:
+        if type(r["worker"]) is not int or not 0 <= r["worker"] < len(slots):
+            raise ValueError("结果槽号无效")
+        if r["status"] not in ("passed", "xfail", "skipped"):
+            raise ValueError("存在异常结果")
+    for r in [report, *rows, *report["fixture_timings"], *par["shards"]]:
+        if type(r["duration_s"]) not in (int, float) or not math.isfinite(r["duration_s"]) or r["duration_s"] < 0:
+            raise ValueError("耗时无效")
+    for slot in par["shards"]:
+        if not math.isfinite(slot["unattributed_s"]) or not 0 <= slot["unattributed_s"] <= slot["duration_s"]:
+            raise ValueError("未归因耗时无效")
+    for fx in report["fixture_timings"]:
+        if not isinstance(fx["id"], str):
+            raise ValueError("夹具 ID 无效")
+    if version == "3.11":
+        required = {tid for tid in ids if tid.rsplit(".", 1)[0] in runner.TYPE_CLASSES | {runner.PAGE_CLASS}}
+        if required - {r["id"] for r in rows if r["status"] == "passed"}:
+            raise ValueError("类型或页面资源测试未通过")
+    shards = [runner._make_shard_result(i, slot, returncode=0, report={
+        "ok": report["ok"], "matched_ids": slot, "tests": [r for r in rows if r["worker"] == i],
+    }) for i, slot in enumerate(slots)]
+    maps = runner._collect_scope_maps([cases[tid] for tid in ids])
+    ok, issues = runner.verify_shard_conservation(ids, *maps, shards, failfast=False)
+    if not ok:
+        raise ValueError(issues[0])
+    rebuilt = runner.build_report(rows, duration_s=report["duration_s"], slowest_n=0,
+                                  size_spec=report["size_spec"], filtered_out=report["filtered_out"])
+    if report["sizes"] != rebuilt["sizes"]:
+        raise ValueError("分尺寸统计与执行记录不符")
+
+
+def read_matrix(root, version, errors):
+    if version != f"{sys.version_info.major}.{sys.version_info.minor}":
+        raise ValueError("汇总解释器与矩阵版本不符")
+    with runner.isolated_test_env():
+        discovered = list(runner._iter_cases(runner.discover_tests()))
+        plan, digests = runner.ci_plan(discovered, version, runner.load_timings(runner.DEFAULT_TIMINGS))
+    cases = {case.id(): case for case in discovered}
+    paths = _artifact_paths(root, version, plan, int(os.environ["GITHUB_RUN_ATTEMPT"]), errors)
+    shards = {}
+    selected = Counter()
+    for (suite, index), (n, path) in sorted(paths.items()):
+        label = f"{suite}-{index}"
+        report = _load_json_dict(path / ".report.json", label + " 报告", errors)
+        gate = _load_json_dict(path / ".gate.json", label + " 门控", errors)
+        identity = dict(suite=suite, python_version=version, shard_index=index, shard_count=len(plan[suite]),
+                        commit=os.environ["GITHUB_SHA"], run_attempt=n)
+        try:
+            if not report or not gate or any(obj[k] != v or type(obj[k]) is not type(v)
+                                             for obj in (gate, report) for k, v in identity.items()):
+                raise ValueError("报告或门控身份不符")
+            if report["schema_version"] != 2 or any(report[k] != v for k, v in digests.items()):
+                raise ValueError("发现或计划摘要不符")
+            if (suite, index) != ("fast", 0) and ("sim_ok" in gate or gate.get("sim_outcome") != ("skipped" if suite == "fast" else None)):
+                raise ValueError("sim 重复或意外执行")
+            _validate_execution(report, plan[suite][index], cases, version)
+            selected.update(report["selected_ids"])
+            shards[suite, index] = report, gate
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
+            errors.append(f"{label} 无效：{exc}")
+    if not cases or selected != Counter(cases.keys()):
+        errors.append("分片 selected_ids 与独立发现全集不守恒")
+    return shards
+
+
+def _workflow_clocks(root):
+    """截至汇总时的墙钟。调度等待按创建到第一个上游开始计，执行取最慢上游。"""
+    def epoch(value):
+        return datetime.fromisoformat(value.strip().replace("Z", "+00:00")).timestamp()
+
+    created = os.environ.get("CI_RUN_CREATED_AT")
+    try:
+        start = epoch(created or (root / "created").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, None, None
+    wall = max(0, time.time() - start)
+    try:
+        jobs = json.loads((root / "jobs.json").read_text(encoding="utf-8"))
+        spans = [(epoch(j["started_at"]), epoch(j["completed_at"])) for j in jobs
+                 if j["completed_at"] and not j["name"].startswith("tests (")]
+        return wall, max(end - begin for begin, end in spans), max(0, min(spans)[0] - start)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return wall, None, None
+
+
+def sla_level(seconds):
+    return "🔴" if seconds > 180 else "🟡" if seconds > 150 else "🟢"
+
+
+def _performance(root, reports, errors):
+    wall, job, queue = _workflow_clocks(root)
+    lines = ["", "### 性能与分片", ""]
+    if wall is None:
+        lines.append("⚠️ 缺少创建时间，无法估算工作流墙钟")
+        print("::warning::缺少工作流创建时间")
+    elif os.environ.get("GITHUB_EVENT_NAME", "pull_request") != "pull_request":
+        lines.append(f"工作流墙钟约 {wall:.2f}s（多版本兼容矩阵，单独统计）")
+    else:
+        msg = f"{sla_level(wall)} 工作流墙钟约 {wall:.2f}s（创建至汇总，目标 150s，上限 180s）"
+        lines.append(f"**{msg}**")
+        if wall > 150:
+            print(f"::warning::{msg}")
+        if wall > 180 and os.environ.get("CI_SLA_STRICT") == "1" and os.environ.get("GITHUB_RUN_ATTEMPT", "1") == "1":
+            errors.append(msg)
+    if job is not None:
+        lines.append(f"- 首批排队 {queue:.2f}s，最慢上游作业 {job:.2f}s")
+    else:
+        lines.append("- 未取得上游排队与执行时间")
+    lines.extend(["", "| 任务 | 轮次 | 通过槽数 | 测试阶段 | 夹具累计 | 未归因累计 |", "|---|---:|---:|---:|---:|---:|"])
+    loads = {}
+    fixtures = []
+    warnings = []
+    for rep in reports:
+        suite = rep["suite"]
+        name = f"{suite}-{rep['shard_index']}"
+        slots = rep["parallel"]["shards"]
+        fx = rep["fixture_timings"]
+        fixtures.extend(fx)
+        hidden = 0
+        for slot in slots:
+            seconds = slot["duration_s"]
+            loads.setdefault(suite, []).append(seconds)
+            gap = slot["unattributed_s"]
+            hidden += gap
+            if gap > 10 and gap > seconds * 0.1:
+                warnings.append(f"{name} 槽 {slot['index']} 未归因 {gap:.2f}s（{gap/seconds:.1%}）")
+        lines.append(f"| {name} | {rep['run_attempt']} | {rep['parallel']['shards_ok']}/{len(slots)} | {rep['duration_s']:.2f}s | "
+                     f"{sum(f['duration_s'] for f in fx):.2f}s | {hidden:.2f}s |")
+    lines.append("")
+    for suite, values in loads.items():
+        if len(values) < 2 or not max(values):
+            continue
+        ratio = sum(values) / len(values) / max(values)
+        msg = f"{suite} 执行槽均衡率 {ratio:.1%}"
+        lines.append("- " + ("🔴 " if ratio < .8 else "🟡 " if ratio < .9 else "") + msg)
+        if ratio < .9:
+            print(f"::{'warning' if ratio < .8 else 'notice'}::{msg}")
+    for msg in warnings:
+        print(f"::notice::{msg}")
+        lines.append("- " + msg)
+    for row in sorted(fixtures, key=lambda r: -r["duration_s"])[:5]:
+        lines.append(f"- 夹具 {row['duration_s']:.2f}s `{row['id']}`")
+    history = runner.load_timings(runner.DEFAULT_TIMINGS)
+    slow = []
+    for rep in reports:
+        for row in rep["tests"]:
+            old, now = history.get(row["id"]), row["duration_s"]
+            if (old is None and now > 2) or (old is not None and now > old * 1.3 and now - old >= 1):
+                slow.append((now, row["id"], old))
+    for now, tid, old in sorted(slow, reverse=True)[:10]:
+        base = "无历史" if old is None else f"历史 {old:.2f}s"
+        lines.append(f"- 慢测 {now:.2f}s（{base}）`{tid}`")
+    return "\n".join(lines) + "\n"
+
+
+def merge_reports(reports, *, slowest_n=10):
+    """合并所有分片，页面计入慢测总数。"""
     sizes: dict[str, dict[str, Any]] = {
         b: {"count": 0, "duration_s": 0.0} for b in ALL_SIZE_BUCKETS
     }
@@ -360,17 +518,9 @@ def merge_reports(
     max_duration = 0.0
     all_records: list[dict[str, Any]] = []
 
-    fast_selected = int(fast["selected_total"]) if isinstance(fast, dict) and isinstance(fast.get("selected_total"), int) else 0
-    large_selected = int(large["selected_total"]) if isinstance(large, dict) and isinstance(large.get("selected_total"), int) else 0
-    discovered_total = (
-        int(fast["discovered_total"])
-        if isinstance(fast, dict) and isinstance(fast.get("discovered_total"), int)
-        else (
-            int(large["discovered_total"])
-            if isinstance(large, dict) and isinstance(large.get("discovered_total"), int)
-            else fast_selected + large_selected
-        )
-    )
+    fast_selected = sum(r.get("selected_total", 0) for r in reports if r["suite"] == "fast")
+    large_selected = sum(r.get("selected_total", 0) for r in reports if r["suite"] != "fast")
+    discovered_total = reports[0].get("discovered_total", 0) if reports else 0
 
     for rep in reports:
         total += int(rep.get("total", 0))
@@ -456,7 +606,7 @@ def format_ci_summary_md(
         f"| 执行结果记录数（通过 / 跳过 / 失败 / 错误） | {merged['total']}（{merged['passed']} / {merged['skipped']} / {merged['failed']} / {merged['errors']}） |",
         f"| 上游作业 | `{jobs}` |",
         f"| 门控 | `{gates}` |",
-        f"| 累计耗时 / 并行估算墙钟 | {merged['sum_duration_s']:.2f}s / {merged['wall_duration_s']:.2f}s |",
+        f"| 累计耗时 / 最慢测试阶段 | {merged['sum_duration_s']:.2f}s / {merged['wall_duration_s']:.2f}s |",
     ])
     if parallel_parts:
         lines.append(f"| 并行分片 | {'；'.join(parallel_parts)} |")
@@ -530,13 +680,15 @@ def evaluate_and_summarize(
     web_result: str | None = None,
     fast_result: str,
     large_result: str,
-    fast_report_path: Path,
-    fast_gate_path: Path,
-    large_report_path: Path,
-    large_gate_path: Path,
+    artifacts: Path | None = None,
+    worker_result: str | None = None,
+    fast_report_path: Path | None = None,
+    fast_gate_path: Path | None = None,
+    large_report_path: Path | None = None,
+    large_gate_path: Path | None = None,
     summary_out: Path | None = None,
     diff_base: str = "",
-    slowest_n: int = 20,
+    slowest_n: int = 10,
     repo_root: Path | None = None,
 ) -> tuple[int, str, list[str]]:
     """执行全部门控校验并生成 Markdown 汇总，返回 (exit_code, summary_md, errors)。"""
@@ -545,6 +697,9 @@ def evaluate_and_summarize(
     job_results = {"static-gates": static_result}
     if web_result is not None:
         job_results["web-gates"] = web_result
+    if artifacts is not None:
+        job_results["worker-py38"] = worker_result or ""
+        job_results["web-gates"] = web_result or ""
     job_results["tests-fast"] = fast_result
     job_results["tests-large"] = large_result
     for job, result in job_results.items():
@@ -558,44 +713,48 @@ def evaluate_and_summarize(
         if outcome != "success":
             errors.append(f"static-gates 的 {label}未通过（{outcome or '缺少步骤结果'}）")
 
-    fast_report = _load_json_dict(fast_report_path, "tests-fast 报告", errors)
-    fast_gate = _load_json_dict(fast_gate_path, "tests-fast 门控标记", errors)
-    large_report = _load_json_dict(large_report_path, "tests-large 报告", errors)
-    large_gate = _load_json_dict(large_gate_path, "tests-large 门控标记", errors)
-
-    if fast_report is not None and (
-        fast_report.get("ok") is not True
-        or int(fast_report.get("failed", 0)) > 0
-        or int(fast_report.get("errors", 0)) > 0
-    ):
-        errors.append(
-            f"tests-fast 单测未通过：failed={fast_report.get('failed')}, errors={fast_report.get('errors')}"
-        )
-    if large_report is not None and (
-        large_report.get("ok") is not True
-        or int(large_report.get("failed", 0)) > 0
-        or int(large_report.get("errors", 0)) > 0
-    ):
-        errors.append(
-            f"tests-large 单测未通过：failed={large_report.get('failed')}, errors={large_report.get('errors')}"
-        )
-
-    fast_parallel = _check_parallel_health(fast_report, "tests-fast 报告", errors) if fast_report is not None else None
-    large_parallel = _check_parallel_health(large_report, "tests-large 报告", errors) if large_report is not None else None
-
-    for name, gate, field, label in (
-        ("small,medium", fast_gate, "tests_ok", "tests-fast 的 small,medium 测试步骤"),
-        ("sim", fast_gate, "sim_ok", "tests-fast 的 sim（20 种子不变量模拟）"),
-        ("large", large_gate, "tests_ok", "tests-large 的 large 测试步骤"),
-    ):
-        gate_status[name] = gate is not None and gate.get(field) is True
-        if not gate_status[name]:
-            errors.append(f"{label}未通过")
-
-    if fast_report is not None and large_report is not None:
-        _check_zero_miss_zero_overlap(fast_report, large_report, errors)
-
-    merged = merge_reports(fast_report, large_report, slowest_n=slowest_n)
+    if artifacts is not None:
+        try:
+            shards = read_matrix(artifacts, python_version, errors)
+        except (OSError, ValueError, KeyError) as exc:
+            errors.append(f"独立发现或读取矩阵失败：{exc}")
+            shards = {}
+    else:
+        shards = {
+            (key, 0): (_load_json_dict(r, f"tests-{key} 报告", errors), _load_json_dict(g, f"tests-{key} 门控标记", errors))
+            for key, r, g in (("fast", fast_report_path, fast_gate_path), ("large", large_report_path, large_gate_path))
+        }
+    reports = []
+    parallel = {}
+    seen = set()
+    totals = set()
+    for (suite, index), (report, gate) in shards.items():
+        name = "small,medium" if suite == "fast" else suite
+        gate_status[f"{name}-{index}"] = bool(gate and gate.get("tests_ok") is True)
+        if not gate_status[f"{name}-{index}"]:
+            errors.append(f"tests-{suite} 的 {name} 测试步骤未通过")
+        if report is None:
+            continue
+        if report.get("ok") is not True or report.get("failed") != 0 or report.get("errors") != 0:
+            errors.append(f"tests-{suite} 单测未通过")
+        parallel[suite] = _check_parallel_health(report, f"tests-{suite} 报告", errors)
+        parsed = _parse_discovery_slice(report, f"tests-{suite} 报告", errors)
+        if parsed:
+            totals.add(parsed[0])
+            if seen.intersection(parsed[3]):
+                errors.append("零漏跑/零重叠断言失败，分片间存在重复选中的用例")
+            seen.update(parsed[3])
+        reports.append(dict(report, suite=suite))
+    sim = shards.get(("fast", 0), (None, None))[1]
+    gate_status["sim"] = bool(sim and sim.get("sim_ok") is True)
+    if not gate_status["sim"]:
+        errors.append("tests-fast 的 sim（20 种子不变量模拟）未通过")
+    if len(totals) > 1:
+        errors.append("两路用例发现总数不一致")
+    if not seen or totals != {len(seen)}:
+        errors.append("零漏跑/零重叠断言失败")
+    merged = merge_reports(reports, slowest_n=slowest_n)
+    performance = _performance(artifacts, reports, errors) if artifacts is not None else ""
 
     ratio_info: dict[str, Any] | None = None
     ratio_error: str | None = None
@@ -614,11 +773,12 @@ def evaluate_and_summarize(
         merged=merged,
         job_results=job_results,
         gate_status=gate_status,
-        fast_parallel=fast_parallel,
-        large_parallel=large_parallel,
+        fast_parallel=None if artifacts else parallel.get("fast"),
+        large_parallel=None if artifacts else parallel.get("large"),
         ratio_info=ratio_info,
         ratio_error=ratio_error,
     )
+    md += performance
     if summary_out is not None:
         _write_utf8_lf(summary_out, md, append=True)
     return (0 if ok else 1), md, errors
@@ -633,6 +793,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     for name in ("fast", "large"):
         gate = sub.add_parser(f"write-{name}-gate", help=f"记录 tests-{name} 门控标记 JSON")
+        gate.add_argument("--matrix", action="store_true")
         gate.add_argument("--output", required=True, help="输出 JSON 路径")
         gate.add_argument("--tests-outcome", required=True, help="测试步骤 outcome")
         if name == "fast":
@@ -645,13 +806,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_sum.add_argument("--web-result", default=None, help="可选：needs.web-gates.result（传入时非 success 即阻断）")
     p_sum.add_argument("--fast-result", required=True, help="needs.tests-fast.result")
     p_sum.add_argument("--large-result", required=True, help="needs.tests-large.result")
-    p_sum.add_argument("--fast-report", required=True, help="tests-fast 报告 JSON 路径")
-    p_sum.add_argument("--fast-gate", required=True, help="tests-fast 门控标记 JSON 路径")
-    p_sum.add_argument("--large-report", required=True, help="tests-large 报告 JSON 路径")
-    p_sum.add_argument("--large-gate", required=True, help="tests-large 门控标记 JSON 路径")
+    p_sum.add_argument("--worker-result", required=True)
+    p_sum.add_argument("--artifacts", type=Path, required=True)
     p_sum.add_argument("--summary-out", default="", help="可选：追加写入 Markdown 摘要路径（如 $GITHUB_STEP_SUMMARY）")
     p_sum.add_argument("--diff-base", default="", help="可选：PR base SHA，用于统计新增行数比与提示核对帮助文档")
-    p_sum.add_argument("--slowest", type=int, default=20, help="全局最慢列表条数（默认 20）")
+    p_sum.add_argument("--slowest", type=int, default=10, help="全局最慢列表条数（默认 10）")
     return parser
 
 
@@ -661,7 +820,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         outcomes = {"tests": args.tests_outcome}
         if args.cmd == "write-fast-gate":
             outcomes["sim"] = args.sim_outcome
-        payload = write_test_gate(Path(args.output), **outcomes)
+        payload = write_test_gate(Path(args.output), matrix=args.matrix, **outcomes)
         print(f"已写入门控标记：{json.dumps(payload, ensure_ascii=False)}")
         return 0
 
@@ -677,10 +836,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         web_result=args.web_result,
         fast_result=args.fast_result,
         large_result=args.large_result,
-        fast_report_path=Path(args.fast_report),
-        fast_gate_path=Path(args.fast_gate),
-        large_report_path=Path(args.large_report),
-        large_gate_path=Path(args.large_gate),
+        artifacts=args.artifacts,
+        worker_result=args.worker_result,
         summary_out=summary_path,
         diff_base=args.diff_base,
         slowest_n=max(0, int(args.slowest)),

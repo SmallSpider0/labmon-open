@@ -158,6 +158,18 @@ class TypeGateSmallTest(SmallTest):
             with mock.patch.object(TG, "resolve_base", return_value=None):
                 self.assertEqual(TG.baseline_errors(root, previous, cfg, "missing"), [])
 
+    def test_native_tsc_uses_cpu_slot_only_for_pinned_package(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            exe = str(root / "bin" / "tsc")
+            with mock.patch.object(TG, "acquire_heavy_node_lock") as heavy, mock.patch.object(TG, "acquire_cpu_slot") as cpu, \
+                    mock.patch.object(TG.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")):
+                for version in ("6", TG.PINNED_TYPESCRIPT_VERSION):
+                    (root / "package.json").write_text(json.dumps(dict(name="typescript", version=version)), encoding="utf-8")
+                    self.assertEqual(TG.run_checkjs_gate(tsc_bin=exe)[0], 0)
+                heavy.assert_called_once()
+                cpu.assert_called_once()
+
     def test_checkjs_gate_mocked_outcomes(self) -> None:
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, LABMON_TEST_SLOT_POOL_DIR=td):
             cfg = Path(td) / "jsconfig.json"

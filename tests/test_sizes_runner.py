@@ -328,6 +328,25 @@ class RunnerBehaviorTest(sizes.SmallTest):
         self.assertEqual(s_inc.countTestCases(), 3)  # _S + _U + _FailedTest
         self.assertEqual(drop_inc, 1)
 
+    def test_fixture_timings_cover_module_and_class_once(self):
+        with tempfile.TemporaryDirectory() as td:
+            mod = Path(td) / "test_fixture_clock.py"
+            mod.write_text(
+                "from tests.sizes import SmallTest\n"
+                "def setUpModule(): pass\n"
+                "def tearDownModule(): pass\n"
+                "class Demo(SmallTest):\n"
+                "    @classmethod\n    def setUpClass(cls): pass\n"
+                "    @classmethod\n    def tearDownClass(cls): pass\n"
+                "    def test_one(self): pass\n    def test_two(self): pass\n", encoding="utf-8")
+            rc, report = runner.run_tests([str(mod)], stream=io.StringIO())
+            self.assertEqual(rc, 0)
+            self.assertEqual(report["schema_version"], 2)
+            fixtures = report["fixture_timings"]
+            self.assertEqual([r["id"].split()[0] for r in fixtures],
+                             ["setUpModule", "setUpClass", "tearDownClass", "tearDownModule"])
+            self.assertTrue(all(r["duration_s"] >= 0 for r in fixtures))
+
     def test_run_tests_outputs_report_and_summary_md(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

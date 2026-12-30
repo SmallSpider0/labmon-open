@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import re
 import sys
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 import time
@@ -2432,18 +2433,40 @@ class FailureEventTest(MediumTest):
         self.assertFalse(load_json(self.sf, {}).get("escalated_pushed"))
 
 
+def _legacy_keys(root):
+    legacy_rx = re.compile(
+        r"\b(?:ssh_fail|ephemeral_down|ephemeral_ttl_warn|ephemeral_disk_low|borrow_cut)\b|borrow_due:"
+    )
+    hits: list[str] = []
+    for _p, rel in SCAN.iter_files(root, "labmon", (".py", ".js", ".html")):
+        src = SCAN.read_text(root, rel)
+        # JS / HTML 删除行内块注释后可能拼出完整键，不能只搜原文。
+        if not legacy_rx.search(src) and not (rel.endswith((".js", ".html")) and ("/*" in src or "<!--" in src)):
+            continue
+        for ln in SCAN.code_lines(root, rel):
+            if match := legacy_rx.search(ln):
+                hits.append(f"{rel}: {match.group()}")
+    return hits
+
+
 class AlertSourceTest(LargeTest):
     def test_no_legacy_alert_keys_in_labmon_source(self):
         """静态防回退扫描：labmon/ 非注释代码行不得残留任何旧告警键发射或双兼容判断（Q12）。"""
-        legacy_rx = re.compile(
-            r"\b(?:ssh_fail|ephemeral_down|ephemeral_ttl_warn|ephemeral_disk_low|borrow_cut)\b|borrow_due:"
-        )
-        hits: list[str] = []
-        for _p, rel in SCAN.iter_files(ROOT, "labmon", (".py", ".js", ".html")):
-            for ln in SCAN.code_lines(ROOT, rel):
-                if legacy_rx.search(ln):
-                    hits.append(f"{rel}: {ln.strip()}")
+        hits = _legacy_keys(ROOT)
         self.assertEqual(hits, [], "检测到残留旧告警键代码行（违反 #690 Q12 / #715）：\n  - " + "\n  - ".join(hits))
+
+    def test_prefilter_preserves_comment_boundaries(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "labmon"
+            src.mkdir()
+            (src / "a.py").write_text('# borrow_cut\nkey = "ssh_fail"\n', encoding="utf-8")
+            (src / "b.js").write_text('borrow_/**/due: 0 // borrow_cut', encoding="utf-8")
+            (src / "c.html").write_text("ephemeral_<!--注释-->down", encoding="utf-8")
+            self.assertEqual(_legacy_keys(root), [
+                "labmon/a.py: ssh_fail", "labmon/b.js: borrow_due:", "labmon/c.html: ephemeral_down",
+            ])
+
 
 
 if __name__ == "__main__":
