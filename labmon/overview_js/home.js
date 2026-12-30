@@ -628,7 +628,8 @@ function homeProjectsCardModel() {
   const pins = homePins(), pinnedProjSet = new Set(pins.projects);
   const rows = sortPinnedFirst(myPs, pins.projects).map(p => {
     const sp = schedById.get(p.id) || null, pinned = pinnedProjSet.has(p.id);
-    const runN = runBy.get(p.id) || 0, waitN = waitBy.get(p.id) || 0, endTs = endBy.get(p.id) || 0, prep = prepSet.has(p.id);
+    const runN = runBy.get(p.id) || 0, waitN = waitBy.get(p.id) || 0, prep = prepSet.has(p.id);
+    const endTs = Object.hasOwn(p, "all_done_ts") ? (finiteNum(p.all_done_ts) || 0) : (endBy.get(p.id) || 0);
     const mk = (p.markers || []).filter(x => x.ts > now).sort((a, b) => a.ts - b.ts)[0];
     const badgesHtml = [
       p.alerts ? `<span class="badge b-bad">${esc(t("member.home_proj_alerts_cnt", {n: p.alerts}))}</span>` : "",
@@ -984,6 +985,25 @@ function homeKpiData() {
       const t1 = laneEnd(l);
       if (l.project && t1 > (endBy.get(l.project) || 0)) endBy.set(l.project, t1);
       if (!fin || t1 > fin.t1) fin = {p: l.project, t1};
+    }
+  }
+  for (const p of D.projects || []) {
+    if (!Object.hasOwn(p, "all_done_ts")) continue;
+    const pt = finiteNum(p.all_done_ts);
+    if (pt != null && pt > 0) endBy.set(p.id, pt);
+    else endBy.delete(p.id);
+  }
+  if (Object.hasOwn(D, "jobs_done_ts")) {
+    const jt = finiteNum(D.jobs_done_ts);
+    if (jt != null && jt > 0) {
+      let topProj = null;
+      for (const [pid, et] of endBy) {
+        if (Math.abs(et - jt) <= 60) { topProj = pid; break; }
+      }
+      if (!topProj && fin && Math.abs(fin.t1 - jt) <= 60) topProj = fin.p || null;
+      fin = {p: topProj, t1: jt};
+    } else {
+      fin = null;
     }
   }
   const last = !prepAll && fin && fin.t1 > now ? fin : null;
@@ -2189,7 +2209,7 @@ function tlVisibleState(hs, showHost) {
     : (pGroups.find(g => grpKey(g) === pool)?.hosts || list);
   const hostRows = visHs.map(h => {
     const oc = occRows(occOf(h.id), h.id), gs = h.status?.info?.gpus || [];
-    return {h, oc, gs, cpu: oc.cpu, n: gs.length + (oc.cpu.length ? 1 : 0)};     // 纯 CPU 任务（#207）：有才动态追加 CPU 行，无则不画
+    return {h, oc, gs, cpu: oc.cpu, far: oc.far, n: gs.length + (oc.cpu.length ? 1 : 0) + (oc.far.length ? 1 : 0)};     // 纯 CPU 与物理机远景聚合行（#207/#2169）：有才动态追加
   });
   const totalRows = hostRows.reduce((a, r) => a + r.n, 0);
   const canHideIdle = totalRows > 12;
@@ -2231,7 +2251,9 @@ function tasksCardParts(hs, jobs, allw, showHost, opts = {}) {
   const waitMeta = opts.waitMeta || null;
   const waitTotal = waitMeta ? waitMeta.waitTotal : waits.length;
   const waitOmitted = waitMeta ? (waitMeta.omitted || 0) : 0;
-  const end = Math.max(0, ...hs.map(h => planEnd(h))), late = hs.filter(h => h.lease_end && planEnd(h, true) > h.lease_end), prep = hs.some(h => planPrep(h));
+  const legacyEnd = Math.max(0, ...hs.map(h => planEnd(h)));
+  const end = showHost && Object.hasOwn(D, "jobs_done_ts") ? (finiteNum(D.jobs_done_ts) || 0) : legacyEnd;
+  const late = hs.filter(h => h.lease_end && planEnd(h, true) > h.lease_end), prep = hs.some(h => planPrep(h));
   const visPoolsAll = showHost ? (D.pool?.pools || []) : [];
   const {warn: stuckWarn, horizon: stuckHorizon} = splitTimelineStuck(collectTimelineStuck(hs, visPoolsAll, {selfOnly: !!(showHost && LIVE && ME)}));
   const queueTip = t("member.home_tk_queue_tip", {qn, empty: qe ? t("member.home_tk_queue_empty_tip", {qe}) : ""});
@@ -2249,7 +2271,7 @@ function tasksCardParts(hs, jobs, allw, showHost, opts = {}) {
     stuckHorizon.length ? `<span class="mut" ${tip(stuckHorizon.map(x => x.tipLine).join("\n"))}>${esc(t("member.home_tk_horizon_cnt", {n: stuckHorizon.length}))}</span>` : "",
   ].filter(Boolean).join(" · ");
   const hasPoolTl = showHost && visPoolsAll.some(p => p?.host_id && occOf(p.host_id).length > 0);
-  const hasTl = hasPoolTl || hs.some(h => h.status?.info?.gpus?.length || occOf(h.id).some(isCpuOcc) || (LIVE && !!h.occ_cpu_omitted));
+  const hasTl = hasPoolTl || hs.some(h => h.status?.info?.gpus?.length || occOf(h.id).some(x => isCpuOcc(x) || occIsFar(x)) || (LIVE && !!h.occ_cpu_omitted));
   TLH = hasTl && tlOpen ? {hs, showHost} : null;
   if (!TLH) V2_TL_CTL_SIG = "";
   const tlVis = TLH ? tlVisibleState(hs, showHost) : null;
@@ -2293,7 +2315,12 @@ const tkMore = (k, f, cols, what, link = "") => !f.hid ? "" : `<tr class="m-empt
 // HTTP 轻量化视图（D.occ_days = 2，#528）默认秒画近 48h 历史 + 未来 12h 全量推演（#1253）；
 // 切到 7 天/30 天/全部或左拖超出已加载范围时按需 etagFetch 拉取 api/overview/occ.json?days=7|30（#1744）；
 // 右拖/缩放或切到 24 小时/7 天/30 天/全部超出 D.occ_plan_until 时按严格互斥视窗增量流式拉取未来推演并合并重绘（零条数上限）
-const isCpuOcc = x => !x.g || !x.g.length;
+const occIsRun = x => !!(x && x.st === "run");
+const occIsPlan = x => !!(x && x.st === "plan");
+const occIsFar = x => !!(x && x.st === "far");
+const occIsFuture = x => occIsPlan(x) || occIsFar(x);
+const occIsHist = x => !!(x && typeof x === "object" && !occIsRun(x) && !occIsFuture(x));
+const isCpuOcc = x => !!(x && !occIsFar(x) && (!x.g || !x.g.length));
 const OCC_PLAN_STEPS_H = [36, 84, 168, 336, 720];
 const OCC_PLAN_OLD_S = 900;     // 常规每 2 分钟重推一次；超 15 分钟仅提示计划年龄，绝不推断为推演超时
 const TL_FAR_HORIZON_S = 12 * 3600; // 与后端首屏轻量视图一致：> now + 12h 的未来预测默认聚合展示（#1625）
@@ -2341,12 +2368,10 @@ function tlFarEnvKey(now) {
   const pcLen = D?.person_colors ? Object.keys(D.person_colors).length : 0;
   return `${now}|${TIMELINE_STORE.visibilityVersion}|${langResolved()}|${meKey}|${tlObjId(D?.projects)}:${D?.projects?.length || 0}|${tlObjId(D?.person_colors)}:${pcLen}|${TL_FAR_HORIZON_S}|${TL_FAR_GAP_S}`;
 }
-const occIsRun = x => !!(x && x.st === "run");
-const occIsPlan = x => !!(x && x.st === "plan");
-const occIsHist = x => !!(x && typeof x === "object" && !occIsRun(x) && !occIsPlan(x));
 const occStableKey = (x, hid = "") => {
   const uid = x?.uid ?? x?.task_uid;
   if (uid != null && uid !== "") return `uid:${hid}\0${uid}`;
+  if (occIsFar(x)) return `far:${hid}\0${x?.other ? (x?.person || "__other__") : (x?.p || "")}\0${x?.scope || ""}\0${x?.t0 ?? ""}\0${x?.t1 ?? ""}`;
   return `${hid}\0${x?.other ? "__other__" : (x?.p || "")}\0${x?.lane || ""}\0${x?.n || ""}\0${x?.t0 ?? ""}\0${x?.t1 ?? ""}`;
 };
 const occArrEq = (a, b) => {
@@ -2369,6 +2394,7 @@ const occItemEq = (a, b) => a === b || !!(a && b
   && a.pool_plan === b.pool_plan && a.est_kind === b.est_kind && a.stale_at === b.stale_at
   && a.ph === b.ph && a.gpu_n === b.gpu_n && a.host === b.host
   && a.root === b.root && a.queue === b.queue
+  && a.count === b.count && a.scope === b.scope
   && (a.uid ?? a.task_uid) === (b.uid ?? b.task_uid)
   && a.hostLock === b.hostLock && occArrEq(a.blocked_g, b.blocked_g) && occArrEq(a.g, b.g) && occArrEq(a.after, b.after) && occArrEq(a.wait, b.wait));
 const occHostListSame = (a, b) => {
@@ -2543,7 +2569,7 @@ function occVisiblePoolInfo(rawOcc, poolFilter, excludeIds = null, hostFilter = 
       if (excludeIds && excludeIds.has(hid)) continue;
       if (poolFilter && !poolHostIds.has(hid) && hid !== `pool:${poolFilter}`) continue;
       const rows = rawOcc[hid];
-      if (Array.isArray(rows) && rows.some(occIsPlan)) { hasPlan = true; break; }
+      if (Array.isArray(rows) && rows.some(occIsFuture)) { hasPlan = true; break; }
     }
   }
   return {hasPool, hasPlan};
@@ -2567,7 +2593,7 @@ function occProjectionState(meta = D?.occ_meta, fallbackOcc = D?.occ, planMore =
     const entry = src[hid];
     if (!entry || typeof entry !== "object") {
       const rows = rawOcc?.[hid];
-      if (Array.isArray(rows) && rows.some(occIsPlan)) hasUnmetaPlan = true;
+      if (Array.isArray(rows) && rows.some(occIsFuture)) hasUnmetaPlan = true;
       return;
     }
     count++;
@@ -2614,7 +2640,7 @@ function occStripHostsFromMap(occMap, stripHosts, liveBaseOcc = null) {
   for (const hid of Object.keys(occMap)) {
     if (stripHosts.has(hid)) {
       const src = liveBaseOcc && Array.isArray(liveBaseOcc[hid]) ? liveBaseOcc[hid] : occMap[hid];
-      out[hid] = (src || []).filter(x => !occIsPlan(x));
+      out[hid] = (src || []).filter(x => !occIsFuture(x));
     } else {
       out[hid] = occMap[hid];
     }
@@ -2622,7 +2648,7 @@ function occStripHostsFromMap(occMap, stripHosts, liveBaseOcc = null) {
   if (liveBaseOcc && typeof liveBaseOcc === "object") {
     for (const hid of stripHosts) {
       if (!(hid in out) && Array.isArray(liveBaseOcc[hid])) {
-        out[hid] = liveBaseOcc[hid].filter(x => !occIsPlan(x));
+        out[hid] = liveBaseOcc[hid].filter(x => !occIsFuture(x));
       }
     }
   }
@@ -2925,8 +2951,8 @@ function tlStoreMaterialize(baseOcc, baseGen = null, opts = {}) {
     const stripThis = stripPlans || !!(stripPlanHosts && stripPlanHosts.has(hid));
     if (!stripThis) {
       for (const x of baseOcc?.[hid] || []) {
-        if (!occIsPlan(x)) continue;
-        // 同代次下 baseOcc 中落入已有分段 [minFrom, maxUntil) 的 plan 条（含首屏 pinned 保底）跳过，避免双份
+        if (!occIsFuture(x)) continue;
+        // 同代次下 baseOcc 中落入已有分段 [minFrom, maxUntil) 的未来条（含首屏 pinned 保底与远景桶）跳过，避免双份
         if (chunks.length && typeof x.t0 === "number" && x.t0 >= minFrom && x.t0 < maxUntil) continue;
         kept.push(x);
       }
@@ -2934,7 +2960,7 @@ function tlStoreMaterialize(baseOcc, baseGen = null, opts = {}) {
     for (const ch of chunks) {
       const add = ch.occ?.[hid];
       if (add?.length) for (const x of add) {
-        if (stripThis && occIsPlan(x)) continue;
+        if (stripThis && occIsFuture(x)) continue;
         kept.push(x);
       }
     }
@@ -3385,7 +3411,25 @@ tlInit({get: (k, d) => ST.get("ov" + k, d), set: (k, v) => ST.set("ov" + k, v), 
     if (pe != null) ends.push(pe);
     return tlSpan(minT0 !== Infinity ? [minT0] : [], ends);
   },
-  near: () => tlOccItems(TLH).map(x => [x.t0, occEnd(x, D.generated), x.st === "run" || x.st === "plan"])});
+  near: () => tlOccItems(TLH).map(x => [x.t0, occEnd(x, D.generated), x.st === "run" || x.st === "plan" || x.st === "far"])});
+function occNearEndForHost(hid) {
+  const m = occMetaOf(hid);
+  return finiteNum(m?.near_end);
+}
+function occNearEndForPool(pid, visHs) {
+  let best = null;
+  for (const h of visHs || []) {
+    if (!h?.id || h.pool_id !== pid) continue;
+    const ne = occNearEndForHost(h.id);
+    if (ne != null && (best == null || ne > best)) best = ne;
+  }
+  return best;
+}
+function tlFarBoundary(view, now, t1, farCutoff, nearEnd = null) {
+  if (view.hasBackendFar && nearEnd != null && t1 > nearEnd) return {cut: nearEnd, kind: "near_end"};
+  if (TL_FAR === "agg" && view.hasPlanFar && t1 > farCutoff) return {cut: farCutoff, kind: "12h"};
+  return null;
+}
 function tlPoolWaitRowObj(p, sep, grp, inWin, farLine, farEnvKey, vpDataRev, poolRes = null) {
   const {xs, entry} = poolRes || occPoolRows(occOf(p.host_id), p.id);
   const view = occGetFarView(entry, D.generated, OCC_OTHER_LAY, "other", farEnvKey);
@@ -3598,12 +3642,20 @@ function drawTimeline() {
     if (oc.cpuEntry.hasFarPlan) hasFarPlan = true;
   });
   if (!hasFarPlan) for (const pe of poolEntries.values()) if (pe.entry.hasFarPlan) { hasFarPlan = true; break; }
-  let idleCount = 0, hiddenIdle = 0, farLineUsed = false;
+  let idleCount = 0, hiddenIdle = 0;
+  const farLineUsed = new Set();
+  const pickFarLine = b => {
+    if (!b) return null;
+    const key = `${b.kind}:${Math.round(b.cut)}`;
+    const mode = farLineUsed.has(key) ? "line" : (farLineUsed.add(key), "label");
+    return {mode, cut: b.cut, kind: b.kind};
+  };
   const grp = TLH.showHost;
   const sep = visHs.length > 1 || visPools.length > 0;     // 多台主机或含池待领行时每组第一行上面画淡分隔线
-  hostRows.forEach(({h, oc, gs, cpu}, idx) => {
+  hostRows.forEach(({h, oc, gs, cpu, far}, idx) => {
     let first = true;
     const hGrp = grp ? h.id : "", hCls = h.online === false ? "off" : "";
+    const hostNearEnd = occNearEndForHost(h.id);
     for (const g of gs) {
       const entry = oc.cardEntry(g.i);
       const view = occGetFarView(entry, now, OCC_CARD_LAY, "card", farEnvKey);
@@ -3613,7 +3665,7 @@ function drawTimeline() {
         idleCount++;
         if (hideIdle) { hiddenIdle++; continue; }
       }
-      const farLine = TL_FAR === "agg" && view.hasFar && t1 > farCutoff ? (farLineUsed ? "line" : (farLineUsed = true, "label")) : "";
+      const farLine = pickFarLine(tlFarBoundary(view, now, t1, farCutoff, hostNearEnd));
       const isFirst = first;
       rows.push({key, h: view.lay.h, gap: 0, sep: sep && isFirst, grp: hGrp, grpCls: hCls, draw: (y, hh, c) => cardRow(h, g, view, y, hh, c, farLine, vpDataRev, entry.rev), lab: (y, hh, c) => cardLab(h, g, y, hh, c, isFirst)});
       first = false;
@@ -3622,14 +3674,24 @@ function drawTimeline() {
       const entry = oc.cpuEntry, view = occGetFarView(entry, now, OCC_CARD_LAY, "card", farEnvKey);
       inWin(entry, view);
       const key = `cpu:${h.id}`;
-      const farLine = TL_FAR === "agg" && view.hasFar && t1 > farCutoff ? (farLineUsed ? "line" : (farLineUsed = true, "label")) : "";
+      const farLine = pickFarLine(tlFarBoundary(view, now, t1, farCutoff, hostNearEnd));
       const isFirst = first;
       rows.push({key, h: view.lay.h, gap: 0, sep: sep && isFirst, grp: hGrp, grpCls: hCls, draw: (y, hh, c) => cardRow(h, null, view, y, hh, c, farLine, vpDataRev, entry.rev), lab: (y, hh, c) => cardLab(h, null, y, hh, c, isFirst)});
+      first = false;
+    }
+    if (far.length) {
+      const entry = oc.farEntry, view = occGetFarView(entry, now, OCC_OTHER_LAY, "other", farEnvKey);
+      inWin(entry, view);
+      const key = `far:${h.id}`;
+      const farLine = pickFarLine(tlFarBoundary(view, now, t1, farCutoff, hostNearEnd));
+      const isFirst = first;
+      rows.push({key, h: view.lay.h, gap: 0, sep: sep && isFirst, grp: hGrp, grpCls: hCls, draw: (y, hh, c) => hostFarRow(h, view, y, hh, c, farLine, vpDataRev, entry.rev), lab: (y, hh, c) => hostFarLab(h, far, y, hh, c, isFirst)});
+      first = false;
     }
     if (h.pool_id && lastIdxByPool.get(h.pool_id) === idx && poolById.has(h.pool_id)) {
       const p = poolById.get(h.pool_id), pRes = poolEntries.get(p.id);
-      const pFar = TL_FAR === "agg" && t1 > farCutoff && pRes?.entry.hasFarPlan
-        ? (farLineUsed ? "line" : (farLineUsed = true, "label")) : "";
+      const pView = pRes ? occGetFarView(pRes.entry, now, OCC_OTHER_LAY, "other", farEnvKey) : null;
+      const pFar = pView ? pickFarLine(tlFarBoundary(pView, now, t1, farCutoff, occNearEndForPool(p.id, visHs))) : null;
       rows.push(tlPoolWaitRowObj(p, sep, grp, inWin, pFar, farEnvKey, vpDataRev, pRes));
       placedPools.add(p.id);
     }
@@ -3637,8 +3699,8 @@ function drawTimeline() {
   for (const p of visPools) {
     if (!placedPools.has(p.id)) {
       const pRes = poolEntries.get(p.id);
-      const pFar = TL_FAR === "agg" && t1 > farCutoff && pRes?.entry.hasFarPlan
-        ? (farLineUsed ? "line" : (farLineUsed = true, "label")) : "";
+      const pView = pRes ? occGetFarView(pRes.entry, now, OCC_OTHER_LAY, "other", farEnvKey) : null;
+      const pFar = pView ? pickFarLine(tlFarBoundary(pView, now, t1, farCutoff, occNearEndForPool(p.id, visHs))) : null;
       rows.push(tlPoolWaitRowObj(p, sep && rows.length > 0, grp, inWin, pFar, farEnvKey, vpDataRev, pRes));
     }
   }
@@ -3715,10 +3777,11 @@ function drawTimeline() {
   }
   tlApplyFocus({fromDraw: true});
 }
-// 单次遍历建立按 GPU 分组与 CPU 的索引（#1625），并按行内容复用上一版轨道分配与行高（粘性 tlPack 抑制轮询纵跳）
+// 单次遍历建立按 GPU 分组、CPU 与物理机远景聚合桶的索引（#1625/#2169），并按行内容复用上一版轨道分配与行高（粘性 tlPack 抑制轮询纵跳）
 function occIndexByCard(oc) {
-  const cpuRaw = [], byCard = new Map();
+  const cpuRaw = [], farRaw = [], byCard = new Map();
   for (const x of oc || []) {
+    if (occIsFar(x)) { farRaw.push(x); continue; }
     for (const gi of x.blocked_g || []) {
       let list = byCard.get(gi);
       if (!list) byCard.set(gi, list = []);
@@ -3744,7 +3807,7 @@ function occIndexByCard(oc) {
       list.push(x);
     }
   }
-  return {cpuRaw, byCard};
+  return {cpuRaw, farRaw, byCard};
 }
 function occSameRawRow(a, b) {
   if (a === b) return true;
@@ -3774,11 +3837,12 @@ function occBuildStickyRow(cacheMap, rowKey, rawItems, layOpt, hostId) {
   const total = xs.length ? tlPack(xs, {prevTracks: prev?.tracksByKey, outTracks: nextTracks, keyOf: occStickyTrackKey}) : 1;
   const ivIdx = buildIvIndex(xs, IV_SHORT_SPAN, {rangeFn: x => tlTaskRange(x, now), keepZero: true});
   const hasFarPlan = xs.some(x => isFarPlanTask(x, now));
+  const hasBackendFar = xs.some(isBackendFarTask);
   const entry = {
     rev: ++TIMELINE_STORE.entryRev,
     raw: rawItems, rawLen: len, rawFirst: first, rawLast: last,
     xs, lay: tlRowLayout(total, layOpt), tracksByKey: nextTracks,
-    hasOpenRun, hasFarPlan, now, ivIdx, farKey: "", farView: null,
+    hasOpenRun, hasFarPlan, hasBackendFar, now, ivIdx, farKey: "", farView: null,
   };
   cacheMap.set(rowKey, entry);
   return entry;
@@ -3791,12 +3855,13 @@ function occRows(oc, hid = "") {
   const hic = TIMELINE_STORE.hostIndexCache;
   let idxHit = hic.get(hid);
   if (!idxHit || idxHit.oc !== arr || idxHit.len !== len || idxHit.first !== first || idxHit.last !== last || idxHit.visVer !== visVer) {
-    const {cpuRaw, byCard} = occIndexByCard(arr);
-    idxHit = {oc: arr, len, first, last, visVer, cpuRaw, byCard, emptyArr: []};
+    const {cpuRaw, farRaw, byCard} = occIndexByCard(arr);
+    idxHit = {oc: arr, len, first, last, visVer, cpuRaw, farRaw, byCard, emptyArr: []};
     hic.set(hid, idxHit);
   }
   const rc = TIMELINE_STORE.rowCache;
   const cpuEntry = occBuildStickyRow(rc, `cpu:${hid}`, idxHit.cpuRaw, OCC_CARD_LAY, hid);
+  const farEntry = occBuildStickyRow(rc, `far:${hid}`, idxHit.farRaw, OCC_OTHER_LAY, hid);
   const cardMemo = new Map();
   const cardEntry = i => {
     let hit = cardMemo.get(i);
@@ -3811,6 +3876,8 @@ function occRows(oc, hid = "") {
     cpuLay: cpuEntry.lay,
     cpuTracks: cpuEntry.tracksByKey,
     cpuEntry,
+    far: farEntry.xs,
+    farEntry,
     cardEntry,
     card: i => {
       const entry = cardEntry(i);
@@ -3825,12 +3892,13 @@ function occPoolRows(oc, pid = "") {
   return {xs: entry.xs, lay: entry.lay, tracksByKey: entry.tracksByKey, entry};
 }
 function occGetFarView(entry, now, layOpt, layOptId, envKey) {
-  if (TL_FAR !== "agg" || !Number.isFinite(now) || !entry.hasFarPlan) {
-    return {nearTasks: entry.xs, aggs: [], lay: entry.lay, hasFar: entry.hasFarPlan, nearIdx: entry.ivIdx, aggIdx: null};
+  const groupPlanFar = TL_FAR === "agg" && Number.isFinite(now) && entry.hasFarPlan;
+  if (!entry.hasBackendFar && !groupPlanFar) {
+    return {nearTasks: entry.xs, aggs: [], lay: entry.lay, hasFar: entry.hasFarPlan, hasPlanFar: entry.hasFarPlan, hasBackendFar: false, nearIdx: entry.ivIdx, aggIdx: null};
   }
-  const key = `${envKey}|${layOptId}`;
+  const key = `${envKey}|${layOptId}|${groupPlanFar ? 1 : 0}`;
   if (entry.farKey === key && entry.farView) return entry.farView;
-  const rawView = buildFarHorizonRow(entry.xs, entry.lay, now, layOpt);
+  const rawView = buildFarHorizonRow(entry.xs, entry.lay, now, layOpt, {groupPlanFar});
   const nearIdx = rawView.nearTasks === entry.xs
     ? entry.ivIdx
     : buildIvIndex(rawView.nearTasks, IV_SHORT_SPAN, {rangeFn: x => tlTaskRange(x, now), keepZero: true});
@@ -3839,6 +3907,11 @@ function occGetFarView(entry, now, layOpt, layOptId, envKey) {
   entry.farKey = key;
   entry.farView = view;
   return view;
+}
+// 后端 plan.aggregate 投影的远景聚合桶（st === "far"，#2169）
+function isBackendFarTask(task) {
+  const raw = task?.item ?? task;
+  return !!(raw && raw.st === "far");
 }
 // 远景（> now + 12h）未来预测分级聚合（#1625）：默认按资源行连续忙段聚合成占比色条占位块，避免虚假精确落卡
 function isFarPlanTask(task, now = D.generated) {
@@ -3865,38 +3938,28 @@ function occFarLegend(col = "var(--faint)") {
     t("member.home_tl_leg_far_tip"),
   ];
 }
-function buildFarHorizonRow(xs, lay, now, layOpt) {
-  const nearTasks = [], farRaw = [];
-  for (const task of xs || []) {
-    if (isFarPlanTask(task, now)) {
-      const r = tlTaskRange(task, now);
-      if (r.t0 != null && r.t1 != null) farRaw.push({task, t0: r.t0, t1: r.t1});
-    } else {
-      nearTasks.push(task);
+function buildBackendFarAggs(farItems) {
+  if (!farItems.length) return [];
+  const buckets = new Map();
+  for (const it of farItems) {
+    const k = `${Math.round(it.t0)}:${Math.round(it.t1)}`;
+    let b = buckets.get(k);
+    if (!b) buckets.set(k, b = {t0: it.t0, t1: it.t1, items: []});
+    else {
+      if (it.t0 < b.t0) b.t0 = it.t0;
+      if (it.t1 > b.t1) b.t1 = it.t1;
     }
+    b.items.push(it);
   }
-  if (!farRaw.length) return {nearTasks: xs || [], aggs: [], lay, hasFar: false};
-  farRaw.sort((a, b) => (a.t0 - b.t0) || (a.t1 - b.t1));
-  const spans = [];
-  for (const it of farRaw) {
-    const prev = spans[spans.length - 1];
-    if (prev && it.t0 <= prev.t1 + TL_FAR_GAP_S) {
-      prev.t1 = Math.max(prev.t1, it.t1);
-      prev.items.push(it);
-    } else {
-      spans.push({t0: it.t0, t1: it.t1, items: [it]});
-    }
-  }
-  const aggs = spans.map(sp => {
+  return [...buckets.values()].sort((a, b) => (a.t0 - b.t0) || (a.t1 - b.t1)).map(b => {
     const byKey = new Map();
-    let hasOverrun = false, hasRough = false, hasPoolPlan = false;
-    const ivs = [];
-    for (const it of sp.items) {
+    let totalCount = 0, hasPoolPlan = false, allComp = true;
+    for (const it of b.items) {
       const raw = it.task.item ?? it.task;
-      ivs.push([it.t0, it.t1]);
-      if (it.task.estKind === "overrun") hasOverrun = true;
-      else if (it.task.estKind === "rough") hasRough = true;
-      if (it.task.state === "pool_plan") hasPoolPlan = true;
+      const cnt = typeof raw.count === "number" && Number.isFinite(raw.count) && raw.count > 0 ? Math.round(raw.count) : 1;
+      totalCount += cnt;
+      if (raw.pool_plan) hasPoolPlan = true;
+      if (raw.scope !== "component") allComp = false;
       const lk = tlLegendKey(raw);
       const isAnon = lk === "__other__";
       const isPers = lk.startsWith("__person__:");
@@ -3904,38 +3967,109 @@ function buildFarHorizonRow(xs, lay, now, layOpt) {
       const col = isAnon ? "var(--muted)" : isPers ? personColor(lk.slice("__person__:".length)) : color(lk);
       const label = tlLegendLabel(lk);
       const g = byKey.get(lk);
-      const d = Math.max(0, it.t1 - it.t0);
-      if (g) { g.count++; g.dur += d; }
-      else byKey.set(lk, {key: lk, label, color: col, count: 1, dur: d, anon: isAnon, self});
+      if (g) { g.count += cnt; g.dur += cnt; }
+      else byKey.set(lk, {key: lk, label, color: col, count: cnt, dur: cnt, anon: isAnon, self});
     }
-    const groups = [...byKey.values()].sort((a, b) => (b.dur - a.dur) || (a.self === b.self ? 0 : a.self ? -1 : 1));
-    const totalDur = groups.reduce((s, g) => s + g.dur, 0) || 1;
+    const groups = [...byKey.values()].sort((a, b) => (b.count - a.count) || (a.self === b.self ? 0 : a.self ? -1 : 1));
+    const spanDur = Math.max(0, b.t1 - b.t0);
     return {
-      t0: sp.t0, t1: sp.t1, count: sp.items.length,
-      busyDur: tlMergedBusyDur(ivs), spanDur: Math.max(0, sp.t1 - sp.t0),
-      totalDur, groups, keys: groups.map(g => g.key),
-      hasOverrun, hasRough, hasPoolPlan, track: -1,
+      backend: true, isComponent: allComp,
+      t0: b.t0, t1: b.t1, count: totalCount,
+      busyDur: spanDur, spanDur,
+      totalDur: totalCount || 1, groups, keys: groups.map(g => g.key),
+      hasOverrun: false, hasRough: false, hasPoolPlan, track: -1,
     };
   });
-  // 若有跨越 +12h 的近景任务与远景聚合块在时间上重叠，单独分配不冲突的轨道；否则占满行高居中绘制
+}
+function buildFarHorizonRow(xs, lay, now, layOpt, opts = {}) {
+  const groupPlanFar = opts.groupPlanFar !== false;
+  const nearTasks = [], planFarRaw = [], backendFarRaw = [];
+  for (const task of xs || []) {
+    if (isBackendFarTask(task)) {
+      const r = tlTaskRange(task, now);
+      if (r.t0 != null && r.t1 != null && r.t1 > r.t0) backendFarRaw.push({task, t0: r.t0, t1: r.t1});
+    } else if (groupPlanFar && isFarPlanTask(task, now)) {
+      const r = tlTaskRange(task, now);
+      if (r.t0 != null && r.t1 != null) planFarRaw.push({task, t0: r.t0, t1: r.t1});
+    } else {
+      nearTasks.push(task);
+    }
+  }
+  if (!planFarRaw.length && !backendFarRaw.length) {
+    return {nearTasks: xs || [], aggs: [], lay, hasFar: false, hasPlanFar: false, hasBackendFar: false};
+  }
+  const aggs = buildBackendFarAggs(backendFarRaw);
+  if (planFarRaw.length) {
+    planFarRaw.sort((a, b) => (a.t0 - b.t0) || (a.t1 - b.t1));
+    const spans = [];
+    for (const it of planFarRaw) {
+      const prev = spans[spans.length - 1];
+      if (prev && it.t0 <= prev.t1 + TL_FAR_GAP_S) {
+        prev.t1 = Math.max(prev.t1, it.t1);
+        prev.items.push(it);
+      } else {
+        spans.push({t0: it.t0, t1: it.t1, items: [it]});
+      }
+    }
+    for (const sp of spans) {
+      const byKey = new Map();
+      let hasOverrun = false, hasRough = false, hasPoolPlan = false;
+      const ivs = [];
+      for (const it of sp.items) {
+        const raw = it.task.item ?? it.task;
+        ivs.push([it.t0, it.t1]);
+        if (it.task.estKind === "overrun") hasOverrun = true;
+        else if (it.task.estKind === "rough") hasRough = true;
+        if (it.task.state === "pool_plan") hasPoolPlan = true;
+        const lk = tlLegendKey(raw);
+        const isAnon = lk === "__other__";
+        const isPers = lk.startsWith("__person__:");
+        const self = !isAnon && !isPers && isSelfProject(lk);
+        const col = isAnon ? "var(--muted)" : isPers ? personColor(lk.slice("__person__:".length)) : color(lk);
+        const label = tlLegendLabel(lk);
+        const g = byKey.get(lk);
+        const d = Math.max(0, it.t1 - it.t0);
+        if (g) { g.count++; g.dur += d; }
+        else byKey.set(lk, {key: lk, label, color: col, count: 1, dur: d, anon: isAnon, self});
+      }
+      const groups = [...byKey.values()].sort((a, b) => (b.dur - a.dur) || (a.self === b.self ? 0 : a.self ? -1 : 1));
+      const totalDur = groups.reduce((s, g) => s + g.dur, 0) || 1;
+      aggs.push({
+        backend: false, isComponent: false,
+        t0: sp.t0, t1: sp.t1, count: sp.items.length,
+        busyDur: tlMergedBusyDur(ivs), spanDur: Math.max(0, sp.t1 - sp.t0),
+        totalDur, groups, keys: groups.map(g => g.key),
+        hasOverrun, hasRough, hasPoolPlan, track: -1,
+      });
+    }
+    aggs.sort((a, b) => (a.t0 - b.t0) || (a.t1 - b.t1));
+  }
+  // 若远景聚合块与近景任务或其他远景聚合块在时间上重叠，统一分配独立不冲突的非负轨道；仅孤立块占满行高居中绘制
   const nearRanges = nearTasks.map(task => ({k: task.k || 0, r: tlTaskRange(task, now)})).filter(x => x.r.t0 != null && x.r.t1 != null);
   let maxTrack = 0;
   for (let i = 0; i < nearTasks.length; i++) {
     const k = nearTasks[i].k || 0;
     if (k > maxTrack) maxTrack = k;
   }
+  const aggOverlaps = aggs.map((a, i) => aggs.some((b, j) => i !== j && b.t1 > a.t0 + 1 && a.t1 > b.t0 + 1));
   let anyOverlap = false;
-  for (const agg of aggs) {
+  const placedAggs = [];
+  for (let i = 0; i < aggs.length; i++) {
+    const agg = aggs[i];
     const busyTracks = new Set();
     for (const nr of nearRanges) {
       if (nr.r.t1 > agg.t0 + 1 && agg.t1 > nr.r.t0 + 1) busyTracks.add(nr.k);
     }
-    if (!busyTracks.size) { agg.track = -1; continue; }
+    for (const pa of placedAggs) {
+      if (pa.t1 > agg.t0 + 1 && agg.t1 > pa.t0 + 1 && pa.track >= 0) busyTracks.add(pa.track);
+    }
+    if (!busyTracks.size && !aggOverlaps[i]) { agg.track = -1; placedAggs.push(agg); continue; }
     anyOverlap = true;
     let k = 0;
     while (busyTracks.has(k)) k++;
     agg.track = k;
     if (k > maxTrack) maxTrack = k;
+    placedAggs.push(agg);
   }
   const outLay = anyOverlap ? tlRowLayout(Math.max(lay.total || 1, maxTrack + 1), layOpt)
     : nearTasks.length ? tlRowLayout(Math.max(1, maxTrack + 1), layOpt)
@@ -3945,7 +4079,7 @@ function buildFarHorizonRow(xs, lay, now, layOpt) {
   const freeAggs = [], mergedNear = [...nearTasks];
   for (const agg of aggs) {
     if (agg.track >= 0 && outLay.over && agg.track >= outLay.n - 1) {
-      const raw = {st: "plan", t0: agg.t0, t1: agg.t1, _farAgg: agg, p: agg.groups.length === 1 && !agg.groups[0].anon && !agg.keys[0].startsWith("__person__:") ? agg.keys[0] : null};
+      const raw = {st: agg.backend ? "far" : "plan", t0: agg.t0, t1: agg.t1, _farAgg: agg, p: agg.groups.length === 1 && !agg.groups[0].anon && !agg.keys[0].startsWith("__person__:") ? agg.keys[0] : null};
       mergedNear.push(makeTimelineTask({
         key: `far:${agg.t0}:${agg.t1}:${agg.count}`,
         id: tlFarLabel(agg),
@@ -3953,7 +4087,7 @@ function buildFarHorizonRow(xs, lay, now, layOpt) {
         lane: "",
         host: "",
         name: tlFarLabel(agg),
-        state: "queued",
+        state: agg.backend ? "far" : "queued",
         plannedStart: agg.t0,
         plannedEnd: agg.t1,
         source: "occ",
@@ -3965,15 +4099,38 @@ function buildFarHorizonRow(xs, lay, now, layOpt) {
       freeAggs.push(agg);
     }
   }
-  return {nearTasks: mergedNear, aggs: freeAggs, lay: outLay, hasFar: true};
+  return {nearTasks: mergedNear, aggs: freeAggs, lay: outLay, hasFar: true, hasPlanFar: planFarRaw.length > 0, hasBackendFar: backendFarRaw.length > 0};
 }
 function tlFarLabel(agg) {
+  if (agg.backend) {
+    if (agg.isComponent) return t("member.home_tl_far_agg_comp_lbl", {n: agg.count});
+    const single = agg.groups.length === 1, dom = agg.groups[0];
+    return single
+      ? t("member.home_tl_far_agg_lbl_one", {who: dom.label, n: agg.count})
+      : t("member.home_tl_far_agg_lbl", {n: agg.count});
+  }
   const single = agg.groups.length === 1, dom = agg.groups[0];
   return single
     ? t("member.home_tl_far_lbl_one", {who: dom.label, n: agg.count, dur: dur(agg.busyDur)})
     : t("member.home_tl_far_lbl", {n: agg.count, dur: dur(agg.busyDur)});
 }
 function tlFarTip(agg) {
+  if (agg.backend) {
+    const lines = [
+      t("member.home_tl_far_agg_tip_head", {t0: ts(agg.t0), t1: ts(agg.t1)}),
+      t("member.home_tl_far_agg_tip_sum", {n: agg.count, span: dur(agg.spanDur)}),
+    ];
+    if (agg.isComponent) {
+      lines.push(t("member.home_tl_far_agg_tip_comp"));
+    } else {
+      for (const g of agg.groups.slice(0, 8)) {
+        lines.push(t("member.home_tl_far_agg_tip_item", {who: g.label, n: g.count}));
+      }
+      if (agg.groups.length > 8) lines.push(t("common.occ_more_tail", {n: agg.groups.length - 8}));
+    }
+    lines.push(t("member.home_tl_far_agg_tip_note"));
+    return lines.join("\n");
+  }
   const lines = [
     t("member.home_tl_far_tip_head", {t0: ts(agg.t0), t1: ts(agg.t1)}),
     t("member.home_tl_far_tip_sum", {n: agg.count, dur: dur(agg.busyDur), span: dur(agg.spanDur)}),
@@ -3993,23 +4150,29 @@ function tlFarTip(agg) {
 }
 function tlFarLineSvg(farLine, y, hh, c) {
   if (!farLine || !Number.isFinite(D.generated)) return "";
-  const cut = D.generated + TL_FAR_HORIZON_S;
+  const isObj = typeof farLine === "object";
+  const mode = isObj ? farLine.mode : farLine;
+  const cut = isObj && Number.isFinite(farLine.cut) ? farLine.cut : (D.generated + TL_FAR_HORIZON_S);
+  const kind = isObj ? farLine.kind : "12h";
   if (cut < c.t0 || cut > c.t1) return "";
-  const x = c.X(cut);
+  const x = c.X(cut), nowX = c.X(D.generated);
+  if (kind === "near_end" && Math.abs(x - nowX) < 6) return "";
   let s = `<line class="tl-far-line" x1="${x}" x2="${x}" y1="${y}" y2="${y + hh}"/>`;
-  if (farLine === "label" && x + 46 < c.L + c.PW) {
-    s += `<text class="tl-far-lbl" x="${x + 3}" y="${y + 8}">${esc(t("member.home_tl_far_line"))}</text>`;
+  const lblTxt = t(kind === "near_end" ? "member.home_tl_far_near_line" : "member.home_tl_far_line");
+  if (mode === "label" && Math.abs(x - nowX) >= 36 && x + 46 < c.L + c.PW) {
+    s += `<text class="tl-far-lbl" x="${x + 3}" y="${y + 8}">${esc(lblTxt)}</text>`;
   }
   return s;
 }
 function tlFarOneSvg(agg, xa, yy, w, bh, activeFocus) {
   const single = agg.groups.length === 1, dom = agg.groups[0];
-  const fill = single ? dom.color : "var(--muted)";
-  const stroke = single ? dom.color : "var(--muted)";
+  const isComp = !!agg.isComponent;
+  const fill = single && !isComp ? dom.color : "var(--muted)";
+  const stroke = single && !isComp ? dom.color : "var(--muted)";
   let segs = "";
   const stripW = Math.max(0, w - 2), stripY = yy + bh - Math.min(3.5, Math.max(2, bh * 0.24));
   const stripH = Math.min(3, Math.max(1.5, bh * 0.22));
-  if (stripW >= 3) {
+  if (stripW >= 3 && !isComp) {
     let sx = xa + 1;
     for (let i = 0; i < agg.groups.length; i++) {
       const g = agg.groups[i];
@@ -4018,15 +4181,18 @@ function tlFarOneSvg(agg, xa, yy, w, bh, activeFocus) {
       sx += sw;
     }
   }
+  const hatch = agg.backend
+    ? `<rect class="tl-far-hatch" x="${xa}" y="${yy}" width="${w}" height="${bh}" rx="3" fill="url(#hatch-far)"/>` : "";
   const lbl = tlFarLabel(agg);
-  const txt = w >= 42 && bh >= 10
-    ? `<text x="${xa + 5}" y="${yy + Math.max(8, (bh - stripH) / 2 + 3.5)}" style="font-size:9.5px;pointer-events:none;fill:var(--fg)">${esc(fit(lbl, w - 10))}</text>` : "";
+  const txt = w >= 34 && bh >= 10
+    ? `<text x="${xa + 5}" y="${yy + Math.max(8, (bh - (isComp ? 0 : stripH)) / 2 + 3.5)}" style="font-size:9.5px;pointer-events:none;fill:var(--fg)">${esc(fit(lbl, w - 10))}</text>` : "";
   const hasHit = activeFocus && agg.keys.includes(activeFocus);
-  const cls = `tl-occ tl-far-block${activeFocus ? (hasHit ? " tl-hit" : " tl-dim") : ""}`;
+  const cls = `tl-occ tl-far-block${agg.backend ? " tl-far-backend" : ""}${activeFocus ? (hasHit ? " tl-hit" : " tl-dim") : ""}`;
   const focusAttr = single ? `data-tlk="${esc(agg.keys[0])}"` : `data-tlks="${esc(JSON.stringify(agg.keys))}"`;
-  return `<g class="${cls}" data-tl-far="1" ${focusAttr}>`
-    + `<rect x="${xa}" y="${yy}" width="${w}" height="${bh}" rx="3" fill="${fill}" fill-opacity="${single ? ".14" : ".10"}" stroke="${stroke}" stroke-opacity=".72" stroke-width="1" stroke-dasharray="4 2" ${tip(tlFarTip(agg))}/>`
-    + segs + txt + `</g>`;
+  const srcAttr = agg.backend ? ' data-tl-far-src="backend"' : "";
+  return `<g class="${cls}" data-tl-far="1"${srcAttr} ${focusAttr}>`
+    + `<rect x="${xa}" y="${yy}" width="${w}" height="${bh}" rx="3" fill="${fill}" fill-opacity="${single && !isComp ? ".14" : ".10"}" stroke="${stroke}" stroke-opacity=".72" stroke-width="1" stroke-dasharray="4 2" ${tip(tlFarTip(agg))}/>`
+    + hatch + segs + txt + `</g>`;
 }
 function tlFarBarsSvg(aggs, lay, y, hh, c, activeFocus, aggIdx = null) {
   const list = aggIdx ? queryIvIndex(aggIdx, c.t0, c.t1) : aggs;
@@ -4045,12 +4211,38 @@ function tlFarBarsSvg(aggs, lay, y, hh, c, activeFocus, aggIdx = null) {
   }
   return s;
 }
+function tlFarCountSum(xs) {
+  let n = 0;
+  for (const task of xs || []) {
+    const raw = task?.item ?? task;
+    n += raw?.st === "far" && typeof raw.count === "number" && Number.isFinite(raw.count) && raw.count > 0 ? Math.round(raw.count) : 1;
+  }
+  return n;
+}
 function poolWaitLab(p, xs, y, hh, c) {
   const name = p.label || p.id || t("member.home_tl_pool_fallback");
   const suf = t("member.home_tl_pool_wait_suf"), fullLab = `${name} ${suf}`, tx = 9;
-  const rowTip = t("member.home_tl_pool_wait_tip", {name, n: xs.length});
+  const hasFar = (xs || []).some(isBackendFarTask);
+  const rowTip = t(hasFar ? "member.home_tl_pool_wait_far_tip" : "member.home_tl_pool_wait_tip", {name, n: hasFar ? tlFarCountSum(xs) : xs.length});
   const fitName = fit(name, Math.max(24, c.L - tx - 6 - textW(" " + suf)));
   return `<text class="tl-lbl tl-plbl" x="${tx}" y="${y + hh / 2 + 3.5}" aria-label="${esc(fullLab)}" ${tip(rowTip)}><tspan class="tl-hn">${esc(fitName)}</tspan><tspan class="tl-hs"> ${esc(suf)}</tspan></text>`;
+}
+function hostFarLab(h, xs, y, hh, c, isFirst = true) {
+  const suf = t("member.home_tl_far_host_suf");
+  const rowTip = t("member.home_tl_far_host_tip", {host: h.label || h.id, n: tlFarCountSum(xs)});
+  if (!TLH.showHost) return `<text x="0" y="${y + hh / 2 + 3.5}" style="font-size:10.5px" ${tip(rowTip)}>${esc(fit(suf, c.L - 6))}</text>`;
+  const hn = hostShort(h), fullLab = `${hn} ${suf}`, tx = 9;
+  const fitHn = fit(hn, Math.max(24, c.L - tx - 6 - textW(" " + suf)));
+  return `<text class="tl-lbl" x="${tx}" y="${y + hh / 2 + 3.5}" aria-label="${esc(fullLab)}" ${tip(rowTip)}><tspan class="tl-hn${isFirst ? "" : " tl-hn-sub"}">${esc(fitHn)}</tspan><tspan class="tl-hs"> ${esc(suf)}</tspan></text>`;
+}
+function hostFarRow(h, view, y, hh, c, farLine = "", vpDataRev = "", entryRev = 0) {
+  const {aggs, lay, aggIdx} = view;
+  const af = tlActiveFocusKey();
+  let s = `<rect x="${c.L}" y="${y + hh / 2 - .5}" width="${c.PW}" height="1" fill="var(--line)"/>`;
+  s += tlFarLineSvg(farLine, y, hh, c);
+  s += tlFarBarsSvg(aggs, lay, y, hh, c, af, aggIdx || null);
+  s += expiryLine(h, y, hh, c, D.generated);
+  return s;
 }
 function poolWaitGpuDesc(x) {
   if (typeof x.gpu_n === "number" && Number.isInteger(x.gpu_n) && x.gpu_n >= 0) {

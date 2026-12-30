@@ -3097,13 +3097,13 @@ def _par_gap(st: dict, rows: list, start: float) -> dict | None:
     return None
 
 
-def occ_meta(host: dict, rows: list) -> dict:
+def occ_meta(host: dict, rows: list, *, partial: dict | None = None) -> dict:
     """可见物理机的计划摘要。仅从已记录的推演生成白名单值。"""
     st = host.get("status") or {}
     plan = st.get("plan") or {}
     t = plan.get("t")
     meta: dict = {}
-    if isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(t) and t > 0:
+    if isinstance(t, (int, float)) and _fin(t) and t > 0:
         meta["plan_t"] = t
         if plan.get("reuse") == "budget":
             meta["reuse"] = "budget"
@@ -3121,6 +3121,8 @@ def occ_meta(host: dict, rows: list) -> dict:
         meta.update(plan_state="incomplete", reason=reason)
     elif reason == "legacy" and not meta:
         return {}
+    elif reason == "partial":
+        meta.update(_partial_meta(host, rows, partial))
     elif projection.get("complete") is False:
         meta["plan_state"] = "incomplete"
     else:
@@ -3129,6 +3131,13 @@ def occ_meta(host: dict, rows: list) -> dict:
             not w.get("shared") and _fin(w.get("start")) for w in st.get("waiting") or ())
         meta["plan_state"] = "ready" if future else "empty"
     return meta
+
+
+def _partial_meta(host: dict, rows: list, partial: dict | None) -> dict:
+    if partial is None:
+        partial = PV.partial_meta(host, any(PV.far_plans([host])))
+    ready = partial.get("far_agg") or any(r.get("st") in ("plan", "far") for r in rows)
+    return dict(partial, plan_state="ready" if ready else "incomplete")
 
 
 def _occ_lock(job: dict, bound: list, cards, skew: float = 0) -> dict:
@@ -3178,19 +3187,27 @@ def _occ_history(host: str, since: float, skip: str | None, project: str | None,
     return rows
 
 
+def _occ_labels(projects: list, project: str | None) -> dict:
+    return {(ln.get("host"), ln.get("root"), ln.get("queue")): ln.get("label")
+            for p in projects if project is None or p.get("id") == project for ln in p.get("lanes") or []}
+
+
 def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str | None = None, *, cpu: bool | None = None,
-              now: float | None = None, project: str | None = None, queues: PV.QueueRows | None = None) -> dict:
+              now: float | None = None, project: str | None = None, queues: PV.QueueRows | None = None,
+              history_hosts: set | None = None) -> dict:
     """各主机各卡（及非占位纯 CPU 任务）被谁占着（时间线用）：已跑的经 SQLite usage 的 (host, t) 索引逐台取窗口内的行（_keep_usage 存的），
     在跑的优先取实时 status.running（预计结束优先复用 status.plan 对应条目，无估时兜底至当前或起跑+60s，#305），
     排队的取 worker 推演（status.plan）；status.running 为空时兼容仅含 status.plan 的旧夹具。
     占位任务（is_hold）不画；skip：不给这个项目的（cpu 缺省随 skip is None；项目页经 serve.proj_events 传 cpu=True 以对称显示其他项目的纯 CPU 任务，#244）。
-    返回 {主机: [{p 项目, n 任务, lane 车道名, t0, t1, g [卡序号，纯 CPU 为空列表], st done/failed/stop/run/plan, after}]}；
+    返回 {主机: [{p 项目, n 任务, lane 车道名, t0, t1, g [卡序号，纯 CPU 和远景为空列表], st done/failed/stop/run/plan/far, after}]}；
     总览另含 pool_plan 预计块，未定位的按池伪主机分组。车道名取项目看板登记的标签，单元申请没有。"""
     host_since = PV.carry_since(now) if queues else since
-    hosts = PV.hosts(hosts)
+    selected = PV.hosts(hosts)
+    # 长窗口也按完整分量选版，池条可以来自池外代理。只查可见机的历史。
+    hosts = selected if history_hosts is None else [h for h in selected if h["id"] in history_hosts]
     pools = set()
     include_cpu = (skip is None) if cpu is None else cpu
-    names = {(ln.get("host"), ln.get("root"), ln.get("queue")): ln.get("label") for p in projects if project is None or p.get("id") == project for ln in p.get("lanes") or []}
+    names = _occ_labels(projects, project)
     sig = DB.usage_sig()
     out = {}
     for h in hosts:
@@ -3277,7 +3294,22 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
             out[h["id"]] = rows
     if pools:
         _pool_occupancy(out, hosts, pools, names, include_cpu, queues)
+    if project is None:
+        _far_occupancy(out, selected, skip)
     return out
+
+
+def _far_occupancy(out: dict, hosts: list, skip: str | None) -> None:
+    for plan in PV.far_plans(hosts):
+        for target, pid, start, end, count in plan.intervals():
+            if skip is not None and pid in (skip, None):
+                continue
+            row = dict(p=pid, n="", lane=None, t0=start, t1=end, g=[], st="far", count=count)
+            if is_pool_id(target):
+                row["pool_plan"] = True
+            if plan.component:
+                row["scope"] = "component"
+            out.setdefault(target, []).append(row)
 
 
 def _pool_occupancy(out, hosts, pools, names, include_cpu, queues=None):

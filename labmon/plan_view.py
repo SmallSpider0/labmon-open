@@ -109,20 +109,95 @@ def version(st: dict) -> str | None:
     return None
 
 
-def project_ends(entries: dict, project: str) -> dict:
-    """只取选版后仍在发布机上的项目摘要，统一换算到看板时钟。"""
-    ends = {}
-    for entry in entries.values():
+def _plan_base(entry: dict) -> float | None:
+    st = entry["status"]
+    stamp = _num((st.get("plan") or {}).get("t")) or _num(st["plan_meta"].get("computed_at"))
+    return stamp - clock_skew(entry) if stamp else None
+
+
+def near_end(entry: dict) -> float | None:
+    """只在发布机换算一次，分量内其他机器沿用发布机的近景边界。"""
+    covered = _num(entry["status"]["plan_meta"].get("horizon_covered_s"))
+    base = _plan_base(entry)
+    return base + max(0., covered) if base is not None and covered is not None else None
+
+
+def partial_meta(entry: dict, far: bool) -> dict:
+    meta: dict = {"far_agg": True} if far else {}
+    if (end := near_end(entry)) is not None:
+        meta["near_end"] = end
+    return meta
+
+
+class FarPlan:
+    """选版后只有发布机保有摘要。桶按完成量计数，项目估时已包含近景。"""
+
+    def __init__(self, entry: dict, key: str, data: dict):
+        self.host = entry.get("id")
+        self.key = key
+        self.skew = clock_skew(entry)
+        self.base = _plan_base(entry)
+        self.near = near_end(entry)
+        self.projects = data.get("projects") or {}
+        self.step = _num(data.get("step_s")) or 0
+        self.component = data.get("scope") == "component"
+        self.buckets = data.get("buckets") or ()
+
+    def eta(self, project) -> float | None:
+        row = self.projects.get(project) or {}
+        end = _num(row.get("eta"))
+        return end - self.skew if end and not row.get("overflow") else None
+
+    def _bins(self):
+        for bucket in self.buckets:
+            if self.component:
+                slot, count = bucket
+                project, pool = None, ""
+            else:
+                project, pool, slot, count = bucket
+            if count <= 0:
+                continue
+            target = WP.source_host(pool) if WP.is_source(pool) and pool != WP.DOMAIN else self.host
+            yield target, project, slot, count
+
+    def intervals(self):
+        if self.base is None or self.step <= 0:
+            return
+        boundary = self.near if self.near is not None else self.base
+        for target, project, slot, count in self._bins():
+            start = self.base + slot * self.step
+            end = self.base + (slot + 1) * self.step
+            eta = self.eta(project)
+            if eta is not None and start < eta < end:
+                end = eta
+            if end > max(start, boundary):
+                yield target, project, max(start, boundary), end, count
+
+    def scoped_ends(self):
+        """整项目 ETA 不拆给单个池。没有分池证据的摘要只归发布机。"""
+        targets: dict = {}
+        for target, project, _, _ in self._bins():
+            targets.setdefault(project, set()).add(target)
+        for project in self.projects:
+            yield project, targets.get(project, {self.host}), self.eta(project)
+
+
+def far_plans(entries):
+    for entry in entries:
         st = entry.get("status") or {}
-        summary = (st.get("plan") or {}).get("aggregate") or {}
-        row = (summary.get("projects") or {}).get(project)
-        if not row or offline(entry) or not entry.get("_plan_selected"):
+        data = (st.get("plan") or {}).get("aggregate")
+        if not data or not entry.get("_plan_selected") or offline(entry):
             continue
-        key = version(st)
-        if key and (st.get("plan_meta") or {}).get("stale_reason") == "partial":
-            end = _num(row.get("eta"))
-            ends[key] = (row.get("total"), end - clock_skew(entry) if end and not row.get("overflow") else None)
-    return ends
+        if (st.get("plan_meta") or {}).get("stale_reason") != "partial" or data.get("schema", 1) != 1:
+            continue
+        if key := version(st):
+            yield FarPlan(entry, key, data)
+
+
+def project_ends(entries: dict, project: str) -> dict:
+    """项目页另按同版待排数校验完整性，溢出项目保留数量与未知结束时间。"""
+    return {plan.key: (plan.projects[project].get("total"), plan.eta(project))
+            for plan in far_plans(entries.values()) if project in plan.projects}
 
 
 def queue_key(home: str | None, hid: str | None, lane: dict, job: dict, index: int | None = None) -> tuple:

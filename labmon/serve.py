@@ -1185,6 +1185,7 @@ class Overview(_Collector):
                         "owner": U.owner_of(p.id),       # 项目主人（#167；为空、账号已删的归管理员）：「管理」抽屉的「主人」一行
                         **_project_alert_summary(s.get("alerts", [])),
                         "generated": s.get("generated"),
+                        "all_done_ts": s.get("all_done_ts"),
                         "no_work_since": s.get("no_work_since"),
                         "wait_gone_since": s.get("wait_gone_since"),
                         "running": running,
@@ -1598,22 +1599,23 @@ def proj_events(proj: Project, days: int | float = 30, *, who: U.Ident | None = 
     vis_hosts = [h for h in ov.get("hosts", []) if h["id"] in hosts and (admin or not is_other_private_host(cfg_by_id.get(str(h["id"]), h), owner))]
     ov_occ = O.current_occ(ov).get("occ")
     ov_gen = ov.get("generated")
-    if (
+    if not (
         days <= 7
         and isinstance(ov_occ, dict)
         and isinstance(ov_gen, (int, float))
         and since >= ov_gen - O.KEEP_S
         and all(isinstance(ov_occ.get(h["id"]), list) for h in vis_hosts)
     ):
-        occ = {
-            h["id"]: [
-                r for r in ov_occ[h["id"]]
-                if isinstance(r, dict) and not r.get("pool_plan") and r.get("p") != proj.id and (r.get("st") in ("run", "plan") or (r.get("t1") or 0) >= since)
-            ]
-            for h in vis_hosts
-        }
-    else:
-        occ = O.occupancy(vis_hosts, ov.get("projects", []), since, skip=proj.id, cpu=True, now=now)
+        ov_occ = O.occupancy(vis_hosts, ov.get("projects", []), since, skip=proj.id, cpu=True, now=now)
+    # 远景完成量没有同机占卡证据，快照复用与长窗口重算都不进项目页。
+    occ = {
+        h["id"]: [
+            r for r in ov_occ.get(h["id"], ())
+            if isinstance(r, dict) and not r.get("pool_plan") and r.get("st") != "far" and r.get("p") != proj.id
+            and (r.get("st") in ("run", "plan") or (r.get("t1") or 0) >= since)
+        ]
+        for h in vis_hosts
+    }
     ev_by_host, glob_evs = project_timeline_events(proj.id, ev_hosts, since, carry_since=carry_since)
     ev: dict[str, Any] = {"events": ev_by_host, "occ": occ, "colors": ov.get("colors") or {}}
     if who is None:

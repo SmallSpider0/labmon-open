@@ -1147,6 +1147,14 @@ def _pool_next_free_ts(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
     return int(math.ceil(min(cands))) if cands else None
 
 
+def _pool_far_end(pid: str, by_host: dict, t: float) -> float | None:
+    """只取能从桶唯一归到本池的项目。发布机可能在池外。"""
+    slot = pool_host_id(pid)
+    return max((end for plan in PV.far_plans(by_host.values())
+                for _, targets, end in plan.scoped_ends()
+                if targets == {slot} and end is not None and end > t), default=None)
+
+
 def _pool_drain_stats(
     pid: str, pcfg: dict, by_host: dict[str, dict], hviews: list[dict], t: float,
     *, regs: list[dict] | tuple[dict, ...] = (),
@@ -1157,7 +1165,7 @@ def _pool_drain_stats(
     向上取整严格晚于 t；仅作明细抽屉整体拥挤度参考，零泄露他人项目或任务明细。"""
     by_host = PV.by_host(by_host)
     online_ids = {str(h["id"]) for h in hviews if h.get("online") and not h.get("returned")}
-    max_t1: float | None = None
+    max_t1 = _pool_far_end(pid, by_host, t)
     drain_prep = False
     for hid in pcfg.get("hosts") or []:
         hid_s = str(hid)

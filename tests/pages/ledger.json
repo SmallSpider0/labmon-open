@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "total": 699,
+  "total": 700,
   "groups": {
     "announcements": {
       "domain": "全站公告横幅与管理抽屉",
@@ -48,7 +48,7 @@
     },
     "home": {
       "domain": "总览时间线模型、复用与单轮 KPI 去重",
-      "count": 3
+      "count": 4
     },
     "host": {
       "domain": "个人主机 CPU 配额、无卡中性态与徽章",
@@ -799,6 +799,11 @@
       "id": "home:c5d74dd876",
       "g": "home",
       "n": "#1938 单轮 render 仅计算 1 次 homeKpiData 且快照/语言/ACC.me 变更立即失效"
+    },
+    {
+      "id": "home:637461c729",
+      "g": "home",
+      "n": "#2169 总览接通 plan.aggregate 后端远景聚合条、物理机远景行、流式分窗与顶部真实总 ETA"
     },
     {
       "id": "host:f5408e5110",
