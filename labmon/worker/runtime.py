@@ -107,9 +107,9 @@ def forecast_block(pol, lane, active):
     limit = None if P.limit_exempt(rule, project) else rule.get("max_job_min")
     busy = {P.base_name(n) for n in active if n} if limit else set()
 
-    def blocked(job):
+    def blocked(job, reserve=True):
         code = P.job_block(pol, job, project, lane)
-        return code or canary_block(canary_key(job, limit, job.get("known_short")), busy, reserve=True)
+        return code or canary_block(canary_key(job, limit, job.get("known_short")), busy, reserve=reserve)
     return blocked
 
 

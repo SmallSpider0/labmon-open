@@ -3,6 +3,7 @@ import bisect
 import heapq
 import math
 from . import common as _C
+from . import forecast_frontier as _F
 from . import crash as _CR
 from . import pure as _P
 from . import runtime as _RT
@@ -65,7 +66,7 @@ def _sim_dead_deps(queues, ends, dead, dead_deps):
         return set(dead_deps)
     if not any((q.get("par") or 1) > 1 for q in queues or ()):
         return set()
-    has_dep = bool(dead) or any(x.get("deps") or x.get("deps_any") for q in queues or () for x in q.get("jobs") or ())
+    has_dep = bool(dead) or any(any(_F.dependency_rows(q.get("jobs") or ())) for q in queues or ())
     if not has_dep:
         return set()
     dep_idx = {k: "done" for k, v in (ends or {}).items() if v == 0}
@@ -110,10 +111,17 @@ class _LaneWindow:
     def __init__(self, q):
         self.q = q
         self.par = q.get("par") or 1
-        self.version = 0
+        self.version = self.dep_generation = 0
+        self.frontier = _F.LaneFrontier(q) if _F.FORECAST_FRONTIER else None
         self.ready, self.dk, self.pending = [], [], {}
         self.met = {}
         self.first_dead = None
+
+    def fill(self, stop):
+        """无依赖、无死行的区间直接登记原下标。"""
+        start = len(self.dk)
+        self.ready.extend(range(start, stop))
+        self.dk.extend([()] * (stop - start))
 
     def blocked(self):
         return min(self.pending) if self.pending else self.first_dead
@@ -125,18 +133,50 @@ class _DepWindows:
     def __init__(self, lanes, now, ends, dead, dset):
         self.t, self.ends, self.dead, self.dset = now, ends, dead, dset
         self.lanes, self.downstream, self.events = {}, {}, []
+        self.index = _F.DepBarrierIndex() if _F.FORECAST_FRONTIER else None
+        if self.index:
+            self.downstream = self.index.downstream
         self.seq = 0
         self.wake = None
         # 本轮待排上游只能由本轮放行写入完成时间，不能沿用上轮的排期。
         for q in lanes:
-            for job in q["jobs"]:
-                ends.pop((q["project"], job["name"]), None)
+            jobs = q["jobs"]
+            if ends:
+                names = jobs.names if isinstance(jobs, _F.LazyLaneView) else (job["name"] for job in jobs)
+                for name in names:
+                    ends.pop((q["project"], name), None)
             for name in q.get("_priv_nms") or ():
                 ends.pop((q["project"], name), None)
         for q in lanes:
-            self.lanes[q["key"]] = _LaneWindow(q)
-            for job in q["jobs"]:
-                self.add(q, job)
+            lane = self.lanes[q["key"]] = _LaneWindow(q)
+            jobs = q["jobs"]
+            if self.index and not dset and isinstance(jobs, _F.LazyLaneView):
+                for i in jobs.dependent:
+                    lane.fill(i)
+                    self.add(q, jobs[i])
+                lane.fill(len(jobs))
+            elif self.index and not dset and not any(_F.dependency_rows(jobs)):
+                lane.fill(len(jobs))
+            else:
+                for job in jobs:
+                    self.add(q, job)
+        if self.index:
+            # 后补的私有行按当时的终态登记，不能复用已消费过事件的旧屏障。
+            self.index.groups.clear()
+
+    def subscribe(self, keys, target, shared=False):
+        met = count = 0
+        for edge in keys:
+            end = _DP.dep_end((edge,), 0, self.ends, self.dead)
+            if end is not None and end <= self.t:
+                met = max(met, end)
+                continue
+            key = edge[:2]
+            if key not in self.downstream and self.ends.get(key) is not None:
+                self._event(key, self.ends[key])
+            self.downstream.setdefault(key, []).append((target, edge) if shared else target)
+            count += 1
+        return met, count
 
     def add(self, q, job):
         lane = self.lanes[q["key"]]
@@ -145,16 +185,15 @@ class _DepWindows:
         lane.dk.append(keys)
 
         def waiting(project, row):
-            for edge in keys:
-                end = _DP.dep_end((edge,), 0, self.ends, self.dead)
-                if end is not None and end <= self.t:
-                    lane.met[i] = max(lane.met.get(i, 0), end)
-                    continue
-                key = edge[:2]
-                if key not in self.downstream and self.ends.get(key) is not None:
-                    self._event(key, self.ends[key])
-                self.downstream.setdefault(key, []).append((lane, i))
-                lane.pending[i] = lane.pending.get(i, 0) + 1
+            if not keys:
+                return False
+            if self.index:
+                return self.index.wait(self, lane, i, keys)
+            met, count = self.subscribe(keys, (lane, i))
+            if count:
+                lane.pending[i] = count
+            else:
+                lane.met[i] = met
             return i in lane.pending
 
         ready, dead = _Q.pick_window_indices([i], q["jobs"], q["project"], lane.par, 1, self.dset, waiting=waiting)
@@ -186,6 +225,9 @@ class _DepWindows:
             at, _, key = heapq.heappop(self.events)
             if self.ends.get(key) != at:
                 continue
+            if self.index:
+                self.index.finish(self, key, at)
+                continue
             for lane, i in self.downstream.pop(key, ()):
                 if isinstance(self.ends[key], _DP.TimeoutEnd) and any(e[:2] == key and not e[2] for e in lane.dk[i]):
                     continue
@@ -209,10 +251,12 @@ class _DepWindows:
         waiting = set(syncing)
         todo, counts = list(waiting), {}
         while todo:
-            for w, i in self.downstream.get(todo.pop(), ()):
-                counts[w, i] = counts.get((w, i), 0) + 1
-                if counts[w, i] != w.pending[i]:
-                    continue
+            key = todo.pop()
+            for w, i in self.index.syncing(self.lanes, key, counts) if self.index else self.downstream.get(key, ()):
+                if not self.index:
+                    counts[w, i] = counts.get((w, i), 0) + 1
+                    if counts[w, i] != w.pending[i]:
+                        continue
                 job = w.q["jobs"][i]
                 pair = w.q["project"], job["name"]
                 if pair in waiting or pair in self.dset or not job.get("dur") or job.get("miss") or job.get("gang"):
@@ -303,7 +347,7 @@ class _SimRunner:
         self.ps_cache, self.ends_at, self.smemo = {}, [], {}
         self.sim_uacc = _S.DecayAcc(self.pol["hl"], now)
         self.sim_cacc = _S.DecayAcc(self.pol["hl"], now) if self.cuse0 is not None else None
-        self.dep_targets = _fluid_dep_targets(queues)
+        self.dep_targets = _fluid_dep_targets(_F.dependency_lanes(queues))
         self.fl_sig_memo, self.fl_seg, self.fl_fail = {}, {}, None
         self.t, self.prev_t, self.prev_contended = now, now, False
         self.push_fn, self.rest, self.first_tick = None, (), True
@@ -455,6 +499,7 @@ class _SimRunner:
         self.out.append(e)
         self.ends_at.append(e["t1"])
         window.ready.remove(r["_i"])
+        window.version += 1
         _ps_launch_hook(yj, r, cs, S["jobs"], t, e["t1"], None, self.ps_cache, self._sync_ps_sim)
         if book is not None and yj.get("_ps"):
             yj["_book"]["_ps_d0"] = float(yj["_ps"][2])
@@ -593,6 +638,9 @@ class _SimRunner:
             if done:
                 _refresh_parallel(S, S["jobs"], cur_t)
                 for y in done:
+                    lane = self.deps.lanes.get(y.get("lane") or y["key"])
+                    if lane and lane.frontier:
+                        lane.frontier.running_generation += 1
                     rt1 = _rel_t1(y)
                     if not y["hold"] and y["project"] and y["cards"] > 0 and rt1 is not None and rt1 > y["t0"]:
                         self.sim_uacc.add(y.get("_fair_key", y["project"]), y["cards"], y.get("_charge_t", y["t0"]), rt1, cur_t)
@@ -666,11 +714,13 @@ class _SimRunner:
                         push(e)
             win_par = par_q if (eff_gpar_empty and eff_wpar is not None) else (eff_wpar or par_q)
             limited = _P.job_policy(self.pol, q).get("max_job_min") or self.pol.get("job_limit_error")
-            if limited:
-                active = (y.get("name") for y in S["jobs"] if (y.get("lane") or y["key"]) == k)
-                blocked = _RT.forecast_block(self.pol, q, active)
-            win, _ = _Q.pick_window_indices(window.ready, q["jobs"], q["project"], par_q, win_par - busy.get(k, 0) - xb,
-                                             blocked=blocked if limited else None)
+            cap = win_par - busy.get(k, 0) - xb
+            active = (y.get("name") for y in S["jobs"] if (y.get("lane") or y["key"]) == k)
+            if window.frontier:
+                win = window.frontier.pick(window, par_q, cap, None, self.pol if limited else None, active)
+            else:
+                blocked = _RT.forecast_block(self.pol, q, active) if limited else None
+                win, _ = _Q.pick_window_indices(window.ready, q["jobs"], q["project"], par_q, cap, blocked=blocked)
             if win:
                 self.blocked.pop(k, None)
             base_rs = self.base_rs_map[k]
@@ -905,6 +955,7 @@ class _SimRunner:
                 self.out.append(e)
                 self.ends[(q["project"], r["name"])] = t1_j
                 self.deps.lanes[lid].ready.remove(idx_j)
+                self.deps.lanes[lid].version += 1
                 pr_l = dom_info[fl_spec[lid][0]][2]
                 if book is not None:
                     book.append(dict(e, **_S.acct_job(dict(r, key=rk, lane=lid, project=q["project"], cards=pr_l["cards"]), cs, t0_j, t1_j, S["cpu_cap"], _S.snap_ngpus(S))))
@@ -937,6 +988,7 @@ class _SimRunner:
                 self.ends_at.append(t1_j)
                 self.ends[(q["project"], r["name"])] = t1_j
                 self.deps.lanes[lid].ready.remove(idx_j)
+                self.deps.lanes[lid].version += 1
                 push(t1_j)
                 if self.cuse0 is not None and fl_cont and q["project"] and pr_l["cards"] > 0 and t_jump > max(t, t0_j):
                     self.sim_cacc.add(q["project"], pr_l["cards"], max(t, t0_j), t_jump, t_jump)
