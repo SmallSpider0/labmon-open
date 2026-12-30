@@ -2553,7 +2553,7 @@ function poolUserGpuBar(p, u) {
   legParts.push(`<span class="pbar-free-leg sm mut num">${esc(statTxt)}</span>`);
   return `<div class="pbar-box pool-slim-wrap">${segBar(poolClipSegs(segs), {cls: "bar pool-own-bar pool-slim-bar", tip: statTxt})}<div class="pbar-leg">${legParts.join("")}</div></div>`;
 }
-function poolUserSummaryGrid(p, u, now = D.generated) {
+function poolUserSummaryGridModel(p, u, now = D.generated) {
   const {totalGpus, freeGpus, schedFreeGpus, poolQueued, maxFree, hasStat, myGpus, myQueued, myWeight,
     deservedAll, deservedActive, activeW, contended, crankN, myCrank, myPuse, myLocalPuse, hlH, nextFreeTs, maxCardFreeMb} = u;
   // 格 1 顺位与衰减账面明细：新格式快照以本池 crank_n/my_stat 为唯一权威（严禁被权限裁剪后的 pools.length===1 误导回填全局顺位/进度）；
@@ -2565,15 +2565,13 @@ function poolUserSummaryGrid(p, u, now = D.generated) {
   const gMy = S ? mySchedGroup(S.projects || []) : [];
   const gPuse = gMy.length ? Number(gMy[0].puse || 0) : null;
   const gHl = S?.hl_h ?? 24;
-  let rkBadge = "";
-  let cuseTxt = "";
-  let cuseTip = "";
+  let rkBadge = "", cuseTxt = "", cuseTip = "";
   let fairSub = t(contended ? "admin.pool_sum_fair_con" : "admin.pool_sum_fair_solo", {scope: unitScope});
   if (shareMeta.pendingLike) {
     fairSub = t(`admin.pool_sum_share_${shareMeta.state}`);
   } else if (hasPoolScope) {
     if (myCrank != null && crankN >= 2) {
-      rkBadge = ` ${fairRankBadge(myCrank, crankN, myPuse ?? 0, myWeight, hlH, {prefix: t("admin.pool_sum_rk_pfx"), scopeLabel: unitScope})}`;
+      rkBadge = fairRankBadge(myCrank, crankN, myPuse ?? 0, myWeight, hlH, {prefix: t("admin.pool_sum_rk_pfx"), scopeLabel: unitScope});
     }
     if (myPuse != null) {
       if (shareMeta.state === "active" && myLocalPuse != null) {
@@ -2584,69 +2582,74 @@ function poolUserSummaryGrid(p, u, now = D.generated) {
         cuseTip = t("admin.pool_sum_cuse_tip");
       }
     }
-    if (contended) {
-      fairSub = t(myCrank === 1 ? "admin.pool_sum_fair_con_first" : "admin.pool_sum_fair_con", {scope: unitScope});
-    } else if (myPuse != null && myPuse > 0.005) {
-      fairSub = t("admin.pool_sum_fair_solo_decay", {scope: unitScope});
-    }
+    if (contended) fairSub = t(myCrank === 1 ? "admin.pool_sum_fair_con_first" : "admin.pool_sum_fair_con", {scope: unitScope});
+    else if (myPuse != null && myPuse > 0.005) fairSub = t("admin.pool_sum_fair_solo_decay", {scope: unitScope});
   } else if (S && !p.sharedHost) {
     if (gMy.length) {
-      const sf = schedFairRanks();
-      const gRk = sf.ranks.get(pkOf(gMy[0]));
+      const sf = schedFairRanks(), gRk = sf.ranks.get(pkOf(gMy[0]));
       if (gRk != null && sf.total >= 2) {
-        rkBadge = ` ${fairRankBadge(gRk, sf.total, gPuse ?? 0, pwOf(gMy[0]), gHl, {prefix: t("admin.pool_sum_grk_pfx"), scopeLabel: t("admin.pool_scope_global")})}`;
+        rkBadge = fairRankBadge(gRk, sf.total, gPuse ?? 0, pwOf(gMy[0]), gHl, {prefix: t("admin.pool_sum_grk_pfx"), scopeLabel: t("admin.pool_scope_global")});
       }
     }
-    if (gPuse != null) {
-      cuseTxt = t("admin.pool_sum_gcuse", {u: g1(gPuse), hl: wtxt(gHl)});
-    }
-    const csu = S.cuse_sum ?? 0;
-    const {ctotW} = schedOn();
+    if (gPuse != null) cuseTxt = t("admin.pool_sum_gcuse", {u: g1(gPuse), hl: wtxt(gHl)});
+    const csu = S.cuse_sum ?? 0, {ctotW} = schedOn();
     if (csu >= CUSE_MIN_BASE && gMy.length && ctotW > 0) {
       const uPct = 100 * (gMy[0].puse || 0) / csu, dPct = 100 * pwOf(gMy[0]) / ctotW;
       fairSub = t(uPct < dPct - 5 ? "admin.pool_sum_gfair_low" : uPct > dPct + 5 ? "admin.pool_sum_gfair_high" : "admin.pool_sum_gfair_ok");
-    } else if (!contended && S.contended) {
-      fairSub = t("admin.pool_sum_gfair_other");
-    }
+    } else if (!contended && S.contended) fairSub = t("admin.pool_sum_gfair_other");
   }
-  const occSub = [cuseTxt, fairSub].filter(Boolean).join(" · ");
   const hasMultiCard = (p.gpu_specs || []).some(x => x.gpus > 1) || (p.hosts || []).some(h => h.gpus > 1);
   const drainOnly = totalGpus > 0 && schedFreeGpus === 0 && freeGpus > 0;
-  const runVal = totalGpus <= 0 ? esc(t("admin.pool_sum_run_none")) : drainOnly ? esc(t("admin.pool_sum_run_zero")) : esc(t("admin.pool_free_plain", {free: schedFreeGpus}));
+  const runVal = totalGpus <= 0 ? t("admin.pool_sum_run_none") : drainOnly ? t("admin.pool_sum_run_zero") : t("admin.pool_free_plain", {free: schedFreeGpus});
   const shareableGib = schedFreeGpus === 0 && maxCardFreeMb != null && maxCardFreeMb >= 1024 ? Math.floor(maxCardFreeMb / 1024) : 0;
-  const runBadge = totalGpus <= 0
-    ? `<span class="badge b-mute">${esc(t("admin.pool_sum_badge_no_host"))}</span>`
-    : schedFreeGpus > 0
-      ? `<span class="badge b-ok">${esc(t("admin.pool_sum_badge_ready"))}</span>`
-      : drainOnly
-        ? `<span class="badge b-warn">${esc(t("admin.pool_sum_badge_drain"))}</span>`
-        : `<span class="badge b-warn">${esc(t("admin.pool_sum_badge_full_q"))}</span>`
-          + (shareableGib > 0 ? ` <span class="badge b-ok num" ${tip(t("admin.pool_sum_share_tip", {gb: floorGibText(maxCardFreeMb)}))}>${esc(t("admin.pool_sum_max_free_chip", {gb: shareableGib}))}</span>` : "");
+  const runBadge = totalGpus <= 0 ? `<span class="badge b-mute">${esc(t("admin.pool_sum_badge_no_host"))}</span>`
+    : schedFreeGpus > 0 ? `<span class="badge b-ok">${esc(t("admin.pool_sum_badge_ready"))}</span>`
+    : drainOnly ? `<span class="badge b-warn">${esc(t("admin.pool_sum_badge_drain"))}</span>`
+    : `<span class="badge b-warn">${esc(t("admin.pool_sum_badge_full_q"))}</span>`
+      + (shareableGib > 0 ? ` <span class="badge b-ok num" ${tip(t("admin.pool_sum_share_tip", {gb: floorGibText(maxCardFreeMb)}))}>${esc(t("admin.pool_sum_max_free_chip", {gb: shareableGib}))}</span>` : "");
   const runSubParts = [];
-  if (schedFreeGpus === 0 && totalGpus > 0 && nextFreeTs && nextFreeTs > now) {
-    runSubParts.push(t("admin.pool_sum_next_free", {dur: dur(nextFreeTs - now)}));
-  }
+  if (schedFreeGpus === 0 && totalGpus > 0 && nextFreeTs && nextFreeTs > now) runSubParts.push(t("admin.pool_sum_next_free", {dur: dur(nextFreeTs - now)}));
   if (hasMultiCard && schedFreeGpus > 0) runSubParts.push(t("admin.pool_sum_max_contig", {n: maxFree}));
   if (freeGpus > schedFreeGpus) runSubParts.push(t("admin.pool_sum_extra_drain", {n: freeGpus - schedFreeGpus}));
   runSubParts.push(t(p.sharedHost ? "admin.pool_sum_q_host" : "admin.pool_sum_q_pool", {n: poolQueued}));
   const jointEl = poolJointEligible(p);
   if (jointEl > 0) runSubParts.push(t("admin.pool_q_joint_cnt", {n: jointEl}));
-  if (schedFreeGpus > 0 && maxCardFreeMb != null && maxCardFreeMb >= 1024) {
-    runSubParts.push(t("admin.pool_sum_max_free_chip", {gb: Math.floor(maxCardFreeMb / 1024)}));
-  }
+  if (schedFreeGpus > 0 && maxCardFreeMb != null && maxCardFreeMb >= 1024) runSubParts.push(t("admin.pool_sum_max_free_chip", {gb: Math.floor(maxCardFreeMb / 1024)}));
   const showAct = hasStat && deservedActive != null && deservedAll != null && activeW > 0 && Math.abs(deservedActive - deservedAll) >= 0.1 && deservedActive < totalGpus;
-  const burstSub = !hasStat
-    ? t("admin.pool_sum_burst_pending")
+  const burstSub = !hasStat ? t("admin.pool_sum_burst_pending")
     : (showAct ? t("admin.pool_sum_burst_active", {des: gpuNum(deservedActive)}) : "")
       + (totalGpus > 0 ? t(p.sharedHost ? "admin.pool_sum_burst_host" : "admin.pool_sum_burst_pool", {tot: totalGpus}) : t("admin.pool_sum_no_gpu"));
-  const wNote = hasStat && Math.abs(myWeight - 1) > 1e-6 ? ` <span class="badge b-ok num">×${wtxt(myWeight)}</span>` : "";
-  const occVal = hasStat ? esc(t("admin.pool_sum_occ_val", {used: gpuNum(myGpus), q: myQueued})) : esc(t("admin.pool_sum_occ_pending"));
-  const desVal = hasStat ? esc(t("admin.pool_sum_des_val", {des: gpuNum(deservedAll)})) : "—";
-  return `<div class="pool-my-grid" aria-label="${esc(t("admin.pool_sum_aria"))}">
-    <div class="pmy-card"><div class="pmy-k"><span ${tip(poolOccScopeTip(p))}>${esc(t("admin.pool_sum_k_occ"))}</span>${wNote}${rkBadge}</div><div class="pmy-v num">${occVal}</div><div class="pmy-s" ${cuseTxt ? tip(cuseTip || t("admin.pool_sum_cuse_tip")) : ""}>${esc(occSub)}</div></div>
-    <div class="pmy-card"><div class="pmy-k">${esc(t("admin.pool_sum_k_run"))}</div><div class="pmy-v num">${runVal} ${runBadge}</div><div class="pmy-s num">${esc(runSubParts.join(" · "))}</div></div>
-    <div class="pmy-card"><div class="pmy-k">${esc(t("admin.pool_sum_k_des"))}</div><div class="pmy-v num">${desVal}</div><div class="pmy-s">${esc(burstSub)}</div></div>
-  </div>`;
+  const wBadge = hasStat && Math.abs(myWeight - 1) > 1e-6 ? `<span class="badge b-ok num">×${wtxt(myWeight)}</span>` : "";
+  const occBadges = [wBadge, rkBadge].filter(Boolean).join(" ");
+  return {
+    ariaLabel: t("admin.pool_sum_aria"),
+    cards: [
+      {
+        key: "occ", label: t("admin.pool_sum_k_occ"), labelTip: poolOccScopeTip(p),
+        labelBadgesHtml: occBadges ? ` ${occBadges}` : "",
+        valueText: hasStat ? t("admin.pool_sum_occ_val", {used: gpuNum(myGpus), q: myQueued}) : t("admin.pool_sum_occ_pending"),
+        valueBadgesHtml: "", subText: [cuseTxt, fairSub].filter(Boolean).join(" · "),
+        subTip: cuseTxt ? (cuseTip || t("admin.pool_sum_cuse_tip")) : "", numValue: true, numSub: false,
+      },
+      {
+        key: "run", label: t("admin.pool_sum_k_run"), labelTip: "", labelBadgesHtml: "",
+        valueText: runVal, valueBadgesHtml: runBadge, subText: runSubParts.join(" · "),
+        subTip: "", numValue: true, numSub: true,
+      },
+      {
+        key: "des", label: t("admin.pool_sum_k_des"), labelTip: "", labelBadgesHtml: "",
+        valueText: hasStat ? t("admin.pool_sum_des_val", {des: gpuNum(deservedAll)}) : "—",
+        valueBadgesHtml: "", subText: burstSub, subTip: "", numValue: true, numSub: false,
+      },
+    ],
+  };
+}
+function poolUserSummaryGridFromModel(m) {
+  const cards = m.cards.map(c => `<div class="pmy-card"><div class="pmy-k"><span${c.labelTip ? " " + tip(c.labelTip) : ""}>${esc(c.label)}</span>${c.labelBadgesHtml}</div><div class="pmy-v${c.numValue ? " num" : ""}">${esc(c.valueText)}${c.valueBadgesHtml ? " " + c.valueBadgesHtml : ""}</div><div class="pmy-s${c.numSub ? " num" : ""}"${c.subTip ? " " + tip(c.subTip) : ""}>${esc(c.subText)}</div></div>`).join("");
+  return `<div class="pool-my-grid" aria-label="${esc(m.ariaLabel)}">${cards}</div>`;
+}
+function poolUserSummaryGrid(p, u, now = D.generated) {
+  return poolUserSummaryGridFromModel(poolUserSummaryGridModel(p, u, now));
 }
 // 池的共享队列一句话（#581、#671，pool.queue_text 同一说法）：共享清单几条、认领中几行、借来的卡、积压几行
 function poolQueueText(p) {
@@ -2662,24 +2665,13 @@ function poolQueueFilterSet(pid, val) {
   POOL_Q_FILTER[pid] = (val === "local" || val === "joint") ? val : "all";
   render(false);
 }
-function poolDetails(p, hostsById, racksRaw, candHtml) {
-  const rfKey = `racks:${p.id}`;
-  const racksHtml = poolFoldSec({
-    attrs: ` data-pfold="${esc(rfKey)}"`,
-    open: poolRacksIsOpen(p.id),
-    title: t("admin.pool_racks_title"),
-    metaHtml: `<span class="sm mut num">${esc(t("admin.pool_racks_meta", {on: p.online, tot: p.total, gpus: p.gpus, free: p.free_gpus}))}</span>`,
-    bodyHtml: racksRaw,
-  });
-  const q = p.queue || {};
-  const pqv = poolQueueView(p);
+function poolDetailsQueueModel(p, hostsById) {
+  const q = p.queue || {}, pqv = poolQueueView(p);
   if (pqv.needSync) syncPoolQueueMore(p.id);
-  const qItems = pqv.items;
-  const qTotal = pqv.total;
+  const qItems = pqv.items, qTotal = pqv.total;
   const qOther = qItems.filter(isOtherJob).length, qOwn = qItems.length - qOther;
   const qTrunc = !!(pqv.hasMore || qTotal > qItems.length);
-  const localCnt = poolQueuedTotal(p);
-  const jointEl = poolJointEligible(p);
+  const localCnt = poolQueuedTotal(p), jointEl = poolJointEligible(p);
   const hasJoint = jointEl > 0 || qItems.some(isJointQueueRow);
   const curFilt = hasJoint ? (POOL_Q_FILTER[p.id] || "all") : "all";
   if (!hasJoint && POOL_Q_FILTER[p.id]) delete POOL_Q_FILTER[p.id];
@@ -2688,44 +2680,86 @@ function poolDetails(p, hostsById, racksRaw, candHtml) {
   const qCntText = qOther > 0
     ? (qTrunc ? t("admin.pool_q_cnt_split_trunc", {tot: qTotal, shown: qItems.length, own: qOwn, other: qOther}) : t("admin.pool_q_cnt_split", {tot: qTotal, own: qOwn, other: qOther}))
     : (qTrunc ? t("admin.pool_q_cnt_trunc", {tot: qTotal, shown: qItems.length}) : t("admin.pool_q_cnt", {tot: qTotal}));
-  let cntBadges = `<span class="badge b-mute pq-cnt num">${esc(qCntText)}</span>`;
+  let queueBadgesHtml = `<span class="badge b-mute pq-cnt num">${esc(qCntText)}</span>`;
   if (hasJoint) {
     const jw = Number.isFinite(Number(q.joint_waiting)) && Number(q.joint_waiting) > 0 ? Math.floor(Number(q.joint_waiting)) : 0;
     const jTip = t("admin.pool_q_joint_tip", {wait: jw > 0 ? t("admin.pool_q_joint_wait_sfx", {n: jw}) : ""});
-    cntBadges = `<span class="badge b-mute pq-cnt num" data-pq-local="${localCnt}">${esc(t("admin.pool_q_local_cnt", {n: localCnt}))}</span>`
+    queueBadgesHtml = `<span class="badge b-mute pq-cnt num" data-pq-local="${localCnt}">${esc(t("admin.pool_q_local_cnt", {n: localCnt}))}</span>`
       + `<span class="badge b-acc pq-cnt num" data-pq-joint="${jointEl}" ${tip(jTip)}>${esc(t("admin.pool_q_joint_cnt", {n: jointEl}))}</span>`
       + (qTrunc ? `<span class="sm mut num">${esc(t("admin.pool_q_trunc_loaded", {shown: qItems.length, tot: qTotal}))}</span>` : "");
   }
-  const filtSeg = hasJoint
-    ? `<div class="seg pq-seg" role="group" aria-label="${esc(t("admin.pool_q_filter_aria"))}">`
-      + [["all", "admin.pool_q_filter_all"], ["local", "admin.pool_q_filter_local"], ["joint", "admin.pool_q_filter_joint"]].map(([k, lk]) =>
-        `<button type="button" data-pqf="${k}" data-pid="${esc(p.id)}" class="${curFilt === k ? "on" : ""}" aria-pressed="${curFilt === k ? "true" : "false"}">${esc(t(lk))}</button>`
-      ).join("") + `</div>`
-    : "";
-  let queueHtml = "";
+  const queueFilters = hasJoint
+    ? [["all", "admin.pool_q_filter_all"], ["local", "admin.pool_q_filter_local"], ["joint", "admin.pool_q_filter_joint"]].map(([key, lk]) => ({key, label: t(lk)}))
+    : [];
+  if (!qItems.length && !hasJoint) {
+    const fallbackEmptyHtml = q.lists || q.backlog
+      ? esc(t("admin.pool_q_empty_with_lists", {text: poolQueueText({queue: q})}))
+      : t("admin.pool_q_empty_none", {host: `<code>${esc(p.host_id)}</code>`});
+    return {showQueueSection: false, queueHeading: "", queueBadgesHtml: "", queueSummary: "", queueFilter: "all", queueFilterAria: "", queueFilters: [], queueBodyHtml: "", queueEmptyText: "", queueLoadMore: null, fallbackEmptyHtml};
+  }
+  let queueBodyHtml = "", queueEmptyText = "", queueLoadMore = null;
   if (qItems.length) {
-    const qMeta = qTrunc ? {truncatedPools: [{id: p.id, label: p.label || p.id, shown: qItems.length, total: qTotal, canLoadMore: true, loading: pqv.loading, err: pqv.err}]} : null;
-    const hd = `<div class="pq-hd"><span class="sub" style="margin:0">${esc(t("admin.pool_queued_hd"))}</span>${cntBadges}${filtSeg}<span class="sp"></span><span class="sm mut">${esc(poolQueueText({queue: q}))}</span></div>`;
     if (shownItems.length) {
+      const qMeta = qTrunc ? {truncatedPools: [{id: p.id, label: p.label || p.id, shown: qItems.length, total: qTotal, canLoadMore: true, loading: pqv.loading, err: pqv.err}]} : null;
       const kp = curFilt === "all" ? "pq:" + p.id : `pq:${p.id}:${curFilt}`;
       const qRows = shownItems.map(item => ({...item, h: item.host ? (hostsById.get(item.host) || {id: item.host, label: item.host}) : null, pool_id: p.id, pool_label: p.label}));
-      queueHtml = `<div class="pq-sec">${hd}`
-        + waitingTable(qRows, true, {fold: true, limit: 5, keyPrefix: kp, flat: true, poolRank: true, waitMeta: qMeta}) + `</div>`;
+      queueBodyHtml = waitingTable(qRows, true, {fold: true, limit: 5, keyPrefix: kp, flat: true, poolRank: true, waitMeta: qMeta});
     } else {
       const kLbl = t(curFilt === "local" ? "admin.pool_q_filter_local" : "admin.pool_q_filter_joint");
-      const moreBtn = qTrunc && LIVE
-        ? `${esc(t("admin.pool_q_filter_empty_more", {shown: qItems.length, tot: qTotal, kind: kLbl}))}<button class="lnk" type="button" data-pqmore="${esc(p.id)}" data-pqkey="${esc(`pq:${p.id}:${curFilt}`)}">${esc(pqv.loading ? t("admin.pool_q_filter_load_more") + "…" : t("admin.pool_q_filter_load_more"))}</button>`
-        : esc(t("admin.pool_q_filter_empty", {kind: kLbl}));
-      queueHtml = `<div class="pq-sec">${hd}<div class="pq-empty sm mut">${moreBtn}</div></div>`;
+      if (qTrunc && LIVE) {
+        queueEmptyText = t("admin.pool_q_filter_empty_more", {shown: qItems.length, tot: qTotal, kind: kLbl});
+        queueLoadMore = {pid: p.id, key: `pq:${p.id}:${curFilt}`, label: pqv.loading ? t("admin.pool_q_filter_load_more") + "…" : t("admin.pool_q_filter_load_more")};
+      } else {
+        queueEmptyText = t("admin.pool_q_filter_empty", {kind: kLbl});
+      }
     }
-  } else if (hasJoint) {
-    queueHtml = `<div class="pq-sec"><div class="pq-hd"><span class="sub" style="margin:0">${esc(t("admin.pool_queued_hd"))}</span>${cntBadges}${filtSeg}<span class="sp"></span><span class="sm mut">${esc(poolQueueText({queue: q}))}</span></div></div>`;
-  } else if (q.lists || q.backlog) {
-    queueHtml = `<div class="pq-empty sm mut">${esc(t("admin.pool_q_empty_with_lists", {text: poolQueueText({queue: q})}))}</div>`;
-  } else {
-    queueHtml = `<div class="pq-empty sm mut">${t("admin.pool_q_empty_none", {host: `<code>${esc(p.host_id)}</code>`})}</div>`;
   }
-  return queueHtml + racksHtml + candHtml;
+  return {
+    showQueueSection: true, queueHeading: t("admin.pool_queued_hd"), queueBadgesHtml,
+    queueSummary: poolQueueText({queue: q}), queueFilter: curFilt,
+    queueFilterAria: t("admin.pool_q_filter_aria"), queueFilters,
+    queueBodyHtml, queueEmptyText, queueLoadMore, fallbackEmptyHtml: "",
+  };
+}
+function poolDetailsModel(p, hostsById, racksRaw, candHtml) {
+  return {
+    mode: "public", sharedHtml: "",
+    ...poolDetailsQueueModel(p, hostsById),
+    racksFoldKey: `racks:${p.id}`,
+    racksOpen: poolRacksIsOpen(p.id),
+    racksTitle: t("admin.pool_racks_title"),
+    racksMeta: t("admin.pool_racks_meta", {on: p.online, tot: p.total, gpus: p.gpus, free: p.free_gpus}),
+    racksBodyHtml: racksRaw,
+    candHtml,
+  };
+}
+function poolDetailsFromModel(d) {
+  if (d.mode === "shared") return d.sharedHtml;
+  const racksHtml = poolFoldSec({
+    attrs: ` data-pfold="${esc(d.racksFoldKey)}"`, open: d.racksOpen,
+    title: d.racksTitle, metaHtml: `<span class="sm mut num">${esc(d.racksMeta)}</span>`,
+    bodyHtml: d.racksBodyHtml,
+  });
+  let queueHtml = "";
+  if (d.showQueueSection) {
+    const filtSeg = d.queueFilters.length
+      ? `<div class="seg pq-seg" role="group" aria-label="${esc(d.queueFilterAria)}">`
+        + d.queueFilters.map(o => `<button type="button" data-pqf="${esc(o.key)}" data-pid="${esc(d.poolId || "")}" class="${d.queueFilter === o.key ? "on" : ""}" aria-pressed="${d.queueFilter === o.key ? "true" : "false"}">${esc(o.label)}</button>`).join("")
+        + `</div>`
+      : "";
+    const hd = `<div class="pq-hd"><span class="sub" style="margin:0">${esc(d.queueHeading)}</span>${d.queueBadgesHtml}${filtSeg}<span class="sp"></span><span class="sm mut">${esc(d.queueSummary)}</span></div>`;
+    const body = d.queueBodyHtml ? d.queueBodyHtml
+      : (d.queueEmptyText || d.queueLoadMore)
+        ? `<div class="pq-empty sm mut">${esc(d.queueEmptyText)}${d.queueLoadMore ? `<button class="lnk" type="button" data-pqmore="${esc(d.queueLoadMore.pid)}" data-pqkey="${esc(d.queueLoadMore.key)}">${esc(d.queueLoadMore.label)}</button>` : ""}</div>`
+        : "";
+    queueHtml = `<div class="pq-sec">${hd}${body}</div>`;
+  } else if (d.fallbackEmptyHtml) {
+    queueHtml = `<div class="pq-empty sm mut">${d.fallbackEmptyHtml}</div>`;
+  }
+  return queueHtml + racksHtml + d.candHtml;
+}
+function poolDetails(p, hostsById, racksRaw, candHtml) {
+  return poolDetailsFromModel({...poolDetailsModel(p, hostsById, racksRaw, candHtml), poolId: p.id});
 }
 
 function sharedHostTasks(h, online) {
@@ -2749,14 +2783,38 @@ function sharedHostTasks(h, online) {
   return parts.join("");
 }
 
-function poolCard(p, hostsById, adminView, now, {candHtml = ""} = {}) {
+function poolCardTagsHtml(p, host, hostsById, adminView) {
+  const specs = !host && Array.isArray(p.gpu_specs) ? p.gpu_specs : [];
+  const modelTxt = poolGpuModelText(p, hostsById);
+  const maxFreeMb = poolMaxCardFreeMb(p), maxTotMb = poolMaxCardTotalMb(p, hostsById);
+  const modelChip = modelTxt ? `<span class="badge b-mute tag-sm num" ${tip(t("admin.pool_model_chip_tip", {model: modelTxt}))}>${esc(modelTxt)}</span>` : "";
+  const isPartialMax = maxFreeMb != null && maxFreeMb >= 1024 && maxTotMb > 0 && maxFreeMb < maxTotMb - 1024;
+  const maxFreeMemChip = maxFreeMb != null && maxFreeMb >= 1024
+    ? `<span class="badge ${isPartialMax ? "b-ok" : "b-mute"} tag-sm num" ${tip(t("admin.pool_max_mem_tip", {gb: floorGibText(maxFreeMb)}))}>${esc(t("admin.pool_sum_max_free_chip", {gb: Math.floor(maxFreeMb / 1024)}))}</span>` : "";
+  const specChips = specs.map(sp => {
+    const notes = [];
+    if (sp.drain > 0) notes.push(t("admin.pool_spec_drain_n", {n: sp.drain}));
+    if (sp.offline > 0) notes.push(t("admin.pool_spec_offline_n", {n: sp.offline}));
+    const tail = notes.length ? (langResolved() === "en" ? ` (${notes.join(" · ")})` : `（${notes.join("·")}）`) : "";
+    const tipTxt = t("admin.pool_spec_tip", {
+      gpus: sp.gpus, tot: sp.total, sched: sp.sched,
+      drain: sp.drain ? t("admin.pool_spec_tip_drain", {n: sp.drain}) : "",
+      off: sp.offline ? t("admin.pool_spec_tip_off", {n: sp.offline}) : "", maxFree: sp.max_free,
+    });
+    return `<span class="badge ${sp.sched === 0 ? "b-warn" : "b-mute"} tag-sm num" ${tip(tipTxt)}>${esc(t("admin.pool_spec_chip", {tot: sp.total, gpus: sp.gpus, tail}))}</span>`;
+  }).join(" ");
+  const priTag = !host && !p.owner && p.admin_priority ? `<span class="badge b-info tag-sm" data-pool-pri="1" ${tip(t("member.pool_pri_badge_tip"))}>${esc(t("member.pool_pri_badge"))}</span>` : "";
+  const shareTag = !host && !p.owner ? poolShareMeta(p, adminView).badgeHtml : "";
+  const limitTag = !host && !p.owner ? poolJobLimitBadge(p) : "";
+  const roPoolBadge = !host && isAdminRoPool(p) ? `<span class="badge b-mute tag-sm" data-pool-ro="1">${esc(t("admin.pool_private_ro_badge"))}</span>` : "";
+  return [priTag, shareTag, limitTag, roPoolBadge, modelChip, specChips, maxFreeMemChip].filter(Boolean).join("");
+}
+function poolCardModel(p, hostsById, adminView, now, {candHtml = ""} = {}) {
   const host = p.sharedHost;
   const rawMembers = Array.isArray(p.members) ? p.members : (host && p.all_users ? ["*"] : null);
   const memLabel = Array.isArray(rawMembers)
     ? (rawMembers.includes("*") ? t("admin.pool_mem_all") : (rawMembers.map(m => poolAccountLabel(m, p)).join(t("member.sh_sep_comma")) || t("admin.pool_mem_admin_only")))
     : "";
-  const memTag = adminView && Array.isArray(rawMembers)
-    ? `<span class="sm mut pool-mem-tag">${esc(t("admin.pool_mem_tag", {list: memLabel}))}</span>` : "";
   const modeTag = p.exclusive
     ? `<span class="badge b-mute" ${tip(t("admin.pool_mode_excl_tip"))}>${esc(t("member.sh_st_excl"))}</span>`
     : `<span class="badge b-ok" ${tip(t("admin.pool_mode_open_tip"))}>${esc(t("member.home_pool_open"))}</span>`;
@@ -2772,8 +2830,7 @@ function poolCard(p, hostsById, adminView, now, {candHtml = ""} = {}) {
   const gfOpts = host ? [] : poolGpuModelOptions(p, hostsById);
   const gfActive = host ? "" : poolActiveGpuFilter(p, gfOpts, adminView);
   const hostEntries = host ? [] : (p.hosts || []).map(h => {
-    const eh = hostsById.get(h.id);
-    const cards = cardsByHost.get(h.id);
+    const eh = hostsById.get(h.id), cards = cardsByHost.get(h.id);
     return {h, eh, cards, match: poolHostMatchesGpuFilter(h, eh, cards, gfActive)};
   });
   const shownEntries = gfActive ? hostEntries.filter(x => x.match.matched) : hostEntries;
@@ -2783,75 +2840,57 @@ function poolCard(p, hostsById, adminView, now, {candHtml = ""} = {}) {
       ? `<div class="pracks">${shownEntries.map(x => poolRackCard(x.h, x.eh, x.cards, cpuByHost.get(x.h.id), memByHost.get(x.h.id), adminView, now, gfActive ? x.match : null)).join("")}</div>`
       : `<div class="empty">${esc(t("admin.pool_gf_empty"))} <button type="button" class="btn mini-btn" data-pool-gf="" data-pid="${esc(p.id)}">${esc(t("admin.pool_gf_reset"))}</button></div>`)
     : `<div class="empty">${esc(t("admin.pool_no_hosts_cfg"))}</div>`;
-  let slimBarHtml = "", leftBodyHtml = "";
+  let slimBarHtml = "", userSummary = null, leftRestHtml = "";
   if (adminView) {
     const admInfo = poolAdminViewData(p);
     slimBarHtml = poolAdminGpuBar(p, admInfo);
-    leftBodyHtml = poolMemberRankings(p, admInfo) + resBarsHtml;
+    leftRestHtml = poolMemberRankings(p, admInfo) + resBarsHtml;
   } else {
     const usrInfo = poolUserViewData(p, hostsById);
     slimBarHtml = poolUserGpuBar(p, usrInfo);
-    leftBodyHtml = (!host || usrInfo.hasStat ? poolUserSummaryGrid(p, usrInfo, now) : "")
-      + poolMemberRankings(p, usrInfo, {memberView: true}) + resBarsHtml;
+    if (!host || usrInfo.hasStat) userSummary = poolUserSummaryGridModel(p, usrInfo, now);
+    leftRestHtml = poolMemberRankings(p, usrInfo, {memberView: true}) + resBarsHtml;
   }
-  const rightHistHtml = poolHistPanel(p, adminView);
-  const bottom = host ? sharedHostTasks(host, p.online) : poolDetails(p, hostsById, racksRaw, candHtml);
-  const specs = !host && Array.isArray(p.gpu_specs) ? p.gpu_specs : [];
-  const modelTxt = poolGpuModelText(p, hostsById);
-  const maxFreeMb = poolMaxCardFreeMb(p);
-  const maxTotMb = poolMaxCardTotalMb(p, hostsById);
-  const modelChip = modelTxt
-    ? `<span class="badge b-mute tag-sm num" ${tip(t("admin.pool_model_chip_tip", {model: modelTxt}))}>${esc(modelTxt)}</span>` : "";
-  const isPartialMax = maxFreeMb != null && maxFreeMb >= 1024 && maxTotMb > 0 && maxFreeMb < maxTotMb - 1024;
-  const maxFreeMemChip = maxFreeMb != null && maxFreeMb >= 1024
-    ? `<span class="badge ${isPartialMax ? "b-ok" : "b-mute"} tag-sm num" ${tip(t("admin.pool_max_mem_tip", {gb: floorGibText(maxFreeMb)}))}>${esc(t("admin.pool_sum_max_free_chip", {gb: Math.floor(maxFreeMb / 1024)}))}</span>` : "";
-  const specChips = specs.length ? specs.map(sp => {
-    const notes = [];
-    if (sp.drain > 0) notes.push(t("admin.pool_spec_drain_n", {n: sp.drain}));
-    if (sp.offline > 0) notes.push(t("admin.pool_spec_offline_n", {n: sp.offline}));
-    const tail = notes.length ? (langResolved() === "en" ? ` (${notes.join(" · ")})` : `（${notes.join("·")}）`) : "";
-    const tipTxt = t("admin.pool_spec_tip", {
-      gpus: sp.gpus, tot: sp.total, sched: sp.sched,
-      drain: sp.drain ? t("admin.pool_spec_tip_drain", {n: sp.drain}) : "",
-      off: sp.offline ? t("admin.pool_spec_tip_off", {n: sp.offline}) : "",
-      maxFree: sp.max_free,
-    });
-    return `<span class="badge ${sp.sched === 0 ? "b-warn" : "b-mute"} tag-sm num" ${tip(tipTxt)}>${esc(t("admin.pool_spec_chip", {tot: sp.total, gpus: sp.gpus, tail}))}</span>`;
-  }).join(" ") : "";
-  const u24Html = poolUtil24h(p, wd);
-  const schedFreeN = poolSchedFreeGpus(p);
-  const topRightStat = t("admin.pool_top_stat", {on: p.online, tot: p.total, free: schedFreeN, gpus: p.gpus});
-  const kind = host ? `${copyIdCode(host.id, "sm")}<span class="badge b-mute">${esc(t("admin.pool_kind_shared"))}</span>${hostMaintBadge(host, now, {compact: true})}`
-    : `${copyIdCode(p.host_id, "sm")}${modeTag}`;
-  const priTag = !host && !p.owner && p.admin_priority
-    ? `<span class="badge b-info tag-sm" data-pool-pri="1" ${tip(t("member.pool_pri_badge_tip"))}>${esc(t("member.pool_pri_badge"))}</span>` : "";
-  const shareTag = !host && !p.owner ? poolShareMeta(p, adminView).badgeHtml : "";
-  const limitTag = !host && !p.owner ? poolJobLimitBadge(p) : "";
-  const hostMaintHtml = host ? hostMaintBanner(host, now) : "";
-  const roPool = !host && isReadonlyPool(p);
-  const admRoPool = !host && isAdminRoPool(p);
-  const roPoolBadge = admRoPool ? `<span class="badge b-mute tag-sm" data-pool-ro="1">${esc(t("admin.pool_private_ro_badge"))}</span>` : "";
-  const roPoolNote = admRoPool ? `<div class="lanbar ro-notice" style="margin:8px 14px 0" data-pool-ro-note="1">${esc(t("admin.pool_private_ro_note"))}</div>` : "";
-  const action = host
-    ? `<span class="pool-host-actions">${poolEditBtn(p.id, host, p)}<a class="pool-host-link sm" href="${esc(DH.host(host.id))}" data-drw="${esc(DH.host(host.id))}">${esc(t("member.home_kpi_host_detail_btn"))}</a></span>`
-    : roPool ? "" : `<span class="pool-host-actions">${poolEditBtn(p.id, null, p)}</span>`;
-  return `<div class="card pool-card${adminView ? " pool-adm" : " pool-usr"}" id="board-${esc(p.id)}">
+  const details = host
+    ? {mode: "shared", sharedHtml: sharedHostTasks(host, p.online), showQueueSection: false, queueHeading: "", queueBadgesHtml: "", queueSummary: "", queueFilter: "all", queueFilterAria: "", queueFilters: [], queueBodyHtml: "", queueEmptyText: "", queueLoadMore: null, fallbackEmptyHtml: "", racksFoldKey: "", racksOpen: false, racksTitle: "", racksMeta: "", racksBodyHtml: "", candHtml: ""}
+    : poolDetailsModel(p, hostsById, racksRaw, candHtml);
+  const roPool = !host && isReadonlyPool(p), admRoPool = !host && isAdminRoPool(p);
+  return {
+    id: p.id, label: p.label, adminView,
+    loadBadgeHtml: poolLoadBadge(p, now),
+    kindHtml: host ? `${copyIdCode(host.id, "sm")}<span class="badge b-mute">${esc(t("admin.pool_kind_shared"))}</span>${hostMaintBadge(host, now, {compact: true})}` : `${copyIdCode(p.host_id, "sm")}${modeTag}`,
+    tagsHtml: poolCardTagsHtml(p, host, hostsById, adminView),
+    topRightStat: t("admin.pool_top_stat", {on: p.online, tot: p.total, free: poolSchedFreeGpus(p), gpus: p.gpus}),
+    u24Html: poolUtil24h(p, wd),
+    actionHtml: host ? `<span class="pool-host-actions">${poolEditBtn(p.id, host, p)}<a class="pool-host-link sm" href="${esc(DH.host(host.id))}" data-drw="${esc(DH.host(host.id))}">${esc(t("member.home_kpi_host_detail_btn"))}</a></span>`
+      : roPool ? "" : `<span class="pool-host-actions">${poolEditBtn(p.id, null, p)}</span>`,
+    roNoteText: admRoPool ? t("admin.pool_private_ro_note") : "",
+    memTagText: adminView && Array.isArray(rawMembers) ? t("admin.pool_mem_tag", {list: memLabel}) : "",
+    hostMaintHtml: host ? hostMaintBanner(host, now) : "",
+    slimBarHtml, userSummary, leftRestHtml,
+    rightHistHtml: poolHistPanel(p, adminView),
+    details,
+  };
+}
+function poolCardFromModel(m) {
+  const left = (m.userSummary ? poolUserSummaryGridFromModel(m.userSummary) : "") + m.leftRestHtml;
+  const bottom = m.details.mode === "shared" ? m.details.sharedHtml : poolDetailsFromModel({...m.details, poolId: m.id});
+  return `<div class="card pool-card${m.adminView ? " pool-adm" : " pool-usr"}" id="board-${esc(m.id)}">
     <div class="pool-top">
       <div class="chd wrap pool-top-hd">
-        <span class="pool-top-l"><b>${esc(p.label)}</b>${poolLoadBadge(p, now)}${kind}${priTag}${shareTag}${limitTag}${roPoolBadge}${modelChip}${specChips}${maxFreeMemChip}</span>
-        <span class="pool-top-r"><span class="sm mut num nw">${esc(topRightStat)}</span>${u24Html}${action}</span>
+        <span class="pool-top-l"><b>${esc(m.label)}</b>${m.loadBadgeHtml}${m.kindHtml}${m.tagsHtml}</span>
+        <span class="pool-top-r"><span class="sm mut num nw">${esc(m.topRightStat)}</span>${m.u24Html}${m.actionHtml}</span>
       </div>
-      ${roPoolNote}
-      ${memTag ? `<div class="pool-top-sub">${memTag}</div>` : ""}
-      ${hostMaintHtml}
-      ${slimBarHtml}
+      ${m.roNoteText ? `<div class="lanbar ro-notice" style="margin:8px 14px 0" data-pool-ro-note="1">${esc(m.roNoteText)}</div>` : ""}
+      ${m.memTagText ? `<div class="pool-top-sub"><span class="sm mut pool-mem-tag">${esc(m.memTagText)}</span></div>` : ""}
+      ${m.hostMaintHtml}${m.slimBarHtml}
     </div>
-    <div class="pool-ws-grid">
-      <div class="pool-ws-left">${leftBodyHtml}</div>
-      <div class="pool-ws-right">${rightHistHtml}</div>
-    </div>
+    <div class="pool-ws-grid"><div class="pool-ws-left">${left}</div><div class="pool-ws-right">${m.rightHistHtml}</div></div>
     <div class="pool-bottom">${bottom}</div>
   </div>`;
+}
+function poolCard(p, hostsById, adminView, now, {candHtml = ""} = {}) {
+  return poolCardFromModel(poolCardModel(p, hostsById, adminView, now, {candHtml}));
 }
 function poolPageState(r) {
   const shared = sharedHosts(), count = D.pool?.pools?.length || 0;
@@ -2876,8 +2915,8 @@ function poolSwitcherMeta(p, now) {
   else meta = sig.label;
   return {dot: sig.level, meta, tip: t("admin.pool_sw_tip", {label: p.label, state: sig.label, on: p.online, tot: p.total, free: sig.free, gpus: p.gpus, run, q}) + (j > 0 ? t("admin.pool_q_joint_tip_sfx", {n: j}) : "")};
 }
-function poolMultiSwitcher(ps, activeId, shared, now) {
-  if (ps.length < 2) return "";
+function poolMultiSwitcherModel(ps, activeId, shared, now) {
+  if (ps.length < 2) return null;
   const totOnline = ps.reduce((a, p) => a + (p.online || 0), 0), totHosts = ps.reduce((a, p) => a + (p.total || 0), 0);
   const totSchedFree = ps.reduce((a, p) => a + poolSchedFreeGpus(p), 0), totGpus = ps.reduce((a, p) => a + (p.gpus || 0), 0);
   const totRun = ps.reduce((a, p) => a + (p.running || 0), 0), totQ = shared ? ps.reduce((a, p) => a + poolQueuedTotal(p), 0) : poolUniqueQueued(ps);
@@ -2890,51 +2929,55 @@ function poolMultiSwitcher(ps, activeId, shared, now) {
     const id = shared ? p.sharedHost.id : p.id;
     const {dot, meta, tip: tipTxt} = poolSwitcherMeta(p, now);
     const href = shared ? `#/pool/shared/${encodeURIComponent(id)}` : `#/pool/public/${encodeURIComponent(id)}`;
-    return {id, label: p.label, href, dot, meta, tip: tipTxt};
+    return {id, label: p.label, href, dot, meta, tip: tipTxt, active: id === activeId};
   });
-  return entitySwitcher({ariaLabel: t(shared ? "admin.pool_sw_aria_shared" : "admin.pool_sw_aria_pool"), headHtml, items, activeId});
+  return {ariaLabel: t(shared ? "admin.pool_sw_aria_shared" : "admin.pool_sw_aria_pool"), headHtml, items};
 }
-function poolPage() {
+function poolMultiSwitcher(ps, activeId, shared, now) {
+  const m = poolMultiSwitcherModel(ps, activeId, shared, now);
+  return m ? entitySwitcher({ariaLabel: m.ariaLabel, headHtml: m.headHtml, items: m.items, activeId}) : "";
+}
+// 算力池页面（#/pool）单一视图模型（在线 v2-ops 与离线单文件共用）
+function poolPageModel() {
   poolHistClear();
   const P = D.pool, admin = LIVE && !!ME?.admin, adminView = poolViewAdmin();
-  const pmsgText = typeof PMSG === "string" ? PMSG : (PMSG?.text || "");
-  const pmsgAct = typeof PMSG === "object" && PMSG?.act?.href && PMSG?.act?.label
-    && (PMSG.act.href !== DH.poolExpand() || canPoolExpand())
-    ? ` <a class="lnk nw" href="${esc(PMSG.act.href)}" data-drw="${esc(PMSG.act.href)}">${esc(PMSG.act.label)}</a>`
-    : "";
-  const msg = pmsgText ? `<div class="rn-state" style="margin-bottom:12px">${esc(pmsgText)}${pmsgAct}</div>` : "";
-  const r = route();
-  const {shared, tab} = poolPageState(r);
-  const hostsById = new Map((D.hosts || []).map(h => [h.id, h]));
+  const msgText = typeof PMSG === "string" ? PMSG : (PMSG?.text || "");
+  const msgAct = typeof PMSG === "object" && PMSG?.act?.href && PMSG?.act?.label
+    && (PMSG.act.href !== DH.poolExpand() || canPoolExpand()) ? {label: PMSG.act.label, href: PMSG.act.href} : null;
+  const base = {msgText, msgAct, newBtnHtml: "", lanTip: "", candHtml: "", errorText: "", canPoolManage: canPoolManage(), fixLanText: "", switcher: null, card: null, schedHtml: ""};
+  const r = route(), {shared, tab} = poolPageState(r), hostsById = new Map((D.hosts || []).map(h => [h.id, h]));
   if (tab === "shared") {
     poolCleanupGpuFilters("", adminView);
     const boards = shared.map(h => {
       const b = h.shared_board;
-      return {...b, id: "host:" + h.id, label: h.label || h.id, hosts: [b], sharedHost: h,
-        online: +b.online, total: 1, gpus: b.online ? b.gpus : 0};
+      return {...b, id: "host:" + h.id, label: h.label || h.id, hosts: [b], sharedHost: h, online: +b.online, total: 1, gpus: b.online ? b.gpus : 0};
     });
-    if (!boards.length) return msg + `<div class="card empty">${esc(t("admin.pool_shared_page_empty"))}</div>`;
+    if (!boards.length) return {...base, mode: "empty-user", sharedEmpty: true};
     const cur = pickEntityItem(boards, r.item, p => p.sharedHost.id);
-    return msg + poolMultiSwitcher(boards, cur.sharedHost.id, true, D.generated)
-      + poolCard(cur, hostsById, adminView, D.generated)
-      + memberSchedCard(cur);
+    return {...base, mode: "ok", switcher: poolMultiSwitcherModel(boards, cur.sharedHost.id, true, D.generated), card: poolCardModel(cur, hostsById, adminView, D.generated), schedHtml: memberSchedCard(cur)};
   }
   if (!P || (!P.error && !(P.pools || []).length)) {
-    if (!admin) return `<div class="card empty">${esc(t("admin.pool_page_empty_user"))}</div>`;
-    return msg + `<div class="card"><div class="chd wrap"><b>${esc(t("admin.pool_page_title"))}</b><span class="sp"></span>${poolNewBtn("pri")}</div>
-      <div class="rn-note">${esc(t("admin.pool_page_empty_admin"))}</div>
-      ${!canPoolManage() ? `<div class="sm mut" style="margin-top:8px">${esc(poolLanTip())}</div>` : ""}</div>` + poolCandBar(admin) + schedCard();
+    if (!admin) return {...base, mode: "empty-user"};
+    return {...base, mode: "empty-admin", newBtnHtml: poolNewBtn("pri"), lanTip: !canPoolManage() ? poolLanTip() : "", candHtml: poolCandBar(admin), schedHtml: schedCard()};
   }
-  if (P.error) return msg + `<div class="alerts"><div>${esc(t("admin.pool_page_cfg_err", {err: P.error}))}</div></div>`
-    + (admin ? `<div class="card"><div class="rn">${poolNewBtn("pri")}<span class="sm mut">${esc(canPoolManage() ? t("admin.pool_page_fix_lan") : poolLanTip())}</span></div></div>` : "");
-  const ps = P.pools || [], now = D.generated;
-  const cur = pickEntityItem(ps, r.item, p => p.id);
+  if (P.error) return {...base, mode: "error", errorText: t("admin.pool_page_cfg_err", {err: P.error}), newBtnHtml: admin ? poolNewBtn("pri") : "", fixLanText: t("admin.pool_page_fix_lan"), lanTip: poolLanTip()};
+  const ps = P.pools || [], now = D.generated, cur = pickEntityItem(ps, r.item, p => p.id);
   poolCleanupGpuFilters(cur.id, adminView);
   const candInline = poolCandBar(admin, {inline: true});
-  let s = msg + poolMultiSwitcher(ps, cur.id, false, now);
-  s += poolCard(cur, hostsById, adminView, now, {candHtml: candInline});
-  return s + schedCard(cur);
+  return {...base, mode: "ok", switcher: poolMultiSwitcherModel(ps, cur.id, false, now), card: poolCardModel(cur, hostsById, adminView, now, {candHtml: candInline}), schedHtml: schedCard(cur)};
 }
+function poolPageFromModel(m) {
+  const act = m.msgAct ? ` <a class="lnk nw" href="${esc(m.msgAct.href)}" data-drw="${esc(m.msgAct.href)}">${esc(m.msgAct.label)}</a>` : "";
+  const msg = m.msgText ? `<div class="rn-state" style="margin-bottom:12px">${esc(m.msgText)}${act}</div>` : "";
+  if (m.mode === "empty-user") return (m.sharedEmpty ? msg : "") + `<div class="card empty">${esc(t(m.sharedEmpty ? "admin.pool_shared_page_empty" : "admin.pool_page_empty_user"))}</div>`;
+  if (m.mode === "empty-admin") return msg + `<div class="card"><div class="chd wrap"><b>${esc(t("admin.pool_page_title"))}</b><span class="sp"></span>${m.newBtnHtml}</div><div class="rn-note">${esc(t("admin.pool_page_empty_admin"))}</div>${!m.canPoolManage && m.lanTip ? `<div class="sm mut" style="margin-top:8px">${esc(m.lanTip)}</div>` : ""}</div>${m.candHtml}${m.schedHtml}`;
+  if (m.mode === "error") return msg + `<div class="alerts"><div>${esc(m.errorText)}</div></div>${m.newBtnHtml ? `<div class="card"><div class="rn">${m.newBtnHtml}<span class="sm mut">${esc(m.canPoolManage ? m.fixLanText : m.lanTip)}</span></div></div>` : ""}`;
+  const sw = m.switcher ? entitySwitcher({ariaLabel: m.switcher.ariaLabel, headHtml: m.switcher.headHtml, items: m.switcher.items, activeId: m.switcher.items.find(x => x.active)?.id || ""}) : "";
+  return msg + sw + poolCardFromModel(m.card) + m.schedHtml;
+}
+function buildOverviewPoolContext() { return poolPageModel(); }
+// 可删：仅离线单文件（无 v2-ops）回退使用，随 M4 离线导出改造一并移除。
+function poolPage() { return poolPageFromModel(poolPageModel()); }
 
 function poolLeave() {
   PM = null;

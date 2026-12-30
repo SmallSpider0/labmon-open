@@ -885,6 +885,265 @@ export interface ProjectHostBridge {
   readonly onFlush: () => void;
 }
 
+export interface OpsSummaryItem {
+  readonly key: string;
+  readonly label: string;
+  readonly valueText?: string;
+  readonly valueHtml?: string;
+  readonly tip?: string;
+  readonly tone?: "" | "warn" | "bad";
+}
+
+export interface OpsEmptyAction {
+  readonly key: string;
+  readonly kind: "link" | "button";
+  readonly label: string;
+  readonly cls: string;
+  readonly href?: string;
+  readonly drw?: string;
+  readonly tip?: string;
+}
+
+export interface OpsEmptyStateModel {
+  readonly title: string;
+  readonly desc: string;
+  readonly actions: ReadonlyArray<OpsEmptyAction>;
+}
+
+export interface OpsAlertLine {
+  readonly key: string;
+  readonly text: string;
+  readonly prefixLink?: { readonly label: string; readonly href: string };
+  readonly sep?: string;
+}
+
+export interface OpsHostPoolGroup {
+  readonly key: string;
+  readonly label: string;
+  readonly metaText: string;
+  readonly folded: boolean;
+  readonly wallHtml: string;
+}
+
+export interface OpsUnknownRow {
+  readonly key: string;
+  readonly drwHref: string;
+  readonly holder: string;
+  readonly id: string;
+  readonly label: string;
+  readonly chainTip: string;
+  readonly namesText: string;
+  readonly namesTip: string;
+  readonly vramText: string;
+  readonly cwd: string;
+}
+
+export interface OpsHostsAllModel {
+  readonly summary: ReadonlyArray<OpsSummaryItem>;
+  readonly alerts: ReadonlyArray<OpsAlertLine>;
+  readonly personalBannerHtml: string;
+  readonly helpHtml: string;
+  readonly sessionPillHtml: string;
+  readonly hasPoolGroup: boolean;
+  readonly flatWallHtml: string;
+  readonly groups: ReadonlyArray<OpsHostPoolGroup>;
+  readonly empty: OpsEmptyStateModel | null;
+  readonly endedCount: number;
+  readonly endedOpen: boolean;
+  readonly endedSummary: string;
+  readonly endedHint: string;
+  readonly endedBodyHtml: string;
+}
+
+export interface OpsHostsCustomModel {
+  readonly summary: ReadonlyArray<OpsSummaryItem>;
+  readonly alerts: ReadonlyArray<string>;
+  readonly metaErr: string;
+  readonly personalBannerHtml: string;
+  readonly helpHtml: string;
+  readonly wallHtml: string;
+  readonly empty: OpsEmptyStateModel | null;
+}
+
+export interface OpsHostsScmModel {
+  readonly mode: "self-empty" | "self" | "unconfigured" | "error" | "admin";
+  readonly summary: ReadonlyArray<OpsSummaryItem>;
+  readonly alertBoxHtml: string;
+  readonly faultNotesHtml: string;
+  readonly opStripHtml: string;
+  readonly panelHtml: string;
+  readonly ferr: string;
+  readonly helpHtml: string;
+  readonly syncHtml: string;
+  readonly canOps: boolean;
+  readonly opActive: boolean;
+  readonly renewHref: string;
+  readonly opsNoteHtml: string;
+  readonly grabOpsHtml: string;
+  readonly moreMenuHtml: string;
+  readonly poolsHtml: string;
+  readonly poolsEmpty: OpsEmptyStateModel | null;
+  readonly legendHtml: string;
+  readonly unlistedHtml: string;
+  readonly unknownSub: string;
+  readonly unknownRows: ReadonlyArray<OpsUnknownRow>;
+  readonly empty: OpsEmptyStateModel | null;
+}
+
+export interface HostsHostContext {
+  readonly tab: "all" | "custom" | "scm";
+  readonly all: OpsHostsAllModel | null;
+  readonly custom: OpsHostsCustomModel | null;
+  readonly scm: OpsHostsScmModel | null;
+}
+
+export interface HostsPageProps {
+  readonly lang: Language;
+  readonly context: HostsHostContext;
+}
+
+export interface HostDetailContext {
+  readonly id: string;
+  readonly state: "missing" | "ended" | "ok";
+  readonly endedHtml: string;
+  readonly roTone: "" | "personal" | "host";
+  readonly alertHtml: string;
+  readonly hostCardHtml: string;
+  readonly renewHtml: string;
+  readonly waitText: string;
+  readonly adoptHtml: string;
+  readonly resHtml: string;
+  readonly tasksHtml: string;
+  readonly recHtml: string;
+}
+
+export interface HostDetailPageProps {
+  readonly lang: Language;
+  readonly context: HostDetailContext;
+}
+
+export interface OpsSwitcherItem {
+  readonly id: string;
+  readonly label: string;
+  readonly href: string;
+  readonly dot: "ok" | "warn" | "bad" | "off" | "acc";
+  readonly meta: string;
+  readonly tip: string;
+  readonly active: boolean;
+}
+
+export interface OpsSwitcherModel {
+  readonly ariaLabel: string;
+  readonly headHtml: string;
+  readonly items: ReadonlyArray<OpsSwitcherItem>;
+}
+
+export interface OpsPoolUserSummaryCard {
+  readonly key: string;
+  readonly label: string;
+  readonly labelTip: string;
+  readonly labelBadgesHtml: string;
+  readonly valueText: string;
+  readonly valueBadgesHtml: string;
+  readonly subText: string;
+  readonly subTip: string;
+  readonly numValue: boolean;
+  readonly numSub: boolean;
+}
+
+export interface OpsPoolUserSummaryModel {
+  readonly ariaLabel: string;
+  readonly cards: ReadonlyArray<OpsPoolUserSummaryCard>;
+}
+
+export interface OpsPoolQueueFilterOption {
+  readonly key: "all" | "local" | "joint";
+  readonly label: string;
+}
+
+export interface OpsPoolDetailsModel {
+  readonly mode: "shared" | "public";
+  readonly sharedHtml: string;
+  readonly showQueueSection: boolean;
+  readonly queueHeading: string;
+  readonly queueBadgesHtml: string;
+  readonly queueSummary: string;
+  readonly queueFilter: "all" | "local" | "joint";
+  readonly queueFilterAria: string;
+  readonly queueFilters: ReadonlyArray<OpsPoolQueueFilterOption>;
+  readonly queueBodyHtml: string;
+  readonly queueEmptyText: string;
+  readonly queueLoadMore: {
+    readonly pid: string;
+    readonly key: string;
+    readonly label: string;
+  } | null;
+  readonly fallbackEmptyHtml: string;
+  readonly racksFoldKey: string;
+  readonly racksOpen: boolean;
+  readonly racksTitle: string;
+  readonly racksMeta: string;
+  readonly racksBodyHtml: string;
+  readonly candHtml: string;
+}
+
+export interface OpsPoolCardModel {
+  readonly id: string;
+  readonly label: string;
+  readonly adminView: boolean;
+  readonly loadBadgeHtml: string;
+  readonly kindHtml: string;
+  readonly tagsHtml: string;
+  readonly topRightStat: string;
+  readonly u24Html: string;
+  readonly actionHtml: string;
+  readonly roNoteText: string;
+  readonly memTagText: string;
+  readonly hostMaintHtml: string;
+  readonly slimBarHtml: string;
+  readonly userSummary: OpsPoolUserSummaryModel | null;
+  readonly leftRestHtml: string;
+  readonly rightHistHtml: string;
+  readonly details: OpsPoolDetailsModel;
+}
+
+export interface PoolHostContext {
+  readonly mode: "empty-user" | "empty-admin" | "error" | "ok";
+  readonly sharedEmpty?: boolean;
+  readonly msgText: string;
+  readonly msgAct: { readonly label: string; readonly href: string } | null;
+  readonly newBtnHtml: string;
+  readonly lanTip: string;
+  readonly candHtml: string;
+  readonly errorText: string;
+  readonly canPoolManage: boolean;
+  readonly fixLanText: string;
+  readonly switcher: OpsSwitcherModel | null;
+  readonly card: OpsPoolCardModel | null;
+  readonly schedHtml: string;
+}
+
+export interface PoolPageProps {
+  readonly lang: Language;
+  readonly context: PoolHostContext;
+}
+
+export interface OpsHostBridge {
+  readonly t: TranslateFn;
+  readonly lang: () => Language;
+  readonly nav: (href: string) => void;
+  readonly iconSvg?: (name: string) => string;
+  readonly morphHtml?: (el: HTMLElement, html: string) => void;
+  readonly syncTopHeight?: () => void;
+  readonly fitPops?: () => void;
+  readonly hideTip?: () => void;
+  readonly onFlush?: () => void;
+  readonly togglePoolFold?: (scope: string, key: string) => void;
+  readonly setPoolQueueFilter?: (pid: string, val: "all" | "local" | "joint") => void;
+  readonly setPoolRacksOpen?: (pid: string, open: boolean) => void;
+  readonly syncPoolSwitcherScroll?: () => void;
+}
+
 export interface LogSmokeProps {
   readonly lang: Language;
   readonly title?: string;
@@ -929,6 +1188,21 @@ export interface LabmonV2Registry {
     bridge: ProjectHostBridge,
     initial: ProjectPageProps,
   ) => IslandHandle<ProjectPageProps>;
+  mountHosts?: (
+    container: HTMLElement,
+    bridge: OpsHostBridge,
+    initial: HostsPageProps,
+  ) => IslandHandle<HostsPageProps>;
+  mountHost?: (
+    container: HTMLElement,
+    bridge: OpsHostBridge,
+    initial: HostDetailPageProps,
+  ) => IslandHandle<HostDetailPageProps>;
+  mountPool?: (
+    container: HTMLElement,
+    bridge: OpsHostBridge,
+    initial: PoolPageProps,
+  ) => IslandHandle<PoolPageProps>;
 }
 
 declare global {

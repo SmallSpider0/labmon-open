@@ -23,6 +23,10 @@
     "v2-project": {
       "file": "v2-project.js",
       "sha256": "2cf308211d59b0796e989abc41e6f1a58623ee0c6a3c1c96b7907bdfdafd2bdb"
+    },
+    "v2-ops": {
+      "file": "v2-ops.js",
+      "sha256": "a8e37db7edf7acfa792c93c86eca0aa65eb077f490ec9c2fcb51dce381cb3713"
     }
   },
   "format": "iife",

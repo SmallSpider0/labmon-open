@@ -509,12 +509,16 @@ class WebBootTest(LargeTest):
             'new vm.Script(fs.readFileSync(process.argv[5],"utf8"),{filename:"v2-disk.js"}).runInContext(ctx);'
             'new vm.Script(fs.readFileSync(process.argv[6],"utf8"),{filename:"v2-overview.js"}).runInContext(ctx);'
             'new vm.Script(fs.readFileSync(process.argv[7],"utf8"),{filename:"v2-project.js"}).runInContext(ctx);'
+            'new vm.Script(fs.readFileSync(process.argv[8],"utf8"),{filename:"v2-ops.js"}).runInContext(ctx);'
             'assert.equal(ctx.__LABMON_V2__.version,1);'
             'assert.equal(typeof ctx.__LABMON_V2__.mountLog,"function");'
             'assert.equal(typeof ctx.__LABMON_V2__.mountPeople,"function");'
             'assert.equal(typeof ctx.__LABMON_V2__.mountDisk,"function");'
             'assert.equal(typeof ctx.__LABMON_V2__.mountOverview,"function");'
             'assert.equal(typeof ctx.__LABMON_V2__.mountProject,"function");'
+            'assert.equal(typeof ctx.__LABMON_V2__.mountHosts,"function");'
+            'assert.equal(typeof ctx.__LABMON_V2__.mountHost,"function");'
+            'assert.equal(typeof ctx.__LABMON_V2__.mountPool,"function");'
             'for(const p of process.argv.slice(3)){const src=fs.readFileSync(p,"utf8");const m=/function\\([^,]+,\\s*([^)]+)\\)/.exec(src);if(m){const rx=new RegExp("\\\\b"+m[1].trim()+"\\\\.([A-Za-z_$][\\\\w$]*)","g");for(const x of src.matchAll(rx))assert.equal(typeof ctx.__LABMON_VUE__[x[1]]!=="undefined",true,p+" missing "+x[1]);}}'
             'const el=ctx.document.getElementById("v2-mount");'
             'let lang="zh-CN";const dict={"zh-CN":{"member.home_log_need_serve":"需在线服务"},en:{"member.home_log_need_serve":"Requires server"}};'
@@ -537,6 +541,7 @@ class WebBootTest(LargeTest):
                 str(ROOT / "labmon" / "web_dist" / "v2-disk.js"),
                 str(ROOT / "labmon" / "web_dist" / "v2-overview.js"),
                 str(ROOT / "labmon" / "web_dist" / "v2-project.js"),
+                str(ROOT / "labmon" / "web_dist" / "v2-ops.js"),
             ],
             capture_output=True, text=True, encoding="utf-8", timeout=scale_timeout(30),
         )
