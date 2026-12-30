@@ -4044,16 +4044,18 @@ function buildFarHorizonRow(xs, lay, now, layOpt, opts = {}) {
     }
     aggs.sort((a, b) => (a.t0 - b.t0) || (a.t1 - b.t1));
   }
-  // 若有跨越边界的近景任务与远景聚合块在时间上重叠，单独分配不冲突的轨道；否则占满行高居中绘制
+  // 若远景聚合块与近景任务或其他远景聚合块在时间上重叠，统一分配独立不冲突的非负轨道；仅孤立块占满行高居中绘制
   const nearRanges = nearTasks.map(task => ({k: task.k || 0, r: tlTaskRange(task, now)})).filter(x => x.r.t0 != null && x.r.t1 != null);
   let maxTrack = 0;
   for (let i = 0; i < nearTasks.length; i++) {
     const k = nearTasks[i].k || 0;
     if (k > maxTrack) maxTrack = k;
   }
+  const aggOverlaps = aggs.map((a, i) => aggs.some((b, j) => i !== j && b.t1 > a.t0 + 1 && a.t1 > b.t0 + 1));
   let anyOverlap = false;
   const placedAggs = [];
-  for (const agg of aggs) {
+  for (let i = 0; i < aggs.length; i++) {
+    const agg = aggs[i];
     const busyTracks = new Set();
     for (const nr of nearRanges) {
       if (nr.r.t1 > agg.t0 + 1 && agg.t1 > nr.r.t0 + 1) busyTracks.add(nr.k);
@@ -4061,7 +4063,7 @@ function buildFarHorizonRow(xs, lay, now, layOpt, opts = {}) {
     for (const pa of placedAggs) {
       if (pa.t1 > agg.t0 + 1 && agg.t1 > pa.t0 + 1 && pa.track >= 0) busyTracks.add(pa.track);
     }
-    if (!busyTracks.size) { agg.track = -1; placedAggs.push(agg); continue; }
+    if (!busyTracks.size && !aggOverlaps[i]) { agg.track = -1; placedAggs.push(agg); continue; }
     anyOverlap = true;
     let k = 0;
     while (busyTracks.has(k)) k++;

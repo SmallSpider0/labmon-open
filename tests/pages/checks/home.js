@@ -4255,6 +4255,32 @@ module.exports = function register(ctx) {
     ok(!uView.includes(`剩 ${dur60}`), "普通用户顶部绝不能显示他人 60h 排期");
     has(tips(uSvg), "Bob：7 项", "普通用户时间轴他人远景块应按可见成员名展示计数");
     ok(!uSvg.includes("proj-b"), "普通用户时间轴绝不泄露他人项目名");
+
+    // 4) R2 回归：同一 6h 桶内不同项目因 ETA 不同裁出重叠区间且无近景任务时，须分到不同非负轨道、不同 y 坐标，互不覆盖
+    const SO = clone(S);
+    delete SO.occ_days;
+    delete SO.occ_plan_until;
+    SO.occ_plan_more = false;
+    SO.occ = {
+      "srv-a": [],
+      "pool:a100": [
+        {p: "proj-a", n: "", lane: null, t0: nearEnd, t1: now + 3 * H, g: [], st: "far", count: 4, pool_plan: true},
+        {p: "proj-b", n: "", lane: null, t0: nearEnd, t1: now + 5 * H, g: [], st: "far", count: 6, pool_plan: true},
+      ],
+    };
+    const COv = accCtx(SO, ADMIN_ME, "#/");
+    page(COv, "#/");
+    run(COv, `TL.cfg.set("tl", "day"); TL.v = null; drawTimeline();`);
+    const ovInfo = run(COv, `(() => {
+      const pe = occPoolRows(occOf("pool:a100"), "a100");
+      const view = occGetFarView(pe.entry, D.generated, OCC_OTHER_LAY, "other", tlFarEnvKey(D.generated));
+      const svg = document.getElementById("tlbox").innerHTML;
+      const ys = [...svg.matchAll(/<g class="[^"]*tl-far-backend[^"]*"[^>]*><rect[^>]* y="([^"]+)"/g)].map(m => m[1]);
+      return {tracks: view.aggs.map(a => a.track), layN: view.lay.n, ys};
+    })()`);
+    ok(ovInfo.tracks.length === 2 && ovInfo.tracks[0] === 0 && ovInfo.tracks[1] === 1 && ovInfo.layN >= 2
+      && ovInfo.ys.length === 2 && ovInfo.ys[0] !== ovInfo.ys[1],
+    `重叠后端远景聚合桶须分配不同非负轨道与独立 y 坐标防覆盖：${JSON.stringify(ovInfo)}`);
   });
   t("home", "#1938 单轮 render 仅计算 1 次 homeKpiData 且快照/语言/ACC.me 变更立即失效", () => {
     const countOn = hash => {
