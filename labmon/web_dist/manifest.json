@@ -1,0 +1,10 @@
+{
+  "entries": {
+    "v2-log": {
+      "file": "v2-log.js",
+      "sha256": "49413e99d8070231b3b605ea80b5ca71880f9eaa84c779a44a97f1233ab1f916"
+    }
+  },
+  "format": "iife",
+  "schema_version": 1
+}

@@ -397,15 +397,19 @@ class CiSummarySmallTest(SmallTest):
             "ruff check labmon tools", "ruff check --target-version py38 --select F",
             "tools/check_installed_pkg.py", "pyright==1.1.414", "tools/type_gate.py pyright",
             "typescript@7.0.2", "tools/type_gate.py checkjs", "LABMON_REQUIRE_TSC",
-            "tools/ci_summary.py write-large-gate", "--large-gate", "--static-outcomes", "LABMON_REQUIRE_PYRIGHT",
+            "tools/ci_summary.py write-large-gate", "--large-gate", "--static-outcomes", "--web-result", "LABMON_REQUIRE_PYRIGHT",
             "tools/py38_smoke.py", "tests/run.py sim --seeds 20 --steps 8",
             "--size large --include-unclassified --workers 4", "include-hidden-files: true",
-            "needs: [static-gates, tests-fast, tests-large]", "tools/ci_summary.py summarize",
+            "needs: [static-gates, web-gates, tests-fast, tests-large]", "tools/ci_summary.py summarize",
         ):
             self.assertIn(needle, text, f"checks.yml 缺少关键配置：{needle}")
 
         static, matrix = text.split("  tests-fast:")
         self.assertIn("  static-gates:", static)
+        self.assertIn("  web-gates:", static)
+        for cmd in ("npm --prefix web ci", "npm --prefix web run typecheck", "npm --prefix web run test", "npm --prefix web run build", "git diff --exit-code -- labmon/web_dist"):
+            self.assertIn(cmd, static)
+            self.assertNotIn(cmd, matrix)
         self.assertIn("toJSON(needs.static-gates.outputs)", matrix)
         for cmd in ("tools/type_gate.py checkjs", "tools/type_gate.py pyright", "ruff check", "tools/check_installed_pkg.py", "-m flake8"):
             self.assertIn(cmd, static)
@@ -468,6 +472,10 @@ class CiSummarySmallTest(SmallTest):
                 rc, md, errs = _evaluate(**args, large_gate_path=path)
                 self.assertEqual(rc, 1)
                 self.assertIn("缺少 tests-large 门控标记" if gate is None else "tests-large 的 large 测试步骤未通过", md)
+            for web_st in ("failure", "skipped", "cancelled", ""):
+                rc, md, errs = _evaluate(**args, web_result=web_st)
+                self.assertEqual(rc, 1)
+                self.assertIn("上游作业 web-gates 状态异常", md)
 
     def test_parallel_shard_failures_block_ci_summary_gate(self) -> None:
         base_fast = _make_report(filtered_out=2, records=[{"id": "a.test_1", "size": "small", "duration_s": 0.1, "status": "passed"}])

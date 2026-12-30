@@ -41,6 +41,7 @@ class PrePrCheckSmallTest(SmallTest):
     def test_discover_ratchet_targets_covers_all_repo_and_future_ratchets(self) -> None:
         actual = runner.discover_ratchet_targets()
         expected_core = {
+            "tests/test_web_dist_ratchet.py",
             "tests/test_arch_ratchet.py",
             "tests/test_caps_ratchet.py",
             "tests/test_help_docs_ratchet.py",
@@ -120,19 +121,33 @@ class PrePrCheckSmallTest(SmallTest):
             for label, ratchets_only, extra, workers, exp_keys in cases:
                 with self.subTest(mode=label):
                     steps = runner.build_pre_pr_steps(
-                        env=env, ratchets_only=ratchets_only, extra_targets=extra,
+                        repo_root=root, tests_dir=runner.TESTS_DIR, env=env, ratchets_only=ratchets_only, extra_targets=extra,
                         workers=workers, python_exe="/usr/bin/python3.11", home_dir=home,
                     )
                     self.assertEqual([s.key for s in steps], exp_keys)
                     self.assertTrue(all(s.missing_error is None for s in steps))
                     self.assertEqual(steps[0].commands, (["git", "diff", "--check"], ["git", "diff", "--cached", "--check"]))
-                    self.assertIn("tests/test_help_docs_ratchet.py", steps[1].commands[0])
+                    self.assertIn(str(runner.TESTS_DIR / "test_help_docs_ratchet.py"), steps[1].commands[0])
                     self.assertEqual(steps[2].commands[0][-4:], ["--select=F", "--max-line-length=200", "labmon", "tools"])
-                    gate = str((runner.ROOT / "tools" / "type_gate.py").resolve())
+                    gate = str((root / "tools" / "type_gate.py").resolve())
                     self.assertEqual([cmd[-2:] for cmd in steps[3].commands], [[gate, "pyright"], [gate, "checkjs"]])
-                    self.assertEqual(steps[4].commands[0][1:], ["-IBS", str((runner.ROOT / "tools" / "py38_smoke.py").resolve())])
+                    self.assertEqual(steps[4].commands[0][1:], ["-IBS", str((root / "tools" / "py38_smoke.py").resolve())])
                     if label == "parallel_fast":
                         self.assertEqual(steps[5].commands[0][-2:], ["--workers", "4"])
+
+    def test_web_gates_with_local_dependencies(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, _, env = _setup_fake_toolchain(root)
+            (root / "web/node_modules").mkdir(parents=True)
+            steps = runner.build_pre_pr_steps(repo_root=root, tests_dir=runner.TESTS_DIR, env=env, home_dir=home)
+            self.assertEqual([step.key for step in steps[-3:]], ["py38-smoke", "web-gates", "fast-tests"])
+            self.assertEqual(steps[-2].commands, (
+                ["npm", "--prefix", "web", "run", "typecheck"],
+                ["npm", "--prefix", "web", "run", "test"],
+                ["npm", "--prefix", "web", "run", "build"],
+                ["git", "diff", "--exit-code", "--", "labmon/web_dist"],
+            ))
 
 
 class PrePrExecutionTest(MediumTest):
@@ -160,7 +175,7 @@ class PrePrExecutionTest(MediumTest):
 
                     buf = io.StringIO()
                     rc = runner.run_pre_pr_cli(
-                        argv, stream=buf, base_env=base_env, home_dir=home, cmd_runner=_fake_runner,
+                        argv, repo_root=root, tests_dir=runner.TESTS_DIR, stream=buf, base_env=base_env, home_dir=home, cmd_runner=_fake_runner,
                     )
                     self.assertEqual(rc, fail_rc)
                     self.assertEqual(len(called), exp_calls)
@@ -184,7 +199,7 @@ class PrePrExecutionTest(MediumTest):
         with tempfile.TemporaryDirectory() as td:
             home, _, base = _setup_fake_toolchain(Path(td))
             buf = io.StringIO()
-            rc = runner.run_pre_pr_cli(["--ratchets-only"], stream=buf, base_env=base, home_dir=home, cmd_runner=run)
+            rc = runner.run_pre_pr_cli(["--ratchets-only"], repo_root=Path(td), tests_dir=runner.TESTS_DIR, stream=buf, base_env=base, home_dir=home, cmd_runner=run)
             self.assertEqual(rc, 7)
             text = buf.getvalue()
             self.assertLess(text.index("pyright 出错"), text.index("checkjs 出错"))
@@ -206,7 +221,7 @@ class PrePrExecutionTest(MediumTest):
                     buf = io.StringIO()
                     rc = runner.run_pre_pr_cli(
                         ["--ratchets-only"],
-                        stream=buf,
+                        repo_root=root, tests_dir=runner.TESTS_DIR, stream=buf,
                         base_env={"PATH": str(root / "no_bin")},
                         home_dir=home,
                         allow_py_flake8_module=False,

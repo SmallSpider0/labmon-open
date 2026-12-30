@@ -3,20 +3,129 @@
 "use strict";
 const vm = require("vm");
 
+function _escAttr(v) {
+  return String(v).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+function _escText(v) {
+  return String(v).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+function _serializeNode(n) {
+  if (!n) return "";
+  if (n.nodeType === 3) return _escText(n.nodeValue ?? "");
+  if (n.nodeType === 8) return `<!--${String(n.nodeValue ?? "")}-->`;
+  const tag = String(n.tagName || "div").toLowerCase();
+  const attrs = Object.entries(n.attrs || {}).map(([k, v]) => v === "" ? ` ${k}` : ` ${k}="${_escAttr(v)}"`).join("");
+  const inner = n.childNodes?.length ? n.childNodes.map(_serializeNode).join("") : (n._rawHtml || _escText(n._rawText || ""));
+  return `<${tag}${attrs}>${inner}</${tag}>`;
+}
+function _collectText(n) {
+  if (!n) return "";
+  if (n.nodeType === 3) return String(n.nodeValue ?? "");
+  if (n.nodeType === 8) return "";
+  if (n.childNodes?.length) return n.childNodes.map(_collectText).join("");
+  return n._rawText || "";
+}
+function _sibling(node) {
+  const list = node.parentNode?.childNodes;
+  if (!list) return null;
+  const idx = list.indexOf(node);
+  return idx >= 0 && idx + 1 < list.length ? list[idx + 1] : null;
+}
+function mkText(val = "") {
+  const node = {
+    nodeType: 3, parentNode: null, parentElement: null, _val: String(val),
+    get nodeValue() { return node._val; }, set nodeValue(v) { node._val = String(v ?? ""); },
+    get data() { return node._val; }, set data(v) { node._val = String(v ?? ""); },
+    get textContent() { return node._val; }, set textContent(v) { node._val = String(v ?? ""); },
+    get nextSibling() { return _sibling(node); },
+    remove() { node.parentNode?.removeChild?.(node); },
+  };
+  return node;
+}
+function mkComment(val = "") {
+  const node = {
+    nodeType: 8, parentNode: null, parentElement: null, _val: String(val),
+    get nodeValue() { return node._val; }, set nodeValue(v) { node._val = String(v ?? ""); },
+    get data() { return node._val; }, set data(v) { node._val = String(v ?? ""); },
+    get nextSibling() { return _sibling(node); },
+    remove() { node.parentNode?.removeChild?.(node); },
+  };
+  return node;
+}
+
 function mkEl(tag = "div") {
+  const childNodes = [];
+  const children = [];
+  const syncChildren = () => {
+    children.length = 0;
+    for (const c of childNodes) if (c && c.nodeType === 1) children.push(c);
+  };
+  const detach = x => {
+    if (x && x.parentNode && typeof x.parentNode.removeChild === "function") x.parentNode.removeChild(x);
+  };
   const el = {
-    tagName: tag.toUpperCase(), id: "", innerHTML: "", textContent: "", value: "", href: "", src: "", title: "", hidden: false, type: "",
+    nodeType: 1, tagName: tag.toUpperCase(), id: "", _rawHtml: "", _rawText: "", value: "", href: "", src: "", title: "", hidden: false, type: "",
     scrollTop: 0, offsetHeight: 20, offsetWidth: 900, clientWidth: 900, clientHeight: 400, isConnected: true, selectionStart: 0, selectionEnd: 0,
-    style: {display: "none", setProperty() {}}, dataset: {}, children: [], attrs: {},
-    classList: {_s: new Set(), add(...c) { c.forEach(x => this._s.add(x)); }, remove(...c) { c.forEach(x => this._s.delete(x)); },
-                toggle(c, on) { (on ?? !this._s.has(c)) ? this._s.add(c) : this._s.delete(c); return this._s.has(c); }, contains(c) { return this._s.has(c); }},
-    append(...xs) { el.children.push(...xs); xs.forEach(x => { x.parentElement = el; }); }, appendChild(x) { el.children.push(x); return x; },
-    setAttribute(k, v) { el.attrs[k] = String(v); }, getAttribute(k) { return el.attrs[k] ?? null; }, removeAttribute(k) { delete el.attrs[k]; },
+    style: {display: "none", setProperty() {}, removeProperty() {}}, dataset: {}, childNodes, children, attrs: {},
+    parentNode: null, parentElement: null,
+    get firstChild() { return childNodes[0] || null; },
+    get lastChild() { return childNodes[childNodes.length - 1] || null; },
+    get nextSibling() { return _sibling(el); },
+    get innerHTML() { return childNodes.length ? childNodes.map(_serializeNode).join("") : el._rawHtml; },
+    set innerHTML(v) {
+      for (const c of childNodes) { c.parentNode = null; c.parentElement = null; }
+      childNodes.length = 0; children.length = 0;
+      el._rawText = ""; el._rawHtml = String(v ?? "");
+    },
+    get textContent() { return childNodes.length ? _collectText(el) : el._rawText; },
+    set textContent(v) {
+      for (const c of childNodes) { c.parentNode = null; c.parentElement = null; }
+      childNodes.length = 0; children.length = 0;
+      el._rawHtml = ""; el._rawText = String(v ?? "");
+    },
+    get className() { return el.attrs.class || ""; },
+    set className(v) {
+      const s = String(v ?? "").trim();
+      if (s) el.attrs.class = s; else delete el.attrs.class;
+      el.classList._s = new Set(s ? s.split(/\s+/) : []);
+    },
+    classList: {_s: new Set(), add(...c) { c.forEach(x => this._s.add(x)); el.attrs.class = [...this._s].join(" "); },
+                remove(...c) { c.forEach(x => this._s.delete(x)); if (this._s.size) el.attrs.class = [...this._s].join(" "); else delete el.attrs.class; },
+                toggle(c, on) { (on ?? !this._s.has(c)) ? this._s.add(c) : this._s.delete(c); if (this._s.size) el.attrs.class = [...this._s].join(" "); else delete el.attrs.class; return this._s.has(c); },
+                contains(c) { return this._s.has(c); }},
+    insertBefore(x, anchor = null) {
+      if (!x) return x;
+      detach(x);
+      el._rawHtml = ""; el._rawText = "";
+      const idx = anchor ? childNodes.indexOf(anchor) : -1;
+      if (idx >= 0) childNodes.splice(idx, 0, x);
+      else childNodes.push(x);
+      x.parentNode = el; x.parentElement = el;
+      if (x.nodeType === 1) syncChildren();
+      return x;
+    },
+    removeChild(x) {
+      const idx = childNodes.indexOf(x);
+      if (idx >= 0) childNodes.splice(idx, 1);
+      if (x) { x.parentNode = null; x.parentElement = null; }
+      if (x?.nodeType === 1) syncChildren();
+      return x;
+    },
+    append(...xs) { xs.forEach(x => el.insertBefore(x, null)); },
+    appendChild(x) { return el.insertBefore(x, null); },
+    setAttribute(k, v) { el.attrs[k] = String(v); if (k === "id") el.id = String(v); },
+    getAttribute(k) { return el.attrs[k] ?? null; },
+    removeAttribute(k) { delete el.attrs[k]; if (k === "id") el.id = ""; },
     toggleAttribute(k, on) { on ? (el.attrs[k] = "") : delete el.attrs[k]; },
     querySelector() { return null; }, querySelectorAll() { return []; }, getBoundingClientRect() { return {left: 0, top: 0, width: 900, height: 400, right: 900, bottom: 400}; },
-    contains() { return false; }, closest() { return null; }, matches() { return false; },
+    contains(x) {
+      let cur = x;
+      while (cur) { if (cur === el) return true; cur = cur.parentNode; }
+      return false;
+    },
+    closest() { return null; }, matches() { return false; },
     focus() {}, blur() {}, click() {}, scrollIntoView() {}, on: {}, addEventListener(type, fn) { (el.on[type] ||= []).push(fn); }, removeEventListener() {},
-    remove() { const p = el.parentElement; if (p) p.children = p.children.filter(x => x !== el); el.parentElement = null; },
+    remove() { el.parentNode?.removeChild?.(el); },
   };
   return el;
 }
@@ -25,8 +134,10 @@ function mkDoc() {
   const byId = new Map();
   const doc = {
     getElementById(id) { if (!byId.has(id)) { const e = mkEl(); e.id = id; byId.set(id, e); } return byId.get(id); },
-    querySelector() { return null; }, querySelectorAll() { return []; },
-    addEventListener(type, fn, opt) { (doc.on[type] ||= []).push({fn, cap: opt === true || !!opt?.capture}); }, removeEventListener() {}, createElement: mkEl,
+    querySelector(sel) { return typeof sel === "string" && /^#[A-Za-z0-9_-]+$/.test(sel) ? doc.getElementById(sel.slice(1)) : null; },
+    querySelectorAll() { return []; },
+    addEventListener(type, fn, opt) { (doc.on[type] ||= []).push({fn, cap: opt === true || !!opt?.capture}); }, removeEventListener() {},
+    createElement: mkEl, createElementNS: (_ns, tag) => mkEl(tag), createTextNode: mkText, createComment: mkComment,
     documentElement: mkEl("html"), head: mkEl("head"), body: mkEl("body"), title: "", hidden: false, visibilityState: "visible", on: {},
   };
   doc.activeElement = doc.body;
@@ -81,6 +192,8 @@ function mkBaseCtx({hash = "#/", protocol = "http:", embed = false, fetch, path 
   const ctx = vm.constants?.DONT_CONTEXTIFY ? vm.createContext(vm.constants.DONT_CONTEXTIFY) : vm.createContext({});
   Object.assign(ctx, {
     document: mkDoc(), console, Date, AbortController, URLSearchParams, URL, CSS: {escape: s => s}, structuredClone,
+    Node: {ELEMENT_NODE: 1, TEXT_NODE: 3, COMMENT_NODE: 8},
+    Element: function Element() {}, HTMLElement: function HTMLElement() {}, SVGElement: function SVGElement() {},
     location: {protocol, hash, pathname: protocol === "file:" ? "/x/index.html" : path, search: qs,
                href: (protocol === "file:" ? "file:///x/index.html" : "http://127.0.0.1:8765" + path) + qs + hash,
                reload() {}, replace(u) { this.href = u; }},

@@ -527,6 +527,7 @@ def evaluate_and_summarize(
     python_version: str,
     static_result: str,
     static_outcomes: dict[str, str],
+    web_result: str | None = None,
     fast_result: str,
     large_result: str,
     fast_report_path: Path,
@@ -541,7 +542,11 @@ def evaluate_and_summarize(
     """执行全部门控校验并生成 Markdown 汇总，返回 (exit_code, summary_md, errors)。"""
     errors: list[str] = []
 
-    job_results = {"static-gates": static_result, "tests-fast": fast_result, "tests-large": large_result}
+    job_results = {"static-gates": static_result}
+    if web_result is not None:
+        job_results["web-gates"] = web_result
+    job_results["tests-fast"] = fast_result
+    job_results["tests-large"] = large_result
     for job, result in job_results.items():
         if result != "success":
             errors.append(f"上游作业 {job} 状态异常：{result or '缺失'}")
@@ -637,6 +642,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_sum.add_argument("--python-version", required=True, help="Python 版本标签，如 3.11")
     p_sum.add_argument("--static-result", required=True, help="needs.static-gates.result")
     p_sum.add_argument("--static-outcomes", required=True, help="静态门禁各步骤 outcome 的 JSON 对象")
+    p_sum.add_argument("--web-result", default=None, help="可选：needs.web-gates.result（传入时非 success 即阻断）")
     p_sum.add_argument("--fast-result", required=True, help="needs.tests-fast.result")
     p_sum.add_argument("--large-result", required=True, help="needs.tests-large.result")
     p_sum.add_argument("--fast-report", required=True, help="tests-fast 报告 JSON 路径")
@@ -668,6 +674,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         python_version=args.python_version,
         static_result=args.static_result,
         static_outcomes=static_outcomes if isinstance(static_outcomes, dict) else {},
+        web_result=args.web_result,
         fast_result=args.fast_result,
         large_result=args.large_result,
         fast_report_path=Path(args.fast_report),
