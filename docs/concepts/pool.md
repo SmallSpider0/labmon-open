@@ -70,11 +70,13 @@
 - `pool.config_change` 识别配置变动。`joint.change` 在主节点持配置锁时先停止续发，对相关盘全部提交空授权，再写配置并重算剩余授权。盘不可达时不提交配置，报告尚未同步。配置已写但恢复失败时明确报告，旧授权已作废。索引记录确认回执，认领复核以[共享盘授权](worker.md#c110)为准。
 - [联合认领](worker.md#c110)的逻辑来源为 `domain`。消费资格按登记 ID 与授权代次核对。`shared_lists[]` 带 `joint` 和 `generation`，排空项不进 `joint_scope`。`queue.joint_wait` 持清单锁按行合并同代等待记录，保留其他池未入本机窗口的行及其 `since`，按实盘认领、标记、正文和授权清理。等待项的 `wait_pool` 只决定谁计竞争，其他授权池有空卡仍能直接认领。
 - `lifecycle_guard.launch_resources` 随认领保存本机资源，`pending_start` 为未决启动保留快照占用。`group_pending` 统一接管和收尾的残留进程组检查。
-- `move_state.intent` 按原认领身份和正文核对移池意图。`move_block(pool, move)` 按执行池和有效意图判断原池排除，供选窗、认领、排空与试放共用。删除、剪行和终结只清对应意图，已发布的时长证据继续有效。
-- 各池按本池的 `owner_projects` 和权重排序，互通只合并公平用量。运行及用量行保留 `joint`、`pool`、`generation` 与 `attempt`。主机换池和代收不改变执行池，历史按记录中的池归集。
+- `move_state.intent` 按原认领身份和正文核对移池意图。`move_block(pool, move)` 按执行池和有效意图判断原池排除，供选窗、认领、排空、联合推演与短窗回填共用。删除、剪行和终结只清对应意图，已发布的时长证据继续有效。
+- 各池按本池的 `owner_projects` 和权重排序，互通只合并公平用量。运行及用量行保留 `joint`、`pool`、`generation` 与 `attempt`。`queue.pool_claims` 和联合推演按 `current` 冻结的执行池统计试跑，换池和代收不改归属。
 
 <a id="c216"></a>
 ### 216. 统一排队任务视图、池级去重列表、按需分页与 6 列排队表
+
+`forecast_rate.live_backfill` 用真实快照副本复核拼卡，和推演共用 `_cut_bar_retry`。看板短窗由 `worker.plan_view` 比对运行身份、策略和半开占用区间。私有车道回传和看板共用 `pure.run_fields` 转换时长风险时刻。
 
 - **按行找落点**。`pool.limit_context` 从已授权候选中筛出在线且策略就绪的主机，`joint_capacity` 在同一台上同时检查卡数、显存和时长。扩池按待跑行保留准入依据。单池跳过不覆盖其他池的可行计划，`collect._joint_limits` 按清单合并持续阻塞，恢复后清除。`_no_consumer` 按登记在 `joint_nofit` 记录首份全局快照时刻。下一份更新的快照仍无消费者才告警。`users._joint_views` 和 `waits._job_state_core` 共用车道确认结果，授权范围始终即时裁剪。
 - `worker.forecast_frontier` 的 `LazyLaneView` 按原下标保留整份冻结清单，按需还原任务行。`SpecInterner` 按 `forecast_pool.spec_key` 编号。`LaneFrontier` 按执行池、来源池、限长和豁免分别选窗，清单、在跑和依赖代次未变且并发余量相同就复用。并行窗口没满时继续翻页，直到读完、剩余行全属已占用的同一试跑家族，或已有完整证据确认余下行都不合格。合并候选后按当前活跃组重算公平分档。

@@ -102,15 +102,18 @@ def canary_block(key, busy, reserve=False):
             busy.add(key)
 
 
-def forecast_block(pol, lane, active):
+def forecast_block(pol, lane, active, pool=None):
     """按清单和执行池复用试跑窗口。推演不自行生成成功样本。"""
     project = lane["project"]
     rule = P.job_policy(pol, lane)
     limit = None if P.limit_exempt(rule, project) else rule.get("max_job_min")
     busy = {P.base_name(n) for n in active if n} if limit else set()
 
+    moves = lane.get("moves")
+
     def blocked(job, reserve=True):
-        code = P.job_block(pol, job, project, lane)
+        code = move_block(pool, moves.get(job["name"])) if moves else None
+        code = code or P.job_block(pol, job, project, lane)
         return code or canary_block(canary_key(job, limit, job.get("known_short")), busy, reserve=reserve)
     return blocked
 

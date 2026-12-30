@@ -20,7 +20,7 @@ from .forecast_base import (
     VRAM_PLAN_STEP_MB, _call_durk, _check_budget, _deadband_item, _future_jobs, _plan_sample, _prev_place,
 )
 from .forecast_room import (
-    _RoomHost, _UNSET, _build_ext_reg, peer_room, room_key,
+    _RoomHost, _UNSET, _build_ext_reg, _idle_mask, peer_room, room_key,
 )
 from .forecast_pool import (
     SPEC_ID, spec_key,
@@ -546,6 +546,21 @@ def _claim_samples(worker, queues, claims, speers, now, ends, blocked):
     return matches, syncing
 
 
+def _claim_input(q, bindings):
+    """复用本轮 current 读取，不为缓存判定重读登记或展开清单。"""
+    if q.get("_forward"):
+        return q["_forward"]["claims"]
+    if not q.get("joint"):
+        return _Q.claims(q)
+    pools = {}
+    rows = _Q.claims(q, pools=pools)
+    moves = {n: {"from_pool": rec["row"]["migration"]["from_pool"]}
+             for n, rec in q.get("_moves", {}).items() if not rec.get("unsent")}
+    if pools or moves:
+        bindings[q["key"]] = dict(run_pools=pools, moves=moves)
+    return rows
+
+
 def _forecast_samples(worker, queues, wait, now, pol):
     """采集主机门控、共享清单与份额。每份认领同时用于比较和排除已认领行。"""
     running = worker.running
@@ -592,12 +607,14 @@ def _forecast_samples(worker, queues, wait, now, pol):
     ks_cur = worker.ka_stuck()
     ka_stuck_u = frozenset(g["uuid"] for g in (worker.info.get("gpus") or ()) if isinstance(g, dict) and g.get("uuid") and _K.ka_card_stuck(ks_cur, g.get("i")))
     ext_cpu_busy = bool(getattr(worker, "cpu_n", 0) >= 2 and float((worker.other.get("cpu") or 0.0)) > _C.VOID_CPU)
-    claims = {q["key"]: q["_forward"]["claims"] if q.get("_forward") else _Q.claims(q) for q in all_sh_qs}
+    bindings = {}
+    claims = {q["key"]: _claim_input(q, bindings) for q in all_sh_qs}
     shared = tuple((q["key"], q["project"], fchs.get(backlog_group(q["shared"], q["project"], q.get("joint"))),
                     q["_forward"] if q.get("_forward") else
                     (_P.file_sig(q["jobs_path"]), _P.file_sig(q["state"])) if q.get("_proxy") else None)
                    for q in all_sh_qs)
     events = {
+        "bindings": bindings,
         "missing_files": _missing_files(worker, wait, all_sh_qs, speers),
         "host_pref": frozenset(q["key"] for q in all_sh_qs if q.get("joint")
                                and worker.host_pref_enabled(q, pol, now, speers[q["key"]])),
@@ -665,7 +682,7 @@ def _forecast_plan_key(fc, pending=None):
         run_rows.append((k, j["name"], rtok, bool(j.get("ram_no_shrink")),
                          bool(j.get("vrel")), (j.get("use") or {}).get("v_off") is not None,
                          j.get("pool_max_job_min"), j.get("timeout_min"), j.get("equiv_rate"), j.get("overrun_at"),
-                         j["t0"], tuple(j["gpus"]), j.get("scratch"), j.get("excl"), j.get("pool"), j.get("fair_charge"), j.get("fair_owner"), j.get("fair_epoch")))
+                         j["t0"], tuple(j["gpus"]), _idle_mask(j, j["gpus"]), j.get("scratch"), j.get("excl"), j.get("pool"), j.get("fair_charge"), j.get("fair_owner"), j.get("fair_epoch")))
     live_ram_key, live_ram_next = _deadband_map(
         None if pa is None else pa.get("live_ram"),
         sorted((k, float(v)) for k, v in live_ram.items()),
@@ -684,6 +701,7 @@ def _forecast_plan_key(fc, pending=None):
         return _plan_sample((pa or {}).get("wait"), wait_next, k, r["dur"], RUN_TOT_PLAN_STEP_M)
 
     key: dict = {
+        "bindings": fc.events.get("bindings", {}),
         "missing_files": fc.events.get("missing_files", {}),
         "pool_ledgers": (),
         "host_pref": fc.events.get("host_pref", frozenset()),
@@ -1021,7 +1039,7 @@ def _expand_forecast(w, fc, queues, wait, ctx, resume):
     reg = base["reg"]
     held = {_C.lane_key(r) for r in wait if r["held"] for h in [w.override_hit(r, lasting=True, now=now, pol=pol)]
             if h and not (h[0] == "deadline" and (resume or ((r.get("q") or {}).get("par") or 1) > 1))}
-    ctx = dict(ctx, claims=fc.claims, runs=w.run_tot(with_model=True), requests={r["key"]: r for r in fc.requests}, missing_files=fc.events["missing_files"])
+    ctx = dict(ctx, bindings=fc.events["bindings"], claims=fc.claims, runs=w.run_tot(with_model=True), requests={r["key"]: r for r in fc.requests}, missing_files=fc.events["missing_files"])
     lanes = w._forecast_collect_queues(queues, wait, now, pol, held, ctx, bool(ctx["g_whole"] and reg and reg[4]))
     if ctx.get("metrics") is not None:
         _input_counts(lanes, ctx["metrics"])

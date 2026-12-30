@@ -76,6 +76,7 @@ class RunClockTest(UnitBase, MediumTest):
         super().setUp()
         self.now = self.hosts.now()
         self.cards(40960, total=40960)
+        self.w.gp_ok = True
         self.hosts.clock.monotonic = self.hosts.now
         Path(self.m.SLOTS).mkdir(parents=True, exist_ok=True)
 
@@ -96,6 +97,22 @@ class RunClockTest(UnitBase, MediumTest):
         self.hosts.usage("t", [dict(kind="overrun", name="job_s0", project="p", min=0, t0=self.now, t1=self.now,
                                     rc="unknown", pool_max_job_min=10, equiv_run_min=10)])
         self.assertIn(pure.OVERRUN_WHY, helper.fit_out(self, ["job_s1"], project="p")["job_s1"])
+
+    def test_process_query_gap_stops_compensation(self):
+        w = self.w
+        w.ufull.add("GPU-a")
+        for k in "ab":
+            w._add_running(running_entry(k, "p", ["GPU-a"], t0=self.now, key=k), new=True)
+        a = w.running["a"]
+        self.assertEqual(a["equiv_rate"], .5)
+        self.hosts.advance(60)
+        w.gp_ok = False
+        w.gpu_sample(self.now + 60)
+        self.assertEqual((a["equiv_run_s"], a["equiv_rate"]), (30, 1))
+        self.hosts.advance(60)
+        w.gp_ok = True
+        w.gpu_sample(self.now + 120)
+        self.assertEqual((a["equiv_run_s"], a["equiv_rate"]), (90, .5))
 
     def test_window_and_stale(self):
         w = self.w

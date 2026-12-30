@@ -26,6 +26,7 @@ from . import keepalive as _K
 from . import deps as _DP
 from . import sched as _S
 from . import forecast as _FC
+from .forecast_rate import live_backfill
 from . import plan_view as _PV
 from . import cli as _CLI
 
@@ -2088,7 +2089,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             except (OSError, ValueError):
                 continue
             pid = int(r.get("pid") or 0)
-            req = _Q.new_req("slot", key, r.get("project") or "?", r.get("name") or rid, id=rid, pid=pid, ngpu=int(r.get("gpus", 1)),
+            req = _Q.new_req("slot", key, r.get("project") or "?", r.get("name") or rid, id=rid, pid=pid, ngpu=r.get("gpus", 1),
                           vram=float(r.get("vram") or 0), ram=float(r.get("ram") or 0), tag=r.get("tag"), excl=r.get("excl"),
                           share_gpu=bool(r.get("share_gpu")),
                           stop=r.get("stop") or "term", cmd=r.get("cmd", ""), log=r.get("log"), t=r.get("t") or _C.time.time(), est_min=r.get("est_min"),
@@ -2772,7 +2773,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 r["code"] = None
                 return pref_why, False
 
-        cards, why, res = _S.evaluate_candidate(x, S, now_t, pre)
+        cards, why, res = live_backfill(x, S, now_t, _S.evaluate_candidate(x, S, now_t, pre), r.get("_bar_until"))
         r["code"] = S["code"]
         if r["code"] in ("per_host", "scratch", "nofit_scratch"):
             r["skip_reservation"] = True
@@ -3443,7 +3444,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 continue
             if j.get("excl") == "host":
                 need_cards |= all_set
-            elif j.get("ngpu", 1) > 0 or j.get("excl"):
+            elif j.get("ngpu", 1) > 0 or j.get("gpus"):
                 js = {u2i[u] for u in (j.get("gpus") or ()) if u in u2i}
                 need_cards |= (js if js else all_set)
         ext_vals = self.ext.values() if isinstance(self.ext, dict) else (self.ext or ())
@@ -3814,7 +3815,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                              **({"timeout_hit": j["timeout_hit"]} if isinstance(j.get("timeout_hit"), dict) else {}),
                              **({"pstart": j["pstart"]} if j.get("pstart") is not None else {}),
                              **({"master_port": j["master_port"]} if j.get("master_port") else {}),
-                             attempt=j.get("attempt"),   # 共享清单的第几次认领（#581）：重启接管时按它认这一格还在不在 current（adopt_left）
+                             share_gpu=j.get("share_gpu"), attempt=j.get("attempt"),   # 共享清单的第几次认领（#581）：重启接管时按它认这一格还在不在 current（adopt_left）
                              **({"prog_min": prog_by[(j.get("project"), j["name"])]} if (j.get("project"), j["name"]) in prog_by else {}),
                              # 共享清单的池 id（#671）：来源已撤（借用进入归还阶段）时重启，shared_regs 按它把那条清单带成收尾车道，接管不丢共享身份
                              shared=(j.get("q") or {}).get("shared"))

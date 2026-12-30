@@ -1,6 +1,7 @@
 """worker 与看板共用的计划协议。先定整份计划，再按物理机投影，不做调度。"""
 from . import common as C
 from . import pure as P
+from . import runtime as RT
 
 
 def digest(value):
@@ -40,8 +41,12 @@ def pack_peer(view, result, covered=None):
             continue
         pi, oi = key[1:3] if key[0] == "z" else key
         row = [pi, oi, round(job["t0"]), job["t1"] and round(job["t1"]), job["gpus"]]
-        if key[0] == "z" or job.get("excl"):
-            row.extend([key[3] if key[0] == "z" else 1, job.get("excl")])
+        fields = P.run_fields(job)
+        mode = "none" if job.get("share_gpu") else job.get("excl")
+        if key[0] == "z" or mode or fields:
+            row.extend([key[3] if key[0] == "z" else 1, mode])
+            if fields:
+                row.append(fields)
         # 先按未取整的结束时刻判断，避免跨界不足半秒的行被当成已完成。
         if covered is not None and job["t1"] is not None and job["t1"] > covered:
             uncertain.append(len(rows))
@@ -78,6 +83,8 @@ def _private(st, peer, skew):
                        clock_source="planner")
             if i in uncertain:
                 job["partial_end"] = True
+            if len(span) > 2 and isinstance(span[2], dict):
+                job.update(P.run_fields(span[2], skew))
             if span and span[1]:
                 job["excl"] = span[1]
             lanes[pi]["jobs"].append(job)
@@ -148,6 +155,21 @@ def _components(states, homes):
         for h in hosts:
             edges.setdefault(("source", homes.get(h) or "", group), set()).add(h)
     return P.shared_components(edges)
+
+
+def same_resources(st, before):
+    """影响排期的策略和登记身份必须同时没变。"""
+    fields = ("job_policy", "shared_scope", "joint_scope", "shared_pools", "job_limit_sources")
+    if P.limit_view(st) != P.limit_view(before) or any(st.get(k) != before.get(k) for k in fields):
+        return False
+
+    def resources(state):
+        cards = {(g["i"], g.get("uuid")) for g in (state.get("info") or {}).get("gpus") or ()}
+        keys = ("pool", "project", "root", "jobs", "joint", "generation", "per_host")
+        lists = {tuple(q.get(k) for k in keys) for q in state.get("shared_lists") or ()
+                 if not q.get("drain") and not q.get("empty")}
+        return cards, lists
+    return resources(st) == resources(before)
 
 
 def _policy_matches(meta, members):
@@ -240,6 +262,14 @@ def unavailable_rows(st):
                 yield row_key(lane, {"name": n})
 
 
+def _matched_run(job, current, key, st):
+    if key not in current:
+        return None if isinstance(st.get("running"), list) else job
+    actual = current[key]
+    if same_run(job, actual.get("t0"), actual):
+        return dict(job, excl=mode(actual), share_gpu=actual.get("share_gpu"))
+
+
 def _project_member(st, leader, own, meta, live, versions, private=None):
     plan = leader.get("plan") or {}
     lanes = []
@@ -268,10 +298,9 @@ def _project_member(st, leader, own, meta, live, versions, private=None):
             for j in ln.get("jobs") or ():
                 if j.get("run"):
                     key = row_key(ln, j)
-                    if key not in current and isinstance(st.get("running"), list):
+                    j = _matched_run(j, current, key, st)
+                    if not j:
                         continue
-                    if current.get(key, {}).get("excl"):
-                        j = dict(j, excl=current[key]["excl"])
                 else:
                     key = row_key(ln, j)
                     if not current_row(ln, key[-1], versions):
@@ -293,8 +322,52 @@ def _project_member(st, leader, own, meta, live, versions, private=None):
     return out
 
 
-def same_run(planned, t0):
+def estimate_marks(job: dict) -> dict:
+    """只传估时来源标记，不把推演内部信息带进时间线。"""
+    if job.get("est_overrun") is True:
+        return {"est_kind": "overrun"}
+    if job.get("est_end") is True or P._fin(job.get("est_t1")):
+        return {"est_kind": "rough"}
+    return {}
+
+
+def run_end(j: dict, planned: dict, t0: float, now: float, *, conflict=False):
+    """统计释放只用于时间线。没有推演记录时按实时任务的估时顺序回退。"""
+    minimum = max(now, t0 + 60)
+    # 沿用旧计划时同名任务可能已经重跑。
+    if not same_run(planned, t0, j):
+        planned = {}
+    pt1 = P._rel_t1(planned)
+    prog = j.get("prog") or {}
+    # 项目页已把滚动外推写回 worker 时，计划终点仍在未来。
+    over = prog.get("overrun_min")
+    marks = {"est_kind": "overrun"} if over is not None and P._fin(over) and over > 0 else estimate_marks(planned)
+    if pt1 is not None and P._fin(pt1) and pt1 > t0:
+        if pt1 < now:
+            return minimum, marks or {"est_kind": "overrun"}
+        return pt1, marks
+    return _live_estimate(j, prog, marks, minimum, now, t0, conflict)
+
+
+def _live_estimate(j, prog, marks, minimum, now, t0, conflict):
+    dur = j.get("dur") if j.get("dur") is not None else j.get("est_min")
+    for end in (prog.get("eta_ts"), j.get("eta"), j.get("t1"), t0 + dur * 60 if dur is not None and P._fin(dur) else None):
+        if end is not None and P._fin(end) and end > t0:
+            return (end, marks or estimate_marks(j)) if end >= now else (minimum, {"est_kind": "overrun"})
+    # 仅冲突检查覆盖采样这一秒，时间线止于当前时刻或最短展示终点。
+    return (max(minimum, now + 1) if conflict else minimum), {"est_kind": "rough"}
+
+
+def mode(job):
+    cards = job.get("gpus") or job.get("g") or ()
+    count = job.get("gpu_n", job.get("ngpu")) or len(cards)
+    return P.effective_excl(count, job.get("excl"), job.get("share_gpu"))
+
+
+def same_run(planned, t0, actual=None):
     """推演起点按秒取整。只在核对同名运行时允许舍入差，区间相交仍精确判断。"""
+    if actual and any(actual.get(k) != v for k, v in P.run_identity(planned).items()):
+        return False
     start = planned.get("t0")
     return not (P._fin(start) and P._fin(t0) and abs(start - t0) > 1)
 
@@ -302,12 +375,14 @@ def same_run(planned, t0):
 def _conflict(projected, skews):
     """返回首个独占冲突的来源。run 有缓存运行行，live 只有实时占用。"""
     intervals = []
-    def add(job, target, idx, skew, source):
+    def add(job, target, idx, skew, source, planned=None):
         start, end = job.get("t0"), P._rel_t1(job)
+        if source != "plan" and P._fin(start):
+            end = run_end(job, planned or {}, start, st.get("t") or start, conflict=True)[0]
         if not P._fin(start) or not P._fin(end) or end <= start or job.get("hold") or P.is_hold(job.get("name")):
             return
         cards = [i if type(i) is int else idx[i] for i in job.get("gpus") or () if type(i) is int or i in idx]
-        intervals.append((start - skew, end - skew, target, cards, source, job.get("excl")))
+        intervals.append((start - skew, end - skew, target, cards, source, mode(job)))
 
     for h, st in projected.items():
         idx = {g["uuid"]: g["i"] for g in (st.get("info") or {}).get("gpus") or () if "uuid" in g and "i" in g}
@@ -317,11 +392,10 @@ def _conflict(projected, skews):
                 if job.get("run"):
                     key = row_key(ln, job)
                     actual = live.get(key)
-                    if actual:
-                        if not same_run(job, actual.get("t0")):
-                            continue
-                        job = dict(job, **live.pop(key))
-                    add(job, h, idx, skews.get(h, 0), "run")
+                    if not actual:
+                        add(job, h, idx, skews.get(h, 0), "run", job)
+                    elif same_run(job, actual.get("t0"), actual):
+                        add(live.pop(key), h, idx, skews.get(h, 0), "run", job)
                 else:
                     add(job, job.get("host") or h, idx, P.plan_skew(job, skews.get(h, 0)), "plan")
         for job in live.values():
@@ -351,6 +425,93 @@ def interval_conflict(intervals, *, cross_only=False):
     return None
 
 
+def carry_identity(lane, job):
+    return [job.get(k, lane.get(k)) for k in ("joint", "generation", "attempt", "attempt_id")]
+
+
+def _host_pool(host):
+    return host.get("pool_id") or (host["status"].get("share") or {}).get("pool")
+
+
+def active_trials(group):
+    active = {}
+    for host in group.values():
+        for job in host["status"].get("running") or ():
+            pool = job.get("pool") or _host_pool(host)
+            key = row_key(job, job)[:2]
+            active.setdefault((key, pool), set()).add(P.base_name(job["name"]))
+    return active
+
+
+def _carry_policy(host, key, pending, row, active):
+    h, st = host["id"], host["status"]
+    lane = pending.get("todo") or pending["lane"]
+    pool = _host_pool(host)
+    name = key[-1]
+    move = pending.get("migration") or (lane.get("migrations") or {}).get(name)
+    if RT.move_block(pool, move):
+        return False
+    for target, w in pending["waiting"]:
+        if RT.move_block(pool, w.get("migration")) or (target == h and P.policy_wait(w)):
+            return False
+    return _carry_limit(st, lane, pending, key, active, pool, row)
+
+
+def _carry_limit(st, lane, pending, key, active, pool, row):
+    name = key[-1]
+    minutes = (lane.get("admission") or {}).get(name)
+    lower = pending.get("admit_overrun_min")
+    job = dict(name=name, project=key[1], admit_min=max(minutes or 0, lower or 0) or None)
+    rule = st.get("job_policy") or st
+    if job["admit_min"] and P.job_block(rule, job, key[1], lane):
+        return False
+    limit = P.run_limits(rule, job, lane)["pool_max_job_min"]
+    if limit:
+        busy = active.get((key[1:3], pool), ())
+        known = (lane.get("known_short") or {}).get(name)
+        if RT.canary_block(RT.canary_key(job, limit, known), busy):
+            return False
+    return _carry_timeout(lane, name, row)
+
+
+def _carry_timeout(lane, name, row):
+    timeout = (lane.get("timeouts") or {}).get(name) or lane.get("timeout_min")
+    if timeout and abs((row.get("timeout_at") or 0) - row["t0"] - 60 * timeout) > 1:
+        return False
+    return not any(k in row for k in ("timeout_at", "timeout_kind", "truncated", "timeout_risk")) or (
+        P._fin(row.get("timeout_at")) and all(k in row for k in ("timeout_risk", "truncated", "natural_t1")))
+
+
+def carry_allowed(host, key, pending, row, identity, active, now):
+    lane = pending.get("todo") or pending["lane"]
+    current = carry_identity(lane, lane)
+    if identity != current and (identity or any(current)):
+        return False
+    shared = _host_pool(host) if lane.get("joint") else P.pause_scope(lane)
+    if P.override_hit(host["status"].get("overrides") or (), key[1], now,
+                      kinds=("pause", "target_pause", "drain"), shared=shared):
+        return False
+    return _carry_policy(host, key, pending, row, active)
+
+
+def carry_conflict(h, prior, keys, rows, live_keys, plans):
+    """新增占卡仍须避让。既有运行也须复核独占，不能沿用另一代的释放时间。"""
+    runs = dict(zip(keys.get("run", ()), (r for r in prior if r["st"] == "run")))
+    live = iter(live_keys.get("run", ()))
+    intervals = []
+    for r in rows:
+        if r["st"] != "run":
+            continue
+        before = runs.get(next(live, None))
+        same = (before and before["t0"] == r["t0"] and before["g"] == r["g"]
+                and before["t1"] >= r["t1"] and mode(before) == mode(r))
+        lock = mode(r) or (None if same else "gpu")
+        intervals.append((r["t0"], r["t1"], h, r["g"], "run", lock))
+    if intervals and plans:
+        intervals.extend((r["t0"], r["t1"], h, r["g"], "plan", mode(r)) for r in plans)
+        return interval_conflict(intervals, cross_only=True)
+
+
 def _project_component(members, winner, meta, offline, skews):
     leader = members[winner]
     peers = leader.get("plan_peers") or {}
@@ -370,7 +531,7 @@ def _project_component(members, winner, meta, offline, skews):
     if _policy_matches(meta, members):
         projected = {h: _project_member(st, leader, h == winner, meta, live, versions, private.get(h))
                      for h, st in members.items()}
-        if not (len(members) > 1 or leader.get("plan_meta")) or not _conflict(projected, skews):
+        if not (len(members) > 1 or leader.get("plan_meta") or leader.get("running")) or not _conflict(projected, skews):
             return projected
         reason = "conflict"
     else:
@@ -382,16 +543,16 @@ def _project_component(members, winner, meta, offline, skews):
 
 def project(states, homes=None, offline=(), skews=None, *, superseded=()):
     """一次选择一个发布者。只投影同源未来行，各机真实运行行保留在原机。"""
-    result = {}
+    result, offsets = {}, skews or {}
     for _, hosts in _components(states, homes or {}):
         members = {h: states[h] for h in hosts}
-        now = max(P._num(st.get("t")) or 0 for st in members.values())
+        now = max((P._num(st.get("t")) or 0) - offsets.get(h, 0) for h, st in members.items())
         candidates = [h for h, st in members.items() if isinstance(st.get("plan"), dict)]
         if not candidates:
             result.update(members)
             continue
         online = [h for h in candidates if h not in offline]
-        ranked = {h: _candidate(h, members[h], members, now, offline) for h in online or candidates}
+        ranked = {h: _candidate(h, members[h], members, now + offsets.get(h, 0), offline) for h in online or candidates}
         winner = max(ranked, key=lambda h: (h not in superseded, ranked[h][0]))
         meta = ranked[winner][1]
         result.update(_project_component(members, winner, meta, offline, skews or {}))

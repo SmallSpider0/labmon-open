@@ -18,7 +18,7 @@ def queued_times(row: dict, offset: float) -> dict:
     skew = WP.plan_skew(row, offset)
     if not skew:
         return row
-    return dict(row, **{k: row[k] - skew for k in ("t0", "t1") if WP._fin(row.get(k))})
+    return dict(row, **WP.run_fields(row, skew), **{k: row[k] - skew for k in ("t0", "t1") if WP._fin(row.get(k))})
 
 
 def _handoff(entries: dict) -> tuple[dict, set]:
@@ -164,7 +164,12 @@ class QueueRows:
             return row
         key = self.key(hid, lane, job or {"name": row["n"]})
         if row["st"] in ("plan", "run"):
-            self.occ_keys.setdefault(hid, {}).setdefault(row["st"], []).append(protocol.digest(key))
+            keys = self.occ_keys.setdefault(hid, {})
+            identity = protocol.carry_identity(lane, job or lane)
+            token = protocol.digest((key, identity) if row["st"] == "run" else key)
+            keys.setdefault(row["st"], []).append(token)
+            if row["st"] == "plan" and any(identity):
+                keys.setdefault("identity", {})[token] = identity
         else:
             self.facts.setdefault(hid, []).append((row["t1"], key))
         return row
@@ -331,15 +336,7 @@ def _same_plan_member(host: dict, prev: dict, same_storage: Callable[[dict, dict
             meta.get("component_id") != prev_meta.get("component_id")
             or set(meta.get("input_versions") or ()) != set(prev_meta.get("input_versions") or ())):
         return False
-    if any(st.get(k) != before.get(k) for k in ("job_limit_revision", "job_policy", "shared_scope", "joint_scope", "shared_pools")):
-        return False
-
-    def resources(state):
-        cards = {(g["i"], g.get("uuid")) for g in (state.get("info") or {}).get("gpus") or ()}
-        lists = {(q.get("pool"), q.get("project"), q.get("root"), q.get("jobs"), q.get("generation"), q.get("per_host"))
-                 for q in state.get("shared_lists") or () if not q.get("drain") and not q.get("empty")}
-        return cards, lists
-    return resources(st) == resources(before)
+    return protocol.same_resources(st, before)
 
 
 def carry_since(now: float | None) -> float:
@@ -361,43 +358,35 @@ def _carry_plan(group: dict, occ: dict, old: dict, queues: QueueRows, now: float
                 if not key[2]:
                     # 老用量和在跑记录可能没有清单定位，只在同盘内避让同名任务。
                     unlocated.add((queues._homes[h], key[1], key[3]))
-    pending = {protocol.digest(k): (k, row["lane"]) for k, row in queues.pending.items()
+    pending = {protocol.digest(k): (k, row) for k, row in queues.pending.items()
                if not group.keys().isdisjoint(row["hosts"]) and k not in done and (k[0], k[1], k[3]) not in unlocated}
+    active = protocol.active_trials(group)
     plans, kept = {}, {}
     for h, host in group.items():
         prior = old["occ"].get(h, ())
         keys = old["occ_meta"].get("keys", {}).get(h, {})
-        runs = dict(zip(keys.get("run", ()), (r for r in prior if r["st"] == "run")))
-        live = iter(queues.occ_keys.get(h, {}).get("run", ()))
-        intervals = []
-        for r in occ[h]:
-            if r["st"] == "run":
-                before = runs.get(next(live, None))
-                if (before and before["g"] == r["g"] and before["t1"] >= r["t1"]
-                        and before.get("excl") == r.get("excl")):
-                    continue
-                # 回填沿用新增占卡即避让的规则，不改变正常投影的共享卡语义。
-                intervals.append((r["t0"], r["t1"], h, r["g"], "run", r.get("excl") or "gpu"))
         plans[h], kept[h] = [], []
         for token, r in zip(keys.get("plan", ()), (r for r in prior if r["st"] == "plan")):
             if token not in pending or r["t1"] <= max(now, r["t0"]):
                 continue
-            key, lane = pending[token]
-            shared = host.get("pool_id") if lane.get("joint") else WP.pause_scope(lane)
-            if (h, key) in queues.held or WP.override_hit(
-                    host["status"].get("overrides") or (), key[1], now + clock_skew(host),
-                    kinds=("pause", "target_pause", "drain"), shared=shared):
+            key, item = pending[token]
+            identity = keys.get("identity", {}).get(token)
+            if (h, key) in queues.held or not protocol.carry_allowed(
+                    host, key, item, r, identity, active, now + clock_skew(host)):
                 continue
             plans[h].append(r)
             kept[h].append(token)
-        if intervals and plans[h]:
-            intervals.extend((r["t0"], r["t1"], h, r["g"], "plan", r.get("excl")) for r in plans[h])
-            if protocol.interval_conflict(intervals, cross_only=True):
-                return False
+            del pending[token]
+        if protocol.carry_conflict(h, prior, keys, occ[h], queues.occ_keys.get(h, {}), plans[h]):
+            return False
     for h, rows in plans.items():
         if rows:
             occ[h].extend(rows)
-            queues.occ_keys.setdefault(h, {})["plan"] = kept[h]
+            keys = queues.occ_keys.setdefault(h, {})
+            keys["plan"] = kept[h]
+            identities = old["occ_meta"]["keys"][h].get("identity")
+            if identities:
+                keys["identity"] = identities
     return any(plans.values())
 
 

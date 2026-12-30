@@ -150,6 +150,37 @@ class JointForecastTest(SmallTest):
         b = b or ledger(policy("B"))
         return worker.backlog_sched(T, lanes, views, host_pool={"a": "A", "b": "B"}, pools={"B": b}, **a, **kw)
 
+    def test_move_and_frozen_execution_pool(self):
+        q = lane("lane", "p", [dict(task("job_s1"), admit_min=10)], par=2)
+        q.update(host_pools={"a": "A", "b": "B"}, moves={"job_s1": {"from_pool": "A"}})
+        for pol in (policy("A"), policy("A", max_job_min=120)):
+            self.assertEqual(self.solve([q], a=ledger(pol))[0][0]["host"], "b")
+        self.assertIsNone(worker.backlog_next(T, q, view((0, 40)), host="a"))
+        q.update(hosts=["a"], moves={}, run=[("p", "job_s0", T + 600)], run_pools={"job_s0": "A"})
+        for host in ("draining", "b", "revoked"):
+            q["run_hosts"] = [host]
+            out, _ = self.solve([q], a=ledger(policy("A", max_job_min=30)))
+            self.assertEqual(out[0]["t0"], T + 600)
+        probe = dict(q, ext=q["run"], per_host=1)
+        room = dict(view((0, 40)), max_job_min=30)
+        self.assertEqual(worker.backlog_next(T, probe, room, host="a"), T + 600)
+        self.assertEqual(worker.backlog_next(T, probe, room, host="b"), T)
+        q.update(hosts=["b"], run_hosts=["b"])
+        self.assertEqual(self.solve([q], b=ledger(policy("B", max_job_min=30)))[0][0]["t0"], T)
+
+    def test_private_canary_refills_after_blocked_rows(self):
+        jobs = [dict(task(n), admit_min=10, canary_pool=True) for n in ("job_s1", "job_s2", "other")]
+        private = dict(key="local", project="p", par=2, jobs=jobs, since=T)
+        v = dict(view((10, 40), (1, 40)), nrun=2, max_job_min=30,
+                 priv=forecast_pool._pack_priv([private], {"local": [0]}))
+        v["jobs"][0][2] = "job_s0"
+        q = lane("queue", "q", [task("shared")], hosts=["b"])
+        result = {}
+        self.solve([q], views={"a": v, "b": view((0, 40))}, priv_host="a", priv_out=result)
+        self.assertEqual(result[0, 2]["t0"], T + 60)
+        self.assertGreaterEqual(result[0, 0]["t0"], T + 600)
+        self.assertGreaterEqual(result[0, 1]["t0"], result[0, 0]["t1"])
+
     def test_group_weights_and_single_charge(self):
         scope = dict(pools=["A", "B"], hosts={"A": ["a"], "B": ["b"]}, revision="v1")
         a = ledger(policy("A", pw={"u": 2}, fair_scope=scope), {"p": 5, "q": 1})

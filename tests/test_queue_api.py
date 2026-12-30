@@ -54,6 +54,29 @@ def _events() -> list[dict]:
 class QueueValidationTest(LargeTest):
     """写前强校验、路径围栏与跨项目互斥单元测试。"""
 
+    def test_gpu_count_ignores_command_text(self):
+        for cmd in ("echo 'gpus=2'", 'echo "text # gpus=2 more"', "echo gpus=bad"):
+            self.assertEqual(QCTL.validate_line("job | " + cmd)["job"]["ngpu"], 1)
+            self.assertEqual(QCTL.validate_line("job | " + cmd + " # gpus=0")["job"]["ngpu"], 0)
+
+    def test_gpu_count_and_mode(self):
+        from labmon.worker import cli, queue
+        for hint in ("gpus=-1", "gpus=1.9", "gpus=0.5", "gpus=2x", "gpus=", "ngpu=-1",
+                     "gpus=0 excl=gpu", "vram=0 exclusive=gpu", "gpus=1 gpus=1", "gpus=1 ngpu=2"):
+            with self.assertRaisesRegex(QCTL.QueueError, "非负整数"):
+                QCTL.validate_line("job | true # " + hint)
+        for n, mode, expected in ((0, "host", "host"), (0, "none", None), (1, "gpu", "gpu"), (2, "none", None)):
+            job = QCTL.validate_line(f"job | true # gpus={n} excl={mode}")["job"]
+            self.assertEqual((job["ngpu"], job["excl"]), (n, expected))
+        for n in (-1, 1.9, 0):
+            req = queue.new_req("slot", "s", "p", "job", ngpu=n, excl="gpu")
+            self.assertTrue(req["gpu_error"])
+            self.assertEqual((req["ngpu"], req["excl"]), (0, None))
+        for args in (["-1"], ["1.5"], ["0", "--exclusive", "gpu"], ["1", "--gpus", "2"]):
+            with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as err:
+                cli.slot_main(["--host", "a", "--project", "p", "--name", "j", "--gpus", *args, "--", "true"])
+            self.assertEqual(err.exception.code, 2)
+
     def test_validate_line_syntax_and_injection(self):
         # 合法行
         ok = QCTL.validate_line("exp1 | python train.py --lr 1e-3  # gpus=1 vram=12 est_min=30 after=prep")

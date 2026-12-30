@@ -1567,42 +1567,35 @@ def parse_jobs(text):
 
 def job_body(cmd):
     """清单行的命令正文（去掉行尾 # 提示，唯一实现，#706 / #1171）：识别单双引号与反斜杠转义（含转义空白 `\\ #`），绝不误切命令正文。"""
-    s = cmd or ""
-    in_sq = False
-    in_dq = False
-    esc = False
-    ws_esc = False
+    return _job_parts(cmd or "")[0]
+
+
+def _job_parts(s):
+    """沿用尾注边界，无尾注时兼容引号外独立的旧卡数提示。"""
+    inline = quote = None
+    escaped = False
     for i, ch in enumerate(s):
-        if esc:
-            ws_esc = (not in_dq) and ch.isspace()
-            esc = False
-            continue
-        if in_sq:
-            if ch == "'":
-                in_sq = False
-            ws_esc = False
-            continue
-        if in_dq:
-            if ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_dq = False
-            ws_esc = False
-            continue
-        if ch == "\\":
-            esc = True
-            ws_esc = False
-        elif ch == "'":
-            in_sq = True
-            ws_esc = False
-        elif ch == '"':
-            in_dq = True
-            ws_esc = False
-        elif ch == "#" and i > 0 and s[i - 1].isspace() and not ws_esc:
-            return s[:i - 1]
-        else:
-            ws_esc = False
-    return s
+        if escaped:
+            escaped = False
+        elif ch == "\\" and quote != "'":
+            escaped = True
+        elif quote:
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch.isspace():
+            if s.startswith("#", i + 1):
+                return s[:i], None
+            if inline is None and s.startswith("gpus=", i + 1):
+                inline = re.compile(r"gpus=([0-9]+)(?=$|[\s,;])").match(s, i + 1)
+    return s, inline
+
+
+def _resource_hints(s):
+    body, inline = _job_parts(s)
+    tail = s[len(body):]
+    return tail, gpu_count([inline.group(1)] if inline else gpu_count_hint(tail))
 
 
 def inject_tail_hint(line, key, val):
@@ -1628,13 +1621,30 @@ def inject_tail_hint(line, key, val):
     return "%s|%s" % (head, new_cmd) if sep else new_cmd
 
 
+RUN_FIELDS = ("natural_t1", "timeout_at", "timeout_risk", "truncated", "timeout_kind", "pool_max_job_min", "overrun_at", "overrun_risk")
+
+
+def run_identity(job):
+    return {k: job[k] for k in ("attempt", "attempt_id", "generation") if job.get(k) is not None}
+
+
+def run_fields(y, skew: float = 0):
+    """只换算绝对时刻，分钟数、布尔标志和超时类型保持原值。"""
+    out = {k: y[k] for k in RUN_FIELDS if k in y}
+    if skew:
+        for k in ("natural_t1", "timeout_at", "overrun_at"):
+            if _fin(out.get(k)):
+                out[k] -= skew
+    return out
+
+
 def effective_excl(ngpu, excl=None, share_gpu=False):
     """统一判定任务有效独占模式（唯一实现，#889）：
     - 显式 exclusive=none 或 share_gpu=True：放开拼卡，返回 None；
     - 显式 gpu / host：保持原值；
     - 未显式放开且 ngpu >= 2：默认整卡独占 "gpu"（防多卡模型并行被打碎与拼卡干扰，自动走 excl_hold 预约排空）；
     - 其余（ngpu <= 1）：返回 None。"""
-    if share_gpu or excl == "none":
+    if share_gpu or excl == "none" or (ngpu == 0 and excl == "gpu"):
         return None
     if excl in ("gpu", "host"):
         return excl
@@ -1704,7 +1714,7 @@ def _split_card(rows, full, live):
         yield key, w / scale, rate
 
 
-def gpu_accounting(jobs, gpus, *, full=None, live_util=None):
+def gpu_accounting(jobs, gpus, *, full=None, live_util=None, compensate=True):
     """以任务对象 id 为键，逐卡分摊后合计。估值用 GiB，实测与卡容量用 MiB。"""
     totals, saturated = {}, set(full or ())
     for g in gpus:
@@ -1735,7 +1745,7 @@ def gpu_accounting(jobs, gpus, *, full=None, live_util=None):
     for card, rows in by_card.items():
         for key, share, rate in _split_card(rows, card in saturated, (live_util or {}).get(card)):
             out[key] += share
-            rates[key].append(rate)
+            rates[key].append(rate if compensate else 1.0)
     return out, {k: max(0.5, sum(v) / len(v)) if v else 1.0 for k, v in rates.items()}
 
 
@@ -1929,6 +1939,10 @@ def admit_minutes(groups, r, deps=None, evidence=None):
     return value or None
 
 
+def policy_wait(row):
+    return row.get("code") in (*JOB_LIMIT_CODES, CANARY_WAIT, "job_policy")
+
+
 def job_limit_hit(limit, exempt, hold, admit_min):
     if limit is None or exempt or hold:
         return None
@@ -2013,6 +2027,12 @@ def joint_spec(h, est=None):
     return [count, floor]
 
 
+def hint_error(h, joint=False):
+    if joint and joint_spec(h)[2:3] == ["model"]:
+        return JOINT_ERRORS["model"]
+    return h.get("gpu_error") or h.get("scratch_error")
+
+
 def job_spec(info, n, h, est, dur, durk=None, cut=None, v_tail=None, c_ref=1.0):
     """构造准入核心 place 认的任务规格 dict（as_job 与推演队列共用，含 dur/durk/cut/util/c_ref/v_tail/deps/gang）。"""
     hold = is_hold(n)
@@ -2035,6 +2055,8 @@ def job_spec(info, n, h, est, dur, durk=None, cut=None, v_tail=None, c_ref=1.0):
             extra["joint_error"] = JOINT_ERRORS[spec[2]]
     u_val = _positive_util(est.get("util")) if isinstance(ngpu, int) and ngpu > 0 else None
     cr_val = _norm_cr_spec(c_ref) if isinstance(ngpu, int) and ngpu > 0 else None
+    if h.get("gpu_error"):
+        extra["joint_error"] = h["gpu_error"]
     if h.get("scratch_error"):
         extra["scratch_error"] = h["scratch_error"]
     return {**extra, "scratch": h.get("scratch", 0.0), "admit_min": h.get("admit_min", h.get("est_min")), "name": n, "ngpu": h["ngpu"], "vram": est["vram"], "src": est["src"], "ram": est["ram"], "ram_src": est["ram_src"], "excl": excl,
@@ -2281,7 +2303,7 @@ def shared_wait_tier(cw):
     使异构混池中可认领主机（如 4 卡机）严格优先于少卡机 nofit / 单机 miss / held，防等待原因污染。"""
     if not isinstance(cw, dict):
         return 3
-    if cw.get("code") in (*JOB_LIMIT_CODES, CANARY_WAIT) or cw.get("held") or cw.get("miss") or str(cw.get("why") or "").startswith("缺本地文件"):
+    if policy_wait(cw) or cw.get("held") or cw.get("miss") or str(cw.get("why") or "").startswith("缺本地文件"):
         return 3
     dep = cw.get("dep")
     if dep in DEAD_DEPS:
@@ -2294,9 +2316,27 @@ def shared_wait_tier(cw):
     return 0 if pos is not None else 1
 
 
-def gpu_count_hint(tail, inline=""):
-    """区分显式卡数和默认卡数。"""
-    return re.search(r"(?<![\w-])gpus=(\d+(?:\.\d+)?)", tail or inline) or re.search(r"(?<![\w-])ngpu=(\d+)\b", tail)
+GPU_COUNT_ERROR = "gpus 只能声明一次，须为非负整数，零卡不能整卡独占"
+
+
+def gpu_count_error(count, excl):
+    if type(count) is not int or count < 0 or (count == 0 and excl == "gpu"):
+        return GPU_COUNT_ERROR
+
+
+def gpu_count_hint(tail):
+    """仅校验尾注中的显式卡数声明。"""
+    return re.findall(r"(?<![\w-])(?:gpus|ngpu)=([^\s,;]*)", tail)
+
+
+def gpu_count(values):
+    if values:
+        if len(values) == 1 and re.fullmatch("[0-9]+", values[0]):
+            try:
+                return int(values[0])
+            except ValueError:
+                pass
+        return -1
 
 
 def _scratch_hint(tail):
@@ -2318,7 +2358,7 @@ def job_hints(cmd):
     提示键前面不能是 - 或单词字符：命令自己的参数 --gpus=0、--ram=64 不算；needs=、after=、gang= 只认 # 之后。
     worker 与队列工具共用唯一实现。"""
     s = cmd or ""
-    tail = s[len(job_body(s)):]
+    tail, g = _resource_hints(s)
     resources = tail or s
     f = lambda k: re.search(r"(?<![\w-])%s=(\d+(?:\.\d+)?)" % k, resources)
     v, r, c = f("vram"), f("ram"), f("cpus")
@@ -2329,23 +2369,25 @@ def job_hints(cmd):
     gg = re.search(r"(?<![\w-])gang=([\w.-]+)(?::(\d+))?", tail)
     # 逗号可分隔候选机型，也可衔接下一项提示（gpu=L4,A100,high_mem=1）。
     gpu_values = re.findall(r"(?<![\w-])gpu=((?:[^\s,;]|,(?!\s*[\w-]+=)\s*)*)", tail)
-    g = gpu_count_hint(tail, s)
     hm_m = re.search(r"(?<![\w-])high_mem=(1|0|true|false|yes|no)(?=$|[\s,;])", tail, re.I)
     tm_val = next((float(m.group(1)) for m in re.finditer(r"(?<![\w-])timeout_min=(\d+(?:\.\d+)?)(?=$|[\s,;])", tail) if float(m.group(1)) > 0), None)
     cu_val = next((float(m.group(1)) for m in re.finditer(r"(?<![\w-])max_cu=(\d+(?:\.\d+)?)(?=$|[\s,;])", tail) if float(m.group(1)) > 0), None)
     vram = float(v.group(1)) if v else 0.0
     gpu_v = gpu_values[0] if gpu_values else None
     gpu_is_cpu = bool(gpu_v and gpu_v.lower() in ("cpu", "none"))
-    if g:
-        ngpu = int(float(g.group(1)))
+    if g is not None:
+        ngpu = g
         gpu_bad = (ngpu >= 1 and gpu_is_cpu) or (ngpu == 0 and bool(gpu_v) and not gpu_is_cpu)
     else:
         ngpu = 0 if (gpu_is_cpu or (v and vram == 0.0)) else 1
         gpu_bad = False
     raw_excl = x.group(1) if x else None
+    error = gpu_count_error(ngpu, raw_excl)
+    if error:
+        ngpu, raw_excl = 0, None
     share_gpu = raw_excl == "none"
     hm_val = (hm_m.group(1).lower() in ("1", "true", "yes")) if hm_m else None
-    return {**_scratch_hint(tail), "ngpu": ngpu, "vram": vram, "ram": float(r.group(1)) if r else 0.0,
+    return {**_scratch_hint(tail), **({"gpu_error": error} if error else {}), "ngpu": ngpu, "vram": vram, "ram": float(r.group(1)) if r else 0.0,
             "tag": t.group(1) if t else None, "excl": effective_excl(ngpu, raw_excl, share_gpu),
             "share_gpu": share_gpu, "est_min": minutes if minutes is not None and _fin(minutes) and minutes > 0 else None,
             "cpus": float(c.group(1)) if c else None, "io": io.group(1) if io else None,

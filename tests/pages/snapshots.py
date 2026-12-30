@@ -201,7 +201,7 @@ def _host_a() -> dict:
         {"kind": "queue", "queue": q_a, "root": root_a, "project": "proj-a", "name": "alpha_train_s1", "pid": 2001, "gpus": ["GPU-aaaa-0"],
          "tag": "record", "hold": False, "stop": "boundary", "use": use, "cmd": "python train.py --seed 1", "est": est,
          "acct": {"ram": 5.83, "vram": 21453, "cpu": 4.0}, "io_sus": NOW - 20 * 60, "log": "logs/alpha_train_s1.log", "tail": ["step 40/100", "loss 0.31"], "vram": 42.0,
-         "excl": "gpu", "est_min": 300.0, "oom0": None, "owner_gpu": None, "wait": 1.6, "link": "proj-a", "cpus": 4.0, "io": "heavy",
+         "excl": None, "est_min": 300.0, "oom0": None, "owner_gpu": None, "wait": 1.6, "link": "proj-a", "cpus": 4.0, "io": "heavy",
          # 项目看板按进度算的预计结束故意比推演的 t1 晚一小时：总览的「预计全部跑完」只取推演
          "prog": {"progress": [40, 100], "eta_ts": NOW + 9 * H, "eta_source": "近期速度", "rate_per_min": 2.5, "dur_min": 300.0}, "t0": NOW - 2 * H},
         {"kind": "queue", "queue": q_b, "root": root_b, "project": "proj-b", "name": "hold_until_data", "pid": 2003, "gpus": [], "tag": None,
@@ -222,7 +222,7 @@ def _host_a() -> dict:
         "est": {"ram": 5.8, "vram": 20.9, "src": "提示值", "ram_src": "同队列 近 2 次峰值 ×1.1", "cpus": 8, "cpu_src": "同名 近 3 次峰值 ×1.1"} if name else None,
         "why": why, "since": since, "miss": miss, "held": held, "dep": dep, "pos": pos, "start": start, "cpu_wait": cpu_wait}
     waiting = [
-        w("alpha_train_s2", "proj-a", root_a, q_a, "显存不够：GPU-aaaa-0 余 24 GiB，要 21 GiB 还得等独占的跑完", NOW - 40 * 60,
+        w("alpha_train_s2", "proj-a", root_a, q_a, "显存不够：GPU-aaaa-0 余 24 GiB，要 21 GiB 且需独占整卡", NOW - 40 * 60,
           {"n": 1, "focus": True, "ratio": 18.9, "barrier": True}, NOW + 3 * H, excl="gpu"),
         w("alpha_train_s3", "proj-a", root_a, q_a, "等屏障放行", NOW - 10 * 60,
           {"n": 2, "focus": True, "ratio": 18.9, "barrier": False, "behind": ["proj-a", "alpha_train_s2"]}, NOW + 5 * H),
@@ -286,7 +286,7 @@ def _host_a() -> dict:
             "lw": local_writes(status["info"]["rootfs"], status["storage"]["wrote"], status["storage"]["own"]),     # overview._annotate
             "platform": {"job": "ME"}, "clock": int(NOW), "stopped": None, "age": 4.0, "worker_up": True,
             "health": {"state": "ok", "fails": 0, "since": None, "why": None}, "lease_end": NOW + 5 * 86400, "auto_res": {"at": NOW + 4 * 86400, "off": False}, "renew": None,
-            "log": ["2026-11-07 07:37:49 开始 alpha_train_s1（GPU 0 GPU-aaaa-0），独占卡", "2026-11-07 07:40:01 等待 alpha_train_s2：显存不够"],
+            "log": ["2026-11-07 07:37:49 开始 alpha_train_s1（GPU 0 GPU-aaaa-0）", "2026-11-07 07:40:01 等待 alpha_train_s2：显存不够"],
             "done": [_done("alpha_train_s0", "proj-a", "0", NOW - 5 * H, NOW - 4.5 * H, root_a, q_a, with_host=["beta_old"]),
                      _done("beta_eval_s0", "proj-b", "1", NOW - 7 * H, NOW - 6 * H, root_b, q_b),
                      _done("alpha_hold_0", "proj-a", "0", NOW - 8 * H, NOW - 7.5 * H, root_a, q_a, excl="gpu", with_gpu=["beta_eval_s0"])],

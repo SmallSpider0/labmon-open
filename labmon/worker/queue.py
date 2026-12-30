@@ -292,14 +292,14 @@ def _resume(req):
 check_scratch = _OP.check_scratch
 
 
-def check_pending_limits(q, ctx, unsupported=False):
+def check_pending_limits(q, ctx, unsupported=False, joint=False):
     text = _C.read(q["jobs_path"], strict=True)
-    if not ctx and "scratch=" not in text:
+    if not ctx and not joint and not any(k in text for k in ("scratch=", "gpus=", "ngpu=", "excl", "gpu=")):
         return
     cur, done, failed, _, verify = _OP._locked_state(q["state"])
     skip = cur | done | failed | verify
     lines = [(n, cmd) for n, cmd in parse_jobs(text) if n not in skip]
-    check_scratch(lines, unsupported)
+    check_scratch(lines, unsupported, joint)
     _S.check_limits(ctx, lines)
 
 
@@ -316,6 +316,8 @@ def _expand_specs(q, entries, active, ctx=None, cache=None, sig=None, ready=Fals
         if marked(entries, name) or name in active:
             continue
         h = row_hints(name, cmd)
+        if h.get("gpu_error"):
+            return "gpu_count", None
         if h.get("scratch_error"):
             return "scratch_invalid", None
         if unsupported and h.get("scratch"):
@@ -517,9 +519,9 @@ def _joint_edit(directory, req, index=None, valid=None, cache=None):
                 raise ValueError()
             if not index:
                 try:
-                    check_pending_limits(q, req.get("job_limit"), req.get("scratch_unsupported"))
+                    check_pending_limits(q, req.get("job_limit"), req.get("scratch_unsupported"), joint=True)
                 except _OP.ScratchError as exc:
-                    return {"refused": "scratch_invalid" if exc.code == 400 else "scratch"}
+                    return {"refused": exc.reason or ("scratch_invalid" if exc.code == 400 else "scratch")}
                 except _OP._OpError:
                     return {"refused": "job_limit"}
             reply = _joint_install(q, path, reg, old, req)
@@ -766,14 +768,15 @@ def rows_left(state, rows, cur=(), skip_verify=False, *, joint_claims=None):
                 and not (skip_verify and n + _P.VERIFY_EXT in m)]
 
 
-def claims(q, mine=()):
+def claims(q, mine=(), *, pools=None):
     """共享清单（#581）里别的主机正认领着的行：current 里名字不在 mine 里的 [(名称, PID, 开始, 放行的主机, attempt)]；不是共享清单为 []。
     推演按放行的主机取它们的预计结束占住全池 par（forecast 的 ext），todo 按它把所在主机失联的行列成冻结（list_state）。
     只用于推演与展示，不做锁内判定，读不了按没有（下一轮重读）；认领与收尾在锁内另用 strict 读。"""
     if not q.get("shared"):
         return []
     mine = set(mine)
-    return [c for c in read_current(q["state"]) if c[0] not in mine]
+    rows = read_current(q["state"]) if pools is None else read_current(q["state"], pools=pools)
+    return [c for c in rows if c[0] not in mine]
 
 
 def claimed(q, mine=()):
@@ -927,6 +930,9 @@ def new_req(kind, key, project, name, **kw):
     r = {"key": key, "kind": kind, "project": project, "name": name, "ngpu": 1, "vram": 0.0, "ram": 0.0, "tag": None, "excl": None, "share_gpu": False,
          "est_min": None, "cpus": None, "scratch": 0.0, "io": None, "needs": [], "deps": [], "deps_any": [], "gang": None, "gn": None, "cmd": "", "q": None, "root": None, "queue": None}
     r.update(kw)
+    error = _P.gpu_count_error(r["ngpu"], r.get("excl"))
+    if error:
+        r.update(ngpu=0, excl=None, gpu_error=error)
     if r.get("excl") == "none":
         r["share_gpu"] = True
     r["excl"] = _P.effective_excl(r["ngpu"], r.get("excl"), r.get("share_gpu"))
@@ -946,12 +952,14 @@ def queue_req(q, job):
     return r
 
 
-def _parse_cur_line(line):
+def _parse_cur_line(line, pools=None):
     """解析 current 文件的一行为 (名称, PID, 开始 epoch 秒, 放行的主机, attempt)；空行返回 None。
     read_current 与 claim_try 共用，保证 t<epoch>、ISO 时间与字段下标口径唯一。"""
     p = line.split()
     if not p:
         return None
+    if pools is not None and len(p) >= 9:
+        pools[p[0]] = p[7]
     t0 = None
     for tok in p[5:]:
         ep = _P.parse_epoch_tok(tok)
@@ -1001,7 +1009,7 @@ def recover_fair(q, cur):
     return {}
 
 
-def read_current(state, strict=False, *, require_host=False):
+def read_current(state, strict=False, *, require_host=False, pools=None):
     """状态目录的 current：一行一个在跑的任务（`名称 PID 开始日期 开始时刻 [放行的主机 [a<attempt>]]`；并行清单有几行，#147；看板探针 probe.py 另读，放行的主机它也认，#95），
     返回 [(名称, PID, 开始的 epoch 秒, 放行的主机, attempt)]，没有为 []。旧读法（整个文件 split）读到的正是第一行。
     放行的主机 11-10 起 worker 写（#88），旧 gpu_queue.sh 与之前的 worker 不写，为 None。PID 写坏了为 0；没写时刻的（很旧的文件）算现在。
@@ -1010,7 +1018,7 @@ def read_current(state, strict=False, *, require_host=False):
     strict 同 common.read：读不了（不是没有）抛 OSError，要据此做决定的（add 到共享清单入口核在跑行的主机）用它。"""
     out = []
     for line in (_C.read(os.path.join(state, "current"), "", strict) or "").splitlines():
-        row = _parse_cur_line(line)
+        row = _parse_cur_line(line, pools)
         if require_host and line.strip() and (not row or not row[3]):
             raise OSError("无法确认在跑行归属")
         if row is not None:
@@ -1263,18 +1271,23 @@ def claim_try(q, name, host, t0, *, stack=None, cmd=None, fair=None, recheck=Non
         return None, "联合授权、锁或认领状态不可核实，这轮不放行", False
 
 
+def in_claim_pool(pool, frozen, fallback):
+    """有认领时只认冻结池。推演新放行行才按本轮主机归属判断。"""
+    return frozen == pool if frozen else fallback
+
+
 def pool_claims(q, bindings):
     """联合清单按 current 中固化的执行池分开试跑，授权变化不改变存量归属。"""
     pool = (q.get("_grant") or {}).get("pool")
     if not pool:
         return []
-    return [c[0] for c, binding in bindings.items() if binding["pool"] == pool]
+    return [c[0] for c, binding in bindings.items() if in_claim_pool(pool, binding["pool"], False)]
 
 
 def _claim_limit(q, host, name, cmd, fair):
     """没有启动回调的直接认领也只接受当前有效策略。"""
     h = row_hints(name, cmd)
-    if h.get("scratch") or h.get("scratch_error"):  # 直接认领没有本机容量快照
+    if h.get("scratch") or _P.hint_error(h, q.get("joint")):  # 直接认领没有本机容量快照
         return False
     path = _C.Paths(host).sched
     try:

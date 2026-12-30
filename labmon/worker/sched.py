@@ -3404,6 +3404,7 @@ class SchedMixin(_C.WorkerHomeMixin):
             j_util = _P.job_util(j)
             marks = {}
             jobs.append({"key": j["key"], "lane": _C.lane_key(j), **quota_fields(j.get("q")), "project": j.get("project"), "name": j["name"], "t0": j["t0"], "t1": self.run_end(j, now, marks=marks), **marks,
+                         **_P.run_identity(j), "share_gpu": j.get("share_gpu"),
                          **({"pool": j["pool"]} if "pool" in j else {}), **_P.fair_fields(j),
                          **({k: j.get(k) for k in ("pool_max_job_min", "timeout_min", "equiv_run_s", "equiv_rate", "overrun_at")}
                             if j.get("pool_max_job_min") or j.get("timeout_min") else {}),
@@ -3866,12 +3867,15 @@ class SchedMixin(_C.WorkerHomeMixin):
         """可见外部进程与旧队列也占算力，不能把整卡负载归给本机任务。保活除外。"""
         if jobs is None:
             jobs = getattr(self, "running", {}).values()
-        full = None if getattr(self, "info", {}).get("gpus_stale") else getattr(self, "ufull", None)
+        live = _P.admission_info(getattr(self, "info", {}), getattr(self, "gp_ok", None))
+        # 进程采样失败只停拼卡补偿，公平份额仍按满载窗口逐卡分摊。
+        full = getattr(self, "ufull", None)
         if full:
             gp = (g for g in getattr(self, "gp", ()) if not g.get("ka"))
             full = full - _P.ext_busy_cards({"gp": gp, "ext": getattr(self, "ext", {}).values()})
         gpus = getattr(self, "info", {}).get("gpus") or ()
-        return _P.gpu_accounting(jobs, gpus, full=full, live_util=getattr(self, "_live_util", None))
+        return _P.gpu_accounting(jobs, gpus, full=full, live_util=getattr(self, "_live_util", None),
+                                 compensate=not live.get("gpu_blocked"))
 
     def job_cards(self, j):
         """运行中的任务与同卡任务一起分摊。"""
