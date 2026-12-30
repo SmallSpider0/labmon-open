@@ -1,5 +1,6 @@
 """推演：候选窗口、资源推进与发车。"""
 import heapq
+from itertools import groupby
 from .. import frontier as _F, wake as _W
 from ... import common as _C, crash as _CR, pure as _P, queue as _Q, sched as _S
 from ...pure import _fin, _rel_t1
@@ -202,9 +203,10 @@ class _Dispatch(_Placement):
         act_all = own_act + V.jobs
         if done_v and (V.S["par_hi"] or V.own):
             _refresh_parallel(V.S, act_all + done_v, t)
+        V.released(dirty, done_v, ch_j, ch_o)
         return own_act, act_all, dirty, ch_j or ch_o
 
-    def _init_own_ps(self, h_id, V, own_act, act_all, pt_ev, t, push):
+    def _init_own_ps(self, V, own_act, act_all, pt_ev, t, update):
         for y in own_act:
             t0_y, rt1 = y.get("t0"), y.get("natural_t1", _rel_t1(y))
             if t0_y is None or not (pt_ev < t0_y <= t) or y.get("_ps") or y.get("hold") or y.get("vrel") or not y.get("gpus") or rt1 is None:
@@ -227,14 +229,19 @@ class _Dispatch(_Placement):
                     ev = next((ev for ev in y["reclaim"] if ev[1] == "vram"), None)
                     if ev is not None:
                         ev[0] = new_vt = max(float(t) + 1e-3, new_t1 - y["_vtail_s"])
-                self._make_ps_updater(h_id, V, push)(y, new_t1, new_vt)
+                update(y, new_t1, new_vt)
+
+    def _refresh_ps(self, V, t, dirty, update):
+        _ps_recalc(V.active_at(t) + V.jobs, t, dirty, model=V.model, cache=self.ps_cache, on_update=update, index=V.index)
+        _run_clock(V.active_at(t) + V.jobs, V.S, t, update)
 
     def _advance_hosts(self, pt_ev, t, push):
         for h_id, V in self.H.items() if pt_ev is not None and t > pt_ev else ():
             if V.versions and not V.versions.advance(t) and not (self.wake_book and self.wake_book.audit):
                 continue
             own_act, act_all, dirty, own_ch = self._release_host(V, pt_ev, t)
-            self._init_own_ps(h_id, V, own_act, act_all, pt_ev, t, push)
+            update = self._make_ps_updater(h_id, V, push)
+            self._init_own_ps(V, own_act, act_all, pt_ev, t, update)
             if own_ch:
                 V.ver += 1
                 self.rmemo.pop(h_id, None)
@@ -242,8 +249,7 @@ class _Dispatch(_Placement):
                 _check_budget()
                 self.prev_t = t
                 d_now, dirty = dirty, set()
-                _ps_recalc(V.active_at(t) + V.jobs, t, d_now, model=V.model, cache=self.ps_cache, on_update=self._make_ps_updater(h_id, V, push))
-                _run_clock(V.active_at(t) + V.jobs, V.S, t, self._make_ps_updater(h_id, V, push))
+                self._refresh_ps(V, t, d_now, update)
                 done_e = [y for y in V.jobs if _rel_t1(y) is not None and _rel_t1(y) <= t]
                 if done_e:
                     _refresh_parallel(V.S, V.jobs, t)
@@ -333,11 +339,17 @@ class _Dispatch(_Placement):
         s["window"].version += 1
         if cards_on > 0 and L["project"] and (t1 is None or t1 > t):
             self.by_host[h_id].add_sim(yj, L["project"], cards_on, t, t1)
-        if not r["hold"] and cs:
-            _ps_launch_hook(yj, r, cs, V.active_at(t) + V.jobs, t, t1, V.model, self.ps_cache, self._make_ps_updater(h_id, V, push))
-        _run_clock(V.active_at(t) + V.jobs, V.S, t, self._make_ps_updater(h_id, V, push))
+        self._launch_ps(h_id, V, t, push, yj, r, cs, t1)
         self.launched_n += 1
         return yj["t1"]
+
+    def _launch_ps(self, h_id, V, t, push, yj, r, cs, t1):
+        update = self._make_ps_updater(h_id, V, push)
+        if V.index:
+            V.index.changed(yj["gpus"])
+        if not r["hold"] and cs:
+            _ps_launch_hook(yj, r, cs, V.active_at(t) + V.jobs, t, t1, V.model, self.ps_cache, update, V.index)
+        _run_clock(V.active_at(t) + V.jobs, V.S, t, update)
 
     def _schedule_ramp(self, t, cands, push):
         """只为观察窗到期即可上卡的候选加事件。同一主机、车道和规格只探一次。"""
@@ -372,11 +384,30 @@ class _Dispatch(_Placement):
                     groups[book].append(c)
         return groups
 
+    def _sticky_order(self, ranked):
+        # 只调整公平档、入窗时间、私有优先位都相同的旧行。新行保留原顺序。
+        people = _S._fair_bands(k[1] for _, k in ranked)
+        projects = _S._fair_bands(k[3] for _, k in ranked)
+
+        def tie(pair):
+            c, (owner, mine, normal, ratio, since) = pair
+            return owner, people[mine], normal, projects[ratio], since, c["_priv"]
+
+        for _, group in groupby(ranked, tie):
+            rows = list(group)
+            old = [self.prev_place.get((c["project"], c["name"])) for c, _ in rows]
+            if len(rows) > 1 and all(old) and not rows[0][0]["_priv"]:
+                rows.sort(key=lambda pair: self.prev_place[pair[0]["project"], pair[0]["name"]][2])
+            yield from rows
+
     def _rank(self, t, book, avail, share):
         def repair(c):
             x = self._cand_job(c["s"], c["r"], t)
             return any(_CR.match(self.H[h].repairs, x, t) for h in c["s"]["scopes"][book])
         u, cu, _ = share
+        if self.prev_place and not self.has_repairs and len(avail) > 1:
+            yield from self._sticky_order(_S.candidate_order(avail, self.focus, book.pol, u, cu, forecast=True))
+            return
         if self.exact and not self.has_repairs and len(avail) > 16:
             # 项目内沿用完整排序的入窗时间和平局规则，首选放不下才展开其余行。
             first = {}
@@ -413,6 +444,11 @@ class _Dispatch(_Placement):
                 following = next(orders[b], None)
                 if following:
                     heads[b] = following[0]
+
+    def _may_wait(self, target, scope, barriers, x):
+        if barriers or (scope is not None and target not in scope):
+            return False
+        return len(self.st) == 1 and not self.has_limits and not x.get("per_host") and not x.get("gpar")
 
     def _tick_dispatch(self, t, cands, groups, shares, push):
         reasons = self.reasons
@@ -471,7 +507,7 @@ class _Dispatch(_Placement):
                 if y_box and y_box[0]:
                     cpu_yielded.update((b, best["lkey"], i) for b in group)
                 continue
-            if pref and not self.exact and not barriers and (not best.get("eligible") or pref[0] in best["eligible"]):
+            if pref and self._may_wait(pref[0], scope, barriers, x):
                 can_wait = not tried and len(self.st) == 1 and all(s["sk"][c["i"]] == s["sk"][i] for c in avail)
                 got = self._prefer_place(x, t, got, pref, can_wait, joint=s["host_pref"] and not r["hold"])
                 if got is None:

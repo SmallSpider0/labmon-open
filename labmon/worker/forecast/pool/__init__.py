@@ -11,6 +11,30 @@ from ..base import FLUID_ENABLED  # noqa: F401
 from .peer import _PoolLedger, _apply_priv_out, _pack_priv, _unpack_priv  # noqa: F401
 
 
+# 半小时起按十分钟发布，一小时后按半小时发布。升级留半档，降级最多补算 200 毫秒。
+_SHORT_STEP = 10 * 60
+_LONG_STEP = 30 * 60
+_GRACE_S = .2
+
+
+def _stop_prefix(marks, first, following):
+    raw = marks["advanced_s"] = marks["horizon_covered_s"]
+    old = marks.get("prev_horizon", 0)
+    if raw < old <= raw + _SHORT_STEP and old >= _LONG_STEP:
+        # 下一个事件尚未发生，开区间内没有遗漏。补算也不能跳过硬截止。
+        if following > old:
+            raw = old
+        elif not _soft_expired(_GRACE_S):
+            return False
+    step = _LONG_STEP if raw >= 2 * _LONG_STEP else _SHORT_STEP
+    edge = raw // step * step
+    if edge > old >= _LONG_STEP and raw - edge < step / 2:
+        edge = max(old, edge - step)
+    if raw >= _LONG_STEP:
+        marks["horizon_covered_s"] = max(first, edge)
+    return True
+
+
 class _BacklogRunner(_Dispatch, _Bulk):
     """分量共用一个事件堆、物理机容量与清单窗口。公平份额按执行池分别推进。"""
 
@@ -141,7 +165,8 @@ class _BacklogRunner(_Dispatch, _Bulk):
         assert marks is not None
         _check_budget()
         # 准备和选主也计时。全忙时先推进到本遍首次共享放行或自然结束，硬截止仍逐事件检查。
-        if self.out and t > self.now and self.fluid_from is None and _soft_expired():
+        if (self.out and t > self.now and self.fluid_from is None and _soft_expired()
+                and _stop_prefix(marks, self.out[0]["t0"] - self.now, t - self.now)):
             self.partial = marks["partial"] = True
             return False
         marks["ticks"] += 1

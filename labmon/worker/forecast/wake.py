@@ -1,8 +1,9 @@
 """一遍精确推演的失败订阅和可改期事件。时钟仍由 pure.event_clock 推进。"""
 import heapq
 import os
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 
+from . import res_index as _R
 from .. import common as _C
 from .. import pure as _P
 from .base import _add_cap, _forecast_work
@@ -21,6 +22,7 @@ CHANNELS = {
     "cpu": CPU | CARDS, "cpu_est": CPU, "cpu_other": CPU, "nofit_cpu": CPU,
     "ram": RAM, "ram_est": RAM, "nofit_ram": RAM, "tag": TAG,
     "scratch": SCRATCH, "nofit_scratch": SCRATCH, "ext_gpu": EXTERNAL, "gpu_blocked": EXTERNAL,
+    "xgpu_wait": GPU | CARDS, "xhost_wait": HOST,
     "xgpu_none": GPU | CARDS, "xgpu_nofit": GPU | VRAM, "xgpu_theirs": GPU | EXTERNAL,
     "xhost_run": HOST, "xhost_hold": HOST | RESERVE, "xhost_theirs": HOST | EXTERNAL,
     "card_cap": PARALLEL | CARDS | VRAM, "cut": RESUME, "pool_pause": RESUME,
@@ -83,7 +85,7 @@ class HostVersions:
         for ev in job.get("reclaim") or ():
             self.events.set((key, ev[1], id(ev)), ev[0])
 
-    def retime(self, job, end, tail):
+    def retime(self, job, end, tail, notify=True):
         key = job.get("_own_i", job.get("_ea_i"))
         self.events.set((key, "end"), end)
         if tail is not None:
@@ -91,7 +93,8 @@ class HostVersions:
                 if ev[1] == "vram":
                     self.events.set((key, "vram", id(ev)), tail)
                     break
-        self.change(RESERVE)
+        if notify:
+            self.change(RESERVE)
 
     def advance(self, t):
         channels = 0
@@ -118,6 +121,8 @@ class HeldFailure(NamedTuple):
     why: str
     holds: dict
     same_tick: bool
+    reservation: Optional[dict] = None
+    stamp: Optional[tuple] = None
 
 
 class WakeBook:
@@ -125,6 +130,7 @@ class WakeBook:
 
     def __init__(self, runner):
         self.work, self.failures = runner.work, runner.failures
+        self.elections = {}
         self.audit = False
         self.reasons = runner.reasons is not None
         for room in runner.H.values():
@@ -143,27 +149,31 @@ class WakeBook:
                 push(at)
 
             # 最后一个事件直接按原顺序重试，避免事后再跑一遍而重复记账或错过高优先级行。
-            self.audit = t >= last and bool(self.failures) and any(runner._hl(s) for s in runner.st)
+            self.audit = t >= last and bool(self.failures or self.elections) and any(runner._hl(s) for s in runner.st)
             if self.audit:
                 self.failures.clear()
+                self.elections.clear()
                 count(self.work, "audit_fallbacks")
             return tick(t, schedule)
         return step
 
-    def remember(self, key, t, proof, window=None):
+    def remember(self, key, t, proof, window=None, election=False):
         watches = []
         for h, v, mk, m in proof:
             if not m or m[3] not in CHANNELS:
                 return
             mask = COMMON | CHANNELS[m[3]]
+            if isinstance(m, HeldFailure) and m.stamp:
+                mask &= ~RESERVE
             ver = v.versions
             watches.append((h, v, mk, m, mask, ver.watch(mask)))
         if watches:
-            self.failures[key] = t, watches, window
+            store = self.elections if election else self.failures
+            store[key] = t, watches, window
 
-    def skip(self, key, s, x, t, barriers):
-        old = self.failures.get(key)
-        if not old:
+    def skip(self, key, s, x, t, barriers, res_hosts=None):
+        old = (self.elections if res_hosts is not None else self.failures).get(key)
+        if not old or (res_hosts is not None and old[0] == t):
             return False
         when, watches, window = old
         if window is not s.get("window_stamp"):
@@ -171,13 +181,20 @@ class WakeBook:
         if not all(_watch_valid(w, x, when, t, barriers) for w in watches):
             return False
         # 原 memo 命中不记容量次数。存在留卡时原路径每次都试放，须逐机补回原因。
-        for _, _, _, m, _, _ in watches:
+        self._replay(watches, s, res_hosts)
+        count(self.work, "wake_hits" if when == t else "wake_skips")
+        return True
+
+    def _replay(self, watches, s, res_hosts):
+        for h, _, _, m, _, _ in watches:
             if isinstance(m, HeldFailure):
+                if res_hosts is not None and m.resource:
+                    res_hosts[h] = m.reservation
                 s["why"] = m.why
                 if self.reasons:
                     _add_cap(s["r_caps"], m.code)
-        count(self.work, "wake_hits" if when == t else "wake_skips")
-        return True
+            elif res_hosts is not None and m[2]:
+                res_hosts[h] = None
 
 
 def memo_hit(v, m, t):
@@ -188,9 +205,15 @@ def needs_audit(wake, barrier, res_hosts, dyn_cands, pref):
     return wake and wake.audit and not barrier and res_hosts is None and not dyn_cands and not pref
 
 
+def _same_version(v, m):
+    if v.ver == m[0]:
+        return True
+    return isinstance(m, HeldFailure) and m.stamp and m.stamp == v.index.hold_stamp(m.reservation)
+
+
 def _watch_valid(watch, x, when, t, barriers):
     h, v, mk, m, mask, version = watch
-    if v.ver != m[0] or t >= m[1] or v.versions.watch(mask) != version:
+    if not _same_version(v, m) or t >= m[1] or v.versions.watch(mask) != version:
         return False
     if not isinstance(m, HeldFailure):
         return not v.reserved and v.memo.get(mk) is m
@@ -203,17 +226,24 @@ def _watch_valid(watch, x, when, t, barriers):
 
 
 def failure(v, x, t, mk, hold):
-    if hold or not v.firm:
+    if not v.firm or (hold and not v.index):
         return None
-    if not v.reserved:
+    if not v.reserved and not hold:
         return v.memo.get(mk)
     if not v.versions or x["key"] in v.reserved or v.code == "cut" or x.get("durk"):
         return None
     # 留卡由选举整项替换。观察窗秒数、截止与未来任务重叠会随时间改变，只在同刻复用。
+    return _held(v, x, t, hold)
+
+
+def _held(v, x, t, hold):
     last = v.S["par_t"].get(x["lane"])
     transient = (v.S["cut"] or (last is not None and t < last + _C.PAR_STEP_S)
                  or any(y["t0"] is not None and y["t0"] > t for y in v.own))
-    return HeldFailure(v.ver, v.versions.until(v, t), v.res, v.code, v.why, v.reserved.copy(), bool(transient))
+    if hold and (transient or hold.get("until") is None or hold["until"] <= t):
+        return None
+    stamp = v.index.hold_stamp(hold) if hold and v.code == "xgpu_wait" else None
+    return HeldFailure(v.ver, v.versions.until(v, t), v.res, v.code, v.why, v.reserved.copy(), bool(transient), hold, stamp)
 
 
 def _can_reuse(runner, x, pref, options, wake):
@@ -235,13 +265,26 @@ def _reuse_memos(old, t, res_hosts):
     return True
 
 
-def _save_proof(runner, book, key, t, proof, s, barriers, hosts):
+def _save_proof(runner, book, key, t, proof, s, barriers, hosts, election):
     if book:
         # 受屏障直接拦截的主机不产出试放证据，不能把其余几台的失败当成全体失败。
         if not barriers or len(proof) == len(hosts):
-            book.remember(key, t, proof, s.get("window_stamp"))
-    elif all(m is not None and (not runner.wake_book or m[3] in CHANNELS) for _, _, _, m in proof):
+            book.remember(key, t, proof, s.get("window_stamp"), election)
+        if not election or any(runner.H[h].reserved for h in hosts):
+            return
+    if all(m is not None and not isinstance(m, HeldFailure) and (not runner.wake_book or m[3] in CHANNELS) for _, _, _, m in proof):
         runner.failures[key] = proof
+
+
+def _watch_key(rooms, hosts, best, x, res_hosts, barriers):
+    s, i = best["s"], best["i"]
+    if _can_watch(rooms, hosts, x, res_hosts):
+        return best["lkey"], s["sk"][i], tuple(hosts), id(x.get("durk"))
+    # 只复用上一拍同一行的逐机结果，本轮仍经原选举建立留卡和屏障。
+    if (_R.enabled.get() and res_hosts is not None and not barriers and not x.get("durk")
+            and _P.effective_excl(x["ngpu"], x["excl"], x.get("share_gpu"))
+            and not any(rooms[h].waiters for h in hosts)):
+        return best["lkey"], i, tuple(hosts)
 
 
 def try_fit(self, best, x, t, barriers, res_hosts, pref, scope, **options):
@@ -251,11 +294,10 @@ def try_fit(self, best, x, t, barriers, res_hosts, pref, scope, **options):
     key = proof = book = None
     wake = self.wake_book
     if _can_reuse(self, x, pref, options, wake):
-        if wake and _can_watch(self.H, hosts, x, res_hosts):
+        if wake and (key := _watch_key(self.H, hosts, best, x, res_hosts, barriers)):
             book = wake
             # 限时、豁免、试跑和依赖已由选窗处理，沿用窗口代次，不在这里重算资格。
-            key = (best["lkey"], s["sk"][i], tuple(hosts), id(x.get("durk")))
-            if book.skip(key, s, x, t, barriers):
+            if book.skip(key, s, x, t, barriers, res_hosts):
                 return None
             proof = []
         elif not barriers and not any(self.H[h].reserved for h in hosts):
@@ -267,5 +309,5 @@ def try_fit(self, best, x, t, barriers, res_hosts, pref, scope, **options):
     got = self._fit(s, x, t, s["sk"][i], end, barriers=barriers or None, res_hosts=res_hosts,
                     pref=pref, scope=scope, proof=proof, **options)
     if got is None and proof:
-        _save_proof(self, book, key, t, proof, s, barriers, hosts)
+        _save_proof(self, book, key, t, proof, s, barriers, hosts, res_hosts is not None)
     return got

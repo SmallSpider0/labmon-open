@@ -396,7 +396,7 @@ def _forecast_plan_key(fc, pending=None):
     def peer_key_for(h):
         if h not in room_keys:
             room_next[h] = {}
-            room_keys[h] = room_key(peer_st[h].get("shared_room"), (pa or {}).get("rooms", {}).get(h), room_next[h], scratch=scratch)
+            room_keys[h] = room_key(peer_st[h].get("shared_room"), (pa or {}).get("rooms", {}).get(h), room_next[h], scratch=scratch, now=now)
         return room_keys[h]
 
     def claim_key(qk, project, c):

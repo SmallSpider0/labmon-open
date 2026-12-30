@@ -10,7 +10,7 @@ from .protocol import Budget, FrozenIR
 from .solvers import solve_selected
 from .base import _ForecastTimeout, _forecast_start
 from .collect import _Collect
-from .input import _ForecastBackoff, build_forecast_input
+from .input import _ForecastBackoff, _same_events, build_forecast_input
 from .keys import _plan_changes
 from .result import solve_forecast
 
@@ -140,6 +140,9 @@ class ForecastRuntime:
             if fc.reuse:
                 result = solve_forecast(fc, marks)
             else:
+                prior = (w.plan_meta or {}).get("horizon_covered_s")
+                if prior and old and _same_events(fc.key, old):
+                    marks["prev_horizon"] = prior
                 solved = solve_selected(FrozenIR(fc), Budget(marks["start"], marks=marks))
                 result = solved.publication
                 marks.update(solver=solved.diagnostics.actual_solver, fallback=solved.diagnostics.fallback)
@@ -189,7 +192,7 @@ def _field(name):
 
 _COUNTERS = ("input_jobs", "input_lanes", "dep_edges", "pass_completed", "ticks", "fit_calls",
              "ready_calls", "launched", "max_candidates", "horizon_covered_s",
-             "place_calls", "wake_skips", "wake_hits", "stale_events", "audit_fallbacks")
+             "place_calls", "ready_probes", "wake_skips", "wake_hits", "stale_events", "audit_fallbacks")
 
 
 def _reason(marks, old, key, periodic):

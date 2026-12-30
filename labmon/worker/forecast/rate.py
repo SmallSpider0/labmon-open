@@ -2,7 +2,7 @@
 from typing import Optional, Union
 from .. import common as _C, crash as _CR, deps as _DP, pure as _P, sched as _S
 from ..pure import _fin, _norm_cr_spec, _rel_t1
-from .base import VRAM_PLAN_STEP_MB, _call_durk, _check_budget
+from .base import STICKY_NEAR_S, VRAM_PLAN_STEP_MB, _call_durk, _check_budget
 
 
 RUN_FIELDS = _P.RUN_FIELDS
@@ -85,7 +85,8 @@ def _prefer_cards(x, indices, S, cache, model=None, *, exact=False):
             return True
         before = dur_on(x, S, picked, model=model, cache=cache)
         after = dur_on(x, S, old, model=model, cache=cache)
-        return after == before or (after is not None and before is not None and after < before)
+        slack = STICKY_NEAR_S / 60 if exact and not S.get("cut") and not S["holds"] else 0
+        return after == before or (after is not None and before is not None and after <= before + slack)
 
     # 联合推演可跨空闲显存档保留原卡，仍要满足预约、偶对和拼卡耗时检查。
     return dict(x, _sim_prefer=(indices, float("inf") if exact else VRAM_PLAN_STEP_MB, no_slower))
@@ -251,14 +252,14 @@ def _ps_needs_clock(jobs, cur_t, peers=None):
     return False
 
 
-def _ps_launch_hook(yj, r, cs, active_jobs, t, t1, model, cache, on_update):
+def _ps_launch_hook(yj, r, cs, active_jobs, t, t1, model, cache, on_update, index=None):
     if r["hold"] or not cs:
         return
     if t1 is not None:
         d1 = _ps_base_dur(r, model=model, cache=cache)
         if d1 is not None and d1 > 0 and (r.get("durk") is not None or yj.get("util") is not None):
             _ps_init_job(yj, t, d1 * 60.0, _ps_factor(yj, active_jobs, model=model, cache=cache))
-    _ps_recalc(active_jobs, t, {c["uuid"] for c in cs}, model=model, cache=cache, skip=yj, on_update=on_update)
+    _ps_recalc(active_jobs, t, {c["uuid"] for c in cs}, model=model, cache=cache, skip=yj, on_update=on_update, index=index)
 
 
 def _ps_apply_t1(y, new_t1, new_vrel_t, set_end, rows=None, ends_at=None, live_out=None):
@@ -438,17 +439,25 @@ def _ps_init_job(y, t, d0_s, cur_f):
         y["_ps"] = [float(t), 1.0, float(d0_s), float(cur_f)]
 
 
-def _ps_recalc(jobs, t, dirty_cards, model=None, cache=None, skip=None, on_update=None):
+def _ps_targets(index, jobs, dirty, skip):
+    if index is None:
+        return (y for y in jobs if dirty.intersection(y.get("gpus") or ()))
+    # 收尾先合并同刻释放和回收。逐行启动之间可能插入预约选举，必须立刻发布新速率。
+    index.sync(jobs, reset=skip is None)
+    return index.affected(dirty)
+
+
+def _ps_recalc(jobs, t, dirty_cards, model=None, cache=None, skip=None, on_update=None, index=None):
     """离散事件点推进剩余工作量并重算同卡在跑任务 t1（#920/#962）。"""
     if not dirty_cards:
         return
-    for y in jobs:
-        if y is skip or y.get("vrel") or not y.get("_ps") or not (dirty_cards & set(y.get("gpus") or ())):
+    for y in _ps_targets(index, jobs, dirty_cards, skip):
+        if y is skip or y.get("vrel") or not y.get("_ps"):
             continue
         lt, rem, d0, old_f = y["_ps"]
         if t > lt:
             rem = max(0.0, rem - (t - lt) / (d0 * old_f))
-        new_f = _ps_factor(y, jobs, model, cache)
+        new_f = _ps_factor(y, index.affected(y["gpus"]) if index else jobs, model, cache)
         if y.get("_ps_fmin") and new_f < y["_ps_fmin"]:
             new_f = float(y["_ps_fmin"])
         if abs(new_f - old_f) <= 1e-9:

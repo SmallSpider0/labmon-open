@@ -13,6 +13,10 @@ from .room import _UNSET, peer_room
 from .snapshot import _build_ext_reg
 
 
+def _same_events(key, previous):
+    return all(_hard_part(k, v) == _hard_part(k, previous[k]) for k, v in key.items() if v != previous[k])
+
+
 class _ForecastBackoff(Exception):
     """相同输入仍在硬超时退避期。"""
 
@@ -436,8 +440,7 @@ class ForecastInput:
         if not self.fresh:
             if key == self.previous:
                 reuse = "hit"
-            elif self.previous is not None and self.as_of - self.published_at < FORECAST_SOFT_MIN_S and all(
-                    _hard_part(k, v) == _hard_part(k, self.previous[k]) for k, v in key.items() if v != self.previous[k]):
+            elif self.previous is not None and self.as_of - self.published_at < FORECAST_SOFT_MIN_S and _same_events(key, self.previous):
                 reuse = "soft_throttled"
         if not reuse:
             lanes, sim, views, prev = expand(self, key)
@@ -484,7 +487,7 @@ def _freeze_lanes(lanes, sim, views, prev):
     return _freeze((lanes, sim, views, prev), memo)
 
 
-def _expand_forecast(w, fc, queues, wait, ctx, resume):
+def _expand_forecast(w, fc, queues, wait, ctx, resume, key):
     now, pol = fc.as_of, fc.policy
     base = fc.hosts[fc.host]
     reg = base["reg"]
@@ -512,7 +515,23 @@ def _expand_forecast(w, fc, queues, wait, ctx, resume):
     for k, q in shl.items():
         models = local + tuple((views[h] or {}).get("model") for h in fc.speers[k] if h != w.host)
         _capture_curves(q["jobs"], tuple(dict.fromkeys(models)), curves)
-    return _freeze_lanes(lanes, sim, views, _prev_place(w.plan, now, qs))
+    return _freeze_lanes(lanes, sim, views, _placements(w, now, qs, views, key))
+
+
+def _placements(w, now, qs, views, key):
+    # 扩容、策略热更新和混跑切换必须先按本轮候选重新分配。
+    old = w.plan_key
+    if old and any(old[k] != key[k] for k in ("component", "host_pref", "policy")):
+        return {}
+    if old and _pool_policy(old) != _pool_policy(key):
+        return {}
+    return _prev_place(w.plan, now, qs, views, w.plan_peers)
+
+
+def _pool_policy(key):
+    if key["pool_ledgers"]:
+        hosts, ledgers = key["pool_ledgers"]
+        return hosts, {p: row[0] for p, row in ledgers.items()}
 
 
 def build_forecast_input(worker, queues, reqs, limits, now, pol, *, samples=None, marks=None):
@@ -575,15 +594,14 @@ def build_forecast_input(worker, queues, reqs, limits, now, pol, *, samples=None
             if previous:
                 prior, count, end, delay = previous
                 # 到期重算展开前尚未重测 fit，额外核对卡的可用显存桶。
-                if key["capacity"][-1] == prior["capacity"][-1] and all(
-                        v == prior[k] or _hard_part(k, v) == _hard_part(k, prior[k]) for k, v in key.items()):
+                if key["capacity"][-1] == prior["capacity"][-1] and _same_events(key, prior):
                     marks["timeouts"] = count
                     elapsed = marks["start"] - end
                     if 0 <= elapsed < delay:
                         marks["backoff"] = delay - elapsed
                         raise _ForecastBackoff
             ctx["metrics"] = marks
-        return _expand_forecast(w, fc, queues, wait, ctx, resume)
+        return _expand_forecast(w, fc, queues, wait, ctx, resume, key)
 
     frozen = _freeze(data, {})
     if marks is not None:

@@ -11,6 +11,12 @@ from .rate import _dep_time
 from .snapshot import _live_runs
 
 
+def _prefix(rows, covered):
+    if covered is None:
+        return rows
+    return {k: j for k, j in rows.items() if k[0] != "stuck" and j["t0"] <= covered}
+
+
 def _refresh_hold_ends(base, waits, ends, dead, now):
     """下一遍只有在跑占位任务的依赖结束会变，资源、估计与回收事件沿用本轮快照。"""
     jobs = []
@@ -229,7 +235,7 @@ class _ForecastRun(_Passes):
         if self.shv and self.shv.get("priv"):
             index = [[info[q["key"]], [r["name"] for r in q["jobs"]]] for q in _priv_lanes(qs)]
             self.shv["priv_key"] = _PV.digest(index)
-        peers = {h: _PV.pack_peer(fc.views[h], rows, covered) for h, rows in getattr(self, "peer_out", {}).items()}
+        peers = {h: _PV.pack_peer(fc.views[h], _prefix(rows, covered), covered) for h, rows in getattr(self, "peer_out", {}).items()}
         # 求解后才知道哪些车道引用原机版本。暂缺版本也记录，首次发布时立即重算。
         refs = []
         if planner == fc.host and covered is None:

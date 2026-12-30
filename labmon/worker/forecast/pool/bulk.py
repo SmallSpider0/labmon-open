@@ -371,6 +371,7 @@ class _Bulk(_Placement):
                     s_l["r_wait"] = True
         for h_id in touched_h:
             V = self.H[h_id]
+            V.reset_index()
             V.ver += 1
             V.memo.clear()
             self.rmemo.pop(h_id, None)

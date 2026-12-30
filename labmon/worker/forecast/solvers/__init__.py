@@ -6,13 +6,14 @@ from typing import Mapping
 from ..base import _ForecastTimeout
 from ..protocol import ForecastSolver, PlanResult, SolverDiagnostics
 from .exact import ExactDES
+from .indexed import IndexedDES
 
-SOLVER_REGISTRY: Mapping[str, ForecastSolver] = MappingProxyType({ExactDES.name: ExactDES()})
+SOLVER_REGISTRY: Mapping[str, ForecastSolver] = MappingProxyType({s.name: s for s in (ExactDES(), IndexedDES())})
 
 
 def solve_selected(ir, budget, requested=None, *, prev_state=None):
     stable = ExactDES.name
-    name = requested if requested is not None else os.getenv("LABMON_FORECAST_SOLVER", stable)
+    name = requested if requested is not None else os.getenv("LABMON_FORECAST_SOLVER", IndexedDES.name)
     solver = SOLVER_REGISTRY.get(name)
     if name == stable:
         return SOLVER_REGISTRY[stable].solve(ir, budget, prev_state=prev_state)
@@ -20,8 +21,8 @@ def solve_selected(ir, budget, requested=None, *, prev_state=None):
     if solver:
         before = budget.marks.copy()
         try:
-            ok, _ = solver.supports(ir)
-            reason = "unsupported"
+            ok, why = solver.supports(ir)
+            reason = "disabled" if why == "disabled" else "unsupported"
             if ok:
                 result = solver.solve(ir, budget, prev_state=prev_state)
                 if 0 <= budget.hard_s <= _time.monotonic() - budget.started_at:
