@@ -11,7 +11,7 @@ import subprocess
 
 from . import common as _C
 from . import runtime as _RT
-from .move_state import drop_move, intent, move_block, move_path, read_moves, refresh_moves
+from .move_state import drop_move, intent, move_block, move_path, move_view, read_moves, refresh_moves
 from . import osutil as _OS
 from . import ops as _OP
 from . import pure as _P
@@ -304,6 +304,7 @@ def check_pending_limits(q, ctx, unsupported=False, joint=False):
 
 
 def _expand_specs(q, entries, active, ctx=None, cache=None, sig=None, ready=False, unsupported=False):
+    cache = {} if cache is None else cache
     groups = _S.limit_history(ctx, cache) if ctx else None
     specs, deps = set(), set()
     text = _C.read(q["jobs_path"], strict=True)
@@ -326,7 +327,7 @@ def _expand_specs(q, entries, active, ctx=None, cache=None, sig=None, ready=Fals
         if len(spec) > 2:
             return spec[2], None
         if ctx:
-            r = dict(h, name=name, project=ctx["project"])
+            r = dict(h, name=name, project=ctx["project"], fair_owner=cache.get("owner"))
             spec.extend([_P.admit_minutes(groups, r, deps) or 0, name])
         specs.add(tuple(spec))
     if ctx and sig is not None:
@@ -824,7 +825,7 @@ parse_jobs = _P.parse_jobs
 
 def row_hints(name, cmd):
     """带任务名的清单提示，真放行、推演缓存、跨机代理和 fit 共用。"""
-    return _P.normalize_hold(name, hints(cmd))
+    return dict(_P.normalize_hold(name, hints(cmd)), cmd_sig=_P.command_sig({"cmd": cmd}))
 
 
 def job_of(name, cmd):
@@ -948,7 +949,7 @@ def queue_req(q, job):
     """清单队列 q 里的任务 job（job_of）→ 请求：真放行（Worker.requests）与 fit 共用。key 按 run_key（并行清单逐行一个，#147）。"""
     r = new_req("queue", run_key(q, job["name"]), q["project"], q=q, root=q["root"], queue=q["jobs"], **job)
     if rec := intent(q, job["name"], job.get("cmd")):
-        r.update(migration=dict(rec["row"]["migration"], state="queued"), _original_since=rec["since"])
+        r.update(migration=move_view(rec, "queued"), _original_since=rec["since"])
     return r
 
 
@@ -1262,7 +1263,8 @@ def joint_locks(locks):
 def claim_try(q, name, host, t0, *, stack=None, cmd=None, fair=None, recheck=None):
     """启动方传入外层栈，租约锁与登记锁持续到握手结束。直接调用同样强制加锁。"""
     if not q.get("joint"):
-        return _claim_locked(q, name, host, t0, cmd, fair, recheck)
+        with contextlib.nullcontext() if recheck else reg_lock(required=True):
+            return _claim_locked(q, name, host, t0, cmd, fair, recheck)
     try:
         with contextlib.ExitStack() as local:
             joint_locks(stack if stack is not None else local)
@@ -1297,19 +1299,56 @@ def _claim_limit(q, host, name, cmd, fair):
         rule = _P.job_policy(doc, q)
         if _P.project_hit(_P.allowed_projects(doc, False), q.get("project")):
             return False
-        if rule.get("max_job_min") or h.get("timeout_min"):
+        if _P.active_limit(rule.get("max_job_min")) or h.get("timeout_min"):
             fair.update(_P.run_limits(doc, dict(h, name=name, project=q["project"]), q), timeout_min=h.get("timeout_min"))
-        if not rule.get("max_job_min"):
+        if not _P.active_limit(rule.get("max_job_min")):
             return True
         r = dict(h, project=q["project"], name=name)
         ix = _S.hist_index(_C.load_hist({}) or [], _C.load_hist_resets({}), dur=True)
+        _S.trial_policy(doc, ix, (), _S.trial_snapshots(doc, host))
         code = _RT.guard(doc, r, ix.admit, q)
-        fair["_canary"] = r.get("_canary")
+        fair.update(_canary=r.get("_canary"), _trial_slot=r.get("_trial_slot"))
         if code:
             fair["_block"] = code
         return not code
     except (ValueError, TypeError, OSError, AttributeError):
         return False
+
+
+def _trial_live(state, name, host, attempt, current):
+    if state:
+        if state not in current:
+            current[state] = {(n, h, a) for n, _, _, h, a in read_current(state, strict=True)}
+        return (name, host, attempt) in current[state]
+    # 单元 .ok 在容器本地。其他主机在下一份运行快照发布前也要看见握手。
+    st = json.loads(_C.read(_C.Paths(host).status, "{}", strict=True))
+    pid, since = attempt
+    if st.get("t", 0) <= since:
+        return _C.time.time() - since < _C.STATUS_STALE_S
+    return _C.time.time() - st["t"] < _C.STATUS_STALE_S and any(
+        j.get("pid") == pid and j.get("name") == name for j in st.get("running", ()))
+
+
+def trial_taken(job, q, name, host, attempt):
+    """登记锁内按池和归属人点读试跑定位。只认仍在 current 的代次，含 PID 0，失败与重试自动释放。"""
+    slot = job.pop("_trial_slot", None)
+    if not slot:
+        return False
+    pool, owner, serial, script = slot
+    path = os.path.join(_C.HOME, "hosts", ".trial-" + _P.sync_content_hash([pool, owner])[:24])
+    try:
+        rows = json.loads(_C.read(path, "[]", strict=True))
+        keep, current = [], {}
+        for state, n, h, att, sig in rows:
+            if _trial_live(state, n, h, att, current):
+                if serial or (script and script == sig):
+                    return True
+                keep.append([state, n, h, att, sig])
+        keep.append([q.get("state"), name, host, attempt, script])
+        _C.write(path, json.dumps(keep))
+    except (OSError, ValueError, TypeError):
+        return True
+    return False
 
 
 def _claim_locked(q, name, host, t0, cmd, fair, recheck=None):
@@ -1344,7 +1383,7 @@ def _claim_locked(q, name, host, t0, cmd, fair, recheck=None):
         if cmd is not None and cmd != rmap[name].strip():
             return None, "清单行已变化", True
         if joint and (rec := intent(q, name, rmap[name])):
-            if code := move_block(q["_grant"]["pool"], rec["row"]["migration"]):
+            if code := move_block(_read_reg(_C.Paths(host).sched), rec["row"]["migration"], q["project"]):
                 return None, code, True
         if fair is None:
             fair = {}
@@ -1395,6 +1434,8 @@ def _claim_locked(q, name, host, t0, cmd, fair, recheck=None):
         if not isinstance(seen, dict) or not (n is None or (isinstance(n, int) and not isinstance(n, bool) and n > 0)):
             return None, "认领次数 %s 写坏了，不认领 %s（不重数，免得和旧的一次认领撞号）：项目方核对后修好或删掉坏的那一项" % (ATTEMPTS, name), False
         att = (n or 0) + 1
+        if trial_taken(fair, q, name, host, att):
+            return None, _P.CANARY_WAIT, False
         seen[name] = att
         _C.write(af, json.dumps(seen, ensure_ascii=False))
         line = cur_line(name, 0, t0, host, att)

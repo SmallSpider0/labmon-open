@@ -24,7 +24,7 @@ Skip snapshot hashing and step-by-step confirmations.
 - 临时文件写本机 `$LABMON_SCRATCH`。大空间标 `# scratch=90`（单任务峰值 GiB，默认 0），共享清单先核 `scratch1`。仿真或评测的 GB 级逐 step 轨迹（`trace.csv`、全量策略调用 JSON）和冗长调试 `.log` 禁止裸写共享盘 `results/`。本机汇总后只回写紧凑指标。轨迹留档须压缩（`.csv.gz`、`.parquet`、`.json.gz`），禁止跨实验重复拷贝基线轨迹。
 - Respect `$LABMON_CPUS` for threads and workers. Reserve `cpus=0` for near-idle watchers.
 - Stop jobs only via `labmon queue kill`, never SSH. Manage lists, `.env` and frozen shared claims (`--force`) via [queue commands](lists.md#commands). Never edit `.txt`/`.env` or delete `.failed` manually.
-- 禁低报、照抄池上限、改名、换 tag、拆清单、假拆段或重置历史绕过准入、估时、峰值、OOM 或告警。瘦身后按 [alerts.md](alerts.md) 用 `labmon worker reset-hist`，仅耗时失真才加 `--dur`。
+- 禁低报、改名、跨项目、换 tag、假拆段或重置历史绕限。瘦身后按 [alerts.md](alerts.md) 用 `labmon worker reset-hist`，仅耗时失真才加 `--dur`。
 - Every job prints [real progress](lists.md#progress-lines-required) (`PROGRESS k/N`, advancing k > 0). No fake shell 0/1 or 1/1.
 - One `labmon wait` per project. Never pipe it. Even if `labmon status` shows completion, let it exit on its own. Follow [sessions.md](sessions.md).
 - **Isolate environments and paths** on all hosts. Never modify system Python or conda base. Set `PY=` to an isolated environment. Keep queues and outputs under `projects/<project>/`, never a personal `--root`. Use `$LABMON_PROJ` and `$LABMON_PUBLIC`, never hardcoded paths or another member's directory.
@@ -43,7 +43,7 @@ Check first. Reuse one project per topic across runs, ablations and sweeps. Neve
 2. Read [lists.md](lists.md) before writing scripts. Check roots and `$LABMON_SHARED`. Shared lists require `needs=` or rebuild guards for local dependencies. Pin unique files to one host.
    - 优先复用清单。新建用 `labmon queue new pool <list>`，跨盘用 `pool:<id>` 选盘。同盘有权池自动联合，指定子集用 `domain --pools A,B`。普通项目先用常规池，管理员项目先用优先池，忙时互补。核对 `gpus`/`vram`，`gpus=N` 限单机。先跑 `labmon worker fit … --list`，再用 `labmon queue par` 给足独立批并发上限，不拆清单、不轮询搬任务。CPU 汇总与训练同清单。
    - Order across workers via `after=`/`afterany=` (push instances may be upstream); use `gang=group:count` for multi-host DDP.
-   - 共有池 `max_job_min` 只限单格准入。逐行填 `est_min=`（分钟），同族实测也计入。查同项目实测，无把握先排队试跑、保守估高。联合清单逐行核硬件和时长，本池跳过且有合规池时自动接单，勿重投。[超限处置](lists.md#共有池单格时长)。扩池先跑 `labmon pool expand --preview`。
+   - 限时池按人跨项目核对脚本。`est_min=` 没把握就保守估高。如实打 `PROGRESS k/N`，先在不限时池跑出实证最快。联合清单[自动接单](lists.md#共有池单格时长)，勿重投。扩池先跑 `labmon pool expand --preview`。
 3. Tar-sync code, then `labmon queue new / add / rm / par / retry`. See [queue move and worker add](lists.md#advanced-and-appendix).
 4. Background `labmon wait -c monitor.toml [--job <name>]`. Exit 1: **reattach first, resolve every [alert](alerts.md) this turn**. 0/4 finishes; 5: `labmon update` (source install exits 3: git pull).
 5. Use `labmon status [project]` for simulated ETA, never extrapolate `est_min`. Inspect with `labmon worker status`, `labmon disk [--me]` and `labmon records [--full]`. Yield with `labmon pause/resume`. Clean via `labmon worker clean`.

@@ -115,11 +115,15 @@ class _FitView(_S.SchedMixin):
 class FitHost:
     """从状态还原资源，假设开的车道按 acct_job 记入快照后再判下一行。"""
 
-    def __init__(self, host, st, hist, eta, resets=None):
+    def __init__(self, host, st, hist, eta, resets=None, *, trial_cache=None):
         self.host, self.st, self.hist, self.eta, self.resets = host, st, hist, eta, resets
         self.info, self.ovr = _P.admission_info(st.get("info") or {}, st.get("gpu_procs_ok")), st.get("overrides") or []
         self.view = _FitView(_C.Paths(host), self.info, bool(st.get("standalone")))
         self.pol = self.view.policy(persist=False)
+        if _S.has_job_limits(self.pol):
+            cache = {} if trial_cache is None else trial_cache
+            cache[host] = st
+            _S.trial_policy(self.pol, _S.hist_index(hist, resets, dur=True), (), _S.trial_snapshots(self.pol, host, cache))
         self.allowed = _P.allowed_projects(self.pol, os.environ.get("LABMON_RESTRICT_PROJECTS") == "1")
         self.S = fit_snapshot(st)
         self.S["pol"] = self.pol
@@ -178,7 +182,7 @@ class FitHost:
         return r, e, self.spec(r, e, d, q["gpus"] if q.get("_host") == self.host else None)
 
     def spec(self, r, e, d, allowed):
-        if _P.job_policy(self.pol, r.get("q")).get("max_job_min"):
+        if _P.active_limit(_P.job_policy(self.pol, r.get("q")).get("max_job_min")):
             _RT.guard(self.pol, r, _S.hist_index(self.hist, self.resets, dur=True).admit)
         else:
             r["admit_min"] = (d or {}).get("admit_min", r.get("est_min"))
@@ -219,7 +223,7 @@ class FitHost:
         return None
 
     def admission(self, r, x):
-        return _RT.move_block(self.pol.get("pool"), r.get("migration")) or _P.job_block(self.pol, x)
+        return _P.job_block(self.pol, x)
 
     def queue_block(self, r, x, t):
         """这一行此刻资源放得下，按这台真放行的排队规则会不会让位：与真放行同一个 admit（公平份额、屏障与回填）排一遍，
@@ -231,7 +235,7 @@ class FitHost:
         原因里别的项目只说“他项任务”，不写项目与任务名。"""
         code = self.admission(r, x)
         if code:
-            return _P.OVERRUN_WHY if r.get("overrun") else _S.WHY[code][1]
+            return _RT.guard_reason(r, code, _S.WHY[code][1])
         if _P.barrier_of(self.st, t) is None:
             return None                                   # 没有屏障：在等的上一轮都没放行，资源放得下的新来的照放
         me = {"kind": "queue", "key": x["key"], "project": x["project"], "name": x["name"], "since": t, "dur": x["dur"],
@@ -310,13 +314,13 @@ class FitHost:
         code = self.admission(r, x)
         if code:
             self.last_nofit = True
-            return None, _P.OVERRUN_WHY if r.get("overrun") else _S.WHY[code][1]
+            return None, _RT.guard_reason(r, code, _S.WHY[code][1])
         if r.get("_canary") and r.get("q"):
             q = r["q"]
             key = _P.list_key(q["root"], q["jobs"])
             busy = {_P.base_name(j["name"]) for j in self.S["jobs"] if j.get("list_id") == key and j.get("project") == r["project"]}
             if _RT.canary_block(r["_canary"], busy):
-                return None, _S.WHY[_P.CANARY_WAIT][1]
+                return None, _RT.guard_reason(r, _P.CANARY_WAIT, _S.WHY[_P.CANARY_WAIT][1])
         hit = None if why else _S.override_reason(self.ovr, x, t, ("deadline",), (x.get("cut"), x.get("cut_src")), known=x["dur"] is not None)
         if why or hit:
             return None, why or hit[1]
@@ -521,7 +525,7 @@ def fit_list(p, root, jobs, project, hosts):
         return 2
     hist, fhs, skip = _C.load_hist({}, host=p.host) or [], [], {}
     resets = _C.load_hist_resets({}, host=p.host, standalone=os.environ.get("LABMON_STANDALONE") == "1") or []
-    running, by_host = set(), {}
+    running, by_host, trial_cache = set(), {}, {}
     limit = q.get("per_host")
     joint = bool(q.get("joint"))
     pref = joint
@@ -541,7 +545,7 @@ def fit_list(p, root, jobs, project, hosts):
                       (q.get("shared") and not joint and not _P.consumes(st, q["shared"], q["project"]))):
             skip[h] = "未确认认领资格或单机上限能力"
             continue
-        fh = FitHost(h, st, hist, fit_eta(hp), resets=resets)
+        fh = FitHost(h, st, hist, fit_eta(hp), resets=resets, trial_cache=trial_cache)
         if joint:
             if fh.pol.get("pool") != q["_hosts"][h] or consumer_list(st, q, h) is None:
                 continue
@@ -631,14 +635,14 @@ def fit_list(p, root, jobs, project, hosts):
             code = fh.admission(r, x) or _RT.canary_block(r.get("_canary"), busy[pool_key(fh.host)])
             if code:
                 guarded.append(code)
-                fh.why = "%s：%s" % (n, _P.OVERRUN_WHY if r.get("overrun") else _S.WHY[code][1])
+                fh.why = "%s：%s" % (n, _RT.guard_reason(r, code, _S.WHY[code][1]))
                 return None
             if joint and not host_can_hold(fh.st, q["shared"], q["project"], key, n, now=now, dur_min=x.get("cut"),
                                            known=x["dur"] is not None, joint_q=q, admit_min=x.get("admit_min"), scratch=x.get("scratch")):
                 return None
             say, why = fh.open(r, e, x, now)
             if say:
-                busy[pool_key(fh.host)].add(_P.base_name(n))
+                _RT.canary_block(r.get("_canary") or _P.base_name(n), busy[pool_key(fh.host)], reserve=True)
                 fh.say.append("  %s ← 卡 %s：%s" % (n, ",".join(map(str, fh.lanes[-1][1])), say) if x["ngpu"] else "  %s（不用 GPU）：%s" % (n, say))
                 return fh
             fh.why = "%s：%s" % (n, why)

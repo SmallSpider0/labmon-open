@@ -755,24 +755,24 @@ def job_limit_projects(accounts: dict, projects=None) -> set[str]:
 
 def _job_limits(sh, hp, pm, hid, caps, admins, scope, allowed, now, previous):
     def apply(row, cfg, projects=None):
-        limit = cfg.get("max_job_min")
+        limit = WP.active_limit(cfg.get("max_job_min"))
         if limit:
             row["max_job_min"] = limit
             row["job_limit_exempt_projects"] = sorted(
                 p for p in admins if (allowed is None or p in allowed) and (projects is None or p in projects)
                 and hid in scope(p)["hosts"] and cfg["id"] in scope(p)["pools"])
 
-    if hp and hp.get("max_job_min") and WP.JOB_GUARD_CAP not in caps:
+    if hp and WP.active_limit(hp.get("max_job_min")) and WP.JOB_GUARD_CAP not in caps:
         sh.update(claim=[], allowed_projects=[])
         sh.pop("joint", None)
         return
     if hp:
         apply(sh, hp)
     elif sh.get("claim"):
-        sh["claim"] = [c for c in sh["claim"] if WP.JOB_GUARD_CAP in caps or not pm.get(c["pool"], {}).get("max_job_min")]
+        sh["claim"] = [c for c in sh["claim"] if WP.JOB_GUARD_CAP in caps or not WP.active_limit(pm.get(c["pool"], {}).get("max_job_min"))]
         for c in sh["claim"]:
             apply(c, pm.get(c["pool"], {}), c.get("projects"))
-    protected = sh.get("max_job_min") or any(c.get("max_job_min") for c in sh.get("claim", ()))
+    protected = WP.active_limit(sh.get("max_job_min")) or any(WP.active_limit(c.get("max_job_min")) for c in sh.get("claim", ()))
     release = any(previous.get(k) for k in ("max_job_min", "job_limit_sources", "job_limit_error"))
     if WP.JOB_GUARD_CAP in caps and (protected or release):
         sh["job_limit_until"] = int(now // 60) * 60 + 360
@@ -1038,7 +1038,7 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
     accounts = U._read()["users"]
     # 同一轮采集共用账号库，只解析一次管理员名下项目。
     admin_projs: set[str] | None = None
-    exempt = job_limit_projects(accounts) if any(p.get("max_job_min") for p in pool_map.values()) else set()
+    exempt = job_limit_projects(accounts) if any(WP.active_limit(p.get("max_job_min")) for p in pool_map.values()) else set()
     priority_pools: set[str] = set()
     for pid, cfg in pool_map.items():
         if admins := priority_admins(cfg, accounts):
@@ -3032,7 +3032,7 @@ def _tell_overrun(hid: str, row: dict, now: float) -> None:
     from .worker.runtime import event_kind, overrun_message
     limit = row.get("pool_max_job_min")
     if (row.get("overrun_triggered") and row.get("p") and row.get("n")
-            and not isinstance(limit, bool) and isinstance(limit, (int, float)) and _fin(limit) and limit > 0
+            and WP.active_limit(limit)
             and row["t"] >= now - records.TELL_KEEP_S and DB.row_attempt_id(row)):
         kind = event_kind(row)
         key = kind + ":" + WP.sync_content_hash([hid, row["p"], row["attempt_id"]])[:32]
@@ -3167,7 +3167,7 @@ def _occ_history(host: str, since: float, skip: str | None, project: str | None,
             return hit[1]
     rows = tuple((r.get("p"), r["n"], r.get("root"), r.get("queue"), r["s"], r["t"], r["st"],
                   tuple(r.get("g") or ()), tuple(r.get("gi") or ()))
-                 for _, r in DB.query_usage(host=host, since_t=start, exclude_project=skip, project=project) if r.get("kind") != "overrun")
+                 for _, r in DB.query_usage(host=host, since_t=start, exclude_project=skip, project=project) if r.get("kind") not in WP.EVIDENCE_KINDS)
     if len(rows) <= _OCC_ROWS and DB.usage_sig() == sig:
         with _OCC_LOCK:
             _OCC_HISTORY[key] = (ver, rows)

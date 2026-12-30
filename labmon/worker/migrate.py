@@ -8,7 +8,7 @@ from . import common as C
 from . import fit
 from .forecast_room import host_can_hold
 from . import measure
-from .move_state import identity
+from . import move_state
 from . import pure as P
 from . import queue as Q
 from . import runtime as RT
@@ -31,7 +31,7 @@ def receiver(worker, j, q, host, pool, bindings, projected, now, model):
     lane = dict(q, _grant=grant)
     if (not grant or pol.get("pool") != pool or pol.get("job_limit_error")
             or not Q._wait_authorized(lane, host, Q._joint_snapshot())
-            or (pol.get("max_job_min") or 0) != q["_migration_limits"][pool]
+            or (P.active_limit(pol.get("max_job_min")) or 0) != q["_migration_limits"][pool]
             or st.get("job_limit_revision") != pol.get("job_limit_revision")):
         return False
     r, e, x = fh.req(lane, j["name"], j["cmd"], j["project"])
@@ -85,15 +85,77 @@ def _current(j, cursor, evidence, started):
             and not RT.read_steps(j, dict(cursor)))
 
 
-def stage(rec):
-    """调用方持清单锁。未发信号的预测只写入移池日志，不发布事件和准入下界。"""
-    row = rec["row"]
-    moves = Q.read_moves(row["joint"])
-    # 正文被改过的旧行不再参与准入。持有新认领时才可覆盖其旧日志。
-    if (old := moves.get(row["name"])) and old["row"]["attempt"] >= row["attempt"]:
-        raise OSError("已有移池记录")
-    moves[row["name"]] = rec
-    C.write(Q.move_path(row["joint"]), json.dumps(moves))
+def _limited(worker, j, pol=None):
+    """旧任务不补加上限。原池撤限或项目已豁免时停用冻结的上限。"""
+    if not P.active_limit(j.get("pool_max_job_min")):
+        return False
+    if not P.limit_pool(j):
+        return False
+    pol = worker.policy(persist=False) if pol is None else pol
+    rule = P.job_policy(pol, j.get("q"))
+    return rule.get("pool") == P.limit_pool(j) and bool(P.run_limits(pol, j)["pool_max_job_min"])
+
+
+def _debit(worker, j, now):
+    """单独记维护证据。无时长下界、无超限事件，重启或重写不续期。"""
+    row = RT.overrun_row(worker, j, now, 0)
+    row.update(kind="maintenance", attempt_id="maintenance:" + row["attempt_id"])
+    for k in ("migration", "overrun_triggered", "overrun_at"):
+        row.pop(k, None)
+    return row
+
+
+def _flush_debit(worker, j):
+    row = j.get("_debit")
+    if row:
+        try:
+            worker.reload_hist()
+            if not any(h.get("attempt_id") == row["attempt_id"] for h in reversed(worker.hist)):
+                worker.usage_add(row)
+            j.pop("_debit")
+        except OSError:
+            return False
+    return True
+
+
+def _record_maintenance(worker, j, debit):
+    j["killing"]["maintenance"] = True
+    j["_debit"] = debit
+    _flush_debit(worker, j)
+
+
+def requested_kill(worker, j, req, actor, now):
+    """只有有效限时池维护重排才扣试跑信用。联合清单另记原行排除。"""
+    requeue = bool(req.get("requeue"))
+    if not (req.get("maintenance") and requeue and _limited(worker, j)):
+        return worker.begin_kill(j, requeue, actor, now)
+    debit = _debit(worker, j, now)
+    if not j.get("joint"):
+        if worker.begin_kill(j, True, actor, now):
+            _record_maintenance(worker, j, debit)
+            return True
+        return False
+    q = j["q"]
+    try:
+        with contextlib.ExitStack() as locks:
+            Q.joint_locks(locks)
+            locks.enter_context(Q.list_lock(q, required=True))
+            cur = (j["name"], j["pid"], j["t0"], worker.host, j["attempt"])
+            binding = Q.joint_binding(q, cur)
+            if (any(binding[k] != j[k] for k in binding) or Q.job_cmd(q, j["name"]) != j["cmd"]
+                    or not _live(worker, j)):
+                return False
+            Q.refresh_moves(q)
+            # 信号和回队之间可能重启，先落盘。发送失败时仍在同一把锁内，恢复原意图。
+            old = move_state.maintenance(q, j, debit)
+            if worker.begin_kill(j, True, actor, now):
+                _record_maintenance(worker, j, debit)
+                worker._persist_runtime(j, now, C.time.monotonic())
+                return True
+            Q.drop_move(q, j["name"], restore=old)
+    except Q._JOINT_ERRORS as exc:
+        worker.wlog("维护重排无法核实原认领或记录排除：%s" % exc)
+    return False
 
 
 def _resolve(q, cur, preparing=None):
@@ -146,6 +208,11 @@ def _retry_discard(worker, j):
 def restore(j, rec):
     """进入信号调用后即使快照落后也保留重排意图。"""
     row = rec["row"]
+    if row["migration"].get("maintenance"):
+        j.update(migration=move_state.move_view(rec, "stopping"), stopping=True)
+        if rec.get("debit"):
+            j["_debit"] = rec["debit"]
+        return
     j.update(migration=row["migration"], stopping=True, pstart=rec["pstart"],
              overrun_triggered=True, overrun_at=row["overrun_at"],
              _move_pending=row, _move_model=rec["model"], pool_max_job_min=row["pool_max_job_min"])
@@ -159,7 +226,7 @@ def _prepare(worker, j, now, mn, evidence, model, pool):
     evidence.update(state="stopping", from_pool=j["pool"], target_pool=pool, attempt=j["attempt"])
     row = RT.overrun_row(worker, j, now, worker._job_mono_elapsed(j, mn))
     row.update(migration=evidence, joint=q["key"], generation=j["generation"])
-    rec = dict(row=row, identity=identity(row, j["cmd"]), model=model, cursor=cursor, pid=j["pid"], pstart=j["pstart"],
+    rec = dict(row=row, identity=move_state.identity(row, j["cmd"]), model=model, cursor=cursor, pid=j["pid"], pstart=j["pstart"],
                since=j.get("since", j["t0"]), unsent=True)
     j["_move_preparing"] = rec
     worker.usage_add(rec)
@@ -240,19 +307,38 @@ def may_escalate(worker, j, lead_up):
         return False
 
 
+def refresh_limits(worker, jobs):
+    """每轮最多读一次策略。放宽仍用原冻结值，解除后停止检查，保留自报墙钟时限。"""
+    pol = None
+    for j in jobs:
+        if not P.active_limit(j.get("pool_max_job_min")) or not P.limit_pool(j):
+            continue
+        if pol is None:
+            pol = worker.policy(persist=False)
+        if not pol.get("job_limit_error") and not _limited(worker, j, pol):
+            j["pool_max_job_min"] = None
+            j.pop("_steps", None)
+
+
+def _watch_run(worker, j, now, mn):
+    """优先处理未完成的移池，再决定是否需要推进运行时钟。"""
+    if not _retry_discard(worker, j) or j.get("killing"):
+        return False
+    limited = P.active_limit(j.get("pool_max_job_min"))
+    if limited and j.get("_move_pending"):
+        check(worker, j, now, mn)
+        return False
+    return not j.get("migration") and (j.get("timeout_min") or (limited and not j.get("overrun_triggered")))
+
+
 def check_limits(worker, j, now, mn):
     """处理移池和超限记录，只有仍需硬终止时才返回超时依据和运行时长。"""
-    if not _retry_discard(worker, j):
-        return
-    if j.get("_move_pending") and not j.get("killing"):
-        check(worker, j, now, mn)
-        return
-    if j.get("killing") or (not j.get("timeout_min") and (not j.get("pool_max_job_min") or j.get("overrun_triggered"))):
+    if not _watch_run(worker, j, now, mn):
         return
     elapsed = worker._job_mono_elapsed(j, mono_now=mn)
     due = RT.due(j, elapsed, mn)
     if not due and not RT.reached(j):
-        if j.get("_steps"):
+        if j.get("_steps") and P.active_limit(j.get("pool_max_job_min")):
             check(worker, j, now, mn)
         return
     # 主任务已写出 .rc 或已自然退出/PID 已复用：交给 settle() 按自然结束+孤儿清理处理，绝不误标 timeout_hit（P1-J）
@@ -267,7 +353,7 @@ def check_limits(worker, j, now, mn):
 
 def publish_pending(worker, j, now):
     """移池和超限记录写完后才能移出运行队列。"""
-    if not _retry_discard(worker, j):
+    if not _retry_discard(worker, j) or not _flush_debit(worker, j):
         return False
     if j.get("_move_pending"):
         try:

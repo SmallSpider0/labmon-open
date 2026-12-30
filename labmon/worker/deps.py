@@ -8,6 +8,7 @@ from . import pure as _P
 from . import plan_view as _PV
 from . import queue as _Q
 from . import runtime as _RT
+from .move_state import queued_moves
 
 
 def gang_file(host):
@@ -441,14 +442,14 @@ class DepsMixin(_C.WorkerHomeMixin):
             verify = [n for n, _ in left if n + _P.VERIFY_EXT in ms]
             hit = (_P.override_hit(ovr, q["project"], _C.time.time(), kinds=("pause", "target_pause"), shared=_P.pause_scope(q))
                    or _P.override_hit(ovr, q["project"], None, kinds=("drain",)))
-            moves = {n: dict(q["_moves"][n]["row"]["migration"], state="queued")
-                     for n, _ in left if n in q.get("_moves", {}) and n not in claimed}
+            overruns = {n: h["admit_overrun_min"] for n, h in left if h.get("admit_overrun_min")}
+            moves = queued_moves(q, left, claimed, overruns)
             ln = {"project": q["project"], "root": q["root"], "queue": q["jobs"], "jobs": list(cur), "deps": {}, "gang": {},
                   **({"joint": q["key"], "generation": q.get("generation"), "claimed": claimed} if q.get("joint") else {}),
                   **({"migrations": moves} if moves else {}),
                   **_pending_limits(left, moves),
                   **({"admission": {n: h.get("admit_min", h.get("est_min")) for n, h in left}}
-                     if q.get("shared") or getattr(self, "_job_pol", {}).get("max_job_min") else {}),
+                     if q.get("shared") or _P.active_limit(getattr(self, "_job_pol", {}).get("max_job_min")) else {}),
                   **({"requirements": {n: _P.joint_spec(h, self.qest.get(q["key"], {}).get(n)) for n, h in left}}
                      if q.get("joint") or (q.get("_reg") or {}).get("auto_expand") else {}),
                   **({"shared": q["shared"]} if q.get("shared") else {}), **({"frozen": frozen} if frozen else {}), **({"verify": verify} if verify else {}),

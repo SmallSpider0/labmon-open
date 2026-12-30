@@ -681,6 +681,15 @@ class MoveLifecycleTest(MigrationFixture, MediumTest):
             self.assertEqual(pol.get("max_job_min"), limit)
             fh = self.m.FitHost(self.a.host, dict(info=self.a.info, gpu_procs_ok=True), [], {})
             r, e, x = fh.req(q, "job_s0", self.cmd, None)
+            if limit is None:
+                self.assertIsNone(runtime.guard(pol, r, {}, q))
+                self.assertIsNone(self.a._window_policy(q))
+                self.assertIsNone(fh.admission(r, x))
+                self.a.prep(r, self.now, {})
+                self.assertFalse(r["held"])
+                self.assertEqual(self.m.claim(q, r["name"], self.a.host, self.now)[0], 2)
+                self.assertTrue(self.m.settle(q, r["name"], 0, self.a.host, 2, []))
+                continue
             self.assertEqual(runtime.guard(pol, r, {}, q), "job_too_long")
             from labmon.worker import forecast_input
             bindings = {}
@@ -699,6 +708,6 @@ class MoveLifecycleTest(MigrationFixture, MediumTest):
             self.assertFalse(r["wait_pool"])
             self.assertNotIn(r["key"], self.a.excl_hold)
         bq, = self.b.registry()
-        self.assertEqual(self.m.claim(bq, "job_s0", self.b.host, self.now)[0], 2)
-        self.assertTrue(self.m.settle(bq, "job_s0", 0, self.b.host, 2, [(".done", "")]))
+        self.assertEqual(self.m.claim(bq, "job_s0", self.b.host, self.now)[0], 3)
+        self.assertTrue(self.m.settle(bq, "job_s0", 0, self.b.host, 3, [(".done", "")]))
         self.assertFalse(self.m.queue.refresh_moves(bq))

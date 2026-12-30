@@ -18,6 +18,7 @@ from . import deps as _DP
 from . import osutil as _OS
 from . import ops as _OP
 from . import pure as _P
+from . import runtime as _RT
 from .pure import _fin as _num_ok, fits_before, person_use
 from .pure import card_share  # noqa: F401 — 供推演和包入口复用
 
@@ -1844,7 +1845,7 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
     """一轮放行的规则（tick 真放行、simulate 推演与 FitHost.queue_block 共用，规则只在这一处）。"""
     use, left, barrier, until, out = dict(use), list(reqs), None, False, []
     rejected = []
-    if pol.get("max_job_min") or pol.get("claim") or pol.get("job_limit_error"):
+    if has_job_limits(pol) or pol.get("job_limit_error"):
         left = []
         for r in reqs:
             code = _P.job_block(pol, r)
@@ -1983,7 +1984,8 @@ class HistIndex:
     - kv：各组最后一次有新行时的版本（四种键，加 ("ok", 项目)、("cls", 项目, 同类名)），推演的缓存键按本机排队行用到的组取（ver）。"""
 
     def __init__(self, rows, v=0, base=None):
-        self.admit, self.interrupts, self.completed = {}, {}, {}
+        self.admit, self.interrupts, self.completed, self.trials = {}, {}, {}, {}
+        self.trial_ends, self.recoveries = {}, {}
         self.by, self.ok, self.ok_cls, self.ok_all, self.ok_host = {}, {}, {}, [], {}
         self._split, self._tiers, self._sr = {}, {}, {}
         self.est, self.est_dep, self.kv = {}, {}, {}
@@ -2012,6 +2014,7 @@ class HistIndex:
             for k in ks:
                 _ins(self.by.setdefault(k, []), h)
             touched.update(ks)
+            touched.update(_P.admit_keys(h))
             _, proj, bn = ks[2]
             if _P._fin(h.get("min")) and h["min"] > 0 and ran_ok(h):
                 _ins(self.ok.setdefault(proj, []), h)
@@ -2035,18 +2038,31 @@ class HistIndex:
 
     def _index_time(self, key, h):
         """按 tag_name 分开记中断和最近成功时刻，迟到的中断不能越过成功水印。"""
+        at = h.get("overrun_at")
+        if _num_ok(at) and h.get("kind") != "overrun" and _num_ok(h.get("t1")):
+            key_end = _P.trial_event(h, at, "overrun")
+            self.trial_ends[key_end] = max(self.trial_ends.get(key_end, at), h["t1"])
         if h.get("stop_reason") == _P.STOP_LEASE:
             t = _P.sample_end(h)
             if t is not None and t > self.completed.get(key, -1):
                 _P.keep_recent(self.interrupts.setdefault(key, []), t, h)
             return
-        t = _P.add_admit_sample(self.admit, h)
+        t = _P.add_admit_sample(self.admit, h, self.trials)
+        if t is not None:
+            self._recover(h, t)
         if t is not None and t > self.completed.get(key, -1):
             self.completed[key] = t
             if key in self.interrupts:
                 newer = [row for row in self.interrupts.pop(key) if row[0] > t]
                 if newer:
                     self.interrupts[key] = newer
+
+    def _recover(self, h, t):
+        m = h.get("equiv_run_min")
+        if (h.get("rc") == "0" and _P.limit_pool(h) and not h.get("overrun_triggered") and not h.get("proxy")
+                and not h.get("migration") and _num_ok(m) and m >= _P.MIN_RECOVER_MIN):
+            key = h.get("attempt_id") or h.get("fair_id") or (h.get("host"), h["project"], h["name"], h.get("t0"), t)
+            self.recoveries.setdefault(_P.trial_owner(h), {}).setdefault(key, (t, m))
 
     def interrupt_floor(self, r, model, deps):
         """同变体只取实跑分钟数。异型号仅按已有共同任务的速度比换算。"""
@@ -2179,11 +2195,133 @@ def hist_index(hist, resets=None, *, dur=False):
     return ix
 
 
+def has_job_limits(pol):
+    return any(_P.active_limit(rule.get("max_job_min")) for rule in (pol, *pol.get("claim", ())))
+
+
+def _active_trials(running, peers, ix):
+    active, busy = {}, set()
+    for rows in itertools.chain((running,), (st.get("running") or () for st in peers)):
+        for j in rows:
+            move = j.get("migration")
+            if (not j.get("project") or (move and not move.get("maintenance"))
+                    or j.get("fenced") or not _P.active_limit(j.get("pool_max_job_min"))):
+                continue
+            key = _P.limit_pool(j), _P.trial_owner(j)
+            if j.get("overrun_triggered") or _RT.reached(j):
+                active.setdefault(key, set()).add(_P.trial_family(j))
+            elif not j.get("known_short"):
+                evidence = {}
+                _P.admit_minutes(ix.admit, j, evidence=evidence)
+                if not evidence["known_short"]:
+                    busy.add(key)
+    return active, busy
+
+
+def _recent_trials(ix, keys, history, rule, now, balances):
+    # 同人多项目只回放一次。没有归属的历史仍按原项目隔离。
+    scope = tuple(k for k in keys if k in history or k in ix.recoveries)
+    if scope not in balances:
+        balances[scope] = _trial_events(ix, scope, history, rule["max_job_min"], now)
+    return balances[scope]
+
+
+def _trial_events(ix, keys, history, limit, now):
+    """触线和结算用同一事件，成功用空元组，排序后同刻成功先于新违规。"""
+    events = [(k[0], f, ix.trial_ends.get(k, k[0])) for owner in keys
+              for k, f in history.get(owner, {}).items()]
+    if not events or max(e[2] for e in events) <= now - _P.TRIAL_WINDOW_S:
+        return set()
+    first = min(e[0] for e in events)
+    events.extend((t, (), t) for owner in keys for t, m in ix.recoveries.get(owner, {}).values()
+                  if first < t <= now and m <= limit)
+    return _trial_balance(sorted(events), now)
+
+
+def _trial_balance(events, now):
+    """成功只抵最后一笔，违规频次仍按原触线时刻计。多条超时取最晚结束时间。"""
+    pending, strikes = [], []
+    end = deadline = 0
+    for t, family, settled in events:
+        if t >= deadline:
+            pending.clear()
+        if family:
+            pending.append(family)
+            end = max(end, settled)
+            strikes = [s for s in strikes if s > t - _P.TRIAL_WINDOW_S]
+            strikes.append(t)
+            strikes = strikes[-len(_P.TRIAL_HOURS):]
+            deadline = end + 3600 * _P.TRIAL_HOURS[len(strikes)-1]
+        elif pending and t > end:
+            pending.pop()
+    return set(pending) if now < deadline else set()
+
+
+def _trial_keys(own, project):
+    return (project, "@" + own[project]) if own.get(project) else (project,)
+
+
+def _trial_rule(rule, ix, own, active, busy, now):
+    pool = rule.get("pool")
+    history = ix.trials.get(pool, {})
+    paused, serial, bans, balances = [], [], {}, {}
+    projects = set(own) | set(history) | {p for pid, p in active if pid == pool}
+    for p in sorted(projects - set(rule.get("job_limit_exempt_projects", ()))):
+        if p.startswith("@"):
+            continue
+        keys = _trial_keys(own, p)
+        live = {f for k in keys for f in active.get((pool, k), ())}
+        recent = live | _recent_trials(ix, keys, history, rule, now, balances)
+        if not recent:
+            continue
+        bans[p] = sorted(set(itertools.chain.from_iterable(recent)) - {""})
+        frozen = live or len(recent) >= 2 or any((pool, k) in busy for k in keys)
+        (paused if frozen else serial).append(p)
+    for name, value in (("trial_paused", paused), ("trial_serial", serial), ("trial_bans", bans)):
+        if value:
+            rule[name] = value
+
+
+def trial_policy(pol, ix, running, peers=()):
+    """只向任务投影当前项目的结论。旧记录缺归属键时仅影响原项目。"""
+    rules = (pol, *pol.get("claim", ()))
+    for rule in rules:
+        for key in ("trial_paused", "trial_serial", "trial_bans"):
+            rule.pop(key, None)
+    if not has_job_limits(pol):
+        return
+    active, busy = _active_trials(running, peers, ix)
+    own = _P.trial_owners(pol)
+    now = _C.time.time()
+    for rule in rules:
+        if rule.get("pool") and _P.active_limit(rule.get("max_job_min")):
+            _trial_rule(rule, ix, own, active, busy, now)
+
+
+def trial_snapshots(pol, host, cache=None):
+    """无常驻同伴缓存的直接认领和试放，只点读池内新鲜状态。"""
+    now = _C.time.time()
+    cache = {} if cache is None else cache
+    for h in set(pol.get("pool_hosts", ())) | {host}:
+        if h in cache:
+            yield cache[h]
+            continue
+        paths = _C.Paths(h)
+        try:
+            st = _P.read_reg(paths.status)
+        except (OSError, ValueError, TypeError):
+            continue
+        view = _P.peer_dep_view(st, now, stopped=os.path.exists(paths.stopped))
+        if view and view["fresh"]:
+            cache[h] = st
+            yield st
+
+
 def limit_policy(sched, d, persist=True):
     """保护标记跨重启保留，只有新版看板下发有效策略才能解除。"""
     path = str(sched) + ".limit"
     previous = _C.read(path, "")
-    guarded = "max_job_min" in d or any("max_job_min" in c for c in d.get("claim", ()))
+    guarded = has_job_limits(d)
     if not (previous or "job_limit_revision" in d or guarded):
         return {}
     last = int(previous) if previous.isdecimal() and len(previous) <= 16 else 0
@@ -2205,6 +2343,8 @@ def limit_history(ctx, cache=None):
     if _P.JOB_GUARD_CAP not in _C.CAPS:
         raise ValueError()
     project = ctx["project"]
+    cache = {} if cache is None else cache
+    cache.pop("owner", None)
     for host, target in ctx["targets"].items():
         if not target["limit"] and not target["revision"]:
             continue
@@ -2215,12 +2355,13 @@ def limit_history(ctx, cache=None):
         if not _P.valid_limit(d, _C.time.time()) or d["job_limit_revision"] != target["revision"]:
             raise ValueError()
         rule = _P.job_policy(d, {"shared": target["pool"]})
+        if target["limit"]:
+            cache["owner"] = _P.trial_owners(d).get(project)
         if (_P.project_hit(_P.allowed_projects(d, False), project)
-                or rule.get("max_job_min") != target["limit"] or (target["limit"] and
+                or _P.active_limit(rule.get("max_job_min")) != target["limit"] or (target["limit"] and
                 _P.limit_exempt(rule, project) != ctx["exempt"])):
             raise ValueError()
     # 同批复用增量读取，锁内仍检查历史文件和水印变化。
-    cache = {} if cache is None else cache
     rows = _C.load_hist(cache.setdefault("history", {}))
     if rows is not None:
         cache["rows"] = rows
@@ -2239,7 +2380,8 @@ def check_limits(ctx, lines):
     if not ctx:
         return
     try:
-        groups = limit_history(ctx)
+        cache = {}
+        groups = limit_history(ctx, cache)
     except (ImportError, AttributeError, OSError, TypeError, ValueError, KeyError) as exc:
         raise _OP._OpError(409, "请升级 worker 并等待时长策略和历史同步") from exc
     bad = []
@@ -2247,7 +2389,7 @@ def check_limits(ctx, lines):
         if _P.is_hold(name):
             continue
         hints = _P.job_hints(cmd)
-        minutes = _P.admit_minutes(groups, dict(hints, project=ctx["project"], name=name))
+        minutes = _P.admit_minutes(groups, dict(hints, project=ctx["project"], name=name, cmd=cmd, fair_owner=cache.get("owner")))
         if not accepts_job(ctx, hints, minutes):
             bad.append(name)
     if bad:
@@ -3583,8 +3725,9 @@ class SchedMixin(_C.WorkerHomeMixin):
         rs = getattr(self, "hist_resets", None)
         ixd, ixe = hist_index(self.hist, rs, dur=True), hist_index(self.hist, rs)
         dd, de = self.durs_dep
+        owners = _P.trial_owners(getattr(self, "_job_pol", {}))
         key = ((ixd.uid, ixd.ver(dd), ixe.uid, ixe.ver(de)), self.model(), tuple(sorted((k, c[0]) for k, c in lists.items())), kn,
-               tuple(sorted((k, tuple(v)) for k, v in runs.items())), tuple(sorted((k, self.running[k]["name"], c) for k, c in rk.items())), live_sig)
+               tuple(sorted((k, tuple(v)) for k, v in runs.items())), tuple(sorted((k, self.running[k]["name"], c) for k, c in rk.items())), live_sig, tuple(sorted(owners.items())))
         if key == self.durs_key:
             return
         self.durs, self.qest, memo = {}, {}, {}
@@ -3603,7 +3746,7 @@ class SchedMixin(_C.WorkerHomeMixin):
                 if d:
                     minutes = d["min"]
                     out[n] = dict(d, min=round(minutes, 1)) if isinstance(minutes, (int, float)) else d
-                h["admit_min"] = _P.admit_minutes(ixd.admit, dict(h, project=q["project"], name=n), dd, evidence=h)
+                h["admit_min"] = _P.admit_minutes(ixd.admit, dict(h, project=q["project"], name=n, fair_owner=owners.get(q["project"])), dd, evidence=h)
                 k = (q["key"], h["tag"], _C.base_name(n), h["ram"], h["vram"], h["cpus"])      # 同类任务的估计一样，清单长时省得每个都扫一遍历史
                 if k not in memo:
                     memo[k] = estimate(self.hist, dict(h, name=n, project=q["project"], root=q["root"], queue=q["jobs"]),
@@ -3732,6 +3875,11 @@ class SchedMixin(_C.WorkerHomeMixin):
         return now if hold and _DP.dep_keys(j) else now + _C.overrun_left(max(0.0, now - j["t0"] - sus))
 
     # ---- 调度设置与公平份额 ----
+    def refresh_trials(self, pol):
+        if has_job_limits(pol) and hasattr(self, "hist"):
+            ix = hist_index(self.hist, getattr(self, "hist_resets", None), dur=True)
+            trial_policy(pol, ix, self.running.values(), self.peer_st.values())
+
     def policy(self, *, persist=True):
         """调度设置：看板写来的 sched.json（用户级主机清单的 [sched]），没写的用缺省（POLICY）。返回 {cap 秒, hl 秒, w {项目: 权重}, own {项目: 人员键},
         pw {人员键: 权重}, pool, pool_hosts, claim, standalone, disk_warn_gb, disk_stop_gb, disk_quota_gb}。
@@ -3853,6 +4001,7 @@ class SchedMixin(_C.WorkerHomeMixin):
             if cq is not None and cq > 0:
                 out["cpu_quota"] = cq
         out.update(limit_policy(self.p.sched, d, persist))
+        self.refresh_trials(out)
         self._job_pol = out
         return out
 

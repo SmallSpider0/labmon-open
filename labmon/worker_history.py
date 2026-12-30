@@ -33,6 +33,14 @@ def load_board_hist_resets(now: float | None = None) -> list[dict]:
 HIST_ROW_KEYS = ("overrun_triggered", "timeout_kind", "min", "ram_peak", "vram_peak", "vram_card_peak", "cores_peak", "oom")    # 用量行带了其中之一才转送（估时与资源峰值要用，#889 补 vram_card_peak）
 
 
+def lane_limit_waits(st: dict, project: str, root: str, jobs: str) -> Iterator[dict]:
+    from .worker.pure import CANARY_WAIT, same_list
+    for w in st.get("waiting") or ():
+        if (w.get("project") == project and w.get("code") in (CANARY_WAIT, "job_too_long") and w.get("root") and w.get("queue")
+                and same_list({"root": w["root"], "jobs": w["queue"]}, root, jobs)):
+            yield w
+
+
 def lane_admission(entries: dict, consumers, project: str, root: str, jobs: str, *, overruns: dict | None = None, canaries: dict | None = None, migrations: dict | None = None, joint: str | None = None) -> dict:
     """使用同一清单已采集的准入证据，避免为读接口查远端。"""
     from .worker.pure import same_list
@@ -40,11 +48,8 @@ def lane_admission(entries: dict, consumers, project: str, root: str, jobs: str,
     for hid in consumers:
         st = (entries.get(hid) or {}).get("status") or {}
         if canaries is not None:
-            from .worker.pure import CANARY_WAIT
-            for w in st.get("waiting") or ():
-                if (w.get("project") == project and w.get("code") == CANARY_WAIT and w.get("root") and w.get("queue")
-                        and same_list({"root": w["root"], "jobs": w["queue"]}, root, jobs)):
-                    canaries.setdefault(w["name"], set()).add(hid)
+            for w in lane_limit_waits(st, project, root, jobs):
+                canaries.setdefault(w["name"], {})[hid] = w
         for ln in st.get("todo") or ():
             if (ln.get("project") == project and ln.get("root") and ln.get("queue")
                     and same_list({"root": ln["root"], "jobs": ln["queue"]}, root, jobs)):
@@ -216,13 +221,8 @@ def resource_history(hid: str, target_pids: set[str], t: float) -> tuple[list[di
             "give": r.get("give"), "oom": r.get("oom"), "rc": r.get("rc"),
             "kind": r.get("kind") or "queue", "gpus": r.get("g") or [],
         }
-        if r.get("ngpu") is not None:
-            row["ngpu"] = r["ngpu"]
-        if r.get("est") is not None:
-            row["est"] = r["est"]
-        if r.get("cpus") is not None:
-            row["cpus"] = r["cpus"]
-        for k in ("stop_reason", "attempt", "v_back", "v_tail", *RUNTIME_FIELDS):
+        scope = ("pool", "shared", "fair_id", "attempt_id") if r.get("pool") or r.get("shared") else ()
+        for k in ("ngpu", "est", "cpus", "fair_owner", *scope, "stop_reason", "attempt", "v_back", "v_tail", *RUNTIME_FIELDS):
             if r.get(k) is not None:
                 row[k] = r[k]
         if r.get("root"):
