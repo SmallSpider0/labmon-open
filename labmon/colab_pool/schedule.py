@@ -13,7 +13,8 @@ from ..worker import pure as WP
 from ..worker import sched as WS, measure as WM
 from ..worker.common import CUT_EST_MARGIN, WAIT_CAP_S, UTIL_FULL, STATUS_STALE_S
 from .billing import _positive_finite_float, _QueueBudget
-from .guard import _vm_stopping, supply_blocked, accepts_submitter
+from .card_lifecycle import card_eligibility
+from .guard import _vm_stopping, supply_blocked
 from .model import card_born_at, _card_end, job_hardware_matches, colab_tier_key, _session_tier_key
 from .model import _is_cpu_only_hints, MAX_VM_SLOTS, _card_attempts, slot_resources, card_slots, effective_cap, DEFAULT_TIMEOUT_MIN, WARM_CARD_ACTIVE_STATES, _json_loads_dict, _mapping_or_empty, _session_matches_targets, is_pool_owned_session
 
@@ -85,16 +86,20 @@ def fits_lifetime(job, card, start, *, fresh=False):
     return not draining(card, start) and (fresh or WP.fits_before(start, minutes, deadline, m=1))
 
 
+def job_eligibility(job, card, now, *, fresh=False, queue_full=False, budget_ok=True):
+    """规格与寿命分别复用池档位和推演算法。拼卡的执行状态由追加槽门禁核实。"""
+    match_only = now is None or card is None or card.get("state") in (None, "busy")
+    return card_eligibility(
+        card, job, now=now, match_only=match_only, queue_full=queue_full, budget_ok=budget_ok,
+        hardware_ok=job_hardware_matches(job, card),
+        lifetime_ok=card is None or now is None or fits_lifetime(job, card, now, fresh=fresh),
+    )
+
+
 def _job_matches_card(job: Mapping[str, Any], card: Mapping[str, Any] | None,
                       now: float | None = None, *, fresh: bool = False) -> bool:
     """统一校验待跑任务与目标 Colab 卡的 CPU/GPU 类型、GPU 数量、型号与 high_mem 要求（#1171 / P1-M）。"""
-    if not job_hardware_matches(job, card):
-        return False
-    if card is None:
-        return True
-    if card.get("disk_block") or not accepts_submitter(card, job):
-        return False
-    return now is None or fits_lifetime(job, card, now, fresh=fresh)
+    return job_eligibility(job, card, now, fresh=fresh).outcome == "dispatchable"
 
 
 def packing_history(pid, now):
@@ -422,17 +427,6 @@ def _assign_slot(job: dict[str, Any], forecast: _Forecast, queue: _Releases) -> 
                eta_rough=slot.rough)
 
 
-def _shortest_jobs(jobs):
-    """巡检只问是否有单能跑完，同规格只需检查最短的一单。"""
-    shortest = {}
-    for job in jobs:
-        for target in job["targets"]:
-            key = colab_tier_key(target)
-            if key not in shortest or _cut_minutes(job) < _cut_minutes(shortest[key]):
-                shortest[key] = job
-    return shortest
-
-
 def _lane(job):
     return job["queue_id"], job["submitted_by"].lower()
 
@@ -505,8 +499,7 @@ class _WarmLane:
     held: float = 0.
 
     def candidates(self, ctx, conn, pid, card, now, held):
-        if ctx.busy.get(self.jobs[0]["queue_id"], 0) >= self.jobs[0]["par"]:
-            return
+        queue_full = ctx.busy.get(self.jobs[0]["queue_id"], 0) >= self.jobs[0]["par"]
         budget = ctx.budget
         reserved = budget.reserved if budget else 0.
         if (held > self.held or reserved < self.reserved
@@ -516,14 +509,19 @@ class _WarmLane:
         for i in range(self.start, len(self.jobs)):
             job = self.jobs[i]
             jid = job["job_id"]
-            if not accepts_submitter(card, job):
-                continue
             if jid in ctx.jobs and job["eligible"]:
-                if not fits_lifetime(job, card, now):
+                budget_ok = queue_full or not budget or budget.allows(conn, pid, now, job, ctx.limits[jid], replace=True, held=held)
+                decision = job_eligibility(job, card, now, queue_full=queue_full, budget_ok=budget_ok)
+                if decision.reason == "queue_full":
+                    return
+                if decision.reason == "lifetime":
                     if i == self.start and (self.shortest is None or _cut_minutes(job) < _cut_minutes(self.shortest)):
                         self.shortest = job
-                elif not budget or budget.allows(conn, pid, now, job, ctx.limits[jid], replace=True, held=held):
+                elif decision.outcome == "dispatchable":
                     yield job
+                    continue
+                elif decision.reason != "budget":
+                    # 卡片独有的限制不能推进同档下一张卡的队首。
                     continue
             if i == self.start:
                 self.start += 1
@@ -565,7 +563,8 @@ class _QueueRound:
 
     def warm_jobs(self, conn, pid, card, now, held=0.):
         """按型号缓存兼容的成员清单。每卡只推进到第一个可用队首，拼卡可继续取下一单。"""
-        if card.get("disk_block"):
+        check = card_eligibility(card, now=now, match_only=card.get("state") == "busy")
+        if check.reason not in ("no_job", "rescue_owner"):
             return
         if self.tiers is None:
             # job_targets 已按硬件要求取交集，单次分桶后只需逐卡核对可用寿命。

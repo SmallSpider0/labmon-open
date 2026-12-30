@@ -15,6 +15,7 @@ from .. import util
 from ..records import log_events
 
 from . import drive_plan as DP
+from .card_lifecycle import START_FIELDS, transition
 from .schedule import _QueueRound, fits_lifetime, packing_history, packing_room, refine_adopted_birth, session_born_at
 from ..colab_vm_guard import DRIVE_KEYS
 from .attempts import (
@@ -1538,9 +1539,8 @@ def _reconcile_pool_lease_sync(
             if can_clean:
                 need_flush, sync_bind_args = _clean_vm_slot(conn, report, vm, pl_aid, releasing)
                 changed = True
-        elif ws == "busy" and stage == "running" and card.get("state") != "busy" and may_have_started(card):
-            # 确认 worker 真实运行后才转 busy 并清除 start_deadline，同时条件同步 ephemeral 项目绑定
-            confirm_running(card)
+        elif ws == "busy" and stage == "running" and card.get("state") != "busy" and confirm_running(card):
+            # 只有本代已确认运行才同步项目绑定。
             changed = True
             out["confirmed_running"] = True
             if card is vm:
@@ -1784,11 +1784,15 @@ def _reserve_start(card, payload, now, job=None):
 
 def confirm_running(card):
     """启动回执、同步和巡检已核准本代正在运行。"""
-    card.update(state="busy", warm_agent_ready=True, agent_launched=True, start_fail_count=0)
+    decision = transition(card, "running", evidence={"lease_matched": True})
+    if not decision.allowed:
+        return False
+    card.update(state=decision.state, warm_agent_ready=True, agent_launched=True, start_fail_count=0)
     if card.get("drive_stage") == "ready":
         card["drive_stage"] = "running"
-    for key in ("start_op_payload", "start_binding", "start_requests", "start_deadline", "start_accepted_at", "hold_from", "reconcile_reason"):
+    for key in (*START_FIELDS, "hold_from", "reconcile_reason"):
         card.pop(key, None)
+    return True
 
 
 def _reserve_online_warm_card_reuse_in_tx(
@@ -2054,10 +2058,8 @@ def _accept_start_ack(start: _StartIdentity, now: float, ack: Mapping[str, Any],
                 c["start_requests"][start.request_id] = "accepted"
                 allowed = may_have_started(c) and not grab.get("lease_frozen") and not c["start_binding"].get("safe_failure")
                 matched_card = c is vm and allowed
-                confirmed = ack_running and allowed
-                if confirmed:
-                    confirm_running(c)
-                else:
+                confirmed = ack_running and allowed and confirm_running(c)
+                if not confirmed:
                     c.setdefault("start_accepted_at", round(now, 3))
             if switched or c is not None:
                 _save_grab_in_tx(conn, start.pid, pstate, grab, now)
@@ -2110,8 +2112,7 @@ def _reject_start_ack(start: _StartIdentity, now: float, ack: Mapping[str, Any])
                         card_hit = settle_start_stop(conn, start.pid, grab, vm["session_name"], c, now, events,
                                                      failure=err_msg)
                     elif may_have_started(c):
-                        c.update(state="reconcile_hold", hold_from="stale_gen_reject",
-                                 reconcile_reason=f"重派启动遇代次落后或未证明未执行拒收（{err_msg}），已隔离防重复执行")
+                        freeze_card(c, "stale_gen_reject", f"重派启动遇代次落后或未证明未执行拒收（{err_msg}），已隔离防重复执行")
                         c.pop("start_op_payload", None)
                     _save_grab_in_tx(conn, start.pid, pstate, grab, now)
         if events:

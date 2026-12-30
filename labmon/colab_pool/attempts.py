@@ -17,6 +17,7 @@ from ..worker import pure as WP
 
 from . import drive_plan as DP
 from ..colab_vm_guard import DRIVE_KEYS
+from .card_lifecycle import START_FIELDS, card_eligibility, idle_projection, transition
 from .guard import (
     RESCUE_KEYS, _online_pool_agent_host, delivery_expired, enter_result_rescue,
     may_have_started, result_release_decision, release_permit,
@@ -35,7 +36,7 @@ from .model import (
     _provider_sample_baseline, _provider_row, _queue_cancel_in_tx, _queue_outbox_in_tx, canonical_pool_id, log_snapshot, colab_pool_id,
     colab_pool_owner, is_colab_pool_id, is_managed_session_name, is_pool_owned_session,
 )
-from .schedule import estimate_job, _job_matches_card, _rank_and_forecast, _Forecast, _QueueRound
+from .schedule import estimate_job, job_eligibility, _job_matches_card, _rank_and_forecast, _Forecast, _QueueRound
 from .pools import _POOL_SELECT, _member_fairness, _ensure_pool_row_in_tx, _is_member_in_conn, _require_member_in_tx, ensure_migrated, is_owner
 
 
@@ -119,7 +120,7 @@ def finish_cleanup(slot, now):
         slot.pop(key, None)
     slot.update(state="warm_idle", warm_agent_ready=True, agent_launched=True, job_id=None, attempt_id=None,
                 idle_since=round(now, 3))
-    for key in ("start_binding", "start_requests", "start_accepted_at", "hold_from", "reconcile_reason", "compute_state"):
+    for key in (*START_FIELDS, "hold_from", "reconcile_reason", "compute_state"):
         slot.pop(key, None)
 
 
@@ -226,7 +227,7 @@ def settle_unstarted(conn, vm, slot, now, *, safe_failure=False, lost=False):
         elif binding.get("previous"):
             slot.update(binding["previous"])
         _consume_last_cleanup(slot)
-        for key in ("start_op_payload", "start_binding", "start_requests", "start_deadline", "start_accepted_at"):
+        for key in START_FIELDS:
             slot.pop(key, None)
     return True
 
@@ -1498,6 +1499,27 @@ def _warm_jobs_in_conn(conn, pid, grab, card, now, board_jobs, history, context,
     return context.warm_jobs(conn, pid, card, now, held)
 
 
+def idle_eligibility_in_conn(conn, pid, grab, card, now, board_jobs, history, context, *, occupied=False):
+    """保卡和投递复核共用本轮热卡候选，包括成员、依赖、清单并发和可替换预留。"""
+    decision = card_eligibility(card, now=now, occupied=occupied)
+    if decision.reason != "no_job":
+        return decision
+    job = next(_warm_jobs_in_conn(conn, pid, grab, card, now, board_jobs, history, context), None)
+    return job_eligibility(job, card, now) if job else decision
+
+
+def current_release_permit_in_conn(conn, pid, grab, card, now, idle_s, board_jobs, history, context, occupied):
+    """重派和实际领取都按当前队列复核。只有自然空闲许可受新任务影响。"""
+    kind = release_permit(card, grab, now, idle_s=idle_s)
+    if kind == "idle" or (kind == "lifetime" and card.get("state") == "warm_idle"):
+        conflict = card.get("host_id") in occupied or card.get("instance_id") in occupied
+        idle = idle_projection(card) if card.get("state") == "releasing" else card
+        eligibility = idle_eligibility_in_conn(conn, pid, grab, idle, now, board_jobs, history, context, occupied=conflict)
+        if eligibility.outcome != "releasable":
+            return None
+    return kind
+
+
 def _load_queue_in_conn(conn, pid, grab, eff_now, board_jobs, history, context, *, replace,
                         targets=None, exclude_task_id=None, check_cu_budget=True, fairness=None, provider_state=None):
     """只加载不随选卡变化的条件。清单占用、在途自占和余额在取队首时判断。"""
@@ -1694,6 +1716,15 @@ def _enter_releasing_in_tx(
     kind = release_permit(card, grab, now, idle_s=idle_s, manual=manual)
     if not kind:
         return None
+    next_state = "releasing"
+    if kind == "idle":
+        decision_idle = transition(card, "idle_stop", policy=kind, now=now)
+        if not decision_idle.allowed:
+            return None
+        next_state = decision_idle.state
+        # 仅新一轮自然空闲停止有未领取证明。重派继承整轮的已投递或未知状态。
+        if card.get("state") == "warm_idle":
+            card["stop_delivered"] = False
     prev_stop_op = str(card.get("stop_op_id") or "").strip() or None
     stop_op = f"stop-{secrets.token_hex(6)}"
     rel_ts = round(float(now), 6)
@@ -1701,7 +1732,7 @@ def _enter_releasing_in_tx(
         card.get("release_prov_base"),
         release_base if release_base is not None else _provider_sample_baseline(pid, grab),
     )
-    card["state"] = "releasing"
+    card["state"] = next_state
     card["release_reason"] = reason
     card["release_kind"] = kind
     if not card.get("releasing_since"):
