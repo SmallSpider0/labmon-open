@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
-from labmon import collect, overview, plan_view, pool, users, waits
+from labmon import collect, ephemeral as EP, overview, plan_view, pool, users, waits
 from tests import fixtures
 from tests.sizes import SmallTest
 from tests.worker.helpers import UnitBase, gpu_info
@@ -267,6 +267,40 @@ class PlanViewTest(SmallTest):
         self.assertEqual(visible(), before)
 
 
+class EphemeralTimelineTest(SmallTest):
+    def setUp(self):
+        fixtures.isolated(self, primary=True, reset_overview=True)
+        self.hid = "colab-sample"
+        rec = dict(host_id=self.hid, project="proj", instance_id="sample", state="online",
+                   first_seen=T - 60, last_seen=T, phase="running",
+                   gpus=[dict(index=0, uuid="gpu-sample", name="sample", mem_total=16, mem_used=4, util=50)],
+                   jobs=[dict(id="first", status="running", start_ts=T - 30, gpus=[0])])
+        self.enterContext(patch.object(EP, "tick", return_value=[rec]))
+
+    def test_collect_publishes_running(self):
+        with patch.object(overview.util, "now", return_value=T):
+            snap = overview.collect(use_ssh=False, write_html=False)
+        self.assertEqual(overview.snapshot()["occ"], snap["occ"])
+        self.assertEqual([(r["st"], r["n"], r["g"]) for r in snap["occ"][self.hid]], [("run", "first", [0])])
+        self.assertNotIn(self.hid, snap["occ_meta"]["keys"])
+
+    def test_unregistered_rows_stay_visible_without_queue_keys(self):
+        hosts, _ = EP.overview_hosts([], {}, {}, T)
+        lane = hosts[0]["status"]["plan"]["lanes"][0]
+        lane["jobs"].append(dict(name="next", t0=T + 60, t1=T + 120, gpus=[0]))
+        queues = plan_view.QueueRows({})
+        history = [("proj", "past", lane["root"], lane["queue"], T - 90, T - 40, "done", [], [0])]
+        with patch.object(overview, "_occ_history", return_value=history):
+            result = overview._timeline(hosts, [], T, {}, queues)
+        placed = dict(est_host=self.hid, gpu_n=1, gpus=[0], root="/sample", queue="batch.txt", t0=T + 120, t1=T + 180)
+        with patch.object(pool, "timeline_plan", return_value=[("proj", "shared", placed)]):
+            overview._pool_occupancy(result["occ"], hosts, {"pool"}, {}, True, queues)
+        self.assertEqual([(r["st"], r["n"]) for r in result["occ"][self.hid]],
+                         [("done", "past"), ("run", "first"), ("plan", "next"), ("plan", "shared")])
+        self.assertEqual(result["occ_meta"]["keys"], {})
+        self.assertEqual(queues.facts, {})
+
+
 class PlanContinuityTest(SmallTest):
     def setUp(self):
         fixtures.isolated(self)
@@ -283,6 +317,13 @@ class PlanContinuityTest(SmallTest):
         hosts = plan_view.hosts(entries)
         queues = plan_view.QueueRows({h["id"]: h for h in hosts})
         return dict(hosts=hosts, generated=now, **overview._timeline(hosts, [], now, old, queues))
+
+    def test_unregistered_member_cannot_inherit_peer_plan(self):
+        hosts = plan_view.hosts(self.entries)
+        queues = plan_view.QueueRows({"node-a": hosts[0]})
+        gap = overview._timeline(hosts, [], T + 37, self.old, queues)
+        self.assertEqual(gap["occ"]["node-b"], [])
+        self.assertNotIn("fallback", gap["occ_meta"])
 
     def test_short_gap_whole_version_and_expiry(self):
         for reason in ("budget", "no_fc", "peer_stale"):

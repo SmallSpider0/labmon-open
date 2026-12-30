@@ -160,6 +160,8 @@ class QueueRows:
 
     def track(self, hid: str, row: dict, lane: dict, job: dict | None = None) -> dict:
         """按各机在跑、计划各自的输出顺序保存完整键摘要，不向占用行写路径。"""
+        if hid not in self.hosts:  # 临时主机只展示占用，不参与队列归并和回填。
+            return row
         key = self.key(hid, lane, job or {"name": row["n"]})
         if row["st"] in ("plan", "run"):
             self.occ_keys.setdefault(hid, {}).setdefault(row["st"], []).append(protocol.digest(key))
@@ -409,7 +411,8 @@ def timeline(hosts: list, occ: dict, t: float, old: dict, queues: QueueRows | No
         return result
     groups = _occ_groups(hosts)
     gaps = [ids for ids, group in groups.items()
-            if next(iter(group.values()))["status"]["plan_meta"].get("stale_reason") in _OCC_TRANSIENT]
+            if ids <= queues.hosts.keys()
+            and next(iter(group.values()))["status"]["plan_meta"].get("stale_reason") in _OCC_TRANSIENT]
     if not gaps:
         return result
     previous = _occ_groups(old["hosts"])
