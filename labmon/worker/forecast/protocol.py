@@ -16,6 +16,7 @@ class Budget:
     soft_s: float = field(default_factory=lambda: _C.FORECAST_SOFT_BUDGET_S)
     hard_s: float = field(default_factory=lambda: _C.FORECAST_BUDGET_S)
     marks: dict = field(default_factory=dict)
+    near_s: float = 0
 
 
 @dataclass(frozen=True)

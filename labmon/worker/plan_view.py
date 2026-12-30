@@ -270,6 +270,15 @@ def _matched_run(job, current, key, st):
         return dict(job, excl=mode(actual), share_gpu=actual.get("share_gpu"))
 
 
+def strip_aggregate(view, meta, original=None):
+    """换代、冲突或落选时，摘要与它的完整性声明一起撤下。"""
+    if original and meta.get("stale_reason") == "partial" and view["plan"]["lanes"] == original.get("lanes"):
+        return
+    if view["plan"].pop("aggregate", None) is not None:
+        precision = dict(meta.get("precision") or {}, far_complete=False)
+        view["plan_meta"] = dict(meta, aggregate_complete=False, precision=precision)
+
+
 def _project_member(st, leader, own, meta, live, versions, private=None):
     plan = leader.get("plan") or {}
     lanes = []
@@ -314,6 +323,7 @@ def _project_member(st, leader, own, meta, live, versions, private=None):
                 jobs.append(j)
             lanes[i] = dict(ln, jobs=jobs)
     out = dict(st, plan=dict(plan, lanes=lanes), plan_meta=meta)
+    strip_aggregate(out, meta, plan if own else None)
     if st.get("waiting") and not (own and not lanes and not st.get("plan_meta")):
         starts = {row_key(ln, j): j.get("t0")
                   for ln in lanes for j in ln.get("jobs") or () if not j.get("run")}

@@ -7,13 +7,14 @@ from ..base import _ForecastTimeout
 from ..protocol import ForecastSolver, PlanResult, SolverDiagnostics
 from .exact import ExactDES
 from .indexed import IndexedDES
+from .hybrid import HybridFluid
 
-SOLVER_REGISTRY: Mapping[str, ForecastSolver] = MappingProxyType({s.name: s for s in (ExactDES(), IndexedDES())})
+SOLVER_REGISTRY: Mapping[str, ForecastSolver] = MappingProxyType({s.name: s for s in (ExactDES(), IndexedDES(), HybridFluid())})
 
 
 def solve_selected(ir, budget, requested=None, *, prev_state=None):
     stable = ExactDES.name
-    name = requested if requested is not None else os.getenv("LABMON_FORECAST_SOLVER", IndexedDES.name)
+    name = requested if requested is not None else os.getenv("LABMON_FORECAST_SOLVER", HybridFluid.name)
     solver = SOLVER_REGISTRY.get(name)
     if name == stable:
         return SOLVER_REGISTRY[stable].solve(ir, budget, prev_state=prev_state)

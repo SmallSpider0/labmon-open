@@ -15,7 +15,7 @@ class SolverTest(SmallTest):
     def test_default_index_and_local_fallback(self):
         ir = FrozenIR(backlog_input(16))
         publications = []
-        for setting, expected in (("1", "indexed_des"), ("0", "exact_des"), ("false", "exact_des"), ("OFF", "exact_des")):
+        for setting, expected in (("1", "hybrid_fluid"), ("0", "exact_des"), ("false", "exact_des"), ("OFF", "exact_des")):
             with patch.dict(os.environ, LABMON_FORECAST_RESOURCE_INDEX=setting):
                 os.environ.pop("LABMON_FORECAST_SOLVER", None)
                 result = solvers.solve_selected(ir, Budget(time.monotonic()))
