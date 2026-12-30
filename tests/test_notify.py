@@ -10,11 +10,13 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import unittest
 import urllib.parse
 from pathlib import Path
@@ -1893,26 +1895,96 @@ class NotifyAuditAndTagGuardTest(_AuditFixture, MediumTest):
         self.assertEqual(len(self.RC.records(cat="notify")), 2)
 
     @staticmethod
-    def _direct_push(tree):
-        modules = {"P", "push"}
+    def _may_notify(src):
+        # 只筛必要标识符，标点和别名留给 AST 判断。星号导入可以不出现 one。
+        src = unicodedata.normalize("NFKC", src)
+        return bool(re.search(r"\b(?:notify|one)\b|\bpush\s*(?:\\|import\b)", src))
+
+    @staticmethod
+    def _indexed_values(node):
+        """字面量下标能确定时只检查命中的值，否则检查所有可能值。"""
+        obj, key = node.value, node.slice
+        if isinstance(obj, (ast.List, ast.Tuple)):
+            if isinstance(key, ast.Constant) and isinstance(key.value, int):
+                return obj.elts[key.value:key.value + 1]
+            return obj.elts
+        if isinstance(obj, ast.Dict):
+            return [v for k, v in zip(obj.keys, obj.values)
+                    if not isinstance(key, ast.Constant) or not isinstance(k, ast.Constant) or k.value == key.value]
+        return ()
+
+    @classmethod
+    def _notification_sites(cls, tree):
+        modules = {"push": {"P", "push"}, "service": {"S", "SV", "service"}}
+        names = {"notify"}
+        direct, attrs, calls, assignments = [], [], [], []
+        # 先收集再解析，局部导入可能在遍历顺序上晚于使用点。
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
-                if (node.module or "").split(".")[-1] == "push" and any(a.name in ("one", "*") for a in node.names):
-                    yield node
-                modules.update(a.asname or a.name for a in node.names if a.name == "push")
+                owner = (node.module or "").split(".")[-1]
+                if owner == "push" and any(a.name in ("one", "*") for a in node.names):
+                    direct.append(node)
+                for a in node.names:
+                    if a.name in modules:
+                        modules[a.name].add(a.asname or a.name)
+                    if owner == "service" and a.name == "notify":
+                        names.add(a.asname or a.name)
             elif isinstance(node, ast.Import):
-                modules.update(a.asname for a in node.names if a.asname and a.name == "labmon.push")
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute) and node.attr == "one":
-                obj = node.value
-                if (isinstance(obj, ast.Name) and obj.id in modules) or (isinstance(obj, ast.Attribute) and obj.attr == "push"):
-                    yield node
+                for a in node.names:
+                    if a.asname and a.name in ("labmon.push", "labmon.service"):
+                        modules[a.name.split(".")[-1]].add(a.asname)
+            elif isinstance(node, ast.Attribute) and node.attr == "one":
+                attrs.append(node)
+            elif isinstance(node, ast.Call):
+                calls.append(node)
+            elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                assignments.extend((t.id, node.value) for t in targets if isinstance(t, ast.Name))
+
+        def module(obj, key):
+            return ((isinstance(obj, ast.Name) and obj.id in modules[key])
+                    or (isinstance(obj, ast.Attribute) and obj.attr == key))
+
+        def is_notify(fn):
+            if isinstance(fn, ast.IfExp):
+                return is_notify(fn.body) or is_notify(fn.orelse)
+            if isinstance(fn, ast.NamedExpr):
+                return is_notify(fn.value)
+            if isinstance(fn, ast.Subscript):
+                return any(is_notify(value) for value in cls._indexed_values(fn))
+            return ((isinstance(fn, ast.Name) and fn.id in names)
+                    or (isinstance(fn, ast.Attribute) and fn.attr == "notify" and module(fn.value, "service")))
+
+        # 追踪 send = S.notify、relay = send 等间接调用，排除 Condition.notify。
+        while True:
+            before = len(names)
+            names.update(name for name, value in assignments if is_notify(value))
+            if len(names) == before:
+                break
+        direct.extend(node for node in attrs if module(node.value, "push"))
+        return direct, [node for node in calls if is_notify(node.func)]
 
     def test_direct_push_aliases(self):
         for code in ("from labmon.push import one as send", "from .push import one",
-                     "from . import push as x; x.one(conf, msg)", "import labmon.push as other; send = other.one", "labmon.push.one(conf, msg)"):
-            self.assertTrue(list(self._direct_push(ast.parse(code))), code)
-        self.assertFalse(list(self._direct_push(ast.parse("query.one()"))))
+                     "from labmon.push import (one)", "from labmon.ｐｕｓｈ import *",
+                     "from . import push as x; x.one(conf, msg)", "import labmon.push as other; send = other.one",
+                     "labmon.push.one(conf, msg)", "from .push import *", "from .push import \\\n *",
+                     "from . import push as x\nsend = (x\n .one)"):
+            self.assertTrue(self._may_notify(code), code)
+            self.assertTrue(self._notification_sites(ast.parse(code))[0], code)
+        self.assertFalse(self._notification_sites(ast.parse("query.one()"))[0])
+
+    def test_notify_aliases_and_multiline_calls(self):
+        for code in ("(notify\n)(msg)", "S.ｎｏｔｉｆｙ(msg)", "from .service import (\n notify as send,\n)\nsend(msg)",
+                     "from labmon import service as s; s.notify(msg)", "import labmon.service as s; s.notify(msg)",
+                     "[S.notify][0](msg)", '{"f": S.notify}["f"](msg)', "fn = S.notify if cond else other; fn(msg)",
+                     "(send := S.notify)(msg)", "labmon.service.notify(msg)",
+                     "import labmon.service as svc\nsend = svc.notify\nrelay = send\nrelay(msg)"):
+            self.assertTrue(self._may_notify(code), code)
+            self.assertEqual(len(self._notification_sites(ast.parse(code))[1]), 1, code)
+        self.assertTrue(self._may_notify("{S.notify: 1}"))
+        for code in ("cond.notify()", "[other, S.notify][0](msg)", '{"a": S.notify, "b": other}["b"](msg)'):
+            self.assertFalse(self._notification_sites(ast.parse(code))[1], code)
 
     def test_repo_wide_ast_guard_all_notify_calls_bound_to_valid_cat(self):
         """静态 AST 守卫：全仓 labmon/ 所有 notify(...) 调用必须显式传合法 cat=，且业务模块不得绕过 service.py 直调 push.one。"""
@@ -1921,31 +1993,23 @@ class NotifyAuditAndTagGuardTest(_AuditFixture, MediumTest):
         public = {meta["id"] for meta in P.event_cats(admin=False)}
         for py, path in _repo_scan.iter_files(ROOT, "labmon"):
             rel = py.relative_to(pkg).as_posix()
-            tree = _repo_scan.parse_ast(ROOT, path)
-            direct = list(self._direct_push(tree))
+            if rel != "service.py" and not self._may_notify(_repo_scan.read_text(ROOT, path)):
+                continue
+            direct, calls = self._notification_sites(_repo_scan.parse_ast(ROOT, path))
             self.assertEqual(len(direct), int(rel == "service.py"), f"{rel} 推送出口异常")
-            for node in ast.walk(tree):
-                if not isinstance(node, ast.Call):
-                    continue
-                fn = node.func
-                fname = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
-                # 所有通知调用都须显式绑定类别。
-                if fname == "notify":
-                    # 排除与推送无关的其它对象方法（如 threading.Condition.notify）
-                    if isinstance(fn, ast.Attribute) and not (isinstance(fn.value, ast.Name) and fn.value.id in ("S", "SV", "service")):
-                        continue
-                    cat_kw = next((kw for kw in node.keywords if kw.arg == "cat"), None)
-                    self.assertIsNotNone(cat_kw, f"{rel}:{node.lineno} 调用 notify() 未显式传 cat=")
-                    if isinstance(cat_kw.value, ast.Constant):
-                        to = next((kw.value for kw in node.keywords if kw.arg == "to"), None)
-                        if to is not None and cat_kw.value.value not in public:
-                            self.assertEqual((rel, ast.unparse(to)), ("hostmaint.py", "operators or None"),
-                                             f"{rel}:{node.lineno} 管理员类别须核实收件人")
-                        self.assertIn(cat_kw.value.value, P.EVENT_CAT_IDS,
-                                      f"{rel}:{node.lineno} notify(cat={cat_kw.value.value!r}) 不在 push.EVENT_CAT_IDS")
-                    else:
-                        self.assertIn(rel, allowed_dynamic_notify,
-                                      f"{rel}:{node.lineno} 使用非常量 cat= 且不在受审计动态分发白名单中")
+            for node in calls:
+                cat_kw = next((kw for kw in node.keywords if kw.arg == "cat"), None)
+                self.assertIsNotNone(cat_kw, f"{rel}:{node.lineno} 调用 notify() 未显式传 cat=")
+                if isinstance(cat_kw.value, ast.Constant):
+                    to = next((kw.value for kw in node.keywords if kw.arg == "to"), None)
+                    if to is not None and cat_kw.value.value not in public:
+                        self.assertEqual((rel, ast.unparse(to)), ("hostmaint.py", "operators or None"),
+                                         f"{rel}:{node.lineno} 管理员类别须核实收件人")
+                    self.assertIn(cat_kw.value.value, P.EVENT_CAT_IDS,
+                                  f"{rel}:{node.lineno} notify(cat={cat_kw.value.value!r}) 不在 push.EVENT_CAT_IDS")
+                else:
+                    self.assertIn(rel, allowed_dynamic_notify,
+                                  f"{rel}:{node.lineno} 使用非常量 cat= 且不在受审计动态分发白名单中")
 
     def test_dynamic_category_keys(self):
         pkg = ROOT / "labmon"

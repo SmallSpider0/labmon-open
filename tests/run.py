@@ -1248,6 +1248,10 @@ def _run_worker_manifest(manifest_path: Path, report_path: Path) -> int:
                     shard_suite.addTest(case)
                     matched_ids.append(tid)
 
+            discovered_total = len(case_by_id) + filtered_out
+            # 只让执行套件持有用例，便于 unittest 逐例释放。
+            del full_suite, filtered, case_by_id
+            case = None
             class_sizes = _collect_class_sizes(shard_suite)
             t0 = time.monotonic()
 
@@ -1283,7 +1287,7 @@ def _run_worker_manifest(manifest_path: Path, report_path: Path) -> int:
         result=result,
         selected_ids=matched_ids,
         selected_total=len(matched_ids),
-        discovered_total=len(case_by_id) + filtered_out,
+        discovered_total=discovered_total,
     )
     rep["shard_index"] = shard_index
     rep["expected_ids"] = allowed_ids
@@ -2022,6 +2026,7 @@ def run_tests(
             if passed_ratchets:
                 full_suite = _exclude_passed(full_suite, passed_ratchets)
             filtered, _ = filter_suite(full_suite, is_all=is_all, sizes=sizes, include_unclassified=include_unclassified)
+            del full_suite
             filtered_out = len(discovered_ids) - filtered.countTestCases()
             selected_ids = [_safe_test_id(case) for case in _iter_cases(filtered)]
             selected_total = len(selected_ids)
