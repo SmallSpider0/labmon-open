@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import sys
 import tempfile
@@ -354,8 +355,9 @@ class MemberAutoOnboardTest(LargeTest):
         def _local_ssh(s, cmd):
             ssh_cmds.append(cmd)
             if "qclean=ok:" in cmd:
-                # 将远端临时盘清理限定在本用例目录内。
-                cmd = cmd.replace("/tmp/labmon", shlex.quote(str(self.root / "local")))
+                # 仅替换独立参数 /tmp/labmon，避免误伤 /tmp/labmon-test-parallel-* 临时目录前缀。
+                local_tmp = shlex.quote(str(self.root / "local"))
+                cmd = re.sub(r"(?<=\s)/tmp/labmon(?=\s|$)", lambda _m: local_tmp, cmd)
                 r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
                 return r.returncode, r.stdout, r.stderr
             return 0, "0\n", ""
