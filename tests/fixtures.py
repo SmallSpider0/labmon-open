@@ -34,6 +34,7 @@ import sys
 import tempfile
 import threading
 import time
+import typing
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -904,6 +905,10 @@ def load_worker(env: dict):
                 os.environ.pop(k)
             else:
                 os.environ[k] = v
+        # Mapping[str, ForecastSolver] 等会经方法的 __globals__ 留住临时包。
+        # 各泛型可能使用不同的 LRU，按 typing 登记的回调统一清理。
+        for clear in getattr(typing, "_cleanups", ()):
+            clear()
 
 
 def worker_module(d: Path, **extra: str):

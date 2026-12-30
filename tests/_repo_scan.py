@@ -1,20 +1,23 @@
 """全仓源码静态扫描共用只读缓存（Issue #969）。
 
 供 test_suite_ratchet / test_utf8_encoding / test_caps_ratchet / test_alert_keys
-共享同一份文件列表、UTF-8 源码文本、AST 与去注释代码行缓存，避免重复读盘与解析。
+共享文件列表、UTF-8 源码文本与去注释代码行。AST 只在调用方持有期间复用，
+逐文件扫描时随用随放，避免把全仓语法树留到进程退出。
 缓存按规范化后的 root 路径隔离，临时目录单测互不干扰。
 """
 from __future__ import annotations
 
 import ast
+import gc
 import io
 import re
 import tokenize
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 _FILES_CACHE: dict[tuple[Path, str, tuple[str, ...]], tuple[tuple[Path, str], ...]] = {}
 _TEXT_CACHE: dict[tuple[Path, str], str] = {}
-_AST_CACHE: dict[tuple[Path, str], ast.Module] = {}
+_AST_CACHE: WeakValueDictionary[tuple[Path, str], ast.Module] = WeakValueDictionary()
 _CODE_LINES_CACHE: dict[tuple[Path, str], tuple[str, ...]] = {}
 
 
@@ -72,7 +75,16 @@ def parse_ast(root: Path, rel: str) -> ast.Module:
     cached = _AST_CACHE.get(key)
     if cached is not None:
         return cached
-    tree = ast.parse(read_text(nroot, rel), filename=rel)
+    src = read_text(nroot, rel)
+    # 解析期间新建的 AST 无环，避免逐文件重解析时反复扫描尚在构建的树。
+    enabled = gc.isenabled()
+    if enabled:
+        gc.disable()
+    try:
+        tree = ast.parse(src, filename=rel)
+    finally:
+        if enabled:
+            gc.enable()
     _AST_CACHE[key] = tree
     return tree
 
