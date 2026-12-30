@@ -376,6 +376,13 @@ def _forecast_diag(old, key, plan, now, marks, aborted, result, host, versions, 
     end = marks["end"]
     for phase, following in (("main", "eta_hi"), ("eta_hi", "par_hints"), ("par_hints", "done")):
         diag[phase + "_ms"] = round(1000 * (marks.get(following, end) - marks.get(phase, end)), 3)
+    main = marks.get("main", end)
+    sample = marks.get("sample", main)
+    diag["collect_ms"] = round(1000 * (sample - marks["start"]), 3)
+    diag["key_ms"] = round(1000 * (main - sample), 3)
+    diag["expand_ms"] = round(1000 * (marks.get("solve", end) - main), 3) if "main" in marks else 0
+    diag["next_ms"] = round(1000 * marks.get("next_s", 0), 3)
+    diag["publish_ms"] = round(1000 * (end - marks.get("done", end)), 3)
     diag["elapsed_ms"] = round(1000 * (end - marks["start"]), 3)
     return diag
 
@@ -808,7 +815,9 @@ def _forecast_plan_key(fc, pending=None):
 
 def _pending_fit(fc, key, anchors, specs):
     anchors["pending"] = specs
-    key["fit"] = _fit_key(fc, list(fc.requests) + specs)
+    # 非周期重算在比较旧键时已用本轮快照试放。规格与顺序未变时直接沿用本轮结果。
+    if "fit" not in key or fc.fresh or specs != (fc.anchors or {}).get("pending"):
+        key["fit"] = _fit_key(fc, list(fc.requests) + specs)
 
 
 def _readonly(*args, **kwargs):
@@ -1012,7 +1021,7 @@ def _expand_forecast(w, fc, queues, wait, ctx, resume):
     reg = base["reg"]
     held = {_C.lane_key(r) for r in wait if r["held"] for h in [w.override_hit(r, lasting=True, now=now, pol=pol)]
             if h and not (h[0] == "deadline" and (resume or ((r.get("q") or {}).get("par") or 1) > 1))}
-    ctx = dict(ctx, claims=fc.claims, requests={r["key"]: r for r in fc.requests}, missing_files=fc.events["missing_files"])
+    ctx = dict(ctx, claims=fc.claims, runs=w.run_tot(with_model=True), requests={r["key"]: r for r in fc.requests}, missing_files=fc.events["missing_files"])
     lanes = w._forecast_collect_queues(queues, wait, now, pol, held, ctx, bool(ctx["g_whole"] and reg and reg[4]))
     if ctx.get("metrics") is not None:
         _input_counts(lanes, ctx["metrics"])
@@ -1040,6 +1049,7 @@ def _expand_forecast(w, fc, queues, wait, ctx, resume):
 def build_forecast_input(worker, queues, reqs, limits, now, pol, *, samples=None, marks=None):
     """采集时隔离增量缓存，成功后由 forecast 与计划一起发布。"""
     w = copy(worker)
+    w._shared_paths = {}  # 仅供本轮采集，不能随增量样本写回。
     original = vars(w).copy()
     w.durk, w.envc = worker.durk.copy(), worker.envc.copy()
     _isolate_share(w)
@@ -1106,7 +1116,10 @@ def build_forecast_input(worker, queues, reqs, limits, now, pol, *, samples=None
             ctx["metrics"] = marks
         return _expand_forecast(w, fc, queues, wait, ctx, resume)
 
-    fc = ForecastInput(expand=expand, **_freeze(data, {}))
+    frozen = _freeze(data, {})
+    if marks is not None:
+        marks["sample"] = _time.monotonic()
+    fc = ForecastInput(expand=expand, **frozen)
     if samples is not None:
         samples.update({k: v for k, v in vars(w).items() if v is not original.get(k, _UNSET)})
     return fc

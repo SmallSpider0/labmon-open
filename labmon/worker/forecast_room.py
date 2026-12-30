@@ -874,12 +874,26 @@ def joint_host_pool(st, q, host):
     return pool if pool and (st.get("share") or {}).get("pool") == pool else None
 
 
-def consumer_list(st, q, host):
+def shared_list_rows(st, q, paths=None):
+    """按规范路径匹配。单次查询按需扫描，批量采集按同伴建索引，同路径保留上报顺序。"""
+    rows = st.get("shared_lists") or ()
+    if paths is None:
+        return (x for x in rows if _P.same_list(q, x.get("root"), x.get("jobs")))
+    if not q.get("root") or not q.get("jobs"):
+        return ()
+    if id(st) not in paths:
+        index = paths[id(st)] = {}
+        for x in rows:
+            index.setdefault(_P.list_key(x.get("root"), x.get("jobs")), []).append(x)
+    return paths[id(st)].get(_P.list_key(q["root"], q["jobs"]), ())
+
+
+def consumer_list(st, q, host, paths=None):
     """推演和多机试放只采纳同一清单、同代授权、同执行池的消费者。"""
     meta = q.get("joint")
     if not _P.consumes(st, q["shared"], q["project"] if meta else None, joint=meta) or _C.SHARED_CAP not in (st.get("caps") or ()):
         return None
-    row = next((x for x in st.get("shared_lists") or () if _P.same_list(q, x.get("root"), x.get("jobs"))), None)
+    row = next(iter(shared_list_rows(st, q, paths)), None)
     if not row or row.get("drain") or bool(row.get("joint")) != bool(meta):
         return None
     if meta and (row.get("joint") != q["key"] or row.get("generation") != q["generation"]

@@ -13,6 +13,7 @@ from .pure import _fin, _norm_cr_spec, _rel_t1
 from . import queue as _Q
 from . import deps as _DP
 from . import sched as _S
+from . import runtime as _RT
 from .forecast_base import (
     FLUID_ENABLED, RESERVE_REUSE, STICKY_FAR_S, _apply_sim_gates, _add_cap, _check_budget, _dyn_wpar_allowed, _iint, _near_place,
     _forecast_work, _priv_lanes, _refresh_parallel, _soft_expired, _sticky_release,
@@ -1179,6 +1180,12 @@ class _BacklogRunner:
     def _tick_advance(self, t, push):
         pt_ev = self._advance_lanes(t)
         self._advance_hosts(pt_ev, t, push)
+        for s, times in self.resume:
+            s["hosts"] = [h for h, at in times.items() if at <= t]
+        if self.has_repairs:
+            for v in self.H.values():
+                v.repairs = _CR.active(v.repairs, t)
+            self.has_repairs = any(v.repairs for v in self.H.values())
 
     def _commit_launch(self, t, push, best, x, got, u, cu, cur_contended):
         s, i, r = best["s"], best["i"], best["r"]
@@ -1351,7 +1358,7 @@ class _BacklogRunner:
             own_c = _S.reason_owner(pol, L["project"]) if (reasons is not None and L["project"]) else None
             bhits = set() if (reasons is not None and barriers and cur_contended and own_c is not None and (book, L["key"]) not in bar_fair) else None
             dyn_cs = ([c for c in avail if not c["hold"] and c["ngpu"] > 0 and (book, c["lkey"], c["i"]) not in tried]
-                      if (not r["hold"] and _S.job_ngpu(x) == 0) else None)
+                      if _S.needs_cpu_yield(x) else None)
             y_box = [False] if dyn_cs else None
             pref = self._preference(s, x, t) if self.prev_place else None
             got = self._try_fit(best, x, t, barriers, res_hs, pref, scope,
@@ -1464,12 +1471,6 @@ class _BacklogRunner:
     def _tick(self, t, push):
         _check_budget()
         self._tick_advance(t, push)
-        for s, times in self.resume:
-            s["hosts"] = [h for h, at in times.items() if at <= t]
-        if self.has_repairs:
-            for v in self.H.values():
-                v.repairs = _CR.active(v.repairs, t)
-            self.has_repairs = any(v.repairs for v in self.H.values())
         for s in self.st if not self.init_done or self.resume else ():
             scopes = s["scopes"] = {}
             for h in s["hosts"]:
@@ -2027,7 +2028,8 @@ class _BacklogRunner:
         marks = self.marks
         assert marks is not None
         _check_budget()
-        if t > self.now and self.fluid_from is None and _soft_expired():
+        # 准备和选主也计时。全忙时先推进到本遍首次共享放行或自然结束，硬截止仍逐事件检查。
+        if self.out and t > self.now and self.fluid_from is None and _soft_expired():
             self.partial = marks["partial"] = True
             return False
         marks["ticks"] += 1
@@ -2056,26 +2058,59 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                           live_out=live_out, use_priv=use_priv, priv_out=priv_out, priv_host=priv_host, prev_place=prev_place, peer_out=peer_out, host_pool=host_pool, pools=pools, syncing=syncing, marks=marks).run()
 
 
-def backlog_next(now, q, view, running=()):
-    """这台最早何时能接共享清单 q 的一行（spec_key 去重，供 pool_cands 挑积压推演机；详述见 docs/worker.md）。"""
-    if not view:
-        return None
-    best, seen = None, set()
-    limit = q.get("per_host")
-    run = [(y["project"], y["name"], _rel_t1(y)) for y in running] if limit else []
-    for r in _F.representatives(q["jobs"]):
-        k = spec_key(r)
-        if r["hold"] or r.get("gang") or k in seen:
+def _next_specs(jobs, host, room, trials):
+    """同一规格只试一次。首行可放时不展开后续行。"""
+    seen = set()
+    for r in jobs if trials or room.waiters or room.repairs else _F.representatives(jobs):
+        _check_budget()
+        if r["hold"] or r.get("gang") or host in (r.get("miss_hosts") or ()):
             continue
-        seen.add(k)
-        o, _ = backlog_sched(now, [{"key": q["key"], "project": q["project"], "shared": q.get("shared"), "par": len(run) + 1, "since": now,
-                                    "per_host": limit, "run": run, "run_hosts": ["_"] * len(run), "hosts": ["_"],
-                                    "jobs": [dict(r, deps=[], deps_any=[])]}], {"_": view}, use_priv=False)
-        if o and (best is None or o[0]["t0"] < best):
-            best = o[0]["t0"]
-            if best <= now:                       # 不会更早了
-                break
-    return None if best is None else round(best)
+        # 资源相同的行也可能在等不同试跑名额、依赖或修复预约。
+        trial = _RT.canary_key(r, trials, r.get("known_short"))
+        identity = r["name"] if room.waiters or room.repairs else trial
+        key = spec_key(r), identity
+        if key not in seen:
+            seen.add(key)
+            yield r
+
+
+def backlog_next(now, q, view, running=(), *, host="_"):
+    """选主只问任一规格最早何时可放。各规格互不占位，共用本机容量与释放事件。"""
+    if not view or not q["jobs"]:
+        return None
+    limit = q.get("per_host")
+    run = [(y["project"], y["name"], _rel_t1(y)) for y in running]
+    lane = dict(key=q["key"], project=q["project"], shared=q.get("shared"), par=len(run) + 1, since=now,
+                per_host=limit, run=run, run_hosts=["_"] * len(run), hosts=["_"], jobs=[])
+    runner = _BacklogRunner(now, [lane], {"_": view}, use_priv=False)
+    state, = runner.st
+    room = runner.H["_"]
+    trials = bool(run and runner.has_limits)
+    specs, best = [], None
+
+    def tick(t, push):
+        nonlocal best
+        _check_budget()
+        runner._tick_advance(t, push)
+        runner.failed.clear()
+        if not runner._quota_hosts(state, t, state["hosts"]):
+            return True
+        active = (x[1] for x in state["run"] if x[2] is None or x[2] > t)
+        blocked = _RT.forecast_block(room.S["pol"], lane, active) if trials else None
+        # 只试放，不提交、不选举预约，后续候选也不继承前一候选的试跑名额。
+        for i, row in enumerate(specs or _next_specs(q["jobs"], host, room, trials)):
+            _check_budget()
+            if i == len(specs):
+                specs.append(row)
+            if blocked and blocked(row, reserve=False):
+                continue
+            if runner._fit(state, runner._cand_job(state, row, t), t, i):
+                best = round(t)
+                return False
+        return bool(specs)
+
+    _P.event_clock(now, tick, runner.ev, now + runner.horizon)
+    return best
 
 
 def lane_end(out, k, n):
