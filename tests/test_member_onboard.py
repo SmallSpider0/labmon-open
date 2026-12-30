@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import sys
 import tempfile
 import threading
@@ -12,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import bearer_opener, load_worker, no_git_env, no_host, post_req  # noqa: E402
+from fixtures import bearer_opener, copy_worker, load_worker, no_git_env, no_host, post_req  # noqa: E402
 
 os.environ["LABMON_LAN"] = "on"
 
@@ -325,6 +326,7 @@ class MemberAutoOnboardTest(LargeTest):
             (pdir / "monitor.toml").write_text(f'id = "{pid}"\ntitle = "{pid}"\n')
             save_json(pdir / "meta.json", {"owner": own, "since": 1})
         fake_home = self.root / "shared_home"
+        copy_worker(fake_home)  # 即使进程已停，也要由真实 stop 写入 manual: 标记。
         qdir = fake_home / "hosts" / "srv-alice" / "queues"
         qdir.mkdir(parents=True)
         write_atomic(qdir / "borrower.json", json.dumps({"root": "/tmp/b", "jobs": "jobs.txt", "project": "p-admin"}))
@@ -352,6 +354,8 @@ class MemberAutoOnboardTest(LargeTest):
         def _local_ssh(s, cmd):
             ssh_cmds.append(cmd)
             if "qclean=ok:" in cmd:
+                # 将远端临时盘清理限定在本用例目录内。
+                cmd = cmd.replace("/tmp/labmon", shlex.quote(str(self.root / "local")))
                 r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
                 return r.returncode, r.stdout, r.stderr
             return 0, "0\n", ""
