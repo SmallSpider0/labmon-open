@@ -11,6 +11,7 @@ import subprocess
 
 from . import common as _C
 from . import runtime as _RT
+from .move_state import drop_move, intent, move_block, move_path, read_moves, refresh_moves
 from . import osutil as _OS
 from . import ops as _OP
 from . import pure as _P
@@ -636,12 +637,12 @@ def _joint_queue(snapshot, host, pol, grant):
     reg = _read_reg(path)
     if not _P.joint_authorized(auth, grant, reg, host, pol["pool"], holder, now):
         raise ValueError("联合授权已失效")
-    q = _joint_load(reg, entry["fences"])
+    q = _joint_load(reg, entry["fences"], grant["generation"])
     return dict(q, file=path, _grant=grant, _hosts=entry["hosts"], _revision=auth["revision"],
-                _migration_limits=entry.get("migration_limits"), generation=grant["generation"])
+                _migration_limits=entry.get("migration_limits"))
 
 
-def _joint_load(reg, fences):
+def _joint_load(reg, fences, generation=None):
     meta = _P.joint_meta(reg["joint"])
     checked = joint_check(reg, fences)
     q = load_queue(dict(reg, _slug=meta["id"]), read_env=False)
@@ -650,35 +651,18 @@ def _joint_load(reg, fences):
     env = env_path(reg["root"], reg["jobs"])
     q.update(checked, shared=_P.DOMAIN, pool=_P.DOMAIN, joint=meta, _reg=reg, _fences=fences,
              env=env if os.path.isfile(env) else None)
+    if generation is not None:
+        q["generation"] = generation
     refresh_moves(q)
     return q
 
 
-def move_path(key):  # 只信任同盘 worker 登记目录，不接受项目目录里的停机指令。
-    return os.path.join(_P.joint_dir(_C.HOME), key + ".moves")
-
-
-def refresh_moves(q):
-    try:
-        moves = _read_reg(move_path(q["key"]))
-    except FileNotFoundError:
-        moves = {}
-    except (ValueError, TypeError) as exc:
-        raise OSError("移池记录不可核实") from exc
-    floors = {}
-    for name, rec in moves.items():
-        if rec.get("unsent") is True:
-            continue
-        key = _P.base_name(name)
-        floors[key] = max(floors.get(key, 0), rec["row"]["migration"]["projected_min"])
-    q.update(_moves=moves, _floors=floors)
-    return moves
-
-
-def moving(q, cur):
+def moving(q, cur, moves=None):
     if q.get("joint"):
         name, pid, _, host, attempt = cur
-        if (rec := refresh_moves(q).get(name)) and (rec["row"]["host"], rec["pid"], rec["row"]["attempt"]) == (host, pid, attempt):
+        if moves is None:
+            moves = read_moves(q["key"])
+        if (rec := moves.get(name)) and (rec["row"]["host"], rec["pid"], rec["row"]["attempt"]) == (host, pid, attempt):
             return rec
 
 
@@ -719,7 +703,7 @@ def _drain_path(host, key):
     return os.path.join(_C.Paths(host).dir, "joint-running", key + ".json")
 
 
-def joint_left(host, taken):
+def joint_left(host, taken, pending=()):
     """只读本机认领前留下的定位，覆盖握手后尚未发布首份状态就重启的窗口。"""
     for path in glob.glob(_drain_path(host, "*")):
         if os.path.basename(path)[:-5] in taken:
@@ -727,7 +711,7 @@ def joint_left(host, taken):
         try:
             item = _read_reg(path)
             q = _joint_load(item["reg"], item["fences"])
-            if any(c[3] == host for c in joint_current(q)):
+            if any(k[0] == q["key"] for k in pending) or any(c[3] == host for c in joint_current(q)):
                 yield dict(q, drain=True)
             else:
                 os.remove(path)
@@ -957,7 +941,7 @@ def marked(ms, name):
 def queue_req(q, job):
     """清单队列 q 里的任务 job（job_of）→ 请求：真放行（Worker.requests）与 fit 共用。key 按 run_key（并行清单逐行一个，#147）。"""
     r = new_req("queue", run_key(q, job["name"]), q["project"], q=q, root=q["root"], queue=q["jobs"], **job)
-    if rec := q.get("_moves", {}).get(job["name"]):
+    if rec := intent(q, job["name"], job.get("cmd")):
         r.update(migration=dict(rec["row"]["migration"], state="queued"), _original_since=rec["since"])
     return r
 
@@ -1004,7 +988,11 @@ def recover_fair(q, cur):
         try:
             item = _read_reg(_drain_path(cur[3], q["key"]))
             attempt, meta = item["fair"][cur[0]]
-            return {**_P.fair_fields(meta), **{k: meta[k] for k in _RT.LIMITS if k in meta}} if attempt == cur[4] else {}
+            if attempt != cur[4]:
+                return {}
+            launch = meta.get("launch", {})
+            return {**_P.fair_fields(meta), **{k: meta[k] for k in (*_RT.LIMITS, "launch") if k in meta},
+                    **{k: launch[k] for k in ("excl", "gpus") if k in launch}}
         except _JOINT_ERRORS:
             return {}
     for line in _cur_lines(q["state"], strict=False):
@@ -1066,7 +1054,7 @@ def cur_lock(q):
     """整条清单的 worker 改 current（开跑写行、收尾与接管删行）用的锁：一律在清单短锁里读改写（#581、#671 PR4a）。
     清单随时可能被 worker add 交给共享清单入口（算力池或域）原地转成共享：放它的那台这一轮还拿着改登记前的队列对象收尾，
     领它的别的主机已经在这把锁里认领，两边不在同一把锁里就会互相吞掉对方刚写的 current 行。开跑、收尾都是逐个任务一次，开销可忽略。
-    清单目录不在或写不了（建不了 .lock）时照旧不加锁，不因此不开跑；锁不上（共享盘没起 lockd）同样照旧。"""
+    已登记的固定清单启动必须取得 list_lock。收尾和无清单的直接启动沿用可选锁。"""
     d = os.path.dirname(q.get("jobs_path") or "")
     if d and os.path.isdir(d) and os.access(d, os.W_OK):
         return list_lock(q)
@@ -1135,22 +1123,31 @@ def _drop_joint_wait(q, name):
         _C.write(_wait_path(q), json.dumps(rows))
 
 
+def _wait_owner_status(q, owner, peers):
+    """返回原归属机是否受磁盘限制、是否尚未上报同代清单。"""
+    gated = ((peers.get(owner) or {}).get("disk_gate") or {}).get("on")
+    unseen = owner not in peers or not any(
+        sl.get("joint") == q["key"] and sl.get("generation") == q["generation"]
+        for sl in peers[owner].get("shared_lists") or ())
+    return gated, unseen
+
+
 def _wait_choice(q, choices, old, host, now, peers):
-    rows = {}
+    rows = {n: v for n, v in old.items() if v.get("revision") == q["_revision"] and v.get("generation") == q["generation"]
+            and v.get("host") in q["_hosts"] and v.get("pool") == q["_hosts"][v["host"]]}
     for name, (cands, pick) in choices.items():
-        prev = old.get(name) or {}
+        prev = rows.get(name) or {}
         owner = prev.get("host")
         # 未收到同代清单时给新归属留一轮传播时间，已知磁盘受限的同伴除外。
-        gated = ((peers.get(owner) or {}).get("disk_gate") or {}).get("on")
-        unseen = owner not in peers or not any(sl.get("joint") == q["key"] and sl.get("generation") == q["generation"]
-                                              for sl in peers[owner].get("shared_lists") or ())
-        if (prev.get("revision") == q["_revision"] and prev.get("generation") == q["generation"]
-                and owner in q["_hosts"] and prev.get("pool") == q["_hosts"][owner]
-                and (owner in cands or (not q.get("per_host") and owner != host and not gated and (not pick or (unseen and now - prev["since"] < _C.STATUS_STALE_S))))):
-            rows[name] = prev
-        elif pick:
+        gated, unseen = _wait_owner_status(q, owner, peers)
+        if prev and (owner in cands or (not q.get("per_host") and owner != host and not gated
+                                       and (not pick or (unseen and now - prev["since"] < _C.STATUS_STALE_S)))):
+            continue
+        if pick:
             rows[name] = dict(host=pick, pool=q["_hosts"][pick], revision=q["_revision"],
                               generation=q["generation"], since=now)
+        elif gated:
+            rows.pop(name, None)
     return rows
 
 
@@ -1161,11 +1158,8 @@ def _wait_authorized(q, host, snapshot):
 
 
 def joint_wait(q, choices, host, now, peers):
-    """按清单批量裁决，稳定轮只读。选举不能在已认领行上复活等待，旧版本不能覆盖新版本。"""
+    """锁内合并各池可见行。局部选窗没有看到的行仍按实盘状态和授权核对。"""
     try:
-        old = _read_wait(q)
-        if old == _wait_choice(q, choices, old, host, now, peers):
-            return old
         with list_lock(q, required=True):
             old = _read_wait(q)
             rows = _wait_choice(q, choices, old, host, now, peers)
@@ -1173,7 +1167,8 @@ def joint_wait(q, choices, host, now, peers):
                 return {}
             busy = {c[0] for c in joint_current(q)}
             ms = set(os.listdir(q["state"]))
-            rows = {n: v for n, v in rows.items() if n not in busy and not marked(ms, n) and "paused" not in ms}
+            present = first_rows(parse_jobs(_C.read(q["jobs_path"], "", strict=True)))
+            rows = {n: v for n, v in rows.items() if n in present and n not in busy and not marked(ms, n) and "paused" not in ms}
             if old != rows:
                 _C.write(_wait_path(q), json.dumps(rows))
             return rows
@@ -1318,8 +1313,6 @@ def _claim_locked(q, name, host, t0, cmd, fair, recheck=None):
         joint = q.get("joint")
         if joint:
             _joint_recheck(q, host)
-            if (move := q["_moves"].get(name)) and move["row"]["pool"] == q["_grant"]["pool"]:
-                return None, "job_too_long", True
         text = _C.read(q["jobs_path"], None)
         if text is None:
             return None, "清单读不到，这轮不认领 %s" % name, False
@@ -1337,6 +1330,9 @@ def _claim_locked(q, name, host, t0, cmd, fair, recheck=None):
         seen = {}
         if cmd is not None and cmd != rmap[name].strip():
             return None, "清单行已变化", True
+        if joint and (rec := intent(q, name, rmap[name])):
+            if code := move_block(q["_grant"]["pool"], rec["row"]["migration"]):
+                return None, code, True
         if fair is None:
             fair = {}
         if not (recheck() if recheck else _claim_limit(q, host, name, rmap[name], fair)):
@@ -1394,12 +1390,11 @@ def _claim_locked(q, name, host, t0, cmd, fair, recheck=None):
             os.makedirs(os.path.dirname(path), exist_ok=True)
             # 联合 current 固定九列，资格随已有本机定位保存，只保留仍在跑的认领。
             item = dict(reg=q["_reg"], fences=q["_fences"])
-            if fair:
-                live = {c[0]: c[4] for c in parsed if c[3] == host}
-                previous = _read_reg(path).get("fair", {}) if live and os.path.exists(path) else {}
-                saved = {k: v for k, v in previous.items() if live.get(k) == v[0]}
-                saved[name] = [att, fair]
-                item["fair"] = saved
+            live = {c[0]: c[4] for c in parsed if c[3] == host}
+            previous = _read_reg(path).get("fair", {}) if live and os.path.exists(path) else {}
+            saved = {k: v for k, v in previous.items() if live.get(k) == v[0]}
+            saved[name] = [att, fair]
+            item["fair"] = saved
             _C.write(path, json.dumps(item))
             line += " %s %d" % (q["_grant"]["pool"], q["generation"])
             _drop_joint_wait(q, name)
@@ -1457,15 +1452,15 @@ def settle(q, name, pid, host, attempt, marks=()):
         if len(keep) == len(lines):
             return False
         if q.get("joint"):
-            move = moving(q, (name, pid, None, host, attempt))
+            moves = read_moves(q["key"])
+            move = moving(q, (name, pid, None, host, attempt), moves)
             if move and (not marks or move.get("unsent") is not True):
                 log = os.path.join(q["logs"], name + ".log")  # 仍持有 current，崩溃重试时不重复归档。
                 with contextlib.suppress(FileNotFoundError):
                     os.rename(log, log + ".a%d" % attempt)
                 marks = ()
-            elif marks and name in q["_moves"]:
-                del q["_moves"][name]
-                _C.write(move_path(q["key"]), json.dumps(q["_moves"]))
+            elif marks:
+                drop_move(q, name, moves)
         for ext, text in marks:
             _C.write(os.path.join(st, name + ext), text)
         _put_cur(st, [""] if q.get("joint") and not keep else keep)
@@ -1483,6 +1478,8 @@ def mark_free(q, name, marks):
     with list_lock(q, required=True):
         if any(l.split()[0] == name for l in _claim_lines(q)) or marked(set(os.listdir(st)), name):
             return False
+        if q.get("joint") and marks:
+            drop_move(q, name)
         for ext, text in marks:
             _C.write(os.path.join(st, name + ext), text)
         return True

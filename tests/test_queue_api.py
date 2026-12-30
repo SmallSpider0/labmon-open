@@ -3242,8 +3242,7 @@ class SharedQueueCtlTest(LargeTest):
         self.assertIn("pool:gpu:q1.txt", ev["msg"])
 
     def test_move_whole_lists_by_content(self):
-        # 整条清单（非共享）之间挪：写目标回包丢了也按内容幂等再发、删源只删整行一字不差的（expect），已经不在的算删过；
-        # 写进目标之后源里这一行被改了：不删改过的那行，报错并记一条 move_unresolved（只按名字删会把改过的行一起删掉）
+        # 固定清单同样先剪行。剪行与写目标都丢回包时仍按内容核对，源行在剪前被改则两边都不写。
         q2, q3 = self.pa_root / "q2.txt", self.pa_root / "q3.txt"
         q2.write_text("k1 | echo k1\nj_a | echo a\nj_b | echo b\n")
         q3.write_text("m1 | echo m1\n")
@@ -3256,7 +3255,7 @@ class SharedQueueCtlTest(LargeTest):
                 lost_q3.done = True
                 real(host, home, op, cfg, **kw)
                 raise QCTL.QueueError(502, "无法连接目标主机或代办主机：h1：连接断开")
-            if op == "queue_rm" and not lost_q3.rm:
+            if op == "queue_extract" and cfg.get("cut") and not lost_q3.rm:
                 lost_q3.rm = True
                 real(host, home, op, cfg, **kw)
                 raise QCTL.QueueError(502, "无法连接目标主机或代办主机：h1：连接断开")
@@ -3268,18 +3267,16 @@ class SharedQueueCtlTest(LargeTest):
         self.assertEqual(q3.read_text().count("j_a | echo a"), 1)
 
         def edit_src(host, home, op, cfg, **kw):
-            res = real(host, home, op, cfg, **kw)
-            if op == "queue_add" and cfg.get("jobs") == "q3.txt":
+            if op == "queue_extract" and cfg.get("cut"):
                 q2.write_text(q2.read_text().replace("j_b | echo b", "j_b | echo b2"))
-            return res
+            return real(host, home, op, cfg, **kw)
         with mock.patch.object(QCTL, "_run_remote", side_effect=edit_src), self.assertRaises(QCTL.QueueError) as cm:
             QCTL.move_jobs(self.amy, "pa", "h1", "q2.txt", "h1", "q3.txt", ["j_b"], snap=snap, ssh_fn=self._ssh)
         self.assertEqual(cm.exception.code, 409, cm.exception.msg)
         self.assertIn("刚被改过", cm.exception.msg)
         self.assertIn("j_b | echo b2", q2.read_text())
-        self.assertIn("j_b | echo b", q3.read_text())
-        ev, = self._unresolved()
-        self.assertEqual(ev["detail"], "j_b | echo b")
+        self.assertNotIn("j_b | echo b", q3.read_text())
+        self.assertFalse(self._unresolved())
 
     def test_move_cut_refuses_rows_changed_since_preread(self):
         # 预读之后、剪之前这一行被改了：不剪、不写目标（409）

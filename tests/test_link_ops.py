@@ -187,7 +187,7 @@ class SshAgentOpsParityTest(LargeTest):
         self._assert_env_reads(ssh_lk, ag, s_root, a_root, s_dr, a_dr)
         self._assert_create_and_rollback(ssh_lk, ag, s_dr, a_dr)
         self._assert_kill_and_log(ssh_lk, ag, s_wh, a_wh, s_root, a_root)
-        # Agent 端禁止共享清单专属参数 cut / restore
+        # 固定清单剪行须核对原行，恢复须允许按原文幂等写回。
         r_cut = ag.execute_op("queue_extract", {"root": str(a_root), "jobs": "q.txt", "names": ["j_wait1"], "cut": True})
         self.assertFalse(r_cut["ok"])
         self.assertEqual(r_cut["data"]["code"], 400)
@@ -198,6 +198,29 @@ class SshAgentOpsParityTest(LargeTest):
         )
         self.assertFalse(r_res["ok"])
         self.assertEqual(r_res["data"]["code"], 400)
+
+    def test_fixed_cut_restore(self):
+        (link, _, _, left, _), (agent, _, _, right, _) = self._pair()
+        line = "job_x|true # gpus=1"
+        original = line + "\njob_y|true\n"
+        for root in (left, right):
+            (root / "jobs.txt").write_text(original)
+
+        def both(op, **kw):
+            specs = [dict(root=str(root), jobs="jobs.txt", project="proj_a", **kw) for root in (left, right)]
+            a, b = self._run_both(link, agent, op, *specs)
+            self.assertEqual(a, b)
+            return a
+
+        rows = both("queue_extract", names=["job_x"])
+        both("queue_extract", names=["job_x"], cut=True, expect=rows["lines"])
+        for root in (left, right):
+            self.assertNotIn(line, (root / "jobs.txt").read_text())
+        items = [dict(name="job_x", line=line, before=rows["anchors"]["job_x"])]
+        for field in ("added", "already"):
+            self.assertEqual(both("queue_add", items=items, same_ok=True, restore=True)[field], ["job_x"])
+        for root in (left, right):
+            self.assertEqual((root / "jobs.txt").read_text(), original)
 
     def _assert_list_and_add(self, ssh_lk, ag, s_root, a_root):
         # 1. queue_ls

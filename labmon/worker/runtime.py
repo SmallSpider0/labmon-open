@@ -5,6 +5,7 @@ import re
 
 from . import common as C
 from . import pure as P
+from .move_state import intent, move_block
 
 LIMITS = P.FROZEN_LIMITS
 
@@ -79,7 +80,8 @@ def guard(pol, job, groups, q=None):
     if floor:
         job["admit_min"] = max(job["admit_min"] or 0, floor)
         evidence["admit_overrun_min"] = max(evidence["admit_overrun_min"], floor)
-    code = P.job_block(pol, job, q=q)
+    rec = intent(lane, job["name"], job.get("cmd"))
+    code = move_block(pol.get("pool"), rec and rec["row"]["migration"]) or P.job_block(pol, job, q=q)
     if limit and evidence["admit_overrun_min"] > limit:
         job["overrun"] = True
     job["_canary"] = canary_key(job, limit, evidence["known_short"])

@@ -21,6 +21,7 @@ from . import queue as _Q
 from . import disk as _D
 from . import measure as _M
 from . import migrate as _MG
+from . import lifecycle_guard as _LG
 from . import keepalive as _K
 from . import deps as _DP
 from . import sched as _S
@@ -92,6 +93,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.scratch_due, self.scratch_thread = 0, None
         self.wdisk = _D.WorkDisk(host) if self.standalone else None   # 独立主机隔离工作盘（仅扫 <data_root>，不扫根盘 /，#114）
         self.disk_gate = {"on": False, "why": None, "free_gb": None, "stop_gb": None, "quota_gb": None, "work_gb": None}
+        self._pending_starts = {}
         self.running = {}     # 请求 key（run_key：串行清单是队列 key、并行清单是 队列 key|任务名；单元是 slot:<id>）→ 运行中的任务或单元
         self._win_jobs = {}   # Windows 运行中清单任务 pid → osutil.WinJob（可靠强杀整棵子进程树；退出前 detach 防误杀，#403）
         self._procs = {}      # 本进程启动的任务句柄，区分仍在运行与进程信息不可读
@@ -894,7 +896,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             r["code"] = code
         return not code
 
-    def _claim_for_start(self, q, job, st, stack):
+    def _claim_for_start(self, q, job, st, stack, gpus=()):
         """登记锁内认领或复核，返回 (认领次数, 拒绝时 start 的返回值)。普通清单锁由调用方持有到写完 current。"""
         if q.get("file") and not os.path.exists(q["file"]):
             return None, ("这条清单的登记刚搬到别的主机或被移除，这次不放", False)
@@ -904,6 +906,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 if q.get("joint") and (self.guest() or self.local_home()):
                     return None, ("此主机不能认领联合清单", False)
                 fair = dict(_P.fair_fields(job), pool=job["pool"])
+                if q.get("joint"):
+                    fair["launch"] = _LG.launch_resources(self, job, gpus)
                 def recheck():
                     if not self._job_recheck(job):
                         return False
@@ -924,10 +928,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if why:
                 return None, (why, False)
         else:
-            # 普通队列在同一把清单短锁（cur_lock）内完成：复核行仍在且未标完 → 起进程 → 写 current，
+            # 固定清单在同一把清单短锁内完成：复核行仍在且未标完 → 起进程 → 写 current，
             # 既与 queue rm 删行清 .failed 原子互斥（#871），也保证开跑写 current 只进一次清单短锁
             limited = bool(q.get("per_host"))
-            guarded = bool(job.get("_limit_rev"))
             path = q.get("jobs_path")
             # 直接启动可没有清单。登记、读过正文或带放行限制的请求必须在锁内复核。
             required = q.get("file") or q.get("_jobs_ok") or q.get("_limit_error") or limited or job.get("_limit_rev")
@@ -935,10 +938,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if required and not path:
                 return None, unreadable
             try:
-                stack.enter_context(_Q.list_lock(q, required=True) if limited or guarded else _Q.cur_lock(q))
-                current = _Q.read_current(st, strict=True, require_host=limited) if limited or guarded else _Q.read_current(st)
+                stack.enter_context(_Q.list_lock(q, required=True) if required else _Q.cur_lock(q))
+                current = _Q.read_current(st, strict=True, require_host=limited) if required else _Q.read_current(st)
             except OSError:
-                return None, ("清单锁或运行归属无法确认，这次不放", False)
+                return None, ("清单锁不上或 current 读写不了，这次不放", False)
             mine = {(j["name"], j.get("pid")) for j in self.lane(q["key"])}
             if any(c[:2] not in mine or (limited and c[3] != self.host) for c in current):   # 收请求之后别的主机已放了这条清单（两台都登记着，#88）：这次不放
                 return None, ("这条清单的状态目录里已有别的主机放行的 current，这次不放", False)
@@ -999,7 +1002,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 return "%s 刚被显式重试隔离，这次不放" % job["name"], False
         else:
             # 一行一个在跑的任务（并行清单有几行，#147）；放行的主机：别的主机据此不动它（run_elsewhere）
-            # 已在上方通过 stack 持有 cur_lock(q)：current 读不了（不是没有）不能当成空的整份重写；写不下就停掉刚起的进程，这次不放
+            # 已在上方通过 stack 持有清单锁：current 读不了（不是没有）不能当成空的整份重写；写不下就停掉刚起的进程，这次不放
             cf = os.path.join(st, "current")
             try:
                 _C.write(cf, "".join(l + "\n" for l in (_C.read(cf, "", True) or "").splitlines() if l.split()) + _Q.cur_line(job["name"], pr.pid, t0, self.host) + _P.fair_token(job) + _RT.token(job) + "\n")
@@ -1032,7 +1035,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         with contextlib.ExitStack() as stack:
             if not q.get("joint"):  # 联合清单由 claim_try 先取主租约锁
                 stack.enter_context(_Q.reg_lock())
-            att, blocked = self._claim_for_start(q, job, st, stack)
+            att, blocked = self._claim_for_start(q, job, st, stack, gpus)
             if blocked is not None:
                 if job.get("code"):
                     request["code"] = job["code"]
@@ -1892,11 +1895,13 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             return False
         local = not who or who == self.host       # 别的主机放的（那台已归还，run_elsewhere 才放过来）：PID 是另一个容器的，这里同号的进程不是它
         gone = bool(state_gone or not os.path.isdir(q["state"]))
+        if local and q.get("joint") and not pid:
+            _LG.pending_start(self, q, cur)
         try:                                      # 本次退出码：读不了（不是没有）的这一轮不接管，免得当成没留退出码记中断或待核验
             rc = None if gone else _C.read(_Q.rc_path(q["state"], name, att), None, True)
             if q.get("joint") and not pid and not _P.valid_exit(rc):
                 if local and not gone and _Q.mark_pending_start(q, cur):
-                    self.qlog(q, "%s 启动未决，保留并发名额。确认旧进程已退出后可用 queue retry --force 收回" % name)
+                    self.qlog(q, "%s 启动未决，保留并发名额和本机资源。确认旧进程已退出后可用 queue retry --force 收回" % name)
                 return False
         except OSError as e:
             self.wlog("%s 的启动或退出状态不可核实，这一轮不接管：%s" % (name, e))
@@ -1958,9 +1963,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         alive = local and (_C.alive(pid, match, strict=True) if q.get("joint") else _C.alive(pid, match))
         if alive is None and rc is None:
             return False
-        if job.get("migration") and (not same_boot or self._pid_reused(job)):
-            alive = False
-        if alive or (local and same_boot and (job.get("killing") or job.get("migration")) and self._pgrp_alive(job)):
+        alive = _LG.adopt_alive(self, job, old, alive, local, same_boot)
+        if alive is None:
+            return False
+        if q.get("joint") and local:
+            self._pending_starts.pop((q["key"], name, att), None)
+        if alive:
             self._add_running(job, mono_now=mn_ad)
             if (job.get("ngpu", 1) or 0) == 0 and not _C.is_hold(name) and job.get("cpus") is not None and job["cpus"] >= 1:
                 avail, _ = self._cpu_affinity_pool()
@@ -1980,8 +1988,6 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.active.add(q["key"])
             self._add_running(job, mono_now=mn_ad)
             self.finish(k)
-        elif local and _C.alive(pid, ("gpu_queue",)) or (not gone and _C.alive(_C.read_pid(os.path.join(q["state"], "lock")), ("gpu_queue",))):
-            return False                          # 旧 gpu_queue.sh 还在管这条队列：尚未收尾，不判空
         elif not gone and shared:                 # 共享清单（#581 契约 ③）：进程已不在、没有本次退出码，结果未知：记待核验，不自动重跑
             why = "启动握手没做完（worker 在起进程前后退出）" if not pid else "进程已不在、没有留下退出码（多半是容器重启或续租）"
             try:
@@ -2511,7 +2517,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if q.get("shared") and q["key"] not in have and q["key"] not in taken:
                 have.add(q["key"])
                 out.append(dict(q, drain=True))
-        for q in _Q.joint_left(self.host, have | taken):
+        for q in _Q.joint_left(self.host, have | taken, self._pending_starts):
             have.add(q["key"])
             out.append(q)
         # 重启时（还没接管）上一份状态里共享清单的认领行进程还在、来源已撤的：照样带成收尾车道，adopt_left 按共享身份接管、核对 current
@@ -2698,6 +2704,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 continue
             if _P.per_host_full(q.get("per_host"), q.get("_claimed_by", {}).get(h, 0)):
                 continue
+            if _RT.move_block(q.get("_hosts", {}).get(h), r.get("migration")):
+                continue
             if not _FC.host_can_hold(st, q["shared"], project, list_pk, r.get("name"),
                                      now=now, dur_min=r.get("cut"), known=r.get("dur") is not None, joint_q=q, admit_min=r.get("admit_min"), scratch=x.get("scratch")):
                 continue
@@ -2841,6 +2849,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             r_dur = r["cut"] if "cut" in r else self.req_dur(r, cut=True)
             peers_ok = [h for h, st in sorted((self.peer_st or {}).items())
                         if h not in self.gone and not _P.per_host_full(q.get("per_host"), q.get("_claimed_by", {}).get(h, 0))
+                        and not _RT.move_block(q.get("_hosts", {}).get(h), r.get("migration"))
                         and _FC.host_can_hold(st, pid, proj, list_pk, r["name"], now=now, dur_min=r_dur, known=r.get("dur") is not None,
                                               joint_q=q, admit_min=r.get("admit_min"), scratch=r.get("scratch"))]
             if not peers_ok and not q.get("joint"):
@@ -3019,20 +3028,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.poll_kills(now)
         for k, j in list(self.running.items()):
             if not self.alive_job(j):
-                if self._pid_reused(j):           # 原主进程 PID 已被其他无关进程复用：绝不向新 PID 发信号，直接收尾（#889）
-                    self.wlog("%s（PID %d）原进程已退出且同号 PID 已被复用，跳过孤儿清理直接收尾" % (j["name"], j["pid"]))
-                elif self._pgrp_alive(j):         # 主进程退出但同 pgid/sid/子树仍有残留孤儿（如 NCCL rank，#889）：先清理干净再收尾
-                    if j.get("killing"):
-                        continue
-                    if self.begin_kill(j, False, "worker", now, kind="orphan"):
-                        for _ in range(5):        # 已在退出中的子进程或响应 SIGTERM 的孤儿数毫秒内即清净，免白等一整轮 tick
-                            if not self._pgrp_alive(j):
-                                j.pop("killing", None)
-                                break
-                            _C.time.sleep(0.01)
-                        if j.get("killing"):
-                            self.wlog("%s 主进程已退出但仍有残留子进程，已发 SIGTERM 清理（宽限 %ds 后强杀）" % (j["name"], int(_C.KILL_GRACE_S)))
-                            continue
+                if _LG.group_pending(self, j, now):
+                    continue
                 if self.vram_defer(j):            # 同卡让出显存的任务可能刚回卡把它挤掉：晚一轮收尾，等 vram_release 认出来（#582）
                     continue
                 self.finish(k)
@@ -3244,7 +3241,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
 
     def _window_policy(self, q, busy=()):
         pol = getattr(self, "_job_pol", {})
-        if (q.get("par") or 1) <= 1 or not _P.job_policy(pol, q).get("max_job_min"):
+        if (q.get("par") or 1) <= 1 or not (q.get("_moves") or _P.job_policy(pol, q).get("max_job_min")):
             return None
         groups = _S.hist_index(self.hist, getattr(self, "hist_resets", None), dur=True).admit
 
@@ -3270,6 +3267,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if q.get("joint"):
                 bindings = _Q.joint_current(q)
                 cur = list(bindings)
+                _LG.reconcile(self, q, cur)
                 q["_canary_busy"] = _Q.pool_claims(q, bindings)
             else:
                 cur = _Q.read_current(q["state"], strict=True, require_host=bool(q.get("per_host")))
@@ -3308,7 +3306,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 others.append(c)
             elif self.adopt(q, c) is False:
                 if q.get("joint") and not c[1]:
-                    others.append(c)  # 未决启动只占自己的名额
+                    others.append(c)  # 并发名额由认领计数，本机资源另入快照。
                 else:
                     pending_settle = True
         if q.get("joint") and pending_settle:

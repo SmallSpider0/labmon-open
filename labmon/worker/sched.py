@@ -3497,7 +3497,7 @@ class SchedMixin(_C.WorkerHomeMixin):
                 "scratch_room": scratch_room(free, self.running.values()),
                 "scratch_margin": stop,
                 "cpu_cap": _M.cpu_cap(host_info.get("cpu_quota"), host_info.get("cpu_quota_src")), "cpu_room": self.cpu_room(),
-                "jobs": jobs, "ext": list(self.ext.values()), "gp": snap_gp, "ext_busy": self._ext_busy_uuids(gp),
+                "jobs": jobs + [dict(j) for j in getattr(self, "_pending_starts", {}).values()], "ext": list(self.ext.values()), "gp": snap_gp, "ext_busy": self._ext_busy_uuids(gp),
                 **({"_ka_stuck_u": set(stuck)} if stuck else {}),
                 "cpu": self.other["cpu"] if self.cpu_n >= 2 else None,
                 "holds": self.excl_hold, "tags": limits.get("tags") or {}, "owner": {u for u in self.back_last if u not in ("ram", "cpu")},

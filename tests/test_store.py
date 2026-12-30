@@ -1157,10 +1157,10 @@ class StoreQueryAndMultiUserCacheTest(_IsolatedStoreCase, MediumTest):
         self.assertNotIn(["pb", "other_done"], ctx_pa["board_done"], "传入 projects 过滤时不得扫描无关项目")
 
         # 端到端走通跨清单 move_jobs(..., before="j_target")：已完成依赖放行，且仅按依赖项目精准查询 usage
-        calls: list[str] = []
+        calls: list[tuple[str, bool]] = []
 
         def fake_remote(hid, home, op, spec, *, ssh_fn=None, who=None):
-            calls.append(str(op))
+            calls.append((str(op), bool(spec.get("cut"))))
             if op == "queue_extract":
                 return {
                     "lines": ["j_child | python run.py # gpus=1 after=dep_done"],
@@ -1178,7 +1178,7 @@ class StoreQueryAndMultiUserCacheTest(_IsolatedStoreCase, MediumTest):
                 before="j_target", snap=snap,
             )
             self.assertTrue(res["ok"])
-            self.assertEqual([c for c in calls if c != "queue_ls"], ["queue_extract", "queue_add", "queue_rm"])
+            self.assertEqual([c for c in calls if c[0] != "queue_ls"], [("queue_extract", False), ("queue_extract", True), ("queue_add", False)])
             spy_qu.assert_called_once()
             self.assertEqual(spy_qu.call_args.kwargs.get("projects"), ["pa"])
 

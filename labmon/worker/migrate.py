@@ -8,6 +8,7 @@ from . import common as C
 from . import fit
 from .forecast_room import host_can_hold
 from . import measure
+from .move_state import identity
 from . import pure as P
 from . import queue as Q
 from . import runtime as RT
@@ -87,12 +88,12 @@ def _current(j, cursor, evidence, started):
 def stage(rec):
     """调用方持清单锁。未发信号的预测只写入移池日志，不发布事件和准入下界。"""
     row = rec["row"]
-    q = dict(key=row["joint"])
-    moves = Q.refresh_moves(q)
-    if row["name"] in moves:
+    moves = Q.read_moves(row["joint"])
+    # 正文被改过的旧行不再参与准入。持有新认领时才可覆盖其旧日志。
+    if (old := moves.get(row["name"])) and old["row"]["attempt"] >= row["attempt"]:
         raise OSError("已有移池记录")
     moves[row["name"]] = rec
-    C.write(Q.move_path(q["key"]), json.dumps(moves))
+    C.write(Q.move_path(row["joint"]), json.dumps(moves))
 
 
 def _resolve(q, cur, preparing=None):
@@ -108,10 +109,7 @@ def _resolve(q, cur, preparing=None):
         return  # 已被隔离，旧持有者不能改写新认领的记录。
     if binding["generation"] != row["generation"] or binding["pool"] != row["pool"]:
         raise OSError("移池认领已变化")
-    moves = dict(q["_moves"])
-    del moves[name]
-    C.write(Q.move_path(q["key"]), json.dumps(moves))
-    Q.refresh_moves(q)
+    Q.drop_move(q, name)
 
 
 def committed(q, cur):
@@ -161,12 +159,12 @@ def _prepare(worker, j, now, mn, evidence, model, pool):
     evidence.update(state="stopping", from_pool=j["pool"], target_pool=pool, attempt=j["attempt"])
     row = RT.overrun_row(worker, j, now, worker._job_mono_elapsed(j, mn))
     row.update(migration=evidence, joint=q["key"], generation=j["generation"])
-    rec = dict(row=row, model=model, cursor=cursor, pid=j["pid"], pstart=j["pstart"],
+    rec = dict(row=row, identity=identity(row, j["cmd"]), model=model, cursor=cursor, pid=j["pid"], pstart=j["pstart"],
                since=j.get("since", j["t0"]), unsent=True)
     j["_move_preparing"] = rec
     worker.usage_add(rec)
     # 写盘期间目标可能排空，授权、进度和原进程也可能变化。
-    moves = Q.refresh_moves(q)
+    moves = Q.read_moves(q["key"])
     if (moves.get(j["name"]) != rec or not Q._wait_authorized(q, worker.host, Q._joint_snapshot())
             or not _live(worker, j) or not _current(j, cursor, evidence, now)):
         return
