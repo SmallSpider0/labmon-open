@@ -793,8 +793,8 @@ def save_provider_state(
         src = patch if patch is not None else pstate
         sample.observed = observe_instances(canon_owner, sample.records, instance_leases(conn, now), projects="active" in src)
         if "drive" in src:
-            from .. import ephemeral as EP
-            src = EP.drive_patch(src, cur_ps.get("drive"), now)
+            from ..colab_drive_fields import drive_patch
+            src = drive_patch(src, cur_ps.get("drive"), now)
         has_balance_key = ("balance" in src)
         req_ts = src.get("updated")
         req_t = float(req_ts) if isinstance(req_ts, (int, float)) else now

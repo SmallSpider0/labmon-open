@@ -258,7 +258,7 @@ def _pool_grab(row: tuple[Any, ...]) -> tuple[dict[str, Any], dict[str, Any]]:
 
 def _owner_drive_summary(state, summary):
     """池主可看成员总数，不能经任一嵌套旧字段读到成员项目。仅修改读路径的副本。"""
-    from .. import colab_drive as CD
+    from .. import colab_drive_fields as CD
     safe = CD.owner_summary(summary)
     if state.get("drive_summary") is not None:
         state["drive_summary"] = safe
@@ -273,8 +273,7 @@ def _owner_drive_summary(state, summary):
 
 def _drive_view(state, summary, owner, viewer, members, folder_id=None):
     """所有读接口共用两区投影。成员只取本人目录与本池公共目录。"""
-    from .. import colab_drive as CD
-    from .. import ephemeral as EP
+    from .. import colab_drive_fields as CD
 
     drive = state.get("drive") or {}
     scan = drive.get("scan") or {}
@@ -333,7 +332,7 @@ def _drive_view(state, summary, owner, viewer, members, folder_id=None):
     storage.update(total_bytes=total_b, used_bytes=used_b,
                    projects_bytes=projects_b, members_bytes=members_b, shared_bytes=shared_b, trash_bytes=trash,
                    other_bytes=max(0, used_b - projects_b - members_b - shared_b - trash) if used_b is not None else None,
-                   history=EP._norm_drive_history(drive.get("history")))
+                   history=CD._norm_drive_history(drive.get("history")))
     return safe, storage
 
 

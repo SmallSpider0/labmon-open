@@ -123,6 +123,31 @@ def counts_as_active(rec, lease, owner_of, pool_id):
             and instance_pool(rec, lease, owner_of) == pool_id)
 
 
+def attach_colab_pool(entry, rec: Mapping[str, Any]) -> None:
+    entry["colab_instance"] = is_colab_instance(rec)
+    if rec.get("colab_pool"):
+        entry["colab_pool"] = str(rec["colab_pool"])
+    elif rec.get("personal_pool") and entry["colab_instance"]:
+        entry["personal_pool"] = str(rec["personal_pool"])
+
+
+def same_pool_idle(old, pool_id):
+    """跨项目接替仅允许同池空闲实例。"""
+    return bool(pool_id and old.get("colab_pool") == pool_id
+                and not any(isinstance(j, dict) and j.get("status") == "running" for j in (old.get("jobs") or [])))
+
+
+def same_binding(old, pid, bind, expected_launch_op_id):
+    """重连时只有原任务和启动凭证均未改变才能继承日志与同步状态。"""
+    return (
+        isinstance(old, dict)
+        and str(old.get("project") or "") == pid
+        and (old.get("colab_pool") or None) == bind.get("colab_pool")
+        and (old.get("materialized_job") or None) == bind.get("materialized_job")
+        and (old.get("expected_launch_op_id") or None) == expected_launch_op_id
+    )
+
+
 def registration(rec, leases, owner_of, *, old=None, materialized_job=None):
     """注册和推模式共用。调用方只传同实例旧记录和已核验的池。"""
     old = old or {}

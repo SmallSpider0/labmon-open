@@ -4,15 +4,13 @@ from __future__ import annotations
 import math
 from typing import Any, Mapping, Sequence
 
+from ..colab_drive_fields import DRIVE_KEYS
 from ..ephemeral_fields import EphemeralError, _num
 from . import ownership
 from .quota import (
     COLAB_LOW_CU, DATE_RE, _burn_until, _norm_expire_at, _norm_ledger, _norm_subscription,
     _valid_cu_rate, colab_effective_expire_at, colab_lots,
 )
-
-
-DRIVE_KEYS = ("total_gb", "used_gb", "trash_gb", "free_gb")
 
 
 def _blank_colab() -> dict:

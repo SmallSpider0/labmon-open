@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from .. import store as DB
+from ..ephemeral_fields import EphemeralError
 from ..i18n import notice
 from ..colab_vm_guard import RESULT_RESCUE_HARD_S, RESULT_RESCUE_S
 from ..state import load_json
@@ -13,7 +15,7 @@ from .card_lifecycle import (
     delivery_deadline, delivery_expired, transition,
 )
 from .model import (
-    LIVE_SESSION_STATUSES, _card_end, _queue_cancel_in_tx, card_slots, effective_idle_release_s, is_pool_owned_session,
+    LIVE_SESSION_STATUSES, _card_end, _json_loads_dict, _queue_cancel_in_tx, card_slots, effective_idle_release_s, is_pool_owned_session,
     managed_unconfirmed_cards, reconciled_sessions, session_changes_blocked, stop_kind,
 )
 
@@ -131,6 +133,67 @@ def guard_fields(raw: Mapping[str, Any], *, lease_meta: bool = False) -> dict[st
         if isinstance(raw.get("vm_launch_op_id"), str):
             out["vm_launch_op_id"] = raw["vm_launch_op_id"][:128]
     return out
+
+
+def _lease_labels(raw, out):
+    for k in ("pool_id", "instance_id", "lease_id", "attempt_id", "project", "stage", "reset_error", "work_dir", "jobs_name"):
+        v = raw.get(k)
+        if isinstance(v, str) and v.strip():
+            out[k] = v.strip()[:256]
+
+
+def _lease_counters(raw, out):
+    for ik in ("lease_gen", "prev_gen"):
+        iv = raw.get(ik)
+        if isinstance(iv, int) and not isinstance(iv, bool):
+            out[ik] = max(0, int(iv))
+    for bk in ("keepalive_idle", "start_safe", "drained", "autonomous_timeout"):
+        bv = raw.get(bk)
+        if isinstance(bv, bool):
+            out[bk] = bv
+    dl = raw.get("deadlines")
+    if isinstance(dl, dict):
+        out["deadlines"] = {
+            dk: round(float(dl[dk]), 1)
+            for dk in ("idle_rem_s", "task_rem_s", "release_rem_s")
+            if isinstance(dl.get(dk), (int, float)) and not isinstance(dl.get(dk), bool)
+        }
+
+
+def _lease_slots(items, instance_id):
+    if not isinstance(items, list):
+        return []
+    return [s for item in items if (s := norm_pool_lease_meta(item, nested=True))
+            and s.get("attempt_id") and s.get("instance_id") == instance_id]
+
+
+def norm_pool_lease_meta(raw: object, *, nested: bool = False) -> dict | None:
+    """白名单规范化 Colab 池热卡租约状态摘要（#1171 / P0-E / P1-B / P1-E）。"""
+    if not isinstance(raw, dict):
+        return None
+    ws = str(raw.get("warm_state") or "").strip()
+    if ws not in ("warm_idle", "starting", "busy", "start_failed", "start_uncertain", "resetting", "reset_blocked", "releasing"):
+        return None
+    out: dict = {"warm_state": ws}
+    _lease_labels(raw, out)
+    out.update(guard_fields(raw, lease_meta=True))
+    _lease_counters(raw, out)
+    if not nested and isinstance(raw.get("active_slots"), list):
+        if type(raw.get("slot_protocol")) is int and raw["slot_protocol"] == 1:
+            out["slot_protocol"] = 1
+        for key in ("active_slots", "completed_slots"):
+            out[key] = _lease_slots(raw.get(key), out.get("instance_id"))
+        out["active_attempt_ids"] = [s["attempt_id"] for s in out["active_slots"]]
+    return out
+
+
+def reported_lease(meta, rec):
+    if "pool_lease" in meta:
+        return norm_pool_lease_meta(meta["pool_lease"])
+    lease = rec.get("pool_lease")
+    if lease:
+        lease["stale"] = True  # 缺报时只留作日志对账，不能据此解冻。
+    return lease
 
 
 def enter_result_rescue(card: dict[str, Any], *, now: float, reason: str, remaining_s: float | None = None) -> bool:
@@ -545,6 +608,55 @@ def release_in_grace(card: Mapping[str, Any], *, now: float) -> bool:
     return (isinstance(since, (int, float)) and 0 <= now - since < RELEASE_ALERT_GRACE_S
             and not (card.get("last_stop_error") or card.get("stop_error") or card.get("stop_fail_count")
                      or card.get("guard_reason") == "release_failed" or card.get("release_reason") in ("release_failed", "stop_failed")))
+
+
+def release_evidence(rec, pool_id, provider_stopped, force_undrained):
+    """调用方已核对实例且排除重复确认。供给侧停机证据只对同池生效。"""
+    if pool_id is not None and rec.get("colab_pool") != pool_id:
+        return False, ""
+    st = rec.get("state")
+    if provider_stopped:
+        if pool_id is None:
+            return False, ""
+        if st in ("online", "down"):
+            return True, "已停止"
+    elif not rec.get("managed_release"):
+        return False, ""
+    if st != "releasing":
+        return False, ""
+    return _drain_evidence(rec, force_undrained)
+
+
+def _drain_evidence(rec, force_undrained):
+    drained = bool(rec.get("drained"))
+    if not drained and not force_undrained:
+        return False, ""
+    return True, "已停止" if drained else "已停止（部分日志未完全同步）"
+
+
+def manual_release_reason(hid, rec, rec_inst, confirm_released):
+    if not confirm_released:
+        raise EphemeralError(
+            409,
+            f"临时主机 {hid}（实例 {rec_inst}）释卡未确认，请先核实已停止实例，再执行 "
+            f"`labmon colab cleanup {hid} --confirm-released --instance-id {rec_inst}` 确认清理",
+        )
+    if rec.get("managed_release") and rec.get("drained"):
+        raise EphemeralError(409, f"临时主机 {hid} 为已排空的托管释放实例，须由供给侧按实例确认停止，不支持人工跳过确认")
+    return "人工核实已停止实例" if not rec.get("managed_release") else "人工核实已停止实例（托管排空失败恢复）"
+
+
+def instance_release_in_grace(rec: Mapping[str, Any], now: float) -> bool:
+    pid, down = rec.get("colab_pool"), rec.get("down_at")
+    if rec.get("state") != "releasing" or not pid or not rec.get("managed_release") or down is None:
+        return False
+    with DB.colab_read_conn() as conn:
+        row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id=?", (pid,)).fetchone() if conn else None
+    grab = _json_loads_dict(row[0]).get("grab", {}) if row else {}
+    for card in managed_unconfirmed_cards(grab, pool_id=pid):
+        if card.get("host_id") == rec["host_id"] and card.get("instance_id") == rec["instance_id"]:
+            return release_in_grace(dict(card, releasing_since=min(down, card.get("releasing_since", down))), now=now)
+    return False
 
 
 def guard_view(pid: str, grab: Mapping[str, Any], health: ProviderHealth, *, now: float, is_owner: bool) -> dict[str, Any]:
