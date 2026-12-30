@@ -581,7 +581,7 @@ class SkillRewriteConsistencyTest(SmallTest):
         onboarding = (ROOT / "skills/lab-experiments/onboarding.md").read_text(encoding="utf-8")
         alerts = (ROOT / "skills/lab-experiments/alerts.md").read_text(encoding="utf-8")
         self.assertNotIn("to every `ssh`/`scp`", skill)
-        for tok in ("macOS/Linux/WSL Linux SSH", "Windows OpenSSH", "Git Bash/MSYS2", "ControlMaster"):
+        for tok in ("macOS/Linux/WSL Linux SSH", "Windows OpenSSH", "Git Bash/MSYS2", "ControlMaster", "-o BatchMode=yes -o ConnectTimeout=10", "`-p`, not `-P`"):
             self.assertIn(tok, skill)
         for tok in (
             "macOS / Linux / WSL Linux",
@@ -593,8 +593,12 @@ class SkillRewriteConsistencyTest(SmallTest):
             r"C:\Windows\System32\OpenSSH\ssh.exe",
             "subprocess.Popen",
             "shlex.quote",
+            "tar → scp → ssh",
+            "lowercase `-p <port>`",
+            '["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "gpu01"',
         ):
             self.assertIn(tok, onboarding)
+        self.assertEqual(onboarding.count("-o BatchMode=yes -o ConnectTimeout=10"), 4)
         win_block = onboarding.split("**Windows native OpenSSH", 1)[1].split("**Strict exit-code checking", 1)[0]
         self.assertNotIn("ControlMaster=auto", win_block)
         for tok in ("getsockname ... Not a socket", "Failed to connect to new control master", "local ControlMaster incompatibility", "10–15 minutes"):
