@@ -191,7 +191,8 @@ def _execution_copy(job):
     from ..worker.pure import inject_tail_hint, job_body
     line, hints = job["line"], job["hints"]
     cmd = line.partition("|")[2]
-    if _is_cpu_only_hints(hints):
+    is_cpu = _is_cpu_only_hints(hints)
+    if is_cpu:
         line = inject_tail_hint(line, "gpus", "0")
     elif hints.get("gpu"):
         line = inject_tail_hint(line, "gpu", hints["gpu"])
@@ -199,7 +200,7 @@ def _execution_copy(job):
         # 无尾注释时也要隔离普通 worker 的旧行内解析。
         line = inject_tail_hint(line, "gpus", "1")
     # Drive 解压切换工作目录时用 cmd 重建清单，两份必须一致。
-    return {"line": line, "cmd": line.partition("|")[2].strip()}
+    return {"line": line, "cmd": line.partition("|")[2].strip(), "is_cpu_only": is_cpu}
 
 
 def _enqueue_worker_launch_in_tx(
@@ -215,7 +216,8 @@ def _enqueue_worker_launch_in_tx(
 ) -> None:
     data_root = f"/tmp/labmon/{launch.hid}/{launch.iid}"
     jobs_name = str(job["jobs_name"] or "jobs.txt").strip().lstrip("/")
-    is_cpu_job = _is_cpu_only_hints(job.get("hints")) or str(card.get("accel") or "CPU").strip().upper() == "CPU"
+    # 看门狗用实例档位复核纯 CPU 任务，缺失的档位不能补成 CPU。
+    accel = str(card.get("accel") or "").strip()
     payload = {
         "pool_id": launch.pid,
         "guard_version": 1,
@@ -235,7 +237,7 @@ def _enqueue_worker_launch_in_tx(
         "attempt_id": launch.aid,
         **_execution_copy(job),
         "par": int(job.get("par") or 1),
-        "accel": str(card.get("accel") or "CPU"),
+        "accel": accel,
         "high_mem": bool(card.get("high_mem")),
         "idle_release_s": effective_idle_release_s(card, idle_s),
         "submitted_by": launch.submitted_by,
@@ -249,7 +251,6 @@ def _enqueue_worker_launch_in_tx(
         "out_dir": f"/tmp/labmon/leases/{launch.aid}/out",
         "ckpt_dir": f"/tmp/labmon/leases/{launch.aid}/ckpt",
         "jobs_file": f"{lease_work_dir(launch.aid)}/{jobs_name}",
-        "is_cpu_only": is_cpu_job,
         **({"timeout_min": launch.timeout_min, "task_deadline_s": round(float(launch.timeout_min) * 60.0 + 30.0, 1)} if launch.timeout_min is not None else {}),
         **({"max_cu": launch.max_cu} if launch.max_cu is not None else {}),
     }
@@ -1886,8 +1887,7 @@ def append_slot_in_tx(conn, pid, grab, card, job_id, now, *, attempt_id, lease_i
         slot["drive_stage"] = "ready"
     card["slot_states"].append(slot)
     payload = dict(slot, pool_id=pid, gen=gen, append_slot=True, **_execution_copy(job), idle_release_s=effective_idle_release_s(slot, idle),
-                timeout_min=timeout, task_deadline_s=timeout*60+30 if timeout else None,
-                is_cpu_only=_is_cpu_only_hints(job["hints"]))
+                timeout_min=timeout, task_deadline_s=timeout*60+30 if timeout else None)
     _reserve_start(slot, payload, now, job)
     if plan["mode"] == "auto" and not prepared:
         DP.reserve(slot, plan, now, hot=True, conn=conn, pid=pid)
@@ -2005,14 +2005,13 @@ def _reserve_online_warm_card_reuse_in_tx(
     if not _claim_queued_job_in_tx(conn, aid, hid, jid, now):
         return {"bound": False, "reason": "任务状态并发变更"}
 
-    accel, hm, lease_gen, req_drive, attempt_meta = _reuse_attempt_meta_in_tx(conn, pid, card, ep_host, aid, sched_job, eff_tm, max_cu_v, res_cu)
+    _, hm, lease_gen, req_drive, attempt_meta = _reuse_attempt_meta_in_tx(conn, pid, card, ep_host, aid, sched_job, eff_tm, max_cu_v, res_cu)
     card.update(require_drive_sync=req_drive, result_state="unknown")
     attempt = _Attempt(pid, aid, jid, proj, sched_job["jobs_name"], jname, hid, iid, sub)
     lid = _bind_active_attempt_in_tx(conn, attempt, now, attempt_meta, reuse_lid, lid)
 
     _absorb_grabs_in_tx(grab, now, replaced_tasks, sname, unpolled_replaceable, online=True)
 
-    is_cpu = _is_cpu_only_hints(sched_job["hints"]) or accel.strip().upper() == "CPU"
     payload = {
         "pool_id": pid,
         "instance_id": iid,
@@ -2027,7 +2026,6 @@ def _reserve_online_warm_card_reuse_in_tx(
         **_execution_copy(sched_job),
         "high_mem": hm, "sync_mode": plan["mode"],
         "idle_release_s": effective_idle_release_s(dict(card, lease_gen=lease_gen), idle_s),
-        "is_cpu_only": is_cpu,
         "require_drive_sync": req_drive,
         **({"timeout_min": eff_tm, "task_deadline_s": round(float(eff_tm) * 60.0 + 30.0, 1)} if eff_tm is not None else {}),
     }

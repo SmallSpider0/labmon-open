@@ -328,9 +328,9 @@ class PoolFlow(MediumTest):
     def setUp(self):
         self.setup_pool()
 
-    def setup_pool(self):
+    def setup_pool(self, *, accel="A100"):
         _, self.owner, self.member, self.other, _ = _setup_pool_env(self, now=self.now)
-        self.rec = _register_online_pool_card(self.name, "inst-1", now=self.now)
+        self.rec = _register_online_pool_card(self.name, "inst-1", accel=accel, high_mem=accel == "A100", now=self.now)
         self.hb = dict(sessions=[], sample_id="同步", observed_at=self.now+1, sync_protocol=1, drive_sync_ready=True,
                        drive_scope_level="full", drive_share_protocol=1, drive_share_ready=True, drive_setup_code="ready")
         AG.provider_record_heartbeat(self.pid, self.hb, provider_id="p1", t=self.now+1)
@@ -339,7 +339,7 @@ class PoolFlow(MediumTest):
                           VALUES(?,?,?,'shared',?,?)""", (self.pid, self.member.name, "bind", self.now, "home"))
         CLP.queue_new(self.member, self.proj, self.pid, "jobs.txt", t=self.now)
         self.ids = CLP.queue_add(self.member, self.proj, self.pid, "jobs.txt",
-                                 ["train|echo 1 # gpu=A100 drive=alt", "clone|echo 2 # pull=none",
+                                 [f"train|echo 1 # gpu={accel} drive=alt", "clone|echo 2 # pull=none",
                                   "skip|echo 3 # drive=none"], t=self.now)["job_ids"]
         self.now += 2
 

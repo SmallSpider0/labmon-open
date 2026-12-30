@@ -4261,6 +4261,17 @@ class UnnamedSessionsTest(MediumTest):
         self.assertEqual((info["remote_pid"], info["launch_op_id"]), (42, "launch"))
         self.assertIsNone(self.daemon.state.get_inflight("launch"))
 
+    def test_guard_cpu_requires_matching_session(self):
+        payload = dict(self._manual_launch()["payload"], accel="CPU", is_cpu_only=True)
+        for accel in ("CPU", "T4", None):
+            live = [dict(name="manual", endpoint="ep", accel=accel)]
+            with self.subTest(accel=accel), mock.patch.object(CH, "list_colab_sessions", return_value=(live, None, 0)), \
+                    mock.patch.object(CR, "exec_remote", return_value={"error": "合成启动"}) as remote:
+                self.daemon._exec_launch_worker("launch", payload)
+                binding = remote.call_args.args[3]["guard"]
+                self.assertEqual(binding["accel"], "CPU" if accel == "CPU" else None)
+                self.assertIs(binding["is_cpu_only"], True)
+
     def test_manual_launch_requires_persisted_adoption(self):
         cmd = self._manual_launch(adopted=False)
         with mock.patch.object(CR, "exec_remote") as remote:

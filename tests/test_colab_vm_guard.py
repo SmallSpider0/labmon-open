@@ -74,6 +74,24 @@ class VmTest(MediumTest):
                                                  inspect=lambda _: ("ended", "confirmed"), immediate=True))
             self.assertFalse(guard.read_guard_state(self.root).get("release_claimed"))
 
+    def test_recovery_requires_vram_unless_cpu_binding_matches(self):
+        state = dict(self.state, accel="CPU", is_cpu_only=True, sync_mode="off", terminal=True)
+        status = dict(running=[], waiting=[], info=dict(gpus=[]))
+        self.enterContext(patch.object(labmon_agent.EphemeralAgent, "_worker_running", return_value=False))
+        self.enterContext(patch.object(labmon_agent.EphemeralAgent, "_read_status_local", return_value=status))
+        which = self.enterContext(patch.object(labmon_agent.shutil, "which", return_value=None))
+        self.assertEqual(guard._recovery_compute(state), ("ended", "not_required"))
+        with self.assertRaises(ValueError):
+            guard._recovery_compute(dict(state, terminal=False, forced_end=True))
+        which.assert_not_called()
+        for change in (dict(accel="A100"), dict(accel=None), dict(is_cpu_only=None),
+                       dict(is_cpu_only=1), dict(is_cpu_only=False), dict(gpu_used=True)):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "显存"):
+                guard._recovery_compute(dict(state, **change))
+        which.return_value = "nvidia-smi"
+        with patch.object(labmon_agent, "_gpu_output", side_effect=["", "0, 1"]), self.assertRaisesRegex(ValueError, "显存"):
+            guard._recovery_compute(dict(state, accel="A100"))
+
     def test_auto_sync_counts_failures_not_heartbeats(self):
         self.state.update(sync_mode="auto", compute_state="ended", result_state="pending")
         guard.publish_guard_state(self.root, self.state)
@@ -577,7 +595,7 @@ class VmTest(MediumTest):
     def test_kernel_starts_once(self):
         root = self.root / "vm"
         root.mkdir()
-        args = dict(self.state, host_id="demo", worker_home=str(self.root / "worker"))
+        args = dict(self.state, host_id="demo", worker_home=str(self.root / "worker"), accel="CPU", is_cpu_only=True)
         payload = colab_relay.guard_payload(args, "launch")
         source = colab_relay.remote_source(("launch_detached", "guard_status"))
         ns = {}
@@ -608,6 +626,11 @@ class VmTest(MediumTest):
                     self.assertEqual(ns["launch_detached"](command)["pid"], 22)
                 self.assertEqual(spawn.call_count, 2)
                 self.assertEqual(ns["guard_status"](self.state)["guard_pid"], 11)
+                state = guard.read_guard_state(root)
+                self.assertEqual(state["accel"], "CPU")
+                self.assertIs(state["is_cpu_only"], True)
+                guard._bind(state, dict(self.state, attempt_id="next"), 2)
+                self.assertIs(state["is_cpu_only"], False)
         finally:
             for pf in handles:
                 pf.close()

@@ -199,7 +199,8 @@ def guard_payload(payload, op_id):
     data = guard_script_bytes()
     sha = hashlib.sha256(data).hexdigest()
     fields = ("instance_id", "host_id", "worker_home", "lease_id", "attempt_id", "lease_gen", "idle_release_s",
-              "job_id", "high_mem", "ckpt_dir", "task_deadline_s", "require_drive_sync", "sync_mode", "guard_version", "submitted_by", "project", "jobs_name")
+              "job_id", "accel", "is_cpu_only", "high_mem", "ckpt_dir", "task_deadline_s", "require_drive_sync", "sync_mode",
+              "guard_version", "submitted_by", "project", "jobs_name")
     return dict({key: payload.get(key) for key in fields}, vm_launch_op_id=op_id, sha=sha,
                 encoded=base64.b64encode(zlib.compress(data, 9)).decode("ascii"))
 

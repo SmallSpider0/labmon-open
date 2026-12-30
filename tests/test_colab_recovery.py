@@ -3,12 +3,13 @@ import json
 from unittest.mock import patch
 
 from labmon import agent, colabpool as pool, ephemeral, store, users
+from labmon import colab_vm_guard as vm_guard, labmon_agent
 from labmon.colab_pool import guard, recovery
 from tests import fixtures, test_colab_auto_sync as auto
 from tests.sizes import MediumTest
 
 
-class Recovery(MediumTest):
+class RecoveryBase(MediumTest):
     pid, proj, name, now = "colab:alice", "proj-b", "card-1", 1796000000.
     setup_pool = auto.PoolFlow.setup_pool
     transaction = auto.PoolFlow.transaction
@@ -20,11 +21,12 @@ class Recovery(MediumTest):
     saved_card = auto.PoolFlow.saved_card
     result_state = auto.PoolFlow.result_state
 
-    def setUp(self):
+    def prepare_hold(self, accel="A100"):
         self.enterContext(patch.dict(ephemeral._RECOVERY, clear=True))
         self.enterContext(patch.dict(ephemeral._HANDOFF, clear=True))
-        self.setup_pool()
-        _, self.job = self.prepared()
+        self.setup_pool(accel=accel)
+        reservation, self.job = self.prepared()
+        self.start_payload = reservation["payload"]
         self.report(self.job, stage="running", warm_state="busy", guard_state="active", drive_stage="running",
                     recovery_protocol=1, isolation_protocol=1)
         self.rec.update(project=self.proj, attempt_id=self.job["attempt_id"], lease_id=self.job["lease_id"],
@@ -35,7 +37,7 @@ class Recovery(MediumTest):
                         dispatch_fn=lambda *a: dict(ok=False, error="通道失联"))
         self.now += 1801
         self.inspect_cards(self.now)
-        self.hb.update(sessions=[dict(name=self.name, endpoint="test", status="ACTIVE", accel="A100", high_mem=True)],
+        self.hb.update(sessions=[dict(name=self.name, endpoint="test", status="ACTIVE", accel=accel, high_mem=accel == "A100")],
                        guard_version=1, recovery_protocol=1, isolation_protocol=1, sessions_complete=True,
                        reconciled=True)
         self.clock = self.enterContext(fixtures.Clock(fixed=self.now))
@@ -54,6 +56,17 @@ class Recovery(MediumTest):
         self.assertEqual(row[:3], (status, status, state))
         self.assertEqual(row[3] is None, state != "released")
         return row[3]
+
+    def ordinary_sync(self, normal, report):
+        who = ephemeral.auth_agent({"Authorization": "Bearer " + normal["agent_token"]}, sync_only=True)
+        self.assertEqual(who.instance_id, self.job["instance_id"])
+        body = dict(status={"running": []}, meta=dict(os="linux"), ephemeral_meta=dict(pool_lease=report, drained=False))
+        agent.sync(self.name, body, instance_id=who.instance_id, token_hash=who.token_hash, t=self.now)
+
+
+class Recovery(RecoveryBase):
+    def setUp(self):
+        self.prepare_hold()
 
     def probe(self):
         probe, = self.heartbeat()["recovery_assignments"]
@@ -108,12 +121,6 @@ class Recovery(MediumTest):
             self.sync(dict(proof, project="other"))
         self.assertEqual(end, self.check_state("killed", "released"))
         self.confirm_handoff(proof, normal)
-
-    def ordinary_sync(self, normal, report):
-        who = ephemeral.auth_agent({"Authorization": "Bearer " + normal["agent_token"]}, sync_only=True)
-        self.assertEqual(who.instance_id, self.job["instance_id"])
-        body = dict(status={"running": []}, meta=dict(os="linux"), ephemeral_meta=dict(pool_lease=report, drained=False))
-        agent.sync(self.name, body, instance_id=who.instance_id, token_hash=who.token_hash, t=self.now)
 
     def confirm_handoff(self, proof, normal):
         self.ordinary_sync(normal, dict(proof, pool_id=self.pid, active_slots=[], keepalive_idle=True))
@@ -303,31 +310,98 @@ class Recovery(MediumTest):
         self.assertFalse(self.heartbeat()["recovery_assignments"])
         self.assertNotIn("recovery", self.saved_card())
 
-    def test_guard_recovers_without_replaying_workspace(self):
-        from labmon import colab_vm_guard as vm_guard, labmon_agent
+    def test_projection_and_outbox(self):
+        from labmon import caps
+        from labmon.colab_pool import model
+        proof = self.issue()
+        view = pool.get_pool_host_view(self.pid, who=self.owner, t=self.now)
+        row, = view["warm_cards"]
+        self.assertTrue(row["recovery_ready"])
+        profile = caps.host_caps(ephemeral._agent_host_cfg(self.rec))
+        self.assertTrue(caps.supports(profile, "colab_agent_recovery", runtime=caps.host_runtime(row))[0])
+        self.assertEqual(row["recovery"]["phase"], "agent_pending")
+        self.assertNotIn(proof["recovery_op_id"], json.dumps(view))
+        with self.assertRaises(pool.ColabPoolError):
+            model._queue_outbox_in_tx({}, "launch_worker", proof, "demo", self.now)
+
+
+class GuardRecovery(RecoveryBase):
+    def prepare_vm(self, accel="A100"):
         from tests.test_colab_isolation import IsolationVM
+        self.prepare_hold(accel)
         probe, = self.heartbeat()["recovery_assignments"]
-        vm = IsolationVM(self, dict(self.job, project=self.proj, submitted_by=self.member.name))
+        vm = IsolationVM(self, dict(self.job, project=self.proj, submitted_by=self.member.name,
+                                    is_cpu_only=self.start_payload["is_cpu_only"]))
         vm.agent.host_id = self.name
         state = vm_guard.read_guard_state(vm.root)
-        state.update(host_id=self.name, terminal=True, rescue_started=-2000, agent_pid=1234, agent_starttime=15)
+        state.update(host_id=self.name, accel=self.rec["accel"], terminal=True, rescue_started=-2000,
+                     agent_pid=1234, agent_starttime=15)
         vm_guard.publish_guard_state(vm.root, state)
         self.enterContext(patch.object(vm_guard, "_live_guard", return_value=True))
         self.enterContext(patch.object(vm_guard, "_check_previous_agent"))
-        self.enterContext(patch.object(labmon_agent, "_check_vram_zero", return_value=(True, "")))
         self.enterContext(patch.object(labmon_agent.EphemeralAgent, "_worker_running", return_value=False))
         status = self.enterContext(patch.object(labmon_agent.EphemeralAgent, "_read_status_local"))
+        status.return_value = dict(running=[], waiting=[], info=dict(gpus=[]))
+        return vm, probe, status
+
+    def test_failed_probe_preserves_compute_limits(self):
+        vm, probe, status = self.prepare_vm()
+        status.return_value = dict(running=[dict(attempt_id=vm.aid)])
+        initial = vm_guard.read_guard_state(vm.root)
+        initial.update(terminal=False, compute_state="running", board_seen=0, control_seen=0)
+        for limit, due in ((100, 100), (7200, 3600)):
+            with self.subTest(limit=limit), patch.object(vm_guard, "stop_owned_compute", return_value=True) as stop:
+                vm_guard.publish_guard_state(vm.root, dict(initial, task_limit=limit))
+                with self.assertRaisesRegex(ValueError, "执行队列未排空"):
+                    vm_guard._claim_recovery(vm.root, probe, start=False)
+                vm_guard._check_runtime_limit(vm.root, due-1)
+                stop.assert_not_called()
+                vm_guard._check_runtime_limit(vm.root, due+1)
+                stop.assert_called_once()
+                self.assertEqual(vm_guard.identity(stop.call_args.args[0]), vm_guard.identity(initial))
+                # 即使计算和交付都已结束，保卡也必须挡住立即释卡。
+                self.assertFalse(vm_guard.claim_release(vm.root, vm_guard.identity(initial), now_mono=due+2,
+                                                       inspect=lambda _: ("ended", "confirmed"), immediate=True))
+                state = vm_guard.read_guard_state(vm.root)
+                self.assertTrue(state["recovery_keep"] and state["forced_end"])
+                self.assertFalse(state.get("release_claimed"))
+
+    def test_cpu_recovery_without_nvidia_smi(self):
+        vm, probe, status = self.prepare_vm("CPU")
+        with patch.object(labmon_agent.shutil, "which", return_value=None), \
+                patch.object(labmon_agent, "_check_vram_zero", wraps=labmon_agent._check_vram_zero) as check:
+            resumed = self.recover_vm(vm, probe, status)
+            check.assert_not_called()
+        self.assertEqual(resumed.accel, "CPU")
+
+    def test_recovery_remembers_gpu_after_queue_drains(self):
+        vm, probe, status = self.prepare_vm("CPU")
+        status.return_value = dict(running=[dict(attempt_id=vm.aid, gpus=["gpu-0"])])
+        with self.assertRaisesRegex(ValueError, "执行队列未排空"):
+            vm_guard._claim_recovery(vm.root, probe, start=False)
+        status.return_value = dict(running=[], waiting=[])
+        with patch.object(labmon_agent.shutil, "which", return_value=None), self.assertRaisesRegex(ValueError, "显存"):
+            vm_guard._claim_recovery(vm.root, probe, start=False)
+        self.check_state("stopping", "releasing")
+
+    def test_guard_recovers_without_replaying_workspace(self):
+        vm, probe, status = self.prepare_vm()
+        with patch.object(labmon_agent, "_check_vram_zero", return_value=(True, "")) as check:
+            self.recover_vm(vm, probe, status)
+            self.assertTrue(check.called)
+
+    def recover_vm(self, vm, probe, status):
         for value in (None, {}, dict(running=[{}]), dict(waiting=[{}])):
             status.return_value = value
             with self.assertRaises(ValueError):
                 vm_guard._claim_recovery(vm.root, probe, start=False)
-        status.return_value = dict(running=[], waiting=[])
+        status.return_value = dict(running=[], waiting=[], info=dict(gpus=[]))
         proof = vm_guard._claim_recovery(vm.root, probe, start=False)
         self.heartbeat(dict(proof, receipt_id="probe"))
         start, = self.heartbeat()["recovery_assignments"]
         raw = start["recovery_token"]
         start.update(board_url="https://board.invalid", jobs="不可执行", seed_files=["不可写入"])
-        resumed = self.run_vm(vm, vm_guard, labmon_agent, start)
+        resumed = self.run_vm(vm, start)
         state = vm_guard.read_guard_state(vm.root)
         self.assertNotIn(raw, json.dumps(state))
         self.assertFalse(vm.source.exists())
@@ -342,8 +416,9 @@ class Recovery(MediumTest):
         self.assertNotIn("recovery", self.saved_card())
         self.assertEqual(self.result_state(self.job), "expired")
         self.check_state("killed", "released")
+        return resumed
 
-    def run_vm(self, vm, vm_guard, module, start):
+    def run_vm(self, vm, start):
         steps = []
         def post(http, method, path, *, body, timeout):
             self.assertEqual((method, path), ("POST", "/api/agent/sync"))
@@ -360,23 +435,9 @@ class Recovery(MediumTest):
 
         state = vm_guard.read_guard_state(vm.root)
         with patch.object(vm_guard, "_self_starttime", return_value=123), \
-                patch.object(module._HttpClient, "request", post), \
-                patch.object(module.EphemeralAgent, "run_ephemeral", lambda obj: obj):
-            resumed = vm_guard.recover_agent(vm.root, module, state, start, wait=lambda _: None)
+                patch.object(labmon_agent._HttpClient, "request", post), \
+                patch.object(labmon_agent.EphemeralAgent, "run_ephemeral", lambda obj: obj):
+            resumed = vm_guard.recover_agent(vm.root, labmon_agent, state, start, wait=lambda _: None)
         self.assertEqual(steps, ["exited", "exited", "cleaned", "cleaned"])
         self.addCleanup(resumed.stop)
         return resumed
-
-    def test_projection_and_outbox(self):
-        from labmon import caps
-        from labmon.colab_pool import model
-        proof = self.issue()
-        view = pool.get_pool_host_view(self.pid, who=self.owner, t=self.now)
-        row, = view["warm_cards"]
-        self.assertTrue(row["recovery_ready"])
-        profile = caps.host_caps(ephemeral._agent_host_cfg(self.rec))
-        self.assertTrue(caps.supports(profile, "colab_agent_recovery", runtime=caps.host_runtime(row))[0])
-        self.assertEqual(row["recovery"]["phase"], "agent_pending")
-        self.assertNotIn(proof["recovery_op_id"], json.dumps(view))
-        with self.assertRaises(pool.ColabPoolError):
-            model._queue_outbox_in_tx({}, "launch_worker", proof, "demo", self.now)

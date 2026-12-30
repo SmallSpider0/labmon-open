@@ -2214,7 +2214,9 @@ class ColabHostDaemon:
                     return None
                 if remote.get("name") == "?":
                     self._remember_endpoint(name, endpoint, cards)
-                payload = dict(payload, endpoint=endpoint)
+                # 只有同端点实测档位和池卡一致，才交给看门狗作为恢复依据。
+                accel = remote.get("accel")
+                payload = dict(payload, endpoint=endpoint, guard_accel=accel if accel == payload.get("accel") else None)
             return self._launch_verified(op_id, payload, deadline=deadline)
 
     def _launch_verified(self, op_id: str, payload: Mapping[str, Any], *, deadline: float) -> dict[str, Any]:
@@ -2330,7 +2332,8 @@ class ColabHostDaemon:
             "zipapp_b64": base64.b64encode(W.worker_zipapp_bytes()).decode("ascii"),
         }
         if payload.get("guard_version") == 1:
-            remote_args["guard"] = CR.guard_payload(dict(payload, worker_home=worker_home, ckpt_dir=ckpt_dir), op_id)
+            binding = dict(payload, worker_home=worker_home, ckpt_dir=ckpt_dir, accel=payload.get("guard_accel"))
+            remote_args["guard"] = CR.guard_payload(binding, op_id)
         if seed_files:
             remote_args["seed_files"] = seed_files
         # 首次收编先随本次启动落盘，回执丢失时可核验归属，明确失败则随在途记录清除。

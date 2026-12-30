@@ -187,10 +187,28 @@ def _vm_compute_state(vm, reader, status):
         groups=[job for slot in slots for job in slot.get("stop_groups", ())])
 
 
-def inspect_attempt(state):
+def _gpu_observed(status):
+    info = status.get("info", {})
+    return (not isinstance(info, dict) or info.get("gpus") or status.get("gpu_procs")
+            or any(job.get("gpus") for job in status.get("running", ())))
+
+
+def _attempt_status(state, reader, require_empty):
+    """单槽恢复须排空队列。曾观测到的 GPU 分配不能被后续空快照抹掉。"""
+    import labmon_agent as agent
+    status = reader._read_status_local()
+    valid = agent._valid_slot_status(status)
+    if valid and state.get("is_cpu_only") is True and _gpu_observed(status):
+        state["gpu_used"] = True
+    if require_empty and (not valid or status.get("running") or status.get("waiting")):
+        raise ValueError("执行队列未排空")
+    return status
+
+
+def inspect_attempt(state, *, require_empty=False):
     import labmon_agent as agent
     reader = _reader(state)
-    status = reader._read_status_local()
+    status = _attempt_status(state, reader, require_empty)
     cleaned = state.get("cleaned")
     shared = state.get("shared")
     terminal = cleaned or state.get("drain_confirmed") or agent._terminal_usage(Path(reader._host_dir()) / "usage.jsonl", state)
@@ -349,7 +367,8 @@ def _check_runtime_limit(root, now):
     # 与接单、清理共用文件锁。停止命令返回前不允许更换实例或绑定下一租约。
     with locked(root):
         vm = read_guard_state(root)
-        if vm.get("release_claimed") or vm.get("recovery_keep"):
+        # 探测未通过时旧任务可能仍在运行。保卡只拦整机释放，计算截止照常生效。
+        if vm.get("release_claimed"):
             return
         for slot in guard_slots(vm):
             if slot.get("compute_state") == "ended" or slot.get("cleaned"):
@@ -893,7 +912,7 @@ def start(root, bundle, payload):
         runpy.run_path(bundle)["extract_bundle"](bundle, payload["worker_home"])
         now = time.monotonic()
         state = {k: payload[k] for k in ("instance_id", "vm_launch_op_id", "host_id", "worker_home", "idle_release_s")}
-        state.update(board_seen=now, guard_version=VERSION, high_mem=payload.get("high_mem"))
+        state.update(board_seen=now, guard_version=VERSION, accel=payload.get("accel"), high_mem=payload.get("high_mem"))
         _bind(state, payload, now)
         publish_guard_state(root, state)
         env = {k: os.environ[k] for k in ("PATH", "HOME", "TBE_RUNTIME_ADDR", "LANG") if k in os.environ}
@@ -929,20 +948,26 @@ def _recovery_matches(state, request):
 
 def _recovery_compute(state):
     import labmon_agent as agent
-    status = _reader(state)._read_status_local()
-    if not agent._valid_slot_status(status) or status.get("running") or status.get("waiting"):
-        raise ValueError("执行队列未排空")
-    compute, result = inspect_attempt(state)
+    compute, result = inspect_attempt(state, require_empty=True)
     terminal = bool(state.get("terminal") or state.get("drain_confirmed"))
-    if not terminal or compute != "ended" or not agent._check_vram_zero()[0]:
+    # 只认冷启时的物理档位和本代绑定，恢复请求不能自报免检。
+    cpu = state.get("accel") == "CPU" and state.get("is_cpu_only") is True and not state.get("gpu_used")
+    if not terminal or compute != "ended" or (not cpu and not agent._check_vram_zero()[0]):
         raise ValueError("尚未证实任务退出或显存排空")
     return compute, result
 
 
-def _recovery_evidence(state, request):
+def _recovery_evidence(root, state, request):
     if not _recovery_matches(state, request):
         raise ValueError("原租约已变更")
-    compute, result = _recovery_compute(state)
+    used = state.get("gpu_used")
+    try:
+        compute, result = _recovery_compute(state)
+    except (OSError, ValueError):
+        # 探测、接管或结算复核失败时，只补记已发现的用卡证据。
+        if not used and state.get("gpu_used"):
+            publish_guard_state(root, dict(read_guard_state(root), gpu_used=True))
+        raise
     decide_release(state, (compute, result), now_mono=time.monotonic())
     proof = {k: request[k] for k in RECOVERY_REQUEST}
     proof.update(guard_report(state, time.monotonic()))
@@ -984,7 +1009,7 @@ def _claim_recovery(root, request, *, start):
         state.update(recovery_keep=True, recovery=binding)
         publish_guard_state(root, state)
         _verify_recovery_workspace(root, dict(state, lease_gen=request["reset_gen"]))
-        proof = _recovery_evidence(state, request)
+        proof = _recovery_evidence(root, state, request)
         if start:
             state.update(agent_pid=os.getpid(), agent_starttime=_self_starttime(), lease_gen=request["reset_gen"])
         publish_guard_state(root, state)
@@ -1052,7 +1077,7 @@ def _recovery_loop(root, obj, request, wait):
             if state.get("agent_pid") != os.getpid() or not _live_guard(root, state):
                 return 2
             _verify_recovery_workspace(root, state)
-            proof = _recovery_evidence(state, request)
+            proof = _recovery_evidence(root, state, request)
             publish_guard_state(root, state)
         if not admitted:
             proof["stage"] = "exited"
@@ -1078,7 +1103,7 @@ def recover_agent(root, agent, state, request, *, wait=time.sleep):
     obj = cls([url], state["project"], state["host_id"], "", agent_token=token,
               instance_id=state["instance_id"], colab_pool=request["pool_id"], lease_gen=request["reset_gen"],
               worker_dir=os.path.dirname(state["worker_home"]), worker_home=state["worker_home"], keep_vm=True,
-              idle_release_s=state["idle_release_s"], high_mem=state.get("high_mem"))
+              idle_release_s=state["idle_release_s"], accel=state.get("accel"), high_mem=state.get("high_mem"))
     obj.http = agent._HttpClient([url], token, redirect_handler=_NoRedirect())
     return _recovery_loop(root, obj, request, wait)
 
