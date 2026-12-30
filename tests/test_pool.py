@@ -3188,7 +3188,7 @@ class SharedConsumerPageTest(SharedConsumerBase, LargeTest):
         t_now, h_sec, ret_at = self.t_now, self.h_sec, self.ret_at
         # 直接把真实 collect.build() 产出的 snap 渲染进 page.html，在 node DOM 桩中验证已归还借用机归还前不误标整池掉线、归还后仅剩 h1 时显示主机名（#1613）
         snap["generated"] = t_now
-        page_html = CL.render_page("page.html", snap)
+        page_html = CL.render_offline("page.html", snap)
         pg_js = re.search(r"<script>([\s\S]*)</script>", page_html).group(1)
         js_path = out_dir / "page.js"
         snap_path = out_dir / "snap.json"

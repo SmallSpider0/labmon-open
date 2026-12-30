@@ -71,7 +71,7 @@ class PagesTest(LargeTest):
             with open(os.path.join(w, name + ".js"), "w", encoding="utf-8") as f:
                 f.write(m[0])
         with open(os.path.join(w, "login.html"), "w", encoding="utf-8") as f:          # 登录页（#160）：数据由看板服务填，这里只要脚本
-            f.write(C.render_page("login.html", {"empty": False, "entry": "lan", "entry_name": "内网入口", "next": "", "pw_min": 8, "lock_min": 15, "fails": 5}))
+            f.write(C.render_login({"empty": False, "entry": "lan", "entry_name": "内网入口", "next": "", "pw_min": 8, "lock_min": 15, "fails": 5}))
         with open(os.path.join(w, "login.html"), encoding="utf-8") as f:
             m = SCRIPT.findall(f.read())
         with open(os.path.join(w, "login.js"), "w", encoding="utf-8") as f:
@@ -124,7 +124,9 @@ class PagesTest(LargeTest):
         self.assertTrue("<title>题&lt;i id=x&gt;" in self.html["page"], "项目页标题没转义")   # 工作台的 <title> 是固定的，write_page 只换项目页的
 
     def test_external_assets_render_and_offline_inline_unchanged(self):
-        """#460：HTTP 模式按相对前缀拆出带哈希静态 JS/CSS 且数据里的占位符不被误替换；file:// 默认模式保持单文件内联。"""
+        """HTTP 在线轻壳按相对前缀拆出带哈希静态 JS/CSS（零 DATA/ME）；离线单文件内联完整快照与 #labmon-offline-data。"""
+        from labmon import web_assets as web
+
         assets = C.static_assets()
         common_js = next(k for k in assets if k.startswith("common.") and k.endswith(".js"))
         ov_i18n = next(k for k in assets if k.startswith("i18n-overview-zh-CN.") and k.endswith(".js"))
@@ -134,34 +136,33 @@ class PagesTest(LargeTest):
         pg_js = next(k for k in assets if k.startswith("pg-core.") and k.endswith(".js"))
         pg_css = next(k for k in assets if k.startswith("page.") and k.endswith(".css"))
         sentinel = "__LABMON_ASSET_PREFIX__keep"
-        ov_ext = C.render_page("overview.html", {**S.overview(), "sentinel": sentinel}, asset_prefix="assets/")
-        pg_ext = C.render_page("page.html", {**S.project(), "sentinel": sentinel}, title="项目页", asset_prefix="../../assets/")
+        ov_ext = C.online_shell("overview.html", asset_prefix="assets/")
+        pg_ext = C.online_shell("page.html", asset_prefix="../../assets/")
+        ov_off = C.render_offline("overview.html", {**S.overview(), "sentinel": sentinel})
+        pg_off = C.render_offline("page.html", {**S.project(), "sentinel": sentinel}, title="项目页")
         self.assertIn(f'href="assets/{ov_css}"', ov_ext)
         self.assertIn(f'src="assets/{ov_i18n}"', ov_ext)
         self.assertIn(f'as="script" href="assets/{common_js}"', ov_ext)
         self.assertIn(f'as="script" href="assets/{ov_js}"', ov_ext)
-        self.assertNotIn(sentinel, ov_ext)
-        self.assertNotIn('id="labmon-data"', ov_ext)
         self.assertIn('src="assets/web-boot.', ov_ext)
         self.assertIn(f'href="../../assets/{pg_css}"', pg_ext)
         self.assertIn(f'src="../../assets/{pg_i18n}"', pg_ext)
-        self.assertIn(f'src="../../assets/{common_js}"', pg_ext)
-        self.assertIn(f'src="../../assets/{pg_js}"', pg_ext)
-        self.assertIn(sentinel, pg_ext)
+        self.assertIn(f'as="script" href="../../assets/{common_js}"', pg_ext)
+        self.assertIn(f'as="script" href="../../assets/{pg_js}"', pg_ext)
+        self.assertIn('src="../../assets/web-boot.', pg_ext)
+        self.assertIn('window.__LABMON_BOOT_MODE__ = "project";', pg_ext)
+        self.assertIn("<title>labmon</title>", pg_ext)
+        for ext in (ov_ext, pg_ext):
+            self.assertNotIn(sentinel, ext)
+            self.assertNotRegex(ext, r'labmon-(?:offline-)?data|/\*__(?:DATA|ME)__')
         self.assertLess(len(ov_ext), len(self.html["overview"]) // 3)
         self.assertLess(len(pg_ext), len(self.html["page"]) // 2)
-        # 项目页仍在 head 加载脚本，随后读取紧凑 JSON。
-        positions = [pg_ext.index(tag) for tag in (
-            f'href="../../assets/{pg_css}"', f'src="../../assets/{pg_i18n}" defer',
-            f'src="../../assets/{common_js}" defer', f'src="../../assets/{pg_js}" defer',
-            "</head>", '<script id="labmon-data" type="application/json">',
-        )]
-        self.assertEqual(positions, sorted(positions))
-        self.assertIn('JSON.parse(document.getElementById("labmon-data").textContent)', pg_ext)
-        # #519：HTTP 拆分模式 fill(..., compact=True) 输出紧凑 JSON（无冗余空格）且 login.html 保持内联并复用内存模板缓存
-        compact = C.fill("/*__DATA__*/null", "DATA", {"a": 1, "b": ["x", "<tag>"]}, compact=True)
-        self.assertEqual(compact, '{"a":1,"b":["x","\\u003ctag>"]}')
-        self.assertIn(f'"sentinel":"{sentinel}"', pg_ext)
+        for off in (ov_off, pg_off):
+            self.assertIn('<script id="labmon-offline-data" type="application/json">', off)
+            self.assertIn('JSON.parse(document.getElementById("labmon-offline-data").textContent)', off)
+            self.assertIn(f'"sentinel": "{sentinel}"', off)
+        self.assertIn("<title>项目页</title>", pg_off)
+        self.assertEqual(web._inline_data("/*__DATA__*/null", {"a": 1, "b": ["x", "<tag>"]}), '{"a": 1, "b": ["x", "\\u003ctag>"]}')
         self.assertNotIn("login.", " ".join(assets))
         lg1 = C._pages._inline_template("login.html")
         lg2 = C._pages._inline_template("login.html")
@@ -180,7 +181,7 @@ class PagesTest(LargeTest):
             self.assertEqual(r.returncode, 0, f"{rel} 语法错误：\n{r.stderr}")
         # 数据里带 /*__JS:common.js__*/ 时不能触发内联（_inline_js 先于 fill 执行）
         sentinel = "/*__JS:common.js__*/"
-        rendered = C.render_page("login.html", {"empty": False, "entry": "lan", "entry_name": sentinel, "next": "", "pw_min": 8, "lock_min": 15, "fails": 5})
+        rendered = C.render_login({"empty": False, "entry": "lan", "entry_name": sentinel, "next": "", "pw_min": 8, "lock_min": 15, "fails": 5})
         self.assertIn(json.dumps(sentinel), rendered)
         # 路径越界或不存在的脚本立即报错
         for bad in ("/*__JS:../tests/pages/dom.js__*/", "/*__JS:overview_js/missing.js__*/"):
@@ -824,7 +825,7 @@ if (!editHtml.includes('data-cedf="sub_grant_day"') || !editHtml.includes('value
         entry["tags"] = CP.host_tags(c, runtime=CP.host_runtime(entry))
         ov = SN.overview()
         ov["hosts"] = [entry]
-        src = collect.render_page("overview.html", ov)
+        src = collect.render_offline("overview.html", ov)
         js = (
             "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
             "const payload=JSON.parse(fs.readFileSync(0,'utf8'));\n"
@@ -875,7 +876,7 @@ if (!editHtml.includes('data-cedf="sub_grant_day"') || !editHtml.includes('value
                 dv, _ = DK.update(hosts, SN.NOW, {"servers": [], "disk": {}})
         ov = SN.overview()
         ov["disk"] = dv
-        src = collect.render_page("overview.html", ov)
+        src = collect.render_offline("overview.html", ov)
         js = (
             "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
             "const payload=JSON.parse(fs.readFileSync(0,'utf8'));\n"
@@ -930,7 +931,7 @@ if (!editHtml.includes('data-cedf="sub_grant_day"') || !editHtml.includes('value
                     tree_root = API.disk_query(alice, raw_ov, {}, public=False)
                     pub_c = API.disk_query(carol, raw_ov, {}, public=True)
         self.assertFalse(any(c["kind"] == "misc" for c in tree_root["children"]), tree_root["children"])
-        src = collect.render_page("overview.html", ov_u)
+        src = collect.render_offline("overview.html", ov_u)
         me_u = {"name": "alice", "role": "user", "admin": False, "ops": False, "write": True, "own": [], "hosts": [], "entry": "lan"}
         js = (
             "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
@@ -966,7 +967,7 @@ if (!editHtml.includes('data-cedf="sub_grant_day"') || !editHtml.includes('value
             entry = store["map"]["local:gpu-ext"]
             pub_res = A.disk_query_result({"domain": "local:gpu-ext", "sort": "size"}, True, lambda: [entry])
             tr_res = A.disk_query_result({"domain": "local:gpu-ext", "depth": "3", "sort": "size"}, False, lambda: [entry])
-            src = C.render_page("overview.html", snap)
+            src = C.render_offline("overview.html", snap)
             me = {"name": "boss", "role": "admin", "admin": True, "ops": True, "write": True, "own": [], "hosts": [], "entry": "lan"}
             js = (
                 "const fs=require('fs'),{mkCtx,run}=require('./tests/pages/dom.js');\n"
@@ -1013,7 +1014,7 @@ if (!editHtml.includes('data-cedf="sub_grant_day"') || !editHtml.includes('value
         from labmon import collect as C
         from tests.pages import snapshots as SN
         snap = SN.overview()
-        src = C.render_page("overview.html", snap)
+        src = C.render_offline("overview.html", snap)
         pub_res = {
             "resources": snap["disk"]["public_resources"],
             "total": len(snap["disk"]["public_resources"]),
@@ -1056,7 +1057,7 @@ if (!editHtml.includes('data-cedf="sub_grant_day"') || !editHtml.includes('value
             pub = A.disk_query_result({"domain": dom_id, "sort": "size"}, True, lambda: [entry])
             tr = A.disk_query_result({"domain": dom_id, "depth": "3", "sort": "size"}, False, lambda: [entry])
             me = {"name": "boss", "role": "admin", "admin": True, "ops": True, "write": True, "own": [], "hosts": [], "entry": "lan"}
-            return {"html": C.render_page("overview.html", snap), "snap": snap, "me": me, "pub": pub, "tr": tr}
+            return {"html": C.render_offline("overview.html", snap), "snap": snap, "me": me, "pub": pub, "tr": tr}
 
     def test_local_public_person_tree_and_treemap_excludes_ext(self):
         """公共固定机按人展示、人员配色继承、纯外挂盘保留与 Treemap 严排外链（#1487）。"""
@@ -1173,7 +1174,7 @@ if (!editHtml.includes('data-cedf="sub_grant_day"') || !editHtml.includes('value
             {"id": "j_gone", "lane": "ps/jobs/s.txt", "group": "g1", "status": "done", "start_ts": now - 18000, "end_ts": now - 14400, "est_min": 60, "actual_min": 60, "host": "srv-old-gone"},
             {"id": "j_ext", "lane": "ps/jobs/s.txt", "group": "g1", "status": "done", "start_ts": now - 7200, "end_ts": now - 3600, "est_min": 60, "actual_min": 60, "host": "srv-ext"},
         ]
-        page_html = C.render_page("page.html", snap, title=snap["title"])
+        page_html = C.render_offline("page.html", snap, title=snap["title"])
         src = SCRIPT.findall(page_html)[0]
         js = (
             "const fs = require('fs'), {mkCtx, run} = require('./tests/pages/dom.js');\n"
@@ -1234,7 +1235,7 @@ if (!editHtml.includes('data-cedf="sub_grant_day"') || !editHtml.includes('value
     def test_fleet_gpu_quota_upstream_to_frontend_e2e(self):
         """#903 真实上游集成断言：由 fleetview.view() 与 fleetops._pools_data() 产出真实 quota/avail_gpus/exhausted，喂给前端渲染器验证 4 卡占满与余量归零联动。"""
         ov_full, ov_zero = self._quota_overviews()
-        src = C.render_page("overview.html", ov_full)
+        src = C.render_offline("overview.html", ov_full)
         js = (
             "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
             "const payload=JSON.parse(fs.readFileSync(0,'utf8'));\n"
@@ -1395,7 +1396,7 @@ pool = "pool-pub"
         return ov, next(h for h in opts["hosts"] if h["id"] == "srv-h1")
 
     def _assert_demote_controls(self, ov_pooled, ov_free, ov_busy, opt_free, opt_busy):
-        src = C.render_page("overview.html", ov_free)
+        src = C.render_offline("overview.html", ov_free)
         js = (
             "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
             "const p=JSON.parse(fs.readFileSync(0,'utf8'));\n"
@@ -1481,7 +1482,7 @@ pool = "pool-pub"
         self._assert_promoted_scm_controls(ov)
 
     def _assert_promoted_scm_controls(self, ov):
-        src = C.render_page("overview.html", ov)
+        src = C.render_offline("overview.html", ov)
         js = (
             "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
             "const payload=JSON.parse(fs.readFileSync(0,'utf8'));\n"
@@ -1592,7 +1593,7 @@ pool = "pool-pub"
         return hcfg, e_m1
 
     def _assert_pool_autorenew_views(self, ov_adm, ov_usr):
-        src = C.render_page("overview.html", ov_adm)
+        src = C.render_offline("overview.html", ov_adm)
         js = (
             "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
             "const p=JSON.parse(fs.readFileSync(0,'utf8'));\n"
@@ -1652,7 +1653,7 @@ pool = "pool-pub"
         ov = S.overview()
         if len(ov.get("projects") or []) < 2:
             ov["projects"] = [{"id": "p1", "title": "项目一"}, {"id": "p2", "title": "项目二"}]
-        src = C.render_page("overview.html", ov)
+        src = C.render_offline("overview.html", ov)
         js = (
             "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
             "const {html, ov}=JSON.parse(fs.readFileSync(0,'utf8'));\n"
@@ -2556,7 +2557,7 @@ class HostMaintenancePageTest(LargeTest):
     def test_host_maint_badge_banner_and_cards(self):
         from pages import snapshots as S
         ov = S.overview_host_maint()
-        html = C.render_page("overview.html", ov)
+        html = C.render_offline("overview.html", ov)
         js = (
             "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
             "const p=JSON.parse(fs.readFileSync(0,'utf8'));\n"
@@ -2589,7 +2590,7 @@ class HostMaintenancePageTest(LargeTest):
     def test_host_maint_drawer_permissions_and_actions(self):
         from pages import snapshots as S
         ov = S.overview_host_maint()
-        html = C.render_page("overview.html", ov)
+        html = C.render_offline("overview.html", ov)
         js = (
             "const fs=require('fs'), {mkCtx, run, fire}=require('./tests/pages/dom.js');\n"
             "const p=JSON.parse(fs.readFileSync(0,'utf8'));\n"
@@ -2647,8 +2648,8 @@ class HostMaintenancePageTest(LargeTest):
         from pages import snapshots as S
         ov = S.overview_vram_unacct()
         pj = S.project_vram_unacct()
-        ov_html = C.render_page("overview.html", ov)
-        pj_html = C.render_page("page.html", pj)
+        ov_html = C.render_offline("overview.html", ov)
+        pj_html = C.render_offline("page.html", pj)
         js = (
             "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
             "const p=JSON.parse(fs.readFileSync(0,'utf8'));\n"
@@ -2778,7 +2779,7 @@ class HostMaintenancePageTest(LargeTest):
 
     def test_i18n_login_english_and_lang_switch(self):
         """#1491：登录页按浏览器英文自动渲染且无残留中文，切换语言保留已填账号与设置码，未登录不请求 /api/me/lang。"""
-        lg = C.render_page("login.html", {"empty": True, "entry": "lan", "entry_name": "内网入口", "next": "", "pw_min": 8, "lock_min": 15, "fails": 5})
+        lg = C.render_login({"empty": True, "entry": "lan", "entry_name": "内网入口", "next": "", "pw_min": 8, "lock_min": 15, "fails": 5})
         js = (
             "const fs=require('fs'),{mkCtx,run,fire}=require('./tests/pages/dom.js');\n"
             "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.html.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
@@ -2814,7 +2815,7 @@ class HostMaintenancePageTest(LargeTest):
 
     def test_i18n_overview_shell_and_dkp_data_label(self):
         """#1491：工作台按 navigator.language 与 setLangPref 切换导航/底栏/主题提示并同步 api/me/lang，.dkp 输出 data-label。"""
-        ov = C.render_page("overview.html", S.overview())
+        ov = C.render_offline("overview.html", S.overview())
         js = (
             "const fs=require('fs'),{mkCtx,run,fire,ADMIN_ME}=require('./tests/pages/dom.js');\n"
             "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.html.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
@@ -2869,8 +2870,8 @@ class HostMaintenancePageTest(LargeTest):
 
     def test_i18n_member_pages_english_and_iframe_sync(self):
         """#1491 PR 2：五大成员高频页英文渲染零裸 key/NaN/undefined，项目页 iframe 跟随同步且 .jdet data-label 英文化。"""
-        ov = C.render_page("overview.html", S.overview_colab())
-        pg = C.render_page("page.html", S.project())
+        ov = C.render_offline("overview.html", S.overview_colab())
+        pg = C.render_offline("page.html", S.project())
         js = (
             "const fs=require('fs'),{mkCtx,run,fire,ADMIN_ME}=require('./tests/pages/dom.js');\n"
             "const inp=JSON.parse(fs.readFileSync(0,'utf8'));\n"
@@ -2902,7 +2903,7 @@ class HostMaintenancePageTest(LargeTest):
 
     def test_i18n_invite_guide_seg_isolated(self):
         """#1491 PR 2：中文管理员界面切 .seg 复制英文指引，不调用 setLangPref、不改全局语言，预览与复制一致且 .secret 保持 3 按钮。"""
-        ov = C.render_page("overview.html", S.overview())
+        ov = C.render_offline("overview.html", S.overview())
         users_listing = {"roles": {"user": "成员", "admin": "管理员"}, "scope_info": {}, "admins": 1, "people": ["amy"], "person_choices": [],
                          "board": {"lan_url": "http://127.0.0.1:8780"},
                          "users": [{"name": "amy", "fleet_person": "amy", "role": "user", "hosts": ["srv-a"], "pools": [], "projects": [], "sessions": [], "tokens": []}]}
@@ -2937,7 +2938,7 @@ class HostMaintenancePageTest(LargeTest):
 
     def test_i18n_onboard_and_colab_prompts_bilingual(self):
         """#1491 PR 2：中文界面下六类 AI 接入提示词可显式生成英文且零中文/零裸 key，普通成员 Colab 提示词不含池主供给端命令或凭据。"""
-        ov = C.render_page("overview.html", S.overview())
+        ov = C.render_offline("overview.html", S.overview())
         js = (
             "const fs=require('fs'),{mkCtx,run,fire,ADMIN_ME}=require('./tests/pages/dom.js');\n"
             "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.ov.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
@@ -2960,7 +2961,7 @@ class HostMaintenancePageTest(LargeTest):
 
     def test_i18n_visual_review_8_fixes(self):
         """#1491 PR 2：回归浏览器验收查出的 8 项双语漏翻/重复单位/裁切问题。"""
-        ov = C.render_page("overview.html", S.overview_colab())
+        ov = C.render_offline("overview.html", S.overview_colab())
         js = (
             "const fs=require('fs'),{mkCtx,run,fire,ADMIN_ME}=require('./tests/pages/dom.js');\n"
             "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.ov.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
@@ -2997,7 +2998,7 @@ class HostMaintenancePageTest(LargeTest):
 
     def test_i18n_admin_browser_polish_fixes(self):
         """#1491 PR 3 浏览器复核 4 项修复：续租去重复 left、善后按钮按 action 英文化、角色/作用域英文映射、保活归属 看板→Dashboard。"""
-        ov = C.render_page("overview.html", S.overview())
+        ov = C.render_offline("overview.html", S.overview())
         js = (
             "const fs=require('fs'),{mkCtx,run,ADMIN_ME}=require('./tests/pages/dom.js');\n"
             "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.ov.match(/<script>([\\s\\S]*?)<\\/script>/);\n"

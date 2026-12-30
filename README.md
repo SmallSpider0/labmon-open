@@ -151,7 +151,7 @@ labmon/probe.py         项目页远端探针（Python 3.8 标准库）：GPU、
 labmon/domain/          纯计算：project_view / host_access
 labmon/collect.py       项目采集、统一快照、告警与历史数据
 labmon/web_assets.py    模板、词典、静态资源与离线导出（规范表变更后运行 tools/gen_web_meta.py 生成 web_meta.generated.js，--check 校验）
-labmon/page.html        项目页模板（page.css、page_js/*.js，离线单文件）
+labmon/page.html        项目页模板（page.css、page_js；在线轻壳/离线单文件）
 labmon/overview.py      工作台数据（health/sched_view/occupancy），写 eta/sched/returned.json 并渲染 overview.html
 labmon/worker_history.py  跨主机资源、时长历史与重置水印，供独立机转送和 Colab 拼卡准入共用
 labmon/overview.html    工作台模板（overview.css；在线轻壳/离线单文件）

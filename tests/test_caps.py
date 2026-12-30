@@ -1076,7 +1076,7 @@ class HostCapsRenderTest(_CapsFixture, LargeTest):
             "archived": [], "ephemeral_ended": vis_ended, "colors": {"proj-end": "#3b82f6"}, "regs": [],
             "occ": {}, "notices": [], "wake": [], "event_cats": [], "event_kinds": {},
         }
-        html = CL.render_page("overview.html", snap, "test")
+        html = CL.render_offline("overview.html", snap, "test")
         m = re.search(r"<script>([\s\S]*?)</script>", html)
         self.assertIsNotNone(m)
         script_file = self.root / "ov_ended_script.js"
@@ -1210,7 +1210,7 @@ class HostCapsRenderTest(_CapsFixture, LargeTest):
     def _render_host_states(self, ov_entries, pj_entries):
         # 用真实渲染脚本里的 common.js hostState() 逐一比对工作台条目 vs 项目快照条目
         repo = Path(__file__).resolve().parents[1]
-        html = CL.render_page("overview.html", {
+        html = CL.render_offline("overview.html", {
             "generated": T0, "lan": {"ok": True}, "hosts": [], "projects": [], "archived": [],
             "ephemeral_ended": [], "colors": {}, "regs": [], "occ": {}, "notices": [], "wake": [],
             "event_cats": [], "event_kinds": {},
@@ -1275,7 +1275,7 @@ class HostCapsRenderTest(_CapsFixture, LargeTest):
             "disk": None,
             "ephemeral_ended": [],
         }
-        html_text = CL.render_page("overview.html", snap, title="测试工作台")
+        html_text = CL.render_offline("overview.html", snap, title="测试工作台")
         dm = re.search(r'<script id="labmon-offline-data" type="application/json">([\s\S]*?)</script>', html_text)
         self.assertIsNotNone(dm)
         m = re.search(r"<script>([\s\S]*?)</script>", html_text)

@@ -667,7 +667,7 @@ def _diag_caches(root: Path) -> dict:
         with SV._RESP_CACHE_LOCK:
             snaps = {alias: list(getattr(SV, attr, {}).values()) for alias, attr in serve_names}
         for alias, vals in snaps.items():
-            b = sum(_packed_bytes(value[0] if alias == "proj_snap" else value) for _, value in vals)
+            b = sum(_packed_bytes(value) for _, value in vals)
             serve_info[alias] = {"count": len(vals), "bytes": b}
             serve_total += b
     except Exception:  # noqa: BLE001

@@ -1,4 +1,4 @@
-/* 总览共享壳纯 JSON 并发启动器（V2 M2-3）：零运行时依赖，兼容在线轻壳与离线单文件。 */
+/* 总览与项目页共享轻壳纯 JSON 并发启动器（V2 M2-3/M2-4）：零运行时依赖，兼容在线轻壳与离线单文件。 */
 (function (root) {
   "use strict";
 
@@ -6,6 +6,9 @@
     loading: "Loading…",
     waiting: "Initial collection has not finished yet. Retrying automatically.",
     mismatch: "Session identity does not match the snapshot. Please retry.",
+    forbidden: "You don’t have access to this project.",
+    not_found: "Project not found. It may have been deleted.",
+    back_home: "Back to overview",
     net_err: "Unable to reach the board right now. Please retry.",
     http_err: "Failed to load initial data",
     script_err: "Failed to load page scripts. Please reload.",
@@ -14,7 +17,13 @@
   };
 
   var bootTimer = 0;
-  var bootState = {busy: false, done: false, redirected: false, promise: null};
+  var bootClearTimer = null;
+  var bootState = {busy: false, done: false, redirected: false, aborted: false, promise: null};
+
+  function bootMode(override) {
+    var m = override || root.__LABMON_BOOT_MODE__ || "overview";
+    return m === "project" ? "project" : "overview";
+  }
 
   function bootLang(override) {
     var lang = override || root.__LABMON_BOOT_LANG__ || (root.document && root.document.documentElement && root.document.documentElement.lang) || "zh-CN";
@@ -31,6 +40,19 @@
 
   function escHtml(s) {
     return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  function cancelBootTimer() {
+    if (bootTimer && typeof bootClearTimer === "function") {
+      bootClearTimer(bootTimer);
+    }
+    bootTimer = 0;
+  }
+
+  function abortPageBoot() {
+    bootState.aborted = true;
+    root.__LABMON_BOOT_ABORTED__ = true;
+    cancelBootTimer();
   }
 
   function labmonToLogin() {
@@ -57,16 +79,23 @@
     return !!v && typeof v === "object" && !Array.isArray(v);
   }
 
-  function renderPanel(viewEl, msg, btnLabel, onAction) {
+  function renderPanel(viewEl, msg, btnLabel, onAction, link) {
     if (!viewEl) return;
-    if (!btnLabel) {
+    if (!btnLabel && !link) {
       viewEl.innerHTML = '<div class="card empty" role="status" data-boot-state="loading">' + escHtml(msg) + "</div>";
       return;
+    }
+    var acts = "";
+    if (btnLabel) {
+      acts += '<button type="button" class="btn" data-boot-retry="1">' + escHtml(btnLabel) + "</button>";
+    }
+    if (link && link.href && link.label) {
+      acts += (acts ? " " : "") + '<a class="btn" href="' + escHtml(link.href) + '" target="_top" data-boot-home="1">' + escHtml(link.label) + "</a>";
     }
     viewEl.innerHTML =
       '<div class="card empty" role="alert" data-boot-state="error">' +
       "<p>" + escHtml(msg) + "</p>" +
-      '<button type="button" class="btn" data-boot-retry="1">' + escHtml(btnLabel) + "</button>" +
+      '<div class="boot-acts">' + acts + "</div>" +
       "</div>";
     var btn = typeof viewEl.querySelector === "function" ? viewEl.querySelector("[data-boot-retry]") : null;
     if (btn && typeof btn.addEventListener === "function" && typeof onAction === "function") {
@@ -96,8 +125,7 @@
 
   async function readJsonResp(fetchFn, url, cacheMode) {
     var r = await fetchFn(url, {cache: cacheMode, credentials: "same-origin"});
-    if (r.status === 401) return {status: 401, ok: false};
-    if (r.status === 503) return {status: 503, ok: false};
+    if (r.status === 401 || r.status === 403 || r.status === 404 || r.status === 503) return {status: r.status, ok: false};
     if (!r.ok) return {status: r.status || 0, ok: false};
     var body;
     try {
@@ -109,19 +137,29 @@
     return {status: r.status, ok: true, body: body};
   }
 
-  async function fetchBootPair(fetchFn) {
+  async function fetchBootPair(fetchFn, meUrl, snapUrl) {
     var pair = await Promise.all([
-      readJsonResp(fetchFn, "api/me", "no-store"),
-      readJsonResp(fetchFn, "overview.json", "no-cache"),
+      readJsonResp(fetchFn, meUrl, "no-store"),
+      readJsonResp(fetchFn, snapUrl, "no-cache"),
     ]);
     return {me: pair[0], snap: pair[1]};
   }
 
-  async function loadOverviewBootstrap(opts) {
+  function bootAborted() {
+    return !!(bootState.aborted || root.__LABMON_BOOT_ABORTED__);
+  }
+
+  async function loadPageBootstrap(opts) {
     var o = opts || {};
+    var mode = bootMode(o.mode);
+    var isProject = mode === "project";
     if (bootState.done && !o.retry) return {status: "ok", me: root.ME, data: root.D};
     if (bootState.busy && bootState.promise && !o.retry) return bootState.promise;
+    if (bootAborted()) return {status: "aborted"};
     var fetchFn = o.fetch || root.fetch;
+    var meUrl = o.meUrl || (isProject ? "../../api/me" : "api/me");
+    var snapUrl = o.snapUrl || (isProject ? "snapshot.json?lite=1" : "overview.json");
+    var homeHref = o.homeHref || "../../";
     var scripts = Array.isArray(o.scripts) ? o.scripts : (Array.isArray(root.__LABMON_BOOT_SCRIPTS__) ? root.__LABMON_BOOT_SCRIPTS__ : []);
     var i18nAssets = o.i18nAssets || root.__LABMON_I18N_ASSETS__ || null;
     var lang = bootLang(o.lang);
@@ -130,9 +168,10 @@
     var clearTimer = o.clearTimeout || root.clearTimeout;
     var retryDelayMs = typeof o.retryDelayMs === "number" ? o.retryDelayMs : 5000;
     var doc = o.document || root.document;
+    var viewId = isProject ? "app" : "view";
     var viewEl = Object.prototype.hasOwnProperty.call(o, "viewEl")
       ? o.viewEl
-      : (doc && typeof doc.getElementById === "function" ? doc.getElementById("view") : null);
+      : (doc && typeof doc.getElementById === "function" ? doc.getElementById(viewId) : null);
     var runScript = o.loadScript || null;
     var runScripts = o.loadScripts || (runScript ? function (urls) {
       var seq = Promise.resolve();
@@ -141,11 +180,9 @@
     } : function (urls) { return defaultLoadScripts(urls, doc); });
     var loadDict = o.loadScript || function (src) { return defaultLoadSingleScript(src, doc); };
 
-    if (bootTimer && typeof clearTimer === "function") {
-      clearTimer(bootTimer);
-      bootTimer = 0;
-    }
-    var triggerRetry = function () { return loadOverviewBootstrap({...o, retry: true}); };
+    cancelBootTimer();
+    bootClearTimer = clearTimer;
+    var triggerRetry = function () { return loadPageBootstrap({...o, mode: mode, retry: true}); };
     var triggerReload = function () {
       if (root.location && typeof root.location.reload === "function") root.location.reload();
       else void triggerRetry();
@@ -171,12 +208,22 @@
         var snap = null;
         for (var attempt = 0; attempt < 2; attempt++) {
           try {
-            res = await fetchBootPair(fetchFn);
+            res = await fetchBootPair(fetchFn, meUrl, snapUrl);
           } catch (e) {
+            if (bootAborted()) return {status: "aborted"};
             renderPanel(viewEl, bootText("net_err", lang), bootText("retry", lang), triggerRetry);
             return {status: "error", reason: "network"};
           }
+          if (bootAborted()) return {status: "aborted"};
           if (res.me.status === 401 || res.snap.status === 401) return redirectOnce();
+          if (isProject && (res.me.status === 403 || res.snap.status === 403)) {
+            renderPanel(viewEl, bootText("forbidden", lang), bootText("retry", lang), triggerRetry, {href: homeHref, label: bootText("back_home", lang)});
+            return {status: "forbidden", httpStatus: 403};
+          }
+          if (isProject && res.snap.status === 404) {
+            renderPanel(viewEl, bootText("not_found", lang), "", null, {href: homeHref, label: bootText("back_home", lang)});
+            return {status: "not_found", httpStatus: 404};
+          }
           if (res.snap.status === 503) {
             renderPanel(viewEl, bootText("waiting", lang), bootText("retry", lang), triggerRetry);
             if (typeof setTimer === "function" && retryDelayMs > 0) {
@@ -192,7 +239,8 @@
           }
           me = res.me.body;
           snap = res.snap.body;
-          if (Boolean(me.admin) !== Boolean(snap.access)) break;
+          // 项目页权限字段为 owner/can_manage/readonly，不套用总览 admin/access 一致性校验
+          if (isProject || Boolean(me.admin) !== Boolean(snap.access)) break;
           if (attempt === 1) {
             renderPanel(viewEl, bootText("mismatch", lang), bootText("retry", lang), triggerRetry);
             return {status: "error", reason: "identity_mismatch"};
@@ -206,14 +254,20 @@
         if (wantLang !== lang && i18nAssets && typeof i18nAssets[wantLang] === "string") {
           try { await loadDict(i18nAssets[wantLang]); } catch (e) { /* 回退已加载词典，不阻塞首屏 */ }
         }
+        if (bootAborted()) return {status: "aborted"};
+        if (isProject && doc && typeof snap.title === "string" && snap.title) {
+          doc.title = snap.title + " · labmon";
+        }
         root.ME = me;
         root.D = snap;
         try {
           await runScripts(scripts);
         } catch (e) {
+          if (bootAborted()) return {status: "aborted"};
           renderPanel(viewEl, bootText("script_err", wantLang), bootText("reload", wantLang), triggerReload);
           return {status: "error", reason: "script_load"};
         }
+        if (bootAborted()) return {status: "aborted"};
         bootState.done = true;
         root.__LABMON_BOOT_READY__ = true;
         return {status: "ok", me: me, data: snap};
@@ -226,11 +280,21 @@
     return prom;
   }
 
+  function loadOverviewBootstrap(opts) {
+    return loadPageBootstrap({...(opts || {}), mode: "overview"});
+  }
+
+  function loadProjectBootstrap(opts) {
+    return loadPageBootstrap({...(opts || {}), mode: "project"});
+  }
+
   root.labmonToLogin = labmonToLogin;
   root.readOfflineBootstrapData = readOfflineBootstrapData;
+  root.__LABMON_BOOT_ABORT__ = abortPageBoot;
   root.loadOverviewBootstrap = loadOverviewBootstrap;
+  root.loadProjectBootstrap = loadProjectBootstrap;
 
   if (Array.isArray(root.__LABMON_BOOT_SCRIPTS__) && root.__LABMON_BOOT_SCRIPTS__.length > 0 && !root.__LABMON_MANUAL_BOOT__) {
-    void loadOverviewBootstrap();
+    void loadPageBootstrap();
   }
 })(typeof globalThis !== "undefined" ? globalThis : window);

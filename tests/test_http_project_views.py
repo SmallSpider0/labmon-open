@@ -71,7 +71,7 @@ class HttpProjectViewsTest(SmallTest):
 
     def test_jobs_validation_before_snapshot_and_missing_data(self):
         req = self.req
-        with mock.patch.object(serve, "_proj_snap_entry", return_value=(self.who, None, None)) as entry:
+        with mock.patch.object(serve, "_proj_snap_entry", return_value=(self.who, None)) as entry:
             path = "/p/p/jobs.json"
             for query in ("limit=201", "focus_id=x", "status=invalid", "q=a&q=b"):
                 req.path = path + "?" + query
@@ -109,8 +109,9 @@ class HttpProjectViewsTest(SmallTest):
               mock.patch.object(serve, "file_sig", return_value=(1,)) as sig,
               mock.patch.object(serve, "_project_projection", return_value=view) as project):
             def fetch():
-                _, packed, title = serve._proj_snap_entry(self.proj, self.who, kind="resources.json")
-                self.assertEqual(title, "演示")
+                fresh, packed = serve._proj_snap_entry(self.proj, self.who, kind="resources.json")
+                self.assertIs(fresh, self.who)
+                self.assertNotIn("title", json.loads(serve._packed_raw(packed)))
                 return packed[2]
 
             tag = fetch()

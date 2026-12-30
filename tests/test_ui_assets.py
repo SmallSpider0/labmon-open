@@ -25,6 +25,10 @@ from tests import fixtures
 from tests.sizes import LargeTest, MediumTest, SmallTest, scale_timeout
 
 
+def _inline(tpl):
+    return C.render_login({}) if tpl == "login.html" else C.render_offline(tpl, {})
+
+
 def _scan_svg_non_scaling(html):
     """#1162：扫描 preserveAspectRatio='none' SVG 禁用图元与可见描边（含属性/style 末条覆盖/祖先继承）。"""
     def _style_prop(style, prop):
@@ -90,7 +94,7 @@ class PageAssetsTest(SmallTest):
         for stem, prefix, short in (("overview", "assets/", "ov"), ("page", "../../assets/", "pg")):
             tpl = stem + ".html"
             data = {"text": "/*__JS:page.js__*//*__CSS__*/</script>"}
-            inline = C.render_page(tpl, data)
+            inline = C.render_offline(tpl, data)
             self.assertIn(r"/*__JS:page.js__*//*__CSS__*/\u003c/script>", inline)
             self.assertNotIn("<script src=", inline)
             self.assertNotIn("window.__LABMON_I18N_ASSETS__ =", inline)
@@ -101,7 +105,7 @@ class PageAssetsTest(SmallTest):
             modules = [web_assets._SHARED_JS.get(r, f"{short}-{Path(r).stem}") for r in rels]
             self.assertLess(inline.index("const LABMON_WEB_META ="), inline.index("const FEATURE_META ="))
             lazy_mods = list(web_assets._LAZY_OVERVIEW_MODULES) if stem == "overview" else []
-            sync_mods = ["web-meta", "web-boot"] if stem == "overview" else modules
+            sync_mods = ["web-meta", "web-boot"]
             lazy_urls = {m: prefix + names[m] for m in lazy_mods}
             for rel in [*rels, stem + ".css"]:
                 self.assertTrue(deploy.is_page("labmon/" + rel))
@@ -111,19 +115,20 @@ class PageAssetsTest(SmallTest):
             self.assertIn(C._pages._i18n_script(stem), inline)
             urls = {lang: prefix + names[f"i18n-{stem}-{lang}"] for lang in ("zh-CN", "en")}
             for lang, url in urls.items():
-                http = C.render_page(tpl, data, asset_prefix=prefix, lang=lang)
+                http = C.online_shell(tpl, asset_prefix=prefix, lang=lang)
                 self.assertNotIn("<style>", http)
                 self.assertIn(f'href="{prefix}{names[stem]}"', http)
                 self.assertIn(f'window.__LABMON_I18N_ASSETS__ = {json.dumps(urls)};', http)
                 if lazy_urls:
                     self.assertIn(f'window.__LABMON_LAZY_MODULES__ = {json.dumps(lazy_urls)};', http)
-                    boot = [prefix + names[m] for m in ("common", "ov-core", "ov-home", "ov-app")]
-                    self.assertIn(f'window.__LABMON_BOOT_SCRIPTS__ = {json.dumps(boot)};', http)
-                    self.assertEqual(re.findall(r'<link rel="preload" as="script" href="([^"]+)">', http), boot)
-                    expected.update(u.removeprefix(prefix) for u in boot)
+                    self.assertNotIn("__LABMON_BOOT_MODE__", http)
                 else:
                     self.assertNotIn("window.__LABMON_LAZY_MODULES__ =", http)
-                    self.assertNotIn("web-boot.", http)
+                    self.assertIn('window.__LABMON_BOOT_MODE__ = "project";', http)
+                boot = [prefix + names[m] for m in modules if m not in sync_mods and m not in lazy_mods]
+                self.assertIn(f'window.__LABMON_BOOT_SCRIPTS__ = {json.dumps(boot)};', http)
+                self.assertEqual(re.findall(r'<link rel="preload" as="script" href="([^"]+)">', http), boot)
+                expected.update(u.removeprefix(prefix) for u in boot)
                 scripts = re.findall(r'<script src="([^"]+)" defer></script>', http)
                 self.assertEqual(scripts, [url, *(prefix + names[m] for m in sync_mods)])
                 for lm in lazy_mods:
@@ -192,7 +197,7 @@ class PageAssetsTest(SmallTest):
         with self.assertRaises(ValueError):
             i18n.frontend_bundle(scope="unknown")
 
-        login_html = C.render_page("login.html", {"empty": False, "entry": "lan", "entry_name": "内网入口", "next": "", "pw_min": 8, "lock_min": 15, "fails": 5})
+        login_html = C.render_login({"empty": False, "entry": "lan", "entry_name": "内网入口", "next": "", "pw_min": 8, "lock_min": 15, "fails": 5})
         login_gz = gzip.compress(login_html.encode("utf-8"), compresslevel=6)
         self.assertLess(len(login_gz), 150_000, f"login.html gzip 过大：{len(login_gz)} B")
         self.assertNotIn("LABMON_WEB_META", login_html)
@@ -201,7 +206,7 @@ class PageAssetsTest(SmallTest):
         self.assertNotIn('"colab":{', login_html)
         self.assertIn("registerI18n", login_html)
 
-        pg_inline = C.render_page("page.html", {})
+        pg_inline = C.render_offline("page.html", {})
         self.assertIn(C._pages._i18n_script("page"), pg_inline)
         self.assertIn((C.HERE / "common.js").read_text(encoding="utf-8"), pg_inline)
         self.assertNotIn('"admin":{', pg_inline)
@@ -228,14 +233,16 @@ class PageAssetsTest(SmallTest):
 
         with mock.patch.object(dist, "_CACHE", {}), mock.patch.object(dist, "_git", git):
             _, data, _ = dist.wheel("a" * 40)
-        expected = set(C.static_assets())
+        expected = C.asset_snapshot().bundle
         with TemporaryDirectory() as tmp, zipfile.ZipFile(io.BytesIO(data)) as z:
             for src in required:
                 member = "labmon/" + src.relative_to(C.HERE).as_posix()
                 self.assertEqual(z.read(member), src.read_bytes())
                 z.extract(member, tmp)
             with mock.patch.object(C._pages, "HERE", (Path(tmp) / "labmon").resolve()):
-                self.assertEqual(set(C._pages._build_static_assets()[0]), expected)
+                bundle = C._pages._build_static_assets()
+                self.assertEqual(set(bundle.assets), set(expected.assets))
+                self.assertEqual(bundle.shells, expected.shells)
 
     def test_pwa_manifest_icon_and_head_tags(self):
         """#1111 PWA 清单、PNG 图标、OPEN 路由与两页模板头标签。"""
@@ -246,7 +253,7 @@ class PageAssetsTest(SmallTest):
         png = C.pwa_icon_png()
         self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
         for tpl in ("overview.html", "login.html"):
-            html = C.render_page(tpl, {})
+            html = _inline(tpl)
             for kw in ('apple-mobile-web-app-capable', 'apple-mobile-web-app-status-bar-style',
                        'apple-mobile-web-app-title', 'prefers-color-scheme: light',
                        'prefers-color-scheme: dark', 'href="manifest.webmanifest"', 'href="apple-touch-icon.png"'):
@@ -298,7 +305,7 @@ class PageAssetsTest(SmallTest):
         for p in [*sorted((repo / "docs").glob("*.html")), *sorted(C.HERE.glob("*.html"))]:
             self.assertEqual(_scan_svg_non_scaling(p.read_text(encoding="utf-8")), [], f"{p.relative_to(repo)} 违反 SVG 防拉伸门禁")
         for tpl in ("overview.html", "page.html", "login.html"):
-            self.assertEqual(_scan_svg_non_scaling(C.render_page(tpl, {})), [], f"渲染 {tpl} 违反 SVG 防拉伸门禁")
+            self.assertEqual(_scan_svg_non_scaling(_inline(tpl)), [], f"渲染 {tpl} 违反 SVG 防拉伸门禁")
         for css in ("overview.css", "page.css"):
             txt = (C.HERE / css).read_text(encoding="utf-8")
             self.assertNotIn(".lgsel", txt, f"{css} 不得残留 .lgsel")
@@ -314,7 +321,7 @@ class PageAssetsTest(SmallTest):
             inits[tpl] = m.group(1)
             self.assertLess(raw.index('<script id="theme-init">'), raw.index("<style>"), f"{tpl} 防闪白脚本应在样式前")
             for mode in (None, "assets/") if tpl != "login.html" else (None,):
-                rendered = C.render_page(tpl, {}, asset_prefix=mode)
+                rendered = C.online_shell(tpl, asset_prefix=mode) if mode else _inline(tpl)
                 self.assertIn('<script id="theme-init">', rendered, f"{tpl} ({mode}) 丢失防闪白脚本")
         self.assertEqual(len(set(inits.values())), 1, "三页防闪白脚本内容必须严格一致")
         for rel in ("overview.css", "page.css", "login.html"):
@@ -477,19 +484,19 @@ const tick = () => new Promise(r => setImmediate(r));
 class ScriptAssetsTest(LargeTest):
     REQUIRES = frozenset({"node"})
 
-    def _module_inputs(self, html):
+    def _module_inputs(self, html, stem="overview"):
         """语言与懒加载探针从数据就绪后开始，启动请求由页面冒烟单独覆盖。"""
         init, = re.findall(r"<script>(.*?)</script>", html, re.S)
-        names = re.findall(r'<script src="assets/([^"]+)" defer></script>', html)
-        if boot := re.search(r"window\.__LABMON_BOOT_SCRIPTS__ = (\[.*?\]);", init):
-            urls = json.loads(boot[1])
-            self.assertEqual(urls, re.findall(r'<link rel="preload" as="script" href="([^"]+)">', html))
-            names.extend(url.removeprefix("assets/") for url in urls)
-            # dom.js 按模板声明注入本组夹具，移除启动清单以免重复发请求。
-            template = (C.HERE / "overview.html").read_text(encoding="utf-8")
-            declarations = template.split("<script>", 1)[1].split("/*__I18N:", 1)[0]
-            init = declarations + init.replace(boot[0], "")
-        return init, names
+        names = re.findall(r'<script src="(?:\.\./)*assets/([^"]+)" defer></script>', html)
+        boot = re.search(r"window\.__LABMON_BOOT_SCRIPTS__ = (\[.*?\]);", init)
+        self.assertIsNotNone(boot)
+        urls = json.loads(boot[1])
+        self.assertEqual(urls, re.findall(r'<link rel="preload" as="script" href="([^"]+)">', html))
+        names.extend(url.rsplit("/", 1)[-1] for url in urls)
+        # dom.js 按模板声明注入本组夹具，移除启动清单以免重复发请求。
+        template = (C.HERE / (stem + ".html")).read_text(encoding="utf-8")
+        declarations = template.split("<script>", 1)[1].split("/*__I18N:", 1)[0]
+        return declarations + init.replace(boot[0], ""), names
 
     def test_deferred_scripts_and_language_switch(self):
         """逐文件编译真实产物，在同一页上下文按模板顺序独立执行。"""
@@ -500,8 +507,8 @@ class ScriptAssetsTest(LargeTest):
         pages = []
         for stem, data in (("overview", snapshots.overview()), ("page", snapshots.project())):
             for lang in ("zh-CN", "en"):
-                html = C.render_page(stem + ".html", {}, asset_prefix="assets/", lang=lang)
-                init, names = self._module_inputs(html)
+                html = C.online_shell(stem + ".html", asset_prefix="assets/" if stem == "overview" else "../../assets/", lang=lang)
+                init, names = self._module_inputs(html, stem)
                 pages.append([init, data, lang, names])
         code = """
         const {mkCtx} = require("./tests/pages/dom.js");
@@ -558,7 +565,7 @@ class ScriptAssetsTest(LargeTest):
         fixtures.isolated(self, primary=True)
         assets = C.static_assets()
         scripts = {name: raw.decode() for name, (raw, _, _) in assets.items() if name.endswith(".js")}
-        http = C.render_page("overview.html", {}, asset_prefix="assets/", lang="zh-CN")
+        http = C.online_shell("overview.html", asset_prefix="assets/", lang="zh-CN")
         css = re.findall(r'href="assets/([^"]+\.css)"', http)
         init, sync_names = self._module_inputs(http)
         lazy_map = json.loads(re.search(r"window\.__LABMON_LAZY_MODULES__ = (\{.*?\});", init).group(1))
@@ -569,7 +576,7 @@ class ScriptAssetsTest(LargeTest):
         lazy_gz = sum(len(assets[v.removeprefix("assets/")][1]) for v in lazy_map.values())
         self.assertGreaterEqual(lazy_gz, 250 * 1024, f"懒加载模块 gzip 总量不足 250 KiB：{lazy_gz}")
         self.assertLess(sync_gz, 500 * 1024, f"首屏同步资产 gzip 仍过大：{sync_gz}")
-        inline_script, = re.findall(r"<script>(.*?)</script>", C.render_page("overview.html", snapshots.overview()), re.S)
+        inline_script, = re.findall(r"<script>(.*?)</script>", C.render_offline("overview.html", snapshots.overview()), re.S)
         self.assertNotIn("window.__LABMON_LAZY_MODULES__ =", inline_script)
         empty_user = {"generated": 1795140000, "hosts": [], "projects": [], "colors": {}, "notices": [], "regs": [],
                       "lan": {"ok": True, "since": None}, "fleet": None, "access": {"own": [], "hosts": [], "pools": []}}
@@ -633,7 +640,7 @@ class PageVersionTest(MediumTest):
         self.assertEqual(code, 304)
         self.assertNotEqual(h["X-Labmon-UI-Version"], before.bundle.ui_version)
         self.assertEqual(h["X-Labmon-UI-Version"], C._pages._compute_ui_version())
-        self.assertIn("/* 新版 */", C.render_page("page.html", {}))
+        self.assertIn("/* 新版 */", C.render_offline("page.html", {}))
 
     def test_readers_keep_complete_bundle_during_refresh(self):
         root = fixtures.isolated(self, primary=True)
@@ -682,15 +689,15 @@ class PageVersionTest(MediumTest):
                 before = C.ui_version()
                 old = set(C.static_assets())
                 marker = "void 1796;" if ext == "js" else ".sample{color:teal}"
-                self.assertNotIn(marker, C.render_page(tpl, {}))
+                self.assertNotIn(marker, C.render_offline(tpl, {}))
                 with (root / src).open("a", encoding="utf-8") as f:
                     f.write("\n" + marker)
                 code, headers, _ = fixtures.memory_get("/api/me", tok)
                 self.assertEqual(code, 200)
                 version = headers["x-labmon-ui-version"]
                 self.assertNotEqual(version, before)
-                self.assertIn(f'name="labmon-ui-version" content="{version}"', C.render_page(tpl, {}, asset_prefix="assets/"))
-                self.assertIn(marker, C.render_page(tpl, {}))
+                self.assertIn(f'name="labmon-ui-version" content="{version}"', C.online_shell(tpl, asset_prefix="assets/"))
+                self.assertIn(marker, C.render_offline(tpl, {}))
                 new, = set(C.static_assets()) - old
                 self.assertRegex(new, rf"^{base}\.[0-9a-f]{{12}}\.{ext}$")
                 code, headers, raw = fixtures.memory_get("/assets/" + new, tok)

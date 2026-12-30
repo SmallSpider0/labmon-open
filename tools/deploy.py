@@ -647,7 +647,7 @@ def page_check(snap: dict) -> tuple[bool | None, str]:
             return False, f"{counts_url} 记录计数格式错误"
         want = {"index.html": "/", "overview.json": "/overview.json", "records.json": "/records.json?cats=1", "me.json": "/api/me"}
         for p in snap.get("projects") or []:
-            for f, u in (("index.html", ""), ("snapshot.json", "snapshot.json"), ("events.json", "events.json?days=2")):
+            for f, u in (("index.html", ""), ("snapshot.json", "snapshot.json?lite=1"), ("events.json", "events.json?days=2")):
                 want[f"p/{p['id']}/{f}"] = f"/p/{p['id']}/{u}"
         assets: set[str] = set()
         for f, u in want.items():
