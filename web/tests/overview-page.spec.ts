@@ -31,6 +31,24 @@ const DICT: Readonly<Record<Language, Readonly<Record<string, string>>>> = {
     "member.home_all_hidden": "已隐藏全部首页模块",
     "member.home_custom_btn": "自定义首页",
     "member.home_reset_prefs": "恢复默认",
+    "member.home_pool_more": "算力池",
+    "member.home_colab_more": "Colab",
+    "member.home_pool_detail_more": "查看算力池",
+    "member.home_colab_detail_more": "查看 Colab",
+    "member.home_new_proj_btn": "登记新项目",
+    "member.home_no_projects": "暂无项目",
+    "member.home_hosts_density_aria": "主机显示密度",
+    "member.home_mode_compact": "紧凑",
+    "member.home_mode_card": "卡片",
+    "member.home_all_hosts_more": "全部主机",
+    "member.home_folded_paren": "（已折叠）",
+    "member.home_hosts_collapse": "收起至 {n} 台",
+    "member.home_hosts_expand_rest": "展开其余 {n} 台",
+    "member.home_ck_progress_aria": "完成 {done} / 3",
+    "member.home_ob_progress": "{done} / 4",
+    "member.home_ob_done": "已完成",
+    "member.home_ob_pending": "待完成",
+    "member.home_rec_card_title": "最近记录",
     "common.fm_all": "全部",
     "common.fm_opt_def": "选项",
     "common.fm_aria": "筛选",
@@ -60,6 +78,24 @@ const DICT: Readonly<Record<Language, Readonly<Record<string, string>>>> = {
     "member.home_all_hidden": "All overview modules hidden",
     "member.home_custom_btn": "Customize",
     "member.home_reset_prefs": "Reset default",
+    "member.home_pool_more": "Pools",
+    "member.home_colab_more": "Colab",
+    "member.home_pool_detail_more": "All pools",
+    "member.home_colab_detail_more": "All Colab",
+    "member.home_new_proj_btn": "Add project",
+    "member.home_no_projects": "No projects",
+    "member.home_hosts_density_aria": "Host density",
+    "member.home_mode_compact": "Compact",
+    "member.home_mode_card": "Card",
+    "member.home_all_hosts_more": "All hosts",
+    "member.home_folded_paren": "(folded)",
+    "member.home_hosts_collapse": "Collapse to {n}",
+    "member.home_hosts_expand_rest": "Show {n} more",
+    "member.home_ck_progress_aria": "Progress {done} / 3",
+    "member.home_ob_progress": "{done} / 4",
+    "member.home_ob_done": "Done",
+    "member.home_ob_pending": "Pending",
+    "member.home_rec_card_title": "Recent records",
     "common.fm_all": "All",
     "common.fm_opt_def": "options",
     "common.fm_aria": "Filter",
@@ -107,8 +143,8 @@ function makeContext(overrides: Partial<OverviewHostContext> = {}): OverviewHost
     live: true,
     isAdmin: true,
     emptyOnboardOnly: false,
-    introHtml: "",
-    checklistHtml: "",
+    onboard: null,
+    checklist: null,
     personalHintHtml: "",
     alerts: {
       na: 0,
@@ -170,9 +206,98 @@ function makeContext(overrides: Partial<OverviewHostContext> = {}): OverviewHost
       warns: ["Disk almost full"],
       errs: ["Read failed"],
     },
-    projectsHtml: `<div class="card" id="proj-mock">Projects</div>`,
-    hostsHtml: `<div class="card" id="hosts-mock">Hosts</div>`,
-    recHtml: `<div class="card" id="rec-mock">Records</div>`,
+    projects: {
+      title: "Projects",
+      helpHtml: "",
+      showNewBtn: true,
+      hdSubHtml: `<span class="sm mut">Fair share</span>`,
+      smsg: "",
+      myCompHtml: "",
+      rows: [
+        {
+          id: "proj-a",
+          href: "#/p/proj-a",
+          title: "Alpha",
+          color: "#378add",
+          pinned: true,
+          dense: false,
+          pinBtnHtml: "",
+          ctlHtml: "",
+          badgesHtml: "",
+          actHtml: `<span class="prow-act num">1 run</span>`,
+          etaHtml: `<span class="prow-eta">ETA</span>`,
+          mkHtml: "",
+          wtHtml: "",
+          totHtml: "",
+          shareHtml: "",
+        },
+      ],
+    },
+    hosts: {
+      title: "Hosts",
+      helpHtml: "",
+      sumText: "2 / 2 online",
+      scopeSegHtml: "",
+      showModeSeg: true,
+      mode: "compact",
+      poolStrip: {
+        label: "Pools",
+        helpHtml: "",
+        moreKind: "both",
+        items: [
+          {
+            kind: "pool",
+            key: "p:pub",
+            href: "#/pool/public/pub",
+            tip: "pool tip",
+            label: "Pool A",
+            iconName: "",
+            badgesHtml: `<span class="badge b-ok tag-sm">Open</span>`,
+            valHtml: "<b>2</b> / 4",
+            maxFreeHtml: "",
+            barHtml: "",
+            metaHtml: "2/2 online",
+          },
+          {
+            kind: "colab",
+            key: "c:cb1",
+            href: "#/colab/mine/cb1",
+            tip: "",
+            label: "Colab 1",
+            iconName: "cloud",
+            badgesHtml: "",
+            valHtml: "<b>12.0 CU</b>",
+            maxFreeHtml: "",
+            barHtml: "",
+            metaHtml: "1/2",
+          },
+        ],
+      },
+      hasHosts: true,
+      hasPoolGroup: true,
+      flatListHtml: "",
+      groups: [
+        { key: "pub", label: "Pool A", metaText: "2/2", folded: false, listHtml: `<div class="hrows">row</div>` },
+        { key: "__other__", label: "Other", metaText: "1/1", folded: true, listHtml: "" },
+      ],
+      moreMode: "expand",
+      moreCount: 2,
+      emptyHtml: "",
+      endedOpen: false,
+      endedTitle: "Ended (1)",
+      endedHint: "Details",
+      endedBodyHtml: `<div class="eph-end">done</div>`,
+    },
+    rec: {
+      key: "home",
+      open: true,
+      activeId: "done",
+      tabs: [
+        { id: "done", name: "Done", noteHtml: "job1" },
+        { id: "events", name: "Events", noteHtml: "" },
+      ],
+      bodyHtml: `<table id="done-mock"><tbody><tr><td>done1</td></tr></tbody></table>`,
+    },
     tasks: {
       visible: true,
       title: "Tasks",
@@ -375,15 +500,59 @@ describe("OverviewPage", () => {
         lang: "zh-CN",
         context: makeContext({
           emptyOnboardOnly: true,
-          introHtml: `<div id="onboard-card">Start</div>`,
+          onboard: {
+            title: "Start here",
+            doneN: 1,
+            neverText: "Never share secrets.",
+            steps: [
+              { n: 1, ok: true, locked: false, title: "Compute", descHtml: "Ready", actsHtml: "" },
+              { n: 2, ok: false, locked: false, title: "CLI", descHtml: "Login", actsHtml: `<a href="#/me">Guide</a>` },
+            ],
+          },
           alerts: { ...makeContext().alerts, na: 1, items: [{ html: "warn", hasAct: false, tier: "top" }] },
         }),
         bridge,
       },
     });
     expect(wEmpty.find("#home-alerts").exists()).toBe(true);
-    expect(wEmpty.find("#onboard-card").exists()).toBe(true);
+    expect(wEmpty.findAll(".ob-step")).toHaveLength(2);
+    expect(wEmpty.find(".ob-mark").text()).toBe("✓");
+    expect(wEmpty.find(".ob-never").text()).toContain("Never share secrets");
     expect(wEmpty.find(".kpis").exists()).toBe(false);
+
+    const wCheck = mount(OverviewPage, {
+      props: {
+        lang: "zh-CN",
+        context: makeContext({
+          checklist: {
+            title: "Checklist",
+            pushOk: false,
+            doneN: 1,
+            pctDone: 33,
+            scene: "home_onboard_push",
+            ttlMs: 86400000,
+            dismissLabel: "Hide today",
+            rows: [
+              { key: "push", ok: false, pri: true, opt: false, title: "Push", badgeHtml: `<span class="badge b-bad">Required</span>`, descHtml: "Set up", actHtml: "" },
+              { key: "tok", ok: true, pri: false, opt: false, title: "Token", badgeHtml: "", descHtml: "OK", actHtml: "" },
+            ],
+          },
+        }),
+        bridge,
+      },
+    });
+    expect(wCheck.find("[data-home-checklist]").exists()).toBe(true);
+    expect(wCheck.findAll(".ob-ck-row")).toHaveLength(2);
+    expect(wCheck.findAll(".ob-ck-ico")[1]?.text()).toBe("✓");
+    expect(wCheck.find(".hpool-strip").exists()).toBe(true);
+    expect(wCheck.findAll(".hp-item")).toHaveLength(2);
+    expect(wCheck.findAll(".prow")).toHaveLength(1);
+    expect(wCheck.findAll(".hpool-gh")).toHaveLength(2);
+    expect(wCheck.find('[data-fold="rec:home"]').attributes("open")).toBeDefined();
+    expect(wCheck.find('[data-rtab="done"]').classes()).toContain("on");
+    expect(wCheck.find('[data-hact="host-mode"][data-v="compact"]').classes()).toContain("on");
+    expect(wCheck.find('[data-hact="hosts-more"]').exists()).toBe(true);
+    expect(wCheck.find('[data-fold="ephEnd"]').exists()).toBe(true);
 
     const wHid = mount(OverviewPage, {
       props: {

@@ -3904,7 +3904,7 @@ function resCard(h) {
     ${x?.rest.length ? `<span><span class="dot" style="background:var(--muted)"></span>${esc(t("member.home_res_lg_rest"))}</span>` : ""}
     <span><span class="dot hatch" style="background:var(--muted)"></span>${esc(t("member.home_res_lg_hatch"))}</span>
     ${L?.risk ? `<span><span class="dot hatch" style="background:var(--heat)"></span>${esc(t("member.home_res_lg_lw_risk"))}</span>` : ""}<span>${esc(t("member.home_res_lg_hover"))}</span></div>`;
-  return `<div class="card"><div class="chd"><b>${esc(t("member.home_res_title"))}</b><span class="sm mut">${esc(t("member.home_res_range_sub", {r: RANGE}))}</span>
-    <span class="seg">${[6, 24].map(r => `<button data-range="${r}" class="${r === RANGE ? "on" : ""}">${esc(t("member.home_res_range_btn", {r}))}</button>`).join("")}</span></div>
+  return `<div class="card"><div class="chd"><b>${esc(t("member.home_res_title"))}</b><span class="sm mut rs-range-sub">${esc(t("member.home_res_range_sub", {r: RANGE}))}</span>
+    <span class="seg rs-range-seg">${[6, 24].map(r => `<button data-range="${r}" class="${r === RANGE ? "on" : ""}">${esc(t("member.home_res_range_btn", {r}))}</button>`).join("")}</span></div>
     <div class="rs">${s}</div>${lg}</div>`;
 }

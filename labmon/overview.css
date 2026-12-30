@@ -2899,8 +2899,8 @@ body.more-open { overflow: hidden; }
   .svc { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }            /* 看板服务小卡：窄屏两列紧凑 */
   .svc-t { padding: 6px 8px; }
   .svc-t .v { font-size: 15px; }
-  .rs { grid-template-columns: 5.5em minmax(4em, 1fr) minmax(0, auto); }   /* 条至少留 4em：值长了折行，不把条挤没 */
-  .rs > .spk { display: none; }
+  .rs { grid-template-columns: minmax(6.8em, 8em) minmax(4em, 1fr) minmax(0, auto); }   /* 条至少留 4em，左侧放宽避免「GPU 0 利用率」微截断 */
+  .rs > .spk, .rs-range-sub, .rs-range-seg { display: none; }
   .rs > .v { white-space: normal; }                                     /* 记账、可放、限流几段放不下时折行，不伸出卡片 */
   .hide-sm { display: none; }
   .tlkey-b { display: inline-block; }
@@ -3294,7 +3294,8 @@ body.more-open { overflow: hidden; }
   .colab-usage-kpis .colab-stat:last-child:nth-child(odd) { grid-column: 1 / -1; }
   .colab-bar-txt { font-size: 10px; }
   .colab-lbl-dsk { display: none; }
-  .rs { grid-template-columns: 5.8em minmax(0, 1fr); gap: 3px 8px; }   /* 主机资源行：条占满右列，多段数值放条正下方，不把条挤扁 */
+  .rs { grid-template-columns: minmax(6.8em, 8em) minmax(0, 1fr); gap: 3px 8px; }   /* 主机资源行：条占满右列，多段数值放条正下方，不把条挤扁且完整显示标签 */
+  .rs > .l { white-space: normal; overflow: visible; }
   .rs > .v { grid-column: 2; margin-bottom: 6px; }
   .lgq { flex: 1 1 100%; max-width: none; }
   .seg.lgdays { max-width: 100%; }

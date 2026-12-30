@@ -3164,5 +3164,43 @@ class HostMaintenancePageTest(LargeTest):
         for k, v in res.items():
             self.assertTrue(v, f"v2-overview R1 回归失败 {k}: {res}")
 
+    def test_v2_overview_m3_4b_modules_and_host_narrow_rs(self):
+        """M3-4b：验证 Vue 渲染项目卡/主机概况/池水位条/记录卡/新手引导与 #/host 窄屏资源卡 CSS 规则。"""
+        ov_data = S.overview()
+        user_data = S.overview_user()
+        ov_html = C.render_offline("overview.html", ov_data)
+        js = (
+            "const fs=require('fs'),vm=require('vm'),{mkCtx,run,leak,ADMIN_ME,USER_ME}=require('./tests/pages/dom.js');\n"
+            "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.ov.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
+            "const mk=(data,me)=>{const O=mkCtx(m[1],data,{filename:'overview.js',path:'/',hash:'#/',me});\n"
+            "  new vm.Script(fs.readFileSync('labmon/web_dist/v2-runtime.js','utf8'),{filename:'v2-runtime.js'}).runInContext(O);\n"
+            "  new vm.Script(fs.readFileSync('labmon/web_dist/v2-overview.js','utf8'),{filename:'v2-overview.js'}).runInContext(O);\n"
+            "  return O;};\n"
+            "const A=mk(inp.data,{...ADMIN_ME,account:true,lang:'zh-CN',resolved_lang:'zh-CN'});\n"
+            "run(A,'saveHomePrefs({...homePrefs(),hidden:[]});ST.set(\"cardOpen\",{\"rec:home\":1});render(true);');\n"
+            "const aHtml=A.document.getElementById('view').innerHTML;\n"
+            "run(A,'location.hash=\"#/host/srv-a\";render(true);');\n"
+            "const hHtml=A.document.getElementById('view').innerHTML;\n"
+            "const U=mk({...inp.user,projects:[],hosts:[],pool:{pools:[]}},{...USER_ME,account:true,push_configured:false,lang:'zh-CN',resolved_lang:'zh-CN',own:[],hosts:[],pools:[]});\n"
+            "run(U,'render(true);');\n"
+            "const uHtml=U.document.getElementById('view').innerHTML;\n"
+            "console.log(JSON.stringify({\n"
+            "  hasProjects:aHtml.includes('class=\"prows\"')&&aHtml.includes('class=\"prow'),\n"
+            "  hasHosts:aHtml.includes('data-hact=\"host-mode\"')&&aHtml.includes('data-v=\"card\"'),\n"
+            "  hasRec:aHtml.includes('data-fold=\"rec:home\"')&&aHtml.includes('data-rtab=\"done\"'),\n"
+            "  hasOnboard:uHtml.includes('class=\"ob-list\"')&&uHtml.includes('class=\"ob-step'),\n"
+            "  hasResClasses:hHtml.includes('class=\"sm mut rs-range-sub\"')&&hHtml.includes('class=\"seg rs-range-seg\"'),\n"
+            "  clean:!leak(aHtml)&&!leak(uHtml)&&!leak(hHtml),\n"
+            "}));\n"
+        )
+        p = self._run_maint_node(js, {"ov": ov_html, "data": ov_data, "user": user_data})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout.strip())
+        for k, v in res.items():
+            self.assertTrue(v, f"M3-4b E2E 断言失败 {k}: {res}")
+        css = (C.HERE / "overview.css").read_text(encoding="utf-8")
+        self.assertIn(".rs > .spk, .rs-range-sub, .rs-range-seg { display: none; }", css)
+        self.assertIn("minmax(6.8em, 8em)", css)
+
 if __name__ == "__main__":
     unittest.main()

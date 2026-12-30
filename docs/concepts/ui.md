@@ -182,7 +182,7 @@
 ### 196. GPU 竖柱阵列（组内页）与全站唯一主机卡片
 
 - **唯一实现（全量）**：`gpuTiles`（common.js，供 `fleetGpuTiles` overview_js/fleet.js 唯一调用）；唯一主机卡 `hostCard` + `hostGpuBlock`（overview_js/home.js）
-- **口径**：**GPU 竖柱阵列（组内页）与全站唯一主机卡片**：组内页 GPU 竖柱唯一走 `common.js:gpuTiles`（按卡数三档自适应柱宽）。总览首屏按 7 模块（`HOME_MOD_IDS`）经 `homeModAllowed` 解耦角色许可与数据可用性、按端形态 × 角色提供差异化默认顺序与显隐（`defaultHomePrefs`），并支持轻量分端自定义（`homePrefs:<role>:<name>:<d|m>`，任务时间线/列表与主机紧凑/卡片直接内嵌模块行、拖拽跨断点防护）与跨端关注置顶（`homePins`），安全告警框永远置顶不可隐藏；在线 `#/` 首屏后由空闲预热首优先加载 `v2-overview`（`web/src/pages/overview/`）无感接管总览页壳、告警区、KPI 概览卡、看板服务健康卡与时间线控制栏（单一视图模型：`homeAlertsModel`/`homeKpiViewModel`/`homeSvcCardModel`/`tlCtlViewModel`/`tasksCardParts`，时间线画布经 `[data-own]` 桥接 `drawTimeline()`，离线单文件复用同源模型渲染）；主机墙默认高密度紧凑条 `hostCompactRow` 并支持一键切卡片复用唯一 `hostCard`；触屏 `:hover` 统一收进 `@media (hover: hover) and (pointer: fine)`。
+- **口径**：**GPU 竖柱阵列（组内页）与全站唯一主机卡片**：组内页 GPU 竖柱唯一走 `common.js:gpuTiles`（按卡数三档自适应柱宽）。总览首屏按 7 模块（`HOME_MOD_IDS`）经 `homeModAllowed` 解耦角色许可与数据可用性、按端形态 × 角色提供差异化默认顺序与显隐（`defaultHomePrefs`），并支持轻量分端自定义（`homePrefs:<role>:<name>:<d|m>`，任务时间线/列表与主机紧凑/卡片直接内嵌模块行、拖拽跨断点防护）与跨端关注置顶（`homePins`），安全告警框永远置顶不可隐藏；在线 `#/` 首屏后由空闲预热首优先加载 `v2-overview`（`web/src/pages/overview/`）无感接管总览页壳、告警区、KPI 概览卡、看板服务健康卡、项目与调度卡、主机概况与池水位条、记录卡、新手引导/清单卡与时间线控制栏（单一视图模型：`homeAlertsModel`/`homeKpiViewModel`/`homeSvcCardModel`/`homePoolStripModel`/`homeProjectsCardModel`/`homeHostsCardModel`/`homeOnboardModel`/`homeChecklistModel`/`homeRecCardModel`/`recCardModel`/`recCardFromModel`/`tlCtlViewModel`/`tasksCardParts`，时间线画布经 `[data-own]` 桥接 `drawTimeline()`，离线单文件复用同源模型渲染）；主机墙默认高密度紧凑条 `hostCompactRow` 并支持一键切卡片复用唯一 `hostCard`；触屏 `:hover` 统一收进 `@media (hover: hover) and (pointer: fine)`。
 
 <a id="c200"></a>
 ### 200. 看板内嵌两层使用说明、按需图文展开与抽屉返回栈
