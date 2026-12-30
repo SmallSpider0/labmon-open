@@ -3043,7 +3043,7 @@ function colabRacksSec(p, liveEntries, now) {
         const remMin = Math.max(0, Math.round(tmMin - elMin));
         guardParts.push(`<span class="colab-guard-item${tmRatio >= 0.85 ? " is-warn" : ""}" ${tip(t("colab.rack_tm_tip", {el: elMin, max: Math.round(tmMin), rem: remMin}))}>${t("colab.rack_tm_lbl", {el: `<b>${elMin}`, max: `${Math.round(tmMin)}</b>`})}</span>`);
       }
-    } else if (!wc?.result_retained && !wc?.draining && wc?.idle_since && (wc?.idle_release_s ?? p.idle_release_s) != null) {
+    } else if (!wc?.cancel_message && !wc?.result_retained && !wc?.draining && wc?.idle_since && (wc?.idle_release_s ?? p.idle_release_s) != null) {
       const limS = Number(wc.idle_release_s ?? p.idle_release_s);
       const idleS = Math.max(0, Math.round(now - Number(wc.idle_since)));
       if (limS > 0) {
@@ -3051,6 +3051,7 @@ function colabRacksSec(p, liveEntries, now) {
         guardParts.push(`<span class="colab-guard-item">${esc(t("colab.rack_idle_release", {idle: dur(idleS), rem: dur(remS)}))}</span>`);
       }
     }
+    if (wc?.cancel_message) guardParts.push(esc(wc.cancel_message));
     const guardHtml = guardParts.length ? `<div class="colab-card-guard sm num">${guardParts.join('<span class="mut">·</span>')}</div>` : "";
     const cardDrHtml = typeof colabDriveResultHtml === "function" && curJ?.drive_result ? colabDriveResultHtml(curJ, {compact: true}) : "";
     const isTransWarn = isResetting || ["launching", "start_pending", "reconcile_hold", "stopping", "releasing", "draining_release"].includes(wc?.state || "");

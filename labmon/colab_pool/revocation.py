@@ -115,7 +115,7 @@ def _revoke_member_in_tx(
             if (c_aid and c_aid in revoked_aids) or (c_sub and c_sub == target_lower):
                 grab_changed_rm = True
                 if card.get("drive_stage") == "preparing":
-                    sync.cancel_preparation(conn, pool_id, card, now, stopped=True)
+                    sync.cancel_preparation(conn, pool_id, card, now, stopped=True, vm=grab_rm["warm_cards"][name])
                     stop_targets = [target for target in stop_targets if target[2] != c_aid]
                     continue
                 _mark_card_resetting_in_tx(conn, card, hid=str(card.get("host_id") or ""), now=now)

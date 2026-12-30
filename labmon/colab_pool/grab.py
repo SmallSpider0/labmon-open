@@ -1004,6 +1004,7 @@ def next_colab_grab_due_at(now: float | None = None) -> float | None:
             _, grab = _pool_grab(row)
             if grab.get("lease_frozen") or supply_blocked(pid, cur):
                 continue
+            due_list.extend(dispatch_queue.cancel_deadlines(grab, cur))
             if dispatch_queue.pending(grab, slot_items(grab)) or any(_stale_retries(grab, cur)):
                 due_list.append(cur)
             targets = _pool_effective_targets(row, grab)
@@ -1512,7 +1513,8 @@ def handle_provider_heartbeat(
                 accepted, rec_changed = _consume_guard_events(grab, body, events, pid)
                 from . import sync
                 exchange_changed = sync.exchange(conn, pid, grab, hb_rec, body, now, assignments, events, deferred=deferred, acknowledged=acknowledged)
-                rec_changed |= bool(exchange_changed) | recovery_exchange.apply(conn, pid, grab, hb_rec, now)
+                rec_changed |= sync.cancel_exchange_result(exchange_changed, conn, pid, grab, now, events, hb_rec)
+                rec_changed |= recovery_exchange.apply(conn, pid, grab, hb_rec, now)
                 baseline_changed = _merge_inflight_baselines(grab, hb_inflight, hb_rec)
                 for gt in grab["tasks"]:
                     if gt.get("status") == "needs_reconcile":

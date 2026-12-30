@@ -167,6 +167,13 @@ def _lease_slots(items, instance_id):
             and s.get("attempt_id") and s.get("instance_id") == instance_id]
 
 
+def _cancel_guard(raw, out):
+    from ..colab_vm_isolation import cancel_guard_summary
+    proof = raw.get("cancel_guard")
+    if isinstance(proof, dict):
+        out.update(cancel_guard_summary(proof.get("launch"), proof.get("prepare"), proof.get("gen"), proof.get("cancelled")))
+
+
 def norm_pool_lease_meta(raw: object, *, nested: bool = False) -> dict | None:
     """白名单规范化 Colab 池热卡租约状态摘要（#1171 / P0-E / P1-B / P1-E）。"""
     if not isinstance(raw, dict):
@@ -178,6 +185,7 @@ def norm_pool_lease_meta(raw: object, *, nested: bool = False) -> dict | None:
     _lease_labels(raw, out)
     out.update(guard_fields(raw, lease_meta=True))
     _lease_counters(raw, out)
+    _cancel_guard(raw, out)
     if not nested and isinstance(raw.get("active_slots"), list):
         if type(raw.get("slot_protocol")) is int and raw["slot_protocol"] == 1:
             out["slot_protocol"] = 1
@@ -398,11 +406,17 @@ def _card_matches_pool_lease_identity(
     return True
 
 
+def _blocked_idle_pair(card, pl):
+    summary = pl.get("cancel_guard") or {}
+    return (idle_evidence_blocked(card) or idle_evidence_blocked(pl) or summary.get("prepare")
+            or summary.get("launch") not in (None, card.get("vm_launch_op_id")))
+
+
 def _idle_lease_matches(card, pl, session, provider):
     """首单前没有尝试身份。已跑过的卡只认本实例末次清理的原代回执。"""
     if pl.get("warm_state") != "warm_idle" or pl.get("keepalive_idle") is False or pl.get("idle_blocked"):
         return False
-    if idle_evidence_blocked(card) or idle_evidence_blocked(pl):
+    if _blocked_idle_pair(card, pl):
         return False
     # 单独升级供给端不改变旧 VM 的普通清理协议。已启用隔离的 VM 不能按旧协议降级。
     if (card.get("isolation_protocol") or pl.get("isolation_protocol")) and not (
@@ -550,7 +564,7 @@ def reset_requests_release(card):
 
 def release_permit(card, grab, now, *, idle_s=None, manual=False):
     """登记、重派、投递共用。交付和身份是前提，旧排空标志与文案均不授权。"""
-    if card_lifecycle.recovery_protected(card):
+    if any((card_lifecycle.recovery_protected(card), card_lifecycle.pending_cancel(card))):
         return None
     if (card.get("rescue_owner") or card.get("shared_slot") or card.get("identity_conflict") or stop_kind(card) == "delivery_expired"
             or result_release_decision(card, now=now) != "allow"):
@@ -563,7 +577,7 @@ def release_permit(card, grab, now, *, idle_s=None, manual=False):
         if card.get("adopted") or card.get("session_name") in grab.get("adopted_sessions", {}):
             return None
         return "orphan"
-    if card.get("slot_states") or card.get("attempt_id") or card.get("pending_job") or card.get("cancel_prepare"):
+    if card.get("slot_states") or card.get("attempt_id") or card.get("pending_job"):
         return None
     # 只有物理终点可提前结束保卡。排空和收尾缓冲均由调度端处理。
     end = _card_end(card)

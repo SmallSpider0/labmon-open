@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import secrets
+from dataclasses import dataclass
 
 from .. import store as DB
 from .. import colab_sync_receipts as SR
@@ -10,9 +11,11 @@ from ..colab_drive_sync import DriveSyncError, public_key, delivery_proof, valid
 from . import drive_plan as DP
 from ..colab_vm_guard import DRIVE_KEYS
 from .card_lifecycle import START_FIELDS
-from .guard import refresh_idle_agent, delivery_deadline, freeze_card, isolation_ready
-from .attempts import settle_stopped_in_tx, record_stage, mark_not_started, rollback_prepare, clear_reset, _enter_releasing_in_tx, _is_project_archived, _update_attempt_meta_in_tx
-from .model import (rollback_instance, stop_kind, remove_cleaned_slot, slot_items, GRAB_LAUNCH_GRACE_S, ColabPoolError, _json_loads_dict, _queue_outbox_in_tx,
+from ..state import load_json
+from . import attempts, card_lifecycle, dispatch_queue, guard, model
+from .guard import delivery_deadline, isolation_ready
+from .attempts import settle_stopped_in_tx, record_stage, mark_not_started, rollback_prepare, clear_reset, _is_project_archived, _update_attempt_meta_in_tx
+from .model import (rollback_instance, remove_cleaned_slot, slot_items, GRAB_LAUNCH_GRACE_S, ColabPoolError, _json_loads_dict, _queue_outbox_in_tx,
                     colab_pool_owner, is_pool_owned_session, _sessions_snapshot_trustworthy)
 from .pools import _is_member_in_conn
 
@@ -80,8 +83,7 @@ def _assignment_plan(conn, pid, card, stage):
         if type(origin) is not int or origin != jid or linked_id not in (None, jid) or not same_lease:
             return None, "identity_mismatch"
         if finished and card.get("compute_state") == "ended" and stage in ("finalizing", "pushing_out", "rescuing"):
-            from .leases import _card_matches_pool_lease_identity
-            if not _card_matches_pool_lease_identity(card, hid=host, iid=card["instance_id"], pl_aid=aid,
+            if not guard._card_matches_pool_lease_identity(card, hid=host, iid=card["instance_id"], pl_aid=aid,
                                                      pl_lid=card["lease_id"], pl_gen=meta.get("lease_gen"), upload=True):
                 return None, "identity_mismatch"
             if (meta.get("drive_result") or {}).get("state") in ("expired", "confirmed", "not_started"):
@@ -191,33 +193,302 @@ def _verified(conn, card, receipt, now):
     return True
 
 
-def _exchange_cancel(pid, name, card, receipts, jobs, now, grab, events):
-    append = bool(card.get("append_cancel"))
-    pending = card["append_cancel" if append else "cancel_prepare"]
-    if (not pending["vm_launch_op_id"] or pending["vm_launch_op_id"] != card.get("vm_launch_op_id")
-            or pending["instance_id"] != card.get("instance_id") or (not append and pending["lease_gen"] != card["lease_gen"]+1)):
+_REASONS = {
+    **SR.CANCEL_ERRORS,
+    "sync_unavailable": "供给端不支持撤销，等待实例确认",
+    "provider_unverified": "等待供给端核对实例",
+    "agent_unverified": "等待实例报告空闲",
+    "attempt_unverified": "待核对原任务是否启动",
+    "occupied": "仍有租约或任务",
+    "protected": "待核对结果或停机状态",
+    "release_pending": "等待停卡许可",
+}
+
+
+def cancel_message(progress):
+    reason = _REASONS.get(progress.get("last_error_code"), "等待实例确认")
+    if progress["phase"] == "attention":
+        return "撤销准备超时，" + reason
+    if progress["phase"] == "verifying":
+        return "正在复核撤销，" + reason
+    if progress["phase"] == "blocked":
+        return "撤销准备受阻，" + reason
+    return "已撤销准备，" + reason if progress.get("proof") else "正在撤销输入准备"
+
+
+def _phase(age, confirmed):
+    phase = next((key for seconds, key in reversed(dispatch_queue.CANCEL_PHASES) if age >= seconds), "pending")
+    return "cancelled" if confirmed and phase in ("pending", "verifying") else phase
+
+
+def _retry_reason(progress, now, reason, remote):
+    if not remote or progress["proof"] or reason in ("generation_changed", "identity_mismatch", "attempt_unverified"):
+        return reason
+    # 心跳只汇总退避轮次，秒级倒计时由供给端的单调时钟负责。
+    if remote["count"] > progress["retry_count"] and (not progress["retry_count"] or now >= progress["retry_at"] + 90):
+        progress.update(retry_count=remote["count"], retry_at=now + remote["delay"])
+    return remote["code"]
+
+
+def _observe(card, now, reason, remote):
+    progress = card["cancel_progress"]
+    phase = _phase(now - progress["started_at"], progress["proof"])
+    reason = _retry_reason(progress, now, reason, remote)
+    if (phase, reason) != (progress["phase"], progress["last_error_code"]):
+        progress.update(phase=phase, last_error_code=reason, last_progress_at=now)
+    if card.get("hold_from") == "cancel_prepare":
+        card["reconcile_reason"] = cancel_message(progress)
+
+
+def _remote_errors(body):
+    items = body.get("cancel_errors")
+    for item in items[:SR.LIMIT] if isinstance(items, list) else ():
+        if (isinstance(item, dict) and isinstance(item.get("code"), str) and item["code"] in SR.CANCEL_ERRORS
+                and type(item.get("count")) is int and type(item.get("delay")) is int
+                and 0 < item["count"] and 0 <= item["delay"] <= 300):
+            yield item
+
+
+def _identity_error(pid, grab, name, card, pending):
+    if (not _cancel_owned(pid, grab, name, card) or not all(pending.get(k) for k in SR.DRIVE_KEYS)
+            or any(card.get(k) != pending[k] for k in ("instance_id", "vm_launch_op_id"))):
+        return "identity_mismatch"
+    if card.get("append_cancel"):
+        if card.get("lease_id") != pending["lease_id"]:
+            return "identity_mismatch"
+    elif (card.get("hold_from"), pending["lease_gen"]) != ("cancel_prepare", (card.get("lease_gen") or 0)+1):
+        return "generation_changed"
+
+
+def _cancel_owned(pid, grab, name, card):
+    return (model.is_pool_owned_session(name, grab, pool_id=pid) and card.get("host_id")
+            and not any(card.get(k) for k in ("missing_count", "identity_conflict", "orphan")))
+
+
+def _unexecuted(conn, pid, card, pending):
+    row = conn.execute(
+        "SELECT meta_json FROM colab_attempts WHERE pool_id=? AND attempt_id=? AND host_id=? AND instance_id=? "
+        "AND status IN ('failed','killed') AND end_ts=start_ts",
+        (pid, pending["attempt_id"], card["host_id"], pending["instance_id"])).fetchone()
+    meta = model._json_loads_dict(row[0]) if row else {}
+    return (meta.get("origin_lease_id") == pending["lease_id"] and meta.get("origin_job_id") == pending["job_id"]
+            and meta.get("lease_gen") == pending["lease_gen"] and (meta.get("drive_result") or {}).get("state") == "not_started")
+
+
+def _current_report(rec, source):
+    if not isinstance(rec, dict):
         return False
-    if any(r["state"] == "prepare_cancelled" and SR.matches(r, pending) for r in receipts):
-        if append:
+    return source is None or all(source.get(k) == rec.get(k) for k in ("instance_id", "pool_lease", "last_seen"))
+
+
+def _agent_record(pid, card, now, source):
+    from .. import agent, ephemeral
+    hid, iid = card["host_id"], card["instance_id"]
+    rec = load_json(ephemeral._file(hid), {})
+    if not _current_report(rec, source):
+        return {}
+    seen = rec.get("last_seen", 0)
+    if (rec.get("colab_pool") != pid or rec.get("instance_id") != iid or rec.get("host_id") != hid
+            or seen <= max(card["cancel_progress"]["agent_last_seen_at_start"], card.get("channel_lost_at") or 0) or now-seen > agent.AGENT_STALE_S
+            or guard._online_pool_agent_host(hid, iid, t=now) is None):
+        return {}
+    return rec
+
+
+def _agent_proof(rec, pending):
+    pl = rec.get("pool_lease") or {}
+    proof = pl.get("cancel_guard") or {}
+    return (not pl.get("stale") and pl.get("pool_id") == rec.get("colab_pool")
+            and pl.get("instance_id") == pending["instance_id"] and pl.get("guard_version") == 1
+            and proof.get("launch") == pending["vm_launch_op_id"] and proof.get("prepare") != pending["attempt_id"]
+            and proof.get("cancelled", {}).get(pending["attempt_id"]) == pending["lease_gen"])
+
+
+def _idle_candidate(card, rec):
+    idle = card_lifecycle.cancel_idle_projection(card)
+    idle["warm_agent_ready"] = True
+    pl = rec.get("pool_lease") or {}
+    # 存量撤销卡曾丢失清理尝试号。只按本实例同租约同代清理回报补回，仍须通过空卡复核。
+    if (not idle.get("cleaned_attempt_id") and idle.get("lease_id") and pl.get("stage") == "cleaned"
+            and all(pl.get(k) == idle[k] for k in ("lease_id", "lease_gen"))):
+        idle["cleaned_attempt_id"] = pl.get("attempt_id")
+    return idle
+
+
+def _finish_cancel(review, name, card, idle):
+    release = card.get("release_after_cancel")
+    if release:
+        if model.stop_kind(card) != "manual":
+            return "release_pending"
+        reason = card.get("release_reason") or "准备期间取消并释卡"
+        if not attempts._enter_releasing_in_tx(review.pid, model.colab_pool_owner(review.pid), name, idle,
+                                               review.grab, review.now, reason=reason, events=review.events, manual=True):
+            return "release_pending"
+    elif card.get("hold_after_cancel") or idle.get("start_fail_count", 0) >= 3:
+        guard.freeze_card(idle, "start_failed", "热卡连续启动失败，待核对环境")
+    else:
+        idle["idle_since"] = idle.get("idle_since") or review.now
+    card.clear()
+    card.update(idle)
+
+
+@dataclass
+class _CancelReview:
+    conn: object
+    pid: str
+    grab: dict
+    now: float
+    events: list
+    provider: dict
+    live: dict
+    occupied: set
+    source: dict | None
+    receipts: list
+    jobs: list | None
+    deferred: set | None
+    errors: list
+
+    def _provider_error(self, name, card):
+        session = self.live.get(name)
+        if not session or model.session_conflict(card, session) or self.provider.get("inflight_ops"):
+            return "provider_unverified"
+        base = card["cancel_progress"]["provider_baseline"]
+        if model._has_provider_baseline(base) and not model._is_sample_after_provider_baseline(
+                base, **model._norm_provider_baseline(self.provider)):
+            return "provider_unverified"
+        if session.get("local_busy") is not False or session.get("guard_state") != "idle":
+            return "prepare_active"
+
+    def _can_transition(self, card, idle):
+        if card.get("state") == "warm_idle" and card.get("append_cancel"):
+            return card_lifecycle.card_eligibility(idle, now=self.now).outcome == "releasable"
+        return card_lifecycle.transition(card, "prepare_cancelled", now=self.now,
+                                         evidence=dict(idle_verified=True, cancel_verified=True)).allowed
+
+    def _settle(self, name, card, rec):
+        if card.get("append_cancel") and card.get("attempt_id") and not card.get("release_after_cancel"):
+            # 邻槽仍在，撤去追加门禁不改变整机状态或当前槽的租约。
             card.pop("append_cancel")
-            if not card.get("release_after_cancel") and not card.get("hold_after_cancel"):
-                return True
-        for key in ("hold_from", "reconcile_reason", "cancel_prepare"):
-            card.pop(key, None)
-        if card.pop("hold_after_cancel", False):
-            freeze_card(card, "start_failed", "热卡连续启动失败，待核对环境")
-        elif card.pop("release_after_cancel", False) and stop_kind(card) == "manual":
-            _enter_releasing_in_tx(pid, colab_pool_owner(pid), name, card, grab, now,
-                                   reason=card.pop("release_reason"), events=events if events is not None else [])
-        else:
-            card.pop("release_reason", None)
-            card.update(state="warm_idle", idle_since=now)
-            refresh_idle_agent(card, now)
-        return True
-    jobs.append(dict(pending, pool_id=pid, mode="auto", drive_stage="cancel_prepare", session_name=name,
-                     previous_gen=pending["lease_gen"]-1, append_slot=append, shared_slot=append, endpoint=card.get("endpoint"),
-                     origin_op_id=card.get("origin_op_id"), adopted=card.get("adopted"), attach_by=card.get("attach_by")))
-    return False
+            card.pop("cancel_progress")
+            return
+        if error := self._provider_error(name, card):
+            return error
+        if self.occupied.intersection((card["host_id"], card["instance_id"])):
+            return "occupied"
+        idle = _idle_candidate(card, rec)
+        if not rec or not guard._idle_hold_ready(idle, rec, self.live[name], self.provider, self.occupied, self.now, dispatch=False):
+            return "agent_unverified"
+        if not self._can_transition(card, idle):
+            return "protected"
+        return _finish_cancel(self, name, card, idle)
+
+    def _exchange_cancel(self, name, card, pending):
+        error = _identity_error(self.pid, self.grab, name, card, pending)
+        if not error:
+            error = self._verification_error(name, card, pending)
+        if error:
+            self._defer(pending)
+            return error
+        progress = card["cancel_progress"]
+        rec = _agent_record(self.pid, card, self.now, self.source)
+        if progress["proof"] != pending:
+            if not self._confirmed(rec, pending):
+                return self._resend(name, card, pending)
+            progress.update(proof=dict(pending), acknowledged_at=self.now, last_progress_at=self.now)
+        return self._settle(name, card, rec)
+
+    def _defer(self, pending):
+        if self.deferred is not None:
+            self.deferred.add(pending.get("attempt_id"))
+
+    def _verification_error(self, name, card, pending):
+        session = self.live.get(name)
+        if session and (model.session_conflict(card, session) or session.get("host_id") not in (None, card["host_id"])):
+            return "identity_mismatch"
+        if not _unexecuted(self.conn, self.pid, card, pending):
+            return "attempt_unverified"
+
+    def _confirmed(self, rec, pending):
+        return _agent_proof(rec, pending) or any(
+            r["state"] == "prepare_cancelled" and SR.matches(r, pending) for r in self.receipts)
+
+    def _resend(self, name, card, pending):
+        if self.provider.get("sync_protocol") != 1:
+            return "sync_unavailable"
+        if self.jobs is not None:
+            append = bool(card.get("append_cancel"))
+            self.jobs.append(dict(pending, pool_id=self.pid, mode="auto", drive_stage="cancel_prepare", session_name=name,
+                                  previous_gen=pending["lease_gen"]-1, append_slot=append, shared_slot=append,
+                                  **{k: card.get(k) for k in ("endpoint", "origin_op_id", "adopted", "attach_by")}))
+        for receipt in self.receipts:
+            if receipt["state"] == "prepare_cancelled" and receipt["attempt_id"] == pending["attempt_id"]:
+                self._defer(pending)
+                return "generation_changed" if receipt.get("lease_gen") != pending["lease_gen"] else "identity_mismatch"
+        if not self.live:
+            return "provider_unverified"
+        code = card["cancel_progress"]["last_error_code"]
+        return code if code in SR.CANCEL_ERRORS else None
+
+    def apply(self, name, card):
+        pending = card_lifecycle.pending_cancel(card)
+        before = dict(card, cancel_progress=dict(card.get("cancel_progress") or {}))
+        if not card.get("cancel_progress"):
+            card["cancel_progress"] = self._legacy_progress(card, pending)
+        reason = self._exchange_cancel(name, card, pending)
+        if "cancel_progress" in card:
+            remote = next((e for e in self.errors if e.get("attempt_id") == pending.get("attempt_id")
+                           and e.get("lease_gen") == pending.get("lease_gen")), None)
+            _observe(card, self.now, reason, remote)
+            self._warn_once(card["cancel_progress"])
+        return before != card
+
+    def _legacy_progress(self, card, pending):
+        # 旧卡没有撤销起点。空闲可能早于预约数小时，按未执行回执的看板时间续算。
+        row = self.conn.execute("SELECT meta_json FROM colab_attempts WHERE pool_id=? AND attempt_id=?",
+                                (self.pid, pending.get("attempt_id"))).fetchone()
+        meta = model._json_loads_dict(row[0]) if row else {}
+        ts = (meta.get("drive_result") or {}).get("updated_at")
+        return attempts.cancel_baseline(card, self.pid, ts if type(ts) in (float, int) and 0 < ts <= self.now else self.now)
+
+    def _warn_once(self, progress):
+        if progress["phase"] == "attention" and not progress["warned"]:
+            progress["warned"] = True
+            self.events.append(dict(kind="grab", host=self.pid, msg=cancel_message(progress)))
+
+
+def _cancel_sessions(pid, grab, now, provider):
+    from .. import agent
+    status = agent.provider_status(pid, t=now, strict_read=True) if provider is None else dict(provider)
+    status.setdefault("online", True)
+    status.setdefault("pool_id", pid)
+    live = model.reconciled_sessions(status, grab["warm_cards"])
+    if status["pool_id"] != pid or model.session_changes_blocked(status, grab, pid) or not model.web_sample_ready(pid, grab, status):
+        live = {}
+    return status, live or {}
+
+
+def reconcile_cancellations(conn, pid, grab, now, events, *, source=None, provider=None, receipts=(), jobs=None, deferred=None, body=None):
+    """只在原写事务内调用。心跳、巡检和实例回报共用同一入口。"""
+    candidates = [(name, c) for name, c in grab["warm_cards"].items()
+                  if card_lifecycle.pending_cancel(c)
+                  and (source is None or source.get("host_id") == c.get("host_id"))]
+    if not candidates or grab.get("lease_frozen"):
+        return False
+    status, live = _cancel_sessions(pid, grab, now, provider)
+    review = _CancelReview(conn, pid, grab, now, events if events is not None else [], status, live,
+                           guard._occupied_identities(conn, pid), source, list(receipts), jobs,
+                           deferred, list(_remote_errors(body or {})))
+    changed = False
+    for name, card in candidates:
+        changed |= review.apply(name, card)
+    return changed
+
+
+def cancel_exchange_result(changed, conn, pid, grab, now, events, provider):
+    """旧端不交换同步计划，仍核验实例证明，不能把跳过交换当作回执授权。"""
+    if changed is None:
+        return reconcile_cancellations(conn, pid, grab, now, events, provider=provider)
+    return changed
 
 
 def _revoke_delivery(conn, pid, card, hb, jobs):
@@ -248,13 +519,22 @@ def _revoke_delivery(conn, pid, card, hb, jobs):
     return changed
 
 
-def _settled(item, plan):
+def _cancel_identities(grab):
+    # 同批可能既有旧回执又有正确回执，结转会移除卡上的原身份。
+    rows = (card_lifecycle.pending_cancel(c) for c in grab["warm_cards"].values())
+    return {row["attempt_id"]: row for row in rows if row and row.get("attempt_id")}
+
+
+def _settled(item, plan, cancellations):
+    if item["state"] == "prepare_cancelled":
+        target = cancellations.get(item["attempt_id"])
+        return not target or (not plan and SR.matches(item, target))
     if not plan or not SR.matches(item, plan) or plan.get("drive_stage") == "revoke":
         return True
     if item["state"] == "verified":
         return valid_delivery(item) and plan.get("verified") == delivery_proof(
             item["folder_id"], item["generation"], item["final_gen"])
-    return plan.get("drive_stage") != ("cancel_prepare" if item["state"] == "prepare_cancelled" else "preparing")
+    return plan.get("drive_stage") != "preparing"
 
 
 def exchange(conn, pid, grab, hb, body, now, jobs, events=None, *, deferred=None, acknowledged=None):
@@ -279,11 +559,9 @@ def exchange(conn, pid, grab, hb, body, now, jobs, events=None, *, deferred=None
     shares = DP.bindings(conn, pid) if sync_ready else None
     batch = SR.batch(body.get("sync_receipts"))
     receipts = [item for _, item in batch]
-    changed = False
-    for name, vm in grab["warm_cards"].items():
-        if (vm.get("append_cancel") and is_pool_owned_session(name, grab, pool_id=pid)
-                and not vm.get("missing_count") and not vm.get("identity_conflict")):
-            changed |= _exchange_cancel(pid, name, vm, receipts, jobs, now, grab, events)
+    cancellations = _cancel_identities(grab)
+    changed = reconcile_cancellations(conn, pid, grab, now, events, provider=hb, receipts=receipts,
+                                     jobs=jobs, deferred=deferred, body=body)
     for name, card in slot_items(grab):
         vm = grab["warm_cards"][name]
         if not is_pool_owned_session(name, grab, pool_id=pid) or vm.get("missing_count") or vm.get("identity_conflict"):
@@ -291,9 +569,7 @@ def exchange(conn, pid, grab, hb, body, now, jobs, events=None, *, deferred=None
                 if pending and pending.get("attempt_id"):
                     deferred.add(pending["attempt_id"])
             continue
-        if card["state"] == "reconcile_hold" and card.get("hold_from") == "cancel_prepare":
-            if card.get("cancel_prepare") and not card.get("identity_conflict"):
-                changed |= _exchange_cancel(pid, name, card, receipts, jobs, now, grab, events)
+        if card.get("hold_from") == "cancel_prepare":
             continue
         if card.get("drive_stage") == "expired":
             changed |= _revoke_delivery(conn, pid, card, hb, jobs)
@@ -338,30 +614,34 @@ def exchange(conn, pid, grab, hb, body, now, jobs, events=None, *, deferred=None
         plans = {job["attempt_id"]: job for job in jobs}
         for index, item in batch:
             aid = item["attempt_id"]
-            if aid not in deferred and _settled(item, plans.get(aid)):
+            if aid not in deferred and _settled(item, plans.get(aid), cancellations):
                 acknowledged.append(index)
     return changed
 
 
+def _cancel_hot(conn, pid, card, vm, now, stopped, msg):
+    from .attempts import _record_attempt_finish_in_tx
+    aid = card["attempt_id"]
+    # 撤权已误写重置代次时，先还原准备预约的代次。
+    if card.get("reset_attempt_id") == aid and card.get("reset_gen") == card["lease_gen"]:
+        card["lease_gen"] -= 1
+        clear_reset(card)
+    from .billing import record_compute_end
+    record_compute_end(conn, aid, now, unexecuted=True)
+    _record_attempt_finish_in_tx(conn, aid, status="killed" if stopped else "failed",
+                                 rc=143 if stopped else 125, last_line=msg, now=now)
+
+    mark_not_started(conn, card, now)
+    rollback_prepare(card, vm=vm, pid=pid, now=now)
+
+
 def cancel_preparation(conn, pid, card, now, *, stopped=False, vm=None):
     """尚未投递启动。结束本次预约，恢复物理实例原代次，不向上一单发 reset。"""
-    from .attempts import _record_attempt_finish_in_tx
     msg = "启动前已取消" if stopped else "输入准备失败或超时，请检查授权、目录绑定与项目包"
     hot = card["state"] != "launching"
     if hot:
-        aid = card["attempt_id"]
-        # 撤权已误写重置代次时，先还原准备预约的代次。
-        if card.get("reset_attempt_id") == aid and card.get("reset_gen") == card["lease_gen"]:
-            card["lease_gen"] -= 1
-            clear_reset(card)
-        from .billing import record_compute_end
-        record_compute_end(conn, aid, now, unexecuted=True)
-        _record_attempt_finish_in_tx(conn, aid, status="killed" if stopped else "failed",
-                                     rc=143 if stopped else 125, last_line=msg, now=now)
-
-        mark_not_started(conn, card, now)
-        rollback_prepare(card, vm=vm)
-        if vm is not None:
+        _cancel_hot(conn, pid, card, vm, now, stopped, msg)
+        if vm is not None and vm is not card:
             remove_cleaned_slot(vm, card)
             DB.colab_bump_gen(conn, pool_id=pid)
             return
@@ -378,7 +658,7 @@ def cancel_preparation(conn, pid, card, now, *, stopped=False, vm=None):
     if not hot:
         rollback_instance(card)
         card["state"] = "warm_idle"
-    card.update(job_id=None, attempt_id=None, idle_since=now, result_state="not_required",
+    card.update(job_id=None, attempt_id=None, idle_since=card.get("idle_since") or now, result_state="not_required",
                 last_launch_error=msg, warm_agent_ready=False)
     DB.colab_bump_gen(conn, pool_id=pid)
 

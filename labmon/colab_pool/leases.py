@@ -16,8 +16,8 @@ from .. import util
 from ..records import log_events
 
 from . import drive_plan as DP
-from .card_lifecycle import START_FIELDS, transition
-from . import dispatch_queue, recovery
+from .card_lifecycle import START_FIELDS, pending_cancel, transition
+from . import dispatch_queue, recovery, sync
 from .slot_reap import (
     LeaseBatch, cleaned_slot_replay, completed_acks, lease_reports as _lease_reports,
     lease_snapshot, remember_completion, safe_failure as _safe_failure,
@@ -273,7 +273,7 @@ def _recheck_warm_job(conn, pid, grab, card, jid, now, board_jobs, history, cont
 def _cold_launch_allowed(conn, pid, grab, card, provider, now):
     if grab.get("lease_frozen") or not (provider["online"] and provider["reconciled"]) or card.get("recovery"):
         return False
-    if card.get("state") != "warm_idle" or card.get("attempt_id"):
+    if card.get("state") != "warm_idle" or any(map(card.get, ("attempt_id", "cancel_prepare", "append_cancel"))):
         return False
     if not had_idle_agent(card):
         name = card["session_name"]
@@ -1004,6 +1004,8 @@ def on_ephemeral_agent_synced(rec: Mapping[str, Any], *, t: float | None = None)
                 if report and report.get("instance_id", iid) == iid:
                     lease_reconcile = _reconcile_slot_in_tx(conn, batch, pid, hid, iid, report, now, rec.get("drained"),
                                                              ordinary=report is pl and rec.get("state") == "online")
+            batch.cancel_changed = sync.reconcile_cancellations(conn, pid, grab, now, events, source=dict(rec, pool_lease=lease_snapshot(pl)))
+            batch.changed |= batch.cancel_changed
             acks = completed_acks(conn, pid, hid, iid, pl)
     if frozen_blocked:
         if events:
@@ -1239,12 +1241,12 @@ def settle_start_stop(conn, pid, grab, name, slot, now, events, *, release=False
     if first and failure is not None:
         count = vm["start_fail_count"] = int(vm.get("start_fail_count") or 0) + 1
         if count >= 3 and not release:
-            if vm.get("cancel_prepare") or vm.get("append_cancel"):
+            if pending_cancel(vm):
                 vm["hold_after_cancel"] = True
             else:
                 freeze_card(vm, "start_failed", f"热卡连续 {count} 次启动租约失败，待核对环境")
     if release:
-        if vm.get("cancel_prepare") or vm.get("append_cancel"):
+        if pending_cancel(vm):
             vm.update(state="reconcile_hold", hold_from="cancel_prepare", release_after_cancel=True, release_reason=reason)
         else:
             _enter_releasing_in_tx(pid, colab_pool_owner(pid), name, vm, grab, now, reason=reason, events=events)
@@ -1507,6 +1509,9 @@ def _reconcile_pool_lease_sync(
 
 
 def _after_lease_batch(batch, pid, hid, iid, now):
+    if batch.cancel_changed:
+        from .. import fleetgrab
+        fleetgrab.notify_grab_wake()
     if batch.handoff_op:
         from .. import ephemeral
         ephemeral.finish_handoff(batch.handoff_op)
@@ -1916,7 +1921,7 @@ def _reserve_start(card, payload, now, job=None):
     binding = dict(gen=payload["gen"], append=bool(payload.get("append_slot")),
                    est_min=job.get("est_min"), cut_min=job.get("cut_min"))
     if not binding["append"]:
-        binding["previous"] = dict(lease_id=card.get("lease_id"), lease_gen=card.get("lease_gen") or 0,
+        binding["previous"] = dict(idle_since=card.get("idle_since"), lease_id=card.get("lease_id"), lease_gen=card.get("lease_gen") or 0,
                                    cleaned_attempt_id=card.get("cleaned_attempt_id"))
     card.pop("cleaned_attempt_id", None)
     card.update(state="start_pending", start_requests={},
@@ -1959,7 +1964,7 @@ def _reserve_online_warm_card_reuse_in_tx(
         return {"bound": False, "reason": "热卡归属尚未确认"}
     if supply_blocked(pid, now) or result_release_decision(card, now=now) != "allow" or _vm_stopping(card):
         return {"bound": False, "reason": "供给端或结果尚未完成核对"}
-    if card.get("state") != "warm_idle" or card.get("append_cancel"):
+    if card.get("state") != "warm_idle" or pending_cancel(card):
         return {"bound": False, "reason": f"热卡当前状态为 {card.get('state')}"}
     hid = str(card.get("host_id") or "").strip()
     iid = str(card.get("instance_id") or (ep_host.get("instance_id") if ep_host else "") or "").strip() or None

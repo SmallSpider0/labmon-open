@@ -1452,7 +1452,7 @@ class SlotLifecycle(_SlotFixture, MediumTest):
 
     def test_prepared_append_cancel_after_first_exits(self):
         from labmon.colab_pool import sync
-        from tests.test_colab_auto_sync import _cancel_client
+        from tests.test_colab_auto_sync import _cancel_client, cancel_idle_sample
         self.change_card(lambda db, state, vm: vm.update(vm_launch_op_id="launch"))
         plan = dict(mode="auto", version=1, relative_dir="demo", binding_id="key", binding_generation=1, pull=True)
         with patch.object(leases.DP, "plan_for", return_value=plan):
@@ -1469,10 +1469,12 @@ class SlotLifecycle(_SlotFixture, MediumTest):
         vm = guard.read_guard_state(root)
         vm.update(cleaned=True, compute_state="ended", guard_state="idle", lease_gen=2)
         guard.publish_guard_state(root, vm)
+        self.change_card(lambda db, state, card: card.update(guard_version=1, sync_protocol=1, guard_state="idle", result_state="not_required"))
+        hb = cancel_idle_sample(self.pid, self.card_from_disk(), self.now+70)
         def exchange(receipts):
             jobs = []
             self.change_card(lambda db, state, card: sync.exchange(
-                db, self.pid, state, dict(sync_protocol=1), dict(sync_receipts=receipts), self.now+70, jobs))
+                db, self.pid, state, hb, dict(sync_receipts=receipts), self.now+70, jobs))
             return jobs
         job, = exchange([])
         host, cancel = _cancel_client(self, job, root)
@@ -1831,10 +1833,13 @@ class SlotLifecycle(_SlotFixture, MediumTest):
         self.assertTrue(vm["release_after_cancel"])
         ack = dict(vm["append_cancel"], state="prepare_cancelled")
         def exchange(db, state, card):
+            from tests.test_colab_auto_sync import cancel_idle_sample
+            card.update(guard_version=1, sync_protocol=1, guard_state="idle", result_state="not_required")
+            hb = cancel_idle_sample(self.pid, card, self.now+71)
             jobs = []
-            self.assertFalse(sync.exchange(db, self.pid, state, dict(sync_protocol=1), {}, self.now+71, jobs))
+            self.assertFalse(sync.exchange(db, self.pid, state, hb, {}, self.now+71, jobs))
             self.assertEqual(len(jobs), 1)
-            sync.exchange(db, self.pid, state, dict(sync_protocol=1), dict(sync_receipts=[ack]), self.now+72, [])
+            sync.exchange(db, self.pid, state, hb, dict(sync_receipts=[ack]), self.now+72, [])
             self.assertEqual(card["state"], "releasing")
             self.assertNotIn("append_cancel", card)
             self.assertEqual(model.project_vm_identity(card)["attempt_id"], self.aid)

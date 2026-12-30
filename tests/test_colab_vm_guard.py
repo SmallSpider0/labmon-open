@@ -65,6 +65,60 @@ class VmTest(MediumTest):
         aliases.start()
         self.addCleanup(aliases.stop)
 
+    def test_cancel_guard_respects_writer_live_slot_generation_and_marker(self):
+        root = self.root/"guards"/"vm"
+        root.mkdir(parents=True)
+        vm = dict(self.state, cleaned=True, guard_state="idle", compute_state="ended",
+                  prepare="old", prepare_gen=2, prepare_until=50)
+        guard.publish_guard_state(root, vm)
+        req = dict(vm, drive_action="cancel_prepare", cancel_attempt_id="target", next_gen=2)
+        report = {}
+        self.assertFalse(guard.update_control(root, req, 49, report=report))
+        self.assertEqual(report["reject_code"], "other_prepare")
+        with guard._drive_lock(root, "vm") as acquired:
+            self.assertTrue(acquired)
+            self.assertFalse(guard.update_control(root, req, 51, report=report))
+            self.assertEqual(report["reject_code"], "drive_writer_busy")
+        marker = self.root/"leases"/"old"/"public.json"
+        marker.parent.mkdir(parents=True)
+        marker.write_text(json.dumps(dict(attempt_id="old", lease_gen=3)))
+        self.assertFalse(guard.update_control(root, req, 52, report=report))
+        self.assertEqual(report["reject_code"], "identity_mismatch")
+        self.assertEqual(guard.read_guard_state(root), vm)
+        marker.write_text(json.dumps(dict(attempt_id="old", lease_gen=2)))
+        self.assertTrue(guard.update_control(root, req, 53))
+        self.assertFalse(marker.exists())
+        self.assertTrue(guard.update_control(root, req, 54))
+        for aid in ("old", "target"):
+            self.assertFalse(guard.update_control(root, dict(vm, prepare=aid, next_gen=2), 55))
+        state = guard.read_guard_state(root)
+        self.assertEqual(state["cancelled_prepares"], dict(old=2, target=2))
+        state.update(prepare="a", prepare_gen=3, prepare_until=2)
+        guard.publish_guard_state(root, state)
+        self.assertFalse(guard.update_control(root, dict(req, append_slot=True, cancel_attempt_id="new"), 60, report=report))
+        self.assertEqual(report["reject_code"], "prepare_active")
+        self.assertEqual(guard.read_guard_state(root), state)
+
+    def test_legacy_cancel_needs_fresh_lock_and_report_is_bounded(self):
+        root = self.root/"guards"/"vm"
+        root.mkdir(parents=True)
+        vm = dict(self.state, cleaned=True, guard_state="idle", compute_state="ended",
+                  cancelled_prepares=["previous", "target"])
+        guard.publish_guard_state(root, vm)
+        request = dict(vm, drive_action="cancel_prepare", cancel_attempt_id="target", next_gen=2)
+        with guard._drive_lock(root, "vm") as acquired:
+            self.assertTrue(acquired)
+            self.assertFalse(guard.update_control(root, request, 50))
+        self.assertEqual(guard.read_guard_state(root), vm)
+        self.assertTrue(guard.update_control(root, request, 51))
+        state = guard.read_guard_state(root)
+        self.assertEqual(state["cancelled_prepares"], {"previous": None, "target": 2})
+        for n in range(6):
+            state["cancelled_prepares"][str(n)] = 2
+        report = guard.guard_report(state, 52)["cancel_guard"]
+        self.assertEqual(report["cancelled"], {str(n): 2 for n in range(2, 6)})
+        self.assertEqual(set(report), {"launch", "prepare", "gen", "cancelled"})
+
     def test_recovery_excludes_release_under_guard_lock(self):
         for flag in ("recovery", "recovery_keep"):
             state = dict(self.state, **{flag: True})

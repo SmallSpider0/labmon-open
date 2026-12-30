@@ -1270,6 +1270,10 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         lambda c, rt: (FEATURE_NEEDS["colab_runtime_guard"].check(c, rt) if rt and rt.isolation_ready
                        else (False, _cap_notice("unsup_colab_result_isolation"))),
     ),
+    "colab_prepare_cancel": FeatureSpec(
+        "Colab 输入准备撤销", "受管实例可随租约回报原代撤销记录",
+        lambda c, rt: FEATURE_NEEDS["colab_runtime_guard"].check(c, rt),
+    ),
     "colab_runtime_guard": FeatureSpec(
         "Colab 池独立看门狗",
         "托管实例按租约代次保护结果并限时释放，实际启用以实例上报为准",

@@ -1367,6 +1367,8 @@
   "feat_colab_agent_recovery_desc": "Reconnect a managed instance to reconcile its original lease when both endpoints support recovery",
   "feat_colab_result_isolation_label": "Colab output isolation",
   "feat_colab_result_isolation_desc": "Reuse with retained local outputs requires isolation support from both the provider and instance",
+  "feat_colab_prepare_cancel_label": "Colab input cancellation",
+  "feat_colab_prepare_cancel_desc": "Managed runtimes report cancellations for the original lease generation",
   "feat_colab_runtime_guard_label": "Colab watchdog",
   "feat_colab_runtime_guard_desc": "Managed instances protect outputs per lease generation and release within time limits when reported",
   "feat_colab_warm_reuse_label": "Colab warm-card reuse",

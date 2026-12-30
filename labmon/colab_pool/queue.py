@@ -993,7 +993,7 @@ def _prepare_card_stop_in_tx(
                 return lease_id, 0, card.get("state") == "releasing"
             if card.get("drive_stage") == "preparing" and card.get("state") == "start_pending":
                 from .sync import cancel_preparation
-                cancel_preparation(conn, target.pid, card, now, stopped=True)
+                cancel_preparation(conn, target.pid, card, now, stopped=True, vm=grab["warm_cards"][sname])
                 if release:
                     card.update(release_after_cancel=True, release_reason="准备期间取消并释卡")
                 _save_grab_in_tx(conn, target.pid, pstate, grab, now)

@@ -1367,6 +1367,12 @@ def _card_rescue_summary(c: Mapping[str, Any], st: str, cur_now: float) -> dict[
     return {"rescuing": True, **({"rescue_eta": eta} if eta is not None else {})}
 
 
+def _cancel_preview(card):
+    from .sync import cancel_message
+    progress = card.get("cancel_progress")
+    return {"cancel_message": cancel_message(progress)} if progress else {}
+
+
 def _pool_warm_cards_preview(
     conn: sqlite3.Connection | None,
     pid: str,
@@ -1490,6 +1496,7 @@ def _pool_warm_cards_preview(
             "accel": accel_s,
             "high_mem": bool(c.get("high_mem")),
             "state": st,
+            **_cancel_preview(c),
             "card_deadline": card_deadline(c), "draining": draining(c, cur_now),
             "reuse_count": rc_val,
             **_slot_summary(c, att_by_id),
@@ -2522,6 +2529,12 @@ def _fold_grab_history(grab):
     return history
 
 
+def _cancel_summary(card):
+    card.update(_cancel_preview(card))
+    for key in ("cancel_progress", "cancel_prepare", "append_cancel", "cancel_guard"):
+        card.pop(key, None)
+
+
 def _hide_other_jobs(cards: list[dict[str, Any]], grab: Mapping[str, Any], viewer: str,
                      attempts: Mapping[str, Mapping[str, Any]] | None = None,
                      *, hide_others: bool = True, provider: bool = False) -> None:
@@ -2540,12 +2553,13 @@ def _hide_other_jobs(cards: list[dict[str, Any]], grab: Mapping[str, Any], viewe
             if conflict:
                 task["last_note"] = _SHARED_CONFLICT_NOTE
     for card in cards:
+        _cancel_summary(card)
         submitter = _card_submitter(card, attempts)
         if submitter:
             card["submitted_by"] = submitter
         for item in [card, *card.get("slots", [])]:
             for key in (() if provider else (*RESCUE_KEYS, "endpoint", "release_alerted", "last_stop_error", "origin_op_id", "guard_state", "result_state", "guard_version",
-                        "drive_stage", "drive_verified", "sync_mode", "delivery_until", "cancel_prepare", "append_cancel",
+                        "drive_stage", "drive_verified", "sync_mode", "delivery_until", "cancel_prepare", "append_cancel", "cancel_progress", "cancel_guard",
                         "start_op_payload", "start_requests", "start_binding", "pending_job", "cleaned_attempt_id",
                         "last_cleanup", "previous_lease_id", "vm_init_attempt_id", "prepared_launch", "launch_claimed", "sync_protocol", "isolation_protocol", "isolation_gen", "rescue_owner")):
                 item.pop(key, None)

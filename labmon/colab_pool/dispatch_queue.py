@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from ..state import state_dir
 
 
+CANCEL_PHASES = ((180, "verifying"), (300, "blocked"), (600, "attention"))
 _active = set()
 _lock = threading.Lock()
 _failures = OrderedDict()
@@ -46,6 +47,17 @@ def claim(pid, host_id):
         if acquired:
             with _lock:
                 _active.remove(key)
+
+
+def cancel_deadlines(grab, now):
+    """只为尚未跨过的诊断阈值设闹钟。重投随心跳，过期不反复返回当前时刻。"""
+    for card in grab["warm_cards"].values():
+        progress = card.get("cancel_progress")
+        if not progress:
+            continue
+        for sec, _ in CANCEL_PHASES:
+            if progress["started_at"] + sec > now:
+                yield progress["started_at"] + sec
 
 
 def pending(grab, slots):

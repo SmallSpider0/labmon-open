@@ -988,39 +988,6 @@ class TestCli(LargeTest):
         self.assertEqual(sig_calls[0], 1)
 
 
-def _relay_board(case):
-    """无法监听回环端口时用本机套接字对，保留真实 HTTP 客户端、服务端和鉴权。"""
-    import http.client
-    import socket
-    from labmon import serve
-    try:
-        return FX.board(case, scopes=("read", "project"), name="boss", role="admin")
-    except PermissionError as exc:
-        if exc.errno not in (1, 13):
-            raise
-    # FX.board 已准备临时配置、账号与服务清理。只替换连接建立方式。
-    class LocalBoard(serve.Server):
-        def server_bind(self):
-            pass
-
-        def server_activate(self):
-            pass
-
-    server = LocalBoard(("127.0.0.1", 18080))
-    server.daemon_threads = False
-    case.addCleanup(server.server_close)
-    Path(os.environ["LABMON_CLIENT"]).write_text('[[servers]]\nurl = "http://127.0.0.1:18080"\n')
-
-    def connect(conn):
-        case.assertEqual((conn.host, conn.port), server.server_address)
-        conn.sock, peer = socket.socketpair()
-        conn.sock.settimeout(conn.timeout)
-        server.process_request(peer, ("127.0.0.1", 0))
-
-    case.enterContext(mock.patch.object(http.client.HTTPConnection, "connect", connect))
-    return server
-
-
 @unittest.skipIf(sys.platform == "win32", "依赖 POSIX 信号与 /proc 进程探测")
 class TestRelayEndToEndBoard(LargeTest):
     """真实临时看板（FX.board）+ 本机 python 充当远端 kernel：中继经 client.call 上报、收尾与远程 stop。"""
@@ -1032,7 +999,7 @@ class TestRelayEndToEndBoard(LargeTest):
                                            "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off"})
         env.start()
         self.addCleanup(env.stop)
-        self.srv = _relay_board(self)
+        self.srv = FX.board(self, scopes=("read", "project"), name="boss", role="admin")
         PJ.put_config("proj-a", 'id = "proj-a"\ntitle = "内网项目"\n', {}, None, owner="boss")
         self.srv.sync()
         self.td = Path(td.name)

@@ -14,6 +14,7 @@ class LeaseBatch:
     owner: str
     idle_s: int
     changed: bool = False
+    cancel_changed: bool = False
     flush: bool = False
     handoff_op: str | None = None
     binding: dict[str, Any] | None = None

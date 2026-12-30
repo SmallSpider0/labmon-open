@@ -262,6 +262,11 @@ const LABMON_WEB_META = {
       "label": "Colab 未交付产物隔离"
     },
     {
+      "desc": "受管实例可随租约回报原代撤销记录",
+      "k": "colab_prepare_cancel",
+      "label": "Colab 输入准备撤销"
+    },
+    {
       "desc": "托管实例按租约代次保护结果并限时释放，实际启用以实例上报为准",
       "k": "colab_runtime_guard",
       "label": "Colab 池独立看门狗"

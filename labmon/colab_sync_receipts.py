@@ -7,6 +7,16 @@ from .colab_vm_isolation import DRIVE_KEYS
 
 
 LIMIT = 16
+CANCEL_ERRORS = {
+    "generation_changed": "租约代次已变化",
+    "identity_mismatch": "实例身份待核对",
+    "drive_writer_busy": "仍在写入输入",
+    "other_prepare": "另有输入准备",
+    "prepare_active": "实例仍在使用",
+    "guard_rejected": "实例未接受撤销",
+    "grant_changed": "同步授权已变化",
+    "remote_error": "暂时无法联系实例",
+}
 BINDING = ("binding_id", "binding_generation")
 
 
