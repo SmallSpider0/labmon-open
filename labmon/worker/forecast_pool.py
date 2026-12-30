@@ -4,9 +4,9 @@ import bisect
 import heapq
 import re
 from . import common as _C
+from . import forecast_frontier as _F
 from . import crash as _CR
 from . import pure as _P
-from . import runtime as _RT
 from . import plan_view as _PV
 from .pure import _fin, _norm_cr_spec, _rel_t1
 from . import queue as _Q
@@ -395,7 +395,7 @@ class _BacklogRunner:
                     marks["input_lanes"] += 1
                     marks["input_jobs"] += sum(chunk[0] * chunk[5] for chunk in q["_chunks"])
                     marks["dep_edges"] += sum(len(_DP.dep_keys(x, q["project"])) for x in q["_priv_dep_rows"])
-        self.dep_targets = _fluid_dep_targets(all_lists)
+        self.dep_targets = _fluid_dep_targets(_F.dependency_lanes(all_lists))
         self.dset = _sim_dead_deps([dict(L, jobs=L["_priv_dep_rows"]) if L.get("_priv_dep_rows") else L for L in all_lists], self.ends, dead, dead_deps)
         self.has_repairs = any(v.repairs for v in self.H.values())
         self._init_lanes(all_lists, init_holds)
@@ -499,6 +499,7 @@ class _BacklogRunner:
                for at in row[2:4] if at is not None and now < at < now + horizon]
         self.deps = _DepWindows(all_lists, now, self.ends, self.dead, self.dset)
         self.st = []
+        specs = _F.SpecInterner(spec_key) if _F.FORECAST_FRONTIER else None
         for L in all_lists:
             run, r_hosts = [], L.get("run_hosts") or ()
             for ri, x in enumerate(L.get("run") or ()):
@@ -514,13 +515,15 @@ class _BacklogRunner:
             hosts = [h for h in sorted(L.get("hosts") or ()) if h in H]
             pref = bool(L.get("joint") and L.get("host_pref", True)
                         and all(_P.host_pref_ready(self.by_host[h].pol, _C.CAPS) for h in hosts))
+            if window.frontier:
+                run = _F.RunningRows(run)
             self.st.append({"L": L, "hosts": hosts, "host_pref": pref, "run": run, "left": window.ready, "window": window,
                             "chunks": L.get("_chunks"), "cpos": 0,
                             "since": L["since"], "row_since": {},
                             "base_rs": dict(L["row_since"]) if isinstance(L.get("row_since"), dict) else None,
                             "blocked": None, "late_blocked": None, "gang": None, "never": None, "why": None,
                             "r_wait": False, "r_caps": {}, "r_cut": set(), "r_fair": 0, "r_est": sum(1 for x in run if x[4]),
-                            "dk": window.dk, "sk": [spec_key(x) for x in L["jobs"]]})
+                            "dk": window.dk, "sk": specs.lane(L["jobs"]) if specs else [spec_key(x) for x in L["jobs"]]})
         if init_holds:
             for s in self.st:
                 pk = s["L"].get("pk")
@@ -972,7 +975,8 @@ class _BacklogRunner:
                 continue
             L["jobs"].append(r)
             self.deps.add(L, r)
-            s["sk"].append(spec_key(r))
+            if not s["window"].frontier:
+                s["sk"].append(spec_key(r))
             if rs_o is not None:
                 if s["base_rs"] is None:
                     s["base_rs"] = {}
@@ -1000,29 +1004,22 @@ class _BacklogRunner:
 
     def _windows(self, s, par, cap, t):
         """每种执行策略独立取窗，最终仍共用清单并发。"""
-        lane = s["L"]
-        args = s["left"], lane["jobs"], lane["project"], par, cap
+        window, run = s["window"], s["run"]
+        front, lane = window.frontier, s["L"]
         if not self.has_limits:
-            return _Q.pick_window_indices(*args)[0], None
-        choices, groups = {}, {}
-        for h in s["hosts"]:
-            pol = _P.job_policy(self.H[h].S["pol"], lane)
-            key = (self._host_policy(h).get("pool"), pol.get("max_job_min"), _P.limit_exempt(pol, lane["project"]), pol.get("job_limit_error"))
-            groups.setdefault(key, []).append(h)
-        # 就绪集合按解锁、补行与移除递增版本。改期只在改变活跃集合时影响试跑。
-        active_rows = tuple((x[1], x[3]) for x in s["run"] if x[2] is None or x[2] > t)
-        stamp = (s["window"].version, par, cap, active_rows, groups)
-        if s.get("window_stamp") == stamp:
-            return s["window_result"]
-        for hosts in groups.values():
-            rule = self.H[hosts[0]].S["pol"]
-            active = (name for name, host in active_rows if not host or host in hosts)
-            blocked = _RT.forecast_block(rule, lane, active)
-            win, _ = _Q.pick_window_indices(*args, blocked=blocked)
-            for i in win:
-                if par > 1 or not blocked(lane["jobs"][i]):
-                    choices.setdefault(i, []).extend(hosts)
-        s["window_stamp"], s["window_result"] = stamp, (sorted(choices), choices)
+            if front:
+                return front.pick(window, par, cap, None, None, ()), None
+            return _Q.pick_window_indices(s["left"], lane["jobs"], lane["project"], par, cap)[0], None
+        groups = _F.policy_groups(self, s)
+        if front:
+            active_rows = run.at(t)
+            front.running_generation = running = run.generation
+        else:
+            running = active_rows = tuple((x[1], x[3]) for x in run if x[2] is None or x[2] > t)
+        stamp = (window.version, par, cap, running, groups)
+        if s.get("window_stamp") != stamp:
+            s["window_result"] = _F.pool_choices(self, window, par, cap, groups, active_rows)
+            s["window_stamp"] = stamp
         return s["window_result"]
 
     def _collect_cands(self, t, push, lanes=None):
@@ -1039,7 +1036,7 @@ class _BacklogRunner:
             if gu is not None and t < gu and (ew or eg or ege) and self._hl(s):
                 push(gu)
             win_par = par_l if (ege and ew is not None) else (ew or par_l)
-            nrun = sum(1 for x in s["run"] if x[2] is None or x[2] > t)
+            nrun = len(s["run"].at(t)) if s["window"].frontier else sum(1 for x in s["run"] if x[2] is None or x[2] > t)
             win, choices = self._windows(s, par_l, win_par - nrun, t)
             if win and L.get("per_host"):
                 hosts = self._quota_hosts(s, t, s["hosts"])
@@ -1096,7 +1093,7 @@ class _BacklogRunner:
             book.advance(self.prev_t, t, book.prev_contended)
         if t > pt_ev:
             for s in self.wake.get(t, ()) if self.indexed else self.st:
-                s["run"] = [x for x in s["run"] if x[2] is None or x[2] >= t]
+                s["run"][:] = [x for x in s["run"] if x[2] is None or x[2] >= t]
         return pt_ev
 
     @staticmethod
@@ -1229,8 +1226,8 @@ class _BacklogRunner:
         if t1 is None and s["never"] is None:
             s["never"] = r
         rref = [L["project"], r["name"], t1, h_id, False]
-        yj["_run_ref"] = rref
         s["run"].append(rref)
+        yj["_run_ref"] = s["run"][-1]
         s["left"].remove(i)
         s["window"].version += 1
         if cards_on > 0 and L["project"] and (t1 is None or t1 > t):
@@ -1803,7 +1800,7 @@ class _BacklogRunner:
     def _fluid_commit_bl(self, t, t_jump, fl_cont, fl_info, st_by_k, host_doms, per_dom_res, tot_emitted, push):
         self.local.advance(t, t_jump, fl_cont)
         for s_all in self.st:
-            s_all["run"] = [x for x in s_all["run"] if x[2] is None or x[2] > t_jump]
+            s_all["run"][:] = [x for x in s_all["run"] if x[2] is None or x[2] > t_jump]
         for V in self.H.values():
             V.jobs = [y for y in V.jobs if _rel_t1(y) is None or _rel_t1(y) > t_jump]
         proj_agg, touched_h = {}, set()
@@ -1865,8 +1862,8 @@ class _BacklogRunner:
                     self.private[h_id][(L_l["_priv_pi"], oi)] = pe
                 self.ends[(L_l["project"], nm)] = t1_j
                 rref = [L_l["project"], nm, t1_j, h_id, False]
-                yj["_run_ref"] = rref
                 s_l["run"].append(rref)
+                yj["_run_ref"] = s_l["run"][-1]
                 if L_l["project"] and c_on > 0:
                     self.local.add_sim(yj, L_l["project"], c_on, t0_j, t1_j)
                     if self.local.sim_cacc is not None and fl_cont and t_jump > max(t, t0_j):
@@ -2066,7 +2063,7 @@ def backlog_next(now, q, view, running=()):
     best, seen = None, set()
     limit = q.get("per_host")
     run = [(y["project"], y["name"], _rel_t1(y)) for y in running] if limit else []
-    for r in q["jobs"]:
+    for r in _F.representatives(q["jobs"]):
         k = spec_key(r)
         if r["hold"] or r.get("gang") or k in seen:
             continue

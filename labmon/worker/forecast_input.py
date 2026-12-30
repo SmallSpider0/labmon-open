@@ -7,6 +7,7 @@ import json
 import math
 import time as _time
 from . import common as _C
+from . import forecast_frontier as _F
 from . import crash as _CR
 from . import keepalive as _K
 from . import pure as _P
@@ -239,7 +240,7 @@ def _pending_specs(fc):
     for lane in list(qs) + list(shl.values()):
         if lane["kind"] != "queue":
             continue
-        for job in lane["jobs"]:
+        for job in _F.representatives(lane["jobs"]):
             _check_budget()
             x = dict(job, key=lane["key"], project=lane["project"], allowed=lane["allowed"], shared=lane.get("shared"))
             if lane.get("per_host"):
@@ -332,7 +333,8 @@ _COUNTERS = ("input_jobs", "input_lanes", "dep_edges", "pass_completed", "ticks"
 def _input_counts(lanes, marks):
     qs, shl, shared = lanes[:3]
     active = [q for q in list(qs) + [v for k, v in shl.items() if shared[k]["fc"]] if q["jobs"]]
-    waits = {(_Q.run_key(q, x["name"]), x["name"]): _DP.dep_keys(x, q["project"]) for q in active for x in q["jobs"]}
+    waits = {(_Q.run_key(q, x["name"]), x["name"]): _DP.dep_keys(x, q["project"]) for q in active
+             for x in (_F.dependency_rows(q["jobs"]) if _F.FORECAST_FRONTIER else q["jobs"])}
     marks.update(input_lanes=len(active), input_jobs=sum(len(q["jobs"]) for q in active),
                  dep_edges=sum(map(len, waits.values())))
     return waits
@@ -992,6 +994,17 @@ def _isolate_share(worker):
             setattr(worker, name, local)
 
 
+def _freeze_lanes(lanes, sim, views, prev):
+    memo = {}
+    if _F.FORECAST_FRONTIER:
+        qs, shl = lanes[:2]
+        for q in list(qs) + list(shl.values()):
+            jobs = q["jobs"]
+            if len(jobs) > _F.PAGE:
+                memo[id(jobs)] = _F.LazyLaneView.capture(jobs, _freeze, memo)
+    return _freeze((lanes, sim, views, prev), memo)
+
+
 def _expand_forecast(w, fc, queues, wait, ctx, resume):
     now, pol = fc.as_of, fc.policy
     base = fc.hosts[fc.host]
@@ -1020,7 +1033,7 @@ def _expand_forecast(w, fc, queues, wait, ctx, resume):
     for k, q in shl.items():
         models = local + tuple((views[h] or {}).get("model") for h in fc.speers[k] if h != w.host)
         _capture_curves(q["jobs"], tuple(dict.fromkeys(models)), curves)
-    return _freeze((lanes, sim, views, _prev_place(w.plan, now, qs)), {})
+    return _freeze_lanes(lanes, sim, views, _prev_place(w.plan, now, qs))
 
 
 def build_forecast_input(worker, queues, reqs, limits, now, pol, *, samples=None, marks=None):
