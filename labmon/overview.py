@@ -1708,16 +1708,13 @@ def project_rows(projects: list[dict], totals: dict) -> list[dict]:
 def occ_expiry_key() -> tuple:
     return PV.occ_expiry_key(snapshot(), util.now)
 
-
 def current_occ(snap: dict) -> dict:
     return PV.current_occ(snap, util.now, PV.occ_scope)
 
-
 def _timeline(hosts: list, projects: list, t: float, old: dict, queues: PV.QueueRows | None) -> dict:
     """仅在时间线生成后复用，调度、依赖、主机状态始终使用本轮投影。"""
-    occ = occupancy(hosts, projects, t - KEEP_S, now=t)
+    occ = occupancy(hosts, projects, t - KEEP_S, now=t, queues=queues)
     return PV.timeline(hosts, occ, t, old, queues, PV.occ_scope(), _same_host_storage)
-
 
 def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_html: bool = True,
             baseline: SO.Baseline | None = None) -> dict | None:
@@ -3198,14 +3195,14 @@ def _occ_history(host: str, since: float, skip: str | None, project: str | None,
 
 
 def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str | None = None, *, cpu: bool | None = None,
-              now: float | None = None, project: str | None = None) -> dict:
+              now: float | None = None, project: str | None = None, queues: PV.QueueRows | None = None) -> dict:
     """各主机各卡（及非占位纯 CPU 任务）被谁占着（时间线用）：已跑的经 SQLite usage 的 (host, t) 索引逐台取窗口内的行（_keep_usage 存的），
     在跑的优先取实时 status.running（预计结束优先复用 status.plan 对应条目，无估时兜底至当前或起跑+60s，#305），
     排队的取 worker 推演（status.plan）；status.running 为空时兼容仅含 status.plan 的旧夹具。
     占位任务（is_hold）不画；skip：不给这个项目的（cpu 缺省随 skip is None；项目页经 serve.proj_events 传 cpu=True 以对称显示其他项目的纯 CPU 任务，#244）。
     返回 {主机: [{p 项目, n 任务, lane 车道名, t0, t1, g [卡序号，纯 CPU 为空列表], st done/failed/stop/run/plan, after}]}；
     总览另含 pool_plan 预计块，未定位的按池伪主机分组。车道名取项目看板登记的标签，单元申请没有。"""
-    # 单项目只取历史和在跑，附清单定位字段，不扩大常驻快照。
+    host_since = PV.carry_since(now) if queues else since
     hosts = PV.hosts(hosts)
     pools = set()
     include_cpu = (skip is None) if cpu is None else cpu
@@ -3230,20 +3227,18 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
             row = {"p": pid, "n": name, "lane": names.get((h["id"], root, queue)), "t0": t0, "t1": end, "g": g, "st": status}
             if project is not None:
                 row.update(root=root, queue=queue)
-            rows.append(row)
+            rows.append(queues.track(h["id"], row, dict(root=root, queue=queue, project=pid)) if queues and end >= host_since else row)
         plan_lanes = (st.get("plan") or {}).get("lanes", [])
         planned = {PV.protocol.row_key(ln, j): j
                    for ln in plan_lanes for j in ln.get("jobs") or [] if j.get("run")}
         has_live_running = isinstance(st.get("running"), list)
-        live_running = st.get("running") or []
         skew = PV.clock_skew(h)
         seen_run: set[tuple] = set()
         stamp = st.get("t")
-        # 未指定采集时刻时按各主机的状态时间回放，避免把历史快照误判为停滞。
         host_now = now if now is not None else (stamp - skew if stamp else time.time())
         worker_now = host_now + skew
         stale = {"stale_at": stamp - skew} if stamp and (h.get("worker_slow") or worker_now - stamp >= STALE_S) else {}
-        for j in live_running:
+        for j in st.get("running") or ():
             key = PV.protocol.row_key(j, j)
             seen_run.add(key)
             if (project is not None and key[0] != project) or j.get("project") == skip or j.get("hold") or is_hold(j.get("name")):
@@ -3258,8 +3253,9 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
             if t0 is None:
                 t0 = stamp or worker_now
             t1, marks = _occ_run_end(j, planned.get(key, {}), t0, worker_now)
-            rows.append({"p": j.get("project"), "n": j["name"], "lane": names.get((h["id"], j.get("root"), j.get("queue"))),
-                         "t0": t0 - skew, "t1": t1 - skew, "g": g, "st": "run", **marks, **stale, **_occ_lock(j), **_occ_source(j, project)})
+            row = {"p": j.get("project"), "n": j["name"], "lane": names.get((h["id"], j.get("root"), j.get("queue"))),
+                   "t0": t0 - skew, "t1": t1 - skew, "g": g, "st": "run", **marks, **stale, **_occ_lock(j), **_occ_source(j, project)}
+            rows.append(queues.track(h["id"], row, j, j) if queues else row)
         for ln in plan_lanes:
             if ln.get("project") == skip or (project is not None and ln.get("project") != project):
                 continue
@@ -3289,17 +3285,18 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
                     marks.update(stale)
                 elif not isinstance(end, (int, float)):
                     continue
-                rows.append({"p": ln.get("project"), "n": j["name"], "lane": lab, "t0": j["t0"] - offset, "t1": end - offset, "g": g, "st": "run" if j.get("run") else "plan",
-                             **marks, **_occ_lock(j), **_occ_source(ln, project), **({"after": j["after"]} if not project and j.get("after") else {}),
-                             **({"wait": j["wait"]} if not project and not j.get("run") and isinstance(j.get("wait"), list) and j["wait"] else {})})
+                row = {"p": ln.get("project"), "n": j["name"], "lane": lab, "t0": j["t0"] - offset, "t1": end - offset, "g": g, "st": "run" if j.get("run") else "plan",
+                       **marks, **_occ_lock(j), **_occ_source(ln, project), **({"after": j["after"]} if not project and j.get("after") else {}),
+                       **({"wait": j["wait"]} if not project and not j.get("run") and isinstance(j.get("wait"), list) and j["wait"] else {})}
+                rows.append(queues.track(h["id"], row, ln, j) if queues else row)
         if rows or project is None:
             out[h["id"]] = rows
     if pools:
-        _pool_occupancy(out, hosts, pools, names, include_cpu)
+        _pool_occupancy(out, hosts, pools, names, include_cpu, queues)
     return out
 
 
-def _pool_occupancy(out, hosts, pools, names, include_cpu):
+def _pool_occupancy(out, hosts, pools, names, include_cpu, queues=None):
     """共享推演按池只投影一次：目标主机与物理卡号均有效（或纯 CPU）时直接落到目标机行，缺目标或卡号缺失/无效时兜底进池待领行（空 gpus 且非零卡数不当纯 CPU）。"""
     by_host = {h["id"]: h for h in hosts}
     cards = {hid: {g["i"] for g in ((h.get("status") or {}).get("info") or {}).get("gpus") or []}
@@ -3321,4 +3318,4 @@ def _pool_occupancy(out, hosts, pools, names, include_cpu):
                 row["wait"] = v["wait"]
             if not placed and count is not None:
                 row["gpu_n"] = count
-            out.setdefault(hid if placed else slot, []).append(row)
+            out.setdefault(hid if placed else slot, []).append(queues.track(hid, row, dict(v, project=p, shared=pid)) if queues and placed else row)

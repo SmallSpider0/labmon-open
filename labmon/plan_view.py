@@ -126,6 +126,9 @@ class QueueRows:
         self.hosts = by_host(entries)
         self.pending: dict = {}
         self.blocked: set = set()
+        self.held: set = set()
+        self.occ_keys: dict = {}
+        self.facts: dict = {}
         self.consumers: dict = {}
         self.versions = protocol.joint_versions((e.get("status") or {} for e in self.hosts.values()))
         self.generation = self.versions[0]
@@ -135,7 +138,10 @@ class QueueRows:
         for hid, e in sorted(self.hosts.items()):
             st = e.get("status") or {}
             for job in st.get("running") or ():
-                self.blocked.add(self.key(hid, job, job))
+                key = self.key(hid, job, job)
+                self.blocked.add(key)
+                if not key[2]:
+                    self.facts.setdefault(hid, []).append((None, key))
             for project, path, name in protocol.unavailable_rows(st):
                 self.blocked.add((self._homes[hid] if path else hid, project, path, name))
             for sl in st.get("shared_lists") or ():
@@ -152,6 +158,15 @@ class QueueRows:
     def key(self, hid: str, lane: dict, job: dict) -> tuple:
         return queue_key(self._homes[hid], hid, lane, job)
 
+    def track(self, hid: str, row: dict, lane: dict, job: dict | None = None) -> dict:
+        """按各机在跑、计划各自的输出顺序保存完整键摘要，不向占用行写路径。"""
+        key = self.key(hid, lane, job or {"name": row["n"]})
+        if row["st"] in ("plan", "run"):
+            self.occ_keys.setdefault(hid, {}).setdefault(row["st"], []).append(protocol.digest(key))
+        else:
+            self.facts.setdefault(hid, []).append((row["t1"], key))
+        return row
+
     def _row(self, key: tuple, lane: dict) -> dict | None:
         if key in self.blocked or not key[-1] or WP.is_hold(key[-1]):
             return None
@@ -165,7 +180,10 @@ class QueueRows:
         for lane in st.get("todo") or ():
             prefix = self.key(hid, lane, lane)[:-1]
             for name in lane.get("jobs") or ():
-                row = self._row((*prefix, name), lane)
+                key = (*prefix, name)
+                if lane.get("held"):
+                    self.held.add((hid, key))
+                row = self._row(key, lane)
                 if row is not None:
                     row["hosts"].add(hid)
                     if "todo" not in row and lane.get("shared"):
@@ -178,7 +196,10 @@ class QueueRows:
                     if lower:
                         row["admit_overrun_min"] = max(lower, row.get("admit_overrun_min", 0))
         for i, w in enumerate(st.get("waiting") or ()):
-            row = self._row(queue_key(self._homes[hid], hid, w, w, i), w)
+            key = queue_key(self._homes[hid], hid, w, w, i)
+            if w.get("held"):
+                self.held.add((hid, key))
+            row = self._row(key, w)
             if row is not None:
                 row["hosts"].add(hid)
                 row["waiting"].append((hid, w))
@@ -319,38 +340,62 @@ def _same_plan_member(host: dict, prev: dict, same_storage: Callable[[dict, dict
     return resources(st) == resources(before)
 
 
-def _carry_plan(group: dict, occ: dict, prior: dict, pending: set, now: float, since: float) -> bool:
+def carry_since(now: float | None) -> float:
+    return (now or 0) - _OCC_GRACE_S
+
+
+def _carry_plan(group: dict, occ: dict, old: dict, queues: QueueRows, now: float, since: float) -> bool:
     """只取仍有待办证据的旧行。新事实跨机去重，新增占用与旧排期冲突时整版撤下。"""
+    done, unlocated = set(), set()
     for h, host in group.items():
         st = host["status"]
         if any(not j.get("run") for ln in (st.get("plan") or {}).get("lanes") or () for j in ln.get("jobs") or ()):
             return False
-        pending.difference_update((r.get("project"), r["name"]) for r in st.get("running") or ())
-        for r in occ[h]:
-            if r["st"] == "plan":
-                return False
-            if r["st"] == "run" or r["t1"] >= since:
-                pending.discard((r["p"], r["n"]))
-    plans = {}
-    for h in group:
-        runs = {(r["p"], r["n"]): r for r in prior.get(h, ()) if r["st"] == "run"}
+        if any(r["st"] == "plan" for r in occ[h]):
+            return False
+        for end, key in queues.facts.get(h, ()):
+            if end is None or end >= since:
+                done.add(key)
+                if not key[2]:
+                    # 老用量和在跑记录可能没有清单定位，只在同盘内避让同名任务。
+                    unlocated.add((queues._homes[h], key[1], key[3]))
+    pending = {protocol.digest(k): (k, row["lane"]) for k, row in queues.pending.items()
+               if not group.keys().isdisjoint(row["hosts"]) and k not in done and (k[0], k[1], k[3]) not in unlocated}
+    plans, kept = {}, {}
+    for h, host in group.items():
+        prior = old["occ"].get(h, ())
+        keys = old["occ_meta"].get("keys", {}).get(h, {})
+        runs = dict(zip(keys.get("run", ()), (r for r in prior if r["st"] == "run")))
+        live = iter(queues.occ_keys.get(h, {}).get("run", ()))
         intervals = []
         for r in occ[h]:
             if r["st"] == "run":
-                before = runs.get((r["p"], r["n"]))
+                before = runs.get(next(live, None))
                 if (before and before["g"] == r["g"] and before["t1"] >= r["t1"]
                         and before.get("excl") == r.get("excl")):
                     continue
                 # 回填沿用新增占卡即避让的规则，不改变正常投影的共享卡语义。
                 intervals.append((r["t0"], r["t1"], h, r["g"], "run", r.get("excl") or "gpu"))
-        plans[h] = [r for r in prior.get(h, ()) if r["st"] == "plan" and (r["p"], r["n"]) in pending
-                    and r["t1"] > max(now, r["t0"])]
+        plans[h], kept[h] = [], []
+        for token, r in zip(keys.get("plan", ()), (r for r in prior if r["st"] == "plan")):
+            if token not in pending or r["t1"] <= max(now, r["t0"]):
+                continue
+            key, lane = pending[token]
+            shared = host.get("pool_id") if lane.get("joint") else WP.pause_scope(lane)
+            if (h, key) in queues.held or WP.override_hit(
+                    host["status"].get("overrides") or (), key[1], now + clock_skew(host),
+                    kinds=("pause", "target_pause", "drain"), shared=shared):
+                continue
+            plans[h].append(r)
+            kept[h].append(token)
         if intervals and plans[h]:
             intervals.extend((r["t0"], r["t1"], h, r["g"], "plan", r.get("excl")) for r in plans[h])
             if protocol.interval_conflict(intervals, cross_only=True):
                 return False
     for h, rows in plans.items():
-        occ[h].extend(rows)
+        if rows:
+            occ[h].extend(rows)
+            queues.occ_keys.setdefault(h, {})["plan"] = kept[h]
     return any(plans.values())
 
 
@@ -358,6 +403,8 @@ def timeline(hosts: list, occ: dict, t: float, old: dict, queues: QueueRows | No
              scope: str, same_storage: Callable[[dict, dict], bool]) -> dict:
     """本轮推演短暂缺失时，按分量补回仍有效的排期。"""
     result: dict = dict(occ=occ, occ_meta=dict(scope=scope))
+    if queues:
+        result["occ_meta"]["keys"] = queues.occ_keys
     if not queues or not old.get("occ") or (old.get("occ_meta") or {}).get("scope") != scope:
         return result
     groups = _occ_groups(hosts)
@@ -373,8 +420,7 @@ def timeline(hosts: list, occ: dict, t: float, old: dict, queues: QueueRows | No
         ref = _occ_reference(previous[ids], old, t)
         if not ref:
             continue
-        pending = {(p, n) for (_, p, _, n), row in queues.pending.items() if ids.intersection(row["hosts"])}
-        if pending and _carry_plan(group, occ, old["occ"], pending, t, ref["until"] - _OCC_GRACE_S):
+        if _carry_plan(group, occ, old, queues, t, carry_since(ref["until"])):
             result["occ_meta"].setdefault("fallback", {}).update(dict.fromkeys(ids, ref))
     return result
 

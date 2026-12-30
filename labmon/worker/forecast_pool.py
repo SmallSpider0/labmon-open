@@ -870,11 +870,16 @@ class _BacklogRunner:
             return got
 
         def priority(h):
-            pool, _ = _P.host_fit_rank(len(self.H[h].S["cards"]), x["ngpu"], pol=self._host_policy(h),
+            pool, cards = _P.host_fit_rank(len(self.H[h].S["cards"]), x["ngpu"], pol=self._host_policy(h),
                                        project=x["project"], joint=joint)
-            return pool, self.has_repairs and bool(_CR.match(self.H[h].repairs, x, t))
+            return (pool, self.has_repairs and bool(_CR.match(self.H[h].repairs, x, t))), cards
 
-        if priority(first) != priority(target):
+        rank, cards = priority(first)
+        old_rank, old_cards = priority(target)
+        if rank != old_rank:
+            return got
+        # 同装箱档跨池的先后来自账本轮转，旧落点不能抢回别池的轮次。
+        if self.by_host[first] is not self.by_host[target] and (not joint or cards == old_cards):
             return got
         old = probe(target)
         if not old:

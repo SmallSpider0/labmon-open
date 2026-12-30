@@ -304,6 +304,47 @@ class PlanContinuityTest(SmallTest):
                 self.assertFalse(overview.current_occ(again)["occ"]["node-b"])
             self.assertFalse(self.timeline(self.entries, T + 91, again)["occ"]["node-b"])
 
+    def test_pause_and_drain_revoke_old_placement(self):
+        for reason in ("budget", "no_fc", "peer_stale"):
+            for change in (dict(overrides=[dict(kind="pause", target="proj")]),
+                           dict(overrides=[dict(kind="drain")]),
+                           dict(overrides=[dict(kind="target_pause", claim_only="pool", allow_projects=[])]),
+                           dict(todo=[dict(self.entries[1]["status"]["todo"][0], held="paused")])):
+                with self.subTest(reason=reason, change=change):
+                    entries = deepcopy(self.entries)
+                    for host in entries:
+                        host["status"]["plan_meta"]["stale_reason"] = reason
+                    entries[1]["status"].update(change)
+                    gap = self.timeline(entries, T + 10, self.old)
+                    self.assertFalse(gap["occ"]["node-b"])
+                    self.assertNotIn("fallback", gap["occ_meta"])
+        st = self.entries[1]["status"]
+        st["waiting"] = [dict(QUEUE, queue="batch.txt", name="first", held="pause")]
+        self.entries[0]["status"]["overrides"] = [dict(kind="drain")]
+        st["overrides"] = [dict(kind="pause", target="other")]
+        gap = self.timeline(self.entries, T + 10, self.old)
+        self.assertEqual([r["n"] for r in gap["occ"]["node-b"]], ["second"])
+
+    def test_same_name_in_different_lists(self):
+        a = entry("node-a", 1, [], fc=False)
+        b = entry("node-b", 2, [("first", 120), ("first", 240)])
+        lane, = b["status"]["plan"]["lanes"]
+        b["status"]["plan"]["lanes"].append(dict(lane, queue="other.txt", jobs=[lane["jobs"].pop()]))
+        for host in [a, b, *self.entries]:
+            todo = host["status"]["todo"]
+            todo.append(dict(todo[0], queue="other.txt", jobs=["first"]))
+        old = json.loads(json.dumps(self.timeline([a, b], T, {})))
+        self.assertEqual(len(old["occ"]["node-b"]), 2)
+        for host in self.entries:
+            host["status"]["todo"][0]["jobs"].remove("first")
+        for elapsed in (10, 20):
+            gap = self.timeline(self.entries, T + elapsed, old)
+            self.assertEqual([r["t0"] for r in gap["occ"]["node-b"]], [T + 240])
+            old = json.loads(json.dumps(gap))
+        self.entries[0]["status"]["running"] = [dict(project="proj", root="/sample", queue="batch.txt",
+                                                       name="first", t0=T + 1, gpus=[0])]
+        self.assertEqual(self.timeline(self.entries, T + 30, old)["occ"]["node-b"], old["occ"]["node-b"])
+
     def test_host_exclusive_carry_in_both_directions(self):
         for old_host, live_host, end, blocked in (
             (False, True, 400, True), (True, False, 200, True),
