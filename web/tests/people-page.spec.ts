@@ -91,7 +91,7 @@ function makeContext(overrides: Partial<PeopleHostContext> = {}): PeopleHostCont
         usage: {
           tip: "job 88%",
           caption: "Job 88%",
-          segments: [{ val: 0.88, color: "var(--ok)", tip: "job", cls: "" }],
+          barHtml: '<div class="bar thin" style="flex:1"><span class="bar-fill" style="width:88%"><i style="flex:88 1 0;background:var(--ok)" data-tip="job"></i></span></div>',
         },
         disk: {
           tip: "dir-a",
@@ -179,6 +179,7 @@ describe("PeoplePage Vue 3 岛", () => {
     expect(w.find(".pdef code").text()).toBe("bash start.sh");
     expect(w.text()).toContain("+1 台");
     expect(w.text()).toContain("Job 88%");
+    expect(w.find(".usage-track .bar-fill").attributes("style")).toContain("width:88%");
     expect(w.text()).toContain("Surge");
     expect(w.text()).toContain("42.0 GiB");
     expect(w.find('[data-fop="padd"]').exists()).toBe(true);

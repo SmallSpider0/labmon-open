@@ -1904,7 +1904,7 @@ function diskWideTableModel(K, domId) {
       overTip: o.over ? t("disk.over_limit_tip", {limit: o.limit}) : "",
       usedBytes: o.b || 0,
       usedText: notScanned ? "" : GB(o.b),
-      usedBarPct: notScanned ? 0 : (100 * (o.b || 0) / maxB),
+      usedBarHtml: notScanned ? "" : segBar([{w: 100 * (o.b || 0) / maxB, bg: dot}], {cls: "bar thin", style: "flex:1"}),
       d24Text: notScanned ? "" : dGB(o.d24),
       d24HeatHtml: !notScanned && h ? heatNum(h, dGB(o.d24)) : "",
       d7Text: notScanned ? "" : dGB(o.d7),
@@ -2737,7 +2737,7 @@ function buildOverviewDiskContext(r) {
       domains: [], activeDomainId: "", activeDomainLabel: "", overviewHtml: "", publicHtml: "",
       workspaceMode: "legacy", workspaceBodyHtml: "", workspaceZoomHtml: "", workspaceErrHtml: "",
       workspaceTitle: "", workspaceHelpHtml: "", workspaceCtrlHtml: "", workspaceDepth: 2, workspaceColorMode: "owner",
-      wideTable: null, driveHtml: driveTab(r?.id || ""),
+      wideTable: null, driveHtml: driveTab(r?.id || ""), focusDrivePool: r?.id ? String(r.id) : "",
     };
   }
   const domId = diskActiveDomainId(D.disk);
@@ -2801,6 +2801,7 @@ function buildOverviewDiskBridge() {
     fitPops: () => fitPops(),
     hideTip: () => { if (typeof hideTip === "function") hideTip(); },
     iconSvg: name => icon(name),
+    morphHtml: (el, html) => morphHtml(el, html),
   };
 }
 // 独立存储明细抽屉（#/disk-drw/<domain>/<id>[/<nodeId>]）：单一职责只展存储，绝不发起 /fleet/person/ 请求或混入服务器算力历史

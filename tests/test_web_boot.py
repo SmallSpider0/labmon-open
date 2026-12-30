@@ -511,6 +511,7 @@ class WebBootTest(LargeTest):
             'assert.equal(typeof ctx.__LABMON_V2__.mountLog,"function");'
             'assert.equal(typeof ctx.__LABMON_V2__.mountPeople,"function");'
             'assert.equal(typeof ctx.__LABMON_V2__.mountDisk,"function");'
+            'for(const p of process.argv.slice(3)){const src=fs.readFileSync(p,"utf8");const m=/function\\([^,]+,\\s*([^)]+)\\)/.exec(src);if(m){const rx=new RegExp("\\\\b"+m[1].trim()+"\\\\.([A-Za-z_$][\\\\w$]*)","g");for(const x of src.matchAll(rx))assert.equal(typeof ctx.__LABMON_VUE__[x[1]]!=="undefined",true,p+" missing "+x[1]);}}'
             'const el=ctx.document.getElementById("v2-mount");'
             'let lang="zh-CN";const dict={"zh-CN":{"member.home_log_need_serve":"需在线服务"},en:{"member.home_log_need_serve":"Requires server"}};'
             'const baseCtx={live:false,isAdmin:false,canFullScope:false,generated:0,currentHash:"#/log",reportsSummary:null,'

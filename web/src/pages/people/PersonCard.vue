@@ -13,7 +13,6 @@ const t = (key: string, params?: Readonly<Record<string, unknown>>): string => p
 const chevSvg = computed(() => props.bridge.iconSvg?.("chev") ?? "");
 const firstSlot = computed(() => props.card.slots[0] ?? null);
 const moreCount = computed(() => Math.max(0, props.card.slots.length - 1));
-const totalPct = (val: number) => `${Math.max(0, Math.min(100, val * 100))}%`;
 const escText = (s: string): string => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const diskLineHtml = computed(() => {
   const dk = props.card.disk;
@@ -62,19 +61,7 @@ const diskLineHtml = computed(() => {
     </div>
     <div class="people-overview">
       <template v-if="card.usage">
-        <div class="usage-track" :data-tip="card.usage.tip">
-          <div class="bar thin" style="flex: 1">
-            <span class="bar-fill">
-              <i
-                v-for="(seg, idx) in card.usage.segments"
-                :key="idx"
-                :class="seg.cls || undefined"
-                :style="{ width: totalPct(seg.val), background: seg.color }"
-                :data-tip="seg.tip || undefined"
-              />
-            </span>
-          </div>
-        </div>
+        <div class="usage-track" :data-tip="card.usage.tip" v-html="card.usage.barHtml" />
         <div class="sm mut usage-caption">{{ card.usage.caption }}</div>
       </template>
       <span v-else class="sm mut usage-caption">{{ t("admin.acct_card_no_usage") }}</span>

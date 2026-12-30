@@ -72,7 +72,7 @@ function makeRow(overrides: Partial<DiskWideRowItem> = {}): DiskWideRowItem {
     overTip: "",
     usedBytes: 100,
     usedText: "100.0",
-    usedBarPct: 100,
+    usedBarHtml: '<div class="bar thin" style="flex:1"><span class="bar-fill" style="width:100%"><i style="flex:100 1 0;background:var(--accent)"></i></span></div>',
     d24Text: "+6.5",
     d24HeatHtml: '<span class="heat-n hi">+6.5</span>',
     d7Text: "+12.0",
@@ -214,6 +214,7 @@ describe("DiskPage Vue 3 岛", () => {
       },
     });
     expect(w.find("table.dkp").exists()).toBe(true);
+    expect(w.find("table.dkp .bar-fill").attributes("style")).toContain("width:100%");
     expect(w.find('th.dk-sort.on[aria-sort="descending"] button[data-dksort="d24"]').exists()).toBe(true);
     expect(w.find("tr.heat-hi").exists()).toBe(true);
     expect(w.html()).toContain("⇈SURGE");
@@ -252,5 +253,72 @@ describe("DiskPage Vue 3 岛", () => {
     });
     expect(wWide.text()).not.toMatch(HAN);
     wWide.unmount();
+  });
+
+  it("更新公共资源分区时复用 bridge.morphHtml 保留 #stg-pub-q 输入节点与焦点", async () => {
+    const morphSpy = vi.fn((el: HTMLElement, html: string) => {
+      const m = /value="([^"]*)"/.exec(html);
+      const inp = el.querySelector<HTMLInputElement>("#stg-pub-q");
+      if (inp && m) inp.value = m[1] ?? "";
+    });
+    const bridge: DiskHostBridge = { ...makeBridge("zh-CN"), morphHtml: morphSpy };
+    const w = mount(DiskPage, {
+      attachTo: document.body,
+      props: {
+        lang: "zh-CN",
+        context: makeContext({
+          publicHtml: '<section class="card"><input id="stg-pub-q" value="a"></section>',
+        }),
+        bridge,
+      },
+    });
+    const inpBefore = w.element.querySelector("#stg-pub-q") as HTMLInputElement | null;
+    expect(inpBefore).toBeTruthy();
+    await w.setProps({
+      context: makeContext({
+        publicHtml: '<section class="card"><input id="stg-pub-q" value="ab"></section>',
+      }),
+    });
+    await nextTick();
+    expect(morphSpy).toHaveBeenCalledTimes(1);
+    expect(w.element.querySelector("#stg-pub-q")).toBe(inpBefore);
+    expect(inpBefore?.value).toBe("ab");
+    w.unmount();
+  });
+
+  it("从平台存储页切到 #/disk/drive/<pool_id> 时等待 Vue 更新完成后再定位并高亮目标卡", async () => {
+    const scrollSpy = vi.fn();
+    const origScroll = (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCaf = globalThis.cancelAnimationFrame;
+    const rafQueue: FrameRequestCallback[] = [];
+    (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView = scrollSpy;
+    globalThis.requestAnimationFrame = (cb) => { rafQueue.push(cb); return rafQueue.length; };
+    globalThis.cancelAnimationFrame = () => {};
+    try {
+      const w = mount(DiskPage, {
+        attachTo: document.body,
+        props: { lang: "zh-CN", context: makeContext({ activeTab: "all" }), bridge: makeBridge("zh-CN") },
+      });
+      await w.setProps({
+        context: makeContext({
+          activeTab: "drive",
+          driveHtml: '<section data-drive-pool="colab:boss">Boss Pool</section>',
+          focusDrivePool: "colab:boss",
+          focusToken: 1,
+        }),
+      });
+      await nextTick();
+      while (rafQueue.length) rafQueue.shift()!(16);
+      const card = w.element.querySelector('[data-drive-pool="colab:boss"]') as HTMLElement;
+      expect(card).toBeTruthy();
+      expect(scrollSpy).toHaveBeenCalledWith({ block: "start" });
+      expect(card.classList.contains("jump-hi")).toBe(true);
+      w.unmount();
+    } finally {
+      (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView = origScroll;
+      globalThis.requestAnimationFrame = origRaf;
+      globalThis.cancelAnimationFrame = origCaf;
+    }
   });
 });

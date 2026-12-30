@@ -154,17 +154,10 @@ export interface PeopleSlotItem {
   readonly borrowed: boolean;
 }
 
-export interface PeopleUsageSegment {
-  readonly val: number;
-  readonly color: string;
-  readonly tip: string;
-  readonly cls: string;
-}
-
 export interface PeopleUsageInfo {
   readonly tip: string;
   readonly caption: string;
-  readonly segments: ReadonlyArray<PeopleUsageSegment>;
+  readonly barHtml: string;
 }
 
 export interface PeopleDiskInfo {
@@ -255,7 +248,7 @@ export interface DiskWideRowItem {
   readonly overTip: string;
   readonly usedBytes: number;
   readonly usedText: string;
-  readonly usedBarPct: number;
+  readonly usedBarHtml: string;
   readonly d24Text: string;
   readonly d24HeatHtml: string;
   readonly d7Text: string;
@@ -298,6 +291,8 @@ export interface DiskHostContext {
   readonly workspaceColorMode: string;
   readonly wideTable: DiskWideTableContext | null;
   readonly driveHtml: string;
+  readonly focusDrivePool?: string;
+  readonly focusToken?: number;
 }
 
 export interface DiskPageProps {
@@ -315,6 +310,7 @@ export interface DiskHostBridge {
   readonly fitPops?: () => void;
   readonly hideTip?: () => void;
   readonly iconSvg?: (name: string) => string;
+  readonly morphHtml?: (el: HTMLElement, html: string) => void;
 }
 
 export interface PeopleHostBridge {
@@ -323,6 +319,7 @@ export interface PeopleHostBridge {
   readonly nav: (href: string) => void;
   readonly iconSvg?: (name: string) => string;
   readonly syncTopHeight?: () => void;
+  readonly morphHtml?: (el: HTMLElement, html: string) => void;
 }
 
 export interface LogSmokeProps {

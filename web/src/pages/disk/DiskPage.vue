@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, onUpdated, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, onUpdated, ref, watch } from "vue";
 import type { Language } from "../../../../labmon/types/api.generated";
 import type { DiskHostBridge, DiskHostContext } from "../../bridge/types";
 import FilterMenu, { type FilterMenuOption } from "../../components/FilterMenu.vue";
+import MorphHtml from "../../components/MorphHtml.vue";
 import { createActiveTabScroller } from "../../utils/scrollActiveTab";
 import DiskWideTable from "./DiskWideTable.vue";
 
@@ -21,6 +22,48 @@ const tabsTarget = ref<HTMLElement | null>(null);
 const tabsFallback = ref<HTMLElement | null>(null);
 const domainMenuOpen = ref(false);
 const tabScroller = createActiveTabScroller();
+let hiTimer: ReturnType<typeof setTimeout> | null = null;
+let hiRaf = 0;
+let lastFocusKey = "";
+
+const clearDriveHiTimer = () => {
+  if (hiRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(hiRaf);
+  if (hiTimer) clearTimeout(hiTimer);
+  hiRaf = 0;
+  hiTimer = null;
+};
+
+const focusDriveCard = () => {
+  const pid = props.context.focusDrivePool || "";
+  if (props.context.activeTab !== "drive" || !pid) {
+    lastFocusKey = "";
+    return;
+  }
+  const key = `${pid}:${props.context.focusToken ?? 0}`;
+  if (key === lastFocusKey) return;
+  void nextTick(() => {
+    const runFocus = () => {
+      const escId = typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(pid)
+        : pid.replace(/["\\]/g, "\\$&");
+      const target = document.querySelector(`[data-drive-pool="${escId}"]`) as HTMLElement | null;
+      if (!target) return;
+      lastFocusKey = key;
+      target.scrollIntoView?.({ block: "start" });
+      target.classList?.remove("jump-hi");
+      void target.offsetWidth;
+      target.classList?.add("jump-hi");
+      if (hiTimer) clearTimeout(hiTimer);
+      hiTimer = setTimeout(() => { target.classList?.remove("jump-hi"); hiTimer = null; }, 950);
+    };
+    if (typeof requestAnimationFrame === "function") {
+      if (hiRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(hiRaf);
+      hiRaf = requestAnimationFrame(() => { hiRaf = 0; runFocus(); });
+    } else {
+      runFocus();
+    }
+  });
+};
 
 const resolveTabsTarget = () => {
   const el = document.getElementById("v2-disk-tabs");
@@ -49,13 +92,14 @@ const onSelectDomain = (id: string) => {
   if (id) props.bridge.selectDomain(id);
 };
 
-onMounted(() => { resolveTabsTarget(); props.bridge.syncTopHeight?.(); scrollActiveTab(); });
+onMounted(() => { resolveTabsTarget(); props.bridge.syncTopHeight?.(); scrollActiveTab(); focusDriveCard(); });
 onUpdated(() => props.bridge.syncTopHeight?.());
 watch([() => props.context.activeTab, () => props.context.tabs.length, () => tabsTarget.value, () => props.lang], () => {
   resolveTabsTarget();
   scrollActiveTab();
 });
-onBeforeUnmount(() => tabScroller.cancel());
+watch([() => props.context.activeTab, () => props.context.focusDrivePool, () => props.context.focusToken, () => props.context.driveHtml], focusDriveCard);
+onBeforeUnmount(() => { clearDriveHiTimer(); tabScroller.cancel(); });
 </script>
 
 <template>
@@ -73,7 +117,7 @@ onBeforeUnmount(() => tabScroller.cancel());
     <div v-if="!tabsTarget" ref="tabsFallback" class="ftabs" />
   </template>
 
-  <div v-if="context.activeTab === 'drive'" v-html="context.driveHtml" />
+  <MorphHtml v-if="context.activeTab === 'drive'" :html="context.driveHtml" :morph="bridge.morphHtml" />
   <template v-else>
     <div v-if="!context.hasDisk" class="card empty">
       {{ t(context.live && !context.isAdmin ? "disk.ov_empty_member" : "disk.ov_empty_admin") }}
@@ -114,8 +158,8 @@ onBeforeUnmount(() => tabScroller.cancel());
         />
       </div>
 
-      <div v-if="context.overviewHtml" v-html="context.overviewHtml" />
-      <div v-if="context.publicHtml" v-html="context.publicHtml" />
+      <MorphHtml v-if="context.overviewHtml" :html="context.overviewHtml" :morph="bridge.morphHtml" />
+      <MorphHtml v-if="context.publicHtml" :html="context.publicHtml" :morph="bridge.morphHtml" />
 
       <section
         v-if="context.workspaceMode === 'table' && context.wideTable"
@@ -129,13 +173,13 @@ onBeforeUnmount(() => tabScroller.cancel());
           <b>{{ context.workspaceTitle }}</b>
           <span v-if="context.workspaceHelpHtml" v-html="context.workspaceHelpHtml" />
           <span class="sp" />
-          <div class="stg-ws-ctrl" v-html="context.workspaceCtrlHtml" />
+          <MorphHtml cls="stg-ws-ctrl" :html="context.workspaceCtrlHtml" :morph="bridge.morphHtml" />
         </div>
-        <div v-if="context.workspaceZoomHtml" v-html="context.workspaceZoomHtml" />
-        <div v-if="context.workspaceErrHtml" v-html="context.workspaceErrHtml" />
+        <MorphHtml v-if="context.workspaceZoomHtml" :html="context.workspaceZoomHtml" :morph="bridge.morphHtml" />
+        <MorphHtml v-if="context.workspaceErrHtml" :html="context.workspaceErrHtml" :morph="bridge.morphHtml" />
         <DiskWideTable :table="context.wideTable" :lang="lang" :bridge="bridge" />
       </section>
-      <div v-else-if="context.workspaceBodyHtml" v-html="context.workspaceBodyHtml" />
+      <MorphHtml v-else-if="context.workspaceBodyHtml" :html="context.workspaceBodyHtml" :morph="bridge.morphHtml" />
     </template>
   </template>
 </template>

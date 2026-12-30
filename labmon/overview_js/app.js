@@ -509,6 +509,7 @@ function requestLazyMods(names, how, targetKey) {
 }
 // V2 Vue 3 岛托管句柄（仅当前页处于在线 #/log、#/people 或 #/disk 且对应岛已加载时非空，避免筛选/轮询重建 Vue 实例）。
 let V2_ACTIVE = null;
+let V2_FOCUS_SEQ = 0;
 function unmountV2Island() {
   if (!V2_ACTIVE) return;
   try { V2_ACTIVE.handle.unmount(); } catch {}
@@ -529,7 +530,7 @@ function mountOrUpdateV2Island(kind, r, view, bannersHtml, how = false) {
     ? {lang: langResolved(), filter: r.f || {}, context: buildOverviewV2Context()}
     : kind === "people"
       ? {lang: langResolved(), context: buildOverviewPeopleContext()}
-      : {lang: langResolved(), context: buildOverviewDiskContext(r)};
+      : {lang: langResolved(), context: {...buildOverviewDiskContext(r), focusToken: how === true ? ++V2_FOCUS_SEQ : V2_FOCUS_SEQ}};
   const nextKey = kind === "log"
     ? new URLSearchParams(Object.entries(nextProps.filter).filter(([, v]) => v).sort()).toString()
     : kind === "disk" ? `${r.tab || "all"}:${r.id || ""}` : "people";
@@ -786,11 +787,6 @@ function render(how, _kpiMemo = null) {
       mountOrUpdateV2Island(r.kind, r, view, bannersHtml, how);
       drawer(r, getKpi);
       if (FFOCUS) { const el = document.getElementById(FFOCUS); el?.focus({preventScroll: true}); FFOCUS = null; }
-      if (how === true && r.kind === "disk" && r.tab === "drive" && r.id) {
-        const escId = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(r.id) : String(r.id).replace(/["\\]/g, "\\$&");
-        const target = view.querySelector?.(`[data-drive-pool="${escId}"]`);
-        if (target) { target.scrollIntoView?.({block: "start"}); target.classList?.remove("jump-hi"); void target.offsetWidth; target.classList?.add("jump-hi"); setTimeout(() => target.classList?.remove("jump-hi"), 950); }
-      }
       tipCheck();
       fitPops();
       return;

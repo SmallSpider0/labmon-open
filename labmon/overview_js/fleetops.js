@@ -1035,7 +1035,7 @@ function buildOverviewPeopleContext() {
       return {
         tip: tipText,
         caption: t("admin.acct_use_cap_job", {pct: fpct(fr.job ?? 0)}),
-        segments: ks.map(k => ({val: fr[k] || 0, color: PSC[k], tip: t("admin.acct_use_item_pct", {state: PSN[k], h: h.h[k], pct: fpct(fr[k])}), cls: k === "lent" ? "hatch" : ""})),
+        barHtml: fbar(ks.map(k => [fr[k], PSC[k], t("admin.acct_use_item_pct", {state: PSN[k], h: h.h[k], pct: fpct(fr[k])}), k === "lent" ? "hatch" : ""]), 1),
       };
     })() : null;
     const dk = n ? diskOf(n, dkK) : null;
@@ -1078,6 +1078,7 @@ function buildOverviewPeopleBridge() {
     nav: href => nav(href),
     iconSvg: name => icon(name),
     syncTopHeight: () => syncTopHeight(),
+    morphHtml: (el, html) => morphHtml(el, html),
   };
 }
 let PER = {};               // 人员抽屉的近 30 天明细（打开时取，2 分钟内不重取）

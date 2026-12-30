@@ -36,6 +36,10 @@ const sortArrow = (col: DiskSortCol): string => {
   return props.table.sortDir < 0 ? "\u2193" : "\u2191";
 };
 
+const escText = (s: string): string => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const usedCellHtml = (row: DiskWideRowItem): string =>
+  `${row.usedBarHtml}<span class="sm num nw bar-val w-dk">${escText(row.usedText)}</span>`;
+
 const rowClasses = (row: DiskWideRowItem) => ({
   link: true,
   [`heat-${row.heatLv}`]: !row.notScanned && !!row.heatLv,
@@ -103,14 +107,7 @@ const rowClasses = (row: DiskWideRowItem) => ({
           <td v-if="row.notScanned" colspan="8" class="sm mut">{{ row.pendingText }}</td>
           <template v-else>
             <td class="dkb">
-              <div class="row" style="flex-wrap: nowrap">
-                <div class="bar thin" style="flex: 1">
-                  <span class="bar-fill">
-                    <i :style="{ width: `${Math.max(0, Math.min(100, row.usedBarPct))}%`, background: row.dot }" />
-                  </span>
-                </div>
-                <span class="sm num nw bar-val w-dk">{{ row.usedText }}</span>
-              </div>
+              <div class="row" style="flex-wrap: nowrap" v-html="usedCellHtml(row)" />
             </td>
             <td class="r" :data-label="t('common.col_24h')"><span v-if="row.d24HeatHtml" v-html="row.d24HeatHtml" /><template v-else>{{ row.d24Text }}</template></td>
             <td class="r hide-sm"><span v-if="row.d7HeatHtml" v-html="row.d7HeatHtml" /><template v-else>{{ row.d7Text }}</template></td>
