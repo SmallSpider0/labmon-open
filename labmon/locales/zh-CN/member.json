@@ -3389,7 +3389,7 @@
   "otherp_running": "在跑",
   "otherp_alerts": "{n} 告警",
   "home_log_proj_aria": "按项目筛选",
-  "home_log_proj_prefix": "项目：",
+  "home_log_proj_prefix": "项目",
   "home_log_proj_all": "全部项目",
   "home_log_proj_search": "搜索项目…",
   "home_log_scope_aria": "记录可见范围",

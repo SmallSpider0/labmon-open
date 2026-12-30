@@ -100,6 +100,7 @@ export interface OverviewHostBridge {
   readonly nav: (href: string) => void;
   readonly selecting?: () => boolean;
   readonly fitPops?: () => void;
+  readonly hideTip?: () => void;
   readonly syncTopHeight?: () => void;
   readonly groupRecords?: (
     rows: ReadonlyArray<RecordRow>,

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, onUpdated, reactive, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, onUpdated, reactive, ref, watch } from "vue";
 import type { Language, RecordRow as RecordRowData, RecordView, ReportTriage, ReportsSummary } from "../../../../labmon/types/api.generated";
 import { type RecordsApiClient, createRecordsApiClient } from "../../api/client";
 import type { OverviewHostBridge, RecordsFilter, RecordsHostContext } from "../../bridge/types";
@@ -74,7 +74,14 @@ const onTabClick = (ev: MouseEvent, href: string) => {
   props.bridge.nav(href);
 };
 
-onMounted(() => { resolveTabsTarget(); props.bridge.syncTopHeight?.(); });
+const scrollActiveTab = () => {
+  nextTick(() => {
+    const active = tabsTarget.value?.querySelector?.(".ftab.on") as HTMLElement | null;
+    active?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  });
+};
+
+onMounted(() => { resolveTabsTarget(); props.bridge.syncTopHeight?.(); scrollActiveTab(); });
 onUpdated(() => props.bridge.syncTopHeight?.());
 watch(() => flt(), resolveTabsTarget);
 
@@ -82,6 +89,7 @@ const fKey = computed(() => filterKeyOf(flt()));
 const isNotify = computed(() => flt().cat === "notify");
 const curEffView = computed(() => effView(flt()));
 const isReport = computed(() => isReportView(flt()));
+watch([() => curEffView.value, () => isReport.value, () => tabsTarget.value], scrollActiveTab);
 const hasPending = computed(() => lPending(flt()));
 const pendingOn = computed(() => isReport.value && hasPending.value);
 const logKeepHelpHtml = computed(() => { void props.lang; return props.bridge.helpTipHtml?.("log_keep") ?? ""; });
@@ -357,12 +365,13 @@ onBeforeUnmount(() => { if (qTimer) clearTimeout(qTimer); store.dispose(); });
           :open="openMenuKey === `lg:${m.k}`"
           :lang="lang"
           :t="t"
-          :aria-label="lm(`${m.k}_aria`)"
+          :aria-label="lm(`${m.k === 'project' ? 'proj' : m.k}_aria`)"
           :search-placeholder="lm(`${m.d}_search`)"
           :on-toggle="(k) => { openTriageRid = ''; openMenuKey = openMenuKey === k ? '' : k; }"
           :on-close="menuClose"
           :on-select="m.s"
           :on-fit-pops="bridge.fitPops"
+          :on-hide-tip="bridge.hideTip"
         />
         <span class="sp" />
         <span class="sm mut nw"><template v-if="totalCountText != null">{{ lm("total_cnt", { n: totalCountText }) }}</template><span v-if="logKeepHelpHtml" v-html="logKeepHelpHtml" /></span>

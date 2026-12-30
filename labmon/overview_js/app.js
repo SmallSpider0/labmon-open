@@ -561,6 +561,7 @@ function buildOverviewV2Bridge() {
     nav: href => nav(href),
     selecting: () => selecting(),
     fitPops: () => fitPops(),
+    hideTip: () => { if (typeof hideTip === "function") hideTip(); },
     syncTopHeight: () => syncTopHeight(),
     groupRecords: (rows, catOf) => recGroup(rows, catOf, rowKey),
     rowKey: e => rowKey(e),

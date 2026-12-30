@@ -74,6 +74,7 @@ describe("FilterMenu", () => {
     const onClose = vi.fn();
     const onToggle = vi.fn();
     const onFitPops = vi.fn();
+    const onHideTip = vi.fn();
     const w = mount(FilterMenu, {
       attachTo: document.body,
       props: {
@@ -88,10 +89,12 @@ describe("FilterMenu", () => {
         onClose,
         onToggle,
         onFitPops,
+        onHideTip,
       },
     });
     await nextTick();
     expect(onFitPops).toHaveBeenCalledTimes(1);
+    expect(onHideTip).toHaveBeenCalledTimes(1);
     const trig = w.find("#fm-lg_host").element as HTMLButtonElement;
     const panel = w.find("#fm-lg_host-panel");
     const search = w.find(".fm-q");

@@ -1026,7 +1026,7 @@ function tipBind(o = {}) {
     const r = TIPS.hover?.(e);
     if (r) return showTip(e, r[0], r[1]);
     const t = e.target.closest?.("[data-tip]");
-    if (t && t.closest?.('[data-popmenu][aria-expanded="true"], [data-pop][aria-expanded="true"], button[aria-haspopup="menu"][aria-expanded="true"], button[aria-haspopup="dialog"][aria-expanded="true"]')) return hideTip();
+    if (t && t.closest?.('[data-popmenu][aria-expanded="true"], [data-pop][aria-expanded="true"], button[aria-haspopup="menu"][aria-expanded="true"], button[aria-haspopup="dialog"][aria-expanded="true"], button[aria-haspopup="listbox"][aria-expanded="true"]')) return hideTip();
     t ? showTip(e, t.dataset.tip, t) : hideTip();
   };
   const onMove = e => {

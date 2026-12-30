@@ -774,4 +774,40 @@ describe("RecordsPage migrated ledger cases", () => {
     expect(w.find(".pop.keep").exists()).toBe(false);
     w.unmount();
   });
+
+  it("项目筛选无双冒号/原始 key、项目链接与正文有空格、激活标签滚入可视区并收起悬浮提示", async () => {
+    const hideTipSpy = vi.fn();
+    const scrollSpy = vi.fn();
+    const origScroll = (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView = scrollSpy;
+    try {
+      for (const lang of ["zh-CN", "en"] as const) {
+        const bridge: OverviewHostBridge = {
+          ...makeBridge(lang, async (u) => String(u).includes("cats_only=1")
+            ? mkJson({ view: "key", cats: { link: 1 }, views: { key: 1, report: 1, all: 1 } })
+            : mkJson({ view: "key", rows: [{ t: NOW - 10, kind: "dep", host: "srv-a", project: "proj-a", msg: "R-demo5" }], more: false, cats: null, views: null })),
+          hideTip: hideTipSpy,
+        };
+        const w = mount(RecordsPage, {
+          attachTo: document.body,
+          props: { lang, filter: { view: "report" }, context: makeContext(), bridge },
+        });
+        await flushPromises();
+        await nextTick();
+        expect(scrollSpy).toHaveBeenCalledWith({ block: "nearest", inline: "nearest" });
+        const projBtn = w.find('[data-fmenu="lg:project"]');
+        expect(projBtn.attributes("aria-label")).not.toContain("member.");
+        expect(projBtn.text()).not.toContain("：：");
+        expect(projBtn.text()).not.toContain(": :");
+        expect(projBtn.text()).toContain(lang === "zh-CN" ? "项目：" : "Project:");
+        expect(w.find(".rr-x").text()).toContain("proj-a R-demo5");
+        hideTipSpy.mockClear();
+        await projBtn.trigger("click");
+        expect(hideTipSpy).toHaveBeenCalled();
+        w.unmount();
+      }
+    } finally {
+      (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView = origScroll;
+    }
+  });
 });

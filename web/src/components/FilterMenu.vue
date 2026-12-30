@@ -32,6 +32,7 @@ const props = defineProps<{
   onClose?: (refocus: boolean) => void;
   onSelect?: (val: string) => void;
   onFitPops?: () => void;
+  onHideTip?: () => void;
 }>();
 
 const rootRef = ref<HTMLElement | null>(null);
@@ -114,6 +115,7 @@ watch(
   (isOpen) => {
     (isOpen ? document.addEventListener : document.removeEventListener).call(document, "pointerdown", onDocDown, true);
     if (!isOpen) return;
+    props.onHideTip?.();
     query.value = "";
     nextTick(() => {
       props.onFitPops?.();
@@ -148,7 +150,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", onDocDown, tru
       :aria-controls="panelId"
       :aria-label="computedAria"
       :data-tip="tipText"
-      @click.stop="onToggle?.(menuKey)"
+      @click.stop="onHideTip?.(); onToggle?.(menuKey)"
       @keydown="onTriggerKey"
     >
       <span v-if="prefix" class="fm-pre">{{ prefix }}{{ sep }}</span>

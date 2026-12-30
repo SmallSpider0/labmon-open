@@ -140,10 +140,7 @@ function onProjClick(ev: MouseEvent, pid: string): void {
         <button v-if="v.m === 'notify' && v.to" type="button" class="rchip" :data-rto="v.to" :data-tip="t('member.sh_rec_to_tip', { to: v.to })" @click.stop="onTo(v.to)">→ {{ v.to }}</button>
         <button v-for="hid in v.hs" :key="hid" type="button" class="rchip" :data-rf="hid" :data-tip="t('member.sh_rec_host_tip', { name: rName(hid, primary), id: hid })" @click.stop="onHost(hid)">{{ rName(hid, primary) }}</button>
         <span class="rr-x">
-          <template v-if="v.p">
-            <span class="nw"><span class="dot" :style="{ background: projCol(v.p) }" /><a v-if="visProj(v.p)" :href="`#/p/${encodeURIComponent(v.p)}`" @click.stop="onProjClick($event, v.p)">{{ v.p }}</a><span v-else>{{ v.p }}</span></span>
-            <span v-if="v.txt"> </span>
-          </template>{{ v.txt }}
+          <template v-if="v.p"><span class="nw"><span class="dot" :style="{ background: projCol(v.p) }" /><a v-if="visProj(v.p)" :href="`#/p/${encodeURIComponent(v.p)}`" @click.stop="onProjClick($event, v.p)">{{ v.p }}</a><span v-else>{{ v.p }}</span></span>{{ v.txt ? " " : "" }}</template>{{ v.txt }}
         </span>
         <span v-if="v.m === 'op' || v.m === 'maint'" class="badge" :class="v.bdg.c">{{ v.bdg.t }}</span>
         <template v-if="v.m === 'notify'">
