@@ -3,6 +3,7 @@ import json
 from threading import Event
 from types import SimpleNamespace
 from unittest import mock
+from urllib.parse import urljoin
 
 from labmon import announcements, colabpool, collect, projects, serve, state, users, util
 from tests import fixtures
@@ -105,7 +106,9 @@ class ProjectRevisionsTest(SmallTest):
         self.assertEqual(self.read(self.owner, "jobs.json")["items"], snap["jobs"])
         self.assertEqual(self.read(self.owner)["jobs"], snap["jobs"])
         shell = self.request(self.owner, "")[2]
-        self.assertIn(b'"lite":true', shell)
+        self.assertNotIn(b'"lite":true', shell)
+        self.assertIn(b'__LABMON_BOOT_MODE__ = "project"', shell)
+        self.assertTrue(later["lite"])
         self.assertNotIn(b'"id":"edge"', shell)
 
     def test_query_jobs_and_focus(self):
@@ -216,7 +219,10 @@ class ProjectRevisionsTest(SmallTest):
     def test_collection_and_sections(self):
         snap = collect.collect(self.proj.cfg, self.proj.out, use_ssh=False)
         self.assertEqual(self.proj.snapshot()["content_rev"], snap["content_rev"])
-        self.assertIn(snap["content_rev"], (self.proj.out / "index.html").read_text())
+        offline = (self.proj.out / "index.html").read_text()
+        self.assertIn(snap["content_rev"], offline)
+        raw = offline.split('<script id="labmon-offline-data" type="application/json">', 1)[1].split("</script>", 1)[0]
+        self.assertEqual(json.loads(raw), json.loads(self.path.read_bytes()))
         first = self.read(self.owner)
         heartbeat = dict(snap, generated=snap["generated"] + 1)
         collect.project_revisions(heartbeat)
@@ -250,6 +256,7 @@ class ProjectRevisionsTest(SmallTest):
     def test_unavailable_never_serves_offline_bytes(self):
         offline = self.proj.out / "index.html"
         offline.write_text("offline-private")
+        self.enterContext(mock.patch.object(serve.Handler, "_me", side_effect=AssertionError))
         for raw in (None, '{"bad":"private"', '["private"]', '{}'):
             if raw:
                 self.path.write_text(raw)
@@ -259,9 +266,12 @@ class ProjectRevisionsTest(SmallTest):
                 self.assertNotIn(b"private", body)
                 self.assertEqual(headers["Cache-Control"], "no-store")
                 if suffix in ("", "index.html"):
-                    self.assertIn(b"ME", body)
-                    self.assertIn(b"alice", body)
+                    self.assertIn(b"<meta http-equiv=refresh content=5>", body)
+                    self.assertIn("快照暂不可用".encode(), body)
+                    self.assertNotRegex(body, rb"<script|ME|alice|role|entry|resolved_lang")
                     self.assertNotIn(self.owner.encode(), body)
+                else:
+                    self.assertEqual((headers["Content-Type"], body), ("application/json", b"{}"))
         state.save_json(self.path, dict(id="demo", title="private"))
         with mock.patch.object(colabpool, "filter_project_snapshot_for_viewer", side_effect=ValueError):
             for suffix in ("", "snapshot.json", "snapshot.json?lite=1", "jobs.json", "resources.json"):
@@ -294,7 +304,9 @@ class ProjectRevisionsTest(SmallTest):
         updated = self.read(self.admin)
         self.assertNotEqual(admin["content_rev"], updated["content_rev"])
         self.assertNotEqual(owner["content_rev"], admin["content_rev"])
-        self.assertIn(b"private-job", self.request(self.owner, "")[2])
+        shell = self.request(self.owner, "")[2]
+        self.assertNotIn(b"private-job", shell)
+        self.assertIn(b"private-job", self.request(self.owner, "snapshot.json?lite=1")[2])
         paths = ("snapshot.json?lite=1", "jobs.json", "resources.json")
         tags = {}
         for path in paths:
@@ -311,7 +323,7 @@ class ProjectRevisionsTest(SmallTest):
         revoked = self.read(self.owner)
         self.assertFalse(revoked["jobs"])
         self.assertNotEqual(owner["content_rev"], revoked["content_rev"])
-        self.assertNotIn(b"private-job", self.request(self.owner, "")[2])
+        self.assertEqual(shell, self.request(self.owner, "")[2])
         self.assertEqual(updated["content_rev"], self.read(self.admin)["content_rev"])
         self.assertEqual(self.proj.snapshot(), snap)
         projects.set_owner("demo", None, "boss")
@@ -360,7 +372,8 @@ class ProjectRevisionsTest(SmallTest):
             view = json.loads(body)
             self.assertEqual(view["revisions"], snap["revisions"])
             self.assertEqual(digest.call_count, 1)
-            self.assertIn(view["content_rev"].encode(), self.request(self.owner, "")[2])
+            self.assertNotIn(view["content_rev"].encode(), self.request(self.owner, "")[2])
+            self.assertEqual(self.read(self.owner, "snapshot.json?lite=1")["content_rev"], view["content_rev"])
             self.assertEqual(self.request(self.owner, etag=headers["ETag"])[0], 304)
             self.assertEqual(digest.call_count, 1)
         state.save_json(self.path, dict(snap, generated=11))
@@ -386,7 +399,12 @@ class ProjectRevisionsTest(SmallTest):
             code, _, page = self.request(self.admin, "")
         self.assertEqual(roles, ["admin", "user"])
         self.assertEqual(code, 200)
-        self.assertIn(b'"role": "user"', page)
+        self.assertNotIn(b'"role"', page)
+        code, _, me = fixtures.memory_request("/api/me", self.admin, board=self.board)
+        self.assertEqual((code, json.loads(me)["role"]), (200, "user"))
+        lite = self.read(self.admin, "snapshot.json?lite=1")
+        self.assertNotIn("announcements_all", lite)
+        self.assertEqual(lite, collect.project_lite_projection(self.read(self.admin)))
         self.assertNotIn(b"announcements_all", page)
 
     def test_online_shell_uses_lite_projection_while_offline_keeps_full(self):
@@ -409,15 +427,100 @@ class ProjectRevisionsTest(SmallTest):
                 code, headers, shell_bytes = self.request(self.owner, "")
                 self.assertEqual(code, 200)
                 shell = shell_bytes.decode("utf-8")
-                self.assertIn('"lite":true', shell)
+                self.assertNotIn('"lite":true', shell)
+                self.assertIn('window.__LABMON_BOOT_MODE__ = "project";', shell)
+                self.assertIn('id="labmon-offline-data"', offline_html)
                 self.assertNotIn(f'"{old_id}"', shell)
                 self.assertNotIn('"history":[{', shell)
                 self.assertNotIn('"util_hourly":{"', shell)
                 self.assertEqual(self.request(self.owner, "", etag=headers["ETag"])[0], 304)
                 lite_bytes = self.request(self.owner, "snapshot.json?lite=1")[2]
-                self.assertIn(lite_bytes.decode("utf-8").replace("<", r"\u003c"), shell)
+                self.assertNotIn(lite_bytes.decode("utf-8").replace("<", r"\u003c"), shell)
+                self.assertNotIn(f'"{old_id}"', lite_bytes.decode())
+                self.assertTrue(json.loads(lite_bytes)["lite"])
                 full_bytes = self.request(self.owner, "snapshot.json")[2]
                 self.assertLess(len(lite_bytes) * 2, len(full_bytes))
+                self.assertEqual(json.loads(lite_bytes), collect.project_lite_projection(json.loads(full_bytes)))
+
+    def test_shared_shell_across_projects_and_entries(self):
+        projects.put_config("other", 'id = "other"\n', owner="bob")
+        second = self.board.projects["other"] = serve.Project("other")
+        for proj in (self.proj, second):
+            collect.collect(proj.cfg, proj.out, use_ssh=False, write_html=False)
+        with (mock.patch.object(serve, "_HTML_CACHE", serve.OrderedDict()),
+              mock.patch.object(serve.Handler, "_me", side_effect=AssertionError),
+              mock.patch.object(collect, "online_shell", wraps=collect.online_shell) as render):
+            code, headers, shell = self.request(self.owner, "")
+            self.assertEqual(code, 200)
+            self.assertIn(b"<title>labmon</title>", shell)
+            self.assertNotRegex(shell, rb'let (D|ME)\b|labmon-(offline-)?data|alice|demo|content_rev|resolved_lang')
+            self.assertEqual(shell, collect._pages.online_shell("page.html", asset_prefix="../../assets/").encode())
+            tag = headers["ETag"]
+            code, h, body = fixtures.memory_request("/p/other/", self.member, board=self.board, entry="public")
+            self.assertEqual((code, h["ETag"], body), (200, tag, shell))
+            self.assertEqual(self.request(self.admin, "index.html", etag=tag)[0], 304)
+            state.save_json(self.path, dict(self.proj.snapshot(), title="修改后的标题"))
+            self.assertEqual(self.request(self.owner, "", etag=tag)[0], 304)
+            code, h, body = self.request(self.owner, "?_ui=", etag=tag)
+            self.assertEqual((code, h["Cache-Control"], body), (200, "no-store", shell))
+            self.assertNotIn("ETag", h)
+            self.assertEqual(h["X-Labmon-UI-Version"], collect.ui_version())
+            self.assertEqual(render.call_count, 1)
+            self.assertEqual(list(serve._HTML_CACHE), [("project-shell", "zh-CN")])
+            self.assertEqual(serve._HTML_CACHE["project-shell", "zh-CN"][0], ("zh-CN", collect.asset_sig()))
+
+    def test_cached_shell_and_lite_recheck_access(self):
+        state.save_json(self.path, dict(id="demo", generated=10, title="仅查看者可见"))
+        paths = ("", "index.html", "snapshot.json?lite=1")
+        tags = {path: self.request(self.owner, path)[1]["ETag"] for path in paths}
+
+        def check(token, expected, validators=tags):
+            for path, tag in validators.items():
+                code, headers, body = self.request(token, path, etag=tag)
+                self.assertEqual(code, 302 if expected == 401 and path in ("", "index.html") else expected, path)
+                self.assertNotIn("仅查看者可见".encode(), body)
+                if code == 302:
+                    self.assertTrue(headers["Location"].startswith("../../login?next=p/demo/"))
+
+        check(None, 401)
+        check(self.member, 403)
+        check(self.owner, 304)
+        fixtures.add_account("second", "admin")
+        admin_tags = {path: self.request(self.admin, path)[1]["ETag"] for path in paths}
+        check(self.admin, 304, admin_tags)
+        users.set_role("boss", "user", "second")
+        check(self.admin, 403, admin_tags)
+        users.set_role("boss", "admin", "second")
+        projects.set_owner("demo", "bob", "boss")
+        check(self.owner, 403)
+        users.revoke("bob", "boss")
+        check(self.member, 401)
+        # 登记已删，模拟采集列表与磁盘快照尚未清理。
+        projects.cfg_file("demo").unlink()
+        check(self.owner, 404)
+        check(self.admin, 404, admin_tags)
+
+    def test_project_relative_urls_and_standby(self):
+        state.save_json(self.path, dict(id="demo", generated=10))
+        with mock.patch.object(serve.LS, "primary", return_value=False):
+            code, headers, _ = fixtures.memory_request("/p/demo", self.owner, board=self.board)
+            self.assertEqual((code, headers["Location"]), (302, "demo/"))
+            code, headers, _ = fixtures.memory_request("/p/demo?_ui=1", self.owner, board=self.board)
+            self.assertEqual((code, headers["Location"]), (302, "demo/?_ui=1"))
+            self.assertEqual(fixtures.memory_request("/api/me", self.owner, board=self.board)[0], 200)
+            self.assertEqual(self.request(self.owner, "snapshot.json?lite=1")[0], 200)
+            code, _, shell = self.request(self.owner, "")
+            self.assertEqual(code, 200)
+            self.assertEqual(self.request(self.owner, "index.html")[2], shell)
+        for root in ("https://example.invalid/", "https://example.invalid/prefix/"):
+            target = urljoin(root + "p/demo?_ui=1", headers["Location"])
+            self.assertEqual(target, root + "p/demo/?_ui=1")
+            for base in (target, urljoin(root, "p/demo/"), root + "p/demo/index.html"):
+                self.assertEqual(urljoin(base, "../../api/me"), root + "api/me")
+                self.assertEqual(urljoin(base, "snapshot.json?lite=1"), root + "p/demo/snapshot.json?lite=1")
+                for part in shell.decode().split('"'):
+                    if "assets/" in part:
+                        self.assertEqual(urljoin(base, part), root + "assets/" + part.split("/")[-1])
 
     def test_announcement_starts_during_build(self):
         state.save_json(self.path, dict(id="demo", generated=10))

@@ -313,7 +313,7 @@ class SharedQendE2ETest(LargeTest):
 
     def _eval_gap_why(self, root_dir, queue_rel, qend_events, t_batch1_end, t_batch2_start):
         from labmon import collect as C
-        page_html = C.render_page("page.html", {"id": "pa", "hosts": [], "lanes": [], "jobs": []})
+        page_html = C.render_offline("page.html", {"id": "pa", "hosts": [], "lanes": [], "jobs": []})
         script = SCRIPT_RE.findall(page_html)[0]
         js_path = self.d / "page_e2e.js"
         js_path.write_text(script, encoding="utf-8")

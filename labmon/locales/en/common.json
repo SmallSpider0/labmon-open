@@ -1589,6 +1589,9 @@
   "boot_net_err": "Unable to reach the board right now. Please retry.",
   "boot_http_err": "Failed to load initial data",
   "boot_script_err": "Failed to load page scripts. Please reload.",
+  "boot_forbidden": "You don’t have access to this project.",
+  "boot_not_found": "Project not found. It may have been deleted.",
+  "boot_back_home": "Back to overview",
   "boot_retry": "Retry",
   "boot_reload": "Reload"
 }

@@ -32,12 +32,18 @@ function loadBoot(opts = {}) {
     i18n: req.i18n,
   });
   ctx.__LABMON_MANUAL_BOOT__ = true;
+  ctx.__LABMON_BOOT_MODE__ = opts.mode || "overview";
   ctx.__LABMON_BOOT_LANG__ = opts.lang || "zh-CN";
-  ctx.__LABMON_I18N_ASSETS__ = opts.i18nAssets || {
+  ctx.__LABMON_I18N_ASSETS__ = opts.i18nAssets || (opts.mode === "project" ? {
+    "zh-CN": "../../assets/i18n-page-zh-CN.000000000000.js",
+    en: "../../assets/i18n-page-en.000000000000.js",
+  } : {
     "zh-CN": "assets/i18n-overview-zh-CN.000000000000.js",
     en: "assets/i18n-overview-en.000000000000.js",
-  };
-  ctx.__LABMON_BOOT_SCRIPTS__ = opts.scripts || ["assets/common.js", "assets/ov-core.js", "assets/ov-home.js", "assets/ov-app.js"];
+  });
+  ctx.__LABMON_BOOT_SCRIPTS__ = opts.scripts || (opts.mode === "project"
+    ? ["../../assets/common.js", "../../assets/pg-core.js", "../../assets/pg-app.js"]
+    : ["assets/common.js", "assets/ov-core.js", "assets/ov-home.js", "assets/ov-app.js"]);
   new vm.Script(req.bootSrc, {filename: "web_boot.js"}).runInContext(ctx);
   return ctx;
 }
@@ -157,6 +163,78 @@ async function main() {
     console.log(JSON.stringify({listCalls, catsCalls, rowsAfterList, rowsAfterFail, hasRow: viewAfterList.includes("CATS_INDEP_ROW") || rowsAfterList.includes("CATS_INDEP_ROW")}));
     return;
   }
+  if (req.mode === "project_ok") {
+    const calls = [], loaded = [];
+    const ctx = loadBoot({
+      mode: "project",
+      path: "/prefix/p/proj-a/",
+      lang: req.lang || "zh-CN",
+      fetch: async u => {
+        calls.push(u);
+        return u === "../../api/me" ? mkResp(200, req.me || req.adminMe) : mkResp(200, req.projSnap);
+      },
+    });
+    const res = await ctx.loadProjectBootstrap({
+      loadScript: async s => {
+        if (s.endsWith("common.js") && (!ctx.ME || !ctx.D)) throw new Error("ME/D missing before common.js");
+        loaded.push(s);
+      },
+    });
+    console.log(JSON.stringify({res, calls, loaded, title: ctx.document.title, ready: !!ctx.__LABMON_BOOT_READY__, me: ctx.ME?.name, ro: !!ctx.D?.readonly}));
+    return;
+  }
+  if (req.mode === "project_status") {
+    const out = {};
+    for (const st of [401, 403, 404, 503]) {
+      const calls = [], loaded = [], redirects = [];
+      const ctx = loadBoot({
+        mode: "project",
+        path: "/prefix/p/proj-a/",
+        hash: "#sec",
+        fetch: async u => {
+          calls.push(u);
+          return u === "../../api/me" ? mkResp(200, req.userMe) : mkResp(st, {error: "err_" + st});
+        },
+      });
+      const res = await ctx.loadProjectBootstrap({
+        retryDelayMs: 5000,
+        setTimeout: () => 1,
+        clearTimeout: () => {},
+        onLogin: () => { redirects.push(1); ctx.labmonToLogin(); },
+        loadScript: async s => { loaded.push(s); },
+      });
+      out[String(st)] = {res, calls, loaded, redirects: redirects.length, href: ctx.location.href, html: ctx.document.getElementById("app").innerHTML};
+    }
+    console.log(JSON.stringify(out));
+    return;
+  }
+  if (req.mode === "project_abort") {
+    const releases = [];
+    const loaded = [];
+    const ctx = loadBoot({
+      mode: "project",
+      path: "/p/proj-a/",
+      fetch: u => new Promise(resolve => {
+        releases.push(() => resolve(mkResp(200, u === "../../api/me" ? req.userMe : req.projSnap)));
+      }),
+    });
+    const p = ctx.loadProjectBootstrap({loadScript: async s => { loaded.push(s); }});
+    ctx.__LABMON_BOOT_ABORT__();
+    releases.forEach(fn => fn());
+    const res = await p;
+    console.log(JSON.stringify({res, loaded, hasMe: "ME" in ctx, hasD: "D" in ctx, ready: !!ctx.__LABMON_BOOT_READY__}));
+    return;
+  }
+  if (req.mode === "project_offline_zero_fetch") {
+    let fetched = 0;
+    const ctx = mkBaseCtx({protocol: "file:", path: "/x/index.html", hash: "", fetch: async () => { fetched++; throw new Error("offline fetch"); }});
+    const dm = req.offlineHtml.match(/<script id="labmon-offline-data" type="application\/json">([\s\S]*?)<\/script>/);
+    const sm = req.offlineHtml.match(/<script>([\s\S]*?)<\/script>/);
+    ctx.document.getElementById("labmon-offline-data").textContent = dm[1];
+    new vm.Script(sm[1], {filename: "project-offline.js"}).runInContext(ctx);
+    console.log(JSON.stringify({fetched, me: run(ctx, "ME"), id: run(ctx, "D && D.id"), hasBoot: Array.isArray(ctx.__LABMON_BOOT_SCRIPTS__), hasApp: ctx.document.getElementById("app").innerHTML.length > 0}));
+    return;
+  }
   throw new Error("unknown mode: " + req.mode);
 }
 main().catch(e => { console.error(e.stack || e); process.exit(1); });
@@ -176,8 +254,10 @@ class WebBootTest(LargeTest):
             "i18n": {"zh-CN": {"common": json.loads((ROOT / "labmon" / "locales" / "zh-CN" / "common.json").read_text(encoding="utf-8"))},
                      "en": {"common": json.loads((ROOT / "labmon" / "locales" / "en" / "common.json").read_text(encoding="utf-8"))}},
             "adminMe": {"name": "boss", "role": "admin", "admin": True, "resolved_lang": "zh-CN"},
+            "userMe": {"name": "alice", "role": "user", "admin": False, "resolved_lang": "zh-CN"},
             "adminSnap": {"generated": 1795140000, "hosts": [], "projects": [], "reports_summary": {"pending": 0, "total": 0}},
             "userSnap": {"generated": 1795140000, "hosts": [], "projects": [], "reports_summary": {"pending": 0, "total": 0}, "access": {"own": [], "hosts": [], "pools": []}},
+            "projSnap": {"id": "proj-a", "title": "Alpha", "owner": "alice", "can_manage": True, "readonly": False, "lite": True, "generated": 1795140000, "hosts": [], "lanes": [], "jobs": []},
         }
         if extra:
             payload.update(extra)
@@ -232,7 +312,7 @@ class WebBootTest(LargeTest):
         ])
 
     def test_offline_single_file_zero_fetch_and_records_hint(self):
-        offline = C.render_page("overview.html", S.overview())
+        offline = C.render_offline("overview.html", S.overview())
         got = self._run_probe("offline_zero_fetch", {"offlineHtml": offline})
         self.assertEqual(got["fetched"], 0)
         self.assertIsNone(got["me"])
@@ -240,11 +320,56 @@ class WebBootTest(LargeTest):
         self.assertIn("labmon serve", got["view"])
 
     def test_log_cats_slow_or_failed_does_not_block_rows(self):
-        offline = C.render_page("overview.html", S.overview())
+        offline = C.render_offline("overview.html", S.overview())
         got = self._run_probe("log_cats_nonblocking", {"offlineHtml": offline})
         self.assertEqual((got["listCalls"], got["catsCalls"]), (1, 1))
         self.assertEqual(got["rowsAfterList"], ["CATS_INDEP_ROW"])
         self.assertEqual(got["rowsAfterFail"], ["CATS_INDEP_ROW"])
+
+    def test_project_boot_proxy_title_and_lang_sync(self):
+        got = self._run_probe("project_ok", {"me": {"name": "boss", "role": "admin", "admin": True, "resolved_lang": "en"}})
+        self.assertEqual(got["res"]["status"], "ok")
+        self.assertEqual(got["calls"], ["../../api/me", "snapshot.json?lite=1"])
+        self.assertEqual(got["title"], "Alpha · labmon")
+        self.assertTrue(got["ready"])
+        self.assertEqual(got["me"], "boss")
+        self.assertEqual(got["loaded"], [
+            "../../assets/i18n-page-en.000000000000.js",
+            "../../assets/common.js", "../../assets/pg-core.js", "../../assets/pg-app.js",
+        ])
+
+    def test_project_boot_auth_and_error_statuses(self):
+        got = self._run_probe("project_status")
+        self.assertEqual(got["401"]["res"], {"status": "login"})
+        self.assertEqual(got["401"]["redirects"], 1)
+        self.assertEqual(got["401"]["href"], "http://127.0.0.1:8765/prefix/login?next=p%2Fproj-a%2F#sec")
+        self.assertEqual(got["403"]["res"], {"status": "forbidden", "httpStatus": 403})
+        self.assertIn("没有权限", got["403"]["html"])
+        self.assertIn('href="../../"', got["403"]["html"])
+        self.assertEqual(got["404"]["res"], {"status": "not_found", "httpStatus": 404})
+        self.assertIn("找不到", got["404"]["html"])
+        self.assertIn('href="../../"', got["404"]["html"])
+        self.assertEqual(got["503"]["res"], {"status": "waiting", "httpStatus": 503})
+        self.assertIn("第一次采集还没完成", got["503"]["html"])
+        for st in ("401", "403", "404", "503"):
+            self.assertEqual(got[st]["loaded"], [], st)
+
+    def test_project_boot_abort_stops_script_load(self):
+        got = self._run_probe("project_abort")
+        self.assertEqual(got["res"], {"status": "aborted"})
+        self.assertEqual(got["loaded"], [])
+        self.assertFalse(got["hasMe"] or got["hasD"] or got["ready"])
+
+    def test_project_offline_single_file_zero_fetch(self):
+        snap = S.project()
+        offline = C.render_offline("page.html", snap, title="OfflineProj")
+        self.assertIn("<title>OfflineProj</title>", offline)
+        got = self._run_probe("project_offline_zero_fetch", {"offlineHtml": offline})
+        self.assertEqual(got["fetched"], 0)
+        self.assertIsNone(got["me"])
+        self.assertEqual(got["id"], snap["id"])
+        self.assertFalse(got["hasBoot"])
+        self.assertTrue(got["hasApp"])
 
 
     def test_tsc_strict_when_available(self):

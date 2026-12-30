@@ -32,6 +32,7 @@ from labmon import config as K  # noqa: E402
 from labmon import dist as DI  # noqa: E402
 from labmon import hostcheck as HC  # noqa: E402
 from labmon import maint as MT  # noqa: E402
+from labmon import projects as PJ  # noqa: E402
 from labmon import users as U  # noqa: E402
 from labmon.__main__ import main as cli  # noqa: E402
 from labmon.config import ConfigError  # noqa: E402
@@ -218,6 +219,7 @@ class HealthTest(_Env, MediumTest):
         srv = Server(("127.0.0.1", 0), [])
         port = self.run_srv(srv)
         tok = make_token()
+        PJ.put_config("a", 'id = "a"\n')
         srv.projects = {"a": mock.Mock(id="a")}
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
         c.request("GET", "/p/a", headers={"Authorization": f"Bearer {tok}"})

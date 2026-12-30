@@ -5,8 +5,10 @@ import contextlib
 import gzip
 import http.client
 import json
+import re
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 from labmon import agent as AG
@@ -209,6 +211,44 @@ class ServeRoutesTableSmallTest(SmallTest):
         self.assertEqual(ctx.exception.code, 403)
 
 
+class ProjectShellRoutesTest(SmallTest):
+    def test_project_boot_resources_and_validators(self):
+        fixtures.isolated(self, primary=True, reset_overview=True)
+        viewer = fixtures.make_token("reader", "user", ("read",))
+        PJ.put_config("demo", 'id = "demo"\n', owner="reader")
+        proj = S.Project("demo")
+        board = SimpleNamespace(projects={"demo": proj}, shutdown_ev=threading.Event(),
+                                min_client_commit=None, ephemeral_urls=[], secure=False)
+        write_atomic(proj.out / "snapshot.json", json.dumps({"id": "demo", "generated": 1, "pad": "x" * 2048}))
+
+        def get(path, **kw):
+            return fixtures.memory_request(path, viewer, board=board, **kw)
+
+        for path in ("/p/demo/", "/p/demo/snapshot.json?lite=1", "/intro.html"):
+            code, headers, body = get(path)
+            self.assertEqual((code, headers["Cache-Control"]), (200, "private, no-cache"))
+            self.assertEqual(headers["X-Frame-Options"], "SAMEORIGIN")
+            status, head, empty = get(path, method="HEAD")
+            self.assertEqual((status, head["ETag"], empty), (200, headers["ETag"], b""))
+            code, gz, data = get(path, headers={"Accept-Encoding": "gzip"})
+            self.assertEqual((code, gz["Content-Encoding"], gzip.decompress(data)), (200, "gzip", body))
+            self.assertNotEqual(headers["ETag"], gz["ETag"])
+            with mock.patch.object(S, "_packed_raw", side_effect=AssertionError):
+                code, cached, data = get(path, headers={"Accept-Encoding": "gzip"}, etag=gz["ETag"])
+                self.assertEqual((code, data, cached["Vary"]), (304, b"", gz["Vary"]))
+        shell = get("/p/demo/")[2].decode()
+        names = set(re.findall(r'"\.\./\.\./assets/([^"]+)"', shell))
+        assets = C.static_assets()
+        self.assertEqual(names, {n for n in assets if n.startswith(("i18n-page-", "web-meta.", "web-boot.", "common.", "page.", "pg-"))})
+        for name in names:
+            path = "/assets/" + name
+            code, headers, body = get(path)
+            self.assertEqual((code, body), (200, assets[name][0]))
+            self.assertIn("immutable", headers["Cache-Control"])
+            self.assertEqual(get(path, etag=headers["ETag"])[0], 304)
+        self.assertEqual(fixtures.memory_request("/assets/" + next(iter(names)), None, board=board)[0], 401)
+
+
 class ServeGetMatrixTest(MediumTest):
     """4b：全量 GET 路由 × 多身份状态码矩阵（内网 + 公网）与通用 HTTP 响应契约快照表。"""
 
@@ -355,6 +395,7 @@ class ServeGetMatrixTest(MediumTest):
             ("/p/p-alice", {"anon": 302, "alice": 302, "bob": 403, "admin": 302}),
             ("/p/p-alice/", {"anon": 302, "alice": 200, "bob": 403, "admin": 200}),
             ("/p/p-alice/index.html", {"anon": 302, "alice": 200, "bob": 403, "admin": 200}),
+            ("/p/p-alice/snapshot.json?lite=1", {"anon": 401, "alice": 200, "bob": 403, "admin": 200}),
             ("/p/p-alice/snapshot.json", {"anon": 401, "alice": 200, "bob": 403, "admin": 200}),
             ("/p/p-alice/events.json", {"anon": 401, "alice": 200, "bob": 403, "admin": 200}),
             ("/p/p-alice/unknown", {"anon": 302, "alice": 404, "bob": 403, "admin": 404}),
@@ -416,6 +457,7 @@ class ServeGetMatrixTest(MediumTest):
             ("/records.json", "private, no-cache", False),
             ("/p/p-alice/", "private, no-cache", True),
             ("/p/p-alice/snapshot.json", "private, no-cache", True),
+            ("/p/p-alice/snapshot.json?lite=1", "private, no-cache", True),
             ("/p/p-alice/events.json", "private, no-cache", False),
             ("/api/disk/detail.json", "private, no-cache", False),
             ("/api/overview/occ.json", "private, no-cache", False),

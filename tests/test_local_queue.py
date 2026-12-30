@@ -239,8 +239,9 @@ class LocalQueueTest(LargeTest):
         self.assertEqual(snap["alerts"], [])
         html = (out / "index.html").read_text()
         self.assertIn("<title>测试监控</title>", html)
-        self.assertIn("let D = {", html)
-        self.assertNotIn("labmon-offline-data", html)
+        self.assertIn('let D = JSON.parse(document.getElementById("labmon-offline-data").textContent)', html)
+        raw = html.split('<script id="labmon-offline-data" type="application/json">', 1)[1].split("</script>", 1)[0]
+        self.assertEqual(json.loads(raw), json.loads((out / "snapshot.json").read_text()))
         self.assertNotIn("/*__DATA__*/null", html)
         self.assertEqual(json.loads((out / "snapshot.json").read_text())["schema"], C.SCHEMA)
         self.assertEqual(snap["attempts"], [])                            # 工作台还没存这台的用量记录

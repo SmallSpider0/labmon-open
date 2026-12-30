@@ -67,8 +67,8 @@
 <a id="c152"></a>
 ### 152. 页面身份裁剪、401 回登录页与账号管理视图
 
-- **唯一实现（全量）**：`users.me`（`serve.Handler._me_packed`、`web_assets.fill`）；前端 `canOps` / `canWrite` / `canWeight` / `opsNote` / `toLogin`（common.js）、`labmon/login.html`、`ACC` / `accClearSensitive` / `accGoogleEmail` / `accSaveGoogleEmail` / `accLoad`（含 `googleEmail`） / `accPost` / `accAct` / `tokAdminOptSync` / `accountFormSubPop` / `avatarRemoveSubPop` / `googleEmailSec` / `mePage` / `accItem` / `accShow`（overview_js/account.js）、`directoryDrawer`（overview_js/fleetops.js）
-- **口径**：**页面身份裁剪、401 回登录页与账号管理视图**：`users.me` 为页面内嵌 `ME` 与 `/api/me` 同源，前端按 `canOps`/`canWrite`/`canWeight` 裁剪操作入口（公网管理员将平台操作换成提示），遇 401 统一跳转登录页。
+- **唯一实现（全量）**：`users.me`（`GET /api/me`）；前端 `canOps` / `canWrite` / `canWeight` / `opsNote` / `toLogin`（common.js）、`labmon/login.html`、`ACC` / `accClearSensitive` / `accGoogleEmail` / `accSaveGoogleEmail` / `accLoad`（含 `googleEmail`） / `accPost` / `accAct` / `tokAdminOptSync` / `accountFormSubPop` / `avatarRemoveSubPop` / `googleEmailSec` / `mePage` / `accItem` / `accShow`（overview_js/account.js）、`directoryDrawer`（overview_js/fleetops.js）
+- **口径**：**页面身份裁剪、401 回登录页与账号管理视图**：`users.me` 经 `GET /api/me` 供总览与项目页轻壳并发拉取，前端按 `canOps`/`canWrite`/`canWeight` 裁剪操作入口（公网管理员将平台操作换成提示），遇 401 统一跳转登录页。
 
 <a id="c153"></a>
 ### 153. 共享盘用量扫描、默认公共目录、归属判定与按人投影

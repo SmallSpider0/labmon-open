@@ -182,8 +182,12 @@ class LanguageAccountTest(MediumTest):
             self.assertIn("Lane 2", view["alerts"][0]["msg"])
         self.assertNotEqual(zh[0][1]["content_rev"], en[0][1]["content_rev"])
         self.assertEqual(en[3][1]["projects"][0]["alert_msgs"], [en[0][1]["alerts"][0]["msg"]])
-        self.assertIn("Lane 2", en[-2][1])
-        self.assertIn('"resolved_lang": "en"', en[-2][1])
+        self.assertNotIn("Lane 2", en[-2][1])
+        self.assertNotIn("resolved_lang", en[-2][1])
+        self.assertIn('window.__LABMON_BOOT_LANG__ = "en";', en[-2][1])
+        self.assertIn('src="../../assets/i18n-page-en.', en[-2][1])
+        me = self.request()
+        self.assertEqual((me["lang"], me["resolved_lang"]), ("en", "en"))
         self.assertNotIn("Lane 2", en[-1][1])
         self.assertIn('window.__LABMON_BOOT_LANG__ = "en";', en[-1][1])
         self.assertEqual({key[3] for key in serve._PROJ_VIEW_CACHE if key[0] == str(proj.out / "snapshot.json")}, {"zh-CN", "en"})
@@ -324,9 +328,9 @@ class LanguageAssetsTest(MediumTest):
         self.assertIn('"deep_board":"Visual: what you see on the dashboard"', old_ov)
         self.assertNotIn('"username":"Username"', old_pg)
         self.assertNotIn('"deep_board":', old_pg)
-        self.assertIn(r'"username":"Username"', collect.render_page("overview.html", {}))
-        self.assertIn(r'"member":{', collect.render_page("page.html", {}))
-        self.assertIn('"username":"Username"', collect.render_page("login.html", {}))
+        self.assertIn(r'"username":"Username"', collect.render_offline("overview.html", {}))
+        self.assertIn(r'"member":{', collect.render_offline("page.html", {}))
+        self.assertIn('"username":"Username"', collect.render_login({}))
         self.assertTrue(deploy.is_page("labmon/locales/en/auth.json"))
         self.assertTrue(deploy.is_page("labmon/locales/en/help.json"))
 
@@ -345,8 +349,8 @@ class LanguageAssetsTest(MediumTest):
         self.assertIn(r"Help\u003c/script>", ov_script)
         self.assertNotIn("Help</script>", ov_script)
         self.assertIn(r"Example\u003c/script>/*__JS:sample.js__*/", ov_script)
-        self.assertIn(r'Help\u003c/script>', collect.render_page("overview.html", {}))
-        login_rendered = collect.render_page("login.html", {})
+        self.assertIn(r'Help\u003c/script>', collect.render_offline("overview.html", {}))
+        login_rendered = collect.render_login({})
         self.assertIn(r"Example\u003c/script>/*__JS:sample.js__*/", login_rendered)
         self.assertNotIn("Help\\u003c/script>", login_rendered)
 
@@ -360,7 +364,7 @@ class LanguageAssetsTest(MediumTest):
         self.assertNotEqual(pg_name3, pg_name)
         self.assertNotEqual(version3, version)
         self.assertIn(r"Member\u003c/script>", pg_script3)
-        self.assertIn(r'Member\u003c/script>', collect.render_page("page.html", {}))
+        self.assertIn(r'Member\u003c/script>', collect.render_offline("page.html", {}))
 
 
 class SplitNoticeTest(SmallTest):

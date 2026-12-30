@@ -1502,6 +1502,35 @@ class PageCheckTest(SmallTest):
         self.assertCountEqual(http.call_args_list, [mock.call("GET", url) for url in pages])
         self.assertFalse(smoke.call_args.args[0].exists())
 
+    def test_project_check_downloads_shell_and_lite(self):
+        from labmon import collect
+
+        assets = collect.static_assets()
+        shell = collect.online_shell("page.html", asset_prefix="../../assets/")
+        lite = collect.project_lite_projection({"id": "demo", "generated": 1, "jobs": [], "history": [{"t": 1}]})
+        pages = {
+            "/": b"<html></html>", "/overview.json": b"{}", "/api/me": b"{}",
+            "/records.json?cats=1": b"{}", "/records.json?cats_only=1": b'{"cats":{},"views":{}}',
+            "/p/demo/": shell.encode(), "/p/demo/snapshot.json?lite=1": json.dumps(lite).encode(),
+            "/p/demo/events.json?days=2": b"{}",
+        }
+        expected = {n for n in assets if n.startswith(("pg-", "web-boot.", "web-meta.", "common.", "page.", "i18n-page-zh-CN."))}
+        pages.update({"/assets/" + n: assets[n][0] for n in expected})
+
+        def inspect_site(site):
+            folder = site / "p" / "demo"
+            self.assertEqual((folder / "index.html").read_text(), shell)
+            self.assertEqual(json.loads((folder / "snapshot.json").read_text()), lite)
+            self.assertEqual({p.name for p in (site / "assets").iterdir()}, expected)
+            return [{"ok": True}]
+
+        with mock.patch.object(DP, "http", side_effect=lambda method, url: (200, pages[url])) as http, \
+                mock.patch.object(DP, "smoke", side_effect=inspect_site) as smoke:
+            ok, msg = DP.page_check({"projects": [{"id": "demo"}]})
+        self.assertTrue(ok, msg)
+        self.assertCountEqual(http.call_args_list, [mock.call("GET", url) for url in pages])
+        self.assertFalse(smoke.call_args.args[0].exists())
+
     def test_page_check_rejects_invalid_counts(self):
         for code, body in [(503, b"{}"), (200, b"!"), (200, b"[]"), (200, b'{"cats":{}}'),
                            (200, b'{"views":{},"cats":[]}'), (200, b'{"views":[],"cats":{}}'),
@@ -1562,7 +1591,7 @@ class SmokeTest(LargeTest):
         rec = (self.site / "records.json").read_bytes()
         assets = C.static_assets()
         pages = {
-            "/": C.render_page("overview.html", ov, asset_prefix="assets/").encode(),
+            "/": C.online_shell("overview.html", asset_prefix="assets/").encode(),
             "/overview.json": json.dumps(ov, ensure_ascii=False).encode(),
             "/records.json?cats=1": rec,
             "/records.json?cats_only=1": b'{"cats":{},"views":{}}',
@@ -1570,8 +1599,8 @@ class SmokeTest(LargeTest):
         }
         for pid in self.ids:
             ps = json.loads((self.site / "p" / pid / "snapshot.json").read_text())
-            pages[f"/p/{pid}/"] = C.render_page("page.html", ps, title=ps.get("title"), asset_prefix="../../assets/").encode()
-            pages[f"/p/{pid}/snapshot.json"] = (self.site / "p" / pid / "snapshot.json").read_bytes()
+            pages[f"/p/{pid}/"] = C.online_shell("page.html", asset_prefix="../../assets/").encode()
+            pages[f"/p/{pid}/snapshot.json?lite=1"] = json.dumps(C.project_lite_projection(ps)).encode()
             pages[f"/p/{pid}/events.json?days=2"] = (self.site / "p" / pid / "events.json").read_bytes()
         for name, (raw, _, _) in assets.items():
             pages[f"/assets/{name}"] = raw
@@ -1605,7 +1634,7 @@ class SmokeTest(LargeTest):
         (http_site / "assets").mkdir()
         for name, (raw, _, _) in assets.items():
             (http_site / "assets" / name).write_bytes(raw)
-        (http_site / "index.html").write_text(C.render_page("overview.html", ov, asset_prefix="assets/"))
+        (http_site / "index.html").write_text(C.online_shell("overview.html", asset_prefix="assets/"))
         (http_site / "overview.json").write_text(json.dumps(ov, ensure_ascii=False))
         (http_site / "me.json").write_bytes((self.site / "me.json").read_bytes())
         (http_site / "records.json").write_bytes((self.site / "records.json").read_bytes())
@@ -1613,8 +1642,8 @@ class SmokeTest(LargeTest):
             pdir = http_site / "p" / pid
             pdir.mkdir(parents=True)
             ps = json.loads((self.site / "p" / pid / "snapshot.json").read_text())
-            (pdir / "index.html").write_text(C.render_page("page.html", ps, title=ps.get("title"), asset_prefix="../../assets/"))
-            (pdir / "snapshot.json").write_text(json.dumps(ps, ensure_ascii=False))
+            (pdir / "index.html").write_text(C.online_shell("page.html", asset_prefix="../../assets/"))
+            (pdir / "snapshot.json").write_text(json.dumps(C.project_lite_projection(ps), ensure_ascii=False))
             (pdir / "events.json").write_bytes((self.site / "p" / pid / "events.json").read_bytes())
         res = DP.smoke(http_site)
         self.assertTrue(res and all(x["ok"] for x in res), [x for x in res or [] if not x["ok"]])
@@ -1630,7 +1659,7 @@ class SmokeTest(LargeTest):
         """#1796：html_assets 仅解析可执行脚本中的 __LABMON_LAZY_MODULES__，忽略 JSON DATA，拦截非法路径，离线页返回空集。"""
         from labmon import collect as C
         ov = json.loads((self.site / "overview.json").read_text())
-        self.assertEqual(DP.html_assets(C.render_page("overview.html", ov)), set())
+        self.assertEqual(DP.html_assets(C.render_offline("overview.html", ov)), set())
         self.assertEqual(
             DP.html_assets(
                 '<link rel="stylesheet" href="assets/overview.aaa111.css">'
@@ -2356,7 +2385,7 @@ class DiagTest(MediumTest):
                     packed_small = SV._pack_response(b'{"a":1}')
                     packed_big = SV._pack_response(b'{"x":"' + b"z" * 2048 + b'"}')
                     SV._ver_cache_put(SV._OVERVIEW_CACHE, ("k",), (1,), packed_big, 4)
-                    SV._ver_cache_put(SV._PROJ_SNAP_CACHE, (str(snap_path),), (1,), (packed_small, "t"), 4)
+                    SV._ver_cache_put(SV._PROJ_SNAP_CACHE, (str(snap_path),), (1,), packed_small, 4)
 
                     c = LD._diag_caches(root)
                     self.assertEqual(c["rows"]["count"], 1)

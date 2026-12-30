@@ -152,13 +152,12 @@ def _login_common_js(common_src: str) -> str:
     return "\n".join(parts)
 
 
-def _data_init_scripts(head_js: str, data_id: str = "labmon-data") -> str:
-    """项目页 HTTP 壳与离线总览都从不可执行的 JSON 块读取快照。"""
-    init_js = head_js.replace("/*__DATA__*/null", f'JSON.parse(document.getElementById("{data_id}").textContent)', 1)
-    return (
-        f'<script id="{data_id}" type="application/json">/*__DATA__*/null</script>\n'
-        f"<script>\n{init_js}\n</script>"
-    )
+def _offline_scripts(body: str) -> str:
+    """离线单文件不带账号，快照只放在不可执行的 JSON 块中。"""
+    script = body.strip().replace("/*__ME__*/null", "null", 1)
+    script = script.replace("/*__DATA__*/null", 'JSON.parse(document.getElementById("labmon-offline-data").textContent)', 1)
+    return ('<script id="labmon-offline-data" type="application/json">/*__DATA__*/null</script>\n'
+            f"<script>\n{script}\n</script>")
 
 
 @functools.lru_cache(maxsize=4)
@@ -216,15 +215,9 @@ def _script_json(raw_json: str) -> str:
     return raw_json.replace("<", "\\u003c")
 
 
-def fill_raw(html: str, slot: str, raw_json: str) -> str:
-    """只填首个插槽，转义脚本内 JSON 中的 <。"""
-    return html.replace(f"/*__{slot}__*/null", _script_json(raw_json), 1)
-
-
-def fill(html: str, slot: str, data: Any, *, compact: bool = False) -> str:
-    """渲染时填 DATA，服务端按请求填 ME。"""
-    dump = json.dumps(data, ensure_ascii=False, separators=(",", ":")) if compact else json.dumps(data, ensure_ascii=False)
-    return fill_raw(html, slot, dump)
+def _inline_data(html: str, data: dict) -> str:
+    """仅供离线快照和匿名登录上下文使用。"""
+    return html.replace("/*__DATA__*/null", _script_json(json.dumps(data, ensure_ascii=False)), 1)
 
 
 def _esc(s: str) -> str:
@@ -358,36 +351,28 @@ class WebAssets:
                        else (f"{prefix}-{Path(rel).stem}", put(f"{prefix}-{Path(rel).stem}", "js", read_js(rel)))
                        for rel in _JS_SLOT.findall(body)]
             style = self._page_css(tpl)
-            offline = raw
+            offline = _SCRIPT_RE.sub(lambda _: _offline_scripts(body), raw, count=1)
             boot_scripts: list[str] = []
             lazy_urls: dict[str, str] = {}
-            if stem == "overview":
-                offline_js = fill_raw(body.strip(), "ME", "null")
-                offline = _SCRIPT_RE.sub(lambda _: _data_init_scripts(offline_js, "labmon-offline-data"), raw, count=1)
-                deferred = []
-                for mod, name in entries:
-                    if mod in ("web-meta", "web-boot"):
-                        deferred.append(name)
-                    elif mod in _LAZY_OVERVIEW_SET:
-                        lazy_urls[mod] = _ASSET_PREFIX_SLOT + name
-                    else:
-                        boot_scripts.append(_ASSET_PREFIX_SLOT + name)
-            else:
-                deferred = [name for _, name in entries]
+            deferred = []
+            for mod, name in entries:
+                if mod in ("web-meta", "web-boot"):
+                    deferred.append(name)
+                elif mod in _LAZY_OVERVIEW_SET:
+                    lazy_urls[mod] = _ASSET_PREFIX_SLOT + name
+                else:
+                    boot_scripts.append(_ASSET_PREFIX_SLOT + name)
             inline[tpl] = self._inline_js(offline, read_js).replace(_STYLE_SLOT, f"<style>{style}</style>", 1)
             css = put(stem, "css", style)
             dictionaries = {lang: put(f"i18n-{stem}-{lang}", "js", self._i18n_script(stem, lang)) for lang in i18n.SUPPORTED_LANGS}
             urls = {lang: _ASSET_PREFIX_SLOT + name for lang, name in dictionaries.items()}
             i18n_js = f"window.__LABMON_I18N_ASSETS__ = {json.dumps(urls)};"
+            mode_js = (f"window.__LABMON_LAZY_MODULES__ = {json.dumps(lazy_urls)};" if stem == "overview"
+                       else 'window.__LABMON_BOOT_MODE__ = "project";')
             for lang, name in dictionaries.items():
-                if stem == "overview":
-                    init = (f"<script>\n{i18n_js}\n"
-                            f"window.__LABMON_LAZY_MODULES__ = {json.dumps(lazy_urls)};\n"
-                            f"window.__LABMON_BOOT_SCRIPTS__ = {json.dumps(boot_scripts)};\n"
-                            f"window.__LABMON_BOOT_LANG__ = {json.dumps(lang)};\n</script>")
-                else:
-                    head_js = _I18N_SLOT.sub("", _JS_SLOT.sub("", body)).strip()
-                    init = _data_init_scripts(f"{head_js}\n{i18n_js}")
+                init = (f"<script>\n{i18n_js}\n{mode_js}\n"
+                        f"window.__LABMON_BOOT_SCRIPTS__ = {json.dumps(boot_scripts)};\n"
+                        f"window.__LABMON_BOOT_LANG__ = {json.dumps(lang)};\n</script>")
                 shells[tpl, lang] = make_shell(raw, css, [name, *deferred], init, boot_scripts)
 
         # 登录前无法访问 /assets/，登录页始终内联极简运行时与 login 词典。
@@ -444,21 +429,13 @@ class WebAssets:
     def _inline_template(self, tpl: str) -> str:
         return self._asset_bundle().inline[tpl]
 
-    def _page_shell(self, tpl: str, asset_prefix: str | None, snapshot: AssetSnapshot | None, lang: str) -> str:
-        if asset_prefix is not None and tpl in _PAGE_TEMPLATES:
-            shells = (snapshot or self.asset_snapshot()).bundle.shells
-            return shells[tpl, lang].replace(_ASSET_PREFIX_SLOT, asset_prefix)
-        return self._inline_template(tpl)
+    def online_shell(self, tpl: str, *, asset_prefix: str, snapshot: AssetSnapshot | None = None, lang: str = "zh-CN") -> str:
+        """在线页只取同一版本的静态语言壳，身份和快照由启动器请求。"""
+        shells = (snapshot or self.asset_snapshot()).bundle.shells
+        return shells[tpl, lang].replace(_ASSET_PREFIX_SLOT, asset_prefix)
 
-    def render_page_raw(self, tpl: str, raw_json: str = "null", title: str | None = None, asset_prefix: str | None = None, *,
-                        snapshot: AssetSnapshot | None = None, lang: str = "zh-CN") -> str:
-        """在线总览只取指定版本的语言壳，其余页面复用已序列化的 JSON。"""
-        html = self._page_shell(tpl, asset_prefix, snapshot, lang)
-        if tpl != "overview.html" or asset_prefix is None:
-            html = fill_raw(html, "DATA", raw_json)
-        if title:
-            html = html.replace("<title>labmon</title>", f"<title>{_esc(title)}</title>", 1)
-        return html
+    def render_login(self, context: dict) -> str:
+        return _inline_data(self._inline_template("login.html"), context)
 
     def _normalize_run_rows(self, rows: list[Any]) -> list[Any]:
         """补齐运行中和外部作业的 hold 字段，保留原始快照。"""
@@ -521,20 +498,21 @@ class WebAssets:
                 out = {**(out if changed else data), "pool": {**pool_d, "pools": npools}}
         return out
 
-    def render_page(self, tpl: str, data: dict, title: str | None = None, asset_prefix: str | None = None, *, lang: str = "zh-CN") -> str:
-        """离线页内联脚本和样式，HTTP 页引用带哈希的资源并压紧 JSON。"""
+    def render_offline(self, tpl: str, data: dict, title: str | None = None) -> str:
+        """离线页内联完整快照、样式、脚本与双语词典。"""
+        if tpl not in _PAGE_TEMPLATES:
+            raise ValueError(f"不支持的离线模板：{tpl}")
         if tpl == "overview.html":
-            if asset_prefix is not None:
-                return self.render_page_raw(tpl, title=title, asset_prefix=asset_prefix, lang=lang)
-            if isinstance(data, dict):
-                data = self._normalize_overview_waiting(data)
-                data = self._attach_offline_storage(data, data.get("generated"))
-        dump = json.dumps(data, ensure_ascii=False, separators=(",", ":")) if asset_prefix is not None else json.dumps(data, ensure_ascii=False)
-        return self.render_page_raw(tpl, dump, title=title, asset_prefix=asset_prefix, lang=lang)
+            data = self._normalize_overview_waiting(data)
+            data = self._attach_offline_storage(data, data.get("generated"))
+        html = _inline_data(self._inline_template(tpl), data)
+        if title:
+            html = html.replace("<title>labmon</title>", f"<title>{_esc(title)}</title>", 1)
+        return html
 
     def write_page(self, tpl: str, data: dict, f: Path, title: str | None = None) -> Path:
         """渲染页面并原子写入。"""
-        write_atomic(f, self.render_page(tpl, data, title))
+        write_atomic(f, self.render_offline(tpl, data, title))
         return f
 
     def render(self, snap: dict, out_dir: Path) -> Path:

@@ -213,8 +213,7 @@ _DISK_DETAIL_CACHE_MAX = 16
 _Packed = tuple[bytes | None, bytes | None, str, str | None]
 # 全部响应缓存均按稳定逻辑键存储 (ver_sig, packed)，易变文件签名放进 ver_sig 原地覆写，杜绝过期快照堆积（#530）
 _OVERVIEW_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
-# 项目页标题与打包后的 JSON 同代，拼页时无需再次读盘。
-_PROJ_SNAP_CACHE: OrderedDict[tuple, tuple[tuple, tuple[_Packed, str | None]]] = OrderedDict()
+_PROJ_SNAP_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 # 同一查看者的 snapshot / lite / jobs / resources 共享已投影视图，避免跨接口重复计算分区哈希。
 _PROJ_VIEW_CACHE: OrderedDict[tuple, tuple[tuple, dict]] = OrderedDict()
 _HTML_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
@@ -286,7 +285,7 @@ def _storage_response(who: U.Ident, raw: bytes) -> _Packed:
 
 
 def _packed_raw(packed: _Packed) -> bytes:
-    """唯一解包辅助（#530）：小响应直接返回 raw，大响应按需解压 gz，供非 gzip 客户端 200 及未命中 HTML 缓存拼页使用。"""
+    """唯一解包辅助（#530）：小响应直接返回 raw，大响应按需解压 gz，供非 gzip 客户端 200 使用。"""
     raw, gz = packed[0], packed[1]
     if raw is not None:
         return raw
@@ -467,9 +466,9 @@ def _view_deps() -> http_views.ViewDeps:
 
 def _project_view_deps() -> http_project_views.ProjectDeps:
     caches = http_project_views.ProjectCaches(
-        _ver_cache_get, _ver_cache_put, _perm_sig, _packed_raw,
+        _ver_cache_get, _ver_cache_put, _perm_sig,
         (_PROJ_VIEW_CACHE, _PROJ_VIEW_CACHE_MAX), (_PROJ_SNAP_CACHE, _PROJ_SNAP_CACHE_MAX),
-        (_EVENTS_RESP_CACHE, _EVENTS_RESP_CACHE_MAX), (_HTML_CACHE, _HTML_CACHE_MAX),
+        (_EVENTS_RESP_CACHE, _EVENTS_RESP_CACHE_MAX),
     )
     view = http_project_views.Projection(
         U.owner_of, U.read_viewer, U.project_permissions, U.need_project_read,
@@ -477,8 +476,7 @@ def _project_view_deps() -> http_project_views.ProjectDeps:
         AN.announcements_view, AN.cache_sig, C.project_revisions, project_lite_projection,
         C.PROJECT_JOB_STATES, ES.rows, PJ.ver_of,
     )
-    assets = http_project_views.Assets(C.asset_snapshot, C.asset_sig, C.render_page_raw, C.fill_raw)
-    return http_project_views.ProjectDeps(_responses(), caches, view, assets, _project_projection, _proj_snap_entry,
+    return http_project_views.ProjectDeps(_responses(), caches, view, _project_projection, _proj_snap_entry,
                                           _proj_event_hosts, project_events_sig, proj_events)
 
 
@@ -499,7 +497,7 @@ def _project_jobs_query(qs: dict[str, list[str]]) -> dict:
 
 
 def _proj_snap_entry(proj: "Project", viewer: U.Ident, *, kind: str = "snapshot.json",
-                     query: dict | None = None) -> tuple[U.Ident, _Packed | None, str | None]:
+                     query: dict | None = None) -> tuple[U.Ident, _Packed | None]:
     return http_project_views.proj_snap_entry(_project_view_deps(), proj, viewer, kind=kind, query=query)
 
 
@@ -667,7 +665,7 @@ class _OfflineHTML:
         if source.stop or not LS.primary():
             return False
         project = isinstance(source, Project)
-        html = C.render_page("page.html" if project else "overview.html", snap, snap["title"] if project else None)
+        html = C.render_offline("page.html" if project else "overview.html", snap, snap["title"] if project else None)
         # 与归档、永久删除互斥，防止 write_atomic 重建已删除目录。
         with PJ._reg_locked() if project else nullcontext():
             if self.closed or source.stop or not LS.primary():
@@ -2317,7 +2315,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _own_path(self, r: Route, path: str, who: U.Ident) -> bool:
-        if r.method == "GET" and who.role == "admin":
+        if r.method == "GET" and who.role == "admin" and r.handler != "_get_project_page":
             return True
         m = PATH_PID.fullmatch(path)
         pid, new = unquote(m[1]) if m else "", r.own == "new"
@@ -2844,12 +2842,6 @@ class Handler(BaseHTTPRequestHandler):
         out["board_urls"] = {"lan": b_urls["lan"], "public": b_urls["public"], "public_exact": b_urls["public_exact"]}   # 内网/公网双入口根地址（#822、#852，不含凭据）
         return out
 
-    def _me_packed(self, who: U.Ident) -> tuple[str, tuple]:
-        """序列化当前请求的 ME 对象并生成精确缓存签名（覆盖账号、角色、内公网入口与全部 ME 字段，#524）。"""
-        me_json = json.dumps(self._me(who), ensure_ascii=False)
-        me_sig = (who.name, who.role, self.entry, hashlib.sha256(me_json.encode("utf-8")).hexdigest())
-        return me_json, me_sig
-
     def _send_page(self, packed: _Packed) -> None:
         bust = self._is_ui_bust()
         return self._send_packed(packed, "text/html; charset=utf-8", cache="no-store" if bust else "private, no-cache",
@@ -2860,11 +2852,9 @@ class Handler(BaseHTTPRequestHandler):
         q = urlsplit(self.path).query
         return bool(q) and "_ui" in parse_qs(q, keep_blank_values=True)
 
-    def _waiting_page(self, who: U.Ident) -> None:
-        """快照暂不可用时只发送当前账号信息和自动重试提示。"""
-        html = ("<meta charset=utf-8><meta http-equiv=refresh content=5>"
-                "<script>let ME = /*__ME__*/null;</script><p>快照暂不可用，稍候自动刷新。")
-        return self._send(503, C.fill(html, "ME", self._me(who)))
+    def _waiting_page(self) -> None:
+        """快照暂不可用时浏览器每五秒自动重试。"""
+        return self._send(503, "<meta charset=utf-8><meta http-equiv=refresh content=5><p>快照暂不可用，稍候自动刷新。")
 
     def _login_page(self) -> None:
         """登录页：已登录的直接回 next；还没有任何账号时页面上写怎么在本机建第一个管理员。"""
@@ -2874,9 +2864,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._redirect("./" + nxt)
         except U.Denied:
             pass
-        return self._send(200, C.render_page("login.html", {"empty": not U.any_user(), "entry": self.entry, "entry_name": U.ENTRIES[self.entry], "next": nxt,
-                                                            "resolved_lang": i18n.resolve_lang(accept_language=self._accept_lang()),
-                                                            "pw_min": U.PW_MIN, "lock_min": U.LOCK_S // 60, "fails": U.FAIL_MAX}))
+        return self._send(200, C.render_login({
+            "empty": not U.any_user(), "entry": self.entry, "entry_name": U.ENTRIES[self.entry], "next": nxt,
+            "resolved_lang": i18n.resolve_lang(accept_language=self._accept_lang()),
+            "pw_min": U.PW_MIN, "lock_min": U.LOCK_S // 60, "fails": U.FAIL_MAX,
+        }))
 
     # ---------- 请求 ----------
     def do_HEAD(self) -> None:
@@ -3454,14 +3446,21 @@ class Handler(BaseHTTPRequestHandler):
         return self._send_packed(packed, "text/html; charset=utf-8", cache="private, no-cache")
 
     def _get_overview_page(self, who: U.Ident, path: str) -> None:
+        return self._send_shell(project=False)
+
+    def _send_shell(self, *, project: bool) -> None:
         snapshot = C.asset_snapshot()
         self._page_version = snapshot.bundle.ui_version
         shell_sig = C.asset_sig(snapshot)
-        hkey = ("overview-shell", self._lang)
+        if project:
+            key, tpl, prefix = "project-shell", "page.html", "../../assets/"
+        else:
+            key, tpl, prefix = "overview-shell", "overview.html", "assets/"
+        hkey = (key, self._lang)
         hver = (self._lang, shell_sig)
         hpacked = _ver_cache_get(_HTML_CACHE, hkey, hver)
         if hpacked is None:
-            html = C.render_page_raw("overview.html", asset_prefix="assets/", snapshot=snapshot, lang=self._lang)
+            html = C.online_shell(tpl, asset_prefix=prefix, snapshot=snapshot, lang=self._lang)
             hpacked = _pack_response(html.encode("utf-8"))
             _ver_cache_put(_HTML_CACHE, hkey, hver, hpacked, _HTML_CACHE_MAX)
         return self._send_page(hpacked)

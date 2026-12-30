@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import no_git_env, skip_on_windows  # noqa: E402
-from tests.sizes import LargeTest, SmallTest, check_requires  # noqa: E402
+from tests.sizes import LargeTest, MediumTest, SmallTest, check_requires  # noqa: E402
 from labmon import dist  # noqa: E402
 
 
@@ -165,6 +165,16 @@ class GitEnvTest(LargeTest):
                     ClientDistTest._tpl_commit, ClientDistTest._tpl_certs, ClientDistTest._tpl_venv,
                 ) = saved
             self.assertEqual(before, ((decoy / ".git/config").read_text(encoding="utf-8"), git("rev-parse", "HEAD"), git("status", "--porcelain")))
+
+
+class WorkerBundleTest(MediumTest):
+    def test_worker_zipapp_excludes_scripts(self):
+        from labmon import workerctl
+        with zipfile.ZipFile(io.BytesIO(workerctl.worker_zipapp_bytes())) as archive:
+            self.assertEqual([p for p in archive.namelist() if p.endswith(".js")], [])
+            expected = {"__main__.py", "labmon_worker.py", "probe.py", "labmon_agent.py", "ka.sh"}
+            expected.update("worker/" + p.name for p in (workerctl.HERE / "worker").glob("*.py"))
+            self.assertCountEqual(archive.namelist(), expected)
 
 
 class ClientDistTest(LargeTest):
@@ -320,11 +330,6 @@ class ClientDistTest(LargeTest):
         self.git("commit", "-qm", msg)
         return self.git("rev-parse", "HEAD")
 
-    def test_worker_zipapp_excludes_scripts(self):
-        from labmon import workerctl
-        with zipfile.ZipFile(io.BytesIO(workerctl.worker_zipapp_bytes())) as archive:
-            self.assertEqual([p for p in archive.namelist() if p.endswith(".js")], [])
-
     def test_builds_running_commit_even_after_main_moves(self):
         self._use_writable_repo()
         (self.package / "later.txt").write_text("新提交")
@@ -346,7 +351,7 @@ class ClientDistTest(LargeTest):
                                   "labmon/http_contract.py", "labmon/types/api.generated.d.ts",
                                   "labmon/http_views.py", "labmon/http_project_views.py",
                                   "labmon/web_assets.py", "labmon/overview.css", "labmon/page.css", "labmon/page_js/core.js", "labmon/page_js/app.js", "labmon/types/api.d.ts",
-                                  "labmon/overview.html", "labmon/web_meta.generated.js", "labmon/common.js", "labmon/web_boot.js", "labmon/overview_js/core.js", "labmon/overview_js/app.js"}, names)
+                                  "labmon/page.html", "labmon/overview.html", "labmon/web_meta.generated.js", "labmon/common.js", "labmon/web_boot.js", "labmon/overview_js/core.js", "labmon/overview_js/app.js"}, names)
             self.assertFalse({"labmon/docs/intro.html", "labmon/docs/sub/deep.md", "labmon/skills/other/SKILL.md"} & names)
             self.assertEqual(SKILL_MD.encode(), z.read("labmon/skills/lab-experiments/SKILL.md"))
             self.assertIn("labmon/skills/lab-experiments/SKILL.md,sha256=", z.read(next(n for n in names if n.endswith("RECORD"))).decode())

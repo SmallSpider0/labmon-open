@@ -81,6 +81,16 @@ function mkSmokeFetch(me, overview, rec) {
     return resp(404, {error: "not found"});
   };
 }
+function mkProjectSmokeFetch(me, snap, ev) {
+  const resp = (status, body) => ({ok: status >= 200 && status < 300, status, json: async () => structuredClone(body)});
+  return async rawUrl => {
+    const u = String(rawUrl || "").split("?")[0];
+    if (u === "../../api/me" || u === "/api/me") return me ? resp(200, me) : resp(404, {error: "missing me.json"});
+    if (u === "snapshot.json") return snap ? resp(200, snap) : resp(404, {error: "missing snapshot.json"});
+    if (u === "events.json") return ev ? resp(200, ev) : resp(404, {error: "missing events.json"});
+    return resp(404, {error: "not found"});
+  };
+}
 function loadLazyInto(O, readAsset) {
   const map = O.__LABMON_LAZY_MODULES__;
   if (!map || typeof map !== "object") return;
@@ -148,9 +158,25 @@ async function main() {
   const pd = path.join(W, "p");
   for (const id of fs.existsSync(pd) ? fs.readdirSync(pd).sort() : []) {
     const f = p => path.join("p", id, p);
-    t("项目页 " + id, () => {
-      const P = mkCtx(legacyScript(f("index.html")), J(f("snapshot.json")), {filename: "page.js"});
-      P.EVD = J(f("events.json"), null);
+    await ta("项目页 " + id, async () => {
+      const parsed = parsePage(f("index.html"));
+      const snap = J(f("snapshot.json"));
+      const ev = J(f("events.json"), null);
+      let P;
+      if (parsed.hasBoot) {
+        const me = J("me.json", null);
+        if (!me) throw new Error("缺少 me.json");
+        const booted = await mkBootCtx(parsed.syncParts, parsed.deferEntries, parsed.readAsset, {
+          mode: "project", path: `/p/${encodeURIComponent(id)}/`, fetch: mkProjectSmokeFetch(me, snap, ev),
+        });
+        if (booted.result.status !== "ok" || !booted.ctx.__LABMON_BOOT_READY__) {
+          throw new Error(`项目页 JSON 启动失败：${booted.result.status}${booted.result.reason ? " (" + booted.result.reason + ")" : ""}`);
+        }
+        P = booted.ctx;
+      } else {
+        P = mkCtx(legacyScript(f("index.html")), snap, {filename: "page.js"});
+      }
+      P.EVD = ev;
       run(P, "EV = EVD; render()");
       return P.document.getElementById("app").innerHTML;
     });

@@ -1589,6 +1589,9 @@
   "boot_net_err": "暂时无法连接到看板服务，请重试。",
   "boot_http_err": "首屏数据加载失败",
   "boot_script_err": "页面脚本加载失败，请刷新重试。",
+  "boot_forbidden": "你没有权限查看这个项目。",
+  "boot_not_found": "找不到这个项目，可能已删除。",
+  "boot_back_home": "返回总览",
   "boot_retry": "重试",
   "boot_reload": "刷新页面"
 }

@@ -50,14 +50,14 @@ class WebAssetsTest(SmallTest):
     def test_collect_exports(self):
         for name in (
             "asset_snapshot", "asset_sig", "static_assets", "ui_version",
-            "render_page_raw", "render_page", "write_page", "render",
+            "online_shell", "render_offline", "render_login", "write_page", "render",
             "_normalize_overview_waiting",
         ):
             with self.subTest(name=name):
                 method = getattr(collect, name)
                 self.assertIs(method.__self__, collect._pages)
                 self.assertIs(method.__func__, getattr(web.WebAssets, name))
-        for name in ("fill", "fill_raw", "pwa_manifest", "pwa_icon_png"):
+        for name in ("pwa_manifest", "pwa_icon_png"):
             self.assertIs(getattr(collect, name), getattr(web, name))
         for name in ("_ASSET_CACHE", "_ASSET_LOCK", "_asset_clock", "_ASSET_CHECK_S"):
             self.assertFalse(hasattr(collect, name))
@@ -105,9 +105,9 @@ class WebAssetsTest(SmallTest):
                 self.assertNotEqual(self.pages._compute_ui_version([file]), version)
 
     def _snapshot(self):
-        template = "<title>labmon</title>/*__DATA__*/null|/*__ME__*/null"
+        template = "<title>labmon</title>/*__DATA__*/null"
         bundle = web._AssetBundle(
-            {}, {("page.html", "en"): "__LABMON_ASSET_PREFIX__" + template}, "old",
+            {}, {("page.html", "en"): "__LABMON_ASSET_PREFIX__<title>labmon</title>"}, "old",
             {"page.html": template, "overview.html": template, "login.html": template},
         )
         return web.AssetSnapshot(((1, 2, 3),), bundle, 0.0)
@@ -116,10 +116,8 @@ class WebAssetsTest(SmallTest):
         old = self._snapshot()
         with mock.patch.object(self.pages, "asset_snapshot", side_effect=AssertionError("重复读取快照")):
             self.assertIs(self.pages.asset_sig(old), old.sig)
-            rendered = self.pages.render_page_raw(
-                "page.html", '{"a":1}', asset_prefix="../", snapshot=old, lang="en",
-            )
-        self.assertEqual(rendered, '../<title>labmon</title>{"a":1}|/*__ME__*/null')
+            rendered = self.pages.online_shell("page.html", asset_prefix="../", snapshot=old, lang="en")
+        self.assertEqual(rendered, "../<title>labmon</title>")
 
     def test_failed_refresh_keeps_old_bundle(self):
         old = self._snapshot()
@@ -176,31 +174,34 @@ class WebAssetsTest(SmallTest):
 
     def test_storage_offline_only(self):
         data = {"generated": 123}
-        with mock.patch.object(self.pages, "render_page_raw", side_effect=lambda tpl, raw="", **kw: raw):
-            for tpl in ("page.html", "login.html"):
-                self.pages.render_page(tpl, data)
+        with mock.patch.object(self.pages, "asset_snapshot", return_value=self._snapshot()):
+            self.pages.render_offline("page.html", data)
+            self.pages.render_login(data)
             for prefix in ("", "assets/"):
-                self.pages.render_page("overview.html", data, asset_prefix=prefix)
+                self.pages.online_shell("page.html", asset_prefix=prefix, lang="en")
             self.storage.assert_not_called()
-            out = self.pages.render_page("overview.html", data)
+            out = self.pages.render_offline("overview.html", data)
         self.storage.assert_called_once_with(data, 123)
-        self.assertEqual(json.loads(out)["storage"], {"at": 123})
+        self.assertEqual(json.loads(out.split("</title>")[1])["storage"], {"at": 123})
         self.assertEqual(data, {"generated": 123})
 
     def test_data_me_escape(self):
-        value = '中文</script><!--&>"'
+        value = '中文</script><!--&>"/*__DATA__*/null'
         with mock.patch.object(self.pages, "asset_snapshot", return_value=self._snapshot()):
-            html = self.pages.render_page("page.html", {"v": value}, title="标题<&>")
+            html = self.pages.render_offline("page.html", {"v": value}, title="标题<&>")
+            login = self.pages.render_login({"v": value})
+            with self.assertRaises(ValueError):
+                self.pages.render_offline("login.html", {})
+            with self.assertRaises(KeyError):
+                self.pages.online_shell("login.html", asset_prefix="assets/")
         self.assertTrue(html.startswith("<title>标题&lt;&amp;&gt;</title>"))
-        data, me = web.fill(html, "ME", [value]).split("</title>")[1].split("|")
-        self.assertEqual(json.loads(data), {"v": value})
-        self.assertEqual(json.loads(me), [value])
-        for text in (data, me):
+        for source in (html, login):
+            text = source.split("</title>")[1]
+            self.assertEqual(json.loads(text), {"v": value})
             self.assertNotIn("<", text)
             self.assertIn(r"\u003c/script>", text)
-        for key in ("DATA", "ME"):
-            slot = f"/*__{key}__*/null"
-            self.assertEqual(web.fill_raw(slot * 2, key, '"<"'), r'"\u003c"' + slot)
+        slot = "/*__DATA__*/null"
+        self.assertEqual(web._inline_data(slot * 2, {"x": "<"}), r'{"x": "\u003c"}' + slot)
 
     def test_write_page_atomic(self):
         root = fixtures.mkdtemp(self)
@@ -209,7 +210,7 @@ class WebAssetsTest(SmallTest):
         with mock.patch.object(self.pages, "asset_snapshot", return_value=self._snapshot()), \
                 mock.patch.object(web, "write_atomic", wraps=state.write_atomic) as write:
             result = self.pages.render(data, root)
-            expected = self.pages.render_page("page.html", data, "测试")
+            expected = self.pages.render_offline("page.html", data, "测试")
         self.assertEqual(result, target)
         write.assert_called_once_with(target, expected)
         self.assertEqual(target.read_bytes(), expected.encode("utf-8"))
@@ -221,9 +222,9 @@ class WebAssetsTest(SmallTest):
         data = {"text": "</script><!--", "generated": 123}
         for lang in i18n.SUPPORTED_LANGS:
             with mock.patch.object(pages, "_normalize_overview_waiting", side_effect=AssertionError), \
-                    mock.patch.object(web, "fill_raw", side_effect=AssertionError):
-                html = pages.render_page("overview.html", {"opaque": object()}, asset_prefix="assets/", lang=lang)
-                self.assertEqual(html, pages.render_page_raw("overview.html", json.dumps(data), asset_prefix="assets/", lang=lang))
+                    mock.patch.object(web, "_inline_data", side_effect=AssertionError):
+                html = pages.online_shell("overview.html", asset_prefix="assets/", lang=lang)
+                self.assertEqual(html, pages.online_shell("overview.html", asset_prefix="assets/", lang=lang, snapshot=snapshot))
             head, body = html.split("</head>")
             self.assertIn(f'<meta name="labmon-ui-version" content="{snapshot.bundle.ui_version}">', head)
             self.assertNotRegex(html, r'labmon-(?:offline-)?data|let (?:ME|D)\b|/\*__(?:DATA|ME)__')
@@ -237,7 +238,8 @@ class WebAssetsTest(SmallTest):
             boots = json.loads(lines[2].split(" = ")[1][:-1])
             self.assertEqual(boots, re.findall(r'<link rel="preload" as="script" href="([^"]+)">', head))
             self.assertEqual([x.split(".")[0] for x in boots], ["assets/common", "assets/ov-core", "assets/ov-home", "assets/ov-app"])
-        offline = pages.render_page_raw("overview.html", json.dumps(data))
+        with mock.patch.object(pages, "_attach_offline_storage", side_effect=lambda d, now: d):
+            offline = pages.render_offline("overview.html", data)
         raw, = re.findall(r'<script id="labmon-offline-data" type="application/json">(.*?)</script>', offline, re.S)
         self.assertEqual(json.loads(raw), data)
         self.assertNotIn("<", raw)
@@ -247,6 +249,36 @@ class WebAssetsTest(SmallTest):
         self.assertNotIn(raw, script)
         self.assertNotIn("/*__ME__*/null", script)
         self.assertNotIn('src="assets/', offline)
+
+    def test_project_shell_and_offline_data(self):
+        pages = collect._pages
+        data = {"id": "synthetic-project", "title": "测试标题", "jobs": [{"id": "</script>"}]}
+        for lang in i18n.SUPPORTED_LANGS:
+            with mock.patch.object(web, "_inline_data", side_effect=AssertionError):
+                html = pages.online_shell("page.html", asset_prefix="../../assets/", lang=lang)
+            self.assertIn("<title>labmon</title>", html)
+            self.assertNotRegex(html, r'labmon-(?:offline-)?data|let (?:ME|D)\b|/\*__(?:DATA|ME)__')
+            self.assertNotIn("window.__LABMON_LAZY_MODULES__", html)
+            self.assertIn('window.__LABMON_BOOT_MODE__ = "project";', html)
+            self.assertIn(f'window.__LABMON_BOOT_LANG__ = "{lang}";', html)
+            names = re.findall(r'<script src="../../assets/([^.]+)\.[a-f0-9]{12}\.js" defer>', html)
+            self.assertEqual(names, [f"i18n-page-{lang}", "web-meta", "web-boot"])
+            urls = json.loads(re.search(r'__LABMON_BOOT_SCRIPTS__ = (.*);', html)[1])
+            self.assertEqual(urls, re.findall(r'<link rel="preload" as="script" href="([^"]+)">', html))
+            self.assertEqual([url.split("/")[-1].split(".")[0] for url in urls],
+                             ["common", "pg-core", "pg-charts", "pg-kpi", "pg-timeline_model", "pg-timeline_view",
+                              "pg-groups", "pg-resources", "pg-jobs", "pg-render", "pg-app"])
+        offline = pages.render_offline("page.html", data, title=data["title"])
+        raw, = re.findall(r'<script id="labmon-offline-data" type="application/json">(.*?)</script>', offline, re.S)
+        self.assertEqual(json.loads(raw), data)
+        self.assertNotIn("<", raw)
+        self.assertIn("<title>测试标题</title>", offline)
+        script, = re.findall(r"<script>(.*?)</script>", offline, re.S)
+        self.assertTrue(script.strip().startswith('let ME = null;\nlet D = JSON.parse(document.getElementById("labmon-offline-data").textContent);'))
+        self.assertNotIn(raw, script)
+        self.assertNotIn("window.__LABMON_BOOT_SCRIPTS__ =", offline)
+        self.assertNotIn("<script src=", offline)
+        self.assertIn(pages._i18n_script("page"), offline)
 
     def test_preview_build(self):
         from tests.pages import preview
@@ -259,9 +291,10 @@ class WebAssetsTest(SmallTest):
         for source in (shell, project):
             self.assertNotIn("/*__DATA__*/null", source)
             self.assertNotIn("/*__ME__*/null", source)
-        self.assertIn('let ME = {"name": "boss"', project)
+        self.assertEqual(project, collect.online_shell("page.html", asset_prefix="../../assets/"))
+        self.assertNotIn("boss", project)
         self.assertEqual(json.loads((out / "me.json").read_text(encoding="utf-8"))["name"], "boss")
-        self.assertEqual(shell, collect.render_page_raw("overview.html", asset_prefix="assets/"))
+        self.assertEqual(shell, collect.online_shell("overview.html", asset_prefix="assets/"))
         self.assertNotIn("boss", shell)
         self.assertIn('src="assets/web-boot.', shell)
         for name, (raw, _, _) in collect.static_assets().items():

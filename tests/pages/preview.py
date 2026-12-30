@@ -483,8 +483,8 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
                 hm_map[h["id"]] = det
             (out / "api" / "host").mkdir(parents=True, exist_ok=True)
             (out / "api" / "host" / "maint_details.json").write_text(json.dumps(hm_map, ensure_ascii=False), encoding="utf-8")
-    (out / "login.html").write_text(C.render_page("login.html", {"empty": False, "entry": entry, "entry_name": U.ENTRIES[entry], "next": "",
-                                                                 "pw_min": U.PW_MIN, "lock_min": U.LOCK_S // 60, "fails": U.FAIL_MAX}), encoding="utf-8")
+    (out / "login.html").write_text(C.render_login({"empty": False, "entry": entry, "entry_name": U.ENTRIES[entry], "next": "",
+                                                      "pw_min": U.PW_MIN, "lock_min": U.LOCK_S // 60, "fails": U.FAIL_MAX}), encoding="utf-8")
     return snap, me, acc, (raw_snap, hosts, pm_mock)
 
 
@@ -504,8 +504,8 @@ def _write_fleet_people(out: Path, snap: dict) -> None:
             (details / f"{n}.json").write_text(json.dumps(FV.person(n, t=snap["generated"]), ensure_ascii=False), encoding="utf-8")
 
 
-def _write_project_pages(out: Path, snap: dict, pj, ev, fill, C, *, own_projs: set[str] | None = None, who=None, ev_ctx=None) -> list[str]:
-    """渲染各项目页 HTML、snapshot.json 与 events.json，返回本人项目 id 列表（管理员预览另写出 proj_meta 中的成员项目页供调度表点击验收，#1142）。"""
+def _write_project_pages(out: Path, snap: dict, pj, ev, project_shell: str, C, *, own_projs: set[str] | None = None, who=None, ev_ctx=None) -> list[str]:
+    """渲染各项目页在线轻壳、snapshot.json 与 events.json，返回本人项目 id 列表（管理员预览另写出 proj_meta 中的成员项目页供调度表点击验收，#1142）。"""
     import re
     from unittest.mock import patch
     from labmon import config as CF, users as U
@@ -525,9 +525,7 @@ def _write_project_pages(out: Path, snap: dict, pj, ev, fill, C, *, own_projs: s
         if "announcements" in snap:
             ps["announcements"] = [{k: v for k, v in r.items() if k != "by"} for r in (snap.get("announcements") or [])]
         C.project_revisions(ps)
-        from labmon import serve as SV
-        C.write_page("page.html", SV.project_lite_projection(ps), d / "index.html", title=ps["title"])
-        fill(d / "index.html")
+        (d / "index.html").write_text(project_shell, encoding="utf-8")
         (d / "snapshot.json").write_text(json.dumps(ps, ensure_ascii=False), encoding="utf-8")
         ev_data = ev()
         if who is not None and ev_ctx is not None:
@@ -679,13 +677,13 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
             rv = {"enabled": bool(ar.get("enabled")), "fault_recheck_s": int(ar.get("fault_recheck_s") or 15),
                   "server_time": snap.get("generated") or S.NOW, "progress": dict(ar.get("progress") or {}), "policies": {}}
         (fdir / "recover.json").write_text(json.dumps(rv, ensure_ascii=False), encoding="utf-8")
-    fill = (lambda f: f.write_text(C.fill(f.read_text(encoding="utf-8"), "ME", me), encoding="utf-8")) if me else (lambda f: None)
     # 无指定身份的冒烟夹具沿用合成管理员视角，无需初始化账号库。
     viewer = me or {"name": "boss", "role": "admin", "admin": True, "entry": "lan", "ops": True, "write": True,
                     "scopes": ["read", "project", "admin"], "resolved_lang": "zh-CN"}
     (out / "me.json").write_text(json.dumps(viewer, ensure_ascii=False), encoding="utf-8")
     assets = C.asset_snapshot()
-    shell = C.render_page_raw("overview.html", asset_prefix="assets/", snapshot=assets, lang=viewer["resolved_lang"])
+    shell = C.online_shell("overview.html", asset_prefix="assets/", snapshot=assets, lang=viewer["resolved_lang"])
+    project_shell = C.online_shell("page.html", asset_prefix="../../assets/", snapshot=assets, lang=viewer["resolved_lang"])
     (out / "index.html").write_text(shell, encoding="utf-8")
     (out / "assets").mkdir(exist_ok=True)
     for name, (raw, _, _) in assets.bundle.assets.items():
@@ -726,8 +724,7 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
         pdir = out / "p" / "proj-amy"
         pdir.mkdir(parents=True, exist_ok=True)
         amy_ps = S.project_maintenance_ro()
-        C.write_page("page.html", amy_ps, pdir / "index.html", title=amy_ps["title"])
-        fill(pdir / "index.html")
+        (pdir / "index.html").write_text(project_shell, encoding="utf-8")
         (pdir / "snapshot.json").write_text(json.dumps(amy_ps, ensure_ascii=False), encoding="utf-8")
         amy_ev = S.events_maintenance()
         (pdir / "events.json").write_text(json.dumps({**amy_ev, "owner": "amy", "can_manage": False, "readonly": True}, ensure_ascii=False), encoding="utf-8")
@@ -813,7 +810,7 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
         qdir = out / "api" / "queue"
         qdir.mkdir(parents=True, exist_ok=True)
         (qdir / "logs.json").write_text(json.dumps(qlogs, ensure_ascii=False), encoding="utf-8")
-    return _write_project_pages(out, snap, pj, ev, fill, C, own_projs=own_projs, who=who, ev_ctx=ev_ctx)
+    return _write_project_pages(out, snap, pj, ev, project_shell, C, own_projs=own_projs, who=who, ev_ctx=ev_ctx)
 
 
 def _write_records(path: Path, rows: list[dict]) -> None:

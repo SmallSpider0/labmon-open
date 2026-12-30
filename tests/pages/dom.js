@@ -152,19 +152,21 @@ function fire(ctx, type, target, extra = {}) {
 // 渲染结果的文字里漏出的 NaN / undefined / Infinity：返回前后一段上下文，没有返回 null（check.js 与部署时的 smoke.js 共用）
 const leak = html => { const m = /\b(NaN|undefined|Infinity)\b/.exec(html); return m ? html.slice(Math.max(0, m.index - 80), m.index + 40) : null; };
 
-// 走真实在线轻壳启动器（不正则替换 let D / let ME）：执行 inline 配置 + defer 预置脚本，再由 web_boot.js 并发拉取 api/me 与 overview.json 后按序执行启动脚本。
+// 走真实在线轻壳启动器（不正则替换 let D / let ME）：执行 inline 配置 + defer 预置脚本，再由 web_boot.js 并发拉取身份与快照后按序执行启动脚本。
 async function mkBootCtx(syncParts, deferEntries, readAsset, opts = {}) {
   const ctx = mkBaseCtx(opts);
   ctx.__LABMON_MANUAL_BOOT__ = true;
-  for (const part of syncParts) new vm.Script(part, {filename: opts.inlineFilename || "overview-shell.js"}).runInContext(ctx);
+  for (const part of syncParts) new vm.Script(part, {filename: opts.inlineFilename || "page-shell.js"}).runInContext(ctx);
   for (const item of deferEntries) new vm.Script(item.code, {filename: item.src}).runInContext(ctx);
-  if (typeof ctx.loadOverviewBootstrap !== "function") throw new Error("在线总览壳未加载 web_boot.js");
+  const mode = opts.mode || (ctx.__LABMON_BOOT_MODE__ === "project" ? "project" : "overview");
+  const bootFn = mode === "project" ? ctx.loadProjectBootstrap : ctx.loadOverviewBootstrap;
+  if (typeof bootFn !== "function") throw new Error(`在线${mode === "project" ? "项目页" : "总览"}壳未加载 web_boot.js`);
   const loadScript = src => {
     const code = readAsset(src);
     new vm.Script(code, {filename: src}).runInContext(ctx);
     return Promise.resolve(src);
   };
-  const result = await ctx.loadOverviewBootstrap({
+  const result = await bootFn({
     fetch: opts.fetch || ctx.fetch,
     loadScript,
     setTimeout: opts.setTimeout || ctx.setTimeout,

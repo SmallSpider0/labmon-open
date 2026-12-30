@@ -819,7 +819,9 @@ class ServeTest(LargeTest):
         self.assertEqual(set(cf["alerts"]), {"gpu_idle_util", "gpu_idle_min", "stale_min", "log_silent_min"})
         self.assertEqual(cf["stale"], {"s": 3 * 120 + 60, "runs": 3, "pad": 60, "iv": 120})   # 数据过期的实际门槛 max(3×采集间隔, stale_min) + 1 分钟：按 monitor.toml 的间隔（缺省 120），与 labmon wait 同口径，不按 --interval（#141）
         page = urllib.request.urlopen(f"{base}/p/{pid}/").read().decode()
-        self.assertIn("<title>测试监控</title>", page)
+        self.assertIn("<title>labmon</title>", page)
+        self.assertNotIn("测试监控", page)
+        self.assertEqual(json.loads(urllib.request.urlopen(f"{base}/p/{pid}/snapshot.json?lite=1").read())["title"], "测试监控")
         snap = json.loads(urllib.request.urlopen(f"{base}/p/{pid}/snapshot.json").read())
         self.assertEqual(snap["schema"], C.SCHEMA)
         self.assertEqual(snap["thresholds"], {"stale_s": 3 * 120 + 60})          # 项目页标红与 labmon wait 同一门槛（#141）
@@ -5145,8 +5147,8 @@ class CacheGzipEtagTest(MediumTest):
         self.assertEqual(hd_pg.get("cache-control"), "private, no-cache")
         html_pg = gzip.decompress(b_pg).decode()
         self.assertIn(f'href="../../assets/{pg_css}"', html_pg)
-        self.assertIn(f'src="../../assets/{common_js}"', html_pg)
-        self.assertIn(f'src="../../assets/{pg_js}"', html_pg)
+        self.assertIn(f'as="script" href="../../assets/{common_js}"', html_pg)
+        self.assertIn(f'as="script" href="../../assets/{pg_js}"', html_pg)
         self.assertNotIn('src="/assets/', html_pg)
         st, _, b304 = self._req(base, f"/p/{pid}/", cookie=sid, headers={"Accept-Encoding": "gzip", "If-None-Match": hd_pg["etag"]})
         self.assertEqual((st, b304), (304, b""))
@@ -5760,9 +5762,9 @@ class OverviewShellTest(MediumTest):
         self.assertEqual(fixtures.memory_get("/overview.json", user)[0], 503)
         with (mock.patch.object(S, "_HTML_CACHE", S.OrderedDict()),
               mock.patch.object(S, "_overview_packed_with_ident", side_effect=AssertionError),
-              mock.patch.object(Handler, "_me_packed", side_effect=AssertionError),
+              mock.patch.object(Handler, "_me", side_effect=AssertionError),
               mock.patch.object(U, "view", side_effect=AssertionError),
-              mock.patch.object(C, "render_page_raw", wraps=C.render_page_raw) as render):
+              mock.patch.object(C, "online_shell", wraps=C.online_shell) as render):
             code, headers, html = fixtures.memory_get("/", boss)
             self.assertEqual(code, 200)
             self.assertEqual(headers["Cache-Control"], "private, no-cache")
@@ -5783,7 +5785,7 @@ class OverviewShellTest(MediumTest):
 
 
 class ServePerf524Test(MediumTest):
-    """#524：总览按语言缓存，项目页按用户与入口隔离，HTML 命中 304 零重算、/records.json 304 零扫描、
+    """#524：总览与项目轻壳按语言缓存，HTML 命中 304 零重算、/records.json 304 零扫描、
     /p/<id>/events.json 精确输入签名缓存与失效、POST /collect?fresh 内网 90s vs 公网 45s 及缓存复用。"""
 
     def _req(self, base, path, *, method="GET", tok=None, headers=None, body=None):
@@ -5871,7 +5873,7 @@ class ServePerf524Test(MediumTest):
         self.assertNotIn('"entry"', html1)
         self.assertIn("__LABMON_BOOT_SCRIPTS__", html1)
         with mock.patch.object(U, "view", side_effect=AssertionError("命中 HTML 缓存不应重跑 U.view")), \
-                mock.patch.object(C, "render_page_raw", side_effect=AssertionError("命中 HTML 缓存不应重渲染")):
+                mock.patch.object(C, "online_shell", side_effect=AssertionError("命中 HTML 缓存不应重渲染")):
             st304, _, b304 = self._req(lan, "/", tok=tok_boss, headers={"Accept-Encoding": "gzip", "If-None-Match": hd1["etag"]})
             self.assertEqual((st304, b304), (304, b""))
             st200, hd2, b2 = self._req(lan, "/", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
@@ -5881,9 +5883,12 @@ class ServePerf524Test(MediumTest):
         st_p, hd_p, b_p = self._req(lan, f"/p/{pid}/", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
         self.assertEqual(st_p, 200)
         html_p = gzip.decompress(b_p).decode("utf-8")
-        self.assertIn("<title>首屏缓存</title>", html_p)
-        self.assertIn(r"\u003c/script>", html_p)
-        with mock.patch.object(C, "render_page_raw", side_effect=AssertionError("命中项目 HTML 缓存不应重渲染")), \
+        self.assertIn("<title>labmon</title>", html_p)
+        self.assertNotIn("首屏缓存", html_p)
+        self.assertNotIn(r"\u003c/script>", html_p)
+        lite = json.loads(self._req(lan, f"/p/{pid}/snapshot.json?lite=1", tok=tok_boss)[2])
+        self.assertEqual((lite["title"], lite["jobs"][0]["name"]), ("首屏缓存", "</script>"))
+        with mock.patch.object(C, "online_shell", side_effect=AssertionError("命中项目 HTML 缓存不应重渲染")), \
                 mock.patch.object(Path, "read_bytes", side_effect=AssertionError("命中项目 HTML 缓存不应读盘")):
             st_p3, _, b_p3 = self._req(lan, f"/p/{pid}/", tok=tok_boss, headers={"Accept-Encoding": "gzip", "If-None-Match": hd_p["etag"]})
             self.assertEqual((st_p3, b_p3), (304, b""))
@@ -5907,7 +5912,7 @@ class ServePerf524Test(MediumTest):
         self.assertEqual((st_c, hd_c["etag"], body), (304, hd1["etag"], b""))
 
         with mock.patch.object(C, "asset_sig", return_value=("fake-shell-v2",)), \
-                mock.patch.object(C, "render_page_raw", wraps=C.render_page_raw) as spy_render:
+                mock.patch.object(C, "online_shell", wraps=C.online_shell) as spy_render:
             st_s, _, _ = self._req(lan, "/", tok=tok_boss, headers={"Accept-Encoding": "gzip", "If-None-Match": hd_c["etag"]})
             self.assertIn(st_s, (200, 304))
             self.assertEqual(spy_render.call_count, 1)  # 模板签名变化必然触发缓存失效并重渲染
@@ -6156,7 +6161,7 @@ class OfflineHTMLTest(MediumTest):
         self.assertEqual(S.HTML_WRITE_EVERY_S, 1800)
         snap = C.collect(self.proj.cfg, self.proj.out, use_ssh=False, write_html=False)
         with mock.patch.object(C, "collect", return_value=snap) as collect, \
-                mock.patch.object(C, "render_page", wraps=C.render_page) as render, \
+                mock.patch.object(C, "render_offline", wraps=C.render_offline) as render, \
                 mock.patch.object(C, "ui_version", return_value="v1") as ui, \
                 mock.patch.object(S.time, "monotonic", return_value=100) as clock:
             def check(count):
@@ -6196,7 +6201,7 @@ class OfflineHTMLTest(MediumTest):
             release.wait(5)
             return "不应写入"
 
-        with mock.patch.object(C, "render_page", side_effect=blocked):
+        with mock.patch.object(C, "render_offline", side_effect=blocked):
             try:
                 self.assertIsNone(self.proj.once())
                 self.assertTrue(entered.wait(5))
@@ -6234,7 +6239,7 @@ class OfflineHTMLTest(MediumTest):
             release.wait(5)
             return title
 
-        with mock.patch.object(C, "render_page", side_effect=blocked):
+        with mock.patch.object(C, "render_offline", side_effect=blocked):
             try:
                 self.assertIsNone(self.proj.once())
                 self.assertTrue(entered.wait(5))
@@ -6268,7 +6273,7 @@ class OfflineHTMLTest(MediumTest):
         with mock.patch.object(O, "collect", return_value=snap) as collect, \
                 mock.patch.object(S.FO, "auto_tick", return_value=[]), \
                 mock.patch.object(O, "relaunch", return_value=[]), \
-                mock.patch.object(C, "render_page", wraps=C.render_page) as render:
+                mock.patch.object(C, "render_offline", wraps=C.render_offline) as render:
             for expected, interval in [(1, 1800), (1, 1800), (2, 0)]:
                 with mock.patch.object(S, "HTML_WRITE_EVERY_S", interval):
                     self.assertIsNone(ov.once())
@@ -6670,7 +6675,7 @@ class ServeLazyOverview528Test(MediumTest):
                 self.assertNotIn("detail_omitted", full_adm["disk"])
 
                 # 离线单文件 HTML 渲染同样保持全量数据，不含 HTTP 轻量化标记
-                offline_html = C.render_page("overview.html", full_adm)
+                offline_html = C.render_offline("overview.html", full_adm)
                 self.assertNotIn('"series_omitted":true', offline_html)
                 self.assertNotIn('"detail_omitted":true', offline_html)
                 self.assertIn('"old_6d"', offline_html)
