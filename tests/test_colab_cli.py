@@ -558,14 +558,73 @@ class ContentsClient:
             raise RuntimeError(url + "?colab-runtime-proxy-token=" + secret)
         assert Path(local).read_text() == "synthetic" and remote == "/content/test"
 
+events = Path(__file__).parent / "events"
+def record(event):
+    with events.open("a") as f:
+        print(event, file=f)
+
 class ColabRuntime:
-    def __init__(self, **params):
+    def __init__(self, kernel_id=None, **params):
         assert params == vars(info)
+        self.url = url
+        self.kernel_id = kernel_id
     def execute_code(self, source, timeout):
+        from jupyter_kernel_client import manager
+        self.source = source
+        manager.mode = source
         assert timeout == 9
+        if not self.kernel_id:
+            def start():
+                return manager.fetch(url + "/api/kernels", method="POST", token=secret, headers={}, timeout=10, json={})
+            created = start()
+            if source == "retry":
+                start()
+            if source == "handshake":
+                raise TimeoutError()
+            self.kernel_id = created.json()["id"]
+        if source == "blocked":
+            import time
+            time.sleep(30)
+        if source == "timeout":
+            raise TimeoutError()
+        if source == "interrupt":
+            raise KeyboardInterrupt()
+        if source == "error":
+            raise RuntimeError(secret)
+        if source == "output_error":
+            return [dict(output_type="error")]
         return [dict(output_type="stream", name="stdout", text=secret if source == "echo" else source)]
     def stop(self, shutdown_kernel):
-        assert shutdown_kernel is False
+        from jupyter_kernel_client import manager
+        record("stop " + str(shutdown_kernel))
+        if self.source == "blocked_stop":
+            import time
+            time.sleep(30)
+        if shutdown_kernel and self.source != "handshake":
+            try:
+                manager.fetch(url + "/api/kernels/" + self.kernel_id, method="DELETE", token=secret, headers={}, timeout=10)
+            except Exception:
+                pass  # 上游 stop 会吞掉关闭通道和 HTTP 异常。
+"""
+
+_FAKE_MANAGER = """
+from colab_cli import Obj, record, secret, url
+mode = ""
+deletes = 0
+def fetch(request, token=None, *, method, headers, timeout, **kwargs):
+    global deletes
+    assert token == secret and request.startswith(url) and timeout > 0
+    record(method + " " + request[len(url):])
+    if method == "POST":
+        return Obj(json=lambda: dict(id="control", execution_state="starting"))
+    deletes += 1
+    if mode == "delete_timeout" and deletes == 1:
+        raise TimeoutError()
+    if mode in ("404", "410", "503") and deletes == 1:
+        error = RuntimeError(secret)
+        error.response = Obj(status_code=int(mode))
+        raise error
+    return Obj(status_code=204, reason="closed")
 """
 
 
@@ -577,6 +636,12 @@ class ColabEndpointTest(LargeTest):
         (pkg / "__init__.py").write_text(_FAKE_ASSIGNMENTS)
         for module in ("state", "runtime", "contents", "common"):
             (pkg / (module + ".py")).write_text("from . import *")
+        manager = root / "jupyter_kernel_client"
+        manager.mkdir()
+        (manager / "__init__.py").touch()
+        self.http = manager / "manager.py"
+        self.http.write_text(_FAKE_MANAGER)
+        self.events = pkg / "events"
         self.exe = root / "colab"
         self.exe.write_text(f"#!{sys.executable}\n")
         self.local = root / "input"
@@ -596,9 +661,50 @@ class ColabEndpointTest(LargeTest):
         self.assertNotIn("colab-runtime-proxy-token", str(result))
         return result
 
-    def call(self, action, *extra, source=None, endpoint="web-a"):
+    def call(self, action, *extra, source=None, endpoint="web-a", timeout=10):
         argv = [str(self.exe), "--config", "demo", "--auth", "adc", action, *extra]
-        return CC.colab(self.child, argv, 10, source, endpoint=endpoint)
+        return CC.colab(self.child, argv, timeout, source, endpoint=endpoint)
+
+    def test_control_kernel_shutdown(self):
+        for source, expected in (("safe", (0, "safe", "")), ("timeout", (1, "", "timeout")),
+                                 ("retry", (1, "", "timeout")),
+                                 ("handshake", (1, "", "timeout")), ("error", (1, "", "调用失败")),
+                                 ("interrupt", (1, "", "调用失败")), ("output_error", (1, "", "调用失败")),
+                                 ("echo", (1, "", "调用失败"))):
+            with self.subTest(source=source):
+                self.events.write_text("")
+                result = self.call("exec", "--timeout", "9", source=source)
+                self.assertEqual(self.events.read_text().splitlines(),
+                                 ["POST /api/kernels", "stop True", "DELETE /api/kernels/control"])
+                self.assertEqual(result, expected)
+
+    def test_control_kernel_outer_timeout(self):
+        for source in ("blocked", "blocked_stop"):
+            with self.subTest(source=source):
+                self.events.write_text("")
+                result = self.call("exec", "--timeout", "9", source=source, timeout=2)
+                self.assertEqual(self.events.read_text().splitlines(),
+                                 ["POST /api/kernels", "stop True", "DELETE /api/kernels/control"])
+                self.assertEqual(result[-1], "timeout")
+
+    def test_control_kernel_delete_recovery(self):
+        for source, count in (("404", 1), ("410", 1), ("503", 2), ("delete_timeout", 2)):
+            with self.subTest(source=source):
+                self.events.write_text("")
+                self.assertEqual(self.call("exec", "--timeout", "9", source=source), (0, source, ""))
+                self.assertEqual(self.events.read_text().splitlines(),
+                                 ["POST /api/kernels", "stop True"] + ["DELETE /api/kernels/control"] * count)
+
+    def test_external_kernel_only_disconnects(self):
+        (self.events.parent / "runtime.py").write_text(
+            "from functools import partial\nfrom . import ColabRuntime\n"
+            "ColabRuntime = partial(ColabRuntime, kernel_id='notebook')\n")
+        for source in ("safe", "timeout", "interrupt"):
+            with self.subTest(source=source):
+                self.events.write_text("")
+                result = self.call("exec", "--timeout", "9", source=source)
+                self.assertEqual(result[0], int(source != "safe"))
+                self.assertEqual(self.events.read_text().splitlines(), ["stop False"])
 
     def test_list_exec_upload_and_stop(self):
         from labmon import colab_host
