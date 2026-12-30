@@ -1828,8 +1828,7 @@ def _handle_keepalive_ack(pid: str, op_id: str, body: Mapping[str, Any], now: fl
                     _queue_cleanup_in_tx(grab, popped.get("host_id"), popped.get("instance_id"), now)
                 out["action"] = "reclaimed_cleaned"
             elif ka_status == "process_dead" and card.get("state") != "releasing":
-                if card.get("state") != "reconcile_hold":
-                    freeze_card(card, "process_dead", "保活进程已退出，待核对实例")
+                freeze_card(card, "process_dead", "保活进程已退出，待核对实例", now=now)
                 out["action"] = "held"
         _record_processed_op(grab, op_id, "keepalive", out, ts)
         _save_grab_in_tx(conn, pid, pstate, grab, now)

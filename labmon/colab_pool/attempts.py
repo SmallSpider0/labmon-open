@@ -17,7 +17,10 @@ from ..worker import pure as WP
 
 from . import drive_plan as DP
 from ..colab_vm_guard import DRIVE_KEYS
-from .guard import RESCUE_KEYS, delivery_expired, enter_result_rescue, result_release_decision, release_permit
+from .guard import (
+    RESCUE_KEYS, _online_pool_agent_host, delivery_expired, enter_result_rescue,
+    may_have_started, result_release_decision, release_permit,
+)
 from .billing import (
     _QueueBudget, _positive_finite_float, physical_occupancy, record_compute_end, _effective_job_limits, _pool_balance_cu_in_conn, _pool_defaults_in_conn, _reconcile_attempt_cu_in_tx,
     _reserve_cu_check_in_conn, _reserved_cu_in_conn,
@@ -49,20 +52,6 @@ def _require_project_active(project: str) -> None:
         raise ColabPoolError(404 if "没有项目" in bad else 409, bad)
     if _is_project_archived(project):
         raise ColabPoolError(409, f"项目 {project} 已归档，禁止新增或修改队列工作")
-
-
-def _occupied_identities(conn, pid):
-    return {v for row in conn.execute(
-        "SELECT host_id, instance_id FROM colab_attempts WHERE pool_id=? AND status IN ('running','stopping') "
-        "UNION SELECT host_id, instance_id FROM colab_leases WHERE pool_id=? AND state IN ('active','releasing')",
-        (pid, pid)) for v in row if v}
-
-
-def may_have_started(slot):
-    """启动未确认仍可能已执行。准备撤销和重置超时另有既定的对账路径。"""
-    return slot.get("state") in ("busy", "start_pending") or (
-        slot.get("state") == "reconcile_hold" and not slot.get("reset_gen") and
-        slot.get("hold_from") in ("start_uncertain", "start_timeout", "stale_gen_reject", "agent_offline", "process_dead"))
 
 
 def _mark_card_resetting_in_tx(
@@ -1009,14 +998,6 @@ def pool_for_project(pid: str, owner: str | None = None) -> str | None:
     return None
 
 
-def _sync_lease_scope_aid(rec: Mapping[str, Any]) -> tuple[str | None, Mapping[str, Any] | None]:
-    """提取同步记录顶层声明的租约 attempt_id 与 pool_lease 摘要，供日志/终态防串账核对（P0-A）。"""
-    pl = rec.get("pool_lease") if isinstance(rec.get("pool_lease"), Mapping) else None
-    pl_aid = str(pl.get("attempt_id") or "").strip() if pl else ""
-    rec_aid = str(rec.get("attempt_id") or "").strip()
-    return (pl_aid or rec_aid or None), pl
-
-
 @dataclass(frozen=True)
 class _LogSource:
     """日志所属的物化清单与尝试。"""
@@ -1149,32 +1130,6 @@ def _save_tail_in_tx(conn: sqlite3.Connection, aid: str, text: str, last: str | 
             (text, last, now, now, aid, aid),
         )
     return cur.rowcount
-
-
-def _online_pool_agent_host(
-    hid: str,
-    instance_id: str | None = None,
-    *,
-    t: float | None = None,
-    attempt_id: str | None = None,
-) -> dict[str, Any] | None:
-    """若目标 Colab 池临时 Agent 当前在线且 instance_id 匹配，返回可供 link_for 使用的宿主配置。"""
-    if not hid:
-        return None
-    from .. import agent as AG
-    from .. import ephemeral as EP
-    rec = load_json(EP._file(hid), None)
-    if not isinstance(rec, dict) or rec.get("state") != "online":
-        return None
-    if instance_id and rec.get("instance_id") and str(rec["instance_id"]) != str(instance_id):
-        return None
-    if attempt_id:
-        scope, pl = _sync_lease_scope_aid(rec)
-        if (scope and scope != attempt_id and attempt_id not in (pl or {}).get("active_attempt_ids", [])) or (pl and pl.get("warm_state") == "warm_idle"):
-            return None
-    if not AG.is_online(hid, t=t):
-        return None
-    return EP.active_agent_host(hid, t=t)
 
 
 def _update_attempt_meta_in_tx(

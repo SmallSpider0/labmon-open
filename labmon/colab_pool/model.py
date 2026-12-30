@@ -51,6 +51,7 @@ DRIVE_SUMMARY_MAX_BYTES = 8192
 DRIVE_BYTES_MAX = 1 << 62
 LOG_MAX_BYTES = 64 * 1024
 CU_UNIT_SCALE = 10000
+POOL_CU_LIMITS = ("min_balance_cu", "member_cu_limit")
 CU_LEDGER_NOTE = "按余额差分与区间实测权重整数守恒估算，不与任务用量历史重复累计"
 CU_LEDGER_KINDS = frozenset({"pool_job", "pool_idle", "personal", "external"})
 JOB_STATUSES = frozenset({"queued", "running", "stopping", "done", "failed", "killed", "verify"})
@@ -67,6 +68,7 @@ KILL_STAGE_LABELS: dict[str, str] = {
 LOG_MAX_LINES = 1000
 SNAPSHOT_LINES = 200
 SNAPSHOT_BYTES = 16 * 1024
+SNAPSHOT_CUT = "[前文已截断] "
 _UNSET_BAL = object()
 _LEGACY_COLAB_KEYS = frozenset({
     "balance", "rate", "active", "updated", "expire_at", "subscription",
@@ -530,9 +532,6 @@ def _nonneg_int(val: object, label: str) -> int:
     return int(val)
 
 
-POOL_CU_LIMITS = ("min_balance_cu", "member_cu_limit")
-
-
 def _finite_float(val: object, label: str, *, lo: float | None = None, hi: float | None = None, allow_none: bool = True) -> float | None:
     if val is None:
         if allow_none:
@@ -596,9 +595,6 @@ def clean_log(text: str) -> str:
     """先隐藏认证头、凭据参数和独立令牌，再截尾，避免截断暴露部分凭据。"""
     from ..colab_drive_sync import redact_secrets
     return _LOG_SECRET.sub("<已隐藏>", redact_secrets(text))
-
-
-SNAPSHOT_CUT = "[前文已截断] "
 
 
 def log_snapshot(text: str, *, truncated: bool = False) -> str:
@@ -775,16 +771,23 @@ VALID_COLAB_ACCELS = tuple(COLAB_ACCEL_SPECS)
 SINGLE_SHAPE_ACCELS = frozenset(k.upper() for k, spec in COLAB_ACCEL_SPECS.items() if not spec["supports_high_mem"])
 _ACCEL_CANON: dict[str, str] = {x.lower(): x for x in VALID_COLAB_ACCELS}
 MANAGED_SESSION_PREFIX = "labmon-pool-"
+LIVE_SESSION_STATUSES = ("ACTIVE", "RUNNING", "CONNECTED")
 GRAB_SUBMIT_TIMEOUT_S = 180.0
 GRAB_RECONCILE_ATTENTION_GRACE_S = 180
 CREATE_CONFLICTS = ("identity_conflict", "anonymous_endpoint")
 GRAB_LAUNCH_GRACE_S = 240.0
+GRAB_WEB_GUIDE_WAIT_S = 1200
 GRAB_412_COOL_S = 30
 GRAB_503_COOL_S = 30
 GRAB_TRANSIENT_TIER_COOL_S = 90
 GRAB_TRANSIENT_TIER_FAIL_THRESHOLD = 2
 GRAB_429_BASE_S = 60.0
 GRAB_429_CAP_S = 900.0
+GRAB_PROCESSED_OPS_LIMIT = 200
+GRAB_STOP_RETRY_BASE_S = 30.0
+GRAB_STOP_RETRY_CAP_S = 300.0
+GRAB_STOP_ALERT_STREAK = 3
+GRAB_LAUNCH_FAIL_TRIP = 3
 GRAB_MAX_TARGETS = 8
 GRAB_MIN_INTERVAL_S = FG.MIN_INTERVAL_S
 GRAB_DEFAULT_INTERVAL_S = 30
@@ -963,13 +966,6 @@ def normalize_colab_targets(
     if strict and raw_targets is not None and not out:
         raise ColabPoolError(400, "请至少指定 1 个合法加速器档位")
     return out
-
-
-GRAB_PROCESSED_OPS_LIMIT = 200
-GRAB_STOP_RETRY_BASE_S = 30.0
-GRAB_STOP_RETRY_CAP_S = 300.0
-GRAB_STOP_ALERT_STREAK = 3
-GRAB_LAUNCH_FAIL_TRIP = 3
 
 
 def effective_cap(configured: int, grab: Mapping[str, Any], *, new_at: float | None = None) -> int:
@@ -1665,15 +1661,21 @@ def unnamed_session_count(sessions: Sequence[Mapping[str, Any]], cards=None) -> 
                and session_key(s, cards or {}) == "?")
 
 
-def anonymous_baseline(status, cards):
-    """只记录派单前完整、在线的采样。缺少基线时不排除任何端点。"""
+def reconciled_sessions(status, cards):
+    """派单基线和断线恢复只认在线、完整且身份无歧义的供给采样。"""
     sessions = status.get("sessions")
     if (status.get("online") and status.get("reconciled") and status.get("sessions_ok")
             and status.get("sessions_complete") and status.get("has_sample_identity")
-            and not status.get("sessions_ambiguous") and isinstance(sessions, list)
-            and session_index(sessions, cards) is not None):
-        return sorted({s["endpoint"] for s in sessions if session_key(s, cards) == "?"})
+            and not status.get("sessions_ambiguous") and isinstance(sessions, list)):
+        return session_index(sessions, cards)
     return None
+
+
+def anonymous_baseline(status, cards):
+    """缺少基线时不排除任何端点。"""
+    if reconciled_sessions(status, cards) is None:
+        return None
+    return sorted({s["endpoint"] for s in status["sessions"] if session_key(s, cards) == "?"})
 
 
 def conflicting_anonymous_sessions(sessions, cards, *, target_accel=None, baseline_endpoints=None):
@@ -1685,7 +1687,7 @@ def conflicting_anonymous_sessions(sessions, cards, *, target_accel=None, baseli
         if not valid_endpoint(ep) or ep in baseline or session_key(item, cards) != "?":
             continue
         status = str(item.get("status") or "").strip().upper()
-        if status and status not in ("ACTIVE", "RUNNING", "CONNECTED", "CONNECTING", "STARTING", "PENDING"):
+        if status and status not in (*LIVE_SESSION_STATUSES, "CONNECTING", "STARTING", "PENDING"):
             continue
         accel = _ACCEL_CANON.get(str(item.get("accel") or "").strip().lower())
         if target and target != "CPU" and accel and accel != target:
@@ -1711,7 +1713,7 @@ def web_candidate(item):
     accel = _ACCEL_CANON.get(str(item.get("accel") or "").lower(), "")
     return (item.get("name") == "?" and valid_endpoint(item.get("endpoint"))
             and COLAB_ACCEL_SPECS.get(accel, {}).get("type") == "GPU"
-            and str(item.get("status") or "ACTIVE").upper() in ("ACTIVE", "RUNNING", "CONNECTED"))
+            and str(item.get("status") or "ACTIVE").upper() in LIVE_SESSION_STATUSES)
 
 
 def web_adoption_blocked(item, grab, pstat):
@@ -1726,9 +1728,6 @@ def web_adoption_blocked(item, grab, pstat):
 def _manual_busy(item, pstat):
     return bool(pstat.get("inflight_ops") or any(
         item.get(k) for k in ("local_busy", "host_id", "instance_id", "origin_op_id", "adopted", "managed")))
-
-
-GRAB_WEB_GUIDE_WAIT_S = 1200
 
 
 def _guide_tasks(grab):

@@ -14,10 +14,10 @@ from ..state import load_json
 from .schedule import fresh_worker_status, fits_lifetime, _shortest_jobs, _QueueRound, refine_adopted_birth, session_born_at
 from .attempts import (
     _queue_plan_in_conn, record_stage,
-    unstarted_job, may_have_started, settle_unstarted, start_excluded, _occupied_identities, _occupied_pool_slots_in_conn, _enter_releasing_in_tx, _next_queued_job_in_conn, _online_pool_agent_host,
+    unstarted_job, settle_unstarted, start_excluded, _occupied_pool_slots_in_conn, _enter_releasing_in_tx, _next_queued_job_in_conn,
 )
 from .leases import (
-    _running_lease_matches, cancel_unsent_append, confirm_running, consume_terminals, _card_matches_pool_lease_identity, _commit_launching_card_running_in_tx, _ephemeral_matches_launch_card,
+    _running_lease_matches, cancel_unsent_append, confirm_running, consume_terminals, _commit_launching_card_running_in_tx, _ephemeral_matches_launch_card,
     _mark_card_resetting_in_tx, _reserve_warm_card_launch_in_tx,
 )
 from .pools import _POOL_SELECT
@@ -33,7 +33,11 @@ from .model import (
     conflicting_anonymous_sessions, manual_endpoint_short,
     session_key, session_index, unnamed_session_count, valid_endpoint, is_managed_session_name, is_pool_owned_session, next_colab_check_at, task_targets,
 )
-from .guard import freeze_card, release_permit, reset_requests_release, _vm_stopping, hold_expired_result, delivery_expired, supply_blocked, result_release_decision, enter_result_rescue
+from .guard import (
+    CHANNEL_HOLDS, _card_matches_pool_lease_identity, _occupied_identities, _online_pool_agent_host, _vm_stopping,
+    delivery_expired, enter_result_rescue, freeze_card, hold_expired_result, may_have_started,
+    recover_idle_holds_in_tx, release_permit, reset_requests_release, result_release_decision, supply_blocked,
+)
 from .provider import _ensure_lease_owner_checked_in_tx, _advance_sample_watermark_in_tx, _sample_fresh_for_destructive
 
 
@@ -512,7 +516,7 @@ def _inspect_held_card_in_tx(
         changed = True
     elif may_have_started(card) and card.get("attempt_id") and hid and not check.grab.get("lease_frozen"):
         ep_rec = load_json(EP._file(hid), None)
-        if (_running_lease_matches(ep_rec, card, hid, iid) and (hf not in ("agent_offline", "process_dead")
+        if (_running_lease_matches(ep_rec, card, hid, iid) and (hf not in CHANNEL_HOLDS
                 or _online_pool_agent_host(hid, iid, t=check.now) is not None)):
             confirm_running(card)
             if not card.get("shared_slot") and check.pending_bindings is not None:
@@ -649,7 +653,7 @@ def _inspect_busy_or_idle_in_tx(
             past_launch_grace = (check.now - assigned_at) >= GRAB_LAUNCH_GRACE_S if assigned_at else True
             if (ep_rec.get("want_stop") or ep_st == "releasing" or (ep_st == "down" and not ep_rec.get("released"))
                     or (tok_missing and past_launch_grace and st == "busy")):
-                return freeze_card(card, "agent_offline", "Agent 通道异常，待核对实例")
+                return freeze_card(card, "agent_offline", "Agent 通道异常，待核对实例", now=check.now)
             if st == "busy":
                 changed |= _inspect_deadline_in_tx(conn, check, card, ep_rec)
 
@@ -813,6 +817,9 @@ def _inspect_orphaned_and_idle_cards_in_tx(
 
         if _inspect_busy_or_idle_in_tx(conn, check, sname, card, hid, iid, st):
             changed = True
+    # 恢复的空卡先参加本轮选单，下一轮沿用原空闲时钟核对释卡。
+    if can_release:
+        changed |= recover_idle_holds_in_tx(conn, pid, grab, now, events)
     # 巡检可能结案、回排或解除冷启预占，此时吸收必须以变更后的队列为准。
     if context is not None and before != (conn.total_changes, _launching_job_ids(grab)):
         context.invalidate()
