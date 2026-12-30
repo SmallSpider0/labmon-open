@@ -19,9 +19,11 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
+import hashlib
 import importlib.util
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -33,6 +35,7 @@ import threading
 import time
 import unittest
 import unittest.util as _unittest_util
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
@@ -44,7 +47,7 @@ if str(ROOT) not in sys.path:
 
 from tools.local_slot_pool import acquire_cpu_slot, child_slot_env, lower_priority  # noqa: E402
 from labmon.worker import osutil as _osutil  # noqa: E402
-from tests.sizes import DISABLE_RESOURCES_ENV, VALID_SIZES, test_size_of  # noqa: E402
+from tests.sizes import _SizedTest, DISABLE_RESOURCES_ENV, VALID_SIZES, test_size_of  # noqa: E402
 
 DEFAULT_SLOWEST = 5
 NO_HOSTS_PATH = str(TESTS_DIR / "_no_user_hosts.toml")
@@ -159,7 +162,7 @@ def filter_suite(
     include_unclassified: bool = False,
 ) -> tuple[unittest.TestSuite, int]:
     """按尺寸过滤测试套件，返回 (filtered_suite, filtered_out_count)。"""
-    selected = unittest.TestSuite()
+    selected = _TimedSuite()
     skipped_by_size = 0
     for case in _iter_cases(suite):
         if _is_loader_error(case) or is_all:
@@ -222,6 +225,50 @@ _STATUS_PRIORITY: dict[str, int] = {
 }
 
 
+class _TimedSuite(unittest.TestSuite):
+    """沿用 unittest 的跳过、异常和清理语义，在夹具边界计时。"""
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _measure(result, name, scope):
+        start = time.monotonic()
+        pos = len(result.fixture_timings)
+        try:
+            yield
+        finally:
+            # unittest 在下一模块的 setup 入口内调用上一模块的 teardown。
+            nested = sum(r["duration_s"] for r in result.fixture_timings[pos:])
+            elapsed = max(0.0, time.monotonic() - start - nested)
+            result.fixture_timings.append({"id": f"{name} ({scope})", "duration_s": round(elapsed, 6)})
+
+    def _handleClassSetUp(self, test, result):
+        cls = type(test)
+        if result._previousTestClass is cls:
+            return
+        with self._measure(result, "setUpClass", _unittest_util.strclass(cls)):
+            super()._handleClassSetUp(test, result)
+
+    def _tearDownPreviousClass(self, test, result):
+        cls = result._previousTestClass
+        if cls is None or cls is type(test):
+            return
+        with self._measure(result, "tearDownClass", _unittest_util.strclass(cls)):
+            super()._tearDownPreviousClass(test, result)
+
+    def _handleModuleFixture(self, test, result):
+        module = type(test).__module__
+        if module == self._get_previous_module(result):
+            return
+        with self._measure(result, "setUpModule", module):
+            super()._handleModuleFixture(test, result)
+
+    def _handleModuleTearDown(self, result):
+        module = self._get_previous_module(result)
+        if module is not None:
+            with self._measure(result, "tearDownModule", module):
+                super()._handleModuleTearDown(result)
+
+
 class TimedTestResult(unittest.TextTestResult):
     """记录每条用例的尺寸、耗时与结果状态（覆盖 unittest.TestResult 全部 7 个终态回调）。"""
 
@@ -237,6 +284,7 @@ class TimedTestResult(unittest.TextTestResult):
         self._class_sizes: dict[str, str] = dict(class_sizes or {})
         self._starts: dict[str, float] = {}
         self._status: dict[str, tuple[str, str | None]] = {}
+        self.fixture_timings: list[dict[str, Any]] = []
         self.records: list[dict[str, Any]] = []
         self.subtest_failures: int = 0
         self.subtest_errors: int = 0
@@ -496,6 +544,15 @@ def build_report(
         else int(getattr(result, "subtest_errors", 0))
     )
     report: dict[str, Any] = {
+        "schema_version": 2,
+        "python_version": f"{sys.version_info.major}.{sys.version_info.minor}",
+        "commit": os.environ.get("GITHUB_SHA", ""),
+        "run_attempt": int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")),
+        "suite": size_spec, "shard_index": 0, "shard_count": 1,
+        "plan_digest": _digest(sel_ids),
+        "discovered_ids_digest": _digest(sorted(sel_ids)) if not filtered_out else None,
+        "fixture_timings": getattr(result, "fixture_timings", []),
+        "parallel": parallel,
         "size_spec": size_spec,
         "ok": resolved_ok,
         # 发现口径（筛选前/后测试方法数与 ID，不受 setUpClass/setUpModule 整类跳过压缩影响）
@@ -516,8 +573,6 @@ def build_report(
         "slowest": slowest,
         "tests": list(records),
     }
-    if parallel is not None:
-        report["parallel"] = parallel
     return report
 
 
@@ -585,11 +640,19 @@ def _shard_group_key(case: unittest.TestCase) -> str:
     cls = case.__class__
     mod_name = cls.__module__
     mod = sys.modules.get(mod_name)
+    split = vars(cls).get("CI_SPLIT_BY_METHOD") is True
     if mod is not None and (
         callable(getattr(mod, "setUpModule", None))
         or callable(getattr(mod, "tearDownModule", None))
     ):
+        if split:
+            raise ValueError(f"{mod_name} 有模块夹具，不能按方法拆分")
         return f"mod:{mod_name}"
+    if split:
+        for base in cls.__mro__:
+            if base not in (_SizedTest, unittest.TestCase) and {"setUpClass", "tearDownClass"} & vars(base).keys():
+                raise ValueError(f"{cls.__name__} 有类夹具，不能按方法拆分")
+        return f"method:{_safe_test_id(case)}"
     return f"cls:{mod_name}.{cls.__qualname__}"
 
 
@@ -598,30 +661,25 @@ def load_timings(path: str | Path | None) -> dict[str, float]:
     if not path:
         return {}
     p = Path(path)
-    if not p.is_file():
-        return {}
     try:
         raw = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    timings: dict[str, float] = {}
-    if isinstance(raw, dict):
-        items = raw.get("tests")
-        if isinstance(items, list):
-            for rec in items:
-                if isinstance(rec, dict) and isinstance(rec.get("id"), str):
-                    try:
-                        timings[rec["id"]] = max(0.0, float(rec.get("duration_s", 0.0)))
-                    except (TypeError, ValueError):
-                        pass
-        else:
-            for k, v in raw.items():
-                if isinstance(k, str):
-                    try:
-                        timings[k] = max(0.0, float(v))
-                    except (TypeError, ValueError):
-                        pass
-    return timings
+    if not isinstance(raw, dict):
+        return {}
+    if p == DEFAULT_TIMINGS and (raw.get("schema_version") != 1 or not isinstance(raw.get("tests"), dict)):
+        return {}
+    items = raw.get("tests", raw)
+    if isinstance(items, list):
+        items = {r["id"]: r.get("duration_s") for r in items if isinstance(r, dict) and isinstance(r.get("id"), str)}
+    if not isinstance(items, dict):
+        return {}
+    try:
+        if any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in items.values()):
+            return {}
+    except OverflowError:
+        return {}
+    return {k: float(v) for k, v in items.items()}
 
 
 def _module_cost(module: str, count: int) -> float:
@@ -640,6 +698,8 @@ def partition_cases(
     workers: int,
     *,
     timings: Mapping[str, float] | None = None,
+    pinned: frozenset[str] = frozenset(),
+    first_slots: int = 1,
 ) -> list[list[str]]:
     """按稳定测试 ID 与类/模块归组 + LPT 贪心均衡，将用例确定性切分为 <= workers 个分片。"""
     if not cases:
@@ -672,14 +732,15 @@ def partition_cases(
             weight += max(0.01, float(timing_map.get(tid, fallback)))
         weighted.append((weight, len(ids), gk, ids))
 
-    weighted.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    weighted.sort(key=lambda item: (item[2] not in pinned, -item[0], -item[1], item[2]))
     bucket_count = min(n_workers, len(weighted))
     loads = [0.0] * bucket_count
     counts = [0] * bucket_count
     shards: list[list[str]] = [[] for _ in range(bucket_count)]
 
-    for weight, cnt, _gk, ids in weighted:
-        target = min(range(bucket_count), key=lambda i: (loads[i], counts[i], i))
+    for weight, cnt, gk, ids in weighted:
+        limit = min(first_slots, bucket_count) if gk in pinned else bucket_count
+        target = min(range(limit), key=lambda i: (loads[i], counts[i], i))
         shards[target].extend(ids)
         loads[target] += weight
         counts[target] += cnt
@@ -687,6 +748,57 @@ def partition_cases(
     for sh in shards:
         sh.sort()
     return shards
+
+
+DEFAULT_TIMINGS = TESTS_DIR / "ci_timings.json"
+TYPE_CLASSES = {"test_type_gate.TypeGateLargeTest", "test_ui_assets.PageContractTest"}
+PAGE_CLASS = "test_pages.PagesTest"
+
+
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def ci_plan(cases, version, timings, workers=4):
+    """每个任务从同一全集独立计算所有槽。计划摘要覆盖资源归属、槽序和 ID。"""
+    ids = sorted(_safe_test_id(c) for c in cases)
+    if len(set(ids)) != len(ids) or any(_is_loader_error(c) for c in cases):
+        raise ValueError("测试发现失败或存在重复 ID")
+    counts = {"fast": 2, "large": 4, "pages": 1} if version == "3.11" else {"fast": 1, "large": 1}
+    groups = {key: [] for key in counts}
+    pinned = set()
+    for case in cases:
+        name = _unittest_util.strclass(type(case)).removeprefix("tests.")
+        key = "fast" if test_size_of(case) in ("small", "medium") else "large"
+        if name == PAGE_CLASS and "pages" in groups:
+            key = "pages"
+        if name in TYPE_CLASSES:
+            pinned.add(_shard_group_key(case))
+        groups[key].append(case)
+    plan = {}
+    for key, group in groups.items():
+        slots = partition_cases(group, counts[key] * workers, timings=timings,
+                                pinned=frozenset(pinned), first_slots=workers)
+        plan[key] = [slots[i * workers:(i + 1) * workers] for i in range(counts[key])]
+    assigned = [tid for runners in plan.values() for slots in runners for slot in slots for tid in slot]
+    if Counter(assigned) != Counter(ids):
+        raise ValueError("跨任务分片不守恒")
+    return plan, {"plan_digest": _digest(plan), "discovered_ids_digest": _digest(ids)}
+
+
+def _exclude_passed(suite, report_path):
+    """定向加载的 tests.xxx 与全套 discover 的 xxx 只差包前缀。"""
+    report = json.loads(Path(report_path).read_text(encoding="utf-8"))
+    if report["ok"] is not True:
+        raise ValueError("棘轮未通过")
+    selected = {tid.removeprefix("tests.") for tid in report["selected_ids"]}
+    passed = [r["id"].removeprefix("tests.") for r in report["tests"] if r["status"] in ("passed", "xfail")]
+    done = set(passed)
+    cases = list(_iter_cases(suite))
+    if (len(selected) != report["selected_total"] or len(done) != len(passed) or not done <= selected
+            or not selected.issubset(c.id().removeprefix("tests.") for c in cases)):
+        raise ValueError("棘轮报告与当前发现全集不一致")
+    return _TimedSuite(c for c in cases if c.id().removeprefix("tests.") not in done)
 
 
 def _collect_scope_maps(cases: Sequence[unittest.TestCase]) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
@@ -1125,7 +1237,7 @@ def _run_worker_manifest(manifest_path: Path, report_path: Path) -> int:
                 if tid not in case_by_id:
                     case_by_id[tid] = case
 
-            shard_suite = unittest.TestSuite()
+            shard_suite = _TimedSuite()
             matched_ids: list[str] = []
             missing_ids: list[str] = []
             for tid in allowed_ids:
@@ -1220,11 +1332,13 @@ def _spawn_shard_process(
     cmd: list[str],
     log_fh: Any,
     popen_kwargs: dict[str, Any],
+    *,
+    stderr: Any = subprocess.STDOUT,
 ) -> tuple[subprocess.Popen[Any], _WinJobGuard | None]:
     """启动分片子进程并在 Windows 下强制绑定 WinJob（创建或绑定失败立即终止并报错）。"""
     raw_job = _osutil.WinJob() if _osutil.is_windows() else None
     try:
-        proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, **popen_kwargs)
+        proc = subprocess.Popen(cmd, stdout=log_fh, stderr=stderr, **popen_kwargs)
     except BaseException:
         if raw_job is not None:
             raw_job.close()
@@ -1240,6 +1354,26 @@ def _spawn_shard_process(
             raise OSError(f"WinJob.assign 绑定分片子进程 {proc.pid} 失败")
         return proc, _WinJobGuard(raw_job)
     return proc, None
+
+
+def run_captured_tree(
+    cmd: list[str], *, timeout: float, input: str | None = None, **kwargs: Any,
+) -> subprocess.CompletedProcess[str]:
+    """捕获工具输出。启动器异常退出时，仍按原进程组或 Windows Job 回收后代。"""
+    if os.name == "posix":
+        kwargs["start_new_session"] = True
+    if input is not None:
+        kwargs["stdin"] = subprocess.PIPE
+    proc, job = _spawn_shard_process(cmd, subprocess.PIPE, kwargs, stderr=subprocess.PIPE)
+    with proc:
+        try:
+            stdout, stderr = proc.communicate(input=input, timeout=timeout)
+        finally:
+            # 取消、超时或启动器已先退出都要检查整组。Popen 上下文负责关管道并 wait。
+            error = _terminate_process_group(proc, win_job=job, grace_s=0, skip_initial_sigterm=True)
+            if error:
+                raise subprocess.SubprocessError(error)
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def _run_shard_subprocess(
@@ -1279,6 +1413,7 @@ def _run_shard_subprocess(
         _write_utf8_lf(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
 
         env = _build_shard_env(state_dir=state_dir, hosts_file=hosts_file, tmp_dir=tmp_dir, disable_resources=disable_resources)
+        env["LABMON_TEST_BUNDLE_DIR"] = str(shard_dir.parent / "bundles")
         cmd = [sys.executable, str(Path(__file__).resolve()), "--_worker-manifest", str(manifest_path), "--_worker-report", str(report_path)]
         popen_kwargs: dict[str, Any] = {"stdin": subprocess.DEVNULL}
         if os.name == "posix":
@@ -1374,6 +1509,7 @@ def _aggregate_parallel_report(
     """汇总各分片记录并复用唯一 build_report() 生成最终报告，叠加 parallel 审计信息。"""
     all_records: list[dict[str, Any]] = []
     subtest_failures = subtest_errors = 0
+    fixtures = []
     shards_meta: list[dict[str, Any]] = []
     shards_ok = 0
 
@@ -1401,9 +1537,13 @@ def _aggregate_parallel_report(
             "duration_s": float(sh.get("duration_s", 0.0)),
         })
         if isinstance(rep, dict):
+            rows = rep.get("fixture_timings", [])
+            fixtures.extend(dict(r, worker=sh["index"]) for r in rows)
+            accounted = sum(r["duration_s"] for r in rows) + sum(r.get("duration_s", 0) for r in rep.get("tests", []))
+            shards_meta[-1]["unattributed_s"] = round(max(0, shards_meta[-1]["duration_s"] - accounted), 4)
             subtest_failures += int(rep.get("subtest_failures", 0))
             subtest_errors += int(rep.get("subtest_errors", 0))
-            all_records.extend(rec for rec in (rep.get("tests") or ()) if isinstance(rec, dict))
+            all_records.extend(dict(rec, worker=sh["index"]) for rec in (rep.get("tests") or ()) if isinstance(rec, dict))
 
     parallel_meta: dict[str, Any] = {
         "workers": int(workers),
@@ -1427,6 +1567,7 @@ def _aggregate_parallel_report(
         selected_total=len(selected_ids),
         discovered_total=discovered_total,
     )
+    report["fixture_timings"] = fixtures
     report["ok"] = bool(
         conservation_ok
         and shards_ok == len(shard_results)
@@ -1636,6 +1777,7 @@ def _run_parallel_tests(
     workers: int,
     timings_path: str | Path | None,
     worker_timeout: float,
+    ci_suite, ci_shard_index, ci_shard_count, passed_ratchets,
     out: Any,
 ) -> tuple[int, dict[str, Any]]:
     """父进程多进程分片协调器：发现 -> 稳定分片 -> 并发独立隔离执行 -> 严格守恒校验。"""
@@ -1643,18 +1785,31 @@ def _run_parallel_tests(
     manifest_targets = _normalize_targets_for_manifest(targets)
     with isolated_test_env(disable_resources=denied):
         full_suite = discover_tests(manifest_targets)
-        filtered, filtered_out = filter_suite(
-            full_suite,
-            is_all=is_all,
-            sizes=sizes,
-            include_unclassified=include_unclassified,
-        )
-        cases = list(_iter_cases(filtered))
+        all_cases = list(_iter_cases(full_suite))
+        discovered_total = len(all_cases)
+        timings = load_timings(DEFAULT_TIMINGS if timings_path is None else timings_path)
+        if ci_suite:
+            version = f"{sys.version_info.major}.{sys.version_info.minor}"
+            plan, metadata = ci_plan(all_cases, version, timings, workers)
+            if ci_shard_count != len(plan[ci_suite]) or not 0 <= ci_shard_index < ci_shard_count:
+                raise ValueError("矩阵片号或分片数与计划不符")
+            shards = plan[ci_suite][ci_shard_index]
+            if not shards:
+                raise ValueError("矩阵分片为空")
+            metadata.update(suite=ci_suite, shard_index=ci_shard_index, shard_count=ci_shard_count)
+            out.write(f"plan_digest={metadata['plan_digest']} discovered_ids_digest={metadata['discovered_ids_digest']}\n")
+            own_ids = {tid for slot in shards for tid in slot}
+            cases = [c for c in all_cases if c.id() in own_ids]
+        else:
+            if passed_ratchets:
+                full_suite = _exclude_passed(full_suite, passed_ratchets)
+            filtered, _ = filter_suite(full_suite, is_all=is_all, sizes=sizes, include_unclassified=include_unclassified)
+            cases = list(_iter_cases(filtered))
+            shards = partition_cases(cases, workers, timings=timings)
+            metadata = dict(plan_digest=_digest(shards), discovered_ids_digest=_digest(sorted(c.id() for c in all_cases)))
         selected_ids = [_safe_test_id(case) for case in cases]
+        filtered_out = discovered_total - len(selected_ids)
         class_to_ids, module_to_ids = _collect_scope_maps(cases)
-        discovered_total = len(selected_ids) + filtered_out
-        timings = load_timings(timings_path)
-        shards = partition_cases(cases, workers, timings=timings)
 
     shard_results = (
         _execute_parallel_shards(
@@ -1693,6 +1848,7 @@ def _run_parallel_tests(
         shard_errors=shard_errors,
     )
 
+    report.update(metadata)
     for sh in shard_results:
         failed = _is_shard_failed(sh)
         if failed or verbosity >= 2 or not buffer:
@@ -1797,6 +1953,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0.0,
         help="可选：并行模式下单个分片的最大等待秒数（默认 0 不限制）",
     )
+    parser.add_argument("--ci-suite", choices=("fast", "large", "pages"))
+    parser.add_argument("--ci-shard-index", type=int, default=0)
+    parser.add_argument("--ci-shard-count", type=int, default=1)
+    parser.add_argument("--_passed-ratchets", help=argparse.SUPPRESS)
     parser.add_argument("--_worker-manifest", default="", help=argparse.SUPPRESS)
     parser.add_argument("--_worker-report", default="", help=argparse.SUPPRESS)
     return parser
@@ -1817,6 +1977,10 @@ def run_tests(
     workers: int = 1,
     timings_path: str | Path | None = None,
     worker_timeout: float = 0.0,
+    ci_suite: str | None = None,
+    ci_shard_index: int = 0,
+    ci_shard_count: int = 1,
+    passed_ratchets: str | None = None,
     stream: Any = None,
 ) -> tuple[int, dict[str, Any]]:
     """编程式运行测试并返回 (exit_code, report_dict)。"""
@@ -1828,7 +1992,11 @@ def run_tests(
     for item in disable_resources:
         denied.extend(tok.strip() for tok in str(item).split(",") if tok.strip())
 
-    if int(workers) > 1:
+    if ci_suite and (targets or passed_ratchets):
+        raise ValueError("CI 必须从全集发现")
+    if not ci_suite and (ci_shard_index or ci_shard_count != 1):
+        raise ValueError("分片参数要求 --ci-suite")
+    if int(workers) > 1 or ci_suite:
         rc, report = _run_parallel_tests(
             targets,
             size=size,
@@ -1843,17 +2011,18 @@ def run_tests(
             workers=int(workers),
             timings_path=timings_path,
             worker_timeout=float(worker_timeout),
+            ci_suite=ci_suite, ci_shard_index=ci_shard_index, ci_shard_count=ci_shard_count,
+            passed_ratchets=passed_ratchets,
             out=out,
         )
     else:
         with isolated_test_env(disable_resources=denied):
             full_suite = discover_tests(targets)
-            filtered, filtered_out = filter_suite(
-                full_suite,
-                is_all=is_all,
-                sizes=sizes,
-                include_unclassified=include_unclassified,
-            )
+            discovered_ids = sorted(c.id() for c in _iter_cases(full_suite))
+            if passed_ratchets:
+                full_suite = _exclude_passed(full_suite, passed_ratchets)
+            filtered, _ = filter_suite(full_suite, is_all=is_all, sizes=sizes, include_unclassified=include_unclassified)
+            filtered_out = len(discovered_ids) - filtered.countTestCases()
             selected_ids = [_safe_test_id(case) for case in _iter_cases(filtered)]
             selected_total = len(selected_ids)
             discovered_total = selected_total + filtered_out
@@ -1881,6 +2050,7 @@ def run_tests(
             selected_total=selected_total,
             discovered_total=discovered_total,
         )
+        report["discovered_ids_digest"] = _digest(discovered_ids)
         rc = 0 if result.wasSuccessful() else 1
 
     if slowest > 0:
@@ -2085,7 +2255,7 @@ def build_pre_pr_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ratchets-only",
         action="store_true",
-        help="快速局部核验模式：跑完空白检查、全套棘轮、flake8、type_gate 与 py38_smoke 后跳过全量 small,medium 快测",
+        help="快速局部核验模式：跑完空白检查、全套棘轮、Ruff F、type_gate 与 py38_smoke 后跳过全量 small,medium 快测",
     )
     parser.add_argument(
         "-j",
@@ -2132,12 +2302,13 @@ def build_pre_pr_steps(
     ]
 
     ratchets = discover_ratchet_targets(t_dir, repo_root=repo_root)
+    receipt = str(Path(env.get("LABMON_STATE", ".")) / "ratchets.json")
     if ratchets:
         steps.append(
             PrePrStep(
                 key="ratchets",
                 title=f"全套全仓棘轮与 UTF-8 编码守门（{len(ratchets)} 个模块）",
-                commands=([py, run_py, "--size", "all", "--slowest", "0", *output_args, *ratchets],),
+                commands=([py, run_py, "--size", "all", "--slowest", "0", "--report", receipt, *output_args, *ratchets],),
             )
         )
     else:
@@ -2156,7 +2327,11 @@ def build_pre_pr_steps(
         python_exe=py,
         allow_py_module=allow_py_flake8_module,
     )
-    if flake8_prefix is not None:
+    ruff = shutil.which("ruff", path=env.get("PATH"))
+    if ruff:
+        steps.append(PrePrStep(key="ruff", title="Python 静态检查（Ruff F）",
+                               commands=([ruff, "check", "--select", "F", "labmon", "tools"],)))
+    elif flake8_prefix is not None:
         steps.append(
             PrePrStep(
                 key="flake8",
@@ -2170,7 +2345,7 @@ def build_pre_pr_steps(
                 key="flake8",
                 title="Python 静态检查（flake8 --select=F）",
                 commands=(),
-                missing_error="未找到 flake8（请确认 ~/.local/bin/flake8 或执行 python3.11 -m pip install flake8）",
+                missing_error="未找到 flake8 或 ruff，请安装 ruff",
             )
         )
 
@@ -2215,7 +2390,7 @@ def build_pre_pr_steps(
         ))
 
     if not ratchets_only:
-        fast_cmd = [py, run_py, "--size", "small,medium", "--slowest", str(slowest), *output_args, "--workers", str(workers)]
+        fast_cmd = [py, run_py, "--size", "small,medium", "--slowest", str(slowest), *output_args, "--_passed-ratchets", receipt, "--workers", str(workers)]
         steps.append(
             PrePrStep(
                 key="fast-tests",
@@ -2372,12 +2547,12 @@ def run_pre_pr_cli(
         records: list[tuple[int, str, bool, float, int]] = []
 
         # 第一道门禁包含两次有序的 git 检查。只读门禁全部结束后才启动快测与追加目标。
-        gates = [s for s in steps if s.key in {"ratchets", "flake8", "type-gate", "py38-smoke"}]
+        gates = [s for s in steps if s.key in {"ratchets", "ruff", "flake8", "type-gate", "py38-smoke"}]
         for idx, step in enumerate(steps, 1):
             if step in gates:
                 if step is not gates[0]:
                     continue
-                out.write("\n===> 并行检查棘轮、flake8、pyright、checkJs、Python 3.8 冒烟\n")
+                out.write("\n===> 并行检查棘轮、F 类、pyright、checkJs、Python 3.8 冒烟\n")
                 out.flush()
                 records.extend(_run_parallel_gates(gates, runner_fn, repo_root, env, out))
                 rc = next((row[4] for row in records if not row[2]), 0)
@@ -2435,6 +2610,8 @@ def main(argv: Sequence[str] | None = None, *, stream: Any = None) -> int:
         verbosity=verbosity,
         failfast=args.failfast,
         workers=args.workers or (1 if args.targets else _worker_count("auto")),
+        ci_suite=args.ci_suite, ci_shard_index=args.ci_shard_index, ci_shard_count=args.ci_shard_count,
+        passed_ratchets=args._passed_ratchets,
         timings_path=args.timings or None,
         worker_timeout=args.worker_timeout,
         stream=stream,

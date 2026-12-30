@@ -12,6 +12,14 @@ if (!W) {
 
 const groups = process.argv.slice(3).filter(Boolean);
 const groupFilter = groups.length ? new Set(groups) : null;
+// 并行时未登记的新分组也必须报错，不能被所有过滤器同时丢弃。
+if (process.env.LABMON_PAGE_SHARD === "1") {
+  const known = new Set(require("./ledger.json").tests.filter(r => (r.runner ?? "legacy") === "legacy").map(r => r.g));
+  groupFilter.has = g => {
+    if (!known.has(g)) throw new Error("未登记页面分组 " + g);
+    return Set.prototype.has.call(groupFilter, g);
+  };
+}
 const ctx = createHarness(W, groupFilter);
 
 const fs = require("fs");
@@ -63,4 +71,6 @@ for (const mod of MODULES) {
   require(mod)(ctx);
 }
 
-ctx.finish().then(results => process.stdout.write(JSON.stringify(results)));
+const results = ctx.finish();
+if (require.main === module) results.then(rows => process.stdout.write(JSON.stringify(rows)));
+else module.exports = results;

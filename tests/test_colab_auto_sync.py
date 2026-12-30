@@ -16,6 +16,7 @@ from unittest.mock import patch
 from labmon import agent as AG, colabpool as CLP, projects as PJ, serve, store as DB, users as U, waits
 from labmon import colab_drive as CD, colab_drive_sync as DS, colab_vm_guard as G, colab_relay as CR, workerctl
 from labmon.colab_pool import budgets, drive_plan as DP, guard, leases, model, queue, sessions, sync
+from tests._worker_bundle import worker_bundle
 from tests.sizes import SmallTest, MediumTest
 from tests.test_colab_drive import FakeDriveState, _make_drive_opener
 from tests.test_colab_warm_reuse import _register_online_pool_card, _setup_pool_env
@@ -92,7 +93,7 @@ class SyncContract(SmallTest):
 
 class ZipappContract(MediumTest):
     def test_size(self):
-        data = workerctl.worker_zipapp_bytes()
+        data = worker_bundle()
         self.assertLessEqual(len(data), workerctl.WORKER_ZIPAPP_MAX_BYTES)
         self.assertFalse(any("colab_" in n for n in zipfile.ZipFile(io.BytesIO(data)).namelist()))
 
@@ -3011,7 +3012,11 @@ class ManagedSession(MediumTest):
         # 3) busy 态任务超时不受影响
         ag._warm_state, ag._task_deadline, ag._release_confirm_deadline = "busy", 100.0, None
         ag._active_lease = dict(lease_id="lease", attempt_id="att-1", lease_gen=1, project="proj")
-        self.assertFalse(ag._check_pool_deadlines())
+        # 只验收截止触发真实入队，隔离异步执行器，避免它覆盖下一场景的空闲态。
+        with patch.object(ag, "_ensure_lease_executor"):
+            self.assertFalse(ag._check_pool_deadlines())
+        self.assertEqual(ag._lease_q[-1][0], "pool_lease_reset")
+        self.assertTrue(ag._lease_q[-1][1]["autonomous_timeout"])
         self.assertEqual(ag._warm_state, "resetting")
         # 4) 确认交付后仍由看板裁决空闲释放
         st = G.read_guard_state(self.guard)

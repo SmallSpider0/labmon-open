@@ -8,6 +8,7 @@ import os
 import tempfile
 import threading
 import time
+import unittest
 import urllib.error
 import urllib.request
 import zipfile
@@ -23,6 +24,7 @@ from labmon import serve as SV
 from labmon import users as U
 from labmon import workerctl as W
 from tests import fixtures
+from tests._worker_bundle import worker_bundle
 from tests.sizes import MediumTest, SmallTest
 
 
@@ -321,8 +323,23 @@ class TestOverviewCacheDualOrderHTTP(MediumTest):
 class TestZipappDeflate9AndColabB64(MediumTest):
     """验证 worker zipapp 显式 DEFLATE 9 体积达标且 colab_launch 去冗余二次 zlib.compress 自洽。"""
 
+    @unittest.skipUnless(os.name == "posix", "共享只读包使用文件锁")
+    def test_session_bundle_tracks_content_and_bypasses_committed(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, LABMON_TEST_BUNDLE_DIR=td), \
+                mock.patch.object(W, "HERE", Path(td)), mock.patch.object(W, "worker_zipapp_bytes", side_effect=[b"a", b"b", b"c"]) as build:
+            source = Path(td) / "probe.py"
+            source.write_bytes(b"x")
+            self.assertEqual(worker_bundle(), b"a")
+            self.assertEqual(worker_bundle(), b"a")
+            source.write_bytes(b"y")
+            self.assertEqual(worker_bundle(), b"b")
+            self.assertEqual(worker_bundle(from_committed=True), b"c")
+            build.assert_called_with(from_committed=True)
+            self.assertEqual(worker_bundle(), b"b")
+            self.assertEqual(build.call_count, 3)
+
     def test_worker_zipapp_deflate9_size_and_b64_roundtrip(self):
-        raw = W.worker_zipapp_bytes()
+        raw = worker_bundle()
         self.assertLessEqual(len(raw), W.WORKER_ZIPAPP_MAX_BYTES, f"DEFLATE 9 打包后超出安全上限 {W.WORKER_ZIPAPP_MAX_BYTES} B：{len(raw)}")
         buf6 = io.BytesIO()
         with zipfile.ZipFile(io.BytesIO(raw), "r") as zin, \
@@ -334,7 +351,9 @@ class TestZipappDeflate9AndColabB64(MediumTest):
                 z6.writestr(zi, zin.read(info.filename))
         self.assertLess(len(raw), len(buf6.getvalue()), "DEFLATE 9 产物应严格小于默认等级 6")
 
-        blob = CL._worker_zipapp_blob()
+        with mock.patch.object(W, "worker_zipapp_bytes", return_value=raw) as build:
+            blob = CL._worker_zipapp_blob()
+        build.assert_called_once_with()
         self.assertEqual(base64.b64decode(blob), raw)
         with tempfile.TemporaryDirectory() as td:
             zpath = Path(td) / "labmon_colab.pyz"

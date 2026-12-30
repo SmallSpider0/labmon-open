@@ -1,4 +1,4 @@
-# 每个 PR 与推到 main 的提交都跑：按尺寸并行的离线测试（fast + large）、flake8 的 F 类、
+# 每个 PR 与推到 main 的提交都跑：按尺寸并行的离线测试（fast + large）、Ruff F 类、
 # 20 种子确定性多机模拟、轻量汇总门控（tests），以及 worker 与探针在 Python 3.8 上的编译导入检查。
 # 规则见 AGENTS.md「怎么测」「怎么开发」。测试在 Linux 上跑，不依赖宿主的 /proc、cgroup、launchctl、systemctl、钥匙串（打桩，见 tests/fixtures.py）。
 name: checks
@@ -23,7 +23,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
-      flake8: ${{ steps.flake8.outcome }}
       ruff: ${{ steps.ruff.outcome }}
       pkg: ${{ steps.pkg-install.outcome }}
       pyright: ${{ steps.pyright.outcome }}
@@ -36,15 +35,10 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
-      - name: flake8（只查 F 类，试行期与 ruff 并跑防退化）
-        id: flake8
-        run: |
-          python -m pip install --quiet flake8
-          python -m flake8 --select=F --max-line-length=200 labmon tools
       - name: ruff（全仓 Py3.11 + 远端/脚本集 Py3.8，覆盖 F 类规则）
         id: ruff
         run: |
-          python -m pip install --quiet ruff
+          python -m pip install --quiet ruff==0.16.2
           ruff check labmon tools
           ruff check --target-version py38 --select F \
             labmon/worker \
@@ -67,7 +61,7 @@ jobs:
             "$TMP_VENV/bin/python" -I "$GITHUB_WORKSPACE/tools/check_installed_pkg.py" --repo-root "$GITHUB_WORKSPACE"
             "$TMP_VENV/bin/labmon" --help >/dev/null
           )
-      - name: pyright 全仓 48 模块零新增类型报错门禁
+      - name: pyright 全仓 69 项零新增类型报错门禁
         id: pyright
         run: |
           python -m pip install --quiet pyright==1.1.414
@@ -108,6 +102,15 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.11"]' || '["3.11","3.12","3.13"]') }}
+        shard: [0, 1]
+        exclude:
+          - {python-version: "3.12", shard: 1}
+          - {python-version: "3.13", shard: 1}
+    env:
+      PY_VER: ${{ matrix.python-version }}
+      CI_SUITE: fast
+      CI_INDEX: ${{ matrix.shard }}
+      CI_COUNT: ${{ matrix.python-version == '3.11' && 2 || 1 }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -132,10 +135,12 @@ jobs:
           export LABMON_STATE="$(mktemp -d)"
           export LABMON_HOSTS="$LABMON_STATE/hosts.toml"
           : > "$LABMON_HOSTS"
-          python tests/run.py --size small,medium --workers 4 --slowest 20 \
-            --report tests/.report-fast.json \
+          python tests/run.py --size small,medium --workers 4 --slowest 10 \
+            --ci-suite "$CI_SUITE" --ci-shard-index "$CI_INDEX" --ci-shard-count "$CI_COUNT" \
+            --report tests/.report.json \
             --summary-md tests/.summary-fast.md
       - name: 确定性多机模拟（20 种子不变量）
+        if: matrix.shard == 0
         id: sim
         env:
           LABMON_NO_NOTIFY: "1"
@@ -153,20 +158,20 @@ jobs:
           SIM_OUTCOME: ${{ steps.sim.outcome }}
         run: |
           python3 -I tools/ci_summary.py write-fast-gate \
-            --output tests/.fast-gate.json \
+            --matrix --output tests/.gate.json \
             --tests-outcome "$TESTS_OUTCOME" \
             --sim-outcome "$SIM_OUTCOME"
       - name: 上传 fast 报告产物
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-report-fast-py${{ matrix.python-version }}-attempt-${{ github.run_attempt }}
+          name: test-report-${{ env.CI_SUITE }}-py${{ matrix.python-version }}-shard-${{ env.CI_INDEX }}-attempt-${{ github.run_attempt }}
           path: |
-            tests/.report-fast.json
+            tests/.report.json
             tests/.summary-fast.md
-            tests/.fast-gate.json
+            tests/.gate.json
           include-hidden-files: true
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 7
 
   tests-large:
@@ -174,6 +179,22 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.11"]' || '["3.11","3.12","3.13"]') }}
+        shard: [0, 1, 2, 3, pages]
+        exclude:
+          - {python-version: "3.12", shard: 1}
+          - {python-version: "3.12", shard: 2}
+          - {python-version: "3.12", shard: 3}
+          - {python-version: "3.12", shard: pages}
+          - {python-version: "3.13", shard: 1}
+          - {python-version: "3.13", shard: 2}
+          - {python-version: "3.13", shard: 3}
+          - {python-version: "3.13", shard: pages}
+    env:
+      PY_VER: ${{ matrix.python-version }}
+      LABMON_PAGES_WORKERS: ${{ matrix.shard == 'pages' && '3' || '1' }}
+      CI_SUITE: ${{ matrix.shard == 'pages' && 'pages' || 'large' }}
+      CI_INDEX: ${{ matrix.shard == 'pages' && '0' || matrix.shard }}
+      CI_COUNT: ${{ matrix.python-version == '3.11' && matrix.shard != 'pages' && 4 || 1 }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -190,7 +211,7 @@ jobs:
         with:
           node-version: 22
       - name: 安装类型阻断单测所需的 TypeScript 和 pyright
-        if: matrix.python-version == '3.11'
+        if: matrix.python-version == '3.11' && matrix.shard == 0
         run: npm install --no-audit --no-fund --global typescript@7.0.2 pyright@1.1.414
       - name: 离线全量慢测（large 与存量未分类）
         id: large-tests
@@ -201,15 +222,16 @@ jobs:
           # 同步放宽共享 Runner 单例截止时间倍率，降低 CPU 抖动引起的假红
           LABMON_DEADLINE_SCALE: "2.5"
           # 3.11 已安装锁定版 TypeScript，强制运行 api.d.ts 结构赋值与 checkJs 阻断单测不得跳过
-          LABMON_REQUIRE_PYRIGHT: ${{ matrix.python-version == '3.11' && '1' || '0' }}
-          LABMON_REQUIRE_TSC: ${{ matrix.python-version == '3.11' && '1' || '0' }}
+          LABMON_REQUIRE_PYRIGHT: ${{ matrix.python-version == '3.11' && matrix.shard == 0 && '1' || '0' }}
+          LABMON_REQUIRE_TSC: ${{ matrix.python-version == '3.11' && matrix.shard == 0 && '1' || '0' }}
         run: |
           export LABMON_STATE="$(mktemp -d)"
           export LABMON_HOSTS="$LABMON_STATE/hosts.toml"
           : > "$LABMON_HOSTS"
           # 公开仓库标准 ubuntu-latest 提供 4 逻辑核；放开至 4 workers 充分利用并发，仍保留 LABMON_DEADLINE_SCALE=2.5 应对共享云机瞬时抖动
-          python tests/run.py --size large --include-unclassified --workers 4 --slowest 20 \
-            --report tests/.report-large.json \
+          python tests/run.py --size large --include-unclassified --workers 4 --slowest 10 \
+            --ci-suite "$CI_SUITE" --ci-shard-index "$CI_INDEX" --ci-shard-count "$CI_COUNT" \
+            --report tests/.report.json \
             --summary-md tests/.summary-large.md
       - name: 记录 large 门控结果
         if: always()
@@ -217,24 +239,28 @@ jobs:
           TESTS_OUTCOME: ${{ steps.large-tests.outcome }}
         run: |
           python3 -I tools/ci_summary.py write-large-gate \
-            --output tests/.large-gate.json \
+            --matrix --output tests/.gate.json \
             --tests-outcome "$TESTS_OUTCOME"
       - name: 上传 large 报告产物
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-report-large-py${{ matrix.python-version }}-attempt-${{ github.run_attempt }}
+          name: test-report-${{ env.CI_SUITE }}-py${{ matrix.python-version }}-shard-${{ env.CI_INDEX }}-attempt-${{ github.run_attempt }}
           path: |
-            tests/.report-large.json
+            tests/.report.json
             tests/.summary-large.md
-            tests/.large-gate.json
+            tests/.gate.json
           include-hidden-files: true
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 7
 
   tests:
     # 轻量汇总门控：保持 check 名为 tests (3.11) / tests (3.12) / tests (3.13)，PR 仅生成 3.11，推 main 和手动运行完整矩阵
-    needs: [static-gates, web-gates, tests-fast, tests-large]
+    name: tests (${{ matrix.python-version }})
+    permissions:
+      contents: read
+      actions: read
+    needs: [static-gates, web-gates, tests-fast, tests-large, worker-py38]
     if: always()
     strategy:
       fail-fast: false
@@ -244,10 +270,13 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
       - name: 下载当前 Python 版本的各轮报告
         uses: actions/download-artifact@v4
         with:
-          pattern: test-report-*-py${{ matrix.python-version }}-attempt-*
+          pattern: test-report-*-py${{ matrix.python-version }}-shard-*-attempt-*
           path: ci-artifacts
       - name: 拉取 PR base 提交（用于统计测试/源码新增行数比）
         if: github.event_name == 'pull_request' && matrix.python-version == '3.11'
@@ -255,24 +284,31 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: git fetch --no-tags --depth=1 origin "$BASE_SHA"
+      - name: 读取本轮创建、排队与执行时间
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh api "$run" --jq '.created_at' > ci-artifacts/created
+          gh api "$run/jobs?per_page=100" --jq '[.jobs[] | {name,started_at,completed_at,conclusion,run_attempt}]' > ci-artifacts/jobs.json
       - name: 汇总门控与 Job Summary
+        if: always()
         env:
           PY_VER: ${{ matrix.python-version }}
           STATIC_RESULT: ${{ needs.static-gates.result }}
           STATIC_OUTCOMES: ${{ toJSON(needs.static-gates.outputs) }}
           WEB_RESULT: ${{ needs.web-gates.result }}
           FAST_RESULT: ${{ needs.tests-fast.result }}
+          CI_SLA_STRICT: ${{ vars.CI_SLA_STRICT }}
+          WORKER_RESULT: ${{ needs.worker-py38.result }}
+          LABMON_NO_NOTIFY: "1"
+          LABMON_NO_KEYCHAIN: "1"
+          LABMON_LAN: "off"
           LARGE_RESULT: ${{ needs.tests-large.result }}
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          # --failed 只重跑失败的分片。各自按轮次取最新目录，报告与门控标记必须来自同一轮。
-          for shard in fast large; do
-            latest=$(printf '%s\n' ci-artifacts/test-report-"$shard"-py"$PY_VER"-attempt-* | sort -V | tail -1)
-            if [ -d "$latest" ]; then
-              mv "$latest" "ci-artifacts/$shard"
-            fi
-          done
           DIFF_BASE=""
           if [ "$EVENT_NAME" = "pull_request" ] && [ "$PY_VER" = "3.11" ] && [ -n "$PR_BASE_SHA" ]; then
             DIFF_BASE="$PR_BASE_SHA"
@@ -284,10 +320,8 @@ jobs:
             --web-result "$WEB_RESULT" \
             --fast-result "$FAST_RESULT" \
             --large-result "$LARGE_RESULT" \
-            --fast-report ci-artifacts/fast/.report-fast.json \
-            --fast-gate ci-artifacts/fast/.fast-gate.json \
-            --large-report ci-artifacts/large/.report-large.json \
-            --large-gate ci-artifacts/large/.large-gate.json \
+            --worker-result "$WORKER_RESULT" \
+            --artifacts ci-artifacts \
             --summary-out "$GITHUB_STEP_SUMMARY" \
             --diff-base "$DIFF_BASE"
 

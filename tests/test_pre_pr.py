@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import tempfile
 import threading
@@ -134,6 +135,29 @@ class PrePrCheckSmallTest(SmallTest):
                     self.assertEqual(steps[4].commands[0][1:], ["-IBS", str((root / "tools" / "py38_smoke.py").resolve())])
                     if label == "parallel_fast":
                         self.assertEqual(steps[5].commands[0][-2:], ["--workers", "4"])
+
+    def test_ruff_and_precise_ratchet_receipt(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, sys_bin, env = _setup_fake_toolchain(root)
+            exe = _touch_fake_exe(sys_bin, "ruff")
+            steps = runner.build_pre_pr_steps(env=env, home_dir=home, workers=2)
+            self.assertEqual(steps[2].commands[0], [str(exe), "check", "--select", "F", "labmon", "tools"])
+            first, last = steps[1].commands[0], steps[-1].commands[0]
+            self.assertEqual(first[first.index("--report")+1], last[last.index("--_passed-ratchets")+1])
+            receipt = root / "result.json"
+            suite = runner.discover_tests(["tests.test_pre_pr.PrePrCheckSmallTest"])
+            ids = [c.id() for c in runner._iter_cases(suite)]
+            data = dict(ok=True, selected_total=2, selected_ids=ids[:2],
+                        tests=[dict(id=ids[0], status="passed"), dict(id=ids[1], status="skipped")])
+            receipt.write_text(json.dumps(data), encoding="utf-8")
+            rest = runner._exclude_passed(suite, receipt)
+            self.assertEqual([c.id() for c in rest], ids[1:])
+            self.assertEqual(suite.countTestCases(), len(ids))
+            for invalid in (dict(data, ok=False), dict(data, selected_ids=["missing"])):
+                receipt.write_text(json.dumps(invalid), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    runner._exclude_passed(suite, receipt)
 
     def test_web_gates_with_local_dependencies(self) -> None:
         with tempfile.TemporaryDirectory() as td:

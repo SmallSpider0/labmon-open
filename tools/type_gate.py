@@ -18,6 +18,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Sequence
@@ -26,8 +27,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from tests import run as runner  # noqa: E402
 from tools.gate_base import base_text, resolve_base
-from tools.local_slot_pool import acquire_heavy_node_lock, lower_priority, node_env_with_heap_limit  # noqa: E402
+from tools.local_slot_pool import acquire_cpu_slot, acquire_heavy_node_lock, lower_priority, node_env_with_heap_limit  # noqa: E402
 
 DEFAULT_PYRIGHT_CONFIG = REPO_ROOT / "pyrightconfig.json"
 DEFAULT_PYRIGHT_BUDGET = REPO_ROOT / "tests" / "pyright_budget.json"
@@ -309,14 +311,29 @@ def resolve_pyright_command(pyright_bin: str | None = None) -> list[str] | None:
     return None
 
 
+def _native_tsc(exe: str) -> bool:
+    """锁定的 TypeScript 7 包只用 Node 启动原生编译器。未知安装仍走重型 Node 锁。"""
+    try:
+        package = Path(exe).resolve().parent.parent / "package.json"
+        meta = json.loads(package.read_text(encoding="utf-8"))
+        return isinstance(meta, dict) and meta.get("name") == "typescript" and meta.get("version") == PINNED_TYPESCRIPT_VERSION
+    except (OSError, ValueError):
+        return False
+
+
 def _run_type_command(cmd: list[str], repo_root: Path, timeout_s: int) -> subprocess.CompletedProcess[str]:
     lower_priority()
-    with acquire_heavy_node_lock():
-        return subprocess.run(
+    lock = acquire_cpu_slot if "--noEmit" in cmd and _native_tsc(cmd[0]) else acquire_heavy_node_lock
+    start = time.monotonic()
+    with lock():
+        acquired = time.monotonic()
+        proc = runner.run_captured_tree(
             cmd, cwd=str(repo_root), env=node_env_with_heap_limit(os.environ),
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=timeout_s, check=False,
+            text=True, encoding="utf-8", errors="replace", timeout=timeout_s,
         )
+        if acquired - start >= 0.1:
+            print(f"类型检查排队 {acquired-start:.2f}s，执行 {time.monotonic()-acquired:.2f}s", file=sys.stderr)
+        return proc
 
 
 def run_pyright_json(

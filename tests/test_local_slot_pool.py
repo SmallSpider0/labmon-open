@@ -75,7 +75,7 @@ class SlotTest(SmallTest):
             ({"LABMON_NODE_MAX_MB": "2048"}, "--max-old-space-size=2048"),
             ({"LABMON_NODE_MAX_MB": "2048", "NODE_OPTIONS": "--max-old-space-size=4096"}, "--max-old-space-size=4096"),
         ):
-            with mock.patch.dict(os.environ, overrides), mock.patch.object(subprocess, "run") as invoke:
+            with mock.patch.dict(os.environ, overrides), mock.patch.object(run, "run_captured_tree") as invoke:
                 _node(["check.js"])
                 self.assertEqual(invoke.call_args.kwargs["env"]["NODE_OPTIONS"], expected)
 
@@ -115,7 +115,7 @@ class SlotTest(SmallTest):
                 pool.fcntl.flock(stream, pool.fcntl.LOCK_EX | pool.fcntl.LOCK_NB)
             return subprocess.CompletedProcess(cmd, 0, "{}", "")
 
-        with mock.patch.object(type_gate, "lower_priority"), mock.patch.object(subprocess, "run", side_effect=execute) as invoke:
+        with mock.patch.object(type_gate, "lower_priority"), mock.patch.object(run, "run_captured_tree", side_effect=execute) as invoke:
             self.assertEqual(type_gate.run_pyright_json(pyright_bin="pyright", timeout_s=7)[0], 0)
             self.assertEqual(type_gate.run_checkjs_gate(tsc_bin="tsc", timeout_s=7)[0], 0)
             self.assertEqual(invoke.call_count, 2)

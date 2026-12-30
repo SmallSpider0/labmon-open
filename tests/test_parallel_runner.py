@@ -4,6 +4,8 @@ from __future__ import annotations
 from contextlib import contextmanager
 import io
 import os
+import shutil
+import subprocess
 import tempfile
 import types
 import unittest
@@ -25,6 +27,34 @@ _ATOMIC_WRITE_SNIPPET = (
 
 class ParallelPartitionSmallTest(SmallTest):
     """验证分片归组确定性、LPT 均衡、守恒校验、僵尸/不可读状态判定与单分片异常隔离。"""
+
+    def test_split_requires_explicit_opt_in_and_no_shared_fixtures(self):
+        class Sample(SmallTest):
+            CI_SPLIT_BY_METHOD = True
+
+            def test_a(self): ...
+            def test_b(self): ...
+
+        cases = [Sample("test_a"), Sample("test_b")]
+        self.assertEqual(len(runner.partition_cases(cases, 2)), 2)
+        for name in ("setUpClass", "tearDownClass"):
+            with mock.patch.object(Sample, name, classmethod(lambda cls: None)):
+                with self.assertRaises(ValueError):
+                    runner.partition_cases(cases, 2)
+        for name in ("setUpModule", "tearDownModule"):
+            with mock.patch.object(runner.sys.modules[__name__], name, lambda: None, create=True):
+                with self.assertRaises(ValueError):
+                    runner.partition_cases(cases, 2)
+
+    def test_snapshot_bad_weights_and_missing_history(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "weights"
+            self.assertEqual(runner.load_timings(path), {})
+            for raw in ('{', '{"tests":{"a":NaN}}', '{"a":-1}', '{"a":Infinity}', '{"tests":{"a":true}}'):
+                path.write_text(raw, encoding="utf-8")
+                self.assertEqual(runner.load_timings(path), {})
+            path.write_text('{"tests":{"a":0.1}}', encoding="utf-8")
+            self.assertEqual(runner.load_timings(path), {"a": 0.1})
 
     def test_compact_shard_preserves_failures_and_summary(self) -> None:
         sep = "=" * 70 + "\n"
@@ -115,6 +145,42 @@ class ParallelPartitionSmallTest(SmallTest):
             self.assertEqual(runner.partition_cases(cases, 2)[0], [cases[2].id()])
             history = {case.id(): cost for case, cost in zip(cases, (1, 5, 1))}
             self.assertEqual(runner.partition_cases(cases, 2, timings=history)[0], [cases[1].id()])
+
+    def test_global_plan_uses_snapshot_and_two_disjoint_fast_runners(self):
+        cases = [type(f"Sample{i}", (SmallTest,), {"test_a": lambda self: None})("test_a") for i in range(12)]
+        history = {cases[0].id(): 200.0, "removed.test_old": 500}
+        plan, meta = runner.ci_plan(cases, "3.11", history)
+        self.assertEqual(runner.ci_plan(list(reversed(cases)), "3.11", history), (plan, meta))
+        self.assertEqual(plan["fast"][0][0], [cases[0].id()])
+        self.assertEqual([len(x) for x in plan["fast"]], [4, 4])
+        self.assertCountEqual([tid for slots in plan["fast"] for slot in slots for tid in slot], [c.id() for c in cases])
+        for v in ("3.12", "3.13"):
+            old, _ = runner.ci_plan(cases, v, {})
+            self.assertEqual({k: len(x) for k, x in old.items()}, {"fast": 1, "large": 1})
+
+    def test_default_snapshot_and_explicit_override(self):
+        class Sample(SmallTest):
+            def test_a(self): ...
+
+        def execute(slots, **kwargs):
+            return [runner._make_shard_result(i, slot, returncode=0, report={
+                "ok": True, "matched_ids": slot,
+                "tests": [dict(id=tid, size="small", status="passed", duration_s=0.01) for tid in slot],
+            }) for i, slot in enumerate(slots)]
+
+        cases = [Sample("test_a")]
+        with mock.patch.object(runner, "discover_tests", return_value=unittest.TestSuite(cases)), \
+                mock.patch.object(runner, "_execute_parallel_shards", side_effect=execute), \
+                mock.patch.object(runner, "load_timings", return_value={}) as read:
+            for path in (None, "explicit.json"):
+                rc, result = runner.run_tests(workers=2, timings_path=path, stream=io.StringIO())
+                self.assertEqual((rc, result["selected_ids"]), (0, [cases[0].id()]))
+                read.assert_called_with(path or runner.DEFAULT_TIMINGS)
+            count = 2 if runner.sys.version_info[:2] == (3, 11) else 1
+            rc, result = runner.run_tests(workers=4, size="small,medium", ci_suite="fast",
+                                          ci_shard_count=count, stream=io.StringIO())
+            self.assertEqual((rc, result["suite"], result["shard_count"]), (0, "fast", count))
+            self.assertEqual(result["selected_ids"], [cases[0].id()])
 
     def test_partition_keeps_module_fixture_together(self) -> None:
         fake_mod = types.ModuleType("_fake_mod_with_fixture")
@@ -321,6 +387,94 @@ def _reserved_pool(slots):
 class ParallelRunnerLargeTest(LargeTest):
     """端到端真实子进程验证并行分片守恒、隔离、异常、取消、cwd 保留与独立会话清理。"""
 
+    @unittest.skipUnless(os.name == "posix" and shutil.which("node"), "需要 POSIX 进程组和 Node")
+    def test_page_node_reaps_tree_on_timeout_and_failure(self):
+        from tests.test_pages import _node
+
+        script = """
+        const child = require("child_process").spawn(process.execPath,
+          ["-e", "setTimeout(() => {}, 30000)"], {stdio: "ignore"});
+        require("fs").writeFileSync(process.argv[1], process.pid + " " + child.pid);
+        if (process.argv[2] === "fail") process.exit(7);
+        """
+        with tempfile.TemporaryDirectory() as td:
+            for mode in ("timeout", "fail"):
+                pid_file = Path(td, mode)
+                args = ["-e", script, str(pid_file), mode]
+                with self.subTest(mode=mode):
+                    if mode == "timeout":
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            _node(args, timeout=1)
+                    else:
+                        self.assertEqual(_node(args).returncode, 7)
+                    parent, child = map(int, pid_file.read_text().split())
+                    self.assertEqual(runner._pgid_state(parent), "gone")
+                    self.assertFalse(runner._is_pid_running(child))
+                    with self.assertRaises(ChildProcessError):
+                        os.waitpid(parent, os.WNOHANG)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node")
+    def test_page_worker_count_and_ledger(self):
+        import json
+        from tests.test_pages import _node
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ):
+            root = Path(td)
+            entry = root / "check_parallel.js"
+            shutil.copyfile(runner.ROOT / "tests/pages/check_parallel.js", entry)
+            rows = [dict(g=g, n="断言") for g in "abcd"]
+            (root / "ledger.json").write_text(json.dumps(dict(tests=rows)), encoding="utf-8")
+            (root / "check.js").write_text("""
+                const groups = process.argv.slice(3);
+                const rows = require("./ledger.json").tests
+                  .filter(r => !groups.length || groups.includes(r.g))
+                  .map(r => ({...r, ok: true, pid: process.pid, main: require.main === module}));
+                if (process.argv[2] === "missing") rows.pop();
+                if (require.main === module) process.stdout.write(JSON.stringify(rows));
+                else module.exports = Promise.resolve(rows);
+            """, encoding="utf-8")
+            for value, count in ((None, 1), ("1", 1), ("2", 2), ("3", 3), ("99", 4)):
+                with self.subTest(value=value):
+                    os.environ.pop("LABMON_PAGES_WORKERS", None)
+                    if value is not None:
+                        os.environ["LABMON_PAGES_WORKERS"] = value
+                    result = _node([entry, "complete"])
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    batch = json.loads(result.stdout)
+                    self.assertCountEqual([r["g"] for r in batch], list("abcd"))
+                    self.assertEqual(len({r["pid"] for r in batch}), count)
+                    self.assertEqual({r["main"] for r in batch}, {count > 1})
+                    if value in ("1", "3"):
+                        missing = _node([entry, "missing"])
+                        self.assertNotEqual(missing.returncode, 0)
+                        self.assertIn("缺少页面断言", missing.stderr)
+            for value in ("", "0", "-1", "1.5", "abc"):
+                os.environ["LABMON_PAGES_WORKERS"] = value
+                result = _node([entry, "complete"])
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("LABMON_PAGES_WORKERS 必须为正整数", result.stderr)
+
+    def test_page_group_conservation(self):
+        if not shutil.which("node"):
+            self.skipTest("缺少 Node")
+        script = """
+        const {partition, collect} = require("./tests/pages/check_parallel.js");
+        const assert = require("node:assert/strict");
+        const rows = ["a","b","c"].map(g => ({g, n: "one", ok: true}));
+        const lanes = partition(rows, 2);
+        const run = groups => rows.filter(r => groups.includes(r.g));
+        (async () => {
+          assert.equal((await collect(rows, lanes, run)).length, 3);
+          await assert.rejects(collect(rows, lanes.slice(1), run));
+          await assert.rejects(collect(rows, [...lanes, lanes[0]], run));
+          await assert.rejects(collect(rows, lanes, () => []));
+          await assert.rejects(collect(rows, lanes, groups => [...run(groups), ...run(groups)]));
+          await assert.rejects(collect(rows, lanes, () => rows));
+          await assert.rejects(collect(rows, lanes, () => { throw Error("exit 1"); }), /exit 1/);
+        })().catch(err => { console.error(err); process.exitCode = 1; });
+        """
+        subprocess.run(["node", "-e", script], cwd=runner.ROOT, check=True, timeout=10)
+
     def test_parallel_workers_conservation_skip_subtest_and_isolation(self) -> None:
         mod_src = (
             "import os, pathlib, unittest\n"
@@ -357,6 +511,8 @@ class ParallelRunnerLargeTest(LargeTest):
             self.assertEqual({x["id"] for x in r1["tests"]}, {x["id"] for x in r2["tests"]})
             self.assertEqual((r2["skipped"], r2["passed"]), (1, 4))
             self.assertTrue(r2["parallel"]["conservation_ok"])
+            self.assertEqual({f["worker"] for f in r2["fixture_timings"]}, {0, 1})
+            self.assertEqual(r1["discovered_ids_digest"], r2["discovered_ids_digest"])
             rows = [line.split("|") for line in probe_log.read_text(encoding="utf-8").splitlines() if line]
             self.assertGreaterEqual(len({r[2] for r in rows}), 2)
             self.assertGreaterEqual(len({r[3] for r in rows}), 2)
@@ -482,6 +638,8 @@ class ParallelRunnerLargeTest(LargeTest):
                 os.chdir(orig_cwd)
             self.assertEqual((rc1, rc2, r1["passed"], r2["passed"]), (0, 0, 2, 2))
             self.assertTrue(r2["parallel"]["conservation_ok"])
+            self.assertEqual({f["worker"] for f in r2["fixture_timings"]}, {0, 1})
+            self.assertEqual(r1["discovered_ids_digest"], r2["discovered_ids_digest"])
 
     def test_parallel_sigint_terminates_all_shards_promptly(self) -> None:
         for slots in (1, 2):

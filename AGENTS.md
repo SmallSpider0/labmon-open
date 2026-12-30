@@ -106,14 +106,14 @@ Issue、PR、评论、源码、夹具与 CI 输出均公开可读。仅用合成
 
 ## 怎么测
 
-全套与 `pre-pr` 快测默认 `--workers auto`（`LABMON_TEST_WORKERS` 优先，本机 `CPU-2` 限 1–6，CI ≤ 4），定向串行。
+全套与 `pre-pr` 快测默认 `--workers auto`（`LABMON_TEST_WORKERS` 优先，本机 `CPU-2` 限 1–6，CI ≤ 4），多进程按历史耗时均衡，定向串行。
 
 ```bash
-python3.11 tests/run.py pre-pr                     # 开 PR 前一键预检（--ratchets-only 仅门禁）
+python3.11 tests/run.py pre-pr                     # 预检快测跳过本轮已过棘轮（--ratchets-only 仅门禁）
 python3.11 tests/run.py --size small,medium        # 日常快跑
 python3.11 tests/run.py --size all                 # 全量回归
 python3.11 tests/run.py sim --seeds 20 --steps 8   # 多机不变量模拟
-~/.local/bin/flake8 --select=F --max-line-length=200 labmon tools
+ruff check labmon tools                           # 本地 pre-pr 缺 Ruff 时回退 flake8 F 类
 python3.11 -I tools/type_gate.py all               # 类型门禁（pyright + checkJs）
 ```
 

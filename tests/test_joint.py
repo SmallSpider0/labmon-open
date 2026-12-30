@@ -102,6 +102,8 @@ class JointScopeTest(JointBase, SmallTest):
 
 
 class JointCommitTest(JointBase, LargeTest):
+    CI_SPLIT_BY_METHOD = True
+
     def setUp(self):
         super().setUp()
         (self.home / "worker").symlink_to(Path(WQ.__file__).parent, target_is_directory=True)
