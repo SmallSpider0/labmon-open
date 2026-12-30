@@ -24,7 +24,7 @@
 随即探一次这一台（页面不必等下一轮探测才看到保活），通知“可以告诉对方了”。
 
 实验会话怎么知道：check 给全局快照写 wake（借到、到了约定时间、对方在用、已归还），labmon wait 把与本项目有关的当告警报出。
-提醒记在本机状态目录 overview/borrow.json：{服务器: {"warned": [...], "ka", "returning", "now", "kept", "back", "bump", "hit", "seen", "last"}}
+提醒记在本机状态目录 overview/borrow.json：{服务器: {"warned": [...], "ka", "returning", "finishing", "now", "kept", "back", "bump", "hit", "seen", "last"}}
 （ka：借来时 GPU 上有没有保活；kept：撤销要还的时刻；back：对方开始超出预留的时刻；bump：这次借用预留的倍数；hit、seen：已算过的被挤到）。
 """
 from __future__ import annotations
@@ -267,7 +267,9 @@ def _tell_retime(s: dict, keys: dict, what: str, src: str) -> None:
     head = f"改了借用 {label(s)} 的约定：{what}"
     st = load_json(state_dir() / "borrow.json", {}).get(s["id"]) or {}
     for pid in who:
-        if st.get("returning") and st.get("now"):
+        if st.get("finishing"):
+            text = f"{head}。这台已排空，正在清理归还，不能撤销。排队的任务请换到别的在用主机"
+        elif st.get("returning") and st.get("now"):
             text = f"{head}。这台正在停下（用户点了现在停），停完就还：别往上加任务，正在这台排着的换到别的在用主机（labmon worker add）"
         elif st.get("returning"):
             text = f"{head}。这台仍在要还，不再放新任务、跑完就还：别往上加任务；要接着用请用户先点「撤销还」（labmon host restore {s['id']}）"
@@ -445,8 +447,9 @@ def _return_intent(s: dict, t: float, now: bool = False, running: list[dict] | N
     def save(sts: _State) -> dict:
         st = sts.setdefault(sid, {"warned": []})
         if not st.get("returning") or st.get("since", since) != since or st.get("server", server) != server:
-            st.update(returning=round(t), since=since, server=server, now=False, drain="borrow-" + secrets.token_hex(6), pauses=[])
-        if now:
+            st.pop("done", None)
+            st.update(returning=round(t), finishing=False, since=since, server=server, now=False, drain="borrow-" + secrets.token_hex(6), pauses=[])
+        if now and not st.get("finishing"):
             st.update(now=True, pause_job=jid, pauses=sorted({j["project"] for j in running or [] if j.get("project")}))
         return st
     return _update(save)
@@ -484,6 +487,8 @@ def request_return(sid: str, now: bool = False, running: list[dict] | None = Non
         if not F.borrowed(s):
             raise ConfigError(f"{label(s)} 没在借")
         st = _return_intent(s, time.time(), now, running)
+        if st.get("finishing"):
+            return f"{label(s)} 已排空，正在清理归还"
         _deliver_return(sid, st, ovr)
     now = bool(st.get("now"))
     msg = f"已登记归还 {label(s)}，将自动核验排空，" + ("正在跑的按各自的停法停下" if now else "正在跑的跑完") + "后自动归还"
@@ -508,6 +513,8 @@ def _cancel_return(sid: str, ovr: _Override, t: float | None) -> str:
     st = load_json(state_dir() / "borrow.json", {}).get(sid) or {}
     if not st.get("returning"):
         raise ConfigError(f"{label(s)} 没在要还")
+    if st.get("finishing"):
+        raise ConfigError("已进入归还清理，worker 可能已停，不能撤销")
     if st.get("now"):
         raise ConfigError("「现在停」的不能撤销：正在跑的已经停了，停完就还")
     cut = _guest_cut(sid)[1]
@@ -515,7 +522,7 @@ def _cancel_return(sid: str, ovr: _Override, t: float | None) -> str:
         raise ConfigError(f"已过约定时间（{fmt_time(cut)}），撤了下一轮又会要还：先改约定到更晚，再撤销")
     if ovr("rm", "drain", sid, st.get("drain")):
         raise ConfigError("撤 drain 指令失败")
-    _update(lambda st: st.setdefault(sid, {"warned": []}).update(returning=None, now=None, kept=round(t)))
+    _update(lambda st: st.setdefault(sid, {"warned": []}).update(returning=None, finishing=False, now=None, kept=round(t)))
     msg = f"撤销要还 {label(s)}：照常放新任务" + (f"，{fmt_time(cut)} 前跑得完的才放行" if cut else "")
     log_events([{"kind": "borrow", "host": sid, "who": s["holder"], "msg": msg}])
     return msg
@@ -606,9 +613,11 @@ def finish(sid: str, ssh: Callable[[dict, str], tuple[int, str, str]] | None = N
         # 一条 ssh：停 worker、删 overrides.json 并隔离借用方遗留队列与旧 sched.json；仅队列清理成功时把 stopped 标为 auto:borrow_return，
         # 避免清理失败时恢复本人 worker 误放行借用方任务（#224）
         remote = (f"{w} stop --host {shlex.quote(sid)} >/dev/null 2>&1; {ovr_file}; {q_cmd} && {mark_auto}" if gone else
-                  f"{w} stop --host {shlex.quote(sid)} >/dev/null 2>&1; sleep 2; "
+                  f"{w} stop --host {shlex.quote(sid)} >/dev/null 2>&1 || exit 1; sleep 2; "
+                  # stop 只发退出信号，旧 worker 还在时保留排空指令，下轮再试。
+                  + f'pid=$(cat {hd}/worker.pid 2>/dev/null); if kill -0 "$pid" 2>/dev/null; then exit 1; fi; '
                   + "".join(f"kill -TERM -- -{int(p)} 2>/dev/null; " for p in kill)
-                  + f"du -sm /tmp/labmon 2>/dev/null | cut -f1; rm -rf /tmp/labmon; {ovr_file}; {q_cmd} && {mark_auto}")
+                  + f"du -sm /tmp/labmon 2>/dev/null | cut -f1; rm -rf /tmp/labmon && {ovr_file} && {q_cmd} && {mark_auto}")
         rc, out, err = (ssh or F.ssh)(s, remote)
         if rc == 255:
             if not gone:
@@ -622,6 +631,7 @@ def finish(sid: str, ssh: Callable[[dict, str], tuple[int, str, str]] | None = N
         else:
             mb = 0 if gone else next((int(x) for x in out.split() if x.isdigit()), 0)
     set_fleet_keys({"borrow_returned": fmt_time(time.time(), year=True)}, f"把 {label(s)} 还给 {s['holder']}", sid=sid)
+    _update(lambda st: st.setdefault(sid, {}).update(returning=None, finishing=False, done=round(time.time())))
     # 归还后清除已下发缓存（强制下一轮重写新持有人 sched.json）；若持有人已开账号且未退出调度（#224），清 relaunch 冷却，
     # 由主服务下一轮采集按 auto:borrow_return 自动拉回本人 worker（且受 LABMON_RESTRICT_PROJECTS + allowed_projects 硬隔离）
     from . import overview as O
@@ -638,7 +648,6 @@ def finish(sid: str, ssh: Callable[[dict, str], tuple[int, str, str]] | None = N
         if not ovr_note:
             msg.severity = "info"
             msg.only = _borrow_recipient(s, cfg)
-        _update(lambda st: st.setdefault(sid, {}).update(returning=None, done=round(time.time())))
         log_events([{"kind": "borrow_return", "host": sid, "who": s["holder"], "msg": msg}])
         return msg
     # 卡上的保活是借用期间 worker 开的：登记成看板的保活，不停再开（#102）；认不出就照旧
@@ -665,7 +674,6 @@ def finish(sid: str, ssh: Callable[[dict, str], tuple[int, str, str]] | None = N
     if res == "ok" and rc == 0 and not stuck and ad != "unsure":
         msg.severity = "info"
         msg.only = _borrow_recipient(s, cfg)
-    _update(lambda st: st.setdefault(sid, {}).update(returning=None, done=round(time.time())))
     log_events([{"kind": "borrow_return", "host": sid, "who": s["holder"], "msg": msg}])
     return msg
 
@@ -802,9 +810,30 @@ def _check_borrow_due(t: float, cut: float | None, why: str | None, *,
                             action=i18n.notice("borrow_change" if swap else "borrow_end", who=who)))
 
 
+def _ready_to_finish(s: dict, st: dict, e: dict, ws: dict, run: list[dict], ovr: _Override) -> bool:
+    """持有归还锁。停机前记下本次排空，离线可续做，在线则以本轮回执和任务为准。"""
+    sid = s["id"]
+    if not e.get("worker_up"):
+        return bool(st.get("finishing"))
+    if not F.worker_fresh(e) or not isinstance(ws.get("running"), list):
+        return False
+    ready = _deliver_return(sid, st, ovr, ws) and not run
+    if ready == bool(st.get("finishing")):
+        return ready
+
+    # 旧的无目标排空记录也要补齐借用身份，不能凭主机名续做。
+    def save(cur: _State) -> bool:
+        rec = cur.get(sid, {})
+        if any(rec.get(k) != st.get(k) for k in ("returning", "drain", "since", "server")):
+            return False
+        rec.update(finishing=ready, since=parse_time(s.get("borrow_since")), server=FO._service_identity(s, {})["server"])
+        return ready
+    return _update(save)
+
+
 def _mark_returned(e: dict, st: dict, t: float, done: str, msgs: list[str], out: list[str]) -> None:
     msgs.append(done)
-    st.update(returning=None, done=round(t))
+    st.update(returning=None, finishing=False, done=round(t))
     out += msgs
     e["borrow"] = None
     CP.attach_caps(e)
@@ -834,6 +863,7 @@ def _check_borrowed_host(e: dict, b: dict, hid: str, t: float, lease: float | No
     late, g, back, back_kinds, tight = _borrow_signals(ws, st, swap)
     who, name, msgs = b.get("holder") or i18n.notice("borrow_previous_owner"), e.get("label", hid), []
     say = lambda key, kind, msg, push=True: _say(st, key, kind, hid, b.get("holder"), msg, evs, msgs, push=push)   # noqa: E731
+    tried_stopped = False
     hl = e.get("health") or {}                   # #171：掉线判定（health.link_step）+ 平台核对作业不在运行 → 按已停归还（#1096：开启自动拉起且未到期时暂缓）
     if (not swap and not ws and hl.get("state") == "down" and not e.get("lan_off")
             and FO.borrow_job_stopped(current, hl.get("since"), bool(st.get("returning")), t) and LS.primary()):
@@ -846,10 +876,11 @@ def _check_borrowed_host(e: dict, b: dict, hid: str, t: float, lease: float | No
         )
         if not defer:
             try:
+                tried_stopped = True
                 done = finish_fn(hid, gone="stopped")
                 _mark_returned(e, st, t, done, msgs, out)
                 return True
-            except ConfigError as x:
+            except (ConfigError, OSError, subprocess.TimeoutExpired) as x:
                 say(f"nofin:stopped:{round(hl.get('since') or t)}", "borrow_return", i18n.notice("borrow_stopped", name=name, reason=x))
     if b.get("until_bad"):                       # 手写的 borrow_until 认不出（config._until）：说一次，不然静默当成没约定
         say(f"badts:{b['until_bad']}", "borrow", i18n.notice("borrow_time", name=name, value=b['until_bad'], example=fmt_time(t, year=True), id=hid))
@@ -897,16 +928,15 @@ def _check_borrowed_host(e: dict, b: dict, hid: str, t: float, lease: float | No
         st["seen"] = max([v["t"] for v in ws.get("voided") or [] if v.get("how") == "squeeze"] + [g.get("hit") or 0])
         st["bump"] = min(BUMP_MAX, round((st.get("bump") or 1.0) * BUMP_X ** len(hits), 2))
         say(f"hit:{st['seen']}", "borrow_hit", i18n.notice("borrow_hit", name=name, who=who, hits=i18n.notice_parts(hits[:3]), bump=f"{st['bump']:g}"))
-    drained = (not swap and st.get("returning") and F.worker_fresh(e) and isinstance(ws.get("running"), list)
-               and _deliver_return(hid, st, ovr, ws))
-    if drained and not run and LS.primary():
+    if (not swap and not tried_stopped and st.get("returning") and LS.primary()
+            and _ready_to_finish(current, st, e, ws, run, ovr) and LS.primary()):
         try:
             done = finish_fn(hid, wrote=(ws.get("storage") or {}).get("wrote"), stuck=(ws.get("keepalive") or {}).get("stuck"),
                              mine=(ws.get("keepalive") or {}).get("mine"),
                              kill=[j["pid"] for j in ws.get("running", []) if j.get("hold") and j.get("pid")])
             _mark_returned(e, st, t, done, msgs, out)
             return True
-        except ConfigError as x:                 # 多半是连不上：这一次要还只说一次，连上还掉了再报结果
+        except (ConfigError, OSError, subprocess.TimeoutExpired) as x:  # 多半是连不上：这一次要还只说一次，连上还掉了再报结果
             say(f"nofin:{st['returning']}", "borrow_return", i18n.notice("borrow_retry", severity="info", name=name, reason=x))
     out += msgs
     ps = b.get("for")
@@ -989,7 +1019,7 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn: _Fini
                      **{k: st[k] for k in ("bump", "seen", "away_back", "notify_at") if st.get(k)})
             c.pop("idle", None)
             if st.get("done") and c.get("drain") == st.get("drain"):
-                c.update(returning=None, done=st["done"])
+                c.update(returning=None, finishing=False, done=st["done"])
     _update(merge)
     return out, wake
 

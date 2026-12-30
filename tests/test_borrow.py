@@ -862,6 +862,94 @@ class BorrowTest(_BorrowFixture, MediumTest):
         self.assertTrue(B.is_returning(SID))
         self.assertTrue(F.borrowed(self.server()))
 
+    def test_cleanup_retries_offline_after_stop(self):
+        self.begin()
+        B.request_return(SID, ovr=self.ovr)
+        e = self.host_entry(overrides=[self.drain()])
+        t = time.time()
+        stopped = []
+
+        def ssh(s, cmd):
+            if "stop --host" in cmd:
+                self.assertTrue(B.state()[SID]["finishing"])
+                self.assertIn("|| exit 1", cmd.split("sleep 2")[0])
+                self.assertLess(cmd.index("kill -0"), cmd.index("overrides.json"))
+                stopped.append(SID)
+                if len(stopped) == 1:
+                    e.update(worker_up=False, status={})
+                    return 1, "", "队列清理失败"
+            return 0, "", ""
+
+        finish = functools.partial(B.finish, ssh=ssh, adopt=lambda *a: ("ok", ""), probe=lambda *a: None)
+        B.check([e], t, finish_fn=finish, ovr=self.fail)
+        self.assertTrue(F.borrowed(self.server()))
+        self.assertTrue(e["borrow"]["returning"])
+        B.check([e], t + 60, finish_fn=finish, ovr=self.fail)
+        self.assertEqual(stopped, [SID, SID])
+        self.assertIsNone(e["borrow"])
+        self.assertFalse(F.borrowed(self.server()))
+        self.assertFalse(B.state()[SID].get("finishing"))
+
+    def test_cleanup_retries_failed_return_write(self):
+        self.begin()
+        B.request_return(SID, ovr=self.ovr)
+        e = self.host_entry(overrides=[self.drain()])
+        t = time.time()
+        ssh = mock.Mock(return_value=(0, "", ""))
+        finish = functools.partial(B.finish, ssh=ssh, adopt=lambda *a: ("ok", ""), probe=lambda *a: None)
+        with mock.patch.object(B, "set_fleet_keys", side_effect=OSError("写入失败")) as write:
+            B.check([e], t, finish_fn=finish, ovr=self.fail)
+            write.assert_called_once()
+        ssh.assert_called_once()
+        self.assertTrue(F.borrowed(self.server()))
+        e.update(worker_up=False, status={})
+        B.check([e], t + 60, finish_fn=finish, ovr=self.fail)
+        self.assertIsNone(e["borrow"])
+        self.assertFalse(B.is_returning(SID))
+        self.assertFalse(F.borrowed(self.server()))
+
+    def _failed_cleanup(self):
+        self.begin()
+        B.request_return(SID, ovr=self.ovr)
+        e = self.host_entry(overrides=[self.drain()])
+        failed = mock.Mock(side_effect=ConfigError("停 worker 失败"))
+        B.check([e], time.time(), finish_fn=failed, ovr=self.fail)
+        failed.assert_called_once()
+        return dict(e, worker_up=False, status={})
+
+    def test_cleanup_bound_to_lease_and_borrow(self):
+        e = self._failed_cleanup()
+        t = time.time()
+        with mock.patch.object(B.LS, "primary", return_value=False):
+            B.check([e], t, finish_fn=self.fail, ovr=self.fail)
+        since = self.server()["borrow_since"]
+        for keys in (dict(borrow_since=K.fmt_time(t + 120, year=True)), dict(borrow_since=since, pool="other")):
+            K.set_fleet_keys(keys, "换借用", sid=SID)
+            B.check([e], t, finish_fn=self.fail, ovr=self.fail)
+        old = self.drain()
+        B.request_return(SID, ovr=self.ovr)
+        self.assertNotEqual(old, self.drain())
+        B.check([e], t, finish_fn=self.fail, ovr=self.fail)
+
+    def test_cleanup_rechecks_running_and_fresh_drain(self):
+        offline = self._failed_cleanup()
+        t = time.time()
+        with self.assertRaisesRegex(ConfigError, "清理"):
+            B.cancel_return(SID, ovr=self.fail)
+        B.request_return(SID, ovr=self.fail)
+        old = self.drain()
+        B.check([self.host_entry([("new", 7)], overrides=[old])], t, finish_fn=self.fail, ovr=self.fail)
+        B.check([offline], t + 60, finish_fn=self.fail, ovr=self.fail)
+        B.cancel_return(SID, ovr=self.ovr)
+        B.request_return(SID, ovr=self.ovr)
+        self.assertNotEqual(self.drain(), old)
+        B.check([self.host_entry(overrides=[old])], t + 120, finish_fn=self.fail, ovr=self.ovr)
+        B.check([offline], t + 180, finish_fn=self.fail, ovr=self.fail)
+        done = mock.Mock(return_value="已还")
+        B.check([self.host_entry(overrides=[self.drain()])], t + 240, finish_fn=done, ovr=self.fail)
+        done.assert_called_once()
+        self.assertFalse(B.state()[SID].get("finishing"))
+
     def test_finish_thaws_watchdogs_after_keepalive(self):
         """还卡：保活开了之后再恢复借来时暂停的看门狗（worker thaw），结果写进归还的说明。"""
         self.begin()
