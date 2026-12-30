@@ -212,8 +212,8 @@ def _no_window_kwargs() -> dict:
     return {}
 
 
-def _run_child(argv, *, timeout=None, env=None, binary=False, input_text=None):
-    """同步执行子命令。超时先清理整棵进程树，避免虚拟环境启动器退出后仍有子进程持锁。"""
+def _run_child(argv, *, timeout=None, env=None, binary=False, input_text=None, kill_tree: bool = True):
+    """同步执行子命令。超时默认清理整棵进程树，避免虚拟环境启动器退出后仍有子进程持锁。"""
     windows = os.name == "nt"
     options = {} if binary else {"encoding": "utf-8", "errors": "replace"}
     with subprocess.Popen(
@@ -224,7 +224,9 @@ def _run_child(argv, *, timeout=None, env=None, binary=False, input_text=None):
             out, err = proc.communicate(input=input_text, timeout=timeout)
         except subprocess.TimeoutExpired:
             try:
-                if windows:
+                if not kill_tree:
+                    proc.kill()
+                elif windows:
                     subprocess.run(
                         ["taskkill", "/F", "/T", "/PID", str(proc.pid)], timeout=3,
                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -4739,10 +4741,6 @@ def build_ephemeral_parser(ap: Optional[argparse.ArgumentParser] = None) -> argp
 
 # ---------------- 常驻安装/卸载（macOS launchd / Linux systemd --user / Windows Task Scheduler） ----------------
 HOST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
-_WIN_SID_RE = re.compile(r"^S-\d+(?:-\d+)+$")
-# 与 labmon.dist.resolve_fixed 同一口径：解析 Windows 固定命令入口（labmon.exe / .labmon-target / 历史回退 labmon.cmd）
-_LABMON_CMD_RE = re.compile(r'"([^"]+(?:labmon(?:\.exe)?))"', re.IGNORECASE)
-_WIN_TARGET_MARK = ".labmon-target"
 
 
 def _validate_host_id(host_id: str) -> str:
@@ -4750,6 +4748,12 @@ def _validate_host_id(host_id: str) -> str:
     if not HOST_ID_RE.match(hid):
         raise ValueError("主机 id 格式不合法：%r（仅允许字母、数字、_、.、-，且以字母或数字开头，长度 1–64）" % (host_id,))
     return hid
+
+
+_WIN_SID_RE = re.compile(r"^S-\d+(?:-\d+)+$")
+# 与 labmon.dist.resolve_fixed 同一口径：解析 Windows 固定命令入口（labmon.exe / .labmon-target / 历史回退 labmon.cmd）
+_LABMON_CMD_RE = re.compile(r'"([^"]+(?:labmon(?:\.exe)?))"', re.IGNORECASE)
+_WIN_TARGET_MARK = ".labmon-target"
 
 
 def _token_file_path(host_id: str) -> str:
@@ -5330,6 +5334,8 @@ def _decode_win_output(raw: Any) -> str:
     if not isinstance(raw, (bytes, bytearray)):
         return str(raw)
     data = bytes(raw)
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", errors="replace")
     tried: List[str] = []
     pref: Optional[str] = None
     try:
@@ -5352,10 +5358,8 @@ def _decode_win_output(raw: Any) -> str:
 
 def _run_win_cmd(argv: List[str], *, timeout: int = 30) -> Tuple[int, str, str]:
     """统一执行 Windows 原生系统工具（whoami/icacls/schtasks/taskkill）并按系统代码页安全解码输出。"""
-    r = _run_child(
-        argv,
-        timeout=timeout, binary=True,
-    )
+    # 任务管理工具超时只回收直接子进程，不对进程树执行 taskkill。
+    r = _run_child(argv, timeout=timeout, binary=True, kill_tree=False)
     return r.returncode, _decode_win_output(r.stdout), _decode_win_output(r.stderr)
 
 
@@ -5499,12 +5503,16 @@ def _build_win_task_xml(
     )
 
 
+def _task_denied(detail):
+    return any(s in detail.lower() for s in ("拒绝访问", "access is denied", "0x80070005"))
+
+
 def _win_task_error(message: str, rc: int, out: str, err: str, *,
                     at_startup: bool = False, skip_missing: bool = False) -> str:
     """仅卸载时可跳过明确的任务不存在错误，其他失败保留退出码和原文。"""
     detail = (err or out).strip()
     lower = detail.lower()
-    denied = any(s in lower for s in ("拒绝访问", "access is denied", "0x80070005"))
+    denied = _task_denied(detail)
     if skip_missing and not denied and any(s in lower for s in (
         "系统找不到指定的文件", "the system cannot find the file specified", "0x80070002",
         "指定的任务不存在", "the specified task does not exist",
@@ -5527,6 +5535,9 @@ def _win_task(name: str, action: str, xml: Optional[str] = None) -> Tuple[int, s
             with open(path, "wb") as fh:
                 fh.write(xml.encode("utf-16"))
             return _run_win_cmd(argv + ["/XML", path, "/F"], timeout=30)
+    if action == "/QueryXML":
+        argv[1] = "/Query"
+        argv.append("/XML")
     if action == "/Delete":
         argv.append("/F")
     return _run_win_cmd(argv, timeout=15 if action == "/End" else 30)
@@ -5538,9 +5549,14 @@ def _stop_win_agent(host_id: str, task_name: str, *, wait_s: float = 5.0, worker
     stop_file = _stop_file_path(host_id)
     info = _read_pid_info(pid_file)
     pid = int(info["pid"]) if info else None
-    if info is not None and _verify_win_agent_pid(info, host_id, worker_home):
+    verified = info is not None and _verify_win_agent_pid(info, host_id, worker_home)
+    pid_identity = _file_id(Path(pid_file)) if verified else None
+    stop_identity = None
+    if verified:
         try:
+            _checked_file(Path(stop_file))
             _write_atomic(stop_file, json.dumps({"pid": pid, "t": time.time()}))
+            stop_identity = _file_id(Path(stop_file))
         except OSError:
             pass
         deadline = time.monotonic() + max(0.0, float(wait_s))
@@ -5559,12 +5575,10 @@ def _stop_win_agent(host_id: str, task_name: str, *, wait_s: float = 5.0, worker
             _run_win_cmd(["taskkill", "/PID", str(pid), "/F"], timeout=15)
         except (OSError, subprocess.SubprocessError):
             pass
-    for fp in (stop_file, pid_file):
-        try:
-            if os.path.isfile(fp):
+    for fp, identity in ((stop_file, stop_identity), (pid_file, pid_identity)):
+        with contextlib.suppress(OSError):
+            if identity and identity == _file_id(Path(fp)):
                 os.unlink(fp)
-        except OSError:
-            pass
 
 
 def _resolve_token(explicit: Optional[str], token_file: Optional[str], host_id: str) -> str:
@@ -5599,19 +5613,239 @@ def _ensure_linux_linger() -> Optional[str]:
     return "未能自动开启 linger（无人登录时开机可能不会自启）；如需开机常驻，请管理员运行：sudo loginctl enable-linger %s" % user
 
 
+AGENT_UNINSTALLED_EXIT_CODE = 78
+_UNINSTALL_DELAYS = (2, 5, 15, 60, 300)
+_UNINSTALL_STATES = ("active", "uninstalling", "autostart_disabled", "files_cleaned", "completed")
+
+
+class _UninstallError(Exception):
+    """只传固定原因码，禁止将系统输出写入清单。"""
+
+
+def _service_identity(host):
+    if sys.platform == "win32":
+        return "windows_task", _win_task_name(host)
+    if sys.platform == "darwin":
+        return "launchd", "com.labmon.agent." + host
+    if sys.platform.startswith("linux"):
+        return "systemd_user", _win_task_name(host) + ".service"
+    return "manual", ""
+
+
+def _manifest_path(host):
+    return Path(_agent_state_dir()) / ("agent-%s.install.json" % _validate_host_id(host))
+
+
+def _owned_paths(host):
+    # 清单只有用途，没有可供调用方指定的路径。稳定入口可能被其他主机或启动器引用。
+    store = _UpdateStore(host)
+    paths = dict(token=Path(_token_file_path(host)), update=store.ledger, pid=Path(_pid_file_path(host)),
+                 source=store.path, backup=store.backup,
+                 lock=Path(_agent_state_dir()) / ("agent-%s.lock" % host))
+    kind, name = _service_identity(host)
+    if kind == "windows_task":
+        paths["launcher"] = Path(_win_launcher_path(host))
+    elif kind == "launchd":
+        paths["service"] = Path.home() / "Library/LaunchAgents" / (name + ".plist")
+    elif kind == "systemd_user":
+        paths["service"] = Path.home() / ".config/systemd/user" / name
+    return paths
+
+
+def _checked_file(path):
+    # 用户目录之上可能有系统链接（如 macOS 的 /var）。从可信根逐段核验，拒绝目录替换和硬链接。
+    root = Path.home()
+    if root not in path.parents:
+        root = Path(_dist_root()).parent
+    if root not in path.parents or ".." in path.parts:
+        raise _UninstallError("unsafe_path")
+    try:
+        current = root
+        _safe_path(current)
+        for part in path.relative_to(root).parts:
+            current = current / part
+            _safe_path(current)
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    except PermissionError as exc:
+        if getattr(exc, "winerror", None) in (32, 33):
+            raise
+        raise _UninstallError("unsafe_path") from None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise _UninstallError("unsafe_path")
+    return info
+
+
+def _file_id(path):
+    info = _checked_file(path)
+    if info is None:
+        return None
+    # 同名替换、原地改写、目录迁移均须重新确认归属。令牌不单独存摘要。
+    meta = (str(path), info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+    digest = hashlib.sha256(repr(meta).encode())
+    if path.suffix != ".lock":
+        with path.open("rb") as stream:
+            if not os.path.samestat(info, os.fstat(stream.fileno())):
+                raise _UninstallError("file_changed")
+            for chunk in iter(lambda: stream.read(65536), b""):
+                digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _install_lock_path(host):
+    # 避免与主机名以 .install 结尾的实例锁重名。
+    return _manifest_path(host).with_suffix(".lck")
+
+
+def _install_lock(host, *, nonblocking=False):
+    path = _install_lock_path(host)
+    _checked_file(path)
+    return _FileLock(str(path), nonblocking=nonblocking)
+
+
+def _new_manifest(host):
+    import secrets
+    kind, name = _service_identity(host)
+    return dict(schema=1, host_id=host, install_id=secrets.token_hex(16),
+                service_kind=kind, service_name=name, owned_files={}, shared_script=True,
+                uninstall_state="active", deletion_id=None, retry_count=0, retry_at=0,
+                last_error_code=None)
+
+
+_UNINSTALL_ERRORS = (
+    None, "unsafe_path", "file_changed", "task_mismatch", "task_permission", "task_query_failed",
+    "task_present", "task_delete_failed", "service_missing", "service_mismatch", "service_error",
+    "disable_failed", "bootout_pending", "bootout_failed", "stop_failed", "reload_failed",
+    "worker_same_cgroup", "cgroup_unknown", "cgroup_busy", "sharing_violation", "file_error",
+)
+
+
+def _valid_progress(data):
+    return (data.get("uninstall_state") in _UNINSTALL_STATES
+            and data.get("last_error_code") in _UNINSTALL_ERRORS
+            and type(data.get("retry_count")) is int and 0 <= data["retry_count"] <= len(_UNINSTALL_DELAYS)
+            and type(data.get("retry_at")) in (int, float) and 0 <= data["retry_at"] < 1e12
+            and isinstance(data.get("shared_script"), bool))
+
+
+def _valid_ownership(host, files):
+    if not isinstance(files, dict) or files.keys() - _owned_paths(host).keys():
+        return False
+    return all(isinstance(item, dict) and isinstance(item.get("created"), bool)
+               and _valid_target(item.get("identity"), 1) for item in files.values())
+
+
+def _read_manifest(host):
+    path = _manifest_path(host)
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    _checked_file(path)
+    try:
+        data = json.loads(path.read_bytes())
+    except ValueError:
+        raise _UninstallError("invalid_manifest") from None
+    if not isinstance(data, dict) or data.get("schema") != 1 or data.get("host_id") != host:
+        raise _UninstallError("invalid_manifest")
+    if (data.get("service_kind"), data.get("service_name")) != _service_identity(host):
+        raise _UninstallError("service_mismatch")
+    if (not isinstance(data.get("install_id"), str) or not re.fullmatch("[a-f0-9]{32}", data["install_id"])
+            or not _valid_progress(data) or not _valid_ownership(host, data.get("owned_files"))):
+        raise _UninstallError("invalid_manifest")
+    return data
+
+
+def _save_manifest(data, **changes):
+    path = _manifest_path(data["host_id"])
+    _checked_file(path)
+    data.update(changes)
+    _publish_bytes(path, json.dumps(data, allow_nan=False).encode())
+
+
+def _record_file(data, role, path, created):
+    data["owned_files"][role] = dict(identity=_file_id(path), created=created)
+
+
+def _install_file(data, role, contents):
+    path = _owned_paths(data["host_id"])[role]
+    created = _checked_file(path) is None
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _publish_bytes(path, contents)
+    _record_file(data, role, path, created)
+    return str(path)
+
+
+def _check_install_locations(args, host):
+    # 自定义输入不能与安装器写入或收回的文件重合，包括经过软链的别名。
+    paths = list(_owned_paths(host).values()) + [_manifest_path(host), Path(_stop_file_path(host)),
+                                                _install_lock_path(host)]
+    reserved = {path.resolve() for path in paths}
+    if Path(__file__).resolve() in reserved:
+        raise _UninstallError("unsafe_path")
+    for arg in ("token_file", "ca", "log_file"):
+        value = getattr(args, arg, None)
+        if value and Path(_expand(value)).resolve() in reserved:
+            raise _UninstallError("unsafe_path")
+    for arg in ("worker_home", "data_root"):
+        value = getattr(args, arg, None)
+        if value:
+            root = Path(_expand(value)).resolve()
+            if any(root == path or root in path.parents for path in reserved):
+                raise _UninstallError("unsafe_path")
+
+
 def _install_service(args: argparse.Namespace) -> int:
-    hid = _validate_host_id(args.host)
+    host = _validate_host_id(args.host)
+    _check_install_locations(args, host)
+    with _install_lock(host):
+        previous = _read_manifest(host)
+        data = _new_manifest(host)
+        if previous:
+            # 同机重装只接续尚未被替换的控制副本。重装前的辅助进程不能操作新代次。
+            for role in ("source", "backup", "update", "lock"):
+                old = previous["owned_files"].get(role)
+                if old and _file_id(_owned_paths(host)[role]) == old["identity"]:
+                    data["owned_files"][role] = old
+        return _register_service(args, data)
+
+
+def _register_service(args, data):
+    hid = data["host_id"]
     tok = _resolve_token(args.token, args.token_file, hid)
-    tf = _token_file_path(hid)
-    _write_atomic(tf, tok + "\n", mode=0o600)
+    tf = _install_file(data, "token", (tok + "\n").encode())
     if sys.platform == "win32":
         _secure_win_file(tf)
+    run_args = _service_run_args(args, data, tf)
     script = os.path.abspath(__file__)
-    py = sys.executable or "python3"
-    data_root = _expand(args.data_root)
+    explicit_log = getattr(args, "log_file", None)
+    log_file = _expand(explicit_log) if (explicit_log and str(explicit_log).strip()) else _default_log_file_path(hid)
+    os.makedirs(os.path.dirname(log_file), exist_ok=True)
+    in_dist = _is_in_dist_versions(script, _dist_root())
+    if data["service_kind"] == "windows_task":
+        return _install_windows(args, data, script, in_dist, run_args, log_file)
+    entry = [sys.executable or "python3", script]
+    if in_dist and data["service_kind"] != "manual":
+        # 保留安装器切换的软链，不能解析到随更新清理的旧版 venv。
+        entry = [os.path.join(_dist_root(), "bin", "labmon"), "agent"]
+    argv = entry + run_args
+    if data["service_kind"] == "launchd":
+        return _install_launchd(data, argv, log_file)
+    if data["service_kind"] == "systemd_user":
+        if explicit_log and str(explicit_log).strip():
+            argv.extend(["--log-file", log_file])
+        return _install_systemd(data, argv)
+    _save_manifest(data)
+    print("[labmon-agent] 当前平台（%s）请使用对应平台任务计划运行：%s" % (sys.platform, " ".join(argv)))
+    return 0
+
+
+def _service_run_args(args, data, tf):
+    hid, data_root = data["host_id"], _expand(args.data_root)
     run_args = [
         "run", "--url", args.url, "--host", hid, "--token-file", tf,
-        "--data-root", data_root, "--interval", str(args.interval),
+        "--data-root", data_root, "--interval", str(args.interval), "--install-id", data["install_id"],
     ]
     worker_home = getattr(args, "worker_home", None)
     if worker_home and str(worker_home).strip():
@@ -5624,132 +5858,127 @@ def _install_service(args: argparse.Namespace) -> int:
     tls_sni = _validate_tls_server_name(getattr(args, "tls_server_name", None))
     if tls_sni:
         run_args.extend(["--tls-server-name", tls_sni])
-    explicit_log = getattr(args, "log_file", None)
-    log_dir = _agent_state_dir()
-    os.makedirs(log_dir, exist_ok=True)
-    log_file = _expand(explicit_log) if (explicit_log and str(explicit_log).strip()) else _default_log_file_path(hid)
-    log_parent = os.path.dirname(log_file)
-    if log_parent:
-        os.makedirs(log_parent, exist_ok=True)
-    dist_root = _dist_root()
-    in_dist = _is_in_dist_versions(script, dist_root)
-    entry = [py, script]
-    if in_dist and (sys.platform == "darwin" or sys.platform.startswith("linux")):
-        # 保留安装器切换的软链，不能解析到随更新清理的旧版 venv。
-        entry = [os.path.join(dist_root, "bin", "labmon"), "agent"]
-    argv = entry + run_args
+    return run_args
 
-    if sys.platform == "darwin":
-        label = "com.labmon.agent.%s" % hid
-        plist = _expand(os.path.join("~/Library/LaunchAgents", label + ".plist"))
-        os.makedirs(os.path.dirname(plist), exist_ok=True)
-        obj = {
-            "Label": label,
-            "ProgramArguments": argv,
-            "RunAtLoad": True,
-            "KeepAlive": True,
-            "StandardOutPath": log_file,
-            "StandardErrorPath": log_file,
-        }
-        with open(plist, "wb") as fh:
-            plistlib.dump(obj, fh)
-        uid = os.getuid()
-        _run_child(["launchctl", "bootout", "gui/%d/%s" % (uid, label)])
-        r = _run_child(["launchctl", "bootstrap", "gui/%d" % uid, plist])
-        if r.returncode != 0:
-            _log("launchctl bootstrap 失败：%s" % (r.stderr or r.stdout).strip())
-            return 1
-        print("[labmon-agent] 已安装并启动 macOS LaunchAgent：%s（日志：%s）" % (label, log_file))
-        return 0
 
-    if sys.platform.startswith("linux"):
-        if explicit_log and str(explicit_log).strip():
-            argv.extend(["--log-file", log_file])
-        unit_name = "labmon-agent-%s.service" % hid
-        unit_dir = _expand("~/.config/systemd/user")
-        os.makedirs(unit_dir, exist_ok=True)
-        unit_path = os.path.join(unit_dir, unit_name)
-        exec_s = " ".join('"%s"' % a.replace('"', '\\"') for a in argv)
-        unit = (
-            "[Unit]\nDescription=labmon outbound HTTPS agent (%s)\nAfter=network-online.target\n\n"
-            "[Service]\nType=simple\nExecStart=%s\nRestart=always\nRestartSec=5\n\n"
-            "[Install]\nWantedBy=default.target\n"
-        ) % (hid, exec_s)
-        _write_atomic(unit_path, unit)
-        _run_child(["systemctl", "--user", "daemon-reload"])
-        r_en = _run_child(["systemctl", "--user", "enable", unit_name])
-        if r_en.returncode != 0:
-            _log("systemctl --user enable 失败：%s" % (r_en.stderr or r_en.stdout).strip())
-            return 1
-        # 使用 restart 而非 enable --now，确保已运行的 Agent 在令牌轮换重装后立即重载新令牌与配置
-        r = _run_child(["systemctl", "--user", "restart", unit_name])
-        if r.returncode != 0:
-            _log("systemctl --user restart 失败：%s" % (r.stderr or r.stdout).strip())
-            return 1
-        print("[labmon-agent] 已安装并重启 systemd 用户服务：%s" % unit_name)
-        hint = _ensure_linux_linger()
-        if hint:
-            print("[labmon-agent] 提示：%s" % hint)
-        return 0
+def _launch_target(label):
+    return "gui/%d/%s" % (os.getuid(), label)
 
-    if sys.platform == "win32":
-        task_name = _win_task_name(hid)
-        at_startup = bool(getattr(args, "at_startup", False))
-        dist_bin = os.path.join(dist_root, "bin")
-        stable_script = _stable_agent_script_path()
-        if in_dist:
-            launcher = _win_launcher_path(hid)
-            _write_atomic(launcher, _build_win_launcher_source(dist_bin, stable_script))
-            entry_script = launcher
-            py_exe = _win_service_python(True)
-        else:
-            if os.path.normcase(os.path.abspath(script)) != os.path.normcase(os.path.abspath(stable_script)):
-                with open(script, "r", encoding="utf-8") as sfh:
-                    _write_atomic(stable_script, sfh.read())
-            entry_script = stable_script
-            py_exe = _win_service_python(False)
-        os.makedirs(data_root, exist_ok=True)
-        win_run_args = [entry_script] + list(run_args) + ["--log-file", log_file]
-        acct, sid = _win_current_user()
-        # Task Scheduler XML <UserId> 优先写纯 ASCII SID（微软 Schema 官方支持且免疫中文用户名/非 UTF-8 代码页乱码）
-        task_user = sid or acct
-        xml_text = _build_win_task_xml(
-            hid, py_exe, win_run_args, data_root,
-            user_id=task_user, at_startup=at_startup,
-        )
-        # 重装前先停掉旧实例，防止 IgnoreNew 挡住新令牌与新配置生效
-        eff_wh = _expand(worker_home) if (worker_home and str(worker_home).strip()) else os.path.join(data_root, "labmon")
-        _stop_win_agent(hid, task_name, worker_home=eff_wh)
-        rc_cr, out_cr, err_cr = _win_task(task_name, "/Create", xml_text)
-        if rc_cr != 0:
-            message = "schtasks 注册开机自启（--at-startup / S4U）任务失败" if at_startup else "schtasks 注册计划任务失败"
-            _log(_win_task_error(message, rc_cr, out_cr, err_cr, at_startup=at_startup))
-            return 1
-        rc_run, out_run, err_run = _win_task(task_name, "/Run")
-        if rc_run != 0:
-            _log(_win_task_error(f"计划任务已注册但立即启动失败（{task_name}）", rc_run, out_run, err_run))
-            return 1
-        mode_desc = "开机自启（S4U）" if at_startup else "当前用户登录自启（免提权）"
-        print("[labmon-agent] 已安装并启动 Windows 计划任务：%s（模式：%s，入口：%s，日志：%s）"
-              % (task_name, mode_desc, entry_script, log_file))
-        if not at_startup:
-            print("[labmon-agent] 提示：默认仅在当前用户登录 Windows 后自启；如需无人登录开机自启，请以管理员身份运行并加 --at-startup。")
-        return 0
 
-    print("[labmon-agent] 当前平台（%s）请使用对应平台任务计划运行：%s" % (sys.platform, " ".join(argv)))
+def _install_launchd(data, argv, log_file):
+    label = data["service_name"]
+    obj = dict(Label=label, ProgramArguments=argv, RunAtLoad=True, KeepAlive=True,
+               StandardOutPath=log_file, StandardErrorPath=log_file)
+    target = _launch_target(label)
+    if _run_child(["launchctl", "bootout", target]).returncode:
+        if _run_child(["launchctl", "print", target]).returncode == 0:
+            _log("launchctl bootout 失败，旧服务仍已加载")
+            return 1
+    plist = _install_file(data, "service", plistlib.dumps(obj))
+    _save_manifest(data)
+    if _run_child(["launchctl", "enable", target]).returncode:
+        _log("launchctl enable 失败")
+        return 1
+    if _run_child(["launchctl", "bootstrap", "gui/%d" % os.getuid(), plist]).returncode:
+        _log("launchctl bootstrap 失败")
+        return 1
+    print("[labmon-agent] 已安装并启动 macOS LaunchAgent：%s（日志：%s）" % (label, log_file))
+    return 0
+
+
+def _install_systemd(data, argv):
+    unit_name = data["service_name"]
+    exec_s = " ".join('"%s"' % a.replace('"', '\\"') for a in argv)
+    # 退出码只防重启。即使监督进程保护退出，也不能让服务管理器清空同组训练。
+    unit = (
+        "[Unit]\nDescription=labmon outbound HTTPS agent (%s)\nAfter=network-online.target\n\n"
+        "[Service]\nType=simple\nExecStart=%s\nRestart=always\nRestartSec=5\n"
+        "KillMode=process\nRestartPreventExitStatus=%d\n\n[Install]\nWantedBy=default.target\n"
+    ) % (data["host_id"], exec_s, AGENT_UNINSTALLED_EXIT_CODE)
+    _install_file(data, "service", unit.encode())
+    _save_manifest(data)
+    for cmd in (["daemon-reload"], ["enable", unit_name], ["restart", unit_name]):
+        if _run_child(["systemctl", "--user"] + cmd).returncode:
+            _log("systemctl --user %s 失败" % cmd[0])
+            return 1
+    print("[labmon-agent] 已安装并重启 systemd 用户服务：%s" % unit_name)
+    hint = _ensure_linux_linger()
+    if hint:
+        print("[labmon-agent] 提示：%s" % hint)
+    return 0
+
+
+def _windows_entry(data, script, in_dist):
+    stable = Path(_stable_agent_script_path())
+    if in_dist:
+        source = _build_win_launcher_source(os.path.join(_dist_root(), "bin"), str(stable))
+        return _install_file(data, "launcher", source.encode())
+    if Path(script) == stable:
+        return script
+    source = Path(script).read_bytes()
+    if _checked_file(stable) is None:
+        stable.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with _staged(stable, lambda stream: stream.write(source)) as tmp:
+            try:
+                os.link(tmp, stable)
+            except OSError:
+                pass
+    # 其他安装可能仍在使用旧入口，不覆盖它。不同版本使用本机专属启动器。
+    if _checked_file(stable) and stable.read_bytes() == source:
+        return str(stable)
+    data["shared_script"] = False
+    return _install_file(data, "launcher", source)
+
+
+def _install_windows(args, data, script, in_dist, run_args, log_file):
+    hid, task_name = data["host_id"], data["service_name"]
+    data_root, worker_home = _expand(args.data_root), getattr(args, "worker_home", None)
+    at_startup = bool(getattr(args, "at_startup", False))
+    entry_script = _windows_entry(data, script, in_dist)
+    py_exe = _win_service_python(in_dist)
+    os.makedirs(data_root, exist_ok=True)
+    win_run_args = [entry_script] + list(run_args) + ["--log-file", log_file]
+    acct, sid = _win_current_user()
+    # Task Scheduler XML <UserId> 优先写纯 ASCII SID（微软 Schema 官方支持且免疫中文用户名/非 UTF-8 代码页乱码）
+    task_user = sid or acct
+    xml_text = _build_win_task_xml(
+        hid, py_exe, win_run_args, data_root,
+        user_id=task_user, at_startup=at_startup,
+    )
+    data["owner"] = hashlib.sha256((sid or "").encode()).hexdigest()
+    data["task_identity"] = _task_identity(xml_text, task_user, data["install_id"], task_name)
+    # 重装前先停掉旧实例，防止 IgnoreNew 挡住新令牌与新配置生效
+    eff_wh = _expand(worker_home) if (worker_home and str(worker_home).strip()) else os.path.join(data_root, "labmon")
+    _stop_win_agent(hid, task_name, worker_home=eff_wh)
+    rc_cr, out_cr, err_cr = _win_task(task_name, "/Create", xml_text)
+    if rc_cr != 0:
+        message = "schtasks 注册开机自启（--at-startup / S4U）任务失败" if at_startup else "schtasks 注册计划任务失败"
+        _log(_win_task_error(message, rc_cr, out_cr, err_cr, at_startup=at_startup))
+        return 1
+    _save_manifest(data)
+    rc_run, out_run, err_run = _win_task(task_name, "/Run")
+    if rc_run != 0:
+        _log(_win_task_error(f"计划任务已注册但立即启动失败（{task_name}）", rc_run, out_run, err_run))
+        return 1
+    mode_desc = "开机自启（S4U）" if at_startup else "当前用户登录自启（免提权）"
+    print("[labmon-agent] 已安装并启动 Windows 计划任务：%s（模式：%s，入口：%s，日志：%s）"
+          % (task_name, mode_desc, entry_script, log_file))
+    if not at_startup:
+        print("[labmon-agent] 提示：默认仅在当前用户登录 Windows 后自启；如需无人登录开机自启，请以管理员身份运行并加 --at-startup。")
     return 0
 
 
 def _service_status(host: str) -> int:
     hid = _validate_host_id(host)
-    if sys.platform == "win32":
-        rc, out, err = _win_task(_win_task_name(hid), "/Query")
+    kind, name = _service_identity(hid)
+    if kind == "windows_task":
+        rc, out, err = _win_task(name, "/Query")
         print((out or err).strip())
         return rc
     if sys.platform == "darwin":
-        cmd = ["launchctl", "print", "gui/%d/com.labmon.agent.%s" % (os.getuid(), hid)]
+        cmd = ["launchctl", "print", _launch_target(name)]
     elif sys.platform.startswith("linux"):
-        cmd = ["systemctl", "--user", "is-active", "labmon-agent-%s.service" % hid]
+        cmd = ["systemctl", "--user", "is-active", name]
     else:
         print("当前平台不支持查询 Agent 服务")
         return 1
@@ -5762,50 +5991,363 @@ def _service_status(host: str) -> int:
     return result.returncode
 
 
-def _uninstall_service(args: argparse.Namespace) -> int:
-    hid = _validate_host_id(args.host)
-    if sys.platform == "darwin":
-        label = "com.labmon.agent.%s" % hid
-        plist = _expand(os.path.join("~/Library/LaunchAgents", label + ".plist"))
-        _run_child(["launchctl", "bootout", "gui/%d/%s" % (os.getuid(), label)])
-        if os.path.isfile(plist):
-            os.unlink(plist)
-        print("[labmon-agent] 已卸载 macOS LaunchAgent：%s" % label)
-    elif sys.platform.startswith("linux"):
-        unit_name = "labmon-agent-%s.service" % hid
-        unit_path = _expand(os.path.join("~/.config/systemd/user", unit_name))
-        _run_child(["systemctl", "--user", "disable", "--now", unit_name])
-        if os.path.isfile(unit_path):
-            os.unlink(unit_path)
-        _run_child(["systemctl", "--user", "daemon-reload"])
-        print("[labmon-agent] 已卸载 systemd 用户服务：%s" % unit_name)
-    elif sys.platform == "win32":
-        task_name = _win_task_name(hid)
-        _stop_win_agent(hid, task_name)
-        rc_del, out, err = _win_task(task_name, "/Delete")
-        if rc_del == 0:
-            print("[labmon-agent] 已注销 Windows 计划任务：%s" % task_name)
-        else:
-            error = _win_task_error(f"注销 Windows 计划任务失败（{task_name}）", rc_del, out, err, skip_missing=True)
-            if error:
-                _log(error)
-                return 1
-            print("[labmon-agent] 未找到或已注销 Windows 计划任务：%s（跳过）" % task_name)
-        launcher = _win_launcher_path(hid)
-        if os.path.isfile(launcher):
-            os.unlink(launcher)
-            print("[labmon-agent] 已删除启动器：%s" % launcher)
-    for fp in (_stop_file_path(hid), _pid_file_path(hid)):
-        if os.path.isfile(fp):
-            try:
-                os.unlink(fp)
-            except OSError:
-                pass
-    tf = _token_file_path(hid)
-    if os.path.isfile(tf):
-        os.unlink(tf)
-        print("[labmon-agent] 已删除令牌文件：%s" % tf)
+def _task_identity(xml, sid, install_id, task_name):
+    import xml.etree.ElementTree as ET
+    try:
+        task = ET.fromstring(xml)
+    except ET.ParseError:
+        raise _UninstallError("task_mismatch") from None
+    ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+    uri = task.findtext("t:RegistrationInfo/t:URI", namespaces=ns)
+    if uri and uri != "\\" + task_name:
+        raise _UninstallError("task_mismatch")
+    users = task.findall("t:Principals/t:Principal/t:UserId", ns)
+    actions = task.findall("t:Actions/*", ns)
+    if not sid or len(users) != 1 or users[0].text != sid or len(actions) != 1:
+        raise _UninstallError("task_mismatch")
+    fields = [task.findtext("t:Actions/t:Exec/t:" + k, namespaces=ns)
+              for k in ("Command", "Arguments", "WorkingDirectory")]
+    if not all(fields) or "--install-id " + install_id not in fields[1]:
+        raise _UninstallError("task_mismatch")
+    return hashlib.sha256(json.dumps([sid] + fields).encode()).hexdigest()
+
+
+def _query_task(data, sid):
+    rc, out, err = _win_task(data["service_name"], "/QueryXML")
+    if rc:
+        if not _win_task_error("", rc, out, err, skip_missing=True):
+            return False
+        raise _UninstallError("task_permission" if _task_denied(err or out) else "task_query_failed")
+    if _task_identity(out, sid, data["install_id"], data["service_name"]) != data.get("task_identity"):
+        raise _UninstallError("task_mismatch")
+    return True
+
+
+def _delete_task(data, self_uninstall):
+    name = data["service_name"]
+    _, sid = _win_current_user()
+    if not sid or hashlib.sha256(sid.encode()).hexdigest() != data.get("owner"):
+        raise _UninstallError("task_mismatch")
+    if not _query_task(data, sid):
+        if not self_uninstall:
+            print("[labmon-agent] 未找到或已注销 Windows 计划任务（跳过）")
+        return
+    if data["uninstall_state"] != "uninstalling":
+        raise _UninstallError("task_present")
+    if not self_uninstall:
+        _owned_file(data, "pid")
+        _stop_win_agent(data["host_id"], name)
+    rc, out, err = _win_task(name, "/Delete")
+    if rc and _win_task_error("", rc, out, err, skip_missing=True):
+        raise _UninstallError("task_permission" if _task_denied(err or out) else "task_delete_failed")
+    if _query_task(data, sid):
+        raise _UninstallError("task_present")
+
+
+def _owned_file(data, role):
+    path = _owned_paths(data["host_id"])[role]
+    identity = _file_id(path)
+    if identity is None:
+        return None
+    if identity != data["owned_files"].get(role, {}).get("identity"):
+        raise _UninstallError("file_changed")
+    return path
+
+
+def _service_args(data):
+    path = _owned_file(data, "service")
+    if not path:
+        raise _UninstallError("service_missing")
+    if data["service_kind"] == "launchd":
+        obj = plistlib.loads(path.read_bytes())
+        if obj.get("Label") != data["service_name"]:
+            raise _UninstallError("service_mismatch")
+        argv = obj.get("ProgramArguments", [])
+    else:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        commands = [line.partition("=")[2] for line in lines if line.startswith("ExecStart=")]
+        if len(commands) != 1:
+            raise _UninstallError("service_mismatch")
+        argv = shlex.split(commands[0])
+    if argv[2:3] != ["run"]:
+        raise _UninstallError("service_mismatch")
+    opts = dict(zip(argv[3::2], argv[4::2]))
+    if opts.get("--host") != data["host_id"] or opts.get("--install-id") != data["install_id"]:
+        raise _UninstallError("service_mismatch")
+    return opts
+
+
+def _service_command(cmd, code):
+    result = _run_child(cmd, timeout=30)
+    if result.returncode:
+        raise _UninstallError(code)
+    return result.stdout
+
+
+def _save_progress(data, **changes):
+    current = _read_manifest(data["host_id"])
+    if not current or current["install_id"] != data["install_id"]:
+        raise _UninstallError("install_mismatch")
+    _save_manifest(data, **changes)
+
+
+def _disable_service(data, self_uninstall):
+    kind, name = data["service_kind"], data["service_name"]
+    if kind == "windows_task":
+        _delete_task(data, self_uninstall)
+    elif kind == "launchd":
+        _service_args(data)
+        _service_command(["launchctl", "disable", _launch_target(name)], "disable_failed")
+    elif kind == "systemd_user":
+        _service_args(data)
+        # disable 默认隐式 reload，隔离检查通过前也要避免。
+        _service_command(["systemctl", "--user", "disable", name, "--no-reload"], "disable_failed")
+    _save_progress(data, uninstall_state="autostart_disabled")
+
+
+def _proc_group(pid):
+    lines = (Path("/proc") / str(pid) / "cgroup").read_text(encoding="utf-8").splitlines()
+    groups = [line[3:] for line in lines if line.startswith("0::/")]
+    if len(groups) != 1 or ".." in groups[0].split("/"):
+        raise _UninstallError("cgroup_unknown")
+    return groups[0]
+
+
+def _check_group_members(group, main_pid):
+    # 即使 worker.pid 已消失，训练或子控制组仍可能存活。只查本服务，不遍历系统进程。
+    folder = Path("/sys/fs/cgroup") / group.lstrip("/")
+    members = {int(s) for s in (folder / "cgroup.procs").read_text(encoding="utf-8").split()}
+    if members - {main_pid} or any(p.is_dir() for p in folder.iterdir()):
+        raise _UninstallError("cgroup_busy")
+    if main_pid and main_pid not in members:
+        raise _UninstallError("cgroup_unknown")
+
+
+def _systemd_group(data, *, removed=False):
+    name = data["service_name"]
+    output = _service_command(["systemctl", "--user", "show", name, "--all",
+                               "--property=MainPID,ControlGroup,FragmentPath,DropInPaths,KillMode"], "cgroup_unknown")
+    values = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+    path = str(_owned_paths(data["host_id"])["service"])
+    if removed:
+        # unit 已删除，刷新前 systemd 仍可能保留原路径。
+        if (values.get("MainPID") != "0" or values.get("ControlGroup") != ""
+                or values.get("FragmentPath") not in ("", path) or values.get("DropInPaths")):
+            raise _UninstallError("cgroup_unknown")
+        return 0, ""
+    if values.get("FragmentPath") != path or values.get("DropInPaths") or values.get("KillMode") != "process":
+        raise _UninstallError("service_mismatch")
+    return int(values["MainPID"]), values["ControlGroup"]
+
+
+def _check_isolation(data, opts, self_uninstall):
+    name = data["service_name"]
+    pid, group = _systemd_group(data)
+    own = _proc_group("self")
+    if pid and _proc_group(pid) != group:
+        raise _UninstallError("cgroup_unknown")
+    if self_uninstall and pid and (pid != os.getpid() or group != own):
+        raise _UninstallError("cgroup_unknown")
+    if group and (not group.endswith("/" + name) or ".." in group.split("/")):
+        raise _UninstallError("cgroup_unknown")
+    home = Path(opts.get("--worker-home") or os.path.join(opts["--data-root"], "labmon"))
+    _check_worker_group(home / "hosts" / data["host_id"] / "worker.pid", group or own)
+    if group:
+        _check_group_members(group, pid)
+    elif pid or own.endswith("/" + name):
+        raise _UninstallError("cgroup_unknown")
+    return pid
+
+
+def _check_worker_group(path, group):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode):
+        raise _UninstallError("cgroup_unknown")
+    worker = _read_pid_file(str(path))
+    if not worker:
+        raise _UninstallError("cgroup_unknown")
+    worker_group = _proc_group(worker)
+    if worker_group == group or worker_group.startswith(group + "/"):
+        raise _UninstallError("worker_same_cgroup")
+
+
+def _quiesce_systemd(data, self_uninstall):
+    opts = _service_args(data)
+    try:
+        pid = _check_isolation(data, opts, self_uninstall)
+    except (OSError, ValueError, KeyError):
+        raise _UninstallError("cgroup_unknown") from None
+    if pid and not self_uninstall:
+        if pid == os.getpid():
+            raise _UninstallError("cgroup_unknown")
+        _service_command(["systemctl", "--user", "stop", data["service_name"]], "stop_failed")
+
+
+def _clean_owned(data):
+    # 清单可能来自上一次中断。先核对整组，删除前再次核验，缺失文件按已清理处理。
+    for role in data["owned_files"]:
+        _owned_file(data, role)
+    for role in ("token", "backup", "source", "update", "pid", "lock", "launcher"):
+        if role in data["owned_files"]:
+            path = _owned_file(data, role)
+            if path:
+                path.unlink()
+
+
+def _finish_service(data, self_uninstall):
+    kind = data["service_kind"]
+    if kind == "launchd":
+        if self_uninstall:
+            raise _UninstallError("bootout_pending")
+        target = _launch_target(data["service_name"])
+        status = _run_child(["launchctl", "print", target], timeout=15)
+        # 113 表示服务未加载，可能从未启动或上次已完成 bootout。
+        if status.returncode != 113:
+            if status.returncode or data["install_id"] not in status.stdout.split():
+                raise _UninstallError("service_mismatch")
+            _service_command(["launchctl", "bootout", target], "bootout_failed")
+    elif kind == "systemd_user":
+        _service_command(["systemctl", "--user", "daemon-reload"], "reload_failed")
+    _save_progress(data, uninstall_state="completed", last_error_code=None, retry_at=0)
+
+
+def _uninstall_steps(data, self_uninstall):
+    kind = data["service_kind"]
+    resuming = data["uninstall_state"] == "files_cleaned"
+    if data["uninstall_state"] == "active":
+        _save_progress(data, uninstall_state="uninstalling")
+    if data["uninstall_state"] == "uninstalling":
+        _disable_service(data, self_uninstall)
+    elif kind == "windows_task":
+        _delete_task(data, self_uninstall)
+    if data["uninstall_state"] == "autostart_disabled":
+        if kind == "systemd_user":
+            _quiesce_systemd(data, self_uninstall)
+        _clean_owned(data)
+        _save_progress(data, uninstall_state="files_cleaned", last_error_code=None)
+    if kind in ("launchd", "systemd_user"):
+        service = _owned_file(data, "service")
+        if resuming and kind == "systemd_user":
+            # 崩溃前核实的进程归属已过期，恢复时不能沿用。
+            if service:
+                _quiesce_systemd(data, self_uninstall)
+            else:
+                _systemd_group(data, removed=True)
+        if service:
+            service.unlink()
+    _finish_service(data, self_uninstall)
+
+
+def _uninstall_failure(data, code):
+    count = data["retry_count"]
+    retry_at = 0
+    if code == "sharing_violation" and count < len(_UNINSTALL_DELAYS):
+        retry_at = time.time() + _UNINSTALL_DELAYS[count]
+    _save_progress(data, last_error_code=code, retry_at=retry_at)
+    hint = "请以管理员身份打开 PowerShell 后重试" if code == "task_permission" else "可用 uninstall 继续"
+    _log("Agent 卸载未完成（%s），%s" % (code, hint))
+    return 1
+
+
+def _uninstall_locked(data, self_uninstall, retry):
+    if data["uninstall_state"] == "completed":
+        return 0
+    if retry:
+        if (data["uninstall_state"] != "autostart_disabled" or data["last_error_code"] != "sharing_violation"
+                or not data["retry_at"] or data["retry_count"] >= len(_UNINSTALL_DELAYS)):
+            return 1
+        _save_progress(data, retry_count=data["retry_count"] + 1, retry_at=0)
+    try:
+        _uninstall_steps(data, self_uninstall)
+    except _UninstallError as exc:
+        if str(exc) == "install_mismatch":
+            raise
+        return _uninstall_failure(data, str(exc))
+    except OSError as exc:
+        locked = getattr(exc, "winerror", None) in (32, 33)
+        return _uninstall_failure(data, "sharing_violation" if locked else "file_error")
+    except (ValueError, subprocess.SubprocessError):
+        return _uninstall_failure(data, "service_error")
     return 0
+
+
+def _uninstall_service(args, *, self_uninstall=False, install_id=None, retry=False):
+    host = _validate_host_id(args.host)
+    try:
+        with _install_lock(host):
+            data = _read_manifest(host)
+            if data is None:
+                raise _UninstallError("manifest_missing")
+            if (self_uninstall or install_id is not None) and install_id != data["install_id"]:
+                raise _UninstallError("install_mismatch")
+            rc = _uninstall_locked(data, self_uninstall, retry)
+            if not retry and data["service_kind"] == "windows_task" and data["retry_at"]:
+                _start_cleanup_helper(data)
+    except (_UninstallError, OSError, subprocess.SubprocessError) as exc:
+        _log("Agent 卸载未完成（%s）" % (str(exc) if isinstance(exc, _UninstallError) else "file_error"))
+        return 1
+    if not rc and not self_uninstall:
+        print("[labmon-agent] 已卸载：%s" % host)
+    return rc
+
+
+def _start_cleanup_helper(data):
+    pid = os.getpid()
+    stamp = _win_proc_start(pid)
+    if not stamp:
+        return
+    # 固定程序经匿名管道交付，避免从待删目录重新加载代码或把清理路径交给子进程。
+    cmd = _controller_command(_CLEANUP_HELPER, __file__, data["host_id"], data["install_id"], pid, stamp)
+    source = _installed_source()
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            env=LabmonAgent._clean_child_env(), close_fds=True, **_no_window_kwargs())
+    with proc.stdin as stream:
+        stream.write(source)
+
+
+def _cleanup_after_exit(host, install_id, pid, stamp, *, sleep=time.sleep):
+    for delay in _UNINSTALL_DELAYS:
+        sleep(delay)
+        current = _win_proc_start(pid)
+        if current == stamp or (current is None and _pid_alive(pid)):
+            continue
+        try:
+            data = _read_manifest(host)
+            if not data or data["install_id"] != install_id or not data["retry_at"]:
+                return 1
+            if data["uninstall_state"] != "autostart_disabled" or data["last_error_code"] != "sharing_violation":
+                return 1
+        except (OSError, _UninstallError):
+            return 1
+        if not _uninstall_service(argparse.Namespace(host=host), self_uninstall=True, install_id=install_id, retry=True):
+            return 0
+    return 1
+
+
+def _resume_uninstall(host, install_id=None):
+    try:
+        if install_id:
+            # 等待安装或卸载释放锁，再核对当前代次。
+            with _install_lock(host):
+                data = _read_manifest(host)
+        else:
+            data = _read_manifest(host)
+        if install_id and (not data or data["install_id"] != install_id):
+            raise _UninstallError("install_mismatch")
+        if not data or data["uninstall_state"] == "active":
+            return False
+        if data["uninstall_state"] != "completed":
+            if not data.get("last_error_code") or 0 < data["retry_at"] <= time.time():
+                _uninstall_service(argparse.Namespace(host=host), self_uninstall=True,
+                                   install_id=data["install_id"], retry=bool(data["retry_at"]))
+            else:
+                _log("Agent 卸载待收尾，请运行 uninstall")
+    except (OSError, _UninstallError) as exc:
+        _log("Agent 安装身份不可用（%s）" % (str(exc) if isinstance(exc, _UninstallError) else "file_error"))
+    return True
 
 
 # 以下常驻专用定义在构建临时运行时时整体排除。
@@ -5902,6 +6444,10 @@ sys.modules[module.__name__] = module
 def load(source):
     exec(compile(source, module.__file__, 'exec'), vars(module))
 """
+_CLEANUP_HELPER = _LOAD_CONTROLLER + """
+load(sys.stdin.buffer.read())
+raise SystemExit(module._cleanup_after_exit(sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])))
+"""
 _CHECK_CONTROLLER = _LOAD_CONTROLLER + """
 import os, py_compile, tempfile
 with tempfile.TemporaryDirectory() as tmp:
@@ -5973,7 +6519,7 @@ def _safe_path(path):
         return
     if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
         raise PermissionError("更新路径不能经过链接")
-    if os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & 0o022):
+    if os.name != "nt" and (info.st_uid != os.geteuid() or info.st_mode & 0o022):
         raise PermissionError("更新路径权限不可信")
 
 
@@ -6081,11 +6627,37 @@ def _valid_ledger(state):
     return phase in ("committed", "backoff", "blocked")
 
 
+def _active_install(host, install_id):
+    data = _read_manifest(host)
+    if not data or data["install_id"] != install_id or data["uninstall_state"] != "active":
+        raise _UninstallError("install_mismatch")
+    return data
+
+
+@contextlib.contextmanager
+def _managed_write(host, install_id, *roles):
+    # 先锁后验代次，覆盖实际发布与登记。旧控制进程不能在重装或卸载后重建更新账本。
+    if not install_id:
+        yield
+        return
+    with _install_lock(host, nonblocking=True):
+        data = _active_install(host, install_id)
+        paths = _owned_paths(host)
+        for role in roles:
+            _checked_file(paths[role])
+        yield
+        for role in roles:
+            _record_file(data, role, paths[role], False)
+        _save_manifest(data)
+
+
 class _UpdateStore:
     """仅启动器持有。active_sha 始终指向最后一次确认的健康版本。"""
 
     def __init__(self, host):
         host = _validate_host_id(host)
+        self.host = host
+        self.install_id = None
         self.path = Path.home() / ".local/share/labmon/agent" / host / "labmon_agent.py"
         self.backup = self.path.with_suffix(".py.bak")
         self.ledger = Path(_agent_state_dir()) / ("agent-%s.update.json" % host)
@@ -6097,7 +6669,8 @@ class _UpdateStore:
 
     def save(self, phase, **fields):
         state = dict(self.state, phase=phase, last_transition_at=self.now(), **fields)
-        _publish_bytes(self.ledger, json.dumps(state, allow_nan=False).encode())
+        with _managed_write(self.host, self.install_id, "update"):
+            _publish_bytes(self.ledger, json.dumps(state, allow_nan=False).encode())
         self.state = state
 
     def recover(self, installed):
@@ -6106,7 +6679,8 @@ class _UpdateStore:
         for path in (self.ledger, self.path, self.backup):
             _safe_path(path)
         if not self.ledger.exists():
-            _publish_bytes(self.path, installed)
+            with _managed_write(self.host, self.install_id, "source"):
+                _publish_bytes(self.path, installed)
             self.save("committed", schema=1, active_sha=hashlib.sha256(installed).hexdigest(),
                       failures={}, switches=[])
         else:
@@ -6147,20 +6721,23 @@ class _UpdateStore:
         if len(data) != size:
             raise ValueError("源码长度不一致")
         old = self.state["active_sha"]
-        _publish_bytes(self.backup, _verified_bytes(self.path, old))
-        _verified_bytes(self.backup, old)
+        with _managed_write(self.host, self.install_id, "backup"):
+            _publish_bytes(self.backup, _verified_bytes(self.path, old))
+            _verified_bytes(self.backup, old)
         self.save("publishing", previous_sha=old, target_sha=sha, transaction_id=tx)
-        _replace_source(tmp, self.path)
-        if _verified_bytes(self.path, sha) != data:
-            raise ValueError("发布后源码不一致")
+        with _managed_write(self.host, self.install_id, "source"):
+            _replace_source(tmp, self.path)
+            if _verified_bytes(self.path, sha) != data:
+                raise ValueError("发布后源码不一致")
         self.save("preparing")
         return data
 
     def rollback(self, kind):
         if self.state["phase"] in _PENDING_PHASES:
             previous = self.state["active_sha"]
-            _publish_bytes(self.path, _verified_bytes(self.backup, previous))
-            _verified_bytes(self.path, previous)
+            with _managed_write(self.host, self.install_id, "source"):
+                _publish_bytes(self.path, _verified_bytes(self.backup, previous))
+                _verified_bytes(self.path, previous)
         if kind:
             self.fail(self.state["target_sha"], kind)
         else:
@@ -6465,10 +7042,11 @@ class _ControllerProcess:
 
 
 @contextlib.contextmanager
-def _instance(host, worker_home):
+def _instance(host, worker_home, install_id=None):
     host = _validate_host_id(host)
     Path(_agent_state_dir()).mkdir(mode=0o700, parents=True, exist_ok=True)
     lock = os.path.join(_agent_state_dir(), "agent-%s.lock" % host)
+    roles = ("pid", "lock") if install_id and not _checked_file(Path(lock)) else ("pid",)
     with _FileLock(lock, nonblocking=True):
         pid, started = os.getpid(), time.time()
         pid_file, stop_file = _pid_file_path(host), _stop_file_path(host)
@@ -6477,15 +7055,17 @@ def _instance(host, worker_home):
             stamp = _win_proc_start(pid, worker_home)
             if stamp is not None:
                 info["proc_start"] = stamp
-        _write_atomic(pid_file, json.dumps(info))
+        with _managed_write(host, install_id, *roles):
+            _write_atomic(pid_file, json.dumps(info))
+            pid_identity = os.lstat(pid_file)
         try:
             yield stop_file, pid, started
         finally:
             with contextlib.suppress(OSError):
-                if _read_pid_file(pid_file) == pid:
+                if os.path.samestat(pid_identity, os.lstat(pid_file)) and _read_pid_file(pid_file) == pid:
                     os.unlink(pid_file)
-            with contextlib.suppress(OSError):
-                if _stop_file_matches(stop_file, pid, started):
+            with contextlib.suppress(OSError, _UninstallError):
+                if _checked_file(Path(stop_file)) and _read_pid_file(stop_file) == pid:
                     os.unlink(stop_file)
 
 
@@ -6504,6 +7084,10 @@ class _AgentSupervisor:
         self.host = _validate_host_id(config["host_id"])
         self.worker_home = config.get("worker_home") or os.path.join(_expand(config.get("data_root", DEFAULT_DATA_ROOT)), "labmon")
         self.store = _UpdateStore(self.host)
+        self.install_id = None
+        self.uninstalling = False
+        self.self_uninstall = False
+        self.manifest_version = None
         self.enabled = _update_enabled()
         self.stop = threading.Event()
         keys = ("urls", "token", "ca_path", "token_file", "tls_server_name")
@@ -6514,7 +7098,25 @@ class _AgentSupervisor:
         self.guard_start = time.monotonic()
         self.guard = [None]
 
+    def _begin_uninstall(self):
+        """只接受本机已绑定的安装。由 run 在控制进程、PID 和实例锁释放后收尾。"""
+        with _install_lock(self.host):
+            data = _active_install(self.host, self.install_id)
+            _save_manifest(data, uninstall_state="uninstalling")
+        self.uninstalling = self.self_uninstall = True
+        self.stop.set()
+
     def _stopping(self):
+        if self.install_id and not self.uninstalling:
+            try:
+                info = _manifest_path(self.host).lstat()
+                version = info.st_ino, info.st_mtime_ns, info.st_size
+                if version != self.manifest_version:
+                    _active_install(self.host, self.install_id)
+                    self.manifest_version = version
+            except (OSError, _UninstallError):
+                self.uninstalling = True
+                self.stop.set()
         if self.stop.is_set():
             return True
         if (_stop_file_matches(*self.owner)
@@ -6535,6 +7137,8 @@ class _AgentSupervisor:
         self._launch()
 
     def _launch(self, state=None):
+        if self.install_id and self._stopping():
+            raise _Deferred
         proc = _ControllerProcess(self.source, self.path, os.urandom(16).hex(), self.config, self.enabled)
         try:
             proc.expect("READY", 10, self._stopping)
@@ -6607,6 +7211,8 @@ class _AgentSupervisor:
             state = candidate.state
         phase = self.store.state["phase"]
         if self._stopping():
+            if self.uninstalling:
+                return
             kind = None
         try:
             if phase in _PENDING_PHASES:
@@ -6659,7 +7265,12 @@ class _AgentSupervisor:
             self._update(offer)
 
     def run(self):
-        with _instance(self.host, self.worker_home) as self.owner:
+        if _resume_uninstall(self.host, self.install_id):
+            return AGENT_UNINSTALLED_EXIT_CODE
+        data = _read_manifest(self.host)
+        if data:
+            self.install_id = self.store.install_id = data["install_id"]
+        with _instance(self.host, self.worker_home, self.install_id) as self.owner:
             try:
                 self._start()
                 while not self._stopping():
@@ -6673,7 +7284,9 @@ class _AgentSupervisor:
             finally:
                 if self.current:
                     self.current.close()
-        return 0
+        if self.self_uninstall:
+            _uninstall_service(argparse.Namespace(host=self.host), self_uninstall=True, install_id=self.install_id)
+        return AGENT_UNINSTALLED_EXIT_CODE if self.uninstalling else 0
 
 
 def _register_resident(sub):
@@ -6695,6 +7308,7 @@ def _register_resident(sub):
         p.add_argument("--interval", type=int, default=DEFAULT_INTERVAL, help="状态同步间隔秒数（缺省 15）")
         p.add_argument("--log-file", default=None, help="可选日志落盘文件路径（超 5 MiB 自动单份轮转，Windows 无窗模式自动启用）")
         if name == "run":
+            p.add_argument("--install-id", help=argparse.SUPPRESS)
             p.add_argument("--once", action="store_true", help="仅同步一次并退出（用于连通测试）")
         elif name == "install":
             p.add_argument("--at-startup", action="store_true", help="仅 Windows：注册当前用户 S4U 开机自启任务（无人登录也可自启，需以管理员身份运行）")
@@ -6805,6 +7419,8 @@ def main(argv: Optional[List[str]] = None, *, ephemeral_cls=EphemeralAgent) -> i
         _configure_log_file(args.log_file)
     try:
         args.host = _validate_host_id(args.host)
+        if _resume_uninstall(args.host, args.install_id):
+            return AGENT_UNINSTALLED_EXIT_CODE
         tok = _resolve_token(args.token, args.token_file, args.host)
         # 解析令牌后立即从本进程环境抹除，确保后续任何 worker/探针/实验子进程都不可能继承凭据
         os.environ.pop("LABMON_AGENT_TOKEN", None)
@@ -6825,6 +7441,7 @@ def main(argv: Optional[List[str]] = None, *, ephemeral_cls=EphemeralAgent) -> i
             return 0 if ok else (2 if code == 401 else 1)
 
         supervisor = _AgentSupervisor(config)
+        supervisor.install_id = args.install_id
 
         def _on_sig(_signum, _frame):
             supervisor.stop.set()

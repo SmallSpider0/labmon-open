@@ -2484,6 +2484,21 @@ class AgentChildTest(SmallTest):
             ag._host_cfg["python"] = str(pyw)
             self.assertEqual(ag._effective_python(), str(py))
 
+    def test_win_cmd_timeout_kills_only_direct_child(self):
+        for platform in ("nt", "posix"):
+            with self.subTest(platform=platform), mock.patch.object(os, "name", platform), \
+                    mock.patch.object(LA.subprocess, "Popen") as spawn, \
+                    mock.patch.object(LA.subprocess, "run") as cleanup, \
+                    mock.patch.object(os, "killpg", create=True) as killpg:
+                proc = spawn.return_value.__enter__.return_value
+                proc.communicate.side_effect = LA.subprocess.TimeoutExpired(["whoami"], 1)
+                with self.assertRaises(LA.subprocess.TimeoutExpired):
+                    LA._run_win_cmd(["whoami"], timeout=1)
+                cleanup.assert_not_called()
+                killpg.assert_not_called()
+                proc.kill.assert_called_once_with()
+                proc.wait.assert_called_once_with()
+
     def test_timeout_kills_tree_and_waits(self):
         for platform, fallback in (("posix", False), ("nt", False), ("nt", True)):
             with self.subTest(platform=platform, fallback=fallback), mock.patch.object(os, "name", platform), \
@@ -4131,6 +4146,10 @@ class AgentSyncIncrementalHashTest(LargeTest):
 class TestWindowsAgentInstallAndLog(LargeTest):
     """Issue #828：原生 Windows Task Scheduler 无弹窗安装/卸载、跨 labmon update 稳定入口、全平台 --python/--worker-home 透传与 --log-file 轮转。"""
 
+    def setUp(self):
+        # 模拟任务管理器时，文件锁仍使用宿主平台。
+        self.enterContext(mock.patch.dict(os.environ, LABMON_OS=os.name))
+
     def test_all_platforms_install_passes_python_and_worker_home(self):
         """全平台修复：macOS / Linux / Windows _install_service() 均透传 --worker-home 与 --python。"""
         import argparse
@@ -4599,6 +4618,21 @@ class TestWindowsAgentInstallAndLog(LargeTest):
                         self.assertIn(results[-1][2] or results[-1][1], message)
                         self.assertIn("请以管理员身份打开 PowerShell 后重试", message)
 
+    def _managed_task(self, host):
+        data = LA._new_manifest(host)
+        paths = LA._owned_paths(host)
+        for role in ("pid", "token", "launcher"):
+            if paths[role].exists():
+                LA._record_file(data, role, paths[role], True)
+        sid = "S-1-5-21-1001"
+        argv = [str(paths["launcher"]), "run", "--host", host, "--install-id", data["install_id"]]
+        xml = LA._build_win_task_xml(host, "python", argv, "work", user_id=sid)
+        data["owner"] = LA.hashlib.sha256(sid.encode()).hexdigest()
+        data["task_identity"] = LA._task_identity(xml, sid, data["install_id"], data["service_name"])
+        LA._save_manifest(data)
+        self.enterContext(mock.patch.object(LA, "_win_current_user", return_value=(None, sid)))
+        return xml
+
     def test_win_uninstall_only_skips_missing_task(self):
         import argparse
         import io
@@ -4614,13 +4648,15 @@ class TestWindowsAgentInstallAndLog(LargeTest):
                       mock.patch.object(LA, "_win_task", return_value=(1, "", detail)),
                       mock.patch.object(sys, "stdout", new_callable=io.StringIO) as output,
                       mock.patch.object(LA, "_log") as log):
+                    self._managed_task("win-rm")
                     self.assertEqual(LA._uninstall_service(argparse.Namespace(host="win-rm")), 0 if missing else 1)
                 self.assertEqual("跳过" in output.getvalue(), missing)
                 self.assertEqual(token.exists(), not missing)
                 self.assertEqual(launcher.exists(), not missing)
                 if not missing:
                     message = log.call_args.args[0]
-                    self.assertIn(detail, message)
+                    self.assertIn(detail, LA._win_task_error("注销失败", 1, "", detail))
+                    self.assertIn("task_query_failed" if detail == "服务不可用" else "task_permission", message)
                     self.assertEqual("管理员身份打开 PowerShell" in message, detail != "服务不可用")
 
     def test_win_uninstall_stops_process_before_delete_and_cleans_files(self):
@@ -4644,6 +4680,10 @@ class TestWindowsAgentInstallAndLog(LargeTest):
 
             def fake_run(argv, **kw):
                 calls.append(list(argv))
+                if "/Query" in argv:
+                    if any("/Delete" in call for call in calls):
+                        return subprocess.CompletedProcess(argv, 1, "", "0x80070002")
+                    return subprocess.CompletedProcess(argv, 0, xml, "")
                 return subprocess.CompletedProcess(argv, 0, "", "")
 
             # 模拟已核验属于该 Agent 的进程未在宽限期内自停，验证顺序：schtasks /End -> taskkill /PID (无 /T) -> schtasks /Delete
@@ -4656,14 +4696,17 @@ class TestWindowsAgentInstallAndLog(LargeTest):
                     mock.patch.object(LA.time, "sleep", return_value=None), \
                     mock.patch.object(LA, "_run_child", side_effect=fake_run), \
                     mock.patch.object(LA, "_stop_win_agent", lambda hid, tn, **kw: orig_stop(hid, tn, wait_s=0.0, **kw)):
+                xml = self._managed_task("win-rm")
                 rc = LA._uninstall_service(argparse.Namespace(host="win-rm"))
             self.assertEqual(rc, 0)
             self.assertEqual(
                 calls,
                 [
+                    ["schtasks", "/Query", "/TN", "labmon-agent-win-rm", "/XML"],
                     ["schtasks", "/End", "/TN", "labmon-agent-win-rm"],
                     ["taskkill", "/PID", "43210", "/F"],
                     ["schtasks", "/Delete", "/TN", "labmon-agent-win-rm", "/F"],
+                    ["schtasks", "/Query", "/TN", "labmon-agent-win-rm", "/XML"],
                 ],
             )
             self.assertFalse(tok_file.exists())
@@ -4713,7 +4756,6 @@ class TestWindowsAgentInstallAndLog(LargeTest):
         """P1 回归：强杀前必须核实进程创建时间与命令行身份；PID 复用、其他程序或陈旧无元数据记录绝不 taskkill，仅清理残留文件。"""
         import argparse
         import subprocess
-
         with tempfile.TemporaryDirectory() as td:
             d = Path(td).resolve()
             win_home = d / "home"
@@ -4764,7 +4806,9 @@ class TestWindowsAgentInstallAndLog(LargeTest):
                             mock.patch.object(LA, "_win_proc_cmdline", return_value=cmdline), \
                             mock.patch.object(LA, "_run_child", side_effect=fake_run), \
                             mock.patch.object(LA, "_stop_win_agent", lambda hid, tn, **kw: orig_stop(hid, tn, wait_s=0.0, **kw)):
-                        rc = LA._uninstall_service(argparse.Namespace(host="win-safe"))
+                        self._managed_task("win-safe")
+                        with mock.patch.object(LA, "_query_task", side_effect=[True, False]):
+                            rc = LA._uninstall_service(argparse.Namespace(host="win-safe"))
                     self.assertEqual(rc, 0)
                     self.assertFalse(any(c and c[0] == "taskkill" for c in calls), f"{label} 不应触发 taskkill，实际：{calls}")
                     self.assertFalse(pid_file.exists(), f"{label} 应清理陈旧 pid 文件")

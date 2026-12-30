@@ -393,7 +393,7 @@
 ### 198. 出站 HTTPS Agent 通道、两级哈希增量同步与防卡顿软上限
 
 - **安装**：`agent.start_guide` 生成 CLI 与下载命令；`labmon agent` 透传 `labmon_agent.main`，隔离安装时 POSIX 用固定软链、Windows 用稳定启动器。
-- [自动更新](../deploy.md#常驻-agent-自动更新)只交接常驻控制进程，保留 worker 与实验。
+- `_install_service` 按主机生成安装清单。手动与自身[卸载](../deploy.md#常驻-agent-卸载)共用 `_uninstall_service`。`_AgentSupervisor` 先检查卸载进度，再恢复[自动更新](../deploy.md#常驻-agent-自动更新)。
 - **子命令**：`labmon_agent._prefer_console_python` 为 Windows 子命令选 `python.exe`（常驻用 `pythonw.exe`），`_run_child` 隔离 stdin、无窗执行并清理超时进程树。
 
 - **唯一实现（全量）**：`config.TRANSPORT_MODES` / `host_transport` / `is_agent` / `share_host`；增量哈希 `worker/pure.py` `sync_content_hash` / `probe_queue_hashes` / `probe_hashes` / `build_probe_delta` / `merge_probe_delta`；服务端 `agent.py`（`TOKEN_PREFIX`、`AGENT_STALE_S`、`ALLOWED_OPS`、`issue_token`、`revoke_token`、`token_info`、`auth`、`sync`、`sync_wakes`、`poll`、`ack`、`bundle`、`agent_source`、`dispatch`、`fetch_overview`、`probe_for_project`、`project_init`、`override_one`、`clear_overrides`、`clear_stopped`、`reset_hist`、`stop_managed_worker`、`worker_run_out`、`start_guide`）；路由 `serve.AGENT`、`/api/agent/*`；客户端 `labmon/labmon_agent.py`（`LabmonAgent`、`_AgentSupervisor`、`_run_agent_controller`、`_UpdateStore`）；防卡顿软上限 `worker/sched.py`（`mem_quota_gb`、`vram_quota_gb`）
