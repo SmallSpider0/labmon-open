@@ -10,6 +10,8 @@ import sys
 import threading
 import urllib.parse
 
+from .colab_pool.card_lifecycle import recovery_protected
+
 
 class PollConnection:
     def __init__(self):
@@ -127,10 +129,6 @@ class SleepInhibitor:
 
 
 OFFLINE_STOP_S = 3600
-
-
-def recovery_protected(*records):
-    return any(item.get("recovery_keep") or item.get("recovery") for item in records)
 
 
 def stop_lease_matches(local, payload, status, keys):

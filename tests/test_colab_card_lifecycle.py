@@ -2,6 +2,7 @@
 import ast
 from pathlib import Path
 
+from labmon import colab_host_guard, colab_vm_guard
 from labmon.colab_pool import card_lifecycle as lifecycle, schedule
 from tests import _repo_scan
 from tests.sizes import SmallTest
@@ -42,6 +43,16 @@ def _hold_values(tree):
 
 
 class Lifecycle(SmallTest):
+    def test_recovery_protection_is_shared(self):
+        protected = lifecycle.recovery_protected
+        self.assertIs(protected, colab_host_guard.recovery_protected)
+        self.assertIs(protected, colab_vm_guard.recovery_protected)
+        self.assertFalse(protected({"recovery": {}}, {"recovery_keep": False}))
+        for record in ({"recovery": {"phase": "handoff_pending"}}, {"recovery_keep": "attempt"}):
+            self.assertTrue(protected(record))
+            self.assertTrue(protected({}, record))
+            self.assertTrue(protected(record, {}))
+
     def test_recovery_never_grants_idle_stop(self):
         for flag in ("recovery", "recovery_keep"):
             card = dict(state="warm_idle", idle_since=1, **{flag: True})

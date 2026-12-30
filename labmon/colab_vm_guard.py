@@ -26,6 +26,11 @@ RECOVERY_KEYS = (*DRIVE_KEYS, "host_id", "session_name", "endpoint", "project", 
 RECOVERY_REQUEST = (*RECOVERY_KEYS, "recovery_op_id", "generation")
 
 
+def recovery_protected(*records):
+    """任一记录仍在恢复或要求保卡时，禁止释卡。"""
+    return any(record.get("recovery") or record.get("recovery_keep") for record in records)
+
+
 @contextlib.contextmanager
 def locked(root):
     import fcntl
@@ -280,7 +285,7 @@ def decide_release(state, evidence, *, now_mono, immediate=False):
     for key in ("guard_reason", "rescue_started", "delivery_expired", "takeover_until", "progress_until", "progress_action", "drive_error"):
         state.pop(key, None)
     # 计算结束不代表已清理，只有供给端持许可终检时才可认领。
-    return not (state.get("recovery") or state.get("recovery_keep")) and immediate and evidence[1] in ("confirmed", "not_required")
+    return not recovery_protected(state) and immediate and evidence[1] in ("confirmed", "not_required")
 
 
 def control_age(state, now):
@@ -296,7 +301,7 @@ def claim_release(root, expected, *, now_mono, inspect=inspect_attempt, immediat
             return False
         if offline_s is not None and control_age(state, now_mono) < offline_s:
             return False
-        ready = immediate and not any(state.get(k) for k in ("rescue_owner", "recovery", "recovery_keep"))
+        ready = immediate and not state.get("rescue_owner") and not recovery_protected(state)
         changed = False
         for slot in guard_slots(state):
             before = dict(slot, stop_groups=list(slot.get("stop_groups", []))) if "stop_groups" in slot else slot.copy()
@@ -639,7 +644,7 @@ def guarded_class(base, root):
                 vm = state
                 aid = p.get("attempt_id")
                 if op == "pool_lease_reset":
-                    if (vm.get("recovery_keep") or vm.get("rescue_owner")) and p.get("release"):
+                    if (recovery_protected(vm) or vm.get("rescue_owner")) and p.get("release"):
                         return {"ok": False, "rc": 2, "error": "实例保留未确认结果，禁止释卡"}
                     state = guard_slot(vm, aid)
                     old = self._active_slots.get(aid) or self._completed_slots.get(aid) or self._last_lease_identity or {}

@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from ..colab_vm_guard import RESULT_RESCUE_HARD_S
+from ..colab_vm_guard import RESULT_RESCUE_HARD_S, recovery_protected
 
 
 @dataclass(frozen=True)
@@ -58,10 +58,6 @@ def recovery_candidate(card):
     return (bool(held or handoff)
             and card.get("guard_version") == 1 and not stopping(card, dispatch=False)
             and not any(card.get(k) for k in blocked))
-
-
-def recovery_protected(card):
-    return bool(card.get("recovery") or card.get("recovery_keep"))
 
 
 def allows_evidence(card, event):
