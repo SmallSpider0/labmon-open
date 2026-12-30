@@ -1365,6 +1365,13 @@ def push_host_users(per_host: dict[str, list[str]], per_user: dict[str, list[str
                 _notify_group(current, cat, to=[acc["name"]])
 
 
+def _maintain_agent_deletions() -> None:
+    try:
+        EH.maintain_agent_deletions()
+    except (OSError, ConfigError, U.Denied) as exc:
+        log(f"Agent 删除事务尚未收敛，下一轮重试（{type(exc).__name__}）")
+
+
 class Fleet:
     """组内服务器：一个线程每分钟最多只读探一台（见 fleet.py），与全局页的采集分开，免得 ssh 慢拖住全局页。"""
 
@@ -1397,6 +1404,7 @@ class Fleet:
                     log(f"组内服务器：已关机的这轮没删成登记（下一轮再试）：{e!r}")
             msgs = F.tick(force=force, busy=FO.busy(), groups=groups, per_user=per_user)
         if LS.primary():
+            _maintain_agent_deletions()
             try:
                 CLP.colab_grab_tick()
             except Exception as exc:
@@ -2145,7 +2153,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 return AG.auth(self.headers, sync_only=path == "/api/agent/sync")
             except U.Denied as x:
-                self._json(x.code, {"error": x.msg})
+                self._agent_denied(path, x)
                 return False
         # 供给端仅可额外下载 wheel。普通用户仍按原 read 权限鉴权。
         provider_wheel = (self.command == "GET" and path == "/api/client/wheel"
@@ -3279,6 +3287,24 @@ class Handler(BaseHTTPRequestHandler):
         log(f"备份由 {who.name} 取走：{name}，{len(data) // 1024} KiB")
         return self._send(200, data, "application/gzip", extra={"Content-Disposition": f'attachment; filename="{name}"'})
 
+    def _agent_denied(self, path: str, error: U.Denied) -> None:
+        """吊销令牌只可取回执或确认同一删除。始终结束请求，不向业务路由返回身份。"""
+        routes = ("/api/agent/poll", "/api/agent/sync", "/api/agent/bundle", "/api/agent/ack")
+        if (error.code == 401 and not isinstance(error, AG.AgentAuthUnavailable)
+                and path in routes and self.headers.get("X-Labmon-Agent-Revocation") == "1"):
+            completion = None
+            if path == "/api/agent/ack":
+                body = self._body()
+                if body is None:
+                    return
+                if "code" in body or "deletion_id" in body:
+                    completion = body
+            result = AG.revocation_response(self.headers, completion)
+            if result:
+                return self._json(*result)
+            return self._json(401, {"error": "Agent 令牌无效或已吊销"})
+        return self._json(error.code, {"error": error.msg})
+
     def _get_agent_poll(self, who: AG.AgentIdent, path: str) -> None:
         if self.board.shutdown_ev.is_set():
             return self._json(503, {"error": "看板服务正在重启，请稍后重试", "shutting_down": True})
@@ -3297,10 +3323,10 @@ class Handler(BaseHTTPRequestHandler):
                 timeout=timeout,
                 since_put_sig=(qs.get("put_sig") or "").strip(),
                 stop_ev=self.board.shutdown_ev,
-                instance_id=who.instance_id,
+                instance_id=who.instance_id, token_hash=who.token_hash,
             )
         except U.Denied as x:
-            return self._json(x.code, {"error": x.msg})
+            return self._agent_denied(path, x)
         except ConfigError as x:
             return self._json(409, {"error": str(x), "standby": True})
         if out.get("shutting_down") or self.board.shutdown_ev.is_set():
@@ -3961,7 +3987,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         hid = unquote(em[1])
         try:
-            out = EH.remove_external(hid, who, force=bool(body.get("force")))
+            out = EH.remove_external(hid, who, force=_queue_bool(body, "force"))
         except U.Denied as x:
             return self._json(x.code, {"error": x.msg, **x.extra})
         except ConfigError as x:
@@ -4333,7 +4359,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, res)
 
     def _api_agent_ack(self, act: str, body: dict, who: AG.AgentIdent) -> None:
-        return self._json(200, AG.ack(who.host_id, body, instance_id=who.instance_id))
+        return self._json(200, AG.ack(who.host_id, body, instance_id=who.instance_id, token_hash=who.token_hash))
 
     def _api_hosts_external_add(self, act: str, body: dict, who: U.Ident) -> None:
         self._guard_new_host_id(body, who)
@@ -6172,6 +6198,8 @@ def serve(port: int, interval: int | None = None, public_port: int | None = None
         log(f"看板服务没起来：内网入口 {conf['lan_bind']}:{port}{f' 或公网入口 127.0.0.1:{public_port}' if public_port else ''} 用不了（端口占着，或证书读不了）：{e}")
         return 2
     role = LS.tick()                                  # 先定一次主备再起各线程（#163）：本机标记是主、租约其实在别的看板服务手里时，不先动组内服务器与项目
+    if role == "primary":
+        _maintain_agent_deletions()
     srv.sync()
     projects = list(srv.projects.values())
     srv.overview.start("overview")

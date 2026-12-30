@@ -61,7 +61,7 @@ def _local_only(rel: str) -> bool:
     path = Path(rel)
     if path.parent not in (Path("."), Path("overview")):
         return False
-    return (path.as_posix() in ("overview/snapshot.owner.json", "overview/.snapshot.json.tmp")
+    return (path.as_posix() in ("agent_revocation.key", "overview/snapshot.owner.json", "overview/.snapshot.json.tmp")
             or path.name.endswith(".lock")
             or re.fullmatch(r"\..+\.[0-9a-f]{8}\.tmp", path.name) is not None)  # state.write_atomic
 

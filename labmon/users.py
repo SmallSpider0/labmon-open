@@ -1517,6 +1517,7 @@ def remove(name: str, by: str, *, stop_fn=None) -> str:
             raise Denied(409, blk)
         auto_hosts = [host_defaults(h) for h in user_hosts() if CP.host_caps(h).source == "member" and k.lower() in host_users(h)]
         from . import exthost as EH
+        # /api/users/* 允许备用写。级联涉及常驻 Agent 时共用删机入口先拒绝，账号及授权保持原样。
         EH.cleanup_user_private_hosts(k, by)
         from .service import set_user_push
         set_host_users(k, [], by, removing=True)
