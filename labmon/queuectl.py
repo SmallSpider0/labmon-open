@@ -1267,11 +1267,22 @@ def _read_queue_groups(who: U.Ident | None, project: str, found: list[dict], sna
         groups.setdefault(gkey, []).append(it)
 
     joint_views = {}
+    moves = {}
     allowed_hosts = allowed_pools = None
     if any(it.get("joint") for it in found):
         allowed_hosts = U.access(who, snap).hosts if who and who.role != "admin" else None
         allowed_pools = set(PO.user_pools(who)) if who else None
         joint_views = JT.views(allowed_pools, lang=who.lang if who else "zh-CN")
+        from .worker.runtime import migration_view
+        for entry in (snap or {}).get("hosts") or ():
+            st = entry.get("status") or {}
+            for lane in st.get("todo") or ():
+                if lane.get("project") == project and lane.get("joint"):
+                    for name, move in (lane.get("migrations") or {}).items():
+                        moves[lane["joint"], name, "pending"] = migration_view(move, allowed_pools)
+            for job in st.get("running") or ():
+                if job.get("project") == project and job.get("joint") and job.get("migration"):
+                    moves[job["joint"], job["name"], "running"] = migration_view(job["migration"], allowed_pools)
     queues_out: list[dict] = []
     for _gk, items in groups.items():
         rep = items[0]
@@ -1292,6 +1303,9 @@ def _read_queue_groups(who: U.Ident | None, project: str, found: list[dict], sna
                 rows.append({"name": row["name"], "status": st, "line": row["line"],
                              **({"host": row["host"]} if st == "running" and row.get("host")
                                 and (not it.get("joint") or allowed_hosts is None or row["host"] in allowed_hosts) else {})})
+                move = moves.get((it.get("joint_id"), row["name"], st))
+                if move:
+                    rows[-1]["migration"] = move
                 if it.get("joint") and row.get("pending_start"):
                     rows[-1]["pending_start"] = True
                 if (it.get("joint") and st == "running" and row.get("exec_pool")
@@ -1349,6 +1363,9 @@ def _format_ls_queues(project: str, queues_out: list[dict], *, show_all: bool = 
                 line = r["line"] if full else clip_line(r["line"], 160)
                 status = i18n.t("cli.joint_pending_start", lang) if r.get("pending_start") else r["status"]
                 lines_out.append(f"  [{status}{at}] {line}")
+                if r.get("migration"):
+                    from .worker.runtime import migration_message
+                    lines_out.append("    " + migration_message(r["name"], r["migration"]))
     return {"ok": True, "project": project, "queues": queues_out, "out": "\n".join(lines_out) + "\n"}
 
 

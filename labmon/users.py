@@ -3366,6 +3366,9 @@ def _clean_pool_refs(row: dict, vis_pools) -> dict:
     """本人清单在撤权后仍可能出现在主机快照。只保留共享标志，去掉无权限的池标识。"""
     if vis_pools is None:
         return row
+    if row.get("migration"):
+        from .worker.runtime import migration_view
+        row = dict(row, migration=migration_view(row["migration"], vis_pools))
     if row.get("joint"):
         row = {k: v for k, v in row.items() if k not in ("pools", "hosts", "joint_scope", "plan_meta", "fences",
                                                           "joint_fences", "hold_key", "candidates", "allowed_pools")}
@@ -3409,7 +3412,7 @@ def _clean_restricted_jobs(nst: dict, st: dict, own_set: set, own_run_names: set
                 own_qs.append(q)
         nst["queues"] = own_qs
     if isinstance(st.get("todo"), list):
-        nst["todo"] = [_clean_pool_refs(_clean_dependencies({k: v for k, v in t.items() if k not in ("admission", "admit_overrun_min")}, own_set), vis_pools) for t in st["todo"]
+        nst["todo"] = [_clean_pool_refs(_clean_dependencies({k: v for k, v in t.items() if k not in ("admission", "admit_overrun_min", "migrations")}, own_set), vis_pools) for t in st["todo"]
                        if isinstance(t, dict) and t.get("project") in own_set]
     if isinstance(st.get("plan"), dict):
         lanes = []
@@ -3510,7 +3513,7 @@ def _clean_admin_status(nst: dict, st: dict, own_set: set, raw_run: list, raw_ex
                 all_qs.append(q)
         nst["queues"] = all_qs
     if isinstance(st.get("todo"), list):
-        nst["todo"] = [{k: v for k, v in t.items() if k not in ("admission", "admit_overrun_min")} for t in st["todo"] if isinstance(t, dict)]
+        nst["todo"] = [{k: v for k, v in t.items() if k not in ("admission", "admit_overrun_min", "migrations")} for t in st["todo"] if isinstance(t, dict)]
     if isinstance(st.get("plan"), dict):
         nst["plan"] = dict(st["plan"])
     if isinstance(st.get("voided"), list):
@@ -5206,6 +5209,9 @@ def project_joint_view(snap: dict, viewer: Ident, hidden: set[str]) -> dict:
             if isinstance(job.get("plan"), dict):
                 job["plan"] = _clean_waiting_row(job["plan"], {snap.get("id")}, vis_hosts=hosts, vis_pools=visible)
         if visible is not None:
+            if job.get("migration"):
+                from .worker.runtime import migration_view
+                job["migration"] = migration_view(job["migration"], visible)
             for key in ("exec_pool", "wait_pool", "pool_id"):
                 if job.get(key) not in visible:
                     job.pop(key, None)

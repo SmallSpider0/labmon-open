@@ -33,7 +33,7 @@ def load_board_hist_resets(now: float | None = None) -> list[dict]:
 HIST_ROW_KEYS = ("overrun_triggered", "timeout_kind", "min", "ram_peak", "vram_peak", "vram_card_peak", "cores_peak", "oom")    # 用量行带了其中之一才转送（估时与资源峰值要用，#889 补 vram_card_peak）
 
 
-def lane_admission(entries: dict, consumers, project: str, root: str, jobs: str, *, overruns: dict | None = None, canaries: dict | None = None) -> dict:
+def lane_admission(entries: dict, consumers, project: str, root: str, jobs: str, *, overruns: dict | None = None, canaries: dict | None = None, migrations: dict | None = None, joint: str | None = None) -> dict:
     """使用同一清单已采集的准入证据，避免为读接口查远端。"""
     from .worker.pure import same_list
     result: dict = {}
@@ -48,9 +48,12 @@ def lane_admission(entries: dict, consumers, project: str, root: str, jobs: str,
         for ln in st.get("todo") or ():
             if (ln.get("project") == project and ln.get("root") and ln.get("queue")
                     and same_list({"root": ln["root"], "jobs": ln["queue"]}, root, jobs)):
+                if migrations is not None and joint and ln.get("joint") == joint:
+                    migrations.update(ln.get("migrations") or {})
                 if overruns is not None:
                     for name, minutes in (ln.get("admit_overrun_min") or {}).items():
                         overruns[name] = max(overruns.get(name, 0), minutes)
+                        result[name] = max(result.get(name) or 0, minutes)
                 for name, minutes in (ln.get("admission") or {}).items():
                     result[name] = max(result.get(name) or 0, minutes or 0) or None
     return result

@@ -108,6 +108,9 @@ class CapsRatchetTest(SmallTest):
         self.assertEqual(pure.JOB_GUARD_CAP, "jobguard1")
         self.assertIn(pure.JOB_GUARD_CAP, common.CAPS)
         self.assertIn("pool_job_limit", caps.FEATURE_NEEDS)
+        self.assertEqual(pure.MIGRATE_CAP, "jobmigrate1")
+        self.assertIn(pure.MIGRATE_CAP, common.CAPS)
+        self.assertIn("pool_auto_migrate", caps.FEATURE_NEEDS)
 
     def test_scratch_protocol(self):
         from labmon import caps

@@ -122,11 +122,12 @@ SCRATCH_INVALID = "scratch= 只能写一次，值须为非负整数或小数（G
 SCRATCH_UPGRADE = "请先将所有执行主机的 worker 升级到支持 scratch= 的版本并等待状态同步"
 JOB_LIMIT_CAP = "joblimit1"
 JOB_GUARD_CAP = "jobguard1"
+MIGRATE_CAP = "jobmigrate1"
 FROZEN_LIMITS = ("timeout_min", "pool_max_job_min")
 RUNTIME_FIELDS = ("fail_reason", "timeout_kind", "equiv_run_min", "equiv_run_s", "mono_elapsed",
-                  "overrun_triggered", "overrun_at", *FROZEN_LIMITS)
+                  "overrun_triggered", "overrun_at", "migration", *FROZEN_LIMITS)
 CANARY_WAIT = "job_canary_wait"
-OVERRUN_WHY = "同类任务等效运行已达本池上限，本池暂停放行后续同类。联合清单可由其他合规池接手。"
+OVERRUN_WHY = "同类任务实跑或稳定外推超限，本池暂停放行后续同类。联合清单可由其他合规池接手。"
 
 
 HIST_N = 5
@@ -1884,10 +1885,18 @@ def add_admit_sample(groups, h):
     minutes = h.get("min")
     if overrun:
         limit, m = h.get("pool_max_job_min"), h.get("equiv_run_min")
-        if not (_fin(limit) and limit > 0 and _fin(m) and m >= limit):
+        if not (_fin(limit) and limit > 0 and _fin(m)):
             return None
-        # 等值仍准入，运行中触线说明真实时长严格更长。
-        minutes = max(m, limit) + max(1e-9, limit * 2**-52)
+        if h.get("migration"):
+            # 预测不冒充实跑。接手池上限等于预测值时仍可准入。
+            move = h["migration"]
+            if not isinstance(move, dict) or not _fin(move.get("projected_min")) or move["projected_min"] <= limit:
+                return None
+            minutes = move["projected_min"]
+        elif m >= limit:
+            minutes = max(m, limit) + max(1e-9, limit * 2**-52)
+        else:
+            return None
     elif not ran_ok(h):
         return None
     t = sample_end(dict(h, min=minutes) if overrun else h)

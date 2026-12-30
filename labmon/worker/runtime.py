@@ -1,5 +1,7 @@
 """任务时限。启动握手保存规则，状态快照保存单调时钟检查点。"""
 import json
+import os
+import re
 
 from . import common as C
 from . import pure as P
@@ -72,6 +74,11 @@ def guard(pol, job, groups, q=None):
     job.pop("overrun", None)
     evidence = {}
     job["admit_min"] = P.admit_minutes(groups, job, evidence=evidence)
+    lane = q or job.get("q") or {}
+    floor = lane.get("_floors", {}).get(P.base_name(job["name"]))
+    if floor:
+        job["admit_min"] = max(job["admit_min"] or 0, floor)
+        evidence["admit_overrun_min"] = max(evidence["admit_overrun_min"], floor)
     code = P.job_block(pol, job, q=q)
     if limit and evidence["admit_overrun_min"] > limit:
         job["overrun"] = True
@@ -121,6 +128,8 @@ def reached(j):
 
 
 def overrun_message(row):
+    if row.get("migration"):
+        return migration_message(row["name"], migration_view(row["migration"], ()))
     return "%s 等效运行已达本池 %g 分钟上限，任务继续运行。本池已拦截后续同类，其他合规池可接手。预计还要很久时请检查任务或移池。" % (
         row["name"], row["pool_max_job_min"])
 
@@ -148,12 +157,19 @@ def publish(worker, j, row):
         return
     worker.usage_add(row)
     j.update(overrun_triggered=True, overrun_at=row["overrun_at"])
-    worker.event("job_overrun", overrun_message(row), project=j["project"], name=j["name"], pool=row["pool"],
+    worker.event(event_kind(row), overrun_message(row), project=j["project"], name=j["name"], pool=row["pool"],
                  attempt_id=key, severity="info", category="project_alert")
 
 
+def event_kind(row):
+    return "job_migrate" if row.get("migration") else "job_overrun"
+
+
 def overrun_fields(j):
-    return {"overrun_triggered": True, "overrun_at": j["overrun_at"]} if j.get("overrun_triggered") else {}
+    result = {"overrun_triggered": True, "overrun_at": j["overrun_at"]} if j.get("overrun_triggered") else {}
+    if j.get("migration"):
+        result["migration"] = j["migration"]
+    return result
 
 
 def checkpoint(j, elapsed, mn):
@@ -178,3 +194,92 @@ def message(j):
     return "硬超时终止 %s（timeout_min=%g，已跑墙钟 %.1fm / 等效独跑 %.1fm）" % (
         j["name"], hit.get("limit_min") or j.get("timeout_min") or 0,
         hit.get("elapsed_s", 0) / 60, hit.get("equiv_run_s", 0) / 60)
+
+
+def watch(job, out):
+    """只从本次启动分隔行之后读取。重启前未作出决定的试跑不凭旧日志补推。"""
+    if (job.get("pool_max_job_min") and job.get("joint") and not job.get("timeout_min")
+            and job["q"].get("_migration_limits") and job["name"] not in job["q"].get("_moves", {})):
+        try:
+            st = os.fstat(out.fileno())
+        except OSError:
+            return
+        job["_steps"] = dict(inode=st.st_ino, offset=st.st_size, points=[])
+
+
+_STEP = re.compile(rb"\bPROGRESS[ \t]+([0-9]{1,15})/([0-9]{1,15})\b")
+
+
+def read_steps(job, s):
+    path = os.path.join(job["q"]["logs"], job["name"] + ".log")
+    with open(path, "rb") as f:
+        st = os.fstat(f.fileno())
+        if st.st_ino != s["inode"] or not 0 <= st.st_size - s["offset"] <= 131072:
+            raise ValueError
+        f.seek(s["offset"])
+        data = f.read(st.st_size - s["offset"])
+    end = max(data.rfind(b"\n"), data.rfind(b"\r")) + 1
+    s["offset"] += end
+    if b"PHASE" in data and any(P.parse_phase(line.decode("utf-8", "replace")) not in (None, "running")
+                                for line in data[:end].splitlines()):
+        raise ValueError
+    before = s.get("step", 0)
+    for m in _STEP.finditer(data, 0, end):
+        k, total = map(int, m.groups())
+        if not total or k < s.get("step", 0) or total != s.get("total", total) or 4*k >= total:
+            raise ValueError
+        s.update(step=k, total=total)
+    return before != s.get("step", 0)
+
+
+def sample(job, mn, suspended):
+    """每次只读新增完整行。中间换段、轮转或缺页就放弃本次预测，重复刷同一步不续期。"""
+    s = job.get("_steps")
+    if not s or mn < s.get("next", 0):
+        return
+    s["next"] = mn + 30
+    elapsed = job["equiv_run_s"] - suspended
+    if elapsed > 3600 or job.get("overrun_triggered"):
+        job.pop("_steps")
+        return
+    try:
+        advanced = read_steps(job, s)
+    except (OSError, ValueError):
+        job.pop("_steps")
+        return
+    if not advanced or (job.get("use") or {}).get("sus_on"):
+        return
+    return projection(s["points"], elapsed, s["step"], s["total"], job["pool_max_job_min"])
+
+
+def projection(points, elapsed, step, total, limit):
+    """首个正样本之前的冷启动不计，首个五分钟也丢弃。其后连续三段取最快速度，避免慢段抬高外推。"""
+    if points and elapsed - points[-1][0] < 300:
+        return
+    points.append((elapsed, step))
+    if len(points) < 5 or not 1200 <= elapsed <= 3600 or 4*step >= total:
+        return
+    rates = []
+    for (a, i), (b, k) in zip(points[-4:], points[-3:]):
+        if b - a > 600 or k - i < 3:
+            return
+        rates.append((k - i) / (b - a))
+    # 最慢段每步耗时最多比最快段长四分之一。
+    fast = max(rates)
+    projected = (elapsed + (total - step) / fast) / 60
+    if fast <= 1.25 * min(rates) and projected >= 4 * limit:
+        return dict(equiv_run_min=elapsed / 60, projected_min=projected, intervals=len(rates),
+                    step=step, total=total, limit_min=limit)
+
+
+def migration_view(move, pools=None):
+    return {k: v for k, v in move.items() if k not in ("from_pool", "target_pool") or pools is None or v in pools}
+
+
+def migration_message(name, move):
+    state = "正在停下重排" if move["state"] == "stopping" else "已重排，等待长时池"
+    return ("%s 自动移池（%s → %s），%s。等效已跑 %.1f 分钟，进度 %d/%d，连续 %d 段外推 %.1f 分钟，"
+            "本池上限 %g 分钟。无需重提。" % (
+                name, move.get("from_pool") or "短时池", move.get("target_pool") or "长时池", state,
+                move["equiv_run_min"], move["step"], move["total"], move["intervals"],
+                move["projected_min"], move["limit_min"]))

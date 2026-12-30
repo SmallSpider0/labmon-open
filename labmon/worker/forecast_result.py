@@ -796,6 +796,9 @@ class ForecastMixin:
                                              claims=ctx["claims"][k],
                                              rows=[(n, dict(h, needs=[]))
                                                    for n, h in pend])
+                if q.get("joint") and not pend and cl and "paused" not in marks:
+                    # 当前只有别机认领的行时，take 为假；仍可验证重排后的接手资格。
+                    shq[k]["idle_claim"] = not (is_prx or ctx["disk_gate"] or ctx["gate"] or g_whole)
                 if not (cur or pend):
                     continue
             host_gated = ctx["disk_gate"] or ctx["gate"]

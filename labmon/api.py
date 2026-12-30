@@ -942,13 +942,17 @@ def _domain_fit(rest: list[str], project: str, who: U.Ident | None) -> dict:
             if (status == "job_too_long" and row["name"] in overruns
                     and P.capacity_overrun(by_host, groups[pid], project, row["name"], overruns[row["name"]])):
                 excluded.append(pid)
-                label = "同类实跑超限，已拦截"
+                label = "同类实跑或外推超限，已拦截"
             elif status in (*WP.JOB_LIMIT_CODES, WP.CANARY_WAIT, "per_host"):
                 label = WP.wait_state_info(status)["label"]
             else:
                 label = "总并发已满" if status == "par" else i18n.t("cli.joint_fit_" + status, lang)
             lines.append(f"  {pid}  {label}")
         rows.append(dict(name=row["name"], gpu_n=n, vram=floor, fit=fit, **({"overrun_pools": excluded} if excluded else {})))
+        if row.get("migration"):
+            from .worker.runtime import migration_message
+            rows[-1]["migration"] = row["migration"]
+            lines.append("  " + migration_message(row["name"], row["migration"]))
     return dict(rc=0, out="\n".join(lines) + "\n", err="", rows=rows)
 
 

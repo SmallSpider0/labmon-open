@@ -2031,6 +2031,8 @@ def _enrich_job_gpu(j: dict, ng: int | None, q: dict, lane: dict, pid: str, work
             exec_host = matched_hid
             if lane.get("joint") and matched_j.get("joint") == lane["joint"] and matched_j.get("pool"):
                 j.update(exec_pool=matched_j["pool"], host=matched_hid)
+                if matched_j.get("migration"):
+                    j["migration"] = matched_j["migration"]
             if DB.row_attempt_id(matched_j):
                 j.setdefault("attempt_id", matched_j["attempt_id"])
             info_gpus = (((matched_e or {}).get("status") or {}).get("info") or {}).get("gpus") or []
@@ -2560,9 +2562,10 @@ def _joint_limits(q: dict, lane: dict, jobs: list[dict], raw: dict, work: dict, 
         return
     if blocked:
         return _no_consumer(q, lane, queued, work, alerts)
-    evidence, overruns = {}, {}
+    evidence, overruns, migrations = {}, {}, {}
     if q.get("project") and q.get("root") and q.get("jobs"):
-        evidence = lane_admission(entries, consumers, q["project"], q["root"], q["jobs"], overruns=overruns)
+        evidence = lane_admission(entries, consumers, q["project"], q["root"], q["jobs"], overruns=overruns,
+                                  migrations=migrations, joint=rid)
     affected = []
     source = {j["name"]: j for j in raw.get("jobs") or ()}
     for job in queued:
@@ -2574,6 +2577,8 @@ def _joint_limits(q: dict, lane: dict, jobs: list[dict], raw: dict, work: dict, 
         minutes = max(evidence.get(name) or 0, hints.get("est_min") or 0) or None
         reason, why = PO.joint_capacity(entries, consumers, gpu_n, floor, t, check,
                                         project=q.get("project"), name=name, admit_min=minutes, source=source_id)
+        if name in migrations:
+            job["migration"] = migrations[name]
         if name in overruns and PO.capacity_overrun(entries, consumers, q.get("project"), name, overruns[name], source_id):
             job["overrun"] = True
             if reason == "job_too_long":

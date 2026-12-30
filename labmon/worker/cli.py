@@ -21,6 +21,7 @@ from . import keepalive as _K
 from . import deps as _DP
 from . import sched as _S
 from . import fit as _FT
+from . import runtime as _RT
 
 def slot_main(argv):
     """单元申请：阻塞到 worker 放行，设好加速卡环境后 exec 原命令（进程号不变，退出码就是原命令的）。"""
@@ -411,6 +412,8 @@ def format_status(st, up=False, pid=None, projects=None, now=None, wd=None, wsl_
     for j in st.get("running") or []:
         if scoped and j.get("project") not in projs:
             continue
+        if j.get("migration"):
+            lines.append("  " + _RT.migration_message(j["name"], _RT.migration_view(j["migration"], () if scoped else None)))
         gw = [w for w in j.get("gang_with") or [] if not scoped or (len(w) >= 2 and w[0] in projs)]
         gang = "，成组 %s（与 %s 一起开跑）" % (j["gang"], "、".join("%s（%s）" % (w[1], w[0]) for w in gw) or "—") if j.get("gang") else ""
         cores = (j.get("acct") or {}).get("cpu")
@@ -423,6 +426,8 @@ def format_status(st, up=False, pid=None, projects=None, now=None, wd=None, wsl_
     for w in st.get("waiting") or []:               # 排位与预计开始取状态里的 pos、start，与看板的等待表一致；被临时指令挡住的没有排位
         if scoped and w.get("project") not in projs:
             continue
+        if w.get("migration"):
+            lines.append("  " + _RT.migration_message(w["name"], _RT.migration_view(w["migration"], () if scoped else None)))
         pos, start = w.get("pos"), w.get("start")
         rank = "（排第 %d%s，预计开始 %s）" % (pos["n"], "，屏障" if pos.get("barrier") else "",
                                           ("马上" if start <= st.get("t", 0) + 60 else _C.now_str(start)[5:16]) if start else "—") if pos else ""

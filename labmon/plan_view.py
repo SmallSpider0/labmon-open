@@ -168,6 +168,8 @@ class QueueRows:
                         pid = lane["shared"]
                         self.backlog[pid] = self.backlog.get(pid, 0) + 1
                     row["todo"] = lane
+                    if name in (lane.get("migrations") or {}):
+                        row["migration"] = lane["migrations"][name]
                     lower = (lane.get("admit_overrun_min") or {}).get(name)
                     if lower:
                         row["admit_overrun_min"] = max(lower, row.get("admit_overrun_min", 0))

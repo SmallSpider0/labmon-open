@@ -4410,7 +4410,27 @@ function poolJobLimitBadge(p) {
   const stAttr = m.status ? ` data-pool-limit-st="${esc(m.status)}"` : "";
   return `<span class="badge b-${m.tone} tag-sm num" data-pool-limit="${m.min}"${stAttr} ${tip(m.tip)}>${esc(m.label)}</span>`;
 }
+function jobMigrationBadge(m) {
+  if (!m || typeof m !== "object") return "";
+  const st = m.state === "stopping" ? "stopping" : m.state === "queued" ? "queued" : "";
+  if (!st) return "";
+  const fromP = typeof m.from_pool === "string" && m.from_pool ? m.from_pool : t("common.pool_guard_migrate_from_any");
+  const toP = typeof m.target_pool === "string" && m.target_pool ? m.target_pool : t("common.pool_guard_migrate_to_any");
+  const num = v => typeof v === "number" && Number.isFinite(v);
+  const prog = num(m.step) && num(m.total) && m.total > 0 ? `${m.step}/${m.total}` : "—";
+  const lbl = t(st === "stopping" ? "common.pool_guard_migrate_stop" : "common.pool_guard_migrate_queue", {from: fromP, to: toP});
+  const tipTxt = t("common.pool_guard_migrate_tip", {
+    from: fromP, to: toP, prog,
+    used: num(m.equiv_run_min) ? Math.round(m.equiv_run_min) : "—",
+    proj: num(m.projected_min) ? Math.round(m.projected_min) : "—",
+    lim: num(m.limit_min) ? m.limit_min : "—",
+    iv: typeof m.intervals === "number" && Number.isInteger(m.intervals) ? m.intervals : "—",
+  });
+  return `<span class="badge b-info tag-sm num" data-auto-migrate="${esc(st)}" ${tip(tipTxt)}>${esc(lbl)}</span>`;
+}
 function jobRunGuardBadge(j) {
+  const mig = jobMigrationBadge(j?.migration);
+  if (mig) return mig;
   const lim = j?.pool_max_job_min, eqMin = j?.equiv_run_min;
   const hasEq = typeof lim === "number" && Number.isFinite(lim) && lim > 0 && typeof eqMin === "number" && Number.isFinite(eqMin) && eqMin >= 0;
   if (j?.overrun_triggered) {

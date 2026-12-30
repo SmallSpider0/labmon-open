@@ -1499,7 +1499,7 @@
   "pool_drw_limit_ph": "正整数分钟",
   "pool_drw_limit_unit": "分钟",
   "pool_drw_limit_eq_h": "= {h} 小时",
-  "pool_drw_limit_hint": "未知同类在本池同时仅试跑 1 条；无拼卡等效实跑满上限不强杀，自动拦截后续同类流向其他合规池。管理员名下项目默认豁免。",
+  "pool_drw_limit_hint": "未知同类在本池同时仅试跑 1 条；等效实跑满上限不强杀并拦截后续同类。联合清单起步期稳定外推 ≥ 4× 上限且有合规长时池时，自动先排除本池再重排。管理员名下项目默认豁免。",
   "pool_drw_limit_cur_st": "当前同步状态：{st}",
   "pool_err_limit_req": "请输入单格时长上限（正整数分钟）",
   "pool_err_limit_int": "单格时长上限须为安全范围内的正整数分钟",

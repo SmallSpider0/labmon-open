@@ -5243,7 +5243,8 @@ function waitingTable(w, showHost, foldOrOpts = false) {
     const stWhy = anon
       ? [sm.why, staleNote].filter(Boolean).join("\n")
       : [bdTip, (whyTxt && (!bdLine || !whyTxt.includes("让位："))) ? whyTxt : (!bdTip ? sm.why : ""), stuck ? t("member.home_wait_plan_prefix", {stuck}) : "", staleNote].filter(Boolean).join("\n");
-    const stCell = `<td${bdLine ? "" : ' class="nw"'} ${stWhy ? tip(stWhy) : ""}><span class="nw"><span class="badge b-${stTone}">${esc(sm.label)}</span>${x.stale ? ` <span class="badge b-mute">${esc(t("member.home_wait_stale_badge"))}</span>` : ""}</span>${bdLine ? `<div class="sm mut w-behind">${esc(bdLine)}</div>` : ""}</td>`;
+    const migBadge = !anon && x.migration ? ` ${jobMigrationBadge(x.migration)}` : "";
+    const stCell = `<td${bdLine ? "" : ' class="nw"'} ${stWhy ? tip(stWhy) : ""}><span class="nw"><span class="badge b-${stTone}">${esc(sm.label)}</span>${migBadge}${x.stale ? ` <span class="badge b-mute">${esc(t("member.home_wait_stale_badge"))}</span>` : ""}</span>${bdLine ? `<div class="sm mut w-behind">${esc(bdLine)}</div>` : ""}</td>`;
     const etaTip = x.start ? "" : anon ? tip(t("member.home_wait_no_eta_anon")) : tip(x.held ? t("member.home_wait_blocked_ovr_tip") : stuck && isHorizonStuckReason(stuck, null) ? t("member.home_wait_horizon_tip", {stuck}) : t("member.home_wait_unsched_tip", {stuck: stuck ? "：" + stuck : ""}));
     const rawEtaCell = isColab && typeof colabWaitingEtaCell === "function"
       ? colabWaitingEtaCell(x, D.generated || Date.now() / 1000)

@@ -9,6 +9,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Iterator
 
+from . import caps as CP
 from . import config as CF
 from . import lan as L
 from . import lease as LS
@@ -113,10 +114,14 @@ def worker_caps(snap: dict) -> dict:
     return {str(e.get("id")): (e.get("status") or {}).get("caps") or () for e in snap.get("hosts") or []}
 
 
-def per_host_workers(snap: dict) -> set[str]:
+def _protocol_workers(snap: dict, cap: str) -> set[str]:
     """缺少能力回执或只能读到过期状态的主机不能接收受限清单。"""
     return {e["id"] for e in snap.get("hosts") or () if e.get("id") and not (e.get("stale") or e.get("error"))
-            and WP.PER_HOST_CAP in ((e.get("status") or {}).get("caps") or ())}
+            and cap in ((e.get("status") or {}).get("caps") or ())}
+
+
+def per_host_workers(snap: dict) -> set[str]:
+    return _protocol_workers(snap, WP.PER_HOST_CAP)
 
 
 def _owner_key(project: str, *, bind: bool = False) -> list[str | None] | None:
@@ -148,6 +153,9 @@ def _grants(home: str, disk: dict, snap: dict) -> dict:
 
     grants = {}
     capable = per_host_workers(snap)
+    ready = _protocol_workers(snap, WP.MIGRATE_CAP)
+    migratable = {h["id"] for h in hs if h["id"] in ready and
+                  CP.supports(CP.host_caps(h, pool_map=pm), "pool_auto_migrate")[0]}
     for rid, item in disk["lists"].items():
         reg = item["reg"]
         owner = _owner_key(reg["project"])
@@ -159,7 +167,12 @@ def _grants(home: str, disk: dict, snap: dict) -> dict:
             if item.get("requires_per_host"):
                 elig["hosts"] = {h: p for h, p in elig["hosts"].items() if h in capable}
             if elig["hosts"]:
-                grants[rid] = {"reg": reg, "hosts": elig["hosts"], "fences": elig["fences"]}
+                members = elig["hosts"]
+                grants[rid] = {"reg": reg, "hosts": members, "fences": elig["fences"]}
+                # 同一授权代次中所有消费者都认识重排意图，旧版仍可照常认领、试跑。
+                limits = {p: pm[p].get("max_job_min") or 0 for p in set(members.values())}
+                if len(limits) > 1 and any(limits.values()) and members.keys() <= migratable:
+                    grants[rid]["migration_limits"] = limits
         except (CF.ConfigError, QC.QueueError):
             continue
     return grants
