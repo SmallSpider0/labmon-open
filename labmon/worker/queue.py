@@ -667,6 +667,8 @@ def refresh_moves(q):
         raise OSError("移池记录不可核实") from exc
     floors = {}
     for name, rec in moves.items():
+        if rec.get("unsent") is True:
+            continue
         key = _P.base_name(name)
         floors[key] = max(floors.get(key, 0), rec["row"]["migration"]["projected_min"])
     q.update(_moves=moves, _floors=floors)
@@ -1452,7 +1454,8 @@ def settle(q, name, pid, host, attempt, marks=()):
         if len(keep) == len(lines):
             return False
         if q.get("joint"):
-            if moving(q, (name, pid, None, host, attempt)):
+            move = moving(q, (name, pid, None, host, attempt))
+            if move and (not marks or move.get("unsent") is not True):
                 log = os.path.join(q["logs"], name + ".log")  # 仍持有 current，崩溃重试时不重复归档。
                 with contextlib.suppress(FileNotFoundError):
                     os.rename(log, log + ".a%d" % attempt)

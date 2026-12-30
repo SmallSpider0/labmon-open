@@ -1667,6 +1667,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
 
     def usage_add(self, rec):
         """用量行续写进本机 usage.jsonl（加锁；下一轮 reload_hist 读回来，各主机的记录都在共享盘上）。"""
+        if rec.get("unsent"):
+            # 移池预测先随认领暂存，发信号后才进入跨机历史。
+            return _MG.stage(rec)
         with _C.flock(self.p.usage):
             _C.append_jsonl(self.p.usage, rec)
 
@@ -3368,7 +3371,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             rc = _C.read(_Q.rc_path(q["state"], name, att), None, True)
             if q.get("joint") and rc is not None and not _P.valid_exit(rc):
                 return "retry"
-            if _Q.moving(q, c):
+            if _MG.committed(q, c):
                 if offline:  # 失联不能证明残留进程已释放；归还后才可代收。
                     return "retry"
                 return "done" if _Q.settle(q, name, pid, who, att) else "gone"

@@ -108,12 +108,15 @@ class MigrationTest(MigrationFixture, MediumTest):
     def test_migrate(self):
         def stop(j, sig):
             self.assertEqual(sig, signal.SIGTERM)
-            self.assertTrue(self.m.queue.moving(self.q, self.cur))
-            self.assertEqual(self.m.load_jsonl(self.a.p.usage)[0]["migration"]["state"], "stopping")
+            move = self.m.queue.moving(self.q, self.cur)
+            self.assertNotIn("unsent", move)
+            self.assertEqual(move["row"]["migration"]["state"], "stopping")
+            self.assertFalse(self.m.load_jsonl(self.a.p.usage))
             self.assertIn(self.cur, self.m.queue.joint_current(self.q))
         self.send.side_effect = stop
         self.progress()
         self.send.assert_called_once_with(self.j, signal.SIGTERM)
+        self.assertEqual(self.m.load_jsonl(self.a.p.usage)[0]["migration"]["state"], "stopping")
         self.assertEqual(self.j["migration"]["projected_min"], 2400)
         self.assertEqual(self.m.claim(self.q, "job_s1", self.a.host, self.now)[1], "job_too_long")
         Path(self.m.rc_path(str(self.st), "job_s0", 1)).write_text("0")
@@ -204,19 +207,165 @@ class MigrationTest(MigrationFixture, MediumTest):
         self.a.check_timeouts(self.now + 1, 1301)
         self.send.assert_not_called()
 
-    def test_recovery_rechecks_target(self):
-        with patch.object(self.a, "usage_add", side_effect=OSError("中断")):
+    def assert_natural(self, worker, job):
+        for key in ("migration", "stopping", "_move_pending", "_move_preparing", "killing", "overrun_triggered"):
+            self.assertFalse(job.get(key), key)
+        self.assertNotIn("job_s0", self.m.queue.refresh_moves(job["q"]))
+        self.assertFalse(job["q"]["_floors"])
+        Path(self.m.rc_path(str(self.st), "job_s0", 1)).write_text("0")
+        worker.finish(job["key"])
+        self.assertTrue((self.st / "job_s0.done").exists())
+        self.assertFalse(self.m.queue.joint_current(job["q"]))
+        result, = self.m.load_jsonl(worker.p.usage)
+        self.assertEqual(result["rc"], "0")
+        self.assertFalse(result.get("requeued"))
+        self.assertNotIn("migration", result)
+        self.assertNotIn("job_migrate", [e["kind"] for e in self.m.load_jsonl(worker.p.events)])
+
+    def test_progress_during_publish(self):
+        add = self.a.usage_add
+        def advance(row):
+            result = add(row)
+            with self.log.open("a") as f:
+                f.write("PROGRESS 22/2400\n")
+            return result
+        with patch.object(self.a, "usage_add", side_effect=advance) as publish:
             self.progress()
-        self.assertTrue(self.m.queue.moving(self.q, self.cur))
-        Path(self.b.p.stopped).touch()
-        self.a.check_timeouts(self.now, 1301)
-        Path(self.b.p.stopped).unlink()
-        self.a.check_timeouts(self.now + 31, 1332)
+            publish.assert_called_once()
+        self.send.assert_not_called()
+        self.assert_natural(self.a, self.j)
+
+    def interrupt_publish(self):
+        # 保留写完准备记录时的磁盘快照，模拟进程在下一次复核前崩溃。
+        path = Path(self.m.queue.move_path(self.q["key"]))
+        add = self.a.usage_add
+        def interrupt(rec):
+            add(rec)
+            self.pending = path.read_bytes()
+            raise OSError("中断")
+        with patch.object(self.a, "usage_add", side_effect=interrupt):
+            self.progress()
+        path.write_bytes(self.pending)
+        self.assertTrue(self.m.queue.moving(self.q, self.cur)["unsent"])
+        self.send.assert_not_called()
+
+    def test_recovery_rechecks_target(self):
+        add = self.a.usage_add
+        def drain(rec):
+            add(rec)
+            Path(self.b.p.stopped).touch()
+        with patch.object(self.a, "usage_add", side_effect=drain):
+            self.progress()
+        self.send.assert_not_called()
+        self.assert_natural(self.a, self.j)
+
+    def test_restart_expired_before_signal(self):
+        self.interrupt_publish()
+        restarted = self.hosts.worker(self.a.host)
+        q, = restarted.registry()
+        with patch.object(self.m.measure, "gpu_table", return_value=[]), patch.object(self.m.common, "alive", return_value=True), \
+                patch.object(restarted, "send_signal") as send:
+            restarted.adopt(q, self.cur, now=self.now + 31, mono_now=1331)
+            job, = restarted.running.values()
+            restarted.check_timeouts(self.now + 31, 1331)
+            send.assert_not_called()
+            self.assert_natural(restarted, job)
+
+    def test_progress_during_final_journal_write(self):
+        path = self.m.queue.move_path(self.q["key"])
+        write = self.m.common.write
+        def advance(p, data):
+            write(p, data)
+            if p == path and "job_s0" in data and "unsent" not in data:
+                with self.log.open("a") as f:
+                    f.write("PROGRESS 22/2400\n")
+        with patch.object(self.m.common, "write", side_effect=advance):
+            self.progress()
+        self.send.assert_not_called()
+        self.assert_natural(self.a, self.j)
+
+    def test_revoke_and_retry_withdraw_at_finish(self):
+        path = self.m.queue.move_path(self.q["key"])
+        write = self.m.common.write
+        def revoke(p, data):
+            if p == path and data == "{}":
+                raise OSError("暂时无法撤回")
+            write(p, data)
+            if p == path:
+                self.lease.unlink()
+        with patch.object(self.m.common, "write", side_effect=revoke):
+            self.progress()
+            self.assertTrue(self.m.queue.moving(self.q, self.cur)["unsent"])
+            Path(self.m.rc_path(str(self.st), "job_s0", 1)).write_text("0")
+            self.a.finish(self.j["key"])
+            self.assertIn(self.j["key"], self.a.running)
         self.send.assert_not_called()
         self.a.finish(self.j["key"])
-        evidence, outcome = self.m.load_jsonl(self.a.p.usage)
+        self.assertTrue((self.st / "job_s0.done").exists())
+        self.assertFalse(self.m.queue.refresh_moves(self.q))
+        self.assertEqual(self.m.load_jsonl(self.a.p.usage)[-1]["rc"], "0")
+
+    def test_proxy_collects_unsent(self):
+        self.interrupt_publish()
+        q, = self.b.registry()
+        self.b.gone = {self.a.host}
+        Path(self.m.rc_path(str(self.st), "job_s0", 1)).write_text("0")
+        self.assertEqual(self.b.settle_gone(q, self.cur), "done")
+        self.assertTrue((self.st / "job_s0.done").exists())
+        self.assertFalse(self.m.queue.refresh_moves(q))
+        self.assertEqual(self.m.load_jsonl(self.a.p.usage)[-1]["rc"], "0")
+
+    def test_restart_after_signal_with_exit(self):
+        self.progress()
+        self.send.assert_called_once()
+        Path(self.m.rc_path(str(self.st), "job_s0", 1)).write_text("0")
+        restarted = self.hosts.worker(self.a.host)
+        q, = restarted.registry()
+        with patch.object(self.m.measure, "gpu_table", return_value=[]), patch.object(self.m.common, "alive", return_value=False), \
+                patch.object(restarted, "_pgrp_alive", return_value=False):
+            restarted.adopt(q, self.cur, now=self.now + 31, mono_now=1331)
+        self.assertFalse((self.st / "job_s0.done").exists())
+        self.assertTrue(self.m.queue.refresh_moves(q))
+        self.assertTrue(self.m.load_jsonl(restarted.p.usage)[-1]["requeued"])
+
+    def test_history_failure_after_signal(self):
+        add = self.a.usage_add
+        def fail_history(rec):
+            if rec.get("kind") == "overrun":
+                raise OSError("历史写入失败")
+            add(rec)
+        with patch.object(self.a, "usage_add", side_effect=fail_history):
+            self.progress()
+        self.send.assert_called_once_with(self.j, signal.SIGTERM)
+        self.assertEqual(self.j["killing"]["kind"], "migrate")
+        self.assertTrue(self.m.queue.moving(self.q, self.cur))
+        self.assertFalse(self.m.load_jsonl(self.a.p.usage))
+        Path(self.m.rc_path(str(self.st), "job_s0", 1)).write_text("0")
+        self.a.finish(self.j["key"])
+        evidence, result = self.m.load_jsonl(self.a.p.usage)
         self.assertEqual(evidence["kind"], "overrun")
-        self.assertTrue(outcome["requeued"])
+        self.assertTrue(result["requeued"])
+        self.assertFalse((self.st / "job_s0.done").exists())
+
+    def test_expired_during_prepare(self):
+        add = self.a.usage_add
+        def slow(rec):
+            add(rec)
+            self.hosts.clock.time = lambda: self.now + 31
+        with patch.object(self.a, "usage_add", side_effect=slow):
+            self.progress()
+        self.send.assert_not_called()
+        self.assert_natural(self.a, self.j)
+
+    def test_uncertain_signal_survives_expiry(self):
+        self.send.side_effect = OSError("中断")
+        self.progress()
+        self.send.assert_called_once()
+        self.a.check_timeouts(self.now + 31, 1331)
+        Path(self.m.rc_path(str(self.st), "job_s0", 1)).write_text("0")
+        self.a.finish(self.j["key"])
+        self.assertFalse((self.st / "job_s0.done").exists())
+        self.assertTrue(self.m.load_jsonl(self.a.p.usage)[-1]["requeued"])
 
     def test_only_pending_and_fair(self):
         self.progress()
@@ -396,4 +545,5 @@ class MigrationTest(MigrationFixture, MediumTest):
                 out.write("PROGRESS %d/2400\n" % step)
             self.a.check_timeouts(self.now, i*600+240)
         self.assertEqual(self.j["migration"]["equiv_run_min"], 21)
+        self.assertEqual(self.m.load_jsonl(self.a.p.usage)[0]["migration"]["state"], "stopping")
         self.assertEqual(self.j["migration"]["projected_min"], 2400)

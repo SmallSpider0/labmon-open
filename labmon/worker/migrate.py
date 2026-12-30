@@ -84,13 +84,105 @@ def _current(j, cursor, evidence, started):
             and not RT.read_steps(j, dict(cursor)))
 
 
+def stage(rec):
+    """调用方持清单锁。未发信号的预测只写入移池日志，不发布事件和准入下界。"""
+    row = rec["row"]
+    q = dict(key=row["joint"])
+    moves = Q.refresh_moves(q)
+    if row["name"] in moves:
+        raise OSError("已有移池记录")
+    moves[row["name"]] = rec
+    C.write(Q.move_path(q["key"]), json.dumps(moves))
+
+
+def _resolve(q, cur, preparing=None):
+    """清单锁内撤回准备记录。只有本轮持锁者能证明最后一次写盘后仍未调用信号。"""
+    rec = Q.moving(q, cur)
+    if not rec or (rec.get("unsent") is not True and rec != preparing):
+        return rec
+    row = rec["row"]
+    name, pid, _, host, attempt = cur
+    binding = next((v for c, v in Q.joint_current(q).items()
+                    if c[1] == pid and Q.is_claim(c, name, pid, host, attempt)), None)
+    if not binding:
+        return  # 已被隔离，旧持有者不能改写新认领的记录。
+    if binding["generation"] != row["generation"] or binding["pool"] != row["pool"]:
+        raise OSError("移池认领已变化")
+    moves = dict(q["_moves"])
+    del moves[name]
+    C.write(Q.move_path(q["key"]), json.dumps(moves))
+    Q.refresh_moves(q)
+
+
+def committed(q, cur):
+    """接管或代收时，持锁读到准备中说明原持锁者已退出发信号流程。"""
+    if q.get("joint"):
+        with Q.list_lock(q, required=True):
+            return _resolve(q, cur)
+
+
+def _discard(worker, j):
+    if not j.get("_move_preparing"):
+        return
+    q = j["q"]
+    cur = (j["name"], j["pid"], j["t0"], worker.host, j["attempt"])
+    if j.get("killing") or j.get("stopping"):
+        rec = Q.moving(q, cur)
+    else:
+        rec = _resolve(q, cur, j["_move_preparing"])
+    if rec:
+        restore(j, rec)
+    j.pop("_move_preparing")
+
+
+def _retry_discard(worker, j):
+    if j.get("_move_preparing"):
+        try:
+            with Q.list_lock(j["q"], required=True):
+                _discard(worker, j)
+        except OSError:
+            return False
+    return True
+
+
 def restore(j, rec):
-    """current 身份已匹配，快照可能还停留在发信号之前。"""
+    """进入信号调用后即使快照落后也保留重排意图。"""
     row = rec["row"]
     j.update(migration=row["migration"], stopping=True, pstart=rec["pstart"],
-             overrun_triggered=True, overrun_at=row["overrun_at"])
-    if not j.get("killing"):
-        j.update(_move_pending=row, _move_model=rec["model"], pool_max_job_min=row["pool_max_job_min"])
+             overrun_triggered=True, overrun_at=row["overrun_at"],
+             _move_pending=row, _move_model=rec["model"], pool_max_job_min=row["pool_max_job_min"])
+
+
+def _prepare(worker, j, now, mn, evidence, model, pool):
+    q = j["q"]
+    cursor = {k: j["_steps"][k] for k in ("inode", "offset", "step", "total")}
+    if not _current(j, cursor, evidence, now):
+        return
+    evidence.update(state="stopping", from_pool=j["pool"], target_pool=pool, attempt=j["attempt"])
+    row = RT.overrun_row(worker, j, now, worker._job_mono_elapsed(j, mn))
+    row.update(migration=evidence, joint=q["key"], generation=j["generation"])
+    rec = dict(row=row, model=model, cursor=cursor, pid=j["pid"], pstart=j["pstart"],
+               since=j.get("since", j["t0"]), unsent=True)
+    j["_move_preparing"] = rec
+    worker.usage_add(rec)
+    # 写盘期间目标可能排空，授权、进度和原进程也可能变化。
+    moves = Q.refresh_moves(q)
+    if (moves.get(j["name"]) != rec or not Q._wait_authorized(q, worker.host, Q._joint_snapshot())
+            or not _live(worker, j) or not _current(j, cursor, evidence, now)):
+        return
+    # 重启看不到调用栈，必须在信号前持久化“可能已发”。当前进程仍可在调用前撤回。
+    rec.pop("unsent")
+    moves[j["name"]] = rec
+    C.write(Q.move_path(q["key"]), json.dumps(moves))
+    fresh = Q._joint_recheck(q, worker.host)
+    if (j.get("killing") or j.get("stopping") or fresh["_moves"].get(j["name"]) != rec
+            or destination(worker, j, fresh, evidence["projected_min"], C.time.time(), model) != pool
+            or not Q._wait_authorized(q, worker.host, Q._joint_snapshot())
+            or not _live(worker, j) or not _current(j, cursor, evidence, now)):
+        return
+    j.pop("_move_preparing")
+    restore(j, rec)
+    return row
 
 
 def check(worker, j, now, mn):
@@ -99,7 +191,7 @@ def check(worker, j, now, mn):
         return
     row = j.get("_move_pending")
     if row:
-        # 只在原观测仍新鲜时重试。未知是否已经发过信号，退出后仍按已提交的意图重排。
+        # 可能已发送，只在原观测仍新鲜时重试。
         evidence, model = row["migration"], j["_move_model"]
         if mn < j.get("_move_retry", 0) or now - row["overrun_at"] > 30:
             return
@@ -122,31 +214,21 @@ def check(worker, j, now, mn):
             if not pool or not _live(worker, j) or not Q._wait_authorized(q, worker.host, Q._joint_snapshot()):
                 return
             if not row:
-                cursor = {k: j["_steps"][k] for k in ("inode", "offset", "step", "total")}
-                if not _current(j, cursor, evidence, now):
+                locks.callback(_discard, worker, j)
+                row = _prepare(worker, j, now, mn, evidence, model, pool)
+                if not row:
                     return
-                evidence.update(state="stopping", from_pool=j["pool"], target_pool=pool, attempt=j["attempt"])
-                row = RT.overrun_row(worker, j, now, worker._job_mono_elapsed(j, mn))
-                row.update(migration=evidence, joint=q["key"], generation=j["generation"])
-                rec = dict(row=row, model=model, cursor=cursor, pid=j["pid"], pstart=j["pstart"], since=j.get("since", j["t0"]))
-                moves = dict(q["_moves"])
-                moves[j["name"]] = rec
-                C.write(Q.move_path(q["key"]), json.dumps(moves))
-                restore(j, rec)
             else:
                 rec = fresh["_moves"].get(j["name"])
-                if not rec or rec["row"] != row or rec["pid"] != j["pid"]:
+                if (not rec or rec["row"] != row or rec["pid"] != j["pid"]
+                        or not _current(j, rec["cursor"], evidence, row["overrun_at"])):
                     return
-            RT.publish(worker, j, row)
-            if (not _current(j, rec["cursor"], evidence, row["overrun_at"]) or not _live(worker, j)
-                    or not Q._wait_authorized(q, worker.host, Q._joint_snapshot())):
-                return
             worker.send_signal(j, signal.SIGTERM)
-            # 等锁和写历史的耗时不能吃掉脚本的退出宽限。
             mn = C.time.monotonic()
             worker._arm_kill(j, True, "worker", now, "migrate", mono_now=mn)
-            j.pop("_move_pending", None)
             worker._persist_runtime(j, now, mn)
+            RT.publish(worker, j, row)
+            j.pop("_move_pending", None)
     except Q._JOINT_ERRORS as exc:
         worker.wlog("自动移池暂缓：%s" % exc)
 
@@ -162,6 +244,8 @@ def may_escalate(worker, j, lead_up):
 
 def check_limits(worker, j, now, mn):
     """处理移池和超限记录，只有仍需硬终止时才返回超时依据和运行时长。"""
+    if not _retry_discard(worker, j):
+        return
     if j.get("_move_pending") and not j.get("killing"):
         check(worker, j, now, mn)
         return
@@ -185,6 +269,8 @@ def check_limits(worker, j, now, mn):
 
 def publish_pending(worker, j, now):
     """移池和超限记录写完后才能移出运行队列。"""
+    if not _retry_discard(worker, j):
+        return False
     if j.get("_move_pending"):
         try:
             RT.publish(worker, j, j["_move_pending"])
@@ -199,6 +285,6 @@ def publish_pending(worker, j, now):
 
 def restore_claim(job, q, cur):
     job.update(Q.joint_binding(q, cur))
-    move = Q.moving(q, cur)
+    move = Q.moving(q, cur) if job.get("killing") else committed(q, cur)
     if move:
         restore(job, move)
