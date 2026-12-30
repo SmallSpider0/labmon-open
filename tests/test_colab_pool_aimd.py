@@ -58,27 +58,53 @@ class ColabTierRetryTest(MediumTest):
 
     def fail_503(self, op, at):
         result = {"ok": False, "error_kind": "transient", "http_code": 503}
-        ack = CP.handle_grab_new_result(self.pid, op["op_id"], result, t=at - 1)
-        self.assertEqual(ack["action"], "needs_reconcile")
-        sample = {**_sample(at), "reconciled": True, "sessions_ok": True, "sessions": []}
-        CP.handle_provider_heartbeat(self.pid, sample, provider_id="p1", t=at)
+        rng = mock.Mock()
+        rng.randint.side_effect = lambda lo, hi: (lo + hi) // 2
+        ack = CP.handle_grab_new_result(self.pid, op["op_id"], result, t=at, rng=rng)
+        self.assertEqual(ack["action"], "cooled_503")
+        self.assertNotIn("reconcile_op_id", ack)
+        AG.provider_record_heartbeat(self.pid, dict(_sample(at), sessions=[]), provider_id="p1", t=at)
         return CP.colab_grab_tick(self.pid, t=at)["pools"][self.pid]["dispatched"]
+
+    def test_503_retries_stay_inside_jitter_bounds(self):
+        op = self.first(["T4"], interval=30)
+        now = T0
+        rng = mock.Mock()
+        for count, delay in enumerate((26, 34, 26, 34, 30, 34), 1):
+            now += 1
+            rng.randint.return_value = delay
+            ack = CP.handle_grab_new_result(self.pid, op["op_id"], dict(error="HTTP 503, retry in 5 seconds"), t=now, rng=rng)
+            rng.randint.assert_called_with(26, 34)
+            self.assertEqual(ack["action"], "cooled_503")
+            view = CP.get_pool_host_view(self.pid, who=self.owner, t=now)["grab"]
+            task, = view["tasks"]
+            self.assertEqual((task["status"], task["err_count"], task["backoff_stage"]), ("waiting", count, 0))
+            self.assertTrue(task["attempt"]["refused"])
+            self.assertEqual((view["next_check_at"], view["tier_cool"]["T4:std"]), (now + delay,) * 2)
+            now += delay
+            AG.provider_record_heartbeat(self.pid, dict(_sample(now - 1), sessions=[]), provider_id="p1", t=now - 1)
+            self.assertFalse(CP.colab_grab_tick(self.pid, t=now - 1)["pools"][self.pid]["dispatched"])
+            op, = CP.colab_grab_tick(self.pid, t=now)["pools"][self.pid]["dispatched"]
+            self.assertEqual(op["task_id"], task["id"])
 
     def check_round(self, order, duration):
         op = self.first(order)
         seen = [op["accel"]]
         now = T0
-        for step in range(1, len(order) + 1):
+        for _ in order:
             now += duration
             dispatched = self.fail_503(op, now)
-            if step >= 3:
-                self.assertFalse(dispatched)
-                now += (300, 900)[step - 3]
-                AG.provider_record_heartbeat(self.pid, dict(_sample(now), sessions=[]), provider_id="p1", t=now)
-                dispatched = CP.colab_grab_tick(self.pid, t=now)["pools"][self.pid]["dispatched"]
             op, = dispatched
             seen.append(op["accel"])
         self.assertEqual(seen, order + [order[0]])
+
+    def test_legacy_provider_can_clear_pending_503_after_tier_change(self):
+        op = self.first(["L4", "T4"])
+        second, = self.fail_503(op, T0 + 2)
+        self.assertNotEqual(op["op_id"], second["op_id"])
+        sample = dict(_sample(T0 + 3), sessions=[], reconciled=True, pending_create_ids=[op["op_id"], second["op_id"]])
+        reply = CP.handle_provider_heartbeat(self.pid, sample, provider_id="p1", t=T0 + 3)
+        self.assertEqual(reply["resolved_create_ids"], [op["op_id"]])
 
     def test_slow_503_three_tiers(self):
         self.check_round(["L4", "A100", "T4"], 35)
@@ -92,12 +118,23 @@ class ColabTierRetryTest(MediumTest):
             op, = self.fail_503(op, T0 + delta)
         self.assertFalse(self.fail_503(op, T0 + 15))
         view = CP.get_pool_host_view(self.pid, who=self.owner, t=T0 + 15)["grab"]
-        self.assertEqual(min(view["tier_cool"].values()), T0 + 35)
-        self.assertEqual(view["next_check_at"], T0 + 315)
-        self.assertFalse(CP.colab_grab_tick(self.pid, t=T0 + 35)["pools"][self.pid]["dispatched"])
-        AG.provider_record_heartbeat(self.pid, dict(_sample(T0 + 315), sessions=[]), provider_id="p1", t=T0 + 315)
-        retry, = CP.colab_grab_tick(self.pid, t=T0 + 315)["pools"][self.pid]["dispatched"]
+        self.assertEqual(min(view["tier_cool"].values()), T0 + 185)
+        self.assertEqual(view["next_check_at"], T0 + 185)
+        self.assertFalse(CP.colab_grab_tick(self.pid, t=T0 + 184)["pools"][self.pid]["dispatched"])
+        AG.provider_record_heartbeat(self.pid, dict(_sample(T0 + 185), sessions=[]), provider_id="p1", t=T0 + 185)
+        retry, = CP.colab_grab_tick(self.pid, t=T0 + 185)["pools"][self.pid]["dispatched"]
         self.assertEqual(retry["accel"], "L4")
+
+    def test_all_tiers_503_do_not_block_a_shorter_pool_interval(self):
+        op = self.first(["L4", "T4"])
+        other, = self.fail_503(op, T0 + 2)
+        self.assertEqual(other["accel"], "T4")
+        self.assertFalse(self.fail_503(other, T0 + 4))
+        view = CP.get_pool_host_view(self.pid, who=self.owner, t=T0 + 4)["grab"]
+        self.assertEqual(view["next_check_at"], T0 + 17)
+        self.assertEqual(view["tier_cool"], {"L4:std": T0 + 17, "T4:std": T0 + 19})
+        retry, = CP.colab_grab_tick(self.pid, t=T0 + 17)["pools"][self.pid]["dispatched"]
+        self.assertEqual(retry["task_id"], op["task_id"])
 
     def test_single_tier_503_retries_at_interval(self):
         op = self.first(["A100"])
@@ -206,7 +243,7 @@ class ColabConcurrencyTest(MediumTest):
         for field in ("id", "attempt", "last_err", "last_reason", "err_count"):
             self.assertEqual(archived[field], original[field])
 
-    def test_mixed_failures_use_one_probe_streak_without_attention(self):
+    def test_mixed_failures_preserve_error_count_without_backoff_or_attention(self):
         self.config(max_concurrent=1, targets=["T4"])
         op, = self.tick(0)
         self.ack(op, 1, http_code=412)
@@ -221,8 +258,8 @@ class ColabConcurrencyTest(MediumTest):
             pool, = CP.overview_pools_for_user(self.owner)
         self.assertIsNone(pool["grab_attention"])
         self.assertEqual((pool["grab_summary"]["attention"], pool["grab_summary"]["waiting"]), (0, 1))
-        self.assertEqual(pool["grab_progress"]["tasks"][0]["backoff_stage"], 1)
-        self.assertEqual(pool["grab_progress"]["next_check_at"], T0 + now + 300)
+        self.assertEqual(pool["grab_progress"]["tasks"][0]["backoff_stage"], 0)
+        self.assertEqual(pool["grab_progress"]["next_check_at"], T0 + now + 30)
         CP.control_colab_grab_task(self.pid, "pause", third["task_id"], who=self.owner, t=T0 + now + 1)
         self.tick(now + 300)
         task = next(t for t in self.view(now + 300)["tasks"] if t["id"] == third["task_id"])
@@ -238,12 +275,150 @@ class ColabConcurrencyTest(MediumTest):
         view = CP.get_pool_host_view(self.pid, who=self.owner, t=T0 + 2)
         tasks = view["grab_progress"]["tasks"]
         self.assertEqual([t["status"] for t in tasks], ["waiting"] * 2 + ["tripped"] * 6 + ["paused"])
-        self.assertEqual([t["backoff_stage"] for t in tasks], [1, 1] + [0] * 7)
+        self.assertEqual([t["backoff_stage"] for t in tasks], [0] * 9)
         self.assertEqual(tasks[2]["trip_kind"], "unknown")
         self.assertEqual(tasks[3]["trip_kind"], "forbidden")
-        self.assertEqual(view["grab"]["next_check_at"], T0 + 302)
-        self.assertFalse(self.tick(301))
-        self.assertEqual(self.tick(302)[0]["task_id"], "task-0")
+        self.assertEqual(view["grab"]["next_check_at"], T0 + 32)
+        self.assertFalse(self.tick(31))
+        self.assertEqual(self.tick(32)[0]["task_id"], "task-0")
+
+    def test_tick_shortens_old_waiting_retries_once_and_obeys_pool_limit(self):
+        self.config(max_concurrent=5, targets=["T4"])
+        CP.update_colab_grab_settings(self.pid, {"interval_s": 15}, who=self.owner, t=T0)
+        old = dict(status="waiting", err_count=14, next_retry_at=T0 + 1800, last_note="连续 14 次未开卡，稍后自动重试")
+        reasons = ("capacity_412", "reconcile_timeout", "preflight", "limited_429", "limited")
+        self.seed_trips(*(dict(old, last_reason=r) for r in reasons),
+                        next_check_at=T0 + 1800, rate_limit_until=T0 + 60)
+        self.assertFalse(self.tick(1))
+        progress = CP.get_pool_host_view(self.pid, who=self.owner, t=T0 + 1)["grab_progress"]
+        self.assertEqual(progress["next_check_at"], T0 + 60)
+        tasks = progress["tasks"]
+        self.assertEqual([t["backoff_stage"] for t in tasks], [0, 0, 0, 3, 3])
+        for task in tasks[:3]:
+            self.assertLessEqual(task["next_retry_at"] or 0, T0 + 16)
+            self.assertIn("按巡检间隔重试", task["last_note"])
+            self.assertEqual(task["err_count"], 14)
+        for task in tasks[3:]:
+            self.assertEqual((task["next_retry_at"], task["last_note"]), (T0 + 1800, old["last_note"]))
+        saved = CP.get_provider_state(self.owner.name)["grab"]
+        with mock.patch.object(G, "_save_grab_in_tx", wraps=G._save_grab_in_tx) as save:
+            self.assertFalse(CP.colab_grab_tick(self.pid, t=T0 + 2)["pools"][self.pid]["dispatched"])
+            save.assert_not_called()
+        self.assertEqual(CP.get_provider_state(self.owner.name)["grab"], saved)
+        self.assertFalse(self.tick(59))
+        self.assertEqual(self.tick(60)[0]["task_id"], "task-0")
+
+    def test_upgrade_releases_reconciled_transient_but_preserves_429(self):
+        self.config(max_concurrent=1, targets=["T4"])
+        CP.update_colab_grab_settings(self.pid, {"interval_s": 15}, who=self.owner, t=T0)
+        old = dict(status="waiting", last_reason="reconcile_transient", err_count=0, backoff_stage=3, next_retry_at=T0 + 1800,
+                   attempt=dict(reconcile_found=False, failure_kind="transient", failure_http_code="503", accel="T4"))
+        self.seed_trips(old, next_check_at=T0 + 1800, tier_cool={"T4:std": T0 + 90})
+        self.assertEqual(CP.next_colab_grab_due_at(T0 + 1), T0 + 1)
+        self.assertFalse(self.tick(1))
+        task = self.view(1)["tasks"][0]
+        self.assertEqual((task["backoff_stage"], task["next_retry_at"]), (0, T0 + 16))
+        self.assertEqual(self.tick(16)[0]["task_id"], "task-0")
+        self.assertFalse(G.needs_shorter_retry(dict(old, http_code=429), T0 + 16))
+
+    def test_upgrade_wakes_old_capacity_without_manual_resume(self):
+        self.config(max_concurrent=1, targets=["T4"])
+        CP.update_colab_grab_settings(self.pid, {"interval_s": 15}, who=self.owner, t=T0)
+        self.seed_trips(dict(status="waiting", last_reason="capacity_412", err_count=14, next_retry_at=T0 + 1800),
+                        next_check_at=T0 + 1800, tier_cool={"T4:std": T0 + 30})
+        self.assertEqual(CP.next_colab_grab_due_at(T0 + 1), T0 + 1)
+        self.assertFalse(self.tick(1))
+        self.assertEqual(self.view(1)["next_check_at"], T0 + 16)
+        self.assertFalse(self.tick(15))
+        op, = self.tick(16)
+        self.assertEqual(op["task_id"], "task-0")
+        self.ack(op, 17, http_code=412)
+        self.assertEqual(self.view(17)["next_check_at"], T0 + 32)
+
+    def test_upgrade_skips_paused_hard_and_unsettled_requests(self):
+        old = dict(status="waiting", err_count=5, last_reason="capacity", next_retry_at=T0 + 1800, last_note="保留")
+        self.seed_trips(dict(old, status="paused"), dict(old, status="tripped", last_reason="forbidden"),
+                        dict(old, http_code=401), dict(old, pause_requested=True),
+                        dict(old, attempt=dict(submit_sent=True)), next_check_at=T0 + 1800)
+        self.assertFalse(self.tick(1))
+        tasks = self.view(1)["tasks"]
+        self.assertEqual([t["status"] for t in tasks], ["paused", "tripped"] + ["waiting"] * 3)
+        for task in tasks:
+            self.assertEqual((task["next_retry_at"], task["last_note"]), (T0 + 1800, "保留"))
+
+    def test_upgrade_ignores_non_waiting_and_unconfirmed_requests(self):
+        old = dict(status="waiting", last_reason="capacity_412", err_count=5, next_retry_at=T0 + 1800)
+        for status in ("done", "expired", "cancelled", "running", "submitting", "needs_reconcile", "paused", "tripped"):
+            task = dict(old, status=status)
+            self.assertFalse(G.needs_shorter_retry(task, T0 + 15), status)
+        for reason in G.HARD_REASONS:
+            self.assertFalse(G.needs_shorter_retry(dict(old, last_reason=reason), T0 + 15), reason)
+        lost = dict(old, last_reason="reconcile_lost")
+        self.assertFalse(G.needs_shorter_retry(lost, T0 + 15))
+        lost["attempt"] = dict(reconcile_found=False, failure_kind="lost")
+        self.assertTrue(G.needs_shorter_retry(lost, T0 + 15))
+        for patch in (dict(cancel_requested=True), dict(http_code=429), dict(next_retry_at=T0 + 12)):
+            self.assertFalse(G.needs_shorter_retry(dict(old, **patch), T0 + 15))
+
+    def test_submit_timeout_requires_confirmation_before_periodic_retry(self):
+        self.config(max_concurrent=1, targets=["T4"])
+        CP.update_colab_grab_settings(self.pid, {"interval_s": 15}, who=self.owner, t=T0)
+        op, = self.tick(0)
+        dt = 0
+        for count in range(1, 4):
+            dt += CP.GRAB_SUBMIT_TIMEOUT_S
+            self.assertFalse(self.tick(dt))
+            task, = self.view(dt)["tasks"]
+            self.assertEqual((task["last_reason"], task["status"]), ("submit_timeout", "needs_reconcile"))
+            dt += 1
+            CP.handle_provider_heartbeat(self.pid, dict(_sample(T0 + dt), sessions=[], reconciled=True),
+                                         provider_id="p1", t=T0 + dt)
+            progress = CP.get_pool_host_view(self.pid, who=self.owner, t=T0 + dt)["grab_progress"]
+            task, = progress["tasks"]
+            self.assertEqual((task["status"], task["backoff_stage"], task["err_count"]), ("waiting", 0, count))
+            self.assertEqual(progress["next_check_at"], T0 + dt + 15)
+            self.assertFalse(self.tick(dt + 14))
+            dt += 15
+            retry, = self.tick(dt)
+            self.assertEqual(retry["task_id"], op["task_id"])
+
+    def test_denylist_blocks_other_jobs_until_owner_resumes(self):
+        self.config(max_concurrent=3, targets=["T4"])
+        op, = self.tick(0)
+        with mock.patch.object(G, "_notify_colab_grab") as send:
+            for n, evidence in enumerate((dict(error="DeNyLiStEd"), dict(outcome=5)), 1):
+                at = 4000 * n
+                ack = self.ack(op, at, http_code=503, error_kind="transient", **evidence)
+                self.assertEqual(ack["action"], "tripped")
+                self.assertFalse(self.tick(at + 3600))
+                with mock.patch.object(CP.util, "now", return_value=T0 + at + 3600):
+                    view, = CP.overview_pools_for_user(self.owner)
+                self.assertTrue(view["grab_attention"]["account_blocked"])
+                self.assertIn("黑名单", view["grab_attention"]["msg"])
+                self.assertIsNone(view["grab_progress"]["next_check_at"])
+                CP.control_colab_grab_task(self.pid, "resume", op["task_id"], who=self.owner, t=T0 + at + 3601)
+                op, = self.tick(at + 3632)
+            self.assertEqual(send.call_count, 2)
+
+    def test_hard_failures_require_owner_action(self):
+        CP.queue_rm(self.owner, "proj-a", self.pid, "jobs.txt", [f"j{i}" for i in range(1, 5)], t=T0)
+        self.config(max_concurrent=1, targets=["T4"])
+        op, = self.tick(0)
+        with mock.patch.object(G, "_notify_colab_grab") as send:
+            for now, reason in enumerate(("auth", "account_disabled", "forbidden", "config"), 1):
+                at = now * 100
+                self.assertTrue(self.ack(op, at, error_kind=reason)["tripped"])
+                task, = CP.get_pool_host_view(self.pid, who=self.owner, t=T0 + at)["grab_progress"]["tasks"]
+                self.assertEqual((task["status"], task["trip_kind"], task["backoff_stage"]), ("tripped", reason, 0))
+                self.assertIn("请池主", task["last_err"])
+                self.assertFalse(self.tick(at + 1))
+                CP.control_colab_grab_task(self.pid, "resume", task["id"], who=self.owner, t=T0 + at + 2)
+                op, = self.tick(at + 32)
+            self.assertEqual(send.call_count, 4)
+        self.ack(op, 433, error_kind="ineligible_400")
+        task, = CP.get_pool_host_view(self.pid, who=self.owner, t=T0 + 433)["grab_progress"]["tasks"]
+        self.assertEqual((task["status"], task["trip_kind"], task["backoff_stage"]), ("paused", "ineligible_400", 0))
+        self.assertIn("无订阅资格", task["last_note"])
 
     def test_old_auth_evidence_overrides_transient_and_paused_job_does_not_restart(self):
         self.seed_trips(dict(last_reason="preflight", http_code=401, expires_at=T0 + 1),
@@ -255,7 +430,7 @@ class ColabConcurrencyTest(MediumTest):
 
     def test_backoff_is_not_cancelled_by_capacity_shrink(self):
         self.config(max_concurrent=1, targets=["T4"])
-        self.seed_trips(dict(last_reason="transient"))
+        self.seed_trips(dict(last_reason="limited"))
         self.assertFalse(self.tick(1))
         with DB.colab_read_conn() as conn:
             state = CP.get_provider_state(self.owner.name)["grab"]
@@ -267,7 +442,7 @@ class ColabConcurrencyTest(MediumTest):
         self.assertEqual(change.task["next_retry_at"], T0 + 301)
 
     def test_mixed_attention_and_reconcile_title(self):
-        self.seed_trips(dict(last_reason="forbidden"), dict(last_reason="preflight"), dict(status="waiting", err_count=0),
+        self.seed_trips(dict(last_reason="forbidden"), dict(last_reason="limited_429"), dict(status="waiting", err_count=0),
                         dict(status="needs_reconcile", last_reason="anonymous_endpoint", attempt=dict(op_id="sample")))
         self.assertFalse(self.tick(1))
         member = _ident("bob")
@@ -311,7 +486,7 @@ class ColabConcurrencyTest(MediumTest):
 
     def test_probe_respects_limit_cooldown_and_expiry(self):
         self.config(max_concurrent=1, targets=["T4"])
-        self.seed_trips(dict(last_reason="preflight", expires_at=T0 + 500), tier_cool={"T4:std": T0 + 420},
+        self.seed_trips(dict(last_reason="limited_429", expires_at=T0 + 500), tier_cool={"T4:std": T0 + 420},
                         rate_limit_until=T0 + 350)
         self.assertFalse(self.tick(1))
         self.assertEqual(self.view(1)["next_check_at"], T0 + 420)
@@ -596,37 +771,30 @@ class ColabConcurrencyTest(MediumTest):
         self.assertEqual(self.view(2)["next_check_at"], T0 + 2)
         self.assertEqual(self.tick(2)[0]["task_id"], ids[-1])
 
-    def test_task_backoff_survives_replacement_and_probes(self):
+    def test_only_rate_limits_extend_retries_and_protect_the_pool(self):
         self.config(max_concurrent=1, targets=["T4"])
         op, = self.tick(0)
         tid = op["task_id"]
         dt = 0
-        for expected in (1, 2):
-            self.assertEqual(self.ack(op, dt + 1, error_kind="preflight", error="bad env")["action"], "error_retry")
-            task, = self.view(dt + 1)["tasks"]
-            self.assertEqual((task["id"], task["err_count"]), (tid, expected))
-            retry_dt = int(task["next_retry_at"] - T0)
-            self.assertGreater(retry_dt, dt + 1)
-            for probe in (dt + 2, dt + 4, dt + 6, dt + 8):
-                self.assertFalse(self.tick(probe))
-            op, = self.tick(retry_dt)
-            self.assertEqual(op["task_id"], tid)
-            dt = retry_dt
         with mock.patch.object(G, "_notify_colab_grab") as send:
-            for count, delay in enumerate((300, 900, 1800, 1800), 3):
+            for count, delay in enumerate((0, 0, 300, 900, 1800, 1800), 1):
                 dt += 1
-                result = self.ack(op, dt, error_kind="preflight")
-                self.assertEqual((result["action"], result["tripped"]), ("error_retry", False))
+                failure = (dict(http_code=429), dict(error_kind="limited"), dict(error_kind="limited_429"))
+                result = self.ack(op, dt, **failure[(count - 1) % 3])
+                self.assertEqual((result["action"], result["streak"]), ("backoff_429", count))
+                base = min(60 * 2 ** (count - 1), 900)
+                self.assertTrue(base <= result["delay_s"] <= min(900, base * 1.25))
                 view = CP.get_pool_host_view(self.pid, who=self.owner, t=T0 + dt)
                 task, = view["grab_progress"]["tasks"]
                 self.assertEqual((task["id"], task["status"], task["err_count"]), (tid, "waiting", count))
-                self.assertEqual((task["backoff_stage"], task["trip_kind"]), (min(count - 2, 3), None))
-                self.assertEqual(task["next_retry_at"], T0 + dt + delay)
-                self.assertEqual(CP.next_colab_grab_due_at(T0 + dt), task["next_retry_at"])
-                self.assertEqual(view["grab"]["next_check_at"], task["next_retry_at"])
-                with self.assertRaisesRegex(CP.ColabPoolError, "退避"):
-                    CP.control_colab_grab_task(self.pid, "try_now", tid, who=self.owner, t=T0 + dt)
-                dt += delay
+                self.assertEqual((task["backoff_stage"], task["trip_kind"]), (min(max(count - 2, 0), 3), None))
+                self.assertEqual(view["grab"]["rate_limit_until"], T0 + dt + result["delay_s"])
+                dt += max(delay, result["delay_s"])
+                self.assertEqual(task["next_retry_at"], T0 + dt)
+                self.assertEqual(CP.next_colab_grab_due_at(task["updated_at"]), T0 + dt)
+                self.assertEqual(view["grab"]["next_check_at"], T0 + dt)
+                with self.assertRaisesRegex(CP.ColabPoolError, "退避" if delay else "限流"):
+                    CP.control_colab_grab_task(self.pid, "try_now", tid, who=self.owner, t=task["updated_at"])
                 self.assertFalse(self.tick(dt - 1))
                 op, = self.tick(dt)
                 self.assertEqual(op["task_id"], tid)
@@ -634,6 +802,73 @@ class ColabConcurrencyTest(MediumTest):
         self.assertEqual(self.ack(op, dt + 1, ok=True)["action"], "launched")
         done, = self.view(dt + 1)["history"]
         self.assertEqual((done["err_count"], done["next_retry_at"], done["last_err"]), (0, None, None))
+
+    def test_capacity_retries_fourteen_times_per_alias_at_pool_interval(self):
+        self.config(max_concurrent=1, targets=["T4"])
+        CP.update_colab_grab_settings(self.pid, {"interval_s": 15}, who=self.owner, t=T0)
+        op, = self.tick(0)
+        tid = op["task_id"]
+        dt = 0
+        for count in range(1, 29):
+            reason = "capacity" if count <= 14 else "capacity_412"
+            dt += 1
+            self.assertEqual(self.ack(op, dt, error_kind=reason)["action"], "cooled_412")
+            view = CP.get_pool_host_view(self.pid, who=self.owner, t=T0 + dt)["grab_progress"]
+            task, = view["tasks"]
+            self.assertEqual((task["status"], task["backoff_stage"], task["err_count"]), ("waiting", 0, count))
+            self.assertIsNone(task["next_retry_at"])
+            self.assertIn("15 秒", task["last_note"])
+            self.assertNotIn("自动退避重试中", task["last_note"])
+            self.assertEqual(view["tier_cool"], {"T4:std": T0 + dt + 15})
+            self.assertEqual(view["next_check_at"], T0 + dt + 15)
+            self.assertEqual(CP.next_colab_grab_due_at(T0 + dt), T0 + dt + 15)
+            dt += 15
+            self.assertFalse(self.tick(dt - 1))
+            op, = self.tick(dt)
+            self.assertEqual(op["task_id"], tid)
+        # 前面的满卡次数不能把首次限流推到最高档。
+        reply = self.ack(op, dt + 1, http_code=429)
+        self.assertEqual(self.view(dt + 1)["tasks"][0]["next_retry_at"], T0 + dt + 1 + reply["delay_s"])
+
+    def test_preflight_retries_at_interval_without_alert(self):
+        self.config(max_concurrent=1, targets=["T4"])
+        CP.update_colab_grab_settings(self.pid, {"interval_s": 15}, who=self.owner, t=T0)
+        op, = self.tick(0)
+        with mock.patch.object(G, "_notify_colab_grab") as send:
+            for count in range(1, 7):
+                now = 16 * (count - 1) + 1
+                result = self.ack(op, now, error_kind="preflight")
+                self.assertEqual((result["action"], result["err_count"], result["tripped"]), ("error_retry", count, False))
+                view = CP.get_pool_host_view(self.pid, who=self.owner, t=T0 + now)["grab_progress"]
+                task, = view["tasks"]
+                self.assertEqual((task["backoff_stage"], task["next_retry_at"]), (0, T0 + now + 15))
+                self.assertIn("按巡检间隔重试", task["last_note"])
+                self.assertFalse(self.tick(now + 14))
+                op, = self.tick(now + 15)
+                self.assertEqual(op["task_id"], task["id"])
+            send.assert_not_called()
+
+    def test_reconciled_transient_failures_return_to_regular_schedule(self):
+        self.config(max_concurrent=1, targets=["T4"])
+        CP.update_colab_grab_settings(self.pid, {"interval_s": 15}, who=self.owner, t=T0)
+        op, = self.tick(0)
+        now = 0
+        for count, kind in enumerate(("offline", "offline", "timeout", "submit_timeout", "transient"), 1):
+            result = self.ack(op, now + 1, error_kind=kind)
+            self.assertEqual(result["action"], "needs_reconcile")
+            self.assertFalse(self.tick(now + 2))
+            now += 3
+            CP.handle_provider_heartbeat(self.pid, dict(_sample(T0 + now), sessions=[], reconciled=True),
+                                         provider_id="p1", t=T0 + now)
+            progress = CP.get_pool_host_view(self.pid, who=self.owner, t=T0 + now)["grab_progress"]
+            task, = progress["tasks"]
+            self.assertEqual((task["status"], task["err_count"], task["backoff_stage"]), ("waiting", count, 0))
+            self.assertNotIn("退避", task["last_note"])
+            self.assertEqual(progress["next_check_at"], T0 + now + 15)
+            now += 15
+            self.assertFalse(self.tick(now - 1))
+            op, = self.tick(now)
+            self.assertEqual(op["task_id"], task["id"])
 
     def test_task_backoff_not_replaced_by_better_rank(self):
         state = dict(tasks=[dict(id="1", job_id=1, status="waiting", err_count=1, next_retry_at=T0 + 120)], next_check_at=T0)

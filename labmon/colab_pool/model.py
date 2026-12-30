@@ -704,7 +704,7 @@ GRAB_RECONCILE_ATTENTION_GRACE_S = 180
 CREATE_CONFLICTS = ("identity_conflict", "anonymous_endpoint")
 GRAB_LAUNCH_GRACE_S = 240.0
 GRAB_WEB_GUIDE_WAIT_S = 1200
-GRAB_412_COOL_S = 30
+# sessions 对旧回执的临时值，实际排期由 grab._reschedule_after_reconcile 按池周期写回。
 GRAB_503_COOL_S = 30
 GRAB_TRANSIENT_TIER_COOL_S = 90
 GRAB_TRANSIENT_TIER_FAIL_THRESHOLD = 2
@@ -932,7 +932,7 @@ def _record_session_cap(grab: dict[str, Any], count: int | None, now: float) -> 
 
 
 def _clear_tier_transient_streak(grab: dict[str, Any], tier_key: str | None = None) -> None:
-    """清理指定档位或全部档位的连续超时/瞬态失败计数，避免脏状态残留。"""
+    """仅对账确认落空的超时或断连累计同档次数。普通 503 属明确拒单，清除该档计数。"""
     streak_map = grab.get("tier_transient_streak")
     if not isinstance(streak_map, dict):
         return
@@ -1203,6 +1203,9 @@ def _record_processed_op(grab: dict[str, Any], op_id: str, op: str, summary: Map
         return
     pops = grab.setdefault("processed_ops", {})
     pops[str(op_id)] = {"at": ts, "op": str(op), "result": dict(summary)}
+    if op == "new" and summary.get("action") == "cooled_503":
+        # 旧供给端会保留 503 创建意图，顺延换轮后也要能按原操作号结案。
+        pops[str(op_id)]["resolved"] = True
     if len(pops) > GRAB_PROCESSED_OPS_LIMIT:
         ordered = sorted(pops.items(), key=lambda kv: int((kv[1] or {}).get("at") or 0))
         grab["processed_ops"] = dict(ordered[-GRAB_PROCESSED_OPS_LIMIT:])

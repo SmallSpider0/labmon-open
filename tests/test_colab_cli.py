@@ -281,11 +281,23 @@ class ColabNewTimeoutAndEnvTest(SmallTest):
     """#1561：区分 colab new 申请超时与网络瞬态抖动，并校验 CC.colab env 透传兼容性。"""
 
     def test_new_only_retries_explicit_refusal(self):
-        for message in ("HTTP 412", "HTTP 429", "HTTP 400", "not authenticated",
+        for message in ("HTTP 412", "HTTP 429", "HTTP 400", "HTTP 503", "not authenticated",
                         "Error: No such option: --bad", "too many active sessions"):
             self.assertTrue(CC.new_refused(CC.classify_error(message, command="new")), message)
-        for message in ("ENOSPC", "failed to save session", "HTTP 503", "offline", "TimeoutExpired", ""):
+        for message in ("ENOSPC", "failed to save session", "offline", "TimeoutExpired", ""):
             self.assertFalse(CC.new_refused(CC.classify_error(message, command="new")), message)
+
+    def test_new_denylist_is_not_a_generic_503(self):
+        for detail in ('{"outcome": 5}', '{"outcome":5,"other":0}', "outcome: 5", "DeNyLiStEd", "DENYLISTED"):
+            message = "HTTP 503 Service Unavailable " + detail
+            kind = CC.classify_error(message, command="new", error_kind="transient")
+            self.assertEqual(kind, "account_disabled")
+            self.assertTrue(CC.new_refused(kind))
+            self.assertIn("黑名单", CC.failure_summary(message, command="new"))
+            self.assertEqual(CC.classify_error(message, command="sessions"), "transient")
+        self.assertEqual(CC.classify_error("", command="new", http_code=503, error_kind="limited"), "unavailable")
+        for detail in ('{"outcome": 50}', '{"outcome":5.1}', '{"count":5}', "retry in 5 seconds", "not_denylisted"):
+            self.assertEqual(CC.classify_error("HTTP 503 " + detail, command="new"), "unavailable")
 
     def test_classify_new_timeout_vs_transient(self) -> None:
         timeout_cases = (
@@ -308,7 +320,6 @@ class ColabNewTimeoutAndEnvTest(SmallTest):
             "SSLError: TLS handshake timed out",
             "ProxyError: Cannot connect to proxy",
             "HTTP 502 Bad Gateway",
-            "HTTP 503 Service Unavailable",
             "HTTP 504 Gateway Timeout",
         )
         for text in transient_cases:
@@ -355,7 +366,10 @@ class ColabNewTimeoutAndEnvTest(SmallTest):
             return 0, "ok", ""
 
         with mock.patch.dict(CC.os.environ, {"LABMON_TOKEN": "secret", "KEEP_VAR": "1"}, clear=False):
-            CC.colab(env_runner, ["colab", "new"], 10, env={"COLAB_CLI_ASSIGN_RETRIES": "0"})
+            explicit = {"COLAB_CLI_ASSIGN_RETRIES": "3", "EXTRA": "keep"}
+            CC.colab(env_runner, ["colab", "--auth", "adc", "new"], 10, env=explicit)
+            self.assertEqual(explicit["COLAB_CLI_ASSIGN_RETRIES"], "3")
+            self.assertEqual(seen[-1]["EXTRA"], "keep")
             self.assertEqual(seen[-1]["COLAB_CLI_ASSIGN_RETRIES"], "0")
             self.assertEqual(seen[-1]["KEEP_VAR"], "1")
             self.assertNotIn("LABMON_TOKEN", seen[-1])
@@ -367,7 +381,9 @@ class ColabNewTimeoutAndEnvTest(SmallTest):
             self.assertEqual(CC.colab(varargs, ["colab", "new"], 10, env={"COLAB_CLI_ASSIGN_RETRIES": "0"})[0], 0)
 
             with mock.patch.object(CC, "transport", return_value=(0, "ok", "")) as tr:
-                CC.colab(CC.transport, ["colab", "new"], 10, env={"COLAB_CLI_ASSIGN_RETRIES": "0"})
+                CC.colab(CC.transport, ["colab", "new"], 10)
+                self.assertEqual(tr.call_args.kwargs["env"]["COLAB_CLI_ASSIGN_RETRIES"], "0")
+                CC.run(["colab", "new"], timeout=10)
                 self.assertEqual(tr.call_args.kwargs["env"]["COLAB_CLI_ASSIGN_RETRIES"], "0")
                 self.assertEqual(tr.call_args.kwargs["env"]["KEEP_VAR"], "1")
 
@@ -397,7 +413,7 @@ class ColabHttpReasonPhraseTest(SmallTest):
     def test_classify_bare_reason_phrases_and_command_matrix(self) -> None:
         prefix = "ColabRequestError: Failed to issue request POST https://colab.example/tun/m/assign?nbh=sec: "
         cases = (
-            ("Service Unavailable", "new", "transient", "503"),
+            ("Service Unavailable", "new", "unavailable", "503"),
             ("Bad Gateway", "usage", "transient", "502"),
             ("Gateway Timeout", "new", "transient", "504"),
             ("Internal Server Error", "exec", "transient", "500"),
@@ -435,8 +451,8 @@ class ColabHttpReasonPhraseTest(SmallTest):
             ("HTTP 401 Unauthorized", "sessions", "auth", "401"),
             ("HTTP 403 Forbidden", "usage", "auth", "403"),
             ("status=404", "sessions", "transient", "404"),
-            ("ColabRequestError: Failed to issue request GET https://h.example:8443/x: 503", "new", "transient", "503"),
-            ("Service Unavailable", "new", "transient", "503"),
+            ("ColabRequestError: Failed to issue request GET https://h.example:8443/x: 503", "new", "unavailable", "503"),
+            ("Service Unavailable", "new", "unavailable", "503"),
             ("Bad Gateway", "sessions", "transient", "502"),
             ("Gateway Timeout", "new", "transient", "504"),
             ("Public API access denied", "usage", "auth", "403"),

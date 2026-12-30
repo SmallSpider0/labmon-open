@@ -304,13 +304,16 @@ worker 在 `status.waiting[]` 以 `held="deadline"` 和 `held_at`（Unix 秒）�
 | 供给端失败回执 | 调度与前端状态 |
 |---|---|
 | `error_kind=session_cap`，可带 412 | 账号并发会话已满，`last_reason=session_cap`。以已占槽数 k（排除在途申请）记录探测值，不冷却型号。暂停超额申请，撤销未领取指令并保留排队任务，已投递的等待回执或对账。k 为 0 时暂停新申请 60 秒，保留正数签租上限 |
-| `error_kind=capacity` 或未明确会话上限的 412（含并列用量或容量限制的通用提示） | `last_reason=capacity_412`。仅该型号与高内存组合默认冷却 30 秒，立即顺延下一合法档位，全冷却时等最早解冷 |
-| `error_kind=limited` 或 429 | `last_reason=limited_429`。全池按 60 至 900 秒带抖动指数退避，见 `rate_limit_until`。与档位冷却一样不修改探测值 |
-| `error_kind=preflight` | 开卡前参数、可执行文件等检查失败，按原错误退避重试 |
-| `error_kind=other` / `unverified` 等结果未知 | 包括本地保存失败、异常退出、首次列表未能确权。进入 `needs_reconcile`，继续占用预算与槽位，禁止按失败计时重开 |
-| `error_kind=timeout` / `transient` | `colab new` 默认注入 `COLAB_CLI_ASSIGN_RETRIES=0` 与 `COLAB_CLI_REQUEST_TIMEOUT=60`（不覆盖显式环境变量），关闭 CLI 内置盲重试并把单次读超时压在 90 秒强杀墙内，诊断区分「申请超时」「Colab 暂不可用 (503)」「Colab 服务异常 (<码>)」与「连接抖动」；先进入 `needs_reconcile` 只读对账。无身份冲突、供给侧在线且未冻结、180 秒宽限窗（`GRAB_RECONCILE_ATTENTION_GRACE_S`）内不触发 `grab_attention` 与红框警告，仅显示中性灰徽章「确认中」，常规进入与未开卡自动恢复不刷 `events`（保留回执丢失、提交超时、发现已开会话、滞留满 180 秒去重告警与熔断日志）；HTTP `503` 对账确认未开卡后，单档池按 `interval_s` 重试，多档池将该档冷却 30 秒（`GRAB_503_COOL_S`）并由同一任务从下一档继续，扫到末档后回到最高可用顺位，全档冷却时 `next_check_at` 对齐 `tier_cool` 中最早的可用档解冷时间；其余超时或瞬态失败连续 2 次触发 90 秒冷却（`GRAB_TRANSIENT_TIER_COOL_S`） |
+| `error_kind=capacity` 或未明确会话上限的 412 | `last_reason=capacity_412`。仅该型号与高内存组合等待一个 `interval_s`，有可用档立即顺延，全冷却时等最早解冷 |
+| `error_kind=limited` 或 429 | `last_reason=limited_429`。全池按 60 至 900 秒带抖动指数退避，见 `rate_limit_until`。同一申请连续第 3 次限流起另等 5、15、30 分钟，取较晚时刻。其他错误不累计限流次数 |
+| `outcome: 5` 或 `DENYLISTED`（忽略大小写，包括外层 503） | 优先归为 `account_disabled`。任务立即 `tripped`，全池暂停新申请并撤回未领取指令，池主检查账号风控和黑名单后手动恢复 |
+| 普通 HTTP 503 或 `Service Unavailable` | 供给端只读快查一次 `sessions`，总预算 5 秒。本次具名会话匹配唯一新端点和卡型时按原操作号返回成功。匿名或归属冲突立即带回核对。无新卡或快查失败返回 `error_kind=unavailable`、`http_code=503`，不挂 `needs_reconcile`。该档等待 `interval_s` 加 ±15% 均匀抖动（整秒向内取整），有其他可用档立即顺延，全部冷却则等最早解冷 |
+| `error_kind=preflight` | 临时预检失败按池周期重试。参数错误或 CLI 缺失归 `config`，须池主处理 |
+| `timeout`、`submit_timeout`、断连、其他结果未知 | 进入 `needs_reconcile`，保留预算与槽位。只读确认未开卡后按池周期重试，同档连续两次超时或瞬断后下轮优先试下一档。在线、未冻结且无身份冲突时，前 180 秒仅显示「确认中」。例行核对和恢复不记事件，保留丢回执、提交超时、发现新卡、滞留告警与熔断记录 |
 
-供给端心跳可带 `pending_create_ids`。看板在心跳响应的 `resolved_create_ids` 或只读 `sessions` 回执响应的 `detail.resolved_create_ids` 中返回已结案的原申请号。缺字段不清理。收到 `new` 回执本身不能解除未决占用。缺少原操作凭证的同名会话记为 `identity_conflict`，[可能属于本次申请的未命名实例](concepts/colab.md#c228)记为 `anonymous_endpoint`，均立即提示。池主在 `grab_progress.tasks[]` 可读 `manual_accel` 与 `manual_endpoint_short`，未知值为 `null`。短码仅供辨认。成员省略两字段、手工卡端点与热卡 `endpoint`；非池主账本明细同时置空他人 `attempt_id`，总览池摘要透传 `role`（`owner`/`member`/`observer`），共享预算字段用 `effective_expire_at` 替代原始 `expire_at`。`grab_attention` 区分全池暂停与部分暂停，返回 `tripped_count`、`waiting_count`、`auto_backoff_count`、`account_blocked` 及按池主/非池主区分的 `msg`；`grab_progress.tasks[]` 另透传 `backoff_stage`（`0..3`，对应 5/15/30 分钟自动退避阶梯）与 `trip_kind`（`auth`/`account_disabled`/`config`/`forbidden`/`ineligible_400`/`paused`/`unknown`/`null`）。已离队且无在途提交的 `tripped` 申请由周期事务自动取消归档，`resume` 接口拒绝恢复离队申请（HTTP 409）。瞬态可自愈错误连错 3 次后进入自动退避探针，不永久卡死等人恢复。
+`colab new` 强制设置子进程 `COLAB_CLI_ASSIGN_RETRIES=0`，由池统一安排重试。`COLAB_CLI_REQUEST_TIMEOUT` 默认 60 秒，可显式指定，进程超时为 90 秒。供给端仅回传脱敏诊断。旧供给端的 `transient` 回执如带明确 503 也按普通 503 排期，快查和风控识别需同步更新供给端。
+
+供给端心跳可带 `pending_create_ids`。看板在心跳响应的 `resolved_create_ids` 或只读 `sessions` 回执响应的 `detail.resolved_create_ids` 中返回已结案的原申请号。缺字段不清理。结果未知的 `new` 回执不能解除未决占用。缺少原操作凭证的同名会话记为 `identity_conflict`，[可能属于本次申请的未命名实例](concepts/colab.md#c228)记为 `anonymous_endpoint`，均立即提示。池主在 `grab_progress.tasks[]` 可读 `manual_accel` 与 `manual_endpoint_short`，未知值为 `null`。短码仅供辨认。成员省略两字段、手工卡端点与热卡 `endpoint`；非池主账本明细同时置空他人 `attempt_id`，总览池摘要透传 `role`（`owner`/`member`/`observer`），共享预算字段用 `effective_expire_at` 替代原始 `expire_at`。`grab_attention` 区分全池暂停与部分暂停，返回 `tripped_count`、`waiting_count`、`auto_backoff_count`、`account_blocked` 及按池主/非池主区分的 `msg`；`grab_progress.tasks[]` 另透传 `backoff_stage`（`0` 为无长退避，`1..3` 仅对应连续限流）与 `trip_kind`（`auth`/`account_disabled`/`config`/`forbidden`/`ineligible_400`/`paused`/`unknown`/`null`）。已离队且无在途提交的 `tripped` 申请由周期事务自动取消归档，`resume` 接口拒绝恢复离队申请（HTTP 409）。存量非限流长等待自动缩至一个巡检周期，保留人工暂停、在途和硬故障保护。
 
 k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超过 k 张、配置允许且没有在途申请，才试探第 k+1 张。试探不提前扩大签租或预估窗口。成功回执或对账确认并发确有增加时上调一张，账号再次拒绝则按当时占用重估，两者都重新计时。型号和限流拒绝沿用各自退避。探测不跨池，重启后延续。旧供给端若只返回通用满卡摘要，需更新池主本机供给端才能识别账号限制。
 
