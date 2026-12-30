@@ -262,9 +262,11 @@ class _ForecastRun(_Passes):
         meta = _PV.metadata(fc.host, planner, inputs, fc.as_of, fc.hosts[fc.host]["epoch"], reason)
         if covered is not None:
             meta["horizon_covered_s"] = covered - fc.as_of
+        meta.update(exact_until=meta["horizon_end"] if covered is None else covered,
+                    precision=dict(near="exact", near_complete=True), aggregate_complete=meta["complete"])
         revisions = {h: (fc.policy if h == fc.host else fc.hosts[h]).get("job_limit_revision") for h in inputs if h in fc.hosts}
         if any(revisions.values()):
             meta["job_limits"] = revisions
-            meta["plan_version"] = _PV.digest([meta["plan_version"], revisions])
+        meta["plan_version"] = _PV.digest([meta["plan_version"], revisions, meta["exact_until"]])
         return dict(plan_meta=meta, plan_index=index, plan_peers=peers,
                     plan_key=_FrozenDict(fc.key, plan_refs=tuple(refs)))

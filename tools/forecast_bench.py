@@ -1,6 +1,6 @@
-"""离线对照已登记求解器。只输出计数，原始输入、计划、异常正文均不写出。
+"""离线对照已登记求解器。只输出脱敏统计，原始输入、计划、异常正文均不写出。
 
-可用 --baseline-dir 指向可信旧版源码树。快照只读 status.json，缺失规格的行按
+可用 --baseline-dir 指向可信旧版源码树。分层回放只读状态和历史终态，缺失规格的行按
 单卡、10 GiB、一个核估算。比较的是相同重建输入，不代表复现了全部现场参数。
 """
 import argparse
@@ -18,15 +18,18 @@ import sys
 import time
 import tracemalloc
 from types import SimpleNamespace
+from typing import Any, List, Optional, Tuple
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from labmon import worker  # noqa: E402
-from labmon.worker import forecast as fc, pure  # noqa: E402
+from labmon.worker import common, forecast as fc, plan_view, pure  # noqa: E402
+from labmon.worker.forecast import solvers  # noqa: E402
+from labmon.worker.forecast.base import _future_jobs  # noqa: E402
+from labmon.worker.forecast.runtime import _plan_drift  # noqa: E402
 from labmon.worker.forecast.protocol import Budget, FrozenIR  # noqa: E402
 
 
-def synthetic(n):
+def synthetic(n) -> List[dict]:
     now = 1000000
     rows = []
     for i in range(4):
@@ -43,6 +46,45 @@ def synthetic(n):
                  share=dict(pool=h, local_use={})) for h in ("a", "b")]
 
 
+def scale_states(n):
+    """双池六卡。每五行有一行散任务，两个单池项目为联合清单提供跨池前置。"""
+    states = synthetic(4)
+    owners = {"p%d" % i: "u%d" % i for i in range(8)}
+    for i, st in enumerate(states):
+        size = 4 - 2 * i
+        st["shared_room"].update(ng=size, cards=[[g, 40960, 40960, ""] for g in range(size)],
+                                 owners=owners, max_job_min=(8, 2)[i])
+        st["share"].update(local_cuse={"p%d" % i: .1}, local_use={"p%d" % i: .1})
+        st["todo"] = []
+    for i, project in enumerate(owners):
+        names = ["j%d" % j for j in range(i, n, 8)]
+        deps, admission, requirements, modes = {}, {}, {}, {}
+        for j, name in enumerate(names):
+            if j % 256 == 192 and i >= 2:
+                parent = i % 2
+                deps[name] = [["p%d" % parent, "j%d" % (8 * (j - 32) + parent), i % 3 == 0]]
+            scatter = j % 320 >= 256
+            minutes = (1 + (j * 7 + i) % 4) if scatter else (1, 2, 1.5, 2.5)[i % 4]
+            admission[name] = min(minutes, 2) if i == 1 else minutes
+            requirements[name] = [1, (8, 12, 16, 32)[j % 4] if scatter else 12]
+            modes[name] = "host" if scatter and j % 64 == 63 else "gpu" if i % 3 == 0 else "none"
+        q = dict(project=project, queue="q", root="r", joint="l%d" % i if i >= 2 else None,
+                 jobs=names, deps=deps, util=45, admission=admission, requirements=requirements,
+                 modes=modes, shared="domain", known_short=True, par=12)
+        for st in states if i >= 2 else [states[i]]:
+            st["todo"].append(q)
+    return states
+
+
+def solve(source, name="hybrid_fluid", near=0, soft=2.0):
+    start = time.monotonic()
+    budget = Budget(start, near_s=near, soft_s=soft, hard_s=-1 if soft < 0 else 30)
+    result = solvers.solve_selected(FrozenIR(source), budget, name)
+    if result.diagnostics.actual_solver != name:
+        raise ValueError
+    return result.publication, round((time.monotonic() - start) * 1000, 3)
+
+
 def _spec(name, lane, cards):
     deps = (lane.get("deps") or {}).get(name, ())
     ng, vram = (lane.get("requirements") or {}).get(name, (1, 10))[:2]
@@ -51,7 +93,22 @@ def _spec(name, lane, cards):
                  cpu_src="提示值", tag=None, admit_min=minutes, q=lane,
                  deps=["/".join(d[:2]) for d in deps if not d[2:3] or not d[2]],
                  deps_any=["/".join(d[:2]) for d in deps if d[2:3] and d[2]])
+    if "modes" in lane:
+        hints.update(excl=lane["modes"][name], known_short=lane["known_short"])
     return pure.job_spec({"gpus": cards}, name, hints, hints, minutes)
+
+
+def _specs(names, q, cards):
+    """合成清单按声明参数复用生产规格。依赖行和快照逐行还原。"""
+    cache = {}
+    for name in names:
+        if "modes" not in q or name in q["deps"]:
+            yield _spec(name, q, cards)
+            continue
+        key = (*q["requirements"][name], q["admission"][name], q["modes"][name])
+        if key not in cache:
+            cache[key] = _spec(name, q, cards)
+        yield dict(cache[key], name=name)
 
 
 def _queues(states, local, counts):
@@ -71,41 +128,48 @@ def _queues(states, local, counts):
             if not names:
                 continue
             counts["estimated_specs"] += sum(n not in q.get("requirements", {}) for n in names)
-            jobs = [_spec(n, q, local["cards"]) for n in names]
+            jobs = list(_specs(names, q, local["cards"]))
             spec = lists.get(path, {})
             hosts = [s["host"] for s in states] if q.get("joint") else [st["host"]]
             pool = q.get("shared") or st["share"]["pool"]
             lanes[k] = dict(key=k, joint=q.get("joint"), project=p, kind="queue", shared=pool,
-                            jobs=jobs, run=[], hosts=hosts, par=spec.get("par") or 6,
-                            per_host=spec.get("per_host"), allowed=None, since=local["t"], ext=[], ext_hosts=[])
-            shared[k] = dict(fc=True, take=True, pk=k, pool=pool)
+                            jobs=jobs, run=[], hosts=hosts, par=spec.get("par") or q.get("par") or 6,
+                            per_host=spec.get("per_host") or q.get("per_host"), allowed=None, since=local["t"], ext=[], ext_hosts=[])
+            if q.get("joint"):
+                lanes[k]["wait_pools"] = {w["name"]: w["wait_pool"] for host in states for w in host.get("waiting", ())
+                                           if w.get("joint") == k and w.get("generation") == q.get("generation")
+                                           and w.get("wait_pool") == host["share"]["pool"]}
+            shared[k] = dict(fc=True, take=states[0]["host"] in hosts, pk=k, pool=pool)
             speers[k] = {h: dict(take=True) for h in hosts}
             info[k] = dict(project=p, shared=pool, joint=q.get("joint"), kind="queue")
     return ([], lanes, shared, {}, info, {}, set(), set()), speers
 
 
-def workload(states, change="", prev=None, engine=fc):
+def workload(states, change="", prev=None, engine=fc) -> Tuple[Any, Counter]:
     st, peer = states
     now = max(s["t"] for s in states)
     a, b = st["host"], peer["host"]
     room = engine._RoomHost(st["shared_room"])
-    local = dict(room.S, jobs=room.own[:room.nrun], epoch=0, caps=(room.card_cap, None), reg=None,
+    local: dict = dict(room.S, jobs=room.own[:room.nrun], epoch=0, caps=(room.card_cap, None), reg=None,
                  spare=[], model=room.model, room_full=[], pool_holds=[], t=now)
     view = deepcopy(peer["shared_room"])
     counts = Counter(running=len(local["jobs"]) + view["nrun"])
     queues, speers = _queues(states, local, counts)
     host_pool = {s["host"]: s["share"]["pool"] for s in states}
 
-    def ledger(s):
+    def ledger(s) -> dict:
         share = s["share"]
-        pol = dict(worker.POLICY, pool=share["pool"], own=s["shared_room"].get("owners", {}))
+        pol = dict(common.POLICY, pool=share["pool"], own=s["shared_room"].get("owners", {}))
         pol.update(pure.limit_view(s["shared_room"]))
         return dict(pol=pol, use=dict(share["local_use"]), cuse=share.get("local_cuse", {}),
                     peer_runs=[], peer_wait=[])
 
     book = ledger(st)
-    if change == "eta":
-        next(y for y in local["jobs"] if y.get("t1"))["t1"] += 1
+    if change in ("eta", "eta2"):
+        next(y for y in local["jobs"] if y.get("t1"))["t1"] += 2 if change == "eta2" else 1
+    elif change == "tail_eta":
+        row = next(iter(queues[1].values()))["jobs"][-1]
+        row["dur"] += 2 / 60
     elif change == "hist_share":
         project = next(iter(queues[1].values()))["project"]
         book["use"][project] = book["use"].get(project, 0) + .001
@@ -117,9 +181,21 @@ def workload(states, change="", prev=None, engine=fc):
     elif change == "external":
         view["cards"][0][2] -= 64
     extra = dict(host_pool=host_pool, pools={host_pool[b]: ledger(peer)} if host_pool[b] != host_pool[a] else {})
-    data = dict(host=a, hosts={a: local, b: dict(t=peer["t"])}, views={b: view}, as_of=now,
+    live = {(r["project"], r["name"]) for state in states for r in state["running"]}
+    ends = {k: v for state in states for k, v in pure.forecast_ends(state).items() if k in live}
+    dead = set()
+    if "_history" in st:
+        pending = {(q["project"], x["name"]) for q in queues[1].values() for x in q["jobs"]}
+        for k, (status, _) in st["_history"].items():
+            if k in pending or k in live:
+                continue
+            if status == "done":
+                ends[k] = 0
+            elif status == "failed":
+                dead.add(k)
+    data: dict = dict(host=a, hosts={a: local, b: dict(t=peer["t"])}, views={b: view}, as_of=now,
                 sim_base=local, policy=book["pol"], queues=queues, speers=speers, reqs=[], overrides=[],
-                dependencies=dict(dead=set(), blocked={}, lanes=[], index={}, stale=set(), ends={}, running={}),
+                dependencies=dict(dead=dead, blocked={}, lanes=[], index={}, stale=set(), ends=ends, running={}),
                 fair_share=dict(use=book["use"], cuse=book["cuse"], runs=[], wait=set(), extra=extra),
                 live_ram={}, prev_place=engine._prev_place(prev, now) if prev else {},
                 events=dict(component=(a, [a, b]), guest_gpus=[], shut=False, throttled=False),
@@ -133,6 +209,8 @@ def workload(states, change="", prev=None, engine=fc):
 
 def baseline(root):
     spec = importlib.util.spec_from_file_location("_reference", root / "labmon/worker/__init__.py")
+    if not spec or not spec.loader:
+        raise ImportError
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
@@ -141,7 +219,7 @@ def baseline(root):
 
 def run(source, name, engine=fc, limit=48, trace=None, *, stop=None, prior=0):
     """固定工作量只替换软截止判断，仍由原推进器在完整事件边界停下。"""
-    marks = dict(passes=0, prev_horizon=prior)
+    marks: dict = dict(passes=0, prev_horizon=prior)
     with ExitStack() as stack:
         if limit or stop is not None:
             for runner in (engine._BacklogRunner, engine._ForecastRun):
@@ -152,7 +230,7 @@ def run(source, name, engine=fc, limit=48, trace=None, *, stop=None, prior=0):
             instrument(engine, stack, trace)
         start = marks["start"] = time.monotonic()
         if engine is fc:
-            out = fc.solvers.solve_selected(FrozenIR(source), Budget(start, soft_s=2, marks=marks), name)
+            out = solvers.solve_selected(FrozenIR(source), Budget(start, soft_s=2, marks=marks), name)
             if out.diagnostics.actual_solver != name:
                 raise ValueError
             plan = out.publication
@@ -186,10 +264,10 @@ def instrument(engine, stack, trace):
 
 
 def signature(source, name, engine, limit):
-    trace = dict(launch=[], reservation=[], ps=[])
+    trace: dict = dict(launch=[], reservation=[], ps=[])
     result, marks, _ = run(source, name, engine, limit, trace)
     plan = result["plan"]
-    jobs = [(worker.plan_view.row_key(lane, j), j) for lane in plan["lanes"] for j in lane["jobs"]]
+    jobs = [(plan_view.row_key(lane, j), j) for lane in plan["lanes"] for j in lane["jobs"]]
     trace.update(identity=sorted([k for k, _ in jobs], key=repr),
                  dependencies=(result["ends"], [(l.get("stuck"), l.get("stuck_dep")) for l in plan["lanes"]]),
                  eta_reasons=[lane.get("eta_reasons") for lane in plan["lanes"]],
@@ -207,9 +285,9 @@ def swaps():
     a = plan("aa", (0, 1))
     b = plan("ab", (0, 0))
     c = plan("aa", (0, 0))
-    stats = dict(gpu=fc._plan_drift(a, plan("aa", (1, 0)), "a")["moved_gpu"],
-                 host=fc._plan_drift(b, plan("ba", (0, 0)), "a")["moved_host"],
-                 flips=fc._plan_drift(c, plan("aa", (0, 0), (2, 1)), "a")["order_flips"])
+    stats: dict = dict(gpu=_plan_drift(a, plan("aa", (1, 0)), "a")["moved_gpu"],
+                 host=_plan_drift(b, plan("ba", (0, 0)), "a")["moved_host"],
+                 flips=_plan_drift(c, plan("aa", (0, 0), (2, 1)), "a")["order_flips"])
     if stats != dict(gpu=2, host=2, flips=1):
         raise AssertionError
     return stats
@@ -220,7 +298,7 @@ _CALLS = ("ready_calls", "ready_probes", "place_calls", "fit_calls")
 
 
 def drift(a, b, host="a"):
-    values = fc._plan_drift(a, b, host)
+    values = _plan_drift(a, b, host)
     return {k: values[k] for k in _METRICS}
 
 
@@ -295,7 +373,7 @@ def budget_jitter(engine=fc):
 
 
 def gains(before, after):
-    result = dict(speedup=round(before["equal_ms"] / after["equal_ms"], 4))
+    result: dict = dict(speedup=round(before["equal_ms"] / after["equal_ms"], 4))
     result["reduction_pct"] = {k: round(100 * (1 - after[k] / before[k]), 2) if before[k] else None for k in _CALLS}
     result["soft_delta"] = {k: after["soft"][k] - before["soft"][k] for k in ("blocks", "horizon_covered_s", "advanced_s", "launched")}
     return result
@@ -309,10 +387,10 @@ def dual_bench(repeat):
     names = ("exact_des", "indexed_des")
     report, traces, times, soft = {}, [], [[], []], [[], []]
     for name in names:
-        trace = dict(launch=[], ps=[], reservation=[])
+        trace: dict = dict(launch=[], ps=[], reservation=[])
         with ExitStack() as stack:
             instrument(fc, stack, trace)
-            trace["result"], m = sample(data, fc.solvers.SOLVER_REGISTRY[name].indexed)
+            trace["result"], m = sample(data, "resource_index" in solvers.SOLVER_REGISTRY[name].capabilities)
         traces.append(trace)
         report[name] = {k: m.get(k, 0) for k in (*_CALLS, "launched", "ticks")}
     for i in range(repeat):
@@ -349,9 +427,8 @@ def measure(states, name, engine, limit, repeat, frozen=None):
     if not soft["partial"]:
         trace["complete"] = soft_plan
     plan = trace["publication"]["plan"]
-    payload = {k: trace["publication"][k] for k in ("plan", "plan_meta", "plan_peers", "plan_index")}
-    size = len(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode())
-    stats = dict(counts, **{k: marks[k] for k in ("input_jobs", "input_lanes", "dep_edges", "launched", "ticks")})
+    size = payload_size(trace["publication"])
+    stats: dict = dict(counts, **{k: marks[k] for k in ("input_jobs", "input_lanes", "dep_edges", "launched", "ticks")})
     stats.update({k: marks.get(k, 0) for k in _CALLS})
     stats.update(cold_ms=round(init[0], 3), hot_ms=round(median(init[1:]), 3),
                  peak_bytes=peak, serialized_bytes=size, ps=len(trace["ps"]), reservation=len(trace["reservation"]),
@@ -373,11 +450,11 @@ def compare(args):
         states.sort(key=lambda s: -len(s["todo"]))
     if len(states) != 2 or min(args.repeat, args.limit, args.jobs) <= 0:
         raise ValueError
-    report = dict(swaps=swaps(), replay="可比回放" if args.snapshot else "合成", stability=stability(), clock_key_changes=clock_key_changes())
+    report: dict = dict(swaps=swaps(), replay="可比回放" if args.snapshot else "合成", stability=stability(), clock_key_changes=clock_key_changes())
     if args.dual:
         report["dual"] = dual_bench(args.repeat)
     candidates = args.solvers.split(",")
-    if not all(k in fc.solvers.SOLVER_REGISTRY for k in candidates):
+    if not all(k in solvers.SOLVER_REGISTRY for k in candidates):
         raise ValueError
     reference = baseline(args.baseline_dir) if args.baseline_dir else fc
     report["reference"], expected, original = measure(states, "exact_des", reference, args.limit, args.repeat)
@@ -394,7 +471,7 @@ def compare(args):
         times = [[], []]
         for i in range(args.repeat):
             for j in (i % 2, 1 - i % 2):
-                times[j].append(run(*pair[j], args.limit)[2])
+                times[j].append(run(*pair[j], limit=args.limit)[2])
         report["reference"]["equal_ms"], stats["equal_ms"] = [round(median(t), 3) for t in times]
         stats["gains"] = gains(report["reference"], stats)
         # 墙钟覆盖长短单列。双方都算完才比较完整发布。
@@ -405,19 +482,200 @@ def compare(args):
     return report, int(failed)
 
 
+def payload_size(result):
+    payload = {k: result[k] for k in ("plan", "plan_meta", "plan_peers", "plan_index")}
+    return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+def eta(result):
+    return {p: v["eta"] for p, v in result["plan"]["aggregate"]["projects"].items() if v["eta"] is not None}
+
+
+def errors(actual, expected, now):
+    import math
+    values = sorted(100 * abs(actual[k] - expected[k]) / (expected[k] - now)
+                    for k in actual.keys() & expected.keys() if expected[k] > now)
+    if not values:
+        return dict(comparable=0)
+    return dict(comparable=len(values), avg=round(sum(values) / len(values), 3),
+                p95=round(values[math.ceil(.95 * len(values)) - 1], 3), maximum=round(values[-1], 3))
+
+
+def reference(source):
+    # 离线参考取消软停止，并给多遍依赖反馈和上界估计留足时间。
+    with patch.object(common, "FORECAST_BUDGET_S", 7200):
+        result, elapsed = solve(source, "indexed_des", soft=-1)
+    expected = Counter()
+    complete, count = {}, Counter()
+    for q in source.queues[1].values():
+        expected[q["project"]] += len(q["jobs"])
+    for (p, _), j in _future_jobs(result["plan"]):
+        if j.get("t1") and j["t1"] <= result["plan_meta"]["horizon_end"]:
+            complete[p] = max(complete.get(p, 0), j["t1"])
+            count[p] += 1
+    return {p: end for p, end in complete.items() if count[p] == expected[p]}, elapsed, sum(count.values())
+
+
+def jitter(states, original, near):
+    plan = original["plan"]
+    expected = eta(original)
+    out = {}
+    for change, budget in (("eta2", 2), ("tail_eta", 2), ("hist_share", 2), ("budget_low", 1.99), ("budget_high", 2.01)):
+        src, _ = workload(states, change, plan)
+        result, _ = solve(src, near=near, soft=budget)
+        current = result["plan"]
+        actual = eta(result)
+        delta = drift(plan, current, src.host)
+        delta.update(eta_pct=errors(actual, expected, src.as_of).get("maximum"), missing=len(actual.keys() ^ expected.keys()))
+        out[change] = delta
+        plan = current
+    return out
+
+
+def audit(source, near, expected):
+    """另跑带探针的一遍，核每批实际消耗及依赖解锁，不把探针开销算入计时。"""
+    from labmon.worker.forecast.solvers.hybrid import _Tail
+    from labmon.worker import deps
+    emit = _Tail._emit
+    counts = Counter()
+    intervals = []
+
+    def check(self, h, book, c, probe, t, n, share):
+        r = self.r
+        q, x = c["s"]["L"], c["r"]
+        ready = deps.dep_end(pure.dep_keys(x, c["project"]), self.start, r.ends, r.dead)
+        placed: Optional[List[dict]] = emit(self, h, book, c, probe, t, n, share)
+        if placed:
+            counts["policy"] += int(h not in q["hosts"] or bool(pure.job_block(r.H[h].S["pol"], x, q["project"], q)))
+            counts["dep"] += int(ready is None or ready > t)
+            active = c["s"]["run"]
+            counts["par"] += int(len(active) > (q.get("par") or 1))
+            counts["per_host"] += int(bool(q.get("per_host")) and sum(y[3] == h for y in active) > q["per_host"])
+            counts["horizon"] += int(t <= self.visible or t < self.start or placed[0]["t1"] > self.end)
+            counts["width"] += int(len(placed) != probe["n"] or any(len(y["gpus"]) != x["ngpu"] for y in placed))
+            for row in placed:
+                intervals.append((t, row["t1"], h, row["gpus"], "plan", row.get("excl")))
+        return placed
+
+    with patch.object(_Tail, "_emit", check):
+        data, _ = solve(source, near=near, soft=-1)
+    counts["exclusive"] = int(bool(plan_view.interval_conflict(intervals)))
+    counts["near_conflict"] = int(bool(plan_view._conflict({source.host: data}, {})))
+    summary = data["plan"]["aggregate"]
+    counts["accounting"] = int(sum(row[-1] for row in summary["buckets"]) + len(data["starts"]) + summary["overflow"]
+                               != sum(len(q["jobs"]) for q in source.queues[1].values()))
+    counts["repeat"] = int(data != expected)
+    return dict(counts)
+
+
+def layered(states, near, repeat, full):
+    gc.collect()
+    start = time.monotonic()
+    source, counts = workload(states)
+    build_ms = round((time.monotonic() - start) * 1000, 3)
+    selected = 0 if near == 300 else near
+    result, first_ms = solve(source, near=selected)
+    summary = result["plan"]["aggregate"]
+    times = [first_ms] + [solve(source, near=selected)[1] for _ in range(repeat - 1)]
+    elapsed = median(times)
+    base, base_ms = solve(source, "indexed_des", near)
+    diff = sum(base[key] != result[key] for key in ("starts", "ends", "gang_eta", "plan_index", "plan_peers"))
+    diff += int(base["plan"]["lanes"] != result["plan"]["lanes"])
+    diff += int(base["plan_meta"]["exact_until"] != result["plan_meta"]["exact_until"])
+    tracemalloc.start()
+    try:
+        solve(source, near=near, soft=-1)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    start = time.monotonic()
+    size = payload_size(result)
+    wire_ms = round((time.monotonic() - start) * 1000, 3)
+    checks = audit(source, near, result)
+    changes = jitter(states, result, near)
+    from labmon.worker.forecast.keys import _input_counts
+    _input_counts(source.queues, counts)
+    durations = [round(v["eta"] - source.as_of, 2) if v["eta"] else None for v in summary["projects"].values()]
+    report: dict = dict(
+        counts, eta_s=durations, near_s=near, build_ms=build_ms, indexed_ms=base_ms, first_ms=first_ms, solve_ms=elapsed,
+        cold_total_ms=round(build_ms + first_ms, 3),
+        total_ms=round(build_ms + elapsed, 3), peak_bytes=peak, json_bytes=size, json_ms=wire_ms,
+        summary_bytes=len(json.dumps(summary, separators=(",", ":"), ensure_ascii=False).encode()),
+        diff=diff, near_jobs=len(result["starts"]), audit=checks, violations=sum(checks.values()),
+        covered=len(eta(result)), projects=len(summary["projects"]), overflow=summary["overflow"], jitter=changes)
+    if full:
+        exact, ms, finished = reference(source)
+        report.update(full_ms=ms, finished=finished, ape=errors(eta(result), exact, source.as_of))
+    return report
+
+
+def snapshot_states(root):
+    """复用 worker 的终态归并，只保留回放所需的依赖，不把历史记录写进报告。"""
+    from labmon.worker.deps import DepsMixin
+    states = sorted((json.loads(p.read_text()) for p in root.rglob("status.json")), key=lambda s: -len(s["todo"]))
+    now = max(st["t"] for st in states)
+    parents = {tuple(d[:2]) for st in states for q in st["todo"] for group in (q.get("deps") or {}).values() for d in group}
+    history = []
+    for path in root.rglob("*.jsonl"):
+        with path.open() as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                if (row.get("project"), row.get("name")) in parents and "rc" in row and 0 < (row.get("t1") or 0) <= now:
+                    history.append(row)
+
+    class Replay(DepsMixin):
+        hist = history
+
+        def hist_since(self, since):
+            return None, None
+
+    states[0]["_history"] = Replay().hist_last()
+    return states
+
+
+def scale_bench(args):
+    if args.snapshot:
+        start = time.monotonic()
+        states = snapshot_states(args.snapshot)
+        read_ms = round((time.monotonic() - start) * 1000, 3)
+        return [dict(layered(states, 300, args.repeat, True), read_ms=read_ms)]
+    states = scale_states(args.jobs)
+    windows = (300, 900) if args.jobs >= 100000 else (300,)
+    rows = [layered(states, n, args.repeat, n == 300 and (args.jobs <= 10000 or args.full)) for n in windows]
+    if len(rows) > 1:
+        totals = [{i: t for i, t in enumerate(row["eta_s"]) if t} for row in rows]
+        rows[1]["window_delta_pct"] = errors(totals[0], totals[1], 0)
+    return rows
+
+
+def failed(row):
+    return (row["violations"] or row["diff"] or row["json_bytes"] > 256 * 1024
+            or any(v["missing"] or (v["eta_pct"] or 0) > 2 or any(v[k] for k in _METRICS[:-1])
+                   for v in row["jitter"].values()))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot", type=Path)
     parser.add_argument("--baseline-dir", type=Path)
     parser.add_argument("--solvers", default="indexed_des")
+    parser.add_argument("--scale", action="store_true", help="分层差分，配合 --jobs 10000、100000 或 --snapshot")
+    parser.add_argument("--full", action="store_true", help="十万条也跑完整精确参考")
     parser.add_argument("--dual", action="store_true", help="另测 1500 行双池联合堆")
-    parser.add_argument("--jobs", type=int, default=128)
+    parser.add_argument("--jobs", type=int)
     parser.add_argument("--limit", type=int, default=96)
     parser.add_argument("--repeat", type=int, default=5)
     args = parser.parse_args()
+    args.jobs = args.jobs or (10000 if args.scale else 128)
     try:
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            report, rc = compare(args)
+            if args.scale:
+                report = scale_bench(args)
+                rc = int(any(failed(row) for row in report))
+            else:
+                report, rc = compare(args)
     except Exception:
         print("离线对照失败，请检查输入格式、基线目录和求解器名称。", file=sys.stderr)
         return 2

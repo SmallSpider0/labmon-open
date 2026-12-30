@@ -3,7 +3,7 @@ from collections import Counter
 from .. import frontier as _F
 from ... import common as _C, plan_view as _PV, pure as _P, queue as _Q, runtime as _RT
 from ...pure import _rel_t1
-from ..base import _check_budget, _soft_expired, spec_key
+from ..base import _check_budget, _limits, _soft_expired, spec_key
 from ..windows import _stuck_reason
 from .bulk import _Bulk
 from .dispatch import _Dispatch
@@ -33,6 +33,15 @@ def _stop_prefix(marks, first, following):
     if raw >= _LONG_STEP:
         marks["horizon_covered_s"] = max(first, edge)
     return True
+
+
+def _prefix_done(marks, first, following):
+    budget = _limits.get()
+    target = budget.near_s if budget else 0
+    if target and following > target:
+        marks["horizon_covered_s"] = max(target, marks["horizon_covered_s"])
+        return True
+    return _soft_expired() and _stop_prefix(marks, first, following)
 
 
 class _BacklogRunner(_Dispatch, _Bulk):
@@ -165,8 +174,9 @@ class _BacklogRunner(_Dispatch, _Bulk):
         assert marks is not None
         _check_budget()
         # 准备和选主也计时。全忙时先推进到本遍首次共享放行或自然结束，硬截止仍逐事件检查。
-        if (self.out and t > self.now and self.fluid_from is None and _soft_expired()
-                and _stop_prefix(marks, self.out[0]["t0"] - self.now, t - self.now)):
+        if (self.out and t > self.now and self.fluid_from is None
+                and _prefix_done(marks, self.out[0]["t0"] - self.now, t - self.now)):
+            self.following = t
             self.partial = marks["partial"] = True
             return False
         marks["ticks"] += 1
@@ -183,7 +193,10 @@ class _BacklogRunner(_Dispatch, _Bulk):
         if self.wake_book:
             tick = self.wake_book.clock(self, tick)
         _P.event_clock(self.now, tick, self.ev, self.now + self.horizon)
-        return self._build_result()
+        result = self._build_result()
+        if self.partial and self.marks is not None and "tail" in self.marks:
+            self.marks["tail"](self)
+        return result
 
 
 def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=None,

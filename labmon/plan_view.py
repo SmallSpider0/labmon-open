@@ -67,6 +67,7 @@ def _handoff(entries: dict) -> tuple[dict, set]:
             lanes.append(lane)
         if hid in old:
             updates["plan"] = dict(plan, lanes=lanes)
+            protocol.strip_aggregate(updates, st.get("plan_meta") or {})
         if updates:
             out[hid] = dict(entry, status=dict(st, **updates))
     return out, {h for h, ids in old.items() if ids & current}

@@ -180,7 +180,7 @@ class ForecastModules(SmallTest):
     def test_layers_and_exports(self):
         root = Path(worker.forecast.__file__).parent
         order = ("base res_index wake frontier rate snapshot windows fluid engine room keys input pool.peer "
-                 "pool.placement pool.dispatch pool.bulk pool passes collect result protocol solvers.exact solvers.indexed "
+                 "pool.placement pool.dispatch pool.bulk pool passes collect result protocol solvers.exact solvers.indexed solvers.hybrid "
                  "solvers runtime").split() + [""]
         self.assertFalse(list(root.parent.glob("forecast*.py")))
         files = {".".join(p.relative_to(root).with_suffix("").parts if p.stem != "__init__"
