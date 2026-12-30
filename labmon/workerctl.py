@@ -32,6 +32,7 @@ import re
 import secrets
 import shlex
 import subprocess
+import symtable
 import tarfile
 import threading
 import time
@@ -594,6 +595,51 @@ def _strip_py_source(src: str) -> str:
     return _compress_py_indent(src)
 
 
+def _runtime_globals(scope: symtable.SymbolTable) -> Iterator[str]:
+    """由编译器区分全局引用、局部变量和闭包变量，递归覆盖嵌套作用域。"""
+    for symbol in scope.get_symbols():
+        if symbol.is_global() and symbol.is_referenced():
+            yield symbol.get_name()
+    for child in scope.get_children():
+        yield from _runtime_globals(child)
+
+
+def _statement_start(node: ast.stmt) -> int:
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.decorator_list:
+        return node.decorator_list[0].lineno
+    return node.lineno
+
+
+def _blank_runtime_lines(lines: list[str], start: int, end: int) -> None:
+    for i in range(start, end):
+        lines[i] = "\n" if lines[i].endswith("\n") else ""
+
+
+def _runtime_bindings(block: list[str]) -> set[str]:
+    table = symtable.symtable("".join(block), "labmon_agent.py", "exec")
+    return {s.get_name() for s in table.get_symbols() if s.is_assigned() or s.is_imported()}
+
+
+def _prune_runtime_nodes(lines: list[str], nodes: list[ast.stmt]) -> str:
+    """暂存常驻区的顶层语句，按原行号逐轮放回临时入口间接引用的定义。"""
+    candidates: dict[int, tuple[set[str], list[str]]] = {}
+    for node in nodes:
+        start, end = _statement_start(node) - 1, node.end_lineno or node.lineno
+        block = lines[start:end]
+        candidates[start] = _runtime_bindings(block), block
+        _blank_runtime_lines(lines, start, end)
+
+    while True:
+        result = "".join(lines)
+        refs = set(_runtime_globals(symtable.symtable(result, "_ephemeral_runtime.py", "exec")))
+        needed = [start for start, (names, _) in candidates.items() if refs & names]
+        if not needed:
+            return result
+        for start in needed:
+            _, block = candidates.pop(start)
+            lines[start:start + len(block)] = block
+
+
 def _ephemeral_runtime_source(source: str) -> str:
     """只保留共享定义、临时生命周期和临时命令。按 AST 范围置空，保留上游行号。"""
     lines = source.splitlines(keepends=True)
@@ -603,19 +649,15 @@ def _ephemeral_runtime_source(source: str) -> str:
     if not isinstance(entry, ast.FunctionDef):
         raise ValueError("临时入口无效")
 
-    def clear(start: int, end: int) -> None:
-        for i in range(start - 1, end - 1):
-            lines[i] = "\n" if lines[i].endswith("\n") else ""
-
-    clear(defs["_validate_host_id"].lineno, defs["_has_parent_guard_env"].lineno)
-    clear(defs["_win_pid_alive_fallback"].lineno, entry.lineno)
+    removed = tree.body[tree.body.index(defs["_validate_host_id"]):tree.body.index(defs["_has_parent_guard_env"])]
+    removed += tree.body[tree.body.index(defs["_win_pid_alive_fallback"]):tree.body.index(entry)]
     methods = {n.name: n for n in defs["LabmonAgent"].body if isinstance(n, ast.FunctionDef)}
-    clear(methods["_wait_or_stop"].lineno, methods["stop"].lineno)
+    _blank_runtime_lines(lines, methods["_wait_or_stop"].lineno - 1, methods["stop"].lineno - 1)
     # 兼容部署分支仍在 main 内联注册常驻参数的版本。只选取临时入口所需语句。
     for stmt in entry.body:
         if not _ephemeral_statement(stmt):
-            clear(stmt.lineno, (stmt.end_lineno or stmt.lineno) + 1)
-    result = "".join(lines)
+            _blank_runtime_lines(lines, stmt.lineno - 1, stmt.end_lineno or stmt.lineno)
+    result = _prune_runtime_nodes(lines, removed)
     _check_ephemeral_runtime(result)
     return result
 
