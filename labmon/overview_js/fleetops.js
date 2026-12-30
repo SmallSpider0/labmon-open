@@ -1079,6 +1079,7 @@ function buildOverviewPeopleBridge() {
     iconSvg: name => icon(name),
     syncTopHeight: () => syncTopHeight(),
     morphHtml: (el, html) => morphHtml(el, html),
+    onFlush: () => flushV2FocusAndPops("people"),
   };
 }
 let PER = {};               // 人员抽屉的近 30 天明细（打开时取，2 分钟内不重取）

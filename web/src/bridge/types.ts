@@ -311,6 +311,7 @@ export interface DiskHostBridge {
   readonly hideTip?: () => void;
   readonly iconSvg?: (name: string) => string;
   readonly morphHtml?: (el: HTMLElement, html: string) => void;
+  readonly onFlush?: () => void;
 }
 
 export interface PeopleHostBridge {
@@ -320,6 +321,7 @@ export interface PeopleHostBridge {
   readonly iconSvg?: (name: string) => string;
   readonly syncTopHeight?: () => void;
   readonly morphHtml?: (el: HTMLElement, html: string) => void;
+  readonly onFlush?: () => void;
 }
 
 export interface LogSmokeProps {

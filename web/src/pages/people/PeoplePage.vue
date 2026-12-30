@@ -27,7 +27,7 @@ const showAdd = computed(() => props.context.hasFleet && !props.context.fleetErr
 const missingText = computed(() => props.context.missingNames.join(props.context.listSep));
 
 onMounted(() => props.bridge.syncTopHeight?.());
-onUpdated(() => props.bridge.syncTopHeight?.());
+onUpdated(() => { props.bridge.syncTopHeight?.(); props.bridge.onFlush?.(); });
 </script>
 
 <template>
@@ -36,12 +36,12 @@ onUpdated(() => props.bridge.syncTopHeight?.());
   <template v-else>
     <div v-if="!context.hasFleet" class="card empty">{{ t("admin.people_no_fleet") }}</div>
     <template v-else-if="context.fleetError">
-      <MorphHtml v-if="context.alertsHtml" :html="context.alertsHtml" :morph="bridge.morphHtml" />
+      <MorphHtml v-if="context.alertsHtml" :html="context.alertsHtml" :morph="bridge.morphHtml" :on-applied="bridge.onFlush" />
     </template>
     <template v-else>
-      <MorphHtml v-if="context.alertsHtml" :html="context.alertsHtml" :morph="bridge.morphHtml" />
-      <MorphHtml v-if="context.opStripHtml" :html="context.opStripHtml" :morph="bridge.morphHtml" />
-      <MorphHtml v-if="context.panelHtml" id="fpanel" cls="card" :html="context.panelHtml" :morph="bridge.morphHtml" />
+      <MorphHtml v-if="context.alertsHtml" :html="context.alertsHtml" :morph="bridge.morphHtml" :on-applied="bridge.onFlush" />
+      <MorphHtml v-if="context.opStripHtml" :html="context.opStripHtml" :morph="bridge.morphHtml" :on-applied="bridge.onFlush" />
+      <MorphHtml v-if="context.panelHtml" id="fpanel" cls="card" :html="context.panelHtml" :morph="bridge.morphHtml" :on-applied="bridge.onFlush" />
       <div v-if="context.ferr" class="rn-err" style="margin: 12px 0 0">{{ context.ferr }}</div>
     </template>
 
@@ -55,9 +55,9 @@ onUpdated(() => props.bridge.syncTopHeight?.());
         <span class="mut">{{ t("admin.acct_people_default") }}</span>
         <span :data-tip="context.defaultImage || undefined">{{ t("admin.fops_col_image") }} <b>{{ defaultTag }}</b></span>
         <span>{{ t("admin.fops_col_run_cmd") }} <code>{{ context.defaultRunCmd || "\u2014" }}</code></span>
-        <MorphHtml v-if="context.defaultPopHtml" tag="span" :html="context.defaultPopHtml" :morph="bridge.morphHtml" />
+        <MorphHtml v-if="context.defaultPopHtml" tag="span" :html="context.defaultPopHtml" :morph="bridge.morphHtml" :on-applied="bridge.onFlush" />
       </div>
-      <MorphHtml v-if="context.feedbackHtml" :html="context.feedbackHtml" :morph="bridge.morphHtml" />
+      <MorphHtml v-if="context.feedbackHtml" :html="context.feedbackHtml" :morph="bridge.morphHtml" :on-applied="bridge.onFlush" />
       <p v-if="context.missingNames.length" class="sm mut">{{ t("admin.acct_people_missing", { names: missingText }) }}</p>
       <div class="fwall people-grid">
         <PersonCard

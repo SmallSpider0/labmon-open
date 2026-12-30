@@ -10,11 +10,11 @@
     },
     "v2-people": {
       "file": "v2-people.js",
-      "sha256": "b21e2b2db83b2fdd8e8727306531e2d1147d637996f178a2bd7b58eb8946f8b5"
+      "sha256": "148fe8e16ed5cb6053b724dba50f4394373ff40c8079d57d3ed6c1318ad52018"
     },
     "v2-disk": {
       "file": "v2-disk.js",
-      "sha256": "a3fd2667698ca4d28d4b848f1a0a292e98176849b58b375587d67bdc115862bd"
+      "sha256": "2c47c349db5bc53b45682add8e71268103648a26e0cb2e400603416b08e33c8b"
     }
   },
   "format": "iife",

@@ -205,4 +205,20 @@ describe("PeoplePage Vue 3 岛", () => {
     expect(w.text()).not.toMatch(HAN);
     w.unmount();
   });
+
+  it("更新 defaultPopHtml 插入输入框后回调 bridge.onFlush 以恢复自动聚焦与定位", async () => {
+    const onFlush = vi.fn();
+    const bridge: PeopleHostBridge = { ...makeBridge("zh-CN"), onFlush };
+    const w = mount(PeoplePage, {
+      attachTo: document.body,
+      props: { lang: "zh-CN", context: makeContext({ defaultPopHtml: '<button data-fop="pdef">Edit</button>' }), bridge },
+    });
+    onFlush.mockClear();
+    await w.setProps({
+      context: makeContext({ defaultPopHtml: '<div class="pop"><input id="fpimg" value=""></div>' }),
+    });
+    expect(onFlush).toHaveBeenCalled();
+    expect(w.element.querySelector("#fpimg")).toBeTruthy();
+    w.unmount();
+  });
 });

@@ -93,7 +93,7 @@ const onSelectDomain = (id: string) => {
 };
 
 onMounted(() => { resolveTabsTarget(); props.bridge.syncTopHeight?.(); scrollActiveTab(); focusDriveCard(); });
-onUpdated(() => props.bridge.syncTopHeight?.());
+onUpdated(() => { props.bridge.syncTopHeight?.(); props.bridge.onFlush?.(); });
 watch([() => props.context.activeTab, () => props.context.tabs.length, () => tabsTarget.value, () => props.lang], () => {
   resolveTabsTarget();
   scrollActiveTab();
@@ -134,7 +134,7 @@ onBeforeUnmount(() => { clearDriveHiTimer(); tabScroller.cancel(); });
             :aria-checked="dm.id === context.activeDomainId"
             :class="{ on: dm.id === context.activeDomainId }"
             :data-stg-domain="dm.id"
-            @click="onSelectDomain(dm.id)"
+            @click.stop="onSelectDomain(dm.id)"
           >{{ dm.label }}</button>
         </div>
       </div>
@@ -158,8 +158,8 @@ onBeforeUnmount(() => { clearDriveHiTimer(); tabScroller.cancel(); });
         />
       </div>
 
-      <MorphHtml v-if="context.overviewHtml" :html="context.overviewHtml" :morph="bridge.morphHtml" />
-      <MorphHtml v-if="context.publicHtml" :html="context.publicHtml" :morph="bridge.morphHtml" />
+      <MorphHtml v-if="context.overviewHtml" :html="context.overviewHtml" :morph="bridge.morphHtml" :on-applied="bridge.onFlush" />
+      <MorphHtml v-if="context.publicHtml" :html="context.publicHtml" :morph="bridge.morphHtml" :on-applied="bridge.onFlush" />
 
       <section
         v-if="context.workspaceMode === 'table' && context.wideTable"

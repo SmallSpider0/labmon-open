@@ -2697,26 +2697,46 @@ function diskOverviewStripOpts(K, dom) {
 }
 
 let DK_SORT = {col: "b", dir: -1};
+// 可删：仅离线单文件（无 v2-disk）回退使用，随 M4 离线导出改造一并移除。
+function diskDomainSwitcherOffline(K = D.disk) {
+  const list = diskDomains(K);
+  if (list.length <= 1) return "";
+  const curId = diskActiveDomainId(K);
+  if (list.length <= 5) {
+    const btns = list.map(dm => {
+      const id = dm.domain_id, on = id === curId;
+      return `<button type="button" role="radio" aria-checked="${on}" class="${on ? "on" : ""}" data-stg-domain="${esc(id)}">${esc(diskDomainLabel(dm))}</button>`;
+    }).join("");
+    return `<div class="stg-dom-bar"><span class="sm mut">${esc(t("disk.domain_label"))}</span><div class="seg" role="radiogroup" aria-label="${esc(t("disk.domain_aria"))}">${btns}</div></div>`;
+  }
+  const fmKey = "stg:domain";
+  return `<div class="stg-dom-bar"><span class="sm mut">${esc(t("disk.domain_label"))}</span>${filterMenu({
+    key: fmKey, value: curId, active: false, allLabel: diskDomainLabel(diskActiveDomain(K)),
+    options: list.map(dm => ({value: dm.domain_id, label: diskDomainLabel(dm)})),
+    open: popIs("menu:fm:" + fmKey, ""), ariaLabel: t("disk.domain_aria"), cls: "fm-sm",
+  })}</div>`;
+}
 function diskTab() {
   const domId = diskActiveDomainId(D.disk);
   const dom = diskActiveDomain(D.disk);
   if (!D.disk) return `<div class="card empty">${esc(LIVE && ME && !ME.admin ? t("disk.ov_empty_member") : t("disk.ov_empty_admin"))}</div>`;
   if (LIVE) ensureDiskDetail(domId);
   const K = diskDetailData(domId);
+  const domSwitch = diskDomainSwitcherOffline(D.disk);
   if (dom && dom.kind === "local") {
     const ovOpts = diskOverviewStripOpts(null, dom);
     const ovHtml = ovOpts ? storageOverviewCard(ovOpts) : `<div class="card empty">${esc(t("disk.ov_local_empty"))}</div>`;
-    return ovHtml + diskPublicSection(null, domId) + diskWorkspaceSection(null, domId);
+    return domSwitch + ovHtml + diskPublicSection(null, domId) + diskWorkspaceSection(null, domId);
   }
   if (!K) {
     const detRec = STG_DET_CACHE.get(domId);
     const waitHtml = detRec?.err
       ? `<div class="card rn-err">${esc(t("disk.ov_dom_err", {name: diskDomainLabel(dom || domId), err: detRec.err}))} <button type="button" class="lnk" data-stg-retry="detail" data-dom="${esc(domId)}">${esc(t("common.retry"))}</button></div>`
       : `<div class="card empty">${esc(t("disk.ov_dom_loading", {name: diskDomainLabel(dom || domId)}))}</div>`;
-    return waitHtml + diskPublicSection(null, domId) + diskWorkspaceSection(null, domId);
+    return domSwitch + waitHtml + diskPublicSection(null, domId) + diskWorkspaceSection(null, domId);
   }
-  if (!K.df) return `<div class="card rn-err">${esc(K.error || t("disk.ov_read_err"))}</div>`;
-  return storageOverviewCard(diskOverviewStripOpts(K, dom)) + diskPublicSection(K, domId) + diskWorkspaceSection(K, domId);
+  if (!K.df) return domSwitch + `<div class="card rn-err">${esc(K.error || t("disk.ov_read_err"))}</div>`;
+  return domSwitch + storageOverviewCard(diskOverviewStripOpts(K, dom)) + diskPublicSection(K, domId) + diskWorkspaceSection(K, domId);
 }
 // V2 #/disk 岛桥接上下文（放在懒模块 ov-storage，避免膨胀首屏同步包）。
 function buildOverviewDiskContext(r) {
@@ -2802,6 +2822,7 @@ function buildOverviewDiskBridge() {
     hideTip: () => { if (typeof hideTip === "function") hideTip(); },
     iconSvg: name => icon(name),
     morphHtml: (el, html) => morphHtml(el, html),
+    onFlush: () => flushV2FocusAndPops("disk"),
   };
 }
 // 独立存储明细抽屉（#/disk-drw/<domain>/<id>[/<nodeId>]）：单一职责只展存储，绝不发起 /fleet/person/ 请求或混入服务器算力历史

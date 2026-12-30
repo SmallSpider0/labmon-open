@@ -26,6 +26,9 @@ module.exports = function registerStorageChecks(ctx) {
     ok(!h.includes('class="kpis"'), "顶部紧凑容量带不应再堆叠 4 张大块 KPI 卡");
     ok(!h.includes('class="tm-list'), "空间分布下方不应再渲染重复的 .tm-list 卡片网格");
     ok(!h.includes('data-fold="diskMisc"'), "页底不应再保留独立的系统杂项折叠条");
+    // 离线单文件回退仍保留多存储域切换入口（#2085）
+    has(h, 'data-stg-domain="@shared"');
+    has(h, 'data-stg-domain="bay"');
   });
 
   // 辅助：用 OV.disk 中服务端唯一构树产出的 tree / public_resources 模拟 /api/disk/*（含 depth=1..3 descendants 与 category_counts）

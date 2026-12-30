@@ -5,6 +5,7 @@ const props = withDefaults(
   defineProps<{
     html: string;
     morph?: (el: HTMLElement, html: string) => void;
+    onApplied?: () => void;
     tag?: string;
     cls?: string;
   }>(),
@@ -26,6 +27,7 @@ function apply(html: string): void {
     el.innerHTML = html;
   }
   lastHtml = html;
+  props.onApplied?.();
 }
 
 onMounted(() => apply(props.html));

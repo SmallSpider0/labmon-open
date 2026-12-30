@@ -523,6 +523,12 @@ function v2MountFn(kind) {
   if (kind === "disk") return reg.mountDisk || null;
   return null;
 }
+function flushV2FocusAndPops(kind) {
+  if (!V2_ACTIVE || (kind && V2_ACTIVE.kind !== kind)) return;
+  if (FFOCUS) { const f = document.getElementById(FFOCUS); if (f) { f.focus({preventScroll: true}); FFOCUS = null; } }
+  tipCheck();
+  fitPops();
+}
 function mountOrUpdateV2Island(kind, r, view, bannersHtml, how = false) {
   const mountFn = v2MountFn(kind);
   const mountId = `v2-mount-${kind}`;
@@ -542,7 +548,7 @@ function mountOrUpdateV2Island(kind, r, view, bannersHtml, how = false) {
       V2_ACTIVE.filterKey = nextKey;
     }
     V2_ACTIVE.handle.update(nextProps);
-    return;
+    return true;
   }
   unmountV2Island();
   // 用真实 DOM 节点挂载（兼顾浏览器与 dom.js 最小桩：innerHTML 不解析子节点的 id，必须保留元素引用并 appendChild）。
@@ -562,6 +568,7 @@ function mountOrUpdateV2Island(kind, r, view, bannersHtml, how = false) {
     const bridge = kind === "log" ? buildOverviewV2Bridge() : kind === "people" ? buildOverviewPeopleBridge() : buildOverviewDiskBridge();
     V2_ACTIVE = {kind, view, bEl, el, filterKey: nextKey, handle: mountFn(el, bridge, nextProps)};
   }
+  return false;
 }
 function buildOverviewV2Context() {
   const fl = D.fleet || null;
@@ -784,11 +791,14 @@ function render(how, _kpiMemo = null) {
     const bannersHtml = standbyBar() + lanBar();
     const mountFn = LIVE ? v2MountFn(r.kind) : null;
     if (mountFn) {
-      mountOrUpdateV2Island(r.kind, r, view, bannersHtml, how);
+      const updated = mountOrUpdateV2Island(r.kind, r, view, bannersHtml, how);
       drawer(r, getKpi);
-      if (FFOCUS) { const el = document.getElementById(FFOCUS); el?.focus({preventScroll: true}); FFOCUS = null; }
-      tipCheck();
-      fitPops();
+      if (updated) {
+        const wantKind = r.kind;
+        Promise.resolve().then(() => Promise.resolve()).then(() => flushV2FocusAndPops(wantKind));
+      } else {
+        flushV2FocusAndPops(r.kind);
+      }
       return;
     }
     const modName = r.kind === "log" ? "v2-log" : r.kind === "people" ? "v2-people" : "v2-disk";
@@ -1222,7 +1232,10 @@ document.addEventListener("toggle", e => {
   }
 }, true);
 document.addEventListener("keydown", e => {
-  if (e.target?.closest?.("#v2-mount-log, #v2-mount-disk") && (e.target.closest?.("[data-fmenu], [data-fmpop], [data-fmq], [data-rtriage], [data-pop-field]") || (e.key === "Escape" && document.querySelector("#v2-mount-log .pop, #v2-mount-disk .fm-pop")))) return;
+  // 仅跳过 Vue 接管的菜单键盘事件，保留岛内遗留 filterMenu（如 dkcleanrepl:*）的宿主方向键/回车/Esc 处理。
+  const inVueLogMenu = e.target?.closest?.("#v2-mount-log") && (e.target.closest?.("[data-fmenu], [data-fmpop], [data-fmq], [data-rtriage], [data-pop-field]") || (e.key === "Escape" && document.querySelector("#v2-mount-log .pop")));
+  const inVueDiskDomainMenu = e.target?.closest?.("#v2-mount-disk") && (e.target.closest?.('[data-fmenu="stg:domain"], [data-fmpop="stg:domain"], [data-fmq="stg:domain"]') || (e.key === "Escape" && document.querySelector('#v2-mount-disk [data-fmpop="stg:domain"]')));
+  if (inVueLogMenu || inVueDiskDomainMenu) return;
   if (filterMenuKey(e, () => closePop())) return;
   if (e.key === "[" && !e.metaKey && !e.ctrlKey && !e.altKey && !e.target.closest?.("input,textarea,select,[contenteditable]")) {
     e.preventDefault(); return document.querySelector("[data-side]")?.click();
@@ -1467,6 +1480,11 @@ document.addEventListener("click", e => {
       FFOCUS = trig;
       return poolAct("share_pick", {v: val});
     }
+    if (key === "stg:domain") {
+      FFOCUS = trig;
+      diskSelectDomain(val);
+      return render("keep");
+    }
     if (key.startsWith("dkcleanrepl:")) {
       FFOCUS = trig;
       if (STG_CLEAN_DRAFT) STG_CLEAN_DRAFT.replacement = val;
@@ -1509,6 +1527,8 @@ document.addEventListener("click", e => {
   }
   const dkm = e.target.closest?.("[data-dkmanage]");
   if (dkm) { FDK.manage = !FDK.manage; return render("keep"); }
+  const stgDom = e.target.closest?.("button[data-stg-domain]");
+  if (stgDom) { diskSelectDomain(stgDom.dataset.stgDomain); return render("keep"); }
   const stgPf = e.target.closest?.("button[data-stg-pfilter]");
   if (stgPf) { STG_PUB_FILTER = stgPf.dataset.stgPfilter || "all"; return render("keep"); }
   const stgPexp = e.target.closest?.("button[data-stg-pexp]");
