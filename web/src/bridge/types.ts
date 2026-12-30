@@ -1061,6 +1061,28 @@ export interface OpsPoolQueueFilterOption {
   readonly label: string;
 }
 
+export interface OpsPoolCandChip {
+  readonly key: string;
+  readonly href: string;
+  readonly dot: string;
+  readonly label: string;
+  readonly meta: string;
+}
+
+export interface OpsPoolCandModel {
+  readonly inline: boolean;
+  readonly countText: string;
+  readonly title: string;
+  readonly expandText: string;
+  readonly collapseText: string;
+  readonly hostsLabel: string;
+  readonly fleetLabel: string;
+  readonly hostChips: ReadonlyArray<OpsPoolCandChip>;
+  readonly fleetChips: ReadonlyArray<OpsPoolCandChip>;
+  readonly newBtnHtml: string;
+  readonly goScmLabel: string;
+}
+
 export interface OpsPoolDetailsModel {
   readonly mode: "shared" | "public";
   readonly sharedHtml: string;
@@ -1085,6 +1107,7 @@ export interface OpsPoolDetailsModel {
   readonly racksMeta: string;
   readonly racksBodyHtml: string;
   readonly candHtml: string;
+  readonly candModel: OpsPoolCandModel | null;
 }
 
 export interface OpsPoolCardModel {
@@ -1115,6 +1138,7 @@ export interface PoolHostContext {
   readonly newBtnHtml: string;
   readonly lanTip: string;
   readonly candHtml: string;
+  readonly candModel: OpsPoolCandModel | null;
   readonly errorText: string;
   readonly canPoolManage: boolean;
   readonly fixLanText: string;
@@ -1126,6 +1150,48 @@ export interface PoolHostContext {
 export interface PoolPageProps {
   readonly lang: Language;
   readonly context: PoolHostContext;
+}
+
+export interface MeAvatarPreview {
+  readonly src: string;
+  readonly label: string;
+  readonly saveLabel: string;
+  readonly busy: boolean;
+}
+
+export interface MeTokFold {
+  readonly open: boolean;
+  readonly summary: string;
+  readonly meta: string;
+  readonly headHtml: string;
+  readonly bodyHtml: string;
+}
+
+export interface MeHostContext {
+  readonly mode: "offline" | "token-ro" | "ok";
+  readonly tab: string;
+  readonly name: string;
+  readonly isAdmin: boolean;
+  readonly isAccount: boolean;
+  readonly roleLabel: string;
+  readonly entryLabel: string;
+  readonly canText: string;
+  readonly summaryText: string;
+  readonly avHtml: string;
+  readonly avPick: boolean;
+  readonly avBusy: boolean;
+  readonly avPreview: MeAvatarPreview | null;
+  readonly actionsMenuHtml: string;
+  readonly logoutIconHtml: string;
+  readonly feedbackHtml: string;
+  readonly loadErr: string;
+  readonly sections: ReadonlyArray<string>;
+  readonly tokFold: MeTokFold | null;
+}
+
+export interface MePageProps {
+  readonly lang: Language;
+  readonly context: MeHostContext;
 }
 
 export interface OpsHostBridge {
@@ -1203,6 +1269,11 @@ export interface LabmonV2Registry {
     bridge: OpsHostBridge,
     initial: PoolPageProps,
   ) => IslandHandle<PoolPageProps>;
+  mountMe?: (
+    container: HTMLElement,
+    bridge: OpsHostBridge,
+    initial: MePageProps,
+  ) => IslandHandle<MePageProps>;
 }
 
 declare global {

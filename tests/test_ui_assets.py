@@ -449,7 +449,7 @@ const tick = () => new Promise(r => setImmediate(r));
       assert.ok(oi >= 0 && oi < gi, `page=${kind} 含 ov-fleetgrab 时须在其前包含 ov-fleetops: ${mods.join(",")}`);
     }
   }
-  const drwKinds = ["homecust", "kpi", "help", "announce", "proj", "maint", "arch", "otherproj", "newproj", "ext", "shared", "srv", "new", "renew", "merge", "auto", "recover", "grab", "colabedit", "colabgrab", "colabcu", "colabdrive", "colabevents", "colaboauth", "logtail", "disk", "pool", "poolexpand", "person", "host", "__other__"];
+  const drwKinds = ["homecust", "kpi", "help", "announce", "proj", "maint", "arch", "otherproj", "newproj", "ext", "shared", "srv", "new", "renew", "merge", "auto", "recover", "grab", "colabedit", "colabgrab", "colabcu", "colabdrive", "colabevents", "colaboauth", "logtail", "disk", "pool", "person", "host", "__other__"];
   for (const k of drwKinds) {
     const mods = run(oCtx, `overviewModulesForDrawer(${JSON.stringify({k})})`);
     const gi = mods.indexOf("ov-fleetgrab");

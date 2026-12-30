@@ -7,12 +7,15 @@ import type {
   HostsPageProps,
   IslandHandle,
   LabmonV2Registry,
+  MeHostContext,
+  MePageProps,
   OpsHostBridge,
   PoolHostContext,
   PoolPageProps,
 } from "../bridge/types";
 import HostDetailPage from "../pages/ops/HostDetailPage.vue";
 import HostsPage from "../pages/ops/HostsPage.vue";
+import MePage from "../pages/ops/MePage.vue";
 import PoolPage from "../pages/ops/PoolPage.vue";
 
 function createOpsHandle<C>(
@@ -112,12 +115,38 @@ export function mountPool(
   );
 }
 
+export function mountMe(
+  container: HTMLElement,
+  bridge: OpsHostBridge,
+  initial: MePageProps,
+): IslandHandle<MePageProps> {
+  const state = reactive<{ lang: Language; context: MeHostContext }>({
+    lang: initial.lang ?? bridge.lang(),
+    context: initial.context,
+  });
+  const app = createApp({
+    name: "LabmonV2MeRoot",
+    render() {
+      return h(MePage, { lang: state.lang, context: state.context, bridge });
+    },
+  });
+  app.mount(container);
+  return createOpsHandle(
+    (next) => {
+      if (next.lang !== undefined) state.lang = next.lang;
+      if (next.context !== undefined) state.context = next.context;
+    },
+    () => app.unmount(),
+  );
+}
+
 function registerIsland(): LabmonV2Registry | null {
   if (typeof window === "undefined") return null;
   const reg: LabmonV2Registry = window.__LABMON_V2__ ?? { version: 1 };
   reg.mountHosts = mountHosts;
   reg.mountHost = mountHost;
   reg.mountPool = mountPool;
+  reg.mountMe = mountMe;
   window.__LABMON_V2__ = reg;
   return reg;
 }

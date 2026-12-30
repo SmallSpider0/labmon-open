@@ -5,7 +5,6 @@ module.exports = function register(ctx) {
   const {t, ta, ok, has, run, el, accCtx, pjCtx, page, ADMIN_ME, J, clean} = ctx;
   const OV = J("overview_pool_limit.json");
   const PJ = J("project_pool_limit.json");
-  const PEX_LIM = J("pool_limit_expand_preview.json");
   const HAN = /[\u4e00-\u9fff]/;
   const admMe = {...ADMIN_ME, name: "boss", fleet_person: "Boss", account: true, write: true, ops: true, entry: "lan", scopes: ["admin"]};
   const OPTS = {
@@ -35,7 +34,6 @@ module.exports = function register(ctx) {
     A.fetch = (u, o) => {
       if (String(u).startsWith("overview.json")) return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => structuredClone(snap)});
       if (u.startsWith("api/pools/options")) return Promise.resolve({ok: true, status: 200, json: async () => structuredClone(OPTS)});
-      if (u === "api/pools/expand/preview") return Promise.resolve({ok: true, status: 200, json: async () => structuredClone(PEX_LIM)});
       const body = o?.body ? JSON.parse(o.body) : null;
       run(A, `POSTED.push(${JSON.stringify([u, body])})`);
       return Promise.resolve({ok: true, status: 200, json: async () => ({msg: "已保存", max_job_min: body?.max_job_min, job_limit_status: "pending"})});
@@ -102,7 +100,7 @@ module.exports = function register(ctx) {
     ok(s3 && !("max_job_min" in s3[1]), "个人池保存载荷不得含 max_job_min");
   });
 
-  ta("pool_limit", "队列跳过/阻塞原因、跨池去重、项目选池后缀与扩池限长徽标", async () => {
+  ta("pool_limit", "队列跳过/阻塞原因、跨池去重与项目选池后缀", async () => {
     const A = mkAdm("#/pool/public/pool-limit-custom");
     const hc = page(A, "#/pool/public/pool-limit-custom");
     has(hc, "超过时长上限"); has(hc, "缺少时长"); has(hc, "由其他池承接");
@@ -133,11 +131,6 @@ module.exports = function register(ctx) {
     const qnHtml = run(A, '(() => { const p = D.projects[0]; return qnTargetHtml(p, {mode: "auto", sel: new Set(), groupPools: [], drivePools: []}, projPoolMeta(p), "", "").html; })()');
     has(qnHtml, "（≤ 4 小时）");
 
-    page(A, "#/pool/expand"); await tick();
-    const expHtml = el(A, "drwp").innerHTML;
-    clean(expHtml, "扩池限长预览");
-    has(expHtml, 'data-pex-limit="1"'); has(expHtml, "限长 限长 4h 池 ≤ 4 小时");
-    has(expHtml, "请填写 est_min 或选择不限时长的授权池。");
     const zhCanary = run(A, `waitStateMeta({state: "job_canary_wait"})`);
     ok(zhCanary.label === "等待同类试跑" && zhCanary.tone === "mute", "job_canary_wait 中文短码应正确映射");
     const zhEq = run(A, `jobRunGuardBadge({pool_max_job_min: 60, equiv_run_min: 25})`);

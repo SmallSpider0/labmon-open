@@ -2317,8 +2317,9 @@ function accPushHintBanner() {
     dismissible: false,
   });
 }
-function mePage(tab, r = null) {
-  if (!LIVE || !ME) return `<div class="card"><div class="empty">${esc(t("member.acct_me_offline"))}</div></div>`;
+// 个人账号页（#/me）单一视图模型（在线 v2-ops 与离线单文件共用）
+function mePageModel(tab, r = null) {
+  if (!LIVE || !ME) return {mode: "offline", tab: tab || "profile", name: "", isAdmin: false, isAccount: false, roleLabel: "", entryLabel: "", canText: "", summaryText: "", avHtml: "", avPick: false, avBusy: false, avPreview: null, actionsMenuHtml: "", logoutIconHtml: "", feedbackHtml: "", loadErr: "", sections: [], tokFold: null};
   if (!ACC.at.me) accLoad("me");
   const M = ACC.me || ME, info = M.scope_info || {};
   const pwSub = M.account ? accountFormSubPop("pw", M.name, t("member.acct_me_pw_btn"), `
@@ -2328,22 +2329,20 @@ function mePage(tab, r = null) {
     <label>${esc(t("member.acct_me_pw_new2"))}<input class="ain" id="acpn2" type="password" autocomplete="new-password" required></label>
     <p class="sm mut">${esc(t("member.acct_me_pw_note"))}</p>`) : null;
   const avRmSub = M.account && M.avatar_v ? avatarRemoveSubPop(M) : null;
-  const avInner = ACC.av ? `<span class="uav has-av" aria-hidden="true"><img class="av-img" src="${esc(ACC.av.data)}" alt=""></span>` : accAv(M.name);
+  const avHtml = ACC.av ? `<span class="uav has-av" aria-hidden="true"><img class="av-img" src="${esc(ACC.av.data)}" alt=""></span>` : accAv(M.name);
   const accBusy = !!ACC.busy;
-  const avEl = M.account
-    ? `<button type="button" class="acc-av-btn" data-acc="av-pick" aria-label="${esc(t("member.acct_av_change_aria"))}" ${tip(t("member.acct_av_change_tip"))} ${accBusy ? "disabled" : ""}>${avInner}<span class="acc-av-ov" aria-hidden="true">${esc(t("member.acct_av_change_short"))}</span></button>`
-    : avInner;
-  const avFileInp = M.account ? `<input type="file" id="acavfile" data-avfile accept="image/png,image/jpeg,image/webp" hidden>` : "";
-  const accMenu = M.account ? popMenu("acc-actions", M.name, {label: t("member.acct_me_actions"), disabled: accBusy}, [
+  const actionsMenuHtml = M.account ? popMenu("acc-actions", M.name, {label: t("member.acct_me_actions"), disabled: accBusy}, [
     {label: t("member.acct_me_pw_btn"), ico: "lock", id: "open-pw", attrs: 'data-acc="open-pw"'},
     {label: t("member.acct_av_change_aria"), ico: "user", disabled: accBusy, attrs: 'data-acc="av-pick"'},
     M.avatar_v ? {sep: true} : null,
     M.avatar_v ? {label: t("member.acct_av_rm_btn"), ico: "undo", danger: true, disabled: accBusy, attrs: 'data-acc="av-rm"'} : null,
   ], {subPops: [pwSub, avRmSub]}) : "";
-  const avPrev = M.account && ACC.av ? `<div class="av-prev" role="status"><span class="uav s has-av" aria-hidden="true"><img class="av-img" src="${esc(ACC.av.data)}" alt=""></span>
-      <span class="sm">${esc(t("member.acct_av_preview", {size: AV_SIZE, kb: Math.max(1, Math.round(ACC.av.bytes / 1024))}))}</span><span class="sp"></span>
-      <button type="button" class="btn pri mini-btn" data-acc="av-save" ${ACC.busy ? "disabled" : ""}>${esc(t(ACC.busy ? "member.acct_av_uploading" : "member.acct_av_save"))}</button>
-      <button type="button" class="btn mini-btn" data-acc="av-cancel" ${ACC.busy ? "disabled" : ""}>${esc(t("member.acct_cancel"))}</button></div>` : "";
+  const avPreview = M.account && ACC.av ? {
+    src: ACC.av.data,
+    label: t("member.acct_av_preview", {size: AV_SIZE, kb: Math.max(1, Math.round(ACC.av.bytes / 1024))}),
+    saveLabel: t(ACC.busy ? "member.acct_av_uploading" : "member.acct_av_save"),
+    busy: accBusy,
+  } : null;
   const hostN = M.admin ? (D.hosts || []).length : myHosts().length;
   const poolN = M.admin ? (D.pool?.pools || []).length : Math.max((M.pools || []).length, (D.pool?.pools || []).length);
   const projN = M.admin ? (D.projects || []).length : (M.own || []).length;
@@ -2352,46 +2351,83 @@ function mePage(tab, r = null) {
     poolN ? t("member.acct_me_pool_n", {n: poolN}) : "",
     projN ? t("member.acct_me_proj_n", {n: projN}) : "",
   ].filter(Boolean);
-  const head = `<section class="card"><div class="acc-hd">${avEl}${avFileInp}<div class="who"><div class="acc-name"><b>${esc(M.name)}</b>
-      <span class="badge ${M.admin ? "b-ok" : "b-mute"}">${esc(roleDisplayName(M.role, M.role_name))}</span>${M.admin ? `<span class="badge b-mute">${esc(t("member.acct_me_from_entry", {entry: entryDisplayName(M.entry, M.entry_name)}))}</span>` : ""}</div>
-      <div class="sm mut acc-can">${esc(meCan(M, info))}</div>${sumParts.length ? `<div class="sm mut acc-summary">${esc(sumParts.join(" · "))}</div>` : ""}</div>
-      ${M.account ? `<div class="acc-hd-actions">${accMenu}<button class="btn" data-acc="out">${icon("power")}${esc(t("member.acct_me_logout"))}</button></div>` : ""}</div>${avPrev}${accLine("av")}${accLine("pw")}${accLine("top")}${ACC.loadError.me ? `<div class="rn-err">${esc(ACC.loadError.me)}</div>` : ""}</section>`;
-  if (!M.account) return head + clientSec(M) + `<div class="card"><div class="empty">${esc(t("member.acct_me_token_ro"))}</div></div>`;
-  if (tab === "push") return head + pushSec(M) + recentPushSec(M);
-  if (tab === "security") {
-    const ss = M.sessions || [], tk = M.tokens || [];
-    const sess = dSec(t("member.acct_me_sess_title"), (ss.length ? `<div class="ulist">${ss.map(x => accItem(x, info)).join("")}</div>`
-      : `<div class="empty">${esc(t("member.acct_empty_dot"))}</div>`) + accLine("session"), `${helpTip("acc_sessions")}<span class="sm mut">${esc(t("member.acct_me_sess_meta", {n: ss.length}))}</span>`);
-    const draft = popIs("acc-tok", M.name) ? POP.draft : {};
-    const sel = draft.toks || (M.token_scopes || [])[0];
-    const opts = (M.token_scopes || []).map(s => `<label class="rg-to"><input type="radio" name="acs" data-pop-field="toks" value="${esc(s)}"${s === sel ? " checked" : ""}><span><b>${esc(info[s]?.[0] || s)}</b>${info[s]?.[1] ? `<div class="sm mut">${esc(info[s][1])}</div>` : ""}</span></label>`).join("");
-    const hasAdmScope = !!(M.admin && (M.token_scopes || []).includes("admin"));
-    const admOpt = hasAdmScope ? `<div class="field" id="acne-wrap"${sel === "admin" ? "" : " hidden"}>${
-      M.entry === "lan"
-        ? `<label class="pop-ck"><input type="checkbox" id="acne" data-pop-field="tokne"${draft.tokne ? " checked" : ""}><span>${esc(t("member.acct_me_tok_perm_lan"))}</span></label>`
-        : `<label class="pop-ck"><input type="checkbox" id="acne" disabled><span>${esc(t("member.acct_me_tok_perm_pub"))}</span></label>`
-    }</div>` : "";
-    const tokPop = accountFormPop("tok", M.name, t("member.acct_me_tok_create"), `
-      <label>${esc(t("member.acct_me_tok_name"))}<input class="ain" id="acn" data-pop-field="tokn" value="${esc(draft.tokn || "")}" placeholder="${esc(t("member.acct_me_tok_name_ph"))}" maxlength="40" autocomplete="off"></label>
-      <div class="field"><span>${esc(t("member.acct_me_tok_scope"))}</span><div class="rg-tos" id="acs" role="radiogroup" aria-label="${esc(t("member.acct_me_tok_scope"))}">${opts}</div></div>${admOpt}`);
-    const tokHeader = `<code>Authorization: Bearer &lt;${esc(t("member.acct_tok_header_ph"))}&gt;</code>`;
-    const tokBody = `<div class="sm mut" style="margin-bottom:8px">${t("member.acct_me_tok_note", {login: "<code>labmon login</code>", header: tokHeader})}</div>
-      ${tk.length ? `<div class="ulist">${tk.map(x => accItem(x, info)).join("")}</div>` : `<div class="empty">${esc(t("member.acct_me_tok_empty"))}</div>`}
-      ${accShow("tok")}${accLine("tok")}`;
-    let toks = "";
-    if (M.admin) {
-      toks = dSec(t("member.acct_me_tok_title"), tokBody, `${helpTip("acc_tokens")}<span class="sm mut">${t("member.acct_me_tok_meta_adm", {n: tk.length, login: "<code>labmon login</code>"})}</span><span class="sp"></span>${tokPop}`);
-    } else {
-      const tokOpen = !!(r?.openTokens || ACC.tokOpen || popIs("acc-tok", M.name) || ACC.show?.k === "tok" || ACC.msg?.k === "tok" || ACC.err?.k === "tok");
-      toks = `<section class="card"><details class="dfold tok-fold" data-tokfold${tokOpen ? " open" : ""}>
-        <summary class="tok-sum"><b>${esc(t("member.acct_me_tok_fold_sum"))}</b><span class="sm mut">${esc(tk.length ? t("member.acct_me_tok_fold_has", {n: tk.length}) : t("member.acct_me_tok_fold_none"))}</span></summary>
-        <div class="tok-body"><div class="row wrap" style="gap:8px;align-items:center;margin-bottom:8px">${helpTip("acc_tokens")}<span class="sp"></span>${tokPop}</div>${tokBody}</div>
-      </details></section>`;
-    }
-    return head + sess + toks;
-  }
-  return head + accPushHintBanner() + googleEmailSec(M) + clientSec(M);
+  const base = {
+    tab: tab || "profile", name: M.name, isAdmin: !!M.admin, isAccount: !!M.account,
+    roleLabel: roleDisplayName(M.role, M.role_name),
+    entryLabel: M.admin ? t("member.acct_me_from_entry", {entry: entryDisplayName(M.entry, M.entry_name)}) : "",
+    canText: meCan(M, info), summaryText: sumParts.join(" · "),
+    avHtml, avPick: !!M.account, avBusy: accBusy, avPreview, actionsMenuHtml,
+    logoutIconHtml: M.account ? icon("power") : "",
+    feedbackHtml: accLine("av") + accLine("pw") + accLine("top"),
+    loadErr: ACC.loadError.me || "",
+    sections: [], tokFold: null,
+  };
+  if (!M.account) return {...base, mode: "token-ro", sections: [clientSec(M)].filter(Boolean)};
+  if (tab === "push") return {...base, mode: "ok", sections: [pushSec(M), recentPushSec(M)].filter(Boolean)};
+  if (tab === "security") return meSecurityModel(base, M, info, r);
+  return {...base, mode: "ok", sections: [accPushHintBanner(), googleEmailSec(M), clientSec(M)].filter(Boolean)};
 }
+function meSecurityModel(base, M, info, r) {
+  const ss = M.sessions || [], tk = M.tokens || [];
+  const sess = dSec(t("member.acct_me_sess_title"), (ss.length ? `<div class="ulist">${ss.map(x => accItem(x, info)).join("")}</div>`
+    : `<div class="empty">${esc(t("member.acct_empty_dot"))}</div>`) + accLine("session"), `${helpTip("acc_sessions")}<span class="sm mut">${esc(t("member.acct_me_sess_meta", {n: ss.length}))}</span>`);
+  const draft = popIs("acc-tok", M.name) ? POP.draft : {};
+  const sel = draft.toks || (M.token_scopes || [])[0];
+  const opts = (M.token_scopes || []).map(s => `<label class="rg-to"><input type="radio" name="acs" data-pop-field="toks" value="${esc(s)}"${s === sel ? " checked" : ""}><span><b>${esc(info[s]?.[0] || s)}</b>${info[s]?.[1] ? `<div class="sm mut">${esc(info[s][1])}</div>` : ""}</span></label>`).join("");
+  const hasAdmScope = !!(M.admin && (M.token_scopes || []).includes("admin"));
+  const admOpt = hasAdmScope ? `<div class="field" id="acne-wrap"${sel === "admin" ? "" : " hidden"}>${
+    M.entry === "lan"
+      ? `<label class="pop-ck"><input type="checkbox" id="acne" data-pop-field="tokne"${draft.tokne ? " checked" : ""}><span>${esc(t("member.acct_me_tok_perm_lan"))}</span></label>`
+      : `<label class="pop-ck"><input type="checkbox" id="acne" disabled><span>${esc(t("member.acct_me_tok_perm_pub"))}</span></label>`
+  }</div>` : "";
+  const tokPop = accountFormPop("tok", M.name, t("member.acct_me_tok_create"), `
+    <label>${esc(t("member.acct_me_tok_name"))}<input class="ain" id="acn" data-pop-field="tokn" value="${esc(draft.tokn || "")}" placeholder="${esc(t("member.acct_me_tok_name_ph"))}" maxlength="40" autocomplete="off"></label>
+    <div class="field"><span>${esc(t("member.acct_me_tok_scope"))}</span><div class="rg-tos" id="acs" role="radiogroup" aria-label="${esc(t("member.acct_me_tok_scope"))}">${opts}</div></div>${admOpt}`);
+  const tokHeader = `<code>Authorization: Bearer &lt;${esc(t("member.acct_tok_header_ph"))}&gt;</code>`;
+  const tokBody = `<div class="sm mut" style="margin-bottom:8px">${t("member.acct_me_tok_note", {login: "<code>labmon login</code>", header: tokHeader})}</div>
+    ${tk.length ? `<div class="ulist">${tk.map(x => accItem(x, info)).join("")}</div>` : `<div class="empty">${esc(t("member.acct_me_tok_empty"))}</div>`}
+    ${accShow("tok")}${accLine("tok")}`;
+  if (M.admin) {
+    const toks = dSec(t("member.acct_me_tok_title"), tokBody, `${helpTip("acc_tokens")}<span class="sm mut">${t("member.acct_me_tok_meta_adm", {n: tk.length, login: "<code>labmon login</code>"})}</span><span class="sp"></span>${tokPop}`);
+    return {...base, mode: "ok", sections: [sess, toks], tokFold: null};
+  }
+  const open = !!(r?.openTokens || ACC.tokOpen || popIs("acc-tok", M.name) || ACC.show?.k === "tok" || ACC.msg?.k === "tok" || ACC.err?.k === "tok");
+  return {
+    ...base, mode: "ok", sections: [sess],
+    tokFold: {
+      open,
+      summary: t("member.acct_me_tok_fold_sum"),
+      meta: tk.length ? t("member.acct_me_tok_fold_has", {n: tk.length}) : t("member.acct_me_tok_fold_none"),
+      headHtml: `${helpTip("acc_tokens")}<span class="sp"></span>${tokPop}`,
+      bodyHtml: tokBody,
+    },
+  };
+}
+function mePageFromModel(m) {
+  if (m.mode === "offline") return `<div class="card"><div class="empty">${esc(t("member.acct_me_offline"))}</div></div>`;
+  const avEl = m.avPick
+    ? `<button type="button" class="acc-av-btn" data-acc="av-pick" aria-label="${esc(t("member.acct_av_change_aria"))}" ${tip(t("member.acct_av_change_tip"))} ${m.avBusy ? "disabled" : ""}>${m.avHtml}<span class="acc-av-ov" aria-hidden="true">${esc(t("member.acct_av_change_short"))}</span></button>`
+    : m.avHtml;
+  const avFileInp = m.avPick ? `<input type="file" id="acavfile" data-avfile accept="image/png,image/jpeg,image/webp" hidden>` : "";
+  const avPrev = m.avPreview ? `<div class="av-prev" role="status"><span class="uav s has-av" aria-hidden="true"><img class="av-img" src="${esc(m.avPreview.src)}" alt=""></span>
+    <span class="sm">${esc(m.avPreview.label)}</span><span class="sp"></span>
+    <button type="button" class="btn pri mini-btn" data-acc="av-save" ${m.avPreview.busy ? "disabled" : ""}>${esc(m.avPreview.saveLabel)}</button>
+    <button type="button" class="btn mini-btn" data-acc="av-cancel" ${m.avPreview.busy ? "disabled" : ""}>${esc(t("member.acct_cancel"))}</button></div>` : "";
+  const head = `<section class="card"><div class="acc-hd">${avEl}${avFileInp}<div class="who"><div class="acc-name"><b>${esc(m.name)}</b>
+    <span class="badge ${m.isAdmin ? "b-ok" : "b-mute"}">${esc(m.roleLabel)}</span>${m.entryLabel ? `<span class="badge b-mute">${esc(m.entryLabel)}</span>` : ""}</div>
+    <div class="sm mut acc-can">${esc(m.canText)}</div>${m.summaryText ? `<div class="sm mut acc-summary">${esc(m.summaryText)}</div>` : ""}</div>
+    ${m.isAccount ? `<div class="acc-hd-actions">${m.actionsMenuHtml}<button class="btn" data-acc="out">${m.logoutIconHtml}${esc(t("member.acct_me_logout"))}</button></div>` : ""}</div>${avPrev}${m.feedbackHtml}${m.loadErr ? `<div class="rn-err">${esc(m.loadErr)}</div>` : ""}</section>`;
+  const body = m.sections.join("")
+    + (m.tokFold ? `<section class="card"><details class="dfold tok-fold" data-tokfold${m.tokFold.open ? " open" : ""}>
+      <summary class="tok-sum"><b>${esc(m.tokFold.summary)}</b><span class="sm mut">${esc(m.tokFold.meta)}</span></summary>
+      <div class="tok-body"><div class="row wrap" style="gap:8px;align-items:center;margin-bottom:8px">${m.tokFold.headHtml}</div>${m.tokFold.bodyHtml}</div>
+    </details></section>` : "")
+    + (m.mode === "token-ro" ? `<div class="card"><div class="empty">${esc(t("member.acct_me_token_ro"))}</div></div>` : "");
+  return head + body;
+}
+function buildOverviewMeContext(tab, r = null) { return mePageModel(tab, r); }
+// 可删：仅离线单文件（无 v2-ops）回退使用，随 M4 离线导出改造一并移除。
+function mePage(tab, r = null) { return mePageFromModel(mePageModel(tab, r)); }
 function accStatus(u, brief = false) {
   if (u.lock) return `<span class="badge b-bad">${esc(brief ? t("member.acct_st_locked_short") : t("member.acct_st_locked_full", {when: tsNear(u.lock)}))}</span>`;
   if (u.pw) return brief ? "" : `<span class="badge b-ok">${esc(t("member.acct_st_ok"))}</span>`;

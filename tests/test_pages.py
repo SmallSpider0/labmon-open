@@ -3391,13 +3391,15 @@ class HostMaintenancePageTest(LargeTest):
         self.assertEqual(json.loads(p.stdout.strip()), {"ctxKept": True, "patched": True, "bound": True, "placedId": "fm-jlane-panel", "unbound": True, "keepTlhost": True})
 
     def test_v2_ops_island_online_e2e(self):
-        """M3-6a：在线 #/hosts、#/host/<id>、#/pool 挂载 v2-ops 岛并验证 XSS 防护、切换卸载与离线薄包装兼容。"""
+        """M3-6a/c：在线 #/hosts、#/host/<id>、#/pool、#/me 挂载 v2-ops 岛，并校验 XSS、文案抛光、存量扩池下线与离线兼容。"""
         ov_data = S.overview()
         host_id = ov_data["hosts"][0]["id"]
         ov_data["fleet"]["unknown"] = [{
             "id": "u-xss", "holder": "<img src=x onerror=1>", "label": "PyJob",
             "mb": 2048, "cwd": "/data/exp", "names": ["run.py · a", "run.py · b"], "chain": ["init", "py"],
         }]
+        dup_srv = {**ov_data["fleet"]["servers"][0], "id": "srv-dup", "label": "OWNER", "holder": "OWNER", "manage": {"hosted": False}}
+        ov_data["fleet"]["servers"].append(dup_srv)
         ov_html = C.render_offline("overview.html", ov_data)
         js = (
             "const fs=require('fs'),vm=require('vm'),{mkCtx,run,leak,ADMIN_ME}=require('./tests/pages/dom.js');\n"
@@ -3410,20 +3412,23 @@ class HostMaintenancePageTest(LargeTest):
             "  const go=async h=>{O.location.hash=h;run(O,'render(true);');await Promise.resolve();await Promise.resolve();return view.innerHTML;};\n"
             "  const allH=await go('#/hosts'), custH=await go('#/hosts/custom'), scmH=await go('#/hosts/scm');\n"
             "  const hostH=await go('#/host/'+encodeURIComponent(inp.hid)), missH=await go('#/host/__none__');\n"
-            "  const poolH=await go('#/pool');\n"
-            "  const activePool=run(O,'V2_ACTIVE?.kind');\n"
+            "  const poolH=await go('#/pool'), meH=await go('#/me');\n"
+            "  const activeMe=run(O,'V2_ACTIVE?.kind');\n"
+            "  const noExpand=run(O,'!(\"poolExpand\" in DH) && typeof poolExpandDrawer === \"undefined\" && !canOpenDrawer({drw:{k:\"poolexpand\",id:\"\"}})');\n"
+            "  const peerSp=run(O,'t(\"common.dl_shared_peers\",{list:\"srv-a\",more:\"\"})')==='与 srv-a 互通';\n"
             "  await go('#/');\n"
             "  const unmounted=run(O,'!V2_ACTIVE');\n"
             "  const offCtx=mkCtx(m[1],inp.data,{hash:'#/hosts',filename:'overview.js',live:false});\n"
-            "  const offOk=run(offCtx,'hostsPage().includes(\"fsum\")&&hostPage('+JSON.stringify(inp.hid)+').includes(\"card\")&&poolPage().includes(\"card\")');\n"
+            "  const offOk=run(offCtx,'hostsPage().includes(\"fsum\")&&hostPage('+JSON.stringify(inp.hid)+').includes(\"card\")&&poolPage().includes(\"card\")&&mePage(\"profile\").includes(\"card\")');\n"
             "  console.log(JSON.stringify({\n"
             "    allOk:allH.includes('v2-mount-hosts')&&allH.includes('fsum')&&!leak(allH),\n"
             "    custOk:custH.includes('v2-mount-hosts')&&!leak(custH),\n"
             "    scmOk:scmH.includes('v2-mount-hosts')&&scmH.includes('run.py × 2')&&!scmH.includes('<img src=x')&&!leak(scmH),\n"
             "    hostOk:hostH.includes('v2-mount-host')&&hostH.includes('card')&&!leak(hostH),\n"
             "    missOk:missH.includes('没有这台主机'),\n"
-            "    poolOk:poolH.includes('v2-mount-pool')&&poolH.includes('pool-card')&&!leak(poolH),\n"
-            "    switchedOk:activePool==='pool'&&unmounted, offOk,\n"
+            "    poolOk:poolH.includes('v2-mount-pool')&&poolH.includes('pool-card')&&!poolH.includes('#/pool/expand')&&poolH.includes('pcand-hint-close')&&!poolH.includes('<b>OWNER</b><span class=\"mut\">OWNER</span>')&&!leak(poolH),\n"
+            "    meOk:meH.includes('v2-mount-me')&&meH.includes('acc-hd')&&!leak(meH),\n"
+            "    switchedOk:activeMe==='me'&&unmounted, noExpand, peerSp, offOk,\n"
             "  }));\n"
             "})().catch(e=>{console.error(e);process.exit(1);});\n"
         )
@@ -3431,7 +3436,7 @@ class HostMaintenancePageTest(LargeTest):
         self.assertEqual(p.returncode, 0, p.stderr)
         res = json.loads(p.stdout.strip())
         for k, v in res.items():
-            self.assertTrue(v, f"M3-6a E2E 断言失败 {k}: {res}")
+            self.assertTrue(v, f"M3-6 E2E 断言失败 {k}: {res}")
 
 if __name__ == "__main__":
     unittest.main()
