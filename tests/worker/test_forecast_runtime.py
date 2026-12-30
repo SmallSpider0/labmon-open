@@ -137,6 +137,29 @@ class PendingTest(MediumTest):
         self.assertIs(self.rt.pending, prior)
         self.assertEqual(self.proc.serial, self.rt.accepted)
 
+    def test_estimate_drift_keeps_pending_refinement(self):
+        import json
+        room = lambda rc: (("q", "a", None, (), (("b", True, json.dumps(dict(cards=[], jobs=[], run_clocks=rc))),)),)
+        self.key.update(eta=(("r1", ("a", 1), (True, False, True), 2000),),
+                        durs=((1, 1, 1, 1), "G1", (("q", 1),), 1, ((("p", "j"), (("j1", 10, "G1"),)),), (), (), ()),
+                        shared=room({"0": {"natural_t1": 3000}}))
+        self.finish()
+        self.w.plan_key = None
+        self.dispatch(10)
+        self.ready(1)
+        self.assertTrue(self.rt.poll(self.w))
+        prior, serial = self.rt.pending, self.proc.serial
+        self.dispatch(25, eta=(("r1", ("a", 1), (False, True, True), 2600),),
+                      durs=((2, 2, 2, 2), "G1", (("q", 1),), 1, ((("p", "j"), (("j1", 20, "G1"), ("j2", 15, "G1"))),), (), (), ()),
+                      shared=room({"0": {"natural_t1": 3600}}))
+        self.assertIs(self.rt.pending, prior)
+        self.assertEqual(self.proc.serial, serial)
+        self.ready(12)
+        self.assertTrue(self.rt.poll(self.w))
+        self.assertEqual(self.w.plan_meta["exact_until"], 1010 + 43200)
+        self.dispatch(30, durs=((2, 2, 2, 2), "G1", (("q", 2),), 1, (), (), (), ()))
+        self.assertEqual(self.proc.serial, serial + 1)
+
     def test_soft_change_polls_ready_frame(self):
         self.ready(12)
         self.dispatch(61, live_ram=2)

@@ -560,3 +560,25 @@ class HybridReplayTest(MediumTest):
         result, _ = bench.solve(source)
         self.assertEqual(len(bench.eta(result)), 8)
         self.assertLessEqual(bench.payload_size(result), 256 * 1024)
+
+    def test_tail_folds_with_short_pool_limits(self):
+        states = bench.scale_states(480)
+        for st in states:
+            for q in st["todo"]:
+                q["known_short"] = False
+        src, _ = bench.workload(states)
+        seen = []
+        orig = _Tail.__init__
+        def record(tail, runner, local):
+            orig(tail, runner, local)
+            seen.append((len(tail.fast), len(tail.slow)))
+        budget = Budget(time.monotonic(), soft_s=-1, near_s=300)
+        with patch.object(_Tail, "__init__", record):
+            result = solvers.solve_selected(FrozenIR(src), budget, "hybrid_fluid")
+        self.assertEqual(result.diagnostics.actual_solver, "hybrid_fluid")
+        self.assertTrue(seen and seen[0][0] > 0)
+        self.assertTrue(result.publication["plan_meta"]["aggregate_complete"])
+        agg = result.publication["plan"]["aggregate"]
+        self.assertEqual(sum(p["total"] for p in agg["projects"].values()), 480)
+        self.assertEqual(sum(b[-1] for b in agg["buckets"]) + len(result.publication["starts"]), 480)
+        self.assertEqual(sum(bench.audit(src, 300, result.publication).values()), 0)

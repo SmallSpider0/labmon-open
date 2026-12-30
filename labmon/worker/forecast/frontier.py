@@ -303,22 +303,43 @@ class LaneFrontier:
 
 
 def policy_groups(runner, state):
+    ps = [(h, runner.H[h].S["pol"]) for h in state["hosts"]]
+    sig = tuple((h, p.get("max_job_min"), p.get("job_limit_revision")) for h, p in ps)
+    cached = state.get("_pg")
+    if cached and cached[0] == sig:
+        return cached[1]
     lane, groups = state["L"], {}
-    for h in state["hosts"]:
-        pol = runner.H[h].S["pol"]
+    for h, pol in ps:
         rule = _P.job_policy(pol, lane)
         key = ((lane.get("host_pools") or {}).get(h) or runner._host_policy(h).get("pool"), lane.get("shared"), rule.get("max_job_min"),
                _P.limit_exempt(rule, lane["project"]), rule.get("job_limit_error"))
         groups.setdefault(key, []).append(h)
+    state["_pg"] = sig, groups
     return groups
+
+
+def _pool_active(q, rows, pool, hosts):
+    fr = q.get("run_pools") or {}
+    return (name for name, host in rows if _Q.in_claim_pool(pool, fr.get(name), not host or host in hosts))
+
+
+def trial_cap(runner, state, h, x, name, width):
+    if runner.has_limits and not x.get("known_short"):
+        for k, hs in policy_groups(runner, state).items():
+            if h in hs and _P.active_limit(k[2]) and not k[3]:
+                if width is None:
+                    return 1
+                q = state["L"]
+                act = _pool_active(q, ((y[1], y[3]) for y in state["run"]), k[0], (h,))
+                return 0 if _RT.forecast_block(runner.H[h].S["pol"], q, act, k[0])(dict(x, name=name or x["name"])) else min(width, 1)
+    return width
 
 
 def pool_choices(runner, window, par, cap, groups, active_rows):
     choices, q = {}, window.q
     for policy, hosts in groups.items():
         pol = runner.H[hosts[0]].S["pol"]
-        frozen = q.get("run_pools") or {}
-        active = (name for name, host in active_rows if _Q.in_claim_pool(policy[0], frozen.get(name), not host or host in hosts))
+        active = _pool_active(q, active_rows, policy[0], hosts)
         if window.frontier:
             key = policy, tuple(hosts), pol.get("job_limit_revision"), pol.get("job_limit_error")
             win = window.frontier.pick(window, par, cap, key, pol, active, policy[0])

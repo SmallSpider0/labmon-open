@@ -288,9 +288,11 @@ class _PoolLedger:
                     keep.append(row)
             rows[:] = keep
 
+    def _live(self, t, active=True):
+        return [r for rs in (self.active_sim, self.active_peer) for r in rs if r[2] <= t and (not active or r[3] is None or r[3] > t)]
+
     def _cur_active_runs(self, cur_t):
-        return ([(p, n) for p, n, a, b in self.active_sim if a <= cur_t and (b is None or b > cur_t)]
-                + [(row[0], row[1]) for row in self.active_peer if row[2] <= cur_t and (row[3] is None or row[3] > cur_t)])
+        return [(r[0], r[1]) for r in self._live(cur_t)]
 
     def _is_contended_at(self, cur_t, cur_cands):
         if "external_contended" in self.pol:
@@ -303,9 +305,11 @@ class _PoolLedger:
         return _S.contended_from(self.pol, self._cur_active_runs(cur_t), wp, now=cur_t, charged_runs=True)
 
     def _charge_contended(self, t, cu):
-        fut = [(p, n, t, end, []) for p, n, start, end in self.active_sim if start <= t and (end is None or end > t)]
-        fut += [(r[0], r[1], t, r[3], []) for r in self.active_peer if r[2] <= t and (r[3] is None or r[3] > t)]
-        return _S.usage_cuse(fut, t, self.pol["hl"], base=cu, contended=True, default_min=_C.DEFAULT_CHARGE_MIN) if fut else cu
+        out = dict(cu)
+        for r in self._live(t):
+            if r[0] and r[1]:
+                out[r[0]] = out.get(r[0], 0.0) + r[1] * (_C.DEFAULT_CHARGE_MIN * 60.0 if r[3] is None else r[3] - t) / 3600.0
+        return out
 
     def _compute_share(self, t, cands):
         pol = self.pol
@@ -313,7 +317,7 @@ class _PoolLedger:
         u = {p: v * d_fac for p, v in self.use0.items()}
         for p, v in self.sim_uacc.value(t).items():
             u[p] = u.get(p, 0.0) + v
-        started = [row for row in self.active_sim if row[2] <= t] + [row for row in self.active_peer if row[2] <= t]
+        started = self._live(t, False)
         if started:
             u = _S.usage(started, t, pol["hl"], base=u, default_min=_C.DEFAULT_CHARGE_MIN)
         cur_contended = self._is_contended_at(t, cands)

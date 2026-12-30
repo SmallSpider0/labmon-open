@@ -54,6 +54,8 @@ def contended_from(pol, runs=(), wait_projs=(), now=None, *, charged_runs=False)
     - wait_projs：排队要非占位 GPU 卡的项目集合（经 wait_gpu_projs 或 share.wait 提取）。"""
     own = pol.get("own") or {}
     people = {_P.fair_person(own, p) for p in wait_projs or () if p and _P.fair_chargeable(pol, p)}
+    if len(people) >= 2:
+        return True
     for row in runs or ():
         if isinstance(row, str):
             if row and _P.fair_chargeable(pol, row):
@@ -66,7 +68,9 @@ def contended_from(pol, runs=(), wait_projs=(), now=None, *, charged_runs=False)
                     people.add(row[9] or _P.fair_person(own, row[0]))
             elif charged_runs or _P.fair_chargeable(pol, row[0], legacy=True):
                 people.add(_P.fair_person(own, row[0]))
-    return len(people) >= 2
+        if len(people) >= 2:
+            return True
+    return False
 
 
 def charge_hours(cards, dur_min):
@@ -149,13 +153,14 @@ def usage(rows, t, hl, base=None, default_min=0.0):
     结束为 None 的按 t + default_min × 60 预记未来段（缺省 0 只记已跑的，公平份额在跑任务传 DEFAULT_CHARGE_MIN，#797）。
     base 给了时在它（各项目已算好的用量，如 DecayAcc.value）上接着加。"""
     k, out = math.log(2) / hl, dict(base or {})
-    for p, n, a, b in (part for row in rows for part in run_parts(row)):
-        if not p:
-            continue
-        b = t + default_min * 60.0 if b is None else b
-        e = min(b, t)
-        past = (math.exp(-k * (t - e)) - math.exp(-k * (t - a))) / k if e > a else 0.0
-        out[p] = out.get(p, 0.0) + n * (past + max(0.0, b - max(a, t))) / 3600
+    for row in rows:
+        for p, n, a, b in ((row,) if len(row) == 4 else run_parts(row)):
+            if not p:
+                continue
+            b = t + default_min * 60.0 if b is None else b
+            e = min(b, t)
+            past = (math.exp(-k * (t - e)) - math.exp(-k * (t - a))) / k if e > a else 0.0
+            out[p] = out.get(p, 0.0) + n * (past + max(0.0, b - max(a, t))) / 3600
     return out
 
 
@@ -246,7 +251,8 @@ class DecayAcc:
             f = math.exp(-self.k * (t - self.t0))
             self.s, self.t0 = {p: v * f for p, v in self.s.items()}, t
         f = math.exp(-self.k * (t - self.t0)) / (self.k * 3600)
-        return usage((row for _, row in self.late), t, self.hl, {p: v * f for p, v in self.s.items()})
+        base = {p: v * f for p, v in self.s.items()}
+        return usage((row for _, row in self.late), t, self.hl, base) if self.late else base
 
 
 def cut_min(x):
@@ -3813,8 +3819,9 @@ class SchedMixin(_C.WorkerHomeMixin):
             runs = self.run_tot(with_model=True)
         run = [(m, rm) for n, m, rm in runs.get((x["project"], bn), []) if n != x["name"]]
         rs = None if for_share else getattr(self, "hist_resets", None)
+        pre = (_C.GROUP_RE.match(x["name"] or "") or [None])[0]
         # 在跑预记与推演会交替查同一行，分开存放完整历史和水印后的结果。
-        ck = (x["project"], x["name"], x["est_min"], x["tag"], x["ngpu"], x["root"], x["queue"], tuple(run), bool(rs))
+        ck = (x["project"], _C.is_hold(x["name"]), bn, pre, x["est_min"], x["tag"], x["ngpu"], x["root"], x["queue"], tuple(run), bool(rs))
         ix = hist_index(self.hist, rs, dur=True)
 
         def f(k, model=None):
@@ -3837,7 +3844,6 @@ class SchedMixin(_C.WorkerHomeMixin):
         # 并发档只用于挑选完赛样本。没有完赛历史时，同一型号只需冻结一档。
         f._flat = not ix.ok.get(x["project"])
         f._est_min = x["est_min"]
-        pre = (_C.GROUP_RE.match(x["name"] or "") or [None])[0]
         cls_k = bn if ((x["project"], bn) in ix.ok_cls or run or variant in ix.interrupts) else None
         est_k = None if x["est_min"] is None else round(float(x["est_min"]), 4)
         f._fluid_ck = ("dk", ix.uid, ix.v, x["project"], cls_k, pre, est_k, x["tag"], x["ngpu"], x["root"], x["queue"], tuple(run))

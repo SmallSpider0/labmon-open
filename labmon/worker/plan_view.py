@@ -257,13 +257,29 @@ def _matched_run(job, current, key, st):
         return dict(job, excl=mode(actual), share_gpu=actual.get("share_gpu"))
 
 
-def strip_aggregate(view, meta, original=None):
+def strip_aggregate(view, meta, original=None, keep=False):
     """换代、冲突或落选时，摘要与它的完整性声明一起撤下。"""
-    if original and meta.get("stale_reason") == "partial" and view["plan"]["lanes"] == original.get("lanes"):
+    if original and meta.get("stale_reason") == "partial" and (keep or view["plan"]["lanes"] == original.get("lanes")):
         return
     if view["plan"].pop("aggregate", None) is not None:
         precision = dict(meta.get("precision") or {}, far_complete=False)
         view["plan_meta"] = dict(meta, aggregate_complete=False, precision=precision)
+
+
+def _filter_lane(ln, cur, live, versions, seen, st):
+    jobs, keep, sh = [], True, ln.get("shared")
+    for j in ln.get("jobs") or ():
+        key = row_key(ln, j)
+        if j.get("run"):
+            m = _matched_run(j, cur, key, st)
+            keep = keep and m is j
+            if m:
+                jobs.append(m)
+        elif not current_row(ln, key[-1], versions) or (sh and key[1] and (key in seen or seen.add(key))):
+            keep = False
+        elif key not in (live if sh else cur):
+            jobs.append(j)
+    return dict(ln, jobs=jobs), keep
 
 
 def _project_member(st, leader, own, meta, live, versions, private=None):
@@ -286,31 +302,14 @@ def _project_member(st, leader, own, meta, live, versions, private=None):
                 lanes.append(dict({k: ln[k] for k in ("project", "root", "queue", "kind", "shared", "joint", "generation") if k in ln}, jobs=jobs))
             elif lanes[i] is not ln:
                 lanes[i] = dict(lanes[i], jobs=jobs + lanes[i]["jobs"])
+    keep = own
     if live or versions[0] or isinstance(st.get("running"), list):
-        seen = set()
-        current = {row_key(j, j): j for j in st.get("running") or ()}
+        seen, current = set(), {row_key(j, j): j for j in st.get("running") or ()}
         for i, ln in enumerate(lanes):
-            jobs = []
-            for j in ln.get("jobs") or ():
-                if j.get("run"):
-                    key = row_key(ln, j)
-                    j = _matched_run(j, current, key, st)
-                    if not j:
-                        continue
-                else:
-                    key = row_key(ln, j)
-                    if not current_row(ln, key[-1], versions):
-                        continue
-                    if key in (live if ln.get("shared") else current):
-                        continue
-                    if ln.get("shared") and key[1]:
-                        if key in seen:
-                            continue
-                        seen.add(key)
-                jobs.append(j)
-            lanes[i] = dict(ln, jobs=jobs)
+            lanes[i], ok = _filter_lane(ln, current, live, versions, seen, st)
+            keep = keep and ok
     out = dict(st, plan=dict(plan, lanes=lanes), plan_meta=meta)
-    strip_aggregate(out, meta, plan if own else None)
+    strip_aggregate(out, meta, plan if own else None, keep=keep)
     if st.get("waiting") and not (own and not lanes and not st.get("plan_meta")):
         starts = {row_key(ln, j): j.get("t0")
                   for ln in lanes for j in ln.get("jobs") or () if not j.get("run")}

@@ -13,8 +13,8 @@ from .room import _UNSET, peer_room
 from .snapshot import _build_ext_reg, _room_count
 
 
-def _same_events(key, previous):
-    return all(_hard_part(k, v) == _hard_part(k, previous[k]) for k, v in key.items() if v != previous[k])
+def _same_events(key, previous, soft=False):
+    return all(_hard_part(k, v, soft) == _hard_part(k, previous[k], soft) for k, v in key.items() if v != previous[k])
 
 
 class _ForecastBackoff(Exception):
@@ -497,7 +497,7 @@ def _freeze_lanes(lanes, sim, views, prev):
         qs, shl = lanes[:2]
         for q in list(qs) + list(shl.values()):
             jobs = q["jobs"]
-            if len(jobs) > _F.PAGE:
+            if len(jobs) > 16:
                 memo[id(jobs)] = _F.LazyLaneView.capture(jobs, _freeze, memo)
     return _freeze((lanes, sim, views, prev), memo)
 
@@ -528,7 +528,7 @@ def _expand_forecast(w, fc, queues, wait, ctx, resume, key):
     for q in qs:
         _capture_curves(q["jobs"], local, curves)
     for k, q in shl.items():
-        models = local + tuple((views[h] or {}).get("model") for h in fc.speers[k] if h != w.host)
+        models = local + (tuple((views[h] or {}).get("model") for h in fc.speers[k] if h != w.host) if lanes[2][k]["fc"] else ())
         _capture_curves(q["jobs"], tuple(dict.fromkeys(models)), curves)
     return _freeze_lanes(lanes, sim, views, _placements(w, now, qs, views, key))
 
