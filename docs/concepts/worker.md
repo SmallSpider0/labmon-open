@@ -394,6 +394,7 @@
 
 - **安装**：`agent.start_guide` 生成 CLI 与下载命令；`labmon agent` 透传 `labmon_agent.main`，隔离安装时 POSIX 用固定软链、Windows 用稳定启动器。
 - `_install_service` 按主机生成安装清单。手动与自身[卸载](../deploy.md#常驻-agent-卸载)共用 `_uninstall_service`。`_AgentSupervisor` 先检查卸载进度，再恢复[自动更新](../deploy.md#常驻-agent-自动更新)。
+- **永久删除**。同名主机用 `config._host_generation` 区分代次。`exthost._remove_permanent` 统一删机和删号，`agent.prepare_deletion` / `maintain_deletions` 提交和恢复墓碑。`provision_revocation` 仅在可信安装时建立独立密钥，`revocation_response` 处理[签名 410 与受限完成确认](../api.md#常驻-agent-永久删除回执)。未确认保留 180 天，确认后再留 7 天。轮换、切 SSH 和临时机释放不产生墓碑。
 - **子命令**：`labmon_agent._prefer_console_python` 为 Windows 子命令选 `python.exe`（常驻用 `pythonw.exe`），`_run_child` 隔离 stdin、无窗执行并清理超时进程树。
 
 - **唯一实现（全量）**：`config.TRANSPORT_MODES` / `host_transport` / `is_agent` / `share_host`；增量哈希 `worker/pure.py` `sync_content_hash` / `probe_queue_hashes` / `probe_hashes` / `build_probe_delta` / `merge_probe_delta`；服务端 `agent.py`（`TOKEN_PREFIX`、`AGENT_STALE_S`、`ALLOWED_OPS`、`issue_token`、`revoke_token`、`token_info`、`auth`、`sync`、`sync_wakes`、`poll`、`ack`、`bundle`、`agent_source`、`dispatch`、`fetch_overview`、`probe_for_project`、`project_init`、`override_one`、`clear_overrides`、`clear_stopped`、`reset_hist`、`stop_managed_worker`、`worker_run_out`、`start_guide`）；路由 `serve.AGENT`、`/api/agent/*`；客户端 `labmon/labmon_agent.py`（`LabmonAgent`、`_AgentSupervisor`、`_run_agent_controller`、`_UpdateStore`）；防卡顿软上限 `worker/sched.py`（`mem_quota_gb`、`vram_quota_gb`）

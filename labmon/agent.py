@@ -19,6 +19,7 @@ from __future__ import annotations
 from .worker.osutil import file_lock
 import copy
 import hashlib
+import hmac
 import json
 import re
 import secrets
@@ -29,7 +30,7 @@ import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator, Mapping, Sequence, cast
+from typing import TYPE_CHECKING, Any, Iterator, Mapping, Sequence, TypeGuard, cast
 
 from . import caps as CP
 from .colab_pool import sharing as _sharing
@@ -37,9 +38,11 @@ from . import lease as LS
 from . import users as U
 from . import util
 from .config import (
-    STANDALONE_DATA_ROOT, STALE_S, active_hosts,
+    HOSTS_LOCK, STANDALONE_DATA_ROOT, STALE_S, ConfigError, active_hosts, host_deletion_applied,
+    hosts_file, user_hosts,
 )
 from .records import log_events
+from .reply_contract import unique_reply_fields
 from .state import cached_json, file_sig, load_json, load_json_strict, save_json, state_dir, state_root, write_atomic
 from .worker.pure import merge_probe_delta, probe_hashes, sync_content_hash
 
@@ -110,7 +113,7 @@ class AgentIdent:
     can_update: bool = False
 
 
-# ---------------- 令牌存储（0600 权限，只存 SHA-256 哈希） ----------------
+# ---------------- 令牌存储（0600 权限，Bearer 只存 SHA-256，独立卸载密钥按凭据保护） ----------------
 _TOK_LOCK = threading.Lock()
 _TOK_CACHE: list = [None, None, {"tokens": {}}]   # [path_str, file_sig, data]
 
@@ -123,27 +126,64 @@ def _h(raw: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+class TokenStoreError(ConfigError):
+    """存储不可用时禁止覆盖，错误信息不得带出文件内容。"""
+
+
+def _valid_token_record(rec: dict) -> bool:
+    if rec.get("kind") == "colab_provider":
+        return bool(rec.get("pool_id"))
+    if not isinstance(rec.get("host_id"), str) or not HOST_ID_RE.fullmatch(rec["host_id"]):
+        return False
+    if "host_gen" in rec and not _hex(rec["host_gen"]):
+        return False
+    if not {"revocation_id", "revocation_check", "install_id"}.intersection(rec):
+        return True
+    return (not rec.get("kind") and _hex(rec.get("host_gen")) and _hex(rec.get("install_id"))
+            and _hex(rec.get("revocation_id")) and _hex(rec.get("revocation_check"), 64))
+
+
+def _valid_token_tables(data: dict) -> bool:
+    for name in ("tokens", "provider_epochs", "deleted_hosts"):
+        if not isinstance(data.setdefault(name, {}), dict):
+            return False
+    for name in ("tokens", "deleted_hosts"):
+        if not all(_hex(k, 64) and isinstance(v, dict) for k, v in data[name].items()):
+            return False
+    return (all(map(_valid_token_record, data["tokens"].values()))
+            and all(type(n) is int and n >= 0 for n in data["provider_epochs"].values()))
+
+
 def _parse_tokens(text: str) -> dict:
     try:
-        d = json.loads(text)
-    except ValueError:
-        return {"tokens": {}}
-    toks = d.get("tokens") if isinstance(d, dict) and isinstance(d.get("tokens"), dict) else {}
-    epochs = d.get("provider_epochs", {}) if isinstance(d, dict) else {}
-    return {"tokens": toks, "provider_epochs": epochs}
+        data = json.loads(text, object_pairs_hook=unique_reply_fields)
+        if not isinstance(data, dict) or "tokens" not in data or not _valid_token_tables(data):
+            raise ValueError
+        for digest, row in data["deleted_hosts"].items():
+            if not _valid_deletion(row) or (row["state"] != "prepared" and digest in data["tokens"]):
+                raise ValueError
+        return data
+    except (ValueError, RecursionError) as exc:
+        raise TokenStoreError("Agent 令牌存储损坏，已停止读写") from exc
 
 
-def _read_tokens() -> dict:
+def _read_tokens(*, fresh: bool = False) -> dict:
     p = token_path()
-    ps = str(p)
     try:
-        sig = file_sig(p)
-        c = _TOK_CACHE
-        if c[0] != ps or c[1] != sig:
-            c[:] = [ps, sig, _parse_tokens(p.read_text(encoding="utf-8"))]
-        return c[2]
-    except OSError:
-        return {"tokens": {}}
+        try:
+            sig = file_sig(p, strict=True)
+        except FileNotFoundError:
+            return {"tokens": {}, "provider_epochs": {}, "deleted_hosts": {}}
+        ps = str(p)
+        path, cached_sig, data = _TOK_CACHE
+        if not fresh and (path, cached_sig) == (ps, sig):
+            return data
+        data = _parse_tokens(p.read_text(encoding="utf-8"))
+        if not fresh:
+            _TOK_CACHE[:] = [ps, sig, data]
+        return data
+    except (OSError, UnicodeError) as exc:
+        raise TokenStoreError("无法读取 Agent 令牌存储") from exc
 
 
 @contextmanager
@@ -151,16 +191,13 @@ def _edit_tokens() -> Iterator[dict]:
     with _TOK_LOCK:
         p = token_path()
         with file_lock(p.with_suffix(".lock")):
-            try:
-                d = _parse_tokens(p.read_text(encoding="utf-8"))
-            except OSError:
-                d = {"tokens": {}}
+            d = _read_tokens(fresh=True)
             yield d
-            write_atomic(p, json.dumps(d, ensure_ascii=False, indent=1), mode=0o600)
             try:
-                _TOK_CACHE[:] = [str(p), file_sig(p), d]
-            except OSError:
-                _TOK_CACHE[:] = [None, None, {"tokens": {}}]
+                sig = write_atomic(p, json.dumps(d, ensure_ascii=False, indent=1), mode=0o600, with_sig=True)
+            except OSError as exc:
+                raise TokenStoreError("无法写入 Agent 令牌存储") from exc
+            _TOK_CACHE[:] = [str(p), sig, d]
 
 
 def _tok_summary(hkey: str, rec: dict) -> dict:
@@ -196,16 +233,19 @@ def issue_token(hid: str, by: str, *, rotate: bool = False, t: float | None = No
         "os": None,
         "arch": None,
     }
-    with _edit_tokens() as d:
-        old_n = 0
-        keep = {}
-        for k, v in d["tokens"].items():
-            if isinstance(v, dict) and v.get("host_id") == hid:
-                old_n += 1
-            else:
-                keep[k] = v
-        keep[hkey] = rec
-        d["tokens"] = keep
+    with HOSTS_LOCK:
+        host = next((h for h in user_hosts() if h.get("id") == hid), None)
+        if host and host.get("host_gen") is not None:
+            if not _hex(host["host_gen"]):
+                raise ConfigError("Agent 主机代次格式错误")
+            rec["host_gen"] = host["host_gen"]
+        with _edit_tokens() as d:
+            _check_not_prepared(d, hid)
+            tokens = d["tokens"]
+            keep = {k: v for k, v in tokens.items() if v.get("host_id") != hid}
+            old_n = len(tokens) - len(keep)
+            keep[hkey] = rec
+            d["tokens"] = keep
     verb = "轮换" if (rotate or old_n) else "颁发"
     log_events([{"kind": "account", "host": hid, "msg": f"{by} 为 Agent 主机 {hid} {verb}了主机令牌（{rec['prefix']}…）"}])
     return raw, _tok_summary(hkey, rec)
@@ -246,6 +286,7 @@ def issue_ephemeral_token(
         "expires_at": exp,
     }
     with _edit_tokens() as d:
+        _check_not_prepared(d, hid)
         keep = {}
         for k, v in d["tokens"].items():
             if not (isinstance(v, dict) and v.get("host_id") == hid):
@@ -277,6 +318,7 @@ def revoke_token(hid: str, by: str = "", *, token_hash: str | None = None, insta
     指定 token_hash 或 instance_id 时仅精准吊销对应令牌，防止并发关闭旧实例误删同名新实例刚颁发的令牌（#739）。"""
     removed = False
     with _edit_tokens() as d:
+        _check_not_prepared(d, hid)
         keep = {}
         for k, v in d["tokens"].items():
             if isinstance(v, dict) and v.get("host_id") == str(hid):
@@ -308,9 +350,7 @@ def _active_agent_host(hid: str, *, allow_offline_ephemeral: bool = False, insta
     return EP.active_agent_host(hid)
 
 
-def auth(headers: Message | Mapping[str, str], *, t: float | None = None, sync_only: bool = False) -> AgentIdent:
-    """校验 Agent 请求的 Authorization: Bearer lma_... 令牌并绑定单台在用 Agent 主机（含临时 Agent 主机）。"""
-    t = time.time() if t is None else t
+def _bearer_hash(headers: Message | Mapping[str, str]) -> str:
     raw_auth = (headers.get("Authorization") or "").strip()
     kind, _, raw = raw_auth.partition(" ")
     if kind.lower() != "bearer" or not raw.strip():
@@ -318,12 +358,43 @@ def auth(headers: Message | Mapping[str, str], *, t: float | None = None, sync_o
     tok = raw.strip()
     if not tok.startswith(TOKEN_PREFIX):
         raise U.Denied(401, "Agent 通道仅接受主机专用 Agent 令牌")
-    hkey = _h(tok)
-    rec = _read_tokens()["tokens"].get(hkey)
-    if not isinstance(rec, dict) or not rec.get("host_id"):
+    return _h(tok)
+
+
+class AgentAuthUnavailable(U.Denied):
+    """本次请求读不到存储，不得通过重新读取改判为删除。"""
+
+
+def auth(headers: Message | Mapping[str, str], *, t: float | None = None, sync_only: bool = False) -> AgentIdent:
+    """校验 Agent 请求的 Authorization: Bearer lma_... 令牌并绑定单台在用 Agent 主机（含临时 Agent 主机）。"""
+    t = time.time() if t is None else t
+    try:
+        return _authenticate(_bearer_hash(headers), t, sync_only)
+    except (TokenStoreError, OSError):
+        raise AgentAuthUnavailable(401, "Agent 令牌无效或已吊销") from None
+
+
+def _authenticate(hkey: str, t: float, sync_only: bool) -> AgentIdent:
+    data = _read_tokens()
+    rec = data["tokens"].get(hkey)
+    if hkey in data["deleted_hosts"] or not isinstance(rec, dict) or not rec.get("host_id"):
         raise U.Denied(401, "Agent 令牌无效或已吊销")
     hid = str(rec["host_id"])
     is_eph_tok = rec.get("kind") == "ephemeral"
+    caps = _token_host_caps(hid, rec, is_eph_tok, t, sync_only)
+    _touch_token(hkey, rec, t)
+    return AgentIdent(
+        host_id=hid,
+        token_hash=hkey,
+        created_by=str(rec.get("created_by") or ""),
+        ephemeral=is_eph_tok,
+        can_update=CP.supports(caps, "agent_auto_update")[0],
+        project=str(rec["project"]) if is_eph_tok and rec.get("project") else None,
+        instance_id=str(rec["instance_id"]) if is_eph_tok and rec.get("instance_id") else None,
+    )
+
+
+def _token_host_caps(hid: str, rec: dict, is_eph_tok: bool, t: float, sync_only: bool) -> CP.HostCaps:
     if is_eph_tok:
         exp = rec.get("expires_at")
         if isinstance(exp, (int, float)) and t > float(exp):
@@ -343,20 +414,259 @@ def auth(headers: Message | Mapping[str, str], *, t: float | None = None, sync_o
             raise U.Denied(401, f"临时主机 {hid} 已被新实例接替，旧令牌已失效")
     elif caps.source == "ephemeral":
         raise U.Denied(401, f"常驻 Agent 令牌不能用于临时主机 {hid}")
+    elif rec.get("host_gen") != h.get("host_gen"):
+        raise U.Denied(401, "Agent 令牌无效或已吊销")
+    return caps
+
+
+def _touch_token(hkey: str, rec: dict, t: float) -> None:
     if t - (rec.get("seen") or 0) >= TOUCH_S:
         with _edit_tokens() as d:
             cur = d["tokens"].get(hkey)
-            if cur is not None and t - (cur.get("seen") or 0) >= TOUCH_S:
+            if cur is None or hkey in d["deleted_hosts"]:
+                raise U.Denied(401, "Agent 令牌无效或已吊销")
+            if t - (cur.get("seen") or 0) >= TOUCH_S:
                 cur["seen"] = round(t)
-    return AgentIdent(
-        host_id=hid,
-        token_hash=hkey,
-        created_by=str(rec.get("created_by") or ""),
-        ephemeral=is_eph_tok,
-        can_update=CP.supports(caps, "agent_auto_update")[0],
-        project=str(rec["project"]) if is_eph_tok and rec.get("project") else None,
-        instance_id=str(rec["instance_id"]) if is_eph_tok and rec.get("instance_id") else None,
-    )
+
+
+# 常驻外部机的永久删除协议。普通代理即使能读写 Bearer、心跳和回执，也不能签发或确认删除。
+_DELETE_TTL = 180 * 86400
+_ACK_TTL = 7 * 86400
+_ID_FIELDS = ("host_id", "host_gen", "install_id")
+
+
+def _hex(value: object, size: int = 32) -> TypeGuard[str]:
+    return isinstance(value, str) and len(value) == size and re.fullmatch("[0-9a-f]+", value) is not None
+
+
+def _legacy_preparation(row: dict) -> bool:
+    """旧清单没有代次时，准备记录仅用于恢复撤权，绝不转为可签发的墓碑。"""
+    return row.get("state") == "prepared" and row.get("host_gen") is None and row.get("install_id") is None
+
+
+def _valid_deletion(row: dict) -> bool:
+    state = row.get("state")
+    start = row.get("deleted_at")
+    if row.get("kind") or (not _hex(row.get("host_gen")) and not _legacy_preparation(row)):
+        return False
+    if not (isinstance(row.get("host_id"), str) and HOST_ID_RE.fullmatch(row["host_id"])
+            and _hex(row.get("deletion_id")) and type(start) is int
+            and type(row.get("expires_at")) is int and row.get("reason") == "host_deleted"):
+        return False
+    if state == "acknowledged":
+        ack = row.get("acknowledged_at")
+        return type(ack) is int and start <= ack < start + _DELETE_TTL and row["expires_at"] == ack + _ACK_TTL
+    return state in ("prepared", "committed") and row["expires_at"] == start + _DELETE_TTL
+
+
+def _check_not_prepared(data: dict, hid: str) -> None:
+    if any(r["host_id"] == hid and r["state"] == "prepared" for r in data["deleted_hosts"].values()):
+        raise ConfigError("Agent 主机删除尚未完成，请等待主节点恢复")
+
+
+def _need_revocation_primary() -> None:
+    if not source_primary():
+        raise U.Denied(409, "请在近期已确认租约的主看板操作", {"standby": True})
+
+
+def _installation_key(rec: dict, *, create: bool = False) -> str | None:
+    """根密钥独立于 Bearer，冷备只含随机引用及校验值。只有持令牌写锁的可信首次绑定可建根。"""
+    salt = rec.get("revocation_id")
+    if not _hex(salt) or not _hex(rec.get("install_id")) or not _hex(rec.get("host_gen")):
+        return None
+    path = state_root() / "agent_revocation.key"
+    try:
+        root = path.read_bytes()
+    except FileNotFoundError:
+        if not create:
+            return None
+        root = secrets.token_bytes(32)
+        write_atomic(path, root, mode=0o600)
+    if len(root) != 32:
+        return None
+    context = ["labmon-agent-revocation-v1", salt, *(rec[k] for k in _ID_FIELDS)]
+    key = hmac.digest(root, json.dumps(context, separators=(",", ":")).encode("utf-8"), "sha256").hex()
+    if create or (_hex(rec.get("revocation_check"), 64) and hmac.compare_digest(_h(key), rec["revocation_check"])):
+        return key
+    return None
+
+
+def provision_revocation(who: AgentIdent, host_gen: str, install_id: str) -> str:
+    """仅供看板本机可信安装流程调用。调用方须独立验证安装方和代次，并经代理不可见的
+    保密认证通道一次性交付返回的随机密钥。禁止从 HTTP 调用或通过普通 sync 注册密钥。
+    没有此通道时保持未绑定。重装或交付失败须轮换令牌后重新绑定。"""
+    with HOSTS_LOCK:
+        _need_revocation_primary()
+        h = _active_agent_host(who.host_id)
+        if (not h or not U.is_external_host(h) or not _hex(install_id)
+                or not _hex(host_gen) or host_gen != h.get("host_gen")):
+            raise U.Denied(401, "Agent 安装身份不匹配")
+        with _edit_tokens() as data:
+            _check_not_prepared(data, who.host_id)
+            rec = data["tokens"].get(who.token_hash)
+            if not rec or rec.get("kind") or rec.get("host_id") != who.host_id or rec.get("host_gen") != host_gen:
+                raise U.Denied(401, "Agent 令牌无效或已吊销")
+            if "install_id" in rec or "revocation_id" in rec:
+                raise U.Denied(409, "该令牌已经绑定安装")
+            rec.update(install_id=install_id, revocation_id=secrets.token_hex(16))
+            key = _installation_key(rec, create=True)
+            if not key:
+                raise ConfigError("Agent 卸载认证凭据不可用")
+            rec["revocation_check"] = _h(key)
+        return key
+
+
+def prepare_deletion(h: dict) -> str | None:
+    """调用者持有 HOSTS_LOCK。只记录当前代次和令牌，不在准备阶段复制密钥或撤权。"""
+    LS.need("删除 Agent 主机")
+    hid = h["id"]
+    with _edit_tokens() as data:
+        _check_not_prepared(data, hid)
+        matches = [(k, v) for k, v in data["tokens"].items() if v.get("host_id") == hid]
+        if not matches:
+            return None
+        digest, rec = matches[0]
+        if (len(matches) != 1 or rec.get("kind") or rec.get("host_gen") != h.get("host_gen")
+                or (h.get("host_gen") is not None and not _hex(h["host_gen"]))):
+            raise ConfigError("Agent 主机代次不符，无法提交删除")
+        if rec.get("revocation_id"):
+            _need_revocation_primary()
+        now = int(util.now())
+        deletion_id = secrets.token_hex(16)
+        data["deleted_hosts"][digest] = dict(
+            host_id=hid, host_gen=h.get("host_gen"), install_id=rec.get("install_id"),
+            reason="host_deleted", state="prepared", deletion_id=deletion_id,
+            deleted_at=now, expires_at=now + _DELETE_TTL,
+        )
+    return deletion_id
+
+
+def _resolve_prepared(data: dict, digest: str, row: dict) -> bool | None:
+    """删块和事务标记必须来自同次写入，且原令牌仍指向准备时的安装。"""
+    hid = row["host_id"]
+    rec = data["tokens"].get(digest)
+    if not host_deletion_applied(hid, row["deletion_id"]):
+        if not any(h.get("id") == hid for h in user_hosts()):
+            raise ConfigError("缺少 Agent 删除事务标记，无法确认删除")
+        del data["deleted_hosts"][digest]
+        return None
+    if not rec or rec.get("kind") or any(rec.get(k) != row.get(k) for k in _ID_FIELDS):
+        raise ConfigError("Agent 删除绑定不一致，无法确认删除")
+    del data["tokens"][digest]
+    if _legacy_preparation(row):
+        del data["deleted_hosts"][digest]
+        return False
+    bound = _installation_key(rec) is not None
+    if rec.get("revocation_id"):
+        _need_revocation_primary()
+        row.update(revocation_id=rec["revocation_id"], revocation_check=rec["revocation_check"])
+    row["state"] = "committed"
+    return bound
+
+
+def maintain_deletions() -> dict[str, bool]:
+    """主节点启动及巡检时恢复准备事务，按首次删除或首次确认时间清除到期记录。"""
+    now = util.now()
+    def due(row: dict) -> bool:
+        return row["state"] == "prepared" or row["expires_at"] <= now
+
+    if not LS.primary() or not any(map(due, _read_tokens()["deleted_hosts"].values())):
+        return {}
+    committed = {}
+    with HOSTS_LOCK:
+        with _edit_tokens() as data:
+            LS.need("恢复 Agent 删除事务")
+            for digest, row in list(data["deleted_hosts"].items()):
+                if row["state"] == "prepared":
+                    bound = _resolve_prepared(data, digest, row)
+                    if bound is None:
+                        continue
+                    committed[row["host_id"]] = bound
+                if row["expires_at"] <= now:
+                    data["deleted_hosts"].pop(digest, None)
+        for hid in committed:
+            clear_host(hid)
+    return committed
+
+
+def _proof(key: str, payload: dict) -> str:
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hmac.digest(bytes.fromhex(key), raw, "sha256").hex()
+
+
+def _deletion_match(data: dict, digest: str, headers: Message | Mapping[str, str], now: int) -> dict | None:
+    row = data["deleted_hosts"].get(digest)
+    if (not row or row["state"] != "committed" or not row["deleted_at"] <= now < row["expires_at"]
+            or not _hex(row.get("revocation_check"), 64) or not _hex(row.get("install_id"))):
+        return None
+    for key, header in zip(_ID_FIELDS, ("Host-Id", "Host-Gen", "Install-Id")):
+        if row[key] != headers.get("X-Labmon-" + header):
+            return None
+    return row
+
+
+def _generation_removed(row: dict) -> bool:
+    """恢复了旧清单时不签发。仅明确的新代次可与旧安装的回执并存。"""
+    if not hosts_file().is_file():
+        return False
+    for h in user_hosts():
+        if h.get("id") == row["host_id"]:
+            return _hex(h.get("host_gen")) and h["host_gen"] != row["host_gen"]
+    return True
+
+
+def revocation_response(headers: Message | Mapping[str, str], completion: dict | None = None) -> tuple[int, dict] | None:
+    """仅在普通鉴权拒绝后调用。挑战由客户端逐请求随机生成，客户端须核验本次挑战和时效。"""
+    nonce = headers.get("X-Labmon-Agent-Nonce")
+    if headers.get("X-Labmon-Agent-Revocation") != "1" or not _hex(nonce) or not source_primary():
+        return None
+    try:
+        digest = _bearer_hash(headers)
+        # 未知 Bearer 只查缓存索引。命中后与删机、重建、完成确认互斥，重新读盘。
+        if digest not in _read_tokens()["deleted_hosts"]:
+            return None
+        with HOSTS_LOCK:
+            return _respond_deleted(digest, headers, nonce, completion)
+    except (OSError, U.Denied, ConfigError):
+        return None
+
+
+def _respond_deleted(digest: str, headers: Message | Mapping[str, str], nonce: str,
+                     completion: dict | None) -> tuple[int, dict] | None:
+    now = int(util.now())
+    data = _read_tokens(fresh=True)
+    row = _deletion_match(data, digest, headers, now)
+    if row is None:
+        return None
+    key = _installation_key(row)
+    if not key or not _generation_removed(row):
+        return None
+    fields = {k: row[k] for k in (*_ID_FIELDS, "deletion_id")}
+    fields.update(protocol=1, nonce=nonce)
+    if completion is not None:
+        return _confirm_deletion(digest, row, fields, completion, key)
+    now = int(util.now())
+    if not source_primary() or not row["deleted_at"] <= now < row["expires_at"]:
+        return None
+    fields.update(code="host_deleted", issued_at=now, expires_at=now + 300)
+    return 410, dict(fields, proof=_proof(key, fields))
+
+
+def _confirm_deletion(digest: str, row: dict, fields: dict, body: dict, key: str) -> tuple[int, dict] | None:
+    fields.update(code="uninstall_completed")
+    proof = body.get("proof")
+    if (type(body.get("protocol")) is not int or not _hex(proof, 64)
+            or not hmac.compare_digest(_proof(key, fields), proof)
+            or body != dict(fields, proof=proof)):
+        return None
+    with _edit_tokens() as data:
+        now = int(util.now())
+        current = data["deleted_hosts"].get(digest)
+        if current != row or not row["deleted_at"] <= now < row["expires_at"] or not source_primary():
+            raise U.Denied(401, "Agent 令牌无效或已吊销")
+        current.update(state="acknowledged", acknowledged_at=now, expires_at=now + _ACK_TTL)
+        del current["revocation_id"], current["revocation_check"]
+    return 200, {"ok": True}
 
 
 def _sh_quote(val: str) -> str:
@@ -480,6 +790,34 @@ def _chan(hid: str) -> _HostChan:
             ch = _HostChan()
             _HUBS[key] = ch
         return ch
+
+
+def _check_channel(ch: _HostChan, hid: str, instance_id: str | None, token_hash: str | None = None) -> dict:
+    """先取通道再复核令牌，旧请求不能在同名重建后拿走新指令。"""
+    if ch.closed or (instance_id and ch.instance_id and ch.instance_id != instance_id):
+        kind = "临时主机" if instance_id else "常驻主机"
+        raise U.Denied(401, f"{kind} {hid} 通道已关闭或已被新实例接替")
+    if token_hash is None:
+        return {}
+    try:
+        data = _read_tokens()
+        rec = data["tokens"].get(token_hash) if token_hash not in data["deleted_hosts"] else None
+    except TokenStoreError:
+        raise AgentAuthUnavailable(401, "Agent 令牌无效或已吊销") from None
+    if not rec or rec.get("host_id") != hid:
+        raise U.Denied(401, "Agent 令牌无效或已吊销")
+    return rec
+
+
+def _check_install(rec: dict, body: dict) -> None:
+    """普通心跳只核验受信安装阶段登记的身份，绝不接收密钥或改绑。"""
+    if not {"install_id", "host_gen", "revocation_protocol"}.intersection(body):
+        return
+    version = body.get("revocation_protocol")
+    if (type(version) is not int or version != 1 or rec.get("kind")
+            or not _hex(rec.get("revocation_check"), 64) or not _hex(rec.get("install_id"))
+            or body.get("install_id") != rec["install_id"] or body.get("host_gen") != rec.get("host_gen")):
+        raise U.Denied(401, "Agent 安装身份不匹配")
 
 
 def signal_ephemeral_stop(hid: str) -> None:
@@ -1418,8 +1756,7 @@ class _AgentSync:
             pass
         elif skip_persist:
             with ch.cond:
-                if ch.closed or (instance_id and ch.instance_id and ch.instance_id != instance_id):
-                    raise U.Denied(401, f"临时主机 {hid} 通道已关闭或已被新实例接替")
+                _check_channel(ch, hid, instance_id)
                 ch.hb_sig = disk_sig
                 ch.hb_last_sync = round(t, 3)
                 ch.hb_clock = self.clock
@@ -1453,8 +1790,7 @@ class _AgentSync:
                 rec.update(probe=self.probe, probe_sha=self.probe_sha, probe_queue_shas=self.probe_queue_shas)
                 raw = json.dumps(rec, ensure_ascii=False, separators=(",", ":"))
             with _STATE_IO_LOCK:
-                if ch.closed or (instance_id and ch.instance_id and ch.instance_id != instance_id):
-                    raise U.Denied(401, f"临时主机 {hid} 通道已关闭或已被新实例接替")
+                _check_channel(ch, hid, instance_id)
                 _agent_dir().mkdir(parents=True, exist_ok=True)
                 write_atomic(sf, raw)
                 ch.saved_sig = file_sig(sf)
@@ -1506,7 +1842,7 @@ def agent_source() -> tuple[bytes, str]:
 def source_primary() -> bool:
     try:
         return LS.primary() and LS.recent_primary(util.now())
-    except (KeyError, TypeError, ValueError, AttributeError):
+    except (KeyError, TypeError, ValueError, AttributeError, OSError):
         return False
 
 
@@ -1566,6 +1902,7 @@ def sync(
     report = _AgentSync(hid, body, instance_id, t)
     ch = _chan(hid)
     with ch.sync_lock:
+        _check_install(_check_channel(ch, hid, instance_id, token_hash), body)
         sf = _state_file(hid)
         prev_disk = load_json(sf, None)
         if not isinstance(prev_disk, dict):
@@ -1665,6 +2002,8 @@ def sync(
         resp["completed_slot_acks"] = completed_slot_acks
     if eph_action:
         resp["action"] = eph_action
+    if not is_eph:
+        _check_channel(ch, hid, instance_id, token_hash)
     return resp, wake_overview, wake_projects
 
 
@@ -1710,7 +2049,7 @@ def wake_pollers() -> None:
 
 
 def poll(hid: str, timeout: float = POLL_MAX_S, *, since_put_sig: str = "",
-         stop_ev: threading.Event | None = None, instance_id: str | None = None) -> dict:
+         stop_ev: threading.Event | None = None, instance_id: str | None = None, token_hash: str | None = None) -> dict:
     """处理 GET /api/agent/poll：轻量长轮询等待控制指令或 put 文件更新。
     临时 Agent 携带 instance_id：通道被关闭或已被同名新实例接替时立即抛 401，防止旧实例偷走新实例的 pending 指令（#739）。"""
     LS.need("Agent 长轮询")
@@ -1718,13 +2057,10 @@ def poll(hid: str, timeout: float = POLL_MAX_S, *, since_put_sig: str = "",
     ch = _chan(hid)
     deadline = time.monotonic() + wait_s
     with ch.cond:
-        if ch.closed or (instance_id and ch.instance_id and ch.instance_id != instance_id):
-            raise U.Denied(401, f"临时主机 {hid} 通道已关闭或已被新实例接替")
         ch.pollers += 1
         try:
             while True:
-                if ch.closed or (instance_id and ch.instance_id and ch.instance_id != instance_id):
-                    raise U.Denied(401, f"临时主机 {hid} 通道已关闭或已被新实例接替")
+                _check_channel(ch, hid, instance_id, token_hash)
                 if stop_ev is not None and stop_ev.is_set():
                     return {"ok": True, "commands": [], "has_put": False, "put_sig": ch.put_sig,
                             "server_time": round(time.time(), 3), "shutting_down": True}
@@ -1750,7 +2086,7 @@ def poll(hid: str, timeout: float = POLL_MAX_S, *, since_put_sig: str = "",
             ch.pollers = max(0, ch.pollers - 1)
 
 
-def ack(hid: str, body: dict, *, instance_id: str | None = None) -> dict:
+def ack(hid: str, body: dict, *, instance_id: str | None = None, token_hash: str | None = None) -> dict:
     """处理 POST /api/agent/ack：接收 Agent 指令执行结果并唤醒等待中的上层调用。"""
     LS.need("Agent 指令回执")
     if not isinstance(body, dict):
@@ -1767,8 +2103,7 @@ def ack(hid: str, body: dict, *, instance_id: str | None = None) -> dict:
     }
     ch = _chan(hid)
     with ch.cond:
-        if ch.closed or (instance_id and ch.instance_id and ch.instance_id != instance_id):
-            raise U.Denied(401, f"临时主机 {hid} 通道已关闭或已被新实例接替")
+        _check_channel(ch, hid, instance_id, token_hash)
         pc = ch.inflight.pop(cid, None)
         if pc is not None:
             if pc.op == "queue_retry":
@@ -2292,16 +2627,18 @@ def auth_provider(headers: Message | Mapping[str, str], *, t: float | None = Non
     if not tok.startswith(PROVIDER_TOKEN_PREFIX):
         raise U.Denied(401, "Colab 供给侧通道仅接受专用 Provider 令牌（lmcp_ 前缀）")
     hkey = _h(tok)
-    rec = _read_tokens()["tokens"].get(hkey)
+    try:
+        rec = _read_tokens()["tokens"].get(hkey)
+    except TokenStoreError:
+        rec = None
     if not isinstance(rec, dict) or rec.get("kind") != "colab_provider" or not rec.get("pool_id"):
         raise U.Denied(401, "Colab 供给侧令牌无效或已吊销")
     pid = str(rec["pool_id"])
     owner = str(rec.get("owner") or pid[len("colab:"):])
-    if now - (rec.get("seen") or 0) >= TOUCH_S:
-        with _edit_tokens() as d:
-            cur = d["tokens"].get(hkey)
-            if cur is not None and now - (cur.get("seen") or 0) >= TOUCH_S:
-                cur["seen"] = round(now)
+    try:
+        _touch_token(hkey, rec, now)
+    except TokenStoreError:
+        raise U.Denied(401, "Colab 供给侧令牌无效或已吊销") from None
     return ProviderIdent(
         pool_id=pid,
         owner=owner,

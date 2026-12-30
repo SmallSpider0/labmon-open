@@ -195,6 +195,8 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `GET /api/users`、`POST /api/users/…`（账号管理） | `admin`，只给管理员，只在内网入口；`POST /api/users/add` 接受可选布尔 `ssh_setup`（缺省 `false`），`POST /api/users/ssh-setup`（`{"name", "enabled"}`）切换「连服务器 SSH」开关并记入「配置改动」审计；`GET /api/users` 另透出看板双入口 `board: {"lan", "public", "public_exact", "has_ca"}`、各成员开关 `users[].ssh_setup` 与只读 `users[].has_lab_ssh`（复用 `users.accessible_ssh_hosts`，不暴露主机明细）、按 `queuectl.user_root_prefix_for` 展开的目录围栏摘要 `users[].root_prefixes` 与活跃池摘要 `pools`（供精简接入指引复用，绝不含设置码与私钥）；管理员从公网入口来时，人员页的「账号与权限」只说一句要从内网入口管理 |
 | 没登记的路径 | GET 按 `read`，POST、PUT 按 `admin` 且只给管理员（新写路由忘了登记时从严） |
 
+删账号涉及常驻 Agent 个人机时，备用节点在清理前返回 409 和 `"standby":true`。
+
 备用的看板服务（[服务租约](deploy.md#主与备用服务租约)）上，除登录、账号（`/api/login|setup|logout|password|tokens/add|revoke`、`/api/users/…`）与部署（`POST /api/admin/deploy`）外的写请求一律回 409，说明备用原因（持有人与接管时间、租约损坏或加锁失败等），带 `"standby": true`（命令行据此接着试 `client.toml` 里的下一个地址，`serve.standby_ok`）；GET 照答（命令行读的 `GET /api/hosts`、`GET /api/projects`、`GET /api/disk`、`GET /api/colab/pools`、`GET /api/queue/(ls|log)`、`GET /api/project/<id>/config`、`GET /api/project/<id>/(status|disk|records)`、`GET /api/client/(wheel|agent.py)`、`GET /api/reports` 除外：同样回 409 `standby`，备用上的登记是旧的，`serve.CLI_READS`），`/` 与 `/overview.json` 的 `server` 换成此刻的主备。
 
 不过时：没登录或凭据失效 401（页面拿到它就回登录页），没权限 403（改口令时原口令不对也是 403：会话还有效），锁着 429，回 `{"error": "一句人话"}`。
@@ -973,7 +975,7 @@ labmon url [项目 id] [--json] # 看板入口链接（每个入口一行）；�
 | `GET /api/hosts/external/candidates` | `{"candidates": [{"name", "person", "avatar_v"}]}`：返回已登记成员脱敏列表，供公共固定机与个人主机可视化带头像选人芯片共用（`users.share_candidates`） |
 | `POST /api/hosts` / `PATCH /api/hosts/<id>` | 与下行外部主机新增、修改共用处理器及主节点写入限制。个人机限机主，公共独立机限有操作权的管理员。可选 `quiet_offline` 只收布尔值（否则 400），新增默认 `false`，修改省略则保留。SCM、共享盘池成员及其他非外部主机不可开启，按原鉴权返回 403 或 409。写响应 `host`、清单及工作台常驻主机条目返回该布尔值。个人独立机空载掉线默认不推手机，页面状态不变。开启静默后仍采集并记录 `host_down` / `host_up`，不推送掉线或恢复，不产生 `host_down:<id>` 项目告警。磁盘、OOM、任务失败和租期仍照常提醒。 |
 | `POST /api/hosts/external` / `PUT /api/hosts/external/<id>` / `PATCH /api/hosts/external/<id>` | 新增或修改外部主机（`exthost.py`，零私钥上传；CLI `labmon host edit <id> --users <a,b> [--stop-revoked]` 走 `PATCH`）；托管密钥自动生成专用 Ed25519 密钥对，返回 `{"host", "pubkey", "fingerprint", "auth_cmd", "msg", "revoked_summary"?}`（绝不接受或回显私钥）；支持 `users`（共享/授权账号列表，空串或空列表清空）与撤回强停开关 `force_stop_revoked`（默认温和收尾并经 `records.tell` 通知受影响项目，返回脱敏计数 `revoked_summary`），以及受控布尔开关 `allow_outside_root`（私有个人主机允许本人或管理员开关，不豁免被共享成员目录围栏；公共多人共享主机默认关闭且仅管理员可配） |
-| `DELETE /api/hosts/external/<id> {"force"?}` | 移除外部主机（有在跑/排队任务时非 `force` 回 409），同步断开 ControlMaster、清理独立 `known_hosts` 并销毁专用私钥 |
+| `DELETE /api/hosts/external/<id> {"force"?}` | `force` 缺省或 null 按 false，其余仅收布尔值，否则 400。有在跑或排队任务时仅 true 可删，否则 409。SSH 断开连接并清理专用密钥和主机记录。Agent 吊销令牌并清通道，保留 worker 和实验。返回 `id`、`key_removed`、`token_removed`、`msg` 和 `uninstall_pending`，后者仅表示等待受信安装确认[卸载](#常驻-agent-永久删除回执) |
 | `POST /api/hosts/external/<id>/test` | 单次测试外部主机 SSH 连通性、OS/WSL/GPU、Python 版本与 `data_root` 可用空间（不重试） |
 | `POST /api/hosts/external/<id>/key {"rotate"?}` | 查看或轮换外部主机专用 Ed25519 公钥（`rotate=true` 时断开旧连接），仅返回公钥、指纹与授权命令 |
 | `GET /api/hosts[?project=<id>]` | `{"missing", "hosts": [{"id", "returned", "ssh", "port", "label", "borrow", "owner", "host_kind", "shared_count", "user_activity"?, "lease_until", "lease_end", "worker_home", "data_root", "public_root", "project_root", "user_root", "local_dir", "disk_warn_gb", "disk_stop_gb", "disk_quota_gb", "platform_kind", "share", "standalone", "ssh_key_mode", "ssh_key_fp", "home_with", "pool_id", "pool_host_id", "pool_exclusive", "caps", "tags", "state_text", "gpus_text", "gpu_notes"?}], "pools": [{"id", "host_id", "label", "hosts", "active_hosts", "exclusive", "worker_home", "data_root", "public_root", "project_root", "user_root", "online_hosts", "state_text", "gpus_text", "tags"}], "ephemeral_hosts": [{"id", "label", "public_root", "project_root", "project", "spec", "accel", "phase", "ttl_end", "cu_rate", "caps", "tags", "state_text", "gpus_text", "gpu_notes"?}], "colab_pools": [{"pool_id", "label", "public_root", "project_root", "owner", "role", "role_text", "shared", "provider_online", "provider_state_text", "balance", "balance_text", "active_cards", "warm_idle_cards", "max_concurrent", "running_jobs", "queued_jobs", "effective_targets", "targets_text", "require_drive_sync", "effective_require_drive_sync", "storage_text", "members_count", "drive_public_protocol", "drive_public_ready", "drive_public_code", "sync_protocol", "drive_sync_ready", "drive_scope_level", "drive_share_ready", "drive_setup_code", "drive_checked_at", "drive_share_protocol", "my_drive"?}], "project"?, "compute_scope"?}`：`labmon host list [--project <id>] [--json]`（兼容 `labmon hosts`，统一 4 列单表 `算力 \| 状态 \| 卡 \| 标签`，含共有算力池、当前可见在线临时实例与底部可用 Colab 池摘要）、`labmon borrow` 与外部机抽屉共用；`hosts[].tags` 与 `ephemeral_hosts[].tags` 直接复用唯一 `caps.host_tags`；`ephemeral_hosts` 经 `users.visible_ephemeral` 严格按管理员 `admin_projects` / 普通用户 `access.projects` 及可选 `project` 过滤；`colab_pools` 经 `colab_pool.pools.list_pools_for_user` + `api.filter_available_colab_pools` + `colab_pool.views.attach_my_drive(..., links=False)` + `api.colab_pool_summary`（透传 `sharing.FIELDS`，`my_drive` 不含 `folder_id`/`webViewLink`/`public_drive`）严格仅返回当前用户所属的已接入可用 Colab 池脱敏摘要（异常时温和降级为 `[]`，传 `project=<id>` 且项目限制范围时同步按 `compute_scope.colab_pools` 过滤）；`user_activity` 仅对拥有管理权（`users.can_manage_host`）的独立机附带脱敏纯数字 `{账号: {"running", "queued", "queues"}}` 供撤回共享确认框使用，绝不暴露他人项目名/任务名；`user_root` 保留原个人前缀，池与 `/api/me` 一致。`project_root` 是当前账号新项目的父目录，绑定冲突时为空。`public_root` 对应任务 `$LABMON_PUBLIC`。临时实例仅显示 worker 上报的公共根，Colab 池没有固定目录，未确定的路径为空串；传 `project=<id>` 时经 `projects.compute_scope` 三层动态求值过滤为该项目当前可用主机、共有算力池与借用机并附 `compute_scope` 摘要（普通用户须核 `users.need_project`） |
@@ -1197,3 +1199,25 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--full] [--jso
     - `/api/hosts` 的 `agent.upgrade_required` 和 `agent.upgrade_reason` 标明待升级状态和原因。带上述请求头拉包或在 `sync` 上报 `meta.worker_tree: true` 即可清除提示。安装版本仍以 Agent 上报的 `worker_sha` 为准。
 - **远端只读队列的等待时间**。`GET /api/queue/ls` 每个主机或共享目录分组、`GET /api/queue/log` 每次远端读取各有 20 秒预算，单台最多 12 秒（含 SSH 补传）。总预算耗尽返回 504。多个分组依次读取，整次列表请求可能超过 20 秒。共享池日志优先经任务所在的在线机读取，再试池内、同盘其他在线机，响应中的 `host` 仍为登记入口。Colab 池沿用独立读取流程。
 - **受限任务日志查看**：按换行分行，同一行的回车覆盖只保留最后一段非空内容，再取末尾指定行数。`GET /api/queue/log?project=<id>&host=<hid>&jobs=<清单>&job=<任务名>[&root=<目录>][&lines=200][&attempt_id=<尝试ID>]`（`read` 作用域，`own="queue"`，备用回 409），通过 `queuectl.read_job_log` 校验项目权限、目标队列已登记（含已删孤儿池的本项目残留登记收尾）与 `realpath` 路径围栏后返回日志尾部（最多 64 KiB / 1000 行；Colab 池严格按 `jobs + attempt_id` 定位，当前租约实时读取 `source="live"`，完结、切单或离线时读本次脱敏快照 `source="sqlite_cache"`（最多 200 行、16 KiB），无快照返回 `source="offline"`，`offline_notice` 说明来源），支持 SSH、Agent 与 Colab 池三通道，CLI 入口为 `labmon queue log [--attempt-id <ID>]`。
+
+#### 常驻 Agent 永久删除回执
+
+仅限外部常驻 Agent。创建、切入 Agent 或更换机主时随机分配 `host_gen`，同名重建换代。令牌轮换保留代次，旧令牌和安装绑定失效。轮换、精准吊销、归还、切 SSH 及临时机释放均不产生删除回执。
+
+**可信绑定**。看板本机的受信安装流程独立核验目标和安装清单后，凭已认证的常驻身份调用 `agent.provision_revocation`。每枚令牌只能绑定一次。安装密钥由独立随机根密钥、每次绑定的新随机值及三个身份字段生成，须经普通反代不可见且双方认证的安装通道交付。Bearer、令牌哈希和普通 HTTPS 连接都不能替代此通道。普通 `sync` 可在顶层同时带 `revocation_protocol: 1`、`host_gen`、`install_id` 核验已有绑定，不能登记密钥或改绑。当前安装器尚未接入，未绑定的安装仍可正常使用，删除后需[手动卸载](deploy.md#常驻-agent-卸载)。
+
+**获取回执**。客户端在 `poll`、`sync`、`bundle`、`ack` 用原 Bearer 和下列请求头。每次请求独立生成挑战。更新入口 `source` 不参与。
+
+| 请求头 | 值 |
+|---|---|
+| `X-Labmon-Agent-Revocation` | `1` |
+| `X-Labmon-Host-Id` | 原主机 ID |
+| `X-Labmon-Host-Gen`、`X-Labmon-Install-Id` | 已绑定的主机代次和安装编号，各 32 位小写十六进制 |
+| `X-Labmon-Agent-Nonce` | 16 字节随机数，编码为 32 位小写十六进制 |
+
+主节点近期租约有效，原令牌哈希精确命中未过期的 `committed` 墓碑且身份和密钥均核对成功时，返回 **410 Gone**。已在等待的长轮询也会被唤醒。撤销校验失败统一回 401，备用入口仍回 409。墓碑不授予普通 Agent 身份。
+
+- 签名对象含 `code="host_deleted"`、整数 `protocol=1`、`host_id`、`host_gen`、`install_id`、`deletion_id`、`nonce`、整数 Unix 秒 `issued_at` 和 `expires_at=issued_at+300`。按键排序，以 UTF-8 编码紧凑 JSON（`sort_keys=True, separators=(",", ":"), ensure_ascii=False`）。用十六进制解码后的 32 字节安装密钥计算 HMAC-SHA256，追加小写十六进制字段 `proof`。
+- 客户端须核验字段、当前安装、当次未消费挑战、有效期和签名，按删除编号幂等处理。任何状态码或错误文字单独出现都不能触发卸载。
+- 仅清理完成后向 `POST /api/agent/ack` 发送同组请求头和新挑战。请求体只含 `code="uninstall_completed"`、`protocol=1`、三个身份字段、`deletion_id`、本次 `nonce` 及同规则计算的 `proof`。成功回 200 和 `{"ok":true}`。不执行普通指令确认，重复提交回 401。
+- 未确认墓碑从首次删除起保留 180 天。确认后转为 `acknowledged`，立即停止签发并再留 7 天。查询、重试均不续期。到期后普通 401 无法判断删除原因。

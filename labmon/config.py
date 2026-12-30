@@ -16,6 +16,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shlex
 import threading
 import time
@@ -3317,11 +3318,26 @@ def add_host(entry: dict, why: str, *, allow_fleet_id: bool = False, pool_update
     if not allow_fleet_id and any(str(x.get("id")) == hid for x in (raw.get("fleet") or {}).get("servers") or []):
         raise ConfigError(f"主机 id {hid} 与组内服务器重名")
     row = {k: v for k, v in _sharing_update({}, entry).items() if v is not None}
+    row = _host_generation({}, row)
     updated = _append_blocks(lines, "[[hosts]]", [row])
     p.parent.mkdir(parents=True, exist_ok=True)
     out = _write_host(p, updated, hid, why, pool_update)
     _clear_host_probe_cache(hid)
     return out
+
+
+def _host_generation(old: dict, updates: dict) -> dict:
+    """代次只由清单写端分配。切入 Agent、变更机主时换代，普通编辑不改。"""
+    updates = dict(updates)
+    provision = "host_gen" in updates and not old.get("host_gen")
+    updates.pop("host_gen", None)
+    new = {**old, **updates}
+    if is_agent(new):
+        if provision or not is_agent(old) or host_owner(old) != host_owner(new):
+            updates["host_gen"] = secrets.token_hex(16)
+    elif "host_gen" in old:
+        updates["host_gen"] = None
+    return updates
 
 
 @_hosts_edit
@@ -3335,9 +3351,8 @@ def edit_host(hid: str, updates: dict, why: str, *, pool_update: PoolWeightUpdat
         body = lines[s + 1:end]
         if {"owner", "ssh", "port", "transport", "worker_home", "returned", "borrow_until", "id"} & updates.keys():
             ensure_not_maintaining(hid)
-        if {"users", "weight_pool", "member_weights"} & updates.keys():
-            old = next(h for h in _read_toml(p)["hosts"] if h.get("id") == hid)
-            updates = _sharing_update(old, updates)
+        old = next(h for h in _read_toml(p)["hosts"] if h.get("id") == hid)
+        updates = _host_generation(old, _sharing_update(old, updates))
         if "member_weights" in updates:
             body = _strip_host_subtable(body, "member_weights")
         block = _set_keys(body, updates, p)
@@ -3345,8 +3360,23 @@ def edit_host(hid: str, updates: dict, why: str, *, pool_update: PoolWeightUpdat
     raise ConfigError(f"主机清单里没有主机 {hid}")
 
 
+_DELETE_MARK = "# labmon-agent-delete "
+
+
+def _delete_mark(deletion_id: str) -> str:
+    return _DELETE_MARK + hashlib.sha256(deletion_id.encode("ascii")).hexdigest() + "\n"
+
+
+def host_deletion_applied(hid: str, deletion_id: str) -> bool:
+    """持有 HOSTS_LOCK 时核对提交证据，配置缺失或不可读不能当作已删。"""
+    path = hosts_file()
+    with path.open(encoding="utf-8") as stream:
+        marked = stream.readline() == _delete_mark(deletion_id)
+    return marked and not any(h["id"] == hid for h in _read_toml(path).get("hosts", []))
+
+
 @_hosts_edit
-def remove_host(hid: str, why: str) -> Path:
+def remove_host(hid: str, why: str, *, deletion_id: str | None = None, host_gen: str | None = None) -> Path:
     """从用户级主机清单删掉指定 [[hosts]] 块（连同其上方紧邻空行），过 _check_hosts_toml 后原子写入。"""
     ensure_not_maintaining(hid)
     p = hosts_file()
@@ -3357,6 +3387,14 @@ def remove_host(hid: str, why: str) -> Path:
         while s > 0 and not lines[s - 1].strip():
             s -= 1
         lines = _drop_target_pause(lines[:s] + lines[end:], hid)
+        if deletion_id:
+            current = next(h for h in _read_toml(p)["hosts"] if h["id"] == hid)
+            if current.get("host_gen") != host_gen or not is_agent(current):
+                raise ConfigError("主机代次或传输方式已变化，取消删除")
+            # 与删块同次原子替换。仅留最近一次事务的随机摘要，空清单也能区分删机与文件截断。
+            if lines and lines[0].startswith(_DELETE_MARK):
+                lines.pop(0)
+            lines.insert(0, _delete_mark(deletion_id))
         out = _write_checked(p, "".join(lines), why, {"host": hid, "hosts": None}, check=_check_hosts_toml)
         _clear_host_probe_cache(hid)
         return out

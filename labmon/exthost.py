@@ -682,6 +682,7 @@ def add_external(data: dict, who: U.Ident, *, entry_kind: str = "", base_url: st
             n = _user_ext_count(who.name)
             if n >= U.USER_EXT_HOSTS:
                 raise U.Denied(409, f"你名下已有 {n} 台外部主机（上限 {U.USER_EXT_HOSTS} 台）：删掉不用的再加")
+        maintain_agent_deletions()
         entry, pool_mw_update = _norm_fields(data, who, entry_kind=entry_kind)
         hid = entry["id"]
         is_ag = entry.get("transport") == "agent"
@@ -704,6 +705,8 @@ def add_external(data: dict, who: U.Ident, *, entry_kind: str = "", base_url: st
                 PF.del_ssh_key(entry.get("owner"), hid)
             raise U.Denied(409, str(e)) from e
         if is_ag:
+            # 上次进程可能已提交就退出，不能让新代继承旧状态文件。
+            AG.clear_host(hid)
             agent_tok, agent_tok_info = AG.issue_token(hid, who.name)
     if pool_mw_update is not None:
         from . import overview as OV
@@ -963,6 +966,8 @@ def edit_external(hid: str, data: dict, who: U.Ident, *, entry_kind: str = "", b
         elif new_ag and patch_keys is None and (not old_ag or owner_changed or AG.token_info(hid) is None):
             # 切入 Agent 或变更归属时立即吊销旧令牌并颁发新令牌，防止旧持有人继续访问新主人配置
             agent_tok, agent_tok_info = AG.issue_token(hid, who.name)
+            if old_ag and owner_changed:
+                AG.clear_host(hid)
     revoked_summary = None
     saved_host = next((host_defaults(h) for h in user_hosts() if str(h.get("id")) == hid), host_defaults(new))
     if revoked:
@@ -1027,47 +1032,87 @@ def edit_external(hid: str, data: dict, who: U.Ident, *, entry_kind: str = "", b
     return out
 
 
-def _cleanup_host_resources(h: dict, by: str) -> tuple[bool, bool]:
-    """清理外部主机关联的发送缓存、Agent 令牌/状态或 SSH 长连接/专用密钥，返回 (key_removed, token_removed)。"""
-    hid = str(h["id"])
+def _clear_sent(hid: str) -> None:
     from . import overview as OV
     try:
         OV.clear_sent(hid)
     except (OSError, sqlite3.Error) as exc:
         logging.getLogger(__name__).warning("主机 %s 清理下发缓存与采集游标失败（%s）", hid, type(exc).__name__)
-    if CP.host_caps(h).link == "agent":
-        token_removed = AG.revoke_token(hid, by)
-        AG.clear_host(hid)
-        return False, token_removed
-    lan.close_host_ssh(h, drop_known_hosts=True)
-    key_removed = PF.del_ssh_key(h.get("owner"), hid) if host_ssh_key(h) == "managed" else False
-    return key_removed, False
+
+
+def maintain_agent_deletions() -> dict[str, bool]:
+    """恢复和正常删除共用提交路径。旧通道关闭后再放行同名重建。"""
+    with HOSTS_LOCK:
+        committed = AG.maintain_deletions()
+        for hid in committed:
+            _clear_sent(hid)
+        return committed
+
+
+def _remove_permanent(h: dict, by: str, why: str, *, cascade: bool = False) -> tuple[bool, bool, bool]:
+    """删机和删号都持有 HOSTS_LOCK。返回 SSH 密钥已删、令牌已撤、待卸载。"""
+    hid = h["id"]
+    ensure_not_maintaining(hid)
+    if CP.host_caps(h).link != "agent":
+        return _remove_ssh(h, why, cascade=cascade)
+
+    LS.need("删除 Agent 主机")
+    maintain_agent_deletions()
+    deletion_id = AG.prepare_deletion(h) if U.is_external_host(h) else None
+    if deletion_id is None:
+        # 已无常驻令牌时仍清理残留通道，失败保留配置供重试。
+        try:
+            revoked = AG.revoke_token(hid, by)
+            AG.clear_host(hid)
+        except OSError as exc:
+            raise ConfigError(f"主机 {hid} 资源清理失败（{type(exc).__name__}）") from exc
+        remove_host(hid, why)
+        _clear_sent(hid)
+        return False, revoked, False
+
+    try:
+        remove_host(hid, why, deletion_id=deletion_id, host_gen=h.get("host_gen"))
+    finally:
+        # 写入后即使记录事件失败也按磁盘证据收敛。进程被杀时由主节点巡检补做。
+        committed = maintain_agent_deletions()
+    if hid not in committed:
+        raise ConfigError("Agent 删除事务未提交，请等待主节点恢复")
+    return False, True, committed[hid]
+
+
+def _remove_ssh(h: dict, why: str, *, cascade: bool) -> tuple[bool, bool, bool]:
+    """保持 SSH 原顺序。单独删机先移除配置，级联时先清理资源，以便失败重试。"""
+    hid = h["id"]
+    if not cascade:
+        remove_host(hid, why)
+    try:
+        lan.close_host_ssh(h, drop_known_hosts=True)
+        key_removed = PF.del_ssh_key(h.get("owner"), hid) if host_ssh_key(h) == "managed" else False
+    except (OSError, PF.PlatformError) as exc:
+        raise ConfigError(f"主机 {hid} 资源清理失败（{type(exc).__name__}）") from exc
+    if cascade:
+        remove_host(hid, why)
+    _clear_sent(hid)
+    return key_removed, False, False
 
 
 def cleanup_user_private_hosts(user: str, by: str) -> list[str]:
-    """删除账号时清理其名下遗留的个人私有独立主机（#479），避免残留无人可管的孤儿主机配置。"""
+    """删号持有账号资源锁。先核对整批主机，备用节点不得部分清理再拒绝。"""
     low = str(user or "").strip().lower()
     if not low:
         return []
-    removed: list[str] = []
     with HOSTS_LOCK:
-        hs = user_hosts()
         targets = [
-            h for h in hs
+            host_defaults(h) for h in user_hosts()
             if CP.host_caps(h).source != "member" and is_personal_host(h)
             and host_owner(h) == low
         ]
+        if any(CP.host_caps(h).link == "agent" for h in targets) and not LS.primary():
+            raise U.Denied(409, "账号名下有常驻 Agent，请到主看板删除", {"standby": True})
         for h in targets:
-            hid = str(h["id"])
-            ensure_not_maintaining(hid)
-            # 先撤销凭据和在途指令，失败时留着主机记录供重试。配置删除失败也必须中止删号。
-            try:
-                _cleanup_host_resources(host_defaults(h), by)
-            except (OSError, PF.PlatformError) as exc:
-                raise ConfigError(f"个人主机 {hid} 资源清理失败（{type(exc).__name__}），账号未删除") from exc
-            remove_host(hid, f"{by} 删账号 {low} 同步移除个人私有主机 {hid}")
-            removed.append(hid)
-    return removed
+            hid = h["id"]
+            _remove_permanent(h, by, f"{by} 删账号 {low} 同步移除个人私有主机 {hid}", cascade=True)
+        return [h["id"] for h in targets]
 
 
 def remove_external(hid: str, who: U.Ident, *, force: bool = False) -> dict:
@@ -1094,16 +1139,17 @@ def remove_external(hid: str, who: U.Ident, *, force: bool = False) -> dict:
             if running or queued:
                 raise U.Denied(409, f"主机 {hid} 还有 {running} 个在跑、{queued} 个待跑任务：先停下任务，或加 --force 强制删除")
         try:
-            remove_host(hid, f"{who.name} 删除了外部主机 {hid}")
+            key_removed, token_removed, pending = _remove_permanent(h, who.name, f"{who.name} 删除了外部主机 {hid}")
         except ConfigError as e:
             raise U.Denied(409, str(e)) from e
-        key_removed, token_removed = _cleanup_host_resources(h, who.name)
     return {
         "id": hid,
         "key_removed": key_removed,
         "token_removed": token_removed,
+        "uninstall_pending": pending,
         "msg": f"已删除外部主机 {hid}" + (
-            "（已同步吊销 Agent 令牌并清理状态）" if token_removed else
+            "（已吊销令牌，等待受管 Agent 连接确认卸载，保留 worker 和实验）" if pending else
+            "（已吊销 Agent 令牌，本机需手动卸载）" if token_removed else
             "（已同步销毁专用私钥并断开 SSH 连接）" if key_removed else ""
         ),
     }
@@ -1136,16 +1182,19 @@ def key_external(hid: str, who: U.Ident, *, rotate: bool = False) -> dict:
 def token_external(hid: str, who: U.Ident, *, rotate: bool = False, base_url: str | None = None) -> dict:
     """查看或轮换出站 Agent 主机的专用受限令牌：非轮换只返回脱敏摘要与接入模板，绝不回显已落盘旧明文；轮换返回一次性新明文。"""
     LS.need()
-    h = U.need_external_host(who, hid)
-    if CP.host_caps(h).link != "agent":
-        raise U.Denied(409, f"主机 {hid} 当前不是出站 Agent 模式（transport=agent），无需 Agent 令牌")
-    raw = None
-    if rotate or AG.token_info(hid) is None:
-        raw, info = AG.issue_token(hid, who.name, rotate=rotate)
-        rotated = True
-    else:
-        info = AG.token_info(hid)
-        rotated = False
+    with HOSTS_LOCK:
+        h = U.need_external_host(who, hid)
+        if CP.host_caps(h).link != "agent":
+            raise U.Denied(409, f"主机 {hid} 当前不是出站 Agent 模式（transport=agent），无需 Agent 令牌")
+        raw = None
+        if rotate or AG.token_info(hid) is None:
+            if not h.get("host_gen"):
+                edit_host(hid, {"host_gen": None}, "为旧 Agent 主机分配代次")
+            raw, info = AG.issue_token(hid, who.name, rotate=rotate)
+            rotated = True
+        else:
+            info = AG.token_info(hid)
+            rotated = False
     out = {
         "id": hid,
         "rotated": rotated,

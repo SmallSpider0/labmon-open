@@ -439,7 +439,13 @@ labmon server restore ~/Library/Application\ Support/labmon/backups/labmon-backu
 
 ## 常驻 Agent 卸载
 
-在目标机运行 `labmon agent uninstall --host <主机id>`。独立脚本用 `python3 labmon_agent.py uninstall --host <主机id>`，Windows 用 `python`。看板删除主机和认证失败均不会触发本机卸载。
+在目标机运行 `labmon agent uninstall --host <主机id>`。独立脚本用 `python3 labmon_agent.py uninstall --host <主机id>`，Windows 用 `python`。当前客户端仍需手动卸载。看板删除主机不停止 worker 或实验，认证失败不能作为卸载依据。
+
+**永久删除与切主**。删机和删号级联共用主节点事务。主机锁内先在 `agent_tokens.json` 的 `deleted_hosts` 写入 `prepared`，再原子删除配置并留下事务标记，最后同次撤销令牌和提交墓碑。主节点启动和巡检时复核未完成事务。配置仍在就取消准备，配置已删须同时核对事务标记、令牌和代次，证据不全不签发。主节点清理到期记录。
+
+已绑定安装在首次删除后 180 天内可取[签名回执](api.md#常驻-agent-永久删除回执)，确认完成再留 7 天。反代须透传协议头、410 和原始 JSON。现有公开路径不变。离线超期、旧安装或没有可信交付通道时使用手动卸载。
+
+`<state_root>/agent_revocation.key` 是仅本机保存的 32 字节随机根密钥（0600），不进冷备。令牌表只记录安装密钥的随机引用和校验值。切主时核对同一批主机清单、令牌表和墓碑，经独立保密渠道恢复对应根密钥，重新确认租约。缺少密钥、校验不符或存储损坏时不签发。保护安装渠道、本机用户权限和更新源码同样重要，控制这些环节的一方可绕过回执校验。
 
 每次安装生成新的安装编号。写入 plist、unit 或注册计划任务后，即使启动失败，也能按该编号核验并卸载。`~/.local/state/labmon/agent-<主机id>.install.json` 记录服务名、专属文件的身份摘要、卸载进度和错误码。卸载只清理核验通过的服务、默认令牌、启动器、进程标记和更新副本。共享入口、另存的脚本、原始令牌文件、证书、日志、CLI、worker 和实验数据保留。旧安装没有清单时仍照常运行，卸载时会保留文件并报告 `manifest_missing`。
 
