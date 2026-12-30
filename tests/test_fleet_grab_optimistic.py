@@ -28,7 +28,9 @@ class OptimisticGrabTest(SmallTest):
         save_json(F.state_file("state.json"), {"source": dict(last=self.now, sample=dict(
             state="idle", gpu_procs_ok=True, gpus=[{"i": 0}]))})
         FB.merge_pool_rows([self.row], self.now)
-        self.human = self.enterContext(mock.patch.object(FO._Run, "human"))
+        self.pacer = mock.patch.object(FO._Run, "human")
+        self.human = self.pacer.start()
+        self.addCleanup(self.pacer.stop)
         self.enterContext(mock.patch.object(FO, "board_now", side_effect=lambda: self.now))
         self.enterContext(mock.patch.object(FO, "session", return_value={"logged_in": True, "state": "ok"}))
         self.tick = self.enterContext(mock.patch.object(F, "tick"))
@@ -125,6 +127,206 @@ class OptimisticGrabTest(SmallTest):
         checked = FG.load_state()["tasks"][0]["attempt"]
         self.assertEqual(checked["new_job_id"], "fresh")
         self.assertFalse(checked["reconcile_no_new_job"])
+
+    def _lost_receipt(self, mode="open"):
+        self._create(mode)
+        self.cli.submit.side_effect = P.TransientError("提交回执中断")
+        task = self._poll()
+        self.assertEqual(task["status"], "needs_reconcile")
+        self.pacer.stop()
+        a = task["attempt"]
+        self.new = dict(id="fresh", taskName=a["job_name"], poolName="dest", runningCount=1,
+                        createTime=FO.fmt_time(a["submit_at"], year=True, sec=True))
+        self.roles = [dict(status=1, ipAddress="192.0.2.32", portMap={"22": a["port"]})]
+        self.cli.jobs.return_value = [self.new]
+        self.cli.roles.return_value = self.roles
+        self.cli.reset_mock()
+        self.enterContext(mock.patch.object(FO, "_host_edits", return_value=self.hosts))
+        self.auto_login = self.enterContext(mock.patch.object(FO, "_auto_login", side_effect=AssertionError("禁止续登")))
+        self.fail_start = mock.Mock()
+        self.due = FG.next_due_at(self.now)
+        self.assertGreater(self.due, self.now)
+        return a
+
+    def _read_only_tick(self, now):
+        self.now = now
+        FO.auto_grab_tick(self.cfg, t=now, client=self.cli, start_fn=self.fail_start, pace=0)
+        self.fail_start.assert_not_called()
+        self.auto_login.assert_not_called()
+        self.assertTrue(all(c[0] in ("jobs", "roles") for c in self.cli.method_calls), self.cli.method_calls)
+        self.cli.submit.assert_not_called()
+        self.cli.stop.assert_not_called()
+        self.ssh.assert_not_called()
+        self.hosts["remove"].assert_not_called()
+        return FG.load_state()["tasks"][0]
+
+    def test_auto_reconcile_registers_unique_receipt_without_platform_writes(self):
+        a = self._lost_receipt()
+        self._read_only_tick(self.due - 1)
+        self.cli.jobs.assert_not_called()
+        task = self._read_only_tick(self.due)
+        self.assertEqual(task["status"], "done", task)
+        self.assertTrue(task["attempt"]["new_registered"])
+        sid = task["attempt"]["new_sid"]
+        self.assertEqual(FO.boot()[sid]["job_id"], "fresh")
+        self.hosts["add"].assert_called_once_with(sid, "demo", "root@198.51.100.32", a["port"], "dest", a["job_name"])
+        self._read_only_tick(self.due + 3600)
+        self.cli.jobs.assert_called_once()
+        self.cli.roles.assert_called_once_with("fresh")
+        self.assertIsNone(FG.next_due_at(self.now))
+
+    def test_auto_reconcile_complete_absence_finishes_without_resubmit(self):
+        self._lost_receipt()
+        self.cli.jobs.return_value = P.JobPage(dict(workManageVOList=[], total=0))
+        task = self._read_only_tick(self.due)
+        self.assertEqual(task["status"], "cancelled", task)
+        self.assertTrue(task["attempt"]["reconcile_no_new_job"])
+        self.assertEqual(task["attempt"]["reconcile_new_state"], "absent")
+        self._read_only_tick(self.due + 86400)
+        self.hosts["add"].assert_not_called()
+
+    def test_auto_reconcile_quarantines_incomplete_multiple_and_wrong_port(self):
+        self._lost_receipt()
+        for rows in (P.JobPage(dict(workManageVOList=[self.new], total=400)),
+                     [self.new, dict(self.new, id="second")], [self.new]):
+            self.cli.jobs.return_value = rows
+            self.cli.roles.return_value = [dict(self.roles[0], portMap={"22": 1})]
+            task = self._read_only_tick(FG.next_due_at(self.now))
+            self.assertEqual(task["status"], "needs_reconcile")
+            self.assertFalse(task["attempt"]["reconcile_no_new_job"])
+            self.assertFalse(task["attempt"].get("new_job_id"))
+        self.assertIsNone(FG.next_due_at(self.now))
+        self.hosts["add"].assert_not_called()
+
+    def test_auto_reconcile_saved_id_blocks_absence_and_conflicting_id(self):
+        self._lost_receipt()
+        FG.update_task(self.task["id"], lambda x: x["attempt"].update(new_job_id="saved"), now=self.now)
+        for rows in ([], [self.new]):
+            self.cli.jobs.return_value = rows
+            task = self._read_only_tick(FG.next_due_at(self.now))
+            self.assertEqual(task["status"], "needs_reconcile")
+            self.assertFalse(task["attempt"]["reconcile_no_new_job"])
+            self.assertEqual(task["attempt"]["new_job_id"], "saved")
+        self.hosts["add"].assert_not_called()
+
+    def test_auto_reconcile_backoff_survives_reload_and_caps_attempts(self):
+        self._lost_receipt()
+        self.cli.jobs.side_effect = P.TransientError("合成异常原文", retry_after=900)
+        for n in range(1, 4):
+            task = self._read_only_tick(FG.next_due_at(self.now))
+            self.assertEqual(task["status"], "needs_reconcile")
+            self.assertNotIn("合成异常原文", str(task))
+            self.assertEqual(task["attempt"]["checks"], n)
+            self.assertGreaterEqual(task["attempt"]["check_after"], self.now + 900)
+            self._read_only_tick(self.now + 899)
+            self.assertEqual(self.cli.jobs.call_count, n)
+        self._read_only_tick(self.now + 86400)
+        self.assertEqual(self.cli.jobs.call_count, 3)
+
+    def test_auto_reconcile_requires_session_primary_and_platform_slot(self):
+        self._lost_receipt()
+        with mock.patch.object(FO.LS, "primary", return_value=False):
+            self._read_only_tick(self.due)
+        with FO._platform_slot():
+            self._read_only_tick(self.due)
+        self.assertEqual(FG.next_due_at(self.now), self.due)
+        for guard in (dict(manual_logout=True), dict(relogin_state="cooldown"), dict(tripped=True)):
+            with mock.patch.object(FO, "session", return_value=dict(logged_in=True, state="ok", **guard)):
+                task = self._read_only_tick(FG.next_due_at(self.now))
+                self.assertEqual(task["status"], "needs_reconcile")
+                self.assertIn("会话", task["last_note"])
+        self.cli.jobs.assert_not_called()
+
+    def test_auto_reconcile_waits_for_session_without_spending_checks(self):
+        self._lost_receipt()
+        due = self.due
+        for state, guard in (("expired", "ok"), ("ok", "backoff"), ("ok", "cooldown"), ("ok", "tripped")):
+            sess = dict(logged_in=True, state=state, relogin_state=guard)
+            with mock.patch.object(FO, "session", return_value=sess):
+                task = self._read_only_tick(due)
+            self.assertEqual(self.cli.method_calls, [])
+            self.assertEqual(task["status"], "needs_reconcile")
+            self.assertEqual(task["attempt"].get("checks", 0), 0)
+            self.assertNotIn("reconcile_at", task["attempt"])
+            due, tid = FG.next_reconcile(FG.load_state())
+            self.assertEqual(tid, task["id"])
+            self.assertGreater(due, self.now)
+        task = self._read_only_tick(due)
+        self.cli.jobs.assert_called_once()
+        self.cli.roles.assert_called_once_with("fresh")
+        self.assertEqual(task["attempt"]["checks"], 1)
+        self.assertTrue(task["attempt"]["new_registered"])
+        self.assertEqual(task["status"], "done")
+        self.assertIsNone(FG.next_reconcile(FG.load_state()))
+
+    def test_auto_reconcile_stops_between_reads_on_lease_loss(self):
+        self._lost_receipt()
+        primary = True
+        def jobs(*args, **kw):
+            nonlocal primary
+            primary = False
+            return [self.new]
+        self.cli.jobs.side_effect = jobs
+        with mock.patch.object(FO.LS, "primary", side_effect=lambda: primary):
+            task = self._read_only_tick(self.due)
+        self.cli.jobs.assert_called_once()
+        self.cli.roles.assert_not_called()
+        self.assertEqual(task["status"], "needs_reconcile")
+        self.assertGreater(task["attempt"]["check_after"], self.now)
+        self.hosts["add"].assert_not_called()
+
+    def test_auto_reconcile_does_not_bypass_queue_cooldown_or_owner_change(self):
+        self._lost_receipt()
+        FG.edit_state(lambda d: d.update(next_check_at=self.due + 500))
+        self._read_only_tick(self.due)
+        self.assertGreaterEqual(FG.next_due_at(self.now), self.due + 500)
+        FG.edit_state(lambda d: d.update(lease_owner="previous"))
+        task = self._read_only_tick(self.due + 500)
+        self.assertTrue(task["attempt"]["manual_only"])
+        self._read_only_tick(self.now + 86400)
+        self.cli.jobs.assert_not_called()
+
+    def test_auto_reconcile_rejects_pool_and_endpoint_conflicts(self):
+        self._lost_receipt()
+        self.cli.jobs.return_value = [dict(self.new, poolId="other")]
+        task = self._read_only_tick(self.due)
+        self.assertEqual(task["status"], "needs_reconcile")
+        self.cli.jobs.return_value = [self.new]
+        FG.update_task(self.task["id"], lambda x: x["attempt"].update(new_ip="192.0.2.33"), now=self.now)
+        task = self._read_only_tick(FG.next_due_at(self.now))
+        self.assertEqual(task["status"], "needs_reconcile")
+        self.hosts["add"].assert_not_called()
+
+    def test_auto_reconcile_auth_error_stops_until_manual_check(self):
+        self._lost_receipt()
+        self.cli.jobs.side_effect = P.AuthError("验证码无效")
+        with mock.patch.object(FO, "logout") as logout:
+            task = self._read_only_tick(self.due)
+        logout.assert_called_once()
+        self.assertEqual(task["status"], "needs_reconcile")
+        self.assertFalse(task["attempt"]["reconcile_no_new_job"])
+        self._read_only_tick(self.now + 86400)
+        self.cli.jobs.assert_called_once()
+
+    def test_migration_rechecks_source_before_local_registration(self):
+        self._lost_receipt("migrate")
+        old = dict(taskName="demo", poolName="origin", id="old", runningCount=1)
+        self.cli.jobs.side_effect = lambda name, **kw: [self.new] if name != "demo" else [old]
+        self.cli.roles.side_effect = lambda jid: self.roles if jid == "fresh" else [dict(status=1, portMap={"22": self.old["port"]})]
+        task = self._read_only_tick(self.due)
+        self.assertEqual(task["status"], "cleanup_failed", task)
+        self.assertEqual(task["attempt"]["reconcile_old_state"], "active")
+        self.assertTrue(task["attempt"]["new_registered"])
+        self.assertFalse(task["attempt"]["old_stopped"])
+
+    def test_migration_source_change_keeps_quarantine(self):
+        self._lost_receipt("migrate")
+        F.edit_state("boot.json", lambda b: b["source"].update(job_id="replacement"))
+        task = self._read_only_tick(self.due)
+        self.assertEqual(task["status"], "needs_reconcile")
+        self.assertEqual(task["attempt"]["new_job_id"], "fresh")
+        self.assertEqual(task["attempt"]["reconcile_old_state"], "unknown")
+        self.hosts["add"].assert_not_called()
 
     def test_fault_after_pool_snapshot_blocks_submit_without_charging_failure(self):
         self.cfg.update(auto_recover=True, public_max=8)

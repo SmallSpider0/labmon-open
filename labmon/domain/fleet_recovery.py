@@ -294,17 +294,17 @@ def down_candidate(s: dict, info: DownInfo, ar: dict, now: float, down_s: float)
 
 
 def rank_candidate(s: dict, since: float, ar: dict, checked: dict, now: float, auto_recover: bool,
-                   cfg: dict | None, is_private: Callable[[dict, str | None], bool]) -> Candidate | None:
+                   cfg: dict | None, is_private: Callable[[dict, str | None], bool], *, returning: bool = False) -> Candidate | None:
     sid = s["id"]
     cd = ar["cooldown"].get(sid)
     if isinstance(cd, dict) and now < float(cd.get("until") or 0):
         return None
-    restart_enabled = auto_recover and sid not in ar["skip"]
+    restart_enabled = not returning and auto_recover and sid not in ar["skip"]
     tried_rec = ar["tried"].get(sid)
     if restart_enabled and (_is_unresolved_submit(tried_rec) or _same_down(tried_rec, since)):
         return None
     is_fault = bool(ar["platform_fault"].get(sid))
-    if not restart_enabled and is_fault:
+    if not restart_enabled and is_fault and not returning:
         return None
     waked = sid in ar["wake"]
     in_retry = _same_down(ar["retry"].get(sid), since)
@@ -363,3 +363,81 @@ def bound_known_id(slot: dict, boot_rec: dict, known_id: str,
         if slot.get("port") not in (None, "") and clone.get("cloneTaskRoleVOList") and not clone_port_ok(clone, slot["port"]):
             return known_id, False, "克隆配置端口与当前登记不一致"
     return known_id, True, None
+
+
+def borrow_stop_snapshot(sid: str, identity: dict, since: float, ar: dict, plat: dict, returning: bool, now: float) -> dict:
+    """轻巡检证据只给本次归还。更新的盘点、活跃作业或查询失败均阻断旧结论。"""
+    checked = (ar.get("checked") or {}).get(sid, 0)
+    cd = (ar.get("cooldown") or {}).get(sid) or {}
+    rec = cd.get("return_stop") or {}
+    tr = (ar.get("tried") or {}).get(sid) or {}
+    if _is_unresolved_submit(tr) and (returning or tr.get("submit_sent") or tr.get("phase")):
+        return {}
+    if checked <= (plat.get("t") or 0):
+        ev = (plat.get("stopped_evidence") or {}).get(sid) or {}
+        if returning and (plat.get("partial") or (ev.get("confirmed_at") or 0) < max(identity["borrow_since"], since)
+                          or str(ev.get("job_id") or "") != str(identity["job_id"] or "")):
+            return {}
+        slot = identity["server"]
+        if any(row.get("sid") == sid or (row.get("name") == slot["job"] and row.get("pool") == slot["pool"]
+               and str(row.get("port") or slot["port"]) == str(slot["port"])) for row in plat.get("running") or []):
+            return {}
+        return plat
+    if (not returning or checked != cd.get("t") or now >= (cd.get("until") or 0)
+            or rec.get("since") != since or rec.get("identity") != identity):
+        return {}
+    ev = dict(identity_ok=True, confirmed_at=checked, job_id=identity["job_id"], source="roles")
+    return dict(t=checked, stopped=[sid], stopped_evidence={sid: ev})
+
+
+def session_ready(sess: dict) -> bool:
+    """自动运维只沿用有效会话，不能越过续登保护。"""
+    return bool(sess.get("logged_in") and sess.get("state") in ("ok", "expiring")
+                and not (sess.get("manual_logout") or sess.get("tripped"))
+                and sess.get("relogin_state") in (None, "ok", "off"))
+
+
+def next_reconcile(st: dict) -> tuple[float, str] | None:
+    """所有未决提交共用巡检节奏，切主冻结、停旧在途和次数耗尽的任务只留人工入口。"""
+    due = []
+    gap = st["settings"]["interval_s"]
+    floor = max(st.get("reconcile_after") or 0, st.get("next_check_at") or 0, (st.get("last_check") or {}).get("t", 0) + gap)
+    for task in st["tasks"]:
+        if task.get("status") != "needs_reconcile":
+            continue
+        a = task.get("attempt") or {}
+        if (not a.get("submit_sent") or a.get("refused") or a.get("old_stop_sent") or a.get("manual_only")
+                or a.get("checks", 0) >= len(RECOVER_RETRY_DELAYS_S) or not a.get("submit_at")):
+            continue
+        first = max(a["submit_at"], task.get("updated_at") or 0) + max(gap, RECOVER_RETRY_DELAYS_S[0])
+        due.append((max(floor, first, a.get("check_after") or 0), task["id"]))
+    return min(due, default=None)
+
+
+def _due_reconcile(st: dict, now: float) -> dict | None:
+    due = next_reconcile(st)
+    if not due or due[0] > now:
+        return None
+    return next(x for x in st["tasks"] if x["id"] == due[1])
+
+
+def defer_reconcile(st: dict, now: float, note: str) -> None:
+    """只推迟巡检，不改提交证据、核对时间或剩余次数。"""
+    task = _due_reconcile(st, now)
+    if task:
+        st["reconcile_after"] = now + st["settings"]["interval_s"]
+        task.update(rev=task.get("rev", 0) + 1, last_note=note)
+
+
+def reserve_reconcile(st: dict, now: float) -> dict | None:
+    """在首个网络请求之前持久化本轮配额与下一轮下限，重启也不连查。"""
+    task = _due_reconcile(st, now)
+    if not task:
+        return None
+    att = task["attempt"]
+    n = att.get("checks", 0) + 1
+    att.update(checks=n, check_after=now + RECOVER_RETRY_DELAYS_S[min(n, len(RECOVER_RETRY_DELAYS_S) - 1)],
+               reconcile_no_new_job=False, reconcile_new_state="unknown", old_stopped=False)
+    task.update(rev=task.get("rev", 0) + 1, updated_at=round(now), last_note="正在只读核对提交结果")
+    st["reconcile_after"] = now + st["settings"]["interval_s"]
+    return task

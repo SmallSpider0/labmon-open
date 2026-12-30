@@ -189,11 +189,26 @@ def try_record(cur: dict | None, end: int | None, mode: str, now: int, *,
                ok: bool | None = None, err: str | None = None) -> dict:
     same = isinstance(cur, dict) and ((ok is not None and not end) or LC._same_period(cur.get("lease_end"), end))
     rec: dict[str, Any] = dict(cur) if same and cur is not None else {"lease_end": end}
+    if mode == "force":
+        rec.pop("preflight", None)
     if ok is None:
         rec[mode] = {"t": now, "ok": None, "err": None}
     else:
         prev = rec[mode] if isinstance(rec.get(mode), dict) else {}
         rec[mode] = {"t": prev.get("t") or now, "done_t": now, "ok": ok, "err": err}
+    return rec
+
+
+def force_preflight(cur: dict | None, end: int, now: float, reason: str, retry_after: float, delays: tuple[int, ...]) -> dict:
+    """只读失败独立退避，不能覆盖已经落盘的正式强续。"""
+    rec: dict[str, Any] = dict(cur or {})
+    if not LC._same_period(rec.get("lease_end"), end):
+        rec = {"lease_end": end}
+    if "force" in rec:
+        return rec
+    count = (rec.get("preflight") or {}).get("count", 0) + 1
+    gap = delays[min(count, len(delays)) - 1]
+    rec["preflight"] = dict(t=round(now), count=count, err=reason, retry_at=now + max(gap, retry_after))
     return rec
 
 
@@ -280,8 +295,11 @@ def candidate_ready(ar: dict, sid: str, hid: str, end: float | None, now: float,
         return False
     if any((LC._tried_mode(ar, sid, end, mode) or {}).get("ok") is True for mode in ("gentle", "force")):
         return False
-    if end - now <= force_s and (LC._tried_mode(ar, sid, end, "force") or {}).get("ok") is False:
-        return False
+    if end - now <= force_s:
+        if (LC._tried_mode(ar, sid, end, "force") or {}).get("ok") is False:
+            return False
+        if now < (LC._tried_mode(ar, sid, end, "preflight") or {}).get("retry_at", 0):
+            return False
     return True
 
 
