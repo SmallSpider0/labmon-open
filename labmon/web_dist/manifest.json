@@ -26,11 +26,11 @@
     },
     "v2-ops": {
       "file": "v2-ops.js",
-      "sha256": "cd6e1acdfc310dd10b53592a22e6d13c80c94a5993a16738d8000d030bd686b0"
+      "sha256": "4be32bc5f0a6c6a552b7eae41e4c6f87ebe48297bfd989d463c1d407f449e869"
     },
     "v2-colab": {
       "file": "v2-colab.js",
-      "sha256": "f3f572c9c92876783a599d5bf9cdeda74109bc3a96a5326692aff9d0b9d2cadd"
+      "sha256": "7b1a9d1a3125201daaef83fda5c6bdb9bfeef9bc02b0cafdf7dee2869906b2dc"
     }
   },
   "format": "iife",

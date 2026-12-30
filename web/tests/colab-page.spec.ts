@@ -127,10 +127,9 @@ function makeSwitcher(activeId = "colab:alice"): ColabSwitcherModel {
 }
 
 describe("ColabSwitcher", () => {
-  it("renders structured bold head counts without literal tags and navigates on click", async () => {
-    const onNav = vi.fn();
+  it("renders structured bold head counts and delegates click to global nav", () => {
     const wrapper = mount(ColabSwitcher, {
-      props: { model: makeSwitcher(), onNav },
+      props: { model: makeSwitcher() },
     });
     const html = wrapper.html();
     expect(html).not.toContain("&lt;b");
@@ -140,13 +139,16 @@ describe("ColabSwitcher", () => {
     expect(items).toHaveLength(2);
     expect(items[0]?.attributes("aria-current")).toBe("page");
     expect(items[1]?.attributes("aria-current")).toBeUndefined();
-    await items[1]?.trigger("click");
-    expect(onNav).toHaveBeenCalledWith("#/colab/mine/colab%3Abob");
+    expect(items[1]?.attributes("href")).toBe("#/colab/mine/colab%3Abob");
+    expect(items[1]?.attributes("data-ent-sw")).toBe("1");
+    const ev = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
+    items[1]?.element.dispatchEvent(ev);
+    expect(ev.defaultPrevented).toBe(false);
   });
 
   it("hides switcher when fewer than two pools exist", () => {
     const model = { ...makeSwitcher(), items: makeSwitcher().items.slice(0, 1) };
-    const wrapper = mount(ColabSwitcher, { props: { model, onNav: vi.fn() } });
+    const wrapper = mount(ColabSwitcher, { props: { model } });
     expect(wrapper.find(".ent-sw-bar").exists()).toBe(false);
   });
 });

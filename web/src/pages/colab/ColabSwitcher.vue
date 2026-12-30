@@ -1,16 +1,9 @@
 <script setup lang="ts">
 import type { ColabSwitcherModel } from "../../bridge/types";
 
-const props = defineProps<{
+defineProps<{
   model: ColabSwitcherModel;
-  onNav: (href: string) => void;
 }>();
-
-function onPick(ev: MouseEvent, href: string): void {
-  if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button !== 0) return;
-  ev.preventDefault();
-  props.onNav(href);
-}
 </script>
 
 <template>
@@ -34,7 +27,6 @@ function onPick(ev: MouseEvent, href: string): void {
         :data-ent-id="item.id"
         :aria-current="item.active ? 'page' : undefined"
         :data-tip="item.tip || undefined"
-        @click="onPick($event, item.href)"
       >
         <span :class="`ent-sw-dot ent-sw-dot-${item.dot}`" aria-hidden="true" />
         <span class="ent-sw-nm">{{ item.label }}</span>

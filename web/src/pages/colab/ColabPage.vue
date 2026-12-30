@@ -58,7 +58,6 @@ watch(
     <ColabSwitcher
       v-if="context.switcher"
       :model="context.switcher"
-      :on-nav="bridge.nav"
     />
     <ColabPoolCard
       :lang="lang"

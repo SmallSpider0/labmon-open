@@ -6136,7 +6136,6 @@ function colabPageViewModel(r = route(), model = colabPageModel()) {
  * @param {boolean} [resizeTl]
  */
 function colabApplyPageEffects(vm, resizeTl = false) {
-  colabHistClear();
   if (LIVE && ME?.name) colabEnsureLive(false);
   if (!vm.hasPools) {
     if (COLAB_TL_LAST_PID) {
@@ -6173,6 +6172,7 @@ function colabPageFromModel(ctx) {
 }
 
 function buildOverviewColabContext(r = route(), model = colabPageModel()) {
+  colabHistClear();
   const vm = colabPageViewModel(r, model);
   colabApplyPageEffects(vm, false);
   return vm.context;
@@ -6180,6 +6180,7 @@ function buildOverviewColabContext(r = route(), model = colabPageModel()) {
 
 // 可删：仅离线单文件（无 v2-colab）回退使用，随 M4 离线导出改造一并移除。
 function colabPage(model = colabPageModel()) {
+  colabHistClear();
   const vm = colabPageViewModel(route(), model);
   colabApplyPageEffects(vm, true);
   return colabPageFromModel(vm.context);

@@ -90,7 +90,6 @@ watch(() => props.context.card?.id, () => {
     <PoolSwitcher
       v-if="context.switcher"
       :model="context.switcher"
-      :on-nav="bridge.nav"
     />
     <div
       :id="`board-${context.card.id}`"
