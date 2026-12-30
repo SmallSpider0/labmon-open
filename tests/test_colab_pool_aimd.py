@@ -449,10 +449,19 @@ class ColabConcurrencyTest(MediumTest):
         self.assertNotIn("history", progress)
         self.assertEqual(progress["history_count"], 2)
         self.assertCountEqual([t["id"] for t in progress["tasks"]], ids)
+        # 终态动作与关注信息只在查看时生成，压缩历史不能把它们写回池状态。
+        actions = latest["actions"]
+        self.assertEqual(set(actions), {"resume", "pause", "cancel", "reconcile", "try_now"})
+        for op, action in actions.items():
+            self.assertEqual(action, dict(allowed=False, visible=False, confirm=op in ("pause", "cancel"), reason=action["reason"]))
+            self.assertTrue(action["reason"])
+        projected = dict(attention=dict(required=False, reason=None), terminal=True, submit_sent=False,
+                         reconciling_quiet=False, backoff_stage=0, trip_kind=None, try_count=0, actions=actions)
         for _ in range(3):
             model._trim_colab_grab_tasks(state)
             self.assertEqual(len(state["tasks"]), 7)
-            self.assertEqual(state["tasks"][-1], latest)
+            self.assertTrue(projected.keys().isdisjoint(state["tasks"][-1]))
+            self.assertEqual(state["tasks"][-1] | projected, latest)
         self.tick(1)
         self.assertEqual(len(CP.get_provider_state(self.owner.name)["grab"]["tasks"]), 7)
 

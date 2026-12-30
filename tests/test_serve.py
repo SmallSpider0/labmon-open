@@ -6331,7 +6331,7 @@ class ServePerf526Test(MediumTest):
             }
             with mock.patch.dict(os.environ, env):
                 fixtures.add_account("boss", "admin", "test", t=1700000000, person="Alice")
-                who_boss = U.Ident(name="boss", role="admin", scopes=("read", "project", "admin"), via="token", key="k")
+                who_boss = U.Ident(name="boss", role="admin", scopes=U.ROLE_SCOPES["admin"], via="token", key="k")
                 now = time.time()
                 DB.keep_usage("h1", [
                     {"t": now - 60, "s": now - 180, "n": "j1", "p": "pa", "root": "/r", "queue": "q.txt",

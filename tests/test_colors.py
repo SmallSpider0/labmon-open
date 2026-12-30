@@ -256,7 +256,7 @@ class TestColors(SmallTest):
             {"id": "p_alice", "title": "A实验", "color": None, "lanes": []},
             {"id": "p_bob", "title": "B实验", "color": None, "lanes": []},
         ]
-        admin = U.Ident("alice", "admin", "session", U.ROLE_SCOPES["admin"], None)
+        admin = U.Ident("alice", "admin", scopes=U.ROLE_SCOPES["admin"] | {U.ACCOUNT}, via="session", key="k")
         snap1 = O.collect(projs, use_ssh=False, write_html=False)
         self.assertIsNotNone(snap1)
         assert snap1 is not None
@@ -302,7 +302,7 @@ class TestColors(SmallTest):
             pid = f"p_act{idx}"
             PJ.put_config(pid, f'id = "{pid}"\n', owner=owner)
             projs.append({"id": pid, "title": f"实验{idx}", "color": None, "lanes": []})
-        admin = U.Ident("boss", "admin", "session", U.ROLE_SCOPES["admin"], None)
+        admin = U.Ident("boss", "admin", scopes=U.ROLE_SCOPES["admin"] | {U.ACCOUNT}, via="session", key="k")
         snap1 = O.collect(projs, use_ssh=False, write_html=False)
         assert snap1 is not None
         av1 = U.view(admin, snap1)
