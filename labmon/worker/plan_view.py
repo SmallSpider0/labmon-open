@@ -19,20 +19,21 @@ def metadata(host, planner, inputs, now, previous, reason=None) -> dict:
 
 def status_meta(worker):
     diag = worker.forecast_diag or {}
+    budget = diag.get("aborted") or diag.get("reason") == "backoff"
     meta = getattr(worker, "plan_meta", None)
     if not meta:
         return metadata(worker.host, None, {worker.host: 0}, 0, getattr(worker, "_prev_plan_epoch", 0),
-                        "budget" if diag.get("aborted") else "unavailable")
-    if diag.get("aborted"):
+                        "budget" if budget else "unavailable")
+    if budget:
         return dict(meta, complete=False, stale_reason="budget")
     if diag.get("reason") in ("hit", "soft_throttled") and not meta.get("stale_reason"):
         return dict(meta, stale_reason=diag["reason"])
     return meta
 
 
-def pack_peer(view, result):
+def pack_peer(view, result, covered=None):
     """按私有车道序号、原行号回传联合堆结果。零时长的折叠段仍只记一次。"""
-    rows, blocked = [], {}
+    rows, blocked, uncertain = [], {}, []
     for key, job in result.items():
         if key[0] == "stuck":
             blocked[str(key[1])] = job
@@ -41,8 +42,11 @@ def pack_peer(view, result):
         row = [pi, oi, round(job["t0"]), job["t1"] and round(job["t1"]), job["gpus"]]
         if key[0] == "z" or job.get("excl"):
             row.extend([key[3] if key[0] == "z" else 1, job.get("excl")])
+        # 先按未取整的结束时刻判断，避免跨界不足半秒的行被当成已完成。
+        if covered is not None and job["t1"] is not None and job["t1"] > covered:
+            uncertain.append(len(rows))
         rows.append(row)
-    return dict(key=view["priv_key"], rows=rows, blocked=blocked)
+    return dict(key=view["priv_key"], rows=rows, blocked=blocked, **({"partial_ends": uncertain} if uncertain else {}))
 
 
 def _matches(st, peer):
@@ -64,13 +68,16 @@ def _private(st, peer, skew):
         return None
     lanes = [dict(info, jobs=[], stuck=peer["blocked"].get(str(i)), stuck_dep=None)
              for i, (info, _) in enumerate(index)] if peer.get("key") else []
-    for pi, oi, start, end, cards, *span in peer.get("rows", ()):
+    uncertain = set(peer.get("partial_ends") or ())
+    for i, (pi, oi, start, end, cards, *span) in enumerate(peer.get("rows", ())):
         if not 0 <= pi < len(index) or not 0 <= oi < len(index[pi][1]):
             return None
         for name in index[pi][1][oi:oi + (span[0] if span else 1)]:
             # 只有联合堆解出的行用发布机时钟。看板投影时就换算，原机运行和成组预订不经此处。
             job = dict(name=name, t0=start - skew, t1=end - skew if end else end, gpus=cards,
                        clock_source="planner")
+            if i in uncertain:
+                job["partial_end"] = True
             if span and span[1]:
                 job["excl"] = span[1]
             lanes[pi]["jobs"].append(job)
@@ -178,7 +185,9 @@ def _candidate(h, st, members, now, offline):
         fresh = False
     authority = meta.get("planner_host") == h if versioned else claims
     waiting = not versioned and any(P._fin(w.get("start")) for w in st.get("waiting") or ())
-    rank = (authority, fresh, bool(meta.get("complete")), versioned, shared and not versioned, waiting,
+    # 新近景与全量版本按同一发布轮次选主，旧预算回退仍降级。
+    published = bool(meta.get("complete")) or meta.get("stale_reason") == "partial"
+    rank = (authority, fresh, published, versioned, shared and not versioned, waiting,
             P._num(meta.get("planner_epoch")) or 0, at, h)
     # 首轮超时的占位版本没有计算时间，视界从零起算，保留真实中止原因。
     if not fresh and valid and not (not at and meta.get("stale_reason") == "budget"):
@@ -243,6 +252,9 @@ def _project_member(st, leader, own, meta, live, versions, private=None):
             jobs = [j for j in ln.get("jobs") or () if j.get("run")]
             if not jobs:
                 continue
+            # 原机在跑行仍展示，近景发布者没有确认其原机结束估计。
+            if "horizon_covered_s" in meta:
+                jobs = [dict(j, partial_end=True) for j in jobs]
             i = queues.get(row_key(ln, {})) if not ln.get("shared") else None
             if i is None:
                 lanes.append(dict({k: ln[k] for k in ("project", "root", "queue", "kind", "shared", "joint", "generation") if k in ln}, jobs=jobs))
@@ -399,7 +411,8 @@ def shared_rows(states):
             for job in ln.get("jobs") or ():
                 k = ln.get("project"), job["name"]
                 if job.get("run") or k not in rows:
-                    rows[k] = h, job
+                    # 仅供依赖中转。跨界结束估计留给时间线。
+                    rows[k] = h, dict(job, t1=None) if job.get("partial_end") else job
     return out
 
 

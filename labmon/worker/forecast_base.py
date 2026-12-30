@@ -1,5 +1,6 @@
 """推演：两种推演共用的预算、死区采样、位置偏好与准入门控。"""
 from contextvars import ContextVar
+from typing import Optional
 import math
 import time as _time
 from . import common as _C
@@ -32,6 +33,7 @@ _SIM_EPHEMERAL_KEYS = ("_out", "_book", "_row_i", "_ea_i", "_run_ref", "_asim", 
 # 只约束 Worker.forecast 这一轮，嵌套的 shadow、backlog_next 和提示重推共用起点。
 # 独立调用的真准入、fit 与其他线程不继承这一轮预算。
 _forecast_start = ContextVar("forecast_start", default=math.inf)
+_forecast_work: "ContextVar[Optional[dict]]" = ContextVar("forecast_work", default=None)  # 试放计数包含选主探测与提示重推。
 
 
 class _ForecastTimeout(Exception):
@@ -42,6 +44,11 @@ def _check_budget():
     start = _forecast_start.get()
     if start != math.inf and 0 <= _C.FORECAST_BUDGET_S <= _time.monotonic() - start:
         raise _ForecastTimeout
+
+
+def _soft_expired():
+    start = _forecast_start.get()
+    return start != math.inf and 0 <= _C.FORECAST_SOFT_BUDGET_S <= _time.monotonic() - start
 
 
 STICKY_NEAR_S = 30               # 近景与远景沿用原位置的开跑时间容差

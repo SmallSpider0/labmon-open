@@ -110,6 +110,7 @@ class _LaneWindow:
     def __init__(self, q):
         self.q = q
         self.par = q.get("par") or 1
+        self.version = 0
         self.ready, self.dk, self.pending = [], [], {}
         self.met = {}
         self.first_dead = None
@@ -158,6 +159,7 @@ class _DepWindows:
 
         ready, dead = _Q.pick_window_indices([i], q["jobs"], q["project"], lane.par, 1, self.dset, waiting=waiting)
         lane.ready.extend(ready)
+        lane.version += 1
         if lane.first_dead is None:
             lane.first_dead = dead
 
@@ -192,6 +194,7 @@ class _DepWindows:
                     del lane.pending[i]
                     lane.met[i] = at
                     bisect.insort(lane.ready, i)
+                    lane.version += 1
 
     def schedule(self, push):
         # 外部依赖可能没有本机资源释放事件。只向公共时钟登记最近一次唤醒。

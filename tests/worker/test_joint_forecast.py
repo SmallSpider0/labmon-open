@@ -120,7 +120,7 @@ class PoolAdvanceTest(SmallTest):
             v["cards"][0][2:] = [0, "uet"]
             runner = forecast_pool._BacklogRunner(T, [], {"a": v})
             host = runner.H["a"]
-            runner.rmemo["a", 0] = True
+            runner.rmemo["a"] = {0: True}
             runner._tick_advance(T, self.fail)
             if at > T:
                 self.assertTrue(host.S["cut"] and host.S["ext_busy"])

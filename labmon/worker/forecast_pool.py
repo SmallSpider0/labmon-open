@@ -14,19 +14,15 @@ from . import deps as _DP
 from . import sched as _S
 from .forecast_base import (
     FLUID_ENABLED, RESERVE_REUSE, STICKY_FAR_S, _apply_sim_gates, _cap_sub, _check_budget, _dyn_wpar_allowed, _iint, _near_place,
-    _priv_lanes, _refresh_parallel, _sticky_release,
+    _forecast_work, _priv_lanes, _refresh_parallel, _soft_expired, _sticky_release,
 )
 from .forecast_rate import (
     _cr_wire, _fluid_agg_add, _fluid_agg_flush, _fluid_attach_ps, _fluid_dep_targets,
     _fluid_job_ok, _fluid_probe_host_domains, _fluid_spec_id, _make_pk_durk, _ps_apply_t1, _ps_cr_of, _ps_dur_parts,
     _bind_limits, _run_clock, _run_fields, _ps_factor, _ps_init_job, _ps_init_live, _ps_job_meta, _ps_k_of, _ps_launch_hook, _ps_needs_clock, _ps_recalc,
 )
-from .forecast_room import (
-    _RoomHost, _priv_ri,
-)
-from .forecast_engine import (
-    _DepWindows, _resume_at, _sim_dead_deps, _stuck_reason,
-)
+from .forecast_room import _RoomHost, _priv_ri, _single_gpu_indexable
+from .forecast_engine import _DepWindows, _resume_at, _sim_dead_deps, _stuck_reason
 
 
 _PRIV_NOFOLD = frozenset(("d", "da", "nm", "rs", "g"))
@@ -196,7 +192,9 @@ _PRIV_SYN_RE = re.compile(r"(?<![A-Za-z0-9_])_p(\d+)_(\d+)(?![A-Za-z0-9_])")
 
 def _apply_priv_out(out, stuck, pne, po, i_to_u):
     """将统一堆本机私有排期写回 out 与 stuck（#920）。"""
-    pl = _priv_lanes(pne) if (po and pne) else []
+    if po is None:
+        return out
+    pl = _priv_lanes(pne)
     lpi = {qp["key"]: (pi, qp) for pi, qp in enumerate(pl)}
     if not lpi:
         return out
@@ -354,8 +352,12 @@ class _BacklogRunner:
 
     def __init__(self, now, lists, views, ends=None, dead=(), horizon=None, on_dep=None, pol=None, focus=None,
                  use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, live_ram=None,
-                 reasons=None, init_holds=None, live_out=None, use_priv=True, priv_out=None, priv_host=None, prev_place=None, peer_out=None, host_pool=None, pools=None, syncing=()):
+                 reasons=None, init_holds=None, live_out=None, use_priv=True, priv_out=None, priv_host=None, prev_place=None, peer_out=None, host_pool=None, pools=None, syncing=(), marks=None):
         self.now, self.lists, self.views, self.dead = now, lists, views, dead
+        self.marks = marks
+        self.work = marks if marks is not None else _forecast_work.get()
+        self.partial = False
+        self.failures = {}
         self.prev_place = prev_place or {}
         self.syncing = syncing
         self.horizon = _C.FORECAST_S if horizon is None else horizon
@@ -387,6 +389,12 @@ class _BacklogRunner:
         self.fl_sig_memo, self.fl_fail = {}, None
         self.ev = []
         all_lists = self._init_peers_and_priv()
+        if marks is not None and marks["passes"] == 1:
+            for q in all_lists:
+                if q.get("_priv") and q["hosts"][0] != priv_host:
+                    marks["input_lanes"] += 1
+                    marks["input_jobs"] += sum(chunk[0] * chunk[5] for chunk in q["_chunks"])
+                    marks["dep_edges"] += sum(len(_DP.dep_keys(x, q["project"])) for x in q["_priv_dep_rows"])
         self.dep_targets = _fluid_dep_targets(all_lists)
         self.dset = _sim_dead_deps([dict(L, jobs=L["_priv_dep_rows"]) if L.get("_priv_dep_rows") else L for L in all_lists], self.ends, dead, dead_deps)
         self.has_repairs = any(v.repairs for v in self.H.values())
@@ -402,54 +410,12 @@ class _BacklogRunner:
                     self.ev.extend(times.values())
 
         self.failed, self.ready = {}, {}
-        self.indexed = not self.has_limits and self._indexable()
+        self.indexed = (not self.has_limits and self.exact and not self.resume and not self.has_repairs
+                        and not self.live_ram and not self.dset and _single_gpu_indexable(self.st, self.H, self.horizon))
         if self.indexed:
             self.windows, self.wake, self.fair = {}, {now: self.st}, {}
             for n, s in enumerate(sorted(self.st, key=lambda lane: str(lane["L"]["key"]))):
                 s["order"] = n
-
-    def _indexable(self):
-        """独占单卡串行窗口。只有任一空卡都能放下任一行，才可跳过满池的整段搜索。
-
-        满池的独占卡都已被占用，无法再留实体卡。屏障仅在本轮有效，空卡释放后直接试放。
-        视界可能截断时也保留原搜索，以记录最后一次试放的具体原因。
-        """
-        if not self.exact or not self.H or self.resume or self.has_repairs or self.live_ram or self.dset:
-            return False
-        hosts = sorted(self.H)
-        total = longest = ram = cpu = mem = 0
-        for s in self.st:
-            L = s["L"]
-            if (s["hosts"] != hosts or s["run"] or not L["project"] or s.get("chunks") or L.get("cap_new")
-                    or L.get("_priv") or L.get("allowed") is not None
-                    or (L.get("par") or 1) != 1 or any(s["dk"])):
-                return False
-            length = 0
-            _check_budget()
-            for r in L["jobs"]:
-                if (r["hold"] or _C.is_hold(r["name"]) or r["ngpu"] != 1 or r["excl"] != "gpu"
-                        or _P.effective_excl(1, r["excl"], r.get("share_gpu")) != "gpu" or r.get("gang") or r.get("miss") or r.get("miss_hosts")
-                        or r.get("scratch") or r.get("scratch_error") or r.get("joint_error") or r.get("durk") or not _fin(r["dur"]) or r["dur"] < 1e-6):
-                    return False
-                length += r["dur"] * 60
-                cpu, ram = max(cpu, r["cpus"]), max(ram, r["ram"])
-                mem = max(mem, _S.need_mb(max(r["vram"], r.get("vram_floor") or 0)))
-            total += length
-            longest = max(longest, length)
-        capacity = 0
-        for v in self.H.values():
-            S = v.S
-            n = len(S["cards"])
-            if (not n or len({c["uuid"] for c in S["cards"]}) != n or v.own or v.ext_n or v.unk_n
-                    or v.ext_reg or v.card_cap or S["tags"] or S["cut"] or S["gpu_blocked"]
-                    or S["owner"] or S["ext"] or S["unacct"] or S["unacct_info"] or S["ext_busy"] or S["ext_theirs"]
-                    or (S["cpu_room"] is not None and n * cpu > S["cpu_room"])
-                    or (S["room"] is not None and n * ram + S["margin"] > S["room"])
-                    or any(min(c["free"], _S._card_avail_cap(c)) < mem for c in S["cards"])):
-                return False
-            capacity += n
-        # 满载时间不超过总卡秒 / 卡数，非满载时最后完成的那份清单必在跑。
-        return total / capacity + longest + 1 < self.horizon
 
     def _index_heads(self, cands):
         """同项目、同等待归属只取最早行，平手按清单键。"""
@@ -494,7 +460,10 @@ class _BacklogRunner:
                 if isinstance(row, (list, tuple)) and len(row) >= 4 and row[0] and row[1] and row[1] > 0:
                     book.add_run(row, future=True)
         self.H = {h: _RoomHost(v, drop_book=h in has_priv) for h, v in views.items() if v}
+        need_cache = {}
         for h, room in self.H.items():
+            for card in room.S["cards"]:
+                card["_need_cache"] = need_cache
             if not room.S["pol"]:
                 room.S["pol"] = _P.limit_view(self.by_host[h].pol)
         self.has_limits = any(v.S["pol"].keys() - {"job_limit_revision"} for v in self.H.values())
@@ -635,7 +604,9 @@ class _BacklogRunner:
             _run_clock(V.active_at(now), V.S, now, self._make_ps_updater(h_id, V, self.ev.append))
 
     def _make_ps_updater(self, h_id, V, push):
+        cleared = False
         def _upd(y, new_t1, new_vrel_t):
+            nonlocal cleared
             _ps_apply_t1(y, new_t1, new_vrel_t, self.deps.set_end, ends_at=V.ends_at)
             if self.live_out is not None and y.get("_own_i") is not None:
                 lk_o = y["_own_i"]
@@ -643,8 +614,9 @@ class _BacklogRunner:
                 adj = (new_t1, new_vrel_t if new_vrel_t is not None else (prev_l[1] if prev_l else None))
                 self.live_out[lk_o] = adj + (_run_fields(y),) if "natural_t1" in y else adj
             V.ver += 1
-            for rk in [rk for rk in self.rmemo if rk[0] == h_id]:
-                del self.rmemo[rk]
+            if not cleared:
+                self.rmemo.pop(h_id, None)
+                cleared = True
             for ts_p in (new_t1, new_vrel_t):
                 if ts_p is not None and ts_p > self.prev_t:
                     push(ts_p)
@@ -722,8 +694,32 @@ class _BacklogRunner:
             s["why"] = _P.per_host_wait(limit, min(used[h] for h in hosts))
         return available
 
-    def _fit(self, s, x, t, k, end=None, barriers=None, res_hosts=None, bar_hits=None, bar_own=None, dyn_cands=None, yielded=None, pref=None, scope=None):
+    def _try_fit(self, best, x, t, barriers, res_hosts, pref, scope, **options):
+        """只有逐机必然命中原失败缓存才跳过试放。仍逐行选举预约、记录等待。"""
+        s, i = best["s"], best["i"]
+        hosts = s["hosts"] if scope is None else scope
+        key = proof = None
+        if (self.exact and not barriers and not self.has_repairs and not pref and not options.get("dyn_cands") and x["ngpu"] and not x["hold"]
+                and not x.get("per_host") and not x.get("gpar") and x.get("wpar_lim") is None
+                and not any(self.H[h].reserved for h in hosts)):
+            key = (best["lkey"], i, tuple(hosts))
+            old = self.failures.get(key)
+            if old and all(v.ver == m[0] and t < m[1] and v.memo.get(mk) is m for _, v, mk, m in old):
+                if res_hosts is not None:
+                    res_hosts.update((h, None) for h, _, _, m in old if m[2])
+                return None
+            proof = []
+        end = max(t, best["d"]) if x["hold"] and best["dk"] else None
+        got = self._fit(s, x, t, s["sk"][i], end, barriers=barriers or None, res_hosts=res_hosts,
+                        pref=pref, scope=scope, proof=proof, **options)
+        if got is None and key is not None and proof and all(m is not None for _, _, _, m in proof):
+            self.failures[key] = proof
+        return got
+
+    def _fit(self, s, x, t, k, end=None, barriers=None, res_hosts=None, bar_hits=None, bar_own=None, dyn_cands=None, yielded=None, pref=None, scope=None, proof=None):
         """x 此刻在哪台、哪几张卡放得下（经 _RoomHost.place 问准入核心 place，带单点屏障回填与纯 CPU 动态让核校验，#921）。"""
+        if self.work is not None:
+            self.work["fit_calls"] += 1
         H, reasons, ps_cache = self.H, self.reasons, self.ps_cache
         ng_need = int(x.get("ngpu") or 0)
         # 同轮池成员与物理卡数不变。恢复消费会改变候选集合，修复窗还须逐行匹配。
@@ -803,6 +799,8 @@ class _BacklogRunner:
             m = V.memo.get(mk) if not V.repairs and not V.reserved else None
             blocked = b is not None and _S.barrier_blocks(xh, t, b[0])
             if m and m[0] == V.ver and t < m[1]:
+                if proof is not None:
+                    proof.append((h, V, mk, m))
                 if yielded is not None and dyn > 0 and not m[2] and m[3] in _C.CPU_CODES:
                     yielded[0] = True
                 if res_hosts is not None and m[2]:
@@ -829,6 +827,8 @@ class _BacklogRunner:
             hold = V._base_snap(t)["holds"].get(x["key"]) if V.code in ("xgpu_wait", "xhost_wait") else None
             if V.firm and not hold and not V.reserved:
                 V.memo[mk] = (V.ver, V.until(t), V.res, V.code)
+            if proof is not None:
+                proof.append((h, V, mk, V.memo.get(mk) if V.firm and not hold else None))
             if yielded is not None and dyn > 0 and not V.res and V.code in _C.CPU_CODES:
                 yielded[0] = True
             if res_hosts is not None and V.res and not blocked:
@@ -906,8 +906,9 @@ class _BacklogRunner:
             V = self.H[h]
             xh = V.spec_for(x, cache=self.ps_cache) if (V.model and has_md) else x
             ug_h = ug_k or (x.get("lane") if x.get("lane") in V.cap_self_lanes else None)
-            rk = (h, sk_i, V.skip(x), xh.get("dur"), xh.get("cut"), dk_id, ug_h, al_k)
-            c = self.rmemo.get(rk) if RESERVE_REUSE else None
+            bucket = self.rmemo.setdefault(h, {})
+            rk = (sk_i, V.skip(x), xh.get("dur"), xh.get("cut"), dk_id, ug_h, al_k)
+            c = bucket.get(rk) if RESERVE_REUSE else None
             hit, rt = False, None
             if c is not None:
                 v0, ea0, abs_u, rt0, t_lim, t0_c = c
@@ -920,10 +921,12 @@ class _BacklogRunner:
                 elif t == t0_c and V.ver == v0:
                     rt, hit = rt0, True
             if not hit:
+                if self.work is not None:
+                    self.work["ready_calls"] += 1
                 rt = V.ready_at(xh, t, self.now + self.horizon, cache=self.ps_cache)
                 abs_u = (t + rt[1]) if (rt is not None and rt[0] == 0) else None
                 if RESERVE_REUSE:
-                    self.rmemo[rk] = (V.ver, len(V.ends_at), abs_u, rt, V.until(t), t)
+                    bucket[rk] = (V.ver, len(V.ends_at), abs_u, rt, V.until(t), t)
             if rt is not None:
                 cands_h[h] = rt
         if key:
@@ -1006,15 +1009,21 @@ class _BacklogRunner:
             pol = _P.job_policy(self.H[h].S["pol"], lane)
             key = (self._host_policy(h).get("pool"), pol.get("max_job_min"), _P.limit_exempt(pol, lane["project"]), pol.get("job_limit_error"))
             groups.setdefault(key, []).append(h)
+        # 就绪集合按解锁、补行与移除递增版本。改期只在改变活跃集合时影响试跑。
+        active_rows = tuple((x[1], x[3]) for x in s["run"] if x[2] is None or x[2] > t)
+        stamp = (s["window"].version, par, cap, active_rows, groups)
+        if s.get("window_stamp") == stamp:
+            return s["window_result"]
         for hosts in groups.values():
             rule = self.H[hosts[0]].S["pol"]
-            active = (x[1] for x in s["run"] if (x[2] is None or x[2] > t) and (not x[3] or x[3] in hosts))
+            active = (name for name, host in active_rows if not host or host in hosts)
             blocked = _RT.forecast_block(rule, lane, active)
             win, _ = _Q.pick_window_indices(*args, blocked=blocked)
             for i in win:
                 if par > 1 or not blocked(lane["jobs"][i]):
                     choices.setdefault(i, []).extend(hosts)
-        return sorted(choices), choices
+        s["window_stamp"], s["window_result"] = stamp, (sorted(choices), choices)
+        return s["window_result"]
 
     def _collect_cands(self, t, push, lanes=None):
         self.deps.advance(t)
@@ -1072,6 +1081,8 @@ class _BacklogRunner:
                               "since": eff_since, "lkey": L["key"], "_priv": L.get("_priv")})
         self.deps.schedule(push)
         self.init_done = True
+        if self.marks is not None:
+            self.marks["max_candidates"] = max(self.marks["max_candidates"], len(cands))
         return cands
 
     def _advance_lanes(self, t):
@@ -1141,8 +1152,7 @@ class _BacklogRunner:
             self._init_own_ps(h_id, V, own_act, act_all, pt_ev, t, push)
             if own_ch:
                 V.ver += 1
-                for rk in [rk for rk in self.rmemo if rk[0] == h_id]:
-                    del self.rmemo[rk]
+                self.rmemo.pop(h_id, None)
             while dirty:
                 _check_budget()
                 self.prev_t = t
@@ -1171,8 +1181,7 @@ class _BacklogRunner:
                 V.memo.clear()
                 changed = True
             if changed:
-                for rk in [rk for rk in self.rmemo if rk[0] == h_id]:
-                    del self.rmemo[rk]
+                self.rmemo.pop(h_id, None)
 
     def _tick_advance(self, t, push):
         pt_ev = self._advance_lanes(t)
@@ -1223,6 +1232,7 @@ class _BacklogRunner:
         yj["_run_ref"] = rref
         s["run"].append(rref)
         s["left"].remove(i)
+        s["window"].version += 1
         if cards_on > 0 and L["project"] and (t1 is None or t1 > t):
             self.by_host[h_id].add_sim(yj, L["project"], cards_on, t, t1)
         if not r["hold"] and cs:
@@ -1339,7 +1349,7 @@ class _BacklogRunner:
                 scope = [h for b in group for h in best["s"]["scopes"][b]]
             if best.get("eligible"):
                 scope = [h for h in best["eligible"] if scope is None or h in scope]
-            s, i, r, d, dk = best["s"], best["i"], best["r"], best["d"], best["dk"]
+            s, i, r = best["s"], best["i"], best["r"]
             L = s["L"]
             x = self._cand_job(s, r, t)
             res_hs = {} if _S.needs_reservation(best, t, pol) and (best["lkey"], i) not in reserved else None
@@ -1349,8 +1359,8 @@ class _BacklogRunner:
                       if (not r["hold"] and _S.job_ngpu(x) == 0) else None)
             y_box = [False] if dyn_cs else None
             pref = self._preference(s, x, t) if self.prev_place else None
-            got = self._fit(s, x, t, s["sk"][i], max(t, d) if r["hold"] and dk else None,
-                            barriers=barriers or None, res_hosts=res_hs, bar_hits=bhits, bar_own=own_c, dyn_cands=dyn_cs, yielded=y_box, pref=pref, scope=scope)
+            got = self._try_fit(best, x, t, barriers, res_hs, pref, scope,
+                                bar_hits=bhits, bar_own=own_c, dyn_cands=dyn_cs, yielded=y_box)
             if got is None:
                 if reasons is not None:
                     s["r_wait"] = True
@@ -1584,6 +1594,7 @@ class _BacklogRunner:
         L = s["L"]
         if s["left"]:
             idx = s["left"].pop(0)
+            s["window"].version += 1
             r = L["jobs"][idx]
             return r["name"], r.get("_orig_i", idx), r
         ch = s.get("chunks")
@@ -1610,6 +1621,7 @@ class _BacklogRunner:
             return
         take = min(len(s["left"]), left_n)
         del s["left"][:take]
+        s["window"].version += 1
         left_n -= take
         ch = s.get("chunks")
         while left_n > 0 and ch and s["cpos"] < len(ch):
@@ -1865,8 +1877,7 @@ class _BacklogRunner:
             V = self.H[h_id]
             V.ver += 1
             V.memo.clear()
-            for rk in [rk for rk in self.rmemo if rk[0] == h_id]:
-                del self.rmemo[rk]
+            self.rmemo.pop(h_id, None)
         _fluid_agg_flush(proj_agg, self.local.sim_uacc, self.local.sim_cacc if self.local.cuse0 is not None else None, t, t_jump, fl_cont)
         if self.reasons is not None and fl_cont and len(fl_info) > 1:
             for lid in fl_info:
@@ -1953,8 +1964,8 @@ class _BacklogRunner:
 
     def _build_result(self):
         stuck = {}
-        waiting = self.deps.sync_waits(self.syncing)
-        for s in self.st:
+        waiting = self.deps.sync_waits(self.syncing) if not self.partial else ()
+        for s in self.st if not self.partial else ():
             is_p = bool(s["L"].get("_priv"))
             if is_p:
                 if not (s["L"]["hosts"][0] in self.private and (self._hl(s) or s["window"].first_dead is not None or s.get("limited"))):
@@ -2016,18 +2027,36 @@ class _BacklogRunner:
                     self.reasons[k] = cleaned
         return self.out, stuck
 
+    def _main_tick(self, t, push):
+        # 时钟决定还有下一个事件才停。首个事件和流体跳步的落点都必须做完。
+        marks = self.marks
+        assert marks is not None
+        _check_budget()
+        if t > self.now and self.fluid_from is None and _soft_expired():
+            self.partial = marks["partial"] = True
+            return False
+        marks["ticks"] += 1
+        before = self.launched_n
+        try:
+            more = self._tick(t, push)
+        finally:
+            marks["launched"] += self.launched_n - before
+        marks["horizon_covered_s"] = t - self.now
+        return more
+
     def run(self):
-        _P.event_clock(self.now, self._tick, self.ev, self.now + self.horizon)
+        tick = self._main_tick if self.marks is not None else self._tick
+        _P.event_clock(self.now, tick, self.ev, self.now + self.horizon)
         return self._build_result()
 
 
 def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=None,
-                  pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, live_ram=None, reasons=None, init_holds=None, live_out=None, use_priv=True, priv_out=None, priv_host=None, prev_place=None, peer_out=None, host_pool=None, pools=None, syncing=()):
+                  pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, live_ram=None, reasons=None, init_holds=None, live_out=None, use_priv=True, priv_out=None, priv_host=None, prev_place=None, peer_out=None, host_pool=None, pools=None, syncing=(), marks=None):
     """算力池共享清单与私有队列统一堆多机推演（详述见 docs/scheduler.md）。"""
     return _BacklogRunner(now, lists, views, ends=ends, dead=dead, horizon=horizon, on_dep=on_dep, pol=pol, focus=focus,
                           use=use, cuse=cuse, peer_runs=peer_runs, peer_wait=peer_wait, dead_deps=dead_deps,
                           live_ram=live_ram, reasons=reasons, init_holds=init_holds,
-                          live_out=live_out, use_priv=use_priv, priv_out=priv_out, priv_host=priv_host, prev_place=prev_place, peer_out=peer_out, host_pool=host_pool, pools=pools, syncing=syncing).run()
+                          live_out=live_out, use_priv=use_priv, priv_out=priv_out, priv_host=priv_host, prev_place=prev_place, peer_out=peer_out, host_pool=host_pool, pools=pools, syncing=syncing, marks=marks).run()
 
 
 def backlog_next(now, q, view, running=()):

@@ -325,11 +325,30 @@ def _plan_drift(old, new, host):
     return dict(stats, first_diverge=divergence)
 
 
+_COUNTERS = ("input_jobs", "input_lanes", "dep_edges", "pass_completed", "ticks", "fit_calls",
+             "ready_calls", "launched", "max_candidates", "horizon_covered_s")
+
+
+def _input_counts(lanes, marks):
+    qs, shl, shared = lanes[:3]
+    active = [q for q in list(qs) + [v for k, v in shl.items() if shared[k]["fc"]] if q["jobs"]]
+    waits = {(_Q.run_key(q, x["name"]), x["name"]): _DP.dep_keys(x, q["project"]) for q in active for x in q["jobs"]}
+    marks.update(input_lanes=len(active), input_jobs=sum(len(q["jobs"]) for q in active),
+                 dep_edges=sum(map(len, waits.values())))
+    return waits
+
+
+class _ForecastBackoff(Exception):
+    """相同输入仍在硬超时退避期。"""
+
+
 def _forecast_diag(old, key, plan, now, marks, aborted, result, host, versions, jobs):
     age = now - plan["t"] if plan["t"] else None
     periodic = marks.get("periodic", False)
     # 命中直接返回，定时重算即使值相等也会换成新键。
-    if old is None:
+    if marks.get("backoff"):
+        reason = "backoff"
+    elif old is None:
         reason = "cold"
     elif marks.get("soft"):
         reason = "soft_throttled"
@@ -337,7 +356,7 @@ def _forecast_diag(old, key, plan, now, marks, aborted, result, host, versions, 
         reason = "periodic"
     else:
         reason = "hit" if old is key else "changed"
-    if reason in ("hit", "soft_throttled") or aborted:
+    if reason in ("hit", "soft_throttled", "backoff") or aborted:
         # 沿用已发布版本，命中路径不遍历排期。
         n = jobs
         stats = dict(jobs=n, common_jobs=n, moved_host=0, moved_gpu=0, time_only=0, first_diverge=None)
@@ -348,6 +367,9 @@ def _forecast_diag(old, key, plan, now, marks, aborted, result, host, versions, 
                 peer_version=max(versions, default=None),
                 peer_age_max_s=round(max(0, now - min(versions)), 3) if versions else None,
                 aborted=aborted, passes=marks["passes"])
+    diag.update((name, marks.get(name, 0)) for name in _COUNTERS)
+    diag.update(pass_started=marks["passes"], partial=bool(result and marks.get("partial")),
+                abort_phase=marks.get("phase", "input") if aborted else None)
     end = marks["end"]
     for phase, following in (("main", "eta_hi"), ("eta_hi", "par_hints"), ("par_hints", "done")):
         diag[phase + "_ms"] = round(1000 * (marks.get(following, end) - marks.get(phase, end)), 3)
@@ -501,6 +523,9 @@ def _claim_samples(worker, queues, claims, speers, now, ends, blocked):
                 continue
             # 基础表可能含同名旧预测，单机下游和没有待排行的共享清单也要核对。
             ends[pair] = end
+            if job and job.get("partial_end"):
+                # 认领仍有效，等下一版覆盖结束时刻，不把下游判为永久阻塞。
+                syncing.add(pair)
             if not attempt or not host:
                 continue
             stamp = st.get("t")
@@ -975,6 +1000,8 @@ def _expand_forecast(w, fc, queues, wait, ctx, resume):
             if h and not (h[0] == "deadline" and (resume or ((r.get("q") or {}).get("par") or 1) > 1))}
     ctx = dict(ctx, claims=fc.claims, requests={r["key"]: r for r in fc.requests}, missing_files=fc.events["missing_files"])
     lanes = w._forecast_collect_queues(queues, wait, now, pol, held, ctx, bool(ctx["g_whole"] and reg and reg[4]))
+    if ctx.get("metrics") is not None:
+        _input_counts(lanes, ctx["metrics"])
     qs, shl = lanes[:2]
     for k, lane in shl.items():
         if lane.get("joint"):
@@ -1050,7 +1077,19 @@ def build_forecast_input(worker, queues, reqs, limits, now, pol, *, samples=None
 
     def expand(fc, key):
         if marks is not None:
-            marks.update(key=key, main=_time.monotonic())
+            marks.update(key=key, main=_time.monotonic(), retry_key=dict(key))
+            previous = getattr(worker, "_forecast_retry", None)
+            if previous:
+                prior, count, end, delay = previous
+                # 到期重算展开前尚未重测 fit，额外核对卡的可用显存桶。
+                if key["capacity"][-1] == prior["capacity"][-1] and all(
+                        v == prior[k] or _hard_part(k, v) == _hard_part(k, prior[k]) for k, v in key.items()):
+                    marks["timeouts"] = count
+                    elapsed = marks["start"] - end
+                    if 0 <= elapsed < delay:
+                        marks["backoff"] = delay - elapsed
+                        raise _ForecastBackoff
+            ctx["metrics"] = marks
         return _expand_forecast(w, fc, queues, wait, ctx, resume)
 
     fc = ForecastInput(expand=expand, **_freeze(data, {}))

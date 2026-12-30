@@ -666,10 +666,20 @@ def card_need(x, c):
     """请求 x 在卡 c 上要有多少空闲显存（MB）才放（place、nofit 用）：need_mb；按历史估的（不是清单写的提示值）超过这张卡腾空后能给的
     （物理总显存 − 给对方留的与配额取小 − 1 GiB，1 GiB 盖过驱动保留的几百 MB），按整卡算：卡上没有别的任务就放，不因为 ×1.1 的余量永远排不上
     （一次 OOM 的峰值就是整张卡）；配置没改的会再 OOM 一次、记失败。运行中的记账照估计值（整卡以上），这张卡上不再放别的。"""
+    # 仅推演快照持有。外部占用回落可改静态上限，动态 free 仍由准入逐次比较。
+    cache = c.get("_need_cache")
+    if cache is not None:
+        key = (x["vram"], x.get("vram_floor"), x["src"], c["total"], c.get("hw_total"), c.get("vram_cap"), c.get("keep"))
+        if key in cache:
+            return cache[key]
     n = need_mb(x["vram"])
     avail = _card_avail_cap(c)
     need = n if is_hint_src(x["src"]) or not avail else min(n, avail - 1024)
-    return max(need, need_mb(x["vram_floor"])) if x.get("vram_floor") else need
+    if x.get("vram_floor"):
+        need = max(need, need_mb(x["vram_floor"]))
+    if cache is not None:
+        cache[key] = need
+    return need
 
 
 def ram_need(x, S):

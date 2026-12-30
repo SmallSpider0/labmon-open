@@ -68,6 +68,19 @@ class PlanViewTest(SmallTest):
         self.b["worker_up"] = False
         self.check_pages([self.a, self.b], self.a)
 
+    def test_partial_version_keeps_timeline_without_confirming_tail(self):
+        st = self.b["status"]
+        st["plan_meta"].update(complete=False, stale_reason="partial", horizon_covered_s=120)
+        st["plan"]["lanes"][0]["jobs"][0]["partial_end"] = True
+        entries = [self.a, self.b]
+        rows = overview.occupancy(entries, [], T)["node-b"]
+        self.assertEqual({r["n"]: r["t1"] for r in rows}, {"first": T + 180, "second": T + 120})
+        live, _ = waits._live_worker_todos(entries, {}, {}, {}, set(), t=T)
+        for node in live.values():
+            self.assertIsNone(node["plan_ends"]["proj", "first"])
+            self.assertEqual(node["plan_ends"]["proj", "second"], T + 120)
+            self.assertNotIn(("proj", "extra"), node["plan_ends"])
+
     def timeline_meta(self):
         hosts = [self.a, self.b]
         snap = dict(occ=overview.occupancy(hosts, [], T), hosts=hosts)

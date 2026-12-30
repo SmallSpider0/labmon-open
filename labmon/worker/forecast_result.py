@@ -15,7 +15,7 @@ from . import queue as _Q
 from . import deps as _DP
 from . import sched as _S
 from .forecast_base import (
-    _ForecastTimeout, _check_budget, _forecast_start, _iint, _priv_lanes, uwin_stale_card_cap,
+    _ForecastTimeout, _check_budget, _forecast_start, _forecast_work, _iint, _priv_lanes, _soft_expired, uwin_stale_card_cap,
 )
 from .forecast_rate import (
     _dep_time, _ps_cr_of, _run_fields,
@@ -30,15 +30,15 @@ from .forecast_pool import (
     _apply_priv_out, _pack_priv, backlog_next, backlog_sched, comp_fc, lane_end, spec_key,
 )
 from .forecast_input import (
-    _BacklogInputs, _SimInputs, _FrozenDict, _backlog_share, _forecast_diag, _pool_reservations, build_forecast_input,
+    _BacklogInputs, _SimInputs, _FrozenDict, _ForecastBackoff, _backlog_share, _forecast_diag, _input_counts, _pool_reservations, build_forecast_input,
 )
 
 
 def status_plan(worker):
     """超时只给本轮状态附记耗时，保留发布计划的内容、身份与时间戳。"""
     diag = worker.forecast_diag
-    if diag and diag["aborted"]:
-        return dict(worker.plan, over=round(diag["elapsed_ms"] / 1000),
+    if diag and (diag["aborted"] or diag.get("reason") == "backoff"):
+        return dict(worker.plan, over=round(diag.get("timeout_ms", diag["elapsed_ms"]) / 1000),
                     **({"reuse": "budget"} if worker.plan["t"] else {}))
     return worker.plan
 
@@ -172,6 +172,7 @@ class ForecastMixin:
     plan: dict
     plan_key: Optional[dict]
     forecast_diag: Optional[dict]
+    _forecast_retry: Optional[tuple] = None
 
     # ---- 推演 ----
     def job_spec(self, n, h, est, dur, durk=None, cut=None, v_tail=None, c_ref=1.0):
@@ -672,6 +673,8 @@ class ForecastMixin:
         plan = index[host, "plan"].get((q["project"], path, c[0]))
         if not plan or not _PV.same_run(plan, job.get("t0")) or not _fin(plan.get("t1")):
             return job, None
+        if plan.get("partial_end"):
+            job = dict(job, partial_end=True)
         return job, _dep_time(plan)
 
     @staticmethod
@@ -738,7 +741,7 @@ class ForecastMixin:
                     cards = 0.0
                 else:
                     cards = self._claim_cards(pj, pst.get("info") or {})
-                    if end is None and not q.get("per_host"):
+                    if end is None and not q.get("per_host") and not pj.get("partial_end"):
                         end = self._claim_end(q, c, pst, pj, now, pol, estimates)
                         estimated = end is not None
             row = (q["project"], c[0], end)
@@ -827,6 +830,10 @@ class ForecastMixin:
                 if rk not in vt_memo:
                     vt_memo[rk] = self._vtail_info({"project": q["project"], "tag": h["tag"], "name": n})[1]
                 return vt_memo[rk]
+            metrics = ctx.get("metrics")
+            if metrics is not None and pend and (fck or k not in shq):
+                metrics["input_jobs"] = metrics.get("input_jobs", 0) + len(pend)
+                metrics["input_lanes"] = metrics.get("input_lanes", 0) + 1
             jobs = []
             for n, h in pend:
                 _check_budget()
@@ -953,6 +960,8 @@ class ForecastMixin:
         try:
             fc = build_forecast_input(self, queues, reqs, limits, now, pol, samples=samples, marks=marks)
             result = solve_forecast(fc, marks)
+        except _ForecastBackoff:
+            aborted = False
         except _ForecastTimeout:
             samples = {}
             aborted = True
@@ -965,6 +974,17 @@ class ForecastMixin:
         versions = fc.peer_versions if fc else tuple(st["t"] for st in self.peer_st.values() if st.get("t"))
         diag = _forecast_diag(old, key, self.plan, now, marks, aborted, result, self.host, versions,
                               (self.forecast_diag or {}).get("jobs", 0))
+        if marks.get("backoff"):
+            last = self.forecast_diag or {}
+            diag.update(timeouts=marks["timeouts"], backoff_s=round(marks["backoff"], 3),
+                        timeout_ms=last.get("timeout_ms", last.get("elapsed_ms")))
+        elif aborted and "retry_key" in marks and _C.FORECAST_BUDGET_S > 0 and marks["end"] - marks["start"] >= _C.FORECAST_BUDGET_S:
+            count = marks.get("timeouts", 0) + 1
+            delay = min(_C.FORECAST_EVERY, _C.FORECAST_BUDGET_S * 2 ** min(3, count - 1))
+            self._forecast_retry = (marks["retry_key"], count, marks["end"], delay)
+            diag.update(timeouts=count, backoff_s=delay)
+        elif self._forecast_retry:
+            self._forecast_retry = None
         if aborted or "over" in result.get("plan", {}):
             if not (self.forecast_diag or {}).get("aborted") or (self.forecast_diag or {}).get("changed") != diag["changed"]:
                 action = ("沿用上次排期" if self.plan["t"] else "暂无可用排期") if aborted else "跳过进一步推演"
@@ -980,8 +1000,8 @@ class ForecastMixin:
         _add_ends(ends, sim.snap["jobs"], out)
         return replace(bl, views=views, ends=ends)
 
-    def _private_rows(self, out, stuck, qs, priv):
-        if not priv:
+    def _private_rows(self, out, stuck, qs, priv, partial=False):
+        if not priv and not partial:
             return out
         return _apply_priv_out(out, stuck, qs, priv, {g["i"]: g["uuid"] for g in self.info.get("gpus") or ()})
 
@@ -1047,7 +1067,7 @@ class ForecastMixin:
             rebuild=isinstance(bl.views.get(self.host), dict), count=3 if waits else 1, t_go=t_go)
         return _eta_bounds(now, sim.ext_reg, bl.views, base_end, hi_by, stuck_hi)
 
-    def plan_lanes(self, run, out, stuck, info, waits, on_dep=None, more=None, reasons=None, eta_hi=None):
+    def plan_lanes(self, run, out, stuck, info, waits, on_dep=None, more=None, reasons=None, eta_hi=None, covered=None):
         """推演结果（simulate 的排上的与排不上的，加开始时在跑的 run）→ 状态里 plan 的车道 [{root, queue, project, kind, jobs, stuck, stuck_dep, more, eta_reasons, eta_hi}]。"""
         idx = {g["uuid"]: g["i"] for g in self.info.get("gpus") or []}
         lanes, rel_ts = {}, {}
@@ -1065,6 +1085,8 @@ class ForecastMixin:
                  **({"gpu_n": e["gpu_n"]} if not e.get("run") and e.get("gpu_n") is not None else {}),
                  **({"excl": e["excl"]} if not e.get("run") and e.get("excl") else {}),
                  **({"gang": e["gang"]} if e.get("gang") else {})}     # 成组的组名：同组的在各台的推演里一起开跑
+            if covered is not None and e["t1"] is not None and e["t1"] > covered:
+                x["partial_end"] = True
             wf = waits.get((e["key"], e["name"]))
             if wf:
                 x["deps"] = [[p, n] + (["any"] if a else []) for p, n, a in wf]     # 它写的依赖（看板画依赖连线、占位任务的时长依据）
@@ -1114,9 +1136,18 @@ def solve_forecast(fc, marks=None):
             marks["soft"] = marks["key"] = fc.key
         _check_budget()
         return {}
-    result = _ForecastRun(fc).forecast(fc, marks)
-    _check_budget()
-    return dict(result, _plan_anchors=fc.next_anchors)
+    token = None
+    if not _fin(_forecast_start.get()):
+        token = _forecast_start.set(marks.get("start", _time.monotonic()))
+    work = _forecast_work.set(marks)
+    try:
+        result = _ForecastRun(fc).forecast(fc, marks)
+        _check_budget()
+        return dict(result, _plan_anchors=fc.next_anchors)
+    finally:
+        _forecast_work.reset(work)
+        if token is not None:
+            _forecast_start.reset(token)
 
 
 class _ForecastRun(ForecastMixin):
@@ -1148,6 +1179,9 @@ class _ForecastRun(ForecastMixin):
         peer_wait, peer_runs = fc.fair_share["wait"], fc.fair_share["runs"]
         hist_use, hist_cuse = fc.fair_share["use"], fc.fair_share["cuse"]
         qs, shl, shared, full, info, guest_stuck_lanes, reg_lanes, syncing = fc.queues
+        waits = _input_counts(fc.queues, marks)
+        marks.update(phase="main", pass_completed=0, partial=False, ticks=0, fit_calls=0,
+                     ready_calls=0, launched=0, max_candidates=0, horizon_covered_s=0)
         shq = {k: dict(v) for k, v in shared.items()}
         more = self.par_more({k: q for k, q in full.items() if k not in shq or shq[k]["take"]}, base, now,
                              base["spare"], fc.events["shut"] and fc.events["throttled"]) if full else {}
@@ -1159,7 +1193,6 @@ class _ForecastRun(ForecastMixin):
         use = hist_use if pol.get("fair_scope") else _S.usage(peer_runs, now, pol["hl"], hist_use, default_min=_C.DEFAULT_CHARGE_MIN)
         own_past = _live_runs(sim_base, now, pol)
         cuse = _S.usage_cuse(list(peer_runs) + own_past, now, pol["hl"], hist_cuse, contended=None)
-        waits = {(_Q.run_key(q, x["name"]), x["name"]): _DP.dep_keys(x, q["project"]) for q in list(qs) + [x for k, x in shl.items() if shq[k]["fc"]] for x in q["jobs"]}
         waits.update(fc.dependencies["running"])
         waits = {k: v for k, v in waits.items() if v}
         gangs = base["gangs"]
@@ -1182,7 +1215,7 @@ class _ForecastRun(ForecastMixin):
         prev_place = fc.prev_place
         for i in range(max_pass):
             _check_budget()
-            marks["passes"] = i + 1
+            marks.update(passes=i + 1, phase="simulate", horizon_covered_s=0)
             ends_in = dict(base_ends)
             ends_in.update(local_ends)
             ends_in.update(((y["project"], y["name"]), y["t1"]) for y in base["jobs"])
@@ -1195,6 +1228,7 @@ class _ForecastRun(ForecastMixin):
             sim_run = dict(sim_base, jobs=live_sim) if live_sim else sim_base
             next_bl_ext = {}
             if shl:
+                marks["phase"] = "backlog"
                 combined = dict(ends_in)
                 _add_ends(combined, sim_run["jobs"], out)
                 sim = replace(sim, ends=combined)
@@ -1203,10 +1237,11 @@ class _ForecastRun(ForecastMixin):
                 bl, (bo, bstuck) = self._main_backlog(
                     replace(sim, snap=sim_run), bl_base, shl, shq, speers, book, waits, reg_lanes,
                     bl_runs, bl_adj, fc, on_dep=on_dep, reasons=reasons,
-                    priv_out=bl_priv, prev_place=prev_place)
+                    priv_out=bl_priv, prev_place=prev_place, marks=marks)
                 if bl_adj:
                     sim_run, next_bl_ext = self._forecast_apply_bl_adj(sim_run, out, bl_adj)
-                out = self._private_rows(out, stuck, qs, bl_priv)
+                # 前缀里尚无私有行放行时也要撤掉单机预排。
+                out = self._private_rows(out, stuck, qs, bl_priv, partial=marks["partial"])
                 out = out + bo
                 stuck.update(bstuck)
             new_local = {(e["project"], e["name"]): _dep_time(e) for e in out}
@@ -1214,34 +1249,50 @@ class _ForecastRun(ForecastMixin):
             ends_out = dict(base_ends)
             ends_out.update(new_run)
             ends_out.update(new_local)
+            if marks["partial"]:
+                break
+            marks["pass_completed"] += 1
             unk = any(e is None for g in gangs.values() for e in g["local"].values())
             if i + 1 >= max_pass or (not unk and not need_iter and next_bl_ext == bl_ext) or (not unk and new_local == local_ends and new_run == run_ends and next_bl_ext == bl_ext):
                 break
             over = _time.monotonic() - t_go > _C.FORECAST_BUDGET_S
             if over:
                 break
+            if bl.lists and _soft_expired():
+                marks["partial"] = True
+                break
             local_ends, run_ends, bl_ext = new_local, new_run, next_bl_ext
             gangs = {gk: dict(g, local={x: first.get(x) if e is None else e for x, e in g["local"].items()}) for gk, g in gangs.items()}
             sim_base = _refresh_hold_ends(sim_base, waits, ends_out, self.dead, now)
+        covered = None
+        if marks["partial"]:
+            covered = now + marks["horizon_covered_s"]
+            stuck, on_dep = {}, {}
+            out = [e for e in out if e["t0"] <= covered]
+            first = {k: t for k, t in first.items() if t is not None and t <= covered}
+            ends_out = {k: t if t is None or t <= covered else None for k, t in ends_out.items()}
+            visible = {e.get("lane") or e["key"] for e in out}
+            reasons = {k: v for k, v in reasons.items() if k in visible}
         for k, why in guest_stuck_lanes.items():
             stuck.setdefault(k, why)
         over = over or _time.monotonic() - t_go > _C.FORECAST_BUDGET_S
 
-        marks["eta_hi"] = _time.monotonic()
-        eta_hi = self._calc_eta_hi(replace(sim, gangs=base["gangs"]), bl, t_go, over, base_ends, waits,
-                                   sim_run, out, stuck, reg_lanes)
-        marks["par_hints"] = _time.monotonic()
+        marks.update(phase="eta_hi", eta_hi=_time.monotonic())
+        eta_hi = {} if covered is not None else self._calc_eta_hi(
+            replace(sim, gangs=base["gangs"]), bl, t_go, over, base_ends, waits, sim_run, out, stuck, reg_lanes)
+        marks.update(phase="par_hints", par_hints=_time.monotonic())
         rerun = partial(self.rerun, sim, bl, reg_lanes, bl_ext)
-        hints = {} if over or not full else self.par_hints(now, full, more, shq, speers, out, rerun)
+        hints = {} if covered is not None or over or not full else self.par_hints(now, full, more, shq, speers, out, rerun)
         finished = _time.monotonic()
-        marks["done"] = marks["par_hints"] if over or not full else finished
+        marks["done"] = marks["par_hints"] if covered is not None or over or not full else finished
+        marks["phase"] = "publish"
         over = over or finished - t_go > _C.FORECAST_BUDGET_S
         _check_budget()
-        lanes = self.plan_lanes(sim_run["jobs"], out, stuck, info, waits, on_dep, more=hints, reasons=reasons, eta_hi=eta_hi)
+        lanes = self.plan_lanes(sim_run["jobs"], out, stuck, info, waits, on_dep, more=hints, reasons=reasons, eta_hi=eta_hi, covered=covered)
         plan = {"t": now, "lanes": lanes}
         if over:
             plan["over"] = round(_time.monotonic() - t_go)
-        publication = self._publication(fc, qs, info, over, bl)
+        publication = self._publication(fc, qs, info, over, bl, covered)
         return dict(plan=plan, ends=ends_out, shv=self.shv, gang_eta=first, **publication,
                     starts={(e["key"], e["name"]): round(e["t0"]) for e in out},
                     shq={k: v for k, v in shq.items() if not v.get("_proxy")})
@@ -1269,7 +1320,7 @@ class _ForecastRun(ForecastMixin):
         out = self._private_rows(out, stuck, sim.queues, priv)
         return out + rows if shared else out
 
-    def _publication(self, fc, qs, info, over, bl):
+    def _publication(self, fc, qs, info, over, bl, covered):
         """只发布最后一次联合求解。索引独立于匿名压缩行，不改变旧版容量协议。"""
         planner, members = fc.events["component"]
         inputs = {h: fc.as_of if h == fc.host else fc.hosts[h].get("t") or 0
@@ -1278,10 +1329,10 @@ class _ForecastRun(ForecastMixin):
         if self.shv and self.shv.get("priv"):
             index = [[info[q["key"]], [r["name"] for r in q["jobs"]]] for q in _priv_lanes(qs)]
             self.shv["priv_key"] = _PV.digest(index)
-        peers = {h: _PV.pack_peer(fc.views[h], rows) for h, rows in getattr(self, "peer_out", {}).items()}
+        peers = {h: _PV.pack_peer(fc.views[h], rows, covered) for h, rows in getattr(self, "peer_out", {}).items()}
         # 求解后才知道哪些车道引用原机版本。暂缺版本也记录，首次发布时立即重算。
         refs = []
-        if planner == fc.host:
+        if planner == fc.host and covered is None:
             for h in inputs:
                 if h == fc.host:
                     continue
@@ -1300,7 +1351,11 @@ class _ForecastRun(ForecastMixin):
             reason = "peer_stale"
         if not reason and any(not v or fc.as_of - v > _C.STATUS_STALE_S for v in inputs.values()):
             reason = "peer_stale"
+        if covered is not None and not reason:
+            reason = "partial"
         meta = _PV.metadata(fc.host, planner, inputs, fc.as_of, fc.hosts[fc.host]["epoch"], reason)
+        if covered is not None:
+            meta["horizon_covered_s"] = covered - fc.as_of
         revisions = {h: (fc.policy if h == fc.host else fc.hosts[h]).get("job_limit_revision") for h in inputs if h in fc.hosts}
         if any(revisions.values()):
             meta["job_limits"] = revisions

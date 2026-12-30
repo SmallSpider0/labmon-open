@@ -3367,6 +3367,16 @@ class ClaimSyncTest(UnitBase, MediumTest):
         self.assertFalse(lane.get("stuck") or lane.get("stuck_dep"))
         self.assertEqual([(r["name"], r["t0"]) for r in lane["jobs"]], [("down", self.now + 120)])
 
+    def test_claim_waits_for_covered_end(self):
+        self.write_claim(42)
+        self.peer["t"] = self.now
+        self.publish(2, self.now + 120)
+        row = self.peer["plan"]["lanes"][0]["jobs"][0]
+        row["partial_end"] = True
+        self.assert_wait(self.forecast())
+        del row["partial_end"]
+        self.assertEqual(self.forecast(1)["jobs"][0]["t0"], self.now + 120)
+
     def test_expire_on_cache_hit(self):
         grace = self.m.CLAIM_SYNC_GRACE_S
         self.assert_wait(self.forecast())
