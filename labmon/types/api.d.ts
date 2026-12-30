@@ -890,6 +890,7 @@ export interface ColabWaitingItem {
   gpu_n?: number | null;
   accel?: string | null;
   high_mem?: boolean;
+  targets?: readonly {accel?: string; high_mem?: boolean}[] | null;
   since?: number | null;
   why?: string;
   drive_stage?: ColabDriveStage | string | null;

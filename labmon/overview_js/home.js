@@ -4729,10 +4729,11 @@ function waitWhereCell(x) {
 function waitTaskCell(x, opts = {}) {
   const anon = isOtherJob(x);
   const caps = waitCapsules(x, {anon});
+  const gpuTag = x.colab_wait && typeof colabWaitingGpuBadge === "function" ? colabWaitingGpuBadge(x) : "";
   const jBadge = jointQueueBadge(x, {anon});
   if (anon) {
     const hasP = !!otherPersonName(x);
-    return `<td><div class="w-task"><span class="dot" style="background:${otherPersonColor(x)}"></span><span${hasP ? "" : ` class="mut"`}>${esc(otherJobLabel(x, "wait"))}</span>${caps}${jBadge}</div></td>`;
+    return `<td><div class="w-task"><div class="w-task-main"><span class="dot" style="background:${otherPersonColor(x)}"></span><span${hasP ? "" : ` class="mut"`}>${esc(otherJobLabel(x, "wait"))}</span>${caps}${gpuTag}${jBadge}</div></div></td>`;
   }
   const tp = x.est ? tip(t("member.home_wait_est_tip", {est: estText(x.est), hint: hintText(x) ? t("member.home_wait_hint_line", {hint: hintText(x), note: hintNote()}) : ""})) : "";
   const pLbl = x.project ? pname(x.project) : "";
@@ -4753,7 +4754,7 @@ function waitTaskCell(x, opts = {}) {
       `data-cp-act="q-rm" data-cpid="${esc(x.pool_id)}" data-proj="${esc(x.project)}" data-jobs="${esc(x.queue)}" data-job="${esc(x.name)}" data-jid="${esc(x.job_id)}"${locked ? " disabled" : ""}${lockTip ? ` ${lockTip}` : ""}`, t("member.home_wait_cancel_btn"), t("member.home_wait_cancel_confirm", {proj: x.project, name: x.name}));
     cpBtns = `<span class="w-acts"><button type="button" class="btn mini-btn" data-cp-act="q-top" data-cpid="${esc(x.pool_id)}" data-proj="${esc(x.project)}" data-jobs="${esc(x.queue)}" data-job="${esc(x.name)}" data-before="${esc(firstBefore)}"${topDis ? " disabled" : ""}${topTip ? ` ${topTip}` : ""}>${esc(t("member.home_wait_top_btn"))}</button>${cancel}</span>`;
   }
-  return `<td ${tp}><div class="w-task"><div class="w-task-main"><span class="dot" style="background:${color(x.project)}"></span>${pHtml}<span class="w-nm">${esc(x.name)}</span>${caps}${jBadge}${cpBtns}</div></div></td>`;
+  return `<td ${tp}><div class="w-task"><div class="w-task-main"><span class="dot" style="background:${color(x.project)}"></span>${pHtml}<span class="w-nm">${esc(x.name)}</span>${caps}${gpuTag}${jBadge}${cpBtns}</div></div></td>`;
 }
 
 function waitingTable(w, showHost, foldOrOpts = false) {

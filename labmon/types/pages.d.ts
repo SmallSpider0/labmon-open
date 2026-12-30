@@ -309,6 +309,7 @@ declare global {
   function colabRankReasonMeta(reason: string | null | undefined): {label: string; tone: string; desc: string} | null;
   function colabWaitStateMeta(x: any): {code?: string; label: string; tone: string; why: string};
   function colabWaitingRankHtml(x: any): string;
+  function colabWaitingGpuBadge(x: any): string;
   function colabWaitingEtaCell(x: any, now: number): string;
   function colabRankTip(x: any, now: number): string;
   function colabEffectiveCap(p: any): number;

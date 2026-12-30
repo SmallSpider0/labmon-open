@@ -1555,6 +1555,8 @@ a.w-proj { color: var(--muted); text-decoration: none; }
 a.w-proj:hover { color: var(--accent); text-decoration: underline; }
 .w-nm { font-weight: 550; overflow-wrap: anywhere; }
 .w-cap { font-size: 10.5px; padding: 0 5px; line-height: 16px; }
+.colab-wait-gpu { white-space: nowrap; flex-shrink: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-weight: 550; }
+.colab-wait-gpu.b-mute { color: var(--fg); }
 .pool-cand { padding: 8px 12px; }
 .pcand-sum { display: flex; align-items: center; gap: 8px; list-style: none; cursor: pointer; font-size: 12.5px; -webkit-tap-highlight-color: transparent; }
 .pcand-sum::-webkit-details-marker { display: none; }
