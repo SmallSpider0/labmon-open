@@ -277,7 +277,6 @@ function escalationsFromModel(m) {
   }).join("");
   return `<div class="esc-box${m.hasBlocked ? " has-blocked" : ""}" role="region" aria-label="${esc(t("member.page_esc_title", {n: m.items.length}))}">${head}<div class="esc-list">${items}</div>${errHtml}${msgHtml}</div>`;
 }
-function escalationsBox(rawList) { return escalationsFromModel(projectEscalationsModel(rawList)); }
 function toggleEscalationsFold() {
   const list = openEscalations(D?.escalations);
   if (!list.length) {

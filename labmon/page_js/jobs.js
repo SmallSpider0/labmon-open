@@ -311,7 +311,6 @@ function jdetNetRowFromModel(r) {
     + `<td>${r.statusBadgeHtml}${r.migBadgeHtml ? ` ${r.migBadgeHtml}` : ""}${r.prog ? ` <span class="sm num mut nw">${esc(r.prog)}</span>` : ""}${r.execTxt ? ` <span class="sm mut nw"${r.execPool ? ' data-exec-loc="1"' : ""}>${esc(r.execTxt)}</span>` : ""}</td><td class="r" data-label="${dlEst}">${r.estHtml}</td><td class="r" data-label="${dlUsed}">${esc(r.usedText)}</td>`
     + `<td class="r hide-sm">${esc(r.startText)}</td><td class="r" data-label="${dlEnd}">${esc(r.endText)}</td><td class="mono ${r.outCls} ell hide-sm" style="max-width:340px" ${r.outTip ? tip(r.outTip) : ""}>${esc(r.outTxt)}</td></tr>`;
 }
-function jdetNetRowHtml(j, idx, runIdx) { return jdetNetRowFromModel(jdetNetRowModel(j, idx, runIdx)); }
 function projectJobsNetBodyModel() {
   JDET_OCC_SIG = runOccSig(EV);
   const items = JDET_NET.items || [], total = JDET_NET.total ?? 0;

@@ -1257,16 +1257,6 @@ function summaryStripFromModel(items, opts = {}) {
   if (!rows.length) return "";
   return `<div class="fsum usum${opts.cls ? " " + opts.cls : ""}">${rows.join("")}</div>`;
 }
-function summaryStrip(items, opts = {}) {
-  const model = (items || []).filter(Boolean).map((x, i) => ({
-    key: String(i),
-    labelHtml: x.k,
-    valueHtml: x.v,
-    tip: x.tip || "",
-    tone: x.bad ? "bad" : x.warn ? "warn" : "",
-  }));
-  return summaryStripFromModel(model, opts);
-}
 // 统一空态组件（#775）：主机选项卡共用一致的标题、说明与主操作按钮层级
 function hostsEmptyStateFromModel(m) {
   if (!m) return "";
@@ -1420,7 +1410,7 @@ function hostsAllFromModel(m) {
   const hdRight = m.sessionPillHtml ? `<span class="sp"></span>${m.sessionPillHtml}` : "";
   return s + `<div class="card"><div class="chd wrap"><b>${esc(t("admin.host_all_title"))}</b>${m.helpHtml}${hdRight}</div>${body}${endedFold}</div>`;
 }
-// 可删：仅离线单文件（无 v2-ops）回退使用，随 M4 离线导出改造一并移除。
+// 可删：仅离线单文件（无 v2-ops）回退使用，待离线导出迁移至独立静态产物后一并移除。
 function hostsAllTab() { return hostsAllFromModel(hostsAllModel()); }
 // 「主机 → 独立主机」（#/hosts/custom，#775）单一视图模型
 function hostsCustomModel() {
@@ -1466,7 +1456,7 @@ function hostsCustomFromModel(m) {
   const body = m.empty ? hostsEmptyStateFromModel(m.empty) : `<div class="hwall custom-wall">${m.wallHtml}</div>`;
   return s + `<div class="card"><div class="chd wrap"><b>${esc(t("common.core_htab_custom"))}</b>${m.helpHtml}</div>${body}</div>`;
 }
-// 可删：仅离线单文件（无 v2-ops）回退使用，随 M4 离线导出改造一并移除。
+// 可删：仅离线单文件（无 v2-ops）回退使用，待离线导出迁移至独立静态产物后一并移除。
 function hostsCustomTab() { return hostsCustomFromModel(hostsCustomModel()); }
 const fleetOtherSummary = all => {
   const cnt = k => all.filter(x => x.state === k).length;
@@ -1601,7 +1591,7 @@ function hostsScmFromModel(m) {
     + `<div class="card"><div class="chd wrap"><b>${esc(t("common.core_htab_scm"))}</b>${m.helpHtml}${admActs}</div>${poolBody} ${m.legendHtml}</div>`
     + m.unlistedHtml + fleetUnknownCardFromRows(m.unknownRows, m.unknownSub);
 }
-// 可删：仅离线单文件（无 v2-ops）回退使用，随 M4 离线导出改造一并移除。
+// 可删：仅离线单文件（无 v2-ops）回退使用，待离线导出迁移至独立静态产物后一并移除。
 function hostsScmTab() { return hostsScmFromModel(hostsScmModel()); }
 // 统一「主机」顶层页入口（#/hosts[/scm|custom]，#775、#1173；保留函数签名供离线导出与部署探针）
 function hostsPage() {

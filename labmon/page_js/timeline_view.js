@@ -315,12 +315,6 @@ function depChain(id, edges, dcArg = null) {
   return out.size > 1 ? out : null;
 }
 const depOn = (ch, a, b, t) => !!ch && !t && ch.has(a) && ch.has(b);
-// 去掉 a→b 这一条以后，a 沿 g 还走得到 b 吗（传递边）
-function depVia(g, a, b) {
-  const st = (g.get(a) || []).filter(x => x !== b), seen = new Set(st);
-  while (st.length) { const x = st.pop(); if (x === b) return true; for (const y of g.get(x) || []) if (!seen.has(y)) { seen.add(y); st.push(y); } }
-  return false;
-}
 function buildDepAdj(edges, idToIdx) {
   const adj = Array.from({length: idToIdx.size}, () => []);
   for (let i = 0; i < edges.length; i++) {

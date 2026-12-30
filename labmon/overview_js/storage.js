@@ -2697,7 +2697,7 @@ function diskOverviewStripOpts(K, dom) {
 }
 
 let DK_SORT = {col: "b", dir: -1};
-// 可删：仅离线单文件（无 v2-disk）回退使用，随 M4 离线导出改造一并移除。
+// 可删：仅离线单文件（无 v2-disk）回退使用，待离线导出迁移至独立静态产物后一并移除。
 function diskDomainSwitcherOffline(K = D.disk) {
   const list = diskDomains(K);
   if (list.length <= 1) return "";
@@ -3411,7 +3411,7 @@ function hostPageFromModel(m) {
   return roBar + m.alertHtml + m.hostCardHtml + m.renewHtml + body + m.recHtml;
 }
 function buildOverviewHostContext(id) { return hostPageModel(id); }
-// 可删：仅离线单文件（无 v2-ops）回退使用，随 M4 离线导出改造一并移除。
+// 可删：仅离线单文件（无 v2-ops）回退使用，待离线导出迁移至独立静态产物后一并移除。
 function hostPage(id) { return hostPageFromModel(hostPageModel(id)); }
 
 // 以下主机页资源细分、迷你曲线与 series 拉取自 home.js 下沉至懒模块 ov-storage（首屏同步预算）。

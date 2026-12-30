@@ -79,7 +79,7 @@
 <a id="c120"></a>
 ### 120. 项目页时间线依赖连线
 
-- **唯一实现（全量）**：`depLines`（`depEdges`、`depPts`、`depRoute`、`depVia`）、`depChain`、`depOn`、`depHover`、`depAvoid`、`laneMeasure`（page_js/timeline_view.js）
+- **唯一实现（全量）**：`depLines`（`depEdges`、`depPts`、`depRoute`、`depViaFast`）、`depChain`、`depOn`、`depHover`、`depAvoid`、`laneMeasure`（page_js/timeline_view.js）
 - **口径**：**项目页时间线依赖连线**：`depLines` 与 `depAvoid` 直接消费 `tlBuildRowLayout` 产出的真实子轨道矩形坐标与聚合簇成员映射（独立条保留未横向截短端点 `x0`/`x1`，纵坐标取真实子轨顶底 `[bar.y, bar.y + bar.height]`；被碰撞聚合的任务自动锚定所属聚合簇矩形，同簇内不画自指箭头）。隐藏同子轨顺序与可传递推导的冗余边，同车道跨子轨仍作为关键边绘制并精准指向目标子轨/簇边缘（箭头高 `3px` 贴齐 `TL_BAR_GAP` 缝隙）；悬停或轻点高亮完整上下游链并在全图口径下裁剪绘制，同时自适应避让悬停提示框。
 
 <a id="c121"></a>
@@ -157,7 +157,7 @@
 <a id="c171"></a>
 ### 171. 工作台导航、统一主机页与手机可编辑底栏
 
-- **唯一实现（全量）**：`isAdminView`（common.js）；`canUseFullScope` / `viewScope` / `withScope` / `viewScopeSegHtml` / `ownProjects` / `otherProjItem` / `navModel` / `addHostItem` / `canAddHost` / `tabbarDefaults` / `tabbarCatalog` / `tabbarSlots` / `tabbarEditAct` / `projPop`（overview_js/core.js）；`otherProjsDrawer`（overview_js/project.js）；`hostsPage` / `hostsTabs` / `resourceTabs` / `hasScmTab` / `hostsAllTab` / `hostsScmTab` / `hostsCustomTab` / `diskPage` / `peoplePage` / `summaryStrip` / `hostsEmptyState` / `standaloneHosts` / `standaloneMetaNeed` / `standaloneFeedback` / `hostDrawer`（overview_js/fleet.js）；`colabPageModel` / `colabPageTab` / `colabPage` / `colabNavAlerts` / `colabPoolCard` / `colabHistPanel` / `colabEditDrawer` / `colabGrabDrawer` / `logTailDrawer`（overview_js/colab.js）
+- **唯一实现（全量）**：`isAdminView`（common.js）；`canUseFullScope` / `viewScope` / `withScope` / `viewScopeSegHtml` / `ownProjects` / `otherProjItem` / `navModel` / `addHostItem` / `canAddHost` / `tabbarDefaults` / `tabbarCatalog` / `tabbarSlots` / `tabbarEditAct` / `projPop`（overview_js/core.js）；`otherProjsDrawer`（overview_js/project.js）；`hostsPage` / `hostsTabs` / `resourceTabs` / `hasScmTab` / `hostsAllTab` / `hostsScmTab` / `hostsCustomTab` / `diskPage` / `peoplePage` / `summaryStripFromModel` / `hostsEmptyStateFromModel` / `standaloneHosts` / `standaloneMetaNeed` / `standaloneFeedback` / `hostDrawer`（overview_js/fleet.js）；`colabPageModel` / `colabPageTab` / `colabPage` / `colabNavAlerts` / `colabPoolCardModel` / `colabPoolCardFromModel` / `colabHistPanel` / `colabEditDrawer` / `colabGrabDrawer` / `logTailDrawer`（overview_js/colab.js）
 - **口径**：**工作台导航、统一主机页与手机可编辑底栏**：导航结构唯一定义于 `navModel`（宽屏核心区：总览 / 主机 / 算力池 / Colab / 共享盘；管理区：人员与账号 / 记录；侧栏「项目」只列本人与无主项目，管理员在「已归档」旁附独立入口「他人项目 (M)」打开 `#/other-projects` 只读排障抽屉；手机底栏按角色默认——管理员 4 格总览/项目/主机/算力池，普通用户 3 格总览/项目/算力池，无池回退主机，并支持 1–4 格自定义与「更多」顶部快捷格去重，窄屏常用导航亦纳入 Colab），`#/hosts` 统一承接全部、平台服务器、独立主机三个选项卡，旧路由 `#/hosts/colab` 自动重定向到 `#/colab`。管理员在 `#/hosts`、`#/pool`、`#/colab` 页头可经紧凑 `.seg` 开关切至 `scope=all` 只读排障。
 
 <a id="c172"></a>
