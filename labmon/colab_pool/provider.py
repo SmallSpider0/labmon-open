@@ -10,8 +10,11 @@ from .. import store as DB
 from .. import util
 from ..records import log_events
 
-from .guard import guard_view, provider_health, supply_blocked, rescue_notice, release_permit, freeze_card
-from .attempts import may_have_started, _occupied_identities, confirm_instance_stopped
+from .guard import (
+    _occupied_identities, freeze_card, guard_view, may_have_started, provider_health,
+    release_permit, rescue_notice, supply_blocked,
+)
+from .attempts import confirm_instance_stopped
 from .model import (
     manual_stop_conflict, session_changes_blocked, session_conflict, stop_kind,
     _grab_already_delivered, _withdraw_unclaimed, _session_matches_targets, card_slots, slot_items, GRAB_LAUNCH_FAIL_TRIP, _has_provider_baseline, _json_loads_dict, _mapping_or_empty, _mem_watermark,

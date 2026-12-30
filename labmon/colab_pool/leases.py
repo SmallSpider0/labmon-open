@@ -20,9 +20,9 @@ from .schedule import _QueueRound, fits_lifetime, packing_history, packing_room,
 from ..colab_vm_guard import DRIVE_KEYS
 from .attempts import (
     attempt_origin, start_excluded, record_stage, unstarted_job, settle_unstarted, confirm_cleanup, _worker_terminal, capture_attempt_tail, finish_cleanup,
-    may_have_started, _mark_card_resetting_in_tx, _check_pool_capacity_in_tx, _enter_releasing_in_tx, _expire_stale_leases_committed,
-    _extract_ephemeral_job_log, _save_tail_in_tx, _sync_lease_scope_aid, _is_project_archived, _job_matches_card,
-    _warm_jobs_in_conn, _job_schedulable_in_conn, _online_pool_agent_host, _prefetch_board_deps_for_pool,
+    _mark_card_resetting_in_tx, _check_pool_capacity_in_tx, _enter_releasing_in_tx, _expire_stale_leases_committed,
+    _extract_ephemeral_job_log, _save_tail_in_tx, _is_project_archived, _job_matches_card,
+    _warm_jobs_in_conn, _job_schedulable_in_conn, _prefetch_board_deps_for_pool,
     _record_attempt_finish_in_tx, _replaceable_grab_task_ids_for_job, _require_project_active,
     _row_to_sched_job, _set_attempt_kill_stage_in_tx, _update_attempt_meta_in_tx,
 )
@@ -38,7 +38,11 @@ from .model import (
     colab_pool_owner, is_colab_pool_id, lease_work_dir, is_pool_owned_session,
 )
 from .pools import _POOL_SELECT, _is_member_in_conn, _pool_grab, _require_member_in_tx, ensure_migrated
-from .guard import accepts_submitter, release_permit, reset_requests_release, freeze_card, _vm_stopping, hold_expired_result, reconcile_guard_report_in_tx, rescue_notice, result_release_decision, supply_blocked
+from .guard import (
+    _card_matches_pool_lease_identity, _online_pool_agent_host, _sync_lease_scope_aid,
+    accepts_submitter, may_have_started, recover_idle_holds_in_tx, release_permit, reset_requests_release,
+    freeze_card, _vm_stopping, hold_expired_result, reconcile_guard_report_in_tx, rescue_notice, result_release_decision, supply_blocked,
+)
 from .model import _notify_colab_grab
 from .provider import _ensure_lease_owner_checked_in_tx, flush_pool_side_effects, is_pool_dispatch_frozen
 
@@ -929,6 +933,8 @@ def on_ephemeral_agent_synced(rec: Mapping[str, Any], *, t: float | None = None)
                     sw |= _hold_terminals(conn, pid, hid, iid, rec, now, grab)
                 else:
                     resumed = consume_terminals(conn, pid, grab, now, events=events, hid=hid, iid=iid)
+                    if (rec.get("pool_lease") or {}).get("warm_state") == "warm_idle":
+                        sw |= recover_idle_holds_in_tx(conn, pid, grab, now, events, source=rec)
                 if sw or resumed:
                     _save_grab_in_tx(conn, pid, pstate, grab, now)
                 if not frozen_blocked and rec.get("synced_once"):
@@ -988,49 +994,6 @@ def on_ephemeral_agent_synced(rec: Mapping[str, Any], *, t: float | None = None)
         if report and report.get("instance_id", iid) == iid:
             lease_reconcile = _reconcile_pool_lease_sync(pid, hid, iid, dict(rec, pool_lease=report), now)
     return {"ok": True, "committed": committed, "finished_attempts": finished_aids, "pool_lease": lease_reconcile}
-
-
-def _card_matches_pool_lease_identity(
-    card: Mapping[str, Any],
-    *,
-    hid: str,
-    iid: str | None,
-    pl_aid: str,
-    pl_lid: str,
-    pl_gen: int | None,
-    allow_auto_timeout: bool = False,
-    upload: bool = False,
-) -> bool:
-    """在 SQLite 写事务内严格比对四元组 (instance_id, attempt_id, lease_id, lease_gen)（P0-02 / P1-B / P1-E）：
-    - 处于活跃/待确认态的热卡，必填身份字段任一缺失或不匹配一律返回 False；
-    - 仅当 allow_auto_timeout=True 且热卡为 busy 时，允许 Agent 自主超时上报的下一代 (lease_gen == card_gen + 1) 进入受控超时收敛。"""
-    if str(card.get("host_id") or "") != hid:
-        return False
-    c_iid = str(card.get("instance_id") or "").strip()
-    if not c_iid or not iid or c_iid != iid:
-        return False
-    st = str(card.get("state") or "")
-    active_st = st in ("start_pending", "busy", "resetting", "draining_release", "reconcile_hold")
-    use_reset_gen = (st in ("resetting", "draining_release")
-                     or (st in ("releasing", "reconcile_hold") and bool(card.get("reset_gen"))))
-    c_gen_raw = card.get("reset_gen") if use_reset_gen else card.get("lease_gen")
-    c_gen = int(c_gen_raw) if isinstance(c_gen_raw, int) and not isinstance(c_gen_raw, bool) else 0
-    if active_st or c_gen > 0:
-        if type(pl_gen) is not int or pl_gen <= 0 or c_gen <= 0:
-            return False
-        # 同一尝试逐次递增的重置均可能有在途尾记录。控制回执只认最新一代。
-        execution = upload and use_reset_gen and int(card.get("execution_gen") or c_gen) <= pl_gen < c_gen
-        if pl_gen != c_gen and not execution and not (allow_auto_timeout and may_have_started(card) and pl_gen == c_gen + 1):
-            return False
-    c_aid = str(card.get("reset_attempt_id") or card.get("attempt_id") or "").strip()
-    if active_st or c_aid:
-        if not c_aid or not pl_aid or pl_aid != c_aid:
-            return False
-    c_lid = str(card.get("reset_lease_id") or card.get("lease_id") or "").strip()
-    if active_st or c_lid:
-        if not c_lid or not pl_lid or pl_lid != c_lid:
-            return False
-    return True
 
 
 def _running_lease_matches(rec: object, card: Mapping[str, Any], hid: str, iid: str | None) -> bool:
@@ -1306,7 +1269,7 @@ def _reconcile_blocked_reset(report: _LeaseReport, stage: str, reset_err: str, d
 
 
 def _finish_cleaned_lease_in_tx(conn: sqlite3.Connection, report: _LeaseReport, pl_aid: str) -> None:
-    # 全仓唯一允许运行后热卡回到 warm_idle 的收敛入口（支持重置超时隔离后收到迟到四元组匹配 cleaned 恢复）
+    # 只有这里结算并解绑运行过的租约。已解绑空卡重连时不能重复执行。
     settled: list[str] = []
     if pl_aid:
         ar = conn.execute("SELECT status FROM colab_attempts WHERE attempt_id = ?", (pl_aid,)).fetchone()

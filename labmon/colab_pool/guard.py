@@ -1,4 +1,4 @@
-"""供给健康、结果抢救和停卡许可。仅计算状态，不执行平台操作。"""
+"""供给健康、租约身份、空卡恢复与停卡许可。仅计算状态，不执行平台操作。"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -6,12 +6,17 @@ from typing import Any, Mapping
 
 from ..i18n import notice
 from ..colab_vm_guard import RESULT_RESCUE_HARD_S, RESULT_RESCUE_S
-from .model import _card_end, card_slots, managed_unconfirmed_cards, stop_kind, effective_idle_release_s
+from ..state import load_json
+from .model import (
+    LIVE_SESSION_STATUSES, _card_end, card_slots, effective_idle_release_s, is_pool_owned_session,
+    managed_unconfirmed_cards, reconciled_sessions, session_changes_blocked, stop_kind,
+)
 
 PROVIDER_OFFLINE_FREEZE_S = 180
 SESSION_LIST_ALERT_STREAK = 2
 RELEASE_ALERT_GRACE_S = 60
 RESCUE_NOTIFY_GRACE_S = 60
+CHANNEL_HOLDS = ("agent_offline", "process_dead")
 GUARD_STATES = ("active", "idle", "rescuing", "releasing", "fallback")
 RESULT_STATES = ("not_required", "pending", "confirmed", "failed", "unknown")
 RESCUE_KEYS = ("sync_failed", "sync_fail_count", "rescue_started_at", "rescue_until", "rescue_hard_until",
@@ -69,7 +74,6 @@ def _vm_stopping(card, rec=None, *, dispatch=True):
         return True
     if rec is None and card.get("instance_id") and card.get("host_id"):
         from .. import ephemeral as EP
-        from ..state import load_json
         rec = load_json(EP._file(card["host_id"]), None)
     if not rec or rec.get("instance_id") != card.get("instance_id"):
         return False
@@ -95,6 +99,14 @@ def supply_blocked(pid: str, now: float) -> bool:
     return not agent.provider_online(pid, t=now)
 
 
+def idle_evidence_blocked(item):
+    """卡片和原始租约回报共用。白名单过滤不能把异常或未完成阶段当作空闲。"""
+    return (item.get("drive_stage") not in (None, "confirmed") or item.get("compute_state") not in (None, "ended")
+            or any(item.get(k) for k in (
+                "local_busy", "stop_requested", "release_claimed", "reset_error", "sync_revoked", "isolation_gen",
+                "isolated_gen", "rescue_owner", "guard_reason", "sync_failed", "active_slots", "active_attempt_ids")))
+
+
 def guard_fields(raw: Mapping[str, Any], *, lease_meta: bool = False) -> dict[str, Any]:
     out = {}
     for key, allowed in (("guard_state", GUARD_STATES), ("result_state", RESULT_STATES),
@@ -109,6 +121,8 @@ def guard_fields(raw: Mapping[str, Any], *, lease_meta: bool = False) -> dict[st
             out[key] = val
     if raw.get("disk_block") in ("low", "unknown", ""):
         out["disk_block"] = raw["disk_block"]
+    if lease_meta and raw.get("warm_state") == "warm_idle" and idle_evidence_blocked(raw):
+        out["idle_blocked"] = True
     # 仅租约回执携带隔离身份，对账时不能用上报字段覆盖卡片身份。
     if lease_meta and out.get("isolation_protocol") == 1 and type(raw.get("isolated_gen")) is int:
         for key in ("isolated_gen", "job_id"):
@@ -199,12 +213,206 @@ def result_release_decision(card: Mapping[str, Any], *, now: float) -> str:
     return "allow"
 
 
-def freeze_card(card, cause, reason):
+def freeze_card(card, cause, reason, *, now=None):
     """保留租约、执行身份和交付证据，等同一代次回报。"""
-    if card.get("state") == "reconcile_hold" and card.get("hold_from") == cause:
+    held = card.get("state") == "reconcile_hold"
+    if cause in CHANNEL_HOLDS:
+        # 新的故障使此前的空闲回报失效，但不能覆盖其他冻结原因。
+        if held and card.get("hold_from") not in CHANNEL_HOLDS:
+            return False
+        refresh = (now is not None and now > card.get("channel_lost_at", 0)
+                   and not card.get("attempt_id") and not card.get("pending_job") and not card.get("reset_gen"))
+        if refresh:
+            card["channel_lost_at"] = now
+        if held:
+            return refresh
+    elif held and card.get("hold_from") == cause:
         return False
     card.update(state="reconcile_hold", hold_from=cause, reconcile_reason=reason)
     return True
+
+
+def _occupied_identities(conn, pid):
+    return {v for row in conn.execute(
+        "SELECT host_id, instance_id FROM colab_attempts WHERE pool_id=? AND status IN ('running','stopping') "
+        "UNION SELECT host_id, instance_id FROM colab_leases WHERE pool_id=? AND state IN ('active','releasing')",
+        (pid, pid)) for v in row if v}
+
+
+def may_have_started(slot):
+    """启动未确认仍可能已执行。准备撤销和重置超时另有既定的对账路径。"""
+    return slot.get("state") in ("busy", "start_pending") or (
+        slot.get("state") == "reconcile_hold" and not slot.get("reset_gen") and
+        slot.get("hold_from") in ("start_uncertain", "start_timeout", "stale_gen_reject", *CHANNEL_HOLDS))
+
+
+def _sync_lease_scope_aid(rec: Mapping[str, Any]) -> tuple[str | None, Mapping[str, Any] | None]:
+    """提取同步记录顶层声明的租约 attempt_id 与 pool_lease 摘要，供日志/终态防串账核对（P0-A）。"""
+    pl = rec.get("pool_lease") if isinstance(rec.get("pool_lease"), Mapping) else None
+    pl_aid = str(pl.get("attempt_id") or "").strip() if pl else ""
+    rec_aid = str(rec.get("attempt_id") or "").strip()
+    return (pl_aid or rec_aid or None), pl
+
+
+def _online_pool_agent_host(
+    hid: str,
+    instance_id: str | None = None,
+    *,
+    t: float | None = None,
+    attempt_id: str | None = None,
+) -> dict[str, Any] | None:
+    """若目标 Colab 池临时 Agent 当前在线且 instance_id 匹配，返回可供 link_for 使用的宿主配置。"""
+    if not hid:
+        return None
+    from .. import agent as AG
+    from .. import ephemeral as EP
+    rec = load_json(EP._file(hid), None)
+    if not isinstance(rec, dict) or rec.get("state") != "online":
+        return None
+    if instance_id and rec.get("instance_id") and str(rec["instance_id"]) != str(instance_id):
+        return None
+    if attempt_id:
+        scope, pl = _sync_lease_scope_aid(rec)
+        if (scope and scope != attempt_id and attempt_id not in (pl or {}).get("active_attempt_ids", [])) or (pl and pl.get("warm_state") == "warm_idle"):
+            return None
+    if not AG.is_online(hid, t=t):
+        return None
+    return EP.active_agent_host(hid, t=t)
+
+
+def _card_matches_pool_lease_identity(
+    card: Mapping[str, Any],
+    *,
+    hid: str,
+    iid: str | None,
+    pl_aid: str,
+    pl_lid: str,
+    pl_gen: int | None,
+    allow_auto_timeout: bool = False,
+    upload: bool = False,
+    cleaned: bool = False,
+) -> bool:
+    """在 SQLite 写事务内严格比对四元组 (instance_id, attempt_id, lease_id, lease_gen)（P0-02 / P1-B / P1-E）：
+    - 处于活跃/待确认态的热卡，必填身份字段任一缺失或不匹配一律返回 False；
+    - 仅当 allow_auto_timeout=True 且热卡为 busy 时，允许 Agent 自主超时上报的下一代 (lease_gen == card_gen + 1) 进入受控超时收敛。"""
+    if str(card.get("host_id") or "") != hid:
+        return False
+    c_iid = str(card.get("instance_id") or "").strip()
+    if not c_iid or not iid or c_iid != iid:
+        return False
+    st = str(card.get("state") or "")
+    active_st = st in ("start_pending", "busy", "resetting", "draining_release", "reconcile_hold")
+    use_reset_gen = (st in ("resetting", "draining_release")
+                     or (st in ("releasing", "reconcile_hold") and bool(card.get("reset_gen"))))
+    c_gen_raw = card.get("reset_gen") if use_reset_gen else card.get("lease_gen")
+    c_gen = int(c_gen_raw) if isinstance(c_gen_raw, int) and not isinstance(c_gen_raw, bool) else 0
+    if active_st or c_gen > 0:
+        if type(pl_gen) is not int or pl_gen <= 0 or c_gen <= 0:
+            return False
+        # 同一尝试逐次递增的重置均可能有在途尾记录。控制回执只认最新一代。
+        execution = upload and use_reset_gen and int(card.get("execution_gen") or c_gen) <= pl_gen < c_gen
+        if pl_gen != c_gen and not execution and not (allow_auto_timeout and may_have_started(card) and pl_gen == c_gen + 1):
+            return False
+    c_aid = str(card.get("reset_attempt_id") or card.get("attempt_id") or "").strip()
+    # 仅空卡复核和已解绑卡的重复回报可用末次清理身份，不赋予上传、启动或重置权限。
+    if not c_aid and not use_reset_gen and (cleaned or st == "warm_idle"):
+        c_aid = str(card.get("cleaned_attempt_id") or "").strip()
+    if active_st or c_aid:
+        if not c_aid or not pl_aid or pl_aid != c_aid:
+            return False
+    c_lid = str(card.get("reset_lease_id") or card.get("lease_id") or "").strip()
+    if active_st or c_lid:
+        if not c_lid or not pl_lid or pl_lid != c_lid:
+            return False
+    return True
+
+
+def _idle_lease_matches(card, pl, session, provider):
+    """首单前没有尝试身份。已跑过的卡只认本实例末次清理的原代回执。"""
+    if pl.get("warm_state") != "warm_idle" or pl.get("keepalive_idle") is False or pl.get("idle_blocked"):
+        return False
+    if idle_evidence_blocked(card) or idle_evidence_blocked(pl):
+        return False
+    # 单独升级供给端不改变旧 VM 的普通清理协议。已启用隔离的 VM 不能按旧协议降级。
+    if (card.get("isolation_protocol") or pl.get("isolation_protocol")) and not (
+            isolation_ready(provider, card) and isolation_ready(provider, pl)):
+        return False
+    if not card.get("cleaned_attempt_id"):
+        return (not card.get("vm_init_attempt_id") and not pl.get("stage") and pl.get("lease_gen") == 0
+                and pl.get("keepalive_idle") is True
+                and all(not item.get("attempt_id") and not item.get("lease_id") and not item.get("lease_gen")
+                        and item.get("guard_state") in (None, "idle") and item.get("result_state") in (None, "not_required")
+                        for item in (card, pl, session)))
+    return (pl.get("stage") == "cleaned"
+            and all(item.get("guard_state") == "idle" and item.get("result_state") in ("confirmed", "not_required")
+                    and item.get("guard_version") == 1 and item.get("sync_protocol") == 1 for item in (card, pl))
+            and session.get("attempt_id") in (None, pl.get("attempt_id"))
+            and session.get("lease_gen") in (None, pl.get("lease_gen"))
+            and _card_matches_pool_lease_identity(
+                card, hid=session.get("host_id"), iid=pl.get("instance_id"), pl_aid=pl.get("attempt_id"),
+                pl_lid=pl.get("lease_id"), pl_gen=pl.get("lease_gen"), cleaned=True))
+
+
+def _idle_hold_ready(card, rec, session, provider, occupied, now):
+    """只解除已解绑空卡的通道冻结。清理回执与库内占用必须同时成立。"""
+    from ..agent import AGENT_STALE_S
+    hid, iid = card.get("host_id"), card.get("instance_id")
+    if (not hid or not iid or hid in occupied or iid in occupied or card.get("warm_agent_ready") is not True
+            or any(card.get(k) for k in ("missing_count", "identity_conflict", "slot_states", "shared_slot", "orphan",
+                                         "release_after_cancel", "hold_after_cancel", "stop_op_id", "release_kind", "manual_stop"))
+            or any(card.get(k) is not None for k in (
+                "attempt_id", "job_id", "pending_job", "start_op_payload", "start_binding", "start_requests",
+                "reset_gen", "reset_attempt_id", "reset_lease_id", "cancel_prepare", "append_cancel", "last_cleanup",
+                "start_deadline", "start_accepted_at", "execution_gen", "reset_since"))):
+        return False
+    pl = rec.get("pool_lease") or {}
+    if (session.get("local_busy") is not False or session.get("guard_state") != "idle"
+            or session.get("status", "").upper() not in LIVE_SESSION_STATUSES
+            or session.get("host_id") != hid or session.get("instance_id") != iid):
+        return False
+    if (rec.get("host_id") != hid or rec.get("instance_id") != iid or rec.get("state") != "online"
+            or rec.get("colab_pool") != provider["pool_id"] or pl.get("pool_id") != provider["pool_id"]
+            or pl.get("instance_id") != iid or pl.get("stale") or rec.get("released")
+            or rec.get("last_seen", 0) <= card.get("channel_lost_at", 0) or now - rec.get("last_seen", 0) > AGENT_STALE_S
+            or any(g.get("mem_used") for g in rec.get("gpus") or ())
+            or rec.get("unmatched_running") or any(j.get("status") == "running" for j in rec.get("jobs") or ())):
+        return False
+    return (not _vm_stopping(card, rec) and result_release_decision(card, now=now) == "allow"
+            and _idle_lease_matches(card, pl, session, provider))
+
+
+def recover_idle_holds_in_tx(conn, pid, grab, now, events, *, source=None):
+    """Agent 同步和周期巡检共用。只在有候选卡时读取一次供给快照和库内占用。"""
+    from .. import agent, ephemeral
+    cards = grab["warm_cards"]
+    candidates = [(name, c) for name, c in cards.items()
+                  if c.get("state") == "reconcile_hold" and c.get("hold_from") in CHANNEL_HOLDS
+                  and not c.get("attempt_id") and c.get("host_id") and is_pool_owned_session(name, grab, pool_id=pid)
+                  and (source is None or source.get("host_id") == c["host_id"])]
+    if not candidates or grab.get("lease_frozen"):
+        return False
+    provider = agent.provider_status(pid, t=now)
+    live = reconciled_sessions(provider, cards)
+    if not live or provider.get("guard_version") != 1 or session_changes_blocked(provider, grab, pid):
+        return False
+    occupied = _occupied_identities(conn, pid)
+    changed = False
+    for name, card in candidates:
+        rec = load_json(ephemeral._file(card["host_id"]), None)
+        if not rec or (source is not None and source.get("pool_lease") != rec.get("pool_lease")):
+            continue
+        if not _idle_hold_ready(card, rec, live.get(name, {}), provider, occupied, now):
+            continue
+        if _online_pool_agent_host(card["host_id"], card["instance_id"], t=now) is None:
+            continue
+        card["state"] = "warm_idle"
+        if not isinstance(card.get("idle_since"), (int, float)):
+            card["idle_since"] = round(now, 3)
+        for key in ("hold_from", "reconcile_reason", "channel_lost_at"):
+            card.pop(key, None)
+        events.append(dict(kind="grab", host=pid, msg=f"热卡 {name} 通道恢复，已核实空闲"))
+        changed = True
+    return changed
 
 
 def reset_requests_release(card):

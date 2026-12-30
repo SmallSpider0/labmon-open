@@ -1863,8 +1863,7 @@ def sync_agent_state(
             drop_usage_keys = set()
 
         state = "online"
-        down_at = None
-        down_reason = None
+        down_at = down_reason = None
         lost_jobs: list[dict] = []
         released = False
         release_reason = None
@@ -1902,6 +1901,10 @@ def sync_agent_state(
                 jobs = [j for j in jobs if j.get("status") != "running"]
 
         want_stop = bool(rec.get("want_stop")) and not closing
+        if "pool_lease" in meta:
+            pool_lease = _norm_pool_lease_meta(meta["pool_lease"])
+        elif pool_lease := rec.get("pool_lease"):
+            pool_lease["stale"] = True  # 缺报时只留作日志对账，不能据此解冻。
         rec = dict(rec)
         rec.update({
             "state": state,
@@ -1934,7 +1937,7 @@ def sync_agent_state(
             "storage": storage,
             "artifact_dir": artifact_dir,
             "drive_sync": _norm_drive_sync(meta.get("drive_sync")) if "drive_sync" in meta else rec.get("drive_sync"),
-            "pool_lease": _norm_pool_lease_meta(meta.get("pool_lease")) if "pool_lease" in meta else rec.get("pool_lease"),
+            "pool_lease": pool_lease,
             "data_root": data_root,
             "worker_home": worker_home,
             "local_dir": local_dir,
@@ -1945,11 +1948,8 @@ def sync_agent_state(
         })
         save_json(_file(hid), rec)
         _log_agent_sync(hid, pid, rec, timing, t)
-        stop_confirm = (
-            (hid, str(rec.get("instance_id") or "") or None, t)
-            if (closing and _is_release_confirmed(rec))
-            else None
-        )
+        stop_confirm = ((hid, str(rec.get("instance_id") or "") or None, t)
+                        if closing and _is_release_confirmed(rec) else None)
         pool_sync_rec = dict(rec) if rec.get("colab_pool") else None
         res = {
             "project": pid,

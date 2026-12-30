@@ -27,7 +27,7 @@ from .records import log_events
 from .state import file_sig, load_json, read_rows_since, state_dir
 from .worker import ops as WOPS
 from .worker import pure as WP
-from .colab_pool import model, pools, revocation, billing, schedule, attempts, provider, budgets, queue, leases, views, sessions, grab
+from .colab_pool import model, guard, pools, revocation, billing, schedule, attempts, provider, budgets, queue, leases, views, sessions, grab
 
 from .colab_pool.model import (
     COLAB_POOL_PREFIX, USER_ID_RE, COLAB_POOL_RE, DEFAULT_MAX_CONCURRENT, MAX_CONCURRENT_LIMIT,
@@ -217,7 +217,7 @@ _job_matches_card = schedule._job_matches_card
 _is_cpu_only_hints = model._is_cpu_only_hints
 _record_attempt_finish_in_tx = attempts._record_attempt_finish_in_tx
 _extract_ephemeral_job_log = attempts._extract_ephemeral_job_log
-_online_pool_agent_host = attempts._online_pool_agent_host
+_online_pool_agent_host = guard._online_pool_agent_host
 _update_attempt_meta_in_tx = attempts._update_attempt_meta_in_tx
 _set_attempt_kill_stage_in_tx = attempts._set_attempt_kill_stage_in_tx
 _prefetch_board_deps_for_pool = attempts._prefetch_board_deps_for_pool
@@ -250,11 +250,11 @@ _unfinished_block_in_conn = queue._unfinished_block_in_conn
 _reserve_warm_card_launch_in_tx = leases._reserve_warm_card_launch_in_tx
 _commit_launching_card_running_in_tx = leases._commit_launching_card_running_in_tx
 _ephemeral_matches_launch_card = leases._ephemeral_matches_launch_card
-_sync_lease_scope_aid = leases._sync_lease_scope_aid
+_sync_lease_scope_aid = guard._sync_lease_scope_aid
 _sync_ephemeral_running_logs = leases._sync_ephemeral_running_logs
 _mark_card_resetting_in_tx = leases._mark_card_resetting_in_tx
 _reconcile_ephemeral_terminal_jobs = leases._reconcile_ephemeral_terminal_jobs
-_card_matches_pool_lease_identity = leases._card_matches_pool_lease_identity
+_card_matches_pool_lease_identity = guard._card_matches_pool_lease_identity
 _reconcile_pool_lease_sync = leases._reconcile_pool_lease_sync
 _reserve_online_warm_card_reuse_in_tx = leases._reserve_online_warm_card_reuse_in_tx
 _verify_start_dispatch_preconditions = leases._verify_start_dispatch_preconditions
@@ -287,7 +287,7 @@ _handle_keepalive_ack = grab._handle_keepalive_ack
 
 
 # 与 worker 门面一致，覆盖与恢复旧入口时也更新持有同一绑定的子模块。
-_MODULES = (model, pools, revocation, billing, schedule, attempts, provider, budgets, queue, leases, views, sessions, grab,)
+_MODULES = (model, guard, pools, revocation, billing, schedule, attempts, provider, budgets, queue, leases, views, sessions, grab,)
 
 
 class _Facade(_types.ModuleType):
