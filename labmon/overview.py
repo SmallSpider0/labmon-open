@@ -3270,7 +3270,8 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
                 elif not isinstance(end, (int, float)):
                     continue
                 rows.append({"p": ln.get("project"), "n": j["name"], "lane": lab, "t0": j["t0"] - offset, "t1": end - offset, "g": g, "st": "run" if j.get("run") else "plan",
-                             **marks, **_occ_source(ln, project), **({"after": j["after"]} if not project and j.get("after") else {})})
+                             **marks, **_occ_source(ln, project), **({"after": j["after"]} if not project and j.get("after") else {}),
+                             **({"wait": j["wait"]} if not project and not j.get("run") and isinstance(j.get("wait"), list) and j["wait"] else {})})
         if rows or project is None:
             out[h["id"]] = rows
     if pools:
@@ -3296,6 +3297,8 @@ def _pool_occupancy(out, hosts, pools, names, include_cpu):
             placed = hid in cards and (cpu or valid_cards)
             row = {"p": p, "n": n, "lane": names.get((slot, v["root"], v["queue"])),
                    "t0": v["t0"], "t1": v["t1"], "g": g if placed else [], "st": "plan", "pool_plan": True, **_occ_est(v)}
+            if isinstance(v.get("wait"), list) and v["wait"]:
+                row["wait"] = v["wait"]
             if not placed and count is not None:
                 row["gpu_n"] = count
             out.setdefault(hid if placed else slot, []).append(row)

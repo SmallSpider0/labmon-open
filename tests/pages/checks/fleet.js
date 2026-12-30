@@ -3220,6 +3220,40 @@ module.exports = function register(ctx) {
     fire(C9HostOvr, "input", {dataset: {acnum: "grace_stop_min"}, value: "120"});
     ok(run(C9HostOvr, 'autoCheck().errs.some(e => e.includes("强续前优雅停不能大于温和自动续租窗口"))'), "grace_stop_min > auto_renew_h * 60 必须被前端 autoCheck 拦截");
   });
+
+  t("overview", "C-11 仅开启自动抢卡且无常驻托管续租/拉起时首页仍展示平台登录失效提示（双语）", () => {
+    const ovGrab = JSON.parse(JSON.stringify(OV));
+    ovGrab.fleet.ops.session = {state: "expired", logged_in: false, auto_relogin: false, relogin_state: "off", lost_why: "登录态已过期"};
+    ovGrab.fleet.ops.auto_renew = {enabled: false, pool_enabled: false, any_enabled: false, skip: {}, tried: {}};
+    ovGrab.fleet.ops.auto_recover = {enabled: false, skip: {}, tried: {}, cooldown: {}};
+    ovGrab.fleet.ops.grab = {counts: {waiting: 1, running: 0, paused: 0, attention: 0}, by_sid: {}};
+    const OG = ovCtx(ovGrab, RR, "#/");
+    run(OG, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
+    ok(run(OG, "sessionMeta()?.autoOn === true && sessionMeta()?.barOn === true"), "仅开自动抢卡且登录失效时应触发首页告警");
+    const hZh = el(OG, "view").innerHTML;
+    has(hZh, 'class="lanbar bad" id="sessbar"');
+    has(hZh, "自动抢卡已暂停");
+    // 英文无中文残留
+    run(OG, 'setLangPref("en"); render(true)');
+    const hEn = el(OG, "view").innerHTML;
+    has(hEn, "Auto-Grab paused");
+    // 仅运行中抢卡任务同样纳入
+    const ovGrabRun = JSON.parse(JSON.stringify(ovGrab));
+    ovGrabRun.fleet.ops.grab.counts = {waiting: 0, running: 1, paused: 0, attention: 0};
+    const OGR = ovCtx(ovGrabRun, RR, "#/");
+    run(OGR, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]};');
+    ok(run(OGR, "sessionMeta()?.autoOn === true && sessionMeta()?.autoLabel === '自动抢卡'"), "仅运行中抢卡任务也应纳入 autoOn");
+    // 普通用户绝不展示
+    const OGU = ovCtx(ovGrab, RR, "#/");
+    run(OGU, 'ME = {name: "amy", admin: false, ops: false, write: false}; render(true)');
+    ok(!el(OGU, "view").innerHTML.includes('id="sessbar"'), "普通用户不应展示平台登录告警");
+    // state=none 且仅开自动抢卡也必须提示
+    const ovGrabNone = JSON.parse(JSON.stringify(ovGrab));
+    ovGrabNone.fleet.ops.session = {state: "none", logged_in: false, auto_relogin: false, relogin_state: "off"};
+    const OGN = ovCtx(ovGrabNone, RR, "#/");
+    run(OGN, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]};');
+    ok(run(OGN, "sessionMeta()?.lost === true && sessionMeta()?.barOn === true"), "未登录且仅开自动抢卡时必须标 lost=true 并展示告警条");
+  });
 };
 
 function makeStandaloneHostsSetup(ctx) {

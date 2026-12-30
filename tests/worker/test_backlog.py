@@ -83,6 +83,26 @@ class PoolTimelineTest(UnitBase, SmallTest):
             placed = {(hid, r["n"], tuple(r["g"])) for hid in ids for r in occ[hid] if r.get("pool_plan")}
             self.assertEqual(placed, {(jobs["secret"]["host"], "secret", (0,)), (jobs["cpu"]["host"], "cpu", ())})
 
+    def test_plan_wait_visibility(self):
+        from labmon import overview as O, users
+        for shared in (True, False):
+            with self.subTest(shared=shared):
+                hs = self.entries([row("train", 10)], ("a",))
+                lane = hs[0]["status"]["plan"]["lanes"][0]
+                if not shared:
+                    lane.pop("shared")
+                job = lane["jobs"][0]
+                job["wait"] = [["private", "prepare"], ["other", "input"]]
+                snap = {"hosts": hs, "generated": T, "occ": O.occupancy(hs, [], T)}
+                admin, = users._overview_occ(snap, set(), {"a"}, T, detail={"a"})["a"]
+                self.assertEqual(bool(admin.get("pool_plan")), shared)
+                owner, = users._overview_occ(snap, {"private"}, {"a"}, T)["a"]
+                self.assertEqual(owner["wait"], [["private", "prepare"], [None, "他人任务"]])
+                other, = users._overview_occ(snap, set(), {"a"}, T)["a"]
+                self.assertTrue(other["other"])
+                self.assertNotIn("wait", other)
+                self.assertEqual(admin["wait"], [["private", "prepare"], ["other", "input"]])
+
     def test_slots_and_missing_target(self):
         from labmon import overview as O
         hs = self.entries([row("one", 10), row("two", 10)])

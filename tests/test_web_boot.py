@@ -235,6 +235,80 @@ async function main() {
     console.log(JSON.stringify({fetched, me: run(ctx, "ME"), id: run(ctx, "D && D.id"), hasBoot: Array.isArray(ctx.__LABMON_BOOT_SCRIPTS__), hasApp: ctx.document.getElementById("app").innerHTML.length > 0}));
     return;
   }
+  if (req.mode === "net_retry") {
+    const out = {};
+    // 1) 网络异常退避后成功恢复
+    let netCalls = 0;
+    const netDelays = [], netLoaded = [];
+    const ctxNet = loadBoot({
+      fetch: async u => {
+        netCalls++;
+        if (netCalls <= 4) throw new TypeError("net down");
+        return u === "api/me" ? mkResp(200, req.adminMe) : mkResp(200, req.adminSnap);
+      },
+    });
+    const timers1 = [];
+    const r1 = await ctxNet.loadOverviewBootstrap({
+      netRetryDelays: [10, 20, 40],
+      setTimeout: (fn, ms) => { netDelays.push(ms); timers1.push(fn); return timers1.length; },
+      clearTimeout: () => {},
+      loadScript: async s => { netLoaded.push(s); },
+    });
+    const retryHtml = ctxNet.document.getElementById("view").innerHTML;
+    timers1.shift()();
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+    const r2 = await ctxNet.__LABMON_BOOT_PROMISE__;
+    timers1.shift()();
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+    const r3 = await ctxNet.__LABMON_BOOT_PROMISE__;
+    out.netRecovered = {r1, r2, r3, netDelays, retryHtml, ready: !!ctxNet.__LABMON_BOOT_READY__, loaded: netLoaded.length};
+
+    // 2) 502/504 退避耗尽回退错误页，403/404/500 不自动重试
+    const gwDelays = [];
+    const ctxGw = loadBoot({fetch: async () => mkResp(502, {error: "bad gw"})});
+    const gwTimers = [];
+    const gw1 = await ctxGw.loadOverviewBootstrap({
+      netRetryDelays: [5, 10],
+      setTimeout: (fn, ms) => { gwDelays.push(ms); gwTimers.push(fn); return gwTimers.length; },
+      clearTimeout: () => {},
+      loadScript: async () => {},
+    });
+    gwTimers.shift()();
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+    const gw2 = await ctxGw.__LABMON_BOOT_PROMISE__;
+    gwTimers.shift()();
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+    const gw3 = await ctxGw.__LABMON_BOOT_PROMISE__;
+    out.gwExhausted = {gw1, gw2, gw3, gwDelays, html: ctxGw.document.getElementById("view").innerHTML};
+
+    const nonRetry = {};
+    for (const st of [403, 404, 500]) {
+      let scheduled = 0;
+      const c = loadBoot({mode: "project", path: "/p/proj-a/", fetch: async u => u === "../../api/me" ? mkResp(200, req.userMe) : mkResp(st, {error: "e"})});
+      const r = await c.loadProjectBootstrap({netRetryDelays: [5, 10], setTimeout: () => { scheduled++; return 1; }, clearTimeout: () => {}, loadScript: async () => {}});
+      nonRetry[String(st)] = {r, scheduled};
+    }
+    out.nonRetry = nonRetry;
+
+    // 3) 页面离开取消待发重试
+    let cleared = 0, fired = 0;
+    const ctxAb = loadBoot({fetch: async () => { throw new TypeError("net down"); }});
+    const abR = await ctxAb.loadOverviewBootstrap({
+      netRetryDelays: [50],
+      setTimeout: fn => { ctxAb.__abFn = fn; return 77; },
+      clearTimeout: id => { if (id === 77) cleared++; },
+      loadScript: async () => {},
+    });
+    ctxAb.__LABMON_BOOT_ABORT__();
+    if (ctxAb.__abFn) { ctxAb.__abFn(); fired++; }
+    out.aborted = {abR, cleared, fired};
+    console.log(JSON.stringify(out));
+    return;
+  }
   throw new Error("unknown mode: " + req.mode);
 }
 main().catch(e => { console.error(e.stack || e); process.exit(1); });
@@ -288,6 +362,25 @@ class WebBootTest(LargeTest):
         self.assertTrue(got["ready"])
         self.assertEqual(got["me"], "boss")
         self.assertEqual(len(got["loaded"]), 4)
+
+    def test_transient_network_and_gateway_errors_retry_with_backoff(self):
+        got = self._run_probe("net_retry")
+        net = got["netRecovered"]
+        self.assertEqual(net["r1"], {"status": "retrying", "reason": "network", "httpStatus": 0, "attempt": 1, "nextRetryMs": 10})
+        self.assertEqual(net["r2"]["attempt"], 2)
+        self.assertEqual(net["r3"]["status"], "ok")
+        self.assertEqual(net["netDelays"], [10, 20])
+        self.assertIn("自动重试（1/3）", net["retryHtml"])
+        self.assertTrue(net["ready"])
+        self.assertEqual(net["loaded"], 4)
+        gw = got["gwExhausted"]
+        self.assertEqual(gw["gwDelays"], [5, 10])
+        self.assertEqual(gw["gw3"], {"status": "error", "reason": "http", "httpStatus": 502})
+        self.assertIn("HTTP 502", gw["html"])
+        for st in ("403", "404", "500"):
+            self.assertEqual(got["nonRetry"][st]["scheduled"], 0, st)
+        self.assertEqual(got["aborted"]["abR"]["status"], "retrying")
+        self.assertEqual(got["aborted"]["cleared"], 1)
 
     def test_identity_mismatch_retries_once_then_blocks(self):
         got = self._run_probe("mismatch")

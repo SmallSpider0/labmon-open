@@ -10,15 +10,27 @@
     not_found: "Project not found. It may have been deleted.",
     back_home: "Back to overview",
     net_err: "Unable to reach the board right now. Please retry.",
+    net_retrying: "Connection interrupted. Retrying automatically ({n}/{max})…",
     http_err: "Failed to load initial data",
     script_err: "Failed to load page scripts. Please reload.",
     retry: "Retry",
     reload: "Reload",
   };
 
+  var BOOT_NET_DELAYS = [1000, 2000, 4000];
   var bootTimer = 0;
   var bootClearTimer = null;
   var bootState = {busy: false, done: false, redirected: false, aborted: false, promise: null};
+
+  function isTransientBootStatus(status) {
+    return status === 502 || status === 504;
+  }
+
+  function formatBootText(key, lang, vars) {
+    var s = bootText(key, lang);
+    if (!vars) return s;
+    return s.replace(/\{(\w+)\}/g, function (_, k) { return Object.prototype.hasOwnProperty.call(vars, k) ? String(vars[k]) : "{" + k + "}"; });
+  }
 
   function bootMode(override) {
     var m = override || root.__LABMON_BOOT_MODE__ || "overview";
@@ -167,6 +179,8 @@
     var setTimer = o.setTimeout || root.setTimeout;
     var clearTimer = o.clearTimeout || root.clearTimeout;
     var retryDelayMs = typeof o.retryDelayMs === "number" ? o.retryDelayMs : 5000;
+    var netRetryDelays = Array.isArray(o.netRetryDelays) ? o.netRetryDelays : BOOT_NET_DELAYS;
+    var netAttempt = typeof o.retryAttempt === "number" && o.retryAttempt >= 0 ? o.retryAttempt : 0;
     var doc = o.document || root.document;
     var viewId = isProject ? "app" : "view";
     var viewEl = Object.prototype.hasOwnProperty.call(o, "viewEl")
@@ -182,7 +196,21 @@
 
     cancelBootTimer();
     bootClearTimer = clearTimer;
-    var triggerRetry = function () { return loadPageBootstrap({...o, mode: mode, retry: true}); };
+    var triggerRetry = function () { return loadPageBootstrap({...o, mode: mode, retry: true, retryAttempt: 0}); };
+    var scheduleNetRetry = function (reason, httpStatus) {
+      if (netAttempt >= netRetryDelays.length || typeof setTimer !== "function" || bootAborted()) return null;
+      var delay = Number(netRetryDelays[netAttempt]);
+      if (!Number.isFinite(delay) || delay < 0) return null;
+      var nextAttempt = netAttempt + 1;
+      renderPanel(viewEl, formatBootText("net_retrying", lang, {n: nextAttempt, max: netRetryDelays.length}), bootText("retry", lang), triggerRetry);
+      bootTimer = setTimer(function () {
+        bootTimer = 0;
+        if (bootAborted()) return;
+        void loadPageBootstrap({...o, mode: mode, retry: true, retryAttempt: nextAttempt});
+      }, delay);
+      if (bootTimer && typeof bootTimer.unref === "function") bootTimer.unref();
+      return {status: "retrying", reason: reason, httpStatus: httpStatus, attempt: nextAttempt, nextRetryMs: delay};
+    };
     var triggerReload = function () {
       if (root.location && typeof root.location.reload === "function") root.location.reload();
       else void triggerRetry();
@@ -211,6 +239,8 @@
             res = await fetchBootPair(fetchFn, meUrl, snapUrl);
           } catch (e) {
             if (bootAborted()) return {status: "aborted"};
+            var retryingNet = scheduleNetRetry("network", 0);
+            if (retryingNet) return retryingNet;
             renderPanel(viewEl, bootText("net_err", lang), bootText("retry", lang), triggerRetry);
             return {status: "error", reason: "network"};
           }
@@ -233,6 +263,10 @@
           }
           if (!res.me.ok || !res.snap.ok) {
             var bad = !res.me.ok ? res.me : res.snap;
+            if (!bad.badJson && isTransientBootStatus(bad.status)) {
+              var retryingHttp = scheduleNetRetry("http", bad.status);
+              if (retryingHttp) return retryingHttp;
+            }
             var msg = bad.badJson ? bootText("http_err", lang) : bootText("http_err", lang) + " (HTTP " + bad.status + ")";
             renderPanel(viewEl, msg, bootText("retry", lang), triggerRetry);
             return {status: "error", reason: bad.badJson ? "bad_json" : "http", httpStatus: bad.status};

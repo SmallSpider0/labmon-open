@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "total": 700,
+  "total": 703,
   "groups": {
     "announcements": {"domain": "全站公告横幅与管理抽屉", "count": 9},
     "archive": {"domain": "项目归档、恢复与侧栏入口", "count": 6},
@@ -16,17 +16,17 @@
     "home": {"domain": "总览时间线模型、复用与单轮 KPI 去重", "count": 3},
     "host": {"domain": "个人主机 CPU 配额、无卡中性态与徽章", "count": 1},
     "joint": {"domain": "同盘多算力池联合认领与去重展示", "count": 14},
-    "maintenance": {"domain": "运维代操作入口、三步抽屉与追踪", "count": 8},
+    "maintenance": {"domain": "运维代操作入口、三步抽屉与追踪", "count": 9},
     "manage": {"domain": "项目管理抽屉、登记分组与配置", "count": 19},
     "mobile": {"domain": "窄屏防溢出、表格卡片化与导航", "count": 19},
-    "overview": {"domain": "工作台路由、抽屉与总览业务回归", "count": 298},
+    "overview": {"domain": "工作台路由、抽屉与总览业务回归", "count": 299},
     "per_host": {"domain": "清单单机并发上限提示与调并发", "count": 3},
     "pool_limit": {"domain": "共有池单格任务时长上限与四态徽标", "count": 4},
     "project": {"domain": "项目页区块、KPI、任务表与刷新", "count": 104},
     "reg": {"domain": "队列登记搬迁、移除与接回旧项目", "count": 9},
     "sparse": {"domain": "字段大量缺省与离线/空态降级", "count": 12},
     "syntax": {"domain": "脚本编译语法与单脚本标签约束", "count": 5},
-    "timeline": {"domain": "双页时间线缩放、滞回与增量性能", "count": 65}
+    "timeline": {"domain": "双页时间线缩放、滞回与增量性能", "count": 66}
   },
   "tests": [
     {"id": "announcements:1fd58dcb51", "g": "announcements", "n": "关闭后自动提位与跨账号本地隐藏严格隔离"},
@@ -191,6 +191,7 @@
     {"id": "maintenance:8a36e22a26", "g": "maintenance", "n": "英文界面下菜单、抽屉回执、时间线标记与记录页无中文残留"},
     {"id": "maintenance:3f446fc4db", "g": "maintenance", "n": "顶栏入口门禁：仅内网 maintenance_retry 他人活跃项目收敛为更多菜单，其余场景严格隐藏"},
     {"id": "maintenance:740764bde9", "g": "maintenance", "n": "项目时间线单点标记不按主机重复绘制，记录页复用 evk_project_maintenance 且不合并不同操作"},
+    {"id": "maintenance:9dfa8c913c", "g": "maintenance", "n": "不确定态自动按 operationId 只读轮询直至终态、遇 404 停手且严禁重发写请求，关抽屉取消定时器"},
     {"id": "manage:d8ea26c2dc", "g": "manage", "n": "#1241 项目配置里程碑升级为共用可拖动时间轴（points 模式拖拽改日期保留时刻、键盘微调、点空白新增与只读拦截）"},
     {"id": "manage:8d6d1e5bf6", "g": "manage", "n": "#1664 A→B 切页顶栏不串 A 状态，A 保存配置切 B 不串回执且不误采 B"},
     {"id": "manage:0d3f589de6", "g": "manage", "n": "主机与队列：对不上车道时在用主机按 worker 状态数（todo 里这条清单还会跑的、running）；没有登记数据、没有登记时各有说明"},
@@ -527,6 +528,7 @@
     {"id": "overview:c338c563d7", "g": "overview", "n": "逐卡显存归属项目页与 XSS 转义：pid=null 不写 PID null、unknown 不计入告警台数（#1443 PR 3b）"},
     {"id": "overview:769478ce4c", "g": "overview", "n": "问题报告可在记录页逐条查看，现象和多行证据转义，分类徽标、处置回执与管理员弹窗隔离正确"},
     {"id": "overview:a4362e6b6f", "g": "overview", "n": "顶栏：更新时刻 = tsMD + tsHM 两段（窄屏只留时分）"},
+    {"id": "overview:427c13235f", "g": "overview", "n": "C-11 仅开启自动抢卡且无常驻托管续租/拉起时首页仍展示平台登录失效提示（双语）"},
     {"id": "per_host:9aa1358453", "g": "per_host", "n": "common.js 唯一 helper 格式化、校验、能力判定与缺字段语义"},
     {"id": "per_host:080c6c33c3", "g": "per_host", "n": "独立项目页车道分离展示、顶栏悬停、info 等待原因与英文零汉字"},
     {"id": "per_host:93563e6f43", "g": "per_host", "n": "项目页管理抽屉：展示分离、调并发浮窗契约、能力提示与回执更新"},
@@ -728,6 +730,7 @@
     {"id": "timeline:65f3e1a9ba", "g": "timeline", "n": "长尾：再加一个两天后才跑的排队任务，近景不跟着拉宽"},
     {"id": "timeline:ab8cf1715c", "g": "timeline", "n": "页面一直开着、拖过或缩放过：宽度不变、随现在平移，现在线停在原来的屏幕位置；两页同一处"},
     {"id": "timeline:8f30cefff0", "g": "timeline", "n": "页面一直开着、选着预设：每轮刷新按新的现在定视图，现在线位置不变"},
-    {"id": "timeline:6ba7b30d9e", "g": "timeline", "n": "项目页高并行短任务：近景按内容放大，最晚结束落在视图 60%–95%，现在线在左起 1/3"}
+    {"id": "timeline:6ba7b30d9e", "g": "timeline", "n": "项目页高并行短任务：近景按内容放大，最晚结束落在视图 60%–95%，现在线在左起 1/3"},
+    {"id": "timeline:ae74aa6234", "g": "timeline", "n": "总览时间线 wait 悬停展示上游主机/任务与预计解锁时间，脱敏依赖不泄露，occItemEq 比较 wait"}
   ]
 }

@@ -1850,6 +1850,7 @@
   "maint_drw_submit_need_confirm": "请先勾选确认",
   "maint_drw_step3_title": "第 3 步 · 执行回执",
   "maint_drw_uncertain_warn": "结果暂未确定，请先核对任务状态与输出，勿重复提交。下方仅允许按原操作编号查询当前状态。",
+  "maint_drw_uncertain_polling": "结果暂未确定，正在自动按原操作编号查询（{n}/{max}），请勿重复提交。",
   "maint_drw_status_btn": "查询当前状态",
   "maint_drw_status_busy": "正在查询…",
   "maint_drw_status_missing": "未查到该操作记录，仍须先核对任务与输出，勿重复提交。",

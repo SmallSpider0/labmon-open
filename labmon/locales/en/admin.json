@@ -1850,6 +1850,7 @@
   "maint_drw_submit_need_confirm": "Check the confirmation box first",
   "maint_drw_step3_title": "Step 3 · Receipt",
   "maint_drw_uncertain_warn": "Outcome is unconfirmed. Verify the job status and output first and do not resubmit. Only status lookup by the original operation ID is allowed below.",
+  "maint_drw_uncertain_polling": "Outcome is unconfirmed. Checking status automatically by operation ID ({n}/{max}). Do not resubmit.",
   "maint_drw_status_btn": "Check current status",
   "maint_drw_status_busy": "Checking…",
   "maint_drw_status_missing": "Operation record not found. Still verify the job and output first and do not resubmit.",
