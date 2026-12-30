@@ -200,6 +200,13 @@ def _cap_sub(code):
     return None
 
 
+def _add_cap(counts, code):
+    """逐机累计实际试放及等价重放的容量等待。"""
+    sub = _cap_sub(code)
+    if sub:
+        counts[sub] = counts.get(sub, 0) + 1
+
+
 def uwin_stale_card_cap(uwin_samples, init_jobs, now, recent_end=None):
     """判定处于 ufull 吃满态的卡是否属于「前任重任务刚退出的 uwin 滑窗残影」（#877）：
     卡上无在跑非占位 GPU 任务，或 uwin 近 UTIL_WIN_S 存在早于参考分界时刻 ref_t

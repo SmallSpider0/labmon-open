@@ -1,9 +1,9 @@
 """推演：单机事件模拟、阻塞归因与依赖推进。"""
 import bisect
-import heapq
 import math
 from . import common as _C
 from . import forecast_frontier as _F
+from .forecast_wake import VersionedEvents
 from . import crash as _CR
 from . import pure as _P
 from . import runtime as _RT
@@ -132,11 +132,11 @@ class _DepWindows:
 
     def __init__(self, lanes, now, ends, dead, dset):
         self.t, self.ends, self.dead, self.dset = now, ends, dead, dset
-        self.lanes, self.downstream, self.events = {}, {}, []
+        self.lanes, self.downstream, self.timeline = {}, {}, VersionedEvents()
+        self.events = self.timeline.heap
         self.index = _F.DepBarrierIndex() if _F.FORECAST_FRONTIER else None
         if self.index:
             self.downstream = self.index.downstream
-        self.seq = 0
         self.wake = None
         # 本轮待排上游只能由本轮放行写入完成时间，不能沿用上轮的排期。
         for q in lanes:
@@ -173,7 +173,7 @@ class _DepWindows:
                 continue
             key = edge[:2]
             if key not in self.downstream and self.ends.get(key) is not None:
-                self._event(key, self.ends[key])
+                self.timeline.set(key, self.ends[key])
             self.downstream.setdefault(key, []).append((target, edge) if shared else target)
             count += 1
         return met, count
@@ -210,19 +210,14 @@ class _DepWindows:
             return _DP.dep_end(lane.dk[i], since, self.ends, self.dead)
         return max(since, lane.met[i])
 
-    def _event(self, key, end):
-        self.seq += 1
-        heapq.heappush(self.events, (end, self.seq, key))
-
     def set_end(self, key, end):
         self.ends[key] = end
-        if key in self.downstream and end is not None:
-            self._event(key, end)
+        if key in self.downstream:
+            self.timeline.set(key, end)
 
     def advance(self, t):
         self.t = t
-        while self.events and self.events[0][0] <= t:
-            at, _, key = heapq.heappop(self.events)
+        for at, key in self.timeline.due(t):
             if self.ends.get(key) != at:
                 continue
             if self.index:

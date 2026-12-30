@@ -5,6 +5,7 @@ import heapq
 import re
 from . import common as _C
 from . import forecast_frontier as _F
+from . import forecast_wake as _W
 from . import crash as _CR
 from . import pure as _P
 from . import plan_view as _PV
@@ -13,7 +14,7 @@ from . import queue as _Q
 from . import deps as _DP
 from . import sched as _S
 from .forecast_base import (
-    FLUID_ENABLED, RESERVE_REUSE, STICKY_FAR_S, _apply_sim_gates, _cap_sub, _check_budget, _dyn_wpar_allowed, _iint, _near_place,
+    FLUID_ENABLED, RESERVE_REUSE, STICKY_FAR_S, _apply_sim_gates, _add_cap, _check_budget, _dyn_wpar_allowed, _iint, _near_place,
     _forecast_work, _priv_lanes, _refresh_parallel, _soft_expired, _sticky_release,
 )
 from .forecast_rate import (
@@ -399,6 +400,8 @@ class _BacklogRunner:
         self.dset = _sim_dead_deps([dict(L, jobs=L["_priv_dep_rows"]) if L.get("_priv_dep_rows") else L for L in all_lists], self.ends, dead, dead_deps)
         self.has_repairs = any(v.repairs for v in self.H.values())
         self._init_lanes(all_lists, init_holds)
+        self.wake_book = _W.WakeBook(self) if _W.FORECAST_WAKE_INDEX and self.exact else None
+        self.deps.timeline.work = self.work
         self._bind_own_runs()
         # 先绑定在跑任务，再按车道逐机恢复候选资格，单机暂停不能拖慢同池其他主机。
         self.resume = []
@@ -459,7 +462,7 @@ class _BacklogRunner:
             for row in v.get("plan_runs") or ():
                 if isinstance(row, (list, tuple)) and len(row) >= 4 and row[0] and row[1] and row[1] > 0:
                     book.add_run(row, future=True)
-        self.H = {h: _RoomHost(v, drop_book=h in has_priv) for h, v in views.items() if v}
+        self.H = {h: _RoomHost(v, drop_book=h in has_priv, work=self.work) for h, v in views.items() if v}
         need_cache = {}
         for h, room in self.H.items():
             for card in room.S["cards"]:
@@ -573,6 +576,8 @@ class _BacklogRunner:
             for raw_i, jidx in V.own_index.items():
                 y = V.own[jidx]
                 y["_own_i"] = (h_id, raw_i)
+                if V.versions:
+                    V.versions.track(y, now)
                 if y.get("_run_ref") is not None or (V.nrun is not None and jidx >= V.nrun):
                     continue
                 pr_y, nm = y.get("project"), y.get("name")
@@ -611,6 +616,8 @@ class _BacklogRunner:
         def _upd(y, new_t1, new_vrel_t):
             nonlocal cleared
             _ps_apply_t1(y, new_t1, new_vrel_t, self.deps.set_end, ends_at=V.ends_at)
+            if V.versions:
+                V.versions.retime(y, new_t1, new_vrel_t)
             if self.live_out is not None and y.get("_own_i") is not None:
                 lk_o = y["_own_i"]
                 prev_l = self.live_out.get(lk_o)
@@ -697,27 +704,7 @@ class _BacklogRunner:
             s["why"] = _P.per_host_wait(limit, min(used[h] for h in hosts))
         return available
 
-    def _try_fit(self, best, x, t, barriers, res_hosts, pref, scope, **options):
-        """只有逐机必然命中原失败缓存才跳过试放。仍逐行选举预约、记录等待。"""
-        s, i = best["s"], best["i"]
-        hosts = s["hosts"] if scope is None else scope
-        key = proof = None
-        if (self.exact and not barriers and not self.has_repairs and not pref and not options.get("dyn_cands") and x["ngpu"] and not x["hold"]
-                and not x.get("per_host") and not x.get("gpar") and x.get("wpar_lim") is None
-                and not any(self.H[h].reserved for h in hosts)):
-            key = (best["lkey"], i, tuple(hosts))
-            old = self.failures.get(key)
-            if old and all(v.ver == m[0] and t < m[1] and v.memo.get(mk) is m for _, v, mk, m in old):
-                if res_hosts is not None:
-                    res_hosts.update((h, None) for h, _, _, m in old if m[2])
-                return None
-            proof = []
-        end = max(t, best["d"]) if x["hold"] and best["dk"] else None
-        got = self._fit(s, x, t, s["sk"][i], end, barriers=barriers or None, res_hosts=res_hosts,
-                        pref=pref, scope=scope, proof=proof, **options)
-        if got is None and key is not None and proof and all(m is not None for _, _, _, m in proof):
-            self.failures[key] = proof
-        return got
+    _try_fit = _W.try_fit
 
     def _fit(self, s, x, t, k, end=None, barriers=None, res_hosts=None, bar_hits=None, bar_own=None, dyn_cands=None, yielded=None, pref=None, scope=None, proof=None):
         """x 此刻在哪台、哪几张卡放得下（经 _RoomHost.place 问准入核心 place，带单点屏障回填与纯 CPU 动态让核校验，#921）。"""
@@ -801,7 +788,9 @@ class _BacklogRunner:
             mk = (k, V.skip(x), ug_h, al_m) if xh is x else (k, V.skip(x), ug_h, al_m, xh.get("dur"), xh.get("cut"))
             m = V.memo.get(mk) if not V.repairs and not V.reserved else None
             blocked = b is not None and _S.barrier_blocks(xh, t, b[0])
-            if m and m[0] == V.ver and t < m[1]:
+            hit = _W.memo_hit(V, m, t)
+            audit = hit and _W.needs_audit(self.wake_book, b, res_hosts, dyn_cands, pref)
+            if m and hit and not audit:
                 if proof is not None:
                     proof.append((h, V, mk, m))
                 if yielded is not None and dyn > 0 and not m[2] and m[3] in _C.CPU_CODES:
@@ -820,6 +809,8 @@ class _BacklogRunner:
                           exact=self.exact)
             if got is not None and not blocked:
                 return (h, V) + got
+            if audit:  # 复核仍失败，原 memo 命中不重复计等待。
+                return None
             if b is not None and (got is not None or V.code == "bar_ps"):
                 if bar_hits is not None:
                     bar_hits.add(b[1])
@@ -831,7 +822,7 @@ class _BacklogRunner:
             if V.firm and not hold and not V.reserved:
                 V.memo[mk] = (V.ver, V.until(t), V.res, V.code)
             if proof is not None:
-                proof.append((h, V, mk, V.memo.get(mk) if V.firm and not hold else None))
+                proof.append((h, V, mk, _W.failure(V, xh, t, mk, hold)))
             if yielded is not None and dyn > 0 and not V.res and V.code in _C.CPU_CODES:
                 yielded[0] = True
             if res_hosts is not None and V.res and not blocked:
@@ -841,9 +832,7 @@ class _BacklogRunner:
                 if V.code == "cut":
                     try_cut.add(h)
                 else:
-                    sub = _cap_sub(V.code)
-                    if sub:
-                        try_caps[sub] = try_caps.get(sub, 0) + 1
+                    _add_cap(try_caps, V.code)
         got = _S.select_placement(hosts, probe)
         if got is not None:
             if self.exact and pref and not x.get("hold"):
@@ -1145,6 +1134,8 @@ class _BacklogRunner:
 
     def _advance_hosts(self, pt_ev, t, push):
         for h_id, V in self.H.items() if pt_ev is not None and t > pt_ev else ():
+            if V.versions and not V.versions.advance(t) and not (self.wake_book and self.wake_book.audit):
+                continue
             own_act, act_all, dirty, own_ch = self._release_host(V, pt_ev, t)
             self._init_own_ps(h_id, V, own_act, act_all, pt_ev, t, push)
             if own_ch:
@@ -1169,6 +1160,9 @@ class _BacklogRunner:
         if pt_ev is not None:
             self.prev_t = t
         # 所有主机完成调速后再恢复容量，首轮也要处理。
+        self._restore_capacity(t)
+
+    def _restore_capacity(self, t):
         for h_id, V in self.H.items():
             changed = V.ext_t is not None and t >= V.ext_t and V.apply_ext_reg(t)
             if V.renew_resume and t >= V.renew_resume:
@@ -1178,6 +1172,8 @@ class _BacklogRunner:
                 V.memo.clear()
                 changed = True
             if changed:
+                if V.versions:
+                    V.versions.change(_W.EXTERNAL | _W.RESUME)
                 self.rmemo.pop(h_id, None)
 
     def _tick_advance(self, t, push):
@@ -1207,6 +1203,8 @@ class _BacklogRunner:
         yj["_ea_i"] = len(V.ends_at)
         V.jobs.append(yj)
         V.ends_at.append(t1)
+        if V.versions:
+            V.versions.track(yj)
         V.ver += 1
         for ts_p in [t1] + [ev[0] for ev in rc]:
             push(ts_p)
@@ -2043,6 +2041,8 @@ class _BacklogRunner:
 
     def run(self):
         tick = self._main_tick if self.marks is not None else self._tick
+        if self.wake_book:
+            tick = self.wake_book.clock(self, tick)
         _P.event_clock(self.now, tick, self.ev, self.now + self.horizon)
         return self._build_result()
 
