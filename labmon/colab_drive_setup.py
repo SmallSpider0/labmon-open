@@ -36,7 +36,7 @@ def config_path(pid):
 
 def scan_binding(root):
     """手工 sync 只有根名。仅在本机池配置唯一匹配时交给配额入口复核身份和目录。"""
-    from .colab_pool.model import is_colab_pool_id
+    from .colab_pool.ownership import is_colab_pool_id
     matches = []
     for path in config_path("").parent.glob("*.json"):
         cfg = load_json(path, {})

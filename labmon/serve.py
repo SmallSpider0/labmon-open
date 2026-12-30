@@ -145,7 +145,7 @@ from . import link as LK
 from . import announcements as AN
 from . import maint as MT
 from . import colabpool as CLP
-from .colab_pool import pool_cache
+from .colab_pool import budgets, pool_cache, views
 from . import drive_oauth as DO
 from . import overview as O
 from . import platform as PF
@@ -298,7 +298,7 @@ def _overview_cache_parts(who: U.Ident, snap_sig: tuple[int, int, int], projects
     sd, hf = state_dir(), hosts_file()
     lkey = (str(sd), str(hf), who.name, who.role, who.lang, who.view_scope)
     pools = CLP.viewer_pools_sig(who)
-    colab = EP.colab_sig(who.name, pools=pools)
+    colab = views.colab_sig(who.name, pools=pools)
     # 个人旧文件、临时机归属影响可见性。余额、指标及事件代次仅供展示片段复核。
     legacy = colab[1][2:] if colab[0] in ("pool", "hosts") else colab
     pool_scope, instances = U.overview_pool_scope(who)
@@ -2844,7 +2844,7 @@ class Handler(BaseHTTPRequestHandler):
             out["push_configured"] = bool(out["push"].get("set"))
         else:                                          # 非浏览器会话仅透出只读布尔值，绝不暴露推送密钥或地址（#1213）
             out["push_configured"] = bool(S.push_view(who.name).get("set"))
-        out["colab"] = EP.get_colab(who.name)          # 个人 Colab 额度状态（#281，仅本人可见）
+        out["colab"] = budgets.get_colab(who.name)          # 个人 Colab 额度状态（#281，仅本人可见）
         out["ephemeral_urls"] = list(self.board.ephemeral_urls)   # 可选海外推模式边缘入口（#435，不含凭据）
         b_urls = self._board_urls_info()
         out["has_ca"] = b_urls["has_ca"]                          # 是否配置了内网自签 CA 公钥（#477，不含路径）
@@ -2962,7 +2962,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(200, data, mime, cache="private, max-age=86400", extra=av_extra, etag=True, etag_val=tag)
 
     def _get_ephemeral_colab(self, who: U.Ident, path: str) -> None:
-        return self._json(200, EP.get_colab(who.name))
+        return self._json(200, budgets.get_colab(who.name))
 
     def _get_google_email(self, who, path):
         return self._json(200, U.get_google_email(who.name), cache="private, no-store")
@@ -4409,7 +4409,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _api_ephemeral_colab(self, act: str, body: dict, who: U.Ident) -> None:
         wake: list[str] = []
-        colab = EP.save_colab(who.name, body, wake=wake)
+        colab = budgets.save_colab(who.name, body, wake=wake)
         if wake:
             for pid in dict.fromkeys(wake):
                 if p := self.board.projects.get(pid):

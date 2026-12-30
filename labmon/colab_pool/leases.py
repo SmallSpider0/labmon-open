@@ -35,13 +35,14 @@ from .attempts import (
 from .billing import (
     record_compute_end, _effective_job_limits, _pool_defaults_in_conn, _reserve_cu_check_in_conn, _resolve_effective_cu_rate,
 )
+from .ownership import is_colab_pool_id
 from .model import (
     GRAB_TERMINAL, stop_kind, effective_idle_release_s,
     _pool_effective_targets, _session_matches_targets, job_targets, queued_targets, _grab_already_delivered, _is_cpu_only_hints, INFLIGHT_GRAB_STATES,
     slot_resources, card_slots, slot_items, remove_cleaned_slot, _card_submitter, ColabPoolError, GRAB_LAUNCH_GRACE_S, _ACCEL_CANON, _json_dumps, _json_loads_dict, _mapping_or_empty,
     _new_host_id_for_session, _norm_colab_grab, _provider_row,
     _queue_cancel_in_tx, _queue_outbox_in_tx, _record_processed_op, _save_grab_in_tx, canonical_pool_id,
-    colab_pool_owner, is_colab_pool_id, lease_work_dir, is_pool_owned_session,
+    colab_pool_owner, lease_work_dir, is_pool_owned_session,
 )
 from .pools import _POOL_SELECT, _is_member_in_conn, _pool_grab, _require_member_in_tx, ensure_migrated
 from .guard import (

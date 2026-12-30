@@ -15,6 +15,7 @@ JS = "labmon/overview_js/"
 COLAB = JS + "colab.js"
 COMMON = "labmon/common.js"
 MODEL = "labmon/colab_pool/model.py"
+OWNERSHIP = "labmon/colab_pool/ownership.py"
 USERS = "labmon/users.py"
 LEASE = "labmon/lease.py"
 STORAGE = "labmon/storage.py"
@@ -29,6 +30,7 @@ class Rule:
     func: str
     consumers: tuple[tuple[str, str], ...] = ()
     companion: str = ""
+    companion_file: str = ""
     implementations: tuple[str, ...] = ()
 
     @property
@@ -55,8 +57,8 @@ RULES = (
         (LEASE, "recent_primary"), (LEASE, "flag"), (LEASE, "text"), (USERS, "view")), "need"),
     Rule("OPS", "平台操作权限", 146, USERS, "can_ops", ((USERS, "listing"),)),
     Rule("TARGET", "Colab 目标档位与规格", 228, MODEL, "normalize_colab_targets", (
-        (MODEL, "COLAB_ACCEL_SPECS"), (MODEL, "colab_tier_key"),
-        ("labmon/colab_host.py", "build_colab_new_argv")), "COLAB_ACCEL_SPECS"),
+        (OWNERSHIP, "COLAB_ACCEL_SPECS"), (MODEL, "colab_tier_key"),
+        ("labmon/colab_host.py", "build_colab_new_argv")), "COLAB_ACCEL_SPECS", OWNERSHIP),
     Rule("ENDED_VIEW", "已结束实例可见范围", 180, USERS, "_ended_view", (
         ("labmon/colab_pool/drive_plan.py", "attach_history"),)),
     Rule("FENCE", "个人目录围栏", 193, STORAGE, "project_dirs", companion="project_fence", implementations=("_expand_user_prefix", "project_dirs.prefix", "_inside")),
@@ -249,9 +251,9 @@ def _assigned(node):
 
 @cache
 def _accelerators():
-    if not (ROOT / MODEL).is_file():
+    if not (ROOT / OWNERSHIP).is_file():
         return frozenset()
-    for node in SCAN.parse_ast(ROOT, MODEL).body:
+    for node in SCAN.parse_ast(ROOT, OWNERSHIP).body:
         if _assigned(node) == "COLAB_ACCEL_SPECS" and isinstance(node.value, ast.Dict):
             return frozenset(filter(None, map(_literal, node.value.keys)))
     return frozenset()
@@ -352,9 +354,9 @@ class SingleSourceContractTest(SmallTest):
             with self.subTest(rule=rule.id):
                 self.assertIn(rule.file, definitions)
                 row = next((s for s in rows if s.startswith(f"| {rule.row} |")), "")
-                for name in (rule.func, rule.companion):
+                for rel, name in ((rule.file, rule.func), (rule.companion_file or rule.file, rule.companion)):
                     if name:
-                        self.assertEqual(definitions[rule.file].count(name), 1, f"{rule.file} 缺少或重复定义 {name}")
+                        self.assertEqual(definitions[rel].count(name), 1, f"{rel} 缺少或重复定义 {name}")
                         self.assertIn(name, row)
         # need 只调用公开入口，不给它任何底层字段豁免。核实写门自身仍有拒绝分支。
         need = next(n for n in SCAN.parse_ast(ROOT, LEASE).body if isinstance(n, ast.FunctionDef) and n.name == "need")

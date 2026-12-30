@@ -25,6 +25,7 @@ from . import disk as DK
 from . import util
 from .util import clip_line as _clip_line
 from . import ephemeral as EP
+from .colab_pool import budgets
 from . import fleet as F
 from . import i18n
 from . import joint as JT
@@ -1532,9 +1533,30 @@ def _lane_state(ln: dict) -> str:
     return "；".join(p for p in parts if p)
 
 
+def colab_budget_text(b: dict, t: float) -> str:
+    """格式化状态命令的余额、同步时刻、速率和预计剩余时长。"""
+    if b.get("balance") is None:
+        return "还没同步过余额（本机跑 labmon colab sync）"
+    upd = b.get("updated")
+    s = f"剩 {b['balance']:g} CU" + (f"（{fmt_time(upd)} 同步，{fmt_dur(max(0.0, t - upd))}前）" if upd else "")
+    s += f"，速率 {b['rate']:g} CU/hr" if b.get("rate") else "，此刻没在计费"
+    if b.get("until") is not None:
+        left = b["until"] - t
+        s += f"，约还能撑 {fmt_dur(left)}（到 {fmt_time(b['until'])}）" if left > 0 else "，已经撑不住了"
+        if b.get("waste"):
+            s += f"，其间约 {b['waste']:g} CU 来不及用就到期"
+    nl = b.get("next_lot")
+    if nl:
+        tag = "（手填）" if nl["pre"] else ""
+        approx = "" if nl.get("sub") else "约 "
+        exp_lbl = "重置" if nl.get("expiry_mode") == "monthly" else "到期"
+        s += f"；最近一批{approx}{nl['cu']:g} CU {nl['exp_date']} {exp_lbl}{tag}"
+    return s
+
+
 def _colab_budget_lines(o: Out, b: dict, now: float) -> None:
     """labmon status 的「Colab 额度」段（#700）：余额、速率与续航一行，排队估计、过时、撑不到在跑任务结束与 Drive 各一行。"""
-    o.p("Colab 额度：" + EP.colab_budget_text(b, now))
+    o.p("Colab 额度：" + colab_budget_text(b, now))
     unk = b["queued_unknown"]
     if b["queued_n"]:
         known = b["queued_n"] - len(unk)
@@ -1790,7 +1812,7 @@ def status(pid: str, glob: dict | None = None, now: float | None = None, *,
     """labmon status（#52、#902）：项目快照（docs/schema.md）排成几段：各主机与卡、Colab 额度、各车道、运行中（进度、预计结束、此刻 CPU、日志最后一行）、
     排队的预计开始、最近失败、计划项、此刻的告警。glob：看的人能看的全局快照（users.view 过的），取各主机的保活与 CPU 配额（worker 状态，ka_lines、cpu_line）；
     raw_glob：可选未裁剪全局快照，仅用于按 r['project'] == pid 提取本项目自身在跑任务的实时 CPU 核数（解决删池/退池后无单机权限的普通用户漏显核数，绝不暴露他项或未授权主机信息）。
-    viewer：看的人的账号；是项目主人本人时才写「Colab 额度」段（ephemeral.colab_budget，#700；与 my_colab 只本人可见同口径）。
+    viewer：看的人的账号；是项目主人本人时才写「Colab 额度」段（colab_pool.budgets.colab_budget，#700；与 my_colab 只本人可见同口径）。
     快照还没有：rc 0、一句话；已归档的另写那句（projects.archived_msg）。data 是附加可见目标暂停的项目快照（没有为 None）。"""
     now = time.time() if now is None else now
     o = Out()
@@ -1846,7 +1868,7 @@ def status(pid: str, glob: dict | None = None, now: float | None = None, *,
             allowed = "本项目在放行名单中" if pid in rule["allow_projects"] else "本项目暂缓"
             o.p(f"  {rule['target']}：{text}{note}，{allowed}")
     _status_hosts(o, pid, snap, glob)
-    cb = EP.colab_budget(pid, snap, now) if viewer and viewer == U.owner_of(pid) else None
+    cb = budgets.colab_budget(pid, snap, now) if viewer and viewer == U.owner_of(pid) else None
     if cb:
         _colab_budget_lines(o, cb, now)
     lanes = _status_lanes(o, snap)

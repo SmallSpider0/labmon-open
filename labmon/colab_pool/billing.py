@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 import sqlite3
-from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence, cast
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from .. import lease as LS
@@ -11,9 +11,12 @@ from .. import store as DB
 from .. import util
 from ..records import log_events
 
+from . import quota
+from .ownership import ACTIVE_FIELDS, UsageSample, metrics_watermark
 from .model import (
+    instance_leases, observe_instances,
     ColabPoolError, POOL_CU_LIMITS, INFLIGHT_GRAB_STATES, CU_LEDGER_NOTE, CU_UNIT_SCALE, DEFAULT_IDLE_RELEASE_S, DEFAULT_TIMEOUT_MIN, USER_ID_RE,
-    _ACCEL_CANON, _UNSET_BAL, _canonical_user, _cu_grant_tol, _json_dumps, _json_loads_dict, _mapping_or_empty,
+    _ACCEL_CANON, _UNSET_BAL, _canonical_user, _json_dumps, _json_loads_dict, _mapping_or_empty,
     _norm_colab_grab, _provider_row, _sync_pstate_drive_views, _write_provider_state_in_tx, colab_pool_id,
     normalize_drive_summary,
 )
@@ -696,33 +699,34 @@ def record_compute_end(conn, aid, now, *, end_ts=None, unexecuted=False, correct
 
 
 def _merge_provider_metrics(
+    sample: UsageSample,
     now: float,
     cur_ps: dict[str, Any],
     req_t: float,
-    explicit_updated: bool,
     src: Mapping[str, Any],
     is_older_sample: bool,
     merged: dict[str, Any],
     members: list[str],
     owner: str,
 ) -> bool:
-    # 合并非余额字段（按独立 metrics_updated 拒绝乱序旧 rate/active 样本；余额与 Drive 互不覆盖）
-    cur_m_t = cur_ps.get("metrics_updated")
-    is_older_metrics = isinstance(cur_m_t, (int, float)) and req_t < float(cur_m_t)
-    allow_clock_reset_metrics = bool(not explicit_updated and now < float(cur_m_t or 0.0) and ("balance" in src))
-    skip_stale_metrics = bool((explicit_updated and (is_older_sample or is_older_metrics)) or (is_older_metrics and not allow_clock_reset_metrics))
+    # 同时刻只接受第一份活跃观测。余额、订阅和 Drive 独立合并。
+    stale = req_t <= metrics_watermark(cur_ps) or is_older_sample
+    if not stale and ("active" in src or "rate" in src):
+        merged["metrics_updated"] = req_t
+        if "active" in src:
+            sample.merge_active(merged, src["active"], req_t)
+        if "rate" in src:
+            merged["rate"] = src["rate"]
     for k, v in src.items():
-        if k in (*POOL_CU_LIMITS, "grab", "member_weights", "balance", "balance_hwm", "balance_updated", "updated", "metrics_updated"):
-            continue
-        if skip_stale_metrics and k in ("rate", "active", "active_at"):
+        if k in (*POOL_CU_LIMITS, "grab", "member_weights", "balance", "balance_hwm", "balance_updated", "updated",
+                 "metrics_updated", "rate", *ACTIVE_FIELDS):
             continue
         if k == "subscription":
-            from .. import ephemeral as EP
             old = cur_ps.get(k)
             raw = {**old, **v} if isinstance(old, dict) and isinstance(v, dict) else v
             try:
-                merged[k] = EP._norm_subscription(raw, compact=True)
-            except EP.EphemeralError as exc:
+                merged[k] = quota._norm_subscription(raw, compact=True)
+            except quota.EphemeralError as exc:
                 raise ColabPoolError(exc.code, exc.msg) from exc
         elif k == "drive_summary":
             if v is not None:
@@ -741,7 +745,7 @@ def _merge_provider_metrics(
                 merged["drive"] = v
         else:
             merged[k] = v
-    return skip_stale_metrics
+    return stale
 
 
 def _pstate_balance_hwm_t(pstate: Mapping[str, Any]) -> float | None:
@@ -761,18 +765,17 @@ def save_provider_state(
     *,
     patch: Mapping[str, Any] | None = None,
     explicit_updated: bool = False,
-    prev_balance: float | None = None,
-    prev_updated: float | None = None,
-    prev_rate: float | None = None,
-    active_recs: Sequence[Mapping[str, Any]] = (),
-    fifo_fn: Callable[[dict[str, Any], float | None, float, float | None, float | None, float], None] | None = None,
+    sample: UsageSample | None = None,
     t: float | None = None,
 ) -> dict[str, Any]:
     """在 SQLite 写事务内读取最新 provider_state，按字段增量合并并按单调高水位余额基准触发 FIFO 与整数守恒拆账（P1-10/P2-06）。"""
     ensure_migrated()
     now = util.now() if t is None else float(t)
     canon_owner = _canonical_user(owner)
-    grant_tol = _cu_grant_tol()
+    if sample is None:
+        # 直接写池状态时只结算租约，不能隐式加入未随这份样本上报的实例。
+        sample = UsageSample([])
+    sample.accepted = False
 
     with DB.colab_write_tx("保存 Colab 池账本与状态") as conn:
         pid = _ensure_pool_row_in_tx(conn, canon_owner, t=now)
@@ -788,6 +791,10 @@ def save_provider_state(
 
         merged: dict[str, Any] = dict(cur_ps)
         src = patch if patch is not None else pstate
+        sample.observed = observe_instances(canon_owner, sample.records, instance_leases(conn, now), projects="active" in src)
+        if "drive" in src:
+            from .. import ephemeral as EP
+            src = EP.drive_patch(src, cur_ps.get("drive"), now)
         has_balance_key = ("balance" in src)
         req_ts = src.get("updated")
         req_t = float(req_ts) if isinstance(req_ts, (int, float)) else now
@@ -810,7 +817,7 @@ def save_provider_state(
                     settle_t0 = float(cur_hwm_t)
                     if new_bal_f < float(cur_hwm_bal):
                         delta_cu = float(cur_hwm_bal) - new_bal_f
-                    elif new_bal_f > float(cur_hwm_bal) + grant_tol:
+                    elif new_bal_f > float(cur_hwm_bal) + quota.CU_GRANT_TOL:
                         req_rate = src.get("rate") if isinstance(src.get("rate"), (int, float)) else cur_rate
                         eff_r = min(float(req_rate or 0.0), float(cur_rate or 0.0))
                         delta_cu = eff_r * (req_t - float(cur_hwm_t)) / 3600.0
@@ -821,35 +828,19 @@ def save_provider_state(
                 # 仅当调用方未传显式 updated 且直接以更早墙钟 t 重置展示态时同步展示值，但高水位基准仍不回退
                 merged["balance"] = new_bal_f
 
-        skip_stale_metrics = _merge_provider_metrics(now, cur_ps, req_t, explicit_updated, src, is_older_sample, merged, members, canon_owner)
+        skip_stale_metrics = _merge_provider_metrics(sample, now, cur_ps, req_t, src, is_older_sample, merged, members, canon_owner)
 
         # 仅在有效推进高水位的余额变化时同步推进 FIFO 账本（与按人拆账共享同一有效余额样本）
-        from .. import ephemeral as EP
-        reset = balance_settled and settle_t0 is not None and EP.apply_monthly_reset(merged, cur_hwm_bal, cur_rate, settle_t0, req_t)
+        reset = balance_settled and settle_t0 is not None and quota.apply_monthly_reset(merged, cur_hwm_bal, cur_rate, settle_t0, req_t)
         if reset:
             delta_cu = 0.0
-        elif balance_settled and fifo_fn is not None:
-            fifo_fn(
-                merged,
-                float(cur_hwm_bal) if isinstance(cur_hwm_bal, (int, float)) else None,
-                float(cast(float, merged["balance"])),
-                float(cur_hwm_t) if isinstance(cur_hwm_t, (int, float)) else None,
-                float(cur_rate) if isinstance(cur_rate, (int, float)) else None,
-                req_t,
-            )
-
-        if ("active" in src or "rate" in src) and not skip_stale_metrics:
-            cur_m_upd = merged.get("metrics_updated")
-            if not isinstance(cur_m_upd, (int, float)) or req_t >= float(cur_m_upd):
-                merged["metrics_updated"] = req_t
+        elif balance_settled:
+            merged["ledger"] = quota._ledger_apply(merged.get("ledger"), merged["balance"], merged.get("rate"), cur_rate, req_t)
 
         cur_u = merged.get("updated")
-        if not skip_stale_metrics:
-            if is_older_sample and not explicit_updated and now < float(cur_hwm_t or 0.0):
+        if balance_settled or (not skip_stale_metrics and ("rate" in src or "active" in src)):
+            if not isinstance(cur_u, (int, float)) or req_t > cur_u:
                 merged["updated"] = req_t
-            elif balance_settled or ("active" in src) or ("rate" in src) or (cur_u is None):
-                if not isinstance(cur_u, (int, float)) or req_t > float(cur_u):
-                    merged["updated"] = req_t
 
         pending_spans = [
             dict(x) for x in (merged.get("pending_inst_spans") or ())
@@ -874,7 +865,7 @@ def save_provider_state(
         cache: dict[str, dict[str, Any]] = {}
         if balance_settled and settle_t0 is not None and delta_cu > 0:
             new_act = synced_ps.get("active")
-            combined_recs: list[Mapping[str, Any]] = list(active_recs)
+            combined_recs: list[Mapping[str, Any]] = list(sample.observed.records)
             if pending_spans:
                 combined_recs.extend(pending_spans)
             _settle_cu_delta_in_tx(
@@ -1006,7 +997,7 @@ def _obs_rates_from_ep_map(ep_by_hid: Mapping[str, Mapping[str, Any]] | None) ->
     if not ep_by_hid:
         return obs
     for erec in ep_by_hid.values():
-        if not isinstance(erec, Mapping):
+        if not isinstance(erec, Mapping) or erec.get("colab_instance") is False:
             continue
         st = erec.get("state")
         if st is not None and str(st) != "online":

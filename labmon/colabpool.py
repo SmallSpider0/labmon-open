@@ -29,12 +29,13 @@ from .worker import ops as WOPS
 from .worker import pure as WP
 from .colab_pool import model, guard, pools, revocation, billing, schedule, attempts, provider, budgets, queue, leases, views, sessions, grab
 
+from .colab_pool.ownership import COLAB_POOL_PREFIX, COLAB_POOL_RE, is_colab_pool_id
 from .colab_pool.model import (
-    COLAB_POOL_PREFIX, USER_ID_RE, COLAB_POOL_RE, DEFAULT_MAX_CONCURRENT, MAX_CONCURRENT_LIMIT,
+    USER_ID_RE, DEFAULT_MAX_CONCURRENT, MAX_CONCURRENT_LIMIT,
     DEFAULT_TIMEOUT_MIN, MAX_TIMEOUT_MIN, DEFAULT_IDLE_RELEASE_S, MAX_IDLE_RELEASE_S, LABEL_MAX, GPU_ORDER_MAX,
     DRIVE_SUMMARY_MAX_BYTES, DRIVE_BYTES_MAX, LOG_MAX_BYTES, CU_UNIT_SCALE, CU_LEDGER_NOTE, CU_LEDGER_KINDS,
     JOB_STATUSES, UNFINISHED_STATUSES, LEASE_ACTIVE_STATES, LEASE_ALL_STATES, WARM_CARD_ACTIVE_STATES, KILL_STAGE_LABELS, LOG_MAX_LINES,
-    ColabPoolError, is_colab_pool_entry, is_colab_pool_id, colab_pool_owner, colab_pool_id, canonical_pool_id,
+    ColabPoolError, is_colab_pool_entry, colab_pool_owner, colab_pool_id, canonical_pool_id,
     split_colab_target, target_allowed, is_pending_legacy_colab_file, normalize_drive_summary, VALID_COLAB_ACCELS,
     MANAGED_SESSION_PREFIX, GRAB_SUBMIT_TIMEOUT_S, GRAB_RECONCILE_ATTENTION_GRACE_S, GRAB_LAUNCH_GRACE_S, GRAB_412_COOL_S, GRAB_503_COOL_S,
     GRAB_TRANSIENT_TIER_COOL_S, GRAB_TRANSIENT_TIER_FAIL_THRESHOLD, GRAB_429_BASE_S,
@@ -137,7 +138,6 @@ _mark_session_stopped_in_tx = model._mark_session_stopped_in_tx
 _same_sample_stream = model._same_sample_stream
 _update_mem_watermark = model._update_mem_watermark
 _max_batch_lines = model._max_batch_lines
-_cu_grant_tol = model._cu_grant_tol
 _actor_name = model._actor_name
 _canonical_user = model._canonical_user
 _legacy_users_dir = model._legacy_users_dir
@@ -269,7 +269,6 @@ _pool_member_stats = views._pool_member_stats
 _COLAB_ACCEL_VRAM_GIB = views._COLAB_ACCEL_VRAM_GIB
 _infer_vram_total_gib = views._infer_vram_total_gib
 _subtract_spans = views._subtract_spans
-_pool_colab_rec = views._pool_colab_rec
 _SeriesSpans = views._SeriesSpans
 _pool_manual_colab_recs = views._pool_manual_colab_recs
 _pool_gpu_sources = views._pool_gpu_sources

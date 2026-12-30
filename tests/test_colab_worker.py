@@ -985,11 +985,12 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
     def test_ephemeral_agent_usage_included_in_colab_usage_summary_and_spec_rates(self):
         from labmon import store as ST
 
-        st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-cu-1", "instance_id": "inst-cu-1",
+        # 公开注册只接受通用临时机。这里从受信入口登记 Colab，再用真实 Agent 同步。
+        reg, _ = EP.register_agent({
+            "kind": "colab", "project": "proj-a", "host_id": "colab-cu-1", "instance_id": "inst-cu-1",
             "accel": "A100", "cu_rate": 11.77,
-        }, token=self.alice_tok)
-        self.assertEqual(st, 200, reg)
+        }, who=self.alice.name, who_role=self.alice.role)
+        self.assertTrue(reg["ok"])
         ag_tok = reg["agent_token"]
 
         now = time.time()
@@ -1026,7 +1027,8 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
         self.assertEqual(summ["jobs_done"], 1)
         self.assertAlmostEqual(summ["total_gpu_hours"], 1.0, delta=0.05)
         self.assertAlmostEqual(summ["total_cu"], 11.77, delta=0.2)
-        self.assertIn("proj-a", ST.colab_usage_projects(EP.EPHEMERAL_QUEUE))
+        from labmon.colab_pool import budgets
+        self.assertIn("proj-a", budgets.colab_usage_projects())
         rates = EP.spec_cu_rates(now)
         self.assertTrue(any(abs(v - 11.77) < 0.01 for v in rates.values()), f"spec_cu_rates 未包含 11.77：{rates}")
 

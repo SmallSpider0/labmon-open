@@ -20,6 +20,7 @@ from ..state import file_sig, load_json
 
 from . import contributions, pool_cache, sharing
 from .guard import guard_view, provider_health
+from .ownership import ACTIVE_FIELDS, is_colab_pool_id, metrics_watermark
 from .model import (
     GRAB_TERMINAL, _POOL_SELECT,
     DEFAULT_PACK_POLICY, PACK_POLICIES, GRAB_DEFAULT_SETTINGS, INFLIGHT_GRAB_STATES, CU_LEDGER_NOTE, CU_UNIT_SCALE, ColabPoolError, DEFAULT_IDLE_RELEASE_S, DEFAULT_MAX_CONCURRENT,
@@ -31,7 +32,7 @@ from .model import (
     _json_dumps, _json_loads_dict, _json_loads_list, _legacy_users_dir, _norm_colab_grab,
     _pool_effective_targets, _pool_requires_drive_sync_from_ps, _provider_row,
     _refresh_unsubmitted_task_targets, _save_grab_in_tx, _sync_pstate_drive_views, _write_provider_state_in_tx,
-    canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_id, manual_sessions, unnamed_session_count,
+    canonical_pool_id, colab_pool_id, colab_pool_owner, manual_sessions, unnamed_session_count,
     is_quiet_reconciling_task, normalize_colab_targets, normalize_drive_summary,
 )
 
@@ -94,6 +95,25 @@ def _ensure_pool_row_in_tx(conn: sqlite3.Connection, owner: str, *, label: str |
     return pid
 
 
+def _merge_legacy_active(out, existing, legacy, legacy_upd, had_existing_state):
+    # 旧文件的余额可能较新，活跃采样却更早。四项一起迁入，缺失的告警字段不沿用。
+    if "active" in legacy:
+        seen = legacy.get("active_at")
+        if seen is None:
+            seen = legacy_upd
+        if not had_existing_state or (type(seen) in (int, float) and seen > metrics_watermark(existing)):
+            out.update({key: legacy.get(key) for key in ACTIVE_FIELDS})
+            out["active_at"] = seen
+
+
+def _init_legacy_timestamps(out: dict[str, Any]) -> None:
+    if "balance_updated" not in out and out.get("balance") is not None and isinstance(out.get("updated"), (int, float)):
+        out["balance_updated"] = float(out["updated"])
+    if "metrics_updated" not in out and (out.get("active") is not None or out.get("rate") is not None):
+        if isinstance(out.get("updated"), (int, float)):
+            out["metrics_updated"] = float(out["updated"])
+
+
 def _merge_legacy_provider_state(
     existing: dict[str, Any],
     legacy: dict[str, Any],
@@ -115,7 +135,8 @@ def _merge_legacy_provider_state(
     else:
         prefer_legacy = True
 
-    for k in _LEGACY_COLAB_KEYS:
+    _merge_legacy_active(out, existing, legacy, legacy_upd, had_existing_state)
+    for k in _LEGACY_COLAB_KEYS.difference(ACTIVE_FIELDS):
         if k not in legacy:
             continue
         lv = legacy[k]
@@ -128,11 +149,7 @@ def _merge_legacy_provider_state(
         elif not had_existing_state or prefer_legacy:
             out[k] = lv
 
-    if "balance_updated" not in out and out.get("balance") is not None and isinstance(out.get("updated"), (int, float)):
-        out["balance_updated"] = float(out["updated"])
-    if "metrics_updated" not in out and (out.get("active") is not None or out.get("rate") is not None):
-        if isinstance(out.get("updated"), (int, float)):
-            out["metrics_updated"] = float(out["updated"])
+    _init_legacy_timestamps(out)
     return out
 
 

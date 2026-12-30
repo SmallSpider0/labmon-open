@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import copy
-import math
 import re
 import sqlite3
 from collections.abc import Mapping
@@ -15,7 +14,7 @@ from .. import util
 from ..state import snapshot, file_sig, read_rows_since, state_dir
 from ..worker import pure as WP
 
-from . import contributions, dispatch_queue, pool_cache, sharing
+from . import budgets, ownership, personal, quota, contributions, dispatch_queue, pool_cache, sharing
 from .attempts import _occupied_pool_slots_in_conn, _prefetch_board_deps_for_pool, _queue_plan_in_conn, active_pool_hosts_map
 from .grab_history import split_history, ended
 from .grab_policy import NOTES as WAIT_NOTES, HARD_REASONS, _try_count, account_blocked, attention_title, backoff_stage, trip_kind
@@ -26,12 +25,13 @@ from .billing import (
     _pool_balance_cu_in_conn, _reserved_cu_in_conn, _reserve_cu_check_in_conn, _pool_observed_cu_rates_in_conn, _resolve_running_cu_rate,
 )
 from .guard import guard_view, isolation_ready, provider_health, RESCUE_KEYS
+from .ownership import is_colab_pool_id
 from .model import (
     GRAB_TERMINAL, effective_idle_release_s,
     COLAB_ACCEL_SPECS, POOL_CU_LIMITS, _is_cpu_only_hints, _ACCEL_CANON,
     card_slots, slot_resources, ColabPoolError, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
     _pending_submission, _concurrency_summary, _card_attempt_id, _card_attempts, _card_submitter, _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
-    _provider_row, canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_entry, is_colab_pool_id,
+    _provider_row, canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_entry,
     CREATE_CONFLICTS, manual_endpoint_short, valid_endpoint, web_replacement_task,
     manual_sessions, session_key, unnamed_session_count, effective_cap, is_quiet_reconciling_task, lease_work_dir, normalize_colab_grab_settings, normalize_colab_targets, task_targets, target_allowed,
 )
@@ -520,7 +520,10 @@ def _filter_pool_entries(allowed: set[str], snap: dict[str, Any], out: dict[str,
         ):
             hidden_hids.add(hid)
             continue
-        kept_hosts.append(dict(h))
+        entry = dict(h)
+        if not target_allowed(entry.get("personal_pool"), allowed):
+            entry.pop("personal_pool", None)
+        kept_hosts.append(entry)
     out["hosts"] = kept_hosts
     if hidden_hids:
         for key in ("history", "quiet"):
@@ -673,14 +676,13 @@ def _filter_budget_for_viewer(
     def _sanitize_budget(raw_cb: Mapping[str, Any] | None) -> dict[str, Any] | None:
         if not isinstance(raw_cb, Mapping):
             return None
-        from .. import ephemeral as EP
         cb_pools = raw_cb.get("pools")
         if isinstance(cb_pools, list):
             vis_pools = [
                 _sanitize_budget_pool(p) for p in cb_pools
                 if isinstance(p, Mapping) and target_allowed(p.get("pool_id"), allowed)
             ]
-            return EP.summarize_colab_budget_pools(vis_pools)
+            return personal.summarize_colab_budget_pools(vis_pools)
         if raw_cb.get("pool_id") and not target_allowed(raw_cb.get("pool_id"), allowed):
             return None
         return _sanitize_budget_pool(raw_cb)
@@ -689,9 +691,8 @@ def _filter_budget_for_viewer(
     if isinstance(cb, Mapping):
         out["colab_budget"] = _sanitize_budget(cb)
     elif added_pool_data and isinstance(proj_id, str) and proj_id:
-        from .. import ephemeral as EP
         snap_ts = float(snap.get("generated") or snap.get("ts") or util.now())
-        out["colab_budget"] = _sanitize_budget(EP.colab_budget(proj_id, out, snap_ts))
+        out["colab_budget"] = _sanitize_budget(budgets.colab_budget(proj_id, out, snap_ts))
 
 
 def _filter_pool_alerts_and_events(
@@ -1074,8 +1075,7 @@ def _pool_waiting_preview(
     if pool_obs is None:
         pool_obs = _pool_observed_cu_rates_in_conn(conn, pid, _obs_rates_from_ep_map(online or {}))
     if specs is None:
-        from .. import ephemeral as EP
-        specs = EP.spec_cu_rates(now)
+        specs = budgets.spec_cu_rates(now)
     page = plan[offset:offset + limit]
     projected = plan[:60] if timeline is not None else page
     _waiting_costs(projected, online or {}, pool_obs, specs)
@@ -1399,8 +1399,7 @@ def _pool_warm_cards_preview(
     if pool_obs is None:
         pool_obs = _pool_observed_cu_rates_in_conn(conn, pid, eff_obs_rates)
     if spec_rates is None:
-        from .. import ephemeral as EP
-        spec_rates = EP.spec_cu_rates(cur_now)
+        spec_rates = budgets.spec_cu_rates(cur_now)
     att_by_id = _card_attempts(conn, pid, raw_cards)
     starts = [a["start_ts"] for a in att_by_id.values() if a["meta"].get("shared")]
     if conn and starts:
@@ -1866,11 +1865,6 @@ def _subtract_spans(
     return out
 
 
-def _pool_colab_rec(rec: dict, owner: dict, leases: Mapping[str, dict]) -> bool:
-    from .. import ephemeral as EP
-    return bool(rec.get("colab_pool") or EP._is_colab_rec(rec)) and EP._belongs_to_user(rec, owner, lease_map=leases)
-
-
 _SeriesSpans = Dict[str, List[Tuple[float, float]]]
 
 
@@ -1881,7 +1875,7 @@ def _pool_manual_colab_recs(
     from .. import ephemeral as EP
     from .. import users as U
 
-    acc = U.account(owner) or {"name": owner}
+    pid = ownership.colab_pool_id(owner)
     leases = active_pool_hosts_map(t=now)
     matched = {}
     spans = {}
@@ -1891,7 +1885,8 @@ def _pool_manual_colab_recs(
         hi = now if rec.get("state") == "online" else rec.get("down_at") or rec.get("last_seen") or lo
         if hi < start or lo > now:
             continue
-        if not _pool_colab_rec(rec, acc, leases):
+        lease = ownership.matching_lease(rec, leases)
+        if not ownership.is_colab_instance(rec, lease) or ownership.instance_pool(rec, lease, U.owner_of) != pid:
             excluded.setdefault(hid, []).append((lo, hi))
             continue
         matched[hid] = rec
@@ -1994,7 +1989,7 @@ def _pool_gpu_sources(
             continue
         else:
             # 实例记录先于 30 天用量清理，按项目主人恢复旧的手工任务。
-            if hid in occupied or not proj or not EP._is_colab_rec(dict(row, host_id=hid)):
+            if hid in occupied or not proj or not ownership.is_colab_instance(dict(row, host_id=hid)):
                 continue
             if proj not in project_owners:
                 project_owners[proj] = U.owner_of(proj)
@@ -2425,7 +2420,6 @@ def _pool_schedule_preview(conn, p, who, now, grab, ep_by_hid, obs_rates_by_acce
 
 
 def pool_timeline(pool_id: str, who: Actor, snap: dict, days: int = 1) -> dict:
-    from .. import ephemeral as EP
     from .. import users as U
     pid = need_pool_read(pool_id, who)
     now = U._occ_now(snap) if "generated" in snap else int(util.now() // 10) * 10
@@ -2435,7 +2429,7 @@ def pool_timeline(pool_id: str, who: Actor, snap: dict, days: int = 1) -> dict:
         raise ColabPoolError(403, "无权查看此池")
     hosts = _timeline_hosts(snap)
     online, rates = _live_budget_rates(now)
-    specs = EP.spec_cu_rates(now)
+    specs = budgets.spec_cu_rates(now)
     with DB.colab_read_conn() as conn:
         grab = _norm_colab_grab(_overview_provider_state(conn, pool, own).get("grab"))
         _, _, _, cards, projection, _ = _pool_schedule_preview(conn, pool, who, now, grab, online, rates, specs, hosts)
@@ -2459,7 +2453,7 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None, live_at: fl
     snap_hosts = _timeline_hosts(snapshot() if snap is None else snap) if pools else {}
     ep_recs = EP._load_all_cached()
     ep_by_hid, obs_rates_by_accel = _live_budget_rates(current, ep_recs)
-    specs = EP.spec_cu_rates(now) if pools else {}
+    specs = budgets.spec_cu_rates(now) if pools else {}
     lease_map = active_pool_hosts_map(t=current)
     out: list[dict[str, Any]] = []
     with DB.colab_read_conn() as conn:
@@ -2496,42 +2490,33 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None, live_at: fl
                         live_hids.add(whid)
                     else:
                         live_anon += 1
-            owner_acc = U.account(p["owner"]) or {"name": p["owner"]}
+            obs = ownership.observe(pid, ep_recs, lease_map, U.owner_of, [])
             warm_hids = {str(wc.get("host_id") or "").strip() for wc in warm_cards if wc.get("host_id")}
             manual_online: list[dict[str, Any]] = []
-            rec_ended: float | None = None
-            for rec in ep_recs:
-                if not _pool_colab_rec(rec, owner_acc, lease_map):
-                    continue
-                if rec.get("state") == "online":
-                    ehid = str(rec.get("host_id") or "").strip()
-                    if ehid:
-                        live_hids.add(ehid)
-                    else:
-                        live_anon += 1
-                    if ehid and ehid not in warm_hids:
-                        manual_online.append({
-                            "host_id": ehid,
-                            "instance_id": rec.get("instance_id"),
-                            "metrics": _ep_live_metrics(rec.get("instance_id"), rec, snap_hosts.get(ehid)),
-                            "label": rec.get("label") or ehid,
-                            "accel": rec.get("accel"),
-                            "spec": EP.rec_spec(rec),
-                            "cu_rate": _resolve_running_cu_rate(ep_rec=rec, pool_obs_rates=pool_obs, spec_rates=specs)[0],
-                            "started_at": rec.get("started_at") or rec.get("first_seen"),
-                        })
+            rec_ended = obs.ended
+            for rec in obs.online:
+                ehid = str(rec.get("host_id") or "").strip()
+                if ehid:
+                    live_hids.add(ehid)
                 else:
-                    end_t = rec.get("down_at") or rec.get("last_seen")
-                    if isinstance(end_t, (int, float)) and not isinstance(end_t, bool) and math.isfinite(float(end_t)) and float(end_t) > 0:
-                        val = float(end_t)
-                        if rec_ended is None or val > rec_ended:
-                            rec_ended = val
+                    live_anon += 1
+                if ehid and ehid not in warm_hids:
+                    manual_online.append({
+                        "host_id": ehid,
+                        "instance_id": rec.get("instance_id"),
+                        "metrics": _ep_live_metrics(rec.get("instance_id"), rec, snap_hosts.get(ehid)),
+                        "label": rec.get("label") or ehid,
+                        "accel": rec.get("accel"),
+                        "spec": EP.rec_spec(rec),
+                        "cu_rate": _resolve_running_cu_rate(ep_rec=rec, pool_obs_rates=pool_obs, spec_rates=specs)[0],
+                        "started_at": rec.get("started_at") or rec.get("first_seen"),
+                    })
             live_n = len(live_hids) + live_anon
             ps_for_stale = raw_ps
             if rec_ended is not None and rec_ended > float(raw_ps.get("last_ended_at") or 0):
                 ps_for_stale = dict(raw_ps, last_ended_at=rec_ended)
-            sync_stale = EP.colab_sync_stale(ps_for_stale, live_n, now)
-            lots, next_lot, pre_open = EP.colab_lot_view(raw_ps, now)
+            sync_stale = quota.colab_sync_stale(ps_for_stale, live_n, now)
+            lots, next_lot, pre_open = quota.colab_lot_view(raw_ps, now)
             raw_expire_at = raw_ps.get("expire_at")
             item: dict[str, Any] = {
                 **_overview_pool_fields(p, is_own, raw_ps, hsum),
@@ -2541,7 +2526,7 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None, live_at: fl
                 "updated": raw_ps.get("updated"),
                 "sync_stale": sync_stale,
                 "expire_at": raw_expire_at if is_own else None,
-                "effective_expire_at": EP.colab_effective_expire_at(next_lot, raw_expire_at, pre_open),
+                "effective_expire_at": quota.colab_effective_expire_at(next_lot, raw_expire_at, pre_open),
                 **{key: hsum.get(key) for key in ("provider_online", "provider_status", "provider_frozen", "lease_frozen")},
                 **({key: hsum.get(key) for key in ("managed_unconfirmed", "rescue_count", "rescue_until", "rescue_hard_until", "supply_alert", "guarded_count")} if is_own
                    else ({"supply_block": hsum["supply_block"]} if hsum.get("supply_block") else {})),
@@ -2585,6 +2570,18 @@ def colab_pools_sig(user: str, *, pools: tuple | None = None) -> tuple[Any, ...]
     if pools is None:
         pools = viewer_pools_sig(user)
     return (pool_cache.balance_sig(DB, user, pools), pools, file_sig(lf) if lf is not None else None)
+
+
+def colab_sig(user: str, *, pools: tuple | None = None) -> tuple:
+    """个人 colab_view(user) 依赖状态与 SQLite 版本号的轻量签名（零 flock，供 /overview.json 响应缓存键精确失效，#511/#1169）。"""
+    if not isinstance(user, str) or not USER_ID_RE.fullmatch(user):
+        return ("invalid",)
+    cp_sig = colab_pools_sig(user, pools=pools)
+    obs = budgets._observed(user)
+    ep_sig = bool(obs.records), obs.ended, len(obs.online)
+    if budgets._has_saved_colab(user, DB.db_ident(), cp_sig):
+        return ("pool", cp_sig, ep_sig)
+    return ("hosts", cp_sig, ep_sig, DB.usage_sig())
 
 
 def _manual_capacity(conn, pid, grab, now, limit, manual, status=None):

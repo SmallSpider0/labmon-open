@@ -8,7 +8,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -31,6 +30,7 @@ from labmon import collect as C  # noqa: E402
 from labmon import ephemeral as EP  # noqa: E402
 from labmon import lease as LS  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
+from labmon.colab_pool import quota
 from labmon import store as DB  # noqa: E402
 from labmon import users as U  # noqa: E402
 from labmon.config import GIB  # noqa: E402
@@ -226,7 +226,7 @@ class ColabBudgetTest(LargeTest):
         today = time.strftime("%Y-%m-%d", time.localtime(T0))
         EP.save_colab("alice", {"balance": 500.0, "rate": 5.0, "expire_at": today}, t=T0)
         b = EP.colab_budget("proj-a", self._snap("proj-a", T0 + 30), T0 + 30)
-        day_end = EP._day_end(today)
+        day_end = quota._day_end(today)
         self.assertEqual(b["until"], day_end)
         self.assertAlmostEqual(b["waste"], 500 - (day_end - T0) / 3600 * 5, delta=0.1)
         self.assertEqual(b["next_lot"], {"cu": 500.0, "exp": day_end, "exp_date": today, "pre": True})
@@ -238,7 +238,7 @@ class ColabBudgetTest(LargeTest):
         """同步后才到期的那批在到期前照样撑着：续航按同步那一刻的各批推，不能先按此刻滤掉（Codex 意见）。
         同步时记账前 10 CU 5 分钟后到期、新发 100 CU，速率 60 CU/hr：同步后 5 分钟用掉 5 CU、作废 5 CU，再撑 100 分钟。"""
         today = time.strftime("%Y-%m-%d", time.localtime(T0))
-        sync = EP._day_end(today) - 300
+        sync = quota._day_end(today) - 300
         _seed_default_colab_agent("colab-a1", sync)
         EP.save_colab("alice", {"balance": 10.0, "rate": 0.0, "expire_at": today}, t=sync - 60)
         EP.save_colab("alice", {"balance": 110.0, "rate": 60.0}, t=sync)
@@ -252,9 +252,12 @@ class ColabBudgetTest(LargeTest):
         _seed_default_colab_agent("colab-a1", T0)
         EP.save_colab("alice", {"balance": 5.0, "rate": 0.0}, t=T0)             # 同步早于开机：速率 0 不报
         self.assertEqual(self._budget_alerts(self._snap("proj-a", T0 + 10)), {})
-        EP.save_colab("alice", {"balance": 5.0, "rate": 5.0}, t=T0 - EP.COLAB_SYNC_STALE_S - 60)   # 满 30 分钟没同步：过时不报
-        self.assertEqual(self._budget_alerts(self._snap("proj-a", T0 + 10)), {})
-        self.assertIn("这份数字过时了", self._status("proj-a", T0 + 10, "alice"))
+        # 用新样本等到过时，期间保持实例在线。
+        EP.save_colab("alice", {"balance": 5.0, "rate": 5.0}, t=T0 + 20)
+        now = T0 + 20 + EP.COLAB_SYNC_STALE_S
+        _seed_default_colab_agent("colab-a1", now)
+        self.assertEqual(self._budget_alerts(self._snap("proj-a", now)), {})
+        self.assertIn("这份数字过时了", self._status("proj-a", now, "alice"))
 
     def test_parallel_queue_charged_once_per_instance(self):
         """统一 worker 清单 par=2：两条各 60 分钟的排队任务被推演排成同时跑，整台计费只多花 1 小时，不按条累加。"""
@@ -303,18 +306,18 @@ class CuLedgerTest(MediumTest):
     """CU 批次账（_ledger_apply / colab_lots）：余额上升记一批发放（发放 + 90 天到期），消耗先扣最早的一批。"""
 
     def test_grant_fifo_and_pre_ledger(self):
-        led = EP._ledger_apply(None, 30.0, 0.0, None, T0)
+        led = quota._ledger_apply(None, 30.0, 0.0, None, T0)
         self.assertEqual(led["lots"], [{"t": None, "cu": 30.0, "pre": True}])
         # 跑了 2 小时、速率 5：余额 30 → 20，从记账前那批扣
-        led = EP._ledger_apply(led, 20.0, 5.0, 5.0, T0 + 7200)
+        led = quota._ledger_apply(led, 20.0, 5.0, 5.0, T0 + 7200)
         self.assertEqual(led["lots"], [{"t": None, "cu": 20.0, "pre": True}])
         # 又过 2 小时余额到 115：升幅 95 + 期间消耗 10 = 发放 105，时刻取两次同步的中点；消耗先扣记账前那批
-        led = EP._ledger_apply(led, 115.0, 5.0, 5.0, T0 + 14400)
+        led = quota._ledger_apply(led, 115.0, 5.0, 5.0, T0 + 14400)
         self.assertEqual(led["lots"], [{"t": None, "cu": 10.0, "pre": True}, {"t": round(T0 + 10800), "cu": 105.0, "pre": False, "gap": 7200}])
         # 读数误差内的小涨不算发放
-        self.assertEqual(len(EP._ledger_apply(led, 115.5, 0.0, 5.0, T0 + 14500)["lots"]), 2)
+        self.assertEqual(len(quota._ledger_apply(led, 115.5, 0.0, 5.0, T0 + 14500)["lots"]), 2)
         # 记账前那批用完后，手填到期日不再适用，最近到期的是推算的那批
-        led = EP._ledger_apply(led, 100.0, 5.0, 5.0, T0 + 18000)
+        led = quota._ledger_apply(led, 100.0, 5.0, 5.0, T0 + 18000)
         d = {"ledger": led, "balance": 100.0, "expire_at": "2026-11-06"}
         lots = EP.colab_lots(d, T0 + 18000)
         self.assertEqual([(x["cu"], x["pre"]) for x in lots], [(100.0, False)])
@@ -440,6 +443,7 @@ class DriveQuotaTest(MediumTest):
             with mock.patch("labmon.colab_drive_sync.DriveV3Client", cls3):
                 d3 = EP.read_drive_quota(now=T0 + EP.DRIVE_SCAN_COOL_S + 10, auth_provider=self._make_provider(now=T0 + EP.DRIVE_SCAN_COOL_S + 10))
             self.assertEqual(len(c3), 1, "变动不足 64 MiB 不触发扫描")
+            self.assertEqual(d3["scan"], d2["scan"])
 
             c4, cls4 = self._fake_client({"limit": str(100 * GIB), "usage": str(10 * GIB + 64 * mib), "usageInDriveTrash": str(1 * GIB)}, labmon_res=(e2, None))
             with mock.patch("labmon.colab_drive_sync.DriveV3Client", cls4):
@@ -695,12 +699,12 @@ class ColabSubscriptionExpiryTest(MediumTest):
 
     def test_expiry_mode_and_monthly_cycle(self):
         base = {"grant_day": 31, "monthly_cu": 100}
-        self.assertEqual(EP._norm_subscription(base)["expiry_mode"], "monthly")
-        sub = EP._norm_subscription(dict(base, expiry_mode="monthly"))
+        self.assertEqual(quota._norm_subscription(base)["expiry_mode"], "monthly")
+        sub = quota._norm_subscription(dict(base, expiry_mode="monthly"))
         self.assertEqual(sub["expiry_mode"], "monthly")
         for bad in ("", "30d", None, False, {}):
             with self.assertRaisesRegex(EP.EphemeralError, "expiry_mode"):
-                EP._norm_subscription(dict(base, expiry_mode=bad))
+                quota._norm_subscription(dict(base, expiry_mode=bad))
         for today, grant, expiry in (
             ("2026-01-31", "2026-01-31", "2026-02-28"),
             ("2028-01-31", "2028-01-31", "2028-02-29"),
@@ -731,12 +735,12 @@ class ColabSubscriptionExpiryTest(MediumTest):
         later = self._ts("2026-03-01")
         self.assertEqual(EP.colab_lots(dict(d, updated=later), later), lots[1:])
         # 按月重置可仅填 grant_day（monthly_cu=None），仍按当期发放日推算下期重置日
-        no_mcu = EP._norm_subscription({"grant_day": 31}, compact=True)
+        no_mcu = quota._norm_subscription({"grant_day": 31}, compact=True)
         self.assertEqual(no_mcu["monthly_cu"], None)
         got = EP.colab_lots({"subscription": no_mcu, "balance": 140, "updated": t}, t)
         self.assertEqual([(x["cu"], x["exp_date"], x.get("expiry_mode")) for x in got], [(140, "2026-02-28", "monthly")])
         with self.assertRaisesRegex(EP.EphemeralError, "monthly_cu"):
-            EP._norm_subscription({"grant_day": 31, "expiry_mode": "90d"})
+            quota._norm_subscription({"grant_day": 31, "expiry_mode": "90d"})
 
     def test_first_period_and_start_date_boundaries(self):
         sub = {"grant_day": 15, "monthly_cu": 100.0, "expiry_mode": "90d", "start_date": "2026-03-15"}
@@ -908,8 +912,8 @@ class ColabSubscriptionExpiryTest(MediumTest):
         sub = {"grant_day": 15, "monthly_cu": 100.0, "expiry_mode": "90d", "start_date": "2026-05-15"}
         t_zero = self._ts("2026-05-19", 18, 0, 0)
         t_topup = self._ts("2026-05-20", 12, 0, 0)
-        led = EP._ledger_apply(None, 0.0, 0.0, None, t_zero)
-        led = EP._ledger_apply(led, 50.0, 0.0, 0.0, t_topup)
+        led = quota._ledger_apply(None, 0.0, 0.0, None, t_zero)
+        led = quota._ledger_apply(led, 50.0, 0.0, 0.0, t_topup)
         d = {"subscription": sub, "balance": 50.0, "updated": t_topup, "ledger": led}
         lots = EP.colab_lots(d, self._ts("2026-05-21", 12, 0, 0))
         self.assertEqual(len(lots), 1)
@@ -928,8 +932,8 @@ class ColabSubscriptionExpiryTest(MediumTest):
 
         # 对照：长间隔未同步（如隔 40 天同步导致中点落在月中）不误判为额外买包，仍按月度订阅精确反推
         t_old = self._ts("2026-04-10", 12, 0, 0)
-        led_long = EP._ledger_apply(None, 20.0, 0.0, None, t_old)
-        led_long = EP._ledger_apply(led_long, 80.0, 0.0, 0.0, t_topup)
+        led_long = quota._ledger_apply(None, 20.0, 0.0, None, t_old)
+        led_long = quota._ledger_apply(led_long, 80.0, 0.0, 0.0, t_topup)
         d_long = {"subscription": sub, "balance": 80.0, "updated": t_topup, "ledger": led_long}
         lots_long = EP.colab_lots(d_long, self._ts("2026-05-21", 12, 0, 0))
         self.assertEqual(
