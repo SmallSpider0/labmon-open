@@ -158,6 +158,14 @@ def _check_inproc_core_apis(tmpdir: Path, qroot: Path) -> None:
             raise RuntimeError("已卸载的 Agent 不应启动")
         if labmon_agent._read_manifest("test-agent") != manifest:
             raise RuntimeError("安装清单读写不一致")
+    identity = dict(host_id="test-agent", host_gen=os.urandom(16).hex(), install_id=manifest["install_id"])
+    key, nonce = os.urandom(32).hex(), os.urandom(16).hex()
+    binding = labmon_agent._RevocationBinding(identity, key, "", {})
+    fields = dict(identity, nonce=nonce, protocol=1, code="host_deleted", deletion_id=os.urandom(16).hex(),
+                  issued_at=100, expires_at=400)
+    receipt = dict(fields, proof=labmon_agent._revocation_proof(key, fields))
+    if not binding.verify(410, receipt, nonce, now=100) or binding.verify(410, receipt, nonce, now=400):
+        raise RuntimeError("删除回执验签或过期检查异常")
     labmon_agent._check_controller(labmon_agent.__file__)
     controller = labmon_agent._ControllerProcess(
         labmon_agent._installed_source(), labmon_agent.__file__, "smoke",

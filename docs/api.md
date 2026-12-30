@@ -1204,9 +1204,9 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--full] [--jso
 
 仅限外部常驻 Agent。创建、切入 Agent 或更换机主时随机分配 `host_gen`，同名重建换代。令牌轮换保留代次，旧令牌和安装绑定失效。轮换、精准吊销、归还、切 SSH 及临时机释放均不产生删除回执。
 
-**可信绑定**。看板本机的受信安装流程独立核验目标和安装清单后，凭已认证的常驻身份调用 `agent.provision_revocation`。每枚令牌只能绑定一次。安装密钥由独立随机根密钥、每次绑定的新随机值及三个身份字段生成，须经普通反代不可见且双方认证的安装通道交付。Bearer、令牌哈希和普通 HTTPS 连接都不能替代此通道。普通 `sync` 可在顶层同时带 `revocation_protocol: 1`、`host_gen`、`install_id` 核验已有绑定，不能登记密钥或改绑。当前安装器尚未接入，未绑定的安装仍可正常使用，删除后需[手动卸载](deploy.md#常驻-agent-卸载)。
+**可信绑定**。看板本机的受信安装流程独立核验目标和安装清单后，凭已认证的常驻身份调用 `agent.provision_revocation`。每枚令牌只能绑定一次。安装密钥由独立随机根密钥、每次绑定的新随机值及三个身份字段生成，须经普通反代不可见且双方认证的安装通道交付。Bearer、令牌哈希和普通 HTTPS 连接都不能替代此通道。普通 `sync` 可在顶层同时带 `revocation_protocol: 1`、`host_gen`、`install_id` 核验已有绑定，不能登记密钥或改绑。[安装器](deploy.md#常驻-agent-卸载)从专属文件读取独立密钥。未绑定时照常同步，删机后需手动卸载。
 
-**获取回执**。客户端在 `poll`、`sync`、`bundle`、`ack` 用原 Bearer 和下列请求头。每次请求独立生成挑战。更新入口 `source` 不参与。
+**获取回执**。客户端在 `poll`、`sync`、`bundle`、`ack` 用原 Bearer 和下列请求头。重试和入口轮转均换新挑战。`run` 启动时先用 `GET /api/agent/poll?revocation_probe=1&timeout=0` 探测。带协议头且鉴权通过时只返回 `{"ok":true}`，不取指令。`source` 不参与。
 
 | 请求头 | 值 |
 |---|---|
@@ -1218,6 +1218,6 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--full] [--jso
 主节点近期租约有效，原令牌哈希精确命中未过期的 `committed` 墓碑且身份和密钥均核对成功时，返回 **410 Gone**。已在等待的长轮询也会被唤醒。撤销校验失败统一回 401，备用入口仍回 409。墓碑不授予普通 Agent 身份。
 
 - 签名对象含 `code="host_deleted"`、整数 `protocol=1`、`host_id`、`host_gen`、`install_id`、`deletion_id`、`nonce`、整数 Unix 秒 `issued_at` 和 `expires_at=issued_at+300`。按键排序，以 UTF-8 编码紧凑 JSON（`sort_keys=True, separators=(",", ":"), ensure_ascii=False`）。用十六进制解码后的 32 字节安装密钥计算 HMAC-SHA256，追加小写十六进制字段 `proof`。
-- 客户端须核验字段、当前安装、当次未消费挑战、有效期和签名，按删除编号幂等处理。任何状态码或错误文字单独出现都不能触发卸载。
+- 客户端核验完整字段、当前安装、当次挑战、有效期和签名。签发时间最多领先本机 30 秒，到期即拒绝。启动器持久记录删除编号，按安装幂等收尾。任何状态码或错误文字单独出现都不能触发卸载。
 - 仅清理完成后向 `POST /api/agent/ack` 发送同组请求头和新挑战。请求体只含 `code="uninstall_completed"`、`protocol=1`、三个身份字段、`deletion_id`、本次 `nonce` 及同规则计算的 `proof`。成功回 200 和 `{"ok":true}`。不执行普通指令确认，重复提交回 401。
 - 未确认墓碑从首次删除起保留 180 天。确认后转为 `acknowledged`，立即停止签发并再留 7 天。查询、重试均不续期。到期后普通 401 无法判断删除原因。

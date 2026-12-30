@@ -3313,6 +3313,9 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             pass
         qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        # 启动探测只走鉴权和撤销响应，普通零超时 poll 仍会取走待执行指令。
+        if qs.get("revocation_probe") == "1" and self.headers.get("X-Labmon-Agent-Revocation") == "1":
+            return self._json(200, {"ok": True})
         try:
             timeout = float(qs.get("timeout") or AG.POLL_MAX_S)
         except ValueError:

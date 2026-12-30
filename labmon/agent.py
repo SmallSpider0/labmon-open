@@ -590,8 +590,8 @@ def maintain_deletions() -> dict[str, bool]:
 
 
 def _proof(key: str, payload: dict) -> str:
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    return hmac.digest(bytes.fromhex(key), raw, "sha256").hex()
+    from .labmon_agent import _revocation_proof
+    return _revocation_proof(key, payload)
 
 
 def _deletion_match(data: dict, digest: str, headers: Message | Mapping[str, str], now: int) -> dict | None:
