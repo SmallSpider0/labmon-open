@@ -267,7 +267,11 @@ class HybridTest(SmallTest):
         collect._recompute_all_done_ts(snap, T, summaries)
         self.assertEqual(snap["all_done_ts"], eta - 7)
         self.assertIsNone(ln["eta_ts"])
+        collect.recompute_view_derived_state(snap, None, T)
+        self.assertEqual(snap["all_done_ts"], eta - 7)
         snap["jobs"].pop()
+        collect.recompute_view_derived_state(snap, None, T)
+        self.assertIsNone(snap["all_done_ts"])
         collect._recompute_all_done_ts(snap, T, summaries)
         self.assertIsNone(snap["all_done_ts"])
 

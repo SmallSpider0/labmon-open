@@ -2407,6 +2407,46 @@ class ColabPoolRecheckRegressionTest(MediumTest):
         self.assertTrue(att2["attempt_id"])
         self.assertEqual(CLP.get_pool("colab:alice")["job_counts"]["running"], 1)
 
+    def test_view_summary_coverage_after_filtering(self):
+        lane = dict(id="batch", host="h1", unfinished=1, plan_version="v", eta_ts=T0 + 10)
+        other = dict(lane, id="other", host="colab:bob")
+        job = dict(id="a", lane="batch", status="queued")
+        for hidden in ("空池", "同版车道", "仅待排行"):
+            with self.subTest(hidden=hidden):
+                jobs = [job]
+                lanes = [lane]
+                if hidden != "仅待排行":
+                    lanes.append(dict(other, unfinished=int(hidden == "同版车道")))
+                if hidden != "空池":
+                    jobs.append(dict(job, id="b", host="colab:bob", lane=lanes[-1]["id"]))
+                snap = dict(id="proj-a", generated=T0, lanes=lanes, jobs=jobs)
+                CL._recompute_all_done_ts(snap, T0, {"v": (len(jobs), T0 + 500)})
+                raw = json.loads(json.dumps(snap))
+                view = S._project_projection(raw, _ident("alice"), "proj-a")
+                self.assertEqual(view["all_done_ts"], T0 + 500 if hidden == "空池" else None)
+                self.assertNotIn("colab:bob", json.dumps(view))
+                self.assertNotIn("_project_ends", view)
+                admin = S._project_projection(raw, _ident("boss", "admin"), "proj-a")
+                self.assertEqual(admin["all_done_ts"], T0 + 500)
+                self.assertNotIn("_project_ends", admin)
+                self.assertEqual(raw, json.loads(json.dumps(snap)))
+
+    def test_summary_inputs_stay_in_base_snapshot(self):
+        from labmon import api
+        snap = dict(id="proj-a", generated=T0, lanes=[], jobs=[])
+        CL._recompute_all_done_ts(snap, T0, {"v": (2, T0 + 500)})
+        save_json(PJ.out_dir("proj-a") / "snapshot.json", snap)
+        for viewer in (None, _ident("alice")):
+            self.assertNotIn("_project_ends", api.status("proj-a", viewer=viewer)["data"])
+        self.assertNotIn("_project_ends", CL.render_offline("page.html", snap))
+        self.assertIn("_project_ends", snap)
+
+    def test_view_without_summary_uses_lane_eta(self):
+        snap = dict(lanes=[dict(id="a", unfinished=1, eta_ts=T0 + 20)], all_done_ts=None)
+        CL.recompute_view_derived_state(snap, None, T0)
+        self.assertEqual(snap["all_done_ts"], T0 + 20)
+        self.assertNotIn("_project_ends", snap)
+
     def test_r3_p1_2_recompute_view_derived_state_delegates_to_canonical_helpers(self) -> None:
         alice = _ident("alice")
         CLP.ensure_pool("alice", t=T0)

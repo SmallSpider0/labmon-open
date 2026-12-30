@@ -3247,6 +3247,11 @@ def _summary_end(busy: list, jobs: list, summaries: dict, exact: float | None) -
 
 def _recompute_all_done_ts(snap: dict, t: float, summaries: dict | None = None) -> None:
     """按当前车道重算项目级 all_done_ts / eta_reasons / eta_hi（唯一实现，供 _lanes 与查看者视图重算共用）。"""
+    # 随基础快照保留本轮选版的覆盖数和结束时间，查看者裁剪后再按同版待排行校验。
+    if summaries:
+        snap["_project_ends"] = summaries
+    else:
+        snap.pop("_project_ends", None)
     busy = [ln for ln in (snap.get("lanes") or ()) if isinstance(ln, dict) and ln.get("unfinished")]
     # 有意暂停的车道没有 ETA，不计；临时主机还在准备的车道完成时刻未知，整个项目的“全部完成”也写未知（#576 审查）
     prep = any(ln.get("prep") and not ln.get("paused") for ln in busy)
@@ -3266,6 +3271,15 @@ def _recompute_all_done_ts(snap: dict, t: float, summaries: dict | None = None) 
             proj_hi = clean_eta_hi(hi_cand, all_end)
             if proj_hi is not None:
                 snap["eta_hi"] = proj_hi
+
+
+def without_project_ends(snap: dict) -> dict:
+    """输出时移除内部摘要，保留共享基础快照。"""
+    if "_project_ends" not in snap:
+        return snap
+    out = dict(snap)
+    out.pop("_project_ends")
+    return out
 
 
 def project_lite_projection(view: dict, *, window_s: int = 48 * 3600) -> dict:
@@ -4339,7 +4353,7 @@ def recompute_view_derived_state(snap: dict, cfg: dict | None, t: float) -> None
 
     # 2. 直接复用 _recompute_all_done_ts 唯一实现重算 all_done_ts
     if "all_done_ts" in snap:
-        _recompute_all_done_ts(snap, t)
+        _recompute_all_done_ts(snap, t, snap.get("_project_ends"))
 
     # 3. 直接复用 _no_work 唯一实现重算 no_work_since 与跑空告警
     if "no_work_since" in snap or "alerts" in snap:
@@ -5462,13 +5476,19 @@ asset_sig = _pages.asset_sig
 static_assets = _pages.static_assets
 ui_version = _pages.ui_version
 online_shell = _pages.online_shell
-render_offline = _pages.render_offline
 render_login = _pages.render_login
 write_page = _pages.write_page
-render = _pages.render
 pwa_manifest = _web.pwa_manifest
 pwa_icon_png = _web.pwa_icon_png
 _normalize_overview_waiting = _pages._normalize_overview_waiting
+
+
+def render_offline(tpl: str, data: dict, title: str | None = None) -> str:
+    return _pages.render_offline(tpl, without_project_ends(data), title)
+
+
+def render(snap: dict, out_dir: Path) -> Path:
+    return _pages.render(without_project_ends(snap), out_dir)
 
 
 def _project_hash(data: object) -> str:
