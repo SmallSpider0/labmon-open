@@ -2560,9 +2560,9 @@ def _joint_limits(q: dict, lane: dict, jobs: list[dict], raw: dict, work: dict, 
         return
     if blocked:
         return _no_consumer(q, lane, queued, work, alerts)
-    evidence = {}
+    evidence, overruns = {}, {}
     if q.get("project") and q.get("root") and q.get("jobs"):
-        evidence = lane_admission(entries, consumers, q["project"], q["root"], q["jobs"])
+        evidence = lane_admission(entries, consumers, q["project"], q["root"], q["jobs"], overruns=overruns)
     affected = []
     source = {j["name"]: j for j in raw.get("jobs") or ()}
     for job in queued:
@@ -2574,6 +2574,11 @@ def _joint_limits(q: dict, lane: dict, jobs: list[dict], raw: dict, work: dict, 
         minutes = max(evidence.get(name) or 0, hints.get("est_min") or 0) or None
         reason, why = PO.joint_capacity(entries, consumers, gpu_n, floor, t, check,
                                         project=q.get("project"), name=name, admit_min=minutes, source=source_id)
+        if name in overruns and PO.capacity_overrun(entries, consumers, q.get("project"), name, overruns[name], source_id):
+            job["overrun"] = True
+            if reason == "job_too_long":
+                from .worker.pure import OVERRUN_WHY
+                why = OVERRUN_WHY
         if reason in JOB_LIMIT_CODES:
             affected.append((job, why))
             job.update(plan=None, nofit_reason=reason, code=reason)

@@ -1074,7 +1074,7 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
     ),
     "pool_job_limit": FeatureSpec(
         "单格任务时长上限",
-        "共有池成员和代领主机按执行池限制新任务时长",
+        "共有池成员和代领主机按执行池限长，同类先试跑一条，超限后拦截后续同类",
         _check_pool_claim,
     ),
     "pool_claim": FeatureSpec(

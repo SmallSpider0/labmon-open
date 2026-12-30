@@ -9,6 +9,7 @@ import sys
 import tempfile
 
 from . import amd
+from . import runtime as _RT
 from . import common as _C
 from . import osutil as _OS
 from . import queue as _Q
@@ -1532,10 +1533,20 @@ class MeasureMixin:
                       **({"ka": self.bka[k]} if k in self.bka else {})}
         return out
 
-    def gpu_sample(self, t, jobs=None, only=None):
+    def refresh_rates(self, jobs=None, rates=None, mono_now=None):
+        jobs = self.running.values() if jobs is None else jobs
+        if rates is None:
+            rates = self.live_accounting(jobs)[1]
+        mn = _C.time.monotonic() if mono_now is None else mono_now
+        for j in jobs:
+            if not j.get("ext"):
+                _RT.advance(j, mn, rates[id(j)])
+
+    def gpu_sample(self, t, jobs=None, only=None, mono_now=None):
         """同一轮先量完全部任务，再按显存、算力与挂起状态统一分摊。"""
         jobs = self.running.values() if jobs is None else jobs
-        shares = self.live_cards(jobs)
+        shares, rates = self.live_accounting(jobs)
+        self.refresh_rates(jobs, rates, mono_now)
         for j in jobs if only is None else only:
             u = j.setdefault("use", {})
             u.update(gpu_s=gpu_seconds(j, t, shares[id(j)]), gpu_t=max(t, u.get("gpu_t", t)))

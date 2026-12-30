@@ -10,6 +10,7 @@ import shutil
 import subprocess
 
 from . import common as _C
+from . import runtime as _RT
 from . import osutil as _OS
 from . import ops as _OP
 from . import pure as _P
@@ -969,12 +970,12 @@ def recover_fair(q, cur):
         try:
             item = _read_reg(_drain_path(cur[3], q["key"]))
             attempt, meta = item["fair"][cur[0]]
-            return _P.fair_fields(meta) if attempt == cur[4] else {}
+            return {**_P.fair_fields(meta), **{k: meta[k] for k in _RT.LIMITS if k in meta}} if attempt == cur[4] else {}
         except _JOINT_ERRORS:
             return {}
     for line in _cur_lines(q["state"], strict=False):
         if _parse_cur_line(line) == cur:
-            return _P.current_fair(line.split())
+            return {**_P.current_fair(line.split()), **_RT.recover(line.split())}
     return {}
 
 
@@ -1230,7 +1231,12 @@ def claim_try(q, name, host, t0, *, stack=None, cmd=None, fair=None, recheck=Non
         return None, "联合授权、锁或认领状态不可核实，这轮不放行", False
 
 
-def _claim_limit(q, host, name, cmd):
+def pool_claims(q, bindings):
+    """联合清单按 current 中固化的执行池分开试跑，授权变化不改变存量归属。"""
+    return [c[0] for c, binding in bindings.items() if binding["pool"] == q["_grant"]["pool"]]
+
+
+def _claim_limit(q, host, name, cmd, fair):
     """没有启动回调的直接认领也只接受当前有效策略。"""
     h = row_hints(name, cmd)
     if h.get("scratch") or h.get("scratch_error"):  # 直接认领没有本机容量快照
@@ -1241,12 +1247,19 @@ def _claim_limit(q, host, name, cmd):
         if not isinstance(doc, dict) or _S.limit_policy(path, doc, persist=False).get("job_limit_error"):
             return False
         rule = _P.job_policy(doc, q)
+        if _P.project_hit(_P.allowed_projects(doc, False), q.get("project")):
+            return False
+        if rule.get("max_job_min") or h.get("timeout_min"):
+            fair.update(_P.run_limits(doc, dict(h, name=name, project=q["project"]), q), timeout_min=h.get("timeout_min"))
         if not rule.get("max_job_min"):
             return True
         r = dict(h, project=q["project"], name=name)
         ix = _S.hist_index(_C.load_hist({}) or [], _C.load_hist_resets({}), dur=True)
-        r["admit_min"] = _P.admit_minutes(ix.admit, r)
-        return not _P.job_block(doc, r, q=q)
+        code = _RT.guard(doc, r, ix.admit, q)
+        fair["_canary"] = r.get("_canary")
+        if code:
+            fair["_block"] = code
+        return not code
     except (ValueError, TypeError, OSError, AttributeError):
         return False
 
@@ -1279,8 +1292,10 @@ def _claim_locked(q, name, host, t0, cmd, fair, recheck=None):
         seen = {}
         if cmd is not None and cmd != rmap[name].strip():
             return None, "清单行已变化", True
-        if not (recheck() if recheck else _claim_limit(q, host, name, rmap[name])):
-            return None, "调度策略或时长依据已变化", True
+        if fair is None:
+            fair = {}
+        if not (recheck() if recheck else _claim_limit(q, host, name, rmap[name], fair)):
+            return None, fair.pop("_block", "调度策略或时长依据已变化"), True
         if joint:
             lines, bindings, seen = _joint_state(q)
             parsed = list(bindings)
@@ -1295,6 +1310,12 @@ def _claim_locked(q, name, host, t0, cmd, fair, recheck=None):
         hit = next((c for c in parsed if c[0] == name), None)
         if hit is not None:
             return None, "%s 刚被主机 %s 领走" % (name, hit[3] or "?"), True
+        # 当前清单锁同时保护 PID 0、握手后的行和旧版没有时限尾列的行。
+        canary = fair.pop("_canary", None)
+        if canary:
+            names = pool_claims(q, bindings) if joint else [c[0] for c in parsed]
+            if _RT.canary_block(canary, {_P.base_name(n) for n in names}):
+                return None, _P.CANARY_WAIT, False
         markers = set(os.listdir(st))
         if marked(markers, name):
             return None, "%s 刚标完" % name, True
@@ -1338,7 +1359,7 @@ def _claim_locked(q, name, host, t0, cmd, fair, recheck=None):
             line += " %s %d" % (q["_grant"]["pool"], q["generation"])
             _drop_joint_wait(q, name)
         elif fair:
-            line += _P.fair_token(fair)
+            line += _P.fair_token(fair) + _RT.token(fair)
         _put_cur(st, lines + [line])
         return att, None, False
 

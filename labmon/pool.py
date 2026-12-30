@@ -419,7 +419,7 @@ def submission_target(project: str, hid: str, pools: str | list[str] | None, who
 
 def limit_capable(entry: dict) -> bool:
     return bool(entry.get("worker_up") and CF.host_online(entry)
-                and WP.JOB_LIMIT_CAP in ((entry.get("status") or {}).get("caps") or ())
+                and WP.JOB_GUARD_CAP in ((entry.get("status") or {}).get("caps") or ())
                 and CP.supports(CP.caps_of_entry(entry), "pool_job_limit")[0])
 
 
@@ -458,7 +458,7 @@ def joint_ready(sc: dict, chosen: dict, hs: list[dict], pm: dict, caps: Mapping[
         if members and all(hid in permitted and hid in active and CF.home_key(active[hid]) == _dom_key(pc["worker_home"])
                            and CP.supports(CP.host_caps(active[hid], pool_map=pm), "joint_claim")[0]
                            and (caps is None or (WP.joint_capable(caps.get(hid))
-                                                and (not pc.get("max_job_min") or WP.JOB_LIMIT_CAP in caps[hid]))) for hid in members):
+                                                and (not pc.get("max_job_min") or WP.JOB_GUARD_CAP in caps[hid]))) for hid in members):
             ready[pid] = pc
     return ready
 
@@ -1550,12 +1550,18 @@ def limit_context(project: str, hosts: dict, pm: dict, entries: dict) -> dict:
         if not e.get("worker_up") or not CF.host_online(e) or st.get("job_limit_error") or rule.get("max_job_min") != limit:
             continue
         if limit and (not limit_capable(e) or not st.get("job_limit_revision")
-                      or (project in rule.get("job_limit_exempt_projects", ())) != exempt):
+                      or WP.limit_exempt(rule, project) != exempt):
             continue
         targets[hid] = dict(pool=pid, limit=limit, revision=st.get("job_limit_revision"), cards=_card_limits(st))
     if not targets:
         raise CF.ConfigError("没有就绪的执行主机，请检查 worker 在线状态、版本和单格时长策略同步")
     return dict(job_limit=dict(project=project, exempt=exempt, targets=targets))
+
+
+def capacity_overrun(entries, hosts, project, name, lower, source=None):
+    """仅在超限下界本身足以排除该池时标出来源。"""
+    job = dict(project=project, name=name, shared=source, admit_min=lower)
+    return any(WP.job_block((entries.get(h) or {}).get("status") or {}, job) == "job_too_long" for h in hosts)
 
 
 def joint_capacity(by_host: _Hosts, consumers: Collection[str], gpu_n: int | None, floor: float,
@@ -1792,6 +1798,7 @@ def _pool_waiting(index: _PoolQueueIndex, by_host: _Hosts, ordered_consumers: _R
                 st_code = wait_state(w)
                 item = {
                     "kind": w.get("kind") or "queue",
+                    **({"overrun": True} if w.get("overrun") else {}),
                     "project": w.get("project"),
                     "name": n,
                     "root": w.get("root"),
@@ -1916,6 +1923,7 @@ def _shared_wait_item(index: _PoolQueueIndex, dk: _JobKey, cands: _Rows, plan_sh
             start_v = None
     return {
         "kind": rep.get("kind") or "queue",
+        **({"overrun": True} if rep.get("overrun") and not rep.get("joint") else {}),
         "project": rep.get("project"),
         "name": n,
         "root": rep.get("root") or pinfo.get("root"),
@@ -2169,7 +2177,8 @@ def _joint_items(rows: PV.QueueRows, regs: list[dict], now: float | None) -> dic
             item = items[0]
         owner = {w["wait_pool"] for _, w in cands if w.get("wait_pool") in dests}
         item.update(joint=rid, generation=rows.generation[rid], wait_pool=next(iter(owner)) if len(owner) == 1 else None)
-        minutes = ((row.get("todo") or {}).get("admission") or {}).get(n)
+        lower = row.get("admit_overrun_min")
+        minutes = max(((row.get("todo") or {}).get("admission") or {}).get(n) or 0, lower or 0) or None
         req = ((row.get("todo") or {}).get("requirements") or {}).get(n)
         floor = req[1] if req else max((w.get("vram_floor", w.get("vram")) or 0 for _, w in cands), default=0)
         if req:
@@ -2179,7 +2188,7 @@ def _joint_items(rows: PV.QueueRows, regs: list[dict], now: float | None) -> dic
         if reason and not item.get("dep") and not item.get("held"):
             state = reason if reason in WP.JOB_LIMIT_CODES else "nofit" if reason in JOINT_NOFIT else "paused" if reason in ("drain", "disk_gate") else "other"
             item.update(state=state, backlog=False, nofit_reason=reason, why=why, start=None, pos=None, est_host=None)
-        elif not reason and (item.get("state") == "nofit" or item.get("state") in WP.JOB_LIMIT_CODES):
+        elif not reason and item.get("state") in ("nofit", WP.CANARY_WAIT, *WP.JOB_LIMIT_CODES):
             # 单台放不下不能覆盖同登记的其他可用主机。
             item.update(state="backlog", backlog=True, why="等待允许池认领")
         for pid in dests:
@@ -2188,8 +2197,15 @@ def _joint_items(rows: PV.QueueRows, regs: list[dict], now: float | None) -> dic
                 local_reason, local_why = capacity(rid, pid, local, item.get("gpu_n"), floor, check)
                 state = ("nofit" if local_reason in JOINT_NOFIT else "expected" if item.get("est_host") in local
                          else "shared" if len(dests) > 1 else "eligible")
-                if local_reason in WP.JOB_LIMIT_CODES:
+                canary = any(h in local and w.get("code") == WP.CANARY_WAIT for h, w in cands)
+                if not local_reason and canary:
+                    local_reason, local_why = WP.CANARY_WAIT, WP.wait_state_info(WP.CANARY_WAIT)["why"]
+                if local_reason in (*WP.JOB_LIMIT_CODES, WP.CANARY_WAIT):
+                    overrun = lower and local_reason == "job_too_long" and capacity_overrun(by_host, local, p, n, lower)
+                    if overrun:
+                        local_why = WP.OVERRUN_WHY
                     out.setdefault(pid, []).append(dict(item, joint_status="skipped", state=local_reason,
+                                                        **({"overrun": True} if overrun else {}),
                                                         why=local_why, start=None, pos=None, est_host=None))
                     continue
                 out.setdefault(pid, []).append(dict(item, joint_status=state))

@@ -18,7 +18,7 @@ from .forecast_base import (
     _ForecastTimeout, _check_budget, _forecast_start, _iint, _priv_lanes, uwin_stale_card_cap,
 )
 from .forecast_rate import (
-    _ps_cr_of,
+    _dep_time, _ps_cr_of, _run_fields,
 )
 from .forecast_room import (
     _hi_ext_reg, _live_runs, _norm_ext_reg, _room_count, consumer_list, joint_host_pool, peer_room, shared_room, sim_snapshot,
@@ -59,8 +59,8 @@ def _simulate(sim: _SimInputs, **outputs):
 
 
 def _add_ends(ends, jobs, out):
-    ends.update(((y["project"], y["name"]), y["t1"]) for y in jobs if y.get("t1") is not None)
-    ends.update(((e["project"], e["name"]), e["t1"]) for e in out)
+    ends.update(((y["project"], y["name"]), _dep_time(y)) for y in jobs if y.get("t1") is not None)
+    ends.update(((e["project"], e["name"]), _dep_time(e)) for e in out)
 
 
 def _uncertain_job(y, now):
@@ -268,7 +268,7 @@ class ForecastMixin:
                         if cr_sl is not None:
                             yj["_ps_cr"] = cr_sl
             sjobs.append(yj)
-        return dict(base, jobs=sjobs, **({"renew_resume": resume} if resume else {}))
+        return dict(base, jobs=sjobs, clock_full=set(getattr(self, "ufull", None) or ()), **({"renew_resume": resume} if resume else {}))
 
     def _peer_room_fallback(self, h, v, now, pol):
         """为旧版未报 est_t1 的健康同伴机 shared_room 补齐在跑未知时长任务的推演释放时刻（不改原 dict，#920）。"""
@@ -407,7 +407,7 @@ class ForecastMixin:
             hosts = [h for h, p in speers[k].items() if h != self.host and (
                 p.get("take") or (((views.get(h) or {}).get("ext_reg") or [0, (), 0, 0, 0])[4] and self._peer_reg_ok(h, x["project"], v["pool"]))
             )] + ([self.host] if (v["take"] or k in reg_lanes) else [])
-            run = [(y["project"], y["name"], _rel_t1(y), 0.0 if y.get("hold") else float(y.get("cards") or 0.0), bool(y.get("est_end")))
+            run = [(y["project"], y["name"], _rel_t1(y), 0.0 if y.get("hold") else float(y.get("cards") or 0.0), bool(y.get("est_end") or y.get("timeout_risk")))
                    for y in own_run] + list(x["ext"] or ())
             run_hosts = [self.host] * len(own_run) + list(x.get("ext_hosts") or ())
             lists.append(dict(x, hosts=hosts, run=run, run_hosts=run_hosts, pk=v["pk"]))
@@ -672,7 +672,7 @@ class ForecastMixin:
         plan = index[host, "plan"].get((q["project"], path, c[0]))
         if not plan or not _PV.same_run(plan, job.get("t0")) or not _fin(plan.get("t1")):
             return job, None
-        return job, plan["t1"]
+        return job, _dep_time(plan)
 
     @staticmethod
     def _claim_cards(pj, peer_info):
@@ -838,11 +838,14 @@ class ForecastMixin:
                     cr_r = 1.0 if _C.is_hold(n) else _S.dur_c_ref(evidence)
                 est_r = self.qest.get(k, {}).get(n) or _S.estimate(self.hist, dict(h, name=n, project=q["project"]), live=self.live_cpu(), resets=getattr(self, "hist_resets", None))
                 minutes = (evidence or {}).get("admit_min")
-                if is_prx and minutes is None:
+                if is_prx:
                     ix = _S.hist_index(self.hist, getattr(self, "hist_resets", None), dur=True)
-                    minutes = _P.admit_minutes(ix.admit, dict(h, project=q["project"], name=n))
+                    h = dict(h)
+                    minutes = _P.admit_minutes(ix.admit, dict(h, project=q["project"], name=n), evidence=h)
                 hints = dict(h, q=q, admit_min=max(minutes or 0, h.get("admit_min") or 0, h.get("est_min") or 0) or None)
                 job = self.job_spec(n, hints, est_r, dur_r, dk_r, cut_r, v_tail=_vtail_for(n, h), c_ref=cr_r)
+                if not q.get("shared") and _P.job_policy(pol, q).get("max_job_min") and not job.get("known_short"):
+                    job["canary_pool"] = True
                 missing = ctx["missing_files"].get((k, n))
                 if missing:
                     if q.get("shared"):
@@ -920,9 +923,9 @@ class ForecastMixin:
     def _forecast_apply_bl_adj(sim_run, out, bl_adj):
         """将共享积压 PS 调整写回本机在跑与计划行副本，返回 (sim_run, next_bl_ext)。"""
         s_jobs, n_run, next_bl_ext = list(sim_run["jobs"]), len(sim_run["jobs"]), {}
-        for pos_i, (new_t1, new_vt) in bl_adj.items():
+        for pos_i, (new_t1, new_vt, *clock) in bl_adj.items():
             if pos_i < n_run:
-                ly = dict(s_jobs[pos_i])
+                ly = dict(s_jobs[pos_i], **(clock[0] if clock else {}))
                 if ly.get("t1") is not None:
                     ly["t1"] = new_t1
                 elif ly.get("est_t1") is not None:
@@ -930,11 +933,11 @@ class ForecastMixin:
                 if new_vt is not None and ly.get("reclaim"):
                     ly["reclaim"] = [[new_vt, ev[1], ev[2]] if ev[1] == "vram" else list(ev) for ev in ly["reclaim"]]
                 s_jobs[pos_i] = ly
-                next_bl_ext[(ly["key"], ly["name"])] = (new_t1, new_vt)
+                next_bl_ext[(ly["key"], ly["name"])] = (new_t1, new_vt, *clock)
             elif pos_i - n_run < len(out):
                 eo = out[pos_i - n_run]
-                eo["t1"] = new_t1
-                next_bl_ext[(eo["key"], eo["name"])] = (new_t1, new_vt)
+                eo.update(clock[0] if clock else {}, t1=new_t1)
+                next_bl_ext[(eo["key"], eo["name"])] = (new_t1, new_vt, *clock)
         return dict(sim_run, jobs=s_jobs), next_bl_ext
 
     def forecast(self, queues, reqs, limits, now, pol):
@@ -984,7 +987,7 @@ class ForecastMixin:
         jobs = _hi_jobs(now, sim.snap["jobs"])
         reg = _hi_ext_reg(sim.snap, sim.ext_reg, now, sim.cut) if sim.ext_reg else None
         ends = dict(base_ends)
-        ends.update(((y["project"], y["name"]), y["t1"]) for y in jobs)
+        ends.update(((y["project"], y["name"]), _dep_time(y)) for y in jobs)
         views = {h: _hi_view(now, v) for h, v in bl.views.items()
                  if bl.lists and h != self.host and isinstance(v, dict)}
         lists = [dict(q, run=[(x[0], x[1], _hi_time(now, x[2]), x[3], x[4]) if _uncertain_run(x, now) else x
@@ -1015,7 +1018,7 @@ class ForecastMixin:
                 stuck.update(blocked)
             if i + 1 >= count or _time.monotonic() - t_go >= _C.FORECAST_BUDGET_S * 0.75:
                 break
-            nxt = {(e["project"], e["name"]): e["t1"] for e in out + shared}
+            nxt = {(e["project"], e["name"]): _dep_time(e) for e in out + shared}
             if nxt == local:
                 break
             local = nxt
@@ -1050,7 +1053,7 @@ class ForecastMixin:
             lk = e.get("lane") or e["key"]
             rel_ts.setdefault(lk, []).append(_rel_t1(e))
             ln = lanes.setdefault(lk, dict(info[lk], jobs=[], stuck=None, stuck_dep=None))
-            x = {"name": e["name"], "t0": round(e["t0"]), "t1": e["t1"] and round(e["t1"]),
+            x = {**_run_fields(e), "name": e["name"], "t0": round(e["t0"]), "t1": e["t1"] and round(e["t1"]),
                  "gpus": [u if _iint(u) else idx.get(u) for u in e["gpus"]],
                  **({"run": True} if e.get("run") else {"after": e["after"]} if e.get("after") else {}),
                  **({"est_end": True, "est_t1": round(e["est_t1"])} if e.get("est_end") and _fin(e.get("est_t1")) else {}),
@@ -1203,8 +1206,8 @@ class _ForecastRun(ForecastMixin):
                 out = self._private_rows(out, stuck, qs, bl_priv)
                 out = out + bo
                 stuck.update(bstuck)
-            new_local = {(e["project"], e["name"]): e["t1"] for e in out}
-            new_run = {(y["project"], y["name"]): y["t1"] for y in sim_run["jobs"]}
+            new_local = {(e["project"], e["name"]): _dep_time(e) for e in out}
+            new_run = {(y["project"], y["name"]): _dep_time(y) for y in sim_run["jobs"]}
             ends_out = dict(base_ends)
             ends_out.update(new_run)
             ends_out.update(new_local)

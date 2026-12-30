@@ -1008,7 +1008,7 @@ def hold_until(S, cards, t, *, request=None):
 
 # 放不了的原因：同一个判定两种说法。真放行写全（给看板的等待表与事件），推演只要一句短的（plan 里 stuck 的“一直排不上，…”）。
 WHY = {
-    **{code: (info["label"], info["why"]) for code in _P.JOB_LIMIT_CODES for info in [_P.wait_state_info(code)]},
+    **{code: (info["label"], info["why"]) for code in (*_P.JOB_LIMIT_CODES, _P.CANARY_WAIT) for info in [_P.wait_state_info(code)]},
     "job_policy": ("等待调度策略同步", "等待调度策略同步"),
     "pool_pause": ("%(note)s", "%(note)s"),
     "nofit_ram": ("放不下（要的比容器内存还大）",
@@ -2131,7 +2131,7 @@ def limit_policy(sched, d, persist=True):
 
 def limit_history(ctx, cache=None):
     """限长操作按需读取已部署的共享历史。轻量代办不另实现水印和索引。"""
-    if _P.JOB_LIMIT_CAP not in _C.CAPS:
+    if _P.JOB_GUARD_CAP not in _C.CAPS:
         raise ValueError()
     project = ctx["project"]
     for host, target in ctx["targets"].items():
@@ -2146,7 +2146,7 @@ def limit_history(ctx, cache=None):
         rule = _P.job_policy(d, {"shared": target["pool"]})
         if (_P.project_hit(_P.allowed_projects(d, False), project)
                 or rule.get("max_job_min") != target["limit"] or (target["limit"] and
-                (project in rule.get("job_limit_exempt_projects", ())) != ctx["exempt"])):
+                _P.limit_exempt(rule, project) != ctx["exempt"])):
             raise ValueError()
     # 同批复用增量读取，锁内仍检查历史文件和水印变化。
     cache = {} if cache is None else cache
@@ -3334,6 +3334,9 @@ class SchedMixin(_C.WorkerHomeMixin):
             marks = {}
             jobs.append({"key": j["key"], "lane": _C.lane_key(j), **quota_fields(j.get("q")), "project": j.get("project"), "name": j["name"], "t0": j["t0"], "t1": self.run_end(j, now, marks=marks), **marks,
                          **({"pool": j["pool"]} if "pool" in j else {}), **_P.fair_fields(j),
+                         **({k: j.get(k) for k in ("pool_max_job_min", "timeout_min", "equiv_run_s", "equiv_rate", "overrun_at")}
+                            if j.get("pool_max_job_min") or j.get("timeout_min") else {}),
+                         **({"mono_elapsed": getattr(self, "_job_mono_elapsed")(j)} if j.get("timeout_min") else {}),
                          "gpus": j["gpus"], "vram": a["vram"], "ram": a["ram"], "cpu": a["cpu"], "excl": j.get("excl"), "tag": j.get("tag"),
                          "ram_src": (j.get("est") or {}).get("ram_src"), "ram_shrunk": a["ram_shrunk"],
                          **({"scratch": a["scratch"]} if "scratch" in a else {}),
@@ -3527,7 +3530,7 @@ class SchedMixin(_C.WorkerHomeMixin):
                 if d:
                     minutes = d["min"]
                     out[n] = dict(d, min=round(minutes, 1)) if isinstance(minutes, (int, float)) else d
-                h["admit_min"] = d.get("admit_min") if d else _P.admit_minutes(ixd.admit, dict(h, project=q["project"], name=n))
+                h["admit_min"] = _P.admit_minutes(ixd.admit, dict(h, project=q["project"], name=n), dd, evidence=h)
                 k = (q["key"], h["tag"], _C.base_name(n), h["ram"], h["vram"], h["cpus"])      # 同类任务的估计一样，清单长时省得每个都扫一遍历史
                 if k not in memo:
                     memo[k] = estimate(self.hist, dict(h, name=n, project=q["project"], root=q["root"], queue=q["jobs"]),
@@ -3783,15 +3786,18 @@ class SchedMixin(_C.WorkerHomeMixin):
         return _P.host_cards(self.info, ngpu, vram_gib, excl, util)
 
     def live_cards(self, jobs=None):
+        return self.live_accounting(jobs)[0]
+
+    def live_accounting(self, jobs=None):
         """可见外部进程与旧队列也占算力，不能把整卡负载归给本机任务。保活除外。"""
         if jobs is None:
             jobs = getattr(self, "running", {}).values()
-        full = getattr(self, "ufull", None)
+        full = None if getattr(self, "info", {}).get("gpus_stale") else getattr(self, "ufull", None)
         if full:
             gp = (g for g in getattr(self, "gp", ()) if not g.get("ka"))
             full = full - _P.ext_busy_cards({"gp": gp, "ext": getattr(self, "ext", {}).values()})
         gpus = getattr(self, "info", {}).get("gpus") or ()
-        return _P.gpu_shares(jobs, gpus, full=full, live_util=getattr(self, "_live_util", None))
+        return _P.gpu_accounting(jobs, gpus, full=full, live_util=getattr(self, "_live_util", None))
 
     def job_cards(self, j):
         """运行中的任务与同卡任务一起分摊。"""

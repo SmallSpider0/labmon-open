@@ -4366,8 +4366,9 @@ const NOFIT_REASON_KEYS = {
   per_host: {code: "per_host", lk: "common.ws_lbl_per_host", tone: "info", wk: "common.ws_why_per_host"},
   job_time_unknown: {code: "job_time_unknown", lk: "common.ws_lbl_job_time_unknown", tone: "bad", wk: "common.ws_why_job_time_unknown"},
   job_too_long: {code: "job_too_long", lk: "common.ws_lbl_job_too_long", tone: "bad", wk: "common.ws_why_job_too_long"},
+  job_canary_wait: {code: "job_canary_wait", lk: "common.ws_lbl_job_canary_wait", tone: "mute", wk: "common.ws_why_job_canary_wait"},
 };
-const JOB_LIMIT_CODES = new Set(["job_time_unknown", "job_too_long"]);
+const JOB_LIMIT_CODES = new Set(["job_time_unknown", "job_too_long", "job_canary_wait"]);
 function isJobLimitCode(code) {
   return JOB_LIMIT_CODES.has(code);
 }
@@ -4408,6 +4409,16 @@ function poolJobLimitBadge(p) {
   if (!m) return "";
   const stAttr = m.status ? ` data-pool-limit-st="${esc(m.status)}"` : "";
   return `<span class="badge b-${m.tone} tag-sm num" data-pool-limit="${m.min}"${stAttr} ${tip(m.tip)}>${esc(m.label)}</span>`;
+}
+function jobRunGuardBadge(j) {
+  const lim = j?.pool_max_job_min, eqMin = j?.equiv_run_min;
+  const hasEq = typeof lim === "number" && Number.isFinite(lim) && lim > 0 && typeof eqMin === "number" && Number.isFinite(eqMin) && eqMin >= 0;
+  if (j?.overrun_triggered) {
+    const lbl = hasEq ? t("common.pool_guard_overrun_eq", {used: Math.round(eqMin), limit: lim}) : t("common.pool_guard_overrun");
+    return `<span class="badge b-warn tag-sm num" data-overrun-guard="1" ${tip(t("common.pool_guard_overrun_tip"))}>${esc(lbl)}</span>`;
+  }
+  if (!hasEq) return "";
+  return `<span class="badge b-mute tag-sm num" data-equiv-guard="1">${esc(t("common.pool_guard_equiv", {used: Math.round(eqMin), limit: lim}))}</span>`;
 }
 function waitStateMeta(w) {
   if (w && typeof w === "object" && w.nofit_reason && Object.prototype.hasOwnProperty.call(NOFIT_REASON_KEYS, w.nofit_reason)) {

@@ -4578,8 +4578,8 @@ function affects(h) {
   return ps.length > 1 ? `<div class="pop-w">${esc(t("member.sh_rn_affects", {list: ps.map(p => projName(p, {plain: true}).trim()).join(t("member.sh_sep_comma"))}))}</div>` : "";
 }
 function jobLine(j) {
-  const p = j.prog?.progress, t0 = j.t0, eta = j.prog?.eta_ts;
-  return `${projName(j.project)}<b>${esc(j.name)}</b>${p ? ` ${p[0]}/${p[1]}` : ""}${t0 ? esc(t("member.sh_rn_job_ran", {dur: dur(D.generated - t0)})) : ""}${eta ? esc(t("member.sh_rn_job_eta", {ts: tsHM(eta)})) : ""}`;
+  const p = j.prog?.progress, t0 = j.t0, eta = j.prog?.eta_ts, g = jobRunGuardBadge(j);
+  return `${projName(j.project)}<b>${esc(j.name)}</b>${p ? ` ${p[0]}/${p[1]}` : ""}${t0 ? esc(t("member.sh_rn_job_ran", {dur: dur(D.generated - t0)})) : ""}${eta ? esc(t("member.sh_rn_job_eta", {ts: tsHM(eta)})) : ""}${g ? ` ${g}` : ""}`;
 }
 // 缺本地文件又补不了的等待项（worker 等待项的 miss）：提醒、概况条与本地依赖表都按它认
 

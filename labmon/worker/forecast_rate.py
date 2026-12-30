@@ -12,6 +12,67 @@ from .forecast_base import (
 )
 
 
+RUN_FIELDS = ("natural_t1", "timeout_at", "timeout_risk", "truncated", "timeout_kind", "pool_max_job_min", "overrun_at", "overrun_risk")
+
+
+def _dep_time(y):
+    end = y.get("t1")
+    return _DP.TimeoutEnd(end) if end is not None and y.get("timeout_risk") else end
+
+
+def _run_fields(y):
+    return {k: y[k] for k in RUN_FIELDS if k in y}
+
+
+def _bind_limits(y, r, pol):
+    limit = _P.run_limits(pol, r)["pool_max_job_min"]
+    if limit or r.get("timeout_min"):
+        y.update(pool_max_job_min=limit, timeout_min=r.get("timeout_min"), equiv_run_s=0.0)
+
+
+def _run_clock(jobs, S, t, update):
+    """事件间按旧绝对速率结算。PS 只更新自然结束，截止与释放另算。"""
+    timed = [y for y in jobs if y.get("pool_max_job_min") or y.get("timeout_min")]
+    if not timed:
+        return
+    init = S.get("clock_init", S.get("ufull_init")) or {}
+    external = set(S.get("ext_busy") or ()) | set(S.get("unacct") or ()) | set(S.get("ext_theirs") or ())
+    full = {c["uuid"] for c in S["cards"] if c["uuid"] not in external
+            and _S.card_util_full(jobs, c["uuid"], init_n=init.get(c["uuid"], 0))}
+    rates = _P.gpu_accounting(jobs, S["cards"], full=full)[1]
+    for y in timed:
+        if y.get("_ext_clock"):
+            # 联合推演已计入另一批同卡任务，本机重放沿用其自然结束、截止与释放。
+            if not y.get("_replayed"):
+                y["_replayed"] = True
+                y.update(y["_ext_clock"])
+                update(y, _rel_t1(y), None)
+            continue
+        rate = rates[id(y)]
+        last, old, used = y.get("_clock", (t, rate, y.get("equiv_run_s") or 0.0))
+        used += (t - last) * old
+        y["_clock"] = t, rate, used
+        natural = y.setdefault("natural_t1", _rel_t1(y))
+        limit = y.get("pool_max_job_min")
+        end = natural
+        if y.get("timeout_min"):
+            at = y.setdefault("timeout_at", t + max(0, y["timeout_min"] * 60 - (y.get("mono_elapsed") or 0)))
+            release = at + _C.KILL_GRACE_S
+            end = min(natural, release) if natural is not None else release
+            y.update(timeout_kind="task_wall", timeout_risk=natural is None or natural >= at,
+                     truncated=natural is None or natural > release)
+        if limit:
+            # 只标出预计触线时刻。越线后不再按新的拼卡速率改写过去。
+            at = y.get("overrun_at")
+            if at is None or at > t:
+                at = t + max(0, limit * 60 - used) / rate
+            y.update(overrun_at=at, overrun_risk=end is None or end > at)
+        signature = (natural, y.get("overrun_at"), end)
+        if y.get("_published") != signature or _rel_t1(y) != end:
+            y["_published"] = signature
+            update(y, end, None)
+
+
 def _prefer_cards(x, indices, S, cache, model=None):
     """以本轮快照比较拼卡耗时，重试选卡时仍与当次常规候选比较。"""
     def no_slower(old, picked):
@@ -37,7 +98,7 @@ def _fluid_dep_targets(lanes):
 
 def _fluid_job_ok(r, proj, dep_targets, live_ram=None, has_waiter=False):
     """单行是否满足远景流体推进全部安全护栏（非占位/非成组/无依赖/非依赖目标/有限正时长/无稳态回收，#920）。"""
-    if has_waiter or r.get("miss") or r.get("miss_hosts") or r.get("hold") or r.get("gang") or r.get("deps") or r.get("deps_any") or r.get("v_tail"):
+    if has_waiter or r.get("timeout_min") or r.get("miss") or r.get("miss_hosts") or r.get("hold") or r.get("gang") or r.get("deps") or r.get("deps_any") or r.get("v_tail"):
         return False
     du = r.get("dur")
     if not (_fin(du) and float(du) > 0.0):
@@ -383,7 +444,7 @@ def _ps_init_live(jobs, now, model=None, cache=None, active=None, limit=None):
     for i, y in enumerate(jobs):
         if limit is not None and i >= limit:
             break
-        t0_y, rt1 = y.get("t0"), _rel_t1(y)
+        t0_y, rt1 = y.get("t0"), y.get("natural_t1", _rel_t1(y))
         if (t0_y is not None and t0_y > now) or rt1 is None or rt1 <= now or y.get("hold") or not y.get("gpus") or y.get("vrel"):
             continue
         if y.get("_ps"):
@@ -418,9 +479,9 @@ def _ps_needs_clock(jobs, cur_t, peers=None):
             continue
         is_fut = t0_y is not None and t0_y > cur_t
         if is_fut:
-            if peers is None or (y.get("durk") is None and not y.get("_ps_k") and y.get("util") is None):
+            if peers is None or (not y.get("pool_max_job_min") and y.get("durk") is None and not y.get("_ps_k") and y.get("util") is None):
                 continue
-        elif not y.get("_ps"):
+        elif not y.get("_ps") and not y.get("pool_max_job_min"):
             continue
         ys = set(y["gpus"])
         for o in (peers if is_fut else all_j):
@@ -453,7 +514,7 @@ def _ps_launch_hook(yj, r, cs, active_jobs, t, t1, model, cache, on_update):
 
 def _ps_apply_t1(y, new_t1, new_vrel_t, set_end, rows=None, ends_at=None, live_out=None):
     """PS 速率重算后同步写回任务结束时刻及关联索引（simulate 与 backlog_sched 共用，#920）。"""
-    has_real = y.get("t1") is not None
+    has_real = y.get("t1") is not None or ("timeout_at" in y and y.get("est_t1") is None)
     if has_real:
         y["t1"] = new_t1
     elif y.get("est_t1") is not None:
@@ -474,12 +535,16 @@ def _ps_apply_t1(y, new_t1, new_vrel_t, set_end, rows=None, ends_at=None, live_o
                 if ev[1] == "vram":
                     ev[0] = new_vrel_t
                     break
+    if "natural_t1" in y:
+        for dst in (eo, y.get("_book"), ly):
+            if dst is not None:
+                dst.update(_run_fields(y))
     if y.get("_run_ref") is not None:
         y["_run_ref"][2] = new_t1
     pr = eo["project"] if eo is not None else (y.get("project") or (y["_run_ref"][0] if y.get("_run_ref") is not None else None))
     nm = eo["name"] if eo is not None else y.get("name")
     if has_real and pr and nm and not y.get("hold"):
-        set_end((pr, nm), new_t1)
+        set_end((pr, nm), _dep_time(y))
     if rows is not None and y.get("_row_i") is not None:
         rows[y["_row_i"]][3] = new_t1
     if ends_at is not None and y.get("_ea_i") is not None:
@@ -648,6 +713,8 @@ def _ps_recalc(jobs, t, dirty_cards, model=None, cache=None, skip=None, on_updat
                 if ev[1] == "vram":
                     ev[0] = new_vt = max(float(t) + 1e-3, new_t1 - y["_vtail_s"])
                     break
+        if "natural_t1" in y:
+            y["natural_t1"] = new_t1
         if on_update is not None:
             on_update(y, new_t1, new_vt)
 

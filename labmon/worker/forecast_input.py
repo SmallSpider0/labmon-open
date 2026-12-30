@@ -628,6 +628,7 @@ def _forecast_plan_key(fc, pending=None):
         acct_next[k] = ranch
         run_rows.append((k, j["name"], rtok, bool(j.get("ram_no_shrink")),
                          bool(j.get("vrel")), (j.get("use") or {}).get("v_off") is not None,
+                         j.get("pool_max_job_min"), j.get("timeout_min"), j.get("equiv_rate"), j.get("overrun_at"),
                          j["t0"], tuple(j["gpus"]), j.get("scratch"), j.get("excl"), j.get("pool"), j.get("fair_charge"), j.get("fair_owner"), j.get("fair_epoch")))
     live_ram_key, live_ram_next = _deadband_map(
         None if pa is None else pa.get("live_ram"),
