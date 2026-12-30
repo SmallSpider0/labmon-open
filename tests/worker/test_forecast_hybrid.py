@@ -8,6 +8,7 @@ from labmon import plan_view
 from labmon.worker import common, forecast as fc, pure
 from labmon.worker.forecast import solvers
 from labmon.worker.forecast.protocol import Budget, FrozenIR
+from labmon.worker.forecast.solvers.hybrid import _Tail
 from tests.sizes import MediumTest, SmallTest
 from tests.test_plan_view import entry
 from tools import forecast_bench as bench
@@ -178,6 +179,61 @@ class HybridTest(SmallTest):
 
 
 class HybridReplayTest(MediumTest):
+    def test_partial_batches_share_host(self):
+        src = workload([dict(lane(p, 420), per_host=1) for p in ("p", "q")])
+        expected, _, _ = bench.reference(src)
+        self.assertEqual(expected, dict.fromkeys(("p", "q"), src.as_of + 25200))
+        self.assertEqual(bench.eta(bench.solve(src)[0]), expected)
+
+    def test_interleaved_rows_share_host_at_par_limit(self):
+        queues = [lane(p, 420, par=2) for p in ("p", "q")]
+        for q in queues:
+            q["admission"].update(dict.fromkeys(q["jobs"][1::2], 2))
+        src = workload(queues, cards=4)
+        expected, _, _ = bench.reference(src)
+        self.assertEqual(expected, dict.fromkeys(("p", "q"), src.as_of + 18960))
+        self.assertEqual(bench.eta(bench.solve(src)[0]), expected)
+
+    @staticmethod
+    def _trace(src, project):
+        events = []
+        emit = _Tail._emit
+
+        def record(tail, h, book, c, probe, t, n, share):
+            placed = emit(tail, h, book, c, probe, t, n, share)
+            if placed and c["project"] == project:
+                events.append((c["name"], t, len(c["s"]["run"])))
+            return placed
+
+        with patch.object(_Tail, "_emit", record):
+            return bench.eta(bench.solve(src)[0]), events
+
+    def test_long_row_between_equal_batches(self):
+        q = lane("p", 421, par=2)
+        q["admission"]["p210"] = 300
+        src = workload([q], limits=(1000, 2))
+        exact, _ = bench.solve(src, "indexed_des", soft=-1)
+        start = dict(bench._future_jobs(exact["plan"]))["p", "p210"]["t0"]
+        self.assertEqual(start, src.as_of + 6300)
+        actual, events = self._trace(src, "p")
+        starts = [t for name, t, _ in events if name == "p210"]
+        self.assertEqual(starts, [start])
+        self.assertEqual(actual["p"], exact["ends"]["p", "p210"])
+
+    def test_private_gpar_counts_running(self):
+        src = workload([lane("p", 420)], cards=4, limits=(1000, 2))
+        private = workload([lane("q", 10, minutes=10)], cards=4)
+        q = dict(next(iter(private.queues[1].values())), shared=None, gpar=1, gpar_until=src.as_of + 100000)
+        _, shared, meta, extra, info, *rest = src.queues
+        src.queues = ([q], shared, meta, extra, {**info, q["key"]: dict(project="q", kind="queue")}, *rest)
+        exact, _ = bench.solve(src, "indexed_des", soft=-1)
+        end = max(t for (p, _), t in exact["ends"].items() if p == "q")
+        self.assertEqual(end, src.as_of + 6000)
+        actual, events = self._trace(src, "q")
+        self.assertEqual(actual["q"], end)
+        self.assertEqual([t - src.as_of for _, t, _ in events], list(range(600, 6000, 600)))
+        self.assertEqual(max(n for _, _, n in events), 1)
+
     def test_prefix_and_dispatch_isolation(self):
         source, _ = bench.workload(bench.scale_states(4000))
 

@@ -5,7 +5,7 @@ from collections import Counter
 from dataclasses import replace
 
 from ... import plan_view as _PV, pure as _P, sched as _S
-from ..base import _check_budget, _priv_lanes
+from ..base import _check_budget, _dyn_wpar_allowed, _priv_lanes
 from ..fluid import _fluid_probe_host
 from ..frontier import LazyLaneView
 from .indexed import IndexedDES
@@ -52,30 +52,53 @@ def _foldable(s, runner):
 
 
 def _fold(s, targets, runner):
-    """并行窗内只合并同一只读模板。单独结算依赖目标与整机屏障。"""
+    """只合并原序相邻的同质行。依赖和整机屏障单独结算。"""
     q, left = s["L"], s["left"]
-    jobs, groups = q["jobs"], {}
-    stage = 0
+    jobs, groups = q["jobs"], []
     owners = q.get("wait_pools") or {}
+    last = None
     for i in left:
         if not i % 1024:
             _check_budget()
-        x = jobs.templates[i]
-        if x["excl"] == "host" or (q["project"], jobs.names[i]) in targets or s["dk"][i]:
-            stage += 1
-            groups[i] = [i, 1]
-            continue
-        group = groups.setdefault((stage, id(x), owners.get(jobs.names[i])), [i, 0])
-        group[1] += 1
+        x, name = jobs.templates[i], jobs.names[i]
+        key = None if x["excl"] == "host" or (q["project"], name) in targets or s["dk"][i] else (id(x), owners.get(name))
+        if key and key == last and groups[-1][0] + groups[-1][1] == i:
+            groups[-1][1] += 1
+        else:
+            groups.append([i, 1])
+        last = key
     left.clear()
-    batches = {}
-    for i, n in groups.values():
-        x = jobs[i]
-        hosts = tuple(h for h in s["hosts"] if h not in (x.get("miss_hosts") or ())
-                      and not _P.job_block(runner.H[h].S["pol"], x, q["project"], q))
+    return _batches(s, groups, runner)
+
+
+def _batches(s, groups, runner):
+    q, batches, cache = s["L"], {}, {}
+    for i, n in groups:
+        x = q["jobs"].templates[i]
+        if id(x) not in cache:
+            cache[id(x)] = tuple(h for h in s["hosts"] if h not in (x.get("miss_hosts") or ())
+                                 and not _P.job_block(runner.H[h].S["pol"], x, q["project"], q))
+        hosts = cache[id(x)]
         if hosts:
             batches.setdefault(hosts, []).append([i, n])
     return {h: list(reversed(g)) for h, g in batches.items()}
+
+
+def _head(s, h=None):
+    """各机只看本机能接的最早一段。跨池取走段首后重新找，不能沿用上台的候选。"""
+    groups, q = s["batch"], s["L"]
+    if len(groups) == 1:
+        eligible = next(iter(groups))
+        if h is not None and h not in eligible:
+            return
+    else:
+        eligible = min((k for k in groups if h is None or h in k), key=lambda k: groups[k][-1][0], default=None)
+        if not eligible:
+            return
+    i, n = groups[eligible][-1]
+    x = q["jobs"].templates[i]
+    return dict(s=s, lkey=q["key"], project=q["project"], name=q["jobs"].names[i], i=i,
+                eligible=eligible, r=x, since=q["since"], ngpu=x["ngpu"], excl=x["excl"], n=n, group=eligible)
 
 
 class _Tail:
@@ -91,6 +114,7 @@ class _Tail:
         self.overlap = {}
         self.protected = {h: max((x["until"] for x in v.reserved.values()), default=0)
                           for h, v in runner.H.items()}
+        self.until = dict.fromkeys(runner.H, 0)
         self.cache, self.busy = {}, {h: [] for h in runner.H}
         self.bins, self.projects = Counter(), {}
         self.fast, self.slow = [], []
@@ -180,17 +204,16 @@ class _Tail:
             if left:
                 for hosts, groups in _fold(s, r.dep_targets, r).items():
                     s["batch"].setdefault(hosts, [])[:0] = groups
-            free = (q.get("par") or 1) - len(s["run"])
-            if not s["batch"] or free <= 0:
+            if len(s["run"]) >= (q.get("par") or 1) or s.get("until", 0) > t:
                 continue
-            for eligible, group in s["batch"].items():
-                i, n = group[-1]
-                x = q["jobs"][i]
-                hosts = r._quota_hosts(s, t, eligible)
-                if hosts:
-                    rows.append(dict(s=s, lkey=q["key"], project=q["project"], name=x["name"], i=i,
-                                     eligible=hosts, r=x, since=q["since"], ngpu=x["ngpu"], excl=x["excl"],
-                                     n=n, group=eligible))
+            if s["batch"]:
+                c = _head(s)
+                assert c is not None
+                if len(s["batch"]) > 1:
+                    c["eligible"] = s["hosts"]
+                c["eligible"] = r._quota_hosts(s, t, c["eligible"])
+                if c["eligible"]:
+                    rows.append(c)
         return rows
 
     def _advance(self, t):
@@ -208,13 +231,17 @@ class _Tail:
             s["hosts"] = [h for h, at in times.items() if at <= t]
             s["scopes"] = dict.fromkeys(r.by_host[h] for h in s["hosts"])
 
-    def _overlap(self, book, t, rows):
-        # 单批占满整机时，联合队列里别的需求只在换批时与独占波次重合。
-        # 按首尾两个交界在一波槽位间均摊；已有实际竞争或指定竞争态时沿用原账。
-        active = [x for h, jobs in self.busy.items() if self.r.by_host[h] is book for x in jobs if x["t1"] > t]
-        if not active or not active[0]["excl"] or not any(not c["s"]["L"].get("joint") for c in rows):
-            return 1
-        return 2 / (1 + len(active))
+    def _overlap(self, book, t):
+        # 仅同一清单占用池内所有卡时，按换批首尾两个交界均摊竞争时间。
+        active = []
+        for h, jobs in self.busy.items():
+            if self.r.by_host[h] is not book:
+                continue
+            running = [x for x in jobs if x["t1"] > t]
+            if len({g for x in running for g in x["gpus"]}) < len(self.r.H[h].S["cards"]):
+                return 1
+            active.extend(running)
+        return 2 / (1 + len(active)) if len({x["lane"] for x in active}) == 1 else 1
 
     def _charge(self, groups, t):
         self.overlap.clear()
@@ -225,7 +252,7 @@ class _Tail:
             demand = [x["project"] for x in rows if x["ngpu"] and x.get("n")
                       and not (x["s"]["L"].get("wait_pools") or {}).get(x["name"])]
             if _S.contended_from(b.pol, b._cur_active_runs(t), demand, now=t, charged_runs=True):
-                self.overlap[b] = self._overlap(b, t, rows)
+                self.overlap[b] = self._overlap(b, t)
 
     def tick(self, t, push):
         _check_budget()
@@ -237,16 +264,36 @@ class _Tail:
         if len(cands) == 1 and cands[0].get("n", 0) > 1:
             self._split(cands[0], t, shares)
         for h, v in r.H.items():
+            if self.until[h] > t:
+                continue
             b = r.by_host[h]
-            rows = [c for c in groups[b] if c.get("n", 1) and h in (c["eligible"] or c["s"]["hosts"])]
+            rows = self._rows(groups[b], h, t)
             if rows:
                 self._fill(h, v, b, rows, shares[b], t, push)
         self._charge(groups, t)
         return any(s["batch"] or r._hl(s) for s in r.st)
 
+    @staticmethod
+    def _rows(group, h, t):
+        rows = []
+        for c in group:
+            s = c["s"]
+            if s.get("until", 0) > t or h not in (c["eligible"] or s["hosts"]):
+                continue
+            if "group" not in c:
+                if c.get("n", 1):
+                    rows.append(c)
+                continue
+            current = _head(s, h)
+            if current:
+                if "split" in c and c["i"] == current["i"]:
+                    current["split"] = c["split"]
+                rows.append(current)
+        return rows
+
     def _split(self, c, t, shares):
         """最后一个批次按各机空闲槽位和速率分摊，避免第一台独吞尾批。"""
-        hosts = c["eligible"]
+        hosts = [h for h in c["group"] if h in c["eligible"]]
         if len(hosts) < 2:
             return
         r, s = self.r, c["s"]
@@ -254,9 +301,10 @@ class _Tail:
         rates = {}
         for h in hosts:
             v = r.H[h]
-            if self.protected[h] > t or any(x["t1"] > t for x in self.busy[h]) or v._jobs_at(t, None, ()):
+            active = self._active(h, v, t)
+            if active is None:
                 continue
-            probe = self._probe(h, v, c, (), min(c["n"], free), t)
+            probe = self._probe(h, v, c, active, min(c["n"], free), t)
             if probe:
                 rates[h] = probe["n"], probe["dur_eff"], probe["cards"]
         if len(rates) > 1:
@@ -265,49 +313,136 @@ class _Tail:
             if plan:
                 c["split"] = plan["counts"][0]
 
+    @staticmethod
+    def _width(x, s, h, v, active, width, t):
+        q = s["L"]
+        width = min(width, (q.get("par") or 1) - len(s["run"]))
+        if q.get("per_host"):
+            width = min(width, q["per_host"] - sum(y[3] == h for y in s["run"]))
+        if x.get("gpar") and x["ngpu"]:
+            width = min(width, x["gpar"] - len(s["run"]))
+        if x.get("wpar_lim") is not None:
+            allowed, ok = _dyn_wpar_allowed(x, dict(v._base_snap(t), jobs=active), len(s["run"]))
+            if not ok:
+                return 0
+            x["allowed"] = allowed
+        return width
+
+    @staticmethod
+    def _blocked(v, c, active):
+        if c["excl"] == "host":
+            return True
+        if not c["ngpu"] or c["r"].get("share_gpu"):
+            return False
+        if c["excl"] == "gpu":
+            return len({u for y in active for u in y["gpus"]}) == len(v.S["cards"])
+        return sum(len(y["gpus"]) for y in active if y["excl"] == "gpu") == len(v.S["cards"])
+
     def _probe(self, h, v, c, active, width, t):
         r, s = self.r, c["s"]
-        x = r._cand_job(s, c["r"], t)
-        if x["hold"] or any(x.get(k) for k in ("joint_error", "miss", "timeout_min")) or not (x.get("dur") or 0) > 0:
+        if active and self._blocked(v, c, active):
             return
-        spare = x.get("per_host") or width
-        if x.get("per_host"):
-            spare -= sum(y[3] == h for y in s["run"])
-        width = min(width, spare, x.get("gpar") or width)
+        x = c["r"] if "group" in c else r._cand_job(s, c["r"], t)
+        width = self._width(x, s, h, v, active, width, t)
         if width < 1:
             return
-        key = (h, c["lkey"], s["sk"][c["i"]], id(x.get("durk")), width)
-        cache = self.cache if not active and not v.card_cap and not v.ext_reg else {}
-        if key not in cache:
-            cache[key] = _fluid_probe_host(v._base_snap(t), active, v.spec_for(x, r.ps_cache), t, width,
-                                           model=v.model, card_cap=v.card_cap, cap_until=v.cap_until,
-                                           cap_init_lanes=v.cap_init_lanes, ps_cache=r.ps_cache, hw_vram=v.hw_vram)
-        return cache[key]
+        if not self._stable(v, active, x):
+            return self._measure(v, c, x, active, width, t)
+        # 卡位和清单决定占用，不能因行名或放行顺序不同而重复试放。
+        slots = tuple(sorted(y["_slot"] for y in active))
+        key = (h, c["lkey"], s["sk"][c["i"]], id(x.get("durk")), width, slots)
+        if key not in self.cache:
+            self.cache[key] = self._measure(v, c, x, active, width, t)
+        return self.cache[key]
+
+    def _measure(self, v, c, x, active, width, t):
+        r, s = self.r, c["s"]
+        if "group" in c:
+            x = r._cand_job(s, s["L"]["jobs"][c["i"]], t)
+        if x["hold"] or any(x.get(k) for k in ("joint_error", "miss", "timeout_min")) or not (x.get("dur") or 0) > 0:
+            return
+        probe = _fluid_probe_host(v._base_snap(t), active, v.spec_for(x, r.ps_cache), t, width,
+                                  model=v.model, card_cap=v.card_cap, cap_until=v.cap_until,
+                                  cap_init_lanes=v.cap_init_lanes, ps_cache=r.ps_cache, hw_vram=v.hw_vram)
+        if probe:
+            for y in probe["placed"]:
+                y["_slot"] = (id(s), s["sk"][c["i"]], id(x.get("durk")), tuple(y["gpus"]))
+        return probe
+
+    @staticmethod
+    def _stable(v, active, x):
+        return (not v.card_cap and not v.ext_reg and not v.S["cut"] and not x.get("gpar_empty")
+                and all("_slot" in y for y in active))
+
+    def _active(self, h, v, t):
+        if self.until[h] > t or self.protected[h] > t or any(x["until"] > t for x in v.repairs.values()):
+            return
+        self.busy[h] = [x for x in self.busy[h] if x["t1"] > t]
+        return v._jobs_at(t, None, ()) + self.busy[h]
 
     def _fill(self, h, v, book, rows, share, t, push):
         u, cu, _ = share
-        if self.protected[h] > t or any(x["until"] > t for x in v.repairs.values()):
+        active = self._active(h, v, t)
+        if active is None:
             return
-        self.busy[h] = [x for x in self.busy[h] if x["t1"] > t]
-        if any(x.get("_bulk") for x in self.busy[h]):
-            return
-        active = v._jobs_at(t, None, ()) + self.busy[h]
+        first = None
         for c, _ in _S.candidate_order(rows, self.r.focus, book.pol, u, cu, forecast=True):
+            if any(y["excl"] == "host" for y in active):
+                break
+            before = len(active)
+            self._launch(h, v, book, c, active, share, t)
+            if c["excl"] == "host" and active:
+                break
+            if not first and len(active) > before and c.get("n") == 1:
+                first = c
+        if first and self._local(first, v, active):
+            self._sweep(h, v, book, first, active, share, t)
+            push(self.until[h])
+        for x in self.busy[h]:
+            if x["t1"] > self.until[h]:
+                push(x["t1"])
+
+    def _local(self, c, v, active):
+        s = c["s"]
+        group = s["batch"][c["group"]]
+        return (len(group) > 1 and group[-2][1] == 1 and not self.slow and not s["L"].get("per_host")
+                and not v.card_cap and not v.ext_reg and not v.S["cut"] and all("_slot" in y for y in active))
+
+    def _sweep(self, h, v, book, c, active, share, t):
+        """同轮已试过其他清单，短散行在本机按释放事件逐行补位，遇到屏障或换批即交还全局时钟。"""
+        s, stop = c["s"], t + 7200
+        # 清单满窗时，下一次释放也可能给其他清单补位，交回联合堆。
+        par = s["L"].get("par") or 1
+        while active and c["n"] == 1 and c["excl"] != "host" and len(s["run"]) < par:
+            t = min(y["t1"] for y in active)
+            if t >= stop:
+                break
+            active[:] = [y for y in active if y["t1"] > t]
+            s["run"][:] = [y for y in s["run"] if y[2] is None or y[2] > t]
+            self.busy[h] = list(active)
+            self.until[h] = s["until"] = t
+            self._launch(h, v, book, c, active, share, t)
+        if c["excl"] == "host":
+            self.until[h] = max((y["t1"] for y in active), default=self.until[h])
+
+    def _launch(self, h, v, book, c, active, share, t):
+        while True:
             n = c.get("n", 1)
             n = min(n, c.get("split", {}).get(h, n))
-            s = c["s"]
-            free = (s["L"].get("par") or 1) - len(s["run"])
-            probe = self._probe(h, v, c, active, min(n, free), t)
+            probe = self._probe(h, v, c, active, n, t)
             if not probe:
-                continue
-            placed = self._emit(h, book, c, probe, t, probe["n"] if active else n, share)
-            if placed:
-                c.setdefault("n", 0)
-                push(placed[0]["t1"])
-                self.busy[h].extend(placed)
-                active.extend(placed)
-                if placed[0]["_bulk"]:
-                    break
+                return
+            placed = self._emit(h, book, c, probe, t, n, share)
+            if not placed:
+                return
+            self.busy[h].extend(placed)
+            active.extend(placed)
+            if c.setdefault("n", 0) or placed[0]["excl"] == "host" or "split" in c or not c["s"]["batch"]:
+                return
+            head = _head(c["s"], h)
+            if not head:
+                return
+            c.update(head)
 
     def _emit(self, h, book, c, probe, t, n, share):
         r, s, p = self.r, c["s"], c["project"]
@@ -315,18 +450,16 @@ class _Tail:
         cut = r.H[h].S.get("cut")
         # 同一项目连续占用最多四十分钟后重新比较份额，单波耗时更长时至少推进一波。
         n = min(n, width * max(1, int(2400 / dur)))
-        if n > width:
-            lane = dict(id=0, project=p, par=width, hosts={h: (width, dur, cards)}, avail=n)
-            plan = _P.fluid_plan([lane], {}, t, self.end, book.pol, *share[:2], min_jobs=1, steps=8)
-            n = plan["counts"][0][h] if plan else width
-        stop = min(self.end, t + dur * (n // width))
-        slots = [(t, dur, None)] * width
-        _, _, stats, _ = _P.fluid_emit_host(stop, {0: slots}, {0: (0, dur)}, {0: n}, {0: width},
-                                            cut_h=cut and cut[0], cut_s_map={0: probe["cut_s"]},
-                                            skip_done_lanes=(0,), no_cross_t=stop)
-        if not stats:
-            return
-        count, _, _, end = stats[0]
+        count, end = n // width * width, t + dur * (n // width)
+        if cut or end > self.end:
+            stop = min(self.end, end)
+            slots = [(t, dur, None)] * width
+            _, _, stats, _ = _P.fluid_emit_host(stop, {0: slots}, {0: (0, dur)}, {0: n}, {0: width},
+                                                cut_h=cut and cut[0], cut_s_map={0: probe["cut_s"]},
+                                                skip_done_lanes=(0,), no_cross_t=stop)
+            if not stats:
+                return
+            count, _, _, end = stats[0]
         self._consume(c, count)
         if (p, c["name"]) in r.dep_targets:
             r.deps.set_end((p, c["name"]), end)
@@ -335,15 +468,15 @@ class _Tail:
         book.add_sim({}, p, cards * width, t, end)
         self._finish(p, end, count)
         self._bucket(p, book.pol.get("pool") or "", t, dur, count, width)
-        return [dict(x, t1=end, _bulk="group" in c) for x in probe["placed"]]
+        return [dict(x, name=c["name"], t0=t, t1=end) for x in probe["placed"]]
 
     def _consume(self, c, count):
         s = c["s"]
-        if "group" in c:
+        if "n" in c:
+            c["n"] -= count
             group = s["batch"][c["group"]]
             group[-1][1] -= count
-            c["n"] -= count
-            if not group[-1][1]:
+            if not c["n"]:
                 group.pop()
             if not group:
                 del s["batch"][c["group"]]
