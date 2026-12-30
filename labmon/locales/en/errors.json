@@ -123,7 +123,6 @@
   "ann_urgent": "Urgent announcements require an end time within 24 hours of the start.",
   "ann_missing": "Manual announcement not found.",
   "ann_fields": "Check the announcement fields.",
-  "ann_rate": "Wait at least one minute between announcement pushes.",
   "standby": "This dashboard is on standby. Use the primary for changes.",
   "standby_view": "This dashboard is on standby. Data shown here may be stale. Use the primary dashboard for changes.",
   "standby_blocked": "{what} was skipped: {detail}",
