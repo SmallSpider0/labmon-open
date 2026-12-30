@@ -284,7 +284,9 @@ worker 在 `status.waiting[]` 以 `held="deadline"` 和 `held_at`（Unix 秒）�
 | `detected_cap` | 整数或 `null`。正数表示当前估计可并发的卡数，0 表示首张也被拒，可能有池外会话占用。`null` 表示尚无记录 |
 | `detected_cap_at`、`next_probe_at` | Unix 秒或 `null`。分别为最近确认探测值的时刻、最早可再试的时刻。后者还受安全上限、排队需求和供给端状态约束 |
 
-仅在有可调度的排队需求时申请新卡，每池每轮至多发一个 `new`。申请窗口扣除实占、在途申请和手工守候后，按公平排位保留自动守候。积压或缩容时取消超额的队尾守候，受阻时可让位。原作业保留排位，有空位可再挂。空槽上的新意图（`waiting` 且 `try_count=0`）可在本轮跳过固定巡检等待。旧意图不能借此提前重试。供给端须在线且已对账，切主冻结、待对账、任务重试时间、清单并行度、依赖、预算、硬件要求、档位资格和冷却仍然生效。总览 `grab_progress.next_check_at` 与供给端详情 `grab.next_check_at` 使用同一派发计划。时间为 Unix 秒，可立即尝试时返回当前时刻，无确定时刻可为 `null`。无等待项时忽略残留的巡检时间。
+仅在有可调度的排队需求时申请新卡，每池每轮至多发一个 `new`。申请窗口扣除实占、在途申请和手工守候后，按公平排位保留自动守候。清单并行度已满或档位冷却时保留 `waiting`、重试状态和截止时间。`parked=true` 表示已让出申请名额，恢复后按公平排位重新入选。缩容或公平替换可取消队尾守候，作业仍排队。空槽上的新意图（`waiting` 且 `try_count=0`）可在本轮跳过固定巡检等待。旧意图不能借此提前重试。供给端须在线且已对账，切主冻结、待对账、任务重试时间、清单并行度、依赖、预算、硬件要求、档位资格和冷却仍然生效。总览 `grab_progress.next_check_at` 与供给端详情 `grab.next_check_at` 使用同一派发计划。时间为 Unix 秒，可立即尝试时返回当前时刻，无确定时刻可为 `null`。无等待项时忽略残留的巡检时间。
+
+详情用 `wait_reason` 区分 `queue_blocked`（清单满）、`tier_blocked`（档位不可用）、`admission_blocked`（其他准入条件）和 `standby`（等待申请名额）。自动取消的 `cancel_reason` 为 `capacity_shrink`（缩容）、`fair_preempted`（公平替换）或 `job_inactive`（无需抢卡）。决策记录含 `max_c`、`occupied`、`keep`、`old_rank` 和 `new_rank`，无排位时为 `null`。自动让位按作业和原因保留最新一条，`collapse_count` 含本条，旧版未分原因的让位记为 `legacy`。详情取合并后最近 20 条，总览只给活跃意图与 `history_count`。
 
 | 供给端失败回执 | 调度与前端状态 |
 |---|---|
@@ -317,7 +319,7 @@ k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超
 | `waiting_total`、`waiting[]` | 整数总数及最多 50 行预览。先列已锁定的启动预留，再按全池排位，末尾列受阻项。`pool_rank` 为从 1 开始的展示序号 |
 | `waiting[].fair_rank`、`rank_reason` | 候选顺位从 1 开始，理由为 `direct`（唯一候选）、`starvation_guard`（等满 30 分钟优先）、`fair`（用量除以权重升序）、`fifo`（等份额或同人）。锁定和受阻行均为 `null` |
 | `member_cu_7d`、`member_weight`、`wait_s` | 每行提交者的近 7 天 CU、有效权重与自提交起等待的非负整数秒 |
-| `eta_state`、`eta_rough` | `estimated` 表示按现卡推演，`waiting_grab` 表示等抢卡（无卡或没有兼容卡），`blocked` 表示暂不参与推演。布尔值 `eta_rough` 标出本单或前序时长使用了粗估 |
+| `eta_state`、`eta_rough` | `estimated` 表示按现卡推演，`waiting_grab` 表示等抢卡，空闲卡型号均不符时附 `idle_model_mismatch=true`，`blocked` 表示暂不参与推演。布尔值 `eta_rough` 标出本单或前序时长使用了粗估 |
 | `est_start_ts`、`est_end_ts`、`est_slot_host_id`、`est_accel` | 前两项为 Unix 秒，后两项为实例主机 ID 和加速器字符串。四项均可空，未推演时全为 `null`。任务无估时时只给开始时间及卡，结束时间留空，后续按有效超时顺延 |
 | `waiting[].est_switch_ts`、`lifetime_warning` | 预计换卡时刻（Unix 秒）和超长任务提示。换卡后不沿用旧主机 ID |
 | `waiting[].budget_block_reason`、`available_cu` | 停派原因和当前可用 CU。池余额扣预留与保护线后，和成员剩余额度取较小值，两者都未知或不限时为 `null` |

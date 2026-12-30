@@ -137,6 +137,184 @@ class ColabConcurrencyTest(MediumTest):
             G._save_grab_in_tx(conn, self.pid, ps, state, T0)
             return [t["id"] for t in tasks]
 
+    def test_thousand_ticks_preserve_five_intents(self):
+        self.config(max_concurrent=5, targets=["T4"])
+        ids = self.seed_waiting(5, tier_cool={"T4:std": T0 + 2000})
+        # 固定一份在线快照，在隔离事务内连续运行节拍前后两段。
+        with DB.colab_write_tx("连续巡检") as conn:
+            row = conn.execute(f"{G._POOL_SELECT} WHERE pool_id=?", (self.pid,)).fetchone()
+            _, state = G._pool_grab(row)
+            targets = G._pool_effective_targets(row, state)
+            status = AG.provider_status(self.pid, t=T0)
+            for delta in range(1000):
+                result = {"dispatched": []}
+                context = G._QueueRound()
+                _, occupied = G._tick_pool_timeouts_and_absorb_in_tx(
+                    conn, self.pid, row[1], 5, row[8], targets, state, status, T0 + delta,
+                    board_jobs={}, events=[], pool_res=result, context=context)
+                G._tick_pool_dispatch_new_in_tx(conn, self.pid, row[1], 5, targets, state, pstat=status,
+                    prov_online=True, occupied=occupied, board_jobs={}, now=T0 + delta, pool_res=result, context=context)
+                self.assertFalse(result["dispatched"])
+                self.assertCountEqual([t["id"] for t in state["tasks"] if t["status"] == "waiting"], ids)
+                self.assertEqual(len(state["tasks"]), 5)
+
+    def test_par_recovers_without_losing_backoff(self):
+        self.config(max_concurrent=5, targets=["T4"])
+        CP.queue_par(self.owner, "proj-a", self.pid, "jobs.txt", 1, t=T0)
+        ids = self.seed_waiting(5)
+        with DB.colab_write_tx("设置队尾退避") as conn:
+            ps, state = G._pool_grab(conn.execute(f"{G._POOL_SELECT} WHERE pool_id=?", (self.pid,)).fetchone())
+            counters = dict(try_count=2, err_count=1, expires_at=T0 + 500, next_retry_at=T0 + 300)
+            state["tasks"][0].update(counters)
+            G._save_grab_in_tx(conn, self.pid, ps, state, T0)
+        _enqueue_pool_job(self.pid, "proj-a", "other.txt", "cpu | echo ok # gpu=CPU", self.owner, t=T0 + 1)
+        for delta in (0, 61, 122):
+            first, = self.tick(delta)
+            self.assertEqual(first["task_id"], ids[0])
+            if delta:
+                self.assertFalse(self.tick(delta + 1))
+            other, = self.tick(delta + 30)
+            self.assertEqual(other["accel"], "CPU")
+            self.assertFalse(self.tick(delta + 31))
+            view = self.view(delta + 31)
+            self.assertFalse(view["history"])
+            by_id = {t["id"]: t for t in view["tasks"]}
+            self.assertTrue(set(ids) <= by_id.keys())
+            tail = by_id[ids[-1]]
+            self.assertEqual(tail["wait_reason"], "queue_blocked")
+            self.assertEqual({k: tail[k] for k in counters}, counters)
+            self.ack(first, delta + 31, http_code=412)
+            self.ack(other, delta + 31, http_code=412)
+
+    def test_cooling_bypass_recovers_same_ids_and_countdown(self):
+        self.config(max_concurrent=1, targets=["T4"])
+        initial, = self.tick(0)
+        self.ack(initial, 1, http_code=412)
+        CP.queue_add(self.owner, "proj-a", self.pid, "jobs.txt", ["cpu | echo ok # gpu=CPU"], t=T0 + 2)
+        ids = {"T4": initial["task_id"]}
+        for delta, accel in ((2, "CPU"), (31, "T4"), (33, "CPU"), (62, "T4")):
+            before = CP.get_provider_state(self.owner.name)["grab"]
+            self.assertEqual(CP.next_colab_grab_due_at(T0 + delta), T0 + delta)
+            self.assertEqual(self.view(delta)["next_check_at"], T0 + delta)
+            self.assertEqual(CP.get_provider_state(self.owner.name)["grab"], before)
+            op, = self.tick(delta)
+            self.assertEqual(op["accel"], accel)
+            self.assertEqual(op["task_id"], ids.setdefault(accel, op["task_id"]))
+            self.assertFalse(self.tick(delta + 1))
+            self.ack(op, delta + 1, http_code=412)
+            self.assertFalse(self.view(delta + 1)["history"])
+        self.assertCountEqual([t["id"] for t in self.view(63)["tasks"]], ids.values())
+
+    def test_shrink_and_restore_five_slots(self):
+        self.config(max_concurrent=5, targets=["T4"])
+        ids = self.seed_waiting(5, tier_cool={"T4:std": T0 + 200})
+        before = self.queued_rows()
+        self.config(max_concurrent=2)
+        for delta in (1, 2, 3):
+            self.assertFalse(self.tick(delta))
+        view = self.view(3)
+        self.assertCountEqual([t["id"] for t in view["tasks"]], ids[:2])
+        self.assertCountEqual([t["id"] for t in view["history"]], ids[2:])
+        for task in view["history"]:
+            self.assertEqual(task["cancel_reason"], "capacity_shrink")
+            self.assertEqual((task["max_c"], task["occupied"], task["keep"]), (2, 0, 2))
+            self.assertGreater(task["old_rank"], 2)
+            self.assertIsNone(task["new_rank"])
+        self.config(max_concurrent=5)
+        for delta in (4, 5, 6):
+            self.assertFalse(self.tick(delta))
+        self.assertCountEqual([str(t["job_id"]) for t in self.view(6)["tasks"]], ids)
+        self.assertEqual(len(self.view(6)["history"]), 3)
+        self.assertEqual(self.queued_rows(), before)
+
+    def test_only_real_priority_change_preempts(self):
+        self.config(max_concurrent=1)
+        old, = self.seed_waiting(1)
+        with DB.colab_read_conn() as conn:
+            _, state = G._pool_grab(conn.execute(f"{G._POOL_SELECT} WHERE pool_id=?", (self.pid,)).fetchone())
+            self.assertEqual(G._plan_enqueue(conn, self.pid, state, state["targets"], T0, 0, 1, {}, None), (None, []))
+        CP.queue_add(self.owner, "proj-a", self.pid, "jobs.txt", ["front | echo ok"], before="j0", t=T0 + 1)
+        self.assertEqual(CP.next_colab_grab_due_at(T0 + 1), T0 + 1)
+        op, = self.tick(1)
+        self.assertNotEqual(old, op["task_id"])
+        cancelled, = self.view(1)["history"]
+        self.assertEqual((cancelled["id"], cancelled["cancel_reason"]), (old, "fair_preempted"))
+        self.assertEqual((cancelled["old_rank"], cancelled["new_rank"]), (2, 1))
+
+    def test_old_noise_collapses_before_projection_and_save(self):
+        import json
+        from labmon.colab_pool import model
+        from labmon.colab_pool.grab_history import LEGACY_NOTE
+
+        ids = self.seed_waiting(5)
+        with DB.colab_write_tx("模拟升级前历史") as conn:
+            ps, state = G._pool_grab(conn.execute(f"{G._POOL_SELECT} WHERE pool_id=?", (self.pid,)).fetchone())
+            state["tasks"].append(dict(id="ok", status="done", done_at=T0))
+            state["tasks"].extend(dict(id=f"old{i}", job_id=1, submitted_by=self.owner.name, status="cancelled", last_note=LEGACY_NOTE,
+                                       done_at=T0 + i + 1) for i in reversed(range(99)))
+            ps["grab"] = state
+            conn.execute("UPDATE colab_pools SET provider_state=? WHERE pool_id=?", (json.dumps(ps), self.pid))
+        latest, success = self.view()["history"]
+        self.assertEqual((latest["id"], latest["collapse_count"], success["id"]), ("old98", 99, "ok"))
+        progress = CP.overview_pools_for_user(self.owner)[0]["grab_progress"]
+        self.assertNotIn("history", progress)
+        self.assertEqual(progress["history_count"], 2)
+        self.assertCountEqual([t["id"] for t in progress["tasks"]], ids)
+        for _ in range(3):
+            model._trim_colab_grab_tasks(state)
+            self.assertEqual(len(state["tasks"]), 7)
+            self.assertEqual(state["tasks"][-1], latest)
+        self.tick(1)
+        self.assertEqual(len(CP.get_provider_state(self.owner.name)["grab"]["tasks"]), 7)
+
+    def test_history_separates_reasons_and_preserves_operation_references(self):
+        from labmon.colab_pool import model
+
+        def yielded(name, **extra):
+            return dict(id=name, job_id=1, status="cancelled", cancel_reason="capacity_shrink", **extra)
+
+        records = [yielded("old", attempt=dict(op_id="old", refused=True)), yielded("new"),
+                   yielded("pending", attempt=dict(op_id="pending", submit_sent=True)),
+                   yielded("outbox", attempt=dict(op_id="outbox", refused=True)),
+                   dict(yielded("fair"), cancel_reason="fair_preempted"),
+                   dict(yielded("other"), job_id=2)]
+        records.extend(dict(id=st, job_id=1, status=st) for st in ("cancelled", "failed", "expired", "done"))
+        state = dict(tasks=records, pending_outbox=[dict(op_id="outbox")], warm_cards={}, processed_ops={"old": {}})
+        model._trim_colab_grab_tasks(state)
+        self.assertCountEqual([t["id"] for t in state["tasks"]], [t["id"] for t in records[1:]])
+        self.assertEqual(state["tasks"][0]["collapse_count"], 2)
+        state["tasks"].extend(dict(id=str(i), status="done", done_at=T0 + i) for i in range(100))
+        model._trim_colab_grab_tasks(state)
+        self.assertEqual(len(state["tasks"]), 100)
+        self.assertEqual(G._resolved_create_ids(state, ["old", "pending", "outbox"]), ["old", "pending", "outbox"])
+
+    def test_empty_window_forecasts_cooldown_and_limit(self):
+        import random
+
+        self.config(max_concurrent=1, targets=["T4"])
+        self.seed_waiting(0, tier_cool={"T4:std": T0 + 30})
+        self.assertEqual(self.view(1)["next_check_at"], T0 + 30)
+        self.assertEqual(CP.next_colab_grab_due_at(T0 + 1), T0 + 30)
+        self.assertFalse(self.tick(1))
+        first, = self.tick(30)
+        reply = CP.handle_grab_new_result(self.pid, first["op_id"], {"http_code": 429}, t=T0 + 31, rng=random.Random(7))
+        until = 31 + reply["delay_s"]
+        self.assertEqual(self.view(32)["next_check_at"], T0 + until)
+        self.assertEqual(CP.next_colab_grab_due_at(T0 + 32), T0 + until)
+        self.assertFalse(self.tick(until - 1))
+        self.assertEqual(self.tick(until)[0]["task_id"], first["task_id"])
+
+    def test_only_mismatching_idle_models_are_explained(self):
+        self.config(targets=["T4"])
+        state = CP.get_provider_state(self.owner.name)["grab"]
+        with DB.colab_read_conn() as conn:
+            for models, expected in (([], False), (["L4"], True), (["L4", "T4"], False)):
+                state["warm_cards"] = {m: dict(state="warm_idle", accel=m) for m in models}
+                rows, _, _ = CP._pool_waiting_preview(conn, self.pid, "测试池", state, viewer=self.owner, now=T0)
+                self.assertEqual(rows[0]["eta_state"], "waiting_grab")
+                self.assertEqual(bool(rows[0].get("idle_model_mismatch")), expected)
+                self.assertEqual("型号不符" in rows[0]["why"], expected)
+
     def test_legacy_backlog_keeps_fair_front_and_requeues_after_capacity_returns(self):
         CP.queue_add(self.owner, "proj-a", self.pid, "jobs.txt", [f"x{i} | echo ok" for i in range(6)], t=T0)
         self.config(max_concurrent=3)
@@ -197,7 +375,9 @@ class ColabConcurrencyTest(MediumTest):
         with DB.colab_read_conn() as conn:
             occupied = G._occupied_pool_slots_in_conn(conn, self.pid, state, T0)
         self.assertEqual(occupied, 1)
-        self.assertCountEqual(trim(occupied), tasks[6:])
+        changes = trim(occupied)
+        self.assertCountEqual([c.task for c in changes], tasks[6:])
+        self.assertTrue(all(c.reason == "capacity_shrink" for c in changes))
 
     def test_shrinking_keeps_retry_deadline_when_all_tiers_cool(self):
         self.config(max_concurrent=1, targets=["T4"])
@@ -254,7 +434,9 @@ class ColabConcurrencyTest(MediumTest):
         self.assertEqual(CP.next_colab_grab_due_at(T0 + 2), T0 + 2)
         self.assertEqual(self.view(2)["next_check_at"], T0 + 2)
         self.assertEqual(self.tick(2)[0]["accel"], "CPU")
-        self.assertFalse(any(t["status"] == "waiting" for t in self.view(2)["tasks"]))
+        waiting, = [t for t in self.view(2)["tasks"] if t["status"] == "waiting"]
+        self.assertTrue(waiting["parked"])
+        self.assertEqual(waiting["wait_reason"], "tier_blocked")
         self.assertEqual(self.pool()["job_counts"]["queued"], 6)
 
     def test_removed_job_no_longer_blocks_single_slot(self):
@@ -286,7 +468,8 @@ class ColabConcurrencyTest(MediumTest):
 
     def test_new_intent_ignores_previous_random_check(self):
         self.assertEqual(len(self.tick(0)), 1)
-        self.assertGreater(self.view()["next_check_at"], T0 + 1)
+        self.assertGreater(CP.get_provider_state(self.owner.name)["grab"]["next_check_at"], T0 + 1)
+        self.assertEqual(self.view()["next_check_at"], T0)
         self.assertEqual(len(self.tick(1)), 1)
         self.assertEqual(len(self.view(1)["tasks"]), 2)
 
@@ -383,7 +566,7 @@ class ColabConcurrencyTest(MediumTest):
         self.assertTrue(all(t["status"] == "waiting" for t in self.view(3)["tasks"]))
         self.assertFalse(self.tick(3))
         self.assertFalse(self.view(3)["tasks"])
-        self.assertIsNone(self.view(3)["next_check_at"])
+        self.assertEqual(self.view(3)["next_check_at"], T0 + 1802)
         self.assertCountEqual([t["id"] for t in self.view(3)["history"]], [first["task_id"], pending["task_id"]])
         self.assertEqual(CP.next_colab_grab_due_at(T0 + 3), T0 + 1802)
         self.assertNotIn(pending["op_id"], [c["op_id"] for c in AG.provider_poll(self.pid, timeout=0, t=T0 + 4)["commands"]])

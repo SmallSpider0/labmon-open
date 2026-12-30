@@ -184,6 +184,8 @@
   "wait_grab_lbl": "排队中",
   "wait_grab_why": "当前无可用兼容热卡，等待自动抢卡或成员释放热卡",
   "wait_grab_tip": "当前无可用兼容热卡，待自动抢卡或热卡空闲后重新推算",
+  "wait_match_short": "等匹配卡",
+  "wait_match_tip": "空闲卡型号不符，正在等匹配的卡",
   "wait_grab_short": "等抢卡",
   "wait_est_why": "已按现有热卡顺延排期",
   "ddl_est_switch": "{ts} 预计换卡",

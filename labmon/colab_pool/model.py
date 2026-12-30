@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Iterable, Sequence, cast
 
 from .. import fleetgrab as FG
+from .grab_history import split_history
 from .. import store as DB
 from ..config import GIB
 from ..worker import pure as WP
@@ -37,6 +38,7 @@ PACK_POLICIES = ("pool", "same_user", "off")
 DEFAULT_PACK_POLICY = PACK_POLICIES[0]
 MAX_VM_SLOTS = 32  # 防失控安全护栏，正常并发按显存、RAM、CPU、GPU 利用率和清单 par 放行
 INFLIGHT_GRAB_STATES = DB.INFLIGHT_GRAB_STATES
+GRAB_TERMINAL = FG.TERMINAL_STATUSES | {"failed"}
 PROBE_COOL_S = 1800
 EMPTY_POOL_COOL_S = 60
 MAX_CONCURRENT_LIMIT = 16
@@ -1926,12 +1928,7 @@ def _sessions_snapshot_trustworthy(
 
 
 def _trim_colab_grab_tasks(grab: dict[str, Any]) -> None:
-    tasks = grab.get("tasks") or []
-    active = [t for t in tasks if t.get("status") not in FG.TERMINAL_STATUSES]
-    done = [t for t in tasks if t.get("status") in FG.TERMINAL_STATUSES]
-    if len(done) > FG.MAX_HISTORY:
-        done.sort(key=lambda x: x.get("done_at") or x.get("updated_at") or x.get("created_at") or 0)
-        done = done[-FG.MAX_HISTORY:]
+    active, done = split_history(grab, GRAB_TERMINAL, limit=FG.MAX_HISTORY)
     grab["tasks"] = active + done
 
 

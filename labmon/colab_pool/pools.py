@@ -21,7 +21,7 @@ from ..state import file_sig, load_json
 from . import contributions, sharing
 from .guard import guard_view, provider_health
 from .model import (
-    _POOL_SELECT,
+    GRAB_TERMINAL, _POOL_SELECT,
     DEFAULT_PACK_POLICY, PACK_POLICIES, GRAB_DEFAULT_SETTINGS, INFLIGHT_GRAB_STATES, CU_LEDGER_NOTE, CU_UNIT_SCALE, ColabPoolError, DEFAULT_IDLE_RELEASE_S, DEFAULT_MAX_CONCURRENT,
     COLAB_ACCEL_SPECS, _TARGET_ACCEL_CANON, normalize_colab_grab_settings,
     DEFAULT_TIMEOUT_MIN, GPU_ORDER_MAX, LABEL_MAX, MAX_CONCURRENT_LIMIT, MAX_IDLE_RELEASE_S, MAX_TIMEOUT_MIN,
@@ -1200,7 +1200,7 @@ def pool_host_summary(
         grab = _norm_colab_grab((pstate or {}).get("grab"))
     sessions = pstat.get("sessions") or []
     manual = manual_sessions(pid, grab, pstat, conn=conn, targets=targets, owner=is_viewer_owner)
-    active_tasks = [x for x in grab["tasks"] if x.get("status") not in FG.TERMINAL_STATUSES]
+    active_tasks = [x for x in grab["tasks"] if x.get("status") not in GRAB_TERMINAL]
     gview = guard_view(pid, grab, provider_health(pstat, now=now), now=now, is_owner=is_viewer_owner)
     prov_on = bool(gview["provider_online"])
     frozen = bool(grab.get("lease_frozen"))

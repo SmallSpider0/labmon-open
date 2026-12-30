@@ -17,7 +17,9 @@ from ..worker import pure as WP
 
 from . import contributions, sharing
 from .attempts import _occupied_pool_slots_in_conn, _prefetch_board_deps_for_pool, _queue_plan_in_conn, active_pool_hosts_map
-from .grab import _web_guide, _try_count, _visible_next_check
+from .grab_history import split_history, ended
+from .grab_policy import NOTES as WAIT_NOTES, _try_count
+from .grab import _web_guide, _visible_next_check
 from .schedule import card_deadline, draining, packing_histories, packing_history, _forecast_slots, _ordered_intents, _running_end
 from .billing import (
     _shared_seconds, _slot_vram, _vm_segments, _eval_running_cu_budget, _live_budget_rates, _merge_spans, _obs_rates_from_ep_map, _overlap_s,
@@ -25,8 +27,8 @@ from .billing import (
 )
 from .guard import guard_view, isolation_ready, provider_health, RESCUE_KEYS
 from .model import (
-    effective_idle_release_s,
-    COLAB_ACCEL_SPECS, POOL_CU_LIMITS, _is_cpu_only_hints,
+    GRAB_TERMINAL, effective_idle_release_s,
+    COLAB_ACCEL_SPECS, POOL_CU_LIMITS, _is_cpu_only_hints, _ACCEL_CANON,
     card_slots, slot_resources, ColabPoolError, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
     _pending_submission, _concurrency_summary, _card_attempt_id, _card_attempts, _card_submitter, _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
     _provider_row, canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_entry, is_colab_pool_id,
@@ -1087,10 +1089,12 @@ def _pool_waiting_preview(
     preparing = {c.get("job_id") for c in (grab.get("warm_cards") or {}).values() if c.get("drive_stage") == "preparing"}
     grab_by_job: dict[int, Mapping[str, Any]] = {}
     for t_item in grab.get("tasks") or []:
-        if isinstance(t_item, Mapping) and t_item.get("status") not in FG.TERMINAL_STATUSES:
+        if isinstance(t_item, Mapping) and t_item.get("status") not in GRAB_TERMINAL:
             jid = t_item.get("job_id")
             if isinstance(jid, int):
                 grab_by_job[jid] = t_item
+    idle_models = {_ACCEL_CANON.get(str(c.get("accel")).strip().lower())
+                   for c in grab.get("warm_cards", {}).values() if c.get("state") == "warm_idle"}
     items: list[dict[str, Any]] = []
     for job in page:
         jid_i, hints, sub_by = job["job_id"], job["hints"], job["submitted_by"]
@@ -1100,6 +1104,9 @@ def _pool_waiting_preview(
         is_reserved = jid_i in pending_jids
         is_launching = is_reserved or gt_st in ("submitting", "running")
         accel = str(hints.get("gpu") or hints.get("accel") or (gt.get("accel") if gt else "") or "")
+        mismatch = (visible and not is_launching and gt_st not in ("paused", "tripped") and job["eta_state"] == "waiting_grab"
+                    and idle_models and None not in idle_models and job.get("targets")
+                    and idle_models.isdisjoint(t["accel"] for t in job["targets"]))
         if jid_i in preparing:
             why = "正在准备本次输入与断点"
         elif is_reserved:
@@ -1118,6 +1125,8 @@ def _pool_waiting_preview(
             why = job["budget_block_reason"]
         elif job["eta_state"] == "blocked":
             why = "暂未满足调度条件"
+        elif mismatch:
+            why = "空闲卡型号不符，正在等匹配的卡"
         elif gt_st == "waiting":
             why = "正在自动巡检可用 Colab 实例"
         else:
@@ -1127,6 +1136,7 @@ def _pool_waiting_preview(
             **({k: job[k] for k in ("lifetime_warning", "est_switch_ts", "budget_block_reason", "available_cu",
                                      "est_cu", "budget_ddl", "target_block_reason") if k in job} if visible else {}),
             **({"job_id": jid_i, "attempt_id": job["attempt_id"]} if visible else {}),
+            **({"idle_model_mismatch": True} if mismatch else {}),
             **({"drive_stage": "preparing"} if visible and jid_i in preparing else {}),
             **({"drive_block_reason": job["drive_block_reason"]} if visible and job.get("drive_block_reason") else {}),
             "project": job["project"] if visible else None,
@@ -1508,7 +1518,7 @@ def _grab_progress_view(
 ) -> dict[str, Any]:
     """生成 #/colab 主卡直显的脱敏自动抢卡进度摘要（池主与共享成员均可见，零内部术语与凭据）。"""
     raw_tasks = [x for x in (grab.get("tasks") or []) if isinstance(x, (dict, Mapping))]
-    active_raw = [x for x in raw_tasks if x.get("status") not in FG.TERMINAL_STATUSES]
+    active_raw = [x for x in raw_tasks if x.get("status") not in GRAB_TERMINAL]
     frozen = bool(grab.get("lease_frozen"))
     has_reconcile_block = any(x.get("status") == "needs_reconcile" for x in active_raw)
     has_reconcile_attention = any(
@@ -1516,7 +1526,7 @@ def _grab_progress_view(
         and not is_quiet_reconciling_task(x, now=now, provider_online=provider_online, lease_frozen=frozen)
         for x in active_raw
     )
-    history_cnt = sum(1 for x in raw_tasks if x.get("status") in FG.TERMINAL_STATUSES)
+    history_cnt = len(raw_tasks) - len(active_raw)
     rl_until = grab.get("rate_limit_until")
     rl_val = float(rl_until) if isinstance(rl_until, (int, float)) and not isinstance(rl_until, bool) and float(rl_until) > now else None
     tier_cool: dict[str, float] = {}
@@ -1552,6 +1562,7 @@ def _grab_progress_view(
                 "high_mem": bool(mt.get("high_mem")),
                 "tier": mt.get("tier"),
             } if mt and mt.get("accel") else None,
+            **({"parked": True} if t.get("parked") and t.get("status") == "waiting" else {}),
             "try_count": try_n,
             "err_count": int(t.get("err_count") or 0),
             "next_retry_at": float(nretry) if isinstance(nretry, (int, float)) and not isinstance(nretry, bool) else None,
@@ -2283,6 +2294,19 @@ def _can_view_all_jobs(pid: str, viewer: Actor | str | None) -> bool:
     return viewer is None or getattr(viewer, "role", None) == "admin"
 
 
+def _fold_grab_history(grab):
+    # 脱敏会删掉作业号，必须先按作业折叠。
+    active, history = split_history(grab, GRAB_TERMINAL)
+    for task in active:
+        reason = task.get("wait_reason")
+        if task.get("status") == "waiting" and reason in WAIT_NOTES:
+            # 已尝试过的档位保留具体回执和解冷时长。
+            if reason != "tier_blocked" or not (_try_count(task) and task.get("last_note")):
+                task["last_note"] = WAIT_NOTES[reason]
+    grab["tasks"] = active + history
+    return history
+
+
 def _hide_other_jobs(cards: list[dict[str, Any]], grab: Mapping[str, Any], viewer: str,
                      attempts: Mapping[str, Mapping[str, Any]] | None = None,
                      *, hide_others: bool = True, provider: bool = False) -> None:
@@ -2290,7 +2314,8 @@ def _hide_other_jobs(cards: list[dict[str, Any]], grab: Mapping[str, Any], viewe
         conflict = task.get("last_reason") in CREATE_CONFLICTS
         if hide_others and str(task.get("submitted_by") or "").lower() != viewer.lower():
             system_note = provider and (conflict or (not task.get("submitted_by") and grab.get("lease_frozen")))
-            for key in ("job_id", "attempt_id", "job_name", "project", "jobs_name", "last_err", "last_note", "reason", "target_block_reason"):
+            for key in ("job_id", "attempt_id", "job_name", "project", "jobs_name", "last_err", "last_note", "reason", "target_block_reason",
+                        "wait_reason", "old_rank", "new_rank", "keep", "max_c", "occupied"):
                 if key != "last_note" or not system_note:
                     task.pop(key, None)
         if not provider:
@@ -2448,6 +2473,7 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None) -> list[dic
                 conn, p, who, now, grab, ep_by_hid, obs_rates_by_accel, specs, snap_hosts, histories, raw_ps)
             eff_targets = p["effective_targets"]
             grab["next_check_at"] = _visible_next_check(conn, pid, grab, eff_targets, now, p["max_concurrent"], hsum["provider_online"])
+            _fold_grab_history(grab)
             if not is_own or not _can_view_all_jobs(pid, who):
                 _hide_other_jobs(warm_cards, grab, who.name, hide_others=not _can_view_all_jobs(pid, who), provider=is_own)
             _card_admission(conn, p, raw_ps, warm_cards, now)
@@ -2608,6 +2634,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
             card.pop("slot_batch", None)
             card["isolation_ready"] = bool(pstat["online"] and isolation_ready(pstat, card))
             card["result_retained"] = bool(card.pop("rescue_owner", None))
+        history_tasks = _fold_grab_history(grab)
         if not is_own or not _can_view_all_jobs(pid, who):
             _hide_other_jobs(cards, grab, _actor_name(who) or "", attempts, hide_others=not _can_view_all_jobs(pid, who), provider=is_own)
         manual = manual_sessions(pid, grab, pstat, conn=conn, targets=targets, owner=is_own)
@@ -2622,10 +2649,9 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
     active_tasks = [
         {**copy.deepcopy(x), "reconciling_quiet": is_quiet_reconciling_task(x, now=now, provider_online=prov_on, lease_frozen=frozen)}
         for x in grab["tasks"]
-        if x.get("status") not in FG.TERMINAL_STATUSES
+        if x.get("status") not in GRAB_TERMINAL
     ]
-    history_tasks = [copy.deepcopy(x) for x in grab["tasks"] if x.get("status") in FG.TERMINAL_STATUSES]
-    history_tasks.sort(key=lambda x: x.get("done_at") or x.get("updated_at") or 0, reverse=True)
+    history_tasks.sort(key=ended, reverse=True)
     keys = ["online", "reconciled", "last_seen", "age_s", "sessions_complete", "guard_version", "isolation_protocol", "drive_available", *sharing.FIELDS]
     if is_own:
         keys.extend(("token", "configured", "host_label", "version", "os", "sessions_ok", "sessions_ambiguous", "sessions_error", "unnamed_session_count",
@@ -2669,7 +2695,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
             "rate_limit_streak": grab["rate_limit_streak"],
             "error_streak": grab["error_streak"],
             "tasks": active_tasks,
-            "history": history_tasks[:20],
+            "history": copy.deepcopy(history_tasks[:20]),
         },
     }
 

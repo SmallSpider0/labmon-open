@@ -184,6 +184,8 @@
   "wait_grab_lbl": "Queued",
   "wait_grab_why": "No compatible warm runtime; waiting for Auto-Grab or release",
   "wait_grab_tip": "No compatible warm runtime; recalculates after Auto-Grab or release",
+  "wait_match_short": "Waiting for a match",
+  "wait_match_tip": "Idle runtimes have different accelerator models. Waiting for a matching runtime.",
   "wait_grab_short": "Awaiting GPU",
   "wait_est_why": "Scheduled behind active warm runtimes",
   "ddl_est_switch": "Switch est. {ts}",

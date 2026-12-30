@@ -2603,6 +2603,9 @@ module.exports = function register(ctx) {
     has(hMain, "公平排位", "多人竞争任务应展示公平排位徽标");
     has(hMain, "即将上卡", "locked 启动预留任务应优先展示即将上卡");
     has(hMain, "等抢卡", "waiting_grab 任务必须明确展示等抢卡");
+    const mismatchCell = run(C, 'colabWaitingEtaCell({eta_state:"waiting_grab", idle_model_mismatch:true}, 0)');
+    has(mismatchCell, "等匹配卡", "空闲卡型号不符时显示等匹配卡");
+    has(mismatchCell, "空闲卡型号不符", "提示说明等待原因");
     has(hMain, "约 ", "eta_rough=true 时必须标注粗估前缀「约 」");
     has(hMain, "· A100", "estimated 带 est_accel 时应展示预计卡型");
     has(hMain, "×2", "多人池主卡成员用量应展示自定义权重 ×2");

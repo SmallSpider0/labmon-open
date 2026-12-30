@@ -16,7 +16,7 @@ from .guard import (
 )
 from .attempts import confirm_instance_stopped
 from .model import (
-    manual_stop_conflict, session_changes_blocked, session_conflict, stop_kind,
+    GRAB_TERMINAL, manual_stop_conflict, session_changes_blocked, session_conflict, stop_kind,
     _grab_already_delivered, _withdraw_unclaimed, _session_matches_targets, card_slots, slot_items, GRAB_LAUNCH_FAIL_TRIP, _has_provider_baseline, _json_loads_dict, _mapping_or_empty, _mem_watermark,
     _merge_provider_baseline, _norm_colab_grab, _notify_colab_grab, _persisted_provider_watermark,
     _provider_row, _provider_sample_baseline, _same_sample_stream, _save_grab_in_tx,
@@ -224,7 +224,7 @@ def _has_active_lease_switch_work(grab: Mapping[str, Any]) -> bool:
     if grab.get("manual_stops"):
         return True
     for t in grab.get("tasks") or []:
-        if isinstance(t, Mapping) and str(t.get("status") or "") not in FG.TERMINAL_STATUSES:
+        if isinstance(t, Mapping) and str(t.get("status") or "") not in GRAB_TERMINAL:
             return True
     for c in (grab.get("warm_cards") or {}).values():
         if isinstance(c, Mapping) and (DB.launch_reserved(c) or c.get("state") == "start_pending" or any(
