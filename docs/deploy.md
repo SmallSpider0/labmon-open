@@ -265,9 +265,9 @@ CN 可用看板账号和设备名（例如 `alice-laptop`），通过可信渠�
    `tools/wsl/labmon-tunnel.service` 拷到 `~/.config/systemd/user/`，`systemctl --user enable --now labmon-tunnel`（要 `loginctl enable-linger` 才开机即起）。名字不要改：体检按它看隧道断没断（总览「看板服务」小卡的“隧道”一格）。
 3. **nginx**（TX）：`tools/tx/nginx-labmon.conf` 包含限速区（http 级 `limit_req_zone`）、可选 mTLS 段与各 `location` 片段（`limit_req_status 429` 写在 labmon 的 `location` 里，不放 http 级以免影响同机其他站点）。
    - **默认零客户端证书部署（主流程）**：配置 http 级限速区并在 443 `server` 块 `include` 去掉 `$ssl_client_verify` 403 判断的 `location` 片段，无需在 `server` 块添加 `ssl_client_certificate` / `ssl_verify_client`。`nginx -t` 后 reload，浏览器打开 `https://<TX>/<前缀>/` 直接进入登录页。`[server]` 的 `public_hosts` 写 TX 的 IP 或域名（nginx 原样传 `Host`），并推荐配置 `public_url = "https://<TX>/<前缀>"` 供安装脚本与接入指引自动下发。
-   - **可选 mTLS 加固与 Colab / Agent 边界**：若需要网关层双向证书加固，按模板在 443 `server` 块保留 `ssl_client_certificate`、`ssl_verify_client optional` 与 `location` 内的 `$ssl_client_verify != SUCCESS`（无客户端证书回 403，有证书跳登录页）。启用 mTLS 时**绝不要把客户端私钥上传到 Colab 或 Google Drive**；模板已默认对推模式 3 条与出站 Agent 5 条精确路径（完整路径与协议细则见 [api.md「出站 HTTPS Agent 主机通道」](api.md#出站-https-agent-主机通道) 及 [api.md「推模式临时主机」](api.md#推模式临时主机与个人-colab-额度213281)，其中 `/api/agent/sync` 需 `client_max_body_size 16m`）跳过 mTLS 校验，仅凭 `Authorization: Bearer <令牌>` 由看板鉴权；若反代使用自签名服务端 CA，在 Colab 侧通过 `--ca` 或 `LABMON_CA` 传入公开 CA 证书即可。
+   - **可选 mTLS 加固与 Colab / Agent 边界**：若需要网关层双向证书加固，按模板在 443 `server` 块保留 `ssl_client_certificate`、`ssl_verify_client optional` 与 `location` 内的 `$ssl_client_verify != SUCCESS`（无客户端证书回 403，有证书跳登录页）。启用 mTLS 时**绝不要把客户端私钥上传到 Colab 或 Google Drive**；模板已默认对推模式 3 条与出站 Agent 6 条精确路径（完整路径与协议细则见 [api.md「出站 HTTPS Agent 主机通道」](api.md#出站-https-agent-主机通道) 及 [api.md「推模式临时主机」](api.md#推模式临时主机与个人-colab-额度213281)，其中 `/api/agent/sync` 需 `client_max_body_size 16m`）跳过 mTLS 校验，仅凭 `Authorization: Bearer <令牌>` 由看板鉴权；若反代使用自签名服务端 CA，在 Colab 侧通过 `--ca` 或 `LABMON_CA` 传入公开 CA 证书即可。
    - **可选：海外边缘反代 / Cloudflare Tunnel（仅放行临时实例与出站 Agent 精确路径）**：当海外临时实例（如 Colab）直连国内 TX 公网入口存在跨境丢包或连接超时时，可另配海外 443 边缘反代或 Cloudflare Tunnel 回源 `http://127.0.0.1:LABMON_PORT`，并在客户端传多 `--url`（或逗号分隔 `LABMON_URL`）实现自动回退。安全边界：
-     1. **精准路径白名单，其余一律拦截**：边缘层只放行 `/api/ephemeral/(push|colab|register)`、`/api/agent/(sync|poll|ack|bundle)` 与 `/api/client/ephemeral.py`（带前缀时精确匹配），其余路径（网页、登录、平台操作、管理接口等）在边缘层直接回 `404`/`403`；
+     1. **精准路径白名单，其余一律拦截**：边缘层只放行 `/api/ephemeral/(push|colab|register)`、`/api/agent/(sync|poll|ack|bundle|source)` 与 `/api/client/ephemeral.py`（带前缀时精确匹配），其余路径（网页、登录、平台操作、管理接口等）在边缘层直接回 `404`/`403`；
      2. **不削弱鉴权与 Host 校验**：看板仍强制校验 Bearer 令牌与 `[server].public_hosts`（需加入边缘域名或由反代改写 `Host`），并保留速率限制；不上传 mTLS 客户端私钥。
      3. **Cloudflare Tunnel `ingress` 脱敏示例**（`cloudflared` 跑在看板常驻机，回源本机公网回环端口）：
         ```yaml
@@ -276,7 +276,7 @@ CN 可用看板账号和设备名（例如 `alice-laptop`），通过可信渠�
             path: ^/api/ephemeral/(push|colab|register)$
             service: http://127.0.0.1:LABMON_PORT
           - hostname: edge.example.com
-            path: ^/api/agent/(sync|poll|ack|bundle)$
+            path: ^/api/agent/(sync|poll|ack|bundle|source)$
             service: http://127.0.0.1:LABMON_PORT
           - hostname: edge.example.com
             path: ^/api/client/ephemeral\.py$
@@ -427,13 +427,21 @@ labmon server restore ~/Library/Application\ Support/labmon/backups/labmon-backu
 
 仓库等待默认指向公开仓库，可用 `python3.11 -I tools/issue_watch.py --repo owner/name wait` 覆盖。各仓库的已见编号分别放在 `<状态根>/issue_watch/<owner>--<name>.json`，不会把旧库的同号 Issue 当成已见；新空库可直接启动等待。
 
+## 常驻 Agent 自动更新
+
+旧版首次迁移需在目标机运行 `labmon update` 或重新下载独立脚本，再启动新版 Agent。看到「Agent 待升级」或 HTTP 426 时，先核对是否已完成迁移。该提示只反映 worker 包兼容性。
+
+常驻 `run` 默认开启自动更新。直接运行、计划任务、launchd 和 systemd 都保留启动器及其 PID，只交接控制进程。仅在近期仲裁确认主节点后，才从本次心跳的 HTTPS 入口下载[已提交的独立脚本](api.md#出站-https-agent-主机通道)。`--once` 和临时实例不参与。
+
+- 控制副本位于 `~/.local/share/labmon/agent/<主机id>/labmon_agent.py`。独立自检通过后保留同目录 `.bak`，原子发布。旧进程最多用 120 秒排空在途请求、指令和回执，超时延期。新版接管后须在 30 秒内完成正常同步且连续存活 20 秒，失败则回滚。未完成的事务下次启动时优先恢复。
+- `~/.local/state/labmon/agent-<主机id>.update.json` 记录状态和最近 8 个失败版本。同一摘要按 1、5、30、120 分钟退避，另加最多 20% 随机延迟，第 5 次失败停试，自检失败或启动崩溃可提前至第 3 次。30 分钟最多切换 3 次，回滚不限。账本损坏、目录不可信或 Windows 高权限进程无法确认目录安全时，使用安装入口并暂停更新。
+- 将 `LABMON_AGENT_AUTO_UPDATE=0` 写入启动环境，下次启动生效。仍恢复未完成事务，保留备份和失败记录。普通同步、轮询和 worker 包管理照常。
+
 ## 原生 Windows Worker 常驻计划任务（不依赖 WSL2）
 
 仅面向被控端 Windows Worker / Agent（看板服务端 `labmon serve` 仍部署于 Linux / WSL2 / macOS）。原生 Windows 提供两条按场景互补的常驻安装路径（出站 Agent 协议细则见 [api.md「出站 HTTPS Agent 主机通道」](api.md#出站-https-agent-主机通道)）：
 
 ### 方式一：出站 Agent 常驻安装（推荐）
-
-看到「Agent 待升级」或拉包返回 HTTP 426 时，在目标机运行 `labmon update` 或重新下载独立脚本，然后重启 Agent。旧 worker 会保留，升级后首次同步即可恢复拉包。
 
 已装 CLI 的目标机直接运行以下命令。旧客户端若没有 `agent` 子命令，先运行 `labmon update`。
 
@@ -444,7 +452,7 @@ labmon agent install --url 'https://<看板地址>' --host '<主机id>'
 
 macOS / Linux 把第一行换成 `export LABMON_AGENT_TOKEN='<主机Agent令牌>'`。安装器将 `launchd` / `systemd --user` 服务指向客户端固定入口 `bin/labmon agent run`，更新后下次启动使用新版。旧服务若仍指向 `versions/<commit>/`，需重新执行一次安装。用 `labmon agent status --host '<主机id>'` 查询本机服务。
 
-**未装 CLI** 时，准备 Python 3.8+。将看板只读令牌设为 `LABMON_TOKEN`，复制 `labmon host add` 或轮换令牌时给出的对应系统下载与安装命令。也可登录看板，从 `/api/client/agent.py` 下载并保存到 `~/.local/share/labmon/labmon_agent.py`。设置上面的主机令牌后，将安装命令中的 `labmon agent` 换成 Windows 的 `python "$HOME\.local\share\labmon\labmon_agent.py"` 或 macOS / Linux 的 `python3 ~/.local/share/labmon/labmon_agent.py`。独立脚本需保留，更新时重新下载。
+**未装 CLI** 时，准备 Python 3.8+。将看板只读令牌设为 `LABMON_TOKEN`，复制 `labmon host add` 或轮换令牌时给出的对应系统下载与安装命令。也可登录看板，从 `/api/client/agent.py` 下载并保存到 `~/.local/share/labmon/labmon_agent.py`。设置上面的主机令牌后，将安装命令中的 `labmon agent` 换成 Windows 的 `python "$HOME\.local\share\labmon\labmon_agent.py"` 或 macOS / Linux 的 `python3 ~/.local/share/labmon/labmon_agent.py`。保留独立脚本作为稳定启动入口。
 
 Windows 服务细节如下。
 

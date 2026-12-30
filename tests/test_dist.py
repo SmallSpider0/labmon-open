@@ -172,7 +172,7 @@ class WorkerBundleTest(MediumTest):
         from labmon import workerctl
         with zipfile.ZipFile(io.BytesIO(workerctl.worker_zipapp_bytes())) as archive:
             self.assertEqual([p for p in archive.namelist() if p.endswith(".js")], [])
-            expected = {"__main__.py", "labmon_worker.py", "probe.py", "labmon_agent.py", "ka.sh"}
+            expected = {"__main__.py", "labmon_worker.py", "probe.py", "_ephemeral_runtime.py", "ka.sh"}
             expected.update(workerctl.worker_tree_files())
             self.assertCountEqual(archive.namelist(), expected)
 

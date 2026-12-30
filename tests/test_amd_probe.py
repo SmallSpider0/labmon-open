@@ -59,7 +59,7 @@ class AmdProbeTest(LargeTest):
         with zipfile.ZipFile(io.BytesIO(blob)) as zf:
             zf.extractall(self.root)
             self.assertIn("worker/amd.py", zf.namelist())
-            for name in ("worker/amd.py", "probe.py", "labmon_agent.py"):
+            for name in ("worker/amd.py", "probe.py", "_ephemeral_runtime.py"):
                 ast.parse(zf.read(name), feature_version=(3, 8))
         r = subprocess.run([sys.executable, "-I", str(self.root / "probe.py")], text=True, capture_output=True, check=True)
         self.check(json.loads(r.stdout))

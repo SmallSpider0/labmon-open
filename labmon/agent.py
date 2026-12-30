@@ -12,6 +12,7 @@
 - GET  /api/agent/poll    轻量长轮询，保证网页/CLI 队列与 worker 控制操作低延迟送达；
 - POST /api/agent/ack     回报结构化控制指令执行结果，唤醒同步等待的上层调用方；
 - GET  /api/agent/bundle  复用 workerctl.worker_bundle() 与 committed("probe.py") 下发 main 已提交代码供安全热更新。
+- GET  /api/agent/source  向常驻 Agent 提供本次部署的独立源码。
 """
 from __future__ import annotations
 
@@ -106,6 +107,7 @@ class AgentIdent:
     ephemeral: bool = False
     project: str | None = None
     instance_id: str | None = None
+    can_update: bool = False
 
 
 # ---------------- 令牌存储（0600 权限，只存 SHA-256 哈希） ----------------
@@ -333,12 +335,13 @@ def auth(headers: Message | Mapping[str, str], *, t: float | None = None, sync_o
     )
     if h is None or (h.get("releasing") and not sync_only):
         raise U.Denied(401, f"主机 {hid} 未启用 Agent 通道、已归还或已释放")
+    caps = CP.host_caps(h)
     if is_eph_tok:
-        if CP.host_caps(h).source != "ephemeral":
+        if caps.source != "ephemeral":
             raise U.Denied(401, f"临时 Agent 令牌不能用于常驻主机 {hid}")
         if rec.get("instance_id") and h.get("instance_id") != rec.get("instance_id"):
             raise U.Denied(401, f"临时主机 {hid} 已被新实例接替，旧令牌已失效")
-    elif CP.host_caps(h).source == "ephemeral":
+    elif caps.source == "ephemeral":
         raise U.Denied(401, f"常驻 Agent 令牌不能用于临时主机 {hid}")
     if t - (rec.get("seen") or 0) >= TOUCH_S:
         with _edit_tokens() as d:
@@ -350,6 +353,7 @@ def auth(headers: Message | Mapping[str, str], *, t: float | None = None, sync_o
         token_hash=hkey,
         created_by=str(rec.get("created_by") or ""),
         ephemeral=is_eph_tok,
+        can_update=CP.supports(caps, "agent_auto_update")[0],
         project=str(rec["project"]) if is_eph_tok and rec.get("project") else None,
         instance_id=str(rec["instance_id"]) if is_eph_tok and rec.get("instance_id") else None,
     )
@@ -1203,6 +1207,7 @@ class _AgentSync:
             for k in ("os", "release", "arch", "is_wsl", "py", "gpus", "data_root", "free_gb", "writable", "worker_sha", "worker_tree", "agent_ver")
             if k in meta
         }
+        self.clean_meta.update(_update_meta(meta))
 
     def _merge_status(self, ch: _HostChan, prev_disk: dict | None, trusted: bool) -> None:
         # 1. status：整份内容哈希（含 t，防 STALE_S 误判）与上次落盘一致才复用；缺基线或失配保留旧落盘并要求下一轮全量
@@ -1457,6 +1462,89 @@ class _AgentSync:
                 ch.hb_sig = None
 
 
+_SOURCE_LOCK = threading.Lock()
+_SOURCE_CACHE: tuple[str, bytes] | None = None
+
+
+def _published_source(commit: str) -> bytes:
+    from . import deploy, probe_source, workerctl
+    from .labmon_agent import AGENT_SOURCE_MAX_BYTES
+
+    global _SOURCE_CACHE
+    with _SOURCE_LOCK:
+        if _SOURCE_CACHE and _SOURCE_CACHE[0] == commit:
+            return _SOURCE_CACHE[1]
+        if not deploy._ancestor(commit, workerctl.DEPLOY_REF):
+            raise ValueError("部署提交不在发布分支")
+        data = probe_source.standalone(
+            "labmon_agent.py", lambda name: workerctl.committed(name, commit=commit),
+        ).encode("utf-8")
+        if not 0 < len(data) <= AGENT_SOURCE_MAX_BYTES:
+            raise ValueError("发布源码长度异常")
+        _SOURCE_CACHE = commit, data
+        return data
+
+
+def agent_source() -> tuple[bytes, str]:
+    """初装与更新共用正在运行的提交，绝不回退到工作树。"""
+    from . import deploy
+    from .labmon_agent import AGENT_SOURCE_MAX_BYTES
+    from .config import ConfigError
+
+    commit = deploy.RUNNING.get("commit")
+    try:
+        if not isinstance(commit, str) or not re.fullmatch("[0-9a-f]{40}", commit):
+            raise ValueError
+        data = _published_source(commit)
+        if not 0 < len(data) <= AGENT_SOURCE_MAX_BYTES or deploy.RUNNING.get("commit") != commit:
+            raise ValueError
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise ConfigError("Agent 发布源码尚未就绪") from exc
+    return data, hashlib.sha256(data).hexdigest()
+
+
+def source_primary() -> bool:
+    try:
+        return LS.primary() and LS.recent_primary(util.now())
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
+
+
+def leased_agent_source() -> tuple[bytes, str] | None:
+    """首次组装可能等 Git，读完复核本轮租约。"""
+    if not source_primary():
+        return None
+    source = agent_source()
+    return source if source_primary() else None
+
+
+def _update_meta(meta: dict) -> dict:
+    from .labmon_agent import AGENT_UPDATE_PROTOCOL
+    sha = meta.get("agent_sha")
+    protocol = meta.get("agent_update_protocol")
+    enabled = meta.get("agent_update_enabled")
+    if not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{64}", sha):
+        return {}
+    if type(protocol) is not int or protocol != AGENT_UPDATE_PROTOCOL or not isinstance(enabled, bool):
+        return {}
+    return dict(agent_sha=sha, agent_update_protocol=protocol, agent_update_enabled=enabled)
+
+
+def _agent_offer(h: dict, meta: dict) -> dict:
+    from .config import ConfigError
+
+    if not meta.get("agent_update_enabled") or not CP.supports(CP.host_caps(h), "agent_auto_update")[0]:
+        return {}
+    try:
+        source = leased_agent_source()
+    except ConfigError:
+        return {}
+    if source is None:
+        return {}
+    data, sha = source
+    return dict(agent_sha=sha, agent_size=len(data), agent_update_protocol=meta["agent_update_protocol"])
+
+
 def sync(
     hid: str,
     body: dict,
@@ -1569,6 +1657,7 @@ def sync(
     upgrade = _bundle_upgrade(hid, token_hash, supported=report.clean_meta.get("worker_tree") is True)
     if not upgrade or t >= upgrade.retry_at:
         resp["worker_bundle_sha"] = _bundle_sha()
+    resp.update(_agent_offer(h, report.clean_meta))
     if is_eph and h.get("colab_pool") and not closing:
         from .colab_pool.leases import current_idle_policy
         resp.update(current_idle_policy(h["colab_pool"], hid, instance_id, t))

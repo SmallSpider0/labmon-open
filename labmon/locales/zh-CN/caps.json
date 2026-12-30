@@ -59,6 +59,7 @@
   "unsup_gang_local": "本机盘主机不共享集群目录，不支持跨主机成组起跑（gang=）",
   "unsup_gang_pool": "共有算力池清单不支持成组起跑（gang=）",
   "unsup_pool_claim_eph": "临时实例不参与算力池与同盘域共享清单认领",
+  "unsup_agent_auto_update": "仅常驻 Agent 支持自动更新",
   "unsup_pool_claim_agent": "出站 Agent 主机不支持共享清单认领",
   "unsup_pool_claim_member": "组员本人自动接入主机仅运行本人项目，不认领共享清单",
   "unsup_pool_claim_local": "本机盘主机不共享集群目录，不支持算力池与同盘域共享清单认领",

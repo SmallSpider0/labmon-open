@@ -90,7 +90,7 @@ class ServeRoutesTableSmallTest(SmallTest):
                           r"/api/maintenance/operations/[a-zA-Z0-9_-]{8,96}"})
         for p in ("/login", "/favicon.ico", "/manifest.webmanifest", "/apple-touch-icon.png", "/healthz"):
             self.assertEqual(S.route_of("GET", p).scope, S.OPEN, p)
-        for p in ("/api/agent/poll", "/api/agent/bundle"):
+        for p in ("/api/agent/poll", "/api/agent/bundle", "/api/agent/source"):
             self.assertEqual(S.route_of("GET", p).scope, S.AGENT, p)
         for p in ("/fleet/op.json", "/fleet/plan.json", "/fleet/pools.json", "/fleet/person/Alice.json", "/fleet/unknown"):
             r = S.route_of("GET", p)
@@ -415,7 +415,9 @@ class ServeGetMatrixTest(MediumTest):
             ("/api/nope", {"anon": 401, "alice": 404, "admin": 404}),
         ]
 
-    def test_get_status_matrix_lan(self) -> None:
+    @mock.patch.object(AG, "source_primary", return_value=True)
+    @mock.patch.object(AG, "agent_source", return_value=(b"pass", "a" * 64))
+    def test_get_status_matrix_lan(self, _source, _primary) -> None:
         with mock.patch.object(S.FV, "detail", return_value={"id": "s-alice", "series": []}), \
              mock.patch.object(S.FV, "person", return_value={"name": "OWNER", "days": []}), \
              mock.patch.object(S.FB, "preview", return_value={"kind": "open", "ok": True}):
@@ -504,7 +506,7 @@ class ServeGetMatrixTest(MediumTest):
                 self.assertTrue((hd.get("content-type") or "").startswith(ctype_prefix), hd.get("content-type"))
 
     def test_agent_get_isolation_and_bundle(self) -> None:
-        for path in ("/api/agent/poll", "/api/agent/bundle"):
+        for path in ("/api/agent/poll", "/api/agent/bundle", "/api/agent/source"):
             for role in ("anon", "alice", "admin"):
                 with self.subTest(path=path, role=role):
                     st, _, _ = _http_req(self.lan_port, path, tok=self.toks[role])

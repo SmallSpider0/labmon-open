@@ -73,6 +73,7 @@
   ["POST", "/api/agent/sync", "__agent__", false, false, null, false],
   ["POST", "/api/agent/ack", "__agent__", false, false, null, false],
   ["GET", "/api/agent/poll", "__agent__", false, false, null, false],
+  ["GET", "/api/agent/source", "__agent__", false, false, null, false],
   ["GET", "/api/agent/bundle", "__agent__", false, false, null, false],
   ["POST", "/api/maintenance/preview", "admin", true, true, "maintenance", false],
   ["POST", "/api/maintenance/retry", "admin", true, true, "maintenance", false],

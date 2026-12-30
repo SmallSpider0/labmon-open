@@ -1296,6 +1296,8 @@
   "feat_pool_job_limit_desc": "Shared pool and helper hosts enforce per-pool duration limits on new jobs",
   "feat_pool_auto_migrate_label": "Short-pool auto-migrate",
   "feat_pool_auto_migrate_desc": "Joint queues automatically stop and requeue early severe underestimates when an eligible longer pool can take over",
+  "feat_agent_auto_update_label": "Automatic agent updates",
+  "feat_agent_auto_update_desc": "Persistent agents update the controller over HTTPS while experiments keep running",
   "feat_pool_claim_label": "Shared queue claiming",
   "feat_pool_claim_desc": "Claim tasks line by line from a GPU Pool or same-disk domain queue",
   "feat_quiet_offline_label": "Quiet offline mode",

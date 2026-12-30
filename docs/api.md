@@ -8,7 +8,7 @@
 
 [OpenAPI 3.1](openapi.json) 和 [TypeScript 声明](../labmon/types/api.generated.d.ts) 来自 `labmon/http_contract.py`。在仓库根目录运行 `python3.11 -I tools/gen_openapi.py` 更新，加 `--check` 只核对。生成器逐项比对 `serve.ROUTES` 与 `tests/route_contracts.json`，不写回权限快照。看板不提供规范页面。
 
-196 条路由已冻结权限。`GET /records.json` 和 `GET /api/me` 覆盖完整响应分支，事件允许扩展，个人 Colab 状态保留开放对象。`GET /overview.json` 只声明首屏与记录页投影，包括事件字典、报告摘要和普通用户的授权范围。其余 193 条路由未迁移。响应结构只在离线测试核对。
+197 条路由已冻结权限。`GET /records.json` 和 `GET /api/me` 覆盖完整响应分支，事件允许扩展，个人 Colab 状态保留开放对象。`GET /overview.json` 只声明首屏与记录页投影，包括事件字典、报告摘要和普通用户的授权范围。`POST /api/report/triage` 已声明完整响应。其余 193 条路由未迁移。响应结构只在离线测试核对。
 
 ## 全站公告
 
@@ -153,7 +153,8 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `GET /api/reports`、`POST /api/report/triage`、`POST /api/report/fixed`（[问题报告](#问题报告)） | `reports`，只给管理员（`admin` 令牌与管理员浏览器会话兼容；仅主服务可用，备用看板回 409 `standby`） |
 | `POST /api/report/deployed`（[问题报告](#问题报告)） | `deploy`，只给管理员，只在内网入口（仅主服务可写，备用看板回 409 `standby`） |
 | `POST /api/worker/start` | 双路径鉴权（`own="worker_ctrl"`）：管理员须在内网入口且具 `deploy`（或 `admin`）作用域（公网回 404），且对个人主机经 `users.need_host_manage` 严格仅放行机主本人（被共享管理员同样 403）；普通用户可用 `project` 令牌或浏览器会话对本人名下独立外部主机（`users.need_external_host`）自助启动 worker（不限内网/公网入口），非本人主机/集群机/公共固定机一律 403；仅主服务可写（备用回 409） |
-| `GET /api/hosts`、`GET /api/client/ca.crt`、`GET /api/client/install.sh`、`GET /api/client/ephemeral.py`、`GET /api/client/agent.py` | `read` |
+| `GET /api/hosts`、`GET /api/client/ca.crt`、`GET /api/client/install.sh`、`GET /api/client/ephemeral.py`、`GET /api/client/agent.py` | `read`，Agent 脚本须由近期仲裁确认的主节点提供 |
+| `GET /api/agent/source` | 仅常驻 Agent 专用令牌，须由近期仲裁确认的主节点提供。禁止查询参数，源码上限 1 MiB |
 | `POST /api/agent/sync`、`GET /api/agent/poll`、`POST /api/agent/ack`、`GET /api/agent/bundle`（出站 HTTPS Agent 主机通道） | 专用主机令牌（`lma_...`，常驻机绑定单台 `host_id`，临时 Agent 绑定 `(host_id, instance_id, project)` 且 25h 硬过期，与账号会话/用户令牌彻底隔离）；仅主服务可用，备用回 409 `standby`；`sync` 上限 16 MiB、`ack` 上限 512 KiB，均支持 `Content-Encoding: gzip` 限额解压（解压前后均不得超限，不支持编码回 415，损坏流回 400），`sync` 另支持两级内容哈希跳过、清单级增量合并与临时 Agent 的 `ephemeral_meta`；临时实例被请求停止时 `poll`/`sync` 秒级返回 `action: "stop"`，释卡待确认期间仅允许收尾 `sync`，确认后吊销临时令牌 |
 | `POST /api/fleet/manage`（组员服务器切换接入本人调度 / 仅监控） | `project`；`own="fleet_manage"`：接入和退出均限持有人本人（`users.need_holder`，非持有人或不存在 403），管理员本人另须具平台操作许可（`users.can_ops`）；仅主服务可写 |
 | `POST /api/ephemeral/register`（通用临时 Agent 注册） | `project`；`own="body"`，单请求 ≤ 128 KiB，仅主服务可写（备用回 409 `standby`）；校验 `project` 归属（`users.need_project`），非 Colab 须传非空 `kind`（如 `custom`、`ephemeral`）。旧版缺省 `kind`、`kind=colab` 或自填 `colab_pool` 返回 410（`code=colab_launch_retired`，`error` 含迁移命令）。托管池由供给端校验后在服务内注册。通用实例写临时记录并预置初始 `sched.json`（`standalone=true`、`allowed_projects=[project]`、`lease_deadline=ttl_end`），颁发 25h 有效、绑定 `(host_id, instance_id, project)` 的临时受限 `lma_` Agent 令牌（绝不写入 `hosts.toml`） |
@@ -1181,13 +1182,16 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--full] [--jso
   三端共用 `download_path`（`/api/client/agent.py`，GET 需 read 权限）。下载用看板令牌，接入用 `LABMON_AGENT_TOKEN`。安装与更新见[部署说明](deploy.md#方式一出站-agent-常驻安装推荐)。
 
 - **主备租约门禁**：所有 `/api/agent/*` 路由均经过主备租约校验，备用看板统一回 `409 {"standby": true, ...}`，客户端按配置的多入口列表自动切换主看板。
-- **四个协议端点**：
+- **五个协议端点**：
   - `POST /api/agent/sync`（上限 16 MiB，支持 `Content-Encoding: gzip` 流式限额解压与两级哈希增量同步）：客户端每 15 秒上报本地 `status.json`、探针摘要（复用 `probe.py`）、`queues/*.json` 与增量 `events.jsonl`/`usage.jsonl`/`worker.log`（超过 64 KiB 自动 gzip 压缩，遇旧服务端 400/415 自动回退明文；连续 413 缩批至 16 KiB 仍超限时自动降级跳过 `probe` 保心跳）；状态已过 `worker_stale` 时另带 `worker_alive`（用 `labmon_worker.py ls` 核实 worker 进程在不在，至多 60 秒一次；看板据此分清「worker 慢」与「worker 不在」，慢的不自动拉起）。为少传没变的正文，支持两级增量（请求字段全部可选，与旧版 Agent/服务端双向兼容；哈希只用 `worker/pure.py` 的 `sync_content_hash`/`probe_hashes`，Agent 本机还没有 `worker/pure.py` 或服务端没回过哈希时照旧全量发送）：
     - **Level 1 整份哈希跳过**：`status` 哈希含 `t`（防 `STALE_S` 误判，所以只在 worker 停着、状态文件不再刷新时命中）；`probe` 整份哈希不含顶层采集时刻 `t`，由顶层其余字段与各清单哈希合成（每条清单正文只序列化一次）。与上次服务端确认值一致时传 `status_unchanged: true, status_sha` 或 `probe_unchanged: true, probe_sha, probe_t` 跳过对应正文；服务端复用上次落盘（按 `probe_t` 刷新 `probe["t"]`）。整份状态与日志/事件/用量都没变时，`HEARTBEAT_PERSIST_S = 45` 秒内不重写落盘，只在内存里叠加最新心跳时刻（受 `file_sig` 守卫）。
     - **Level 2 清单级增量**：`probe` 变了但部分清单没变时，传 `probe_delta: true`、`probe`（顶层指标 + 只含变动/新增清单正文）、`probe_unchanged_queues: {queue_key: sha256}` 与合并后期望整份哈希 `probe_sha`；服务端合并后的键集严格等于 `probe.queues ∪ probe_unchanged_queues`（删掉的清单自然剔除），未变清单沿用落盘里已核对的哈希，只对变动清单算哈希，再核对整份哈希；合并后的 `probe` 也不得超过 `SYNC_MAX_BYTES`（16 MiB），超了拒收并要求全量。
     - **响应确认与补发**：响应除下发 `sched.json`/`eta.json`/`returned.json`/`hist_shared.json`/`deps_board.json`、`probe_specs`、主机软上限配置（`cpu_quota`/`mem_quota_gb`/`vram_quota_gb`/`mps_vram_gb`/`allow_shared_gpu`）、期望 `worker_bundle_sha` 与待执行指令外，另回 `status_sha`、`probe_sha`、`probe_queue_shas`、`need_full_status`、`need_full_probe`。服务端只信任本进程写下的落盘摘要（`file_sig` 一致），文件被外部改写或服务端重启后按正文重算；重启后首次收到增量/跳过、落盘缺失、清单基线缺失、缺 `status_sha`/`probe_sha` 或哈希失配时回 `need_full_*: true`（这一轮保留原落盘不清空），客户端清掉对应确认并立即全量补发。确认基线绑定实际回响应的那个入口：增量体只发给它、不随长轮询线程轮转；它没回 200（409 `standby`、网络错误等）就清掉确认，从下一个入口发全量。看板回退到不认这些字段的旧版本时，Agent 下一轮会因响应里没有哈希自动改回全量，之前那一轮的增量体会被旧版当作没有 `status`/部分 `probe` 写下（最多一轮）。临时 Agent 可在首份状态前用 `ephemeral_meta.gpus` 上报与注册相同的卡表，仅供展示。收到 `status=null` 且带 `status_error` 时，服务端保留上次状态与原时间戳，清除哈希确认，等下一次心跳全量补报。明确停止或 `worker_alive=false` 时不保留。离线恢复、首次探针、增量事件/用量和非指标状态跃迁按 `agent.sync_wakes` 唤醒相应采集线程。GPU 首次就绪或卡数变化唤醒总览，利用率变化不触发。超过 `AGENT_STALE_S = 90` 秒未同步判定为心跳超时（离线）。
   - `GET /api/agent/poll?timeout=25&put_sig=<sig>`：轻量长轮询，看板有控制指令或下发文件更新时立即唤醒客户端，保证网页与 CLI 控制低延迟送达。
   - `POST /api/agent/ack`（上限 512 KiB，支持 `Content-Encoding: gzip` 流式限额解压）：回报单条白名单指令的结构化结果，唤醒看板侧同步等待的 API/CLI 调用。
+  - `GET /api/agent/source` 仅供常驻 Agent 更新。客户端在 `sync` 的 `meta` 上报 `agent_sha`、`agent_update_protocol: 1` 与 `agent_update_enabled`。主节点向已开启更新的兼容客户端返回 `agent_sha`、`agent_size` 和协议号。缺少这些字段时照常同步。`agent_ver` 仍表示原有协议能力。
+    - 向本轮同步成功的 HTTPS 入口发送 `X-Labmon-Agent-Update: 1`、`X-Labmon-Agent-SHA256` 和 `Accept-Encoding: identity`。仅接受 200，禁止重定向。响应为不压缩的 `application/octet-stream`，禁止缓存。心跳、响应头和正文的长度与完整 SHA-256 必须一致。`HEAD` 复核身份与版本。
+    - 参数或协议错误回 400，临时身份回 403，主资格未确认回 409，版本已变回 412，部署源码不可用回 503。初装和更新均从运行中的已提交版本组装。更新失败不改变 worker 的 426 退避与待升级提示。
   - `GET /api/agent/bundle`：复用 `workerctl.worker_bundle()` 与 `committed("probe.py")` 返回当前 `main` 已提交版本的压缩包与 SHA-256，供客户端原子更新本地 `labmon_worker.py`、`worker/`、`ka.sh` 与 `probe.py`。支持递归安装的 Agent 发送 `X-Labmon-Worker-Tree: 1`。包内有子目录且缺少该声明时返回 426，保留旧 worker。
     - 首次 426 按主机和 Agent 身份记日志，10 分钟内抑制重复日志，窗口后再次命中时汇总次数。期间 `sync` 省略 `worker_bundle_sha`，心跳、状态、文件、探针、命令和回执照常。到期重新下发摘要。
     - `/api/hosts` 的 `agent.upgrade_required` 和 `agent.upgrade_reason` 标明待升级状态和原因。带上述请求头拉包或在 `sync` 上报 `meta.worker_tree: true` 即可清除提示。安装版本仍以 Agent 上报的 `worker_sha` 为准。

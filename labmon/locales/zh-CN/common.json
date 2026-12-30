@@ -1296,6 +1296,8 @@
   "feat_pool_job_limit_desc": "共有池成员和代领主机按执行池限制新任务时长",
   "feat_pool_auto_migrate_label": "短时池自动移池",
   "feat_pool_auto_migrate_desc": "联合清单在起步期确认严重低估且有合规长时池时自动停下重排",
+  "feat_agent_auto_update_label": "Agent 自动更新",
+  "feat_agent_auto_update_desc": "常驻 Agent 通过 HTTPS 更新控制进程，保留在跑的实验",
   "feat_pool_claim_label": "共享清单逐行认领",
   "feat_pool_claim_desc": "从算力池或同盘域（domain）共享队列自动逐行认领任务",
   "feat_quiet_offline_label": "离线静默",

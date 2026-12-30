@@ -20,7 +20,7 @@ def check_sources() -> None:
     header, *rows = json.loads((ROOT / "tests/route_contracts.json").read_bytes())
     if header != ["method", "pattern", "scope", "admin", "lan", "own", "ops"]:
         raise ValueError("路由权限表头变化")
-    if len(serve.ROUTES) != len(rows) or len(rows) != 196:
+    if len(serve.ROUTES) != len(rows) or len(rows) != 197:
         raise ValueError("路由权限冻结数变化，请逐项核对")
     for index, (route, row) in enumerate(zip(serve.ROUTES, rows), 1):
         scope = list(route.scope) if isinstance(route.scope, tuple) else route.scope

@@ -386,7 +386,10 @@ class AgentSecurityAndProtocolE2ETest(LargeTest):
         self.assertEqual(code, 401)
 
         # 下载客户端脚本 /api/client/agent.py 正常（需用户 read 令牌）
-        code, body = self._req("GET", "/api/client/agent.py", token=self.admin_tok)
+        from labmon import deploy
+        with mock.patch.dict(deploy.RUNNING, commit=deploy.head()), mock.patch.object(W, "DEPLOY_REF", "HEAD"), \
+                mock.patch.object(LS, "recent_primary", return_value=True):
+            code, body = self._req("GET", "/api/client/agent.py", token=self.admin_tok)
         self.assertEqual(code, 200)
         self.assertIn("ALLOWED_OPS", body)
 

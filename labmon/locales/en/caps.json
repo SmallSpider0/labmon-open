@@ -59,6 +59,7 @@
   "unsup_gang_local": "Standalone hosts do not share cluster storage and cannot run cross-host gang starts (gang=).",
   "unsup_gang_pool": "Shared GPU Pool queues do not support gang starts (gang=).",
   "unsup_pool_claim_eph": "Ephemeral instances do not claim rows from shared pool or domain queues.",
+  "unsup_agent_auto_update": "Only persistent agents support automatic updates",
   "unsup_pool_claim_agent": "Outbound agent hosts do not support shared queue claiming.",
   "unsup_pool_claim_member": "Member-connected hosts only run personal projects and do not claim shared queues.",
   "unsup_pool_claim_local": "Standalone hosts do not share cluster storage and cannot claim shared pool or domain queues.",

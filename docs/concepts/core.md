@@ -11,8 +11,8 @@
 <a id="c2"></a>
 ### 2. 远端持久化代码仅取 main 已提交版本；轻量 zipapp 打包
 
-- **唯一实现（全量）**：`workerctl.committed`（`DEPLOY_REF`、`committed_tree`、`worker_bundle`）、`workerctl.worker_zipapp_bytes`（`workerctl._strip_py_source`、`workerctl.WORKER_ZIPAPP_MAX_BYTES`）
-- **口径**：**远端持久化代码仅取 main 已提交版本；轻量 zipapp 打包**：传到服务器持久使用的 `labmon_worker.py`、`worker/*.py`、`ka.sh` 与共享盘 README 仅取 `main` 已提交版本，不带未合并分支或脏工作区。Colab 临时 Agent 经 `workerctl.worker_zipapp_bytes` 打成纯标准库可执行 zipapp，打包期经 `_strip_py_source` 剥离注释与 docstring，压缩缩进与字符串外的逗号后空白，保留等量换行确保 Traceback 行号与源码一致；防误打包安全体积上限唯一收口为 `workerctl.WORKER_ZIPAPP_MAX_BYTES`（`512 * 1024`，即 512 KiB）。
+- **唯一实现（全量）**：`workerctl.committed`（`DEPLOY_REF`、`committed_tree`、`worker_bundle`）、`agent.agent_source`、`workerctl.worker_zipapp_bytes`（`workerctl._ephemeral_runtime_source`、`workerctl._strip_py_source`、`workerctl.WORKER_ZIPAPP_MAX_BYTES`）
+- **口径**：**远端持久化代码仅取 main 已提交版本；轻量 zipapp 打包**：传到服务器持久使用的 `labmon_worker.py`、`worker/*.py`、`ka.sh` 与共享盘 README 仅取 `main` 已提交版本，不带未合并分支或脏工作区。常驻 Agent 初装与更新取 `deploy.RUNNING` 指定的部署提交，经 `probe_source.standalone` 组装。临时 zipapp 仅提取 `_ephemeral_runtime.py`，解包为 `labmon_agent.py`，打包期经 `_strip_py_source` 剥离注释与 docstring，压缩缩进与字符串外的逗号后空白，保留等量换行确保 Traceback 行号与源码一致；防误打包安全体积上限唯一收口为 `workerctl.WORKER_ZIPAPP_MAX_BYTES`（`512 * 1024`，即 512 KiB）。
 
 <a id="c3"></a>
 ### 3. 本机是否在内网；主机是否需要内网；按主机并行探测
@@ -108,7 +108,7 @@
 ### 20. 服务租约（主/备节点主动动作门控）
 
 - **唯一实现（全量）**：`lease.remote_sh`（`overview.lease_part`）/ `homes` / `op` / `decide` / `tick` / `release` / `take` / `set_marker` / `flag` / `view` / `text`；门控 `lease.primary`、`lease.need`、`lease.recent_primary`、`lease.holds_lease`；写接口 `serve.Handler._standby` / `standby_ok` / `live_snapshot`；页面 `standbyBar`（overview_js/app.js）
-- **口径**：**服务租约（主/备节点主动动作门控）**：多看板并存时在各 `worker_home` 下的 `labmon_server.json` 上仲裁。所有写入都须先取得 `lease._REMOTE_LOCK` 的排他锁。续约复用 `overview.fetch` 的连接，`lock_failed` 使 `decide` 判为备用，无锁读数仅供查看。主机不可达时沿用本机 `server.json` 标记。`lease.tick` 的续约与分持让出共用一次仲裁预算。停机时 `serve._OfflineHTML.close`、`_Collector.halt` 和 `_halt_overview` 共用截止时间，采集未停则不交接、不释放。仅部署重启复核通过且 `joint.revoking()` 为假时主动保留有效主租约，否则按剩余时间尝试释放。备用节点除 `serve.standby_ok` 外拒绝一切采集、写 worker、平台操作、借用、推送与写请求；详见[部署文档](../deploy.md#主与备用服务租约)。
+- **口径**：**服务租约（主/备节点主动动作门控）**：多看板并存时在各 `worker_home` 下的 `labmon_server.json` 上仲裁。所有写入都须先取得 `lease._REMOTE_LOCK` 的排他锁。续约复用 `overview.fetch` 的连接，`lock_failed` 使 `decide` 判为备用，无锁读数仅供查看。主机不可达时沿用本机 `server.json` 标记。`lease.tick` 的续约与分持让出共用一次仲裁预算。停机时 `serve._OfflineHTML.close`、`_Collector.halt` 和 `_halt_overview` 共用截止时间，采集未停则不交接、不释放。仅部署重启复核通过且 `joint.revoking()` 为假时主动保留有效主租约，否则按剩余时间尝试释放。`agent.source_primary` 要求主身份和近期仲裁同时有效才下发更新摘要与控制源码。备用节点除 `serve.standby_ok` 外拒绝一切采集、写 worker、平台操作、借用、推送与写请求；详见[部署文档](../deploy.md#主与备用服务租约)。
 
 <a id="c21"></a>
 ### 21. 冷备与恢复

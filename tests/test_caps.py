@@ -32,6 +32,7 @@ EXPECTED_MATRIX: dict[str, dict[str, bool]] = {
         "pub_standalone_ssh": True, "personal_agent_mac": True, "personal_agent_win": True,
         "leased_other": True, "pool_member": True, "colab_ephemeral": False, "colab_agent": False, "colab_pool": False,
     },
+    "agent_auto_update": {name: name in {"personal_agent_mac", "personal_agent_win"} for name in CP.CAP_PROFILES},
     "win_maint_task": {name: False for name in CP.CAP_PROFILES},
     "queue": {
         "scm_self": True, "member_auto": True, "guest_borrow": True, "swap_borrow": True,

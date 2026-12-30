@@ -157,6 +157,7 @@ class TestZipappBundle(LargeTest):
         t0 = time.process_time()
         raw = W.worker_zipapp_bytes()
         cpu_dt = time.process_time() - t0
+        self.assertLessEqual(len(raw), 512869)
         self.assertLessEqual(len(raw), W.WORKER_ZIPAPP_MAX_BYTES, f"zipapp 超过安全上限：{len(raw)} 字节")
         self.assertLess(cpu_dt, self.perf_limit(10.0), f"zipapp 打包 CPU 耗时过慢：{cpu_dt:.2f}s")
         # 进程内缓存二次命中极快
@@ -167,7 +168,7 @@ class TestZipappBundle(LargeTest):
 
         with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
             names = set(zf.namelist())
-            for req in ("__main__.py", "labmon_worker.py", "labmon_agent.py", "probe.py",
+            for req in ("__main__.py", "labmon_worker.py", "_ephemeral_runtime.py", "probe.py",
                         "worker/__init__.py", "worker/pure.py", "worker/ops.py", "worker/core.py",
                         "worker/forecast/pool/dispatch.py", "worker/forecast/solvers/exact.py"):
                 self.assertIn(req, names, f"zipapp 缺少 {req}")
@@ -183,6 +184,10 @@ class TestZipappBundle(LargeTest):
             wh = Path(td) / "work" / "labmon"
             clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
             (wh / "worker").mkdir(parents=True)
+            (wh / "labmon_agent.py").write_bytes(b"raise RuntimeError")
+            (wh / "__pycache__").mkdir()
+            stale = wh / "__pycache__/labmon_agent.old.pyc"
+            stale.touch()
             legacy = wh / "worker/forecast.py"
             legacy.touch()
             nested = wh / "worker/forecast/solvers/exact.py"
@@ -197,8 +202,10 @@ class TestZipappBundle(LargeTest):
                 self.assertIn(flag, r.stdout)
                 self.assertFalse(legacy.exists())
                 self.assertTrue(nested.is_file())
+                self.assertFalse(stale.exists())
                 self.assertFalse((wh / "__pycache__").exists())
                 self.assertFalse((wh / "worker" / "__pycache__").exists())
+            self.assertIn("class EphemeralAgent", (wh / "labmon_agent.py").read_text(encoding="utf-8"))
             self.assertTrue((wh / "labmon_worker.py").is_file())
             self.assertTrue((wh / "worker" / "ops.py").is_file())
             self.assertTrue((wh / "probe.py").is_file())
@@ -281,6 +288,7 @@ class TestZipappBundleFullAudit(MediumTest):
     def test_zipapp_all_entries_lineno_traceback_and_committed_path(self):
         W._ZIPAPP_CACHE.clear()
         raw_fs = W.worker_zipapp_bytes(from_committed=False)
+        self.assertLessEqual(len(raw_fs), 512869)
         self.assertLessEqual(len(raw_fs), W.WORKER_ZIPAPP_MAX_BYTES)
         # from_committed=True 路径走同一剥离入口，同源码应产出逐字节一致的确定性 zipapp
         pkg_files = sorted(p.relative_to(W.HERE).as_posix() for p in (W.HERE / "worker").rglob("*.py") if p.is_file())
@@ -296,7 +304,15 @@ class TestZipappBundleFullAudit(MediumTest):
                 stripped = zf.read(nm).decode("utf-8")
                 t_new = ast.parse(stripped, filename=nm, feature_version=(3, 8))
                 self.assertIsNone(re.search(r"\b(__doc__|getdoc|cleandoc)\b", stripped), f"{nm} 不应存在运行时 docstring 依赖")
-                orig = W._ZIPAPP_MAIN if nm == "__main__.py" else (W.HERE / nm).read_text(encoding="utf-8")
+                if nm == "_ephemeral_runtime.py":
+                    source = (W.HERE / "labmon_agent.py").read_text(encoding="utf-8")
+                    orig = W._ephemeral_runtime_source(source)
+                    self.assertEqual(source.count("\n"), orig.count("\n"))
+                    self.assertNotIn("labmon_agent.py", names)
+                    for symbol in ("_AgentSupervisor", "_run_agent_controller", "_install_service", "/api/agent/source"):
+                        self.assertNotIn(symbol, stripped)
+                else:
+                    orig = W._ZIPAPP_MAIN if nm == "__main__.py" else (W.HERE / nm).read_text(encoding="utf-8")
                 self.assertEqual(orig.count("\n"), stripped.count("\n"), f"{nm} 换行数不一致")
                 t_orig = ast.parse(orig, filename=nm, feature_version=(3, 8))
                 defs_o = [(type(n).__name__, n.name, n.lineno) for n in ast.walk(t_orig) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]

@@ -204,6 +204,7 @@ AMD 主机按 `rocm_gpu` 判断调度能力。整卡显存可读但进程查询�
 | `colab_drive_sync` Colab 池自动同步 | — | — | — | — | — | — | — | — | — | — | — | ✓ | — | — | — |
 | `colab_pool_admission` Colab 池寿命与 CU 准入 | — | — | — | — | — | — | — | — | — | — | — | ✓ | — | — | — |
 | `colab_vm_slots` Colab 同卡任务隔离 | — | — | — | — | — | — | — | — | — | — | — | ✓ | — | — | — |
+| `agent_auto_update` Agent 自动更新 | — | — | — | — | — | ✓ | ✓ | — | — | — | — | — | — | ✓ | — |
 | `colab_result_isolation` Colab 未交付产物隔离 | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
 | `colab_runtime_guard` Colab 池独立看门狗 | — | — | — | — | — | — | — | — | — | — | — | ✓ | — | — | — |
 | `colab_warm_reuse` Colab 池互信热卡连续复用 | — | — | — | — | — | — | — | — | — | — | — | ✓ | — | — | — |
@@ -261,6 +262,8 @@ AMD 主机按 `rocm_gpu` 判断调度能力。整卡显存可读但进程查询�
 ### 工作台数据与自动拉起
 
 工作台每分钟并行经长连接采集各在用主机的 `status.json`、`worker.log`、`usage.jsonl` 与 `events.jsonl`（高频事件/日志/用量/历史入 `labmon.db`，原始主机曲线在 `overview/series/` 保留 30 天，快照默认携带近 24 小时抽稀曲线，按需资源历史支持 24h / 7d / 30d），内容变动时随同连接下发 `eta.json`、`sched.json`、`returned.json`、`hist_shared.json` 与 `deps_board.json`。
+
+常驻 Agent 通过 HTTPS [自动更新](deploy.md#常驻-agent-自动更新)，交接时实验继续运行。「Agent 待升级」表示旧版无法安装当前 worker 包。
 
 标有 `worker = "auto"` 的主机（出站 Agent 默认启用）在线但 worker 进程真不在时，主节点自动拉起（10 分钟内至多一次，掉线恢复清冷却）；手动 `worker stop` 留有 `stopped`、`status_error` 或状态过期但进程仍在（「worker 慢」，黄点告警并记录慢 tick 耗时）时均不自动替换。
 

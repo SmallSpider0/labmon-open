@@ -1253,6 +1253,11 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         "Colab 同卡任务隔离", "仅受管实例上报槽位协议后可用，调度仍按单任务派发",
         lambda c, rt: FEATURE_NEEDS["colab_warm_reuse"].check(c, rt),
     ),
+    "agent_auto_update": FeatureSpec(
+        "Agent 自动更新", "常驻 Agent 通过 HTTPS 更新控制进程，保留在跑的实验",
+        lambda c, _rt: ((True, "") if c.link == "agent" and c.source != "ephemeral"
+                        else (False, _cap_notice("unsup_agent_auto_update"))),
+    ),
     "colab_result_isolation": FeatureSpec(
         "Colab 未交付产物隔离", "供给端和受管实例均确认隔离协议后才可保留本地结果并复用",
         lambda c, rt: (FEATURE_NEEDS["colab_runtime_guard"].check(c, rt) if rt and rt.isolation_ready
