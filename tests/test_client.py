@@ -33,7 +33,7 @@ from labmon import client  # noqa: E402
 from labmon import config  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
 from labmon import waits as W  # noqa: E402
-from labmon.state import save_json  # noqa: E402
+from labmon.state import load_json, save_json  # noqa: E402
 
 
 def closed_port() -> int:
@@ -628,11 +628,11 @@ class WindowsSessionTest(SmallTest):
             with self.assertRaisesRegex(PJ.Refused, "另一个会话") as refused:
                 W._claim("demo", sf, other, "a", False, False, 101, "other")
             self.assertEqual(refused.exception.code, 409)
-            state = W.load_json(sf, {})
+            state = load_json(sf, {})
             self.assertNotIn("refused", state)
             save_json(sf, {**state, "refused": {"a": "B", "t": 101}})
             W._claim("demo", sf, again, "a", False, False, 102, "new")
-            self.assertNotIn("refused", W.load_json(sf, {}))
+            self.assertNotIn("refused", load_json(sf, {}))
             with self.assertRaisesRegex(PJ.Refused, "新 wait 接替") as replaced:
                 W._claim("demo", sf, first, "a", False, True, 103, "old")
             self.assertEqual(replaced.exception.code, 409)
@@ -862,7 +862,7 @@ class BoardTest(_Base):
                 return
             self.assertTrue(self.d.is_dir(), "停服前已删除项目目录")
             self.assertFalse(handler.is_alive())
-            self.assertIn("a1", W.load_json(sf, {})["reported"])
+            self.assertIn("a1", load_json(sf, {})["reported"])
 
         self.addCleanup(check_closed)
         srv = board(self)
@@ -930,10 +930,10 @@ class BoardTest(_Base):
         self.assertIn("已有另一个会话在挂 labmon wait", e.exception.msg)
         self.assertIn("--take", e.exception.msg)
         out = PJ.out_dir("p1")
-        self.assertNotIn("refused", W.load_json(W.state_file(out), {}))
+        self.assertNotIn("refused", load_json(W.state_file(out), {}))
         self.assertEqual(go("A")["new"], {"a1": "一"})                          # 被挡的那次没领走告警
         self.assertEqual(go(None)["new"], {})                                   # 旧客户端：不挡
-        self.assertEqual(W.load_json(W.state_file(out), {})["holder"]["s"], "A")  # 也不占
+        self.assertEqual(load_json(W.state_file(out), {})["holder"]["s"], "A")  # 也不占
         # --take：B 接手；A 正挂着的那次下一轮被挡，说法是“改由另一个会话等了”
         with self._held_wait(srv, session="A") as held:
             self.assertEqual(go("B", take=True)["new"], {})
@@ -944,7 +944,7 @@ class BoardTest(_Base):
             go("A")                                                               # A 再挂：同样挡下，不当成“另有人想等”
         self.assertIn("改由另一个会话等了", e.exception.msg)
         # B 满 WAIT_GONE_S 没来：让出，C 直接接上
-        st = W.load_json(W.state_file(out), {})
+        st = load_json(W.state_file(out), {})
         st["holder"]["t"] -= W.WAIT_GONE_S + 1
         W.save_json(W.state_file(out), st)
         self.assertEqual(go("C")["new"], {})
@@ -978,7 +978,7 @@ class BoardTest(_Base):
         # wait --job（即使带了 wid 也忽略）与旧客户端（不带 wid）均可与 W3 并存，且不覆盖 holder.w
         self.assertEqual(go("A", jobs=["x"], wid="wj")["new"], {})
         self.assertEqual(go("A")["new"], {})
-        self.assertEqual(W.load_json(W.state_file(out), {})["holder"]["w"], "w3")
+        self.assertEqual(load_json(W.state_file(out), {})["holder"]["w"], "w3")
         self.assertEqual(go("A", wid="w3")["new"], {})
         # 跨会话仍按 #142 挡下（普通 wait 与 wait --job 均挡）
         for extra in ({"wid": "wb1"}, {"jobs": ["x"]}):
@@ -986,7 +986,7 @@ class BoardTest(_Base):
                 go("B", **extra)
             self.assertEqual(e.exception.code, 409)
             self.assertIn("已有另一个会话在挂 labmon wait", e.exception.msg)
-        self.assertNotIn("refused", W.load_json(W.state_file(out), {}))
+        self.assertNotIn("refused", load_json(W.state_file(out), {}))
         # 先挂 wait --job 再挂普通 wait：--take 接手后同会话普通 wait 照样互斥，wait --job 不受影响
         self.assertEqual(go("C", jobs=["x"], take=True)["new"], {})
         self.assertEqual(go("C", wid="wc1")["new"], {})

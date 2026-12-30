@@ -1431,6 +1431,79 @@ class StorePoolPerf639Test(_IsolatedStoreCase, MediumTest):
     def _wal(self) -> Path:
         return DB.db_path().with_name(DB.DB_NAME + "-wal")
 
+    def test_colab_missing_at_checkout(self):
+        path = DB.db_path()
+        path.parent.mkdir()
+        path.touch()
+        pool = DB._pool
+
+        def remove_before_stat(db):
+            db.unlink()
+            return pool(db)
+
+        with mock.patch.object(DB, "_pool", remove_before_stat):
+            with DB.colab_read_conn() as conn:
+                self.assertIsNone(conn)
+        self.assertFalse(path.exists())
+        path.touch()
+        with self.assertRaisesRegex(FileNotFoundError, "调用方"):
+            with DB.colab_read_conn():
+                raise FileNotFoundError("调用方")
+
+    def test_colab_schema_cache(self):
+        path = DB.db_path()
+        path.parent.mkdir()
+        with closing(sqlite3.connect(path, isolation_level=None)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("CREATE TABLE store_meta(val)")
+            trace = []
+            with DB._read_conn(path) as reader:
+                reader.set_trace_callback(trace.append)
+            for sql, present in [
+                ("SELECT 1", False), ("CREATE TABLE colab_pools(id)", True),
+                ("DROP TABLE colab_pools", False), ("CREATE TABLE colab_pools(id)", True),
+                ("DROP TABLE store_meta", False),
+            ]:
+                writer.execute(sql)
+                with DB.colab_read_conn() as conn:
+                    self.assertEqual(conn is not None, present)
+                trace.clear()
+                writer.execute("INSERT INTO colab_pools VALUES(1)" if present else "SELECT 1")
+                for _ in range(3):
+                    with DB.colab_read_conn() as conn:
+                        self.assertEqual(conn is not None, present)
+                        if conn is not None:
+                            self.assertTrue(DB._has_table(conn, "store_meta"))
+                self.assertFalse([q for q in trace if "sqlite_master" in q.lower()])
+            writer.execute("BEGIN")
+            writer.execute("CREATE TABLE transient(id)")
+            self.assertTrue(DB._has_table(writer, "transient"))
+            writer.rollback()
+            self.assertFalse(DB._has_table(writer, "transient"))
+
+    def test_colab_database_identity(self):
+        def create(path, table):
+            path.parent.mkdir(exist_ok=True)
+            with closing(sqlite3.connect(path)) as conn:
+                conn.execute("CREATE TABLE store_meta(val)")
+                conn.execute(f"CREATE TABLE {table}(id)")
+
+        path = DB.db_path()
+        create(path, "colab_pools")
+        with DB.colab_read_conn() as conn:
+            self.assertIsNotNone(conn)
+        replacement = path.with_suffix(".new")
+        create(replacement, "other")
+        replacement.replace(path)
+        with DB.colab_read_conn() as conn:
+            self.assertIsNone(conn)
+        with mock.patch.dict(os.environ, {"LABMON_STATE": str(self.d / "alternate")}):
+            create(DB.db_path(), "colab_pools")
+            with DB.colab_read_conn() as conn:
+                self.assertIsNotNone(conn)
+        with DB.colab_read_conn() as conn:
+            self.assertIsNone(conn)
+
     def test_connections_reused_across_reads_and_writes(self):
         RC.log_events([{"kind": "config", "msg": "建库"}])
         RC.records(limit=1)

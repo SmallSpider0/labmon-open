@@ -53,6 +53,32 @@ def _clone_cfg(job_name: str, port: int, pool_id: str = "p1") -> dict:
 
 
 class AutoRecoverTest(MediumTest):
+    def test_recover_cached_state(self):
+        path = F.state_file("auto_recover.json")
+        save_json(path, {"policies": {"slot": {"values": [1]}}})
+        with mock.patch.object(json, "loads", wraps=json.loads) as loads:
+            self.assertIsNone(FO.next_recover_due_at(10))
+            FO.auto_recover_state()["policies"]["slot"]["values"].append(2)
+            self.assertEqual(FO.auto_recover_state()["policies"]["slot"]["values"], [1])
+            self.assertIsNone(FO.next_recover_due_at(10))
+            self.assertEqual(loads.call_count, 1)
+            F.edit_state(path.name, lambda d: d.update(lease_owner="old", retry={"slot": {}}), strict=True)
+            loads.reset_mock()
+            with mock.patch.object(LS, "ident", return_value="new"):
+                self.assertEqual(FO.next_recover_due_at(20), 20)
+            self.assertIn("slot", FO.auto_recover_state()["retry"])
+            self.assertEqual(loads.call_count, 1)
+
+    def test_recover_invalid_state(self):
+        path = F.state_file("auto_recover.json")
+        save_json(path, [])
+        with self.assertRaises(AttributeError):
+            FO.auto_recover_state()
+        FO.write_atomic(path, "{")
+        self.assertEqual(FO.auto_recover_state()["retry"], {})
+        path.unlink()
+        self.assertEqual(FO.auto_recover_state()["retry"], {})
+
     def setUp(self):
         self.d = isolated(self, lan="on", hosts_toml=NO_HOSTS).resolve()
         self.enterContext(mock.patch.dict(os.environ, {"LABMON_SECRETS": str(self.d / "secrets")}))

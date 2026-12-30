@@ -124,6 +124,40 @@ class _Base:
 
 
 class JobWatchTest(_Base, MediumTest):
+    def test_shared_snapshot(self):
+        watch = W.JobWatch(self.cfg, self.out, ["x"], self.ov)
+        sf = self.d / "w.json"
+        path = self.out / "snapshot.json"
+        with mock.patch.object(json, "loads", wraps=json.loads) as loads:
+            for status in ("queued", "running"):
+                self.put([job("x", "a", status)])
+                raw = path.read_text(encoding="utf-8")
+                for _ in range(2):
+                    W.wait_check(self.cfg, self.out, sf, self.ov)
+                    self.assertEqual(watch.check()[("p1", "x")]["st"], status)
+                self.assertEqual(loads.call_args_list.count(mock.call(raw)), 1)
+            self.assertEqual(loads.call_args_list.count(mock.call(self.ov.read_text(encoding="utf-8"))), 1)
+
+    def test_viewer_overlay(self):
+        from labmon import colabpool as CLP
+        self.put([job("x", "a", "queued")])
+        path = self.out / "snapshot.json"
+        original = json.loads(path.read_text(encoding="utf-8"))
+
+        def overlay(pid, *, viewer_pools):
+            if viewer_pools:
+                return [lane("a", "virtual")], [job("private", "a", "running")], {}
+            return [], [], {}
+
+        with mock.patch.object(CLP, "user_pool_ids", side_effect=lambda v: {"pool"} if v == "u1" else set()), \
+                mock.patch.object(CLP, "waits_project_snapshot_overlay", side_effect=overlay):
+            for viewer, expected in (("u1", "private"), ("u2", "x")):
+                watch = W.JobWatch(self.cfg, self.out, ["x"], self.ov, viewer=viewer)
+                snap, _ = watch._snap("p1")
+                self.assertEqual([j["id"] for j in snap["jobs"]], [expected])
+                snap["jobs"][0]["status"] = "failed"
+                self.assertEqual(W.cached_json(path), original)
+
     def test_attempt_survives_snapshot_gap_and_old_terminal(self):
         t = time.time()
         base = dict(p="p1", n="x", root="/example", queue="q", s=t - 20, t=t, st="done")
@@ -239,7 +273,11 @@ class JobWatchTest(_Base, MediumTest):
         register(write_config(other, self.d / "q9", self.d / "p9"))               # 别的项目按看板上的登记找，快照在登记的输出目录里（#161）
         save_json(PJ.out_dir("p9") / "snapshot.json", psnap([job("y", "a", "running")], [lane("a", "29")], time.time() - 3600) | {"id": "p9"})
         w = W.JobWatch(self.cfg, self.out, ["p9/y"], self.ov)
-        w.check()
+        raw = (PJ.out_dir("p9") / "snapshot.json").read_text(encoding="utf-8")
+        with mock.patch.object(json, "loads", wraps=json.loads) as loads:
+            w.check()
+            w.check()
+            self.assertEqual(loads.call_args_list.count(mock.call(raw)), 1)
         self.assertIn("collector_stale:p9", w.stale)
         self.assertIn("p9", W.wait_check(self.cfg, self.out, self.d / "w.json", self.ov, w.stale)["collector_stale:p9"])
 

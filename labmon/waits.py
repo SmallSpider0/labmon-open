@@ -31,7 +31,7 @@ from . import store as DB
 from . import util
 from .config import ConfigError, STALE_S, fmt_dur, fmt_time, shared_mounts, stale_limit
 from .probe import par_dead_dep_stall
-from .state import cached_json, file_sig, load_json, load_json_strict, save_json, snapshot, state_dir
+from .state import cached_json, file_sig, load_json_strict, save_json, snapshot, state_dir
 from .store import USAGE_KEEP_S
 from .worker.common import DEPS_ANY_CAP
 from .worker.pure import CRASH_PREFIX, DEAD_DEPS, DEP_STALE_S, clean_dep_lane, cycle_wake_key, dedup_lane_replicas, job_key, lane_authority_rank, lane_file_key, peer_dep_view, pick_newer_pending, terminal_supersedes  # noqa: F401 — 与 worker 共用唯一实现
@@ -565,7 +565,7 @@ def _wake_entries(pid: str, hosts: set[str] | None, overview: Path | None = None
     """全局快照 wake 里给这个项目的 {key: (msg, quiet)}。projects：只报给这些项目（None 为都报）；host：只报给项目快照里有这台主机的项目（要还、已还、对方在用），
     hosts 为 None 时只取不带 host 的。overview：测试换一份全局快照用。"""
     out: dict[str, tuple[str, bool | None]] = {}
-    for w in ((load_json(overview, None) if overview else snapshot()) or {}).get("wake") or []:
+    for w in ((cached_json(overview, None) if overview else snapshot()) or {}).get("wake") or []:
         if (w.get("projects") is None or pid in w["projects"]) and (not w.get("host") or w["host"] in (hosts or ())) and _wake_live(w):
             if w.get("what") == "maintenance":
                 from . import users
@@ -712,7 +712,7 @@ def wait_check(
     gone = PJ.archived_msg(pid)
     if gone:                                          # 已归档：每次都报、不记账（会话再跑 wait 也立刻知道），不报 collector_stale
         return {"archived": gone}
-    snap = load_json(out / "snapshot.json", None)
+    snap = cached_json(out / "snapshot.json", None)
     stored_lanes = {ln["id"] for ln in (snap or {}).get("lanes", []) if "id" in ln}
     if snap is not None and viewer:
         from . import colabpool as CLP
@@ -1665,9 +1665,9 @@ class JobWatch:
         return base
 
     def _snap(self, p: str) -> tuple[DB.JsonRow | None, str | None]:
-        """项目 p 的快照，或它不在看板上的那句。本项目取 wait 的 out；别的项目取看板上登记的输出目录（projects.out_dir）。"""
+        """项目 p 的只读快照（嵌套内容可能与缓存共享），或它不在看板上的那句。本项目取 wait 的 out；别的项目取看板上登记的输出目录（projects.out_dir）。"""
         if p == self.pid:
-            return self._merge_colab_pool_snap(p, load_json(self.out / "snapshot.json", None)), None
+            return self._merge_colab_pool_snap(p, cached_json(self.out / "snapshot.json", None)), None
         if p in PJ.archived():
             return None, f"项目 {p} 已归档"
         try:
@@ -1677,7 +1677,7 @@ class JobWatch:
         if not cfg:
             return None, f"看板上没有项目 {p}"
         out = PJ.out_dir(p)
-        snap = self._merge_colab_pool_snap(p, load_json(out / "snapshot.json", None))
+        snap = self._merge_colab_pool_snap(p, cached_json(out / "snapshot.json", None))
         stale = collector_stale(cfg, snap, out)
         if stale:
             self.stale[f"collector_stale:{p}"] = f"等的任务所在的项目 {p}：{stale}"
@@ -1687,7 +1687,7 @@ class JobWatch:
         return snap, None
 
     def check(self) -> dict[_JobKey, _WatchedJob]:
-        glob = (load_json(self.ov, None) if self.ov else snapshot()) or {}
+        glob = (cached_json(self.ov, None) if self.ov else snapshot()) or {}
         keys = set(self.keys)
         voids = {w["key"]: w for w in glob.get("wake") or [] if tuple(w.get("job") or ()) in keys}
         if self.voids0 is None:
