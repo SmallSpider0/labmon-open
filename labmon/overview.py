@@ -1705,6 +1705,20 @@ def project_rows(projects: list[dict], totals: dict) -> list[dict]:
             for p in projects]
 
 
+def occ_expiry_key() -> tuple:
+    return PV.occ_expiry_key(snapshot(), util.now)
+
+
+def current_occ(snap: dict) -> dict:
+    return PV.current_occ(snap, util.now, PV.occ_scope)
+
+
+def _timeline(hosts: list, projects: list, t: float, old: dict, queues: PV.QueueRows | None) -> dict:
+    """仅在时间线生成后复用，调度、依赖、主机状态始终使用本轮投影。"""
+    occ = occupancy(hosts, projects, t - KEEP_S, now=t)
+    return PV.timeline(hosts, occ, t, old, queues, PV.occ_scope(), _same_host_storage)
+
+
 def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_html: bool = True,
             baseline: SO.Baseline | None = None) -> dict | None:
     """工作台的一轮采集：各台并行 fetch（本机不在内网：不连、不算连不上，页面沿用上一次采到的；顺带续服务租约）→ 按读回的租约定主备（lease.decide，#163），
@@ -1840,7 +1854,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
             "user_notice_groups": user_notice_groups,  # 按推送类别拆分的定向用户通知（如共享盘个人超线/暴涨，#489）
             "event_kinds": EVENT_KINDS, "event_cats": EVENT_CATS,
             "ephemeral_ended": eph_ended,           # 刚结束的临时实例（#677）：关掉开不回来，不是主机；users.view 按项目权限过滤
-            "fleet": fleet, "disk": disk, "pool": pool_data, "occ": occupancy(all_view_hosts, projects, t - KEEP_S, now=t),
+            "fleet": fleet, "disk": disk, "pool": pool_data, **_timeline(all_view_hosts, projects, t, old, queue_rows),
             "sched": sched_data, "target_pause": sw.get("target_pause", {}),
             "regs": regs,   # 登记的全局视图：项目「管理」抽屉的主机与队列
             # 各项目的摘要：页面要的字段只在 serve.Overview.proj_info 一处定，这里照带；running 只给 _to_worker 写 eta.json，不进快照（#139）；totals 统一按唯一口径附挂（#1128/#1131）

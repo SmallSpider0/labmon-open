@@ -39,7 +39,7 @@ labmon secret rm platform [--user 账号]    # 删掉（连同存着的平台登
 
 上次已拉取代码但重启失败时，两种模式都按在跑的提交补上重启。重启未确认时保留待更新的 worker，暂缓拉起。
 
-两种模式核对前都先等结果落地：最后一次采集后，快照早于采集请求（采集超时）、或拉起成了的主机状态还早于拉起（新 worker 还没写出第一份），就每 10 秒再带 `fresh` 采一次，最多等 2 分钟（`SETTLE_S`）；等不到照样核对，由核对报没过。
+两种模式核对前都先等结果落地：最后一次采集后，快照早于采集请求（采集超时）、或拉起成功的主机状态不晚于各自拉起时刻（新 worker 还没写出第一份），就每 10 秒再带 `fresh` 采一次，最多等 2 分钟（`SETTLE_S`）；等不到照样核对，由核对报没过。
 
 服务核对通过且本次有 `labmon/` 或 `skills/` 改动时（纯文档、测试、工具变动不打扰），脚本会自动调用 `POST /api/deploy/tell` 经 `records.tell` 向所有未归档的活跃项目发一条简短部署提示（含目标 commit、最多 5 条提交摘要、是否重启看板/更新 worker/更新 skill 或 CLI）。不含 `skills/` 改动的广播标记为 `quiet=true`，在 `labmon wait` 中直接打印并继续等待而不触发退出码 1；含 `skills/` 改动时（`skills/lab-experiments/` 会列出具体变更相对文件并提醒重读）仍立即以退出码 1 唤醒。支持 `--no-notify` 关闭或 `--tell <项目>` 定向通知，通知失败仅打警告、不影响已成功的部署退出码。
 
@@ -88,7 +88,7 @@ C=(--cacert ~/.config/labmon/ca.crt -H "Authorization: Bearer $(cat ~/.config/la
    这时第 3、4 步跳过，第 1、6、7 步照做（核对清单里“快照时刻晚于第 4、5 步”这条不用看），在部署报告里写明。
    远端模式由服务端自己重启（等平台操作做完再交给 systemd）：等 `curl -s "${C[@]}" "$URL/api/me"` 的 `commit` 是新提交、`started` 变了。本机模式：`git diff --stat ORIG_HEAD HEAD` 看改了哪些文件，要重启的 `labmon service restart`。
 4. `curl -s "${C[@]}" -X POST -H 'Content-Type: application/json' -d '{}' "$URL/collect?fresh"` 两次（看板只认带 JSON 类型与登录态的 POST）。页面在采集时才按模板重新生成；带 `fresh` 才不被 10 秒的节流挡掉，等请求之后开始的那一轮做完。
-5. 改了 worker（`labmon/labmon_worker.py` 或 `labmon/worker/`，`deploy.has_worker`）的，各在用常驻主机（没 `worker stop` 过、连得上的；推模式临时主机 `ephemeral` 不由看板拉起，直接跳过）`LABMON_TOKEN=$(cat ~/.config/labmon/deploy.token) labmon worker start <主机>`（单条 ssh 打包部署入口与 `worker/` 包并接管任务、不中断；命令行按 `~/.config/labmon/client.toml` 连看板、经 `POST /api/worker/start`），然后再 `POST /collect?fresh` 一次，下面的核对才读得到拉起之后的状态。
+5. 改了 worker（`labmon/labmon_worker.py` 或 `labmon/worker/`）时，经 `POST /api/worker/start` 并发拉起在用常驻主机，最多同时四台。`--serial-workers` 改为逐台拉起。跳过已停用和临时主机，逐台记录拉起时刻。单机失败不打断其他主机，汇总失败并留待下次补推。随后再 `POST /collect?fresh`，核对成功主机各自的新状态。
    部署的是看板那份 checkout 里 main 上已提交的版本（`workerctl.committed` / `worker_bundle`），分支上没合并的、工作区里没提交的都不会带上去。
 6. 这次带上去的提交改了 `docs/workflow.html` 或 `docs/intro.html` 的，按[流程总览](../AGENTS.md#流程总览)、[项目介绍页](../AGENTS.md#项目介绍页)核对随源码分发的 HTML 文档（脚本不做，结论里点名）。
 7. 按下面的清单核对。

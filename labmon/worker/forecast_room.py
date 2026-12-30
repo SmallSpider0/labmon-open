@@ -7,7 +7,7 @@ from . import pure as _P
 from .pure import _fin, _norm_cr_spec, _rel_t1
 from . import sched as _S
 from .forecast_base import (
-    CPU_PLAN_STEP, RAM_PLAN_STEP_GB, SCRATCH_PLAN_STEP_GB, VRAM_PLAN_STEP_MB, _SIM_EPHEMERAL_KEYS, _apply_sim_gates, _check_budget,
+    CPU_PLAN_STEP, ETA_PLAN_STEP_S, RAM_PLAN_STEP_GB, SCRATCH_PLAN_STEP_GB, VRAM_PLAN_STEP_MB, _SIM_EPHEMERAL_KEYS, _apply_sim_gates, _check_budget,
     _iint, _init_card_cap, _init_ufull, _plan_sample, _util_gate_mode,
 )
 from .forecast_rate import (
@@ -406,6 +406,12 @@ def room_key(v, prev=None, anchors=None, *, scratch=True):
     cards = [[c[0], c[1], stable(("free", c[0]), c[2], VRAM_PLAN_STEP_MB), c[3]] for c in v.get("cards") or ()]
     base = {k: val for k, val in v.items() if k not in ("scratch_room", "mem_anon", "est_t1", "cards", "job_util", "reclaim", "ps_d0", "ps_cr", "ext_reg", "priv", "cu", "keep", "hw", "ocpu")}
     extra = {}
+    if v.get("run_clocks"):
+        # 只采样签名，实际推演仍从原始容量快照恢复两种计时。
+        base["run_clocks"] = {
+            i: {k: stable((k, i), val, ETA_PLAN_STEP_S) if k == "natural_t1" and _fin(val) else val
+                for k, val in clock.items() if k not in ("equiv_run_s", "mono_elapsed")}
+            for i, clock in v["run_clocks"].items()}
     if scratch and "scratch_room" in v:
         base["scratch_room"] = stable("scratch", v["scratch_room"], SCRATCH_PLAN_STEP_GB)
     if v.get("mem"):
@@ -683,7 +689,7 @@ class _RoomHost:
                 return nx
         return x
 
-    def place(self, x, t, end=None, _spec_done=False, cache=None, gpu_cpu_dyn=0.0, bar_u=None, indices=None):
+    def place(self, x, t, end=None, _spec_done=False, cache=None, gpu_cpu_dyn=0.0, bar_u=None, indices=None, exact=False):
         """x 此刻在这台放不放得下（准入核心 place 判）：返回 (快照, 卡, 预计结束) 或 None（原因记在 why）。"""
         if self.ext_reg and self.ext_reg[4] and t < self.ext_t:
             self.why, self.code, self.firm, self.res = "借来的主机：对方超出预留，暂不放行", "ext_gpu", True, False
@@ -705,7 +711,7 @@ class _RoomHost:
                 self.why, self.code, self.res = why_g, gate_code or "card_cap", False
                 return None
             if indices:
-                xh_c = _prefer_cards(xh_c, indices, S, cache, self.model)
+                xh_c = _prefer_cards(xh_c, indices, S, cache, self.model, exact=exact)
             cs, why, res = _S.evaluate_candidate(xh_c, S, t, dyn=gpu_cpu_dyn)
             if cs is None:
                 self.why, self.code, self.res = why, S.get("code"), bool(res)

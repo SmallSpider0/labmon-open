@@ -220,6 +220,12 @@ def perm_sig(who: Ident | None = None, t: float | None = None) -> tuple:
     return (sem, cred)
 
 
+def visibility_sig(hfile: Path, identity: tuple | None) -> tuple:
+    """看板响应与短窗排期共用账号、主机、项目、联合授权和盘归属边界。"""
+    from . import joint
+    return file_sig(hfile), identity, file_sig(PJ._file()), PJ.registry_sig(), joint.cache_sig(), DK.owners_sig()
+
+
 @contextmanager
 def _edit(*, write=True):
     """users.json 读 → 改 → 写的整段互斥（同 projects._locked）：给出现读的数据，改完原子写回（600）；里面抛错就不写。"""
@@ -4875,7 +4881,11 @@ def _overview_occ(snap, own, hosts, since, *, pools=None, detail=None, exclude=N
                 continue
             if summary := OV.occ_meta(h, visible.get(hid, [])):
                 summaries[hid] = summary
-                if version := PV.version(h.get("status") or {}):
+                version = PV.version(h.get("status") or {})
+                if ref := (snap.get("occ_meta") or {}).get("fallback", {}).get(hid):
+                    summary.update(plan_t=ref["plan_t"], plan_state="incomplete", reuse=summary["reason"])
+                    version = ref["plan_version"]
+                if version:
                     versions.add(version)
         if versions:
             summaries["plan_version"] = next(iter(versions)) if len(versions) == 1 else PV.protocol.digest(sorted(versions))
@@ -4937,12 +4947,17 @@ def view_occ(who: Ident, snap: dict | None, days: float = 7, acc: Access | None 
         if pu is not None:
             base_out["plan_until"] = pu
         return base_out
+    snap = OV.current_occ(snap)
     own_projs, vis_hosts, occ_hosts, _, _ = _view_scope(who, snap, acc)
     since = None if plan_only else _occ_since(snap, d)
     meta: dict = {}
     if since is not None and occ_needs_usage(d, project):
         hosts = [h for h in snap.get("hosts") or [] if h["id"] in occ_hosts]
         rows = OV.occupancy(hosts, snap.get("projects") or [], since, now=_occ_now(snap), project=project)
+        if project is None:
+            for hid in (snap.get("occ_meta") or {}).get("fallback", {}):
+                if hid in rows:
+                    rows[hid].extend(r for r in snap["occ"][hid] if r["st"] == "plan")
         snap = {**snap, "occ": rows}
     if project is not None:
         cleaned = clean_occ({h: rows for h, rows in snap["occ"].items() if h in occ_hosts}, {project}, since=since,
@@ -5623,6 +5638,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     from . import colabpool as CLP
     from . import overview as OV
     from . import pool as PO
+    snap = OV.current_occ(snap)
     my_colab_pools = None if full_view(who) else CLP.user_pool_ids(who)
     av_map = avatars_map(who)
     occ_since = _occ_since(snap, VIEW_LITE_OCC_DAYS) if lite else None

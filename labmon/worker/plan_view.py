@@ -180,7 +180,8 @@ def _candidate(h, st, members, now, offline):
     waiting = not versioned and any(P._fin(w.get("start")) for w in st.get("waiting") or ())
     rank = (authority, fresh, bool(meta.get("complete")), versioned, shared and not versioned, waiting,
             P._num(meta.get("planner_epoch")) or 0, at, h)
-    if not fresh and valid:
+    # 首轮超时的占位版本没有计算时间，视界从零起算，保留真实中止原因。
+    if not fresh and valid and not (not at and meta.get("stale_reason") == "budget"):
         meta = dict(meta, stale_reason="stale")
     elif fresh and not authority and (versioned or len(members) > 1):
         meta = dict(meta, complete=False, stale_reason="no_fc")

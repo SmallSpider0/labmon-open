@@ -236,6 +236,45 @@ class DeployTest(MediumTest):
         self.assertIn("a 在写状态（3 秒前，晚于拉起）", text)
         self.assertIn("b stop 过、不查", text)
 
+    def test_parallel_worker_starts_and_partial_failure(self):
+        hosts = [dict(id=h, auto=True, worker_up=True, age=1) for h in "abcd"]
+        rig = self.rig(files=["labmon/worker/sched.py"], hosts=hosts)
+        barrier = threading.Barrier(4, timeout=5)
+        def start(h):
+            barrier.wait()
+            if h == "a":
+                raise OSError("连接中断")
+            return (3, "未拉起") if h == "b" else (0, "")
+        rig.worker_start = start
+        with mock.patch.object(DP, "settle", wraps=DP.settle) as settle:
+            rc, lines = rig.run()
+        self.assertEqual(rc, 1)
+        self.assertEqual(set(rig.started), set("abcd"))
+        self.assertEqual(settle.call_args.args[1], {h: rig.started[h] for h in "cd"})
+        text = "\n".join(lines)
+        self.assertIn("a 拉起失败", text)
+        self.assertIn("b 拉起失败", text)
+        with mock.patch.object(DP, "PENDING_FILE", rig.pending):
+            self.assertEqual(DP.pending(), ["a", "b"])
+
+    def test_worker_clock_and_serial_escape(self):
+        calls = []
+        def start(h):
+            calls.append((h, threading.current_thread()))
+            return 0, ""
+        with mock.patch.object(DP, "worker_start", start), mock.patch.object(DP, "clock", side_effect=[10, 20, 30]):
+            self.assertEqual([t for _, t, _, _ in DP._start_workers(["a", "b"], True)], [10, 20])
+            self.assertEqual(list(DP._start_workers(["c"], False)), [("c", 30, 0, "")])
+        self.assertEqual(calls, [(h, threading.current_thread()) for h in "abc"])
+        snap = dict(generated=31, hosts=[dict(id=h, age=1, worker_up=True) for h in "abc"])
+        self.assertFalse(DP.fresh(snap, 31, {"a": 10, "b": 20, "c": 30}))
+        snap["generated"] += 1
+        self.assertTrue(DP.fresh(snap, 31, {"a": 10, "b": 20, "c": 30}))
+        with mock.patch.dict(DP.TARGET), mock.patch.object(DP, "remote_conf", return_value={}), \
+                mock.patch.object(DP, "deploy", return_value=(0, [])) as deploy:
+            self.assertEqual(DP.main(["--serial-workers"]), 0)
+        self.assertTrue(deploy.call_args.kwargs["serial_workers"])
+
     def test_worker_pkg_change_also_starts_hosts(self):
         """#168：只改 labmon/worker/ 下的子模块（不动入口 labmon_worker.py）也要触发拉起 worker。"""
         r = self.rig(files=["labmon/worker/sched.py"])
@@ -370,7 +409,8 @@ class DeployTest(MediumTest):
         # CLI 参数解析：--no-notify 与 --tell
         captured = {}
 
-        def fake_deploy(wait_min, *, notify=True, tell_projects=None, allow_pending_reports=False):
+        def fake_deploy(wait_min, *, notify=True, tell_projects=None, allow_pending_reports=False, serial_workers=False):
+            self.assertFalse(serial_workers)
             self.assertTrue(allow_pending_reports)
             captured.update(wait=wait_min, notify=notify, tell_projects=tell_projects)
             return 0, ["ok"]

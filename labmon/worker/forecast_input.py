@@ -145,7 +145,7 @@ def _shared_changes(old, new):
                 continue
             seen.add(h)
             left, right = json.loads(old_room or "{}"), json.loads(room or "{}")
-            for field in ("mem", "cpu", "mem_hi", "cards", "jobs", "job_util", "live_cards", "priv", "plan_runs", "ram_hint"):
+            for field in ("mem", "cpu", "mem_hi", "cards", "jobs", "run_clocks", "job_util", "live_cards", "priv", "plan_runs", "ram_hint"):
                 if left.pop(field, _UNSET) != right.pop(field, _UNSET):
                     yield "peer_room." + field
             if left != right or not old_room or not room:
@@ -165,6 +165,7 @@ def _room_events(raw):
     """只在同伴摘要变化时比较离散事件，保留任务身份、卡归属、门控和依赖。"""
     if not raw:
         return None
+    # room_key 已去掉连续计时。保留限额、触线和越过死区的自然结束时间。
     v = json.loads(raw)
     for field in ("job_util", "live_cards", "plan_runs", "reclaim", "ps_d0", "ps_cr", "ps_k", "ram_hint", "est_t1", "cu"):
         v.pop(field, None)

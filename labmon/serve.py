@@ -301,7 +301,7 @@ def _overview_cache_parts(who: U.Ident, snap_sig: tuple[int, int, int], projects
     # 个人旧文件、临时机归属影响可见性。余额、指标及事件代次仅供展示片段复核。
     legacy = colab[1][2:] if colab[0] in ("pool", "hosts") else colab
     pool_scope, providers = U.overview_pool_scope(who)
-    scope = (who.lang, snap_sig, projects, AN.cache_sig(snap_sig=snap_sig), legacy, pool_scope, LS.view())
+    scope = (who.lang, snap_sig, projects, O.occ_expiry_key(), AN.cache_sig(snap_sig=snap_sig), legacy, pool_scope, LS.view())
     perm = _perm_sig(hf, who=who, pools=pools)
     return lkey, http_views.OverviewVersion(scope, perm, pools, (colab, providers), events_sig(), file_sig(LS._file()), DB.usage_rev())
 
@@ -314,7 +314,7 @@ def _vis_cache_parts(who: U.Ident, snap_sig: tuple[int, int, int] | None = None)
     lkey = (str(sd), str(hf), who.name, who.role, who.view_scope, who.lang, who.scopes, U.current_uid(who.name))
     ver = (
         ss,
-        *_perm_sig(hf, who=who),
+        *_perm_sig(hf, who=who), O.occ_expiry_key(),
     )
     return lkey, ver
 
@@ -333,13 +333,7 @@ def _perm_sig(hf: Path | None = None, *, who: U.Ident | None = None, for_etag: b
     if pools is None:
         pools = CLP.viewer_pools_sig(who) if who is not None else ()
     return (
-        file_sig(hfile),
-        # 鉴权续期只改 seen/client_seen/滑动 until，不影响 perm_sig；ETag 只绑定查看者、角色与实际投影及配置。
-        None if for_etag else U.perm_sig(who),
-        file_sig(PJ._file()),
-        PJ.registry_sig(),
-        JT.cache_sig(),
-        DK.owners_sig(),
+        *U.visibility_sig(hfile, None if for_etag else U.perm_sig(who)),
         pools if include_queue else pools[1:],
     )
 
@@ -1578,7 +1572,7 @@ def proj_events(proj: Project, days: int | float = 30, *, who: U.Ident | None = 
     admin = who is not None and who.role == "admin"
     ev_hosts = _proj_event_hosts(ps, owner, cfg_by_id, admin=admin)
     vis_hosts = [h for h in ov.get("hosts", []) if h["id"] in hosts and (admin or not is_other_private_host(cfg_by_id.get(str(h["id"]), h), owner))]
-    ov_occ = ov.get("occ")
+    ov_occ = O.current_occ(ov).get("occ")
     ov_gen = ov.get("generated")
     if (
         days <= 7

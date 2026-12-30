@@ -21,6 +21,7 @@ SIM_ADMIT_SIMPLIFICATIONS = (
     ("fallback_run_end_isolation", "无估时在跑任务的统计释放时刻 est_t1 仅用于推演释放层，真放行准入侧严格保持 t1=None 不乐观回填"),
     ("future_ext_regression", "基于历史分布的未来外部占用统计退潮外推（_ext_reg）与 eta_hi 上界估算"),
     ("fluid_far_horizon", "大积压远景在事件数超阈值后切入同质批量流体聚合近似（FLUID_ENABLED）以满足 30 秒预算"),
+    ("forecast_fair_ties", "推演按微小公平份额死区和清单行序稳定平局，真放行保留原精度和入窗序"),
     ("previous_placement", "离散事件推演在近似等价的合法位置间优先沿用上一版落机和落卡"),
 )
 
@@ -100,11 +101,11 @@ def _prev_place(plan, now, qs=()):
     return prev
 
 
-def _near_place(old, x, now, t):
-    """只认同一开跑窗口，重试不能把窗口随事件向后滚动。"""
+def _near_place(old, x, now, t, *, exact=False):
+    """短等不能随重试滚动窗口。联合推演只试即时可行的位置，不短等。"""
     if old and not x.get("gang") and len(old[1]) == x.get("ngpu"):
         window = STICKY_NEAR_S if t - now < _C.FLUID_NEAR_S else STICKY_FAR_S
-        if abs(old[2] - t) <= window:
+        if exact or abs(old[2] - t) <= window:
             return old[0], old[1], min(t, old[2]) + window
     return None
 

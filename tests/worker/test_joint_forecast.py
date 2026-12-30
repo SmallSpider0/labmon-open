@@ -334,6 +334,90 @@ class JointScaleTest(LargeTest):
             self.assertLess(elapsed, worker.common.FORECAST_BUDGET_S)
 
 
+class PlanStabilityTest(SmallTest):
+    def test_private_tie_after_fair_share_and_exact_since(self):
+        # 加上私有车道后，分别覆盖普通排序和超过 16 行的项目首选快路径。
+        for count in (1, 16):
+            for project, delay, usage, private_first in (
+                    ("p", 0, {}, True), ("p", 0.01, {}, False), ("q", 0, {"q": 1}, False)):
+                with self.subTest(count=count, project=project, delay=delay):
+                    private = dict(lane("local", project, [task("local")]), since=T - 0.25 + delay)
+                    room = dict(view((0, 40)), priv=worker.forecast._pack_priv([private]), nrun=0)
+                    lanes = [dict(lane(str(i), "p", [task(str(i))], hosts=("a",)), since=T - 0.25)
+                             for i in range(count)]
+                    out, stuck = worker.backlog_sched(T, lanes, {"a": room}, pol=policy("A"), use=usage)
+                    self.assertFalse(stuck)
+                    self.assertEqual((out[0]["name"], out[0]["t0"]), ("0", T + 600 if private_first else T))
+
+    def test_mixed_hosts_keep_previous_placement(self):
+        lanes = [lane(k, "p", [task(k, ngpu=2)]) for k in ("x", "y")]
+        free = (0, 40)
+        rooms = {"a": view(free, free), "b": view(free, free, free, free)}
+        initial = dict(rooms, a=view((1, 40), free), b=view(free, free, (2, 40), (2, 40)))
+        first, _ = worker.backlog_sched(T, lanes, initial)
+        prev = {("p", j["name"]): (j["host"], tuple(j["gpus"]), j["t0"]) for j in first}
+        self.assertEqual((prev["p", "x"][0], prev["p", "y"][0]), ("b", "a"))
+        second, _ = worker.backlog_sched(T + 37, lanes[::-1], rooms, prev_place=prev)
+        self.assertEqual([(j["name"], j["host"], j["gpus"]) for j in second],
+                         [(j["name"], j["host"], j["gpus"]) for j in first])
+
+    def test_prior_host_respects_limits_pool_and_completion_gain(self):
+        prev = {("p", "x"): ("b", (3,), T)}
+        free = (0, 40)
+        rooms = {"a": dict(view(free, free), model="a"), "b": dict(view(free, free, free, (0, 36)), model="b")}
+        for duration, limit, priority, expected in ((11, 20, False, "b"), (12, 20, False, "a"),
+                                                    (10, 5, False, "a"), (10, 20, True, "a")):
+            def estimate(k, model=None):
+                return {"min": duration if model == "b" else 10, "cut": 15}
+            estimate._has_model = True
+            q = lane("q", "p", [task("x", durk=estimate, admit_min=10)])
+            b = policy("B", max_job_min=limit, admin_prio=priority)
+            out, _ = worker.backlog_sched(T, [q], rooms, prev_place=prev, host_pool={"a": "A", "b": "B"},
+                                          pol=policy("A", admin_prio=False), pools={"B": ledger(b)})
+            self.assertEqual(out[0]["host"], expected)
+            if expected == "b":
+                self.assertEqual(out[0]["gpus"], [3])
+
+    def test_preference_cannot_override_quota_or_barrier(self):
+        rooms = {"a": view(*[(0, 40)] * 2), "b": view(*[(0, 40)] * 4)}
+        q = dict(lane("k", "p", [task("x")], par=2), per_host=1,
+                 run=[("p", "running", T + 600)], run_hosts=["b"])
+        prev = {("p", "x"): ("b", (3,), T)}
+        out, _ = worker.backlog_sched(T, [q], rooms, prev_place=prev)
+        self.assertEqual(out[0]["host"], "a")
+        q.update(run=[], run_hosts=[])
+        runner = forecast_pool._BacklogRunner(T, [q], rooms, prev_place=prev)
+        s = runner.st[0]
+        x = runner._cand_job(s, q["jobs"][0], T)
+        got = runner._fit(s, x, T, s["sk"][0], barriers={"b": (T + 30, "other", "lane")},
+                          pref=runner._preference(s, x, T))
+        self.assertEqual(got[0], "a")
+
+    def test_large_window_ties_use_the_same_identity(self):
+        lanes = [lane(str(i), "p", [task(str(i))]) for i in reversed(range(20))]
+        rooms = {"a": view((0, 40)), "b": view((0, 40))}
+        for indexed in (False, True):
+            runner = forecast_pool._BacklogRunner(T, lanes, rooms)
+            self.assertTrue(runner.indexed)
+            runner.indexed = indexed
+            out, _ = runner.run()
+            self.assertEqual([j["name"] for j in out[:2]], ["0", "1"])
+
+    def test_forecast_fair_ties_and_live_precision(self):
+        p, q = [dict(project=k, lkey=k, since=T, i=0) for k in "pq"]
+        def order(reqs, delta, forecast):
+            ranked = sched.candidate_order(reqs, set(), policy("A"), {"p": 1.003 + delta, "q": 1.003},
+                                           forecast=forecast)
+            return [r for r, _ in ranked]
+        for delta in (0, 0.004, -0.004):
+            self.assertEqual(order([q, p], delta, True), [p, q])
+        self.assertEqual(order([p, q], 0.006, True), [q, p])
+        self.assertEqual(order([p, q], 0.00001, False), [q, p])
+        self.assertEqual(order([q, p], 0, False), [q, p])
+        later = dict(p, i=1)
+        self.assertEqual(order([later, p], 0, True), [p, later])
+
+
 class SpilloverTest(SmallTest):
     @staticmethod
     def runner(lanes, a, b, *, cut_a=None, **kw):

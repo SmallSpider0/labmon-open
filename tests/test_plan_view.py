@@ -267,6 +267,134 @@ class PlanViewTest(SmallTest):
         self.assertEqual(visible(), before)
 
 
+class PlanContinuityTest(SmallTest):
+    def setUp(self):
+        fixtures.isolated(self)
+        a = entry("node-a", 1, [], fc=False)
+        b = entry("node-b", 2, [("first", 120), ("second", 240)])
+        self.old = json.loads(json.dumps(self.timeline([a, b], T, {})))
+        self.entries = [entry(h, 3, []) for h in ("node-a", "node-b")]
+        for host in self.entries:
+            host["status"]["plan_meta"].update(complete=False, stale_reason="budget")
+            host["status"]["plan"]["t"] = 0
+
+    @staticmethod
+    def timeline(entries, now, old):
+        hosts = plan_view.hosts(entries)
+        queues = plan_view.QueueRows({h["id"]: h for h in hosts})
+        return dict(hosts=hosts, generated=now, **overview._timeline(hosts, [], now, old, queues))
+
+    def test_short_gap_whole_version_and_expiry(self):
+        for reason in ("budget", "no_fc", "peer_stale"):
+            for host in self.entries:
+                host["status"]["plan_meta"]["stale_reason"] = reason
+            gap = self.timeline(self.entries, T + 37, self.old)
+            again = self.timeline(self.entries, T + 90, json.loads(json.dumps(gap)))
+            self.assertEqual(again["occ"], self.old["occ"])
+            self.assertEqual(len(again["occ"]["node-b"]), 2)
+            self.assertFalse(any(l["jobs"] for h in again["hosts"] for l in h["status"]["plan"]["lanes"]))
+            meta = {}
+            masked = users._overview_occ(again, set(), {"node-b"}, T, detail=set(), meta=meta)
+            self.assertEqual(set(masked), {"node-b"})
+            self.assertNotIn("first", str(masked))
+            self.assertEqual(meta["occ_meta"], {"node-b": dict(plan_t=T, plan_state="incomplete", reason=reason, reuse=reason),
+                                                "plan_version": plan_view.version(self.old["hosts"][0]["status"])})
+            with patch.object(overview, "snapshot", return_value=again), patch.object(overview.util, "now", return_value=T + 91):
+                self.assertTrue(overview.occ_expiry_key())
+                self.assertFalse(overview.current_occ(again)["occ"]["node-b"])
+            self.assertFalse(self.timeline(self.entries, T + 91, again)["occ"]["node-b"])
+
+    def test_cold_budget_keeps_reason_through_projection(self):
+        for e in self.entries:
+            h = e["id"]
+            e["status"].update(plan_meta=plan_view.protocol.metadata(h, None, {h: 0}, 0, 0, "budget"),
+                               plan=dict(t=0, lanes=[], over=30))
+        gap = self.timeline(self.entries, T + 30, self.old)
+        self.assertEqual(gap["hosts"][0]["status"]["plan_meta"]["stale_reason"], "budget")
+        self.assertEqual(gap["occ"], self.old["occ"])
+
+    def test_new_facts_and_version_win(self):
+        st = self.entries[0]["status"]
+        st["running"] = [dict(name="first", project="proj", t0=T + 1, gpus=[0])]
+        gap = self.timeline(self.entries, T + 20, self.old)
+        self.assertEqual([(r["n"], r["st"]) for rows in gap["occ"].values() for r in rows],
+                         [("first", "run"), ("second", "plan")])
+        st["running"] = []
+        for h in self.entries:
+            h["status"]["todo"][0]["jobs"].remove("second")
+        gap = self.timeline(self.entries, T + 20, self.old)
+        self.assertEqual([r["n"] for r in gap["occ"]["node-b"]], ["first"])
+        self.entries[1] = entry("node-b", 4, [("extra", 30)])
+        current = self.timeline(self.entries, T + 30, self.old)
+        self.assertEqual([r["n"] for r in current["occ"]["node-b"]], ["extra"])
+
+    def test_completed_or_stopped_on_peer_supersedes_pending(self):
+        from labmon import store
+        rows = [dict(p="proj", n=n, st=status, s=T + 1, t=T + 5, min=1, g=[])
+                for n, status in (("first", "done"), ("second", "stop"))]
+        store.keep_usage("node-a", rows, t=T + 10)
+        gap = self.timeline(self.entries, T + 12, self.old)
+        self.assertCountEqual([(r["n"], r["st"]) for rows in gap["occ"].values() for r in rows],
+                              [("first", "done"), ("second", "stop")])
+
+    def test_shared_membership_and_limit_changes(self):
+        for change in (dict(input_versions={"node-a": T, "node-b": T, "node-c": T}),
+                       dict(job_limits={"node-a": None}), dict(component_id="changed")):
+            entries = deepcopy(self.entries)
+            for h in entries:
+                h["status"]["plan_meta"].update(change)
+            self.assertFalse(self.timeline(entries, T + 10, self.old)["occ"]["node-b"])
+        for h in self.entries:
+            h["status"]["shared_lists"][0]["empty"] = True
+        self.assertFalse(self.timeline(self.entries, T + 10, self.old)["occ"]["node-b"])
+
+    def test_invalidation(self):
+        for change in (dict(returned=True), dict(worker_up=False), dict(pool_id="new"), dict(owner="new")):
+            entries = [dict(self.entries[0], **change), self.entries[1]]
+            self.assertFalse(self.timeline(entries, T + 10, self.old)["occ"]["node-b"])
+        self.assertFalse(self.timeline(self.entries[1:], T + 10, self.old)["occ"]["node-b"])
+        for reason in ("conflict", "job_policy", "invalid", "empty", "stale", None):
+            entries = deepcopy(self.entries)
+            for h in entries:
+                h["status"]["plan_meta"].update(stale_reason=reason, complete=not reason)
+            self.assertFalse(self.timeline(entries, T + 10, self.old)["occ"]["node-b"])
+        for change in (dict(todo=[]), dict(job_limit_revision="new"), dict(joint_scope={"key": "proj"}),
+                       dict(running=[dict(name="live", project="other", t0=T, t1=T + 400, gpus=[0], excl="gpu")])):
+            entries = deepcopy(self.entries)
+            for host in entries:
+                host["status"].update(change)
+            rows = self.timeline(entries, T + 10, self.old)["occ"]["node-b"]
+            self.assertFalse(any(r["st"] == "plan" for r in rows), change)
+
+    def test_cached_overview_and_windows_expire_without_new_snapshot(self):
+        from labmon import state
+        with patch.object(overview.util, "now", return_value=T + 30) as clock:
+            token = fixtures.make_token(scopes=["read"])
+            old = self.timeline(self.old["hosts"], T, {})
+            gap = self.timeline(self.entries, T + 30, old)
+            state.save_json(state.overview_snapshot_path(), gap)
+            for path in ("/overview.json", "/api/overview/occ.json?plan_only=1", "/api/overview/occ.json?days=30"):
+                clock.return_value = T + 90
+                code, headers, raw = fixtures.memory_request(path, token)
+                self.assertEqual(code, 200)
+                data = json.loads(raw)
+                self.assertEqual(len(data["occ"]["node-b"]), 2)
+                self.assertEqual(data["occ_meta"]["node-b"]["plan_t"], T)
+                self.assertNotIn("scope", data["occ_meta"])
+                clock.return_value = T + 91
+                code, _, raw = fixtures.memory_request(path, token, etag=headers["ETag"])
+                self.assertEqual(code, 200)
+                self.assertFalse(json.loads(raw)["occ"].get("node-b"))
+
+    def test_revocation_invalidates_snapshot_and_next_collection(self):
+        gap = self.timeline(self.entries, T + 10, self.old)
+        with patch.object(overview.util, "now", return_value=T + 20):
+            self.assertTrue(overview.current_occ(gap)["occ"]["node-b"])
+            with patch.object(users, "perm_sig", return_value=("changed", None)):
+                self.assertFalse(overview.current_occ(gap)["occ"]["node-b"])
+                self.assertFalse(self.timeline(self.entries, T + 20, gap)["occ"]["node-b"])
+
+
 class PlanPublicationTest(UnitBase, SmallTest):
     def test_single_cache_and_budget(self):
         w, now = self.w, self.hosts.freeze(T)

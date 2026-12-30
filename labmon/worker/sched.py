@@ -1270,7 +1270,7 @@ def pick_cards(cands, ngpu, key_fn, tier_fn=None, *, sim_prefer=None):
         if pairs:
             picked = list(min(pairs, key=lambda p: (sorted((key_fn(p[0]), key_fn(p[1]))), p[0]["i"])))
     if sim_prefer:
-        # 推演只在整组仍合法、偶对与预约层级不降、空闲显存近似相等时沿用原卡。
+        # 推演只在整组仍合法、偶对与预约层级不降、空闲显存差在容差内时沿用原卡。
         indices, margin, no_slower = sim_prefer
         old = [c for c in ranked if c["i"] in indices]
         if len(old) == n and (not pairs or any({a["i"], b["i"]} == set(indices) for a, b in pairs)):
@@ -1633,10 +1633,35 @@ def peer_runs_plan_key(peer_runs, prev=()):
     return tuple(sorted(out))
 
 
-def candidate_order(reqs, focus, pol, use, cuse=None, repair=None):
-    """同一份额下只排一次。修复窗优先，其次按 fair_key，完全平手保留入窗次序。"""
+def forecast_identity(r):
+    """公平顺序和入窗时刻相同时，沿用私有车道在前的登记顺序，再按清单键和行序排。"""
+    return (not r.get("_priv"), str(r.get("lkey") or r.get("lane") or r.get("key") or ""), r.get("i", r.get("_i", 0)),
+            r.get("project") or "", r.get("name") or "")
+
+
+def _fair_bands(values):
+    """按本组最低用量分档，避免固定桶边界抖动和两两近似比较不传递。"""
+    bands = {}
+    start = -math.inf
+    for value in sorted(set(values)):
+        if value - start >= 0.005 - 1e-12:
+            start = value
+        bands[value] = start
+    return bands
+
+
+def candidate_order(reqs, focus, pol, use, cuse=None, repair=None, *, forecast=False):
+    """同一份额下只排一次。修复窗优先，其次按 fair_key。真放行完全平手保留入窗次序。"""
     tot = person_use(pol, use if cuse is None else cuse)
     ranked = [(r, fair_key(r, focus, pol, use, tot)) for r in reqs]
+    if forecast and len(ranked) > 1:
+        people = _fair_bands(k[1] for _, k in ranked)
+        projects = _fair_bands(k[3] for _, k in ranked)
+        def order(pair):
+            r, (owner, mine, normal, ratio, since) = pair
+            return (not repair(r) if repair else False, owner, people[mine], normal, projects[ratio], since, forecast_identity(r))
+        ranked.sort(key=order)
+        return ranked
     ranked.sort(key=(lambda pair: (not repair(pair[0]), pair[1])) if repair else lambda pair: pair[1])
     return ranked
 
@@ -1769,7 +1794,7 @@ def apply_charge(x, use=None, cuse=None, *, pol=None, S=None, cs=None, t=None, e
     return job
 
 
-def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None, cuse=None, contended=None, holds=None):
+def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None, cuse=None, contended=None, holds=None, *, forecast=False):
     """一轮放行的规则（tick 真放行、simulate 推演与 FitHost.queue_block 共用，规则只在这一处）。"""
     use, left, barrier, until, out = dict(use), list(reqs), None, False, []
     rejected = []
@@ -1804,7 +1829,7 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
     while left:
         if ranked is None:
             repair = (lambda r: _CR.match(repairs, r, now)) if repairs else None
-            ranked = iter(candidate_order(left, focus, pol, use, cuse_map, repair))
+            ranked = iter(candidate_order(left, focus, pol, use, cuse_map, repair, forecast=forecast))
         r, (not_owner, puse, not_focus, ratio, _) = next(ranked)
         left.remove(r)
         pk = (pol.get("own") or {}).get(r["project"])
