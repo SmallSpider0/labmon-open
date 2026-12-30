@@ -47,13 +47,15 @@ class WorkerTest(WorkerBase, LargeTest):
         self.assertEqual((self.d / "keepalive_demo" / "ka.log").read_text().split(), ["stop", "start"])
 
     def test_waits_for_memory(self):
+        self.env["LABMON_TICK"] = "1"  # 默认测试周期不足半秒，会跳过两轮调度之间的排期收取。
         self.env["LABMON_GPUS"] = "GPU-aaa:80000:80000"           # 卡 80 GiB，先由占卡任务记账占 40 GiB：60 GiB 放得下，只是现在没空
-        self.queue("0bg", [f"holder|{self.gate()}   # vram=40 est_min=0.01"])
+        # 给子进程冷启动和 ls 留出时间，避免占卡任务在读排期前就超出估时；30 秒仍属“马上”。
+        self.queue("0bg", [f"holder|{self.gate()}   # vram=40 est_min=0.5"])
         a = self.queue("a", ["big|true   # vram=60", "small|true"])
         self.start()
-        st = self.d / "home" / "hosts" / "t" / "status.json"
-        self.until(lambda: st.exists() and json.loads(st.read_text())["waiting"])
-        w = json.loads(st.read_text())["waiting"][0]
+        # 等待原因先写盘，常驻推演进程冷启动后才补上预计开始时间。
+        self.until(lambda: any(row["name"] == "big" and row.get("start") for row in self.status().get("waiting", [])))
+        w = self.status()["waiting"][0]
         self.assertEqual(w["name"], "big")
         self.assertIn("60 GiB", w["why"])
         self.assertFalse((self.d / "keepalive_demo" / "ka_on").exists())   # 等卡期间保活保持停着，不来回停启

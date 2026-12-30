@@ -131,17 +131,36 @@ class _Collect(_Passes):
         uu = {g["i"]: g["uuid"] for g in self.info.get("gpus") or []}
         return [i for i in cards if uu.get(i) not in t0 or now - t0[uu[i]] >= _C.UTIL_WIN_S]
 
-    def _comp_fc_info(self, queues, pol):
+    def _fc_since(self, now, scope, joint):
+        """只从成功写出的上次心跳延续健康期，维护、断联和撤销资格都重置。"""
+        last, since = getattr(self, "_fc_heartbeat", (0, {}))
+        if any(map(_C.maintenance_override, self.ovr)):
+            return {}
+        if now - last > _C.STATUS_STALE_S:
+            since = {}
+        groups = {backlog_group(pid, p) for pid, ps in scope.items() for p in ((ps or ()) if pid == _P.DOMAIN else [None])}
+        groups.update(backlog_group(_P.DOMAIN, p, rid) for rid, p in joint.items())
+        return {k: since.get(k, now) for k in groups}
+
+    def _comp_fc_info(self, queues, pol, now=None):
         grp = {backlog_group(q["shared"], q["project"], q.get("joint")): (q["shared"], q["project"] if q["shared"] == _P.DOMAIN else None)
                for q in queues if q.get("shared") and not q.get("drain") and not q.get("joint")}
         sp = self.shared_pools(pol)
         if not grp and not sp and not any(q.get("joint") for q in queues):
             return {}, {}, []
-        me = {"joint_scope": {q["key"]: q["project"] for q in queues if q.get("joint") and not q.get("drain")},
-              "shared_pools": sp, "shared_scope": self.shared_scope(pol), "caps": list(_C.CAPS),
+        return comp_fc(self._fc_states(queues, self.shared_scope(pol), sp, now), grp)
+
+    def _fc_states(self, queues, scope, sp, now):
+        """本机和同伴使用同一份心跳字段，跳过两次读取间刚过期的同伴。"""
+        now = _C.time.time() if now is None else now
+        me = {"t": now, "info": self.info, "overrides": self.ovr,
+              "joint_scope": {q["key"]: q["project"] for q in queues if q.get("joint") and not q.get("drain")},
+              "shared_pools": sp, "shared_scope": scope, "caps": list(_C.CAPS),
               "shared_lists": list((getattr(self, "shq", None) or {}).values())}
-        sts = dict(self.peer_st, **{self.host: me})
-        return comp_fc(sts, grp, _C.SHQ_FC_HYST_S)
+        me["fc_since"] = self._fc_since(now, scope, me["joint_scope"])
+        sts = {h: st for h, st in self.peer_st.items() if h not in self.gone and now - st.get("t", now) <= _C.STATUS_STALE_S}
+        sts[self.host] = me
+        return sts
 
     def _joint_proxy(self, pid, project, rid):
         """无本地授权的推演机只读消费者上报的资源和依赖，不打开登记目录。"""

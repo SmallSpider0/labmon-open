@@ -179,6 +179,8 @@ class _ForecastRun(_Passes):
             gangs = {gk: dict(g, local={x: first.get(x) if e is None else e for x, e in g["local"].items()}) for gk, g in gangs.items()}
             sim_base = _refresh_hold_ends(sim_base, waits, ends_out, self.dead, now)
         covered = None
+        if "local_tail" in marks and "tail" in marks:
+            marks["local_tail"](marks, qs, sim_run["jobs"], out)
         if marks["partial"]:
             covered = now + marks["horizon_covered_s"]
             stuck, on_dep = {}, {}

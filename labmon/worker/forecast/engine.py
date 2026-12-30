@@ -2,8 +2,8 @@
 from .. import common as _C, crash as _CR, deps as _DP, pure as _P, queue as _Q, runtime as _RT, sched as _S
 from ..pure import _rel_t1
 from .base import (
-    RESERVE_REUSE, _apply_sim_gates, _cap_sub, _check_budget, _eff_card_cap, _near_place, _refresh_parallel,
-    _sticky_release,
+    _lane_ends, _reasons, RESERVE_REUSE, _apply_sim_gates, _cap_sub, _check_budget, _eff_card_cap, _near_place, _refresh_parallel,
+    _limits, _sticky_release,
 )
 from .fluid import _SimBulk
 from .rate import (
@@ -328,21 +328,17 @@ class _SimRunner(_SimBulk):
                     h = S["holds"][k]
                     if not h.get("crash") or h["until"] <= t:
                         del S["holds"][k]
-            if self.cuse0 is not None:
-                cur_contended = self._is_contended_at(t, reqs)
-                rej = _S.admit(reqs, self.focus, self.pol, self._used(), t, self._place, self._shadow,
-                               before=lambda r, rest: setattr(self, "rest", rest),
-                               cuse=self._cused(cur_contended), contended=cur_contended, holds=S["holds"], forecast=True)
-            else:
-                rej = _S.admit(reqs, self.focus, self.pol, self._used(), t, self._place, self._shadow,
-                               before=lambda r, rest: setattr(self, "rest", rest), holds=S["holds"], forecast=True)
+            contended = self._is_contended_at(t, reqs) if self.cuse0 is not None else None
+            rej = _S.admit(reqs, self.focus, self.pol, self._used(), t, self._place, self._shadow,
+                           before=lambda r, rest: setattr(self, "rest", rest), holds=S["holds"], forecast=True,
+                           cuse=self._cused(contended) if self.cuse0 is not None else None, contended=contended)
             self.last.update({r["lane"]: why for r, why, _ in rej})
             if rej and S["par_t"]:
                 for lane in {r["lane"] for r, _, _ in rej if r["ngpu"]}:
                     if lane in S["par_t"]:
                         push(S["par_t"][lane] + _C.PAR_STEP_S)
             if self.reasons is not None and rej:
-                cont_r = cur_contended if self.cuse0 is not None else self._is_contended_at(t, reqs)
+                cont_r = contended if self.cuse0 is not None else self._is_contended_at(t, reqs)
                 if cont_r:
                     for r, _, pos in rej:
                         if (pos or {}).get("n", 1) > 1 or (pos or {}).get("behind"):
@@ -368,9 +364,15 @@ class _SimRunner(_SimBulk):
             if not any(_rel_t1(y) is not None and _rel_t1(y) <= t for y in S["jobs"]):
                 if self.cuse0 is not None:
                     self.prev_contended = self._is_contended_at(t, [r for r, _, _ in rej])
-                tj = None if self.deferred else self._try_fluid_sim(rej, push)
+                tj = self._fluid_step(rej, push)
                 return tj if tj is not None else True
             self._release_done(t)
+
+    def _fluid_step(self, rej, push):
+        limit = _limits.get()
+        if self.deferred or (limit and limit.cancelled and self.t - self.now <= limit.near_s):
+            return None
+        return self._try_fluid_sim(rej, push)
 
     def _initial_events(self):
         S, now, horizon = self.S, self.now, self.horizon
@@ -410,30 +412,15 @@ class _SimRunner(_SimBulk):
                                      ends=self.ends, dead=self.dead, dead_deps=self.dset, horizon_end=self.now + self.horizon,
                                      ext_unk=(None in (q.get("ext") or ()) and len(window.ready) == len(q["jobs"])), fallback=fallback)
         if self.reasons is not None:
-            end_by = {}
-            for e in self.out:
-                if e.get("t1") is not None:
-                    lk = e["lane"]
-                    if e["t1"] > end_by.get(lk, 0):
-                        end_by[lk] = e["t1"]
+            end_by = _lane_ends(self.out)
             for q in self.queues:
                 k = q["key"]
-                rs = []
                 waited = k in self.r_wait or k in stuck
-                if self.init_ext_n > 0 and waited:
-                    rs.append({"k": "ext_busy", "n": self.init_ext_n})
-                if self.init_unk_n > 0 and (waited or any((y.get("lane") or y["key"]) == k and y.get("est_end") for y in self.snap.get("jobs") or ())):
-                    rs.append({"k": "unknown_run", "n": self.init_unk_n})
-                if self.cut and not self.S.get("renew_resume") and self.cut[0] and (k in self.r_cut or end_by.get(k, 0) > self.cut[0]):
-                    rs.append({"k": "host_cut", "n": 1, "at": int(round(self.cut[0]))})
-                if self.r_fair.get(k):
-                    rs.append({"k": "fair_share", "n": self.r_fair[k]})
-                if self.r_caps.get(k) and waited:
-                    sub, cnt = max(self.r_caps[k].items(), key=lambda kv: (kv[1], kv[0]))
-                    rs.append({"k": "static_cap", "sub": sub, "n": cnt})
-                cleaned = _P.clean_eta_reasons(rs)
-                if cleaned:
-                    self.reasons[k] = cleaned
+                estimated = waited or self.init_unk_n and any((y.get("lane") or y["key"]) == k and y.get("est_end") for y in self.snap.get("jobs") or ())
+                cut = self.cut and not self.S.get("renew_resume") and self.cut[0]
+                cuts = [cut] if cut and (k in self.r_cut or end_by.get(k, 0) > cut) else []
+                _reasons(self.reasons, k, waited, self.init_ext_n, self.init_unk_n if estimated else 0,
+                         cuts, self.r_fair.get(k), self.r_caps.get(k))
         return self.out, stuck
 
     def run(self):
@@ -441,11 +428,7 @@ class _SimRunner(_SimBulk):
         return self._build_result(hit_end)
 
 
-def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=None, ends=None, dead=(), on_dep=None, gangs=None, first=None, card_cap=None, owner_extra=None, book=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, live_ram=None, card_cap_until=None, reasons=None, live_out=None, _ext_adj=None, ext_reg=None, keep_owner=False, prev_place=None, syncing=()):
+def simulate(*args, **kwargs):
     """单机离散事件推演：按 admit / place 规则从 now 推进至排完或 now+horizon（含 PS 拼卡动态加减速、UTIL_FULL 吃满门控、外部占用统计回归与稳态资源回收事件，详述见 docs/scheduler.md）。
     返回 (排上列表, 排不上原因字典)。"""
-    return _SimRunner(now, snap, queues, focus, cut=cut, horizon=horizon, pol=pol, use=use, ends=ends, dead=dead,
-                      on_dep=on_dep, gangs=gangs, first=first, card_cap=card_cap, owner_extra=owner_extra, book=book,
-                      cuse=cuse, peer_runs=peer_runs, peer_wait=peer_wait, dead_deps=dead_deps,
-                      live_ram=live_ram, card_cap_until=card_cap_until, reasons=reasons, live_out=live_out,
-                      _ext_adj=_ext_adj, ext_reg=ext_reg, keep_owner=keep_owner, prev_place=prev_place, syncing=syncing).run()
+    return _SimRunner(*args, **kwargs).run()

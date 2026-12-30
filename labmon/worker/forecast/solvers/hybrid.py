@@ -46,13 +46,18 @@ class HybridFluid(IndexedDES):
             marks.pop("tail_only", None)
             marks.pop("near_limit", None)
             marks.pop("tail")
-        meta = result.publication["plan_meta"]
-        if summary and meta["stale_reason"] == "partial":
-            result.publication["plan"]["aggregate"] = summary
-            meta["aggregate_complete"] = all(v["eta"] is not None for v in summary["projects"].values())
-            meta["precision"].update(far="bulk", far_complete=meta["aggregate_complete"])
-            meta["plan_version"] = _PV.digest([meta["plan_version"], summary])
+        _attach_summary(result.publication, summary)
         return result
+
+
+def _attach_summary(data, summary):
+    meta = data["plan_meta"]
+    if summary and meta["stale_reason"] == "partial":
+        data["plan"]["aggregate"] = summary
+        complete = all(v["eta"] is not None for v in summary["projects"].values())
+        meta["aggregate_complete"] = complete
+        meta["precision"].update(far="bulk", far_complete=complete)
+        meta["plan_version"] = _PV.digest([meta["plan_version"], summary])
 
 
 def _near_budget(budget):

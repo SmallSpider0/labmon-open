@@ -2,7 +2,7 @@
 import json
 from collections import Counter
 from . import frontier as _F
-from .. import common as _C, crash as _CR, deps as _DP, pure as _P, queue as _Q, sched as _S
+from .. import crash as _CR, deps as _DP, pure as _P, queue as _Q, sched as _S
 from .base import (
     CPU_PLAN_STEP, ETA_PLAN_STEP_S, HIST_SHARE_PLAN_STEP_H, RAM_PLAN_STEP_GB, RUN_TOT_PLAN_STEP_M,
     SCRATCH_PLAN_STEP_GB, SPEC_ID, VRAM_PLAN_STEP_MB, _check_budget, _deadband_item, _instant_spec, _plan_sample, spec_key,
@@ -58,27 +58,17 @@ def _deadband_map(prev, items, step, fresh=False, omit_zero=False):
     return tuple(out), nxt
 
 
-def _eta_plan_key(running, eta, eta_prog, eta_verified, eta_t, now, prev, fresh=False):
-    """提取仅与本机非占位在跑任务相关的 ETA 签名（替代 eta.json mtime，#1595）。"""
-    out, nxt = [], {}
+def _eta_plan_key(running, eta, eta_prog, eta_verified, eta_t, now):
+    """缓存直接比较已锚定的释放时刻，保留进度来源与过期事件。"""
+    out = []
     for k, j in sorted(running.items()):
-        if _C.is_hold(j["name"]):
+        if j["hold"]:
             continue
         ek = "%s|%s" % (j.get("project"), j["name"])
         e = eta.get(ek)
-        if not e or eta_t < j["t0"]:
-            continue
-        in_prog = ek in eta_prog
-        in_ver = ek in eta_verified
-        is_fut = bool(e > now)
-        if is_fut or in_prog:
-            ak = (k, in_prog, in_ver, is_fut)
-            tok, anch = _deadband_item(prev, ak, e, ETA_PLAN_STEP_S, fresh=fresh)
-            nxt[ak] = anch
-        else:
-            tok = None
-        out.append((k, in_prog, in_ver, is_fut, tok))
-    return tuple(out), nxt
+        source = (ek in eta_prog, ek in eta_verified, e > now) if e and eta_t >= j["t0"] else None
+        out.append((k, _P.run_identity(j), source, j["t1"]))
+    return tuple(out)
 
 
 def _durs_plan_key(durs_key, prev, fresh=False):
@@ -208,8 +198,6 @@ def _hard_part(name, value):
         return [r[:2] + r[3:] for r in value]
     if name == "unacct":
         return [r[:1] + r[2:] for r in value]
-    if name == "eta":
-        return [r[:-1] for r in value]
     if name == "peer_ends":
         return value[0], [k for k, _ in value[1]]
     if name == "durs" and value and len(value) >= 5:
@@ -309,7 +297,7 @@ def _plan_changes(old, new):
     return changed
 
 
-def _forecast_plan_key(fc, pending=None):
+def _forecast_plan_key(fc, pending=None, decoded=None):
     """只从本轮输入和上次成功发布的锚点生成比较键，探测不移动锚点。"""
     pending = _pending_specs(fc) if pending is None else pending
     scratch = _needs_scratch(fc, pending)
@@ -317,102 +305,83 @@ def _forecast_plan_key(fc, pending=None):
     base, dep, share = fc.hosts[fc.host], fc.dependencies, fc.fair_share
     base_ends, live_ram = dep["ends"], fc.live_ram
     fresh = fc.fresh
-    pa = None if fresh else fc.anchors
+    pa = {} if fresh else fc.anchors or {}
     peer_none = tuple(sorted(k for k, v in base_ends.items() if v is None))
     peer_num_items = sorted((k, float(v)) for k, v in base_ends.items() if v is not None and v != 0)
-    peer_num_key, peer_ends_prev = _deadband_map(None if pa is None else pa.get("peer_ends"), peer_num_items, ETA_PLAN_STEP_S, fresh=fresh)
-    peer_key = (peer_none, peer_num_key)
-    ram_off = (base["ram_shrink_off"], base["ram_oom_cool"])
+    peer_num_key, peer_ends_prev = _deadband_map(pa.get("peer_ends"), peer_num_items, ETA_PLAN_STEP_S, fresh=fresh)
     running = {j["key"]: j for j in base["jobs"]}
-    acct_prev = None if pa is None else pa.get("acct_ram")
     run_rows, acct_next = [], {}
     for k, j in sorted(running.items()):
-        rtok, ranch = _deadband_item(acct_prev, k, j["ram"], RAM_PLAN_STEP_GB, fresh=fresh)
-        acct_next[k] = ranch
+        rtok, acct_next[k] = _deadband_item(pa.get("acct_ram"), k, j["ram"], RAM_PLAN_STEP_GB, fresh=fresh)
         run_rows.append((k, j["name"], rtok, bool(j.get("ram_no_shrink")),
                          bool(j.get("vrel")), (j.get("use") or {}).get("v_off") is not None,
                          j.get("pool_max_job_min"), j.get("timeout_min"), j.get("equiv_rate"), j.get("overrun_at"),
                          j["t0"], tuple(j["gpus"]), _idle_mask(j, j["gpus"]), j.get("scratch"), j.get("excl"), j.get("pool"), j.get("fair_charge"), j.get("fair_owner"), j.get("fair_epoch")))
     live_ram_key, live_ram_next = _deadband_map(
-        None if pa is None else pa.get("live_ram"),
+        pa.get("live_ram"),
         sorted((k, float(v)) for k, v in live_ram.items()),
         RAM_PLAN_STEP_GB, fresh=fresh,
     )
-    eta, prog, verified, eta_t = fc.duration_models["eta"]
-    eta_key, eta_next = _eta_plan_key(running, eta, prog, verified, eta_t, now,
-                                      None if pa is None else pa.get("eta"), fresh=fresh)
-    durs_key, durs_next = _durs_plan_key(fc.duration_models["key"], None if pa is None else pa.get("run_tot"), fresh=fresh)
+    durs_key, durs_next = _durs_plan_key(fc.duration_models["key"], pa.get("run_tot"), fresh=fresh)
     wait_next = {}
 
     def wait_dur(r):
         if not r.get("dur"):
             return r.get("dur")
         k = (r["key"], r["name"])
-        return _plan_sample((pa or {}).get("wait"), wait_next, k, r["dur"], RUN_TOT_PLAN_STEP_M)
+        return _plan_sample(pa.get("wait"), wait_next, k, r["dur"], RUN_TOT_PLAN_STEP_M)
 
     key: dict = {
-        "bindings": fc.events.get("bindings", {}),
-        "missing_files": fc.events.get("missing_files", {}),
-        "pool_ledgers": (),
-        "host_pref": fc.events.get("host_pref", frozenset()),
-        "missing_joint": fc.events.get("missing_joint", False),
-        "joint_wait": fc.events.get("joint_wait", ()),
+        **fc.events, "pool_ledgers": (),
         "wait": tuple(sorted((r["key"], r["name"], bool(r["held"]), wait_dur(r),
                               tuple((r.get("est") or {}).get(x) for x in ("vram", "ram", "cpus", "util")), bool(r.get("dep")),
                               (r.get("ngpu"), r.get("scratch"), r.get("scratch_error"), r.get("excl"), r.get("share_gpu"),
                                r.get("tag"), r.get("wait_pool"), r.get("slot_cut"))) for r in wait)),
         "running": tuple(run_rows),
         "live_ram": live_ram_key,
-        "ram_off": ram_off,
-        "queues": fc.events["queues"],
-        "proxy_limits": fc.events["proxy_limits"],
-        "component": fc.events["component"],
+        "ram_off": (base["ram_shrink_off"], base["ram_oom_cool"]),
         # 只复核上次实际引用的版本。被引用方不订阅发布机的每轮更新。
         "plan_refs": tuple((h, fc.hosts.get(h, {}).get("version"))
                            for h, _ in (fc.previous or {}).get("plan_refs", ())),
         "durs": durs_key,
         "overrides": json.dumps(fc.overrides, sort_keys=True),
-        "eta": eta_key,
+        "eta": _eta_plan_key(running, *fc.duration_models["eta"], now=now),
         "policy": json.dumps(pol, sort_keys=True),
         "dep_idx": frozenset(dep["index"].items()),
         "dead_deps": frozenset((k, v[0]) for k, v in dep["blocked"].items()),
         "dep_board_stale": dep["stale"],
-        "peer_ends": peer_key,
+        "peer_ends": (peer_none, peer_num_key),
     }
     previous = {} if fresh else fc.previous
-    peer_runs_key = _S.peer_runs_plan_key(share["runs"], previous.get("peer_share", ()))
-    h0_key, h0_next = _hist_share_plan_key(share["hist"][0], (pa or {}).get("h0"), fresh=fresh)
-    h1_key, h1_next = _hist_share_plan_key(share["hist"][1], (pa or {}).get("h1"), fresh=fresh)
-    hist_share_key = (h0_key, h1_key)
+    h0_key, h0_next = _hist_share_plan_key(share["hist"][0], pa.get("h0"), fresh=fresh)
+    h1_key, h1_next = _hist_share_plan_key(share["hist"][1], pa.get("h1"), fresh=fresh)
     bl_extra_key, bh0_next, bh1_next = (), {}, {}
-    if share["expanded"] and "pools" in share["extra"]:
-        extra = share["extra"]
+    extra = share["extra"]
+    if share["expanded"] and "pools" in extra:
         ledgers = {}
         prior = (previous.get("pool_ledgers") or (None, {}))[1]
         for pid, book in extra["pools"].items():
-            hist0, bh0_next[pid] = _hist_share_plan_key(book["hist"][0], (pa or {}).get("bh0", {}).get(pid), fresh=fresh)
-            hist1, bh1_next[pid] = _hist_share_plan_key(book["hist"][1], (pa or {}).get("bh1", {}).get(pid), fresh=fresh)
+            hist0, bh0_next[pid] = _hist_share_plan_key(book["hist"][0], pa.get("bh0", {}).get(pid), fresh=fresh)
+            hist1, bh1_next[pid] = _hist_share_plan_key(book["hist"][1], pa.get("bh1", {}).get(pid), fresh=fresh)
             runs = _S.peer_runs_plan_key(book["peer_runs"], prior[pid][1] if pid in prior else ())
             ledgers[pid] = (book["pol"], runs, hist0, hist1, tuple(sorted(book["peer_wait"])))
         key["pool_ledgers"] = (extra["host_pool"], ledgers)
     elif share["expanded"]:
-        extra = share["extra"]
-        bh0_key, bh0_next = _hist_share_plan_key(extra["hist"][0], (pa or {}).get("bh0"), fresh=fresh)
-        bh1_key, bh1_next = _hist_share_plan_key(extra["hist"][1], (pa or {}).get("bh1"), fresh=fresh)
+        bh0_key, bh0_next = _hist_share_plan_key(extra["hist"][0], pa.get("bh0"), fresh=fresh)
+        bh1_key, bh1_next = _hist_share_plan_key(extra["hist"][1], pa.get("bh1"), fresh=fresh)
         old_bl = previous.get("backlog_share")
         bl_extra_key = (extra["hosts"], _S.peer_runs_plan_key(extra["runs"], old_bl[1] if old_bl else ()),
                         bh0_key, bh1_key, tuple(sorted(extra["wait"])))
     # 同一台同伴机可能消费多条清单，每次构造 plan_key 只解码一次。
     room_keys, room_next = {}, {}
-    claim_prev = None if pa is None else pa.get("claims")
     claim_next = {}
-    peer_st = fc.hosts
     claim_ends = dep["claim_ends"]
 
     def peer_key_for(h):
         if h not in room_keys:
             room_next[h] = {}
-            room_keys[h] = room_key(peer_st[h].get("shared_room"), (pa or {}).get("rooms", {}).get(h), room_next[h], scratch=scratch, now=now)
+            room_keys[h] = room_key(fc.hosts[h].get("shared_room"), pa.get("rooms", {}).get(h), room_next[h],
+                                    scratch=scratch, now=now, decoded=(decoded or {}).get(h))
         return room_keys[h]
 
     def claim_key(qk, project, c):
@@ -423,45 +392,21 @@ def _forecast_plan_key(fc, pending=None):
         if ev is None:
             return state + (0,)
         ak = (qk, c[0], c[3])
-        tok, anch = _deadband_item(claim_prev, ak, ev, ETA_PLAN_STEP_S, fresh=fresh)
-        claim_next[ak] = anch
+        tok, claim_next[ak] = _deadband_item(pa.get("claims"), ak, ev, ETA_PLAN_STEP_S, fresh=fresh)
         return state + (tok,)
 
     key.update({
-        "todo": fc.events["todo"],
         "job_limits": (base.get("pol"), tuple(sorted((h, st.get("job_limit_revision"), st.get("job_limit_error"))
                                                     for h, st in fc.hosts.items()
                                                     if st.get("job_limit_revision") or st.get("job_limit_error")))),
-        "ka": fc.events["ka"],
-        "unacct": fc.events["unacct"],
-        "allow_shared_gpu": fc.events["allow_shared_gpu"],
         "gangs": tuple((gk, g["at"] and (0 if g["at"] <= now else round(g["at"] / 60)), tuple(sorted((k, n, e and e <= now) for (k, n), e in g["local"].items())))
                        for gk, g in sorted(base["gangs"].items())),
         "excl_hold": tuple((k, h["until"], tuple(h["names"])) for k, h in _CR.active(base["holds"], now).items()),
-        "shut": fc.events["shut"],
-        "throttled": fc.events["throttled"],
-        "gpar_empty_lanes": fc.events["gpar_empty_lanes"],
-        "gpar_empty_cards": fc.events["gpar_empty_cards"],
-        "gpar_ext_busy": fc.events["gpar_ext_busy"],
-        "cards": fc.events["cards"],
-        "gpu_state": fc.events["gpu_state"],
         "pool_holds": tuple(sorted(_pool_reservations(fc.host, base["pool_holds"], fc.hosts, fc.hosts))),
-        "par_level": fc.events["par_level"],
-        "guest_whole": fc.events["guest_whole"],
-        "guest_gpus": fc.events["guest_gpus"],
-        "disk_gate": fc.events["disk_gate"],
-        "gate": fc.events["gate"],
-        "ext_gpu": fc.events["ext_gpu"],
-        "ext_legacy": fc.events["ext_legacy"],
-        "ka_stuck": fc.events["ka_stuck"],
-        "ext_cpu": fc.events["ext_cpu"],
-        "contended": fc.events["contended"],
         "peer_wait": tuple(sorted(share["wait"])),
-        "peer_share": peer_runs_key,
-        "hist_share": hist_share_key,
+        "peer_share": _S.peer_runs_plan_key(share["runs"], previous.get("peer_share", ())),
+        "hist_share": (h0_key, h1_key),
         "backlog_share": bl_extra_key,
-        "stale_cap_cards": fc.events["stale_cap_cards"],
-        "ext_profile": fc.events["ext_profile"],
         "shared": tuple((k, fch, sig,
                          tuple(sorted(claim_key(k, project, c) for c in fc.claims[k])),
                          tuple(sorted((h, bool(x.get("take")), peer_key_for(h))
@@ -469,9 +414,9 @@ def _forecast_plan_key(fc, pending=None):
                         for k, project, fch, sig in fc.shared),
     })
     anchors = {"peer_ends": peer_ends_prev, "acct_ram": acct_next, "live_ram": live_ram_next,
-               "eta": eta_next, "run_tot": durs_next, "h0": h0_next, "h1": h1_next,
+               "eta": fc.duration_models["anchored"], "run_tot": durs_next, "h0": h0_next, "h1": h1_next,
                "bh0": bh0_next, "bh1": bh1_next, "claims": claim_next, "rooms": room_next, "wait": wait_next}
-    key["capacity"] = _capacity_key(base, (pa or {}).get("capacity"), anchors.setdefault("capacity", {}), scratch)
+    key["capacity"] = _capacity_key(base, pa.get("capacity"), anchors.setdefault("capacity", {}), scratch)
     key["limits"] = (base.get("scratch_margin"), base["cpu_cap"], base["limit"], tuple(sorted(base["tags"].items())))
     anchors["needs_scratch"] = scratch
     if fc.queues:

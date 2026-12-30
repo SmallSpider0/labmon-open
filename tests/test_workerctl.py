@@ -29,7 +29,7 @@ class StartTest(LargeTest):
         d = mkdtemp(self, procs=True).resolve()
         env = worker_env(d, LABMON_DATA_ROOT=str(d))
         # 沙箱可能不允许 stop 用 ps 核实身份，仍让测试守卫收回后台进程。
-        env.update(LABMON_TICK="1", LABMON_MAX_LIFE_S="6")
+        env.update(LABMON_TICK="1", LABMON_MAX_LIFE_S="6", LABMON_FORECAST_PROCESS="1")
         for key in ("PYTHONPATH", "PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX"):
             env.pop(key, None)
         wh = Path(env["LABMON_HOME"])
@@ -55,6 +55,7 @@ class StartTest(LargeTest):
             run("run", "--daemon")
             self.assertTrue(wait_until((root / "ok").exists), "后台 worker 未完成实验环境检查")
             self.assertFalse(cache.exists())
+            self.assertEqual(list((wh / "worker").rglob("*.pyc")), [])
         finally:
             run("stop")
             self.assertTrue(wait_until(lambda: not (wh / "hosts/a/worker.pid").exists()), "守护进程未退出")

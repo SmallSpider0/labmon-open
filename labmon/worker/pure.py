@@ -1208,20 +1208,21 @@ def event_sched(now, lists, step, ev=(), end=None):
     return event_clock(now, tick, ev, end)
 
 
-def backlog_host(cands, hyst):
-    """算力池（#581）由哪台把各条共享清单还没认领的行推演进自己的 plan（积压推演机，按池选一台、全池只推一次；它合上各消费者的容量快照用 forecast.backlog_sched 一起推，#671）。
-    cands：{主机: (这台最早能接一行的时刻或 None, 上一轮是不是它)}，forecast.pool_cands 从各台上一轮写在状态 shared_lists 里本池各条的 next（forecast.backlog_next）与 fc 拼（本机取自己上一轮的）。取最早能起的那台，同时刻按主机 id；
-    现任（fc 为真的，几台都说是取最早的）比最早的晚不过 hyst 秒就不换（滞回防抖）；都说不出何时能起时留现任，没有现任取 id 最小的。cands 为空返回 None。
-    各成员按同一份状态算，结果一致；状态晚一轮时可能有一轮两台都推或都不推，看板合并时同名的取最早的一条（collect._shared_view）。"""
-    if not cands:
-        return None
-    have = {h: n for h, (n, _) in cands.items() if n is not None}
-    best = min(have, key=lambda h: (have[h], h)) if have else None
-    cur = sorted((h for h, (_, f) in cands.items() if f), key=lambda h: (have.get(h, float("inf")), h))
-    keep = cur[0] if cur else None
-    if keep is not None and (best is None or (keep in have and have[keep] <= have[best] + hyst)):
-        return keep
-    return best if best is not None else min(cands)
+def backlog_host(cands, sources=()):
+    """同一分量按有效核数、内存上限（GiB）、主机名定序。冷却期间仍可应急接管。"""
+    def rank(h):
+        info = cands[h].get("info") or {}
+        return (-(info.get("cpu_quota") or info.get("nproc") or 0),
+                -((info.get("mem") or {}).get("limit") or 0), h)
+
+    # 同一分量新增一条登记不打断原有健康期。全在冷却时先保住较早在线的接管机。
+    since = {h: min((t for k, t in st.get("fc_since", {}).items() if k in sources), default=-1)
+             for h, st in cands.items()}
+    stable = [h for h, t in since.items() if t >= 0 and cands[h]["t"] - t >= 300]
+    if not stable and since and -1 not in since.values():
+        first = min(since.values())
+        stable = [h for h, t in since.items() if t == first]
+    return min(stable or cands, key=rank, default=None)
 
 
 def shared_components(edges):
@@ -2731,13 +2732,19 @@ def decode_room_job(row):
                 wait=clean_dep_pairs(row.get("wait"), strict=True))
 
 
-def decode_room_jobs(rows, limit=None):
+def decode_room_jobs(rows, limit=None, decoded=None):
     """按原行号截取并返回有效行，保留 proj、est_t1、priv.ri 等引用的下标。"""
     if isinstance(rows, (list, tuple)):
         for i, row in enumerate(rows):
             if limit is not None and i >= limit:
                 break
-            job = decode_room_job(row)
+            job: dict | None
+            if decoded is not None and i in decoded:
+                job = decoded[i]
+            else:
+                job = decode_room_job(row)
+                if decoded is not None:
+                    decoded[i] = job
             if job is not None:
                 yield i, job
 

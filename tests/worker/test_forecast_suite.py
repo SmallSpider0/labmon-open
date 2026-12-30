@@ -181,7 +181,7 @@ class ForecastModules(SmallTest):
         root = Path(worker.forecast.__file__).parent
         order = ("base res_index wake frontier rate snapshot windows fluid engine room keys input pool.peer "
                  "pool.placement pool.dispatch pool.bulk pool passes collect result protocol solvers.exact solvers.indexed solvers.hybrid "
-                 "solvers runtime").split() + [""]
+                 "solvers process runtime").split() + [""]
         self.assertFalse(list(root.parent.glob("forecast*.py")))
         files = {".".join(p.relative_to(root).with_suffix("").parts if p.stem != "__init__"
                            else p.parent.relative_to(root).parts): p for p in root.rglob("*.py")}
@@ -218,6 +218,6 @@ class ForecastModules(SmallTest):
         with patch.object(worker, "FLUID_ENABLED", False):
             self.assertFalse(fc.engine.FLUID_ENABLED)
             self.assertFalse(fc.pool.FLUID_ENABLED)
-        for name, mod in [("FORECAST_WAKE_INDEX", fc.wake), ("FORECAST_FRONTIER", fc.frontier)]:
+        for name, mod in [("FORECAST_PROCESS", fc.process), ("FORECAST_WAKE_INDEX", fc.wake), ("FORECAST_FRONTIER", fc.frontier)]:
             with patch.object(worker, name, False):
                 self.assertIs(getattr(mod, name), False)

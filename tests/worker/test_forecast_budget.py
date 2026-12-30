@@ -255,7 +255,7 @@ class ForecastBudgetTest(UnitBase, MediumTest):
         rows = [dict(root="/sample", jobs=f"./file{i}", pool="remote", take=True) for i in range(40)]
         regs = [dict(self.q, key=str(i), shared="remote", root="/sample", jobs=f"file{i}") for i in range(len(rows))]
         w.peer_st = {"a": dict(t=self.now, caps=[m.common.SHARED_CAP], shared_pools=["remote"], shared_lists=rows)}
-        w._comp_fc_info = lambda qs, pol: ({"remote": w.host}, {"remote": ("remote", None)}, [])
+        w._comp_fc_info = lambda qs, pol, now: ({"remote": w.host}, {"remote": ("remote", None)}, [])
         w.shared_dir = lambda pid, keep: [q for q in regs if keep(q)]
         def sample():
             return m.forecast.build_forecast_input(w, [self.q], [], {}, self.now, self.pol)
@@ -347,7 +347,7 @@ class ForecastBudgetTest(UnitBase, MediumTest):
 
     def test_consumer_feedback_reuses_next_only_for_same_room(self):
         w, m = self.w, self.m
-        w._comp_fc_info = lambda qs, pol: ({"pool": "a"}, {"pool": ("pool", None)}, [(["pool"], ["a", w.host])])
+        w._comp_fc_info = lambda qs, pol, now: ({"pool": "a"}, {"pool": ("pool", None)}, [(["pool"], ["a", w.host])])
         w.peer_st = {"a": dict(t=self.now)}
         job = running_entry("busy", "other", ["GPU-a"], key="live", t0=self.now, excl="gpu", est_min=15)
         w.running["live"] = dict(job, deps=["prior"])
@@ -445,7 +445,7 @@ class ForecastBudgetTest(UnitBase, MediumTest):
             diag = self.publish(120)
             self.assertEqual((diag["abort_phase"], diag["input_jobs"], diag["jobs"]), ("backlog", 6, 1))
             self.assertTrue(diag["aborted"] and not diag["partial"])
-            # 选主探测一次，主推演放行一次。
+            # 接单探测一次，主推演放行一次。
             self.assertEqual((diag["ticks"], diag["launched"], diag["fit_calls"]), (1, 1, 2))
             self.assertEqual(self.publish(152)["reason"], "backoff")
             self.assertEqual(fc.status_plan(w)["reuse"], "budget")

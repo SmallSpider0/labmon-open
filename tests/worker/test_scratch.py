@@ -324,6 +324,8 @@ class JointScratchTest(joint.JointWorkers, LargeTest):
 
         def probe(dt, local, remote):
             w.info["rootfs"]["tmp_effective_free_gb"] = local
+            # 同伴持续上报容量，心跳随快照更新，避免把断联混入容量变化。
+            peer["t"] = self.now + dt
             peer["shared_room"]["scratch_room"] = remote
             w.forecast(queues, [], {}, self.now + dt, w.policy())
             self.assertFalse(w.forecast_diag["aborted"])
@@ -354,6 +356,12 @@ class JointScratchTest(joint.JointWorkers, LargeTest):
         w.info["rootfs"]["tmp_effective_free_gb"] = 10
         w.disk_events(w.info, dict(tmp_stop_gb=20))
         self.assertIn("disk_gate", probe(248, 10, 2235)[1])
+        # 停止上报后，只有真正过期才改变分量。
+        expiry = peer["t"] + self.m.STATUS_STALE_S
+        w.forecast(queues, [], {}, expiry, w.policy())
+        self.assertNotIn("component", w.forecast_diag["changed"])
+        w.forecast(queues, [], {}, expiry + 1, w.policy())
+        self.assertIn("component", w.forecast_diag["changed"])
 
     def test_joint_forecast_and_old_peer(self):
         self.register(*[f"t{i}|true # vram=4 est_min=10 scratch=90 excl=gpu" for i in range(10)], par=6, pools=["A", "B"])

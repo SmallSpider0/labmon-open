@@ -3,7 +3,7 @@ from collections import Counter
 from .. import frontier as _F
 from ... import common as _C, plan_view as _PV, pure as _P, queue as _Q, runtime as _RT
 from ...pure import _rel_t1
-from ..base import _check_budget, _instant_spec, _limits, _soft_expired, spec_key
+from ..base import _lane_ends, _reasons, _check_budget, _instant_spec, _limits, _soft_expired, spec_key
 from ..windows import _stuck_reason
 from .bulk import _Bulk
 from .dispatch import _Dispatch
@@ -87,7 +87,7 @@ class _BacklogRunner(_Dispatch, _Bulk):
             return bool(cands or self.wake)
         if not self._keep_going(t):
             return False
-        if self.exact or self.local.pol.get("fair_exempt_projects") or self.deferred or not dispatched:
+        if self.exact or (self.marks and self.marks.get("row_limit")) or self.local.pol.get("fair_exempt_projects") or self.deferred or not dispatched:
             return True
         u, cu, _ = shares[self.local]
         tj = self._try_fluid_bl(t, barriers, cands, u, cu, push)
@@ -140,12 +140,7 @@ class _BacklogRunner(_Dispatch, _Bulk):
             else:
                 stuck[k] = sw
         if self.reasons is not None:
-            end_by = {}
-            for e in self.out:
-                if e.get("t1") is not None:
-                    lk = e["lane"]
-                    if e["t1"] > end_by.get(lk, 0):
-                        end_by[lk] = e["t1"]
+            end_by = _lane_ends(self.out)
             for s in self.st:
                 if s["L"].get("_priv"):
                     continue
@@ -156,21 +151,8 @@ class _BacklogRunner(_Dispatch, _Bulk):
                 lend = end_by.get(k, 0)
                 cut_hs = [self.H[h].S["cut"][0] for h in s["hosts"]
                           if not self.H[h].renew_resume and self.H[h].S.get("cut") and self.H[h].S["cut"][0] and (h in s["r_cut"] or lend > self.H[h].S["cut"][0])]
-                rs = []
-                if ext_n > 0 and waited:
-                    rs.append({"k": "ext_busy", "n": ext_n})
-                if unk_n > 0 and (waited or s["r_est"] > 0):
-                    rs.append({"k": "unknown_run", "n": unk_n})
-                if cut_hs:
-                    rs.append({"k": "host_cut", "n": len(cut_hs), "at": int(round(min(cut_hs)))})
-                if s["r_fair"] > 0:
-                    rs.append({"k": "fair_share", "n": s["r_fair"]})
-                if s["r_caps"] and waited:
-                    sub, cnt = max(s["r_caps"].items(), key=lambda kv: (kv[1], kv[0]))
-                    rs.append({"k": "static_cap", "sub": sub, "n": cnt})
-                cleaned = _P.clean_eta_reasons(rs)
-                if cleaned:
-                    self.reasons[k] = cleaned
+                _reasons(self.reasons, k, waited, ext_n, unk_n if waited or s["r_est"] else 0,
+                         cut_hs, s["r_fair"], s["r_caps"])
         return self.out, stuck
 
     def _main_tick(self, t, push):
@@ -195,6 +177,12 @@ class _BacklogRunner(_Dispatch, _Bulk):
             more = self._tick(t, push)
         finally:
             marks["launched"] += self.launched_n - before
+        # 整个事件跨过上限时退回上一边界，交给远景计数。
+        if marks.get("row_limit") and marks["input_jobs"] >= 10000 and self.launched_n > marks["row_limit"]:
+            self.following = t
+            marks["horizon_covered_s"] = min(marks["horizon_covered_s"], t - self.now - 1e-6)
+            self.partial = marks["partial"] = marks["capped"] = True
+            return False
         marks["horizon_covered_s"] = t - self.now
         return more
 
@@ -205,17 +193,13 @@ class _BacklogRunner(_Dispatch, _Bulk):
         _P.event_clock(self.now, tick, self.ev, self.now + self.horizon)
         result = self._build_result()
         if self.partial and self.marks is not None and "tail" in self.marks:
-            self.marks["tail"](self)
+            self.marks.get("count_tail", self.marks["tail"])(self)
         return result
 
 
-def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=None,
-                  pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, live_ram=None, reasons=None, init_holds=None, live_out=None, use_priv=True, priv_out=None, priv_host=None, prev_place=None, peer_out=None, host_pool=None, pools=None, syncing=(), marks=None):
+def backlog_sched(*args, **kwargs):
     """算力池共享清单与私有队列统一堆多机推演（详述见 docs/scheduler.md）。"""
-    return _BacklogRunner(now, lists, views, ends=ends, dead=dead, horizon=horizon, on_dep=on_dep, pol=pol, focus=focus,
-                          use=use, cuse=cuse, peer_runs=peer_runs, peer_wait=peer_wait, dead_deps=dead_deps,
-                          live_ram=live_ram, reasons=reasons, init_holds=init_holds,
-                          live_out=live_out, use_priv=use_priv, priv_out=priv_out, priv_host=priv_host, prev_place=prev_place, peer_out=peer_out, host_pool=host_pool, pools=pools, syncing=syncing, marks=marks).run()
+    return _BacklogRunner(*args, **kwargs).run()
 
 
 def _next_key(q, room, trials, instant, r):
@@ -245,7 +229,7 @@ def _next_specs(q, host, room, trials, pool, now):
 
 
 def backlog_next(now, q, view, running=(), *, host="_"):
-    """选主只问任一规格最早何时可放。各规格互不占位，共用本机容量与释放事件。"""
+    """接单估计只问任一规格最早何时可放。各规格互不占位，共用本机容量与释放事件。"""
     if not view or not q["jobs"]:
         return None
     limit = q.get("per_host")
@@ -300,38 +284,28 @@ def lane_end(out, k, n):
 
 
 def pool_cands(sts, pid, project=None, rid=None):
-    """来源 pid 的积压推演机候选 {主机: (最早 next 或 None, 是否报 fc)}（池优先 whole 成员，域按项目，#671）。"""
+    """优先整池成员。只剩收尾任务的主机不能接管。"""
     joint = {"id": rid} if rid else None
-    live = {h: st for h, st in sts.items() if _P.consumes(st, pid, project, joint=joint) and _C.SHARED_CAP in (st.get("caps") or ())}
-    out = {}
+    live = {h: st for h, st in sts.items() if _C.SHARED_CAP in (st.get("caps") or ())
+            and _P.consumes(st, pid, project, joint=joint)
+            and (rid or st.get("shared_scope") is None or pid in st["shared_scope"])
+            and not any(map(_C.maintenance_override, st.get("overrides") or ()))}
     whole = {} if project is not None else {h: st for h, st in live.items() if _P.consumes(st, pid, whole=True)}
-    for h, st in (whole or live).items():
-        xs = [x for x in st.get("shared_lists") or () if x.get("pool") == pid and x.get("joint") == rid and not x.get("drain") and (project is None or x.get("project") == project)]
-        ns = [x["next"] for x in xs if x.get("next") is not None]
-        out[h] = (min(ns) if ns else None, any(x.get("fc") for x in xs))
-    return out
+    return whole or live
 
 
-def comp_fc(sts, grp=None, hyst=_C.SHQ_FC_HYST_S):
-    """跨池/域连通分量选主（#920）。"""
+def comp_fc(sts, grp=None):
+    """跨池/域连通分量优先共同消费者，再退到联合登记交集和并集。"""
     all_grp, edges = _PV.topology(sts, grp)
     comps, fchs = _P.shared_components(edges), {}
-    for c_gs, _ in comps:
-        if len(c_gs) == 1:
-            fchs[c_gs[0]] = _P.backlog_host(pool_cands(sts, *all_grp[c_gs[0]]), hyst)
-            continue
-        gc = {g: pool_cands(sts, *all_grp[g]) for g in c_gs}
-        ne = [set(v) for v in gc.values() if v]
-        joint = [set(gc[g]) for g in c_gs if len(all_grp[g]) == 3 and gc[g]]
-        candidates = set.intersection(*ne) if ne else set()
+    for groups, _ in comps:
+        gc = {g: set(pool_cands(sts, *all_grp[g])) for g in groups}
+        available = [hs for hs in gc.values() if hs]
+        joint = [gc[g] for g in groups if len(all_grp[g]) == 3 and gc[g]]
+        candidates = set.intersection(*available) if available else set()
         if not candidates and joint:
             candidates = set.intersection(*joint)
-        if not candidates and ne:
-            candidates = set.union(*ne)
-        cc = {h: (min((gc[g][h][0] for g in c_gs if h in gc[g] and gc[g][h][0] is not None), default=None),
-                  any(gc[g][h][1] for g in c_gs if h in gc[g]))
-              for h in candidates}
-        fh = _P.backlog_host(cc, hyst)
-        for g in c_gs:
-            fchs[g] = fh
+        candidates = candidates or set().union(*available)
+        fh = _P.backlog_host({h: sts[h] for h in candidates}, groups)
+        fchs.update(dict.fromkeys(groups, fh))
     return fchs, all_grp, comps
