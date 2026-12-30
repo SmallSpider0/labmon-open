@@ -221,35 +221,58 @@ def _validate(exemptions, today):
     return allowed, errors
 
 
+def _read_sources(root, paths):
+    return {rel: (root / rel).read_text(encoding="utf-8") for rel in paths if (root / rel).is_file()}
+
+
+def _exemption_error(label, func, maximum):
+    if func is None:
+        return f"{label} 目标文件或函数不存在，请清理失效豁免"
+    if not func.metrics.over_limit():
+        return f"{label} 已降至硬阈值内，请清理失效豁免"
+    for field, value, cap in zip(Metrics._fields, func.metrics, maximum):
+        if value > cap:
+            return f"{label} {field}={value} 超出豁免上限 {cap}"
+    return None
+
+
 def compare(previous: dict[str, str | None] | None, sources: dict[str, str],
-            exemptions: tuple[Exemption, ...] = (), *, today: date | None = None) -> list[str]:
+            exemptions: tuple[Exemption, ...] = (), *, today: date | None = None,
+            root: Path | None = None) -> list[str]:
     allowed, errors = _validate(exemptions, today or date.today())
     if previous is None:
         count = warnings = 0
+        current = {}
+        targets = {(rel, name) for _, rel, name in allowed}
         for rel, src in sources.items():
             for name, func in measure(src, rel).items():
                 count += 1
-                m = func.metrics
-                warnings += int(m.advisory())
-                # 没有基准只能核实目标仍超限，不能推断它是新增还是恶化。
-                if m.over_limit():
-                    for rule in ("new", "growth"):
-                        allowed.pop((rule, rel, name), None)
+                warnings += int(func.metrics.advisory())
+                if (rel, name) in targets:
+                    current[rel, name] = func
         print(f"提示：无可用基准，仅自检 {count} 个函数，其中 {warnings} 个超过提示线")
     else:
-        for (rel, name), func, old in _pairs(_index(previous), _index(sources)):
+        current = _index(sources)
+        for (rel, name), func, old in _pairs(_index(previous), current):
             rule, reason = classify(func, old)
             if not reason:
                 continue
             m = func.metrics
             label = f"{rel}:{func.line}:{name} CC={m.cc} Cog={m.cog} 嵌套={m.depth} LLOC={m.lloc}，{reason}"
             maximum = allowed.pop((rule, rel, name), None)
-            if rule and (maximum is None or any(n > cap for n, cap in zip(m, maximum))):
+            if rule and maximum is None:
                 errors.append(f"[{rule}] {label}。请提取独立分支或用提前返回降低嵌套")
+            elif maximum and (error := _exemption_error(f"[{rule}] {label}", func, maximum)):
+                errors.append(error)
             else:
                 print(("限期豁免：" if rule else "提示：") + label)
-    for rule, rel, name in allowed:
-        errors.append(f"{rel}:{name} [{rule}] 豁免未命中，请删除")
+        # 增量配对完成后再补读未变文件，避免把存量函数当作新增。
+        if root is not None and allowed:
+            missing = {rel for _, rel, _ in allowed} - previous.keys() - sources.keys()
+            current.update(_index(_read_sources(root, missing)))
+    for (rule, rel, name), maximum in allowed.items():
+        if error := _exemption_error(f"{rel}:{name} [{rule}]", current.get((rel, name)), maximum):
+            errors.append(error)
     return errors
 
 
@@ -257,8 +280,7 @@ def check(root: Path = ROOT, base_ref: str | None = None) -> list[str]:
     base = resolve_base(root, base_ref)
     previous = changed_sources(root, base) if base else None
     paths = previous if previous is not None else scan_context(root).files
-    sources = {rel: (root / rel).read_text(encoding="utf-8") for rel in paths if (root / rel).is_file()}
-    return compare(previous, sources, EXEMPTIONS)
+    return compare(previous, _read_sources(root, paths), EXEMPTIONS, root=root)
 
 
 def main() -> int:

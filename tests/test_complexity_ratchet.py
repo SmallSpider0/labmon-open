@@ -108,10 +108,43 @@ class ComplexityTest(SmallTest):
         with redirect_stdout(io.StringIO()) as out:
             self.assertEqual(check(ex), [])
             self.assertIn("限期豁免", out.getvalue())
-        self.assertTrue(check(ex, branches(16)))
-        self.assertIn("未命中", check(ex, branches(1))[0])
+        self.assertIn("超出豁免上限", check(ex, branches(16))[0])
+        self.assertIn("清理失效豁免", check(ex, branches(1))[0])
         self.assertIn("过期", check(replace(ex, expires=date(2030, 1, 1)))[0])
         self.assertIn("无效", check(replace(ex, owner=""))[0])
+
+    def test_existing_exemption_in_worktree(self):
+        ex = gate.Exemption("new", FILE, "f", gate.Metrics(16, 15, 1, 30), "待拆分", "维护组", date.today())
+        with tempfile.TemporaryDirectory() as tmp, patch.object(gate, "resolve_base", return_value="base"), \
+                patch.object(gate, "changed_sources", return_value={}) as changes:
+            root = Path(tmp)
+            target = root / FILE
+            target.parent.mkdir()
+            (target.parent / "unrelated.py").write_text("不应解析(", encoding="utf-8")
+            with patch.object(gate, "EXEMPTIONS", (ex,)):
+                self.assertIn("清理失效豁免", gate.check(root)[0])
+                target.write_text(branches(15), encoding="utf-8")
+                self.assertEqual(gate.check(root), [])
+                changes.return_value = {FILE: branches(15)}
+                target.write_text("# 仅改注释\n" + branches(15), encoding="utf-8")
+                self.assertEqual(gate.check(root), [])
+                for source in ("def g(): pass\n", branches(14)):
+                    with self.subTest(source=source):
+                        target.write_text(source, encoding="utf-8")
+                        self.assertIn("清理失效豁免", gate.check(root)[0])
+            changes.return_value = {}
+            target.write_text(branches(16), encoding="utf-8")
+            with patch.object(gate, "EXEMPTIONS", (replace(ex, rule="growth"),)):
+                self.assertIn("超出豁免上限", gate.check(root)[0])
+            with patch.object(gate, "EXEMPTIONS", (replace(ex, expires=date.min),)):
+                self.assertIn("已过期", gate.check(root)[0])
+
+    def test_growth_exemption_without_delta_or_base(self):
+        ex = gate.Exemption("growth", FILE, "f", gate.Metrics(16, 15, 1, 30), "待拆分", "维护组", date.today())
+        for previous in (None, {FILE: branches(15)}):
+            with self.subTest(previous=previous), redirect_stdout(io.StringIO()):
+                self.assertEqual(gate.compare(previous, {FILE: branches(15)}, (ex,)), [])
+                self.assertIn("超出豁免上限", gate.compare(previous, {FILE: branches(16)}, (ex,))[0])
 
     def test_git_base_and_worktree_paths(self):
         with patch.dict(os.environ, LABMON_COMPLEXITY_BASE="branch"), patch.object(

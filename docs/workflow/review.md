@@ -47,7 +47,7 @@ Codex（另读 `docs/concepts.md` 核第 2 条）与兜底审查共守。兜底�
    - **三尺寸、7 项棘轮与三测试缝**：新测试继承 `SmallTest`（2s）/ `MediumTest`（15s）/ `LargeTest`（60s，标 `REQUIRES`）；新 `def test_*` ≤ 60 行；过 `tests/test_suite_ratchet.py`（7 项指标只降不升）；优先用时间缝（`labmon/util.now()` / `fixtures.Clock`）、缓存写缝、`LABMON_FAKE_DISK_FREE_GB`。测试/源码新增行比 > 2 或方法超 60 行须在 PR 写理由。
    - **条件先拆**：`labmon/` 按函数计圈复杂度 CC、仓库认知复杂度 Cog、控制流嵌套、有效逻辑行 LLOC。依次超过 10、15、3、80 提醒。新函数任一前三项超过 15、25、5，或 LLOC > 150 且前三项之一超过提醒线，先拆再提交。平铺数据声明不计行。
    - **存量修改**：超限函数不恶化可过。新增 ≤ 20 有效行、不加深、ΔCC ≤ 1 且 ΔCog ≤ 2 的小修只提醒。超限时加深嵌套、ΔCC ≥ 3 或 ΔCog ≥ 5 任一命中即阻断，其余增量只提示。高嵌套、多职责函数先拆职责再加逻辑。
-   - **限期豁免**：只适用于复杂度。在 [EXEMPTIONS](../../tools/complexity_gate.py) 登记规则（`new` 或 `growth`）、文件、限定函数名、四项最大值、理由、责任人、到期日，通常不超过 30 天。超额、过期或未命中均失败。
+   - **限期豁免**：只适用于复杂度。在 [EXEMPTIONS](../../tools/complexity_gate.py) 登记规则（`new` 或 `growth`）、文件、限定函数名、四项最大值、理由、责任人、到期日，通常不超过 30 天。即使函数未改，超额、过期、目标消失或已降至硬阈值内均失败。
 6. **硬约束与 GUI 防反弹铁律**：[`AGENTS.md`「只守真会出事的规则」](../../AGENTS.md#只守真会出事的规则)与[授权例外和权限](ops.md#组内服务器例外与权限完整条款)一条不破；涉及页面交互/表单须同时过[`docs/workflow/gui.md`](gui.md) 5 条铁律；涉及手机推送须过下方[最小推送门禁](#最小推送门禁)。
 7. **PR 正文**：含档位、独立 `Closes`、按单分节影响清单、“按推荐先做的决定”（不混入“必须等”项）。
 8. **主机能力与 `FEATURE_NEEDS`**：新增或扩展主机功能须在 `labmon/caps.py` `FEATURE_NEEDS` 声明所需能力与不支持原因（`supports`）、补 `CAP_PROFILES` 矩阵断言、页面展示不支持原因，且过 `tests/test_caps_ratchet.py`（白名单外禁增旧谓词）。
