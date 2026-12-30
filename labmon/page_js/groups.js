@@ -14,7 +14,7 @@ function gsqClick(id) {
   if (typeof V2_PG_ACTIVE !== "undefined" && V2_PG_ACTIVE) {
     SS.set("gdone", true);
     render();
-    Promise.resolve().then(() => Promise.resolve()).then(() => {
+    afterProjectV2Flush(() => {
       const row = document.querySelector?.(`details.gdone [data-gid="${CSS.escape(id)}"]`);
       if (!row) return;
       row.classList?.add?.("hl");

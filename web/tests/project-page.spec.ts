@@ -84,7 +84,6 @@ const DICT: Readonly<Record<Language, Readonly<Record<string, string>>>> = {
 };
 
 function makeBridge(langRef: { cur: Language }): ProjectHostBridge & {
-  drawTimeline: ReturnType<typeof vi.fn>;
   morphHtml: ReturnType<typeof vi.fn>;
   onToggleDetails: ReturnType<typeof vi.fn>;
   onFlush: ReturnType<typeof vi.fn>;
@@ -100,7 +99,6 @@ function makeBridge(langRef: { cur: Language }): ProjectHostBridge & {
       return s;
     },
     lang: () => langRef.cur,
-    drawTimeline: vi.fn(),
     morphHtml: vi.fn((el: HTMLElement, html: string) => {
       el.innerHTML = html;
     }),
@@ -299,7 +297,6 @@ describe("ProjectPage", () => {
     expect(w.findAll(".gsq")).toHaveLength(1);
     expect(w.findAll("details.gdone .grow")).toHaveLength(0);
     expect(w.find('[data-rv="compact"]').classes()).toContain("on");
-    expect(bridge.drawTimeline).toHaveBeenCalledTimes(1);
     expect(bridge.onFlush).toHaveBeenCalledTimes(1);
 
     langRef.cur = "en";

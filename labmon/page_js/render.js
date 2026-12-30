@@ -101,6 +101,8 @@ function refreshProjectTip() {
 let V2_PG_ACTIVE = null;
 let PG_V2_PROM = null;
 let PG_V2_ERR = false;
+let PG_V2_FLUSH_QUEUED = false;
+const PG_V2_AFTER_FLUSH = [];
 function pgLazyManifest() {
   const m = typeof window !== "undefined" ? window.__LABMON_LAZY_MODULES__ : null;
   return m && typeof m === "object" ? m : null;
@@ -110,16 +112,43 @@ function pgMountFn() {
   return typeof fn === "function" ? fn : null;
 }
 function unmountProjectV2Island() {
+  PG_V2_FLUSH_QUEUED = false;
+  PG_V2_AFTER_FLUSH.length = 0;
   if (!V2_PG_ACTIVE) return;
   try { V2_PG_ACTIVE.handle.unmount(); } catch (e) {}
   V2_PG_ACTIVE = null;
 }
-function flushProjectV2() {
-  if (FRAME_DESTROYED || !V2_PG_ACTIVE) return;
+function runProjectV2Flush() {
+  if (FRAME_DESTROYED || !V2_PG_ACTIVE) {
+    PG_V2_AFTER_FLUSH.length = 0;
+    return;
+  }
   if (KPI_OPEN) renderKpiModal(true);
   drawTimeline();
   refreshProjectTip();
   syncResourcesObserver();
+  while (PG_V2_AFTER_FLUSH.length && !FRAME_DESTROYED && V2_PG_ACTIVE) {
+    const fn = PG_V2_AFTER_FLUSH.shift();
+    try { fn(); } catch (e) {}
+  }
+}
+function flushProjectV2() {
+  if (FRAME_DESTROYED || !V2_PG_ACTIVE || PG_V2_FLUSH_QUEUED) return;
+  PG_V2_FLUSH_QUEUED = true;
+  Promise.resolve().then(() => {
+    Promise.resolve().then(() => {
+      PG_V2_FLUSH_QUEUED = false;
+      runProjectV2Flush();
+    });
+  });
+}
+function afterProjectV2Flush(fn) {
+  if (typeof V2_PG_ACTIVE !== "undefined" && V2_PG_ACTIVE) {
+    PG_V2_AFTER_FLUSH.push(fn);
+    flushProjectV2();
+  } else {
+    fn();
+  }
 }
 function ensureProjectV2Island() {
   if (FRAME_DESTROYED || !LIVE || pgMountFn() || PG_V2_PROM || PG_V2_ERR) return;
@@ -153,7 +182,6 @@ function buildProjectPageBridge() {
   return {
     t: (k, p) => t(k, p),
     lang: () => (typeof langResolved === "function" ? langResolved() : "zh-CN"),
-    drawTimeline: () => drawTimeline(),
     morphHtml: (el, html) => morphHtml(el, html),
     onToggleDetails(kind, open, key) {
       if (kind === "res") {
@@ -235,12 +263,13 @@ function render() {
     for (const id of Object.keys(CH)) if (!chartIds.has(id)) delete CH[id];
     if (V2_PG_ACTIVE && V2_PG_ACTIVE.el === app) {
       V2_PG_ACTIVE.handle.update(nextProps);
-      Promise.resolve().then(() => Promise.resolve()).then(flushProjectV2);
+      flushProjectV2();
     } else {
       unmountProjectV2Island();
       clearSections();
       app.textContent = "";
       V2_PG_ACTIVE = {el: app, handle: mountFn(app, buildProjectPageBridge(), nextProps)};
+      runProjectV2Flush();
     }
     return;
   }
@@ -568,9 +597,20 @@ onPage(document, "click", e => {
     loadJobsPage();
   }
   else if (t.matches("[data-pool-jump]")) {
+    const poolName = t.dataset.poolJump;
+    if (typeof V2_PG_ACTIVE !== "undefined" && V2_PG_ACTIVE) {
+      SS.set("resOpen", true);
+      if (D?.lite && LIVE) RES_STATE.active = true;
+      render();
+      afterProjectV2Flush(() => {
+        if (D?.lite && LIVE) maybeLoadResources();
+        const target = (poolName && [...document.querySelectorAll("#res-sec .hgrp")].find(x => x.dataset.pool === poolName)) || document.querySelector("details.res") || document.getElementById("res-sec");
+        target?.scrollIntoView?.({behavior: "smooth", block: "start"});
+      });
+      return;
+    }
     const res = document.querySelector("details.res");
     if (res) { res.open = true; SS.set("resOpen", true); if (D?.lite && LIVE) RES_STATE.active = true; hydrateLazy(res); if (D?.lite && LIVE) maybeLoadResources(); }
-    const poolName = t.dataset.poolJump;
     const target = (poolName && [...document.querySelectorAll("#res-sec .hgrp")].find(x => x.dataset.pool === poolName)) || res || document.getElementById("res-sec");
     target?.scrollIntoView?.({behavior: "smooth", block: "start"});
   }

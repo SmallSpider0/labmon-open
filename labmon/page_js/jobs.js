@@ -464,11 +464,21 @@ function focusJob(lane, id) {
       ? JDET_NET.items.findIndex(x => (!lane || x.lane === lane) && x.id === id) : -1;
     if (localIdx >= 0) {
       const hit = JDET_NET.items[localIdx];
+      const targetIdx = JDET_NET.offset + localIdx;
+      const hlKey = `${hit.lane}\0${hit.id}`;
       JDET_NET.focus = null;
-      JDET_NET.focusIdx = JDET_NET.offset + localIdx;
-      JDET_NET.focusHlKey = `${hit.lane}\0${hit.id}`;
-      patchJobDetails();
-      highlightFocusedJobRow(hit.lane, hit.id);
+      JDET_NET.focusIdx = targetIdx;
+      JDET_NET.focusHlKey = hlKey;
+      if (typeof V2_PG_ACTIVE !== "undefined" && V2_PG_ACTIVE) {
+        afterProjectV2Flush(() => {
+          if (JDET_NET.focusHlKey !== hlKey || JDET_NET.focusIdx !== targetIdx) return;
+          patchJobDetails();
+          highlightFocusedJobRow(hit.lane, hit.id);
+        });
+      } else {
+        patchJobDetails();
+        highlightFocusedJobRow(hit.lane, hit.id);
+      }
       return true;
     }
     const targetLane = lane || (tlJobsOf(D).find(x => x.id === id && !x.dep_ref)?.lane || "");
@@ -495,11 +505,15 @@ function focusJob(lane, id) {
   const o = new Set(SS.get("open", D.lanes.map(l => l.id))); o.add(j.lane); SS.set("open", [...o]);
   if (D.lanes.find(l => l.id === j.lane)?.done_lane) SS.set("dlaneOpen", true);
   SS.set("jobsOpen", true); render();
-  const row = document.getElementById("job-" + id);
-  if (row) {
-    for (let p = row.closest?.("details"); p; p = p.parentElement?.closest?.("details")) p.open = true;
-    row.classList.add("hl"); row.scrollIntoView({block: "center"}); pgTimeout(() => row.classList.remove("hl"), 2500);
-  }
+  const focusRow = () => {
+    const row = document.getElementById("job-" + id);
+    if (row) {
+      for (let p = row.closest?.("details"); p; p = p.parentElement?.closest?.("details")) p.open = true;
+      row.classList.add("hl"); row.scrollIntoView({block: "center"}); pgTimeout(() => row.classList.remove("hl"), 2500);
+    }
+  };
+  if (typeof V2_PG_ACTIVE !== "undefined" && V2_PG_ACTIVE) afterProjectV2Flush(focusRow);
+  else focusRow();
   return true;
 }
 window.focusJobDetail = focusJob;

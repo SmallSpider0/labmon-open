@@ -23,11 +23,9 @@ const t = (key: string, params?: Readonly<Record<string, unknown>>): string => {
 };
 
 onMounted(() => {
-  props.bridge.drawTimeline();
   props.bridge.onFlush();
 });
 onUpdated(() => {
-  props.bridge.drawTimeline();
   props.bridge.onFlush();
 });
 </script>

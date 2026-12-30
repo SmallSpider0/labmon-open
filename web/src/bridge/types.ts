@@ -780,7 +780,6 @@ export interface ProjectPageProps {
 export interface ProjectHostBridge {
   readonly t: TranslateFn;
   readonly lang: () => Language;
-  readonly drawTimeline: () => void;
   readonly morphHtml: (el: HTMLElement, html: string) => void;
   readonly onToggleDetails: (kind: "res" | "jobs" | "gdone" | "rgrp", open: boolean, key?: string) => void;
   readonly onFlush: () => void;

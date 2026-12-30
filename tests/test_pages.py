@@ -3250,5 +3250,65 @@ class HostMaintenancePageTest(LargeTest):
         css = (C.HERE / "overview.css").read_text(encoding="utf-8")
         self.assertIn("minmax(138px, max-content)", css)
 
+    def test_v2_project_r1_fixes_regression(self):
+        """PR #2113 R1 回归：合并每轮 Vue 时间线刷新为 1 次、首次挂载重绑资源观察器、缓存任务定位等 Vue 刷新后执行。"""
+        pj_data = S.project()
+        base_h = next(h for h in pj_data["hosts"] if not h.get("pool") and not h.get("returned"))
+        four_hosts = [{**base_h, "id": f"srv-r{i}", "label": f"srv-r{i}"} for i in range(4)]
+        pj_lite = {**pj_data, "hosts": four_hosts, "lite": True, "revisions": {"jobs": "rev1", "resources": "r1"}, "lite_meta": {"jobs_total": 1, "history_omitted": True}}
+        pj_html = C.render_offline("page.html", pj_data, title=pj_data["title"])
+        js = (
+            "const fs=require('fs'),vm=require('vm'),{mkCtx,run,ADMIN_ME}=require('./tests/pages/dom.js');\n"
+            "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.pg.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
+            "const mk=(data,extra={})=>{const P=mkCtx(m[1],data,{filename:'page.js',path:'/p/'+data.id+'/',me:{...ADMIN_ME,account:true,lang:'zh-CN',resolved_lang:'zh-CN'},...extra});\n"
+            "  P.loadV2=()=>{new vm.Script(fs.readFileSync('labmon/web_dist/v2-runtime.js','utf8'),{filename:'v2-runtime.js'}).runInContext(P);\n"
+            "    new vm.Script(fs.readFileSync('labmon/web_dist/v2-project.js','utf8'),{filename:'v2-project.js'}).runInContext(P);};\n"
+            "  return P;};\n"
+            "(async()=>{\n"
+            "  // 1) 首次挂载重绑资源可见性观察器到新 #tlbox\n"
+            "  const L=mk(inp.lite);\n"
+            "  const observed=[];\n"
+            "  L.IntersectionObserver=class{constructor(cb){this.cb=cb;}observe(el){observed.push(el);}disconnect(){}};\n"
+            "  run(L,'RES_STATE.ioEl={id:\"old-tlbox\"};RES_STATE.io={disconnect(){}};');\n"
+            "  L.loadV2();run(L,'render();');\n"
+            "  const rebound=run(L,'RES_STATE.ioEl===document.getElementById(\"tlbox\")&&RES_STATE.ioEl!==null');\n"
+            "  const obsRebound=observed.length>=1&&observed[observed.length-1]===L.document.getElementById('tlbox');\n"
+            "  // 2) 连续 5 轮 await render() 每轮只画 1 次时间线（而非 3 次）；同步连续 5 次仅合并为 1 次\n"
+            "  let tlDraws=0;const origDraw=L.drawTimeline;L.drawTimeline=()=>{tlDraws++;return origDraw();};\n"
+            "  for(let i=0;i<5;i++){run(L,'NOW+='+(i+1)+';render();');await Promise.resolve();await Promise.resolve();}\n"
+            "  const draws5Async=tlDraws;\n"
+            "  tlDraws=0;\n"
+            "  run(L,'for(let i=0;i<5;i++){NOW+=1;render();}');\n"
+            "  await Promise.resolve();await Promise.resolve();\n"
+            "  const draws5Sync=tlDraws;\n"
+            "  // 3) 收起态点击缓存页任务后，等待 Vue 创建 #jdet-body 再补丁并高亮目标行\n"
+            "  let hiCalled=false,scrolled=false;\n"
+            "  const origGet=L.document.getElementById.bind(L.document);\n"
+            "  L.focusHit=inp.job;\n"
+            "  run(L,'SS.set(\"jobsOpen\",false);JDET_NET.loaded=true;JDET_NET.jobsRev=\"rev1\";JDET_NET.items=[focusHit];JDET_NET.total=1;JDET_NET.offset=0;render();');\n"
+            "  await Promise.resolve();await Promise.resolve();\n"
+            "  const origPatch=L.patchJobDetails,origHi=L.highlightFocusedJobRow;\n"
+            "  let patchSawBody=false;\n"
+            "  L.patchJobDetails=()=>{patchSawBody=!!origGet('jdet-body');return origPatch();};\n"
+            "  L.highlightFocusedJobRow=(lane,id)=>{hiCalled=lane===inp.job.lane&&id===inp.job.id&&!!origGet('jdet-body');scrolled=true;return origHi(lane,id);};\n"
+            "  run(L,'focusJob(focusHit.lane,focusHit.id);');\n"
+            "  const syncHiBeforeFlush=hiCalled;\n"
+            "  await Promise.resolve();await Promise.resolve();\n"
+            "  console.log(JSON.stringify({rebound,obsRebound,draws5Async,draws5Sync,syncHiBeforeFlush,patchSawBody,hiCalled,scrolled}));\n"
+            "})().catch(e=>{console.error(e);process.exit(1);});\n"
+        )
+        job = next(j for j in pj_data["jobs"] if not j.get("dep_ref"))
+        p = self._run_maint_node(js, {"pg": pj_html, "lite": pj_lite, "job": job})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout.strip())
+        self.assertTrue(res["rebound"], res)
+        self.assertTrue(res["obsRebound"], res)
+        self.assertEqual(res["draws5Async"], 5, res)
+        self.assertEqual(res["draws5Sync"], 1, res)
+        self.assertFalse(res["syncHiBeforeFlush"], res)
+        self.assertTrue(res["patchSawBody"], res)
+        self.assertTrue(res["hiCalled"], res)
+        self.assertTrue(res["scrolled"], res)
+
 if __name__ == "__main__":
     unittest.main()
