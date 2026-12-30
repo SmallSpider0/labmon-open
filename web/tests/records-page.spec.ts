@@ -549,6 +549,8 @@ describe("RecordsPage migrated ledger cases", () => {
 
     const inp = w.find("#lgq");
     await inp.setValue("oom");
+    await inp.trigger("keydown", { key: "Enter", isComposing: true });
+    expect(navSpy).not.toHaveBeenCalled();
     await inp.trigger("keydown", { key: "Enter" });
     expect(navSpy).toHaveBeenCalledWith("#/log?cat=notify&q=oom");
     await inp.trigger("keydown", { key: "Escape" });

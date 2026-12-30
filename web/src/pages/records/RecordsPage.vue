@@ -258,7 +258,7 @@ function onSearchInput(ev: Event): void {
 }
 
 function onSearchKey(ev: KeyboardEvent): void {
-  if (ev.key === "Enter") { ev.preventDefault(); applyPatch({ q: qText.value.trim() }); }
+  if (ev.key === "Enter" && !ev.isComposing) { ev.preventDefault(); applyPatch({ q: qText.value.trim() }); }
   else if (ev.key === "Escape" && qText.value) { ev.preventDefault(); qText.value = ""; applyPatch({ q: "" }); }
 }
 

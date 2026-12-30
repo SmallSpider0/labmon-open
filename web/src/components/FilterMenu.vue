@@ -82,7 +82,7 @@ function onPanelKey(ev: KeyboardEvent): void {
     closeMenu(true);
     return;
   }
-  if (ev.key === "Enter" && target === searchRef.value) {
+  if (ev.key === "Enter" && !ev.isComposing && target === searchRef.value) {
     const first = visibleOptions.value.find((it) => !it.disabled);
     if (first) {
       ev.preventDefault();

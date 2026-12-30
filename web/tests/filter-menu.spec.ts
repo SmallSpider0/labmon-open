@@ -98,6 +98,11 @@ describe("FilterMenu", () => {
     await search.setValue("node-2");
     await nextTick();
     expect(onFitPops.mock.calls.length).toBeGreaterThanOrEqual(2);
+    onSelect.mockClear();
+    onClose.mockClear();
+    await search.trigger("keydown", { key: "Enter", isComposing: true });
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
     await search.trigger("keydown", { key: "Enter" });
     expect(onSelect).toHaveBeenCalledWith("opt-2");
     expect(onClose).toHaveBeenCalledWith(true);
