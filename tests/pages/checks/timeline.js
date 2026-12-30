@@ -826,9 +826,11 @@ module.exports = function register(ctx) {
       {p: "proj-a", n: "A_old", lane: "q", t0: oldEnd - 1800, t1: oldEnd, g: [0], st: "done"},
       {p: "proj-a", n: "A_fail", lane: "q", t0: oldEnd - 1800, t1: oldEnd, g: [0], st: "failed"},
       {p: "proj-a", n: "A_stop", lane: "q", t0: oldEnd - 1800, t1: oldEnd, g: [0], st: "stop"},
+      {p: "proj-a", n: "A_over", lane: "q", t0: now - 3600, t1: now + 60, g: [0], st: "run", est_kind: "overrun"},
       {p: "proj-a", n: "B_hist", lane: "q", t0: now + 600, t1: now + 2400, g: [0], st: "plan", pool_plan: true, wait: [["proj-a", "A_old"]]},
       {p: "proj-a", n: "B_fail", lane: "q", t0: now + 2400, t1: now + 3600, g: [0], st: "plan", pool_plan: true, wait: [["proj-a", "A_fail"]]},
       {p: "proj-a", n: "B_stop", lane: "q", t0: now + 3600, t1: now + 4800, g: [0], st: "plan", pool_plan: true, wait: [["proj-a", "A_stop"]]},
+      {p: "proj-a", n: "B_over", lane: "q", t0: now + 4800, t1: now + 6000, g: [0], st: "plan", pool_plan: true, wait: [["proj-a", "A_over"]]},
     ];
     const C1 = ovCtx(D1, RR, "#/");
     run(C1, "render(true); drawTimeline()");
@@ -836,7 +838,8 @@ module.exports = function register(ctx) {
     has(svg1, "等 A_old 跑完才轮到", "仅存在 done 历史行时必须回退通用等待文案");
     has(svg1, "等 A_fail 跑完才轮到", "仅存在 failed 历史行时必须回退通用等待文案");
     has(svg1, "等 A_stop 跑完才轮到", "仅存在 stop 历史行时必须回退通用等待文案");
-    ok(!svg1.includes("解锁"), "历史终态记录不得展示预计解锁时间");
+    has(svg1, "等 A_over 跑完才轮到", "上游 overrun 绘图兜底终点时必须回退通用等待文案");
+    ok(!svg1.includes("解锁"), "历史终态记录与 overrun 兜底终点均不得展示预计解锁时间");
     // occItemEq 必须识别 wait 与 3 元素 any 差异
     ok(run(C, 'occItemEq({st:"plan",p:"a",n:"b",wait:[["a","u"]]}, {st:"plan",p:"a",n:"b",wait:[["a","u"]]}) === true'), "相同 wait 应相等");
     ok(run(C, 'occItemEq({st:"plan",p:"a",n:"b",wait:[["a","u"]]}, {st:"plan",p:"a",n:"b",wait:[["a","u","any"]]}) === false'), "不同长度 wait 项不得误判相等");
