@@ -155,7 +155,7 @@ class ForecastKeyStabilizeTest(UnitBase, SmallTest):
         self.assertEqual(self.w.plan["t"], self.now + 80)
 
     def test_peer_run_clocks_are_sampled_once_for_key_and_events(self):
-        from labmon.worker import forecast_input as inputs, forecast_base as base
+        from labmon.worker.forecast import keys as inputs, base
         step = base.ETA_PLAN_STEP_S
         clock = dict(equiv_run_s=50, mono_elapsed=60, natural_t1=100 * step - 1,
                      timeout_min=60, pool_max_job_min=40, overrun_at=2500)
@@ -378,4 +378,5 @@ class ForecastDiagTest(UnitBase, SmallTest):
                    job(3, 10, [1, 0], host="host-a"), job(4, 5, [2], run=True), job(6, 1, [0]))
         drift = self.m.forecast._plan_drift(old, new, "host-a")
         self.assertEqual(drift, dict(jobs=5, common_jobs=4, moved_host=1, moved_gpu=1, time_only=1,
+                                     max_dt0_s=20, max_dt1_s=20, order_flips=0, tail_churn=2,
                                      first_diverge={"index": 2, "kind": "time_only"}))

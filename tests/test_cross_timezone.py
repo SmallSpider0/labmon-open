@@ -491,7 +491,7 @@ class Py38PurityGuardTest(SmallTest):
     """Python 3.8 AST 与零本包依赖静态守门（worker/* 与 probe.py）。"""
 
     def test_worker_and_probe_py38_ast_and_no_labmon_imports(self):
-        targets = sorted((REPO / "labmon" / "worker").glob("*.py")) + [PROBE_PY]
+        targets = sorted((REPO / "labmon" / "worker").rglob("*.py")) + [PROBE_PY]
         for path in targets:
             src = path.read_text(encoding="utf-8")
             tree = ast.parse(src, filename=str(path), feature_version=(3, 8))

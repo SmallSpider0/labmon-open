@@ -6,11 +6,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from . import deps as _DP
-from . import pure as _P
-from . import queue as _Q
-from . import runtime as _RT
-from .forecast_base import _check_budget
+from .. import deps as _DP
+from .. import pure as _P
+from .. import queue as _Q
+from .. import runtime as _RT
+from .base import _check_budget
 
 
 FORECAST_FRONTIER = os.getenv("LABMON_FORECAST_FRONTIER", "1").strip().lower() not in ("0", "false", "off")

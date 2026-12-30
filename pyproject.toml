@@ -15,7 +15,7 @@ dependencies = []
 labmon = "labmon.__main__:main"
 
 [tool.setuptools]
-packages = ["labmon", "labmon.domain", "labmon.worker", "labmon.colab_pool"]
+packages = ["labmon", "labmon.domain", "labmon.worker", "labmon.worker.forecast", "labmon.worker.forecast.pool", "labmon.worker.forecast.solvers", "labmon.colab_pool"]
 
 [tool.setuptools.package-data]
 labmon = ["page.html", "overview.html", "login.html", "*.css", "*.js", "overview_js/*.js", "page_js/*.js", "web_dist/*.js", "web_dist/manifest.json", "locales/*/*.json", "locales/glossary.toml", "types/*.d.ts", "data_root_readme.md", "labmon_worker.py", "fleet_probe.sh", "fleet_guard.sh", "ka.sh"]

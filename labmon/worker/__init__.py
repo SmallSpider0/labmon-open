@@ -17,7 +17,8 @@ from . import keepalive
 from . import deps
 from . import sched
 from . import forecast
-from . import forecast_base, forecast_rate, forecast_room, forecast_engine, forecast_pool, forecast_input, forecast_result
+# fit 与 migrate 仍按旧名导入，绑定同一对象，避免再次执行模块。
+sys.modules[__name__ + ".forecast_room"] = forecast.room
 from . import core
 from . import fit
 from . import cli
@@ -66,8 +67,16 @@ class _Facade(types.ModuleType):
 
 
 # 推演各层用显式导入。通过旧入口替换时钟、开关或函数时，同步所有引用该名字的层。
-_forecast_parts = (forecast_base, forecast_rate, forecast_room, forecast_engine, forecast_pool,
-                   forecast_input, forecast_result)
+_forecast_parts = tuple(mod for name, mod in tuple(sys.modules.items())
+                        if name.startswith(forecast.__name__ + "."))
+# 兼容历史测试对私有辅助函数和常量的补丁，不对外导出求解器实现。
+for _part in _forecast_parts:
+    for _name, _value in vars(_part).items():
+        if _name.isupper() or (_name.startswith("_") and getattr(_value, "__module__", None) == _part.__name__):
+            vars(forecast).setdefault(_name, _value)
+for _name in ("FORECAST_FRONTIER", "FORECAST_WAKE_INDEX"):
+    _OWNER[_name] = (forecast,)
+    globals()[_name] = getattr(forecast, _name)
 forecast._OWNER = {name: tuple(part for part in _forecast_parts if name in vars(part))
                    for name in vars(forecast) if not name.startswith("__")}
 forecast.__class__ = _Facade

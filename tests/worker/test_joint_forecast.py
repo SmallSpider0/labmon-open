@@ -2,7 +2,8 @@
 import time
 
 from labmon import plan_view, worker
-from labmon.worker import forecast_input, forecast_pool, sched
+from labmon.worker import sched
+from labmon.worker.forecast import input as forecast_input, pool as forecast_pool
 from tests.fixtures import usage_row
 from tests.worker.helpers import UnitBase
 from tests.sizes import LargeTest, MediumTest, SmallTest

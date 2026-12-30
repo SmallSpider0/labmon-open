@@ -219,7 +219,7 @@ class RocmWorkerTest(SmallTest):
         self.w.sample([])
         view = W.shared_room(W.sim_snapshot(self.w.snapshot({}), None), [], NOW)
         st = dict(shared_room=view, gpu_procs_ok=False)
-        peer = W.forecast_room.peer_room(st)
+        peer = W.forecast.room.peer_room(st)
         self.assertTrue(peer["gpu_blocked"])
         self.assertNotIn("gpu_blocked", view)
         self.assertIsNone(W.place(_spec(), W._RoomHost(peer).S, NOW)[0])
@@ -233,7 +233,7 @@ class RocmWorkerTest(SmallTest):
             with self.subTest(flags=flags):
                 peer = dict(st, **flags)
                 self.assertEqual(pool._free_gpu_count(peer), 0 if blocked else 2)
-                for state in (W.fit_snapshot(peer), W._RoomHost(W.forecast_room.peer_room(peer)).S):
+                for state in (W.fit_snapshot(peer), W._RoomHost(W.forecast.room.peer_room(peer)).S):
                     self.assertEqual(state["gpu_blocked"], blocked)
                     self.assertEqual(W.place(_spec(), state, NOW)[0] is None, blocked)
 

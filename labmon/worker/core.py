@@ -26,8 +26,7 @@ from . import keepalive as _K
 from . import deps as _DP
 from . import sched as _S
 from . import forecast as _FC
-from .forecast_rate import live_backfill
-from . import plan_view as _PV
+from .forecast.rate import live_backfill
 from . import cli as _CLI
 
 
@@ -176,7 +175,6 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.gang_local = {}                  # 本机清单里还会跑的成员 {(项目, 任务): {key, gang, n, root, queue}}（list_state，含在跑的）
         self.gctx, self.gsim = {}, {}         # 本机有成员的组此刻怎样（gang_sync 每轮建）与给 place、推演的那份 {(项目, 组名): {at, local}}
         self.gang_hold = {}                   # 请求 key → 成员留着的资源 {key, gang, name, x, cards, until, t, seen, job}（place 记，gang_commit 一起放行）
-        self.gang_eta = {}                    # (请求 key, 任务) → 推演里这个成员最早何时放得下（forecast；写进 gang.json 给同伴）
         self.gpeer = {}                       # 主机 → 那台的 gang.json（gang_sync 读；读不到、写到一半的沿用上次的）
         self.gang_ends = []                   # 本机成员跑完、停下的记录（gang.json 里留 GANG_KEEP_S；load_prev 读回）
         self.gang_miss = {}                   # (项目, 组名) → 凑不齐的起算时刻（gang_block：满 DEP_MISS_S 才报找不到）
@@ -209,11 +207,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.durk, self.durk_v = {}, None                     # (项目, 任务, 清单估时, tag, 清单 root, queue, 在跑同类的总长, 水印视图, 同卡任务数 k) → (索引编号, 用到的组, 版本, duration 的结果)（dur_k）
         self.durs_dep = (set(), set())                        # 上一次 queue_durs 用到的历史组（duration 的、estimate 的）：缓存键按它们的版本（#612）
         self.qest = {}                        # 队列 key → {任务: 资源估计（estimate）}（queue_durs 与预计时长一起算）
-        self.plan_meta, self.plan_index, self.plan_peers = None, [], {}
-        self.forecast_diag = None  # 最近一次推演诊断，独立于可复用的计划
-        self.plan, self.plan_key, self._plan_anchors = {"t": 0, "lanes": []}, None, None   # 推演结果（forecast）、缓存键与防抖锚点
-        self.starts = {}                      # (请求 key, 任务) → 推演里预计何时开始（forecast 算，写进等待列表）
-        self.ends = {}                        # (项目, 任务) → 预计结束（forecast 汇的，依赖查它，见 dep_end）
+        self._forecast_runtime = _FC.ForecastRuntime()
         self.dep_idx, self.dead = {}, set()   # 各任务的状态 {(项目, 任务): pending|done|failed|stale}（dep_state）、其中可触发 afterany 的失败集
         self.dead_deps, self._dead_deps_now, self._slot_deps = {}, None, {}   # 固有不可自愈死依赖传递闭包（#870，deps.dead_dep_closure）
         self._cycle_nodes, self._dep_in_lanes, self._lane_dep_edges = set(), set(), {}   # 本轮固有环、车道任务集与显式依赖边集（dep_block 无环快速路径）
@@ -238,8 +232,6 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.bad_reg = set()                  # 坏了的登记文件（registry 跳过，只记一次事件）
         self.reg_cache = {}                   # 本机登记文件 {路径: (fsig, st_mtime, reg 或 Exception)}：未变时不重读 JSON
         self.shared_cache = {}                # 本池共享登记目录的同样缓存（#581）
-        self.shq = {}                         # 共享清单的积压推演（forecast 写，#581、#671 PR2）{队列 key: {take 本机领不领, next 本机最早何时能接一行, fc 是不是本机推这个池的积压, fch 推积压的那台, pool, project, pk 清单路径键, more 窗口占满时本机还能再放几行（PR3）}}
-        self.shv = None                       # 本机给积压推演机的容量快照（forecast.shared_room，状态 shared_room）
         self.unsettled = {}                   # 共享清单收尾时清单锁不上、还没提交的结果 {(队列 key, 任务, attempt 或 PID): {j, marks, gang, done, mins, rec}}：drain_unsettled 每轮重试
         self.reg_idle = {}                    # 空置计时与休眠态 {队列 key: {since, sig, sleep}}（#164；重启经 load_prev 找回）
         self.sleep_marks = {}                 # 休眠队列的标记快照 {队列 key: {任务名: done|failed}}（转休眠时记，list_state 零 I/O 合入）
@@ -3788,11 +3780,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             "reg_idle": {k: {"since": round(v["since"]), "sig": list(v["sig"]) if v.get("sig") else None,
                              "rsig": list(v["rsig"]) if v.get("rsig") else None, "sleep": bool(v.get("sleep"))}
                          for k, v in sorted(self.reg_idle.items())},   # 跑空登记的空置起点与休眠签名（#164；重启接管时找回）
-            **({"forecast_diag": self.forecast_diag} if self.forecast_diag else {}),
-            "plan_meta": _PV.status_meta(self),
-            **({"plan_peers": self.plan_peers} if self.plan_peers else {}),
-            **({"plan_index": self.plan_index} if self.plan_index else {}),
-            "plan": _FC.status_plan(self),                    # 推演（forecast）：各队列与单元每个任务的预计开始、结束、用哪几张卡
+            **self._forecast_runtime.status(self),
             "todo": self.todo,                    # 还会跑的任务（list_state）：别的主机的依赖按它认谁还会跑、排在谁后面
             # 依赖等的、哪里都找不到的任务与起算时刻（dep_block；接管时找回，取整往前不往后）；只写本机直连依赖自己计的，同伴转来的远端多跳缺失不写（dep_state，#870 防回声）
             "dep_miss": [[p, n, int(t)] for (p, n), t in sorted(self.dep_miss.items()) if (p, n) not in self.dep_miss_far],

@@ -268,6 +268,63 @@ def _write_atomic(path: str, text: str, mode: Optional[int] = None) -> None:
     os.replace(tmp, path)
 
 
+def _install_tree(stage, home, names, replace=os.replace):
+    """只替换清单中的源码，入口最后发布。移走旧源码和缓存，出错恢复原版。"""
+    import shutil
+    from pathlib import Path
+
+    def retire_cache(retired):
+        # 同盘旧进程仍可能写缓存，先隔离再回收。只尝试回收退役模块的空目录。
+        for i, path in enumerate(package.rglob("__pycache__")):
+            try:
+                path.rename(backup / ("cache%d" % i))
+            except OSError:
+                pass
+        for path in sorted({target / p.parent for p in retired}, reverse=True):
+            if path != package:
+                try:
+                    path.rmdir()
+                except OSError:
+                    pass
+
+    source, target = Path(stage), Path(home)
+    package = target / "worker"
+    files = sorted(p.relative_to(source) for p in (source / "worker").rglob("*.py"))
+    if {p.relative_to("worker").as_posix() for p in files} != set(names):
+        raise ValueError("worker 包清单不完整")
+    obsolete = {p.relative_to(target) for p in package.rglob("*.py")} - set(files) if files else set()
+    files.extend(Path(n) for n in ("ka.sh", "probe.py", "labmon_agent.py", "labmon_worker.py")
+                 if (source / n).is_file())
+    backup = source / ".previous"
+    backup.mkdir()
+    changed = []
+    try:
+        (target / ".zipapp_sha").unlink(missing_ok=True)
+        for rel in files[:-1] + sorted(obsolete) + files[-1:]:
+            dst, prev = target / rel, backup / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.is_file():
+                prev.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.link(dst, prev)
+                except OSError:
+                    shutil.copy2(dst, prev)
+            if rel in obsolete:
+                dst.unlink()
+            else:
+                replace(str(source / rel), str(dst))
+            changed.append((prev, dst))
+    except OSError:
+        for prev, dst in reversed(changed):
+            if prev.exists():
+                replace(str(prev), str(dst))
+            else:
+                dst.unlink()
+        retire_cache(files)
+        raise
+    retire_cache(obsolete)
+
+
 def _atomic_replace(src: str, dst: str, worker_home: Optional[str] = None) -> None:
     """跨平台原子替换：优先复用唯一实现 worker.osutil.atomic_replace，独立单文件时做同口径 Windows 退避重试。"""
     osutil = _load_worker_osutil(worker_home)
@@ -643,6 +700,8 @@ class _HttpClient:
                 "Authorization": "Bearer " + tok,
                 "Accept": "application/json",
             }
+            if path == "/api/agent/bundle":
+                headers["X-Labmon-Worker-Tree"] = "1"
             data = None
             if raw_bytes is not None:
                 headers["Content-Type"] = "application/json"
@@ -927,26 +986,6 @@ class LabmonAgent:
                         return False, "bundle 包含非法路径：%s" % member.name
                 tf.extractall(tmp_dir)
             pkg_names = data.get("pkg_names") or []
-            if pkg_names:
-                wdir = os.path.join(wh, "worker")
-                os.makedirs(wdir, exist_ok=True)
-                src_wdir = os.path.join(tmp_dir, "worker")
-                if os.path.isdir(src_wdir):
-                    for fn in os.listdir(src_wdir):
-                        if fn.endswith(".py"):
-                            _atomic_replace(os.path.join(src_wdir, fn), os.path.join(wdir, fn), worker_home=wh)
-                keep = set(pkg_names)
-                for fn in os.listdir(wdir):
-                    if fn.endswith(".py") and fn not in keep:
-                        try:
-                            os.unlink(os.path.join(wdir, fn))
-                        except OSError:
-                            pass
-                # 旧缓存随本次临时目录回收，不递归删除其他进程仍在写的目录。
-                try:
-                    os.rename(os.path.join(wdir, "__pycache__"), os.path.join(tmp_dir, "__pycache__"))
-                except OSError:
-                    pass
             for fname in ("ka.sh", "labmon_worker.py"):
                 src = os.path.join(tmp_dir, fname)
                 if os.path.isfile(src):
@@ -954,7 +993,6 @@ class LabmonAgent:
                         os.chmod(src, 0o755)
                     except OSError:
                         pass
-                    _atomic_replace(src, os.path.join(wh, fname), worker_home=wh)
             if isinstance(data.get("probe_py"), str) and data["probe_py"]:
                 probe_tmp = os.path.join(tmp_dir, "probe.py")
                 with open(probe_tmp, "w", encoding="utf-8") as fh:
@@ -963,7 +1001,7 @@ class LabmonAgent:
                     os.chmod(probe_tmp, 0o644)
                 except OSError:
                     pass
-                _atomic_replace(probe_tmp, ppath, worker_home=wh)
+            _install_tree(tmp_dir, wh, pkg_names, lambda a, b: _atomic_replace(a, b, worker_home=wh))
             if data.get("sha256"):
                 self._save_bundle_sha(str(data["sha256"]), worker_home=wh)
             return True, "已更新 worker 代码包"

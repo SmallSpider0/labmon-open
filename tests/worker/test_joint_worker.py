@@ -168,7 +168,7 @@ class JointWorkerTest(JointWorkers, LargeTest):
         self.assertEqual(json.loads((self.st / "attempts.json").read_text()), {"one": 1})
         cur, = self.m.read_current(self.q["state"])
         self.assertEqual(cur[1], 0)
-        from labmon.worker import forecast_input
+        from labmon.worker.forecast import input as forecast_input
         bindings = {}
         self.assertEqual(forecast_input._claim_input(self.q, bindings), [cur])
         self.assertEqual(bindings[self.q["key"]]["run_pools"]["one"], "A" if cur[3] == self.a.host else "B")

@@ -269,7 +269,7 @@ class JointLimitTest(joint.JointWorkers, LargeTest):
         r, e, x = fh.req(self.q, "item", "true # gpus=0 est_min=1 tag=x", "demo")
         self.assertEqual(x["admit_min"], 50)
         self.assertEqual(fh.open(r, e, x, self.now)[1], S.WHY["job_too_long"][1])
-        self.assertFalse(self.m.forecast_room.peer_room(dict(st, job_limit_revision="stale")))
+        self.assertFalse(self.m.forecast.room.peer_room(dict(st, job_limit_revision="stale")))
 
     def test_locked_ops(self):
         self.register("long|true # gpus=0 est_min=90", pools=["A", "B"])

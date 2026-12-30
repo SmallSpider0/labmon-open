@@ -97,7 +97,7 @@ class ForecastInputTest(UnitBase, SmallTest):
         for offset, queues in ((0, [self.q]), (1, [self.q]), (self.m.FORECAST_EVERY, [])):
             self.w.forecast(queues, [], {}, self.now + offset, self.pol)
             self.assertNotIn("blin", vars(self.w))
-            self.assertFalse(any(isinstance(v, self.m.forecast_input._BacklogInputs) for v in vars(self.w).values()))
+            self.assertFalse(any(isinstance(v, self.m.forecast.input._BacklogInputs) for v in vars(self.w).values()))
         self.assertFalse(self.w.plan["lanes"])
 
     def _mixed_input(self):
@@ -121,8 +121,8 @@ class ForecastInputTest(UnitBase, SmallTest):
         data = self._mixed_input()
         run = self.fc._ForecastRun(data)
         marks = {}
-        with mock.patch.object(self.m.forecast_result, "simulate", wraps=self.m.simulate) as single, \
-                mock.patch.object(self.m.forecast_result, "backlog_sched", wraps=self.m.backlog_sched) as multi, \
+        with mock.patch.object(self.m.forecast.passes, "simulate", wraps=self.m.simulate) as single, \
+                mock.patch.object(self.m.forecast.passes, "backlog_sched", wraps=self.m.backlog_sched) as multi, \
                 mock.patch.object(run, "_calc_eta_hi", wraps=run._calc_eta_hi) as upper:
             result = run.forecast(data, marks)
             sim, bl = upper.call_args.args[:2]
@@ -189,11 +189,11 @@ class ForecastInputTest(UnitBase, SmallTest):
             run.forecast(data, {})
         sim, bl, _, over, *rest = upper.call_args.args
         budget = self.m.FORECAST_BUDGET_S
-        with mock.patch.object(self.m.forecast_result, "simulate", wraps=self.m.simulate) as single, \
-                mock.patch.object(self.m.forecast_result, "backlog_sched", wraps=self.m.backlog_sched) as multi:
+        with mock.patch.object(self.m.forecast.passes, "simulate", wraps=self.m.simulate) as single, \
+                mock.patch.object(self.m.forecast.passes, "backlog_sched", wraps=self.m.backlog_sched) as multi:
             self.assertEqual(run._calc_eta_hi(sim, bl, time.monotonic() - budget, over, *rest), {})
             single.assert_not_called()
-            with mock.patch.object(self.m.forecast_result, "_time") as clock:
+            with mock.patch.object(self.m.forecast.passes, "_time") as clock:
                 clock.monotonic.side_effect = [budget * 0.5, budget * 0.75, budget * 0.75]
                 run._calc_eta_hi(sim, bl, 0, over, *rest)
             single.assert_called_once()
@@ -503,7 +503,7 @@ class SimulateTest(MediumTest):
             self.assertEqual(plan_view.mode(st["plan"]["lanes"][0]["jobs"][0]), expected)
 
     def test_real_backfill_reselects_without_mutating_jobs(self):
-        from labmon.worker import forecast_rate as rate
+        from labmon.worker.forecast import rate
         live = dict(self.ran("r", "live", 10, 1000), util=60, _ps_cr=1)
         x = dict(self.job("short", dur=2, vram=1, util=60, c_ref=1), key="s", project="p", allowed=None)
         t = self.now
@@ -539,7 +539,8 @@ class SimulateTest(MediumTest):
         w.launch.assert_called_once_with(job, snap["cards"])
 
     def test_room_timeout_and_idle_mask(self):
-        from labmon.worker import forecast_rate, pure
+        from labmon.worker import pure
+        from labmon.worker.forecast import rate as forecast_rate
         x = dict(self.ran("x", "timed", 10, 1000), timeout_min=3, mono_elapsed=60, pool_max_job_min=2)
         y = dict(self.ran("y", "other", 10, 1000), gpus=["A", "B"], ngpu=2)
         snap = self.snap([(0, "A", 40000), (1, "B", 40000)], [x, y])
@@ -2719,14 +2720,14 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase, SmallTest):
         bl_l = [{"key": "q_sh", "project": "pa", "par": 2, "since": now, "run": [("h_peer", "r_peer", now + 7200, 1.0)],
                  "hosts": ["h_peer"], "jobs": [self._job("j1", 30.0, vram=10.0)]}]
         v_peer = self.m.shared_room(sb, [], now, nrun=0, ext_reg=[int(now + 1800), [[0, 48000.0, 10000.0, 0]], 0.0, 0.0, 0])
-        bl = self.m.forecast_input._BacklogInputs(bl_l, {"h_peer": v_peer})
+        bl = self.m.forecast.input._BacklogInputs(bl_l, {"h_peer": v_peer})
         out_sh = [{"key": "q_sh", "lane": "q_sh", "project": "pa", "name": "j1", "t0": now, "t1": now + 1800, "gpus": ["G0"]}]
-        sim = self.m.forecast_input._SimInputs(now, sb, [], set(), pol=self.m.POLICY)
+        sim = self.m.forecast.input._SimInputs(now, sb, [], set(), pol=self.m.POLICY)
         t_go = self.m.forecast._time.monotonic()
         self.assertEqual(w._calc_eta_hi(sim, bl, t_go, False, {}, {}, sb, out_sh, {}, set()), {})
         # 同伴无估时 t1=None 也不误落 bt + dw 兜底
         bl_unk = [dict(bl_l[0], run=[("h_peer", "r_unk", None, 1.0)])]
-        bl = self.m.forecast_input._BacklogInputs(bl_unk, {"h_peer": v_peer})
+        bl = self.m.forecast.input._BacklogInputs(bl_unk, {"h_peer": v_peer})
         self.assertEqual(w._calc_eta_hi(sim, bl, t_go, False, {}, {}, sb, out_sh, {}, set()), {})
 
     def test_p2a_ext_reg_soft_quotas_ram_cpu_vram_and_dep_hi_recalc(self):
@@ -2796,7 +2797,7 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase, SmallTest):
         bo, _ = self.m.backlog_sched(now, bl_l, {"h_peer": peer_v})
         base_end = max(e["t1"] for e in bo)
         sb_loc = self.m.sim_snapshot(w.snapshot({}, now=now), None)
-        inputs = self.m.forecast_input
+        inputs = self.m.forecast.input
         bl = inputs._BacklogInputs(bl_l, {"h_peer": peer_v})
         sim = inputs._SimInputs(now, sb_loc, [], set(), pol=self.m.POLICY, use={}, dead=set(),
                                 peer_runs=(), peer_wait=set(), dead_deps=set(), gangs={})

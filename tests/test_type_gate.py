@@ -158,6 +158,30 @@ class TypeGateSmallTest(SmallTest):
             with mock.patch.object(TG, "resolve_base", return_value=None):
                 self.assertEqual(TG.baseline_errors(root, previous, cfg, "missing"), [])
 
+    def test_package_move_preserves_only_identical_function_budget(self):
+        old = {"m.py", "m_part.py"}
+        new = {"m/__init__.py", "m/part.py"}
+        before = {"m.py": "def f(): return 1", "m_part.py": "class A:\n    def g(self): return 2"}
+        fp = ("m_part.py", "A.g", "rule", '属性缺失 "A*"')
+        target = ("m/part.py", "B.g", "rule", '属性缺失 "B*"')
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(
+                TG, "base_text", side_effect=lambda r, b, p: before[p]):
+            root = Path(td)
+            (root / "m").mkdir()
+            (root / "m/__init__.py").write_text(before["m.py"])
+            moved = root / "m/part.py"
+            moved.write_text(before["m_part.py"].replace("class A", "class B"))
+            budget = Counter({fp: 1})
+            self.assertEqual(TG._package_moves(root, "base", old, new, budget), set())
+            self.assertEqual(budget, Counter({target: 1}))
+            self.assertEqual(TG._package_moves(root, "base", old, new - {"m/part.py"}, budget), old)
+            budget = Counter({fp: 1})
+            moved.write_text(before["m_part.py"].replace("return 2", "return 3"))
+            TG._package_moves(root, "base", old, new, budget)
+            self.assertEqual(budget, Counter({fp: 1}))
+            moved.write_text("")
+            self.assertEqual(TG._package_moves(root, "base", old, new, budget), old)
+
     def test_native_tsc_uses_cpu_slot_only_for_pinned_package(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

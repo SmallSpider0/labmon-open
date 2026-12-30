@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from labmon import config, worker
 from labmon.worker import common, pure, runtime, sched
-from labmon.worker.forecast_result import ForecastMixin
+from labmon.worker.forecast import ForecastMixin
 from tests.sizes import MediumTest, SmallTest
 from tests.worker.helpers import UnitBase, running_entry
 from tests.worker.test_backlog import T, row, view

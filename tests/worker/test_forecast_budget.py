@@ -5,7 +5,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from labmon import worker
-from labmon.worker import forecast as fc, forecast_input, forecast_room, pure, sched
+from labmon.worker import forecast as fc, pure, sched
+from labmon.worker.forecast import input as forecast_input, room as forecast_room
 from tests.sizes import LargeTest, MediumTest, SmallTest
 from tests.worker.helpers import UnitBase, running_entry
 from tests.worker.test_backlog import T, row, view
@@ -332,7 +333,7 @@ class ForecastBudgetTest(UnitBase, MediumTest):
 
     def test_changed_input_probes_each_snapshot_once(self):
         self.publish(0)
-        module = self.m.forecast_input
+        module = self.m.forecast.keys
         with patch.object(module, "_fit_key", wraps=module._fit_key) as probe:
             self.pol["cap"] += 10
             diag = self.publish(10)
@@ -351,7 +352,7 @@ class ForecastBudgetTest(UnitBase, MediumTest):
         job = running_entry("busy", "other", ["GPU-a"], key="live", t0=self.now, excl="gpu", est_min=15)
         w.running["live"] = dict(job, deps=["prior"])
         w.dep_idx["other", "prior"] = "done"
-        with patch.object(m.forecast_result, "backlog_next", wraps=m.backlog_next) as probe:
+        with patch.object(m.forecast.passes, "backlog_next", wraps=m.backlog_next) as probe:
             diag = self.publish(0)
             self.assertEqual((diag["input_jobs"], diag["launched"], diag["passes"]), (0, 0, 2))
             self.assertEqual(probe.call_count, 1)

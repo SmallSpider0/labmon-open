@@ -3,8 +3,9 @@ import random
 import time
 from unittest.mock import patch
 
-from labmon.worker import common, deps, forecast as fc, forecast_engine, forecast_input, forecast_frontier, pure
-from labmon.worker import forecast_wake as wake
+from labmon.worker import common, deps, forecast as fc, pure
+from labmon.worker.forecast import engine as forecast_engine, input as forecast_input, frontier as forecast_frontier
+from labmon.worker.forecast import wake as wake
 from tests.sizes import LargeTest, MediumTest, SmallTest
 from tests.worker.test_backlog import T, row, view
 from tests.worker.test_forecast_budget import backlog_input, machine, NOW

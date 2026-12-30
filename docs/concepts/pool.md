@@ -79,11 +79,11 @@
 `forecast_rate.live_backfill` 用真实快照副本复核拼卡，和推演共用 `_cut_bar_retry`。看板短窗由 `worker.plan_view` 比对运行身份、策略和半开占用区间。私有车道回传和看板共用 `pure.run_fields` 转换时长风险时刻。
 
 - **按行找落点**。`pool.limit_context` 从已授权候选中筛出在线且策略就绪的主机，`joint_capacity` 在同一台上同时检查卡数、显存和时长。扩池按待跑行保留准入依据。单池跳过不覆盖其他池的可行计划，`collect._joint_limits` 按清单合并持续阻塞，恢复后清除。`_no_consumer` 按登记在 `joint_nofit` 记录首份全局快照时刻。下一份更新的快照仍无消费者才告警。`users._joint_views` 和 `waits._job_state_core` 共用车道确认结果，授权范围始终即时裁剪。
-- `worker.forecast_frontier` 的 `LazyLaneView` 按原下标保留整份冻结清单，按需还原任务行。`SpecInterner` 按 `forecast_pool.spec_key` 编号。`LaneFrontier` 按执行池、来源池、限长和豁免分别选窗，清单、在跑和依赖代次未变且并发余量相同就复用。并行窗口没满时继续翻页，直到读完、剩余行全属已占用的同一试跑家族，或已有完整证据确认余下行都不合格。合并候选后按当前活跃组重算公平分档。
+- `worker.forecast.frontier` 的 `LazyLaneView` 按原下标保留整份冻结清单，按需还原任务行。`SpecInterner` 按 `forecast.base.spec_key` 编号。`LaneFrontier` 按执行池、来源池、限长和豁免分别选窗，清单、在跑和依赖代次未变且并发余量相同就复用。并行窗口没满时继续翻页，直到读完、剩余行全属已占用的同一试跑家族，或已有完整证据确认余下行都不合格。合并候选后按当前活跃组重算公平分档。
 - `DepBarrierIndex` 只为上游集合和每条边语义都相同的行共用屏障。`after` 等成功，`afterany` 等终态。解锁只恢复候选资格，串行仍查队首。默认启用 `FORECAST_FRONTIER`，启动时设 `LABMON_FORECAST_FRONTIER=0`、`false` 或 `off` 可回退到全量展开和逐行依赖索引。
 - `forecast_wake.WakeBook` 只在同一遍联合推演中复用失败证据。清单先按依赖、限时和试跑资格选窗，试跑退出不算真实成功。所有候选机的资源版本、留卡和回填条件都未变且未到重试时间，才跳过重复试放。按原试放次数逐机补记等待原因，缓存命中不重复计数。建留卡、选屏障、动态让核和未知原因仍走原判定。
 - `VersionedEvents` 按登记顺序处理同刻事件。拼卡改期使旧结束、回收和依赖事件失效，公共时钟保留原停点。视界内最后一个事件还有待排行时，先清空跳过记录再按原序复核。`forecast_diag` 的 `place_calls` 统计逐机试放，`wake_skips`、`wake_hits`、`stale_events`、`audit_fallbacks` 分别计跨时刻跳过、同刻命中、失效事件和末次回退。默认启用 `FORECAST_WAKE_INDEX`，启动时设 `LABMON_FORECAST_WAKE_INDEX=0`、`false` 或 `off` 可独立关闭。
-- `forecast_pool._BacklogRunner` 只在完整事件之间停止主推演，`forecast_result` 发布同一遍的近景。`worker.plan_view` 统一选版，跨界结束估计由 `pure.forecast_ends` 和 `plan_view.shared_rows` 排除。见[推演缓存诊断](../worker.md#推演缓存诊断)。
+- `forecast.pool._BacklogRunner` 只在完整事件之间停止主推演，`forecast.result` 发布同一遍的近景。`worker.plan_view` 统一选版，跨界结束估计由 `pure.forecast_ends` 和 `plan_view.shared_rows` 排除。见[推演缓存诊断](../worker.md#推演缓存诊断)。
 - `plan_view._handoff` 在选版前按同盘、项目和规范清单路径排除已转换清单的旧普通计划。`worker.plan_view.row_key` 用项目、规范清单路径、任务名标识一行。共享清单缺路径时用联合登记或共享来源区分。`plan_view.queue_key` 按主机和请求标识区分独立请求，缺标识的等待项按本轮序号区分。`joint_versions` 与 `current_row` 排除旧代或已退出最新待办的行。`plan_view.QueueRows` 在同盘选版后归并等待、待办和预测，真实运行、未决认领、冻结与待核验优先。调度卡的普通任务按未开跑的推演行计排队，按有排位的等待行计等待。联合清单的排队和等待按该索引跨机去重，`pool._joint_items` 按已确认授权投影，分页前完成去重。内部 `_queue_counts` 按池组合和项目汇总，`_visible_count` 按本次可见池与本人项目计算 `pool.my_unique_queued`，不下发内部明细。等待归属只取 `wait_pool`，预测主机不参与竞争记账。
 - `pool.joint_spec_key` 按 `worker.pure.joint_spec` 区分型号限制与待核实画像。`pool.joint_capacity` 按允许主机核单机卡数，复用 `worker.sched._card_cap` 取物理容量与配额的小值。没有声明时按登记、任务、卡数和标签核对各机画像。`collect._joint_limits` 按采集轮次确认，`waits._job_state_core` 读取 `blocked_why`。详见[调度规则](../scheduler.md#联合推演与排队计数)。
 

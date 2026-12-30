@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import base64
+import importlib
 import json
 import os
 import subprocess
@@ -101,6 +102,10 @@ def _check_inproc_core_apis(tmpdir: Path, qroot: Path) -> None:
         sys.path.insert(0, str(LABMON_DIR))
 
     sys.path.insert(0, str(REPO))
+    for path in sorted((LABMON_DIR / "worker").rglob("*.py")):
+        compile(path.read_bytes(), str(path), "exec")
+        parts = path.relative_to(LABMON_DIR).with_suffix("").parts
+        importlib.import_module(".".join(parts[:-1] if path.stem == "__init__" else parts))
     from labmon import colab_vm_guard
     import labmon_agent
     import labmon_ephemeral

@@ -81,7 +81,7 @@ class StartTest(LargeTest):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td).resolve()
             py = d / "py"                         # 假的 python：run 直接退出，ls 报未运行
-            py.write_text('#!/bin/sh\n[ "$2" = ls ] && echo "worker：未运行（状态 2026-11-06 19:31:09）"\nexit 0\n')
+            py.write_text('#!/bin/sh\n[ "$1" = -I ] && exec python3 "$@"\n[ "$2" = ls ] && echo "worker：未运行（状态 2026-11-06 19:31:09）"\nexit 0\n')
             py.chmod(0o755)
             log = d / "alice" / "labmon" / "hosts" / "here" / "worker.log"
             log.parent.mkdir(parents=True)
@@ -139,7 +139,7 @@ class StartTest(LargeTest):
                     pass
         self.addCleanup(kill_new)
         py = d / "py"
-        py.write_text("#!/bin/sh\n"
+        py.write_text('#!/bin/sh\n[ "$1" = -I ] && exec python3 "$@"\n'
                       f"pidf={pidf}; log={log}\n"
                       'case "$2" in\n'
                       '  ls) p=$(cat "$pidf" 2>/dev/null); if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then echo "worker：运行中 PID $p"; '
@@ -279,6 +279,14 @@ class OverrideCliTest(LargeTest):
                 self.assertIn("labmon login --admin", err.getvalue())
 
 
+def _fixture_revision(git, branch):
+    """临时仓库直接写入测试树，不触发开发机的提交签名、编辑器与钩子。"""
+    git("add", "-A")
+    tree = git("write-tree").stdout.strip()
+    rev = git("commit-tree", tree, "-m", branch).stdout.strip()
+    git("update-ref", "HEAD", rev)
+
+
 class CommittedTest(LargeTest):
     def test_takes_main_not_branch(self):
         """在分支的 worktree 里跑：部署取 main 上已提交的版本，不取分支上提交了的、也不取工作区改了的；路径相对包目录，不相对仓库根。"""
@@ -291,11 +299,10 @@ class CommittedTest(LargeTest):
                                             capture_output=True, text=True, check=True)
             git("init", "-q", "-b", "main")
             (pkg / "labmon_worker.py").write_text("main 上的\n", encoding="utf-8")
-            git("add", "-A")
-            git("commit", "-q", "-m", "main")
+            _fixture_revision(git, "main")
             git("checkout", "-q", "-b", "feat")
             (pkg / "labmon_worker.py").write_text("分支上提交的\n", encoding="utf-8")
-            git("commit", "-q", "-am", "feat")
+            _fixture_revision(git, "feat")
             (pkg / "labmon_worker.py").write_text("工作区改了一半的\n", encoding="utf-8")
             with mock.patch.object(workerctl, "HERE", pkg):
                 self.assertEqual(workerctl.committed("labmon_worker.py"), "main 上的\n")
@@ -310,10 +317,12 @@ class CommittedTest(LargeTest):
 
             wh = d / "alice" / "labmon"
             (wh / "worker" / "__pycache__").mkdir(parents=True)
+            (wh / "worker/forecast.py").touch()
+            (wh / "worker/forecast_pool.py").touch()
             (wh / "worker" / "obsolete.py").write_text("# 旧模块\n")
             (wh / "worker" / "__pycache__" / "sched.cpython-38.pyc").write_bytes(b"stale")
             py = d / "py"
-            py.write_text('#!/bin/sh\n[ "$2" = ls ] && echo "worker：运行中 PID 1"\nexit 0\n')
+            py.write_text('#!/bin/sh\n[ "$1" = -I ] && exec python3 "$@"\n[ "$2" = ls ] && echo "worker：运行中 PID 1"\nexit 0\n')
             py.chmod(0o755)
             h = {"id": "here", "worker_home": str(wh), "python": str(py), "shared": []}
             ssh_calls = []
@@ -336,6 +345,7 @@ class CommittedTest(LargeTest):
             self.assertEqual((wh / "worker" / "pure.py").read_text(), "# main pure\n")
             self.assertEqual((wh / "worker" / "sched.py").read_text(), "# main sched\n")
             self.assertFalse((wh / "worker" / "obsolete.py").exists())
+            self.assertEqual((wh / "worker/forecast/pool/__init__.py").read_text(), "value = 3")
             self.assertEqual(list(wh.glob(".deploy.*")), [])
 
             # 解包失败（传输截断/坏数据）：不覆盖已有文件，不留临时目录
@@ -381,15 +391,17 @@ class CommittedTest(LargeTest):
         (pkg / "labmon_worker.py").write_text("#!/usr/bin/env python3\n# main 入口\n")
         (pkg / "ka.sh").write_text("#!/bin/sh\n# main ka\n")
         (pkg / "worker" / "__init__.py").write_text("# main init\n")
+        pool = pkg / "worker/forecast/pool"
+        pool.mkdir(parents=True)
+        (pool.parent / "__init__.py").write_text("from .pool import value")
+        (pool / "__init__.py").write_text("value = 3")
         (pkg / "worker" / "pure.py").write_text("# main pure\n")
         (pkg / "worker" / "sched.py").write_text("# main sched\n")
-        git("add", "-A")
-        git("commit", "-q", "-m", "main")
+        _fixture_revision(git, "main")
         git("checkout", "-q", "-b", "feat")
         (pkg / "worker" / "sched.py").write_text("# 分支 sched\n")
         (pkg / "worker" / "extra.py").write_text("# 分支新增\n")
-        git("add", "-A")
-        git("commit", "-q", "-m", "feat")
+        _fixture_revision(git, "feat")
         (pkg / "worker" / "sched.py").write_text("# 未提交 sched\n")
         return pkg
 
@@ -460,6 +472,82 @@ class CommittedTest(LargeTest):
         self.assertEqual(rc2, 0, out2)
         self.assertEqual((wh_new / "labmon_worker.py").read_text(), "# existing new worker\n")
         self.assertIn("--daemon", rec_new.read_text())
+
+
+class NestedInstallTest(SmallTest):
+    flat = ("__init__.py", "forecast.py", "forecast_pool.py")
+    nested = ("__init__.py", "forecast/__init__.py", "forecast/pool/__init__.py",
+              "forecast/solvers/__init__.py", "forecast/solvers/exact.py")
+
+    def stage(self, files):
+        stage = mkdtemp(self)
+        for name in files:
+            dst = stage / "worker" / name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text("# " + files[-1])
+        (stage / "labmon_worker.py").write_text("# " + files[-1])
+        return stage
+
+    def check_tree(self, home, files):
+        worker = home / "worker"
+        self.assertCountEqual([p.relative_to(worker).as_posix() for p in worker.rglob("*.py")], files)
+        for name in files:
+            self.assertEqual((worker / name).read_text(), "# " + files[-1])
+        self.assertEqual((home / "labmon_worker.py").read_text(), "# " + files[-1])
+
+    def test_upgrade_downgrade_cache_and_manifest(self):
+        home = self.stage(self.flat)
+        for files in (self.nested, self.flat, self.nested):
+            cache = home / "worker" / ("forecast/pool" if files == self.flat else "") / "__pycache__"
+            cache.mkdir()
+            (cache / "obsolete.pyc").touch()
+            (home / ".zipapp_sha").touch()
+            stage = self.stage(files)
+            with self.assertRaises(ValueError):
+                workerctl._install_tree(stage, home, files[:-1])
+            workerctl._install_tree(stage, home, files)
+            self.assertFalse(cache.exists())
+            self.assertFalse((home / ".zipapp_sha").exists())
+            self.check_tree(home, files)
+            self.assertEqual((home / "worker/forecast").exists(), files == self.nested)
+
+    def test_rollback_both_directions(self):
+        for before, after in ((self.flat, self.nested), (self.nested, self.flat)):
+            home, stage = self.stage(before), self.stage(after)
+
+            def fail_on_entry(src, dst):
+                if Path(src) == stage / "labmon_worker.py":
+                    raise OSError("模拟入口替换失败")
+                os.replace(src, dst)
+
+            with self.assertRaises(OSError):
+                workerctl._install_tree(stage, home, after, fail_on_entry)
+            self.check_tree(home, before)
+            self.assertEqual((home / "worker/forecast").exists(), before == self.nested)
+
+    def test_agent_rejects_flat_installer_before_replacement(self):
+        from labmon import serve
+        handler = mock.Mock(headers={})
+        bundle = dict(pkg_names=list(self.nested))
+        with mock.patch.object(serve.AG, "bundle", return_value=bundle):
+            serve.Handler._get_agent_bundle(handler, None, "")
+            self.assertEqual(handler._json.call_args.args[0], 426)
+            handler.headers["X-Labmon-Worker-Tree"] = "1"
+            serve.Handler._get_agent_bundle(handler, None, "")
+            handler._json.assert_called_with(200, bundle)
+
+    def test_agent_installs_recursive_bundle(self):
+        from labmon import labmon_agent
+        home = self.stage(self.flat)
+        agent = mock.Mock()
+        with mock.patch.object(workerctl, "committed_tree", return_value=["worker/" + n for n in self.nested]), \
+                mock.patch.object(workerctl, "committed", return_value="# " + self.nested[-1]):
+            b64, names = workerctl.worker_bundle()
+        agent.http.request.return_value = (200, dict(bundle_b64=b64, pkg_names=names, sha256="test"))
+        ok, msg = labmon_agent.LabmonAgent._fetch_and_install_bundle(agent, str(home), str(home / "probe.py"))
+        self.assertTrue(ok, msg)
+        agent._save_bundle_sha.assert_called_once()
+        self.check_tree(home, self.nested)
 
 
 if __name__ == "__main__":
