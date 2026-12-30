@@ -10,6 +10,7 @@ from .. import store as DB
 from .. import util
 from ..records import log_events
 
+from . import dispatch_queue
 from .guard import (
     _occupied_identities, freeze_card, guard_view, may_have_started, provider_health,
     release_permit, rescue_notice, supply_blocked,
@@ -342,7 +343,8 @@ def flush_pool_side_effects(pool_id: str, *, t: float | None = None) -> dict[str
         try:
             AG.provider_cancel_op(pid, c_s)
             done_cancels.add(c_s)
-        except Exception:  # noqa: BLE001 — 作废写盘失败保留重试
+        except Exception as exc:  # noqa: BLE001 — 作废写盘失败保留重试
+            dispatch_queue.failed(pid, "cancel", exc)
             continue
 
     # 严格按 control_gen ASC 顺序冲刷 pending_outbox；任一低代次失败立即 break，杜绝高代次越序投递
@@ -370,7 +372,8 @@ def flush_pool_side_effects(pool_id: str, *, t: float | None = None) -> dict[str
                 t=now,
             )
             done_oids.add(oid)
-        except Exception:  # noqa: BLE001 — 低代次持久化失败立即停止冲刷更高代次，下轮按序补刷
+        except Exception as exc:  # noqa: BLE001 — 低代次持久化失败立即停止冲刷更高代次，下轮按序补刷
+            dispatch_queue.failed(pid, "enqueue", exc)
             break
 
     done_clean_keys: set[tuple[str, str | None]] = set()
@@ -397,7 +400,8 @@ def flush_pool_side_effects(pool_id: str, *, t: float | None = None) -> dict[str
                 confirm_instance_stopped(hid, iid, strict_read=True, t=stopped_at)
             AG.revoke_token(hid, instance_id=iid)
             done_clean_keys.add((hid, iid))
-        except Exception:  # noqa: BLE001 — 收尾失败保留在 pending_cleanups，下轮重试杜绝永久占槽
+        except Exception as exc:  # noqa: BLE001 — 收尾失败保留在 pending_cleanups，下轮重试杜绝永久占槽
+            dispatch_queue.failed(pid, "cleanup", exc)
             continue
 
     if done_cancels or done_oids or done_clean_keys:

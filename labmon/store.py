@@ -2191,9 +2191,7 @@ def migrate_all() -> dict[str, int]:
     return out
 
 
-# ==============================================================================
-# 版本签名（O(1) 替代整目录 file_sig 扫描，供 HTTP 响应缓存与 disk/colab 失效使用）
-# ==============================================================================
+# 版本签名（供 HTTP 响应和展示缓存失效使用）
 
 def _table_gen(*tables: str, include_path: bool = True) -> CacheSignature:
     path = db_path()
@@ -2211,10 +2209,10 @@ def records_sig() -> CacheSignature:
     return (str(state_dir()),) + _table_gen("events", "hostlog")
 
 
-def events_sig() -> CacheSignature:
+def events_sig(*, reports: bool = False) -> CacheSignature:
     """events 表的轻量单调版本签名（不含高频 hostlog，唯一实现，#1186），供 /overview.json 报告摘要缓存失效。"""
     migrate_events()
-    return (str(state_dir()),) + _table_gen("events")
+    return (str(state_dir()),) + (_table_gen("reports", "events_del") if reports else _table_gen("events"))
 
 
 def usage_rev() -> CacheSignature:
@@ -2255,12 +2253,8 @@ def project_events_sig(pid: str, hosts: Sequence[str], *, include_usage: bool = 
         keys.extend((f"events_h:{h}", f"hostlog:{h}"))
         if include_usage:
             keys.append(f"usage:{h}")
-    path = db_path()
-    head = (str(state_dir()), str(path), pid, tuple(uniq_hosts), include_usage)
-    if not _readable_db(path):
-        return head + (0,) * len(keys)
-    with _read_conn(path) as conn:
-        return head + _get_gens(conn, tuple(keys))
+    head = (str(state_dir()), str(db_path()), pid, tuple(uniq_hosts), include_usage)
+    return head + _table_gen(*keys, include_path=False)
 
 
 # ==============================================================================
@@ -2309,9 +2303,13 @@ def colab_read_conn() -> Iterator[sqlite3.Connection | None]:
         yield conn if conn is not None and _has_table(conn, "colab_pools", "store_meta") else None
 
 
-def colab_bump_gen(conn: sqlite3.Connection, *, kind: str = "queue") -> None:
+def colab_bump_gen(conn: sqlite3.Connection, *, kind: str = "queue", pool_id: str | None = None) -> None:
     """按变更类别递增 Colab 版本号：queue（队列/成员/租约）与 balance（余额/Drive）分开失效（#1169）。"""
-    _bump_gen(conn, "colab_balance" if kind == "balance" else "colab_pools")
+    domain = "colab_balance" if kind == "balance" else "colab_pools"
+    _bump_gen(conn, domain)
+    if pool_id:
+        _bump_gen(conn, domain + ":scoped")
+        _bump_gen(conn, f"{domain}:{pool_id}")
 
 
 def colab_queue_sig() -> CacheSignature:
@@ -2410,6 +2408,8 @@ def append_events(rows: list[JsonRow], *, keep_s: float | None = None, t: float 
                     del_cur = conn.execute(f"DELETE FROM events WHERE kind IN ({qs}) AND t < ?", (*ks, now - k_keep))
                     if del_cur.rowcount > 0:
                         _bump_gen(conn, "events_del")
+        if any(e.get("kind") in ("report", "report_triage") for e in rows):
+            _bump_gen(conn, "reports")
         _bump_gen(conn, "events")
     return len(rows)
 

@@ -144,7 +144,7 @@ def _claim_budget_warn(cand: dict[str, Any], now: float) -> bool:
         )
         if cur_u.rowcount != 1:
             return False
-        DB.colab_bump_gen(conn)
+        DB.colab_bump_gen(conn, pool_id=cand["pool_id"])
     return True
 
 
@@ -212,7 +212,7 @@ def _claim_budget_stop(cand: dict[str, Any], now: float) -> tuple[str, int, bool
                         return lid, 0, first_trigger
                     if c.get("state") == "start_pending" and c.get("drive_stage") == "preparing":
                         from .sync import cancel_preparation
-                        cancel_preparation(conn, c, now, stopped=True)
+                        cancel_preparation(conn, pid, c, now, stopped=True)
                         _save_grab_in_tx(conn, pid, pstate, grab, now)
                         return lid, 0, first_trigger
                     if c.get("reset_release") or c.get("state") in ("draining_release", "releasing"):
@@ -224,7 +224,7 @@ def _claim_budget_stop(cand: dict[str, Any], now: float) -> tuple[str, int, bool
                         reset_gen = _mark_card_resetting_in_tx(conn, c, hid=hid, now=now, aid=aid, lid=lid)["gen"]
                     _save_grab_in_tx(conn, pid, pstate, grab, now)
                     break
-        DB.colab_bump_gen(conn)
+        DB.colab_bump_gen(conn, pool_id=pid)
     return lid, reset_gen, first_trigger
 
 
@@ -337,7 +337,7 @@ def check_cu_budgets(
             est=f"{wc['est_cu']:.2f}",
             max=f"{wc['max_cu']:.2f}",
         )
-        _notify_colab_grab(wc["submitted_by"], msg, budget=True)
+        _notify_colab_grab(wc["submitted_by"], msg, budget=True, pool_id=pid)
         log_events([{
             "kind": "budget", "host": pid, "project": wc["project"], "job": wc["job_name"],
             "actor": "budget_watchdog",

@@ -16,7 +16,7 @@ from .grab_policy import record_retry
 from .schedule import fresh_worker_status, _QueueRound, refine_adopted_birth, session_born_at
 from .attempts import (
     current_release_permit_in_conn, record_stage,
-    unstarted_job, settle_unstarted, start_excluded, _occupied_pool_slots_in_conn, _enter_releasing_in_tx, _next_queued_job_in_conn,
+    unstarted_job, settle_unstarted, start_excluded, _occupied_pool_slots_in_conn, _enter_releasing_in_tx, _next_queued_job_in_conn, stop_recovered,
 )
 from .leases import (
     _running_lease_matches, cancel_unsent_append, confirm_running, consume_terminals, _commit_launching_card_running_in_tx, _ephemeral_matches_launch_card,
@@ -219,6 +219,7 @@ def _sync_warm_cards_from_sessions(
     defer_watermark: bool = False,
     conn: sqlite3.Connection | None = None,
     orphan_context: tuple[frozenset[str], list[dict[str, Any]]] | None = None,
+    events: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], bool, list[dict[str, Any]]]:
     """根据 Provider 上报的真实 sessions 列表同步 warm_cards（铁律 1 零旁路守门 + 供给侧同源因果 + 稳定在线零 SQLite 写盘，P0-Q01/P0-Q03/P1-2/P2-V01）：
     - 仅带有效 sample_id + observed_at 且不早于单调水位线的新采样才允许累计 missing_count 或删除 releasing 卡；
@@ -265,18 +266,21 @@ def _sync_warm_cards_from_sessions(
                    and indexed.get(k, {}).get("endpoint") == c["endpoint"]}
     seen_names, live_list, changed = _merge_live_sessions(
         sample, grab, now, sessions, adopted_map, visible, pid or "", presence_only=not fresh_dest)
+    if orphan_context:
+        events = orphan_context[1]
     if fresh_dest:
         if unnamed_session_count(sessions, warm):
             seen_names.update(k for k, c in warm.items() if c.get("state") == "releasing")
         elif conn is not None and orphan_context and pid and from_reconciled:
-            inflight, events = orphan_context
-            changed |= _reconcile_orphans(conn, pid, grab, sessions, sample, now, inflight, events)
+            changed |= _reconcile_orphans(conn, pid, grab, sessions, sample, now, *orphan_context)
         if _collect_missing_cards(sample, pid, grab, now, warm, seen_names, adopted_map, gone_cards, provider_epoch):
             changed = True
             if conn is not None:
                 from .sync import record_lost
                 for lost in gone_cards:
                     record_lost(conn, lost, now)
+                    if events is not None:
+                        stop_recovered(pid, lost, events)
     # 仅在已有实质变更时将水位线随事务落盘；稳定在线心跳零变化时仅更新进程内水位线缓存，零 SQLite 写盘
     if not defer_watermark and eff_has_id:
         if changed:
@@ -788,12 +792,11 @@ def _inspect_orphaned_and_idle_cards_in_tx(
             if can_release:
                 nxt_retry = float(card.get("next_stop_retry_at") or 0)
                 if now >= nxt_retry:
-                    _enter_releasing_in_tx(
+                    changed |= bool(_enter_releasing_in_tx(
                         pid, owner, sname, card, grab, now,
                         reason=str(card.get("release_reason") or "确认停止中"), idle_s=idle_release_s,
                         events=events,
-                    )
-                    changed = True
+                    ))
             continue
 
         # 排空只延续明确的手动释卡，旧意图冻结后按原租约复核。
@@ -1004,7 +1007,9 @@ def _keep_pending_reconcile(task: dict[str, Any], reason: str, now: float) -> di
         else:
             why = "暂无法查询运行实例列表" if reason == "sessions_query_failed" else "实例列表不完整，暂无法确认"
             note = f"暂未确认开卡结果（{why}），暂不重复申请"
-        task.update(status="needs_reconcile", updated_at=round(now), rev=int(task.get("rev") or 0) + 1, last_note=note)
+        if task.get("status") != "needs_reconcile" or task.get("last_note") != note:
+            task.update(status="needs_reconcile", updated_at=round(now), rev=int(task.get("rev") or 0) + 1, last_note=note)
+            return dict(action="kept_reconcile", task_id=task["id"], found=False, reason=reason, changed=True)
     return {"action": "kept_reconcile", "task_id": task["id"], "found": False, "reason": reason}
 
 
@@ -1128,11 +1133,10 @@ def _reconcile_task_with_sessions_in_tx(
 
     _resolve_create(grab, task, ts, "reset_waiting")
     was_warned = bool(task.get("reconcile_warned"))
-    prev_reason = str(task.get("last_reason") or "")
-    fail_kind = str(att.get("failure_kind") or "").strip().lower()
+    reported = att.pop("reported_loss", False)
     tier_cooled = _restore_waiting(conn, pid, task, grab, att, ts)
     # 例行瞬态/超时对账确认未开卡不再刷 events；仅滞留告警过、回执丢失或提交超时恢复保留审计日志
-    if was_warned or fail_kind == "lost" or prev_reason == "submit_timeout":
+    if was_warned or reported:
         events.append({
             "kind": "grab",
             "host": pid,

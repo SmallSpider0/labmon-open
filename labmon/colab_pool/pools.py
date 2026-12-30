@@ -18,7 +18,7 @@ from .. import util
 from ..records import log_events
 from ..state import file_sig, load_json
 
-from . import contributions, sharing
+from . import contributions, pool_cache, sharing
 from .guard import guard_view, provider_health
 from .model import (
     GRAB_TERMINAL, _POOL_SELECT,
@@ -84,15 +84,13 @@ def _ensure_pool_row_in_tx(conn: sqlite3.Connection, owner: str, *, label: str |
             (pid, canon_owner, eff_label, DEFAULT_MAX_CONCURRENT, DEFAULT_TIMEOUT_MIN, DEFAULT_IDLE_RELEASE_S,
              _json_dumps(_new_pool_state()), t, t),
         )
-        conn.execute(
-            "INSERT OR IGNORE INTO colab_pool_members(pool_id, user, role, added_at, added_by) VALUES (?, ?, 'owner', ?, ?)",
-            (pid, canon_owner, t, canon_owner),
-        )
-    else:
-        conn.execute(
-            "INSERT OR IGNORE INTO colab_pool_members(pool_id, user, role, added_at, added_by) VALUES (?, ?, 'owner', ?, ?)",
-            (pid, str(row[0]), t, str(row[0])),
-        )
+    member = canon_owner if row is None else str(row[0])
+    created = conn.execute(
+        "INSERT OR IGNORE INTO colab_pool_members(pool_id, user, role, added_at, added_by) VALUES (?, ?, 'owner', ?, ?)",
+        (pid, member, t, member),
+    )
+    if created.rowcount:
+        DB.colab_bump_gen(conn, pool_id=pid)
     return pid
 
 
@@ -185,7 +183,6 @@ def ensure_migrated() -> int:
             return 0
 
         to_rename: list[tuple[Path, tuple[int, int, int]]] = []
-        merged_count = 0
         with DB.colab_write_tx("迁移存量个人 Colab 状态至 Colab 池") as conn:
             for f, stem, raw, sid, src_sig in candidates:
                 pid = colab_pool_id(_canonical_user(stem))
@@ -213,10 +210,8 @@ def ensure_migrated() -> int:
                     (f"colab_migrated_src:{pid}", src_sig),
                 )
                 to_rename.append((f, sid))
-                merged_count += 1
-            if merged_count > 0:
-                DB.colab_bump_gen(conn, kind="balance")
-                DB.colab_bump_gen(conn, kind="queue")
+                DB.colab_bump_gen(conn, pool_id=pid, kind="balance")
+                DB.colab_bump_gen(conn, pool_id=pid, kind="queue")
 
         all_renamed = True
         for f, sid in to_rename:
@@ -583,7 +578,6 @@ def ensure_pool(owner: str, *, label: str | None = None, t: float | None = None)
     now = util.now() if t is None else float(t)
     with DB.colab_write_tx("初始化 Colab 池") as conn:
         pid = _ensure_pool_row_in_tx(conn, owner, label=label, t=now)
-        DB.colab_bump_gen(conn)
         row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
         assert row is not None
         return _row_to_pool(conn, row)
@@ -744,9 +738,7 @@ def _list_pools_for_user(who: Actor | str, include_ledger: bool, t: float | None
     with DB.colab_read_conn() as conn:
         if conn is not None:
             rows = conn.execute(
-                f"{_POOL_SELECT} WHERE ? OR pool_id IN "
-                "(SELECT pool_id FROM colab_pool_members WHERE LOWER(user) = ?) "
-                "ORDER BY CASE WHEN LOWER(owner) = ? THEN 0 ELSE 1 END, pool_id ASC",
+                _POOL_SELECT + pool_cache.VISIBLE_WHERE + " ORDER BY CASE WHEN LOWER(owner) = ? THEN 0 ELSE 1 END, pool_id ASC",
                 (U.full_view(who), uname.lower(), uname.lower()),
             ).fetchall()
             for row in rows:
@@ -868,10 +860,12 @@ def update_pool_config(pool_id: str, body: Mapping[str, Any], *, who: Actor | st
                 f"UPDATE colab_pools SET {sets}, updated_at = ? WHERE pool_id = ?",
                 [*updates.values(), now, pid],
             )
-            DB.colab_bump_gen(conn)
+            DB.colab_bump_gen(conn, pool_id=pid)
         if limits or new_req_drive is not None or "member_weights" in body or "public_policy" in body:
             prow_d = _provider_row(conn, pid)
             pstate_d = _json_loads_dict(prow_d[0] if prow_d else "{}")
+            if limits:
+                DB.colab_bump_gen(conn, pool_id=pid, kind="balance")
             pstate_d.update(limits)
             if "public_policy" in body:
                 pstate_d["public_policy"] = body["public_policy"]
@@ -880,7 +874,7 @@ def update_pool_config(pool_id: str, body: Mapping[str, Any], *, who: Actor | st
             if "member_weights" in body:
                 pstate_d["member_weights"] = _checked_weights(conn, pid, body["member_weights"])
             _write_provider_state_in_tx(conn, pid, pstate_d, updated_at=now)
-            DB.colab_bump_gen(conn)
+            DB.colab_bump_gen(conn, pool_id=pid)
         if new_targets is not None or "gpu_order" in updates or "high_mem" in updates:
             row_eff = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
             pstate, grab = _pool_grab(row_eff)
@@ -921,7 +915,7 @@ def add_member(pool_id: str, member: str, *, who, t=None) -> dict[str, Any]:
             cur = conn.execute("INSERT OR IGNORE INTO colab_pool_invites VALUES(?,?,?,?,?)",
                                (secrets.token_hex(16), pid, name, owner, now))
             if cur.rowcount:
-                DB.colab_bump_gen(conn)
+                DB.colab_bump_gen(conn, pool_id=pid)
             iid, = conn.execute("SELECT invite_id FROM colab_pool_invites WHERE pool_id=? AND user=?", (pid, name)).fetchone()
     if cur.rowcount:
         log_events([{"kind": "pool", "host": pid, "who": owner, "msg": "已发出 Colab 池邀请"}])
@@ -944,7 +938,7 @@ def _take_invite(conn, pid, iid, name):
     if name is not None and row[0].lower() != name.lower():
         raise ColabPoolError(403, _DENIED_MSG)
     conn.execute("DELETE FROM colab_pool_invites WHERE invite_id=?", (iid,))
-    DB.colab_bump_gen(conn)
+    DB.colab_bump_gen(conn, pool_id=pid)
     return row
 
 
@@ -1096,7 +1090,7 @@ def save_drive_summary(
             dr["pool_summary"] = norm
             pstate["drive"] = dr
         _write_provider_state_in_tx(conn, pid, pstate, updated_at=now)
-        DB.colab_bump_gen(conn, kind="balance")
+        DB.colab_bump_gen(conn, pool_id=pid, kind="balance")
     return _owner_drive_summary(pstate, norm)
 
 

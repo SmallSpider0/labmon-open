@@ -1875,13 +1875,13 @@ def _claim_window(pid: str, stop_ev: threading.Event | None) -> Iterator[None]:
                 raise Busy("上一次等待响应尚未提交或服务正在重启，请稍后重试")
 
 
-def _sig(out: Path, w: JobWatch | None) -> tuple[Any, ...]:
+def _sig(out: Path, w: JobWatch | None, who: str | None = None) -> tuple[Any, ...]:
     """判告警要读的文件的修改时刻与 Colab 池队列/成员版本（不含余额噪声，成员变化即时失效重判，P1-04/P2-08）。"""
     from . import colabpool as CLP
     others = sorted({k[0] for k in w.keys if k[0] != w.pid}) if w else []
     files = tuple(file_sig(p) for p in [out / "snapshot.json", state_dir() / "snapshot.json", state_dir() / "projects.json"]
                   + [PJ.out_dir(p) / "snapshot.json" for p in others if PJ.ID_RE.fullmatch(p)])
-    return (*files, CLP.viewer_pools_sig(w.viewer if w else None))
+    return (*files, CLP.viewer_pools_sig(w.viewer if w else who))
 
 
 def wait(pid: str, names: list[str] | None = None, watch: Mapping[str, Any] | None = None, hold: float = 0, extra: _Alerts | None = None,
@@ -1980,7 +1980,7 @@ def _wait(pid: str, names: list[str], watch: Mapping[str, Any] | None, hold: flo
             if stop_ev is not None and stop_ev.is_set():
                 raise Busy("看板服务正在重启，请稍后重试")
             mono_now = time.monotonic()
-            s = _sig(out, w)
+            s = _sig(out, w, who)
             if s != sig or last_mono is None or mono_now - last_mono >= POLL_S or mono_now >= mono_end:
                 sig, last_mono = s, mono_now
                 st: dict[_JobKey, _WatchedJob] = w.check() if w else {}

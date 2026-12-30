@@ -110,7 +110,7 @@ def _revoke_member_in_tx(
             if (c_aid and c_aid in revoked_aids) or (c_sub and c_sub == target_lower):
                 grab_changed_rm = True
                 if card.get("drive_stage") == "preparing":
-                    sync.cancel_preparation(conn, card, now, stopped=True)
+                    sync.cancel_preparation(conn, pool_id, card, now, stopped=True)
                     stop_targets = [target for target in stop_targets if target[2] != c_aid]
                     continue
                 _mark_card_resetting_in_tx(conn, card, hid=str(card.get("host_id") or ""), now=now)
@@ -121,7 +121,7 @@ def _revoke_member_in_tx(
             "UPDATE colab_pools SET members_ver = members_ver + 1, updated_at = ? WHERE pool_id = ?",
             (now, pool_id),
         )
-        DB.colab_bump_gen(conn)
+        DB.colab_bump_gen(conn, pool_id=pool_id)
     return removed, stop_targets
 
 
@@ -196,7 +196,7 @@ def remove_user_memberships(user: str) -> None:
         conn.execute("DELETE FROM colab_queues WHERE pool_id = ?", (pid,))
         conn.execute("DELETE FROM colab_pool_members WHERE LOWER(user) = ? OR pool_id = ?", (uname.lower(), pid))
         conn.execute("DELETE FROM colab_pools WHERE pool_id = ?", (pid,))
-        DB.colab_bump_gen(conn)
+        DB.colab_bump_gen(conn, pool_id=pid)
     from .. import agent
     if agent.provider_token_info(pid):
         agent.revoke_provider_token(pid, by=uname)

@@ -5493,6 +5493,7 @@ def _cache_idle(out: Path, stamp: _IdleStamp) -> None:
 def _idle_inputs(cfg: dict, probes: dict, glob: dict, out: Path, t: float) -> tuple | None:
     """核对本项目的现场输入。运行态、待结算、失联或读不全时一律走完整构建。"""
     from . import colabpool as CLP
+    from .colab_pool import pool_cache
     from . import waits as WT
 
     pid = cfg["id"]
@@ -5550,7 +5551,7 @@ def _idle_inputs(cfg: dict, probes: dict, glob: dict, out: Path, t: float) -> tu
     files.extend(Path(g["done_when"]["file"]) for g in cfg["groups"] if g.get("done_when"))
     return (PJ.ver_of(repr((cfg, samples, workers))), effective_project_color(cfg, glob.get("colors")),
             tuple(file_sig(path) for path in files), U.perm_sig(), DK.owners_sig(), st_wait,
-            DB.colab_queue_sig(), DB.project_events_sig(pid, list(hosts)), DB.usage_rev())
+            pool_cache.project_sig(DB, pid), DB.project_events_sig(pid, list(hosts)), DB.usage_rev())
 
 
 def _reuse_idle(old: _IdleStamp, cfg: dict, out: Path, glob: dict, t: float, interval: float) -> dict | None:
