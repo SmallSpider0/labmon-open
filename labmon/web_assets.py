@@ -19,7 +19,7 @@ from .state import file_sig, write_atomic
 from .worker.pure import WAIT_STATE_MAP, wait_state, waiting_gpu_n
 
 
-_SHARED_JS = {"web_meta.generated.js": "web-meta", "common.js": "common"}
+_SHARED_JS = {"web_meta.generated.js": "web-meta", "common.js": "common", "web_boot.js": "web-boot"}
 _JS_SLOT = re.compile(r"/\*__JS:([A-Za-z0-9_./-]+\.js)__\*/")
 _I18N_SLOT = re.compile(r"/\*__I18N:([a-z0-9_-]+)__\*/")
 _LOGIN_COMMON_SLOT = "/*__LOGIN_COMMON__*/"
@@ -152,11 +152,11 @@ def _login_common_js(common_src: str) -> str:
     return "\n".join(parts)
 
 
-def _data_init_scripts(head_js: str) -> str:
-    """HTTP 拆分模式将内联 DATA 放进 application/json 脚本标签，初始化脚本用 JSON.parse 读取，跳过 JS 字面量 AST 解析（#519）。"""
-    init_js = head_js.replace("/*__DATA__*/null", 'JSON.parse(document.getElementById("labmon-data").textContent)', 1)
+def _data_init_scripts(head_js: str, data_id: str = "labmon-data") -> str:
+    """项目页 HTTP 壳与离线总览都从不可执行的 JSON 块读取快照。"""
+    init_js = head_js.replace("/*__DATA__*/null", f'JSON.parse(document.getElementById("{data_id}").textContent)', 1)
     return (
-        '<script id="labmon-data" type="application/json">/*__DATA__*/null</script>\n'
+        f'<script id="{data_id}" type="application/json">/*__DATA__*/null</script>\n'
         f"<script>\n{init_js}\n</script>"
     )
 
@@ -335,12 +335,13 @@ class WebAssets:
             assets[name] = (raw, gzip.compress(raw, compresslevel=9, mtime=0), mime + "; charset=utf-8")
             return name
 
-        def make_shell(raw_html: str, css: str, scripts: list[str], head_js: str) -> str:
+        def make_shell(raw_html: str, css: str, scripts: list[str], init: str, preload: list[str]) -> str:
             tags = [f'<meta name="labmon-ui-version" content="{ui_ver}">',
                     f'<link rel="stylesheet" href="{_ASSET_PREFIX_SLOT}{css}">']
+            tags.extend(f'<link rel="preload" as="script" href="{url}">' for url in preload)
             tags.extend(f'<script src="{_ASSET_PREFIX_SLOT}{name}" defer></script>' for name in scripts)
             shell = raw_html.replace(_STYLE_SLOT, "\n".join(tags), 1)
-            return _SCRIPT_RE.sub(lambda _: _data_init_scripts(head_js), shell, count=1)
+            return _SCRIPT_RE.sub(lambda _: init, shell, count=1)
 
         shared = {rel: (mod, put(mod, "js", read_js(rel))) for rel, mod in _SHARED_JS.items()}
         shells: dict[tuple[str, str], str] = {}
@@ -356,23 +357,38 @@ class WebAssets:
             entries = [shared[rel] if rel in shared
                        else (f"{prefix}-{Path(rel).stem}", put(f"{prefix}-{Path(rel).stem}", "js", read_js(rel)))
                        for rel in _JS_SLOT.findall(body)]
-            if stem == "overview":
-                sync_scripts = [name for mod, name in entries if mod not in _LAZY_OVERVIEW_SET]
-                lazy_urls = {mod: _ASSET_PREFIX_SLOT + name for mod, name in entries if mod in _LAZY_OVERVIEW_SET}
-            else:
-                sync_scripts = [name for _, name in entries]
-                lazy_urls = {}
             style = self._page_css(tpl)
-            inline[tpl] = self._inline_js(raw, read_js).replace(_STYLE_SLOT, f"<style>{style}</style>", 1)
+            offline = raw
+            boot_scripts: list[str] = []
+            lazy_urls: dict[str, str] = {}
+            if stem == "overview":
+                offline_js = fill_raw(body.strip(), "ME", "null")
+                offline = _SCRIPT_RE.sub(lambda _: _data_init_scripts(offline_js, "labmon-offline-data"), raw, count=1)
+                deferred = []
+                for mod, name in entries:
+                    if mod in ("web-meta", "web-boot"):
+                        deferred.append(name)
+                    elif mod in _LAZY_OVERVIEW_SET:
+                        lazy_urls[mod] = _ASSET_PREFIX_SLOT + name
+                    else:
+                        boot_scripts.append(_ASSET_PREFIX_SLOT + name)
+            else:
+                deferred = [name for _, name in entries]
+            inline[tpl] = self._inline_js(offline, read_js).replace(_STYLE_SLOT, f"<style>{style}</style>", 1)
             css = put(stem, "css", style)
             dictionaries = {lang: put(f"i18n-{stem}-{lang}", "js", self._i18n_script(stem, lang)) for lang in i18n.SUPPORTED_LANGS}
             urls = {lang: _ASSET_PREFIX_SLOT + name for lang, name in dictionaries.items()}
-            head_js = _I18N_SLOT.sub("", _JS_SLOT.sub("", body)).strip()
-            head_js += f"\nwindow.__LABMON_I18N_ASSETS__ = {json.dumps(urls)};"
-            if lazy_urls:
-                head_js += f"\nwindow.__LABMON_LAZY_MODULES__ = {json.dumps(lazy_urls)};"
+            i18n_js = f"window.__LABMON_I18N_ASSETS__ = {json.dumps(urls)};"
             for lang, name in dictionaries.items():
-                shells[tpl, lang] = make_shell(raw, css, [name, *sync_scripts], head_js)
+                if stem == "overview":
+                    init = (f"<script>\n{i18n_js}\n"
+                            f"window.__LABMON_LAZY_MODULES__ = {json.dumps(lazy_urls)};\n"
+                            f"window.__LABMON_BOOT_SCRIPTS__ = {json.dumps(boot_scripts)};\n"
+                            f"window.__LABMON_BOOT_LANG__ = {json.dumps(lang)};\n</script>")
+                else:
+                    head_js = _I18N_SLOT.sub("", _JS_SLOT.sub("", body)).strip()
+                    init = _data_init_scripts(f"{head_js}\n{i18n_js}")
+                shells[tpl, lang] = make_shell(raw, css, [name, *deferred], init, boot_scripts)
 
         # 登录前无法访问 /assets/，登录页始终内联极简运行时与 login 词典。
         inline["login.html"] = self._inline_js((self.HERE / "login.html").read_text(encoding="utf-8"), read_js)
@@ -434,10 +450,12 @@ class WebAssets:
             return shells[tpl, lang].replace(_ASSET_PREFIX_SLOT, asset_prefix)
         return self._inline_template(tpl)
 
-    def render_page_raw(self, tpl: str, raw_json: str, title: str | None = None, asset_prefix: str | None = None, *,
+    def render_page_raw(self, tpl: str, raw_json: str = "null", title: str | None = None, asset_prefix: str | None = None, *,
                         snapshot: AssetSnapshot | None = None, lang: str = "zh-CN") -> str:
-        """复用 HTTP 首屏缓存中已序列化的 JSON。"""
-        html = fill_raw(self._page_shell(tpl, asset_prefix, snapshot, lang), "DATA", raw_json)
+        """在线总览只取指定版本的语言壳，其余页面复用已序列化的 JSON。"""
+        html = self._page_shell(tpl, asset_prefix, snapshot, lang)
+        if tpl != "overview.html" or asset_prefix is None:
+            html = fill_raw(html, "DATA", raw_json)
         if title:
             html = html.replace("<title>labmon</title>", f"<title>{_esc(title)}</title>", 1)
         return html
@@ -505,9 +523,11 @@ class WebAssets:
 
     def render_page(self, tpl: str, data: dict, title: str | None = None, asset_prefix: str | None = None, *, lang: str = "zh-CN") -> str:
         """离线页内联脚本和样式，HTTP 页引用带哈希的资源并压紧 JSON。"""
-        if tpl == "overview.html" and isinstance(data, dict):
-            data = self._normalize_overview_waiting(data)
-            if asset_prefix is None:
+        if tpl == "overview.html":
+            if asset_prefix is not None:
+                return self.render_page_raw(tpl, title=title, asset_prefix=asset_prefix, lang=lang)
+            if isinstance(data, dict):
+                data = self._normalize_overview_waiting(data)
                 data = self._attach_offline_storage(data, data.get("generated"))
         dump = json.dumps(data, ensure_ascii=False, separators=(",", ":")) if asset_prefix is not None else json.dumps(data, ensure_ascii=False)
         return self.render_page_raw(tpl, dump, title=title, asset_prefix=asset_prefix, lang=lang)

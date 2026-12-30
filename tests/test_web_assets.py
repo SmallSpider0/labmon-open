@@ -3,6 +3,7 @@ import ast
 import copy
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 from unittest import mock
@@ -68,13 +69,13 @@ class WebAssetsTest(SmallTest):
         expected = [root / name for name in ("overview.html", "overview.css", "page.html", "page.css")]
         for lang in i18n.SUPPORTED_LANGS:
             expected.extend(sorted((root / "locales" / lang).glob("*.json")))
-        expected.extend([root / "login.html", root / "web_meta.generated.js", root / "common.js"])
+        expected.extend([root / "login.html", root / "web_meta.generated.js", root / "common.js", root / "web_boot.js"])
         for directory in ("page_js", "overview_js"):
             expected.extend(sorted((root / directory).glob("*.js")))
         self.assertEqual(self.pages._asset_sources(), expected)
 
     def test_script_read_order_and_cache_lifetime(self):
-        expected = ["web_meta.generated.js", "common.js"]
+        expected = ["web_meta.generated.js", "common.js", "web_boot.js"]
         for template in ("overview.html", "page.html"):
             html = (self.pages.HERE / template).read_text(encoding="utf-8")
             expected.extend(web._JS_SLOT.findall(html))
@@ -175,7 +176,7 @@ class WebAssetsTest(SmallTest):
 
     def test_storage_offline_only(self):
         data = {"generated": 123}
-        with mock.patch.object(self.pages, "render_page_raw", side_effect=lambda tpl, raw, **kw: raw):
+        with mock.patch.object(self.pages, "render_page_raw", side_effect=lambda tpl, raw="", **kw: raw):
             for tpl in ("page.html", "login.html"):
                 self.pages.render_page(tpl, data)
             for prefix in ("", "assets/"):
@@ -213,17 +214,58 @@ class WebAssetsTest(SmallTest):
         write.assert_called_once_with(target, expected)
         self.assertEqual(target.read_bytes(), expected.encode("utf-8"))
 
+    def test_overview_shell_and_offline_data(self):
+        pages = collect._pages
+        snapshot = pages.asset_snapshot()
+        self.assertEqual(list(web._SHARED_JS), ["web_meta.generated.js", "common.js", "web_boot.js"])
+        data = {"text": "</script><!--", "generated": 123}
+        for lang in i18n.SUPPORTED_LANGS:
+            with mock.patch.object(pages, "_normalize_overview_waiting", side_effect=AssertionError), \
+                    mock.patch.object(web, "fill_raw", side_effect=AssertionError):
+                html = pages.render_page("overview.html", {"opaque": object()}, asset_prefix="assets/", lang=lang)
+                self.assertEqual(html, pages.render_page_raw("overview.html", json.dumps(data), asset_prefix="assets/", lang=lang))
+            head, body = html.split("</head>")
+            self.assertIn(f'<meta name="labmon-ui-version" content="{snapshot.bundle.ui_version}">', head)
+            self.assertNotRegex(html, r'labmon-(?:offline-)?data|let (?:ME|D)\b|/\*__(?:DATA|ME)__')
+            init, = re.findall(r"<script>(.*?)</script>", body, re.S)
+            keys = ["I18N_ASSETS", "LAZY_MODULES", "BOOT_SCRIPTS", "BOOT_LANG"]
+            lines = init.strip().splitlines()
+            self.assertEqual(len(lines), len(keys))
+            for key, line in zip(keys, lines):
+                self.assertTrue(line.startswith(f"window.__LABMON_{key}__ = ") and line.endswith(";"))
+            self.assertEqual(lines[-1], f'window.__LABMON_BOOT_LANG__ = "{lang}";')
+            boots = json.loads(lines[2].split(" = ")[1][:-1])
+            self.assertEqual(boots, re.findall(r'<link rel="preload" as="script" href="([^"]+)">', head))
+            self.assertEqual([x.split(".")[0] for x in boots], ["assets/common", "assets/ov-core", "assets/ov-home", "assets/ov-app"])
+        offline = pages.render_page_raw("overview.html", json.dumps(data))
+        raw, = re.findall(r'<script id="labmon-offline-data" type="application/json">(.*?)</script>', offline, re.S)
+        self.assertEqual(json.loads(raw), data)
+        self.assertNotIn("<", raw)
+        self.assertLess(offline.index(raw), offline.index("<script>"))
+        script, = re.findall(r"<script>(.*?)</script>", offline, re.S)
+        self.assertTrue(script.strip().startswith('let ME = null;\nlet D = JSON.parse(document.getElementById("labmon-offline-data").textContent);'))
+        self.assertNotIn(raw, script)
+        self.assertNotIn("/*__ME__*/null", script)
+        self.assertNotIn('src="assets/', offline)
+
     def test_preview_build(self):
         from tests.pages import preview
         root = fixtures.isolated(self, primary=True)
         out = root / "preview"
         ids = preview.build(out, who=preview.accounts("admin"))
         self.assertTrue(ids)
-        for page in (out / "index.html", out / "p" / ids[0] / "index.html"):
-            source = page.read_text(encoding="utf-8")
+        shell = (out / "index.html").read_text(encoding="utf-8")
+        project = (out / "p" / ids[0] / "index.html").read_text(encoding="utf-8")
+        for source in (shell, project):
             self.assertNotIn("/*__DATA__*/null", source)
             self.assertNotIn("/*__ME__*/null", source)
-            self.assertIn("boss", source)
+        self.assertIn('let ME = {"name": "boss"', project)
+        self.assertEqual(json.loads((out / "me.json").read_text(encoding="utf-8"))["name"], "boss")
+        self.assertEqual(shell, collect.render_page_raw("overview.html", asset_prefix="assets/"))
+        self.assertNotIn("boss", shell)
+        self.assertIn('src="assets/web-boot.', shell)
+        for name, (raw, _, _) in collect.static_assets().items():
+            self.assertEqual((out / "assets" / name).read_bytes(), raw)
         login = (out / "login.html").read_text(encoding="utf-8")
         self.assertNotIn("/*__LOGIN_COMMON__*/", login)
         self.assertIn("<script>", login)

@@ -1,0 +1,236 @@
+/* 总览共享壳纯 JSON 并发启动器（V2 M2-3）：零运行时依赖，兼容在线轻壳与离线单文件。 */
+(function (root) {
+  "use strict";
+
+  var BOOT_FALLBACK = {
+    loading: "Loading…",
+    waiting: "Initial collection has not finished yet. Retrying automatically.",
+    mismatch: "Session identity does not match the snapshot. Please retry.",
+    net_err: "Unable to reach the board right now. Please retry.",
+    http_err: "Failed to load initial data",
+    script_err: "Failed to load page scripts. Please reload.",
+    retry: "Retry",
+    reload: "Reload",
+  };
+
+  var bootTimer = 0;
+  var bootState = {busy: false, done: false, redirected: false, promise: null};
+
+  function bootLang(override) {
+    var lang = override || root.__LABMON_BOOT_LANG__ || (root.document && root.document.documentElement && root.document.documentElement.lang) || "zh-CN";
+    return lang === "en" ? "en" : "zh-CN";
+  }
+
+  function bootText(key, lang) {
+    var eff = bootLang(lang);
+    var dict = root.__LABMON_I18N__ && root.__LABMON_I18N__[eff] && root.__LABMON_I18N__[eff].common;
+    var val = dict && dict["boot_" + key];
+    if (typeof val === "string" && val) return val;
+    return BOOT_FALLBACK[key] || key;
+  }
+
+  function escHtml(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  function labmonToLogin() {
+    var w = root;
+    try {
+      if (root.top && root.top !== root && root.top.location && root.top.location.pathname) w = root.top;
+    } catch (e) { /* 嵌在别处：只跳自己 */ }
+    var loc = w.location || {pathname: "/", href: "/", hash: ""};
+    var p = loc.pathname || "/";
+    var m = /(?:^|\/)(p\/[^/]+\/)(?:index\.html)?$/.exec(p);
+    var next = m ? m[1] : "";
+    var target = new URL((m ? "../../" : "") + "login?next=" + encodeURIComponent(next), loc.href).href + (loc.hash || "");
+    loc.href = target;
+  }
+
+  function readOfflineBootstrapData(doc) {
+    var d = doc || root.document;
+    var el = d && typeof d.getElementById === "function" ? d.getElementById("labmon-offline-data") : null;
+    if (!el) return null;
+    return JSON.parse(el.textContent || "null");
+  }
+
+  function isPlainObject(v) {
+    return !!v && typeof v === "object" && !Array.isArray(v);
+  }
+
+  function renderPanel(viewEl, msg, btnLabel, onAction) {
+    if (!viewEl) return;
+    if (!btnLabel) {
+      viewEl.innerHTML = '<div class="card empty" role="status" data-boot-state="loading">' + escHtml(msg) + "</div>";
+      return;
+    }
+    viewEl.innerHTML =
+      '<div class="card empty" role="alert" data-boot-state="error">' +
+      "<p>" + escHtml(msg) + "</p>" +
+      '<button type="button" class="btn" data-boot-retry="1">' + escHtml(btnLabel) + "</button>" +
+      "</div>";
+    var btn = typeof viewEl.querySelector === "function" ? viewEl.querySelector("[data-boot-retry]") : null;
+    if (btn && typeof btn.addEventListener === "function" && typeof onAction === "function") {
+      btn.addEventListener("click", onAction);
+    }
+  }
+
+  function defaultLoadScripts(urls, doc) {
+    var d = doc || root.document;
+    var head = d && (d.head || (typeof d.getElementsByTagName === "function" && d.getElementsByTagName("head")[0]) || d.documentElement);
+    if (!head || typeof d.createElement !== "function") return Promise.reject(new Error("missing document head"));
+    return Promise.all(urls.map(function (src) {
+      return new Promise(function (resolve, reject) {
+        var el = d.createElement("script");
+        el.src = src;
+        el.async = false;
+        el.onload = function () { el.onload = el.onerror = null; resolve(src); };
+        el.onerror = function () { el.onload = el.onerror = null; reject(new Error(src)); };
+        head.appendChild(el);
+      });
+    }));
+  }
+
+  function defaultLoadSingleScript(src, doc) {
+    return defaultLoadScripts([src], doc);
+  }
+
+  async function readJsonResp(fetchFn, url, cacheMode) {
+    var r = await fetchFn(url, {cache: cacheMode, credentials: "same-origin"});
+    if (r.status === 401) return {status: 401, ok: false};
+    if (r.status === 503) return {status: 503, ok: false};
+    if (!r.ok) return {status: r.status || 0, ok: false};
+    var body;
+    try {
+      body = await r.json();
+    } catch (e) {
+      return {status: r.status || 200, ok: false, badJson: true};
+    }
+    if (!isPlainObject(body)) return {status: r.status || 200, ok: false, badJson: true};
+    return {status: r.status, ok: true, body: body};
+  }
+
+  async function fetchBootPair(fetchFn) {
+    var pair = await Promise.all([
+      readJsonResp(fetchFn, "api/me", "no-store"),
+      readJsonResp(fetchFn, "overview.json", "no-cache"),
+    ]);
+    return {me: pair[0], snap: pair[1]};
+  }
+
+  async function loadOverviewBootstrap(opts) {
+    var o = opts || {};
+    if (bootState.done && !o.retry) return {status: "ok", me: root.ME, data: root.D};
+    if (bootState.busy && bootState.promise && !o.retry) return bootState.promise;
+    var fetchFn = o.fetch || root.fetch;
+    var scripts = Array.isArray(o.scripts) ? o.scripts : (Array.isArray(root.__LABMON_BOOT_SCRIPTS__) ? root.__LABMON_BOOT_SCRIPTS__ : []);
+    var i18nAssets = o.i18nAssets || root.__LABMON_I18N_ASSETS__ || null;
+    var lang = bootLang(o.lang);
+    var onLogin = o.onLogin || labmonToLogin;
+    var setTimer = o.setTimeout || root.setTimeout;
+    var clearTimer = o.clearTimeout || root.clearTimeout;
+    var retryDelayMs = typeof o.retryDelayMs === "number" ? o.retryDelayMs : 5000;
+    var doc = o.document || root.document;
+    var viewEl = Object.prototype.hasOwnProperty.call(o, "viewEl")
+      ? o.viewEl
+      : (doc && typeof doc.getElementById === "function" ? doc.getElementById("view") : null);
+    var runScript = o.loadScript || null;
+    var runScripts = o.loadScripts || (runScript ? function (urls) {
+      var seq = Promise.resolve();
+      urls.forEach(function (src) { seq = seq.then(function () { return runScript(src); }); });
+      return seq;
+    } : function (urls) { return defaultLoadScripts(urls, doc); });
+    var loadDict = o.loadScript || function (src) { return defaultLoadSingleScript(src, doc); };
+
+    if (bootTimer && typeof clearTimer === "function") {
+      clearTimer(bootTimer);
+      bootTimer = 0;
+    }
+    var triggerRetry = function () { return loadOverviewBootstrap({...o, retry: true}); };
+    var triggerReload = function () {
+      if (root.location && typeof root.location.reload === "function") root.location.reload();
+      else void triggerRetry();
+    };
+    var redirectOnce = function () {
+      if (!bootState.redirected) {
+        bootState.redirected = true;
+        onLogin();
+      }
+      return {status: "login"};
+    };
+
+    renderPanel(viewEl, bootText("loading", lang));
+    bootState.busy = true;
+    var prom = (async function () {
+      try {
+        if (typeof fetchFn !== "function") {
+          renderPanel(viewEl, bootText("net_err", lang), bootText("retry", lang), triggerRetry);
+          return {status: "error", reason: "no_fetch"};
+        }
+        var res = null;
+        var me = null;
+        var snap = null;
+        for (var attempt = 0; attempt < 2; attempt++) {
+          try {
+            res = await fetchBootPair(fetchFn);
+          } catch (e) {
+            renderPanel(viewEl, bootText("net_err", lang), bootText("retry", lang), triggerRetry);
+            return {status: "error", reason: "network"};
+          }
+          if (res.me.status === 401 || res.snap.status === 401) return redirectOnce();
+          if (res.snap.status === 503) {
+            renderPanel(viewEl, bootText("waiting", lang), bootText("retry", lang), triggerRetry);
+            if (typeof setTimer === "function" && retryDelayMs > 0) {
+              bootTimer = setTimer(function () { bootTimer = 0; void triggerRetry(); }, retryDelayMs);
+            }
+            return {status: "waiting", httpStatus: 503};
+          }
+          if (!res.me.ok || !res.snap.ok) {
+            var bad = !res.me.ok ? res.me : res.snap;
+            var msg = bad.badJson ? bootText("http_err", lang) : bootText("http_err", lang) + " (HTTP " + bad.status + ")";
+            renderPanel(viewEl, msg, bootText("retry", lang), triggerRetry);
+            return {status: "error", reason: bad.badJson ? "bad_json" : "http", httpStatus: bad.status};
+          }
+          me = res.me.body;
+          snap = res.snap.body;
+          if (Boolean(me.admin) !== Boolean(snap.access)) break;
+          if (attempt === 1) {
+            renderPanel(viewEl, bootText("mismatch", lang), bootText("retry", lang), triggerRetry);
+            return {status: "error", reason: "identity_mismatch"};
+          }
+        }
+        if (!me || !snap) {
+          renderPanel(viewEl, bootText("mismatch", lang), bootText("retry", lang), triggerRetry);
+          return {status: "error", reason: "identity_mismatch"};
+        }
+        var wantLang = me.resolved_lang === "en" || me.resolved_lang === "zh-CN" ? me.resolved_lang : lang;
+        if (wantLang !== lang && i18nAssets && typeof i18nAssets[wantLang] === "string") {
+          try { await loadDict(i18nAssets[wantLang]); } catch (e) { /* 回退已加载词典，不阻塞首屏 */ }
+        }
+        root.ME = me;
+        root.D = snap;
+        try {
+          await runScripts(scripts);
+        } catch (e) {
+          renderPanel(viewEl, bootText("script_err", wantLang), bootText("reload", wantLang), triggerReload);
+          return {status: "error", reason: "script_load"};
+        }
+        bootState.done = true;
+        root.__LABMON_BOOT_READY__ = true;
+        return {status: "ok", me: me, data: snap};
+      } finally {
+        bootState.busy = false;
+      }
+    })();
+    bootState.promise = prom;
+    root.__LABMON_BOOT_PROMISE__ = prom;
+    return prom;
+  }
+
+  root.labmonToLogin = labmonToLogin;
+  root.readOfflineBootstrapData = readOfflineBootstrapData;
+  root.loadOverviewBootstrap = loadOverviewBootstrap;
+
+  if (Array.isArray(root.__LABMON_BOOT_SCRIPTS__) && root.__LABMON_BOOT_SCRIPTS__.length > 0 && !root.__LABMON_MANUAL_BOOT__) {
+    void loadOverviewBootstrap();
+  }
+})(typeof globalThis !== "undefined" ? globalThis : window);

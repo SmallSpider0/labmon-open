@@ -154,10 +154,11 @@ labmon/web_assets.py    模板、词典、静态资源与离线导出（规范�
 labmon/page.html        项目页模板（page.css、page_js/*.js，离线单文件）
 labmon/overview.py      工作台数据（health/sched_view/occupancy），写 eta/sched/returned.json 并渲染 overview.html
 labmon/worker_history.py  跨主机资源、时长历史与重置水印，供独立机转送和 Colab 拼卡准入共用
-labmon/overview.html    工作台模板（overview.css，离线单文件）
+labmon/overview.html    工作台模板（overview.css；在线轻壳/离线单文件）
 labmon/overview_js/     工作台脚本：core/app/account/colab/home/sched/project/storage/fleet/fleetops/fleetgrab
 labmon/overview_js/help.js  问号提示与说明抽屉（按需加载 docs/intro.html）
 labmon/types/           接口与页面的类型声明
+labmon/web_boot.js      总览轻壳启动器；web/src/api/client.ts 为最小 TS 客户端
 labmon/common.js        两页共用的时间线、提示、请求与后台采集逻辑
 labmon/serve.py         看板服务：采集、巡检与 HTTP；权限见 docs/api.md，防跨站见 docs/workbench.md
 labmon/http_contract.py 记录查询解析与 OpenAPI 契约

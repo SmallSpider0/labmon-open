@@ -1966,7 +1966,7 @@ class EphemeralSelfService288Test(_EphemeralSelfService, LargeTest):
                 self.assertNotIn("Colab-SecretA", msg)
 
     def test_admin_primary_root_includes_my_colab_when_used(self):
-        """#364、#468：主节点管理员用过 Colab 时，GET / 首屏即带 my_colab；从未用过则隐藏。"""
+        """#364、#468：个人余额只随总览 JSON 返回，不影响首页壳。"""
         base_snap = {
             "generated": time.time(), "lan": True, "hosts": [], "projects": [], "archived": [],
             "colors": {}, "regs": [], "occ": {}, "event_kinds": {},
@@ -1980,28 +1980,26 @@ class EphemeralSelfService288Test(_EphemeralSelfService, LargeTest):
             with urlreq.urlopen(req, timeout=5) as r:
                 return r.status, r.read().decode("utf-8")
 
-        # 从未用过 Colab 时现渲染外链轻量壳（不走离线静态 index.html，#460），且首屏不含 my_colab
-        code, body = _get_root()
-        self.assertEqual(code, 200)
-        self.assertNotIn("STATIC_INDEX_SENTINEL", body)
-        self.assertIn('src="assets/common.', body)
-        self.assertNotIn('"my_colab"', body)
+        def overview():
+            code, data = self._req("/overview.json", token=self.boss_tok, method="GET")
+            self.assertEqual(code, 200)
+            return data
 
-        # 同步个人 Colab 余额后（无需手动开关）首屏即带 my_colab
+        code, shell = _get_root()
+        self.assertEqual(code, 200)
+        self.assertNotIn("STATIC_INDEX_SENTINEL", shell)
+        self.assertIn('src="assets/web-boot.', shell)
+        self.assertNotIn('"my_colab"', shell)
+        self.assertNotIn("my_colab", overview())
+
         EP.save_colab("boss", {"balance": 66.5, "rate": 1.96, "active": 1})
-        code, body = _get_root()
-        self.assertEqual(code, 200)
-        self.assertNotIn("STATIC_INDEX_SENTINEL", body)
-        self.assertIn('"my_colab"', body)
-        self.assertIn("66.5", body)
-        self.assertIn("1.96", body)
+        self.assertEqual(_get_root(), (200, shell))
+        colab = overview()["my_colab"]
+        self.assertEqual((colab["balance"], colab["rate"]), (66.5, 1.96))
 
-        # 清理个人 Colab 状态后首屏不再含 my_colab
         EP.remove_user_colab("boss")
-        code, body = _get_root()
-        self.assertEqual(code, 200)
-        self.assertNotIn("STATIC_INDEX_SENTINEL", body)
-        self.assertNotIn('"my_colab"', body)
+        self.assertEqual(_get_root(), (200, shell))
+        self.assertNotIn("my_colab", overview())
 
     def test_released_vs_offline_and_authorized_cleanup(self):
         """#366：区分正常释放（released=True）与心跳超时离线（released=False），验证受权清理接口、在线拦截、保留 usage.jsonl 与 CLI。"""

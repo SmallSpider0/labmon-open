@@ -1,4 +1,4 @@
-"""改页面时的离线预览：用页面测试的快照（snapshots.py）经 collect.write_page 渲染两页到临时目录（退出时删掉），起一个只读的静态服务看。
+"""改页面时的离线预览：用页面测试的快照（snapshots.py）生成在线总览壳和项目页到临时目录（退出时删掉），起一个只读的静态服务看。
 
     python3.11 tests/pages/preview.py [--port 8799] [--kind normal|evil|sparse|dense|many|overdue|longq|moved|deps|ephemeral|ephemeral_par|scale|lite] [--as admin|public|user|empty] [--prefix /pfx]
 
@@ -24,6 +24,7 @@ import shutil
 import signal
 import sys
 import tempfile
+from collections import Counter
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -411,7 +412,6 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
         for s in (snap["fleet"].get("servers") or []) + (snap["fleet"].get("mine") or []):
             (fdir / f"{s['id']}.json").write_text(json.dumps({"id": s["id"], "series": S._series(30, 61.0, 1)}, ensure_ascii=False), encoding="utf-8")
     (out / "api").mkdir(exist_ok=True)
-    (out / "api" / "me.json").write_text(json.dumps(me, ensure_ascii=False), encoding="utf-8")
     ann_api: dict = {"announcements": list(snap.get("announcements") or [])}
     if "announcements_all" in snap:
         ann_api["all"] = list(snap["announcements_all"] or [])
@@ -652,7 +652,7 @@ def _write_disk_assets(out: Path, snap: dict, *, is_adm: bool) -> None:
 
 
 def build(out: Path, kind: str = "normal", who=None) -> list[str]:
-    """渲染到 out，返回项目 id。who：(Ident, 入口)，给了就照看板服务填 ME、给普通用户换成 users.view 的快照，另写 /api/me、/api/users 与登录页。"""
+    """渲染到 out，返回项目 id。who：(Ident, 入口)，有身份时按 users.view 裁剪快照，另写账号接口与登录页。"""
     from labmon import collect as C
     from pages import snapshots as S
 
@@ -680,8 +680,16 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
                   "server_time": snap.get("generated") or S.NOW, "progress": dict(ar.get("progress") or {}), "policies": {}}
         (fdir / "recover.json").write_text(json.dumps(rv, ensure_ascii=False), encoding="utf-8")
     fill = (lambda f: f.write_text(C.fill(f.read_text(encoding="utf-8"), "ME", me), encoding="utf-8")) if me else (lambda f: None)
-    C.write_page("overview.html", snap, out / "index.html", title="调度总览")
-    fill(out / "index.html")
+    # 无指定身份的冒烟夹具沿用合成管理员视角，无需初始化账号库。
+    viewer = me or {"name": "boss", "role": "admin", "admin": True, "entry": "lan", "ops": True, "write": True,
+                    "scopes": ["read", "project", "admin"], "resolved_lang": "zh-CN"}
+    (out / "me.json").write_text(json.dumps(viewer, ensure_ascii=False), encoding="utf-8")
+    assets = C.asset_snapshot()
+    shell = C.render_page_raw("overview.html", asset_prefix="assets/", snapshot=assets, lang=viewer["resolved_lang"])
+    (out / "index.html").write_text(shell, encoding="utf-8")
+    (out / "assets").mkdir(exist_ok=True)
+    for name, (raw, _, _) in assets.bundle.assets.items():
+        (out / "assets" / name).write_bytes(raw)
     (out / "manifest.webmanifest").write_bytes(C.pwa_manifest())
     (out / "apple-touch-icon.png").write_bytes(C.pwa_icon_png())
     if kind == "auth_scope" and isinstance(snap.get("_auth_scope_all"), dict):
@@ -714,11 +722,7 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
         cb_dir.mkdir(parents=True, exist_ok=True)
         (cb_dir / "pools_all.json").write_text(json.dumps({"pools": ov_all["colab_pools"], "invitations": []}, ensure_ascii=False), encoding="utf-8")
         all_recs = list(S.events_maintenance()["global_events"]) + list(rec()) + list(ext_all.get("records") or [])
-        from labmon.records import cat_of as _cat_of
-        rec_cats: dict = {}
-        for _r in all_recs:
-            rec_cats[_cat_of(_r.get("kind"))] = rec_cats.get(_cat_of(_r.get("kind")), 0) + 1
-        (out / "records_all.json").write_text(json.dumps({"rows": all_recs, "more": False, "cats": rec_cats}, ensure_ascii=False), encoding="utf-8")
+        _write_records(out / "records_all.json", all_recs)
         pdir = out / "p" / "proj-amy"
         pdir.mkdir(parents=True, exist_ok=True)
         amy_ps = S.project_maintenance_ro()
@@ -728,16 +732,12 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
         amy_ev = S.events_maintenance()
         (pdir / "events.json").write_text(json.dumps({**amy_ev, "owner": "amy", "can_manage": False, "readonly": True}, ensure_ascii=False), encoding="utf-8")
     (out / "overview.json").write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
-    from labmon.records import cat_of
-    rows = rec()                                    # 形状照 serve 的 /records.json：{rows, more, cats}（不按查询串筛，各分类的条数照实给）
+    rows = rec()
     if who:
         from labmon import users as U
         if see := U.visible(who[0], acc):
             rows = [r for r in rows if see(r)]
-    cats: dict = {}
-    for r in rows:
-        cats[cat_of(r.get("kind"))] = cats.get(cat_of(r.get("kind")), 0) + 1
-    (out / "records.json").write_text(json.dumps({"rows": rows, "more": False, "cats": cats}, ensure_ascii=False), encoding="utf-8")
+    _write_records(out / "records.json", rows)
     own_projs = (set(acc.projects) if acc is not None else {q["id"] for q in snap.get("projects") or []}) if (who and who[0].role != "admin") else None
     # 为所有可见算力池与共享独立机写出 24h / 7d / 30d 双视角离线合成历史曲线（供 series.json 零 404 预览，#1153 / #1660）
     from labmon.pool import POOL_SERIES_RANGES
@@ -816,9 +816,83 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
     return _write_project_pages(out, snap, pj, ev, fill, C, own_projs=own_projs, who=who, ev_ctx=ev_ctx)
 
 
+def _write_records(path: Path, rows: list[dict]) -> None:
+    """静态冒烟输入保留全部合成行，预览服务再按请求筛选。"""
+    from labmon.http_contract import parse_records_query
+    data = _records_payload(rows, parse_records_query("/records.json?view=all&cats_only=1", 0))
+    data.update(rows=rows, more=False)
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
+def _record_text(e: dict) -> str:
+    from labmon import records as R
+
+    kind = e.get("kind")
+    tr = e.get("triage") or {}
+    detail = "" if kind in R.RAW_DETAIL_KINDS else e.get("detail") or ""
+    hay = f"{e.get('msg') or ''} {detail} {e.get('project') or ''} {e.get('target') or ''} {tr.get('note') or ''}"
+    if tr.get("issue") is not None:
+        hay += f" #{tr['issue']}"
+    if kind in R.NOTIFY_KINDS:
+        from labmon.push import CAT_LABELS
+        nc = R.notify_category(e)
+        hay += f" {nc} {CAT_LABELS.get(nc, '')} " + " ".join(e.get(k) or "" for k in ("to", "channel", "reason", "error"))
+    return hay.lower()
+
+
+def _records_payload(rows: list[dict], q) -> dict:
+    """仅查询已按预览账号裁剪的合成行。视图和分类计数先于子筛选与分页。"""
+    from labmon import records as R, users as U
+
+    words = (q.q or "").lower().split()
+    who = re.compile(rf"(?<![0-9A-Za-z]){re.escape(q.who)}(?![0-9A-Za-z])") if q.who else None
+    target = (q.to or "").strip().lower()
+    ncat, nres = (q.ncat or "").strip(), (q.nres or "").strip()
+    cats, views = Counter(), Counter()
+    result = {"view": q.view, "cats": None, "views": None}
+    if q.since > 0:
+        result["since"] = q.since
+    if q.cats or q.cats_only:
+        result.update(cats=cats, views=views)
+    page = []
+    # 同秒记录按写入序号倒序，与 events 表的排序一致。
+    for e in sorted(reversed(rows), key=lambda row: row["t"], reverse=True):
+        if not e["t"] or e["t"] < q.since or (q.host and q.host not in U._event_hosts(e)):
+            continue
+        if q.project and q.project not in U._event_projects(e):
+            continue
+        if who and e.get("who") != q.who and (e.get("who") or not who.search(e.get("msg") or "")):
+            continue
+        kind = e.get("kind")
+        if words:
+            hay = _record_text(e)
+            if not all(word in hay for word in words):
+                continue
+        if q.cats or q.cats_only:
+            views.update(v for v in R.RECORD_VIEWS if R.view_matches(kind, v))
+        if not R.view_matches(kind, q.view):
+            continue
+        cat = R.cat_of(kind)
+        cats[cat] += 1
+        if q.cats_only or (q.before is not None and e["t"] >= q.before) or (q.cat and cat != q.cat):
+            continue
+        if q.pending and (kind != "report" or not R.report_is_pending(e)):
+            continue
+        if target and (e.get("to") or "").lower() != target:
+            continue
+        if ncat and (kind not in R.NOTIFY_KINDS or R.notify_category(e) != ncat):
+            continue
+        if nres and (kind not in R.NOTIFY_KINDS or R.notify_result(e) != nres):
+            continue
+        page.append(e)
+    if not q.cats_only:
+        result.update(rows=page[:q.limit], more=len(page) > q.limit)
+    return result
+
+
 class Handler(SimpleHTTPRequestHandler):
     """静态目录，另把看板服务的几个无扩展名的路由对到文件上（/login、/api/me、/api/users）。"""
-    ALIAS = {"/login": "/login.html", "/api/me": "/api/me.json", "/api/users": "/api/users.json",
+    ALIAS = {"/login": "/login.html", "/api/users": "/api/users.json",
              "/api/announcements": "/api/announcements.json",
              "/api/account/google-email": "/api/account/google-email.json",
              "/api/colab/pools": "/api/colab/pools.json",
@@ -831,7 +905,7 @@ class Handler(SimpleHTTPRequestHandler):
              "/api/ephemeral/usage": "/api/ephemeral/usage.json"}
     prefix = ""                                     # --prefix：上面几条也挂在前缀下
 
-    def _send_json(self, status: int, obj: dict, *, etag_prefix: str = "") -> None:
+    def _send_json(self, status: int, obj: dict, *, etag_prefix: str = "", no_store: bool = False) -> None:
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         etag = f'"{etag_prefix}-{hashlib.sha256(body).hexdigest()[:12]}"' if etag_prefix else ""
         if etag and status == 200 and self.headers.get("If-None-Match") == etag:
@@ -841,7 +915,9 @@ class Handler(SimpleHTTPRequestHandler):
             return
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
-        if etag:
+        if no_store:
+            self.send_header("Cache-Control", "no-store")
+        elif etag:
             self.send_header("Cache-Control", "private, no-cache")
             self.send_header("ETag", etag)
         self.send_header("Content-Length", str(len(body)))
@@ -938,9 +1014,32 @@ class Handler(SimpleHTTPRequestHandler):
         self._send_json(200, payload, etag_prefix=f"preview-pjobs-{pid}")
         return True
 
+    def _serve_records(self) -> None:
+        from labmon.http_contract import parse_records_query
+        from labmon.util import now
+        try:
+            query = parse_records_query(self.path, now())
+        except ValueError as exc:
+            return self._send_json(400, {"error": str(exc)})
+        path = Path(self.translate_path(self.prefix + "/records.json"))
+        expanded = path.with_name("records_all.json")
+        if (query.scope == "all" or query.host or query.project) and expanded.is_file():
+            path = expanded
+        if not path.is_file():
+            return self._send_json(404, {"error": "预览记录不存在"})
+        rows = json.loads(path.read_text(encoding="utf-8"))["rows"]
+        return self._send_json(200, _records_payload(rows, query), etag_prefix="records")
+
     def do_GET(self):
         u = urlsplit(self.path)
         rel_p = u.path[len(self.prefix):] if self.prefix and u.path.startswith(self.prefix + "/") else (u.path if not self.prefix else "")
+        if rel_p == "/api/me":
+            me = Path(self.translate_path(self.prefix + "/me.json"))
+            if not me.is_file():
+                return self._send_json(404, {"error": "预览账号不存在"}, no_store=True)
+            return self._send_json(200, json.loads(me.read_text(encoding="utf-8")), no_store=True)
+        if rel_p == "/records.json":
+            return self._serve_records()
         if rel_p.startswith("/p/") and self._serve_project_api(rel_p, u.query):
             return
         if self.prefix and u.path.startswith(self.prefix + "/api/disk/"):
@@ -1216,49 +1315,6 @@ class Handler(SimpleHTTPRequestHandler):
             fp_ca = Path(self.translate_path(self.prefix + "/api/colab/pools_all.json"))
             if fp_ca.is_file():
                 return self._send_json(200, json.loads(fp_ca.read_text(encoding="utf-8")))
-        if u.path == self.prefix + "/records.json" and u.query:
-            rec_all = Path(self.translate_path(self.prefix + "/records_all.json"))
-            q_rec = {k: v[0] for k, v in qs_all.items()}
-            use_all_rec = (q_rec.get("scope") == "all" or bool(q_rec.get("host")) or bool(q_rec.get("project"))) and rec_all.is_file()
-            rec_path = rec_all if use_all_rec else Path(self.translate_path(self.prefix + "/records.json"))
-            if rec_path.is_file():
-                from labmon.records import cat_of, notify_category, notify_result
-                data = json.loads(rec_path.read_text(encoding="utf-8"))
-                q = q_rec
-                rows = data.get("rows") or []
-                cat_q, host_q, proj_q, who_q = q.get("cat") or None, q.get("host") or None, q.get("project") or None, q.get("who") or None
-                to_q, ncat_q, nres_q = (q.get("to") or "").strip().lower() or None, q.get("ncat") or None, q.get("nres") or None
-                words = (q.get("q") or "").lower().split()
-                lim = min(int(q.get("limit") or 200), 1000) if str(q.get("limit") or "200").isdigit() else 200
-                out = []
-                for e in rows:
-                    if cat_q and cat_of(e.get("kind")) != cat_q:
-                        continue
-                    if host_q and host_q not in {e.get("host"), *(e.get("hosts") or [])}:
-                        continue
-                    if proj_q and e.get("project") != proj_q:
-                        continue
-                    if who_q and e.get("who") != who_q and who_q not in (e.get("msg") or ""):
-                        continue
-                    if to_q and str(e.get("to") or "").lower() != to_q:
-                        continue
-                    if ncat_q and notify_category(e) != ncat_q:
-                        continue
-                    if nres_q and notify_result(e) != nres_q:
-                        continue
-                    if words:
-                        hay = f"{e.get('msg') or ''} {e.get('detail') or ''} {e.get('reason') or ''} {e.get('error') or ''} {e.get('to') or ''} {e.get('project') or ''}".lower()
-                        if not all(w in hay for w in words):
-                            continue
-                    out.append(e)
-                body = json.dumps({"rows": out[:lim], "more": len(out) > lim, "cats": data.get("cats") if ("cats" in q or "cats_only" in q) else None},
-                                  ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
         super().do_GET()
 
     def _post_recover_settings(self, req: dict) -> None:
@@ -1384,7 +1440,7 @@ class Handler(SimpleHTTPRequestHandler):
         return self._preview_save_host(req, hid=unquote(m[1]))
 
     def _post_push_prefs(self, req: dict) -> None:
-        me_path = Path(self.translate_path(self.prefix + "/api/me.json"))
+        me_path = Path(self.translate_path(self.prefix + "/me.json"))
         if not me_path.is_file():
             return self._send_json(404, {"error": "离线预览未初始化账号信息"})
         from labmon import push as P

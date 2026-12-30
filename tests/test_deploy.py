@@ -1467,6 +1467,53 @@ class LogTest(MediumTest):
         self.assertEqual(DP.D.tracebacks(text), ["OSError: a", "RuntimeError: b"])
 
 
+class PageCheckTest(SmallTest):
+    def test_boot_script_urls(self):
+        prefix = "window.__LABMON_BOOT_SCRIPTS__ = "
+        script = prefix + '["assets/common.123.js","../../assets/ov-app.456.js"];'
+        self.assertEqual(DP.html_assets(f"<script>{script}</script>"), {"common.123.js", "ov-app.456.js"})
+        self.assertEqual(DP.html_assets(f'<script type="application/json">{script}</script>'), set())
+        self.assertEqual(DP.html_assets("<script>if (window.__LABMON_BOOT_SCRIPTS__ === undefined) return;</script>"), set())
+        for value in ({}, "assets/a.js", [1], ["assets/../bad.js"], ["https://example.invalid/x.js"], ["assets/a.js\n"]):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                DP.html_assets(f"<script>{prefix}{json.dumps(value)};</script>")
+
+    def test_page_check_inputs_and_cleanup(self):
+        pages = {
+            "/": b'<script>window.__LABMON_BOOT_SCRIPTS__ = ["assets/ov-core.abc.js"];</script>',
+            "/assets/ov-core.abc.js": b"void 0;",
+            "/api/me": b'{"name":"demo"}',
+            "/overview.json": b"{}",
+            "/records.json?cats=1": b'{"rows":[]}',
+            "/records.json?cats_only=1": b'{"cats":{},"views":{}}',
+        }
+
+        def inspect_site(site):
+            for name, url in (("me.json", "/api/me"), ("records.json", "/records.json?cats=1"),
+                              ("assets/ov-core.abc.js", "/assets/ov-core.abc.js")):
+                self.assertEqual((site / name).read_bytes(), pages[url])
+            return [{"ok": True}]
+
+        with mock.patch.object(DP, "http", side_effect=lambda method, url: (200, pages[url])) as http, \
+                mock.patch.object(DP, "smoke", side_effect=inspect_site) as smoke:
+            ok, msg = DP.page_check({})
+        self.assertTrue(ok, msg)
+        self.assertNotIn("demo", msg)
+        self.assertCountEqual(http.call_args_list, [mock.call("GET", url) for url in pages])
+        self.assertFalse(smoke.call_args.args[0].exists())
+
+    def test_page_check_rejects_invalid_counts(self):
+        for code, body in [(503, b"{}"), (200, b"!"), (200, b"[]"), (200, b'{"cats":{}}'),
+                           (200, b'{"views":{},"cats":[]}'), (200, b'{"views":[],"cats":{}}'),
+                           (200, b'{"cats":{},"views":{},"rows":[]}'), (200, b'{"cats":{},"views":{},"more":false}')]:
+            with self.subTest(body=body), mock.patch.object(DP, "http", return_value=(code, body)), \
+                    mock.patch.object(DP, "smoke") as smoke:
+                ok, msg = DP.page_check({})
+                self.assertFalse(ok)
+                self.assertIn("cats_only=1", msg)
+                smoke.assert_not_called()
+
+
 @unittest.skipUnless(shutil.which("node"), "没有 node，页面冒烟检查跳过")
 class SmokeTest(LargeTest):
     """tests/pages/smoke.js：对 preview.build 渲染出的目录（布局同看板服务）全过；漏了 NaN、页面脚本出错都抓得到。"""
@@ -1517,7 +1564,9 @@ class SmokeTest(LargeTest):
         pages = {
             "/": C.render_page("overview.html", ov, asset_prefix="assets/").encode(),
             "/overview.json": json.dumps(ov, ensure_ascii=False).encode(),
-            "/records.json?cats": rec,
+            "/records.json?cats=1": rec,
+            "/records.json?cats_only=1": b'{"cats":{},"views":{}}',
+            "/api/me": (self.site / "me.json").read_bytes(),
         }
         for pid in self.ids:
             ps = json.loads((self.site / "p" / pid / "snapshot.json").read_text())
@@ -1558,6 +1607,7 @@ class SmokeTest(LargeTest):
             (http_site / "assets" / name).write_bytes(raw)
         (http_site / "index.html").write_text(C.render_page("overview.html", ov, asset_prefix="assets/"))
         (http_site / "overview.json").write_text(json.dumps(ov, ensure_ascii=False))
+        (http_site / "me.json").write_bytes((self.site / "me.json").read_bytes())
         (http_site / "records.json").write_bytes((self.site / "records.json").read_bytes())
         for pid in self.ids:
             pdir = http_site / "p" / pid
@@ -1597,7 +1647,9 @@ class SmokeTest(LargeTest):
         pages = {
             "/": b'<script>window.__LABMON_LAZY_MODULES__ = {"ov-help": "assets/ov-help.deadbeef0000.js"};</script>',
             "/overview.json": b"{}",
-            "/records.json?cats": b"{}",
+            "/records.json?cats=1": b"{}",
+            "/records.json?cats_only=1": b'{"cats":{},"views":{}}',
+            "/api/me": b"{}",
         }
         with mock.patch.object(DP, "http", side_effect=lambda m, p, **kw: (200, pages[p]) if p in pages else (404, b"")):
             ok, msg = DP.page_check({"projects": []})

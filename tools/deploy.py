@@ -609,23 +609,23 @@ def host_check(snap: dict, started: dict) -> tuple[bool, str]:
 _SCRIPT_TAG_RE = re.compile(r"<script\b([^>]*)>([\s\S]*?)</script>", re.IGNORECASE)
 _ASSET_REF_RE = re.compile(r'''(?:src|href)="((?:\.\./)*assets/[A-Za-z0-9._-]+)"''')
 _ASSET_URL_RE = re.compile(r"^(?:\.\./)*assets/([A-Za-z0-9][A-Za-z0-9._-]*)$")
-_LAZY_MODULES_RE = re.compile(r"window\.__LABMON_LAZY_MODULES__\s*=\s*([^;]*);")
+_SCRIPT_LIST_RE = re.compile(r"window\.__LABMON_(LAZY_MODULES|BOOT_SCRIPTS)__\s*=(?!=)\s*([^;]*);")
 
 
 def html_assets(html: str) -> set[str]:
-    """提取 HTML 中引用的带哈希静态资源文件名（src/href 与 __LABMON_LAZY_MODULES__，#460、#1796）。"""
+    """提取 HTML 中引用的带哈希静态资源文件名（标签、启动脚本和懒加载模块）。"""
     assets = {ref.rsplit("/", 1)[-1] for ref in _ASSET_REF_RE.findall(html)}
     for attrs, body in _SCRIPT_TAG_RE.findall(html):
         if re.search(r'\btype\s*=\s*["\']?application/json\b|\bsrc\s*=', attrs, re.IGNORECASE):
             continue
-        for raw in _LAZY_MODULES_RE.findall(body):
+        for key, raw in _SCRIPT_LIST_RE.findall(body):
             data = json.loads(raw)
-            if not isinstance(data, dict):
-                raise ValueError("__LABMON_LAZY_MODULES__ 不是对象")
-            for rel in data.values():
-                m = _ASSET_URL_RE.match(rel) if isinstance(rel, str) else None
+            if not isinstance(data, dict if key == "LAZY_MODULES" else list):
+                raise ValueError(f"__LABMON_{key}__ 格式错误")
+            for rel in data.values() if isinstance(data, dict) else data:
+                m = _ASSET_URL_RE.fullmatch(rel) if isinstance(rel, str) else None
                 if not m:
-                    raise ValueError(f"非法的懒加载脚本地址：{rel!r}")
+                    raise ValueError(f"__LABMON_{key}__ 含非法脚本地址")
                 assets.add(m.group(1))
     return assets
 
@@ -634,7 +634,18 @@ def page_check(snap: dict) -> tuple[bool | None, str]:
     """把看板上的工作台与各项目页（及其外链的带哈希静态资源，#460、#1796）下载到临时目录（布局同看板服务），交给 smoke.js 渲染。"""
     with tempfile.TemporaryDirectory(prefix="labmon-deploy-") as tmp:
         site = Path(tmp)
-        want = {"index.html": "/", "overview.json": "/overview.json", "records.json": "/records.json?cats"}
+        counts_url = "/records.json?cats_only=1"
+        code, raw = http("GET", counts_url)
+        if code != 200:
+            return False, f"取不到 {counts_url}（{code or '连不上'}）"
+        try:
+            counts = json.loads(raw)
+        except ValueError:
+            return False, f"{counts_url} 未返回有效 JSON"
+        if (not isinstance(counts, dict) or not all(isinstance(counts.get(k), dict) for k in ("cats", "views"))
+                or "rows" in counts or "more" in counts):
+            return False, f"{counts_url} 记录计数格式错误"
+        want = {"index.html": "/", "overview.json": "/overview.json", "records.json": "/records.json?cats=1", "me.json": "/api/me"}
         for p in snap.get("projects") or []:
             for f, u in (("index.html", ""), ("snapshot.json", "snapshot.json"), ("events.json", "events.json?days=2")):
                 want[f"p/{p['id']}/{f}"] = f"/p/{p['id']}/{u}"
