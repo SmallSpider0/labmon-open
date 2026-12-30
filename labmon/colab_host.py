@@ -1005,6 +1005,7 @@ class ColabHostDaemon:
         requester: HttpRequester | None = None,
         drive_auth: CD.DriveAuthProvider | None = None,
         clock: Callable[[], float] = util.now,
+        mono_ns: Callable[[], int] = time.monotonic_ns,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.pool_id = CLP.canonical_pool_id(pool_id)
@@ -1042,6 +1043,7 @@ class ColabHostDaemon:
         self._update_thread: threading.Thread | None = None
         self._update_ready: tuple[str, bool, dist.Installed] | None = None
         self.clock = clock
+        self.mono_ns = mono_ns
         self.sleep = sleep
         self.stop_ev = threading.Event()
         self.reconciled = False
@@ -2014,7 +2016,7 @@ class ColabHostDaemon:
             result.update(baseline)
         return dict(result, _sample=(rows, *self._next_sample_meta()))
 
-    def _failed_new(self, op_id, intent, before, combined):
+    def _failed_new(self, op_id, intent, before, combined, assign_ms):
         kind = CC.classify_error(combined, command="new")
         if kind == "unavailable":
             recovered = self._check_unavailable(op_id, intent, before)
@@ -2024,6 +2026,7 @@ class ColabHostDaemon:
         return {
             "op_id": op_id, "op": "new", "ok": False, "session_name": intent["session_name"],
             "error": CC.failure_summary(combined, kind, command="new"), "error_kind": kind,
+            **({"assign_ms": assign_ms} if kind == "unavailable" else {}),
             **({"http_code": code_map[kind]} if kind in code_map else {}),
         }
 
@@ -2049,6 +2052,7 @@ class ColabHostDaemon:
         with self._sample_lock:
             before = self._seen_complete_endpoints
         new_env = {"COLAB_CLI_REQUEST_TIMEOUT": os.environ.get("COLAB_CLI_REQUEST_TIMEOUT", DEFAULT_NEW_REQUEST_TIMEOUT_S)}
+        started = self.mono_ns()
         try:
             rc, out, err = CC.colab(self.runner, argv, DEFAULT_NEW_TIMEOUT_S, wait=self.sleep, idempotent=False, env=new_env)
         except (FileNotFoundError, PermissionError):
@@ -2058,6 +2062,7 @@ class ColabHostDaemon:
             rc, out, err = 1, "", f"TimeoutExpired{to_s}"
         except (OSError, subprocess.SubprocessError) as exc:
             rc, out, err = 1, "", str(exc)
+        assign_ms = max(0, self.mono_ns() - started) // 1_000_000
         if rc == 0:
             self.state.mark_inflight(op_id, dict(intent, cli_succeeded=True))
         combined = "\n".join(x for x in (out, err) if x)
@@ -2065,7 +2070,7 @@ class ColabHostDaemon:
         if cur_v or lat_v:
             self._note_cli_update_notice(cur_v, lat_v)
         if rc != 0:
-            return self._failed_new(op_id, intent, before, combined)
+            return self._failed_new(op_id, intent, before, combined, assign_ms)
         sessions, ls_err, _k, sid, sseq, obs_at = self._sample_sessions()
         if ls_err or _has_ambiguous_sessions(sessions):
             return self._new_result(op_id, sname, None)

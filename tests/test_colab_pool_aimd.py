@@ -67,14 +67,22 @@ class ColabTierRetryTest(MediumTest):
         return CP.colab_grab_tick(self.pid, t=at)["pools"][self.pid]["dispatched"]
 
     def test_503_retries_stay_inside_jitter_bounds(self):
-        op = self.first(["T4"], interval=30)
+        op = self.first(["T4"], interval=15)
         now = T0
         rng = mock.Mock()
-        for count, delay in enumerate((26, 34, 26, 34, 30, 34), 1):
+        replies = (dict(error_kind="transient", http_code=503), dict(error_kind="unavailable", error="HTTP 503"),
+                   dict(error_kind="transient", error="Colab 暂不可用 (503)"), dict(error="Service Unavailable"))
+        for count, base in enumerate((15, 15, 30, 60, 120, 180, 180), 1):
             now += 1
+            spread = base * 15 // 100
+            delay = base + (spread if count % 2 else -spread)
             rng.randint.return_value = delay
-            ack = CP.handle_grab_new_result(self.pid, op["op_id"], dict(error="HTTP 503, retry in 5 seconds"), t=now, rng=rng)
-            rng.randint.assert_called_with(26, 34)
+            reply = replies[(count - 1) % len(replies)]
+            ack = CP.handle_grab_new_result(self.pid, op["op_id"], reply, t=now, rng=rng)
+            replay = CP.handle_grab_new_result(self.pid, op["op_id"], reply, t=now, rng=rng)
+            self.assertTrue(replay["idempotent_replay"])
+            rng.randint.assert_called_once_with(base - spread, base + spread)
+            rng.reset_mock()
             self.assertEqual(ack["action"], "cooled_503")
             view = CP.get_pool_host_view(self.pid, who=self.owner, t=now)["grab"]
             task, = view["tasks"]
@@ -86,6 +94,28 @@ class ColabTierRetryTest(MediumTest):
             self.assertFalse(CP.colab_grab_tick(self.pid, t=now - 1)["pools"][self.pid]["dispatched"])
             op, = CP.colab_grab_tick(self.pid, t=now)["pools"][self.pid]["dispatched"]
             self.assertEqual(op["task_id"], task["id"])
+
+    def test_fast_503_advances_only_current_retry_and_capacity_resets(self):
+        op = self.first(["T4"])
+        now = T0
+        rng = mock.Mock()
+        rng.randint.side_effect = lambda lo, hi: (lo + hi) // 2
+        for ms, delay in [(5000, 15), (4999, 30), (5000, 30), (1, 120), (None, 15), (5000, 15), (None, 15), (4999, 30)]:
+            now += 6
+            reply = dict(http_code=503, assign_ms=ms) if ms is not None else dict(error_kind="capacity_412")
+            ack = CP.handle_grab_new_result(self.pid, op["op_id"], reply, t=now, rng=rng)
+            self.assertEqual(ack["action"], "cooled_503" if ms is not None else "cooled_412")
+            view = CP.get_pool_host_view(self.pid, who=self.owner, t=now)["grab"]
+            self.assertEqual(view["next_check_at"], now + delay)
+            now += delay
+            AG.provider_record_heartbeat(self.pid, dict(_sample(now), sessions=[]), provider_id="p1", t=now)
+            op, = CP.colab_grab_tick(self.pid, t=now)["pools"][self.pid]["dispatched"]
+
+    def test_stale_retry_cannot_shorten_active_503_cooldown(self):
+        grab = {"tier_cool": {"T4:std": T0 + 180}, "tier_transient_streak": {"503:T4:std": 6}}
+        targets = [{"accel": "T4"}]
+        G._align_tier_retry(grab, {"attempt": targets[0]}, targets, T0 + 15)
+        self.assertEqual(grab["tier_cool"], {"T4:std": T0 + 180})
 
     def check_round(self, order, duration):
         op = self.first(order)
