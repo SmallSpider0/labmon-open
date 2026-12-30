@@ -112,6 +112,19 @@ def _initial():
                 _forecast_retry=None, _prev_plan_epoch=0)
 
 
+def _empty_partial(w, result, key):
+    """同一批输入没有新预测时保留旧版。换主、策略变化和正常清空仍按新结果发布。"""
+    if w.plan_key is None or not w.plan_meta or result["plan_meta"].get("stale_reason") != "partial":
+        return False
+    if result["starts"] or result["plan_meta"].get("aggregate_complete") or any(v.get("rows") for v in result["plan_peers"].values()):
+        return False
+    projects = (result["plan"].get("aggregate") or {}).get("projects", {})
+    if any(row["eta"] for row in projects.values()):
+        return False
+    valid = w.starts or w.plan_meta.get("aggregate_complete")
+    return bool(valid) and _same_events(key, w.plan_key)
+
+
 class ForecastRuntime:
     """主循环独占发布权。整版换引用，命中和超时沿用上一版的占用差分。"""
     def __init__(self):
@@ -144,7 +157,11 @@ class ForecastRuntime:
                 if prior and old and _same_events(fc.key, old):
                     marks["prev_horizon"] = prior
                 solved = solve_selected(FrozenIR(fc), Budget(marks["start"], marks=marks))
-                result = solved.publication
+                if _empty_partial(w, solved.publication, fc.key):
+                    samples = {}
+                    marks["empty_partial"] = True
+                else:
+                    result = solved.publication
                 marks.update(solver=solved.diagnostics.actual_solver, fallback=solved.diagnostics.fallback)
         except _ForecastBackoff:
             aborted = False
@@ -192,11 +209,13 @@ def _field(name):
 
 _COUNTERS = ("input_jobs", "input_lanes", "dep_edges", "pass_completed", "ticks", "fit_calls",
              "ready_calls", "launched", "max_candidates", "horizon_covered_s",
-             "place_calls", "ready_probes", "wake_skips", "wake_hits", "stale_events", "audit_fallbacks")
+             "tail_ticks", "tail_probes", "place_calls", "ready_probes", "wake_skips", "wake_hits", "stale_events", "audit_fallbacks")
 
 
 def _reason(marks, old, key, periodic):
     # 命中直接返回，定时重算即使值相等也会换成新键。
+    if marks.get("empty_partial"):
+        return "empty_partial"
     if marks.get("backoff"):
         reason = "backoff"
     elif old is None:
@@ -234,6 +253,7 @@ def _forecast_diag(old, key, plan, now, marks, aborted, result, host, versions, 
     diag["key_ms"] = round(1000 * (main - sample), 3)
     diag["expand_ms"] = round(1000 * (marks.get("solve", end) - main), 3) if "main" in marks else 0
     diag["next_ms"] = round(1000 * marks.get("next_s", 0), 3)
+    diag["tail_ms"] = round(1000 * marks.get("tail_s", 0), 3)
     diag["publish_ms"] = round(1000 * (end - marks.get("done", end)), 3)
     diag["elapsed_ms"] = round(1000 * (end - marks["start"]), 3)
     return diag

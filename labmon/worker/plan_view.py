@@ -267,6 +267,9 @@ def _matched_run(job, current, key, st):
         return None if isinstance(st.get("running"), list) else job
     actual = current[key]
     if same_run(job, actual.get("t0"), actual):
+        # 相同的运行模式保留原行。补写缺省值会让投影误判整版车道已经变化。
+        if mode(job) == mode(actual) and bool(job.get("share_gpu")) == bool(actual.get("share_gpu")):
+            return job
         return dict(job, excl=mode(actual), share_gpu=actual.get("share_gpu"))
 
 

@@ -3,7 +3,7 @@ from collections import Counter
 from .. import frontier as _F
 from ... import common as _C, plan_view as _PV, pure as _P, queue as _Q, runtime as _RT
 from ...pure import _rel_t1
-from ..base import _check_budget, _limits, _soft_expired, spec_key
+from ..base import _check_budget, _instant_spec, _limits, _soft_expired, spec_key
 from ..windows import _stuck_reason
 from .bulk import _Bulk
 from .dispatch import _Dispatch
@@ -32,6 +32,8 @@ def _stop_prefix(marks, first, following):
         edge = max(old, edge - step)
     if raw >= _LONG_STEP:
         marks["horizon_covered_s"] = max(first, edge)
+    elif "near_limit" in marks:
+        marks["horizon_covered_s"] = max(first, raw // 300 * 300)
     return True
 
 
@@ -47,13 +49,16 @@ def _prefix_done(marks, first, following):
 class _BacklogRunner(_Dispatch, _Bulk):
     """分量共用一个事件堆、物理机容量与清单窗口。公平份额按执行池分别推进。"""
 
-    def _tick(self, t, push):
+    def _prepare(self, t, push):
         _check_budget()
         self._tick_advance(t, push)
         for s in self.st if not self.init_done or self.resume else ():
             scopes = s["scopes"] = {}
             for h in s["hosts"]:
                 scopes.setdefault(self.by_host[h], []).append(h)
+
+    def _tick(self, t, push):
+        self._prepare(t, push)
         # 从全空到满载，原算法只给实际试过的行记公平等待。保留这轮的逐行搜索，随后重建窗口。
         self.prune = self.indexed and (self.reasons is None or any(v.jobs for v in self.H.values()))
         if self.indexed and not self.prune:
@@ -172,13 +177,18 @@ class _BacklogRunner(_Dispatch, _Bulk):
         # 时钟决定还有下一个事件才停。首个事件和流体跳步的落点都必须做完。
         marks = self.marks
         assert marks is not None
-        _check_budget()
-        # 准备和选主也计时。全忙时先推进到本遍首次共享放行或自然结束，硬截止仍逐事件检查。
-        if (self.out and t > self.now and self.fluid_from is None
-                and _prefix_done(marks, self.out[0]["t0"] - self.now, t - self.now)):
+        if marks.get("tail_only"):
+            self._prepare(t, push)
             self.following = t
             self.partial = marks["partial"] = True
             return False
+        # 小队列等首次共享放行。大积压用完近景配额时，全忙也可在完整事件后交接。
+        if (t > self.now and self.fluid_from is None and (self.out or ("near_limit" in marks and _soft_expired()))
+                and _prefix_done(marks, self.out[0]["t0"] - self.now if self.out else 0, t - self.now)):
+            self.following = t
+            self.partial = marks["partial"] = True
+            return False
+        _check_budget()
         marks["ticks"] += 1
         before = self.launched_n
         try:
@@ -208,8 +218,19 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                           live_out=live_out, use_priv=use_priv, priv_out=priv_out, priv_host=priv_host, prev_place=prev_place, peer_out=peer_out, host_pool=host_pool, pools=pools, syncing=syncing, marks=marks).run()
 
 
-def _next_specs(jobs, host, room, trials, moves=None, pool=None):
+def _next_key(q, room, trials, instant, r):
+    # 资源相同的行也可能在等不同试跑名额、依赖或修复预约。
+    if instant and _P.job_block(room.S["pol"], r, q["project"], q):
+        return None
+    trial = _RT.canary_key(r, trials, r.get("known_short"))
+    identity = r["name"] if room.waiters or room.repairs else trial
+    return spec_key(_instant_spec(r) if instant and (r.get("dur") or 0) > 0 else r), identity
+
+
+def _next_specs(q, host, room, trials, pool, now):
     """同一规格只试一次。首行可放时不展开后续行。"""
+    jobs, moves = q["jobs"], q.get("moves")
+    instant = not trials and room.instant(now)
     seen = set()
     for r in jobs if moves or trials or room.waiters or room.repairs else _F.representatives(jobs):
         _check_budget()
@@ -217,11 +238,8 @@ def _next_specs(jobs, host, room, trials, moves=None, pool=None):
             continue
         if r["hold"] or r.get("gang") or host in (r.get("miss_hosts") or ()):
             continue
-        # 资源相同的行也可能在等不同试跑名额、依赖或修复预约。
-        trial = _RT.canary_key(r, trials, r.get("known_short"))
-        identity = r["name"] if room.waiters or room.repairs else trial
-        key = spec_key(r), identity
-        if key not in seen:
+        key = _next_key(q, room, trials, instant, r)
+        if key and key not in seen:
             seen.add(key)
             yield r
 
@@ -258,13 +276,14 @@ def backlog_next(now, q, view, running=(), *, host="_"):
                   and _Q.in_claim_pool(pool, frozen.get(x[1]), True))
         blocked = _RT.forecast_block(room.S["pol"], lane, active, pool) if trials else None
         # 只试放，不提交、不选举预约，后续候选也不继承前一候选的试跑名额。
-        for i, row in enumerate(specs or _next_specs(q["jobs"], host, room, trials, q.get("moves"), pool)):
+        for i, row in enumerate(specs or _next_specs(q, host, room, trials, pool, now)):
             _check_budget()
             if i == len(specs):
                 specs.append(row)
             if blocked and blocked(row, reserve=False):
                 continue
-            if runner._fit(state, runner._cand_job(state, row, t), t, i):
+            x = runner._cand_job(state, row, t)
+            if not room.cap_wait(x, t) and runner._fit(state, x, t, i):
                 best = round(t)
                 return False
         return bool(specs)

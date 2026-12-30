@@ -749,8 +749,11 @@ def filter_project_snapshot_for_viewer(snap: dict[str, Any], viewer: Actor | str
     - 按查看者当前实时成员集合裁剪未授权 colab:<owner> 主机、车道、任务、告警、stale、compute、事件与 colab_budget；
     - 管理员排障保留项目关联的池，交付链接仍单独核对提交者和绑定；
     - 无主项目（或多成员项目）预生成快照缺失当前查看者有权池时，从 SQLite 实时叠加其已授权 Colab 池车道与任务。"""
-    if viewer is None or not isinstance(snap, dict):
+    from .. import collect as CL
+    if not isinstance(snap, dict):
         return snap
+    if viewer is None:
+        return CL.without_project_ends(snap)
     from .. import users as U
     allowed = user_pool_ids(viewer)
     if U.full_view(viewer):
@@ -809,11 +812,10 @@ def filter_project_snapshot_for_viewer(snap: dict[str, Any], viewer: Actor | str
 
     _filter_pool_alerts_and_events(snap, allowed, hidden_hids, hidden_lids, out)
     if added_pool_data and proj_id:
-        from .. import collect as CL
         CL.add_pool_failures(out, str(proj_id))
 
     # 8. 若有池被隐藏或补建，重算 summary 及派生项目状态（groups、no_work_since、跑空告警、all_done_ts）
-    if hidden_lids or hidden_hids or added_pool_data:
+    if hidden_lids or hidden_hids or added_pool_data or len(kept_jobs) != len(snap.get("jobs") or ()):
         if isinstance(out.get("summary"), Mapping):
             sm = dict(out["summary"])
             sm["total"] = len(kept_jobs)
@@ -827,14 +829,13 @@ def filter_project_snapshot_for_viewer(snap: dict[str, Any], viewer: Actor | str
                 loaded_pcfg = PJ.load_cfg(proj_id)
             except Exception:  # noqa: BLE001 — 合成快照测试可能未落盘项目配置
                 loaded_pcfg = None
-        from .. import collect as CL
         snap_ts = float(out.get("generated") or out.get("ts") or util.now())
         CL.recompute_view_derived_state(out, loaded_pcfg, snap_ts)
 
     from .drive_plan import attach
     out["jobs"] = [dict(j) for j in kept_jobs]
     attach(out["jobs"], proj_id, viewer)
-    return out
+    return CL.without_project_ends(out)
 
 
 def waits_deps_overlay(

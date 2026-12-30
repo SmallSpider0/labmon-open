@@ -109,6 +109,22 @@ def version(st: dict) -> str | None:
     return None
 
 
+def project_ends(entries: dict, project: str) -> dict:
+    """只取选版后仍在发布机上的项目摘要，统一换算到看板时钟。"""
+    ends = {}
+    for entry in entries.values():
+        st = entry.get("status") or {}
+        summary = (st.get("plan") or {}).get("aggregate") or {}
+        row = (summary.get("projects") or {}).get(project)
+        if not row or offline(entry) or not entry.get("_plan_selected"):
+            continue
+        key = version(st)
+        if key and (st.get("plan_meta") or {}).get("stale_reason") == "partial":
+            end = _num(row.get("eta"))
+            ends[key] = (row.get("total"), end - clock_skew(entry) if end and not row.get("overflow") else None)
+    return ends
+
+
 def queue_key(home: str | None, hid: str | None, lane: dict, job: dict, index: int | None = None) -> tuple:
     """同盘清单按逻辑行归并。独立请求按主机和请求标识区分，缺标识时用本轮序号或对象标识。"""
     project, path, name = protocol.row_key(lane, job)

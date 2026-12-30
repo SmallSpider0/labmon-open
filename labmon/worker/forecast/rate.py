@@ -35,6 +35,13 @@ def _timeout_at(y, t):
     return t + max(0, y["timeout_min"] * 60 - (y.get("mono_elapsed") or 0))
 
 
+def _wall_end(natural, at):
+    """任务截止只保证释放资源，成功依赖仍需自然结束早于截止。"""
+    release = at + _C.KILL_GRACE_S
+    return (min(natural, release) if natural is not None else release,
+            natural is None or natural >= at, natural is None or natural > release)
+
+
 def _run_clock(jobs, S, t, update):
     """事件间按旧绝对速率结算。PS 只更新自然结束，截止与释放另算。"""
     timed = [y for y in jobs if y.get("pool_max_job_min") or y.get("timeout_min")]
@@ -62,10 +69,8 @@ def _run_clock(jobs, S, t, update):
         end = natural
         if y.get("timeout_min"):
             at = y["timeout_at"] = _timeout_at(y, t)
-            release = at + _C.KILL_GRACE_S
-            end = min(natural, release) if natural is not None else release
-            y.update(timeout_kind="task_wall", timeout_risk=natural is None or natural >= at,
-                     truncated=natural is None or natural > release)
+            end, risk, truncated = _wall_end(natural, at)
+            y.update(timeout_kind="task_wall", timeout_risk=risk, truncated=truncated)
         if limit:
             # 只标出预计触线时刻。越线后不再按新的拼卡速率改写过去。
             at = y.get("overrun_at")

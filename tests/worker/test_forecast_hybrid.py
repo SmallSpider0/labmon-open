@@ -1,17 +1,26 @@
 """混合推演只发布近景行和同版的项目摘要。"""
 import os
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from copy import copy
 from unittest.mock import patch
 
-from labmon import plan_view
+from labmon import collect, plan_view
 from labmon.worker import common, forecast as fc, pure
-from labmon.worker.forecast import solvers
+from labmon.worker.forecast import runtime, solvers
 from labmon.worker.forecast.protocol import Budget, FrozenIR
 from labmon.worker.forecast.solvers.hybrid import _Tail
+from tests.fixtures import Clock
 from tests.sizes import MediumTest, SmallTest
-from tests.test_plan_view import entry
+from tests.test_plan_view import QUEUE, entry
+from tests.worker.test_backlog import T, row, view
+from tests.worker.test_forecast_budget import backlog_input
 from tools import forecast_bench as bench
+
+
+class BudgetClock(Clock):
+    """让推演模块的预算时钟跟随夹具推进，不改进程时钟。"""
+    monotonic = Clock.time
 
 
 def lane(project, n, *, minutes=1, mode="gpu", joint=None, par=8) -> dict:
@@ -36,6 +45,18 @@ def summary(source, near=1):
 
 
 class HybridTest(SmallTest):
+    def test_release_reservation_invalidates_parallel_wait(self):
+        v = fc._RoomHost(view((1, 40), (0, 40)))
+        v.own[0]["lane"] = "q"
+        v.S["par_t"]["q"] = T
+        v.reserved["other"] = dict(cards=["c1"], until=T + 300)
+        x = dict(row("item", 3), key="item", lane="q", project="p", par=2, allowed=None)
+        self.assertIsNone(v.probe(x, T))
+        self.assertTrue(v.cap_wait(x, T))
+        v.reserved.clear()
+        self.assertIsNone(v.cap_wait(x, T))
+        self.assertIsNotNone(v.probe(x, T))
+
     def test_small_exact_and_fallback(self):
         src = workload([lane("p", 20)])
         small, _ = bench.solve(src)
@@ -161,6 +182,23 @@ class HybridTest(SmallTest):
         self.assertFalse(view["plan_meta"]["aggregate_complete"])
         self.assertIn("aggregate", st["plan"])
 
+    def test_running_defaults_keep_selected_summary(self):
+        entries = {h: entry(h, i, []) for i, h in enumerate(("node-a", "node-b"))}
+        st = entries["node-b"]["status"]
+        st["plan_meta"].update(complete=False, stale_reason="partial", aggregate_complete=True)
+        st["plan"]["aggregate"] = dict(projects={"proj": dict(total=2, eta=T + 90)}, buckets=[], overflow=0)
+        lane = st["plan"]["lanes"][0]
+        job = dict(name="live", run=True, gpus=[0], t0=T - 5, t1=T + 10)
+        lane["jobs"].append(job)
+        st["running"] = [dict(lane, **job, share_gpu=False, excl=None)]
+        selected = plan_view.by_host(entries)
+        self.assertTrue(plan_view.project_ends(selected, "proj"))
+        self.assertNotIn("excl", job)
+        st["running"][0]["excl"] = "host"
+        self.assertFalse(plan_view.project_ends(plan_view.by_host(entries), "proj"))
+        st["running"].clear()
+        self.assertFalse(plan_view.project_ends(plan_view.by_host(entries), "proj"))
+
     def test_winner_only_and_no_double_count(self):
         a = entry("node-a", 1, [("first", 60)])
         b = entry("node-b", 2, [("first", 90)])
@@ -177,8 +215,252 @@ class HybridTest(SmallTest):
         self.assertEqual(plan_view.QueueRows(view).counts(set(entries), {"pool"}), before)
         self.assertFalse(selected["node-b"]["plan_meta"]["complete"])
 
+    def test_policy_cache_rechecks_trial_occupancy(self):
+        jobs = [dict(row(n, 5), admit_min=5) for n in ("trial_s1", "other")]
+        q = dict(key="q", project="p", jobs=jobs, par=3, hosts=["a"], since=T)
+        r = fc._BacklogRunner(T, [q], {"a": dict(view((0, 40)), max_job_min=10)})
+        s, = r.st
+        with patch.object(pure, "job_block", wraps=pure.job_block) as check:
+            self.assertEqual(r._windows(s, 3, 3, T)[0], [0, 1])
+            s["run"].append(["p", "trial_s2", T + 10, "a", False])
+            self.assertEqual(r._windows(s, 3, 2, T)[0], [1])
+            self.assertEqual(r._windows(s, 3, 3, T + 10)[0], [0, 1])
+            self.assertEqual(check.call_count, 2)
+            r.H["a"].S["pol"]["max_job_min"] = 3
+            self.assertEqual(r._windows(s, 3, 3, T + 10)[0], [])
+
+    def test_next_probes_only_distinct_resources_until_release(self):
+        jobs = [dict(row("item%d" % i, i + 1), admit_min=i + 1) for i in range(500)]
+        q = dict(key="batch", project="proj", jobs=jobs)
+        calls = []
+        fit = fc._BacklogRunner._fit
+
+        def record(r, s, x, t, *args):
+            calls.append(t)
+            return fit(r, s, x, t, *args)
+
+        with patch.object(fc._BacklogRunner, "_fit", record):
+            self.assertEqual(fc.backlog_next(T, q, view((1, 40))), T + 60)
+        self.assertEqual(calls, [T, T + 60])
+        # 有截止时，先试过的长行放不下也要继续试短行。
+        q["jobs"] = list(reversed(jobs))
+        self.assertEqual(fc.backlog_next(T, q, view((0, 40), cut=(2, False))), T)
+
+    def test_slow_prefix_projects_only_selected_summary(self):
+        src = workload([lane("proj", 420)])
+        result = solvers.solve_selected(FrozenIR(src), Budget(time.monotonic(), soft_s=0), "hybrid_fluid")
+        publication = result.publication
+        self.assertFalse(publication["starts"])
+        eta = publication["plan"]["aggregate"]["projects"]["proj"]["eta"]
+        entries = {h: entry(h, i, []) for i, h in enumerate(("node-a", "node-b"))}
+        leader = entries["node-b"]
+        leader["clock_skew"] = 7
+        leader["status"]["plan"]["aggregate"] = publication["plan"]["aggregate"]
+        leader["status"]["plan_meta"].update(complete=False, stale_reason="partial", aggregate_complete=True)
+        leader["status"]["plan"]["lanes"] = []
+        selected = plan_view.by_host(entries)
+        sv = collect._shared_view(QUEUE, selected, T, pool_map={}, all_hosts=[])
+        self.assertFalse(sv["plans"])
+        ln = dict(id="batch", unfinished=420, eta_ts=None, plan_version=sv["plan_version"])
+        snap = dict(lanes=[ln], jobs=[dict(lane="batch", status="queued") for _ in range(420)])
+        summaries = plan_view.project_ends(selected, "proj")
+        collect._recompute_all_done_ts(snap, T, summaries)
+        self.assertEqual(snap["all_done_ts"], eta - 7)
+        self.assertIsNone(ln["eta_ts"])
+        collect.recompute_view_derived_state(snap, None, T)
+        self.assertEqual(snap["all_done_ts"], eta - 7)
+        snap["jobs"].pop()
+        collect.recompute_view_derived_state(snap, None, T)
+        self.assertIsNone(snap["all_done_ts"])
+        collect._recompute_all_done_ts(snap, T, summaries)
+        self.assertIsNone(snap["all_done_ts"])
+
 
 class HybridReplayTest(MediumTest):
+    def test_tail_wall_clock_releases_without_claiming_success(self):
+        q = lane("p", 410, par=1)
+        q["deps"]["p1"] = [["p", "p0"]]
+
+        def project(timeout, any_ok=False):
+            q["deps"]["p1"][0][2:] = [True] if any_ok else []
+            q["timeouts"] = {"p0": timeout}
+            src = workload([q])
+            self.assertEqual(next(iter(src.queues[1].values()))["jobs"][0]["timeout_min"], timeout)
+            result = solvers.solve_selected(FrozenIR(src), Budget(time.monotonic(), soft_s=0))
+            self.assertEqual(result.diagnostics.actual_solver, "hybrid_fluid")
+            return result.publication["plan"]["aggregate"]["projects"]["p"]
+
+        self.assertEqual(project(2)["eta"], 1000000 + 410 * 60)
+        self.assertEqual(project(.5)["overflow"], 409)
+        self.assertEqual(project(.5, True)["eta"], 1000000 + 409 * 60 + min(60, 30 + common.KILL_GRACE_S))
+
+    def test_tail_reuses_steady_slots_after_cap_expiry(self):
+        src = workload([lane("p", 420, par=2)], cards=1)
+        local = dict(src.sim_base, caps=({"c0": 1}, {"c0": src.as_of + 120}))
+        src.hosts = dict(src.hosts, **{src.host: local})
+        src.sim_base = local
+        budget = Budget(time.monotonic(), soft_s=0)
+        actual = solvers.solve_selected(FrozenIR(src), budget)
+        self.assertEqual(actual.diagnostics.actual_solver, "hybrid_fluid")
+        self.assertTrue(actual.publication["plan_meta"]["aggregate_complete"])
+        self.assertGreater(budget.marks["tail_s"], 0)
+        self.assertGreater(budget.marks["tail_ticks"], 10)
+        self.assertLess(budget.marks["tail_probes"], budget.marks["tail_ticks"] // 2)
+
+    def test_empty_partial_keeps_valid_plan_until_inputs_change(self):
+        src = workload([lane("p", 420)])
+        src.peer_versions = ()
+        src.key = {"policy": 1}
+        w = fc.ForecastMixin()
+        w._forecast_runtime = fc.ForecastRuntime()
+        w.host, w.peer_st, w.todo, w.wlog = src.host, {}, [], lambda msg: None
+        with patch.object(runtime, "build_forecast_input", return_value=src), \
+                patch.object(common, "FORECAST_SOFT_BUDGET_S", 0):
+            w.forecast([], [], {}, src.as_of, src.policy)
+            self.assertTrue(w.plan_meta["aggregate_complete"])
+            prior = w.plan
+            with patch.object(_Tail, "_summary", return_value=None):
+                w.forecast([], [], {}, src.as_of, src.policy)
+                self.assertIs(w.plan, prior)
+                self.assertEqual(w.forecast_diag["reason"], "empty_partial")
+                src.key = {"policy": 2}
+                w.forecast([], [], {}, src.as_of, src.policy)
+                self.assertIsNot(w.plan, prior)
+
+    def test_two_tick_gate_replay_preserves_reasons(self):
+        src = backlog_input(1500)
+        tick = fc._BacklogRunner._tick
+
+        def run():
+            clock, budget = BudgetClock(fixed=0), Budget(0, soft_s=.5, hard_s=2)
+
+            def advance(r, t, push):
+                more = tick(r, t, push)
+                if budget.marks["ticks"] == 2:
+                    clock.advance(.51)
+                return more
+
+            with patch.object(fc, "_time", clock), patch.object(fc._BacklogRunner, "_tick", advance):
+                result = solvers.solve_selected(FrozenIR(src), budget, "indexed_des")
+            self.assertEqual(result.diagnostics.actual_solver, "indexed_des")
+            self.assertEqual(budget.marks["ticks"], 2)
+            return result.publication, budget.marks
+
+        with patch.object(fc._RoomHost, "cap_wait", return_value=None):
+            reference, before = run()
+        actual, after = run()
+        self.assertEqual(actual, reference)
+        self.assertTrue(any(ln.get("eta_reasons") for ln in actual["plan"]["lanes"]))
+        self.assertLess(after["fit_calls"], before["fit_calls"])
+        self.assertLess(after["place_calls"], before["place_calls"] * .8)
+        self.assertEqual(after["ready_calls"], before["ready_calls"])
+
+    @staticmethod
+    @contextmanager
+    def _slow_machine():
+        clock = BudgetClock(fixed=0)
+
+        def slow(fn):
+            def call(*args, **kw):
+                clock.advance(.005)
+                return fn(*args, **kw)
+            return call
+
+        runner, room = fc._BacklogRunner, fc._RoomHost
+        with patch.object(fc, "_time", clock), patch.object(runner, "_fit", slow(runner._fit)), \
+                patch.object(room, "place", slow(room.place)):
+            yield clock
+
+    def test_slow_refresh_replaces_incomplete_version(self):
+        # 上一版每个项目有一条依赖未解。依赖解除后若超时沿用旧版，项目完成时间仍全空。
+        src = backlog_input(1500)
+        src.peer_versions = ()
+        prior, lanes = copy(src), {}
+        for key, q in src.queues[1].items():
+            jobs = list(q["jobs"])
+            jobs[-1] = dict(jobs[-1], deps=["missing"])
+            lanes[key] = dict(q, jobs=jobs)
+        prior.queues = ([], lanes, *src.queues[2:])
+        budget = Budget(time.monotonic(), soft_s=-1, hard_s=-1, near_s=300)
+        previous = solvers.solve_selected(FrozenIR(prior), budget, "hybrid_fluid").publication
+        w = fc.ForecastMixin()
+        w._forecast_runtime = fc.ForecastRuntime()
+        w._forecast_runtime.publish(previous, {}, None, None)
+        w.host, w.peer_st, w.todo, w.wlog = src.host, {}, [], lambda msg: None
+
+        def coverage():
+            n = 0
+            for project in w.plan["aggregate"]["projects"].values():
+                ln = dict(id="q", unfinished=project["total"], plan_version=w.plan_meta["plan_version"])
+                snap = dict(lanes=[ln], jobs=[dict(lane="q", status="queued") for _ in range(project["total"])])
+                collect._recompute_all_done_ts(snap, src.as_of, {ln["plan_version"]: (project["total"], project["eta"])})
+                n += int(bool(snap["all_done_ts"]))
+            return w.plan_meta["precision"]["near_complete"], w.plan_meta["precision"]["far_complete"], n
+
+        self.assertEqual(coverage(), (True, False, 0))
+        with self._slow_machine(), patch.object(runtime, "build_forecast_input", return_value=src), \
+                patch.object(common, "FORECAST_SOFT_BUDGET_S", .5), patch.object(common, "FORECAST_BUDGET_S", 2), \
+                patch.dict(os.environ, LABMON_FORECAST_SOLVER="hybrid_fluid"):
+            w.forecast([], [], {}, src.as_of, src.policy)
+        self.assertFalse(w.forecast_diag["aborted"])
+        self.assertEqual(coverage(), (True, True, 8))
+
+    def test_slow_fit_reserves_tail_and_discards_torn_tick(self):
+        src = backlog_input(1500)
+        budget = Budget(0, soft_s=.5, hard_s=2)
+        with self._slow_machine() as clock:
+            result = solvers.solve_selected(FrozenIR(src), budget, "hybrid_fluid")
+        data = result.publication
+        self.assertEqual(result.diagnostics.actual_solver, "hybrid_fluid")
+        self.assertLessEqual(clock.time(), .311)
+        self.assertFalse(data["starts"])
+        self.assertEqual(data["plan_meta"]["exact_until"], src.as_of)
+        self.assertTrue(data["plan_meta"]["precision"]["near_complete"])
+        self.assertTrue(data["plan_meta"]["precision"]["far_complete"])
+        self.assertTrue(data["plan_meta"]["aggregate_complete"])
+        rows = data["plan"]["aggregate"]["projects"]
+        self.assertEqual(len(rows), 8)
+        self.assertTrue(all(r["eta"] for r in rows.values()))
+        self.assertEqual(sum(r["total"] for r in rows.values()), 1500)
+        self.assertGreater(budget.marks["fit_calls"], 0)
+        self.assertFalse({"tail", "tail_only", "near_limit", "next_cache"} & budget.marks.keys())
+
+    def test_zero_prefix_respects_deadline_and_unknown_dependency(self):
+        q = lane("proj", 420, par=1)
+        q["deps"]["proj5"] = [["other", "unknown"]]
+        src = workload([q])
+        clock = BudgetClock(fixed=0)
+        original = _Tail.tick
+
+        def expire(tail, t, push):
+            clock.advance(2)
+            return original(tail, t, push)
+
+        with patch.object(fc, "_time", clock):
+            data = solvers.solve_selected(FrozenIR(src), Budget(0, soft_s=0), "hybrid_fluid").publication
+            self.assertTrue(data["plan_meta"]["precision"]["near_complete"])
+            self.assertFalse(data["plan_meta"]["precision"]["far_complete"])
+            self.assertFalse(data["plan_meta"]["aggregate_complete"])
+            self.assertEqual(data["plan"]["aggregate"]["overflow"], 415)
+            self.assertIsNone(data["plan"]["aggregate"]["projects"]["proj"]["eta"])
+            with patch.object(_Tail, "tick", expire), self.assertRaises(fc._ForecastTimeout):
+                solvers.solve_selected(FrozenIR(src), Budget(0, soft_s=0, hard_s=2), "hybrid_fluid")
+
+    def test_stop_on_first_complete_boundary(self):
+        src = workload([lane("proj", 420)])
+        tick, clock = fc._BacklogRunner._tick, BudgetClock(fixed=0)
+
+        def slow(r, t, push):
+            more = tick(r, t, push)
+            clock.advance(.26)
+            return more
+
+        with patch.object(fc, "_time", clock), patch.object(fc._BacklogRunner, "_tick", slow):
+            result = solvers.solve_selected(FrozenIR(src), Budget(0, soft_s=.5, hard_s=2), "hybrid_fluid")
+        self.assertEqual(result.diagnostics.counters["ticks"], 1)
+        self.assertTrue(result.publication["plan_meta"]["aggregate_complete"])
+        self.assertEqual(len(result.publication["starts"]), 2)
+
     def test_partial_batches_share_host(self):
         src = workload([dict(lane(p, 420), per_host=1) for p in ("p", "q")])
         expected, _, _ = bench.reference(src)
@@ -244,6 +526,9 @@ class HybridReplayTest(MediumTest):
                 result, _ = bench.solve(source, name, 300)
             return events, result
         expected, base = trace("indexed_des")
+        exact_events, exact = trace("exact_des")
+        self.assertEqual(exact_events, expected)
+        self.assertEqual(exact, base)
         actual, full = trace("hybrid_fluid")
         self.assertEqual(actual, expected)
         self.assertTrue(actual["launch"] and actual["ps"])

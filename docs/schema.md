@@ -15,7 +15,7 @@
   "revisions": {"summary": "fbde40427a2d836c", "jobs": "87066b12d5acc30e", "timeline": "59d23768e9a2e172", "resources": "76e434616f98cf5a"},
   "project_color": "#7F77DD",                  // 可选：项目全站主色（优先 monitor.toml 顶层 color，否则取工作台 24 色纯彩分配；禁止低饱和中性灰；单组未显式配色时沿用）
   "refresh": 60, "interval": 120,
-  "all_done_ts": 1793970791.0,                 // 各车道完成时间最大值（排不上、未知时长或临时主机准备中时为 null）；仅项目快照有
+  "all_done_ts": 1793970791.0,                 // 项目预计完成时间，含同版远景摘要。溢出或临时主机准备中时为 null
   "eta_hi": 1793985191,                        // 可选：项目保守完成时刻上界（整型 Unix 秒，严格 > all_done_ts 时输出）
   "eta_reasons": [{"k": "host_cut", "n": 1, "at": 1793960000}],   // 可选：主导最晚车道的 Top 3 瓶颈归因（k ∈ ext_busy|unknown_run|host_cut|fair_share|static_cap）
   "no_work_since": null,                       // 暂时没实验的起点（最后一个任务结束时刻）；此时不报常驻主机 host_down/host_expiring/disk_low/idle

@@ -369,7 +369,7 @@ class _Dispatch(_Placement):
                 seen.add(key)
                 at = last + _C.PAR_STEP_S
                 x = self._cand_job(s, c["r"], at)
-                if v.place(x, at, cache=self.ps_cache) is not None:
+                if v.probe(x, at, cache=self.ps_cache) is not None:
                     push(at)
                     scheduled.add(last)
 

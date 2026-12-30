@@ -152,7 +152,43 @@ class _RoomHost:
         self._cu_raw = {"c%s" % k: float(val) for k, val in v["cu"].items() if str(k).isdigit() and _fin(val)} if isinstance(v.get("cu"), dict) else {}
         self.cap_init_lanes, self.cap_until, self.cap_self_lanes, self._cc_ready = {}, dict(self._cu_raw), set(), False
         self.jobs, self.ends_at, self.ver, self.memo, self.why, self.code, self.firm, self.res = [], [], 0, {}, None, None, True, False
+        self._cap_stamp, self._cap_waits = None, {}
         self.reset_index()
+
+    def instant(self, t):
+        return not (self.waiters or self.repairs or self.S["cut"] or any((y["t0"] or t) > t for y in self.own))
+
+    @staticmethod
+    def _cap_key(x):
+        if x.get("hold") or x.get("per_host") or x.get("wpar_lim") is not None or x.get("gpar"):
+            return
+        if (x.get("dur") or 0) > 0:
+            allowed = x.get("allowed")
+            return (x.get("lane") or x["key"], x["ngpu"], None if allowed is None else tuple(allowed),
+                    x.get("cap_new"), x.get("par"), x.get("par_lvl"))
+
+    def _note_gate(self, x, t):
+        if self.code != "card_cap" or not self.instant(t):
+            return
+        # 并行观察窗也看空卡，增删留卡不会推进占用版本。
+        if self._cap_stamp != (t, self.ver, self.reserved):
+            self._cap_stamp = t, self.ver, self.reserved.copy()
+            self._cap_waits.clear()
+        key = self._cap_key(x)
+        if key:
+            self._cap_waits[key] = self.why
+
+    def cap_wait(self, x, t):
+        """同刻同车道的卡数门槛与行名、耗时无关。未来占位和依赖跳过会改变可见任务。"""
+        if self._cap_stamp == (t, self.ver, self.reserved):
+            return self._cap_waits.get(self._cap_key(x))
+
+    def probe(self, x, t, end=None, **kw):
+        why = self.cap_wait(x, t)
+        if why:
+            self.why, self.code, self.firm, self.res = why, "card_cap", True, False
+            return
+        return self.place(x, t, end, **kw)
 
     def reset_index(self):
         self.index = _R.index(self)
@@ -275,6 +311,7 @@ class _RoomHost:
                                               cap_until=self.cap_until, cap_init_lanes=self.cap_init_lanes)
             if xh_c is None:
                 self.why, self.code, self.res = why_g, gate_code or "card_cap", False
+                self._note_gate(x, t)
                 return None
             if indices:
                 xh_c = _prefer_cards(xh_c, indices, S, cache, self.model, exact=exact)

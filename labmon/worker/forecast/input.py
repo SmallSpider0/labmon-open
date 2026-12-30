@@ -347,10 +347,11 @@ def _capture_curves(jobs, models, curves):
             rows = {}
             for model in key[1]:
                 values = []
-                for k in range(1, _C.CONC_MAX + 1):
+                width = 1 if getattr(fn, "_flat", False) else _C.CONC_MAX
+                for k in range(1, width + 1):
                     d = _call_durk(fn, k, model)
                     values.append(_FrozenDict(d) if d else None)
-                rows[model] = tuple(values)
+                rows[model] = tuple(values) * (_C.CONC_MAX // width)
             curves[key] = _DurationCurve(_FrozenDict(rows), sig, has_model)
         job["durk"] = curves[key]
 

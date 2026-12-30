@@ -41,11 +41,20 @@ class _ForecastTimeout(Exception):
     pass
 
 
+class _NearTimeout(Exception):
+    """只中断本遍近景，整轮仍受原硬截止约束。"""
+
+
 def _check_budget():
     start = _forecast_start.get()
     limit = _limits.get()
-    if start != math.inf and 0 <= (limit.hard_s if limit else _C.FORECAST_BUDGET_S) <= _time.monotonic() - start:
+    if start == math.inf:
+        return
+    elapsed = _time.monotonic() - start
+    if 0 <= (limit.hard_s if limit else _C.FORECAST_BUDGET_S) <= elapsed:
         raise _ForecastTimeout
+    if limit and elapsed >= limit.marks.get("near_limit", math.inf):
+        raise _NearTimeout
 
 
 def _soft_expired(extra=0.0):
@@ -395,6 +404,14 @@ def _priv_lanes(qs):
 
 
 SPEC_ID = ("name", "deps", "deps_any", "durk")   # job_spec 里不进 spec_key 的：身份、依赖（积压推演另判）与开跑后才用的时长函数（dur_on）
+
+
+def _instant_spec(x):
+    """无截止、留卡和未来占位时，限时筛过的行只比较本刻准入。"""
+    row = x.copy()
+    for field in (*SPEC_ID, "dur", "cut", "admit_min", "cmd_sig"):
+        row.pop(field, None)
+    return row
 
 
 def spec_key(r):

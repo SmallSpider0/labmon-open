@@ -1887,7 +1887,7 @@ def status(pid: str, glob: dict | None = None, now: float | None = None, *,
     o.p(f"告警（{len(alerts)} 条）" + ("：" if alerts else ""))
     for a in alerts:
         o.p(f"  - [{a['key']}] {a['msg']}" + ("（用户也看得到）" if a.get("to") == "both" else "（要用户处理）" if a.get("to") == "user" else ""))
-    return o.done(0, data=snap)
+    return o.done(0, data=C.without_project_ends(snap))
 
 
 def disk(pid: str, psnap: dict | None = None) -> dict:
