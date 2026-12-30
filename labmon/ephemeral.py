@@ -993,32 +993,17 @@ def recovery_available(pid, card, now):
     ch = agent._chan(hid)
     if _channel_blocked(ch, card["instance_id"]):
         return False
-    return _credentials_missing(hid, now)
+    try:
+        tokens = agent._read_tokens(fresh=True)["tokens"]
+    except agent.TokenStoreError:
+        return False
+    return agent.handoff_available(tokens, hid, card["project"], card["instance_id"], card.get("recovery_op_id"), now)
 
 
 def _same_recovery_host(pid, rec, card):
     return (isinstance(rec, dict) and rec.get("colab_pool") == pid and _is_agent_rec(rec)
             and all(rec.get(k) == card[k] for k in ("host_id", "instance_id", "project", "attempt_id", "lease_id"))
             and rec.get("expected_launch_op_id") == card["vm_launch_op_id"])
-
-
-def _credentials_missing(hid, now):
-    from . import agent
-    try:
-        records = json.loads(agent.token_path().read_text(encoding="utf-8"))["tokens"]
-    except FileNotFoundError:
-        return True
-    except (KeyError, OSError, TypeError, ValueError):
-        return False
-    if not isinstance(records, dict) or not all(isinstance(v, dict) for v in records.values()):
-        return False
-    for token in records.values():
-        if token.get("host_id") != hid:
-            continue
-        expires = token.get("expires_at")
-        if type(expires) not in (int, float) or not 0 < expires < now:
-            return False
-    return True
 
 
 def issue_recovery(pid, request, now):
@@ -1051,13 +1036,7 @@ def auth_agent(headers, *, sync_only):
     from .util import now
     kind, _, raw = (headers.get("Authorization") or "").strip().partition(" ")
     if not raw.startswith(_RECOVERY_PREFIX):
-        who = agent.auth(headers, sync_only=sync_only, t=now())
-        if sync_only and who.instance_id:
-            with _RECOVERY_LOCK:
-                for key, (until, _, old) in list(_RECOVERY.items()):
-                    if until <= now() or (old["host_id"], old["instance_id"]) == (who.host_id, who.instance_id):
-                        _forget_recovery(key)
-        return who
+        return agent.auth(headers, sync_only=sync_only, t=now())
     if kind.lower() != "bearer" or not sync_only:
         raise users.Denied(403, "恢复授权仅可提交恢复回执")
     who = agent.AgentIdent("", _RECOVERY_PREFIX + agent._h(raw), "", ephemeral=True)
@@ -1068,19 +1047,30 @@ def auth_agent(headers, *, sync_only):
     return who
 
 
+def finish_handoff(op):
+    """普通通道的同代空闲同步提交后，才撤销本次恢复授权与回包缓存。"""
+    with _RECOVERY_LOCK:
+        for key, (_, _, request) in list(_RECOVERY.items()):
+            if request["recovery_op_id"] == op:
+                _forget_recovery(key)
+    from . import agent
+    with agent._edit_tokens() as data:
+        for token in data["tokens"].values():
+            if token.get("handoff_op") == op:
+                token.pop("handoff_op")
+                token.pop("handoff_generation")
+
+
 def restricted_agent(who):
     return who.token_hash.startswith(_RECOVERY_PREFIX)
 
 
-def retry_handoff(who, pid, request, proof, now):
+def retry_handoff(who, proof):
     """只补发同一清理回执丢失的响应，普通通道首次同步后即失效。"""
     from . import agent, users
     with _RECOVERY_LOCK:
         saved = _HANDOFF.get(who.token_hash)
-    hid = request["host_id"]
-    if (not saved or proof != saved[0] or not _same_recovery_host(pid, load_json(_file(hid), None), request)
-            or _channel_blocked(agent._chan(hid), request["instance_id"]) or agent.is_online(hid, t=now)
-            or agent._h(saved[1]) not in agent._read_tokens()["tokens"]):
+    if not saved or proof != saved[0] or agent._h(saved[1]) not in agent._read_tokens()["tokens"]:
         raise users.Denied(409, "交接回执已失效")
     return {"agent_token": saved[1]}
 
@@ -1098,7 +1088,8 @@ def resume_recovered_agent(who, pid, request, proof, now):
             if _channel_blocked(ch, iid):
                 raise users.Denied(409, "原通道已停止或换代")
             raw, _ = agent.issue_ephemeral_token(hid, project=request["project"], instance_id=iid,
-                                                 by=request["submitted_by"], t=now)
+                                                 by=request["submitted_by"], t=now,
+                                                 handoff=(request["recovery_op_id"], request["generation"]))
             ch.instance_id = iid
             ch.status_verified = ch.probe_verified = False
         with _RECOVERY_LOCK:

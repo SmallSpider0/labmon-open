@@ -62,7 +62,7 @@ class Recovery(MediumTest):
                     agent_absent=True, release_claimed=False, terminal=True, single_slot=True,
                     compute_state="ended", gpu_clear=True, result_state="pending")
 
-    def issue(self):
+    def issue(self, *, retry=False):
         proof = self.probe()
         response = self.heartbeat(proof)
         self.assertEqual(response["recovery_ack_ids"], ["receipt"])
@@ -71,14 +71,15 @@ class Recovery(MediumTest):
         token = job.pop("recovery_token")
         self.headers = {"Authorization": "Bearer " + token}
         self.assertNotIn(token, json.dumps(pool.get_pool(self.pid)))
-        self.assertIsNone(agent.token_info(self.name))
+        if not retry:
+            self.assertIsNone(agent.token_info(self.name))
         self.who = ephemeral.auth_agent(self.headers, sync_only=True)
         return dict(proof, agent_absent=False, stage="exited", warm_state="resetting", guard_state="rescuing")
 
     def sync(self, proof):
         return pool.reconcile_recovery(self.who, {"recovery_receipt": proof})
 
-    def test_recover_same_instance(self):
+    def cleaned(self):
         self.assertEqual(self.saved_card()["hold_from"], "result_unconfirmed")
         self.check_state("stopping", "releasing")
         proof = self.issue()
@@ -88,10 +89,14 @@ class Recovery(MediumTest):
         self.assertEqual(revoked["drive_stage"], "revoke")
         proof.update(stage="cleaned", guard_state="idle", warm_state="warm_idle",
                      drive_stage="expired", isolated_gen=proof["execution_gen"])
+        return proof
+
+    def test_recover_same_instance(self):
+        proof = self.cleaned()
         normal = self.sync(proof)
         card = self.saved_card()
         self.assertEqual((card["state"], card["idle_since"]), ("warm_idle", self.now))
-        self.assertNotIn("recovery", card)
+        self.assertEqual(card["recovery"]["phase"], "handoff_pending")
         self.assertTrue(card["recovery_keep"])
         # 受限回执不代表普通通道已上线，交接期间仍保卡。
         self.assertFalse(card["warm_agent_ready"])
@@ -102,17 +107,100 @@ class Recovery(MediumTest):
         with self.assertRaises(users.Denied):
             self.sync(dict(proof, project="other"))
         self.assertEqual(end, self.check_state("killed", "released"))
+        self.confirm_handoff(proof, normal)
+
+    def ordinary_sync(self, normal, report):
         who = ephemeral.auth_agent({"Authorization": "Bearer " + normal["agent_token"]}, sync_only=True)
+        self.assertEqual(who.instance_id, self.job["instance_id"])
+        body = dict(status={"running": []}, meta=dict(os="linux"), ephemeral_meta=dict(pool_lease=report, drained=False))
+        agent.sync(self.name, body, instance_id=who.instance_id, token_hash=who.token_hash, t=self.now)
+
+    def confirm_handoff(self, proof, normal):
+        self.ordinary_sync(normal, dict(proof, pool_id=self.pid, active_slots=[], keepalive_idle=True))
+        card = self.saved_card()
+        self.assertNotIn("recovery", card)
+        self.assertEqual((card["state"], card["idle_since"]), ("warm_idle", self.now))
+        self.assertTrue(card["warm_agent_ready"] and card["recovery_keep"])
+        self.assertFalse(ephemeral._RECOVERY or ephemeral._HANDOFF)
+        self.assertNotIn("handoff_op", agent.token_path().read_text())
+        self.assertIsNone(guard.release_permit(card, {}, self.now+99999, idle_s=0))
         with self.assertRaises(users.Denied):
             self.sync(proof)
-        self.assertEqual(who.instance_id, self.job["instance_id"])
-        report = dict(proof, pool_id=self.pid, active_slots=[], keepalive_idle=True)
-        body = dict(status={"running": []}, meta=dict(os="linux"), ephemeral_meta=dict(pool_lease=report, drained=False))
-        agent.sync(self.name, body, instance_id=who.instance_id, t=self.now)
         next_job = self.reserve("clone")
         self.assertEqual(next_job["instance_id"], self.job["instance_id"])
         self.assertNotEqual(next_job["attempt_id"], self.job["attempt_id"])
         self.assertNotEqual(next_job["lease_id"], self.job["lease_id"])
+
+    def restart_handoff(self, proof):
+        end = self.check_state("killed", "released")
+        ephemeral._RECOVERY.clear()
+        ephemeral._HANDOFF.clear()
+        with self.assertRaises(users.Denied):
+            self.sync(proof)
+        self.now += recovery.RECOVERY_TTL
+        self.clock.set(self.now)
+        self.inspect_cards(self.now)
+        self.assertFalse(self.heartbeat()["recovery_assignments"])
+        card = self.saved_card()
+        self.assertEqual(card["state"], "warm_idle")
+        self.assertIsNone(guard.release_permit(card, {}, self.now, idle_s=0))
+        self.assertEqual(card.get("recovery", {}).get("phase"), "probe_pending")
+        self.now = card["recovery"]["retry_at"]
+        new = self.issue(retry=True)
+        self.assertEqual(new["recovery_op_id"], proof["recovery_op_id"])
+        self.assertGreater(new["generation"], proof["generation"])
+        with self.assertRaises(users.Denied):
+            self.sync(proof)
+        self.assertEqual(self.sync(new), {"reconciling": True, "cleanup": False})
+        cleaned = dict(proof, generation=new["generation"])
+        normal = self.sync(cleaned)
+        self.assertEqual(end, self.check_state("killed", "released"))
+        self.assertEqual(self.result_state(self.job), "expired")
+        self.confirm_handoff(cleaned, normal)
+
+    def test_restart_after_cleanup_before_token(self):
+        proof = self.cleaned()
+        with patch.object(ephemeral, "resume_recovered_agent", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            self.sync(proof)
+        self.assertIsNone(agent.token_info(self.name))
+        self.restart_handoff(proof)
+
+    def test_restart_after_token_before_delivery(self):
+        proof = self.cleaned()
+        lost = self.sync(proof)["agent_token"]
+        self.assertNotIn(lost, agent.token_path().read_text())
+        with store.colab_read_conn() as db:
+            self.assertFalse(any(lost in line for line in db.iterdump()))
+        self.restart_handoff(proof)
+        with self.assertRaises(users.Denied):
+            ephemeral.auth_agent({"Authorization": "Bearer " + lost}, sync_only=True)
+
+    def test_handoff_requires_matching_ordinary_sync(self):
+        proof = self.cleaned()
+        normal = self.sync(proof)
+        ephemeral.auth_agent({"Authorization": "Bearer " + normal["agent_token"]}, sync_only=True)
+        self.assertEqual(normal, self.sync(proof))
+        self.ordinary_sync(normal, dict(proof, lease_gen=proof["lease_gen"]+1))
+        self.assertEqual(self.saved_card()["recovery"]["phase"], "handoff_pending")
+        self.assertIsNone(self.transaction(lambda conn, grab, card: pool._job_schedulable_in_conn(
+            conn, self.pid, self.ids["clone"], grab=grab, card=card, now=self.now)))
+        self.now += recovery.RECOVERY_TTL
+        self.heartbeat()
+        self.inspect_cards(self.now)
+        self.assertFalse(self.saved_card()["warm_agent_ready"])
+        self.confirm_handoff(proof, normal)
+
+    def test_handoff_preserves_unrelated_token(self):
+        proof = self.cleaned()
+        self.sync(proof)
+        other, _ = agent.issue_ephemeral_token(self.name, project=self.proj, instance_id=self.job["instance_id"],
+                                               by=self.member.name, t=self.now)
+        with self.assertRaises(users.Denied):
+            self.sync(proof)
+        self.now += recovery.RECOVERY_TTL
+        self.assertFalse(self.heartbeat()["recovery_assignments"])
+        self.assertEqual(self.saved_card()["recovery"]["phase"], "handoff_pending")
+        self.assertEqual(ephemeral.auth_agent({"Authorization": "Bearer " + other}, sync_only=True).host_id, self.name)
 
     def test_only_receipt_route_and_original_identity(self):
         proof = self.issue()
@@ -249,6 +337,10 @@ class Recovery(MediumTest):
         self.assertEqual(resumed.instance_id, self.job["instance_id"])
         self.assertFalse(resumed._lease_q)
         self.assertEqual(resumed._lease_stage, "cleaned")
+        # 使用看门狗实际生成的普通同步摘要，验证隔离回执能交接且不改写交付结论。
+        self.ordinary_sync({"agent_token": resumed.http._token}, resumed._build_ephemeral_meta()["pool_lease"])
+        self.assertNotIn("recovery", self.saved_card())
+        self.assertEqual(self.result_state(self.job), "expired")
         self.check_state("killed", "released")
 
     def run_vm(self, vm, vm_guard, module, start):

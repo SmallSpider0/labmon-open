@@ -49,11 +49,13 @@ CHANNEL_HOLDS = tuple(k for k, rule in HOLD_RULES.items() if "channel_idle" in r
 
 
 def recovery_candidate(card):
-    """重接始终留在隔离态，终态和交付仍须满足对应原因的证据表。"""
+    """清理前须满足隔离原因的证据表，清理后只续办尚未确认的交接。"""
     blocked = ("slot_states", "shared_slot", "active_slots", "append_cancel", "cancel_prepare",
                "identity_conflict", "orphan", "missing_count", "stop_delivered", "stop_op_id", "release_kind",
                "manual_stop", "stop_requested", "target_revoked", "revoked", "token_revoked")
-    return (card.get("state") == "reconcile_hold" and allows_evidence(card, "cleaned")
+    held = card.get("state") == "reconcile_hold" and allows_evidence(card, "cleaned")
+    handoff = card.get("state") == "warm_idle" and card.get("recovery_keep") and card.get("recovery")
+    return (bool(held or handoff)
             and card.get("guard_version") == 1 and not stopping(card, dispatch=False)
             and not any(card.get(k) for k in blocked))
 
@@ -129,7 +131,7 @@ def _idle_blocker(card, now):
     """排除看似空闲但仍有执行、交付或停机证据的卡。隔离后的副本另按提交者处理。"""
     if card.get("identity_conflict") or card.get("orphan"):
         return "identity"
-    if (any(card.get(k) for k in ("slot_states", "shared_slot", "active_slots", "active_attempt_ids", "local_busy"))
+    if (any(card.get(k) for k in ("recovery", "slot_states", "shared_slot", "active_slots", "active_attempt_ids", "local_busy"))
             or any(card.get(k) is not None for k in (
                 "attempt_id", "job_id", "pending_job", *START_FIELDS,
                 "reset_gen", "reset_attempt_id", "reset_lease_id", "cancel_prepare", "append_cancel", "last_cleanup",

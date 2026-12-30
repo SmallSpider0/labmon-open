@@ -42,9 +42,14 @@ def _same_attempt(conn, pid, card):
 def candidate(conn, pid, card):
     if not card_lifecycle.recovery_candidate(card):
         return False
+    if card["state"] == "warm_idle":
+        progress = card["recovery"]
+        return handoff_matches(card, progress) and _same_attempt(conn, pid, progress)
     if not all(card.get(k) for k in RECOVERY_KEYS):
         return False
     if not all(type(card[k]) is int and card[k] > 0 for k in ("execution_gen", "lease_gen", "reset_gen", "job_id")):
+        return False
+    if card.get("recovery") and not _match(card["recovery"], _identity(card)):
         return False
     return (card["lease_gen"] == card["reset_gen"] == card["execution_gen"] + 1
             and card.get("reset_attempt_id") == card["attempt_id"] and card.get("reset_lease_id") == card["lease_id"]
@@ -67,8 +72,8 @@ def _match(proof, expected):
     return all(type(proof.get(k)) is type(v) and proof[k] == v for k, v in expected.items())
 
 
-def _request(card, progress):
-    return dict(_identity(card), generation=progress["generation"], recovery_op_id=progress["recovery_op_id"])
+def _request(progress):
+    return dict(_identity(progress), generation=progress["generation"], recovery_op_id=progress["recovery_op_id"])
 
 
 def _probe_ready(proof, *, absent=True):
@@ -94,7 +99,7 @@ def _accept_probe(card, progress, receipt, now):
 
 
 def _advance(card, pid, progress, exchange, now):
-    request = _request(card, progress)
+    request = _request(progress)
     if progress["phase"] == "probe_pending" and "sent_at" in progress and now < progress["retry_at"]:
         for receipt in exchange.receipts:
             if _match(receipt, request):
@@ -103,7 +108,7 @@ def _advance(card, pid, progress, exchange, now):
                 return True
     if now < progress["retry_at"]:
         return False
-    if progress["phase"] in ("agent_pending", "reconciling") or (
+    if progress["phase"] in ("agent_pending", "reconciling", "handoff_pending") or (
             progress["phase"] == "probe_pending" and "sent_at" in progress):
         _retry(progress, now, "timeout")
         return True
@@ -161,7 +166,7 @@ class Exchange:
             if bool(card.get("recovery_provider")) != ready:
                 card["recovery_provider"] = ready
                 changed = True
-            if ready and card.get("state") == "reconcile_hold":
+            if ready and (card.get("state") == "reconcile_hold" or card.get("recovery")):
                 changed |= self._visit(conn, pid, grab, card, now)
         return changed
 
@@ -169,10 +174,7 @@ class Exchange:
         if not self.eligible(conn, pid, grab, card, now):
             return False
         begin(card, now)
-        progress = card.get("recovery")
-        if not progress or not _match(progress, _identity(card)):
-            return False
-        return _advance(card, pid, progress, self, now)
+        return _advance(card, pid, card["recovery"], self, now)
 
 
 def accept(card, request, proof, now):
@@ -180,13 +182,15 @@ def accept(card, request, proof, now):
     progress = card.get("recovery") or {}
     if progress.get("phase") not in ("agent_pending", "reconciling") or now >= progress["retry_at"]:
         return False
-    if not _match(request, _request(card, progress)) or not _match(progress, _identity(card)):
+    if not _match(request, _request(progress)):
         return False
     if not _match(proof, request) or not _probe_ready(proof, absent=False):
         return False
     if proof.get("stage") not in (("exited", "cleaned") if progress["phase"] == "reconciling" else ("exited",)):
         return False
     progress["phase"] = "reconciling"
+    if card["state"] == "warm_idle":
+        return True
     card.update(compute_state="ended")
     if type(proof.get("isolation_protocol")) is int:
         card["isolation_protocol"] = proof["isolation_protocol"]
@@ -203,12 +207,37 @@ def cleanup_allowed(card, proof):
     return result == "confirmed" or (result == "not_required" and card.get("sync_mode") == "off")
 
 
+def cleaned(proof):
+    return proof.get("stage") == "cleaned" and proof.get("guard_state") == "idle" and proof.get("warm_state") == "warm_idle"
+
+
 def handoff_matches(card, request):
+    """清理已撤去任务绑定，只能沿原物理租约和末次清理身份续接。"""
+    keys = ("host_id", "instance_id", "session_name", "vm_launch_op_id", "endpoint", "lease_id", "lease_gen", "project", "submitted_by")
     return (card.get("state") == "warm_idle" and card.get("recovery_keep") and not card.get("attempt_id")
             and card.get("cleaned_attempt_id") == request["attempt_id"]
-            and all(card.get(k) == request[k] for k in ("host_id", "instance_id", "vm_launch_op_id", "endpoint", "lease_gen")))
+            and _match(card, {k: request[k] for k in keys}))
 
 
-def complete(card, now):
-    card.pop("recovery")
+def awaiting_sync(card, request):
+    progress = card.get("recovery") or {}
+    return (progress.get("phase") == "handoff_pending" and handoff_matches(card, request)
+            and _match(request, _request(progress)))
+
+
+def await_handoff(card, now):
+    # 和清理同事务提交。原授权到期后仍可按原身份换代探测，不重做结算。
+    card["recovery"]["phase"] = "handoff_pending"
     card.update(recovery_keep=True, idle_since=now, warm_agent_ready=False)
+
+
+def confirm_handoff(card, pl, now):
+    """普通同步已匹配租约四元组。迟到的普通同步也可结束尚在退避的探测。"""
+    progress = card["recovery"]
+    if not handoff_matches(card, progress) or pl.get("stale") or pl.get("drained") or pl.get("active_slots"):
+        return False
+    if not cleaned(pl) or pl.get("instance_id") != progress["instance_id"] or pl.get("keepalive_idle") is False:
+        return False
+    card.pop("recovery")
+    card.update(idle_since=now, warm_agent_ready=True)
+    return True

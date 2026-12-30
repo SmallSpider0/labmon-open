@@ -1001,7 +1001,8 @@ def on_ephemeral_agent_synced(rec: Mapping[str, Any], *, t: float | None = None)
             finished, matched = _finish_terminals_in_tx(conn, batch, pid, hid, iid, now, jobs, tails)
             for report in _lease_reports(rec):
                 if report and report.get("instance_id", iid) == iid:
-                    lease_reconcile = _reconcile_slot_in_tx(conn, batch, pid, hid, iid, report, now, rec.get("drained"))
+                    lease_reconcile = _reconcile_slot_in_tx(conn, batch, pid, hid, iid, report, now, rec.get("drained"),
+                                                             ordinary=report is pl and rec.get("state") == "online")
             acks = completed_acks(conn, pid, hid, iid, pl)
     if frozen_blocked:
         if events:
@@ -1505,6 +1506,9 @@ def _reconcile_pool_lease_sync(
 
 
 def _after_lease_batch(batch, pid, hid, iid, now):
+    if batch.handoff_op:
+        from .. import ephemeral
+        ephemeral.finish_handoff(batch.handoff_op)
     if batch.binding is not None:
         from .. import ephemeral as EP
         EP.sync_pool_attempt_binding(hid, iid, clear_stale_jobs=True, **batch.binding)
@@ -1547,8 +1551,10 @@ def _recovery_controlled(pid, grab, card):
 
 def recovery_allowed(conn, pid, grab, card, now):
     from .. import ephemeral
-    return (recovery.candidate(conn, pid, card) and _recovery_controlled(pid, grab, card)
-            and _recovery_authorized(conn, pid, card) and ephemeral.recovery_available(pid, card, now))
+    if not recovery.candidate(conn, pid, card) or not _recovery_controlled(pid, grab, card):
+        return False
+    original = card["recovery"] if card["state"] == "warm_idle" else card
+    return _recovery_authorized(conn, pid, original) and ephemeral.recovery_available(pid, original, now)
 
 
 def reconcile_recovery(who, body):
@@ -1564,32 +1570,44 @@ def reconcile_recovery(who, body):
         card = batch.grab["warm_cards"].get(request["session_name"], {}) if batch else {}
         if not card or supply_blocked(pid, now):
             raise users.Denied(409, "原供给会话已变化")
-        if recovery.handoff_matches(card, request):
-            if _recovery_controlled(pid, batch.grab, card) and _recovery_authorized(conn, pid, request):
-                return ephemeral.retry_handoff(who, pid, request, proof, now)
+        if not recovery_allowed(conn, pid, batch.grab, card, now):
             raise users.Denied(409, "恢复交接授权已变化")
-        if not recovery_allowed(conn, pid, batch.grab, card, now) or not recovery.accept(card, request, proof, now):
+        if recovery.awaiting_sync(card, request):
+            return ephemeral.retry_handoff(who, proof)
+        if not recovery.accept(card, request, proof, now):
             raise users.Denied(409, "原租约或恢复授权已变化")
         batch.changed = True
-        allowed = recovery.cleanup_allowed(card, proof)
-        if not allowed or not _reconcile_cleaned(conn, batch, pid, card, proof, now):
-            return {"reconciling": True, "cleanup": allowed}
-        recovery.complete(card, now)
+        if card["state"] == "warm_idle":
+            # 结算已提交，只复核清理回执，不再授权清理或重记交付。
+            if not recovery.cleaned(proof):
+                return {"reconciling": True, "cleanup": False}
+        else:
+            allowed = recovery.cleanup_allowed(card, proof)
+            if not allowed or not _reconcile_cleaned(conn, batch, pid, card, proof, now):
+                return {"reconciling": True, "cleanup": allowed}
+        recovery.await_handoff(card, now)
     return ephemeral.resume_recovered_agent(who, pid, request, proof, now)
 
 
 def _reconcile_cleaned(conn, batch, pid, card, proof, now):
     """受限通道不得送普通同步。白名单只投影原代清理，复用交付核验和停单结算。"""
-    if proof.get("stage") != "cleaned" or proof.get("guard_state") != "idle" or proof.get("warm_state") != "warm_idle":
+    if not recovery.cleaned(proof):
         return False
     fields = (*DRIVE_KEYS, "guard_version", "guard_state", "result_state", "drive_stage", "isolation_protocol",
               "isolated_gen", "stage", "warm_state", "disk_block")
     pl = {key: proof[key] for key in fields if key in proof}
-    _reconcile_slot_in_tx(conn, batch, pid, card["host_id"], card["instance_id"], pl, now, False, recovery=True)
+    _reconcile_slot_in_tx(conn, batch, pid, card["host_id"], card["instance_id"], pl, now, False, restricted=True)
     return card.get("state") == "warm_idle"
 
 
-def _reconcile_slot_in_tx(conn, batch, pid, hid, iid, pl, now, drained, reset_release=None, *, recovery=False):
+def _confirm_handoff(batch, card, pl, now):
+    op = card["recovery"]["recovery_op_id"]
+    if recovery.confirm_handoff(card, pl, now):
+        batch.changed = True
+        batch.handoff_op = op
+
+
+def _reconcile_slot_in_tx(conn, batch, pid, hid, iid, pl, now, drained, reset_release=None, *, restricted=False, ordinary=False):
     """每次按当前槽位重新匹配。邻槽退出可能刚刚改变首槽或使整机恢复单槽。"""
     owner, grab, events = batch.owner, batch.grab, batch.events
     ws = str(pl.get("warm_state") or "")
@@ -1619,7 +1637,9 @@ def _reconcile_slot_in_tx(conn, batch, pid, hid, iid, pl, now, drained, reset_re
         out["ignored_identity_mismatch"] = True
         return out
     sname, card = matched_entry
-    if card.get("recovery") and not recovery:
+    if card.get("recovery") and not restricted:
+        if ordinary and not drained:
+            _confirm_handoff(batch, card, pl, now)
         return out
     vm = grab["warm_cards"][sname]
     report = _LeaseReport(pid, owner, sname, card, grab, now, out, events)
@@ -1685,7 +1705,7 @@ def _reconcile_slot_in_tx(conn, batch, pid, hid, iid, pl, now, drained, reset_re
         need_flush = _reconcile_drained(conn, report, pl_aid, stage, batch.idle_s)
         changed |= need_flush
     elif ws == "warm_idle" and can_clean and (
-        recovery or late_cleanup or card.get("state") in ("busy", "resetting", "draining_release")
+        restricted or late_cleanup or card.get("state") in ("busy", "resetting", "draining_release")
         or (card.get("state") == "reconcile_hold" and card.get("hold_from") in ("reset_timeout", "reset_blocked"))
     ):
         if reset_requests_release(card):

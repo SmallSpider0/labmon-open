@@ -15,6 +15,7 @@ class LeaseBatch:
     idle_s: int
     changed: bool = False
     flush: bool = False
+    handoff_op: str | None = None
     binding: dict[str, Any] | None = None
     events: list[dict[str, Any]] = field(default_factory=list)
     notices: list[tuple[str, str]] = field(default_factory=list)
