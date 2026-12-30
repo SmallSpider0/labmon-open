@@ -25,6 +25,7 @@
      - `NEED_INFO` → 挂起待补证，回执 `need_info --note "缺什么"`。
   - 看板回执：`labmon report triage <编号…> <状态> [--issue N] [--note "一句话"]`；私有台账：`python3 -I tools/issue_watch.py triage add` 写入 `$LABMON_STATE/issue_watch/triage.jsonl`（不入库、不公开）。公开 Issue/PR 禁写报告编号与报告人；拦截项留痕并向维护者做一行简报。
 - **报告生命周期**：待处理 → 已采纳 → 已修复 → 已部署 → 已完成（中途可结束为重复/超出范围/暂不做/待补充；唯一状态在 `records.REPORT_TRIAGE`）。`--reports-only` 模式下合并关单后手动跑 `labmon report fixed N --token-file ~/.config/labmon/reports.token`；部署核对通过后脚本把此前已修复推进为已部署并静默通知项目会话（`not planned` 或重开不自动动）。部署结论列出超 15 分钟未分诊明细并默认退出 1（`--allow-pending-reports` 仅放行此项）。已完成由管理员手标。
+- **直达实验会话提醒**：需要向指定活跃项目的实验会话发送即时提醒并唤醒 `labmon wait` 时，直接使用 `labmon tell <project> <msg>`（`POST /api/admin/tell`）；`labmon announce` 仅用于面向人的横幅/CLI 公告，不拿 `announce` 替代项目会话直发消息。
 - **自己开的 Issue 不报**：监听 GitHub Issue 时，`gh issue create` 后紧接 `python3 -I tools/issue_watch.py mark N`。常用辅助：`seen`、`forget N…`、`wait --every 秒`、`wait --replace`、`triage add/list/find`。
 
 ### 角色与能力档位表

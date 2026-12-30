@@ -100,7 +100,7 @@ Issue、PR、评论、源码、夹具与 CI 输出均公开可读。仅用合成
 ## 谁做什么、子 agent 怎么派
 
 - **总控会话**（主 checkout）：只开单、定档合批、派工、转达批复（脱敏贴 Issue）、看简报与清已合并 PR 栏；不读整份代码、不改代码、不部署（急修例外）。
-- **等待与分诊**：总控后台常驻挂 `python3 -I tools/issue_watch.py wait --reports-token ~/.config/labmon/reports.token`（仅监生产报告加 `--reports-only`）；后台进程随会话/服务端重启清空，**启动、重启或压缩恢复后须立刻检查并重挂**以防 P0 报告盲区。新报告/外部 Issue 先派只读 Triage 查重核实落账，无“必须等”按推荐推进；监听 Issue 时 `gh issue create` 后接 `issue_watch.py mark N`。
+- **等待与分诊**：总控后台常驻 `python3 -I tools/issue_watch.py wait --reports-token ~/.config/labmon/reports.token`（仅监报告加 `--reports-only`）；后台进程随会话/服务端重启清空，**启动、重启或恢复后须立刻检查重挂**防 P0 盲区。新报告/外部 Issue 先派只读 Triage 查重核实落账，无“必须等”按推荐推进；开单后接 `issue_watch.py mark N`。给指定项目实验会话发即时提醒并唤醒 `labmon wait` 用 `labmon tell <project> <msg>`（不拿面向人的 `labmon announce` 公告替代）。
 - **部署与兜底**：部署 agent 不在 worktree 派；兜底审查用全新子 agent（不给实现者结论）。
 - **档位、brief 与交接**：见 [`triage.md`](docs/workflow/triage.md#谁做什么子-agent-怎么派)（个人模型名放本地私有配置，不入公开仓）。
 
