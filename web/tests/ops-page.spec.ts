@@ -11,6 +11,7 @@ import HostDetailPage from "../src/pages/ops/HostDetailPage.vue";
 import HostsPage from "../src/pages/ops/HostsPage.vue";
 import MePage from "../src/pages/ops/MePage.vue";
 import PoolPage from "../src/pages/ops/PoolPage.vue";
+import PoolSwitcher from "../src/pages/ops/PoolSwitcher.vue";
 
 const DICT: Readonly<Record<string, string>> = {
   "admin.host_all_title": "All Hosts",
@@ -485,8 +486,12 @@ describe("PoolPage", () => {
     expect(w.find('.pcand-chip[href="#/hosts/scm/srv/s1"]').text()).toBe("OWNER");
     expect(w.find('.ent-sw-item[aria-current="page"]').attributes("data-ent-id")).toBe("p1");
 
-    await w.find('.ent-sw-item[data-ent-id="p2"]').trigger("click");
-    expect(bridge.nav).toHaveBeenCalledWith("#/pool/public/p2");
+    const swLink = w.find('.ent-sw-item[data-ent-id="p2"]');
+    expect(swLink.attributes("href")).toBe("#/pool/public/p2");
+    expect(swLink.attributes("data-ent-sw")).toBe("1");
+    const swEv = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
+    swLink.element.dispatchEvent(swEv);
+    expect(swEv.defaultPrevented).toBe(false);
 
     await w.find('button[data-pqf="joint"]').trigger("click");
     expect(bridge.setPoolQueueFilter).toHaveBeenCalledWith("p1", "joint");
@@ -579,5 +584,27 @@ describe("MePage", () => {
     expect(wOk.find("details[data-tokfold]").attributes("open")).toBeDefined();
     expect(wOk.find(".tok-list").text()).toBe("T1");
     wOk.unmount();
+  });
+
+  it("PoolSwitcher delegates click to global nav without preventDefault", () => {
+    const w = mount(PoolSwitcher, {
+      props: {
+        model: {
+          ariaLabel: "Switch pool",
+          headHtml: "",
+          items: [
+            { id: "p1", label: "P1", href: "#/pool/all/p1", dot: "ok", meta: "", tip: "", active: true },
+            { id: "p2", label: "P2", href: "#/pool/all/p2", dot: "warn", meta: "", tip: "", active: false },
+          ],
+        },
+      },
+    });
+    const links = w.findAll("a.ent-sw-item");
+    expect(links).toHaveLength(2);
+    expect(links[1]?.attributes("data-ent-sw")).toBe("1");
+    const ev = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
+    links[1]?.element.dispatchEvent(ev);
+    expect(ev.defaultPrevented).toBe(false);
+    w.unmount();
   });
 });

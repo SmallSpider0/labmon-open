@@ -3440,5 +3440,48 @@ class HostMaintenancePageTest(LargeTest):
         for k, v in res.items():
             self.assertTrue(v, f"M3-6 E2E 断言失败 {k}: {res}")
 
+    def test_v2_colab_island_online_e2e(self):
+        """M3-6b：在线 #/colab 挂载 v2-colab 岛，校验多池切换、只读契约、观察者、HTML 片段与离线兼容。"""
+        ov_data = S.overview_colab()
+        base_pool = ov_data["colab_pools"][0]
+        second_pool = {**base_pool, "pool_id": "colab:second", "label": "Second Pool", "_legacy_fallback": True, "sync_stale": True, "provider_online": False, "updated": ov_data["generated"] - 99999, "actions": None}
+        shared_obs = {**base_pool, "pool_id": "colab:shared-obs", "label": "Obs Pool", "is_owner": False, "viewer_role": "observer", "role": "observer", "members": ["owner", "alice"], "actions": None}
+        ov_data["colab_pools"] = [base_pool, second_pool, shared_obs]
+        ov_html = C.render_offline("overview.html", ov_data)
+        js = (
+            "const fs=require('fs'),vm=require('vm'),{mkCtx,run,leak,ADMIN_ME}=require('./tests/pages/dom.js');\n"
+            "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.ov.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
+            "const O=mkCtx(m[1],inp.data,{hash:'#/colab',filename:'overview.js',live:true,me:{...ADMIN_ME,account:true,lang:'zh-CN',resolved_lang:'zh-CN'}});\n"
+            "new vm.Script(fs.readFileSync('labmon/web_dist/v2-runtime.js','utf8'),{filename:'v2-runtime.js'}).runInContext(O);\n"
+            "new vm.Script(fs.readFileSync('labmon/web_dist/v2-colab.js','utf8'),{filename:'v2-colab.js'}).runInContext(O);\n"
+            "(async()=>{\n"
+            "  const view=O.document.getElementById('view');\n"
+            "  const go=async h=>{O.location.hash=h;run(O,'render(true);');await Promise.resolve();await Promise.resolve();return view.innerHTML;};\n"
+            "  const mineH=await go('#/colab');\n"
+            "  const onlinePhkg=run(O,'Object.keys(PHKG).some(k=>k.startsWith(\"ch:\"))');\n"
+            "  const secondH=await go('#/colab/mine/colab%3Asecond');\n"
+            "  const sharedH=await go('#/colab/shared/colab%3Ashared-obs');\n"
+            "  const active=run(O,'V2_ACTIVE?.kind');\n"
+            "  await go('#/');\n"
+            "  const unmounted=run(O,'!V2_ACTIVE');\n"
+            "  const offCtx=mkCtx(m[1],inp.data,{hash:'#/colab',filename:'overview.js',protocol:'file:'});\n"
+            "  const offH=run(offCtx,'colabPage()');\n"
+            "  const offPhkg=run(offCtx,'Object.keys(PHKG).some(k=>k.startsWith(\"ch:\"))');\n"
+            "  console.log(JSON.stringify({\n"
+            "    mineOk:mineH.includes('v2-mount-colab')&&mineH.includes('colab-pool-card')&&mineH.includes('ent-sw-bar')&&mineH.includes('data-ent-sw=\"1\"')&&/ent-sw-head[\\s\\S]*?<b>\\d+\\/\\d+<\\/b>/.test(mineH)&&!mineH.includes('&lt;b')&&!leak(mineH),\n"
+            "    onlinePhkg, offPhkg,\n"
+            "    roMissingOk:secondH.includes('colab-pool-card')&&secondH.includes('仅供查看')&&secondH.includes('<code>labmon colab sync</code>')&&!secondH.includes('&lt;code')&&!leak(secondH),\n"
+            "    obsOk:sharedH.includes('data-colab-ro=\"1\"')&&sharedH.includes('data-colab-ro-note=\"1\"')&&sharedH.includes('仅供查看')&&!leak(sharedH),\n"
+            "    switchedOk:active==='colab'&&unmounted,\n"
+            "    offOk:offH.includes('colab-pool-card')&&offH.includes('ent-sw-bar')&&offH.includes('仅供查看')&&!offH.includes('&lt;b')&&!leak(offH),\n"
+            "  }));\n"
+            "})().catch(e=>{console.error(e);process.exit(1);});\n"
+        )
+        p = self._run_maint_node(js, {"ov": ov_html, "data": ov_data})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout.strip())
+        for k, v in res.items():
+            self.assertTrue(v, f"M3-6b E2E 断言失败 {k}: {res}")
+
 if __name__ == "__main__":
     unittest.main()

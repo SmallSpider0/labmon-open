@@ -5750,16 +5750,25 @@ function colabLeavePoolSpec(p) {
 }
 
 /**
- * 单张 Colab 池主卡（1:1 复刻新版算力池 .card.pool-card）。
- * @param {any} p
- * @param {Map<string, any>} hostsById
- * @param {number} now
+ * 将含单个哨兵包裹片段的文案拆为结构化纯文本段（零 HTML 拼接、保留各语言词序）。
+ * @param {string} key
+ * @param {string} raw
  */
-function colabPoolCard(p, hostsById, now) {
-  const shared = colabIsShared(p);
-  const liveEntries = colabPoolLiveEntries(p, hostsById);
-  const effCap = colabEffectiveCap(p);
-  const capInfo = colabConcurrencySummary(p, now);
+function colabSplitMarkedPart(key, raw) {
+  const s = String(raw ?? "");
+  const i = s.indexOf("\u0001");
+  const j = i >= 0 ? s.indexOf("\u0002", i + 1) : -1;
+  if (i < 0 || j < 0) return {key, before: s.replace(/[\u0001\u0002]/g, ""), bold: "", after: ""};
+  return {key, before: s.slice(0, i), bold: s.slice(i + 1, j), after: s.slice(j + 1)};
+}
+
+/**
+ * 构造单张 Colab 池主卡的容量细分条模型（供 Vue 原生渲染与离线 segBar 共用）。
+ * @param {any} p
+ * @param {Array<any>} liveEntries
+ * @param {number} effCap
+ */
+function colabPoolSlimBarModel(p, liveEntries, effCap) {
   const runSlots = liveEntries.filter(x => (x.host && jobsOf(x.host).length > 0) || ["busy", "running", "start_pending"].includes(x.wc?.state || "")).length;
   const warmIdleSlots = Math.max(0, liveEntries.length - runSlots);
   const grabSub = Number(p.grab_summary?.submitting || 0);
@@ -5768,131 +5777,210 @@ function colabPoolCard(p, hostsById, now) {
   const extAdoptCnt = manualList.filter(s => s.adoptable).length;
   const barDenom = Math.max(effCap, runSlots + warmIdleSlots + grabSub + extCnt, 1);
   const segs = [];
-  if (runSlots > 0) segs.push({w: 100 * runSlots / barDenom, bg: "var(--accent)", tip: t("colab.pc_seg_run", {n: runSlots})});
-  if (warmIdleSlots > 0) segs.push({w: 100 * warmIdleSlots / barDenom, bg: "var(--ok)", op: 0.65, tip: t("colab.pc_seg_warm", {n: warmIdleSlots})});
-  if (grabSub > 0) segs.push({w: 100 * grabSub / barDenom, bg: "var(--warn)", tip: t("colab.pc_seg_sub", {n: grabSub})});
+  if (runSlots > 0) segs.push({key: "run", w: 100 * runSlots / barDenom, bg: "var(--accent)", tip: t("colab.pc_seg_run", {n: runSlots})});
+  if (warmIdleSlots > 0) segs.push({key: "warm", w: 100 * warmIdleSlots / barDenom, bg: "var(--ok)", op: 0.65, tip: t("colab.pc_seg_warm", {n: warmIdleSlots})});
+  if (grabSub > 0) segs.push({key: "sub", w: 100 * grabSub / barDenom, bg: "var(--warn)", tip: t("colab.pc_seg_sub", {n: grabSub})});
   if (extCnt > 0) {
     const extTip = extAdoptCnt === extCnt
       ? t("colab.pc_seg_ext", {n: extCnt})
       : t("colab.pc_seg_ext_partial", {n: extCnt, a: extAdoptCnt});
-    segs.push({w: 100 * extCnt / barDenom, bg: "var(--muted)", cls: "hatch", tip: extTip});
+    segs.push({key: "ext", w: 100 * extCnt / barDenom, bg: "var(--muted)", cls: "hatch", tip: extTip});
   }
-  const slimLeg = `<div class="pbar-leg colab-slim-leg sm mut">
-    <span class="${runSlots ? "" : "is-zero"}"><i class="dot" style="background:var(--accent)"></i>${esc(t("colab.pc_leg_run", {n: runSlots}))}</span>
-    <span class="${warmIdleSlots ? "" : "is-zero"}"><i class="dot" style="background:var(--ok);opacity:.72"></i>${esc(t("colab.pc_leg_warm", {n: warmIdleSlots}))}</span>
-    <span class="${grabSub ? "" : "is-zero"}"><i class="dot" style="background:var(--warn)"></i>${esc(t("colab.pc_leg_sub", {n: grabSub}))}</span>
-    <span class="${extCnt ? "" : "is-zero"}"><i class="dot hatch" style="background:var(--muted)"></i>${esc(t("colab.pc_leg_ext", {n: extCnt}))}</span>
-    <span class="sp"></span>
-    <span class="num">${esc(t("colab.pc_leg_cap", {cap: effCap}))}</span>
-  </div>`;
-  const slimBarHtml = `<div class="pool-slim-bar">${segBar(segs, {cls: "bar sm"})}${slimLeg}</div>`;
+  return {segs, runSlots, warmIdleSlots, grabSub, extCnt, effCap};
+}
 
+/**
+ * 构造主卡顶栏唯一关键标识徽标模型。
+ * @param {any} p
+ * @param {boolean} isObs
+ * @param {boolean} shared
+ * @param {string} modeTxt
+ * @param {any} driveSetup
+ * @param {boolean} ownerUpgradeTop
+ * @param {boolean} driveNeedsTop
+ */
+function colabPoolTopTagModel(p, isObs, shared, modeTxt, driveSetup, ownerUpgradeTop, driveNeedsTop) {
+  if (isObs) return {text: t("colab.obs_ro_badge"), cls: "badge b-mute tag-sm", ro: true, driveBadgePid: "", tip: ""};
+  if (ownerUpgradeTop) {
+    return {
+      text: t("colab.drive_badge_upgrade"),
+      cls: "badge b-warn tag-sm",
+      ro: false,
+      driveBadgePid: p.pool_id,
+      tip: driveSetup.upgradeRequired ? driveSetup.label : t("colab.supply_upgrade_old"),
+    };
+  }
+  if (driveNeedsTop) {
+    return {text: driveSetup.badge, cls: `badge b-${driveSetup.level} tag-sm`, ro: false, driveBadgePid: p.pool_id, tip: driveSetup.label};
+  }
+  return {text: modeTxt, cls: `badge ${shared ? "b-acc" : "b-mute"} tag-sm`, ro: false, driveBadgePid: "", tip: ""};
+}
+
+/**
+ * 构造主卡顶栏副行结构化片段（零 HTML 拼接）。
+ * @param {any} p
+ * @param {boolean} shared
+ * @param {string} modeTxt
+ * @param {any} driveSetup
+ * @param {any} upgradeSt
+ * @param {boolean} ownerUpgradeTop
+ * @param {boolean} driveNeedsTop
+ * @param {any} capInfo
+ * @param {Array<any>} gpuOrder
+ * @param {any} sm
+ * @param {any} stale
+ * @param {any} exp
+ */
+function colabPoolSubPartsModel(p, shared, modeTxt, driveSetup, upgradeSt, ownerUpgradeTop, driveNeedsTop, capInfo, gpuOrder, sm, stale, exp) {
+  const parts = [];
+  if (driveNeedsTop) {
+    parts.push({key: "mode", kind: "text", text: modeTxt});
+  } else if (!p.is_owner && upgradeSt.needed) {
+    parts.push({key: "prov-up", kind: "span", cls: "colab-sub-status is-mute", text: t("colab.pc_sub_prov_up")});
+  } else if (!p.is_owner && driveSetup.known && !(driveSetup.ready && (!colabPoolRequiresDriveSync(p) || driveSetup.autoSyncReady))) {
+    parts.push({key: "drive-wait", kind: "span", cls: "colab-sub-status is-mute", text: t(driveSetup.ready ? "colab.pc_sub_autosync_wait" : "colab.pc_sub_drive_wait")});
+  } else if (driveSetup.known) {
+    parts.push({key: "drive-badge", kind: "span", cls: `colab-sub-status is-${driveSetup.level}`, text: driveSetup.badge, driveBadgePid: p.pool_id, tip: driveSetup.label});
+  }
+  const capCls = capInfo.tone === "warn" ? " is-warn" : capInfo.tone === "acc" ? " is-acc" : "";
+  parts.push({key: "cap", kind: "span", cls: `colab-cap-hint${capCls}`, text: capInfo.text, capPid: p.pool_id, tip: capInfo.tip});
+  if (gpuOrder.length) parts.push({key: "gpu-order", kind: "text", text: colabGrabTargetsText(gpuOrder)});
+  if (shared) parts.push({key: "members", kind: "text", text: t("colab.pc_sub_members", {list: p.members.join(t("colab.sep_comma"))})});
+  if (sm.kind !== "ok") parts.push({key: "supply", kind: "text", text: sm.label});
+  else if (sm.sessionHint) parts.push({key: "supply", kind: "text", text: sm.sessionHint});
+  if (sm.upgradeHint && p.is_owner && !ownerUpgradeTop) parts.push({key: "upgrade-hint", kind: "span", cls: "colab-exp-warn", text: sm.upgradeHint});
+  if (stale) {
+    if (!p.is_owner) parts.push({key: "stale", kind: "text", text: t("colab.pc_stale_mem")});
+    else if (p._legacy_fallback) {
+      const sp = colabSplitMarkedPart("stale", t("colab.pc_stale_legacy", {cmd: "\u0001labmon colab sync\u0002"}));
+      parts.push({key: "stale", kind: "code-tpl", before: sp.before, code: sp.bold, after: sp.after});
+    } else {
+      parts.push({key: "stale", kind: "text", text: p.provider_online ? t("colab.pc_stale_on") : t("colab.pc_stale_off")});
+    }
+  }
+  const cuFloor = colabBalanceFloorState(p);
+  if (cuFloor.hit && cuFloor.minBal != null) {
+    parts.push({key: "cu-floor", kind: "span", cls: "colab-exp-warn", text: t("colab.pc_sub_cu_floor", {cu: fmtCu(cuFloor.minBal)})});
+  }
+  if (exp && (exp.level === "warn" || exp.level === "bad")) {
+    parts.push({key: "exp", kind: "span", cls: `colab-exp-${exp.level}`, text: exp.text});
+  }
+  return parts;
+}
+
+/**
+ * 单张 Colab 池主卡唯一视图模型（供在线 v2-colab 与离线单文件共用）。
+ * @param {any} p
+ * @param {Map<string, any>} hostsById
+ * @param {number} now
+ */
+function colabPoolCardModel(p, hostsById, now) {
+  const shared = colabIsShared(p);
+  const liveEntries = colabPoolLiveEntries(p, hostsById);
+  const effCap = colabEffectiveCap(p);
+  const capInfo = colabConcurrencySummary(p, now);
+  const slimBar = colabPoolSlimBarModel(p, liveEntries, effCap);
   const modeTxt = shared ? t("colab.pc_mode_shared", {n: p.members.length}) : t("colab.pc_mode_solo");
   const driveSetup = colabDriveSetupMeta(p);
   const upgradeSt = colabProviderUpgradeState(p, driveSetup);
   const isObs = colabIsObserver(p);
   const ownerUpgradeTop = !isObs && !!p.is_owner && upgradeSt.needed;
   const driveNeedsTop = !isObs && !!p.is_owner && (ownerUpgradeTop || (driveSetup.known && !driveSetup.ready));
-  // 顶栏严格仅留 1 个最关键标识（观察者显示只读排障徽标；池主待升级/未就绪云盘优先）
-  const topKeyTag = isObs
-    ? `<span class="badge b-mute tag-sm" data-colab-ro="1">${esc(t("colab.obs_ro_badge"))}</span>`
-    : ownerUpgradeTop
-    ? `<span class="badge b-warn tag-sm" data-colab-drive-badge="${esc(p.pool_id)}" ${tip(driveSetup.upgradeRequired ? driveSetup.label : t("colab.supply_upgrade_old"))}>${esc(t("colab.drive_badge_upgrade"))}</span>`
-    : driveNeedsTop
-      ? `<span class="badge b-${driveSetup.level} tag-sm" data-colab-drive-badge="${esc(p.pool_id)}" ${tip(driveSetup.label)}>${esc(driveSetup.badge)}</span>`
-      : `<span class="badge ${shared ? "b-acc" : "b-mute"} tag-sm">${esc(modeTxt)}</span>`;
+  const topKeyTag = colabPoolTopTagModel(p, isObs, shared, modeTxt, driveSetup, ownerUpgradeTop, driveNeedsTop);
   const gpuOrder = colabGrabProgressOf(p).targets;
   const stale = colabSyncStale(
     {updated: p.updated, sync_stale: p.sync_stale, rate: p.rate, active: p.active},
     {managed: !p._legacy_fallback, isOwner: !!p.is_owner, providerOnline: !!p.provider_online},
   );
-  // 分角色实时分步上手清单（全完/跑过首单自动收起；展示时合并云盘与供给引导，杜绝重复条与双蓝色主按钮）
-  const checklistHtml = p.is_owner
-    ? colabOwnerChecklistSec(p, liveEntries, now)
-    : colabMemberChecklistSec(p, liveEntries);
-  const topActsHtml = colabPoolHeaderActs(p);
-
+  const checklistHtml = p.is_owner ? colabOwnerChecklistSec(p, liveEntries, now) : colabMemberChecklistSec(p, liveEntries);
   const sm = colabSupplyMeta(p, now);
   const exp = colabExpireFor({expire_at: p.expire_at, effective_expire_at: p.effective_expire_at, lots: p.lots, next_lot: p.next_lot, pre_open: p.pre_open}, now);
-  const capCls = capInfo.tone === "warn" ? " is-warn" : capInfo.tone === "acc" ? " is-acc" : "";
-  // 卡头副行仅留卡内未重复的高价值元信息与高优警示；常规远期到期日与 CU 余额/速率只在卡内 CU 摘要行唯一展示
-  const subParts = [];
-  if (driveNeedsTop) subParts.push(esc(modeTxt));
-  else if (!p.is_owner && upgradeSt.needed) {
-    subParts.push(`<span class="colab-sub-status is-mute">${esc(t("colab.pc_sub_prov_up"))}</span>`);
-  } else if (!p.is_owner && driveSetup.known && !(driveSetup.ready && (!colabPoolRequiresDriveSync(p) || driveSetup.autoSyncReady))) {
-    subParts.push(`<span class="colab-sub-status is-mute">${esc(t(driveSetup.ready ? "colab.pc_sub_autosync_wait" : "colab.pc_sub_drive_wait"))}</span>`);
-  } else if (driveSetup.known) {
-    subParts.push(`<span class="colab-sub-status is-${driveSetup.level}" data-colab-drive-badge="${esc(p.pool_id)}" ${tip(driveSetup.label)}>${esc(driveSetup.badge)}</span>`);
-  }
-  subParts.push(`<span class="colab-cap-hint${capCls}" data-colab-cap="${esc(p.pool_id)}" ${tip(capInfo.tip)}>${esc(capInfo.text)}</span>`);
-  if (gpuOrder.length) subParts.push(esc(colabGrabTargetsText(gpuOrder)));
-  if (shared) subParts.push(esc(t("colab.pc_sub_members", {list: p.members.join(t("colab.sep_comma"))})));
-  if (sm.kind !== "ok") subParts.push(esc(sm.label));
-  else if (sm.sessionHint) subParts.push(esc(sm.sessionHint));
-  if (sm.upgradeHint && p.is_owner && !ownerUpgradeTop) subParts.push(`<span class="colab-exp-warn">${esc(sm.upgradeHint)}</span>`);
-  if (stale) {
-    subParts.push(
-      !p.is_owner
-        ? esc(t("colab.pc_stale_mem"))
-        : p._legacy_fallback
-          ? t("colab.pc_stale_legacy", {cmd: "<code>labmon colab sync</code>"})
-          : esc(p.provider_online ? t("colab.pc_stale_on") : t("colab.pc_stale_off")),
-    );
-  }
-  const cuFloor = colabBalanceFloorState(p);
-  if (cuFloor.hit && cuFloor.minBal != null) {
-    subParts.push(`<span class="colab-exp-warn">${esc(t("colab.pc_sub_cu_floor", {cu: fmtCu(cuFloor.minBal)}))}</span>`);
-  }
-  if (exp && (exp.level === "warn" || exp.level === "bad")) {
-    subParts.push(`<span class="colab-exp-${esc(exp.level)}">${esc(exp.text)}</span>`);
-  }
-  const subHtml = `<div class="pool-top-sub colab-pool-sub sm mut">${subParts.join(" · ")}</div>`;
+  const subParts = colabPoolSubPartsModel(p, shared, modeTxt, driveSetup, upgradeSt, ownerUpgradeTop, driveNeedsTop, capInfo, gpuOrder, sm, stale, exp);
+  const bottomHtml = colabTimelineSec(p, hostsById, now) + colabQueueSec(p, hostsById, now) + colabRacksSec(p, liveEntries, now);
+  return {
+    poolId: p.pool_id,
+    label: p.label,
+    helpHtml: helpTip("colab_overview"),
+    topKeyTag,
+    topActsHtml: colabPoolHeaderActs(p),
+    subParts,
+    slimBar,
+    manualBannerHtml: colabManualAdoptBanner(p, now),
+    showActionsMissing: !p.actions || !LIVE,
+    obsRoNote: isObs ? t("colab.obs_ro_note") : "",
+    supplyBannerHtml: isObs ? "" : colabSupplyBanner(p, now, {surface: "card"}),
+    upgradeBannerHtml: !isObs && p.is_owner ? colabProviderUpgradeBanner(p, driveSetup) : "",
+    driveStripHtml: isObs || checklistHtml ? "" : (p.is_owner ? colabDriveSetupStrip(p) : colabMyDriveStrip(p)),
+    cliHintHtml: !isObs && p.is_owner ? colabCliVersionStrip(p) : "",
+    grabPanelHtml: colabGrabProgressSec(p, now),
+    checklistHtml,
+    leftBodyHtml: colabMemberSec(p, liveEntries) + colabCompactResBars(p, liveEntries, now),
+    rightHistHtml: colabHistPanel(p),
+    bottomHtml,
+  };
+}
 
-  // 待收编手工实例（网页 / CLI）置顶直达行动条（无手工会话时不渲染）
-  const manualBannerHtml = colabManualAdoptBanner(p, now);
-
-  // 供给健康 / 离线冻结 / 结果抢救高优横幅，以及池主旧版供给端黄色操作横幅（绝不被新手清单吞掉）
-  const supplyBannerHtml = isObs ? `<div class="lanbar ro-notice" style="margin:8px 14px 0" data-colab-ro-note="1">${esc(t("colab.obs_ro_note"))}</div>` : colabSupplyBanner(p, now, {surface: "card"});
-  const upgradeBannerHtml = !isObs && p.is_owner ? colabProviderUpgradeBanner(p, driveSetup) : "";
-  const driveStripHtml = isObs || checklistHtml
-    ? ""
-    : (p.is_owner ? colabDriveSetupStrip(p) : colabMyDriveStrip(p));
-  const cliHintHtml = !isObs && p.is_owner ? colabCliVersionStrip(p) : "";
-
-  // 自动抢卡进度直显面板（无活跃抢卡/冷却/冻结时不渲染，零空噪声）
-  const grabPanelHtml = colabGrabProgressSec(p, now);
-
-  const leftBodyHtml = colabMemberSec(p, liveEntries) + colabCompactResBars(p, liveEntries, now);
-  const rightHistHtml = colabHistPanel(p);
-  const timelineHtml = colabTimelineSec(p, hostsById, now);
-  const bottomHtml = timelineHtml
-    + colabQueueSec(p, hostsById, now)
-    + colabRacksSec(p, liveEntries, now);
-
-  return `<div class="card pool-card colab-pool-card" data-colab-pool="${esc(p.pool_id)}">
+/**
+ * 从主卡视图模型渲染离线单文件 HTML（1:1 复用同一份数据）。
+ * @param {any} m
+ */
+function colabPoolCardFromModel(m) {
+  const sb = m.slimBar;
+  const slimLeg = `<div class="pbar-leg colab-slim-leg sm mut">
+    <span class="${sb.runSlots ? "" : "is-zero"}"><i class="dot" style="background:var(--accent)"></i>${esc(t("colab.pc_leg_run", {n: sb.runSlots}))}</span>
+    <span class="${sb.warmIdleSlots ? "" : "is-zero"}"><i class="dot" style="background:var(--ok);opacity:.72"></i>${esc(t("colab.pc_leg_warm", {n: sb.warmIdleSlots}))}</span>
+    <span class="${sb.grabSub ? "" : "is-zero"}"><i class="dot" style="background:var(--warn)"></i>${esc(t("colab.pc_leg_sub", {n: sb.grabSub}))}</span>
+    <span class="${sb.extCnt ? "" : "is-zero"}"><i class="dot hatch" style="background:var(--muted)"></i>${esc(t("colab.pc_leg_ext", {n: sb.extCnt}))}</span>
+    <span class="sp"></span>
+    <span class="num">${esc(t("colab.pc_leg_cap", {cap: sb.effCap}))}</span>
+  </div>`;
+  const slimBarHtml = `<div class="pool-slim-bar">${segBar(sb.segs, {cls: "bar sm"})}${slimLeg}</div>`;
+  const tk = m.topKeyTag;
+  const tkAttrs = (tk.ro ? ' data-colab-ro="1"' : "")
+    + (tk.driveBadgePid ? ` data-colab-drive-badge="${esc(tk.driveBadgePid)}"` : "")
+    + (tk.tip ? ` ${tip(tk.tip)}` : "");
+  const topKeyHtml = `<span class="${esc(tk.cls)}"${tkAttrs}>${esc(tk.text)}</span>`;
+  const subHtml = `<div class="pool-top-sub colab-pool-sub sm mut">${m.subParts.map(part => {
+    if (part.kind === "code-tpl") return `${esc(part.before || "")}${part.code ? `<code>${esc(part.code)}</code>` : ""}${esc(part.after || "")}`;
+    if (part.kind === "span") {
+      const attrs = (part.driveBadgePid ? ` data-colab-drive-badge="${esc(part.driveBadgePid)}"` : "")
+        + (part.capPid ? ` data-colab-cap="${esc(part.capPid)}"` : "")
+        + (part.tip ? ` ${tip(part.tip)}` : "");
+      return `<span class="${esc(part.cls || "")}"${attrs}>${esc(part.text || "")}</span>`;
+    }
+    return esc(part.text || "");
+  }).join(" · ")}</div>`;
+  const supplyBannerHtml = m.obsRoNote
+    ? `<div class="lanbar ro-notice" style="margin:8px 14px 0" data-colab-ro-note="1">${esc(m.obsRoNote)}</div>`
+    : m.supplyBannerHtml;
+  return `<div class="card pool-card colab-pool-card" data-colab-pool="${esc(m.poolId)}">
     <div class="pool-top">
       <div class="chd wrap pool-top-hd">
-        <span class="pool-top-l"><b>${esc(p.label)}</b>${helpTip("colab_overview")}${copyIdCode(p.pool_id, "sm")}${topKeyTag}</span>
-        <span class="pool-top-r"><span class="colab-top-acts">${topActsHtml}</span></span>
+        <span class="pool-top-l"><b>${esc(m.label)}</b>${m.helpHtml}${copyIdCode(m.poolId, "sm")}${topKeyHtml}</span>
+        <span class="pool-top-r"><span class="colab-top-acts">${m.topActsHtml}</span></span>
       </div>
       ${subHtml}
       ${slimBarHtml}
     </div>
-    ${manualBannerHtml}
-    ${!p.actions || !LIVE ? `<div class="lanbar ro-notice">${esc(t("colab.actions_missing"))}</div>` : ""}
+    ${m.manualBannerHtml}
+    ${m.showActionsMissing ? `<div class="lanbar ro-notice">${esc(t("colab.actions_missing"))}</div>` : ""}
     ${supplyBannerHtml}
-    ${upgradeBannerHtml}
-    ${driveStripHtml}
-    ${cliHintHtml}
-    ${grabPanelHtml}
-    ${checklistHtml}
+    ${m.upgradeBannerHtml}
+    ${m.driveStripHtml}
+    ${m.cliHintHtml}
+    ${m.grabPanelHtml}
+    ${m.checklistHtml}
     <div class="pool-ws-grid">
-      <div class="pool-ws-left">${leftBodyHtml}</div>
-      <div class="pool-ws-right">${rightHistHtml}</div>
+      <div class="pool-ws-left">${m.leftBodyHtml}</div>
+      <div class="pool-ws-right">${m.rightHistHtml}</div>
     </div>
-    <div class="pool-bottom">${bottomHtml}</div>
+    <div class="pool-bottom">${m.bottomHtml}</div>
   </div>`;
+}
+
+// 可删：仅离线单文件（无 v2-colab）回退使用，随 M4 离线导出改造一并移除。
+function colabPoolCard(p, hostsById, now) {
+  return colabPoolCardFromModel(colabPoolCardModel(p, hostsById, now));
 }
 
 
@@ -5903,17 +5991,18 @@ function colabPageTab(r = route(), model = colabPageModel()) {
   return !model.mine.length && model.sharedByOthers.length ? "shared" : "mine";
 }
 
-/** 构造 Colab 池顶部单选切换条（复用 entitySwitcher 与 colabSupplyMeta，≥ 2 个池时展示）。 */
-function colabMultiSwitcher(realPools, activeId, tab, hostsById, now = (D?.generated || Date.now() / 1000)) {
-  if (realPools.length < 2) return "";
+/** 构造 Colab 池顶部单选切换条唯一视图模型（≥ 2 个池时展示，结构化片段零 HTML 拼接）。 */
+function colabMultiSwitcherModel(realPools, activeId, tab, hostsById, now = (D?.generated || Date.now() / 1000)) {
+  if (realPools.length < 2) return null;
   const totSlots = realPools.reduce((a, p) => a + colabPoolLiveEntries(p, hostsById).length, 0);
   const totMax = realPools.reduce((a, p) => a + colabEffectiveCap(p), 0);
   const totQ = realPools.reduce((a, p) => a + (p.waiting_total ?? p.job_counts?.queued ?? 0), 0);
   const totBal = realPools.reduce((a, p) => a + (typeof p.balance === "number" ? p.balance : 0), 0);
-  const headHtml = `<b>${esc(t("colab.sw_head_cnt", {n: realPools.length}))}</b>${helpTip("colab_overview")}`
-    + `<span class="mut">·</span><span>${t("colab.sw_head_active", {used: `<b>${totSlots}`, max: `${totMax}</b>`})}</span>`
-    + `<span class="mut">·</span><span>${t("colab.sw_head_q", {n: `<b>${totQ}</b>`})}</span>`
-    + `<span class="mut">·</span><span>${t("colab.sw_head_bal", {cu: `<b>${fmtCu(totBal)}</b>`})}</span>`;
+  const headParts = [
+    colabSplitMarkedPart("active", t("colab.sw_head_active", {used: `\u0001${totSlots}`, max: `${totMax}\u0002`})),
+    colabSplitMarkedPart("q", t("colab.sw_head_q", {n: `\u0001${totQ}\u0002`})),
+    colabSplitMarkedPart("bal", t("colab.sw_head_bal", {cu: `\u0001${fmtCu(totBal)}\u0002`})),
+  ];
   const supplyShort = {
     rescuing: t("colab.supply_rescuing_lbl"),
     release_unconfirmed: t("colab.supply_rel_unconf_lbl"),
@@ -5954,29 +6043,101 @@ function colabMultiSwitcher(realPools, activeId, tab, hostsById, now = (D?.gener
       dot,
       meta,
       tip: t("colab.sw_tip_fmt", {label: lbl, parts: tipParts.join(t("colab.sep_comma"))}),
+      active: p.pool_id === activeId,
     };
   });
-  return entitySwitcher({ariaLabel: t("colab.sw_aria"), headHtml, items, activeId});
+  return {
+    ariaLabel: t("colab.sw_aria"),
+    headCountText: t("colab.sw_head_cnt", {n: realPools.length}),
+    headHelpHtml: helpTip("colab_overview"),
+    headParts,
+    items,
+  };
 }
 
-function colabPage(model = colabPageModel()) {
-  colabHistClear();
-  if (LIVE && ME?.name) colabEnsureLive(false);
+/**
+ * 从切换条视图模型渲染离线 HTML（复用 entitySwitcher）。
+ * @param {any} m
+ */
+function colabMultiSwitcherFromModel(m) {
+  if (!m || !m.items || m.items.length < 2) return "";
+  const headHtml = `<b>${esc(m.headCountText)}</b>${m.headHelpHtml}`
+    + m.headParts.map(pt => `<span class="mut">·</span><span>${esc(pt.before)}${pt.bold ? `<b>${esc(pt.bold)}</b>` : ""}${esc(pt.after)}</span>`).join("");
+  const activeId = m.items.find(x => x.active)?.id || "";
+  return entitySwitcher({ariaLabel: m.ariaLabel, headHtml, items: m.items, activeId});
+}
+
+// 可删：仅离线单文件（无 v2-colab）回退使用，随 M4 离线导出改造一并移除。
+function colabMultiSwitcher(realPools, activeId, tab, hostsById, now = (D?.generated || Date.now() / 1000)) {
+  return colabMultiSwitcherFromModel(colabMultiSwitcherModel(realPools, activeId, tab, hostsById, now));
+}
+
+/**
+ * 构造 Colab 一级页（#/colab）唯一视图模型（无副作用；供在线 v2-colab 与离线单文件共用）。
+ * 注意：不覆盖 core.js 的纯分组函数 colabPageModel()。
+ * @param {any} [r]
+ * @param {any} [model]
+ */
+function colabPageViewModel(r = route(), model = colabPageModel()) {
   const now = D.generated || Date.now() / 1000;
   const {hostsById, shellPool, mine, sharedByOthers} = model;
-  const r = route();
   const curDrw = r.drw;
   const tab = colabPageTab(r, model);
   const realPools = tab === "shared" ? sharedByOthers : mine;
   const hideBgMsg = (curDrw?.k === "colabedit" && !!(CED?.note || CED?.err))
     || (curDrw?.k === "colabgrab" && !!(CGRAB?.note || CGRAB?.err));
-  const msg = CMSG && !hideBgMsg ? `<div class="rn-state" style="margin-bottom:12px">${esc(CMSG)}</div>` : "";
-  const invSec = colabInvitationsSec();
+  const msgText = CMSG && !hideBgMsg ? CMSG : "";
+  const invHtml = colabInvitationsSec();
   const curPre = realPools.length ? pickEntityItem(realPools, r.item, p => p.pool_id) : null;
   const hideOauthForObs = isFullView() || !!(curPre && colabIsObserver(curPre));
-  const oauthAdminSec = hideOauthForObs ? "" : colabDriveOauthAdminBar();
-  let s = msg + invSec + oauthAdminSec;
+  const oauthAdminHtml = hideOauthForObs ? "" : colabDriveOauthAdminBar();
   if (!realPools.length) {
+    let emptyHtml = "";
+    let shouldLoadGoogleEmail = false;
+    if (tab === "shared") emptyHtml = colabMultiPoolGhostCard(null, "empty");
+    else if (sharedByOthers.length) emptyHtml = colabMultiPoolGhostCard(shellPool, "mine");
+    else {
+      shouldLoadGoogleEmail = !!(LIVE && ME?.account && typeof accLoad === "function" && (!ACC.at?.googleEmail || ACC.googleEmailUser !== ME.name));
+      const owner = shellPool?.owner || ME?.name || "me";
+      const pid = shellPool?.pool_id || `colab:${owner}`;
+      emptyHtml = colabEmptyGuide(pid, shellPool);
+    }
+    return {
+      context: {tab, activePoolId: "", msgText, invHtml, oauthAdminHtml, emptyHtml, pushBannerHtml: "", switcher: null, card: null, sharedGhostHtml: ""},
+      shouldLoadGoogleEmail,
+      hasPools: false,
+    };
+  }
+  const pushBannerHtml = realPools.some(p => !!p?.is_owner && colabIsShared(p))
+    ? pushRecommendBanner({scene: "colab_shared_owner", reason: t("colab.page_push_reason")})
+    : "";
+  const cur = pickEntityItem(realPools, r.item, p => p.pool_id);
+  return {
+    context: {
+      tab,
+      activePoolId: cur.pool_id,
+      msgText,
+      invHtml,
+      oauthAdminHtml,
+      emptyHtml: "",
+      pushBannerHtml,
+      switcher: colabMultiSwitcherModel(realPools, cur.pool_id, tab, hostsById, now),
+      card: colabPoolCardModel(cur, hostsById, now),
+      sharedGhostHtml: tab === "shared" ? colabMultiPoolGhostCard(null, "invite") : "",
+    },
+    shouldLoadGoogleEmail: false,
+    hasPools: true,
+  };
+}
+
+/**
+ * 执行 Colab 页面渲染时的既有生命周期副作用（离线 colabPage 与在线 buildOverviewColabContext 共用）。
+ * @param {any} vm
+ * @param {boolean} [resizeTl]
+ */
+function colabApplyPageEffects(vm, resizeTl = false) {
+  if (LIVE && ME?.name) colabEnsureLive(false);
+  if (!vm.hasPools) {
     if (COLAB_TL_LAST_PID) {
       delete COLAB_TL_VIEW[COLAB_TL_LAST_PID];
       delete COLAB_TL_MODE[COLAB_TL_LAST_PID];
@@ -5984,35 +6145,45 @@ function colabPage(model = colabPageModel()) {
       COLAB_TL_LAST_PID = null;
     }
     colabGrabClockStop();
-    if (tab === "shared") return s + colabMultiPoolGhostCard(null, "empty");
-    if (sharedByOthers.length) return s + colabMultiPoolGhostCard(shellPool, "mine");
-    if (LIVE && ME?.account && typeof accLoad === "function" && (!ACC.at?.googleEmail || ACC.googleEmailUser !== ME.name)) {
-      accLoad("googleEmail");
-    }
-    const owner = shellPool?.owner || ME?.name || "me";
-    const pid = shellPool?.pool_id || `colab:${owner}`;
-    return s + colabEmptyGuide(pid, shellPool);
+    if (vm.shouldLoadGoogleEmail) accLoad("googleEmail");
+    return;
   }
-  if (realPools.some(p => !!p?.is_owner && colabIsShared(p))) {
-    s += pushRecommendBanner({
-      scene: "colab_shared_owner",
-      reason: t("colab.page_push_reason"),
-    });
-  }
-  const cur = pickEntityItem(realPools, r.item, p => p.pool_id);
-  if (COLAB_TL_LAST_PID && COLAB_TL_LAST_PID !== cur.pool_id) {
+  const pid = vm.context.activePoolId;
+  if (COLAB_TL_LAST_PID && COLAB_TL_LAST_PID !== pid) {
     delete COLAB_TL_VIEW[COLAB_TL_LAST_PID];
     delete COLAB_TL_MODE[COLAB_TL_LAST_PID];
     delete COLAB_TL_FIT_W[COLAB_TL_LAST_PID];
     if (COLAB_TL_DRAG?.pid === COLAB_TL_LAST_PID) colabTimelineEndDrag(false);
   }
-  COLAB_TL_LAST_PID = cur.pool_id;
-  s += colabMultiSwitcher(realPools, cur.pool_id, tab, hostsById, now);
-  s += colabPoolCard(cur, hostsById, now);
-  if (tab === "shared") s += colabMultiPoolGhostCard(null, "invite");
+  COLAB_TL_LAST_PID = pid;
   if (LIVE) setTimeout(colabGrabClockSync, 0);
-  if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => colabTimelineResize());
-  return s;
+  if (resizeTl && typeof requestAnimationFrame === "function") requestAnimationFrame(() => colabTimelineResize());
+}
+
+/**
+ * 从页面视图模型渲染离线 HTML。
+ * @param {any} ctx
+ */
+function colabPageFromModel(ctx) {
+  const msg = ctx.msgText ? `<div class="rn-state" style="margin-bottom:12px">${esc(ctx.msgText)}</div>` : "";
+  const head = msg + ctx.invHtml + ctx.oauthAdminHtml;
+  if (ctx.emptyHtml) return head + ctx.emptyHtml;
+  return head + ctx.pushBannerHtml + colabMultiSwitcherFromModel(ctx.switcher) + colabPoolCardFromModel(ctx.card) + ctx.sharedGhostHtml;
+}
+
+function buildOverviewColabContext(r = route(), model = colabPageModel()) {
+  colabHistClear();
+  const vm = colabPageViewModel(r, model);
+  colabApplyPageEffects(vm, false);
+  return vm.context;
+}
+
+// 可删：仅离线单文件（无 v2-colab）回退使用，随 M4 离线导出改造一并移除。
+function colabPage(model = colabPageModel()) {
+  colabHistClear();
+  const vm = colabPageViewModel(route(), model);
+  colabApplyPageEffects(vm, true);
+  return colabPageFromModel(vm.context);
 }
 
 /* ---------- 工作台全站统一「任务实时日志」右侧抽屉（#/log-tail?...） ---------- */

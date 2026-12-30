@@ -1635,7 +1635,7 @@ function topbar(r, colab = null) {
 /* ---------- 非首屏重模块按需懒加载与空闲预热（#1796 PR-2） ---------- */
 // HTTP 在线模式仅同步加载 i18n、common、ov-core、ov-home、ov-app，其余重模块经 __LABMON_LAZY_MODULES__ 并发去重懒加载并在首屏后空闲预热；
 // 离线单文件（inline=True）不注入清单，全部模块已就位，ensureOverviewModules 立即 resolve。
-const OV_LAZY_ALL = ["v2-runtime", "v2-overview", "ov-help", "ov-account", "ov-sched", "ov-storage", "ov-fleet", "ov-fleetops", "ov-fleetgrab", "ov-project", "ov-colab", "ov-announce", "v2-log", "v2-people", "v2-disk", "v2-ops"];
+const OV_LAZY_ALL = ["v2-runtime", "v2-overview", "ov-help", "ov-account", "ov-sched", "ov-storage", "ov-fleet", "ov-fleetops", "ov-fleetgrab", "ov-project", "ov-colab", "ov-announce", "v2-log", "v2-people", "v2-disk", "v2-ops", "v2-colab"];
 const OV_LAZY_LOADED = new Set();
 const OV_LAZY_PROM = new Map();
 const OV_LAZY_ERR = new Set();
@@ -1708,7 +1708,7 @@ function overviewModulesForPage(r) {
   if (r.kind === "hosts") return ["v2-runtime", "v2-ops", "ov-fleet", "ov-fleetops", "ov-fleetgrab", "ov-storage", "ov-sched", "ov-account", "ov-project"];
   if (r.kind === "host") return ["v2-runtime", "v2-ops", "ov-storage", "ov-fleet", "ov-fleetops", "ov-fleetgrab", "ov-sched", "ov-account", "ov-project"];
   if (r.kind === "pool") return ["v2-runtime", "v2-ops", "ov-sched", "ov-fleet", "ov-fleetops", "ov-storage", "ov-project"];
-  if (r.kind === "colab") return ["ov-colab", "ov-storage", "ov-fleet", "ov-fleetops", "ov-fleetgrab", "ov-account", "ov-sched"];
+  if (r.kind === "colab") return ["v2-runtime", "v2-colab", "ov-colab", "ov-storage", "ov-fleet", "ov-fleetops", "ov-fleetgrab", "ov-account", "ov-sched"];
   if (r.kind === "disk") return ["v2-runtime", "v2-disk", "ov-storage", "ov-fleet", "ov-colab", "ov-account"];
   if (r.kind === "people") return ["v2-runtime", "v2-people", "ov-fleet", "ov-account", "ov-storage", "ov-fleetops", "ov-sched"];
   if (r.kind === "me") return ["v2-runtime", "v2-ops", "ov-account", "ov-fleet", "ov-storage", "ov-colab"];
