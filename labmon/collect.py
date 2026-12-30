@@ -3273,15 +3273,6 @@ def _recompute_all_done_ts(snap: dict, t: float, summaries: dict | None = None) 
                 snap["eta_hi"] = proj_hi
 
 
-def without_project_ends(snap: dict) -> dict:
-    """输出时移除内部摘要，保留共享基础快照。"""
-    if "_project_ends" not in snap:
-        return snap
-    out = dict(snap)
-    out.pop("_project_ends")
-    return out
-
-
 def project_lite_projection(view: dict, *, window_s: int = 48 * 3600) -> dict:
     return project_view.project_lite_projection(view, dep_pairs=clean_dep_pairs, window_s=window_s)
 
@@ -5476,19 +5467,14 @@ asset_sig = _pages.asset_sig
 static_assets = _pages.static_assets
 ui_version = _pages.ui_version
 online_shell = _pages.online_shell
+render_offline = _pages.render_offline
 render_login = _pages.render_login
 write_page = _pages.write_page
+render = _pages.render
+without_project_ends = _web.without_project_ends
 pwa_manifest = _web.pwa_manifest
 pwa_icon_png = _web.pwa_icon_png
 _normalize_overview_waiting = _pages._normalize_overview_waiting
-
-
-def render_offline(tpl: str, data: dict, title: str | None = None) -> str:
-    return _pages.render_offline(tpl, without_project_ends(data), title)
-
-
-def render(snap: dict, out_dir: Path) -> Path:
-    return _pages.render(without_project_ends(snap), out_dir)
 
 
 def _project_hash(data: object) -> str:

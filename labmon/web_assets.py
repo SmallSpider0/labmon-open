@@ -249,6 +249,15 @@ def _normalize_waiting_rows(rows: list[Any]) -> list[Any]:
     return out
 
 
+def without_project_ends(snap: dict) -> dict:
+    """输出时移除内部摘要，保留共享基础快照。"""
+    if "_project_ends" not in snap:
+        return snap
+    out = dict(snap)
+    out.pop("_project_ends")
+    return out
+
+
 class WebAssets:
     """HTTP 与离线页面共用一份资源快照。"""
 
@@ -520,7 +529,7 @@ class WebAssets:
         if tpl == "overview.html":
             data = self._normalize_overview_waiting(data)
             data = self._attach_offline_storage(data, data.get("generated"))
-        html = _inline_data(self._inline_template(tpl), data)
+        html = _inline_data(self._inline_template(tpl), without_project_ends(data))
         if title:
             html = html.replace("<title>labmon</title>", f"<title>{_esc(title)}</title>", 1)
         return html
