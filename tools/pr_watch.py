@@ -103,13 +103,13 @@ def _latest_reaction(data: dict[str, Any]) -> str | None:
         for at, content in _reactions(target):
             if start and at < start:
                 continue
-            if content == "EYES" or (since and at >= since and (target is data or target is latest)):
+            if content == "EYES" or target is latest or (target is data and since and at >= since):
                 events.append((at, content))
     return max(events, key=lambda event: (event[0], event[1] == "EYES"))[1] if events else None
 
 
 def _has_opinion(review: dict[str, Any]) -> bool:
-    return review.get("state") in ("CHANGES_REQUESTED", "COMMENTED") and bool((review.get("body") or "").strip())
+    return review.get("state") in ("CHANGES_REQUESTED", "COMMENTED")
 
 
 def _comment_status(body: str, sha: str, reviews: list[dict[str, Any]]) -> str | None:
@@ -120,7 +120,8 @@ def _comment_status(body: str, sha: str, reviews: list[dict[str, Any]]) -> str |
         flagged = re.search(r'has_(?:any|unresolved)_findings"?\s*[:=]\s*true', body, re.I)
         return "codex_findings" if reviews or flagged else "ready_to_merge"
     if state.get("status") == "completed":
-        if state.get("has_any_findings") is True or state.get("has_unresolved_findings") is True or any(map(_has_opinion, reviews)):
+        written = any(_has_opinion(r) and (r.get("body") or "").strip() for r in reviews)
+        if state.get("has_any_findings") is True or state.get("has_unresolved_findings") is True or written:
             return "codex_findings"
         return "ready_to_merge"
     if state.get("status") in ("failed", "error", "errored", "cancelled"):
@@ -167,11 +168,8 @@ def _prior_clean_review(data: dict[str, Any]) -> bool:
     if not head or data.get("incomplete"):
         return False
     floor = _head_floor(data)
-    reviews = [r for r in data.get("reviews") or [] if _by_bot(r)]
-    events = []
-    for review in reviews:
-        if _has_opinion(review):
-            events.append((parse_iso8601(review.get("submittedAt")), False))
+    opinions = [r for r in data.get("reviews") or [] if _by_bot(r) and _has_opinion(r)]
+    events = [(parse_iso8601(review.get("submittedAt")), False) for review in opinions]
     if floor:
         events.extend((at, content == "THUMBS_UP") for at, content in _reactions(data) if at < floor)
 
@@ -180,13 +178,11 @@ def _prior_clean_review(data: dict[str, Any]) -> bool:
         body = item.get("body") or ""
         at = parse_iso8601(item.get("createdAt"))
         if not _by_bot(item):
-            if floor and at and at < floor and is_review_request(item.get("authorAssociation"), body):
+            if floor and at and at < floor - PR_RUN_CLOCK_SKEW and is_review_request(item.get("authorAssociation"), body):
                 # 明确属于旧轮的请审即使迟到获赞，也只能作为前序结论。
-                for t, kind in _reactions(item):
-                    if at <= t and (t < floor or at < floor - PR_RUN_CLOCK_SKEW):
-                        events.append((t, kind == "THUMBS_UP"))
+                events.extend((t, kind == "THUMBS_UP") for t, kind in _reactions(item) if t >= at)
             continue
-        status = _prior_comment_status(body, head, reviews)
+        status = _prior_comment_status(body, head, opinions)
         if status:
             comments.append((parse_iso8601(item.get("lastEditedAt")) or at, status == "ready_to_merge"))
     # 没有时间戳时只能依赖评论顺序，不能据此覆盖其他来源的意见。
