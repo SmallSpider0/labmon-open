@@ -14,7 +14,7 @@ First check `command -v labmon` (Windows PowerShell: `Get-Command labmon`) and `
 3. Deadlines and milestones (convert to Beijing time = AoE + 20h);
 4. Local fetch path (recommended: a dated subdirectory inside the project);
 5. Scheduling weight (recommended: `1`) and shared environment (prefer existing `envs/`).
-*Choose VRAM, RAM, runtime estimates, dependencies, progress lines, `cpus`, and `tag` yourself — do not ask the user.*
+*Choose VRAM, RAM, [runtime estimates](lists.md#estimates-set-by-the-session), dependencies, progress lines, `cpus`, and `tag` yourself — do not ask the user.*
 
 **Onboarding steps:**
 1. Run `labmon project init <host|pool[:<id>]> <topic>` and upload code to the returned project directory (never construct paths from a host's `data_root`). Pack files into a single SSH connection (`mkdir -p` and `tar -xzf` together, replacing `<project-dir>` with the returned path), and pick the command by the actual `ssh` binary invoked (Git Bash or WSL may accidentally invoke Windows `ssh.exe`). Downloads follow the same single-connection rule into a new directory without overwriting.

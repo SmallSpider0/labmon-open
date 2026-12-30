@@ -5079,7 +5079,8 @@ function waitWhereCell(x) {
       return `<td class="nw" data-label="${lbl}">${h ? esc(hostShort(h)) : `<span class="mut">—</span>`}</td>`;
     }
     if (x.joint_status === "nofit" || x.joint_status === "skipped") {
-      return `<td class="nw sm mut" data-label="${lbl}">${esc(t("common.joint_dest_other_pool"))}</td>`;
+      const key = x.nofit_reason ? "common.joint_dest_none" : "common.joint_dest_other_pool";
+      return `<td class="nw sm mut" data-label="${lbl}">${esc(t(key))}</td>`;
     }
     if (x.est_host) {
       return `<td class="nw sm" data-label="${lbl}"><span class="mut">${esc(t("member.home_wait_est_host"))}</span> ${esc(hostShort(waitHostById(x.est_host)))}</td>`;
@@ -5200,7 +5201,7 @@ function waitingTable(w, showHost, foldOrOpts = false) {
     const dbm = !anon && isColab && typeof colabDriveBlockMeta === "function" ? colabDriveBlockMeta(x.drive_block_reason) : null;
     const bdLine = bd ? t("member.home_wait_behind", {desc: bd}) : (dbm ? dbm.text : "");
     const bdTip = bd ? t("member.home_wait_behind_tip", {desc: bd, note: x.pos?.behind_until != null ? t("member.home_wait_behind_note") : ""}) : (dbm ? t("member.home_wait_sync_block", {text: dbm.text}) : "");
-    const stTone = x.joint_status === "skipped" && isJobLimitCode(sm.code) ? "warn" : sm.tone;
+    const stTone = x.joint_status === "skipped" && isJobLimitCode(sm.code) && !x.nofit_reason ? "warn" : sm.tone;
     const whyTxt = waitRawWhyText(x, sm);
     const stWhy = anon
       ? [sm.why, staleNote].filter(Boolean).join("\n")

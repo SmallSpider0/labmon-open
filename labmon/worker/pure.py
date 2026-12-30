@@ -125,6 +125,7 @@ HIST_N = 5
 JOB_LIMIT_CODES = ("job_time_unknown", "job_too_long")
 _JOB_HISTORY = "同项目内同基础名或同 tag 任务的近期成功实测时长"
 _JOB_LIMIT_HINT = ("单格准入取声明的 est_min 与%s的最大值。运行中超限不会因此被终止。"
+                   "禁止调低 est_min、改名、换 tag 或假拆段绕限。"
                    "超限请拆短任务或改投其他授权池。确属不可拆分的长单步，请联系管理员。" % _JOB_HISTORY)
 JOB_LIMIT_REJECTION = ("任务没有同时满足硬件与单格时长上限的主机，整批未提交。"
                        "缺少时长依据请填写 est_min。" + _JOB_LIMIT_HINT)
@@ -4057,7 +4058,7 @@ SKEW_MIN_SAMPLES, SKEW_PROJ_RATIO, SKEW_STABLE_SPREAD, SKEW_ELAPSED_GUARD, SKEW_
 
 
 def base_name(name):
-    """同类任务：去掉末尾的种子、重复编号（x4_s146_seed0 → x4_s146）。"""
+    """同类任务：去掉末尾的种子、重复编号（x4_s146_seed0 → x4）。"""
     return re.sub(r"([_-](s|seed|rep)\d+)+$", "", name)
 
 

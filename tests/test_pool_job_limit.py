@@ -1,10 +1,12 @@
 """共有池限长配置、真实路由与采集。"""
 import json
 import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-from labmon import collect, config as CF, overview, pool, projects, queuectl, state, users
+from labmon import collect, config as CF, overview, pool, probe, projects, queuectl, state, users
 from labmon.worker import common, ops, pure, sched
 from tests.fixtures import fake_status, memory_request, make_token
 from tests.sizes import MediumTest, SmallTest
@@ -28,7 +30,7 @@ class SettingsTest(JointBase, SmallTest):
         self.assertEqual((pre.exception.code, batch.exception.code), (409, 409))
         self.assertIn("1 条任务", str(batch.exception))
         for msg in (sched.WHY["job_too_long"][1], str(pre.exception), str(batch.exception)):
-            for part in ("est_min", "同项目", "同基础名", "同 tag", "近期成功", "最大值", "运行中", "拆短", "其他授权池", "不可拆分", "联系管理员"):
+            for part in ("est_min", "同项目", "同基础名", "同 tag", "近期成功", "最大值", "运行中", "禁止调低 est_min", "假拆段", "拆短", "其他授权池", "不可拆分", "联系管理员"):
                 self.assertIn(part, msg)
 
     def save(self, **kw):
@@ -95,10 +97,10 @@ class SettingsTest(JointBase, SmallTest):
         job, notices = cycle(2)
         self.assertTrue(job["blocked_why"])
         self.assertEqual(notices[0]["key"], "job_limit:lane")
-        for part in ("q 有 1 条任务", "est_min", "同 tag/同族近期实测历史", "仅因长短任务混用 tag", "未开跑任务细分 tag", "拆短任务或调整目标池"):
+        for part in ("q 有 1 条任务", "est_min", "同 tag/同族近期实测历史", "禁止低报", "假拆段", "仅因长短任务混用 tag", "未开跑任务细分 tag", "拆短任务或调整目标池"):
             self.assertIn(part, notices[0]["msg"])
         english = collect.localize_alert(notices[0], "en")["msg"]
-        for part in ("est_min", "separate tags", "split them", "different pool"):
+        for part in ("est_min", "Do not under-report est_min", "separate tags", "split them", "different pool"):
             self.assertIn(part, english)
         self.assertNotRegex(english, r"[\u4e00-\u9fff{}]")
         page, meta = collect._wait_gone_page(json.loads(json.dumps(notices[0])), is_nw=False)
@@ -117,6 +119,24 @@ class SettingsTest(JointBase, SmallTest):
             self.assertNotIn("private", json.dumps(view))
             self.assertNotIn("admission", json.dumps(view))
         self.assertEqual(st["todo"][0]["admission"], {"j": 88})
+
+
+class ProbeEstTest(SmallTest):
+    def _parse(self, cases, **kw):
+        with TemporaryDirectory() as d:
+            Path(d, "q.txt").write_text("".join(f"t{i}|run {c}\n" for i, c in enumerate(cases)), encoding="utf-8")
+            jobs = probe.queue_gpu_queue(dict(root=d, jobs="q.txt", readonly=True, **kw))["jobs"]
+        return [j["est_min"] for j in jobs]
+
+    def test_est_min_matches_worker_strict_positive(self):
+        bad = ("est_min=0", "est_min=120m", "est_min=2h", "est=180", "est_min=" + "9" * 400,
+               "est_min=1.3.5", "fooest_min=10", "-est_min=10", "est_min=-1", "est_min=inf", "est_min=1.")
+        cases = {**dict.fromkeys(bad), "est_min=1": 1.0, "est_min=1.5,abc": 1.5, "est_min=2;": 2.0, "est_min=3 x": 3.0}
+        self.assertEqual(self._parse(cases), list(cases.values()))
+        custom = {"est=180": 180.0, "est=0": None, "est=-1": None, "est=inf": None,
+                  "est=nan": None, "est=bad": None, "est=1e999": None, "est_min=1": None}
+        self.assertEqual(self._parse(custom, est_re=r"est=(\S+)"), list(custom.values()))
+        self.assertEqual(pure.base_name("x4_s146_seed0"), "x4")
 
 
 class SaveRouteTest(JointBase, MediumTest):

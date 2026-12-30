@@ -110,6 +110,16 @@ module.exports = function register(ctx) {
     const wm = run(A, "homeWaitingData(D.hosts)");
     const jSkip = wm.items.find(x => x.name === "j_skip");
     ok(jSkip && jSkip.joint_status === "expected" && jSkip.pool_id === "pool-open", "跨池去重应保留合规池 expected 行");
+    const blockedRow = {name: "j_all_blk", project: "proj-a", root: "/shared/proj-a", queue: "jobs/lim.txt",
+      pool_rank: 3, state: "job_too_long", nofit_reason: "job_too_long", joint: "jreg-lim", joint_status: "skipped",
+      shared: "domain", gpu_n: 1, since: OV.generated - 60};
+    const blkTbl = run(A, `waitingTable([${JSON.stringify(blockedRow)}], true, {flat: true, poolRank: true})`);
+    has(blkTbl, "暂无合规池", "全池不合规时不得误显由其他池承接");
+    ok(!blkTbl.includes("由其他池承接"), "全池不合规行不应包含由其他池承接");
+    has(blkTbl, 'class="badge b-bad">超过时长上限</span>', "全池不合规时应保留 bad 警示");
+    const blkSpecTbl = run(A, `waitingTable([${JSON.stringify({...blockedRow, state: "nofit", nofit_reason: "no_host", joint_status: "nofit"})}], true, {flat: true, poolRank: true})`);
+    has(blkSpecTbl, "暂无合规池", "全池规格不足时也不得误显由其他池承接");
+    ok(!blkSpecTbl.includes("由其他池承接"), "全池规格不足行不应包含由其他池承接");
 
     const P = pjCtx(PJ, []);
     run(P, 'SS.set("jobsOpen", true); render();');
@@ -159,5 +169,7 @@ module.exports = function register(ctx) {
     const blockedWhy = items.find(x => x.state === "job_time_unknown").why;
     const enBlk = run(enP, `jobBlockedHtml({nofit_reason: "job_time_unknown", blocked_why: ${JSON.stringify(blockedWhy)}})`);
     has(enBlk, "Set est_min"); ok(!HAN.test(enBlk), "英文项目页阻塞兜底不得含汉字：" + enBlk);
+    const enDest = run(E, `waitWhereCell({name: "j_all_blk", project: "proj-a", joint: "jreg-lim", joint_status: "skipped", nofit_reason: "job_too_long"})`);
+    has(enDest, "No eligible pool"); ok(!HAN.test(enDest), "英文全池不合规落机文案不得含汉字：" + enDest);
   });
 };
