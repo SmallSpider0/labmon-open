@@ -670,6 +670,25 @@ class SharedClaimTest(UnitBase, LargeTest):
                 M.claim(q, "j2", "o", time.time())
         self.assertEqual(self.cur(q), ["j1 0 o a2"])
 
+    def test_shared_gang_edit_before_window_and_claim(self):
+        q = dict(self.shared(["job_x|true # gpus=0", "job_y|true # gpus=0"], par=2), shared="pool_a")
+        rows = self.m.list_jobs(q)
+        self.assertEqual(len(self.w.shared_round(q, rows)[1]), 2)
+        path = Path(q["jobs_path"])
+        write_atomic(path, path.read_text().replace("gpus=0", "gpus=0 gang=g:2"))
+        note, requests = self.w.shared_round(q, self.m.list_jobs(q))
+        self.assertFalse(requests)
+        self.assertIn("gang=", note["why"])
+        for name, cmd in rows:
+            for old in (None, cmd.strip()):
+                got = self.m.claim_try(q, name, "nodeA", self.hosts.now(), cmd=old)
+                self.assertIsNone(got[0])
+                self.assertIn("gang=", got[1])
+        self.assertFalse(Path(q["state"], self.m.ATTEMPTS).exists())
+        self.assertFalse(Path(q["state"], "current").exists())
+        fixed = dict(q, shared=None)
+        self.assertEqual([r["gang"] for r in self.w.requests([fixed], True)[1]], ["g", "g"])
+
     def test_claim_rereads_list_in_lock(self):
         # 这一轮开头读的清单可能已过时（labmon queue 改清单、改 par 都在同一把锁里）：认领在锁内重读清单正文，按此刻的 par 与行核对
         q = dict(self.shared(["j1|true", "j2|true", "j3|true"], par=2), shared="a100", par=2)

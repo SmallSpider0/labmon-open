@@ -1323,7 +1323,10 @@ def _claim_locked(q, name, host, t0, cmd, fair, recheck=None):
         text = _C.read(q["jobs_path"], None)
         if text is None:
             return None, "清单读不到，这轮不认领 %s" % name, False
-        rmap = first_rows(parse_jobs(text))
+        rows = parse_jobs(text)
+        if (bad := pool_refuse(rows=rows)):
+            return None, bad, False
+        rmap = first_rows(rows)
         if name not in rmap:
             return None, "%s 已不在清单里" % name, True
         par = list_par(text)
@@ -1341,8 +1344,8 @@ def _claim_locked(q, name, host, t0, cmd, fair, recheck=None):
         if joint:
             lines, bindings, seen = _joint_state(q)
             parsed = list(bindings)
-            if "paused" in os.listdir(st) or hints(rmap[name]).get("gang"):
-                return None, "联合清单已暂停或含成组任务", False
+            if "paused" in os.listdir(st):
+                return None, "联合清单已暂停", False
         else:
             os.makedirs(st, exist_ok=True)
             if {"paused", _P.JOINT_STATE}.intersection(os.listdir(st)):
@@ -1711,13 +1714,12 @@ def job_cmd(q, name, rows=None):
     return next((c.strip() for n, c in (list_jobs(q) if rows is None else rows) if n == name), None)
 
 
-def pool_refuse(path, stop, gpus):
-    """worker add --host pool[:<id>]（交给共有型算力池，#212）不收的清单：返回原因；收为 None。
-    共有池无收回强杀，放行缺省 --stop boundary 与占位任务（#87）；仅禁止 --gpus（各台卡号不同）与成组 gang=（跨机成组需固定落点）。"""
+def pool_refuse(path=None, stop=None, gpus=None, *, rows=None):
+    """共享清单登记、选窗和认领锁内共用。已读正文时直接校验本次快照。"""
     if gpus:
         return "交给算力池的清单不能写 --gpus：放到哪台、用哪几张卡由看板定"
-    rows = parse_jobs(_C.read(path, "") or "")
-    gang = [n for n, c in rows if hints(c).get("gang")]
+    rows = rows if rows is not None else parse_jobs(_C.read(path, "") or "")
+    gang = [n for n, c in rows if "gang=" in c and hints(c).get("gang")]
     if gang:
         return "交给算力池的清单不能有成组的行（gang=）：%s。成组的放到固定主机上跑" % "、".join(gang[:3])
     return None

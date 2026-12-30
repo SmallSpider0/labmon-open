@@ -2601,6 +2601,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         # 等不来的（DEAD_DEPS）不让截止、drain、pause 等单机暂缓遮住，按依赖报（进车道 bad，并行窗口停摆与任务 blocked 才判得准，#870）
         if r["held"]:
             r["dep"] = self.dep_block(r, now)
+            if code == _P.CANARY_WAIT and r.get("gang"):
+                r["dep"] = r["dep"] or self.gang_block(r, now)
             if r["dep"] and r["dep"][0] in _P.DEAD_DEPS:
                 r["held"] = None
             else:
@@ -3322,6 +3324,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             return None, []
         if os.path.exists(os.path.join(q["state"], "paused")):
             return (None if run else {"key": q["key"], "q": q, "name": None, "why": "已暂停（状态目录有 paused）"}), []
+        if (bad := _Q.pool_refuse(rows=rows)):
+            return dict(key=q["key"], q=q, name=None, why=bad), []
         if q.get("per_host"):
             # 启动认领可能尚未出现在同伴快照中，复用本轮已读的 current。
             counts = q["_claimed_by"] = {}

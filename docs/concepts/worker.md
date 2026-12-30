@@ -43,8 +43,8 @@
 <a id="c46"></a>
 ### 46. 并行清单与并发窗口
 
-- **唯一实现（全量）**：`worker.pure.PAR_RE` / `PAR_MAX` / `list_par` / `list_per_host` / `per_host_full`、`worker.ops.checked_par_edit` / `rewrite_par_header`、`worker.sched.quota_wait`；`worker.queue.list_jobs` / `window_marks` / `window_candidates` / `next_jobs` / `pick_window_indices`、`Worker._queue_window` / `_window_requests`、`worker.forecast_engine._DepWindows` / `_LaneWindow`、worker `run_key` / `lane_key` / `Worker.lane` / `free_key` / `par_gate` / `simulate`（`gpar_until`、`card_cap_allowed`、`uwin_stale_card_cap`）；看板 `collect.parse_gpu_queue` / `_queued_times`；页面 `parPack` / `laneTail`（page_js/timeline_view.js）
-- **口径**：可选 `per_host` 按项目和清单逐机数已认领行，跨 tag 共用。满额只跳过该机，不建预约或屏障。`# labmon: par=N` 默认 1，上限 `PAR_MAX`。串行只看队首。并行真放行先用本轮 `dep_state` 刷新依赖和死依赖闭包，再由 `window_candidates` 按原序选满剩余名额。已认领行占格，普通依赖等待、固有死依赖和池限时阻挡均跳过，向后查找不限行数。依赖满足后恢复原位优先级。占位、缺本地文件、等成组和资源不足仍占格。等待表保留前缘死依赖、前 `par` 个普通依赖等待和每种限时原因的首行。
+- **唯一实现（全量）**：`worker.pure.PAR_RE` / `PAR_MAX` / `list_par` / `list_per_host` / `per_host_full` / `gang_quota_conflict`、`worker.ops.checked_par_edit` / `rewrite_par_header`、`worker.sched.quota_wait`；`worker.queue.list_jobs` / `window_marks` / `window_candidates` / `next_jobs` / `pick_window_indices`、`Worker._queue_window` / `_window_requests`、`worker.forecast_engine._DepWindows` / `_LaneWindow`、worker `run_key` / `lane_key` / `Worker.lane` / `free_key` / `par_gate` / `simulate`（`gpar_until`、`card_cap_allowed`、`uwin_stale_card_cap`）；看板 `collect.parse_gpu_queue` / `_queued_times`；页面 `parPack` / `laneTail`（page_js/timeline_view.js）
+- **口径**：`per_host` 按项目和清单逐机计数，含同组其他预留行，跨 tag 共用。满额只跳过该机，不建预约或屏障。`# labmon: par=N` 默认 1，上限 `PAR_MAX`。串行只看队首。并行真放行先用本轮 `dep_state` 刷新依赖和死依赖闭包，再由 `window_candidates` 按原序选满剩余名额。已认领行占格，普通依赖等待、固有死依赖和池限时阻挡均跳过，向后查找不限行数。依赖满足后恢复原位优先级。占位、缺本地文件、等成组和资源不足仍占格。等待表保留前缘死依赖、前 `par` 个普通依赖等待和每种限时原因的首行。
 - 单机与共享池推演通过 `pick_window_indices` 复用 `window_candidates`，按[增量索引](#c111)选出同一窗口。真放行和两种精确推演共用 `sched.note_parallel`、`par_level` 与 `ramp_wait`。已有行在跑时再加行过 `par_gate`（卡吃满滞回 `UTIL_FULL`/`UTIL_FULL_CLEAR`、爬坡间隔 `PAR_STEP_S`，近 `PAR_REFILL_S` 补位免间隔，限流时不补）；推演同步建模 `GPAR_TRANSIENT_S` 与 `card_cap` 恢复。详见[worker 文档](../worker.md#准入)。
 
 <a id="c47"></a>
@@ -112,8 +112,8 @@
 <a id="c98"></a>
 ### 98. 成组起跑（`gang`）
 
-- **唯一实现（全量）**：worker `hints`、`Worker.gang_sync` / `gang_block` / `gang_hold` / `gang_recheck` / `gang_commit` / `gang_eta` / `gang_watch` / `gang_stop` / `gang_end` / `gang_lost` / `gang_doomed` / `gang_recs` / `gang_publish` / `gang_poll` / `gang_dur` / `gang_soon`
-- **口径**：`gang=组名:人数` 按项目+组名聚合，跨机经 `gang.json` 同步状态。先预留资源（同截止与回填按组内最长计，互挡按字典序排后者让出），全员就绪才齐发；同一次开跑内任一成员失败或重排则其余成员连带停止，未跟上者同步记失败。详见[worker 文档](../worker.md#准入)。
+- **唯一实现（全量）**：worker `hints`、`deps._gang_conflict`、`Worker.gang_sync` / `gang_block` / `gang_hold` / `gang_recheck` / `gang_commit` / `gang_eta` / `gang_watch` / `gang_stop` / `gang_end` / `gang_lost` / `gang_doomed` / `gang_recs` / `gang_publish` / `gang_poll` / `gang_dur` / `gang_soon`
+- **口径**：`gang=组名:人数` 按项目和组名聚合。先查窗口、同类试跑和整机互斥，再预留资源。跨机经 `gang.json` 同步，齐备才启动。任一行复核未过就停止提交，已启动同伴按登记停法重排，启动失败则联动记失败。见[成组](../worker.md#成组)。
 
 <a id="c99"></a>
 ### 99. 准入判断 `place`、资源快照与可分配余量
@@ -286,7 +286,7 @@
 ### 136. 外来 GPU 进程检测与独占任务作废
 
 - **唯一实现（全量）**：worker `Worker._classify_gp`（`measure.job_procs`、`keepalive.gpu_owners`）、`sample`、`gpu_now`、`other_cpu`、`intruders`、`void_check`、`void_job`
-- **口径**：**外来 GPU 进程检测与独占任务作废**：`sample` 与独占准入复查 `gpu_now` 共用 `Worker._classify_gp`。先查 GPU 再扫进程树，复查仅遇到新宿主 PID 时重扫一次。等待腾空与运行中作废共用 `intruders`，仅针对 labmon 任务留卡。
+- **口径**：**外来 GPU 进程检测与独占任务作废**：`sample` 与独占准入复查 `gpu_now` 共用 `Worker._classify_gp`。先查 GPU 再扫进程树，复查仅遇到新宿主 PID 时重扫一次。`intruders` 区分本机和外部占用。本机整卡独占和拼卡都能预约排空，外占、缺卡不立屏障。
 
 <a id="c137"></a>
 ### 137. 停下重排、孤儿 rank 清理与受控终止
@@ -329,8 +329,8 @@
 <a id="c181"></a>
 ### 181. GPU 主机的保底 CPU 核、纯 CPU 封顶降 nice 与弹性放行
 
-- **唯一实现（全量）**：worker `job_ngpu`、`snap_ngpus`、`gpu_cpu_reserve`、`cpu_limit`、`cpu_room_for`、`cpu_free_for`、`gpu_cpu_flex`、`cpu_only_nice`
-- **口径**：**GPU 主机的保底 CPU 核、纯 CPU 封顶降 nice 与弹性放行**：带 GPU 且有 CPU 配额的主机为 GPU 任务静态预留 `min(max(2, ngpus*2), cpu_cap//4)` 核，同轮 `admit` 再按剩余待跑非占位 GPU 需求计算动态预留 `gpu_dyn_reserve` 防交接间隙被纯 CPU 抢核（让核被挡的纯 CPU 返回 `res=False` 不成屏障防死锁）。纯 CPU 任务自动封顶到 `cpu_cap - reserve` 并降 `nice +10`；纯 CPU 实测超核挤占保底区而 GPU 空闲时，经 `gpu_cpu_flex` 允许非占位、非整机独占的低核 GPU 任务在保底核范围内有限弹性放行。
+- **唯一实现（全量）**：worker `job_ngpu`、`snap_ngpus`、`gpu_cpu_reserve`、`_cpu_yield_reserve`、`cpu_limit`、`cpu_room_for`、`cpu_free_for`、`gpu_cpu_flex`、`cpu_only_nice`
+- **口径**：有 GPU 和配额时静态留 `min(max(2, ngpus*2), cpu_cap//4)` 核。纯 CPU 封顶到剩余核数并降 `nice +10`。普通纯 CPU 还为同轮待跑 GPU 动态让核（`gpu_dyn_reserve`），因此等待时不立屏障。整机独占只扣静态保底。纯 CPU 实测挤占保底且有空卡时，`gpu_cpu_flex` 可在保底内放行非占位、非整机独占的低核 GPU 任务。
 
 <a id="c182"></a>
 ### 182. 独立主机跨机历史转送与隔离

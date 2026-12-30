@@ -47,6 +47,7 @@ HOME = os.path.expanduser(os.environ.get("LABMON_HOME") or BASE_DIR)
 
 
 TICK = float(os.environ.get("LABMON_TICK", "10"))
+SKIP = object()          # 放行前复核失效，本轮跳过，成组成员一起重排
 
 
 TICK_SLOW_S = 60         # 一轮 tick 超过这么久就在 worker.log 记一行各阶段耗时（STALE_S 的三分之一：再慢看板就要等不到状态，#599）

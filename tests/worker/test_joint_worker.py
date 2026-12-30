@@ -412,6 +412,25 @@ class JointWorkerTest(JointWorkers, LargeTest):
         state.write_atomic(self.path, "one|true # gpu=ModelX vram=4\n")
         self.assertIn("型号", self.prep(self.a)["stall"])
 
+    def test_joint_four_card_reservation_with_busy_pair(self):
+        self.register("job_x|true # gpus=4 vram=10 est_min=60", pools=["A", "B"])
+        pools = config.pools()
+        pools["A"]["max_job_min"], pools["B"]["max_job_min"] = 10, 180
+        self.push(pools)
+        self.assertEqual(self.prep(self.a, 2)["code"], "job_too_long")
+        w = self.b
+        r = self.prep(w, 4)
+        r["since"] -= 3600
+        cards = [c["uuid"] for c in w.info["gpus"]]
+        w._add_running(running_entry("job_y", "proj_b", cards[:2], t0=self.now, est_min=2, excl="gpu"), new=True)
+        pol = w.policy()
+        w.assign_pool_holds([r], {}, self.now, pol)
+        self.assertEqual(r["wait_pool"], "B")
+        out = self.m.admit([r], set(), pol, {}, self.now, lambda x: w.place(x, w.snapshot({})), holds=w.excl_hold)
+        self.assertTrue(out[0][2]["barrier"])
+        self.assertEqual(r["code"], "xgpu_wait")
+        self.assertCountEqual(w.excl_hold[r["key"]]["cards"], cards)
+
     def test_multicard_and_single_reservation(self):
         self.register("one|true # vram=30 gpus=2")
         for w, n, gb in ((self.a, 1, 48), (self.b, 2, 11)):
