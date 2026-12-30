@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import skipUnless
 from unittest.mock import patch
 
@@ -18,7 +19,7 @@ from labmon.worker.forecast import process, runtime
 from tests.fixtures import worker_env
 from tests.sizes import LargeTest, MediumTest
 from tests.worker.helpers import gpu_info, wait_until
-from tests.worker.test_forecast_hybrid import lane, workload
+from tests.worker.test_forecast_hybrid import BudgetClock, lane, workload
 from tools import forecast_bench as bench
 
 
@@ -72,11 +73,18 @@ class RefinementTest(MediumTest):
 
     def test_tight_first_stage_counts_unresolved_tail(self):
         source = workload([lane("p", 620)], [lane("q", 320)])
-        with patch.object(worker.common, "FORECAST_BUDGET_S", .3), patch.object(
-                process._Tail, "solve", side_effect=AssertionError("首帧预算不足时不逐事件推远景")):
+        # 预算值触发只计数分支。首帧和求解器共用冻结时钟，让近景按事件窗口收尾。
+        clock = BudgetClock(fixed=0)
+        with (
+            patch.object(worker.common, "FORECAST_BUDGET_S", .3),
+            patch.object(worker.forecast, "_time", clock),
+            patch.multiple(process, monotonic=clock.monotonic),
+            patch.object(process._Tail, "solve", side_effect=AssertionError("首帧预算不足时不逐事件推远景")),
+        ):
             first, marks = process._step(source, lambda: False, 0, 0)
         agg = first["plan"]["aggregate"]
         self.assertTrue(first["starts"])
+        self.assertTrue(marks["capped"])
         self.assertEqual(marks["solver"], "hybrid_fluid")
         self.assertFalse(first["plan_meta"]["precision"]["far_complete"])
         self.assertEqual(agg["overflow"] + len(first["starts"]), 940)
@@ -94,6 +102,38 @@ class RefinementTest(MediumTest):
         self.assertTrue(first["starts"].items() <= last["starts"].items())
         self.assertEqual(len(last["starts"]), 480)
         self.assertTrue(last["plan_meta"]["complete"])
+
+    def test_changed_queue_replaces_complete_plan_with_unresolved_tail(self):
+        w = worker.forecast.ForecastMixin()
+        rt = w._forecast_runtime = runtime.ForecastRuntime()
+        w.host, w.peer_st, w.todo = "a", {}, []
+
+        def publish(serial, queues):
+            src = workload(queues)
+            src.key = {"todo": json.dumps(queues)}
+            src.peer_versions = ()
+            frames = process._frames(src, lambda: False)
+            rt.process = SimpleNamespace(request=None, poll=lambda: (serial, *next(frames)))
+            now = time.monotonic()
+            rt.pending = (process._context(src), dict(start=now, solve=now, key=src.key), serial)
+            self.assertTrue(rt.poll(w))
+
+        publish(1, [lane("p", 12)])
+        self.assertTrue(w.plan_meta["aggregate_complete"])
+        self.assertEqual(len(w.starts), 12)
+        blocked = lane("q", 1)
+        blocked["deps"]["q0"] = [["other", "unknown"]]
+        publish(2, [lane("p", 10000), blocked])
+        first = w.starts
+        self.assertTrue(first)
+        self.assertTrue(rt.poll(w))
+        self.assertIsNone(rt.pending)
+        self.assertTrue(first.items() < w.starts.items())
+        self.assertFalse(w.plan_meta["aggregate_complete"])
+        projects = w.plan["aggregate"]["projects"]
+        self.assertEqual(projects["p"]["total"], 10000)
+        self.assertEqual(projects["q"]["overflow"], 1)
+        self.assertIsNone(projects["q"]["eta"])
 
     def test_large_tail_and_cancel_inside_des(self):
         source = workload([lane("p", 10000)])

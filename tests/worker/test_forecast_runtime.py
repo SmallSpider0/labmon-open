@@ -37,14 +37,15 @@ class RuntimeTest(UnitBase, SmallTest):
         previous = rt.published
         meta = dict(w.plan_meta, aggregate_complete=False, complete=False, stale_reason="partial")
         result = dict(plan_meta=meta, plan=dict(t=now + 60, lanes=[]))
-        frames = iter([(1, 0, result, dict(partial=True)), None])
-        rt.process = SimpleNamespace(request=None, poll=lambda: next(frames), close=lambda: None)
-        rt.pending = (SimpleNamespace(key={"todo": "changed"}), {}, 1)
-        self.assertFalse(rt.poll(w))
-        self.assertFalse(rt.poll(w))
-        self.assertIsNone(rt.pending)
-        self.assertIs(rt.published, previous)
-        self.assertIs(rt.status(w)["plan"], w.plan)
+        for key in (w.plan_key, dict(w.plan_key, live_ram=12345)):
+            frames = iter([(1, 0, result, dict(partial=True)), None])
+            rt.process = SimpleNamespace(request=None, poll=lambda: next(frames), close=lambda: None)
+            rt.pending = (SimpleNamespace(key=key), {}, 1)
+            self.assertFalse(rt.poll(w))
+            self.assertFalse(rt.poll(w))
+            self.assertIsNone(rt.pending)
+            self.assertIs(rt.published, previous)
+            self.assertIs(rt.status(w)["plan"], w.plan)
 
     def test_reset_and_property_isolation(self):
         w = self.w

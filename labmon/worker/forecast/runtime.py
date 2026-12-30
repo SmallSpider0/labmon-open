@@ -127,17 +127,15 @@ def _empty_partial(w, result, key):
 
 
 def _regresses(w, fc, result, stats):
-    """刷新时保留已发布的精度，换主后必须由新主接管。"""
+    """同一主规划机、同一批硬事件才保留旧远景。"""
     old, meta = w.plan_meta or {}, result["plan_meta"]
     if fc.key == w.plan_key and meta["exact_until"] < old.get("exact_until", 0):
         return True
     if not stats["partial"] or old.get("planner_host") != meta["planner_host"]:
         return False
-    if "policy" in fc.key and fc.key["policy"] != w.plan_key.get("policy"):
-        return False
-    if old.get("aggregate_complete") and not meta["aggregate_complete"]:
-        return True
-    return "aggregate" in w.plan and not result["plan"].get("aggregate")
+    lost = (old.get("aggregate_complete") and not meta["aggregate_complete"]
+            or "aggregate" in w.plan and not result["plan"].get("aggregate"))
+    return lost and _same_events(fc.key, w.plan_key)
 
 
 class ForecastRuntime:
@@ -187,13 +185,12 @@ class ForecastRuntime:
                 prior = (w.plan_meta or {}).get("horizon_covered_s")
                 if prior and old and _same_events(fc.key, old):
                     marks["prev_horizon"] = prior
-                solved = solve_selected(FrozenIR(fc), Budget(marks["start"], marks=marks))
-                if _empty_partial(w, solved.publication, fc.key):
+                data = solve_selected(FrozenIR(fc), Budget(marks["start"], marks=marks)).unpack(marks)
+                if _empty_partial(w, data, fc.key):
                     samples = {}
                     marks["empty_partial"] = True
                 else:
-                    result = solved.publication
-                marks.update(solver=solved.diagnostics.actual_solver, fallback=solved.diagnostics.fallback)
+                    result = data
         except _ForecastBackoff:
             aborted = False
         except _ForecastTimeout:

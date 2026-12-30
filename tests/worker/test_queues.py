@@ -19,7 +19,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from fixtures import dead_pid, isolated, pid_alive, running_job, usage_row  # noqa: E402
+from fixtures import dead_pid, gate, isolated, pid_alive, release, running_job, usage_row  # noqa: E402
 from tests.sizes import LargeTest  # noqa: E402
 from helpers import UnitBase, wait_until  # noqa: E402
 from labmon import probe as P  # noqa: E402
@@ -2358,10 +2358,12 @@ class ParallelListTest(UnitBase, LargeTest):
 
     def test_adopt_after_par_lowered_keeps_each_row(self):
         # Codex 审 #159：两行在跑时把 par 调回 1（删掉声明）再重启：两行各自接管，不因都拿到队列 key 而互相盖掉
-        self.setup_list(self.lines(3, par=2))
+        command = gate(self.d)
+        rows = [f"j{i}|{command}   # gpus=0" for i in range(1, 4)]
+        self.setup_list(["# labmon: par=2", *rows])
         self.w.tick(self.w.registry(), True)
         procs = [j["pid"] for j in self.w.running.values()]
-        Path(self.q["root"], "jobs", "q.txt").write_text("\n".join(self.lines(3, par=2)[1:]) + "\n")
+        Path(self.q["root"], "jobs", "q.txt").write_text("\n".join(rows) + "\n")
         w2 = self.hosts.worker("t")
         try:
             w2.tick(w2.registry(), True)
@@ -2371,9 +2373,9 @@ class ParallelListTest(UnitBase, LargeTest):
             w2.tick(w2.registry(), False)
             self.assertEqual(sorted(j["name"] for j in w2.running.values()), ["j1", "j2"])   # 没有新行加进来，两行都还盯着
         finally:
+            release(self.d)
             for pid in procs:
-                os.killpg(pid, signal.SIGKILL)
-                os.waitpid(pid, 0)
+                wait_gone(pid)
 
     def test_forecast_deadline_row_keeps_lane(self):
         # Codex 审 #159：并行清单窗口里只有一行截止前跑不完：整条不排除，别的行照常推演、车道带着目录与清单

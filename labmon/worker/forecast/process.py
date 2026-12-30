@@ -14,7 +14,7 @@ from .. import common as _C, plan_view as _PV
 from .base import _ForecastTimeout
 from .protocol import Budget, FrozenIR
 from .solvers import solve_selected
-from .solvers.hybrid import _Tail
+from .solvers.hybrid import _Tail, _attach_summary
 
 
 FORECAST_PROCESS = os.getenv("LABMON_FORECAST_PROCESS", "1").strip().lower() not in ("0", "false", "off")
@@ -97,17 +97,6 @@ class _LocalTail(_Tail):
             self._near(j)
         marks.update(partial=True, horizon_covered_s=edge - self.r.now)
 
-    def attach(self, data):
-        meta = data["plan_meta"]
-        if not self.projects or meta["stale_reason"] != "partial":
-            return
-        summary = self._summary()
-        if summary:
-            data["plan"]["aggregate"] = summary
-            meta["aggregate_complete"] = all(v["eta"] is not None for v in self.projects.values())
-            meta["precision"].update(far="bulk", far_complete=meta["aggregate_complete"])
-            meta["plan_version"] = _PV.digest([meta["plan_version"], summary])
-
 
 def _step(fc, cancelled, stage, near):
     marks: dict = dict(passes=0, start=monotonic(), row_limit=_ROW_LIMIT)
@@ -128,14 +117,14 @@ def _step(fc, cancelled, stage, near):
             local.projects, local.bins = tail.projects, tail.bins
         marks["count_tail"] = count_tail
     try:
-        solved = solve_selected(FrozenIR(fc), budget)
+        data = solve_selected(FrozenIR(fc), budget).unpack(marks)
     finally:
         marks.pop("count_tail", None)
         marks.pop("local_tail", None)
-    local.attach(solved.publication)
-    marks.update(solver=solved.diagnostics.actual_solver, fallback=solved.diagnostics.fallback,
-                 refinement=stage, solve_s=monotonic() - marks["start"])
-    return solved.publication, marks
+    if local.projects:
+        _attach_summary(data, local._summary())
+    marks.update(refinement=stage, solve_s=monotonic() - marks["start"])
+    return data, marks
 
 
 def _frames(fc, cancelled):

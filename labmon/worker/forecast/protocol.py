@@ -32,6 +32,10 @@ class PlanResult:
     publication: dict
     diagnostics: SolverDiagnostics
 
+    def unpack(self, marks):
+        marks.update(solver=self.diagnostics.actual_solver, fallback=self.diagnostics.fallback)
+        return self.publication
+
 
 class ForecastSolver(Protocol):
     name: str
