@@ -4,7 +4,12 @@ import type { Language } from "../../../../labmon/types/api.generated";
 import type { OverviewHomeBridge, OverviewHostContext, OverviewModId } from "../../bridge/types";
 import MorphHtml from "../../components/MorphHtml.vue";
 import OverviewAlerts from "./OverviewAlerts.vue";
+import OverviewChecklistCard from "./OverviewChecklistCard.vue";
+import OverviewHostsCard from "./OverviewHostsCard.vue";
 import OverviewKpis from "./OverviewKpis.vue";
+import OverviewOnboardCard from "./OverviewOnboardCard.vue";
+import OverviewProjectsCard from "./OverviewProjectsCard.vue";
+import OverviewRecCard from "./OverviewRecCard.vue";
 import OverviewSvcCard from "./OverviewSvcCard.vue";
 import OverviewTasksSlot from "./OverviewTasksSlot.vue";
 
@@ -22,11 +27,11 @@ const t = (key: string, params?: Readonly<Record<string, unknown>>): string => {
 const hasModContent = (id: OverviewModId): boolean => {
   const c = props.context;
   if (id === "kpi") return c.kpis.cards.length > 0;
-  if (id === "projects") return !!c.projectsHtml;
+  if (id === "projects") return c.projects !== null;
   if (id === "tasks") return c.tasks.visible;
-  if (id === "hosts") return !!c.hostsHtml;
+  if (id === "hosts") return c.hosts !== null;
   if (id === "svc") return c.svc !== null;
-  return !!c.recHtml;
+  return c.rec !== null;
 };
 
 onMounted(() => {
@@ -43,11 +48,11 @@ onUpdated(() => {
 <template>
   <template v-if="context.emptyOnboardOnly">
     <OverviewAlerts :lang="lang" :alerts="context.alerts" :bridge="bridge" />
-    <MorphHtml v-if="context.introHtml" :html="context.introHtml" :morph="bridge.morphHtml" :on-applied="bridge.onFlush" />
+    <OverviewOnboardCard v-if="context.onboard" :lang="lang" :onboard="context.onboard" :bridge="bridge" />
   </template>
   <template v-else>
-    <MorphHtml v-if="context.introHtml" :html="context.introHtml" :morph="bridge.morphHtml" :on-applied="bridge.onFlush" />
-    <MorphHtml v-if="context.checklistHtml" :html="context.checklistHtml" :morph="bridge.morphHtml" :on-applied="bridge.onFlush" />
+    <OverviewOnboardCard v-if="context.onboard" :lang="lang" :onboard="context.onboard" :bridge="bridge" />
+    <OverviewChecklistCard v-if="context.checklist" :lang="lang" :checklist="context.checklist" :bridge="bridge" />
     <template v-if="!context.alertsAfterKpi">
       <OverviewAlerts :lang="lang" :alerts="context.alerts" :bridge="bridge" />
       <MorphHtml v-if="context.personalHintHtml" :html="context.personalHintHtml" :morph="bridge.morphHtml" :on-applied="bridge.onFlush" />
@@ -56,11 +61,11 @@ onUpdated(() => {
     <template v-for="modId in context.activeOrder" :key="modId">
       <section v-if="hasModContent(modId)" :id="'hmod-' + modId" class="home-mod" :data-hmod="modId">
         <OverviewKpis v-if="modId === 'kpi'" :lang="lang" :kpis="context.kpis" :bridge="bridge" />
-        <MorphHtml v-else-if="modId === 'projects'" cls="hm-bridge" :html="context.projectsHtml" :morph="bridge.morphHtml" :on-applied="bridge.onFlush" />
+        <OverviewProjectsCard v-else-if="modId === 'projects' && context.projects" :lang="lang" :projects="context.projects" :bridge="bridge" />
         <OverviewTasksSlot v-else-if="modId === 'tasks'" :lang="lang" :tasks="context.tasks" :bridge="bridge" />
-        <MorphHtml v-else-if="modId === 'hosts'" cls="hm-bridge" :html="context.hostsHtml" :morph="bridge.morphHtml" :on-applied="bridge.onFlush" />
+        <OverviewHostsCard v-else-if="modId === 'hosts' && context.hosts" :lang="lang" :hosts="context.hosts" :bridge="bridge" />
         <OverviewSvcCard v-else-if="modId === 'svc' && context.svc" :lang="lang" :svc="context.svc" :bridge="bridge" />
-        <MorphHtml v-else-if="modId === 'rec'" cls="hm-bridge" :html="context.recHtml" :morph="bridge.morphHtml" :on-applied="bridge.onFlush" />
+        <OverviewRecCard v-else-if="modId === 'rec' && context.rec" :lang="lang" :rec="context.rec" :bridge="bridge" />
       </section>
       <template v-if="modId === 'kpi' && context.alertsAfterKpi">
         <OverviewAlerts :lang="lang" :alerts="context.alerts" :bridge="bridge" />

@@ -40,10 +40,10 @@ RULES = (
     Rule("SUPPLY", "Colab 供给告警", 232, JS + "core.js", "colabSupplyMeta", (
         (COLAB, "colabGrabProgressOf"), (JS + "core.js", "colabNavAlerts"), (JS + "core.js", "colabPoolIsUsable"),
         (COLAB, "colabGrabProgressSec"), (COLAB, "colabMultiSwitcher"), (COLAB, "colabGrabDrawer"),
-        (JS + "home.js", "homePoolStrip"))),
+        (JS + "home.js", "homePoolStripModel"))),
     Rule("ENDED", "已结束实例徽标与原因", 227, JS + "core.js", "ephEndedMeta", (
         (COMMON, "hostState"), (JS + "core.js", "endedAlerts"),
-        (JS + "storage.js", "ephEndedCard"), (JS + "home.js", "homeRecCard"))),
+        (JS + "storage.js", "ephEndedCard"), (JS + "home.js", "homeRecCardModel"))),
     Rule("LOAD", "算力池负载灯", 53, JS + "core.js", "poolLoadSignal"),
     Rule("MAINT", "主机维护状态", 240, COMMON, "hostMaintState", (
         (JS + "fleet.js", "hostMaintNeed"), (JS + "fleet.js", "hostMaintPopBtns"),

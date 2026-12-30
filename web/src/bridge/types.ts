@@ -428,12 +428,142 @@ export interface OverviewTasksContext {
   readonly tlCtl: OverviewTlCtlContext | null;
 }
 
+export interface OverviewPoolStripItem {
+  readonly kind: "pool" | "colab";
+  readonly key: string;
+  readonly href: string;
+  readonly tip: string;
+  readonly label: string;
+  readonly iconName: string;
+  readonly badgesHtml: string;
+  readonly valHtml: string;
+  readonly maxFreeHtml: string;
+  readonly barHtml: string;
+  readonly metaHtml: string;
+}
+
+export interface OverviewPoolStripContext {
+  readonly label: string;
+  readonly helpHtml: string;
+  readonly items: ReadonlyArray<OverviewPoolStripItem>;
+  readonly moreKind: "both" | "colab" | "pool";
+}
+
+export interface OverviewProjectRowItem {
+  readonly id: string;
+  readonly href: string;
+  readonly title: string;
+  readonly color: string;
+  readonly pinned: boolean;
+  readonly dense: boolean;
+  readonly pinBtnHtml: string;
+  readonly ctlHtml: string;
+  readonly badgesHtml: string;
+  readonly actHtml: string;
+  readonly etaHtml: string;
+  readonly mkHtml: string;
+  readonly wtHtml: string;
+  readonly totHtml: string;
+  readonly shareHtml: string;
+}
+
+export interface OverviewProjectsContext {
+  readonly title: string;
+  readonly helpHtml: string;
+  readonly showNewBtn: boolean;
+  readonly hdSubHtml: string;
+  readonly smsg: string;
+  readonly myCompHtml: string;
+  readonly rows: ReadonlyArray<OverviewProjectRowItem>;
+}
+
+export interface OverviewHostGroupItem {
+  readonly key: string;
+  readonly label: string;
+  readonly metaText: string;
+  readonly folded: boolean;
+  readonly listHtml: string;
+}
+
+export interface OverviewHostsContext {
+  readonly title: string;
+  readonly helpHtml: string;
+  readonly sumText: string;
+  readonly scopeSegHtml: string;
+  readonly showModeSeg: boolean;
+  readonly mode: "compact" | "card";
+  readonly poolStrip: OverviewPoolStripContext | null;
+  readonly hasHosts: boolean;
+  readonly hasPoolGroup: boolean;
+  readonly flatListHtml: string;
+  readonly groups: ReadonlyArray<OverviewHostGroupItem>;
+  readonly moreMode: "" | "expand" | "collapse";
+  readonly moreCount: number;
+  readonly emptyHtml: string;
+  readonly endedOpen: boolean;
+  readonly endedTitle: string;
+  readonly endedHint: string;
+  readonly endedBodyHtml: string;
+}
+
+export interface OverviewChecklistRowItem {
+  readonly key: string;
+  readonly ok: boolean;
+  readonly pri: boolean;
+  readonly opt: boolean;
+  readonly title: string;
+  readonly badgeHtml: string;
+  readonly descHtml: string;
+  readonly actHtml: string;
+}
+
+export interface OverviewChecklistContext {
+  readonly title: string;
+  readonly pushOk: boolean;
+  readonly doneN: number;
+  readonly pctDone: number;
+  readonly scene: string;
+  readonly ttlMs: number;
+  readonly dismissLabel: string;
+  readonly rows: ReadonlyArray<OverviewChecklistRowItem>;
+}
+
+export interface OverviewOnboardStepItem {
+  readonly n: number;
+  readonly ok: boolean;
+  readonly locked: boolean;
+  readonly title: string;
+  readonly descHtml: string;
+  readonly actsHtml: string;
+}
+
+export interface OverviewOnboardContext {
+  readonly title: string;
+  readonly doneN: number;
+  readonly steps: ReadonlyArray<OverviewOnboardStepItem>;
+  readonly neverText: string;
+}
+
+export interface OverviewRecTabItem {
+  readonly id: string;
+  readonly name: string;
+  readonly noteHtml: string;
+}
+
+export interface OverviewRecContext {
+  readonly key: string;
+  readonly open: boolean;
+  readonly activeId: string;
+  readonly tabs: ReadonlyArray<OverviewRecTabItem>;
+  readonly bodyHtml: string;
+}
+
 export interface OverviewHostContext {
   readonly live: boolean;
   readonly isAdmin: boolean;
   readonly emptyOnboardOnly: boolean;
-  readonly introHtml: string;
-  readonly checklistHtml: string;
+  readonly onboard: OverviewOnboardContext | null;
+  readonly checklist: OverviewChecklistContext | null;
   readonly personalHintHtml: string;
   readonly alerts: OverviewAlertsContext;
   readonly activeOrder: ReadonlyArray<OverviewModId>;
@@ -442,9 +572,9 @@ export interface OverviewHostContext {
   readonly customHref: string;
   readonly kpis: OverviewKpisContext;
   readonly svc: OverviewSvcCardContext | null;
-  readonly projectsHtml: string;
-  readonly hostsHtml: string;
-  readonly recHtml: string;
+  readonly projects: OverviewProjectsContext | null;
+  readonly hosts: OverviewHostsContext | null;
+  readonly rec: OverviewRecContext | null;
   readonly tasks: OverviewTasksContext;
 }
 
