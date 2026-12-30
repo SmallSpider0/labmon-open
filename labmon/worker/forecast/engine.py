@@ -60,7 +60,7 @@ class _SimRunner(_SimBulk):
         self.ends_at.append(e["t1"])
         window.ready.remove(r["_i"])
         window.version += 1
-        _ps_launch_hook(yj, r, cs, S["jobs"], t, e["t1"], None, self.ps_cache, self._sync_ps_sim)
+        _ps_launch_hook(yj, r, cs, S["jobs"], t, e["t1"], None, self.ps_cache, self._sync_ps_sim, self.card_runs)
         if book is not None and yj.get("_ps"):
             yj["_book"]["_ps_d0"] = float(yj["_ps"][2])
         adj = self._ext_adj.get((r["key"], r["name"])) if self._ext_adj else None
@@ -210,7 +210,7 @@ class _SimRunner(_SimBulk):
             if not dirty:
                 break
             d_now, dirty = dirty, set()
-            _ps_recalc(S["jobs"], cur_t, d_now, cache=self.ps_cache, on_update=self._sync_ps_sim)
+            _ps_recalc(S["jobs"], cur_t, d_now, cache=self.ps_cache, on_update=self._sync_ps_sim, index=self.card_runs)
             _run_clock(S["jobs"], S, cur_t, self._sync_ps_sim)
 
     def _advance_clock(self, cur_t):

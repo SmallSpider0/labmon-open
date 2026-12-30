@@ -1,5 +1,6 @@
 """推演：远景聚合与单机流体推进。"""
 import bisect
+from . import res_index as _R
 from .. import common as _C, pure as _P, queue as _Q, sched as _S
 from ..pure import _fin, _rel_t1
 from .base import FLUID_ENABLED, _apply_sim_gates, _check_budget
@@ -398,6 +399,7 @@ class _SimBulk(_SimState):
                     self.sim_uacc.add(y.get("_fair_key", y["project"]), y["cards"], y.get("_charge_t", y["t0"]), rt1, t_jump)
             else:
                 keep_jobs.append(y)
+        self.card_runs = _R.runs()
         S["jobs"] = keep_jobs
         pos_l, proj_agg, emitted_all = {k: 0 for k in fl_rem}, {}, set()
         for done_it, bound_it, em in dom_res:

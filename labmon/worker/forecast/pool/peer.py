@@ -575,7 +575,9 @@ class _PoolState:
             nonlocal cleared
             _ps_apply_t1(y, new_t1, new_vrel_t, self.deps.set_end, ends_at=V.ends_at)
             if V.versions:
-                V.versions.retime(y, new_t1, new_vrel_t)
+                V.versions.retime(y, new_t1, new_vrel_t, notify=not cleared or not V.index)
+            if V.index:
+                V.index.retime(y)
             if self.live_out is not None and y.get("_own_i") is not None:
                 lk_o = y["_own_i"]
                 prev_l = self.live_out.get(lk_o)

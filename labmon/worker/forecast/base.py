@@ -48,10 +48,11 @@ def _check_budget():
         raise _ForecastTimeout
 
 
-def _soft_expired():
+def _soft_expired(extra=0.0):
     start = _forecast_start.get()
     limit = _limits.get()
-    return start != math.inf and 0 <= (limit.soft_s if limit else _C.FORECAST_SOFT_BUDGET_S) <= _time.monotonic() - start
+    soft = limit.soft_s if limit else _C.FORECAST_SOFT_BUDGET_S
+    return start != math.inf and soft >= 0 and soft + extra <= _time.monotonic() - start
 
 
 STICKY_NEAR_S = 30               # 近景与远景沿用原位置的开跑时间容差
@@ -96,7 +97,7 @@ def _future_jobs(plan):
                 yield (lane["project"], j["name"]), j
 
 
-def _prev_place(plan, now, qs=()):
+def _prev_place(plan, now, qs=(), views=None, peers=None):
     """只读上一版未来行。无 host 的是本机私有行，联合推演匿名化后按本轮原下标找回。"""
     if not plan["t"] or not 0 <= now - plan["t"] <= 2 * _C.FORECAST_EVERY:
         return {}
@@ -108,11 +109,22 @@ def _prev_place(plan, now, qs=()):
                 old = prev.get((q["project"], x["name"]))
                 if old and old[0] is None:
                     prev[pi, i] = old
+    if peers:
+        _peer_places(prev, views, peers)
     return prev
 
 
+def _peer_places(prev, views, peers):
+    # 匿名下标只在同一份有序清单内有效。
+    for h, data in peers.items():
+        if data.get("key") and data["key"] == (views.get(h) or {}).get("priv_key"):
+            for pi, i, t, _, cards, *_ in data["rows"]:
+                if cards:
+                    prev[h, pi, i] = h, tuple(cards), t
+
+
 def _near_place(old, x, now, t, *, exact=False):
-    """短等不能随重试滚动窗口。联合推演只试即时可行的位置，不短等。"""
+    """短等不能随重试滚动窗口。联合推演可随时优先试放原位置。"""
     if old and not x.get("gang") and len(old[1]) == x.get("ngpu"):
         window = STICKY_NEAR_S if t - now < _C.FLUID_NEAR_S else STICKY_FAR_S
         if exact or abs(old[2] - t) <= window:

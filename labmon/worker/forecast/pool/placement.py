@@ -3,9 +3,13 @@ from collections import Counter
 from .. import wake as _W
 from ... import common as _C, crash as _CR, pure as _P, queue as _Q, sched as _S
 from ..base import (
-    RESERVE_REUSE, STICKY_FAR_S, _add_cap, _apply_sim_gates, _dyn_wpar_allowed, _near_place, _sticky_release,
+    RESERVE_REUSE, STICKY_FAR_S, STICKY_NEAR_S, _add_cap, _apply_sim_gates, _dyn_wpar_allowed, _near_place, _sticky_release,
 )
 from .peer import _PoolState
+
+
+def _close_end(end, old, slack):
+    return end == old or (end is not None and old is not None and old <= end + slack)
 
 
 class _Placement(_PoolState):
@@ -21,14 +25,14 @@ class _Placement(_PoolState):
     def _preference(self, s, x, t):
         L = s["L"]
         if L.get("_priv"):
-            if L["hosts"] != [self.priv_host]:
-                return None
             key = (L["_priv_pi"], x["_orig_i"])
+            if L["hosts"] != [self.priv_host]:
+                key = (L["hosts"][0],) + key
         else:
             key = (x["project"], x["name"])
         pref = _near_place(self.prev_place.get(key), x, self.now, t, exact=self.exact)
         if pref:
-            h = self.priv_host if L.get("_priv") else pref[0]
+            h = L["hosts"][0] if L.get("_priv") else pref[0]
             if h in s["hosts"]:
                 return h, pref[1], pref[2]
         return None
@@ -37,8 +41,8 @@ class _Placement(_PoolState):
         return self.by_host[h].pol
 
     def _prefer_place(self, x, t, got, pref, can_wait, *, joint=False):
-        """以本轮首次可行为基准，原机不能降低装箱优先级或增加拼卡耗时。只在无竞争时短等。"""
-        h, V, _, cs, end = got
+        """以本轮首次可行为基准，同档原机只容许小幅耗时差。只在无竞争时短等。"""
+        h, _, _, cs, end = got
         target, indices, limit = pref
         dest = self.H[target]
 
@@ -49,12 +53,6 @@ class _Placement(_PoolState):
                 or rank(target) != rank(h)
                 or (h == target and tuple(c["i"] for c in cs) == indices)):
             return got
-        # 同档按主机 ID 递增试放，更靠前的原机已被 _fit 排除。
-        if target > h:
-            probe = dest.place(x, t, cache=self.ps_cache, indices=indices)
-            # 原机的其他卡可用时，仍需检查原卡是否即将释放。
-            if probe and tuple(c["i"] for c in probe[1]) == indices:
-                return (target, dest) + probe if probe[2] == end else got
         if not can_wait or end is None:
             return got
         at = _sticky_release(dest.at(t, None, x), indices, t, min(limit, self.now + self.horizon))
@@ -212,8 +210,8 @@ class _Placement(_PoolState):
                     _add_cap(try_caps, V.code)
         got = _S.select_placement(hosts, probe)
         if got is not None:
-            if self.exact and pref and not x.get("hold"):
-                return self._prefer_exact(x, t, got, pref[0], hosts, probe, joint)
+            if pref and not x.get("hold"):
+                return self._prefer_exact(x, t, got, pref, hosts, probe, joint)
             return got
         if cache_key is not None and all(not H[h].waiters and not H[h].reserved and not H[h].cap_self_lanes for h in hosts):
             hits = {}
@@ -232,31 +230,31 @@ class _Placement(_PoolState):
                 s["r_caps"][sub] = s["r_caps"].get(sub, 0) + cnt
         return None
 
-    def _prefer_exact(self, x, t, got, target, hosts, probe, joint):
+    def _prefer_exact(self, x, t, got, pref, hosts, probe, joint):
         """只补试同优先级且尚未试过的原机。共用本轮准入与屏障，不等待。"""
+        target, indices, _ = pref
         first = got[0]
         if target == first or target not in hosts or hosts.index(target) < hosts.index(first):
             return got
 
         def priority(h):
-            pool, cards = _P.host_fit_rank(len(self.H[h].S["cards"]), x["ngpu"], pol=self._host_policy(h),
-                                       project=x["project"], joint=joint)
-            return (pool, self.has_repairs and bool(_CR.match(self.H[h].repairs, x, t))), cards
+            rank = _P.host_fit_rank(len(self.H[h].S["cards"]), x["ngpu"], pol=self._host_policy(h),
+                                    project=x["project"], joint=joint)
+            return rank[0] if self.exact else rank, self.has_repairs and bool(_CR.match(self.H[h].repairs, x, t))
 
-        rank, cards = priority(first)
-        old_rank, old_cards = priority(target)
-        if rank != old_rank:
+        if priority(first) != priority(target):
             return got
-        # 同装箱档跨池的先后来自账本轮转，旧落点不能抢回别池的轮次。
-        if self.by_host[first] is not self.by_host[target] and (not joint or cards == old_cards):
+        # 联合行已经同时赢得这些池的首选。只在同一优先级内打破装箱平局。
+        if self.by_host[first] is not self.by_host[target] and not joint:
             return got
         old = probe(target)
         if not old:
             return got
         end, old_end = got[-1], old[-1]
-        if end is not None and (old_end is None or old_end > end + STICKY_FAR_S):
-            return got
-        return old
+        if not self.exact:
+            same = tuple(c["i"] for c in old[3]) == indices
+            return old if same and _close_end(end, old_end, STICKY_NEAR_S) else got
+        return old if end is None or _close_end(end, old_end, STICKY_FAR_S) else got
 
     def _reservation_times(self, x, t, sk_i, res_hosts):
         has_md = bool(x.get("durk") and getattr(x["durk"], "_has_model", False))
@@ -290,9 +288,7 @@ class _Placement(_PoolState):
                 elif t == t0_c and V.ver == v0:
                     rt, hit = rt0, True
             if not hit:
-                if self.work is not None:
-                    self.work["ready_calls"] += 1
-                rt = V.ready_at(xh, t, self.now + self.horizon, cache=self.ps_cache)
+                rt = V.reservation(xh, t, self.now + self.horizon, self.ps_cache, rk if RESERVE_REUSE else None)
                 abs_u = (t + rt[1]) if (rt is not None and rt[0] == 0) else None
                 if RESERVE_REUSE:
                     bucket[rk] = (V.ver, len(V.ends_at), abs_u, rt, V.until(t), t)

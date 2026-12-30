@@ -3,7 +3,7 @@ import json
 from .. import common as _C, crash as _CR, pure as _P, sched as _S
 from ..pure import _fin, _norm_cr_spec, _rel_t1
 from .base import (
-    CPU_PLAN_STEP, ETA_PLAN_STEP_S, RAM_PLAN_STEP_GB, SCRATCH_PLAN_STEP_GB, VRAM_PLAN_STEP_MB,
+    CPU_PLAN_STEP, ETA_PLAN_STEP_S, STICKY_NEAR_S, RAM_PLAN_STEP_GB, SCRATCH_PLAN_STEP_GB, VRAM_PLAN_STEP_MB,
     _SIM_EPHEMERAL_KEYS, _check_budget, _iint, _plan_sample,
 )
 from .rate import _cr_coarse, _cr_wire, _ps_cr_of, _ps_k_of, _timeout_at
@@ -454,7 +454,19 @@ def _room_count(v, key):
     return n if _iint(n) and n >= 0 else None
 
 
-def room_key(v, prev=None, anchors=None, *, scratch=True):
+def _clock_key(clocks, stable, now):
+    def sample(i, k, val):
+        if _fin(val):
+            if k == "overrun_at" and now is not None and val > now + STICKY_NEAR_S:
+                return stable((k, i), val, STICKY_NEAR_S)
+            if k in ("natural_t1", "timeout_at"):
+                return stable((k, i), val, ETA_PLAN_STEP_S)
+        return val
+    return {i: {k: sample(i, k, v) for k, v in clock.items() if k not in ("equiv_run_s", "mono_elapsed")}
+            for i, clock in clocks.items()}
+
+
+def room_key(v, prev=None, anchors=None, *, scratch=True, now=None):
     """容量和时间相对上次发布的锚点防抖。截止和门控保留原值。"""
     if not v:
         return None
@@ -474,10 +486,7 @@ def room_key(v, prev=None, anchors=None, *, scratch=True):
     extra = {}
     if v.get("run_clocks"):
         # 只采样签名，实际推演仍从原始容量快照恢复两种计时。
-        base["run_clocks"] = {
-            i: {k: stable((k, i), val, ETA_PLAN_STEP_S) if k in ("natural_t1", "timeout_at") and _fin(val) else val
-                for k, val in clock.items() if k not in ("equiv_run_s", "mono_elapsed")}
-            for i, clock in v["run_clocks"].items()}
+        base["run_clocks"] = _clock_key(v["run_clocks"], stable, now)
     if scratch and "scratch_room" in v:
         base["scratch_room"] = stable("scratch", v["scratch_room"], SCRATCH_PLAN_STEP_GB)
     if v.get("mem"):

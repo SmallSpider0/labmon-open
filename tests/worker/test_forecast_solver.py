@@ -12,6 +12,23 @@ from tests.worker.test_forecast_budget import backlog_input
 
 
 class SolverTest(SmallTest):
+    def test_default_index_and_local_fallback(self):
+        ir = FrozenIR(backlog_input(16))
+        publications = []
+        for setting, expected in (("1", "indexed_des"), ("0", "exact_des"), ("false", "exact_des"), ("OFF", "exact_des")):
+            with patch.dict(os.environ, LABMON_FORECAST_RESOURCE_INDEX=setting):
+                os.environ.pop("LABMON_FORECAST_SOLVER", None)
+                result = solvers.solve_selected(ir, Budget(time.monotonic()))
+                self.assertEqual(result.diagnostics.actual_solver, expected)
+                self.assertEqual(result.diagnostics.fallback, "" if setting == "1" else "disabled")
+                self.assertFalse(fc.res_index.enabled.get())
+                publications.append(result.publication)
+        with patch.dict(os.environ, LABMON_FORECAST_SOLVER="exact_des", LABMON_FORECAST_RESOURCE_INDEX="1"), \
+                patch.object(fc.res_index, "HostResIndex", side_effect=AssertionError):
+            exact = solvers.solve_selected(ir, Budget(time.monotonic()))
+        self.assertEqual(exact.diagnostics.actual_solver, "exact_des")
+        self.assertEqual(publications, [exact.publication] * len(publications))
+
     def test_exact_and_unknown(self):
         source = backlog_input(24)
         ir = FrozenIR(source)

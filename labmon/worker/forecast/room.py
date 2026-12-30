@@ -1,5 +1,6 @@
 """推演：同伴放行试算与容量恢复。"""
 from typing import Optional
+from . import res_index as _R
 from .. import common as _C, crash as _CR, keepalive as _K, pure as _P, sched as _S
 from ..pure import _fin, _norm_cr_spec, _rel_t1
 from .base import _apply_sim_gates, _check_budget, _iint, _init_card_cap, _init_ufull, _util_gate_mode
@@ -7,6 +8,9 @@ from .rate import _cr_sig, _cut_bar_retry, _dur_cut_on, _prefer_cards, _ps_cr_of
 from .snapshot import _apply_ext_reg, _norm_ext_reg, _restore_clock, _room_count
 from .wake import HostVersions, count
 from .snapshot import room_key, shared_room, sim_snapshot  # noqa: F401
+
+
+_UNSET = object()
 
 
 class _RoomHost:
@@ -148,11 +152,21 @@ class _RoomHost:
         self._cu_raw = {"c%s" % k: float(val) for k, val in v["cu"].items() if str(k).isdigit() and _fin(val)} if isinstance(v.get("cu"), dict) else {}
         self.cap_init_lanes, self.cap_until, self.cap_self_lanes, self._cc_ready = {}, dict(self._cu_raw), set(), False
         self.jobs, self.ends_at, self.ver, self.memo, self.why, self.code, self.firm, self.res = [], [], 0, {}, None, None, True, False
+        self.reset_index()
+
+    def reset_index(self):
+        self.index = _R.index(self)
+
+    def released(self, dirty, done, changed, own):
+        if self.index and (dirty or done or changed or own):
+            self.index.changed(dirty, reset=True)
 
     def init_cc(self, now):
         self.cap_init_lanes, self.cap_until = _init_card_cap(self.own, self.card_cap, self._cu_raw, now, limit=self.nrun)
         self.cap_self_lanes = {next(iter(ls)) for ls in self.cap_init_lanes.values() if len(ls) == 1}
         self._cc_ready = True
+        if self.index:
+            self.index.line = None
 
     def _base_snap(self, t) -> dict:
         if self.ext_reg and t >= self.ext_t:
@@ -182,9 +196,13 @@ class _RoomHost:
         ts = [_rel_t1(y) for y in self.own if _rel_t1(y) is not None]
         if self.renew_resume:
             ts.append(self.renew_resume)
+        ts += [ev[0] for y in self.own for ev in (y.get("reclaim") or ())]
+        return ts + self._gates()
+
+    def _gates(self):
+        ts = []
         ts.extend(h["until"] for h in self.repairs.values())
         ts.extend(last + _C.PAR_STEP_S for last in self.S["par_t"].values())
-        ts += [ev[0] for y in self.own for ev in (y.get("reclaim") or ())]
         if self.ext_t is not None:
             ts.append(self.ext_t)
         ts += [u for u in self.cap_until.values() if _fin(u)]
@@ -198,11 +216,14 @@ class _RoomHost:
     def active_at(self, t):
         return [_S.reclaimed_job(y, t) for y in self.own if (y["t0"] is None or y["t0"] <= t) and (_rel_t1(y) is None or _rel_t1(y) > t)]
 
+    def _jobs_at(self, t, end, sk):
+        return [_S.reclaimed_job(y, t) for y in [y for n, y in enumerate(self.own) if n not in sk] + self.jobs
+                if (_rel_t1(y) is None or _rel_t1(y) > t) and (end is None or y["t0"] is None or y["t0"] < end)]
+
     def at(self, t, end=None, x=None):
         """t 起跑、end 前跑完的一行眼里的快照（#920/#921）。"""
-        S, sk = self._base_snap(t), set(self.skip(x)) if x is not None else ()
-        S["jobs"] = [_S.reclaimed_job(y, t) for y in [y for n, y in enumerate(self.own) if n not in sk] + self.jobs
-                     if (_rel_t1(y) is None or _rel_t1(y) > t) and (end is None or y["t0"] is None or y["t0"] < end)]
+        S, sk = self._base_snap(t), self.skip(x) if x is not None else ()
+        S["jobs"] = self.index.snapshot(self, t, end, sk) if self.index else self._jobs_at(t, end, sk)
         S["holds"], S["gholds"] = _CR.active(self.repairs, t), {}
         if self.reserved:
             S["holds"].update(self.reserved)
@@ -283,30 +304,60 @@ class _RoomHost:
                 return S, cs, t1
             e = t1
 
-    def ready_at(self, x, t, end_lim, cache=None):
+    def _events(self, xh, t, end_lim, events):
+        if events is _UNSET and self.index:
+            events = self.index.window(self, xh, t, end_lim)
+        if events is not _UNSET and events is not None:
+            return (), events
+        live = self._live(xh, t)
+        times = [_rel_t1(y) for y in live]
+        times.extend(ev[0] for y in live for ev in y.get("reclaim") or ())
+        times.extend(self._gates())
+        return live, {u for u in times if u is not None and t < u <= end_lim}
+
+    def _live(self, xh, t):
+        sk = set(self.skip(xh))
+        live = [y for n, y in enumerate(self.own) if n not in sk and (_rel_t1(y) is None or _rel_t1(y) > t)]
+        live += [y for y in self.jobs if _rel_t1(y) is None or _rel_t1(y) > t]
+        return live
+
+    def reservation(self, x, t, end_lim, cache, key):
+        idx = self.index
+        events = idx.window(self, x, t, end_lim) if idx and key is not None else None
+        stamp = None
+        if events is not None and idx:
+            if not events:
+                count(self.work, "ready_pruned")
+                return None
+            stamp = idx.witness(self, x, events[0])
+            if stamp is not None and idx.confirmed.get(key) == stamp:
+                count(self.work, "ready_hits")
+                return 0, float(events[0] - t)
+        count(self.work, "ready_calls")
+        rt = self.ready_at(x, t, end_lim, cache, events)
+        if idx and events and stamp is not None and rt == (0, float(events[0] - t)):
+            idx.confirmed[key] = stamp
+        return rt
+
+    def _probe_event(self, xh, ev_t, cache):
+        count(self.work, "ready_probes")
+        return self.place(xh, ev_t, _spec_done=True, cache=cache) is not None
+
+    def ready_at(self, x, t, end_lim, cache=None, events=_UNSET):
         """沿本机未结束任务释放点与稳态回收事件前瞻最早可满足等待，返回 (0, wait_s)/(1, unk_n)/None（#920/#921）。"""
         sv = (self.why, self.code, self.firm, self.res)
         try:
             xh = self.spec_for(x, cache=cache)
             if xh["dur"] is not None and not _fin(xh["dur"]):
                 return None
-            sk = set(self.skip(xh))
-            live = [y for n, y in enumerate(self.own) if n not in sk and (_rel_t1(y) is None or _rel_t1(y) > t)]
-            live += [y for y in self.jobs if _rel_t1(y) is None or _rel_t1(y) > t]
-            evs_set = {_rel_t1(y) for y in live if _rel_t1(y) is not None and t < _rel_t1(y) <= end_lim}
-            evs_set.update(ev[0] for y in live for ev in (y.get("reclaim") or ()) if t < ev[0] <= end_lim)
-            if self.ext_t is not None and t < self.ext_t <= end_lim:
-                evs_set.add(self.ext_t)
-            evs_set.update(last + _C.PAR_STEP_S for last in self.S["par_t"].values() if t < last + _C.PAR_STEP_S <= end_lim)
-            evs_set.update(h["until"] for h in self.repairs.values() if t < h["until"] <= end_lim)
-            evs_set.update(u for u in self.cap_until.values() if _fin(u) and t < u <= end_lim)
+            live, evs_set = self._events(xh, t, end_lim, events)
             # 这里只裁去已经到点的事件，实际时长留给选卡时复核。
             cut_u = None if xh["hold"] else self.S.get("cut")
             if cut_u and _P.cut_block(t, cut_u, 0):
                 return None
             evs = sorted(ev for ev in evs_set if not cut_u or not _P.cut_block(ev, cut_u, 0))
             for ev_t in evs:
-                if self.place(xh, ev_t, _spec_done=True, cache=cache) is not None:
+                if self._probe_event(xh, ev_t, cache):
                     return (0, float(ev_t - t))
             unk = [y for y in live if _rel_t1(y) is None and not y.get("hold") and not _C.idle_job(y)]
             unk_ext = [ex for ex in (self.S.get("ext") or ()) if isinstance(ex, dict) and not ex.get("hold") and not _C.idle_job(ex)]
@@ -346,12 +397,14 @@ class _RoomHost:
 
     def until(self, t):
         """t 之后这台第一次腾出资源或触发稳态回收的时刻（没有为无穷）：放不下的行到那时再试。"""
+        if self.index:
+            return self.index.until(self, t)
+        return min((u for u in self._times() if u > t), default=float("inf"))
+
+    def _times(self):
         ts = self.times() + [_rel_t1(y) for y in self.jobs if _rel_t1(y) is not None]
         ts += [ev[0] for y in self.jobs for ev in (y.get("reclaim") or ())]
-        return min((u for u in ts if u > t), default=float("inf"))
-
-
-_UNSET = object()
+        return ts
 
 
 def joint_host_pool(st, q, host):

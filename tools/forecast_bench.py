@@ -10,6 +10,7 @@ from contextlib import ExitStack, redirect_stdout, redirect_stderr
 from copy import deepcopy
 import importlib.util
 import io
+import inspect
 import json
 from pathlib import Path
 from statistics import median
@@ -110,7 +111,7 @@ def workload(states, change="", prev=None, engine=fc):
         book["use"][project] = book["use"].get(project, 0) + .001
     elif change == "run_clocks":
         clock = next(iter(view["run_clocks"].values()))
-        for key in ("equiv_run_s", "mono_elapsed", "natural_t1"):
+        for key in ("equiv_run_s", "mono_elapsed", "natural_t1", "overrun_at"):
             if clock.get(key) is not None:
                 clock[key] += 1
     elif change == "external":
@@ -120,7 +121,7 @@ def workload(states, change="", prev=None, engine=fc):
                 sim_base=local, policy=book["pol"], queues=queues, speers=speers, reqs=[], overrides=[],
                 dependencies=dict(dead=set(), blocked={}, lanes=[], index={}, stale=set(), ends={}, running={}),
                 fair_share=dict(use=book["use"], cuse=book["cuse"], runs=[], wait=set(), extra=extra),
-                live_ram={}, prev_place=fc._prev_place(prev, now) if prev else {},
+                live_ram={}, prev_place=engine._prev_place(prev, now) if prev else {},
                 events=dict(component=(a, [a, b]), guest_gpus=[], shut=False, throttled=False),
                 key={}, next_anchors={}, reuse="")
     inputs = sys.modules[engine.ForecastInput.__module__]
@@ -138,14 +139,15 @@ def baseline(root):
     return module.forecast
 
 
-def run(source, name, engine=fc, limit=48, trace=None):
+def run(source, name, engine=fc, limit=48, trace=None, *, stop=None, prior=0):
     """固定工作量只替换软截止判断，仍由原推进器在完整事件边界停下。"""
-    marks = dict(passes=0)
+    marks = dict(passes=0, prev_horizon=prior)
     with ExitStack() as stack:
-        if limit:
+        if limit or stop is not None:
             for runner in (engine._BacklogRunner, engine._ForecastRun):
                 stack.enter_context(patch.object(sys.modules[runner.__module__], "_soft_expired",
-                                                 lambda: marks["launched"] >= limit))
+                                                 lambda *a: (marks["launched"] >= limit if stop is None else
+                                                             marks["horizon_covered_s"] >= stop)))
         if trace is not None:
             instrument(engine, stack, trace)
         start = marks["start"] = time.monotonic()
@@ -166,16 +168,16 @@ def instrument(engine, stack, trace):
     launch, reserve, ps = runner._commit_launch, runner._pick_barrier, engine._ps_apply_t1
 
     def record_launch(self, t, push, best, x, got, *args):
-        trace["launch"].append((x["project"], best["r"]["name"], t, got[0], got[-1]))
+        trace["launch"].append((x["project"], best["r"]["name"], t, got[0], tuple(c["i"] for c in got[3]), got[-1]))
         return launch(self, t, push, best, x, got, *args)
 
     def record_hold(self, x, t, idx, hosts, key, barriers, best):
         result = reserve(self, x, t, idx, hosts, key, barriers, best)
-        trace["reservation"].append((t, key, tuple(self.prev_hold.get(key, ())), dict(barriers)))
+        trace["reservation"].append((t, key, tuple(self.prev_hold.get(key, ())), dict(hosts), dict(barriers)))
         return result
 
     def record_ps(y, t, release, *args, **kwargs):
-        trace["ps"].append((y.get("project"), y.get("name"), y.get("t1"), t, release))
+        trace["ps"].append((y.get("project"), y.get("name"), y.get("t1"), t, release, tuple(y.get("_ps") or ())))
         return ps(y, t, release, *args, **kwargs)
 
     stack.enter_context(patch.object(runner, "_commit_launch", record_launch))
@@ -213,12 +215,128 @@ def swaps():
     return stats
 
 
-def measure(states, name, engine, limit, repeat):
+_METRICS = ("moved_host", "moved_gpu", "order_flips", "tail_churn", "max_dt0_s")
+_CALLS = ("ready_calls", "ready_probes", "place_calls", "fit_calls")
+
+
+def drift(a, b, host="a"):
+    values = fc._plan_drift(a, b, host)
+    return {k: values[k] for k in _METRICS}
+
+
+def clock_key_changes(engine=fc):
+    """跨采样边界漂移两秒，检查同伴时钟是否单独触发重算。"""
+    state = synthetic(4)[0]
+    room, now = state["shared_room"], state["t"]
+    clock = room["run_clocks"]["0"]
+    anchors = {}
+    kwargs = {"now": now} if "now" in inspect.signature(engine.room_key).parameters else {}
+    clock.update(overrun_at=now + 599)
+    before = engine.room_key(room, anchors=anchors, **kwargs)
+    clock.update(overrun_at=now + 601)
+    return int(before != engine.room_key(room, anchors, {}, **kwargs))
+
+
+def stability(engine=fc):
+    """同一任务集合连续重算。只扰动释放秒数、份额平局、时钟和软截止。"""
+    from tests.worker.test_backlog import T, view
+    from tests.worker.test_joint_forecast import lane, task, policy, ledger
+
+    def plan(lanes, rooms, before=None, **options):
+        prev = engine._prev_place(before, T) if before else {}
+        out, stuck = engine.backlog_sched(T, lanes, rooms, prev_place=prev, **options)
+        if stuck or len(out) != 2:
+            raise AssertionError
+        return dict(t=T, lanes=[dict(project=j["project"], jobs=[j]) for j in out])
+
+    jobs = [lane("q", "p", [task("a"), task("b")], par=2)]
+    def release(delta, split):
+        a, b = (10 + delta / 60, 40), (10, 40)
+        return {"a": view(a), "b": view(b)} if split else {"a": view(a, b)}
+
+    result = {}
+    for split, key in enumerate(("gpu", "host")):
+        old = plan(jobs, release(0, split))
+        result[key] = drift(old, plan(jobs, release(1, split), old))
+    # 同档跨池时，两本账都选中该行。解除第一台的短暂占用。
+    pools = dict(pol=policy("A", admin_prio=False), pools={"B": ledger(policy("B", admin_prio=False))}, host_pool={"a": "A", "b": "B"})
+    old = plan(jobs, {"a": view((1 / 60, 40)), "b": view((0, 40))}, **pools)
+    result["pools"] = drift(old, plan(jobs, {h: view((0, 40)) for h in "ab"}, old, **pools))
+    lanes = [lane(k, k, [task(k)]) for k in "pq"]
+    rooms = {"a": view((0, 40))}
+    old = plan(lanes, rooms, use={"p": .0051})
+    result["order"] = drift(old, plan(lanes, rooms, old, use={"p": .0049}))
+    result["budget"] = budget_jitter(engine)
+    return result
+
+
+def budget_jitter(engine=fc):
+    """由真实事件时钟推进，指定软截止落在三个不同事件之后。"""
+    states = synthetic(144)
+    q = states[0]["todo"][0]
+    q.update(jobs=[str(i) for i in range(144)], joint=None, deps={}, util=100,
+             requirements={str(i): [1, 32] for i in range(144)}, admission={str(i): 1 for i in range(144)})
+    for state in states:
+        state.update(todo=[q] if state is states[0] else [],
+                     shared_room=dict(cards=[[0, 40960, 40960, ""]], ng=1, nrun=0, jobs=[]))
+    prev, prior, total = None, 0, Counter()
+    for minutes in (75.7, 102, 86.9):
+        source, _ = workload(states, prev=prev, engine=engine)
+        out, marks, _ = run(source, "exact_des", engine, 0, stop=minutes * 60, prior=prior)
+        if not marks["partial"] or not out["starts"]:
+            raise AssertionError
+        prior = marks["horizon_covered_s"]
+        if prev:
+            delta = drift(prev, out["plan"])
+            delta["max_dt0_s"] = max(total.pop("max_dt0_s", 0), delta["max_dt0_s"])
+            total.update(delta)
+        prev = out["plan"]
+    return dict(total)
+
+
+def gains(before, after):
+    result = dict(speedup=round(before["equal_ms"] / after["equal_ms"], 4))
+    result["reduction_pct"] = {k: round(100 * (1 - after[k] / before[k]), 2) if before[k] else None for k in _CALLS}
+    result["soft_delta"] = {k: after["soft"][k] - before["soft"][k] for k in ("blocks", "horizon_covered_s", "advanced_s", "launched")}
+    return result
+
+
+def dual_bench(repeat):
+    """复用双池压力夹具，单独测联合事件堆，不计采集与反馈。"""
+    from tests.worker import test_forecast_wake as replay
+    from tests.worker.test_forecast_res_index import sample
+    data = replay.dual_input()
+    names = ("exact_des", "indexed_des")
+    report, traces, times, soft = {}, [], [[], []], [[], []]
+    for name in names:
+        trace = dict(launch=[], ps=[], reservation=[])
+        with ExitStack() as stack:
+            instrument(fc, stack, trace)
+            trace["result"], m = sample(data, fc.solvers.SOLVER_REGISTRY[name].indexed)
+        traces.append(trace)
+        report[name] = {k: m.get(k, 0) for k in (*_CALLS, "launched", "ticks")}
+    for i in range(repeat):
+        for j in (i % 2, 1 - i % 2):
+            times[j].append(sample(data, bool(j))[1]["ms"])
+            (out, *_), m = sample(data, bool(j), soft=True)
+            edge = m["horizon_covered_s"]
+            soft[j].append((edge, sum(e["t0"] <= replay.NOW + edge for e in out), len(out), m.get("advanced_s", edge)))
+    for j, name in enumerate(names):
+        edge, blocks, raw, advanced = sorted(soft[j])[repeat // 2]
+        report[name].update(equal_ms=round(median(times[j]), 3), soft=dict(blocks=blocks, horizon_covered_s=edge, launched=raw, advanced_s=advanced))
+    report["gains"] = gains(*[report[n] for n in names])
+    report["diff"] = {k: int(traces[0][k] != traces[1][k]) for k in traces[0]}
+    return report
+
+
+def measure(states, name, engine, limit, repeat, frozen=None):
     init = []
     for _ in range(repeat + 1):
         t = time.monotonic()
         source, counts = workload(states, engine=engine)
         init.append((time.monotonic() - t) * 1000)
+    if frozen is not None:
+        source = frozen
     trace, marks = signature(source, name, engine, limit)
     gc.collect()
     tracemalloc.start()
@@ -234,16 +352,17 @@ def measure(states, name, engine, limit, repeat):
     payload = {k: trace["publication"][k] for k in ("plan", "plan_meta", "plan_peers", "plan_index")}
     size = len(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode())
     stats = dict(counts, **{k: marks[k] for k in ("input_jobs", "input_lanes", "dep_edges", "launched", "ticks")})
+    stats.update({k: marks.get(k, 0) for k in _CALLS})
     stats.update(cold_ms=round(init[0], 3), hot_ms=round(median(init[1:]), 3),
                  peak_bytes=peak, serialized_bytes=size, ps=len(trace["ps"]), reservation=len(trace["reservation"]),
-                 soft=dict(launched=soft["launched"], horizon_covered_s=soft["horizon_covered_s"],
-                           elapsed_ms=round(elapsed, 3), partial=soft["partial"]))
+                 soft=dict(blocks=len(soft_plan["starts"]), launched=soft["launched"], horizon_covered_s=soft["horizon_covered_s"],
+                           advanced_s=soft.get("advanced_s", soft["horizon_covered_s"]), elapsed_ms=round(elapsed, 3), partial=soft["partial"]))
     stats["jitter"] = {}
     for change in ("eta", "hist_share", "run_clocks", "external"):
         varied, _ = workload(states, change, plan, engine)
         updated, _, _ = run(varied, name, engine, limit)
-        drift = fc._plan_drift(plan, updated["plan"], source.host)
-        stats["jitter"][change] = {k: v for k, v in drift.items() if k != "first_diverge"}
+        stats["jitter"][change] = drift(plan, updated["plan"], source.host)
+        plan = updated["plan"]
     return stats, trace, source
 
 
@@ -254,15 +373,22 @@ def compare(args):
         states.sort(key=lambda s: -len(s["todo"]))
     if len(states) != 2 or min(args.repeat, args.limit, args.jobs) <= 0:
         raise ValueError
-    report = {"swaps": swaps()}
+    report = dict(swaps=swaps(), replay="可比回放" if args.snapshot else "合成", stability=stability(), clock_key_changes=clock_key_changes())
+    if args.dual:
+        report["dual"] = dual_bench(args.repeat)
     candidates = args.solvers.split(",")
     if not all(k in fc.solvers.SOLVER_REGISTRY for k in candidates):
         raise ValueError
     reference = baseline(args.baseline_dir) if args.baseline_dir else fc
     report["reference"], expected, original = measure(states, "exact_des", reference, args.limit, args.repeat)
-    failed = False
+    if args.baseline_dir:
+        report["before"] = stability(reference)
+        report["before_clock_key_changes"] = clock_key_changes(reference)
+    failed = any(any(d[k] for k in _METRICS[:-1]) or d["max_dt0_s"] > 1 for d in report["stability"].values())
+    failed |= bool(report["clock_key_changes"])
+    failed |= args.dual and any(report["dual"]["diff"].values())
     for name in candidates:
-        stats, trace, source = measure(states, name, fc, args.limit, args.repeat)
+        stats, trace, source = measure(states, name, fc, args.limit, args.repeat, original if reference is fc else None)
         # 交替先后顺序，减小缓存预热和机器负载变化对中位数的影响。
         pair = [(original, "exact_des", reference), (source, name, fc)]
         times = [[], []]
@@ -270,6 +396,7 @@ def compare(args):
             for j in (i % 2, 1 - i % 2):
                 times[j].append(run(*pair[j], args.limit)[2])
         report["reference"]["equal_ms"], stats["equal_ms"] = [round(median(t), 3) for t in times]
+        stats["gains"] = gains(report["reference"], stats)
         # 墙钟覆盖长短单列。双方都算完才比较完整发布。
         stats["diff"] = {k: int(trace[k] != expected[k]) for k in sorted(trace.keys() & expected.keys())}
         stats["diff"]["jitter"] = int(stats["jitter"] != report["reference"]["jitter"])
@@ -282,7 +409,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot", type=Path)
     parser.add_argument("--baseline-dir", type=Path)
-    parser.add_argument("--solvers", default="exact_des")
+    parser.add_argument("--solvers", default="indexed_des")
+    parser.add_argument("--dual", action="store_true", help="另测 1500 行双池联合堆")
     parser.add_argument("--jobs", type=int, default=128)
     parser.add_argument("--limit", type=int, default=96)
     parser.add_argument("--repeat", type=int, default=5)

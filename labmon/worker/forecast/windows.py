@@ -2,6 +2,7 @@
 import bisect
 import math
 from . import frontier as _F
+from . import res_index as _R
 from .. import common as _C, deps as _DP, pure as _P, queue as _Q, sched as _S
 from ..pure import _fin, _rel_t1
 from .base import _SIM_EPHEMERAL_KEYS, _init_card_cap, _init_ufull
@@ -43,6 +44,15 @@ def _stuck_reason(k, never, blocked, gang, on_dep, project, dep_keys, *,
     return fallback
 
 
+def _cycle_rows(q, dead):
+    # 无失败源时，并行清单中没有出边的行既不在环上，也不会依赖环。串行相邻边仍需全部行。
+    jobs = q.get("jobs") or ()
+    if (_R.enabled.get() and _F.FORECAST_FRONTIER and not dead and (q.get("par") or 1) > 1
+            and isinstance(jobs, _F.LazyLaneView)):
+        return _F.dependency_rows(jobs)
+    return jobs
+
+
 def _sim_dead_deps(queues, ends, dead, dead_deps):
     """推演（simulate 与 backlog_sched 共用）获取固有不可自愈死依赖任务集合（#870）：
     - 若调用方已显式传入 dead_deps（如 Worker.forecast 透传 self.dead_deps），直接复用、零重复计算；
@@ -61,7 +71,7 @@ def _sim_dead_deps(queues, ends, dead, dead_deps):
     for q in queues or ():
         proj = q.get("project")
         jnames, dmap, any_map = [], {}, {}
-        for x in q.get("jobs") or ():
+        for x in _cycle_rows(q, dead):
             nm = x["name"]
             jnames.append(nm)
             k = (proj, nm)
@@ -340,6 +350,7 @@ class _SimState:
         self.fl_sig_memo, self.fl_seg, self.fl_fail = {}, {}, None
         self.t, self.prev_t, self.prev_contended = now, now, False
         self.push_fn, self.rest, self.first_tick = None, (), True
+        self.card_runs = _R.runs()
         self._init_live_jobs()
         self.deps = _DepWindows(queues, now, self.ends, dead, self.dset)
         _run_clock(S["jobs"], S, now, self._sync_ps_sim)
