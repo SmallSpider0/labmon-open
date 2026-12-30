@@ -1,5 +1,7 @@
 """推演：跨机容量协议、外部占用回归与同伴放行试算。"""
 import json
+from typing import Optional
+from .forecast_wake import HostVersions, count
 from . import common as _C
 from . import crash as _CR
 from . import keepalive as _K
@@ -521,7 +523,8 @@ class _RoomHost:
     """积压推演里的一台消费者：shared_room 拼回的快照（形状同 Worker.snapshot，字段见 sched._place）。本机 plan 的各行原样当在跑的，
     积压排上的按 acct_job 记账加进来；放不放得下全由 place 判（place 方法），支持按目标机型号 model 查表估时（#920）。"""
 
-    def __init__(self, v, drop_book=False):
+    def __init__(self, v, drop_book=False, work=None):
+        self.work = work
         cards = v.get("cards") or ()
         mem = v.get("mem")
         km = v.get("keep") if isinstance(v.get("keep"), dict) else {}
@@ -546,6 +549,7 @@ class _RoomHost:
             for ex in v.get("ext_ours") or ()
             if isinstance(ex, (list, tuple)) and len(ex) >= 2 and isinstance(ex[1], (list, tuple))
         ]
+        self.versions: Optional[HostVersions] = None
         self.reserved = {}
         self.steps = v["steps"] if isinstance(v.get("steps"), dict) else {}
         self.repairs = dict(v.get("repairs") or {})  # 已发布的预约。at 每次探测只复制届时仍有效的部分
@@ -745,6 +749,7 @@ class _RoomHost:
 
     def place(self, x, t, end=None, _spec_done=False, cache=None, gpu_cpu_dyn=0.0, bar_u=None, indices=None, exact=False):
         """x 此刻在这台放不放得下（准入核心 place 判）：返回 (快照, 卡, 预计结束) 或 None（原因记在 why）。"""
+        count(self.work, "place_calls")
         if self.ext_reg and self.ext_reg[4] and t < self.ext_t:
             self.why, self.code, self.firm, self.res = "借来的主机：对方超出预留，暂不放行", "ext_gpu", True, False
             return None

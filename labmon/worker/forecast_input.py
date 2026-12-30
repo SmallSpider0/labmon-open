@@ -327,7 +327,8 @@ def _plan_drift(old, new, host):
 
 
 _COUNTERS = ("input_jobs", "input_lanes", "dep_edges", "pass_completed", "ticks", "fit_calls",
-             "ready_calls", "launched", "max_candidates", "horizon_covered_s")
+             "ready_calls", "launched", "max_candidates", "horizon_covered_s",
+             "place_calls", "wake_skips", "wake_hits", "stale_events", "audit_fallbacks")
 
 
 def _input_counts(lanes, marks):

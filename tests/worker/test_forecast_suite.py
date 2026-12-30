@@ -179,7 +179,7 @@ class ForecastSuite(FirstDispatchMixin, UnitBase, MediumTest):
 class ForecastModules(SmallTest):
     def test_layers_and_exports(self):
         root = Path(worker.forecast.__file__).parent
-        order = ["forecast_" + name for name in ("base", "frontier", "rate", "room", "engine", "pool", "input", "result")] + ["forecast"]
+        order = ["forecast_" + name for name in ("base", "wake", "frontier", "rate", "room", "engine", "pool", "input", "result")] + ["forecast"]
         self.assertEqual({p.stem for p in root.glob("forecast*.py")}, set(order))
         modules = {"labmon.worker." + name for name in order + ["core"]}
         seen = set()
