@@ -5978,12 +5978,6 @@ function colabPoolCardFromModel(m) {
   </div>`;
 }
 
-// 可删：仅离线单文件（无 v2-colab）回退使用，随 M4 离线导出改造一并移除。
-function colabPoolCard(p, hostsById, now) {
-  return colabPoolCardFromModel(colabPoolCardModel(p, hostsById, now));
-}
-
-
 /** 唯一 Colab 池当前选项卡解析：默认落「我的池」，未开通个人池但有共享池时自动落「共享池」。 */
 function colabPageTab(r = route(), model = colabPageModel()) {
   if (r?.tab === "mine" || r?.tab === "shared") return r.tab;
@@ -6065,11 +6059,6 @@ function colabMultiSwitcherFromModel(m) {
     + m.headParts.map(pt => `<span class="mut">·</span><span>${esc(pt.before)}${pt.bold ? `<b>${esc(pt.bold)}</b>` : ""}${esc(pt.after)}</span>`).join("");
   const activeId = m.items.find(x => x.active)?.id || "";
   return entitySwitcher({ariaLabel: m.ariaLabel, headHtml, items: m.items, activeId});
-}
-
-// 可删：仅离线单文件（无 v2-colab）回退使用，随 M4 离线导出改造一并移除。
-function colabMultiSwitcher(realPools, activeId, tab, hostsById, now = (D?.generated || Date.now() / 1000)) {
-  return colabMultiSwitcherFromModel(colabMultiSwitcherModel(realPools, activeId, tab, hostsById, now));
 }
 
 /**
@@ -6178,7 +6167,7 @@ function buildOverviewColabContext(r = route(), model = colabPageModel()) {
   return vm.context;
 }
 
-// 可删：仅离线单文件（无 v2-colab）回退使用，随 M4 离线导出改造一并移除。
+// 可删：仅离线单文件（无 v2-colab）回退使用，待离线导出迁移至独立静态产物后一并移除。
 function colabPage(model = colabPageModel()) {
   colabHistClear();
   const vm = colabPageViewModel(route(), model);

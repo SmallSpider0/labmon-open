@@ -2426,7 +2426,7 @@ function mePageFromModel(m) {
   return head + body;
 }
 function buildOverviewMeContext(tab, r = null) { return mePageModel(tab, r); }
-// 可删：仅离线单文件（无 v2-ops）回退使用，随 M4 离线导出改造一并移除。
+// 可删：仅离线单文件（无 v2-ops）回退使用，待离线导出迁移至独立静态产物后一并移除。
 function mePage(tab, r = null) { return mePageFromModel(mePageModel(tab, r)); }
 function accStatus(u, brief = false) {
   if (u.lock) return `<span class="badge b-bad">${esc(brief ? t("member.acct_st_locked_short") : t("member.acct_st_locked_full", {when: tsNear(u.lock)}))}</span>`;

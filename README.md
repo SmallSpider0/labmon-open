@@ -126,7 +126,7 @@ labmon/collect.py / overview.py / worker_history.py
 labmon/web_assets.py        模板、词典与静态资源（tools/gen_web_meta.py --check 校验）
 labmon/page.html / overview.html / overview_js/ (含 help.js) / types/ / web_boot.js / common.js
 web/                        Vue 3 + TypeScript + Vite + Vitest 渐进式岛屿前端（含 src/api/client.ts）
-labmon/web_dist/            预构建产物：共享 v2-runtime.js + v2-log / v2-disk / v2-people / v2-overview
+labmon/web_dist/            预构建产物：共享 v2-runtime.js + v2-log / v2-disk / v2-people / v2-overview / v2-project / v2-ops / v2-colab
 labmon/serve.py / http_contract.py / http_views.py / http_project_views.py
 labmon/maintenance.py / users.py / deploy.py / service.py / push.py / escalate.py / announcements.py
 labmon/hostmaint.py / winmaint.py / maint.py / projects.py / projsync.py

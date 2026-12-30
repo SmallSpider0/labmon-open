@@ -2045,11 +2045,6 @@ function recoverNowFor(entry) {
   return entry?.serverTime ?? finiteNum(D.generated) ?? Date.now() / 1000;
 }
 
-function recoverNowSec() {
-  const src = recoverProgressSource();
-  return recoverNowFor(src);
-}
-
 function recoverRemainSec(prog, entry = null) {
   if (!prog) return 0;
   const raw = Math.max(0, Math.round(finiteNum(prog.remaining_s) || 0));

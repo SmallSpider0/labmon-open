@@ -1868,7 +1868,6 @@ function poolCandFromModel(m) {
       <div class="row wrap" style="gap:8px;margin-top:6px">${m.newBtnHtml}<a class="btn mini-btn" href="#/hosts/scm">${esc(m.goScmLabel)}</a></div>
     </div></details>`;
 }
-function poolCandBar(admin, opts = {}) { return poolCandFromModel(poolCandModel(admin, opts)); }
 
 const poolOccScopeTip = p => t(p?.sharedHost ? "admin.pool_occ_scope_host" : "admin.pool_occ_scope_pool");
 function poolShareMeta(p, adminView = poolViewAdmin()) {
@@ -2340,9 +2339,6 @@ function poolUserSummaryGridFromModel(m) {
   const cards = m.cards.map(c => `<div class="pmy-card"><div class="pmy-k"><span${c.labelTip ? " " + tip(c.labelTip) : ""}>${esc(c.label)}</span>${c.labelBadgesHtml}</div><div class="pmy-v${c.numValue ? " num" : ""}">${esc(c.valueText)}${c.valueBadgesHtml ? " " + c.valueBadgesHtml : ""}</div><div class="pmy-s${c.numSub ? " num" : ""}"${c.subTip ? " " + tip(c.subTip) : ""}>${esc(c.subText)}</div></div>`).join("");
   return `<div class="pool-my-grid" aria-label="${esc(m.ariaLabel)}">${cards}</div>`;
 }
-function poolUserSummaryGrid(p, u, now = D.generated) {
-  return poolUserSummaryGridFromModel(poolUserSummaryGridModel(p, u, now));
-}
 // 池的共享队列一句话（#581、#671，pool.queue_text 同一说法）：共享清单几条、认领中几行、借来的卡、积压几行
 function poolQueueText(p) {
   const q = p.queue || {};
@@ -2450,9 +2446,6 @@ function poolDetailsFromModel(d) {
     queueHtml = `<div class="pq-empty sm mut">${d.fallbackEmptyHtml}</div>`;
   }
   return queueHtml + racksHtml + d.candHtml;
-}
-function poolDetails(p, hostsById, racksRaw, candHtml) {
-  return poolDetailsFromModel({...poolDetailsModel(p, hostsById, racksRaw, candHtml), poolId: p.id});
 }
 
 function sharedHostTasks(h, online) {
@@ -2626,10 +2619,6 @@ function poolMultiSwitcherModel(ps, activeId, shared, now) {
   });
   return {ariaLabel: t(shared ? "admin.pool_sw_aria_shared" : "admin.pool_sw_aria_pool"), headHtml, items};
 }
-function poolMultiSwitcher(ps, activeId, shared, now) {
-  const m = poolMultiSwitcherModel(ps, activeId, shared, now);
-  return m ? entitySwitcher({ariaLabel: m.ariaLabel, headHtml: m.headHtml, items: m.items, activeId}) : "";
-}
 // 算力池页面（#/pool）单一视图模型（在线 v2-ops 与离线单文件共用）
 function poolPageModel() {
   poolHistClear();
@@ -2670,7 +2659,7 @@ function poolPageFromModel(m) {
   return msg + sw + poolCardFromModel(m.card) + m.schedHtml;
 }
 function buildOverviewPoolContext() { return poolPageModel(); }
-// 可删：仅离线单文件（无 v2-ops）回退使用，随 M4 离线导出改造一并移除。
+// 可删：仅离线单文件（无 v2-ops）回退使用，待离线导出迁移至独立静态产物后一并移除。
 function poolPage() { return poolPageFromModel(poolPageModel()); }
 
 function poolLeave() {
