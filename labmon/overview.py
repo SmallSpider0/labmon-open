@@ -27,6 +27,7 @@ import subprocess
 import threading
 import time
 import urllib.request
+from collections import OrderedDict
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Mapping, NotRequired, Protocol, Sequence, TypedDict, cast
@@ -3132,6 +3133,34 @@ def _occ_source(row: dict, project: str | None) -> dict:
     return {"root": row.get("root"), "queue": row.get("queue")} if project is not None else {}
 
 
+# 只存历史行的不可变列。当前卡号映射、车道标签、运行和推演每次按本轮数据计算。
+_OCC_LOCK = threading.Lock()
+_OCC_HISTORY: OrderedDict[tuple, tuple[tuple, tuple]] = OrderedDict()
+_OCC_ROWS = 65536
+
+
+def _occ_history(host: str, since: float, skip: str | None, project: str | None, sig: tuple) -> tuple:
+    key = (host, skip, project)
+    start = math.floor(since / 60) * 60
+    ver = (sig, start)
+    with _OCC_LOCK:
+        hit = _OCC_HISTORY.get(key)
+        if hit and hit[0] == ver:
+            _OCC_HISTORY.move_to_end(key)
+            return hit[1]
+    rows = tuple((r.get("p"), r["n"], r.get("root"), r.get("queue"), r["s"], r["t"], r["st"],
+                  tuple(r.get("g") or ()), tuple(r.get("gi") or ()))
+                 for _, r in DB.query_usage(host=host, since_t=start, exclude_project=skip, project=project))
+    if len(rows) <= _OCC_ROWS and DB.usage_sig() == sig:
+        with _OCC_LOCK:
+            _OCC_HISTORY[key] = (ver, rows)
+            _OCC_HISTORY.move_to_end(key)
+            count = sum(len(v[1]) for v in _OCC_HISTORY.values())
+            while len(_OCC_HISTORY) > 256 or count > _OCC_ROWS:
+                count -= len(_OCC_HISTORY.popitem(last=False)[1][1])
+    return rows
+
+
 def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str | None = None, *, cpu: bool | None = None,
               now: float | None = None, project: str | None = None) -> dict:
     """各主机各卡（及非占位纯 CPU 任务）被谁占着（时间线用）：已跑的经 SQLite usage 的 (host, t) 索引逐台取窗口内的行（_keep_usage 存的），
@@ -3145,26 +3174,27 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
     pools = set()
     include_cpu = (skip is None) if cpu is None else cpu
     names = {(ln.get("host"), ln.get("root"), ln.get("queue")): ln.get("label") for p in projects if project is None or p.get("id") == project for ln in p.get("lanes") or []}
+    sig = DB.usage_sig()
     out = {}
     for h in hosts:
         st = h.get("status") or {}
         idx = {g["uuid"]: g["i"] for g in (st.get("info") or {}).get("gpus") or []}
         rows = []
-        # 逐台按 (host, t) 索引取窗口内的行、用完即弃：40 台一次全取时 2.8 万个字典同时活着，分代 GC 反复扫它们，比解析本身还慢（#625 实测）
-        for _, r in DB.query_usage(host=h["id"], since_t=since, exclude_project=skip, project=project):
-            raw_g = r.get("g") or []
-            gi = r.get("gi") or []
+        for pid, name, root, queue, t0, end, status, raw_g, gi in _occ_history(h["id"], since, skip, project, sig):
+            if end < since:  # SQL 下界按分钟向下取整，输出仍按精确时刻裁剪
+                continue
             if raw_g or gi:
-                # 卡按 uuid 对到此刻的序号；换过容器的（uuid 全不在了）用记下时的序号 gi；11-07 前无 gi 的旧 GPU 记录仍跳过，不当纯 CPU
-                g = [idx[u] for u in raw_g if u in idx] or gi
+                g = [idx[u] for u in raw_g if u in idx] or list(gi)
                 if not g:
                     continue
             else:
-                if not include_cpu or is_hold(r.get("n")):
+                if not include_cpu or is_hold(name):
                     continue
                 g = []
-            rows.append({"p": r.get("p"), "n": r["n"], "lane": names.get((h["id"], r.get("root"), r.get("queue"))), "t0": r["s"], "t1": r["t"], "g": g, "st": r["st"],
-                         **_occ_source(r, project)})
+            row = {"p": pid, "n": name, "lane": names.get((h["id"], root, queue)), "t0": t0, "t1": end, "g": g, "st": status}
+            if project is not None:
+                row.update(root=root, queue=queue)
+            rows.append(row)
         plan_lanes = (st.get("plan") or {}).get("lanes", [])
         planned = {PV.protocol.row_key(ln, j): j
                    for ln in plan_lanes for j in ln.get("jobs") or [] if j.get("run")}

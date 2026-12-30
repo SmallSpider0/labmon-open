@@ -10,6 +10,27 @@ from typing import Any, Callable, NamedTuple, Protocol, TypedDict
 from urllib.parse import parse_qs, unquote, urlsplit
 
 
+class OverviewVersion(NamedTuple):
+    """仅完整版本相同可直接复用响应。授权相同且租约文件未换，可更新已投影响应的展示字段。"""
+    scope: tuple
+    permission: tuple
+    pools: tuple
+    colab: tuple
+    events: tuple
+    lease_file: tuple | None
+    usage: tuple
+
+    def same_scope(self, other: tuple) -> bool:
+        return isinstance(other, OverviewVersion) and self.scope == other.scope and self.permission == other.permission
+
+    def can_publish(self, other: tuple) -> bool:
+        return isinstance(other, OverviewVersion) and self.same_scope(other) and self.lease_file == other.lease_file
+
+    def can_refresh(self, other: tuple) -> bool:
+        # 新用量影响 live_snapshot 补齐的项目累计，下次请求重新投影，当前构建无需追赶写入。
+        return isinstance(other, OverviewVersion) and self.can_publish(other) and self.usage == other.usage
+
+
 class Viewer(Protocol):
     @property
     def name(self) -> str: ...

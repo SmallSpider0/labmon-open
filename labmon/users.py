@@ -126,6 +126,7 @@ class Ident:
     cookie: str | None = None
     lang: str = "auto"  # 鉴权时取账号偏好，HTTP 投影时使用本次协商值
     view_scope: str = "default"
+    authenticated: bool = False  # 由请求鉴权生成，等候或构建前可按原凭据复核
 
 
 def full_view(who: object) -> bool:
@@ -214,7 +215,7 @@ def perm_sig(who: Ident | None = None, t: float | None = None) -> tuple:
             who.key,
             rec.get("user"),
             tuple(sorted(rec.get("scopes") or ())) if who.via == "token" else None,
-            until if who.via == "token" else ("expired" if expired else "active"),
+            (until, expired) if who.via == "token" else ("expired" if expired else "active"),
         )
     return (sem, cred)
 
@@ -901,7 +902,7 @@ def _resolve_ident(d: dict, via: str, key: str, t: float | None = None) -> tuple
         scopes = ROLE_SCOPES[role] | {ACCOUNT}
     else:
         scopes = frozenset(set().union(*(IMPLIES.get(s, set()) for s in rec.get("scopes") or [])) & ROLE_SCOPES[role])
-    return Ident(rec["user"], role, frozenset(scopes), via, key, lang=i18n.normalize_pref(u.get("lang"))), now
+    return Ident(rec["user"], role, frozenset(scopes), via, key, lang=i18n.normalize_pref(u.get("lang")), authenticated=True), now
 
 
 def _require_scope(who: Ident, need, admin: bool = False) -> Ident:
@@ -5267,8 +5268,7 @@ def announcement_scope(who: Ident, snap: dict) -> dict:
             "target_pause": _pause_view(snap, hosts, entries, acc)}
 
 
-def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bool, pool_module,
-                colab_pools: list[dict] | None = None, my_colab_pools: set[str] | None = None) -> dict:
+def _view_admin(who: Ident, snap: dict, av_map, occ_since, *, lite: bool, pool_module, my_colab_pools: set[str] | None = None) -> dict:
     """按管理员的项目范围和各主机的明细权限投影全局快照。"""
     adm_projs, vis_hosts, _, _, hidden = _view_scope(who, snap)
     detail_hosts = _admin_detail_hosts(who, snap, vis_hosts)
@@ -5288,10 +5288,6 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
     out["target_pause"] = _pause_view(snap, vis_hosts, entries)
     if av_map:
         out["avatars"] = av_map
-    if my_colab is not None:
-        out["my_colab"] = my_colab
-    if colab_pools:
-        out["colab_pools"] = colab_pools
     out["hosts"] = [
         _clean_host(h, adm_projs, admin=True, lite=lite, shared_views=shared_views,
                     keep_others=(str(h.get("id")) in detail_hosts), exclude_projs=exclude_projs,
@@ -5526,6 +5522,82 @@ def _localize_view(out: dict, lang: str, *, raw_hosts: Iterable[Mapping[str, Any
     return out
 
 
+def overview_pool_scope(who: Ident) -> tuple[tuple, tuple]:
+    """总览单独复核成员、共享授权、租约和拼卡绑定。进度、心跳不参与权限判定。"""
+    from . import agent as AG, ephemeral as EP
+    from .colab_pool import model, pools, sharing
+    # EP._belongs_to_user 先看租约，再看显式池、登记主人及提交人。在线指标更新不改变归属。
+    records = tuple((r.get("host_id"), r.get("instance_id"), r.get("project"), r.get("pushed_by"),
+                     r.get("colab_pool"), r.get("personal_pool"), r.get("state"), EP._is_colab_rec(r))
+                    for r in EP._load_all_cached())
+    with DB.colab_read_conn() as conn:
+        if conn is None:
+            return (DB.db_ident(), records), ()
+        # 同一只读快照取齐各表。只留权限摘要，不把供给状态和目录写进缓存。
+        conn.execute("BEGIN")
+        try:
+            identity = DB.db_ident(conn)
+            members = tuple(conn.execute("SELECT pool_id,user,role FROM colab_pool_members ORDER BY pool_id,user"))
+            shares = ()
+            if DB._has_table(conn, "colab_drive_shares"):
+                table = sharing.share_view(conn)
+                scope = "scope" if table == "colab_all_shares" else "'personal'"
+                shares = tuple(conn.execute(f"""SELECT {scope},pool_id,user,binding_id,generation,state,folder_id,permission_id,
+                    retired,error_code,accepted_invite,desired_email,granted_email,managed_permission
+                    FROM {table} ORDER BY 1,pool_id,user,binding_id"""))
+            # 同一次投影中创建又释放的租约也会推进末行，单比较活动集合会漏掉这一段。
+            newest = conn.execute("SELECT MAX(rowid) FROM colab_leases").fetchone()[0]
+            leases = tuple(conn.execute("""SELECT lease_id,pool_id,project,job_id,attempt_id,host_id,instance_id,holder,state,
+                expires_at,expires_at IS NOT NULL AND expires_at<=?,meta_json FROM colab_leases
+                WHERE state IN ('active','releasing') ORDER BY lease_id""", (util.now(),)))
+            configs = []
+            visible = {pid for pid, name, _ in members if name.lower() == who.name.lower()}
+            for row in conn.execute(model._POOL_SELECT + " ORDER BY pool_id"):
+                if full_view(who):
+                    visible.add(row[0])
+                ps, grab = pools._pool_grab(row)
+                # ephemeral_projects 依据 _bound_vm_slots 区分单卡、拼卡及已清空的拼卡。
+                cards = [(k, c.get("host_id"), c.get("instance_id"), bool(c.get("slot_batch") or c.get("slot_states")),
+                          [tuple(slot.get(f) for f in ("project", "submitted_by", "attempt_id", "lease_id", "lease_gen", "job_id"))
+                           for slot in model.card_slots(c)]) for k, c in grab["warm_cards"].items()]
+                tasks = [(task.get("id"), task.get("submitted_by"), task.get("project")) for task in grab["tasks"]]
+                configs.append((row[:9], row[10:12], cards, tasks, grab["lease_owner"], grab["lease_frozen"], grab["settings_rev"],
+                                grab["settings"], grab["targets"], grab["pack_policy"], ps.get("public_policy"),
+                                ps.get("require_drive_sync"), ps.get("member_weights"), tuple(ps.get(k) for k in model.POOL_CU_LIMITS)))
+        finally:
+            conn.rollback()
+    digest = hashlib.sha256(repr((records, members, shares, newest, leases, configs)).encode()).digest()
+    return (identity, digest), tuple(file_sig(AG._provider_state_file(pid)) for pid in sorted(visible))
+
+
+def overview_live(who: Ident, snap: dict, out: dict, *, refresh: bool = False) -> dict:
+    """仅在相同授权与快照下复用已脱敏的主视图。所有易变字段重新按当前查看者生成。"""
+    from . import colabpool as CLP, ephemeral as EP
+    from .colab_pool.drive_plan import attach_history
+    if not out:
+        return out
+    for key in ("my_colab", "colab_pools"):
+        out.pop(key, None)
+    live: dict = {"colab_invitation_count": len(CLP.invitations(who)),
+                  "reports_summary": report_summary(see=lambda e: can_see_report(who, e))}
+    if (personal := EP.colab_view(who.name)) is not None:
+        live["my_colab"] = personal
+    if pools := CLP.overview_pools_for_user(who, snap=snap):
+        live["colab_pools"] = pools
+    out.update(observation(live) if refresh else live)
+    attach_history(out, who)
+    if refresh:
+        for key in ("hosts", "ephemeral_ended"):
+            for host in out.get(key) or ():
+                if host.get("colab_pool") and host.get("done"):
+                    host["done"] = observation(host["done"])
+    vis_p, vis_a = _collect_view_people(out)
+    colors = _build_person_colors(snap, vis_p, vis_a)
+    out["person_colors"] = observation(colors) if refresh else colors
+    _sync_view_disk_colors(out, out["person_colors"])
+    return out
+
+
 def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = False) -> dict:
     """看的人能看到的全局快照（#17、#211、#236、#442、#479、#528）：
     - lite=False（缺省）：返回完整权限投影（兼容既有单测、file:// 离线导出与 CLI）；
@@ -5541,24 +5613,18 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
       共享盘经 disk.person_storage；服务器经 _self_fleet；共有池经 pool.summary；调度卡经 _clean_sched）。"""
     if not snap:
         return snap
-    from .colab_pool.drive_plan import attach_history
     from . import announcements, util
     from . import colabpool as CLP
-    from . import ephemeral as EP
     from . import overview as OV
     from . import pool as PO
-    my_colab = EP.colab_view(who.name)
     my_colab_pools = None if full_view(who) else CLP.user_pool_ids(who)
-    colab_pools = CLP.overview_pools_for_user(who, snap=snap)
     av_map = avatars_map(who)
-    rep_summary = report_summary(see=lambda e: can_see_report(who, e))
     occ_since = _occ_since(snap, VIEW_LITE_OCC_DAYS) if lite else None
     raw_hosts = snap.get("hosts") if isinstance(snap.get("hosts"), list) else ()
     raw_sched = snap.get("sched") if isinstance(snap.get("sched"), dict) else None
     if who.role == "admin":
         out = _view_admin(
-            who, snap, av_map, my_colab, occ_since, lite=lite, pool_module=PO,
-            colab_pools=colab_pools, my_colab_pools=my_colab_pools,
+            who, snap, av_map, occ_since, lite=lite, pool_module=PO, my_colab_pools=my_colab_pools,
         )
         if isinstance(out.get("hosts"), list):
             out["hosts"], out_pool = OV.strip_paused_stuck(
@@ -5568,12 +5634,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
             )
             if out_pool is not None:
                 out["pool"] = out_pool
-        out["colab_invitation_count"] = len(CLP.invitations(who))
-        out["reports_summary"] = rep_summary
-        out = attach_history(out, who)
-        vis_p, vis_a = _collect_view_people(out)
-        out["person_colors"] = _build_person_colors(snap, vis_p, vis_a)
-        _sync_view_disk_colors(out, out["person_colors"])
+        overview_live(who, snap, out)
         out.update(announcements.announcements_view(who, util.now(), overview_data=out))
         return observation(_localize_view(out, who.lang, raw_hosts=raw_hosts))
     _, vis_hosts, _, acc, hidden = _view_scope(who, snap, acc)
@@ -5644,16 +5705,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     out["pool"] = out_pool if out_pool is not None else pool_view
     if av_map:
         out["avatars"] = av_map
-    if my_colab is not None:
-        out["my_colab"] = my_colab
-    if colab_pools:
-        out["colab_pools"] = colab_pools
-    out["colab_invitation_count"] = len(CLP.invitations(who))
-    out["reports_summary"] = rep_summary
-    out = attach_history(out, who)
-    vis_p, vis_a = _collect_view_people(out)
-    out["person_colors"] = _build_person_colors(snap, vis_p, vis_a)
-    _sync_view_disk_colors(out, out["person_colors"])
+    overview_live(who, snap, out)
     out.update(announcements.announcements_view(who, util.now(), overview_data=out))
     return observation(_localize_view(out, who.lang, raw_hosts=raw_hosts))
 

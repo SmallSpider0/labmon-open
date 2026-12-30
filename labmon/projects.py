@@ -33,6 +33,7 @@ from stat import S_ISDIR
 from . import caps as CP
 from . import lan as L
 from . import store as DB
+from .util import monotonic
 from . import workerctl as W
 from .config import (DOMAIN, HOSTS_LOCK, POOL, POOL_PREFIX, ConfigError, _write_checked, active_hosts, done_files, done_key, fmt_dur, fmt_time,
                      host_allows_user, host_owner, is_admin_private_host, is_entry, is_other_private_host, load, pool_host_id, pool_id_of, pools, resolve_pool, sched,
@@ -48,7 +49,7 @@ if TYPE_CHECKING:
     _Check = Callable[[], object]
     _T = TypeVar("_T")
     _Sig = tuple[int, int, int]
-    _RegistrySig = tuple[_Sig, tuple[tuple[str, _Sig | None, _Sig | None], ...]]
+    _RegistrySig = tuple[_Sig, tuple[tuple[str, _Sig | None, _Sig | None, _Sig | None], ...]]
 
 FRESH_S = 600                 # 项目看板与工作台的快照超过这么久（且超过 3 个采集间隔）没更新，不让归档：说不准还有没有实验
 _LOCK = threading.Lock()
@@ -56,12 +57,13 @@ _CACHE_LOCK = threading.Lock()
 _ARCH_CACHE_MAX = 16
 _META_CACHE_MAX = 256
 _REG_CACHE_MAX = 16
+_REG_CHECK_S = 15  # 仅后台同步可复用短期检查结果，显式同步与鉴权始终复核
 # path -> (sig, archived_dict, sorted_rows_tuple)
 _ARCH_CACHE: OrderedDict[str, tuple[tuple[int, int, int], dict, tuple[dict, ...]]] = OrderedDict()
 # path -> (sig, meta_dict)
 _META_CACHE: OrderedDict[str, tuple[tuple[int, int, int], dict]] = OrderedDict()
-# root_path -> (root_sig, sub_sigs: tuple[(name, dir_sig, meta_sig), ...], sorted_ids: tuple[str, ...])
-_REG_CACHE: OrderedDict[str, tuple[tuple[int, int, int], tuple[tuple[str, tuple[int, int, int] | None, tuple[int, int, int] | None], ...], tuple[str, ...]]] = OrderedDict()
+# 根路径 → 根目录签名、各目录与元数据和配置签名、登记顺序、检查时刻
+_REG_CACHE: OrderedDict[str, tuple[_Sig, tuple, tuple[str, ...], float]] = OrderedDict()
 
 
 def _clone_json(v: _T) -> _T:
@@ -780,8 +782,8 @@ def set_compute(pid: str, items: list[str] | None, by: str, *, who: Actor | None
         return msg
 
 
-def _registered_cached() -> tuple[_RegistrySig | None, tuple[str, ...]]:
-    """按登记根目录、各子目录与 meta.json 的 file_sig 缓存已登记项目 id 列表，返回 (registry_sig, sorted_ids)（#518）。"""
+def _registered_cached(*, background: bool = False) -> tuple[_RegistrySig | None, tuple[str, ...]]:
+    """按登记根目录、各子目录、配置与 meta.json 的 file_sig 缓存已登记项目 id 列表，返回 (registry_sig, sorted_ids)（#518）。"""
     r = root()
     key = str(r)
     rsig = file_sig(r)
@@ -791,35 +793,39 @@ def _registered_cached() -> tuple[_RegistrySig | None, tuple[str, ...]]:
         return None, ()
     with _CACHE_LOCK:
         hit = _REG_CACHE.get(key)
+    checked = monotonic()
     if hit is not None and hit[0] == rsig:
+        if background and 0 <= checked - hit[3] < _REG_CHECK_S:
+            return (rsig, hit[1]), hit[2]
         same = True
-        for name, dsig, msig in hit[1]:
+        for name, dsig, msig, cfg_sig in hit[1]:
             d = r / name
-            if file_sig(d) != dsig or file_sig(d / "meta.json") != msig:
+            if file_sig(d) != dsig or file_sig(d / "meta.json") != msig or file_sig(d / "monitor.toml") != cfg_sig:
                 same = False
                 break
         if same:
             with _CACHE_LOCK:
-                if key in _REG_CACHE:
+                if _REG_CACHE.get(key) is hit:
+                    _REG_CACHE[key] = rsig, hit[1], hit[2], checked
                     _REG_CACHE.move_to_end(key)
             return (rsig, hit[1]), hit[2]
     try:
         entries = sorted(r.iterdir(), key=lambda x: x.name)
     except OSError:
         return None, ()
-    sub_sigs: list[tuple[str, tuple[int, int, int] | None, tuple[int, int, int] | None]] = []
+    sub_sigs = []
     ids: list[str] = []
     for d in entries:
         if not d.is_dir():
             continue
-        sub_sigs.append((d.name, file_sig(d), file_sig(d / "meta.json")))
+        sub_sigs.append((d.name, file_sig(d), file_sig(d / "meta.json"), file_sig(d / "monitor.toml")))
         if (d / "monitor.toml").is_file():
             ids.append(d.name)
     sorted_ids = tuple(sorted(ids, key=lambda i: (meta(i).get("since") or 0, i)))
     sub_t = tuple(sub_sigs)
     if file_sig(r) == rsig:
         with _CACHE_LOCK:
-            _REG_CACHE[key] = (rsig, sub_t, sorted_ids)
+            _REG_CACHE[key] = (rsig, sub_t, sorted_ids, checked)
             _REG_CACHE.move_to_end(key)
             while len(_REG_CACHE) > _REG_CACHE_MAX:
                 _REG_CACHE.popitem(last=False)
@@ -831,9 +837,9 @@ def registry_sig() -> _RegistrySig | None:
     return _registered_cached()[0]
 
 
-def registered() -> list[str]:
+def registered(*, background: bool = False) -> list[str]:
     """登记了的项目 id（有 monitor.toml 的子目录，含已归档的），按登记先后。"""
-    return list(_registered_cached()[1])
+    return list(_registered_cached(background=background)[1])
 
 
 def project_ids() -> list[str]:

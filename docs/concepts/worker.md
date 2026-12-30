@@ -99,13 +99,13 @@
 
 - **单格准入**。派发、预检、认领和推演统一通过 `pure.job_block` 选执行池或代领来源，交 `job_limit_hit` 判断。历史由 `hist_index(..., dur=True)` 过滤水印，`HistIndex` 增量调用 `pure.add_admit_sample`，`admit_minutes` 合并声明和实测，`duration` 保留 `admit_min`。池上限不计截止余量、速度比、并发换算和[租约中断下界](#c47)。
 - **唯一实现（全量）**：worker `duration`（`same_dur`、`ratio_dur`、`_scale_rows`、`borrowable`、`_est_dur`、`_sample_c_ref` / `dur_c_ref`、`with_cut`、`speed_ratio`、`near`、`rec_conc`、`conc_key`、`ran_ok`、`trusted`）、`fallback_run_dur` / `fallback_run_end`、`measure`（`conc`、`card_conc`）、`worker.pure.k_now` / `gpu_model`、`Worker.dur_k`（`dur_tier`、`_resolve_model_dur_info`）/ `k_of` / `run_tot`、`req_dur` / `dur_min`、`collect.eta_by_progress`；瓶颈归因与区间 `worker.pure.ETA_REASON_KEYS` / `ETA_REASON_SUBS` / `clean_eta_reasons` / `merge_eta_reasons` / `clean_eta_hi`；前端 `etaReasonText` / `etaReasonShort` / `etaHiValid` / `etaRangeParts` / `etaRangeText` / `etaDurRangeText`（common.js）、`laneEtaHi`（page_js/kpi.js）
-- **口径**：**预计时长、同卡并发 `k`、跨卡型速度比、统计寿命兜底与 ETA 瓶颈归因**：`hist_index(..., dur=True)` 为估时与推演提供时长索引，`queue_durs` 与 `dur_k` 共用其编号与分组版本；公平份额的 `hist_share` 和 `own_runs` 继续使用完整历史。按同型号同类 › 在跑进度（仅认 `eta.json` 含 `prog`）› 跨卡型速度比 `speed_ratio` › 借比值（含冷启动冲突收缩）› 清单估时求取。同类与各借用档共用 `_scale_rows` 逐条排除跨尺度放大（含 0 样本跳变防护），再按同卡并发度 `k` 挑近邻。同型号同类同估时保留实测中位数和最长用时。仅外推时按 `RATIO_CAP` 限制倍率。参考并发度 `c_ref` 只取采信样本。截止检查用含余量 `cut`；推演释放层对无估时在跑任务用 `fallback_run_dur`（60m 兜底）不改真准入保守契约；进度偏斜与 `clamp_progress_eta` 联动防误偏；瓶颈归因与完成区间经 `worker.pure` 白名单校验后由前端统一渲染。详见[worker 文档](../worker.md#预计时长)。
+- **口径**：`hist_index(..., dur=True)` 为估时与推演提供时长索引，`queue_durs` 与 `dur_k` 共用其编号与分组版本；公平份额的 `hist_share` 和 `own_runs` 继续使用完整历史。按同型号同类 › 在跑进度（仅认 `eta.json` 含 `prog`）› 跨卡型速度比 `speed_ratio` › 借比值（含冷启动冲突收缩）› 清单估时求取。同类与各借用档共用 `_scale_rows` 逐条排除跨尺度放大（含 0 样本跳变防护），再按同卡并发度 `k` 挑近邻。同型号同类同估时保留实测中位数和最长用时。仅外推时按 `RATIO_CAP` 限制倍率。参考并发度 `c_ref` 只取采信样本。截止检查用含余量 `cut`；推演释放层对无估时在跑任务用 `fallback_run_dur`（60m 兜底）不改真准入保守契约；进度偏斜与 `clamp_progress_eta` 联动防误偏；瓶颈归因与完成区间经 `worker.pure` 白名单校验后由前端统一渲染。详见[worker 文档](../worker.md#预计时长)。
 
 <a id="c97"></a>
 ### 97. 任务依赖（同盘与全类主机跨主机中转）
 
 - **唯一实现（全量）**：`worker.pure.job_hints` / `dep_keys` / `clean_dep_pairs` / `clean_dep_lane` / `filter_todo_lanes` / `peer_dep_view` / `terminal_supersedes` / `pick_newer_pending` / `after_closure` / `par_window_blocks` / `PAR_WIN_DEADLOCK_MARK` / `DEAD_DEPS` / `lane_file_key` / `lane_authority_rank` / `dedup_lane_replicas` / `on_shared_disk` / `encode_deps_board` / `parse_deps_board` / `merge_dep_state`；worker `Worker.list_state` / `dep_state` / `dep_block` / `dep_waiting` / `dep_met` / `dep_next` / `dep_waiters` / `dep_base_ends` / `load_deps_board` / `compute_dead_deps`、`worker.ops.check_cycle`、`worker.deps.dead_dep_closure`、`fit_deps`、`dep_end`、`dep_blocked`、`dep_names`；看板 `overview._deps_board_payload` / `_cycle_wakes`、`probe.worker_view` / `aggregate_lane_waiting` / `par_dead_dep_stall`、`collect._dep_pending` / `_job_times` / `_lane_dep_alerts`、`waits._lane_cycle_alerts`；页面 `depLines` / `holdGuess`（page_js/timeline_view.js、page_js/core.js）、`alertsOf` / `rankTip`
-- **口径**：**任务依赖（同盘与全类主机跨主机中转）**：`after=` 要求成功、`afterany=` 要求结束，按 `项目/任务` 认。`worker.pure.lane_file_key` 按项目和规整后的清单全路径生成键，`on_shared_disk` 认共享来源或共享挂载点。看板另按共享域分组，独立机和盘外普通清单各自保留。全类 `runner="worker"` 主机跨机依赖经看板 `overview._deps_board_payload` 按同域去重、权限裁剪与时钟偏移编码为 `deps_board.json` 下发，`worker.pure` 统一编解码并做陈旧 fail-closed 合并。固有不可自愈死依赖由 `dead_dep_closure`（Tarjan SCC + 反向 BFS，严格区分 `after=`/`afterany=`，同盘多机副本经 `dedup_lane_replicas` 选唯一拓扑）判定。不可自愈依赖（`DEAD_DEPS`）不被临时指令遮住，项目级环经 `cycle_wake_key` 主动唤醒 `labmon wait`。
+- **口径**：`after=` 要求成功、`afterany=` 要求结束，按 `项目/任务` 认。`worker.pure.lane_file_key` 按项目和规整后的清单全路径生成键，`on_shared_disk` 认共享来源或共享挂载点。看板另按共享域分组，独立机和盘外普通清单各自保留。全类 `runner="worker"` 主机跨机依赖经看板 `overview._deps_board_payload` 按同域去重、权限裁剪与时钟偏移编码为 `deps_board.json` 下发，`worker.pure` 统一编解码并做陈旧 fail-closed 合并。固有不可自愈死依赖由 `dead_dep_closure`（Tarjan SCC + 反向 BFS，严格区分 `after=`/`afterany=`，同盘多机副本经 `dedup_lane_replicas` 选唯一拓扑）判定。不可自愈依赖（`DEAD_DEPS`）不被临时指令遮住，项目级环经 `cycle_wake_key` 主动唤醒 `labmon wait`。
 - `check_cycle` 在编辑时检查自依赖、显式环、串行顺序环和成组混合环。并行清单允许上游排在下游之后。`par_window_blocks` 只检查成组成员能否共同入窗。
 - `par_dead_dep_stall` 只在并行清单无在跑、无认领、无普通等待且剩余有效行全部命中具名死依赖时判停摆。`collect._dep_pending` 按任务名去重，排除待核验行。探针与 `wait --job` 兼容旧 worker 上报的 `win_deadlock`，只有明确标记的窗口死锁才连带阻挡窗外行。
 
@@ -113,31 +113,31 @@
 ### 98. 成组起跑（`gang`）
 
 - **唯一实现（全量）**：worker `hints`、`Worker.gang_sync` / `gang_block` / `gang_hold` / `gang_recheck` / `gang_commit` / `gang_eta` / `gang_watch` / `gang_stop` / `gang_end` / `gang_lost` / `gang_doomed` / `gang_recs` / `gang_publish` / `gang_poll` / `gang_dur` / `gang_soon`
-- **口径**：**成组起跑（`gang`）**：`gang=组名:人数` 按项目+组名聚合，跨机经 `gang.json` 同步状态。先预留资源（同截止与回填按组内最长计，互挡按字典序排后者让出），全员就绪才齐发；同一次开跑内任一成员失败或重排则其余成员连带停止，未跟上者同步记失败。详见[worker 文档](../worker.md#准入)。
+- **口径**：`gang=组名:人数` 按项目+组名聚合，跨机经 `gang.json` 同步状态。先预留资源（同截止与回填按组内最长计，互挡按字典序排后者让出），全员就绪才齐发；同一次开跑内任一成员失败或重排则其余成员连带停止，未跟上者同步记失败。详见[worker 文档](../worker.md#准入)。
 
 <a id="c99"></a>
 ### 99. 准入判断 `place`、资源快照与可分配余量
 
 - **唯一实现（全量）**：`worker.pure.job_spec`、`worker.sched.place`（`_place`、`scratch_block`、`scratch_fields`、`_card_avail_cap`、`gpu_cpu_flex`、`busy_cards`、`card_free`、`ram_free`、`cpu_free`、`cpu_room_for`、`cpu_free_for`）、`fit_snapshot`、`Worker.snapshot` / `mem_room` / `cpu_room`、`sim_snapshot`、`common.intruders`
-- **口径**：**准入判断 `place`、资源快照与可分配余量**：真放行、`fit`、单机推演与共享积压推演共用唯一 `place(x, S, t, pre)`。`Worker.sample_scratch` 后台调用 `disk.scratch_used`，同时记录扫描当轮的有效余量。`scratch_room` 按扫描时与当前余量的较小值加回仍在跑的同卷实测，结果不低于当前余量。`scratch_fields` 按发布行号写旁表，`scratch_block` 统一判暂存预算与等待码。`sim_snapshot` 保持 `total` 只反映持久上限不因瞬态 `other` 缩水、`free` 对齐真放行 `eff_free` 消除幽灵显存且嵌套幂等；当前退让由 `keep_owner=True` 严格拦截 `S["owner"]`；`_card_avail_cap` 防 `vram_cap + keep` 双扣。
+- **口径**：真放行、`fit`、单机推演与共享积压推演共用唯一 `place(x, S, t, pre)`。`Worker.sample_scratch` 后台调用 `disk.scratch_used`，同时记录扫描当轮的有效余量。`scratch_room` 按扫描时与当前余量的较小值加回仍在跑的同卷实测，结果不低于当前余量。`scratch_fields` 按发布行号写旁表，`scratch_block` 统一判暂存预算与等待码。`sim_snapshot` 保持 `total` 只反映持久上限不因瞬态 `other` 缩水、`free` 对齐真放行 `eff_free` 消除幽灵显存且嵌套幂等；当前退让由 `keep_owner=True` 严格拦截 `S["owner"]`；`_card_avail_cap` 防 `vram_cap + keep` 双扣。
 
 <a id="c100"></a>
 ### 100. 容器不可回收内存与页面内存五段拆分
 
 - **唯一实现（全量）**：`worker.pure.mem_unevictable`（worker `host_info`、`fleet.parse` 共用）；页面 `memParts`（overview_js/home.js，`memSegs`、`poolMemState` 共用）
-- **口径**：**容器不可回收内存与页面内存五段拆分**：不可回收内存按 cgroup 用量减文件页（含 shmem 与内核）计算；前端 `memParts` 统一拆为任务、系统与其他、页缓存、空闲，供主机页与算力池内存水位共用。
+- **口径**：不可回收内存按 cgroup 用量减文件页（含 shmem 与内核）计算；前端 `memParts` 统一拆为任务、系统与其他、页缓存、空闲，供主机页与算力池内存水位共用。
 
 <a id="c101"></a>
 ### 101. GPU 吃不满与核数适配建议（`LABMON_CPUS`）
 
 - **唯一实现（全量）**：worker `gpu_slack`、`cpu_fit`（`cpu_cls`、`cpu_budget`、`thread_cap`、`job_thread_cap`、`cpu_hist_rows`、`cpu_higher_peak`、`Worker.cpu_hints`）、`cpu_from_peak`、`cpus_export`；看板 `collect._cpu_fit_alerts` / `_cpu_room_text`
-- **口径**：**GPU 吃不满与核数适配建议（`LABMON_CPUS`）**：开跑满 `CPU_FIT_WARM_S`（10m）后判核数偏少（受限且卡低载，排除显式锁线程或更高核无增益历史）或偏多（`cpus=` 明显富余），看板聚合同类输出只给会话的 `cpu_low:`/`cpu_high:`，建议核数封顶至 `cpu_budget`。
+- **口径**：开跑满 `CPU_FIT_WARM_S`（10m）后判核数偏少（受限且卡低载，排除显式锁线程或更高核无增益历史）或偏多（`cpus=` 明显富余），看板聚合同类输出只给会话的 `cpu_low:`/`cpu_high:`，建议核数封顶至 `cpu_budget`。
 
 <a id="c102"></a>
 ### 102. 放不下原因代码、CPU/RAM 记账占用与阻塞告警
 
 - **唯一实现（全量）**：worker `WHY` / `why_text` / `why_of`、`cpu_held`、`ram_held`、`nofit`、`tag_full`、`pure.wait_reason_code` / `Worker.note_waits`（`CPU_ALERT_S`、`CPU_CODES`、`RAM_CODES`）；看板 `collect._lane`；页面 `alertsOf`
-- **口径**：**放不下原因代码、CPU/RAM 记账占用与阻塞告警**：队列按根目录、清单和原因去重，任务换名不重记。CPU、内存各自合并同类代码，缺码时忽略原因中的数字变化。死依赖和单元仍按请求记录。短句、整句与结构化原因代码收口于 `WHY`；区分实测不足与记账估高（`cpu_est`/`ram_est`）；因 CPU 阻塞满 10 分钟且非自身任务用满时发 `cpu:` 告警。
+- **口径**：队列按根目录、清单和原因去重，任务换名不重记。CPU、内存各自合并同类代码，缺码时忽略原因中的数字变化。死依赖和单元仍按请求记录。短句、整句与结构化原因代码收口于 `WHY`；区分实测不足与记账估高（`cpu_est`/`ram_est`）；因 CPU 阻塞满 10 分钟且非自身任务用满时发 `cpu:` 告警。
 
 <a id="c103"></a>
 ### 103. 调度决策、单点预约与屏障回填
@@ -210,8 +210,9 @@
 
 - `users._overview_occ` 在分窗前按可见物理机汇总 `overview.occ_meta`。状态取落机后的排期，拒绝原因计入 `plan_view.version`，字段见[占用历史接口](../api.md)。
 - **唯一实现（全量）**：`overview._keep_usage`、`store.query_usage`、`users.occ_days` / `occ_needs_usage`、`overview.occupancy` / `_occ_run_end` / `_occ_est` / `occ_meta` / `_par_gap`、`worker.pure._rel_t1` / `worker.forecast.par_hints`、`overview._pool_occupancy`、`pool.timeline_plan`、`users._overview_occ`、`users._occ_host_plan_pins`、`users.clean_occ`、`users.view_occ`；前端 `estKindOf` / `occEstNote`（common.js）、`TIMELINE_STORE` / `createTimelineStore` / `tlStoreSyncOwner` / `tlStoreResetPlan` / `tlStoreIngestHistory` / `tlStoreIngestRunning` / `tlStoreMaterialize` / `occPlanVersion` / `occStableKey` / `occFullMatchesGen` / `occPlanAligned` / `occCurrentBase` / `occSource` / `occVisibleContext` / `occVisiblePoolInfo` / `occProjectionState` / `occStripHostsFromMap` / `occEffectiveMeta` / `occMetaSource` / `occMetaOf` / `occGapClip` / `tlMetaBarHtml` / `occDisplayedGen` / `occStaleAgeText` / `occStatusHint` / `occNearPinPrefetchH` / `occNeedPlanH` / `loadOverviewOcc` / `loadOverviewOccPlan` / `ensureOverviewOcc` / `TL_FAR` / `TL_FAR_HORIZON_S` / `buildFarHorizonRow` / `tlFarLabel` / `tlFarOneSvg` / `tlFarBarsSvg`（overview_js/home.js）
+- `overview._occ_history` 按主机、项目筛选、库身份、用量代次与分钟下界复用历史列。每次按精确时刻裁剪，重算卡号、车道、在跑和计划。
 - 总览与项目页共用 [占用历史接口](../api.md)。采集保留 7 天，首屏取 48 小时。更长窗口与单项目按 `store.USAGE_KEEP_S` 上限查库，单项目先核 `users.need_project_read`，仅返回该项目历史与在跑块。`_occ_run_end` 以采集时刻为下限，`occupancy` 按 `worker_slow` 或 `config.STALE_S` 标注最后状态时刻 `stale_at`。
-- **口径**：**各卡与纯 CPU 占用时间线归并、单一 `TIMELINE_STORE` 与远景分级聚合**：合并本机历史用量、实时 `status.running`、`status.plan` 排队预测与算力池共享清单全量预计块（`overview._pool_occupancy`、`pool.timeline_plan` 取消 120 条硬上限，输出推演视界内全部有效时段；共享积压推演输出目标机物理卡号直接落入对应主机卡行或 `CPU` 行，仅缺目标或卡号时兜底进池待领行），经 `users._overview_occ` / `users.clean_occ` 统一可见性与脱敏；HTTP 首屏轻量视图按未来 12 小时视窗下发等待表首屏保底与无窗内未来预测物理机的每卡首块保底（`users._occ_host_plan_pins`，排除池待领虚拟行，多卡去重、单机上限 8 条，均标 `pinned`），并附 `occ_plan_until`/`occ_plan_more`/`occ_plan_end`；近景未拖动且 `occ_plan_more` 为真时，`occNearPinPrefetchH`（仅读原始 `D.occ`，不调 `occSource()`）仅在存在缺少窗内正常预测且最早 `pinned` 保底落入首个远期分段（`[12h, 36h)`）内的可见物理机时预取该有界分段，超远期保底不触发无界补拉；更远未来经 `/api/overview/occ.json?plan_only=1&plan_from_h=...&plan_until_h=...` 按严格互斥整小时视窗流式拉取，合并时剔除落入已覆盖分段的同代次首屏 `pinned` 条目确保只显示一次。前端统一收口于单一 `TIMELINE_STORE`（含 `revision`/`visibilityVersion`/`history`/`running`/`forecast`/`coverage`/`inFlight`/`error`/`person_colors` 与行缓存）：已完成历史按稳定任务键（优先 `uid`/`task_uid`，缺省用组合键）增量复用对象与主机数组引用，运行态随实时快照刷新，未来预测按权威计划版本（优先 `occ_meta.plan_version` / 顶层 `plan_version`，缺省回退 `occ_meta.plan_t` 与 `generated`）整份原子替换并严禁跨代次拼接或提前推进覆盖范围（遇代次/版本漂移或缺口保留完整旧视窗并重拉全量快照原子切换，失败继续沿用旧视窗并标明计划时间/年龄，切换用户即刻清空并递增 `visibilityVersion`）。总览时间线对 `> now + 12h` 的未来预测默认按资源行连续忙段聚合为远景占位块（`buildFarHorizonRow`/`tlFarBarsSvg`，占比色条 + 任务数/预计忙时 + 不确定性悬停，支持 `TL_FAR`「远景聚合 / 展开明细」一键切换）。总览与主机页在卡行下动态追加纯 CPU 行，项目页缺省仅取 GPU 占卡。
+- **口径**：合并本机历史用量、实时 `status.running`、`status.plan` 排队预测与算力池共享清单全量预计块（`overview._pool_occupancy`、`pool.timeline_plan` 取消 120 条硬上限，输出推演视界内全部有效时段；共享积压推演输出目标机物理卡号直接落入对应主机卡行或 `CPU` 行，仅缺目标或卡号时兜底进池待领行），经 `users._overview_occ` / `users.clean_occ` 统一可见性与脱敏；HTTP 首屏轻量视图按未来 12 小时视窗下发等待表首屏保底与无窗内未来预测物理机的每卡首块保底（`users._occ_host_plan_pins`，排除池待领虚拟行，多卡去重、单机上限 8 条，均标 `pinned`），并附 `occ_plan_until`/`occ_plan_more`/`occ_plan_end`；近景未拖动且 `occ_plan_more` 为真时，`occNearPinPrefetchH`（仅读原始 `D.occ`，不调 `occSource()`）仅在存在缺少窗内正常预测且最早 `pinned` 保底落入首个远期分段（`[12h, 36h)`）内的可见物理机时预取该有界分段，超远期保底不触发无界补拉；更远未来经 `/api/overview/occ.json?plan_only=1&plan_from_h=...&plan_until_h=...` 按严格互斥整小时视窗流式拉取，合并时剔除落入已覆盖分段的同代次首屏 `pinned` 条目确保只显示一次。前端统一收口于单一 `TIMELINE_STORE`（含 `revision`/`visibilityVersion`/`history`/`running`/`forecast`/`coverage`/`inFlight`/`error`/`person_colors` 与行缓存）：已完成历史按稳定任务键（优先 `uid`/`task_uid`，缺省用组合键）增量复用对象与主机数组引用，运行态随实时快照刷新，未来预测按权威计划版本（优先 `occ_meta.plan_version` / 顶层 `plan_version`，缺省回退 `occ_meta.plan_t` 与 `generated`）整份原子替换并严禁跨代次拼接或提前推进覆盖范围（遇代次/版本漂移或缺口保留完整旧视窗并重拉全量快照原子切换，失败继续沿用旧视窗并标明计划时间/年龄，切换用户即刻清空并递增 `visibilityVersion`）。总览时间线对 `> now + 12h` 的未来预测默认按资源行连续忙段聚合为远景占位块（`buildFarHorizonRow`/`tlFarBarsSvg`，占比色条 + 任务数/预计忙时 + 不确定性悬停，支持 `TL_FAR`「远景聚合 / 展开明细」一键切换）。总览与主机页在卡行下动态追加纯 CPU 行，项目页缺省仅取 GPU 占卡。
 
 <a id="c117"></a>
 ### 117. 等待原因结构化字段
@@ -335,7 +336,8 @@
 ### 182. 独立主机跨机历史转送与隔离
 
 - **唯一实现（全量）**：`overview._keep_usage` 跳过代收行，按原键去重入库。`overview._hist_payload` 按项目授权调用 `worker_history.resource_history`，随 `min` 转送可选的 `stop_reason` 和 `attempt`。worker 经 `common.load_hist` 读取。
-- **口径**：**独立主机跨机历史转送与隔离**：看板经 `overview._keep_usage` 与 `_hist_payload`（按主机权限与归属过滤防跨人泄露）将同类历史通过 `overview.fetch` `put`（stdin 传参避 `ARG_MAX`）下发为独立机的 `hist_shared.json`；worker `load_hist` 将其标为 `shared_hist=True`，仅喂给资源估计 `estimate` 与时长估计 `duration`，在公平份额 `share`、依赖 `dep_state`、盘扫 `disk_ends` 与空闲休眠 `_idle_start` 中显式跳过防污染本机状态。
+- `worker_history._hist_pick` 按目标机和授权项目集缓存最近一次选行。库身份、用量代次与限额不变，且窗口下界前移未越过最早入选行时复用。每次单独读取重置水印。
+- **口径**：看板经 `overview._keep_usage` 与 `_hist_payload`（按主机权限与归属过滤防跨人泄露）将同类历史通过 `overview.fetch` `put`（stdin 传参避 `ARG_MAX`）下发为独立机的 `hist_shared.json`；worker `load_hist` 将其标为 `shared_hist=True`，仅喂给资源估计 `estimate` 与时长估计 `duration`，在公平份额 `share`、依赖 `dep_state`、盘扫 `disk_ends` 与空闲休眠 `_idle_start` 中显式跳过防污染本机状态。
 
 <a id="c183"></a>
 ### 183. 临时盘与工作盘准入闸门（含滞回）
