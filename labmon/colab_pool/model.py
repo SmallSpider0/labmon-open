@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Iterable, Sequence, cast
 
 from .. import fleetgrab as FG
 from .grab_history import split_history
+from .grab_policy import web_inflight_block
 from .. import store as DB
 from ..config import GIB
 from ..worker import pure as WP
@@ -1438,11 +1439,14 @@ def job_targets(hints: Mapping[str, Any], allowed: Sequence[dict[str, Any]]) -> 
     return [], "当前池没有可用的 GPU 档位，请检查抢卡设置"
 
 
+def queued_job(conn, pid, job_id):
+    return conn.execute("SELECT hints_json FROM colab_jobs WHERE pool_id=? AND job_id=? AND status='queued'",
+                        (pid, job_id)).fetchone()
+
+
 def queued_targets(conn: sqlite3.Connection, pid: str, job_id: int, allowed: list[dict[str, Any]],
                    *, task: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    """投递与回执只复核当前一条，已移出或终结的任务不再申请。"""
-    row = conn.execute("SELECT hints_json FROM colab_jobs WHERE pool_id=? AND job_id=? AND status='queued'",
-                       (pid, job_id)).fetchone()
+    row = queued_job(conn, pid, job_id)
     choices, reason = job_targets(_json_loads_dict(row[0]), allowed) if row else ([], "任务已离开队列")
     if task is not None:
         task.update(targets=choices, target_block_reason=reason)
@@ -1718,18 +1722,23 @@ def web_candidate(item):
             and str(item.get("status") or "ACTIVE").upper() in LIVE_SESSION_STATUSES)
 
 
+def web_sample_ready(pid, grab, pstat):
+    return (not pstat.get("provider_frozen") and reconciled_sessions(pstat, grab["warm_cards"]) is not None
+            and _sessions_snapshot_trustworthy(True, pstat["sessions"], grab=grab, inflight=pstat.get("inflight_ops", []))[0]
+            and not _is_sample_before_provider_baseline(_provider_sample_baseline(pid, grab), **_norm_provider_baseline(pstat)))
+
+
 def web_adoption_blocked(item, grab, pstat):
-    """手工卡投影和写事务共同核对供给采样、在途身份和停卡墓碑。"""
     endpoint = item["endpoint"]
     name = web_session_key(endpoint)
-    return (not pstat.get("has_sample_identity") or _manual_busy(item, pstat)
+    return (not pstat.get("has_sample_identity") or _manual_busy(item)
+            or web_inflight_block(grab["tasks"], pstat.get("inflight_ops"), [endpoint]) is not None
             or manual_stop_conflict(grab, name, endpoint) or pending_manual_stop(grab, name, endpoint) is not None
             or any(s["name"] == name for s in pstat["sessions"]))
 
 
-def _manual_busy(item, pstat):
-    return bool(pstat.get("inflight_ops") or any(
-        item.get(k) for k in ("local_busy", "host_id", "instance_id", "origin_op_id", "adopted", "managed")))
+def _manual_busy(item):
+    return any(item.get(k) for k in ("local_busy", "host_id", "instance_id", "origin_op_id", "adopted", "managed"))
 
 
 def _guide_tasks(grab):
@@ -1845,20 +1854,20 @@ def manual_stoppable(item, grab, pstat):
     ep = item.get("endpoint")
     if not valid_endpoint(ep):
         return False
-    if (not pstat.get("online") or not pstat.get("reconciled") or not pstat.get("sessions_complete")
+    if (pstat.get("inflight_ops") or not pstat.get("online") or not pstat.get("reconciled") or not pstat.get("sessions_complete")
             or grab.get("lease_frozen") or pstat.get("provider_frozen")):
         return False
     name = item["name"]
     if name == "?":
         return web_candidate(item) and not web_adoption_blocked(item, grab, pstat)
-    return not (_manual_busy(item, pstat) or pending_manual_stop(grab, name, ep) or manual_stop_conflict(grab, name, ep))
+    return not (_manual_busy(item) or pending_manual_stop(grab, name, ep) or manual_stop_conflict(grab, name, ep))
 
 
 def manual_sessions(pid, grab, pstat, *, conn=None, targets=None, owner=False):
     """详情与总览共用手工卡投影。旧列表仅供按名操作的客户端使用。"""
     cards = grab["warm_cards"]
     ready = bool(pstat.get("online") and pstat.get("reconciled") and not grab.get("lease_frozen"))
-    items = []
+    items, fresh = [], None
     for item in pstat.get("sessions") or []:
         name = session_key(item, cards)
         web = name == "?"
@@ -1866,9 +1875,11 @@ def manual_sessions(pid, grab, pstat, *, conn=None, targets=None, owner=False):
             continue
         if web and (not web_candidate(item) or any(c.get("endpoint") == item["endpoint"] for c in cards.values())):
             continue
+        if web and fresh is None:
+            fresh = web_sample_ready(pid, grab, pstat)
         stopping = pending_manual_stop(grab, name, item.get("endpoint"))
         allowed = (ready and not stopping and valid_endpoint(item.get("endpoint")) and not item.get("local_busy")
-                   and not (web_adoption_blocked(item, grab, pstat) if web else
+                   and not ((not fresh or web_adoption_blocked(item, grab, pstat)) if web else
                             manual_stop_conflict(grab, name, "") or manual_stop_conflict(grab, name, item["endpoint"])))
         items.append(dict(name=name, session_name="" if web else name, source="web" if web else "cli",
                           adoptable=bool(allowed),
@@ -1877,7 +1888,7 @@ def manual_sessions(pid, grab, pstat, *, conn=None, targets=None, owner=False):
         if owner:
             items[-1]["endpoint"] = item.get("endpoint") or ""
             items[-1]["endpoint_short"] = manual_endpoint_short(item.get("endpoint"))
-            items[-1]["stoppable"] = manual_stoppable(item, grab, pstat)
+            items[-1]["stoppable"] = (not web or bool(fresh)) and manual_stoppable(item, grab, pstat)
             items[-1]["stop_pending"] = bool(stopping)
     if items:
         jobs = []
@@ -1897,14 +1908,10 @@ def manual_sessions(pid, grab, pstat, *, conn=None, targets=None, owner=False):
 
 
 def _sessions_snapshot_trustworthy(
-    sessions_ok: bool,
-    sessions: Sequence[Mapping[str, Any]],
-    *,
-    ambiguous: bool = False,
-    grab: Mapping[str, Any] | None = None,
-    inflight: bool = False,
+    sessions_ok: bool, sessions: Sequence[Mapping[str, Any]], *, ambiguous: bool = False,
+    grab: Mapping[str, Any] | None = None, inflight: bool | list[str] = False,
 ) -> tuple[bool, str | None]:
-    """先验快照身份，再核对未命名会话是否可能属于在途操作或丢名的托管卡。"""
+    """核实匿名端点是否独立于在途申请和丢名的托管卡。"""
     if not sessions_ok:
         return False, "sessions_query_failed"
     reject = (False, "ambiguous_orphan_sessions")
@@ -1913,14 +1920,10 @@ def _sessions_snapshot_trustworthy(
     if named is None:
         return reject
     if len(named) != len(sessions):
-        if any(session_key(item, cards) == "?" and any(item.get(k) for k in ("origin_op_id", "managed", "adopted"))
-               for item in sessions):
+        web = [item for item in sessions if session_key(item, cards) == "?"]
+        if any(item.get(k) for item in web for k in ("origin_op_id", "managed", "adopted")):
             return reject
-        state = grab or {}
-        # 待核对的申请逐笔处理匿名冲突，不能因此拒收整份心跳。
-        if inflight or any(t.get("status") == "submitting" or (
-                t.get("status") == "needs_reconcile" and not (t.get("attempt") or {}).get("op_id")
-        ) for t in state.get("tasks", ())):
+        if web_inflight_block((grab or {}).get("tasks", ()), inflight, [s["endpoint"] for s in web]):
             return reject
         if any(name not in named and not valid_endpoint(card.get("endpoint")) for name, card in cards.items()):
             return reject

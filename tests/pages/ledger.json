@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "total": 699,
+  "total": 700,
   "groups": {
     "announcements": {"domain": "全站公告横幅与管理抽屉", "count": 9},
     "archive": {"domain": "项目归档、恢复与侧栏入口", "count": 6},
@@ -19,7 +19,7 @@
     "maintenance": {"domain": "运维代操作入口、三步抽屉与追踪", "count": 8},
     "manage": {"domain": "项目管理抽屉、登记分组与配置", "count": 19},
     "mobile": {"domain": "窄屏防溢出、表格卡片化与导航", "count": 19},
-    "overview": {"domain": "工作台路由、抽屉与总览业务回归", "count": 297},
+    "overview": {"domain": "工作台路由、抽屉与总览业务回归", "count": 298},
     "per_host": {"domain": "清单单机并发上限提示与调并发", "count": 3},
     "pool_limit": {"domain": "共有池单格任务时长上限与四态徽标", "count": 4},
     "project": {"domain": "项目页区块、KPI、任务表与刷新", "count": 104},
@@ -318,6 +318,7 @@
     {"id": "overview:8862eaf446", "g": "overview", "n": "#321/#917 异常停机自动拉起单台「不自动拉起」徽标/按钮与关闭自动续登时的未登录提示条"},
     {"id": "overview:2f1e354b97", "g": "overview", "n": "#326 窗口内暂未自动续租原因卡片与主机概况条展示"},
     {"id": "overview:28fa5ac1cd", "g": "overview", "n": "#356 组内统一「自动运维」右侧抽屉渲染、权限控制、保存交互与移动端响应式样式"},
+    {"id": "overview:590b09213f", "g": "overview", "n": "非池主脱敏收编提示、自动退避重试与部分/全池暂停区分"},
     {"id": "overview:304644032f", "g": "overview", "n": "#364 #468 poll 仅 D.my_colab 变化触发重绘并同步 ME.colab，去掉手动开关后按实际数据自动展示"},
     {"id": "overview:fa299590c4", "g": "overview", "n": "#367 全站分段条定宽 .bar-fill（无 gap/无 0% 细线/多段无溢出）与主机页实测条/记账竖标分离"},
     {"id": "overview:a5cbcb4a54", "g": "overview", "n": "#386 全站统一 CU/hr 速率辅助函数与总览「我的 Colab」右侧抽屉（按需加载、共享交互与即时同步）"},

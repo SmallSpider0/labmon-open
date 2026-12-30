@@ -1995,7 +1995,7 @@ class ColabHostDaemon:
         accel = str(payload.get("accel") or "T4").strip()
         high_mem = bool(payload.get("high_mem"))
         if accel.upper() not in GPU_ACCELS | TPU_ACCELS | {"CPU"}:
-            return dict(op_id=op_id, op="new", ok=False, session_name=sname, error_kind="preflight")
+            return dict(op_id=op_id, op="new", ok=False, session_name=sname, error_kind="config")
         if self._live_names and "?" in self._live_names:
             return dict(op_id=op_id, op="new", ok=False, session_name=sname, error_kind="preflight")
         if self._live_names is not None and sname in self._live_names:
@@ -2017,7 +2017,7 @@ class ColabHostDaemon:
         try:
             rc, out, err = CC.colab(self.runner, argv, DEFAULT_NEW_TIMEOUT_S, wait=self.sleep, idempotent=False, env=new_env)
         except (FileNotFoundError, PermissionError):
-            return dict(op_id=op_id, op="new", ok=False, session_name=sname, error_kind="preflight")
+            return dict(op_id=op_id, op="new", ok=False, session_name=sname, error_kind="config")
         except subprocess.TimeoutExpired as exc:
             to_s = f": timed out after {exc.timeout} seconds" if exc.timeout is not None else ""
             rc, out, err = 1, "", f"TimeoutExpired{to_s}"

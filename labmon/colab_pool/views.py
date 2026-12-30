@@ -18,8 +18,8 @@ from ..worker import pure as WP
 from . import contributions, sharing
 from .attempts import _occupied_pool_slots_in_conn, _prefetch_board_deps_for_pool, _queue_plan_in_conn, active_pool_hosts_map
 from .grab_history import split_history, ended
-from .grab_policy import NOTES as WAIT_NOTES, _try_count
-from .grab import _web_guide, _visible_next_check
+from .grab_policy import NOTES as WAIT_NOTES, HARD_REASONS, _try_count, account_blocked, attention_title, backoff_stage, trip_kind
+from .grab import _web_guide, _visible_next_check, _waiting_intents
 from .schedule import card_deadline, draining, packing_histories, packing_history, _forecast_slots, _ordered_intents, _running_end
 from .billing import (
     _shared_seconds, _slot_vram, _vm_segments, _eval_running_cu_budget, _live_budget_rates, _merge_spans, _obs_rates_from_ep_map, _overlap_s,
@@ -1118,7 +1118,7 @@ def _pool_waiting_preview(
         elif gt_st == "tripped":
             why = "自动抢卡已暂停，等待池主核对后恢复"
         elif gt_st == "paused":
-            why = "自动抢卡已人工暂停"
+            why = HARD_REASONS.get(trip_kind(gt)) or "自动抢卡已暂停"
         elif visible and job.get("drive_block_reason"):
             why = "请检查供给端完整 Drive 授权与本人目录绑定"
         elif visible and job.get("budget_block_reason"):
@@ -1128,7 +1128,7 @@ def _pool_waiting_preview(
         elif mismatch:
             why = "空闲卡型号不符，正在等匹配的卡"
         elif gt_st == "waiting":
-            why = "正在自动巡检可用 Colab 实例"
+            why = "正在退避，稍后自动重试" if backoff_stage(gt) else "正在自动巡检可用 Colab 实例"
         else:
             why = "等待可用 Colab 槽位"
         items.append({
@@ -1565,6 +1565,8 @@ def _grab_progress_view(
             **({"parked": True} if t.get("parked") and t.get("status") == "waiting" else {}),
             "try_count": try_n,
             "err_count": int(t.get("err_count") or 0),
+            "backoff_stage": backoff_stage(t),
+            "trip_kind": trip_kind(t),
             "next_retry_at": float(nretry) if isinstance(nretry, (int, float)) and not isinstance(nretry, bool) else None,
             "expires_at": float(exp_at) if isinstance(exp_at, (int, float)) and not isinstance(exp_at, bool) else None,
             "last_reason": t.get("last_reason"),
@@ -1624,36 +1626,34 @@ def _grab_attention_view(
     tasks = att_tasks + paused_tasks
     if not tasks and not frozen:
         return None
-    tripped = any(x.get("status") == "tripped" for x in att_tasks)
+    tripped = sum(x.get("status") == "tripped" for x in att_tasks)
+    waiting = [x for x in _waiting_intents(grab, cur_now) if not _pending_submission(x)]
     reconcile = any(x.get("status") in ("needs_reconcile", "cleanup_failed") for x in att_tasks)
     paused_only = (not att_tasks) and (not frozen) and bool(paused_tasks)
-    if tripped and reconcile:
-        title = "自动抢卡已暂停，有实例需确认"
-    elif tripped:
-        title = "自动抢卡已暂停"
-    elif reconcile:
-        title = "有 Colab 实例需确认"
-    elif frozen:
-        title = "主备切换后已冻结自动申请"
-    else:
-        title = "自动申请已暂停"
+    title = attention_title(frozen, tripped, paused_tasks, reconcile, waiting)
     if is_owner:
         first_why = str((tasks[0].get("last_err") or tasks[0].get("last_note") or tasks[0].get("reason") or "") if tasks else "").strip()
         default_msg = (
             "主备切换后已暂缓自动申请，请打开状态抽屉核实后解冻"
             if frozen else ("可随时打开自动申请状态抽屉查看原因并恢复" if paused_only else "请打开抢卡状态抽屉查看详情并恢复")
         )
-        msg = first_why or default_msg
+        msg = (HARD_REASONS.get(trip_kind(tasks[0])) if tasks else None) or first_why or default_msg
     elif tasks and tasks[0].get("last_reason") in CREATE_CONFLICTS:
         msg = _SHARED_CONFLICT_NOTE
     elif frozen:
         msg = "主备切换后已暂缓自动申请，等待池主核实处理"
+    elif waiting and (tripped or paused_tasks):
+        msg = "部分申请等待池主处理"
     elif paused_only:
         msg = "自动申请已暂停，等待池主核对处理"
     else:
         msg = "自动申请遇到异常，等待池主核对处理"
     return {
-        "tripped": tripped,
+        "tripped": bool(tripped),
+        "tripped_count": tripped,
+        "account_blocked": account_blocked(grab),
+        "waiting_count": len(waiting),
+        "auto_backoff_count": sum(bool(backoff_stage(x)) for x in waiting),
         "needs_reconcile": reconcile,
         "frozen": frozen,
         "paused": bool(paused_tasks),
@@ -2320,7 +2320,7 @@ def _hide_other_jobs(cards: list[dict[str, Any]], grab: Mapping[str, Any], viewe
                     task.pop(key, None)
         if not provider:
             attempt = task.get("attempt") or {}
-            for key in ("baseline_endpoints", "manual_endpoint", "manual_accel"):
+            for key in ("baseline_endpoints", "baseline_at", "manual_endpoint", "manual_accel"):
                 attempt.pop(key, None)
             if conflict:
                 task["last_note"] = _SHARED_CONFLICT_NOTE
@@ -2634,10 +2634,10 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
             card.pop("slot_batch", None)
             card["isolation_ready"] = bool(pstat["online"] and isolation_ready(pstat, card))
             card["result_retained"] = bool(card.pop("rescue_owner", None))
+        manual = manual_sessions(pid, grab, pstat, conn=conn, targets=targets, owner=is_own)
         history_tasks = _fold_grab_history(grab)
         if not is_own or not _can_view_all_jobs(pid, who):
             _hide_other_jobs(cards, grab, _actor_name(who) or "", attempts, hide_others=not _can_view_all_jobs(pid, who), provider=is_own)
-        manual = manual_sessions(pid, grab, pstat, conn=conn, targets=targets, owner=is_own)
         progress = _grab_progress_view(grab, targets, now, provider_online=summary["provider_online"])
         if is_own:
             progress["web_guide"] = _web_guide(conn, pid, pstate, grab, targets, row[3] if row else 0, now,

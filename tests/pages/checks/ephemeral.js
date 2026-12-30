@@ -7328,4 +7328,89 @@ module.exports = function register(ctx) {
     has(hMemEn, "Floor reached");
     has(hMemEn, "Low balance floor reached (25.0 CU)");
   });
+  ta("overview", "非池主脱敏收编提示、自动退避重试与部分/全池暂停区分", async () => {
+    const now = 1770000000;
+    const ownerMe = {name: "alice", role: "user", role_name: "普通用户", account: true, admin: false, write: true, ops: false, entry: "lan", entry_name: "内网", own: [], hosts: [], scopes: ["read", "project"]};
+    const memMe = {name: "bob", role: "user", role_name: "普通用户", account: true, admin: false, write: true, ops: false, entry: "lan", entry_name: "内网", own: [], hosts: [], scopes: ["read", "project"]};
+    const basePool = {
+      pool_id: "colab:alice", owner: "alice", label: "Alice 池", members: ["alice", "bob"], shared: true,
+      max_concurrent: 2, effective_cap: 2, gpu_order: ["T4"], high_mem: false,
+      provider_online: true, provider_status: "online", provider_frozen: false, lease_frozen: false,
+      provider_info: {online: true, reconciled: true, configured: true, last_seen: now - 5},
+      balance: 20, rate: 0, updated: now - 10, warm_cards: [], manual_online: [], waiting: [], waiting_total: 0,
+      grab_progress: {active: false, lease_frozen: false, has_reconcile_block: false, has_reconcile_attention: false, targets: [{accel: "T4", high_mem: false}], tasks: []},
+      manual_sessions: [{source: "web", name: "?", session_name: "", adoptable: true, accel: "T4", high_mem: false, status: "ACTIVE", queue_match: true, queue_targets_text: ""}],
+    };
+    // 1. 非池主视角脱敏 endpoint 但保留 adoptable=true：不再误报「暂不可收编」与「可收编 0 台」
+    const CMem = mkCtx(ovSrc, {generated: now, hosts: [], projects: [], colab_pools: [{...basePool, is_owner: false, role: "member", readonly: true}], colab_invitation_count: 0}, {hash: "#/colab/shared/colab%3Aalice", filename: "overview.js", me: memMe});
+    const hMem = page(CMem, "#/colab/shared/colab%3Aalice");
+    has(hMem, "仅池主可收编");
+    ok(!hMem.includes("暂不可收编") && !hMem.includes("可收编 0 台"), "非池主面对后端 adoptable=true 的网页卡不应误报不可收编或可收编 0 台");
+    ok(!hMem.includes('data-cp-act="adopt"'), "非池主不得渲染收编按钮");
+    const CMemEn = mkCtx(ovSrc, {generated: now, hosts: [], projects: [], colab_pools: [{...basePool, label: "Alice Pool", is_owner: false, role: "member", readonly: true}], colab_invitation_count: 0}, {hash: "#/colab/shared/colab%3Aalice", filename: "overview.js", me: {...memMe, lang: "en", resolved_lang: "en"}});
+    has(page(CMemEn, "#/colab/shared/colab%3Aalice"), "Owner only");
+    // 2. 池主真缺 endpoint 时仍禁用按钮并提示「暂不可收编」，直接调用也拦截
+    let adoptSent = 0;
+    const COwnMiss = mkCtx(ovSrc, {generated: now, hosts: [], projects: [], colab_pools: [{...basePool, is_owner: true, role: "owner", readonly: false}], colab_invitation_count: 0}, {hash: "#/colab/mine/colab%3Aalice", filename: "overview.js", me: ownerMe, fetch: async u => { if (String(u).includes("/adopt")) adoptSent += 1; return {ok: true, status: 200, json: async () => ({ok: true})}; }});
+    const hOwnMiss = page(COwnMiss, "#/colab/mine/colab%3Aalice");
+    has(hOwnMiss, "暂不可收编");
+    ok(/data-cp-act="adopt"[^>]*disabled/.test(hOwnMiss), "池主缺 endpoint 时收编按钮应禁用");
+    await run(COwnMiss, 'colabPoolAct("adopt", {cpid:"colab:alice", msrc:"web", ep:""})');
+    // 3. 纯自动退避重试：不打红牌、不标需恢复、侧栏红点为 0
+    const backoffPool = {
+      ...basePool, is_owner: true, role: "owner", readonly: false, manual_sessions: [], grab_attention: null,
+      grab_progress: {
+        active: true, lease_frozen: false, has_reconcile_block: false, has_reconcile_attention: false,
+        targets: [{accel: "T4", high_mem: false}], next_check_at: now + 300, rate_limit_until: null, tier_cool: {}, ineligible_tiers: {},
+        tasks: [{id: "t-bo", status: "waiting", job_name: "j_bo", project: "p", targets: [{accel: "T4", high_mem: false}], try_count: 3, err_count: 3, backoff_stage: 1, trip_kind: null, next_retry_at: now + 300, last_note: "连续 3 次未开卡，稍后自动重试"}],
+      },
+    };
+    const CBo = mkCtx(ovSrc, {generated: now, hosts: [], projects: [], colab_pools: [backoffPool], colab_invitation_count: 0}, {hash: "#/colab/mine/colab%3Aalice", filename: "overview.js", me: ownerMe});
+    const hBo = run(CBo, `colabGrabProgressSec(D.colab_pools[0], ${now})`);
+    has(hBo, "自动退避重试中");
+    has(hBo, "自动重试 ");
+    ok(!hBo.includes("is-bad") && !hBo.includes("b-bad") && !hBo.includes("需恢复"), "自动退避重试不应标红或显示需恢复");
+    ok(run(CBo, "colabNavAlerts()") === 0, "纯自动退避重试不得触发侧栏红点");
+    run(CBo, 'CGRAB = {pid: "colab:alice", loading: false, busy: false, err: null, note: null, cfg: null, data: {pool_id: "colab:alice", is_owner: true, targets: [{accel: "T4", high_mem: false}], provider: {online: true, reconciled: true}, grab_progress: D.colab_pools[0].grab_progress, grab: {lease_frozen: false, tasks: [{id: "t-bo", status: "waiting", job_name: "j_bo", try_count: 3, err_count: 3, next_retry_at: ' + (now + 300) + ', last_note: "连续 3 次未开卡，稍后自动重试"}]}}}');
+    const drwBo = run(CBo, 'colabGrabDrawer("colab:alice")');
+    has(drwBo, "自动退避重试中");
+    ok(!drwBo.includes("grab-att"), "抽屉中自动退避重试不应加 grab-att 红框");
+    // 4. 部分暂停（硬熔断 + 正常 waiting）与全池硬停摆区分（含英文）
+    const partialPool = {
+      ...basePool, is_owner: true, role: "owner", readonly: false, manual_sessions: [],
+      grab_attention: {tripped: true, tripped_count: 1, waiting_count: 1, auto_backoff_count: 0, account_blocked: false, needs_reconcile: false, frozen: false, paused: false, paused_only: false, count: 1, title: "部分抢卡任务已暂停", msg: "请池主重新授权 Colab"},
+      grab_progress: {
+        active: true, lease_frozen: false, has_reconcile_block: false, has_reconcile_attention: false,
+        targets: [{accel: "T4", high_mem: false}], next_check_at: now + 74, rate_limit_until: null, tier_cool: {}, ineligible_tiers: {},
+        tasks: [
+          {id: "t-a", status: "tripped", job_name: "j_a", project: "p", targets: [{accel: "T4", high_mem: false}], try_count: 3, err_count: 3, backoff_stage: 0, trip_kind: "auth", last_err: "授权失效"},
+          {id: "t-b", status: "waiting", job_name: "j_b", project: "p", targets: [{accel: "T4", high_mem: false}], try_count: 1, err_count: 0, backoff_stage: 0, trip_kind: null, next_retry_at: now + 74},
+        ],
+      },
+    };
+    const CPart = mkCtx(ovSrc, {generated: now, hosts: [], projects: [], colab_pools: [partialPool], colab_invitation_count: 0}, {hash: "#/colab/mine/colab%3Aalice", filename: "overview.js", me: ownerMe});
+    const hPart = run(CPart, `colabGrabProgressSec(D.colab_pools[0], ${now})`);
+    has(hPart, "部分抢卡任务已暂停");
+    has(hPart, "1 条待处理");
+    has(hPart, "其他任务下次检查");
+    has(hPart, 'data-cgrab-lbl="其他任务下次检查"');
+    has(hPart, "需池主重新授权 Colab");
+    ok(!hPart.includes("自动抢卡已暂停"), "混合态不得误标全池暂停");
+    const CPartMem = mkCtx(ovSrc, {generated: now, hosts: [], projects: [], colab_pools: [{...partialPool, is_owner: false, role: "member", readonly: true}], colab_invitation_count: 0}, {hash: "#/colab/shared/colab%3Aalice", filename: "overview.js", me: memMe});
+    has(run(CPartMem, `colabGrabProgressSec(D.colab_pools[0], ${now})`), "1 条待池主处理");
+    const allTripped = {
+      ...partialPool,
+      grab_attention: {...partialPool.grab_attention, waiting_count: 0, account_blocked: true, title: "自动抢卡已暂停"},
+      grab_progress: {...partialPool.grab_progress, next_check_at: null, tier_cool: {"T4:std": now + 90}, tasks: [partialPool.grab_progress.tasks[0]]},
+    };
+    const CAll = mkCtx(ovSrc, {generated: now, hosts: [], projects: [], colab_pools: [allTripped], colab_invitation_count: 0}, {hash: "#/colab/mine/colab%3Aalice", filename: "overview.js", me: ownerMe});
+    const hAll = run(CAll, `colabGrabProgressSec(D.colab_pools[0], ${now})`);
+    has(hAll, "自动抢卡已暂停");
+    ok(!hAll.includes("data-cgrab-cd") && !hAll.includes("下次试抢"), "全池硬停摆时不应显示误导性试抢倒计时");
+    const CPartEn = mkCtx(ovSrc, {generated: now, hosts: [], projects: [], colab_pools: [{...partialPool, label: "Alice Pool", grab_attention: {...partialPool.grab_attention, msg: "Re-authorize Colab"}}], colab_invitation_count: 0}, {hash: "#/colab/mine/colab%3Aalice", filename: "overview.js", me: {...ownerMe, lang: "en", resolved_lang: "en"}});
+    const hPartEn = run(CPartEn, `colabGrabProgressSec(D.colab_pools[0], ${now})`);
+    has(hPartEn, "Some auto-grab tasks paused");
+    has(hPartEn, "Next check for others");
+    ok(adoptSent === 0, "缺 endpoint 时不应发起收编请求");
+  });
 };
