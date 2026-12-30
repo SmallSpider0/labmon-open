@@ -68,6 +68,9 @@ class Rig:
         self.files = list(files)
         self.commits = commits if commits is not None else ([f"bbb222{i} 提交 {i}" for i in range(2)] if files else [])
         self.hosts = hosts if hosts is not None else [{"id": "a", "auto": True, "status": {"t": 1}, "worker_up": True, "age": 5}]
+        self.overview = {}
+        self.events = []
+        self.log_append = ""
         self.busy = list(busy or [])
         self.up = up
         self.calls: list = []
@@ -112,7 +115,7 @@ class Rig:
             if h["id"] in self.started:
                 h["age"] = self.t - self.started[h["id"]] + 1 if stale else self.age_after_start
             hs.append(h)
-        return {"generated": self.t, "hosts": hs, "projects": []}
+        return {"generated": self.t, "hosts": hs, "projects": [], **self.overview}
 
     def http(self, method, path, timeout=30, body=None):
         self.calls.append(f"{method} {path}")
@@ -130,6 +133,8 @@ class Rig:
             self.lag -= stale
             self.last = self.snap(stale)
             return 200, json.dumps(self.last).encode()
+        if method == "GET" and path.startswith("/records.json?"):
+            return 200, json.dumps({"rows": self.events, "more": False}).encode()
         if path == "/overview.json":                     # 看板上的是最后一次采完的那份
             return 200, json.dumps(self.last).encode()
         if method == "POST" and path == "/api/deploy/tell":
@@ -147,6 +152,7 @@ class Rig:
         if self.up:
             with self.log.open("a") as f:
                 f.write("[labmon] 11-09 10:05:00 服务启动：http://127.0.0.1:8765/ ；项目 a\n")
+                f.write(self.log_append)
 
     def worker_start(self, hid):
         self.calls.append(f"start {hid}")
@@ -209,6 +215,126 @@ class DeployTest(MediumTest):
         self.assertNotIn("cancel", r.calls)
         self.assertFalse([c for c in r.calls if c.startswith("start")])
         self.assertFalse([l for l in out if l.startswith("✗")], out)
+
+    def test_queue_and_visible_plan(self):
+        from labmon.domain.user_view import _sched_rows
+        from labmon.users import clean_occ
+        for queued, start in ((0, None), (1, 10), (1, 100)):
+            with self.subTest(queued=queued, start=start):
+                r = self.rig(files=["labmon/overview.py"])
+                meta = {}
+                rows = [dict(st="plan", t0=r.t + start, t1=r.t + start + 10)] if start else []
+                occ = clean_occ({"h": rows}, set(), plan_until=r.t + 60, meta=meta)
+                r.overview = dict(sched=_sched_rows({"unique_queued": 0}, [dict(queued=queued)]),
+                                  occ=occ, occ_plan_more=meta["plan_more"], occ_plan_end=meta["plan_end"])
+                rc, out = r.run()
+                self.assertEqual(rc, 0, out)
+                self.assertIn("推演", "\n".join(out))
+
+    def test_project_queue_without_sched_and_expired_blocks(self):
+        from labmon.overview import project_rows
+        r = self.rig(files=["labmon/overview.py"])
+        projects = project_rows([dict(id="p", groups=[dict(queued=1)])], {})
+        r.overview = dict(projects=projects, occ={"a": [dict(st="plan", t0=r.t - 10, t1=r.t),
+                                                        dict(st="plan", t0=r.t + 90, t1=r.t + 90)]})
+        rc, out = r.run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("推演近景和远景均为 0 块", "\n".join(out))
+
+    def test_aggregate_requires_scheduled_work(self):
+        from labmon.users import _lite_plan_todo
+        for buckets, eta, expected in (([], None, 1), ([["p", "", 0, 0]], None, 1),
+                                       ([["p", "", 0, 1]], None, 0), ([[1, 2]], None, 0), ([], 1000100, 0)):
+            with self.subTest(buckets=buckets, eta=eta):
+                r = self.rig(files=["labmon/overview.py"])
+                r.overview = dict(sched={"projects": [{"queued": 2}]}, occ={"a": [{"st": "run"}]})
+                ag = dict(projects={"p": dict(total=2, eta=eta, overflow=0 if eta else 2)}, buckets=buckets)
+                st = r.hosts[0]["status"]
+                st["plan"] = dict(lanes=[dict(jobs=[dict(run=True, t1=r.t + 90)])], aggregate=ag)
+                _lite_plan_todo(st)
+                rc, out = r.run()
+                self.assertEqual(rc, expected, out)
+
+    def test_empty_plan_blocks_success_actions_and_suggests_revert(self):
+        r = self.rig(files=["labmon/overview.py"])
+        r.overview = dict(pool={"unique_queued": 2}, occ={"a": [dict(st="done"), dict(st="run")]})
+        rc, out = r.run()
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(any(line.startswith("✗") and "推演" in line for line in out))
+        self.assertTrue(any("git revert" in line and "aaa1111..ccc3333" in line
+                            and "python3.11 -I tools/deploy.py" in line for line in out))
+        self.assertEqual((r.tells, r.reports), ([], []))
+        self.assertLessEqual(len(out), DP.MAX_LINES)
+
+    def test_new_crash_from_records_or_service_log(self):
+        for error, field in (("NameError", "msg"), ("ImportError", "detail"), ("SyntaxError", "error"),
+                             ("ModuleNotFoundError", "log"), ("NameError", "log")):
+            with self.subTest(error=error, field=field):
+                r = self.rig(files=["labmon/serve.py"])
+                message = error + ": synthetic-private-detail"
+                if field == "log":
+                    r.log_append = message + "\n"
+                else:
+                    r.events = [{"t": r.t + 2, "kind": "error", field: message}]
+                rc, out = r.run()
+                self.assertEqual(rc, 1, out)
+                self.assertIn(error, "\n".join(out))
+                self.assertNotIn("synthetic-private-detail", "\n".join(out))
+                self.assertFalse(r.reports or r.tells)
+
+    def test_hold_burst_and_history(self):
+        for times, expected in (((1, 2), 0), ((1, 2, 3), 1), ((1, 2, 62), 0), ((1, 1, 1), 1)):
+            with self.subTest(times=times):
+                r = self.rig()
+                r.log.write_text(LogTest.TB + "NameError: old\n")
+                r.events = [dict(t=r.t + dt, kind="reconcile_hold") for dt in (*times, 0, -1, -2)]
+                r.events += [dict(t=r.t, kind="error", msg="ImportError: old"),
+                             dict(t=r.t - 1, kind="error", detail="SyntaxError: old")]
+                rc, out = r.run()
+                self.assertEqual(rc, expected, out)
+                self.assertEqual("reconcile_hold" in "\n".join(out), bool(expected))
+                self.assertNotIn("git revert", "\n".join(out))
+
+    def test_real_records_pagination_and_same_second(self):
+        from fixtures import isolated
+        from labmon import http_contract, records
+        isolated(self)
+        records.log_events([dict(kind="error", msg="SyntaxError: old")], t=99)
+        records.log_events([dict(kind="error", msg="NameError: new")], t=101)
+        records.log_events([dict(kind="reconcile_hold", msg=str(i)) for i in range(2)], t=102)
+        records.log_events([dict(kind="report", msg="ImportError: old")], t=103)
+
+        def get(method, path, **kw):
+            self.assertEqual(method, "GET")
+            query = http_contract.parse_records_query(path, now=104)
+            self.assertEqual((query.view, query.scope, query.since), ("all", "all", 100))
+            rows = records.records(view=query.view, since=query.since, before=query.before)
+            return 200, json.dumps(dict(rows=rows[:query.limit], more=len(rows) > query.limit)).encode()
+
+        with mock.patch.object(DP, "http", get), mock.patch.object(DP, "MAX_LIMIT", 3):
+            crashes = set()
+            self.assertEqual(DP._record_problems(100, crashes), [])
+            self.assertEqual(crashes, {"NameError"})
+
+    def test_remote_traceback_delta(self):
+        before = dict(started=10, tracebacks=["NameError: old"])
+        with mock.patch.dict(DP.TARGET, url="https://board.invalid"), mock.patch.object(DP, "http", return_value=(200, b'{"rows":[]}')):
+            for start, count, expected in ((10, 1, True), (10, 2, False), (101, 1, False)):
+                with self.subTest(start=start, count=count):
+                    status = dict(started=start, tracebacks=before["tracebacks"] * count)
+                    ok, message = DP.business_check({}, dict(before=before), status, 100)
+                    self.assertEqual(ok, expected)
+                    self.assertEqual("NameError" in message, not expected)
+                    self.assertNotIn("old", message)
+
+    def test_records_unavailable_after_update(self):
+        r = self.rig(files=["labmon/serve.py"])
+        http = r.http
+        r.http = lambda m, p, **kw: (503, b"") if p.startswith("/records.json?") else http(m, p, **kw)
+        rc, out = r.run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("records.json", "\n".join(out))
+        self.assertFalse(r.reports or r.tells)
 
     def test_worker_deploy_defers_only_known_platform_fault(self):
         host = {"id": "srv-a", "auto": True, "worker_up": False, "error": "连不上"}

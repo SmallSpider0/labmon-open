@@ -184,7 +184,7 @@
 | 172 | 前端路由、历史记录与抽屉底页叠加 | `nav` / `route` / `parsePage` / `parseDrw` / `pageHref` / `baseRoute` / `BG` / `closeDrw` | [→](concepts/ui.md#c172) |
 | 173 | 测试多主机夹具与隔离缝 | `tests/fixtures.Hosts`、`touch_changed`、`no_host` | [→](concepts/core.md#c173) |
 | 174 | 测试看板鉴权与离线按身份预览 | `tests/fixtures.make_token` / `login` / `bearer_opener` | [→](concepts/core.md#c174) |
-| 175 | 部署判定、计划重启、Traceback 提取 | `tools/deploy.py`、`deploy._claim` / `planned_restart` | [→](concepts/core.md#c175) |
+| 175 | 部署判定、计划重启、业务核对与 Traceback 提取 | `tools/deploy.py`、`deploy._claim` / `planned_restart` | [→](concepts/core.md#c175) |
 | 176 | 主机其他项目聚合负载提示 | `worker.pure.other_load`、`worker.pure.other_load_text` | [→](concepts/worker.md#c176) |
 | 177 | 项目页主机 CPU 实时占用与时间线折线 | `collect._host_cpu`、`collect._add_hourly` | [→](concepts/worker.md#c177) |
 | 178 | 主机分类、传输模式 | `config.TRANSPORT_MODES` / `host_transport` / `is_agent` / `host_platform` / `host_share` / `share_host` / `is_standalone` / `host_owner` / `is_personal_host` / `is_public_standalone` / `host_shared_users` / `host_kind` / `host_ssh_key` / `home_key` / `shell_path` | [→](concepts/worker.md#c178) |

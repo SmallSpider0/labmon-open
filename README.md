@@ -146,7 +146,7 @@ labmon/colab_auto_sync.py / colab_cli.py / drive_oauth.py / colab_drive.py / col
 labmon/colab_drive_sync.py / colab_host.py / colab_host_guard.py / colab_vm_guard.py
 labmon/colab_host_acks.py / colab_sync_receipts.py / colab_launch.py / colab_relay.py
 tools/complexity_gate.py / gate_base.py / import_graph.py / type_gate.py  复杂度、导入图与类型门禁
-tools/deploy.py             本机/远端部署并并发拉起 worker 验页面（docs/deploy.md）
+tools/deploy.py             本机/远端部署，核对 worker、推演、异常和页面（docs/deploy.md）
 tools/issue_watch.py / tx/ / wsl/
 ```
 

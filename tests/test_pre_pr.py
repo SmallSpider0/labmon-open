@@ -44,6 +44,7 @@ class PrePrCheckSmallTest(SmallTest):
         expected_core = {
             "tests/test_web_dist_ratchet.py",
             "tests/test_arch_ratchet.py",
+            "tests/test_artifact_smoke.py",
             "tests/test_caps_ratchet.py",
             "tests/test_help_docs_ratchet.py",
             "tests/test_suite_ratchet.py",

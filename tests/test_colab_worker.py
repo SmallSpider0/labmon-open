@@ -14,14 +14,12 @@ from __future__ import annotations
 
 import ast
 import atexit
-import builtins
 import io
 import json
 import os
 import re
 import shutil
 import subprocess
-import symtable
 import sys
 import tempfile
 import threading
@@ -38,6 +36,7 @@ _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 import fixtures as FX  # noqa: E402
+from tests._artifact_check import missing_globals  # noqa: E402
 from sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
 
 from labmon import agent as AG  # noqa: E402
@@ -158,16 +157,7 @@ class TestEphemeralRuntime(MediumTest):
         tree = ast.parse(source, filename, feature_version=(3, 8))
         namespace = {"__name__": "_ephemeral_runtime", "__file__": filename}
         exec(compile(tree, filename, "exec", dont_inherit=True), namespace)
-        # 用实际加载的名字核对所有作用域，避免把局部绑定或仅声明的全局名算作模块定义。
-        pending = [symtable.symtable(source, filename, "exec")]
-        missing = set()
-        while pending:
-            scope = pending.pop()
-            pending.extend(scope.get_children())
-            missing.update(symbol.get_name() for symbol in scope.get_symbols()
-                           if symbol.is_global() and symbol.is_referenced()
-                           and symbol.get_name() not in namespace and symbol.get_name() not in vars(builtins))
-        self.assertEqual(missing, set())
+        self.assertEqual(missing_globals(source, filename, namespace), set())
         self.assertIn("_read_pid_file", namespace)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "worker.pid"

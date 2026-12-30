@@ -18,7 +18,7 @@
 5. 改了 worker（labmon_worker.py 或 labmon/worker/）的，各台没 stop 过、连得上的主机拉起 worker，再采集；
    第 4、5 步的最后一次采集后，快照不晚于采集请求、拉起成了的主机状态不晚于拉起的（新 worker 还没写出第一份状态），
    每 SETTLE_POLL_S 秒再采一次，最多等 SETTLE_S 秒（#70），等不到照样往下核对、由核对报没过；
-7. 核对：没有进行中的平台操作；服务日志重启以来（没重启就是最后一次「服务启动」以来）没有 Traceback；
+7. 核对：没有进行中的平台操作；本轮服务日志和事件无新异常，有排队任务时能看到未来排期；
    各主机 worker 在写状态（worker_up、age 不超过 AGE_OK 秒，拉起过的状态晚于拉起时刻）；
    看板上的工作台与项目页下载下来，在 node 里用 tests/pages 的桩按路由渲染，不报错、不漏 NaN/undefined（tests/pages/smoke.js）。
 第 6 步（核对 HTML 文档）与改了页面时在内置浏览器里核对改动、关掉本任务开的标签仍由人做，结论里点名。
@@ -31,6 +31,7 @@ import base64
 import concurrent.futures
 import gzip
 import json
+import math
 import os
 import re
 import shutil
@@ -41,6 +42,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from collections import Counter
 from email.utils import parsedate_to_datetime
 from http.client import IncompleteRead
 from pathlib import Path
@@ -63,6 +65,7 @@ sys.path.insert(0, str(ROOT))
 import tomllib  # noqa: E402
 from labmon import caps as CP  # noqa: E402
 from labmon import client, config, service, state  # noqa: E402
+from labmon.http_contract import MAX_LIMIT  # noqa: E402
 from labmon.records import REPORT_STALE_S, REPORT_TRIAGE_GRACE_S  # noqa: E402
 from labmon import deploy as D  # noqa: E402
 
@@ -650,6 +653,130 @@ def host_check(snap: dict, started: dict) -> tuple[bool, str]:
     return good, "；".join(parts) or "没有主机"
 
 
+def _has_queue(snap: dict) -> bool:
+    sched, pool = snap.get("sched") or {}, snap.get("pool") or {}
+    return (any((section.get("unique_queued") or 0) > 0 for section in (sched, pool))
+            or any((p.get("queued") or 0) > 0 for p in sched.get("projects") or ())
+            or any((p.get("queued") or 0) > 0 for p in pool.get("pools") or ())
+            or any((g.get("queued") or 0) > 0 for p in snap.get("projects") or () for g in p.get("groups") or ()))
+
+
+def _has_tail(host: dict) -> bool:
+    plan = (host.get("status") or {}).get("plan") or {}
+    aggregate = plan.get("aggregate") or {}
+    # 常规桶为 [项目, 池, 序号, 完成量]，过大时按分量压成 [序号, 完成量]。
+    if any(len(bucket) in (2, 4) and bucket[-1] > 0 for bucket in aggregate.get("buckets") or ()):
+        return True
+    return any((row.get("total") or 0) > 0 and not row.get("overflow") and (row.get("eta") or 0) > 0
+               for row in (aggregate.get("projects") or {}).values())
+
+
+def _plan_problem(snap: dict) -> str:
+    # 轻量总览的车道只留在跑任务。按时间线看未来块，不能把空车道或运行块算成推演。
+    if not _has_queue(snap):
+        return ""
+    generated = snap.get("generated") or 0
+    if snap.get("occ_plan_more") and (snap.get("occ_plan_end") or 0) > generated:
+        return ""
+    if any(row.get("st") == "plan" and (row.get("t1") or 0) > max(generated, row.get("t0") or 0)
+           for rows in (snap.get("occ") or {}).values() for row in rows):
+        return ""
+    if any(_has_tail(h) for h in snap.get("hosts") or ()):
+        return ""
+    return "有排队任务，推演近景和远景均为 0 块"
+
+
+_CRASH = re.compile(r"\b(?:NameError|UnboundLocalError|ImportError|ModuleNotFoundError|SyntaxError|IndentationError|TabError)\b", re.ASCII)
+HOLD_BURST = 3
+HOLD_WINDOW_S = 60
+
+
+def _new_records(since: float):
+    """记录按时间倒序。跨页的最后一秒留给下一页整批读取，避免同秒丢行或重复计数。"""
+    path = f"/records.json?scope=all&view=all&since={since}&limit={MAX_LIMIT}"
+    before = math.inf
+    for _ in range(4):
+        suffix = f"&before={before}" if math.isfinite(before) else ""
+        code, raw = http("GET", path + suffix, timeout=10)
+        data = json.loads(raw) if code == 200 else None
+        if not isinstance(data, dict) or not isinstance(data.get("rows"), list):
+            raise ValueError
+        rows = data["rows"]
+        boundary = rows[-1]["t"] if rows and data.get("more") else since
+        for row in rows:
+            if row["t"] > max(boundary, since):
+                yield row
+        if boundary <= since:
+            return
+        end = math.nextafter(boundary, math.inf)
+        if end >= before:
+            break
+        before = end
+    raise ValueError("记录窗口过大")
+
+
+def _record_problems(deploy_ts: float, crashes: set[str]) -> list[str]:
+    # log_events 按秒取整。同一秒无法证明在部署之后，不能把旧记录算进来。
+    holds = []
+    for row in _new_records(max(deploy_ts, round(deploy_ts))):
+        kind = row.get("kind")
+        if kind == "reconcile_hold":
+            holds.append(row["t"])
+        # 人工报告、回执和会话消息可能引用历史异常。
+        if kind not in ("report", "report_triage", "notify", "session_notify", "tell"):
+            for field in ("msg", "detail", "error"):
+                crashes.update(_CRASH.findall(str(row.get(field) or "")))
+    holds.sort()
+    if any(t - holds[i] <= HOLD_WINDOW_S for i, t in enumerate(holds[HOLD_BURST - 1:])):
+        return [f"{HOLD_WINDOW_S} 秒内新增至少 {HOLD_BURST} 次 reconcile_hold"]
+    return []
+
+
+def _log_delta(update: dict, status: dict | None) -> tuple[list[str], str]:
+    if not remote():
+        text = D.log_text(update["off"], LOG)
+        return D.tracebacks(text), text
+    if status is None:
+        return [], ""
+    traces = status.get("tracebacks") or []
+    before = update["before"]
+    if status.get("started") == before.get("started"):
+        # 同一进程返回启动以来的全部摘要。按次数扣减，保留本轮再次发生的同名异常。
+        traces = list((Counter(traces) - Counter(before.get("tracebacks") or [])).elements())
+    return traces, "\n".join(traces)
+
+
+def business_check(snap: dict | None, update: dict, status: dict | None, deploy_ts: float) -> tuple[bool, str]:
+    """仅复用已取到的总览、部署状态和本机日志，补读本轮记录。不输出日志原文。"""
+    problems = []
+    crashes = set()
+    try:
+        traces, text = _log_delta(update, status)
+        if remote() and status is None:
+            problems.append("读不到服务端的部署状态，日志没核对")
+        if traces:
+            problems.append(f"新增 {len(traces)} 个 Traceback")
+        crashes.update(_CRASH.findall(text))
+        if snap is None:
+            problems.append("没有总览，无法核对推演")
+        elif problem := _plan_problem(snap):
+            problems.append(problem)
+        problems.extend(_record_problems(deploy_ts, crashes))
+    except (OSError, IncompleteRead, ValueError, TypeError, AttributeError, KeyError, OverflowError):
+        problems.append("日志、总览或 /records.json 读取不全，业务核对未完成")
+    if crashes:
+        problems.append("新增运行错误 " + "、".join(sorted(crashes)))
+    return not problems, "；".join(problems) or "服务日志没有新增 Traceback，推演和新增事件核对通过"
+
+
+def _rollback_hint(update: dict) -> str:
+    old, new = update.get("range", (update["old"], update["new"]))
+    if not update["commits"] or old == new or not all(re.fullmatch("[0-9a-f]{7,40}", ref) for ref in (old, new)):
+        return ""
+    return (f"止血：在回退分支执行 git revert --no-edit {old}..{new}，合入 origin/main 后在主 checkout 执行 "
+            f"{PYTHON} -I tools/deploy.py" + ("（沿用原远端参数）" if remote() else ""))
+
+
 _SCRIPT_TAG_RE = re.compile(r"<script\b([^>]*)>([\s\S]*?)</script>", re.IGNORECASE)
 _ASSET_REF_RE = re.compile(r'''(?:src|href)="((?:\.\./)*assets/[A-Za-z0-9._-]+)"''')
 _ASSET_URL_RE = re.compile(r"^(?:\.\./)*assets/([A-Za-z0-9][A-Za-z0-9._-]*)$")
@@ -900,6 +1027,7 @@ def _update_remote(wait_min: float, checks: list) -> dict:
         raise Stop(f"读不到 {TARGET['url']} 的部署状态（GET /api/admin/deploy）")
     old, run = st.get("head") or "", st.get("commit") or ""
     u = {"old": old[:7], "new": new[:7], "commits": [], "files": [], "restart": False, "held": "", "off": None, "up": True}
+    u["before"] = st
     if old == new and not code_behind(run, new):
         return u
     base = old if old != new else run       # checkout 已是新的、在跑的还是旧的（上次重启没成）：照样传，服务端按在跑的代码补上重启
@@ -911,6 +1039,7 @@ def _update_remote(wait_min: float, checks: list) -> dict:
         r = {}
     if code != 200:
         raise Stop(f"服务端没收这次部署（{code or '连不上'}）：{r.get('error') or '—'}")
+    u["range"] = (r.get("old") or base, new)
     u.update(old=(r.get("old") or u["old"])[:7], commits=r.get("commits") or [], files=r.get("files") or [], restart=bool(r.get("restart")))
     if u["restart"]:
         say("等服务端重启")
@@ -996,11 +1125,15 @@ def deploy(wait_min: float, *, notify: bool = True, tell_projects: list[str] | N
         raise Stop(f"平台操作还在做（{what}），等了 {wait_min:g} 分钟，没更新代码")
     # 2–3. 更新代码、重启
     pulled = clock()                          # 拉代码前的服务端时刻：此前标为已修复的问题报告，修复都在这次拉到的 main 上（#657）
+    deploy_ts = pulled + (SKEW_PAD if remote() else 0)  # 采集容差不能带入事件时间窗
     if remote():
         u = _update_remote(wait_min, checks)
     else:
         running = json.loads(me).get("commit") if code == 200 else None
+        offset = LOG.stat().st_size if LOG.exists() else 0
         u = _update_local(wait_min, checks, running or "")
+        if u["off"] is None:
+            u["off"] = offset
     files, restart = u["files"], u["restart"]
     wk_changed = D.has_worker(files)
     wk = wk_changed and restart
@@ -1051,16 +1184,12 @@ def deploy(wait_min: float, *, notify: bool = True, tell_projects: list[str] | N
     st = server_status() if remote() else None
     b = (st or {}).get("busy") if remote() else busy()
     checks.insert(0, (not b, "没有进行中的平台操作" if not b else f"平台操作在做：{b}"))
-    if remote() and st is None:
-        checks.append((False, "读不到服务端的部署状态，日志没核对"))
-    else:
-        tb = st.get("tracebacks") or [] if remote() else D.tracebacks(D.log_text(u["off"], LOG))
-        checks.append((not tb, ("服务日志重启以来" if restart else "服务日志最后一次启动以来") + ("没有 Traceback" if not tb else f"有 {len(tb)} 个 Traceback：" + "；".join(tb[:2]))))
     code, body = http("GET", "/overview.json")
     try:
         snap = json.loads(body) if code == 200 else None
     except ValueError:
         snap = None
+    checks.append(business_check(snap, u, st, deploy_ts))
     if snap is None:
         checks.append((False, f"读不到 /overview.json（{code or '连不上'}）"))
     else:
@@ -1077,6 +1206,8 @@ def deploy(wait_min: float, *, notify: bool = True, tell_projects: list[str] | N
     if todo:
         out.append("要你手做：" + "；".join(todo))
     fail = [t for ok, t in checks if ok is False]
+    if fail and restart and (hint := _rollback_hint(u)):
+        out.append(hint)
     tell_note = ""
     if not fail and notify and u["commits"] and D.should_notify(files):
         say("通知活跃实验会话")
