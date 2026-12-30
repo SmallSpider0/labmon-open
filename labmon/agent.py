@@ -127,7 +127,8 @@ def _parse_tokens(text: str) -> dict:
     except ValueError:
         return {"tokens": {}}
     toks = d.get("tokens") if isinstance(d, dict) and isinstance(d.get("tokens"), dict) else {}
-    return {"tokens": toks}
+    epochs = d.get("provider_epochs", {}) if isinstance(d, dict) else {}
+    return {"tokens": toks, "provider_epochs": epochs}
 
 
 def _read_tokens() -> dict:
@@ -2038,7 +2039,8 @@ def _provider_tok_summary(hkey: str, rec: dict) -> dict:
         "id": hkey[:12],
         "pool_id": rec.get("pool_id"),
         "owner": rec.get("owner"),
-        "provider_id": rec.get("provider_id"),
+        "provider_id": rec.get("provider_id") or hkey[:12],
+        "provider_epoch": int(rec.get("provider_epoch") or 0),
         "prefix": rec.get("prefix"),
         "label": rec.get("label") or "",
         "created_by": rec.get("created_by"),
@@ -2077,7 +2079,10 @@ def issue_provider_token(
         "version": None,
         "os": None,
     }
-    with _edit_tokens() as d:
+    # 注册计数和令牌同一次原子替换，撤销只删令牌。旧令牌和旧水位均属第 0 代。
+    with _provider_state_lock(_provider_state_file(pid)), _edit_tokens() as d:
+        epochs = d.setdefault("provider_epochs", {})
+        rec["provider_epoch"] = epochs[pid] = epochs.get(pid, 0) + 1
         old_n = 0
         keep: dict[str, Any] = {}
         for k, v in d["tokens"].items():
@@ -2109,23 +2114,19 @@ def revoke_provider_token(pool_id: str, by: str = "", *, token_hash: str | None 
     now = util.now() if t is None else float(t)
     pid, _ = _norm_provider_pool_id(pool_id)
     removed = False
-    with _edit_tokens() as d:
-        keep: dict[str, Any] = {}
-        for k, v in d["tokens"].items():
-            if isinstance(v, dict) and v.get("kind") == "colab_provider" and v.get("pool_id") == pid:
-                if token_hash is not None and k != token_hash:
-                    keep[k] = v
-                    continue
-                removed = True
-            else:
-                keep[k] = v
+    with _provider_state_lock(_provider_state_file(pid)):
+        with _edit_tokens() as d:
+            for key, rec in list(d["tokens"].items()):
+                if (isinstance(rec, dict) and rec.get("kind") == "colab_provider" and rec.get("pool_id") == pid
+                        and (token_hash is None or token_hash == key)):
+                    d.setdefault("provider_epochs", {}).setdefault(pid, rec.get("provider_epoch", 0))
+                    del d["tokens"][key]
+                    removed = True
         if removed:
-            d["tokens"] = keep
-    if removed:
-        clear_provider(pid)
-        if by:
-            log_events([{"kind": "account", "host": pid, "who": by,
-                         "msg": f"{by} 吊销了 Colab 池 {pid} 的供给侧令牌"}], now)
+            clear_provider(pid)
+    if removed and by:
+        log_events([{"kind": "account", "host": pid, "who": by,
+                     "msg": f"{by} 吊销了 Colab 池 {pid} 的供给侧令牌"}], now)
     return removed
 
 
@@ -2182,10 +2183,10 @@ _PROV_HUBS: dict[tuple[str, str], _ProviderChan] = {}
 _PROVIDER_STATE_LOCKS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 
 
-def _provider_state_lock(path: Path) -> threading.Lock:
+def _provider_state_lock(path: Path) -> threading.RLock:
     """只在取锁时共用登记表。持有者和等待者都退出后自动回收。"""
     with _PROV_HUB_LOCK:
-        return _PROVIDER_STATE_LOCKS.setdefault(path, threading.Lock())
+        return _PROVIDER_STATE_LOCKS.setdefault(path, threading.RLock())
 
 
 def _provider_slug(pool_id: str) -> str:
@@ -2769,6 +2770,21 @@ def provider_ack(
     }
 
 
+def provider_epoch(pid: str, provider_id: str, body: Mapping[str, Any]) -> int | None:
+    """只认鉴权身份对应的注册代次。请求只能回显，不能指定或抬高代次。"""
+    token = provider_token_info(pid)
+    if token is None:
+        if pid in _read_tokens().get("provider_epochs", {}):
+            return None
+        epoch = 0
+    else:
+        if token["provider_id"] != provider_id:
+            return None
+        epoch = token["provider_epoch"]
+    echo = body.get("provider_epoch", epoch)
+    return epoch if type(echo) is int and echo == epoch else None
+
+
 def provider_record_heartbeat(
     pool_id: str,
     body: Mapping[str, Any],
@@ -2839,7 +2855,15 @@ def provider_record_heartbeat(
 def _commit_provider_heartbeat(st_path, pid, provider_id, now, body, sessions, sessions_ok,
                                complete, has_ambiguous, count, capabilities):
     """在单池锁内复核水位并替换文件。清单和目录绑定已在锁外核对。"""
+    epoch = provider_epoch(pid, provider_id, body)
+    if epoch is None:
+        return {"stale_sample": True}
     prev = load_json_strict(st_path, {})
+    previous_epoch = int(prev.get("provider_epoch") or 0)
+    if epoch < previous_epoch:
+        return {"stale_sample": True}
+    if epoch > previous_epoch:
+        prev = {}
     prev_seq = int(prev.get("snapshot_seq") or 0)
     prev_seen_raw = prev.get("seen_samples")
     seen_samples = [str(x) for x in prev_seen_raw[-_PROVIDER_SEEN_SAMPLES_MAX:]] if isinstance(prev_seen_raw, list) else []
@@ -2916,6 +2940,7 @@ def _commit_provider_heartbeat(st_path, pid, provider_id, now, body, sessions, s
     rec: dict[str, Any] = {
         "pool_id": pid,
         "provider_id": str(provider_id),
+        "provider_epoch": epoch,
         "boot_id": raw_boot or prev_boot,
         "retired_boots": retired,
         "last_seen": last_seen,
@@ -2969,12 +2994,16 @@ def provider_status(pool_id: str, *, t: float | None = None, strict_read: bool =
     else:
         raw = load_json(st_path, None)
     tok = provider_token_info(pid)
+    if isinstance(raw, dict) and tok and (raw.get("provider_id") != tok["provider_id"]
+                                         or raw.get("provider_epoch", 0) != tok["provider_epoch"]):
+        raw = None
     if not isinstance(raw, dict):
         return {
             "pool_id": pid,
             "online": False,
             "configured": tok is not None,
             "token": tok,
+            "provider_epoch": tok["provider_epoch"] if tok else 0,
             "last_seen": None,
             "observed_at": None,
             "snapshot_seq": 0,
@@ -3004,6 +3033,7 @@ def provider_status(pool_id: str, *, t: float | None = None, strict_read: bool =
         "configured": tok is not None,
         "token": tok,
         "provider_id": raw.get("provider_id"),
+        "provider_epoch": int(raw.get("provider_epoch") or 0),
         "last_seen": last_seen,
         "observed_at": raw.get("observed_at"),
         "snapshot_seq": int(raw.get("snapshot_seq") or 0),
@@ -3012,6 +3042,7 @@ def provider_status(pool_id: str, *, t: float | None = None, strict_read: bool =
         "sample_id": raw.get("sample_id"),
         "sample_key": raw.get("sample_key"),
         "seen_samples": list(raw.get("seen_samples") or []),
+        "retired_boots": list(raw.get("retired_boots") or []),
         "has_sample_identity": bool(raw.get("has_sample_identity")),
         "age_s": round(health.age_s, 1) if health.age_s is not None else None,
         "version": raw.get("version"),

@@ -47,7 +47,7 @@ from .colab_pool.provider import launch_action
 from .colab_drive_setup import DriveSetup
 from .colab_pool.model import (
     COLAB_ACCEL_SPECS, SINGLE_SHAPE_ACCELS, _sessions_snapshot_trustworthy, adopted_binding,
-    session_conflict, session_index, session_key, stop_kind, unnamed_session_count, valid_endpoint, web_binding, web_session_key,
+    missing_identity, session_conflict, session_index, session_key, stop_kind, unnamed_session_count, valid_endpoint, web_binding, web_session_key,
 )
 from . import colab_drive as CD
 from . import colab_launch as CLN
@@ -743,13 +743,23 @@ class ProviderLocalState:
             return {k: dict(v) for k, v in self.data["managed_sessions"].items()
                     if not identities_only or _has_session_fields(v)}
 
-    def prune_managed_sessions(self, before, sessions):
-        """只清理完整心跳确认消失、且采样以来没有更新或在途操作的本地记录。"""
-        names = {str(s["name"]).strip() for s in sessions}
+    @staticmethod
+    def missing_sessions(before, sessions, generation, sample_id):
+        """同名或同端点仍在就保留。只发送身份摘要，不上传本地托管记录。"""
+        names = {s["name"] for s in sessions}
         endpoints = {s.get("endpoint") for s in sessions if s.get("endpoint")}
+        return {name: missing_identity(card, generation, card.get("missing_sample") or sample_id)
+                for name, card in before.items() if _has_session_fields(card)
+                and name not in names and card.get("endpoint") not in endpoints}
+
+    def prune_managed_sessions(self, before, body, confirmed):
+        """只在同代次第二次缺失且看板明确确认后清理。采样期间更新的记录留到下一轮。"""
+        missing = body["missing_sessions"]
         with self._lock:
+            if self.data["control_gen"] != body["control_gen"] or self.data["sample_seq"] != body["sample_seq"]:
+                return
             managed = self.data["managed_sessions"]
-            pending = set()
+            names, endpoints, pending = set(), set(), set()
             for field in ("inflight_ops", "pending_creates", "pending_acks"):
                 for op_id, rec in self.data[field].items():
                     pending.add(op_id)
@@ -758,11 +768,22 @@ class ProviderLocalState:
                         endpoints.add(rec["endpoint"])
             changed = False
             for name, card in before.items():
-                if managed.get(name) != card or name in names or card.get("endpoint") in endpoints:
+                if managed.get(name) != card:
                     continue
-                if card.get("origin_op_id") in pending or card.get("launch_op_id") in pending:
+                if name not in missing:
+                    if managed[name].pop("missing_sample", None):
+                        changed = True
                     continue
                 if card.get("sync_receipt") or card.get("slot_receipts"):
+                    continue
+                if not card.get("missing_sample"):
+                    managed[name]["missing_sample"] = body["sample_id"]
+                    changed = True
+                    continue
+                if not isinstance(confirmed, dict) or confirmed.get(name) != missing[name]:
+                    continue
+                if (name in names or card.get("endpoint") in endpoints
+                        or card.get("origin_op_id") in pending or card.get("launch_op_id") in pending):
                     continue
                 del managed[name]
                 changed = True
@@ -993,6 +1014,7 @@ class ColabHostDaemon:
         self.cli_version_check_s = max(60.0, float(cli_version_check_s))
         self.runner: CR.Runner = CC.transport if runner is None else runner
         self.transport = BoardTransport(urls, token, ca=ca, servers=servers, requester=requester)
+        self._provider_epoch: int | None = None
         self.state = ProviderLocalState(state_path or default_host_state_path(self.pool_id), self.pool_id)
         self.recovery = HG.RecoveryMonitor(self.transport.cancel_poll)
         self.inhibitor = HG.SleepInhibitor()
@@ -1300,7 +1322,7 @@ class ColabHostDaemon:
         incoming = payload or {}
         if any(rec.get("pool_id", self.pool_id) != self.pool_id for rec in (incoming, local)):
             return False
-        if session_conflict(local, incoming) or local.get("identity_conflict"):
+        if session_conflict(local, incoming) or local.get("identity_conflict") or local.get("missing_sample"):
             return False
         if _has_adoption(local, incoming):
             # 缓存只找回原键。首次操作须由本池指令携带收编证明，后续仍核对本机落盘的端点。
@@ -1696,17 +1718,10 @@ class ColabHostDaemon:
         self.auto_sync.reconcile(jobs if trusted else None, sessions, sent=sent, deferred=deferred)
 
     def send_heartbeat(
-        self,
-        *,
-        sessions: list[dict[str, Any]] | None = None,
-        sessions_ok: bool = True,
-        sessions_error: str | None = None,
-        include_usage: bool = False,
-        reconciling: bool = False,
-        check_update: bool = False,
-        sample_id: str | None = None,
-        sample_seq: int | None = None,
-        observed_at: float | None = None,
+        self, *,
+        sessions: list[dict[str, Any]] | None = None, sessions_ok: bool = True, sessions_error: str | None = None,
+        include_usage: bool = False, reconciling: bool = False, check_update: bool = False,
+        sample_id: str | None = None, sample_seq: int | None = None, observed_at: float | None = None,
         managed_before: dict[str, dict[str, Any]] | None = None,
         sync_receipts: list[dict[str, Any]] | None = None,
     ) -> tuple[int, dict[str, Any]]:
@@ -1720,24 +1735,21 @@ class ColabHostDaemon:
                 self._stats_wake.set()
         with self._hb_lock:
             check_update = check_update and self._update_idle(allow_unreconciled=True)
-            eff_ok = sessions_ok
-            eff_err = sessions_error
-            eff_sid = sample_id
-            eff_sseq = sample_seq
-            eff_obs = observed_at
+            eff_ok, eff_err = sessions_ok, sessions_error
+            eff_sid, eff_sseq, eff_obs = sample_id, sample_seq, observed_at
             pending_before = self.state.pending_creates()
             if sessions is None:
                 managed_before = self.state.managed_sessions()
                 raw_s, ls_err, _kind, eff_sid, eff_sseq, eff_obs = self._sample_sessions()
                 if ls_err is not None:
-                    eff_ok = False
-                    eff_err = ls_err
-                    sessions = []
+                    eff_ok, eff_err, sessions = False, ls_err, []
                 else:
                     eff_ok = True
                     sessions = self._enrich_sessions(raw_s)
             else:
                 if eff_sid is None or eff_sseq is None or eff_obs is None:
+                    if managed_before is None:
+                        managed_before = self.state.managed_sessions()
                     auto_sid, auto_sseq, auto_obs = self._next_sample_meta()
                     eff_sid = eff_sid or auto_sid
                     eff_sseq = auto_sseq if eff_sseq is None else eff_sseq
@@ -1752,30 +1764,27 @@ class ColabHostDaemon:
             pending_now = self.state.pending_creates()
             inflight.update(pending_now.keys() - pending_before.keys())
             body: dict[str, Any] = {
-                "version": HOST_VERSION,
-                "os": f"{PYPLAT.system().lower()}/{PYPLAT.machine().lower()}",
-                "host_label": socket.gethostname()[:60],
-                "boot_id": self._boot_id,
+                "version": HOST_VERSION, "os": f"{PYPLAT.system().lower()}/{PYPLAT.machine().lower()}",
+                "host_label": socket.gethostname()[:60], "boot_id": self._boot_id,
                 "reconciled": self.reconciled or reconciling,
                 "guard_version": 1, "recovery_gen": self.recovery.generation,
                 "guard_events": self.state.guard_events(),
-                "sessions_complete": bool(eff_ok and not ambiguous),
-                "control_gen": self.state.control_gen(),
+                "sessions_complete": bool(eff_ok and not ambiguous), "control_gen": self.state.control_gen(),
                 **self.sharing.report, "sync_protocol": 1, "isolation_protocol": 1,
                 "public_binding": self.sharing.public,
                 "owner_folder_id": self.sharing.runtime[1]["owner_id"] if self.sharing.runtime else None,
                 "sync_receipts": self.auto_sync.receipts() if sync_receipts is None else sync_receipts,
                 "drive_available": bool(self.drive_auth is not None or self.sharing.runtime is not None or CD.has_local_drive_auth()),
-                "inflight_ops": sorted(inflight),
-                "pending_create_ids": list(pending_now),
-                "sessions_ok": eff_ok,
-                "sessions_ambiguous": ambiguous,
+                "inflight_ops": sorted(inflight), "pending_create_ids": list(pending_now),
+                "sessions_ok": eff_ok, "sessions_ambiguous": ambiguous,
                 "unnamed_session_count": unnamed_session_count(sessions, self._session_cards()),
-                "sample_id": eff_sid,
-                "sample_seq": eff_sseq,
-                "observed_at": eff_obs,
+                "sample_id": eff_sid, "sample_seq": eff_sseq, "observed_at": eff_obs,
                 "sessions": sessions,
             }
+            body["missing_sessions"] = self.state.missing_sessions(
+                managed_before or {}, sessions, body["control_gen"], eff_sid) if body["sessions_complete"] else {}
+            if self._provider_epoch is not None:
+                body["provider_epoch"] = self._provider_epoch
             if self.sharing.runtime and (not self._targets_at or self.clock() - self._targets_at >= self.usage_sync_s):
                 body["want_drive_targets"] = True
             if eff_err:
@@ -1801,7 +1810,12 @@ class ColabHostDaemon:
             if not isinstance(resp, dict):
                 resp = {}
             if code == 200:
+                epoch = resp.get("provider_epoch")
+                if self._provider_epoch is not None and epoch is not None and epoch != self._provider_epoch:
+                    resp = {"stale_sample": True, "reconcile_accepted": False}
                 if not (resp.get("duplicate_sample") or resp.get("stale_sample")):
+                    if resp.get("ok") and type(epoch) is int:
+                        self._provider_epoch = epoch
                     if (resp.get("ok") and eff_ok and "web_bindings" in resp
                             and body["recovery_gen"] == self.recovery.generation):
                         recovered = resp["web_bindings"]
@@ -1816,7 +1830,7 @@ class ColabHostDaemon:
                         if resolved := resp.get("resolved_create_ids"):
                             self.state.clear_pending_ack(resolved=pending_now.keys() & resolved, now=self.clock())
                         if managed_before:
-                            self.state.prune_managed_sessions(managed_before, sessions)
+                            self.state.prune_managed_sessions(managed_before, body, resp.get("confirmed_gone"))
                         if resp.get("guard_bindings"):
                             self._restore_guard_bindings(resp["guard_bindings"], sessions)
                     self._publish_next(resp.get("public_assignment"))
@@ -1897,20 +1911,18 @@ class ColabHostDaemon:
                 self._deliver_ack(op_id, ack_body, record_completed=done, keep_inflight=keep)
                 reconciled_ops.append(ack_body)
             elif op == "stop":
-                endpoint = rec.get("endpoint") or self.state.managed_sessions().get(sname, {}).get("endpoint")
-                if sname not in by_name and not has_amb and not any(endpoint and s.get("endpoint") == endpoint for s in sessions):
-                    self.state.drop_managed_session(sname)
-                    ack_body = {
-                        "op_id": op_id, "op": "stop", "ok": True, "confirmed": True, "reconciled": True,
-                        "session_name": sname, "host_id": rec.get("host_id"), "instance_id": rec.get("instance_id"),
-                    }
-                elif not self._is_owned_locally(sname, rec):
+                if (sname not in by_name and sname not in managed_before
+                        and not any(rec.get("endpoint") and row.get("endpoint") == rec["endpoint"] for row in sessions)):
+                    # 已清理本地身份、只差补发停卡回执。
+                    ack_body = dict(op_id=op_id, op="stop", reconciled=True, ok=True, confirmed=True,
+                                    session_name=sname, host_id=rec.get("host_id"), instance_id=rec.get("instance_id"))
+                elif sname in by_name and not self._is_owned_locally(sname, rec):
                     ack_body = {
                         "op_id": op_id, "op": "stop", "ok": False, "confirmed": False, "reconciled": True,
                         "session_name": sname, "error_kind": "forbidden", "error": "拒绝停止非托管且未收编的个人手工会话",
                     }
-                elif stop_kind(rec) != "manual":
-                    # 重启前的自动决定已过时。回执结清本地指令，保留受管身份，由看板重新核对。
+                elif sname not in by_name or stop_kind(rec) != "manual":
+                    # 重启前可能还未执行停卡。单次缺失和旧自动决定都须由看板重新核对。
                     ack_body = dict(op_id=op_id, op="stop", reconciled=True, ok=False, confirmed=False,
                                     session_name=sname, host_id=rec.get("host_id"), instance_id=rec.get("instance_id"),
                                     error_kind="stop_revalidate")
@@ -1933,26 +1945,17 @@ class ColabHostDaemon:
         hb_sid, hb_sseq, hb_obs = init_sid, init_sseq, init_obs
         if mutated_sessions:
             # 清单 3（P1-V10）：对账期间若执行过停卡等变更，必须重新采样最新会话快照，绝不将停卡前旧快照发给服务端复活已停会话
-            fresh_s, fresh_err, _fresh_kind, fresh_sid, fresh_sseq, fresh_obs = self._sample_sessions()
-            hb_sid, hb_sseq, hb_obs = fresh_sid, fresh_sseq, fresh_obs
+            fresh_s, fresh_err, _fresh_kind, hb_sid, hb_sseq, hb_obs = self._sample_sessions()
             if fresh_err is None:
-                hb_sessions = fresh_s
-                sessions = fresh_s
+                hb_sessions = sessions = fresh_s
             else:
-                hb_sessions = []
-                hb_ok = False
-                hb_err = fresh_err
+                hb_sessions, hb_ok, hb_err = [], False, fresh_err
                 _host_log(f"reconcile 停卡后复核失败 error_kind={_fresh_kind}，{fresh_err}")
         sent = self.auto_sync.receipts()
         code, response = self.send_heartbeat(
-            sessions=hb_sessions, reconciling=True, sync_receipts=sent,
-            managed_before=managed_before,
-            sessions_ok=hb_ok,
-            sessions_error=hb_err,
-            include_usage=True,
-            sample_id=hb_sid,
-            sample_seq=hb_sseq,
-            observed_at=hb_obs,
+            sessions=hb_sessions, reconciling=True, sync_receipts=sent, managed_before=managed_before,
+            sessions_ok=hb_ok, sessions_error=hb_err, include_usage=True,
+            sample_id=hb_sid, sample_seq=hb_sseq, observed_at=hb_obs,
         )
         blocked = []
         if code != 200 or not response.get("ok"):
@@ -2380,7 +2383,6 @@ class ColabHostDaemon:
             if not self._is_owned_locally(sname, payload):
                 return failed("forbidden")
             endpoint = local.get("endpoint") or payload.get("endpoint")
-
             attach_by = local.get("attach_by") or payload.get("attach_by") or "name"
 
             def check_session():
@@ -2406,6 +2408,9 @@ class ColabHostDaemon:
                 return None
 
             if result := check_session():
+                if local and result.get("confirmed"):
+                    # 尚未下发停卡时，首份列表漏行不能当作终态。再次查到原卡就交回看板复核。
+                    return check_session() or failed("stop_revalidate")
                 return result
             if generation is None and self._stop_needs_review(payload):
                 return failed("stop_revalidate")
@@ -2820,8 +2825,7 @@ class ColabHostDaemon:
                 "op_id": op_id, "op": "keepalive", "ok": False, "alive": None,
                 "status": "probe_error", "session_name": sname,
                 "error": "缺少有效远端 Agent PID，跳过保活探测（绝不以 PID 1 判活）",
-                "error_kind": "missing_remote_pid",
-                **id_fields,
+                "error_kind": "missing_remote_pid", **id_fields,
             }
         check: dict[str, Any] = {"pid": valid_pid, "starttime": starttime or local.get("remote_starttime")}
         try:
@@ -2830,12 +2834,8 @@ class ColabHostDaemon:
                                                    colab_auth=self.colab_auth, wait=self.sleep)
                 cards = self._session_cards()
                 indexed = None if err else session_index(live, cards)
-                if indexed is None:
-                    raise CR.ProbeError("保活端点待核对", "probe_error")
-                if sname not in indexed:
-                    if self._verify_reclaimed_via_sessions(sname, local["endpoint"], sessions=live):
-                        return dict(op_id=op_id, op="keepalive", ok=False, alive=False, status="reclaimed",
-                                    error_kind="reclaimed", session_name=sname, **id_fields)
+                if indexed is None or sname not in indexed:
+                    # 单次缺失交给心跳确认。
                     raise CR.ProbeError("保活端点待核对", "probe_error")
                 if indexed[sname]["name"] == "?":
                     self._remember_endpoint(sname, local["endpoint"], cards)
@@ -2852,8 +2852,7 @@ class ColabHostDaemon:
             if kind == "reclaimed":
                 return {
                     "op_id": op_id, "op": "keepalive", "ok": False, "alive": False,
-                    "status": "reclaimed", "session_name": sname, "error": str(exc), "error_kind": "reclaimed",
-                    **id_fields,
+                    "status": "reclaimed", "session_name": sname, "error": str(exc), "error_kind": "reclaimed", **id_fields,
                 }
             # 网络/代理/API 探测瞬断：明确标 probe_error 且 alive=None，严禁误报死亡停掉训练实例（P0-N03）
             return {
@@ -2865,8 +2864,7 @@ class ColabHostDaemon:
         is_alive = bool(res.get("alive"))
         return {
             "op_id": op_id, "op": "keepalive", "ok": True, "alive": is_alive,
-            "status": "alive" if is_alive else "process_dead", "session_name": sname,
-            **id_fields,
+            "status": "alive" if is_alive else "process_dead", "session_name": sname, **id_fields,
         }
 
     def keepalive_due_sessions(self) -> list[dict[str, Any]]:

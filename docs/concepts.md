@@ -237,7 +237,7 @@
 | 225 | 本机 Colab CLI 子进程 | `colab_cli.py`、`colab_relay.build_colab_argv` | [→](concepts/colab.md#c225) |
 | 226 | Colab 纯 Python Google Drive OAuth 与本机授权生命周期 | `drive_oauth.save_local_token` / `commit_local_refresh` / `clear_local_token`、`colab_drive.DriveAuthProvider`、`colab_drive_setup.DriveSetup`、`colab_drive_sync.py` | [→](concepts/colab.md#c226) |
 | 227 | 统一 Colab 池模型 | `colab_pool/`、`ephemeral._subscription_cycle`、`store.py`、`storage.js:ephEndedMeta` | [→](concepts/colab.md#c227) |
-| 228 | Colab 池自动抢卡、心跳按池提交、会话身份与操作授权 | `agent.provider_record_heartbeat`、`colab_pool.provider._sample_order`、`colab_cli.new_refused`、`labmon_agent._win_task_error`、`colab_host.ProviderLocalState`、`colab_host._has_session_fields`、`ColabHostDaemon._is_owned_locally`、`colab_pool/model.py`（`normalize_colab_targets`、`COLAB_ACCEL_SPECS`、`session_key`、`session_index`、`anonymous_baseline`、`conflicting_anonymous_sessions`、`is_pool_owned_session`、`session_changes_blocked`）、`grab.py`、`sessions.py`、`store.launch_reserved` | [→](concepts/colab.md#c228) |
+| 228 | Colab 抢卡、供给代次、心跳与会话授权 | `agent.provider_record_heartbeat`、`colab_pool.provider._sample_order`、`colab_cli.new_refused`、`labmon_agent._win_task_error`、`colab_host.ProviderLocalState`、`colab_host._has_session_fields`、`ColabHostDaemon._is_owned_locally`、`colab_pool/model.py`（`normalize_colab_targets`、`COLAB_ACCEL_SPECS`、`session_key`、`session_index`、`missing_identity`、`anonymous_baseline`、`conflicting_anonymous_sessions`、`is_pool_owned_session`、`session_changes_blocked`）、`grab.py`、`sessions.confirm_missing_sessions`、`store.launch_reserved` | [→](concepts/colab.md#c228) |
 | 229 | Colab 池互信热卡连续复用 | `colab_pool/leases.py` / `attempts.py` / `guard.recover_idle_holds_in_tx` | [→](concepts/colab.md#c229) |
 | 230 | Colab 池成员权重、公平选单 | `colab_pool/schedule.py` / `pools.py` | [→](concepts/colab.md#c230) |
 | 231 | Colab 池并发探测 | `colab_cli.classify_error`、`colab_pool/grab.py`、`grab_policy.py`、`grab_history.py` | [→](concepts/colab.md#c231) |
@@ -273,7 +273,7 @@
 
 - 旧 `usage.jsonl` 缺 `pool` 时，`Worker.hist_share` 池内仅接纳当前成员机近 7 天缺键行，池外仍接纳。旧写端退出满 7 天后可删。旧同伴快照缺 `share.pool` 按主机范围判，升级并过期后可删。
 
-- 旧供给端在开卡成功后先记 `origin_op_id`，再查端点。`ProviderLocalState._load` 将仍在途的同一操作的无端点记录还原为 `cli_succeeded`，等完整列表确权。旧申请全部结清且备份过期后可删此分支。
+- 旧供给端无端点的在途创建由 `ProviderLocalState._load` 恢复 `cli_succeeded`，待完整列表确权。旧令牌属第 0 代，旧守护疑似缺卡暂缓确认。旧申请、令牌、守护及备份退出后可删。
 
 - 旧 `wait.dt` 是相对末时刻的秒偏移。`store._wait_parts` 还原旧点，`page_js/timeline_model.js` 的 `evMaxWaitDt` / `waitHitsIn` 按偏移索引和精确裁剪。旧写端退出、存量数据滚过 30 天且备份恢复窗口关闭后可删这三处偏移分支。
 

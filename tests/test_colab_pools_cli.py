@@ -209,7 +209,7 @@ class ColabPoolsCliIntegrationTest(MediumTest):
             {"balance": 95.5, "rate": 2.0, "active": 1, "updated": T0, "subscription": {"grant_day": 15, "monthly_cu": 500}},
             t=T0,
         )
-        AG.issue_provider_token("colab:alice", "alice", t=T0)
+        fixtures.issue_test_provider("colab:alice", "alice", t=T0, provider_id="prov-a")
         AG.provider_record_heartbeat(
             "colab:alice",
             {"sessions": [], "sessions_ok": True, "reconciled": True, "boot_id": "boot-a"},

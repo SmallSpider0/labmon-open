@@ -143,15 +143,18 @@ class HostTest(MediumTest):
         cmd = dict(op="stop", op_id="s", payload=dict(session_name=name, release_kind="manual"))
         live = [dict(name=name, endpoint="ep")]
         failed = ([], "暂时不可用", "transient")
+        missing = ([], None, None)
         with patch.object(daemon, "send_heartbeat", return_value=(200, {})), \
-                patch.object(host, "list_colab_sessions", side_effect=[(live, None, None), failed, failed, ([], None, None)]), \
+                patch.object(host, "list_colab_sessions", side_effect=[(live, None, None), failed, failed, missing, missing]) as probe, \
                 patch.object(daemon, "_sample_sessions", return_value=(live, None, "", "sample", 1, 1)), \
                 patch.object(cli, "colab", return_value=(0, "", "")) as stop:
             self.assertEqual(daemon.handle_command(cmd)["status"], "probe_error")
             daemon.reconcile_on_startup()
             self.assertIsNone(daemon.state.completed_result("s"))
             self.assertEqual(daemon.state.get_inflight("s")["release_kind"], "manual")
+            probe.reset_mock()
             self.assertTrue(daemon.handle_command(cmd)["confirmed"])
+            self.assertEqual(probe.call_count, 2)
             self.assertIsNone(daemon.state.get_inflight("s"))
             stop.assert_called_once()
 

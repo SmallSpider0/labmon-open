@@ -1260,6 +1260,15 @@ def colab_kernel(argv, timeout, stdin_text=None):
     return r.returncode, r.stdout, r.stderr
 
 
+def issue_test_provider(pid, owner, *, t, provider_id="p1"):
+    """离线脚本使用固定供给身份，令牌仍走真实签发和持久化。"""
+    from labmon import agent
+    token, _ = agent.issue_provider_token(pid, owner, t=t)
+    with agent._edit_tokens() as state:
+        state["tokens"][agent._h(token)]["provider_id"] = provider_id
+    return token
+
+
 def join_colab_pool(pid, name, *, who, t=None):
     """通过邀请和本人确认建立正式资格。"""
     from labmon import colabpool

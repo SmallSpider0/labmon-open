@@ -27,11 +27,11 @@ from .model import (
     _pool_effective_targets, queued_targets,
     GRAB_503_COOL_S, GRAB_LAUNCH_GRACE_S, GRAB_TRANSIENT_TIER_COOL_S, GRAB_TRANSIENT_TIER_FAIL_THRESHOLD,
     _ACCEL_CANON, _clear_tier_transient_streak, _has_provider_baseline, _is_sample_after_provider_baseline,
-    _is_sample_before_provider_baseline, _mapping_or_empty, _mark_session_stopped_in_tx, _mem_watermark, _new_host_id_for_session,
+    _is_sample_before_provider_baseline, _mapping_or_empty, _mark_session_stopped_in_tx, _new_host_id_for_session,
     _norm_provider_baseline, _persisted_provider_watermark, _queue_cancel_in_tx, _queue_cleanup_in_tx,
-    _record_processed_op, _record_session_cap, _same_sample_stream, _update_mem_watermark, colab_tier_key,
+    _record_processed_op, _record_session_cap, _update_mem_watermark, colab_tier_key,
     conflicting_anonymous_sessions, manual_endpoint_short,
-    session_key, session_index, unnamed_session_count, valid_endpoint, is_managed_session_name, is_pool_owned_session, next_colab_check_at, task_targets,
+    missing_identity, session_key, session_index, unnamed_session_count, valid_endpoint, is_managed_session_name, is_pool_owned_session, next_colab_check_at, task_targets,
 )
 from .guard import (
     CHANNEL_HOLDS, _card_matches_pool_lease_identity, _occupied_identities, _online_pool_agent_host, _vm_stopping,
@@ -74,6 +74,9 @@ def _merge_live_sessions(
         if not sname or sname == "?":
             continue
         seen_names.add(sname)
+        # 列表回执也能中断连续缺失，即使本地记录已没有对应热卡。
+        if grab.get("missing_sessions", {}).pop(sname, None):
+            changed = True
         owned = is_pool_owned_session(sname, grab, pool_id=pid)
         acc = _ACCEL_CANON.get(str(s.get("accel") or "CPU").strip().lower(), str(s.get("accel") or "CPU"))
         hm = bool(s.get("high_mem"))
@@ -96,6 +99,7 @@ def _merge_live_sessions(
         cur = warm.get(sname)
         if isinstance(cur, dict):
             if cur.get("missing_count") or cur.get("missing_since") is not None:
+                cur.pop("missing_identity", None)
                 cur.pop("missing_count", None)
                 cur.pop("missing_since", None)
                 changed = True
@@ -125,6 +129,7 @@ def _collect_missing_cards(
     seen_names: set[str],
     adopted_map: dict[str, Any],
     gone_cards: list[dict[str, Any]],
+    provider_epoch: int,
 ) -> bool:
     """只处理可信的新快照。释放中要求严格晚于停卡基线，其余会话等缺失确认。"""
     changed = False
@@ -137,7 +142,7 @@ def _collect_missing_cards(
         # 按供给侧同源基线判断快照是否早于热卡诞生（绝不拿 observed_at 与看板 created_at 跨机比较）
         c_born_base = c.get("created_prov_base")
         if isinstance(c_born_base, Mapping) and _is_sample_before_provider_baseline(
-            c_born_base,
+            c_born_base, provider_epoch=provider_epoch,
             boot_id=sample.boot_id,
             sample_seq=sample.sample_seq,
             observed_at=sample.observed_at,
@@ -148,7 +153,7 @@ def _collect_missing_cards(
             rel_base = c.get("release_prov_base") if isinstance(c.get("release_prov_base"), Mapping) else None
             if _has_provider_baseline(rel_base):
                 if not _is_sample_after_provider_baseline(
-                    rel_base,
+                    rel_base, provider_epoch=provider_epoch,
                     boot_id=sample.boot_id,
                     sample_seq=sample.sample_seq,
                     observed_at=sample.observed_at,
@@ -156,12 +161,10 @@ def _collect_missing_cards(
                 ):
                     continue
         else:
-            mc = int(c.get("missing_count") or 0) + 1
-            c["missing_count"] = mc
-            if c.get("missing_since") is None:
-                c["missing_since"] = round(now, 3)
-            changed = True
-            if not (mc >= 2 or (now - float(c["missing_since"])) >= 60.0):
+            identity = missing_identity(c, provider_epoch)
+            if not c.get("missing_count") or c.get("missing_identity") != identity:
+                c.update(missing_count=1, missing_since=round(now, 3), missing_identity=identity)
+                changed = True
                 continue
         popped = warm.pop(gone, None)
         adopted_map.pop(gone, None)
@@ -173,6 +176,27 @@ def _collect_missing_cards(
     return changed
 
 
+def confirm_missing_sessions(grab, heartbeat, requested):
+    """只确认连续两份已接受清单都缺失的原身份。热卡未结案时不发，丢回包时可再发。"""
+    live = session_index(heartbeat["sessions"], grab["warm_cards"])
+    if live is None:
+        return {}, False
+    previous = grab["missing_sessions"]
+    pending = {}
+    if isinstance(requested, dict):
+        for name, proof in requested.items():
+            if (isinstance(name, str) and 0 < len(name) <= 80 and name not in live
+                    and isinstance(proof, str) and len(proof) == 64):
+                # 列表回执可能比新注册的首帧心跳更早推进水位，证据单独记代次。
+                pending[name] = {"provider_epoch": heartbeat["provider_epoch"], "proof": proof}
+                if len(pending) == 64:
+                    break
+    confirmed = {name: evidence["proof"] for name, evidence in pending.items()
+                 if name not in grab["warm_cards"] and previous.get(name) == evidence}
+    grab["missing_sessions"] = pending
+    return confirmed, pending != previous
+
+
 def _sync_warm_cards_from_sessions(
     grab: dict[str, Any],
     sessions: Sequence[Mapping[str, Any]],
@@ -181,6 +205,7 @@ def _sync_warm_cards_from_sessions(
     pid: str | None = None,
     sessions_ok: bool = True,
     sessions_ambiguous: bool = False,
+    provider_epoch: int | None = None,
     snapshot_seq: int | None = None,
     sample_key: str | None = None,
     sample_seq: int | None = None,
@@ -195,31 +220,17 @@ def _sync_warm_cards_from_sessions(
 ) -> tuple[list[dict[str, Any]], bool, list[dict[str, Any]]]:
     """根据 Provider 上报的真实 sessions 列表同步 warm_cards（铁律 1 零旁路守门 + 供给侧同源因果 + 稳定在线零 SQLite 写盘，P0-Q01/P0-Q03/P1-2/P2-V01）：
     - 仅带有效 sample_id + observed_at 且不早于单调水位线的新采样才允许累计 missing_count 或删除 releasing 卡；
-    - releasing 热卡、新建热卡诞生界与 recently_stopped 墓碑全部采用供给侧同源基线 (boot_id, sample_seq, observed_at)，绝不与看板墙钟跨机比较；
+    - releasing 热卡、新建热卡诞生界与 recently_stopped 墓碑全部采用供给侧同源基线 (provider_epoch, boot_id, sample_seq, observed_at)，绝不与看板墙钟跨机比较；
     - 稳定在线心跳无卡片变化时仅更新进程内水位线缓存，绝不强制写库。"""
     if not sessions_ok:
         return [], False, []
-    mem = _mem_watermark(pid)
     prov_wm = _persisted_provider_watermark(pid)
+    if provider_epoch is None:
+        provider_epoch = int(prov_wm.get("provider_epoch", grab.get("provider_epoch")) or 0)
     skey = str(sample_key or "").strip()
-    prov_is_self = bool(prov_wm and prov_wm.get("sample_key") and str(prov_wm["sample_key"]) == skey)
-    last_seq = max(int(grab.get("last_consumed_snapshot_seq") or 0), int(mem.get("last_consumed_snapshot_seq") or 0))
-    if snapshot_seq is not None and snapshot_seq > 0 and snapshot_seq <= last_seq:
-        return [], False, []
-    eff_has_id = bool(skey and observed_at is not None) if has_sample_identity is None else bool(has_sample_identity and skey and observed_at is not None)
-    consumed = grab.setdefault("consumed_samples", [])
-    if skey and (skey in consumed or (not prov_is_self and skey in (prov_wm.get("seen_samples") or []))):
-        return [], False, []
-    # 迟于同流三源单调水位线的旧采样（仅在同一 provider_id+boot_id 会话流内比 observed_at，跨重启换 boot_id 允许新时钟流）
-    wm_sources_s = (grab, mem) if prov_is_self else (grab, mem, prov_wm)
-    last_obs = max(
-        (float(src.get("last_observed_at") or 0.0) for src in wm_sources_s if _same_sample_stream(src, provider_id, boot_id)),
-        default=0.0,
-    )
-    is_stale_obs = bool(observed_at is not None and last_obs > 0.0 and float(observed_at) < last_obs)
-    if is_stale_obs:
-        return [], False, []
+    eff_has_id = bool(has_sample_identity is not False and skey and observed_at is not None)
     cur_sample_base = _norm_provider_baseline({
+        "provider_epoch": provider_epoch,
         "boot_id": boot_id,
         "sample_seq": sample_seq,
         "observed_at": observed_at,
@@ -235,12 +246,15 @@ def _sync_warm_cards_from_sessions(
         sessions=sessions,
         sessions_ambiguous=sessions_ambiguous,
         sample_key=skey or None,
+        snapshot_seq=snapshot_seq, provider_epoch=provider_epoch, prov_wm=prov_wm,
         sample_seq=sample_seq,
         provider_id=provider_id,
         boot_id=boot_id,
         observed_at=observed_at,
         has_sample_identity=eff_has_id,
     )
+    if not fresh_dest and _dest_why != "ambiguous_orphan_sessions":
+        return [], False, []
     # 有在途操作和未认领端点时，只允许新采样确认原卡仍在线，不据此补身份或推断消失。
     visible = warm if fresh_dest else {}
     if _dest_why == "ambiguous_orphan_sessions" and unnamed_session_count(sessions, warm):
@@ -255,7 +269,7 @@ def _sync_warm_cards_from_sessions(
         elif conn is not None and orphan_context and pid and from_reconciled:
             inflight, events = orphan_context
             changed |= _reconcile_orphans(conn, pid, grab, sessions, sample, now, inflight, events)
-        if _collect_missing_cards(sample, pid, grab, now, warm, seen_names, adopted_map, gone_cards):
+        if _collect_missing_cards(sample, pid, grab, now, warm, seen_names, adopted_map, gone_cards, provider_epoch):
             changed = True
             if conn is not None:
                 from .sync import record_lost
@@ -267,7 +281,7 @@ def _sync_warm_cards_from_sessions(
             _advance_sample_watermark_in_tx(
                 grab,
                 pid=pid,
-                snapshot_seq=snapshot_seq,
+                provider_epoch=provider_epoch, snapshot_seq=snapshot_seq,
                 sample_key=skey or None,
                 sample_seq=sample_seq,
                 provider_id=provider_id,
@@ -278,7 +292,7 @@ def _sync_warm_cards_from_sessions(
         else:
             _update_mem_watermark(
                 pid,
-                snapshot_seq=snapshot_seq,
+                provider_epoch=provider_epoch, snapshot_seq=snapshot_seq,
                 observed_at=observed_at,
                 sample_seq=sample_seq,
                 provider_id=provider_id,
@@ -995,6 +1009,7 @@ def _reconcile_task_with_sessions_in_tx(
     *,
     sessions_ok: bool = True,
     sessions_ambiguous: bool = False,
+    provider_epoch: int = 0,
     reconcile_op_id: str | None = None,
     attempt_op_id: str | None = None,
     inflight_ops: frozenset[str] | set[str] = frozenset(),
@@ -1025,7 +1040,7 @@ def _reconcile_task_with_sessions_in_tx(
 
     fresh_ok, fresh_why = _sample_fresh_for_destructive(
         grab, pid=pid, sessions_ok=sessions_ok, sessions=sessions, sessions_ambiguous=sessions_ambiguous,
-        sample_key=sample_key, sample_seq=sample_seq, provider_id=provider_id, boot_id=boot_id,
+        sample_key=sample_key, sample_seq=sample_seq, provider_id=provider_id, boot_id=boot_id, provider_epoch=provider_epoch,
         observed_at=observed_at, has_sample_identity=has_sample_identity,
     )
     found = next(
@@ -1043,7 +1058,7 @@ def _reconcile_task_with_sessions_in_tx(
                 accel=_ACCEL_CANON.get(str(found.get("accel") or "").strip().lower()))
         acc = _ACCEL_CANON.get(str(found.get("accel") or "CPU").strip().lower(), str(found.get("accel") or "CPU"))
         hm = bool(found.get("high_mem"))
-        cur_base = _norm_provider_baseline({"boot_id": boot_id, "sample_seq": sample_seq, "observed_at": observed_at})
+        cur_base = _norm_provider_baseline({"provider_epoch": provider_epoch, "boot_id": boot_id, "sample_seq": sample_seq, "observed_at": observed_at})
         card_init: dict[str, Any] = {
             "session_name": sname,
             "host_id": _new_host_id_for_session(sname),
@@ -1085,7 +1100,7 @@ def _reconcile_task_with_sessions_in_tx(
     )
     if has_base:
         if not _is_sample_after_provider_baseline(
-            prov_base,
+            prov_base, provider_epoch=provider_epoch,
             boot_id=boot_id,
             sample_seq=sample_seq,
             observed_at=observed_at,
@@ -1218,7 +1233,7 @@ def _reconcile_orphans(conn, pid, grab, sessions, sample, now, inflight, events)
         if last.get("identity") != identity:
             current[name] = {"identity": identity, "since": now, "base": sample.baseline}
         elif now - last["since"] < 60 or not _is_sample_after_provider_baseline(
-                last["base"], boot_id=sample.boot_id, sample_seq=sample.sample_seq,
+                last["base"], provider_epoch=sample.baseline["provider_epoch"], boot_id=sample.boot_id, sample_seq=sample.sample_seq,
                 observed_at=sample.observed_at, reconciled=sample.reconciled):
             current[name] = last
         else:

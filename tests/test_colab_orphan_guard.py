@@ -41,7 +41,7 @@ class OrphanTest(MediumTest):
         self.entry = dict(name=self.name, origin_op_id="new-1", local_busy=False, endpoint="ep-a")
 
     def sample(self, time, **changes):
-        base = dict(boot_id="boot", sample_seq=time + 1, observed_at=T0 + time)
+        base = model._norm_provider_baseline(dict(boot_id="boot", sample_seq=time + 1, observed_at=T0 + time))
         sample = sessions._SessionSample("boot", time + 1, T0 + time, True, True, base)
         with store.colab_write_tx("模拟会话复核") as conn:
             sessions._reconcile_orphans(conn, self.pid, self.grab, [dict(self.entry, **changes)], sample, T0 + time, (), [])

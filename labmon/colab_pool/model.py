@@ -107,9 +107,8 @@ def _persisted_provider_watermark(pid: str | None) -> dict[str, Any]:
     raw_obs = st.get("observed_at")
     obs = float(raw_obs) if isinstance(raw_obs, (int, float)) and not isinstance(raw_obs, bool) and float(raw_obs) > 0 else 0.0
     sseq = int(st.get("sample_seq") or 0)
-    if obs <= 0.0 and sseq <= 0:
-        return {}
     return {
+        "provider_epoch": int(st.get("provider_epoch") or 0),
         "last_consumed_snapshot_seq": int(st.get("snapshot_seq") or 0),
         "last_observed_at": obs,
         "last_sample_seq": sseq,
@@ -117,21 +116,22 @@ def _persisted_provider_watermark(pid: str | None) -> dict[str, Any]:
         "last_sample_boot": str(st.get("boot_id") or "").strip() or None,
         "sample_key": str(st.get("sample_key") or "").strip() or None,
         "seen_samples": list(st.get("seen_samples") or []),
+        "retired_boots": list(st.get("retired_boots") or []),
     }
 
 
 def _norm_provider_baseline(raw: object) -> dict[str, Any]:
-    """归一化供给侧同源逻辑基线 {boot_id, sample_seq, observed_at}（绝不混入看板墙钟，P1-2）。"""
+    """归一化供给侧同源逻辑基线 {provider_epoch, boot_id, sample_seq, observed_at}（绝不混入看板墙钟，P1-2）。"""
     if isinstance(raw, Mapping):
         bid = str(raw.get("boot_id") or "").strip()[:40] or None
         raw_seq = raw.get("sample_seq")
         sseq = int(raw_seq) if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq > 0 else 0
         raw_obs = raw.get("observed_at")
         obs = round(float(raw_obs), 6) if isinstance(raw_obs, (int, float)) and not isinstance(raw_obs, bool) and float(raw_obs) > 0 else 0.0
-        return {"boot_id": bid, "sample_seq": sseq, "observed_at": obs}
+        return {"provider_epoch": int(raw.get("provider_epoch") or 0), "boot_id": bid, "sample_seq": sseq, "observed_at": obs}
     if isinstance(raw, (int, float)) and not isinstance(raw, bool) and float(raw) > 0:
-        return {"boot_id": None, "sample_seq": 0, "observed_at": round(float(raw), 6)}
-    return {"boot_id": None, "sample_seq": 0, "observed_at": 0.0}
+        return {"provider_epoch": 0, "boot_id": None, "sample_seq": 0, "observed_at": round(float(raw), 6)}
+    return {"provider_epoch": 0, "boot_id": None, "sample_seq": 0, "observed_at": 0.0}
 
 
 def _has_provider_baseline(base: Mapping[str, Any] | None) -> bool:
@@ -149,9 +149,12 @@ def _merge_provider_baseline(prev: object, nxt: object) -> dict[str, Any]:
         return a
     if not a_has:
         return b
+    if a["provider_epoch"] != b["provider_epoch"]:
+        return max((a, b), key=lambda row: row["provider_epoch"])
     if a["boot_id"] and b["boot_id"] and a["boot_id"] != b["boot_id"]:
         return b
     return {
+        "provider_epoch": b["provider_epoch"],
         "boot_id": b["boot_id"] or a["boot_id"],
         "sample_seq": max(int(a["sample_seq"]), int(b["sample_seq"])),
         "observed_at": round(max(float(a["observed_at"]), float(b["observed_at"])), 6),
@@ -159,28 +162,25 @@ def _merge_provider_baseline(prev: object, nxt: object) -> dict[str, Any]:
 
 
 def _provider_sample_baseline(
-    pid: str | None,
-    grab: Mapping[str, Any],
-    *,
-    boot_id: str | None = None,
-    sample_seq: int | None = None,
-    observed_at: float | None = None,
+    pid: str | None, grab: Mapping[str, Any], *,
+    boot_id: str | None = None, sample_seq: int | None = None, observed_at: float | None = None,
 ) -> dict[str, Any]:
     """汇总当前已知的供给侧同源基线（仅取供给侧自身汇报过的 boot_id / sample_seq / observed_at，零看板墙钟）。"""
     base = _norm_provider_baseline(None)
-    for src in (grab, _mem_watermark(pid), _persisted_provider_watermark(pid)):
-        if not isinstance(src, Mapping):
+    sources = (grab, _mem_watermark(pid), _persisted_provider_watermark(pid))
+    epoch = max(int(src.get("provider_epoch") or 0) for src in sources)
+    for src in sources:
+        if int(src.get("provider_epoch") or 0) != epoch:
             continue
         sb = {
+            "provider_epoch": epoch,
             "boot_id": str(src.get("last_sample_boot") or "").strip()[:40] or None,
             "sample_seq": int(src.get("last_sample_seq") or 0),
             "observed_at": float(src.get("last_observed_at") or 0.0),
         }
         base = _merge_provider_baseline(base, sb)
     explicit = _norm_provider_baseline({
-        "boot_id": boot_id,
-        "sample_seq": sample_seq,
-        "observed_at": observed_at,
+        "provider_epoch": epoch, "boot_id": boot_id, "sample_seq": sample_seq, "observed_at": observed_at,
     })
     return _merge_provider_baseline(base, explicit)
 
@@ -193,8 +193,7 @@ def _ack_provider_baseline(pid: str | None, grab: Mapping[str, Any], body: Mappi
     raw_seq = body.get("provider_sample_seq") if "provider_sample_seq" in body else body.get("sample_seq")
     raw_obs = body.get("provider_observed_at") if "provider_observed_at" in body else body.get("observed_at")
     return _provider_sample_baseline(
-        pid,
-        grab,
+        pid, grab,
         boot_id=str(raw_bid).strip()[:40] if isinstance(raw_bid, str) and raw_bid.strip() else None,
         sample_seq=int(raw_seq) if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq > 0 else None,
         observed_at=float(raw_obs) if isinstance(raw_obs, (int, float)) and not isinstance(raw_obs, bool) and float(raw_obs) > 0 else None,
@@ -202,11 +201,8 @@ def _ack_provider_baseline(pid: str | None, grab: Mapping[str, Any], body: Mappi
 
 
 def _is_sample_after_provider_baseline(
-    base: Mapping[str, Any] | None,
-    *,
-    boot_id: str | None,
-    sample_seq: int | None,
-    observed_at: float | None,
+    base: Mapping[str, Any] | None, *, provider_epoch: int,
+    boot_id: str | None, sample_seq: int | None, observed_at: float | None,
     reconciled: bool = True,
 ) -> bool:
     """判断一次供给侧快照是否严格晚于给定供给侧同源基线（纯同源因果，彻底杜绝跨机墙钟比较，P1-2）。"""
@@ -217,6 +213,8 @@ def _is_sample_after_provider_baseline(
     c_boot = str(boot_id or "").strip()[:40] or None
     c_seq = int(sample_seq) if isinstance(sample_seq, int) and not isinstance(sample_seq, bool) and sample_seq > 0 else 0
     c_obs = float(observed_at) if isinstance(observed_at, (int, float)) and not isinstance(observed_at, bool) and float(observed_at) > 0 else 0.0
+    if provider_epoch != b["provider_epoch"]:
+        return bool(provider_epoch > b["provider_epoch"] and reconciled and (c_seq or c_obs))
     if b_boot and c_boot and b_boot != c_boot:
         return bool(reconciled and (c_seq > 0 or c_obs > 0.0))
     if b_seq > 0:
@@ -234,11 +232,8 @@ def _is_sample_after_provider_baseline(
 
 
 def _is_sample_before_provider_baseline(
-    base: Mapping[str, Any] | None,
-    *,
-    boot_id: str | None,
-    sample_seq: int | None,
-    observed_at: float | None,
+    base: Mapping[str, Any] | None, *, provider_epoch: int,
+    boot_id: str | None, sample_seq: int | None, observed_at: float | None,
 ) -> bool:
     """判断快照是否严格早于热卡诞生时的供给侧同源基线（同 boot_id 下序号或同源时钟倒退）。"""
     b = _norm_provider_baseline(base)
@@ -246,6 +241,8 @@ def _is_sample_before_provider_baseline(
     b_seq = int(b.get("sample_seq") or 0)
     b_obs = float(b.get("observed_at") or 0.0)
     c_boot = str(boot_id or "").strip()[:40] or None
+    if provider_epoch != b["provider_epoch"]:
+        return provider_epoch < b["provider_epoch"]
     if b_boot and c_boot and b_boot != c_boot:
         return False
     c_seq = int(sample_seq) if isinstance(sample_seq, int) and not isinstance(sample_seq, bool) and sample_seq > 0 else 0
@@ -293,42 +290,34 @@ def _same_sample_stream(src: Mapping[str, Any], provider_id: str | None, boot_id
     )
 
 
-def _update_mem_watermark(
-    pid: str | None,
-    *,
-    snapshot_seq: int | None = None,
-    observed_at: float | None = None,
-    sample_seq: int | None = None,
-    provider_id: str | None = None,
-    boot_id: str | None = None,
-) -> None:
+def _advance_watermark(cur, *, provider_epoch, snapshot_seq, observed_at, sample_seq, provider_id, boot_id):
+    """SQLite 与内存使用同一推进规则。切注册代次重置快照，切启动代次仅重置采样时钟。"""
+    epoch = int(cur.get("provider_epoch") or 0)
+    if provider_epoch < epoch:
+        return False
+    if provider_epoch > epoch:
+        cur.update(last_consumed_snapshot_seq=0)
+        cur.pop("consumed_samples", None)
+    if snapshot_seq is not None:
+        if snapshot_seq <= int(cur.get("last_consumed_snapshot_seq") or 0):
+            return False
+        cur["last_consumed_snapshot_seq"] = snapshot_seq
+    cur["provider_epoch"] = provider_epoch
+    if provider_epoch > epoch or not _same_sample_stream(cur, provider_id, boot_id):
+        cur.update(last_observed_at=0.0, last_sample_seq=0, last_sample_provider=None, last_sample_boot=None)
+    cur["last_observed_at"] = max(float(cur.get("last_observed_at") or 0), round(observed_at or 0.0, 6))
+    cur["last_sample_seq"] = max(int(cur.get("last_sample_seq") or 0), sample_seq or 0)
+    cur["last_sample_provider"] = provider_id or cur.get("last_sample_provider")
+    cur["last_sample_boot"] = boot_id or cur.get("last_sample_boot")
+    return True
+
+
+def _update_mem_watermark(pid: str | None, **sample: Any) -> None:
     if not pid:
         return
     key = (str(state_dir()), str(pid))
     with _MEM_WM_LOCK:
-        cur = _MEM_WATERMARKS.setdefault(key, {
-            "last_consumed_snapshot_seq": 0,
-            "last_observed_at": 0.0,
-            "last_sample_seq": 0,
-            "last_sample_provider": None,
-            "last_sample_boot": None,
-        })
-        same_stream = _same_sample_stream(cur, provider_id, boot_id)
-        if snapshot_seq is not None and int(snapshot_seq) > int(cur.get("last_consumed_snapshot_seq") or 0):
-            cur["last_consumed_snapshot_seq"] = int(snapshot_seq)
-        if observed_at is not None and (not same_stream or float(observed_at) > float(cur.get("last_observed_at") or 0.0)):
-            cur["last_observed_at"] = round(float(observed_at), 6)
-        if sample_seq is not None and int(sample_seq) > 0:
-            if not same_stream or int(sample_seq) > int(cur.get("last_sample_seq") or 0):
-                cur["last_sample_seq"] = int(sample_seq)
-        elif not same_stream:
-            cur["last_sample_seq"] = 0
-        if not same_stream or not cur.get("last_sample_provider"):
-            if provider_id:
-                cur["last_sample_provider"] = str(provider_id)
-        if not same_stream or not cur.get("last_sample_boot"):
-            if boot_id:
-                cur["last_sample_boot"] = str(boot_id)
+        _advance_watermark(_MEM_WATERMARKS.setdefault(key, {}), **sample)
 
 
 class ColabPoolError(Exception):
@@ -1060,6 +1049,8 @@ def _blank_colab_grab() -> dict[str, Any]:
         "lease_owner": None,
         "lease_frozen": False,
         "control_gen": 0,
+        "missing_sessions": {},
+        "provider_epoch": 0,
         "last_consumed_snapshot_seq": 0,
         "last_observed_at": 0.0,
         "last_sample_seq": 0,
@@ -1111,6 +1102,8 @@ def _norm_colab_grab(raw: object) -> dict[str, Any]:
     st["lease_owner"] = raw.get("lease_owner")
     st["lease_frozen"] = bool(raw.get("lease_frozen"))
     st["control_gen"] = int(raw.get("control_gen") or 0)
+    st["missing_sessions"] = dict(raw.get("missing_sessions") or {})
+    st["provider_epoch"] = int(raw.get("provider_epoch") or 0)
     st["last_consumed_snapshot_seq"] = int(raw.get("last_consumed_snapshot_seq") or 0)
     st["last_observed_at"] = float(raw.get("last_observed_at") or 0.0)
     st["last_sample_seq"] = int(raw.get("last_sample_seq") or 0)
@@ -1599,6 +1592,13 @@ def adopted_binding(name, card):
             and (web_binding(name, card) or (card.get("attach_by", "name") == "name" and name and name != "?")))
 
 
+def missing_identity(card, generation, first_sample=None):
+    """缺失证据只关联同一实例和操作代次。宿主机另绑定本轮连续缺失的首份采样。"""
+    fields = [card.get(k) for k in ("endpoint", "origin_op_id", "instance_id", "vm_launch_op_id",
+                                     "launch_op_id", "lease_gen", "control_gen")]
+    return hashlib.sha256(_json_dumps([generation, first_sample, *fields]).encode()).hexdigest()
+
+
 def session_conflict(card, item):
     return any(card.get(k) and item.get(k) and card[k] != item[k]
                for k in ("endpoint", "instance_id", "origin_op_id"))
@@ -1798,7 +1798,7 @@ def web_replacement_task(grab, status, endpoint):
         if not _manual_conflict_matches(task, name, endpoint) or task["last_reason"] != "anonymous_endpoint":
             continue
         att = task["attempt"]
-        if not _is_sample_after_provider_baseline(att.get("prov_base"), boot_id=status.get("boot_id"),
+        if not _is_sample_after_provider_baseline(att.get("prov_base"), provider_epoch=status.get("provider_epoch", 0), boot_id=status.get("boot_id"),
                 sample_seq=status.get("sample_seq"), observed_at=status.get("observed_at"), reconciled=status.get("reconciled")):
             continue
         sessions = status["sessions"]

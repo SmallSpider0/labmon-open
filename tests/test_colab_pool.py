@@ -267,6 +267,137 @@ class ProviderCommitTest(MediumTest):
         self.assertEqual(self.beat(2, boot="b")["snapshot_seq"], 4)
 
 
+class ProviderEpochTest(MediumTest):
+    def setUp(self):
+        self.tmp = fixtures.isolated(self)
+        self.owner = "pool1"
+        self.pid = CLP.ensure_pool(self.owner, t=T0)["pool_id"]
+        self.name = "labmon-pool-pool1-test"
+        self.live = [dict(name=self.name, endpoint="ep-demo", accel="T4")]
+        self.register()
+
+    def register(self):
+        token, info = AG.issue_provider_token(self.pid, self.owner, t=T0)
+        self.token = token
+        self.provider = AG.auth_provider({"Authorization": "Bearer " + token}, t=T0).provider_id
+        self.epoch = info.get("provider_epoch")
+
+    def beat(self, seq, sessions, *, provider=None, **extra):
+        body = dict(sample_id=f"s-{seq}", sample_seq=seq, observed_at=T0+seq,
+                    boot_id="boot", reconciled=True, sessions=sessions)
+        return CLP.handle_provider_heartbeat(self.pid, {**body, **extra}, provider_id=provider or self.provider, t=T0+seq)
+
+    def grab(self):
+        return CLP.get_provider_state(self.owner)["grab"]
+
+    def test_reissued_first_two_snapshots_and_late_empty(self):
+        from tests.test_colab_host import _seed_created_card
+        self.beat(1, self.live)
+        _seed_created_card(self.pid, self.name, t=T0)
+        for seq in range(2, 9):
+            self.beat(seq, self.live)
+        self.beat(9, [])
+        self.assertGreaterEqual(self.grab()["last_consumed_snapshot_seq"], 9)
+        old, epoch = self.provider, self.epoch
+        self.assertTrue(AG.revoke_provider_token(self.pid, t=T0+10))
+        AG.clear_provider(self.pid)
+        self.register()
+        first = self.beat(1, self.live)
+        self.assertTrue(first["reconcile_accepted"])
+        self.assertFalse(self.grab()["warm_cards"][self.name].get("missing_count"))
+        self.assertGreater(first["provider_epoch"], epoch)
+        self.assertEqual(self.grab()["last_consumed_snapshot_seq"], 1)
+        second = self.beat(2, [], provider_epoch=self.epoch)
+        self.assertTrue(second["reconcile_accepted"])
+        self.assertEqual(self.grab()["warm_cards"][self.name]["missing_count"], 1)
+        self.assertEqual(self.grab()["last_consumed_snapshot_seq"], 2)
+        before = AG.provider_status(self.pid, t=T0+10)
+        for fields in (dict(provider=old), dict(provider_epoch=epoch), dict(provider_epoch=self.epoch+1)):
+            reply = self.beat(30, [], **fields)
+            self.assertTrue(reply["stale_sample"])
+            self.assertFalse(reply["reconcile_accepted"])
+        self.assertEqual(AG.provider_status(self.pid, t=T0+10), before)
+        self.assertTrue(self.beat(1, [])["duplicate_sample"])
+        self.assertEqual(self.grab()["warm_cards"][self.name]["missing_count"], 1)
+        self.assertTrue(self.beat(3, [])["reconcile_accepted"])
+        self.assertNotIn(self.name, self.grab()["warm_cards"])
+
+    def test_new_epoch_reuses_boot_and_precedes_old_creation_clock(self):
+        from tests.test_colab_host import _seed_created_card
+        from labmon.colab_pool import model
+        self.beat(90, self.live)
+        _seed_created_card(self.pid, self.name, t=T0)
+        with DB.colab_write_tx("绑定旧代创建采样") as conn:
+            state = json.loads(model._provider_row(conn, self.pid)[0])
+            grab = state["grab"]
+            grab["warm_cards"][self.name]["created_prov_base"] = model._provider_sample_baseline(self.pid, grab)
+            model._save_grab_in_tx(conn, self.pid, state, grab, T0+90)
+        old = self.provider
+        self.register()
+        self.assertTrue(self.beat(1, [])["reconcile_accepted"])
+        self.assertEqual(self.grab()["warm_cards"][self.name]["missing_count"], 1)
+        self.assertTrue(self.beat(1, [], sample_id="diff")["stale_sample"])
+        with self.assertRaises(CLP.ColabPoolError):
+            CLP.handle_provider_ack(self.pid, dict(op="sessions", op_id="late", sample_id="late",
+                                    observed_at=T0+100, sessions=[]), provider_id=old, t=T0+100)
+        self.assertEqual(model._mem_watermark(self.pid)["provider_epoch"], self.epoch)
+        self.assertEqual(model._mem_watermark(self.pid)["last_consumed_snapshot_seq"], 1)
+        self.assertTrue(self.beat(2, [])["reconcile_accepted"])
+        self.assertNotIn(self.name, self.grab()["warm_cards"])
+
+    def test_old_token_http_binding_and_revocation(self):
+        with AG._edit_tokens() as state:
+            state.pop("provider_epochs")
+            state["tokens"][AG._h(self.token)].pop("provider_epoch")
+        path = "/api/colab/provider/heartbeat"
+        def post(seq, **extra):
+            code, _, raw = fixtures.memory_request(path, self.token, body=dict(
+                sample_id=str(seq), observed_at=T0+seq, sessions=self.live, reconciled=True, **extra))
+            self.assertEqual(code, 200)
+            return json.loads(raw)
+        self.assertEqual(post(1)["provider_epoch"], 0)
+        self.assertTrue(post(2, provider_epoch=0)["reconcile_accepted"])
+        self.assertFalse(post(3, provider_epoch=True)["reconcile_accepted"])
+        self.assertTrue(AG.revoke_provider_token(self.pid))
+        self.assertTrue(self.beat(100, [])["stale_sample"])
+        self.assertFalse(AG._provider_state_file(self.pid).exists())
+        self.register()
+        self.assertEqual(post(1)["provider_epoch"], 1)
+
+    def test_list_ack_cannot_carry_missing_evidence_across_registration_or_presence(self):
+        """列表回执先切代或中途看见原卡，都须重新收集缺失证据。"""
+        from labmon.colab_pool.model import missing_identity
+        proofs = {self.name: missing_identity(self.live[0], 1, "first")}
+
+        def ack(seq, sessions):
+            body = dict(op="sessions", op_id=f"list-{seq}", sample_id=f"ack-{seq}", sample_seq=seq,
+                        boot_id="boot", observed_at=T0+seq, sessions=sessions, ok=True)
+            CLP.handle_provider_ack(self.pid, body, provider_id=self.provider, t=T0+seq)
+
+        def missing(seq):
+            reply = self.beat(seq, [], missing_sessions=proofs)
+            self.assertTrue(reply["reconcile_accepted"])
+            return reply["confirmed_gone"]
+
+        self.assertFalse(missing(1))
+        self.register()
+        ack(2, [])
+        self.assertEqual(self.grab()["provider_epoch"], self.epoch)
+        self.assertFalse(missing(3))
+        ack(4, self.live)
+        self.assertFalse(missing(5))
+        self.assertEqual(missing(6), proofs)
+
+    def test_rotation_and_legacy_body(self):
+        self.assertTrue(self.beat(1, self.live)["reconcile_accepted"])
+        old = self.epoch
+        self.register()
+        self.assertGreater(self.epoch, old)
+        self.assertTrue(self.beat(1, self.live)["reconcile_accepted"])
+        self.assertEqual(AG.provider_status(self.pid)["snapshot_seq"], 1)
+        self.assertEqual(self.beat(2, self.live)["provider_epoch"], self.epoch)
+
+
 class SessionIdentityTest(MediumTest):
     def sources(self):
         endpoint = "ep-full"
@@ -3222,7 +3353,7 @@ class ColabSeriesBoundaryTest(MediumTest):
         CLP.update_pool_config("colab:alice", {"default_timeout_min": 180, "default_max_cu": 25.0}, who=self.alice, t=T0)
         CLP.queue_new(self.alice, "proj-a", "colab:alice", "q.txt", root="/tmp/proj-a", t=T0)
         CLP.queue_add(self.alice, "proj-a", "colab:alice", "q.txt", ["job1 | python train.py"], t=T0)
-        AG.issue_provider_token("colab:alice", "alice", t=T0)
+        fixtures.issue_test_provider("colab:alice", "alice", t=T0)
         # 1) 供给端未连入时 try_now 报 409
         with self.assertRaises(CLP.ColabPoolError) as cm_off:
             CLP.control_colab_grab_task("colab:alice", "try_now", "", who=self.alice, t=T0 + 1)
@@ -3259,7 +3390,7 @@ class ColabSeriesBoundaryTest(MediumTest):
         bob = _ident("bob")
         CLP.ensure_pool("alice", t=T0)
         join_colab_pool("colab:alice", "bob", who=self.alice, t=T0)
-        AG.issue_provider_token("colab:alice", "alice", t=T0)
+        fixtures.issue_test_provider("colab:alice", "alice", t=T0)
         with self.assertRaises(CLP.ColabPoolError) as cm_sync_off:
             CLP.request_provider_sync("colab:alice", who=self.alice, t=T0 + 1)
         self.assertEqual(cm_sync_off.exception.code, 409)
@@ -3297,7 +3428,7 @@ class ColabSeriesBoundaryTest(MediumTest):
     def test_1190_r1_usage_ack_dedup_and_monotonic_watermark(self) -> None:
         """#1190 R1 P1：usage 回执跨重启按 op_id 持久化去重，且无时间戳未匹配重放不污染余额/高水位/CU 账本。"""
         CLP.ensure_pool("alice", t=T0)
-        AG.issue_provider_token("colab:alice", "alice", t=T0)
+        fixtures.issue_test_provider("colab:alice", "alice", t=T0)
         CLP.handle_provider_heartbeat("colab:alice", {"sample_id": "已上线", "observed_at": T0 + 2, "reconciled": True, "sessions_ok": True, "sessions": []}, provider_id="p1", t=T0 + 2)
         CLP.acquire_lease("colab:alice", "proj-a", "vm-u1", holder="alice", t=T0 + 5)
 
@@ -3345,7 +3476,7 @@ class ColabSeriesBoundaryTest(MediumTest):
     def test_1190_r1_usage_ack_out_of_order_old_sampled_at_ignored(self) -> None:
         """#1190 R1 P1：不同 op_id 乱序迟到的旧采样时间 usage 回执绝不覆盖新样本或污染 CU 拆账，新采样正常推进。"""
         CLP.ensure_pool("alice", t=T0)
-        AG.issue_provider_token("colab:alice", "alice", t=T0)
+        fixtures.issue_test_provider("colab:alice", "alice", t=T0)
         CLP.acquire_lease("colab:alice", "proj-a", "vm-u2", holder="alice", t=T0 + 5)
         EP.save_colab("alice", {"balance": 100.0, "rate": 2.0, "active": 1, "updated": T0 + 10}, t=T0 + 10)
         EP.save_colab("alice", {"balance": 90.0, "rate": 2.0, "active": 1, "updated": T0 + 3610}, t=T0 + 3610)
@@ -3440,7 +3571,7 @@ class ColabSeriesBoundaryTest(MediumTest):
     def test_1190_r2b_release_warm_card_strict_session_and_host_match(self) -> None:
         """#1190 R2b P2-1：release_warm_card 传 session_name 时绝不回退按 host_id 误杀他卡，且 host_id 冲突报 409。"""
         CLP.ensure_pool("alice", t=T0)
-        AG.issue_provider_token("colab:alice", "alice", t=T0)
+        fixtures.issue_test_provider("colab:alice", "alice", t=T0)
         CLP.handle_provider_heartbeat("colab:alice", {"sample_id": "已上线", "observed_at": T0 + 2, "reconciled": True, "sessions_ok": True, "sessions": []}, provider_id="p1", t=T0 + 2)
         with DB.colab_write_tx("预置同 host_id 的第二张热卡") as conn:
             row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = 'colab:alice'").fetchone()

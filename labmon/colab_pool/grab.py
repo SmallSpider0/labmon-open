@@ -58,7 +58,7 @@ from .provider import (
 )
 from .guard import freeze_card, supply_blocked
 from .sessions import (
-    confirm_web_adoption, _converge_allocated_session_in_tx, _inspect_orphaned_and_idle_cards_in_tx,
+    confirm_missing_sessions, confirm_web_adoption, _converge_allocated_session_in_tx, _inspect_orphaned_and_idle_cards_in_tx,
     _reconcile_task_with_sessions_in_tx, _sync_warm_cards_from_sessions,
 )
 
@@ -1226,6 +1226,9 @@ def _repeat_heartbeat_reply(pid: str, owner: str, now: float, hb_rec: Mapping[st
         "duplicate_sample": bool(hb_rec.get("duplicate_sample")),
         "stale_sample": bool(hb_rec.get("stale_sample")),
         "reconciled": [],
+        "reconcile_accepted": False,
+        "confirmed_gone": {},
+        **({"provider_epoch": hb_rec["provider_epoch"]} if "provider_epoch" in hb_rec else {}),
         "tick": None,
         "pool_members": list(pool_dup["members"]) if pool_dup else [owner],
         "idle_release_s": int(pool_dup["idle_release_s"]) if pool_dup else DEFAULT_IDLE_RELEASE_S,
@@ -1283,18 +1286,18 @@ def _resolved_create_ids(grab, pending):
 
 def _save_reconciled_sample_in_tx(
     conn, pid, pstate, grab, now, *, changed, has_sample_identity, provider_id,
-    snapshot_seq, sample_key, sample_seq, boot_id, observed_at,
+    provider_epoch, snapshot_seq, sample_key, sample_seq, boot_id, observed_at,
 ):
     """心跳和列表回执完成对账后，有变更才落盘，否则只更新内存水位。"""
-    if changed:
+    if changed or (has_sample_identity and provider_epoch > grab["provider_epoch"]):
         if has_sample_identity:
             _advance_sample_watermark_in_tx(
-                grab, pid=pid, snapshot_seq=snapshot_seq, sample_key=sample_key, sample_seq=sample_seq,
+                grab, pid=pid, provider_epoch=provider_epoch, snapshot_seq=snapshot_seq, sample_key=sample_key, sample_seq=sample_seq,
                 provider_id=provider_id, boot_id=boot_id, observed_at=observed_at, has_sample_identity=True,
             )
         _save_grab_in_tx(conn, pid, pstate, grab, now)
     elif has_sample_identity:
-        _update_mem_watermark(pid, snapshot_seq=snapshot_seq, observed_at=observed_at, sample_seq=sample_seq,
+        _update_mem_watermark(pid, provider_epoch=provider_epoch, snapshot_seq=snapshot_seq, observed_at=observed_at, sample_seq=sample_seq,
                               provider_id=provider_id, boot_id=boot_id)
 
 
@@ -1352,6 +1355,8 @@ def handle_provider_heartbeat(
     accepted: list[str] = []
     reconciled_results: list[dict[str, Any]] = []
     resolved_creates: list[str] = []
+    confirmed_gone = {}
+    legacy_missing = False
     sessions_ok = bool(hb_rec.get("sessions_ok", True))
     sessions_ambiguous = bool(hb_rec.get("sessions_ambiguous", False))
     hb_inflight = frozenset(str(x) for x in (hb_rec.get("inflight_ops") or []) if x)
@@ -1369,7 +1374,7 @@ def handle_provider_heartbeat(
                 hb_obs = hb_rec.get("observed_at")
                 hb_has_id = bool(hb_rec.get("has_sample_identity"))
                 fresh, _ = _sample_order(grab, pid, hb_skey, hb_sseq, provider_id, hb_boot, hb_obs, hb_has_id,
-                                         snapshot_seq=hb_snap_seq)
+                                         provider_epoch=hb_rec["provider_epoch"], snapshot_seq=hb_snap_seq)
             if row is not None and fresh:
                 # 心跳处理前先执行统一切主检测，彻底堵死新主首次心跳先于 tick 完成对账放行
                 sw_hb, _ = _ensure_lease_owner_checked_in_tx(grab, LS.ident(), now, pid=pid, owner=str(row[1]), events=events)
@@ -1378,7 +1383,7 @@ def handle_provider_heartbeat(
                     pid=pid,
                     sessions_ok=sessions_ok,
                     sessions_ambiguous=sessions_ambiguous,
-                    snapshot_seq=hb_snap_seq,
+                    provider_epoch=hb_rec["provider_epoch"], snapshot_seq=hb_snap_seq,
                     sample_key=hb_skey,
                     sample_seq=hb_sseq,
                     provider_id=str(provider_id),
@@ -1399,7 +1404,7 @@ def handle_provider_heartbeat(
                             conn, pid, str(row[1]), gt, grab, hb_rec.get("sessions") or [], now,
                             sessions_ok=sessions_ok,
                             sessions_ambiguous=sessions_ambiguous,
-                            inflight_ops=hb_inflight,
+                            inflight_ops=hb_inflight, provider_epoch=hb_rec["provider_epoch"],
                             sample_key=hb_skey,
                             sample_seq=hb_sseq,
                             provider_id=str(provider_id),
@@ -1416,10 +1421,16 @@ def handle_provider_heartbeat(
                 pending = body.get("pending_create_ids")
                 if isinstance(pending, list) and pending:
                     resolved_creates = _resolved_create_ids(grab, pending)
+                confirmed_gone, missing_changed = confirm_missing_sessions(grab, hb_rec, body.get("missing_sessions"))
+                rec_changed |= missing_changed
+                # 旧宿主机会把接受快照当成清理许可。疑似缺失时暂缓该许可。
+                legacy_missing = hb_rec.get("guard_version") == 1 and "missing_sessions" not in body and (
+                    any(card.get("missing_count") for card in grab["warm_cards"].values())
+                    or any(card.get("state") == "releasing" for card in _gone))
                 _reschedule_after_reconcile(grab, row, reconciled_results, now)
                 _save_reconciled_sample_in_tx(
                     conn, pid, pstate, grab, now, changed=sw_hb or sync_changed or rec_changed,
-                    has_sample_identity=hb_has_id, provider_id=str(provider_id), snapshot_seq=hb_snap_seq,
+                    has_sample_identity=hb_has_id, provider_id=str(provider_id), provider_epoch=hb_rec["provider_epoch"], snapshot_seq=hb_snap_seq,
                     sample_key=hb_skey, sample_seq=hb_sseq, boot_id=hb_boot, observed_at=hb_obs,
                 )
         if row is not None and not fresh:
@@ -1442,8 +1453,10 @@ def handle_provider_heartbeat(
         "usage_saved": usage_saved,
         "drive_saved": drive_saved,
         "reconciled": reconciled_results,
+        "provider_epoch": hb_rec["provider_epoch"],
         "resolved_create_ids": resolved_creates,
-        "reconcile_accepted": bool(hb_rec.get("reconciled")),
+        "reconcile_accepted": bool(hb_rec.get("reconciled")) and not legacy_missing,
+        "confirmed_gone": confirmed_gone,
         "guard_bindings": bindings, "web_bindings": adopted,
         "accepted_guard_event_ids": accepted, "sync_assignments": assignments,
         "sync_exchange_ok": exchange_changed is not None, "sync_deferred": sorted(deferred),
@@ -1896,6 +1909,8 @@ def handle_provider_ack(
         return AG.provider_ack(pid, body, provider_id=provider_id, t=now)
     op = str(body.get("op") or "").strip()
     op_id = str(body.get("op_id") or "").strip()
+    if op == "sessions" and AG.provider_epoch(pid, provider_id, body) is None:
+        raise ColabPoolError(403, "供给端身份已变更")
     # 发件箱确认时就决定是否重投。原端点仍在时只复核，不能重启进程。
     reclaimed_but_live = op == "launch_worker" and _launch_reclaimed_but_live(pid, op_id, body, now)
     if reclaimed_but_live:
@@ -1949,13 +1964,18 @@ def handle_provider_ack(
                     if sw_ack:
                         _save_grab_in_tx(conn, pid, pstate, grab, now)
                 else:
+                    ack_epoch = AG.provider_epoch(pid, provider_id, body)
+                    if ack_epoch is None:
+                        raise ColabPoolError(403, "供给端身份已变更")
+                    ack_fresh, _ = _sample_order(grab, pid, ack_sample_key, ack_sseq, provider_id, ack_boot,
+                                                 ack_obs_at, ack_has_sid, provider_epoch=ack_epoch)
                     sessions_amb = not _sessions_snapshot_trustworthy(
                         sessions_ok, sessions, ambiguous=sessions_amb, grab=grab, inflight=bool(cur_inflight))[0]
                     _, sync_changed, _gone = _sync_warm_cards_from_sessions(
                         grab, sessions, now,
                         pid=pid,
                         sessions_ok=sessions_ok,
-                        sessions_ambiguous=sessions_amb,
+                        sessions_ambiguous=sessions_amb, provider_epoch=ack_epoch,
                         sample_key=ack_sample_key,
                         sample_seq=ack_sseq,
                         provider_id=str(provider_id),
@@ -1975,7 +1995,7 @@ def handle_provider_ack(
                                 sessions_ambiguous=sessions_amb,
                                 reconcile_op_id=op_id or None,
                                 attempt_op_id=attempt_oid,
-                                inflight_ops=cur_inflight,
+                                inflight_ops=cur_inflight, provider_epoch=ack_epoch,
                                 sample_key=ack_sample_key,
                                 sample_seq=ack_sseq,
                                 provider_id=str(provider_id),
@@ -1993,7 +2013,7 @@ def handle_provider_ack(
                     _record_processed_op(grab, op_id, "sessions", detail, ts)
                     _save_reconciled_sample_in_tx(
                         conn, pid, pstate, grab, now, changed=bool(sw_ack or sync_changed or reconciled or op_id),
-                        has_sample_identity=ack_has_sid, provider_id=str(provider_id), snapshot_seq=None,
+                        has_sample_identity=ack_fresh, provider_id=str(provider_id), provider_epoch=ack_epoch, snapshot_seq=None,
                         sample_key=ack_sample_key, sample_seq=ack_sseq, boot_id=ack_boot, observed_at=ack_obs_at,
                     )
         flush_pool_side_effects(pid, t=now)
@@ -2042,7 +2062,7 @@ def _manual_target(pid, grab, requested, endpoint, now, *, stopping=False):
         raise ColabPoolError(409, "手工实例正在停止")
     if not requested:
         if not status.get("has_sample_identity") or _is_sample_before_provider_baseline(
-                _provider_sample_baseline(pid, grab), boot_id=status.get("boot_id"),
+                _provider_sample_baseline(pid, grab), provider_epoch=status.get("provider_epoch", 0), boot_id=status.get("boot_id"),
                 sample_seq=status.get("sample_seq"), observed_at=status.get("observed_at")):
             raise ColabPoolError(409, "网页实例需要完整的新鲜采样")
         if existing and web_binding(name, existing) and is_pool_owned_session(name, grab, pool_id=pid):

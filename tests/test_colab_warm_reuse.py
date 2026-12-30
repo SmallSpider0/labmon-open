@@ -59,7 +59,7 @@ def _setup_pool_env(tc: unittest.TestCase, *, now: float = 1796000000.0):
     CLP.update_colab_grab_settings("colab:alice", {"targets": ["T4", {"accel": "A100", "high_mem": True}]}, who=alice, t=now)
     join_colab_pool("colab:alice", "bob", who=alice, t=now)
     join_colab_pool("colab:alice", "charlie", who=alice, t=now)
-    AG.issue_provider_token("colab:alice", "alice", t=now)
+    FX.issue_test_provider("colab:alice", "alice", t=now)
     AG.provider_record_heartbeat("colab:alice", {"sessions": [], "sample_id": "初始", "observed_at": now}, provider_id="p1", t=now)
     return tmp, alice, bob, charlie, outsider
 
@@ -748,7 +748,6 @@ class TestRedteamP0Closures(LargeTest):
         now = 1796100000.0
         _, alice, bob, _, _ = _setup_pool_env(self, now=now)
         CLP.update_colab_grab_settings("colab:alice", {"targets": [{"accel": "A100", "high_mem": True}]}, who=alice, t=now)
-        AG.issue_provider_token("colab:alice", "alice", t=now)
         CLP.queue_new(alice, "proj-a", "colab:alice", "jobs.txt", t=now)
         CLP.queue_new(bob, "proj-b", "colab:alice", "jobs.txt", t=now)
         CLP.queue_add(alice, "proj-a", "colab:alice", "jobs.txt", ["ja|echo a # gpu=A100"], t=now)
@@ -947,7 +946,6 @@ class TestRedteamP1AndP2Closures(MediumTest):
         CLP.update_pool_config("colab:alice", {"max_concurrent": 2}, who=alice, t=now)
         CLP.save_provider_state("alice", {"balance": 10.0, "updated": now}, t=now)
         CLP.update_colab_grab_settings("colab:alice", {"targets": [{"accel": "T4", "high_mem": False}, {"accel": "A100", "high_mem": True}]}, who=alice, t=now)
-        AG.issue_provider_token("colab:alice", "alice", t=now)
         CLP.queue_new(alice, "proj-a", "colab:alice", "jobs.txt", t=now)
         CLP.queue_add(alice, "proj-a", "colab:alice", "jobs.txt", ["ja100|echo a # gpu=A100 high_mem=1 max_cu=6"], t=now)
         AG.provider_record_heartbeat("colab:alice", {"reconciled": True, "sessions_ok": True, "boot_id": "bh1", "sample_id": "sh1", "sample_seq": 1, "observed_at": now, "sessions": [{"name": "labmon-pool-alice-t4", "accel": "T4", "high_mem": False}, {"name": "labmon-pool-alice-a100", "accel": "A100", "high_mem": True}]}, provider_id="p1", t=now)
@@ -1119,7 +1117,6 @@ class TestRedteamR2AndRealE2EClosures(LargeTest):
         now = 1796200000.0
         _, alice, _, _, _ = _setup_pool_env(self, now=now)
         _register_online_pool_card("labmon-pool-alice-pb", "inst-pb", now=now)
-        AG.issue_provider_token("colab:alice", "alice", t=now)
         AG.provider_record_heartbeat("colab:alice", {"reconciled": True, "sessions_ok": True, "boot_id": "b1", "sample_id": "s1", "sample_seq": 1, "observed_at": now, "sessions": [{"name": "labmon-pool-alice-pb", "accel": "A100", "high_mem": True}]}, provider_id="p1", t=now)
         CLP.queue_new(alice, "proj-a", "colab:alice", "jobs.txt", t=now)
         CLP.queue_add(alice, "proj-a", "colab:alice", "jobs.txt", ["jb1|echo 1", "jb2|echo 2"], t=now)
@@ -1197,7 +1194,6 @@ class TestRedteamR2AndRealE2EClosures(LargeTest):
         now = 1796200000.0
         _, alice, bob, _, _ = _setup_pool_env(self, now=now)
         CLP.update_pool_config("colab:alice", {"max_concurrent": 2}, who=alice, t=now)
-        AG.issue_provider_token("colab:alice", "alice", t=now)
         CLP.update_colab_grab_settings("colab:alice", {"targets": [{"accel": "A100", "high_mem": True}]}, who=alice, t=now)
         CLP.queue_new(alice, "proj-a", "colab:alice", "sub/jobs.txt", t=now)
         CLP.queue_new(bob, "proj-b", "colab:alice", "jobs.txt", t=now)
@@ -1354,7 +1350,6 @@ class TestRedteamR3SurgicalClosures(LargeTest):
     def test_r3_p0_b_p1_c_d_f_hold_recovery_freeze_and_agent_handover(self):
         now = 1796300000.0
         _, alice, bob, _, _ = _setup_pool_env(self, now=now)
-        AG.issue_provider_token("colab:alice", "alice", t=now)
         CLP.queue_new(alice, "proj-a", "colab:alice", "jobs.txt", t=now)
         CLP.queue_new(bob, "proj-b", "colab:alice", "jobs.txt", t=now)
         CLP.queue_add(alice, "proj-a", "colab:alice", "jobs.txt", ["ja|echo 1"], t=now)
@@ -1408,7 +1403,6 @@ class TestRedteamR3SurgicalClosures(LargeTest):
         self.assertEqual(WP.job_hints(rep_line.split("|", 1)[1])["timeout_min"], 60.0)
         self.assertEqual(WP.job_hints("python a.py # timeout_min=0 timeout_min=45")["timeout_min"], 45.0)
         CLP.save_provider_state("alice", {"balance": 10.0, "rate": 2.0, "updated": now}, t=now)
-        AG.issue_provider_token("colab:alice", "alice", t=now)
         CLP.update_colab_grab_settings("colab:alice", {"targets": [{"accel": "A100", "high_mem": True}]}, who=alice, t=now)
         CLP.queue_new(alice, "proj-a", "colab:alice", "jobs.txt", t=now)
         CLP.queue_add(alice, "proj-a", "colab:alice", "jobs.txt", ["jg|echo 1 # gpu=A100 max_cu=6"], t=now)

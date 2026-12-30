@@ -648,12 +648,12 @@ if (!editHtml.includes('data-cedf="sub_grant_day"') || !editHtml.includes('value
         me_obj = U.me(ident, "lan")
         CLP.ensure_pool("alice", t=now)
         CLP.update_pool_config(pid, {"max_concurrent": 2}, who=ident, t=now)
-        AG.issue_provider_token(pid, "alice", t=now)
+        _, provider = AG.issue_provider_token(pid, "alice", t=now)
         CLP.handle_provider_heartbeat(pid, {"sample_id": "s1", "observed_at": now, "reconciled": True, "sessions_ok": True, "sessions": [
             {"name": "manual-cli-t4", "endpoint": "ep-cli-1", "accel": "T4", "high_mem": False},
             {"name": "?", "endpoint": ep_a, "accel": "L4", "high_mem": True},
             {"name": "?", "endpoint": ep_b, "accel": "T4", "high_mem": False},
-        ]}, provider_id="p1", t=now)
+        ]}, provider_id=provider["provider_id"], t=now)
         base = {"generated": now, "hosts": [], "projects": [], "ephemeral_ended": [], "colab_invitation_count": 0}
         snap = {**base, "colab_pools": CLP.overview_pools_for_user(ident, snap=base)}
         hv = CLP.get_pool_host_view(pid, who=ident, t=now)
@@ -712,10 +712,10 @@ if (!editHtml.includes('data-cedf="sub_grant_day"') || !editHtml.includes('value
         CLP.update_pool_config(pid, {"max_concurrent": 2}, who=alice, t=t0)
         CLP.update_colab_grab_settings(pid, {"targets": [{"accel": "A100", "high_mem": False}]}, who=alice, t=t0)
         CLP.accept_invite(pid, CLP.add_member(pid, "bob", who=alice, t=t0)["invite_id"], who=bob, google_email="bob@example.com", t=t0)
-        AG.issue_provider_token(pid, "alice", t=t0)
+        _, provider = AG.issue_provider_token(pid, "alice", t=t0)
         CLP.queue_new(alice, "proj-a", pid, "jobs.txt", t=t0)
         CLP.queue_add(alice, "proj-a", pid, "jobs.txt", ["j1 | echo ok # gpu=A100"], t=t0)
-        hb = lambda sid, obs, sess, seq=1: CLP.handle_provider_heartbeat(pid, {"sample_id": sid, "boot_id": "b1", "sample_seq": seq, "observed_at": obs, "reconciled": True, "sessions_ok": True, "sessions_complete": True, "sessions": sess, "balance": 100.0}, provider_id="p1", t=obs)
+        hb = lambda sid, obs, sess, seq=1: CLP.handle_provider_heartbeat(pid, {"sample_id": sid, "boot_id": "b1", "sample_seq": seq, "observed_at": obs, "reconciled": True, "sessions_ok": True, "sessions_complete": True, "sessions": sess, "balance": 100.0}, provider_id=provider["provider_id"], t=obs)
         hb("s0", t0, [], 1)
         CLP.handle_grab_new_result(pid, CLP.get_pool(pid)["provider_state"]["grab"]["tasks"][0]["attempt"]["op_id"], {"ok": False, "http_code": 412}, t=t0 + 1)
         fixtures.Clock(fixed=now).install(self)
