@@ -7490,5 +7490,59 @@ module.exports = function register(ctx) {
     has(hPartEn, "Some auto-grab tasks paused");
     has(hPartEn, "Next check for others");
     ok(adoptSent === 0, "缺 endpoint 时不应发起收编请求");
+    {
+      // #2123：共享多槽卡停止优先匹配槽位，单槽卡保留 stop_release
+      const killPayloads = [];
+      const multiPool = {
+        ...basePool, is_owner: true, role: "owner", readonly: false, actions: ownerActions(),
+        manual_online: [], manual_sessions: [], waiting: [], waiting_total: 0,
+        warm_cards: [
+          {
+            session_name: "wc-shared", host_id: "h-shared", state: "busy",
+            attempt_id: "a1", project: "proj-a", jobs_name: "j.txt", job_name: "job1",
+            actions: {release: blocked("有邻槽运行中")},
+            slots: [
+              {attempt_id: "a1", project: "proj-a", jobs_name: "j.txt", job_name: "job1", actions: {stop: {allowed: true, visible: true, confirm: true, reason: null}}},
+              {attempt_id: "a2", project: "proj-a", jobs_name: "j.txt", job_name: "job2", actions: {stop: {allowed: true, visible: true, confirm: true, reason: null}}},
+            ],
+          },
+          {
+            session_name: "wc-single", host_id: "h-single", state: "busy",
+            attempt_id: "a3", project: "proj-a", jobs_name: "j.txt", job_name: "job3",
+            actions: {
+              stop: {allowed: true, visible: true, confirm: true, reason: null},
+              stop_release: {allowed: true, visible: true, confirm: true, reason: null},
+            },
+            slots: [
+              {attempt_id: "a3", project: "proj-a", jobs_name: "j.txt", job_name: "job3", actions: {stop: {allowed: true, visible: true, confirm: true, reason: null}}},
+            ],
+          },
+        ],
+      };
+      const slotSnap = {generated: now, hosts: [], projects: [], colab_pools: [multiPool], colab_invitation_count: 0};
+      const CSlot = mkCtx(ovSrc, slotSnap, {
+        hash: "#/colab/mine/colab%3Aalice", filename: "overview.js", me: {...ownerMe, own: ["proj-a"]},
+        fetch: async (u, opt) => {
+          if (String(u) === "api/queue/kill") {
+            killPayloads.push(JSON.parse(opt?.body || "{}"));
+            return {ok: true, status: 200, json: async () => ({ok: true})};
+          }
+          return {ok: true, status: 200, json: async () => structuredClone(slotSnap)};
+        },
+      });
+      const d1 = {cpid: "colab:alice", proj: "proj-a", jobs: "j.txt", job: "job1", aid: "a1", managed: "1"};
+      await run(CSlot, `colabPoolAct("kill-keep", ${JSON.stringify(d1)})`);
+      ok(killPayloads.length === 0, "多槽卡首个槽位首击不应发请求");
+      await run(CSlot, `colabPoolAct("kill-keep", ${JSON.stringify({...d1, cpYes: "1"})})`);
+      ok(killPayloads.length === 1 && killPayloads[0].job === "job1" && killPayloads[0].release === false, "多槽卡首个槽位确认停止后应发出保卡停止请求");
+      const d3 = {cpid: "colab:alice", proj: "proj-a", jobs: "j.txt", job: "job3", aid: "a3", managed: "1"};
+      await run(CSlot, `colabPoolAct("release", ${JSON.stringify(d3)})`);
+      ok(killPayloads.length === 1, "单槽卡 stop_release 首击不应发请求");
+      await run(CSlot, `colabPoolAct("release", ${JSON.stringify({...d3, cpYes: "1"})})`);
+      ok(killPayloads.length === 2 && killPayloads[1].job === "job3" && killPayloads[1].release === true, "单槽卡 stop_release 仍应命中整卡并发出释放请求");
+      await run(CSlot, `colabPoolAct("release", ${JSON.stringify(d1)})`);
+      await run(CSlot, `colabPoolAct("release", ${JSON.stringify({...d1, cpYes: "1"})})`);
+      ok(killPayloads.length === 2, "多槽卡无 stop_release 时应拦截整卡释放");
+    }
   });
 };

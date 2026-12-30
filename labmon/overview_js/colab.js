@@ -8372,9 +8372,10 @@ async function colabPoolAct(act, d = {}) {
       if (act === "q-rm") {
         if (!colabWaitingAction(poolObj, d, "remove")) return;
       } else {
-        const job = (poolObj.warm_cards || []).flatMap(c => [c, ...(c.slots || [])]).find(c =>
-          c.attempt_id === d.aid && c.project === d.proj && c.jobs_name === d.jobs && c.job_name === d.job);
         const op = act === "release" ? "stop_release" : "stop";
+        const job = (poolObj.warm_cards || []).flatMap(c => [...(c.slots || []), c]).find(c =>
+          c.attempt_id === d.aid && c.project === d.proj && c.jobs_name === d.jobs && c.job_name === d.job
+          && c.actions?.[op]);
         if (!colabAllowed(job, op) || !job.actions[op].confirm) return;
       }
       const id = act === "q-rm" ? d.jid : d.managed === "1" && d.aid;
