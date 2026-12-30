@@ -79,3 +79,52 @@ class ChurnTest(UnitBase, SmallTest):
         self.assertEqual((drift["tail_churn"], drift["common_jobs"]), (2, 4))
         self.assertEqual(drift["first_diverge"], dict(kind="time_only", index=2))
         self.assertEqual(swaps(), dict(gpu=2, host=2, flips=1))
+
+
+class RoleDriftTest(SmallTest):
+    def setUp(self):
+        from labmon.worker.forecast import ForecastMixin, ForecastRuntime
+        self.w = ForecastMixin()
+        self.w.host, self.w.todo = "b", []
+        self.rt = self.w._forecast_runtime = ForecastRuntime()
+
+    def publish(self, planner, swap, private=0):
+        from labmon.worker import plan_view
+        t = 1000 + int(swap)
+        versions = {"a": t, "b": t}
+
+        def state(host, project, count):
+            jobs = []
+            for i in range(count):
+                start = 2000 + 10 * (count - i if swap else i)
+                target = "b" if host == "a" and swap and i % 4 == 3 else host
+                jobs.append(dict(name=str(i), host=target, gpus=[int(swap and i % 4 == 2)], t0=start, t1=start + 5))
+            lanes = [dict(project=project, jobs=jobs)] if jobs else []
+            return dict(t=t, plan=dict(t=t, lanes=lanes), shv={},
+                        plan_meta=plan_view.metadata(host, planner, versions, t, 0))
+
+        self.w.peer_st = {"a": state("a", "p", 40)}
+        result = state("b", "q", private)
+        occ, drift = self.rt._changes(self.w, result, {}, False, {})
+        self.rt.publish(result, drift, occ, None)
+        return drift
+
+    def test_follower_excludes_leader_projection(self):
+        self.publish("a", False)
+        d = self.publish("a", True)
+        self.assertEqual((d["jobs"], d["moved_host"], d["moved_gpu"], d["order_flips"]), (0, 0, 0, 0))
+
+    def test_follower_keeps_private_drift(self):
+        self.publish("a", False, 3)
+        d = self.publish("a", True, 3)
+        self.assertEqual((d["jobs"], d["common_jobs"], d["moved_gpu"], d["order_flips"]), (3, 3, 1, 1))
+
+    def test_role_change_resets_drift(self):
+        self.publish("b", False, 3)
+        for planner, swap, count in (("a", True, 4), ("b", False, 3)):
+            d = self.publish(planner, swap, count)
+            self.assertEqual((d["jobs"], d["common_jobs"], d["tail_churn"]), (count, 0, 0))
+            self.assertIsNone(d["first_diverge"])
+        self.w.plan_meta = None
+        d = self.publish("b", True, 4)
+        self.assertEqual((d["common_jobs"], d["tail_churn"]), (0, 0))

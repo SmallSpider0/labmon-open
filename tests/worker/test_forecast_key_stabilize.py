@@ -427,6 +427,27 @@ class ForecastDiagTest(UnitBase, SmallTest):
         w.running.clear()
         self.assertIn("running", self._run(8)["changed"])
 
+    def test_soft_and_hard_pending_equivalence(self):
+        fc, w = self.m.forecast, self.w
+        req = self.req(project="p", ngpu=1, vram=10, est_min=10)
+        need = self.m.need_mb(req["est"]["vram"])
+        self.cards(need)
+        w.forecast([], [req], {}, self.now, self.m.POLICY)
+        req["dur"] += 10
+
+        def sample(offset):
+            return fc.build_forecast_input(w, [], [req], {}, self.now + offset, self.m.POLICY)
+
+        self.assertEqual(sample(59).reuse, "soft_throttled")
+        soft = sample(61)
+        self.assertFalse(soft.reuse)
+        self.assertNotEqual(soft.key, w.plan_key)
+        self.assertTrue(fc.input._same_events(soft.key, w.plan_key))
+        self.cards(need - 1)
+        hard = sample(62)
+        self.assertNotEqual(hard.key["fit"], soft.key["fit"])
+        self.assertFalse(fc.input._same_events(hard.key, soft.key))
+
     def test_local_fit_and_real_admission_use_exact_free(self):
         w = self.w
         self.req_a = self.req(name="job-a", project="proj-a", ngpu=1, vram=10, est_min=10)

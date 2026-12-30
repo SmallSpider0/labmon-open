@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import skipUnless
@@ -24,6 +25,28 @@ from tools import forecast_bench as bench
 
 
 class RefinementTest(MediumTest):
+    def test_medium_joint_progresses_to_completion(self):
+        source = workload([lane("p", 640, minutes=6, joint="j")], [lane("q", 480, minutes=6)], limits=(8, 8))
+        # 同步驱动子进程的求解循环，逐档收取，避免较快的下一档覆盖单槽。
+        with patch.object(process.ForecastProcess, "_supervise", return_value=None):
+            proc = process.ForecastProcess()
+            proc.thread.join()
+        self.addCleanup(proc.close)
+        serial = proc.submit(source)
+        frozen = pickle.loads(zlib.decompress(process._payload(source)))
+        windows, anchors = [], {}
+        for stage, data, marks in process._frames(frozen, lambda: False):
+            proc._accept((serial, stage, data, marks))
+            received, _, result, stats = proc.poll()
+            self.assertEqual(received, serial)
+            current = process._anchors(result)
+            self.assertTrue(process._extends(anchors, current))
+            anchors = current
+            windows.append(result["plan_meta"]["exact_until"] - source.as_of)
+        self.assertEqual([s for s in windows if s >= 3600], [3600, 43200, 86400, worker.common.FORECAST_S])
+        self.assertTrue(stats["final"] and result["plan_meta"]["complete"])
+        self.assertEqual(len(result["starts"]), 1120)
+
     def test_complete_anchored_prefix(self):
         source = workload([lane("p", 620)], [lane("q", 320)])
         frames = list(process._frames(source, lambda: False))
