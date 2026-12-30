@@ -3390,5 +3390,48 @@ class HostMaintenancePageTest(LargeTest):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(json.loads(p.stdout.strip()), {"ctxKept": True, "patched": True, "bound": True, "placedId": "fm-jlane-panel", "unbound": True, "keepTlhost": True})
 
+    def test_v2_ops_island_online_e2e(self):
+        """M3-6a：在线 #/hosts、#/host/<id>、#/pool 挂载 v2-ops 岛并验证 XSS 防护、切换卸载与离线薄包装兼容。"""
+        ov_data = S.overview()
+        host_id = ov_data["hosts"][0]["id"]
+        ov_data["fleet"]["unknown"] = [{
+            "id": "u-xss", "holder": "<img src=x onerror=1>", "label": "PyJob",
+            "mb": 2048, "cwd": "/data/exp", "names": ["run.py · a", "run.py · b"], "chain": ["init", "py"],
+        }]
+        ov_html = C.render_offline("overview.html", ov_data)
+        js = (
+            "const fs=require('fs'),vm=require('vm'),{mkCtx,run,leak,ADMIN_ME}=require('./tests/pages/dom.js');\n"
+            "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.ov.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
+            "const O=mkCtx(m[1],inp.data,{hash:'#/hosts',filename:'overview.js',live:true,me:{...ADMIN_ME,account:true,lang:'zh-CN',resolved_lang:'zh-CN'}});\n"
+            "new vm.Script(fs.readFileSync('labmon/web_dist/v2-runtime.js','utf8'),{filename:'v2-runtime.js'}).runInContext(O);\n"
+            "new vm.Script(fs.readFileSync('labmon/web_dist/v2-ops.js','utf8'),{filename:'v2-ops.js'}).runInContext(O);\n"
+            "(async()=>{\n"
+            "  const view=O.document.getElementById('view');\n"
+            "  const go=async h=>{O.location.hash=h;run(O,'render(true);');await Promise.resolve();await Promise.resolve();return view.innerHTML;};\n"
+            "  const allH=await go('#/hosts'), custH=await go('#/hosts/custom'), scmH=await go('#/hosts/scm');\n"
+            "  const hostH=await go('#/host/'+encodeURIComponent(inp.hid)), missH=await go('#/host/__none__');\n"
+            "  const poolH=await go('#/pool');\n"
+            "  const activePool=run(O,'V2_ACTIVE?.kind');\n"
+            "  await go('#/');\n"
+            "  const unmounted=run(O,'!V2_ACTIVE');\n"
+            "  const offCtx=mkCtx(m[1],inp.data,{hash:'#/hosts',filename:'overview.js',live:false});\n"
+            "  const offOk=run(offCtx,'hostsPage().includes(\"fsum\")&&hostPage('+JSON.stringify(inp.hid)+').includes(\"card\")&&poolPage().includes(\"card\")');\n"
+            "  console.log(JSON.stringify({\n"
+            "    allOk:allH.includes('v2-mount-hosts')&&allH.includes('fsum')&&!leak(allH),\n"
+            "    custOk:custH.includes('v2-mount-hosts')&&!leak(custH),\n"
+            "    scmOk:scmH.includes('v2-mount-hosts')&&scmH.includes('run.py × 2')&&!scmH.includes('<img src=x')&&!leak(scmH),\n"
+            "    hostOk:hostH.includes('v2-mount-host')&&hostH.includes('card')&&!leak(hostH),\n"
+            "    missOk:missH.includes('没有这台主机'),\n"
+            "    poolOk:poolH.includes('v2-mount-pool')&&poolH.includes('pool-card')&&!leak(poolH),\n"
+            "    switchedOk:activePool==='pool'&&unmounted, offOk,\n"
+            "  }));\n"
+            "})().catch(e=>{console.error(e);process.exit(1);});\n"
+        )
+        p = self._run_maint_node(js, {"ov": ov_html, "data": ov_data, "hid": host_id})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout.strip())
+        for k, v in res.items():
+            self.assertTrue(v, f"M3-6a E2E 断言失败 {k}: {res}")
+
 if __name__ == "__main__":
     unittest.main()

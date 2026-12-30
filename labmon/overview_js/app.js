@@ -507,7 +507,7 @@ function requestLazyMods(names, how, targetKey) {
     if (rkey(route()) === targetKey || (route().drw && targetKey.startsWith("drw:"))) render(false);
   });
 }
-// V2 Vue 3 岛托管句柄（仅当前页处于在线 #/、#/log、#/people 或 #/disk 且对应岛已加载时非空，避免筛选/轮询重建 Vue 实例）。
+// V2 Vue 3 岛托管句柄（仅当前页处于在线 #/、#/log、#/people、#/disk、#/hosts、#/host/<id> 或 #/pool 且对应岛已加载时非空，避免筛选/轮询重建 Vue 实例）。
 let V2_ACTIVE = null;
 let V2_FOCUS_SEQ = 0;
 let PENDING_HJUMP = "";
@@ -534,11 +534,16 @@ function v2MountFn(kind) {
   if (kind === "log") return reg.mountLog || null;
   if (kind === "people") return reg.mountPeople || null;
   if (kind === "disk") return reg.mountDisk || null;
+  if (kind === "hosts") return reg.mountHosts || null;
+  if (kind === "host") return reg.mountHost || null;
+  if (kind === "pool") return reg.mountPool || null;
   return null;
 }
 function flushV2FocusAndPops(kind) {
   if (!V2_ACTIVE || (kind && V2_ACTIVE.kind !== kind)) return;
   if (FFOCUS) { const f = document.getElementById(FFOCUS); if (f) { f.focus({preventScroll: true}); FFOCUS = null; } }
+  if (FSCROLL) { const el = document.getElementById(FSCROLL); FSCROLL = null; el?.scrollIntoView({block: "nearest"}); }
+  if (kind === "pool") syncEntitySwitcherScroll();
   tipCheck();
   fitPops();
   if (kind === "home") {
@@ -559,10 +564,19 @@ function mountOrUpdateV2Island(kind, r, view, bannersHtml, how = false, getKpi =
       ? {lang: langResolved(), context: buildOverviewPeopleContext()}
       : kind === "home"
         ? {lang: langResolved(), context: homeOverviewContext({}, getKpi)}
-        : {lang: langResolved(), context: {...buildOverviewDiskContext(r), focusToken: how === true ? ++V2_FOCUS_SEQ : V2_FOCUS_SEQ}};
+        : kind === "hosts"
+          ? {lang: langResolved(), context: buildOverviewHostsContext(r)}
+          : kind === "host"
+            ? {lang: langResolved(), context: buildOverviewHostContext(r.id)}
+            : kind === "pool"
+              ? {lang: langResolved(), context: buildOverviewPoolContext()}
+              : {lang: langResolved(), context: {...buildOverviewDiskContext(r), focusToken: how === true ? ++V2_FOCUS_SEQ : V2_FOCUS_SEQ}};
   const nextKey = kind === "log"
     ? new URLSearchParams(Object.entries(nextProps.filter).filter(([, v]) => v).sort()).toString()
-    : kind === "disk" ? `${r.tab || "all"}:${r.id || ""}` : kind;
+    : kind === "disk" ? `${r.tab || "all"}:${r.id || ""}`
+    : kind === "hosts" ? `hosts:${r.tab || "all"}`
+    : kind === "host" ? `host:${r.id || ""}`
+    : kind === "pool" ? `pool:${r.tab || "all"}:${r.item || ""}` : kind;
   if (V2_ACTIVE && V2_ACTIVE.kind === kind && V2_ACTIVE.el?.isConnected && V2_ACTIVE.view === view) {
     const bEl = V2_ACTIVE.bEl;
     if (bEl && bEl._html !== bannersHtml) { morphHtml(bEl, bannersHtml); bEl._html = bannersHtml; }
@@ -589,7 +603,11 @@ function mountOrUpdateV2Island(kind, r, view, bannersHtml, how = false, getKpi =
   view.appendChild(el);
   LAST = "";
   if (mountFn) {
-    const bridge = kind === "log" ? buildOverviewV2Bridge() : kind === "people" ? buildOverviewPeopleBridge() : kind === "home" ? buildOverviewHomeBridge() : buildOverviewDiskBridge();
+    const bridge = kind === "log" ? buildOverviewV2Bridge()
+      : kind === "people" ? buildOverviewPeopleBridge()
+      : kind === "home" ? buildOverviewHomeBridge()
+      : (kind === "hosts" || kind === "host" || kind === "pool") ? buildOverviewOpsBridge()
+      : buildOverviewDiskBridge();
     V2_ACTIVE = {kind, view, bEl, el, filterKey: nextKey, handle: mountFn(el, bridge, nextProps)};
   }
   pageScroller().scrollTop = keepScroll ? prevScroll : 0;
@@ -829,6 +847,18 @@ function render(how, _kpiMemo = null) {
       ...(!homePrefs().hidden.includes("rec") ? ["ov-sched"] : []),
     ]);
     if (homeNeed.length) ensureOverviewModules(homeNeed, {silent: true}).then(() => { if (route().kind === "home") render(false); }, () => {});
+    return;
+  }
+  if ((r.kind === "hosts" || r.kind === "host" || r.kind === "pool") && LIVE && v2MountFn(r.kind)) {
+    const bannersHtml = standbyBar() + lanBar() + (r.kind === "hosts" ? sessionBar() : "");
+    const updated = mountOrUpdateV2Island(r.kind, r, view, bannersHtml, how, getKpi);
+    drawer(r, getKpi);
+    if (updated) {
+      const wantKind = r.kind;
+      Promise.resolve().then(() => Promise.resolve()).then(() => flushV2FocusAndPops(wantKind));
+    } else {
+      flushV2FocusAndPops(r.kind);
+    }
     return;
   }
   if (r.kind === "log" || r.kind === "people" || (r.kind === "disk" && LIVE && (!!v2MountFn("disk") || !!overviewLazyManifest()))) {

@@ -3359,28 +3359,52 @@ function hostRecTabs(h) {
   }
   return tabs;
 }
-function hostPage(id) {
+// 主机详情页（#/host/<id>）单一视图模型（在线 v2-ops 与离线单文件共用）
+function hostPageModel(id) {
   const h = D.hosts.find(x => x.id === id);
   if (!h) {
     const e = (D.ephemeral_ended || []).find(x => x.id === id);
-    return e ? ephEndedCard(e) : `<div class="card empty">${t("disk.host_not_found")}</div>`;
+    if (e) return {id, state: "ended", endedHtml: ephEndedCard(e), roTone: "", alertHtml: "", hostCardHtml: "", renewHtml: "", waitText: "", adoptHtml: "", resHtml: "", tasksHtml: "", recHtml: ""};
+    return {id, state: "missing", endedHtml: "", roTone: "", alertHtml: "", hostCardHtml: "", renewHtml: "", waitText: "", adoptHtml: "", resHtml: "", tasksHtml: "", recHtml: ""};
   }
   const st = h.status, roHost = isReadonlyHost(h);
   const admRoPersonal = isAdminRoPersonalHost(h), admRoHost = isAdminRoHost(h);
   const canQ = !roHost && !isEphemeralHost(h) && hostSupports(h, "queue").ok;
-  const roBar = admRoPersonal
+  const roTone = admRoPersonal ? "personal" : admRoHost ? "host" : "";
+  const alertHtml = alertBox(alertsOf(h), ST.get("agal", false));
+  const hostCardHtml = hostCard(h, {mode: "page", where: "host"});
+  const renewHtml = !roHost && !isEphemeralHost(h) && hostSupports(h, "platform_renew").ok ? renewCard(h) : "";
+  const recHtml = recCard("host", hostRecTabs(h));
+  if (!st) {
+    const opL = hostOpLabel(h);
+    return {
+      id, state: "ok", endedHtml: "", roTone, alertHtml, hostCardHtml, renewHtml,
+      waitText: h.error && opL ? t("disk.host_op_wait", {op: opL}) : h.error || h.status_error || t("disk.host_no_worker_st"),
+      adoptHtml: "", resHtml: "", tasksHtml: "", recHtml,
+    };
+  }
+  return {
+    id, state: "ok", endedHtml: "", roTone, alertHtml, hostCardHtml, renewHtml, waitText: "",
+    adoptHtml: canQ ? adoptCard(h) : "",
+    resHtml: resCard(h),
+    tasksHtml: tasksCard([h], jobsOf(h).map(j => ({...j, h})), (st.waiting || []).map(w => ({...w, h})), false),
+    recHtml,
+  };
+}
+function hostPageFromModel(m) {
+  if (m.state === "missing") return `<div class="card empty">${esc(t("disk.host_not_found"))}</div>`;
+  if (m.state === "ended") return m.endedHtml;
+  const roBar = m.roTone === "personal"
     ? `<div class="lanbar ro-notice" data-host-ro="1"><b>${esc(t("common.hst_other_ro_banner"))}</b></div>`
-    : admRoHost
+    : m.roTone === "host"
     ? `<div class="lanbar ro-notice" data-host-ro="1"><b>${esc(t("common.hst_other_ro_tag"))}</b></div>`
     : "";
-  let s = roBar + alertBox(alertsOf(h), ST.get("agal", false)) + hostCard(h, {mode: "page", where: "host"}) + (!roHost && !isEphemeralHost(h) && hostSupports(h, "platform_renew").ok ? renewCard(h) : "");
-  const opL = hostOpLabel(h);
-  if (!st) return s + `<div class="card empty">${esc(h.error && opL ? t("disk.host_op_wait", {op: opL}) : h.error || h.status_error || t("disk.host_no_worker_st"))}</div>` + recCard("host", hostRecTabs(h));
-  s += (canQ ? adoptCard(h) : "") + resCard(h);
-  s += tasksCard([h], jobsOf(h).map(j => ({...j, h})), (st.waiting || []).map(w => ({...w, h})), false);
-  s += recCard("host", hostRecTabs(h));
-  return s;
+  const body = m.waitText ? `<div class="card empty">${esc(m.waitText)}</div>` : m.adoptHtml + m.resHtml + m.tasksHtml;
+  return roBar + m.alertHtml + m.hostCardHtml + m.renewHtml + body + m.recHtml;
 }
+function buildOverviewHostContext(id) { return hostPageModel(id); }
+// 可删：仅离线单文件（无 v2-ops）回退使用，随 M4 离线导出改造一并移除。
+function hostPage(id) { return hostPageFromModel(hostPageModel(id)); }
 
 // 以下主机页资源细分、迷你曲线与 series 拉取自 home.js 下沉至懒模块 ov-storage（首屏同步预算）。
 function splitOtherCardVram(otherJobProcs, cardOtherJobs, gpuUuid) {

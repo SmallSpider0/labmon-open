@@ -97,11 +97,17 @@ const fbar = (parts, total, cls = "thin") => segBar(
   total ? parts.map(p => ({w: 100 * p[0] / total, bg: p[1], tip: p[2], cls: p[3] || ""})) : [],
   {cls: `bar ${cls}`, style: "flex:1"});
 // 负载里的进程名（"脚本 · 参数"）：同一脚本只是参数不同的合成「脚本 × 个数」，完整列表放悬停提示
-function nameSum(names) {
+function nameSumParts(names) {
   const by = new Map();
-  for (const n of names) { const k = n.split(" · ")[0]; by.set(k, [...(by.get(k) || []), n]); }
-  const txt = [...by].map(([k, v]) => v.length > 1 ? `${k} × ${v.length}` : v[0]).join(t("member.sh_sep_comma"));
-  return `<div class="mut" ${names.length > by.size ? tip(names.join("\n")) : ""}>${esc(txt)}</div>`;
+  for (const n of names || []) { const k = n.split(" · ")[0]; by.set(k, [...(by.get(k) || []), n]); }
+  return {
+    text: [...by].map(([k, v]) => v.length > 1 ? `${k} × ${v.length}` : v[0]).join(t("member.sh_sep_comma")),
+    tip: (names || []).length > by.size ? names.join("\n") : "",
+  };
+}
+function nameSum(names) {
+  const p = nameSumParts(names);
+  return `<div class="mut" ${p.tip ? tip(p.tip) : ""}>${esc(p.text)}</div>`;
 }
 const KA = "color-mix(in srgb, var(--muted) 45%, transparent)";
 // 近 7 天逐小时：上排是这一小时占多数的状态，下排绿色深浅是可共享的比例；卡片态（!big）合并相邻同状态/同透明度段为单张轻量 SVG（#519）
@@ -1240,121 +1246,228 @@ function hostDrawer(id) {
     </div>`;
 }
 // 统一顶部指标摘要条（#775）：收敛平台服务器、全部主机、独立主机与 Colab 顶部指标到同一视觉规格（宽屏紧凑条、375px 窄屏 2 列卡片网格）
-function summaryStrip(items, opts = {}) {
-  const rows = (items || []).filter(Boolean).map(x =>
-    `<span class="fs${x.bad ? " bad" : x.warn ? " warn" : ""}"${x.tip ? " " + tip(x.tip) : ""}><span class="mut">${x.k}</span><b style="${x.bad ? "color:var(--bad)" : x.warn ? "color:var(--warn)" : ""}">${x.v}</b></span>`
-  );
+function summaryStripFromModel(items, opts = {}) {
+  const rows = (items || []).filter(Boolean).map(x => {
+    const cls = x.tone === "bad" ? " bad" : x.tone === "warn" ? " warn" : "";
+    const sty = x.tone === "bad" ? "color:var(--bad)" : x.tone === "warn" ? "color:var(--warn)" : "";
+    const kHtml = x.labelHtml != null ? x.labelHtml : esc(x.label || "");
+    const vHtml = x.valueHtml != null ? x.valueHtml : esc(x.valueText || "");
+    return `<span class="fs${cls}"${x.tip ? " " + tip(x.tip) : ""}><span class="mut">${kHtml}</span><b style="${sty}">${vHtml}</b></span>`;
+  });
   if (!rows.length) return "";
   return `<div class="fsum usum${opts.cls ? " " + opts.cls : ""}">${rows.join("")}</div>`;
 }
-// 统一空态组件（#775）：4 个主机选项卡共用一致的标题、说明与主操作按钮层级
-function hostsEmptyState(title, desc = "", acts = []) {
-  const btns = (acts || []).filter(Boolean);
-  return `<div class="hosts-empty"><div class="he-t">${title}</div>${desc ? `<p class="sm mut he-d">${desc}</p>` : ""}${btns.length ? `<div class="row wrap he-acts">${btns.join("")}</div>` : ""}</div>`;
+function summaryStrip(items, opts = {}) {
+  const model = (items || []).filter(Boolean).map((x, i) => ({
+    key: String(i),
+    labelHtml: x.k,
+    valueHtml: x.v,
+    tip: x.tip || "",
+    tone: x.bad ? "bad" : x.warn ? "warn" : "",
+  }));
+  return summaryStripFromModel(model, opts);
 }
-// 「主机 → 全部」（#/hosts，#775/#780）：统一列出当前用户可见的全部已接入主机，点卡片就地展开统一主机详情抽屉
-function hostsAllTab() {
-  const now = D.generated || Date.now() / 1000;
+// 统一空态组件（#775）：主机选项卡共用一致的标题、说明与主操作按钮层级
+function hostsEmptyStateFromModel(m) {
+  if (!m) return "";
+  const btns = (m.actions || []).map(a => a.kind === "link"
+    ? `<a class="${esc(a.cls)}" href="${esc(a.href || "")}"${a.tip ? " " + tip(a.tip) : ""}>${esc(a.label)}</a>`
+    : `<button type="button" class="${esc(a.cls)}" data-drw="${esc(a.drw || "")}"${a.tip ? " " + tip(a.tip) : ""}>${esc(a.label)}</button>`);
+  return `<div class="hosts-empty"><div class="he-t">${esc(m.title)}</div>${m.desc ? `<p class="sm mut he-d">${esc(m.desc)}</p>` : ""}${btns.length ? `<div class="row wrap he-acts">${btns.join("")}</div>` : ""}</div>`;
+}
+function opsEmptyAct(key, kind, label, opts = {}) {
+  return {
+    key,
+    kind,
+    label,
+    cls: opts.cls || "btn mini-btn",
+    ...(opts.href ? {href: opts.href} : {}),
+    ...(opts.drw ? {drw: opts.drw} : {}),
+    ...(opts.tip ? {tip: opts.tip} : {}),
+  };
+}
+function fleetUnknownRows(list) {
+  return (list || []).map((w, i) => {
+    const ns = (w.names || []).length ? nameSumParts(w.names) : {text: "", tip: ""};
+    return {
+      key: `${w.id || ""}:${i}`,
+      drwHref: DH.srv(w.id),
+      holder: String(w.holder || ""),
+      id: String(w.id || ""),
+      label: String(w.label || ""),
+      chainTip: (w.chain || []).join("\n"),
+      namesText: ns.text,
+      namesTip: ns.tip,
+      vramText: `${mb2g(w.mb)} GiB`,
+      cwd: w.cwd || "—",
+    };
+  });
+}
+function fleetUnknownCardFromRows(rows, sub) {
+  if (!rows.length) return "";
+  const trs = rows.map(w => `<tr class="link" tabindex="0" data-drw="${esc(w.drwHref)}"><td class="nw"><b>${esc(w.holder)}</b> <span class="mut sm">${esc(w.id)}</span></td>
+      <td class="sm" ${w.chainTip ? tip(w.chainTip) : ""}>${esc(w.label)}${w.namesText ? `<div class="mut" ${w.namesTip ? tip(w.namesTip) : ""}>${esc(w.namesText)}</div>` : ""}</td><td class="r">${esc(w.vramText)}</td><td class="sm"><code>${esc(w.cwd)}</code></td></tr>`).join("");
+  return `<div class="card"><div class="chd"><b>${esc(t("admin.fleet_unk_title"))}</b><span class="sm mut">${esc(sub)}</span></div><div class="scroll"><table>
+    <tr><th>${esc(t("member.home_log_host_prefix"))}</th><th>${esc(t("admin.fleet_th_workload"))}</th><th class="r">${esc(t("member.sh_res_vram"))}</th><th>${esc(t("admin.fleet_th_dir"))}</th></tr>${trs}</table></div></div>`;
+}
+function hostsLeaseSummaryItem(label, lease, opts = {}) {
+  if (!lease) return {key: "lease", label, valueText: "—", tip: opts.emptyTip || "", tone: ""};
+  return {
+    key: "lease",
+    label,
+    valueHtml: `${leaseHtml(lease.lease_end)} · ${esc(opts.nameText || "")}`,
+    tip: opts.tip || "",
+    tone: opts.bad ? "bad" : "",
+  };
+}
+function hostsPoolGroupsModel(mainHosts, sharedDk, curDrw) {
+  const hGroups = groupHostsByPool(mainHosts);
+  if (!mainHosts.length || !hGroups.some(g => g.pool)) {
+    return {
+      hasPoolGroup: false,
+      groups: [],
+      flatWallHtml: mainHosts.map(h => hostCard(h, {mode: "hosts", where: "hosts", shared: sharedDk, curDrw})).join(""),
+    };
+  }
+  const tblFold = poolFold("hosts");
+  const groups = hGroups.map(pg => {
+    const fk = pg.pool ? pg.id : "__other__", folded = !!tblFold[fk];
+    const up = pg.hosts.filter(h => h.worker_up).length;
+    const gpus = pg.hosts.reduce((a, h) => a + (h.status?.info?.gpus?.length || 0), 0);
+    const runs = pg.hosts.reduce((a, h) => a + jobsOf(h).length, 0);
+    return {
+      key: fk,
+      label: pg.label,
+      metaText: `${t("admin.host_pool_hdr", {up, tot: pg.hosts.length, gpus})}${runs ? t("admin.host_pool_hdr_runs", {n: runs}) : ""}`,
+      folded,
+      wallHtml: folded ? "" : pg.hosts.map(h => hostCard(h, {mode: "hosts", where: "hosts", shared: sharedDk, curDrw})).join(""),
+    };
+  });
+  return {hasPoolGroup: true, groups, flatWallHtml: ""};
+}
+// 「主机 → 全部」（#/hosts，#775/#780）单一视图模型（在线 v2-ops 与离线单文件共用）
+function hostsAllModel() {
   const mainHosts = D.hosts || [], endedEphs = D.ephemeral_ended || [];
   const upN = mainHosts.filter(h => h.worker_up).length;
-  const hsInfo = mainHosts.filter(h => h.status?.info);
-  const gu = hsInfo.flatMap(h => (h.status.info.gpus || []).map(g => ({...g, h})));
+  const gu = mainHosts.filter(h => h.status?.info).flatMap(h => (h.status.info.gpus || []).map(g => ({...g, h})));
   const gUsed = gu.reduce((a, g) => a + g.used, 0), gTot = gu.reduce((a, g) => a + g.total, 0);
   const runN = mainHosts.reduce((a, h) => a + jobsOf(h).length, 0);
   const waitN = mainHosts.reduce((a, h) => a + (h.status?.waiting || []).length, 0);
-  const customN = standaloneHosts().length;
-  const colabN = mainHosts.filter(isEphemeralHost).length;
-  const sharedN = mainHosts.length - customN - colabN;
-  const selfView = !!(LIVE && ME && !ME.admin);
+  const customN = standaloneHosts().length, colabN = mainHosts.filter(isEphemeralHost).length;
+  const sharedN = mainHosts.length - customN - colabN, selfView = !!(LIVE && ME && !ME.admin);
   const lease = mainHosts.filter(h => h.lease_end).sort((a, b) => a.lease_end - b.lease_end)[0];
   const typeParts = [sharedN ? t("admin.host_type_shared", {n: sharedN}) : "", customN ? t("admin.host_type_custom", {n: customN}) : "", colabN ? t("admin.host_type_colab", {n: colabN}) : ""].filter(Boolean).join(" · ") || "—";
   const al = allAlerts(), fal = selfView ? (D.fleet?.scope === "self" ? fleetAlerts(false, false) : []) : fleetAlerts(false, false);
-  let s = summaryStrip([
-    {k: esc(t("admin.host_sum_active")), v: esc(t("admin.host_sum_online_of", {up: upN, tot: mainHosts.length})), tip: t("admin.host_sum_by_type", {parts: typeParts}), warn: mainHosts.length > 0 && upN < mainHosts.length},
-    {k: esc(t("admin.host_sum_vram")), v: gTot ? `${mb2g(gUsed)} / ${mb2g(gTot)} GiB` : "—", tip: gu.length ? t("admin.host_sum_gpu_n", {n: gu.length}) : t("admin.host_sum_no_gpu")},
-    {k: esc(t("admin.host_sum_run_wait")), v: `${runN} / ${waitN}`, tip: t("admin.host_sum_run_wait_tip")},
-    lease ? {k: esc(t("admin.host_sum_earliest_exp")), v: `${leaseHtml(lease.lease_end)} · ${esc(hostShort(lease))}`, tip: `${lease.label || lease.id} ${t("admin.fleet_lease_exp_tip", {ts: ts(lease.lease_end)})}`, bad: !!leaseAlertForHost(lease)}
-      : {k: esc(t("admin.host_sum_earliest_exp")), v: "—", tip: t("admin.host_sum_no_lease")},
-  ]);
-  if (al.length || fal.length) {
-    const flLbl = hasScmTab() ? `<a href="#/hosts/scm">${esc(t("common.core_htab_scm"))}</a>` : esc(t("common.core_htab_scm"));
-    const flRows = fal.map(a => `<div>⚠ ${flLbl}${langResolved() === "en" ? ": " : "："}${esc(a)}</div>`);
-    s += `<div class="alerts">${al.map(a => `<div>⚠ ${esc(a)}</div>`).join("")}${flRows.join("")}</div>`;
-  }
-  if (mainHosts.length) s += personalHostHintBanner("hosts");
-  const sharedDk = sharedParts(), curDrw = route().drw;
-  const hGroups = groupHostsByPool(mainHosts), hasPoolGrp = hGroups.some(g => g.pool), tblFold = poolFold("hosts");
-  const hostWallHtml = !mainHosts.length ? "" : !hasPoolGrp
-    ? `<div class="hwall">${mainHosts.map(h => hostCard(h, {mode: "hosts", where: "hosts", shared: sharedDk, curDrw})).join("")}</div>`
-    : hGroups.map(pg => {
-      const fk = pg.pool ? pg.id : "__other__", folded = !!tblFold[fk];
-      const up = pg.hosts.filter(h => h.worker_up).length;
-      const gpus = pg.hosts.reduce((a, h) => a + (h.status?.info?.gpus?.length || 0), 0);
-      const runs = pg.hosts.reduce((a, h) => a + jobsOf(h).length, 0);
-      return `<div class="hpool" data-mk="hp:${esc(fk)}"><div class="hpool-gh${folded ? " fold" : ""}" data-fscope="hosts" data-pfold="tbl:${esc(fk)}" role="button" tabindex="0" aria-expanded="${!folded}">`
-        + `<span class="pgh-in">${icon("chev")}<b>${esc(pg.label)}</b>`
-        + `<span class="sm mut">${esc(t("admin.host_pool_hdr", {up, tot: pg.hosts.length, gpus}))}${runs ? esc(t("admin.host_pool_hdr_runs", {n: runs})) : ""}</span>`
-        + `${folded ? `<span class="sm mut">${esc(t("admin.host_folded"))}</span>` : ""}</span></div>`
-        + (folded ? "" : `<div class="hwall">${pg.hosts.map(h => hostCard(h, {mode: "hosts", where: "hosts", shared: sharedDk, curDrw})).join("")}</div>`) + `</div>`;
-    }).join("");
-  const ephRelN = endedEphs.filter(e => e?.releasing).length;
-  const ephEndOpen = endedEphs.some(e => e?.releasing || ephEndedLost(e)) || !!(ST.get("cardOpen", {}).ephEnd || (POP?.k === "eph-clean" && String(POP?.id || "").endsWith(":hosts")));
-  const endedFold = endedEphs.length ? `<div style="border-top:1px solid var(--line);padding:8px 14px"><details class="dfold" data-fold="ephEnd"${ephEndOpen ? " open" : ""}>
-    <summary class="row wrap" style="gap:8px;align-items:center"><span class="sm mut">${esc(t(ephRelN === endedEphs.length ? "admin.host_eph_rel_only" : "admin.host_eph_ended"))}${esc(t("admin.host_eph_count_wrap", {n: endedEphs.length, rel: ephRelN && ephRelN < endedEphs.length ? t("admin.host_eph_rel_sub", {n: ephRelN}) : ""}))}</span><span class="sm mut">${esc(t(ephRelN ? "admin.host_eph_rel_hint" : "admin.host_eph_ended_hint"))}</span></summary>
-    <div style="margin-top:8px">${ephEndedSec(endedEphs, "hosts", false)}</div></details></div>` : "";
-  const fleetN = (D.fleet?.servers || []).length;
-  const emptyActs = [
-    selfView && fleetN ? `<a class="btn mini-btn" href="#/hosts/scm">${esc(t("member.home_hosts_go_scm"))}</a>` : "",
-    canAddHost() ? `<button type="button" class="btn pri mini-btn" data-drw="#/ext/new">+ ${esc(t("common.core_add_host"))}</button>` : "",
+  const sep = langResolved() === "en" ? ": " : "：";
+  const flLink = hasScmTab() ? {label: t("common.core_htab_scm"), href: "#/hosts/scm"} : null;
+  const alerts = [
+    ...al.map((text, i) => ({key: `h:${i}`, text})),
+    ...fal.map((text, i) => flLink ? {key: `f:${i}`, text, prefixLink: flLink, sep} : {key: `f:${i}`, text: `${t("common.core_htab_scm")}${sep}${text}`}),
   ];
-  const hdRight = homeSessionPill();
-  s += `<div class="card"><div class="chd wrap"><b>${esc(t("admin.host_all_title"))}</b>${helpTip("home_hosts")}${hdRight ? `<span class="sp"></span>${hdRight}` : ""}</div>`
-    + (hostWallHtml || hostsEmptyState(
-      esc(t(endedEphs.length ? "admin.host_empty_no_online" : "admin.host_empty_none")),
-      esc(t(endedEphs.length ? "admin.host_empty_ended_desc" : (selfView ? "admin.host_empty_self_desc" : "admin.host_empty_admin_desc"))),
-      emptyActs
-    )) + `${endedFold}</div>`;
-  return s;
+  const summary = [
+    {key: "active", label: t("admin.host_sum_active"), valueText: t("admin.host_sum_online_of", {up: upN, tot: mainHosts.length}), tip: t("admin.host_sum_by_type", {parts: typeParts}), tone: mainHosts.length > 0 && upN < mainHosts.length ? "warn" : ""},
+    {key: "vram", label: t("admin.host_sum_vram"), valueText: gTot ? `${mb2g(gUsed)} / ${mb2g(gTot)} GiB` : "—", tip: gu.length ? t("admin.host_sum_gpu_n", {n: gu.length}) : t("admin.host_sum_no_gpu"), tone: ""},
+    {key: "rq", label: t("admin.host_sum_run_wait"), valueText: `${runN} / ${waitN}`, tip: t("admin.host_sum_run_wait_tip"), tone: ""},
+    hostsLeaseSummaryItem(t("admin.host_sum_earliest_exp"), lease, {
+      nameText: lease ? hostShort(lease) : "",
+      tip: lease ? `${lease.label || lease.id} ${t("admin.fleet_lease_exp_tip", {ts: ts(lease.lease_end)})}` : "",
+      emptyTip: t("admin.host_sum_no_lease"),
+      bad: !!(lease && leaseAlertForHost(lease)),
+    }),
+  ];
+  const grouped = hostsPoolGroupsModel(mainHosts, sharedParts(), route().drw);
+  const fleetN = (D.fleet?.servers || []).length;
+  const empty = mainHosts.length ? null : {
+    title: t(endedEphs.length ? "admin.host_empty_no_online" : "admin.host_empty_none"),
+    desc: t(endedEphs.length ? "admin.host_empty_ended_desc" : (selfView ? "admin.host_empty_self_desc" : "admin.host_empty_admin_desc")),
+    actions: [
+      selfView && fleetN ? opsEmptyAct("scm", "link", t("member.home_hosts_go_scm"), {href: "#/hosts/scm"}) : null,
+      canAddHost() ? opsEmptyAct("add", "button", `+ ${t("common.core_add_host")}`, {drw: "#/ext/new", cls: "btn pri mini-btn"}) : null,
+    ].filter(Boolean),
+  };
+  const ephRelN = endedEphs.filter(e => e?.releasing).length;
+  const endedOpen = endedEphs.some(e => e?.releasing || ephEndedLost(e)) || !!(ST.get("cardOpen", {}).ephEnd || (POP?.k === "eph-clean" && String(POP?.id || "").endsWith(":hosts")));
+  return {
+    summary, alerts,
+    personalBannerHtml: mainHosts.length ? personalHostHintBanner("hosts") : "",
+    helpHtml: helpTip("home_hosts"),
+    sessionPillHtml: homeSessionPill() || "",
+    ...grouped,
+    empty,
+    endedCount: endedEphs.length,
+    endedOpen,
+    endedSummary: `${t(ephRelN === endedEphs.length ? "admin.host_eph_rel_only" : "admin.host_eph_ended")}${t("admin.host_eph_count_wrap", {n: endedEphs.length, rel: ephRelN && ephRelN < endedEphs.length ? t("admin.host_eph_rel_sub", {n: ephRelN}) : ""})}`,
+    endedHint: t(ephRelN ? "admin.host_eph_rel_hint" : "admin.host_eph_ended_hint"),
+    endedBodyHtml: endedEphs.length ? ephEndedSec(endedEphs, "hosts", false) : "",
+  };
 }
-// 「主机 → 独立主机」（#/hosts/custom，#775）：集中展示独立 SSH 与个人电脑出站 Agent 主机
-function hostsCustomTab() {
+function hostsAllFromModel(m) {
+  let s = summaryStripFromModel(m.summary);
+  if (m.alerts.length) {
+    s += `<div class="alerts">${m.alerts.map(a => a.prefixLink
+      ? `<div>⚠ <a href="${esc(a.prefixLink.href)}">${esc(a.prefixLink.label)}</a>${esc(a.sep || "")}${esc(a.text)}</div>`
+      : `<div>⚠ ${esc(a.text)}</div>`).join("")}</div>`;
+  }
+  s += m.personalBannerHtml;
+  const body = m.empty ? hostsEmptyStateFromModel(m.empty)
+    : !m.hasPoolGroup ? `<div class="hwall">${m.flatWallHtml}</div>`
+    : m.groups.map(pg => `<div class="hpool" data-mk="hp:${esc(pg.key)}"><div class="hpool-gh${pg.folded ? " fold" : ""}" data-fscope="hosts" data-pfold="tbl:${esc(pg.key)}" role="button" tabindex="0" aria-expanded="${!pg.folded}">`
+      + `<span class="pgh-in">${icon("chev")}<b>${esc(pg.label)}</b><span class="sm mut">${esc(pg.metaText)}</span>${pg.folded ? `<span class="sm mut">${esc(t("admin.host_folded"))}</span>` : ""}</span></div>`
+      + (pg.folded ? "" : `<div class="hwall">${pg.wallHtml}</div>`) + `</div>`).join("");
+  const endedFold = m.endedCount ? `<div style="border-top:1px solid var(--line);padding:8px 14px"><details class="dfold" data-fold="ephEnd"${m.endedOpen ? " open" : ""}>
+    <summary class="row wrap" style="gap:8px;align-items:center"><span class="sm mut">${esc(m.endedSummary)}</span><span class="sm mut">${esc(m.endedHint)}</span></summary>
+    <div style="margin-top:8px">${m.endedBodyHtml}</div></details></div>` : "";
+  const hdRight = m.sessionPillHtml ? `<span class="sp"></span>${m.sessionPillHtml}` : "";
+  return s + `<div class="card"><div class="chd wrap"><b>${esc(t("admin.host_all_title"))}</b>${m.helpHtml}${hdRight}</div>${body}${endedFold}</div>`;
+}
+// 可删：仅离线单文件（无 v2-ops）回退使用，随 M4 离线导出改造一并移除。
+function hostsAllTab() { return hostsAllFromModel(hostsAllModel()); }
+// 「主机 → 独立主机」（#/hosts/custom，#775）单一视图模型
+function hostsCustomModel() {
   standaloneMetaNeed();
   const list = standaloneHosts(), curDrw = route().drw;
   const upN = list.filter(h => h.worker_up).length;
   const agentN = list.filter(isAgentHost).length, sshN = list.length - agentN;
   const personalN = list.filter(h => { const tn = hostCaps(h).tenancy; return tn === "personal" || tn === "owner_shared"; }).length;
-  const publicN = list.length - personalN;
   const runN = list.reduce((a, h) => a + jobsOf(h).length, 0);
   const waitN = list.reduce((a, h) => a + (h.status?.waiting || []).length, 0);
   const wdStates = list.map(h => workDiskAlertState(h)).filter(Boolean);
-  const diskBadN = wdStates.filter(x => x.level === "bad").length;
-  const diskWarnN = wdStates.filter(x => x.level === "warn").length;
-  const wdLbl = esc(t("disk.rec_tab_lw_work"));
+  const diskBadN = wdStates.filter(x => x.level === "bad").length, diskWarnN = wdStates.filter(x => x.level === "warn").length;
   const diskItem = diskBadN
-    ? {k: wdLbl, v: esc(diskWarnN ? t("admin.host_disk_bad_warn", {bad: diskBadN, warn: diskWarnN}) : t("admin.host_disk_bad", {n: diskBadN})), bad: true}
+    ? {key: "disk", label: t("disk.rec_tab_lw_work"), valueText: diskWarnN ? t("admin.host_disk_bad_warn", {bad: diskBadN, warn: diskWarnN}) : t("admin.host_disk_bad", {n: diskBadN}), tone: "bad"}
     : diskWarnN
-    ? {k: wdLbl, v: esc(t("admin.host_disk_warn", {n: diskWarnN})), warn: true}
-    : {k: wdLbl, v: esc(t("member.home_svc_ok_badge"))};
-  const customAl = list.flatMap(h => forUser(alertsOf(h)));
-  let s = list.length ? summaryStrip([
-    {k: esc(t("common.core_htab_custom")), v: esc(t("admin.host_sum_online_of", {up: upN, tot: list.length})), warn: upN < list.length},
-    {k: esc(t("admin.host_custom_link_owner")), v: esc(t("admin.host_custom_link_val", {agent: agentN, ssh: sshN})), tip: t("admin.host_custom_link_tip", {personal: personalN, pub: publicN})},
-    {k: esc(t("admin.host_sum_run_wait")), v: `${runN} / ${waitN}`},
+    ? {key: "disk", label: t("disk.rec_tab_lw_work"), valueText: t("admin.host_disk_warn", {n: diskWarnN}), tone: "warn"}
+    : {key: "disk", label: t("disk.rec_tab_lw_work"), valueText: t("member.home_svc_ok_badge"), tone: ""};
+  const summary = list.length ? [
+    {key: "active", label: t("common.core_htab_custom"), valueText: t("admin.host_sum_online_of", {up: upN, tot: list.length}), tone: upN < list.length ? "warn" : ""},
+    {key: "link", label: t("admin.host_custom_link_owner"), valueText: t("admin.host_custom_link_val", {agent: agentN, ssh: sshN}), tip: t("admin.host_custom_link_tip", {personal: personalN, pub: list.length - personalN}), tone: ""},
+    {key: "rq", label: t("admin.host_sum_run_wait"), valueText: `${runN} / ${waitN}`, tone: ""},
     diskItem,
-  ]) : "";
-  if (customAl.length) s += `<div class="alerts">${customAl.map(a => `<div>⚠ ${esc(a)}</div>`).join("")}</div>`;
-  if (STANDALONE_META.err) s += `<div class="rn-err" style="margin-bottom:10px">${esc(t("admin.host_custom_meta_err", {err: STANDALONE_META.err}))}</div>`;
-  if (list.length) s += personalHostHintBanner("custom");
-  const wall = list.length
-    ? `<div class="hwall custom-wall">${list.map(h => hostCard(h, {mode: "custom", where: "custom", curDrw, meta: standaloneMetaOf(h.id)})).join("")}</div>`
-    : hostsEmptyState(
-      esc(t("admin.host_custom_empty_title")),
-      esc(t("admin.host_custom_empty_desc")),
-      canAddHost() ? [`<button type="button" class="btn pri mini-btn" data-drw="#/ext/new">+ ${esc(t("common.core_add_host"))}</button>`] : []
-    );
-  s += `<div class="card"><div class="chd wrap"><b>${esc(t("common.core_htab_custom"))}</b>${helpTip("ext_transport")}</div>${wall}</div>`;
-  return s;
+  ] : [];
+  return {
+    summary,
+    alerts: list.flatMap(h => forUser(alertsOf(h))),
+    metaErr: STANDALONE_META.err ? t("admin.host_custom_meta_err", {err: STANDALONE_META.err}) : "",
+    personalBannerHtml: list.length ? personalHostHintBanner("custom") : "",
+    helpHtml: helpTip("ext_transport"),
+    wallHtml: list.length ? list.map(h => hostCard(h, {mode: "custom", where: "custom", curDrw, meta: standaloneMetaOf(h.id)})).join("") : "",
+    empty: list.length ? null : {
+      title: t("admin.host_custom_empty_title"),
+      desc: t("admin.host_custom_empty_desc"),
+      actions: canAddHost() ? [opsEmptyAct("add", "button", `+ ${t("common.core_add_host")}`, {drw: "#/ext/new", cls: "btn pri mini-btn"})] : [],
+    },
+  };
 }
+function hostsCustomFromModel(m) {
+  let s = summaryStripFromModel(m.summary);
+  if (m.alerts.length) s += `<div class="alerts">${m.alerts.map(a => `<div>⚠ ${esc(a)}</div>`).join("")}</div>`;
+  if (m.metaErr) s += `<div class="rn-err" style="margin-bottom:10px">${esc(m.metaErr)}</div>`;
+  s += m.personalBannerHtml;
+  const body = m.empty ? hostsEmptyStateFromModel(m.empty) : `<div class="hwall custom-wall">${m.wallHtml}</div>`;
+  return s + `<div class="card"><div class="chd wrap"><b>${esc(t("common.core_htab_custom"))}</b>${m.helpHtml}</div>${body}</div>`;
+}
+// 可删：仅离线单文件（无 v2-ops）回退使用，随 M4 离线导出改造一并移除。
+function hostsCustomTab() { return hostsCustomFromModel(hostsCustomModel()); }
 const fleetOtherSummary = all => {
   const cnt = k => all.filter(x => x.state === k).length;
   const stoppedN = all.filter(x => x.platform_stopped).length;
@@ -1362,86 +1475,178 @@ const fleetOtherSummary = all => {
   return [...["keepalive", "unknown", "idle"].filter(k => cnt(k)).map(k => `${FSN[k]} ${cnt(k)}`),
     downOnlyN ? `${FSN.down} ${downOnlyN}` : "", stoppedN ? t("admin.fleet_other_stopped", {n: stoppedN}) : ""].filter(Boolean).join(t("member.sh_sep_comma_full"));
 };
-// 「主机 → 平台服务器」（#/hosts/scm，#775）：承接原 SCM 平台服务器资源池卡片墙、配额、批量续租、平台核对、自动运维与组内借用
-function hostsScmTab() {
-  const F = D.fleet, r = route();
-  if (LIVE && ME && !ME.admin) {
-    if (!F || F.error || !(F.servers.length + F.mine.length)) {
-      return `<div class="card">${hostsEmptyState(esc(t("admin.fleet_self_empty_title")), esc(t("admin.fleet_self_empty_desc")), [
-        canAddHost() ? `<button type="button" class="btn pri mini-btn" data-drw="#/ext/new">+ ${esc(t("common.core_add_host"))}</button>` : "",
-        `<a class="btn mini-btn" href="#/hosts">${esc(t("admin.host_view_all"))}</a>`,
-        D.disk?.df ? `<a class="btn mini-btn" href="#/disk">${esc(t("admin.host_view_disk"))}</a>` : "",
-      ])}</div>`;
-    }
-    const all = [...F.servers, ...F.mine], al = fleetAlerts(true, false), cnt = k => all.filter(x => x.state === k).length;
-    const due = fleetDue(), dueIds = new Set(due.map(x => x.id));
-    const lease = all.filter(x => x.lease_end && !dueIds.has(x.id)).sort((a, b) => a.lease_end - b.lease_end)[0];
-    const other = fleetOtherSummary(all);
-    const pools = fPools();
-    let s = summaryStrip([
-      {k: esc(t("common.core_htab_scm")), v: esc(t("admin.fleet_sum_running", {run: cnt("job"), tot: all.length})), tip: other || t("admin.fleet_sum_other_ok")},
-      {k: esc(t(due.length ? "admin.fleet_sum_next_exp" : "admin.host_sum_earliest_exp")), v: lease ? `${leaseHtml(lease.lease_end)} · ${esc(lease.id)}` : "—", tip: lease ? `${lease.id} ${t("admin.fleet_lease_exp_tip", {ts: ts(lease.lease_end)})}` : t(due.length ? "admin.fleet_sum_no_other_lease" : "admin.fleet_sum_no_started")},
-    ]) + fleetAlertBox(al, false) + platformFaultNotes(all);
-    s += `<div class="card"><div class="chd wrap"><b>${esc(t("common.core_htab_scm"))}</b>${helpTip("scm_ops")}</div>
-      ${pools.map(poolGroup).join("") || hostsEmptyState(esc(t("admin.fleet_self_empty_pool")))} ${fLegend()}</div>`;
-    if (F.unknown?.length) s += `<div class="card"><div class="chd"><b>${esc(t("admin.fleet_unk_title"))}</b><span class="sm mut">${esc(t("admin.fleet_unk_sub_self"))}</span></div><div class="scroll"><table>
-      <tr><th>${esc(t("member.home_log_host_prefix"))}</th><th>${esc(t("admin.fleet_th_workload"))}</th><th class="r">${esc(t("member.sh_res_vram"))}</th><th>${esc(t("admin.fleet_th_dir"))}</th></tr>${F.unknown.map(w => `<tr class="link" tabindex="0" data-drw="${esc(DH.srv(w.id))}"><td class="nw"><b>${esc(w.holder)}</b> <span class="mut sm">${esc(w.id)}</span></td>
-        <td class="sm" ${tip((w.chain || []).join("\n"))}>${esc(w.label)}${(w.names || []).length ? nameSum(w.names) : ""}</td><td class="r">${mb2g(w.mb)} GiB</td><td class="sm"><code>${esc(w.cwd || "—")}</code></td></tr>`).join("")}</table></div></div>`;
-    return s;
+function scmBaseModel(mode, patch = {}) {
+  return {
+    mode, summary: [], alertBoxHtml: "", faultNotesHtml: "", opStripHtml: "", panelHtml: "", ferr: "",
+    helpHtml: "", syncHtml: "", canOps: false, opActive: false, renewHref: DH.renew(), opsNoteHtml: "",
+    grabOpsHtml: "", moreMenuHtml: "", poolsHtml: "", poolsEmpty: null, legendHtml: "", unlistedHtml: "",
+    unknownSub: "", unknownRows: [], empty: null, ...patch,
+  };
+}
+function scmQuotaSummaryItem(key, label, qInfo, tipText, bad = false) {
+  const srvN = qInfo.srv;
+  const val = `${t("admin.fleet_cards_val", {n: qInfo.n, max: qInfo.max ?? "—"})}${srvN != null && srvN !== qInfo.n ? t("admin.fleet_srv_paren", {n: srvN}) : ""}${qInfo.full && qInfo.n <= qInfo.max ? " · " + t("admin.fleet_pool_full") : ""}`;
+  return {key, label, valueText: val, tip: tipText, tone: bad ? "bad" : ""};
+}
+function hostsScmSelfModel(F) {
+  if (!F || F.error || !(F.servers.length + F.mine.length)) {
+    return scmBaseModel("self-empty", {
+      empty: {
+        title: t("admin.fleet_self_empty_title"),
+        desc: t("admin.fleet_self_empty_desc"),
+        actions: [
+          canAddHost() ? opsEmptyAct("add", "button", `+ ${t("common.core_add_host")}`, {drw: "#/ext/new", cls: "btn pri mini-btn"}) : null,
+          opsEmptyAct("all", "link", t("admin.host_view_all"), {href: "#/hosts"}),
+          D.disk?.df ? opsEmptyAct("disk", "link", t("admin.host_view_disk"), {href: "#/disk"}) : null,
+        ].filter(Boolean),
+      },
+    });
   }
+  const all = [...F.servers, ...F.mine], al = fleetAlerts(true, false), cnt = k => all.filter(x => x.state === k).length;
+  const due = fleetDue(), dueIds = new Set(due.map(x => x.id));
+  const lease = all.filter(x => x.lease_end && !dueIds.has(x.id)).sort((a, b) => a.lease_end - b.lease_end)[0];
+  const pools = fPools();
+  return scmBaseModel("self", {
+    summary: [
+      {key: "run", label: t("common.core_htab_scm"), valueText: t("admin.fleet_sum_running", {run: cnt("job"), tot: all.length}), tip: fleetOtherSummary(all) || t("admin.fleet_sum_other_ok"), tone: ""},
+      hostsLeaseSummaryItem(t(due.length ? "admin.fleet_sum_next_exp" : "admin.host_sum_earliest_exp"), lease, {
+        nameText: lease ? lease.id : "",
+        tip: lease ? `${lease.id} ${t("admin.fleet_lease_exp_tip", {ts: ts(lease.lease_end)})}` : "",
+        emptyTip: t(due.length ? "admin.fleet_sum_no_other_lease" : "admin.fleet_sum_no_started"),
+      }),
+    ],
+    alertBoxHtml: fleetAlertBox(al, false),
+    faultNotesHtml: platformFaultNotes(all),
+    helpHtml: helpTip("scm_ops"),
+    poolsHtml: pools.map(poolGroup).join(""),
+    poolsEmpty: pools.length ? null : {title: t("admin.fleet_self_empty_pool"), desc: "", actions: []},
+    legendHtml: fLegend(),
+    unknownSub: t("admin.fleet_unk_sub_self"),
+    unknownRows: fleetUnknownRows(F.unknown),
+  });
+}
+// 「主机 → 平台服务器」（#/hosts/scm，#775）单一视图模型
+function hostsScmModel() {
+  const F = D.fleet, r = route();
+  if (LIVE && ME && !ME.admin) return hostsScmSelfModel(F);
   if (!F) {
-    return `<div class="card">${hostsEmptyState(esc(t("admin.fleet_not_cfg_title")), esc(t("admin.fleet_not_cfg_desc")), [
-      `<a class="btn mini-btn" href="#/hosts">${esc(t("admin.host_view_all"))}</a>`,
-    ])}</div>`;
+    return scmBaseModel("unconfigured", {
+      empty: {
+        title: t("admin.fleet_not_cfg_title"),
+        desc: t("admin.fleet_not_cfg_desc"),
+        actions: [opsEmptyAct("all", "link", t("admin.host_view_all"), {href: "#/hosts"})],
+      },
+    });
   }
   if (F.error) {
-    return fleetAlertBox(fleetAlerts(true, false)) + `<div class="card">${hostsEmptyState(esc(t("admin.fleet_err_title")), esc(t("admin.fleet_err_desc")))}</div>`;
+    return scmBaseModel("error", {
+      alertBoxHtml: fleetAlertBox(fleetAlerts(true, false)),
+      empty: {title: t("admin.fleet_err_title"), desc: t("admin.fleet_err_desc"), actions: []},
+    });
   }
   const q = F.quota || {}, all = [...F.servers, ...F.mine], al = fleetAlerts(true, false);
   const cnt = k => all.filter(x => x.state === k).length;
   const sh = F.servers.filter(x => x.sample?.share && x.state !== "down"), free = F.servers.filter(x => x.idle_h >= FREE_H);
-  const due = fleetDue(), dueIds = new Set(due.map(x => x.id));       // 24 小时内到期的已在提醒条里，指标卡给下一个
+  const due = fleetDue(), dueIds = new Set(due.map(x => x.id));
   const lease = all.filter(x => x.lease_end && !dueIds.has(x.id)).sort((a, b) => a.lease_end - b.lease_end)[0];
-  const other = fleetOtherSummary(all);
   const privQ = poolQuota(true), pubQ = poolQuota(false);
-  const pubFull = pubQ.full;
-  const o = fops(), P = fPanel(), pools = fPools(), act = o.op?.active ? "disabled" : "";
+  const o = fops(), P = fPanel(), pools = fPools(), sepC = t("member.sh_sep_comma");
   const privSrv = privQ.servers ?? q.private, pubSrv = pubQ.servers ?? q.public;
   const privStopNote = privQ.stopped ? t("admin.fleet_stop_note_paren", {n: privQ.stopped}) : "";
   const pubStopNote = pubQ.stopped ? t("admin.fleet_stop_note_paren", {n: pubQ.stopped}) : "";
-  const sepC = t("member.sh_sep_comma");
-  let s = summaryStrip([
-    {k: esc(t("admin.fleet_priv_pool")), v: esc(`${t("admin.fleet_cards_val", {n: privQ.n, max: privQ.max ?? "—"})}${privSrv != null && privSrv !== privQ.n ? t("admin.fleet_srv_paren", {n: privSrv}) : ""}${privQ.full && privQ.n <= privQ.max ? " · " + t("admin.fleet_pool_full") : ""}`),
-      tip: `${t("admin.fleet_pool_srv_count", {n: privSrv ?? privQ.n})}${privStopNote}${(q.private_pools || []).length ? "\n" + q.private_pools.join("\n") : ""}`},
-    {k: esc(t("admin.fleet_pub_pool")), v: esc(`${t("admin.fleet_cards_val", {n: pubQ.n, max: pubQ.max ?? "—"})}${pubSrv != null && pubSrv !== pubQ.n ? t("admin.fleet_srv_paren", {n: pubSrv}) : ""}${pubFull && pubQ.n <= pubQ.max ? " · " + t("admin.fleet_pool_full") : ""}`),
-      tip: pubQ.max == null ? t("admin.fleet_pub_tip_nomax", {n: pubSrv ?? pubQ.n, stop: pubStopNote}) : pubQ.n > pubQ.max ? t("admin.fleet_pub_tip_over", {n: pubSrv ?? pubQ.n, stop: pubStopNote}) : pubFull ? t("admin.fleet_pub_tip_full", {n: pubSrv ?? pubQ.n, stop: pubStopNote}) : t("admin.fleet_pub_tip_left", {n: pubSrv ?? pubQ.n, stop: pubStopNote, left: pubQ.left}),
-      bad: pubQ.max != null && pubQ.n > pubQ.max},
-    {k: esc(t("admin.fleet_sum_run_share")), v: esc(t("admin.fleet_sum_run_share_val", {run: cnt("job"), tot: all.length, sh: sh.length})),
-      tip: t("admin.fleet_sum_share_tip", {other: other || t("admin.fleet_sum_other_ok"), sh: sh.map(x => x.holder).join(sepC) || "—", free: FREE_H, freeList: free.map(x => x.holder).join(sepC) || "—", vram: 100 * F.share.vram, util: F.share.util, cpu: 100 * F.share.cpu, mem: 100 * F.share.mem})},
-    {k: esc(t(due.length ? "admin.fleet_sum_next_exp" : "admin.host_sum_earliest_exp")), v: lease ? `${leaseHtml(lease.lease_end)} · ${esc(lease.holder)}` : "—", tip: lease ? `${lease.holder} ${t("admin.fleet_lease_exp_tip", {ts: ts(lease.lease_end)})}${due.length ? `\n${t("admin.fleet_due_soon_tip", {list: due.map(x => x.holder).join(sepC)})}` : ""}` : t(due.length ? "admin.fleet_sum_no_other_lease" : "admin.fleet_sum_no_started")},
-  ]) + fleetAlertBox(al) + platformFaultNotes(all);
   const isMergeOp = o.op?.kind === "merge" && !!P.h && !P.sid && !P.pool;
-  const ph = isMergeOp ? DH.merge() : P.h && (P.sid && srvById(P.sid) ? DH.srv(P.sid) : !P.sid && P.pool ? DH.new(P.pool) : null);   // 面板在哪个抽屉里；批量续租、核对不在抽屉里，放在页面上
-  if (ph && !(r.drw && DH[r.drw.k](r.drw.id) === ph) && !(isMergeOp && r.drw?.k === "merge")) s += opStrip(P, ph);
-  if (P.h && !ph) s += `<div class="card" id="fpanel">${P.h}</div>`;
-  if (FERR && !P.h && !r.drw) s += `<div class="rn-err" style="margin:12px 0 0">${esc(FERR)}</div>`;
-  s += `<div class="card"><div class="chd wrap"><b>${esc(t("common.core_htab_scm"))}</b>${helpTip("scm_ops")}${syncLine()}<span class="sp"></span>
-    ${canOps() ? `<button class="btn" data-drw="${DH.renew()}" ${act} ${tip(t("admin.fleet_batch_renew_tip"))}>${icon("hourglass")}${esc(t("common.renew"))}</button>` : opsNote()}
-    ${grabOpsLink()}
-    ${scmMoreMenu()}</div>
-    ${pools.map(poolGroup).join("") || hostsEmptyState(esc(t("admin.fleet_empty_none")))} ${fLegend()}</div>`;
-  s += unlistedCard();
-  if (F.unknown.length) s += `<div class="card"><div class="chd"><b>${esc(t("admin.fleet_unk_title"))}</b><span class="sm mut">${esc(t("admin.fleet_unk_sub_admin"))}</span></div><div class="scroll"><table>
-    <tr><th>${esc(t("member.home_log_host_prefix"))}</th><th>${esc(t("admin.fleet_th_workload"))}</th><th class="r">${esc(t("member.sh_res_vram"))}</th><th>${esc(t("admin.fleet_th_dir"))}</th></tr>${F.unknown.map(w => `<tr class="link" tabindex="0" data-drw="${esc(DH.srv(w.id))}"><td class="nw"><b>${esc(w.holder)}</b> <span class="mut sm">${esc(w.id)}</span></td>
-      <td class="sm" ${tip((w.chain || []).join("\n"))}>${esc(w.label)}${(w.names || []).length ? nameSum(w.names) : ""}</td><td class="r">${mb2g(w.mb)} GiB</td><td class="sm"><code>${esc(w.cwd || "—")}</code></td></tr>`).join("")}</table></div></div>`;
-  return s;
+  const ph = isMergeOp ? DH.merge() : P.h && (P.sid && srvById(P.sid) ? DH.srv(P.sid) : !P.sid && P.pool ? DH.new(P.pool) : null);
+  const showStrip = ph && !(r.drw && DH[r.drw.k](r.drw.id) === ph) && !(isMergeOp && r.drw?.k === "merge");
+  return scmBaseModel("admin", {
+    summary: [
+      scmQuotaSummaryItem("priv", t("admin.fleet_priv_pool"), {...privQ, srv: privSrv}, `${t("admin.fleet_pool_srv_count", {n: privSrv ?? privQ.n})}${privStopNote}${(q.private_pools || []).length ? "\n" + q.private_pools.join("\n") : ""}`),
+      scmQuotaSummaryItem("pub", t("admin.fleet_pub_pool"), {...pubQ, srv: pubSrv}, pubQ.max == null ? t("admin.fleet_pub_tip_nomax", {n: pubSrv ?? pubQ.n, stop: pubStopNote}) : pubQ.n > pubQ.max ? t("admin.fleet_pub_tip_over", {n: pubSrv ?? pubQ.n, stop: pubStopNote}) : pubQ.full ? t("admin.fleet_pub_tip_full", {n: pubSrv ?? pubQ.n, stop: pubStopNote}) : t("admin.fleet_pub_tip_left", {n: pubSrv ?? pubQ.n, stop: pubStopNote, left: pubQ.left}), pubQ.max != null && pubQ.n > pubQ.max),
+      {key: "run", label: t("admin.fleet_sum_run_share"), valueText: t("admin.fleet_sum_run_share_val", {run: cnt("job"), tot: all.length, sh: sh.length}), tip: t("admin.fleet_sum_share_tip", {other: fleetOtherSummary(all) || t("admin.fleet_sum_other_ok"), sh: sh.map(x => x.holder).join(sepC) || "—", free: FREE_H, freeList: free.map(x => x.holder).join(sepC) || "—", vram: 100 * F.share.vram, util: F.share.util, cpu: 100 * F.share.cpu, mem: 100 * F.share.mem}), tone: ""},
+      hostsLeaseSummaryItem(t(due.length ? "admin.fleet_sum_next_exp" : "admin.host_sum_earliest_exp"), lease, {
+        nameText: lease ? lease.holder : "",
+        tip: lease ? `${lease.holder} ${t("admin.fleet_lease_exp_tip", {ts: ts(lease.lease_end)})}${due.length ? `\n${t("admin.fleet_due_soon_tip", {list: due.map(x => x.holder).join(sepC)})}` : ""}` : "",
+        emptyTip: t(due.length ? "admin.fleet_sum_no_other_lease" : "admin.fleet_sum_no_started"),
+      }),
+    ],
+    alertBoxHtml: fleetAlertBox(al),
+    faultNotesHtml: platformFaultNotes(all),
+    opStripHtml: showStrip ? opStrip(P, ph) : "",
+    panelHtml: P.h && !ph ? P.h : "",
+    ferr: FERR && !P.h && !r.drw ? FERR : "",
+    helpHtml: helpTip("scm_ops"),
+    syncHtml: syncLine(),
+    canOps: canOps(),
+    opActive: !!o.op?.active,
+    opsNoteHtml: canOps() ? "" : opsNote(),
+    grabOpsHtml: grabOpsLink(),
+    moreMenuHtml: scmMoreMenu(),
+    poolsHtml: pools.map(poolGroup).join(""),
+    poolsEmpty: pools.length ? null : {title: t("admin.fleet_empty_none"), desc: "", actions: []},
+    legendHtml: fLegend(),
+    unlistedHtml: unlistedCard(),
+    unknownSub: t("admin.fleet_unk_sub_admin"),
+    unknownRows: fleetUnknownRows(F.unknown),
+  });
 }
-// 统一「主机」顶层页入口（#/hosts[/scm|custom]，#775、#1173）
+function hostsScmFromModel(m) {
+  if (m.mode === "self-empty" || m.mode === "unconfigured") return `<div class="card">${hostsEmptyStateFromModel(m.empty)}</div>`;
+  if (m.mode === "error") return m.alertBoxHtml + `<div class="card">${hostsEmptyStateFromModel(m.empty)}</div>`;
+  const admActs = m.mode === "admin"
+    ? `${m.syncHtml}<span class="sp"></span>${m.canOps ? `<button class="btn" data-drw="${esc(m.renewHref)}" ${m.opActive ? "disabled" : ""} ${tip(t("admin.fleet_batch_renew_tip"))}>${icon("hourglass")}${esc(t("common.renew"))}</button>` : m.opsNoteHtml}${m.grabOpsHtml}${m.moreMenuHtml}`
+    : "";
+  const poolBody = m.poolsEmpty ? hostsEmptyStateFromModel(m.poolsEmpty) : m.poolsHtml;
+  return summaryStripFromModel(m.summary) + m.alertBoxHtml + m.faultNotesHtml + m.opStripHtml
+    + (m.panelHtml ? `<div class="card" id="fpanel">${m.panelHtml}</div>` : "")
+    + (m.ferr ? `<div class="rn-err" style="margin:12px 0 0">${esc(m.ferr)}</div>` : "")
+    + `<div class="card"><div class="chd wrap"><b>${esc(t("common.core_htab_scm"))}</b>${m.helpHtml}${admActs}</div>${poolBody} ${m.legendHtml}</div>`
+    + m.unlistedHtml + fleetUnknownCardFromRows(m.unknownRows, m.unknownSub);
+}
+// 可删：仅离线单文件（无 v2-ops）回退使用，随 M4 离线导出改造一并移除。
+function hostsScmTab() { return hostsScmFromModel(hostsScmModel()); }
+// 统一「主机」顶层页入口（#/hosts[/scm|custom]，#775、#1173；保留函数签名供离线导出与部署探针）
 function hostsPage() {
   const tab = route().tab || "all";
   if (tab === "scm") return hostsScmTab();
   if (tab === "custom") return hostsCustomTab();
   return hostsAllTab();
+}
+function buildOverviewHostsContext(r = route()) {
+  const tab = r?.tab === "scm" ? "scm" : r?.tab === "custom" ? "custom" : "all";
+  return {
+    tab,
+    all: tab === "all" ? hostsAllModel() : null,
+    custom: tab === "custom" ? hostsCustomModel() : null,
+    scm: tab === "scm" ? hostsScmModel() : null,
+  };
+}
+function buildOverviewOpsBridge() {
+  return {
+    t,
+    lang: langResolved,
+    nav,
+    iconSvg: icon,
+    morphHtml,
+    syncTopHeight: () => { if (typeof syncTopHeight === "function") syncTopHeight(); },
+    fitPops: () => { if (typeof fitPops === "function") fitPops(); },
+    hideTip: () => { if (typeof hideTip === "function") hideTip(); },
+    onFlush: () => {
+      if (typeof tipCheck === "function") tipCheck();
+      if (typeof fitPops === "function") fitPops();
+    },
+    togglePoolFold: (scope, key) => {
+      poolFold(scope, key);
+      render("keep");
+    },
+    setPoolQueueFilter: (pid, val) => {
+      if (typeof poolQueueFilterSet === "function") poolQueueFilterSet(pid, val);
+    },
+    setPoolRacksOpen: (pid, open) => {
+      if (typeof poolRacksSetOpen === "function") poolRacksSetOpen(pid, open);
+    },
+    syncPoolSwitcherScroll: () => {
+      if (typeof syncEntitySwitcherScroll === "function") syncEntitySwitcherScroll();
+    },
+  };
 }
 // 独立顶层「共享盘」页（#/disk、#/disk/drive[/<pool_id>]，管理员与普通用户入口完全一致，#775/#1374）
 function diskPage(r = route()) {
