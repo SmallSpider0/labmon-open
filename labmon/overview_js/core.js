@@ -1,3 +1,8 @@
+const logPending = f => /^(?:1|true)$/i.test(String(f?.pending || "").trim());
+const logHref = f => { const q = new URLSearchParams(Object.entries(f || {}).filter(([, v]) => v)).toString(); return "#/log" + (q ? "?" + q : ""); };
+const rowKey = e => e.nid
+  ? `${e.t}|${e.kind}|${e.nid}`
+  : `${e.t}|${e.kind}|${e.host || ""}|${e.to || ""}|${e.category || ""}|${e.result || ""}|${e.code || ""}|${e.msg}|${e.detail || ""}|${e.reason || e.error || ""}`;
 const LANOFF = () => D.lan?.ok === false;          // 本机不在内网（看板连不上平台与任何一台服务器）
 const canUseFullScope = () => !!(LIVE && ME?.admin);
 let VIEW_SCOPE = "default";                        // 管理员两层只读排障范围（仅 "default" | "all"；普通用户始终 "default"）
@@ -1472,7 +1477,7 @@ function topbar(r, colab = null) {
   } else if (r.kind === "people") {
     title = t("common.nav_people");
   } else if (r.kind === "log") {
-    title = t("common.nav_log"); extra = LIVE ? logTabs(r.f) : "";
+    title = t("common.nav_log"); extra = LIVE ? '<nav id="v2-log-tabs" class="ftabs lgtabs" data-own></nav>' : "";
   } else if (r.kind === "p") {
     const p = D.projects.find(x => x.id === r.id);
     const meta = !p ? D.proj_meta?.[r.id] : null;
@@ -1594,7 +1599,7 @@ function overviewModulesForPage(r) {
   if (r.kind === "disk") return ["ov-storage", "ov-fleet", "ov-colab", "ov-account"];
   if (r.kind === "people") return ["ov-fleet", "ov-account", "ov-storage", "ov-fleetops", "ov-sched"];
   if (r.kind === "me") return ["ov-account", "ov-fleet", "ov-storage", "ov-colab"];
-  if (r.kind === "log") return ["ov-sched", "ov-fleet", "ov-fleetops", "ov-storage", "ov-colab"];
+  if (r.kind === "log") return ["v2-log"];
   return OV_LAZY_ALL;
 }
 function overviewModulesForDrawer(drw) {

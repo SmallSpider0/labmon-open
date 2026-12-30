@@ -356,15 +356,10 @@ module.exports = function register(ctx) {
     has(run(O, `(() => { ST.set("cardOpen", {"rec:home": true}); ST.set("recTab", {home: "ovr"}); const r = home({hidden: []}); ST.set("cardOpen", {}); return r; })()`), `临时指令<span class="mut">4 条</span>`, "项目级的只列一次");
   });
   t("overview", "记录：按天分组只写时分，片段写月-日 时分；平台操作合成一事；同类合并 ×N", () => {
-    const h = page(O, "#/log");
-    const last = RR[0].t;                  // 最新一条在 NOW - 60：快照在 0 点后一分钟内生成时它是昨天的，标题不带“今天”
-    has(h, `${new Date(last * 1000).toDateString() === new Date(NOW * 1000).toDateString() ? "今天 · " : ""}${run(O, `tsMD(${last})`)} 周`, "日期标题");
-    ok(!/class="rr-tm">\d\d-\d\d /.test(h), "记录页的行写了月-日");
-    has(h, `class="rr-tm">${run(O, `tsHM(${NOW - 60})`)}</span>`);
-    has(h, "续租", "合成事"); has(h, `<span class="badge b-`, "合成事的结果");
     const frag = run(O, "recSlice({}, 20)"); has(frag, `class="rr-tm">${run(O, `ts(${NOW - 60})`)}</span>`, "片段");
+    has(frag, "续租", "合成事"); has(frag, `<span class="badge b-`, "合成事的结果");
     has(frag, 'href="#/log"', "链到记录页"); has(run(O, "recSlice({host: 'srv-a'}, 40)"), 'href="#/log?host=srv-a"');
-    has(h, "worker 新加的事件", "未知种类照样列出");
+    has(frag, "worker 新加的事件", "未知种类照样列出");
   });
   // #605：总览任务卡的行数上限。srv-a 再加 12 条普通等待、40 个在跑；告警行（缺文件、依赖失败、因 CPU 被挡）与展开着的照列
   t("overview", "总览任务卡：等待表每台先列前 3 条、在跑超 30 行折起，告警行照列，展开不丢行，主机页不折（#605）", () => {
@@ -401,165 +396,6 @@ module.exports = function register(ctx) {
     run(C2, 'ST.get = (k, d) => k === "cardOpen" ? {"tk:w:srv-a": true} : d');
     ok(!page(C2, "#/").includes('data-mk="tm:w:srv-a"'), "只多一条时展开着也不该有折叠行");
   });
-  // #604：翻得深时每轮刷新不重拼整张表。DOM 桩里没有真 DOM：给 #lglist 一个只认按天块的假容器，morphHtml、template 换成计数的，看 logSync 动了哪些块
-  t("overview", "记录页：来了新的一轮只动最前那天，加载更早只接末尾，别的刷新不动列表（#604）", () => {
-    const L = ovCtx(clone(OV), RR, "#/log");
-    const row = (k, msg) => ({t: noon - 120 - k * 400, kind: "queue", msg: msg || `第 ${k} 条`, host: k % 3 ? "srv-a" : "srv-b"});
-    const rows = Array.from({length: 1000}, (_, k) => row(k)), days = rs => new Set(rs.map(e => new Date(e.t * 1000).toDateString())).size;
-    const W = {morph: [], mk: 0, rm: 0, ins: 0, inner: 0}, reset = () => Object.assign(W, {morph: [], mk: 0, rm: 0, ins: 0, inner: 0});
-    class Blk {
-      constructor(mk) { this.mk = mk; this.parent = null; }
-      getAttribute(k) { return k === "data-mk" ? this.mk : null; }
-      get nextElementSibling() { const p = this.parent; return p ? p.kids[p.kids.indexOf(this) + 1] || null : null; }
-      remove() { W.rm++; this.parent.kids.splice(this.parent.kids.indexOf(this), 1); this.parent = null; }
-    }
-    const parse = h => [...h.matchAll(/<section class="lgblk" data-mk="([^"]*)">/g)].map(m => new Blk(m[1]));
-    const box = {kids: [], get children() { return this.kids; }, get firstElementChild() { return this.kids[0] || null; },
-      set innerHTML(h) { W.inner++; this.kids = parse(h); this.kids.forEach(k => { k.parent = this; }); },
-      insertBefore(n, ref) { W.ins++; if (n.parent) n.parent.kids.splice(n.parent.kids.indexOf(n), 1); n.parent = this; this.kids.splice(ref ? this.kids.indexOf(ref) : this.kids.length, 0, n); return n; }};
-    Object.assign(L, {__box: box, __W: W, __parse: parse});
-    run(L, `MORPH_OK = true; LOG = {key: "", rows: ${JSON.stringify(rows)}, cats: {queue: 1000}, gen: D.generated, more: true};
-      const gid = document.getElementById; document.getElementById = id => id === "lglist" ? __box : gid(id);
-      const ce = document.createElement; document.createElement = tag => tag === "template" ? {set innerHTML(h) { __W.mk++; this.content = {firstElementChild: __parse(h)[0]}; }} : ce(tag);
-      morphHtml = (el, h) => { if (el.mk) __W.morph.push(el.mk); }`);
-    run(L, "render(true)");
-    const n0 = days(rows), first = [...box.kids];
-    ok(W.inner === 1 && box.kids.length === n0 && n0 >= 4, `首屏应一次写进 ${n0} 天：写 ${W.inner} 次、${box.kids.length} 块`);
-    reset(); run(L, "render(false); render('keep'); render(false)");
-    ok(!W.morph.length && !W.mk && !W.ins && !W.rm && !W.inner, "数据没变的刷新不该动列表：" + JSON.stringify(W));
-    reset(); run(L, `LOG.rows = [${JSON.stringify([-3, -2, -1].map(k => row(k / 10, "新来的 " + k)))}, ...LOG.rows].flat(); render(false)`);
-    ok(W.morph.length === 1 && W.morph[0] === first[0].mk && !W.mk && !W.ins && !W.rm && !W.inner, "来了 3 条只该局部更新最前那天：" + JSON.stringify(W));
-    ok(box.kids.every((b, i) => b === first[i]), "别的天应原样留着");
-    const older = Array.from({length: 400}, (_, k) => row(1000 + k)), add = days([...rows, ...older]) - n0;
-    reset(); run(L, `LOG.rows = [...LOG.rows, ...${JSON.stringify(older)}]; render(false)`);
-    ok(W.morph.length <= 1 && W.mk === add && W.ins === add && !W.rm && !W.inner && add >= 1, `加载更早只接末尾 ${add} 天（最后那天可能续上）：` + JSON.stringify(W));
-    ok(first.slice(0, -1).every((b, i) => box.kids[i] === b), "前面的天应原样留着");
-    reset(); run(L, `REXP.add(rowKey(LOG.rows[600])); render("keep")`);
-    ok(W.morph.length === 1 && W.morph[0] === run(L, `"d:" + new Date(LOG.rows[600].t * 1000).toDateString()`), "展开一条只该动它那天：" + JSON.stringify(W));
-    reset(); run(L, `D.hosts[0].label = "改名了"; render(false)`);
-    ok(W.morph.length === box.kids.length, "服务器改名后各天都该更新：" + JSON.stringify(W));
-  });
-  t("overview", "记录页：按天块的 content-visibility 包含不困住处置浮窗，开着浮窗的那天解除（#604 审查）", () => {
-    // content-visibility: auto 带布局与绘制包含：浮窗（.pop，窄屏 position: fixed）会被这天裁掉、定位参照变成这块
-    ok(/\.lgblk\s*\{[^}]*content-visibility:\s*auto/.test(ovHtml), "按天块应有 content-visibility: auto");
-    ok(/\.lgblk:has\(\.pop\)\s*\{\s*content-visibility:\s*visible;?\s*\}/.test(ovHtml), "开着浮窗的那天应解除包含（.lgblk:has(.pop)）");
-    const adm = ovCtx(OV, [{kind: "report", report_id: "R-x", reporter: "amy", host: "srv-a", t: NOW - 5, msg: "R-x · 现象"}], "#/log");
-    run(adm, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan"}; LOG = {key: "", rows: [{kind: "report", report_id: "R-x", reporter: "amy", host: "srv-a", t: ' + (NOW - 5) + ', msg: "R-x · 现象"}], gen: D.generated}; popToggle("rtriage", "R-x", {draft: {status: "accepted"}}); render(false)');
-    ok(/<section class="lgblk"[^>]*>(?:(?!<\/section>)[\s\S])*class="pop[ "]/.test(el(adm, "view").innerHTML), "处置浮窗应在它那天的块里（由上面的样式解除包含）");
-  });
-  t("overview", "问题报告可在记录页逐条查看，现象和多行证据转义，分类徽标、处置回执与管理员弹窗隔离正确", () => {
-    const evidence = "<img src=x>\n第二行";
-    const rows = [
-      {kind: "report", report_id: "R-a", reporter: "amy", report_kind: "bug", host: "srv-a", project: "proj-a",
-       t: noon, occurred: noon - H, msg: "R-a · reporter：<script>", detail: evidence,
-       triage: {status: "accepted", issue: 379, note: "已采纳 <b>ok</b>", by: "boss", t: noon - 30}},
-      {kind: "report", report_id: "R-b", reporter: "amy", host: "srv-a", project: "proj-a",
-       t: noon - 1, occurred: noon - H, msg: "R-b · reporter：<script>", detail: evidence},
-      {kind: "report", report_id: "R-c", reporter: "amy", report_kind: "idea", project: "proj-a",
-       t: noon - 2, msg: "R-c · reporter：改进建议", detail: "建议内容",
-       triage: {status: "need_info", note: "请补充日志", by: "boss", t: noon - 10}},
-      {kind: "report", report_id: "R-d", reporter: "amy", project: "proj-a", t: noon - 3, msg: "R-d · reporter：已上线的修复",
-       triage: {status: "deployed", issue: 380, note: "修复已随部署上线", by: "boss", t: noon - 5}},
-      {kind: "report", report_id: "R-e", reporter: "amy", project: "proj-a", t: noon - 4, msg: "R-e · reporter：合并待上线",
-       triage: {status: "fixed", issue: 381, by: "boss", t: noon - 6}},
-      {kind: "report", report_id: "R-f", reporter: "amy", project: "proj-a", t: noon - 5, msg: "R-f · reporter：上线前的旧报告",
-       triage: {status: "closed", by: "boss", t: noon - 7}},
-    ];
-    // 管理员视角：可见分类徽标、回执状态、单号、转义后说明、待处理，以及「处置 / 改处置」按钮与弹窗
-    const adm = ovCtx(OV, rows);
-    run(adm, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan"}');
-    const out = page(adm, "#/log?cat=report");
-    has(out, "问题报告");
-    has(out, "R-a · reporter：&lt;script&gt;");
-    has(out, "R-b · reporter：&lt;script&gt;");
-    has(out, "发生于 ");
-    has(out, "&lt;img src=x&gt;\n第二行");
-    ok(!out.includes(evidence), "证据必须转义");
-    has(out, ">故障</span>", "bug 分类徽标");
-    has(out, ">建议</span>", "idea 分类徽标");
-    has(out, ">已采纳</span>", "accepted 回执徽标");
-    has(out, "#379", "关联公开单号");
-    has(out, "已采纳 &lt;b&gt;ok&lt;/b&gt;", "处置说明必须转义");
-    ok(!out.includes("<b>ok</b>"), "处置说明未转义");
-    has(out, ">待处理</span>", "历史无处置记录显示待处理");
-    has(out, ">待补充</span>", "need_info 回执徽标");
-    has(out, 'data-rtriage="open" data-rid="R-a">改处置</button>', "已处置显示改处置");
-    has(out, 'data-rtriage="open" data-rid="R-b">处置</button>', "未处置显示处置");
-    // 生命周期各状态（#657）：文字来自后端注入的唯一定义
-    has(out, ">已部署</span>", "deployed 回执徽标");
-    has(out, ">已修复</span>", "fixed 回执徽标");
-    has(out, ">已完成</span>", "closed 回执徽标");
-    has(out, "#380", "已部署的关联单号");
-    run(adm, 'reportTriageAct("open", "R-a")');
-    const popHtml = el(adm, "view").innerHTML;
-    has(popHtml, "处置回执 · R-a", "管理员可打开处置弹窗");
-    has(popHtml, 'data-rtriage="save" data-rid="R-a"', "弹窗含保存按钮");
-    const rtOpts = [...popHtml.matchAll(/data-rtst="([a-z_]+)"/g)].map(m => m[1]).join(",");
-    ok(rtOpts === "accepted,fixed,deployed,closed,duplicate,out_of_scope,wontfix,need_info", "处置状态按钮应按生命周期列全部 8 种：" + rtOpts);
-    ok(!popHtml.includes('<select data-pop-field="status">'), "处置状态已改内联按钮组，不应残留原生 <select>");
-    clickOn(adm, "[data-rtst]", {rtst: "wontfix"});
-    ok(run(adm, 'POP?.draft?.status === "wontfix"'), "点击状态按钮应直接更新草稿状态");
-    has(popHtml, "已修复、已部署随合并与部署自动推进", "弹窗说明自动推进的两种");
-    // 全部记录中 report_triage 审计行与同 report_id 的原报告相邻时，不得合并为同一行导致分类/回执/改处置按钮丢失
-    const mixed = [
-      {kind: "report_triage", report_id: "R-a", reporter: "amy", status: "accepted", issue: 379, by: "boss",
-       t: noon + 10, msg: "R-a · boss 标为已采纳（#379）"},
-      rows[0],
-    ];
-    const admAll = ovCtx(OV, mixed);
-    run(admAll, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan"}');
-    const allOut = page(admAll, "#/log");
-    has(allOut, "R-a · boss 标为已采纳（#379）", "审计行照常显示");
-    has(allOut, ">故障</span>", "原报告分类徽标未因相邻审计行被合并丢失");
-    has(allOut, 'data-rtriage="open" data-rid="R-a">改处置</button>', "原报告改处置入口未因相邻审计行被合并丢失");
-    // 普通用户视角：可见自己的报告分类与处置回执，但绝无「处置 / 改处置」入口
-    const usr = ovCtx(OV, rows);
-    run(usr, 'ME = {name: "amy", admin: false, write: true, ops: false, own: ["proj-a"], hosts: ["srv-a"], entry: "lan"}');
-    const uout = page(usr, "#/log?cat=report");
-    has(uout, ">故障</span>", "普通用户可见分类徽标");
-    has(uout, ">已采纳</span>", "普通用户可见处置回执");
-    has(uout, "#379", "普通用户可见关联单号");
-    has(uout, ">待处理</span>", "普通用户可见待处理");
-    ok(!uout.includes("data-rtriage="), "普通用户不得出现处置按钮");
-  });
-  t("overview", "#939 记录页默认关键动态、四主视图顶栏、分类/时间窗下拉与跨交错 wait 聚合", () => {
-    const keyRows = [
-      {t: NOW - 10, kind: "host_down", host: "srv-a", msg: "srv-a 掉线"},
-      {t: NOW - 20, kind: "dep", host: "srv-a", project: "proj-a", msg: "依赖死锁"},
-    ];
-    const ctx = ovCtx(OV, keyRows);
-    run(ctx, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan"}');
-    const tabsHtml = run(ctx, 'LOG = {key: "", rows: ' + JSON.stringify(keyRows) + ', cats: {link: 1, queue: 1}, views: {key: 2, alerts: 2, ops: 0, report: 1, all: 52}, view: "key", gen: D.generated}; logTabs({})');
-    has(tabsHtml, "关键动态", "顶栏含关键动态");
-    has(tabsHtml, "异常与提醒", "顶栏含异常与提醒");
-    has(tabsHtml, "运维与变更", "顶栏含运维与变更");
-    has(tabsHtml, "问题报告", "顶栏含问题报告");
-    has(tabsHtml, "全部原始", "顶栏含全部原始");
-    ok((tabsHtml.match(/<a class="ftab/g) || []).length === 5, "顶栏包含 5 个一等主视图");
-    const out = run(ctx, 'logPage({})');
-    clean(out, "#939 默认关键动态");
-    has(out, 'class="seg lgdays"', "工具栏应直接内联时间窗分段按钮");
-    has(out, 'data-lg="days" data-v="1"', "时间窗分段含 24h");
-    has(out, 'data-fmenu="lg:cat"', "工具栏直接展示单层分类筛选按钮");
-    has(out, 'data-fmenu="lg:host"', "工具栏直接展示单层服务器筛选按钮");
-    ok(!out.includes('id="lgfilt-panel"') && !out.includes("<select"), "记录页已取消二级筛选面板与原生 <select>");
-    const outOpen = run(ctx, 'popToggle("menu:fm:lg:cat", "", {trigger: "fm-lg_cat"}); logPage({})');
-    has(outOpen, 'data-fmpop="lg:cat"', "点击分类按钮一步展开单层选项浮层");
-    has(outOpen, 'data-fmopt="lg:cat" data-fmval="link"', "浮层直接列可点击分类选项");
-    run(ctx, 'popClose()');
-    has(out, "已隐藏 50 条高频队列等待", "展示被过滤的高频等待数");
-    has(out, 'data-lg="view" data-v="all"', "一键切换全部原始入口");
-    const allOut = run(ctx, 'LOG.key = "view=all"; LOG.view = "all"; logPage({view: "all"})');
-    has(allOut, 'data-lg="view" data-v="key"', "全部原始视图可一键回到关键动态");
-    const grp = run(ctx, `recGroup([
-      {t: ${noon - 10}, kind: "wait", host: "srv-a", project: "proj-a", msg: "等卡1"},
-      {t: ${noon - 20}, kind: "wait", host: "srv-b", project: "proj-a", msg: "等卡2"},
-      {t: ${noon - 30}, kind: "wait", host: "srv-a", project: "proj-a", msg: "等卡3"},
-      {t: ${noon - 40}, kind: "dep", host: "srv-a", project: "proj-a", msg: "依赖死锁"},
-    ])`);
-    ok(grp.length === 3 && grp[0].rows.length === 2 && grp[1].rows.length === 1 && grp[2].rows[0].kind === "dep",
-      "同日同主机同项目 wait 跨多机交错聚合且不打乱高价值事件：" + JSON.stringify(grp.map(g => g.rows.length)));
-  });
   t("overview", "#1186/#1209 侧栏移除问题报告独立入口、总览轻提示、一等视图待处理切换、路由兼容与防裁断样式契约", () => {
     const adm = ovCtx({...OV, reports_summary: {pending: 2, total: 5}}, []);
     run(adm, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan"}');
@@ -579,16 +415,10 @@ module.exports = function register(ctx) {
       const sd = el(adm, "side").innerHTML;
       ok(/class="nav on"[^>]*href="#\/log"/.test(sd), `${h} 时侧栏应高亮记录`);
       ok(!sd.includes("问题报告"), `${h} 时侧栏不应出现独立问题报告入口`);
-      const tabs = run(adm, 'logTabs(route().f)');
-      ok(/class="ftab on"[^>]*>问题报告/.test(tabs), `${h} 时记录页顶栏应高亮问题报告一等视图`);
+      ok(run(adm, 'route().kind === "log" && (route().f.view === "report" || route().f.cat === "report")'), `${h} 路由应落到记录页问题报告视图`);
     }
     ok(JSON.stringify(run(adm, 'route("#/records/reports?pending=1")')) === JSON.stringify({kind: "log", f: {pending: "1", view: "report"}}),
       "#/records/reports?pending=1 路由兼容应落到记录页待处理报告视图");
-    const repOut = run(adm, 'LOG = {key: "view=report&pending=1", rows: [], views: {key: 5, alerts: 1, ops: 1, report: 5, all: 10}, view: "report", gen: D.generated}; logPage({view: "report", pending: "1"})');
-    has(repOut, 'data-lg="pending" data-v="1" aria-pressed="true"', "问题报告视图含仅看待处理分段按钮");
-    has(repOut, "暂无待处理问题报告", "空待处理态给出友好提示");
-    has(repOut, "查看全部报告", "空待处理态支持一键切回全部报告");
-    ok(!repOut.includes("<select"), "问题报告筛选不得使用原生 <select>");
     // 管理员待处理归 0：总览轻提示消失，侧栏仍无独立入口
     run(adm, 'D.reports_summary = {pending: 0, total: 5}');
     const homeZero = page(adm, "#/");
@@ -611,255 +441,6 @@ module.exports = function register(ctx) {
     ok(/\.rr-m\s+\.nw[^{]*\{[^}]*white-space:\s*normal/.test(ovHtml), ".rr-m 内项目胶囊须允许折行防撞裁剪");
     ok(/\.rr-d\s*\{[^}]*overflow-wrap:\s*anywhere[^}]*word-break:\s*break-word/.test(ovHtml), ".rr-d 必须双保险折行防右侧裁断");
     ok(/\.card\.rlog\s*\{\s*padding-top:\s*0;?\s*\}/.test(ovHtml), "窄屏 .card.rlog 须保持顶部贴齐并与 .lgblk 内边距对齐");
-  });
-  ta("overview", "#1186 P2 回归：待处理报告刷新移除外部已处置行（分页不受影响）与报告视图无幽灵筛选", async () => {
-    const ctx = ovCtx({...OV, reports_summary: {pending: 2, total: 2}}, []);
-    run(ctx, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan"}');
-    const r1 = {t: NOW - 10, kind: "report", report_id: "R-1", reporter: "amy", host: "srv-a", msg: "R-1 · amy：待处理1"};
-    const r2 = {t: NOW - 20, kind: "report", report_id: "R-2", reporter: "bob", host: "srv-b", msg: "R-2 · bob：待处理2"};
-    const r3 = {t: NOW - 30, kind: "report", report_id: "R-3", reporter: "amy", host: "srv-a", msg: "R-3 · amy：更早待处理"};
-    // 1. P2 #1：待处理报告刷新（mode="new"）全量替换，外部会话处置后返回子集/空列表时旧待处理行立即消失，more 同步更新
-    run(ctx, `location.hash = "#/log?view=report&pending=1"; LOG = {key: "view=report&pending=1", rows: ${JSON.stringify([r1, r2])}, views: {report: 2, all: 2}, catsAt: Date.now(), more: true, gen: D.generated, repSig: JSON.stringify(D.reports_summary)};`);
-    run(ctx, `etagFetch = async () => ({notModified: false, body: {rows: [${JSON.stringify(r2)}], more: false, view: "report", views: {report: 2, all: 2}}});`);
-    await run(ctx, 'logLoad({view: "report", pending: "1"}, "new")');
-    ok(JSON.stringify(run(ctx, "LOG.rows.map(r => r.report_id)")) === '["R-2"]' && run(ctx, "LOG.more") === false,
-      "外部处置一条后刷新应移除已消失的 R-1 并更新 more");
-    // 全部被外部处置：刷新返回空 rows，旧待处理行立即清空并展示友好空态
-    run(ctx, `etagFetch = async () => ({notModified: false, body: {rows: [], more: false, view: "report", views: {report: 2, all: 2}}});`);
-    await run(ctx, 'logLoad({view: "report", pending: "1"}, "new")');
-    ok(run(ctx, "LOG.rows.length") === 0, "外部全部处置后刷新返回空 rows 时旧待处理行应立即清空");
-    has(el(ctx, "view").innerHTML, "暂无待处理问题报告", "清空后应立即展示待处理空态提示");
-    // 分页加载（mode="old"）不受影响，仍追加更早页面
-    run(ctx, `LOG = {key: "view=report&pending=1", rows: [${JSON.stringify(r1)}], views: {report: 2, all: 2}, catsAt: Date.now(), more: true, gen: D.generated, repSig: JSON.stringify(D.reports_summary)};`);
-    run(ctx, `etagFetch = async () => ({notModified: false, body: {rows: [${JSON.stringify(r3)}], more: false, view: "report"}});`);
-    await run(ctx, 'logLoad({view: "report", pending: "1"}, "old")');
-    ok(JSON.stringify(run(ctx, "LOG.rows.map(r => r.report_id)")) === '["R-1","R-3"]' && run(ctx, "LOG.more") === false,
-      "待处理视图加载更早（old）应保留首屏并追加下一页");
-    // 外部处置令 D.reports_summary 变化（D.generated 未变）时，logPage 自动触发刷新清空已消失项
-    let fetched = 0;
-    run(ctx, `D.reports_summary = {pending: 0, total: 2};`);
-    ctx.etagFetch = async () => { fetched++; return {notModified: false, body: {rows: [], more: false, view: "report", views: {report: 2, all: 2}}}; };
-    run(ctx, 'logPage({view: "report", pending: "1"})');
-    await new Promise(r => setImmediate(r));
-    ok(fetched === 1 && run(ctx, "LOG.rows.length") === 0, "reports_summary 变化但 generated 未变时也应触发待处理刷新清空旧行");
-
-    // 2. P2 #2 + 同模式清盘：从普通记录带 who/host/days/q 切到问题报告 Tab，每个传给后端生效的参数均可见且可清除
-    const fFrom = {who: "OWNER", host: "srv-a", days: "7", q: "oom", cat: "notify", to: "amy", ncat: "host_lease", nres: "failed", pending: "1"};
-    const tabs = run(ctx, `logTabs(${JSON.stringify(fFrom)})`);
-    const repHref = (tabs.match(/href="([^"]*view=report[^"]*)"/) || [])[1] || "";
-    const repQs = repHref.replace(/&amp;/g, "&");
-    ok(repQs.includes("who=OWNER") && repQs.includes("host=srv-a") && repQs.includes("days=7") && repQs.includes("q=oom"),
-      "切入问题报告 Tab 保留共享筛选参数：" + repQs);
-    ok(!repQs.includes("cat=") && !repQs.includes("to=") && !repQs.includes("ncat=") && !repQs.includes("nres=") && !repQs.includes("pending="),
-      "切入问题报告 Tab 应清掉 cat/to/ncat/nres/pending：" + repQs);
-    // 带 who 进报告视图：工具栏保留成员筛选按钮，激活条显示可移除的 who chip，空列表不误报「还没有问题报告」
-    const repWhoF = {view: "report", who: "OWNER"};
-    run(ctx, `location.hash = "#/log?view=report&who=OWNER"; LOG = {key: "view=report&who=OWNER", rows: [], views: {report: 0, all: 0}, view: "report", gen: D.generated};`);
-    const repWhoHtml = run(ctx, `logPage(${JSON.stringify(repWhoF)})`);
-    has(repWhoHtml, 'data-fmenu="lg:who"', "报告视图必须保留成员筛选下拉按钮");
-    has(repWhoHtml, 'data-lg="rm" data-k="who"', "报告视图必须展示可一键清除的成员筛选 chip");
-    has(repWhoHtml, "没有符合筛选的记录。", "带 who 筛选为空时不得误报「还没有问题报告」");
-    ok(!repWhoHtml.includes("还没有问题报告"), "带 who 筛选为空时不应出现无筛选空态文案");
-    // 点击清除成员 chip 后，地址移除 who 且报告视图不再有 who chip
-    run(ctx, 'logSet({who: ""})');
-    ok(!run(ctx, "location.hash").includes("who="), "清除 who chip 后地址应移除 who：" + run(ctx, "location.hash"));
-    // 同模式深链兜底：手工 URL 带 since / pending / to / ncat / nres / host / who 在任意视图均可见可清，无幽灵过滤
-    const deepF = {view: "report", since: String(NOW - 3600), who: "amy", to: "bob", ncat: "host_lease", nres: "failed"};
-    run(ctx, `LOG = {key: new URLSearchParams(${JSON.stringify(deepF)}).toString(), rows: [], views: {report: 0, all: 0}, view: "report", gen: D.generated};`);
-    const deepHtml = run(ctx, `logPage(${JSON.stringify(deepF)})`);
-    for (const k of ["since", "who", "to", "ncat", "nres"]) {
-      has(deepHtml, `data-lg="rm" data-k="${k}"`, `报告视图深链残留参数 ${k} 必须可见且可清除`);
-    }
-    const notifyDeepF = {cat: "notify", host: "srv-a", who: "amy", since: String(NOW - 3600), pending: "1"};
-    run(ctx, `LOG = {key: new URLSearchParams(${JSON.stringify(notifyDeepF)}).toString(), rows: [], cats: {notify: 0}, gen: D.generated};`);
-    const notifyDeepHtml = run(ctx, `logPage(${JSON.stringify(notifyDeepF)})`);
-    for (const k of ["host", "who", "since", "pending"]) {
-      has(notifyDeepHtml, `data-lg="rm" data-k="${k}"`, `推送视图深链残留参数 ${k} 必须可见且可清除`);
-    }
-  });
-  ta("overview", "#939 切换细分分类保留有效主视图与时间窗增量刷新裁剪过期记录", async () => {
-    const ctx = ovCtx(OV, []);
-    run(ctx, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan"}');
-    // 1. 从默认关键动态（无显式 view）选队列分类，显式保留 view=key；清分类回到简洁 #/log
-    run(ctx, 'location.hash = "#/log"; logSet({cat: "queue"})');
-    let h1 = run(ctx, "location.hash");
-    ok(h1.includes("cat=queue") && h1.includes("view=key"), "默认关键动态选细分分类应保留 view=key：" + h1);
-    run(ctx, 'logSet({cat: ""})');
-    ok(run(ctx, "location.hash") === "#/log", "清除分类后回到简洁 #/log：" + run(ctx, "location.hash"));
-    // 2. 从旧链接 #/log?cat=queue 改主机筛选不强塞 view=key，保留旧链接 all 语义
-    run(ctx, 'location.hash = "#/log?cat=queue"; logSet({host: "srv-a"})');
-    let h2 = run(ctx, "location.hash");
-    ok(h2.includes("cat=queue") && h2.includes("host=srv-a") && !h2.includes("view=key"), "旧 cat 链接加筛选应保留 all 语义：" + h2);
-    // 3. 时间窗增量刷新（mode="new"）剔除已滑出窗口下界的旧行，同时保留仍在窗口内的更早分页行
-    const winStart = NOW - 86400;
-    run(ctx, `location.hash = "#/log?days=1"; LOG = {key: "days=1", rows: [
-      {t: ${winStart + 600}, kind: "host_down", host: "srv-a", msg: "窗口内分页行"},
-      {t: ${winStart - 120}, kind: "host_down", host: "srv-a", msg: "已滑出窗口旧行"},
-    ], cats: {link: 2}, views: {key: 2, all: 2}, catsAt: Date.now(), more: true, gen: D.generated - 1};`);
-    run(ctx, `etagFetch = async () => ({notModified: false, body: {
-      rows: [{t: ${NOW - 10}, kind: "op_done", host: "srv-a", msg: "刚来的新行"}],
-      since: ${winStart}, more: false, view: "key", cats: {link: 1, op: 1}, views: {key: 2, all: 2}
-    }});`);
-    await run(ctx, 'logLoad({days: "1"}, "new")');
-    const msgs = run(ctx, "LOG.rows.map(r => r.msg)");
-    ok(msgs.includes("刚来的新行") && msgs.includes("窗口内分页行") && !msgs.includes("已滑出窗口旧行"),
-      "时间窗增量刷新应剔除过期行并保留窗口内分页行：" + JSON.stringify(msgs));
-  });
-  ta("overview", "#1577 记录页列表与 cats_only=1 解耦并发、防竞态覆盖、失败容错与查找缓存失效", async () => {
-    const pend = [];
-    const O = mkCtx(ovSrc, OV, {
-      hash: "#/", filename: "overview.js",
-      fetch: u => {
-        if (!u.startsWith("records.json")) return new Promise(() => {});
-        return new Promise((resolve, reject) => pend.push({u, resolve, reject}));
-      },
-    });
-    const okResp = body => ({ok: true, status: 200, headers: {get: () => null}, json: async () => body});
-    run(O, 'location.hash = "#/log"; render(true)');
-    ok(pend.length === 2 && !pend[0].u.includes("cats=1") && pend[1].u.includes("cats_only=1"),
-      "首开应并发发出无 cats 列表请求与 cats_only=1 请求");
-    // 列表先返回立刻渲染，不等角标
-    pend[0].resolve(okResp({rows: [{t: NOW - 10, kind: "host_down", host: "srv-a", msg: "列表先到"}], more: false, view: "key"}));
-    await new Promise(r => setImmediate(r));
-    ok(run(O, "LOG.rows.length") === 1 && !run(O, "LOG.busy") && !run(O, "LOG.stale"), "列表应不等 cats_only=1 先渲染");
-    // 切到新筛选 B 后，A 的旧 cats_only=1 才晚到，不得覆盖 B
-    run(O, 'location.hash = "#/log?cat=op"; render(true)');
-    pend[1].resolve(okResp({view: "key", cats: {link: 99}, views: {key: 99, all: 99}}));
-    await new Promise(r => setImmediate(r));
-    ok(run(O, "LOG.cats") == null && run(O, "LOG.views") == null, "旧筛选晚到角标不得覆盖新筛选");
-    // B 的列表先到、角标失败：不覆盖列表也不写入报错
-    pend[2].resolve(okResp({rows: [{t: NOW - 5, kind: "op_done", host: "srv-a", msg: "B列表"}], more: false, view: "all"}));
-    pend[3].reject(new Error("boom"));
-    await new Promise(r => setImmediate(r));
-    ok(run(O, "LOG.rows[0].msg") === "B列表" && run(O, "LOG.err") === null, "cats_only 失败不得阻塞或覆盖列表");
-    // 同筛选内先发出的慢角标不得覆盖后发出的新角标
-    run(O, 'void logLoadCats({cat: "op"}, LOG, true); void logLoadCats({cat: "op"}, LOG, true);');
-    const cOld = pend[4], cNew = pend[5];
-    cNew.resolve(okResp({view: "all", cats: {op: 2}, views: {all: 2}}));
-    await new Promise(r => setImmediate(r));
-    cOld.resolve(okResp({view: "all", cats: {op: 88}, views: {all: 88}}));
-    await new Promise(r => setImmediate(r));
-    ok(run(O, "LOG.cats.op") === 2 && run(O, "LOG.views.all") === 2, "同筛选旧序号角标不得覆盖新序号角标");
-    // _recIdx / recName / recText / recDest 缓存与引用变更失效
-    const t1 = run(O, 'recText({kind: "host_down", host: "srv-a", msg: "srv-a 掉线"})');
-    ok(t1 === "掉线" && run(O, 'recName("srv-a")') === OV.hosts.find(h => h.id === "srv-a").label, "缓存后 recText/recName 正确");
-    run(O, 'D.hosts = [{id: "srv-a", label: "新名"}, ...D.hosts.slice(1)];');
-    ok(run(O, 'recName("srv-a")') === "新名" && run(O, 'recText({kind: "host_down", host: "srv-a", msg: "新名 掉线"})') === "掉线",
-      "D.hosts 引用更新后缓存应自动失效");
-  });
-  t("overview", "#812 记录页独立「推送」分类色标、中文类别 tag 徽标、筛选栏与角色可见性", () => {
-    const nRows = [
-      {t: noon - 10, kind: "notify", category: "host_lease", channel: "bark", result: "sent", sent: true, suppressed: false, code: "ok",
-       to: "boss", title: "srv-a 掉线", msg: "主机掉线与租期推送已发送（boss）", detail: "10:12 起连不上"},
-      {t: noon - 20, kind: "notify", category: "host_lease", channel: "ntfy", result: "suppressed", sent: false, suppressed: true, code: "muted",
-       reason: "已关闭「主机掉线与租期」推送类别", to: "amy", title: "srv-a 掉线", msg: "静音跳过", detail: "10:12 起连不上"},
-      {t: noon - 30, kind: "session_notify", category: "session_action", channel: "ntfy", result: "suppressed", sent: false, suppressed: true, code: "cooldown",
-       reason: "每项目 10 分钟最多 1 条", project: "proj-a", by: "amy", to: "amy", title: "需人工确认", msg: "限流拦截", detail: "等待拍板"},
-      {t: noon - 40, kind: "notify", category: "project_alert", channel: "bark", result: "failed", sent: false, suppressed: false, code: "send_failed",
-       error: "HTTP 502", to: "bob", title: "磁盘不足", msg: "发送失败", detail: "剩余 8 GiB"},
-      {t: noon - 50, kind: "notify", category: "test", channel: "ntfy", result: "sent", sent: true, suppressed: false, code: "ok",
-       to: "amy", title: "labmon 试推", msg: "试推已发送", detail: "手机推送已连通"},
-    ];
-    const admSnap = {...clone(OV), accounts: [{name: "boss", person: "boss"}, {name: "amy", person: "OWNER"}, {name: "bob", person: "PERSON3"}]};
-    const adm = ovCtx(admSnap, nRows);
-    run(adm, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan"}');
-    const aout = page(adm, "#/log?cat=notify");
-    clean(aout, "#812 管理员推送记录页");
-    has(aout, 'class="btn fm-btn on" data-fmenu="lg:cat"', "已选推送分类按钮应高亮 .on");
-    has(aout, 'class="lgchip"', "已激活筛选应保留横向 .lgchip");
-    has(aout, 'data-fmenu="lg:to"', "管理员直接见单层成员筛选按钮");
-    has(aout, 'data-fmenu="lg:ncat"', "直接见单层推送类别筛选按钮");
-    has(aout, 'class="seg lgdays lgnres"', "推送状态筛选改为 4 段 .seg 胶囊");
-    for (const [v, lab] of [["", "全部"], ["sent", "已发送"], ["suppressed", "已拦截"], ["failed", "失败"]]) {
-      has(aout, `data-lg="nres" data-v="${v}"`, `状态胶囊含 ${v || "all"}`);
-      has(aout, `>${lab}</button>`, `状态胶囊文案含 ${lab}`);
-    }
-    ok(!aout.includes('data-fmenu="lg:nres"'), "推送状态不再使用下拉筛选菜单");
-    ok(!aout.includes("已拦截/静音"), "缩短「已拦截/静音」文案为「已拦截」");
-    ok(!aout.includes("<select"), "推送记录页不应包含原生 <select>");
-    has(aout, "主机掉线与租期", "见中文类别 tag 徽标");
-    has(aout, "实验会话请求操作", "见会话类别 tag 徽标");
-    has(aout, "测试推送", "见测试推送类别 tag 徽标");
-    has(aout, "rr ok", "成功行着色 ok");
-    has(aout, "rr mute dim", "主动策略拦截（muted/dnd/info_muted）灰色淡显");
-    has(aout, "rr warn", "限流/非预期拦截行着色 warn");
-    has(aout, "rr bad", "失败行着色 bad");
-    has(aout, "静音跳过", "区分静音跳过状态名");
-    has(aout, "限流拦截", "区分限流拦截状态名");
-    has(aout, 'data-rto="amy"', "管理员见目标成员快捷筛选小签");
-    has(aout, "Bark", "见 Bark 通道");
-    has(aout, "ntfy", "见 ntfy 通道");
-    has(aout, "HTTP 502", "见失败原因");
-    ok(!aout.includes("×2"), "相邻推送行不得被 recGroup 折叠合并");
-    // 普通用户视角：无「成员」筛选按钮、无 data-rto 目标成员小签，保留类别与状态筛选
-    const usr = ovCtx(clone(OV), nRows.filter(r => r.to === "amy"));
-    run(usr, 'ME = {name: "amy", admin: false, write: true, ops: false, own: ["proj-a"], hosts: ["srv-a"], entry: "lan"}');
-    const uout = page(usr, "#/log?cat=notify");
-    clean(uout, "#812 普通用户推送记录页");
-    ok(!uout.includes('data-fmenu="lg:to"'), "普通用户不应出现成员筛选按钮");
-    ok(!uout.includes("data-rto="), "普通用户不应出现他人成员小签");
-    has(uout, 'data-fmenu="lg:ncat"', "普通用户保留推送类别筛选");
-    has(uout, 'class="seg lgdays lgnres"', "普通用户保留 4 段状态筛选");
-    has(uout, "实验会话请求操作", "普通用户见类别徽标");
-    // #1767：色阶降噪、严重度徽标、合并 N 条、长正文折叠/展开、dnd/info_muted 双语及普通用户脱敏安全枚举渲染
-    const longDet = "第 1 行告警明细：srv-a 持续高负载\n第 2 行告警明细：共享盘写入延迟升高至 120 ms/次\n第 3 行告警明细：请检查正在运行的作业日志与临时文件占用情况";
-    const rows1767 = [
-      {t: NOW - 10, kind: "notify", nid: "u1", category: "host_lease", severity: "urgent", count: 2, channel: "bark", result: "sent", sent: true, code: "ok", to: "boss", title: "srv-a 掉线", detail: longDet},
-      {t: NOW - 20, kind: "notify", nid: "i1", category: "fleet_ops", severity: "info", channel: "bark", result: "sent", sent: true, code: "ok", to: "boss", title: "维护完成", detail: "例行巡检完成"},
-      {t: NOW - 30, kind: "notify", nid: "w1", category: "project_alert", severity: "warn", channel: "ntfy", result: "suppressed", suppressed: true, code: "dnd", reason_code: "dnd", reason: "当前处于免打扰时段", to: "amy"},
-      {t: NOW - 40, kind: "notify", nid: "m1", category: "fleet_ops", severity: "info", channel: "bark", result: "suppressed", suppressed: true, code: "info_muted", reason_code: "info_muted", reason: "未开启例行回执", to: "boss"},
-      {t: NOW - 50, kind: "notify", nid: "n1", category: "host_lease", result: "suppressed", suppressed: true, code: "no_push", reason_code: "no_push", reason: "未配置个人推送通道", to: "carol"},
-    ];
-    const c1767 = ovCtx(admSnap, rows1767);
-    run(c1767, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan"}');
-    const h1767 = page(c1767, "#/log?cat=notify");
-    clean(h1767, "#1767 推送记录降噪与折叠");
-    has(h1767, "rr ok rr-info", "sent 且 info 级轻淡展示");
-    has(h1767, '<span class="badge b-bad tag-sm">紧急</span>', "urgent 贴红色紧急徽标");
-    has(h1767, '<span class="badge b-mute tag-sm">常规</span>', "info 贴灰淡常规徽标");
-    ok(!h1767.includes(">警告<") && !h1767.includes(">warn<"), "warn 不堆严重度标签");
-    has(h1767, '<span class="rr-n rr-cnt">合并 2 条</span>', "count > 1 贴合并 N 条胶囊");
-    has(h1767, "rr-d rr-d-clip", "超 2 行正文默认折叠截断");
-    ok(!h1767.includes("第 3 行告警明细"), "折叠态不直接暴露第 3 行");
-    const longKey = run(c1767, `rowKey(${JSON.stringify(rows1767[0])})`);
-    run(c1767, `REXP.add(${JSON.stringify(longKey)}); render(false);`);
-    has(el(c1767, "view").innerHTML, "第 3 行告警明细", "复用 REXP 展开完整 detail");
-    // 普通用户接收 users.event_view 脱敏回执（无 code/reason/error/title/detail）
-    const safeRows = [
-      {t: NOW - 11, kind: "notify", to: "amy", category: "host_lease", result: "suppressed", reason_code: "cat_disabled", reason_cat: "host_lease", channel: "ntfy", severity: "warn", msg: "个人推送回执"},
-      {t: NOW - 12, kind: "notify", to: "amy", category: "project_alert", result: "suppressed", reason_code: "dnd", channel: "ntfy", severity: "warn", msg: "个人推送回执"},
-      {t: NOW - 13, kind: "notify", to: "amy", category: "host_lease", result: "suppressed", reason_code: "info_muted", channel: "ntfy", severity: "info", msg: "个人推送回执"},
-      {t: NOW - 14, kind: "notify", to: "amy", category: "host_lease", result: "sent", channel: "ntfy", severity: "urgent", count: 2, msg: "个人推送回执"},
-    ];
-    const uSafe = ovCtx(clone(OV), safeRows);
-    run(uSafe, 'ME = {name: "amy", admin: false, write: true, ops: false, own: ["proj-a"], hosts: ["srv-a"], entry: "lan"}');
-    const hSafe = page(uSafe, "#/log?cat=notify");
-    clean(hSafe, "#1767 普通用户脱敏推送回执");
-    ok(!hSafe.includes("发送失败"), "脱敏回执不应误标红发送失败");
-    has(hSafe, "已关闭「主机掉线与租期」推送类别", "安全枚举 cat_disabled 渲染中文原因");
-    has(hSafe, "当前处于免打扰时段", "安全枚举 dnd 渲染中文原因");
-    has(hSafe, "未开启常规回执", "安全枚举 info_muted 渲染中文原因");
-    has(hSafe, "合并 2 条", "脱敏回执保留合并条数");
-    has(hSafe, "rr mute dim", "脱敏策略拦截灰淡降噪");
-    has(hSafe, "rr ok", "脱敏成功行着色 ok");
-    // 回归（#812 Codex P2）：同秒、同标题、不同正文的两条推送（无论带 nid 还是历史无 nid）rowKey 必须互异且不因 logLoad 去重丢失
-    const sameSec = [
-      {t: NOW - 15, kind: "notify", category: "project_alert", channel: "ntfy", result: "sent", sent: true, code: "ok",
-       to: "amy", title: "实验项目", msg: "项目异常与告警推送已发送（amy）：实验项目", detail: "任务 A 失败"},
-      {t: NOW - 15, kind: "notify", category: "project_alert", channel: "ntfy", result: "sent", sent: true, code: "ok",
-       to: "amy", title: "实验项目", msg: "项目异常与告警推送已发送（amy）：实验项目", detail: "任务 B 磁盘不足"},
-      {t: NOW - 15, kind: "notify", nid: "n1", category: "project_alert", channel: "ntfy", result: "sent", sent: true, code: "ok",
-       to: "amy", title: "实验项目", msg: "项目异常与告警推送已发送（amy）：实验项目", detail: "完全同文第 1 条"},
-      {t: NOW - 15, kind: "notify", nid: "n2", category: "project_alert", channel: "ntfy", result: "sent", sent: true, code: "ok",
-       to: "amy", title: "实验项目", msg: "项目异常与告警推送已发送（amy）：实验项目", detail: "完全同文第 1 条"},
-    ];
-    const dedupCtx = ovCtx(clone(OV), sameSec);
-    run(dedupCtx, 'ME = {name: "amy", admin: false, write: true, ops: false, own: ["proj-a"], hosts: ["srv-a"], entry: "lan"}');
-    const keys = sameSec.map((_, i) => run(dedupCtx, `rowKey(${JSON.stringify(sameSec[i])})`));
-    ok(new Set(keys).size === 4, "同秒同标题不同正文或不同 nid 的 4 条推送必须生成 4 个唯一 rowKey：" + JSON.stringify(keys));
-    const dout = page(dedupCtx, "#/log?cat=notify");
-    has(dout, "任务 A 失败", "同秒同标题第 1 条保留");
-    has(dout, "任务 B 磁盘不足", "同秒同标题第 2 条保留");
   });
   t("overview", "刷新不冲掉输入：焦点在输入框或正文里选着字时定时刷新只记 PENDING", () => {
     O.location.hash = "#/"; run(O, "render(true)");
@@ -906,7 +487,7 @@ module.exports = function register(ctx) {
     for (const r of ROUTES) { const h = page(E, r); ok(!raw(h), r + " 没转义"); }
     for (const tab of TABS) { E.RTAB = tab; for (const r of ["#/", "#/host/srv-a", "#/host/srv-b"]) ok(!raw(page(E, r)), `${r} ${tab} 没转义`); }
     E.RTAB = "done";
-    for (const [r, what] of [["#/", "总览"], ["#/host/srv-a", "主机页"], ["#/hosts/scm", "组内"], ["#/disk", "共享盘"], ["#/hosts/scm/srv/srv-d", "服务器抽屉"], ["#/hosts/scm/srv/srv-a", "自用主机抽屉"], ["#/people/NEWBIE", "人员抽屉"], ["#/log", "记录页"], ["#/hosts/scm/auto", "保活守护"], ["#/hosts/scm/renew", "批量续租抽屉"]])
+    for (const [r, what] of [["#/", "总览"], ["#/host/srv-a", "主机页"], ["#/hosts/scm", "组内"], ["#/disk", "共享盘"], ["#/hosts/scm/srv/srv-d", "服务器抽屉"], ["#/hosts/scm/srv/srv-a", "自用主机抽屉"], ["#/people/NEWBIE", "人员抽屉"], ["#/hosts/scm/auto", "保活守护"], ["#/hosts/scm/renew", "批量续租抽屉"]])
       has(page(E, r), BADESC, what + " 没把恶意串转义后写出来：");
     E.RTAB = "log"; has(page(E, "#/host/srv-a"), BADESC, "worker 日志");
     E.RTAB = "ovr"; has(page(E, "#/host/srv-a"), "proj-b", "临时指令");
@@ -928,7 +509,7 @@ module.exports = function register(ctx) {
   /* ---------- 工作台：字段大量缺省 ---------- */
   let S;
   t("sparse", "缺省快照装得起来", () => { S = ovCtx(OVS, RR); has(el(S, "view").innerHTML, "运行 / 排队"); });
-  for (const r of ["#/", "#/host/srv-c", "#/host/srv-old", "#/host/srv-lan", "#/host/srv-bad", "#/host/srv-slow", "#/log"])
+  for (const r of ["#/", "#/host/srv-c", "#/host/srv-old", "#/host/srv-lan", "#/host/srv-bad", "#/host/srv-slow"])
     t("sparse", `路由 ${r} 渲染不报错、不漏 NaN/undefined`, () => clean(page(S, r), r));
   t("sparse", "总览：不在内网、组内与共享盘读不了的错误都写出来；没有调度卡", () => {
     const h = page(S, "#/"); has(h, "组内服务器数据读不了：boom"); has(h, "共享盘数据读不了：boom"); has(h, "当前无在跑或排队"); ok(!h.includes("按份额轮流"));

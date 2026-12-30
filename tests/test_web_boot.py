@@ -135,13 +135,11 @@ async function main() {
     return;
   }
   if (req.mode === "log_cats_nonblocking") {
-    const ctx = mkBaseCtx({protocol: "http:", hash: "#/"});
-    const dm = req.offlineHtml.match(/<script id="labmon-offline-data" type="application\/json">([\s\S]*?)<\/script>/);
-    const sm = req.offlineHtml.match(/<script>([\s\S]*?)<\/script>/);
-    ctx.document.getElementById("labmon-offline-data").textContent = dm[1];
+    const ctx = mkBaseCtx({protocol: "http:", hash: "#/log"});
+    new vm.Script(req.islandJs, {filename: "v2-log.js"}).runInContext(ctx);
     let listCalls = 0, catsCalls = 0;
     let rejectCats;
-    ctx.fetch = async url => {
+    const fetchFn = async url => {
       const s = String(url);
       if (s.includes("cats_only=1")) {
         catsCalls++;
@@ -150,17 +148,39 @@ async function main() {
       listCalls++;
       return mkResp(200, {view: "key", rows: [{t: req.adminSnap.generated, kind: "done", msg: "CATS_INDEP_ROW"}], more: false, cats: null, views: null});
     };
-    new vm.Script(sm[1], {filename: "log.js"}).runInContext(ctx);
-    run(ctx, "ME = " + JSON.stringify(req.adminMe) + "; D = " + JSON.stringify(req.adminSnap) + "; location.hash = '#/log';");
-    run(ctx, "LOG = {key: '', rows: [], cats: null, views: null, more: false}; void logLoad({}, '');");
-    await new Promise(r => setImmediate(r));
-    await new Promise(r => setImmediate(r));
-    const rowsAfterList = run(ctx, "LOG.rows.map(x => x.msg)");
-    const viewAfterList = ctx.document.getElementById("view").innerHTML;
+    const el = ctx.document.getElementById("v2-mount");
+    const h = ctx.__LABMON_V2__.mountLog(el, {
+      t: k => k,
+      lang: () => "zh-CN",
+      nav: () => {},
+      apiClient: {
+        getRecords: async (params) => {
+          const qs = new URLSearchParams(Object.entries(params || {}).filter(([, v]) => v !== undefined && v !== "").map(([k, v]) => [k, String(v)])).toString();
+          try {
+            const r = await fetchFn("records.json" + (qs ? "?" + qs : ""));
+            return {ok: true, status: 200, data: await r.json()};
+          } catch (e) {
+            return {ok: false, status: 0, error: String(e && e.message || e), network: true};
+          }
+        },
+        postReportTriage: async () => ({ok: false, status: 500, error: "unused"}),
+      },
+    }, {
+      lang: "zh-CN",
+      filter: {},
+      context: {
+        live: true, isAdmin: true, canFullScope: true, generated: req.adminSnap.generated, currentHash: "#/log", reportsSummary: null,
+        hosts: [], hostIds: [], serverIds: [], hostLabels: {}, hostHolders: {}, eventCats: [], projects: [], visibleProjectIds: [],
+        projectColors: {}, accounts: [], people: [], opNames: {},
+      },
+    });
+    for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+    const viewAfterList = el.innerHTML;
     rejectCats();
-    await new Promise(r => setImmediate(r));
-    const rowsAfterFail = run(ctx, "LOG.rows.map(x => x.msg)");
-    console.log(JSON.stringify({listCalls, catsCalls, rowsAfterList, rowsAfterFail, hasRow: viewAfterList.includes("CATS_INDEP_ROW") || rowsAfterList.includes("CATS_INDEP_ROW")}));
+    for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+    const viewAfterFail = el.innerHTML;
+    h.unmount();
+    console.log(JSON.stringify({listCalls, catsCalls, hasBefore: viewAfterList.includes("CATS_INDEP_ROW"), hasAfter: viewAfterFail.includes("CATS_INDEP_ROW")}));
     return;
   }
   if (req.mode === "project_ok") {
@@ -413,11 +433,11 @@ class WebBootTest(LargeTest):
         self.assertIn("labmon serve", got["view"])
 
     def test_log_cats_slow_or_failed_does_not_block_rows(self):
-        offline = C.render_offline("overview.html", S.overview())
-        got = self._run_probe("log_cats_nonblocking", {"offlineHtml": offline})
+        island_js = (ROOT / "labmon" / "web_dist" / "v2-log.js").read_text(encoding="utf-8")
+        got = self._run_probe("log_cats_nonblocking", {"islandJs": island_js})
         self.assertEqual((got["listCalls"], got["catsCalls"]), (1, 1))
-        self.assertEqual(got["rowsAfterList"], ["CATS_INDEP_ROW"])
-        self.assertEqual(got["rowsAfterFail"], ["CATS_INDEP_ROW"])
+        self.assertTrue(got["hasBefore"])
+        self.assertTrue(got["hasAfter"])
 
     def test_project_boot_proxy_title_and_lang_sync(self):
         got = self._run_probe("project_ok", {"me": {"name": "boss", "role": "admin", "admin": True, "resolved_lang": "en"}})
@@ -476,19 +496,23 @@ class WebBootTest(LargeTest):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_v2_island_mounts_and_unmounts_in_bare_dom_stub(self):
-        """零 node_modules 裸 Node + dom.js 下可加载并挂载预构建 Vue 3 冒烟岛，响应式更新、切语与卸载均无泄露。"""
+        """零 node_modules 裸 Node + dom.js 下可加载并挂载预构建 Vue 3 记录页岛，响应式更新、切语与卸载均无泄露。"""
         script = (
             'const fs=require("fs"),vm=require("vm"),assert=require("node:assert/strict");'
             'const {mkBaseCtx,leak}=require(process.argv[1]);'
-            'const ctx=mkBaseCtx();'
+            'const ctx=mkBaseCtx({hash:"#/log"});'
             'new vm.Script(fs.readFileSync(process.argv[2],"utf8"),{filename:"v2-log.js"}).runInContext(ctx);'
             'assert.equal(ctx.__LABMON_V2__.version,1);'
+            'assert.equal(typeof ctx.__LABMON_V2__.mountLog,"function");'
             'const el=ctx.document.getElementById("v2-mount");'
-            'let lang="zh-CN";const dict={"zh-CN":{"common.nav_log":"记录"},en:{"common.nav_log":"Activity"}};'
-            'const h=ctx.__LABMON_V2__.mountLogSmoke(el,{t:k=>dict[lang][k]||k,lang:()=>lang,nav:()=>{}},{count:5});'
-            'const h1=el.innerHTML;assert.equal(leak(h1),null);assert.ok(h1.includes("记录")&&h1.includes(">5<"));'
-            '(async()=>{lang="en";h.onLangChange("en");h.update({count:9});await Promise.resolve();'
-            'const h2=el.innerHTML;assert.equal(leak(h2),null);assert.ok(h2.includes("Activity")&&h2.includes(">9<"));'
+            'let lang="zh-CN";const dict={"zh-CN":{"member.home_log_need_serve":"需在线服务"},en:{"member.home_log_need_serve":"Requires server"}};'
+            'const baseCtx={live:false,isAdmin:false,canFullScope:false,generated:0,currentHash:"#/log",reportsSummary:null,'
+            'hosts:[],hostIds:[],serverIds:[],hostLabels:{},hostHolders:{},eventCats:[],projects:[],visibleProjectIds:[],'
+            'projectColors:{},accounts:[],people:[],opNames:{}};'
+            'const h=ctx.__LABMON_V2__.mountLog(el,{t:k=>dict[lang][k]||k,lang:()=>lang,nav:()=>{}},{lang,filter:{},context:baseCtx});'
+            'const h1=el.innerHTML;assert.equal(leak(h1),null);assert.ok(h1.includes("需在线服务"));'
+            '(async()=>{lang="en";h.onLangChange("en",false);await Promise.resolve();'
+            'const h2=el.innerHTML;assert.equal(leak(h2),null);assert.ok(h2.includes("Requires server"));'
             'h.unmount();assert.equal(el.innerHTML,"");})().catch(e=>{console.error(e);process.exit(1);});'
         )
         proc = subprocess.run(

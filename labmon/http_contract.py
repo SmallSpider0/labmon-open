@@ -1,6 +1,7 @@
-"""看板只读 HTTP 契约。只在请求入口解析查询，响应形状供离线生成和测试核对。"""
+"""看板 HTTP 契约。只在请求入口解析查询，响应形状供离线生成和测试核对。"""
 import math
 from dataclasses import dataclass
+from types import UnionType
 from typing import Annotated, Literal, Never, NotRequired, TypedDict, cast, get_args
 from urllib.parse import parse_qs, urlsplit
 
@@ -343,6 +344,43 @@ class ReportsSummary(TypedDict):
     total: int
 
 
+_REPORT_TEXT = r"^(?![\s\S]*[\u0000-\u001f\ud800-\udfff])"
+_REPORT_ID = Annotated[str, "去首尾空白前最多 80 字，不能全为空白。",
+                       {"minLength": 1, "maxLength": 80, "pattern": _REPORT_TEXT, "not": {"pattern": r"^\s*$"}}]
+_BATCH_ID = Annotated[str, "不能含空字符，去首尾空白后为 1 到 80 字。",
+                      {"pattern": r"^(?![\s\S]*\u0000)\s*\S(?:[\s\S]{0,78}\S)?\s*$"}]
+_RETURNED_ID = Annotated[str, "已去首尾空白的报告编号。",
+                         {"minLength": 1, "maxLength": 80, "pattern": r"^(?![\s\S]*\u0000)\S(?:[\s\S]*\S)?$"}]
+
+
+class _TriageFields(TypedDict):
+    status: ReportStatus
+    note: NotRequired[Annotated[str | None, "空串或 null 表示无说明，非空时不能全为空白。",
+                                {"maxLength": 200, "pattern": _REPORT_TEXT, "not": {"type": "string", "pattern": r"^\s+$"}}]]
+    issue: NotRequired[Annotated[int | None, "关联单号，须用整数写法。", {"minimum": 1, "maximum": 10**7}]]
+
+
+class ReportTriageSingle(_TriageFields):
+    report_id: _REPORT_ID
+    report_ids: NotRequired[None]
+
+
+class ReportTriageBatch(_TriageFields):
+    report_ids: Annotated[list[_BATCH_ID], "优先于 report_id，按去重前的数量校验。", {"minItems": 1}]
+
+
+ReportTriageReq = ReportTriageSingle | ReportTriageBatch
+
+
+class ReportTriageResp(TypedDict):
+    rc: Literal[0]
+    out: str
+    report_id: _RETURNED_ID
+    report_ids: Annotated[list[_RETURNED_ID], "按首次出现顺序去重，首项为 report_id。", {"minItems": 1, "uniqueItems": True}]
+    triage: ReportTriage
+    reports_summary: ReportsSummary
+
+
 class OverviewAccess(TypedDict):
     own: list[str]
     hosts: list[str]
@@ -377,13 +415,13 @@ class MissingSnapshot(TypedDict):
 
 
 OverviewUnavailable = ApiError | MissingSnapshot
-OPEN_OBJECTS = (RecordBase, GeneralRecord, ReportRecord, NotifyRecord, ColabState, OverviewSnap)
+OPEN_OBJECTS = (RecordBase, GeneralRecord, ReportRecord, NotifyRecord, ColabState, OverviewSnap, ReportTriageSingle, ReportTriageBatch)
 ALIASES = {
     "RecordView": RecordView, "ReportStatus": ReportStatus, "ReportKind": ReportKind,
     "NotifyKind": NotifyKind, "NotifyResult": NotifyResult, "Severity": Severity, "Channel": Channel,
     "RecordRow": RecordRow, "RecordCounts": RecordCounts, "RecordsResp": RecordsResp,
     "TokenScope": TokenScope, "Language": Language, "Role": Role, "Entry": Entry,
-    "OverviewUnavailable": OverviewUnavailable,
+    "OverviewUnavailable": OverviewUnavailable, "ReportTriageReq": ReportTriageReq,
 }
 
 
@@ -391,7 +429,7 @@ ALIASES = {
 class Operation:
     path: str
     handler: str
-    params: type
+    params: type | UnionType
     response: object
     errors: tuple[tuple[int, object], ...]
     description: str
@@ -415,4 +453,7 @@ OPERATIONS = (
     Operation("/overview.json", "_get_overview_json", ScopeParams, OverviewSnap,
               (*_AUTH, (426, ClientOutdated), (503, OverviewUnavailable)),
               "首屏和记录页的部分投影。仅普通用户有 access。", coverage="projection", cached=True),
+    Operation("/api/report/triage", "_api_report_triage", ReportTriageReq, ReportTriageResp,
+              ((400, ApiError), *_AUTH, (404, ApiError), (409, Standby | ApiError), (415, ApiError), (426, ClientOutdated)),
+              "管理员在主节点标记报告处置状态。任一编号不存在时整批不写入。", method="POST", scope="reports", admin=True),
 )

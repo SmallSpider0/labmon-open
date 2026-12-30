@@ -123,8 +123,7 @@ async function main() {
       O = mkCtx(legacyScript("index.html"), D, {hash: "#/", filename: "overview.js", me: null});
     }
     O.RR = rec;
-    run(O, `recs = q => ({rows: RR.rows || [], gen: D.generated, more: !!RR.more});
-      LOG = {key: "", rows: RR.rows || [], cats: RR.cats || {}, gen: D.generated, more: !!RR.more}`);
+    run(O, "recs = q => ({rows: RR.rows || [], gen: D.generated, more: !!RR.more});");
     return "";
   });
   if (O) {
@@ -141,7 +140,7 @@ async function main() {
       const miss = run(O, "overviewMissingModules(overviewModulesForRoute(route())).length");
       if (miss) throw new Error(`${r} 仍有 ${miss} 个懒加载模块未就位`);
       const g = id => O.document.getElementById(id).innerHTML;
-      const top = g("top"), view = g("view"), drw = run(O, 'DKEY ? document.getElementById("drwp").innerHTML : ""');
+      const top = g("top"), view = g("view"), tabs = r === "#/log" ? g("v2-log-tabs") : "", drw = run(O, 'DKEY ? document.getElementById("drwp").innerHTML : ""');
       if (r !== "#/") {
         if (/<div class="card empty">加载中[….]*(?:\s*<button[^>]*data-ov-retry=|<\/div>)/.test(view) || top.includes('<span class="sm mut">加载中…</span>')) {
           throw new Error(`${r} 仍渲染懒加载占位符`);
@@ -150,7 +149,7 @@ async function main() {
           throw new Error(`${r} 抽屉仍渲染懒加载占位符`);
         }
       }
-      return [top, view, drw].join("\n");
+      return [top, tabs, view, drw].join("\n");
     });
   }
 

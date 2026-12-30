@@ -1,11 +1,12 @@
 import { nextTick } from "vue";
 import { describe, expect, it } from "vitest";
-import { mountLogSmoke } from "../src/entries/v2-log";
+import "../src/entries/v2-log";
+import { mountLogSmoke } from "../src/entries/v2-log-smoke";
 
-describe("web/src/entries/v2-log 最小 Vue 3 岛", () => {
-  it("注册全局入口并支持响应式更新、切语与干净卸载", async () => {
+describe("web/src/entries/v2-log 入口与冒烟岛", () => {
+  it("注册全局入口 mountLog 且冒烟岛支持响应式更新、切语与干净卸载", async () => {
     expect(window.__LABMON_V2__?.version).toBe(1);
-    expect(typeof window.__LABMON_V2__?.mountLogSmoke).toBe("function");
+    expect(typeof window.__LABMON_V2__?.mountLog).toBe("function");
 
     const host = document.createElement("div");
     document.body.appendChild(host);

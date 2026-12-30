@@ -1,4 +1,4 @@
-"""从看板只读契约生成 OpenAPI 和 TypeScript，--check 只比对已提交产物。"""
+"""从看板契约生成 OpenAPI 和 TypeScript，--check 只比对已提交产物。"""
 from __future__ import annotations
 
 import argparse
@@ -89,6 +89,8 @@ class Schemas:
             out: dict = {"type": "object", "properties": props, "additionalProperties": tp in C.OPEN_OBJECTS}
             if tp.__required_keys__:
                 out["required"] = [k for k in props if k in tp.__required_keys__]
+            if tp in (C.ReportTriageBatch, C.ReportTriageResp):
+                props["report_ids"]["maxItems"] = records.REPORT_BATCH
             if tp is C.MeResp:
                 out["allOf"] = me_conditions()
             if tp.__doc__:
@@ -98,6 +100,8 @@ class Schemas:
             return {"type": "string", "enum": list(args)}
         if origin is Literal and len(args) == 1 and type(args[0]) is bool:
             return {"type": "boolean", "const": args[0]}
+        if origin is Literal and len(args) == 1 and type(args[0]) is int:
+            return {"type": "integer", "const": args[0]}
         if origin in (Union, UnionType):
             return {"oneOf": [self.schema(t, where) for t in args]}
         if origin is list and len(args) == 1:
@@ -116,11 +120,14 @@ class Schemas:
 
     def operation(self, op: C.Operation) -> dict:
         params = []
-        self.schema(op.params, op.path)
-        fields = self.definitions[op.params.__name__]["properties"]
-        for name, field in fields.items():
-            params.append({"in": "query", "name": name, "description": field["description"],
-                           "schema": {k: v for k, v in field.items() if k != "description"}})
+        request = self.schema(op.params, op.path)
+        summary = op.description
+        if op.method == "GET":
+            summary += "支持 HEAD，无响应体。"
+            fields = self.definitions[request["$ref"].split("/")[-1]]["properties"]
+            for name, field in fields.items():
+                params.append({"in": "query", "name": name, "description": field["description"],
+                               "schema": {k: v for k, v in field.items() if k != "description"}})
         if op.cached:
             params.append({"in": "header", "name": "If-None-Match", "schema": {"type": "string"}})
         responses = {}
@@ -130,7 +137,7 @@ class Schemas:
             if cached:
                 headers.update({"ETag": {"description": "普通和 gzip 表示分别计算。", "schema": {"type": "string"}},
                                 "Vary": {"schema": {"type": "string", "const": "Accept-Encoding"}}})
-            description = STATUS[status]
+            description = "请求体或长度不合法" if status == 400 and op.method == "POST" else STATUS[status]
             if tp is C.OverviewUnavailable:
                 description += "，快照尚未生成时返回空对象"
             responses[str(status)] = {
@@ -139,15 +146,18 @@ class Schemas:
             }
             if cached:
                 responses["304"] = {"description": "ETag 命中，无响应体。", "headers": headers}
-        return {
-            "operationId": op.handler.lstrip("_"), "description": op.description + "支持 HEAD，无响应体。",
+        result = {
+            "operationId": op.handler.lstrip("_"), "description": summary,
             "x-coverage": op.coverage, "x-route": {k: getattr(op, k) for k in ("handler", "scope", "admin", "lan", "own", "ops")},
             "parameters": params, "responses": responses,
         }
+        if op.method == "POST":
+            result["requestBody"] = {"required": True, "content": {"application/json": {"schema": request}}}
+        return result
 
 
 STATUS = {200: "成功", 400: "查询参数不合法", 401: "未登录或凭据失效", 403: "权限或入口检查未通过",
-          409: "当前为备用节点", 426: "客户端低于最低版本", 503: "权限或配置持续变化"}
+          404: "找不到问题报告", 409: "当前为备用节点", 415: "请求须使用 application/json", 426: "客户端低于最低版本", 503: "权限或配置持续变化"}
 
 
 def document() -> dict:
@@ -160,7 +170,7 @@ def document() -> dict:
         schemas.schema(base, base.__name__)
     return {
         "openapi": "3.1.0",
-        "info": {"title": "labmon 看板只读接口", "version": "1.0.0"},
+        "info": {"title": "labmon 看板接口", "version": "1.0.0"},
         "x-coverage": {
             "frozenRoutes": len(serve.ROUTES),
             "full": sum(op.coverage == "full" for op in C.OPERATIONS),

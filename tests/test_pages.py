@@ -216,7 +216,15 @@ class PagesTest(LargeTest):
         for f in self._page_sources():
             with open(os.path.join(ROOT, "labmon", f), encoding="utf-8") as fh:
                 s = fh.read()
-            self.assertEqual(len(re.findall(r"""method\s*:\s*["'`]post""", s, re.I)), int(f == "common.js"), f)
+            is_v2_dist = f.startswith("web_dist/")
+            if is_v2_dist:
+                # 预构建 Vue 3 岛经 web/src/api/client.ts 唯一 requestJson 发请求，若含 POST 必须带 application/json
+                posts = re.findall(r"""method\s*:\s*["'`]post""", s, re.I)
+                self.assertLessEqual(len(posts), 1, f)
+                if posts:
+                    self.assertRegex(s, r"""["']Content-Type["']\]?\s*[:=]\s*["']application/json["']""", f)
+            else:
+                self.assertEqual(len(re.findall(r"""method\s*:\s*["'`]post""", s, re.I)), int(f == "common.js"), f)
             self.assertNotRegex(s, r"XMLHttpRequest|sendBeacon", f)
             for m in re.finditer(r"<form\b[^>]*>", s):
                 self.assertIn('method="post"', m[0], f)
@@ -224,10 +232,10 @@ class PagesTest(LargeTest):
             self.assertEqual(len(re.findall(r"<form\b", s)), {"overview_js/account.js": 2, "login.html": 1}.get(f, 0), f)
             if f == "common.js":
                 self.assertRegex(s, r'const postJSON = \(url, body = \{\}, how\) => api\(url, \{method: "POST", headers: \{"Content-Type": "application/json"\}')
-            # 总览启动时 common.js 尚未加载，只允许读请求。其余页面仍统一走 api。
+            # 总览启动时 common.js 尚未加载，只允许读请求。预构建 Vue 3 岛统一经 client.ts。其余页面仍统一走 api。
             if f == "web_boot.js":
                 self.assertNotRegex(s, r"""(?i)\bmethod\s*:\s*["'`](?!get["'`])""")
-            else:
+            elif not is_v2_dist:
                 self.assertEqual(len(re.findall(r"\bfetch\(", s)), int(f == "common.js"), f)
             self.assertEqual(s.count("看板服务连不上"), 0, f)
             if f == "common.js":
@@ -369,18 +377,31 @@ class PagesTest(LargeTest):
         ids = [row["id"] for row in tests]
         self.assertEqual(len(ids), len(set(ids)), "ledger.json 存在重复稳定 ID")
         self.assertEqual(ledger["total"], len(tests))
-        self.assertEqual(ledger["total"], len(self.results))
-        expected_groups = {g: c for g, c in sorted(actual_counts.items())}
+        legacy_tests = [row for row in tests if row.get("runner", "legacy") == "legacy"]
+        vitest_tests = [row for row in tests if row.get("runner") == "vitest"]
+        self.assertEqual(len(legacy_tests) + len(vitest_tests), len(tests), "ledger.json 存在未知 runner 值")
+        self.assertEqual(len(legacy_tests), len(self.results), "ledger.json legacy 条数与 check.js 不一致")
+        all_group_counts = Counter(row["g"] for row in tests)
+        expected_groups = {g: c for g, c in sorted(all_group_counts.items())}
         ledger_groups = {g: info["count"] for g, info in sorted(ledger["groups"].items())}
         self.assertEqual(ledger_groups, expected_groups, "ledger.json 分组计数与实际不一致")
         for g, info in ledger["groups"].items():
             self.assertTrue(str(info.get("domain", "")).strip(), f"ledger.json 分组 {g} 缺少 domain 说明")
-        ledger_pairs = {(row["g"], row["n"]) for row in tests}
+        ledger_pairs = {(row["g"], row["n"]) for row in legacy_tests}
         actual_pairs = set(pairs)
         self.assertEqual(
             ledger_pairs,
             actual_pairs,
-            f"ledger.json 与 check.js 不一致：缺={sorted(actual_pairs - ledger_pairs)[:5]} 多={sorted(ledger_pairs - actual_pairs)[:5]}",
+            f"ledger.json legacy 与 check.js 不一致：缺={sorted(actual_pairs - ledger_pairs)[:5]} 多={sorted(ledger_pairs - actual_pairs)[:5]}",
+        )
+        vitest_ids = {row["id"] for row in vitest_tests}
+        found_vitest_ids = set()
+        for spec in sorted((Path(ROOT) / "web" / "tests").rglob("*.spec.ts")):
+            found_vitest_ids.update(re.findall(r"\[ledger:([a-z0-9_]+:[0-9a-f]{10})\]", spec.read_text(encoding="utf-8")))
+        self.assertEqual(
+            vitest_ids,
+            found_vitest_ids,
+            f"ledger.json vitest 与 web/tests 不一致：缺={sorted(vitest_ids - found_vitest_ids)[:5]} 多={sorted(found_vitest_ids - vitest_ids)[:5]}",
         )
 
     def test_help_source_contract(self):
@@ -392,12 +413,7 @@ class PagesTest(LargeTest):
         defined = set(re.findall(r"^\s{2}([a-zA-Z0-9_]+)\s*:\s*\{", m.group(1), re.M))
         self.assertTrue(defined, "HELP_TIPS 不应为空")
 
-        used = set()
-        for p in sorted((pkg / "overview_js").glob("*.js")):
-            if p.name == "help.js":
-                continue
-            src = p.read_text(encoding="utf-8")
-            used.update(re.findall(r"""\bhelpTip\(\s*["']([a-zA-Z0-9_]+)["']\s*\)""", src))
+        used = self._used_help_tip_keys(pkg)
 
         dead = sorted(used - defined)
         orphan = sorted(defined - used)
@@ -442,6 +458,20 @@ class PagesTest(LargeTest):
         self.assertIn("helpTip", concepts, "docs/concepts.md 唯一实现表未登记 helpTip")
         agents = Path(ROOT, "AGENTS.md").read_text(encoding="utf-8")
         self.assertIn("help.js", agents, "AGENTS.md 审查清单未写入同步核对 help.js 的约束")
+
+    @staticmethod
+    def _used_help_tip_keys(pkg):
+        used = set()
+        for p in sorted((pkg / "overview_js").glob("*.js")):
+            if p.name == "help.js":
+                continue
+            used.update(re.findall(r"""\bhelpTip\(\s*["']([a-zA-Z0-9_]+)["']\s*\)""", p.read_text(encoding="utf-8")))
+        web_src = Path(ROOT, "web", "src")
+        if web_src.is_dir():
+            for p in sorted(web_src.rglob("*")):
+                if p.suffix in {".ts", ".vue"}:
+                    used.update(re.findall(r"""\bhelpTipHtml\?\.\(\s*["']([a-zA-Z0-9_]+)["']\s*\)""", p.read_text(encoding="utf-8")))
+        return used
 
     def _assert_help_deep_links(self, pkg, help_src, tips):
         # 校验 HELP_TIPS 中的 deep 字段均指向有效的 HELP_DEEP_SPECS，且对应 sec/userSec 章节包含该展开块，

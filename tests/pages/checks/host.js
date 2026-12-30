@@ -271,7 +271,7 @@ module.exports = function register(ctx) {
     const al = run(O, "alertsOf(D.hosts[0]).map(a => a.msg)").join("\n"); has(al, `beta_eval_s1 因 CPU 被挡 ${run(O, "dur(900)")}：CPU 不够`);
     ok(!al.includes("alpha_train_s2 因 CPU"), "没被 CPU 挡的也报了");
     ok(JSON.stringify(run(O, 'evk("io_suspect")')) === JSON.stringify(["读写拥塞嫌疑", "warn", "disk"]), "io_suspect 的名字与分类");
-    has(page(O, "#/log"), "读写拥塞嫌疑：alpha_train_s1");
+    has(run(O, "recList(RR)"), "读写拥塞嫌疑：alpha_train_s1");
   });
   t("overview", "告警给谁看（#142）：依赖等不来、因 CPU 被挡只给实验会话，不算总览、侧栏与主机圆点，主机页折在「给实验会话的提示」里", () => {
     const to = run(O, "alertsOf(D.hosts[0]).map(a => [a.to, a.msg])"), ag = to.filter(([w]) => w === "agent").map(([, m]) => m);

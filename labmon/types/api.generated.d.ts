@@ -297,6 +297,34 @@ export type ReportTriage = {
   issue?: number;
 };
 
+export type ReportTriageBatch = {
+  status: ReportStatus;
+  note?: string | null;
+  issue?: number | null;
+  report_ids: ReadonlyArray<string>;
+  [key: string]: unknown;
+};
+
+export type ReportTriageReq = ReportTriageSingle | ReportTriageBatch;
+
+export type ReportTriageResp = {
+  rc: 0;
+  out: string;
+  report_id: string;
+  report_ids: ReadonlyArray<string>;
+  triage: ReportTriage;
+  reports_summary: ReportsSummary;
+};
+
+export type ReportTriageSingle = {
+  status: ReportStatus;
+  note?: string | null;
+  issue?: number | null;
+  report_id: string;
+  report_ids?: null;
+  [key: string]: unknown;
+};
+
 export type ReportsSummary = {
   pending: number;
   total: number;

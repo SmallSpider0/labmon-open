@@ -4438,7 +4438,7 @@ function reportTriagePop(e) {
   return popConfirm(btn, open, body, go, true);
 }
 function _findReportRow(rid) {
-  const fromLog = LOG?.rows?.find(x => x.kind === "report" && x.report_id === rid);
+  const fromLog = typeof LOG !== "undefined" && LOG?.rows?.find(x => x.kind === "report" && x.report_id === rid);
   if (fromLog) return fromLog;
   for (const c of Object.values(RECS)) {
     const hit = c?.rows?.find(x => x.kind === "report" && x.report_id === rid);
@@ -4447,7 +4447,7 @@ function _findReportRow(rid) {
   return null;
 }
 function _patchReportTriage(rid, tr) {
-  if (LOG?.rows) for (const x of LOG.rows) if (x.kind === "report" && x.report_id === rid) x.triage = tr;
+  if (typeof LOG !== "undefined" && LOG?.rows) for (const x of LOG.rows) if (x.kind === "report" && x.report_id === rid) x.triage = tr;
   for (const c of Object.values(RECS)) if (c?.rows) for (const x of c.rows) if (x.kind === "report" && x.report_id === rid) x.triage = tr;
 }
 async function reportTriageAct(act, rid) {
@@ -4473,7 +4473,7 @@ async function reportTriageAct(act, rid) {
     if (r.body?.triage) _patchReportTriage(rid, r.body.triage);
     if (r.body?.reports_summary && typeof r.body.reports_summary === "object") D.reports_summary = r.body.reports_summary;
     const curR = route();
-    if (curR?.kind === "log" && logPending(curR.f) && LOG?.rows) {
+    if (curR?.kind === "log" && logPending(curR.f) && typeof LOG !== "undefined" && LOG?.rows) {
       LOG.rows = LOG.rows.filter(x => !(x.kind === "report" && x.report_id === rid));
     }
     if (POP === ref) POP = null;

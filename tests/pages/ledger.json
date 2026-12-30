@@ -2,735 +2,3634 @@
   "version": 1,
   "total": 703,
   "groups": {
-    "announcements": {"domain": "全站公告横幅与管理抽屉", "count": 9},
-    "archive": {"domain": "项目归档、恢复与侧栏入口", "count": 6},
-    "auth": {"domain": "登录账号、权限边界与会话失效", "count": 48},
-    "auth_scope": {"domain": "管理员两层只读排障范围隔离", "count": 8},
-    "collect": {"domain": "公共采集/模板与单页内联约束", "count": 8},
-    "common": {"domain": "双页公共组件、路由与本地存储", "count": 36},
-    "compact": {"domain": "项目页大规模并行收起与分组", "count": 6},
-    "escape": {"domain": "恶意字符串与 SVG 防拉伸转义", "count": 2},
-    "fleet": {"domain": "AMD ROCm 与异构池卡型筛选", "count": 1},
-    "gsq": {"domain": "项目页已完成收起小方块交互", "count": 4},
-    "help": {"domain": "两层内嵌帮助提示与抽屉路由", "count": 8},
-    "home": {"domain": "总览时间线模型、复用与单轮 KPI 去重", "count": 3},
-    "host": {"domain": "个人主机 CPU 配额、无卡中性态与徽章", "count": 1},
-    "joint": {"domain": "同盘多算力池联合认领与去重展示", "count": 14},
-    "maintenance": {"domain": "运维代操作入口、三步抽屉与追踪", "count": 9},
-    "manage": {"domain": "项目管理抽屉、登记分组与配置", "count": 19},
-    "mobile": {"domain": "窄屏防溢出、表格卡片化与导航", "count": 19},
-    "overview": {"domain": "工作台路由、抽屉与总览业务回归", "count": 299},
-    "per_host": {"domain": "清单单机并发上限提示与调并发", "count": 3},
-    "pool_limit": {"domain": "共有池单格任务时长上限与四态徽标", "count": 4},
-    "project": {"domain": "项目页区块、KPI、任务表与刷新", "count": 104},
-    "reg": {"domain": "队列登记搬迁、移除与接回旧项目", "count": 9},
-    "sparse": {"domain": "字段大量缺省与离线/空态降级", "count": 12},
-    "syntax": {"domain": "脚本编译语法与单脚本标签约束", "count": 5},
-    "timeline": {"domain": "双页时间线缩放、滞回与增量性能", "count": 66}
+    "announcements": {
+      "domain": "全站公告横幅与管理抽屉",
+      "count": 9
+    },
+    "archive": {
+      "domain": "项目归档、恢复与侧栏入口",
+      "count": 6
+    },
+    "auth": {
+      "domain": "登录账号、权限边界与会话失效",
+      "count": 48
+    },
+    "auth_scope": {
+      "domain": "管理员两层只读排障范围隔离",
+      "count": 8
+    },
+    "collect": {
+      "domain": "公共采集/模板与单页内联约束",
+      "count": 8
+    },
+    "common": {
+      "domain": "双页公共组件、路由与本地存储",
+      "count": 36
+    },
+    "compact": {
+      "domain": "项目页大规模并行收起与分组",
+      "count": 6
+    },
+    "escape": {
+      "domain": "恶意字符串与 SVG 防拉伸转义",
+      "count": 2
+    },
+    "fleet": {
+      "domain": "AMD ROCm 与异构池卡型筛选",
+      "count": 1
+    },
+    "gsq": {
+      "domain": "项目页已完成收起小方块交互",
+      "count": 4
+    },
+    "help": {
+      "domain": "两层内嵌帮助提示与抽屉路由",
+      "count": 8
+    },
+    "home": {
+      "domain": "总览时间线模型、复用与单轮 KPI 去重",
+      "count": 3
+    },
+    "host": {
+      "domain": "个人主机 CPU 配额、无卡中性态与徽章",
+      "count": 1
+    },
+    "joint": {
+      "domain": "同盘多算力池联合认领与去重展示",
+      "count": 14
+    },
+    "maintenance": {
+      "domain": "运维代操作入口、三步抽屉与追踪",
+      "count": 9
+    },
+    "manage": {
+      "domain": "项目管理抽屉、登记分组与配置",
+      "count": 19
+    },
+    "mobile": {
+      "domain": "窄屏防溢出、表格卡片化与导航",
+      "count": 19
+    },
+    "overview": {
+      "domain": "工作台路由、抽屉与总览业务回归",
+      "count": 299
+    },
+    "per_host": {
+      "domain": "清单单机并发上限提示与调并发",
+      "count": 3
+    },
+    "pool_limit": {
+      "domain": "共有池单格任务时长上限与四态徽标",
+      "count": 4
+    },
+    "project": {
+      "domain": "项目页区块、KPI、任务表与刷新",
+      "count": 104
+    },
+    "reg": {
+      "domain": "队列登记搬迁、移除与接回旧项目",
+      "count": 9
+    },
+    "sparse": {
+      "domain": "字段大量缺省与离线/空态降级",
+      "count": 12
+    },
+    "syntax": {
+      "domain": "脚本编译语法与单脚本标签约束",
+      "count": 5
+    },
+    "timeline": {
+      "domain": "双页时间线缩放、滞回与增量性能",
+      "count": 66
+    }
   },
   "tests": [
-    {"id": "announcements:1fd58dcb51", "g": "announcements", "n": "关闭后自动提位与跨账号本地隐藏严格隔离"},
-    {"id": "announcements:7e43c0629a", "g": "announcements", "n": "双页唯一实现：横幅渲染、过滤、账号隔离存储与链接白名单仅在 common.js 定义一次"},
-    {"id": "announcements:3f4994fa3c", "g": "announcements", "n": "旧快照无 announcements 字段或为空列表：两页顶栏零横幅且无泄漏"},
-    {"id": "announcements:b7576567fe", "g": "announcements", "n": "权限边界：普通用户零管理入口泄露，公网与备用节点管理员只读展示"},
-    {"id": "announcements:fe10f33ade", "g": "announcements", "n": "独立项目页同步渲染、内嵌 iframe 去重与跨生效/到期边界轮询刷新"},
-    {"id": "announcements:56b50d87b8", "g": "announcements", "n": "窄屏公告横幅两行布局：双页 CSS 同步 640px 断点与空操作区隐藏且桌面端无回归"},
-    {"id": "announcements:1cc67f8cae", "g": "announcements", "n": "管理员抽屉：4 快捷模板、urgent 24h 硬联动、三态区分、发布/编辑/撤下闭环、错误保留与编辑期防轮询覆盖"},
-    {"id": "announcements:4881756475", "g": "announcements", "n": "防 XSS 红线：标题正文纯文本转义、恶意链接拦截、外链 opener 隔离与反代相对路径"},
-    {"id": "announcements:190943d35a", "g": "announcements", "n": "顶栏单条与多条折叠、三档色与系统横幅不可关"},
-    {"id": "archive:1fe9ac8a3f", "g": "archive", "n": "侧栏「已归档 N 个」与已归档的抽屉：路由、列出（移除的登记折起、没动的）、恢复弹窗、关掉回到总览；归档了的项目的管理抽屉指过去"},
-    {"id": "archive:86c3a84717", "g": "archive", "n": "已归档抽屉紧凑列表（#1194）：搜索（标题与 id）、3 种排序、登记展开、清空筛选、关闭复位与防裁切 CSS 守卫"},
-    {"id": "archive:02ab0648b3", "g": "archive", "n": "恢复与归档乐观更新并改走 poll，不调 collectNow 且拦截在途旧 poll 回包（#1656）"},
-    {"id": "archive:5fadfcfd20", "g": "archive", "n": "恶意快照：已归档的抽屉、归档节、侧栏都转义"},
-    {"id": "archive:382db3d0d6", "g": "archive", "n": "永久删除要求管理员和当前归档批次的确认"},
-    {"id": "archive:6a6f5bd8b3", "g": "archive", "n": "管理抽屉最下面的危险区（#133）：红框、一句话、「归档项目」；能归档的给确认弹窗（这一轮读到几条登记、删什么留什么），不能的置灰写 archive_block 的原因；离线页、没数据时各有说明"},
-    {"id": "auth:6afb472ea7", "g": "auth", "n": "#1110 批 B 账号与接入抽屉瘦身：忙碌态禁用头像菜单、新建抽屉 AI 预览默认折叠且按钮置顶、编辑态基本信息置顶与折叠"},
-    {"id": "auth:e328b62e07", "g": "auth", "n": "#1184/#1216/#1239/#1520 aiOnboardPrompt 精简三段 Colab 提示词、按 cliReady 兜底且零明文令牌"},
-    {"id": "auth:9e282bb70b", "g": "auth", "n": "#1197 管理员长期有效令牌：内网勾选 admin 显示可用开关并提交 never_expire，公网禁用提示，列表标示「长期有效」"},
-    {"id": "auth:ba8b249948", "g": "auth", "n": "#1216 账号页 Google 邮箱按需加载、保存同步、清空二次确认与跨账号缓存清理"},
-    {"id": "auth:080d3eb344", "g": "auth", "n": "#1234 非 Colab 页面 UI 去 AI 味、去套娃、去无 SSH 私钥误挂、修正引导断链与凭据条拆分"},
-    {"id": "auth:b526c2d338", "g": "auth", "n": "#1504 PR 1 英文推送摘要、auto 语言同步、6 张字典表、通知记录与历史 Token 友好名"},
-    {"id": "auth:171eb33fba", "g": "auth", "n": "#1542：自用日常机/专用外部机双语场景、--quiet-offline 提示词、非常驻开机开关回显与保存及 mac-bob 灰点静默离线态"},
-    {"id": "auth:96ab22b9a1", "g": "auth", "n": "#1749 PR-2 主机 AI 接入提示词包含 AMD CLI 安装验证且不污染其他场景"},
-    {"id": "auth:32fcd2d722", "g": "auth", "n": "#1815 未配推送时「通知推送」页签延续红点与「账号与安装」页内轻量引导闭环"},
-    {"id": "auth:e070e362cb", "g": "auth", "n": "#352 推送弹窗指引、类别开关免重填密钥、令牌/Colab 提示与无项目空首页引导"},
-    {"id": "auth:c21677168e", "g": "auth", "n": "#736/#754：AI 优先接入主机抽屉两层精简选项与交互式提问、首页引导两步与自动收起、常驻新项目入口去双加号与只读隔离"},
-    {"id": "auth:f4f30f3fac", "g": "auth", "n": "#812 #/me/push 最近 5 条推送卡片与管理员人员抽屉直达推送记录链接"},
-    {"id": "auth:28e9be7cdc", "g": "auth", "n": "#841 登录页体验优化：等宽分段条、实时防错提示（不禁用按钮）、内存带入不进 URL、need_setup 自动跳转与 setup_expired 处理"},
-    {"id": "auth:6aa2a9ca21", "g": "auth", "n": "「我的账号」四区保留看板断连与恢复提示"},
-    {"id": "auth:cc1c415ca2", "g": "auth", "n": "「我的账号」四区共用正文布局，采集只留在看板"},
-    {"id": "auth:de34a3e0eb", "g": "auth", "n": "「我的账号」能做什么说人话、不列作用域名；项目归属写人员名、账号放悬停（#15）"},
-    {"id": "auth:9b25b64bb4", "g": "auth", "n": "「我的账号」：改口令两遍不一样不发；建令牌发 /api/tokens/add、原文只显示一次（复制、知道了），离开这页就收起；退出发 /api/logout 后回登录页"},
-    {"id": "auth:25126d4d14", "g": "auth", "n": "「我的账号」：角色、入口、能做什么；改口令表单（口令管理认得出）；登录的浏览器（这个浏览器不给吊销）与令牌；转义"},
-    {"id": "auth:9a30a530e7", "g": "auth", "n": "「管理 → 账号」：自己不能重置、删除，最后一个管理员撤不掉；等设口令、锁定的状态；确认弹窗；转义"},
-    {"id": "auth:6189cc3d2f", "g": "auth", "n": "人员目录：同一人只一张卡，双入口切换详情，冲突与只读权限分别显示"},
-    {"id": "auth:ddf0a0dcc9", "g": "auth", "n": "人员详情：重置口令确认后发 /api/users/reset 并显示新的设置码；出错写在弹窗里"},
-    {"id": "auth:b7d9320a7d", "g": "auth", "n": "从组内人员开通账号，设置码跟随原抽屉并在离开后清空"},
-    {"id": "auth:12ff5f2bf6", "g": "auth", "n": "从组内服务器和共享盘打开人员抽屉，离开账号区会清除设置码"},
-    {"id": "auth:8133e96a52", "g": "auth", "n": "令牌创建响应晚到时，切走再回来也不显示原文"},
-    {"id": "auth:38ebcb199d", "g": "auth", "n": "会话失效：取数据拿到 401 就回登录页（带着视图）；项目页从 p/<id>/ 回看板根的登录页"},
-    {"id": "auth:10c2fe1127", "g": "auth", "n": "共有型算力池入口与旧借用池隔离（#212、#240）：管理员空池态侧栏常驻并显示空态新建入口，普通用户非池成员严格隐藏；项目管理抽屉不再出现旧池字样"},
-    {"id": "auth:ad9a61a472", "g": "auth", "n": "共有型算力池前端权限隔离、独占池屏蔽与首页 noHost 提示收口（#212）"},
-    {"id": "auth:3f77c9e95a", "g": "auth", "n": "关闭口令浮窗后，迟到的错误不会显示在另一个浮窗"},
-    {"id": "auth:a23e6e72ec", "g": "auth", "n": "刚加入的普通用户有入门提示，命令行下载保留公网路径前缀"},
-    {"id": "auth:ee3e560ff8", "g": "auth", "n": "可把自己项目的清单从未授权主机搬到获授权主机"},
-    {"id": "auth:04e4a5f4e8", "g": "auth", "n": "同一轮概览刷新更新项目和主机权限"},
-    {"id": "auth:635a4c96b3", "g": "auth", "n": "安装和新建项目都按课题接入，先复用已有项目"},
-    {"id": "auth:910d37fd0d", "g": "auth", "n": "已开账号的组员服务器自动接入调度、我的服务器切换与首页 noHost 仅监控收口（#224）"},
-    {"id": "auth:741db84154", "g": "auth", "n": "已能用主机的普通用户不再看到「开始使用」的开主机提示（#15）"},
-    {"id": "auth:372c5bbdcb", "g": "auth", "n": "普通用户入口开放（#211，无池数据时安全降级）：我的资源侧栏、本人服务器/抽屉、本人共享盘与防泄密；poll 带 D.fleet 不误刷"},
-    {"id": "auth:9e597a0c1f", "g": "auth", "n": "普通用户只改自己的项目，调度卡严格隔离他人项目并按 people_n 算应得份额（#441）"},
-    {"id": "auth:6d59b512d5", "g": "auth", "n": "普通用户：侧栏没有组内服务器与「管理」，有「我」；没有立即采集、调度按钮与平台操作；组内页只说要管理员；记录没有平台操作这类"},
-    {"id": "auth:e842dbfc3c", "g": "auth", "n": "登录页：1 个防闪白脚本 + 1 个主 <script>、能编译；有账号时是登录，名字口令带 autocomplete；没有账号时直接是设口令，写着怎么建第一个管理员"},
-    {"id": "auth:881292c914", "g": "auth", "n": "登录页：提交发 api/login，成功回 next（带着视图）；失败写原因、清掉口令"},
-    {"id": "auth:0b9760b301", "g": "auth", "n": "管理员二选一连服务器 SSH 开关、固定私钥指引与用户侧移除下拉（#822、#861、#865）"},
-    {"id": "auth:04bdd83ee3", "g": "auth", "n": "管理员从公网入口来：平台操作的按钮换成一句「请从内网入口操作，或为此管理员开启公网平台操作」，项目的写操作照常"},
-    {"id": "auth:ef9817a588", "g": "auth", "n": "管理员从公网入口来：账号管理只在内网入口，人员页不取账号列表、说一句不标红（#17）"},
-    {"id": "auth:5885f39e64", "g": "auth", "n": "管理员换主人、开主机走对应接口，普通用户可以试推"},
-    {"id": "auth:d3e2d147b4", "g": "auth", "n": "纯算力池普通用户侧边栏共享盘一级入口、移动端去重与 3 处 UX 打磨（#549）"},
-    {"id": "auth:edfe789b8d", "g": "auth", "n": "纯算力池用户前端交互、#/me 与人员页展示、全归还空态及接入指引（#501 PR 2）"},
-    {"id": "auth:31dd501e96", "g": "auth", "n": "自定义头像渲染收口、#/me 裁剪预览上传与恢复默认（#458）"},
-    {"id": "auth:ccbbc71ce1", "g": "auth", "n": "获准管理员公网显示平台操作"},
-    {"id": "auth:ef8a76190f", "g": "auth", "n": "路径前缀（#165）：工作台在 /pfx/、项目页在 /pfx/p/<id>/ 时，取数、写请求、iframe、链接、回登录页与登录后的跳转都留在 /pfx/ 下"},
-    {"id": "auth_scope:1889d35c1a", "g": "auth_scope", "n": "scope=all 他人个人机卡片与抽屉展示只读提示且零写操作按钮"},
-    {"id": "auth_scope:c1f407eb85", "g": "auth_scope", "n": "scope=all 算力池与 Colab 私有池只读排障并隐藏所有控制/凭据/旧权重按钮"},
-    {"id": "auth_scope:454cc5d96f", "g": "auth_scope", "n": "他人项目抽屉成员头像复用全站唯一组件，覆盖自定义头像、无头像配色兜底、防碰撞与未认领占位"},
-    {"id": "auth_scope:25c641fa81", "g": "auth_scope", "n": "侧栏他人项目 (M) 独立抽屉分组搜索与只读管理/归档生命周期边界"},
-    {"id": "auth_scope:138907fec2", "g": "auth_scope", "n": "普通用户查看公共池/公共主机/共享个人机/共享 Colab 池/只读项目零排障只读提示且仍无管理写权 (#1816)"},
-    {"id": "auth_scope:56594c76ea", "g": "auth_scope", "n": "独立项目页 /p/<id>/ 只读提示与隐藏写按钮，以及接入个人机透明告知文案"},
-    {"id": "auth_scope:686a83c1dc", "g": "auth_scope", "n": "记录页支持管理员范围切换与项目筛选参数"},
-    {"id": "auth_scope:9a2e46c5b5", "g": "auth_scope", "n": "页头范围开关仅管理员可见，普通用户完全不渲染"},
-    {"id": "collect:acabfc44d9", "g": "collect", "n": "上一轮的中止回调晚到时保留新一轮状态"},
-    {"id": "collect:a056f67f87", "g": "collect", "n": "两页共用目标轮次、防连点、完成即刷新；离线页面不发请求"},
-    {"id": "collect:9a2e56a5e8", "g": "collect", "n": "切工作台路由继续采集，两页隐藏标签暂停，回前台立即补查原轮次"},
-    {"id": "collect:cb52a3f41a", "g": "collect", "n": "反代返回非 JSON、嵌入项目已离开时，工作台仍能结束采集并提示"},
-    {"id": "collect:79a508233d", "g": "collect", "n": "失败、项目撤权或移除、转备用均停止查询，顶栏提示"},
-    {"id": "collect:6933128e8d", "g": "collect", "n": "采集完成后快照未变也清除事件标记并重画时间线"},
-    {"id": "collect:f09c30e948", "g": "collect", "n": "采集提交、状态查询和清理各有一个实现"},
-    {"id": "collect:38ed7a23e2", "g": "collect", "n": "隐藏项目、离开页面或超时，取消等待和定时器"},
-    {"id": "common:41c4f95457", "g": "common", "n": "#1163 全站可见文案与帮助词典严禁回流内部工程黑话"},
-    {"id": "common:a77118c339", "g": "common", "n": "#1213 全站唯一「未配手机推送」引导组件 pushRecommendBanner / isPushConfigured 只在 common.js 一份，带 XSS 与无痕存储兜底"},
-    {"id": "common:eca11ae529", "g": "common", "n": "#1251 无 person_colors 的离线旧快照：D.disk.colors 经防碰撞兜底消解，personColor/knownPersonColor/DKC/pfav/diskByPersonCard 绝不迁撞"},
-    {"id": "common:417b55d31d", "g": "common", "n": "#1251/#1266 全站 24 色高对比色板、活跃优先占前 12 主色、person_colors 优先消费与离线/旧快照无碰撞兜底"},
-    {"id": "common:8e91073cf0", "g": "common", "n": "#1254 全站唯一可拖动时间轴组件（single 单端点 + points 多节点 + 共用抢卡间隔工具）"},
-    {"id": "common:d84f6f278c", "g": "common", "n": "#1271 尾日志单次超时解除 loading 恢复刷新按钮，服务端 504/502 透出具体中文原因且不泄漏定时器"},
-    {"id": "common:b7ebc332c9", "g": "common", "n": "#1271 尾日志重刷、切换任务、关闭抽屉与项目页 closeKpi 立即 abort 取消旧请求并丢弃迟到响应"},
-    {"id": "common:0887f86e30", "g": "common", "n": "#1293 唯一主题控制器：平台默认、4 档切换、跨午夜/非跨午夜定时、FOUC 脚本、无 JS 降级、双页共享与 help.js 联动"},
-    {"id": "common:05e95a88d8", "g": "common", "n": "#1303 全站任务日志终端图标统一、去「尾日志」文案、项目页与工作台/主机抽屉高频直达入口与脱敏权限边界"},
-    {"id": "common:5aa8a05d24", "g": "common", "n": "#1479 pushRecommendBanner / dismissPushRecommend 支持 ttlMs 限时暂隐与 target=_top 白名单"},
-    {"id": "common:73b07c13b0", "g": "common", "n": "#1749 PR-2 AMD 卡型简写、异常短码与 hostGpuCards/utilText 后端无关口径"},
-    {"id": "common:8a51284512", "g": "common", "n": "#559/#823 前端版本指纹自动刷新：绕缓存导航、防重绘吞点击、防死循环与 pageshow bfcache 核对"},
-    {"id": "common:64a2edd6d1", "g": "common", "n": "#889 PR3 多卡共用纯函数唯一实现收口在 common.js，旧平行实现已删，卡型/借用/nofit/显存分布口径一致"},
-    {"id": "common:95adf2505b", "g": "common", "n": "Issue #1904：hostCpuDisplay、无卡 gpus_stale 语义、skipPersonalTag 与 placeTip 右缘夹紧"},
-    {"id": "common:df382432e8", "g": "common", "n": "U3a 核心契约（#690 / #723）：唯一展示原语、删旧实现、三处统一主机卡物理防误触、统一抽屉、侧栏接入与管理、账户算力表及 S1/S2/S9/Q13"},
-    {"id": "common:82ac33ac78", "g": "common", "n": "etagFetch / etagClear / visPoll 只在 common.js 定义一次（#460）"},
-    {"id": "common:20a7992c0c", "g": "common", "n": "hostCaps(h) 为唯一前端能力读取入口且全档案快照契约完整可渲染（#690 U2 + S5 + C4 + #1169）"},
-    {"id": "common:7d404b935d", "g": "common", "n": "langSystemMatch / langDescText 与 intro sysLang 归一化及命中标签展示"},
-    {"id": "common:e0740c4c35", "g": "common", "n": "主机名只有三种：短名 hostShort（表格的主机列、时间线、KPI 的注）、全名 h.label、组内 fName；表格里借来的主机写「借 EVA」"},
-    {"id": "common:884c8da7db", "g": "common", "n": "全局 SVG 防拉伸门禁（#1162）：反例自测 + 全路由全快照动态渲染零违例 + 存储走势末端圆点 HTML 定位"},
-    {"id": "common:fa87198440", "g": "common", "n": "全站右侧抽屉在当前页就地叠加不跳转背景页、保留滚动位置、关闭回原页，直达书签优雅回退默认底页（#446）"},
-    {"id": "common:8db83ff5d8", "g": "common", "n": "局部更新：data-own 的内容归脚本管不动；输入框、勾选框的值照新 HTML 同步（#601）"},
-    {"id": "common:1a680406ad", "g": "common", "n": "局部更新：下拉框后来追加了带 selected 的选项，选中的是新选项不是第一项（#601 审查）"},
-    {"id": "common:cb75d0bd02", "g": "common", "n": "局部更新：带 key 的行插在最前、中间删掉一行，后面的行不挪、不重建（#601）"},
-    {"id": "common:8329f4aef9", "g": "common", "n": "局部更新：没 key 的按位置对齐，标签不同的整块换；新的少了一个时删掉多的再对齐（#601）"},
-    {"id": "common:7762e3e57b", "g": "common", "n": "局部更新：结果与新的 HTML 一致，没变的行原样留着（#601）"},
-    {"id": "common:939c88da50", "g": "common", "n": "工作台：数据没变时 render(false) 不写正文与抽屉；换一轮数据后正文经 morphHtml 局部更新（#601）"},
-    {"id": "common:0195c466f1", "g": "common", "n": "悬停提示的外壳只在 common.js：showTip / pinTip / hideTip / flashTip / tipCheck / tipBind，两页不再各自定义，tipGuards、TOUCH、TIPEL 已删"},
-    {"id": "common:cbd4515bc6", "g": "common", "n": "推演归因唯一实现与输入边界（#920）：etaReasonText/etaReasonShort/finiteNum 仅定义一次，拦截原型链污染、布尔/数组穿透与越界时间戳 NaN"},
-    {"id": "common:7b4c72b093", "g": "common", "n": "普通主机配置 short 后 hostShort 与总览/项目页统一优先显示 short，借用机/算力池/临时机与未配 short 不变"},
-    {"id": "common:f62955a423", "g": "common", "n": "暂存预算区分两类等待，未声明时不显示"},
-    {"id": "common:fe6ef3bde0", "g": "common", "n": "本机存的设置只有 common.js 的 mkStore；工作台键名不变（labmon:…），项目页按稳定 ID + 查看者隔离，sessionStorage 与 localStorage 分开"},
-    {"id": "common:b4a118e260", "g": "common", "n": "租期：「一天内到期」只由 leaseSoon 判，带配色的只由 leaseHtml 出；页面上别处不再算 lease_end - now"},
-    {"id": "common:9aadf65b60", "g": "common", "n": "触屏（hover: none）下按钮不弹悬停提示、忽略兼容 mousemove，抽屉关闭立即 hideTip 且触屏不渲染 Esc 键盘提示（#411）"},
-    {"id": "common:de9eff0807", "g": "common", "n": "车道名只有 common.js 的 laneName(车道, 主机表)：几台主机时加主机短名、后面接清单名（laneLabel）；工作台的车道标签取快照里 projects[].lanes 的 label"},
-    {"id": "common:8df45e19a5", "g": "common", "n": "轻量单选筛选菜单 filterMenu 唯一定义、>8 自动搜索、就地过滤与键盘导航（#1162）"},
-    {"id": "compact:0eea66f05f", "g": "compact", "n": "「未分组」组头的最早结束不算占位任务；占位任务紧凑行的悬停与详细视图同一句（#86）"},
-    {"id": "compact:bb5fbc28ee", "g": "compact", "n": "不到阈值（正常快照）：没有切换，照旧详细；恶意字符串强制紧凑时都转义"},
-    {"id": "compact:cd35e14542", "g": "compact", "n": "在跑的多：运行中按计划项分组、一个任务一行，不画速度小图；没在跑的车道合成一行"},
-    {"id": "compact:137663b363", "g": "compact", "n": "手动切回「详细」存本机，回到原来的样子；组头收起的存这一次浏览"},
-    {"id": "compact:646d25a8a9", "g": "compact", "n": "没在跑那一行的车道类别与悬停同一个判断（laneKind）：队列进程在、又在等资源的算排队（#86）"},
-    {"id": "compact:e4e9ac1833", "g": "compact", "n": "计划项多：完成的全收进一行（项数、任务数、配色小方块），只列未完成的"},
-    {"id": "escape:dd5e285292", "g": "escape", "n": "恶意快照：各路由与记录卡都转义"},
-    {"id": "escape:32e6284b97", "g": "escape", "n": "恶意项目快照与事件：转义"},
-    {"id": "fleet:41931da20d", "g": "fleet", "n": "#1749 PR-2 AMD ROCm 主机展示、缺值/缺 CLI/旧卡表与异构池卡型筛选（展示层隔离、重置、切池与权限清理）"},
-    {"id": "gsq:288dc3d146", "g": "gsq", "n": "多于上限只画最近跑完的那些，最前面一个“…”写着更早的几项"},
-    {"id": "gsq:a28fdc90ec", "g": "gsq", "n": "按跑完时刻从早到晚排，展开后的列表同一顺序"},
-    {"id": "gsq:7e870e68cc", "g": "gsq", "n": "每格一个悬停（名字、完成数、几点跑完）；整行只一句话；配色重复也认得出"},
-    {"id": "gsq:689806fbe1", "g": "gsq", "n": "点一格：展开列表、滚到那一行并闪一下；触屏第一次点只看悬停，再点同一格才定位"},
-    {"id": "help:8539ab861b", "g": "help", "n": "#456 普通用户视角：严格隔离管理员章节与专属词条"},
-    {"id": "help:4303a74e5a", "g": "help", "n": "#456/#769 帮助字典自洽、站内路由有效与核心页面全覆盖"},
-    {"id": "help:ae5852a3c9", "g": "help", "n": "#456/#769 微提示 helpTip 渲染、全站新增 key 与项目页 page.html 复用"},
-    {"id": "help:08932c535b", "g": "help", "n": "#456/#769 管理员视角：原地展开图文块（无 target=_blank 跳 intro.html）、保留底页 BG 与离线降级"},
-    {"id": "help:4ae8e948d0", "g": "help", "n": "#769 Codex P2 回归：iframe 可见视口 viewBand() 定位与 HELP_SHADOWS 卸载释放"},
-    {"id": "help:e62855cc4d", "g": "help", "n": "#769 全站抽屉返回栈 DSTACK、帮助内切页签不丢来路与跨跳保留草稿"},
-    {"id": "help:be4cf7ab20", "g": "help", "n": "#769 按需拉取 intro.html、内存缓存复用、失败重试与主题同步"},
-    {"id": "help:7f05d1e729", "g": "help", "n": "英文帮助正文、图文标签与时间线气泡随语言更新"},
-    {"id": "home:800d113f76", "g": "home", "n": "#1624 总览页 occRows/occPoolRows 统一输出 TimelineTask 并保持布局与 P0 标记无回归"},
-    {"id": "home:41444b77ac", "g": "home", "n": "#1625 TimelineStore 分层增量复用、plan_version 原子替换、单次 GPU 索引与远景 12h+ 分级聚合"},
-    {"id": "home:c5d74dd876", "g": "home", "n": "#1938 单轮 render 仅计算 1 次 homeKpiData 且快照/语言/ACC.me 变更立即失效"},
-    {"id": "host:f5408e5110", "g": "host", "n": "Issue #1904：个人机 CPU 软配额口径、无卡 cli_missing 中性态与不重复个人徽章"},
-    {"id": "joint:4cb1179208", "g": "joint", "n": "P1-6：homeWaitingData 消费 pool.my_unique_queued 精确计算个人排队与遗漏量"},
-    {"id": "joint:38fd252b96", "g": "joint", "n": "pool_auto single/upgrade/choose-单组/none/旧快照缺字段与自动扩池回执"},
-    {"id": "joint:052351881f", "g": "joint", "n": "共享盘与联合组用稳定标识保存选区：快照撤权/重排不漂移到其他盘或组"},
-    {"id": "joint:20f147e0e6", "g": "joint", "n": "存量扩池仅 running 时显隐 selTools、全选运行中不自动开软排空及保存池快捷链接"},
-    {"id": "joint:e0e01a2825", "g": "joint", "n": "存量扩池入口按内网管理员显隐，普通用户与公网只读隐藏且禁开抽屉"},
-    {"id": "joint:00ea1c69ba", "g": "joint", "n": "存量扩池抽屉预览分组、默认仅勾 ready、软排空开关及取消排空"},
-    {"id": "joint:c4972e0ecb", "g": "joint", "n": "存量扩池按 limit 串行分批并保留混合状态回执与部分失败错误"},
-    {"id": "joint:61447bb313", "g": "joint", "n": "总览去重计数（3+2+4=9）与切换条不重复累加联合待领"},
-    {"id": "joint:ca3fdf4554", "g": "joint", "n": "新增联合诊断原因（model / profile / unknown）展示清晰且无裸 code"},
-    {"id": "joint:ea5477e4fe", "g": "joint", "n": "普通成员匿名联合行零越权泄露"},
-    {"id": "joint:4703279303", "g": "joint", "n": "算力池页分列本池排队与联合待领、4 种状态标签及 .seg 筛选兼容分页"},
-    {"id": "joint:f1a28c7f2f", "g": "joint", "n": "统一 pool_auto 选池（自动/按共享盘/多池）、跨盘隔离与纯池提交校验"},
-    {"id": "joint:5ec50c02d0", "g": "joint", "n": "英文词典零汉字残留且新增 CSS 不引入超宽固定像素"},
-    {"id": "joint:25634ac80c", "g": "joint", "n": "项目页单车道联合展示、实际 exec_pool 与阻塞原因且不猜落点"},
-    {"id": "maintenance:f8971e9837", "g": "maintenance", "n": "三步抽屉完整闭环：filterMenu 选目标、预检 reduced 提示、默认空未勾、严格请求字段与成功回执"},
-    {"id": "maintenance:acd04b2b97", "g": "maintenance", "n": "代终止回执区分处置，时间线和记录页不宣称已退出或已重排队"},
-    {"id": "maintenance:c7a547f5ad", "g": "maintenance", "n": "切目标、切项目、关抽屉清空预览与表单状态"},
-    {"id": "maintenance:3ad0df8e1c", "g": "maintenance", "n": "抽屉空态与 .card.empty 留白不贴边回归（#1897）"},
-    {"id": "maintenance:2869aeedb3", "g": "maintenance", "n": "空态、不确定态（unknown/in_progress/网络异常/回执不全）禁一键重试并仅允许查单，以及 stale_preview 清理"},
-    {"id": "maintenance:8a36e22a26", "g": "maintenance", "n": "英文界面下菜单、抽屉回执、时间线标记与记录页无中文残留"},
-    {"id": "maintenance:3f446fc4db", "g": "maintenance", "n": "顶栏入口门禁：仅内网 maintenance_retry 他人活跃项目收敛为更多菜单，其余场景严格隐藏"},
-    {"id": "maintenance:740764bde9", "g": "maintenance", "n": "项目时间线单点标记不按主机重复绘制，记录页复用 evk_project_maintenance 且不合并不同操作"},
-    {"id": "maintenance:9dfa8c913c", "g": "maintenance", "n": "不确定态自动按 operationId 只读轮询直至终态、遇 404 停手且严禁重发写请求，关抽屉取消定时器"},
-    {"id": "manage:d8ea26c2dc", "g": "manage", "n": "#1241 项目配置里程碑升级为共用可拖动时间轴（points 模式拖拽改日期保留时刻、键盘微调、点空白新增与只读拦截）"},
-    {"id": "manage:8d6d1e5bf6", "g": "manage", "n": "#1664 A→B 切页顶栏不串 A 状态，A 保存配置切 B 不串回执且不误采 B"},
-    {"id": "manage:0d3f589de6", "g": "manage", "n": "主机与队列：对不上车道时在用主机按 worker 状态数（todo 里这条清单还会跑的、running）；没有登记数据、没有登记时各有说明"},
-    {"id": "manage:16bb48ca1c", "g": "manage", "n": "主机与队列：每台主机一行（清单数按状态分），逐条折在「展开 N 条」里只读，项目页收起的不列；已归还的灰显、标没读到；没登记的单列“只显示”"},
-    {"id": "manage:a7f84c8f76", "g": "manage", "n": "恶意快照：抽屉里的登记、车道、配置都转义"},
-    {"id": "manage:45e2231f0e", "g": "manage", "n": "算力池调度表人头行汇总累计用量（#1134）：折叠态展示多项目汇总与合并卡型提示、6/7 列对齐、空桶脏字段不污染 since"},
-    {"id": "manage:7dfa296576", "g": "manage", "n": "管理员从调度表打开其他成员项目页（#1142）：链接复用 visibleProject、顶栏归属徽章与隐藏管理按钮、直达 /manage 只读兜底、普通用户零越权链接"},
-    {"id": "manage:b9adffbf99", "g": "manage", "n": "缺省快照（没有 regs、项目没有 cfg）：抽屉照样画、写明还没有数据"},
-    {"id": "manage:5efd9607da", "g": "manage", "n": "自动归出的计划项也能排顺序（#150）：和写明的同一个列表、有把手与 ↑↓；挪到写明的之间的（及排到别的自动组前面的）保存时写成 [[groups]]，末尾照原先后的留给自动归组；「看改动」列出新块"},
-    {"id": "manage:e5b88fd04a", "g": "manage", "n": "计划项拖动排顺序（#146）：只从把手起拖，拖着时其余行让位、占位跟着落点走，松手按占位改草稿顺序；Esc、拖出列表、行被换掉都取消；拖着时定时刷新不重画；列表滚了落点跟着算"},
-    {"id": "manage:29a77a677b", "g": "manage", "n": "调度（可改，与调度卡同一套按钮与同一个「已用 / 应得」条 shareBar）；没有配置、调度数据时各有说明"},
-    {"id": "manage:42369952ae", "g": "manage", "n": "路由：#/p/<id>/manage 是项目页加抽屉（同一页、换抽屉不记历史），id 里的 / 照样认；关掉回到项目页"},
-    {"id": "manage:6360c1ee15", "g": "manage", "n": "顶栏：项目页有「管理」（只在看板服务上），别的页没有"},
-    {"id": "manage:7cf7d0eae2", "g": "manage", "n": "项目累计用量展示（#1128/#1131）：总览项目卡展示且守住对齐基线、管理/已归档抽屉与算力池管理员调度表（含普通成员项目）完整展示"},
-    {"id": "manage:c6190c0e07", "g": "manage", "n": "项目配置（#1091）：单组继承项目主色时抽屉色一致，选回同色不脏，改回默认紫 #7f77dd 正确识别并提交"},
-    {"id": "manage:fd8e2d78c3", "g": "manage", "n": "项目配置（#133）：当场校验改了的项（说法与范围同 config），出错的行标红、不能保存；服务端按 field 报的标到那一行；撤销；保存只交改过的项（Codex 审查 #128）"},
-    {"id": "manage:7645b33d14", "g": "manage", "n": "项目配置（#133）：打字只记草稿，改了的行标出、「原 X ↺」单项还原，保存条写改了几项与对照；档位、上下移、换色、加删里程碑；只交改了的项"},
-    {"id": "manage:c997b94f5c", "g": "manage", "n": "项目配置（#133）：控件一直显示、从现值起（没有「修改」）；档位与范围取 cfg.spec；只读的三块；计划项的进度、自动归出来的、没归组的；没改时没有保存条"},
-    {"id": "manage:5cf1604ce9", "g": "manage", "n": "项目配置：“数据过期”那行写实际门槛（cfg.stale，与 labmon wait 同一个），填的值小于下限时说明不起作用、不再标“易误报”；草稿改采集间隔或这项时跟着变（#141）"},
-    {"id": "mobile:f456e383c9", "g": "mobile", "n": "#1111 批 C：PWA 壳层、安全区、按人排序、Colab 横幅合并、星标阈值、单池精简、开机直达与细节打磨"},
-    {"id": "mobile:bbcbd464c7", "g": "mobile", "n": "#1437 窄屏与抽屉内 .waittbl / .ovrtbl / .qtbl 等分两列防挤压成竖排"},
-    {"id": "mobile:765c5b16e6", "g": "mobile", "n": "#1451 手机端 KPI 抽屉可滑动且避开父页面 #tabbar Dock 与安全区"},
-    {"id": "mobile:6a735f2db5", "g": "mobile", "n": "#1734 Safari 非 100% 缩放：#frames 与隐藏 iframe 保活布局树隐藏"},
-    {"id": "mobile:f4880d6dd4", "g": "mobile", "n": "#1734 新建 iframe 挂载前 #frames 已显现，且显隐同步 inert/aria-hidden/tabindex 与布局读取"},
-    {"id": "mobile:30b0a558ff", "g": "mobile", "n": "#354 & #404 & #789 核心表格窄屏免横滑卡片化、总览紧凑主机条与移动端防按压错误底纹"},
-    {"id": "mobile:6cdc178766", "g": "mobile", "n": "#354 全局防整页横向滚动、.rchip 截断、抽屉/浮层触控与变量修复"},
-    {"id": "mobile:cbfe8bcb56", "g": "mobile", "n": "#448/#775/#1121 手机端按角色精简底栏（管理员 4+更多、普通用户 3+更多）、项目浮层与可编辑底栏持久化及越权过滤"},
-    {"id": "mobile:4ea209172f", "g": "mobile", "n": "#660 只改高度不触发时间线改宽重画，拖着时按外层可见范围画"},
-    {"id": "mobile:654fdd83ae", "g": "mobile", "n": "#660 嵌着的项目页提示限在外层可见范围内"},
-    {"id": "mobile:2784dc3ae6", "g": "mobile", "n": "#660 窄屏换页滚回顶上作用在窗口上，宽屏仍是 #main"},
-    {"id": "mobile:93e5da0232", "g": "mobile", "n": "#660 窄屏项目页 iframe 跟内容一样高，宽屏与离开项目页时复原"},
-    {"id": "mobile:3d277ed98b", "g": "mobile", "n": "#766/#775 统一共享盘与主机顶层入口、桌面侧栏定案、手机底栏固定 4 格、「更多」第一排直达共享盘与主机折叠、项目浮层 + 新项目"},
-    {"id": "mobile:1f03480294", "g": "mobile", "n": "#768 手机端共享盘/Drive 明细表防重叠、Colab 页美化与 Drive 回收站快捷清理入口"},
-    {"id": "mobile:0fe837e03a", "g": "mobile", "n": "#789/#790 375px 手机端首屏优化：告警前 3 条折叠、时间线默认保留展开并支持按端折叠记忆、超 4 台主机按异常/快到期/在跑优先级露前 4 台"},
-    {"id": "mobile:829736b831", "g": "mobile", "n": "#790/#1121 375px 手机端置顶主机始终优先露出（含超 4 台置顶）、PC/手机独立布局与触屏防粘滞悬停"},
-    {"id": "mobile:db13f4a5fc", "g": "mobile", "n": "#889 PR3 多卡新样式（.hc-gstrip / .hc-card-row / .prc-wide / .pslots.c8 / .vram-dist）375px 窄屏与无横溢防线"},
-    {"id": "mobile:ca19dc7eaf", "g": "mobile", "n": "600px 主机抽屉与人员抽屉内宽表（doneTable/ovr/queues/deps/usgtbl/dku）免横滑卡片化及 .rtab 防溢出"},
-    {"id": "mobile:24f97000b8", "g": "mobile", "n": "项目帧新建与重载先同步主题并量高，再显示，异常也能恢复"},
-    {"id": "overview:f0b06e54ed", "g": "overview", "n": "#1102 平台已停状态标识、池配额不假满、一键移除登记与清理过期拉起报错"},
-    {"id": "overview:3c76bfe434", "g": "overview", "n": "#1109 批 A：popMenu 底座、#/hosts/scm 单排工具栏、抽屉收敛、卡片减噪与自动运维折叠"},
-    {"id": "overview:20dc7eaf1b", "g": "overview", "n": "#1110 批 B 瘦身契约：任务卡顶栏合并问号与移出缩放、项目与调度常态收敛菜单/紧急态外露、项目算力去空占位"},
-    {"id": "overview:1b91688ba7", "g": "overview", "n": "#1120 算力池页双视角重设计：管理员归属条/Run:ai 排行条/按人着色卡槽/默认折叠调度卡子项目；普通用户 3 色条/实时水位摘要/3 格可用算力卡/折叠每卡水位与脱敏；空载保活防溢出"},
-    {"id": "overview:07c7d1f76e", "g": "overview", "n": "#1121 手机端总览「项目与调度」高密度排版：防断字、多徽标不压零项目名、密集次行收敛与压缩竞争期份额条"},
-    {"id": "overview:fc45ccfb10", "g": "overview", "n": "#1136 KPI 抽屉角色/可用性硬守卫：直达越权或失效抽屉自动归一化并清理 DSTACK"},
-    {"id": "overview:89c4f7c35c", "g": "overview", "n": "#1136 KPI 边界与 XSS 回归：特殊字符里程碑转义、空账户保留安全告警与恶意快照 5 路由"},
-    {"id": "overview:0076821dc9", "g": "overview", "n": "#1136 普通用户有池 4 卡：脱敏、截断排队不归零、零 GPU 池同源与共享主机状态不矛盾"},
-    {"id": "overview:df1dfd3fb5", "g": "overview", "n": "#1136 普通用户本人租期机判定与零 fops 泄露（排除他人共享独立机/借用机/撤权残留机）"},
-    {"id": "overview:29cb9f8582", "g": "overview", "n": "#1136 管理员 KPI 方案 A：4 卡/无租期 3 卡/无 GPU 回退、全 4 抽屉与 DSTACK 返回"},
-    {"id": "overview:f320c2845e", "g": "overview", "n": "#1152 优雅续租提示双视角分层降噪：普通用户池机静默 + 本人外租/自管机保留提醒"},
-    {"id": "overview:da0e32987f", "g": "overview", "n": "#1152 管理员自动续租分层降噪与组内服务器 fleetAlerts/fDot 同口径"},
-    {"id": "overview:9dd924f628", "g": "overview", "n": "#1153 审计回归：部分缺配额切核数、峰值口径分离、刷新失败重试、跨代 304 补拉、尾桶截止与触屏点读"},
-    {"id": "overview:d70bd9a23a", "g": "overview", "n": "#1153 算力池历史趋势 SVG、双视角堆叠脱敏、并发切范围防乱序、2 主卡紧凑布局与按池记忆折叠"},
-    {"id": "overview:24526234e7", "g": "overview", "n": "#1173 Codex P2 #2/#3/#4：非管理员池主任务权限对齐、自动抢卡独立编辑档位与 Drive 实时额度防旧扫描抬高"},
-    {"id": "overview:59d9b5d650", "g": "overview", "n": "#1173 Codex R2 4条P2：personal_pool 归属、paused 恢复入口、普通算力池共享清单 vs 直投尾日志宿主"},
-    {"id": "overview:06cf6cca5b", "g": "overview", "n": "#1173 统一 Colab 独立页（#/colab）：真实后端契约、单人/3人多人池、#1167趋势单成员过滤、真实字节Drive与离池残留、编辑抽屉脏字段/订阅校验、抢卡状态机与纯文本尾日志"},
-    {"id": "overview:ea2081eebd", "g": "overview", "n": "#1184 #/colab 双角色透明 AI 引导：池主离线展示引导卡与3步手动折叠、在线自动隐藏但编辑抽屉常驻、成员仅见零配置使用入口且守脱敏边界"},
-    {"id": "overview:c2cb2ed3fb", "g": "overview", "n": "#1186 P2 回归：待处理报告刷新移除外部已处置行（分页不受影响）与报告视图无幽灵筛选"},
-    {"id": "overview:12a7b8f364", "g": "overview", "n": "#1186/#1209 侧栏移除问题报告独立入口、总览轻提示、一等视图待处理切换、路由兼容与防裁断样式契约"},
-    {"id": "overview:23ff867df5", "g": "overview", "n": "#1187 协作透明度与真实 ETA 回归：他人 t1/prog_pct=0/无 t1、person、behind_person、池实名缺项不回退、共享盘 by_person"},
-    {"id": "overview:ecd4ef2489", "g": "overview", "n": "#1190 R2 回归：colabGrabNextInfo 纳入已就绪 waiting 任务（null/已过期）、全退避、档位全冷却与限流冷却对齐后端"},
-    {"id": "overview:971fa04094", "g": "overview", "n": "#1190 审查回归：主卡与抽屉共享抢卡动作判定（限流冷却一致）与 default_wait_h 空值回显"},
-    {"id": "overview:e4628e8adb", "g": "overview", "n": "#1190 编辑抽屉高级策略分层排版、主卡自动抢卡进度直显与热卡/供给端高频动作"},
-    {"id": "overview:e669e05bed", "g": "overview", "n": "#1193 Colab 供给侧 google-colab-cli 温和升级提示：仅池主可见、不触红点、共享成员不渲染"},
-    {"id": "overview:15024c347d", "g": "overview", "n": "#1207 Colab 池成员调度权重、排队排位理由、现卡 ETA 推演、单人池折叠与普通成员脱敏隐私边界"},
-    {"id": "overview:7e76df896e", "g": "overview", "n": "#1208/#1283 侧边栏与页内导航「Colab池」统一、默认守候不限回显与 412 冷却 30s 倒计时对齐"},
-    {"id": "overview:64ccce3484", "g": "overview", "n": "#1211 Colab 池并发上限自适应探测、detected_cap=0、session_cap 提示、首枪立即申请与权限边界"},
-    {"id": "overview:053c42db56", "g": "overview", "n": "#1213 Colab 共享池池主未配手机推送引导：展示/跳转/暂不提示持久化收起、已配/单人池/普通成员静默、多共享池不重复"},
-    {"id": "overview:e456ce2121", "g": "overview", "n": "#1214 Colab 供给健康四层鲁棒：6 级显示优先级、离线自动冻结无解冻按钮、结果抢救倒计时、result_held、guard_version 与普通成员隐私边界"},
-    {"id": "overview:57bb15e41f", "g": "overview", "n": "#1216 Colab 池成员邀请确认、接受填邮箱、三分区成员管理、分级 Drive 体检、退出与脱敏防串用"},
-    {"id": "overview:aa024bce9e", "g": "overview", "n": "#1219 Colab 池全自动三段 Drive 同步：同步就绪/未就绪、排队阻塞、热卡多阶段、项目页 AI 优先取回、权限双序与脱敏"},
-    {"id": "overview:9f8a2e8fc9", "g": "overview", "n": "#1229 Colab 池 GUI 瘦身、名实一致、分角色实时上手清单、AI 优先体检、首页联动、成员回收站只读与全量问号指引"},
-    {"id": "overview:128cc0d4dc", "g": "overview", "n": "#1235 普通用户全站他人占用成员稳定配色与在跑明文进度 done/total"},
-    {"id": "overview:d11eb69ad0", "g": "overview", "n": "#1238 poolComputeAvailability 多池聚合：最小 next_free_ts、求和可拼卡、最大余量与最大清队参考"},
-    {"id": "overview:43552b9959", "g": "overview", "n": "#1238 普通用户「可用算力」四态副文案、悬停提示与明细抽屉三项指标（后端权威投影）"},
-    {"id": "overview:c82bb661ac", "g": "overview", "n": "#1248 Colab 端到端走查 8 处体验精修：空壳池屏蔽与底部折叠入口、多池锚点、双主按钮/双反馈条去重、返回按钮、术语统一、副行间距/就地保存轻提示与告警胶囊去复读"},
-    {"id": "overview:30e0ff0e95", "g": "overview", "n": "#1253 R1 回归：跨代次近景 occSource 零递归 & 分页跨代次不拼接不漏项"},
-    {"id": "overview:b52e10875f", "g": "overview", "n": "#1253 总览时间线未来视窗流式加载与等待表按需分页加载更多"},
-    {"id": "overview:ed02634472", "g": "overview", "n": "#1254 Colab 机型与巡检：单端点非线性时间轴（15秒–60分）、指针拖拽、键盘微调、15秒保存与14秒拒收"},
-    {"id": "overview:f3caa3104c", "g": "overview", "n": "#1255 总览时间线本人任务结构强调、图例本人置顶标「我」与悬停/点击聚焦（双视角）"},
-    {"id": "overview:dae1a98f9a", "g": "overview", "n": "#1259 未接个人本机轻量引导条：0 台个人机普通用户可见、暂不提醒持久化隐藏、拥有个人机/管理员/只读/离线不展示、零算力新用户首屏与空态不重复堆叠"},
-    {"id": "overview:cd193d2dd3", "g": "overview", "n": "#1260 STANDALONE_META 失效清空、已删池不残留与空权重不回弹"},
-    {"id": "overview:5a97fc2e77", "g": "overview", "n": "#1283 在线实例卡片对齐结构、池主待升级黄色横幅、从未接入不误标、非池主隐藏升级黄标与清理旧 colab sync 文案"},
-    {"id": "overview:c5c45d74cf", "g": "overview", "n": "#1373 Colab 池页近期已结束历史实例展示、池过滤、切换与复用详情抽屉"},
-    {"id": "overview:b0a89c36a3", "g": "overview", "n": "#1374 多共享盘统一顶栏选项卡 + Google Drive 两区隔离与原地展开二级子目录"},
-    {"id": "overview:e7dfcb5345", "g": "overview", "n": "#1377 三类算力统一复制给 AI、总览全口径可用算力、侧边栏去主机列表与 Colab 卡头去重"},
-    {"id": "overview:0e48f6dd9a", "g": "overview", "n": "#1397 纯 CPU 共享主机硬件摘要读取 cpu_quota/nproc/mem.limit，算力抽屉保留 custom 临时 Agent 并排除已归入 Colab 池的临时机"},
-    {"id": "overview:b192affd87", "g": "overview", "n": "#1398 已配置 Colab 池短暂离线或自动升级时不重弹「② 首次安装引导卡」且不误锁步骤 ③"},
-    {"id": "overview:20a3620a5e", "g": "overview", "n": "#1412 Colab 启动中托管实例不误标旧实例无离线兜底"},
-    {"id": "overview:523ff8f7df", "g": "overview", "n": "#1416 Colab 热卡 draining_release 不误报抢救、expired 优先于 rescuing、真实抢救保持保护"},
-    {"id": "overview:7aade20183", "g": "overview", "n": "#1990 Colab 热卡 resetting/rescuing 非空闲警示与池主/成员/非池主管理员只读视角"},
-    {"id": "overview:03aa9f82ab", "g": "overview", "n": "#1420/#1426 Colab 池卡顶栏外置成员与邀请入口及独立成员抽屉拆分"},
-    {"id": "overview:6c43175d07", "g": "overview", "n": "#1479 总览主页新手上手清单（3 步勾选 + 24h 收起）与侧边栏/移动端未配推送常驻红点"},
-    {"id": "overview:6a725eeb36", "g": "overview", "n": "#1509 平台故障自动拉起 13 态进度、保底回迁跳转与独立策略抽屉（中英双语、无 select）"},
-    {"id": "overview:fad6afb7d1", "g": "overview", "n": "#1577 记录页列表与 cats_only=1 解耦并发、防竞态覆盖、失败容错与查找缓存失效"},
-    {"id": "overview:1968592843", "g": "overview", "n": "#1605 在线 60s 内例行自动对账渲染温和蓝态且不标红（中英双语）"},
-    {"id": "overview:c3743f83cf", "g": "overview", "n": "#1618 总览时间线禁跨 generated 代次拼接：防双份任务、防窗口缺口、切换保留旧视窗与失败展示旧计划年龄"},
-    {"id": "overview:56ab0ca980", "g": "overview", "n": "#1619 总览时间线估时可信度、超时外推、计划年龄与 par 受限空卡提示"},
-    {"id": "overview:8dec238fcf", "g": "overview", "n": "#1634 算力池/共享主机 24h↔7d 同步 busy、去重调度、切回保留旧数据、防风暴与静默预热"},
-    {"id": "overview:ae638f8040", "g": "overview", "n": "#1640 跨成员视角下 warm_cards/manual_online 脱敏水位回退与 0/null 区分"},
-    {"id": "overview:2c84d3b4c8", "g": "overview", "n": "#1646 Colab 池对齐常规算力池可观测性与排障能力（colab_invite 活跃共享拼卡场景）"},
-    {"id": "overview:1b006db4e6", "g": "overview", "n": "#1647/#1651/#1682 Colab 池内可拖动时间线（默认近景、四档分段切换、常驻空态、拖拽缩放、按需历史拉取、截断/403/切池复位与双语）与 R2 预览外排队 ETA 回归"},
-    {"id": "overview:c8b8a1c8e0", "g": "overview", "n": "#1660 算力池与共享主机 30 天趋势：按需加载、跨月刻度/跨日浮层、中英双语与缓存按目标/查看者隔离"},
-    {"id": "overview:3bd9912f9e", "g": "overview", "n": "#1675 20 分钟网页开卡引导、型号不匹配警示与池主内联二次确认停卡"},
-    {"id": "overview:672ec9f7cb", "g": "overview", "n": "#1705 网页手工卡展示、收编载荷契约、禁用态、防重连点与已收编网页标签"},
-    {"id": "overview:27bda3cc4f", "g": "overview", "n": "#1800 手工卡收编与停卡按钮及操作入口按池主能力收敛"},
-    {"id": "overview:386dfbd6bd", "g": "overview", "n": "#1807 自动拉起切主暂停原因展示与一键解除暂停（中英双语、防重入、同秒缓存同步）"},
-    {"id": "overview:9e5b234c34", "g": "overview", "n": "#1813 侧栏 Colab 红点仅计池主与待接受邀请，核对提示与手工卡按短码对照且非池主不泄露"},
-    {"id": "overview:dfff4380c7", "g": "overview", "n": "#1814 算力池管理员单池独立公平份额表、就地调权、项目展开与权限隔离"},
-    {"id": "overview:f5884e491a", "g": "overview", "n": "#1817 算力池按池管理员非抢占优先：抽屉切换与清权重、池卡徽章、单池置顶无调权、分母排除与英文模式"},
-    {"id": "overview:be53a8440a", "g": "overview", "n": "#1848 单池表管理员一键设 ×1 入账与移除权重请求载荷"},
-    {"id": "overview:53b38c6c21", "g": "overview", "n": "#1848 抽屉互通组分段切换、同盘胶囊、filterMenu、跨盘校验与管理员显式 ×1 保存"},
-    {"id": "overview:5d5179c5f6", "g": "overview", "n": "#1848 普通成员权限脱敏与英文模式零汉字残留"},
-    {"id": "overview:316d4be89c", "g": "overview", "n": "#1848 池卡互通状态徽章、双口径竞争用量与后端分母透传"},
-    {"id": "overview:43c7098a2d", "g": "overview", "n": "#1855 总览时间线与 groupHostsByPool 按算力池优先排序，未入池主机排在最后"},
-    {"id": "overview:90845ba7ec", "g": "overview", "n": "#1902 总览新手清单可选第 4 行接入自有主机、总览横幅去重与 4 步大卡步骤 1 补入口"},
-    {"id": "overview:861e91aea2", "g": "overview", "n": "#1915 轮询瞬时错误分类：502/504/重启 503 静默宽限与温和升级、304 复位、时间超阈值升级、401/403 与非重启 503 及写请求即时报错"},
-    {"id": "overview:58f924f224", "g": "overview", "n": "#1991 管理员成员角色识别、grab_attention 按钮分级、自动同步未就绪与低余额保护线警示"},
-    {"id": "overview:bc07ad1e8c", "g": "overview", "n": "#2002 Colab 热卡保留外提主区、默认 3600s、预设/自定义换算、0 值警示与中英文回归"},
-    {"id": "overview:335f568030", "g": "overview", "n": "#23 人的用量合计取看板按完整用量算的 puse（含已归档、卡上不列的项目），不只加卡上列着的几行"},
-    {"id": "overview:9da10dcf84", "g": "overview", "n": "#23 份额按人：几个人在用卡时调度卡按人分组、应得按人均分再按权重分，排位解释先比人；只有一人时照旧"},
-    {"id": "overview:d0456efbcf", "g": "overview", "n": "#241/#395 补齐前端实用入口：我的 Colab 近期用量、本地工作盘清理、单机指令撤销与普通用户空态导航"},
-    {"id": "overview:18844bad86", "g": "overview", "n": "#257 多主机（8 台+）：总览时间线隐藏空闲卡与按池筛选、主机表按池分组折叠与 >=4 卡紧凑列、侧边栏 >6 台按池二级折叠"},
-    {"id": "overview:2eff96b1ee", "g": "overview", "n": "#288/#395 我的 Colab 在线实例聚合、近期使用情况图表与心跳单向远程停机 UI"},
-    {"id": "overview:2038b112f3", "g": "overview", "n": "#319/#917 首页平台登录态提示条（仅 canOps 管理员）与「本期不续」徽标/按钮"},
-    {"id": "overview:8862eaf446", "g": "overview", "n": "#321/#917 异常停机自动拉起单台「不自动拉起」徽标/按钮与关闭自动续登时的未登录提示条"},
-    {"id": "overview:2f1e354b97", "g": "overview", "n": "#326 窗口内暂未自动续租原因卡片与主机概况条展示"},
-    {"id": "overview:28fa5ac1cd", "g": "overview", "n": "#356 组内统一「自动运维」右侧抽屉渲染、权限控制、保存交互与移动端响应式样式"},
-    {"id": "overview:590b09213f", "g": "overview", "n": "非池主脱敏收编提示、自动退避重试与部分/全池暂停区分"},
-    {"id": "overview:304644032f", "g": "overview", "n": "#364 #468 poll 仅 D.my_colab 变化触发重绘并同步 ME.colab，去掉手动开关后按实际数据自动展示"},
-    {"id": "overview:fa299590c4", "g": "overview", "n": "#367 全站分段条定宽 .bar-fill（无 gap/无 0% 细线/多段无溢出）与主机页实测条/记账竖标分离"},
-    {"id": "overview:a5cbcb4a54", "g": "overview", "n": "#386 全站统一 CU/hr 速率辅助函数与总览「我的 Colab」右侧抽屉（按需加载、共享交互与即时同步）"},
-    {"id": "overview:1ba1aecc82", "g": "overview", "n": "#437 算力池页可视化改版（全池水位条 + 实体 GPU 卡槽矩阵 + 共享队列统计 + 池外候选条 + 普通用户隐私隔离）"},
-    {"id": "overview:6ae0c66f3c", "g": "overview", "n": "#448/#483 组内服务器侧栏平级子页、独立主机权限隔离、本人主机 worker 启停、Colab 子页与 #/me 收口"},
-    {"id": "overview:faa7dae5c8", "g": "overview", "n": "#453 服务器子页顶栏选项卡去重、Colab PC 宽屏卡片化与独立主机/Colab 就地右侧详情抽屉"},
-    {"id": "overview:d73c8b8825", "g": "overview", "n": "#455 算力池多用户调度权重可视化 GUI（抽屉实时调权、池卡片只读/管理份额条与调度卡加权）"},
-    {"id": "overview:6299901475", "g": "overview", "n": "#474 总览与算力池主机卡片统一就地打开右侧详情抽屉及集群/算力池/借用机抽屉渲染"},
-    {"id": "overview:c4533d3c8e", "g": "overview", "n": "#481 PR2 独立主机四态徽章、可视化带头像选人 UI、被共享管理员零管理权与撤回共享确认框"},
-    {"id": "overview:981fb1486a", "g": "overview", "n": "#496 算力池页区分 GPU 与 CPU 占用：双水位条、卡槽算力/显存双微条、机架卡 CPU 栏与纯 CPU 任务脱敏"},
-    {"id": "overview:0860c11f85", "g": "overview", "n": "#519 折叠记录卡不偷跑 /records.json、记录页 etagFetch 304 跳过重绘与顶栏/侧栏 diff 防回流"},
-    {"id": "overview:777c1351f5", "g": "overview", "n": "#520 Colab 实例释放后或同步快照过时时弱化历史速率与活跃数并提示重新 labmon colab sync"},
-    {"id": "overview:1e6b68f6e8", "g": "overview", "n": "#528 HTTP 轻量化视图按需 etagFetch 补绘、15s 刷新不闪回，离线模式全量零请求"},
-    {"id": "overview:a3b1b7eea7", "g": "overview", "n": "#548 算力池三行水位条：GPU 去保活利用率 + 显存同卡多项目实测拆分 + CPU 含 GPU 任务按项目拆核与脱敏"},
-    {"id": "overview:75fa3fbc9c", "g": "overview", "n": "#561 临时主机 24h 参考释放屏障、时间线图例与悬停文案（工作台 + 项目页）"},
-    {"id": "overview:d71590d80f", "g": "overview", "n": "#570 推模式临时主机失败热停保修窗口渲染与提前止损"},
-    {"id": "overview:fe504bb186", "g": "overview", "n": "#576 推模式临时主机 phase 阶段标签与非 running 任务卡片渲染"},
-    {"id": "overview:6bc747bb12", "g": "overview", "n": "#578/#740 临时主机 --keep-vm 交棒待命渲染（工作台 + 主机页 + 项目页，已删退役 task_progress 分支）"},
-    {"id": "overview:6b17a48142", "g": "overview", "n": "#581 算力池共享清单的积压只在积压推演机的推演里：全部跑完照算，按主机算（租期前跑不完）只算本机在跑的"},
-    {"id": "overview:678c5bcc19", "g": "overview", "n": "#603 /overview.json 的推演与 todo 只带汇总：总览（预计全部跑完、项目表、任务卡）与主机页和全量快照逐字一致，regLeft 读 n"},
-    {"id": "overview:d50cc459ca", "g": "overview", "n": "#645/#789 管理员总览「项目与调度」融合卡只列本人项目（与普通用户 #441 同口径），应得照旧按全站人数；算力池页的调度卡仍列全部、能改他人权重"},
-    {"id": "overview:e0a018d195", "g": "overview", "n": "#662 算力池第四行内存水位：任务实测按项目 / 他人 + 系统与其他 + 页缓存 + 空闲，机架卡加内存栏，普通成员脱敏"},
-    {"id": "overview:d2b96bc767", "g": "overview", "n": "#695/#740 推模式单任务临时实例用量口径：独占整台/整卡直报，小值写 <0.1，基本没用 GPU 直说并展示滑窗"},
-    {"id": "overview:0fddf8261a", "g": "overview", "n": "#736 U3b Q17：Colab 页与抽屉「Google Drive」存储块（full / labmon_only 口径、回收站提示、走势图、脱敏分布与共源组件）"},
-    {"id": "overview:2dc5ebd8b0", "g": "overview", "n": "#750/#917 总览常驻平台登录态与自动续登胶囊（零手动验证码/补登弹窗、熔断与冷却提示、XSS 防护）"},
-    {"id": "overview:97f6d02717", "g": "overview", "n": "#780 统一主机抽屉交互、可点击面包屑、抽屉功能补强与 Colab 选项卡主次重构"},
-    {"id": "overview:65fcb1fd83", "g": "overview", "n": "#789 总览首屏信息层级重构：标准 7 模块顺序与接口、KPI 直达、登录胶囊解耦、项目调度融合（单项目收份额条）、时间线与主机密度记忆及池错误并入告警"},
-    {"id": "overview:7c9648d8aa", "g": "overview", "n": "#790/#1121 总览自定义精简与端×角色默认布局：删场景预设与独立密度区、行内嵌子控件、安全硬保护、排序、置顶与兼容"},
-    {"id": "overview:ab89b57a3a", "g": "overview", "n": "#812 记录页独立「推送」分类色标、中文类别 tag 徽标、筛选栏与角色可见性"},
-    {"id": "overview:f4ed0534e5", "g": "overview", "n": "#836/#1121 总览「任务」模块：时间线与任务列表内嵌双开关（四组合、两关自动关模块、按端恢复、双向同步与主机页隔离）"},
-    {"id": "overview:ca35128c2b", "g": "overview", "n": "#859 算力池页与总览页统一 6 列排队表：池级去重、管理员/普通用户双视角、匿名他人排队零泄露、默认前 8 条折叠展开"},
-    {"id": "overview:0de33b5ec4", "g": "overview", "n": "#889 PR3 多卡主机页 gpuSegs 防均分预留、resCard 留卡/保活徽标与 hostDrawer 逐卡紧凑明细（含普通用户脱敏）"},
-    {"id": "overview:10ed079cba", "g": "overview", "n": "#889 PR3 总览多卡主机紧凑微状态条、混合保活/排空留卡、混池规格摘要与多卡显存不均衡分布"},
-    {"id": "overview:9131a1203f", "g": "overview", "n": "#889 PR3 算力池异构混池/8卡机架/多卡编组/留卡槽位/nofit细分、池抽屉卡型、组内逐卡保活/借用受阻卡与隐私脱敏/XSS"},
-    {"id": "overview:ace3c15a2c", "g": "overview", "n": "#890 部分 A：「+ 开新的」GPU 卡数控件、动态上限约束、余量不足提示与提交透传"},
-    {"id": "overview:ea120f9a35", "g": "overview", "n": "#890/#1100：「与平台核对」未登记作业一键登记为组内服务器与纳管为自用主机、权限隔离、XSS 转义与窄屏滚动保护"},
-    {"id": "overview:548e5de8e7", "g": "overview", "n": "#901 主机详情抽屉（hostDrawer）的「撤回常驻」直达入口、权限边界与撤回后跳转"},
-    {"id": "overview:fdf5f6aa29", "g": "overview", "n": "#901 平台服务器详情抽屉（srvDrawer）与关机拦截区的「撤回常驻」直达入口及权限边界"},
-    {"id": "overview:97ab537cbb", "g": "overview", "n": "#903 多卡配额核算与平台余量联动：4 卡占满专用池、specs 为空或 0 余量同步禁用「+ 开新的」与分配一台"},
-    {"id": "overview:d5abba2a1a", "g": "overview", "n": "#907 升格入池的组内 SCM 常驻主机：预备续租、worker 节、续租确认 affects/lossNote 与保活分组；未入池他人机不误展"},
-    {"id": "overview:17e21d183d", "g": "overview", "n": "#908 算力池优雅自动续租：全阶段标签、算力池/自动运维开关校验、XSS与越界时间对抗"},
-    {"id": "overview:e7b27ff7e5", "g": "overview", "n": "#939 切换细分分类保留有效主视图与时间窗增量刷新裁剪过期记录"},
-    {"id": "overview:18b5d6e414", "g": "overview", "n": "#939 记录页默认关键动态、四主视图顶栏、分类/时间窗下拉与跨交错 wait 聚合"},
-    {"id": "overview:f5d9efe8b7", "g": "overview", "n": "#96 调度卡的暂停与恢复：项目级的（所有主机）按钮撤它，只在几台单独下的徽标写主机与带 --host 的撤销命令"},
-    {"id": "overview:1c8d3736cb", "g": "overview", "n": "CPU 被配额限流（#39）：工作台告警指出超核的任务，主机表写 GPU 利用率与限流比例，资源卡标红并在条的悬停写超核"},
-    {"id": "overview:c3dcc2acc7", "g": "overview", "n": "CPU 记账、页缓存、让路与读写拥塞嫌疑：主机页的 CPU 与内存两行、任务详情与等待表的估计、CPU 被挡的告警、记录页的分类"},
-    {"id": "overview:92e50611a5", "g": "overview", "n": "Colab 概览进度变化才补读打开的抢卡抽屉，保留调频草稿"},
-    {"id": "overview:ce6ac4c9a1", "g": "overview", "n": "GPU 利用率（#51）：首页、主机表、资源卡、组内卡片都由 utilText 出字，保活按 0、带此刻值与 24 小时平均"},
-    {"id": "overview:73b2422bca", "g": "overview", "n": "PR #1477 R1 P2 回归：展开截断节点优先采用独立完整缓存 + 嵌套树图（2/3层）保留未加载占位面积与真实占父比例"},
-    {"id": "overview:46f5965814", "g": "overview", "n": "PR7b Colab 公共资源协作策略（三档 .seg）与待审投放列表"},
-    {"id": "overview:e30c0f813a", "g": "overview", "n": "PR7b R1 回归：多域隔离不借默认域、待清理草稿与替代选单解耦、>100 分页字节守恒与 FDK 清草稿"},
-    {"id": "overview:6cdee0723f", "g": "overview", "n": "PR7b 存储抽屉彻底解耦：点击按人表零 /fleet/person/ 请求、无算力历史；人员抽屉瘦身"},
-    {"id": "overview:c70285c489", "g": "overview", "n": "R2 后续修复：命名默认域 DH.disk、按域 diskHeat 与带 nodeId 抽屉直达主动拉取"},
-    {"id": "overview:c460e67048", "g": "overview", "n": "SCM 与 Colab 抢卡到期补读、退避和换轮"},
-    {"id": "overview:18aad898b8", "g": "overview", "n": "SCM 强制刷新合并在途需求，离开后取消补读"},
-    {"id": "overview:c89b87f6e8", "g": "overview", "n": "Safari 点按钮、勾选框不挪焦点：common.js 的点击处理先让输入框失焦，点完当场重画（#129、#131）"},
-    {"id": "overview:4a03342c26", "g": "overview", "n": "WSL2 外部占卡暂停放行、共享模式、不报异常与抽屉 9p 路径提醒（#114 P3）"},
-    {"id": "overview:dfb032fd33", "g": "overview", "n": "afterText / occItems / hostTags / hostShort / noWorkBadge"},
-    {"id": "overview:2fb9964c7e", "g": "overview", "n": "alertsOf：内存闸门滞回区间一致性与个人独立机空载降噪"},
-    {"id": "overview:86ebb88b12", "g": "overview", "n": "alertsOf：可续租时有 [fleet] 段说到主机页点，没有就说去平台；掉线、旧状态、租期将到"},
-    {"id": "overview:ecd5b0900c", "g": "overview", "n": "etaOf：进度 → 推演的 run 条 → worker 的预计时长 → 清单估时 → 没有"},
-    {"id": "overview:a9e44a85fa", "g": "overview", "n": "fleetAlerts / guardText / gdIcon"},
-    {"id": "overview:25ee19edc0", "g": "overview", "n": "fleetops 与 fleetgrab 英文 preview 按 code / pending / reason_codes / block_code 判定"},
-    {"id": "overview:e2d7cc47b9", "g": "overview", "n": "jobsTable / jobDetail / jobLine 的时刻与时长"},
-    {"id": "overview:0648987be8", "g": "overview", "n": "kamark 二次确认（#396）：点「这是保活」弹出 popConfirm 展示匹配关键字，确认后才 POST fleet/keepalive"},
-    {"id": "overview:ebfc7224ae", "g": "overview", "n": "macOS Apple Silicon MPS 逻辑卡、统一内存与桌面留核渲染（#114 P4）"},
-    {"id": "overview:2257d1076e", "g": "overview", "n": "refreshPools（#328）：正确解析 postJSON Response（成功同步状态、HTTP 409/403 报错且不误报成功）"},
-    {"id": "overview:480658df0c", "g": "overview", "n": "short：去掉括号、超过 5 个字截成 4 个加省略号"},
-    {"id": "overview:afb2e23a8d", "g": "overview", "n": "worker 进程在、这一轮慢（#599）：黄色「worker 慢」与黄点，不说容器重启、不说看板会拉起；进程不在的照旧红色「worker 不在」"},
-    {"id": "overview:88c47bdb2c", "g": "overview", "n": "worker_slow 时管理员内网视角在总览/主机页/抽屉与菜单中均不显示「启动 worker」，进程不在时照常显示（#1746）"},
-    {"id": "overview:e08b0b12a1", "g": "overview", "n": "「看板服务」小卡：体检停了、还没体检过、更新方式是自动装、隧道断开、读不了 Windows 各有说法"},
-    {"id": "overview:8c641e861a", "g": "overview", "n": "「看板服务」小卡：恶意字符串都转义"},
-    {"id": "overview:b7dfbec704", "g": "overview", "n": "「看板服务」小卡：正常无维护默认折叠，有告警或计划维护自动展开（#165、#396），且不含内部字样"},
-    {"id": "overview:059d29bd83", "g": "overview", "n": "个人主机共享选择器标出查无此人的已选账号，候选失败时不标"},
-    {"id": "overview:406a7f5bf3", "g": "overview", "n": "主机压力与任务读写：主机页的限流、共享盘读写与基线、本地盘读写；任务详情与跑完的悬停"},
-    {"id": "overview:cacac8a827", "g": "overview", "n": "主机在途平台操作期间连不上不报掉线告警，工作台卡片与抽屉展示温和操作徽标（#562）"},
-    {"id": "overview:c6cc5e805b", "g": "overview", "n": "主机页 worker 未运行时内网管理员显示「启动 worker」按钮与权限边界（#445）"},
-    {"id": "overview:d9242f7559", "g": "overview", "n": "主机页卡片操作：主机在 [fleet] 里才给「续租」按钮，不在就只有预备 / 取消预备"},
-    {"id": "overview:c0b14cbc62", "g": "overview", "n": "主机页：worker 停着（没有 GPU、曲线）、没有状态、连不上各有说明"},
-    {"id": "overview:08d371f713", "g": "overview", "n": "主机页：借来的主机写借用、归还约定与留量；自用主机写租期、本地依赖"},
-    {"id": "overview:8a7a0e22d5", "g": "overview", "n": "人员卡按当前管理员显示我（#70）"},
-    {"id": "overview:9d355e166f", "g": "overview", "n": "人员卡（#52）：借卡的用量算给借的人，主人那边记“借出”；自用主机也有占比条与逐小时条"},
-    {"id": "overview:b2a2039b46", "g": "overview", "n": "人员抽屉：共享盘默认只读目录胶囊，展开「管理归属与提醒线」后显示输入框并保留未保存值"},
-    {"id": "overview:4ba7dd5d83", "g": "overview", "n": "人员页（#15）：头像分得清人、卡上没有无字图标、账号与服务器分两行标、提醒在人员选项卡收成一行、设置浮窗够宽"},
-    {"id": "overview:2a383956c6", "g": "overview", "n": "任务详情的速度行：有进度行、还算不出速度写“暂无速度（进度 i/N）”，没有进度行才写“没有进度行”（#17）"},
-    {"id": "overview:4f8faf2aac", "g": "overview", "n": "保活停不下来（#102）：worker 要卡时停保活一直没停成，借来的主机给用户一条告警，写明原因与该找谁"},
-    {"id": "overview:3defab0760", "g": "overview", "n": "保活守护时间：草稿有效且有变化才可点保存或按回车，不合法时当场写范围"},
-    {"id": "overview:f9e7077e12", "g": "overview", "n": "保活看门狗：保活被拉起进主机告警，借用抽屉列出暂停着的与可能的看门狗"},
-    {"id": "overview:cda9c00ae1", "g": "overview", "n": "公共固定独立机接入与共享分开，详情只显示状态和入口"},
-    {"id": "overview:955780c1a4", "g": "overview", "n": "共享主机从零添加、按机编辑与确认收回"},
-    {"id": "overview:30a8d5a723", "g": "overview", "n": "共享主机：候选读取失败时提示重试且不误标账号不存在"},
-    {"id": "overview:9cb5685a0a", "g": "overview", "n": "共享主机：显式管理员不报账号不存在且只一行，新开通账号不被快照遮蔽，公共主机撤权预览排除管理员"},
-    {"id": "overview:f65c83dd73", "g": "overview", "n": "共享盘公共资源行标记、独立柔和色、抽屉目录拆出与 diskBar 图例一致（#912）"},
-    {"id": "overview:826e72b369", "g": "overview", "n": "共享盘增长的关注档（#108）：7 天内占满或暴涨告警「暴涨」，30 天内「在涨」，不只靠颜色、不借告警红"},
-    {"id": "overview:09fabc0da8", "g": "overview", "n": "共享盘的两张表（#108）：长目录名折行、不把「统计于」挤出去；窄屏目录名独占一行、按人只留五列"},
-    {"id": "overview:a23d7f8516", "g": "overview", "n": "共有型算力池管理员 GUI 新建/编辑/删除与公网/普通用户权限隔离（#240、#330）"},
-    {"id": "overview:8e4e9e4e90", "g": "overview", "n": "共有池：候选读取失败时不误标账号不存在、禁止保存并给重试"},
-    {"id": "overview:b2e02888d7", "g": "overview", "n": "共有池：显式管理员只占一行、查无此人的成员不计入权重条与预计卡数，移除管理员权重保留显式授权"},
-    {"id": "overview:62a5ac9ba7", "g": "overview", "n": "关机删登记：没有已关机的卡与收起，开机只剩「+ 开新的」，关机确认说清删登记（#632）"},
-    {"id": "overview:80e09dd5f3", "g": "overview", "n": "写请求经 postJSON：带 JSON 类型与 JSON 请求体，看板只认 application/json 的 POST（#158）；原来没带类型的立即采集（两页）、续租预备、探测也经它"},
-    {"id": "overview:9b068ff319", "g": "overview", "n": "出站 HTTPS Agent 主机徽章、免 SSH 接入抽屉与资源上限（#402）"},
-    {"id": "overview:8e3f874fef", "g": "overview", "n": "分页范围只在平台服务器页提示，总览仍显示具体核对异常"},
-    {"id": "overview:0e8212afbc", "g": "overview", "n": "刷新不冲掉输入：焦点在输入框或正文里选着字时定时刷新只记 PENDING"},
-    {"id": "overview:e97cfd98e2", "g": "overview", "n": "前端 UI 打磨（#237）：分段按钮组、外部机抽屉重构、窄屏磁盘徽标、算力池标题与告警折叠等 10 项回归"},
-    {"id": "overview:277f63e746", "g": "overview", "n": "取消预备与恢复放行分别提交，保护标识来自点下的按钮"},
-    {"id": "overview:ecd69ed0ab", "g": "overview", "n": "合并多卡节点分组键不含 NUL 且在 HTML 属性编码往返后可准确切换（#1524）"},
-    {"id": "overview:89f8fda4cd", "g": "overview", "n": "同物理节点合并多卡：入口显隐、预览门控、发起合并、单卡保底与英文渲染（#1508）"},
-    {"id": "overview:e06776d0d8", "g": "overview", "n": "告警给谁看（#142）：依赖等不来、因 CPU 被挡只给实验会话，不算总览、侧栏与主机圆点，主机页折在「给实验会话的提示」里"},
-    {"id": "overview:b4052f8ba2", "g": "overview", "n": "在跑的占位任务写了 after=：预计结束与依据取项目看板（来自推演），详情不再写清单估时"},
-    {"id": "overview:faf9ac6eb3", "g": "overview", "n": "备用（服务租约 #163）：各页顶上一条横幅，写 lease.text 给的那句；是主、没跑过租约都不出"},
-    {"id": "overview:480074796f", "g": "overview", "n": "大小写变体：共享人数、项目归属、通知筛选与 Colab 成员权重按小写账号去重"},
-    {"id": "overview:c9fe6a5ea6", "g": "overview", "n": "存储页 v2 SpaceSniffer 嵌套树图与左右联动工作区（2A + 3A）：点击保留原结构、原地展开、双击放大、宽表切换与柔和样式"},
-    {"id": "overview:401a05f684", "g": "overview", "n": "存储页 v2 公共资源分区画廊（1A）：数据集/权重独立卡片网格、环境微卡、待清理置顶与超 8 项折叠（无复制按钮）"},
-    {"id": "overview:4cd701540e", "g": "overview", "n": "存储页 v2：顶层入口、多存储域切换与三板块顺序（零原生 select）"},
-    {"id": "overview:2605bda0ac", "g": "overview", "n": "嵌着项目页时更新时间、动作和反馈分开"},
-    {"id": "overview:0ba6b231e0", "g": "overview", "n": "工作台 ETag/304 跳过解析与重绘、collectNow 复用 ETag、visibilitychange 后台暂停与切回前台补拉（#460）"},
-    {"id": "overview:c6d87d0dab", "g": "overview", "n": "异名升格机待恢复时按平台编号操作，批量续租和普通启动不绕过善后"},
-    {"id": "overview:3e58ac6d1f", "g": "overview", "n": "待修服务器在卡片和提醒栏显示灰态，标记操作限内网管理员"},
-    {"id": "overview:ea117b0417", "g": "overview", "n": "待恢复入口独立于操作回执，点击只请求该机的 ka"},
-    {"id": "overview:2b7504efbc", "g": "overview", "n": "总览与主机页的记录卡：deps"},
-    {"id": "overview:653fdeb210", "g": "overview", "n": "总览与主机页的记录卡：done"},
-    {"id": "overview:b4883e7747", "g": "overview", "n": "总览与主机页的记录卡：events"},
-    {"id": "overview:7c292068e6", "g": "overview", "n": "总览与主机页的记录卡：log"},
-    {"id": "overview:6bd6c8023f", "g": "overview", "n": "总览与主机页的记录卡：lw"},
-    {"id": "overview:dc21fe883f", "g": "overview", "n": "总览与主机页的记录卡：ovr"},
-    {"id": "overview:8446d75ebd", "g": "overview", "n": "总览与主机页的记录卡：queues"},
-    {"id": "overview:2be659a50c", "g": "overview", "n": "总览任务卡：等待表每台先列前 3 条、在跑超 30 行折起，告警行照列，展开不丢行，主机页不折（#605）"},
-    {"id": "overview:7e2772a761", "g": "overview", "n": "总览完工提醒「我知道了」按项目独立成行、权限显隐与双语（#1526）"},
-    {"id": "overview:f3c24d46f1", "g": "overview", "n": "总览的 KPI「运行 / 排队」预计跑完只取 worker 推演（不是项目看板按进度算的）"},
-    {"id": "overview:a92bc6498a", "g": "overview", "n": "总览的「看板服务」小卡（#166）：八格、成立的提醒那格染色并逐条列出原文，悬停写门槛与待装更新的标题；不是 WSL（快照没有 hostcheck）时整张卡不出现"},
-    {"id": "overview:6c8099b972", "g": "overview", "n": "总览：各项目的预计全部跑完、里程碑、最近跑完的时刻与时长格式"},
-    {"id": "overview:f4f8e5e6a7", "g": "overview", "n": "总览：告警链到项目页 #/p/<id>，没有 /p/ 的绝对链接"},
-    {"id": "overview:042efce038", "g": "overview", "n": "批量续租与与平台核对（#917）：未登录时直接发起操作，零 captcha 请求与零验证码弹窗"},
-    {"id": "overview:3c8d5d5586", "g": "overview", "n": "抢卡响应体挂起时截止读取并恢复常规概览轮询"},
-    {"id": "overview:cac735b28b", "g": "overview", "n": "换人后抽屉跟到新的那台"},
-    {"id": "overview:585a8d0ca8", "g": "overview", "n": "推模式临时主机与个人 Colab（#213、#281）：Colab 徽标、已跑 Xh/24h、云盘低余量标红、个人摘要默认隐藏与开启展示、主机页运行时小条"},
-    {"id": "overview:3630da21cb", "g": "overview", "n": "无共有池时全员均分，未获操作权限时禁止打开共享表单"},
-    {"id": "overview:1c0b160235", "g": "overview", "n": "旧借用型算力池 UI 已移除（#212）：组内页、服务器抽屉、主机页、我的账号与侧栏不再出现入池/收回/旧池抽屉"},
-    {"id": "overview:6f748ad00a", "g": "overview", "n": "时间线：里程碑在视野内画线、在视野外写「远处」；全部视图没有数据时范围照样有限"},
-    {"id": "overview:b96a056b6f", "g": "overview", "n": "普通用户共享主机脱敏渲染与他人占用展示（#442）"},
-    {"id": "overview:4ccf6e3c48", "g": "overview", "n": "普通用户共享盘：公共资源独立柔和色分段、其他已用扣减、只读板块且无系统杂项与管理入口（#938）"},
-    {"id": "overview:1663880067", "g": "overview", "n": "本地盘开机以来的新写入（#149）：主机页的资源行、概况条与「本地盘」选项卡，组内卡片的小标与抽屉，续租、关机、换人、批量续租的确认，借用归还的确认"},
-    {"id": "overview:933e2fd2ea", "g": "overview", "n": "权重胶囊（#143、#280）：连点不锁按钮并 350ms 防抖合并、立即联动应得份额、不强制整页 collect、旧回包不覆盖新值、失败优雅回滚、支持内联输入自定义权重"},
-    {"id": "overview:86224f0a62", "g": "overview", "n": "正常快照装得起来，打开就是总览"},
-    {"id": "overview:a9af8b2e5d", "g": "overview", "n": "独立主机分类与域隔离（#114）：主机表与主机页显「独立」标签、不显集群共享盘条、外平台保留到期提醒并隐藏续租按钮、管理抽屉禁跨独立机搬登记"},
-    {"id": "overview:251b50ee60", "g": "overview", "n": "独立主机本地工作盘、磁盘闸门、可回收目录与外部主机右侧抽屉（#114 P2）"},
-    {"id": "overview:22bd43cfba", "g": "overview", "n": "目标池自动抢卡：工具栏入口、卡片标记、优先级 0、向导、善后确认与公网只读隔离（#1098）"},
-    {"id": "overview:9ed52ade67", "g": "overview", "n": "看板服务连不上（#177、#1915）：前 2 次静默宽限、第 3 次温和重连、超阈值升级错误、连上恢复；立即采集与读数自动重试；写请求不重发"},
-    {"id": "overview:e64e4d9cb0", "g": "overview", "n": "看板重启瞬断仅暂缓连接提示，宽限结束照常显示"},
-    {"id": "overview:e356e96bf7", "g": "overview", "n": "窄屏的弹窗贴在屏幕底部，宽表照常横向滚，页面不被撑宽（Issue #11）"},
-    {"id": "overview:104c8c0bf7", "g": "overview", "n": "立即探测读响应体时断开，提示等待页面刷新；收到响应后不重发"},
-    {"id": "overview:41aaa4905f", "g": "overview", "n": "等待表：排位、屏障、预计开始；排不上的写原因、被指令挡住的不推演"},
-    {"id": "overview:1dd932554a", "g": "overview", "n": "算力池双标签、一键定位、成员按池只读与独立机队列"},
-    {"id": "overview:1d51c307a5", "g": "overview", "n": "组内服务器页：指标、各状态的卡片、未识别进程；人员与共享盘选项卡"},
-    {"id": "overview:8175eefda6", "g": "overview", "n": "自用主机抽屉（#58）：与组内服务器同一套模板；按钮按能力给；三处小问题"},
-    {"id": "overview:1055520c26", "g": "overview", "n": "记录页：按天块的 content-visibility 包含不困住处置浮窗，开着浮窗的那天解除（#604 审查）"},
-    {"id": "overview:2c154bf585", "g": "overview", "n": "记录页：来了新的一轮只动最前那天，加载更早只接末尾，别的刷新不动列表（#604）"},
-    {"id": "overview:f10f83e52a", "g": "overview", "n": "记录：按天分组只写时分，片段写月-日 时分；平台操作合成一事；同类合并 ×N"},
-    {"id": "overview:ecf4bab54e", "g": "overview", "n": "调度卡：规则一句话短，人行展独立平均等与竞争期衰减账面；权重、优先、暂停"},
-    {"id": "overview:a9c17cb53e", "g": "overview", "n": "资源池实时余量弹窗（#328）：操作栏入口、各池规格与满池提示、未登录不触发验证码、刷新同步更新状态"},
-    {"id": "overview:738e3213a8", "g": "overview", "n": "跨周拖动按需加载未来推演"},
-    {"id": "overview:fe4df2f10b", "g": "overview", "n": "路由 #/ 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:4857ee8850", "g": "overview", "n": "路由 #/announcements 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:b55918d248", "g": "overview", "n": "路由 #/archived 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:73c804a23c", "g": "overview", "n": "路由 #/disk 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:6497cb6a7a", "g": "overview", "n": "路由 #/ext/new 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:22a0199b3a", "g": "overview", "n": "路由 #/host/srv-a 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:b01cff4ae5", "g": "overview", "n": "路由 #/host/srv-b 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:bae1655f49", "g": "overview", "n": "路由 #/host/没有的主机 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:e65d0dd820", "g": "overview", "n": "路由 #/hosts 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:7511f90ee9", "g": "overview", "n": "路由 #/hosts/colab 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:e9350ecc7b", "g": "overview", "n": "路由 #/hosts/custom 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:84f2bd5d85", "g": "overview", "n": "路由 #/hosts/scm 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:7ff97003c1", "g": "overview", "n": "路由 #/hosts/scm/auto 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:49c43e4e71", "g": "overview", "n": "路由 #/hosts/scm/new/pool-public 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:4b079403a1", "g": "overview", "n": "路由 #/hosts/scm/renew 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:b078df08b2", "g": "overview", "n": "路由 #/hosts/scm/renew/srv-d 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:375c202a75", "g": "overview", "n": "路由 #/hosts/scm/srv/gone 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:5b904e0e5d", "g": "overview", "n": "路由 #/hosts/scm/srv/srv-a 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:efe4f0d9d7", "g": "overview", "n": "路由 #/hosts/scm/srv/srv-b 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:70077b1903", "g": "overview", "n": "路由 #/hosts/scm/srv/srv-d 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:74c054054c", "g": "overview", "n": "路由 #/hosts/scm/srv/srv-e 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:59c1698413", "g": "overview", "n": "路由 #/hosts/scm/srv/srv-g 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:b107b92b35", "g": "overview", "n": "路由 #/hosts/scm/srv/srv-h 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:73b106c8b3", "g": "overview", "n": "路由 #/kpi/alerts 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:6291e0daf4", "g": "overview", "n": "路由 #/kpi/compute 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:95f3b4a26e", "g": "overview", "n": "路由 #/kpi/lease 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:3bbb6db163", "g": "overview", "n": "路由 #/kpi/work 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:e55bb65cdb", "g": "overview", "n": "路由 #/log 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:2ed63f65ec", "g": "overview", "n": "路由 #/log?host=srv-a&cat=op&q=x 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:c476fff936", "g": "overview", "n": "路由 #/p/proj-a 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:872c9cd7be", "g": "overview", "n": "路由 #/p/proj-a/manage 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:eb1748c079", "g": "overview", "n": "路由 #/p/proj-b/manage 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:20924bdea8", "g": "overview", "n": "路由 #/p/没有的项目/manage 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:4a5c974dbb", "g": "overview", "n": "路由 #/people 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:c400319958", "g": "overview", "n": "路由 #/people/+ 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:35b081f19d", "g": "overview", "n": "路由 #/people/GONE 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:17d9e61016", "g": "overview", "n": "路由 #/people/ME 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:afc2002435", "g": "overview", "n": "路由 #/people/NEWBIE 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:f45b2c0ceb", "g": "overview", "n": "路由 #/people/OWNER 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:c732b57f23", "g": "overview", "n": "路由 #/pool 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:dc2d305843", "g": "overview", "n": "路由 #/project/new 渲染不报错、不漏 NaN/undefined"},
-    {"id": "overview:38f809e165", "g": "overview", "n": "选一个将来的时刻（Issue #9、#26）：whenPick 的日期框 + 时分下拉、缺省现在、小签累加、一句到几点；过去的、没填完的、停在现在的拦下；显示经 tsNear"},
-    {"id": "overview:e318df9a5d", "g": "overview", "n": "选规格与同池换节点（#172）：多规格池分组显示各规格空位、换节点按钮按池规格显隐、开机/换人/换节点向导选规格与空位拦截、进度条新连接命令"},
-    {"id": "overview:92b3eea800", "g": "overview", "n": "逐卡显存归属对照：unknown/unavailable 中性展示、external 保留警告与 null 显存不写 0（#1443 PR 3b）"},
-    {"id": "overview:c338c563d7", "g": "overview", "n": "逐卡显存归属项目页与 XSS 转义：pid=null 不写 PID null、unknown 不计入告警台数（#1443 PR 3b）"},
-    {"id": "overview:769478ce4c", "g": "overview", "n": "问题报告可在记录页逐条查看，现象和多行证据转义，分类徽标、处置回执与管理员弹窗隔离正确"},
-    {"id": "overview:a4362e6b6f", "g": "overview", "n": "顶栏：更新时刻 = tsMD + tsHM 两段（窄屏只留时分）"},
-    {"id": "overview:427c13235f", "g": "overview", "n": "C-11 仅开启自动抢卡且无常驻托管续租/拉起时首页仍展示平台登录失效提示（双语）"},
-    {"id": "per_host:9aa1358453", "g": "per_host", "n": "common.js 唯一 helper 格式化、校验、能力判定与缺字段语义"},
-    {"id": "per_host:080c6c33c3", "g": "per_host", "n": "独立项目页车道分离展示、顶栏悬停、info 等待原因与英文零汉字"},
-    {"id": "per_host:93563e6f43", "g": "per_host", "n": "项目页管理抽屉：展示分离、调并发浮窗契约、能力提示与回执更新"},
-    {"id": "pool_limit:dde7ab42ed", "g": "pool_limit", "n": "池卡限长徽标四态展示与个人池无入口（含窄屏检查）"},
-    {"id": "pool_limit:c04d66ef0b", "g": "pool_limit", "n": "编辑抽屉 5 档 .seg、自定义回显校验、保存载荷与个人池隐藏"},
-    {"id": "pool_limit:fc96c1c7ce", "g": "pool_limit", "n": "英文模式限长徽标、抽屉 5 档、阻塞兜底与扩池徽标零汉字残留"},
-    {"id": "pool_limit:0cbe998488", "g": "pool_limit", "n": "队列跳过/阻塞原因、跨池去重、项目选池后缀与扩池限长徽标"},
-    {"id": "project:99430287f1", "g": "project", "n": "#100 清单搬走后原主机在跑完的那一格：画在原主机下另起一行（只画那一格），登记所在主机那行不画它；运行中与明细标「在 X 上跑完」"},
-    {"id": "project:1975c5462b", "g": "project", "n": "#103 借来的主机过了约定时间：约定归还与到点自动下的 drain 并成一条「约定归还 → 跑完就还」，画到在跑的预计跑完，标签不叠"},
-    {"id": "project:ba9059cc95", "g": "project", "n": "#108 车道名的清单名长、计划项多：左栏按行名放宽，放不下时留住「车道 N」与清单名末段，圆点收成个数，悬停是全名"},
-    {"id": "project:69c8b6c24c", "g": "project", "n": "#147 并行清单：车道名后标「并行 k/N」，同时在跑与排队的重叠格分道画（一行变高），串行车道照旧一道"},
-    {"id": "project:e0f93008d0", "g": "project", "n": "#1479 本人项目页未配手机推送顶部轻引导条（24h 收起、跨 iframe _top、他人项目与离线静默）"},
-    {"id": "project:f4899fdf39", "g": "project", "n": "#1589 evs/gapWhy：合并顶层 global_events、按 dt 精确裁剪空档并兼容旧 wait.n"},
-    {"id": "project:2572120f79", "g": "project", "n": "#1613 尾部空档优先后端阻塞态、软截止不计停摆、单机显示主机名与历史空档分段归因"},
-    {"id": "project:af1f39efbe", "g": "project", "n": "#1624 depLines 同车道跨子轨、跨车道子轨及聚合簇真实矩形精确锚定"},
-    {"id": "project:579b363c9d", "g": "project", "n": "#1625 三层事件归因纯函数、buildGapVisualPlan、两层缓存与粘性 parPack"},
-    {"id": "project:5d4fb84320", "g": "project", "n": "#1653 项目页无任务/无历史常驻时间线（24h 空态画布、刻度与 now 红线、可拖动复位及中英零裸中文）"},
-    {"id": "project:d7f80fb214", "g": "project", "n": "#1663 100 组/5,000 任务老项目收起态等价且单轮仅汇总一次结束时间"},
-    {"id": "project:f422c22a34", "g": "project", "n": "#1664 EV.occ 到达与变更后已展开任务明细同步更新「推演待更新」文案"},
-    {"id": "project:804a422be2", "g": "project", "n": "#1664 同名项目本地偏好键按稳定 ID 与查看者隔离，且支持旧标题键一次性回退迁移"},
-    {"id": "project:369c88ef9f", "g": "project", "n": "#1664 并发事件请求旧响应被拒时不推进 ETag（后续请求不会卡 304），旧 304 不倒退 EV_DAYS"},
-    {"id": "project:e5598322d7", "g": "project", "n": "#1664 快照乱序返回不倒退 D/NOW 与 ETag，同 generated 正文变化照样重绘，ackNoWorkClick 防在途旧快照回滚"},
-    {"id": "project:071af95224", "g": "project", "n": "#1681 jobs.json 分页、筛选（含 unknown）、跨车道同名定位、rev_mismatch 恢复、乱序与跨项目拦截及静默刷新"},
-    {"id": "project:a413fc30d0", "g": "project", "n": "#1681 lite 首屏 KPI 精确采用 kpi_jobs，100 组已完成按 fin_ts 全量排序且 dep_ref 不污染明细与告警"},
-    {"id": "project:af98834102", "g": "project", "n": "#1681 resources.json 按需拉取（IO/折叠/降级）、304 复用、revisions.resources 未变不重复拉取与滑窗更新不丢曲线"},
-    {"id": "project:bcd46952ad", "g": "project", "n": "#1681 离线单文件（无 lite）零网络请求完整渲染"},
-    {"id": "project:0af5cf0645", "g": "project", "n": "#1687 P2-1 展开任务明细与资源区时校验版本号（含 hydrateLazy、在途版本变化、键盘开抽屉与失败不死循环）"},
-    {"id": "project:1677e37fa5", "g": "project", "n": "#1687 P2-2 超出轻投影 48h 窗口时按需补拉完整 snapshot.json，滑窗不丢、不污染 dep_ref/JDET_NET、隔离切项目与离线零请求"},
-    {"id": "project:cf41c87950", "g": "project", "n": "#1687 P2-3 poll() 在 content_rev 不变及快照 304 时仍独立条件轮询 events.json（304 不重绘、occ 变更局部重绘）"},
-    {"id": "project:9a23ff24ed", "g": "project", "n": "#1687 R2 P2-1 内嵌/多机资源区折叠时激活态时间线可见按需补拉 resources.json，隐藏态不提前拉取"},
-    {"id": "project:4068c87909", "g": "project", "n": "#1687 R2 P2-2 & P2-3 TL_FULL_HIST 失败同版本可重试与切换计划项恢复筛选"},
-    {"id": "project:eee41dcd58", "g": "project", "n": "#1689 R1 P2 挂起清拖拽视图后过 20s 激活且快照与事件均返回 304 时仍独立重绘复位时间线"},
-    {"id": "project:a2187eed0a", "g": "project", "n": "#1689 工作台有界项目 iframe LRU<=2、淘汰保存/恢复视图与归档/撤权/切账号/登出立即驱逐"},
-    {"id": "project:7a8b65e083", "g": "project", "n": "#1689 项目 iframe 挂起暂停轮询与延迟同步（含 storage），激活一次同步并淘汰彻底销毁清理"},
-    {"id": "project:d79cc158b8", "g": "project", "n": "#1722 P2-05 心跳仅推进 generated（content_rev 未变）时零重算，交互/EV/修订号/语言变更精准失效"},
-    {"id": "project:d438b70184", "g": "project", "n": "#1727 P2-09 切回排在 DOM 前面的缓存帧时 activate 时刻仅目标帧可见"},
-    {"id": "project:11e422e79b", "g": "project", "n": "#1727 P2-09 工作台连续切 5 个项目零重建热复用 iframe、命中 FRAME_SNAP 0ms 渲染且切账号/登出清空缓存"},
-    {"id": "project:eaa0e566ee", "g": "project", "n": "#1727 P2-09 真实项目页热切零串项目、防历史栈污染、按项目隔离存储且冷切紧凑加载"},
-    {"id": "project:07748fb7cb", "g": "project", "n": "#1741 TL_FULL_HIST 304 确认覆盖后推进 ver 并恢复历史空档"},
-    {"id": "project:75b1425525", "g": "project", "n": "#1741 lite 轻投影不跨 timeline_since 伪造历史空档、保留 48h 内与当前尾部空档、补拉后恢复及 week 键名修正"},
-    {"id": "project:f75465e44a", "g": "project", "n": "#1774 待办折叠签名按实例 id 区分且空列表清除旧签名"},
-    {"id": "project:ae499f6f39", "g": "project", "n": "#1774 标记已处理请求、防连点、乐观移除与失败恢复"},
-    {"id": "project:0a53674c05", "g": "project", "n": "#1774 项目页人工介入待办条渲染、XSS 转义、缺省兜底与收起/权限"},
-    {"id": "project:1945cf9c96", "g": "project", "n": "#1780 all_done_ts 为空但仍有未完成任务时，KPI 卡片/悬停/弹窗不误报没有未完成的任务"},
-    {"id": "project:7f86f4e74a", "g": "project", "n": "#1908 总览页切语言在 POST 成功后清 ETag 并重拉英文告警，连点防竞态且支持跨标签页同步"},
-    {"id": "project:5d0c49da6f", "g": "project", "n": "#1908 项目页切语言在同结构 content_rev 下仍更新英文告警，隐藏 iframe 激活时单次重拉"},
-    {"id": "project:befcd1d3b0", "g": "project", "n": "#1915 首次加载无旧数据遇 502 保留温和重连加载态并有限退避，超阈值后切错误态，401 即时报错"},
-    {"id": "project:e40f60a906", "g": "project", "n": "#421 hostBands：外租短租机租期截止（target=lease）到点前不画、过点起画、续租更新关闭旧区间、撤销关闭区间"},
-    {"id": "project:1bc5333ffd", "g": "project", "n": "#466/#816 临时主机存量缺 host_up 时 hostBands 画中性灰已关机/无实例并留异常结束标，常驻主机仍画红色掉线"},
-    {"id": "project:1076c6f734", "g": "project", "n": "#519 隐藏项目 iframe 暂停 15s 轮询、切回超 15s 立即补拉、poll/collectNow 异步刷新 events 不阻塞 UI"},
-    {"id": "project:9cd75e18f6", "g": "project", "n": "#581 算力池共享清单：一条稳定的逻辑车道画在池那一组下，在跑的行写认领它的那台，失联的标冻结，待核验的不排"},
-    {"id": "project:d6d9475c73", "g": "project", "n": "#649 共享清单的失败尝试画在池那条逻辑车道上，不在认领它的成员下另起一行"},
-    {"id": "project:516c5a47ca", "g": "project", "n": "#674 Colab 多任务进项目页时间线：同一实例同时跑的几条分道画、排队的接在后面，已关闭的实例按规格归一行，顶栏不再另列"},
-    {"id": "project:2a049fd4cc", "g": "project", "n": "#732 项目页时间线「按车道 / 按主机」视图切换、池外借用机展开与共享清单表头提示"},
-    {"id": "project:f4938c4a51", "g": "project", "n": "#760 项目页时间线按车道/按主机 5 项细节：满载绿灯、按主机折起已跑完、尾注保护与待认领副标签、按车道分摊台数"},
-    {"id": "project:1c5ed2d590", "g": "project", "n": "#816 临时主机时间线区分同实例掉线恢复、跨实例关机空窗与正常释放关机，gapWhy 不误标掉线或原因未记录"},
-    {"id": "project:66fd9fdf23", "g": "project", "n": "#875 算力池共享车道时间线空档归因：聚合去重成员机 qend/wait、整池停摆交集与 rowAtt 口径"},
-    {"id": "project:e4bdcec3f9", "g": "project", "n": "#889 PR3 项目页多卡显存分布、单卡峰值、8卡标题芯片折叠、非零物理卡号 busy 下标回归与 XSS 转义"},
-    {"id": "project:39d4cf44d2", "g": "project", "n": "#905 项目页「依赖线」按钮按同项目依赖稳定常驻，拖动过画缓冲不污染图例"},
-    {"id": "project:630caa1af9", "g": "project", "n": "#906 共享池表头与弹窗区分现役池外机与已归还/已下线历史主机，不误计入 +N外部"},
-    {"id": "project:1d6e72fb9d", "g": "project", "n": "#96 hostBands：项目级的暂停（glob）与这台单独下的各自配对，撤一个不关另一个的区间（Codex P2）"},
-    {"id": "project:254d2ee331", "g": "project", "n": "Colab 池热卡在两种时间线视图中均只显示逻辑车道"},
-    {"id": "project:12647023d5", "g": "project", "n": "GPU 利用率（#51/#259/#665）：大字是近 10 分钟的吃满程度（保活按 0），≥ 4 卡走多机摘要模式、≤ 3 卡逐卡显示；没有 worker 数据的卡退回探针此刻值"},
-    {"id": "project:bc8fd1ffa7", "g": "project", "n": "KPI「全部完成」取快照的 all_done_ts，距里程碑的余量"},
-    {"id": "project:9985cfba96", "g": "project", "n": "fit：缺省从尾部截，mid 省略中间，字符串是原样留着的前缀"},
-    {"id": "project:d7ffa39bde", "g": "project", "n": "hostBands：换容器只按带 started 的事件画，掉线区间、drain 与约定归还的区间"},
-    {"id": "project:7b7643d822", "g": "project", "n": "ovrOf：读事件带的字段，只有文字的不认"},
-    {"id": "project:d08ea0a5fa", "g": "project", "n": "任务明细计划项筛选条：≤5 个使用 .gfilt 标签组保留色点，>5 个自动切换为单层自绘筛选菜单并带搜索/转义（#337/#1110/#1162）"},
-    {"id": "project:831f3aed41", "g": "project", "n": "任务明细（全部）：预计时长、已用 / 实际、开始与结束按 tsNear"},
-    {"id": "project:6499a19170", "g": "project", "n": "依赖多、跨两台主机（#111）：平时只画跨车道、不能经别的依赖推出来的；悬停一格只高亮它的上下游"},
-    {"id": "project:a6fdfaa26f", "g": "project", "n": "依赖：时间线从本项目等的任务结束连一条线到它开始，悬停写等谁（别的项目的只写在悬停里），图例有依赖"},
-    {"id": "project:6682579137", "g": "project", "n": "刷新不冲掉输入：正文里选着字时 redraw 只记 PENDING"},
-    {"id": "project:f6d5012f0d", "g": "project", "n": "单独打开的项目页顶栏有「管理」，链到工作台的管理抽屉；嵌在工作台里、file:// 打开时没有（#113）"},
-    {"id": "project:33f2da4223", "g": "project", "n": "占位任务写了 after=：卡片写预计放行、提示写等谁，时间线与 KPI 不再说按估时猜；没写的照旧"},
-    {"id": "project:bfb57c4d4e", "g": "project", "n": "多主机（8 台/16 卡）承载力优化（#259）：摘要模式、异常前置、悬停收敛、顶栏按池聚合、时间线筛选、HIST_MAP 与资源卡折叠"},
-    {"id": "project:ad1cd4c12e", "g": "project", "n": "大项目连续刷新只改运行中、单条车道和对应 SVG 块，折叠区与图表仍可用"},
-    {"id": "project:0349ceeb36", "g": "project", "n": "完工提醒「我知道了」按钮双语、权限显隐与点击请求（#1526）"},
-    {"id": "project:ce9877787c", "g": "project", "n": "容量一律 GiB（快照里挂载点的 *_gb 就是 GiB）；本机那一列去掉了（#164）"},
-    {"id": "project:6120503433", "g": "project", "n": "已跑完的无编号车道（done_lane，#164）：KPI 标注已跑完数量、时间线默认折起可展开、任务明细折进 dlane-more"},
-    {"id": "project:b3302a8956", "g": "project", "n": "推演 Top 瓶颈归因（#920）：全部完成悬停/明细弹窗与车道提示清晰展示，异常输入不漏 XSS/NaN"},
-    {"id": "project:ac14dec488", "g": "project", "n": "时间线依赖悬停在移出文档/窗口失焦时清除，且平移后 depAvoid 含 TL.dx 偏移（#752）"},
-    {"id": "project:1b00137053", "g": "project", "n": "时间线悬停提示自适应避让依赖线与视口边界（#362）"},
-    {"id": "project:f5d01591b1", "g": "project", "n": "时间线按主机分组：主机一行表头（利用率、事件都在里面），车道单行缩进，条上去掉自动分组的前缀"},
-    {"id": "project:6dd6aed5f9", "g": "project", "n": "时间线长等待与多前置依赖提示去重截断且不撑满屏（#362）"},
-    {"id": "project:de159fa388", "g": "project", "n": "时间线：全部视图没有任务时范围照样有限"},
-    {"id": "project:8b30c08dbe", "g": "project", "n": "未挂会话温和灰标与升级告警（#1146）：正常在跑仅灰标不报红，跑完或异常未送达时进红框并隐藏灰标"},
-    {"id": "project:31081233ba", "g": "project", "n": "本项目占用（#53）：项目快照的 storage，按项目根下的一级目录列占用与增量、删掉的、写得多的任务；涨得快标色；没有 storage 不画"},
-    {"id": "project:6651e4a8bb", "g": "project", "n": "正常快照渲染不报错、不漏 NaN/undefined，各块都在"},
-    {"id": "project:d26027c773", "g": "project", "n": "等待区间按闭区间裁剪，跨小时索引能找到末端在窗口外的样本"},
-    {"id": "project:59d6fb6c9f", "g": "project", "n": "计划项与运行中布局防不等高留白与全宽多任务排布（#758）"},
-    {"id": "project:3f2f0d00b7", "g": "project", "n": "计划项大任务数与运行中大步数：自适应 --gcnt-w 且防折行不写死窄列（#937）"},
-    {"id": "project:de1efa2ce8", "g": "project", "n": "运行中的条上百分比是现在线在条上的位置，不是当前这段的步数（Issue #33）"},
-    {"id": "project:4286eb7865", "g": "project", "n": "降采样快照带 history_step 时，chart/summaryChart/hostSeries 按 history_step 计算断档门槛不误断且真实掉线仍断开（#504）"},
-    {"id": "project:a270826497", "g": "project", "n": "顶栏“N 分钟未更新”按快照的 thresholds.stale_s 标红，与 labmon wait 的 collector_stale 同一门槛（#141）"},
-    {"id": "project:a9d63eb39a", "g": "project", "n": "顶部 KPI 卡片点击打开完整可滚动详情弹层：6 类卡片超 12 项零截断、关闭重开、嵌入视口定位与刷新选区保护（#733）"},
-    {"id": "project:6d5781331d", "g": "project", "n": "项目页 CPU 占用监控（#208）：顶部 CPU 卡片展示核数/配额与限流，时间线主机行同轴叠画不同颜色 CPU 折线与图例、悬停读数，兼容旧快照"},
-    {"id": "project:651290cf5e", "g": "project", "n": "项目页 ETag/304 跳过解析与重绘、visibilitychange 后台暂停与切回前台补拉（#460）"},
-    {"id": "project:a699a3f374", "g": "project", "n": "项目页临时主机与云盘存储（#213、#281、#366）：Colab 徽标、已释放与已离线区分、资源卡区隔实验室共享盘与云盘、云盘 < 1 GiB 标红、时间线与明细展示 artifact_dir 及三类告警"},
-    {"id": "project:538d38d4b4", "g": "project", "n": "项目页主机在途平台操作期间连不上展示温和操作徽标，不标红报错（#562）"},
-    {"id": "project:666927b567", "g": "project", "n": "项目页任务明细优化（#473）：空车道隐藏、状态计数与关键词搜索、排障信息、分批展开/收起"},
-    {"id": "project:02190e8581", "g": "project", "n": "项目页共有算力池主机统一标签（#251、#690 U3a）：顶栏、资源卡经 hostTags 一处生成池标签，时间线表头复用 poolBadgeSvg，非池主机不受影响且转义恶意字符"},
-    {"id": "project:0f3aab7ff1", "g": "project", "n": "项目页可用算力收口与范围外活跃主机标记（#417）：范围外活跃主机展示「范围外」徽章且不随池折叠、移除旧「已还 N 台」尾巴、空范围显示友好空态"},
-    {"id": "project:7628900bb9", "g": "project", "n": "项目页多机顶栏同池 >= 2 折叠、单机短名与 KPI 显存 > 4 卡摘要（#473）"},
-    {"id": "project:762be7605a", "g": "project", "n": "项目页存储 tooltip 按角色区分我的服务器 / 组内服务器（#549）"},
-    {"id": "project:f721a85ce7", "g": "project", "n": "项目页打开时 events.json 连不上（#177，Codex 审查 #179）：不等重试，先用页面里的快照画出来；取不到的事件交给下一轮定时取数补"},
-    {"id": "project:1a2313c8ea", "g": "project", "n": "项目页时间线 othersRow 兼容普通用户脱敏 occ（#442/#1187/#1235）：成员稳定配色、无 null/undefined，支持 person 与无 t1"},
-    {"id": "project:54bb076b80", "g": "project", "n": "项目页的算力池（#24、#671）：池里没有这个项目的共享清单时顶栏不列它，不画进时间线，资源小图不画它"},
-    {"id": "project:77e18dd1c8", "g": "project", "n": "项目页累计用量并列 KPI 卡片（#1131）：移出顶栏胶囊、多卡型分段条、单卡/纯CPU/实测0核/无记录态与点击详情抽屉"},
-    {"id": "project:1ce3bdbc7f", "g": "project", "n": "项目页顶栏反馈和嵌入状态"},
-    {"id": "project:001ab02a4f", "g": "project", "n": "项目页：看板服务连不上（#177、#1915）前 2 次静默、第 3 次温和重连、超阈值升级错误；立即采集自动重试"},
-    {"id": "project:11f32a1468", "g": "project", "n": "首屏同步渲染不等待 events.json，按时间线窗口按需拉取 ?days=N 且切窗口清 ETag（#509）"},
-    {"id": "reg:37ca7d7892", "g": "reg", "n": "#699 同盘域：两个项目各在一块盘上有域登记（登记视图里两项都叫 domain），各自的「撤回共享清单」都按自己项目那一项发，不取第一项"},
-    {"id": "reg:7879ffe93b", "g": "reg", "n": "交给算力池的清单（#24、#671）：项目抽屉里一行「算力池 · 共享队列」、能撤回；接上卡不搬池里的；池成员能撤"},
-    {"id": "reg:a65a4034d9", "g": "reg", "n": "共享盘主机失联时，旧车道在跑记录不阻断「不用这台」，实时运行状态仍阻断"},
-    {"id": "reg:ddb2b11c2d", "g": "reg", "n": "恶意快照：换到、不用这台的弹窗与接上卡都转义"},
-    {"id": "reg:62c2a6fd25", "g": "reg", "n": "抽屉每台主机一行（#133）：「换到其他主机」（只有一台能去时写它的名字）、「不用这台」；这项目在这台有任务在跑时置灰；悬停不写“登记”“整台”；主机页「队列」只读；file:// 打开的没有按钮"},
-    {"id": "reg:570524fbe0", "g": "reg", "n": "换到别的主机：能去的是同一 worker 目录的别的在用主机，借来的只给别的项目用的置灰；几台能去时弹窗里单选（写空几张卡、租期）；卡号不带、在跑的跑完再走；提交这台这项目的全部清单"},
-    {"id": "reg:a4dc8a5f4a", "g": "reg", "n": "接上原来的项目：这台没有登记时出现，上一台排第一、别的折叠，按项目分组，有没跑完的默认勾上，借来的只能勾给它用的项目"},
-    {"id": "reg:cd407a258b", "g": "reg", "n": "项目可用算力（#357）：切换模式、勾选主机/池、一键清理失效项并提交 POST project/compute"},
-    {"id": "reg:d26ec50ef6", "g": "reg", "n": "项目可用算力（#357）：抽屉「主机与队列」上半区展示不限/指定范围、静态机与共有池勾选、借用机只读区、失效项清理、联动 regTo/adoptCard，且旧给项目用入口已删除"},
-    {"id": "sparse:a3d6eef926", "g": "sparse", "n": "平台服务器页在 fleet 兜底（只有 error）时渲染：写出原因，共享盘照看，抽屉不开"},
-    {"id": "sparse:a6fd813ec2", "g": "sparse", "n": "总览：不在内网、组内与共享盘读不了的错误都写出来；没有调度卡"},
-    {"id": "sparse:4571b6e0cf", "g": "sparse", "n": "缺省快照装得起来"},
-    {"id": "sparse:818d7dd781", "g": "sparse", "n": "路由 #/ 渲染不报错、不漏 NaN/undefined"},
-    {"id": "sparse:4db4e7df07", "g": "sparse", "n": "路由 #/host/srv-bad 渲染不报错、不漏 NaN/undefined"},
-    {"id": "sparse:282dc704f3", "g": "sparse", "n": "路由 #/host/srv-c 渲染不报错、不漏 NaN/undefined"},
-    {"id": "sparse:eb9f4a3390", "g": "sparse", "n": "路由 #/host/srv-lan 渲染不报错、不漏 NaN/undefined"},
-    {"id": "sparse:e09ddf5823", "g": "sparse", "n": "路由 #/host/srv-old 渲染不报错、不漏 NaN/undefined"},
-    {"id": "sparse:65e3c422d3", "g": "sparse", "n": "路由 #/host/srv-slow 渲染不报错、不漏 NaN/undefined"},
-    {"id": "sparse:d1e3ec9528", "g": "sparse", "n": "路由 #/log 渲染不报错、不漏 NaN/undefined"},
-    {"id": "sparse:c17c61984f", "g": "sparse", "n": "车道都收起了（#117：清单都跑完一天以上，快照里一条车道、一个任务也没有，主机还在）：照常画、标暂时没实验"},
-    {"id": "sparse:6441723fd7", "g": "sparse", "n": "项目缺省快照：探针失败、已归还、缺清单、没有任务、暂时没实验"},
-    {"id": "syntax:dffb880038", "g": "syntax", "n": "dom.js 预编译脚本缓存在不同 mkCtx 间状态隔离且报错行号不偏移"},
-    {"id": "syntax:7c7f1ebf64", "g": "syntax", "n": "overview.html 的脚本能编译"},
-    {"id": "syntax:d5aeebea6d", "g": "syntax", "n": "page.html 的脚本能编译"},
-    {"id": "syntax:42184cfee6", "g": "syntax", "n": "总览双视角指标网格样式（k3/k4 与窄屏 2×2 / k3 末卡跨两列及 .kh 明细）"},
-    {"id": "syntax:a4ab2af6f5", "g": "syntax", "n": "渲染出的页面各只有 1 个防闪白 <script id=\"theme-init\"> 与 1 个主 <script>（数据里的 </script> 已转义）"},
-    {"id": "timeline:830f990ca4", "g": "timeline", "n": "#1081 总览共享清单时间线（普通用户）：他人匿名斜纹虚线、队列数口径与零隐私泄露"},
-    {"id": "timeline:9f0796bed6", "g": "timeline", "n": "#1081 总览共享清单时间线（管理员）：物理行池预计、池待领泳道、池筛选显隐、去重队列数与 stuck 提示"},
-    {"id": "timeline:8ddebcb316", "g": "timeline", "n": "#1118 刷新自动回到现在：tlInit 忽略并清理旧 tlv、all 复位回 near（保留 day/week）、tlView 不写 tlv"},
-    {"id": "timeline:a34469dc1e", "g": "timeline", "n": "#1118 工作台切页自动归位、开关抽屉不打断；项目页切走也复位；后台久置 ≥5 分钟回前台归位"},
-    {"id": "timeline:902c12e6ab", "g": "timeline", "n": "#1148 失败与被终止/停下重排任务条视觉升级：反向斜纹、左侧强调边、单顶层交互框、前缀与双页图例一致"},
-    {"id": "timeline:bc78b1e78d", "g": "timeline", "n": "#1160 总览时间线受阻提示条单行收紧与完整 data-tip 保留"},
-    {"id": "timeline:1991bdbdc2", "g": "timeline", "n": "#1200 P2 回归：once 摘要不误清、同项目双清单按路径匹配、离线主机旧 global 暂停不误清在线告警"},
-    {"id": "timeline:a0191a0ef3", "g": "timeline", "n": "#1200 无期限主动暂停项目不计入「部分未来排队暂未排上」黄条与计数，限时暂停/真实故障仍保留"},
-    {"id": "timeline:242b4fdd9e", "g": "timeline", "n": "#143 左右平移视图时道号与行高不变；项目页拖动期间锁行结构、松手后收紧"},
-    {"id": "timeline:64dfa585fb", "g": "timeline", "n": "#1600 7 天推演上限截断与真实阻塞分离（中性样式/无感叹号/不计入排不上；放不下与截止前跑不完仍告警）"},
-    {"id": "timeline:977cef19b2", "g": "timeline", "n": "#1600 管理员总览时间线受阻提示仅汇总本人与无主项目，单机页与离线快照保持原范围"},
-    {"id": "timeline:e3d47f569d", "g": "timeline", "n": "#1614 after 指向运行任务 ETA 晚于排队起点时标出「推演待更新」，且不本地重排程"},
-    {"id": "timeline:70f7c877f6", "g": "timeline", "n": "#1614 par=1 并发重叠不跳过分道、宽窗口普通轨道像素碰撞聚合与半开区间裁剪"},
-    {"id": "timeline:715d7a6f51", "g": "timeline", "n": "#1614 总览 occBars 多道运行条扣描边无微交叠，且普通轨道宽窗高密度短任务聚合成簇"},
-    {"id": "timeline:6e08ad512b", "g": "timeline", "n": "#1624 TimelineTask adapter 语义分离与 tlBuildRowLayout 统一几何输出"},
-    {"id": "timeline:7c19c5844d", "g": "timeline", "n": "#1625 tlPack 视觉分道粘性：微扰与早到新任务不跳道、仅冲突新开道且向后兼容"},
-    {"id": "timeline:aa645c2922", "g": "timeline", "n": "#1653 tlClampViewRange / tlBindPanZoom 解耦不污染全局 TL，空态画布高度与总览空行回归"},
-    {"id": "timeline:23f23cdf70", "g": "timeline", "n": "#1663 project_scale 单次 drawTimeline 与 EV/模式/语言切换仅校验 1 次签名"},
-    {"id": "timeline:38ce442ab7", "g": "timeline", "n": "#1663 密集依赖与多空档合成夹具仅校验 1 次签名且 EV 变更正确失效"},
-    {"id": "timeline:e9c6928494", "g": "timeline", "n": "#1664 拖动期间收到新快照记 PENDING，松手/pointercancel/blur/触屏纵滚/tlResetView 清空 TL.d 且最多补刷 1 次"},
-    {"id": "timeline:b457613627", "g": "timeline", "n": "#1722 P2-04 密集空档先按视口裁剪再二分查事件、超长 wait 闭区间命中且同轨 mid 索引与暴力扫描等价"},
-    {"id": "timeline:bafc7a5095", "g": "timeline", "n": "#1726 laneGaps 尾部未满 600s 空闲车道在心跳跨过 600s 后准确失效并弹出当前空档"},
-    {"id": "timeline:f0fb16d391", "g": "timeline", "n": "#1744 30 天大跨度多机多任务布局耗时基准（评估 PR-5 Canvas）"},
-    {"id": "timeline:5bd0fe3466", "g": "timeline", "n": "#1744 LOD 路径保留溢出轨道碰撞聚合（重叠宽条合并为簇），且 occCollectSeen 为唯一实现"},
-    {"id": "timeline:a64c3091e4", "g": "timeline", "n": "#1744 区间二分索引与两层缓存下沉 common.js，timeline_model.js 无重复定义且 tlSpan 大数组不栈溢出"},
-    {"id": "timeline:30597f1ee7", "g": "timeline", "n": "#1744 双页统一 stale_at 停滞提示（不缩短条尾、悬停明确说明不代表已结束、无 stale_at 零误标）"},
-    {"id": "timeline:a44e38e091", "g": "timeline", "n": "#1744 总览 30 天按需扩展（7→30 阶梯、左滑越过 7 天、scope=all 透传与终态优先去重）"},
-    {"id": "timeline:2837f82d91", "g": "timeline", "n": "#1744 总览大规模数据（32 行 / 3200+ 块）点「全部」并大跨度平移：虚拟滚动+LOD控DOM+缓存短路+无焦点零扫描+放大还原与离线可读"},
-    {"id": "timeline:749148e90f", "g": "timeline", "n": "#1744 项目页接入 30 天历史接口（终态优先去重、lane=null 归组、保留未来推演与防重入）"},
-    {"id": "timeline:6fe16fcbb1", "g": "timeline", "n": "#178 占用行（工作台卡行与项目页同机别的项目）共用防叠与聚合，超 6 道合成「+N 个」"},
-    {"id": "timeline:3e6b538ea3", "g": "timeline", "n": "#178/#1614 并行车道 7 道留足描边净空、par=6 诚实分 8 道、超 10 道最后一道合成「+N 个」聚合条"},
-    {"id": "timeline:e52ddd37e0", "g": "timeline", "n": "#1876 近景保底补拉：乱序旧请求失效、账号切换不污染与跨代次无递归"},
-    {"id": "timeline:998d4efc25", "g": "timeline", "n": "#1876 近景物理机远期 pinned 保底有界补拉、严格去重与等待表截断分离"},
-    {"id": "timeline:6760bc89fa", "g": "timeline", "n": "#1877 R1 局部 invalid 不误清健康分量，池待领虚拟行/待加载分段不误判 allEmpty"},
-    {"id": "timeline:4dd2cd563e", "g": "timeline", "n": "#1877 plan_state 失效与合法空态清除旧预测不回填、reused 静默、旧快照兼容与网络失败保底"},
-    {"id": "timeline:960435da01", "g": "timeline", "n": "#207 总览与主机页时间线：有纯 CPU 任务的主机动态显示 CPU 行，无则不画，仅纯 CPU 主机可渲染"},
-    {"id": "timeline:ed658ab3a1", "g": "timeline", "n": "#244 项目页「别的项目」行包含纯 CPU 任务，条标签与悬停清晰区分纯 CPU 与 GPU 卡号"},
-    {"id": "timeline:1103fc2d64", "g": "timeline", "n": "#247 历史多道并发但当前窗口仅 1 道时 othersRow 紧凑居中、事件带留微间距、依赖线柔化并可一键开关"},
-    {"id": "timeline:c9a1bd3892", "g": "timeline", "n": "#257 高时间线（H > 400）顶部与底部共用 tlTicks 渲染双刻度轴，矮时间线仅底部刻度"},
-    {"id": "timeline:7543ef554e", "g": "timeline", "n": "#905 总览时间线拖动过画缓冲（B.k=0.5）照常多画缓冲区内容但不污染图例 seen"},
-    {"id": "timeline:08b5629826", "g": "timeline", "n": "他人占用全状态中性灰斜纹隔离、图例斜纹样例与项目主色圆点"},
-    {"id": "timeline:eeee91e54e", "g": "timeline", "n": "任务跨几小时（正常快照）：宽度取到档上，最晚结束落在视图里、右边留边"},
-    {"id": "timeline:0aa287830e", "g": "timeline", "n": "在 7 天或全部预设下拖动后点「回到现在」，切回近景且现在线回到左起 1/3"},
-    {"id": "timeline:ebb8269d99", "g": "timeline", "n": "大项目依赖线按带绘制，穿过视口的线、箭头、高亮与整图完全一致"},
-    {"id": "timeline:337519196a", "g": "timeline", "n": "工作台高并行短任务带几条长任务：总览与主机页同一口径（主机页只算那一台），长尾按 90% 分位判"},
-    {"id": "timeline:069ce35cd6", "g": "timeline", "n": "拖过以后刷新不改视图；点「回到现在」回到近景、按最新任务算"},
-    {"id": "timeline:0a6da55990", "g": "timeline", "n": "无估时的在跑任务（预计结束就是现在）不进分位：后面真有的排队照样包住"},
-    {"id": "timeline:d2eda6e3e5", "g": "timeline", "n": "时间线拖动防误选下方文字（#752）：鼠标 pointerdown 拦默认选区、触屏不拦、tlCover 禁选字"},
-    {"id": "timeline:c76b8bafae", "g": "timeline", "n": "时间线：tlSvg 多画时行名与右边距按看的窗口、绘图区按多画的范围，块各自包一层 data-tp（#650）"},
-    {"id": "timeline:b25e7336aa", "g": "timeline", "n": "时间线：拖动中每帧按当前窗口画（左右各多画半个窗口宽），松手后照看的窗口整张画一次（#650/#1744）"},
-    {"id": "timeline:a9cc558fe8", "g": "timeline", "n": "时间线：拖着平移在多画的范围内只挪平移层不重画，用完七成再画；缩放每帧重画（#650）"},
-    {"id": "timeline:3dbfaa5cc8", "g": "timeline", "n": "时间线：拖着往前看超出已取的天数时马上去取，不等松手（#650）"},
-    {"id": "timeline:697ab959fa", "g": "timeline", "n": "时间线：改窗口宽时每帧跟着画，停下后再整张画一次（#650）"},
-    {"id": "timeline:c707b1f5d3", "g": "timeline", "n": "时间线：数据与窗口没变时 render(false)、render(\"keep\") 不重写图，换一轮数据才重画（#602）"},
-    {"id": "timeline:522817d6f9", "g": "timeline", "n": "时间线：横向平移预览中缩放，锚点按当前窗口换算（#602 审查）"},
-    {"id": "timeline:4aa58c0a20", "g": "timeline", "n": "时间线：滚轮后马上点预设，忙碌标记清掉、照常重画（#602 审查）"},
-    {"id": "timeline:6af6ecc560", "g": "timeline", "n": "时间线：逐块更新只写变了的块，拖着平移时左栏行名不重写；忙时图例不因只画看得见的行而少项（#650）"},
-    {"id": "timeline:e4c640569e", "g": "timeline", "n": "没有在跑、排队的：近景取 24 小时，现在线照样在 1/3，不为包住已跑完的任务缩放；什么都没有时同样"},
-    {"id": "timeline:34b477902d", "g": "timeline", "n": "滞回：最晚结束在档边界两侧来回时宽度不来回跳，缩小要等到下一档的 85% 以下"},
-    {"id": "timeline:0515a0af1a", "g": "timeline", "n": "窄屏（343 宽）：近景同一比例，渲染不漏 NaN/undefined"},
-    {"id": "timeline:9a887f764f", "g": "timeline", "n": "管理员切换 scope 时 occ.json 请求携带 scope=all 并立即重置 TIMELINE_STORE 30 天历史缓存（#1744 × #1750）"},
-    {"id": "timeline:65f3e1a9ba", "g": "timeline", "n": "长尾：再加一个两天后才跑的排队任务，近景不跟着拉宽"},
-    {"id": "timeline:ab8cf1715c", "g": "timeline", "n": "页面一直开着、拖过或缩放过：宽度不变、随现在平移，现在线停在原来的屏幕位置；两页同一处"},
-    {"id": "timeline:8f30cefff0", "g": "timeline", "n": "页面一直开着、选着预设：每轮刷新按新的现在定视图，现在线位置不变"},
-    {"id": "timeline:6ba7b30d9e", "g": "timeline", "n": "项目页高并行短任务：近景按内容放大，最晚结束落在视图 60%–95%，现在线在左起 1/3"},
-    {"id": "timeline:ae74aa6234", "g": "timeline", "n": "总览时间线 wait 悬停展示上游主机/任务与预计解锁时间，脱敏依赖不泄露，occItemEq 比较 wait"}
+    {
+      "id": "announcements:1fd58dcb51",
+      "g": "announcements",
+      "n": "关闭后自动提位与跨账号本地隐藏严格隔离"
+    },
+    {
+      "id": "announcements:7e43c0629a",
+      "g": "announcements",
+      "n": "双页唯一实现：横幅渲染、过滤、账号隔离存储与链接白名单仅在 common.js 定义一次"
+    },
+    {
+      "id": "announcements:3f4994fa3c",
+      "g": "announcements",
+      "n": "旧快照无 announcements 字段或为空列表：两页顶栏零横幅且无泄漏"
+    },
+    {
+      "id": "announcements:b7576567fe",
+      "g": "announcements",
+      "n": "权限边界：普通用户零管理入口泄露，公网与备用节点管理员只读展示"
+    },
+    {
+      "id": "announcements:fe10f33ade",
+      "g": "announcements",
+      "n": "独立项目页同步渲染、内嵌 iframe 去重与跨生效/到期边界轮询刷新"
+    },
+    {
+      "id": "announcements:56b50d87b8",
+      "g": "announcements",
+      "n": "窄屏公告横幅两行布局：双页 CSS 同步 640px 断点与空操作区隐藏且桌面端无回归"
+    },
+    {
+      "id": "announcements:1cc67f8cae",
+      "g": "announcements",
+      "n": "管理员抽屉：4 快捷模板、urgent 24h 硬联动、三态区分、发布/编辑/撤下闭环、错误保留与编辑期防轮询覆盖"
+    },
+    {
+      "id": "announcements:4881756475",
+      "g": "announcements",
+      "n": "防 XSS 红线：标题正文纯文本转义、恶意链接拦截、外链 opener 隔离与反代相对路径"
+    },
+    {
+      "id": "announcements:190943d35a",
+      "g": "announcements",
+      "n": "顶栏单条与多条折叠、三档色与系统横幅不可关"
+    },
+    {
+      "id": "archive:1fe9ac8a3f",
+      "g": "archive",
+      "n": "侧栏「已归档 N 个」与已归档的抽屉：路由、列出（移除的登记折起、没动的）、恢复弹窗、关掉回到总览；归档了的项目的管理抽屉指过去"
+    },
+    {
+      "id": "archive:86c3a84717",
+      "g": "archive",
+      "n": "已归档抽屉紧凑列表（#1194）：搜索（标题与 id）、3 种排序、登记展开、清空筛选、关闭复位与防裁切 CSS 守卫"
+    },
+    {
+      "id": "archive:02ab0648b3",
+      "g": "archive",
+      "n": "恢复与归档乐观更新并改走 poll，不调 collectNow 且拦截在途旧 poll 回包（#1656）"
+    },
+    {
+      "id": "archive:5fadfcfd20",
+      "g": "archive",
+      "n": "恶意快照：已归档的抽屉、归档节、侧栏都转义"
+    },
+    {
+      "id": "archive:382db3d0d6",
+      "g": "archive",
+      "n": "永久删除要求管理员和当前归档批次的确认"
+    },
+    {
+      "id": "archive:6a6f5bd8b3",
+      "g": "archive",
+      "n": "管理抽屉最下面的危险区（#133）：红框、一句话、「归档项目」；能归档的给确认弹窗（这一轮读到几条登记、删什么留什么），不能的置灰写 archive_block 的原因；离线页、没数据时各有说明"
+    },
+    {
+      "id": "auth:6afb472ea7",
+      "g": "auth",
+      "n": "#1110 批 B 账号与接入抽屉瘦身：忙碌态禁用头像菜单、新建抽屉 AI 预览默认折叠且按钮置顶、编辑态基本信息置顶与折叠"
+    },
+    {
+      "id": "auth:e328b62e07",
+      "g": "auth",
+      "n": "#1184/#1216/#1239/#1520 aiOnboardPrompt 精简三段 Colab 提示词、按 cliReady 兜底且零明文令牌"
+    },
+    {
+      "id": "auth:9e282bb70b",
+      "g": "auth",
+      "n": "#1197 管理员长期有效令牌：内网勾选 admin 显示可用开关并提交 never_expire，公网禁用提示，列表标示「长期有效」"
+    },
+    {
+      "id": "auth:ba8b249948",
+      "g": "auth",
+      "n": "#1216 账号页 Google 邮箱按需加载、保存同步、清空二次确认与跨账号缓存清理"
+    },
+    {
+      "id": "auth:080d3eb344",
+      "g": "auth",
+      "n": "#1234 非 Colab 页面 UI 去 AI 味、去套娃、去无 SSH 私钥误挂、修正引导断链与凭据条拆分"
+    },
+    {
+      "id": "auth:b526c2d338",
+      "g": "auth",
+      "n": "#1504 PR 1 英文推送摘要、auto 语言同步、6 张字典表、通知记录与历史 Token 友好名"
+    },
+    {
+      "id": "auth:171eb33fba",
+      "g": "auth",
+      "n": "#1542：自用日常机/专用外部机双语场景、--quiet-offline 提示词、非常驻开机开关回显与保存及 mac-bob 灰点静默离线态"
+    },
+    {
+      "id": "auth:96ab22b9a1",
+      "g": "auth",
+      "n": "#1749 PR-2 主机 AI 接入提示词包含 AMD CLI 安装验证且不污染其他场景"
+    },
+    {
+      "id": "auth:32fcd2d722",
+      "g": "auth",
+      "n": "#1815 未配推送时「通知推送」页签延续红点与「账号与安装」页内轻量引导闭环"
+    },
+    {
+      "id": "auth:e070e362cb",
+      "g": "auth",
+      "n": "#352 推送弹窗指引、类别开关免重填密钥、令牌/Colab 提示与无项目空首页引导"
+    },
+    {
+      "id": "auth:c21677168e",
+      "g": "auth",
+      "n": "#736/#754：AI 优先接入主机抽屉两层精简选项与交互式提问、首页引导两步与自动收起、常驻新项目入口去双加号与只读隔离"
+    },
+    {
+      "id": "auth:f4f30f3fac",
+      "g": "auth",
+      "n": "#812 #/me/push 最近 5 条推送卡片与管理员人员抽屉直达推送记录链接"
+    },
+    {
+      "id": "auth:28e9be7cdc",
+      "g": "auth",
+      "n": "#841 登录页体验优化：等宽分段条、实时防错提示（不禁用按钮）、内存带入不进 URL、need_setup 自动跳转与 setup_expired 处理"
+    },
+    {
+      "id": "auth:6aa2a9ca21",
+      "g": "auth",
+      "n": "「我的账号」四区保留看板断连与恢复提示"
+    },
+    {
+      "id": "auth:cc1c415ca2",
+      "g": "auth",
+      "n": "「我的账号」四区共用正文布局，采集只留在看板"
+    },
+    {
+      "id": "auth:de34a3e0eb",
+      "g": "auth",
+      "n": "「我的账号」能做什么说人话、不列作用域名；项目归属写人员名、账号放悬停（#15）"
+    },
+    {
+      "id": "auth:9b25b64bb4",
+      "g": "auth",
+      "n": "「我的账号」：改口令两遍不一样不发；建令牌发 /api/tokens/add、原文只显示一次（复制、知道了），离开这页就收起；退出发 /api/logout 后回登录页"
+    },
+    {
+      "id": "auth:25126d4d14",
+      "g": "auth",
+      "n": "「我的账号」：角色、入口、能做什么；改口令表单（口令管理认得出）；登录的浏览器（这个浏览器不给吊销）与令牌；转义"
+    },
+    {
+      "id": "auth:9a30a530e7",
+      "g": "auth",
+      "n": "「管理 → 账号」：自己不能重置、删除，最后一个管理员撤不掉；等设口令、锁定的状态；确认弹窗；转义"
+    },
+    {
+      "id": "auth:6189cc3d2f",
+      "g": "auth",
+      "n": "人员目录：同一人只一张卡，双入口切换详情，冲突与只读权限分别显示"
+    },
+    {
+      "id": "auth:ddf0a0dcc9",
+      "g": "auth",
+      "n": "人员详情：重置口令确认后发 /api/users/reset 并显示新的设置码；出错写在弹窗里"
+    },
+    {
+      "id": "auth:b7d9320a7d",
+      "g": "auth",
+      "n": "从组内人员开通账号，设置码跟随原抽屉并在离开后清空"
+    },
+    {
+      "id": "auth:12ff5f2bf6",
+      "g": "auth",
+      "n": "从组内服务器和共享盘打开人员抽屉，离开账号区会清除设置码"
+    },
+    {
+      "id": "auth:8133e96a52",
+      "g": "auth",
+      "n": "令牌创建响应晚到时，切走再回来也不显示原文"
+    },
+    {
+      "id": "auth:38ebcb199d",
+      "g": "auth",
+      "n": "会话失效：取数据拿到 401 就回登录页（带着视图）；项目页从 p/<id>/ 回看板根的登录页"
+    },
+    {
+      "id": "auth:10c2fe1127",
+      "g": "auth",
+      "n": "共有型算力池入口与旧借用池隔离（#212、#240）：管理员空池态侧栏常驻并显示空态新建入口，普通用户非池成员严格隐藏；项目管理抽屉不再出现旧池字样"
+    },
+    {
+      "id": "auth:ad9a61a472",
+      "g": "auth",
+      "n": "共有型算力池前端权限隔离、独占池屏蔽与首页 noHost 提示收口（#212）"
+    },
+    {
+      "id": "auth:3f77c9e95a",
+      "g": "auth",
+      "n": "关闭口令浮窗后，迟到的错误不会显示在另一个浮窗"
+    },
+    {
+      "id": "auth:a23e6e72ec",
+      "g": "auth",
+      "n": "刚加入的普通用户有入门提示，命令行下载保留公网路径前缀"
+    },
+    {
+      "id": "auth:ee3e560ff8",
+      "g": "auth",
+      "n": "可把自己项目的清单从未授权主机搬到获授权主机"
+    },
+    {
+      "id": "auth:04e4a5f4e8",
+      "g": "auth",
+      "n": "同一轮概览刷新更新项目和主机权限"
+    },
+    {
+      "id": "auth:635a4c96b3",
+      "g": "auth",
+      "n": "安装和新建项目都按课题接入，先复用已有项目"
+    },
+    {
+      "id": "auth:910d37fd0d",
+      "g": "auth",
+      "n": "已开账号的组员服务器自动接入调度、我的服务器切换与首页 noHost 仅监控收口（#224）"
+    },
+    {
+      "id": "auth:741db84154",
+      "g": "auth",
+      "n": "已能用主机的普通用户不再看到「开始使用」的开主机提示（#15）"
+    },
+    {
+      "id": "auth:372c5bbdcb",
+      "g": "auth",
+      "n": "普通用户入口开放（#211，无池数据时安全降级）：我的资源侧栏、本人服务器/抽屉、本人共享盘与防泄密；poll 带 D.fleet 不误刷"
+    },
+    {
+      "id": "auth:9e597a0c1f",
+      "g": "auth",
+      "n": "普通用户只改自己的项目，调度卡严格隔离他人项目并按 people_n 算应得份额（#441）"
+    },
+    {
+      "id": "auth:6d59b512d5",
+      "g": "auth",
+      "n": "普通用户：侧栏没有组内服务器与「管理」，有「我」；没有立即采集、调度按钮与平台操作；组内页只说要管理员；记录没有平台操作这类"
+    },
+    {
+      "id": "auth:e842dbfc3c",
+      "g": "auth",
+      "n": "登录页：1 个防闪白脚本 + 1 个主 <script>、能编译；有账号时是登录，名字口令带 autocomplete；没有账号时直接是设口令，写着怎么建第一个管理员"
+    },
+    {
+      "id": "auth:881292c914",
+      "g": "auth",
+      "n": "登录页：提交发 api/login，成功回 next（带着视图）；失败写原因、清掉口令"
+    },
+    {
+      "id": "auth:0b9760b301",
+      "g": "auth",
+      "n": "管理员二选一连服务器 SSH 开关、固定私钥指引与用户侧移除下拉（#822、#861、#865）"
+    },
+    {
+      "id": "auth:04bdd83ee3",
+      "g": "auth",
+      "n": "管理员从公网入口来：平台操作的按钮换成一句「请从内网入口操作，或为此管理员开启公网平台操作」，项目的写操作照常"
+    },
+    {
+      "id": "auth:ef9817a588",
+      "g": "auth",
+      "n": "管理员从公网入口来：账号管理只在内网入口，人员页不取账号列表、说一句不标红（#17）"
+    },
+    {
+      "id": "auth:5885f39e64",
+      "g": "auth",
+      "n": "管理员换主人、开主机走对应接口，普通用户可以试推"
+    },
+    {
+      "id": "auth:d3e2d147b4",
+      "g": "auth",
+      "n": "纯算力池普通用户侧边栏共享盘一级入口、移动端去重与 3 处 UX 打磨（#549）"
+    },
+    {
+      "id": "auth:edfe789b8d",
+      "g": "auth",
+      "n": "纯算力池用户前端交互、#/me 与人员页展示、全归还空态及接入指引（#501 PR 2）"
+    },
+    {
+      "id": "auth:31dd501e96",
+      "g": "auth",
+      "n": "自定义头像渲染收口、#/me 裁剪预览上传与恢复默认（#458）"
+    },
+    {
+      "id": "auth:ccbbc71ce1",
+      "g": "auth",
+      "n": "获准管理员公网显示平台操作"
+    },
+    {
+      "id": "auth:ef8a76190f",
+      "g": "auth",
+      "n": "路径前缀（#165）：工作台在 /pfx/、项目页在 /pfx/p/<id>/ 时，取数、写请求、iframe、链接、回登录页与登录后的跳转都留在 /pfx/ 下"
+    },
+    {
+      "id": "auth_scope:1889d35c1a",
+      "g": "auth_scope",
+      "n": "scope=all 他人个人机卡片与抽屉展示只读提示且零写操作按钮"
+    },
+    {
+      "id": "auth_scope:c1f407eb85",
+      "g": "auth_scope",
+      "n": "scope=all 算力池与 Colab 私有池只读排障并隐藏所有控制/凭据/旧权重按钮"
+    },
+    {
+      "id": "auth_scope:454cc5d96f",
+      "g": "auth_scope",
+      "n": "他人项目抽屉成员头像复用全站唯一组件，覆盖自定义头像、无头像配色兜底、防碰撞与未认领占位"
+    },
+    {
+      "id": "auth_scope:25c641fa81",
+      "g": "auth_scope",
+      "n": "侧栏他人项目 (M) 独立抽屉分组搜索与只读管理/归档生命周期边界"
+    },
+    {
+      "id": "auth_scope:138907fec2",
+      "g": "auth_scope",
+      "n": "普通用户查看公共池/公共主机/共享个人机/共享 Colab 池/只读项目零排障只读提示且仍无管理写权 (#1816)"
+    },
+    {
+      "id": "auth_scope:56594c76ea",
+      "g": "auth_scope",
+      "n": "独立项目页 /p/<id>/ 只读提示与隐藏写按钮，以及接入个人机透明告知文案"
+    },
+    {
+      "id": "auth_scope:686a83c1dc",
+      "g": "auth_scope",
+      "n": "记录页支持管理员范围切换与项目筛选参数",
+      "runner": "vitest"
+    },
+    {
+      "id": "auth_scope:9a2e46c5b5",
+      "g": "auth_scope",
+      "n": "页头范围开关仅管理员可见，普通用户完全不渲染"
+    },
+    {
+      "id": "collect:acabfc44d9",
+      "g": "collect",
+      "n": "上一轮的中止回调晚到时保留新一轮状态"
+    },
+    {
+      "id": "collect:a056f67f87",
+      "g": "collect",
+      "n": "两页共用目标轮次、防连点、完成即刷新；离线页面不发请求"
+    },
+    {
+      "id": "collect:9a2e56a5e8",
+      "g": "collect",
+      "n": "切工作台路由继续采集，两页隐藏标签暂停，回前台立即补查原轮次"
+    },
+    {
+      "id": "collect:cb52a3f41a",
+      "g": "collect",
+      "n": "反代返回非 JSON、嵌入项目已离开时，工作台仍能结束采集并提示"
+    },
+    {
+      "id": "collect:79a508233d",
+      "g": "collect",
+      "n": "失败、项目撤权或移除、转备用均停止查询，顶栏提示"
+    },
+    {
+      "id": "collect:6933128e8d",
+      "g": "collect",
+      "n": "采集完成后快照未变也清除事件标记并重画时间线"
+    },
+    {
+      "id": "collect:f09c30e948",
+      "g": "collect",
+      "n": "采集提交、状态查询和清理各有一个实现"
+    },
+    {
+      "id": "collect:38ed7a23e2",
+      "g": "collect",
+      "n": "隐藏项目、离开页面或超时，取消等待和定时器"
+    },
+    {
+      "id": "common:41c4f95457",
+      "g": "common",
+      "n": "#1163 全站可见文案与帮助词典严禁回流内部工程黑话"
+    },
+    {
+      "id": "common:a77118c339",
+      "g": "common",
+      "n": "#1213 全站唯一「未配手机推送」引导组件 pushRecommendBanner / isPushConfigured 只在 common.js 一份，带 XSS 与无痕存储兜底"
+    },
+    {
+      "id": "common:eca11ae529",
+      "g": "common",
+      "n": "#1251 无 person_colors 的离线旧快照：D.disk.colors 经防碰撞兜底消解，personColor/knownPersonColor/DKC/pfav/diskByPersonCard 绝不迁撞"
+    },
+    {
+      "id": "common:417b55d31d",
+      "g": "common",
+      "n": "#1251/#1266 全站 24 色高对比色板、活跃优先占前 12 主色、person_colors 优先消费与离线/旧快照无碰撞兜底"
+    },
+    {
+      "id": "common:8e91073cf0",
+      "g": "common",
+      "n": "#1254 全站唯一可拖动时间轴组件（single 单端点 + points 多节点 + 共用抢卡间隔工具）"
+    },
+    {
+      "id": "common:d84f6f278c",
+      "g": "common",
+      "n": "#1271 尾日志单次超时解除 loading 恢复刷新按钮，服务端 504/502 透出具体中文原因且不泄漏定时器"
+    },
+    {
+      "id": "common:b7ebc332c9",
+      "g": "common",
+      "n": "#1271 尾日志重刷、切换任务、关闭抽屉与项目页 closeKpi 立即 abort 取消旧请求并丢弃迟到响应"
+    },
+    {
+      "id": "common:0887f86e30",
+      "g": "common",
+      "n": "#1293 唯一主题控制器：平台默认、4 档切换、跨午夜/非跨午夜定时、FOUC 脚本、无 JS 降级、双页共享与 help.js 联动"
+    },
+    {
+      "id": "common:05e95a88d8",
+      "g": "common",
+      "n": "#1303 全站任务日志终端图标统一、去「尾日志」文案、项目页与工作台/主机抽屉高频直达入口与脱敏权限边界"
+    },
+    {
+      "id": "common:5aa8a05d24",
+      "g": "common",
+      "n": "#1479 pushRecommendBanner / dismissPushRecommend 支持 ttlMs 限时暂隐与 target=_top 白名单"
+    },
+    {
+      "id": "common:73b07c13b0",
+      "g": "common",
+      "n": "#1749 PR-2 AMD 卡型简写、异常短码与 hostGpuCards/utilText 后端无关口径"
+    },
+    {
+      "id": "common:8a51284512",
+      "g": "common",
+      "n": "#559/#823 前端版本指纹自动刷新：绕缓存导航、防重绘吞点击、防死循环与 pageshow bfcache 核对"
+    },
+    {
+      "id": "common:64a2edd6d1",
+      "g": "common",
+      "n": "#889 PR3 多卡共用纯函数唯一实现收口在 common.js，旧平行实现已删，卡型/借用/nofit/显存分布口径一致"
+    },
+    {
+      "id": "common:95adf2505b",
+      "g": "common",
+      "n": "Issue #1904：hostCpuDisplay、无卡 gpus_stale 语义、skipPersonalTag 与 placeTip 右缘夹紧"
+    },
+    {
+      "id": "common:df382432e8",
+      "g": "common",
+      "n": "U3a 核心契约（#690 / #723）：唯一展示原语、删旧实现、三处统一主机卡物理防误触、统一抽屉、侧栏接入与管理、账户算力表及 S1/S2/S9/Q13"
+    },
+    {
+      "id": "common:82ac33ac78",
+      "g": "common",
+      "n": "etagFetch / etagClear / visPoll 只在 common.js 定义一次（#460）"
+    },
+    {
+      "id": "common:20a7992c0c",
+      "g": "common",
+      "n": "hostCaps(h) 为唯一前端能力读取入口且全档案快照契约完整可渲染（#690 U2 + S5 + C4 + #1169）"
+    },
+    {
+      "id": "common:7d404b935d",
+      "g": "common",
+      "n": "langSystemMatch / langDescText 与 intro sysLang 归一化及命中标签展示"
+    },
+    {
+      "id": "common:e0740c4c35",
+      "g": "common",
+      "n": "主机名只有三种：短名 hostShort（表格的主机列、时间线、KPI 的注）、全名 h.label、组内 fName；表格里借来的主机写「借 EVA」"
+    },
+    {
+      "id": "common:884c8da7db",
+      "g": "common",
+      "n": "全局 SVG 防拉伸门禁（#1162）：反例自测 + 全路由全快照动态渲染零违例 + 存储走势末端圆点 HTML 定位"
+    },
+    {
+      "id": "common:fa87198440",
+      "g": "common",
+      "n": "全站右侧抽屉在当前页就地叠加不跳转背景页、保留滚动位置、关闭回原页，直达书签优雅回退默认底页（#446）"
+    },
+    {
+      "id": "common:8db83ff5d8",
+      "g": "common",
+      "n": "局部更新：data-own 的内容归脚本管不动；输入框、勾选框的值照新 HTML 同步（#601）"
+    },
+    {
+      "id": "common:1a680406ad",
+      "g": "common",
+      "n": "局部更新：下拉框后来追加了带 selected 的选项，选中的是新选项不是第一项（#601 审查）"
+    },
+    {
+      "id": "common:cb75d0bd02",
+      "g": "common",
+      "n": "局部更新：带 key 的行插在最前、中间删掉一行，后面的行不挪、不重建（#601）"
+    },
+    {
+      "id": "common:8329f4aef9",
+      "g": "common",
+      "n": "局部更新：没 key 的按位置对齐，标签不同的整块换；新的少了一个时删掉多的再对齐（#601）"
+    },
+    {
+      "id": "common:7762e3e57b",
+      "g": "common",
+      "n": "局部更新：结果与新的 HTML 一致，没变的行原样留着（#601）"
+    },
+    {
+      "id": "common:939c88da50",
+      "g": "common",
+      "n": "工作台：数据没变时 render(false) 不写正文与抽屉；换一轮数据后正文经 morphHtml 局部更新（#601）"
+    },
+    {
+      "id": "common:0195c466f1",
+      "g": "common",
+      "n": "悬停提示的外壳只在 common.js：showTip / pinTip / hideTip / flashTip / tipCheck / tipBind，两页不再各自定义，tipGuards、TOUCH、TIPEL 已删"
+    },
+    {
+      "id": "common:cbd4515bc6",
+      "g": "common",
+      "n": "推演归因唯一实现与输入边界（#920）：etaReasonText/etaReasonShort/finiteNum 仅定义一次，拦截原型链污染、布尔/数组穿透与越界时间戳 NaN"
+    },
+    {
+      "id": "common:7b4c72b093",
+      "g": "common",
+      "n": "普通主机配置 short 后 hostShort 与总览/项目页统一优先显示 short，借用机/算力池/临时机与未配 short 不变"
+    },
+    {
+      "id": "common:f62955a423",
+      "g": "common",
+      "n": "暂存预算区分两类等待，未声明时不显示"
+    },
+    {
+      "id": "common:fe6ef3bde0",
+      "g": "common",
+      "n": "本机存的设置只有 common.js 的 mkStore；工作台键名不变（labmon:…），项目页按稳定 ID + 查看者隔离，sessionStorage 与 localStorage 分开"
+    },
+    {
+      "id": "common:b4a118e260",
+      "g": "common",
+      "n": "租期：「一天内到期」只由 leaseSoon 判，带配色的只由 leaseHtml 出；页面上别处不再算 lease_end - now"
+    },
+    {
+      "id": "common:9aadf65b60",
+      "g": "common",
+      "n": "触屏（hover: none）下按钮不弹悬停提示、忽略兼容 mousemove，抽屉关闭立即 hideTip 且触屏不渲染 Esc 键盘提示（#411）"
+    },
+    {
+      "id": "common:de9eff0807",
+      "g": "common",
+      "n": "车道名只有 common.js 的 laneName(车道, 主机表)：几台主机时加主机短名、后面接清单名（laneLabel）；工作台的车道标签取快照里 projects[].lanes 的 label"
+    },
+    {
+      "id": "common:8df45e19a5",
+      "g": "common",
+      "n": "轻量单选筛选菜单 filterMenu 唯一定义、>8 自动搜索、就地过滤与键盘导航（#1162）"
+    },
+    {
+      "id": "compact:0eea66f05f",
+      "g": "compact",
+      "n": "「未分组」组头的最早结束不算占位任务；占位任务紧凑行的悬停与详细视图同一句（#86）"
+    },
+    {
+      "id": "compact:bb5fbc28ee",
+      "g": "compact",
+      "n": "不到阈值（正常快照）：没有切换，照旧详细；恶意字符串强制紧凑时都转义"
+    },
+    {
+      "id": "compact:cd35e14542",
+      "g": "compact",
+      "n": "在跑的多：运行中按计划项分组、一个任务一行，不画速度小图；没在跑的车道合成一行"
+    },
+    {
+      "id": "compact:137663b363",
+      "g": "compact",
+      "n": "手动切回「详细」存本机，回到原来的样子；组头收起的存这一次浏览"
+    },
+    {
+      "id": "compact:646d25a8a9",
+      "g": "compact",
+      "n": "没在跑那一行的车道类别与悬停同一个判断（laneKind）：队列进程在、又在等资源的算排队（#86）"
+    },
+    {
+      "id": "compact:e4e9ac1833",
+      "g": "compact",
+      "n": "计划项多：完成的全收进一行（项数、任务数、配色小方块），只列未完成的"
+    },
+    {
+      "id": "escape:dd5e285292",
+      "g": "escape",
+      "n": "恶意快照：各路由与记录卡都转义"
+    },
+    {
+      "id": "escape:32e6284b97",
+      "g": "escape",
+      "n": "恶意项目快照与事件：转义"
+    },
+    {
+      "id": "fleet:41931da20d",
+      "g": "fleet",
+      "n": "#1749 PR-2 AMD ROCm 主机展示、缺值/缺 CLI/旧卡表与异构池卡型筛选（展示层隔离、重置、切池与权限清理）"
+    },
+    {
+      "id": "gsq:288dc3d146",
+      "g": "gsq",
+      "n": "多于上限只画最近跑完的那些，最前面一个“…”写着更早的几项"
+    },
+    {
+      "id": "gsq:a28fdc90ec",
+      "g": "gsq",
+      "n": "按跑完时刻从早到晚排，展开后的列表同一顺序"
+    },
+    {
+      "id": "gsq:7e870e68cc",
+      "g": "gsq",
+      "n": "每格一个悬停（名字、完成数、几点跑完）；整行只一句话；配色重复也认得出"
+    },
+    {
+      "id": "gsq:689806fbe1",
+      "g": "gsq",
+      "n": "点一格：展开列表、滚到那一行并闪一下；触屏第一次点只看悬停，再点同一格才定位"
+    },
+    {
+      "id": "help:8539ab861b",
+      "g": "help",
+      "n": "#456 普通用户视角：严格隔离管理员章节与专属词条"
+    },
+    {
+      "id": "help:4303a74e5a",
+      "g": "help",
+      "n": "#456/#769 帮助字典自洽、站内路由有效与核心页面全覆盖"
+    },
+    {
+      "id": "help:ae5852a3c9",
+      "g": "help",
+      "n": "#456/#769 微提示 helpTip 渲染、全站新增 key 与项目页 page.html 复用"
+    },
+    {
+      "id": "help:08932c535b",
+      "g": "help",
+      "n": "#456/#769 管理员视角：原地展开图文块（无 target=_blank 跳 intro.html）、保留底页 BG 与离线降级"
+    },
+    {
+      "id": "help:4ae8e948d0",
+      "g": "help",
+      "n": "#769 Codex P2 回归：iframe 可见视口 viewBand() 定位与 HELP_SHADOWS 卸载释放"
+    },
+    {
+      "id": "help:e62855cc4d",
+      "g": "help",
+      "n": "#769 全站抽屉返回栈 DSTACK、帮助内切页签不丢来路与跨跳保留草稿"
+    },
+    {
+      "id": "help:be4cf7ab20",
+      "g": "help",
+      "n": "#769 按需拉取 intro.html、内存缓存复用、失败重试与主题同步"
+    },
+    {
+      "id": "help:7f05d1e729",
+      "g": "help",
+      "n": "英文帮助正文、图文标签与时间线气泡随语言更新"
+    },
+    {
+      "id": "home:800d113f76",
+      "g": "home",
+      "n": "#1624 总览页 occRows/occPoolRows 统一输出 TimelineTask 并保持布局与 P0 标记无回归"
+    },
+    {
+      "id": "home:41444b77ac",
+      "g": "home",
+      "n": "#1625 TimelineStore 分层增量复用、plan_version 原子替换、单次 GPU 索引与远景 12h+ 分级聚合"
+    },
+    {
+      "id": "home:c5d74dd876",
+      "g": "home",
+      "n": "#1938 单轮 render 仅计算 1 次 homeKpiData 且快照/语言/ACC.me 变更立即失效"
+    },
+    {
+      "id": "host:f5408e5110",
+      "g": "host",
+      "n": "Issue #1904：个人机 CPU 软配额口径、无卡 cli_missing 中性态与不重复个人徽章"
+    },
+    {
+      "id": "joint:4cb1179208",
+      "g": "joint",
+      "n": "P1-6：homeWaitingData 消费 pool.my_unique_queued 精确计算个人排队与遗漏量"
+    },
+    {
+      "id": "joint:38fd252b96",
+      "g": "joint",
+      "n": "pool_auto single/upgrade/choose-单组/none/旧快照缺字段与自动扩池回执"
+    },
+    {
+      "id": "joint:052351881f",
+      "g": "joint",
+      "n": "共享盘与联合组用稳定标识保存选区：快照撤权/重排不漂移到其他盘或组"
+    },
+    {
+      "id": "joint:20f147e0e6",
+      "g": "joint",
+      "n": "存量扩池仅 running 时显隐 selTools、全选运行中不自动开软排空及保存池快捷链接"
+    },
+    {
+      "id": "joint:e0e01a2825",
+      "g": "joint",
+      "n": "存量扩池入口按内网管理员显隐，普通用户与公网只读隐藏且禁开抽屉"
+    },
+    {
+      "id": "joint:00ea1c69ba",
+      "g": "joint",
+      "n": "存量扩池抽屉预览分组、默认仅勾 ready、软排空开关及取消排空"
+    },
+    {
+      "id": "joint:c4972e0ecb",
+      "g": "joint",
+      "n": "存量扩池按 limit 串行分批并保留混合状态回执与部分失败错误"
+    },
+    {
+      "id": "joint:61447bb313",
+      "g": "joint",
+      "n": "总览去重计数（3+2+4=9）与切换条不重复累加联合待领"
+    },
+    {
+      "id": "joint:ca3fdf4554",
+      "g": "joint",
+      "n": "新增联合诊断原因（model / profile / unknown）展示清晰且无裸 code"
+    },
+    {
+      "id": "joint:ea5477e4fe",
+      "g": "joint",
+      "n": "普通成员匿名联合行零越权泄露"
+    },
+    {
+      "id": "joint:4703279303",
+      "g": "joint",
+      "n": "算力池页分列本池排队与联合待领、4 种状态标签及 .seg 筛选兼容分页"
+    },
+    {
+      "id": "joint:f1a28c7f2f",
+      "g": "joint",
+      "n": "统一 pool_auto 选池（自动/按共享盘/多池）、跨盘隔离与纯池提交校验"
+    },
+    {
+      "id": "joint:5ec50c02d0",
+      "g": "joint",
+      "n": "英文词典零汉字残留且新增 CSS 不引入超宽固定像素"
+    },
+    {
+      "id": "joint:25634ac80c",
+      "g": "joint",
+      "n": "项目页单车道联合展示、实际 exec_pool 与阻塞原因且不猜落点"
+    },
+    {
+      "id": "maintenance:f8971e9837",
+      "g": "maintenance",
+      "n": "三步抽屉完整闭环：filterMenu 选目标、预检 reduced 提示、默认空未勾、严格请求字段与成功回执"
+    },
+    {
+      "id": "maintenance:acd04b2b97",
+      "g": "maintenance",
+      "n": "代终止回执区分处置，时间线和记录页不宣称已退出或已重排队"
+    },
+    {
+      "id": "maintenance:c7a547f5ad",
+      "g": "maintenance",
+      "n": "切目标、切项目、关抽屉清空预览与表单状态"
+    },
+    {
+      "id": "maintenance:3ad0df8e1c",
+      "g": "maintenance",
+      "n": "抽屉空态与 .card.empty 留白不贴边回归（#1897）"
+    },
+    {
+      "id": "maintenance:2869aeedb3",
+      "g": "maintenance",
+      "n": "空态、不确定态（unknown/in_progress/网络异常/回执不全）禁一键重试并仅允许查单，以及 stale_preview 清理"
+    },
+    {
+      "id": "maintenance:8a36e22a26",
+      "g": "maintenance",
+      "n": "英文界面下菜单、抽屉回执、时间线标记与记录页无中文残留"
+    },
+    {
+      "id": "maintenance:3f446fc4db",
+      "g": "maintenance",
+      "n": "顶栏入口门禁：仅内网 maintenance_retry 他人活跃项目收敛为更多菜单，其余场景严格隐藏"
+    },
+    {
+      "id": "maintenance:740764bde9",
+      "g": "maintenance",
+      "n": "项目时间线单点标记不按主机重复绘制，记录页复用 evk_project_maintenance 且不合并不同操作"
+    },
+    {
+      "id": "maintenance:9dfa8c913c",
+      "g": "maintenance",
+      "n": "不确定态自动按 operationId 只读轮询直至终态、遇 404 停手且严禁重发写请求，关抽屉取消定时器"
+    },
+    {
+      "id": "manage:d8ea26c2dc",
+      "g": "manage",
+      "n": "#1241 项目配置里程碑升级为共用可拖动时间轴（points 模式拖拽改日期保留时刻、键盘微调、点空白新增与只读拦截）"
+    },
+    {
+      "id": "manage:8d6d1e5bf6",
+      "g": "manage",
+      "n": "#1664 A→B 切页顶栏不串 A 状态，A 保存配置切 B 不串回执且不误采 B"
+    },
+    {
+      "id": "manage:0d3f589de6",
+      "g": "manage",
+      "n": "主机与队列：对不上车道时在用主机按 worker 状态数（todo 里这条清单还会跑的、running）；没有登记数据、没有登记时各有说明"
+    },
+    {
+      "id": "manage:16bb48ca1c",
+      "g": "manage",
+      "n": "主机与队列：每台主机一行（清单数按状态分），逐条折在「展开 N 条」里只读，项目页收起的不列；已归还的灰显、标没读到；没登记的单列“只显示”"
+    },
+    {
+      "id": "manage:a7f84c8f76",
+      "g": "manage",
+      "n": "恶意快照：抽屉里的登记、车道、配置都转义"
+    },
+    {
+      "id": "manage:45e2231f0e",
+      "g": "manage",
+      "n": "算力池调度表人头行汇总累计用量（#1134）：折叠态展示多项目汇总与合并卡型提示、6/7 列对齐、空桶脏字段不污染 since"
+    },
+    {
+      "id": "manage:7dfa296576",
+      "g": "manage",
+      "n": "管理员从调度表打开其他成员项目页（#1142）：链接复用 visibleProject、顶栏归属徽章与隐藏管理按钮、直达 /manage 只读兜底、普通用户零越权链接"
+    },
+    {
+      "id": "manage:b9adffbf99",
+      "g": "manage",
+      "n": "缺省快照（没有 regs、项目没有 cfg）：抽屉照样画、写明还没有数据"
+    },
+    {
+      "id": "manage:5efd9607da",
+      "g": "manage",
+      "n": "自动归出的计划项也能排顺序（#150）：和写明的同一个列表、有把手与 ↑↓；挪到写明的之间的（及排到别的自动组前面的）保存时写成 [[groups]]，末尾照原先后的留给自动归组；「看改动」列出新块"
+    },
+    {
+      "id": "manage:e5b88fd04a",
+      "g": "manage",
+      "n": "计划项拖动排顺序（#146）：只从把手起拖，拖着时其余行让位、占位跟着落点走，松手按占位改草稿顺序；Esc、拖出列表、行被换掉都取消；拖着时定时刷新不重画；列表滚了落点跟着算"
+    },
+    {
+      "id": "manage:29a77a677b",
+      "g": "manage",
+      "n": "调度（可改，与调度卡同一套按钮与同一个「已用 / 应得」条 shareBar）；没有配置、调度数据时各有说明"
+    },
+    {
+      "id": "manage:42369952ae",
+      "g": "manage",
+      "n": "路由：#/p/<id>/manage 是项目页加抽屉（同一页、换抽屉不记历史），id 里的 / 照样认；关掉回到项目页"
+    },
+    {
+      "id": "manage:6360c1ee15",
+      "g": "manage",
+      "n": "顶栏：项目页有「管理」（只在看板服务上），别的页没有"
+    },
+    {
+      "id": "manage:7cf7d0eae2",
+      "g": "manage",
+      "n": "项目累计用量展示（#1128/#1131）：总览项目卡展示且守住对齐基线、管理/已归档抽屉与算力池管理员调度表（含普通成员项目）完整展示"
+    },
+    {
+      "id": "manage:c6190c0e07",
+      "g": "manage",
+      "n": "项目配置（#1091）：单组继承项目主色时抽屉色一致，选回同色不脏，改回默认紫 #7f77dd 正确识别并提交"
+    },
+    {
+      "id": "manage:fd8e2d78c3",
+      "g": "manage",
+      "n": "项目配置（#133）：当场校验改了的项（说法与范围同 config），出错的行标红、不能保存；服务端按 field 报的标到那一行；撤销；保存只交改过的项（Codex 审查 #128）"
+    },
+    {
+      "id": "manage:7645b33d14",
+      "g": "manage",
+      "n": "项目配置（#133）：打字只记草稿，改了的行标出、「原 X ↺」单项还原，保存条写改了几项与对照；档位、上下移、换色、加删里程碑；只交改了的项"
+    },
+    {
+      "id": "manage:c997b94f5c",
+      "g": "manage",
+      "n": "项目配置（#133）：控件一直显示、从现值起（没有「修改」）；档位与范围取 cfg.spec；只读的三块；计划项的进度、自动归出来的、没归组的；没改时没有保存条"
+    },
+    {
+      "id": "manage:5cf1604ce9",
+      "g": "manage",
+      "n": "项目配置：“数据过期”那行写实际门槛（cfg.stale，与 labmon wait 同一个），填的值小于下限时说明不起作用、不再标“易误报”；草稿改采集间隔或这项时跟着变（#141）"
+    },
+    {
+      "id": "mobile:f456e383c9",
+      "g": "mobile",
+      "n": "#1111 批 C：PWA 壳层、安全区、按人排序、Colab 横幅合并、星标阈值、单池精简、开机直达与细节打磨"
+    },
+    {
+      "id": "mobile:bbcbd464c7",
+      "g": "mobile",
+      "n": "#1437 窄屏与抽屉内 .waittbl / .ovrtbl / .qtbl 等分两列防挤压成竖排"
+    },
+    {
+      "id": "mobile:765c5b16e6",
+      "g": "mobile",
+      "n": "#1451 手机端 KPI 抽屉可滑动且避开父页面 #tabbar Dock 与安全区"
+    },
+    {
+      "id": "mobile:6a735f2db5",
+      "g": "mobile",
+      "n": "#1734 Safari 非 100% 缩放：#frames 与隐藏 iframe 保活布局树隐藏"
+    },
+    {
+      "id": "mobile:f4880d6dd4",
+      "g": "mobile",
+      "n": "#1734 新建 iframe 挂载前 #frames 已显现，且显隐同步 inert/aria-hidden/tabindex 与布局读取"
+    },
+    {
+      "id": "mobile:30b0a558ff",
+      "g": "mobile",
+      "n": "#354 & #404 & #789 核心表格窄屏免横滑卡片化、总览紧凑主机条与移动端防按压错误底纹"
+    },
+    {
+      "id": "mobile:6cdc178766",
+      "g": "mobile",
+      "n": "#354 全局防整页横向滚动、.rchip 截断、抽屉/浮层触控与变量修复"
+    },
+    {
+      "id": "mobile:cbfe8bcb56",
+      "g": "mobile",
+      "n": "#448/#775/#1121 手机端按角色精简底栏（管理员 4+更多、普通用户 3+更多）、项目浮层与可编辑底栏持久化及越权过滤"
+    },
+    {
+      "id": "mobile:4ea209172f",
+      "g": "mobile",
+      "n": "#660 只改高度不触发时间线改宽重画，拖着时按外层可见范围画"
+    },
+    {
+      "id": "mobile:654fdd83ae",
+      "g": "mobile",
+      "n": "#660 嵌着的项目页提示限在外层可见范围内"
+    },
+    {
+      "id": "mobile:2784dc3ae6",
+      "g": "mobile",
+      "n": "#660 窄屏换页滚回顶上作用在窗口上，宽屏仍是 #main"
+    },
+    {
+      "id": "mobile:93e5da0232",
+      "g": "mobile",
+      "n": "#660 窄屏项目页 iframe 跟内容一样高，宽屏与离开项目页时复原"
+    },
+    {
+      "id": "mobile:3d277ed98b",
+      "g": "mobile",
+      "n": "#766/#775 统一共享盘与主机顶层入口、桌面侧栏定案、手机底栏固定 4 格、「更多」第一排直达共享盘与主机折叠、项目浮层 + 新项目"
+    },
+    {
+      "id": "mobile:1f03480294",
+      "g": "mobile",
+      "n": "#768 手机端共享盘/Drive 明细表防重叠、Colab 页美化与 Drive 回收站快捷清理入口"
+    },
+    {
+      "id": "mobile:0fe837e03a",
+      "g": "mobile",
+      "n": "#789/#790 375px 手机端首屏优化：告警前 3 条折叠、时间线默认保留展开并支持按端折叠记忆、超 4 台主机按异常/快到期/在跑优先级露前 4 台"
+    },
+    {
+      "id": "mobile:829736b831",
+      "g": "mobile",
+      "n": "#790/#1121 375px 手机端置顶主机始终优先露出（含超 4 台置顶）、PC/手机独立布局与触屏防粘滞悬停"
+    },
+    {
+      "id": "mobile:db13f4a5fc",
+      "g": "mobile",
+      "n": "#889 PR3 多卡新样式（.hc-gstrip / .hc-card-row / .prc-wide / .pslots.c8 / .vram-dist）375px 窄屏与无横溢防线"
+    },
+    {
+      "id": "mobile:ca19dc7eaf",
+      "g": "mobile",
+      "n": "600px 主机抽屉与人员抽屉内宽表（doneTable/ovr/queues/deps/usgtbl/dku）免横滑卡片化及 .rtab 防溢出"
+    },
+    {
+      "id": "mobile:24f97000b8",
+      "g": "mobile",
+      "n": "项目帧新建与重载先同步主题并量高，再显示，异常也能恢复"
+    },
+    {
+      "id": "overview:f0b06e54ed",
+      "g": "overview",
+      "n": "#1102 平台已停状态标识、池配额不假满、一键移除登记与清理过期拉起报错"
+    },
+    {
+      "id": "overview:3c76bfe434",
+      "g": "overview",
+      "n": "#1109 批 A：popMenu 底座、#/hosts/scm 单排工具栏、抽屉收敛、卡片减噪与自动运维折叠"
+    },
+    {
+      "id": "overview:20dc7eaf1b",
+      "g": "overview",
+      "n": "#1110 批 B 瘦身契约：任务卡顶栏合并问号与移出缩放、项目与调度常态收敛菜单/紧急态外露、项目算力去空占位"
+    },
+    {
+      "id": "overview:1b91688ba7",
+      "g": "overview",
+      "n": "#1120 算力池页双视角重设计：管理员归属条/Run:ai 排行条/按人着色卡槽/默认折叠调度卡子项目；普通用户 3 色条/实时水位摘要/3 格可用算力卡/折叠每卡水位与脱敏；空载保活防溢出"
+    },
+    {
+      "id": "overview:07c7d1f76e",
+      "g": "overview",
+      "n": "#1121 手机端总览「项目与调度」高密度排版：防断字、多徽标不压零项目名、密集次行收敛与压缩竞争期份额条"
+    },
+    {
+      "id": "overview:fc45ccfb10",
+      "g": "overview",
+      "n": "#1136 KPI 抽屉角色/可用性硬守卫：直达越权或失效抽屉自动归一化并清理 DSTACK"
+    },
+    {
+      "id": "overview:89c4f7c35c",
+      "g": "overview",
+      "n": "#1136 KPI 边界与 XSS 回归：特殊字符里程碑转义、空账户保留安全告警与恶意快照 5 路由"
+    },
+    {
+      "id": "overview:0076821dc9",
+      "g": "overview",
+      "n": "#1136 普通用户有池 4 卡：脱敏、截断排队不归零、零 GPU 池同源与共享主机状态不矛盾"
+    },
+    {
+      "id": "overview:df1dfd3fb5",
+      "g": "overview",
+      "n": "#1136 普通用户本人租期机判定与零 fops 泄露（排除他人共享独立机/借用机/撤权残留机）"
+    },
+    {
+      "id": "overview:29cb9f8582",
+      "g": "overview",
+      "n": "#1136 管理员 KPI 方案 A：4 卡/无租期 3 卡/无 GPU 回退、全 4 抽屉与 DSTACK 返回"
+    },
+    {
+      "id": "overview:f320c2845e",
+      "g": "overview",
+      "n": "#1152 优雅续租提示双视角分层降噪：普通用户池机静默 + 本人外租/自管机保留提醒"
+    },
+    {
+      "id": "overview:da0e32987f",
+      "g": "overview",
+      "n": "#1152 管理员自动续租分层降噪与组内服务器 fleetAlerts/fDot 同口径"
+    },
+    {
+      "id": "overview:9dd924f628",
+      "g": "overview",
+      "n": "#1153 审计回归：部分缺配额切核数、峰值口径分离、刷新失败重试、跨代 304 补拉、尾桶截止与触屏点读"
+    },
+    {
+      "id": "overview:d70bd9a23a",
+      "g": "overview",
+      "n": "#1153 算力池历史趋势 SVG、双视角堆叠脱敏、并发切范围防乱序、2 主卡紧凑布局与按池记忆折叠"
+    },
+    {
+      "id": "overview:24526234e7",
+      "g": "overview",
+      "n": "#1173 Codex P2 #2/#3/#4：非管理员池主任务权限对齐、自动抢卡独立编辑档位与 Drive 实时额度防旧扫描抬高"
+    },
+    {
+      "id": "overview:59d9b5d650",
+      "g": "overview",
+      "n": "#1173 Codex R2 4条P2：personal_pool 归属、paused 恢复入口、普通算力池共享清单 vs 直投尾日志宿主"
+    },
+    {
+      "id": "overview:06cf6cca5b",
+      "g": "overview",
+      "n": "#1173 统一 Colab 独立页（#/colab）：真实后端契约、单人/3人多人池、#1167趋势单成员过滤、真实字节Drive与离池残留、编辑抽屉脏字段/订阅校验、抢卡状态机与纯文本尾日志"
+    },
+    {
+      "id": "overview:ea2081eebd",
+      "g": "overview",
+      "n": "#1184 #/colab 双角色透明 AI 引导：池主离线展示引导卡与3步手动折叠、在线自动隐藏但编辑抽屉常驻、成员仅见零配置使用入口且守脱敏边界"
+    },
+    {
+      "id": "overview:c2cb2ed3fb",
+      "g": "overview",
+      "n": "#1186 P2 回归：待处理报告刷新移除外部已处置行（分页不受影响）与报告视图无幽灵筛选",
+      "runner": "vitest"
+    },
+    {
+      "id": "overview:12a7b8f364",
+      "g": "overview",
+      "n": "#1186/#1209 侧栏移除问题报告独立入口、总览轻提示、一等视图待处理切换、路由兼容与防裁断样式契约"
+    },
+    {
+      "id": "overview:23ff867df5",
+      "g": "overview",
+      "n": "#1187 协作透明度与真实 ETA 回归：他人 t1/prog_pct=0/无 t1、person、behind_person、池实名缺项不回退、共享盘 by_person"
+    },
+    {
+      "id": "overview:ecd4ef2489",
+      "g": "overview",
+      "n": "#1190 R2 回归：colabGrabNextInfo 纳入已就绪 waiting 任务（null/已过期）、全退避、档位全冷却与限流冷却对齐后端"
+    },
+    {
+      "id": "overview:971fa04094",
+      "g": "overview",
+      "n": "#1190 审查回归：主卡与抽屉共享抢卡动作判定（限流冷却一致）与 default_wait_h 空值回显"
+    },
+    {
+      "id": "overview:e4628e8adb",
+      "g": "overview",
+      "n": "#1190 编辑抽屉高级策略分层排版、主卡自动抢卡进度直显与热卡/供给端高频动作"
+    },
+    {
+      "id": "overview:e669e05bed",
+      "g": "overview",
+      "n": "#1193 Colab 供给侧 google-colab-cli 温和升级提示：仅池主可见、不触红点、共享成员不渲染"
+    },
+    {
+      "id": "overview:15024c347d",
+      "g": "overview",
+      "n": "#1207 Colab 池成员调度权重、排队排位理由、现卡 ETA 推演、单人池折叠与普通成员脱敏隐私边界"
+    },
+    {
+      "id": "overview:7e76df896e",
+      "g": "overview",
+      "n": "#1208/#1283 侧边栏与页内导航「Colab池」统一、默认守候不限回显与 412 冷却 30s 倒计时对齐"
+    },
+    {
+      "id": "overview:64ccce3484",
+      "g": "overview",
+      "n": "#1211 Colab 池并发上限自适应探测、detected_cap=0、session_cap 提示、首枪立即申请与权限边界"
+    },
+    {
+      "id": "overview:053c42db56",
+      "g": "overview",
+      "n": "#1213 Colab 共享池池主未配手机推送引导：展示/跳转/暂不提示持久化收起、已配/单人池/普通成员静默、多共享池不重复"
+    },
+    {
+      "id": "overview:e456ce2121",
+      "g": "overview",
+      "n": "#1214 Colab 供给健康四层鲁棒：6 级显示优先级、离线自动冻结无解冻按钮、结果抢救倒计时、result_held、guard_version 与普通成员隐私边界"
+    },
+    {
+      "id": "overview:57bb15e41f",
+      "g": "overview",
+      "n": "#1216 Colab 池成员邀请确认、接受填邮箱、三分区成员管理、分级 Drive 体检、退出与脱敏防串用"
+    },
+    {
+      "id": "overview:aa024bce9e",
+      "g": "overview",
+      "n": "#1219 Colab 池全自动三段 Drive 同步：同步就绪/未就绪、排队阻塞、热卡多阶段、项目页 AI 优先取回、权限双序与脱敏"
+    },
+    {
+      "id": "overview:9f8a2e8fc9",
+      "g": "overview",
+      "n": "#1229 Colab 池 GUI 瘦身、名实一致、分角色实时上手清单、AI 优先体检、首页联动、成员回收站只读与全量问号指引"
+    },
+    {
+      "id": "overview:128cc0d4dc",
+      "g": "overview",
+      "n": "#1235 普通用户全站他人占用成员稳定配色与在跑明文进度 done/total"
+    },
+    {
+      "id": "overview:d11eb69ad0",
+      "g": "overview",
+      "n": "#1238 poolComputeAvailability 多池聚合：最小 next_free_ts、求和可拼卡、最大余量与最大清队参考"
+    },
+    {
+      "id": "overview:43552b9959",
+      "g": "overview",
+      "n": "#1238 普通用户「可用算力」四态副文案、悬停提示与明细抽屉三项指标（后端权威投影）"
+    },
+    {
+      "id": "overview:c82bb661ac",
+      "g": "overview",
+      "n": "#1248 Colab 端到端走查 8 处体验精修：空壳池屏蔽与底部折叠入口、多池锚点、双主按钮/双反馈条去重、返回按钮、术语统一、副行间距/就地保存轻提示与告警胶囊去复读"
+    },
+    {
+      "id": "overview:30e0ff0e95",
+      "g": "overview",
+      "n": "#1253 R1 回归：跨代次近景 occSource 零递归 & 分页跨代次不拼接不漏项"
+    },
+    {
+      "id": "overview:b52e10875f",
+      "g": "overview",
+      "n": "#1253 总览时间线未来视窗流式加载与等待表按需分页加载更多"
+    },
+    {
+      "id": "overview:ed02634472",
+      "g": "overview",
+      "n": "#1254 Colab 机型与巡检：单端点非线性时间轴（15秒–60分）、指针拖拽、键盘微调、15秒保存与14秒拒收"
+    },
+    {
+      "id": "overview:f3caa3104c",
+      "g": "overview",
+      "n": "#1255 总览时间线本人任务结构强调、图例本人置顶标「我」与悬停/点击聚焦（双视角）"
+    },
+    {
+      "id": "overview:dae1a98f9a",
+      "g": "overview",
+      "n": "#1259 未接个人本机轻量引导条：0 台个人机普通用户可见、暂不提醒持久化隐藏、拥有个人机/管理员/只读/离线不展示、零算力新用户首屏与空态不重复堆叠"
+    },
+    {
+      "id": "overview:cd193d2dd3",
+      "g": "overview",
+      "n": "#1260 STANDALONE_META 失效清空、已删池不残留与空权重不回弹"
+    },
+    {
+      "id": "overview:5a97fc2e77",
+      "g": "overview",
+      "n": "#1283 在线实例卡片对齐结构、池主待升级黄色横幅、从未接入不误标、非池主隐藏升级黄标与清理旧 colab sync 文案"
+    },
+    {
+      "id": "overview:c5c45d74cf",
+      "g": "overview",
+      "n": "#1373 Colab 池页近期已结束历史实例展示、池过滤、切换与复用详情抽屉"
+    },
+    {
+      "id": "overview:b0a89c36a3",
+      "g": "overview",
+      "n": "#1374 多共享盘统一顶栏选项卡 + Google Drive 两区隔离与原地展开二级子目录"
+    },
+    {
+      "id": "overview:e7dfcb5345",
+      "g": "overview",
+      "n": "#1377 三类算力统一复制给 AI、总览全口径可用算力、侧边栏去主机列表与 Colab 卡头去重"
+    },
+    {
+      "id": "overview:0e48f6dd9a",
+      "g": "overview",
+      "n": "#1397 纯 CPU 共享主机硬件摘要读取 cpu_quota/nproc/mem.limit，算力抽屉保留 custom 临时 Agent 并排除已归入 Colab 池的临时机"
+    },
+    {
+      "id": "overview:b192affd87",
+      "g": "overview",
+      "n": "#1398 已配置 Colab 池短暂离线或自动升级时不重弹「② 首次安装引导卡」且不误锁步骤 ③"
+    },
+    {
+      "id": "overview:20a3620a5e",
+      "g": "overview",
+      "n": "#1412 Colab 启动中托管实例不误标旧实例无离线兜底"
+    },
+    {
+      "id": "overview:523ff8f7df",
+      "g": "overview",
+      "n": "#1416 Colab 热卡 draining_release 不误报抢救、expired 优先于 rescuing、真实抢救保持保护"
+    },
+    {
+      "id": "overview:7aade20183",
+      "g": "overview",
+      "n": "#1990 Colab 热卡 resetting/rescuing 非空闲警示与池主/成员/非池主管理员只读视角"
+    },
+    {
+      "id": "overview:03aa9f82ab",
+      "g": "overview",
+      "n": "#1420/#1426 Colab 池卡顶栏外置成员与邀请入口及独立成员抽屉拆分"
+    },
+    {
+      "id": "overview:6c43175d07",
+      "g": "overview",
+      "n": "#1479 总览主页新手上手清单（3 步勾选 + 24h 收起）与侧边栏/移动端未配推送常驻红点"
+    },
+    {
+      "id": "overview:6a725eeb36",
+      "g": "overview",
+      "n": "#1509 平台故障自动拉起 13 态进度、保底回迁跳转与独立策略抽屉（中英双语、无 select）"
+    },
+    {
+      "id": "overview:fad6afb7d1",
+      "g": "overview",
+      "n": "#1577 记录页列表与 cats_only=1 解耦并发、防竞态覆盖、失败容错与查找缓存失效",
+      "runner": "vitest"
+    },
+    {
+      "id": "overview:1968592843",
+      "g": "overview",
+      "n": "#1605 在线 60s 内例行自动对账渲染温和蓝态且不标红（中英双语）"
+    },
+    {
+      "id": "overview:c3743f83cf",
+      "g": "overview",
+      "n": "#1618 总览时间线禁跨 generated 代次拼接：防双份任务、防窗口缺口、切换保留旧视窗与失败展示旧计划年龄"
+    },
+    {
+      "id": "overview:56ab0ca980",
+      "g": "overview",
+      "n": "#1619 总览时间线估时可信度、超时外推、计划年龄与 par 受限空卡提示"
+    },
+    {
+      "id": "overview:8dec238fcf",
+      "g": "overview",
+      "n": "#1634 算力池/共享主机 24h↔7d 同步 busy、去重调度、切回保留旧数据、防风暴与静默预热"
+    },
+    {
+      "id": "overview:ae638f8040",
+      "g": "overview",
+      "n": "#1640 跨成员视角下 warm_cards/manual_online 脱敏水位回退与 0/null 区分"
+    },
+    {
+      "id": "overview:2c84d3b4c8",
+      "g": "overview",
+      "n": "#1646 Colab 池对齐常规算力池可观测性与排障能力（colab_invite 活跃共享拼卡场景）"
+    },
+    {
+      "id": "overview:1b006db4e6",
+      "g": "overview",
+      "n": "#1647/#1651/#1682 Colab 池内可拖动时间线（默认近景、四档分段切换、常驻空态、拖拽缩放、按需历史拉取、截断/403/切池复位与双语）与 R2 预览外排队 ETA 回归"
+    },
+    {
+      "id": "overview:c8b8a1c8e0",
+      "g": "overview",
+      "n": "#1660 算力池与共享主机 30 天趋势：按需加载、跨月刻度/跨日浮层、中英双语与缓存按目标/查看者隔离"
+    },
+    {
+      "id": "overview:3bd9912f9e",
+      "g": "overview",
+      "n": "#1675 20 分钟网页开卡引导、型号不匹配警示与池主内联二次确认停卡"
+    },
+    {
+      "id": "overview:672ec9f7cb",
+      "g": "overview",
+      "n": "#1705 网页手工卡展示、收编载荷契约、禁用态、防重连点与已收编网页标签"
+    },
+    {
+      "id": "overview:27bda3cc4f",
+      "g": "overview",
+      "n": "#1800 手工卡收编与停卡按钮及操作入口按池主能力收敛"
+    },
+    {
+      "id": "overview:386dfbd6bd",
+      "g": "overview",
+      "n": "#1807 自动拉起切主暂停原因展示与一键解除暂停（中英双语、防重入、同秒缓存同步）"
+    },
+    {
+      "id": "overview:9e5b234c34",
+      "g": "overview",
+      "n": "#1813 侧栏 Colab 红点仅计池主与待接受邀请，核对提示与手工卡按短码对照且非池主不泄露"
+    },
+    {
+      "id": "overview:dfff4380c7",
+      "g": "overview",
+      "n": "#1814 算力池管理员单池独立公平份额表、就地调权、项目展开与权限隔离"
+    },
+    {
+      "id": "overview:f5884e491a",
+      "g": "overview",
+      "n": "#1817 算力池按池管理员非抢占优先：抽屉切换与清权重、池卡徽章、单池置顶无调权、分母排除与英文模式"
+    },
+    {
+      "id": "overview:be53a8440a",
+      "g": "overview",
+      "n": "#1848 单池表管理员一键设 ×1 入账与移除权重请求载荷"
+    },
+    {
+      "id": "overview:53b38c6c21",
+      "g": "overview",
+      "n": "#1848 抽屉互通组分段切换、同盘胶囊、filterMenu、跨盘校验与管理员显式 ×1 保存"
+    },
+    {
+      "id": "overview:5d5179c5f6",
+      "g": "overview",
+      "n": "#1848 普通成员权限脱敏与英文模式零汉字残留"
+    },
+    {
+      "id": "overview:316d4be89c",
+      "g": "overview",
+      "n": "#1848 池卡互通状态徽章、双口径竞争用量与后端分母透传"
+    },
+    {
+      "id": "overview:43c7098a2d",
+      "g": "overview",
+      "n": "#1855 总览时间线与 groupHostsByPool 按算力池优先排序，未入池主机排在最后"
+    },
+    {
+      "id": "overview:90845ba7ec",
+      "g": "overview",
+      "n": "#1902 总览新手清单可选第 4 行接入自有主机、总览横幅去重与 4 步大卡步骤 1 补入口"
+    },
+    {
+      "id": "overview:861e91aea2",
+      "g": "overview",
+      "n": "#1915 轮询瞬时错误分类：502/504/重启 503 静默宽限与温和升级、304 复位、时间超阈值升级、401/403 与非重启 503 及写请求即时报错"
+    },
+    {
+      "id": "overview:58f924f224",
+      "g": "overview",
+      "n": "#1991 管理员成员角色识别、grab_attention 按钮分级、自动同步未就绪与低余额保护线警示"
+    },
+    {
+      "id": "overview:bc07ad1e8c",
+      "g": "overview",
+      "n": "#2002 Colab 热卡保留外提主区、默认 3600s、预设/自定义换算、0 值警示与中英文回归"
+    },
+    {
+      "id": "overview:335f568030",
+      "g": "overview",
+      "n": "#23 人的用量合计取看板按完整用量算的 puse（含已归档、卡上不列的项目），不只加卡上列着的几行"
+    },
+    {
+      "id": "overview:9da10dcf84",
+      "g": "overview",
+      "n": "#23 份额按人：几个人在用卡时调度卡按人分组、应得按人均分再按权重分，排位解释先比人；只有一人时照旧"
+    },
+    {
+      "id": "overview:d0456efbcf",
+      "g": "overview",
+      "n": "#241/#395 补齐前端实用入口：我的 Colab 近期用量、本地工作盘清理、单机指令撤销与普通用户空态导航"
+    },
+    {
+      "id": "overview:18844bad86",
+      "g": "overview",
+      "n": "#257 多主机（8 台+）：总览时间线隐藏空闲卡与按池筛选、主机表按池分组折叠与 >=4 卡紧凑列、侧边栏 >6 台按池二级折叠"
+    },
+    {
+      "id": "overview:2eff96b1ee",
+      "g": "overview",
+      "n": "#288/#395 我的 Colab 在线实例聚合、近期使用情况图表与心跳单向远程停机 UI"
+    },
+    {
+      "id": "overview:2038b112f3",
+      "g": "overview",
+      "n": "#319/#917 首页平台登录态提示条（仅 canOps 管理员）与「本期不续」徽标/按钮"
+    },
+    {
+      "id": "overview:8862eaf446",
+      "g": "overview",
+      "n": "#321/#917 异常停机自动拉起单台「不自动拉起」徽标/按钮与关闭自动续登时的未登录提示条"
+    },
+    {
+      "id": "overview:2f1e354b97",
+      "g": "overview",
+      "n": "#326 窗口内暂未自动续租原因卡片与主机概况条展示"
+    },
+    {
+      "id": "overview:28fa5ac1cd",
+      "g": "overview",
+      "n": "#356 组内统一「自动运维」右侧抽屉渲染、权限控制、保存交互与移动端响应式样式"
+    },
+    {
+      "id": "overview:590b09213f",
+      "g": "overview",
+      "n": "非池主脱敏收编提示、自动退避重试与部分/全池暂停区分"
+    },
+    {
+      "id": "overview:304644032f",
+      "g": "overview",
+      "n": "#364 #468 poll 仅 D.my_colab 变化触发重绘并同步 ME.colab，去掉手动开关后按实际数据自动展示"
+    },
+    {
+      "id": "overview:fa299590c4",
+      "g": "overview",
+      "n": "#367 全站分段条定宽 .bar-fill（无 gap/无 0% 细线/多段无溢出）与主机页实测条/记账竖标分离"
+    },
+    {
+      "id": "overview:a5cbcb4a54",
+      "g": "overview",
+      "n": "#386 全站统一 CU/hr 速率辅助函数与总览「我的 Colab」右侧抽屉（按需加载、共享交互与即时同步）"
+    },
+    {
+      "id": "overview:1ba1aecc82",
+      "g": "overview",
+      "n": "#437 算力池页可视化改版（全池水位条 + 实体 GPU 卡槽矩阵 + 共享队列统计 + 池外候选条 + 普通用户隐私隔离）"
+    },
+    {
+      "id": "overview:6ae0c66f3c",
+      "g": "overview",
+      "n": "#448/#483 组内服务器侧栏平级子页、独立主机权限隔离、本人主机 worker 启停、Colab 子页与 #/me 收口"
+    },
+    {
+      "id": "overview:faa7dae5c8",
+      "g": "overview",
+      "n": "#453 服务器子页顶栏选项卡去重、Colab PC 宽屏卡片化与独立主机/Colab 就地右侧详情抽屉"
+    },
+    {
+      "id": "overview:d73c8b8825",
+      "g": "overview",
+      "n": "#455 算力池多用户调度权重可视化 GUI（抽屉实时调权、池卡片只读/管理份额条与调度卡加权）"
+    },
+    {
+      "id": "overview:6299901475",
+      "g": "overview",
+      "n": "#474 总览与算力池主机卡片统一就地打开右侧详情抽屉及集群/算力池/借用机抽屉渲染"
+    },
+    {
+      "id": "overview:c4533d3c8e",
+      "g": "overview",
+      "n": "#481 PR2 独立主机四态徽章、可视化带头像选人 UI、被共享管理员零管理权与撤回共享确认框"
+    },
+    {
+      "id": "overview:981fb1486a",
+      "g": "overview",
+      "n": "#496 算力池页区分 GPU 与 CPU 占用：双水位条、卡槽算力/显存双微条、机架卡 CPU 栏与纯 CPU 任务脱敏"
+    },
+    {
+      "id": "overview:0860c11f85",
+      "g": "overview",
+      "n": "#519 折叠记录卡不偷跑 /records.json、记录页 etagFetch 304 跳过重绘与顶栏/侧栏 diff 防回流"
+    },
+    {
+      "id": "overview:777c1351f5",
+      "g": "overview",
+      "n": "#520 Colab 实例释放后或同步快照过时时弱化历史速率与活跃数并提示重新 labmon colab sync"
+    },
+    {
+      "id": "overview:1e6b68f6e8",
+      "g": "overview",
+      "n": "#528 HTTP 轻量化视图按需 etagFetch 补绘、15s 刷新不闪回，离线模式全量零请求"
+    },
+    {
+      "id": "overview:a3b1b7eea7",
+      "g": "overview",
+      "n": "#548 算力池三行水位条：GPU 去保活利用率 + 显存同卡多项目实测拆分 + CPU 含 GPU 任务按项目拆核与脱敏"
+    },
+    {
+      "id": "overview:75fa3fbc9c",
+      "g": "overview",
+      "n": "#561 临时主机 24h 参考释放屏障、时间线图例与悬停文案（工作台 + 项目页）"
+    },
+    {
+      "id": "overview:d71590d80f",
+      "g": "overview",
+      "n": "#570 推模式临时主机失败热停保修窗口渲染与提前止损"
+    },
+    {
+      "id": "overview:fe504bb186",
+      "g": "overview",
+      "n": "#576 推模式临时主机 phase 阶段标签与非 running 任务卡片渲染"
+    },
+    {
+      "id": "overview:6bc747bb12",
+      "g": "overview",
+      "n": "#578/#740 临时主机 --keep-vm 交棒待命渲染（工作台 + 主机页 + 项目页，已删退役 task_progress 分支）"
+    },
+    {
+      "id": "overview:6b17a48142",
+      "g": "overview",
+      "n": "#581 算力池共享清单的积压只在积压推演机的推演里：全部跑完照算，按主机算（租期前跑不完）只算本机在跑的"
+    },
+    {
+      "id": "overview:678c5bcc19",
+      "g": "overview",
+      "n": "#603 /overview.json 的推演与 todo 只带汇总：总览（预计全部跑完、项目表、任务卡）与主机页和全量快照逐字一致，regLeft 读 n"
+    },
+    {
+      "id": "overview:d50cc459ca",
+      "g": "overview",
+      "n": "#645/#789 管理员总览「项目与调度」融合卡只列本人项目（与普通用户 #441 同口径），应得照旧按全站人数；算力池页的调度卡仍列全部、能改他人权重"
+    },
+    {
+      "id": "overview:e0a018d195",
+      "g": "overview",
+      "n": "#662 算力池第四行内存水位：任务实测按项目 / 他人 + 系统与其他 + 页缓存 + 空闲，机架卡加内存栏，普通成员脱敏"
+    },
+    {
+      "id": "overview:d2b96bc767",
+      "g": "overview",
+      "n": "#695/#740 推模式单任务临时实例用量口径：独占整台/整卡直报，小值写 <0.1，基本没用 GPU 直说并展示滑窗"
+    },
+    {
+      "id": "overview:0fddf8261a",
+      "g": "overview",
+      "n": "#736 U3b Q17：Colab 页与抽屉「Google Drive」存储块（full / labmon_only 口径、回收站提示、走势图、脱敏分布与共源组件）"
+    },
+    {
+      "id": "overview:2dc5ebd8b0",
+      "g": "overview",
+      "n": "#750/#917 总览常驻平台登录态与自动续登胶囊（零手动验证码/补登弹窗、熔断与冷却提示、XSS 防护）"
+    },
+    {
+      "id": "overview:97f6d02717",
+      "g": "overview",
+      "n": "#780 统一主机抽屉交互、可点击面包屑、抽屉功能补强与 Colab 选项卡主次重构"
+    },
+    {
+      "id": "overview:65fcb1fd83",
+      "g": "overview",
+      "n": "#789 总览首屏信息层级重构：标准 7 模块顺序与接口、KPI 直达、登录胶囊解耦、项目调度融合（单项目收份额条）、时间线与主机密度记忆及池错误并入告警"
+    },
+    {
+      "id": "overview:7c9648d8aa",
+      "g": "overview",
+      "n": "#790/#1121 总览自定义精简与端×角色默认布局：删场景预设与独立密度区、行内嵌子控件、安全硬保护、排序、置顶与兼容"
+    },
+    {
+      "id": "overview:ab89b57a3a",
+      "g": "overview",
+      "n": "#812 记录页独立「推送」分类色标、中文类别 tag 徽标、筛选栏与角色可见性",
+      "runner": "vitest"
+    },
+    {
+      "id": "overview:f4ed0534e5",
+      "g": "overview",
+      "n": "#836/#1121 总览「任务」模块：时间线与任务列表内嵌双开关（四组合、两关自动关模块、按端恢复、双向同步与主机页隔离）"
+    },
+    {
+      "id": "overview:ca35128c2b",
+      "g": "overview",
+      "n": "#859 算力池页与总览页统一 6 列排队表：池级去重、管理员/普通用户双视角、匿名他人排队零泄露、默认前 8 条折叠展开"
+    },
+    {
+      "id": "overview:0de33b5ec4",
+      "g": "overview",
+      "n": "#889 PR3 多卡主机页 gpuSegs 防均分预留、resCard 留卡/保活徽标与 hostDrawer 逐卡紧凑明细（含普通用户脱敏）"
+    },
+    {
+      "id": "overview:10ed079cba",
+      "g": "overview",
+      "n": "#889 PR3 总览多卡主机紧凑微状态条、混合保活/排空留卡、混池规格摘要与多卡显存不均衡分布"
+    },
+    {
+      "id": "overview:9131a1203f",
+      "g": "overview",
+      "n": "#889 PR3 算力池异构混池/8卡机架/多卡编组/留卡槽位/nofit细分、池抽屉卡型、组内逐卡保活/借用受阻卡与隐私脱敏/XSS"
+    },
+    {
+      "id": "overview:ace3c15a2c",
+      "g": "overview",
+      "n": "#890 部分 A：「+ 开新的」GPU 卡数控件、动态上限约束、余量不足提示与提交透传"
+    },
+    {
+      "id": "overview:ea120f9a35",
+      "g": "overview",
+      "n": "#890/#1100：「与平台核对」未登记作业一键登记为组内服务器与纳管为自用主机、权限隔离、XSS 转义与窄屏滚动保护"
+    },
+    {
+      "id": "overview:548e5de8e7",
+      "g": "overview",
+      "n": "#901 主机详情抽屉（hostDrawer）的「撤回常驻」直达入口、权限边界与撤回后跳转"
+    },
+    {
+      "id": "overview:fdf5f6aa29",
+      "g": "overview",
+      "n": "#901 平台服务器详情抽屉（srvDrawer）与关机拦截区的「撤回常驻」直达入口及权限边界"
+    },
+    {
+      "id": "overview:97ab537cbb",
+      "g": "overview",
+      "n": "#903 多卡配额核算与平台余量联动：4 卡占满专用池、specs 为空或 0 余量同步禁用「+ 开新的」与分配一台"
+    },
+    {
+      "id": "overview:d5abba2a1a",
+      "g": "overview",
+      "n": "#907 升格入池的组内 SCM 常驻主机：预备续租、worker 节、续租确认 affects/lossNote 与保活分组；未入池他人机不误展"
+    },
+    {
+      "id": "overview:17e21d183d",
+      "g": "overview",
+      "n": "#908 算力池优雅自动续租：全阶段标签、算力池/自动运维开关校验、XSS与越界时间对抗"
+    },
+    {
+      "id": "overview:e7b27ff7e5",
+      "g": "overview",
+      "n": "#939 切换细分分类保留有效主视图与时间窗增量刷新裁剪过期记录",
+      "runner": "vitest"
+    },
+    {
+      "id": "overview:18b5d6e414",
+      "g": "overview",
+      "n": "#939 记录页默认关键动态、四主视图顶栏、分类/时间窗下拉与跨交错 wait 聚合",
+      "runner": "vitest"
+    },
+    {
+      "id": "overview:f5d9efe8b7",
+      "g": "overview",
+      "n": "#96 调度卡的暂停与恢复：项目级的（所有主机）按钮撤它，只在几台单独下的徽标写主机与带 --host 的撤销命令"
+    },
+    {
+      "id": "overview:1c8d3736cb",
+      "g": "overview",
+      "n": "CPU 被配额限流（#39）：工作台告警指出超核的任务，主机表写 GPU 利用率与限流比例，资源卡标红并在条的悬停写超核"
+    },
+    {
+      "id": "overview:c3dcc2acc7",
+      "g": "overview",
+      "n": "CPU 记账、页缓存、让路与读写拥塞嫌疑：主机页的 CPU 与内存两行、任务详情与等待表的估计、CPU 被挡的告警、记录页的分类"
+    },
+    {
+      "id": "overview:92e50611a5",
+      "g": "overview",
+      "n": "Colab 概览进度变化才补读打开的抢卡抽屉，保留调频草稿"
+    },
+    {
+      "id": "overview:ce6ac4c9a1",
+      "g": "overview",
+      "n": "GPU 利用率（#51）：首页、主机表、资源卡、组内卡片都由 utilText 出字，保活按 0、带此刻值与 24 小时平均"
+    },
+    {
+      "id": "overview:73b2422bca",
+      "g": "overview",
+      "n": "PR #1477 R1 P2 回归：展开截断节点优先采用独立完整缓存 + 嵌套树图（2/3层）保留未加载占位面积与真实占父比例"
+    },
+    {
+      "id": "overview:46f5965814",
+      "g": "overview",
+      "n": "PR7b Colab 公共资源协作策略（三档 .seg）与待审投放列表"
+    },
+    {
+      "id": "overview:e30c0f813a",
+      "g": "overview",
+      "n": "PR7b R1 回归：多域隔离不借默认域、待清理草稿与替代选单解耦、>100 分页字节守恒与 FDK 清草稿"
+    },
+    {
+      "id": "overview:6cdee0723f",
+      "g": "overview",
+      "n": "PR7b 存储抽屉彻底解耦：点击按人表零 /fleet/person/ 请求、无算力历史；人员抽屉瘦身"
+    },
+    {
+      "id": "overview:c70285c489",
+      "g": "overview",
+      "n": "R2 后续修复：命名默认域 DH.disk、按域 diskHeat 与带 nodeId 抽屉直达主动拉取"
+    },
+    {
+      "id": "overview:c460e67048",
+      "g": "overview",
+      "n": "SCM 与 Colab 抢卡到期补读、退避和换轮"
+    },
+    {
+      "id": "overview:18aad898b8",
+      "g": "overview",
+      "n": "SCM 强制刷新合并在途需求，离开后取消补读"
+    },
+    {
+      "id": "overview:c89b87f6e8",
+      "g": "overview",
+      "n": "Safari 点按钮、勾选框不挪焦点：common.js 的点击处理先让输入框失焦，点完当场重画（#129、#131）"
+    },
+    {
+      "id": "overview:4a03342c26",
+      "g": "overview",
+      "n": "WSL2 外部占卡暂停放行、共享模式、不报异常与抽屉 9p 路径提醒（#114 P3）"
+    },
+    {
+      "id": "overview:dfb032fd33",
+      "g": "overview",
+      "n": "afterText / occItems / hostTags / hostShort / noWorkBadge"
+    },
+    {
+      "id": "overview:2fb9964c7e",
+      "g": "overview",
+      "n": "alertsOf：内存闸门滞回区间一致性与个人独立机空载降噪"
+    },
+    {
+      "id": "overview:86ebb88b12",
+      "g": "overview",
+      "n": "alertsOf：可续租时有 [fleet] 段说到主机页点，没有就说去平台；掉线、旧状态、租期将到"
+    },
+    {
+      "id": "overview:ecd5b0900c",
+      "g": "overview",
+      "n": "etaOf：进度 → 推演的 run 条 → worker 的预计时长 → 清单估时 → 没有"
+    },
+    {
+      "id": "overview:a9e44a85fa",
+      "g": "overview",
+      "n": "fleetAlerts / guardText / gdIcon"
+    },
+    {
+      "id": "overview:25ee19edc0",
+      "g": "overview",
+      "n": "fleetops 与 fleetgrab 英文 preview 按 code / pending / reason_codes / block_code 判定"
+    },
+    {
+      "id": "overview:e2d7cc47b9",
+      "g": "overview",
+      "n": "jobsTable / jobDetail / jobLine 的时刻与时长"
+    },
+    {
+      "id": "overview:0648987be8",
+      "g": "overview",
+      "n": "kamark 二次确认（#396）：点「这是保活」弹出 popConfirm 展示匹配关键字，确认后才 POST fleet/keepalive"
+    },
+    {
+      "id": "overview:ebfc7224ae",
+      "g": "overview",
+      "n": "macOS Apple Silicon MPS 逻辑卡、统一内存与桌面留核渲染（#114 P4）"
+    },
+    {
+      "id": "overview:2257d1076e",
+      "g": "overview",
+      "n": "refreshPools（#328）：正确解析 postJSON Response（成功同步状态、HTTP 409/403 报错且不误报成功）"
+    },
+    {
+      "id": "overview:480658df0c",
+      "g": "overview",
+      "n": "short：去掉括号、超过 5 个字截成 4 个加省略号"
+    },
+    {
+      "id": "overview:afb2e23a8d",
+      "g": "overview",
+      "n": "worker 进程在、这一轮慢（#599）：黄色「worker 慢」与黄点，不说容器重启、不说看板会拉起；进程不在的照旧红色「worker 不在」"
+    },
+    {
+      "id": "overview:88c47bdb2c",
+      "g": "overview",
+      "n": "worker_slow 时管理员内网视角在总览/主机页/抽屉与菜单中均不显示「启动 worker」，进程不在时照常显示（#1746）"
+    },
+    {
+      "id": "overview:e08b0b12a1",
+      "g": "overview",
+      "n": "「看板服务」小卡：体检停了、还没体检过、更新方式是自动装、隧道断开、读不了 Windows 各有说法"
+    },
+    {
+      "id": "overview:8c641e861a",
+      "g": "overview",
+      "n": "「看板服务」小卡：恶意字符串都转义"
+    },
+    {
+      "id": "overview:b7dfbec704",
+      "g": "overview",
+      "n": "「看板服务」小卡：正常无维护默认折叠，有告警或计划维护自动展开（#165、#396），且不含内部字样"
+    },
+    {
+      "id": "overview:059d29bd83",
+      "g": "overview",
+      "n": "个人主机共享选择器标出查无此人的已选账号，候选失败时不标"
+    },
+    {
+      "id": "overview:406a7f5bf3",
+      "g": "overview",
+      "n": "主机压力与任务读写：主机页的限流、共享盘读写与基线、本地盘读写；任务详情与跑完的悬停"
+    },
+    {
+      "id": "overview:cacac8a827",
+      "g": "overview",
+      "n": "主机在途平台操作期间连不上不报掉线告警，工作台卡片与抽屉展示温和操作徽标（#562）"
+    },
+    {
+      "id": "overview:c6cc5e805b",
+      "g": "overview",
+      "n": "主机页 worker 未运行时内网管理员显示「启动 worker」按钮与权限边界（#445）"
+    },
+    {
+      "id": "overview:d9242f7559",
+      "g": "overview",
+      "n": "主机页卡片操作：主机在 [fleet] 里才给「续租」按钮，不在就只有预备 / 取消预备"
+    },
+    {
+      "id": "overview:c0b14cbc62",
+      "g": "overview",
+      "n": "主机页：worker 停着（没有 GPU、曲线）、没有状态、连不上各有说明"
+    },
+    {
+      "id": "overview:08d371f713",
+      "g": "overview",
+      "n": "主机页：借来的主机写借用、归还约定与留量；自用主机写租期、本地依赖"
+    },
+    {
+      "id": "overview:8a7a0e22d5",
+      "g": "overview",
+      "n": "人员卡按当前管理员显示我（#70）"
+    },
+    {
+      "id": "overview:9d355e166f",
+      "g": "overview",
+      "n": "人员卡（#52）：借卡的用量算给借的人，主人那边记“借出”；自用主机也有占比条与逐小时条"
+    },
+    {
+      "id": "overview:b2a2039b46",
+      "g": "overview",
+      "n": "人员抽屉：共享盘默认只读目录胶囊，展开「管理归属与提醒线」后显示输入框并保留未保存值"
+    },
+    {
+      "id": "overview:4ba7dd5d83",
+      "g": "overview",
+      "n": "人员页（#15）：头像分得清人、卡上没有无字图标、账号与服务器分两行标、提醒在人员选项卡收成一行、设置浮窗够宽"
+    },
+    {
+      "id": "overview:2a383956c6",
+      "g": "overview",
+      "n": "任务详情的速度行：有进度行、还算不出速度写“暂无速度（进度 i/N）”，没有进度行才写“没有进度行”（#17）"
+    },
+    {
+      "id": "overview:4f8faf2aac",
+      "g": "overview",
+      "n": "保活停不下来（#102）：worker 要卡时停保活一直没停成，借来的主机给用户一条告警，写明原因与该找谁"
+    },
+    {
+      "id": "overview:3defab0760",
+      "g": "overview",
+      "n": "保活守护时间：草稿有效且有变化才可点保存或按回车，不合法时当场写范围"
+    },
+    {
+      "id": "overview:f9e7077e12",
+      "g": "overview",
+      "n": "保活看门狗：保活被拉起进主机告警，借用抽屉列出暂停着的与可能的看门狗"
+    },
+    {
+      "id": "overview:cda9c00ae1",
+      "g": "overview",
+      "n": "公共固定独立机接入与共享分开，详情只显示状态和入口"
+    },
+    {
+      "id": "overview:955780c1a4",
+      "g": "overview",
+      "n": "共享主机从零添加、按机编辑与确认收回"
+    },
+    {
+      "id": "overview:30a8d5a723",
+      "g": "overview",
+      "n": "共享主机：候选读取失败时提示重试且不误标账号不存在"
+    },
+    {
+      "id": "overview:9cb5685a0a",
+      "g": "overview",
+      "n": "共享主机：显式管理员不报账号不存在且只一行，新开通账号不被快照遮蔽，公共主机撤权预览排除管理员"
+    },
+    {
+      "id": "overview:f65c83dd73",
+      "g": "overview",
+      "n": "共享盘公共资源行标记、独立柔和色、抽屉目录拆出与 diskBar 图例一致（#912）"
+    },
+    {
+      "id": "overview:826e72b369",
+      "g": "overview",
+      "n": "共享盘增长的关注档（#108）：7 天内占满或暴涨告警「暴涨」，30 天内「在涨」，不只靠颜色、不借告警红"
+    },
+    {
+      "id": "overview:09fabc0da8",
+      "g": "overview",
+      "n": "共享盘的两张表（#108）：长目录名折行、不把「统计于」挤出去；窄屏目录名独占一行、按人只留五列"
+    },
+    {
+      "id": "overview:a23d7f8516",
+      "g": "overview",
+      "n": "共有型算力池管理员 GUI 新建/编辑/删除与公网/普通用户权限隔离（#240、#330）"
+    },
+    {
+      "id": "overview:8e4e9e4e90",
+      "g": "overview",
+      "n": "共有池：候选读取失败时不误标账号不存在、禁止保存并给重试"
+    },
+    {
+      "id": "overview:b2e02888d7",
+      "g": "overview",
+      "n": "共有池：显式管理员只占一行、查无此人的成员不计入权重条与预计卡数，移除管理员权重保留显式授权"
+    },
+    {
+      "id": "overview:62a5ac9ba7",
+      "g": "overview",
+      "n": "关机删登记：没有已关机的卡与收起，开机只剩「+ 开新的」，关机确认说清删登记（#632）"
+    },
+    {
+      "id": "overview:80e09dd5f3",
+      "g": "overview",
+      "n": "写请求经 postJSON：带 JSON 类型与 JSON 请求体，看板只认 application/json 的 POST（#158）；原来没带类型的立即采集（两页）、续租预备、探测也经它"
+    },
+    {
+      "id": "overview:9b068ff319",
+      "g": "overview",
+      "n": "出站 HTTPS Agent 主机徽章、免 SSH 接入抽屉与资源上限（#402）"
+    },
+    {
+      "id": "overview:8e3f874fef",
+      "g": "overview",
+      "n": "分页范围只在平台服务器页提示，总览仍显示具体核对异常"
+    },
+    {
+      "id": "overview:0e8212afbc",
+      "g": "overview",
+      "n": "刷新不冲掉输入：焦点在输入框或正文里选着字时定时刷新只记 PENDING"
+    },
+    {
+      "id": "overview:e97cfd98e2",
+      "g": "overview",
+      "n": "前端 UI 打磨（#237）：分段按钮组、外部机抽屉重构、窄屏磁盘徽标、算力池标题与告警折叠等 10 项回归"
+    },
+    {
+      "id": "overview:277f63e746",
+      "g": "overview",
+      "n": "取消预备与恢复放行分别提交，保护标识来自点下的按钮"
+    },
+    {
+      "id": "overview:ecd69ed0ab",
+      "g": "overview",
+      "n": "合并多卡节点分组键不含 NUL 且在 HTML 属性编码往返后可准确切换（#1524）"
+    },
+    {
+      "id": "overview:89f8fda4cd",
+      "g": "overview",
+      "n": "同物理节点合并多卡：入口显隐、预览门控、发起合并、单卡保底与英文渲染（#1508）"
+    },
+    {
+      "id": "overview:e06776d0d8",
+      "g": "overview",
+      "n": "告警给谁看（#142）：依赖等不来、因 CPU 被挡只给实验会话，不算总览、侧栏与主机圆点，主机页折在「给实验会话的提示」里"
+    },
+    {
+      "id": "overview:b4052f8ba2",
+      "g": "overview",
+      "n": "在跑的占位任务写了 after=：预计结束与依据取项目看板（来自推演），详情不再写清单估时"
+    },
+    {
+      "id": "overview:faf9ac6eb3",
+      "g": "overview",
+      "n": "备用（服务租约 #163）：各页顶上一条横幅，写 lease.text 给的那句；是主、没跑过租约都不出"
+    },
+    {
+      "id": "overview:480074796f",
+      "g": "overview",
+      "n": "大小写变体：共享人数、项目归属、通知筛选与 Colab 成员权重按小写账号去重"
+    },
+    {
+      "id": "overview:c9fe6a5ea6",
+      "g": "overview",
+      "n": "存储页 v2 SpaceSniffer 嵌套树图与左右联动工作区（2A + 3A）：点击保留原结构、原地展开、双击放大、宽表切换与柔和样式"
+    },
+    {
+      "id": "overview:401a05f684",
+      "g": "overview",
+      "n": "存储页 v2 公共资源分区画廊（1A）：数据集/权重独立卡片网格、环境微卡、待清理置顶与超 8 项折叠（无复制按钮）"
+    },
+    {
+      "id": "overview:4cd701540e",
+      "g": "overview",
+      "n": "存储页 v2：顶层入口、多存储域切换与三板块顺序（零原生 select）"
+    },
+    {
+      "id": "overview:2605bda0ac",
+      "g": "overview",
+      "n": "嵌着项目页时更新时间、动作和反馈分开"
+    },
+    {
+      "id": "overview:0ba6b231e0",
+      "g": "overview",
+      "n": "工作台 ETag/304 跳过解析与重绘、collectNow 复用 ETag、visibilitychange 后台暂停与切回前台补拉（#460）"
+    },
+    {
+      "id": "overview:c6d87d0dab",
+      "g": "overview",
+      "n": "异名升格机待恢复时按平台编号操作，批量续租和普通启动不绕过善后"
+    },
+    {
+      "id": "overview:3e58ac6d1f",
+      "g": "overview",
+      "n": "待修服务器在卡片和提醒栏显示灰态，标记操作限内网管理员"
+    },
+    {
+      "id": "overview:ea117b0417",
+      "g": "overview",
+      "n": "待恢复入口独立于操作回执，点击只请求该机的 ka"
+    },
+    {
+      "id": "overview:2b7504efbc",
+      "g": "overview",
+      "n": "总览与主机页的记录卡：deps"
+    },
+    {
+      "id": "overview:653fdeb210",
+      "g": "overview",
+      "n": "总览与主机页的记录卡：done"
+    },
+    {
+      "id": "overview:b4883e7747",
+      "g": "overview",
+      "n": "总览与主机页的记录卡：events"
+    },
+    {
+      "id": "overview:7c292068e6",
+      "g": "overview",
+      "n": "总览与主机页的记录卡：log"
+    },
+    {
+      "id": "overview:6bd6c8023f",
+      "g": "overview",
+      "n": "总览与主机页的记录卡：lw"
+    },
+    {
+      "id": "overview:dc21fe883f",
+      "g": "overview",
+      "n": "总览与主机页的记录卡：ovr"
+    },
+    {
+      "id": "overview:8446d75ebd",
+      "g": "overview",
+      "n": "总览与主机页的记录卡：queues"
+    },
+    {
+      "id": "overview:2be659a50c",
+      "g": "overview",
+      "n": "总览任务卡：等待表每台先列前 3 条、在跑超 30 行折起，告警行照列，展开不丢行，主机页不折（#605）"
+    },
+    {
+      "id": "overview:7e2772a761",
+      "g": "overview",
+      "n": "总览完工提醒「我知道了」按项目独立成行、权限显隐与双语（#1526）"
+    },
+    {
+      "id": "overview:f3c24d46f1",
+      "g": "overview",
+      "n": "总览的 KPI「运行 / 排队」预计跑完只取 worker 推演（不是项目看板按进度算的）"
+    },
+    {
+      "id": "overview:a92bc6498a",
+      "g": "overview",
+      "n": "总览的「看板服务」小卡（#166）：八格、成立的提醒那格染色并逐条列出原文，悬停写门槛与待装更新的标题；不是 WSL（快照没有 hostcheck）时整张卡不出现"
+    },
+    {
+      "id": "overview:6c8099b972",
+      "g": "overview",
+      "n": "总览：各项目的预计全部跑完、里程碑、最近跑完的时刻与时长格式"
+    },
+    {
+      "id": "overview:f4f8e5e6a7",
+      "g": "overview",
+      "n": "总览：告警链到项目页 #/p/<id>，没有 /p/ 的绝对链接"
+    },
+    {
+      "id": "overview:042efce038",
+      "g": "overview",
+      "n": "批量续租与与平台核对（#917）：未登录时直接发起操作，零 captcha 请求与零验证码弹窗"
+    },
+    {
+      "id": "overview:3c8d5d5586",
+      "g": "overview",
+      "n": "抢卡响应体挂起时截止读取并恢复常规概览轮询"
+    },
+    {
+      "id": "overview:cac735b28b",
+      "g": "overview",
+      "n": "换人后抽屉跟到新的那台"
+    },
+    {
+      "id": "overview:585a8d0ca8",
+      "g": "overview",
+      "n": "推模式临时主机与个人 Colab（#213、#281）：Colab 徽标、已跑 Xh/24h、云盘低余量标红、个人摘要默认隐藏与开启展示、主机页运行时小条"
+    },
+    {
+      "id": "overview:3630da21cb",
+      "g": "overview",
+      "n": "无共有池时全员均分，未获操作权限时禁止打开共享表单"
+    },
+    {
+      "id": "overview:1c0b160235",
+      "g": "overview",
+      "n": "旧借用型算力池 UI 已移除（#212）：组内页、服务器抽屉、主机页、我的账号与侧栏不再出现入池/收回/旧池抽屉"
+    },
+    {
+      "id": "overview:6f748ad00a",
+      "g": "overview",
+      "n": "时间线：里程碑在视野内画线、在视野外写「远处」；全部视图没有数据时范围照样有限"
+    },
+    {
+      "id": "overview:b96a056b6f",
+      "g": "overview",
+      "n": "普通用户共享主机脱敏渲染与他人占用展示（#442）"
+    },
+    {
+      "id": "overview:4ccf6e3c48",
+      "g": "overview",
+      "n": "普通用户共享盘：公共资源独立柔和色分段、其他已用扣减、只读板块且无系统杂项与管理入口（#938）"
+    },
+    {
+      "id": "overview:1663880067",
+      "g": "overview",
+      "n": "本地盘开机以来的新写入（#149）：主机页的资源行、概况条与「本地盘」选项卡，组内卡片的小标与抽屉，续租、关机、换人、批量续租的确认，借用归还的确认"
+    },
+    {
+      "id": "overview:933e2fd2ea",
+      "g": "overview",
+      "n": "权重胶囊（#143、#280）：连点不锁按钮并 350ms 防抖合并、立即联动应得份额、不强制整页 collect、旧回包不覆盖新值、失败优雅回滚、支持内联输入自定义权重"
+    },
+    {
+      "id": "overview:86224f0a62",
+      "g": "overview",
+      "n": "正常快照装得起来，打开就是总览"
+    },
+    {
+      "id": "overview:a9af8b2e5d",
+      "g": "overview",
+      "n": "独立主机分类与域隔离（#114）：主机表与主机页显「独立」标签、不显集群共享盘条、外平台保留到期提醒并隐藏续租按钮、管理抽屉禁跨独立机搬登记"
+    },
+    {
+      "id": "overview:251b50ee60",
+      "g": "overview",
+      "n": "独立主机本地工作盘、磁盘闸门、可回收目录与外部主机右侧抽屉（#114 P2）"
+    },
+    {
+      "id": "overview:22bd43cfba",
+      "g": "overview",
+      "n": "目标池自动抢卡：工具栏入口、卡片标记、优先级 0、向导、善后确认与公网只读隔离（#1098）"
+    },
+    {
+      "id": "overview:9ed52ade67",
+      "g": "overview",
+      "n": "看板服务连不上（#177、#1915）：前 2 次静默宽限、第 3 次温和重连、超阈值升级错误、连上恢复；立即采集与读数自动重试；写请求不重发"
+    },
+    {
+      "id": "overview:e64e4d9cb0",
+      "g": "overview",
+      "n": "看板重启瞬断仅暂缓连接提示，宽限结束照常显示"
+    },
+    {
+      "id": "overview:e356e96bf7",
+      "g": "overview",
+      "n": "窄屏的弹窗贴在屏幕底部，宽表照常横向滚，页面不被撑宽（Issue #11）"
+    },
+    {
+      "id": "overview:104c8c0bf7",
+      "g": "overview",
+      "n": "立即探测读响应体时断开，提示等待页面刷新；收到响应后不重发"
+    },
+    {
+      "id": "overview:41aaa4905f",
+      "g": "overview",
+      "n": "等待表：排位、屏障、预计开始；排不上的写原因、被指令挡住的不推演"
+    },
+    {
+      "id": "overview:1dd932554a",
+      "g": "overview",
+      "n": "算力池双标签、一键定位、成员按池只读与独立机队列"
+    },
+    {
+      "id": "overview:1d51c307a5",
+      "g": "overview",
+      "n": "组内服务器页：指标、各状态的卡片、未识别进程；人员与共享盘选项卡"
+    },
+    {
+      "id": "overview:8175eefda6",
+      "g": "overview",
+      "n": "自用主机抽屉（#58）：与组内服务器同一套模板；按钮按能力给；三处小问题"
+    },
+    {
+      "id": "overview:1055520c26",
+      "g": "overview",
+      "n": "记录页：按天块的 content-visibility 包含不困住处置浮窗，开着浮窗的那天解除（#604 审查）",
+      "runner": "vitest"
+    },
+    {
+      "id": "overview:2c154bf585",
+      "g": "overview",
+      "n": "记录页：来了新的一轮只动最前那天，加载更早只接末尾，别的刷新不动列表（#604）",
+      "runner": "vitest"
+    },
+    {
+      "id": "overview:f10f83e52a",
+      "g": "overview",
+      "n": "记录：按天分组只写时分，片段写月-日 时分；平台操作合成一事；同类合并 ×N"
+    },
+    {
+      "id": "overview:ecf4bab54e",
+      "g": "overview",
+      "n": "调度卡：规则一句话短，人行展独立平均等与竞争期衰减账面；权重、优先、暂停"
+    },
+    {
+      "id": "overview:a9c17cb53e",
+      "g": "overview",
+      "n": "资源池实时余量弹窗（#328）：操作栏入口、各池规格与满池提示、未登录不触发验证码、刷新同步更新状态"
+    },
+    {
+      "id": "overview:738e3213a8",
+      "g": "overview",
+      "n": "跨周拖动按需加载未来推演"
+    },
+    {
+      "id": "overview:fe4df2f10b",
+      "g": "overview",
+      "n": "路由 #/ 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:4857ee8850",
+      "g": "overview",
+      "n": "路由 #/announcements 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:b55918d248",
+      "g": "overview",
+      "n": "路由 #/archived 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:73c804a23c",
+      "g": "overview",
+      "n": "路由 #/disk 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:6497cb6a7a",
+      "g": "overview",
+      "n": "路由 #/ext/new 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:22a0199b3a",
+      "g": "overview",
+      "n": "路由 #/host/srv-a 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:b01cff4ae5",
+      "g": "overview",
+      "n": "路由 #/host/srv-b 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:bae1655f49",
+      "g": "overview",
+      "n": "路由 #/host/没有的主机 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:e65d0dd820",
+      "g": "overview",
+      "n": "路由 #/hosts 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:7511f90ee9",
+      "g": "overview",
+      "n": "路由 #/hosts/colab 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:e9350ecc7b",
+      "g": "overview",
+      "n": "路由 #/hosts/custom 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:84f2bd5d85",
+      "g": "overview",
+      "n": "路由 #/hosts/scm 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:7ff97003c1",
+      "g": "overview",
+      "n": "路由 #/hosts/scm/auto 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:49c43e4e71",
+      "g": "overview",
+      "n": "路由 #/hosts/scm/new/pool-public 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:4b079403a1",
+      "g": "overview",
+      "n": "路由 #/hosts/scm/renew 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:b078df08b2",
+      "g": "overview",
+      "n": "路由 #/hosts/scm/renew/srv-d 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:375c202a75",
+      "g": "overview",
+      "n": "路由 #/hosts/scm/srv/gone 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:5b904e0e5d",
+      "g": "overview",
+      "n": "路由 #/hosts/scm/srv/srv-a 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:efe4f0d9d7",
+      "g": "overview",
+      "n": "路由 #/hosts/scm/srv/srv-b 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:70077b1903",
+      "g": "overview",
+      "n": "路由 #/hosts/scm/srv/srv-d 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:74c054054c",
+      "g": "overview",
+      "n": "路由 #/hosts/scm/srv/srv-e 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:59c1698413",
+      "g": "overview",
+      "n": "路由 #/hosts/scm/srv/srv-g 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:b107b92b35",
+      "g": "overview",
+      "n": "路由 #/hosts/scm/srv/srv-h 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:73b106c8b3",
+      "g": "overview",
+      "n": "路由 #/kpi/alerts 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:6291e0daf4",
+      "g": "overview",
+      "n": "路由 #/kpi/compute 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:95f3b4a26e",
+      "g": "overview",
+      "n": "路由 #/kpi/lease 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:3bbb6db163",
+      "g": "overview",
+      "n": "路由 #/kpi/work 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:e55bb65cdb",
+      "g": "overview",
+      "n": "路由 #/log 渲染不报错、不漏 NaN/undefined",
+      "runner": "vitest"
+    },
+    {
+      "id": "overview:2ed63f65ec",
+      "g": "overview",
+      "n": "路由 #/log?host=srv-a&cat=op&q=x 渲染不报错、不漏 NaN/undefined",
+      "runner": "vitest"
+    },
+    {
+      "id": "overview:c476fff936",
+      "g": "overview",
+      "n": "路由 #/p/proj-a 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:872c9cd7be",
+      "g": "overview",
+      "n": "路由 #/p/proj-a/manage 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:eb1748c079",
+      "g": "overview",
+      "n": "路由 #/p/proj-b/manage 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:20924bdea8",
+      "g": "overview",
+      "n": "路由 #/p/没有的项目/manage 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:4a5c974dbb",
+      "g": "overview",
+      "n": "路由 #/people 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:c400319958",
+      "g": "overview",
+      "n": "路由 #/people/+ 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:35b081f19d",
+      "g": "overview",
+      "n": "路由 #/people/GONE 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:17d9e61016",
+      "g": "overview",
+      "n": "路由 #/people/ME 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:afc2002435",
+      "g": "overview",
+      "n": "路由 #/people/NEWBIE 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:f45b2c0ceb",
+      "g": "overview",
+      "n": "路由 #/people/OWNER 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:c732b57f23",
+      "g": "overview",
+      "n": "路由 #/pool 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:dc2d305843",
+      "g": "overview",
+      "n": "路由 #/project/new 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "overview:38f809e165",
+      "g": "overview",
+      "n": "选一个将来的时刻（Issue #9、#26）：whenPick 的日期框 + 时分下拉、缺省现在、小签累加、一句到几点；过去的、没填完的、停在现在的拦下；显示经 tsNear"
+    },
+    {
+      "id": "overview:e318df9a5d",
+      "g": "overview",
+      "n": "选规格与同池换节点（#172）：多规格池分组显示各规格空位、换节点按钮按池规格显隐、开机/换人/换节点向导选规格与空位拦截、进度条新连接命令"
+    },
+    {
+      "id": "overview:92b3eea800",
+      "g": "overview",
+      "n": "逐卡显存归属对照：unknown/unavailable 中性展示、external 保留警告与 null 显存不写 0（#1443 PR 3b）"
+    },
+    {
+      "id": "overview:c338c563d7",
+      "g": "overview",
+      "n": "逐卡显存归属项目页与 XSS 转义：pid=null 不写 PID null、unknown 不计入告警台数（#1443 PR 3b）"
+    },
+    {
+      "id": "overview:769478ce4c",
+      "g": "overview",
+      "n": "问题报告可在记录页逐条查看，现象和多行证据转义，分类徽标、处置回执与管理员弹窗隔离正确",
+      "runner": "vitest"
+    },
+    {
+      "id": "overview:a4362e6b6f",
+      "g": "overview",
+      "n": "顶栏：更新时刻 = tsMD + tsHM 两段（窄屏只留时分）"
+    },
+    {
+      "id": "overview:427c13235f",
+      "g": "overview",
+      "n": "C-11 仅开启自动抢卡且无常驻托管续租/拉起时首页仍展示平台登录失效提示（双语）"
+    },
+    {
+      "id": "per_host:9aa1358453",
+      "g": "per_host",
+      "n": "common.js 唯一 helper 格式化、校验、能力判定与缺字段语义"
+    },
+    {
+      "id": "per_host:080c6c33c3",
+      "g": "per_host",
+      "n": "独立项目页车道分离展示、顶栏悬停、info 等待原因与英文零汉字"
+    },
+    {
+      "id": "per_host:93563e6f43",
+      "g": "per_host",
+      "n": "项目页管理抽屉：展示分离、调并发浮窗契约、能力提示与回执更新"
+    },
+    {
+      "id": "pool_limit:dde7ab42ed",
+      "g": "pool_limit",
+      "n": "池卡限长徽标四态展示与个人池无入口（含窄屏检查）"
+    },
+    {
+      "id": "pool_limit:c04d66ef0b",
+      "g": "pool_limit",
+      "n": "编辑抽屉 5 档 .seg、自定义回显校验、保存载荷与个人池隐藏"
+    },
+    {
+      "id": "pool_limit:fc96c1c7ce",
+      "g": "pool_limit",
+      "n": "英文模式限长徽标、抽屉 5 档、阻塞兜底与扩池徽标零汉字残留"
+    },
+    {
+      "id": "pool_limit:0cbe998488",
+      "g": "pool_limit",
+      "n": "队列跳过/阻塞原因、跨池去重、项目选池后缀与扩池限长徽标"
+    },
+    {
+      "id": "project:99430287f1",
+      "g": "project",
+      "n": "#100 清单搬走后原主机在跑完的那一格：画在原主机下另起一行（只画那一格），登记所在主机那行不画它；运行中与明细标「在 X 上跑完」"
+    },
+    {
+      "id": "project:1975c5462b",
+      "g": "project",
+      "n": "#103 借来的主机过了约定时间：约定归还与到点自动下的 drain 并成一条「约定归还 → 跑完就还」，画到在跑的预计跑完，标签不叠"
+    },
+    {
+      "id": "project:ba9059cc95",
+      "g": "project",
+      "n": "#108 车道名的清单名长、计划项多：左栏按行名放宽，放不下时留住「车道 N」与清单名末段，圆点收成个数，悬停是全名"
+    },
+    {
+      "id": "project:69c8b6c24c",
+      "g": "project",
+      "n": "#147 并行清单：车道名后标「并行 k/N」，同时在跑与排队的重叠格分道画（一行变高），串行车道照旧一道"
+    },
+    {
+      "id": "project:e0f93008d0",
+      "g": "project",
+      "n": "#1479 本人项目页未配手机推送顶部轻引导条（24h 收起、跨 iframe _top、他人项目与离线静默）"
+    },
+    {
+      "id": "project:f4899fdf39",
+      "g": "project",
+      "n": "#1589 evs/gapWhy：合并顶层 global_events、按 dt 精确裁剪空档并兼容旧 wait.n"
+    },
+    {
+      "id": "project:2572120f79",
+      "g": "project",
+      "n": "#1613 尾部空档优先后端阻塞态、软截止不计停摆、单机显示主机名与历史空档分段归因"
+    },
+    {
+      "id": "project:af1f39efbe",
+      "g": "project",
+      "n": "#1624 depLines 同车道跨子轨、跨车道子轨及聚合簇真实矩形精确锚定"
+    },
+    {
+      "id": "project:579b363c9d",
+      "g": "project",
+      "n": "#1625 三层事件归因纯函数、buildGapVisualPlan、两层缓存与粘性 parPack"
+    },
+    {
+      "id": "project:5d4fb84320",
+      "g": "project",
+      "n": "#1653 项目页无任务/无历史常驻时间线（24h 空态画布、刻度与 now 红线、可拖动复位及中英零裸中文）"
+    },
+    {
+      "id": "project:d7f80fb214",
+      "g": "project",
+      "n": "#1663 100 组/5,000 任务老项目收起态等价且单轮仅汇总一次结束时间"
+    },
+    {
+      "id": "project:f422c22a34",
+      "g": "project",
+      "n": "#1664 EV.occ 到达与变更后已展开任务明细同步更新「推演待更新」文案"
+    },
+    {
+      "id": "project:804a422be2",
+      "g": "project",
+      "n": "#1664 同名项目本地偏好键按稳定 ID 与查看者隔离，且支持旧标题键一次性回退迁移"
+    },
+    {
+      "id": "project:369c88ef9f",
+      "g": "project",
+      "n": "#1664 并发事件请求旧响应被拒时不推进 ETag（后续请求不会卡 304），旧 304 不倒退 EV_DAYS"
+    },
+    {
+      "id": "project:e5598322d7",
+      "g": "project",
+      "n": "#1664 快照乱序返回不倒退 D/NOW 与 ETag，同 generated 正文变化照样重绘，ackNoWorkClick 防在途旧快照回滚"
+    },
+    {
+      "id": "project:071af95224",
+      "g": "project",
+      "n": "#1681 jobs.json 分页、筛选（含 unknown）、跨车道同名定位、rev_mismatch 恢复、乱序与跨项目拦截及静默刷新"
+    },
+    {
+      "id": "project:a413fc30d0",
+      "g": "project",
+      "n": "#1681 lite 首屏 KPI 精确采用 kpi_jobs，100 组已完成按 fin_ts 全量排序且 dep_ref 不污染明细与告警"
+    },
+    {
+      "id": "project:af98834102",
+      "g": "project",
+      "n": "#1681 resources.json 按需拉取（IO/折叠/降级）、304 复用、revisions.resources 未变不重复拉取与滑窗更新不丢曲线"
+    },
+    {
+      "id": "project:bcd46952ad",
+      "g": "project",
+      "n": "#1681 离线单文件（无 lite）零网络请求完整渲染"
+    },
+    {
+      "id": "project:0af5cf0645",
+      "g": "project",
+      "n": "#1687 P2-1 展开任务明细与资源区时校验版本号（含 hydrateLazy、在途版本变化、键盘开抽屉与失败不死循环）"
+    },
+    {
+      "id": "project:1677e37fa5",
+      "g": "project",
+      "n": "#1687 P2-2 超出轻投影 48h 窗口时按需补拉完整 snapshot.json，滑窗不丢、不污染 dep_ref/JDET_NET、隔离切项目与离线零请求"
+    },
+    {
+      "id": "project:cf41c87950",
+      "g": "project",
+      "n": "#1687 P2-3 poll() 在 content_rev 不变及快照 304 时仍独立条件轮询 events.json（304 不重绘、occ 变更局部重绘）"
+    },
+    {
+      "id": "project:9a23ff24ed",
+      "g": "project",
+      "n": "#1687 R2 P2-1 内嵌/多机资源区折叠时激活态时间线可见按需补拉 resources.json，隐藏态不提前拉取"
+    },
+    {
+      "id": "project:4068c87909",
+      "g": "project",
+      "n": "#1687 R2 P2-2 & P2-3 TL_FULL_HIST 失败同版本可重试与切换计划项恢复筛选"
+    },
+    {
+      "id": "project:eee41dcd58",
+      "g": "project",
+      "n": "#1689 R1 P2 挂起清拖拽视图后过 20s 激活且快照与事件均返回 304 时仍独立重绘复位时间线"
+    },
+    {
+      "id": "project:a2187eed0a",
+      "g": "project",
+      "n": "#1689 工作台有界项目 iframe LRU<=2、淘汰保存/恢复视图与归档/撤权/切账号/登出立即驱逐"
+    },
+    {
+      "id": "project:7a8b65e083",
+      "g": "project",
+      "n": "#1689 项目 iframe 挂起暂停轮询与延迟同步（含 storage），激活一次同步并淘汰彻底销毁清理"
+    },
+    {
+      "id": "project:d79cc158b8",
+      "g": "project",
+      "n": "#1722 P2-05 心跳仅推进 generated（content_rev 未变）时零重算，交互/EV/修订号/语言变更精准失效"
+    },
+    {
+      "id": "project:d438b70184",
+      "g": "project",
+      "n": "#1727 P2-09 切回排在 DOM 前面的缓存帧时 activate 时刻仅目标帧可见"
+    },
+    {
+      "id": "project:11e422e79b",
+      "g": "project",
+      "n": "#1727 P2-09 工作台连续切 5 个项目零重建热复用 iframe、命中 FRAME_SNAP 0ms 渲染且切账号/登出清空缓存"
+    },
+    {
+      "id": "project:eaa0e566ee",
+      "g": "project",
+      "n": "#1727 P2-09 真实项目页热切零串项目、防历史栈污染、按项目隔离存储且冷切紧凑加载"
+    },
+    {
+      "id": "project:07748fb7cb",
+      "g": "project",
+      "n": "#1741 TL_FULL_HIST 304 确认覆盖后推进 ver 并恢复历史空档"
+    },
+    {
+      "id": "project:75b1425525",
+      "g": "project",
+      "n": "#1741 lite 轻投影不跨 timeline_since 伪造历史空档、保留 48h 内与当前尾部空档、补拉后恢复及 week 键名修正"
+    },
+    {
+      "id": "project:f75465e44a",
+      "g": "project",
+      "n": "#1774 待办折叠签名按实例 id 区分且空列表清除旧签名"
+    },
+    {
+      "id": "project:ae499f6f39",
+      "g": "project",
+      "n": "#1774 标记已处理请求、防连点、乐观移除与失败恢复"
+    },
+    {
+      "id": "project:0a53674c05",
+      "g": "project",
+      "n": "#1774 项目页人工介入待办条渲染、XSS 转义、缺省兜底与收起/权限"
+    },
+    {
+      "id": "project:1945cf9c96",
+      "g": "project",
+      "n": "#1780 all_done_ts 为空但仍有未完成任务时，KPI 卡片/悬停/弹窗不误报没有未完成的任务"
+    },
+    {
+      "id": "project:7f86f4e74a",
+      "g": "project",
+      "n": "#1908 总览页切语言在 POST 成功后清 ETag 并重拉英文告警，连点防竞态且支持跨标签页同步"
+    },
+    {
+      "id": "project:5d0c49da6f",
+      "g": "project",
+      "n": "#1908 项目页切语言在同结构 content_rev 下仍更新英文告警，隐藏 iframe 激活时单次重拉"
+    },
+    {
+      "id": "project:befcd1d3b0",
+      "g": "project",
+      "n": "#1915 首次加载无旧数据遇 502 保留温和重连加载态并有限退避，超阈值后切错误态，401 即时报错"
+    },
+    {
+      "id": "project:e40f60a906",
+      "g": "project",
+      "n": "#421 hostBands：外租短租机租期截止（target=lease）到点前不画、过点起画、续租更新关闭旧区间、撤销关闭区间"
+    },
+    {
+      "id": "project:1bc5333ffd",
+      "g": "project",
+      "n": "#466/#816 临时主机存量缺 host_up 时 hostBands 画中性灰已关机/无实例并留异常结束标，常驻主机仍画红色掉线"
+    },
+    {
+      "id": "project:1076c6f734",
+      "g": "project",
+      "n": "#519 隐藏项目 iframe 暂停 15s 轮询、切回超 15s 立即补拉、poll/collectNow 异步刷新 events 不阻塞 UI"
+    },
+    {
+      "id": "project:9cd75e18f6",
+      "g": "project",
+      "n": "#581 算力池共享清单：一条稳定的逻辑车道画在池那一组下，在跑的行写认领它的那台，失联的标冻结，待核验的不排"
+    },
+    {
+      "id": "project:d6d9475c73",
+      "g": "project",
+      "n": "#649 共享清单的失败尝试画在池那条逻辑车道上，不在认领它的成员下另起一行"
+    },
+    {
+      "id": "project:516c5a47ca",
+      "g": "project",
+      "n": "#674 Colab 多任务进项目页时间线：同一实例同时跑的几条分道画、排队的接在后面，已关闭的实例按规格归一行，顶栏不再另列"
+    },
+    {
+      "id": "project:2a049fd4cc",
+      "g": "project",
+      "n": "#732 项目页时间线「按车道 / 按主机」视图切换、池外借用机展开与共享清单表头提示"
+    },
+    {
+      "id": "project:f4938c4a51",
+      "g": "project",
+      "n": "#760 项目页时间线按车道/按主机 5 项细节：满载绿灯、按主机折起已跑完、尾注保护与待认领副标签、按车道分摊台数"
+    },
+    {
+      "id": "project:1c5ed2d590",
+      "g": "project",
+      "n": "#816 临时主机时间线区分同实例掉线恢复、跨实例关机空窗与正常释放关机，gapWhy 不误标掉线或原因未记录"
+    },
+    {
+      "id": "project:66fd9fdf23",
+      "g": "project",
+      "n": "#875 算力池共享车道时间线空档归因：聚合去重成员机 qend/wait、整池停摆交集与 rowAtt 口径"
+    },
+    {
+      "id": "project:e4bdcec3f9",
+      "g": "project",
+      "n": "#889 PR3 项目页多卡显存分布、单卡峰值、8卡标题芯片折叠、非零物理卡号 busy 下标回归与 XSS 转义"
+    },
+    {
+      "id": "project:39d4cf44d2",
+      "g": "project",
+      "n": "#905 项目页「依赖线」按钮按同项目依赖稳定常驻，拖动过画缓冲不污染图例"
+    },
+    {
+      "id": "project:630caa1af9",
+      "g": "project",
+      "n": "#906 共享池表头与弹窗区分现役池外机与已归还/已下线历史主机，不误计入 +N外部"
+    },
+    {
+      "id": "project:1d6e72fb9d",
+      "g": "project",
+      "n": "#96 hostBands：项目级的暂停（glob）与这台单独下的各自配对，撤一个不关另一个的区间（Codex P2）"
+    },
+    {
+      "id": "project:254d2ee331",
+      "g": "project",
+      "n": "Colab 池热卡在两种时间线视图中均只显示逻辑车道"
+    },
+    {
+      "id": "project:12647023d5",
+      "g": "project",
+      "n": "GPU 利用率（#51/#259/#665）：大字是近 10 分钟的吃满程度（保活按 0），≥ 4 卡走多机摘要模式、≤ 3 卡逐卡显示；没有 worker 数据的卡退回探针此刻值"
+    },
+    {
+      "id": "project:bc8fd1ffa7",
+      "g": "project",
+      "n": "KPI「全部完成」取快照的 all_done_ts，距里程碑的余量"
+    },
+    {
+      "id": "project:9985cfba96",
+      "g": "project",
+      "n": "fit：缺省从尾部截，mid 省略中间，字符串是原样留着的前缀"
+    },
+    {
+      "id": "project:d7ffa39bde",
+      "g": "project",
+      "n": "hostBands：换容器只按带 started 的事件画，掉线区间、drain 与约定归还的区间"
+    },
+    {
+      "id": "project:7b7643d822",
+      "g": "project",
+      "n": "ovrOf：读事件带的字段，只有文字的不认"
+    },
+    {
+      "id": "project:d08ea0a5fa",
+      "g": "project",
+      "n": "任务明细计划项筛选条：≤5 个使用 .gfilt 标签组保留色点，>5 个自动切换为单层自绘筛选菜单并带搜索/转义（#337/#1110/#1162）"
+    },
+    {
+      "id": "project:831f3aed41",
+      "g": "project",
+      "n": "任务明细（全部）：预计时长、已用 / 实际、开始与结束按 tsNear"
+    },
+    {
+      "id": "project:6499a19170",
+      "g": "project",
+      "n": "依赖多、跨两台主机（#111）：平时只画跨车道、不能经别的依赖推出来的；悬停一格只高亮它的上下游"
+    },
+    {
+      "id": "project:a6fdfaa26f",
+      "g": "project",
+      "n": "依赖：时间线从本项目等的任务结束连一条线到它开始，悬停写等谁（别的项目的只写在悬停里），图例有依赖"
+    },
+    {
+      "id": "project:6682579137",
+      "g": "project",
+      "n": "刷新不冲掉输入：正文里选着字时 redraw 只记 PENDING"
+    },
+    {
+      "id": "project:f6d5012f0d",
+      "g": "project",
+      "n": "单独打开的项目页顶栏有「管理」，链到工作台的管理抽屉；嵌在工作台里、file:// 打开时没有（#113）"
+    },
+    {
+      "id": "project:33f2da4223",
+      "g": "project",
+      "n": "占位任务写了 after=：卡片写预计放行、提示写等谁，时间线与 KPI 不再说按估时猜；没写的照旧"
+    },
+    {
+      "id": "project:bfb57c4d4e",
+      "g": "project",
+      "n": "多主机（8 台/16 卡）承载力优化（#259）：摘要模式、异常前置、悬停收敛、顶栏按池聚合、时间线筛选、HIST_MAP 与资源卡折叠"
+    },
+    {
+      "id": "project:ad1cd4c12e",
+      "g": "project",
+      "n": "大项目连续刷新只改运行中、单条车道和对应 SVG 块，折叠区与图表仍可用"
+    },
+    {
+      "id": "project:0349ceeb36",
+      "g": "project",
+      "n": "完工提醒「我知道了」按钮双语、权限显隐与点击请求（#1526）"
+    },
+    {
+      "id": "project:ce9877787c",
+      "g": "project",
+      "n": "容量一律 GiB（快照里挂载点的 *_gb 就是 GiB）；本机那一列去掉了（#164）"
+    },
+    {
+      "id": "project:6120503433",
+      "g": "project",
+      "n": "已跑完的无编号车道（done_lane，#164）：KPI 标注已跑完数量、时间线默认折起可展开、任务明细折进 dlane-more"
+    },
+    {
+      "id": "project:b3302a8956",
+      "g": "project",
+      "n": "推演 Top 瓶颈归因（#920）：全部完成悬停/明细弹窗与车道提示清晰展示，异常输入不漏 XSS/NaN"
+    },
+    {
+      "id": "project:ac14dec488",
+      "g": "project",
+      "n": "时间线依赖悬停在移出文档/窗口失焦时清除，且平移后 depAvoid 含 TL.dx 偏移（#752）"
+    },
+    {
+      "id": "project:1b00137053",
+      "g": "project",
+      "n": "时间线悬停提示自适应避让依赖线与视口边界（#362）"
+    },
+    {
+      "id": "project:f5d01591b1",
+      "g": "project",
+      "n": "时间线按主机分组：主机一行表头（利用率、事件都在里面），车道单行缩进，条上去掉自动分组的前缀"
+    },
+    {
+      "id": "project:6dd6aed5f9",
+      "g": "project",
+      "n": "时间线长等待与多前置依赖提示去重截断且不撑满屏（#362）"
+    },
+    {
+      "id": "project:de159fa388",
+      "g": "project",
+      "n": "时间线：全部视图没有任务时范围照样有限"
+    },
+    {
+      "id": "project:8b30c08dbe",
+      "g": "project",
+      "n": "未挂会话温和灰标与升级告警（#1146）：正常在跑仅灰标不报红，跑完或异常未送达时进红框并隐藏灰标"
+    },
+    {
+      "id": "project:31081233ba",
+      "g": "project",
+      "n": "本项目占用（#53）：项目快照的 storage，按项目根下的一级目录列占用与增量、删掉的、写得多的任务；涨得快标色；没有 storage 不画"
+    },
+    {
+      "id": "project:6651e4a8bb",
+      "g": "project",
+      "n": "正常快照渲染不报错、不漏 NaN/undefined，各块都在"
+    },
+    {
+      "id": "project:d26027c773",
+      "g": "project",
+      "n": "等待区间按闭区间裁剪，跨小时索引能找到末端在窗口外的样本"
+    },
+    {
+      "id": "project:59d6fb6c9f",
+      "g": "project",
+      "n": "计划项与运行中布局防不等高留白与全宽多任务排布（#758）"
+    },
+    {
+      "id": "project:3f2f0d00b7",
+      "g": "project",
+      "n": "计划项大任务数与运行中大步数：自适应 --gcnt-w 且防折行不写死窄列（#937）"
+    },
+    {
+      "id": "project:de1efa2ce8",
+      "g": "project",
+      "n": "运行中的条上百分比是现在线在条上的位置，不是当前这段的步数（Issue #33）"
+    },
+    {
+      "id": "project:4286eb7865",
+      "g": "project",
+      "n": "降采样快照带 history_step 时，chart/summaryChart/hostSeries 按 history_step 计算断档门槛不误断且真实掉线仍断开（#504）"
+    },
+    {
+      "id": "project:a270826497",
+      "g": "project",
+      "n": "顶栏“N 分钟未更新”按快照的 thresholds.stale_s 标红，与 labmon wait 的 collector_stale 同一门槛（#141）"
+    },
+    {
+      "id": "project:a9d63eb39a",
+      "g": "project",
+      "n": "顶部 KPI 卡片点击打开完整可滚动详情弹层：6 类卡片超 12 项零截断、关闭重开、嵌入视口定位与刷新选区保护（#733）"
+    },
+    {
+      "id": "project:6d5781331d",
+      "g": "project",
+      "n": "项目页 CPU 占用监控（#208）：顶部 CPU 卡片展示核数/配额与限流，时间线主机行同轴叠画不同颜色 CPU 折线与图例、悬停读数，兼容旧快照"
+    },
+    {
+      "id": "project:651290cf5e",
+      "g": "project",
+      "n": "项目页 ETag/304 跳过解析与重绘、visibilitychange 后台暂停与切回前台补拉（#460）"
+    },
+    {
+      "id": "project:a699a3f374",
+      "g": "project",
+      "n": "项目页临时主机与云盘存储（#213、#281、#366）：Colab 徽标、已释放与已离线区分、资源卡区隔实验室共享盘与云盘、云盘 < 1 GiB 标红、时间线与明细展示 artifact_dir 及三类告警"
+    },
+    {
+      "id": "project:538d38d4b4",
+      "g": "project",
+      "n": "项目页主机在途平台操作期间连不上展示温和操作徽标，不标红报错（#562）"
+    },
+    {
+      "id": "project:666927b567",
+      "g": "project",
+      "n": "项目页任务明细优化（#473）：空车道隐藏、状态计数与关键词搜索、排障信息、分批展开/收起"
+    },
+    {
+      "id": "project:02190e8581",
+      "g": "project",
+      "n": "项目页共有算力池主机统一标签（#251、#690 U3a）：顶栏、资源卡经 hostTags 一处生成池标签，时间线表头复用 poolBadgeSvg，非池主机不受影响且转义恶意字符"
+    },
+    {
+      "id": "project:0f3aab7ff1",
+      "g": "project",
+      "n": "项目页可用算力收口与范围外活跃主机标记（#417）：范围外活跃主机展示「范围外」徽章且不随池折叠、移除旧「已还 N 台」尾巴、空范围显示友好空态"
+    },
+    {
+      "id": "project:7628900bb9",
+      "g": "project",
+      "n": "项目页多机顶栏同池 >= 2 折叠、单机短名与 KPI 显存 > 4 卡摘要（#473）"
+    },
+    {
+      "id": "project:762be7605a",
+      "g": "project",
+      "n": "项目页存储 tooltip 按角色区分我的服务器 / 组内服务器（#549）"
+    },
+    {
+      "id": "project:f721a85ce7",
+      "g": "project",
+      "n": "项目页打开时 events.json 连不上（#177，Codex 审查 #179）：不等重试，先用页面里的快照画出来；取不到的事件交给下一轮定时取数补"
+    },
+    {
+      "id": "project:1a2313c8ea",
+      "g": "project",
+      "n": "项目页时间线 othersRow 兼容普通用户脱敏 occ（#442/#1187/#1235）：成员稳定配色、无 null/undefined，支持 person 与无 t1"
+    },
+    {
+      "id": "project:54bb076b80",
+      "g": "project",
+      "n": "项目页的算力池（#24、#671）：池里没有这个项目的共享清单时顶栏不列它，不画进时间线，资源小图不画它"
+    },
+    {
+      "id": "project:77e18dd1c8",
+      "g": "project",
+      "n": "项目页累计用量并列 KPI 卡片（#1131）：移出顶栏胶囊、多卡型分段条、单卡/纯CPU/实测0核/无记录态与点击详情抽屉"
+    },
+    {
+      "id": "project:1ce3bdbc7f",
+      "g": "project",
+      "n": "项目页顶栏反馈和嵌入状态"
+    },
+    {
+      "id": "project:001ab02a4f",
+      "g": "project",
+      "n": "项目页：看板服务连不上（#177、#1915）前 2 次静默、第 3 次温和重连、超阈值升级错误；立即采集自动重试"
+    },
+    {
+      "id": "project:11f32a1468",
+      "g": "project",
+      "n": "首屏同步渲染不等待 events.json，按时间线窗口按需拉取 ?days=N 且切窗口清 ETag（#509）"
+    },
+    {
+      "id": "reg:37ca7d7892",
+      "g": "reg",
+      "n": "#699 同盘域：两个项目各在一块盘上有域登记（登记视图里两项都叫 domain），各自的「撤回共享清单」都按自己项目那一项发，不取第一项"
+    },
+    {
+      "id": "reg:7879ffe93b",
+      "g": "reg",
+      "n": "交给算力池的清单（#24、#671）：项目抽屉里一行「算力池 · 共享队列」、能撤回；接上卡不搬池里的；池成员能撤"
+    },
+    {
+      "id": "reg:a65a4034d9",
+      "g": "reg",
+      "n": "共享盘主机失联时，旧车道在跑记录不阻断「不用这台」，实时运行状态仍阻断"
+    },
+    {
+      "id": "reg:ddb2b11c2d",
+      "g": "reg",
+      "n": "恶意快照：换到、不用这台的弹窗与接上卡都转义"
+    },
+    {
+      "id": "reg:62c2a6fd25",
+      "g": "reg",
+      "n": "抽屉每台主机一行（#133）：「换到其他主机」（只有一台能去时写它的名字）、「不用这台」；这项目在这台有任务在跑时置灰；悬停不写“登记”“整台”；主机页「队列」只读；file:// 打开的没有按钮"
+    },
+    {
+      "id": "reg:570524fbe0",
+      "g": "reg",
+      "n": "换到别的主机：能去的是同一 worker 目录的别的在用主机，借来的只给别的项目用的置灰；几台能去时弹窗里单选（写空几张卡、租期）；卡号不带、在跑的跑完再走；提交这台这项目的全部清单"
+    },
+    {
+      "id": "reg:a4dc8a5f4a",
+      "g": "reg",
+      "n": "接上原来的项目：这台没有登记时出现，上一台排第一、别的折叠，按项目分组，有没跑完的默认勾上，借来的只能勾给它用的项目"
+    },
+    {
+      "id": "reg:cd407a258b",
+      "g": "reg",
+      "n": "项目可用算力（#357）：切换模式、勾选主机/池、一键清理失效项并提交 POST project/compute"
+    },
+    {
+      "id": "reg:d26ec50ef6",
+      "g": "reg",
+      "n": "项目可用算力（#357）：抽屉「主机与队列」上半区展示不限/指定范围、静态机与共有池勾选、借用机只读区、失效项清理、联动 regTo/adoptCard，且旧给项目用入口已删除"
+    },
+    {
+      "id": "sparse:a3d6eef926",
+      "g": "sparse",
+      "n": "平台服务器页在 fleet 兜底（只有 error）时渲染：写出原因，共享盘照看，抽屉不开"
+    },
+    {
+      "id": "sparse:a6fd813ec2",
+      "g": "sparse",
+      "n": "总览：不在内网、组内与共享盘读不了的错误都写出来；没有调度卡"
+    },
+    {
+      "id": "sparse:4571b6e0cf",
+      "g": "sparse",
+      "n": "缺省快照装得起来"
+    },
+    {
+      "id": "sparse:818d7dd781",
+      "g": "sparse",
+      "n": "路由 #/ 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "sparse:4db4e7df07",
+      "g": "sparse",
+      "n": "路由 #/host/srv-bad 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "sparse:282dc704f3",
+      "g": "sparse",
+      "n": "路由 #/host/srv-c 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "sparse:eb9f4a3390",
+      "g": "sparse",
+      "n": "路由 #/host/srv-lan 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "sparse:e09ddf5823",
+      "g": "sparse",
+      "n": "路由 #/host/srv-old 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "sparse:65e3c422d3",
+      "g": "sparse",
+      "n": "路由 #/host/srv-slow 渲染不报错、不漏 NaN/undefined"
+    },
+    {
+      "id": "sparse:d1e3ec9528",
+      "g": "sparse",
+      "n": "路由 #/log 渲染不报错、不漏 NaN/undefined",
+      "runner": "vitest"
+    },
+    {
+      "id": "sparse:c17c61984f",
+      "g": "sparse",
+      "n": "车道都收起了（#117：清单都跑完一天以上，快照里一条车道、一个任务也没有，主机还在）：照常画、标暂时没实验"
+    },
+    {
+      "id": "sparse:6441723fd7",
+      "g": "sparse",
+      "n": "项目缺省快照：探针失败、已归还、缺清单、没有任务、暂时没实验"
+    },
+    {
+      "id": "syntax:dffb880038",
+      "g": "syntax",
+      "n": "dom.js 预编译脚本缓存在不同 mkCtx 间状态隔离且报错行号不偏移"
+    },
+    {
+      "id": "syntax:7c7f1ebf64",
+      "g": "syntax",
+      "n": "overview.html 的脚本能编译"
+    },
+    {
+      "id": "syntax:d5aeebea6d",
+      "g": "syntax",
+      "n": "page.html 的脚本能编译"
+    },
+    {
+      "id": "syntax:42184cfee6",
+      "g": "syntax",
+      "n": "总览双视角指标网格样式（k3/k4 与窄屏 2×2 / k3 末卡跨两列及 .kh 明细）"
+    },
+    {
+      "id": "syntax:a4ab2af6f5",
+      "g": "syntax",
+      "n": "渲染出的页面各只有 1 个防闪白 <script id=\"theme-init\"> 与 1 个主 <script>（数据里的 </script> 已转义）"
+    },
+    {
+      "id": "timeline:830f990ca4",
+      "g": "timeline",
+      "n": "#1081 总览共享清单时间线（普通用户）：他人匿名斜纹虚线、队列数口径与零隐私泄露"
+    },
+    {
+      "id": "timeline:9f0796bed6",
+      "g": "timeline",
+      "n": "#1081 总览共享清单时间线（管理员）：物理行池预计、池待领泳道、池筛选显隐、去重队列数与 stuck 提示"
+    },
+    {
+      "id": "timeline:8ddebcb316",
+      "g": "timeline",
+      "n": "#1118 刷新自动回到现在：tlInit 忽略并清理旧 tlv、all 复位回 near（保留 day/week）、tlView 不写 tlv"
+    },
+    {
+      "id": "timeline:a34469dc1e",
+      "g": "timeline",
+      "n": "#1118 工作台切页自动归位、开关抽屉不打断；项目页切走也复位；后台久置 ≥5 分钟回前台归位"
+    },
+    {
+      "id": "timeline:902c12e6ab",
+      "g": "timeline",
+      "n": "#1148 失败与被终止/停下重排任务条视觉升级：反向斜纹、左侧强调边、单顶层交互框、前缀与双页图例一致"
+    },
+    {
+      "id": "timeline:bc78b1e78d",
+      "g": "timeline",
+      "n": "#1160 总览时间线受阻提示条单行收紧与完整 data-tip 保留"
+    },
+    {
+      "id": "timeline:1991bdbdc2",
+      "g": "timeline",
+      "n": "#1200 P2 回归：once 摘要不误清、同项目双清单按路径匹配、离线主机旧 global 暂停不误清在线告警"
+    },
+    {
+      "id": "timeline:a0191a0ef3",
+      "g": "timeline",
+      "n": "#1200 无期限主动暂停项目不计入「部分未来排队暂未排上」黄条与计数，限时暂停/真实故障仍保留"
+    },
+    {
+      "id": "timeline:242b4fdd9e",
+      "g": "timeline",
+      "n": "#143 左右平移视图时道号与行高不变；项目页拖动期间锁行结构、松手后收紧"
+    },
+    {
+      "id": "timeline:64dfa585fb",
+      "g": "timeline",
+      "n": "#1600 7 天推演上限截断与真实阻塞分离（中性样式/无感叹号/不计入排不上；放不下与截止前跑不完仍告警）"
+    },
+    {
+      "id": "timeline:977cef19b2",
+      "g": "timeline",
+      "n": "#1600 管理员总览时间线受阻提示仅汇总本人与无主项目，单机页与离线快照保持原范围"
+    },
+    {
+      "id": "timeline:e3d47f569d",
+      "g": "timeline",
+      "n": "#1614 after 指向运行任务 ETA 晚于排队起点时标出「推演待更新」，且不本地重排程"
+    },
+    {
+      "id": "timeline:70f7c877f6",
+      "g": "timeline",
+      "n": "#1614 par=1 并发重叠不跳过分道、宽窗口普通轨道像素碰撞聚合与半开区间裁剪"
+    },
+    {
+      "id": "timeline:715d7a6f51",
+      "g": "timeline",
+      "n": "#1614 总览 occBars 多道运行条扣描边无微交叠，且普通轨道宽窗高密度短任务聚合成簇"
+    },
+    {
+      "id": "timeline:6e08ad512b",
+      "g": "timeline",
+      "n": "#1624 TimelineTask adapter 语义分离与 tlBuildRowLayout 统一几何输出"
+    },
+    {
+      "id": "timeline:7c19c5844d",
+      "g": "timeline",
+      "n": "#1625 tlPack 视觉分道粘性：微扰与早到新任务不跳道、仅冲突新开道且向后兼容"
+    },
+    {
+      "id": "timeline:aa645c2922",
+      "g": "timeline",
+      "n": "#1653 tlClampViewRange / tlBindPanZoom 解耦不污染全局 TL，空态画布高度与总览空行回归"
+    },
+    {
+      "id": "timeline:23f23cdf70",
+      "g": "timeline",
+      "n": "#1663 project_scale 单次 drawTimeline 与 EV/模式/语言切换仅校验 1 次签名"
+    },
+    {
+      "id": "timeline:38ce442ab7",
+      "g": "timeline",
+      "n": "#1663 密集依赖与多空档合成夹具仅校验 1 次签名且 EV 变更正确失效"
+    },
+    {
+      "id": "timeline:e9c6928494",
+      "g": "timeline",
+      "n": "#1664 拖动期间收到新快照记 PENDING，松手/pointercancel/blur/触屏纵滚/tlResetView 清空 TL.d 且最多补刷 1 次"
+    },
+    {
+      "id": "timeline:b457613627",
+      "g": "timeline",
+      "n": "#1722 P2-04 密集空档先按视口裁剪再二分查事件、超长 wait 闭区间命中且同轨 mid 索引与暴力扫描等价"
+    },
+    {
+      "id": "timeline:bafc7a5095",
+      "g": "timeline",
+      "n": "#1726 laneGaps 尾部未满 600s 空闲车道在心跳跨过 600s 后准确失效并弹出当前空档"
+    },
+    {
+      "id": "timeline:f0fb16d391",
+      "g": "timeline",
+      "n": "#1744 30 天大跨度多机多任务布局耗时基准（评估 PR-5 Canvas）"
+    },
+    {
+      "id": "timeline:5bd0fe3466",
+      "g": "timeline",
+      "n": "#1744 LOD 路径保留溢出轨道碰撞聚合（重叠宽条合并为簇），且 occCollectSeen 为唯一实现"
+    },
+    {
+      "id": "timeline:a64c3091e4",
+      "g": "timeline",
+      "n": "#1744 区间二分索引与两层缓存下沉 common.js，timeline_model.js 无重复定义且 tlSpan 大数组不栈溢出"
+    },
+    {
+      "id": "timeline:30597f1ee7",
+      "g": "timeline",
+      "n": "#1744 双页统一 stale_at 停滞提示（不缩短条尾、悬停明确说明不代表已结束、无 stale_at 零误标）"
+    },
+    {
+      "id": "timeline:a44e38e091",
+      "g": "timeline",
+      "n": "#1744 总览 30 天按需扩展（7→30 阶梯、左滑越过 7 天、scope=all 透传与终态优先去重）"
+    },
+    {
+      "id": "timeline:2837f82d91",
+      "g": "timeline",
+      "n": "#1744 总览大规模数据（32 行 / 3200+ 块）点「全部」并大跨度平移：虚拟滚动+LOD控DOM+缓存短路+无焦点零扫描+放大还原与离线可读"
+    },
+    {
+      "id": "timeline:749148e90f",
+      "g": "timeline",
+      "n": "#1744 项目页接入 30 天历史接口（终态优先去重、lane=null 归组、保留未来推演与防重入）"
+    },
+    {
+      "id": "timeline:6fe16fcbb1",
+      "g": "timeline",
+      "n": "#178 占用行（工作台卡行与项目页同机别的项目）共用防叠与聚合，超 6 道合成「+N 个」"
+    },
+    {
+      "id": "timeline:3e6b538ea3",
+      "g": "timeline",
+      "n": "#178/#1614 并行车道 7 道留足描边净空、par=6 诚实分 8 道、超 10 道最后一道合成「+N 个」聚合条"
+    },
+    {
+      "id": "timeline:e52ddd37e0",
+      "g": "timeline",
+      "n": "#1876 近景保底补拉：乱序旧请求失效、账号切换不污染与跨代次无递归"
+    },
+    {
+      "id": "timeline:998d4efc25",
+      "g": "timeline",
+      "n": "#1876 近景物理机远期 pinned 保底有界补拉、严格去重与等待表截断分离"
+    },
+    {
+      "id": "timeline:6760bc89fa",
+      "g": "timeline",
+      "n": "#1877 R1 局部 invalid 不误清健康分量，池待领虚拟行/待加载分段不误判 allEmpty"
+    },
+    {
+      "id": "timeline:4dd2cd563e",
+      "g": "timeline",
+      "n": "#1877 plan_state 失效与合法空态清除旧预测不回填、reused 静默、旧快照兼容与网络失败保底"
+    },
+    {
+      "id": "timeline:960435da01",
+      "g": "timeline",
+      "n": "#207 总览与主机页时间线：有纯 CPU 任务的主机动态显示 CPU 行，无则不画，仅纯 CPU 主机可渲染"
+    },
+    {
+      "id": "timeline:ed658ab3a1",
+      "g": "timeline",
+      "n": "#244 项目页「别的项目」行包含纯 CPU 任务，条标签与悬停清晰区分纯 CPU 与 GPU 卡号"
+    },
+    {
+      "id": "timeline:1103fc2d64",
+      "g": "timeline",
+      "n": "#247 历史多道并发但当前窗口仅 1 道时 othersRow 紧凑居中、事件带留微间距、依赖线柔化并可一键开关"
+    },
+    {
+      "id": "timeline:c9a1bd3892",
+      "g": "timeline",
+      "n": "#257 高时间线（H > 400）顶部与底部共用 tlTicks 渲染双刻度轴，矮时间线仅底部刻度"
+    },
+    {
+      "id": "timeline:7543ef554e",
+      "g": "timeline",
+      "n": "#905 总览时间线拖动过画缓冲（B.k=0.5）照常多画缓冲区内容但不污染图例 seen"
+    },
+    {
+      "id": "timeline:08b5629826",
+      "g": "timeline",
+      "n": "他人占用全状态中性灰斜纹隔离、图例斜纹样例与项目主色圆点"
+    },
+    {
+      "id": "timeline:eeee91e54e",
+      "g": "timeline",
+      "n": "任务跨几小时（正常快照）：宽度取到档上，最晚结束落在视图里、右边留边"
+    },
+    {
+      "id": "timeline:0aa287830e",
+      "g": "timeline",
+      "n": "在 7 天或全部预设下拖动后点「回到现在」，切回近景且现在线回到左起 1/3"
+    },
+    {
+      "id": "timeline:ebb8269d99",
+      "g": "timeline",
+      "n": "大项目依赖线按带绘制，穿过视口的线、箭头、高亮与整图完全一致"
+    },
+    {
+      "id": "timeline:337519196a",
+      "g": "timeline",
+      "n": "工作台高并行短任务带几条长任务：总览与主机页同一口径（主机页只算那一台），长尾按 90% 分位判"
+    },
+    {
+      "id": "timeline:069ce35cd6",
+      "g": "timeline",
+      "n": "拖过以后刷新不改视图；点「回到现在」回到近景、按最新任务算"
+    },
+    {
+      "id": "timeline:0a6da55990",
+      "g": "timeline",
+      "n": "无估时的在跑任务（预计结束就是现在）不进分位：后面真有的排队照样包住"
+    },
+    {
+      "id": "timeline:d2eda6e3e5",
+      "g": "timeline",
+      "n": "时间线拖动防误选下方文字（#752）：鼠标 pointerdown 拦默认选区、触屏不拦、tlCover 禁选字"
+    },
+    {
+      "id": "timeline:c76b8bafae",
+      "g": "timeline",
+      "n": "时间线：tlSvg 多画时行名与右边距按看的窗口、绘图区按多画的范围，块各自包一层 data-tp（#650）"
+    },
+    {
+      "id": "timeline:b25e7336aa",
+      "g": "timeline",
+      "n": "时间线：拖动中每帧按当前窗口画（左右各多画半个窗口宽），松手后照看的窗口整张画一次（#650/#1744）"
+    },
+    {
+      "id": "timeline:a9cc558fe8",
+      "g": "timeline",
+      "n": "时间线：拖着平移在多画的范围内只挪平移层不重画，用完七成再画；缩放每帧重画（#650）"
+    },
+    {
+      "id": "timeline:3dbfaa5cc8",
+      "g": "timeline",
+      "n": "时间线：拖着往前看超出已取的天数时马上去取，不等松手（#650）"
+    },
+    {
+      "id": "timeline:697ab959fa",
+      "g": "timeline",
+      "n": "时间线：改窗口宽时每帧跟着画，停下后再整张画一次（#650）"
+    },
+    {
+      "id": "timeline:c707b1f5d3",
+      "g": "timeline",
+      "n": "时间线：数据与窗口没变时 render(false)、render(\"keep\") 不重写图，换一轮数据才重画（#602）"
+    },
+    {
+      "id": "timeline:522817d6f9",
+      "g": "timeline",
+      "n": "时间线：横向平移预览中缩放，锚点按当前窗口换算（#602 审查）"
+    },
+    {
+      "id": "timeline:4aa58c0a20",
+      "g": "timeline",
+      "n": "时间线：滚轮后马上点预设，忙碌标记清掉、照常重画（#602 审查）"
+    },
+    {
+      "id": "timeline:6af6ecc560",
+      "g": "timeline",
+      "n": "时间线：逐块更新只写变了的块，拖着平移时左栏行名不重写；忙时图例不因只画看得见的行而少项（#650）"
+    },
+    {
+      "id": "timeline:e4c640569e",
+      "g": "timeline",
+      "n": "没有在跑、排队的：近景取 24 小时，现在线照样在 1/3，不为包住已跑完的任务缩放；什么都没有时同样"
+    },
+    {
+      "id": "timeline:34b477902d",
+      "g": "timeline",
+      "n": "滞回：最晚结束在档边界两侧来回时宽度不来回跳，缩小要等到下一档的 85% 以下"
+    },
+    {
+      "id": "timeline:0515a0af1a",
+      "g": "timeline",
+      "n": "窄屏（343 宽）：近景同一比例，渲染不漏 NaN/undefined"
+    },
+    {
+      "id": "timeline:9a887f764f",
+      "g": "timeline",
+      "n": "管理员切换 scope 时 occ.json 请求携带 scope=all 并立即重置 TIMELINE_STORE 30 天历史缓存（#1744 × #1750）"
+    },
+    {
+      "id": "timeline:65f3e1a9ba",
+      "g": "timeline",
+      "n": "长尾：再加一个两天后才跑的排队任务，近景不跟着拉宽"
+    },
+    {
+      "id": "timeline:ab8cf1715c",
+      "g": "timeline",
+      "n": "页面一直开着、拖过或缩放过：宽度不变、随现在平移，现在线停在原来的屏幕位置；两页同一处"
+    },
+    {
+      "id": "timeline:8f30cefff0",
+      "g": "timeline",
+      "n": "页面一直开着、选着预设：每轮刷新按新的现在定视图，现在线位置不变"
+    },
+    {
+      "id": "timeline:6ba7b30d9e",
+      "g": "timeline",
+      "n": "项目页高并行短任务：近景按内容放大，最晚结束落在视图 60%–95%，现在线在左起 1/3"
+    },
+    {
+      "id": "timeline:ae74aa6234",
+      "g": "timeline",
+      "n": "总览时间线 wait 悬停展示上游主机/任务与预计解锁时间，脱敏依赖不泄露，occItemEq 比较 wait"
+    }
   ]
 }

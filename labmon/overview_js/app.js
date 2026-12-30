@@ -507,6 +507,111 @@ function requestLazyMods(names, how, targetKey) {
     if (rkey(route()) === targetKey || (route().drw && targetKey.startsWith("drw:"))) render(false);
   });
 }
+// V2 Vue 3 岛托管句柄（仅当前页处于在线 #/log 且 v2-log 已加载时非空，避免路由筛选变更销毁重建 Vue 实例）。
+let V2_ACTIVE = null;
+function unmountV2Island() {
+  if (!V2_ACTIVE) return;
+  try { V2_ACTIVE.handle.unmount(); } catch {}
+  V2_ACTIVE = null;
+}
+function buildOverviewV2Context() {
+  const fl = D.fleet || null;
+  const hostLabels = {}, hostHolders = {}, serverIds = [];
+  for (const h of D.hosts || []) if (h?.id && !(h.id in hostLabels)) hostLabels[h.id] = h.label;
+  if (fl) {
+    for (const x of [...(fl.mine || []), ...(fl.servers || [])]) {
+      if (!x?.id) continue;
+      if (!(x.id in hostHolders)) hostHolders[x.id] = x.holder || "";
+    }
+    for (const s of fl.servers || []) if (s?.id) serverIds.push(s.id);
+  }
+  const projMap = new Map();
+  for (const p of D.projects || []) if (p?.id && !projMap.has(p.id)) projMap.set(p.id, p.title || p.id);
+  if (canUseFullScope()) {
+    for (const [id, m] of Object.entries(D.proj_meta || {})) if (id && !projMap.has(id)) projMap.set(id, m?.title || id);
+    for (const op of (typeof OTHER_PROJS !== "undefined" ? OTHER_PROJS.items : []) || []) if (op?.id && !projMap.has(op.id)) projMap.set(op.id, op.title || op.id);
+  }
+  const visibleProjectIds = [...new Set([...(D.projects || []).map(p => p?.id), ...(ME?.admin ? [...Object.keys(D.proj_meta || {}), ...(((typeof OTHER_PROJS !== "undefined" ? OTHER_PROJS.items : []) || []).map(op => op?.id))] : [])].filter(Boolean))];
+  const rawAccs = (D.accounts || ((typeof ACC !== "undefined" ? ACC?.users?.users : null) || []).map(u => ({name: u.name, person: u.fleet_person}))).filter(a => a && a.name);
+  return {
+    live: !!LIVE,
+    isAdmin: !!ME?.admin,
+    canFullScope: !!canUseFullScope(),
+    generated: D.generated || 0,
+    currentHash: location.hash || "#/log",
+    reportsSummary: D.reports_summary ?? null,
+    hosts: (D.hosts || []).filter(h => h?.id).map(h => ({id: h.id, label: h.label})),
+    hostIds: (D.hosts || []).filter(h => h?.id).map(h => h.id),
+    serverIds,
+    hostLabels,
+    hostHolders,
+    eventCats: Array.isArray(D.event_cats) ? D.event_cats : [],
+    projects: [...projMap.entries()].map(([id, title]) => ({id, title})),
+    visibleProjectIds,
+    projectColors: D.colors && typeof D.colors === "object" ? D.colors : {},
+    accounts: rawAccs.map(a => ({name: a.name, person: a.person || ""})),
+    people: Object.keys(fops().people || {}),
+    opNames: fops().names && typeof fops().names === "object" ? fops().names : {},
+  };
+}
+function buildOverviewV2Bridge() {
+  return {
+    t: (k, p) => t(k, p),
+    lang: () => langResolved(),
+    nav: href => nav(href),
+    syncTopHeight: () => syncTopHeight(),
+    iconSvg: name => icon(name),
+    helpTipHtml: key => helpTip(key),
+    ts: sec => ts(sec),
+    tsHM: sec => tsHM(sec),
+    tsMD: sec => tsMD(sec),
+    eventKind: kind => { const [label, tone, cat] = eventKindMeta(kind); return {label, tone, cat}; },
+    eventCatLabel: (cat, fb) => eventCatLabel(cat, fb),
+    fleetOpLabel: (name, names) => fleetOpLabelByName(name, names),
+    pushCats: isAdmin => pushCatsFor(!!isAdmin, {includeExtra: true}),
+    pushCatLabel: id => pushCatLabel(id),
+    notifyChanLabel: ch => NOTIFY_CHAN_LABEL[ch] || ch,
+    notifyResEntries: () => notifyResEntries(),
+    notifyResLabel: id => notifyResLabel(id),
+    notifyCategoryOf: row => notifyCategoryOf(row),
+    notifyResultMeta: row => notifyResultMeta(row),
+    notifySummaryText: row => notifySummaryText(row),
+    notifyReasonText: row => notifyReasonText(row),
+    reportKindMeta: k => { const m = reportKindMeta(k); return m ? {label: m[0], tone: m[1]} : null; },
+    reportTriageMeta: st => { const m = reportTriageMeta(st); return m ? {label: m[0], tone: m[1]} : null; },
+    reportTriageLabel: st => reportTriageLabel(st),
+    reportTriagePendingLabel: () => reportTriagePendingLabel(),
+    reportTriageEntries: () => reportTriageEntries(),
+    maintenanceMeta: row => maintenanceEventMeta(row),
+    maintenanceText: row => maintenanceEventText(row),
+    maintenanceDetail: row => maintenanceEventDetail(row),
+    patchReportsSummary: summary => {
+      if (summary && typeof summary === "object") {
+        D.reports_summary = summary;
+        render(false);
+      }
+    },
+    onUnauthorized: () => { if (typeof labmonToLogin === "function") labmonToLogin(); },
+  };
+}
+function mountOrUpdateLogIsland(r, view, bannersHtml) {
+  const nextProps = {lang: langResolved(), filter: r.f || {}, context: buildOverviewV2Context()};
+  if (V2_ACTIVE && V2_ACTIVE.kind === "log" && V2_ACTIVE.el?.isConnected && document.getElementById("v2-mount-log") === V2_ACTIVE.el) {
+    const bEl = document.getElementById("v2-banners");
+    if (bEl && bEl._html !== bannersHtml) { morphHtml(bEl, bannersHtml); bEl._html = bannersHtml; }
+    V2_ACTIVE.handle.update(nextProps);
+    return;
+  }
+  unmountV2Island();
+  view.innerHTML = LAST = `<div id="v2-banners">${bannersHtml}</div><div id="v2-mount-log" data-own></div>`;
+  const bEl = document.getElementById("v2-banners");
+  if (bEl) bEl._html = bannersHtml;
+  pageScroller().scrollTop = 0;
+  const el = document.getElementById("v2-mount-log");
+  if (el && window.__LABMON_V2__?.mountLog) {
+    V2_ACTIVE = {kind: "log", el, handle: window.__LABMON_V2__.mountLog(el, buildOverviewV2Bridge(), nextProps)};
+  }
+}
 function render(how, _kpiMemo = null) {
   // how：true 是换了页（滚回顶上），"keep" 是只开关了抽屉，false 是定时刷新。
   // 定时刷新时：用户正选着文字就先不重画，选区一取消再补；内容没变就不动页面
@@ -523,6 +628,7 @@ function render(how, _kpiMemo = null) {
   srvMoved();
   syncFrameOwner();
   const r = route(), view = document.getElementById("view"), frames = document.getElementById("frames");
+  if (V2_ACTIVE && (r.kind !== V2_ACTIVE.kind || !LIVE || !window.__LABMON_V2__?.mountLog)) unmountV2Island();
   const pageNeed = overviewMissingModules(overviewModulesForPage(r));
   if (pageNeed.length) {
     const nm = navModel(r);
@@ -567,7 +673,6 @@ function render(how, _kpiMemo = null) {
   if (prevRKey && RKEY !== prevRKey) tlResetView();     // 切换主页面路由时复位时间线拖拽偏移，开关抽屉不触发（#1118）
   if (r.kind === "hosts") LAST_HOSTS_TAB = r.tab || "all";
   if (how === true && PROJ_POP) PROJ_POP = false;
-  if (r.kind !== "log" && POP?.k?.startsWith("menu:fm:lg:")) popClose();
   accLeave(r);
   standaloneLeave(r);
   clearNewWizIfLeaving(!drwNeed.length && canOpenDrawer(r, getKpi) ? r.drw : null);
@@ -627,7 +732,26 @@ function render(how, _kpiMemo = null) {
   }
   syncFrameActive(null);
   FRAME = null; frameFit(); view.hidden = false; setFramesVisible(frames, false); TLH = null;
-  const html = standbyBar() + lanBar() + (r.kind === "home" || r.kind === "hosts" ? sessionBar() : "") + (r.kind === "hosts" ? hostsPage() : r.kind === "host" ? hostPage(r.id) : r.kind === "pool" ? poolPage() : r.kind === "colab" ? colabPage(colab) : r.kind === "disk" ? diskPage(r) : r.kind === "people" ? peoplePage() : r.kind === "log" ? logPage(r.f)
+  if (r.kind === "log") {
+    const bannersHtml = standbyBar() + lanBar();
+    if (LIVE && window.__LABMON_V2__?.mountLog) {
+      mountOrUpdateLogIsland(r, view, bannersHtml);
+      drawer(r, getKpi);
+      if (FFOCUS) { const el = document.getElementById(FFOCUS); el?.focus({preventScroll: true}); FFOCUS = null; }
+      tipCheck();
+      fitPops();
+      return;
+    }
+    const bodyHtml = LIVE ? lazyWaitHtml(["v2-log"], how) : `<div class="card"><div class="empty">${esc(t("member.home_log_need_serve"))}</div></div>`;
+    const html = bannersHtml + bodyHtml;
+    if (how === true || !LAST) { view.innerHTML = LAST = html; pageScroller().scrollTop = 0; }
+    else if (html !== LAST) { morphHtml(view, html); LAST = html; }
+    drawer(r, getKpi);
+    tipCheck();
+    fitPops();
+    return;
+  }
+  const html = standbyBar() + lanBar() + (r.kind === "home" || r.kind === "hosts" ? sessionBar() : "") + (r.kind === "hosts" ? hostsPage() : r.kind === "host" ? hostPage(r.id) : r.kind === "pool" ? poolPage() : r.kind === "colab" ? colabPage(colab) : r.kind === "disk" ? diskPage(r) : r.kind === "people" ? peoplePage()
     : r.kind === "me" ? `<div class="account-content">${mePage(r.tab, r)}</div>` : home({}, getKpi));
   if (how === true || !LAST) {                          // 换了页：整块换、滚回顶上
     view.innerHTML = LAST = html;
@@ -635,7 +759,6 @@ function render(how, _kpiMemo = null) {
   } else if (html !== LAST) {                           // 同一页内容变了：只改变了的节点（#601），滚动位置、焦点、展开的都不动
     morphHtml(view, html); LAST = html;
   }
-  if (r.kind === "log") logSync(r.f);                  // 记录页的列表归它自己按天局部更新（#604）
   drawer(r, getKpi);
   if (FFOCUS) { const el = document.getElementById(FFOCUS); el?.focus({preventScroll: true}); if (el?.type === "search") el.selectionStart = el.selectionEnd = el.value.length; FFOCUS = null; }
   if (FSCROLL) { const el = document.getElementById(FSCROLL); FSCROLL = null; el?.scrollIntoView({block: "nearest"}); }      // 不用平滑滚动：预览回来再重画会把它打断
@@ -909,7 +1032,6 @@ const FIN = {fwnew: ["W", "newp"], fwgpus: ["W", "gpus"], fpname: ["P", "name"],
 const finOf = f => ({W: FWIZ, P: ["pdef", "pedit"].includes(POP?.k) ? POP.draft : (typeof FPED !== "undefined" ? FPED : null), K: FDK})[f[0]];     // 输入框的值记在哪个状态里
 document.addEventListener("input", e => {               // 输入框的值先记下：重画后照样填回去
   const id = e.target.id, f = FIN[id], o = f && finOf(f);
-  if (id === "lgq") { LGQ = e.target.value; clearTimeout(LGT); LGT = setTimeout(() => logSet({q: LGQ.trim()}), 300); }    // 边打边筛：停手 0.3 秒再取
   if (id === "arch-q" || "archq" in (e.target.dataset || {})) return archInput(e.target);
   if (id === "otherp-q" || "otherpq" in (e.target.dataset || {})) return otherProjsInput(e.target);
   if (e.target.dataset?.maintf === "reason" && typeof maintInput === "function") return maintInput(e.target);
@@ -1106,8 +1228,6 @@ document.addEventListener("keydown", e => {
   if (e.key === "Escape" && typeof STG_CLEAN_DRAFT !== "undefined" && STG_CLEAN_DRAFT && !STG_CLEAN_DRAFT.busy) { e.preventDefault(); STG_CLEAN_DRAFT = null; return render(false); }
   if (e.key === "Escape" && PROJ_POP) { e.preventDefault(); PROJ_POP = false; return drawNav(); }
   if (e.key === "Escape" && MORE) { e.preventDefault(); MORE = false; MORE_EDIT = false; MORE_ERR = ""; return drawNav(); }
-  if (e.key === "Enter" && e.target.id === "lgq") { e.preventDefault(); return logSet({q: e.target.value.trim()}); }
-  if (e.key === "Escape" && e.target.id === "lgq" && e.target.value) { e.preventDefault(); LGQ = ""; return logSet({q: ""}); }
   if (e.key === "Escape" && e.target.id === "arch-q" && e.target.value) { e.preventDefault(); return archAct("clear", {}); }
   if (e.key === "Enter" && e.target.id === "fwnew" && FWIZ) { e.preventDefault(); return fopAct("wiznew"); }
   if (e.key === "Enter" && e.target.id === "fwgpus" && FWIZ) { e.preventDefault(); return /^\d+$/.test(e.target.value.trim()) && Number(e.target.value.trim()) >= 1 ? wizPreview() : render(false); }
@@ -1267,26 +1387,8 @@ document.addEventListener("click", e => {
   if (fmo) {
     if (fmo.disabled) return;
     const key = fmo.dataset.fmopt || "", val = fmo.dataset.fmval ?? "";
-    const trig = POP?.trigger || filterMenuDomId(key), prevHash = location.hash;
+    const trig = POP?.trigger || filterMenuDomId(key);
     popClose();
-    if (key.startsWith("lg:")) {
-      const dim = key.slice(3);
-      if (dim === "cat") {
-        const ch = {cat: val};
-        if (val !== "report") ch.pending = "";
-        if (val === "notify") { ch.host = ""; ch.who = ""; }
-        else { ch.to = ""; ch.ncat = ""; ch.nres = ""; }
-        logSet(ch);
-      } else {
-        logSet({[dim]: val});
-      }
-      // 点击当前已选项时地址不变（onRoute 会早退），显式重绘以移除浮层 DOM 并回焦触发按钮（#1162）
-      if (location.hash === prevHash) {
-        FFOCUS = trig;
-        render("keep");
-      }
-      return;
-    }
     if (key.startsWith("qn:grp:")) {
       FFOCUS = trig;
       return qnAct("grp:" + val, key.slice(7));
@@ -1347,27 +1449,6 @@ document.addEventListener("click", e => {
     }
     FFOCUS = trig;
     return render("keep");
-  }
-  const lg = e.target.closest?.("button[data-lg]");
-  if (lg) {                                      // 记录页：切换时间窗、视图、去掉一个筛选、全部清除、加载更早
-    if (lg.disabled) return;
-    const k = lg.dataset.lg;
-    if (k === "days") return logSet({days: lg.dataset.v || ""});
-    if (k === "scope") return logSet({scope: lg.dataset.v === "all" ? "all" : ""});
-    if (k === "view") return logSet({view: lg.dataset.v});
-    if (k === "pending") return logSet({pending: lg.dataset.v || ""});
-    if (k === "nres") return logSet({nres: lg.dataset.v || ""});
-    if (k === "rm") {
-      const rmK = lg.dataset.k;
-      return logSet(rmK === "cat" ? {cat: "", to: "", ncat: "", nres: ""} : {[rmK]: ""});
-    }
-    if (k === "clear") {
-      LGQ = null; if (POP?.k?.startsWith("menu:fm:lg:")) popClose();
-      const cur = route().f || {}, eff = logEffView(cur);
-      return nav(eff && eff !== "key" ? logHref({view: eff}) : "#/log");
-    }
-    if (k === "more" && LOG?.rows?.length && !LOG.busy) { lg.disabled = true; return logLoad(route().f, "old"); }
-    return;
   }
   const dks = e.target.closest?.("[data-dksort]");
   if (dks) {
@@ -1490,9 +1571,9 @@ document.addEventListener("click", e => {
   const rx = e.target.closest?.("[data-rexp]");
   if (rx) { const k = rx.dataset.rexp; REXP.has(k) ? REXP.delete(k) : REXP.add(k); return render("keep"); }     // 合并的记录：展开、收起
   const rf = e.target.closest?.("[data-rf]");
-  if (rf) return route().kind === "log" ? logSet({host: rf.dataset.rf}) : nav(logHref({host: rf.dataset.rf}));   // 记录里的服务器小签：只看它的
+  if (rf && route().kind !== "log") return nav(logHref({host: rf.dataset.rf}));   // 非记录页里的服务器小签：跳去记录页看它的
   const rto = e.target.closest?.("[data-rto]");
-  if (rto) return route().kind === "log" ? logSet({view: "", cat: "notify", to: rto.dataset.rto, host: "", who: ""}) : nav(logHref({cat: "notify", to: rto.dataset.rto}));   // 推送记录里的目标成员小签：只看发给这人的
+  if (rto && route().kind !== "log") return nav(logHref({cat: "notify", to: rto.dataset.rto}));   // 非记录页推送目标小签
   const dn = e.target.closest?.("[data-dnav]");
   if (dn) return stepDrw(+dn.dataset.dnav);
   const rt = e.target.closest?.("[data-rtab]");
@@ -1946,11 +2027,10 @@ langBind((pref, eff, opts) => {
         if (k.startsWith("log:") || k.startsWith("logc:")) delete ETAGS[k];
       }
     }
-    const cur = route();
-    if (cur.kind === "log" && typeof logLoad === "function" && typeof LOG !== "undefined" && LOG) {
-      logLoad(cur.f || {}, "");
-    }
+    if (V2_ACTIVE?.handle.onLangChange) V2_ACTIVE.handle.onLangChange(eff, true);
     poll();
+  } else if (V2_ACTIVE?.handle.onLangChange) {
+    V2_ACTIVE.handle.onLangChange(eff, false);
   }
   render(false);
   if (typeof helpRefreshMountedIntros === "function") helpRefreshMountedIntros(eff);

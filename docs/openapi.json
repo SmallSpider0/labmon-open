@@ -1,14 +1,14 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "labmon 看板只读接口",
+    "title": "labmon 看板接口",
     "version": "1.0.0"
   },
   "x-coverage": {
     "frozenRoutes": 196,
-    "full": 2,
+    "full": 3,
     "projection": 1,
-    "unmigrated": 193
+    "unmigrated": 192
   },
   "security": [
     {
@@ -581,6 +581,185 @@
                 "schema": {
                   "$ref": "#/components/schemas/OverviewUnavailable"
                 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/report/triage": {
+      "post": {
+        "operationId": "api_report_triage",
+        "description": "管理员在主节点标记报告处置状态。任一编号不存在时整批不写入。",
+        "x-coverage": "full",
+        "x-route": {
+          "handler": "_api_report_triage",
+          "scope": "reports",
+          "admin": true,
+          "lan": false,
+          "own": null,
+          "ops": false
+        },
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReportTriageResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "请求体或长度不合法",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或凭据失效",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "权限或入口检查未通过",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "找不到问题报告",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "当前为备用节点",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Standby"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ApiError"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "请求须使用 application/json",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "客户端低于最低版本",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientOutdated"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReportTriageReq"
               }
             }
           }
@@ -2053,6 +2232,174 @@
           {
             "$ref": "#/components/schemas/MissingSnapshot"
           }
+        ]
+      },
+      "ReportTriageSingle": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/ReportStatus"
+          },
+          "note": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "空串或 null 表示无说明，非空时不能全为空白。",
+            "maxLength": 200,
+            "pattern": "^(?![\\s\\S]*[\\u0000-\\u001f\\ud800-\\udfff])",
+            "not": {
+              "type": "string",
+              "pattern": "^\\s+$"
+            }
+          },
+          "issue": {
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "关联单号，须用整数写法。",
+            "minimum": 1,
+            "maximum": 10000000
+          },
+          "report_id": {
+            "type": "string",
+            "description": "去首尾空白前最多 80 字，不能全为空白。",
+            "minLength": 1,
+            "maxLength": 80,
+            "pattern": "^(?![\\s\\S]*[\\u0000-\\u001f\\ud800-\\udfff])",
+            "not": {
+              "pattern": "^\\s*$"
+            }
+          },
+          "report_ids": {
+            "type": "null"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "status",
+          "report_id"
+        ]
+      },
+      "ReportTriageBatch": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/ReportStatus"
+          },
+          "note": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "空串或 null 表示无说明，非空时不能全为空白。",
+            "maxLength": 200,
+            "pattern": "^(?![\\s\\S]*[\\u0000-\\u001f\\ud800-\\udfff])",
+            "not": {
+              "type": "string",
+              "pattern": "^\\s+$"
+            }
+          },
+          "issue": {
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "关联单号，须用整数写法。",
+            "minimum": 1,
+            "maximum": 10000000
+          },
+          "report_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "description": "不能含空字符，去首尾空白后为 1 到 80 字。",
+              "pattern": "^(?![\\s\\S]*\\u0000)\\s*\\S(?:[\\s\\S]{0,78}\\S)?\\s*$"
+            },
+            "description": "优先于 report_id，按去重前的数量校验。",
+            "minItems": 1,
+            "maxItems": 200
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "status",
+          "report_ids"
+        ]
+      },
+      "ReportTriageReq": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/ReportTriageSingle"
+          },
+          {
+            "$ref": "#/components/schemas/ReportTriageBatch"
+          }
+        ]
+      },
+      "ReportTriageResp": {
+        "type": "object",
+        "properties": {
+          "rc": {
+            "type": "integer",
+            "const": 0
+          },
+          "out": {
+            "type": "string"
+          },
+          "report_id": {
+            "type": "string",
+            "description": "已去首尾空白的报告编号。",
+            "minLength": 1,
+            "maxLength": 80,
+            "pattern": "^(?![\\s\\S]*\\u0000)\\S(?:[\\s\\S]*\\S)?$"
+          },
+          "report_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "description": "已去首尾空白的报告编号。",
+              "minLength": 1,
+              "maxLength": 80,
+              "pattern": "^(?![\\s\\S]*\\u0000)\\S(?:[\\s\\S]*\\S)?$"
+            },
+            "description": "按首次出现顺序去重，首项为 report_id。",
+            "minItems": 1,
+            "uniqueItems": true,
+            "maxItems": 200
+          },
+          "triage": {
+            "$ref": "#/components/schemas/ReportTriage"
+          },
+          "reports_summary": {
+            "$ref": "#/components/schemas/ReportsSummary"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "rc",
+          "out",
+          "report_id",
+          "report_ids",
+          "triage",
+          "reports_summary"
         ]
       },
       "RecordBase": {

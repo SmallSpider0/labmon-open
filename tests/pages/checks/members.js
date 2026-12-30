@@ -117,11 +117,5 @@ module.exports = function register(ctx) {
     ok(run(A, 'acctPerson("ALICE", {users: [{name: "alice", fleet_person: "甲"}]})') === "甲", "项目归属按小写匹配账号");
     const rows = run(A, 'colabWeightRows({form: {weights: {alice: "3"}}, activeMembers: ["ALICE"]}, {}, "boss").rows');
     ok(rows.find(r => r.user === "ALICE")?.weight === 3, "Colab 成员权重按小写键读取：" + JSON.stringify(rows));
-    run(A, 'D.accounts = [{name: "alice", person: "甲", role: "user"}]');
-    page(A, "#/log?cat=notify&to=ALICE");
-    run(A, 'POP = {k: "menu:fm:lg:to", id: ""}; render(false)');
-    const log = el(A, "top").innerHTML + el(A, "view").innerHTML;
-    has(log, "alice（甲）");
-    ok(!/>ALICE</.test(log), "大小写变体不应形成重复的成员筛选项");
   });
 };

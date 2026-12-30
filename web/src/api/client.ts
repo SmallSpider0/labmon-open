@@ -7,6 +7,8 @@ import type {
   OverviewUnavailable,
   RecordsParams,
   RecordsResp,
+  ReportTriageReq,
+  ReportTriageResp,
   ScopeParams,
   Standby,
 } from "../../../labmon/types/api.generated";
@@ -16,7 +18,7 @@ export type ApiOkResult<T> =
   | { ok: true; status: 304; etag?: string };
 
 export type ApiErrResult<E> =
-  | { ok: false; status: 0; error: string; network: true }
+  | { ok: false; status: 0; error: string; network: true; aborted?: true }
   | { ok: false; status: number; error: string; body?: E };
 
 export type ApiResult<T, E = ApiError> = ApiOkResult<T> | ApiErrResult<E>;
@@ -32,19 +34,16 @@ export interface ConditionalRequestInit {
   signal?: AbortSignal;
 }
 
-function appendParam(search: URLSearchParams, key: string, value: string | number | undefined): void {
-  if (value === undefined || value === "") return;
-  search.set(key, String(value));
-}
+const appendParam = (s: URLSearchParams, k: string, v: string | number | undefined) => {
+  if (v !== undefined && v !== "") s.set(k, String(v));
+};
 
 export function buildQueryString(params?: Readonly<Record<string, string | number | undefined>>): string {
   if (!params) return "";
   const search = new URLSearchParams();
-  for (const [key, value] of Object.entries(params)) {
-    appendParam(search, key, value);
-  }
-  const encoded = search.toString();
-  return encoded ? `?${encoded}` : "";
+  for (const [k, v] of Object.entries(params)) appendParam(search, k, v);
+  const enc = search.toString();
+  return enc ? `?${enc}` : "";
 }
 
 export function buildRecordsQuery(params?: RecordsParams): string {
@@ -64,27 +63,46 @@ function errorMessageOf(body: unknown, status: number): string {
   return `HTTP ${status}`;
 }
 
+function isAbortError(err: unknown): boolean {
+  return typeof err === "object" && err !== null && "name" in err && (err as { name?: unknown }).name === "AbortError";
+}
+
 async function requestJson<T, E = ApiError>(
   fetchFn: typeof fetch,
   url: string,
-  cache: RequestCache,
-  init: ConditionalRequestInit | undefined,
+  req: {
+    method: "GET" | "POST";
+    cache: RequestCache;
+    etag?: string;
+    body?: unknown;
+    signal?: AbortSignal;
+  },
   onUnauthorized: (() => void) | undefined,
 ): Promise<ApiResult<T, E>> {
   const headers: Record<string, string> = {};
-  if (init?.etag) headers["If-None-Match"] = init.etag;
+  if (req.etag) headers["If-None-Match"] = req.etag;
+  if (req.method === "POST") headers["Content-Type"] = "application/json";
+  const hasHeaders = Object.keys(headers).length > 0;
   let resp: Response;
   try {
     resp = await fetchFn(url, {
-      method: "GET",
-      cache,
+      method: req.method,
+      cache: req.cache,
       credentials: "same-origin",
-      headers: init?.etag ? headers : undefined,
-      signal: init?.signal,
+      headers: hasHeaders ? headers : undefined,
+      body: req.method === "POST" ? JSON.stringify(req.body ?? {}) : undefined,
+      signal: req.signal,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    return { ok: false, status: 0, error: msg || "network error", network: true };
+    const failed: ApiErrResult<E> = {
+      ok: false,
+      status: 0,
+      error: msg || "network error",
+      network: true,
+    };
+    if (isAbortError(err)) failed.aborted = true;
+    return failed;
   }
   const etag = resp.headers?.get("etag") ?? undefined;
   if (resp.status === 304) {
@@ -117,15 +135,75 @@ async function requestJson<T, E = ApiError>(
     : { ok: true, status: 200, data: body as T };
 }
 
+export function getRecordsRequest(
+  fetchFn: typeof fetch,
+  baseUrl: string,
+  params: RecordsParams | undefined,
+  init: ConditionalRequestInit | undefined,
+  onUnauthorized?: () => void,
+): Promise<ApiResult<RecordsResp, ApiError | ClientOutdated>> {
+  const url = resolveUrl(baseUrl, "records.json", buildRecordsQuery(params));
+  return requestJson<RecordsResp, ApiError | ClientOutdated>(
+    fetchFn,
+    url,
+    { method: "GET", cache: "no-cache", etag: init?.etag, signal: init?.signal },
+    onUnauthorized,
+  );
+}
+
+export function postReportTriageRequest(
+  fetchFn: typeof fetch,
+  baseUrl: string,
+  body: ReportTriageReq,
+  init?: { signal?: AbortSignal },
+  onUnauthorized?: () => void,
+): Promise<ApiResult<ReportTriageResp, ApiError | Standby | ClientOutdated>> {
+  const url = resolveUrl(baseUrl, "api/report/triage", "");
+  return requestJson<ReportTriageResp, ApiError | Standby | ClientOutdated>(
+    fetchFn,
+    url,
+    { method: "POST", cache: "no-store", body, signal: init?.signal },
+    onUnauthorized,
+  );
+}
+
+export function createRecordsApiClient(options: ApiClientOptions = {}) {
+  const baseUrl = options.baseUrl ?? "";
+  const fetchFn = options.fetch ?? globalThis.fetch;
+  const onUnauthorized = options.onUnauthorized;
+  return {
+    getRecords(
+      params?: RecordsParams,
+      init?: ConditionalRequestInit,
+    ): Promise<ApiResult<RecordsResp, ApiError | ClientOutdated>> {
+      return getRecordsRequest(fetchFn, baseUrl, params, init, onUnauthorized);
+    },
+    postReportTriage(
+      body: ReportTriageReq,
+      init?: { signal?: AbortSignal },
+    ): Promise<ApiResult<ReportTriageResp, ApiError | Standby | ClientOutdated>> {
+      return postReportTriageRequest(fetchFn, baseUrl, body, init, onUnauthorized);
+    },
+  };
+}
+
 export function createApiClient(options: ApiClientOptions = {}) {
   const baseUrl = options.baseUrl ?? "";
   const fetchFn = options.fetch ?? globalThis.fetch;
   const onUnauthorized = options.onUnauthorized;
 
   return {
-    getMe(params?: MeParams, init?: { signal?: AbortSignal }): Promise<ApiResult<MeResp, ApiError | ClientOutdated | Standby>> {
+    getMe(
+      params?: MeParams,
+      init?: { signal?: AbortSignal },
+    ): Promise<ApiResult<MeResp, ApiError | ClientOutdated | Standby>> {
       const url = resolveUrl(baseUrl, "api/me", buildQueryString(params));
-      return requestJson<MeResp, ApiError | ClientOutdated | Standby>(fetchFn, url, "no-store", init, onUnauthorized);
+      return requestJson<MeResp, ApiError | ClientOutdated | Standby>(
+        fetchFn,
+        url,
+        { method: "GET", cache: "no-store", signal: init?.signal },
+        onUnauthorized,
+      );
     },
     getOverview(
       params?: ScopeParams,
@@ -135,17 +213,13 @@ export function createApiClient(options: ApiClientOptions = {}) {
       return requestJson<OverviewSnap, ApiError | ClientOutdated | OverviewUnavailable>(
         fetchFn,
         url,
-        "no-cache",
-        init,
+        { method: "GET", cache: "no-cache", etag: init?.etag, signal: init?.signal },
         onUnauthorized,
       );
     },
-    getRecords(
-      params?: RecordsParams,
-      init?: ConditionalRequestInit,
-    ): Promise<ApiResult<RecordsResp, ApiError | ClientOutdated>> {
-      const url = resolveUrl(baseUrl, "records.json", buildRecordsQuery(params));
-      return requestJson<RecordsResp, ApiError | ClientOutdated>(fetchFn, url, "no-cache", init, onUnauthorized);
-    },
+    ...createRecordsApiClient({ baseUrl, fetch: fetchFn, onUnauthorized }),
   };
 }
+
+export type RecordsApiClient = ReturnType<typeof createRecordsApiClient>;
+export type ApiClient = ReturnType<typeof createApiClient>;
