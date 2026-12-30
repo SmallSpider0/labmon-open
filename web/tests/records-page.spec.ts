@@ -810,4 +810,54 @@ describe("RecordsPage migrated ledger cases", () => {
       (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView = origScroll;
     }
   });
+
+  it("375px 窄屏直进 #/records/reports 时 Teleport 与角标到位后将激活标签滚入可视区", async () => {
+    const tabsEl = document.getElementById("v2-log-tabs")!;
+    Object.defineProperty(tabsEl, "clientWidth", { configurable: true, value: 375 });
+    Object.defineProperty(tabsEl, "scrollWidth", { configurable: true, value: 640 });
+    tabsEl.scrollLeft = 0;
+    tabsEl.getBoundingClientRect = () => ({ left: 0, right: 375, top: 0, bottom: 36, width: 375, height: 36, x: 0, y: 0, toJSON: () => ({}) });
+
+    const origRect = HTMLElement.prototype.getBoundingClientRect;
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCaf = globalThis.cancelAnimationFrame;
+    const rafQueue: FrameRequestCallback[] = [];
+    globalThis.requestAnimationFrame = (cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    };
+    globalThis.cancelAnimationFrame = () => {};
+    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      if (this === tabsEl) return { left: 0, right: 375, top: 0, bottom: 36, width: 375, height: 36, x: 0, y: 0, toJSON: () => ({}) };
+      if (this.classList.contains("ftab") && this.classList.contains("on")) {
+        const left = 430 - tabsEl.scrollLeft;
+        return { left, right: left + 100, top: 0, bottom: 36, width: 100, height: 36, x: left, y: 0, toJSON: () => ({}) };
+      }
+      return origRect.call(this);
+    };
+    try {
+      const bridge = makeBridge("zh-CN", async (u) => String(u).includes("cats_only=1")
+        ? mkJson({ view: "report", cats: { report: 3 }, views: { key: 120, alerts: 40, ops: 18, report: 3, all: 220 } })
+        : mkJson({ view: "report", rows: [], more: false, cats: null, views: null }));
+      const w = mount(RecordsPage, {
+        attachTo: document.body,
+        props: { lang: "zh-CN", filter: { view: "report" }, context: makeContext(), bridge },
+      });
+      await flushPromises();
+      await nextTick();
+      while (rafQueue.length) {
+        const cb = rafQueue.shift()!;
+        cb(16);
+      }
+      const active = tabsEl.querySelector(".ftab.on") as HTMLElement;
+      expect(active).toBeTruthy();
+      expect(tabsEl.scrollLeft).toBeGreaterThanOrEqual(430 + 100 - 375 + 8);
+      expect(tabsEl.scrollLeft).toBeLessThanOrEqual(640 - 375);
+      w.unmount();
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = origRect;
+      globalThis.requestAnimationFrame = origRaf;
+      globalThis.cancelAnimationFrame = origCaf;
+    }
+  });
 });

@@ -239,18 +239,23 @@ class WebAssetsTest(SmallTest):
                 self.assertTrue(line.startswith(f"window.__LABMON_{key}__ = ") and line.endswith(";"))
             self.assertEqual(lines[-1], f'window.__LABMON_BOOT_LANG__ = "{lang}";')
             lazy = json.loads(lines[1].split(" = ")[1][:-1])
+            self.assertEqual(list(lazy.keys())[-len(web._V2_ISLAND_MODULES):], list(web._V2_ISLAND_MODULES))
             island = lazy["v2-log"]
+            runtime = lazy["v2-runtime"]
+            self.assertRegex(runtime, r"^assets/v2-runtime\.[0-9a-f]{12}\.js$")
             self.assertRegex(island, r"^assets/v2-log\.[0-9a-f]{12}\.js$")
+            self.assertIn(runtime.removeprefix("assets/"), pages.static_assets())
             self.assertIn(island.removeprefix("assets/"), pages.static_assets())
             boots = json.loads(lines[2].split(" = ")[1][:-1])
             self.assertEqual(boots, re.findall(r'<link rel="preload" as="script" href="([^"]+)">', head))
             self.assertEqual([x.split(".")[0] for x in boots], ["assets/common", "assets/ov-core", "assets/ov-home", "assets/ov-app"])
         with mock.patch.object(pages, "_attach_offline_storage", side_effect=lambda d, now: d):
             offline = pages.render_offline("overview.html", data)
-        self.assertNotIn(island, offline)
-        self.assertNotIn((pages.HERE / "web_dist/v2-log.js").read_text(encoding="utf-8"), offline)
-        self.assertNotIn("v2-log", pages.render_login({}))
-        self.assertNotIn("v2-log", pages.online_shell("page.html", asset_prefix="assets/"))
+        for mod in web._V2_ISLAND_MODULES:
+            self.assertNotIn(lazy[mod], offline)
+            self.assertNotIn((pages.HERE / f"web_dist/{mod}.js").read_text(encoding="utf-8"), offline)
+            self.assertNotIn(mod, pages.render_login({}))
+            self.assertNotIn(mod, pages.online_shell("page.html", asset_prefix="assets/"))
         raw, = re.findall(r'<script id="labmon-offline-data" type="application/json">(.*?)</script>', offline, re.S)
         self.assertEqual(json.loads(raw), data)
         self.assertNotIn("<", raw)

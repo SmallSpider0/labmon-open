@@ -140,7 +140,7 @@ async function main() {
       const miss = run(O, "overviewMissingModules(overviewModulesForRoute(route())).length");
       if (miss) throw new Error(`${r} 仍有 ${miss} 个懒加载模块未就位`);
       const g = id => O.document.getElementById(id).innerHTML;
-      const top = g("top"), view = g("view"), tabs = r === "#/log" ? g("v2-log-tabs") : "", drw = run(O, 'DKEY ? document.getElementById("drwp").innerHTML : ""');
+      const top = g("top"), view = g("view"), tabs = r === "#/log" ? g("v2-log-tabs") : r === "#/disk" ? g("v2-disk-tabs") : "", drw = run(O, 'DKEY ? document.getElementById("drwp").innerHTML : ""');
       if (r !== "#/") {
         if (/<div class="card empty">加载中[….]*(?:\s*<button[^>]*data-ov-retry=|<\/div>)/.test(view) || top.includes('<span class="sm mut">加载中…</span>')) {
           throw new Error(`${r} 仍渲染懒加载占位符`);

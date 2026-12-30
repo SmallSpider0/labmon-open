@@ -969,26 +969,9 @@ function mergeDrawer(sub) {
       ${dSec(esc(t("admin.fleet_merge_sec_check")), mergeChecksHtml(M, gate))}</div>
     <footer class="dft">${foot}${fErr()}</footer>`;
 }
-// 人员：名单里一人一张小卡（看板账号、占着的服务器、近 30 天用量）；点卡片打开这人的详情抽屉，分配一台、改设置都在抽屉里（#15：卡上不放没文字的图标）
+// 人员设置来源标签（向导与人员抽屉共用）；列表视图已迁至 web/src/pages/people/。
 const SRCN_KEY = {job: "admin.fops_src_job", default: "admin.fops_src_default", manual: "admin.fops_src_manual", roster: "admin.fops_src_roster"};
 const srcnText = k => (SRCN_KEY[k] ? t(SRCN_KEY[k]) : "");
-const imgTag = img => { const last = String(img || "").split("/").pop(); return last.split(":")[1] || last; };
-function peopleTab() {
-  const L = directoryUsers(), people = directoryPeople(L);
-  const o = fops(), ppl = o.people || {}, hs = Object.fromEntries((D.fleet?.holders || []).map(h => [h.holder, h])), d = o.defaults || {};
-  const current = [...new Set([...peopleOrder(), ...(L?.people || [])])];
-  const gone = Object.keys(hs).filter(n => !current.includes(n)).sort(byName);
-  const missing = L?.users.filter(u => !people.has(u.fleet_person)) || [];
-  const err = ACC.loadError.users || L?.people_error;
-  const feedback = accErr(err);
-  const repair = missing.length ? `<p class="sm mut">${esc(t("admin.acct_people_missing", {names: missing.map(u => u.fleet_person_error || u.name).join(fopsListSep())}))}</p>` : "";
-  const add = D.fleet && !D.fleet.error && canOps() ? `<button class="fc add" data-fop="padd"><span class="plus">+</span><b>${esc(t("admin.acct_people_add"))}</b><span class="sm mut">${esc(t("admin.acct_people_add_sub"))}</span></button>` : "";
-  const def = `<div class="pdef sm"><span class="mut">${esc(t("admin.acct_people_default"))}</span><span ${tip(d.image || "")}>${esc(t("admin.fops_col_image"))} <b>${esc(imgTag(d.image) || "—")}</b></span><span>${esc(t("admin.fops_col_run_cmd"))} <code>${esc(d.run_cmd || "—")}</code></span>
-      ${canOps() ? personSettingsPop("pdef", "", "default", t("admin.acct_people_edit_default"), "btn mini-btn") : ""}</div>`;
-  return `<div class="card"><div class="chd wrap"><b>${esc(t("common.nav_people_short"))}</b>${helpTip("usage_scopes")}<span class="sm mut">${esc(t("admin.acct_people_sub"))}</span></div>
-    ${D.fleet && !D.fleet.error ? def : ""}${feedback}${repair}<div class="fwall people-grid">${current.map(n => personCard(n, ppl[n], hs[n], directoryAccount(n, L))).join("")}${add}</div>
-    ${gone.length ? `<div class="pmore sm"><span class="mut">${esc(t("admin.acct_people_gone"))}</span>${gone.map(n => `<a class="slc" href="${esc(DH.person(n))}" data-drw="${esc(DH.person(n))}" ${tip(t("admin.acct_people_gone_tip", {servers: hs[n].servers.join(fopsListSep()), hours: hs[n].hours}))}>${esc(n)}</a>`).join("")}</div>` : ""}</div>`;
-}
 // 人员统计里的状态：服务器的五种，加上主人那边借给别人的时段“借出”（斜纹，算进时间占比，不算进利用率）
 const PKS = ["job", "unknown", "keepalive", "idle", "down", "lent"];
 const PSN = {
@@ -1003,35 +986,101 @@ const PSC = {...FSC, lent: "color-mix(in srgb, var(--accent) 40%, var(--muted))"
 // 借来、借出的明细（悬停用）：借 DANA 的 15151 58 小时 / 借给 ALICE 58 小时（15151）
 const portOf = id => { const x = srvById(id); return x ? (x.mine ? x.id : x.port) : id; };
 const lendLines = h => [...(h.borrowed || []).map(b => t("admin.acct_lend_borrowed", {from: b.from, port: portOf(b.id), h: b.h})), ...(h.lent || []).map(b => t("admin.acct_lend_lent", {to: b.to, h: b.h, port: portOf(b.id)}))];
-// 人员卡的近 30 天占比条与实验占比
-function useBar(h) {
-  const f = h.frac, ks = PKS.filter(k => k in f);
-  return `<div class="usage-track" ${tip(`${t("admin.acct_use_tip_head", {hours: h.hours})}\n` + ks.filter(k => f[k]).map(k => t("admin.acct_use_item_pct", {state: PSN[k], h: h.h[k], pct: fpct(f[k])})).join("\n") + `\n${t("admin.acct_use_shareable", {h: h.share_h})}` + lendLines(h).map(l => "\n" + l).join(""))}>
-    ${fbar(ks.map(k => [f[k], PSC[k], t("admin.acct_use_item_pct", {state: PSN[k], h: h.h[k], pct: fpct(f[k])}), k === "lent" ? "hatch" : ""]), 1)}</div>
-    <div class="sm mut usage-caption">${esc(t("admin.acct_use_cap_job", {pct: fpct(f.job ?? 0)}))}</div>`;
-}
-const slotChip = id => { const x = srvById(id), h = DH.srv(id);
-  const stTxt = x ? (x.state ? (x.state === "down" ? t("admin.fops_state_down") : fsnText(x.state)) : t("admin.fops_not_probed")) : "";
-  return x ? `<a class="slc" href="${esc(h)}" data-drw="${esc(h)}" ${tip(`${fName(x)}${langResolved() === "en" ? ": " : "："}${stTxt}\n${x.pool || ""}`)}>
-    <span class="cdot" style="background:${fDot(x)}"></span><span class="server-caption">${esc(x.mine ? x.id : x.port)} · ${fKind(x)}</span></a>` : `<span class="slc"><span class="server-caption">${esc(id)}</span></span>`; };
 // 这人正借着的服务器：虚线框小签「借 DANA · 15151」，点开那台的抽屉
 const borrowChips = n => (D.fleet?.servers || []).filter(x => borrowOf(x) && x.borrow.by === n).map(x => { const h = DH.srv(x.id);
   return `<a class="slc lent" href="${esc(h)}" data-drw="${esc(h)}" ${tip(t("admin.acct_borrow_chip_tip", {name: fName(x), who: n, until: x.borrow.until ? t("admin.acct_borrow_chip_until", {ts: ts(x.borrow.until)}) : ""}))}>
     <span class="cdot" style="background:${fDot(x)}"></span><span class="server-caption">${esc(t("admin.acct_borrow_chip_lbl", {holder: x.holder, port: x.port}))}</span></a>`; });
-function personCard(n, p, h, u) {
-  const d = route().drw, name = n || u.name;
-  const isMe = u ? u.name === ME?.name : n === ME?.fleet_person;
-  const href = DH.person(n);
-  const selected = d?.k === "person" && d.id === n;
-  const account = accountCardStatus(u, ACC.users?.roles, !!ACC.users);
-  const slots = n ? [...(p?.slots || []).map(slotChip), ...borrowChips(n)] : [];
-  const servers = `<span class="pk sm">${esc(t("admin.fops_col_servers"))}</span>` + (slots[0] || `<span class="sm mut">${esc(t("admin.acct_card_none"))}</span>`);
-  const more = slots.length > 1 ? `<span class="sm mut nw">${esc(t("admin.acct_card_more_slots", {n: slots.length - 1}))}</span>` : "";
-  const usage = h?.n ? useBar(h) : `<span class="sm mut usage-caption">${esc(t("admin.acct_card_no_usage"))}</span>`;
-  return `<div class="fc pc people-card${selected ? " sel" : ""}" data-drw="${esc(href)}" tabindex="0" role="button" aria-label="${esc(t("admin.acct_card_aria", {name}))}">
-    <div class="fc-hd">${pfav(name)}
-      <div class="fc-t"><span class="fc-n"><b ${tip(u && n && u.name !== n ? t("admin.acct_card_tip_acct", {name, acct: u.name}) : name)}>${esc(name)}</b>${isMe ? `<span class="chip">${esc(t("common.nav_me_short"))}</span>` : ""}</span></div>${icon("chev")}</div>${account}
-    <div class="slcs">${servers}${more}</div><div class="people-overview">${usage}${n ? personDiskLine(n) : ""}</div></div>`;
+// V2 #/people 岛桥接上下文（放在懒模块 ov-fleetops，避免膨胀首屏同步包）。
+function buildOverviewPeopleContext() {
+  const isAdmin = !!ME?.admin;
+  const F = D.fleet || null;
+  if (!LIVE || !isAdmin) {
+    return {
+      live: !!LIVE, isAdmin, canOps: false, hasFleet: !!F, fleetError: !!F?.error,
+      alertsHtml: "", opStripHtml: "", panelHtml: "", ferr: "", defaultImage: "", defaultRunCmd: "",
+      defaultPopHtml: "", feedbackHtml: "", missingNames: [], listSep: "", usageHelpHtml: "", cards: [], gone: [],
+    };
+  }
+  const r = route(), o = fops(), P = fPanel();
+  const isMergeOp = o.op?.kind === "merge" && !!P.h && !P.sid && !P.pool;
+  const ph = isMergeOp ? DH.merge() : P.h && (P.sid && srvById(P.sid) ? DH.srv(P.sid) : !P.sid && P.pool ? DH.new(P.pool) : null);
+  const alertsHtml = F ? fleetAlertBox(fleetAlerts(true, false), true, !F.error) : "";
+  const opStripHtml = F && !F.error && ph && !(r.drw && DH[r.drw.k](r.drw.id) === ph) && !(isMergeOp && r.drw?.k === "merge") ? opStrip(P, ph) : "";
+  const panelHtml = F && !F.error && P.h && !ph ? P.h : "";
+  const ferr = F && !F.error && FERR && !P.h && !r.drw ? FERR : "";
+  const L = directoryUsers(), people = directoryPeople(L);
+  const ppl = o.people || {}, hs = Object.fromEntries((F?.holders || []).map(h => [h.holder, h])), d = o.defaults || {};
+  const current = [...new Set([...peopleOrder(), ...(L?.people || [])])];
+  const goneNames = Object.keys(hs).filter(n => !current.includes(n)).sort(byName);
+  const missingNames = (L?.users || []).filter(u => !people.has(u.fleet_person)).map(u => u.fleet_person_error || u.name);
+  const dkK = diskDetailData();
+  const cards = current.map(n => {
+    const u = directoryAccount(n, L), p = ppl[n], h = hs[n], name = n || u.name;
+    const owned = (p?.slots || []).map(id => {
+      const x = srvById(id), href = DH.srv(id);
+      if (!x) return {id, href: "", dot: "var(--muted)", caption: id, tip: "", borrowed: false};
+      const stTxt = x.state ? (x.state === "down" ? t("admin.fops_state_down") : fsnText(x.state)) : t("admin.fops_not_probed");
+      return {id, href, dot: fDot(x), caption: `${x.mine ? x.id : x.port} · ${fKind(x)}`, tip: `${fName(x)}${langResolved() === "en" ? ": " : "："}${stTxt}\n${x.pool || ""}`, borrowed: false};
+    });
+    const borrowed = (F?.servers || []).filter(x => borrowOf(x) && x.borrow.by === n).map(x => ({
+      id: x.id, href: DH.srv(x.id), dot: fDot(x),
+      caption: t("admin.acct_borrow_chip_lbl", {holder: x.holder, port: x.port}),
+      tip: t("admin.acct_borrow_chip_tip", {name: fName(x), who: n, until: x.borrow.until ? t("admin.acct_borrow_chip_until", {ts: ts(x.borrow.until)}) : ""}),
+      borrowed: true,
+    }));
+    const usage = h?.n ? (() => {
+      const fr = h.frac || {}, ks = PKS.filter(k => k in fr);
+      const lends = lendLines(h);
+      const tipText = `${t("admin.acct_use_tip_head", {hours: h.hours})}\n` + ks.filter(k => fr[k]).map(k => t("admin.acct_use_item_pct", {state: PSN[k], h: h.h[k], pct: fpct(fr[k])})).join("\n") + `\n${t("admin.acct_use_shareable", {h: h.share_h})}` + lends.map(l => "\n" + l).join("");
+      return {
+        tip: tipText,
+        caption: t("admin.acct_use_cap_job", {pct: fpct(fr.job ?? 0)}),
+        barHtml: fbar(ks.map(k => [fr[k], PSC[k], t("admin.acct_use_item_pct", {state: PSN[k], h: h.h[k], pct: fpct(fr[k])}), k === "lent" ? "hatch" : ""]), 1),
+      };
+    })() : null;
+    const dk = n ? diskOf(n, dkK) : null;
+    const disk = dk && (dk.t0 != null || dk.pending > 0) ? {
+      tip: t("disk.person_disk_tip", {dirs: (dk.dirs || []).map(diskDirName).join(t("disk.list_sep")), pending: dk.pending ? t("disk.person_disk_pend", {count: dk.pending}) : ""}),
+      total: dk.t0 == null ? t("disk.pending_scan") : `${GB(dk.b)} GiB`,
+      over: !!dk.over,
+      heatHtml: dk.over ? "" : heatTag(diskHeat(dk, burstOf(n, dkK), dkK)),
+    } : null;
+    return {
+      name,
+      href: DH.person(n),
+      selected: r.drw?.k === "person" && r.drw.id === n,
+      isMe: u ? u.name === ME?.name : n === ME?.fleet_person,
+      avatarHtml: pfav(name),
+      nameTip: u && n && u.name !== n ? t("admin.acct_card_tip_acct", {name, acct: u.name}) : name,
+      accountHtml: accountCardStatus(u, ACC.users?.roles, !!ACC.users),
+      slots: n ? [...owned, ...borrowed] : [],
+      usage,
+      disk,
+    };
+  });
+  const gone = goneNames.map(n => ({
+    name: n,
+    href: DH.person(n),
+    tip: t("admin.acct_people_gone_tip", {servers: hs[n].servers.join(fopsListSep()), hours: hs[n].hours}),
+  }));
+  return {
+    live: !!LIVE, isAdmin, canOps: !!canOps(), hasFleet: !!F, fleetError: !!F?.error,
+    alertsHtml, opStripHtml, panelHtml, ferr, defaultImage: d.image || "", defaultRunCmd: d.run_cmd || "",
+    defaultPopHtml: F && !F.error && canOps() ? personSettingsPop("pdef", "", "default", t("admin.acct_people_edit_default"), "btn mini-btn") : "",
+    feedbackHtml: accErr(ACC.loadError.users || L?.people_error),
+    missingNames, listSep: fopsListSep(), usageHelpHtml: helpTip("usage_scopes"), cards, gone,
+  };
+}
+function buildOverviewPeopleBridge() {
+  return {
+    t: (k, p) => t(k, p),
+    lang: () => langResolved(),
+    nav: href => nav(href),
+    iconSvg: name => icon(name),
+    syncTopHeight: () => syncTopHeight(),
+    morphHtml: (el, html) => morphHtml(el, html),
+    onFlush: () => flushV2FocusAndPops("people"),
+  };
 }
 let PER = {};               // 人员抽屉的近 30 天明细（打开时取，2 分钟内不重取）
 async function loadPer(n) {

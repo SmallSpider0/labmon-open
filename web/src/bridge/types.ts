@@ -145,6 +145,185 @@ export interface OverviewHostBridge {
   readonly onUnauthorized?: () => void;
 }
 
+export interface PeopleSlotItem {
+  readonly id: string;
+  readonly href: string;
+  readonly dot: string;
+  readonly caption: string;
+  readonly tip: string;
+  readonly borrowed: boolean;
+}
+
+export interface PeopleUsageInfo {
+  readonly tip: string;
+  readonly caption: string;
+  readonly barHtml: string;
+}
+
+export interface PeopleDiskInfo {
+  readonly tip: string;
+  readonly total: string;
+  readonly over: boolean;
+  readonly heatHtml: string;
+}
+
+export interface PeopleCardItem {
+  readonly name: string;
+  readonly href: string;
+  readonly selected: boolean;
+  readonly isMe: boolean;
+  readonly avatarHtml: string;
+  readonly nameTip: string;
+  readonly accountHtml: string;
+  readonly slots: ReadonlyArray<PeopleSlotItem>;
+  readonly usage: PeopleUsageInfo | null;
+  readonly disk: PeopleDiskInfo | null;
+}
+
+export interface PeopleGoneItem {
+  readonly name: string;
+  readonly href: string;
+  readonly tip: string;
+}
+
+export interface PeopleHostContext {
+  readonly live: boolean;
+  readonly isAdmin: boolean;
+  readonly canOps: boolean;
+  readonly hasFleet: boolean;
+  readonly fleetError: boolean;
+  readonly alertsHtml: string;
+  readonly opStripHtml: string;
+  readonly panelHtml: string;
+  readonly ferr: string;
+  readonly defaultImage: string;
+  readonly defaultRunCmd: string;
+  readonly defaultPopHtml: string;
+  readonly feedbackHtml: string;
+  readonly missingNames: ReadonlyArray<string>;
+  readonly listSep: string;
+  readonly usageHelpHtml: string;
+  readonly cards: ReadonlyArray<PeopleCardItem>;
+  readonly gone: ReadonlyArray<PeopleGoneItem>;
+}
+
+export interface PeoplePageProps {
+  readonly lang: Language;
+  readonly context: PeopleHostContext;
+}
+
+export interface DiskTabItem {
+  readonly key: "all" | "drive";
+  readonly label: string;
+  readonly href: string;
+  readonly active: boolean;
+  readonly badgeText: string;
+  readonly badgeBad: boolean;
+}
+
+export interface DiskDomainOption {
+  readonly id: string;
+  readonly label: string;
+}
+
+export interface DiskWideRowItem {
+  readonly key: string;
+  readonly name: string;
+  readonly label: string;
+  readonly href: string;
+  readonly dot: string;
+  readonly isPublic: boolean;
+  readonly isPerson: boolean;
+  readonly pending: number;
+  readonly pendingText: string;
+  readonly pendingTip: string;
+  readonly scannedText: string;
+  readonly heatLv: string;
+  readonly heatTagHtml: string;
+  readonly highlightKey: string;
+  readonly pubTip: string;
+  readonly pubDirsAll: string;
+  readonly pubDirsSub: string;
+  readonly over: boolean;
+  readonly overTip: string;
+  readonly usedBytes: number;
+  readonly usedText: string;
+  readonly usedBarHtml: string;
+  readonly d24Text: string;
+  readonly d24HeatHtml: string;
+  readonly d7Text: string;
+  readonly d7HeatHtml: string;
+  readonly sparkHtml: string;
+  readonly coldText: string;
+  readonly filesText: string;
+  readonly modifiedText: string;
+  readonly notScanned: boolean;
+}
+
+export type DiskSortCol = "b" | "d24" | "d7" | "cold";
+
+export interface DiskWideTableContext {
+  readonly sortCol: DiskSortCol;
+  readonly sortDir: 1 | -1;
+  readonly highlightedKey: string;
+  readonly rows: ReadonlyArray<DiskWideRowItem>;
+}
+
+export interface DiskHostContext {
+  readonly live: boolean;
+  readonly activeTab: "all" | "drive";
+  readonly tabs: ReadonlyArray<DiskTabItem>;
+  readonly hasDisk: boolean;
+  readonly isAdmin: boolean;
+  readonly domains: ReadonlyArray<DiskDomainOption>;
+  readonly activeDomainId: string;
+  readonly activeDomainLabel: string;
+  readonly overviewHtml: string;
+  readonly publicHtml: string;
+  readonly workspaceMode: "table" | "legacy";
+  readonly workspaceBodyHtml: string;
+  readonly workspaceZoomHtml: string;
+  readonly workspaceErrHtml: string;
+  readonly workspaceTitle: string;
+  readonly workspaceHelpHtml: string;
+  readonly workspaceCtrlHtml: string;
+  readonly workspaceDepth: number;
+  readonly workspaceColorMode: string;
+  readonly wideTable: DiskWideTableContext | null;
+  readonly driveHtml: string;
+  readonly focusDrivePool?: string;
+  readonly focusToken?: number;
+}
+
+export interface DiskPageProps {
+  readonly lang: Language;
+  readonly context: DiskHostContext;
+}
+
+export interface DiskHostBridge {
+  readonly t: TranslateFn;
+  readonly lang: () => Language;
+  readonly nav: (href: string) => void;
+  readonly selectDomain: (id: string) => void;
+  readonly setSort: (col: DiskSortCol) => void;
+  readonly syncTopHeight?: () => void;
+  readonly fitPops?: () => void;
+  readonly hideTip?: () => void;
+  readonly iconSvg?: (name: string) => string;
+  readonly morphHtml?: (el: HTMLElement, html: string) => void;
+  readonly onFlush?: () => void;
+}
+
+export interface PeopleHostBridge {
+  readonly t: TranslateFn;
+  readonly lang: () => Language;
+  readonly nav: (href: string) => void;
+  readonly iconSvg?: (name: string) => string;
+  readonly syncTopHeight?: () => void;
+  readonly morphHtml?: (el: HTMLElement, html: string) => void;
+  readonly onFlush?: () => void;
+}
+
 export interface LogSmokeProps {
   readonly lang: Language;
   readonly title?: string;
@@ -169,6 +348,16 @@ export interface LabmonV2Registry {
     bridge: OverviewHostBridge,
     initial: RecordsPageProps,
   ) => IslandHandle<RecordsPageProps>;
+  mountPeople?: (
+    container: HTMLElement,
+    bridge: PeopleHostBridge,
+    initial: PeoplePageProps,
+  ) => IslandHandle<PeoplePageProps>;
+  mountDisk?: (
+    container: HTMLElement,
+    bridge: DiskHostBridge,
+    initial: DiskPageProps,
+  ) => IslandHandle<DiskPageProps>;
 }
 
 declare global {

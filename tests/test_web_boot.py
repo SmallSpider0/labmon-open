@@ -136,6 +136,7 @@ async function main() {
   }
   if (req.mode === "log_cats_nonblocking") {
     const ctx = mkBaseCtx({protocol: "http:", hash: "#/log"});
+    new vm.Script(req.runtimeJs, {filename: "v2-runtime.js"}).runInContext(ctx);
     new vm.Script(req.islandJs, {filename: "v2-log.js"}).runInContext(ctx);
     let listCalls = 0, catsCalls = 0;
     let rejectCats;
@@ -433,8 +434,9 @@ class WebBootTest(LargeTest):
         self.assertIn("labmon serve", got["view"])
 
     def test_log_cats_slow_or_failed_does_not_block_rows(self):
+        runtime_js = (ROOT / "labmon" / "web_dist" / "v2-runtime.js").read_text(encoding="utf-8")
         island_js = (ROOT / "labmon" / "web_dist" / "v2-log.js").read_text(encoding="utf-8")
-        got = self._run_probe("log_cats_nonblocking", {"islandJs": island_js})
+        got = self._run_probe("log_cats_nonblocking", {"runtimeJs": runtime_js, "islandJs": island_js})
         self.assertEqual((got["listCalls"], got["catsCalls"]), (1, 1))
         self.assertTrue(got["hasBefore"])
         self.assertTrue(got["hasAfter"])
@@ -496,14 +498,20 @@ class WebBootTest(LargeTest):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_v2_island_mounts_and_unmounts_in_bare_dom_stub(self):
-        """零 node_modules 裸 Node + dom.js 下可加载并挂载预构建 Vue 3 记录页岛，响应式更新、切语与卸载均无泄露。"""
+        """零 node_modules 裸 Node + dom.js 下可按序加载共享 runtime 与预构建 Vue 3 岛，响应式更新、切语与卸载均无泄露。"""
         script = (
             'const fs=require("fs"),vm=require("vm"),assert=require("node:assert/strict");'
             'const {mkBaseCtx,leak}=require(process.argv[1]);'
             'const ctx=mkBaseCtx({hash:"#/log"});'
-            'new vm.Script(fs.readFileSync(process.argv[2],"utf8"),{filename:"v2-log.js"}).runInContext(ctx);'
+            'new vm.Script(fs.readFileSync(process.argv[2],"utf8"),{filename:"v2-runtime.js"}).runInContext(ctx);'
+            'new vm.Script(fs.readFileSync(process.argv[3],"utf8"),{filename:"v2-log.js"}).runInContext(ctx);'
+            'new vm.Script(fs.readFileSync(process.argv[4],"utf8"),{filename:"v2-people.js"}).runInContext(ctx);'
+            'new vm.Script(fs.readFileSync(process.argv[5],"utf8"),{filename:"v2-disk.js"}).runInContext(ctx);'
             'assert.equal(ctx.__LABMON_V2__.version,1);'
             'assert.equal(typeof ctx.__LABMON_V2__.mountLog,"function");'
+            'assert.equal(typeof ctx.__LABMON_V2__.mountPeople,"function");'
+            'assert.equal(typeof ctx.__LABMON_V2__.mountDisk,"function");'
+            'for(const p of process.argv.slice(3)){const src=fs.readFileSync(p,"utf8");const m=/function\\([^,]+,\\s*([^)]+)\\)/.exec(src);if(m){const rx=new RegExp("\\\\b"+m[1].trim()+"\\\\.([A-Za-z_$][\\\\w$]*)","g");for(const x of src.matchAll(rx))assert.equal(typeof ctx.__LABMON_VUE__[x[1]]!=="undefined",true,p+" missing "+x[1]);}}'
             'const el=ctx.document.getElementById("v2-mount");'
             'let lang="zh-CN";const dict={"zh-CN":{"member.home_log_need_serve":"需在线服务"},en:{"member.home_log_need_serve":"Requires server"}};'
             'const baseCtx={live:false,isAdmin:false,canFullScope:false,generated:0,currentHash:"#/log",reportsSummary:null,'
@@ -516,7 +524,14 @@ class WebBootTest(LargeTest):
             'h.unmount();assert.equal(el.innerHTML,"");})().catch(e=>{console.error(e);process.exit(1);});'
         )
         proc = subprocess.run(
-            ["node", "-e", script, str(ROOT / "tests" / "pages" / "dom.js"), str(ROOT / "labmon" / "web_dist" / "v2-log.js")],
+            [
+                "node", "-e", script,
+                str(ROOT / "tests" / "pages" / "dom.js"),
+                str(ROOT / "labmon" / "web_dist" / "v2-runtime.js"),
+                str(ROOT / "labmon" / "web_dist" / "v2-log.js"),
+                str(ROOT / "labmon" / "web_dist" / "v2-people.js"),
+                str(ROOT / "labmon" / "web_dist" / "v2-disk.js"),
+            ],
             capture_output=True, text=True, encoding="utf-8", timeout=scale_timeout(30),
         )
         self.assertEqual(proc.returncode, 0, proc.stderr[-1500:])

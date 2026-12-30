@@ -1968,7 +1968,8 @@
     {
       "id": "overview:8a7a0e22d5",
       "g": "overview",
-      "n": "人员卡按当前管理员显示我（#70）"
+      "n": "人员卡按当前管理员显示我（#70）",
+      "runner": "vitest"
     },
     {
       "id": "overview:9d355e166f",

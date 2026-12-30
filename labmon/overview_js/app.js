@@ -507,12 +507,68 @@ function requestLazyMods(names, how, targetKey) {
     if (rkey(route()) === targetKey || (route().drw && targetKey.startsWith("drw:"))) render(false);
   });
 }
-// V2 Vue 3 岛托管句柄（仅当前页处于在线 #/log 且 v2-log 已加载时非空，避免路由筛选变更销毁重建 Vue 实例）。
+// V2 Vue 3 岛托管句柄（仅当前页处于在线 #/log、#/people 或 #/disk 且对应岛已加载时非空，避免筛选/轮询重建 Vue 实例）。
 let V2_ACTIVE = null;
+let V2_FOCUS_SEQ = 0;
 function unmountV2Island() {
   if (!V2_ACTIVE) return;
   try { V2_ACTIVE.handle.unmount(); } catch {}
   V2_ACTIVE = null;
+}
+function v2MountFn(kind) {
+  const reg = window.__LABMON_V2__;
+  if (!reg) return null;
+  if (kind === "log") return reg.mountLog || null;
+  if (kind === "people") return reg.mountPeople || null;
+  if (kind === "disk") return reg.mountDisk || null;
+  return null;
+}
+function flushV2FocusAndPops(kind) {
+  if (!V2_ACTIVE || (kind && V2_ACTIVE.kind !== kind)) return;
+  if (FFOCUS) { const f = document.getElementById(FFOCUS); if (f) { f.focus({preventScroll: true}); FFOCUS = null; } }
+  tipCheck();
+  fitPops();
+}
+function mountOrUpdateV2Island(kind, r, view, bannersHtml, how = false) {
+  const mountFn = v2MountFn(kind);
+  const mountId = `v2-mount-${kind}`;
+  const nextProps = kind === "log"
+    ? {lang: langResolved(), filter: r.f || {}, context: buildOverviewV2Context()}
+    : kind === "people"
+      ? {lang: langResolved(), context: buildOverviewPeopleContext()}
+      : {lang: langResolved(), context: {...buildOverviewDiskContext(r), focusToken: how === true ? ++V2_FOCUS_SEQ : V2_FOCUS_SEQ}};
+  const nextKey = kind === "log"
+    ? new URLSearchParams(Object.entries(nextProps.filter).filter(([, v]) => v).sort()).toString()
+    : kind === "disk" ? `${r.tab || "all"}:${r.id || ""}` : "people";
+  if (V2_ACTIVE && V2_ACTIVE.kind === kind && V2_ACTIVE.el?.isConnected && V2_ACTIVE.view === view) {
+    const bEl = V2_ACTIVE.bEl;
+    if (bEl && bEl._html !== bannersHtml) { morphHtml(bEl, bannersHtml); bEl._html = bannersHtml; }
+    if (how === true || V2_ACTIVE.filterKey !== nextKey) {
+      pageScroller().scrollTop = 0;
+      V2_ACTIVE.filterKey = nextKey;
+    }
+    V2_ACTIVE.handle.update(nextProps);
+    return true;
+  }
+  unmountV2Island();
+  // 用真实 DOM 节点挂载（兼顾浏览器与 dom.js 最小桩：innerHTML 不解析子节点的 id，必须保留元素引用并 appendChild）。
+  const bEl = document.createElement("div");
+  bEl.id = "v2-banners";
+  bEl.innerHTML = bannersHtml;
+  bEl._html = bannersHtml;
+  const el = document.createElement("div");
+  el.id = mountId;
+  el.setAttribute("data-own", "");
+  view.innerHTML = "";
+  view.appendChild(bEl);
+  view.appendChild(el);
+  LAST = "";
+  pageScroller().scrollTop = 0;
+  if (mountFn) {
+    const bridge = kind === "log" ? buildOverviewV2Bridge() : kind === "people" ? buildOverviewPeopleBridge() : buildOverviewDiskBridge();
+    V2_ACTIVE = {kind, view, bEl, el, filterKey: nextKey, handle: mountFn(el, bridge, nextProps)};
+  }
+  return false;
 }
 function buildOverviewV2Context() {
   const fl = D.fleet || null;
@@ -611,29 +667,6 @@ function buildOverviewV2Bridge() {
     onUnauthorized: () => { if (typeof labmonToLogin === "function") labmonToLogin(); },
   };
 }
-function mountOrUpdateLogIsland(r, view, bannersHtml, how = false) {
-  const nextProps = {lang: langResolved(), filter: r.f || {}, context: buildOverviewV2Context()};
-  const nextKey = new URLSearchParams(Object.entries(nextProps.filter).filter(([, v]) => v).sort()).toString();
-  if (V2_ACTIVE && V2_ACTIVE.kind === "log" && V2_ACTIVE.el?.isConnected && document.getElementById("v2-mount-log") === V2_ACTIVE.el) {
-    const bEl = document.getElementById("v2-banners");
-    if (bEl && bEl._html !== bannersHtml) { morphHtml(bEl, bannersHtml); bEl._html = bannersHtml; }
-    if (how === true || V2_ACTIVE.filterKey !== nextKey) {
-      pageScroller().scrollTop = 0;
-      V2_ACTIVE.filterKey = nextKey;
-    }
-    V2_ACTIVE.handle.update(nextProps);
-    return;
-  }
-  unmountV2Island();
-  view.innerHTML = LAST = `<div id="v2-banners">${bannersHtml}</div><div id="v2-mount-log" data-own></div>`;
-  const bEl = document.getElementById("v2-banners");
-  if (bEl) bEl._html = bannersHtml;
-  pageScroller().scrollTop = 0;
-  const el = document.getElementById("v2-mount-log");
-  if (el && window.__LABMON_V2__?.mountLog) {
-    V2_ACTIVE = {kind: "log", el, filterKey: nextKey, handle: window.__LABMON_V2__.mountLog(el, buildOverviewV2Bridge(), nextProps)};
-  }
-}
 function render(how, _kpiMemo = null) {
   // how：true 是换了页（滚回顶上），"keep" 是只开关了抽屉，false 是定时刷新。
   // 定时刷新时：用户正选着文字就先不重画，选区一取消再补；内容没变就不动页面
@@ -650,7 +683,7 @@ function render(how, _kpiMemo = null) {
   srvMoved();
   syncFrameOwner();
   const r = route(), view = document.getElementById("view"), frames = document.getElementById("frames");
-  if (V2_ACTIVE && (r.kind !== V2_ACTIVE.kind || !LIVE || !window.__LABMON_V2__?.mountLog)) unmountV2Island();
+  if (V2_ACTIVE && ((r.kind !== V2_ACTIVE.kind) || !LIVE || !v2MountFn(r.kind))) unmountV2Island();
   const pageNeed = overviewMissingModules(overviewModulesForPage(r));
   if (pageNeed.length) {
     const nm = navModel(r);
@@ -754,17 +787,23 @@ function render(how, _kpiMemo = null) {
   }
   syncFrameActive(null);
   FRAME = null; frameFit(); view.hidden = false; setFramesVisible(frames, false); TLH = null;
-  if (r.kind === "log") {
+  if (r.kind === "log" || r.kind === "people" || (r.kind === "disk" && LIVE && (!!v2MountFn("disk") || !!overviewLazyManifest()))) {
     const bannersHtml = standbyBar() + lanBar();
-    if (LIVE && window.__LABMON_V2__?.mountLog) {
-      mountOrUpdateLogIsland(r, view, bannersHtml, how);
+    const mountFn = LIVE ? v2MountFn(r.kind) : null;
+    if (mountFn) {
+      const updated = mountOrUpdateV2Island(r.kind, r, view, bannersHtml, how);
       drawer(r, getKpi);
-      if (FFOCUS) { const el = document.getElementById(FFOCUS); el?.focus({preventScroll: true}); FFOCUS = null; }
-      tipCheck();
-      fitPops();
+      if (updated) {
+        const wantKind = r.kind;
+        Promise.resolve().then(() => Promise.resolve()).then(() => flushV2FocusAndPops(wantKind));
+      } else {
+        flushV2FocusAndPops(r.kind);
+      }
       return;
     }
-    const bodyHtml = LIVE ? lazyWaitHtml(["v2-log"], how) : `<div class="card"><div class="empty">${esc(t("member.home_log_need_serve"))}</div></div>`;
+    const modName = r.kind === "log" ? "v2-log" : r.kind === "people" ? "v2-people" : "v2-disk";
+    const needKey = r.kind === "log" ? "member.home_log_need_serve" : "admin.people_need_serve";
+    const bodyHtml = LIVE ? lazyWaitHtml(["v2-runtime", modName], how) : `<div class="card"><div class="empty">${esc(t(needKey))}</div></div>`;
     const html = bannersHtml + bodyHtml;
     if (how === true || !LAST) { view.innerHTML = LAST = html; pageScroller().scrollTop = 0; }
     else if (html !== LAST) { morphHtml(view, html); LAST = html; }
@@ -773,7 +812,7 @@ function render(how, _kpiMemo = null) {
     fitPops();
     return;
   }
-  const html = standbyBar() + lanBar() + (r.kind === "home" || r.kind === "hosts" ? sessionBar() : "") + (r.kind === "hosts" ? hostsPage() : r.kind === "host" ? hostPage(r.id) : r.kind === "pool" ? poolPage() : r.kind === "colab" ? colabPage(colab) : r.kind === "disk" ? diskPage(r) : r.kind === "people" ? peoplePage()
+  const html = standbyBar() + lanBar() + (r.kind === "home" || r.kind === "hosts" ? sessionBar() : "") + (r.kind === "hosts" ? hostsPage() : r.kind === "host" ? hostPage(r.id) : r.kind === "pool" ? poolPage() : r.kind === "colab" ? colabPage(colab) : r.kind === "disk" ? diskPage(r) : r.kind === "people" ? `<div class="card"><div class="empty">${esc(t("admin.people_need_serve"))}</div></div>`
     : r.kind === "me" ? `<div class="account-content">${mePage(r.tab, r)}</div>` : home({}, getKpi));
   if (how === true || !LAST) {                          // 换了页：整块换、滚回顶上
     view.innerHTML = LAST = html;
@@ -1193,7 +1232,10 @@ document.addEventListener("toggle", e => {
   }
 }, true);
 document.addEventListener("keydown", e => {
-  if (e.target?.closest?.("#v2-mount-log") && (e.target.closest?.("[data-fmenu], [data-fmpop], [data-fmq], [data-rtriage], [data-pop-field]") || (e.key === "Escape" && document.querySelector("#v2-mount-log .pop")))) return;
+  // 仅跳过 Vue 接管的菜单键盘事件，保留岛内遗留 filterMenu（如 dkcleanrepl:*）的宿主方向键/回车/Esc 处理。
+  const inVueLogMenu = e.target?.closest?.("#v2-mount-log") && (e.target.closest?.("[data-fmenu], [data-fmpop], [data-fmq], [data-rtriage], [data-pop-field]") || (e.key === "Escape" && document.querySelector("#v2-mount-log .pop")));
+  const inVueDiskDomainMenu = e.target?.closest?.("#v2-mount-disk") && (e.target.closest?.('[data-fmenu="stg:domain"], [data-fmpop="stg:domain"], [data-fmq="stg:domain"]') || (e.key === "Escape" && document.querySelector('#v2-mount-disk [data-fmpop="stg:domain"]')));
+  if (inVueLogMenu || inVueDiskDomainMenu) return;
   if (filterMenuKey(e, () => closePop())) return;
   if (e.key === "[" && !e.metaKey && !e.ctrlKey && !e.altKey && !e.target.closest?.("input,textarea,select,[contenteditable]")) {
     e.preventDefault(); return document.querySelector("[data-side]")?.click();

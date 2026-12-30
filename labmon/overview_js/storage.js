@@ -149,30 +149,6 @@ function diskDomainLabel(dm) {
   }
   return dm?.label || id;
 }
-function diskDomainSwitcherHtml(K = D.disk) {
-  const list = diskDomains(K);
-  if (list.length <= 1) return "";
-  const curId = diskActiveDomainId(K);
-  if (list.length <= 5) {
-    const btns = list.map(dm => {
-      const id = dm.domain_id, on = id === curId;
-      return `<button type="button" role="radio" aria-checked="${on}" class="${on ? "on" : ""}" data-stg-domain="${esc(id)}">${esc(diskDomainLabel(dm))}</button>`;
-    }).join("");
-    return `<div class="stg-dom-bar"><span class="sm mut">${esc(t("disk.domain_label"))}</span><div class="seg" role="radiogroup" aria-label="${esc(t("disk.domain_aria"))}">${btns}</div></div>`;
-  }
-  const fmKey = "stg:domain";
-  const opts = list.map(dm => ({value: dm.domain_id, label: diskDomainLabel(dm)}));
-  return `<div class="stg-dom-bar"><span class="sm mut">${esc(t("disk.domain_label"))}</span>${filterMenu({
-    key: fmKey,
-    value: curId,
-    active: false,
-    allLabel: diskDomainLabel(diskActiveDomain(K)),
-    options: opts,
-    open: popIs("menu:fm:" + fmKey, ""),
-    ariaLabel: t("disk.domain_aria"),
-    cls: "fm-sm",
-  })}</div>`;
-}
 function diskSelectDomain(nextId) {
   if (!nextId || nextId === STG_DOMAIN) return;
   STG_DOMAIN = String(nextId);
@@ -1888,22 +1864,11 @@ function diskTreePaneHtml(K, domId, td, opts = {}) {
     ${footHint}
   </div>`;
 }
-function diskWideTableHtml(K, domId) {
-  if (!K?.owners?.length) {
-    return `<div class="empty">${esc(t("disk.wide_empty"))}</div>`;
-  }
-  const diskOwnerCell = (o, h) => {
-    const dirsAll = (o.dirs || []).map(diskDirName).join(t("disk.list_sep"));
-    if (o.public) {
-      const pubTip = t("disk.wide_pub_tip", {dirs: dirsAll ? t("disk.wide_pub_dirs_colon", {dirs: dirsAll}) : ""});
-      const sub = diskPubDirsText(o.dirs, 4);
-      return `<i class="dot" style="background:${DKC(o.name)}"></i> <b>${esc(diskNodeLabel(o.name))}</b> <span class="badge b-pub nw" ${tip(pubTip)}>${esc(t("disk.bar_pub_res"))}</span>${o.over ? ` <span class="badge b-bad nw" ${tip(t("disk.over_limit_tip", {limit: o.limit}))}>${esc(t("disk.over_limit_badge"))}</span>` : ""}${heatTag(h)}${sub ? `<div class="sm mut dk-pub-dirs" ${tip(dirsAll)}>${esc(sub)}</div>` : ""}`;
-    }
-    const dirTag = o.person ? "" : ` <span class="sm mut nw"${o.t0 == null ? "" : ` ${tip(t("disk.wide_dir_tip"))}`}>${esc(t("disk.dir_tag"))}</span>`;
-    return `<i class="dot" style="background:${DKC(o.name)}"></i> <b>${esc(diskNodeLabel(o.name))}</b>${dirTag}${o.over ? ` <span class="badge b-bad nw" ${tip(t("disk.over_limit_tip", {limit: o.limit}))}>${esc(t("disk.over_limit_badge"))}</span>` : ""}${heatTag(h)}`;
-  };
+// 在线宽表渲染已迁至 web/src/pages/disk/DiskWideTable.vue；此处仅保留共享数据模型。
+function diskWideTableModel(K, domId) {
   const sortCol = ["b", "d24", "d7", "cold"].includes(DK_SORT.col) ? DK_SORT.col : "b";
   const sortDir = DK_SORT.dir >= 0 ? 1 : -1;
+  if (!K?.owners?.length) return {sortCol, sortDir, highlightedKey: STG_TM_HI || "", rows: []};
   const visOwners = K.owners.filter(o => o.t0 != null || o.pending > 0).slice().sort((a, b) => {
     const aNull = a.t0 == null ? 1 : 0, bNull = b.t0 == null ? 1 : 0;
     if (aNull !== bNull) return aNull - bNull;
@@ -1911,37 +1876,56 @@ function diskWideTableHtml(K, domId) {
     return diff || ((b.b || 0) - (a.b || 0));
   });
   const maxB = Math.max(1, ...visOwners.map(o => o.b || 0));
-  const sortTh = (col, lbl, cls = "") => {
-    const on = sortCol === col;
-    const aria = on ? (sortDir < 0 ? "descending" : "ascending") : "none";
-    const arr = on ? (sortDir < 0 ? "↓" : "↑") : "↕";
-    return `<th class="dk-sort${on ? " on" : ""}${cls ? " " + cls : ""}" aria-sort="${aria}"><button type="button" class="dk-th-btn" data-dksort="${col}">${esc(lbl)}<span class="dk-sarr" aria-hidden="true">${arr}</span></button></th>`;
-  };
   const rows = visOwners.map(o => {
-    const h = o.t0 == null ? null : diskHeat(o, burstOf(o.name, K), K);
+    const notScanned = o.t0 == null;
+    const h = notScanned ? null : diskHeat(o, burstOf(o.name, K), K);
     const hlKey = o.public ? "" : `owner:${o.name}`;
-    const isHi = hlKey && STG_TM_HI === hlKey;
-    const hlAttr = hlKey ? ` data-tm-hl="${esc(hlKey)}"` : "";
-    const drwHref = DH.disk(o.name, domId);
-    return o.t0 == null ? `<tr class="link${isHi ? " is-hl" : ""}" tabindex="0" data-drw="${esc(drwHref)}"${hlAttr}>
-      <td>${diskOwnerCell(o, null)}</td>
-      <td colspan="8" class="sm mut">${esc(t("disk.wide_pending_row", {count: o.pending}))}</td></tr>` : `<tr class="link${h ? " heat-" + h.lv : ""}${isHi ? " is-hl" : ""}" tabindex="0" data-drw="${esc(drwHref)}"${hlAttr}>
-      <td>${diskOwnerCell(o, h)}</td>
-      <td class="dkb"><div class="row" style="flex-wrap:nowrap">${segBar([{w: 100 * o.b / maxB, bg: DKC(o.name)}], {cls: "bar thin", style: "flex:1"})}<span class="sm num nw bar-val w-dk">${GB(o.b)}</span></div></td>
-      <td class="r" data-label="${esc(t("common.col_24h"))}">${heatNum(h, dGB(o.d24))}</td><td class="r hide-sm">${heatNum(h, dGB(o.d7))}</td><td class="hide-sm">${mini(o.spark, DKC(o.name))}</td>
-      <td class="r" data-label="${esc(t("common.col_cold_90d"))}" ${tip(t("disk.wide_cold_tip"))}>${GB(o.cold)}</td><td class="r hide-sm">${o.n.toLocaleString()}</td><td class="r sm hide-sm">${ago(o.m)}</td>
-      <td class="r sm mut" data-label="${esc(t("common.col_scanned_at"))}" ${tip(o.pending ? t("disk.wide_pend_tip_n", {count: o.pending}) : t("disk.wide_pend_tip_oldest"))}>${esc(o.pending ? t("disk.wide_pend_cell", {count: o.pending}) : ago(o.t0))}</td></tr>`;
-  }).join("");
-  return `<div class="scroll"><table class="dkp"><tr><th>${esc(t("disk.wide_col_person"))}</th>${sortTh("b", t("disk.col_used"))}${sortTh("d24", t("common.col_24h"), "r")}${sortTh("d7", t("disk.wide_col_d7"), "r hide-sm")}<th class="hide-sm">${esc(t("disk.wide_col_30d"))}</th>${sortTh("cold", t("common.col_cold_90d"), "r")}<th class="r hide-sm">${esc(t("disk.col_files"))}</th><th class="r hide-sm">${esc(t("disk.col_modified"))}</th><th class="r">${esc(t("common.col_scanned_at"))}</th></tr>${rows}</table></div>`;
+    const dirsAll = (o.dirs || []).map(diskDirName).join(t("disk.list_sep"));
+    const dot = DKC(o.name);
+    return {
+      key: o.name,
+      name: o.name,
+      label: diskNodeLabel(o.name),
+      href: DH.disk(o.name, domId),
+      dot,
+      isPublic: !!o.public,
+      isPerson: !!o.person,
+      pending: o.pending || 0,
+      pendingText: notScanned ? t("disk.wide_pending_row", {count: o.pending}) : "",
+      pendingTip: o.pending ? t("disk.wide_pend_tip_n", {count: o.pending}) : t("disk.wide_pend_tip_oldest"),
+      scannedText: notScanned ? "" : (o.pending ? t("disk.wide_pend_cell", {count: o.pending}) : ago(o.t0)),
+      heatLv: h ? h.lv : "",
+      heatTagHtml: h ? heatTag(h) : "",
+      highlightKey: hlKey,
+      pubTip: o.public ? t("disk.wide_pub_tip", {dirs: dirsAll ? t("disk.wide_pub_dirs_colon", {dirs: dirsAll}) : ""}) : "",
+      pubDirsAll: dirsAll,
+      pubDirsSub: o.public ? diskPubDirsText(o.dirs, 4) : "",
+      over: !!o.over,
+      overTip: o.over ? t("disk.over_limit_tip", {limit: o.limit}) : "",
+      usedBytes: o.b || 0,
+      usedText: notScanned ? "" : GB(o.b),
+      usedBarHtml: notScanned ? "" : segBar([{w: 100 * (o.b || 0) / maxB, bg: dot}], {cls: "bar thin", style: "flex:1"}),
+      d24Text: notScanned ? "" : dGB(o.d24),
+      d24HeatHtml: !notScanned && h ? heatNum(h, dGB(o.d24)) : "",
+      d7Text: notScanned ? "" : dGB(o.d7),
+      d7HeatHtml: !notScanned && h ? heatNum(h, dGB(o.d7)) : "",
+      sparkHtml: notScanned ? "" : mini(o.spark, dot),
+      coldText: notScanned ? "" : GB(o.cold),
+      filesText: notScanned ? "" : o.n.toLocaleString(),
+      modifiedText: notScanned ? "" : ago(o.m),
+      notScanned,
+    };
+  });
+  return {sortCol, sortDir, highlightedKey: STG_TM_HI || "", rows};
 }
-function diskWorkspaceSection(K, domId = diskActiveDomainId(K)) {
+function diskWorkspaceParts(K, domId = diskActiveDomainId(K)) {
   const td = diskTreeData(K, domId);
   const dom = diskActiveDomain(K || D.disk);
   const rootLabel = diskDomainLabel(dom);
   const isUser = !!(LIVE && ME && !ME.admin);
   const curDepth = diskTreeDepthNorm(STG_TM_DEPTH);
   const curMode = ["owner", "cold", "d7"].includes(STG_TM_MODE) ? STG_TM_MODE : "owner";
-  const hasWideTable = !isUser && !!(K?.owners?.length);
+  const hasWideTable = !isUser && !!(K?.owners?.length) && !!(LIVE && window.__LABMON_V2__?.mountDisk);
   const curView = (STG_TM_VIEW === "table" && hasWideTable) ? "table" : (STG_TM_VIEW === "map" ? "map" : "split");
   const children = (td.children || []).filter(c => c && !c.external && c.b != null && c.b > 0)
     .slice()
@@ -2016,25 +2000,37 @@ function diskWorkspaceSection(K, domId = diskActiveDomainId(K)) {
         ${diskTreemapSvg(mapItems, 340, 200, curMode, {cls: "tm-svg tm-svg-mob", maxItems: 6, minFrac: 0.025, idSuffix: "m", domId, ctxOwner, depth: 1, K, td, pathPrefix})}
       </div>${diskTreemapLegend(curMode)}`
     : emptyHtml;
-  let bodyHtml = "";
-  if (curView === "table") {
-    bodyHtml = diskWideTableHtml(K, domId);
-  } else if (curView === "map") {
-    bodyHtml = `<div class="stg-ws-map-only">${mapBlock}${moreHtml}${reconcileHtml}</div>`;
-  } else {
-    bodyHtml = `<div class="stg-ws-grid">
-      <div class="stg-ws-left">${mapBlock}${moreHtml}${reconcileHtml}</div>
-      <div class="stg-ws-right">${diskTreePaneHtml(K, domId, td, {mode: curMode, ctxOwner})}</div>
-    </div>`;
-  }
-  return `<section class="card stg-ws-card" data-stg-tm="1" data-tm-depth="${curDepth}" data-tm-mode="${curMode}" data-tm-view="${curView}">
+  const ctrlHtml = `${depthSeg}${modeSeg}${viewSeg}`;
+  const html = curView === "table"
+    ? ""
+    : `<section class="card stg-ws-card" data-stg-tm="1" data-tm-depth="${curDepth}" data-tm-mode="${curMode}" data-tm-view="${curView}">
     <div class="chd wrap stg-ws-hd">
       <b>${esc(t("disk.ws_title"))}</b>${helpTip("disk_overview")}
       <span class="sp"></span>
-      <div class="stg-ws-ctrl">${depthSeg}${modeSeg}${viewSeg}</div>
+      <div class="stg-ws-ctrl">${ctrlHtml}</div>
     </div>
-    ${zoomBar}${errHtml}${bodyHtml}
+    ${zoomBar}${errHtml}${curView === "map"
+      ? `<div class="stg-ws-map-only">${mapBlock}${moreHtml}${reconcileHtml}</div>`
+      : `<div class="stg-ws-grid">
+      <div class="stg-ws-left">${mapBlock}${moreHtml}${reconcileHtml}</div>
+      <div class="stg-ws-right">${diskTreePaneHtml(K, domId, td, {mode: curMode, ctxOwner})}</div>
+    </div>`}
   </section>`;
+  return {
+    curDepth,
+    curMode,
+    curView,
+    title: t("disk.ws_title"),
+    helpHtml: helpTip("disk_overview"),
+    ctrlHtml,
+    zoomHtml: zoomBar,
+    errHtml,
+    html,
+    wideTable: curView === "table" ? diskWideTableModel(K, domId) : null,
+  };
+}
+function diskWorkspaceSection(K, domId = diskActiveDomainId(K)) {
+  return diskWorkspaceParts(K, domId).html;
 }
 
 // Google Drive 共享目录白名单标签与多共享盘选项卡（#1374，复用唯一 resourceTabs / storageOverviewCard / storageBar / storageTrendSvg）
@@ -2122,16 +2118,6 @@ function diskTabsModel(r = route()) {
   return {hasPlatform, hasDrive, tabs, activeTab};
 }
 
-function diskTabsHtml(r = route()) {
-  const m = diskTabsModel(r);
-  if (m.tabs.length <= 1) return "";
-  return resourceTabs(t("disk.tabs_aria"), "#/disk", m.activeTab, m.tabs);
-}
-
-/**
- * 归一化单个 Colab 池的 drive_storage 视图（优先直接消费后端 PR1 字段；旧快照缺字段时按权限安全降级）。
- * @param {any} pool
- */
 function driveStorageForPool(pool) {
   if (!pool) return null;
   if (pool.drive_storage !== undefined) return pool.drive_storage;
@@ -2711,13 +2697,32 @@ function diskOverviewStripOpts(K, dom) {
 }
 
 let DK_SORT = {col: "b", dir: -1};
+// 可删：仅离线单文件（无 v2-disk）回退使用，随 M4 离线导出改造一并移除。
+function diskDomainSwitcherOffline(K = D.disk) {
+  const list = diskDomains(K);
+  if (list.length <= 1) return "";
+  const curId = diskActiveDomainId(K);
+  if (list.length <= 5) {
+    const btns = list.map(dm => {
+      const id = dm.domain_id, on = id === curId;
+      return `<button type="button" role="radio" aria-checked="${on}" class="${on ? "on" : ""}" data-stg-domain="${esc(id)}">${esc(diskDomainLabel(dm))}</button>`;
+    }).join("");
+    return `<div class="stg-dom-bar"><span class="sm mut">${esc(t("disk.domain_label"))}</span><div class="seg" role="radiogroup" aria-label="${esc(t("disk.domain_aria"))}">${btns}</div></div>`;
+  }
+  const fmKey = "stg:domain";
+  return `<div class="stg-dom-bar"><span class="sm mut">${esc(t("disk.domain_label"))}</span>${filterMenu({
+    key: fmKey, value: curId, active: false, allLabel: diskDomainLabel(diskActiveDomain(K)),
+    options: list.map(dm => ({value: dm.domain_id, label: diskDomainLabel(dm)})),
+    open: popIs("menu:fm:" + fmKey, ""), ariaLabel: t("disk.domain_aria"), cls: "fm-sm",
+  })}</div>`;
+}
 function diskTab() {
   const domId = diskActiveDomainId(D.disk);
   const dom = diskActiveDomain(D.disk);
   if (!D.disk) return `<div class="card empty">${esc(LIVE && ME && !ME.admin ? t("disk.ov_empty_member") : t("disk.ov_empty_admin"))}</div>`;
   if (LIVE) ensureDiskDetail(domId);
   const K = diskDetailData(domId);
-  const domSwitch = diskDomainSwitcherHtml(D.disk);
+  const domSwitch = diskDomainSwitcherOffline(D.disk);
   if (dom && dom.kind === "local") {
     const ovOpts = diskOverviewStripOpts(null, dom);
     const ovHtml = ovOpts ? storageOverviewCard(ovOpts) : `<div class="card empty">${esc(t("disk.ov_local_empty"))}</div>`;
@@ -2733,15 +2738,92 @@ function diskTab() {
   if (!K.df) return domSwitch + `<div class="card rn-err">${esc(K.error || t("disk.ov_read_err"))}</div>`;
   return domSwitch + storageOverviewCard(diskOverviewStripOpts(K, dom)) + diskPublicSection(K, domId) + diskWorkspaceSection(K, domId);
 }
-// 人员卡上的一行
-function personDiskLine(n) {
-  const K = diskDetailData();
-  const o = diskOf(n, K);
-  if (!o || (o.t0 == null && !(o.pending > 0))) return "";
-  const total = o.t0 == null ? t("disk.pending_scan") : `${GB(o.b)} GiB`;
-  const title = t("disk.person_disk_tip", {dirs: (o.dirs || []).map(diskDirName).join(t("disk.list_sep")), pending: o.pending ? t("disk.person_disk_pend", {count: o.pending}) : ""});
-  const alert = o.over ? `<span style="color:var(--bad)">${esc(t("disk.over_limit_badge"))}</span>` : heatTag(diskHeat(o, burstOf(n, K), K));
-  return `<div class="sm mut people-disk" ${tip(title)}>${alert ? alert + " · " : ""}${esc(t("disk.person_disk_line", {total}))}</div>`;
+// V2 #/disk 岛桥接上下文（放在懒模块 ov-storage，避免膨胀首屏同步包）。
+function buildOverviewDiskContext(r) {
+  const m = diskTabsModel(r);
+  const {all} = driveStoragePools();
+  const low = all.some(p => !!p?.drive_storage?.space_low);
+  const tabs = m.tabs.map(([key]) => ({
+    key,
+    label: key === "drive" ? "Google Drive" : t("disk.tab_platform"),
+    href: key === "drive" ? "#/disk/drive" : "#/disk",
+    active: m.activeTab === key,
+    badgeText: key === "drive" ? (all.length > 1 ? String(all.length) : (low ? "!" : "")) : "",
+    badgeBad: key === "drive" && low,
+  }));
+  if (m.activeTab === "drive") {
+    return {
+      live: !!LIVE, activeTab: "drive", tabs, hasDisk: !!D.disk, isAdmin: !!ME?.admin,
+      domains: [], activeDomainId: "", activeDomainLabel: "", overviewHtml: "", publicHtml: "",
+      workspaceMode: "legacy", workspaceBodyHtml: "", workspaceZoomHtml: "", workspaceErrHtml: "",
+      workspaceTitle: "", workspaceHelpHtml: "", workspaceCtrlHtml: "", workspaceDepth: 2, workspaceColorMode: "owner",
+      wideTable: null, driveHtml: driveTab(r?.id || ""), focusDrivePool: r?.id ? String(r.id) : "",
+    };
+  }
+  const domId = diskActiveDomainId(D.disk);
+  const dom = diskActiveDomain(D.disk);
+  const domList = diskDomains(D.disk);
+  const domains = domList.map(dm => ({id: dm.domain_id, label: diskDomainLabel(dm)}));
+  if (!D.disk) {
+    return {
+      live: !!LIVE, activeTab: "all", tabs, hasDisk: false, isAdmin: !!ME?.admin,
+      domains, activeDomainId: domId, activeDomainLabel: "", overviewHtml: "", publicHtml: "",
+      workspaceMode: "legacy", workspaceBodyHtml: "", workspaceZoomHtml: "", workspaceErrHtml: "",
+      workspaceTitle: "", workspaceHelpHtml: "", workspaceCtrlHtml: "", workspaceDepth: 2, workspaceColorMode: "owner",
+      wideTable: null, driveHtml: "",
+    };
+  }
+  if (LIVE) ensureDiskDetail(domId);
+  const K = diskDetailData(domId);
+  let overviewHtml = "";
+  let wsK = K;
+  if (dom && dom.kind === "local") {
+    const ovOpts = diskOverviewStripOpts(null, dom);
+    overviewHtml = ovOpts ? storageOverviewCard(ovOpts) : `<div class="card empty">${esc(t("disk.ov_local_empty"))}</div>`;
+    wsK = null;
+  } else if (!K) {
+    const detRec = STG_DET_CACHE.get(domId);
+    overviewHtml = detRec?.err
+      ? `<div class="card rn-err">${esc(t("disk.ov_dom_err", {name: diskDomainLabel(dom || domId), err: detRec.err}))} <button type="button" class="lnk" data-stg-retry="detail" data-dom="${esc(domId)}">${esc(t("common.retry"))}</button></div>`
+      : `<div class="card empty">${esc(t("disk.ov_dom_loading", {name: diskDomainLabel(dom || domId)}))}</div>`;
+  } else if (!K.df) {
+    return {
+      live: !!LIVE, activeTab: "all", tabs, hasDisk: true, isAdmin: !!ME?.admin,
+      domains, activeDomainId: domId, activeDomainLabel: diskDomainLabel(dom),
+      overviewHtml: `<div class="card rn-err">${esc(K.error || t("disk.ov_read_err"))}</div>`,
+      publicHtml: "", workspaceMode: "legacy", workspaceBodyHtml: "", workspaceZoomHtml: "", workspaceErrHtml: "",
+      workspaceTitle: "", workspaceHelpHtml: "", workspaceCtrlHtml: "", workspaceDepth: 2, workspaceColorMode: "owner",
+      wideTable: null, driveHtml: "",
+    };
+  } else {
+    overviewHtml = storageOverviewCard(diskOverviewStripOpts(K, dom));
+  }
+  const publicHtml = diskPublicSection(wsK, domId);
+  const parts = diskWorkspaceParts(wsK, domId);
+  return {
+    live: !!LIVE, activeTab: "all", tabs, hasDisk: true, isAdmin: !!ME?.admin,
+    domains, activeDomainId: domId, activeDomainLabel: diskDomainLabel(dom),
+    overviewHtml, publicHtml,
+    workspaceMode: parts.curView === "table" && parts.wideTable ? "table" : "legacy",
+    workspaceBodyHtml: parts.html, workspaceZoomHtml: parts.zoomHtml, workspaceErrHtml: parts.errHtml,
+    workspaceTitle: parts.title, workspaceHelpHtml: parts.helpHtml, workspaceCtrlHtml: parts.ctrlHtml,
+    workspaceDepth: parts.curDepth, workspaceColorMode: parts.curMode, wideTable: parts.wideTable, driveHtml: "",
+  };
+}
+function buildOverviewDiskBridge() {
+  return {
+    t: (k, p) => t(k, p),
+    lang: () => langResolved(),
+    nav: href => nav(href),
+    selectDomain: id => { diskSelectDomain(id); render("keep"); },
+    setSort: col => { DK_SORT = DK_SORT.col === col ? {col, dir: -DK_SORT.dir} : {col, dir: -1}; render("keep"); },
+    syncTopHeight: () => syncTopHeight(),
+    fitPops: () => fitPops(),
+    hideTip: () => { if (typeof hideTip === "function") hideTip(); },
+    iconSvg: name => icon(name),
+    morphHtml: (el, html) => morphHtml(el, html),
+    onFlush: () => flushV2FocusAndPops("disk"),
+  };
 }
 // 独立存储明细抽屉（#/disk-drw/<domain>/<id>[/<nodeId>]）：单一职责只展存储，绝不发起 /fleet/person/ 请求或混入服务器算力历史
 function diskDrawer(d) {
