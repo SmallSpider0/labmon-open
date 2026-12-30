@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import os
@@ -162,9 +163,11 @@ class SimContext:
             os.makedirs(st, exist_ok=True)
             now = m.common.time.time()
             att = None
-            with m.queue.reg_lock():
+            with contextlib.ExitStack() as stack:
+                if not q.get("joint"):
+                    stack.enter_context(m.queue.reg_lock())
                 if q.get("shared"):
-                    att, why, raced = m.queue.claim_try(q, r["name"], w.host, now)
+                    att, why, raced = m.queue.claim_try(q, r["name"], w.host, now, stack=stack)
                     if raced:
                         w.excl_hold.pop(r["key"], None)
                         return m.sched.SKIP

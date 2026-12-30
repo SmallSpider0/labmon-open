@@ -1263,7 +1263,7 @@ def joint_locks(locks):
 def claim_try(q, name, host, t0, *, stack=None, cmd=None, fair=None, recheck=None):
     """启动方传入外层栈，租约锁与登记锁持续到握手结束。直接调用同样强制加锁。"""
     if not q.get("joint"):
-        with contextlib.nullcontext() if recheck else reg_lock(required=True):
+        with contextlib.nullcontext() if (recheck or stack is not None) else reg_lock(required=True):
             return _claim_locked(q, name, host, t0, cmd, fair, recheck)
     try:
         with contextlib.ExitStack() as local:
