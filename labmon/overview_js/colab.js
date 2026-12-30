@@ -672,6 +672,7 @@ function colabWaitStateMeta(x) {
   if (x?.status === "launching") return {code: "launching", label: t("colab.wait_launch_lbl"), tone: "warn", why: x.why || t("colab.wait_launch_why")};
   if (!x?.other && x?.budget_block_reason) return {code: "budget", label: t("colab.wait_budget_lbl"), tone: "bad", why: x.budget_block_reason};
   if (x?.eta_state === "blocked") return {code: "blocked", label: t("colab.wait_blocked_lbl"), tone: "mute", why: x.why || t("colab.wait_blocked_why")};
+  if (x?.idle_model_mismatch) return {code: "waiting_grab", label: t("colab.wait_match_short"), tone: "info", why: t("colab.wait_match_tip")};
   if (x?.eta_state === "waiting_grab") return {code: "waiting_grab", label: t("colab.wait_grab_lbl"), tone: "info", why: x.why || t("colab.wait_grab_why")};
   if (x?.eta_state === "estimated") return {code: "estimated", label: t("colab.wait_grab_lbl"), tone: "info", why: x.why || t("colab.wait_est_why")};
   return waitStateMeta(x);
@@ -747,7 +748,9 @@ function colabWaitingEtaCell(x, now) {
     return `<td class="sm nw num colab-eta-cell" ${tip(tips.join("\n"))}><span>${esc(rangeTxt)}</span>${accHtml}${risk}</td>`;
   }
   if (x?.eta_state === "waiting_grab") {
-    return `<td class="sm nw num" ${tip(t("colab.wait_grab_tip"))}><span class="badge b-acc tag-sm">${esc(t("colab.wait_grab_short"))}</span>${risk}</td>`;
+    const hint = x.idle_model_mismatch ? t("colab.wait_match_tip") : t("colab.wait_grab_tip");
+    const label = x.idle_model_mismatch ? t("colab.wait_match_short") : t("colab.wait_grab_short");
+    return `<td class="sm nw num" ${tip(hint)}><span class="badge b-acc tag-sm">${esc(label)}</span>${risk}</td>`;
   }
   if (x?.eta_state === "blocked") {
     return `<td class="sm nw num" ${tip(x.why || t("colab.wait_blocked_why"))}><span class="mut">${esc(t("colab.wait_blocked_eta"))}</span>${risk}</td>`;
@@ -1252,6 +1255,7 @@ function colabGrabNextInfo(gp, now, pool = null) {
     /** @type {number | null} */
     let maxCool = null;
     for (const t of waitingTasks) {
+      if (t.parked) continue;
       const expAt = typeof t.expires_at === "number" && Number.isFinite(t.expires_at) ? t.expires_at : null;
       if (expAt != null && expAt <= now) continue;
       const r = t.next_retry_at;
@@ -2336,6 +2340,7 @@ function colabMyQueueEtaInfo(p, now = (D?.generated || Date.now() / 1000)) {
       const sameDay = new Date(soonest * 1000).toDateString() === new Date(now * 1000).toDateString();
       return {text: soonest <= now + 60 ? t("colab.mem_me_eta_soon") : (sameDay ? tsHM(soonest) : ts(soonest)), tip: ""};
     }
+    if (myWaitRows.every(w => w.idle_model_mismatch)) return {text: t("colab.wait_match_short"), tip: t("colab.wait_match_tip")};
     if (myWaitRows.some(w => w.eta_state === "waiting_grab")) {
       return {text: t("colab.mem_me_eta_grab"), tip: ""};
     }
@@ -8212,11 +8217,11 @@ function colabGrabDrawer(pid) {
     </div>`;
   }).join("") : `<div class="empty colab-queue-empty">${esc(st.loading ? t("colab.gd_empty_loading") : t("colab.gd_empty"))}</div>`;
 
-  const histHtml = history.length ? history.slice(0, 15).map(h => {
+  const histHtml = history.length ? history.map(h => {
     const hm = colabGrabStatusMeta(h.status);
-    const note = colabFriendlyErr(h.last_err || h.last_note || "", "");
+    const note = colabFriendlyErr((h.cancel_reason && h.last_note) || h.last_err || h.last_note || "", "");
     return `<div class="colab-grab-hist-row sm">
-      <div class="colab-grab-hist-top"><b>${esc(h.job_name || h.id)}</b><span class="badge ${hm.cls} tag-sm">${esc(hm.label)}</span><span class="sp"></span><span class="mut num">${esc(tsNear(h.done_at || h.updated_at))}</span></div>
+      <div class="colab-grab-hist-top"><b>${esc(h.job_name || h.id)}</b><span class="badge ${hm.cls} tag-sm">${esc(hm.label)}${h.collapse_count > 1 ? " ×" + esc(h.collapse_count) : ""}</span><span class="sp"></span><span class="mut num">${esc(tsNear(h.done_at || h.updated_at))}</span></div>
       ${note ? `<div class="mut">${esc(note)}</div>` : ""}
     </div>`;
   }).join("") : `<div class="sm mut">${esc(t("colab.gd_hist_empty"))}</div>`;

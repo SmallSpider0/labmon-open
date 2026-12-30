@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, cast
 
 from ..i18n import notice
-from .. import fleetgrab as FG
 from .. import lease as LS
 from .. import projects as PJ
 from .. import store as DB
@@ -30,7 +29,7 @@ from .billing import (
     record_compute_end, _effective_job_limits, _pool_defaults_in_conn, _reserve_cu_check_in_conn, _resolve_effective_cu_rate,
 )
 from .model import (
-    stop_kind, effective_idle_release_s,
+    GRAB_TERMINAL, stop_kind, effective_idle_release_s,
     _pool_effective_targets, _session_matches_targets, job_targets, queued_targets, _grab_already_delivered, _is_cpu_only_hints, INFLIGHT_GRAB_STATES,
     slot_resources, card_slots, slot_items, remove_cleaned_slot, _card_submitter, ColabPoolError, GRAB_LAUNCH_GRACE_S, _ACCEL_CANON, _json_dumps, _json_loads_dict, _mapping_or_empty,
     _new_host_id_for_session, _norm_colab_grab, _provider_row,
@@ -57,7 +56,7 @@ def _superseded_grabs(
         gt for gt in (grab.get("tasks") or [])
         if isinstance(gt, dict)
         and gt.get("job_id") == jid
-        and gt.get("status") not in FG.TERMINAL_STATUSES
+        and gt.get("status") not in GRAB_TERMINAL
         and str(gt.get("id") or "") not in exclude_task_ids
     ]
     return replaced_tasks

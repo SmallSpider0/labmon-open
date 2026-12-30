@@ -1614,8 +1614,10 @@ def _queue_plan_in_conn(
     jobs = []
     for jid, base in ctx.jobs.items():
         job = base.copy() if context is not None else base
-        eligible = (job["eligible"] and jid not in excl
-                    and (forecast is not None or q_busy.get(job["queue_id"], 0) < job["par"])
+        par_blocked = forecast is None and q_busy.get(job["queue_id"], 0) >= job["par"]
+        if include_blocked:
+            job["par_blocked"] = job["eligible"] and par_blocked
+        eligible = (job["eligible"] and jid not in excl and not par_blocked
                     and (card is None or _job_matches_card(job, card, eff_now, fresh=fresh)))
         if ctx.budget and (eligible or forecast is not None):
             ok = ctx.budget.allows(conn, pid, eff_now, job, ctx.limits[jid], replace=not include_inflight_grabs,

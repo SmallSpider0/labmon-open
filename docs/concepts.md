@@ -240,7 +240,7 @@
 | 228 | Colab 池自动抢卡、心跳按池提交、会话身份与操作授权 | `agent.provider_record_heartbeat`、`colab_pool.provider._sample_order`、`colab_cli.new_refused`、`labmon_agent._win_task_error`、`colab_host.ProviderLocalState`、`colab_host._has_session_fields`、`ColabHostDaemon._is_owned_locally`、`colab_pool/model.py`（`normalize_colab_targets`、`COLAB_ACCEL_SPECS`、`session_key`、`session_index`、`anonymous_baseline`、`conflicting_anonymous_sessions`、`is_pool_owned_session`、`session_changes_blocked`）、`grab.py`、`sessions.py`、`store.launch_reserved` | [→](concepts/colab.md#c228) |
 | 229 | Colab 池互信热卡连续复用 | `colab_pool/leases.py` / `attempts.py` / `guard.recover_idle_holds_in_tx` | [→](concepts/colab.md#c229) |
 | 230 | Colab 池成员权重、公平选单 | `colab_pool/schedule.py` / `pools.py` | [→](concepts/colab.md#c230) |
-| 231 | Colab 池并发探测 | `colab_cli.classify_error`、`colab_pool/grab.py` | [→](concepts/colab.md#c231) |
+| 231 | Colab 池并发探测 | `colab_cli.classify_error`、`colab_pool/grab.py`、`grab_policy.py`、`grab_history.py` | [→](concepts/colab.md#c231) |
 | 232 | Colab 供给健康与释卡 | `colab_pool.guard.release_permit`、`model.stop_kind`、`colab_vm_guard.py`、`colab.js:colabSupplyMeta` | [→](concepts/colab.md#c232) |
 | 233 | Colab 池成员邀请确认制 | `colab_pool/sharing.py`、`colab.js`（`colabDriveSetupMeta`、`colabDriveShareMeta`） | [→](concepts/colab.md#c233) |
 | 234 | Colab 池三段 Drive 同步与回执确认 | `drive_plan.py`、`attempts.attempt_origin`、`sync._assignment_plan`、`AutoSync._authorization_failure` | [→](concepts/colab.md#c234) |
@@ -332,8 +332,9 @@
 
 - `auto_recover.json` 失败的 `tried` 缺 `submit_sent` 时硬熔断（`domain.fleet_lifecycle._is_submit_hard_tripped`）。各节点已写新格式、旧记录滚出且已过 2027-06-01 可删。
 - 单池 `grab.json` 任务缺 `targets` 时归一化（`fleetgrab._normalize_task` 回退 `target_pool`/`target_spec` 补单元素 `targets`）：旧单池任务均结束并滚出 `MAX_HISTORY=100` 且已过 2027-06-01 可删。
-- 个人 Colab JSON 自动无损迁入 SQLite v5 单人池（`colab_pool.pools.ensure_migrated` 与备机只读回退 `colab_pool.pools._read_legacy_provider_state`，迁完后原 `ephemeral/users/<user>.json` 改名为 `*.migrated`）：全节点迁移完成并过冷备保留期且已过 2027-06-01 可删。
-- 旧单槽启动预约由 `colab_pool.model._restore_start_binding` 按原指令恢复执行身份，既有投递标为未知。旧预约全部结束且可恢复备份不再包含旧预约后可删。
+- 个人 Colab JSON 迁入 SQLite v5 单人池（`colab_pool.pools.ensure_migrated`、备机只读 `_read_legacy_provider_state`），原 `ephemeral/users/<user>.json` 改名 `*.migrated`。全节点迁完、过冷备保留期和 2027-06-01 后可删。
+- `colab_pool.model._restore_start_binding` 恢复旧单槽预约身份，既有投递标未知。预约结清且冷备无旧记录后可删。
+- Colab 旧让位记录滚出历史后可删 `grab_history.LEGACY_NOTE` 匹配。
 - 旧版抢卡锁创建与排空同刻，覆盖已有自动预备时保留原创建时间。迁移仅删除纯锁，叠加锁恢复软截止。旧版抢卡在 `res` 写入的 `drain_reason=grab` 全部结清后，可删 `renew.lock_drain` 中先加独立锁再撤旧锁的迁移分支及已停机清理 `forget_stopped_grab`。
 - 抢卡配置缺 `interval_s` 时只读回退（`fleetgrab.normalize_grab_settings` 与前端 `common.js:grabIntervalNormSec` 依次回退 `min_s` / `min_min * 60` 并钳位至 `[15, 3600]`）：存量 `grab.json`、SQLite `colab_pools` 与离线旧快照均重存单一 `interval_s` 格式并过冷备保留期且已过 2027-06-01 可删。
 - 旧 `overview/tell.jsonl` 可能缺 `quiet`。`waits.is_quiet_wake` 对缺字段的旧 `page:report:` 与不含 `skill` 更新提示的旧 `page:deploy:` 暂按纯信息通知处理；旧行滚出 7 天保留期后可删。
