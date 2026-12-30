@@ -39,6 +39,7 @@ body { margin: 0; padding: calc(14px + env(safe-area-inset-top)) calc(20px + env
 .project-title h1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pcol-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; flex: none; box-shadow: 0 0 0 1.5px var(--card), 0 0 0 2.5px color-mix(in srgb, var(--fg) 14%, transparent); }
 .project-actions { display: flex; gap: 6px; white-space: nowrap; }
+.project-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 8px; }
 .project-meta, .project-feedback { grid-column: 1 / -1; overflow-wrap: anywhere; }
 .project-feedback:empty { display: none; }
 .top h1 { font-size: 17px; font-weight: 650; margin: 0; }
@@ -101,6 +102,10 @@ body { margin: 0; padding: calc(14px + env(safe-area-inset-top)) calc(20px + env
 .cols.stack { grid-template-columns: minmax(0, 1fr); }
 .minis { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; margin-top: 6px; }
 .mini { background: var(--soft); border-radius: 8px; padding: 6px 9px 4px; min-width: 0; }
+.mini > .row.sm { flex-wrap: wrap; align-items: baseline; gap: 1px 6px; }
+.mini > .row.sm > .mut.ell { flex: 1 1 auto; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.mini > .row.sm > .sp { display: none; }
+.mini > .row.sm > b.nw { margin-left: auto; max-width: 100%; white-space: normal; text-align: right; }
 .grow { display: grid; grid-template-columns: minmax(80px, 10em) minmax(48px, 1fr) var(--gcnt-w, minmax(56px, max-content)) minmax(74px, max-content); gap: 8px; align-items: center; padding: 4px 0; }
 .grow[data-gid] { cursor: pointer; border-radius: 6px; padding: 4px 6px; margin: 0 -6px; transition: background .12s; }
 .grow[data-gid]:hover { background: var(--soft); }
@@ -354,6 +359,9 @@ tr.run td { background: color-mix(in srgb, var(--warn) 7%, transparent); }
   .jdet, .jdet > tbody { display: block; width: 100%; }
   .jdet tr.m-hd { display: none; }
   .jdet tr:not(.m-hd):not(.m-empty) { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px 6px; padding: 8px 2px; border-bottom: 1px solid var(--line); align-items: baseline; }
+  .jdet tr.run { background: color-mix(in srgb, var(--warn) 7%, transparent); border-radius: 6px; padding: 8px 6px; }
+  .jdet tr.hl { background: color-mix(in srgb, var(--accent) 14%, transparent); border-radius: 6px; padding: 8px 6px; }
+  .jdet tr.run td, .jdet tr.hl td { background: transparent; }
   .jdet tr:last-child { border-bottom: 0; }
   .jdet tr.m-empty { display: block; }
   .jdet tr.m-empty > td { display: block; border-bottom: 0; padding: 6px 0; }

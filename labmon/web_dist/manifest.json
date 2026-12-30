@@ -22,7 +22,7 @@
     },
     "v2-project": {
       "file": "v2-project.js",
-      "sha256": "2623239c40df75f70e46cb952e60524a9d50467cdccc118521df67ad7ec2b41b"
+      "sha256": "2cf308211d59b0796e989abc41e6f1a58623ee0c6a3c1c96b7907bdfdafd2bdb"
     }
   },
   "format": "iife",

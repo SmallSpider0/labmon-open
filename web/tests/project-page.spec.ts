@@ -42,7 +42,45 @@ const DICT: Readonly<Record<Language, Readonly<Record<string, string>>>> = {
     "member.page_res_fold_embed": "Resources (collapsed)",
     "member.page_res_fold_n": "Resources · {n} hosts",
     "member.page_res_fold_hint": " (expand)",
+    "member.page_res_title": "Resources",
+    "member.page_res_sub": "GPU / CPU / RAM / Disk",
+    "member.page_res_hrs": "{n}h",
+    "member.page_res_load_err": "Res err: {msg}",
+    "member.page_res_loading": "Loading resources…",
+    "member.page_res_empty": "No host resources",
     "member.page_jdet_sum": "Jobs ({n})",
+    "member.page_jdet_search_ph": "Search jobs",
+    "member.page_jdet_search_aria": "Search jobs",
+    "member.page_jdet_clear": "Clear",
+    "member.page_jdet_lane_pfx": "Lane",
+    "member.page_jdet_lane_all_n": "All {n} lanes",
+    "member.page_jdet_lane_aria": "Filter by lane",
+    "member.page_jdet_lane_search": "Search lane",
+    "member.page_tl_hf_all": "All {n}",
+    "member.page_jdet_gfilt_aria": "Filter by group",
+    "member.page_jdet_gfilt_search": "Search group",
+    "member.page_jdet_load_err": "Jobs err: {msg}",
+    "member.page_jdet_loading": "Loading jobs…",
+    "member.page_jdet_page_zero": "0 items",
+    "member.page_jdet_prev": "Prev",
+    "member.page_jdet_next": "Next",
+    "member.page_jdet_th_job": "Job",
+    "member.page_jdet_th_st": "Status",
+    "member.page_jdet_th_est": "Est",
+    "member.page_jdet_th_used": "Used",
+    "member.page_jdet_th_start": "Start",
+    "member.page_jdet_th_end": "End",
+    "member.page_jdet_th_out": "Output",
+    "member.page_jdet_dl_est": "Est",
+    "member.page_jdet_dl_used": "Used",
+    "member.page_jdet_dl_end": "End",
+    "common.fm_all": "All",
+    "common.fm_opt_def": "option",
+    "common.fm_aria": "Filter",
+    "common.fm_aria_p": "Filter by {p}",
+    "common.fm_search_ph": "Search {p}…",
+    "common.fm_search_aria": "Search {p}",
+    "common.fm_empty": "No matches",
     "common.feat_maintenance_retry_label": "Maint retry",
   },
   en: {
@@ -78,7 +116,45 @@ const DICT: Readonly<Record<Language, Readonly<Record<string, string>>>> = {
     "member.page_res_fold_embed": "Resources",
     "member.page_res_fold_n": "Resources · {n}",
     "member.page_res_fold_hint": " (open)",
+    "member.page_res_title": "Resources",
+    "member.page_res_sub": "GPU / CPU / RAM / Disk",
+    "member.page_res_hrs": "{n}h",
+    "member.page_res_load_err": "Res err: {msg}",
+    "member.page_res_loading": "Loading resources…",
+    "member.page_res_empty": "No host resources",
     "member.page_jdet_sum": "Job details ({n})",
+    "member.page_jdet_search_ph": "Search jobs",
+    "member.page_jdet_search_aria": "Search jobs",
+    "member.page_jdet_clear": "Clear",
+    "member.page_jdet_lane_pfx": "Lane",
+    "member.page_jdet_lane_all_n": "All {n} lanes",
+    "member.page_jdet_lane_aria": "Filter by lane",
+    "member.page_jdet_lane_search": "Search lane",
+    "member.page_tl_hf_all": "All {n}",
+    "member.page_jdet_gfilt_aria": "Filter by group",
+    "member.page_jdet_gfilt_search": "Search group",
+    "member.page_jdet_load_err": "Jobs err: {msg}",
+    "member.page_jdet_loading": "Loading jobs…",
+    "member.page_jdet_page_zero": "0 items",
+    "member.page_jdet_prev": "Prev",
+    "member.page_jdet_next": "Next",
+    "member.page_jdet_th_job": "Job",
+    "member.page_jdet_th_st": "Status",
+    "member.page_jdet_th_est": "Est",
+    "member.page_jdet_th_used": "Used",
+    "member.page_jdet_th_start": "Start",
+    "member.page_jdet_th_end": "End",
+    "member.page_jdet_th_out": "Output",
+    "member.page_jdet_dl_est": "Est",
+    "member.page_jdet_dl_used": "Used",
+    "member.page_jdet_dl_end": "End",
+    "common.fm_all": "All",
+    "common.fm_opt_def": "option",
+    "common.fm_aria": "Filter",
+    "common.fm_aria_p": "Filter by {p}",
+    "common.fm_search_ph": "Search {p}…",
+    "common.fm_search_aria": "Search {p}",
+    "common.fm_empty": "No matches",
     "common.feat_maintenance_retry_label": "Retry",
   },
 };
@@ -86,6 +162,8 @@ const DICT: Readonly<Record<Language, Readonly<Record<string, string>>>> = {
 function makeBridge(langRef: { cur: Language }): ProjectHostBridge & {
   morphHtml: ReturnType<typeof vi.fn>;
   onToggleDetails: ReturnType<typeof vi.fn>;
+  onJobFilter: ReturnType<typeof vi.fn>;
+  onMenuState: ReturnType<typeof vi.fn>;
   onFlush: ReturnType<typeof vi.fn>;
 } {
   return {
@@ -103,6 +181,8 @@ function makeBridge(langRef: { cur: Language }): ProjectHostBridge & {
       el.innerHTML = html;
     }),
     onToggleDetails: vi.fn(),
+    onJobFilter: vi.fn(),
+    onMenuState: vi.fn(),
     onFlush: vi.fn(),
   };
 }
@@ -265,12 +345,12 @@ function sampleContext(overrides: Partial<ProjectHostContext> = {}): ProjectHost
       foldEmbed: false,
       hostCount: 4,
       warnHtml: "",
-      innerHtml: '<div id="res-sec">res</div>',
+      card: null,
     },
     jobs: {
       total: 10,
       open: false,
-      innerHtml: '<div id="jdet-body">jobs</div>',
+      inner: null,
     },
     footText: "Auto refresh 60s",
     ...overrides,
@@ -356,8 +436,8 @@ describe("ProjectPage", () => {
           items: [{ ...sampleContext().topline!.escalations.items[0]!, summary: xss, ask: xss }],
         },
       },
-      jobs: { total: 10, open: false, innerHtml: '<div id="jdet-body">rows</div>' },
-      resources: { folded: true, open: false, foldEmbed: true, hostCount: 0, warnHtml: "", innerHtml: '<div id="res-sec">r</div>' },
+      jobs: { total: 10, open: false, inner: null },
+      resources: { folded: true, open: false, foldEmbed: true, hostCount: 0, warnHtml: "", card: null },
     });
     const w = mount(ProjectPage, { props: { lang: "en", context: ctx, bridge } });
     expect(w.find("script").exists()).toBe(false);
@@ -383,5 +463,131 @@ describe("ProjectPage", () => {
     rgrpEl.open = false;
     await w.find("details.rgrp").trigger("toggle");
     expect(bridge.onToggleDetails).toHaveBeenCalledWith("rgrp", false, "g1");
+  });
+
+  it("renders native resources card and lite job table with shared FilterMenu", async () => {
+    const langRef: { cur: Language } = { cur: "en" };
+    const bridge = makeBridge(langRef);
+    const xss = '<script>bad()</script>';
+    const laneOpts = [
+      { value: "", label: "All 6 lanes", dot: "", search: "" },
+      ...[1, 2, 3, 4, 5, 6].map((i) => ({ value: `l${i}`, label: `lane-${i}`, dot: "", search: `lane-${i}` })),
+    ];
+    const ctx = sampleContext({
+      resources: {
+        folded: false,
+        open: true,
+        foldEmbed: false,
+        hostCount: 1,
+        warnHtml: "",
+        card: {
+          hrs: 24,
+          helpHtml: "",
+          bannerKind: "err",
+          bannerErr: "timeout",
+          hosts: [
+            {
+              key: "srv-a",
+              pool: "p1",
+              returned: false,
+              headHtml: "srv-a",
+              retNote: "",
+              chipsHtml: '<span class="chip">ok</span>',
+              tiles: [
+                {
+                  labelHtml: "CPU",
+                  valHtml: "95%",
+                  chartHtml: '<svg class="ch"></svg>',
+                  tip: "cpu-tip",
+                },
+              ],
+            },
+          ],
+        },
+      },
+      jobs: {
+        total: 12,
+        open: true,
+        inner: {
+          isLite: true,
+          statuses: [
+            { key: "active", label: "Active", active: true },
+            { key: "all", label: "All", active: false },
+          ],
+          q: "alpha",
+          laneValue: "",
+          laneUseMenu: true,
+          laneOptions: laneOpts,
+          groupValue: "",
+          groupUseMenu: false,
+          groupOptions: [{ value: "", label: "All", dot: "", search: "" }],
+          net: {
+            focusNote: "",
+            err: "",
+            loading: false,
+            loaded: true,
+            emptyText: "Empty",
+            showZeroPrev: false,
+            rows: [
+              {
+                domId: "job-l1-j1",
+                idx: 0,
+                lane: "l1",
+                id: xss,
+                running: true,
+                hl: true,
+                color: "#378ADD",
+                gpuBadge: "0,1",
+                ltBtnHtml: "",
+                laneSub: "srv-a",
+                vramHtml: "",
+                drHtml: "",
+                blkHtml: "",
+                artText: "out/j1",
+                artTip: "out/j1",
+                statusBadgeHtml: '<span class="badge b-ok">run</span>',
+                migBadgeHtml: "",
+                prog: "2/5",
+                execTxt: "",
+                execPool: false,
+                estHtml: "10m",
+                usedText: "4m",
+                startText: "10:00",
+                endText: "10:10",
+                outCls: "mut",
+                outTxt: xss,
+                outTip: xss,
+              },
+            ],
+            rangeText: "1-1 / 12",
+            pageText: "1 / 1",
+            canPrev: false,
+            canNext: true,
+          },
+          legacyBodyHtml: "",
+        },
+      },
+    });
+    const w = mount(ProjectPage, { props: { lang: "en", context: ctx, bridge } });
+    expect(w.find("script").exists()).toBe(false);
+    expect(w.find("#res-sec").exists()).toBe(true);
+    expect(w.find('[data-rw="24"]').classes()).toContain("on");
+    expect(w.find("[data-res-retry]").exists()).toBe(true);
+    expect(w.find("#jdet-body tr.run.hl").exists()).toBe(true);
+    expect(w.find('[data-jpage="next"]').attributes("disabled")).toBeUndefined();
+    expect(w.find('[data-jpage="prev"]').attributes("disabled")).toBeDefined();
+    expect(w.find("tr.run").text()).toContain(xss);
+    expect(w.html()).not.toMatch(RAW_KEY_RE);
+
+    await w.find('[data-fmenu="jlane"]').trigger("click");
+    expect(bridge.onMenuState).toHaveBeenLastCalledWith("jlane");
+    await w.find('[data-fmopt="jlane"][data-fmval="l2"]').trigger("click");
+    expect(bridge.onJobFilter).toHaveBeenCalledWith("lane", "l2");
+    expect(bridge.onMenuState).toHaveBeenLastCalledWith(null);
+
+    await w.find('[data-fmenu="jlane"]').trigger("click");
+    expect(bridge.onMenuState).toHaveBeenLastCalledWith("jlane");
+    w.unmount();
+    expect(bridge.onMenuState).toHaveBeenLastCalledWith(null);
   });
 });

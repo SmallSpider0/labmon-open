@@ -1,28 +1,37 @@
 /* ---------- 资源小图 ---------- */
-function resourcesCardInner() {
+function projectResourcesCardModel() {
   const hrs = LS.get("rw", 6), t0 = NOW - hrs * 3600;
-  const tile = (label, val, ch, tt) => `<div class="mini" ${tt ? tip(tt) : ""}><div class="row sm"><span class="mut ell">${label}</span><span class="sp"></span><b class="num nw">${val}</b></div>${ch}</div>`;
   const line = (pts, ymax, fmt, o = {}) => chart({series: [{name: "", color: o.color || "var(--accent)", pts}], t0, t1: NOW, ymax, fmt, thr: o.thr});
-  const block = (head, chips, tiles, pool = "") => `<div class="hgrp"${pool ? ` data-pool="${esc(pool)}"` : ""}><div class="row hhd"><b class="nw">${head}</b><span class="chips">${chips.join("")}</span></div><div class="minis">${tiles.join("")}</div></div>`;
-  const out = [];
+  const hosts = [];
   // 每台主机一组：组头放状态与小标签（温度功耗、检查、本项目存储），组内小图不再重复主机名
   for (const h of D.hosts) {
     if (h.pool) continue;                              // 算力池（#24）：没有 GPU 与挂载点，车道在下面照常列
     if (h.returned) {
       if (!retShown(h)) continue;                      // 已还、任务都跑完了：顶栏收成「已还 N 台」
       const ls = D.lanes.filter(l => l.host === h.id), via = ls.find(l => l.read_via)?.read_via;
-      out.push(`<div class="hgrp"><div class="row hhd mut"><b class="nw"><span class="cdot" style="background:var(--faint)"></span> ${esc(h.label)}</b>
-        <span class="sm">${esc(t("member.page_res_ret", {at: ts(h.returned)}) + (ls.length ? (via ? t("member.page_res_ret_via", {via}) : t("member.page_res_ret_frozen")) : ""))}</span></div></div>`);
+      hosts.push({
+        key: String(h.id || h.label || ""),
+        pool: "",
+        returned: true,
+        headHtml: `<span class="cdot" style="background:var(--faint)"></span> ${esc(h.label)}`,
+        retNote: t("member.page_res_ret", {at: ts(h.returned)}) + (ls.length ? (via ? t("member.page_res_ret_via", {via}) : t("member.page_res_ret_frozen")) : ""),
+        chipsHtml: "",
+        tiles: [],
+      });
       continue;
     }
     const H = HIST(h.id), cg = h.cgroup || {}, gp = h.gpus || [], tiles = [], chips = [];
     if (gp.length) {
       const series = gp.map((g, k) => ({name: gp.length > 1 ? "GPU" + g.index : "", color: CC[k % CC.length], pts: H.filter(r => r.busy && r.busy[k] != null).map(r => [r.t, r.busy[k]])}));
       const U = utilText(utilAvg(gp.map(g => gpuBusy(h, g.index)), gp.map(g => g.util)));
-      tiles.push(tile(t(gp.length > 1 ? "member.page_res_gpu_n" : "member.page_res_gpu", {n: gp.length}), `${U.big}${U.span ? `<span class="mut" style="font-weight:400"> ${esc(U.span)}</span>` : ""}`, chart({series, t0, t1: NOW, ymax: 100, fmt: v => f1(v, 0) + "%"}),
-        U.tip + "\n" + t("member.page_res_gpu_curve") + "\n\n" + gp.map(g => g.backend === "mps"
+      tiles.push({
+        labelHtml: esc(t(gp.length > 1 ? "member.page_res_gpu_n" : "member.page_res_gpu", {n: gp.length})),
+        valHtml: `${U.big}${U.span ? `<span class="mut" style="font-weight:400"> ${esc(U.span)}</span>` : ""}`,
+        chartHtml: chart({series, t0, t1: NOW, ymax: 100, fmt: v => f1(v, 0) + "%"}),
+        tip: U.tip + "\n" + t("member.page_res_gpu_curve") + "\n\n" + gp.map(g => g.backend === "mps"
           ? t("member.page_res_mps_tip", {idx: g.index, name: g.name || "Apple Silicon (MPS)"})
-          : `GPU${g.index} ${g.name}  ${utilText(gpuBusy(h, g.index), g.util).big}  ${f1(g.temp, 0)}°C  ${f1(g.power, 0)}/${f1(g.power_limit, 0)} W`).join("\n")));
+          : `GPU${g.index} ${g.name}  ${utilText(gpuBusy(h, g.index), g.util).big}  ${f1(g.temp, 0)}°C  ${f1(g.power, 0)}/${f1(g.power_limit, 0)} W`).join("\n"),
+      });
       const tot = sum(gp.map(g => g.mem_total)) / 1024;     // 显存探针给的是 MiB
       const uInfos = gp.map(g => ({g, u: gpuUnacctInfo(null, g)}));
       const unacctG = uInfos.filter(x => x.u.active);
@@ -42,11 +51,13 @@ function resourcesCardInner() {
           : unsplitBadges || (anyUnavail
               ? ` <span class="badge b-mute">${esc(t("member.page_res_qfail"))}</span>`
               : "");
-      const memVal = f1(sum(gp.map(g => g.mem_used)) / 1024, 1) + " GiB" + vBadge;
       const mpsOnly = gp.every(g => g.backend === "mps");
-      tiles.push(tile(`${t(mpsOnly ? "member.page_res_mps_vram" : "member.page_res_vram")} · ${f1(tot, 0)} GiB`, memVal,
-        line(H.filter(r => r.mem).map(r => [r.t, sum(r.mem) / 1024]), tot, v => f1(v) + " GiB"),
-        [unacctTip, procTip || (mpsOnly ? t("member.page_res_mps_mem_note") : unacctTip ? "" : t("member.page_no_gpu_proc"))].filter(Boolean).join("\n")));
+      tiles.push({
+        labelHtml: esc(`${t(mpsOnly ? "member.page_res_mps_vram" : "member.page_res_vram")} · ${f1(tot, 0)} GiB`),
+        valHtml: f1(sum(gp.map(g => g.mem_used)) / 1024, 1) + " GiB" + vBadge,
+        chartHtml: line(H.filter(r => r.mem).map(r => [r.t, sum(r.mem) / 1024]), tot, v => f1(v) + " GiB"),
+        tip: [unacctTip, procTip || (mpsOnly ? t("member.page_res_mps_mem_note") : unacctTip ? "" : t("member.page_no_gpu_proc"))].filter(Boolean).join("\n"),
+      });
       // 8 卡等高密主机（> 4 卡）收拢温度/功耗为单个汇总芯片，防 .hhd .chips 平铺撑爆标题行（#889）；悬停列出全卡明细
       if (gp.length > 4 && !mpsOnly) {
         const temps = gp.map(g => finiteNum(g.temp)).filter(v => v != null);
@@ -64,19 +75,29 @@ function resourcesCardInner() {
       }
     }
     const cv = cpuView(h);
-    if (cv.has) tiles.push(tile(cv.quota ? t("member.page_res_cpu_q", {q: Number.isInteger(cv.quota) ? cv.quota : f1(cv.quota, 1)}) : "CPU",
-      `<span style="${cv.level ? `color:var(--${cv.level})` : ""}">${esc(cv.short)}${cv.thrStr ? ` · ${esc(cv.thrStr)}` : ""}</span>`,
-      line(H.filter(r => r.cpu_pct != null).map(r => [r.t, Math.min(100, Math.max(0, r.cpu_pct))]), 100, v => f1(v, 0) + "%", {color: "var(--cpu)"}), cv.tip));
-    if (cg.mem_rss || cg.mem_used) tiles.push(tile(t("member.page_res_ram") + (cg.mem_limit ? " · " + f1(cg.mem_limit / GIB, 0) + " GiB" : ""), f1((cg.mem_rss || 0) / GIB, 1) + " GiB",
-      line(H.filter(r => r.ram).map(r => [r.t, r.ram / GIB]), 0, v => f1(v) + " GiB"), t("member.page_res_ram_tip", {rss: f1((cg.mem_rss || 0) / GIB), used: f1((cg.mem_used || 0) / GIB)})));
+    if (cv.has) tiles.push({
+      labelHtml: esc(cv.quota ? t("member.page_res_cpu_q", {q: Number.isInteger(cv.quota) ? cv.quota : f1(cv.quota, 1)}) : "CPU"),
+      valHtml: `<span style="${cv.level ? `color:var(--${cv.level})` : ""}">${esc(cv.short)}${cv.thrStr ? ` · ${esc(cv.thrStr)}` : ""}</span>`,
+      chartHtml: line(H.filter(r => r.cpu_pct != null).map(r => [r.t, Math.min(100, Math.max(0, r.cpu_pct))]), 100, v => f1(v, 0) + "%", {color: "var(--cpu)"}),
+      tip: cv.tip,
+    });
+    if (cg.mem_rss || cg.mem_used) tiles.push({
+      labelHtml: esc(t("member.page_res_ram") + (cg.mem_limit ? " · " + f1(cg.mem_limit / GIB, 0) + " GiB" : "")),
+      valHtml: esc(f1((cg.mem_rss || 0) / GIB, 1) + " GiB"),
+      chartHtml: line(H.filter(r => r.ram).map(r => [r.t, r.ram / GIB]), 0, v => f1(v) + " GiB"),
+      tip: t("member.page_res_ram_tip", {rss: f1((cg.mem_rss || 0) / GIB), used: f1((cg.mem_used || 0) / GIB)}),
+    });
     const isEph = isEphemeralHost(h);
     for (const m of h.mounts || []) {     // 采集给的是 GB（历史曲线也是），换成 GiB
       const low = m.min_gb != null && m.avail_gb < m.min_gb;
       const kindNote = m.kind === "cloud" ? "\n" + t("member.page_res_mnt_cloud_tip") : m.kind === "local" ? "\n" + t("member.page_res_mnt_local_tip") : "";
       const mLabel = esc(m.label) + (m.kind === "cloud" ? esc(t("member.page_res_mnt_cloud")) : m.kind === "local" && isEph ? esc(t("member.page_res_mnt_local")) : "");
-      tiles.push(tile(mLabel, `<span style="${low ? "color:var(--bad)" : ""}">${esc(t("member.page_res_free_gib", {free: f1(m.avail_gb)}))}</span>`,
-        line(H.filter(r => r.disk && r.disk[m.path] != null).map(r => [r.t, r.disk[m.path]]), 0, v => t("member.page_res_free_gib", {free: f1(v)}), {color: low ? "var(--bad)" : "var(--muted)", thr: m.min_gb != null ? m.min_gb : null}),
-        `${m.path}\n${t("member.page_res_mnt_tip", {tot: f1(m.total_gb, 0), pct: f1(m.used_pct, 1)})}${m.min_gb != null ? t("member.page_res_mnt_min", {min: f1(m.min_gb, 0)}) : ""}${kindNote}`));
+      tiles.push({
+        labelHtml: mLabel,
+        valHtml: `<span style="${low ? "color:var(--bad)" : ""}">${esc(t("member.page_res_free_gib", {free: f1(m.avail_gb)}))}</span>`,
+        chartHtml: line(H.filter(r => r.disk && r.disk[m.path] != null).map(r => [r.t, r.disk[m.path]]), 0, v => t("member.page_res_free_gib", {free: f1(v)}), {color: low ? "var(--bad)" : "var(--muted)", thr: m.min_gb != null ? m.min_gb : null}),
+        tip: `${m.path}\n${t("member.page_res_mnt_tip", {tot: f1(m.total_gb, 0), pct: f1(m.used_pct, 1)})}${m.min_gb != null ? t("member.page_res_mnt_min", {min: f1(m.min_gb, 0)}) : ""}${kindNote}`,
+      });
     }
     for (const c of h.checks || []) {
       const col = c.state === "ok" ? "var(--ok)" : c.state === "fail" ? "var(--faint)" : "var(--line)";
@@ -89,23 +110,31 @@ function resourcesCardInner() {
     if (wd || sh.length || loc) chips.push(storageChip(sg, sh, loc, lb, wd));
     const st = hostState(h, NOW), opL = !h.ok && !isEph ? hostOpLabel(h) : "";
     const tagsHtml = hostTags(h, {now: NOW}), exHtml = expiryHtml(h, NOW);
-    const head = `<span class="cdot" style="background:${st.dot}" ${tip(st.tip)}></span> ${esc(h.label)} ${hostStateBadge(h, NOW)}${tagsHtml ? " " + tagsHtml : ""}${outOfScopeBadge(h)}${exHtml ? ` <span class="sm mut">· ${exHtml}</span>` : ""}${h.stale ? ` <span class="sm${opL ? " mut" : ""}"${opL ? "" : ' style="color:var(--bad)"'}>${esc(t("member.page_res_stale", {at: ts(h.last_ok)}))}</span>` : ""}`;
-    out.push(block(head, chips, tiles.length ? tiles : [`<div class="sm mut">${esc(t("member.page_no_data"))}</div>`], h.pool_label || ""));
+    const headHtml = `<span class="cdot" style="background:${st.dot}" ${tip(st.tip)}></span> ${esc(h.label)} ${hostStateBadge(h, NOW)}${tagsHtml ? " " + tagsHtml : ""}${outOfScopeBadge(h)}${exHtml ? ` <span class="sm mut">· ${exHtml}</span>` : ""}${h.stale ? ` <span class="sm${opL ? " mut" : ""}"${opL ? "" : ' style="color:var(--bad)"'}>${esc(t("member.page_res_stale", {at: ts(h.last_ok)}))}</span>` : ""}`;
+    hosts.push({key: String(h.id || h.label || ""), pool: String(h.pool_label || ""), returned: false, headHtml, retNote: "", chipsHtml: chips.join(""), tiles});
   }
-  const resBanner = D.lite && D.lite_meta?.history_omitted
-    ? (RES_STATE.err
-      ? `<div class="res-loading sm" role="alert"><span class="jdet-err">${esc(t("member.page_res_load_err", {msg: RES_STATE.err}))}</span><button type="button" class="btn" data-res-retry>${esc(t("member.page_retry"))}</button></div>`
-      : !RES_STATE.loaded ? `<div class="res-loading sm mut" role="status">${esc(t("member.page_res_loading"))}</div>` : "")
-    : (D.lite && RES_STATE.err
-      ? `<div class="res-loading sm" role="alert"><span class="jdet-err">${esc(t("member.page_res_load_err", {msg: RES_STATE.err}))}</span><button type="button" class="btn" data-res-retry>${esc(t("member.page_retry"))}</button></div>` : "");
-  return `<div class="card" id="res-sec" style="margin-top:10px"><div class="row"><span class="hd">${esc(t("member.page_res_title"))}</span>${helpTip("p_resources")}<span class="sm mut hide-sm">${esc(t("member.page_res_sub"))}</span><span class="sp"></span>
-    <div class="seg">${[6, 24].map(v => `<button data-rw="${v}" class="${v === hrs ? "on" : ""}">${esc(t("member.page_res_hrs", {n: v}))}</button>`).join("")}</div></div>
+  const bannerKind = D.lite && D.lite_meta?.history_omitted
+    ? (RES_STATE.err ? "err" : !RES_STATE.loaded ? "loading" : "")
+    : (D.lite && RES_STATE.err ? "err" : "");
+  return {hrs, helpHtml: helpTip("p_resources"), bannerKind, bannerErr: bannerKind === "err" ? String(RES_STATE.err || "") : "", hosts};
+}
+function resourcesCardFromModel(m) {
+  const tile = tl => `<div class="mini" ${tl.tip ? tip(tl.tip) : ""}><div class="row sm"><span class="mut ell">${tl.labelHtml}</span><span class="sp"></span><b class="num nw">${tl.valHtml}</b></div>${tl.chartHtml}</div>`;
+  const out = m.hosts.map(h => h.returned
+    ? `<div class="hgrp"><div class="row hhd mut"><b class="nw">${h.headHtml}</b><span class="sm">${esc(h.retNote)}</span></div></div>`
+    : `<div class="hgrp"${h.pool ? ` data-pool="${esc(h.pool)}"` : ""}><div class="row hhd"><b class="nw">${h.headHtml}</b><span class="chips">${h.chipsHtml}</span></div><div class="minis">${h.tiles.length ? h.tiles.map(tile).join("") : `<div class="sm mut">${esc(t("member.page_no_data"))}</div>`}</div></div>`);
+  const resBanner = m.bannerKind === "err"
+    ? `<div class="res-loading sm" role="alert"><span class="jdet-err">${esc(t("member.page_res_load_err", {msg: m.bannerErr}))}</span><button type="button" class="btn" data-res-retry>${esc(t("member.page_retry"))}</button></div>`
+    : m.bannerKind === "loading" ? `<div class="res-loading sm mut" role="status">${esc(t("member.page_res_loading"))}</div>` : "";
+  return `<div class="card" id="res-sec" style="margin-top:10px"><div class="row"><span class="hd">${esc(t("member.page_res_title"))}</span>${m.helpHtml}<span class="sm mut hide-sm">${esc(t("member.page_res_sub"))}</span><span class="sp"></span>
+    <div class="seg">${[6, 24].map(v => `<button data-rw="${v}" class="${v === m.hrs ? "on" : ""}">${esc(t("member.page_res_hrs", {n: v}))}</button>`).join("")}</div></div>
     ${resBanner}${out.length ? out.join("") : `<div class="sm mut" style="margin-top:8px">${esc(t("member.page_res_empty"))}</div>`}</div>`;
 }
+function resourcesCardInner() { return resourcesCardFromModel(projectResourcesCardModel()); }
 function projectResourcesShellModel() {
   const open = !!SS.get("resOpen", false);
   // 嵌在工作台里时主机资源与主机页重复，默认收起；独立项目页主机数 ≥ 4 时也默认折叠，并提示告警台数（#259）；折叠态懒渲染跳过重型 SVG 构建（#519）
-  if (EMBED) return {folded: true, open, foldEmbed: true, hostCount: 0, warnHtml: "", innerHtml: open ? resourcesCardInner() : ""};
+  if (EMBED) return {folded: true, open, foldEmbed: true, hostCount: 0, warnHtml: "", card: open ? projectResourcesCardModel() : null};
   const activeHosts = D.hosts.filter(h => !h.pool && (!h.returned || retShown(h)));
   if (activeHosts.length >= 4) {
     const hostWarn = h => ((!h.ok || !!h.stale) && !hostOpLabel(h)) || !!cpuView(h).level
@@ -115,15 +144,15 @@ function projectResourcesShellModel() {
     const warnHtml = warnHosts.length
       ? ` · <span style="color:var(--bad)">${esc(t("member.page_res_fold_warn", {n: warnHosts.length, names: warnHosts.slice(0, 3).map(h => hostShort(h)).join(t("member.page_list_sep")) + (warnHosts.length > 3 ? t("member.page_etc") : "")}))}</span>`
       : "";
-    return {folded: true, open, foldEmbed: false, hostCount: activeHosts.length, warnHtml, innerHtml: open ? resourcesCardInner() : ""};
+    return {folded: true, open, foldEmbed: false, hostCount: activeHosts.length, warnHtml, card: open ? projectResourcesCardModel() : null};
   }
-  return {folded: false, open: true, foldEmbed: false, hostCount: activeHosts.length, warnHtml: "", innerHtml: resourcesCardInner()};
+  return {folded: false, open: true, foldEmbed: false, hostCount: activeHosts.length, warnHtml: "", card: projectResourcesCardModel()};
 }
 function resourcesCard() {
   const m = projectResourcesShellModel();
-  if (!m.folded) return m.innerHtml;
+  if (!m.folded) return resourcesCardFromModel(m.card);
   const sumHtml = m.foldEmbed ? esc(t("member.page_res_fold_embed")) : `${t("member.page_res_fold_n", {n: m.hostCount})}${m.warnHtml}${esc(t("member.page_res_fold_hint"))}`;
-  return `<details class="res" ${m.open ? "open" : 'data-lazy="res"'}><summary>${sumHtml}</summary><div class="lazy-body">${m.innerHtml}</div></details>`;
+  return `<details class="res" ${m.open ? "open" : 'data-lazy="res"'}><summary>${sumHtml}</summary><div class="lazy-body">${m.card ? resourcesCardFromModel(m.card) : ""}</div></details>`;
 }
 
 // 项目根下一个目录的叫法（storage.dirs 的 name）：「.」是项目根本层的文件，空串是还没拆开时的整个项目目录（collect.dir_name 同一口径）
