@@ -132,12 +132,35 @@ function mkEl(tag = "div") {
 
 function mkDoc() {
   const byId = new Map();
+  const trackEl = el => {
+    const syncId = v => {
+      const next = String(v ?? ""), old = el.attrs.id || "";
+      if (old && byId.get(old) === el) byId.delete(old);
+      if (next) { el.attrs.id = next; byId.set(next, el); }
+      else delete el.attrs.id;
+    };
+    Object.defineProperty(el, "id", {
+      configurable: true,
+      get() { return el.attrs.id || ""; },
+      set: syncId,
+    });
+    const origSet = el.setAttribute, origRm = el.removeAttribute;
+    el.setAttribute = (k, v) => {
+      if (k === "id") return syncId(v);
+      origSet(k, v);
+    };
+    el.removeAttribute = k => {
+      if (k === "id") return syncId("");
+      origRm(k);
+    };
+    return el;
+  };
   const doc = {
-    getElementById(id) { if (!byId.has(id)) { const e = mkEl(); e.id = id; byId.set(id, e); } return byId.get(id); },
+    getElementById(id) { if (!byId.has(id)) { const e = trackEl(mkEl()); e.id = id; byId.set(id, e); } return byId.get(id); },
     querySelector(sel) { return typeof sel === "string" && /^#[A-Za-z0-9_-]+$/.test(sel) ? doc.getElementById(sel.slice(1)) : null; },
     querySelectorAll() { return []; },
     addEventListener(type, fn, opt) { (doc.on[type] ||= []).push({fn, cap: opt === true || !!opt?.capture}); }, removeEventListener() {},
-    createElement: mkEl, createElementNS: (_ns, tag) => mkEl(tag), createTextNode: mkText, createComment: mkComment,
+    createElement: tag => trackEl(mkEl(tag)), createElementNS: (_ns, tag) => trackEl(mkEl(tag)), createTextNode: mkText, createComment: mkComment,
     documentElement: mkEl("html"), head: mkEl("head"), body: mkEl("body"), title: "", hidden: false, visibilityState: "visible", on: {},
   };
   doc.activeElement = doc.body;

@@ -15,6 +15,10 @@
     "v2-disk": {
       "file": "v2-disk.js",
       "sha256": "2c47c349db5bc53b45682add8e71268103648a26e0cb2e400603416b08e33c8b"
+    },
+    "v2-overview": {
+      "file": "v2-overview.js",
+      "sha256": "513a81dec19bb180ca0edc9ac51ac3136397af509c2e382bea4c47133fdecb9b"
     }
   },
   "format": "iife",

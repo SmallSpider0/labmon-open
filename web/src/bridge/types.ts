@@ -324,6 +324,154 @@ export interface PeopleHostBridge {
   readonly onFlush?: () => void;
 }
 
+export type OverviewModId = "kpi" | "projects" | "tasks" | "hosts" | "svc" | "rec";
+
+export interface OverviewAlertItem {
+  readonly html: string;
+  readonly hasAct: boolean;
+  readonly tier: "top" | "dsk" | "more";
+}
+
+export interface OverviewSvcHiddenAlert {
+  readonly title: string;
+  readonly parts: string;
+}
+
+export interface OverviewAlertsContext {
+  readonly na: number;
+  readonly expanded: boolean;
+  readonly items: ReadonlyArray<OverviewAlertItem>;
+  readonly toggleMode: "" | "mob" | "dsk" | "all";
+  readonly toggleMoreN: number;
+  readonly toggleMobN: number;
+  readonly ackErr: string;
+  readonly platformFaultHtml: string;
+  readonly reportPending: number;
+  readonly reportHref: string;
+  readonly svcHidden: OverviewSvcHiddenAlert | null;
+}
+
+export interface OverviewKpiCardItem {
+  readonly id: string;
+  readonly title: string;
+  readonly valHtml: string;
+  readonly valStyle: string;
+  readonly subHtml: string;
+  readonly tip: string;
+  readonly href: string;
+  readonly active: boolean;
+}
+
+export interface OverviewKpisContext {
+  readonly colsCls: "k3" | "k4";
+  readonly cards: ReadonlyArray<OverviewKpiCardItem>;
+}
+
+export interface OverviewSvcTileItem {
+  readonly key: string;
+  readonly kHtml: string;
+  readonly vHtml: string;
+  readonly sHtml: string;
+  readonly hit: boolean;
+  readonly cls: string;
+  readonly tip: string;
+}
+
+export interface OverviewSvcCardContext {
+  readonly state: "empty" | "ready";
+  readonly title: string;
+  readonly roleLabel: string;
+  readonly sumBitsHtml: string;
+  readonly howTip: string;
+  readonly badgeText: string;
+  readonly badgeCls: string;
+  readonly expand: boolean;
+  readonly inMaint: boolean;
+  readonly maintText: string;
+  readonly tiles: ReadonlyArray<OverviewSvcTileItem>;
+  readonly warns: ReadonlyArray<string>;
+  readonly errs: ReadonlyArray<string>;
+}
+
+export interface OverviewTlPoolGroup {
+  readonly key: string;
+  readonly label: string;
+}
+
+export interface OverviewTlCtlContext {
+  readonly sig: string;
+  readonly showHost: boolean;
+  readonly showPoolFilter: boolean;
+  readonly poolGroups: ReadonlyArray<OverviewTlPoolGroup>;
+  readonly pool: string;
+  readonly hasFarPlan: boolean;
+  readonly tlFar: "agg" | "detail";
+  readonly canHideIdle: boolean;
+  readonly hideIdle: boolean;
+  readonly idleCount: number;
+  readonly hiddenIdle: number;
+  readonly occHintHtml: string;
+}
+
+export interface OverviewTasksContext {
+  readonly visible: boolean;
+  readonly title: string;
+  readonly helpHtml: string;
+  readonly headHtml: string;
+  readonly hasTl: boolean;
+  readonly tlOpen: boolean;
+  readonly listOpen: boolean;
+  readonly tlKeyOpen: boolean;
+  readonly dispMenuHtml: string;
+  readonly listHtml: string;
+  readonly showNoTlEmpty: boolean;
+  readonly tlCtl: OverviewTlCtlContext | null;
+}
+
+export interface OverviewHostContext {
+  readonly live: boolean;
+  readonly isAdmin: boolean;
+  readonly emptyOnboardOnly: boolean;
+  readonly introHtml: string;
+  readonly checklistHtml: string;
+  readonly personalHintHtml: string;
+  readonly alerts: OverviewAlertsContext;
+  readonly activeOrder: ReadonlyArray<OverviewModId>;
+  readonly alertsAfterKpi: boolean;
+  readonly allHidden: boolean;
+  readonly customHref: string;
+  readonly kpis: OverviewKpisContext;
+  readonly svc: OverviewSvcCardContext | null;
+  readonly projectsHtml: string;
+  readonly hostsHtml: string;
+  readonly recHtml: string;
+  readonly tasks: OverviewTasksContext;
+}
+
+export interface OverviewPageProps {
+  readonly lang: Language;
+  readonly context: OverviewHostContext;
+}
+
+export interface OverviewHomeBridge {
+  readonly t: TranslateFn;
+  readonly lang: () => Language;
+  readonly nav: (href: string) => void;
+  readonly toggleAlerts: () => void;
+  readonly runHomeAction: (act: string) => void;
+  readonly selectTlPool: (key: string) => void;
+  readonly setTlFarMode: (mode: "agg" | "detail") => void;
+  readonly toggleTlIdle: () => void;
+  readonly drawTimeline: () => void;
+  readonly registerTlCtl?: (cb: ((next: OverviewTlCtlContext) => void) | null) => void;
+  readonly syncTopHeight?: () => void;
+  readonly fitPops?: () => void;
+  readonly hideTip?: () => void;
+  readonly iconSvg?: (name: string) => string;
+  readonly morphHtml?: (el: HTMLElement, html: string) => void;
+  readonly onFlush?: () => void;
+}
+
 export interface LogSmokeProps {
   readonly lang: Language;
   readonly title?: string;
@@ -358,6 +506,11 @@ export interface LabmonV2Registry {
     bridge: DiskHostBridge,
     initial: DiskPageProps,
   ) => IslandHandle<DiskPageProps>;
+  mountOverview?: (
+    container: HTMLElement,
+    bridge: OverviewHomeBridge,
+    initial: OverviewPageProps,
+  ) => IslandHandle<OverviewPageProps>;
 }
 
 declare global {

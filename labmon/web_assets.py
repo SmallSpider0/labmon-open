@@ -144,7 +144,7 @@ _LAZY_OVERVIEW_MODULES = (
 _LAZY_OVERVIEW_SET = frozenset(_LAZY_OVERVIEW_MODULES)
 
 # 预构建共享 runtime 与业务岛只供在线总览按需加载，不走模板内联和轻压缩；runtime 必须排在首位保证装载顺序。
-_V2_ISLAND_MODULES = ("v2-runtime", "v2-log", "v2-people", "v2-disk")
+_V2_ISLAND_MODULES = ("v2-runtime", "v2-log", "v2-people", "v2-disk", "v2-overview")
 
 
 def _login_common_js(common_src: str) -> str:

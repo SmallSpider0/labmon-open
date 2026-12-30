@@ -15,6 +15,7 @@ const ISLANDS = [
   { name: "v2-log", globalName: "LabmonV2Log" },
   { name: "v2-people", globalName: "LabmonV2People" },
   { name: "v2-disk", globalName: "LabmonV2Disk" },
+  { name: "v2-overview", globalName: "LabmonV2Overview" },
 ];
 
 const SHARED_DEFINE = {

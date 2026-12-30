@@ -219,7 +219,7 @@ body.mini .sfoot .nav { width: 52px; }
 /* 总览标准化模块容器、前置「项目与调度」融合卡与高密度紧凑主机条（#789） */
 .home-mod { scroll-margin-top: 64px; }
 .home-mod + .home-mod, .home-mod + .alerts, .alerts + .home-mod { margin-top: 12px; }
-.home-mod > .card, .home-mod > .kpis { margin-top: 0; margin-bottom: 0; }
+.home-mod > .card, .home-mod > .kpis, .home-mod > .hm-bridge > .card { margin-top: 0; margin-bottom: 0; }
 #home-alerts { scroll-margin-top: 64px; margin-bottom: 0; }
 .jump-hi > .card, .jump-hi.alerts { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent); transition: border-color .2s, box-shadow .2s; }
 .prows { display: flex; flex-direction: column; }

@@ -43,11 +43,11 @@ RULES = (
         (JS + "home.js", "homePoolStrip"))),
     Rule("ENDED", "已结束实例徽标与原因", 227, JS + "core.js", "ephEndedMeta", (
         (COMMON, "hostState"), (JS + "core.js", "endedAlerts"),
-        (JS + "storage.js", "ephEndedCard"), (JS + "home.js", "home.renderRec"))),
+        (JS + "storage.js", "ephEndedCard"), (JS + "home.js", "homeRecCard"))),
     Rule("LOAD", "算力池负载灯", 53, JS + "core.js", "poolLoadSignal"),
     Rule("MAINT", "主机维护状态", 240, COMMON, "hostMaintState", (
         (JS + "fleet.js", "hostMaintNeed"), (JS + "fleet.js", "hostMaintPopBtns"),
-        (JS + "fleet.js", "hostMaintAct"), (JS + "home.js", "svcCard"))),
+        (JS + "fleet.js", "hostMaintAct"), (JS + "home.js", "homeSvcCardModel"))),
     Rule("DRIVE_SETUP", "Drive 接入状态", 233, COLAB, "colabDriveSetupMeta", ((JS + "core.js", "colabPoolIsUsable"),)),
     Rule("DRIVE_SHARE", "Drive 共享摘要", 233, COLAB, "colabDriveShareMeta"),
     Rule("GPU", "GPU 型号汇总", 219, COMMON, "gpuModelSummary"),
