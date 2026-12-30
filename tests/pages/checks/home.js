@@ -4309,15 +4309,54 @@ module.exports = function register(ctx) {
     const nearCheck = run(CN, `({t1: tlRange().t1, hasFar: document.getElementById("tlbox").innerHTML.includes('data-tl-far-src="backend"')})`);
     ok(nearCheck.t1 >= now + 6 * H && nearCheck.hasFar,
       `近景任务条数远多于远景桶时，首屏 near 仍应完整展示首个近端远景聚合条：${JSON.stringify(nearCheck)}`);
-    // month 模式无参 occNeedPlanH 覆盖未来 +24h（>12h），且纯池 far_agg 不再触发无意义的近景预取
+    // 首屏 lite 下物理机远景桶起点均 >=12h（D.occ["srv-a"] 无 far 条目、但 occ_meta 带 far_agg）：near 模式仍应自动预取首个远期分段并显出物理机远景行；month 模式无参 occNeedPlanH 不退化回 12h
     const SL = clone(S);
     SL.occ = {
       "srv-a": [{p: "proj-a", n: "near_run", lane: "l1", t0: now - 600, t1: now + 1800, g: [0], st: "run"}],
       "pool:a100": [],
     };
     const CL = accCtx(SL, ADMIN_ME, "#/");
+    run(CL, `
+      tlStoreResetPlan({keepLastView: false, bumpReq: true});
+      etagFetch = async (url) => {
+        if (url.includes("plan_only=1")) {
+          return {
+            notModified: false,
+            body: {
+              generated: D.generated,
+              plan_only: true,
+              plan_from: D.generated + 12 * 3600,
+              plan_until: D.generated + 36 * 3600,
+              plan_more: true,
+              plan_end: D.occ_plan_end,
+              occ_meta: D.occ_meta,
+              occ: {
+                "srv-a": [
+                  {p: "proj-a", n: "", lane: null, t0: D.generated + 12 * 3600, t1: D.generated + 18 * 3600, g: [], st: "far", count: 14},
+                ],
+                "pool:a100": [
+                  {p: "proj-b", n: "", lane: null, t0: D.generated + 12 * 3600, t1: D.generated + 18 * 3600, g: [], st: "far", count: 9, pool_plan: true},
+                ],
+              },
+              person_colors: {},
+            },
+          };
+        }
+        return {notModified: false, body: {occ: D.occ, occ_meta: D.occ_meta, days: 30, generated: D.generated, plan_more: false, plan_end: D.occ_plan_end}};
+      };
+    `);
     page(CL, "#/");
-    ok(run(CL, `occNearPinPrefetchH(D.generated, 12)`) === 12, "去掉池待领单独行后，物理机无 pinned 保底块时近景不应为空池额外预取");
+    const preH = run(CL, `occNearPinPrefetchH(D.generated, 12)`);
+    ok(preH === 36, `物理机带 far_agg 且首屏无物理机 far 桶时，occNearPinPrefetchH 应保留 36h 有界预取，实际 ${preH}`);
+    await run(CL, `TIMELINE_STORE.inFlight.planProm || Promise.resolve()`);
+    const prefCheck = run(CL, `({hostFar: occOf("srv-a").filter(x => x.st === "far").length, hasPoolWait: document.getElementById("tlbox").innerHTML.includes("池待领")})`);
+    ok(prefCheck.hostFar === 1 && !prefCheck.hasPoolWait, `自动预取后应加载出物理机远景行且仍不渲染池待领单独行：${JSON.stringify(prefCheck)}`);
+    // 无 far_agg 摘要的普通物理机（仅运行短任务、无 pinned）不得触发无意义预取
+    const SLNoFar = clone(SL);
+    SLNoFar.occ_meta = {"srv-a": {plan_t: now, plan_state: "ready"}, plan_version: "pv-no-far"};
+    const CLNoFar = accCtx(SLNoFar, ADMIN_ME, "#/");
+    page(CLNoFar, "#/");
+    ok(run(CLNoFar, `occNearPinPrefetchH(D.generated, 12)`) === 12, "无 far_agg 且无 pinned 保底块时近景不应触发预取");
     const monthNeed = run(CL, `(() => { TL.cfg.set("tl", "month"); TL.v = null; return occNeedPlanH(); })()`);
     ok(monthNeed > 12, `month 模式无参 occNeedPlanH 应覆盖未来 +24h（>12h），实际 ${monthNeed}`);
   });

@@ -2840,7 +2840,7 @@ function occCoveredPlanH() {
   }
   return baseH;
 }
-// 仅在近景且未手动拖动时，为缺少窗内正常预测、但带首个远期分段内 pinned 保底块的物理机触发有界预取（只读 D.occ，严禁调 occSource() 防递归）
+// 仅在近景且未手动拖动时，为缺少窗内正常预测、但带首个远期分段内 pinned 保底块或物理机远景聚合的可见物理机触发有界预取（只读 D.occ，严禁调 occSource() 防递归）
 function occNearPinPrefetchH(now, baseH) {
   if (TL.v || !D.occ_plan_more) return baseH;
   const mode = TL.cfg ? TL.cfg.get("tl", "near") : ST.get("ovtl", "near");
@@ -2852,6 +2852,12 @@ function occNearPinPrefetchH(now, baseH) {
   const baseUntil = finiteNum(D.occ_plan_until) ?? (now + baseH * 3600);
   const stepLimit = now + stepH * 3600;
   const hostFilter = TLH && Array.isArray(TLH.hs) ? new Set(TLH.hs.map(h => h?.id).filter(Boolean)) : null;
+  let hasFarMeta = false, hasLoadedFar = false;
+  for (const hid of Object.keys(D?.occ_meta || {})) {
+    if (hid === "plan_version" || isPoolId(hid) || (hostFilter && !hostFilter.has(hid))) continue;
+    const m = D.occ_meta[hid];
+    if (m && typeof m === "object" && m.plan_state !== "invalid" && m.far_agg) { hasFarMeta = true; break; }
+  }
   for (const hid of Object.keys(rawOcc)) {
     if (isPoolId(hid) || (hostFilter && !hostFilter.has(hid)) || D?.occ_meta?.[hid]?.plan_state === "invalid") continue;
     const rows = rawOcc[hid];
@@ -2859,6 +2865,11 @@ function occNearPinPrefetchH(now, baseH) {
     let hasNearPlan = false, earliestPin = Infinity;
     for (let i = 0; i < rows.length; i++) {
       const x = rows[i];
+      if (occIsFar(x)) {
+        const t1 = finiteNum(x.t1);
+        if (t1 != null && t1 > now) hasLoadedFar = true;
+        continue;
+      }
       if (!occIsPlan(x)) continue;
       const t0 = finiteNum(x.t0), t1 = finiteNum(x.t1);
       if (t0 == null || t1 == null || t1 <= t0 || t1 <= now) continue;
@@ -2867,6 +2878,7 @@ function occNearPinPrefetchH(now, baseH) {
     }
     if (!hasNearPlan && earliestPin < stepLimit) return stepH;
   }
+  if (hasFarMeta && !hasLoadedFar) return stepH;
   return baseH;
 }
 // 纯标量计算当前视图所需的未来推演小时数（严禁调用 tlRange()/tlOccItems()/occSource()/occCurrentBase()，杜绝数据源选择重入递归，#1253/#1876）
