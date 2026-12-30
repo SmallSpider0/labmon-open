@@ -656,6 +656,26 @@ class BacklogSchedTest(UnitBase, SmallTest):
         self.assertEqual((H.at(T)["owner"], H.S["unacct"], set(H.S["unacct_info"])), ({"c2"}, {"c4"}, {"c1", "c4"}))   # 允许共用卡时外部占卡只在 unacct_info
         self.assertEqual(self.m.room_key(v), self.m.room_key(json.loads(json.dumps(v))))   # 经状态文件来回一趟不变
 
+    def test_follower_probes_without_shared_dispatch(self):
+        from labmon.worker.forecast import passes, process
+        from tools import forecast_bench as bench
+
+        states = bench.synthetic(4)
+        for st in states:
+            st["todo"] = [dict(project="p", root="r", queue="q", joint="j", jobs=["x"])]
+        src, _ = bench.workload(states)
+        src.events = dict(src.events, component=("b", ["a", "b"]))
+        shared = {k: dict(row, fc=False) for k, row in src.queues[2].items()}
+        src.queues = (*src.queues[:2], shared, *src.queues[3:])
+        with mock.patch.object(passes, "backlog_next", wraps=passes.backlog_next) as probe, \
+                mock.patch.object(passes, "backlog_sched", side_effect=AssertionError) as dispatch:
+            result, marks = process._step(src, lambda: False, 0, 0)
+        probe.assert_called_once()
+        dispatch.assert_not_called()
+        self.assertEqual(result["shq"]["j"]["next"], src.as_of)
+        self.assertEqual(marks["input_jobs"], 0)
+        self.assertFalse(result["starts"])
+
     def test_backlog_next(self):
         # 这台最早何时能接这条清单的下一行（状态 next）：同样经 place 判，跳过占位任务、不算依赖；放不下为 None
         q = {"key": "q", "project": "pa", "jobs": [row("h", None, hold=True), row("j1", 60, vram=30.0, deps=["x"])]}

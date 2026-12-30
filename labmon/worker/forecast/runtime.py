@@ -101,6 +101,8 @@ def _plan_drift(old, new, host):
 
 def _published_occ(w, result, pol):
     meta = result["plan_meta"]
+    if meta["planner_host"] != w.host:
+        return _occupancy({w.host: result})
     states = {h: w.peer_st[h] for h in meta["input_versions"] if h in w.peer_st}
     states[w.host] = dict(result, t=result["plan"]["t"], shared_room=result["shv"],
                           job_limit_revision=pol.get("job_limit_revision"), todo=w.todo)
@@ -129,13 +131,15 @@ def _empty_partial(w, result, key):
 def _regresses(w, fc, result, stats):
     """同一主规划机、同一批硬事件才保留旧远景。"""
     old, meta = w.plan_meta or {}, result["plan_meta"]
-    if fc.key == w.plan_key and meta["exact_until"] < old.get("exact_until", 0):
+    shorter = meta["exact_until"] < old.get("exact_until", 0)
+    if shorter and fc.key == w.plan_key:
         return True
     if not stats["partial"] or old.get("planner_host") != meta["planner_host"]:
         return False
     lost = (old.get("aggregate_complete") and not meta["aggregate_complete"]
             or "aggregate" in w.plan and not result["plan"].get("aggregate"))
-    return lost and _same_events(fc.key, w.plan_key)
+    recent = meta["computed_at"] - old.get("computed_at", 0) < _C.FORECAST_EVERY
+    return (lost or shorter and recent) and _same_events(fc.key, w.plan_key)
 
 
 class ForecastRuntime:
@@ -218,7 +222,7 @@ class ForecastRuntime:
                 self._cancel()
             return self.poll(w)
         prior = self.pending and self.pending[0]
-        if prior and prior.key == fc.key and fc.as_of - prior.as_of < _C.FORECAST_EVERY:
+        if prior and fc.as_of - prior.as_of < _C.FORECAST_EVERY and _same_events(fc.key, prior.key):
             self.poll(w)
             return True
         marks.pop("retry_key", None)
@@ -263,9 +267,10 @@ class ForecastRuntime:
     def _changes(self, w, result, pol, aborted, last):
         occ = self.occ
         if result:
+            previous = occ if w.plan_meta and w.plan_meta.get("planner_host") == result["plan_meta"]["planner_host"] else None
             occ = _published_occ(w, result, pol)
-            drift = _drift(self.occ or ({}, set()), occ)
-            if self.occ is None:
+            drift = _drift(previous or ({}, set()), occ)
+            if previous is None:
                 drift["tail_churn"] = 0
         else:
             drift = _drift(({}, set()), ({}, set()))
