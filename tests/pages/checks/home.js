@@ -4281,6 +4281,72 @@ module.exports = function register(ctx) {
     ok(ovInfo.tracks.length === 2 && ovInfo.tracks[0] === 0 && ovInfo.tracks[1] === 1 && ovInfo.layN >= 2
       && ovInfo.ys.length === 2 && ovInfo.ys[0] !== ovInfo.ys[1],
     `重叠后端远景聚合桶须分配不同非负轨道与独立 y 坐标防覆盖：${JSON.stringify(ovInfo)}`);
+
+    // 5) #2188：增强远景聚合条可见度样式（底色/虚线/斜纹/标签类/图例）、近景不误裁首个远景桶、首屏 lite 自动预取远景分段与 month 模式 needPlanH
+    has(svgDay, 'class="tl-far-bg"', "远景聚合条底板应带 tl-far-bg 类以适配深浅双主题不透明度变量");
+    has(svgDay, 'tl-far-multi', "多项目与分量匿名远景块应带 tl-far-multi 类");
+    has(svgDay, 'class="tl-far-txt"', "远景聚合条文字标签应带 tl-far-txt 类以应用加粗与护边样式");
+    has(svgDay, 'stroke-width="1.25"', "远景聚合条虚线边框宽度应提升至 1.25");
+    has(el(CA, "tlkey").innerHTML, 'url(#hatch-far)', "图例中的远景聚合样例应同步叠加斜纹图案");
+    // 物理机近景有 18 条 1-2h 任务、池远景仅 1 条 [2h, 6h] 桶：首屏 near 不得被 90% 长尾规则把首个远景桶截出右界
+    const SN = clone(S);
+    delete SN.occ_days;
+    delete SN.occ_plan_until;
+    SN.occ_plan_more = false;
+    SN.occ = {
+      "srv-a": Array.from({length: 18}, (_, i) => ({
+        p: "proj-a", n: `short_${i}`, lane: `l${i % 4}`, t0: now + i * 180, t1: now + 3600 + (i % 4) * 900, g: [i % 2], st: "plan",
+      })),
+      "pool:a100": [
+        {p: "proj-a", n: "", lane: null, t0: now + 2 * H, t1: now + 6 * H, g: [], st: "far", count: 15, pool_plan: true},
+      ],
+    };
+    const CN = accCtx(SN, ADMIN_ME, "#/");
+    page(CN, "#/");
+    const nearCheck = run(CN, `({t1: tlRange().t1, hasFar: document.getElementById("tlbox").innerHTML.includes('data-tl-far-src="backend"')})`);
+    ok(nearCheck.t1 >= now + 6 * H && nearCheck.hasFar,
+      `近景任务条数远多于远景桶时，首屏 near 仍应完整展示首个近端远景聚合条：${JSON.stringify(nearCheck)}`);
+    // 首屏 lite 下全部远景桶起点均 >=12h（D.occ 无 far 条目、但 occ_meta 带 far_agg）：near 模式自动预取首个远期分段并显出池远景行；month 模式无参 occNeedPlanH 不退化回 12h
+    const SL = clone(S);
+    SL.occ = {
+      "srv-a": [{p: "proj-a", n: "near_run", lane: "l1", t0: now - 600, t1: now + 1800, g: [0], st: "run"}],
+      "pool:a100": [],
+    };
+    const CL = accCtx(SL, ADMIN_ME, "#/");
+    run(CL, `
+      tlStoreResetPlan({keepLastView: false, bumpReq: true});
+      etagFetch = async (url) => {
+        if (url.includes("plan_only=1")) {
+          return {
+            notModified: false,
+            body: {
+              generated: D.generated,
+              plan_only: true,
+              plan_from: D.generated + 12 * 3600,
+              plan_until: D.generated + 36 * 3600,
+              plan_more: true,
+              plan_end: D.occ_plan_end,
+              occ_meta: D.occ_meta,
+              occ: {
+                "pool:a100": [
+                  {p: "proj-a", n: "", lane: null, t0: D.generated + 12 * 3600, t1: D.generated + 18 * 3600, g: [], st: "far", count: 14, pool_plan: true},
+                ],
+              },
+              person_colors: {},
+            },
+          };
+        }
+        return {notModified: false, body: {occ: D.occ, occ_meta: D.occ_meta, days: 30, generated: D.generated, plan_more: false, plan_end: D.occ_plan_end}};
+      };
+    `);
+    page(CL, "#/");
+    const preH = run(CL, `occNearPinPrefetchH(D.generated, 12)`);
+    ok(preH === 36, `首屏 lite 裁掉全部 >=12h 远景桶时，occNearPinPrefetchH 应预取首个远期分段 36h，实际 ${preH}`);
+    await run(CL, `TIMELINE_STORE.inFlight.planProm || Promise.resolve()`);
+    const loadedFar = run(CL, `occOf("pool:a100").filter(x => x.st === "far").length`);
+    ok(loadedFar === 1, `自动预取后应加载出池远景聚合桶，实际 ${loadedFar}`);
+    const monthNeed = run(CL, `(() => { TL.cfg.set("tl", "month"); TL.v = null; return occNeedPlanH(); })()`);
+    ok(monthNeed > 12, `month 模式无参 occNeedPlanH 应覆盖未来 +24h（>12h），实际 ${monthNeed}`);
   });
   t("home", "#1938 单轮 render 仅计算 1 次 homeKpiData 且快照/语言/ACC.me 变更立即失效", () => {
     const countOn = hash => {

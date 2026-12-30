@@ -2842,7 +2842,7 @@ function occCoveredPlanH() {
   }
   return baseH;
 }
-// 仅在近景且未手动拖动时，为缺少窗内正常预测、但带首个远期分段内 pinned 保底块的物理机触发有界预取（只读 D.occ，严禁调 occSource() 防递归）
+// 仅在近景且未手动拖动时，为缺少窗内正常预测、但带首个远期分段内 pinned 保底块或远景聚合的可见主机/池触发有界预取（只读 D.occ，严禁调 occSource() 防递归）
 function occNearPinPrefetchH(now, baseH) {
   if (TL.v || !D.occ_plan_more) return baseH;
   const mode = TL.cfg ? TL.cfg.get("tl", "near") : ST.get("ovtl", "near");
@@ -2853,22 +2853,41 @@ function occNearPinPrefetchH(now, baseH) {
   if (!rawOcc || typeof rawOcc !== "object") return baseH;
   const baseUntil = finiteNum(D.occ_plan_until) ?? (now + baseH * 3600);
   const stepLimit = now + stepH * 3600;
-  const hostFilter = TLH && Array.isArray(TLH.hs) ? new Set(TLH.hs.map(h => h?.id).filter(Boolean)) : null;
+  const visHs = TLH && Array.isArray(TLH.hs) ? TLH.hs : null;
+  const hostFilter = visHs ? new Set(visHs.map(h => h?.id).filter(Boolean)) : null;
+  const poolFilter = visHs ? new Set(visHs.map(h => h?.pool_id).filter(Boolean).map(pid => `pool:${pid}`)) : null;
+  let hasFarMeta = false, hasLoadedFar = false;
+  for (const hid of Object.keys(D?.occ_meta || {})) {
+    if (hid === "plan_version" || isPoolId(hid) || (hostFilter && !hostFilter.has(hid))) continue;
+    const m = D.occ_meta[hid];
+    if (m && typeof m === "object" && m.plan_state !== "invalid" && m.far_agg) { hasFarMeta = true; break; }
+  }
   for (const hid of Object.keys(rawOcc)) {
-    if (isPoolId(hid) || (hostFilter && !hostFilter.has(hid)) || D?.occ_meta?.[hid]?.plan_state === "invalid") continue;
+    const isPool = isPoolId(hid);
+    if (isPool) {
+      if (poolFilter && !poolFilter.has(hid)) continue;
+    } else if ((hostFilter && !hostFilter.has(hid)) || D?.occ_meta?.[hid]?.plan_state === "invalid") {
+      continue;
+    }
     const rows = rawOcc[hid];
     if (!Array.isArray(rows) || !rows.length) continue;
     let hasNearPlan = false, earliestPin = Infinity;
     for (let i = 0; i < rows.length; i++) {
       const x = rows[i];
-      if (!occIsPlan(x)) continue;
+      if (occIsFar(x)) {
+        const t1 = finiteNum(x.t1);
+        if (t1 != null && t1 > now) hasLoadedFar = true;
+        continue;
+      }
+      if (isPool || !occIsPlan(x)) continue;
       const t0 = finiteNum(x.t0), t1 = finiteNum(x.t1);
       if (t0 == null || t1 == null || t1 <= t0 || t1 <= now) continue;
       if (!x.pinned && t0 < baseUntil) { hasNearPlan = true; break; }
       if (x.pinned && t0 >= baseUntil && t0 < earliestPin) earliestPin = t0;
     }
-    if (!hasNearPlan && earliestPin < stepLimit) return stepH;
+    if (!isPool && !hasNearPlan && earliestPin < stepLimit) return stepH;
   }
+  if (hasFarMeta && !hasLoadedFar) return stepH;
   return baseH;
 }
 // 纯标量计算当前视图所需的未来推演小时数（严禁调用 tlRange()/tlOccItems()/occSource()/occCurrentBase()，杜绝数据源选择重入递归，#1253/#1876）
@@ -2887,7 +2906,7 @@ function occNeedPlanH(range = null) {
   } else if (TL.v) {
     t0 = now + TL.v.a;
     t1 = now + TL.v.b;
-  } else if (mode === "day" || mode === "week") {
+  } else if (mode === "day" || mode === "week" || mode === "month") {
     const win = TL_WIN[mode];
     t0 = now + win[0] * 3600;
     t1 = now + win[1] * 3600;
@@ -3297,7 +3316,7 @@ function loadOverviewOccPlan(targetH = Infinity, {force = false} = {}) {
         return false;
       }
       const nextUntilH = hasMore
-        ? (effGenNum != null ? Math.floor((chunkUntil - effGenNum) / 3600) : reqH)
+        ? (effGenNum != null ? Math.floor((chunkUntil - effGenNum + 0.5) / 3600) : reqH)
         : Infinity;
       if (hasMore && nextUntilH <= fromH) {
         cur.error.plan = t("member.home_tl_err_plan_gen");
@@ -3411,7 +3430,29 @@ tlInit({get: (k, d) => ST.get("ov" + k, d), set: (k, v) => ST.set("ov" + k, v), 
     if (pe != null) ends.push(pe);
     return tlSpan(minT0 !== Infinity ? [minT0] : [], ends);
   },
-  near: () => tlOccItems(TLH).map(x => [x.t0, occEnd(x, D.generated), x.st === "run" || x.st === "plan" || x.st === "far"])});
+  near: () => {
+    const now = D.generated, xs = tlOccItems(TLH), pts = [];
+    let nonFarLive = 0, farLive = 0, firstFarEnd = null;
+    for (let i = 0; i < xs.length; i++) {
+      const x = xs[i], end = occEnd(x, now);
+      const live = x.st === "run" || x.st === "plan" || x.st === "far";
+      pts.push([x.t0, end, live]);
+      if (!live || typeof end !== "number" || !Number.isFinite(end) || end <= now) continue;
+      if (x.st === "far") {
+        farLive++;
+        const capEnd = Math.min(end, now + TL_FAR_HORIZON_S);
+        if (firstFarEnd == null || capEnd < firstFarEnd) firstFarEnd = capEnd;
+      } else {
+        nonFarLive++;
+      }
+    }
+    // 单条远景聚合桶代表多个排队任务：若物理机近景条数远多于远景桶，避免首个远景桶被 90% 长尾规则裁出首屏（#2188）
+    if (firstFarEnd != null && nonFarLive > 0 && farLive < Math.ceil((nonFarLive + farLive) * 0.12)) {
+      const extra = Math.min(64, Math.ceil(nonFarLive / 8) - farLive + 1);
+      for (let i = 0; i < extra; i++) pts.push([now, firstFarEnd, true]);
+    }
+    return pts;
+  }});
 function occNearEndForHost(hid) {
   const m = occMetaOf(hid);
   return finiteNum(m?.near_end);
@@ -3934,7 +3975,7 @@ function occFarLegend(col = "var(--faint)") {
   return [
     "occ_far",
     t("member.home_tl_leg_far"),
-    tlSw(`<rect x="1" y="1" width="20" height="10" rx="2" fill="${col}" fill-opacity=".18" stroke="var(--muted)" stroke-dasharray="3 2"/><rect x="2" y="8" width="10" height="2" rx="1" fill="${col}"/><rect x="13" y="8" width="7" height="2" rx="1" fill="var(--muted)"/>`),
+    tlSw(`<rect x="1" y="1" width="20" height="10" rx="2" fill="${col}" fill-opacity=".22" stroke="var(--muted)" stroke-opacity=".85" stroke-width="1.2" stroke-dasharray="3 2"/><rect x="1" y="1" width="20" height="10" rx="2" fill="url(#hatch-far)"/><rect x="2" y="7.5" width="10" height="2.5" rx="1" fill="${col}"/><rect x="13" y="7.5" width="7" height="2.5" rx="1" fill="var(--muted)"/>`),
     t("member.home_tl_leg_far_tip"),
   ];
 }
@@ -4167,31 +4208,34 @@ function tlFarLineSvg(farLine, y, hh, c) {
 function tlFarOneSvg(agg, xa, yy, w, bh, activeFocus) {
   const single = agg.groups.length === 1, dom = agg.groups[0];
   const isComp = !!agg.isComponent;
-  const fill = single && !isComp ? dom.color : "var(--muted)";
-  const stroke = single && !isComp ? dom.color : "var(--muted)";
+  const isSingle = single && !isComp;
+  const fill = isSingle ? dom.color : "var(--muted)";
+  const stroke = isSingle ? dom.color : "var(--muted)";
   let segs = "";
-  const stripW = Math.max(0, w - 2), stripY = yy + bh - Math.min(3.5, Math.max(2, bh * 0.24));
-  const stripH = Math.min(3, Math.max(1.5, bh * 0.22));
+  const stripW = Math.max(0, w - 2);
+  const stripH = Math.min(4, Math.max(2.5, bh * 0.26));
+  const stripY = yy + bh - stripH - 0.5;
   if (stripW >= 3 && !isComp) {
     let sx = xa + 1;
     for (let i = 0; i < agg.groups.length; i++) {
       const g = agg.groups[i];
       const sw = i === agg.groups.length - 1 ? Math.max(0, xa + 1 + stripW - sx) : Math.max(1, stripW * g.dur / agg.totalDur);
-      if (sw > 0) segs += `<rect x="${sx.toFixed(1)}" y="${stripY.toFixed(1)}" width="${sw.toFixed(1)}" height="${stripH.toFixed(1)}" rx=".8" fill="${g.color}" fill-opacity=".9" style="pointer-events:none"/>`;
+      if (sw > 0) segs += `<rect x="${sx.toFixed(1)}" y="${stripY.toFixed(1)}" width="${sw.toFixed(1)}" height="${stripH.toFixed(1)}" rx=".8" fill="${g.color}" fill-opacity=".95" style="pointer-events:none"/>`;
       sx += sw;
     }
   }
   const hatch = agg.backend
     ? `<rect class="tl-far-hatch" x="${xa}" y="${yy}" width="${w}" height="${bh}" rx="3" fill="url(#hatch-far)"/>` : "";
   const lbl = tlFarLabel(agg);
-  const txt = w >= 34 && bh >= 10
-    ? `<text x="${xa + 5}" y="${yy + Math.max(8, (bh - (isComp ? 0 : stripH)) / 2 + 3.5)}" style="font-size:9.5px;pointer-events:none;fill:var(--fg)">${esc(fit(lbl, w - 10))}</text>` : "";
+  const txtY = yy + Math.max(8.5, (bh - (isComp ? 0 : stripH)) / 2 + 3.5);
+  const txt = w >= 30 && bh >= 10
+    ? `<text class="tl-far-txt" x="${xa + 5}" y="${txtY.toFixed(1)}">${esc(fit(lbl, w - 10))}</text>` : "";
   const hasHit = activeFocus && agg.keys.includes(activeFocus);
-  const cls = `tl-occ tl-far-block${agg.backend ? " tl-far-backend" : ""}${activeFocus ? (hasHit ? " tl-hit" : " tl-dim") : ""}`;
+  const cls = `tl-occ tl-far-block${agg.backend ? " tl-far-backend" : ""}${isSingle ? "" : " tl-far-multi"}${activeFocus ? (hasHit ? " tl-hit" : " tl-dim") : ""}`;
   const focusAttr = single ? `data-tlk="${esc(agg.keys[0])}"` : `data-tlks="${esc(JSON.stringify(agg.keys))}"`;
   const srcAttr = agg.backend ? ' data-tl-far-src="backend"' : "";
   return `<g class="${cls}" data-tl-far="1"${srcAttr} ${focusAttr}>`
-    + `<rect x="${xa}" y="${yy}" width="${w}" height="${bh}" rx="3" fill="${fill}" fill-opacity="${single && !isComp ? ".14" : ".10"}" stroke="${stroke}" stroke-opacity=".72" stroke-width="1" stroke-dasharray="4 2" ${tip(tlFarTip(agg))}/>`
+    + `<rect class="tl-far-bg" x="${xa}" y="${yy}" width="${w}" height="${bh}" rx="3" fill="${fill}" fill-opacity="${isSingle ? ".22" : ".17"}" stroke="${stroke}" stroke-opacity=".85" stroke-width="1.25" stroke-dasharray="4 2" ${tip(tlFarTip(agg))}/>`
     + hatch + segs + txt + `</g>`;
 }
 function tlFarBarsSvg(aggs, lay, y, hh, c, activeFocus, aggIdx = null) {

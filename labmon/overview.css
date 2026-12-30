@@ -4,6 +4,7 @@
   --ok: #1a7f4b; --warn: #a86400; --bad: #c62828; --accent: #2f6fdd; --heat: #6a3fd0; --pub: #0e7c86;
   --vram-unknown: #b8c2d0; --vram-unavail: #d0d5dd;
   --tl-alt: rgba(15, 23, 42, .032); --tl-hov: rgba(47, 111, 221, .065); --tl-ind: #cbd5e1;
+  --tl-far-fill-op: .22; --tl-far-multi-op: .17; --tl-far-stroke-op: .85; --tl-far-hatch-op: .32; --tl-far-halo: rgba(255, 255, 255, .78);
   --side: #1d2330; --side-fg: #c9ced8; --side-mut: #8a93a3; --side-on: #2c3442; --side-line: #2c3442;
   --tm-unk: #e5e8ee; --tm-more: #9aa3ae;
   --tm-cold-1: #dbe4f0; --tm-cold-2: #9db7d8; --tm-cold-3: #5b87bf; --tm-cold-4: #2d5c9a;
@@ -16,6 +17,7 @@
   --ok: #4cc38a; --warn: #f0a640; --bad: #ff6b6b; --accent: #6ea0ff; --heat: #b39dff; --pub: #45b7c2;
   --vram-unknown: #526074; --vram-unavail: #3d4552;
   --tl-alt: rgba(255, 255, 255, .035); --tl-hov: rgba(110, 160, 255, .10); --tl-ind: #3d4654;
+  --tl-far-fill-op: .26; --tl-far-multi-op: .22; --tl-far-stroke-op: .90; --tl-far-hatch-op: .38; --tl-far-halo: rgba(27, 31, 38, .82);
   --side: #0d1014; --side-fg: #c9ced8; --side-mut: #7d8696; --side-on: #1f252e; --side-line: #1f252e;
   --tm-unk: #2a313c; --tm-more: #5f6978;
   --tm-cold-1: #2a394c; --tm-cold-2: #365980; --tm-cold-3: #3e75b0; --tm-cold-4: #5695d8;
@@ -28,6 +30,7 @@
           --ok: #4cc38a; --warn: #f0a640; --bad: #ff6b6b; --accent: #6ea0ff; --heat: #b39dff; --pub: #45b7c2;
           --vram-unknown: #526074; --vram-unavail: #3d4552;
           --tl-alt: rgba(255, 255, 255, .035); --tl-hov: rgba(110, 160, 255, .10); --tl-ind: #3d4654;
+          --tl-far-fill-op: .26; --tl-far-multi-op: .22; --tl-far-stroke-op: .90; --tl-far-hatch-op: .38; --tl-far-halo: rgba(27, 31, 38, .82);
           --side: #0d1014; --side-fg: #c9ced8; --side-mut: #7d8696; --side-on: #1f252e; --side-line: #1f252e;
           --tm-unk: #2a313c; --tm-more: #5f6978;
           --tm-cold-1: #2a394c; --tm-cold-2: #365980; --tm-cold-3: #3e75b0; --tm-cold-4: #5695d8;
@@ -491,10 +494,14 @@ svg.spark { flex: 1; min-width: 0; width: 100%; height: 22px; cursor: crosshair;
 .tl-ctl:empty { display: none; }
 .tl-ctl .seg { margin-left: 0; flex: none; max-width: 100%; }
 .tl-ctl .tl-far-seg button { white-space: nowrap; }
-#tlbox .tl-far-line { stroke: var(--muted); stroke-opacity: .42; stroke-width: 1; stroke-dasharray: 3 3; pointer-events: none; }
-#tlbox .tl-far-lbl { font-size: 9px; fill: var(--muted); pointer-events: none; }
+#tlbox .tl-far-line { stroke: var(--muted); stroke-opacity: .56; stroke-width: 1.1; stroke-dasharray: 3 3; pointer-events: none; }
+#tlbox .tl-far-lbl { font-size: 9.5px; font-weight: 550; fill: var(--muted); pointer-events: none; }
 #tlbox .tl-far-block { cursor: default; }
+#tlbox .tl-far-block .tl-far-bg { fill-opacity: var(--tl-far-fill-op); stroke-opacity: var(--tl-far-stroke-op); }
+#tlbox .tl-far-block.tl-far-multi .tl-far-bg { fill-opacity: var(--tl-far-multi-op); }
+#tlbox .tl-far-block.tl-hit .tl-far-bg { stroke-width: 1.55; stroke-opacity: 1; }
 #tlbox .tl-far-block.tl-far-backend rect.tl-far-hatch { pointer-events: none; }
+#tlbox .tl-far-block .tl-far-txt { font-size: 10px; font-weight: 600; fill: var(--fg); pointer-events: none; paint-order: stroke; stroke: var(--tl-far-halo); stroke-width: 2.4px; stroke-linejoin: round; }
 .tl-stuck { display: flex; align-items: center; gap: 5px; min-width: 0; max-width: 100%; margin: 0 0 6px; padding: 4px 8px; border-radius: 6px;
             background: color-mix(in srgb, var(--warn) 10%, transparent); border-left: 2px solid var(--warn);
             color: var(--warn); font-size: 12px; line-height: 1.45; overflow: hidden; }
