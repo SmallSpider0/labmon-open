@@ -447,18 +447,23 @@ def op_queue_ls(cfg, **_ctx):
 class ScratchError(_OpError):
     """区分语法错误和消费者能力不足，供联合登记返回具体原因。"""
 
+    reason = None
 
-def check_scratch(lines, unsupported):
+
+def check_scratch(lines, unsupported, joint=False):
     for name, cmd in lines:
         hints = _P.normalize_hold(name, _P.job_hints(cmd))
-        if hints.get("scratch_error"):
-            raise ScratchError(400, hints["scratch_error"])
+        error = _P.hint_error(hints, joint and not _P.is_hold(name))
+        if error:
+            exc = ScratchError(400, error)
+            exc.reason = "model" if error == _P.JOINT_ERRORS["model"] else "gpu_count" if hints.get("gpu_error") else None
+            raise exc
         if unsupported and hints.get("scratch"):
             raise ScratchError(409, _P.SCRATCH_UPGRADE)
 
 
 def _check_limits(cfg, lines, ctx):
-    check_scratch(lines, cfg.get("scratch_unsupported"))
+    check_scratch(lines, cfg.get("scratch_unsupported"), cfg.get("joint_id"))
     if not cfg.get("job_limit"):
         return
     check = ctx.get("limit_check")
@@ -941,9 +946,8 @@ def op_queue_retry(cfg, **_ctx):
             if not_failed:
                 return _err(409, "任务不在失败或待核验状态（缺少 .failed / .verify）：%s" % "、".join(not_failed))
             targets = names
-        if cfg.get("job_limit") or cfg.get("scratch_unsupported"):
-            wanted = set(targets)
-            _check_limits(cfg, [(n, cmd) for _, n, cmd, _ in parsed if n in wanted], _ctx)
+        wanted = set(targets)
+        _check_limits(cfg, [(n, cmd) for _, n, cmd, _ in parsed if n in wanted], _ctx)
         new_failed = failed - set(targets)
         cur_after = cur - {f["name"] for f in forced}
         cyc = check_cycle(txt, project, done, new_failed, cur_after)

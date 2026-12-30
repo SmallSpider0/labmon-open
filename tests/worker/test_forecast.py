@@ -488,6 +488,73 @@ class SimulateTest(MediumTest):
         out, stuck = self.m.simulate(self.now, S, queues, kw.pop("focus", set()), **kw)
         return {e["name"]: ((e["t0"] - self.now) / 60, e["t1"] and (e["t1"] - self.now) / 60, e["gpus"], e["after"]) for e in out}, stuck
 
+    def test_future_modes_and_projection(self):
+        from labmon.worker import plan_view
+        snap = self.snap([(0, "A", 40000), (1, "B", 40000)], [])
+        for n, mode, share, expected in ((0, "host", False, "host"), (1, "gpu", False, "gpu"),
+                                          (2, None, False, "gpu"), (2, None, True, None)):
+            job = self.job("j", ngpu=n, excl=mode, share_gpu=share)
+            out, _ = self.m.simulate(self.now, snap, [self.q("lane", [job])], set())
+            self.assertEqual(out[0]["excl"], expected)
+            info = dict(gpus=[dict(uuid=u, i=i) for i, u in enumerate("AB")])
+            from types import SimpleNamespace
+            lanes = self.m.Worker.plan_lanes(SimpleNamespace(info=info), [], out, {}, {"lane": {"project": "p"}}, {})
+            st = plan_view.project({"a": dict(t=self.now, info=info, plan=dict(t=self.now, lanes=lanes))})["a"]
+            self.assertEqual(plan_view.mode(st["plan"]["lanes"][0]["jobs"][0]), expected)
+
+    def test_real_backfill_reselects_without_mutating_jobs(self):
+        from labmon.worker import forecast_rate as rate
+        live = dict(self.ran("r", "live", 10, 1000), util=60, _ps_cr=1)
+        x = dict(self.job("short", dur=2, vram=1, util=60, c_ref=1), key="s", project="p", allowed=None)
+        t = self.now
+        for other in ([], [(1, "B", 40000)]):
+            snap = self.snap([(0, "A", 80000)] + other, [live])
+            snap["gholds"] = {}
+            first = ([snap["cards"][0]], None, False)
+            for barrier in (t + 600, None):
+                snap["holds"] = {} if barrier else {"x": dict(cards=["A"], until=t + 600)}
+                result = rate.live_backfill(x, snap, t, first, barrier)
+                self.assertEqual([c["i"] for c in result[0] or ()], [1] if other else [])
+                self.assertNotIn("_ps", live)
+                probe = dict(snap, jobs=[dict(live)])
+                rate._ps_init_live(probe["jobs"], t)
+                self.assertEqual(rate._cut_bar_retry(x, probe, t, first[0], bar_u=t + 600)[0], result[0])
+
+    def test_worker_place_respects_drain_barrier(self):
+        w = mock.Mock(gate=False, disk_gate=None)
+        w._quota_wait.return_value = w._host_pref_yield.return_value = w.missing.return_value = None
+        w.par_gate.return_value = (None, None)
+        t0 = self.m.common.time.time()
+        job = dict(self.job("short", dur=2, vram=1, util=60, c_ref=1), kind="queue", key="s",
+                   project="p", allowed=None, _bar_until=t0 + 600)
+        w.as_job.return_value = job
+        live = dict(self.ran("r", "live", 10, 1000, t0=t0), t1=t0 + 600, util=60, _ps_cr=1)
+        snap = self.snap([(0, "A", 40000)], [live])
+        self.m.Worker.place(w, job, snap)
+        w.launch.assert_not_called()
+        self.assertEqual(job["code"], "bar_ps")
+        self.assertNotIn("_ps", live)
+        del job["_bar_until"]
+        self.m.Worker.place(w, job, snap)
+        w.launch.assert_called_once_with(job, snap["cards"])
+
+    def test_room_timeout_and_idle_mask(self):
+        from labmon.worker import forecast_rate, pure
+        x = dict(self.ran("x", "timed", 10, 1000), timeout_min=3, mono_elapsed=60, pool_max_job_min=2)
+        y = dict(self.ran("y", "other", 10, 1000), gpus=["A", "B"], ngpu=2)
+        snap = self.snap([(0, "A", 40000), (1, "B", 40000)], [x, y])
+        for use, expected in ((dict(vram=0), 1), (dict(vram=20, vram_by={"B": 20}), 1),
+                              (dict(vram=20, vram_by={"A": 20}), .5)):
+            y["use"] = use
+            v = self.m.shared_room(snap, [x, y], self.now, nrun=2)
+            for age in (0, 30):
+                host = self.m._RoomHost(v)
+                jobs, cards = host.own, host.S["cards"]
+                self.assertEqual(pure.gpu_accounting(jobs, cards, full={"c0"})[1][id(jobs[0])], expected)
+                ends = []
+                forecast_rate._run_clock(jobs, host.S, self.now + age, lambda j, end, _: ends.append(end))
+                self.assertEqual(ends, [self.now + 130])
+
     def test_previous_card_must_not_double_duration(self):
         cards = [(0, "B", 40000), (1, "A", 40000)]
         ref = {("proj-a", "job-a"): (None, (1,), self.now)}

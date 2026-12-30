@@ -806,6 +806,7 @@ class ForecastMixin:
             if not is_prx and ((k in held and not fck) or (k not in lanes and k not in heads and not q.get("shared")) or k not in self.qlists):
                 continue
             cur = set() if is_prx else set(lanes.get(k, ()))
+            frozen = (q.get("_forward") or {}).get("bindings") or ctx.get("bindings", {}).get(k, {})
             cl = [c for c in ctx["claims"].get(k, ()) if c[0] not in cur]
             marks, pend = self._pending_rows(q, cur, cl, now)
             if marks is None:
@@ -824,7 +825,7 @@ class ForecastMixin:
                 if q.get("joint") and not is_prx and fch and fch not in q["_hosts"]:
                     # 不转发命令、环境和文件依赖。认领包含本机行，代理据此扣全局窗口。
                     shq[k]["forward"] = dict(_hosts=q["_hosts"], generation=q["generation"],
-                                             claims=ctx["claims"][k],
+                                             claims=ctx["claims"][k], bindings=frozen,
                                              rows=[(n, dict(h, needs=[]))
                                                    for n, h in pend])
                 if q.get("joint") and not pend and cl and "paused" not in marks:
@@ -918,7 +919,7 @@ class ForecastMixin:
                           for r in self.peer_st[h].get("waiting") or () if r.get("joint") == k
                           and r.get("generation") == q["generation"] and r.get("wait_pool") == q["_hosts"][h]}
                 owners.update({r["name"]: r["wait_pool"] for r in wait if _C.lane_key(r) == k and r.get("wait_pool")})
-                qe.update(binding, wait_pools=owners)
+                qe.update(binding, wait_pools=owners, host_pools=q["_hosts"], **frozen)
             if q.get("per_host") and cl:
                 qe["claimed"] = dict(Counter(ext_hosts or ()))
             if k in shq:
@@ -1107,12 +1108,12 @@ class ForecastMixin:
             ln = lanes.setdefault(lk, dict(info[lk], jobs=[], stuck=None, stuck_dep=None))
             x = {**_run_fields(e), "name": e["name"], "t0": round(e["t0"]), "t1": e["t1"] and round(e["t1"]),
                  "gpus": [u if _iint(u) else idx.get(u) for u in e["gpus"]],
-                 **({"run": True} if e.get("run") else {"after": e["after"]} if e.get("after") else {}),
+                 **(dict(_P.run_identity(e), run=True) if e.get("run") else {"after": e["after"]} if e.get("after") else {}),
                  **({"est_end": True, "est_t1": round(e["est_t1"])} if e.get("est_end") and _fin(e.get("est_t1")) else {}),
                  **({"est_overrun": True} if e.get("est_overrun") else {}),
                  **({"host": e["host"]} if e.get("host") else {}),
                  **({"gpu_n": e["gpu_n"]} if not e.get("run") and e.get("gpu_n") is not None else {}),
-                 **({"excl": e["excl"]} if not e.get("run") and e.get("excl") else {}),
+                 **({"excl": e["excl"]} if e.get("excl") else {"share_gpu": True} if e.get("share_gpu") else {}),
                  **({"gang": e["gang"]} if e.get("gang") else {})}     # 成组的组名：同组的在各台的推演里一起开跑
             if covered is not None and e["t1"] is not None and e["t1"] > covered:
                 x["partial_end"] = True

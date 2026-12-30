@@ -13,7 +13,7 @@ from .forecast_base import (
     _iint, _init_card_cap, _init_ufull, _plan_sample, _util_gate_mode,
 )
 from .forecast_rate import (
-    _cr_coarse, _cr_sig, _cr_wire, _cut_bar_retry, _dur_cut_on, _prefer_cards, _ps_cr_of, _ps_dur_info, _ps_k_of,
+    _timeout_at, _cr_coarse, _cr_sig, _cr_wire, _cut_bar_retry, _dur_cut_on, _prefer_cards, _ps_cr_of, _ps_dur_info, _ps_k_of,
 )
 
 
@@ -284,6 +284,37 @@ def _priv_ri(ri, valid):
     return list(dict.fromkeys(i for i in ri if _iint(i) and i in valid))
 
 
+def _idle_mask(y, cards):
+    use = y.get("use") or {}
+    if use.get("sus_on") or use.get("vram") == 0:
+        return -1
+    if use.get("vram_by"):
+        return sum(1 << i for i, u in enumerate(cards) if use["vram_by"].get(u, 0) <= 0)
+    return 0
+
+
+def _room_clock(y, cards, now):
+    clock = {}
+    if y.get("pool_max_job_min") or y.get("timeout_min"):
+        clock = {k: y[k] for k in ("pool_max_job_min", "timeout_min", "equiv_run_s", "overrun_at", "mono_elapsed", "natural_t1") if k in y}
+        if y.get("timeout_min"):
+            clock["timeout_at"] = _timeout_at(y, now)
+    mask = _idle_mask(y, cards) if cards else 0
+    if mask:
+        clock["idle" if mask < 0 else "idle_mask"] = True if mask < 0 else mask
+    return clock
+
+
+def _restore_clock(clock, extra_y, u_y, gs):
+    extra_y.update({k: clock[k] for k in ("pool_max_job_min", "timeout_min", "equiv_run_s", "overrun_at", "mono_elapsed", "timeout_at") if _fin(clock.get(k))})
+    if "natural_t1" in clock and (clock["natural_t1"] is None or _fin(clock["natural_t1"])):
+        extra_y["natural_t1"] = clock["natural_t1"]
+    if clock.get("idle"):
+        u_y["vram"] = 0
+    elif _iint(clock.get("idle_mask")):
+        u_y["vram_by"] = {u: int(not (clock["idle_mask"] & (1 << i))) for i, u in enumerate(gs)}
+
+
 def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_map=None, ext_reg=None, priv=None, keep_lanes=None, card_cap=None, card_cap_until=None):
     """本机供积压推演的容量快照（#671/#920）。"""
     idx = {c["uuid"]: c["i"] for c in S["cards"]}
@@ -320,11 +351,9 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
             continue
         jidx = len(jobs)
         published.append(y)
-        if y.get("pool_max_job_min") or y.get("timeout_min"):
-            clocks[str(jidx)] = {k: y[k] for k in ("pool_max_job_min", "timeout_min", "equiv_run_s", "overrun_at", "mono_elapsed", "natural_t1") if k in y}
-            u = y.get("use") or {}
-            if u.get("sus_on") or u.get("vram") == 0:
-                clocks[str(jidx)]["idle"] = True
+        clock = _room_clock(y, g, now)
+        if clock:
+            clocks[str(jidx)] = clock
         jobs.append(_P.encode_room_job(dict(
             t0=y.get("t0"), t1=y.get("t1"), name=y["name"], gpus=[idx[u] for u in g], vram=vr,
             ram=y.get("ram") or 0.0, cpu=y.get("cpu") or 0.0, ngpu=_S.job_ngpu(y), excl=y.get("excl"), tag=y.get("tag"),
@@ -454,7 +483,7 @@ def room_key(v, prev=None, anchors=None, *, scratch=True):
     if v.get("run_clocks"):
         # 只采样签名，实际推演仍从原始容量快照恢复两种计时。
         base["run_clocks"] = {
-            i: {k: stable((k, i), val, ETA_PLAN_STEP_S) if k == "natural_t1" and _fin(val) else val
+            i: {k: stable((k, i), val, ETA_PLAN_STEP_S) if k in ("natural_t1", "timeout_at") and _fin(val) else val
                 for k, val in clock.items() if k not in ("equiv_run_s", "mono_elapsed")}
             for i, clock in v["run_clocks"].items()}
     if scratch and "scratch_room" in v:
@@ -637,11 +666,7 @@ class _RoomHost:
                 extra_y.update(_P.fair_fields(fair), pool=fair.get("pool"))
             clock = (v.get("run_clocks") or {}).get(str(n))
             if clock:
-                extra_y.update({k: clock[k] for k in ("pool_max_job_min", "timeout_min", "equiv_run_s", "overrun_at", "mono_elapsed") if _fin(clock.get(k))})
-                if "natural_t1" in clock and (clock["natural_t1"] is None or _fin(clock["natural_t1"])):
-                    extra_y["natural_t1"] = clock["natural_t1"]
-                if clock.get("idle"):
-                    u_y["vram"] = 0
+                _restore_clock(clock, extra_y, u_y, gs)
             n_cards = live_cards.get(str(n))
             if y["hold"] or n in vr_set:
                 n_cards = 0.0
@@ -965,7 +990,9 @@ def host_can_hold(st, pid, project, list_pk=None, name=None, *, now=None, dur_mi
             wn = w.get("name")
             if wn is None:
                 return False
-            if name is not None and wn == name and (w.get("miss") or w.get("held") or w.get("dep") or w.get("elsewhere")):
+            if name is not None and wn == name and (
+                    w.get("miss") or w.get("held") or w.get("dep") or w.get("elsewhere")
+                    or _P.policy_wait(w)):
                 return False
     return True
 

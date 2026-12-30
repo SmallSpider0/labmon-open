@@ -682,6 +682,11 @@ class MoveLifecycleTest(MigrationFixture, MediumTest):
             fh = self.m.FitHost(self.a.host, dict(info=self.a.info, gpu_procs_ok=True), [], {})
             r, e, x = fh.req(q, "job_s0", self.cmd, None)
             self.assertEqual(runtime.guard(pol, r, {}, q), "job_too_long")
+            from labmon.worker import forecast_input
+            bindings = {}
+            forecast_input._claim_input(q, bindings)
+            lane = dict(q, **bindings[q["key"]])
+            self.assertEqual(runtime.forecast_block(pol, lane, (), "A")(r), "job_too_long")
             self.assertEqual(self.a._window_policy(q)(self.m.job_of("job_s0", self.cmd)), "job_too_long")
             self.assertIsNone(fh.open(r, e, x, self.now)[0])
             self.assertTrue(fh.queue_block(r, x, self.now))

@@ -18,7 +18,7 @@ from .forecast_base import (
 from .forecast_rate import (
     _cut_bar_retry, _fluid_agg_add, _fluid_agg_flush, _fluid_attach_ps, _fluid_cacc_rows, _fluid_dep_targets,
     _fluid_job_ok, _fluid_probe_host_domains, _fluid_spec_id, _prefer_cards, _ps_apply_t1, _ps_init_live,
-    _bind_limits, _run_clock, _ps_job_meta, _ps_launch_hook, _ps_needs_clock, _ps_recalc, dur_on,
+    _future_row, _bind_limits, _run_clock, _ps_job_meta, _ps_launch_hook, _ps_needs_clock, _ps_recalc, dur_on,
 )
 from .forecast_room import (
     _apply_ext_reg, _norm_ext_reg, sim_snapshot,
@@ -471,10 +471,9 @@ class _SimRunner:
         window = self.deps.lanes[r["lane"]]
         dk = window.dk[r["_i"]]
         d = dur_on(r, S, cs, cache=self.ps_cache)
-        e = {"key": r["key"], "lane": r["lane"], "_i": r["_i"], "name": r["name"], "project": r["project"], "t0": t,
-             "gpus": [c["uuid"] for c in cs],
-             "t1": _DP.dep_end(dk, t, self.ends, self.dead) if r["hold"] and dk else t + d * 60 if d is not None else None,
-             "after": [f for f in self.freed][:3] if t > r["since"] else [], **({"gang": r["gang"]} if r.get("gang") else {})}
+        end = _DP.dep_end(dk, t, self.ends, self.dead) if r["hold"] and dk else t + d * 60 if d is not None else None
+        e = _future_row(r, t, end, cs, r["project"], key=r["key"], lane=r["lane"], _i=r["_i"],
+                        after=self.freed if t > r["since"] else (), **({"gang": r["gang"]} if r.get("gang") else {}))
         yj = _S.apply_charge(r, pol=self.pol, S=S, cs=cs, t=t, end=e["t1"])
         if yj.get("fair_charge") is False:
             yj["cards"] = 0.0
@@ -945,8 +944,7 @@ class _SimRunner:
                 q = q_by_k[lid]
                 r = q["jobs"][idx_j]
                 rk = _Q.run_key(q, r["name"])
-                e = {"key": rk, "lane": lid, "_i": idx_j, "name": r["name"], "project": q["project"],
-                     "t0": t0_j, "gpus": [c["uuid"] for c in cs], "t1": t1_j, "after": []}
+                e = _future_row(r, t0_j, t1_j, cs, q["project"], key=rk, lane=lid, _i=idx_j)
                 self.out.append(e)
                 self.ends[(q["project"], r["name"])] = t1_j
                 self.deps.lanes[lid].ready.remove(idx_j)
@@ -965,15 +963,14 @@ class _SimRunner:
                 r = q["jobs"][idx_j]
                 rk = _Q.run_key(q, r["name"])
                 pr_l = dom_info[fl_spec[lid][0]][2]
-                e = {"key": rk, "lane": lid, "_i": idx_j, "name": r["name"], "project": q["project"],
-                     "t0": t0_j, "gpus": [c["uuid"] for c in cs], "t1": t1_j, "after": []}
-                yj = dict(e, **_S.acct_job(dict(r, key=rk, lane=lid, project=q["project"], cards=pr_l["cards"]), cs, t0_j, t1_j, S["cpu_cap"], _S.snap_ngpus(S)),
+                e = _future_row(r, t0_j, t1_j, cs, q["project"], key=rk, lane=lid, _i=idx_j)
+                yj: dict = dict(e, **_S.acct_job(dict(r, key=rk, lane=lid, project=q["project"], cards=pr_l["cards"]), cs, t0_j, t1_j, S["cpu_cap"], _S.snap_ngpus(S)),
                           **({"cap_new": True} if q.get("cap_new") else {}),
                           **_ps_job_meta(r))
                 yj["_out"], yj["_ea_i"] = e, len(self.ends_at)
                 _fluid_attach_ps(yj, r, t0_j, t1_j, t_jump, cache=self.ps_cache)
                 if book is not None:
-                    bk = dict(yj, **({"vram": dict(yj["vram"])} if yj.get("vram") else {}))
+                    bk: dict = dict(yj, **({"vram": dict(yj["vram"])} if yj.get("vram") else {}))
                     if yj.get("_ps"):
                         bk["_ps_d0"] = float(yj["_ps"][2])
                     yj["_book"] = bk

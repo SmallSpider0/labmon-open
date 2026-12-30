@@ -69,6 +69,17 @@ class ExpandTest(JointWorkers, LargeTest):
         self.assertTrue(self.m.confirm_claim(q, "first", self.a.host, 1, 123))
         return q, st
 
+    def test_zero_card_gates(self):
+        from labmon import pool
+        host = state.snapshot()["hosts"][0]
+        h, st = host["id"], host["status"]
+        for gate, code in ((dict(disk_gate=dict(on=True)), "disk_gate"),
+                           (dict(overrides=[dict(kind="drain")]), "drain"), ({}, None)):
+            matched = []
+            result = pool.joint_capacity({h: dict(host, status=dict(st, **gate))}, [h], 0, 0,
+                                         self.now, project="p", matched=matched)
+            self.assertEqual((result[0], matched), (code, [] if code else [h]))
+
     def test_per_host_requires_all_candidates(self):
         q, _ = self.add("quota", "vram=2 scratch=1")
         path = Path(q["jobs_path"])
@@ -149,6 +160,16 @@ class ExpandTest(JointWorkers, LargeTest):
         after, = self.preview()
         self.assertNotEqual(before["revision"], after["revision"])
         self.assertEqual(self.apply([before])[0]["status"], "skipped")
+
+    def test_model_move_refused_before_cut(self):
+        self.register("target|true # vram=2", pools=["A", "B"])
+        self.add("src", "gpu=ModelX vram=2")
+        self.refresh()
+        src = self.root / "src.txt"
+        before = src.read_text(), self.path.read_text()
+        with self.assertRaisesRegex(queuectl.QueueError, "型号"):
+            queuectl.move_jobs(None, "demo", "pool:A", "src.txt", "domain", self.path.name, ["second"])
+        self.assertEqual((src.read_text(), self.path.read_text()), before)
 
     def test_preflight_move_and_add(self):
         self.add("src", "vram=2 est_min=90")

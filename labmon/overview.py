@@ -3040,37 +3040,10 @@ def _tell_overrun(hid: str, row: dict, now: float) -> None:
                      src="算力池", quiet=True, key=key)
 
 
-def _occ_est(job: dict) -> dict:
-    """只传估时来源标记，不把推演内部信息带进时间线。"""
-    if job.get("est_overrun") is True:
-        return {"est_kind": "overrun"}
-    if job.get("est_end") is True or _fin(job.get("est_t1")):
-        return {"est_kind": "rough"}
-    return {}
-
-
 def _occ_run_end(j: dict, planned: dict, t0: float, now: float) -> tuple[float, dict]:
-    """统计释放只用于时间线。没有推演记录时按实时任务的估时顺序回退。"""
-    minimum = max(now, t0 + 60)
     if not EP.is_running_phase(j.get("phase")):
-        return minimum, {"ph": j["phase"]}
-    # 沿用旧计划时同名任务可能已经重跑。
-    if not PV.protocol.same_run(planned, t0):
-        planned = {}
-    pt1 = _rel_t1(planned)
-    prog = j.get("prog") or {}
-    # 项目页已把滚动外推写回 worker 时，计划终点仍在未来。
-    over = prog.get("overrun_min")
-    marks = {"est_kind": "overrun"} if over is not None and _fin(over) and over > 0 else _occ_est(planned)
-    if pt1 is not None and _fin(pt1) and pt1 > t0:
-        if pt1 < now:
-            return minimum, marks or {"est_kind": "overrun"}
-        return pt1, marks
-    dur = j.get("dur") if j.get("dur") is not None else j.get("est_min")
-    for end in (prog.get("eta_ts"), j.get("eta"), j.get("t1"), t0 + dur * 60 if dur is not None and _fin(dur) else None):
-        if end is not None and _fin(end) and end > t0:
-            return (end, marks or _occ_est(j)) if end >= now else (minimum, {"est_kind": "overrun"})
-    return minimum, {"est_kind": "rough"}
+        return max(now, t0 + 60), {"ph": j["phase"]}
+    return PV.protocol.run_end(j, planned, t0, now)
 
 
 def _par_gap(st: dict, rows: list, start: float) -> dict | None:
@@ -3097,12 +3070,13 @@ def _par_gap(st: dict, rows: list, start: float) -> dict | None:
     busy, active = set(), set()
     end = float("inf")
     for r in rows:
-        if r.get("st") not in ("run", "plan") or not r.get("g"):
+        if r.get("st") not in ("run", "plan") or not (r.get("g") or r.get("blocked_g")):
             continue
         if not _fin(r.get("t1")) or not _fin(r.get("t0")):
             return None
         if r["t0"] <= start < r["t1"]:
             busy.update(r["g"])
+            busy.update(r.get("blocked_g", ()))
             if r["st"] == "run":
                 active.add((r.get("p"), r.get("n")))
             end = min(end, r["t1"])
@@ -3157,9 +3131,19 @@ def occ_meta(host: dict, rows: list) -> dict:
     return meta
 
 
-def _occ_lock(job: dict) -> dict:
-    """短窗回填需保留整机独占，尤其是没有卡号的纯 CPU 任务。"""
-    return {"excl": "host"} if job.get("excl") == "host" else {}
+def _occ_lock(job: dict, bound: list, cards, skew: float = 0) -> dict:
+    """绑定卡只算一次，整机独占额外覆盖的卡单列。"""
+    mode = PV.protocol.mode(job)
+    fields = WP.run_fields(job, skew)
+    if mode:
+        fields["excl"] = mode
+    elif len(bound) > 1:
+        fields["share_gpu"] = True
+    if mode == "host" and cards:
+        blocked = sorted(set(WP.allocated_cards(job, cards)) - set(bound))
+        if blocked:
+            fields["blocked_g"] = blocked
+    return fields
 
 
 def _occ_source(row: dict, project: str | None) -> dict:
@@ -3246,15 +3230,15 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
             raw_g = j.get("gpus") or []
             g = [u if isinstance(u, int) and not isinstance(u, bool) else idx[u]
                  for u in raw_g if (isinstance(u, int) and not isinstance(u, bool)) or u in idx]
-            if not g:
-                if raw_g or not include_cpu:
-                    continue
+            lock = _occ_lock(j, g, idx.values(), skew)
+            if not g and not lock.get("blocked_g") and (raw_g or not include_cpu):
+                continue
             t0 = j.get("t0")
             if t0 is None:
                 t0 = stamp or worker_now
             t1, marks = _occ_run_end(j, planned.get(key, {}), t0, worker_now)
             row = {"p": j.get("project"), "n": j["name"], "lane": names.get((h["id"], j.get("root"), j.get("queue"))),
-                   "t0": t0 - skew, "t1": t1 - skew, "g": g, "st": "run", **marks, **stale, **_occ_lock(j), **_occ_source(j, project)}
+                   "t0": t0 - skew, "t1": t1 - skew, "g": g, "st": "run", **marks, **stale, **lock, **_occ_source(j, project)}
             rows.append(queues.track(h["id"], row, j, j) if queues else row)
         for ln in plan_lanes:
             if ln.get("project") == skip or (project is not None and ln.get("project") != project):
@@ -3275,18 +3259,18 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
                     continue
                 raw_g = j.get("gpus") or []
                 g = [i for i in raw_g if i is not None]
-                if not g:
-                    if raw_g or not include_cpu or is_hold(j.get("name")):
-                        continue
                 offset = plan_skew(j, skew)
-                marks = _occ_est(j)
+                lock = _occ_lock(j, g, idx.values(), offset)
+                if not g and not lock.get("blocked_g") and (raw_g or not include_cpu or is_hold(j.get("name"))):
+                    continue
+                marks = PV.protocol.estimate_marks(j)
                 if j.get("run"):
                     end, marks = _occ_run_end(j, j, j["t0"], host_now + offset)
                     marks.update(stale)
                 elif not isinstance(end, (int, float)):
                     continue
                 row = {"p": ln.get("project"), "n": j["name"], "lane": lab, "t0": j["t0"] - offset, "t1": end - offset, "g": g, "st": "run" if j.get("run") else "plan",
-                       **marks, **_occ_lock(j), **_occ_source(ln, project), **({"after": j["after"]} if not project and j.get("after") else {}),
+                       **marks, **lock, **_occ_source(ln, project), **({"after": j["after"]} if not project and j.get("after") else {}),
                        **({"wait": j["wait"]} if not project and not j.get("run") and isinstance(j.get("wait"), list) and j["wait"] else {})}
                 rows.append(queues.track(h["id"], row, ln, j) if queues else row)
         if rows or project is None:
@@ -3306,14 +3290,15 @@ def _pool_occupancy(out, hosts, pools, names, include_cpu, queues=None):
         for p, n, v in PO.timeline_plan(pid, by_host):
             hid, count, g = v["est_host"], v["gpu_n"], v["gpus"] or []
             cpu = count == 0 and not g
-            if cpu and not include_cpu:
+            lock = _occ_lock(v, g, cards.get(hid, ()))
+            if cpu and not include_cpu and not lock.get("blocked_g"):
                 continue
             valid_cards = (bool(g) and count in (None, len(g))
                            and all(type(i) is int and i in cards.get(hid, ()) for i in g)
                            and len(set(g)) == len(g))
             placed = hid in cards and (cpu or valid_cards)
             row = {"p": p, "n": n, "lane": names.get((slot, v["root"], v["queue"])),
-                   "t0": v["t0"], "t1": v["t1"], "g": g if placed else [], "st": "plan", "pool_plan": True, **_occ_lock(v), **_occ_est(v)}
+                   "t0": v["t0"], "t1": v["t1"], "g": g if placed else [], "st": "plan", "pool_plan": True, **lock, **PV.protocol.estimate_marks(v)}
             if isinstance(v.get("wait"), list) and v["wait"]:
                 row["wait"] = v["wait"]
             if not placed and count is not None:

@@ -3821,6 +3821,7 @@ def clean_occ(occ: dict | None, own_projects, *, now: float | None = None, since
                     "t0": r.get("t0"),
                     **({"t1": eta} if _fin(eta) else {}),
                     "g": list(r.get("g") or []),
+                    **({"blocked_g": list(r["blocked_g"])} if r.get("blocked_g") else {}),
                     "st": r.get("st"),
                     **({"est_kind": r["est_kind"]} if "est_kind" in r else {}),
                     **({"pool_plan": True} if r.get("pool_plan") else {}),

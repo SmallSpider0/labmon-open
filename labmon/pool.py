@@ -1570,7 +1570,7 @@ def joint_capacity(by_host: _Hosts, consumers: Collection[str], gpu_n: int | Non
     """按单机有效容量判定，可记录首台匹配的主机。临时占用和失联不能证明永久不足。"""
     if check == ("model",):
         return "model", WP.JOINT_ERRORS["model"]
-    if not consumers or (not project and (gpu_n or 0) <= 0):
+    if not consumers:
         return None, None
     time_block = None
     unknown = offline = drain = missing = gated = False
@@ -1591,14 +1591,10 @@ def joint_capacity(by_host: _Hosts, consumers: Collection[str], gpu_n: int | Non
             if code:
                 time_block = code
                 continue
-        if not gpu_n:
-            if matched is not None:
-                matched.append(h)
-            return None, None
         if _disk_gated(st):
             gated = True
             continue
-        if check:
+        if gpu_n and check:
             profile = _profile_status(st, check, gpu_n)
             if profile != "history":
                 missing |= profile == "profile"
@@ -1696,6 +1692,13 @@ def _pool_gpu_classifier(index: _PoolQueueIndex, by_host: _Hosts, hviews: list[d
     return _classify_gpu_nofit
 
 
+def _plan_evidence(ln, j):
+    fields = WP.run_fields(j)
+    fields.update({k: j[k] for k in ("share_gpu", "attempt", "attempt_id", "timeout_min") if k in j})
+    fields.update({k: ln[k] for k in ("joint", "generation") if k in ln})
+    return fields
+
+
 def _pool_queue_plan(index: _PoolQueueIndex, by_host: _Hosts) -> tuple[_Rows, _Plan, _Stuck, int]:
     # 选版已完成。所有消费者仍提供真实等待信息，代理只读同盘的已选车道。
     plan_shared: dict[tuple[str, str, str], dict] = {}
@@ -1739,7 +1742,7 @@ def _pool_queue_plan(index: _PoolQueueIndex, by_host: _Hosts) -> tuple[_Rows, _P
                     "est_host": str(j["host"]) if j.get("host") else None,
                     **({"est_end": True} if j.get("est_end") is True else {}),
                     "gpu_n": waiting_gpu_n(j),
-                    "excl": j.get("excl"),
+                    "excl": j.get("excl"), **_plan_evidence(ln, j),
                     "hold": U.job_is_hold(j),
                     "wait": j.get("wait") if isinstance(j.get("wait"), list) and j.get("wait") else None,
                     "root": ln.get("root"),

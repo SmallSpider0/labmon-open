@@ -2370,7 +2370,7 @@ const occItemEq = (a, b) => a === b || !!(a && b
   && a.ph === b.ph && a.gpu_n === b.gpu_n && a.host === b.host
   && a.root === b.root && a.queue === b.queue
   && (a.uid ?? a.task_uid) === (b.uid ?? b.task_uid)
-  && occArrEq(a.g, b.g) && occArrEq(a.after, b.after) && occArrEq(a.wait, b.wait));
+  && a.hostLock === b.hostLock && occArrEq(a.blocked_g, b.blocked_g) && occArrEq(a.g, b.g) && occArrEq(a.after, b.after) && occArrEq(a.wait, b.wait));
 const occHostListSame = (a, b) => {
   if (a === b) return true;
   if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
@@ -3719,6 +3719,11 @@ function drawTimeline() {
 function occIndexByCard(oc) {
   const cpuRaw = [], byCard = new Map();
   for (const x of oc || []) {
+    for (const gi of x.blocked_g || []) {
+      let list = byCard.get(gi);
+      if (!list) byCard.set(gi, list = []);
+      list.push({...x, hostLock: true});
+    }
     if (isCpuOcc(x)) { cpuRaw.push(x); continue; }
     const gs = x.g;
     if (gs.length === 1) {
@@ -4151,9 +4156,9 @@ function cardRow(h, g, view, y, hh, c, farLine = "", vpDataRev = "", entryRev = 
   s += occBars(nearTasks, y, hh, c, {rowKey, layout: lay, rowLayout, ivIdx: nearIdx || null, lod: true, color: p => p ? color(p) : "var(--faint)",
     isSelf: isSelfOcc, focusKey: tlLegendKey, activeFocus: af,
     drawFar: (agg, bar, focus) => tlFarOneSvg(agg, bar.x, bar.y, bar.width, bar.height, focus),
-    label: x => x._farAgg ? tlFarLabel(x._farAgg) : (x.other || !x.p ? otherJobLabel(x) : (x.n || "")),
+    label: x => x.hostLock ? t("member.home_tag_host_excl") : x._farAgg ? tlFarLabel(x._farAgg) : (x.other || !x.p ? otherJobLabel(x) : (x.n || "")),
     text: x => x._farAgg ? tlFarTip(x._farAgg) : (x.other || !x.p ? otherJobLabel(x) : `${projName(x.p, {always: true, plain: true})}${x.lane ? x.lane + " · " : ""}${x.n || ""}`)
-      + `\n${occState(x)} · ${occTimeText(x, D.generated)}· ${x.g?.length ? t("member.home_tl_cards_join", {list: x.g.join(",")}) : t("member.home_tl_cpu_only")}`
+      + `\n${occState(x)} · ${occTimeText(x, D.generated)}· ${x.hostLock ? t("member.home_res_host_excl") : x.g?.length ? t("member.home_tl_cards_join", {list: x.g.join(",")}) : t("member.home_tl_cpu_only")}`
       + occWaitDepTip(x)});
   s += tlFarBarsSvg(aggs, lay, y, hh, c, af, aggIdx || null);
   s += expiryLine(h, y, hh, c, D.generated);

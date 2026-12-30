@@ -427,7 +427,7 @@ html { scroll-behavior: smooth; }
         <text class="s" x="640" y="102" data-i18n="svg02_20">可一键展开明细</text>
       </svg>
     </div>
-    <figcaption data-i18n="quick_visuals_4">看板总览与项目页的时间线都用这套图例：项目与队友均按纯彩区分，本人任务条左端带实色竖杠且图例置顶标「我」（悬停预览、点击锁定聚焦，不淡化默认态他人任务）；灰斜纹仅用于暂停等待或无归属占用，反向红斜纹 ✕ 与琥珀斜纹 ⊘ 明确区分失败与被终止/停下重排；在跑块右端琥珀竖标提示状态停滞但仍在跑；超过 12h 的远景预测默认按项目色条聚合，可一键切「展开明细」查看单条预测。</figcaption>
+    <figcaption data-i18n="quick_visuals_4">总览按颜色区分项目和队友，本人任务左端有竖杠，图例置顶标「我」。整机独占时，未绑定的卡也标「整机独占」。灰斜纹仅用于暂停等待或无归属占用，反向红斜纹 ✕ 与琥珀斜纹 ⊘ 明确区分失败与被终止/停下重排；在跑块右端琥珀竖标提示状态停滞但仍在跑；超过 12h 的远景预测默认按项目色条聚合，可一键切「展开明细」查看单条预测。</figcaption>
   </figure>
 </section>
 
@@ -1072,7 +1072,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
   <!-- 放行顺序 -->
   <div class="algo" id="a-order">
     <h3 data-i18n="a_order_1">放行顺序：公平份额、优先与插空提前放行</h3>
-    <p class="prose" data-i18n="a_order_2">分两层排序且不抢占在跑任务：先比人（竞争期衰减卡·时 ÷ 人员权重，默认 24 小时减半，少的先放），再比同人名下项目。排在前面的大任务暂时放不下时，后排短任务仅在预计能提前跑完时才插空提前放行。</p>
+    <p class="prose" data-i18n="a_order_2">分两层排序且不抢占在跑任务：先比人（竞争期衰减卡·时 ÷ 人员权重，默认 24 小时减半，少的先放），再比同人名下项目。排在前面的大任务暂时放不下时，短任务能提前跑完且不会拖慢同卡任务越过预约时间，才可插空。</p>
     <figure>
       <div class="frame">
         <svg viewBox="0 0 760 306" role="img" aria-label="管理员暂停期间仅获准项目参与排队，恢复后重新排序。下方为秒崩后修复期，15 分钟可延长一次 10 分钟。时间轴上，无外部任务的满载卡合计记一张，在跑的任务约 70 分钟后结束，届时按公平顺序排在前面且等待资源满 30 分钟的屏障 proj-a 大任务放行；proj-c 的 20 分钟短任务乘 1.2 后在 70 分钟前跑得完，插空提前放行；3 小时的长任务与后排未启动的独占留卡会越过屏障，一起让位" data-i18n-attr="svg15_1_a">
@@ -1117,17 +1117,17 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <rect class="node" x="270" y="268" width="100" height="24" rx="3"/>
           <text x="195" y="285" text-anchor="middle" data-i18n="svg15_24">修复期 15 分钟</text>
           <text x="320" y="285" text-anchor="middle" data-i18n="svg15_25">可加 10 分</text>
-          <text class="s" x="390" y="285" data-i18n="svg15_26">短任务能提前跑完就放，修好后重试优先</text>
+          <text class="s" x="390" y="285" data-i18n="svg15_26">拼卡不误预约，修好后重试优先</text>
         </svg>
       </div>
       <div class="legend"><span data-i18n-rich="a_order_3_r"><i class="lg-lab"></i>在跑</span><span data-i18n-rich="a_order_4_r"><i class="lg-lab2"></i>屏障预计的放行</span><span data-i18n-rich="a_order_5_r"><i class="lg-run"></i>插空提前放行（浅色段是 ×1.2 余量）</span><span data-i18n-rich="a_order_6_r"><i class="lg-bad"></i>让位</span></div>
-      <figcaption data-i18n="a_order_7">图中大任务还要等 70 分钟。短任务加上余量只要 24 分钟，可以先跑。长任务会拖延大任务，必须让位。</figcaption>
+      <figcaption data-i18n="a_order_7">图中大任务还要等 70 分钟。短任务加上余量只要 24 分钟，拼入后也不耽误预约，可以先跑。长任务会拖延大任务，必须让位。</figcaption>
     </figure>
     <details><summary data-i18n="a_order_8">谁能先跑，谁要让位？</summary><div class="in">
       <ul>
         <li data-i18n="a_order_9">两人以上同时在跑或等卡才计个人竞争用量，默认 24 小时减半。拼卡取显存和算力占比中较大的一项。每张卡合计最多记一张，无外部任务且算力满载时记满一张。让卡或挂起后停止累计。</li>
         <li data-i18n="a_order_10">同一人的项目间「优先」先跑，其余按项目全量衰减卡·时 ÷ 项目权重轮流。管理员暂停整池或单机时，未获准项目等到期或提前恢复后再排队，在跑任务继续。</li>
-        <li data-i18n-rich="a_order_11_r">队首等资源满 30 分钟后默认立屏障，后排短任务留出两成时间余量、能提前跑完才放。多卡或整机独占任务久等后若在 5 分钟内失败，可在修复期内用 <code>labmon queue retry</code> 优先重跑，连续最多保留两次。</li>
+        <li data-i18n-rich="a_order_11_r">队首等资源满 30 分钟后默认立屏障，短任务须留两成余量，拼卡后也不能耽误预约。多卡或整机独占任务久等后若在 5 分钟内失败，可在修复期内用 <code>labmon queue retry</code> 优先重跑，连续最多保留两次。</li>
       </ul>
       <p class="src" data-i18n-rich="a_place_12_r">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#准入" data-i18n="a_order_12">worker.md「准入」排序、屏障与插空放行、公平份额</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/scheduler.md#设计要点为什么这样" data-i18n="a_order_13">scheduler.md「设计要点」</a></p>
     </div></details>

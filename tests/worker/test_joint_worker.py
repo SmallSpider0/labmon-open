@@ -168,6 +168,10 @@ class JointWorkerTest(JointWorkers, LargeTest):
         self.assertEqual(json.loads((self.st / "attempts.json").read_text()), {"one": 1})
         cur, = self.m.read_current(self.q["state"])
         self.assertEqual(cur[1], 0)
+        from labmon.worker import forecast_input
+        bindings = {}
+        self.assertEqual(forecast_input._claim_input(self.q, bindings), [cur])
+        self.assertEqual(bindings[self.q["key"]]["run_pools"]["one"], "A" if cur[3] == self.a.host else "B")
         self.assertIn(cur[3], [self.a.host, self.b.host])
         self.assertTrue(self.m.confirm_claim(self.q, "one", cur[3], 1, 123))
         self.assertFalse(self.m.confirm_claim(self.q, "one", self.c.host, 1, 456))
@@ -521,9 +525,39 @@ class JointWorkerTest(JointWorkers, LargeTest):
         pending, = pool.pool_queue_all("A", config.pools()["A"], dict(hosts=hosts))
         self.assertEqual((pending["state"], pending["nofit_reason"]), ("other", "offline"))
 
+    def test_model_rejected_on_registration(self):
+        self.register("first|true # timeout_min=5 vram=2", pools=["A", "B"])
+        self.a.queue_durs([self.q])
+        self.a.list_state([self.q])
+        self.assertEqual(self.a.todo[0]["timeouts"], {"first": 5})
+        state.write_atomic(self.path, "first|true # gpu=ModelX vram=2\n")
+        with self.assertRaisesRegex(self.m.ops.ScratchError, "型号"):
+            self.m.queue.check_pending_limits(self.q, None, joint=True)
+
+    def test_model_rejected_before_append_and_retry(self):
+        from labmon import queuectl
+        self.register("one|true # gpus=0")
+        self.enterContext(mock.patch.object(queuectl.LK.SSHLink, "op", side_effect=self.local_op))
+        args = (None, "demo", "domain", self.path.name)
+        before = self.path.read_text()
+        bad = "bad|true # gpu=ModelX gpus=1 vram=4 est_min=5"
+        with self.assertRaisesRegex(queuectl.QueueError, "型号"):
+            queuectl.add_jobs(*args, ["ok|true # vram=4", bad])
+        self.assertEqual(self.path.read_text(), before)
+        queuectl.add_jobs(*args, [bad.replace("gpu=ModelX ", "")])
+        self.assertIn("bad|", self.path.read_text())
+        state.write_atomic(self.path, before + bad + "\n")
+        mark = self.st / "bad.failed"
+        mark.touch()
+        with self.assertRaisesRegex(queuectl.QueueError, "型号"):
+            queuectl.retry_jobs(*args, ["bad"])
+        self.assertTrue(mark.exists())
+
     def test_joint_spec_to_pool(self):
         from labmon import pool
-        self.register("big|true # vram=24", "model|true # gpu=ModelX vram=4", "missing|true", pools=["A", "B"])
+        self.register("big|true # vram=24", "missing|true", pools=["A", "B"])
+        # 登记时已拒绝型号限制。手改清单仍要在池页解释原因。
+        state.write_atomic(self.path, self.path.read_text() + "model|true # gpu=ModelX vram=4\n")
         hosts = []
         for w in (self.a, self.b):
             st = self.forecast_status(w, {})
@@ -698,6 +732,11 @@ class JointWorkerTest(JointWorkers, LargeTest):
         why, blocked = attempt()
         self.assertFalse(blocked)
         self.assertNotIn(a.host, why)
+        for code in (self.m.pure.CANARY_WAIT, "job_time_unknown", "job_too_long"):
+            peer["waiting"] = [dict(root=self.q["root"], queue=self.q["jobs"], name="one", code=code)]
+            self.assertIsNone(attempt())
+        peer["waiting"] = []
+        self.assertEqual(attempt(), (why, False))
         b.peer_st = {self.c.host: self.peer(self.c, 48)}
         self.assertEqual(attempt(), (why, False))
         self.assertEqual(r["since"], self.now - 29.99)

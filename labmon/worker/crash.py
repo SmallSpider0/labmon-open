@@ -30,11 +30,15 @@ def match(holds, r, now):
     return None
 
 
-def backfill_limit(holds, x, cards, now, limit):
+def backfill_limit(holds, x, cards, now, limit, *, live=False):
     """拼卡后只复核用到的预约卡，换卡重试时重新选截止。"""
     if holds:
         own = match(holds, x, now)
-        for h in active(holds, now).values():
+        for key, h in holds.items():
+            if not h.get("crash") and (not live or key == x.get("key")):
+                continue
+            if h.get("until") is None or h["until"] <= now:
+                continue
             if h is not own and (h["cards"] == ["*"] or x.get("excl") == "host"
                                  or any(c["uuid"] in h["cards"] for c in cards)):
                 limit = min(limit, h["until"]) if limit is not None else h["until"]

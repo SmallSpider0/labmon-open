@@ -12,7 +12,8 @@ from .forecast_base import (
 )
 
 
-RUN_FIELDS = ("natural_t1", "timeout_at", "timeout_risk", "truncated", "timeout_kind", "pool_max_job_min", "overrun_at", "overrun_risk")
+RUN_FIELDS = _P.RUN_FIELDS
+_run_fields = _P.run_fields
 
 
 def _dep_time(y):
@@ -20,14 +21,25 @@ def _dep_time(y):
     return _DP.TimeoutEnd(end) if end is not None and y.get("timeout_risk") else end
 
 
-def _run_fields(y):
-    return {k: y[k] for k in RUN_FIELDS if k in y}
+def _future_row(r, t0, t1, cs, project, *, indexed=False, after=(), name=None, **fields) -> dict:
+    """单机保留卡标识，联合堆直接给出执行机上的卡号。"""
+    mode = _P.effective_excl(r["ngpu"], r.get("excl"), r.get("share_gpu"))
+    if not mode and r["ngpu"] > 1:
+        fields["share_gpu"] = True
+    return dict(fields, project=project, name=name or r["name"], t0=t0, t1=t1, excl=mode,
+                gpus=[c["i" if indexed else "uuid"] for c in cs], after=list(after)[:3])
 
 
 def _bind_limits(y, r, pol):
     limit = _P.run_limits(pol, r)["pool_max_job_min"]
     if limit or r.get("timeout_min"):
         y.update(pool_max_job_min=limit, timeout_min=r.get("timeout_min"), equiv_run_s=0.0)
+
+
+def _timeout_at(y, t):
+    if _fin(y.get("timeout_at")):
+        return y["timeout_at"]
+    return t + max(0, y["timeout_min"] * 60 - (y.get("mono_elapsed") or 0))
 
 
 def _run_clock(jobs, S, t, update):
@@ -39,7 +51,7 @@ def _run_clock(jobs, S, t, update):
     external = set(S.get("ext_busy") or ()) | set(S.get("unacct") or ()) | set(S.get("ext_theirs") or ())
     full = {c["uuid"] for c in S["cards"] if c["uuid"] not in external
             and _S.card_util_full(jobs, c["uuid"], init_n=init.get(c["uuid"], 0))}
-    rates = _P.gpu_accounting(jobs, S["cards"], full=full)[1]
+    rates = _P.gpu_accounting(jobs, S["cards"], full=full, compensate=not S.get("gpu_blocked"))[1]
     for y in timed:
         if y.get("_ext_clock"):
             # 联合推演已计入另一批同卡任务，本机重放沿用其自然结束、截止与释放。
@@ -56,7 +68,7 @@ def _run_clock(jobs, S, t, update):
         limit = y.get("pool_max_job_min")
         end = natural
         if y.get("timeout_min"):
-            at = y.setdefault("timeout_at", t + max(0, y["timeout_min"] * 60 - (y.get("mono_elapsed") or 0)))
+            at = y["timeout_at"] = _timeout_at(y, t)
             release = at + _C.KILL_GRACE_S
             end = min(natural, release) if natural is not None else release
             y.update(timeout_kind="task_wall", timeout_risk=natural is None or natural >= at,
@@ -99,7 +111,7 @@ def _fluid_dep_targets(lanes):
 
 def _fluid_job_ok(r, proj, dep_targets, live_ram=None, has_waiter=False):
     """单行是否满足远景流体推进全部安全护栏（非占位/非成组/无依赖/非依赖目标/有限正时长/无稳态回收，#920）。"""
-    if has_waiter or r.get("timeout_min") or r.get("miss") or r.get("miss_hosts") or r.get("hold") or r.get("gang") or r.get("deps") or r.get("deps_any") or r.get("v_tail"):
+    if has_waiter or r.get("joint_error") or r.get("timeout_min") or r.get("miss") or r.get("miss_hosts") or r.get("hold") or r.get("gang") or r.get("deps") or r.get("deps_any") or r.get("v_tail"):
         return False
     du = r.get("dur")
     if not (_fin(du) and float(du) > 0.0):
@@ -161,9 +173,22 @@ def _fluid_spec_id(r, allowed=None, par_gate=False, models=(), cache=None, sig_m
     )
 
 
-def _cut_bar_retry(rx, S, t, cs, *, cut_u=None, bar_u=None, model=None, cache=None, clear_ghold=False):
+def live_backfill(x, S, t, result, barrier):
+    """仅在实际拼入预约卡时，用快照副本初始化同卡速率。重选沿用同一屏障。"""
+    cards = result[0]
+    if not cards or x.get("excl") or _CR.backfill_limit(S["holds"], x, cards, t, barrier, live=True) is None:
+        return result
+    probe = _S.probe_snapshot(S, jobs=[dict(y) for y in S["jobs"]])
+    _ps_init_live(probe["jobs"], t)
+    cs, _, _, code, why, res = _cut_bar_retry(x, probe, t, cards, bar_u=barrier, live=True)
+    if code:
+        S["code"] = code
+    return cs, why, res
+
+
+def _cut_bar_retry(rx, S, t, cs, *, cut_u=None, bar_u=None, model=None, cache=None, clear_ghold=False, live=False):
     """推演选卡后 cut / 预约屏障的同卡拼入 PS 复核与逐卡剔除重放唯一实现（#922）：
-    供 _SimRunner._place、_RoomHost.place 与 _RoomHost.ready_at 共用。
+    真实放行另核对实际留卡，推演的临时预约由当轮屏障传入。
     返回 (cs, d_t, c_t, fail_code, fail_why, fail_res)；满足约束时 fail_code 为 None，失败时 fail_why 永不为 None。"""
     rx_t, hit_bar, last_why, last_res = rx, False, None, False
     while cs is not None:
@@ -173,7 +198,7 @@ def _cut_bar_retry(rx, S, t, cs, *, cut_u=None, bar_u=None, model=None, cache=No
             _P.cut_block(t, cut_u, c_t, known=d_t is not None)
             or _ps_would_exceed(rx_t, cs, S["jobs"], t, cut_u[0], model=model, cache=cache)
         ))
-        limit = _CR.backfill_limit(S["holds"], rx_t, cs, t, bar_u)
+        limit = _CR.backfill_limit(S["holds"], rx_t, cs, t, bar_u, live=live)
         bad_bar = bool(not bad_cut and limit is not None and (
             not _S.fits_before(t, d_t, limit)
             or _ps_would_exceed(rx_t, cs, S["jobs"], t, limit, model=model, cache=cache)

@@ -31,7 +31,7 @@ def slot_main(argv):
     ap.add_argument("--name", required=True, help="单元名（同类单元的名字前缀相同，估计值按它找历史）")
     ap.add_argument("--ram", type=float, default=0.0, help="内存 GiB（有历史时按历史峰值估）")
     ap.add_argument("--vram", type=float, default=0.0, help="每张卡的显存 GiB")
-    ap.add_argument("--gpus", type=int, default=1)
+    ap.add_argument("--gpus", action="append")
     ap.add_argument("--tag")
     ap.add_argument("--exclusive", choices=["gpu", "host", "none"])
     ap.add_argument("--cpus", type=float, help="要几个核（CPU 记账优先按它，没写按同类历史、再没有按 1 核；放行后导出成 LABMON_CPUS）")
@@ -43,6 +43,10 @@ def slot_main(argv):
     ap.add_argument("--timeout", type=float, default=0, help="最多等多少秒（0 为一直等）；超时退出码 75")
     ap.add_argument("cmd", nargs=argparse.REMAINDER)
     a = ap.parse_args(argv)
+    count = _P.gpu_count(a.gpus or ["1"])
+    if _P.gpu_count_error(count, a.exclusive):
+        ap.error(_P.GPU_COUNT_ERROR)
+    a.gpus = count
     if a.timeout_min is not None and not (_P._fin(a.timeout_min) and a.timeout_min > 0):
         ap.error("--timeout-min 要填正数")
     cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd

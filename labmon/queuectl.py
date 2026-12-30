@@ -434,8 +434,8 @@ def validate_line(line: str, *, is_pool: bool = False) -> dict:
     if len(parsed) != 1 or parsed[0][0] != name:
         raise QueueError(400, f"任务行语法无法被 worker 解析：{clean[:60]}")
     job = WQ.job_of(*parsed[0])
-    if job.get("scratch_error"):
-        raise QueueError(400, str(job["scratch_error"]))
+    if error := WP.hint_error(job):
+        raise QueueError(400, str(error))
     if is_pool and job.get("gang"):
         raise QueueError(400, f"共有算力池清单不支持成组任务（gang=）：{name}")
     return {"name": name, "cmd": cmd, "line": clean, "job": job}
@@ -1525,7 +1525,15 @@ def per_host_ready(project: str, target: dict, snap: dict) -> bool:
     return bool(hosts) and set(hosts) <= JT.per_host_workers(snap)
 
 
+def _check_joint_hints(target, items):
+    if target.get("joint_id"):
+        for item in items or ():
+            if not WP.is_hold(item["name"]) and (error := WP.hint_error(item["job"], True)):
+                raise QueueError(400, str(error))
+
+
 def job_limits(project: str, target: dict, snap: dict, items: list[dict] | None = None) -> dict:
+    _check_joint_hints(target, items)
     pm = CF.pools()
     scratch = any(it["job"].get("scratch") for it in items or ())
     limited = any(pc.get("max_job_min") for pc in pm.values())

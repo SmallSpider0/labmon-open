@@ -88,6 +88,7 @@ else:
             "header": "清单 per_host 声明非法或重复",
             "upgrade": "请先让管理员升级共享盘上的 worker，再重试登记或移除",
             "scratch": WP.SCRATCH_UPGRADE,
+            "gpu_count": WP.GPU_COUNT_ERROR,
             "scratch_invalid": WP.SCRATCH_INVALID,
             "job_limit": "暂无同时满足硬件与时长的执行池，请核实 est_min 和策略同步状态",
             "model": WP.JOINT_ERRORS["model"],

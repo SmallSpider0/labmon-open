@@ -149,8 +149,8 @@ class JointLimitTest(joint.JointWorkers, LargeTest):
                 self.assertEqual(selected["plan"]["lanes"], st["plan"]["lanes"])
 
     def test_joint_forecast_constraints(self):
-        self.register("bad|true # gpu=A100 vram=2 est_min=20", "ok|true # vram=2 est_min=20",
-                      par=2, pools=["A", "B"])
+        self.register("ok|true # vram=2 est_min=20", par=2, pools=["A", "B"])
+        state.write_atomic(self.path, "bad|true # gpu=ModelX vram=2 est_min=20\n" + self.path.read_text())
         self.limit(both=True)
         peer = self.forecast_status(self.b, {})
         specs = {}

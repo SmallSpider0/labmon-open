@@ -285,13 +285,13 @@ class LaneFrontier:
         self.windows = {}
         self.running_generation = 0
 
-    def pick(self, window, par, cap, policy, pol, active):
+    def pick(self, window, par, cap, policy, pol, active, pool=None):
         stamp = (window.version, window.dep_generation, self.running_generation, par, cap)
         cached = self.windows.get(policy)
         if cached and cached[0] == stamp:
             return cached[1]
         q = window.q
-        blocked = _RT.forecast_block(pol, q, active) if pol is not None else None
+        blocked = _RT.forecast_block(pol, q, active, pool) if pol is not None else None
         win = self.pager.pick(window, par, cap, blocked, policy, pol)
         if policy is not None and par <= 1 and blocked:
             win = [i for i in win if not blocked(q["jobs"][i])]
@@ -304,7 +304,7 @@ def policy_groups(runner, state):
     for h in state["hosts"]:
         pol = runner.H[h].S["pol"]
         rule = _P.job_policy(pol, lane)
-        key = (runner._host_policy(h).get("pool"), lane.get("shared"), rule.get("max_job_min"),
+        key = ((lane.get("host_pools") or {}).get(h) or runner._host_policy(h).get("pool"), lane.get("shared"), rule.get("max_job_min"),
                _P.limit_exempt(rule, lane["project"]), rule.get("job_limit_error"))
         groups.setdefault(key, []).append(h)
     return groups
@@ -314,12 +314,13 @@ def pool_choices(runner, window, par, cap, groups, active_rows):
     choices, q = {}, window.q
     for policy, hosts in groups.items():
         pol = runner.H[hosts[0]].S["pol"]
-        active = (name for name, host in active_rows if not host or host in hosts)
+        frozen = q.get("run_pools") or {}
+        active = (name for name, host in active_rows if _Q.in_claim_pool(policy[0], frozen.get(name), not host or host in hosts))
         if window.frontier:
             key = policy, tuple(hosts), pol.get("job_limit_revision"), pol.get("job_limit_error")
-            win = window.frontier.pick(window, par, cap, key, pol, active)
+            win = window.frontier.pick(window, par, cap, key, pol, active, policy[0])
         else:
-            blocked = _RT.forecast_block(pol, q, active)
+            blocked = _RT.forecast_block(pol, q, active, policy[0])
             win, _ = _Q.pick_window_indices(window.ready, q["jobs"], q["project"], par, cap, blocked=blocked)
             if par <= 1:
                 win = [i for i in win if not blocked(q["jobs"][i])]

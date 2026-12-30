@@ -242,6 +242,56 @@ class PlanViewTest(SmallTest):
         cached["t0"] = live["t0"] + 0.4
         self.assertEqual(self.timeline_meta()["node-b"]["reason"], "conflict")
 
+    def test_peer_clock_and_optional_risks(self):
+        protocol = plan_view.protocol
+        index = [[dict(project="p", queue="q"), ["first", "second"]]]
+        key = protocol.digest(index)
+        st = dict(plan_index=index, shared_room=dict(priv_key=key))
+        risks = dict(timeout_at=T + 90, timeout_risk=True, timeout_kind="task_wall", truncated=True,
+                     natural_t1=T + 200, overrun_at=T + 60, pool_max_job_min=1, overrun_risk=True)
+        first = dict(t0=T, t1=T + 100, gpus=[0, 1], excl="gpu", **risks)
+        peer = protocol.pack_peer(dict(priv_key=key), {(0, 0): first, (0, 1): dict(t0=T + 100, t1=T + 130, gpus=[])})
+        self.assertEqual(len(peer["rows"][1]), 5)
+        lane, = protocol._private(st, json.loads(json.dumps(peer)), 30)
+        a, b = lane["jobs"]
+        self.assertEqual((a["t0"], a["t1"], a["excl"], b["t0"]), (T - 30, T + 70, "gpu", T + 70))
+        for k, v in risks.items():
+            self.assertEqual(a[k], v - 30 if k in ("timeout_at", "natural_t1", "overrun_at") else v)
+
+    def test_live_without_end_and_default_multicard(self):
+        protocol = plan_view.protocol
+        for lock, cards, planned in (("host", [], [1]), ("host", ["u"], [1]), ("gpu", ["u"], [0])):
+            live = dict(kind="queue", project="p", root="/sample", queue="q", name="r", pid=1,
+                        use={}, est={}, attempt=2, t0=T - 30, gpus=cards, excl=lock, est_min=2)
+            future = dict(name="next", t0=T + 80, t1=T + 200, gpus=planned, host="b")
+            a = dict(t=T, plan=dict(lanes=[dict(project="p", jobs=[future])]))
+            b = dict(t=T, info=dict(gpus=[dict(uuid="u", i=0)]), running=[live])
+            self.assertEqual(protocol._conflict({"a": a, "b": b}, {}), "live-plan")
+            self.assertIsNone(protocol._conflict({"a": a, "b": b}, {"b": 10}))
+            live.pop("est_min")
+            future["t0"] = T - 10
+            self.assertEqual(protocol._conflict({"a": a, "b": b}, {}), "live-plan")
+            live["t0"], future["t0"] = T - 180, T
+            self.assertEqual(protocol._conflict({"a": a, "b": b}, {}), "live-plan")
+        live.update(gpus=["u"], excl=None)
+        future.update(gpus=[0, 1])
+        self.assertEqual(protocol._conflict({"a": a, "b": b}, {}), "live-plan")
+        future["share_gpu"] = True
+        self.assertIsNone(protocol._conflict({"a": a, "b": b}, {}))
+
+    def test_start_identity_distinguishes_same_second_runs(self):
+        protocol = plan_view.protocol
+        for field in ("attempt", "generation", "attempt_id"):
+            actual = dict(name="r", project="p", t0=T - 10, gpus=[0], excl="gpu", **{field: 2})
+            cached = dict(actual, run=True, t1=T + 90)
+            future = dict(name="next", gpus=[0], t0=T + 60, t1=T + 120)
+            st = dict(t=T, running=[actual], plan=dict(lanes=[dict(project="p", jobs=[cached, future])]))
+            self.assertEqual(protocol._conflict({"a": st}, {}), "run-plan")
+            cached[field] = 1
+            self.assertIsNone(protocol._conflict({"a": st}, {}))
+            ln, = protocol.project({"a": st})["a"]["plan"]["lanes"]
+            self.assertEqual(ln["jobs"], [future])
+
     def test_conflict_sources(self):
         for first, second, expected in (("plan", "plan", "plan-plan"), ("plan", "run", "run-plan"),
                                         ("live", "plan", "live-plan"), ("run", "live", "run-run")):
@@ -420,6 +470,88 @@ class PlanContinuityTest(SmallTest):
                 self.assertEqual([r["n"] for r in rows if r["st"] == "run"], ["live"])
                 self.assertEqual([r["n"] for r in rows if r["st"] == "plan"],
                                  [] if blocked else ["first", "second"])
+
+    def test_host_lock_tracks_bound_and_protected_cards(self):
+        for n in (0, 1, 4):
+            for cpu in (True, False):
+                host = entry("node-b", 2, [("first", 120)])
+                st = host["status"]
+                st["info"]["gpus"] = [dict(uuid=f"u{i}", i=i) for i in range(4)]
+                st["running"] = [dict(name="live", project="p", t0=T - 10, excl="host",
+                                      gpus=[f"u{i}" for i in range(n)])]
+                st["plan"]["lanes"][0]["jobs"][0].update(excl="host", gpu_n=n, gpus=list(range(n)))
+                occ = overview.occupancy([host], [], T, cpu=cpu, now=T)
+                for rows in (occ, users.clean_occ(occ, set())):
+                    self.assertEqual(len(rows["node-b"]), 2)
+                    for r in rows["node-b"]:
+                        self.assertEqual(r["g"], list(range(n)))
+                        self.assertEqual(r.get("blocked_g", []), list(range(n, 4)))
+
+    def test_carry_checks_live_lock_and_attempt(self):
+        for cards, lock, live_cards, live_lock, blocked in (
+                ([], None, [0], "host", True), ([0], "host", [1], None, True),
+                ([0, 1], None, [1], None, True), ([0, 1], "none", [1], None, False)):
+            a, b = entry("node-a", 1, [], fc=False), entry("node-b", 2, [("first", 120)])
+            b["status"]["plan"]["lanes"][0]["jobs"][0].update(gpus=cards, gpu_n=len(cards), excl=lock)
+            live = dict(name="r", project="p", root="/sample", queue="other", t0=T - 5,
+                        gpus=live_cards, excl=live_lock, est_min=5)
+            for host in (b, self.entries[1]):
+                host["status"]["info"] = gpu_info("node-b", 2)
+            if not blocked:
+                b["status"]["running"] = [live]
+            old = self.timeline([a, b], T, {})
+            self.assertTrue(any(r["st"] == "plan" for r in old["occ"]["node-b"]), (cards, lock, old["occ"]))
+            self.entries[1]["status"]["running"] = [live]
+            gap = self.timeline(self.entries, T + 5, old)
+            self.assertEqual(any(r["st"] == "plan" for r in gap["occ"]["node-b"]), not blocked)
+        p = plan_view.protocol
+        run = dict(st="run", g=[1], t0=T, t1=T + 180)
+        old_keys = {"run": ["old"]}
+        plan = dict(st="plan", g=[0, 1], t0=T + 120, t1=T + 180)
+        self.assertTrue(p.carry_conflict("b", [run], old_keys, [run], old_keys, [plan]))
+        plan["share_gpu"] = True
+        self.assertFalse(p.carry_conflict("b", [run], old_keys, [run], old_keys, [plan]))
+        self.assertTrue(p.carry_conflict("b", [run], old_keys, [run], {"run": ["new"]}, [plan]))
+
+    def test_carry_rechecks_policy_move_clock_and_attempt(self):
+        for update in (dict(max_job_min=10), dict(job_limit_exempt_projects=["proj"])):
+            entries = deepcopy(self.entries)
+            entries[1]["status"].update(update)
+            self.assertFalse(self.timeline(entries, T + 10, self.old)["occ"]["node-b"])
+        for host in self.entries:
+            host["pool_id"] = "A"
+            host["status"]["max_job_min"] = 30
+        a, b = deepcopy(self.entries)
+        b = entry("node-b", 4, [("first", 120)])
+        b["pool_id"] = "A"
+        b["status"].update(max_job_min=30)
+        old = self.timeline([a, b], T, {})
+        self.assertTrue(old["occ"]["node-b"])
+        for change in (dict(migrations={"first": dict(from_pool="A")}), dict(attempt=2),
+                       dict(generation=2), dict(timeouts={"first": 1}), dict(admission={"first": 31})):
+            entries = deepcopy(self.entries)
+            for host in entries:
+                host["status"]["todo"][0].update(change)
+            self.assertFalse(self.timeline(entries, T + 10, old)["occ"]["node-b"], change)
+        a, b = self.entries
+        a["status"]["running"] = [dict(project="proj", name="first_s0", pool="A", root=QUEUE["root"],
+                                       queue=QUEUE["jobs"], gpus=[], t0=T - 5)]
+        self.assertFalse(self.timeline([a, b], T + 10, old)["occ"]["node-b"])
+        a["status"]["running"][0]["pool"] = "B"
+        self.assertTrue(self.timeline([a, b], T + 10, old)["occ"]["node-b"])
+
+    def test_carry_preserves_risk_and_publisher_skew(self):
+        a = entry("node-a", 1, [], fc=False)
+        b = entry("node-b", 2, [("first", 120)])
+        b["clock_skew"] = 20
+        job = b["status"]["plan"]["lanes"][0]["jobs"][0]
+        job.update(timeout_at=T + 170, timeout_risk=True, truncated=True, natural_t1=T + 400)
+        old = self.timeline([a, b], T, {})
+        gap = self.timeline(self.entries, T + 70, old)
+        row, = gap["occ"]["node-b"]
+        self.assertEqual((row["t0"], row["timeout_at"], row["natural_t1"]), (T + 100, T + 150, T + 380))
+        self.assertTrue(row["timeout_risk"] and row["truncated"])
+        self.assertFalse(self.timeline(self.entries, T + 71, gap)["occ"]["node-b"])
 
     def test_cold_budget_keeps_reason_through_projection(self):
         for e in self.entries:
