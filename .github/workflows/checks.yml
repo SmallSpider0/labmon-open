@@ -78,6 +78,30 @@ jobs:
           npm install --no-audit --no-fund --global typescript@7.0.2
           python -I tools/type_gate.py checkjs
 
+  web-gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: 安装 web/ 开发依赖
+        run: npm --prefix web ci --no-audit --no-fund
+      - name: 前端 TypeScript strict 类型检查（vue-tsc + api）
+        run: |
+          npm --prefix web run typecheck
+          npm --prefix web run typecheck:api
+      - name: 前端 Vitest 单元测试
+        run: npm --prefix web run test
+      - name: 预构建静态产物防漂移校验
+        run: |
+          npm --prefix web run build
+          git diff --exit-code -- labmon/web_dist
+          test -z "$(git status --porcelain -- labmon/web_dist)"
+
   tests-fast:
     # 3.11 本机看板；3.12 常驻机 Ubuntu 24.04 系统 Python（#164）；3.13 新版兼容覆盖（#897 T6）
     strategy:
@@ -210,7 +234,7 @@ jobs:
 
   tests:
     # 轻量汇总门控：保持 check 名为 tests (3.11) / tests (3.12) / tests (3.13)，PR 仅生成 3.11，推 main 和手动运行完整矩阵
-    needs: [static-gates, tests-fast, tests-large]
+    needs: [static-gates, web-gates, tests-fast, tests-large]
     if: always()
     strategy:
       fail-fast: false
@@ -236,6 +260,7 @@ jobs:
           PY_VER: ${{ matrix.python-version }}
           STATIC_RESULT: ${{ needs.static-gates.result }}
           STATIC_OUTCOMES: ${{ toJSON(needs.static-gates.outputs) }}
+          WEB_RESULT: ${{ needs.web-gates.result }}
           FAST_RESULT: ${{ needs.tests-fast.result }}
           LARGE_RESULT: ${{ needs.tests-large.result }}
           EVENT_NAME: ${{ github.event_name }}
@@ -256,6 +281,7 @@ jobs:
             --python-version "$PY_VER" \
             --static-result "$STATIC_RESULT" \
             --static-outcomes "$STATIC_OUTCOMES" \
+            --web-result "$WEB_RESULT" \
             --fast-result "$FAST_RESULT" \
             --large-result "$LARGE_RESULT" \
             --fast-report ci-artifacts/fast/.report-fast.json \

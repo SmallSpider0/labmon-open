@@ -2201,6 +2201,19 @@ def build_pre_pr_steps(
             )
         )
 
+    # Vite 会重建 web_dist，等只读门禁全部结束再串行执行。
+    if (repo_root / "web" / "node_modules").is_dir():
+        steps.append(PrePrStep(
+            key="web-gates",
+            title="前端类型、单测、构建与预构建产物一致性",
+            commands=(
+                ["npm", "--prefix", "web", "run", "typecheck"],
+                ["npm", "--prefix", "web", "run", "test"],
+                ["npm", "--prefix", "web", "run", "build"],
+                ["git", "diff", "--exit-code", "--", "labmon/web_dist"],
+            ),
+        ))
+
     if not ratchets_only:
         fast_cmd = [py, run_py, "--size", "small,medium", "--slowest", str(slowest), *output_args, "--workers", str(workers)]
         steps.append(

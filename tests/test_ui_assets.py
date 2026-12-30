@@ -90,11 +90,16 @@ class PageAssetsTest(SmallTest):
         for name, (raw, packed, _) in assets.items():
             self.assertEqual(gzip.decompress(packed), raw)
             self.assertRegex(name, rf"^[\w-]+\.{hashlib.sha256(raw).hexdigest()[:12]}\.(js|css)$")
+        island = (C.HERE / "web_dist/v2-log.js").read_bytes()
+        self.assertEqual(assets[names["v2-log"]][0], island)
+        self.assertTrue(names["v2-log"].endswith(".js"))
         expected = set()
         for stem, prefix, short in (("overview", "assets/", "ov"), ("page", "../../assets/", "pg")):
             tpl = stem + ".html"
             data = {"text": "/*__JS:page.js__*//*__CSS__*/</script>"}
             inline = C.render_offline(tpl, data)
+            self.assertNotIn(island, inline.encode())
+            self.assertNotIn(names["v2-log"], inline)
             self.assertIn(r"/*__JS:page.js__*//*__CSS__*/\u003c/script>", inline)
             self.assertNotIn("<script src=", inline)
             self.assertNotIn("window.__LABMON_I18N_ASSETS__ =", inline)
@@ -104,7 +109,7 @@ class PageAssetsTest(SmallTest):
             self.assertEqual(rels[:2], ["web_meta.generated.js", "common.js"])
             modules = [web_assets._SHARED_JS.get(r, f"{short}-{Path(r).stem}") for r in rels]
             self.assertLess(inline.index("const LABMON_WEB_META ="), inline.index("const FEATURE_META ="))
-            lazy_mods = list(web_assets._LAZY_OVERVIEW_MODULES) if stem == "overview" else []
+            lazy_mods = [*web_assets._LAZY_OVERVIEW_MODULES, *web_assets._V2_ISLAND_MODULES] if stem == "overview" else []
             sync_mods = ["web-meta", "web-boot"]
             lazy_urls = {m: prefix + names[m] for m in lazy_mods}
             for rel in [*rels, stem + ".css"]:
@@ -219,6 +224,7 @@ class PageAssetsTest(SmallTest):
         patterns = tomllib.loads(manifest)["tool"]["setuptools"]["package-data"]["labmon"]
         packaged = {p for pattern in patterns for p in C.HERE.glob(pattern)}
         required = {*C._pages._asset_sources(), C.HERE / "types/api.d.ts", C.HERE / "types/api.generated.d.ts", C.HERE / "types/pages.d.ts"}
+        required.add(C.HERE / "web_dist/manifest.json")
         self.assertLessEqual(required, packaged)
         self.assertNotIn(C.HERE / "types/api.d.ts", C._pages._asset_sources())
         self.assertNotIn(C.HERE / "types/api.generated.d.ts", C._pages._asset_sources())
@@ -683,12 +689,13 @@ class PageVersionTest(MediumTest):
         tok = fixtures.make_token()
         with fixtures.page_assets(root):
             for src, stem, base in (("overview.css", "overview", "overview"), ("page.css", "page", "page"),
-                                    ("page_js/core.js", "page", "pg-core"), ("web_boot.js", "overview", "web-boot")):
+                                    ("page_js/core.js", "page", "pg-core"), ("web_boot.js", "overview", "web-boot"),
+                                    ("web_dist/v2-log.js", "overview", "v2-log")):
                 ext = src.rsplit(".", 1)[1]
                 tpl = stem + ".html"
                 before = C.ui_version()
                 old = set(C.static_assets())
-                marker = "void 1796;" if ext == "js" else ".sample{color:teal}"
+                marker = f'void "{base}";' if ext == "js" else ".sample{color:teal}"
                 self.assertNotIn(marker, C.render_offline(tpl, {}))
                 with (root / src).open("a", encoding="utf-8") as f:
                     f.write("\n" + marker)
@@ -697,7 +704,7 @@ class PageVersionTest(MediumTest):
                 version = headers["x-labmon-ui-version"]
                 self.assertNotEqual(version, before)
                 self.assertIn(f'name="labmon-ui-version" content="{version}"', C.online_shell(tpl, asset_prefix="assets/"))
-                self.assertIn(marker, C.render_offline(tpl, {}))
+                self.assertEqual(marker in C.render_offline(tpl, {}), not src.startswith("web_dist/"))
                 new, = set(C.static_assets()) - old
                 self.assertRegex(new, rf"^{base}\.[0-9a-f]{{12}}\.{ext}$")
                 code, headers, raw = fixtures.memory_get("/assets/" + new, tok)

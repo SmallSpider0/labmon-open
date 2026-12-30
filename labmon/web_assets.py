@@ -143,6 +143,9 @@ _LAZY_OVERVIEW_MODULES = (
 )
 _LAZY_OVERVIEW_SET = frozenset(_LAZY_OVERVIEW_MODULES)
 
+# 预构建岛只供在线总览按需加载，不走模板内联和轻压缩。
+_V2_ISLAND_MODULES = ("v2-log",)
+
 
 def _login_common_js(common_src: str) -> str:
     """从唯一 common.js 提取登录页必需的极简运行时（I18N 注册、esc、api/postJSON、mkStore 与双语切换）。"""
@@ -293,7 +296,8 @@ class WebAssets:
         pages = [(self.HERE / tpl).with_suffix(ext) for tpl in _PAGE_TEMPLATES for ext in (".html", ".css")]
         locales = [p for lang in i18n.SUPPORTED_LANGS for p in sorted((self.HERE / "locales" / lang).glob("*.json"))]
         return [*pages, *locales, self.HERE / "login.html", *(self.HERE / name for name in _SHARED_JS),
-                *sorted((self.HERE / "page_js").glob("*.js")), *sorted((self.HERE / "overview_js").glob("*.js"))]
+                *sorted((self.HERE / "page_js").glob("*.js")), *sorted((self.HERE / "overview_js").glob("*.js")),
+                *sorted((self.HERE / "web_dist").glob("*.js")), *sorted((self.HERE / "web_dist").glob("*.css"))]
 
     def _page_css(self, tpl: str) -> str:
         return (self.HERE / tpl).with_suffix(".css").read_text(encoding="utf-8")
@@ -320,13 +324,15 @@ class WebAssets:
         assets: dict[str, tuple[bytes, bytes, str]] = {}
         ui_ver = self._compute_ui_version()
 
-        def put(stem: str, ext: str, text: str) -> str:
-            raw = _light_minify(text, ext).encode("utf-8")
+        def put_bytes(stem: str, ext: str, raw: bytes) -> str:
             h = hashlib.sha256(raw).hexdigest()[:12]
             name = f"{stem}.{h}.{ext}"
             mime = "application/javascript" if ext == "js" else "text/css"
             assets[name] = (raw, gzip.compress(raw, compresslevel=9, mtime=0), mime + "; charset=utf-8")
             return name
+
+        def put(stem: str, ext: str, text: str) -> str:
+            return put_bytes(stem, ext, _light_minify(text, ext).encode("utf-8"))
 
         def make_shell(raw_html: str, css: str, scripts: list[str], init: str, preload: list[str]) -> str:
             tags = [f'<meta name="labmon-ui-version" content="{ui_ver}">',
@@ -362,6 +368,10 @@ class WebAssets:
                     lazy_urls[mod] = _ASSET_PREFIX_SLOT + name
                 else:
                     boot_scripts.append(_ASSET_PREFIX_SLOT + name)
+            if stem == "overview":
+                for mod in _V2_ISLAND_MODULES:
+                    island = (self.HERE / "web_dist" / f"{mod}.js").read_bytes()
+                    lazy_urls[mod] = _ASSET_PREFIX_SLOT + put_bytes(mod, "js", island)
             inline[tpl] = self._inline_js(offline, read_js).replace(_STYLE_SLOT, f"<style>{style}</style>", 1)
             css = put(stem, "css", style)
             dictionaries = {lang: put(f"i18n-{stem}-{lang}", "js", self._i18n_script(stem, lang)) for lang in i18n.SUPPORTED_LANGS}

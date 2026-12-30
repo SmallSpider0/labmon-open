@@ -377,16 +377,38 @@ class WebBootTest(LargeTest):
         if not tsc:
             self.skipTest("环境未安装 tsc，交由 CI 复核")
         proc = subprocess.run(
-            [tsc, "-p", str(ROOT / "web" / "tsconfig.json"), "--noEmit", "--pretty", "false"],
+            [tsc, "-p", str(ROOT / "web" / "tsconfig.api.json"), "--noEmit", "--pretty", "false"],
             capture_output=True, text=True, encoding="utf-8", timeout=scale_timeout(60),
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_v2_island_mounts_and_unmounts_in_bare_dom_stub(self):
+        """零 node_modules 裸 Node + dom.js 下可加载并挂载预构建 Vue 3 冒烟岛，响应式更新、切语与卸载均无泄露。"""
+        script = (
+            'const fs=require("fs"),vm=require("vm"),assert=require("node:assert/strict");'
+            'const {mkBaseCtx,leak}=require(process.argv[1]);'
+            'const ctx=mkBaseCtx();'
+            'new vm.Script(fs.readFileSync(process.argv[2],"utf8"),{filename:"v2-log.js"}).runInContext(ctx);'
+            'assert.equal(ctx.__LABMON_V2__.version,1);'
+            'const el=ctx.document.getElementById("v2-mount");'
+            'let lang="zh-CN";const dict={"zh-CN":{"common.nav_log":"记录"},en:{"common.nav_log":"Activity"}};'
+            'const h=ctx.__LABMON_V2__.mountLogSmoke(el,{t:k=>dict[lang][k]||k,lang:()=>lang,nav:()=>{}},{count:5});'
+            'const h1=el.innerHTML;assert.equal(leak(h1),null);assert.ok(h1.includes("记录")&&h1.includes(">5<"));'
+            '(async()=>{lang="en";h.onLangChange("en");h.update({count:9});await Promise.resolve();'
+            'const h2=el.innerHTML;assert.equal(leak(h2),null);assert.ok(h2.includes("Activity")&&h2.includes(">9<"));'
+            'h.unmount();assert.equal(el.innerHTML,"");})().catch(e=>{console.error(e);process.exit(1);});'
+        )
+        proc = subprocess.run(
+            ["node", "-e", script, str(ROOT / "tests" / "pages" / "dom.js"), str(ROOT / "labmon" / "web_dist" / "v2-log.js")],
+            capture_output=True, text=True, encoding="utf-8", timeout=scale_timeout(30),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr[-1500:])
 
 
 class TsClientContractTest(SmallTest):
     def test_client_source_hygiene_and_tsconfig(self):
         client = (ROOT / "web" / "src" / "api" / "client.ts").read_text(encoding="utf-8")
-        tsconfig = json.loads((ROOT / "web" / "tsconfig.json").read_text(encoding="utf-8"))
+        tsconfig = json.loads((ROOT / "web" / "tsconfig.api.json").read_text(encoding="utf-8"))
         self.assertNotRegex(client, r"\bany\b")
         self.assertIn("labmon/types/api.generated", client)
         self.assertTrue(tsconfig["compilerOptions"]["strict"])

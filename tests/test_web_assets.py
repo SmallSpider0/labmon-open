@@ -70,8 +70,9 @@ class WebAssetsTest(SmallTest):
         for lang in i18n.SUPPORTED_LANGS:
             expected.extend(sorted((root / "locales" / lang).glob("*.json")))
         expected.extend([root / "login.html", root / "web_meta.generated.js", root / "common.js", root / "web_boot.js"])
-        for directory in ("page_js", "overview_js"):
+        for directory in ("page_js", "overview_js", "web_dist"):
             expected.extend(sorted((root / directory).glob("*.js")))
+        expected.extend(sorted((root / "web_dist").glob("*.css")))
         self.assertEqual(self.pages._asset_sources(), expected)
 
     def test_script_read_order_and_cache_lifetime(self):
@@ -81,10 +82,12 @@ class WebAssetsTest(SmallTest):
             expected.extend(web._JS_SLOT.findall(html))
         order = list(dict.fromkeys(expected))
         with mock.patch.object(self.pages, "_read_script", wraps=self.pages._read_script) as read, \
-                mock.patch.object(web, "_light_minify", side_effect=lambda text, ext: text), \
+                mock.patch.object(web, "_light_minify", side_effect=lambda text, ext: text) as minify, \
                 mock.patch.object(web.gzip, "compress", return_value=b""):
             first = self.pages._build_static_assets()
             self.assertEqual(read.call_args_list, [mock.call(rel) for rel in order])
+            island = (self.pages.HERE / "web_dist/v2-log.js").read_text(encoding="utf-8")
+            self.assertNotIn(mock.call(island, "js"), minify.call_args_list)
             read.reset_mock()
             second = self.pages._build_static_assets()
             self.assertEqual(read.call_args_list, [mock.call(rel) for rel in order])
@@ -235,11 +238,19 @@ class WebAssetsTest(SmallTest):
             for key, line in zip(keys, lines):
                 self.assertTrue(line.startswith(f"window.__LABMON_{key}__ = ") and line.endswith(";"))
             self.assertEqual(lines[-1], f'window.__LABMON_BOOT_LANG__ = "{lang}";')
+            lazy = json.loads(lines[1].split(" = ")[1][:-1])
+            island = lazy["v2-log"]
+            self.assertRegex(island, r"^assets/v2-log\.[0-9a-f]{12}\.js$")
+            self.assertIn(island.removeprefix("assets/"), pages.static_assets())
             boots = json.loads(lines[2].split(" = ")[1][:-1])
             self.assertEqual(boots, re.findall(r'<link rel="preload" as="script" href="([^"]+)">', head))
             self.assertEqual([x.split(".")[0] for x in boots], ["assets/common", "assets/ov-core", "assets/ov-home", "assets/ov-app"])
         with mock.patch.object(pages, "_attach_offline_storage", side_effect=lambda d, now: d):
             offline = pages.render_offline("overview.html", data)
+        self.assertNotIn(island, offline)
+        self.assertNotIn((pages.HERE / "web_dist/v2-log.js").read_text(encoding="utf-8"), offline)
+        self.assertNotIn("v2-log", pages.render_login({}))
+        self.assertNotIn("v2-log", pages.online_shell("page.html", asset_prefix="assets/"))
         raw, = re.findall(r'<script id="labmon-offline-data" type="application/json">(.*?)</script>', offline, re.S)
         self.assertEqual(json.loads(raw), data)
         self.assertNotIn("<", raw)
