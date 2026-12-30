@@ -510,10 +510,22 @@ function requestLazyMods(names, how, targetKey) {
 // V2 Vue 3 岛托管句柄（仅当前页处于在线 #/、#/log、#/people 或 #/disk 且对应岛已加载时非空，避免筛选/轮询重建 Vue 实例）。
 let V2_ACTIVE = null;
 let V2_FOCUS_SEQ = 0;
+let PENDING_HJUMP = "";
+function applyHomeJump(jumpId) {
+  const target = jumpId ? document.getElementById(jumpId) : null;
+  if (!target) return false;
+  target.scrollIntoView?.({behavior: "smooth", block: "start"});
+  target.classList?.remove("jump-hi");
+  void target.offsetWidth;
+  target.classList?.add("jump-hi");
+  setTimeout(() => target.classList?.remove("jump-hi"), 950);
+  return true;
+}
 function unmountV2Island() {
   if (!V2_ACTIVE) return;
   try { V2_ACTIVE.handle.unmount(); } catch {}
   V2_ACTIVE = null;
+  PENDING_HJUMP = "";
 }
 function v2MountFn(kind) {
   const reg = window.__LABMON_V2__;
@@ -529,7 +541,14 @@ function flushV2FocusAndPops(kind) {
   if (FFOCUS) { const f = document.getElementById(FFOCUS); if (f) { f.focus({preventScroll: true}); FFOCUS = null; } }
   tipCheck();
   fitPops();
-  if (kind === "home") drawTimeline();
+  if (kind === "home") {
+    drawTimeline();
+    if (PENDING_HJUMP) {
+      const id = PENDING_HJUMP;
+      PENDING_HJUMP = "";
+      applyHomeJump(id);
+    }
+  }
 }
 function mountOrUpdateV2Island(kind, r, view, bannersHtml, how = false, getKpi = null) {
   const mountFn = v2MountFn(kind);
@@ -554,6 +573,8 @@ function mountOrUpdateV2Island(kind, r, view, bannersHtml, how = false, getKpi =
     V2_ACTIVE.handle.update(nextProps);
     return true;
   }
+  const keepScroll = kind === "home" && how !== true;
+  const prevScroll = keepScroll ? pageScroller().scrollTop : 0;
   unmountV2Island();
   // 用真实 DOM 节点挂载（兼顾浏览器与 dom.js 最小桩：innerHTML 不解析子节点的 id，必须保留元素引用并 appendChild）。
   const bEl = document.createElement("div");
@@ -567,11 +588,11 @@ function mountOrUpdateV2Island(kind, r, view, bannersHtml, how = false, getKpi =
   view.appendChild(bEl);
   view.appendChild(el);
   LAST = "";
-  pageScroller().scrollTop = 0;
   if (mountFn) {
     const bridge = kind === "log" ? buildOverviewV2Bridge() : kind === "people" ? buildOverviewPeopleBridge() : kind === "home" ? buildOverviewHomeBridge() : buildOverviewDiskBridge();
     V2_ACTIVE = {kind, view, bEl, el, filterKey: nextKey, handle: mountFn(el, bridge, nextProps)};
   }
+  pageScroller().scrollTop = keepScroll ? prevScroll : 0;
   return false;
 }
 function buildOverviewV2Context() {
@@ -797,7 +818,10 @@ function render(how, _kpiMemo = null) {
     if (updated) {
       Promise.resolve().then(() => Promise.resolve()).then(() => flushV2FocusAndPops("home"));
     } else {
+      const keepScroll = how !== true;
+      const prevScroll = keepScroll ? pageScroller().scrollTop : 0;
       flushV2FocusAndPops("home");
+      if (keepScroll) pageScroller().scrollTop = prevScroll;
     }
     scheduleOverviewPreheat();
     const homeNeed = overviewMissingModules([
@@ -1819,14 +1843,14 @@ document.addEventListener("click", e => {
         }
       }
     }
-    const target = document.getElementById(jumpId);
-    if (target) {
-      target.scrollIntoView?.({behavior: "smooth", block: "start"});
-      target.classList?.remove("jump-hi");
-      void target.offsetWidth;
-      target.classList?.add("jump-hi");
-      setTimeout(() => target.classList?.remove("jump-hi"), 950);
+    if (V2_ACTIVE?.kind === "home" && route().kind === "home") {
+      PENDING_HJUMP = jumpId;
+      Promise.resolve().then(() => Promise.resolve()).then(() => {
+        if (PENDING_HJUMP === jumpId) { PENDING_HJUMP = ""; applyHomeJump(jumpId); }
+      });
+      return;
     }
+    applyHomeJump(jumpId);
     return;
   }
   const tko = e.target.closest?.("[data-tkopen]");

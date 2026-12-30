@@ -22,10 +22,10 @@ const liveTlCtl = ref<OverviewTlCtlContext | null>(props.tasks.tlCtl);
 watch(
   () => props.tasks.tlCtl,
   (next) => {
-    if (next && (!liveTlCtl.value || liveTlCtl.value.sig !== next.sig)) {
-      liveTlCtl.value = next;
-    } else if (!next) {
+    if (!next) {
       liveTlCtl.value = null;
+    } else if (!liveTlCtl.value) {
+      liveTlCtl.value = next;
     }
   },
 );

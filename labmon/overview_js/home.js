@@ -1807,8 +1807,8 @@ function homeOverviewContext(opts = {}, getKpi = null) {
   const effTlOpen = opts.tlOpen != null ? !!opts.tlOpen : prefs.tlOpen;
   const effTaskListOpen = opts.taskListOpen != null ? !!opts.taskListOpen : prefs.taskListOpen;
   const srcOrder = Array.isArray(opts.order) && opts.order.length ? opts.order : prefs.order;
-  const order = [...new Set([...srcOrder.filter(homeModAllowed), ...prefs.order.filter(homeModAllowed)])];
-  const hidden = new Set(Array.isArray(opts.hidden) ? opts.hidden.filter(homeModAllowed) : prefs.hidden);
+  const order = [...new Set([...srcOrder.filter(id => homeModAllowed(id)), ...prefs.order.filter(id => homeModAllowed(id))])];
+  const hidden = new Set(Array.isArray(opts.hidden) ? opts.hidden.filter(id => homeModAllowed(id)) : prefs.hidden);
   const activeOrder = order.filter(id => !hidden.has(id));
   const hasMod = new Set(activeOrder);
   const kpis = hasMod.has("kpi") ? homeKpiViewModel(kd, route().drw) : {colsCls: "k4", openId: "", cards: []};
@@ -2329,6 +2329,7 @@ function tasksCardParts(hs, jobs, allw, showHost, opts = {}) {
   const listOpen = !showHost ? true : (opts.taskListOpen != null ? !!opts.taskListOpen : homeTaskListOpen());
   if (showHost && !tlOpen && !listOpen) {
     TLH = null;
+    V2_TL_CTL_SIG = "";
     return {visible: false, title: "", helpHtml: "", headHtml: "", hasTl: false, tlOpen, listOpen, tlKeyOpen: false, dispMenuHtml: "", listHtml: "", showNoTlEmpty: false, tlCtl: null};
   }
   const {active: qn, empty: qe} = countTaskQueues(hs, showHost);
@@ -2356,6 +2357,7 @@ function tasksCardParts(hs, jobs, allw, showHost, opts = {}) {
   const hasPoolTl = showHost && visPoolsAll.some(p => p?.host_id && occOf(p.host_id).length > 0);
   const hasTl = hasPoolTl || hs.some(h => h.status?.info?.gpus?.length || occOf(h.id).some(isCpuOcc) || (LIVE && !!h.occ_cpu_omitted));
   TLH = hasTl && tlOpen ? {hs, showHost} : null;
+  if (!TLH) V2_TL_CTL_SIG = "";
   const tlVis = TLH ? tlVisibleState(hs, showHost) : null;
   const dispMenuHtml = showHost ? popMenu("home-tasks-disp", "", {label: t("member.home_tk_disp_btn"), cls: "mini-btn"}, [
     hasTl ? {label: t(tlOpen ? "member.home_tk_tl_collapse" : "member.home_tk_tl_expand"), checked: tlOpen, attrs: 'data-hact="tl-toggle"'} : null,

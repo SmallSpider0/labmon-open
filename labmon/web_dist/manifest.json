@@ -18,7 +18,7 @@
     },
     "v2-overview": {
       "file": "v2-overview.js",
-      "sha256": "89780e91bf0197b0e0697b28c6038289e8080262f4b7334188b4dd7cbad54e00"
+      "sha256": "513a81dec19bb180ca0edc9ac51ac3136397af509c2e382bea4c47133fdecb9b"
     }
   },
   "format": "iife",

@@ -3116,5 +3116,53 @@ class HostMaintenancePageTest(LargeTest):
         for k, v in res.items():
             self.assertTrue(v, f"v2-overview e2e 断言失败 {k}: {res}")
 
+    def test_v2_overview_r1_fixes_regression(self):
+        """PR #2098 R1 回归：svc 置顶不丢、远景控制栏不被轮询覆盖、后台接管保留滚动位置、恢复任务模块后异步定位高亮。"""
+        ov_data = S.overview()
+        trust_data = S.overview_timeline_trust()
+        ov_html = C.render_offline("overview.html", ov_data)
+        js = (
+            "const fs=require('fs'),vm=require('vm'),{mkCtx,run,fire,ADMIN_ME}=require('./tests/pages/dom.js');\n"
+            "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.ov.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
+            "const mk=data=>{const O=mkCtx(m[1],data,{filename:'overview.js',path:'/',hash:'#/',me:{...ADMIN_ME,account:true,lang:'zh-CN',resolved_lang:'zh-CN'}});\n"
+            "  O.loadRt=()=>{new vm.Script(fs.readFileSync('labmon/web_dist/v2-runtime.js','utf8'),{filename:'v2-runtime.js'}).runInContext(O);\n"
+            "    new vm.Script(fs.readFileSync('labmon/web_dist/v2-overview.js','utf8'),{filename:'v2-overview.js'}).runInContext(O);};\n"
+            "  return O;};\n"
+            "(async()=>{\n"
+            "  // 1) 后台接管保留滚动位置\n"
+            "  const S=mk(inp.data);run(S,'render(true);pageScroller().scrollTop=700;');\n"
+            "  S.loadRt();run(S,'render(false);');\n"
+            "  const scrollKept=run(S,'pageScroller().scrollTop')===700;\n"
+            "  await Promise.resolve();await Promise.resolve();\n"
+            "  const scrollKeptAfterFlush=run(S,'pageScroller().scrollTop')===700;\n"
+            "  // 2) svc 置顶时不被 filter(homeModAllowed) 下标 0 误杀\n"
+            "  run(S,'saveHomePrefs({...homePrefs(),order:[\"svc\",\"kpi\",\"projects\",\"tasks\",\"hosts\",\"rec\"],hidden:[]});render(false);');\n"
+            "  await Promise.resolve();await Promise.resolve();\n"
+            "  const svcFirst=run(S,'homeOverviewContext().activeOrder[0]===\"svc\"')&&S.document.getElementById('view').innerHTML.includes('id=\"hmod-svc\"');\n"
+            "  // 3) 隐藏 tasks 后点击 [data-hjump=\"hmod-tasks\"]，等待 Vue 挂载后完成滚动与 jump-hi 高亮\n"
+            "  run(S,'saveHomePrefs({...homePrefs(),hidden:[\"tasks\"]});render(false);');\n"
+            "  await Promise.resolve();await Promise.resolve();\n"
+            "  let jumped=false,hi=false;\n"
+            "  const origGet=S.document.getElementById;\n"
+            "  S.document.getElementById=id=>{const el=origGet.call(S.document,id);if(id==='hmod-tasks'&&el&&!el._hooked){el._hooked=1;el.scrollIntoView=()=>{jumped=true;};const oa=el.classList.add.bind(el.classList);el.classList.add=c=>{if(c==='jump-hi')hi=true;return oa(c);};}return el;};\n"
+            "  const hb={dataset:{hjump:'hmod-tasks'},closest:s=>s==='[data-hjump]'?hb:null};\n"
+            "  fire(S,'click',hb);\n"
+            "  await Promise.resolve();await Promise.resolve();await Promise.resolve();\n"
+            "  // 4) 存在远景预测时，再次 render(false) 不得冲掉 data-tl-far-mode 控件\n"
+            "  const T=mk(inp.trust);T.loadRt();run(T,'render(true);');\n"
+            "  await Promise.resolve();await Promise.resolve();\n"
+            "  const far1=T.document.getElementById('tlctl')?.innerHTML||'';\n"
+            "  run(T,'render(false);');\n"
+            "  await Promise.resolve();await Promise.resolve();\n"
+            "  const far2=T.document.getElementById('tlctl')?.innerHTML||'';\n"
+            "  console.log(JSON.stringify({scrollKept,scrollKeptAfterFlush,svcFirst,jumped,hi,farKept:far1.includes('data-tl-far-mode=\"agg\"')&&far2.includes('data-tl-far-mode=\"agg\"')}));\n"
+            "})().catch(e=>{console.error(e);process.exit(1);});\n"
+        )
+        p = self._run_maint_node(js, {"ov": ov_html, "data": ov_data, "trust": trust_data})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout.strip())
+        for k, v in res.items():
+            self.assertTrue(v, f"v2-overview R1 回归失败 {k}: {res}")
+
 if __name__ == "__main__":
     unittest.main()

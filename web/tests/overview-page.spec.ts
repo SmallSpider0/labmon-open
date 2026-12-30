@@ -340,6 +340,32 @@ describe("OverviewPage", () => {
     expect(w.find('[data-tl-far-mode="detail"]').classes()).toContain("on");
     await w.find("[data-tlidle]").trigger("click");
     expect(bridge.toggleTlIdle).toHaveBeenCalledTimes(1);
+
+    // 后续轮询/抽屉开关传入初始快照（hasFarPlan: false）时不得覆盖 drawTimeline 推送的实时模型
+    await w.setProps({
+      context: makeContext({
+        tasks: {
+          ...makeContext().tasks,
+          tlCtl: {
+            sig: "reset-attempt",
+            showHost: true,
+            showPoolFilter: false,
+            poolGroups: [],
+            pool: "",
+            hasFarPlan: false,
+            tlFar: "agg",
+            canHideIdle: false,
+            hideIdle: false,
+            idleCount: 0,
+            hiddenIdle: 0,
+            occHintHtml: "",
+          },
+        },
+      }),
+    });
+    await nextTick();
+    expect(w.find('[data-tl-far-mode="detail"]').classes()).toContain("on");
+    expect(w.find("[data-tlidle]").exists()).toBe(true);
   });
 
   it("renders empty onboard-only state, all-hidden state, and English switch cleanly", async () => {
