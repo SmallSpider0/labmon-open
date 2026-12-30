@@ -636,4 +636,65 @@ describe("RecordsPage migrated ledger cases", () => {
     expect(fitPopsSpy).toHaveBeenCalledTimes(1);
     w.unmount();
   });
+
+  it("保存报告处置优先调 patchReportTriage 同步宿主缓存；保留组件实例切语时状态选项即时更新", async () => {
+    let curLang: Language = "zh-CN";
+    const patchTriageSpy = vi.fn();
+    const savedTriage = { status: "fixed" as const, issue: 42, note: "done", by: "boss", t: NOW };
+    const savedSummary = { pending: 0, total: 1 };
+    const rows: RecordRow[] = [
+      { t: NOW - 10, kind: "report", report_id: "R-sync-1", reporter: "amy", report_kind: "bug", msg: "bug body" },
+    ];
+    const fetchFn: typeof fetch = async (url, init) => {
+      const u = String(url);
+      if (init?.method === "POST") {
+        return mkJson({ rc: 0, out: "ok", report_id: "R-sync-1", report_ids: ["R-sync-1"], triage: savedTriage, reports_summary: savedSummary } satisfies ReportTriageResp);
+      }
+      if (u.includes("cats_only=1")) return mkJson({ view: "report", cats: { report: 1 }, views: { report: 1, all: 1 } });
+      return mkJson({ view: "report", rows, more: false, cats: null, views: null } satisfies RecordsResp);
+    };
+    const dynStatuses = () => {
+      const t = makeT(curLang);
+      return [
+        ["accepted", t("common.rt_accepted"), "warn"],
+        ["fixed", t("common.rt_fixed"), "ok"],
+      ] as const;
+    };
+    const bridge: OverviewHostBridge = {
+      ...makeBridge("zh-CN", fetchFn),
+      t: (k, p) => makeT(curLang)(k, p),
+      lang: () => curLang,
+      reportTriageEntries: () => dynStatuses(),
+      reportTriageMeta: (st) => {
+        const hit = dynStatuses().find(([k]) => k === st);
+        return hit ? { label: hit[1], tone: hit[2] } : null;
+      },
+      reportTriageLabel: (st) => dynStatuses().find(([k]) => k === st)?.[1] ?? st,
+      reportTriagePendingLabel: () => makeT(curLang)("common.rt_pending"),
+      patchReportTriage: patchTriageSpy,
+    };
+    const w = mount(RecordsPage, {
+      attachTo: document.body,
+      props: { lang: "zh-CN", filter: { view: "report" }, context: makeContext(), bridge },
+    });
+    await flushPromises();
+
+    // 打开弹窗确认中文，不卸载直接切换为英文
+    await w.find('[data-rtriage="open"][data-rid="R-sync-1"]').trigger("click");
+    await nextTick();
+    expect(w.find('[data-rtst="accepted"]').text()).toBe(ZH_COMMON.rt_accepted);
+
+    curLang = "en";
+    await w.setProps({ lang: "en" });
+    await nextTick();
+    expect(w.find('[data-rtst="accepted"]').text()).toBe(EN_COMMON.rt_accepted);
+    expect(w.find('[data-rtst="fixed"]').text()).toBe(EN_COMMON.rt_fixed);
+
+    // 保存后同步调用 patchReportTriage
+    await w.find('[data-rtst="fixed"]').trigger("click");
+    await w.find('[data-rtriage="save"][data-rid="R-sync-1"]').trigger("click");
+    await flushPromises();
+    expect(patchTriageSpy).toHaveBeenCalledWith("R-sync-1", savedTriage, savedSummary);
+    w.unmount();
+  });
 });

@@ -45,19 +45,22 @@ const panelId = computed(() => `${btnId.value}-panel`);
 const sep = computed(() => (props.lang === "en" ? ": " : "\uff1a"));
 const active = computed(() => props.value !== "");
 const showSearch = computed(() => props.options.length > (props.searchThreshold ?? 8));
-const searchTarget = computed(() => props.prefix || props.t("common.fm_opt_def"));
+const searchTarget = computed(() => { void props.lang; return props.prefix || props.t("common.fm_opt_def"); });
 const labelText = computed(() => {
+  void props.lang;
   const v = props.value;
   if (!v) return props.allLabel || props.t("common.fm_all");
   const hit = props.options.find((it) => it.value === v);
   return hit?.display || hit?.label || v;
 });
-const computedAria = computed(() =>
-  props.ariaLabel || (props.prefix ? props.t("common.fm_aria_p", { p: props.prefix }) : props.t("common.fm_aria")),
-);
-const tipText = computed(() =>
-  props.open ? undefined : props.prefix ? `${props.prefix}${sep.value}${labelText.value}` : labelText.value,
-);
+const computedAria = computed(() => {
+  void props.lang;
+  return props.ariaLabel || (props.prefix ? props.t("common.fm_aria_p", { p: props.prefix }) : props.t("common.fm_aria"));
+});
+const tipText = computed(() => {
+  void props.lang;
+  return props.open ? undefined : props.prefix ? `${props.prefix}${sep.value}${labelText.value}` : labelText.value;
+});
 
 const visibleOptions = computed(() => {
   const q = query.value.trim().toLowerCase();
@@ -145,7 +148,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", onDocDown, tru
       :aria-controls="panelId"
       :aria-label="computedAria"
       :data-tip="tipText"
-      @click="onToggle?.(menuKey)"
+      @click.stop="onToggle?.(menuKey)"
       @keydown="onTriggerKey"
     >
       <span v-if="prefix" class="fm-pre">{{ prefix }}{{ sep }}</span>
@@ -172,7 +175,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", onDocDown, tru
           :placeholder="searchPlaceholder || t('common.fm_search_ph', { p: searchTarget })"
           :aria-label="t('common.fm_search_aria', { p: searchTarget })"
           autocomplete="off"
-          @input="query = ($event.target as HTMLInputElement).value"
+          @input.stop="query = ($event.target as HTMLInputElement).value"
         />
       </div>
       <div ref="listRef" class="fm-list" role="listbox" :aria-label="computedAria">
@@ -187,7 +190,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", onDocDown, tru
           :data-fmopt="menuKey"
           :data-fmval="item.value"
           :disabled="item.disabled"
-          @click="onPick(item)"
+          @click.stop="onPick(item)"
         >
           <span class="pm-ck" aria-hidden="true">{{ item.value === value ? "✓" : "" }}</span>
           <span v-if="item.dot" class="dot fm-dot" :style="{ background: item.dot }" />

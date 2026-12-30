@@ -594,6 +594,11 @@ function buildOverviewV2Bridge() {
         render(false);
       }
     },
+    patchReportTriage: (rid, triage, summary) => {
+      if (typeof _patchReportTriage === "function") _patchReportTriage(rid, triage);
+      if (summary && typeof summary === "object") D.reports_summary = summary;
+      render(false);
+    },
     onUnauthorized: () => { if (typeof labmonToLogin === "function") labmonToLogin(); },
   };
 }
@@ -1034,6 +1039,7 @@ const FIN = {fwnew: ["W", "newp"], fwgpus: ["W", "gpus"], fpname: ["P", "name"],
              dklim: ["K", "limit"]};
 const finOf = f => ({W: FWIZ, P: ["pdef", "pedit"].includes(POP?.k) ? POP.draft : (typeof FPED !== "undefined" ? FPED : null), K: FDK})[f[0]];     // 输入框的值记在哪个状态里
 document.addEventListener("input", e => {               // 输入框的值先记下：重画后照样填回去
+  if (e.target?.closest?.("#v2-mount-log")) return;
   const id = e.target.id, f = FIN[id], o = f && finOf(f);
   if (id === "arch-q" || "archq" in (e.target.dataset || {})) return archInput(e.target);
   if (id === "otherp-q" || "otherpq" in (e.target.dataset || {})) return otherProjsInput(e.target);
@@ -1173,6 +1179,7 @@ document.addEventListener("toggle", e => {
   }
 }, true);
 document.addEventListener("keydown", e => {
+  if (e.target?.closest?.("#v2-mount-log") && (e.target.closest?.("[data-fmenu], [data-fmpop], [data-fmq], [data-rtriage], [data-pop-field]") || (e.key === "Escape" && document.querySelector("#v2-mount-log .pop")))) return;
   if (filterMenuKey(e, () => closePop())) return;
   if (e.key === "[" && !e.metaKey && !e.ctrlKey && !e.altKey && !e.target.closest?.("input,textarea,select,[contenteditable]")) {
     e.preventDefault(); return document.querySelector("[data-side]")?.click();
@@ -1376,6 +1383,7 @@ document.addEventListener("click", e => {
   if (hmd && POP) { POP.hmDur = Number(hmd.dataset.hmaintDur) || 5; POP.err = null; return render(false); }
   const hmg = e.target.closest?.("[data-hmaint-go]");
   if (hmg && !hmg.disabled) return hostMaintAct(hmg.dataset.hid, hmg.dataset.hmaintGo);
+  if (e.target.closest?.("#v2-mount-log") && e.target.closest?.("[data-fmenu], [data-fmopt], [data-rtriage], [data-rtst], [data-rexp]")) return;
   const fmb = e.target.closest?.("[data-fmenu]");
   if (fmb) {
     if (fmb.disabled) return;

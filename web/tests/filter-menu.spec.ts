@@ -126,6 +126,19 @@ describe("FilterMenu", () => {
     onClose.mockClear();
     document.body.dispatchEvent(new Event("pointerdown", { bubbles: true }));
     expect(onClose).toHaveBeenCalledWith(false);
+
+    // 验证搜索 input 与菜单按钮/选项 click 不冒泡到外层旧监听
+    const leakedInput = vi.fn();
+    const leakedClick = vi.fn();
+    document.body.addEventListener("input", leakedInput);
+    document.body.addEventListener("click", leakedClick);
+    await search.setValue("node-3");
+    await w.find("#fm-lg_host").trigger("click");
+    await w.find('[data-fmval="opt-3"]').trigger("click");
+    expect(leakedInput).not.toHaveBeenCalled();
+    expect(leakedClick).not.toHaveBeenCalled();
+    document.body.removeEventListener("input", leakedInput);
+    document.body.removeEventListener("click", leakedClick);
     w.unmount();
   });
 });

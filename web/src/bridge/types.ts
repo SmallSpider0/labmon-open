@@ -1,6 +1,7 @@
 import type {
   Language,
   RecordRow,
+  ReportTriage,
   ReportsSummary,
 } from "../../../labmon/types/api.generated";
 import type { RecordsApiClient } from "../api/client";
@@ -125,6 +126,7 @@ export interface OverviewHostBridge {
   readonly maintenanceText?: (row: Readonly<Record<string, unknown>>) => string;
   readonly maintenanceDetail?: (row: Readonly<Record<string, unknown>>) => string;
   readonly patchReportsSummary?: (summary: ReportsSummary) => void;
+  readonly patchReportTriage?: (rid: string, triage: ReportTriage, summary: ReportsSummary) => void;
   readonly onUnauthorized?: () => void;
 }
 

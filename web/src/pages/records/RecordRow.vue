@@ -44,6 +44,7 @@ const visProj = (pid: string | null | undefined): pid is string => !!pid && prop
 const projCol = (pid: string) => props.context.projectColors[pid] || "var(--muted)";
 
 const v = computed(() => {
+  void props.lang;
   const e = primary.value, raw = e as Readonly<Record<string, unknown>>, c = props.context;
   const rows = props.item.type === "op" ? props.item.op.rows : props.item.rows;
   if (props.item.type === "op") {
@@ -98,8 +99,9 @@ const v = computed(() => {
   };
 });
 
-const kidRows = computed(() =>
-  (v.value.kids ?? []).map((kid, idx) => {
+const kidRows = computed(() => {
+  void props.lang;
+  return (v.value.kids ?? []).map((kid, idx) => {
     const em = evk(kid.kind);
     return {
       k: `${idx}:${rowKey(kid)}`,
@@ -109,8 +111,8 @@ const kidRows = computed(() =>
       msg: kid.msg,
       det: kid.detail || "",
     };
-  }),
-);
+  });
+});
 
 function onAct(ev: Event): void {
   if (href.value && !(ev.target as HTMLElement | null)?.closest?.("button, a, input, .popw") && !b.selecting?.()) b.nav(href.value);
@@ -141,7 +143,7 @@ function onAct(ev: Event): void {
         </template>
         <template v-if="v.m === 'report'">
           <span v-if="v.rkm" class="badge" :class="`b-${v.rkm.tone}`">{{ v.rkm.label }}</span>
-          <ReportTriagePopover v-if="context.isAdmin && context.live && v.rid" :report-id="v.rid" :current="v.tr" :open="openTriageRid === v.rid" :bridge="b" :client="client" :on-toggle="onTriage" :on-saved="onSaved" />
+          <ReportTriagePopover v-if="context.isAdmin && context.live && v.rid" :report-id="v.rid" :current="v.tr" :open="openTriageRid === v.rid" :lang="lang" :bridge="b" :client="client" :on-toggle="onTriage" :on-saved="onSaved" />
         </template>
         <button v-if="v.kids" type="button" class="rr-n" :class="{ on: open }" :data-rexp="rKey" :aria-expanded="open" @click.stop="onExpand(rKey)">{{ v.more }}<span v-html="ico('chev')" /></button>
       </div>

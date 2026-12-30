@@ -60,6 +60,7 @@ const resolveTabsTarget = () => {
 };
 
 const topTabs = computed(() => {
+  void props.lang;
   const f = flt(), eff = curEffView.value, repOn = isReport.value;
   return LOG_VIEWS.map(([view, lk]: readonly [RecordView, string]) => ({
     v: view, l: lm(lk), on: view === "report" ? repOn : !f.cat && eff === view,
@@ -83,7 +84,7 @@ const curEffView = computed(() => effView(flt()));
 const isReport = computed(() => isReportView(flt()));
 const hasPending = computed(() => isPendingFilter(flt()));
 const pendingOn = computed(() => isReport.value && hasPending.value);
-const logKeepHelpHtml = computed(() => props.bridge.helpTipHtml?.("log_keep") ?? "");
+const logKeepHelpHtml = computed(() => { void props.lang; return props.bridge.helpTipHtml?.("log_keep") ?? ""; });
 
 const menuClose = () => { openMenuKey.value = ""; };
 const mkMap = (rows: ReadonlyArray<readonly [string, string]>) => {
@@ -135,6 +136,7 @@ const sortOpts = (rows: ReadonlyArray<readonly [string, string]>, allLbl: string
 ];
 
 const activeMenus = computed<MenuDef[]>(() => {
+  void props.lang;
   const f = flt(), c = ctx(), cats = st.cats;
   const catM: MenuDef = {
     k: "cat", d: "cat", v: f.cat || "", s: onCatSelect,
@@ -160,13 +162,14 @@ const activeMenus = computed<MenuDef[]>(() => {
 });
 
 const daysSeg = computed(() => {
+  void props.lang;
   const out = LOG_DAYS.map(([v, nm]) => [v, v ? nm : lm(nm)] as const);
   const cur = flt().days;
   if (cur && !out.some(([v]) => v === cur)) out.push([cur, lm("days_n", { n: cur })]);
   return out;
 });
 
-const chips = computed(() => buildFilterChips(flt(), { t, ts: fts, catLabel: (k) => catLbl(k), hostLabel: (id) => hostMap.value.get(id) ?? id, projLabel: (id) => projMap.value.get(id) ?? id, accLabel: (id) => accMap.value.get(id.toLowerCase())?.[1] ?? id, pushCatLabel: pcatLbl, notifyResLabel: nresLbl }));
+const chips = computed(() => { void props.lang; return buildFilterChips(flt(), { t, ts: fts, catLabel: (k) => catLbl(k), hostLabel: (id) => hostMap.value.get(id) ?? id, projLabel: (id) => projMap.value.get(id) ?? id, accLabel: (id) => accMap.value.get(id.toLowerCase())?.[1] ?? id, pushCatLabel: pcatLbl, notifyResLabel: nresLbl }); });
 
 const hasSubAny = computed(() => !!(flt().to || flt().ncat || flt().nres || hasPending.value));
 const totalCountText = computed<string | null>(() => {
@@ -181,6 +184,7 @@ const totalCountText = computed<string | null>(() => {
 const hiddenWaits = computed(() => (flt().cat || !st.views ? 0 : Math.max(0, (st.views.all ?? 0) - (st.views.key ?? 0))));
 
 const dayBlocks = computed(() => {
+  void props.lang;
   if (!st.rows?.length) return [];
   const catOf = (kind: string) => props.bridge.eventKind?.(kind).cat ?? "board";
   return groupByDay(st.rows).map((blk) => {
@@ -209,6 +213,7 @@ interface SegDef {
 }
 
 const segs = computed<SegDef[]>(() => {
+  void props.lang;
   const f = flt();
   const out: SegDef[] = [
     { cls: "seg lgdays", role: "group", aria: lm("range_aria"), k: "days", cur: f.days || "", opts: daysSeg.value, s: (v) => applyPatch({ days: v }) },
@@ -273,7 +278,8 @@ function onClearAll(): void {
 const onTriageSaved = (p: { rid: string; triage: ReportTriage; summary: ReportsSummary }): void => {
   store.applyTriage(p.rid, p.triage, hasPending.value);
   st.repSig = JSON.stringify(p.summary);
-  props.bridge.patchReportsSummary?.(p.summary);
+  if (props.bridge.patchReportTriage) props.bridge.patchReportTriage(p.rid, p.triage, p.summary);
+  else props.bridge.patchReportsSummary?.(p.summary);
 };
 
 function onLoadMore(): void {

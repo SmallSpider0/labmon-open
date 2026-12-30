@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
-import type { ReportStatus, ReportTriage, ReportsSummary } from "../../../../labmon/types/api.generated";
+import type { Language, ReportStatus, ReportTriage, ReportsSummary } from "../../../../labmon/types/api.generated";
 import type { RecordsApiClient } from "../../api/client";
 import type { OverviewHostBridge } from "../../bridge/types";
 
@@ -8,6 +8,7 @@ const props = defineProps<{
   reportId: string;
   current: ReportTriage | undefined;
   open: boolean;
+  lang: Language;
   bridge: OverviewHostBridge;
   client: RecordsApiClient;
   onToggle: (rid: string) => void;
@@ -22,7 +23,7 @@ const busy = ref(false);
 const errMsg = ref("");
 
 const rt = (k: string, p?: Readonly<Record<string, unknown>>) => props.bridge.t(`admin.sched_rt_${k}`, p);
-const statusEntries = computed(() => props.bridge.reportTriageEntries?.() ?? []);
+const statusEntries = computed(() => { void props.lang; return props.bridge.reportTriageEntries?.() ?? []; });
 
 function onDocClick(ev: Event): void {
   if (props.open && !busy.value && !rootRef.value?.contains(ev.target as Node | null)) props.onToggle("");
