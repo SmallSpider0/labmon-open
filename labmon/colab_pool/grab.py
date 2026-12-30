@@ -20,8 +20,8 @@ from ..state import load_json
 
 from . import budgets, dispatch_queue
 from .grab_policy import (
-    Change, HARD_REASONS, _try_count, account_blocked, allocate, backoff_stage, record_retry,
-    recoverable_trip, schedule_probe, web_inflight_block,
+    Change, HARD_REASONS, _limited_streak, _try_count, account_blocked, allocate, backoff_stage,
+    needs_shorter_retry, new_failure_kind, record_retry, recoverable_trip, schedule_retry, unavailable_delay, web_inflight_block,
 )
 from .schedule import _QueueRound, _ordered_intents, packing_history
 from .attempts import (
@@ -36,7 +36,7 @@ from .leases import (
     _reconcile_ephemeral_terminal_jobs, _reserve_online_warm_card_reuse_in_tx, _reserve_warm_card_launch_in_tx,
 )
 from .model import (
-    GRAB_TERMINAL, ColabPoolError, DEFAULT_IDLE_RELEASE_S, GRAB_412_COOL_S, GRAB_429_BASE_S, GRAB_429_CAP_S, GRAB_DEFAULT_SETTINGS,
+    GRAB_TERMINAL, ColabPoolError, DEFAULT_IDLE_RELEASE_S, GRAB_429_BASE_S, GRAB_429_CAP_S, GRAB_DEFAULT_SETTINGS,
     GRAB_RECONCILE_ATTENTION_GRACE_S, GRAB_STOP_ALERT_STREAK, GRAB_STOP_RETRY_BASE_S, GRAB_STOP_RETRY_CAP_S, GRAB_SUBMIT_TIMEOUT_S, _ACCEL_CANON,
     tier_eligible, grab_web_guide_state, manual_stoppable, pending_manual_stop, manual_stop_conflict,
     anonymous_baseline, CREATE_CONFLICTS, is_quiet_reconciling_task, session_index, web_session_key, web_binding, adopted_binding, web_candidate, web_adoption_blocked, web_replacement_task, valid_endpoint, session_changes_blocked,
@@ -77,7 +77,7 @@ def _select_next_colab_tier(
     *,
     resume_after: str | None = None,
 ) -> tuple[int | None, dict[str, Any] | None, str | None]:
-    """跳过无资格和冷却档位。503 后先扫剩余顺位，再从首档重试，保留原档号。"""
+    """按原档号循环选取可用顺位。普通 503 或同档连续断连后优先试下一档。"""
     cool = _mapping_or_empty(grab.get("tier_cool"))
     eligible_exists = False
     earliest_cool: float | None = None
@@ -189,8 +189,30 @@ def _defer_unpolled_grabs(reply: _GrabReply, ts: int) -> None:
         old = other["attempt"]
         _queue_cancel_in_tx(grab, old["op_id"])
         _mark_refused_grab(old, other, ts)
-        other.update(attempt=None, try_count=max(0, _try_count(other) - 1), last_reason=task["last_reason"], last_note=task["last_note"],
-                     updated_at=ts, rev=other["rev"] + 1)
+        # 未投递的申请只共享池级等待，不能把自己的历史失败算成限流。
+        other.update(attempt=None, try_count=max(0, _try_count(other) - 1), limited_streak=_limited_streak(other),
+                     last_reason=task["last_reason"], last_note=task["last_note"], updated_at=ts, rev=other["rev"] + 1)
+
+
+def _handle_tier_refusal(reply, att, tk, pool_targets, ts, *, unavailable, rng):
+    """412 和快查未发现新卡的 503 都只暂避当前档，其他可用顺位可立即申请。"""
+    grab, task = reply.grab, reply.task
+    delay = next_colab_check_at(ts, grab["settings"]) - ts
+    if unavailable:
+        delay = unavailable_delay(delay, rng)
+        att["resume_after"] = tk
+    if tk:
+        grab.setdefault("tier_cool", {})[tk] = ts + delay
+    _mark_refused_grab(att, task, ts)
+    reason = "暂不可用（HTTP 503）" if unavailable else "满卡（412）"
+    task.update(last_note=f"档位 {tk or '目标'} {reason}，该档 {delay} 秒后重试",
+                last_err=None, updated_at=ts, rev=int(task.get("rev") or 0) + 1)
+    record_retry(task, ts, reason="unavailable" if unavailable else "capacity_412")
+    choices = task_targets(task, pool_targets)
+    next_tier, _, _ = _select_next_colab_tier(choices, grab, reply.now, resume_after=att.get("resume_after"))
+    _schedule_colab_next_check(grab, pool_targets, reply.now, force_recalc=True,
+                               immediate_if_ready=task["status"] == "waiting")
+    reply.out.update(action="cooled_503" if unavailable else "cooled_412", next_tier=next_tier)
 
 
 def _apply_grab_failure(
@@ -208,7 +230,7 @@ def _apply_grab_failure(
 ) -> tuple[str, str] | None:
     """区分档位拒绝、待对账与连续异常。"""
     notify_msg = None
-    if err_kind in ("capacity", "ineligible", "limited") and "probe_due" in att and not att.get("cap_reset"):
+    if err_kind in ("capacity", "unavailable", "ineligible", "limited") and "probe_due" in att and not att.get("cap_reset"):
         # 机型和限流均未给出并发证据，保留原探测窗口，仍按各自冷却处理。
         reply.grab["next_probe_at"] = att["probe_due"]
     pool_targets = _pool_effective_targets(row, reply.grab)
@@ -216,41 +238,25 @@ def _apply_grab_failure(
     if isinstance(jid, int) and CC.new_refused(err_kind):
         # 在途期间可能调整过池或移过队列。仅在确认拒绝后替换本次申请快照。
         queued_targets(conn, reply.pid, jid, pool_targets, task=reply.task)
-    if err_kind in ("session_cap", "capacity", "ineligible", "limited") and tk:
+    if err_kind in ("session_cap", "capacity", "unavailable", "ineligible", "limited") and tk:
         _clear_tier_transient_streak(reply.grab, tk)
     if err_kind == "session_cap":
         _handle_session_cap(conn, reply, att, ts)
-    elif err_kind == "capacity":
-        cool_s = GRAB_412_COOL_S
-        if tk:
-            reply.grab.setdefault("tier_cool", {})[tk] = ts + cool_s
-        _mark_refused_grab(att, reply.task, ts)
-        reply.task["last_reason"] = "capacity_412"
-        reply.task["last_note"] = f"档位 {tk or '目标'} 满卡/无余量（412），冷却 {cool_s} 秒后顺延/重试"
-        reply.task["updated_at"] = ts
-        reply.task["rev"] = int(reply.task.get("rev") or 0) + 1
-        record_retry(reply.task, ts)
-        choices = task_targets(reply.task, pool_targets)
-        next_tier, _, _ = _select_next_colab_tier(choices, reply.grab, reply.now)
-        _schedule_colab_next_check(
-            reply.grab, pool_targets, reply.now,
-            force_recalc=True,
-            immediate_if_ready=(reply.task["status"] == "waiting"),
-        )
-        reply.out.update(action="cooled_412", next_tier=next_tier)
+    elif err_kind in ("capacity", "unavailable"):
+        _handle_tier_refusal(reply, att, tk, pool_targets, ts, unavailable=err_kind == "unavailable", rng=rng)
     elif err_kind == "limited":
         streak = int(reply.grab.get("rate_limit_streak") or 0) + 1
         reply.grab["rate_limit_streak"] = streak
         delay = FG.backoff_with_jitter(streak, base_s=GRAB_429_BASE_S, cap_s=GRAB_429_CAP_S, rng=rng)
-        reply.grab["rate_limit_until"] = ts + delay
-        reply.grab["next_check_at"] = ts + delay
+        until = max(reply.grab.get("rate_limit_until") or 0, ts + delay)
+        reply.grab["rate_limit_until"] = until
+        reply.grab["next_check_at"] = until
         _mark_refused_grab(att, reply.task, ts)
-        reply.task["next_retry_at"] = ts + delay
-        reply.task["last_reason"] = "limited_429"
-        reply.task["last_note"] = f"触发 Colab 限流（429），指数退避 {delay} 秒后重试（第 {streak} 次）"
+        reply.task["next_retry_at"] = until
+        reply.task["last_note"] = f"触发 Colab 限流（429），指数退避 {until - ts} 秒后重试（第 {streak} 次）"
         reply.task["updated_at"] = ts
         reply.task["rev"] = int(reply.task.get("rev") or 0) + 1
-        record_retry(reply.task, ts)
+        record_retry(reply.task, ts, reason="limited_429")
         _defer_unpolled_grabs(reply, ts)
         _schedule_colab_next_check(reply.grab, pool_targets, reply.now)
         reply.out.update(action="backoff_429", delay_s=delay, streak=streak)
@@ -320,29 +326,35 @@ def _apply_grab_failure(
             })
         reply.out.update(action="needs_reconcile", reconcile_op_id=rec_op)
     else:
-        att["submit_sent"] = False
-        att["refused"] = True
-        tripped, err_cnt = FG.apply_task_error_streak(
-            reply.task,
-            HARD_REASONS.get(err_kind) or CC.failure_summary(detail, err_kind, command="new"),
-            reply.now,
-            max_streak=1 if err_kind in HARD_REASONS else FG.MAX_ERR_STREAK,
-            last_reason=err_kind or "other",
-            on_reset=lambda x: x.__setitem__("matched_target", None),
-        )
-        if tripped and recoverable_trip(reply.task):
-            schedule_probe(reply.task, ts)
-            tripped = False
-        if tripped and account_blocked(reply.grab):
-            _defer_unpolled_grabs(reply, ts)
-        _schedule_colab_next_check(reply.grab, pool_targets, reply.now)
-        reply.grab["error_streak"] = int(reply.grab.get("error_streak") or 0) + 1
-        reply.out.update(action="tripped" if tripped else "error_retry", err_count=err_cnt, tripped=tripped)
-        if tripped:
-            msg = notice("grab", severity="urgent", pool=reply.pid, count=err_cnt, reason=reply.task["last_err"])
-            reply.events.append({"kind": "grab", "host": reply.pid, "who": reply.owner, "msg": msg})
-            notify_msg = (reply.owner, msg)
+        notify_msg = _handle_refused_error(reply, att, err_kind, detail, pool_targets, ts)
     return notify_msg
+
+
+def _handle_refused_error(reply, att, err_kind, detail, pool_targets, ts):
+    """沿用共享计数和硬故障通知，预检失败改按本池节拍等待。"""
+    att["submit_sent"] = False
+    att["refused"] = True
+    tripped, err_cnt = FG.apply_task_error_streak(
+        reply.task,
+        HARD_REASONS.get(err_kind) or CC.failure_summary(detail, err_kind, command="new"),
+        reply.now,
+        max_streak=1 if err_kind in HARD_REASONS else FG.MAX_ERR_STREAK,
+        last_reason=err_kind or "other",
+        on_reset=lambda x: x.__setitem__("matched_target", None),
+    )
+    if (tripped or reply.task["status"] == "waiting") and recoverable_trip(reply.task):
+        schedule_retry(reply.task, ts, next_colab_check_at(ts, reply.grab["settings"]))
+        tripped = False
+    if tripped and account_blocked(reply.grab):
+        _defer_unpolled_grabs(reply, ts)
+    _schedule_colab_next_check(reply.grab, pool_targets, reply.now)
+    reply.grab["error_streak"] = int(reply.grab.get("error_streak") or 0) + 1
+    reply.out.update(action="tripped" if tripped else "error_retry", err_count=err_cnt, tripped=tripped)
+    if tripped:
+        msg = notice("grab", severity="urgent", pool=reply.pid, count=err_cnt, reason=reply.task["last_err"])
+        reply.events.append({"kind": "grab", "host": reply.pid, "who": reply.owner, "msg": msg})
+        return reply.owner, msg
+    return None
 
 
 def handle_grab_new_result(
@@ -435,7 +447,7 @@ def handle_grab_new_result(
                     out["op_id"] = op_id  # 保持顶层 op_id 与重放契约严格一致（P2-N01）
                 else:
                     reply = _GrabReply(pid, owner, op_id, now, grab, task, out, events)
-                    err_kind = CC.classify_error(detail, command="new", http_code=http_code, error_kind=err_kind)
+                    err_kind = new_failure_kind(detail, http_code, err_kind, outcome=result.get("outcome"))
                     if not CC.new_refused(err_kind) and result.get("provider_observed_at"):
                         # 迟到的开卡前空列表不能证明本次申请落空。
                         att["prov_base"] = _merge_provider_baseline(att.get("prov_base"), _ack_provider_baseline(pid, grab, result))
@@ -461,6 +473,45 @@ def _job_inactive(conn, pid, task):
     return type(jid) is int and queued_job(conn, pid, jid) is None
 
 
+def _stale_retries(grab, now):
+    """倒计时和写事务共用判定，切主冻结及提交未决期间不动申请。"""
+    if grab.get("lease_frozen"):
+        return
+    next_check = next_colab_check_at(now, grab["settings"])
+    for task in grab["tasks"]:
+        if needs_shorter_retry(task, next_check) and not _pending_submission(task) and not FG.is_expired(task, now):
+            yield task, next_check
+
+
+def _align_tier_retry(grab, task, targets, next_check):
+    """收敛存量长等待时，若全档均需等更久，先放开上次尝试的档位。"""
+    choices = task_targets(task, targets)
+    keys = [colab_tier_key(t) for t in choices]
+    eligible = [key for key in keys if tier_eligible(grab, key)]
+    cool = grab["tier_cool"]
+    if _select_next_colab_tier(choices, grab, next_check)[0] is not None:
+        return
+    attempt = task.get("attempt") or {}
+    key = colab_tier_key(attempt) if attempt.get("accel") else next(iter(eligible), None)
+    if key in eligible and key in cool and cool[key] != next_check:
+        cool[key] = next_check
+        task["last_note"] = "已确认未开卡，按巡检间隔重试"
+
+
+def _settle_retries(conn, pid, grab, now, targets):
+    ts = round(now)
+    changed = False
+    for task, next_check in _stale_retries(grab, now):
+        schedule_retry(task, ts, next_check)
+        _align_tier_retry(grab, task, targets, next_check)
+        task.update(updated_at=ts, rev=int(task.get("rev") or 0) + 1)
+        changed = True
+    changed |= _settle_tripped(conn, pid, grab, now, targets)
+    if changed:
+        _schedule_colab_next_check(grab, targets, now)
+    return changed
+
+
 def _settle_tripped(conn, pid, grab, now, targets):
     """只看本事务的队列记录。目标为空也可能只是暂时没有匹配档位。"""
     changed = False
@@ -473,13 +524,11 @@ def _settle_tripped(conn, pid, grab, now, targets):
         elif (not grab.get("lease_frozen") and not FG.is_expired(task, now)
               and recoverable_trip(task) and (choices := queued_targets(conn, pid, task["job_id"], targets))):
             task.update(targets=choices, target_block_reason=None)
-            schedule_probe(task, ts)
+            schedule_retry(task, ts, next_colab_check_at(now, grab["settings"]))
             task.update(updated_at=ts, rev=int(task.get("rev") or 0) + 1)
         else:
             continue
         changed = True
-    if changed:
-        _schedule_colab_next_check(grab, targets, now)
     return changed
 
 
@@ -678,7 +727,7 @@ def _tick_pool_timeouts_and_absorb_in_tx(
         )
         if sync_changed:
             changed = True
-    changed |= _settle_tripped(conn, pid, grab, now, targets)
+    changed |= _settle_retries(conn, pid, grab, now, targets)
     if _expire_pending_grabs(pid, grab, now, ts, prov_online, events=events, owner=owner):
         changed = True
     if _expire_stale_leases_in_tx(conn, pid, now, grab=grab):
@@ -952,7 +1001,7 @@ def next_colab_grab_due_at(now: float | None = None) -> float | None:
             _, grab = _pool_grab(row)
             if grab.get("lease_frozen") or supply_blocked(pid, cur):
                 continue
-            if dispatch_queue.pending(grab, slot_items(grab)):
+            if dispatch_queue.pending(grab, slot_items(grab)) or any(_stale_retries(grab, cur)):
                 due_list.append(cur)
             targets = _pool_effective_targets(row, grab)
             due_list.extend(max(cur, float(t["expires_at"])) for t in _waiting_intents_with_expiry(grab))
@@ -1299,13 +1348,22 @@ def _reconcile_changed(result):
 def _reschedule_after_reconcile(
     grab: dict[str, Any], row: tuple[Any, ...], reconciled: Sequence[Mapping[str, Any]], now: float,
 ) -> None:
-    """对账确认未开卡回到 waiting 后统一重排；触发档位暂避时立刻顺延下一可用档。"""
-    if any(r.get("action") == "reset_waiting" for r in reconciled):
-        _schedule_colab_next_check(
-            grab, _pool_effective_targets(row, grab), now,
-            force_recalc=True,
-            immediate_if_ready=any(r.get("tier_cooled") for r in reconciled),
-        )
+    """心跳和只读回执都在落盘前按池周期排期，连续断连只影响下一次选档。"""
+    restored = [r for r in reconciled if r.get("action") == "reset_waiting"]
+    if not restored:
+        return
+    cooled = {r["task_id"] for r in restored if r.get("tier_cooled")}
+    next_check = next_colab_check_at(now, grab["settings"])
+    for task in grab["tasks"]:
+        if task["id"] in cooled:
+            # sessions 返回的临时冷却不决定重试间隔，旧版在途 503 也在这里收敛。
+            att = task["attempt"]
+            key = colab_tier_key(att)
+            att["resume_after"] = key
+            grab["tier_cool"][key] = next_check
+            task["next_retry_at"] = next_check
+            task["last_note"] = task.get("target_block_reason") or "已确认未开卡，按巡检间隔重试"
+    _schedule_colab_next_check(grab, _pool_effective_targets(row, grab), now, force_recalc=True)
 
 
 def _resolved_create_ids(grab, pending):

@@ -317,9 +317,14 @@ class PoolCacheTest(MediumTest):
                 cp.handle_grab_new_result(self.pid, op["op_id"], dict(ok=False, error_kind="lost"), t=now + 1)
                 cp.handle_provider_heartbeat(self.pid, dict(_sample(now + 2), sessions=[]), provider_id="p1", t=now + 2)
         self.assertEqual(len(events), 2)
-        task = cp.get_pool_host_view(self.pid, who=self.owner, t=now + 2)["grab"]["tasks"][0]
+        state = cp.get_pool_host_view(self.pid, who=self.owner, t=now + 2)["grab"]
+        task, = state["tasks"]
         self.assertEqual(task["err_count"], 3)
-        self.assertGreater(task["next_retry_at"], now)
+        self.assertIsNone(task["next_retry_at"])
+        self.assertEqual(state["next_check_at"], now + 32)
+        # 先清掉对账产生的撤销指令，不能把补刷发件箱当成下一次试抢。
+        self.assertFalse(cp.colab_grab_tick(self.pid, t=now + 2)["pools"][self.pid]["dispatched"])
+        self.assertEqual(cp.next_colab_grab_due_at(now + 2), now + 32)
         self.assertIn("未收到", task["attempt"]["failure_summary"])
 
 

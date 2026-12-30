@@ -36,9 +36,10 @@ _sessions_lock = threading.Lock()
 _sessions: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 _last: dict[tuple[str, str], float] = {}
 _SECRET_ENV_KEYS = ("LABMON_TOKEN", "LABMON_AGENT_TOKEN", "LABMON_COLAB_HOST_TOKEN")
+ACCOUNT_CHECK = "请池主检查账号风控、黑名单及计费状态"
 _MESSAGES = {
     "session_cap": "账号并发会话已满", "capacity": "当前档位无卡", "limited": "请求限流", "ineligible": "机型不可用或订阅资格不足",
-    "account_disabled": "账号或计费已停用，请池主核对",
+    "account_disabled": ACCOUNT_CHECK, "unavailable": "Colab 暂不可用 (503)",
     "auth": "Google 登录已失效，请在本机重新运行 colab usage",
     "offline": "本机网络离线", "transient": "连接抖动", "timeout": "操作超时", "reclaimed": "会话已回收或不存在",
     "stop_identity": "停卡实例或启动身份不匹配", "stop_endpoint": "停卡端点不匹配",
@@ -51,7 +52,7 @@ _MESSAGES = {
     "other": "调用失败", "unverified": "尚未确认新会话身份", "preflight": "开卡前检查失败",
 }
 _LEGACY_TRANSIENT_PREFIX = "网络瞬态抖动"
-_UNAVAILABLE_503_LABEL = "Colab 暂不可用 (503)"
+_UNAVAILABLE_503_LABEL = _MESSAGES["unavailable"]
 _SERVER_ERR_5XX_CODES = frozenset(("500", "502", "504"))
 _SERVER_ERR_5XX_RE = re.compile(r"^Colab 服务异常 \((500|502|504)\)")
 
@@ -616,20 +617,33 @@ def _map_http_code(code: str, command: str) -> str:
 
 def new_refused(kind: str) -> bool:
     """只允许分配前失败或明确拒绝的申请直接重试。两端共用，未知分类须核对。"""
-    return kind in ("session_cap", "capacity", "ineligible", "limited", "auth", "preflight", "forbidden", "config", "account_disabled")
+    return kind in ("session_cap", "capacity", "unavailable", "ineligible", "limited", "auth", "preflight", "forbidden", "config", "account_disabled")
 
 
-def classify_error(detail: str, *, command: str = "", http_code: object = None, error_kind: str = "") -> str:
+_DENYLISTED = re.compile(r"""\bdenylisted\b|(?:["']outcome["']|\boutcome)\s*:\s*5(?=\s*(?:[,}\]]|$))""", re.M)
+
+
+def _new_response_kind(kind, code, text, outcome):
+    """先识别分配响应里的风控拒绝，不能被外层 503 或通用错误分类掩盖。"""
+    if outcome == 5 or kind == "denylisted" or _DENYLISTED.search(text):
+        return "account_disabled"
+    if kind in ("auth", "forbidden", "config", "account_disabled"):
+        return kind
+    if code in ("401", "403"):
+        return "auth"
+    if code == "402" or kind in ("account_banned", "billing_disabled"):
+        return "account_disabled"
+    return "unavailable" if code == "503" else None
+
+
+def classify_error(detail: str, *, command: str = "", http_code: object = None, error_kind: str = "",
+                   outcome: object = None) -> str:
     """统一解析本机 CLI 与供给端回执。只有明确会话限制才能把普通 412 升为账号拒绝。"""
     s = strip_traceback_frames(detail).lower()
     code = extract_http_code(s, http_code=http_code)
     kind = error_kind.strip().lower()
-    if command == "new" and kind in ("auth", "forbidden", "config", "account_disabled"):
-        return kind
-    if command == "new" and code in ("401", "403"):
-        return "auth"
-    if command == "new" and (code == "402" or kind in ("account_banned", "billing_disabled")):
-        return "account_disabled"
+    if command == "new" and (response := _new_response_kind(kind, code, s, outcome)):
+        return response
     if code == "429" or kind in ("limited", "rate_limit", "rate_limit_429"):
         return "limited"
     # 兼容匹配旧版/历史 google-colab-cli 的 colab login 报错文本
@@ -721,7 +735,7 @@ def failure_summary(detail: str, kind: str = "", *, command: str = "", http_code
         label = "请检查本机 CLI 与开卡参数"
     elif kind == "timeout" and (command in ("new", "create") or clean.startswith("申请超时")):
         label = "申请超时"
-    elif kind == "transient" and norm_code == "503":
+    elif kind == "unavailable" or (kind == "transient" and norm_code == "503"):
         label = _UNAVAILABLE_503_LABEL
         embedded_code = "503"
     elif kind == "transient" and norm_code in _SERVER_ERR_5XX_CODES:
@@ -1185,6 +1199,11 @@ def _runner_accepts_env(runner: Runner) -> bool:
     return False
 
 
+def _new_env(env: Mapping[str, str] | None) -> dict[str, str]:
+    """分配只能由池调度重试。仅覆盖子进程副本，保留调用者的其他设置。"""
+    return {**os.environ, **(env or {}), "COLAB_CLI_ASSIGN_RETRIES": "0"}
+
+
 def colab(runner: Runner, argv: Sequence[str], timeout: float, source: str | None = None, *,
           entry: str = "", wait: Callable[[float], None] = time.sleep,
           deadline: float | None = None, idempotent: bool = False,
@@ -1193,16 +1212,19 @@ def colab(runner: Runner, argv: Sequence[str], timeout: float, source: str | Non
     if endpoint is not None:
         runner = endpoint_runner(runner, endpoint)
     command = _subcommand(argv)
+    if command == "new":
+        merged_env = _new_env(env)
+    else:
+        merged_env = {**os.environ, **env} if env is not None else None
     if deadline is None:
         deadline = time.monotonic() + timeout
     if runner is transport:
-        merged_env = {**os.environ, **env} if env is not None else None
         invoke: Callable[[float | None], tuple[int, str, str]] = (
             lambda rem: transport(argv, timeout if rem is None else min(timeout, rem), source,
                                   env=merged_env, deadline=deadline)
         )
-    elif env is not None and _runner_accepts_env(runner):
-        safe_env = {k: v for k, v in ({**os.environ, **env}).items() if k not in _SECRET_ENV_KEYS}
+    elif merged_env is not None and _runner_accepts_env(runner):
+        safe_env = {k: v for k, v in merged_env.items() if k not in _SECRET_ENV_KEYS}
         env_runner = cast(Callable[..., tuple[int, str, str]], runner)
         invoke = lambda rem: env_runner(argv, timeout if rem is None else min(timeout, rem), source, env=safe_env)
     else:
@@ -1223,6 +1245,8 @@ def colab(runner: Runner, argv: Sequence[str], timeout: float, source: str | Non
 def run(argv: list[str], *, timeout: float, env: dict[str, str] | None = None,
         deadline: float | None = None) -> subprocess.CompletedProcess[str]:
     sub = _subcommand(argv)
+    if sub == "new":
+        env = _new_env(env)
     rc, out, err = _call(
         argv,
         lambda rem: transport(argv, timeout if rem is None else min(timeout, rem), env=env, deadline=deadline),

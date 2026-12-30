@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import random
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -11,15 +12,31 @@ from ..domain.fleet_recovery import MAX_ERR_STREAK, advance_error_streak
 
 
 PROBE_DELAYS = (300, 900, 1800)
-RETRYABLE = frozenset({"preflight", "transient", "timeout", "offline", "submit_timeout",
-                       "capacity", "capacity_412", "limited", "limited_429"})
+BACKOFF_REASONS = frozenset({"limited", "limited_429"})
+PERIODIC_REASONS = frozenset({"preflight", "transient", "timeout", "offline", "submit_timeout",
+                              "capacity", "capacity_412", "unavailable"})
+RETRYABLE = PERIODIC_REASONS | BACKOFF_REASONS
 HARD_REASONS = {
     "auth": "请池主重新授权 Colab",
-    "account_disabled": "请池主检查账号和计费状态",
+    "account_disabled": CC.ACCOUNT_CHECK,
     "forbidden": "请池主核对会话名与操作权限",
     "config": "请池主检查本机 CLI 与开卡参数",
     "ineligible_400": "请池主检查档位订阅资格",
 }
+
+
+def new_failure_kind(detail, http_code, error_kind, *, outcome=None):
+    """供给端也可能回传任务原因名，统一到明确拒绝的分类。"""
+    kind = CC.classify_error(detail, command="new", http_code=http_code, error_kind=error_kind, outcome=outcome)
+    if kind in BACKOFF_REASONS:
+        return "limited"
+    return "ineligible" if kind == "ineligible_400" else kind
+
+
+def unavailable_delay(interval: int, rng: random.Random | None = None) -> int:
+    """503 只扰动本轮间隔，整数秒向内取整，避免越过 ±15%。"""
+    spread = interval * 15 // 100
+    return (rng or random).randint(interval - spread, interval + spread)
 
 
 def _failure_evidence(task):
@@ -48,36 +65,72 @@ def account_blocked(grab):
     return any(trip_kind(t) in ("auth", "account_disabled") for t in grab.get("tasks", ()))
 
 
-def _stage(task):
-    return min(len(PROBE_DELAYS), max(0, int(task.get("err_count") or 0) - MAX_ERR_STREAK + 1))
+def _limited_streak(task):
+    """旧限流申请沿用原档位，全部换轮后可删 err_count 回退。"""
+    if task.get("last_reason") not in BACKOFF_REASONS:
+        return 0
+    return int(task.get("limited_streak", task.get("err_count")) or 0)
 
 
 def backoff_stage(task):
     if not task or task.get("status") != "waiting" or not task.get("next_retry_at"):
         return 0
-    return _stage(task)
+    return min(len(PROBE_DELAYS), max(0, _limited_streak(task) - MAX_ERR_STREAK + 1))
 
 
-def schedule_probe(task, ts):
-    """连续失败次数决定退避档，保留更晚的限流期限和原错误。"""
+def _schedule_probe(task, ts):
+    stage = backoff_stage(task)
+    if stage:
+        task["next_retry_at"] = max(task["next_retry_at"], ts + PROBE_DELAYS[stage - 1])
+        task["last_note"] = f"连续 {_limited_streak(task)} 次触发限流（429），稍后自动重试"
+
+
+def record_retry(task, ts, *, reason=None):
+    """明确拒单或对账确认未开卡时记一次失败，只有连续限流才延长任务等待。"""
+    limited = reason in BACKOFF_REASONS
+    if limited:
+        task["limited_streak"] = _limited_streak(task) + 1
+    else:
+        task.pop("limited_streak", None)
+    if reason:
+        task["last_reason"] = reason
+    if task["status"] == "waiting":
+        advance_error_streak(task)
+        if limited:
+            _schedule_probe(task, ts)
+
+
+def schedule_retry(task, ts, next_check):
+    """预检失败和存量申请恢复时沿用池周期，已熔断的限流申请保留原探测保护。"""
     task["status"] = "waiting"
-    task["err_count"] = max(MAX_ERR_STREAK, int(task.get("err_count") or 0))
-    stage = _stage(task)
-    task["next_retry_at"] = max(task.get("next_retry_at") or 0, ts + PROBE_DELAYS[stage - 1])
-    task["last_note"] = f"连续 {task['err_count']} 次未开卡，稍后自动重试"
+    task.pop("backoff_stage", None)
+    if task.get("last_reason") in BACKOFF_REASONS:
+        task["limited_streak"] = max(MAX_ERR_STREAK, _limited_streak(task))
+        task["next_retry_at"] = task.get("next_retry_at") or ts
+        _schedule_probe(task, ts)
+    else:
+        task.pop("limited_streak", None)
+        task.update(next_retry_at=next_check, last_note="按巡检间隔重试")
 
 
-def record_retry(task, ts):
-    """满卡、限流或对账确认未开卡。前两次沿用各自的档位和池级节拍。"""
-    if task["status"] == "waiting" and advance_error_streak(task) >= MAX_ERR_STREAK:
-        schedule_probe(task, ts)
+def needs_shorter_retry(task, next_check):
+    """仅收敛超过一个巡检周期的旧等待，不反复推迟已经排好的重试。"""
+    if task.get("status") != "waiting" or (task.get("next_retry_at") or 0) <= next_check:
+        return False
+    if not task.get("backoff_stage") and task.get("last_reason") != "preflight" and int(task.get("err_count") or 0) < MAX_ERR_STREAK:
+        return False
+    allowed = PERIODIC_REASONS
+    if (task.get("attempt") or {}).get("reconcile_found") is False:
+        # 结果未知的旧申请也可能已经对账确认未开卡。
+        allowed = allowed | {"lost", "other", "unverified"}
+    return recoverable_trip(task, allowed=allowed)
 
 
-def recoverable_trip(task):
+def recoverable_trip(task, *, allowed=RETRYABLE):
     if task.get("pause_requested") or task.get("cancel_requested"):
         return False
     reasons = set(_failure_evidence(task))
-    return bool(reasons) and reasons <= RETRYABLE
+    return bool(reasons) and reasons <= allowed
 
 
 def attention_title(frozen, tripped, paused, reconcile, waiting):

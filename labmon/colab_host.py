@@ -47,7 +47,8 @@ from .colab_pool import sharing
 from .colab_pool.provider import launch_action
 from .colab_drive_setup import DriveSetup
 from .colab_pool.model import (
-    COLAB_ACCEL_SPECS, SINGLE_SHAPE_ACCELS, _sessions_snapshot_trustworthy, adopted_binding,
+    COLAB_ACCEL_SPECS, LIVE_SESSION_STATUSES, SINGLE_SHAPE_ACCELS, _sessions_snapshot_trustworthy, adopted_binding,
+    conflicting_anonymous_sessions,
     missing_identity, session_conflict, session_index, session_key, stop_kind, unnamed_session_count, valid_endpoint, web_binding, web_session_key,
 )
 from . import colab_drive as CD
@@ -74,6 +75,7 @@ DEFAULT_KEEPALIVE_S = float(CLN.DEFAULT_KEEPALIVE_S)  # 5 分钟
 DEFAULT_CLI_VERSION_CHECK_S = 6 * 3600.0  # 6 小时低频巡检 google-colab-cli 版本
 DEFAULT_STOP_DEADLINE_S = 90.0
 DEFAULT_NEW_TIMEOUT_S = 90.0
+NEW_CHECK_TIMEOUT_S = 5.0
 DEFAULT_NEW_REQUEST_TIMEOUT_S = "60"
 DEFAULT_FAIL_BACKOFF_BASE_S = 2.0
 DEFAULT_FAIL_BACKOFF_CAP_S = 30.0
@@ -240,19 +242,20 @@ def list_colab_sessions(
     *,
     colab_config: str | None = None,
     colab_auth: str | None = None,
+    retry: bool = True,
     timeout: float = 30.0,
     deadline: float | None = None,
     wait: Callable[[float], None] = time.sleep,
     on_notice: Callable[[str | None, str | None], None] | None = None,
 ) -> tuple[list[dict[str, Any]], str | None, str]:
-    """只读列出本账号全部活跃 Colab 会话（在 deadline 预算内对 SSLError/transient 瞬断做有界重试）。
+    """只读列出本账号全部活跃 Colab 会话（默认在 deadline 内有界重试，开卡快查只读一次）。
     返回 (sessions, error_or_none, error_kind)。"""
     argv = CR.build_colab_argv(colab_bin, "sessions", colab_config=colab_config, colab_auth=colab_auth)
     if runner is CC.transport and (python := CC.assignment_python(colab_bin)):
         runner = CC.endpoint_runner(runner, "", python=python)
     eff_deadline = deadline if deadline is not None else (time.monotonic() + CC.READ_DEADLINE_S)
     try:
-        rc, out, err = CC.colab(runner, argv, timeout, wait=wait, deadline=eff_deadline, idempotent=True)
+        rc, out, err = CC.colab(runner, argv, timeout, wait=wait, deadline=eff_deadline, idempotent=retry)
     except (OSError, subprocess.SubprocessError) as exc:
         detail = str(exc)
         kind = CC.classify_error(detail, command="sessions")
@@ -658,15 +661,17 @@ class ProviderLocalState:
                 records.update((oid, rec) for oid, rec in self.data["inflight_ops"].items() if rec["op"] == "new")
             return {oid: dict(rec) for oid, rec in records.items()}
 
-    def bind_created(self, oid, intent, item):
-        """只把本次 CLI 成功保存的会话绑定到完整列表中的唯一端点。"""
+    def bind_created(self, oid, intent, item, *, before=None):
+        """仅接受成功创建或本次快查核实的唯一新端点。"""
         with self._lock:
             rec = self.data["pending_creates"].get(oid) or self.data["inflight_ops"].get(oid)
             name, ep = item["name"], item.get("endpoint")
             if not rec or rec["op"] != "new" or name != rec["session_name"] or not valid_endpoint(ep):
                 return
             managed = self.data["managed_sessions"]
-            if name in managed or intent.get("cli_succeeded") is not True:
+            recovered = (before is not None and ep not in before and item["status"].upper() in LIVE_SESSION_STATUSES
+                         and item["accel"].lower() == rec["accel"].lower())
+            if name in managed or not (recovered or intent.get("cli_succeeded") is True):
                 return
             if any(c.get("endpoint") == ep for c in (*managed.values(), *self.data["web_bindings"].values())):
                 return
@@ -1982,6 +1987,46 @@ class ColabHostDaemon:
             return dict(base, ok=True, endpoint=found["endpoint"], accel=found["accel"], high_mem=found["high_mem"])
         return dict(base, ok=False, error_kind="unverified")
 
+    def _check_unavailable(self, op_id, intent, before):
+        """代理返回 503 时只查一次。沿用申请前的端点基线，不能把匿名卡或旧端点当成开卡凭证。"""
+        # 未决回执以 CLI 退出时为基线，随后快查的样本必须严格晚于该基线。
+        baseline = dict(provider_sample_seq=self.state.sample_seq(), provider_observed_at=self.clock())
+        rows, err, _ = list_colab_sessions(
+            self.runner, self.colab_bin, colab_config=self.colab_config, colab_auth=self.colab_auth,
+            timeout=NEW_CHECK_TIMEOUT_S, deadline=time.monotonic() + NEW_CHECK_TIMEOUT_S, retry=False,
+        )
+        if err:
+            return None
+        name = intent["session_name"]
+        cards = self._session_cards()
+        matches = session_index(rows, cards)
+        found = (matches or {}).get(name)
+        if matches is not None:
+            self._observe_sessions(rows)
+        if found and found["name"] == name and name not in cards:
+            self.state.bind_created(op_id, intent, found, before=before)
+        elif not any(row["name"] == name for row in rows) and not any(conflicting_anonymous_sessions(
+                rows, cards, target_accel=intent["accel"], baseline_endpoints=before)):
+            return None
+        # 无法确权的实例也立即回传，让看板保留原申请占位，禁止再开第二张。
+        result = self._new_result(op_id, name, found)
+        if not result["ok"]:
+            result.update(baseline)
+        return dict(result, _sample=(rows, *self._next_sample_meta()))
+
+    def _failed_new(self, op_id, intent, before, combined):
+        kind = CC.classify_error(combined, command="new")
+        if kind == "unavailable":
+            recovered = self._check_unavailable(op_id, intent, before)
+            if recovered:
+                return recovered
+        code_map = {"session_cap": 412, "capacity": 412, "limited": 429, "ineligible": 400, "unavailable": 503}
+        return {
+            "op_id": op_id, "op": "new", "ok": False, "session_name": intent["session_name"],
+            "error": CC.failure_summary(combined, kind, command="new"), "error_kind": kind,
+            **({"http_code": code_map[kind]} if kind in code_map else {}),
+        }
+
     def _exec_new(self, op_id: str, payload: Mapping[str, Any], control_gen: int | None) -> dict[str, Any]:
         sname = str(payload.get("session_name") or "").strip()
         accel = str(payload.get("accel") or "T4").strip()
@@ -2001,11 +2046,9 @@ class ColabHostDaemon:
         _host_log(f"执行抢卡 new：op_id={op_id} accel={accel} high_mem={high_mem}")
         argv = build_colab_new_argv(self.colab_bin, sname, accel=accel, high_mem=high_mem,
                                     colab_config=self.colab_config, colab_auth=self.colab_auth)
-        # 关闭 google-colab-cli 内置盲退避重试，并把单次请求读超时压在 90s 强杀墙内，
-        # 避免重试退避或 120s 默认读超时吞掉 stderr 里的真实 ProxyError/ReadTimeout；尊重显式环境配置。
-        new_env = dict(os.environ)
-        new_env.setdefault("COLAB_CLI_ASSIGN_RETRIES", "0")
-        new_env.setdefault("COLAB_CLI_REQUEST_TIMEOUT", DEFAULT_NEW_REQUEST_TIMEOUT_S)
+        with self._sample_lock:
+            before = self._seen_complete_endpoints
+        new_env = {"COLAB_CLI_REQUEST_TIMEOUT": os.environ.get("COLAB_CLI_REQUEST_TIMEOUT", DEFAULT_NEW_REQUEST_TIMEOUT_S)}
         try:
             rc, out, err = CC.colab(self.runner, argv, DEFAULT_NEW_TIMEOUT_S, wait=self.sleep, idempotent=False, env=new_env)
         except (FileNotFoundError, PermissionError):
@@ -2017,18 +2060,12 @@ class ColabHostDaemon:
             rc, out, err = 1, "", str(exc)
         if rc == 0:
             self.state.mark_inflight(op_id, dict(intent, cli_succeeded=True))
-        cur_v, lat_v = CC.extract_update_notice("\n".join(x for x in (out, err) if x))
+        combined = "\n".join(x for x in (out, err) if x)
+        cur_v, lat_v = CC.extract_update_notice(combined)
         if cur_v or lat_v:
             self._note_cli_update_notice(cur_v, lat_v)
         if rc != 0:
-            combined = "\n".join(x for x in (out, err) if x)
-            kind = CC.classify_error(combined, command="new")
-            code_map = {"session_cap": 412, "capacity": 412, "limited": 429, "ineligible": 400}
-            return {
-                "op_id": op_id, "op": "new", "ok": False, "session_name": sname,
-                "error": CC.failure_summary(combined, kind, command="new"), "error_kind": kind,
-                **({"http_code": code_map[kind]} if kind in code_map else {}),
-            }
+            return self._failed_new(op_id, intent, before, combined)
         sessions, ls_err, _k, sid, sseq, obs_at = self._sample_sessions()
         if ls_err or _has_ambiguous_sessions(sessions):
             return self._new_result(op_id, sname, None)
