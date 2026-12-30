@@ -3,7 +3,7 @@ import re
 from typing import Callable, TypedDict
 
 from . import caps
-from .worker import plan_view as protocol, pure as WP
+from .worker import plan_view as protocol, pure as WP, runtime as RT
 from .worker.pure import _num
 
 INVALID_REASONS = ("conflict", "job_policy")
@@ -257,7 +257,7 @@ class QueueRows:
         key = self.key(hid, lane, job or {"name": row["n"]})
         if row["st"] in ("plan", "run"):
             keys = self.occ_keys.setdefault(hid, {})
-            identity = protocol.carry_identity(lane, job or lane)
+            identity = carry_identity(lane, job or lane)
             token = protocol.digest((key, identity) if row["st"] == "run" else key)
             keys.setdefault(row["st"], []).append(token)
             if row["st"] == "plan" and any(identity):
@@ -411,6 +411,108 @@ def _occ_reference(group: dict, old: dict, now: float) -> _OccReference | None:
     return ref if 0 <= ref["until"] - now <= _OCC_GRACE_S else None
 
 
+def same_resources(st, before):
+    """影响排期的策略和登记身份必须同时没变。"""
+    fields = ("job_policy", "shared_scope", "joint_scope", "shared_pools", "job_limit_sources")
+    if WP.limit_view(st) != WP.limit_view(before) or any(st.get(k) != before.get(k) for k in fields):
+        return False
+
+    def resources(state):
+        cards = {(g["i"], g.get("uuid")) for g in (state.get("info") or {}).get("gpus") or ()}
+        keys = ("pool", "project", "root", "jobs", "joint", "generation", "per_host")
+        lists = {tuple(q.get(k) for k in keys) for q in state.get("shared_lists") or ()
+                 if not q.get("drain") and not q.get("empty")}
+        return cards, lists
+    return resources(st) == resources(before)
+
+
+def carry_identity(lane, job):
+    return [job.get(k, lane.get(k)) for k in ("joint", "generation", "attempt", "attempt_id")]
+
+
+def _host_pool(host):
+    return host.get("pool_id") or (host["status"].get("share") or {}).get("pool")
+
+
+def active_trials(group):
+    active = {}
+    for host in group.values():
+        for job in host["status"].get("running") or ():
+            pool = job.get("pool") or _host_pool(host)
+            key = protocol.row_key(job, job)[:2]
+            active.setdefault((key, pool), set()).add(WP.base_name(job["name"]))
+    return active
+
+
+def _carry_policy(host, key, pending, row, active):
+    h, st = host["id"], host["status"]
+    lane = pending.get("todo") or pending["lane"]
+    pool = _host_pool(host)
+    name = key[-1]
+    move = pending.get("migration") or (lane.get("migrations") or {}).get(name)
+    if RT.move_block(pool, move):
+        return False
+    for target, w in pending["waiting"]:
+        if RT.move_block(pool, w.get("migration")) or (target == h and WP.policy_wait(w)):
+            return False
+    return _carry_limit(st, lane, pending, key, active, pool, row)
+
+
+def _carry_limit(st, lane, pending, key, active, pool, row):
+    name = key[-1]
+    minutes = (lane.get("admission") or {}).get(name)
+    lower = pending.get("admit_overrun_min")
+    job = dict(name=name, project=key[1], admit_min=max(minutes or 0, lower or 0) or None)
+    rule = st.get("job_policy") or st
+    if job["admit_min"] and WP.job_block(rule, job, key[1], lane):
+        return False
+    limit = WP.run_limits(rule, job, lane)["pool_max_job_min"]
+    if limit:
+        busy = active.get((key[1:3], pool), ())
+        known = (lane.get("known_short") or {}).get(name)
+        if RT.canary_block(RT.canary_key(job, limit, known), busy):
+            return False
+    return _carry_timeout(lane, name, row)
+
+
+def _carry_timeout(lane, name, row):
+    timeout = (lane.get("timeouts") or {}).get(name) or lane.get("timeout_min")
+    if timeout and abs((row.get("timeout_at") or 0) - row["t0"] - 60 * timeout) > 1:
+        return False
+    return not any(k in row for k in ("timeout_at", "timeout_kind", "truncated", "timeout_risk")) or (
+        WP._fin(row.get("timeout_at")) and all(k in row for k in ("timeout_risk", "truncated", "natural_t1")))
+
+
+def carry_allowed(host, key, pending, row, identity, active, now):
+    lane = pending.get("todo") or pending["lane"]
+    current = carry_identity(lane, lane)
+    if identity != current and (identity or any(current)):
+        return False
+    shared = _host_pool(host) if lane.get("joint") else WP.pause_scope(lane)
+    if WP.override_hit(host["status"].get("overrides") or (), key[1], now,
+                      kinds=("pause", "target_pause", "drain"), shared=shared):
+        return False
+    return _carry_policy(host, key, pending, row, active)
+
+
+def carry_conflict(h, prior, keys, rows, live_keys, plans):
+    """新增占卡仍须避让。既有运行也须复核独占，不能沿用另一代的释放时间。"""
+    runs = dict(zip(keys.get("run", ()), (r for r in prior if r["st"] == "run")))
+    live = iter(live_keys.get("run", ()))
+    intervals = []
+    for r in rows:
+        if r["st"] != "run":
+            continue
+        before = runs.get(next(live, None))
+        same = (before and before["t0"] == r["t0"] and before["g"] == r["g"]
+                and before["t1"] >= r["t1"] and protocol.mode(before) == protocol.mode(r))
+        lock = protocol.mode(r) or (None if same else "gpu")
+        intervals.append((r["t0"], r["t1"], h, r["g"], "run", lock))
+    if intervals and plans:
+        intervals.extend((r["t0"], r["t1"], h, r["g"], "plan", protocol.mode(r)) for r in plans)
+        return protocol.interval_conflict(intervals, cross_only=True)
+
+
 def _same_plan_member(host: dict, prev: dict, same_storage: Callable[[dict, dict], bool]) -> bool:
     if offline(host) or offline(prev) or not same_storage(host, prev):
         return False
@@ -428,7 +530,7 @@ def _same_plan_member(host: dict, prev: dict, same_storage: Callable[[dict, dict
             meta.get("component_id") != prev_meta.get("component_id")
             or set(meta.get("input_versions") or ()) != set(prev_meta.get("input_versions") or ())):
         return False
-    return protocol.same_resources(st, before)
+    return same_resources(st, before)
 
 
 def carry_since(now: float | None) -> float:
@@ -452,7 +554,7 @@ def _carry_plan(group: dict, occ: dict, old: dict, queues: QueueRows, now: float
                     unlocated.add((queues._homes[h], key[1], key[3]))
     pending = {protocol.digest(k): (k, row) for k, row in queues.pending.items()
                if not group.keys().isdisjoint(row["hosts"]) and k not in done and (k[0], k[1], k[3]) not in unlocated}
-    active = protocol.active_trials(group)
+    active = active_trials(group)
     plans, kept = {}, {}
     for h, host in group.items():
         prior = old["occ"].get(h, ())
@@ -463,13 +565,13 @@ def _carry_plan(group: dict, occ: dict, old: dict, queues: QueueRows, now: float
                 continue
             key, item = pending[token]
             identity = keys.get("identity", {}).get(token)
-            if (h, key) in queues.held or not protocol.carry_allowed(
+            if (h, key) in queues.held or not carry_allowed(
                     host, key, item, r, identity, active, now + clock_skew(host)):
                 continue
             plans[h].append(r)
             kept[h].append(token)
             del pending[token]
-        if protocol.carry_conflict(h, prior, keys, occ[h], queues.occ_keys.get(h, {}), plans[h]):
+        if carry_conflict(h, prior, keys, occ[h], queues.occ_keys.get(h, {}), plans[h]):
             return False
     for h, rows in plans.items():
         if rows:

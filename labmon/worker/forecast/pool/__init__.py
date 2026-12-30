@@ -178,7 +178,7 @@ class _BacklogRunner(_Dispatch, _Bulk):
         finally:
             marks["launched"] += self.launched_n - before
         # 整个事件跨过上限时退回上一边界，交给远景计数。
-        if marks.get("row_limit") and marks["input_jobs"] >= 10000 and self.launched_n > marks["row_limit"]:
+        if marks.get("row_limit") and self.launched_n > marks["row_limit"]:
             self.following = t
             marks["horizon_covered_s"] = min(marks["horizon_covered_s"], t - self.now - 1e-6)
             self.partial = marks["partial"] = marks["capped"] = True

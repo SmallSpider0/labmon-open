@@ -1965,6 +1965,7 @@ def live_cpu_rows(running, cap, cards=()):
 
 _IXN = itertools.count(1)   # HistIndex 的编号：缓存键认“换了一份索引”（id 会被复用）
 _HIDX = {}           # 用量历史的索引缓存（hist_index）：{(id(hist), id(resets), 时长): (签名, hist, resets, HistIndex)}
+_EST_MAX = 20000
 _HIDX_MAX = 8        # 最多留几份（几台 Worker、fit 各一份历史；多了丢最早的）
 
 
@@ -1976,7 +1977,7 @@ class HistIndex:
     - ok：项目 → duration 认的行（有用时、跑成功、没被停下重排）；ok_cls：(项目, 同类名) → 其中的同类；
     - interrupts：按 tag_name 保留最近 HIST_N 次租约中断；completed：同变体最近的合格成功时刻；
     - split(项目, 型号)：duration 的同型号 / 别的型号两份（缓存，ratio_dur 的分档 tiers 也挂在它们上面）；
-    - est：estimate 的结果按它的全部输入记下，est_dep 记它用到的组：add 只让碰到的组上的估计失效；
+    - est：每个静态规格只存一版估计，按历史组版本和同变体在跑样本核对；
     - kv：各组最后一次有新行时的版本（四种键，加 ("ok", 项目)、("cls", 项目, 同类名)），推演的缓存键按本机排队行用到的组取（ver）。"""
 
     def __init__(self, rows, v=0, base=None):
@@ -1984,7 +1985,7 @@ class HistIndex:
         self.trial_ends, self.recoveries = {}, {}
         self.by, self.ok, self.ok_cls, self.ok_all, self.ok_host = {}, {}, {}, [], {}
         self._split, self._tiers, self._sr = {}, {}, {}
-        self.est, self.est_dep, self.kv = {}, {}, {}
+        self.est, self.kv = {}, {}
         self.v, self.base = v, base            # 跟到的 HistRows 版本（整份历史的 v、base；普通列表为 None）
         self.uid = next(_IXN)
         for h in rows:
@@ -2023,8 +2024,6 @@ class HistIndex:
                 projs.add(proj)
         for k in touched:
             self.kv[k] = v
-            for mk in self.est_dep.pop(k, ()):
-                self.est.pop(mk, None)
         if projs:
             self._sr.clear()
         for sk in [sk for sk in self._split if sk[0] in projs]:
@@ -2491,6 +2490,21 @@ def _resource_history(ix, keys, r, *, tuning=False):
     return label, rpeak, vpeak, floor, cpu, shrink
 
 
+def _cache_put(cache, key, value, limit):
+    """按插入顺序成批淘汰，避免满载后每次写入都扫描字典前端的空槽。"""
+    if len(cache) >= limit and key not in cache:
+        for old in list(itertools.islice(cache, max(1, limit // 8))):
+            del cache[old]
+    cache[key] = value
+
+
+def _live_samples(r, key, live):
+    # 资源首档即带标签的同变体或无标签的同名组，收缩计算和版本比较共用筛选结果。
+    if not live or r.get("cpus") is None or _M.job_cpus(r["cpus"]) < 2:
+        return []
+    return [h for h in live if h.get("cores_peak") is not None and _C.hist_key(h, key[0]) == key]
+
+
 def estimate(hist, r, live=None, resets=None, deps=None):
     """资源估计：显存、内存取同类任务最近几次峰值的最大值 × 1.1，及单跑（同卡没有别的任务）时的平均 GPU 利用率。只看量到了用量的记录。worker 准入、推演与 fit 都用它。
     显存、内存逐项依次看（#61、#282、#785）：同 tag 下去种子同名（tag_name）› 同 tag › 去掉种子编号后同名的历史 › 清单写的提示值（vram=、ram=，> 0 才算写了）
@@ -2512,24 +2526,23 @@ def estimate(hist, r, live=None, resets=None, deps=None):
     这一项的估计 = max(上面按顺序取的值, 下限)，提示值写小了的同样抬高。连续 OOM 连续翻倍（每条的 est 已含上一次的下限），封顶照 card_need、ram_need；
     这一档有一次新的跑成功（退出码 0；跑了 5 分钟后被停下、别的错误退出的不算）就回到按实测估。同队列一档的 OOM 不算（同一份清单里可以是完全不同的任务）。来源是下限时 util 为 None。"""
     ix = hist_index(hist, resets)
-    mk = (r["project"], r.get("tag"), _C.base_name(r["name"]), r.get("root"), r.get("queue"), r.get("cpus"), r.get("vram"), r.get("ram"),
-          tuple((x.get("project"), x.get("tag"), x["name"], x.get("cores_peak"), x.get("give")) for x in live or ()) if r.get("cpus") is not None else None)
     keys = _resource_keys(r)
-    if deps is not None:                          # 用到的历史组（推演的缓存键按它取版本，#612）
+    if deps is not None:
         deps.update(keys)
-    if mk in ix.est:                              # 输入全在键里（在跑轨迹只在写了 cpus= 时用到）
-        return dict(ix.est[mk])
+    mk = (r["project"], r.get("tag"), keys[0][-1], r.get("root"), r.get("queue"), r.get("cpus"), r.get("vram"), r.get("ram"))
+    live_rows = _live_samples(r, keys[0], live)
+    version = (ix.ver(keys), tuple((h["cores_peak"], h.get("give")) for h in live_rows))
+    cached = ix.est.get(mk)
+    if cached and cached[0] == version:
+        return dict(cached[1])
     label, rpeak, vpeak, floor, cpu, shrink = _resource_history(ix, keys, r)
     cpu = cpu or (_C.CPU_DEFAULT, "缺省 %d 核" % _C.CPU_DEFAULT)
     set_ = None
     if is_hint_src(cpu[1]):
-        live_kind = "tag_name" if r.get("tag") else "name"
-        live_k = _C.hist_key(r, live_kind) if live else None
-        live_rows = [h for h in (live or ()) if _C.hist_key(h, live_kind) == live_k and h.get("cores_peak") is not None] if live_k else []
         if shrink or live_rows:
             # 本变体已有自身在跑稳定轨迹而历史只命中粗粒度 tag 档时，优先采用自身在跑轨迹（#282 变体隔离）
             if live_rows and (not shrink or shrink[0] == "tag"):
-                s_label, h_rows, l_rows = label[live_kind], [], live_rows
+                s_label, h_rows, l_rows = label[keys[0][0]], [], live_rows
             else:
                 s_label, h_rows, l_rows = shrink[1], shrink[2], live_rows
             all_rows = h_rows + l_rows
@@ -2575,10 +2588,9 @@ def estimate(hist, r, live=None, resets=None, deps=None):
         if floor[f][0] > out[f]:
             out[f], out[s] = floor[f]
     out["util"] = v_util if vpeak and out["src"] == vsrc else None
-    ix.est[mk] = dict(out, cpus=cpu[0], cpu_src=cpu[1], **({"cpus_set": set_} if set_ else {}))
-    for k in keys:                                # 这几组有新行时这条估计失效（HistIndex.add）
-        ix.est_dep.setdefault(k, set()).add(mk)
-    return dict(ix.est[mk])
+    result = dict(out, cpus=cpu[0], cpu_src=cpu[1], **({"cpus_set": set_} if set_ else {}))
+    _cache_put(ix.est, mk, (version, result), _EST_MAX)
+    return dict(result)
 
 
 def cpu_shrink(n, rows):
@@ -3728,7 +3740,7 @@ class SchedMixin(_C.WorkerHomeMixin):
             return
         self.durs, self.qest, memo = {}, {}, {}
         dd, de = self.durs_dep = (set(), set())
-        if self.durk_v != (ixd.uid, self.model()) or len(self.durk) > _C.DURK_MAX:   # dur_k 的缓存条目各自按用到的组核对版本（#598、#612）
+        if self.durk_v != (ixd.uid, self.model()):   # dur_k 的缓存条目各自按用到的组核对版本（#598、#612）
             self.durk, self.durk_v = {}, (ixd.uid, self.model())
         for q in queues:
             if q.get("sleeping"):
@@ -3809,11 +3821,15 @@ class SchedMixin(_C.WorkerHomeMixin):
             k = conc_key(k)
             m_eff = self.model() if model is None else model
             h_eff = self.host if model is None else None
-            c = self.durk.get(ck + (k, m_eff, h_eff))
+            key = ck + (k, m_eff, h_eff)
+            c = self.durk.get(key)
             if c is None or c[0] != ix.uid or ix.ver(c[1]) != c[2]:   # 用到的组有了新行才重算（#612）
                 dp = set()
                 d = cut_info(duration(self.hist, x, m_eff, k, run, deps=dp, host=h_eff, resets=rs))
-                c = self.durk[ck + (k, m_eff, h_eff)] = (ix.uid, dp, ix.ver(dp), d)
+                c = (ix.uid, dp, ix.ver(dp), d)
+                if self.durk is getattr(self, "_durk_base", None):
+                    self.durk = self.durk.copy()
+                _cache_put(self.durk, key, c, _C.DURK_MAX)
             if deps is not None:
                 deps.update(c[1])
             return c[3]

@@ -95,7 +95,7 @@ class PendingTest(MediumTest):
         t = time.monotonic()
         self.assertTrue(self.rt._dispatch(self.w, src, dict(start=t, solve=t, key=key), {}))
 
-    def ready(self, hours):
+    def ready(self, hours, stage=None):
         fc, _, serial = self.rt.pending
         t = fc.as_of
         meta = dict(planner_host="a", input_versions={"a": t}, computed_at=t, exact_until=t + hours * 3600,
@@ -103,12 +103,33 @@ class PendingTest(MediumTest):
         plan = dict(t=t, lanes=[], aggregate=dict(overflow=1))
         data = dict(plan=plan, plan_meta=meta, starts={"x": t}, plan_key={}, shv={})
         stats = dict(partial=True, final=False, passes=1, start=time.monotonic())
-        self.proc._accept((serial, 1 if hours == 1 else 2, data, stats))
+        self.proc._accept((serial, stage or (1 if hours == 1 else 2), data, stats))
 
     def finish(self):
         self.proc._accept((self.proc.serial, None, None, None))
         self.assertFalse(self.rt.poll(self.w))
         self.assertIsNone(self.rt.pending)
+
+    def test_stage_clock_is_local_and_wait_is_separate(self):
+        _, marks, _ = self.rt.pending
+        marks.update(start=100, sample=100.01, main=100.03, solve=100.07)
+        for stage, (origin, wait) in enumerate(((9000, 5.3), (1, 9), (50000, 17)), 2):
+            self.ready(12, stage)
+            _, _, result, stats = self.proc.output
+            result["plan_meta"]["exact_until"] += stage
+            stats.update(start=origin, eta_hi=origin + .2, par_hints=origin + .23,
+                         done=origin + .24, solve_s=.244, tail_s=.05, next_s=.01)
+            received = marks["solve"] + wait + .244
+            with patch.object(runtime, "_time") as clock:
+                clock.monotonic.side_effect = [received, received + .003]
+                self.assertTrue(self.rt.poll(self.w))
+            diag = self.w.forecast_diag
+            for key, value in dict(collect=10, key=20, main=240, expand=40, tail=50, next=10,
+                                   eta_hi=30, par_hints=10, publish=7, **{"async": wait * 1000}).items():
+                self.assertEqual(diag[key + "_ms"], value, key)
+            total = sum(diag[k + "_ms"] for k in "collect key main eta_hi par_hints publish async".split())
+            self.assertEqual(diag["elapsed_ms"], total)
+            self.assertEqual(total, round((received + .003 - 100) * 1000))
 
     def test_soft_change_keeps_pending_refinement(self):
         prior = self.rt.pending

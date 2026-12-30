@@ -632,7 +632,7 @@ Schema v10 新增 `colab_public_submissions`。池配置的 `provider_state.publ
 
 - `/overview.json` 的 `hosts[].status.info.gpus[]` 和 `/p/<id>/snapshot.json` 的 `hosts[].gpus[]` 共用 [逐卡归属字段](schema.md#工作台的全局快照与接口)。普通成员和池成员可读获准主机的归属、物理差额与暂停状态。总览中的他人任务保留匿名卡位，普通成员的项目快照只展示能核实属于本项目的 GPU 进程详情（`pid` 为 `null` 时页面显示「未核实归属进程」）。前端显存条统一消费 `unacct_kind` 区分外部占卡、仅整卡显存、进程不可见与查询失败。
 - `labmon status`、`labmon worker status`、`labmon worker fit` 和 `labmon host list` 都按卡说明显存归属。驱动只报整卡用量时，独用按增量估算，拼卡提示无法拆分，查询失败时说明是否维持原暂停。主机清单通过可选的 `gpu_notes` 字符串列表返回这些说明，不含任务名或路径。
-- worker 的 `status.json` 在首次推演后带 [`forecast_diag`](worker.md#推演缓存诊断)，仅保留最近一轮摘要。看板的主机状态白名单不下发该字段。
+- worker 的 `status.json` 在首次推演后带 [`forecast_diag`](worker.md#推演缓存诊断)，仅保留最近一轮摘要。异步精化时 `publish_ms` 只计当前帧装配与接纳，前序档和传输等待归入 `async_ms`。看板的主机状态白名单不下发该字段。
 - worker 状态 `running[].cards` 表示当前分摊的卡数，`gpu_s` 是已累计卡秒。离卡或挂起后当前卡数为零，累计值保留。`shared_room.live_cards` 按运行行号给出推演用的即时卡数。
 - worker 的 `running[].pool` 和 `usage.jsonl` 的 `pool` 记录开跑时的池 ID，池外为 `null`。`share.pool` 表示当前份额所属池，`share.run` 只列归属相符的在跑任务。主机换池不转移[历史份额](worker.md#准入)。
 - `usage.jsonl` 的 `stop_reason` 记录本次运行的终止原因。`lease_stop` 表示续租前按声明停法发出请求并重排，`kill` 表示人工终止，`timeout` 表示硬超时，`oom` 由原字段 `oom` 细分显存和内存。正常退出、普通代码失败、作废、代收或证据不足时为 `null`，旧行缺键等同未知。未重排的单元沿用原无退出码口径，暂不标原因。
