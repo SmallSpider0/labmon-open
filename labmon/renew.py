@@ -32,6 +32,7 @@ from . import i18n
 from . import fleet as F
 from . import health as H
 from . import platform as P
+from .cli_format import task_lease_message as _task_lease_message, task_names as _names
 from .config import ConfigError, fleet_server_for_host, fmt_dur, fmt_time, is_scm_managed_host, parse_time, pools as list_pools
 from .records import log_events
 from .service import log
@@ -136,20 +137,7 @@ def task_lease_risk(leases: Iterable[TaskLease | None], t: float, duration_min: 
 
 
 def task_lease_message(names: list[str], risk: dict) -> str:
-    """提单、项目页及通知共用。多条只举前三个名字，时长与时刻以首条为例。"""
-    who = _names(names, unit="项", show_count=True)
-    boundary = "强续窗口" if risk["force"] else "平台到期"
-    edge = f"{fmt_time(risk['cutoff_ts'])} {boundary}"
-    if risk["multiple"]:
-        edge = f"候选机最晚 {edge}"
-    if risk["kind"] == "unknown":
-        return f"{who} 已运行至少 24 小时，结束时间未知。{edge}，请核查最新断点。"
-    if risk["kind"] == "long":
-        need = f"预计需 {risk['duration_s'] / 3600:g} 小时，" if len(names) == 1 else ""
-        return f"{who} {need}超过单期上限 {risk['limit_s'] / 3600:g} 小时（{edge}）。请拆分任务或确认能从断点续跑。"
-    when = f"预计 {fmt_time(risk['eta_ts'])} 结束，" if len(names) == 1 else ""
-    action = "在跑任务可能中断，请尽快保存断点" if risk["running"] else "排队任务本期预计跑不完，请调整安排"
-    return f"{who} {when}{edge}。{action}。"
+    return _task_lease_message(names, risk, fmt_time)
 
 
 def task_lease_detail(risk: dict, source: str) -> str:
@@ -529,13 +517,6 @@ def loss_of(status: dict | None) -> _Loss | None:
     return {"fatal": [r["job"] for r in rows if not r.get("heal")], "copy": [r["job"] for r in rows if r.get("heal") and copy(r)],
             "heal": [r["job"] for r in rows if r.get("heal") and not copy(r)],
             "dirs": sorted({f.rsplit("/", 1)[0] for r in rows for f in r.get("files", [])})[:3]}
-
-
-def _names(js: list[str], *, unit: str = "格", show_count: bool = False) -> str:
-    names = "、".join(js[:3])
-    if len(js) > 3:
-        return f"{names} 等 {len(js)} {unit}"
-    return f"{names} 共 {len(js)} {unit}" if show_count and len(js) > 1 else names
 
 
 def loss_text(l: _Loss | None) -> str:

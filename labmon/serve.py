@@ -114,6 +114,7 @@ from collections import Counter, OrderedDict
 from collections.abc import Callable
 from concurrent.futures import CancelledError
 from contextlib import ExitStack, nullcontext, suppress
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Literal, NamedTuple, Protocol, Sequence, TypeVar, cast, overload
@@ -1815,6 +1816,8 @@ class Listener(_BoardHTTPServer):
 
 
 _GZIP_MAX_MEMBERS = 4
+_DRAIN_MAX_BYTES = 2 * QCTL.QUEUE_MAX_BYTES
+_DRAIN_TIMEOUT = 0.2
 
 
 class _PayloadTooLarge(Exception):
@@ -1860,6 +1863,14 @@ def _gunzip_limited(raw: bytes, limit: int) -> bytes:
             if not dec.eof:
                 raise ValueError("gzip 数据不完整")
     return bytes(out)
+
+
+def _content_length(headers: Message[str, str] | dict[str, str]) -> int:
+    length = headers.get("Content-Length", "0")
+    try:
+        return int(length) if re.fullmatch(r"[0-9]+", length) else -1
+    except ValueError:
+        return -1
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1927,7 +1938,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         extra_out = dict(extra or {})
         existing = {k.lower() for k in extra_out}
-        if self.board.shutdown_ev.is_set():
+        if code == 413 or self.board.shutdown_ev.is_set():
             self.close_connection = True
             if "connection" not in existing:
                 extra_out["Connection"] = "close"
@@ -2068,6 +2079,39 @@ class Handler(BaseHTTPRequestHandler):
             self._json(x.code, {"error": x.msg})
 
     # ---------- 鉴权（#160） ----------
+    def _check_size(self, label: str, limit: int) -> bool:
+        size = _content_length(self.headers)
+        if size < 0:
+            self._json(400, {"error": "Content-Length 要是非负整数"})
+        elif size > limit:
+            self._too_large(label, size, limit)
+        else:
+            return True
+        return False
+
+    def _too_large(self, label: str, size: int, limit: int, *, decoded: bool = False) -> None:
+        # 解压一过限就停，只知道下界。原始请求体此时已读完。
+        actual = f"解压后至少 {size}" if decoded else f" {size}"
+        hint = "请缩小请求或拆分提交"
+        if self.path.partition("?")[0] == "/api/queue/add":
+            hint += "，也可运行 labmon update 后用 queue add --stdin 自动分块"
+        self._json(413, {"error": f"{label}请求体{actual} 字节，超过上限 {limit} 字节（{limit // 1024} KiB）。{hint}"})
+        if decoded or not hasattr(self, "connection"):
+            return
+        # 先回 413，再给仍在发送的客户端短暂写完的机会，避免带未读数据关连接触发重置。
+        # read1 每轮最多一次底层读取，零碎来包不能续期。
+        remaining = min(size, _DRAIN_MAX_BYTES)
+        deadline = monotonic() + _DRAIN_TIMEOUT
+        try:
+            while remaining and (left := deadline - monotonic()) > 0:
+                self.connection.settimeout(left)
+                data = self.rfile.read1(min(remaining, 64 * 1024))
+                if not data:
+                    break
+                remaining -= len(data)
+        except OSError:
+            pass  # 已发完响应，连接随请求关闭
+
     def _allow(self, path: str) -> U.Ident | AG.AgentIdent | AG.ProviderIdent | None | Literal[False]:
         """按路由表 ROUTES 鉴权：返回 Ident（登录了、有权限）、None（不要登录的路由）或 False（已回了错，请求不进路由）。
         只在内网入口的路由在公网入口上回 404（视同没注册）；没登录的页面 302 到登录页，别的回 401；没权限 403。"""
@@ -2085,12 +2129,7 @@ class Handler(BaseHTTPRequestHandler):
                 return False
             if path in ("/api/agent/sync", "/api/agent/ack") and self.command == "POST":
                 limit = AG.SYNC_MAX_BYTES if path == "/api/agent/sync" else AG.ACK_MAX_BYTES
-                try:
-                    size = int(self.headers.get("Content-Length") or 0)
-                except ValueError:
-                    size = -1
-                if size < 0 or size > limit:
-                    self._json(400 if size < 0 else 413, {"error": f"Agent 请求体长度无效或超过 {limit // 1024} KiB 上限"})
+                if not self._check_size("Agent ", limit):
                     return False
                 enc = (self.headers.get("Content-Encoding") or "").strip().lower()
                 if enc and enc not in ("gzip", "identity"):
@@ -2109,12 +2148,7 @@ class Handler(BaseHTTPRequestHandler):
                 return False
             if path in ("/api/colab/provider/heartbeat", "/api/colab/provider/ack", "/api/colab/provider/public") and self.command == "POST":
                 limit = AG.PROVIDER_HEARTBEAT_MAX_BYTES if path.endswith("/heartbeat") else AG.PROVIDER_ACK_MAX_BYTES
-                try:
-                    size = int(self.headers.get("Content-Length") or 0)
-                except ValueError:
-                    size = -1
-                if size < 0 or size > limit:
-                    self._json(400 if size < 0 else 413, {"error": f"Colab 供给侧请求体长度无效或超过 {limit // 1024} KiB 上限"})
+                if not self._check_size("Colab 供给侧", limit):
                     return False
             try:
                 return AG.auth_provider(self.headers)
@@ -2154,53 +2188,17 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(CL.CLIENT_OUTDATED, {"error": f"客户端低于最低版本 {minimum[:7]}：跑 labmon update",
                                                "reason": CL.CLIENT_OUTDATED_REASON, "minimum": minimum, "commit": DP.RUNNING["commit"]})
                 return False
-        if path == "/api/report":
-            try:
-                size = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                size = -1
-            if size < 0 or size > 160 * 1024:
-                self._json(400 if size < 0 else 413, {"error": "报告请求体长度无效或太大"})
-                return False
-        if path in ("/api/ephemeral/push", "/api/ephemeral/register"):
-            try:
-                size = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                size = -1
-            if size < 0 or size > EP.PUSH_MAX_BYTES:
-                self._json(400 if size < 0 else 413, {"error": "临时主机上报请求体长度无效或超过 128 KiB 上限"})
-                return False
-        if path == "/api/ephemeral/colab" and self.command == "POST":
-            try:
-                size = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                size = -1
-            if size < 0 or size > EP.COLAB_MAX_BYTES:
-                self._json(400 if size < 0 else 413, {"error": "个人 Colab 状态请求体长度无效或超过 8 KiB 上限"})
-                return False
-        if path == "/api/ephemeral/cleanup" and self.command == "POST":
-            try:
-                size = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                size = -1
-            if size < 0 or size > EP.CLEANUP_MAX_BYTES:
-                self._json(400 if size < 0 else 413, {"error": "临时主机清理请求体长度无效或超过 8 KiB 上限"})
-                return False
-        if path == "/api/account/avatar" and self.command == "POST":
-            try:
-                size = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                size = -1
-            if size < 0 or size > AVATAR_BODY_MAX_BYTES:
-                self._json(400 if size < 0 else 413, {"error": f"头像上传请求体长度无效或超过 {AVATAR_BODY_MAX_BYTES // 1024} KiB 上限"})
-                return False
-        if path in ("/api/queue/add", "/api/queue/rm", "/api/queue/move", "/api/queue/par", "/api/queue/new", "/api/queue/kill", "/api/queue/retry") and self.command == "POST":
-            try:
-                size = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                size = -1
-            if size < 0 or size > QCTL.QUEUE_MAX_BYTES:
-                self._json(400 if size < 0 else 413, {"error": "队列操作请求体长度无效或超过 256 KiB 上限"})
+        if m == "POST":
+            limits = {
+                "/api/report": ("报告", 160 * 1024),
+                "/api/ephemeral/push": ("临时主机上报", EP.PUSH_MAX_BYTES),
+                "/api/ephemeral/register": ("临时主机上报", EP.PUSH_MAX_BYTES),
+                "/api/ephemeral/colab": ("个人 Colab 状态", EP.COLAB_MAX_BYTES),
+                "/api/ephemeral/cleanup": ("临时主机清理", EP.CLEANUP_MAX_BYTES),
+                "/api/account/avatar": ("头像上传", AVATAR_BODY_MAX_BYTES),
+            }
+            bound = ("队列操作", QCTL.QUEUE_MAX_BYTES) if r.own == "queue" else limits.get(path)
+            if bound and not self._check_size(*bound):
                 return False
         try:
             ok = self._own(r, path, who)
@@ -2746,24 +2744,20 @@ class Handler(BaseHTTPRequestHandler):
         if self._got:
             return self._b
         self._got = True
-        length = self.headers.get("Content-Length", "0")
-        try:
-            n = int(length) if re.fullmatch(r"[0-9]+", length) else -1
-        except ValueError:
-            n = -1
+        n = _content_length(self.headers)
         if n < 0:
             self._json(400, {"error": "Content-Length 要是非负整数"})
             return None
         path = urlsplit(self.path).path
         enc = (self.headers.get("Content-Encoding") or "").strip().lower()
         if path.startswith("/api/maintenance/") and n > MA.MAX_BYTES:
-            self._json(413, {"error": "运维代操作请求体不能超过 8 KiB"})
+            self._too_large("运维代操作", n, MA.MAX_BYTES)
             return None
         hook = LK.unique_reply_fields if path == "/api/agent/ack" or path.startswith(("/api/maintenance/", "/api/queue/")) else None
         if path in ("/api/agent/sync", "/api/agent/ack") and enc == "gzip":
             limit = AG.SYNC_MAX_BYTES if path == "/api/agent/sync" else AG.ACK_MAX_BYTES
             if n > limit:
-                self._json(413, {"error": f"Agent 请求体长度超过 {limit // 1024} KiB 上限"})
+                self._too_large("Agent ", n, limit)
                 return None
             raw = self.rfile.read(n) if n else b""
             if len(raw) != n:
@@ -2772,7 +2766,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 raw = _gunzip_limited(raw, limit)
             except _PayloadTooLarge:
-                self._json(413, {"error": f"Agent 请求体解压后超过 {limit // 1024} KiB 上限"})
+                self._too_large("Agent ", limit + 1, limit, decoded=True)
                 return None
             except (zlib.error, ValueError, EOFError):
                 self._json(400, {"error": "gzip 请求体损坏或格式无效"})

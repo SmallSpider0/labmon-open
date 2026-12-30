@@ -35,7 +35,7 @@
     labmon worker fit <id|pool[:<池id>]|domain> ROOT JOBS --list --project P  一条清单还会跑的行此刻能在共用 worker 目录（或该共有池）的几台上再开几条车道
                                                             服务器端队列执行器（见 workerctl.py；start、stop、limit 要 admin 令牌）
     labmon queue ls --project P [--host H] [--jobs J] [--root R] [--json]  查看已登记队列及任务行状态（只读）
-    labmon queue add <host|pool> <jobs> --project P (--line "..." ... | --stdin) [--root R] [--before job] [--json]  受控原子追加任务行（强语法/重名/成环校验）
+    labmon queue add <host|pool> <jobs> --project P (--line "..." ... | --stdin) [--root R] [--before job] [--json]  按顺序追加任务行（大批次自动分块，每块原子写入）
     labmon queue rm <host|pool> <jobs> --project P --job name [--job name2 ...] [--cascade-after] [--dry-run] [--root R]  受控原子移除未跑/失败任务行并清理残留状态标记（禁删运行中）
     labmon queue move --project P --from <host|pool>:<jobs> --to <host|pool>:<jobs> --job name [...] [--from-root R] [--to-root R] [--before job]  同项目跨清单安全挪行或同清单内原子重排（省 --before 置尾）
     labmon queue par <host|pool> <jobs> [N] [--per-host M] [--project P] [--root R] [--json]  原子调整已登记清单头部并行数（# labmon: par=N，含窗口死锁校验）
@@ -93,12 +93,12 @@ from . import cli_notice as AN
 from . import project_contract as PJ
 from . import projsync as PS
 from .caps import borrow_text, lease_text
-from .cli_contract import HOLD_MAX, JOB_BAD_RC, OVR, WORKER_ACTS, parse_queue_target
-from .cli_format import filter_available_colab_pools, render_table
+from .cli_contract import HOLD_MAX, JOB_BAD_RC, OVR, WORKER_ACTS, parse_queue_target, queue_add_chunks
+from .cli_format import filter_available_colab_pools, queue_add_summary, render_table
 from .config import PORT, ConfigError, brief, check_future, fmt_time, parse_time, stale_limit
 from .reply_contract import RETRY_UNCERTAIN, valid_retry_success
 from .state import load_json, write_atomic
-from .worker.pure import PAR_MAX
+from .worker.pure import PAR_MAX, parse_jobs
 
 GAP = 0              # wait：一轮问下来没有消息时隔多久再问（长轮询已在看板那边等过，0；测试改它的 sleep 推进场景）
 
@@ -1575,10 +1575,10 @@ def _queue_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--project", help="项目 id（缺省取当前目录 monitor.toml 的 id）")
     p_add.add_argument("-c", "--config", help="项目配置文件（缺省 monitor.toml）")
     p_add.add_argument("--line", action="append", dest="lines", help="要追加的任务行（格式：name | cmd，可多次指定）")
-    p_add.add_argument("--stdin", action="store_true", help="从标准输入逐行读取任务行（跳过空行与 # 注释行）")
+    p_add.add_argument("--stdin", action="store_true", help="从标准输入读取任务行，跳过空行与 # 注释行，大批次自动按顺序分块提交")
     p_add.add_argument("--root", help="清单所在目录（同主机多条同名清单时必写）")
     p_add.add_argument("--before", help="插在指定未跑任务名之前")
-    p_add.add_argument("--json", action="store_true", help="输出原始 JSON")
+    p_add.add_argument("--json", action="store_true", help="输出 JSON，大批次合并为一份结果")
 
     p_rm = sub.add_parser("rm", help=i18n.cli("queue_rm"))
     p_rm.add_argument("host", help="目标主机 id 或共有池入口")
@@ -1777,6 +1777,65 @@ def cmd_maintenance(argv: list[str]) -> int:
     return _maintenance_request(ap.parse_args(argv), ap, status=True)
 
 
+def _queue_add_rows(a: argparse.Namespace, ap: argparse.ArgumentParser) -> list[tuple[int, str]]:
+    if bool(a.lines) == bool(a.stdin):
+        ap.error(i18n.cli("queue_input"))
+    if a.stdin:
+        rows = [(n, line.strip()) for n, line in enumerate(sys.stdin.read().splitlines(), 1)
+                if line.strip() and not line.lstrip().startswith("#")]
+        if not rows:
+            ap.error(i18n.cli("queue_stdin"))
+    else:
+        rows = list(enumerate(a.lines, 1))
+    return rows
+
+
+def _queue_add_chunk(fields: dict[str, Any], lines: list[str], *, chunked: bool) -> dict[str, Any] | int:
+    reply = _call("POST", "/api/queue/add", {**fields, "lines": lines})
+    if not isinstance(reply, dict):
+        return reply
+    added = reply.get("added")
+    # 分块时先核对新增任务及顺序，再发下一块。
+    confirmed = not chunked or (isinstance(added, list) and len(added) == len(lines)
+                                and added == [name for name, _ in parse_jobs("\n".join(lines))])
+    if confirmed and reply.get("ok") is True and not reply.get("error") and not reply.get("maybe"):
+        return reply
+    print(f"[labmon] {reply.get('error') or '未收到完整的追加回执'}", file=sys.stderr)
+    return 3
+
+
+def _queue_add_failure(rows: list[tuple[int, str]], total: int, k: int, start: int, end: int) -> None:
+    done = f"（第 {rows[0][0]}–{rows[start - 1][0]} 行）" if start else ""
+    print(f"[labmon] 共 {total} 块、{len(rows)} 条任务，已提交 {k - 1} 块、{start} 条{done}。"
+          f"第 {k} 块（第 {rows[start][0]}–{rows[end - 1][0]} 行）提交失败，后续未提交。"
+          "请先用 labmon queue ls --all 核对该块，再续交缺少的任务。", file=sys.stderr)
+
+
+def _queue_add(a: argparse.Namespace, ap: argparse.ArgumentParser, pid: str) -> int:
+    rows = _queue_add_rows(a, ap)
+    fields = {"project": pid, "host": a.host, "jobs": a.jobs,
+              **({"root": a.root} if a.root else {}), **({"before": a.before} if a.before else {})}
+    try:
+        chunks = queue_add_chunks(fields, rows)
+    except ValueError as e:
+        print(f"[labmon] {e}", file=sys.stderr)
+        return 3
+
+    # 每次都在同一目标前插入，前一块自然排在后一块之前。写入结果不明时不能重发。
+    parts = []
+    chunked = len(chunks) > 1
+    for k, (start, end) in enumerate(chunks, 1):
+        lines = [line for _, line in rows[start:end]]
+        reply = _queue_add_chunk(fields, lines, chunked=chunked)
+        if isinstance(reply, dict):
+            parts.append(reply)
+            continue
+        if chunked:
+            _queue_add_failure(rows, len(chunks), k, start, end)
+        return reply
+    return _queue_output(a, queue_add_summary(parts, fields, fmt_time))
+
+
 def cmd_queue(argv: list[str]) -> int:
     """受控队列操作命令行（#304、#336、#340、#409）：labmon queue ls|add|rm|move|par|new|kill|retry，经看板 /api/queue/* 原子校验与读写/受控终止/重跑。"""
     ap = _queue_parser()
@@ -1798,18 +1857,7 @@ def cmd_queue(argv: list[str]) -> int:
         return _queue_output(a, r)
 
     if a.sub == "add":
-        if bool(a.lines) == bool(a.stdin):
-            ap.error(i18n.cli("queue_input"))
-        if a.stdin:
-            lines = [ln.strip() for ln in sys.stdin.read().splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
-            if not lines:
-                ap.error(i18n.cli("queue_stdin"))
-        else:
-            lines = list(a.lines)
-        body = {"project": pid, "host": a.host, "jobs": a.jobs, "lines": lines,
-                **({"root": a.root} if a.root else {}), **({"before": a.before} if a.before else {})}
-        r = _call("POST", "/api/queue/add", body)
-        return _queue_output(a, r)
+        return _queue_add(a, ap, pid)
 
     if a.sub == "rm":
         body = {
