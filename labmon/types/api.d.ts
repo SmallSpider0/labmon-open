@@ -4,6 +4,15 @@ import type {Language, MeToken, OverviewSnap as OverviewProjection, TokenScope} 
 export type {Language, MeResp, NotifyReceipt, NotifyRecord, RecordBase, RecordCounts, RecordFacets, RecordList,
   RecordRow, RecordsParams, RecordsResp, RecordView, ReportRecord, TokenScope} from "./api.generated";
 
+export interface AgentSyncResponse {
+  readonly completed_slot_acks?: readonly {
+    readonly instance_id: string;
+    readonly lease_id: string;
+    readonly attempt_id: string;
+    readonly lease_gen: number;
+  }[];
+}
+
 export interface HostCaps {
   source: "hosts" | "member" | "guest" | "ephemeral";
   link: "ssh" | "agent" | "push";

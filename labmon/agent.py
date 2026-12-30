@@ -1457,6 +1457,7 @@ def sync(
         )
 
     eph_action: str | None = None
+    completed_slot_acks = None
     if is_eph and eph_res:
         from . import ephemeral as EP
         # P1-F：退出 ch.sync_lock 后再推进 Colab 池业务收敛与实例停机确认，杜绝同步锁内阻塞等待远端回执
@@ -1465,6 +1466,7 @@ def sync(
         if ps_rec is not None:
             from . import colabpool as CLP
             result = CLP.on_ephemeral_agent_synced(ps_rec, t=t)
+            completed_slot_acks = result.get("completed_slot_acks")
             if result.get("skipped") == "standby":
                 raise U.Denied(409, "切主期间未确认池任务结转，请重传")
         if sc_rec is not None:
@@ -1517,6 +1519,8 @@ def sync(
     if is_eph and h.get("colab_pool") and not closing:
         from .colab_pool.leases import current_idle_policy
         resp.update(current_idle_policy(h["colab_pool"], hid, instance_id, t))
+    if completed_slot_acks:
+        resp["completed_slot_acks"] = completed_slot_acks
     if eph_action:
         resp["action"] = eph_action
     return resp, wake_overview, wake_projects

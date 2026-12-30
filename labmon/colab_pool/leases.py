@@ -4,6 +4,7 @@ from __future__ import annotations
 import secrets
 import sqlite3
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, cast
 
@@ -17,6 +18,10 @@ from ..records import log_events
 from . import drive_plan as DP
 from .card_lifecycle import START_FIELDS, transition
 from . import dispatch_queue
+from .slot_reap import (
+    LeaseBatch, cleaned_slot_replay, completed_acks, lease_reports as _lease_reports,
+    lease_snapshot, remember_completion, safe_failure as _safe_failure,
+)
 from .schedule import _QueueRound, fits_lifetime, packing_history, packing_room, refine_adopted_birth, session_born_at
 from ..colab_vm_guard import DRIVE_KEYS
 from .attempts import (
@@ -657,6 +662,7 @@ def _sync_ephemeral_running_logs(
     iid: str | None,
     rec: Mapping[str, Any],
     now: float,
+    *, conn: sqlite3.Connection,
 ) -> int:
     """将 EphemeralAgent 上报的运行中任务日志幂等同步进 SQLite（先严格校验 attempt_id/四元组防同实例同名串账，P0-A / P2-2）。"""
     raw_jobs = rec.get("jobs")
@@ -673,16 +679,13 @@ def _sync_ephemeral_running_logs(
             log_by_aid[(jaid, str(j["id"]))] = (text, ll)
     if not log_by_aid:
         return 0
-    to_update: list[tuple[str, str, str | None]] = []
-    with DB.colab_read_conn() as rconn:
-        if rconn is None:
-            return 0
-        rows = rconn.execute(
-            "SELECT a.attempt_id, a.instance_id, a.job_name, a.log_text, a.last_line, j.current_attempt_id "
-            "FROM colab_attempts a LEFT JOIN colab_jobs j ON a.job_id = j.job_id "
-            "WHERE a.pool_id = ? AND a.host_id = ? AND a.status IN ('running', 'stopping')",
-            (pid, hid),
-        ).fetchall()
+    updated = 0
+    rows = conn.execute(
+        "SELECT a.attempt_id, a.instance_id, a.job_name, a.log_text, a.last_line, j.current_attempt_id "
+        "FROM colab_attempts a LEFT JOIN colab_jobs j ON a.job_id = j.job_id "
+        "WHERE a.pool_id = ? AND a.host_id = ? AND a.status IN ('running', 'stopping')",
+        (pid, hid),
+    ).fetchall()
     for aid, a_inst, _jname, cur_log, cur_last, cur_job_aid in rows:
         aid_s = str(aid)
         if iid and a_inst and str(a_inst) != iid:
@@ -694,17 +697,11 @@ def _sync_ephemeral_running_logs(
         if pair is None:
             continue
         new_log, new_last = pair
-        if (cur_log or "") == new_log and (cur_last or "") == (new_last or ""):
+        if (cur_log or "") == new_log and (not new_last or cur_last == new_last):
             continue
-        to_update.append((aid_s, new_log, new_last))
-    if not to_update:
-        return 0
-    updated = 0
-    with DB.colab_write_tx("同步 Colab 运行中任务日志") as conn:
-        for aid, new_log, new_last in to_update:
-            updated += _save_tail_in_tx(conn, aid, new_log, new_last, now)
-        if updated > 0:
-            DB.colab_bump_gen(conn)
+        updated += _save_tail_in_tx(conn, aid_s, new_log, new_last, now)
+    if updated:
+        DB.colab_bump_gen(conn)
     return updated
 
 
@@ -721,21 +718,6 @@ def _terminal_jobs(rec):
         if jaid:
             term_by_aid[jaid] = j
     return term_by_aid
-
-
-def _lease_reports(rec):
-    pl = rec.get("pool_lease") or {}
-    reports = list(pl.get("completed_slots", []))
-    active = pl.get("active_slots") or []
-    if len(active) == 1:
-        reports.append({**pl, **active[0]})
-    else:
-        reports.extend(active or [pl])
-    return reports
-
-
-def _safe_failure(pl):
-    return pl.get("warm_state") == "start_failed" and pl.get("start_safe") is True and not pl.get("autonomous_timeout")
 
 
 def _hold_terminals(conn, pid, hid, iid, rec, now, grab):
@@ -820,90 +802,112 @@ def _reset_finished_slots(conn, grab, finished, now):
     return changed
 
 
-def _reconcile_ephemeral_terminal_jobs(
-    pid: str,
-    hid: str,
-    iid: str | None,
-    rec: Mapping[str, Any],
-    now: float,
-) -> list[str]:
-    """在单事务内先严格校验 attempt_id/四元组再提交任务终态，并统一将热卡转入 resetting（彻底零旁路直跳 warm_idle，P0-A / P0-C）。"""
-    finished_aids: list[str] = []
+@contextmanager
+def _lease_batch(pid, now):
+    """池状态只读一次。任一槽异常时，尝试、计费、确认凭据和整池变更一起回滚。"""
+    with DB.colab_write_tx("收敛 Colab 实例租约和任务") as conn:
+        row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
+        if row is None:
+            yield conn, None
+            return
+        pstate, grab = _pool_grab(row)
+        batch = LeaseBatch(grab, str(row[1]), row[8])
+        yield conn, batch
+        if batch.changed:
+            _save_grab_in_tx(conn, pid, pstate, grab, now)
+
+
+def _terminal_inputs(pid, hid, iid, rec, now):
+    """远端尾日志在写事务之前读取。"""
     term_by_aid = _terminal_jobs(rec)
-    if not term_by_aid:
-        return finished_aids
     scope, _ = _sync_lease_scope_aid(rec)
     # 短任务可能从未出现在 running 心跳里；旧终态会重复上报，只补读当前租约。
     tails = {aid: capture_attempt_tail(pid, hid, iid, aid, now)
              for aid in term_by_aid if not scope or aid == scope or aid in (rec.get("pool_lease") or {}).get("active_attempt_ids", [])}
-    with DB.colab_write_tx("原子提交 Colab 池任务终态并转入热卡重置") as conn:
-        row_p = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
-        pstate = _json_loads_dict(row_p[9]) if row_p is not None else {}
-        grab = _norm_colab_grab(pstate.get("grab")) if row_p is not None else {}
-        if grab.get("lease_frozen"):
-            if _hold_terminals(conn, pid, hid, iid, rec, now, grab):
-                _save_grab_in_tx(conn, pid, pstate, grab, now)
-            return []
-        a_rows = conn.execute(
-            "SELECT a.attempt_id, a.instance_id, a.job_name, a.status, j.current_attempt_id "
-            "FROM colab_attempts a LEFT JOIN colab_jobs j ON a.job_id = j.job_id "
-            "WHERE a.pool_id = ? AND a.host_id = ?",
-            (pid, hid),
-        ).fetchall()
-        matched_done_aids: set[str] = set()
-        for aid, a_inst, _jname, a_st, cur_job_aid in a_rows:
-            if a_inst and str(a_inst) != iid:
-                continue
-            aid_s = str(aid)
-            tj = term_by_aid.get(aid_s)
-            if str(a_st) in ("done", "failed", "killed", "unknown"):
-                if tj and tj["id"] == _jname:
-                    _record_attempt_finish_in_tx(conn, aid_s, **_worker_terminal(tj, now, tails.get(aid_s)))
-                matched_done_aids.add(aid_s)
-                continue
-            if str(a_st) not in ("running", "stopping"):
-                continue
-            if cur_job_aid and str(cur_job_aid) != aid_s:
-                continue
-            # 池任务终态严格按 attempt_id 匹配，彻底禁止无身份按名回退
-            if tj is None or tj.get("id") != _jname:
-                continue
-            fin = _record_attempt_finish_in_tx(conn, aid_s, **_worker_terminal(tj, now, tails.get(aid_s)))
+    return term_by_aid, tails
+
+
+def _finish_terminals_in_tx(conn, batch, pid, hid, iid, now, term_by_aid, tails):
+    finished_aids: list[str] = []
+    if not term_by_aid:
+        return finished_aids, set()
+    a_rows = conn.execute(
+        "SELECT a.attempt_id, a.instance_id, a.job_name, a.status, j.current_attempt_id "
+        "FROM colab_attempts a LEFT JOIN colab_jobs j ON a.job_id = j.job_id "
+        "WHERE a.pool_id = ? AND a.host_id = ?",
+        (pid, hid),
+    ).fetchall()
+    matched_done_aids: set[str] = set()
+    for aid, a_inst, _jname, a_st, cur_job_aid in a_rows:
+        if a_inst and str(a_inst) != iid:
+            continue
+        aid_s = str(aid)
+        tj = term_by_aid.get(aid_s)
+        if str(a_st) in ("done", "failed", "killed", "unknown"):
+            if tj and tj["id"] == _jname:
+                _record_attempt_finish_in_tx(conn, aid_s, **_worker_terminal(tj, now, tails.get(aid_s)))
             matched_done_aids.add(aid_s)
-            if not fin.get("already_finished"):
-                finished_aids.append(aid_s)
-        if matched_done_aids and _reset_finished_slots(conn, grab, matched_done_aids, now):
-            _save_grab_in_tx(conn, pid, pstate, grab, now)
+            continue
+        if str(a_st) not in ("running", "stopping"):
+            continue
+        if cur_job_aid and str(cur_job_aid) != aid_s:
+            continue
+        # 池任务终态严格按 attempt_id 匹配，彻底禁止无身份按名回退
+        if tj is None or tj.get("id") != _jname:
+            continue
+        fin = _record_attempt_finish_in_tx(conn, aid_s, **_worker_terminal(tj, now, tails.get(aid_s)))
+        matched_done_aids.add(aid_s)
+        if not fin.get("already_finished"):
+            finished_aids.append(aid_s)
     if matched_done_aids:
-        # 事务外（且 agent.py 已退出 sync_lock）向在线 Agent 立即派发 pool_lease_reset（失败由巡检重派兜底）
-        with DB.colab_read_conn() as rconn:
-            rrow = _provider_row(rconn, pid) if rconn is not None else None
-        if rrow is not None:
-            rgrab = _norm_colab_grab(_json_loads_dict(rrow[0]).get("grab"))
-            for _, c in slot_items(rgrab):
-                if (
-                    isinstance(c, Mapping)
-                    and c.get("state") == "resetting"
-                    and str(c.get("host_id") or "") == hid
-                    and (not iid or not c.get("instance_id") or str(c["instance_id"]) == iid)
-                    and str(c.get("reset_attempt_id") or "") in matched_done_aids
-                ):
-                    try:
-                        dispatch_pool_lease_reset(
-                            pid, hid, t=now, instance_id=iid, lease_id=c.get("reset_lease_id", ""),
-                            attempt_id=c["reset_attempt_id"], gen=c.get("reset_gen") or c.get("lease_gen"),
-                            release=reset_requests_release(c),
-                            reason="任务结束，重置热卡准备复用", who="scheduler")
-                    except Exception:  # noqa: BLE001 — 由巡检按当前代次重派
-                        pass
-    return finished_aids
+        batch.changed |= _reset_finished_slots(conn, batch.grab, matched_done_aids, now)
+    return finished_aids, matched_done_aids
+
+
+def _dispatch_finished(pid, hid, iid, now, grab, matched_done_aids):
+    """仅派发本轮收敛后仍需重置的槽。派发入口会重新核对最新代次。"""
+    if not matched_done_aids:
+        return
+    for _, c in slot_items(grab):
+        if (
+            isinstance(c, Mapping)
+            and c.get("state") == "resetting"
+            and c.get("reset_accepted_gen") != c.get("reset_gen")
+            and str(c.get("host_id") or "") == hid
+            and (not iid or not c.get("instance_id") or str(c["instance_id"]) == iid)
+            and str(c.get("reset_attempt_id") or "") in matched_done_aids
+        ):
+            try:
+                dispatch_pool_lease_reset(
+                    pid, hid, t=now, instance_id=iid, lease_id=c.get("reset_lease_id", ""),
+                    attempt_id=c["reset_attempt_id"], gen=c.get("reset_gen") or c.get("lease_gen"),
+                    release=reset_requests_release(c),
+                    reason="任务结束，重置热卡准备复用", who="scheduler")
+            except Exception:  # noqa: BLE001 — 由巡检按当前代次重派
+                pass
+
+
+def _reconcile_ephemeral_terminal_jobs(pid, hid, iid, rec, now):
+    """巡检补收终态，与整轮同步共用结转和重置逻辑。"""
+    jobs, tails = _terminal_inputs(pid, hid, iid, rec, now)
+    if not jobs:
+        return []
+    with _lease_batch(pid, now) as (conn, batch):
+        if batch is None:
+            return []
+        if batch.grab.get("lease_frozen"):
+            batch.changed = _hold_terminals(conn, pid, hid, iid, rec, now, batch.grab)
+            return []
+        finished, matched = _finish_terminals_in_tx(conn, batch, pid, hid, iid, now, jobs, tails)
+    _dispatch_finished(pid, hid, iid, now, batch.grab, matched)
+    return finished
 
 
 def on_ephemeral_agent_synced(rec: Mapping[str, Any], *, t: float | None = None) -> dict[str, Any]:
     """EphemeralAgent 上报同步回调（铁律 2 + 铁律 3）：
     1) 先过切主冻结检测（P1-Q01），严禁新主绕过切主冻结直接提交 running/busy；
     2) 仅当 _ephemeral_matches_launch_card 启动凭证精确匹配时才将 launching 热卡提交 running/busy 并回填绑定（P0-Q04/P1-R08）；
-    3) 统一调用 _reconcile_ephemeral_terminal_jobs 回写真实终态（P1-N03/P1-Q07）。"""
+    3) 同一事务结转真实终态、收敛各槽，提交后才确认。"""
     if not LS.primary():
         return {"ok": True, "skipped": "standby"}
     raw_pool = rec.get("colab_pool")
@@ -916,85 +920,75 @@ def on_ephemeral_agent_synced(rec: Mapping[str, Any], *, t: float | None = None)
         return {"ok": True, "ignored": True}
     now = util.now() if t is None else float(t)
 
-    committed: dict[str, Any] | None = None
-    heal_bind: tuple[int | None, str | None, str | None] | None = None
-    resumed: list[str] = []
-    frozen_blocked = False
-    events: list[dict[str, Any]] = []
-    if rec.get("synced_once") or rec.get("pool_lease") or rec.get("jobs"):
-        with DB.colab_write_tx("EphemeralAgent 首次上线确认提交运行态") as conn:
-            row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
-            if row is not None:
-                owner = str(row[1])
-                pstate, grab = _pool_grab(row)
-                # 任何状态修改前先检切主并落库冻结，已冻结时严禁提交新 running/busy
-                sw, _ = _ensure_lease_owner_checked_in_tx(grab, LS.ident(), now, pid=pid, owner=owner, events=events)
-                frozen_blocked = bool(grab.get("lease_frozen"))
-                if frozen_blocked:
-                    sw |= _hold_terminals(conn, pid, hid, iid, rec, now, grab)
-                else:
-                    resumed = consume_terminals(conn, pid, grab, now, events=events, hid=hid, iid=iid)
-                    if (rec.get("pool_lease") or {}).get("warm_state") == "warm_idle":
-                        sw |= recover_idle_holds_in_tx(conn, pid, grab, now, events, source=rec)
-                if sw or resumed:
-                    _save_grab_in_tx(conn, pid, pstate, grab, now)
-                if not frozen_blocked and rec.get("synced_once"):
-                    hit = next(
-                        (
-                            (sn, c) for sn, c in (grab.get("warm_cards") or {}).items()
-                            if isinstance(c, dict)
-                            and DB.launch_reserved(c)
-                            and str(c.get("host_id") or "") == hid
-                            and _ephemeral_matches_launch_card(rec, c)
-                        ),
-                        None,
-                    )
-                    if hit is not None:
-                        sn, card = hit
-                        lop = str(card.get("launch_op_id") or f"sync-{hid}")
-                        committed = _commit_launching_card_running_in_tx(conn, pid, owner, sn, card, grab, lop, now, rec)
-                        _save_grab_in_tx(conn, pid, pstate, grab, now)
-                    elif (not rec.get("pool_job_id") or not rec.get("attempt_id")) and not any(
-                            c.get("slot_states") and c.get("host_id") == hid for c in grab["warm_cards"].values()):
-                        ar = conn.execute(
-                            "SELECT job_id, attempt_id, job_name, instance_id FROM colab_attempts "
-                            "WHERE pool_id = ? AND host_id = ? ORDER BY start_ts DESC LIMIT 1",
-                            (pid, hid),
-                        ).fetchone()
-                        if ar is not None and (not iid or not ar[3] or str(ar[3]) == iid):
-                            heal_bind = (int(ar[0]) if ar[0] is not None else None, str(ar[1]), str(ar[2] or "") or None)
+    committed = heal_bind = None
+    lease_reconcile = {}
+    if not (rec.get("synced_once") or rec.get("pool_lease") or rec.get("jobs")):
+        return {"ok": True, "committed": None, "finished_attempts": [], "pool_lease": {}}
+    jobs, tails = _terminal_inputs(pid, hid, iid, rec, now)
+    with _lease_batch(pid, now) as (conn, batch):
+        if batch is None:
+            return {"ok": True, "committed": None, "finished_attempts": [], "pool_lease": {}}
+        grab, owner, events = batch.grab, batch.owner, batch.events
+        batch.changed, _ = _ensure_lease_owner_checked_in_tx(grab, LS.ident(), now, pid=pid, owner=owner, events=events)
+        frozen_blocked = bool(grab.get("lease_frozen"))
+        if frozen_blocked:
+            batch.changed |= _hold_terminals(conn, pid, hid, iid, rec, now, grab)
+        else:
+            resumed = consume_terminals(conn, pid, grab, now, events=events, hid=hid, iid=iid)
+            batch.changed |= bool(resumed)
+            pl = rec.get("pool_lease") or {}
+            if pl.get("warm_state") == "warm_idle":
+                source = dict(rec, pool_lease=lease_snapshot(pl))
+                batch.changed |= recover_idle_holds_in_tx(conn, pid, grab, now, events, source=source)
+            if rec.get("synced_once"):
+                hit = next(
+                    (
+                        (sn, c) for sn, c in (grab.get("warm_cards") or {}).items()
+                        if isinstance(c, dict)
+                        and DB.launch_reserved(c)
+                        and str(c.get("host_id") or "") == hid
+                        and _ephemeral_matches_launch_card(rec, c)
+                    ),
+                    None,
+                )
+                if hit is not None:
+                    sn, card = hit
+                    lop = str(card.get("launch_op_id") or f"sync-{hid}")
+                    committed = _commit_launching_card_running_in_tx(conn, pid, owner, sn, card, grab, lop, now, rec)
+                    batch.changed = True
+                elif (not rec.get("pool_job_id") or not rec.get("attempt_id")) and not any(
+                        c.get("slot_states") and c.get("host_id") == hid for c in grab["warm_cards"].values()):
+                    ar = conn.execute(
+                        "SELECT job_id, attempt_id, job_name, instance_id FROM colab_attempts "
+                        "WHERE pool_id = ? AND host_id = ? ORDER BY start_ts DESC LIMIT 1",
+                        (pid, hid),
+                    ).fetchone()
+                    if ar is not None and (not iid or not ar[3] or str(ar[3]) == iid):
+                        heal_bind = (int(ar[0]) if ar[0] is not None else None, str(ar[1]), str(ar[2] or "") or None)
+            _sync_ephemeral_running_logs(pid, hid, iid, rec, now, conn=conn)
+            finished, matched = _finish_terminals_in_tx(conn, batch, pid, hid, iid, now, jobs, tails)
+            for report in _lease_reports(rec):
+                if report and report.get("instance_id", iid) == iid:
+                    lease_reconcile = _reconcile_slot_in_tx(conn, batch, pid, hid, iid, report, now, rec.get("drained"))
+            acks = completed_acks(conn, pid, hid, iid, pl)
+    if frozen_blocked:
         if events:
             log_events(events, now)
-        if frozen_blocked:
-            return {"ok": True, "frozen_held": True, "committed": None, "finished_attempts": []}
-        if committed and committed.get("launched"):
-            from .. import ephemeral as EP
-            EP.sync_pool_attempt_binding(
-                hid, iid,
-                job_id=committed.get("job_id"),
-                attempt_id=committed.get("attempt_id"),
-                materialized_job=committed.get("job_name"),
-            )
-            flush_pool_side_effects(pid, t=now)
-        elif committed and committed.get("aborted"):
-            from .. import agent as AG
-            AG.revoke_token(hid, instance_id=iid)
-        elif heal_bind is not None:
-            from .. import ephemeral as EP
-            EP.sync_pool_attempt_binding(
-                hid, iid,
-                job_id=heal_bind[0],
-                attempt_id=heal_bind[1],
-                materialized_job=heal_bind[2],
-            )
-
-    _sync_ephemeral_running_logs(pid, hid, iid, rec, now)
-    finished_aids = resumed + _reconcile_ephemeral_terminal_jobs(pid, hid, iid, rec, now)
-    lease_reconcile = {}
-    for report in _lease_reports(rec):
-        if report and report.get("instance_id", iid) == iid:
-            lease_reconcile = _reconcile_pool_lease_sync(pid, hid, iid, dict(rec, pool_lease=report), now)
-    return {"ok": True, "committed": committed, "finished_attempts": finished_aids, "pool_lease": lease_reconcile}
+        return {"ok": True, "frozen_held": True, "committed": None, "finished_attempts": []}
+    if committed and committed.get("aborted"):
+        from .. import agent as AG
+        AG.revoke_token(hid, instance_id=iid)
+    elif committed and committed.get("launched"):
+        batch.flush = True
+        if batch.binding is None:
+            batch.binding = dict(job_id=committed.get("job_id"), attempt_id=committed.get("attempt_id"),
+                                 materialized_job=committed.get("job_name"))
+    elif heal_bind is not None and batch.binding is None:
+        batch.binding = dict(job_id=heal_bind[0], attempt_id=heal_bind[1], materialized_job=heal_bind[2])
+    _after_lease_batch(batch, pid, hid, iid, now)
+    _dispatch_finished(pid, hid, iid, now, grab, matched)
+    return {"ok": True, "committed": committed, "finished_attempts": resumed + finished,
+            "pool_lease": lease_reconcile, "completed_slot_acks": acks}
 
 
 def _running_lease_matches(rec: object, card: Mapping[str, Any], hid: str, iid: str | None) -> bool:
@@ -1234,9 +1228,11 @@ def _reconcile_start_failure_in_tx(
     notify_msg = None
     vm = report.grab["warm_cards"][report.sname]
     if start_safe:
+        lid, gen = report.card.get("lease_id"), (report.card.get("start_binding") or {}).get("gen")
         if not settle_start_stop(conn, report.pid, report.grab, report.sname, report.card, report.now,
                                  report.events, safe_failure=True, failure=reset_err):
             return False, None
+        remember_completion(conn, pl_aid, lid, gen, "start_failed")
         report.out["start_failed_reconciled"] = True
         need_flush = vm.get("state") == "releasing"
     else:
@@ -1378,12 +1374,13 @@ def _clean_vm_slot(conn, report, vm, aid, releasing):
     releasing = releasing and stop_kind(vm) == "manual"
     was_first = vm.get("attempt_id") == aid
     last = report.out["warm_state"] == "warm_idle"
+    lid, gen = slot.get("reset_lease_id") or slot.get("lease_id"), slot.get("reset_gen") or slot.get("lease_gen")
     if last:
-        vm["last_cleanup"] = dict(attempt_id=aid, lease_id=slot.get("reset_lease_id") or slot.get("lease_id"),
-                                  lease_gen=slot.get("reset_gen") or slot.get("lease_gen"))
+        vm["last_cleanup"] = dict(attempt_id=aid, lease_id=lid, lease_gen=gen)
     if slot is not vm:
         remove_cleaned_slot(vm, slot)
     _finish_cleaned_lease_in_tx(conn, report, aid)
+    remember_completion(conn, aid, lid, gen, "cleaned")
     if releasing:
         vm.update(state="releasing", release_kind="manual")
         if slot is not vm and (last or (was_first and not vm.get("last_cleanup"))):
@@ -1454,6 +1451,33 @@ def _reconcile_pool_lease_sync(
     pl = rec.get("pool_lease")
     if not isinstance(pl, Mapping):
         return {}
+    with _lease_batch(pid, now) as (conn, batch):
+        if batch is None:
+            return {"warm_state": pl.get("warm_state") or "", "stage": pl.get("stage") or ""}
+        if pl.get("warm_state") == "busy" and pl.get("stage") == "running":
+            batch.changed, _ = _ensure_lease_owner_checked_in_tx(batch.grab, LS.ident(), now, pid=pid, owner=batch.owner)
+            if batch.grab.get("lease_frozen"):
+                return dict(warm_state="busy", stage="running", frozen_held=True)
+        out = _reconcile_slot_in_tx(conn, batch, pid, hid, iid, pl, now, rec.get("drained"), reset_release)
+    _after_lease_batch(batch, pid, hid, iid, now)
+    return out
+
+
+def _after_lease_batch(batch, pid, hid, iid, now):
+    if batch.binding is not None:
+        from .. import ephemeral as EP
+        EP.sync_pool_attempt_binding(hid, iid, clear_stale_jobs=True, **batch.binding)
+    if batch.events:
+        log_events(batch.events, now)
+    for msg in batch.notices:
+        _notify_colab_grab(*msg)
+    if batch.flush:
+        flush_pool_side_effects(pid, t=now)
+
+
+def _reconcile_slot_in_tx(conn, batch, pid, hid, iid, pl, now, drained, reset_release=None):
+    """每次按当前槽位重新匹配。邻槽退出可能刚刚改变首槽或使整机恢复单槽。"""
+    owner, grab, events = batch.owner, batch.grab, batch.events
     ws = str(pl.get("warm_state") or "")
     stage = str(pl.get("stage") or "")
     reset_err = str(pl.get("reset_error") or "").strip()
@@ -1461,125 +1485,107 @@ def _reconcile_pool_lease_sync(
     pl_lid = str(pl.get("lease_id") or "").strip()
     raw_gen = pl.get("lease_gen")
     pl_gen = int(raw_gen) if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else None
-    drained = bool(rec.get("drained") or pl.get("drained"))
+    drained = bool(drained or pl.get("drained"))
     auto_timeout = bool(pl.get("autonomous_timeout"))
     start_safe = _safe_failure(pl)
-    events: list[dict[str, Any]] = []
     out: dict[str, Any] = {"warm_state": ws, "stage": stage}
     need_flush = False
     notify_msg: tuple[str, str] | None = None
     sync_bind_args: dict[str, Any] | None = None
 
-    with DB.colab_write_tx("严格四元组 CAS 收敛 Colab 热卡租约状态") as conn:
-        row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
-        if row is None:
+    matched_entry = _matching_slot(grab, pid, hid, iid, pl)
+    if matched_entry is None:
+        if reset_release is not None and _direct_stop_matches(conn, grab, pid, hid, iid, pl_aid, pl_lid, pl_gen):
+            report = _LeaseReport(pid, owner, "", {}, grab, now, out, events)
+            if _accept_stop_receipt(conn, report, pl_aid, reset_release):
+                _record_exit(conn, pl_aid, stage, now)
+                if stage == "cleaned" and ws == "warm_idle" and not reset_release:
+                    _finish_cleaned_lease_in_tx(conn, report, pl_aid)
             return out
-        owner = str(row[1])
-        pstate, grab = _pool_grab(row)
-        if ws == "busy" and stage == "running":
-            switched, _ = _ensure_lease_owner_checked_in_tx(grab, LS.ident(), now, pid=pid, owner=owner)
-            if switched:
-                _save_grab_in_tx(conn, pid, pstate, grab, now)
-            if grab.get("lease_frozen"):
-                return dict(out, frozen_held=True)
-        matched_entry = _matching_slot(grab, pid, hid, iid, pl)
-        if matched_entry is None:
-            if reset_release is not None and _direct_stop_matches(conn, grab, pid, hid, iid, pl_aid, pl_lid, pl_gen):
-                report = _LeaseReport(pid, owner, "", {}, grab, now, out, events)
-                if _accept_stop_receipt(conn, report, pl_aid, reset_release):
-                    _record_exit(conn, pl_aid, stage, now)
-                    if stage == "cleaned" and ws == "warm_idle" and not reset_release:
-                        _finish_cleaned_lease_in_tx(conn, report, pl_aid)
-                return out
-            out["ignored_identity_mismatch"] = True
-            return out
-        sname, card = matched_entry
-        vm = grab["warm_cards"][sname]
-        report = _LeaseReport(pid, owner, sname, card, grab, now, out, events)
-        releasing = vm.get("state") == "releasing"
-        if releasing and stop_kind(vm) != "manual":
-            return out
-        if releasing and not start_safe and (stage != "cleaned" or not pl_gen or card.get("reset_gen") != pl_gen):
-            return out
-        if reset_release is not None and not _accept_stop_receipt(conn, report, pl_aid, reset_release):
-            return out
-        changed = reconcile_guard_report_in_tx(card, pl, now=now)
-        if card is not vm and "disk_block" in card and vm.get("disk_block") != card["disk_block"]:
-            vm["disk_block"] = card["disk_block"]
-            changed = True
-        _sync_attempt_paths_in_tx(conn, pl_aid, str(pl.get("work_dir") or "").strip(), str(pl.get("jobs_name") or "").strip())
-        # Agent 自主超时触发的受控下一代迁移（busy/start_pending/reconcile_hold + autonomous_timeout + pl_gen == card_gen + 1）
-        if auto_timeout and pl_aid and pl_gen == int(card.get("execution_gen") or card.get("lease_gen") or 0) + 1:
-            _accept_autonomous_timeout_in_tx(conn, report, pl_aid, pl_lid)
-            changed |= bool(out.get("autonomous_timeout_reconciled"))
+        out["ignored_identity_mismatch"] = True
+        return out
+    sname, card = matched_entry
+    vm = grab["warm_cards"][sname]
+    report = _LeaseReport(pid, owner, sname, card, grab, now, out, events)
+    releasing = vm.get("state") == "releasing"
+    if releasing and stop_kind(vm) != "manual":
+        return out
+    if releasing and not start_safe and (stage != "cleaned" or not pl_gen or card.get("reset_gen") != pl_gen):
+        return out
+    if reset_release is not None and not _accept_stop_receipt(conn, report, pl_aid, reset_release):
+        return out
+    replay = cleaned_slot_replay(conn, pid, hid, iid, card, pl)
+    changed = reconcile_guard_report_in_tx(card, pl, now=now, slot_replay=replay)
+    if card is not vm and "disk_block" in card and vm.get("disk_block") != card["disk_block"]:
+        vm["disk_block"] = card["disk_block"]
+        changed = True
+    _sync_attempt_paths_in_tx(conn, pl_aid, str(pl.get("work_dir") or "").strip(), str(pl.get("jobs_name") or "").strip())
+    # Agent 自主超时触发的受控下一代迁移（busy/start_pending/reconcile_hold + autonomous_timeout + pl_gen == card_gen + 1）
+    if auto_timeout and pl_aid and pl_gen == int(card.get("execution_gen") or card.get("lease_gen") or 0) + 1:
+        _accept_autonomous_timeout_in_tx(conn, report, pl_aid, pl_lid)
+        changed |= bool(out.get("autonomous_timeout_reconciled"))
 
-        if not start_safe and card.get("state") == "resetting" and cancel_unsent_append(conn, vm, now):
-            changed = True
-            if not vm.get("slot_states"):
-                card = vm
-                report = _LeaseReport(pid, owner, sname, card, grab, now, out, events)
-        _record_exit(conn, pl_aid, stage, now)
-        if not releasing and stage in ("exited", "sync_failed"):
-            changed |= hold_expired_result(card, now=now)
-        isolated = (not grab.get("lease_frozen") and not vm.get("identity_conflict") and not vm.get("missing_count")
-                    and _isolated_cleanup(card, vm, pl))
-        shared_cleanup, result_held, can_clean, late_cleanup = _cleanup_flags(card, vm, stage, ws, drained, now, isolated)
-        if changed or late_cleanup:
-            record_stage(conn, card, now)
+    if not start_safe and card.get("state") == "resetting" and cancel_unsent_append(conn, vm, now):
+        changed = True
+        if not vm.get("slot_states"):
+            card = vm
+            report = _LeaseReport(pid, owner, sname, card, grab, now, out, events)
+    _record_exit(conn, pl_aid, stage, now)
+    if not releasing and stage in ("exited", "sync_failed"):
+        changed |= hold_expired_result(card, now=now)
+    isolated = (not grab.get("lease_frozen") and not vm.get("identity_conflict") and not vm.get("missing_count")
+                and _isolated_cleanup(card, vm, pl))
+    shared_cleanup, result_held, can_clean, late_cleanup = _cleanup_flags(card, vm, stage, ws, drained, now, isolated)
+    if changed or late_cleanup:
+        record_stage(conn, card, now)
 
-        if isolated and late_cleanup:
-            vm["rescue_owner"] = card["submitted_by"]
-            card["result_state"] = "isolated"
-            need_flush, sync_bind_args = _clean_vm_slot(conn, report, vm, pl_aid, False)
+    if isolated and late_cleanup:
+        vm["rescue_owner"] = card["submitted_by"]
+        card["result_state"] = "isolated"
+        need_flush, sync_bind_args = _clean_vm_slot(conn, report, vm, pl_aid, False)
+        changed = True
+    elif start_safe or (ws in ("start_failed", "start_uncertain") and may_have_started(card)):
+        need_flush, notify_msg = _reconcile_start_failure_in_tx(conn, report, start_safe, pl_aid, reset_err)
+        changed |= bool(notify_msg or out.get("start_failed_reconciled"))
+    elif releasing or (stage == "cleaned" and shared_cleanup and (
+            card.get("state") == "resetting" or late_cleanup or card.get("hold_from") in ("reset_timeout", "reset_blocked"))):
+        if can_clean:
+            need_flush, sync_bind_args = _clean_vm_slot(conn, report, vm, pl_aid, releasing)
             changed = True
-        elif start_safe or (ws in ("start_failed", "start_uncertain") and may_have_started(card)):
-            need_flush, notify_msg = _reconcile_start_failure_in_tx(conn, report, start_safe, pl_aid, reset_err)
-            changed |= bool(notify_msg or out.get("start_failed_reconciled"))
-        elif releasing or (stage == "cleaned" and shared_cleanup and (
-                card.get("state") == "resetting" or late_cleanup or card.get("hold_from") in ("reset_timeout", "reset_blocked"))):
-            if can_clean:
-                need_flush, sync_bind_args = _clean_vm_slot(conn, report, vm, pl_aid, releasing)
-                changed = True
-        elif ws == "busy" and stage == "running" and card.get("state") != "busy" and confirm_running(card):
-            # 只有本代已确认运行才同步项目绑定。
-            changed = True
-            out["confirmed_running"] = True
-            if card is vm:
-                sync_bind_args = _binding_args(card)
-        elif card.get("sync_failed") or (result_held and not late_cleanup):
-            blocked, need_flush, notify_msg = _reconcile_blocked_reset(report, "sync_failed", reset_err, drained)
-            changed |= blocked
-        elif ws == "reset_blocked":
-            blocked, need_flush, notify_msg = _reconcile_blocked_reset(report, stage, reset_err, drained)
-            changed |= blocked
-        elif card is not vm:
-            out["slot_held"] = True
-        elif ws == "releasing" and drained:
-            need_flush = _reconcile_drained(conn, report, pl_aid, stage, row[8])
-            changed |= need_flush
-        elif ws == "warm_idle" and can_clean and (
-            late_cleanup or card.get("state") in ("busy", "resetting", "draining_release")
-            or (card.get("state") == "reconcile_hold" and card.get("hold_from") in ("reset_timeout", "reset_blocked"))
-        ):
-            if reset_requests_release(card):
-                _enter_releasing_in_tx(pid, owner, sname, card, grab, now, reason="收尾完成，执行已申请的释放", events=events)
-                need_flush = True
-            else:
-                _clean_vm_slot(conn, report, vm, pl_aid, False)
-            changed = True
+    elif ws == "busy" and stage == "running" and card.get("state") != "busy" and confirm_running(card):
+        # 只有本代已确认运行才同步项目绑定。
+        changed = True
+        out["confirmed_running"] = True
+        if card is vm:
+            sync_bind_args = _binding_args(card)
+    elif card.get("sync_failed") or (result_held and not late_cleanup):
+        blocked, need_flush, notify_msg = _reconcile_blocked_reset(report, "sync_failed", reset_err, drained)
+        changed |= blocked
+    elif ws == "reset_blocked":
+        blocked, need_flush, notify_msg = _reconcile_blocked_reset(report, stage, reset_err, drained)
+        changed |= blocked
+    elif card is not vm:
+        out["slot_held"] = True
+    elif ws == "releasing" and drained:
+        need_flush = _reconcile_drained(conn, report, pl_aid, stage, batch.idle_s)
+        changed |= need_flush
+    elif ws == "warm_idle" and can_clean and (
+        late_cleanup or card.get("state") in ("busy", "resetting", "draining_release")
+        or (card.get("state") == "reconcile_hold" and card.get("hold_from") in ("reset_timeout", "reset_blocked"))
+    ):
+        if reset_requests_release(card):
+            _enter_releasing_in_tx(pid, owner, sname, card, grab, now, reason="收尾完成，执行已申请的释放", events=events)
+            need_flush = True
+        else:
+            _clean_vm_slot(conn, report, vm, pl_aid, False)
+        changed = True
 
-        if changed:
-            _save_grab_in_tx(conn, pid, pstate, grab, now)
-
+    batch.changed |= changed
+    batch.flush |= need_flush
     if sync_bind_args is not None:
-        from .. import ephemeral as EP
-        EP.sync_pool_attempt_binding(hid, iid, clear_stale_jobs=True, **sync_bind_args)
-    if events:
-        log_events(events, now)
+        batch.binding = sync_bind_args
     if notify_msg:
-        _notify_colab_grab(*notify_msg)
-    if need_flush:
-        flush_pool_side_effects(pid, t=now)
+        batch.notices.append(notify_msg)
     return out
 
 

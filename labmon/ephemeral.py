@@ -33,6 +33,7 @@ from . import host_series as HS
 from . import caps as CP
 from . import colab_cli as CC
 from .colab_drive_sync import asset_categories
+from .colab_pool.slot_reap import lease_snapshot
 from .caps import is_ephemeral_agent as _is_agent_rec
 from . import deploy as DP
 from . import lease as LS
@@ -1937,7 +1938,7 @@ def sync_agent_state(
             "storage": storage,
             "artifact_dir": artifact_dir,
             "drive_sync": _norm_drive_sync(meta.get("drive_sync")) if "drive_sync" in meta else rec.get("drive_sync"),
-            "pool_lease": pool_lease,
+            "pool_lease": lease_snapshot(pool_lease),
             "data_root": data_root,
             "worker_home": worker_home,
             "local_dir": local_dir,
@@ -1950,13 +1951,10 @@ def sync_agent_state(
         _log_agent_sync(hid, pid, rec, timing, t)
         stop_confirm = ((hid, str(rec.get("instance_id") or "") or None, t)
                         if closing and _is_release_confirmed(rec) else None)
-        pool_sync_rec = dict(rec) if rec.get("colab_pool") else None
+        pool_sync_rec = dict(rec, pool_lease=pool_lease) if rec.get("colab_pool") else None
         res = {
-            "project": pid,
-            "want_stop": want_stop,
-            "closing": closing,
-            "releasing": pending,
-            "wake": timing.wake,
+            "project": pid, "want_stop": want_stop, "closing": closing,
+            "releasing": pending, "wake": timing.wake,
             "drop_usage_keys": drop_usage_keys,
         }
         if defer_pool_sync:
@@ -1965,7 +1963,9 @@ def sync_agent_state(
     if not defer_pool_sync:
         if pool_sync_rec is not None:
             from . import colabpool as CLP
-            CLP.on_ephemeral_agent_synced(pool_sync_rec, t=t)
+            result = CLP.on_ephemeral_agent_synced(pool_sync_rec, t=t)
+            if result.get("completed_slot_acks"):
+                res["completed_slot_acks"] = result["completed_slot_acks"]
         if stop_confirm is not None:
             from . import colabpool as CLP
             CLP.confirm_instance_stopped(stop_confirm[0], stop_confirm[1], t=stop_confirm[2])
