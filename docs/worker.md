@@ -312,7 +312,7 @@ worker 每轮（10 秒）现读主机容量与各任务 PSS 内存、核数、�
 | 白名单键 | 真放行行为 | 推演刻意简化口径与理由 |
 |---|---|---|
 | `needs_staging` | `pre()` 触发共享盘至本地盘的异步 `stage_bg` 拷贝并在拷贝期间拦截 | 不模拟实时磁盘拷贝进度与瞬时 I/O 失败（不可观测、离线推演不触碰真实拷贝线程） |
-| `mem_gate_transient` | 容器匿名页超 92% 时内存闸门 `gate` 暂停放行新任务 | 无法预测瞬时内存何时回落，私有长时排期不阻断（但共享清单 `take` 已同步置 `false` 与 `host_can_hold` 自洽） |
+| `mem_gate_transient` | 收不回的内存达到上限的 90% 时暂停放行，降至 85% 或以下恢复 | 无法预测瞬时内存何时回落，私有长时排期不阻断（但共享清单 `take` 已同步置 `false` 与 `host_can_hold` 自洽） |
 | `disk_gate_local_plan` | 临时盘受限或独立机工作盘低水位、超配额时 `disk_gate` 暂停放行新任务 | 无法预测恢复时刻，私有长时排期不阻断（但共享清单 `take` 已同步置 `false` 与 `host_can_hold` 自洽） |
 | `guest_short_jitter` | 借用机对方超出预留或冷却期内立刻通过 `S["owner"]` 拦卡 | `sim_snapshot` 与长时 `Worker.forecast` / `_make_room` 默认仅保留 `ka` 与 `owner_extra=g_gpus`（过滤未满 `GUEST_STUCK_S` 瞬态抖动防误标永久 `stuck`）；`shadow` / `assign_pool_holds` 显式传 `keep_owner=True` 在 `t = now` 严格按 `S["owner"]` 拦截 |
 | `anti_frag_grace` | 只向此刻可接单的首选池或同档少卡机让步。自有效等待起最多 30 秒，换候选不重计（`ANTI_FRAG_WAIT_S`） | 推演按 `host_fit_rank` 直接选当前可行主机 |
@@ -432,7 +432,7 @@ labmon undrain <主机>
 
 ## 事件
 
-任务起止/失败/中断、闸门开关、内存高压（`anon / limit ≥ 90%` 每 5 分钟折叠，OOM 立即记）、临时指令（带 `act`/`okind`/`target`/`until` 供时间线绘制）、队列等待原因切换（同因只记一个任务样本）、本地依赖拷贝/发布、作废、被挤掉、对方超预留、队列跑完与 worker 启动写入 `hosts/<主机>/events.jsonl`（启动超 4000 行截留 2000 行）；看板将非任务起止事件续存入 `labmon.db` 的 `hostlog` 表（留 30 天，等待明细约一天后压缩成区间）。
+任务起止/失败/中断、磁盘闸门开关、内存闸门关闭（同一 worker 每 5 分钟最多记一次，恢复只更新状态）、高压时内存撞限（每 5 分钟折叠，OOM 立即记）、临时指令（带 `act`/`okind`/`target`/`until` 供时间线绘制）、队列等待原因切换（同因只记一个任务样本）、本地依赖拷贝/发布、作废、被挤掉、对方超预留、队列跑完与 worker 启动写入 `hosts/<主机>/events.jsonl`（启动超 4000 行截留 2000 行）；看板将非任务起止事件续存入 `labmon.db` 的 `hostlog` 表（留 30 天，等待明细约一天后压缩成区间）。
 
 ## 接管与重启
 
