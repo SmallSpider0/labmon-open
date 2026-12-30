@@ -160,7 +160,8 @@ labmon/overview_js/help.js  问号提示与说明抽屉（按需加载 docs/intr
 labmon/types/           接口与页面的类型声明
 labmon/common.js        两页共用的时间线、提示、请求与后台采集逻辑
 labmon/serve.py         看板服务：采集、巡检与 HTTP；权限见 docs/api.md，防跨站见 docs/workbench.md
-labmon/http_views.py    按需查询、记录与分页
+labmon/http_contract.py 记录查询解析与 OpenAPI 契约
+labmon/http_views.py    按需查询与分页
 labmon/http_project_views.py  项目页、投影、明细与事件
 labmon/maintenance.py   代重跑预览、防重、结果与通知（docs/api.md）
 labmon/users.py         账号、会话、令牌、口令与权限投影（docs/api.md）

@@ -208,12 +208,14 @@ class PageAssetsTest(SmallTest):
         manifest = (C.HERE.parent / "pyproject.toml").read_text(encoding="utf-8")
         patterns = tomllib.loads(manifest)["tool"]["setuptools"]["package-data"]["labmon"]
         packaged = {p for pattern in patterns for p in C.HERE.glob(pattern)}
-        required = {*C._pages._asset_sources(), C.HERE / "types/api.d.ts", C.HERE / "types/pages.d.ts"}
+        required = {*C._pages._asset_sources(), C.HERE / "types/api.d.ts", C.HERE / "types/api.generated.d.ts", C.HERE / "types/pages.d.ts"}
         self.assertLessEqual(required, packaged)
         self.assertNotIn(C.HERE / "types/api.d.ts", C._pages._asset_sources())
+        self.assertNotIn(C.HERE / "types/api.generated.d.ts", C._pages._asset_sources())
+        required.add(C.HERE / "http_contract.py")
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w") as tar:
-            for p in packaged:
+            for p in packaged | required:
                 tar.add(p, arcname=p.relative_to(C.HERE))
 
         def git(command, *args, **kwargs):
@@ -724,6 +726,37 @@ class PageContractTest(LargeTest):
         self.assertTrue(samples["FleetView"]["servers"])
         self.check_types(root, samples)
 
+    def test_record_variants_match_declarations(self):
+        root = fixtures.isolated(self, primary=True)
+        self.enterContext(mock.patch.object(serve.S, "_notify_root", return_value=root))
+        token = fixtures.make_token("testadmin")
+        rid = records.report("testadmin", "合成报告", "示例", None, None, None, report_kind="idea")
+        records.triage_report(rid, "accepted", by="testadmin", issue=1)
+        records.log_notify("testadmin", "test", result="sent", text="示例")
+
+        def get(path):
+            code, _, raw = fixtures.memory_get(path, token)
+            self.assertEqual(code, 200)
+            return json.loads(raw)
+
+        reports = get("/records.json?view=report")
+        counts = get("/records.json?cats_only=1")
+        audit, = get("/records.json?cat=notify")["rows"]
+        report, = reports["rows"]
+        self.assertEqual(report["triage"]["issue"], 1)
+        self.assertNotIn("rows", counts)
+        setup = fixtures.add_account("testuser", "user")
+        cookie, _ = users.setup("testuser", setup, "test-pass-1234", "lan")
+        records.log_notify("testuser", "test", result="sent", text="示例")
+        headers = {"Cookie": users.COOKIE + "=" + cookie}
+        code, _, me = fixtures.memory_request("/api/me", None, headers=headers)
+        self.assertEqual(code, 200)
+        code, _, raw = fixtures.memory_request("/records.json?cat=notify", None, headers=headers)
+        self.assertEqual(code, 200)
+        receipt, = json.loads(raw)["rows"]
+        self.check_types(root, {"RecordsResp": counts, "RecordFacets": counts, "RecordList": reports,
+                                "ReportRecord": report, "NotifyRecord": audit, "NotifyReceipt": receipt, "MeResp": json.loads(me)})
+
     def test_pool_dual_views_match_declarations(self):
         """#1120：真实 pool.tick → users.view 产出的管理员、普通成员、无池三组快照必须满足 api.d.ts 契约。"""
         root = fixtures.isolated(self, primary=True, reset_overview=True)
@@ -797,7 +830,8 @@ class PageContractTest(LargeTest):
         self.check_types(root, {"PoolSeriesResp": ps_usr})
 
     def check_types(self, root, samples):
-        shutil.copyfile(C.HERE / "types/api.d.ts", root / "api.d.ts")
+        for file in ("api.d.ts", "api.generated.d.ts"):
+            shutil.copyfile(C.HERE / "types" / file, root / file)
         lines = ['import type * as Api from "./api";']
         for name, data in samples.items():
             lines.append(f"const sample{name} = {json.dumps(data, ensure_ascii=False)} as const;")

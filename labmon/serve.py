@@ -120,7 +120,7 @@ from typing import TYPE_CHECKING, Any, Iterable, Literal, NamedTuple, Protocol, 
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import host_series as HS
-from . import http_project_views, http_views
+from . import http_contract, http_project_views, http_views
 from . import agent as AG
 from . import backup as BK
 from . import borrow as B
@@ -168,7 +168,7 @@ from . import service as S
 from . import escalate as ES, push as PS
 from .config import STALE_S, normalize_max_job_min, ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, effective_group_color, effective_project_color, group_count, home_key, host_owner, host_pair, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, set_pool_member_weight, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
     stale_limit, user_hosts, STALE_PAD_S, STALE_RUNS
-from .records import (RECORD_VIEWS, REPORT_BATCH, REPORT_FIXED_LIMIT, REPORT_KINDS, REPORT_TRIAGE_STATUSES, ReportQuota, advance_reports,
+from .records import (REPORT_BATCH, REPORT_FIXED_LIMIT, REPORT_KINDS, REPORT_TRIAGE_STATUSES, ReportQuota, advance_reports,
                       events_sig, log_events, project_events_sig, project_timeline_events, records, records_sig, report, report_headers, report_summary, tell, triage_report)
 from .service import log, notify, rotate_log
 from .state import cache_flight, cached_json, file_sig, load_json, snapshot, state_dir, write_atomic
@@ -443,7 +443,7 @@ def _view_deps() -> http_views.ViewDeps:
         http_views.Series(HOST_SERIES_PATH, POOL_SERIES_PATH, POOL_QUEUE_PATH,
                           PO.POOL_QUEUE_ITEMS_MAX, PO.POOL_QUEUE_PAGE_LIMIT_MAX, HS.series_signature,
                           list_pools, PO.user_pools, U.view_host_series, U.view_pool_series, U.view_pool_queue),
-        http_views.Records(RECORD_VIEWS, records, records_sig, U.record_filter, U.event_view),
+        http_views.Records(http_contract.parse_records_query, records, records_sig, U.record_filter, U.event_view),
     )
 
 
