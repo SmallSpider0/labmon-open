@@ -61,6 +61,7 @@ need_python()
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import tomllib  # noqa: E402
+from labmon import caps as CP  # noqa: E402
 from labmon import client, config, service, state  # noqa: E402
 from labmon.records import REPORT_STALE_S, REPORT_TRIAGE_GRACE_S  # noqa: E402
 from labmon import deploy as D  # noqa: E402
@@ -506,7 +507,25 @@ def worker_start(hid: str) -> tuple[int, str]:
     return (d.get("rc", -1), (d.get("out") or "") + (d.get("err") or "")) if code == 200 else (-1, d.get("error") or f"HTTP {code or '连不上'}")
 
 
-def _start_workers(hosts: list[str], serial: bool):
+def _worker_groups(hosts: list[dict]) -> list[list[str]]:
+    """任一共享域不明时合并所有共享组，仍让明确独立的主机并行。"""
+    keys = []
+    for h in hosts:
+        home = (h.get("caps") or {}).get("home")
+        local = home[0] == "local" if home else config.is_standalone(h)
+        if local:
+            keys.append(("local", h["id"]))
+        else:
+            keys.append(("shared", CP.norm_shared_home_path(CP.shared_home_of_entry(h))))
+    unknown = ("shared", None)
+    merge = unknown in keys
+    groups: dict[tuple, list[str]] = {}
+    for h, key in zip(hosts, keys):
+        groups.setdefault(unknown if merge and key[0] == "shared" else key, []).append(h["id"])
+    return list(groups.values())
+
+
+def _start_workers(hosts: list[dict], serial: bool):
     """线程只返回本机的拉起时刻和结果。主线程按清单顺序记录、汇报。"""
     def start(hid: str) -> tuple[str, float, int, str]:
         stamp = clock()
@@ -516,11 +535,18 @@ def _start_workers(hosts: list[str], serial: bool):
             rc, text = -1, type(exc).__name__
         return hid, stamp, rc, text
 
-    if serial or len(hosts) < 2:
-        yield from map(start, hosts)
-    else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
-            yield from executor.map(start, hosts)
+    ids = [h["id"] for h in hosts]
+    groups = [ids] if serial else _worker_groups(hosts)
+    if len(groups) <= 1:
+        yield from map(start, ids)
+        return
+
+    def start_group(group: list[str]):
+        return list(map(start, group))
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+        results = {row[0]: row for rows in executor.map(start_group, groups) for row in rows}
+    yield from (results[hid] for hid in ids)
 
 
 def make_bundle(base: str | None) -> bytes:
@@ -1004,9 +1030,9 @@ def deploy(wait_min: float, *, notify: bool = True, tell_projects: list[str] | N
                     bad.append(f"{hid} 连不上、worker 没拉起（{h.get('error') or '不在内网'}）")
                     left.append(hid)
                     continue
-                targets.append(hid)
+                targets.append(h)
             if targets:
-                say(f"拉起 {'、'.join(targets)} 的 worker")
+                say(f"拉起 {'、'.join(h['id'] for h in targets)} 的 worker")
             for hid, stamp, rc, text in _start_workers(targets, serial_workers):
                 started[hid] = stamp
                 if rc:
@@ -1093,7 +1119,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--wait", type=float, default=30, help="平台操作在做时最多等几分钟（缺省 30）")
     ap.add_argument("--to", help=f"远端模式：常驻机看板的内网入口地址（缺省取 {REMOTE_FILE} 的 url；都没有就是本机模式）")
     ap.add_argument("--ca", help="远端模式：内网入口证书的 CA（缺省取 deploy.toml 的 ca）")
-    ap.add_argument("--serial-workers", action="store_true", help="逐台拉起 worker，默认最多同时拉起四台")
+    ap.add_argument("--serial-workers", action="store_true", help="全部逐台拉起 worker，默认按共享域最多并行四组")
     ap.add_argument("--allow-pending-reports", action="store_true", help="允许未分诊报告超过宽限期，仍列出编号和时长")
     ap.add_argument("--no-notify", action="store_true", help="部署验收通过后不通知活跃实验会话")
     ap.add_argument("--tell", action="append", metavar="PROJECT", help="仅通知指定活跃项目（可多次传入或用逗号分隔）")

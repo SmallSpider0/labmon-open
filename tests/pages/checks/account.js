@@ -1977,6 +1977,10 @@ function registerAccountActions(ctx) {
       return extHostDrawer("mac-1", "");
     })()`);
     clean(dExtEdit, "#1110 接入主机编辑态");
+    has(run(A, 'EXT.agentRT.upgrade_required = true; extHostDrawer("mac-1", "")'), "在线 · Agent 待升级，请更新并重启");
+    const recovered = run(A, 'EXT.agentRT.upgrade_required = false; extHostDrawer("mac-1", "")');
+    has(recovered, "当前在线");
+    ok(!recovered.includes("Agent 待升级"), "升级后应清除提示");
     ok(dExtEdit.indexOf("基本信息与连接") < dExtEdit.indexOf('class="dfold ext-key-fold"'), "编辑态基本信息与连接应置顶于安装命令折叠区之前");
     has(dExtEdit, 'class="dfold ext-key-fold" data-extkey>', "编辑态已有安装命令默认折叠");
     has(dExtEdit, 'class="dfold ext-share-fold" data-extshare>', "编辑态归属与共享成员默认折叠");

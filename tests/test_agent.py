@@ -228,6 +228,70 @@ class AgentConfigAndPermTest(LargeTest):
         self.assertIsNone(err)
 
 
+class BundleUpgradeTest(LargeTest):
+    def setUp(self):
+        d = fixtures.isolated(self, lan="on", primary=True)
+        host = CF.host_defaults(dict(id="ag-node", transport="agent", data_root=str(d)))
+        self.enterContext(mock.patch.object(AG, "active_hosts", return_value=[host]))
+        self.agent_tok, _ = AG.issue_token("ag-node", "boss")
+        self.agent = LA.LabmonAgent(["http://localhost"], "ag-node", self.agent_tok,
+                                    data_root=str(d), worker_home=str(d / "labmon"))
+
+    def test_old_agent_backoff_and_recovery(self):
+        hid = "ag-node"
+        who = AG.auth({"Authorization": "Bearer " + self.agent_tok})
+        self.enterContext(mock.patch.object(AG, "bundle", return_value={"pkg_names": ["nested/mod.py"], "sha256": "new"}))
+        self.assertEqual(fixtures.memory_request("/api/agent/bundle", self.agent_tok)[0], 426)
+        ch = AG._chan(hid)
+        with ch.cond:
+            retry = ch.upgrade.retry_at
+            cmd = AG._PendingCmd("test", "ping", {}, retry - 600, threading.Event())
+            ch.inflight["test"] = cmd
+            ch.pending.append({"cmd_id": "test", "op": "ping"})
+        AG.set_put(hid, {"sched.json": {"test": True}})
+        body = {"meta": {"worker_sha": "old"}}
+        resp, _, _ = AG.sync(hid, body, t=retry - 599, token_hash=who.token_hash)
+        self.assertNotIn("worker_bundle_sha", resp)
+        self.assertEqual(resp["commands"][0]["op"], "ping")
+        self.assertTrue(AG.ack(hid, {"cmd_id": "test", "ok": True})["matched"])
+        self.assertTrue(cmd.done.is_set())
+        self.assertTrue(resp["put"]["sched.json"]["test"])
+        self.assertIn("probe_spec", resp)
+        view = AG.host_runtime_view(hid, retry - 598)
+        self.assertTrue(view["online"] and view["upgrade_required"])
+        self.assertEqual(AG._load_state(hid)["meta"]["worker_sha"], "old")
+        reason = "Agent 待升级，请更新并重启 Agent"
+        self.assertEqual(view["upgrade_reason"], reason)
+        self.assertEqual(AG.require_current_bundle(hid, "检查"), reason)
+        with mock.patch.object(AG, "dispatch", return_value={"ok": True}) as dispatch:
+            h = AG._active_agent_host(hid)
+            self.assertEqual(AG.worker_run_out(h, "start", []), (1, reason))
+            dispatch.assert_not_called()
+            self.assertEqual(AG.worker_run_out(h, "start", [], deploy="if_missing")[0], 0)
+            self.assertEqual(dispatch.call_args.args[2]["deploy"], "if_missing")
+        self.assertEqual(AG.sync(hid, body, t=retry)[0]["worker_bundle_sha"], "new")
+        self.assertTrue(AG.host_runtime_view(hid)["upgrade_required"])
+        meta = self.agent._collect_meta()
+        self.assertIs(meta["worker_tree"], True)
+        self.assertEqual(AG.sync(hid, {"meta": meta}, token_hash=who.token_hash)[0]["worker_bundle_sha"], "new")
+        self.assertFalse(AG.host_runtime_view(hid)["upgrade_required"])
+        self.assertEqual(AG.host_runtime_view(hid)["upgrade_reason"], "")
+
+    def test_upgrade_state_bound_to_host_token(self):
+        hid = "ag-node"
+        who = AG.auth({"Authorization": "Bearer " + self.agent_tok})
+        AG.record_bundle_426(who)
+        tok, _ = AG.issue_token(hid, "boss", rotate=True)
+        self.assertFalse(AG.host_runtime_view(hid)["upgrade_required"])
+        new = AG.auth({"Authorization": "Bearer " + tok})
+        self.assertEqual(AG.record_bundle_426(new), 0)
+        AG.worker_tree_supported(who)
+        self.assertIsNone(AG.record_bundle_426(who))
+        self.assertTrue(AG.host_runtime_view(hid)["upgrade_required"])
+        AG.clear_host(hid)
+        self.assertFalse(AG.host_runtime_view(hid)["upgrade_required"])
+
+
 class AgentSecurityAndProtocolE2ETest(LargeTest):
     """临时看板 + 真实 LabmonAgent 端到端闭环：鉴权隔离、白名单防注入、长轮询控制、队列/日志/同步。"""
 

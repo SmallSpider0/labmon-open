@@ -1877,6 +1877,7 @@ class Handler(BaseHTTPRequestHandler):
     server: Server | Listener
     server_version = "labmon"
     protocol_version = "HTTP/1.1"
+    _bundle_426: tuple[str, int | None] | None = None
     timeout = KEEP_ALIVE_TIMEOUT
 
     @property
@@ -1913,6 +1914,12 @@ class Handler(BaseHTTPRequestHandler):
         super().handle_one_request()
 
     def log_message(self, fmt: str, *args: object) -> None:  # 只记出错的请求，带上回给页面的原因（请求行里没有口令与令牌：令牌只走 Authorization 头，登录走请求体）
+        if len(args) >= 2 and str(args[1]) == "426" and self._bundle_426 is not None:
+            hid, count = self._bundle_426
+            if count is not None:
+                summary = f"，已抑制 {count} 条重复请求" if count else ""
+                log(f"{self.entry} Agent {hid} GET /api/agent/bundle 426：请更新并重启 Agent{summary}")
+            return
         if len(args) >= 2 and str(args[1])[:1] in "45":
             log(f"{self.entry} {self.client_address[0]} {fmt % args}" + (f"：{self.why}" if getattr(self, "why", None) else ""))
 
@@ -3301,13 +3308,20 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, out)
 
     def _get_agent_bundle(self, who: AG.AgentIdent, path: str) -> None:
+        tree = self.headers.get("X-Labmon-Worker-Tree") == "1"
+        if tree:
+            AG.worker_tree_supported(who)
         try:
             out = AG.bundle()
-            # 旧版只复制顶层文件，还会删除原来的平铺模块。保留可运行版本。
-            if self.headers.get("X-Labmon-Worker-Tree") != "1" and any("/" in n for n in out.get("pkg_names", ())):
-                return self._json(426, {"error": "请先升级 Agent，再安装含子包的 worker"})
         except Exception as x:  # noqa: BLE001
             return self._json(503, {"error": f"打包 worker 代码失败：{x}"})
+        # 旧版只复制顶层文件，还会删除原来的平铺模块。保留可运行版本。
+        if not tree and any("/" in n for n in out.get("pkg_names", ())):
+            self._bundle_426 = (who.host_id, AG.record_bundle_426(who))
+            try:
+                return self._json(426, {"error": "请先升级 Agent，再安装含子包的 worker"})
+            finally:
+                self._bundle_426 = None
         return self._json(200, out)
 
     def _get_client(self, who: U.Ident | AG.ProviderIdent, path: str) -> None:
