@@ -2660,6 +2660,7 @@ class DiagTest(MediumTest):
         from labmon import deploy as LD, serve as SV
 
         ov = SV.Overview([], interval=3600)
+        ov.wake_gap = 0  # 本用例验证 after_round 异常隔离与停机跳过，不测普通事件节流窗口
         seen: list[tuple[int, bool]] = []
         done = threading.Event()
         calls = [0]

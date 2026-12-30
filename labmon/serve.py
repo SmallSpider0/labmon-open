@@ -293,22 +293,18 @@ def _packed_raw(packed: _Packed) -> bytes:
     return gzip.decompress(gz) if gz is not None else b""
 
 
-def _overview_cache_parts(who: U.Ident, snap_sig: tuple[int, int, int]) -> tuple[tuple, tuple]:
-    """构造 /overview.json 响应缓存的 (稳定逻辑键, 易变版本签名)：覆盖所有影响 users.view(who, live_snapshot()) 的状态文件与权限维度。"""
-    sd = state_dir()
-    hf = hosts_file()
+def _overview_cache_parts(who: U.Ident, snap_sig: tuple[int, int, int], projects: tuple = ()) -> tuple[tuple, http_views.OverviewVersion]:
+    """完整版本用于直接命中，授权与快照单独复核，覆盖个人旧文件、临时实例、成员、拼卡和租约。"""
+    sd, hf = state_dir(), hosts_file()
     lkey = (str(sd), str(hf), who.name, who.role, who.lang, who.view_scope)
     pools = CLP.viewer_pools_sig(who)
-    ver = (
-        who.lang,
-        snap_sig,
-        AN.cache_sig(snap_sig=snap_sig),
-        *_perm_sig(hf, who=who, include_queue=True, pools=pools),
-        EP.colab_sig(who.name, pools=pools),
-        file_sig(LS._file()),
-        events_sig(),
-    )
-    return lkey, ver
+    colab = EP.colab_sig(who.name, pools=pools)
+    # 个人旧文件、临时机归属影响可见性。余额、指标及事件代次仅供展示片段复核。
+    legacy = colab[1][2:] if colab[0] in ("pool", "hosts") else colab
+    pool_scope, providers = U.overview_pool_scope(who)
+    scope = (who.lang, snap_sig, projects, AN.cache_sig(snap_sig=snap_sig), legacy, pool_scope, LS.view())
+    perm = _perm_sig(hf, who=who, pools=pools)
+    return lkey, http_views.OverviewVersion(scope, perm, pools, (colab, providers), events_sig(), file_sig(LS._file()), DB.usage_rev())
 
 
 def _vis_cache_parts(who: U.Ident, snap_sig: tuple[int, int, int] | None = None) -> tuple[tuple, tuple]:
@@ -358,18 +354,26 @@ def _recheck_viewer(cur: U.Ident, need: _Scope | None, admin: bool) -> U.Ident:
 def _ver_cache_load(
     cache: OrderedDict[tuple, tuple[tuple, _V]], limit: int, who: U.Ident,
     parts_fn: Callable[[U.Ident], tuple[tuple, tuple] | None], build_fn: Callable[[U.Ident], _V | None],
-    *, need: _Scope | None = None, admin: bool = False,
+    *, need: _Scope | None = None, admin: bool = False, refresh: Callable[[U.Ident, _V], _V] | None = None,
 ) -> tuple[_V | None, U.Ident]:
-    """同身份同键只构建一份，等待不计重试。写回前核对完整版本，凭据变化立即复核。
-    第三次仍有变化时不写缓存，仅权限或可见性变化拒绝返回。"""
+    """同身份同键只构建一份，等待不计重试。总览只允许展示版本漂移，按起始版本写回。
+    第三次仍有权限或可见性变化时拒绝返回，其他接口保留原有版本复核。"""
     cur = who
     attempt = 0
     while True:
         identity = U.perm_sig(cur)
+        if refresh and cur.authenticated:
+            cur = _recheck_viewer(cur, need, admin)
         parts = parts_fn(cur)
         if parts is None:
             return None, cur
         key, ver = parts
+        if refresh and U.perm_sig(cur) != identity:
+            cur = _recheck_viewer(cur, need, admin)
+            attempt += 1
+            if attempt >= 3:
+                raise U.Denied(503, "权限或配置正在并发变更，请稍后重试")
+            continue
         lkey = (*key, cur.name, cur.role, cur.lang, cur.view_scope, cur.scopes)
         packed = _ver_cache_get(cache, lkey, ver)
         if packed is not None:
@@ -382,11 +386,24 @@ def _ver_cache_load(
             packed = _ver_cache_get(cache, lkey, ver)
             if packed is not None:
                 return packed, cur
-            perm_before = _perm_sig(who=cur)
-            packed = build_fn(cur)
+            ov = ver if isinstance(ver, http_views.OverviewVersion) else None
+            perm_before = ov.permission if ov else _perm_sig(who=cur)
+            previous = None
+            if ov:
+                with _RESP_CACHE_LOCK:
+                    previous = cache.get(lkey)
+            if refresh and previous and ov and ov.can_refresh(previous[0]):
+                packed = refresh(cur, previous[1])
+            else:
+                packed = build_fn(cur)
             if packed is None:
                 return None, cur
-            if parts_fn(cur) == parts:
+            after = parts_fn(cur)
+            # 展示代次在构建期间推进，只写入开始时的版本。下一请求按新代次刷新片段，不能把旧字节标为新版本。
+            same_key = after is not None and after[0] == key
+            current = after[1] if after and same_key else ()
+            valid = not ov or U.perm_sig(cur) == identity
+            if valid and (after == parts or (ov and ov.can_publish(current))):
                 _ver_cache_put(cache, lkey, ver, packed, limit)
                 return packed, cur
             perm_after = _perm_sig(who=cur)
@@ -394,7 +411,7 @@ def _ver_cache_load(
                 cur = _recheck_viewer(cur, need, admin)
             attempt += 1
             if attempt == 3:
-                if perm_after != perm_before:
+                if perm_after != perm_before or (ov and (not valid or not ov.same_scope(current))):
                     raise U.Denied(503, "权限或配置正在并发变更，请稍后重试")
                 return packed, cur
 
@@ -407,16 +424,17 @@ def _overview_packed_with_ident(who: U.Ident, overview: Overview | None = None, 
         snap_sig = file_sig(f)
         if snap_sig is None:
             return None
-        key, ver = _overview_cache_parts(u, snap_sig)
         # 归档文件先落盘，sync 随后才更新采集列表。两者之间生成的响应不能在恢复后继续命中。
         ids = tuple(p.id for p in overview.projects) if overview is not None else None
-        return key, (*ver, ids, overview.deleted if overview is not None else None)
+        return _overview_cache_parts(u, snap_sig, (ids, overview.deleted if overview is not None else None))
 
-    def _build(u: U.Ident) -> _Packed:
-        raw = json.dumps(U.view(u, live_snapshot(overview), lite=True), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    def _build(u: U.Ident, previous: _Packed | None = None) -> _Packed:
+        snap = live_snapshot(overview)
+        view = U.view(u, snap, lite=True) if previous is None else U.overview_live(u, snap, json.loads(_packed_raw(previous)), refresh=True)
+        raw = json.dumps(view, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         return _storage_response(u, raw)
 
-    return _ver_cache_load(_OVERVIEW_CACHE, _OVERVIEW_CACHE_MAX, who, _parts, _build, need=need, admin=admin)
+    return _ver_cache_load(_OVERVIEW_CACHE, _OVERVIEW_CACHE_MAX, who, _parts, _build, need=need, admin=admin, refresh=_build)
 
 
 def _overview_packed(who: U.Ident, overview: Overview | None = None, *, need: _Scope = "read", admin: bool = False) -> _Packed | None:
@@ -682,8 +700,10 @@ class _Collector:
     TIMEOUT = COLLECT_HTTP_TIMEOUT
 
     interval: int
+    wake_gap = 0
 
     def __init__(self) -> None:
+        self._urgent = False
         self.wake = threading.Event()
         self.cond = threading.Condition()
         self.progress = _CollectionProgress()
@@ -750,6 +770,7 @@ class _Collector:
                 if self.stop:
                     self.alive = False
                     return
+                self._urgent = False
                 self.started += 1
                 self.woken = self.wake.is_set()
                 if self.woken:
@@ -776,13 +797,34 @@ class _Collector:
                     self.alive = False
                     return
             self.after_round()
-            self.wake.wait(self.interval)
+            self._wait_next()
+
+    def _wait_next(self) -> None:
+        # 普通事件合并到固定截止点，持续写入不能把下一轮无限推迟。主动采集、配置变更和停服可打断等待。
+        gap = min(self.wake_gap, self.interval)
+        deadline = monotonic() + gap
+        role = self._wake_role() if gap else None
+        if self.wake.wait(self.interval) and gap and role == self._wake_role():
+            with self.cond:
+                self.cond.wait_for(lambda: self.stop or self._urgent, remaining(deadline, gap))
+
+    @staticmethod
+    def _wake_role() -> bool | None:
+        # 租约读取错误由采集轮次记录，不能让等待中的线程退出。
+        with suppress(OSError, ValueError, AttributeError):
+            return LS.flag()
+        return None
+
+    def _wake_now(self) -> None:
+        self._urgent = True
+        self.wake.set()
+        self.cond.notify_all()
 
     def wake_dirty(self) -> None:
         """配置或状态已变更：记下变更发生时的轮次并唤醒后台立即采一轮，供前端非 fresh /collect 复用该轮而不再触发第二轮。"""
         with self.cond:
             self._dirty_after = self.started
-            self.wake.set()
+            self._wake_now()
 
     def _target_run(self, fresh: bool) -> int:
         """持 cond 选轮并唤醒。返回已完成轮号表示命中缓存，配置变更后至少等变更之后开始的一轮。"""
@@ -790,7 +832,7 @@ class _Collector:
             return self.runs
         target = (self.started if fresh else max(self.runs, self._dirty_after)) + 1
         if self.started < target:
-            self.wake.set()
+            self._wake_now()
         return target
 
     def collect_now(self, timeout: float | None = None, fresh: bool = False) -> str | None:
@@ -1116,6 +1158,8 @@ def _project_alert_summary(alerts: list[dict]) -> dict:
 class Overview(_Collector):
     """全局调度页：一个线程定时读各在用主机的 worker 状态。"""
 
+    wake_gap = MIN_GAP
+
     def __init__(self, projects: list[Project], interval: int = 60) -> None:
         super().__init__()
         self.projects = projects
@@ -1236,7 +1280,9 @@ class Overview(_Collector):
                 log("定时公告推送未完成，请检查公告文件和主备状态")
             trouble("工作台", None)
         except SO.Superseded:
-            self.wake_dirty()
+            with self.cond:
+                self._dirty_after = self.started
+                self.wake.set()
             return "已有更新的工作台快照，已安排重新采集"
         except Exception:  # noqa: BLE001 — 服务不因一次采集出错退出
             trouble("工作台", traceback.format_exc())
@@ -1624,7 +1670,7 @@ class Server(_BoardHTTPServer):
             p.offline = self.offline
         self.overview = Overview(list(projects))
         self.overview.offline = self.offline
-        self.overview.sync = self.sync
+        self.overview.sync = lambda: self.sync(background=True)
         FO.set_wake_hook(self.overview.wake.set)
         self.fleet = Fleet()
         self.held: set[str] = set()          # 登记了、因归档没在采集的项目（启动时跳过的、运行中摘下的）；恢复后 sync 加回
@@ -1669,7 +1715,7 @@ class Server(_BoardHTTPServer):
             FG.clear_grab_wake_hook(grab_sched.wake.set)
         super().shutdown()
 
-    def sync(self) -> list[str]:
+    def sync(self, *, background: bool = False) -> list[str]:
         """按登记与 projects.json 对齐看板服务里的项目（#97、#161）：启动时调一次加载全部，之后每轮全局采集前调（命令行推的、恢复的最迟一轮加上），
         页面上点的、经接口推上来的当场调。已归档的停掉采集线程、从项目表与工作台的列表拿掉（记在 held）；登记了、没归档、还没在采集的建 Project、起线程
         （摘下时那一轮没做完的接着用原来的线程）。配置加载不了的只跳过它、记一条，配置文件改了再试。返回做了什么（也记进服务日志）。"""
@@ -1686,7 +1732,7 @@ class Server(_BoardHTTPServer):
                 self.leaving[p.id] = p
                 self.projects = {k: v for k, v in self.projects.items() if k != p.id}
                 msgs.append(f"{p.id}：已归档，停止采集")
-            for pid in PJ.registered():
+            for pid in PJ.registered(background=background):
                 if pid in self.projects:
                     continue
                 if pid in gone:
@@ -4504,8 +4550,14 @@ class Handler(BaseHTTPRequestHandler):
         return running, DI.client_status(self.headers.get(CLIENT_HEADER), running, self.board.min_client_commit)
 
     def _api_colab_provider_heartbeat(self, act: str, body: dict, who: AG.ProviderIdent) -> None:
+        prior = DB.colab_queue_sig()
+        status = AG.provider_status(who.pool_id)
         res = CLP.handle_provider_heartbeat(who.pool_id, body, provider_id=who.provider_id)
-        self.board.overview.wake.set()
+        # 账本和指标由请求实时投影。重复、迟到及稳定心跳无需启动整轮跨主机采集。
+        tick = res.get("tick") or {}
+        if (not res.get("duplicate_sample") and not res.get("stale_sample") and
+                (prior != DB.colab_queue_sig() or bool(status["online"] and status["reconciled"]) != bool(tick.get("provider_online")))):
+            self.board.overview.wake.set()
         running, status = self._client_version()
         return self._json(200, {**res, "commit": running, "client_status": status})
 

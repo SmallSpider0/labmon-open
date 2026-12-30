@@ -1,6 +1,8 @@
 """看板侧跨主机资源与时长历史。worker 下发与托管池准入共用增量索引和水印。"""
 from __future__ import annotations
 
+from collections import OrderedDict
+from copy import deepcopy
 from functools import lru_cache
 import heapq
 from typing import TYPE_CHECKING, Iterable, Iterator
@@ -106,6 +108,8 @@ def _hist_prune(idx: _HistIndex, cut: float, t: float) -> None:
                     bucket[key] = keep
                 else:
                     del bucket[key]
+    if pairs:
+        meta["pruned_cut"] = cut
     _hist_flat(idx, pairs)
 
 
@@ -115,7 +119,37 @@ def _hist_stream(flat: _HistFlat, src: str) -> Iterator[tuple[float, str, int, _
         yield nt, src, rid, key
 
 
+# 同一目标只保留最近一次选择。窗口前移到最早一行的结束时刻（含）前，入选集合不变。
+_PICKS: OrderedDict[tuple, tuple[tuple, float, float, list[tuple[str, dict]]]] = OrderedDict()
+
+
 def _hist_pick(hid: str, target_pids: set[str], t: float) -> list[tuple[str, dict]]:
+    key = hid, frozenset(target_pids)
+    ver = DB.usage_sig(), HIST_SHARED_MAX, RATIO_N, USAGE_KEEP_S
+    cut = t - USAGE_KEEP_S
+    with DB.USAGE_INDEX_LOCK:
+        hit = _PICKS.get(key)
+        if hit and hit[0] == ver and hit[1] <= cut <= hit[2]:
+            _PICKS.move_to_end(key)
+        else:
+            hit = None
+    if hit:
+        picked = hit[3]
+    else:
+        picked = _pick_rows(hid, target_pids, t)
+        if DB.usage_sig() == ver[0]:
+            last = (picked[-1][1].get("t") or 0) if picked else float("inf")
+            with DB.USAGE_INDEX_LOCK:
+                _PICKS[key] = ver, cut, last, picked
+                _PICKS.move_to_end(key)
+                while len(_PICKS) > 64:
+                    _PICKS.popitem(last=False)
+    # usage 是 JSON，只有容器字段需要深拷贝。
+    return [(src, {k: deepcopy(v) if isinstance(v, (dict, list)) else v for k, v in row.items()})
+            for src, row in picked]
+
+
+def _pick_rows(hid: str, target_pids: set[str], t: float) -> list[tuple[str, dict]]:
     """独立机 hid 要转送的历史行 [(来源主机, 用量行)]，从新到旧：别的主机上 target_pids 的、30 天内的，每类最近 RATIO_N 条，合计最多 HIST_SHARED_MAX 条。
     各来源的 flat 按（结束时刻从新到旧、主机名、行 id）归并着走，挑够就停，只取回被选中的那几行（store.usage_rows_by_id）；
     挑法与逐行全扫一致（一行能进某类的最近 RATIO_N 条，必在它那台的该类最近 RATIO_N 条里）。取回时行已被删（替换、修剪）就重建索引再挑一次。"""
@@ -125,6 +159,11 @@ def _hist_pick(hid: str, target_pids: set[str], t: float) -> list[tuple[str, dic
             idx: _HistIndex | None = DB.usage_index("hist", lambda: ({}, {}, {}), _hist_add, any_keys=HIST_ROW_KEYS)
             if idx is None:
                 return []
+            if cut < idx[2].get("pruned_cut", cut):  # 回放旧快照时，前一次裁掉的类可能重新落入窗口
+                DB.usage_index_drop("hist")
+                idx = DB.usage_index("hist", lambda: ({}, {}, {}), _hist_add, any_keys=HIST_ROW_KEYS)
+                if idx is None:
+                    return []
             _hist_prune(idx, cut, t)
             flat = idx[1]
             streams = [_hist_stream(flat[(src, p)], src) for src, p in sorted(flat, key=lambda k: (k[0], k[1] or ""))
@@ -140,6 +179,8 @@ def _hist_pick(hid: str, target_pids: set[str], t: float) -> list[tuple[str, dic
                 chosen.append((nt, src, rid))
                 if len(chosen) >= HIST_SHARED_MAX:
                     break
+        if not chosen:
+            return []
         got = DB.usage_rows_by_id(rid for _, _, rid in chosen)
         if all(rid in got and -(got[rid][1].get("t") or 0) == nt for nt, _, rid in chosen):
             return [got[rid] for _, _, rid in chosen]

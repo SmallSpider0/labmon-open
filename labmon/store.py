@@ -2235,7 +2235,11 @@ def usage_rev() -> CacheSignature:
 def usage_sig() -> CacheSignature:
     """usage 的轻量单调版本签名（唯一实现），供 disk._view_sig 与 ephemeral.colab_sig 缓存失效。"""
     migrate_usage()
-    return (str(state_dir()),) + _table_gen("usage")
+    path = db_path()
+    if not _readable_db(path):
+        return (str(state_dir()), str(path), 0)
+    with _read_conn(path) as conn:
+        return (str(state_dir()), *(db_ident(conn) or (str(path),)), *_get_gens(conn, ("usage",)))
 
 
 def project_events_sig(pid: str, hosts: Sequence[str], *, include_usage: bool = False) -> tuple[Any, ...]:
@@ -3803,7 +3807,7 @@ def query_usage(
     return out
 
 
-_UIDX: dict[str, tuple[CacheSignature, int, object]] = {}          # usage_index：索引名 → ((库路径, inode, usage_del 代号), 已读到的最大 id, 调用方的索引对象)
+_UIDX: dict[str, tuple[CacheSignature, int, object]] = {}          # usage_index：索引名 → ((库身份, usage_del 代号), 已读到的最大 id, 调用方的索引对象)
 USAGE_INDEX_LOCK = threading.RLock()    # 读 usage_index 返回的索引对象时持着它：下一次增量会原地改同一个对象
 
 
@@ -3818,15 +3822,11 @@ def usage_index(name: str, new: Callable[[], _Index], add: Callable[[_Index, lis
     migrate_usage()
     path = db_path()
     with USAGE_INDEX_LOCK:
-        try:
-            ino = os.stat(path).st_ino
-        except OSError:
+        if not _readable_db(path):
             _UIDX.pop(name, None)
             return None
-        if not _readable_db(path):
-            return None
         with _read_conn(path) as conn:
-            ver = (str(path), ino) + _get_gens(conn, ("usage_del",))
+            ver = (db_ident(conn) or (str(path),)) + _get_gens(conn, ("usage_del",))
             hit = _UIDX.get(name)
             if hit is not None and hit[0] == ver:
                 last, idx = hit[1], cast(_Index, hit[2])
