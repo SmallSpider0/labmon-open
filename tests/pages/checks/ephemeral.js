@@ -2946,6 +2946,90 @@ module.exports = function register(ctx) {
     has(multiHtml, "档位冷却中", "全可用档位冷却时倒计时标签应显示「档位冷却中」");
     has(multiHtml, 'data-cgrab-kind="tier"', "档位冷却倒计时应透出 data-cgrab-kind=tier");
     has(multiHtml, "data-cgrab-wait", "有活跃待抢任务的档位冷却倒计时仍应挂 data-cgrab-wait 到期补读");
+    has(multiHtml, `data-cgrab-cd="${now + 30}" data-cgrab-lbl="A100" data-cgrab-kind="cool_item" data-cgrab-wait>A100（剩 30 秒）</span>`,
+      "档位冷却各档位应挂载实时倒计时节点且去掉多余的解除时刻");
+    has(multiHtml, `data-cgrab-cd="${now + 45}" data-cgrab-lbl="L4" data-cgrab-kind="cool_item" data-cgrab-wait>L4（剩 45 秒）</span>`,
+      "多档位冷却应各自独立倒计时");
+    ok(!multiHtml.includes("解除）") && !multiHtml.includes("解除)") && !/（\d{2}:\d{2}）/.test(multiHtml),
+      "档位冷却与同面板头部倒计时不应展示多余的绝对时刻尾巴：" + multiHtml);
+    ok(run(C, `colabGrabCountdownText("A100", ${now}, ${now}, "cool_item")`) === "A100（冷却结束）",
+      "档位冷却归零应显示自然结束文案「A100（冷却结束）」");
+    ok(run(C, `colabGrabCountdownText("A100", ${now + 16}, ${now}, "cool_item")`) === "A100（剩 16 秒）",
+      "档位冷却剩余秒数不应含解除时刻");
+    {
+      const enColab = JSON.parse(require("fs").readFileSync(path.join(__dirname, "../../../labmon/locales/en/colab.json"), "utf8"));
+      ok(enColab.cd_fmt === "{label}: {rem}" && !enColab.cd_fmt.includes("{at}"), "英文 cd_fmt 不应含绝对时刻尾巴");
+      ok(enColab.gp_cool_item === "{tier} ({rem} left)" && !enColab.gp_cool_item.includes("clears"), "英文 gp_cool_item 不应含 clears 时刻尾巴");
+      ok(enColab.gp_cool_item_done === "{tier} (cooldown ended)", "英文 gp_cool_item_done 应清晰自然");
+      const CEn = mkCtx(ovSrc, snap, {hash: "#/colab", filename: "overview.js", me: {...bossMe, lang: "en", resolved_lang: "en"}});
+      const enHtml = run(CEn, `colabGrabProgressSec({pool_id:"colab:boss", provider_online:true,
+        grab_progress:{active:true, next_check_at:${now + 30}, tier_cool:{"A100:std":${now + 16}},
+          targets:[{accel:"A100"}], tasks:[{id:"t1",status:"waiting",try_count:1,targets:[{accel:"A100"}]}]}}, ${now})`);
+      has(enHtml, "A100 (16s left)", "英文档位冷却应去掉 clears 时刻");
+      ok(!enHtml.includes("clears") && !/\(\d{2}:\d{2}\)/.test(enHtml), "英文面板倒计时不应含多余绝对时刻尾巴：" + enHtml);
+      ok(run(CEn, `colabGrabCountdownText("A100", ${now}, ${now}, "cool_item")`) === "A100 (cooldown ended)", "英文档位冷却归零应显示自然结束文案");
+    }
+    {
+      // 模拟在线实时推进、独立归零、后台暂停、切回刷新、全部归零停表及切路由清理监听
+      let tSec = 0, tickFn = null, cleared = 0, visAdds = 0, visRems = 0;
+      const visHandlers = new Set();
+      const mkCdEl = (at, lbl, kind, wait = false) => ({
+        textContent: "",
+        getAttribute: k => k === "data-cgrab-cd" ? String(at) : k === "data-cgrab-lbl" ? lbl : k === "data-cgrab-kind" ? kind : null,
+        hasAttribute: k => k === "data-cgrab-wait" ? wait : false,
+      });
+      const CT = mkCtx(ovSrc, snap, {hash: "#/colab", filename: "overview.js", me: bossMe});
+      CT.Date = class extends Date { static now() { return (10000 + tSec) * 1000; } };
+      CT.setInterval = fn => { tickFn = fn; return 42; };
+      CT.clearInterval = id => { if (id === 42) { cleared++; tickFn = null; } };
+      const origAdd = CT.document.addEventListener.bind(CT.document);
+      const origRem = CT.document.removeEventListener.bind(CT.document);
+      CT.document.addEventListener = (type, fn, opts) => { if (type === "visibilitychange") { visAdds++; visHandlers.add(fn); } return origAdd(type, fn, opts); };
+      CT.document.removeEventListener = (type, fn, opts) => { if (type === "visibilitychange") { visRems++; visHandlers.delete(fn); } return origRem(type, fn, opts); };
+      const elA = mkCdEl(10016, "A100", "cool_item", false);
+      const elL = mkCdEl(10020, "L4", "cool_item", false);
+      let cdEls = [elA, elL];
+      CT.document.querySelector = sel => sel === "[data-cgrab-cd]" ? (cdEls[0] || null) : null;
+      CT.document.querySelectorAll = sel => sel === "[data-cgrab-cd]" ? cdEls : [];
+      // 离线静态快照下不启动定时器
+      {
+        const COff = mkCtx(ovSrc, snap, {hash: "#/colab", protocol: "file:", filename: "overview.js", me: bossMe});
+        let offInterval = 0, offVis = 0;
+        COff.setInterval = () => { offInterval++; return 99; };
+        const offAdd = COff.document.addEventListener.bind(COff.document);
+        COff.document.addEventListener = (type, fn, opts) => { if (type === "visibilitychange") offVis++; return offAdd(type, fn, opts); };
+        COff.document.querySelector = sel => sel === "[data-cgrab-cd]" ? elA : null;
+        COff.document.querySelectorAll = sel => sel === "[data-cgrab-cd]" ? [elA] : [];
+        run(COff, "colabGrabClockSync()");
+        ok(run(COff, "COLAB_GRAB_CLOCK === null") && offInterval === 0 && offVis === 0, "离线快照不应启动倒计时定时器或挂监听");
+      }
+      // 在线启动后立即对齐首帧，推进秒数真实递减，单档归零先切换文案
+      run(CT, "colabGrabClockSync()");
+      ok(elA.textContent === "A100（剩 16 秒）" && elL.textContent === "L4（剩 20 秒）", "启动时应立即按当前时间刷新倒计时：" + elA.textContent + " / " + elL.textContent);
+      ok(run(CT, "COLAB_GRAB_CLOCK === 42") && visAdds === 1, "在线存在活跃倒计时节点时应启动定时器与可见性监听");
+      tSec = 1; tickFn();
+      ok(elA.textContent === "A100（剩 15 秒）" && elL.textContent === "L4（剩 19 秒）", "推进 1 秒后秒数应真实递减");
+      // 标签页隐藏暂停定时器，切回可见立即对齐当前时间并恢复
+      CT.document.hidden = true;
+      for (const fn of [...visHandlers]) fn();
+      ok(run(CT, "COLAB_GRAB_CLOCK === null") && cleared === 1, "标签页隐藏时应暂停定时器");
+      tSec = 16;
+      CT.document.hidden = false;
+      for (const fn of [...visHandlers]) fn();
+      ok(elA.textContent === "A100（冷却结束）" && elL.textContent === "L4（剩 4 秒）", "切回可见应立即刷新：A100 归零、L4 剩 4 秒");
+      ok(run(CT, "COLAB_GRAB_CLOCK === 42"), "仍有未归零节点时应恢复定时器");
+      // 全部归零且无 data-cgrab-wait 时自动停表并移除监听
+      tSec = 20; tickFn();
+      ok(elA.textContent === "A100（冷却结束）" && elL.textContent === "L4（冷却结束）", "L4 归零后应切换自然结束文案");
+      ok(run(CT, "COLAB_GRAB_CLOCK === null && COLAB_GRAB_CLOCK_VIS === null") && visRems === 1, "全部归零且无需补读时应停止定时器并移除监听");
+      // 切路由清理定时器与监听
+      cdEls = [mkCdEl(10060, "A100", "cool_item", false)];
+      run(CT, "colabGrabClockSync()");
+      ok(run(CT, "COLAB_GRAB_CLOCK === 42 && COLAB_GRAB_CLOCK_VIS !== null"), "新节点出现后应重新挂定时器与监听");
+      CT.location.hash = "#/hosts";
+      tickFn();
+      ok(run(CT, "COLAB_GRAB_CLOCK === null && COLAB_GRAB_CLOCK_VIS === null") && visRems === 2, "切出 colab 路由时应清理定时器与可见性监听");
+    }
     const idleCoolHtml = run(C, `colabGrabProgressSec({pool_id:"colab:boss", provider_online:true,
       grab_progress:{active:true, ineligible_tiers:{"T4:std":true}, tier_cool:{"L4:std":${now + 30}},
         targets:[{accel:"L4"},{accel:"A100"},{accel:"T4"}], tasks:[]}}, ${now})`);

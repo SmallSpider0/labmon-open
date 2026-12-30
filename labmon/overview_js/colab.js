@@ -38,6 +38,8 @@ const COLAB_MANUAL_STOPPING = {}; // manualKey -> 手工实例停止在途（sen
 let COLAB_MANUAL_STOP_ASK = null; // 当前展开内联二次确认的手工实例 key
 /** @type {any} */
 let COLAB_GRAB_CLOCK = null;
+/** @type {(() => void) | null} */
+let COLAB_GRAB_CLOCK_VIS = null;
 /** 零池双路径引导卡当前展开的角色（null=默认收起，"member"|"owner"=展开对应分步骤清单）。 @type {"member" | "owner" | null} */
 let COLAB_GUIDE_ROLE = null;
 /** 就地 Google 邮箱微表单状态（供零池引导卡与池内成员清单共用，退登/切号随 colabClearSensitive 清空）。 @type {{editingKey: string | null, drafts: Record<string, string>, touched: Record<string, boolean>}} */
@@ -843,13 +845,17 @@ function colabGrabCountdownStr(sec) {
  */
 function colabGrabCountdownText(label, targetAt, now, kind = "") {
   const rem = Math.max(0, Math.round(targetAt - now));
+  if (kind === "cool_item") {
+    if (rem <= 0) return t("colab.gp_cool_item_done", {tier: label});
+    return t("colab.gp_cool_item", {tier: label, rem: colabGrabCountdownStr(rem)});
+  }
   if (rem <= 0) {
     if (kind === "rescue" || label === t("colab.cd_lbl_rescue") || label === "剩余抢救") return t("colab.cd_rescue_expired");
     if (kind === "wait" || label === t("colab.cd_lbl_retry") || label === "下次试抢") return t("colab.cd_retry_soon");
     if (kind === "probe" || label === t("colab.cd_lbl_probe") || label === "下次探测") return t("colab.cd_probe_due");
     return t("colab.cd_cool_done");
   }
-  return t("colab.cd_fmt", {label, rem: colabGrabCountdownStr(rem), at: tsHM(targetAt)});
+  return t("colab.cd_fmt", {label, rem: colabGrabCountdownStr(rem)});
 }
 
 /**
@@ -1263,34 +1269,58 @@ function colabGrabNextInfo(gp, now, pool = null) {
 }
 
 const colabGrabFollow = grabFollowClock();
+function colabGrabClockClearTimer() {
+  if (COLAB_GRAB_CLOCK) { clearInterval(COLAB_GRAB_CLOCK); COLAB_GRAB_CLOCK = null; }
+}
+
 function colabGrabClockStop() {
   colabGrabFollow();
-  if (COLAB_GRAB_CLOCK) { clearInterval(COLAB_GRAB_CLOCK); COLAB_GRAB_CLOCK = null; }
+  colabGrabClockClearTimer();
+  if (COLAB_GRAB_CLOCK_VIS) {
+    document.removeEventListener?.("visibilitychange", COLAB_GRAB_CLOCK_VIS);
+    COLAB_GRAB_CLOCK_VIS = null;
+  }
+}
+
+/** @param {boolean} [doFollow] */
+function colabGrabClockTick(doFollow = true) {
+  const r = route();
+  if (r.kind !== "colab" && !DKEY?.startsWith("colabgrab:")) { colabGrabClockStop(); return; }
+  const els = document.querySelectorAll("[data-cgrab-cd]");
+  if (!els.length) { colabGrabClockStop(); return; }
+  const nowSec = Date.now() / 1000;
+  let due = false, hasActive = false;
+  els.forEach(el => {
+    const at = Number(el.getAttribute("data-cgrab-cd"));
+    const lbl = el.getAttribute("data-cgrab-lbl") || t("colab.cd_lbl_retry");
+    const kind = el.getAttribute("data-cgrab-kind") || "";
+    const rem = Math.round(at - nowSec);
+    if (el.hasAttribute("data-cgrab-wait") && rem <= 0) due = true;
+    if (!Number.isFinite(at) || at <= 0) return;
+    if (rem > 0) hasActive = true;
+    el.textContent = colabGrabCountdownText(lbl, at, nowSec, kind);
+  });
+  if (doFollow && colabGrabFollow(due && !OFFLINE, overviewReads > 0 || PENDING || !!TL.d)) return poll(undefined, true);
+  if (!hasActive && !due) colabGrabClockStop();
+}
+
+function colabGrabClockOnVis() {
+  if (document.hidden) { colabGrabClockClearTimer(); return; }
+  colabGrabClockSync();
 }
 
 function colabGrabClockSync() {
   const onColab = route().kind === "colab" || DKEY?.startsWith("colabgrab:");
   const hasEls = onColab && LIVE && !!document.querySelector("[data-cgrab-cd]");
-  if (hasEls && !COLAB_GRAB_CLOCK) {
-    COLAB_GRAB_CLOCK = setInterval(() => {
-      const r = route();
-      if (r.kind !== "colab" && !DKEY?.startsWith("colabgrab:")) { colabGrabClockStop(); return; }
-      const els = document.querySelectorAll("[data-cgrab-cd]");
-      if (!els.length) { colabGrabClockStop(); return; }
-      const nowSec = Date.now() / 1000;
-      let due = false;
-      els.forEach(el => {
-        const at = Number(el.getAttribute("data-cgrab-cd"));
-        const lbl = el.getAttribute("data-cgrab-lbl") || t("colab.cd_lbl_retry");
-        const kind = el.getAttribute("data-cgrab-kind") || "";
-        if (el.hasAttribute("data-cgrab-wait") && Math.round(at - nowSec) <= 0) due = true;
-        if (!Number.isFinite(at) || at <= 0) return;
-        el.textContent = colabGrabCountdownText(lbl, at, nowSec, kind);
-      });
-      if (colabGrabFollow(due && !OFFLINE, overviewReads > 0 || PENDING || !!TL.d)) return poll(undefined, true);
-    }, 1000);
-  } else if (!hasEls && COLAB_GRAB_CLOCK) {
-    colabGrabClockStop();
+  if (!hasEls) { colabGrabClockStop(); return; }
+  if (!COLAB_GRAB_CLOCK_VIS && typeof document.addEventListener === "function") {
+    COLAB_GRAB_CLOCK_VIS = colabGrabClockOnVis;
+    document.addEventListener("visibilitychange", COLAB_GRAB_CLOCK_VIS);
+  }
+  if (document.hidden) { colabGrabClockClearTimer(); return; }
+  if (!COLAB_GRAB_CLOCK) {
+    COLAB_GRAB_CLOCK = setInterval(() => colabGrabClockTick(true), 1000);
+    colabGrabClockTick(false);
   }
 }
 
@@ -5435,8 +5465,20 @@ function colabGrabProgressSec(p, now) {
   const cdHtml = nextInfo
     ? `<span class="colab-grab-cd sm${nextInfo.targetAt ? " num" : ""}"${clock}>${esc(nextInfo.text)}</span>`
     : "";
+  const coolLive = !att?.account_blocked && !gp.lease_frozen && !p?.provider_frozen;
+  const coolWaitAttr = coolLive && waiting ? " data-cgrab-wait" : "";
   const coolHtml = coolEntries.length
-    ? `<div class="colab-grab-cool sm mut">${esc(t("colab.gp_cool_row", {items: coolEntries.map(([k, u]) => t("colab.gp_cool_item", {tier: colabTierKeyLabel(k), rem: colabGrabCountdownStr(Number(u) - now), at: tsHM(Number(u))})).join(" · ")}))}</div>`
+    ? (() => {
+        const [coolPre, coolPost = ""] = t("colab.gp_cool_row", {items: "\x00"}).split("\x00");
+        const items = coolEntries.map(([k, u]) => {
+          const tierLbl = colabTierKeyLabel(k);
+          const until = Number(u);
+          const text = esc(colabGrabCountdownText(tierLbl, until, now, "cool_item"));
+          if (!coolLive) return `<span class="num">${text}</span>`;
+          return `<span class="num" data-cgrab-cd="${esc(String(until))}" data-cgrab-lbl="${esc(tierLbl)}" data-cgrab-kind="cool_item"${coolWaitAttr}>${text}</span>`;
+        }).join(" · ");
+        return `<div class="colab-grab-cool sm mut">${esc(coolPre)}${items}${esc(coolPost)}</div>`;
+      })()
     : "";
   const unfreezeView = COLAB_UNFREEZE_HOST[p.pool_id] || (CGRAB && CGRAB.pid === p.pool_id ? CGRAB.data : null);
   const unfreezeBtn = colabAllowed(p, "unfreeze") && p.actions.unfreeze.visible && p.actions.unfreeze.confirm
