@@ -1988,9 +1988,11 @@ def _admit_sample_minutes(h, overrun):
     if not overrun:
         if not ran_ok(h):
             return None
-        # 准入用等效独跑分钟。旧记录缺有效积分时沿用实跑分钟，ETA 仍用原记录。
-        equiv = h.get("equiv_run_min")
-        return equiv if _fin(equiv) and equiv > 0 else h.get("min")
+        # 准入用等效独跑分钟；若缺失或低于物理下界（0.5×实跑分钟，说明中途积分丢失）则安全回退实跑分钟。
+        equiv, wall = h.get("equiv_run_min"), h.get("min")
+        if _fin(equiv) and equiv > 0 and (not _fin(wall) or wall <= 0 or equiv >= wall * 0.5):
+            return equiv
+        return wall
     limit, m = h.get("pool_max_job_min"), h.get("equiv_run_min")
     if not (active_limit(limit) and _fin(m)):
         return None

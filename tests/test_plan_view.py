@@ -514,10 +514,12 @@ class PlanContinuityTest(SmallTest):
         self.assertTrue(p.carry_conflict("b", [run], old_keys, [run], {"run": ["new"]}, [plan]))
 
     def test_carry_rechecks_policy_move_clock_and_attempt(self):
-        for update in (dict(max_job_min=10), dict(job_limit_exempt_projects=["proj"])):
-            entries = deepcopy(self.entries)
-            entries[1]["status"].update(update)
-            self.assertFalse(self.timeline(entries, T + 10, self.old)["occ"]["node-b"])
+        entries = deepcopy(self.entries)
+        entries[1]["status"].update(max_job_min=10)
+        self.assertFalse(self.timeline(entries, T + 10, self.old)["occ"]["node-b"])
+        entries = deepcopy(self.entries)
+        entries[1]["status"].update(job_limit_exempt_projects=["proj"])
+        self.assertTrue(self.timeline(entries, T + 10, self.old)["occ"]["node-b"])
         for host in self.entries:
             host["pool_id"] = "A"
             host["status"]["max_job_min"] = 30
@@ -527,6 +529,9 @@ class PlanContinuityTest(SmallTest):
         b["status"].update(max_job_min=30)
         old = self.timeline([a, b], T, {})
         self.assertTrue(old["occ"]["node-b"])
+        entries = deepcopy(self.entries)
+        entries[1]["status"].update(job_limit_exempt_projects=["proj"])
+        self.assertFalse(self.timeline(entries, T + 10, old)["occ"]["node-b"])
         for change in (dict(migrations={"first": dict(from_pool="A")}), dict(attempt=2),
                        dict(generation=2), dict(timeouts={"first": 1}), dict(admission={"first": 31})):
             entries = deepcopy(self.entries)

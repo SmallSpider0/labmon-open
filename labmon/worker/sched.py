@@ -3747,6 +3747,8 @@ class SchedMixin(_C.WorkerHomeMixin):
                     minutes = d["min"]
                     out[n] = dict(d, min=round(minutes, 1)) if isinstance(minutes, (int, float)) else d
                 h["admit_min"] = _P.admit_minutes(ixd.admit, dict(h, project=q["project"], name=n, fair_owner=owners.get(q["project"])), dd, evidence=h)
+                if not _P.active_limit(_P.job_policy(getattr(self, "_job_pol", {}), q).get("max_job_min")):
+                    h.pop("known_short", None)
                 k = (q["key"], h["tag"], _C.base_name(n), h["ram"], h["vram"], h["cpus"])      # 同类任务的估计一样，清单长时省得每个都扫一遍历史
                 if k not in memo:
                     memo[k] = estimate(self.hist, dict(h, name=n, project=q["project"], root=q["root"], queue=q["jobs"]),

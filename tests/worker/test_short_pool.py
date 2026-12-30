@@ -438,7 +438,7 @@ class OwnerEvidenceTest(SmallTest):
 
     def success(self, minutes, **kw):
         row = dict(project="proj_beta", name="quick_s0", cmd="python quick.py", pool="pool_long",
-                   fair_owner="user_a", min=150, equiv_run_min=minutes, rc="0", kind="queue", t1=self.now-1)
+                   fair_owner="user_a", min=minutes, equiv_run_min=minutes, rc="0", kind="queue", t1=self.now-1)
         row.update(kw)
         return row
 
