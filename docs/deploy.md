@@ -35,7 +35,7 @@ labmon secret rm platform [--user 账号]    # 删掉（连同存着的平台登
 部署脚本 `tools/deploy.py` 在笔记本的主 checkout 里跑，两种模式（[AGENTS.md「部署到本机看板」](../AGENTS.md#部署到本机看板)）：
 
 - **本机模式**（缺省，搬家前一直用它；现在只在主回退到笔记本时用：没有 `deploy.toml`、不给 `--to`）：看板服务就在这台，拉取主 checkout，重启前通过内网部署接口登记意图，再调用服务管理器并核对日志。登记未获确认时不发重启命令。
-- **远端模式**：写了 `~/.config/labmon/deploy.toml` 或给了 `--to` 时。脚本不 ssh：确认本地 main 与 `origin/main` 一致，按服务端 checkout 现在的提交打增量 git bundle（服务端的提交本地没有就打整份），经 `POST /api/admin/deploy` 传过去；服务端校验、快进，改了代码的等平台操作做完后自己重启（[api.md「部署接口」](api.md#部署接口)）。脚本等 `GET /api/me` 报出新提交，采集两次（响应体未收全时，该次采集重试一次），改了 worker 的逐台 `POST /api/worker/start`，核对与本机模式同一套（平台操作与日志 Traceback 读 `GET /api/admin/deploy`）。
+- **远端模式**：写了 `~/.config/labmon/deploy.toml` 或给了 `--to` 时。脚本不 ssh：确认本地 main 与 `origin/main` 一致，按服务端 checkout 现在的提交打增量 git bundle（服务端的提交本地没有就打整份），经 `POST /api/admin/deploy` 传过去；服务端校验、快进，改了代码的等平台操作做完后自己重启（[api.md「部署接口」](api.md#部署接口)）。脚本等 `GET /api/me` 报出新提交，采集两次（响应体未收全时，该次采集重试一次），改了 worker 的逐台 `POST /api/worker/start`，核对与本机模式同一套（平台操作与日志摘要 读 `GET /api/admin/deploy`）。
 
 上次已拉取代码但重启失败时，两种模式都按在跑的提交补上重启。重启未确认时保留待更新的 worker，暂缓拉起。
 
@@ -95,9 +95,12 @@ C=(--cacert ~/.config/labmon/ca.crt -H "Authorization: Bearer $(cat ~/.config/la
 
 ### 部署后的核对
 
-部署后逐项核对（脚本与手工同一套），有一项不过就不报完成，查原因或回退：
+脚本核对通过返回 0，动手前停止返回 2。发版后核对失败返回 1，不发成功通知、不推进报告。若重启涉及新提交，脚本会提示在回退分支执行 `git revert --no-edit <旧提交>..<新提交>`。核准范围并合入 `origin/main` 后，在主 checkout 重跑 `python3.11 -I tools/deploy.py`，沿用原远端参数。脚本不会自动回退。
 
-- 没有进行中的平台操作（照第 1 步看）；服务日志重启以来（没重启就是最后一次「服务启动」以来）没有 Traceback：远端模式看 `GET /api/admin/deploy` 的 `tracebacks`（日志在 dashboard-host 的 `<状态根>/labmon.log`），本机模式看 `~/Library/Logs/labmon.log`。
+- 没有进行中的平台操作。本机从重启前的日志偏移读起，未重启时从拉取前读起。远端比对 `GET /api/admin/deploy` 的 `started`、`tracebacks` 和 `crash_errors`。同一进程按次数扣除旧记录，重启后只看新进程。旧服务仅能核对 Traceback。新增 Traceback 即失败。
+- **推演**。从 `/overview.json` 的 `hosts[].status.todo[].n` 扣除在跑、已认领、冻结和待核验的任务，结合等待行、池队列、项目车道、分组及调度计数核对。全部因暂停、无消费池、规格或时长限制等受阻时允许没有排期。仍有未受阻任务时，`occ` 须有尚未结束的 `st=plan` 块，或由 `occ_plan_more` 和 `occ_plan_end` 确认窗口外还有排期。远景也认 `hosts[].status.plan.aggregate` 中有完成量的桶或有完成时刻的项目。运行块、空车道和全部溢出的积压不算排期。
+- **新增异常**。按看板时钟从拉取前查 `GET /records.json?scope=all&view=all&since=…`，只计晚于起点的记录，同秒不计。排除人工提醒、报告、推送正文和命令回显。事件或服务日志出现 `NameError`、`ImportError`、`SyntaxError` 等异常，或任意 60 秒内新增至少 3 条 `reconcile_hold`，核对失败。记录最多读 4 页，读取不全也报失败。只输出异常类型和计数。
+
 - 各主机的 worker 在写状态：按 `overview.json` 看，不只看拉起命令的输出（避免远端拉起退出码为 0 但 worker 启动即崩被漏掉）。
   ```bash
   curl -s "${C[@]}" "$URL/overview.json" | python3 -c 'import json,sys,time; d=json.load(sys.stdin); hm=lambda t: time.strftime("%H:%M:%S", time.localtime(t)) if t else "—"; print("快照", hm(d.get("generated"))); [print(h["id"], "ephemeral" if h.get("ephemeral") else "", h.get("worker_up"), round(h.get("age") or -1), hm((h.get("status") or {}).get("t")), h.get("stopped") or ("released" if h.get("released") else ""), h.get("error") or "") for h in d["hosts"]]'

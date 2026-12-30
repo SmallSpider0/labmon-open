@@ -2154,12 +2154,12 @@ def discover_ratchet_targets(
     *,
     repo_root: Path = ROOT,
 ) -> list[str]:
-    """动态发现全套全仓棘轮（另含架构门禁和编码检查），确保新增棘轮自动纳入。"""
+    """动态发现全套全仓棘轮（另含架构、编码与交付产物检查），确保新增棘轮自动纳入。"""
     found: list[Path] = sorted(
         (p for p in tests_dir.glob("test_*ratchet*.py") if p.is_file()),
         key=lambda p: p.name,
     )
-    for name in ("test_arch_gate.py", "test_utf8_encoding.py"):
+    for name in ("test_arch_gate.py", "test_utf8_encoding.py", "test_artifact_smoke.py"):
         guard = tests_dir / name
         if guard.is_file():
             found.append(guard)
