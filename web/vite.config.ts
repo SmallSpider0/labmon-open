@@ -6,7 +6,8 @@ import vue from "@vitejs/plugin-vue";
 import { defineConfig, type Plugin } from "vite";
 
 const WEB_ROOT = path.dirname(fileURLToPath(import.meta.url));
-const DIST_DIR = path.resolve(WEB_ROOT, "../labmon/web_dist");
+const REPO_ROOT = path.resolve(WEB_ROOT, "..");
+const DIST_DIR = path.resolve(REPO_ROOT, "labmon/web_dist");
 const DEV_BACKEND = process.env.LABMON_DEV_BACKEND || "http://127.0.0.1:8799";
 
 function deterministicManifestPlugin(): Plugin {
@@ -69,14 +70,17 @@ export default defineConfig({
   server: {
     port: 5173,
     strictPort: true,
+    fs: {
+      allow: [REPO_ROOT],
+    },
     proxy: {
-      "/api": { target: DEV_BACKEND, changeOrigin: false },
-      "/overview.json": { target: DEV_BACKEND, changeOrigin: false },
-      "/records.json": { target: DEV_BACKEND, changeOrigin: false },
-      "/p": { target: DEV_BACKEND, changeOrigin: false },
-      "/assets": { target: DEV_BACKEND, changeOrigin: false },
-      "/collect": { target: DEV_BACKEND, changeOrigin: false },
-      "/login": { target: DEV_BACKEND, changeOrigin: false },
+      "/api": { target: DEV_BACKEND, changeOrigin: true },
+      "/overview.json": { target: DEV_BACKEND, changeOrigin: true },
+      "/records.json": { target: DEV_BACKEND, changeOrigin: true },
+      "/p": { target: DEV_BACKEND, changeOrigin: true },
+      "/assets": { target: DEV_BACKEND, changeOrigin: true },
+      "/collect": { target: DEV_BACKEND, changeOrigin: true },
+      "/login": { target: DEV_BACKEND, changeOrigin: true },
     },
   },
 });

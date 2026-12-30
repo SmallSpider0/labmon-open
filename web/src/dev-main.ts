@@ -1,3 +1,4 @@
+import "../../labmon/overview.css";
 import { createApiClient } from "./api/client";
 import { mountLogSmoke } from "./entries/v2-log";
 

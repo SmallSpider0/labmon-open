@@ -57,6 +57,16 @@ class WebDistRatchetTest(SmallTest):
             config = json.loads((WEB / name).read_text(encoding="utf-8"))
             self.assertIs(config["compilerOptions"]["strict"], True, name)
 
+    def test_dev_preview_style_and_proxy_host_rewrite(self):
+        index_html = (WEB / "index.html").read_text(encoding="utf-8")
+        dev_main = (WEB / "src" / "dev-main.ts").read_text(encoding="utf-8")
+        vite_cfg = (WEB / "vite.config.ts").read_text(encoding="utf-8")
+        self.assertNotIn("../labmon/overview.css", index_html)
+        self.assertIn('import "../../labmon/overview.css";', dev_main)
+        self.assertIn("allow: [REPO_ROOT]", vite_cfg)
+        self.assertNotIn("changeOrigin: false", vite_cfg)
+        self.assertGreaterEqual(vite_cfg.count("changeOrigin: true"), 7)
+
 
 class WorkerZipappIsolationTest(MediumTest):
     def test_worker_zipapp(self):
