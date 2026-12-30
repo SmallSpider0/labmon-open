@@ -27,13 +27,13 @@ from .model import (
     reset_web_guide, _launching_job_ids,
     effective_idle_release_s, card_slots, stop_kind,
     _pool_effective_targets, queued_targets,
-    GRAB_503_COOL_S, GRAB_LAUNCH_GRACE_S, GRAB_TRANSIENT_TIER_COOL_S, GRAB_TRANSIENT_TIER_FAIL_THRESHOLD,
+    _cool_unavailable, _unavailable_key, GRAB_LAUNCH_GRACE_S, GRAB_TRANSIENT_TIER_COOL_S, GRAB_TRANSIENT_TIER_FAIL_THRESHOLD,
     _ACCEL_CANON, _clear_tier_transient_streak, _has_provider_baseline, _is_sample_after_provider_baseline,
     _is_sample_before_provider_baseline, _mapping_or_empty, _mark_session_stopped_in_tx, _new_host_id_for_session,
     _norm_provider_baseline, _persisted_provider_watermark, _queue_cancel_in_tx, _queue_cleanup_in_tx,
     _record_processed_op, _record_session_cap, _update_mem_watermark, colab_tier_key,
     conflicting_anonymous_sessions, manual_endpoint_short,
-    missing_identity, session_key, session_index, unnamed_session_count, valid_endpoint, is_managed_session_name, is_pool_owned_session, next_colab_check_at, task_targets,
+    missing_identity, session_key, session_index, unnamed_session_count, valid_endpoint, is_managed_session_name, is_pool_owned_session, task_targets,
 )
 from .guard import (
     CHANNEL_HOLDS, _card_matches_pool_lease_identity, _occupied_identities, _online_pool_agent_host, _vm_stopping,
@@ -866,16 +866,18 @@ def _record_reconcile_tier_failure(
         lr = str(task.get("last_reason") or "").strip().lower()
         if lr.startswith("reconcile_"):
             fail_kind = lr[len("reconcile_"):]
-    if not tk or fail_kind not in ("timeout", "transient"):
+    if not tk or fail_kind not in ("timeout", "transient", "unavailable"):
         return False, None
-    http_code = CC.extract_http_code(str(att.get("failure_summary") or ""), http_code=att.get("failure_http_code"))
-    is_503 = http_code == "503"
-    if not is_503:
-        streaks = grab.setdefault("tier_transient_streak", {})
-        cnt = int(streaks.get(tk) or 0) + 1
-        streaks[tk] = cnt
-        if cnt < GRAB_TRANSIENT_TIER_FAIL_THRESHOLD:
-            return False, None
+    code = CC.extract_http_code(str(att.get("failure_summary") or ""), http_code=att.get("failure_http_code"))
+    if code == "503" or (not code and fail_kind == "unavailable"):
+        delay = _cool_unavailable(grab, att, tk, ts)
+        task["last_reason"] = "unavailable"
+        return True, f"档位 {tk} 暂不可用（HTTP 503），该档 {delay} 秒后重试"
+    streaks = grab.setdefault("tier_transient_streak", {})
+    streaks.pop(_unavailable_key(tk), None)
+    streaks[tk] = int(streaks.get(tk) or 0) + 1
+    if streaks[tk] < GRAB_TRANSIENT_TIER_FAIL_THRESHOLD:
+        return False, None
     _clear_tier_transient_streak(grab, tk)
     choices = task_targets(task, allowed)
     inelig = _mapping_or_empty(grab.get("ineligible_tiers"))
@@ -885,26 +887,15 @@ def _record_reconcile_tier_failure(
         if colab_tier_key(t) != tk and colab_tier_key(t) not in inelig
     ]
     cool_s = GRAB_TRANSIENT_TIER_COOL_S
-    if is_503:
-        if len(allowed) == 1:
-            cool_s = next_colab_check_at(ts, grab["settings"]) - ts
-        else:
-            cool_s = GRAB_503_COOL_S
-            # 游标随本次申请保存，下次派发替换 attempt 即自动清除。
-            att["resume_after"] = tk
     grab.setdefault("tier_cool", {})[tk] = ts + cool_s
     reason = str(att.get("failure_summary") or "").strip() or ("申请超时" if fail_kind == "timeout" else "连接抖动")
     if not other_eligible:
-        if is_503:
-            return True, f"档位 {tk} 暂不可用（HTTP 503），已暂避 {cool_s} 秒后重试"
         return True, f"档位 {tk} 连续超时/网络异常（{reason}），已暂避 {cool_s} 秒后重试"
     has_ready_other = any(
         not (isinstance(cool.get(colab_tier_key(t)), (int, float)) and ts < float(cool[colab_tier_key(t)]))
         for t in other_eligible
     )
     tail = "并顺延下一档" if has_ready_other else "，等待其余可用档位解冷后重试"
-    if is_503:
-        return True, f"档位 {tk} 暂不可用（HTTP 503），已暂避 {cool_s} 秒{tail}"
     return True, f"档位 {tk} 连续超时/网络异常（{reason}），已暂避该档位 {cool_s} 秒{tail}"
 
 

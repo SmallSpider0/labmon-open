@@ -20,7 +20,7 @@ from .ownership import (
     ColabPoolError, canonical_pool_id, is_colab_pool_entry, colab_pool_id, colab_pool_owner,
 )
 from .grab_history import split_history
-from .grab_policy import web_inflight_block
+from .grab_policy import unavailable_delay, web_inflight_block
 from .. import store as DB
 from ..config import GIB
 from ..worker import pure as WP
@@ -704,7 +704,7 @@ GRAB_RECONCILE_ATTENTION_GRACE_S = 180
 CREATE_CONFLICTS = ("identity_conflict", "anonymous_endpoint")
 GRAB_LAUNCH_GRACE_S = 240.0
 GRAB_WEB_GUIDE_WAIT_S = 1200
-# sessions 对旧回执的临时值，实际排期由 grab._reschedule_after_reconcile 按池周期写回。
+# 同档连续 503 的起步冷却。
 GRAB_503_COOL_S = 30
 GRAB_TRANSIENT_TIER_COOL_S = 90
 GRAB_TRANSIENT_TIER_FAIL_THRESHOLD = 2
@@ -931,15 +931,42 @@ def _record_session_cap(grab: dict[str, Any], count: int | None, now: float) -> 
                 next_probe_at=now + _probe_delay(count) if count is not None else None)
 
 
+def _unavailable_key(tier_key: str) -> str:
+    """旧键留给超时和断连，503 在同一张表中按原因区分。"""
+    return "503:" + tier_key
+
+
 def _clear_tier_transient_streak(grab: dict[str, Any], tier_key: str | None = None) -> None:
-    """仅对账确认落空的超时或断连累计同档次数。普通 503 属明确拒单，清除该档计数。"""
+    """清除同档瞬断或 503 计数，两类失败不互相累加。"""
     streak_map = grab.get("tier_transient_streak")
     if not isinstance(streak_map, dict):
         return
     if tier_key:
         streak_map.pop(tier_key, None)
+        if streak_map.pop(_unavailable_key(tier_key), None):
+            # 同档并发申请可能在冷却期间成功。
+            grab.get("tier_cool", {}).pop(tier_key, None)
     else:
         streak_map.clear()
+
+
+def _cool_unavailable(grab, att, tk, ts, *, assign_ms=None, rng=None):
+    """直接拒单与旧版对账落空共用。快速拒单只提高本轮档次，实际次数仍只加一。"""
+    streaks = grab.setdefault("tier_transient_streak", {})
+    streaks.pop(tk, None)
+    key = _unavailable_key(tk)
+    count = min(6, streaks.get(key, 0) + 1)
+    streaks[key] = count
+    fast = type(assign_ms) is int and 0 <= assign_ms < 5000
+    stage = max(3, count + 1) if fast else count
+    if stage < 3:
+        interval = next_colab_check_at(ts, grab["settings"]) - ts
+    else:
+        interval = min(180, GRAB_503_COOL_S * 2 ** (stage - 3))
+    delay = unavailable_delay(interval, rng)
+    grab.setdefault("tier_cool", {})[tk] = ts + delay
+    att["resume_after"] = tk
+    return delay
 
 
 def grab_reconcile_overdue(task: Mapping[str, Any], *, now: float) -> bool:

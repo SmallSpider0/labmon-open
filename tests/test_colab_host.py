@@ -5252,6 +5252,20 @@ class ColabGrabTimeoutFallbackTest(MediumTest):
         CLP.update_pool_config(pid, {"gpu_order": ["L4", "T4"]}, who=alice, t=T0 + 39)
         self.assertEqual(self._read_streaks(pid), {})
 
+    def test_success_clears_active_503_cooldown_only_for_allocated_tier(self):
+        pid, owner, _ = self._setup_pool([{"accel": "T4"}, {"accel": "L4"}], interval_s=15)
+        op, = CLP.colab_grab_tick(pid, t=T0)["pools"][pid]["dispatched"]
+        with DB.colab_write_tx("模拟同档在途申请先收到拒单") as conn:
+            ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id=?", (pid,)).fetchone()[0])
+            ps["grab"]["tier_transient_streak"] = {"503:T4:std": 6, "503:L4:std": 3}
+            ps["grab"]["tier_cool"] = {"T4:std": T0 + 180, "L4:std": T0 + 30}
+            conn.execute("UPDATE colab_pools SET provider_state=? WHERE pool_id=?", (json.dumps(ps), pid))
+        result = dict(ok=True, session_name=op["session_name"], accel="T4", high_mem=False)
+        CLP.handle_grab_new_result(pid, op["op_id"], result, t=T0 + 2)
+        self.assertEqual(self._read_streaks(pid), {"503:L4:std": 3})
+        view = CLP.get_pool_host_view(pid, who=owner, t=T0 + 2)["grab"]
+        self.assertEqual(view["tier_cool"], {"L4:std": T0 + 30})
+
     def test_service_unavailable_refused_without_reconcile(self) -> None:
         pid, alice, _ = self._setup_pool([{"accel": "A100"}, {"accel": "L4"}], interval_s=20)
         raw = "ColabRequestError: Failed to issue request POST https://colab.example/assign: Service Unavailable"
@@ -5264,7 +5278,7 @@ class ColabGrabTimeoutFallbackTest(MediumTest):
         self.assertEqual((task["status"], task["err_count"], task["backoff_stage"]), ("waiting", 1, 0))
         self.assertIn("HTTP 503", task["last_note"])
         self.assertNotIn("colab.example", task["last_note"])
-        self.assertEqual(self._read_streaks(pid), {})
+        self.assertEqual(self._read_streaks(pid), {"503:A100:std": 1})
         self.assertLessEqual(abs(view["tier_cool"]["A100:std"] - T0 - 22), 3)
         retry, = CLP.colab_grab_tick(pid, t=T0 + 2)["pools"][pid]["dispatched"]
         self.assertEqual((retry["task_id"], retry["accel"]), (task["id"], "L4"))
@@ -5282,9 +5296,10 @@ class ColabGrabTimeoutFallbackTest(MediumTest):
         self.assertEqual(view["next_check_at"], T0 + 50)
         self.assertLessEqual(abs(view["tier_cool"]["A100:std"] - T0 - 182), 27)
 
-    def test_legacy_503_summary_reconciles_at_pool_interval(self) -> None:
+    def test_legacy_503_summary_shares_tier_cooldown(self) -> None:
         # 兼容历史落盘 att（无 failure_http_code，仅 failure_summary 含 503）
-        pid2, alice2, _ = self._setup_pool([{"accel": "A100", "high_mem": False}, {"accel": "L4", "high_mem": False}])
+        pid2, alice2, _ = self._setup_pool([{"accel": "A100", "high_mem": False}, {"accel": "L4", "high_mem": False}], interval_s=15)
+        self._seed_streaks(pid2, {"503:A100:std": 3})
         op2 = CLP.colab_grab_tick(pid2, t=T0, rng=random.Random(24))["pools"][pid2]["dispatched"][0]["op_id"]
         f2 = CLP.handle_grab_new_result(pid2, op2, {"ok": False, "error_kind": "transient", "error": "SSLError"}, t=T0 + 2)
         with DB.colab_write_tx("模拟历史 att") as conn:
@@ -5300,9 +5315,10 @@ class ColabGrabTimeoutFallbackTest(MediumTest):
             provider_id="p1", t=T0 + 5,
         )
         v2 = CLP.get_pool_host_view(pid2, who=alice2, t=T0 + 5)["grab"]
-        self.assertEqual(v2["tier_cool"]["A100:std"], round(T0 + 5) + 180)
-        self.assertEqual(v2["next_check_at"], T0 + 185)
-        self.assertIn("按巡检间隔重试", v2["tasks"][0]["last_note"])
+        self.assertLessEqual(abs(v2["tier_cool"]["A100:std"] - T0 - 65), 9)
+        self.assertEqual(v2["next_check_at"], T0 + 5)
+        self.assertEqual(self._read_streaks(pid2), {"503:A100:std": 4})
+        self.assertIn("HTTP 503", v2["tasks"][0]["last_note"])
 
     def test_non_503_transient_still_requires_two_reconciles(self) -> None:
         pid, alice, _ = self._setup_pool([{"accel": "A100", "high_mem": False}, {"accel": "L4", "high_mem": False}])
@@ -5921,10 +5937,12 @@ class ColabPendingCreateTest(MediumTest):
             if isinstance(response, Exception):
                 raise response
             return response
+        self.daemon.mono_ns = iter([0, 4_999_999_999]).__next__
         with mock.patch.object(self.daemon, "runner", side_effect=runner) as run:
             ack = self.daemon.handle_command(self.cmd)
         self.assertEqual([c.args[0][1] for c in run.call_args_list], ["new", "sessions"])
         self.assertEqual((ack["error_kind"], ack["http_code"]), ("unavailable", 503))
+        self.assertEqual(ack["assign_ms"], 4999)
         self.assertEqual(self.task()["status"], "waiting")
         self.assertTrue(self.task()["attempt"]["refused"])
         self.assertFalse(self.daemon.state.pending_creates())
