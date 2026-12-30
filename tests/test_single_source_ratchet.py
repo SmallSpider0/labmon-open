@@ -40,7 +40,7 @@ class Rule:
 
 RULES = (
     Rule("SUPPLY", "Colab 供给告警", 232, JS + "core.js", "colabSupplyMeta", (
-        (COLAB, "colabGrabProgressOf"), (JS + "core.js", "colabNavAlerts"), (JS + "core.js", "colabPoolIsUsable"),
+        (JS + "core.js", "colabNavAlerts"), (JS + "core.js", "colabPoolIsUsable"),
         (COLAB, "colabGrabProgressSec"), (COLAB, "colabMultiSwitcher"), (COLAB, "colabGrabDrawer"),
         (JS + "home.js", "homePoolStripModel"))),
     Rule("ENDED", "已结束实例徽标与原因", 227, JS + "core.js", "ephEndedMeta", (

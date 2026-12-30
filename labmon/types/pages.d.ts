@@ -1,5 +1,5 @@
 // 模板注入的全局值。登录页没有快照，项目页没有工作台登记表。
-import type {AnnouncementItem, AnnouncementLevel, Language, MeLangReq, MeResp, OverviewSnap, ProjectEvents, ProjectSnap} from "./api";
+import type {ColabActions, AnnouncementItem, AnnouncementLevel, Language, MeLangReq, MeResp, OverviewSnap, ProjectEvents, ProjectSnap} from "./api";
 
 declare global {
   let ME: MeResp | null;
@@ -288,6 +288,7 @@ declare global {
     budget_ddl?: boolean;
   }
   interface ColabSlot extends Pick<ColabDeadline, "lifetime_warning" | "budget_block_reason"> {
+    actions?: ColabActions<"stop">;
     owner?: string;
     state: string;
     project?: string | null;
@@ -466,7 +467,7 @@ declare global {
   function renderGrabIntervalAxis(opts: Record<string, any>): string;
   function syncAxisSingle(root: Element | null | undefined, val: number, stops?: readonly number[], formatVal?: (v: number) => string): void;
   function bindAxisSlider(kind: string, handler: Record<string, any>): void;
-  function canControlPoolJob(item: any, pool?: any): boolean;
+  function colabAllowed(item: any, name: string): boolean;
   function canReadPoolJobLog(item: any): boolean;
   function colabLotsHtml(C: any, now: number): string;
   function extCandsNeed(): void;

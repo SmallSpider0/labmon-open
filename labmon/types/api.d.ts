@@ -657,6 +657,7 @@ export type ColabPublicPolicy = "auto_append" | "submit" | "owner_only";
 export type ColabPublicSubmissionState = "pending" | "approved" | "copying" | "finalizing" | "failed" | "uncertain" | "published";
 
 export interface ColabPublicSubmission {
+  readonly actions?: ColabActions<"approve" | "reject" | "withdraw">;
   readonly user: string;
   readonly resource: string;
   readonly state: ColabPublicSubmissionState;
@@ -782,7 +783,22 @@ export interface ColabManualStopResponse {
   msg: string;
 }
 
+/** 实时视图提供动作。离线旧快照缺失时只读。 */
+export interface ColabAction {
+  readonly reason_code?: "owner_only";
+  readonly allowed: boolean;
+  readonly reason: string | null;
+  readonly confirm: boolean;
+  readonly visible: boolean;
+  readonly result_risk?: boolean;
+}
+export type ColabActions<K extends string> = Readonly<Partial<Record<K, ColabAction>>>;
+export type ColabPoolActions = ColabActions<"edit_config" | "save_policy" | "manage_members" | "manage_sharing" |
+  "provider_token" | "grab_settings" | "unfreeze" | "sync" | "leave">;
+export type ColabViewerRole = "owner" | "admin" | "member" | "observer";
+
 export interface ColabManualSessionItem {
+  readonly actions?: ColabActions<"adopt" | "stop">;
   readonly queue_match: boolean | null;
   readonly queue_targets_text: string;
   readonly stoppable?: boolean;
@@ -802,6 +818,7 @@ export interface ColabManualSessionItem {
 }
 
 export interface ColabWarmCardItem {
+  readonly actions?: ColabActions<"release" | "stop" | "stop_release">;
   readonly host_id?: string | null;
   readonly instance_id?: string | null;
   readonly metrics?: ColabLiveMetrics | null;
@@ -844,6 +861,7 @@ export interface ColabWarmCardItem {
 }
 
 export interface ColabWaitingItem {
+  readonly actions?: ColabActions<"move" | "remove">;
   job_id: number;
   project: string | null;
   queue: string | null;
@@ -887,6 +905,11 @@ export interface ColabPoolMemberStat {
 }
 
 export interface ColabGrabProgressTask {
+  readonly actions?: ColabActions<"try_now" | "pause" | "resume" | "cancel" | "reconcile">;
+  readonly attention?: Readonly<{required: boolean; reason: string | null}>;
+  readonly terminal?: boolean;
+  readonly backoff_stage?: number | null;
+  readonly trip_kind?: string | null;
   readonly id?: string;
   readonly status?: string;
   readonly job_name?: string | null;
@@ -908,7 +931,20 @@ export interface ColabGrabProgressTask {
   readonly [key: string]: unknown;
 }
 
+export interface ColabPoolHostView {
+  readonly pool_id: string;
+  readonly viewer_role: ColabViewerRole;
+  readonly actions: ColabPoolActions;
+  readonly manual_sessions: readonly ColabManualSessionItem[];
+  readonly warm_cards: readonly ColabWarmCardItem[];
+  readonly grab: Readonly<{tasks: readonly ColabGrabProgressTask[]; history: readonly ColabGrabProgressTask[]}>;
+  readonly grab_progress: NonNullable<ColabPoolItem["grab_progress"]>;
+}
+
 export interface ColabPoolItem {
+  readonly actions?: ColabPoolActions;
+  readonly viewer_role?: ColabViewerRole;
+  readonly role?: "owner" | "member" | "observer";
   pool_id: string;
   owner: string;
   label: string;
@@ -982,7 +1018,7 @@ export interface ColabPoolItem {
   manual_online?: readonly Readonly<{host_id?: string; metrics?: ColabLiveMetrics | null; [key: string]: unknown}>[];
   grab_summary?: Readonly<Record<string, number>>;
   grab_attention?: Readonly<Record<string, unknown>> | null;
-  grab_progress?: Readonly<Record<string, unknown> & { tasks?: readonly ColabGrabProgressTask[]; web_guide?: ColabWebGuide | null }> | null;
+  grab_progress?: Readonly<Record<string, unknown> & { active?: boolean; has_reconcile_block?: boolean; has_reconcile_attention?: boolean; tasks?: readonly ColabGrabProgressTask[]; web_guide?: ColabWebGuide | null }> | null;
   waiting?: readonly ColabWaitingItem[];
   waiting_total?: number;
   member_stats?: readonly ColabPoolMemberStat[];

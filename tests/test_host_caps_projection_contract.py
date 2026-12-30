@@ -289,6 +289,7 @@ class HostProjectionTest(MediumTest):
         snap = self._snapshot()
         boss = fixtures.make_token("boss", "admin", ("read",))
         reader = fixtures.make_token("reader", "user", ("read",))
+        other_reader = fixtures.make_token("reader", "user", ("read",))
         writer = fixtures.make_token("reader", "user", ("project",))
         records.log_events([{"kind": "host_down", "host": h, "msg": h} for h in self.cfg], T)
         for first, second in ((boss, reader), (reader, boss)):
@@ -307,8 +308,19 @@ class HostProjectionTest(MediumTest):
                         self.assertEqual((len(links), data["cats"]["link"]), (n, n))
                         self.assertEqual(data["views"]["alerts"], len(data["rows"]))
                     if token == reader:
-                        # 同一账号两个令牌都有读权限，不能从项目写权限推导额外可见主机。
-                        self.assertEqual(self._get(path, writer, tag), (304, tag, None))
+                        self.assertEqual(self._get(path, other_reader, tag), (304, tag, None))
+                        if path == "/overview.json":
+                            # 项目写权限改变个人池动作，不能扩大主机可见范围。
+                            code, write_tag, writable = self._get(path, writer, tag)
+                            self.assertEqual(code, 200)
+                            self.assertNotEqual(write_tag, tag)
+                            self.assertEqual(writable["hosts"], data["hosts"])
+                            self.assertFalse(data["colab_pools"][0]["actions"]["edit_config"]["allowed"])
+                            self.assertTrue(writable["colab_pools"][0]["actions"]["edit_config"]["allowed"])
+                            self.assertEqual(self._get(path, writer, write_tag), (304, write_tag, None))
+                            self.assertEqual(self._get(path, reader, tag), (304, tag, None))
+                        else:
+                            self.assertEqual(self._get(path, writer, tag), (304, tag, None))
                     previous = tag
 
     def test_overview_timeline_etag_after_rebuild(self):

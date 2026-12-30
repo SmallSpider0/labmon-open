@@ -85,10 +85,14 @@ def _submit(conn, pid, user, resource, mode, body, now):
     return dict(state="pending", public_policy=mode)
 
 
-def _approve(conn, pid, user, resource, mode, row, now):
+def need_approval(conn, pid, user, mode, row):
     info = _binding(conn, pid, user, mode)
     if info["is_owner"] or not row or row["binding"] != info["binding"] or row["state"] not in ("pending", "failed"):
         raise ColabPoolError(409, "提交不存在、已失效或当前状态不可批准")
+
+
+def _approve(conn, pid, user, resource, mode, row, now):
+    need_approval(conn, pid, user, mode, row)
     conn.execute("""UPDATE colab_public_submissions SET state='approved',error=NULL,updated_at=?
                     WHERE pool_id=? AND user=? AND resource=?""", (now, pid, user, resource))
     return dict(state="approved")
@@ -157,6 +161,40 @@ def _finish(conn, key, row, mode, publisher, body, now):
     return dict(state=state)
 
 
+def need_actor(owner, actor, action):
+    if not actor or (actor != owner and action not in ("prepare", "submit", "withdraw")):
+        raise ColabPoolError(403, "仅池主可处理提交")
+
+
+def need_user(actor, user, action):
+    if not isinstance(user, str) or not user or (action in ("prepare", "submit", "withdraw") and user.lower() != actor):
+        raise ColabPoolError(403, "不能代他人提交或撤回")
+
+
+def need_drop(row):
+    if not row or row["state"] not in ("pending", "approved", "failed", "copying"):
+        raise ColabPoolError(409, "没有可撤回或拒绝的提交")
+
+
+def need_available(conn, pid, resource):
+    if conn.execute("""SELECT 1 FROM colab_public_submissions WHERE pool_id=? AND resource=?
+                       AND state IN ('published','finalizing','uncertain')""", (pid, resource)).fetchone():
+        raise ColabPoolError(409, CONFLICT)
+
+
+def check_submission(conn, pid, actor, action, item, mode):
+    """用与写事务相同的检查预判当前投放，绑定值不进入响应。"""
+    user, resource = item["user"], item["resource"]
+    need_actor(colab_pool_owner(pid), actor, action)
+    need_user(actor, user, action)
+    if action != "approve":
+        return need_drop(item)
+    need_available(conn, pid, resource)
+    row = conn.execute("SELECT binding,state FROM colab_public_submissions WHERE pool_id=? AND user=? AND resource=?",
+                       (pid, user, resource)).fetchone()
+    need_approval(conn, pid, user, mode, dict(binding=row[0], state=row[1]) if row else None)
+
+
 def run(pool_id, body, *, who=None, provider_id=None):
     """身份只取路由已验证的登录人或供给端令牌。"""
     pid = canonical_pool_id(pool_id)
@@ -172,11 +210,10 @@ def run(pool_id, body, *, who=None, provider_id=None):
         if action not in ("begin", "commit", "done", "fail"):
             raise ColabPoolError(403, "供给端仅可自动发布")
         publisher = "provider:" + provider_id
-    elif not actor or (actor != owner and action not in ("prepare", "submit", "withdraw")):
-        raise ColabPoolError(403, "仅池主可处理提交")
+    else:
+        need_actor(owner, actor, action)
     user = body.get("user", actor)
-    if not isinstance(user, str) or not user or (action in ("prepare", "submit", "withdraw") and user.lower() != actor):
-        raise ColabPoolError(403, "不能代他人提交或撤回")
+    need_user(actor, user, action)
     key = pid, user, resource
     with DB.colab_write_tx("处理公共资源提交") as conn:
         now = util.now()
@@ -196,14 +233,11 @@ def run(pool_id, body, *, who=None, provider_id=None):
         raw = cur.fetchone()
         row = dict(zip((c[0] for c in cur.description), raw)) if raw else None
         if action in ("withdraw", "reject"):
-            if not row or row["state"] not in ("pending", "approved", "failed", "copying"):
-                raise ColabPoolError(409, "没有可撤回或拒绝的提交")
+            need_drop(row)
             conn.execute("DELETE FROM colab_public_submissions WHERE pool_id=? AND user=? AND resource=?", key)
             out = dict(state="withdrawn" if action == "withdraw" else "rejected")
         elif action in ("approve", "prepare", "submit", "begin"):
-            if conn.execute("""SELECT 1 FROM colab_public_submissions WHERE pool_id=? AND resource=?
-                               AND state IN ('published','finalizing','uncertain')""", (pid, resource)).fetchone():
-                raise ColabPoolError(409, CONFLICT)
+            need_available(conn, pid, resource)
             if action == "approve":
                 out = _approve(conn, pid, user, resource, mode, row, now)
             elif action == "begin":

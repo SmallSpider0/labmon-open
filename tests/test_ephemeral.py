@@ -2873,7 +2873,7 @@ class EphemeralUsageSummaryTest(_UsageProjects, MediumTest):
                   "g": ["g0"], "gi": [0], "st": "done", "wait": 0.0, "ngpu": 1, "accel": "T4", "cu_rate": 2.0}],
                 keep_s=O.USAGE_KEEP_S, t=t_now,
             )
-            ident = U.Ident(name="amy", role="user", scopes=("read",), via="token", key="k")
+            ident = U.Ident(name="amy", role="user", scopes=frozenset({"read"}), via="token", key="k")
             dst_res = EP.usage_summary(ident, days=7, now=t_now)
             day_map = {d["date"]: d for d in dst_res["daily"]}
             self.assertAlmostEqual(day_map["2026-10-31"]["gpu_hours"], 0.5, delta=0.02)
@@ -2925,7 +2925,7 @@ class EphemeralUsageViewTest(_UsageProjects, MediumTest):
                                  "st": "done", "wait": 0.0, "ngpu": 1, "accel": accel, "cu_rate": 4.82}],
                           keep_s=O.USAGE_KEEP_S, t=now)
 
-        amy = U.Ident(name="amy", role="user", scopes=("read",), via="token", key="k")
+        amy = U.Ident(name="amy", role="user", scopes=frozenset({"read"}), via="token", key="k")
         res = EP.usage_summary(amy, days=7, now=now + 1)
         by = {x["spec"]: x for x in res["specs"]}
         self.assertEqual(set(by), {"L4 高内存", "A100 高内存", "A100"})
@@ -2959,7 +2959,7 @@ class EphemeralUsageViewTest(_UsageProjects, MediumTest):
             self.assertNotIn("accel", b)
             EP.push(b, who="amy", t=now)
         self.assertEqual(_usage_rows("colab-noacc-done")[0].get("accel"), "Tesla T4", "终态用量行保留首卡型号")
-        amy = U.Ident(name="amy", role="user", scopes=("read",), via="token", key="k")
+        amy = U.Ident(name="amy", role="user", scopes=frozenset({"read"}), via="token", key="k")
         res = EP.usage_summary(amy, days=7, now=now + 1)
         self.assertEqual([x["spec"] for x in res["specs"]], ["T4"])
         t4 = res["specs"][0]
@@ -2971,9 +2971,9 @@ class EphemeralUsageViewTest(_UsageProjects, MediumTest):
         snap = {"generated": time.time(), "hosts": [], "projects": [],
                 "ephemeral_ended": [{"id": "e-a", "project": "proj-a", "spec": "T4"}, {"id": "e-b", "project": "proj-b", "spec": "L4"},
                                     "坏记录", {"id": "e-x", "project": None}]}
-        amy = U.Ident(name="amy", role="user", scopes=("read",), via="token", key="k")
-        boss = U.Ident(name="boss", role="admin", scopes=("read", "admin"), via="token", key="k2")
-        bob = U.Ident(name="bob", role="user", scopes=("read",), via="token", key="k3")
+        amy = U.Ident(name="amy", role="user", scopes=frozenset({"read"}), via="token", key="k")
+        boss = U.Ident(name="boss", role="admin", scopes=U.ROLE_SCOPES["admin"], via="token", key="k2")
+        bob = U.Ident(name="bob", role="user", scopes=frozenset({"read"}), via="token", key="k3")
         self.assertEqual([e["id"] for e in U.view(amy, snap)["ephemeral_ended"]], ["e-a"])
         self.assertEqual([e["id"] for e in U.view(boss, snap)["ephemeral_ended"]], ["e-b"])
         self.assertEqual(U.view(bob, snap)["ephemeral_ended"], [])

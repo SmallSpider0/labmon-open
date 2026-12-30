@@ -11,7 +11,6 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Sequence
 
 from .. import config as CF
-from .. import fleetgrab as FG
 from .. import lease as LS
 from .. import store as DB
 from .. import util
@@ -33,7 +32,7 @@ from .model import (
     _pool_effective_targets, _pool_requires_drive_sync_from_ps, _provider_row,
     _refresh_unsubmitted_task_targets, _save_grab_in_tx, _sync_pstate_drive_views, _write_provider_state_in_tx,
     canonical_pool_id, colab_pool_id, colab_pool_owner, manual_sessions, unnamed_session_count,
-    is_quiet_reconciling_task, normalize_colab_targets, normalize_drive_summary,
+    grab_attention_reason, normalize_colab_targets, normalize_drive_summary,
 )
 
 if TYPE_CHECKING:
@@ -442,11 +441,13 @@ def _row_to_pool(
     counts = {str(st): int(cnt) for st, cnt in j_rows}
     now = util.now() if t is None else t
     grab = _norm_colab_grab(synced_ps.get("grab"))
+    from .. import agent as AG
+    pstat = AG.provider_status(str(pid), t=now)
     if overview_states is not None:
-        overview_states[str(pid)] = (synced_ps if is_viewer_owner else raw_ps, grab)
+        overview_states[str(pid)] = (synced_ps if is_viewer_owner else raw_ps, grab, pstat)
     gpu_order = [str(x) for x in _json_loads_list(gpu_order_s) if isinstance(x, str)]
     eff_targets = _pool_effective_targets({"gpu_order": gpu_order, "high_mem": high_mem}, grab)
-    host_summary = pool_host_summary(str(pid), conn=conn, targets=eff_targets, grab=grab, t=now, is_viewer_owner=is_viewer_owner)
+    host_summary = pool_host_summary(str(pid), conn=conn, targets=eff_targets, grab=grab, t=now, is_viewer_owner=is_viewer_owner, pstat=pstat)
     if not is_viewer_owner:
         host_summary["provider_info"].pop("configured", None)
         host_summary["provider_info"].pop("colab_cli", None)
@@ -543,8 +544,10 @@ def _virtual_default_pool(
     synced_ps, drive_sum = _sync_pstate_drive_views(dict(pstate or {}), members)
     drive_sum, storage = _drive_view(synced_ps, drive_sum, canon, canon, members)
     v_grab = _norm_colab_grab(synced_ps.get("grab") or _new_pool_state()["grab"])
+    from .. import agent as AG
+    pstat = AG.provider_status(pid, t=t)
     if overview_states is not None:
-        overview_states[pid] = (synced_ps, v_grab)
+        overview_states[pid] = (synced_ps, v_grab, pstat)
     v_targets = _pool_effective_targets(None, v_grab)
     out: dict[str, Any] = {
         "pool_id": pid,
@@ -570,7 +573,7 @@ def _virtual_default_pool(
         "default_max_cu": None,
         "idle_release_s": DEFAULT_IDLE_RELEASE_S,
         "provider_state": synced_ps,
-        "host_summary": pool_host_summary(pid, grab=v_grab, t=t),
+        "host_summary": pool_host_summary(pid, grab=v_grab, t=t, pstat=pstat),
         "drive_summary": drive_sum,
         "drive_storage": storage,
         "queues_count": 0,
@@ -1199,13 +1202,13 @@ def pool_host_summary(
     *,
     pstate: Mapping[str, Any] | None = None,
     t: float | None = None,
-    is_viewer_owner: bool = True, conn=None, targets=None, grab=None,
+    is_viewer_owner: bool = True, conn=None, targets=None, grab=None, pstat=None,
 ) -> dict[str, Any]:
     """生成附带在总览池卡中的轻量供给侧与抢卡摘要（零敏感字段）。"""
     from .. import agent as AG
     pid = canonical_pool_id(pool_id)
     now = util.now() if t is None else float(t)
-    pstat = AG.provider_status(pid, t=now)
+    pstat = pstat if pstat is not None else AG.provider_status(pid, t=now)
     if grab is None:
         grab = _norm_colab_grab((pstate or {}).get("grab"))
     sessions = pstat.get("sessions") or []
@@ -1220,8 +1223,7 @@ def pool_host_summary(
         "paused": sum(1 for x in active_tasks if x.get("status") == "paused"),
         "attention": sum(
             1 for x in active_tasks
-            if x.get("status") in FG.ATTENTION_STATUSES
-            and not is_quiet_reconciling_task(x, now=now, provider_online=prov_on, lease_frozen=frozen)
+            if grab_attention_reason(x, now=now, provider_online=prov_on, lease_frozen=frozen)
         ),
     }
     adoptable_items = [s for s in manual if s["source"] == "cli"]

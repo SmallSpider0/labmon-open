@@ -895,6 +895,19 @@ def _find_kill_target_in_tx(
     return target, prev_job_st, qjobs, qroot
 
 
+def checked_kill_target(conn, pid, who, project, jname, jobs, attempt_id, norm_r, actor, release):
+    """视图与停止事务共同校验成员身份、当前执行尝试和提交者。"""
+    _require_member_in_tx(conn, pid, who)
+    out = _find_kill_target_in_tx(
+        conn, pid, project, jname, jobs, attempt_id, norm_r, actor,
+    )
+    if not release and not is_owner(pid, who) and getattr(who, "role", None) != "admin":
+        submitter = conn.execute("SELECT submitted_by FROM colab_jobs WHERE job_id=?", (out[0].job_id,)).fetchone()
+        if not submitter or str(submitter[0]).lower() != actor.lower():
+            raise ColabPoolError(403, "普通成员只能停止自己提交的任务")
+    return out
+
+
 def _mark_stopping_in_tx(
     conn: sqlite3.Connection,
     target: _StopTarget,
@@ -930,6 +943,26 @@ def _mark_stopping_in_tx(
     return eff_release, eff_requeue, lease_id, stop_op_id
 
 
+def matches_stop_target(target, card):
+    if not isinstance(card, dict) or str(card.get("host_id") or "") != target.host:
+        return False
+    if target.instance and card.get("instance_id") and str(card["instance_id"]) != target.instance:
+        return False
+    c_aid = str(card.get("attempt_id") or card.get("reset_attempt_id") or "").strip()
+    if target.aid and c_aid and c_aid != target.aid:
+        return False
+    return True
+
+
+def need_slot_stop(vm, card, release):
+    if not release and card.get("release_kind") == "manual":
+        raise ColabPoolError(409, "该任务已申请整机释卡，正在排空")
+    if release and vm.get("rescue_owner"):
+        raise ColabPoolError(409, "本机保留未交付结果，请仅停止本任务")
+    if release and card.get("shared_slot"):
+        raise ColabPoolError(409, "还有其他槽位，请仅停止本任务")
+
+
 def _prepare_card_stop_in_tx(
     conn: sqlite3.Connection,
     target: _StopTarget,
@@ -947,19 +980,9 @@ def _prepare_card_stop_in_tx(
         p_owner = str(prow[1])
         pstate, grab = _pool_grab(prow)
         for sname, card in slot_items(grab):
-            if not isinstance(card, dict) or str(card.get("host_id") or "") != target.host:
+            if not matches_stop_target(target, card):
                 continue
-            if target.instance and card.get("instance_id") and str(card["instance_id"]) != target.instance:
-                continue
-            c_aid = str(card.get("attempt_id") or card.get("reset_attempt_id") or "").strip()
-            if target.aid and c_aid and c_aid != target.aid:
-                continue
-            if not release and card.get("release_kind") == "manual":
-                raise ColabPoolError(409, "该任务已申请整机释卡，正在排空")
-            if release and grab["warm_cards"][sname].get("rescue_owner"):
-                raise ColabPoolError(409, "本机保留未交付结果，请仅停止本任务")
-            if release and card.get("shared_slot"):
-                raise ColabPoolError(409, "还有其他槽位，请仅停止本任务")
+            need_slot_stop(grab["warm_cards"][sname], card, release)
             if release:
                 card["release_kind"] = "manual"
             if settle_start_stop(conn, target.pid, grab, sname, card, now, rel_events, release=release):
@@ -1163,14 +1186,9 @@ def queue_kill(
     ep_host_pre: dict[str, Any] | None = None
 
     with DB.colab_write_tx("标记 Colab 池任务停止中") as conn:
-        _require_member_in_tx(conn, pid, who)
-        target, prev_job_st, qjobs, qroot = _find_kill_target_in_tx(
-            conn, pid, project, jname, jobs, attempt_id, norm_r, actor,
+        target, prev_job_st, qjobs, qroot = checked_kill_target(
+            conn, pid, who, project, jname, jobs, attempt_id, norm_r, actor, release,
         )
-        if not release and not is_owner(pid, who) and getattr(who, "role", None) != "admin":
-            submitter = conn.execute("SELECT submitted_by FROM colab_jobs WHERE job_id=?", (target.job_id,)).fetchone()
-            if not submitter or str(submitter[0]).lower() != actor.lower():
-                raise ColabPoolError(403, "普通成员只能停止自己提交的任务")
         aid, stop_host, stop_inst = target.aid, target.host, target.instance
         # 读取已有停止意图与独立 stop_op_id，重复停单保留回排意图，释卡须本次明确授权
         release, requeue, lease_id, stop_op_id = _mark_stopping_in_tx(conn, target, now, requeue, release, prev_job_st)

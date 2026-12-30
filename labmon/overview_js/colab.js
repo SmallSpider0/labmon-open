@@ -419,7 +419,7 @@ async function colabEnsureLive(force = false) {
   }
 }
 
-// Colab 自动抢卡唯一中文状态映射（主卡进度区与抽屉共用）
+// 仅用于翻译和徽标配色。终态、关注和操作资格由服务端提供。
 const COLAB_GRAB_STATUS = {
   waiting:         {key: "colab.grab_st_waiting", cls: "b-acc"},
   submitting:      {key: "colab.grab_st_submitting", cls: "b-warn"},
@@ -434,9 +434,6 @@ const COLAB_GRAB_STATUS = {
   expired:         {key: "colab.grab_st_expired", cls: "b-mute"},
   failed:          {key: "colab.grab_st_failed", cls: "b-bad"},
 };
-const COLAB_GRAB_TERM = new Set(["done", "cancelled", "failed", "expired"]);
-const COLAB_GRAB_NOCANCEL = new Set(["submitting", "running", "handoff", "needs_reconcile", "cleanup_failed"]);
-
 const COLAB_TRIP_KIND_KEY = {
   auth: "colab.trip_kind_auth",
   account_disabled: "colab.trip_kind_account_disabled",
@@ -455,9 +452,9 @@ function colabGrabTaskNoteRaw(task, reasonMeta) {
   return raw;
 }
 
-/** 唯一判定抢卡任务是否处于免人工自动探针退避阶梯。 @param {any} task */
+/** 服务端只为退避中的任务给出正档位，供徽标和倒计时显示。 @param {any} task */
 function colabGrabIsAutoBackoff(task) {
-  return task?.status === "waiting" && Number(task?.backoff_stage || 0) > 0;
+  return Number(task?.backoff_stage || 0) > 0;
 }
 
 /** 唯一提取抢卡硬故障/暂停原因文案（优先认结构化 trip_kind）。 @param {any} task */
@@ -478,18 +475,8 @@ function colabGrabStatusMeta(st, task = null) {
   return hit ? {label: t(hit.key), cls: hit.cls} : {label: String(st || t("colab.share_unknown_badge")), cls: "b-mute"};
 }
 
-/** 唯一判定单条抢卡任务是否需人工关注（排除在线 3 分钟内例行自动核对中）。 @param {any} task */
 function colabGrabTaskNeedsAttention(task) {
-  const st = String(task?.status || "");
-  if (st === "tripped" || st === "cleanup_failed") return true;
-  return st === "needs_reconcile" && !task?.reconciling_quiet;
-}
-
-/** 唯一判定抢卡进度摘要是否存在需人工关注的待核对实例（兼容旧快照回退）。 @param {any} gp @param {any[]} tasks */
-function _colabHasReconcileAttention(gp, tasks) {
-  if (typeof gp?.has_reconcile_attention === "boolean") return gp.has_reconcile_attention;
-  if (tasks.some(t => t && t.status === "needs_reconcile" && !t.reconciling_quiet)) return true;
-  return !!gp?.has_reconcile_block && !tasks.some(t => t && t.status === "needs_reconcile" && t.reconciling_quiet);
+  return task?.attention?.required === true;
 }
 
 // Colab 自动抢卡失败/等待原因唯一中文映射（主卡进度区与抢卡抽屉共用）
@@ -653,7 +640,7 @@ function colabMemberLookup(map, user, fallback = 0) {
 }
 
 function colabIsObserver(p) {
-  return !!(p && isAdminView() && (p.role === "observer" || (!p.is_owner && objReadonly(p) && p.role !== "member")));
+  return (p?.viewer_role ?? p?.role) === "observer";
 }
 
 /**
@@ -666,29 +653,17 @@ function colabBalanceFloorState(p) {
   return {bal, minBal, hit: bal != null && minBal != null && bal <= minBal};
 }
 
-/**
- * 统一判定当前会话是否可执行 Colab 池主写操作（收编、停卡、改权重等：须为池主、非观察者、对象可管理且会话可写）。
- * @param {any} p
- */
-function colabCanOwnerAct(p) {
-  if (!p || objReadonly(p) || colabIsObserver(p)) return false;
-  return !!p.is_owner && (!LIVE || (!!ME && ME.write !== false));
+// 页面只处理离线、请求在途和确认交互。旧快照缺结论时一律只读。
+function colabAllowed(item, name) {
+  return LIVE && item?.actions?.[name]?.allowed === true;
 }
 
-/**
- * 统一判定当前登录用户是否有权修改 Colab 池成员权重（严格对齐后端 can_manage_pool：仅池主本人）。
- * @param {any} p
- */
 function colabCanManageWeights(p) {
-  return colabCanOwnerAct(p);
+  return colabAllowed(p, "edit_config");
 }
 
-/**
- * 统一判定池卡顶栏是否外露独立「成员」入口（池主或非池主管理员查看共享池时为 true）。
- * @param {any} p
- */
 function colabHasMembersEntry(p) {
-  return !!(p && (p.is_owner || (colabCanManageWeights(p) && colabIsShared(p))));
+  return colabAllowed(p, "manage_members");
 }
 
 /**
@@ -948,67 +923,15 @@ function _colabIneligibleSet(raw) {
   return out;
 }
 
-/**
- * 归一化主卡直显的自动抢卡进度对象（兼容离线旧快照无 grab_progress 时从 grab_summary/grab_attention 降级）。
- * @param {any} p
- */
+/** 仅填充渲染需要的空值，旧摘要不推算进度、关注或操作资格。 @param {any} p */
 function colabGrabProgressOf(p) {
-  const provFrozen = p?.provider_frozen === true;
-  const provStatus = typeof p?.provider_status === "string" ? p.provider_status : null;
   const gp = p?.grab_progress;
-  if (gp && typeof gp === "object") {
-    const tasks = Array.isArray(gp.tasks) ? gp.tasks : [];
-    const tierCool = gp.tier_cool && typeof gp.tier_cool === "object" ? gp.tier_cool : {};
-    const inelig = gp.ineligible_tiers && typeof gp.ineligible_tiers === "object" ? gp.ineligible_tiers : {};
-    const rl = typeof gp.rate_limit_until === "number" && Number.isFinite(gp.rate_limit_until) ? gp.rate_limit_until : null;
-    const leaseFrozen = !!(gp.lease_frozen ?? p?.lease_frozen);
-    const hasReconcileBlock = !!gp.has_reconcile_block || tasks.some(t => t && t.status === "needs_reconcile");
-    const hasReconcileAttention = _colabHasReconcileAttention(gp, tasks);
-    const active = !!gp.active || leaseFrozen || hasReconcileBlock || tasks.length > 0 || rl != null || Object.keys(tierCool).length > 0;
-    return {
-      active,
-      lease_frozen: leaseFrozen,
-      provider_frozen: provFrozen,
-      provider_status: provStatus,
-      has_reconcile_block: hasReconcileBlock,
-      has_reconcile_attention: hasReconcileAttention,
-      settings: gp.settings || {...COLAB_GRAB_DEFAULT_SETTINGS},
-      targets: Array.isArray(gp.targets) ? gp.targets : [],
-      next_check_at: typeof gp.next_check_at === "number" && Number.isFinite(gp.next_check_at) ? gp.next_check_at : null,
-      rate_limit_until: rl,
-      rate_limit_streak: Number(gp.rate_limit_streak || 0),
-      tier_cool: tierCool,
-      ineligible_tiers: inelig,
-      last_check: gp.last_check || null,
-      tasks,
-      history_count: Number(gp.history_count || 0),
-      web_guide: p?.is_owner === true && gp.web_guide && typeof gp.web_guide === "object" && gp.web_guide.active === true
-        ? gp.web_guide
-        : null,
-    };
-  }
-  const att = p?.grab_attention || null;
-  const gs = p?.grab_summary || {};
-  const leaseFrozen = !!(p?.lease_frozen ?? att?.frozen);
-  const hasAny = !!att || leaseFrozen || (Number(gs.waiting || 0) + Number(gs.submitting || 0) + Number(gs.paused || 0) + Number(gs.attention || 0)) > 0;
   return {
-    active: hasAny,
-    lease_frozen: leaseFrozen,
-    provider_frozen: provFrozen,
-    provider_status: provStatus,
-    has_reconcile_block: !!att?.needs_reconcile,
-    has_reconcile_attention: !!att?.needs_reconcile,
+    active: false, tasks: [], targets: [], tier_cool: {}, ineligible_tiers: {},
     settings: {...COLAB_GRAB_DEFAULT_SETTINGS},
-    targets: (Array.isArray(p?.gpu_order) ? p.gpu_order : []).map(a => ({accel: a, high_mem: !!p?.high_mem})),
-    next_check_at: null,
-    rate_limit_until: null,
-    rate_limit_streak: 0,
-    tier_cool: {},
-    ineligible_tiers: {},
-    last_check: null,
-    tasks: [],
-    history_count: 0,
-    web_guide: null,
+    ...gp,
+    provider_frozen: p?.provider_frozen,
+    provider_status: p?.provider_status,
   };
 }
 
@@ -1037,16 +960,6 @@ function colabWebGuideOf(p, gp = null) {
 }
 
 /**
- * 统一判定抢卡任务是否已发出未拒绝的在途提交（兼容主卡摘要 submit_sent 与抽屉完整 attempt 对象）。
- * @param {any} t
- * @returns {boolean}
- */
-function colabGrabTaskSent(t) {
-  if (typeof t?.submit_sent === "boolean") return t.submit_sent;
-  return !!(t?.attempt && t.attempt.submit_sent && !t.attempt.refused);
-}
-
-/**
  * 统一判定 Colab 自动抢卡是否处于限流冷却中（主卡进度区与抽屉共用唯一口径）。
  * @param {any} grab
  * @param {number} now
@@ -1057,59 +970,21 @@ function colabGrabInRateLimit(grab, now) {
   return Number.isFinite(rl) && rl > now;
 }
 
-/**
- * 统一计算单条 Colab 自动抢卡任务可执行动作规格（主卡进度区与抢卡抽屉共用唯一实现，杜绝行为分叉）。
- * @param {any} task
- * @param {{canManage: boolean, leaseFrozen?: boolean, providerFrozen?: boolean, providerStatus?: string | null, rateLimitUntil?: number | null, providerOnline?: boolean, providerReconciled?: boolean, busy?: boolean, now: number}} ctx
- * @returns {Array<{id: string, cardAct: string, drawerAct: string, label: string, cls: string, confirm: boolean, danger: boolean, impact: string, enabled: boolean, disabled: boolean, reason: string}>}
- */
+/** 主卡和抽屉仅共享按钮顺序、样式和文案。 */
 function colabGrabActions(task, ctx) {
-  if (!ctx?.canManage || !task) return [];
-  const st = String(task.status || "");
-  const sent = colabGrabTaskSent(task);
-  const frozen = !!ctx.leaseFrozen;
-  const busy = !!ctx.busy;
-  const inRateLimit = colabGrabInRateLimit({rate_limit_until: ctx.rateLimitUntil}, ctx.now);
-  const tryReason = ctx.providerFrozen
-    ? t("colab.gact_rsn_prov_frozen")
-    : (ctx.providerStatus === "reconciling" || ctx.providerReconciled === false
-      ? (ctx.providerStatus === "online" ? t("colab.gact_rsn_hold") : t("colab.gact_rsn_unreconciled"))
-      : (ctx.providerStatus === "stale"
-        ? t("colab.gact_rsn_stale")
-        : (!ctx.providerOnline
-          ? t("colab.supply_unconf_lbl")
-          : (inRateLimit ? t("colab.gact_rsn_rl") : ""))));
-  /** @type {Array<{id: string, cardAct: string, drawerAct: string, label: string, cls: string, confirm: boolean, danger: boolean, impact: string, enabled: boolean, disabled: boolean, reason: string}>} */
+  if (!LIVE) return [];
   const list = [];
-  if (st === "waiting" && !sent && !frozen) {
-    const disabled = busy || !!tryReason;
+  for (const id of ["try_now", "resume", "pause", "cancel"]) {
+    const action = task?.actions?.[id];
+    if (!action || action.visible === false) continue;
+    const danger = id === "cancel";
+    const disabled = !!ctx.busy || !colabAllowed(task, id);
     list.push({
-      id: "try_now", cardAct: "grab-try", drawerAct: "try_now",
-      label: t("colab.gact_try_now"), cls: "btn mini-btn pri", confirm: false, danger: false, impact: "",
-      enabled: !disabled, disabled, reason: tryReason,
-    });
-  }
-  if ((st === "paused" || st === "tripped") && !sent) {
-    list.push({
-      id: "resume", cardAct: "grab-resume", drawerAct: "resume",
-      label: t("colab.gact_resume"), cls: "btn mini-btn pri", confirm: false, danger: false, impact: "",
-      enabled: !busy, disabled: busy, reason: "",
-    });
-  }
-  if (!COLAB_GRAB_TERM.has(st) && st !== "paused" && !COLAB_GRAB_NOCANCEL.has(st) && !sent) {
-    list.push({
-      id: "pause", cardAct: "grab-pause", drawerAct: "pause",
-      label: t("colab.gact_pause"), cls: "btn mini-btn", confirm: true, danger: false,
-      impact: t("colab.gact_pause_impact"),
-      enabled: !busy, disabled: busy, reason: "",
-    });
-  }
-  if (!COLAB_GRAB_TERM.has(st) && !COLAB_GRAB_NOCANCEL.has(st) && !sent) {
-    list.push({
-      id: "cancel", cardAct: "grab-cancel", drawerAct: "cancel",
-      label: t("colab.gact_cancel"), cls: "btn mini-btn dz", confirm: true, danger: true,
-      impact: t("colab.gact_cancel_impact"),
-      enabled: !busy, disabled: busy, reason: "",
+      id, cardAct: id === "try_now" ? "grab-try" : "grab-" + id, drawerAct: id,
+      label: t("colab.gact_" + id), cls: "btn mini-btn" + (danger ? " dz" : id === "pause" ? "" : " pri"),
+      confirm: action.confirm === true, danger,
+      impact: action.confirm ? t("colab.gact_" + id + "_impact") : "",
+      enabled: !disabled, disabled, reason: action.reason || "",
     });
   }
   return list;
@@ -1119,7 +994,7 @@ function colabGrabActions(task, ctx) {
  * 基于共享动作规格渲染主卡或抽屉抢卡按钮组（唯一按钮渲染入口；红字危险项统一经 popMenu + subPops 收进「更多 ▾」）。
  * @param {string} pid
  * @param {any} task
- * @param {{canManage: boolean, leaseFrozen?: boolean, providerFrozen?: boolean, providerStatus?: string | null, rateLimitUntil?: number | null, providerOnline?: boolean, providerReconciled?: boolean, busy?: boolean, now: number}} ctx
+ * @param {{busy?: boolean}} ctx
  * @param {"card" | "drawer"} surface
  */
 function colabGrabActionBtns(pid, task, ctx, surface) {
@@ -1138,7 +1013,7 @@ function colabGrabActionBtns(pid, task, ctx, surface) {
     if (a.confirm) {
       return colabConfirmBtn(
         JSON.stringify([actName, pid, task.id]),
-        `${baseAttrs}${disAttr}`,
+        `${baseAttrs}${disAttr}${tipAttr}`,
         a.label,
         `${task.job_name || task.id} · ${a.impact}`,
         a.cls,
@@ -1259,9 +1134,9 @@ function colabGrabNextInfo(gp, now, pool = null) {
     }
   }
   const tasks = Array.isArray(gp.tasks) ? gp.tasks : [];
-  const hasReconcileBlock = !!gp.has_reconcile_block || tasks.some(t => t && t.status === "needs_reconcile");
+  const hasReconcileBlock = gp.has_reconcile_block;
   if (hasReconcileBlock) {
-    if (_colabHasReconcileAttention(gp, tasks)) {
+    if (gp.has_reconcile_attention) {
       return {targetAt: null, label: t("colab.grab_st_reconcile_lbl"), text: t("colab.gnext_reconcile_txt"), kind: "reconcile"};
     }
     return {targetAt: null, label: t("colab.supply_reconciling_badge"), text: t("colab.gnext_reconciling_txt"), kind: "reconciling"};
@@ -1508,12 +1383,12 @@ function colabJobKey(act, pid, project, jobs, job, aid = "") {
  * @param {string} label
  */
 function colabWarmReleaseSpec(p, wc, hid, label) {
-  if (!wc || wc.result_retained || wc.state !== "warm_idle" || wc.guard_state === "rescuing" || !LIVE || !p?.is_owner || ME?.write === false) return null;
+  if (!p?.actions || !colabAllowed(wc, "release") || !wc.actions.release.confirm) return null;
   const sname = String(wc.session_name || "").trim();
   const safeHid = String(hid || wc.host_id || "").trim();
   const keyId = sname || safeHid;
   if (!keyId) return null;
-  const resultRisk = wc.result_state === "pending" || wc.result_state === "failed" || wc.rescue_until != null;
+  const resultRisk = wc.actions.release.result_risk;
   const popKey = JSON.stringify(["release-warm", p.pool_id, keyId]);
   const attrs = `data-cp-act="release-warm" data-cpid="${esc(p.pool_id)}" data-sname="${esc(sname)}" data-hid="${esc(safeHid)}"`;
   const title = t("colab.warm_rel_title");
@@ -1568,14 +1443,10 @@ function colabGrabAttTitle(att) {
 
 
 
-/**
- * 统一判定当前登录用户是否有权对 Colab 池内某条任务执行队列/停单/释卡写操作（严格对齐 serve._own_queue 与 ephemeral/stop）：
- * 仅在在线且具备写权限时，管理员（且已为本池成员）或该项目归属人（ME.own 含 project）可操作；
- * 非管理员池主不得对其他成员独立项目的任务展示必定 403 的队列/停单按钮。
- * @param {any} item
- */
-function canControlPoolJob(item) {
-  return !!item?.project && canWrite(item.project);
+// 分页结果也按原任务身份复核，换池或刷新后不沿用旧按钮。
+function colabWaitingAction(p, d, op) {
+  const row = colabQueueView(p).items.find(x => x.project === d.proj && x.queue === d.jobs && x.name === d.job);
+  return colabAllowed(row, op) && (op !== "remove" || (row.actions.remove.confirm && String(row.job_id) === d.jid));
 }
 
 /**
@@ -2203,18 +2074,17 @@ function colabManualIsStopping(pid, s) {
 /**
  * 生成唯一的手工会话「收编入池」按钮（仅池主可写态渲染；含防重加载态、供给暂停、型号不匹配降级与停止中互斥禁用）。
  * @param {string} pid
- * @param {{source: "cli" | "web", name: string, session_name: string, endpoint: string, adoptable: boolean, hasIdent: boolean, accel: string, high_mem: boolean, status: string, host_id: string, instance_id: string, queue_match?: boolean | null, stop_pending?: boolean}} s
+ * @param {{source: "cli" | "web", name: string, session_name: string, endpoint: string, adoptable: boolean, hasIdent: boolean, accel: string, high_mem: boolean, status: string, host_id: string, instance_id: string, queue_match?: boolean | null, actions?: any, stop_pending?: boolean}} s
  * @param {{blocked?: boolean, title?: string}} sm
  * @param {boolean} [canAct]
  */
 function colabManualAdoptBtnHtml(pid, s, sm, canAct = false) {
-  if (!LIVE || !canAct) return "";
+  if (!canAct || !s.actions?.adopt || s.actions.adopt.visible === false) return "";
   const busy = !!COLAB_ADOPTING[colabManualKey(pid, s)];
   const stopping = colabManualIsStopping(pid, s);
   const mismatch = s.queue_match === false;
-  const disp = colabManualDisplay(s);
-  const missingIdent = s.hasIdent === false;
-  const disReason = busy ? "" : (stopping ? t("colab.manual_stopping_tip") : (sm?.blocked ? (sm.title || t("colab.rack_adopt_paused_tip")) : (disp.unavail || (missingIdent ? t("colab.rack_adopt_missing_tip") : ""))));
+  const disReason = busy ? "" : stopping ? t("colab.manual_stopping_tip")
+    : colabAllowed(s, "adopt") ? "" : s.actions.adopt.reason || t("colab.actions_missing");
   const disAttr = busy ? " disabled" : (disReason ? ` disabled ${tip(disReason)}` : "");
   const btnCls = mismatch ? "btn mini-btn" : "btn mini-btn pri";
   const mismatchTitle = !busy && !disReason && mismatch ? ` title="${esc(t("colab.manual_adopt_mismatch_tip"))}"` : "";
@@ -2223,13 +2093,13 @@ function colabManualAdoptBtnHtml(pid, s, sm, canAct = false) {
 }
 
 /**
- * 生成顶部手工实例「停止」按钮与就地内联二次确认组（仅池主可写态且 stoppable 为真，或停止在途态渲染）。
+ * 生成顶部手工实例「停止」按钮与就地内联二次确认组（按服务端动作和本次请求进度渲染）。
  * @param {string} pid
- * @param {{source: "cli" | "web", name: string, session_name: string, endpoint: string, adoptable: boolean, hasIdent: boolean, accel: string, high_mem: boolean, status: string, host_id: string, instance_id: string, queue_match?: boolean | null, stoppable?: boolean, stop_pending?: boolean}} s
+ * @param {{source: "cli" | "web", name: string, session_name: string, endpoint: string, adoptable: boolean, hasIdent: boolean, accel: string, high_mem: boolean, status: string, host_id: string, instance_id: string, queue_match?: boolean | null, actions?: any, stoppable?: boolean, stop_pending?: boolean}} s
  * @param {boolean} [canAct]
  */
 function colabManualStopBtnHtml(pid, s, canAct = false) {
-  if (!LIVE || ME?.write === false) return "";
+  if (!LIVE) return "";
   const key = colabManualKey(pid, s);
   const stopping = colabManualIsStopping(pid, s);
   if (stopping) {
@@ -2237,7 +2107,7 @@ function colabManualStopBtnHtml(pid, s, canAct = false) {
       ? `<button type="button" class="btn mini-btn" disabled>${esc(t("colab.manual_stopping_btn"))}</button>`
       : `<span class="badge b-mute tag-sm">${esc(t("colab.manual_stopping_btn"))}</span>`;
   }
-  if (!canAct || s.stoppable !== true) return "";
+  if (!canAct || !colabAllowed(s, "stop") || !s.actions?.stop.confirm) return "";
   const adopting = !!COLAB_ADOPTING[key];
   if (COLAB_MANUAL_STOP_ASK === key && !adopting) {
     return `<span class="colab-manual-stop-confirm" data-colab-manual-stop-confirm="1"><span class="sm colab-manual-stop-q">${esc(t("colab.manual_stop_confirm_q"))}</span><button type="button" class="btn mini-btn pri dz" ${colabManualStopAttrs(pid, s, "manual-stop-go")}>${esc(t("colab.manual_stop_confirm_go"))}</button><button type="button" class="btn mini-btn" data-cp-act="manual-stop-cancel" data-cpid="${esc(pid)}">${esc(t("common.cancel"))}</button></span>`;
@@ -2252,9 +2122,9 @@ function colabManualStopBtnHtml(pid, s, canAct = false) {
  * 清理当前池中已消失或已不再可停的手工停止内存态。
  * @param {string} pid
  * @param {ReturnType<typeof colabManualSessions>} list
- * @param {boolean} canOwnerAct
+ * @param {boolean} hasSnapshot
  */
-function _colabPruneManualStopState(pid, list, canOwnerAct) {
+function _colabPruneManualStopState(pid, list, hasSnapshot) {
   const byKey = new Map(list.map(s => [colabManualKey(pid, s), s]));
   const pfx = `${pid}:`;
   for (const k of Object.keys(COLAB_MANUAL_STOPPING)) {
@@ -2269,7 +2139,7 @@ function _colabPruneManualStopState(pid, list, canOwnerAct) {
   }
   if (COLAB_MANUAL_STOP_ASK && COLAB_MANUAL_STOP_ASK.startsWith(pfx)) {
     const cur = byKey.get(COLAB_MANUAL_STOP_ASK);
-    if (!cur || !canOwnerAct || cur.stoppable !== true || colabManualIsStopping(pid, cur) || COLAB_ADOPTING[COLAB_MANUAL_STOP_ASK]) {
+    if (!cur || !hasSnapshot || !colabAllowed(cur, "stop") || colabManualIsStopping(pid, cur) || COLAB_ADOPTING[COLAB_MANUAL_STOP_ASK]) {
       COLAB_MANUAL_STOP_ASK = null;
     }
   }
@@ -2280,23 +2150,22 @@ function _colabPruneManualStopState(pid, list, canOwnerAct) {
  * @param {any} src
  * @param {string} pid
  * @param {{blocked?: boolean, title?: string}} sm
- * @param {boolean} [canOwnerAct]
+ * @param {boolean} [hasSnapshot]
  * @param {boolean} [isOwner]
  */
-function colabManualRowsHtml(src, pid, sm, canOwnerAct = false, isOwner = !!src?.is_owner) {
+function colabManualRowsHtml(src, pid, sm, hasSnapshot = false, isOwner = !!src?.is_owner) {
   const list = colabManualSessions(src);
-  _colabPruneManualStopState(pid, list, canOwnerAct);
+  _colabPruneManualStopState(pid, list, hasSnapshot);
   if (!list.length) return "";
-  const showShort = isOwner || canOwnerAct;
+  const showShort = isOwner;
   const rows = list.map(s => {
     const key = colabManualKey(pid, s);
     const disp = colabManualDisplay(s, showShort);
-    const descTxt = disp.unavail
-      || (s.adoptable && !isOwner && !canOwnerAct ? t("colab.rack_adopt_owner_only") : "")
-      || (s.adoptable && isOwner && s.hasIdent === false ? t("colab.rack_adopt_missing_tip") : "");
-    const asking = canOwnerAct && s.stoppable === true && !colabManualIsStopping(pid, s) && !COLAB_ADOPTING[key] && COLAB_MANUAL_STOP_ASK === key;
-    const stopBtn = colabManualStopBtnHtml(pid, s, canOwnerAct);
-    const adoptBtn = asking ? "" : colabManualAdoptBtnHtml(pid, s, sm, canOwnerAct);
+    const adopt = s.actions?.adopt;
+    const descTxt = adopt?.reason_code === "owner_only" ? t("colab.rack_adopt_owner_only") : adopt?.reason || disp.unavail || "";
+    const asking = hasSnapshot && colabAllowed(s, "stop") && !colabManualIsStopping(pid, s) && !COLAB_ADOPTING[key] && COLAB_MANUAL_STOP_ASK === key;
+    const stopBtn = colabManualStopBtnHtml(pid, s, hasSnapshot);
+    const adoptBtn = asking ? "" : colabManualAdoptBtnHtml(pid, s, sm, hasSnapshot);
     const actsHtml = adoptBtn + stopBtn;
     const badgeAttr = disp.badgeTip ? ` ${tip(disp.badgeTip)}` : "";
     const sc = showShort ? s.endpoint_short : "";
@@ -2325,14 +2194,14 @@ function colabManualRowsHtml(src, pid, sm, canOwnerAct = false, isOwner = !!src?
 function colabManualAdoptBanner(p, now = (D?.generated || Date.now() / 1000)) {
   if (colabIsObserver(p)) return "";
   const list = colabManualSessions(p);
-  const canOwnerAct = colabCanOwnerAct(p);
+  const hasSnapshot = LIVE && !!p?.actions;
   if (!list.length) {
-    _colabPruneManualStopState(p.pool_id, list, canOwnerAct);
+    _colabPruneManualStopState(p.pool_id, list, hasSnapshot);
     return "";
   }
   const sm = colabSupplyMeta(p, now);
   const adoptableN = list.filter(s => s.adoptable).length;
-  const rowsHtml = colabManualRowsHtml(p, p.pool_id, sm, canOwnerAct, !!p.is_owner);
+  const rowsHtml = colabManualRowsHtml(p, p.pool_id, sm, hasSnapshot, !!p.is_owner);
   const subCnt = adoptableN < list.length
     ? `<span class="sm mut num">${esc(t("colab.rack_sum_adopt", {n: adoptableN}))}</span>`
     : "";
@@ -2689,10 +2558,10 @@ function colabCompactResBars(p, liveEntries, now) {
   const cuStrip = `<div class="colab-cu-strip${cuLow ? " is-low" : ""}"><span class="pres-lbl">CU</span><span class="colab-cu-val sm num${cuLow ? " bad" : bal == null ? " mut" : ""}"${cuTipParts.length ? " " + tip(cuTipParts.join("\n")) : ""}>${bal != null ? esc(cuShort) : unsyncedCuHtml}${helpTip("colab_cu")}</span><span class="colab-res-acts">${cuLink}</span></div>`;
   const driveStrip = colabDriveResRow(p);
   const syncing = !!COLAB_SYNCING[pid];
-  const needSyncBtn = !!(p.is_owner && p.provider_online && (stale || bal == null || syncing));
-  const canSync = !!(needSyncBtn && LIVE && ME?.write !== false && !syncing);
+  const needSyncBtn = !!(p.actions?.sync?.visible && (stale || bal == null || syncing));
+  const canSync = colabAllowed(p, "sync") && !syncing;
   const syncBtn = needSyncBtn
-    ? `<button type="button" class="btn mini-btn colab-sync-btn" data-cp-act="sync-provider" data-cpid="${esc(pid)}"${canSync ? "" : " disabled"} ${tip(t("colab.res_sync_tip"))}>${esc(syncing ? t("colab.res_syncing") : t("colab.res_sync_now"))}</button>`
+    ? `<button type="button" class="btn mini-btn colab-sync-btn" data-cp-act="sync-provider" data-cpid="${esc(pid)}"${canSync ? "" : " disabled"} ${tip(p.actions?.sync?.reason || t("colab.res_sync_tip"))}>${esc(syncing ? t("colab.res_syncing") : t("colab.res_sync_now"))}</button>`
     : "";
   const rightHtml = `${utilChip}${p.updated ? `<span class="sm mut">${esc(t("colab.res_synced_at", {ts: tsNear(p.updated)}))}</span>` : ""}${syncBtn}`;
   return resWaterBox({rightHtml, rows, footerHtml: cuStrip + driveStrip});
@@ -2704,21 +2573,21 @@ function colabCompactResBars(p, liveEntries, now) {
  * @param {any} task
  */
 function colabRackActions(p, hid, task) {
-  const {qProj, qJobs, qJob, qAid, isManaged, wcActive, curJ, h, shared} = task;
+  const {qProj, qJobs, qJob, qAid, isManaged, curJ, h} = task;
   const hasTaskId = !!(qProj && qJobs && qJob);
-  const canPoolKill = isManaged && wcActive && hasTaskId && !!qAid;
+  const canPoolKill = !!p.actions && colabAllowed(task, "stop") && task.actions.stop.confirm;
   const ltBtn = hasTaskId && canReadPoolJobLog({project: qProj})
     ? logTailBtn({project: qProj, host: isManaged ? p.pool_id : logTailHostForJob(curJ, h), root: curJ?.root || "", jobs: qJobs, job: qJob, attempt_id: qAid, artifact_dir: curJ?.artifact_dir || ""}, {withLabel: true})
     : "";
-  const canCtl = canControlPoolJob({project: qProj || h?.project || ""});
+
   const taskBtn = (act, label, impact, cls) => colabConfirmBtn(
     colabJobKey(act, p.pool_id, qProj, qJobs, qJob, qAid),
     `data-cp-act="${act}" data-cpid="${esc(p.pool_id)}" data-hid="${esc(hid)}" data-managed="1" data-proj="${esc(qProj)}" data-jobs="${esc(qJobs)}" data-job="${esc(qJob)}" data-aid="${esc(qAid)}"`,
     label, `${qProj} / ${qJob} · ${impact}`, cls);
-  const stopKeepBtn = canCtl && canPoolKill
+  const stopKeepBtn = canPoolKill
     ? taskBtn("kill-keep", t("colab.rack_stop_keep"), t("colab.rack_stop_keep_impact"), "btn mini-btn") : "";
   let relBtn = "";
-  if (!shared && canPoolKill && canCtl) {
+  if (p.actions && colabAllowed(task, "stop_release") && task.actions.stop_release.confirm) {
     relBtn = taskBtn("release", t("colab.rack_release"), t("colab.rack_release_impact"), "btn mini-btn dz");
   }
   return {ltBtn, stopKeepBtn, relBtn, canPoolKill};
@@ -2762,7 +2631,7 @@ function colabRackSlots(p, hid, slots, now = (D?.generated || Date.now() / 1000)
       metaParts.push(t("colab.rack_slot_ran", {dur: dur(now - s.started_at)}));
     }
     const actions = visible ? colabRackActions(p, hid, {
-      isManaged: true, shared: true, wcActive: s.state === "running",
+      isManaged: true, actions: s.actions,
       qProj: s.project, qJobs: s.jobs_name, qJob: s.job_name, qAid: s.attempt_id,
     }) : null;
     const actBtns = actions ? `${actions.ltBtn}${actions.stopKeepBtn}` : "";
@@ -3034,30 +2903,24 @@ function colabRacksSec(p, liveEntries, now) {
       resRows.push(`<div class="prc-cpu-row"><span class="prc-cpu-lbl">${esc(t("colab.res_lbl_mem"))}</span>${segBar([{w: mPct, bg: "var(--warn)"}], {cls: "bar prc-cpu-bar"})}<span class="prc-cpu-val num">${hm.mUsed !== null ? g1(hm.mUsed) : "—"}/${g1(hm.mTot)} G</span></div>`);
     }
     const {ltBtn, stopKeepBtn, canPoolKill, relBtn: taskRelease} = colabRackActions(p, hid,
-      {qProj, qJobs, qJob, qAid, isManaged, wcActive, curJ, h, shared});
-    let relBtn = wc?.result_retained ? "" : taskRelease;
-    if (isManaged && wc?.state === "warm_idle" && !isRescuing && !isDriveExpired && LIVE && p.is_owner && !colabIsObserver(p) && ME?.write !== false) {
-      const wSpec = colabWarmReleaseSpec(p, wc, hid, label);
-      if (wSpec) {
-        relBtn = popMenu(
-          "colab-warm-more",
-          `${p.pool_id}:${wSpec.keyId}`,
-          {label: t("colab.btn_more"), cls: "mini-btn", ariaLabel: t("colab.rack_warm_more_aria", {label})},
-          [wSpec.menuItem],
-          {subPops: [wSpec.subPop]},
-        );
-      }
-    } else if (isManaged && isDriveExpired && LIVE && p.is_owner) {
-      relBtn = `<button type="button" class="btn mini-btn dz" disabled ${tip(t("colab.rack_expired_btn_tip"))}>${esc(t("colab.rack_expired_lbl"))}</button>`;
-    } else if (isManaged && isRescuing && LIVE && p.is_owner) {
-      relBtn = `<button type="button" class="btn mini-btn dz" disabled ${tip(t("colab.rack_rescuing_btn_tip"))}>${esc(t("colab.rack_rescuing_btn"))}</button>`;
-    } else if (isManaged && isResetting && LIVE && p.is_owner) {
-      relBtn = `<button type="button" class="btn mini-btn" disabled ${tip(t("colab.rack_resetting_btn_tip"))}>${esc(t("colab.rack_st_resetting"))}</button>`;
-    } else if (isManaged && wc?.state === "draining_release" && LIVE && p.is_owner) {
-      relBtn = `<button type="button" class="btn mini-btn" disabled ${tip(t("colab.rack_draining_btn_tip"))}>${esc(t("colab.rack_st_draining"))}</button>`;
-    } else if (isManaged && !canPoolKill && wc?.state !== "warm_idle" && LIVE && p.is_owner) {
-      relBtn = `<button type="button" class="btn mini-btn dz" disabled ${tip(t("colab.rack_unk_btn_tip"))}>${esc(t("colab.rack_release"))}</button>`;
-    } else if (!isManaged && !colabIsObserver(p) && h && !h.colab_pool && !isReadonlyHost(h) && D.hosts?.includes(h)) {
+      {qProj, qJobs, qJob, qAid, isManaged, actions: wc?.actions, curJ, h});
+    let relBtn = taskRelease;
+    const wSpec = colabWarmReleaseSpec(p, wc, hid, label);
+    if (wSpec) {
+      relBtn = popMenu(
+        "colab-warm-more",
+        `${p.pool_id}:${wSpec.keyId}`,
+        {label: t("colab.btn_more"), cls: "mini-btn", ariaLabel: t("colab.rack_warm_more_aria", {label})},
+        [wSpec.menuItem],
+        {subPops: [wSpec.subPop]},
+      );
+    } else if (!relBtn && !canPoolKill && LIVE && wc?.actions?.release?.visible && wc.actions.release.reason) {
+      // 禁用结论来自服务端，徽标与按钮沿用同一种状态配色。
+      const muted = isResetting || wc.state === "draining_release";
+      const key = isDriveExpired ? "rack_expired_lbl" : isRescuing ? "rack_rescuing_btn"
+        : isResetting ? "rack_st_resetting" : muted ? "rack_st_draining" : "rack_release";
+      relBtn = `<button type="button" class="btn mini-btn${muted && !isDriveExpired && !isRescuing ? "" : " dz"}" disabled ${tip(wc.actions.release.reason)}>${esc(t("colab." + key))}</button>`;
+    } else if (!isManaged && p.actions && !colabIsObserver(p) && h && !h.colab_pool && !isReadonlyHost(h) && D.hosts?.includes(h)) {
       relBtn = ephStopPop(h, "colab", t("colab.rack_release"));
     }
     // 运行中热卡：直接展示估算单价 CU/h 与 max_cu / timeout_min 保护余量；空闲热卡展示参考单价与空闲自动释卡余量；池主附加实例离线兜底与抢救状态
@@ -4475,7 +4338,7 @@ function colabQueueSec(p, hostsById, now = (D?.generated || Date.now() / 1000)) 
       project: isAnon ? null : it.project,
       queue: isAnon ? null : it.queue,
       name: isAnon ? null : it.name,
-      colab_actions: !isAnon,
+      colab_actions: !!p.actions,
       is_pool_owner: !!p.is_owner,
     };
   });
@@ -5381,7 +5244,7 @@ function colabPoolHeaderActs(p) {
   const grabBtn = `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}">${icon("zap")}${esc(t("colab.hd_grab_policy"))}</button>`;
   if (p.is_owner) {
     const syncing = !!COLAB_SYNCING[pid];
-    const canSync = !!(LIVE && ME?.write !== false && p.provider_online && !syncing);
+    const canSync = colabAllowed(p, "sync") && !syncing;
     const liveMem = CED && CED.pid === pid && CED.membersData ? CED : null;
     const pendCnt = liveMem ? (liveMem.pendingInvites || []).length : Number(p.pending_invites_count || 0);
     const revCnt = liveMem ? (liveMem.revocations || []).length : Number(p.revocations_count || 0);
@@ -5415,7 +5278,7 @@ function colabPoolHeaderActs(p) {
       },
       {
         label: syncing ? t("colab.res_syncing") : t("colab.hd_sync_now"),
-        sub: p.provider_online ? t("colab.hd_sync_sub_on") : t("colab.supply_unconf_lbl"),
+        sub: p.actions?.sync?.reason || (p.actions ? t("colab.hd_sync_sub_on") : t("colab.actions_missing")),
         ico: "renew",
         disabled: !canSync,
         attrs: `data-cp-act="sync-provider" data-cpid="${esc(pid)}"`,
@@ -5428,7 +5291,7 @@ function colabPoolHeaderActs(p) {
       },
     ];
     const moreBtn = popMenu("colab-pool-more", pid, {label: t("colab.btn_more"), cls: "mini-btn", ariaLabel: t("colab.hd_pool_more_aria", {label: p.label || pid})}, items);
-    return `${memBtn}${grabBtn}${moreBtn}`;
+    return `${colabHasMembersEntry(p) ? memBtn : ""}${grabBtn}${moreBtn}`;
   }
   const hasMemEntry = colabHasMembersEntry(p);
   const memBtn = hasMemEntry
@@ -5512,10 +5375,10 @@ function colabGrabProgressSec(p, now) {
   }
   const activeTasks = Array.isArray(gp.tasks) ? gp.tasks : [];
   const partialAtt = !!(att && att.waiting_count > 0 && (att.tripped || att.paused));
-  const tripCount = Number(att?.tripped_count ?? (att?.tripped ? activeTasks.filter(x => x?.status === "tripped").length : 0));
+  const tripCount = Number(att?.tripped_count || 0);
   const hasAutoBackoff = activeTasks.some(colabGrabIsAutoBackoff);
   const allAutoBackoff = activeTasks.length > 0 && activeTasks.every(colabGrabIsAutoBackoff);
-  const canWriteGrab = isOwner && !isObs && LIVE && ME?.write !== false;
+  const canWriteGrab = colabAllowed(p, "grab_settings");
   const busy = !!COLAB_GRAB_BUSY[p.pool_id];
   const rawNextInfo = att?.account_blocked ? null : colabGrabNextInfo(gp, now, p);
   const nextInfo = rawNextInfo && partialAtt && ["wait", "tier", "rl", "probe"].includes(rawNextInfo.kind)
@@ -5576,7 +5439,7 @@ function colabGrabProgressSec(p, now) {
     ? `<div class="colab-grab-cool sm mut">${esc(t("colab.gp_cool_row", {items: coolEntries.map(([k, u]) => t("colab.gp_cool_item", {tier: colabTierKeyLabel(k), rem: colabGrabCountdownStr(Number(u) - now), at: tsHM(Number(u))})).join(" · ")}))}</div>`
     : "";
   const unfreezeView = COLAB_UNFREEZE_HOST[p.pool_id] || (CGRAB && CGRAB.pid === p.pool_id ? CGRAB.data : null);
-  const unfreezeBtn = gp.lease_frozen && canWriteGrab
+  const unfreezeBtn = colabAllowed(p, "unfreeze") && p.actions.unfreeze.visible && p.actions.unfreeze.confirm
     ? colabConfirmBtn(
       JSON.stringify(["grab-unfreeze", p.pool_id]),
       `data-cp-act="grab-unfreeze" data-cpid="${esc(p.pool_id)}"${busy ? " disabled" : ""}`,
@@ -5586,19 +5449,7 @@ function colabGrabProgressSec(p, now) {
     )
     : "";
   const drawerBtn = isObs ? "" : `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(p.pool_id))}">${isOwner ? `${icon("zap")}${esc(t("colab.hd_grab_policy"))}` : esc(t("colab.gp_view_detail"))}</button>`;
-  const sm = colabSupplyMeta(p, now);
-  const actCtx = {
-    canManage: canWriteGrab,
-    leaseFrozen: gp.lease_frozen,
-    providerFrozen: gp.provider_frozen,
-    providerStatus: sm.kind === "unconfigured" ? null : gp.provider_status,
-    rateLimitUntil: gp.rate_limit_until,
-    providerOnline: !!p.provider_online,
-    providerReconciled: p.provider_info && Object.prototype.hasOwnProperty.call(p.provider_info, "reconciled") ? !!p.provider_info.reconciled : true,
-    busy,
-    now,
-  };
-
+  const actCtx = {busy};
   const taskRows = (gp.tasks || []).map(task => {
     const stMeta = colabGrabStatusMeta(task.status, task);
     const reasonMeta = colabGrabReasonMeta(task.last_reason);
@@ -5612,7 +5463,7 @@ function colabGrabProgressSec(p, now) {
     const retryTxt = task.next_retry_at && task.next_retry_at > now
       ? t(colabGrabIsAutoBackoff(task) ? "colab.gp_auto_retry_at" : "colab.gp_next_retry", {ts: tsHM(task.next_retry_at)})
       : "";
-    const actsHtml = colabGrabActionBtns(p.pool_id, task, actCtx, "card");
+    const actsHtml = p.actions ? colabGrabActionBtns(p.pool_id, task, actCtx, "card") : "";
     const titleItem = task.project && task.job_name ? `${task.project} / ${task.job_name}` : (task.job_name || task.id);
     const matchMeta = _colabGrabTaskMatchMeta(task);
     const matchTagHtml = _colabManualMatchTagHtml(matchMeta.accel, matchMeta.shortCode, isOwner);
@@ -5636,7 +5487,7 @@ function colabGrabProgressSec(p, now) {
   const fallbackMsg = !taskRows && att?.msg
     ? `<div class="colab-grab-fallback sm mut">${esc(colabFriendlyErr(att.msg, t("colab.gp_fallback_drawer")))}</div>`
     : "";
-  const roHint = !isOwner ? `<span class="badge b-mute tag-sm">${esc(t("colab.gp_readonly"))}</span>` : "";
+  const roHint = !canWriteGrab ? `<span class="badge b-mute tag-sm">${esc(t("colab.gp_readonly"))}</span>` : "";
   const wg = colabWebGuideOf(p, gp);
   const webGuideHtml = wg
     ? `<div class="colab-grab-guide" data-colab-web-guide="${esc(p.pool_id)}"><span class="colab-grab-guide-txt sm">${esc(t("colab.gp_web_guide_msg", {min: wg.minutes, targets: wg.targets_text}))}</span><a class="btn mini-btn colab-grab-guide-link" href="${esc(COLAB_WEB_URL)}" target="_blank" rel="noopener noreferrer">${esc(t("colab.gp_web_guide_btn"))}</a></div>`
@@ -5871,7 +5722,7 @@ function colabDriveSetupStrip(p) {
  */
 function colabLeavePoolSpec(p) {
   if (!p || p.is_owner || colabIsObserver(p)) return null;
-  const canLeave = !LIVE || !!ME?.account;
+  const canLeave = colabAllowed(p, "leave") && p.actions.leave.confirm;
   const popKey = JSON.stringify(["leave-pool", p.pool_id]);
   const attrs = `data-cp-act="leave-pool" data-cpid="${esc(p.pool_id)}"`;
   const impact = t("colab.leave_impact", {label: p.label || p.pool_id});
@@ -5887,7 +5738,7 @@ function colabLeavePoolSpec(p) {
       danger: true,
       disabled: !canLeave,
       attrs,
-      tip: canLeave ? impact : t("colab.leave_tip_ro"),
+      tip: canLeave ? impact : p.actions?.leave?.reason || t("colab.leave_tip_ro"),
     },
     subPop: {
       open: popIs("colab", popKey),
@@ -6029,6 +5880,7 @@ function colabPoolCard(p, hostsById, now) {
       ${slimBarHtml}
     </div>
     ${manualBannerHtml}
+    ${!p.actions || !LIVE ? `<div class="lanbar ro-notice">${esc(t("colab.actions_missing"))}</div>` : ""}
     ${supplyBannerHtml}
     ${upgradeBannerHtml}
     ${driveStripHtml}
@@ -6289,7 +6141,7 @@ function colabEditInit(pid, section = "") {
     revocations: Array.isArray(preMembers?.revocations) ? [...preMembers.revocations] : [],
     inviteDraft: [],
     membersData: preMembers,
-    membersLoading: LIVE && !!ME?.account && (isOwner || canManageW) && needMembers && !preMembers,
+    membersLoading: ME?.account && colabHasMembersEntry(p) && needMembers && !preMembers,
     membersErr: null,
     membersReqId: 0,
     memberBusy: {},
@@ -6297,9 +6149,9 @@ function colabEditInit(pid, section = "") {
     origForm: {...initForm, weights: {...initWeights}},
     form: initForm,
   };
-  if (LIVE && isOwner && mode === "members") extCandsNeed();
+  if (colabHasMembersEntry(p) && mode === "members") extCandsNeed();
   if (LIVE && needHost) colabLoadHostView(CED);
-  if (LIVE && ME?.account && (isOwner || canManageW) && needMembers) colabLoadMembers(CED);
+  if (ME?.account && colabHasMembersEntry(p) && needMembers) colabLoadMembers(CED);
 }
 async function colabLoadHostView(st) {
   try {
@@ -6441,23 +6293,21 @@ function colabPublicSec(st, p, owner, isOwner, canEditPolicy) {
     : `<span class="badge b-mute">${esc(t(COLAB_PUB_POLICY_LABELS[curPolicy]))}</span>`;
   const usage = isOwner && p?.public_drive?.usage ? p.public_drive.usage : null;
   const usageLine = usage ? `<div class="sm mut">${esc(t("colab.pub_usage", {n: Number(usage.active) || 0, last: usage.last_used_at ? t("colab.pub_usage_last", {ts: tsNear(usage.last_used_at)}) : ""}))}</div>` : "";
-  const meLow = String(ME?.name || "").toLowerCase();
   const subRows = subs.map((/** @type {any} */ row) => {
     const u = String(row?.user || "");
     const res = String(row?.resource || "");
     const stKey = String(row?.state || "pending");
     const hit = COLAB_PUB_STATE_META[stKey];
     const [stLbl, stCls] = hit ? [t(hit[0]), hit[1]] : [stKey, "b-mute"];
-    const canApprove = (stKey === "pending" || stKey === "failed") && isOwner && LIVE;
-    const canDrop = stKey === "pending" || stKey === "approved" || stKey === "failed" || stKey === "copying";
+    const canApprove = !!p.actions && colabAllowed(row, "approve") && !apvSet?.has(`${u.toLowerCase()}\0${res}`);
     const busyDis = st.busy || st.pubBusy ? " disabled" : "";
     const acts = [];
     if (canApprove) {
-      const apvDis = st.busy || st.pubBusy || curPolicy === "owner_only" ? " disabled" : "";
+      const apvDis = st.busy || st.pubBusy || st.publicPolicyOverride ? " disabled" : "";
       const apvTip = curPolicy === "owner_only" ? ` ${tip(t("colab.pub_hint_owner_only"))}` : "";
       acts.push(`<button type="button" class="btn pri mini-btn" data-ced="pub-approve" data-u="${esc(u)}" data-res="${esc(res)}"${apvDis}${apvTip}>${esc(t("colab.pub_approve_btn"))}</button>`);
     }
-    if (canDrop && isOwner && LIVE) {
+    if (p.actions && colabAllowed(row, "reject") && row.actions.reject.confirm) {
       acts.push(colabConfirmBtn(
         JSON.stringify(["pub-reject", st.pid, u, res]),
         `data-ced="pub-reject" data-u="${esc(u)}" data-res="${esc(res)}"${busyDis}`,
@@ -6465,7 +6315,7 @@ function colabPublicSec(st, p, owner, isOwner, canEditPolicy) {
         t("colab.pub_reject_impact", {user: u, res}),
         "btn mini-btn dz",
       ));
-    } else if (canDrop && !isOwner && meLow && u.toLowerCase() === meLow && LIVE) {
+    } else if (p.actions && colabAllowed(row, "withdraw") && row.actions.withdraw.confirm) {
       acts.push(colabConfirmBtn(
         JSON.stringify(["pub-withdraw", st.pid, res]),
         `data-ced="pub-withdraw" data-res="${esc(res)}"${busyDis}`,
@@ -6615,8 +6465,7 @@ function colabAdvSummary(f) {
 }
 function colabCanEdit(pid) {
   const p = colabPoolsList().find(x => x.pool_id === pid);
-  if (p) return !!p.is_owner && !objReadonly(p) && !colabIsObserver(p);
-  return !LIVE || pid.toLowerCase() === `colab:${ME?.name}`.toLowerCase();
+  return colabAllowed(p, "edit_config");
 }
 /**
  * 统一解析编辑抽屉当前正式成员权重行与均分状态（严禁把待接受邀请或邀请草稿计入权重）。
@@ -6844,7 +6693,8 @@ function colabMembersManageSec(st, p, owner, isOwner, canViewAdminMembers) {
   const activeCount = (st.activeMembers || []).length + 1;
   const pendList = st.pendingInvites || [];
   const revList = st.revocations || [];
-  const canWrite = LIVE && isOwner && ME?.write !== false && !st.busy;
+  const canWrite = colabAllowed(p, "manage_members") && !st.busy;
+  const canShare = colabAllowed(p, "manage_sharing") && !st.busy;
 
   if (!canViewAdminMembers) {
     const myDrive = colabMyDriveOf(p);
@@ -6900,7 +6750,7 @@ function colabMembersManageSec(st, p, owner, isOwner, canViewAdminMembers) {
       shareHtml = `<span class="badge b-${dm.level} tag-sm">${esc(dm.badge)}</span>`;
       if (dm.reason) shareHtml += `<span class="colab-mem-reason sm mut">${esc(dm.reason)}</span>`;
       if (isOwner && dm.canRetry) {
-        retryBtn = `<button type="button" class="btn mini-btn" data-ced="retry-share" data-u="${esc(u)}"${!canWrite || rowBusy ? " disabled" : ""}>${esc(rowBusy ? t("colab.mem_processing") : t("colab.mem_retry_share"))}</button>`;
+        retryBtn = `<button type="button" class="btn mini-btn" data-ced="retry-share" data-u="${esc(u)}"${!canShare || rowBusy ? " disabled" : ""}>${esc(rowBusy ? t("colab.mem_processing") : t("colab.mem_retry_share"))}</button>`;
       }
     }
     if (!isOwnRow && m.public_share) {
@@ -6953,7 +6803,7 @@ function colabMembersManageSec(st, p, owner, isOwner, canViewAdminMembers) {
       const dm = colabDriveShareMeta(rv.drive_share);
       const rowBusy = !!st.memberBusy?.[u];
       const retryBtn = isOwner && dm.canRetry
-        ? `<button type="button" class="btn mini-btn" data-ced="retry-share" data-u="${esc(u)}"${!canWrite || rowBusy ? " disabled" : ""}>${esc(rowBusy ? t("colab.mem_processing") : t("colab.mem_retry_revoke"))}</button>`
+        ? `<button type="button" class="btn mini-btn" data-ced="retry-share" data-u="${esc(u)}"${!canShare || rowBusy ? " disabled" : ""}>${esc(rowBusy ? t("colab.mem_processing") : t("colab.mem_retry_revoke"))}</button>`
         : "";
       return `<div class="colab-mem-row" data-colab-revocation="${esc(u)}">
         <div class="colab-mem-info"><div class="colab-mem-top"><b>${esc(u)}</b><span class="badge b-${dm.level} tag-sm">${esc(dm.badge)}</span><span class="colab-mem-reason sm mut">${esc(dm.reason || dm.text)}</span></div></div>
@@ -7026,8 +6876,8 @@ function colabEditDrawer(pid, section = "") {
       + `<footer class="dft"><div class="rn"><button type="button" class="btn" data-dclose>${esc(t("common.close"))}</button></div></footer>`;
   }
   const isOwner = colabCanEdit(pid);
-  const canEditWeights = isOwner || colabCanManageWeights(p);
-  const canViewAdminMembers = isOwner || colabCanManageWeights(p);
+  const canEditWeights = colabCanManageWeights(p);
+  const canViewAdminMembers = colabAllowed(p, "manage_members");
   const isMulti = (st.activeMembers || []).length >= 1;
   const dis = !LIVE || !isOwner || st.busy ? " disabled" : "";
   const errHtml = st.err ? `<div class="rn-err">${esc(st.err)}</div>` : "";
@@ -7116,10 +6966,10 @@ function colabEditDrawer(pid, section = "") {
     </details>
   </section>`;
 
-  const hasMemEntry = isOwner || colabHasMembersEntry(p);
+  const hasMemEntry = colabHasMembersEntry(p);
   const memSec = hasMemEntry || !canViewAdminMembers ? "" : colabMembersManageSec(st, p, owner, isOwner, canViewAdminMembers);
-  const weightSec = hasMemEntry || colabIsObserver(p) || (!!ME?.admin && !isOwner) ? "" : colabWeightSec(st, p, owner, isOwner, canEditWeights);
-  const pubSec = colabPublicSec(st, p, owner, isOwner, canEditWeights);
+  const weightSec = hasMemEntry || colabIsObserver(p) || (p?.viewer_role === "admin") ? "" : colabWeightSec(st, p, owner, isOwner, canEditWeights);
+  const pubSec = colabPublicSec(st, p, owner, isOwner, colabAllowed(p, "save_policy"));
 
   const showManualExp = p?.pre_open !== false;
   const subMode = f.sub_expiry_mode === "90d" ? "90d" : "monthly";
@@ -7156,7 +7006,8 @@ function colabEditDrawer(pid, section = "") {
   const provBadgeCls = provMeta.level === "ok" ? "b-ok" : (provMeta.level === "bad" ? "b-bad" : (provMeta.level === "warn" ? "b-warn" : "b-mute"));
   const provConfigured = !!(st.hostView?.provider?.configured ?? p?.provider_info?.configured);
   const actionDis = st.hostLoading ? " disabled" : dis;
-  const tokenBtn = (act, label) => colabConfirmBtn(JSON.stringify([act, pid]), `data-ced="${act}"${actionDis}`, label,
+  const tokenDis = colabAllowed(p, "provider_token") ? actionDis : " disabled";
+  const tokenBtn = (act, label) => colabConfirmBtn(JSON.stringify([act, pid]), `data-ced="${act}"${tokenDis}`, label,
     t("colab.ed_tok_impact"));
   const ownerAiPrompt = isOwner
     ? (provUp.needed || (provPool.provider_online && provDriveMeta.known && !provDriveMeta.autoSyncReady)
@@ -7165,7 +7016,7 @@ function colabEditDrawer(pid, section = "") {
     : "";
   const tokenActsHtml = `<div class="rn" style="margin-top:8px">
       ${provConfigured ? tokenBtn("tok-issue", t("colab.ed_tok_rotate")) + tokenBtn("tok-revoke", t("colab.ed_tok_revoke"))
-        : `<button type="button" class="btn mini-btn" data-ced="tok-issue"${actionDis}>${esc(t("colab.ed_tok_issue"))}</button>`}
+        : `<button type="button" class="btn mini-btn" data-ced="tok-issue"${tokenDis}>${esc(t("colab.ed_tok_issue"))}</button>`}
     </div>`;
   const provSyncOnly = !!(provPool.provider_online && provDriveMeta.ready && provDriveMeta.syncProtocol === 1 && !provDriveMeta.autoSyncReady);
   const provSyncExtraHtml = provSyncOnly ? (() => {
@@ -7519,13 +7370,10 @@ async function colabSave(st) {
   const p = colabPoolsList().find(x => x.pool_id === st.pid);
   const isOwner = colabCanEdit(st.pid);
   if (st.mode === "members") {
-    if (isOwner || colabCanManageWeights(p)) return colabSaveWeightsOnly(st);
-    return;
-  }
-  if (!isOwner) {
     if (colabCanManageWeights(p)) return colabSaveWeightsOnly(st);
     return;
   }
+  if (!isOwner) return;
   const v = colabValidateEditForm(st);
   if (!("cfgPatch" in v)) { st.err = v.err; return render(false); }
   const {cfgPatch, subPatch} = v;
@@ -7571,14 +7419,14 @@ async function colabEditAct(act, d = {}) {
   const st = CED, f = st.form;
   const p = colabPoolsList().find(x => x.pool_id === st.pid);
   const isOwner = colabCanEdit(st.pid);
-  const canEditW = isOwner || colabCanManageWeights(p);
+  const canEditW = colabCanManageWeights(p);
   st.err = null;
   if (act === "reload-members") {
-    if (LIVE && ME?.account && (isOwner || canEditW)) colabLoadMembers(st);
+    if (ME?.account && colabHasMembersEntry(p)) colabLoadMembers(st);
     return;
   }
   if (act === "leave-pool") {
-    if (!LIVE || !ME?.account || isOwner) return;
+    if (!colabAllowed(p, "leave") || !p.actions.leave.confirm) return;
     if (!colabConfirmed(JSON.stringify(["leave-pool", st.pid]), d.cpYes)) return;
     st.busy = true; st.note = null; render(false);
     try {
@@ -7674,7 +7522,7 @@ async function colabEditAct(act, d = {}) {
     f.weights = nextW;
     return render(false);
   }
-  if (!LIVE || ME?.write === false) return;
+  if (!LIVE || !p?.actions) return;
   st.note = null;
   if (act === "save") {
     if (st.mode === "members") {
@@ -7706,7 +7554,7 @@ async function colabEditAct(act, d = {}) {
     return;
   }
   if (act === "public-policy" && d.v && Object.prototype.hasOwnProperty.call(COLAB_PUB_POLICY_LABELS, d.v)) {
-    if (!canEditW || st.pubBusy) return;
+    if (!colabAllowed(p, "save_policy") || st.pubBusy) return;
     st.pubBusy = true; render(false);
     try {
       await colabPost(colabPoolApi(st.pid, "/public-policy"), {public_policy: d.v}, t("colab.act_pub_policy"));
@@ -7720,6 +7568,12 @@ async function colabEditAct(act, d = {}) {
       if (CED === st) { st.pubBusy = false; render(false); }
     }
     return;
+  }
+  if (act.startsWith("pub-")) {
+    const op = act.slice(4);
+    const u = op === "withdraw" ? ME?.name : d.u;
+    const row = p.public_submissions?.find(x => x.user === u && x.resource === d.res);
+    if (st.pubBusy || !colabAllowed(row, op) || (op !== "approve" && !row.actions[op].confirm)) return;
   }
   if (act === "pub-withdraw" && d.res) {
     const res = String(d.res);
@@ -7742,7 +7596,6 @@ async function colabEditAct(act, d = {}) {
     return;
   }
   if (act === "pub-approve" && d.res && d.u) {
-    if (!isOwner || st.pubBusy) return;
     const res = String(d.res), u = String(d.u);
     st.pubBusy = true; render(false);
     try {
@@ -7761,7 +7614,6 @@ async function colabEditAct(act, d = {}) {
     return;
   }
   if (act === "pub-reject" && d.res && d.u) {
-    if (!isOwner) return;
     const res = String(d.res), u = String(d.u);
     if (!colabConfirmed(JSON.stringify(["pub-reject", st.pid, u, res]), d.cpYes)) return;
     st.pubBusy = true; render(false);
@@ -7780,7 +7632,8 @@ async function colabEditAct(act, d = {}) {
     }
     return;
   }
-  if (!isOwner) return;
+  if (act === "retry-share" && !colabAllowed(p, "manage_sharing")) return;
+  if (["send-invites", "remove-member", "withdraw-invite"].includes(act) && !colabAllowed(p, "manage_members")) return;
   if (act === "send-invites") {
     if (!(st.inviteDraft || []).length) return;
     st.busy = true; render(false);
@@ -7865,9 +7718,10 @@ async function colabEditAct(act, d = {}) {
   }
   if (st.hostLoading) return;
   if (act === "tok-issue" || act === "tok-revoke") {
+    if (!colabAllowed(p, "provider_token")) return;
     const configured = st.hostView?.provider?.configured ?? p?.provider_info?.configured;
     const action = act === "tok-revoke" ? "revoke" : (configured ? "rotate" : "issue");
-    if (action !== "issue" && !colabConfirmed(JSON.stringify([act, st.pid]), d.cpYes)) return;
+    if (action !== "issue" && (!p.actions.provider_token.confirm || !colabConfirmed(JSON.stringify([act, st.pid]), d.cpYes))) return;
     st.busy = true; render(false);
     try {
       const j = await colabPost(colabPoolApi(st.pid, "/provider/token"), {action}, t("colab.act_tok_update"));
@@ -7932,8 +7786,7 @@ bindAxisSlider("colab-grab", {
     if (!CGRAB || CGRAB.busy || CGRAB.loading) return null;
     const pid = root.getAttribute("data-pid") || "";
     if (pid && CGRAB.pid !== pid) return null;
-    const d = CGRAB.data, pSnap = colabPoolsList().find(x => x.pool_id === CGRAB.pid);
-    const isOwner = !!(d?.is_owner ?? pSnap?.is_owner);
+    const d = CGRAB.data;
     const cfg = CGRAB.cfg || colabGrabSyncCfg(d);
     return {
       mode: "single",
@@ -7941,7 +7794,7 @@ bindAxisSlider("colab-grab", {
       val: colabGrabCfgSec(cfg),
       snap: grabIntervalSnapSec,
       step: grabIntervalStepSec,
-      disabled: !(isOwner && LIVE && ME?.write !== false) || CGRAB.busy || CGRAB.loading,
+      disabled: !colabAllowed(d, "grab_settings") || CGRAB.busy || CGRAB.loading,
       formatVal: axisFmtSec,
     };
   },
@@ -8024,10 +7877,10 @@ function colabGrabInput(el) {
  * @param {string} [yes]
  */
 async function colabGrabAct(action, tid, yes = "") {
-  if (!CGRAB || CGRAB.loading || CGRAB.busy || !LIVE || ME?.write === false) return;
+  if (!CGRAB || CGRAB.loading || CGRAB.busy || !LIVE || !CGRAB.data?.actions) return;
   const st = CGRAB;
   if (action.startsWith("gpu-") || action === "save-cfg") {
-    if (!st.data?.is_owner || !st.cfg) return;
+    if (!colabAllowed(st.data, "grab_settings") || !st.cfg) return;
     if (action.startsWith("gpu-")) {
       const list = st.cfg.targets, i = Number(tid), specs = st.data.accel_specs;
       if (action === "gpu-reset") list.length = 0;
@@ -8042,7 +7895,7 @@ async function colabGrabAct(action, tid, yes = "") {
     }
   }
   if (action === "unfreeze") {
-    if (!st.data?.is_owner) return;
+    if (!colabAllowed(st.data, "unfreeze") || !st.data.actions.unfreeze.confirm) return;
     const key = JSON.stringify(["unfreeze", st.pid]);
     if (yes !== "1") {
       if (!popIs("colab", key)) {
@@ -8055,7 +7908,11 @@ async function colabGrabAct(action, tid, yes = "") {
     }
     if (!colabConfirmed(key, yes)) return;
   }
-  if (["pause", "cancel"].includes(action) && !colabConfirmed(JSON.stringify([action, st.pid, tid]), yes)) return;
+  if (action !== "unfreeze" && action !== "save-cfg") {
+    const task = st.data.grab?.tasks?.find(x => x.id === tid);
+    if (!colabAllowed(task, action)) return;
+    if (task.actions[action].confirm && !colabConfirmed(JSON.stringify([action, st.pid, tid]), yes)) return;
+  }
   st.busy = true; st.err = null; st.note = null; render(false);
   try {
     if (action === "save-cfg") {
@@ -8193,7 +8050,7 @@ function colabGrabTargetEditor(list, dis, specs) {
 
 // Colab 抢卡策略允许机型拖拽排顺位（复用 common.js 的 sortBind；键盘与触控亦支持 ↑↓ 按钮）
 sortBind({handle: ".colab-gpu-hd[data-cgrab-sort]", row: ".colab-gpu-row[data-cgrab-row]", drop(row, from, to) {
-  if (!CGRAB || CGRAB.busy || CGRAB.loading || !CGRAB.data?.is_owner || !CGRAB.cfg || !LIVE || ME?.write === false) return;
+  if (!CGRAB || CGRAB.busy || CGRAB.loading || !colabAllowed(CGRAB.data, "grab_settings") || !CGRAB.cfg) return;
   const list = CGRAB.cfg.targets, specs = CGRAB.data.accel_specs, selLen = list.length;
   let changed = false;
   if (from >= 0 && from < selLen) {
@@ -8228,16 +8085,15 @@ function colabGrabDrawer(pid) {
   }
   const st = CGRAB, d = st.data, grab = d?.grab || {}, tasks = grab.tasks || [], history = grab.history || [];
   const pSnap = colabPoolsList().find(x => x.pool_id === pid);
-  if (colabIsObserver(pSnap) || (isAdminView() && (d?.role === "observer" || (d && objReadonly(d))))) {
+  if (colabIsObserver(pSnap) || colabIsObserver(d)) {
     return dHead(`<span class="fav">${icon("zap")}</span>`, esc(t("common.auto_grab")), esc(t("colab.obs_ro_badge")))
       + `<div class="db"><div class="lanbar ro-notice" data-colab-ro-note="1">${esc(t("colab.obs_drw_ro"))}</div></div>`
       + `<footer class="dft"><div class="rn"><button type="button" class="btn" data-dclose>${esc(t("common.close"))}</button></div></footer>`;
   }
   const isOwner = !!(d?.is_owner ?? pSnap?.is_owner);
-  const canWriteGrab = !!d?.is_owner && LIVE && ME?.write !== false;
+  const canWriteGrab = colabAllowed(d, "grab_settings");
   const provObj = d?.provider;
   const provOnline = !!(provObj?.online ?? pSnap?.provider_online);
-  const provReconciled = provObj && Object.prototype.hasOwnProperty.call(provObj, "reconciled") ? !!provObj.reconciled : true;
   const now = D.generated || Date.now() / 1000;
   const isFrozen = !!(d?.lease_frozen ?? grab.lease_frozen ?? pSnap?.lease_frozen);
   const provFrozen = !!(d?.provider_frozen ?? pSnap?.provider_frozen);
@@ -8263,14 +8119,11 @@ function colabGrabDrawer(pid) {
     } : {}),
   };
   const supplyBanner = colabSupplyBanner(drawerPool, now, {surface: "drawer"});
-  const rlUntil = d?.grab && Object.prototype.hasOwnProperty.call(d.grab, "rate_limit_until")
-    ? d.grab.rate_limit_until
-    : pSnap?.grab_progress?.rate_limit_until;
   const frozenDesc = provFrozen
     ? t("colab.gd_frozen_both")
     : t("colab.gd_frozen_only");
   const frozenBar = isFrozen
-    ? `<div class="lanbar bad" style="margin-bottom:8px"><b>${esc(t("colab.gd_frozen_title"))}</b><span>${esc(frozenDesc)}</span><span class="sp"></span>${canWriteGrab ? colabConfirmBtn(JSON.stringify(["unfreeze", st.pid]), `data-cgrab="unfreeze" data-tid=""${st.busy ? " disabled" : ""}`, t("colab.gp_unfreeze"), colabUnfreezeImpact(d || COLAB_UNFREEZE_HOST[st.pid], pSnap?.grab_progress), "btn mini-btn pri") : ""}</div>`
+    ? `<div class="lanbar bad" style="margin-bottom:8px"><b>${esc(t("colab.gd_frozen_title"))}</b><span>${esc(frozenDesc)}</span><span class="sp"></span>${colabAllowed(d, "unfreeze") && d.actions.unfreeze.confirm ? colabConfirmBtn(JSON.stringify(["unfreeze", st.pid]), `data-cgrab="unfreeze" data-tid=""${st.busy ? " disabled" : ""}`, t("colab.gp_unfreeze"), colabUnfreezeImpact(d || COLAB_UNFREEZE_HOST[st.pid], pSnap?.grab_progress), "btn mini-btn pri") : ""}</div>`
     : "";
   const cfg = st.cfg || colabGrabSyncCfg(d);
   const axSec = colabGrabCfgSec(cfg);
@@ -8305,45 +8158,32 @@ function colabGrabDrawer(pid) {
     <div class="rn" style="margin-top:8px"><button type="button" class="btn mini-btn pri" data-cgrab="save-cfg" data-tid=""${disCfg}>${esc(t("colab.gd_save_btn"))}</button></div>` : ""}
   </section>`;
 
-  const drawerSupply = colabSupplyMeta(drawerPool, now);
-  const actCtx = {
-    canManage: canWriteGrab,
-    leaseFrozen: isFrozen,
-    providerFrozen: provFrozen,
-    providerStatus: drawerSupply.kind === "unconfigured" ? null : provStatus,
-    rateLimitUntil: rlUntil,
-    providerOnline: provOnline,
-    providerReconciled: provReconciled,
-    busy: st.busy,
-    now,
-  };
+  const actCtx = {busy: st.busy};
   const gpTasks = Array.isArray(d?.grab_progress?.tasks)
     ? d.grab_progress.tasks
     : (Array.isArray(pSnap?.grab_progress?.tasks) ? pSnap.grab_progress.tasks : []);
   const rows = tasks.length ? tasks.map(task => {
-    const gpTask = gpTasks.find(x => x && x.id === task.id) || null;
-    const taskMeta = gpTask ? {...gpTask, ...task, backoff_stage: task.backoff_stage ?? gpTask.backoff_stage, trip_kind: task.trip_kind ?? gpTask.trip_kind} : task;
-    const stMeta = colabGrabStatusMeta(taskMeta.status, taskMeta);
-    const reasonMeta = colabGrabReasonMeta(taskMeta.last_reason);
-    const reasonTag = reasonMeta && taskMeta.last_reason === "session_cap"
+    const stMeta = colabGrabStatusMeta(task.status, task);
+    const reasonMeta = colabGrabReasonMeta(task.last_reason);
+    const reasonTag = reasonMeta && task.last_reason === "session_cap"
       ? `<span class="badge ${reasonMeta.cls} tag-sm">${esc(reasonMeta.label)}</span>`
       : "";
-    const matchMeta = _colabGrabTaskMatchMeta(taskMeta, gpTasks);
+    const matchMeta = _colabGrabTaskMatchMeta(task, gpTasks);
     const matchTagHtml = _colabManualMatchTagHtml(matchMeta.accel, matchMeta.shortCode, isOwner);
-    const att = colabGrabTaskNeedsAttention(taskMeta);
-    const acts = colabGrabActionBtns(pid, taskMeta, actCtx, "drawer");
-    const noteTxt = colabFriendlyErr(colabGrabTaskNoteRaw(taskMeta, reasonMeta), "");
-    const tryN = Math.max(Number(taskMeta.try_count || 0), Number(taskMeta.err_count || 0) + (taskMeta.attempt ? 1 : 0));
+    const att = colabGrabTaskNeedsAttention(task);
+    const acts = d?.actions ? colabGrabActionBtns(pid, task, actCtx, "drawer") : "";
+    const noteTxt = colabFriendlyErr(colabGrabTaskNoteRaw(task, reasonMeta), "");
+    const tryN = Number(task.try_count || 0);
     const drawerInelig = d?.ineligible_tiers || d?.grab?.ineligible_tiers || pSnap?.grab_progress?.ineligible_tiers;
     const metaBits = [
-      _colabTaskTargetsText(taskMeta, d?.targets || pSnap?.grab_progress?.targets, drawerInelig, {useMatched: true}),
+      _colabTaskTargetsText(task, d?.targets || pSnap?.grab_progress?.targets, drawerInelig, {useMatched: true}),
       tryN > 0 ? t("colab.gp_try_n", {n: tryN}) : t("colab.gd_try_none"),
-      taskMeta.next_retry_at && Number(taskMeta.next_retry_at) > now
-        ? t(colabGrabIsAutoBackoff(taskMeta) ? "colab.gp_auto_retry_at" : "colab.gp_next_retry", {ts: tsHM(Number(taskMeta.next_retry_at))})
+      task.next_retry_at && Number(task.next_retry_at) > now
+        ? t(colabGrabIsAutoBackoff(task) ? "colab.gp_auto_retry_at" : "colab.gp_next_retry", {ts: tsHM(Number(task.next_retry_at))})
         : "",
     ].filter(Boolean).join(" · ");
     return `<div class="grab-card${att ? " grab-att" : ""}">
-      <div class="chd wrap"><b>${esc(taskMeta.job_name || taskMeta.accel || taskMeta.id)}</b><span class="badge ${stMeta.cls}">${esc(stMeta.label)}</span>${reasonTag}${matchTagHtml}<span class="sp"></span>${acts}</div>
+      <div class="chd wrap"><b>${esc(task.job_name || task.accel || task.id)}</b><span class="badge ${stMeta.cls}">${esc(stMeta.label)}</span>${reasonTag}${matchTagHtml}<span class="sp"></span>${acts}</div>
       <div class="sm mut num" style="margin-top:3px">${esc(metaBits)}</div>
       ${noteTxt ? `<div class="sm mut" style="margin-top:4px">${esc(noteTxt)}</div>` : ""}
     </div>`;
@@ -8364,7 +8204,7 @@ function colabGrabDrawer(pid) {
     : "";
   if (LIVE) setTimeout(colabGrabClockSync, 0);
   return dHead(`<span class="fav">${icon("zap")}</span>`, esc(t("colab.gd_title", {pid})), esc(t("colab.gd_subtitle")), "", helpTip("colab_queue_grab"))
-    + `<div class="db">${st.err ? `<div class="rn-err">${esc(st.err)}</div>` : ""}${st.note ? `<div class="rn-state">${esc(st.note)}</div>` : ""}${supplyBanner}${frozenBar}${grabProvSec}${cfgSec}<section class="card"><div class="chd"><b>${esc(t("colab.gd_tasks_title"))}</b></div>${rows}</section><section class="card"><div class="chd"><b>${esc(t("colab.gd_hist_title"))}</b></div><div class="colab-grab-hist">${histHtml}</div></section></div>`
+    + `<div class="db">${st.err ? `<div class="rn-err">${esc(st.err)}</div>` : ""}${st.note ? `<div class="rn-state">${esc(st.note)}</div>` : ""}${!d?.actions || !LIVE ? '<div class="lanbar ro-notice">' + esc(t("colab.actions_missing")) + "</div>" : ""}${supplyBanner}${frozenBar}${grabProvSec}${cfgSec}<section class="card"><div class="chd"><b>${esc(t("colab.gd_tasks_title"))}</b></div>${rows}</section><section class="card"><div class="chd"><b>${esc(t("colab.gd_hist_title"))}</b></div><div class="colab-grab-hist">${histHtml}</div></section></div>`
     + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>${esc(t("common.close"))}</button></div></footer>`;
 }
 
@@ -8505,7 +8345,7 @@ async function colabPoolAct(act, d = {}) {
   }
   if (act === "leave-pool") {
     const poolObj = colabPoolsList().find(x => x.pool_id === pid);
-    if (!ME?.account || !pid || poolObj?.is_owner) return;
+    if (!colabAllowed(poolObj, "leave") || !poolObj.actions.leave.confirm) return;
     if (!colabConfirmed(JSON.stringify(["leave-pool", pid]), d.cpYes)) return;
     COLAB_LIVE.busyKey = pid;
     render(false);
@@ -8524,26 +8364,33 @@ async function colabPoolAct(act, d = {}) {
     }
     return;
   }
-  if (!ME?.write) return;
   const poolObj = colabPoolsList().find(x => x.pool_id === pid);
+  if (!LIVE || !poolObj?.actions) return;
   try {
     if (["kill-keep", "release", "q-rm"].includes(act)) {
-      if (!canControlPoolJob({project: d.proj}) || !d.proj || !d.jobs || !d.job) return;
+      if (!d.proj || !d.jobs || !d.job) return;
+      if (act === "q-rm") {
+        if (!colabWaitingAction(poolObj, d, "remove")) return;
+      } else {
+        const op = act === "release" ? "stop_release" : "stop";
+        const job = (poolObj.warm_cards || []).flatMap(c => [...(c.slots || []), c]).find(c =>
+          c.attempt_id === d.aid && c.project === d.proj && c.jobs_name === d.jobs && c.job_name === d.job
+          && c.actions?.[op]);
+        if (!colabAllowed(job, op) || !job.actions[op].confirm) return;
+      }
       const id = act === "q-rm" ? d.jid : d.managed === "1" && d.aid;
       if (!id) return;
       if (!colabConfirmed(colabJobKey(act, pid, d.proj, d.jobs, d.job, id), d.cpYes)) return;
       render(false);
     }
     if (act === "release-warm") {
-      if (!poolObj?.is_owner) return;
       const keyId = d.sname || d.hid || "";
       if (!keyId) return;
       const matchWc = (poolObj.warm_cards || []).find(c =>
-        c && c.state === "warm_idle"
-        && (d.sname ? String(c.session_name || "") === d.sname : String(c.host_id || "") === d.hid)
+        c && (d.sname ? String(c.session_name || "") === d.sname : String(c.host_id || "") === d.hid)
         && (!d.hid || !c.host_id || String(c.host_id) === d.hid),
       );
-      if (!matchWc) return;
+      if (!colabAllowed(matchWc, "release") || !matchWc.actions.release.confirm) return;
       if (!colabConfirmed(JSON.stringify(["release-warm", pid, keyId]), d.cpYes)) return;
       render(false);
       const j = await colabPost(colabPoolApi(pid, "/cards/release"), {session_name: d.sname || undefined, host_id: d.hid || undefined}, t("colab.act_rel_warm"));
@@ -8551,7 +8398,7 @@ async function colabPoolAct(act, d = {}) {
         ? t("colab.msg_rel_held")
         : (j.already_releasing ? t("colab.msg_rel_already") : t("colab.msg_rel_sent", {id: j.session_name || keyId})));
     } else if (act === "sync-provider") {
-      if (!poolObj?.is_owner || COLAB_SYNCING[pid]) return;
+      if (!colabAllowed(poolObj, "sync") || COLAB_SYNCING[pid]) return;
       COLAB_SYNCING[pid] = true;
       render(false);
       try {
@@ -8561,10 +8408,11 @@ async function colabPoolAct(act, d = {}) {
         COLAB_SYNCING[pid] = false;
       }
     } else if (act.startsWith("grab-")) {
-      if (!poolObj?.is_owner || COLAB_GRAB_BUSY[pid]) return;
+      if (COLAB_GRAB_BUSY[pid]) return;
       const sub = act.slice(5);
       const tid = d.tid || "";
       if (sub === "unfreeze") {
+        if (!colabAllowed(poolObj, "unfreeze") || !poolObj.actions.unfreeze.confirm) return;
         const key = JSON.stringify(["grab-unfreeze", pid]);
         if (d.cpYes !== "1") {
           if (!popIs("colab", key)) {
@@ -8579,8 +8427,11 @@ async function colabPoolAct(act, d = {}) {
           return;
         }
         if (!colabConfirmed(key, d.cpYes)) return;
-      } else if (["pause", "cancel"].includes(sub)) {
-        if (!tid || !colabConfirmed(JSON.stringify([act, pid, tid]), d.cpYes)) return;
+      } else {
+        const task = poolObj.grab_progress?.tasks?.find(x => x.id === tid);
+        const op = sub === "try" ? "try_now" : sub;
+        if (!tid || !colabAllowed(task, op)) return;
+        if (task.actions[op].confirm && !colabConfirmed(JSON.stringify([act, pid, tid]), d.cpYes)) return;
       }
       COLAB_GRAB_BUSY[pid] = true;
       render(false);
@@ -8603,7 +8454,6 @@ async function colabPoolAct(act, d = {}) {
         COLAB_GRAB_BUSY[pid] = false;
       }
     } else if (act === "adopt") {
-      if (!LIVE || !colabCanOwnerAct(poolObj)) return;
       const isWeb = d.msrc === "web";
       const ep = String(d.ep || "").trim();
       const sname = String(d.sname || "").trim();
@@ -8628,7 +8478,7 @@ async function colabPoolAct(act, d = {}) {
           : (x.source !== "web" && (x.session_name === sname || x.name === sname) && (!ep || !x.endpoint || x.endpoint === ep)))
         : null;
       const adoptKey = matched ? colabManualKey(pid, matched) : colabManualKey(pid, item);
-      if (matched && (!matched.adoptable || matched.hasIdent === false || matched.stop_pending)) return;
+      if (!colabAllowed(matched, "adopt")) return;
       if (COLAB_ADOPTING[adoptKey] || COLAB_MANUAL_STOPPING[adoptKey]) return;
       if (COLAB_MANUAL_STOP_ASK === adoptKey) COLAB_MANUAL_STOP_ASK = null;
       const dispName = isWeb ? colabManualDisplay(item).title : sname;
@@ -8660,7 +8510,6 @@ async function colabPoolAct(act, d = {}) {
       render(false);
       return;
     } else if (act === "manual-stop-ask" || act === "manual-stop-go") {
-      if (!LIVE || !colabCanOwnerAct(poolObj)) return;
       const isWeb = d.msrc === "web";
       const ep = String(d.ep || "").trim();
       const sname = String(d.sname || "").trim();
@@ -8685,7 +8534,7 @@ async function colabPoolAct(act, d = {}) {
           : (x.source !== "web" && (x.session_name === sname || x.name === sname) && (!ep || !x.endpoint || x.endpoint === ep)))
         : null;
       const stopKey = matched ? colabManualKey(pid, matched) : colabManualKey(pid, item);
-      if (matched && (!matched.stoppable || matched.stop_pending)) {
+      if (!colabAllowed(matched, "stop") || !matched?.actions.stop.confirm) {
         if (COLAB_MANUAL_STOP_ASK === stopKey) COLAB_MANUAL_STOP_ASK = null;
         render(false);
         return;
@@ -8696,6 +8545,7 @@ async function colabPoolAct(act, d = {}) {
         render(false);
         return;
       }
+      if (COLAB_MANUAL_STOP_ASK !== stopKey) return;
       const dispName = isWeb ? colabManualDisplay(item).title : sname;
       COLAB_MANUAL_STOP_ASK = null;
       COLAB_MANUAL_STOPPING[stopKey] = "sending";
@@ -8720,6 +8570,7 @@ async function colabPoolAct(act, d = {}) {
       }, t("colab.act_stop"));
       cmsg(act === "release" ? t("colab.msg_released") : t("colab.msg_kill_keep"));
     } else if (act === "q-top") {
+      if (!colabWaitingAction(poolObj, d, "move")) return;
       if (!d.before || d.before === d.job) return;
       await colabPost("api/queue/move", {
         project: d.proj,

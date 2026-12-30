@@ -129,6 +129,7 @@ async function main() {
   if (O) {
     const F = D.fleet || {}, enc = encodeURIComponent;
     const routes = ["#/", "#/hosts", "#/hosts/custom", "#/hosts/colab", ...(D.hosts || []).map(h => "#/host/" + enc(h.id)), "#/log", "#/help"];
+    if (D.colab_pools?.length) routes.push("#/colab");
     if (D.disk?.df) routes.push("#/disk");
     if (D.fleet) {
       routes.push("#/hosts/scm", "#/people", "#/hosts/scm/auto");

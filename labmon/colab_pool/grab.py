@@ -2080,10 +2080,14 @@ def handle_provider_ack(
     return result if op in sharing.OPS else {**result, "detail": detail}
 
 
-def _manual_target(pid, grab, requested, endpoint, now, *, stopping=False):
+def _live_manual_target(pid, grab, requested, endpoint, now, *, stopping=False):
     """收编和停卡在写事务内重读最新心跳，按名称和端点核实同一实例。"""
     from .. import agent as AG
     status = AG.provider_status(pid, t=now, strict_read=True)
+    return _manual_target(pid, grab, requested, endpoint, status, stopping=stopping)
+
+
+def _manual_target(pid, grab, requested, endpoint, status, *, stopping=False):
     sessions = status.get("sessions") or []
     if not stopping and not requested and endpoint and web_session_key(endpoint) not in grab["warm_cards"]:
         reason = web_inflight_block(grab["tasks"], status.get("inflight_ops"), [endpoint])
@@ -2148,7 +2152,7 @@ def stop_manual_session(pool_id, session_name="", *, endpoint=None, who, t=None)
         if not row:
             raise ColabPoolError(404, "未找到该池")
         ps, grab = _pool_grab(row)
-        name, live, _ = _manual_target(pid, grab, requested, endpoint, now, stopping=True)
+        name, live, _ = _live_manual_target(pid, grab, requested, endpoint, now, stopping=True)
         ep = live.get("endpoint")
         oid = pending_manual_stop(grab, name, ep)
         repeated = bool(oid)
@@ -2161,6 +2165,38 @@ def stop_manual_session(pool_id, session_name="", *, endpoint=None, who, t=None)
             _save_grab_in_tx(conn, pid, ps, grab, now)
     flush_pool_side_effects(pid, t=now)
     return dict(ok=True, pool_id=pid, op_id=oid, pending=True, idempotent_replay=repeated, msg="正在停止手工实例")
+
+
+def _need_unclaimed_session(grab, sname):
+    # 严禁手工收编正在自动抢卡/对账中的在途会话
+    inflight_snames = {
+        str((t.get("attempt") or {}).get("session_name") or "").strip()
+        for t in (grab.get("tasks") or [])
+        if isinstance(t, Mapping) and t.get("status") in ("submitting", "running", "needs_reconcile")
+    }
+    if sname in inflight_snames:
+        raise ColabPoolError(409, f"会话 {sname} 正在自动抢卡/对账流程中，不能手工收编")
+
+
+def existing_adoption(pid, grab, sname, live_sess, web):
+    _need_unclaimed_session(grab, sname)
+    existing_card = (grab.get("warm_cards") or {}).get(sname)
+    if isinstance(existing_card, dict) and is_pool_owned_session(sname, grab, pool_id=pid):
+        if web and not web_binding(sname, existing_card):
+            raise ColabPoolError(409, "端点已被其他托管卡占用")
+        return existing_card
+    if existing_card or manual_stop_conflict(grab, sname, live_sess["endpoint"]) or live_sess.get("local_busy"):
+        raise ColabPoolError(409, "实例已有在途操作或身份冲突")
+    return None
+
+
+def need_free_attempt(conn, eff_hid, sname):
+    open_att = conn.execute(
+        "SELECT attempt_id, status FROM colab_attempts WHERE host_id = ? AND status IN ('running', 'stopping') LIMIT 1",
+        (eff_hid,),
+    ).fetchone()
+    if open_att is not None:
+        raise ColabPoolError(409, f"会话 {sname}（{eff_hid}）已有未结束执行尝试 {open_att[0]}，不能重复收编")
 
 
 def adopt_manual_session(
@@ -2206,27 +2242,14 @@ def adopt_manual_session(
         assert row is not None
         pstate, grab = _pool_grab(row)
         targets = _pool_effective_targets(row, grab)
-        sname, live_sess, status = _manual_target(pid, grab, requested, endpoint, now)
+        sname, live_sess, status = _live_manual_target(pid, grab, requested, endpoint, now)
         web = not requested
 
-        # 严禁手工收编正在自动抢卡/对账中的在途会话
-        inflight_snames = {
-            str((t.get("attempt") or {}).get("session_name") or "").strip()
-            for t in (grab.get("tasks") or [])
-            if isinstance(t, Mapping) and t.get("status") in ("submitting", "running", "needs_reconcile")
-        }
-        if sname in inflight_snames:
-            raise ColabPoolError(409, f"会话 {sname} 正在自动抢卡/对账流程中，不能手工收编")
-
-        existing_card = (grab.get("warm_cards") or {}).get(sname)
-        if isinstance(existing_card, dict) and is_pool_owned_session(sname, grab, pool_id=pid):
-            if web and not web_binding(sname, existing_card):
-                raise ColabPoolError(409, "端点已被其他托管卡占用")
+        existing_card = existing_adoption(pid, grab, sname, live_sess, web)
+        if existing_card:
             already_adopted = True
             card = copy.deepcopy(existing_card)
         else:
-            if existing_card or manual_stop_conflict(grab, sname, live_sess["endpoint"]) or live_sess.get("local_busy"):
-                raise ColabPoolError(409, "实例已有在途操作或身份冲突")
             acc = _ACCEL_CANON.get(str(live_sess.get("accel") or "CPU").strip().lower(), str(live_sess.get("accel") or "CPU"))
             hm = bool(live_sess.get("high_mem"))
             eff_hid = _clean_str(host_id, "host_id", 64) if host_id else (str(live_sess.get("host_id") or "") or _new_host_id_for_session(sname))
@@ -2237,12 +2260,7 @@ def adopt_manual_session(
                 if replacement:
                     confirm_web_adoption(grab, replacement, now)
                 _check_pool_capacity_in_tx(conn, pid, eff_hid, now, grab=grab)
-            open_att = conn.execute(
-                "SELECT attempt_id, status FROM colab_attempts WHERE host_id = ? AND status IN ('running', 'stopping') LIMIT 1",
-                (eff_hid,),
-            ).fetchone()
-            if open_att is not None:
-                raise ColabPoolError(409, f"会话 {sname}（{eff_hid}）已有未结束执行尝试 {open_att[0]}，不能重复收编")
+            need_free_attempt(conn, eff_hid, sname)
             identity = {
                 "session_name": sname, "attach_by": "endpoint" if web else "name",
                 "adopted_by": actor,
@@ -2367,21 +2385,10 @@ def update_colab_grab_settings(
     return {"ok": True, "pool_id": pid, **out}
 
 
-def _apply_grab_try_now_in_tx(
-    row: tuple[Any, ...],
-    grab: dict[str, Any],
-    task: dict[str, Any],
-    *,
-    tid: str,
-    st: str,
-    sent: bool,
-    now: float,
-    ts: int,
-) -> None:
-    """校验并激活单条 waiting 抢卡任务的立即试抢（防切主冻结、在途提交与 429 限流连刷）。"""
+def need_try_now(grab, task, tid, st, sent, now, ready):
     if grab.get("lease_frozen"):
         raise ColabPoolError(409, "主备切换已冻结本池自动申请，请先核实已开会话并解除冻结")
-    if supply_blocked(str(row[0]), now):
+    if not ready:
         raise ColabPoolError(409, "供给端尚未在线完成对账")
     if account_blocked(grab):
         raise ColabPoolError(409, "请池主先核对账号并恢复抢卡")
@@ -2395,6 +2402,26 @@ def _apply_grab_try_now_in_tx(
         raise ColabPoolError(409, f"处于 Colab 限流冷却中，请等待约 {wait_s} 秒后再试")
     if task.get("targets") == []:
         raise ColabPoolError(409, task.get("target_block_reason") or "当前池没有匹配档位，请检查任务要求和抢卡设置")
+
+
+def need_try_provider(status):
+    if not (status.get("online") and status.get("reconciled")):
+        raise ColabPoolError(409, "供给端离线或正在确认运行实例，暂不可立即试抢")
+
+
+def _apply_grab_try_now_in_tx(
+    row: tuple[Any, ...],
+    grab: dict[str, Any],
+    task: dict[str, Any],
+    *,
+    tid: str,
+    st: str,
+    sent: bool,
+    now: float,
+    ts: int,
+) -> None:
+    """校验并激活单条 waiting 抢卡任务的立即试抢（防切主冻结、在途提交与 429 限流连刷）。"""
+    need_try_now(grab, task, tid, st, sent, now, not supply_blocked(str(row[0]), now))
     task["next_retry_at"] = None
     task["last_note"] = "已由池主触发立即试抢"
     grab["next_check_at"] = ts
@@ -2404,6 +2431,33 @@ def _apply_grab_try_now_in_tx(
     if next_tier is None and str(skip_why or "").startswith("cooling_until:"):
         grab["tier_cool"] = {}
         _clear_tier_transient_streak(grab)
+
+
+def _need_interrupt(action, tid, st, sent):
+    if st in GRAB_TERMINAL:
+        suffix = "，无法暂停" if action == "pause" else ""
+        raise ColabPoolError(409, f"任务 {tid} 已结束（{st}）{suffix}")
+    if st in FG.NO_CANCEL_STATUSES or sent:
+        suffix = "请先完成只读对账" if action == "pause" else "禁止草率取消，请先只读对账"
+        raise ColabPoolError(409, f"任务 {tid} 处于 {st} 阶段，{suffix}")
+
+
+def need_grab_control(conn, pid, action, task):
+    """读投影与写事务共用状态边，写操作始终重新读取任务。"""
+    tid, st = str(task.get("id") or ""), str(task.get("status") or "")
+    sent = _pending_submission(task)
+    if action in ("pause", "cancel"):
+        _need_interrupt(action, tid, st, sent)
+    elif action == "resume":
+        if st not in ("paused", "tripped"):
+            raise ColabPoolError(409, f"只有 paused / tripped 任务可以恢复（当前 {st}）")
+        if sent:
+            raise ColabPoolError(409, f"任务 {tid} 存在在途提交记录，禁止直接恢复，请先执行对账")
+        if _job_inactive(conn, pid, task):
+            raise ColabPoolError(409, "作业已离开本池队列，无法恢复抢卡")
+    elif action == "reconcile":
+        if st not in ("needs_reconcile", "submitting") and not (st == "paused" and sent):
+            raise ColabPoolError(409, f"任务 {tid} 当前状态 {st} 无需对账")
 
 
 def control_colab_grab_task(
@@ -2433,8 +2487,7 @@ def control_colab_grab_task(
     if action == "try_now":
         from .. import agent as AG
         pstat = AG.provider_status(pid, t=now)
-        if not (pstat.get("online") and pstat.get("reconciled")):
-            raise ColabPoolError(409, "供给端离线或正在确认运行实例，暂不可立即试抢")
+        need_try_provider(pstat)
 
     if action == "resume":
         is_pool_lease_frozen(pid, t=now)
@@ -2457,24 +2510,14 @@ def control_colab_grab_task(
         tid = str(task.get("id") or tid)
         st = str(task.get("status") or "")
         att = task.get("attempt") if isinstance(task.get("attempt"), dict) else None
-        sent = _pending_submission(task)
+        need_grab_control(conn, pid, action, task)
 
         if action == "pause":
-            if st in GRAB_TERMINAL:
-                raise ColabPoolError(409, f"任务 {tid} 已结束（{st}），无法暂停")
-            if st in FG.NO_CANCEL_STATUSES or sent:
-                raise ColabPoolError(409, f"任务 {tid} 处于 {st} 阶段，请先完成只读对账")
             if st == "waiting":
                 task.update(last_reason="manual_pause", last_err=None, next_retry_at=None)
             task["status"] = "paused"
             task["last_note"] = reason or "已人工暂停"
         elif action == "resume":
-            if st not in ("paused", "tripped"):
-                raise ColabPoolError(409, f"只有 paused / tripped 任务可以恢复（当前 {st}）")
-            if sent:
-                raise ColabPoolError(409, f"任务 {tid} 存在在途提交记录，禁止直接恢复，请先执行对账")
-            if _job_inactive(conn, pid, task):
-                raise ColabPoolError(409, "作业已离开本池队列，无法恢复抢卡")
             task["status"] = "waiting"
             task["wait_since"] = now
             task["err_count"] = 0
@@ -2487,18 +2530,12 @@ def control_colab_grab_task(
                 grab.get("suppressed_jobs", {}).pop(str(task["job_id"]), None)
             _schedule_colab_next_check(grab, _pool_effective_targets(row, grab), now, force_recalc=True)
         elif action == "cancel":
-            if st in GRAB_TERMINAL:
-                raise ColabPoolError(409, f"任务 {tid} 已结束（{st}）")
-            if st in FG.NO_CANCEL_STATUSES or sent:
-                raise ColabPoolError(409, f"任务 {tid} 处于 {st} 阶段，禁止草率取消，请先只读对账")
             task["status"] = "cancelled"
             task["done_at"] = ts
             task["last_note"] = "已取消"
             if isinstance(task.get("job_id"), int):
                 grab.setdefault("suppressed_jobs", {})[str(task["job_id"])] = ts
         elif action == "reconcile":
-            if st not in ("needs_reconcile", "submitting") and not (st == "paused" and sent):
-                raise ColabPoolError(409, f"任务 {tid} 当前状态 {st} 无需对账")
             rec_op = f"rec-{secrets.token_hex(6)}"
             if st in ("submitting", "paused"):
                 task["status"] = "needs_reconcile"
@@ -2520,7 +2557,7 @@ def control_colab_grab_task(
             )
             task["last_note"] = "正在确认是否已开卡"
         elif action == "try_now":
-            _apply_grab_try_now_in_tx(row, grab, task, tid=tid, st=st, sent=sent, now=now, ts=ts)
+            _apply_grab_try_now_in_tx(row, grab, task, tid=tid, st=st, sent=_pending_submission(task), now=now, ts=ts)
 
         task["rev"] = int(task.get("rev") or 0) + 1
         task["updated_at"] = ts
@@ -2546,6 +2583,20 @@ def control_colab_grab_task(
     if tick_res is not None:
         out["dispatched"] = (tick_res.get("pools") or {}).get(pid, {}).get("dispatched") or []
     return out
+
+
+def need_warm_release(pid, grab, matched_sname, card, status, *, sname_in=None, hid_in=None):
+    if card is None or not matched_sname or not is_pool_owned_session(matched_sname, grab, pool_id=pid):
+        raise ColabPoolError(404, "找不到对应的受管热卡，可能已释放")
+    if session_changes_blocked(status, grab, pid):
+        raise ColabPoolError(409, "会话归属待核对，暂缓释放")
+    if sname_in and hid_in:
+        c_hid = str(card.get("host_id") or "").strip()
+        if c_hid and c_hid != hid_in:
+            raise ColabPoolError(409, f"热卡 {matched_sname} 的主机标识与请求不一致，请刷新页面后重试")
+    st = str(card.get("state") or "")
+    if st not in ("warm_idle", "releasing"):
+        raise ColabPoolError(409, f"该热卡当前处于 {st} 状态，并非空闲待命；运行中任务请使用任务停单或释卡")
 
 
 def release_warm_card(
@@ -2591,21 +2642,13 @@ def release_warm_card(
                     matched_sname = str(k)
                     card = v
                     break
-        if card is None or not matched_sname or not is_pool_owned_session(matched_sname, grab, pool_id=pid):
-            raise ColabPoolError(404, "找不到对应的受管热卡，可能已释放")
         from .. import agent as AG
-        if session_changes_blocked(AG.provider_status(pid, t=now), grab, pid):
-            raise ColabPoolError(409, "会话归属待核对，暂缓释放")
-        if sname_in and hid_in:
-            c_hid = str(card.get("host_id") or "").strip()
-            if c_hid and c_hid != hid_in:
-                raise ColabPoolError(409, f"热卡 {matched_sname} 的主机标识与请求不一致，请刷新页面后重试")
-        st = str(card.get("state") or "")
+        need_warm_release(pid, grab, matched_sname, card, AG.provider_status(pid, t=now), sname_in=sname_in, hid_in=hid_in)
+        assert card is not None
+        st = card.get("state")
         if st == "releasing":
             already_releasing = True
             stop_op = str(card.get("stop_op_id") or "") or None
-        elif st != "warm_idle":
-            raise ColabPoolError(409, f"该热卡当前处于 {st} 状态，并非空闲待命；运行中任务请使用任务停单或释卡")
         else:
             stop_op = _enter_releasing_in_tx(
                 pid, owner, matched_sname, card, grab, now, manual=True,
@@ -2631,6 +2674,11 @@ def release_warm_card(
 MANUAL_SYNC_COOL_S = 15.0
 
 
+def need_sync(pstat):
+    if not pstat.get("online"):
+        raise ColabPoolError(409, "本机供给端未连入，请先在池主本机启动守护或运行 labmon colab sync")
+
+
 def request_provider_sync(
     pool_id: str,
     *,
@@ -2646,9 +2694,7 @@ def request_provider_sync(
 
     from .. import agent as AG
     pstat = AG.provider_status(pid, t=now)
-    if not pstat.get("online"):
-        raise ColabPoolError(409, "本机供给端未连入，请先在池主本机启动守护或运行 labmon colab sync")
-
+    need_sync(pstat)
     ops: list[str] = []
     throttled = False
     with DB.colab_write_tx("下发 Colab 池供给端即时同步指令") as conn:

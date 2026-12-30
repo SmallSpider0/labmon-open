@@ -297,7 +297,7 @@ def _packed_raw(packed: _Packed) -> bytes:
 def _overview_cache_parts(who: U.Ident, snap_sig: tuple[int, int, int], projects: tuple = ()) -> tuple[tuple, http_views.OverviewVersion]:
     """完整版本用于直接命中，授权与快照单独复核，覆盖个人旧文件、临时实例、成员、拼卡和租约。"""
     sd, hf = state_dir(), hosts_file()
-    lkey = (str(sd), str(hf), who.name, who.role, who.lang, who.view_scope)
+    lkey = (str(sd), str(hf), who.name, who.role, who.lang, who.view_scope, who.scopes)
     pools = CLP.viewer_pools_sig(who)
     colab = views.colab_sig(who.name, pools=pools)
     # 个人旧文件、临时机归属影响可见性。余额、指标及事件代次仅供展示片段复核。
@@ -2440,8 +2440,8 @@ class Handler(BaseHTTPRequestHandler):
                               root: str | None = None, jobs: str | None = None, release: bool = False) -> None:
             if not hid:
                 return
-            if r.method != "GET" and who.role == "admin" and hid != DOMAIN and not release:
-                U.need_host_manage(who, hid)
+            if r.method != "GET" and hid != DOMAIN:
+                U.need_queue_host_manage(who, hid, release=release)
             if hid == DOMAIN:
                 U.need_host(who, hid)
                 return
@@ -5884,7 +5884,7 @@ ROUTES = [
     _R("GET", r"/api/colab/pools/(colab:[^/]+)/result", "read", handler="_get_colab_result"),
     _R("GET", r"/api/colab/pools/(colab:[^/]+)/members", U.ACCOUNT, own="self", handler="_get_pool_members"),
     _R("POST", r"/api/colab/pools/(colab:[^/]+)/members/(accept|decline|leave)", U.ACCOUNT, own="self", handler="_api_member_action"),
-    _R("POST", COLAB_POOL_MEMBER_ADMIN.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_member_action"),
+    _R("POST", COLAB_POOL_MEMBER_ADMIN.pattern, U.COLAB_POOL_WRITE, own="colab_pool_owner", handler="_api_member_action"),
     _R("GET", r"/api/colab/pools", "read", handler="_get_colab_pools"),                                                        # 本人所属 Colab 池列表（#1169，仅本人所属池）
     _R("GET", COLAB_POOL_LEDGER_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool_ledger"),                     # Colab 池按人 CU 拆账明细（#1169，仅池成员）
     _R("GET", COLAB_POOL_QUEUE_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool_queue"),
@@ -5892,19 +5892,19 @@ ROUTES = [
     _R("GET", COLAB_POOL_SERIES_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool_series"),                     # Colab 池历史趋势曲线（#1173，仅池成员）
     _R("GET", COLAB_POOL_HOST_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool_host"),                         # Colab 池供给侧与自动抢卡视图（#1170，仅池主）
     _R("GET", COLAB_POOL_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool"),                                   # Colab 池详情（#1169，仅池成员）
-    _R("POST", COLAB_POOL_POLICY_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_config"),
-    _R("POST", COLAB_POOL_PUBLIC_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool", handler="_api_colab_public"),
+    _R("POST", COLAB_POOL_POLICY_PATH.pattern, U.COLAB_POOL_WRITE, own="colab_pool_owner", handler="_api_colab_pool_config"),
+    _R("POST", COLAB_POOL_PUBLIC_PATH.pattern, U.COLAB_POOL_WRITE, own="colab_pool", handler="_api_colab_public"),
     _R("POST", r"/api/colab/provider/public", PROVIDER, handler="_api_colab_public"),
-    _R("POST", COLAB_POOL_CONFIG_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_config"),         # Colab 池配置更新（仅池主）
-    _R("POST", COLAB_POOL_MEMBER_ADD_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_member_add"), # Colab 池加成员（#1169，仅池主，无人数上限）
-    _R("POST", COLAB_POOL_MEMBER_RM_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_member_remove"),  # Colab 池删成员（#1169，仅池主，撤权即时失效）
-    _R("POST", COLAB_POOL_DRIVE_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_drive"),      # 仅池主上报 Drive 摘要
-    _R("POST", COLAB_POOL_PROVIDER_TOKEN_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_provider_token"),  # Colab 供给侧令牌颁发/轮换/撤销（#1170，仅池主）
-    _R("POST", COLAB_POOL_ADOPT_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool", handler="_api_colab_pool_adopt"),      # 手工热卡一键收编入池（#1170，仅池主）
-    _R("POST", COLAB_POOL_GRAB_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_grab"),  # Colab 池自动抢卡控制（#1170/#1190，仅池主）
-    _R("POST", COLAB_POOL_MANUAL_STOP_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_manual_stop"),
-    _R("POST", COLAB_POOL_RELEASE_CARD_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_release_card"),  # Colab 池主或池内管理员释放空闲热卡
-    _R("POST", COLAB_POOL_SYNC_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_sync"),  # Colab 池一键同步余额与会话（#1190，仅池主）
+    _R("POST", COLAB_POOL_CONFIG_PATH.pattern, U.COLAB_POOL_WRITE, own="colab_pool_owner", handler="_api_colab_pool_config"),         # Colab 池配置更新（仅池主）
+    _R("POST", COLAB_POOL_MEMBER_ADD_PATH.pattern, U.COLAB_POOL_WRITE, own="colab_pool_owner", handler="_api_colab_pool_member_add"), # Colab 池加成员（#1169，仅池主，无人数上限）
+    _R("POST", COLAB_POOL_MEMBER_RM_PATH.pattern, U.COLAB_POOL_WRITE, own="colab_pool_owner", handler="_api_colab_pool_member_remove"),  # Colab 池删成员（#1169，仅池主，撤权即时失效）
+    _R("POST", COLAB_POOL_DRIVE_PATH.pattern, U.COLAB_POOL_WRITE, own="colab_pool_owner", handler="_api_colab_pool_drive"),      # 仅池主上报 Drive 摘要
+    _R("POST", COLAB_POOL_PROVIDER_TOKEN_PATH.pattern, U.COLAB_POOL_WRITE, own="colab_pool_owner", handler="_api_colab_pool_provider_token"),  # Colab 供给侧令牌颁发/轮换/撤销（#1170，仅池主）
+    _R("POST", COLAB_POOL_ADOPT_PATH.pattern, U.COLAB_POOL_WRITE, own="colab_pool", handler="_api_colab_pool_adopt"),      # 手工热卡一键收编入池（#1170，仅池主）
+    _R("POST", COLAB_POOL_GRAB_PATH.pattern, U.COLAB_POOL_WRITE, own="colab_pool_owner", handler="_api_colab_pool_grab"),  # Colab 池自动抢卡控制（#1170/#1190，仅池主）
+    _R("POST", COLAB_POOL_MANUAL_STOP_PATH.pattern, U.COLAB_POOL_WRITE, own="colab_pool_owner", handler="_api_colab_pool_manual_stop"),
+    _R("POST", COLAB_POOL_RELEASE_CARD_PATH.pattern, U.COLAB_POOL_WRITE, own="colab_pool_owner", handler="_api_colab_pool_release_card"),  # Colab 池主或池内管理员释放空闲热卡
+    _R("POST", COLAB_POOL_SYNC_PATH.pattern, U.COLAB_POOL_WRITE, own="colab_pool_owner", handler="_api_colab_pool_sync"),  # Colab 池一键同步余额与会话（#1190，仅池主）
     _R("GET", r"/api/colab/provider/poll", PROVIDER, handler="_get_colab_provider_poll"),                                      # Colab 供给侧出站 HTTPS 长轮询（#1170，专用 Provider 令牌）
     _R("POST", r"/api/colab/provider/heartbeat", PROVIDER, handler="_api_colab_provider_heartbeat"),                           # Colab 供给侧周期心跳与会话快照（#1170，专用 Provider 令牌）
     _R("POST", r"/api/colab/provider/ack", PROVIDER, handler="_api_colab_provider_ack"),                                       # Colab 供给侧白名单指令回执（#1170，专用 Provider 令牌）

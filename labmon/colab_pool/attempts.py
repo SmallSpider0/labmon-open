@@ -349,6 +349,28 @@ def _check_pool_capacity_in_tx(
     检查 effective_cap（计入 active/releasing 租约 + 未收尾尝试 + 无租约 releasing/launching 热卡 + 在途抢卡任务，P0-V04/P1-Q02）
     及同 host_id 唯一活跃租约约束（带 reserved/launch_op_id 的预留租约仅在 expected_launch_op_id 精确匹配时才允许升级，P1-02）。"""
     _expire_stale_leases_in_tx(conn, pool_id, now, grab=grab)
+    return available_pool_capacity(conn, pool_id, host_id, now, grab=grab, exclude_task_ids=exclude_task_ids,
+                                   allow_upgrade_idle_host=allow_upgrade_idle_host, expected_launch_op_id=expected_launch_op_id)
+
+
+def _upgradeable_lease(existing_host, host_id, pool_id, allow_upgrade_idle_host, expected_launch_op_id):
+    e_lid, e_pid, e_jid, e_st, e_meta_s = existing_host
+    e_meta = _json_loads_dict(e_meta_s)
+    res_op = str(e_meta.get("launch_op_id") or "").strip()
+    is_reserved = bool(e_meta.get("reserved")) or bool(res_op)
+    if allow_upgrade_idle_host and str(e_pid) == pool_id and e_jid is None and str(e_st) == "active":
+        if (not is_reserved) or (expected_launch_op_id is not None and res_op == str(expected_launch_op_id)):
+            return str(e_lid)
+    raise ColabPoolError(409, f"实例 {host_id} 已有未释放租约（{e_lid}，状态 {e_st}），禁止重复签发")
+
+
+class PoolCapacityFull(ColabPoolError):
+    """容量已满，视图可给出不含执行标识的短提示。"""
+
+
+def available_pool_capacity(conn, pool_id, host_id, now, *, grab, exclude_task_ids=frozenset(),
+                            allow_upgrade_idle_host=False, expected_launch_op_id=None) -> tuple[int, str | None]:
+    """容量与宿主唯一性检查只读。写事务先回收过期租约，再复核同一条件。"""
     prow = conn.execute("SELECT max_concurrent, provider_state FROM colab_pools WHERE pool_id = ?", (pool_id,)).fetchone()
     eff_grab = grab if grab is not None else (_norm_colab_grab(_json_loads_dict(prow[1]).get("grab")) if prow else _blank_colab_grab())
 
@@ -369,14 +391,7 @@ def _check_pool_capacity_in_tx(
         (host_id,),
     ).fetchone()
     if existing_host is not None:
-        e_lid, e_pid, e_jid, e_st, e_meta_s = existing_host
-        e_meta = _json_loads_dict(e_meta_s)
-        res_op = str(e_meta.get("launch_op_id") or "").strip()
-        is_reserved = bool(e_meta.get("reserved")) or bool(res_op)
-        if allow_upgrade_idle_host and str(e_pid) == pool_id and e_jid is None and str(e_st) == "active":
-            if (not is_reserved) or (expected_launch_op_id is not None and res_op == str(expected_launch_op_id)):
-                return max_c, str(e_lid)
-        raise ColabPoolError(409, f"实例 {host_id} 已有未释放租约（{e_lid}，状态 {e_st}），禁止重复签发")
+        return max_c, _upgradeable_lease(existing_host, host_id, pool_id, allow_upgrade_idle_host, expected_launch_op_id)
 
     occupied = _occupied_pool_slots_in_conn(
         conn, pool_id, eff_grab, now,
@@ -385,7 +400,7 @@ def _check_pool_capacity_in_tx(
         exclude_task_ids=exclude_task_ids,
     )
     if occupied >= max_c:
-        raise ColabPoolError(409, f"Colab 池 {pool_id} 已达最大并发槽位上限（effective_cap={max_c}，含在途抢卡、释放中与未确认收尾热卡）")
+        raise PoolCapacityFull(409, f"Colab 池 {pool_id} 已达最大并发槽位上限（effective_cap={max_c}，含在途抢卡、释放中与未确认收尾热卡）")
     return max_c, None
 
 
