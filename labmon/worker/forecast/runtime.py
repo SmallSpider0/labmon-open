@@ -148,9 +148,9 @@ class ForecastRuntime:
         self.process = None
         self.reset()
 
-    def start(self, procs):
+    def start(self, procs, log=None):
         if FORECAST_PROCESS and self.process is None:
-            self.process = ForecastProcess(procs)
+            self.process = ForecastProcess(procs, log=log)
 
     def close(self):
         if self.process:
@@ -239,17 +239,14 @@ class ForecastRuntime:
             if finished:
                 self.pending = None
             return False
+        received = _time.monotonic()
         seq, _, result, stats = frame
         if seq != serial or _regresses(w, fc, result, stats) or _empty_partial(w, result, fc.key):
             return False
         result.update(plan_key=_FrozenDict(fc.key, **result["plan_key"]), _plan_anchors=fc.next_anchors)
         self.accepted = serial
-        # 子进程单调时钟的原点可以不同。把各阶段耗时平移回采集端。
-        offset = marks["solve"] - stats.pop("start")
-        for name in ("eta_hi", "par_hints", "done"):
-            if name in stats:
-                stats[name] += offset
         timing = dict(marks, **stats)
+        timing.update(start=marks["start"], stage_start=stats["start"], received=received)
         self._publish(w, fc, fc.policy, fc.as_of, timing, result, False, w.plan_key)
         if stats["final"]:
             self.pending = None
@@ -313,6 +310,32 @@ def _reason(marks, old, key, periodic):
     return "hit" if old is key else "changed"
 
 
+def _timings(diag, marks):
+    end = marks["end"]
+    main = marks.get("main", end)
+    sample = marks.get("sample", main)
+    solve = marks.get("solve", end)
+    expand = solve - main if "main" in marks else 0
+    # 阶段只在同一进程内相减。父端从提交到取帧的间隔扣掉本档子进程用时。
+    start = marks.get("stage_start", solve if "main" in marks else end)
+    stage = marks.get("solve_s", 0)
+    finish = start + stage if "received" in marks else end
+    eta = marks.get("eta_hi", finish)
+    hints = marks.get("par_hints", finish)
+    done = marks.get("done", finish)
+    wait, publish = 0., finish - done
+    if "received" in marks:
+        wait = marks["received"] - solve - stage
+        publish += end - marks["received"]
+    for name, duration in (
+        ("collect", sample - marks["start"]), ("key", main - sample), ("expand", expand),
+        ("main", expand + (eta - start)), ("eta_hi", hints - eta), ("par_hints", done - hints),
+        ("tail", marks.get("tail_s", 0)), ("next", marks.get("next_s", 0)),
+        ("async", wait), ("publish", publish), ("elapsed", end - marks["start"]),
+    ):
+        diag[name + "_ms"] = round(1000 * max(0., duration), 3)
+
+
 def _forecast_diag(old, key, plan, now, marks, aborted, result, host, versions, jobs):
     age = now - plan["t"] if plan["t"] else None
     periodic = marks.get("periodic", False)
@@ -326,18 +349,7 @@ def _forecast_diag(old, key, plan, now, marks, aborted, result, host, versions, 
     diag.update((name, marks.get(name, 0)) for name in _COUNTERS)
     diag.update(pass_started=marks["passes"], partial=bool(result and marks.get("partial")),
                 abort_phase=marks.get("phase", "input") if aborted else None)
-    end = marks["end"]
-    main = marks.get("main", end)
-    sample = marks.get("sample", main)
-    for name, duration in (
-        ("collect", sample - marks["start"]), ("key", main - sample),
-        ("expand", marks.get("solve", end) - main if "main" in marks else 0),
-        ("tail", marks.get("tail_s", 0)), ("next", marks.get("next_s", 0)), ("publish", end - marks.get("done", end)),
-        ("elapsed", end - marks["start"]),
-    ):
-        diag[name + "_ms"] = round(1000 * duration, 3)
-    for name, following in (("main", "eta_hi"), ("eta_hi", "par_hints"), ("par_hints", "done")):
-        diag[name + "_ms"] = round(1000 * (marks.get(following, end) - marks.get(name, end)), 3)
+    _timings(diag, marks)
     return diag
 
 

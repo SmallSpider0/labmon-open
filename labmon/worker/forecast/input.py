@@ -607,8 +607,9 @@ def build_forecast_input(worker, queues, reqs, limits, now, pol, *, samples=None
     """采集时隔离增量缓存，成功后由 forecast 与计划一起发布。"""
     w = copy(worker)
     w._shared_paths = {}  # 仅供本轮采集，不能随增量样本写回。
+    w._durk_base = worker.durk  # 首次写入时才复制，命中时沿用原缓存。
     original = vars(w).copy()
-    w.durk, w.envc = worker.durk.copy(), worker.envc.copy()
+    w.envc = worker.envc.copy()
     _isolate_share(w)
     w.load_eta()
     dd = w._dead_deps_at(now)

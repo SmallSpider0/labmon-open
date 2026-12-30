@@ -150,7 +150,10 @@ class RefinementTest(MediumTest):
         first = w.starts
         self.assertTrue(first)
         self.assertTrue(rt.poll(w))
-        self.assertIsNone(rt.pending)
+        self.assertIsNotNone(rt.pending)
+        while rt.pending:
+            self.assertTrue(rt.poll(w))
+        self.assertLessEqual(len(w.starts), 4096)
         self.assertTrue(first.items() < w.starts.items())
         self.assertFalse(w.plan_meta["aggregate_complete"])
         projects = w.plan["aggregate"]["projects"]
@@ -158,16 +161,49 @@ class RefinementTest(MediumTest):
         self.assertEqual(projects["q"]["overflow"], 1)
         self.assertIsNone(projects["q"]["eta"])
 
-    def test_large_tail_and_cancel_inside_des(self):
-        source = workload([lane("p", 10000)])
-        frames = list(process._frames(source, lambda: False))
-        self.assertEqual(len(frames), 2)
-        for _, result, counters in frames:
-            self.assertLess(counters["solve_s"], 1)
+    def check_windows(self, count):
+        source = workload([lane("p", count)], cards=3 if count == 10001 else 2)
+        horizons, anchors, ends = [], {}, set()
+        for stage, result, counters in process._frames(source, lambda: False):
+            if stage <= 1:
+                self.assertLess(counters["solve_s"], 1)
             self.assertTrue(result["starts"])
-            self.assertLess(len(result["starts"]), 4096)
+            self.assertLessEqual(len(result["starts"]), 4096)
             self.assertTrue(result["plan_meta"]["aggregate_complete"])
-            self.assertEqual(result["plan"]["aggregate"]["projects"]["p"]["total"], 10000)
+            project = result["plan"]["aggregate"]["projects"]["p"]
+            self.assertEqual(project["total"], count)
+            self.assertGreater(project["eta"], source.as_of)
+            ends.add(project["eta"])
+            current = process._anchors(result)
+            self.assertTrue(process._extends(anchors, current))
+            anchors = current
+            horizons.append(result["plan_meta"]["exact_until"] - source.as_of)
+        self.assertIn(43200, horizons)
+        self.assertTrue(counters["final"] and counters["capped"])
+        self.assertEqual(len(ends), 1)
+        # 三卡同秒放行，越界的三行必须全部留在远景。
+        self.assertEqual(len(result["starts"]), 4095 if count == 10001 else 4096)
+        if count != 10001:
+            self.assertIn(86400, horizons)
+        return source
+
+    def test_sparse_windows_reach_full_horizon(self):
+        source = workload([lane("p", 10000, minutes=12)], cards=1, limits=(15, 15))
+        windows = []
+        for stage, result, counters in process._frames(source, lambda: False):
+            windows.append(result["plan_meta"]["exact_until"] - source.as_of)
+            self.assertLessEqual(len(result["starts"]), 4096)
+            self.assertFalse(counters.get("capped"))
+        self.assertEqual(windows, [300, 3600, 43200, 86400, 604800, 2592000])
+
+    def test_windows_below_ten_thousand(self):
+        self.check_windows(9999)
+
+    def test_windows_above_ten_thousand(self):
+        self.check_windows(10001)
+
+    def test_large_tail_and_cancel_inside_des(self):
+        source = self.check_windows(10000)
         calls = 0
 
         def cancelled():
@@ -178,6 +214,84 @@ class RefinementTest(MediumTest):
         with self.assertRaises(process._ForecastTimeout):
             next(process._frames(source, cancelled))
         self.assertEqual(calls, 20)
+
+
+class SupervisionTest(MediumTest):
+    def setUp(self):
+        self.logs = []
+        with patch.object(process.ForecastProcess, "_supervise", return_value=None):
+            self.proc = process.ForecastProcess(log=self.logs.append)
+            self.proc.thread.join()
+        self.addCleanup(self.proc.close)
+
+    def test_one_extension_until_progress(self):
+        proc = self.proc
+        old = proc.submit(None)
+        proc.deadline = 101
+        clock = BudgetClock(fixed=100)
+        with patch.multiple(process, monotonic=clock.monotonic):
+            proc.submit(None)
+            extended = 105 + worker.common.FORECAST_BUDGET_S
+            self.assertEqual(proc.deadline, extended)
+            for t in range(101, int(extended) + 2):
+                clock.set(t)
+                proc.submit(None)
+                self.assertEqual(proc.deadline, extended)
+            proc._accept((old, None, None, None))
+            self.assertGreater(proc.deadline, extended)
+            self.assertIsNotNone(proc.request)
+            proc._accept((proc.serial, None, None, None))
+            self.assertEqual(proc.deadline, 0)
+
+    def test_backoff_rate_and_callback_failure(self):
+        proc = self.proc
+        delays = []
+        clock = BudgetClock(fixed=0)
+
+        def wait(delay):
+            delays.append(delay)
+            clock.advance(delay)
+            if len(delays) == 7:
+                proc.stop.set()
+
+        def broken(line):
+            self.logs.append(line)
+            raise RuntimeError("合成日志故障")
+
+        proc.log = broken
+        with (patch.multiple(process, monotonic=clock.monotonic),
+              patch.object(proc.stop, "wait", wait),
+              patch.object(process.mp, "get_context", side_effect=ValueError("合成异常正文")),
+              patch("labmon.service.notify") as notify):
+            proc._supervise()
+            notify.assert_not_called()
+        self.assertEqual(delays, [1, 2, 4, 8, 16, 32, 60])
+        self.assertEqual(self.logs, [
+            f"forecast_restart reason=spawn_error pid=- exit=- seq=0 stage=-1 life_s=0.0 failures={n} retry_s={delay} error=ValueError"
+            for n, delay in ((1, 1), (7, 60))])
+
+    def test_pipe_and_exchange_failures(self):
+        from unittest.mock import MagicMock
+        proc = self.proc
+        for exc, reason in ((OSError, "pipe"), (ValueError, "exchange_error")):
+            ctx = MagicMock()
+            parent, remote = MagicMock(), MagicMock()
+            ctx.Pipe.return_value = parent, remote
+            parent.poll.side_effect = exc("合成异常正文")
+            child = ctx.Process.return_value
+            child.pid, child.exitcode = 17, -9
+            child.is_alive.return_value = True
+            proc.stop.clear()
+            proc.failures = 0
+            with (patch.object(process.mp, "get_context", return_value=ctx),
+                  patch.object(proc.stop, "wait", side_effect=lambda s: proc.stop.set() if s >= 1 else False)):
+                proc._supervise()
+            child.kill.assert_called_once()
+            child.close.assert_called_once()
+            self.assertEqual(len(self.logs), 1)
+            line = self.logs.pop()
+            self.assertRegex(line, rf"^forecast_restart reason={reason} pid=17 exit=-9 seq=0 stage=-1 life_s=\d+\.\d failures=1 retry_s=1"
+                             + (" error=ValueError$" if exc is ValueError else "$"))
 
 
 def _limited_child(pipe):
@@ -191,7 +305,8 @@ class ProcessTest(LargeTest):
                          LABMON_FORECAST_SOLVER="hybrid_fluid", LABMON_FORECAST_RESOURCE_INDEX="1")
         env.start()
         self.addCleanup(env.stop)
-        self.proc = process.ForecastProcess()
+        self.logs = []
+        self.proc = process.ForecastProcess(log=self.logs.append)
         self.addCleanup(self.proc.close)
 
     def frame(self, serial, stage=0):
@@ -218,6 +333,10 @@ class ProcessTest(LargeTest):
         self.assertIs(child, self.proc.child)
         self.proc._accept((newest, -1, old[2], old[3]))
         self.assertIsNone(self.proc.poll())
+        self.proc.submit(None)
+        self.assertTrue(wait_until(lambda: self.proc.request is None))
+        self.proc.close()
+        self.assertEqual(self.logs, [])
 
     def test_live_two_pool_first_frame_and_bounded_tail(self):
         for n in (10000, 100000):
@@ -242,6 +361,11 @@ class ProcessTest(LargeTest):
         self.proc.child.kill()
         self.assertTrue(wait_until(lambda: self.proc.failures == 1))
         self.assertGreater(self.proc.retry_at, time.monotonic())
+        self.assertTrue(wait_until(lambda: self.logs))
+        self.assertEqual(len(self.logs), 1)
+        self.assertRegex(self.logs[0], rf"^forecast_restart reason=child_exit pid={pid} exit=-?[1-9]\d* seq=1 stage=0 ")
+        if os.name == "posix":
+            self.assertIn("exit=-9 ", self.logs[0])
         serial = self.proc.submit(source)
         self.assertIsNone(self.proc.poll())
         self.frame(serial)
@@ -261,6 +385,38 @@ class ProcessTest(LargeTest):
         self.proc.deadline = time.monotonic() - 1
         self.frame(serial)
         self.assertNotEqual(pid, self.proc.child.pid)
+        self.assertEqual(len(self.logs), 1)
+        self.assertIn(f"reason=deadline pid={pid} ", self.logs[0])
+
+    def test_abnormal_receive_exit(self):
+        self.proc.close()
+        exchange = process.ForecastProcess._exchange
+
+        def broken(proc, pipe):
+            pipe.send(None)
+            exchange(proc, pipe)
+
+        with patch.object(process.ForecastProcess, "_exchange", broken):
+            proc = process.ForecastProcess(log=self.logs.append)
+            try:
+                self.assertTrue(wait_until(lambda: self.logs))
+            finally:
+                proc.close()
+        self.assertEqual(len(self.logs), 1)
+        self.assertRegex(self.logs[0], r"^forecast_restart reason=child_exit pid=\d+ exit=1 seq=0 stage=-1 ")
+
+    def test_timeout_is_silent_under_supervision(self):
+        self.proc.close()
+        with patch.object(process, "_child", _limited_child):
+            proc = process.ForecastProcess(log=self.logs.append)
+            try:
+                proc.submit(workload([lane("p", 420)]))
+                self.assertTrue(wait_until(lambda: proc.request is None))
+                self.assertIsNone(proc.poll())
+                self.assertTrue(proc.child.is_alive())
+            finally:
+                proc.close()
+        self.assertEqual(self.logs, [])
 
     def test_timeout_finishes_request_without_exiting_child(self):
         ctx = mp.get_context("spawn")

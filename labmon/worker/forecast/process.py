@@ -82,7 +82,7 @@ class _LocalTail(_Tail):
             return
         starts = sorted(j["t0"] for j in out)
         edge = max(self.visible, starts[0])
-        if len(starts) > _ROW_LIMIT and marks["input_jobs"] >= 10000 and starts[_ROW_LIMIT] <= edge:
+        if len(starts) > _ROW_LIMIT and starts[_ROW_LIMIT] <= edge:
             edge = max((t for t in starts[:_ROW_LIMIT] if t < starts[_ROW_LIMIT]), default=starts[0] - 1)
             marks["capped"] = True
         if starts[-1] <= edge:
@@ -123,7 +123,6 @@ def _step(fc, cancelled, stage, near):
         marks.pop("local_tail", None)
     if local.projects:
         _attach_summary(data, local._summary())
-    marks.update(refinement=stage, solve_s=monotonic() - marks["start"])
     return data, marks
 
 
@@ -145,7 +144,8 @@ def _frames(fc, cancelled):
         if stage:
             meta["planner_epoch"] += stage
             meta["plan_version"] = _PV.digest([meta["plan_version"], meta["planner_epoch"]])
-        marks["final"] = not marks["partial"] or bool(marks.get("capped")) or (marks["input_jobs"] >= 10000 and stage > 0)
+        marks["final"] = not marks["partial"] or bool(marks.get("capped"))
+        marks.update(refinement=stage, solve_s=monotonic() - marks["start"])
         yield stage, data, marks
         del data, meta, current
         if marks["final"]:
@@ -163,8 +163,10 @@ def _child(pipe):
             while True:
                 latest = list(pipe.recv())
                 ready.set()
-        finally:
+        except EOFError:
             os._exit(0)
+        except Exception:
+            os._exit(1)
 
     threading.Thread(target=receive, daemon=True).start()
     while ready.wait():
@@ -185,15 +187,21 @@ def _child(pipe):
                     del frame
         except _ForecastTimeout:
             pass
+        except Exception:
+            # 请求数据和异常正文不能随子进程回溯写入日志。
+            os._exit(1)
         fc = frame = None
         gc.collect()
-        if latest is request:
-            pipe.send((serial, None, None, None))
+        # 被覆盖的请求也报告已经退出求解，供监督线程确认进展。
+        pipe.send((serial, None, None, None))
 
 
 class ForecastProcess:
     """监督线程独占进程生命周期，收发线程可以阻塞在大帧上，不能拖住监督或调度。"""
-    def __init__(self, procs=None):
+    def __init__(self, procs=None, log=None):
+        self.log = log
+        self.last = None
+        self.grace = False
         self.procs = procs
         self.lock = threading.Lock()
         self.stop = threading.Event()
@@ -206,8 +214,16 @@ class ForecastProcess:
         self.thread = threading.Thread(target=self._supervise, daemon=True)
         self.thread.start()
 
+    def _renew(self):
+        self.deadline = monotonic() + _C.FORECAST_BUDGET_S + 5
+        self.grace = False
+
     def submit(self, fc):
         with self.lock:
+            # 两次子端进展之间只为覆盖续一次预算，连续投递不能掩盖挂死。
+            if self.deadline and not self.grace:
+                self._renew()
+                self.grace = True
             self.serial += 1
             self.request = (self.serial, fc)
             self.output = None
@@ -223,13 +239,15 @@ class ForecastProcess:
         serial, stage, _, _ = frame
         with self.lock:
             if serial != self.serial:
+                if stage is None and self.request:
+                    self._renew()
                 return
             if stage is None:
                 self.request = None
                 self.deadline = 0.
             elif stage > self.stage:
+                self._renew()
                 self.stage, self.output = stage, frame
-                self.deadline = monotonic() + _C.FORECAST_BUDGET_S + 5
 
     def _exchange(self, pipe):
         sent = 0
@@ -238,7 +256,7 @@ class ForecastProcess:
                 with self.lock:
                     request = self.request
                     if request and sent != request[0] and not self.deadline:
-                        self.deadline = monotonic() + _C.FORECAST_BUDGET_S + 5
+                        self._renew()
                 if request and sent != request[0]:
                     sent = request[0]
                     if request[1] and not isinstance(request[1], bytes):
@@ -253,6 +271,8 @@ class ForecastProcess:
                     self._accept(pipe.recv())
         except (EOFError, OSError):
             pass
+        except Exception as exc:
+            self.error = type(exc).__name__
 
     def _session(self):
         ctx = mp.get_context("spawn")
@@ -268,37 +288,65 @@ class ForecastProcess:
             io = threading.Thread(target=self._exchange, args=(parent,), daemon=True)
             try:
                 io.start()
-                while io.is_alive() and not self.stop.wait(.05):
-                    deadline = self.deadline
-                    if deadline and monotonic() >= deadline:
-                        break
+                self._watch(io)
             finally:
                 if not io.is_alive():
-                    parent.close()
                     child.join(.2)
                 if child.is_alive():
                     child.kill()
+                elif self.reason != "deadline":
+                    self.reason = "child_exit"
                 child.join()
+                self.pid, self.code = child.pid, child.exitcode
                 if self.procs is not None:
                     self.procs.pop(child.pid, None)
                 self.child = None
-                self.deadline = 0.
                 if io.ident is not None:
                     io.join()
                 child.close()
+                with self.lock:
+                    self.deadline = 0.
+                    self.grace = False
+
+    def _watch(self, io):
+        self.reason = "pipe"
+        while io.is_alive() and not self.stop.wait(.05):
+            with self.lock:
+                if self.deadline and monotonic() >= self.deadline:
+                    self.reason = "deadline"
+                    break
+
+    def _restart(self, life, delay):
+        if self.error and self.reason != "deadline":
+            self.reason = "exchange_error" if self.pid != "-" else "spawn_error"
+        key = (self.reason, self.code)
+        now = monotonic()
+        if not self.log or self.last and self.last[0] == key and now - self.last[1] < 60:
+            return
+        self.last = key, now
+        try:
+            self.log(f"forecast_restart reason={self.reason} pid={self.pid} exit={self.code} "
+                     f"seq={self.serial} stage={self.stage} life_s={life:.1f} failures={self.failures} retry_s={delay}"
+                     + (" error=" + self.error if self.error else ""))
+        except Exception:
+            pass
 
     def _supervise(self):
         while not self.stop.is_set():
             start = monotonic()
+            self.pid = self.code = "-"
+            self.reason, self.error = "spawn_error", ""
             try:
                 self._session()
-            except Exception:
-                pass
+            except Exception as exc:
+                self.error = type(exc).__name__
             if self.stop.is_set():
                 break
-            self.failures = 1 if monotonic() - start >= 60 else min(7, self.failures + 1)
+            life = monotonic() - start
+            self.failures = 1 if life >= 60 else min(7, self.failures + 1)
             delay = min(60, 2 ** (self.failures - 1))
             self.retry_at = monotonic() + delay
+            self._restart(life, delay)
             self.stop.wait(delay)
 
     def close(self):

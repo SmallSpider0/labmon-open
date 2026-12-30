@@ -3036,6 +3036,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.drain_unsettled()                    # 共享清单收尾时锁不上的结果：每轮重试提交，不靠 current 里那一行还在（#581）
         self.reload_hist()                        # 本机刚跑完的与别的主机新记的
         stops = {q["key"]: q["stop"] for q in queues}
+        for key in self.envc.keys() - stops.keys():
+            del self.envc[key]
         for j in self.running.values():          # 停法以现在的登记为准：重新登记 --stop 对正在跑的也生效（以前沿用放行时的，pause --now 停不下）
             j["stop"] = stops.get(_C.lane_key(j), j.get("stop"))
         if any(h.get("crash") for h in self.excl_hold.values()):
@@ -3922,7 +3924,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         kind_s = "主机" if info.get("os") in ("darwin", "windows") else "容器"
         self.event("worker", "worker 启动 PID=%d 主机=%s（%s %s 启动）" % (os.getpid(), self.host, kind_s, _C.now_str(info["started"]) if info.get("started") else "?"))
         try:
-            self._forecast_runtime.start(self._procs)
+            self._forecast_runtime.start(self._procs, log=self.wlog)
             self._run_loop(stop)
         finally:
             self._forecast_runtime.close()

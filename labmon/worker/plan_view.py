@@ -1,7 +1,6 @@
 """worker 与看板共用的计划协议。先定整份计划，再按物理机投影，不做调度。"""
 from . import common as C
 from . import pure as P
-from . import runtime as RT
 
 
 def digest(value):
@@ -155,21 +154,6 @@ def _components(states, homes):
         for h in hosts:
             edges.setdefault(("source", homes.get(h) or "", group), set()).add(h)
     return P.shared_components(edges)
-
-
-def same_resources(st, before):
-    """影响排期的策略和登记身份必须同时没变。"""
-    fields = ("job_policy", "shared_scope", "joint_scope", "shared_pools", "job_limit_sources")
-    if P.limit_view(st) != P.limit_view(before) or any(st.get(k) != before.get(k) for k in fields):
-        return False
-
-    def resources(state):
-        cards = {(g["i"], g.get("uuid")) for g in (state.get("info") or {}).get("gpus") or ()}
-        keys = ("pool", "project", "root", "jobs", "joint", "generation", "per_host")
-        lists = {tuple(q.get(k) for k in keys) for q in state.get("shared_lists") or ()
-                 if not q.get("drain") and not q.get("empty")}
-        return cards, lists
-    return resources(st) == resources(before)
 
 
 def _policy_matches(meta, members):
@@ -436,93 +420,6 @@ def interval_conflict(intervals, *, cross_only=False):
             if locked and (slot not in exclusive or exclusive[slot][0] < end):
                 exclusive[slot] = end, source
     return None
-
-
-def carry_identity(lane, job):
-    return [job.get(k, lane.get(k)) for k in ("joint", "generation", "attempt", "attempt_id")]
-
-
-def _host_pool(host):
-    return host.get("pool_id") or (host["status"].get("share") or {}).get("pool")
-
-
-def active_trials(group):
-    active = {}
-    for host in group.values():
-        for job in host["status"].get("running") or ():
-            pool = job.get("pool") or _host_pool(host)
-            key = row_key(job, job)[:2]
-            active.setdefault((key, pool), set()).add(P.base_name(job["name"]))
-    return active
-
-
-def _carry_policy(host, key, pending, row, active):
-    h, st = host["id"], host["status"]
-    lane = pending.get("todo") or pending["lane"]
-    pool = _host_pool(host)
-    name = key[-1]
-    move = pending.get("migration") or (lane.get("migrations") or {}).get(name)
-    if RT.move_block(pool, move):
-        return False
-    for target, w in pending["waiting"]:
-        if RT.move_block(pool, w.get("migration")) or (target == h and P.policy_wait(w)):
-            return False
-    return _carry_limit(st, lane, pending, key, active, pool, row)
-
-
-def _carry_limit(st, lane, pending, key, active, pool, row):
-    name = key[-1]
-    minutes = (lane.get("admission") or {}).get(name)
-    lower = pending.get("admit_overrun_min")
-    job = dict(name=name, project=key[1], admit_min=max(minutes or 0, lower or 0) or None)
-    rule = st.get("job_policy") or st
-    if job["admit_min"] and P.job_block(rule, job, key[1], lane):
-        return False
-    limit = P.run_limits(rule, job, lane)["pool_max_job_min"]
-    if limit:
-        busy = active.get((key[1:3], pool), ())
-        known = (lane.get("known_short") or {}).get(name)
-        if RT.canary_block(RT.canary_key(job, limit, known), busy):
-            return False
-    return _carry_timeout(lane, name, row)
-
-
-def _carry_timeout(lane, name, row):
-    timeout = (lane.get("timeouts") or {}).get(name) or lane.get("timeout_min")
-    if timeout and abs((row.get("timeout_at") or 0) - row["t0"] - 60 * timeout) > 1:
-        return False
-    return not any(k in row for k in ("timeout_at", "timeout_kind", "truncated", "timeout_risk")) or (
-        P._fin(row.get("timeout_at")) and all(k in row for k in ("timeout_risk", "truncated", "natural_t1")))
-
-
-def carry_allowed(host, key, pending, row, identity, active, now):
-    lane = pending.get("todo") or pending["lane"]
-    current = carry_identity(lane, lane)
-    if identity != current and (identity or any(current)):
-        return False
-    shared = _host_pool(host) if lane.get("joint") else P.pause_scope(lane)
-    if P.override_hit(host["status"].get("overrides") or (), key[1], now,
-                      kinds=("pause", "target_pause", "drain"), shared=shared):
-        return False
-    return _carry_policy(host, key, pending, row, active)
-
-
-def carry_conflict(h, prior, keys, rows, live_keys, plans):
-    """新增占卡仍须避让。既有运行也须复核独占，不能沿用另一代的释放时间。"""
-    runs = dict(zip(keys.get("run", ()), (r for r in prior if r["st"] == "run")))
-    live = iter(live_keys.get("run", ()))
-    intervals = []
-    for r in rows:
-        if r["st"] != "run":
-            continue
-        before = runs.get(next(live, None))
-        same = (before and before["t0"] == r["t0"] and before["g"] == r["g"]
-                and before["t1"] >= r["t1"] and mode(before) == mode(r))
-        lock = mode(r) or (None if same else "gpu")
-        intervals.append((r["t0"], r["t1"], h, r["g"], "run", lock))
-    if intervals and plans:
-        intervals.extend((r["t0"], r["t1"], h, r["g"], "plan", mode(r)) for r in plans)
-        return interval_conflict(intervals, cross_only=True)
 
 
 def _project_component(members, winner, meta, offline, skews):

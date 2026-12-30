@@ -504,14 +504,13 @@ class PlanContinuityTest(SmallTest):
             self.entries[1]["status"]["running"] = [live]
             gap = self.timeline(self.entries, T + 5, old)
             self.assertEqual(any(r["st"] == "plan" for r in gap["occ"]["node-b"]), not blocked)
-        p = plan_view.protocol
         run = dict(st="run", g=[1], t0=T, t1=T + 180)
         old_keys = {"run": ["old"]}
         plan = dict(st="plan", g=[0, 1], t0=T + 120, t1=T + 180)
-        self.assertTrue(p.carry_conflict("b", [run], old_keys, [run], old_keys, [plan]))
+        self.assertTrue(plan_view.carry_conflict("b", [run], old_keys, [run], old_keys, [plan]))
         plan["share_gpu"] = True
-        self.assertFalse(p.carry_conflict("b", [run], old_keys, [run], old_keys, [plan]))
-        self.assertTrue(p.carry_conflict("b", [run], old_keys, [run], {"run": ["new"]}, [plan]))
+        self.assertFalse(plan_view.carry_conflict("b", [run], old_keys, [run], old_keys, [plan]))
+        self.assertTrue(plan_view.carry_conflict("b", [run], old_keys, [run], {"run": ["new"]}, [plan]))
 
     def test_carry_rechecks_policy_move_clock_and_attempt(self):
         entries = deepcopy(self.entries)
