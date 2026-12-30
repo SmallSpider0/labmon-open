@@ -237,6 +237,28 @@ class OptimisticGrabTest(SmallTest):
                 self.assertIn("会话", task["last_note"])
         self.cli.jobs.assert_not_called()
 
+    def test_auto_reconcile_waits_for_session_without_spending_checks(self):
+        self._lost_receipt()
+        due = self.due
+        for state, guard in (("expired", "ok"), ("ok", "backoff"), ("ok", "cooldown"), ("ok", "tripped")):
+            sess = dict(logged_in=True, state=state, relogin_state=guard)
+            with mock.patch.object(FO, "session", return_value=sess):
+                task = self._read_only_tick(due)
+            self.assertEqual(self.cli.method_calls, [])
+            self.assertEqual(task["status"], "needs_reconcile")
+            self.assertEqual(task["attempt"].get("checks", 0), 0)
+            self.assertNotIn("reconcile_at", task["attempt"])
+            due, tid = FG.next_reconcile(FG.load_state())
+            self.assertEqual(tid, task["id"])
+            self.assertGreater(due, self.now)
+        task = self._read_only_tick(due)
+        self.cli.jobs.assert_called_once()
+        self.cli.roles.assert_called_once_with("fresh")
+        self.assertEqual(task["attempt"]["checks"], 1)
+        self.assertTrue(task["attempt"]["new_registered"])
+        self.assertEqual(task["status"], "done")
+        self.assertIsNone(FG.next_reconcile(FG.load_state()))
+
     def test_auto_reconcile_stops_between_reads_on_lease_loss(self):
         self._lost_receipt()
         primary = True

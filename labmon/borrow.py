@@ -1,31 +1,8 @@
-"""借用组内服务器：组里别人的服务器空着时，说好后借来给自己的项目跑；到约定时间不再放新任务，跑完自动还回去。
+"""组内服务器借用与归还。
 
-两种借法：
-- 直接借（本模块的 begin）：平台作业还是对方的，不动平台；看板在上面拉起 worker（环境与数据在共享盘上，不用部署）。
-  [[fleet.servers]] 里写 borrow_since（借来的时刻）、borrow_until（约定还的时刻，可不写）、borrow_for（只给哪些项目用，不写为全部）；
-  还了写 borrow_returned。借用中这台同时是调度主机（config.guest_host），id 不变；保活守护不碰它（fleet.guard_state）。
-- 换给自己（组内页「换人」换给自己，平台作业换成自己的）：要约定还的时间时 labmon borrow <主机> --until … 写进 [[hosts]] 的
-  borrow_until、borrow_from。准入与直接借一样；到时只提醒，换回去还是在组内页「换人」。
-
-约定时间（cutoff）：borrow_until 与对方租期到期前 MARGIN_S 取早的。worker 的 deadline 指令（目标 borrow）按它准入：之前跑不完的不放；
-到点不停正在跑的（估时偏一点是常事，停了这一格就白跑了），跑完自动归还；超过 OVER_S 还没跑完提醒一次，可在页面点「现在停」。
-「跑完就还」（request_return）在还掉之前可以撤销（cancel_return）；「现在停」不能撤。
-对方在用：借来时对方空着、或轻用（fleet.analyze 的 share：除保活外各项用量都低于阈值；有 VS Code、终端或小实验）都能借，轻用的要在页面上另勾
-「对方在轻用」（缺省勾上），记 borrow_light。给对方留的量（reserve_for）按对方近 7 天轻用时的用量推荐，随 guest 指令下发（keep）：
-借来时对方在轻用的（hold）worker 准入时扣掉它；借来时对方空着的不扣（这段时间没人一起跑），对方回来用时有了这人 GPU 进程的卡算超出。
-对方超出预留的部分不放新任务；正在跑的不停（这一格跑完，停了白跑），快撞上限时提醒用户线下和对方商量（要停就点「现在停」）；
-真撞上容器内存上限时内核先杀我们的任务，被挤掉的重新排队（worker 的规则）。
-借用中对方被挤到一次（我们的任务被 OOM 挤掉、或内核杀了对方的进程），这次借用的预留乘 BUMP_X。
-对方说好不用（页面上勾「某某说好约定时间前不用」，Issue #30）：主机清单记 borrow_away（取约定时间），随 guest 指令下发 keep.away；到那时以前 worker
-不预先留、不判对方的内存与 CPU 超出，对方有了新的 GPU 进程（连着两轮）或内核杀了 labmon 之外的进程（我们没有任务在跑时）就作废（worker 状态的 guest.away.end），check 清掉 borrow_away、提醒一次。独占任务等对方用完才放行（不留卡、不堵别的任务），被打扰就作废重排（所有主机一样）。
-归还（finish）：一条 ssh 停 worker、清容器里 labmon 的本地目录与这台的临时指令；卡上的保活是借用期间 worker 开的（worker 状态的 keepalive.mine，
-或 ka.sh 的事件日志），就不动进程、登记成看板的保活（fleet.ka_adopt，#102），照常盯着让路；认不出的：借来时 GPU 上没有保活的（ka 为假）
-照旧 ka.sh stop 再按保活守护开，借来时就有对方保活的不碰它、按保活守护开（fleet.ka_start：已在跑不重开）。
-随即探一次这一台（页面不必等下一轮探测才看到保活），通知“可以告诉对方了”。
-
-实验会话怎么知道：check 给全局快照写 wake（借到、到了约定时间、对方在用、已归还），labmon wait 把与本项目有关的当告警报出。
-提醒记在本机状态目录 overview/borrow.json：{服务器: {"warned": [...], "ka", "returning", "finishing", "now", "kept", "back", "bump", "hit", "seen", "last"}}
-（ka：借来时 GPU 上有没有保活；kept：撤销要还的时刻；back：对方开始超出预留的时刻；bump：这次借用预留的倍数；hit、seen：已算过的被挤到）。
+直接借用保留对方平台作业，worker 按约定和租期中较早的截止时间准入，并为对方轻用预留资源。
+归还先记意图，巡检核实本次排空后写入 finishing，再停 worker、清理并交接保活。
+换给自己时只按截止时间准入和提醒，换回仍走组内页。
 """
 from __future__ import annotations
 
@@ -162,13 +139,9 @@ def begin(sid: str, until: float | None = None, projects: str | Iterable[str] | 
           fetch: Callable[[dict], tuple[str | None, str | None]] | None = None, ssh: _SSH | None = None,
           start: Callable[[str], tuple[int, str]] | None = None, ovr: _Override = _ovr, step: _Step | None = None, light: bool = False,
           away: bool = False, *, account: str | None = None, src: str = "看板页面上") -> str:
-    """借来用（已在借的就改约定时间与给哪些项目用）。先探一次：对方要么空着（GPU 上没有进程或只有 ka.sh 管的保活，worker 要卡时会停它；
-    认作保活的 GPU 进程逐个核对在不在 ka.sh running 列出的进程组里，相对路径起的同一脚本 ka.sh 也认，#29），
-    要么轻用（using：有 VS Code、终端或小实验，且 share 判为轻用）——轻用的要 light（页面上勾「对方在轻用」）；
-    共享盘与 Python 在；再写进主机清单、下 guest（带给对方留的量）与截止指令、拉起 worker。返回说明；不能借就抛 ConfigError。
-    step(note)：做完 BEGIN_STEPS 的一步就调一次（最后一步不调），看板上的借来用（fleetops.run_borrow）拿它显示进度。
-    away：对方说好约定时间前不用（不给对方留余量），要有约定时间；改约定时按它重写（不勾就去掉）。
-    改约定真改了什么时经 records.tell 告诉用这台的项目（_tell_retime，#127）；src 是 tell 那句的来源（命令行 api.borrow 传「命令行 labmon borrow」）。"""
+    """新借时核实占用、保活、共享盘和 Python，再登记主机、下发指令并启动 worker。轻用须确认 light。
+    已借时更新约定并通知受影响项目，src 标明来源。away 仅在约定截止前免留余量。
+    step 在最后一步前逐步报告进度。不能借时抛 ConfigError。"""
     LS.need("借用")                                  # 备用的看板服务不借（#163）：主那台在管这台的指令与归还
     via_op, step = step is not None, step or (lambda note=None: None)
     check_future(until, "约定时间")
@@ -343,13 +316,9 @@ _REC: dict[tuple[str, int], dict] = {}
 
 
 def reserve_for(sid: str, t: float | None = None, bump: float = 1.0) -> dict:
-    """给对方留的量：组内探测近 7 天里对方空着或轻用（sh）时的样本、对方的实际用量（除保活；内存取不算页缓存的 ma，保活按整棵进程树的 PSS 扣，
-    与 worker 比的 other.ram 同口径），
-    按时间衰减加权（半衰期 RESERVE_HALF_S）
-    取活跃轻用样本（过滤低于 RESERVE_ACTIVE_MIN 的纯 0/底噪空转点，无活跃样本时回落全量）的 RESERVE_Q 分位 ×RESERVE_X，不低于 RESERVE_MIN，再乘 bump。
-    只取轻用时的：借卡只在对方空着或轻用时借，留的是轻用的余量；
-    对方回来跑大实验就是超出预留，由 worker 不放新任务。借用中的样本不算（带 bw 的）。
-    显存是整台合计，worker 按“对方的卡”留（现在都是单卡）。返回 {vram, ram, cpu, peak: 这些样本里的最大值, n: 样本数, bump}。按小时缓存。"""
+    """按小时缓存近七天非借用期的空闲与轻用样本，扣除保活，内存口径与 worker 的 other.ram 一致。
+    优先取活跃样本，不足一条则用全部。按时间衰减加权取分位数，放大并保底后再乘本次借用的 bump。
+    返回整机显存、内存、CPU 预留及样本峰值和数量。"""
     t = time.time() if t is None else t
     key = (sid, int(t // 3600))
     if key not in _REC:

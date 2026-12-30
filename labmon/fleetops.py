@@ -8682,19 +8682,23 @@ def _auto_grab_reconcile(cfg: dict, now: float, client: P.Client | None, human: 
     with _platform_slot() as claimed:
         if not claimed or not LS.primary() or op().get("active") or DP.restarting():
             return True
-        task = FG.edit_state(lambda d: RC.reserve_reconcile(d, now))
-        if not task:
-            return True
         sess = session(now, cfg)
         with LOCK:
             cli, generation = client or SESS.get("cli"), SESS.get("gen")
+        if not cli or not RC.session_ready(sess):
+            FG.edit_state(lambda d: RC.defer_reconcile(d, now, "平台会话不可用，等待恢复后核对"))
+            return True
+        try:
+            platform_conf(cfg)
+        except (P.PlatformError, C.ConfigError, OSError):
+            FG.edit_state(lambda d: RC.defer_reconcile(d, now, "平台配置不可用，等待恢复后核对"))
+            return True
+        task = FG.edit_state(lambda d: RC.reserve_reconcile(d, now))
+        if not task:
+            return True
         status, retry = None, 0
         try:
-            if not cli or not RC.session_ready(sess):
-                note = "平台会话不可用，等待恢复后核对"
-            else:
-                platform_conf(cfg)
-                note, status = _accept_grab_receipt(cfg, cli, task, now, _Run(pace))
+            note, status = _accept_grab_receipt(cfg, cli, task, now, _Run(pace))
         except (P.AuthError, P.Refused) as exc:
             note = "平台登录失效或核对被拒绝，请人工核对"
             task["attempt"]["manual_only"] = True

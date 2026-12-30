@@ -414,12 +414,26 @@ def next_reconcile(st: dict) -> tuple[float, str] | None:
     return min(due, default=None)
 
 
-def reserve_reconcile(st: dict, now: float) -> dict | None:
-    """在首个网络请求之前持久化本轮配额与下一轮下限，重启也不连查。"""
+def _due_reconcile(st: dict, now: float) -> dict | None:
     due = next_reconcile(st)
     if not due or due[0] > now:
         return None
-    task = next(x for x in st["tasks"] if x["id"] == due[1])
+    return next(x for x in st["tasks"] if x["id"] == due[1])
+
+
+def defer_reconcile(st: dict, now: float, note: str) -> None:
+    """只推迟巡检，不改提交证据、核对时间或剩余次数。"""
+    task = _due_reconcile(st, now)
+    if task:
+        st["reconcile_after"] = now + st["settings"]["interval_s"]
+        task.update(rev=task.get("rev", 0) + 1, last_note=note)
+
+
+def reserve_reconcile(st: dict, now: float) -> dict | None:
+    """在首个网络请求之前持久化本轮配额与下一轮下限，重启也不连查。"""
+    task = _due_reconcile(st, now)
+    if not task:
+        return None
     att = task["attempt"]
     n = att.get("checks", 0) + 1
     att.update(checks=n, check_after=now + RECOVER_RETRY_DELAYS_S[min(n, len(RECOVER_RETRY_DELAYS_S) - 1)],
