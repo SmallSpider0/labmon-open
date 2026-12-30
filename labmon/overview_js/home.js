@@ -2270,8 +2270,7 @@ function tasksCardParts(hs, jobs, allw, showHost, opts = {}) {
     stuckWarn.length ? `<span style="color:var(--warn)" ${tip(stuckWarn.map(x => x.tipLine).join("\n"))}>${esc(t("member.home_tk_stuck_cnt", {n: stuckWarn.length}))}</span>` : "",
     stuckHorizon.length ? `<span class="mut" ${tip(stuckHorizon.map(x => x.tipLine).join("\n"))}>${esc(t("member.home_tk_horizon_cnt", {n: stuckHorizon.length}))}</span>` : "",
   ].filter(Boolean).join(" · ");
-  const hasPoolTl = showHost && visPoolsAll.some(p => p?.host_id && occOf(p.host_id).length > 0);
-  const hasTl = hasPoolTl || hs.some(h => h.status?.info?.gpus?.length || occOf(h.id).some(x => isCpuOcc(x) || occIsFar(x)) || (LIVE && !!h.occ_cpu_omitted));
+  const hasTl = hs.some(h => h.status?.info?.gpus?.length || occOf(h.id).some(x => isCpuOcc(x) || occIsFar(x)) || (LIVE && !!h.occ_cpu_omitted));
   TLH = hasTl && tlOpen ? {hs, showHost} : null;
   if (!TLH) V2_TL_CTL_SIG = "";
   const tlVis = TLH ? tlVisibleState(hs, showHost) : null;
@@ -2347,7 +2346,6 @@ function createTimelineStore() {
     error: {full: null, fullGen: null, fullDays: 0, plan: null, planGen: null},
     person_colors: null,
     rowCache: new Map(),
-    poolRowCache: new Map(),
     hostIndexCache: new Map(),
     tlCache: createTlCache(),
     entryRev: 0,
@@ -2842,7 +2840,7 @@ function occCoveredPlanH() {
   }
   return baseH;
 }
-// 仅在近景且未手动拖动时，为缺少窗内正常预测、但带首个远期分段内 pinned 保底块或远景聚合的可见主机/池触发有界预取（只读 D.occ，严禁调 occSource() 防递归）
+// 仅在近景且未手动拖动时，为缺少窗内正常预测、但带首个远期分段内 pinned 保底块的物理机触发有界预取（只读 D.occ，严禁调 occSource() 防递归）
 function occNearPinPrefetchH(now, baseH) {
   if (TL.v || !D.occ_plan_more) return baseH;
   const mode = TL.cfg ? TL.cfg.get("tl", "near") : ST.get("ovtl", "near");
@@ -2853,41 +2851,22 @@ function occNearPinPrefetchH(now, baseH) {
   if (!rawOcc || typeof rawOcc !== "object") return baseH;
   const baseUntil = finiteNum(D.occ_plan_until) ?? (now + baseH * 3600);
   const stepLimit = now + stepH * 3600;
-  const visHs = TLH && Array.isArray(TLH.hs) ? TLH.hs : null;
-  const hostFilter = visHs ? new Set(visHs.map(h => h?.id).filter(Boolean)) : null;
-  const poolFilter = visHs ? new Set(visHs.map(h => h?.pool_id).filter(Boolean).map(pid => `pool:${pid}`)) : null;
-  let hasFarMeta = false, hasLoadedFar = false;
-  for (const hid of Object.keys(D?.occ_meta || {})) {
-    if (hid === "plan_version" || isPoolId(hid) || (hostFilter && !hostFilter.has(hid))) continue;
-    const m = D.occ_meta[hid];
-    if (m && typeof m === "object" && m.plan_state !== "invalid" && m.far_agg) { hasFarMeta = true; break; }
-  }
+  const hostFilter = TLH && Array.isArray(TLH.hs) ? new Set(TLH.hs.map(h => h?.id).filter(Boolean)) : null;
   for (const hid of Object.keys(rawOcc)) {
-    const isPool = isPoolId(hid);
-    if (isPool) {
-      if (poolFilter && !poolFilter.has(hid)) continue;
-    } else if ((hostFilter && !hostFilter.has(hid)) || D?.occ_meta?.[hid]?.plan_state === "invalid") {
-      continue;
-    }
+    if (isPoolId(hid) || (hostFilter && !hostFilter.has(hid)) || D?.occ_meta?.[hid]?.plan_state === "invalid") continue;
     const rows = rawOcc[hid];
     if (!Array.isArray(rows) || !rows.length) continue;
     let hasNearPlan = false, earliestPin = Infinity;
     for (let i = 0; i < rows.length; i++) {
       const x = rows[i];
-      if (occIsFar(x)) {
-        const t1 = finiteNum(x.t1);
-        if (t1 != null && t1 > now) hasLoadedFar = true;
-        continue;
-      }
-      if (isPool || !occIsPlan(x)) continue;
+      if (!occIsPlan(x)) continue;
       const t0 = finiteNum(x.t0), t1 = finiteNum(x.t1);
       if (t0 == null || t1 == null || t1 <= t0 || t1 <= now) continue;
       if (!x.pinned && t0 < baseUntil) { hasNearPlan = true; break; }
       if (x.pinned && t0 >= baseUntil && t0 < earliestPin) earliestPin = t0;
     }
-    if (!isPool && !hasNearPlan && earliestPin < stepLimit) return stepH;
+    if (!hasNearPlan && earliestPin < stepLimit) return stepH;
   }
-  if (hasFarMeta && !hasLoadedFar) return stepH;
   return baseH;
 }
 // 纯标量计算当前视图所需的未来推演小时数（严禁调用 tlRange()/tlOccItems()/occSource()/occCurrentBase()，杜绝数据源选择重入递归，#1253/#1876）
@@ -3399,15 +3378,9 @@ function ensureOverviewOcc(range = null) {
     }
   }
 }
-function tlVisiblePools(poolFilter = "") {
-  if (poolFilter === "__other__") return [];
-  return (D.pool?.pools || []).filter(p => p?.host_id && (!poolFilter || p.id === poolFilter) && occOf(p.host_id).length > 0);
-}
 function tlOccItems(tlh) {
   if (!tlh) return [];
-  const hOcc = (tlh.hs || []).flatMap(h => occOf(h.id));
-  if (!tlh.showHost) return hOcc;
-  return [...hOcc, ...tlVisiblePools(TL_POOL).flatMap(p => occOf(p.host_id))];
+  return (tlh.hs || []).flatMap(h => occOf(h.id));
 }
 tlInit({get: (k, d) => ST.get("ov" + k, d), set: (k, v) => ST.set("ov" + k, v), now: () => D.generated, draw: () => drawTimeline(),
   all: () => {
@@ -3426,7 +3399,7 @@ tlInit({get: (k, d) => ST.get("ov" + k, d), set: (k, v) => ST.set("ov" + k, v), 
       const exp = expiryOf(hs[i], now)?.t;
       if (exp) ends.push(exp);
     }
-    const pe = finiteNum(TIMELINE_STORE.forecast.end) ?? finiteNum(D.occ_plan_end);     // 「全部」也包住主机到期截止线、池待领与未拉取最远推演终点（#1253）
+    const pe = finiteNum(TIMELINE_STORE.forecast.end) ?? finiteNum(D.occ_plan_end);     // 「全部」也包住主机到期截止线与未拉取最远推演终点（#1253）
     if (pe != null) ends.push(pe);
     return tlSpan(minT0 !== Infinity ? [minT0] : [], ends);
   },
@@ -3457,27 +3430,10 @@ function occNearEndForHost(hid) {
   const m = occMetaOf(hid);
   return finiteNum(m?.near_end);
 }
-function occNearEndForPool(pid, visHs) {
-  let best = null;
-  for (const h of visHs || []) {
-    if (!h?.id || h.pool_id !== pid) continue;
-    const ne = occNearEndForHost(h.id);
-    if (ne != null && (best == null || ne > best)) best = ne;
-  }
-  return best;
-}
 function tlFarBoundary(view, now, t1, farCutoff, nearEnd = null) {
   if (view.hasBackendFar && nearEnd != null && t1 > nearEnd) return {cut: nearEnd, kind: "near_end"};
   if (TL_FAR === "agg" && view.hasPlanFar && t1 > farCutoff) return {cut: farCutoff, kind: "12h"};
   return null;
-}
-function tlPoolWaitRowObj(p, sep, grp, inWin, farLine, farEnvKey, vpDataRev, poolRes = null) {
-  const {xs, entry} = poolRes || occPoolRows(occOf(p.host_id), p.id);
-  const view = occGetFarView(entry, D.generated, OCC_OTHER_LAY, "other", farEnvKey);
-  inWin(entry, view);
-  return {key: `pool:${p.id}`, h: view.lay.h, gap: 0, sep, grp: grp ? `pool:${p.id}` : "", grpCls: "pool-wait",
-    draw: (y, hh, c) => poolWaitRow(p, view, y, hh, c, farLine, vpDataRev, entry.rev),
-    lab: (y, hh, c) => poolWaitLab(p, xs, y, hh, c)};
 }
 const TL_FOCUS = {locked: null, hover: null, skipHover: null};
 const tlActiveFocusKey = () => TL_FOCUS.hover || TL_FOCUS.locked || null;
@@ -3664,12 +3620,6 @@ function drawTimeline() {
   tlBind(box); tlFrame();
   const {pGroups, showPoolFilter, grpKey, pool, visHs, hostRows, canHideIdle, hideIdle} = tlVisibleState(TLH.hs, TLH.showHost);
   TL_POOL = pool;
-  const visPools = TLH.showHost ? tlVisiblePools(showPoolFilter ? TL_POOL : "") : [];
-  const poolEntries = new Map(visPools.map(p => [p.id, occPoolRows(occOf(p.host_id), p.id)]));
-  const poolById = new Map(visPools.map(p => [p.id, p]));
-  const placedPools = new Set();
-  const lastIdxByPool = new Map();
-  visHs.forEach((h, idx) => { if (h.pool_id) lastIdxByPool.set(h.pool_id, idx); });
   const range = tlRange(), {t0, t1} = range, rows = [], used = new Set(), preSeen = new Set();
   ensureOverviewOcc(range);
   const now = D.generated, farEnvKey = tlFarEnvKey(now);
@@ -3682,7 +3632,6 @@ function drawTimeline() {
     for (const g of gs) if (oc.cardEntry(g.i).hasFarPlan) { hasFarPlan = true; return; }
     if (oc.cpuEntry.hasFarPlan) hasFarPlan = true;
   });
-  if (!hasFarPlan) for (const pe of poolEntries.values()) if (pe.entry.hasFarPlan) { hasFarPlan = true; break; }
   let idleCount = 0, hiddenIdle = 0;
   const farLineUsed = new Set();
   const pickFarLine = b => {
@@ -3692,8 +3641,8 @@ function drawTimeline() {
     return {mode, cut: b.cut, kind: b.kind};
   };
   const grp = TLH.showHost;
-  const sep = visHs.length > 1 || visPools.length > 0;     // 多台主机或含池待领行时每组第一行上面画淡分隔线
-  hostRows.forEach(({h, oc, gs, cpu, far}, idx) => {
+  const sep = visHs.length > 1;     // 多台主机时每组第一行上面画淡分隔线
+  hostRows.forEach(({h, oc, gs, cpu, far}) => {
     let first = true;
     const hGrp = grp ? h.id : "", hCls = h.online === false ? "off" : "";
     const hostNearEnd = occNearEndForHost(h.id);
@@ -3729,22 +3678,7 @@ function drawTimeline() {
       rows.push({key, h: view.lay.h, gap: 0, sep: sep && isFirst, grp: hGrp, grpCls: hCls, draw: (y, hh, c) => hostFarRow(h, view, y, hh, c, farLine, vpDataRev, entry.rev), lab: (y, hh, c) => hostFarLab(h, far, y, hh, c, isFirst)});
       first = false;
     }
-    if (h.pool_id && lastIdxByPool.get(h.pool_id) === idx && poolById.has(h.pool_id)) {
-      const p = poolById.get(h.pool_id), pRes = poolEntries.get(p.id);
-      const pView = pRes ? occGetFarView(pRes.entry, now, OCC_OTHER_LAY, "other", farEnvKey) : null;
-      const pFar = pView ? pickFarLine(tlFarBoundary(pView, now, t1, farCutoff, occNearEndForPool(p.id, visHs))) : null;
-      rows.push(tlPoolWaitRowObj(p, sep, grp, inWin, pFar, farEnvKey, vpDataRev, pRes));
-      placedPools.add(p.id);
-    }
   });
-  for (const p of visPools) {
-    if (!placedPools.has(p.id)) {
-      const pRes = poolEntries.get(p.id);
-      const pView = pRes ? occGetFarView(pRes.entry, now, OCC_OTHER_LAY, "other", farEnvKey) : null;
-      const pFar = pView ? pickFarLine(tlFarBoundary(pView, now, t1, farCutoff, occNearEndForPool(p.id, visHs))) : null;
-      rows.push(tlPoolWaitRowObj(p, sep && rows.length > 0, grp, inWin, pFar, farEnvKey, vpDataRev, pRes));
-    }
-  }
   if (!tlBusy()) {
     if (TL_FOCUS.locked && !used.has(TL_FOCUS.locked)) TL_FOCUS.locked = null;
     if (TL_FOCUS.hover && !used.has(TL_FOCUS.hover)) TL_FOCUS.hover = null;
@@ -3925,12 +3859,6 @@ function occRows(oc, hid = "") {
       return {xs: entry.xs, lay: entry.lay, tracksByKey: entry.tracksByKey};
     },
   };
-}
-// 算力池待领泳道：g=[] 表示未定位具体卡号/落机，绝不走物理机 CPU 行判定；多条重叠时段按 OCC_OTHER_LAY 错行分道
-function occPoolRows(oc, pid = "") {
-  tlStoreSyncOwner();
-  const entry = occBuildStickyRow(TIMELINE_STORE.poolRowCache, `pool:${pid}`, oc || [], OCC_OTHER_LAY, pid);
-  return {xs: entry.xs, lay: entry.lay, tracksByKey: entry.tracksByKey, entry};
 }
 function occGetFarView(entry, now, layOpt, layOptId, envKey) {
   const groupPlanFar = TL_FAR === "agg" && Number.isFinite(now) && entry.hasFarPlan;
@@ -4263,14 +4191,6 @@ function tlFarCountSum(xs) {
   }
   return n;
 }
-function poolWaitLab(p, xs, y, hh, c) {
-  const name = p.label || p.id || t("member.home_tl_pool_fallback");
-  const suf = t("member.home_tl_pool_wait_suf"), fullLab = `${name} ${suf}`, tx = 9;
-  const hasFar = (xs || []).some(isBackendFarTask);
-  const rowTip = t(hasFar ? "member.home_tl_pool_wait_far_tip" : "member.home_tl_pool_wait_tip", {name, n: hasFar ? tlFarCountSum(xs) : xs.length});
-  const fitName = fit(name, Math.max(24, c.L - tx - 6 - textW(" " + suf)));
-  return `<text class="tl-lbl tl-plbl" x="${tx}" y="${y + hh / 2 + 3.5}" aria-label="${esc(fullLab)}" ${tip(rowTip)}><tspan class="tl-hn">${esc(fitName)}</tspan><tspan class="tl-hs"> ${esc(suf)}</tspan></text>`;
-}
 function hostFarLab(h, xs, y, hh, c, isFirst = true) {
   const suf = t("member.home_tl_far_host_suf");
   const rowTip = t("member.home_tl_far_host_tip", {host: h.label || h.id, n: tlFarCountSum(xs)});
@@ -4287,12 +4207,6 @@ function hostFarRow(h, view, y, hh, c, farLine = "", vpDataRev = "", entryRev = 
   s += tlFarBarsSvg(aggs, lay, y, hh, c, af, aggIdx || null);
   s += expiryLine(h, y, hh, c, D.generated);
   return s;
-}
-function poolWaitGpuDesc(x) {
-  if (typeof x.gpu_n === "number" && Number.isInteger(x.gpu_n) && x.gpu_n >= 0) {
-    return x.gpu_n > 0 ? t("member.home_tl_gpu_n", {n: x.gpu_n}) : t("member.home_tl_cpu_only");
-  }
-  return t("member.home_tl_gpu_tbd");
 }
 function ovRowLayout(rowKey, view, y, hh, c, vpDataRev, entryRev = 0) {
   if (!vpDataRev) return null;
@@ -4343,24 +4257,6 @@ function occWaitDepTip(x) {
     return t("member.home_tl_wait_dep_at", {host, job: afterText([latest.dep], x.p), at});
   }
   return t("member.home_tl_wait_after_at", {after: afterText(wait, x.p), at});
-}
-function poolWaitRow(p, view, y, hh, c, farLine = "", vpDataRev = "", entryRev = 0) {
-  const {nearTasks, aggs, lay, nearIdx, aggIdx} = view;
-  const af = tlActiveFocusKey(), rowKey = `pool:${p.id}`;
-  const rowLayout = ovRowLayout(rowKey, view, y, hh, c, vpDataRev, entryRev);
-  let s = `<rect x="${c.L}" y="${y + hh / 2 - .5}" width="${c.PW}" height="1" fill="var(--line)"/>`;
-  s += tlFarLineSvg(farLine, y, hh, c);
-  s += occBars(nearTasks, y, hh, c, {rowKey, layout: lay, rowLayout, ivIdx: nearIdx || null, lod: true, color: proj => proj ? color(proj) : "var(--faint)",
-    isSelf: isSelfOcc, focusKey: tlLegendKey, activeFocus: af,
-    drawFar: (agg, bar, focus) => tlFarOneSvg(agg, bar.x, bar.y, bar.width, bar.height, focus),
-    label: x => x._farAgg ? tlFarLabel(x._farAgg) : (x.other || !x.p ? otherJobLabel(x) : (x.n || "")),
-    text: x => x._farAgg ? tlFarTip(x._farAgg) : (x.other || !x.p ? otherJobLabel(x) : `${projName(x.p, {always: true, plain: true})}${x.lane ? x.lane + " · " : ""}${x.n || ""}`)
-      + `\n${t("member.home_tl_pool_wait_bar_tip", {time: occTimeText(x, D.generated), gpu: poolWaitGpuDesc(x)})}`
-      + (occEstNote(x) ? ` · ${occEstNote(x)}` : "")
-      + (occStaleNote(x) ? ` · ${occStaleNote(x)}` : "")
-      + occWaitDepTip(x)});
-  s += tlFarBarsSvg(aggs, lay, y, hh, c, af, aggIdx || null);
-  return s;
 }
 // 一张卡（g 为空是纯 CPU）一行的左栏行名（时间线的 lab，#650：拖着平移时不跟着绘图区挪）
 function cardLab(h, g, y, hh, c, isFirst = true) {
