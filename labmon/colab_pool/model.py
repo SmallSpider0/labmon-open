@@ -569,7 +569,7 @@ def normalize_drive_summary(
     - `trash`：回收站字节数（严格 int >= 0）；
     - `at`：采集时间戳（可选）。
     """
-    from .. import colab_drive as CD
+    from .. import colab_drive_fields as CD
     member_lowers = {str(m).lower() for m in members if m}
     shared_b = 0
     trash_b = 0

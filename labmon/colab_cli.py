@@ -1230,3 +1230,58 @@ def run(argv: list[str], *, timeout: float, env: dict[str, str] | None = None,
         deadline=deadline,
     )
     return subprocess.CompletedProcess(argv, rc, out, err)
+
+
+_COLAB_NUM = r"((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)(?=$|[\s,;/)])"
+_COLAB_BALANCE_RE = re.compile(
+    r"(?:(?:^|\n)\s*(?:current\s+balance|compute\s+units?\s+balance|balance)"
+    r"|\b(?:current|compute\s+units?)\s+balance)(?:\s*\([^)]*\))?\s*[:=]?\s*~?\s*" + _COLAB_NUM,
+    re.IGNORECASE,
+)
+_COLAB_RATE_RE = re.compile(
+    r"\b(?:(?:usage|consumption|burn|compute|current)\s+rate(?:\s*\([^)]*\))?\s*[:=]?"
+    r"|rate(?:\s*\([^)]*\))?\s*[:=])\s*~?\s*" + _COLAB_NUM,
+    re.IGNORECASE,
+)
+_COLAB_RATE_UNIT_RE = re.compile(r"(?<![0-9,.])" + _COLAB_NUM + r"\s*(?:compute\s+units?|cu)\s*/\s*(?:hr|hour|h)\b", re.IGNORECASE)
+_COLAB_ACTIVE_RE = re.compile(r"(?:^|\n)\s*active\s+assignments(?:\s*\([^)]*\))?\s*[:=]?\s*([0-9]+)(?=$|\s)", re.IGNORECASE)
+
+
+def find_colab_bin(explicit: str | None = None) -> str:
+    """按 --colab-bin → PATH 中的 colab → ~/.local/bin/colab 顺序查找 google-colab-cli 可执行文件。"""
+    if explicit:
+        p = Path(explicit).expanduser()
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+        resolved = shutil.which(explicit)
+        if resolved:
+            return resolved
+        raise FileNotFoundError(f"指定的 colab 可执行文件不存在或不可执行：{explicit}")
+    found = shutil.which("colab")
+    if found:
+        return found
+    local_bin = Path("~/.local/bin/colab").expanduser()
+    if local_bin.is_file() and os.access(local_bin, os.X_OK):
+        return str(local_bin)
+    raise FileNotFoundError(
+        "未找到 google-colab-cli（colab 命令）。请在本机安装并登录：\n"
+        "  pip install google-colab-cli   # 或 pipx install google-colab-cli\n"
+        "  colab usage\n"
+        "若已安装在其他路径，可用 --colab-bin /path/to/colab 指定。"
+    )
+
+
+def parse_colab_usage(text: str) -> dict:
+    """解析 `colab usage` 输出中的 Current balance、Usage rate、Active assignments（先剥离 ANSI 转义码，支持千位分隔符与字段边界）。"""
+    clean = strip_traceback_frames(text)
+    out: dict = {}
+    m = _COLAB_BALANCE_RE.search(clean)
+    if m:
+        out["balance"] = round(float(m.group(1).replace(",", "")), 2)
+    m = _COLAB_RATE_RE.search(clean) or _COLAB_RATE_UNIT_RE.search(clean)
+    if m:
+        out["rate"] = round(float(m.group(1).replace(",", "")), 2)
+    m = _COLAB_ACTIVE_RE.search(clean)
+    if m:
+        out["active"] = int(m.group(1))
+    return out

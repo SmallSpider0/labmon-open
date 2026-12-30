@@ -8,7 +8,7 @@ import re
 import time
 from typing import Any, Mapping
 
-from ..ephemeral_fields import EphemeralError, _num
+from ..ephemeral_fields import EphemeralError, _fnum, _num
 
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -19,10 +19,6 @@ CU_LOT_TTL_S = CU_LOT_TTL_DAYS * 86400
 SUB_MONTHLY_CU_MAX = 100_000.0   # 月度订阅单期赠额校验上限（#742）
 CU_GRANT_TOL = 1.0               # 两次同步之间余额上升超过这么多 CU 才记一批发放（读数两位小数，期间消耗按速率估有误差）
 CU_LOTS_MAX = 24                 # 批次账最多留几批（按月发放约两年），多了把最早的两批并成一批
-
-
-def _fnum(v: object) -> float | None:
-    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) else None
 
 
 def _norm_ledger(raw: object) -> dict | None:

@@ -10,42 +10,37 @@
 """
 from __future__ import annotations
 
-import hashlib
 from collections import OrderedDict
 import datetime
 from .worker.osutil import file_lock
 import json
 import math
-import os
 import re
-import shutil
-import subprocess
-import sys
 import threading
 import time
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Literal, Mapping, Protocol, cast, overload
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, Protocol, cast
 
-from .ephemeral_fields import EphemeralError, _num
-from .colab_pool import ownership, budgets, personal, quota, revocation
+from .ephemeral_fields import EphemeralError, HOST_ID_RE, _clean_text, _num
+from .colab_pool import attempts, budgets, guard, ownership, personal, quota, revocation
 from .colab_pool.attempts import register_instance, record_instance_end
-from .colab_pool.personal import DRIVE_KEYS
-from .colab_pool.quota import _fnum, _norm_subscription, _subscription_mode, _valid_cu_rate
+from .colab_pool.quota import _valid_cu_rate
 from . import host_series as HS
 from . import caps as CP
 from . import colab_cli as CC
-from .colab_drive_sync import asset_categories
+from . import colab_drive_fields as drive_fields
+from . import colab_sync
 from .colab_pool.slot_reap import lease_snapshot
 from .caps import is_ephemeral_agent as _is_agent_rec
 from . import deploy as DP
 from . import lease as LS
 from . import projects as PJ
 from . import store as DB
-from . import util
 from .config import GIB, POOL, all_hosts, fmt_time, pick_color
 from .records import log_events
-from .state import file_sig, load_json, save_json, state_dir, state_root
+from .state import file_sig, load_json, save_json, state_dir
 from .worker import pure as WP
 from .worker.pure import overrun_left
 
@@ -97,7 +92,6 @@ colab_effective_expire_at = quota.colab_effective_expire_at
 remove_user_colab = revocation.remove_user_memberships
 
 EPHEMERAL_QUEUE = "ephemeral"
-HOST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 INSTANCE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
 RESERVED_HOSTS = frozenset({POOL, "__local__", "all"})
 
@@ -128,24 +122,6 @@ TTL_OVERRUN_MARGIN_S = 15 * 60
 PURGE_S = 7 * 86400
 OVERVIEW_HIDE_S = PURGE_S
 OVERVIEW_LOST_HIDE_S = PURGE_S
-DRIVE_FULL_PCT = 90.0            # labmon status：Drive 用量到这个百分比提示回收站占多少（#700）
-DRIVE_API_TIMEOUT_S = 30
-DRIVE_CLEANUP_TIMEOUT_S = 60                     # 纯 Python Drive v3 清空回收站超时（秒，#768/#1239）
-DRIVE_SHARED_DIRS = asset_categories("personal")
-DRIVE_SHARED_SET = frozenset(DRIVE_SHARED_DIRS)
-DRIVE_SCAN_SCOPES = frozenset({"full", "labmon_only"})
-DRIVE_SCAN_DELTA_BYTES = 64 * 1024 * 1024    # 64 MiB：live = used - trashed 变动满此门槛才触发重扫（#712）
-DRIVE_SCAN_COOL_S = 45 * 60                  # 45 分钟默认扫描冷却（LABMON_DRIVE_SCAN_COOL_S 可覆盖，#712）
-DRIVE_SCAN_TIMEOUT_S = 30                    # Drive v3 列表扫描独立短超时（秒，#712/#1239）
-DRIVE_SCAN_MAX_ENTRIES = 50_000              # 个人与池目录共用条目上限
-DRIVE_PROJECTS_MAX = 64                      # 仅限制明细行数，保留项目精确总量
-DRIVE_HISTORY_KEEP_S = 30 * 86400            # Drive 走势保留 30 天（#712）
-DRIVE_HISTORY_STEP_S = 3600                  # 常规每小时记 1 点（#712）
-DRIVE_HISTORY_MIN_GAP_S = 300                # 显著变动时最短追加间隔 5 分钟（#712）
-DRIVE_HISTORY_DELTA_GB = 0.06                # 约 64 MiB（#712）
-DRIVE_HISTORY_MAX = 200                      # 最多保留 200 个走势点（#712）
-COLAB_SYNC_EVERY_S = 900.0       # 本机长跑命令（keepalive、relay）顺带同步 CU 余额的间隔（PeriodicSync，#700）：小于判过时的 30 分钟
-
 JOB_STATUSES = frozenset({"running", "done", "failed"})
 STORAGE_KINDS = frozenset({"cloud", "local"})
 PHASES = WP.PHASES
@@ -157,8 +133,6 @@ PHASE_LABELS = {
     "postprocess": "收尾中",
     "grace": "保修中",
 }
-DRIVE_SYNC_STAGES = frozenset({"idle", "pulling", "pushing_ckpt", "pushing_out", "ok", "error"})
-DRIVE_SYNC_ERR_KINDS = frozenset({"auth", "rate_limit", "network", "fence", "seqlock", "manifest", "io", "other"})
 POSTPROCESS_MAX_MIN = 20                     # postprocess 收尾阶段 gpu_idle 豁免硬时长上限（分钟，#786）：防忘切回或卡死无限空烧 CU
 POSTPROCESS_MAX_S = POSTPROCESS_MAX_MIN * 60
 
@@ -168,7 +142,7 @@ _EP_DIR_CACHE: OrderedDict[str, tuple[tuple[int, int, int], tuple[tuple[str, tup
 _EP_FILE_CACHE: OrderedDict[str, tuple[tuple[int, int, int], dict | None]] = OrderedDict()
 
 
-COLAB_RELAY_HINT = "labmon colab relay -s <会话> --pid <PID> [--log <PATH>] --project <项目ID> --host-id <主机> --job <任务ID>"
+COLAB_RELAY_HINT = colab_sync.COLAB_RELAY_HINT
 COLAB_LAUNCH_RETIRED = (
     "旧式手动直连开卡（labmon colab launch）已停用。请改用托管 Colab 池，依次执行：\n"
     "labmon update\n"
@@ -448,34 +422,6 @@ def rec_accel(rec: Mapping[str, Any]) -> str:
 def rec_spec(rec: Mapping[str, Any]) -> str:
     """一条临时主机记录的规格名（spec_of 的记录入口）。"""
     return spec_of(rec_accel(rec), rec_mem_gb(rec))
-
-
-if TYPE_CHECKING:
-    @overload
-    def _clean_text(raw: object, label: str, limit: int, *, required: Literal[True], truncate: bool = False) -> str: ...
-
-    @overload
-    def _clean_text(raw: object, label: str, limit: int, *, required: bool = False, truncate: bool = False) -> str | None: ...
-
-
-def _clean_text(raw: object, label: str, limit: int, *, required: bool = False, truncate: bool = False) -> str | None:
-    if raw is None:
-        if required:
-            raise EphemeralError(400, f"缺少 {label}")
-        return None
-    if not isinstance(raw, str):
-        raise EphemeralError(400, f"{label} 须为字符串")
-    if "\x00" in raw or any(0xD800 <= ord(c) <= 0xDFFF for c in raw):
-        raise EphemeralError(400, f"{label} 含非法字符")
-    text = " ".join(raw.replace("\r", "\n").splitlines()).strip()
-    text = "".join(c for c in text if ord(c) >= 32)
-    if required and not text:
-        raise EphemeralError(400, f"{label} 不能为空")
-    if len(text) > limit:
-        if truncate:
-            return text[:limit]
-        raise EphemeralError(400, f"{label} 长度不能超过 {limit} 字符")
-    return text or None
 
 
 def _norm_gpus(raw: object, hid: str) -> list[dict]:
@@ -1107,12 +1053,7 @@ def _prepare_agent_instance_unlocked(hid: str, pid: str, iid: str, who: str | No
             if U.owner_of(old["project"]) != who:
                 raise EphemeralError(409, f"临时主机标识 {hid} 不可用，请换一个标识")
         if old.get("state") == "online":
-            same_pool_idle = bool(
-                colab_pool_val
-                and old.get("colab_pool") == colab_pool_val
-                and not any(isinstance(j, dict) and j.get("status") == "running" for j in (old.get("jobs") or []))
-            )
-            if not same_pool_idle:
+            if not ownership.same_pool_idle(old, colab_pool_val):
                 raise EphemeralError(409, f"临时主机 {hid} 正归属项目 {old['project']} 在线使用，不能重名注册")
         old = None
 
@@ -1205,14 +1146,7 @@ def register_agent(
     raw_cu_rate = _num(body.get("cu_rate"), "cu_rate", lo=0.0, hi=10_000.0)
     artifact_dir = _clean_text(body.get("artifact_dir"), "artifact_dir", ARTIFACT_DIR_MAX)
     raw_phase = normalize_phase(body.get("phase"))
-    raw_colab_pool = body.get("colab_pool")
-    colab_pool_val: str | None = None
-    if raw_colab_pool is not None:
-        from . import colabpool as CLP
-        try:
-            colab_pool_val = CLP.need_pool_member(raw_colab_pool, who)
-        except CLP.ColabPoolError as e:
-            raise EphemeralError(e.code, e.msg) from e
+    colab_pool_val = attempts.registration_pool(body.get("colab_pool"), who)
     materialized_job = body.get("materialized_job")
     expected_launch_op_id = _clean_text(body.get("expected_launch_op_id"), "expected_launch_op_id", 80)
 
@@ -1231,15 +1165,7 @@ def register_agent(
             old if same_inst else None, t, materialized_job=materialized_job,
         )
 
-        # 铁律 2（P0-Q04/P1-R02）：仅同实例且同项目/同池/同物化任务/同启动凭证 expected_launch_op_id 才保留旧 synced_once 与 jobs
-        same_binding = (
-            same_inst
-            and isinstance(old, dict)
-            and str(old.get("project") or "") == pid
-            and (old.get("colab_pool") or None) == bind.get("colab_pool")
-            and (old.get("materialized_job") or None) == bind.get("materialized_job")
-            and (old.get("expected_launch_op_id") or None) == expected_launch_op_id
-        )
+        same_binding = same_inst and ownership.same_binding(old, pid, bind, expected_launch_op_id)
         rec = {
             "host_id": hid,
             "project": pid,
@@ -1371,8 +1297,7 @@ def _agent_worker_status(hid: str, pid: str, rec: dict, status: dict | None, met
             raw_log_tail = "\n".join(tail_lines) if tail_lines else (str(rj["log_tail"]) if isinstance(rj.get("log_tail"), str) and rj["log_tail"] else None)
             raw_last = (tail_lines[-1] if tail_lines else None) or (str(rj["last_line"]) if isinstance(rj.get("last_line"), str) and rj["last_line"] else None)
             if rec.get("colab_pool"):
-                from .colab_pool.attempts import _extract_ephemeral_job_log
-                raw_log_tail, raw_last = _extract_ephemeral_job_log({"log_tail": raw_log_tail, "last_line": raw_last})
+                raw_log_tail, raw_last = attempts._extract_ephemeral_job_log({"log_tail": raw_log_tail, "last_line": raw_last})
             elif raw_log_tail and len(raw_log_tail.encode("utf-8", errors="ignore")) > 64 * 1024:
                 raw_log_tail = raw_log_tail.encode("utf-8", errors="ignore")[-(64 * 1024):].decode("utf-8", errors="ignore")
             run_map[(rname, DB.row_attempt_id(rj))] = {
@@ -1450,21 +1375,12 @@ def _merge_agent_usage(pid: str, rec: dict, jobs: list[dict], gpus: list[dict], 
         r_gpus = [uuid_to_idx[u] for u in (row.get("gpus") or []) if u in uuid_to_idx]
         new_st = "unknown" if is_unk else "done" if is_ok else "failed"
         r_aid = DB.row_attempt_id(row)
-        if is_pool_rec and r_aid and not (math.isfinite(s0) and math.isfinite(e1) and s0 <= e1):
+        pooled_attempt = bool(is_pool_rec and r_aid)
+        if pooled_attempt and not attempts.valid_attempt_interval(s0, e1):
             continue
         dkey: tuple[str, int | str] = (rname, r_aid or round(s0))
-        prev = done_map.get(dkey)
-        if prev is not None:
-            prev_st = prev.get("status")
-            if prev_st in ("done", "failed") and new_st == "unknown":
-                continue
-            prev_end = float(prev.get("end_ts") or 0)
-            if is_pool_rec and r_aid and prev_st == new_st and not is_unk:
-                # 同一次执行的重复终态按最早有效截止合并，普通同名任务仍按最新记录展示。
-                if s0 <= prev_end <= e1:
-                    continue
-            elif (prev_st == "unknown") == (new_st == "unknown") and prev_end > e1:
-                continue
+        if attempts.keep_terminal(done_map.get(dkey), new_st, s0, e1, pooled_attempt=pooled_attempt):
+            continue
         if r_aid:
             prev_lt, prev_ll = prev_logs_by_aid.get(r_aid, (None, None))
         elif is_pool_rec:
@@ -1479,8 +1395,7 @@ def _merge_agent_usage(pid: str, rec: dict, jobs: list[dict], gpus: list[dict], 
             str(row_tail[-1]) if isinstance(row_tail, list) and row_tail else None
         ) or prev_ll
         if is_pool_rec:
-            from .colab_pool.attempts import _extract_ephemeral_job_log
-            row_lt, row_ll = _extract_ephemeral_job_log({"log_tail": row_lt, "last_line": row_ll})
+            row_lt, row_ll = attempts._extract_ephemeral_job_log({"log_tail": row_lt, "last_line": row_ll})
         done_map[dkey] = {
             **({"attempt_id": row["attempt_id"]} if DB.row_attempt_id(row) else {}),
             "id": rname,
@@ -1507,37 +1422,12 @@ def _merge_agent_usage(pid: str, rec: dict, jobs: list[dict], gpus: list[dict], 
 def merge_slot_jobs(rec, projects, status, usage, meta, now):
     """其他槽位只并入池事务副本，避免将邻槽日志写入原项目的临时实例记录。"""
     offset = float(rec.get("client_offset") or 0)
-    jobs = list(rec.get("jobs") or [])
-    for pid in set(projects.values()) - {rec["project"]}:
-        source = dict(rec, jobs=[])
+
+    def project_jobs(pid, source):
         gpus, _, _, _, running = _agent_worker_status(rec["host_id"], pid, source, status, meta, offset, now)
-        rows = _merge_agent_usage(pid, source, running, gpus, usage, meta, offset)
-        jobs.extend(row for row in rows if projects.get(DB.row_attempt_id(row)) == pid)
-    rec["jobs"] = jobs
+        return _merge_agent_usage(pid, source, running, gpus, usage, meta, offset)
 
-
-def _norm_drive_sync(raw: object) -> dict | None:
-    """校验临时 Agent 心跳上报的 Google Drive 同步状态（唯一实现，#1172）：仅收白名单字段，绝不含令牌。"""
-    if not isinstance(raw, dict):
-        return None
-    out: dict[str, Any] = {}
-    st = raw.get("stage")
-    if isinstance(st, str) and st.strip().lower() in DRIVE_SYNC_STAGES:
-        out["stage"] = st.strip().lower()
-    for k, lim in (("observed_token", 128), ("committed_token", 128), ("final_token", 128), ("final_gen", 96), ("token", 128), ("last_gen", 96), ("run_id", 96), ("attempt_id", 96)):
-        v = raw.get(k)
-        if isinstance(v, str) and v.strip():
-            out[k] = v.strip()[:lim]
-    for k in ("err_kind", "ckpt_err_kind"):
-        ek = raw.get(k)
-        if isinstance(ek, str) and ek.strip().lower() in DRIVE_SYNC_ERR_KINDS:
-            out[k] = ek.strip().lower()
-    if isinstance(raw.get("final_ok"), bool):
-        out["final_ok"] = raw["final_ok"]
-    upd = _fnum(raw.get("updated_at"))
-    if upd is not None and upd >= 0:
-        out["updated_at"] = round(upd, 3)
-    return out or None
+    attempts.merge_slot_jobs(rec, projects, project_jobs)
 
 
 def _agent_resources(rec: dict, meta: dict, gpus: list[dict]) -> tuple[list[dict], str | None, float | None, str | None]:
@@ -1725,46 +1615,6 @@ def _log_agent_sync(hid: str, pid: str, rec: dict, timing: _AgentTiming, t: floa
         }], t)
 
 
-def _norm_pool_lease_meta(raw: object, *, nested: bool = False) -> dict | None:
-    """白名单规范化 Colab 池热卡租约状态摘要（#1171 / P0-E / P1-B / P1-E）。"""
-    if not isinstance(raw, dict):
-        return None
-    ws = str(raw.get("warm_state") or "").strip()
-    if ws not in ("warm_idle", "starting", "busy", "start_failed", "start_uncertain", "resetting", "reset_blocked", "releasing"):
-        return None
-    out: dict = {"warm_state": ws}
-    for k in ("pool_id", "instance_id", "lease_id", "attempt_id", "project", "stage", "reset_error", "work_dir", "jobs_name"):
-        v = raw.get(k)
-        if isinstance(v, str) and v.strip():
-            out[k] = v.strip()[:256]
-    from .colab_pool.guard import guard_fields
-    out.update(guard_fields(raw, lease_meta=True))
-    for ik in ("lease_gen", "prev_gen"):
-        iv = raw.get(ik)
-        if isinstance(iv, int) and not isinstance(iv, bool):
-            out[ik] = max(0, int(iv))
-    for bk in ("keepalive_idle", "start_safe", "drained", "autonomous_timeout"):
-        bv = raw.get(bk)
-        if isinstance(bv, bool):
-            out[bk] = bv
-    dl = raw.get("deadlines")
-    if isinstance(dl, dict):
-        out["deadlines"] = {
-            dk: round(float(dl[dk]), 1)
-            for dk in ("idle_rem_s", "task_rem_s", "release_rem_s")
-            if isinstance(dl.get(dk), (int, float)) and not isinstance(dl.get(dk), bool)
-        }
-    if not nested and isinstance(raw.get("active_slots"), list):
-        if type(raw.get("slot_protocol")) is int and raw["slot_protocol"] == 1:
-            out["slot_protocol"] = 1
-        for key in ("active_slots", "completed_slots"):
-            items = raw.get(key)
-            out[key] = [s for item in items if (s := _norm_pool_lease_meta(item, nested=True))
-                        and s.get("attempt_id") and s.get("instance_id") == out.get("instance_id")] if isinstance(items, list) else []
-        out["active_attempt_ids"] = [s["attempt_id"] for s in out["active_slots"]]
-    return out
-
-
 def sync_agent_state(
     hid: str,
     *,
@@ -1884,10 +1734,7 @@ def sync_agent_state(
                 jobs = [j for j in jobs if j.get("status") != "running"]
 
         want_stop = bool(rec.get("want_stop")) and not closing
-        if "pool_lease" in meta:
-            pool_lease = _norm_pool_lease_meta(meta["pool_lease"])
-        elif pool_lease := rec.get("pool_lease"):
-            pool_lease["stale"] = True  # 缺报时只留作日志对账，不能据此解冻。
+        pool_lease = guard.reported_lease(meta, rec)
         rec = dict(rec)
         rec.update({
             "state": state,
@@ -1974,26 +1821,10 @@ def sync_pool_attempt_binding(
             return False
         if instance_id and rec.get("instance_id") != instance_id:
             return False
-        changed = False
-        prev_aid = rec.get("attempt_id")
-        if project and rec.get("project") != project:
-            rec["project"] = str(project)
-            changed = True
-        if job_id is not None and rec.get("pool_job_id") != job_id:
-            rec["pool_job_id"] = int(job_id)
-            changed = True
-        if attempt_id is not None and rec.get("attempt_id") != attempt_id:
-            rec["attempt_id"] = str(attempt_id) if attempt_id else None
-            changed = True
-            if clear_stale_jobs and attempt_id and prev_aid != attempt_id:
-                old_jobs = list(rec.get("jobs") or [])
-                rec["jobs"] = [j for j in old_jobs if isinstance(j, dict) and DB.row_attempt_id(j) == attempt_id]
-        if lease_id is not None and rec.get("lease_id") != lease_id:
-            rec["lease_id"] = str(lease_id) if lease_id else None
-            changed = True
-        if materialized_job is not None and rec.get("materialized_job") != materialized_job:
-            rec["materialized_job"] = str(materialized_job) if materialized_job else None
-            changed = True
+        changed = attempts.update_binding(
+            rec, project=project, job_id=job_id, attempt_id=attempt_id, lease_id=lease_id,
+            materialized_job=materialized_job, clear_stale_jobs=clear_stale_jobs,
+        )
         if changed:
             save_json(_file(hid), rec)
         return changed
@@ -2035,28 +1866,9 @@ def _can_confirm_release(
     """核对 (instance_id, pool_id) 并判定是否允许确认释放（供给侧停机确认支持收口仍为 online 或未确认 down 的托管实例）。"""
     if not rec or not _is_agent_rec(rec) or rec.get("instance_id") != instance_id:
         return False, ""
-    if pool_id is not None and rec.get("colab_pool") != pool_id:
-        return False, ""
-    st = rec.get("state")
     if _is_release_confirmed(rec):
         return False, ""
-    if provider_stopped:
-        if pool_id is None:
-            return False, ""
-        if st == "releasing":
-            drained = bool(rec.get("drained"))
-            if not drained and not force_undrained:
-                return False, ""
-            return True, "已停止" if drained else "已停止（部分日志未完全同步）"
-        if st in ("online", "down"):
-            return True, "已停止"
-        return False, ""
-    if not rec.get("managed_release") or st != "releasing":
-        return False, ""
-    drained = bool(rec.get("drained"))
-    if not drained and not force_undrained:
-        return False, ""
-    return True, "已停止" if drained else "已停止（部分日志未完全同步）"
+    return guard.release_evidence(rec, pool_id, provider_stopped, force_undrained)
 
 
 def _confirm_release_unlocked(hid: str, rec: dict, *, reason: str, t: float) -> None:
@@ -2685,30 +2497,6 @@ def _done_rows(rec: Mapping[str, Any], proj_ids: set[str]) -> list[dict]:
     return out[-60:]
 
 
-def _attach_colab_pool(entry: CP.HostConfig | CP.HostEntry | dict[str, Any], rec: Mapping[str, Any]) -> None:
-    entry["colab_instance"] = ownership.is_colab_instance(rec)
-    if rec.get("colab_pool"):
-        entry["colab_pool"] = str(rec["colab_pool"])
-    elif rec.get("personal_pool") and entry["colab_instance"]:
-        entry["personal_pool"] = str(rec["personal_pool"])
-
-
-def _release_in_grace(rec: Mapping[str, Any], now: float) -> bool:
-    from .colab_pool.guard import release_in_grace
-    from .colab_pool.model import _json_loads_dict, managed_unconfirmed_cards
-
-    pid, down = rec.get("colab_pool"), rec.get("down_at")
-    if rec.get("state") != "releasing" or not pid or not rec.get("managed_release") or down is None:
-        return False
-    with DB.colab_read_conn() as conn:
-        row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id=?", (pid,)).fetchone() if conn else None
-    grab = _json_loads_dict(row[0]).get("grab", {}) if row else {}
-    for card in managed_unconfirmed_cards(grab, pool_id=pid):
-        if card.get("host_id") == rec["host_id"] and card.get("instance_id") == rec["instance_id"]:
-            return release_in_grace(dict(card, releasing_since=min(down, card.get("releasing_since", down))), now=now)
-    return False
-
-
 def _ended_entry(rec: Mapping[str, Any], proj_ids: set[str], t: float | None = None) -> CP.HostEntry:
     """已结束（已释放或心跳超时离线）的临时实例在工作台上的记录（#677）：关掉的实例开不回来，不再作为主机条目，
     只留规格、项目、结束原因、中断的任务与跑完的任务；进快照 ephemeral_ended，不进 hosts / occ / 可见主机集合。"""
@@ -3118,195 +2906,6 @@ def remove_project(pid: str) -> None:
                 _unlink_ephemeral_state(rec["host_id"])
 
 
-def _norm_drive_scan(raw: object, *, max_at: float | None = None) -> dict | None:
-    """校验脱敏后的 Google Drive 占用分布汇总（唯一实现，#712）：严格白名单，绝不接收非白名单目录或私有文件名。"""
-    if raw is None:
-        return None
-    if not isinstance(raw, dict):
-        raise EphemeralError(400, "drive.scan 须为对象或 null")
-    scope = raw.get("scope")
-    if not isinstance(scope, str) or scope not in DRIVE_SCAN_SCOPES:
-        raise EphemeralError(400, "drive.scan.scope 只接受 full 或 labmon_only")
-    sat = _num(raw.get("at"), "drive.scan.at", lo=0.0, allow_none=False)
-    if max_at is not None and sat > max_at:
-        sat = max_at
-    raw_proj = raw.get("projects")
-    if raw_proj is None:
-        raw_proj = {}
-    if not isinstance(raw_proj, dict):
-        raise EphemeralError(400, "drive.scan.projects 须为对象")
-    if len(raw_proj) > DRIVE_PROJECTS_MAX:
-        raise EphemeralError(400, f"drive.scan.projects 最多 {DRIVE_PROJECTS_MAX} 项")
-    projects: dict[str, float] = {}
-    for k, v in raw_proj.items():
-        if not isinstance(k, str) or not HOST_ID_RE.fullmatch(k):
-            raise EphemeralError(400, f"drive.scan.projects 项目名不合法：{k!r}")
-        nv = _num(v, f"drive.scan.projects.{k}", lo=0.0, hi=1e9, allow_none=False)
-        projects[k] = round(nv, 3)
-    raw_shared = raw.get("shared")
-    if raw_shared is None:
-        raw_shared = {}
-    if not isinstance(raw_shared, dict):
-        raise EphemeralError(400, "drive.scan.shared 须为对象")
-    for k in raw_shared:
-        if not isinstance(k, str) or k not in DRIVE_SHARED_SET:
-            raise EphemeralError(400, f"drive.scan.shared 仅支持白名单目录，不接受：{k!r}")
-    shared: dict[str, float] = {}
-    for k in DRIVE_SHARED_DIRS:
-        if k in raw_shared and raw_shared[k] is not None:
-            nv = _num(raw_shared[k], f"drive.scan.shared.{k}", lo=0.0, hi=1e9, allow_none=False)
-            shared[k] = round(nv, 3)
-        else:
-            shared[k] = 0.0
-    other_gb = _num(raw.get("other_drive_gb"), "drive.scan.other_drive_gb", lo=0.0, hi=1e9)
-    trashed_gb = _num(raw.get("trashed_gb"), "drive.scan.trashed_gb", lo=0.0, hi=1e9)
-    res: dict[str, Any] = {
-        "at": round(sat, 3),
-        "scope": scope,
-        "projects": projects,
-        "shared": shared,
-        "other_drive_gb": round(other_gb, 3) if other_gb is not None else None,
-        "trashed_gb": round(trashed_gb, 3) if trashed_gb is not None else None,
-    }
-    from . import colab_drive as CD
-    CD.normalize_dirs(raw, res)
-    for key in ("projects_bytes", "shared_bytes"):
-        if type(raw.get(key)) is int and 0 <= raw[key] < 2**63:
-            res[key] = raw[key]
-    if raw.get("pool_summary") is not None:
-        try:
-            ps = CD.normalize_pool_drive_summary(raw["pool_summary"])
-        except ValueError as exc:
-            raise EphemeralError(400, str(exc)) from None
-        if ps is not None:
-            res["pool_summary"] = ps
-    return res
-
-
-def _norm_drive_history(raw: object) -> list[dict]:
-    """宽容校验落盘的 Drive 历史走势点列表（丢弃损坏项，按时刻升序，最多保留 DRIVE_HISTORY_MAX 项，#712）。"""
-    if not isinstance(raw, list):
-        return []
-    pts: list[dict] = []
-    for item in raw:
-        if not isinstance(item, dict):
-            continue
-        ts = _fnum(item.get("t"))
-        if ts is None or ts <= 0:
-            continue
-        pt: dict = {"t": round(ts)}
-        has_val = False
-        for k in ("used_gb", "trash_gb", "free_gb", "total_gb"):
-            v = _fnum(item.get(k))
-            if v is not None and v >= 0:
-                pt[k] = round(v, 2)
-                has_val = True
-            else:
-                pt[k] = None
-        if has_val:
-            pts.append(pt)
-    pts.sort(key=lambda x: x["t"])
-    return pts[-DRIVE_HISTORY_MAX:]
-
-
-def _append_drive_history(prev_hist: list[dict], dr: dict, t: float) -> list[dict]:
-    """服务端维护个人 Drive 历史走势点（唯一实现，#712）：保留近 30 天、最多 DRIVE_HISTORY_MAX 点；
-    每小时记 1 点，或 used/trash/total 变动 >= DRIVE_HISTORY_DELTA_GB（约 64 MiB）时追加/更新。"""
-    cutoff = t - DRIVE_HISTORY_KEEP_S
-    hist = [dict(p) for p in prev_hist if p["t"] >= cutoff]
-    if dr.get("used_gb") is None and dr.get("total_gb") is None:
-        return hist[-DRIVE_HISTORY_MAX:]
-    pt = {
-        "t": round(t),
-        "used_gb": dr.get("used_gb"),
-        "trash_gb": dr.get("trash_gb"),
-        "free_gb": dr.get("free_gb"),
-        "total_gb": dr.get("total_gb"),
-    }
-    if not hist:
-        hist.append(pt)
-        return hist
-    last = hist[-1]
-    dt = pt["t"] - last["t"]
-    if dt < 0:
-        return hist[-DRIVE_HISTORY_MAX:]
-    changed = any(
-        abs((pt[k] or 0.0) - (last.get(k) or 0.0)) >= DRIVE_HISTORY_DELTA_GB
-        for k in ("used_gb", "trash_gb", "total_gb")
-    )
-    if dt >= DRIVE_HISTORY_STEP_S or (changed and dt >= DRIVE_HISTORY_MIN_GAP_S):
-        hist.append(pt)
-    elif changed:
-        hist[-1] = pt
-    return hist[-DRIVE_HISTORY_MAX:]
-
-
-def _norm_drive(raw: object, *, at: float | None, prev: dict | None = None, keep_history: bool = False) -> dict | None:
-    """个人 Drive 额度与脱敏占用分布（labmon colab sync 经本机纯 Python Drive v3 推来，#700、#712、#1239）：
-    {remote, total_gb, used_gb, trash_gb, free_gb, at, scan?, history?}，GiB；null 清掉。
-    prev：同远端旧记录，本次未带 scan 时沿用旧 scan；keep_history：读落盘文件时保留已存的 history。"""
-    if raw is None:
-        return None
-    if not isinstance(raw, dict):
-        raise EphemeralError(400, "drive 须为对象或 null")
-    out: dict = {"remote": _clean_text(raw.get("remote"), "drive.remote", 64)}
-    for k in DRIVE_KEYS:
-        v = _num(raw.get(k), f"drive.{k}", lo=0.0, hi=1e9)
-        out[k] = round(v, 2) if v is not None else None
-    for key in ("total_bytes", "used_bytes", "trash_bytes"):
-        if type(raw.get(key)) is int and 0 <= raw[key] < 2**63:
-            out[key] = raw[key]
-    if all(out[k] is None for k in DRIVE_KEYS):
-        return None
-    a = _num(at, "drive.at", lo=0.0) if at is not None else None
-    out["at"] = round(a, 3) if a is not None else None
-    max_at = (a + 60.0) if a is not None else None
-    if raw.get("scan") is not None:
-        out["scan"] = _norm_drive_scan(raw["scan"], max_at=max_at)
-    elif "scan" not in raw and isinstance(prev, dict) and prev.get("remote") == out["remote"] and isinstance(prev.get("scan"), dict):
-        try:
-            out["scan"] = _norm_drive_scan(prev["scan"])
-        except EphemeralError:
-            pass
-    if keep_history:
-        hist = _norm_drive_history(raw.get("history"))
-        if hist:
-            out["history"] = hist
-    return out
-
-
-def drive_patch(body, prev_dr, t):
-    """在池写事务中合并同一远端的扫描结果与走势。"""
-    patch = dict(body)
-    raw_dr = body["drive"]
-    dr = _norm_drive(raw_dr, at=t, prev=prev_dr)
-    if dr is not None:
-        same_remote = isinstance(prev_dr, dict) and prev_dr.get("remote") == dr.get("remote")
-        prev_hist = _norm_drive_history(cast(dict, prev_dr).get("history")) if same_remote else []
-        dr["history"] = _append_drive_history(prev_hist, dr, t)
-        ps_cand = raw_dr.get("pool_summary") if isinstance(raw_dr, dict) else None
-        if ps_cand is None and isinstance(dr.get("scan"), dict):
-            ps_cand = dr["scan"].pop("pool_summary", None)
-        if ps_cand is not None or ("scan" in raw_dr and raw_dr["scan"] is None):
-            patch.setdefault("drive_summary", ps_cand)
-    patch["drive"] = dr
-    return patch
-
-
-def drive_text(dr: dict | None) -> str | None:
-    """Drive 额度的一行（labmon status，#700）：总、已用、回收站、剩余与读数时刻；用量到 DRIVE_FULL_PCT 提示回收站占多少。"""
-    if not dr or dr.get("total_gb") is None:
-        return None
-    tot, used, trash, free = dr["total_gb"], dr.get("used_gb"), dr.get("trash_gb"), dr.get("free_gb")
-    s = f"Drive（{dr.get('remote') or '?'}）：共 {tot:.1f} GiB" + (f"，已用 {used:.1f}" if used is not None else "") \
-        + (f"（其中回收站 {trash:.1f}）" if trash else "") + (f"，剩 {free:.1f} GiB" if free is not None else "") \
-        + (f"；{fmt_time(dr['at'])} 读数" if dr.get("at") else "")
-    pct = (tot - free) / tot * 100 if tot and free is not None else None
-    if pct is not None and pct >= DRIVE_FULL_PCT:
-        s += f"；已用 {pct:.0f}%，快满了" + (f"，回收站占 {trash:.1f} GiB（清空可腾出）" if trash else "")
-    return s
-
-
 def owner_project(hid: str) -> str | None:
     """读取已落盘临时主机所属的项目 id（供路由层权限校验使用）；不存在或标识非法时返回 None。"""
     if not isinstance(hid, str) or not HOST_ID_RE.fullmatch(hid):
@@ -3395,27 +2994,10 @@ def request_stop_for_attempt(
         rec = next((r for r in recs if r["host_id"] == hid), None)
         if rec is None:
             return {"confirmed": False, "sent": False, "error": f"找不到临时主机 {hid}（无法确认已停机）"}
-        rec_iid = str(rec.get("instance_id") or "")
-        if instance_id and rec_iid and rec_iid != str(instance_id):
-            return {
-                "confirmed": False, "sent": False,
-                "error": f"实例编号不匹配（当前 {rec_iid} != 目标 {instance_id}），已拒绝误停新实例",
-            }
-        rec_aid = str(rec.get("attempt_id") or "")
-        if attempt_id and rec_aid and rec_aid != str(attempt_id):
-            return {
-                "confirmed": False, "sent": False,
-                "error": f"执行尝试编号不匹配（当前 {rec_aid} != 目标 {attempt_id}）",
-            }
-        # 必须具备明确的 instance_id 或 attempt_id 正向匹配证据，身份信息不足时一律拒绝停机防误杀新复用实例（终审 P1-2）
-        inst_matched = bool(instance_id and rec_iid and rec_iid == str(instance_id))
-        att_matched = bool(attempt_id and rec_aid and rec_aid == str(attempt_id))
-        if not (inst_matched or att_matched):
-            return {
-                "confirmed": False, "sent": False,
-                "error": f"缺少匹配的实例编号或执行尝试编号（无法核实 {hid} 仍为目标执行），已拒绝停机防误杀",
-            }
-        if rec.get("state") == "down" and rec.get("released"):
+        error = attempts.stop_target_error(rec, hid, instance_id, attempt_id)
+        if error:
+            return {"confirmed": False, "sent": False, "error": error}
+        if _is_release_confirmed(rec):
             return {"confirmed": True, "sent": False}
         if rec.get("state") == "releasing":
             return {"confirmed": False, "sent": True}
@@ -3469,15 +3051,7 @@ def cleanup(
             if st == "online":
                 raise EphemeralError(409, f"临时主机 {hid} 当前仍在线，请先停止或等待释放后再清理")
             if st == "releasing":
-                if not confirm_released:
-                    raise EphemeralError(
-                        409,
-                        f"临时主机 {hid}（实例 {rec_inst}）释卡未确认，请先核实已停止实例，再执行 "
-                        f"`labmon colab cleanup {hid} --confirm-released --instance-id {rec_inst}` 确认清理",
-                    )
-                if rec.get("managed_release") and rec.get("drained"):
-                    raise EphemeralError(409, f"临时主机 {hid} 为已排空的托管释放实例，须由供给侧按实例确认停止，不支持人工跳过确认")
-                reason = "人工核实已停止实例" if not rec.get("managed_release") else "人工核实已停止实例（托管排空失败恢复）"
+                reason = guard.manual_release_reason(hid, rec, rec_inst, confirm_released)
                 _confirm_release_unlocked(hid, rec, reason=reason, t=t)
             end_t = float(rec.get("down_at") or rec.get("last_seen") or t)
             if confirm_released or _is_release_confirmed(rec):
@@ -3559,739 +3133,75 @@ def cleanup(
     }
 
 
-_COLAB_NUM = r"((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)(?=$|[\s,;/)])"
-_COLAB_BALANCE_RE = re.compile(
-    r"(?:(?:^|\n)\s*(?:current\s+balance|compute\s+units?\s+balance|balance)"
-    r"|\b(?:current|compute\s+units?)\s+balance)(?:\s*\([^)]*\))?\s*[:=]?\s*~?\s*" + _COLAB_NUM,
-    re.IGNORECASE,
-)
-_COLAB_RATE_RE = re.compile(
-    r"\b(?:(?:usage|consumption|burn|compute|current)\s+rate(?:\s*\([^)]*\))?\s*[:=]?"
-    r"|rate(?:\s*\([^)]*\))?\s*[:=])\s*~?\s*" + _COLAB_NUM,
-    re.IGNORECASE,
-)
-_COLAB_RATE_UNIT_RE = re.compile(r"(?<![0-9,.])" + _COLAB_NUM + r"\s*(?:compute\s+units?|cu)\s*/\s*(?:hr|hour|h)\b", re.IGNORECASE)
-_COLAB_ACTIVE_RE = re.compile(r"(?:^|\n)\s*active\s+assignments(?:\s*\([^)]*\))?\s*[:=]?\s*([0-9]+)(?=$|\s)", re.IGNORECASE)
-# 兼容匹配旧版/历史 google-colab-cli 的 colab login 报错文本
-_COLAB_AUTH_ERR_RE = re.compile(
-    r"not\s+logged\s+in|login\s+required|please\s+run\s+.*colab\s+login|oauth|unauthorized|unauthenticated|no\s+credentials|credentials\s+not\s+found|invalid_grant",
-    re.IGNORECASE,
-)
-
-
-def find_colab_bin(explicit: str | None = None) -> str:
-    """按 --colab-bin → PATH 中的 colab → ~/.local/bin/colab 顺序查找 google-colab-cli 可执行文件。"""
-    if explicit:
-        p = Path(explicit).expanduser()
-        if p.is_file() and os.access(p, os.X_OK):
-            return str(p)
-        resolved = shutil.which(explicit)
-        if resolved:
-            return resolved
-        raise FileNotFoundError(f"指定的 colab 可执行文件不存在或不可执行：{explicit}")
-    found = shutil.which("colab")
-    if found:
-        return found
-    local_bin = Path("~/.local/bin/colab").expanduser()
-    if local_bin.is_file() and os.access(local_bin, os.X_OK):
-        return str(local_bin)
-    raise FileNotFoundError(
-        "未找到 google-colab-cli（colab 命令）。请在本机安装并登录：\n"
-        "  pip install google-colab-cli   # 或 pipx install google-colab-cli\n"
-        "  colab usage\n"
-        "若已安装在其他路径，可用 --colab-bin /path/to/colab 指定。"
-    )
-
-
-def parse_colab_usage(text: str) -> dict:
-    """解析 `colab usage` 输出中的 Current balance、Usage rate、Active assignments（先剥离 ANSI 转义码，支持千位分隔符与字段边界）。"""
-    clean = CC.strip_traceback_frames(text)
-    out: dict = {}
-    m = _COLAB_BALANCE_RE.search(clean)
-    if m:
-        out["balance"] = round(float(m.group(1).replace(",", "")), 2)
-    m = _COLAB_RATE_RE.search(clean) or _COLAB_RATE_UNIT_RE.search(clean)
-    if m:
-        out["rate"] = round(float(m.group(1).replace(",", "")), 2)
-    m = _COLAB_ACTIVE_RE.search(clean)
-    if m:
-        out["active"] = int(m.group(1))
-    return out
-
-
-def _nonneg_bytes(val: object) -> int | None:
-    """将 Drive API 返回的非负字节数（支持字符串或数值）转为 int；非法、bool 或负数返回 None。"""
-    if isinstance(val, bool) or val is None:
-        return None
-    if isinstance(val, int):
-        return val if val >= 0 else None
-    if isinstance(val, str):
-        s = val.strip()
-        if not s:
-            return None
-        try:
-            if s.isdecimal():
-                return int(s)
-            x = float(s)
-        except ValueError:
-            return None
-    elif isinstance(val, float):
-        x = val
-    else:
-        return None
-    if not math.isfinite(x) or x < 0:
-        return None
-    return int(round(x))
+# Agent、采集和本机命令仍用旧入口。调用方和测试迁完可删。
+# 转发时再取可替换的命令、扫描和同步入口，长跑期间也能切换。
+_attach_colab_pool = ownership.attach_colab_pool
+_norm_pool_lease_meta = guard.norm_pool_lease_meta
+_release_in_grace = guard.instance_release_in_grace
+_norm_drive_sync = drive_fields._norm_drive_sync
+_norm_drive_scan = drive_fields._norm_drive_scan
+DRIVE_SCAN_COOL_S = drive_fields.DRIVE_SCAN_COOL_S
+drive_patch = drive_fields.drive_patch
+find_colab_bin = CC.find_colab_bin
+parse_colab_usage = CC.parse_colab_usage
+shutil = CC.shutil
+subprocess = CC.subprocess
+COLAB_SYNC_EVERY_S = colab_sync.COLAB_SYNC_EVERY_S
 
 
 def _drive_cache_file() -> Path:
-    """客户端本机 Drive 门控扫描缓存文件（仅存脱敏汇总与门控水位，绝不存原始路径或凭据，#712）。"""
-    return state_root() / "colab_drive_cache.json"
-
-
-def _drive_scan_cool_s() -> float:
-    raw = os.environ.get("LABMON_DRIVE_SCAN_COOL_S")
-    if raw:
-        try:
-            v = float(raw)
-            if math.isfinite(v) and v >= 0:
-                return v
-        except ValueError:
-            pass
-    return float(DRIVE_SCAN_COOL_S)
-
-
-def _should_scan_drive(
-    cache_entry: dict | None,
-    live_bytes: int | None,
-    *,
-    now: float,
-    force: bool = False,
-    cool_s: float = DRIVE_SCAN_COOL_S,
-    delta_bytes: int = DRIVE_SCAN_DELTA_BYTES,
-) -> bool:
-    """方案 D 门控扫描判定（唯一实现，#712）：
-    1. 显式 --scan-drive（force=True）立即触发；
-    2. 无 live_bytes 时不自动触发；
-    3. 无有效本地缓存时触发首次扫描；
-    4. |live - last_live| >= 64 MiB 且距上次扫描满冷却（默认 45 分钟）时触发。"""
-    if force:
-        return True
-    if live_bytes is None:
-        return False
-    if not isinstance(cache_entry, dict) or not isinstance(cache_entry.get("scan"), dict):
-        return True
-    last_live = _nonneg_bytes(cache_entry.get("live_bytes"))
-    last_at = _fnum(cache_entry.get("scanned_at"))
-    if last_live is None or last_at is None:
-        return True
-    return abs(live_bytes - last_live) >= delta_bytes and (now - last_at) >= cool_s
-
-
-def aggregate_drive_entries(
-    entries: list[dict],
-    *,
-    scope: str = "full",
-    at: float | None = None,
-    trashed_bytes: int | None = None,
-    live_bytes: int | None = None,
-    pool_root: str | None = None,
-    pool_members: Iterable[str] | None = None,
-    separate_pool: bool = False,
-) -> dict:
-    """本机内存脱敏聚合 Drive 文件树条目（唯一实现，#712/#1239）：
-    - 保留白名单空目录；Size < 0（Google Docs/Sheets 等原生文档）按 0 计；
-    - 严格白名单：仅输出 labmon/projects/<proj>（按体积降序最多 64 项）、共享层 datasets/weights/envs/cache/tmp-transfer、
-      other_drive_gb 与 trashed_gb；不保留文件名或其他目录名；
-    - scope == 'labmon_only' 时，条目路径视为相对 labmon/，other_drive_gb 按 max(0, live - labmon_total) 推算（无 live 则 None）。"""
-    if scope not in DRIVE_SCAN_SCOPES:
-        raise ValueError(f"非法 scope：{scope!r}")
-    from . import colab_drive as CD
-    projects: dict = {}
-    public: dict = {}
-    shared_b: dict[str, int] = {k: 0 for k in DRIVE_SHARED_DIRS}
-    other_b = 0
-    for item in entries:
-        if not isinstance(item, dict):
-            continue
-        is_dir = CD._entry_is_dir(item)
-        sz = 0 if is_dir else CD._entry_size_bytes(item)
-        sub = str(item.get("Path") or "").split("/")
-        if scope == "full":
-            if sub[0] != "labmon":
-                other_b += sz
-                continue
-            sub = sub[1:]
-        depth = len(sub) - int(not is_dir)
-        if depth >= 2 and sub[0] == "projects" and (HOST_ID_RE.fullmatch(sub[1]) or sub[1] == "其他"):
-            CD.count_drive_dir(projects, sub[1], sub[2:], sz, is_dir)
-        elif depth >= 1 and sub[0] in DRIVE_SHARED_SET:
-            shared_b[sub[0]] += sz
-            CD.count_shared_dir(public, sub[0], sub[1:], sz, is_dir)
-        elif scope == "full":
-            other_b += sz
-    proj_b = {name: row["bytes"] for name, row in projects.items()}
-    sorted_projs = sorted(proj_b.items(), key=lambda kv: (-kv[1], kv[0]))
-    kept_projs = sorted_projs[:DRIVE_PROJECTS_MAX]
-    projects_b = sum(proj_b.values())
-    if scope == "labmon_only":
-        categorized_b = projects_b + sum(shared_b.values())
-        other_gb = round(max(0, live_bytes - categorized_b) / GIB, 3) if live_bytes is not None else None
-    else:
-        other_gb = round(other_b / GIB, 3)
-    out: dict[str, Any] = {
-        "at": round(util.now() if at is None else float(at), 3),
-        "scope": scope,
-        "projects": {k: round(b / GIB, 3) for k, b in kept_projs if k != "其他"},
-        "projects_bytes": projects_b,
-        "shared_bytes": sum(row["bytes"] for row in public.values()),
-        "project_dirs": CD.drive_dirs(projects.values(), rank=not pool_root)[:DRIVE_PROJECTS_MAX],
-        "shared_dirs": CD.drive_dirs(public.values(), public=True, rank=not pool_root),
-        "shared": {k: round(shared_b[k] / GIB, 3) for k in DRIVE_SHARED_DIRS},
-        "other_drive_gb": other_gb,
-        "trashed_gb": round(trashed_bytes / GIB, 3) if trashed_bytes is not None else None,
-    }
-    if len(projects) > DRIVE_PROJECTS_MAX:
-        out["truncated"] = True
-    if pool_root and not separate_pool:
-        ps = CD.aggregate_pool_drive_usage(
-            entries,
-            pool_root=pool_root,
-            members=pool_members,
-            trashed_bytes=trashed_bytes,
-            scan_root="labmon" if scope == "labmon_only" else "",
-        )
-        if ps is not None:
-            out["pool_summary"] = ps
-    return out
-
-
-def _drive_roots(client, root, deadline):
-    paths = ["labmon"]
-    if root and root != "labmon":
-        paths.append(root)
-    return {path: client.scan_root_id(path.split("/"), deadline=deadline) for path in paths}
+    from . import colab_drive_client
+    return colab_drive_client._drive_cache_file()
 
 
 def _drive_scan_names(prefix, *, pool):
-    """固定层只查目录名。动态层才列子项，非法成员名不下钻。"""
-    from . import colab_drive as CD
-
-    if not pool:
-        return None if prefix else ("projects", *DRIVE_SHARED_DIRS)
-    if not prefix:
-        return ("users", "shared")
-    if prefix == "shared":
-        return sorted(CD.POOL_ASSETS)
-    parts = prefix.split("/")
-    if parts[0] == "users" and len(parts) == 2:
-        return ("projects", "incoming") if HOST_ID_RE.fullmatch(parts[1]) else ()
-    return None
+    from . import colab_drive_client
+    return colab_drive_client._drive_scan_names(prefix, pool=pool)
 
 
-def scan_drive_breakdown(
-    client: Any,
-    *,
-    at: float | None = None,
-    trashed_bytes: int | None = None,
-    live_bytes: int | None = None,
-    timeout: float = DRIVE_SCAN_TIMEOUT_S,
-    max_entries: int = DRIVE_SCAN_MAX_ENTRIES,
-    quiet: bool = False,
-    pool_root: str | None = None,
-    pool_members: Iterable[str] | None = None,
-    drive_targets: dict | None = None,
-    roots: dict | None = None,
-    verified_root_id: str | None = None,
-    owner: str = "",
-) -> dict | None:
-    """仅扫描白名单及有绑定的任务交付目录，共用超时和条目上限。"""
-    from . import colab_drive as CD
-    from . import colab_drive_sync as CDS
-
-    path = CDS.sanitize_rel_path(pool_root) if pool_root else ""
-    root = CDS.scan_pool_root(path, bound=bool(verified_root_id and roots and roots.get(path) == verified_root_id))
-    deadline = time.monotonic() + timeout
-
-    def read(path, fid, pool=False, custom=False):
-        nonlocal max_entries
-        if not fid:
-            return []
-        if time.monotonic() >= deadline:
-            raise ValueError("扫描超时")
-        entries, err = client.list_tree_entries(
-            path.split("/"), start_id=fid, max_entries=max_entries, timeout_s=deadline - time.monotonic(),
-            names_for=None if custom else lambda prefix: _drive_scan_names(prefix, pool=pool),
-        )
-        if err or entries is None or len(entries) > max_entries:
-            raise ValueError("扫描未完成")
-        max_entries -= len(entries)
-        return entries
-
-    try:
-        if roots is None:
-            roots = _drive_roots(client, root, deadline)
-        personal = read("labmon", roots["labmon"])
-        out = aggregate_drive_entries(personal, scope="labmon_only", at=at, trashed_bytes=trashed_bytes,
-                                      live_bytes=live_bytes, pool_root=root, separate_pool=True)
-        if root:
-            entries = read(root, roots[root], pool=True)
-            for user, fid in CD.member_folders(entries).items():
-                if not fid or not drive_targets:
-                    continue
-                counted = {"projects", "incoming"}
-                for path in sorted(set(drive_targets.get(fid, []))):
-                    parts = CDS.strict_relative(path).split("/")
-                    if any("/".join(parts[:i]) in counted for i in range(1, len(parts)+1)):
-                        continue
-                    target = client.scan_root_id(parts, parent=fid, deadline=deadline)
-                    rows = read(path, target, custom=True)
-                    size = sum(CD._entry_size_bytes(r) for r in rows if not CD._entry_is_dir(r))
-                    entries.append(dict(Path=f"users/{user}/其他", Size=size))
-                    counted.add(path)
-            out["pool_summary"] = CD.aggregate_pool_drive_usage(
-                entries, pool_root=root, members=pool_members, trashed_bytes=trashed_bytes, entries_relative_to_root=True, owner=owner,
-            )
-        return out
-    except (CD.DriveAuthError, CDS.DriveSyncError, OSError, ValueError):
-        if not quiet:
-            print("[labmon] Google Drive 占用扫描失败，沿用上次缓存", file=sys.stderr)
-        return None
+def drive_text(dr: dict | None) -> str | None:
+    return drive_fields.drive_text(dr, fmt_time)
 
 
-def read_drive_quota(
-    *,
-    quiet: bool = False,
-    scan: bool = False,
-    now: float | None = None,
-    cool_s: float | None = None,
-    auth_provider: Any = None,
-    opener: Any = None,
-    scan_timeout: float = DRIVE_SCAN_TIMEOUT_S,
-    max_entries: int = DRIVE_SCAN_MAX_ENTRIES,
-    pool_root: str | None = None,
-    pool_members: Iterable[str] | None = None,
-    drive_targets: dict | None = None,
-    binding: dict | None = None,
-) -> dict | None:
-    """本机纯 Python Drive v3 读取 Google Drive 账号额度与门控占用分布（唯一实现，#700/#712/#1239）：
-    1. 复用本机 ~/.config/labmon/drive_oauth.json（未登录时静默跳过，不阻塞 CU 同步）；
-    2. 用 about 的 permissionId 和真实目录 ID 隔离缓存，算 live = max(0, used - trashed)；
-    3. 仅当无本地缓存、|live - last_live| >= 64 MiB 且满冷却（默认 45 分钟）或 scan=True（--scan-drive）时，
-       触发一次纯 Python Drive v3 列表扫描并在本机内存脱敏聚合；失败只沿用同身份、同根的缓存。"""
-    from . import colab_drive as CD
-    from . import colab_drive_sync as CDS
-
-    provider = auth_provider if auth_provider is not None else CD.DriveAuthProvider(opener=opener)
-    if auth_provider is None and not CD.has_local_drive_auth():
-        return None
-    # 扫描途中若发生换证，本轮结果与回退缓存都要弃用，下轮重新核对账号。
-    rotated = False
-    provide = provider.make_token_provider()
-
-    def refresh(force):
-        nonlocal rotated
-        rotated = True
-        return provide(force)
-
-    try:
-        auth = provider.local_auth(force_refresh=False)
-        client = CDS.DriveV3Client(
-            access_token=str(auth["access_token"]),
-            root_folder_id=str(auth.get("root_folder_id") or ""),
-            team_drive=str(auth.get("team_drive") or ""),
-            token_provider=refresh,
-            timeout=DRIVE_API_TIMEOUT_S,
-            sleep=provider._sleep,
-            opener=opener or provider._opener or CD._LocalDriveOpener(provider),
-        )
-        about = client.get_about_quota()
-        rotated = False
-    except CD.DriveAuthError as exc:
-        if not quiet:
-            print(f"[labmon] 读取 Google Drive 额度失败：{provider.redact(str(exc))}", file=sys.stderr)
-        return None
-    except (CDS.DriveSyncError, OSError, ValueError):
-        if not quiet:
-            print("[labmon] 未读到 Google Drive 额度，跳过", file=sys.stderr)
-        return None
-
-    sq = about.get("storageQuota") if isinstance(about, dict) else None
-    total_b = _nonneg_bytes(sq.get("limit")) if isinstance(sq, dict) else None
-    if not isinstance(sq, dict) or total_b is None:
-        if not quiet:
-            print("[labmon] Google Drive 未返回有限总容量（limit），跳过 Drive 额度", file=sys.stderr)
-        return None
-    used_b = _nonneg_bytes(sq.get("usage"))
-    if used_b is None:
-        used_b = _nonneg_bytes(sq.get("usageInDrive"))
-    trashed_b = _nonneg_bytes(sq.get("usageInDriveTrash"))
-    free_b = max(0, total_b - used_b) if used_b is not None else None
-    live_b = max(0, used_b - (trashed_b or 0)) if used_b is not None else None
-    out: dict = {
-        "remote": "drive",
-        "total_bytes": total_b,
-        "used_bytes": used_b,
-        "trash_bytes": trashed_b,
-        "total_gb": round(total_b / GIB, 2),
-        "used_gb": round(used_b / GIB, 2) if used_b is not None else None,
-        "trash_gb": round(trashed_b / GIB, 2) if trashed_b is not None else None,
-        "free_gb": round(free_b / GIB, 2) if free_b is not None else None,
-    }
-
-    t = util.now() if now is None else float(now)
-    identity = CD.drive_identity(about)
-    deadline = time.monotonic() + scan_timeout
-    out["scan"] = None  # 显式清除未经本次身份和目录校验的旧明细。
-    if not identity or (binding and binding.get("identity") != identity):
-        return out if not binding else None
-    path = CDS.sanitize_rel_path(pool_root) if pool_root else ""
-    if binding and (not path or not binding.get("root_folder_id") or
-                    CDS.sanitize_rel_path(binding.get("pool_root", path)) != path):
-        return None
-    norm_pool_root = CDS.scan_pool_root(path, bound=bool(binding))
-    try:
-        roots = _drive_roots(client, norm_pool_root, deadline)
-    except (CD.DriveAuthError, CDS.DriveSyncError, OSError, ValueError):
-        return out
-    if rotated:
-        return out
-    if binding and roots.get(norm_pool_root) != binding.get("root_folder_id"):
-        return None
-    key = json.dumps([identity, client.root_id, roots, norm_pool_root], sort_keys=True)
-    cache_key = "v3:" + hashlib.sha256(key.encode()).hexdigest()
-    targets_sig = hashlib.sha256(json.dumps(drive_targets or {}, sort_keys=True).encode()).hexdigest()
-    cache_path = _drive_cache_file()
-    cache_all = load_json(cache_path, {})
-    if not isinstance(cache_all, dict):
-        cache_all = {}
-    cache_all = {k: v for k, v in cache_all.items() if k.startswith("v3:")}
-    cached_entry = cache_all.get(cache_key) if isinstance(cache_all.get(cache_key), dict) else None
-    if cached_entry and cached_entry.get("targets_sig") != targets_sig:
-        cached_entry = None
-    cached_scan: dict | None = None
-    if isinstance(cached_entry, dict) and isinstance(cached_entry.get("scan"), dict):
-        try:
-            cached_scan = _norm_drive_scan(cached_entry["scan"])
-        except EphemeralError:
-            cached_entry = None
-    if norm_pool_root and cached_scan is not None and not isinstance(cached_scan.get("pool_summary"), dict):
-        cached_entry = cached_scan = None
-    eff_cool = _drive_scan_cool_s() if cool_s is None else float(cool_s)
-    scan_res: dict | None = None
-    if _should_scan_drive(cached_entry, live_b, now=t, force=scan, cool_s=eff_cool):
-        scan_kw: dict[str, Any] = {}
-        if norm_pool_root:
-            scan_kw["pool_root"] = norm_pool_root
-            if binding:
-                scan_kw["verified_root_id"] = binding["root_folder_id"]
-        if pool_members is not None:
-            scan_kw["pool_members"] = pool_members
-        try:
-            scan_res = scan_drive_breakdown(
-                client, at=t, trashed_bytes=trashed_b, live_bytes=live_b,
-                timeout=deadline - time.monotonic(), max_entries=max_entries, quiet=quiet,
-                roots=roots, drive_targets=drive_targets, owner=(binding or {}).get("pool_id", "").partition(":")[2], **scan_kw,
-            )
-        except (CD.DriveAuthError, CDS.DriveSyncError, OSError, ValueError) as exc:
-            if not quiet:
-                print(f"[labmon] Google Drive 占用扫描失败：{provider.redact(str(exc))}，沿用上次缓存", file=sys.stderr)
-            scan_res = None
-        if rotated:
-            return out
-        if scan_res is not None:
-            cache_all[cache_key] = {
-                "live_bytes": live_b,
-                "scanned_at": round(t, 3),
-                "pool_root": norm_pool_root,
-                "targets_sig": targets_sig,
-                "scan": scan_res,
-            }
-            try:
-                cache_path.parent.mkdir(parents=True, exist_ok=True)
-                save_json(cache_path, cache_all)
-            except OSError:
-                pass
-    if scan_res is None and cached_scan is not None:
-        scan_res = dict(cached_scan)
-        if trashed_b is not None:
-            scan_res["trashed_gb"] = round(trashed_b / GIB, 3)
-        if isinstance(scan_res.get("pool_summary"), dict):
-            scan_res["pool_summary"] = CD.apply_pool_membership(
-                scan_res["pool_summary"], pool_members, trashed_bytes=trashed_b,
-            )
-    if scan_res is not None:
-        out["scan"] = scan_res
-    return out
+def aggregate_drive_entries(entries: list[dict], **kwargs) -> dict:
+    from . import colab_drive
+    return colab_drive.aggregate_drive_entries(entries, **kwargs)
 
 
-def drive_cleanup_cli(
-    *,
-    colab_bin: str | None = None,
-    colab_auth: str | None = None,
-    auth_provider: Any = None,
-    opener: Any = None,
-    timeout: float = DRIVE_CLEANUP_TIMEOUT_S,
-) -> int:
-    """本机 CLI `labmon colab drive-cleanup`（#768/#1239）：纯 Python Drive v3 清空个人 Google Drive 回收站，
-    成功后自动调用 `sync_colab_usage()` 刷新看板额度。全程纯本机执行，绝不上传 Google 凭据。"""
-    from . import colab_drive as CD
-    from . import colab_drive_sync as CDS
-
-    provider = auth_provider if auth_provider is not None else CD.DriveAuthProvider(opener=opener)
-    try:
-        auth = provider.local_auth(force_refresh=False)
-        client = CDS.DriveV3Client(
-            access_token=str(auth["access_token"]),
-            root_folder_id=str(auth.get("root_folder_id") or ""),
-            team_drive=str(auth.get("team_drive") or ""),
-            token_provider=provider.make_token_provider(),
-            timeout=int(max(5.0, float(timeout))),
-            sleep=provider._sleep,
-            opener=opener or provider._opener or CD._LocalDriveOpener(provider),
-        )
-        client.empty_trash()
-    except (CD.DriveAuthError, CDS.DriveSyncError, OSError, ValueError) as exc:
-        print(f"[labmon] 清空 Google Drive 回收站失败：{provider.redact(str(exc))}", file=sys.stderr)
-        return 3
-    print("[labmon] 已清空 Google Drive 回收站，正在同步最新额度…")
-    return sync_colab_usage(colab_bin=colab_bin, colab_auth=colab_auth)
+def scan_drive_breakdown(client: Any, **kwargs) -> dict | None:
+    from . import colab_drive
+    return colab_drive.scan_drive_breakdown(client, **kwargs)
 
 
-def colab_subscription_cli(
-    *,
-    grant_day: int | None = None,
-    monthly_cu: float | None = None,
-    start_date: str | None = None,
-    clear: bool = False,
-) -> int:
-    """本机 CLI `labmon colab subscription`：查看、设置或清除个人 Colab 月度订阅参数（#742）。"""
+def read_drive_quota(**kwargs) -> dict | None:
+    from . import colab_drive
+    return colab_drive.read_drive_quota(scan_fn=scan_drive_breakdown, **kwargs)
+
+
+def drive_cleanup_cli(**kwargs) -> int:
+    from . import colab_drive
+    return colab_drive.drive_cleanup_cli(sync_colab_usage, **kwargs)
+
+
+def colab_subscription_cli(**kwargs) -> int:
     from . import client
-
-    try:
-        if clear:
-            resp = client.call("POST", "/api/ephemeral/colab", {"subscription": None})
-            print("[labmon] 已清除个人 Colab 月度订阅配置，已回退原批次账/手动到期日模式。")
-            return 0
-        if grant_day is not None or monthly_cu is not None or start_date is not None:
-            if grant_day is None:
-                print("[labmon] 设置订阅须提供 --grant-day（1–31）。", file=sys.stderr)
-                return 2
-            sub = _norm_subscription({"grant_day": grant_day, "monthly_cu": monthly_cu, "start_date": start_date}, compact=True)
-            assert sub is not None
-            patch = {k: v for k, v in sub.items() if v is not None}
-            resp = client.call("POST", "/api/ephemeral/colab", {"subscription": patch})
-            c = resp.get("colab") if isinstance(resp, dict) else {}
-        else:
-            c = client.call("GET", "/api/ephemeral/colab")
-    except EphemeralError as e:
-        print(f"[labmon] 参数错误：{e.msg}", file=sys.stderr)
-        return 2
-    except Exception as e:
-        print(f"[labmon] 请求看板失败：{e}", file=sys.stderr)
-        return 3
-
-    sub = c.get("subscription") if isinstance(c, dict) else None
-    if sub:
-        sd = f"，首期 {sub['start_date']}" if sub.get("start_date") else ""
-        if _subscription_mode(sub) == "monthly":
-            sd += "，按月重置"
-        mcu_txt = f"发放 {sub['monthly_cu']:g} CU" if sub.get("monthly_cu") is not None else "未填月度额度"
-        print(f"[labmon] 当前 Colab 月度订阅：每月 {sub['grant_day']} 日{mcu_txt}{sd}")
-    else:
-        print("[labmon] 当前未配置 Colab 月度订阅（可用 --grant-day <1-31> [--monthly-cu <CU>] [--start-date YYYY-MM-DD] 设置）。")
-    lots = (c.get("lots") or []) if isinstance(c, dict) else []
-    for x in lots:
-        gd = f"{x['grant_date']} 发放 · " if x.get("grant_date") else ""
-        exp_lbl = "重置" if x.get("expiry_mode") == "monthly" else "到期"
-        exp = f"{x['exp_date']} {exp_lbl}" if x.get("exp_date") else "到期日未填"
-        tag = "（订阅）" if x.get("sub") else ("（额外/记账前）" if x.get("pre") else "（批次账）")
-        print(f"  - {gd}{x['cu']:g} CU · {exp}{tag}")
-    return 0
+    return colab_sync.colab_subscription_cli(client, **kwargs)
 
 
-def sync_colab_usage(*, colab_bin: str | None = None, colab_config: str | None = None, colab_auth: str | None = None,
-                     dry_run: bool = False,
-                     after_stop: bool = False, quiet_drive: bool = False,
-                     scan_drive: bool = False, pool_root: str | None = None,
-                     pool_members: Iterable[str] | None = None) -> int:
-    """本机 CLI `labmon colab sync`：调用 `colab usage` 并推送个人 CU 摘要到看板（绝不上传 Google 凭据）。
-    本机已登录 Google Drive OAuth 时顺带经纯 Python Drive v3 推 Drive 额度（read_drive_quota，#700/#1239；quiet_drive 不打 Drive 的提示）。
-    活跃数多于看板在线数时提示：平时提示用 `labmon colab relay` 补挂监控；after_stop（`labmon colab stop` 收尾，#675）提示逐个停掉多出来的。"""
-    from . import client, colab_relay as CR
-
-    try:
-        exe = find_colab_bin(colab_bin)
-    except FileNotFoundError as e:
-        print(f"[labmon] {e}", file=sys.stderr)
-        return 3
-    try:
-        usage_argv = CR.build_colab_argv(exe, "usage", colab_config=colab_config, colab_auth=colab_auth)
-    except ValueError as e:
-        print(f"[labmon] 参数无效：{e}", file=sys.stderr)
-        return 2
-    try:
-        proc = CC.run(usage_argv, timeout=30, deadline=time.monotonic() + CC.READ_DEADLINE_S)
-    except (OSError, subprocess.SubprocessError) as e:
-        print(f"[labmon] 执行 `{exe} usage` 失败：{CC.diagnostic(str(e), command='usage')}", file=sys.stderr)
-        return 3
-    combined = "\n".join(x for x in (proc.stdout, proc.stderr) if x).strip()
-    clean_out = CC.strip_traceback_frames(combined)
-    if proc.returncode != 0:
-        if _COLAB_AUTH_ERR_RE.search(clean_out):
-            print(
-                "[labmon] 本机 google-colab-cli 尚未登录 Google 账号或登录已过期。\n"
-                "请先在本机终端执行 `colab usage` 完成 OAuth 登录后重试（看板绝不托管个人 Google 凭据）。",
-                file=sys.stderr,
-            )
-            return 3
-        print(f"[labmon] `{exe} usage` 退出码 {proc.returncode}：{CC.diagnostic(clean_out)}", file=sys.stderr)
-        return 3
-    parsed = parse_colab_usage(clean_out)
-    if not parsed:
-        if _COLAB_AUTH_ERR_RE.search(clean_out):
-            print(
-                "[labmon] 本机 google-colab-cli 尚未登录 Google 账号。请先执行 `colab usage` 登录后重试。",
-                file=sys.stderr,
-            )
-            return 3
-        print(
-            "[labmon] 无法从 `colab usage` 输出中解析 Current balance / Usage rate / Active assignments。",
-            file=sys.stderr,
-        )
-        return 3
-    if "rate" not in parsed:
-        balance = f" Current balance: {parsed['balance']:.2f} CU" if "balance" in parsed else ""
-        print(
-            "[labmon] 提示：未从 `colab usage` 输出中解析到消耗速率（CU/hr）；"
-            "若当前无活跃实例可忽略，否则请在本机核对命令输出。" + balance,
-            file=sys.stderr,
-        )
-    payload = dict(parsed)
-    dq_kw: dict[str, Any] = {"quiet": quiet_drive}
-    if scan_drive:
-        dq_kw["scan"] = True
-    if pool_root:
-        from .colab_drive_setup import scan_binding
-        dq_kw["pool_root"] = pool_root
-        if binding := scan_binding(pool_root):
-            dq_kw["binding"] = binding
-    if pool_members is not None:
-        dq_kw["pool_members"] = pool_members
-    drive = read_drive_quota(**dq_kw)
-    if drive:
-        from . import colab_drive as CD
-        owner = CD.local_pool_owner((drive.get("scan") or {}).get("pool_summary") or {})
-        payload["drive"] = CD.preview_drive(drive, owner) if dry_run else drive
-        payload = CD.fit_colab_payload_budget(payload, max_bytes=COLAB_MAX_BYTES, owner=owner)
-    if dry_run:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 0
-    try:
-        resp = client.call("POST", "/api/ephemeral/colab", payload)
-    except client.Failed as e:
-        print(f"[labmon] 同步个人 Colab 摘要失败：{e.msg}", file=sys.stderr)
-        return 3
-    except client.Unreachable as e:
-        print(f"[labmon] {e}", file=sys.stderr)
-        return 2
-    parts = []
-    if "balance" in parsed:
-        parts.append(f"剩余 {parsed['balance']} CU")
-    if "rate" in parsed:
-        parts.append(f"当前速率 {parsed['rate']} CU/hr")
-    if "active" in parsed:
-        parts.append(f"活跃 {parsed['active']} 台")
-    if drive and drive.get("free_gb") is not None:
-        parts.append(f"Drive 剩 {drive['free_gb']:g} GiB")
-    summary = "，".join(parts)
-    print(f"[labmon] 已同步个人 Colab 摘要（{summary}）。")
-    active = parsed.get("active")
-    online_count = None
-    if isinstance(resp, dict):
-        raw_oc = resp.get("online_count")
-        if raw_oc is None and isinstance(resp.get("colab"), dict):
-            raw_oc = resp["colab"].get("online_count")
-        if isinstance(raw_oc, int) and not isinstance(raw_oc, bool):
-            online_count = raw_oc
-    if isinstance(active, int) and not isinstance(active, bool) and online_count is not None and active > online_count:
-        if after_stop:
-            print(
-                f"[labmon] 提示：还有 {active} 台活跃 Colab 实例，看板仅在线 {online_count} 台；"
-                "多出来的若不是别的会话在用，按各自的会话逐个执行 labmon colab stop [--colab-config <PATH>] [--colab-auth <oauth2|adc>] -s <会话> 止损"
-            )
-        else:
-            print(
-                f"[labmon] 提示：当前检测到 {active} 台活跃 Colab 实例，看板仅在线 {online_count} 台；"
-                "若训练已在跑但未接入监控，在本机执行："
-                f"{COLAB_RELAY_HINT}"
-            )
-    return 0
+def sync_colab_usage(**kwargs) -> int:
+    from . import client, colab_drive, colab_relay
+    return colab_sync.sync_colab_usage(client, find_colab_bin, colab_relay.build_colab_argv,
+                                      partial(colab_drive.usage_payload, read_drive_quota), **kwargs)
 
 
-class PeriodicSync:
-    """本机长跑的 Colab 命令顺带同步 CU 余额（唯一实现，#700）：`labmon colab keepalive` 与 `labmon colab relay` 每轮核对到远端还在时调 tick，
-    距上次满 COLAB_SYNC_EVERY_S 就跑一次 sync_colab_usage（不打 Drive 的提示），实例在烧 CU 时看板上的余额与速率不过时；失败只打提示。
-    首次在启动后一个间隔（launch 上线时已同步过一次）。"""
-
-    def __init__(self, colab_bin: str | None, *, colab_config: str | None = None,
-                 colab_auth: str | None = None,
-                 every: float = COLAB_SYNC_EVERY_S, clock: Callable[[], float] = time.monotonic) -> None:
-        self.colab_bin, self.colab_config, self.colab_auth, self.every, self.clock = (
-            colab_bin, colab_config, colab_auth, float(every), clock,
-        )
-        self.next = clock() + self.every
-
-    def tick(self) -> bool:
-        if self.clock() < self.next:
-            return False
-        self.next = self.clock() + self.every
-        kw: dict[str, Any] = {"colab_bin": self.colab_bin, "quiet_drive": True}
-        if self.colab_config is not None:
-            kw["colab_config"] = self.colab_config
-        if self.colab_auth is not None:
-            kw["colab_auth"] = self.colab_auth
-        sync_colab_usage(**kw)
-        return True
+class PeriodicSync(colab_sync.PeriodicSync):
+    def __init__(self, colab_bin, **kwargs):
+        super().__init__(colab_bin, sync=lambda **kw: sync_colab_usage(**kw), **kwargs)
 
 
-def cleanup_cli(
-    *,
-    host_id: str | None = None,
-    project: str | None = None,
-    all_ended: bool = False,
-    confirm_released: bool = False,
-    instance_id: str | None = None,
-) -> int:
-    """本机 CLI `labmon colab cleanup`：复用 POST /api/ephemeral/cleanup 清理已结束临时主机记录（保留 usage.jsonl）。"""
+def cleanup_cli(**kwargs) -> int:
     from . import client
-
-    if confirm_released and (not host_id or not instance_id):
-        print("[labmon] 使用 --confirm-released 时必须同时指定临时主机标识与 --instance-id。", file=sys.stderr)
-        return 2
-    if not host_id and not project and not all_ended:
-        print("[labmon] 请指定要清理的临时主机标识，或使用 --project <项目ID> / --all 清理已结束记录。", file=sys.stderr)
-        return 2
-    payload: dict = {}
-    if host_id:
-        payload["host_id"] = host_id
-    if project:
-        payload["project"] = project
-    if confirm_released:
-        payload["confirm_released"] = True
-    if instance_id:
-        payload["instance_id"] = instance_id
-    try:
-        res = client.call("POST", "/api/ephemeral/cleanup", payload)
-    except client.Failed as e:
-        print(f"[labmon] 清理临时主机失败：{e.msg}", file=sys.stderr)
-        return 3
-    except client.Unreachable as e:
-        print(f"[labmon] {e}", file=sys.stderr)
-        return 2
-    msg = res.get("msg") if isinstance(res, dict) else None
-    print(f"[labmon] {msg or '已完成清理。'}")
-    return 0
+    return colab_sync.cleanup_cli(client, **kwargs)
 
 
 USAGE_DAYS_ALLOWED = frozenset({7, 30})

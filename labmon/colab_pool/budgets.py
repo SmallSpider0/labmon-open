@@ -356,8 +356,9 @@ SPEC_RATE_DAYS = 30              # colab_budget：规格的 CU/hr 回看最近�
 
 
 def _read_colab_file(user):
-    from .. import ephemeral as EP, projects as PJ
-    return personal.read_summary(pools.get_provider_state(user), EP._norm_drive, PJ.ID_RE.fullmatch)
+    from .. import projects as PJ
+    from ..colab_drive_fields import _norm_drive
+    return personal.read_summary(pools.get_provider_state(user), _norm_drive, PJ.ID_RE.fullmatch)
 
 
 def _observed(user, t=None, *, projects=False):

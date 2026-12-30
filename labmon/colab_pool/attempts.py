@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import secrets
 import sqlite3
 import uuid
@@ -12,6 +13,7 @@ from .. import lease as LS
 from .. import projects as PJ
 from .. import store as DB
 from .. import util
+from ..ephemeral_fields import EphemeralError, _fnum
 from ..state import load_json
 from ..worker import pure as WP
 
@@ -38,7 +40,7 @@ from .model import (
     colab_pool_owner, is_managed_session_name, is_pool_owned_session,
 )
 from .schedule import estimate_job, job_eligibility, _job_matches_card, _rank_and_forecast, _Forecast, _QueueRound
-from .pools import _POOL_SELECT, _member_fairness, _ensure_pool_row_in_tx, _is_member_in_conn, _require_member_in_tx, ensure_migrated, is_owner
+from .pools import _POOL_SELECT, _member_fairness, _ensure_pool_row_in_tx, _is_member_in_conn, _require_member_in_tx, ensure_migrated, is_owner, need_pool_member
 
 
 def _is_project_archived(project: str) -> bool:
@@ -927,6 +929,93 @@ def active_lease_for_host(host_id: str, *, t: float | None = None) -> dict[str, 
         return instance_leases(conn, util.now() if t is None else t, host_id).get(host_id) if conn else None
 
 
+def registration_pool(raw, who):
+    if raw is None:
+        return None
+    try:
+        return need_pool_member(raw, who)
+    except ColabPoolError as exc:
+        raise EphemeralError(exc.code, exc.msg) from exc
+
+
+def update_binding(rec, *, project, job_id, attempt_id, lease_id, materialized_job, clear_stale_jobs):
+    """仅修改锁内记录。换尝试时只保留带新尝试编号的任务。"""
+    changed = False
+    if project and rec.get("project") != project:
+        rec["project"] = str(project)
+        changed = True
+    if job_id is not None and rec.get("pool_job_id") != job_id:
+        rec["pool_job_id"] = int(job_id)
+        changed = True
+    ids = (("attempt_id", attempt_id), ("lease_id", lease_id), ("materialized_job", materialized_job))
+    return _update_binding_ids(rec, ids, clear_stale_jobs) or changed
+
+
+def _update_binding_ids(rec, ids, clear_stale_jobs):
+    changed = False
+    for key, value in ids:
+        if value is None or rec.get(key) == value:
+            continue
+        rec[key] = str(value) if value else None
+        changed = True
+        if key == "attempt_id" and clear_stale_jobs and value:
+            rec["jobs"] = _bound_jobs(rec, value)
+    return changed
+
+
+def _bound_jobs(rec, attempt_id):
+    return [j for j in (rec.get("jobs") or []) if isinstance(j, dict) and DB.row_attempt_id(j) == attempt_id]
+
+
+def _target_match(target, current):
+    """缺少任一编号表示没有证据，和明确冲突分开处理。"""
+    if not target or not current:
+        return None
+    return current == str(target)
+
+
+def stop_target_error(rec, hid, instance_id, attempt_id):
+    """任一编号冲突即拒绝。至少一个编号须正向匹配。"""
+    rec_iid = str(rec.get("instance_id") or "")
+    instance_match = _target_match(instance_id, rec_iid)
+    if instance_match is False:
+        return f"实例编号不匹配（当前 {rec_iid} != 目标 {instance_id}），已拒绝误停新实例"
+    rec_aid = str(rec.get("attempt_id") or "")
+    attempt_match = _target_match(attempt_id, rec_aid)
+    if attempt_match is False:
+        return f"执行尝试编号不匹配（当前 {rec_aid} != 目标 {attempt_id}）"
+    if instance_match or attempt_match:
+        return None
+    return f"缺少匹配的实例编号或执行尝试编号（无法核实 {hid} 仍为目标执行），已拒绝停机防误杀"
+
+
+def merge_slot_jobs(rec, projects, project_jobs):
+    """其他槽位只并入池事务副本，避免将邻槽日志写入原项目的临时实例记录。"""
+    jobs = list(rec.get("jobs") or [])
+    for pid in set(projects.values()) - {rec["project"]}:
+        source = dict(rec, jobs=[])
+        rows = project_jobs(pid, source)
+        jobs.extend(row for row in rows if projects.get(DB.row_attempt_id(row)) == pid)
+    rec["jobs"] = jobs
+
+
+def valid_attempt_interval(start, end):
+    return math.isfinite(start) and math.isfinite(end) and start <= end
+
+
+def keep_terminal(prev, new_st, start, end, *, pooled_attempt):
+    """池内同次执行同终态取最早有效截止，普通同名任务取最新。"""
+    if prev is None:
+        return False
+    prev_st = prev.get("status")
+    if prev_st in ("done", "failed") and new_st == "unknown":
+        return True
+    prev_end = float(prev.get("end_ts") or 0)
+    if pooled_attempt and prev_st == new_st and new_st != "unknown":
+        return start <= prev_end <= end
+    return (prev_st == "unknown") == (new_st == "unknown") and prev_end > end
+
+
 def register_instance(rec, old, now, *, materialized_job=None):
     from .. import users as U
     from .ownership import registration
@@ -941,7 +1030,6 @@ def record_instance_end(rec, ended_at):
     from .. import users as U
     from .billing import record_ended_instance
     from .ownership import instance_pool, is_colab_instance, matching_lease
-    from .quota import _fnum
 
     et = round(_fnum(ended_at) or 0., 3)
     if et <= 0 or not LS.primary():
