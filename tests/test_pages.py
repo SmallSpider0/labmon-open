@@ -1661,7 +1661,8 @@ pool = "pool-pub"
             ".grow { grid-template-columns: minmax(56px, 8.5em) minmax(28px, 1fr) var(--gcnt-w, auto) auto;",
             src,
         )
-        self.assertIn("--gcnt-w:max(46px, calc(${maxCnt}ch + 4px))", src)
+        self.assertIn("cntWidth: `max(46px, calc(${maxCnt}ch + 4px))`", src)
+        self.assertIn('style="--gcnt-w:${m.cntWidth}"', src)
         self.assertNotIn('style="width:92px;text-align:right"', src)
         self.assertIn('style="min-width:92px;flex:none;text-align:right"', src)
         self.assertIn("64px minmax(140px, max-content)", src)
@@ -3201,6 +3202,53 @@ class HostMaintenancePageTest(LargeTest):
         css = (C.HERE / "overview.css").read_text(encoding="utf-8")
         self.assertIn(".rs > .spk, .rs-range-sub, .rs-range-seg { display: none; }", css)
         self.assertIn("minmax(6.8em, 8em)", css)
+
+    def test_v2_project_island_e2e_and_hrow_mid_css(self):
+        """M3-5a：在线项目页挂载 v2-project 岛（顶栏/待办/KPI/时间线槽位/计划项/运行中/资源/任务明细、热切复用、XSS、双语与卸载）及中屏主机行不裁切 CSS。"""
+        pj_data = S.project()
+        pj_data_b = {**S.project(), "id": "proj-b", "title": "Project Beta"}
+        pj_evil = S.project_evil()
+        pj_html = C.render_offline("page.html", pj_data, title=pj_data["title"])
+        js = (
+            "const fs=require('fs'),vm=require('vm'),{mkCtx,run,leak,ADMIN_ME}=require('./tests/pages/dom.js');\n"
+            "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.pg.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
+            "const keyRe=/\\b(?:common|auth|member|disk|colab|onboard)\\.(?!md\\b|txt\\b|json\\b|py\\b|sh\\b|research\\.google\\.com\\b)[a-z0-9_]+\\b/;\n"
+            "const mount=data=>{const P=mkCtx(m[1],data,{filename:'page.js',path:'/p/'+data.id+'/',me:{...ADMIN_ME,account:true,lang:'zh-CN',resolved_lang:'zh-CN'}});\n"
+            "  new vm.Script(fs.readFileSync('labmon/web_dist/v2-runtime.js','utf8'),{filename:'v2-runtime.js'}).runInContext(P);\n"
+            "  new vm.Script(fs.readFileSync('labmon/web_dist/v2-project.js','utf8'),{filename:'v2-project.js'}).runInContext(P);\n"
+            "  run(P,'render();');return P;};\n"
+            "(async()=>{\n"
+            "  const P=mount(inp.data);\n"
+            "  const htmlZh=P.document.getElementById('app').innerHTML;\n"
+            "  const mounted=run(P,'!!V2_PG_ACTIVE');\n"
+            "  const hasTl=!!P.document.getElementById('tlbox')?.getAttribute?.('data-own')!==null&&htmlZh.includes('id=\"tlbox\"');\n"
+            "  run(P,'switchPageFrame({projectId:\"proj-b\",title:\"Project Beta\",snap:'+JSON.stringify(inp.b)+'});');\n"
+            "  await Promise.resolve();await Promise.resolve();\n"
+            "  const hotKept=run(P,'!!V2_PG_ACTIVE');\n"
+            "  const htmlB=P.document.getElementById('app').innerHTML;\n"
+            "  run(P,'setLangPref(\"en\");');await Promise.resolve();await Promise.resolve();\n"
+            "  const htmlEn=P.document.getElementById('app').innerHTML;\n"
+            "  run(P,'destroyPageFrame(\"test\");');\n"
+            "  const unmounted=run(P,'V2_PG_ACTIVE===null');\n"
+            "  const E=mount(inp.evil);\n"
+            "  const htmlEvil=E.document.getElementById('app').innerHTML;\n"
+            "  const rawEvil=/<i id=x>|<script>|<!--(?!(?:v-if)?-->)/.test(htmlEvil);\n"
+            "  console.log(JSON.stringify({\n"
+            "    mounted,hasTl,hotKept,unmounted,\n"
+            "    zhOk:htmlZh.includes('class=\"kpis\"')&&htmlZh.includes('class=\"top\"')&&!leak(htmlZh)&&!keyRe.test(htmlZh),\n"
+            "    bOk:htmlB.includes('Project Beta'),\n"
+            "    enOk:htmlEn.includes('Project Beta')&&!leak(htmlEn)&&!keyRe.test(htmlEn),\n"
+            "    evilSafe:!rawEvil&&!leak(htmlEvil),\n"
+            "  }));\n"
+            "})().catch(e=>{console.error(e);process.exit(1);});\n"
+        )
+        p = self._run_maint_node(js, {"pg": pj_html, "data": pj_data, "b": pj_data_b, "evil": pj_evil})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout.strip())
+        for k, v in res.items():
+            self.assertTrue(v, f"v2-project e2e 断言失败 {k}: {res}")
+        css = (C.HERE / "overview.css").read_text(encoding="utf-8")
+        self.assertIn("minmax(138px, max-content)", css)
 
 if __name__ == "__main__":
     unittest.main()

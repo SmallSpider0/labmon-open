@@ -239,7 +239,7 @@ class ProjectShellRoutesTest(SmallTest):
         shell = get("/p/demo/")[2].decode()
         names = set(re.findall(r'"\.\./\.\./assets/([^"]+)"', shell))
         assets = C.static_assets()
-        self.assertEqual(names, {n for n in assets if n.startswith(("i18n-page-", "web-meta.", "web-boot.", "common.", "page.", "pg-"))})
+        self.assertEqual(names, {n for n in assets if n.startswith(("i18n-page-", "web-meta.", "web-boot.", "common.", "page.", "pg-", "v2-runtime.", "v2-project."))})
         for name in names:
             path = "/assets/" + name
             code, headers, body = get(path)

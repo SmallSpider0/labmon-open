@@ -19,6 +19,10 @@
     "v2-overview": {
       "file": "v2-overview.js",
       "sha256": "1e057f36347f771dae6082352707667aac81b278b1a011cf1b986a866f6979d4"
+    },
+    "v2-project": {
+      "file": "v2-project.js",
+      "sha256": "7f78c1816296d743b9c09b1da4f532ef7fc9d446773dcb4c072f60d8c643e864"
     }
   },
   "format": "iife",

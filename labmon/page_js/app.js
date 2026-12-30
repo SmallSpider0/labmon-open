@@ -281,6 +281,9 @@ function destroyPageFrame(reason = "evict") {
   abortInflightReads();
   POLL_CTL?.dispose?.();
   POLL_CTL = null;
+  if (typeof unmountProjectV2Island === "function") unmountProjectV2Island();
+  PG_V2_PROM = null;
+  PG_V2_ERR = false;
   resetPageProjectState("");
   if (typeof uiVerDispose === "function") uiVerDispose();
   if (typeof tipDispose === "function") tipDispose();

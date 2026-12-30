@@ -102,22 +102,28 @@ function resourcesCardInner() {
     <div class="seg">${[6, 24].map(v => `<button data-rw="${v}" class="${v === hrs ? "on" : ""}">${esc(t("member.page_res_hrs", {n: v}))}</button>`).join("")}</div></div>
     ${resBanner}${out.length ? out.join("") : `<div class="sm mut" style="margin-top:8px">${esc(t("member.page_res_empty"))}</div>`}</div>`;
 }
-function resourcesCard() {
+function projectResourcesShellModel() {
   const open = !!SS.get("resOpen", false);
   // 嵌在工作台里时主机资源与主机页重复，默认收起；独立项目页主机数 ≥ 4 时也默认折叠，并提示告警台数（#259）；折叠态懒渲染跳过重型 SVG 构建（#519）
-  if (EMBED) return `<details class="res" ${open ? "open" : 'data-lazy="res"'}><summary>${esc(t("member.page_res_fold_embed"))}</summary><div class="lazy-body">${open ? resourcesCardInner() : ""}</div></details>`;
+  if (EMBED) return {folded: true, open, foldEmbed: true, hostCount: 0, warnHtml: "", innerHtml: open ? resourcesCardInner() : ""};
   const activeHosts = D.hosts.filter(h => !h.pool && (!h.returned || retShown(h)));
   if (activeHosts.length >= 4) {
     const hostWarn = h => ((!h.ok || !!h.stale) && !hostOpLabel(h)) || !!cpuView(h).level
       || (h.mounts || []).some(m => m.min_gb != null && m.avail_gb < m.min_gb)
       || (h.gpus || []).some(g => { const u = gpuUnacctInfo(null, g); return u.isExternal && u.paused; });
     const warnHosts = activeHosts.filter(h => !h.returned && hostWarn(h));
-    const wtxt = warnHosts.length
+    const warnHtml = warnHosts.length
       ? ` · <span style="color:var(--bad)">${esc(t("member.page_res_fold_warn", {n: warnHosts.length, names: warnHosts.slice(0, 3).map(h => hostShort(h)).join(t("member.page_list_sep")) + (warnHosts.length > 3 ? t("member.page_etc") : "")}))}</span>`
       : "";
-    return `<details class="res" ${open ? "open" : 'data-lazy="res"'}><summary>${t("member.page_res_fold_n", {n: activeHosts.length})}${wtxt}${esc(t("member.page_res_fold_hint"))}</summary><div class="lazy-body">${open ? resourcesCardInner() : ""}</div></details>`;
+    return {folded: true, open, foldEmbed: false, hostCount: activeHosts.length, warnHtml, innerHtml: open ? resourcesCardInner() : ""};
   }
-  return resourcesCardInner();
+  return {folded: false, open: true, foldEmbed: false, hostCount: activeHosts.length, warnHtml: "", innerHtml: resourcesCardInner()};
+}
+function resourcesCard() {
+  const m = projectResourcesShellModel();
+  if (!m.folded) return m.innerHtml;
+  const sumHtml = m.foldEmbed ? esc(t("member.page_res_fold_embed")) : `${t("member.page_res_fold_n", {n: m.hostCount})}${m.warnHtml}${esc(t("member.page_res_fold_hint"))}`;
+  return `<details class="res" ${m.open ? "open" : 'data-lazy="res"'}><summary>${sumHtml}</summary><div class="lazy-body">${m.innerHtml}</div></details>`;
 }
 
 // 项目根下一个目录的叫法（storage.dirs 的 name）：「.」是项目根本层的文件，空串是还没拆开时的整个项目目录（collect.dir_name 同一口径）

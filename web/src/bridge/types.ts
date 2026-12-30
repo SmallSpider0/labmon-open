@@ -602,6 +602,190 @@ export interface OverviewHomeBridge {
   readonly onFlush?: () => void;
 }
 
+export interface ProjectEscalationItem {
+  readonly key: string;
+  readonly holdingCls: string;
+  readonly holdingLabel: string;
+  readonly isBlocked: boolean;
+  readonly reasonLabel: string;
+  readonly relTime: string;
+  readonly updatedTip: string;
+  readonly summary: string;
+  readonly ask: string;
+  readonly busy: boolean;
+}
+
+export interface ProjectEscalationsContext {
+  readonly projectId: string;
+  readonly items: ReadonlyArray<ProjectEscalationItem>;
+  readonly folded: boolean;
+  readonly hasBlocked: boolean;
+  readonly writable: boolean;
+  readonly msg: string;
+  readonly err: string;
+}
+
+export interface ProjectToplineContext {
+  readonly embed: boolean;
+  readonly live: boolean;
+  readonly projectId: string;
+  readonly title: string;
+  readonly colorDotHtml: string;
+  readonly roBadgeText: string;
+  readonly themeBtnHtml: string;
+  readonly canCollect: boolean;
+  readonly busy: boolean;
+  readonly canMaint: boolean;
+  readonly maintHref: string;
+  readonly canManage: boolean;
+  readonly manageHref: string;
+  readonly updatedText: string;
+  readonly stale: boolean;
+  readonly hostsHtml: string;
+  readonly badgesHtml: string;
+  readonly alertCount: number;
+  readonly feedbackHtml: string;
+  readonly alertsHtml: string;
+  readonly ackErr: string;
+  readonly escalations: ProjectEscalationsContext;
+  readonly platformFaultHtml: string;
+}
+
+export interface ProjectKpiCardItem {
+  readonly id: string;
+  readonly titleHtml: string;
+  readonly valHtml: string;
+  readonly valStyle: string;
+  readonly midHtml: string;
+  readonly subHtml: string;
+  readonly tip: string;
+  readonly open: boolean;
+}
+
+export interface ProjectKpisContext {
+  readonly cards: ReadonlyArray<ProjectKpiCardItem>;
+}
+
+export interface ProjectTimelineContext {
+  readonly helpHtml: string;
+}
+
+export interface ProjectGroupRowItem {
+  readonly id: string;
+  readonly label: string;
+  readonly color: string;
+  readonly active: boolean;
+  readonly barHtml: string;
+  readonly countText: string;
+  readonly statusHtml: string;
+  readonly tip: string;
+}
+
+export interface ProjectGroupSquareItem {
+  readonly id: string;
+  readonly color: string;
+  readonly tip: string;
+}
+
+export interface ProjectGroupsContext {
+  readonly cntWidth: string;
+  readonly helpHtml: string;
+  readonly activeRows: ReadonlyArray<ProjectGroupRowItem>;
+  readonly doneCount: number;
+  readonly doneJobs: number;
+  readonly doneMany: boolean;
+  readonly doneOpen: boolean;
+  readonly doneTip: string;
+  readonly doneCut: number;
+  readonly doneCutTip: string;
+  readonly doneSquares: ReadonlyArray<ProjectGroupSquareItem>;
+  readonly doneRows: ReadonlyArray<ProjectGroupRowItem>;
+  readonly calHtml: string;
+  readonly calTip: string;
+}
+
+export interface ProjectRunCompactRow {
+  readonly id: string;
+  readonly name: string;
+  readonly lane: string;
+  readonly barHtml: string;
+  readonly rightHtml: string;
+  readonly mgTag: string;
+  readonly unbalLabel: string;
+  readonly ltBtnHtml: string;
+  readonly tip: string;
+}
+
+export interface ProjectRunCompactGroup {
+  readonly key: string;
+  readonly label: string;
+  readonly color: string;
+  readonly open: boolean;
+  readonly metaText: string;
+  readonly tip: string;
+  readonly rows: ReadonlyArray<ProjectRunCompactRow>;
+}
+
+export interface ProjectRunningContext {
+  readonly helpHtml: string;
+  readonly many: boolean;
+  readonly runCount: number;
+  readonly compact: boolean;
+  readonly compactHintsHtml: string;
+  readonly groups: ReadonlyArray<ProjectRunCompactGroup>;
+  readonly idleText: string;
+  readonly idleBad: boolean;
+  readonly idleTip: string;
+  readonly fullHtml: string;
+}
+
+export interface ProjectResourcesContext {
+  readonly folded: boolean;
+  readonly open: boolean;
+  readonly foldEmbed: boolean;
+  readonly hostCount: number;
+  readonly warnHtml: string;
+  readonly innerHtml: string;
+}
+
+export interface ProjectJobsContext {
+  readonly total: number;
+  readonly open: boolean;
+  readonly innerHtml: string;
+}
+
+export interface ProjectHostContext {
+  readonly mode: "ready" | "empty" | "loading" | "error";
+  readonly switchTitle: string;
+  readonly switchMsg: string;
+  readonly switchErr: string;
+  readonly annHtml: string;
+  readonly topline: ProjectToplineContext | null;
+  readonly pushHtml: string;
+  readonly kpis: ProjectKpisContext | null;
+  readonly timeline: ProjectTimelineContext | null;
+  readonly colsStack: boolean;
+  readonly groups: ProjectGroupsContext | null;
+  readonly running: ProjectRunningContext | null;
+  readonly resources: ProjectResourcesContext | null;
+  readonly jobs: ProjectJobsContext | null;
+  readonly footText: string;
+}
+
+export interface ProjectPageProps {
+  readonly lang: Language;
+  readonly context: ProjectHostContext;
+}
+
+export interface ProjectHostBridge {
+  readonly t: TranslateFn;
+  readonly lang: () => Language;
+  readonly drawTimeline: () => void;
+  readonly morphHtml: (el: HTMLElement, html: string) => void;
+  readonly onToggleDetails: (kind: "res" | "jobs" | "gdone" | "rgrp", open: boolean, key?: string) => void;
+  readonly onFlush: () => void;
+}
+
 export interface LogSmokeProps {
   readonly lang: Language;
   readonly title?: string;
@@ -641,6 +825,11 @@ export interface LabmonV2Registry {
     bridge: OverviewHomeBridge,
     initial: OverviewPageProps,
   ) => IslandHandle<OverviewPageProps>;
+  mountProject?: (
+    container: HTMLElement,
+    bridge: ProjectHostBridge,
+    initial: ProjectPageProps,
+  ) => IslandHandle<ProjectPageProps>;
 }
 
 declare global {

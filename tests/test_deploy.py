@@ -1554,7 +1554,7 @@ class PageCheckTest(SmallTest):
             "/p/demo/": shell.encode(), "/p/demo/snapshot.json?lite=1": json.dumps(lite).encode(),
             "/p/demo/events.json?days=2": b"{}",
         }
-        expected = {n for n in assets if n.startswith(("pg-", "web-boot.", "web-meta.", "common.", "page.", "i18n-page-zh-CN."))}
+        expected = {n for n in assets if n.startswith(("pg-", "web-boot.", "web-meta.", "common.", "page.", "i18n-page-zh-CN.", "v2-runtime.", "v2-project."))}
         pages.update({"/assets/" + n: assets[n][0] for n in expected})
 
         def inspect_site(site):

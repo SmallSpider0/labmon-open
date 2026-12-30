@@ -108,7 +108,7 @@ const outOfScopeBadge = h => h.out_of_scope && !h.returned
   ? ` <span class="badge b-warn" ${tip(t("member.page_oos_tip"))}>${esc(t("member.page_oos"))}</span>` : "";
 
 // 告警按受众分（#142，common.js 的 forUser、alertBox）：给用户的算条数、进红框，只给实验会话的折在下面一行
-function topline() {
+function projectToplineModel() {
   const al = forUser(D.alerts);
   const age = Date.now() / 1000 - NOW, stale = age > (D.thresholds?.stale_s ?? 420);   // 与 labmon wait 的 collector_stale 同一门槛（config.stale_limit，缺省配置是 7 分钟）
   const shl = D.lanes.filter(l => l.shared && l.unfinished);
@@ -158,68 +158,114 @@ function topline() {
   } else {
     hostParts = visibleHosts.map(renderHost);
   }
-  const hosts = hostParts.length ? hostParts.join(" ")
+  const hostsHtml = hostParts.length ? hostParts.join(" ")
     : `<span class="nw mut" ${tip(t("member.page_no_hosts_tip"))}>${esc(t("member.page_no_hosts"))}</span>`;
   // 嵌在看板里：标题、更新时间、立即采集与连不上的提示都在看板顶栏上（看板经 embedState 取），这里只留主机与告警
   const isReadonlyP = LIVE && isReadonlyProject(D);
   const isOtherProjRo = LIVE && isAdminRoProject(D);
   const roOwner = D.owner || "";
-  const roBadge = isOtherProjRo
-    ? `<span class="badge b-mute proj-other-tag" data-proj-ro="1">${esc(roOwner ? t("common.core_other_proj_ro_banner", {name: roOwner}) : t("common.core_other_proj_ro_unnamed"))}</span>`
+  const roBadgeText = isOtherProjRo
+    ? (roOwner ? t("common.core_other_proj_ro_banner", {name: roOwner}) : t("common.core_other_proj_ro_unnamed"))
     : "";
-  const title = `<div class="project-title">${LIVE ? `<a class="sm" href="../../" style="color:var(--accent);text-decoration:none">${esc(t("member.page_back_overview"))}</a>` : ""}${projectColorDot(D.project_color)}<h1 ${tip(D.title)}>${esc(D.title)}</h1>${roBadge}</div>`;
-  const canMaintLink = LIVE && canMaintenanceRetry() && isOtherProjRo && !D.archived && !!roOwner && !_sameUser(roOwner, ME?.name);
-  const actions = `<div class="project-actions">${themeToggleBtn({variant: "bar"})}${LIVE && canWrite(D.id) ? `<button class="btn" data-now ${BUSY ? "disabled" : ""}>${esc(t("member.page_collect_now"))}</button>` : ""}${canMaintLink ? `<a class="btn" href="../../#/p/${encodeURIComponent(D.id)}/maintenance" style="text-decoration:none" data-maint-entry="1">${esc(t("common.feat_maintenance_retry_label"))}</a>` : ""}${LIVE && (!isReadonlyP || !!ME?.admin) ? `
-    <a class="btn" href="../../#/p/${encodeURIComponent(D.id)}/manage" style="text-decoration:none" ${tip(t("member.page_manage_tip"))}>${esc(t("member.page_manage"))}</a>` : ""}</div>`;
-  const update = `<span class="mut sm" style="${stale ? "color:var(--bad);font-weight:600" : ""}">${esc(t("member.page_updated", {at: tsNear(NOW)}))}${stale ? esc(t("member.page_stale_min", {n: Math.round(age / 60)})) : ""}</span>`;
-  const alerts = al.length ? `<span class="sm" style="color:var(--bad);font-weight:600">⚠ ${esc(t("member.page_alerts_n", {n: al.length}))}</span>` : `<span class="sm" style="color:var(--ok)">✓ ${esc(t("member.page_alerts_ok"))}</span>`;
-  const meta = `<span class="sm">${hosts}</span> ${noWorkBadge(D.no_work_since)} ${waitGoneBadge(D.wait_gone_since, al.length > 0 || !!D.no_work_since)} ${alerts}`;
-  const feedback = offBadge(OFFLINE, t("member.page_offline_at", {at: tsNear(NOW)}), NET_STATE) || (BUSY ? `<span class="sm mut">${esc(t("member.page_collecting"))}</span>` : "");
-  const s = `<div class="top">${EMBED ? meta : `${title}${actions}<div class="project-meta">${update} ${meta}</div>
-    <div class="project-feedback" role="status">${feedback}</div>`}</div>`;
-  return s + alertBox(D.alerts, SS.get("agal", false), {itemSuffix: pageAlertSuffix})
-    + (ACK_NW_ERR ? `<div class="rn-err al-ack-err" role="alert">${esc(ACK_NW_ERR)}</div>` : "")
-    + escalationsBox(D.escalations)
-    + platformFaultNotes(D.hosts);
+  const canMaint = !!(LIVE && canMaintenanceRetry() && isOtherProjRo && !D.archived && !!roOwner && !_sameUser(roOwner, ME?.name));
+  const canManage = !!(LIVE && (!isReadonlyP || !!ME?.admin));
+  const encId = encodeURIComponent(D.id || "");
+  return {
+    embed: !!EMBED,
+    live: !!LIVE,
+    projectId: String(D.id || ""),
+    title: String(D.title || ""),
+    colorDotHtml: projectColorDot(D.project_color),
+    roBadgeText,
+    themeBtnHtml: themeToggleBtn({variant: "bar"}),
+    canCollect: !!(LIVE && canWrite(D.id)),
+    busy: !!BUSY,
+    canMaint,
+    maintHref: canMaint ? `../../#/p/${encId}/maintenance` : "",
+    canManage,
+    manageHref: canManage ? `../../#/p/${encId}/manage` : "",
+    updatedText: t("member.page_updated", {at: tsNear(NOW)}) + (stale ? t("member.page_stale_min", {n: Math.round(age / 60)}) : ""),
+    stale,
+    hostsHtml,
+    badgesHtml: [noWorkBadge(D.no_work_since), waitGoneBadge(D.wait_gone_since, al.length > 0 || !!D.no_work_since)].filter(Boolean).join(" "),
+    alertCount: al.length,
+    feedbackHtml: offBadge(OFFLINE, t("member.page_offline_at", {at: tsNear(NOW)}), NET_STATE) || (BUSY ? `<span class="sm mut">${esc(t("member.page_collecting"))}</span>` : ""),
+    alertsHtml: alertBox(D.alerts, SS.get("agal", false), {itemSuffix: pageAlertSuffix}),
+    ackErr: ACK_NW_ERR || "",
+    escalations: projectEscalationsModel(D.escalations),
+    platformFaultHtml: platformFaultNotes(D.hosts),
+  };
+}
+function topline() {
+  const m = projectToplineModel();
+  const roBadge = m.roBadgeText ? `<span class="badge b-mute proj-other-tag" data-proj-ro="1">${esc(m.roBadgeText)}</span>` : "";
+  const title = `<div class="project-title">${m.live ? `<a class="sm" href="../../" style="color:var(--accent);text-decoration:none">${esc(t("member.page_back_overview"))}</a>` : ""}${m.colorDotHtml}<h1 ${tip(m.title)}>${esc(m.title)}</h1>${roBadge}</div>`;
+  const actions = `<div class="project-actions">${m.themeBtnHtml}${m.canCollect ? `<button class="btn" data-now ${m.busy ? "disabled" : ""}>${esc(t("member.page_collect_now"))}</button>` : ""}${m.canMaint ? `<a class="btn" href="${esc(m.maintHref)}" style="text-decoration:none" data-maint-entry="1">${esc(t("common.feat_maintenance_retry_label"))}</a>` : ""}${m.canManage ? `
+    <a class="btn" href="${esc(m.manageHref)}" style="text-decoration:none" ${tip(t("member.page_manage_tip"))}>${esc(t("member.page_manage"))}</a>` : ""}</div>`;
+  const update = `<span class="mut sm" style="${m.stale ? "color:var(--bad);font-weight:600" : ""}">${esc(m.updatedText)}</span>`;
+  const alerts = m.alertCount ? `<span class="sm" style="color:var(--bad);font-weight:600">⚠ ${esc(t("member.page_alerts_n", {n: m.alertCount}))}</span>` : `<span class="sm" style="color:var(--ok)">✓ ${esc(t("member.page_alerts_ok"))}</span>`;
+  const meta = `<span class="sm">${m.hostsHtml}</span> ${m.badgesHtml} ${alerts}`;
+  const s = `<div class="top">${m.embed ? meta : `${title}${actions}<div class="project-meta">${update} ${meta}</div>
+    <div class="project-feedback" role="status">${m.feedbackHtml}</div>`}</div>`;
+  return s + m.alertsHtml
+    + (m.ackErr ? `<div class="rn-err al-ack-err" role="alert">${esc(m.ackErr)}</div>` : "")
+    + escalationsFromModel(m.escalations)
+    + m.platformFaultHtml;
 }
 
 // 项目页「等待人工处理」待办条（#1774）：只显示 open 项，纯文本转义防 XSS，支持收起与写权限一键标记已处理。
 let ESC_ERR = "", ESC_MSG = "", ESC_MSG_T = 0;
 const ESC_BUSY_KEYS = new Set();
 const escFoldSigOf = list => list.map(i => i.id || i.key).sort().join("\n");
-function escalationsBox(rawList) {
+function projectEscalationsModel(rawList) {
   const list = openEscalations(rawList);
-  const msgHtml = ESC_MSG ? `<div class="sm esc-msg" role="status">${esc(ESC_MSG)}</div>` : "";
-  const errHtml = ESC_ERR ? `<div class="rn-err esc-err" role="alert">${esc(ESC_ERR)}</div>` : "";
+  const projectId = String(D?.id || "");
   if (!list.length) {
     // 列表清空时移除旧折叠签名，避免后续重开的新待办误继承收起状态
     if (SS.get("escFoldSig", "")) SS.set("escFoldSig", "");
-    return msgHtml + errHtml;
+    return {projectId, items: [], folded: false, hasBlocked: false, writable: false, msg: ESC_MSG || "", err: ESC_ERR || ""};
   }
   const sig = escFoldSigOf(list);
   const folded = SS.get("escFoldSig", "") === sig;
   const hasBlocked = list.some(i => i.holding === "blocked");
-  const writable = LIVE && !!D?.id && canWrite(D.id);
+  const writable = !!(LIVE && D?.id && canWrite(D.id));
   const nowSec = NOW || Date.now() / 1000;
-  const head = `<div class="esc-hd">
-    <div class="esc-title"><span>${hasBlocked ? "⚠ " : ""}${esc(t("member.page_esc_title", {n: list.length}))}</span></div>
-    <button type="button" class="btn mini-btn esc-fold-btn" data-esc-toggle="1" aria-expanded="${!folded}">${esc(t(folded ? "member.page_esc_expand" : "member.page_esc_fold"))}</button>
-  </div>`;
-  if (folded) return `<div class="esc-box is-folded${hasBlocked ? " has-blocked" : ""}" role="region" aria-label="${esc(t("member.page_esc_title", {n: list.length}))}">${head}${errHtml}${msgHtml}</div>`;
   const items = list.map(item => {
     const hold = escalationHoldingMeta(item.holding);
-    const reason = escalationReasonLabel(item.reason);
-    const rel = escalationRelTime(item.updated_at, nowSec);
-    const busy = ESC_BUSY_KEYS.has(item.key);
-    const act = writable
-      ? `<button type="button" class="btn mini-btn esc-resolve-btn" data-esc-resolve="1" data-pid="${esc(D.id)}" data-key="${esc(item.key)}" ${busy ? "disabled" : ""}>${esc(t(busy ? "member.page_esc_resolving" : "member.page_esc_resolve"))}</button>`
+    return {
+      key: String(item.key || ""),
+      holdingCls: hold.cls,
+      holdingLabel: hold.label,
+      isBlocked: !!hold.isBlocked,
+      reasonLabel: escalationReasonLabel(item.reason),
+      relTime: escalationRelTime(item.updated_at, nowSec),
+      updatedTip: ts(item.updated_at),
+      summary: String(item.summary || ""),
+      ask: String(item.ask || ""),
+      busy: ESC_BUSY_KEYS.has(item.key),
+    };
+  });
+  return {projectId, items, folded, hasBlocked, writable, msg: ESC_MSG || "", err: ESC_ERR || ""};
+}
+function escalationsFromModel(m) {
+  const msgHtml = m.msg ? `<div class="sm esc-msg" role="status">${esc(m.msg)}</div>` : "";
+  const errHtml = m.err ? `<div class="rn-err esc-err" role="alert">${esc(m.err)}</div>` : "";
+  if (!m.items.length) return msgHtml + errHtml;
+  const head = `<div class="esc-hd">
+    <div class="esc-title"><span>${m.hasBlocked ? "⚠ " : ""}${esc(t("member.page_esc_title", {n: m.items.length}))}</span></div>
+    <button type="button" class="btn mini-btn esc-fold-btn" data-esc-toggle="1" aria-expanded="${!m.folded}">${esc(t(m.folded ? "member.page_esc_expand" : "member.page_esc_fold"))}</button>
+  </div>`;
+  if (m.folded) return `<div class="esc-box is-folded${m.hasBlocked ? " has-blocked" : ""}" role="region" aria-label="${esc(t("member.page_esc_title", {n: m.items.length}))}">${head}${errHtml}${msgHtml}</div>`;
+  const items = m.items.map(item => {
+    const act = m.writable
+      ? `<button type="button" class="btn mini-btn esc-resolve-btn" data-esc-resolve="1" data-pid="${esc(m.projectId)}" data-key="${esc(item.key)}" ${item.busy ? "disabled" : ""}>${esc(t(item.busy ? "member.page_esc_resolving" : "member.page_esc_resolve"))}</button>`
       : "";
-    return `<div class="esc-item${hold.isBlocked ? " is-blocked" : " is-partial"}" data-esc-item="${esc(item.key)}">
+    return `<div class="esc-item${item.isBlocked ? " is-blocked" : " is-partial"}" data-esc-item="${esc(item.key)}">
       <div class="esc-meta">
         <div class="esc-badges">
-          <span class="badge ${hold.cls} tag-sm">${esc(hold.label)}</span>
-          <span class="badge b-mute tag-sm">${esc(reason)}</span>
-          ${rel ? `<span class="sm mut esc-time" ${tip(ts(item.updated_at))}>${esc(rel)}</span>` : ""}
+          <span class="badge ${item.holdingCls} tag-sm">${esc(item.holdingLabel)}</span>
+          <span class="badge b-mute tag-sm">${esc(item.reasonLabel)}</span>
+          ${item.relTime ? `<span class="sm mut esc-time" ${tip(item.updatedTip)}>${esc(item.relTime)}</span>` : ""}
         </div>
         ${act}
       </div>
@@ -229,8 +275,9 @@ function escalationsBox(rawList) {
       </div>
     </div>`;
   }).join("");
-  return `<div class="esc-box${hasBlocked ? " has-blocked" : ""}" role="region" aria-label="${esc(t("member.page_esc_title", {n: list.length}))}">${head}<div class="esc-list">${items}</div>${errHtml}${msgHtml}</div>`;
+  return `<div class="esc-box${m.hasBlocked ? " has-blocked" : ""}" role="region" aria-label="${esc(t("member.page_esc_title", {n: m.items.length}))}">${head}<div class="esc-list">${items}</div>${errHtml}${msgHtml}</div>`;
 }
+function escalationsBox(rawList) { return escalationsFromModel(projectEscalationsModel(rawList)); }
 function toggleEscalationsFold() {
   const list = openEscalations(D?.escalations);
   if (!list.length) {

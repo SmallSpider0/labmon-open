@@ -456,7 +456,7 @@ function focusJob(lane, id) {
   if (!id) return false;
   const det = document.querySelector("details.jobs");
   if (D?.lite && LIVE) {
-    if (det) { det.open = true; SS.set("jobsOpen", true); hydrateLazy(det, true); }
+    if (det && !(typeof V2_PG_ACTIVE !== "undefined" && V2_PG_ACTIVE)) { det.open = true; SS.set("jobsOpen", true); hydrateLazy(det, true); }
     else { SS.set("jobsOpen", true); render(); }
     JDET_NET.focusNote = "";
     const curRev = D.revisions?.jobs || "";
@@ -579,11 +579,16 @@ function jobDetailsInner(tables) {
     ${gFiltHtml}</div>
     <div id="jdet-body">${jobDetailsBody(filt, gf, q, tables)}</div>`;
 }
-function jobDetails(tables) {
+function projectJobsShellModel(tables) {
   const sumN = D.lite && D.lite_meta ? (Number(D.lite_meta.jobs_total) || 0) : realJobsOf(D).length;
-  if (!sumN) return "";
+  if (!sumN) return null;
   const open = !!SS.get("jobsOpen", false);
-  return `<details class="jobs" ${open ? "open" : 'data-lazy="jobs"'}><summary>${esc(t("member.page_jdet_sum", {n: sumN}))}</summary><div class="lazy-body">${open ? jobDetailsInner(tables) : ""}</div></details>`;
+  return {total: sumN, open, innerHtml: open ? jobDetailsInner(tables) : ""};
+}
+function jobDetails(tables) {
+  const m = projectJobsShellModel(tables);
+  if (!m) return "";
+  return `<details class="jobs" ${m.open ? "open" : 'data-lazy="jobs"'}><summary>${esc(t("member.page_jdet_sum", {n: m.total}))}</summary><div class="lazy-body">${m.innerHtml}</div></details>`;
 }
 function hydrateLazy(det, skipNet = false) {
   const kind = det?.dataset?.lazy;
