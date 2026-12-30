@@ -1997,6 +1997,7 @@ class _QueueMove:
         anchors = self.ext.get("anchors") or {}
         st, e, res = self._apply(self.src, "queue_add", {
             **_queue_path_spec(self.src), "project": self.project, "restore": True, "same_ok": True,
+            **({"moves": self.cut_moves} if self.cut_moves else {}),
             "items": [{"name": n, "line": ln, "before": anchors.get(n)} for n, ln in zip(self.clean_names, self.raw_lines)],
         }, "add")
         code = 502 if maybe else 409
@@ -2009,7 +2010,8 @@ class _QueueMove:
 
     def _transfer(self, parsed_items: list[dict]) -> None:
         # 启动也持有源清单锁。剪下之后，旧窗口选中的行无法再通过启动复核。
-        st, e, _ = self._apply(self.src, "queue_extract", dict(self.ext_spec, cut=True, expect=self.raw_lines), "rm")
+        st, e, cut = self._apply(self.src, "queue_extract", dict(self.ext_spec, cut=True, expect=self.raw_lines), "rm")
+        self.cut_moves = cut.get("moves")
         if e:
             if st == "refused":
                 if e.code == 502:

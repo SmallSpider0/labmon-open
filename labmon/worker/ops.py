@@ -471,30 +471,43 @@ def move_path(home, key):
     return os.path.join(_P.joint_dir(home), key + ".moves")
 
 
-def _edit_rows(cfg, ctx, path, text, names, *, adding=False):
-    """持清单锁清理同名移池意图。只使用代办端的登记目录，追加也清掉中断编辑的残留。"""
+def _edit_journal(cfg, ctx):
+    """只使用代办端的登记目录，清单实例已由 _checked_dirs 在锁内核对。"""
     key, home = cfg.get("joint_id"), ctx.get("default_worker_home")
-    if key and home:
-        if "joint_fences" not in cfg or not re.fullmatch("[0-9a-f]{32}", key):
-            raise _OpError(409, "无法核实联合登记")
-        journal = move_path(home, key)
-        try:
-            moves = _P.read_reg(journal)
-        except FileNotFoundError:
-            moves = {}
-        except (ValueError, TypeError, OSError) as exc:
-            raise _OpError(503, "移池记录不可核实，未改清单") from exc
-        if moves.keys() & names:
-            kept = json.dumps({k: v for k, v in moves.items() if k not in names})
-            if adding:  # 新行可见之前先撤销上次删除中断留下的同名意图。
-                _write_atomic(journal, kept)
-            else:
-                _write_atomic(path, text)
-                try:
-                    return _write_atomic(journal, kept)
-                except OSError as exc:
-                    raise _OpError(502, "清单已写入，移池记录清理失败") from exc
+    if not key or not home:
+        return None, {}
+    if "joint_fences" not in cfg or not re.fullmatch("[0-9a-f]{32}", key):
+        raise _OpError(409, "无法核实联合登记")
+    journal = move_path(home, key)
+    try:
+        return journal, _P.read_reg(journal)
+    except FileNotFoundError:
+        return journal, {}
+    except (ValueError, TypeError, OSError) as exc:
+        raise _OpError(503, "移池记录不可核实，未改清单") from exc
+
+
+def _edit_rows(cfg, ctx, path, text, names, *, adding=False):
+    """剪行先撤行再清意图；追加先清残留或恢复原意图，再让行可见。"""
+    journal, moves = _edit_journal(cfg, ctx)
+    removed = {n: moves.pop(n) for n in names if n in moves}
+    if adding:
+        saved = cfg.get("moves", {}) if cfg.get("restore") else {}
+        restoring = names.intersection(saved)
+        for name in restoring:
+            row = saved[name]["row"]
+            if not journal or (row["joint"], row["project"], row["name"]) != (cfg["joint_id"], cfg["project"], name):
+                raise _OpError(409, "移池记录与源清单不符")
+            moves[name] = saved[name]
+        if removed or restoring:
+            _write_atomic(journal, json.dumps(moves))
     _write_atomic(path, text)
+    if removed and not adding:
+        try:
+            _write_atomic(journal, json.dumps(moves))
+        except OSError as exc:
+            raise _OpError(502, "清单已写入，移池记录清理失败") from exc
+    return removed
 
 
 def op_queue_add(cfg, *, allow_shared=True, **_ctx):
@@ -994,12 +1007,15 @@ def op_queue_extract(cfg, *, allow_shared=True, **_ctx):
             nm: next((n2 for i2, n2, _, _ in parsed if i2 > idx and n2 not in want), None)
             for idx, nm, _, _ in parsed if nm in want
         }
+        receipt = {}
         if cfg.get("cut"):
             if cfg.get("expect") is not None and lines != cfg["expect"]:
                 return _err(409, "源清单里这几行刚被改过，没有挪：请重试")
             kept = [line for i, line in enumerate(txt.splitlines()) if i not in drop_idx]
-            _edit_rows(cfg, _ctx, jp, "\n".join(kept) + ("\n" if kept else ""), want)
-    return dict(ok=True, lines=lines, anchors=anchors, done=sorted(done), failed=sorted(failed),
+            moves = _edit_rows(cfg, _ctx, jp, "\n".join(kept) + ("\n" if kept else ""), want)
+            if moves:
+                receipt["moves"] = moves
+    return dict(ok=True, **receipt, lines=lines, anchors=anchors, done=sorted(done), failed=sorted(failed),
                 disk_done=list(map(list, d_done)), disk_failed=list(map(list, d_failed)), disk_pending=list(map(list, d_pending)))
 
 
