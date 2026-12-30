@@ -16,6 +16,7 @@ import functools
 import glob
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -1241,7 +1242,7 @@ def queue_gpu_queue(q, proc=None):
         c["last_line"] = last[-300:] if last else None
         c["log_mtime"] = mtime(lf) if os.path.exists(lf) else None
         out["current"].append(c)
-    est_re = re.compile(q.get("est_re", r"est_min=(\d+(?:\.\d+)?)"))
+    est_re = re.compile(q.get("est_re", r"(?<![\w-])est_min=(\d+(?:\.\d+)?)(?=$|[\s,;])"))
     jtxt = read(jpath, None)
     if jtxt is None:
         out["jobs_err"] = True                   # 清单正文读失败：不缓存 done_sig，看板不按空清单收起（#164）
@@ -1251,7 +1252,12 @@ def queue_gpu_queue(q, proc=None):
                 continue
             name, cmd = line.split("|", 1)
             m = est_re.search(cmd)
-            out["jobs"].append({"name": name.strip(), "est_min": float(m.group(1)) if m else None, "cmd": cmd.strip()})
+            try:
+                val = float(m.group(1)) if m else None
+            except (IndexError, TypeError, ValueError, OverflowError):
+                val = None
+            est_min = val if val is not None and math.isfinite(val) and val > 0 else None
+            out["jobs"].append({"name": name.strip(), "est_min": est_min, "cmd": cmd.strip()})
         if ro and jsig is not None:
             try:
                 st2 = os.stat(jpath)

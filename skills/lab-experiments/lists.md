@@ -34,11 +34,13 @@ labmon worker rm <pool[:<id>]|host> <dir> <list>                           # Rem
 
 ```bash
 labmon queue new pool batch.txt --project P --par 2
-labmon queue add domain batch.txt --project P --line "train1 | python train.py # gpus=2 vram=24"
+labmon queue add domain batch.txt --project P --line "train1 | python train.py # gpus=2 vram=24 est_min=180"
 labmon queue ls domain --project P --jobs batch.txt
 labmon worker fit domain <dir> batch.txt --list --project P
 labmon queue par domain batch.txt 3 --project P
 ```
+
+上例 `est_min=180` 仅为示例，提交前按实际工作量估算，禁止照抄池上限。
 
 - 跨盘时用 `pool:<id>` 选盘。两种入口都自动联合该盘全部有权池，仅有一个池时后续可自动扩池。指定子集用 `domain --pools A,B`，至少两个同盘池。确保代码、数据、环境及状态目录在各池均可用，本机缓存用 `needs=` 准备。`gpus` 是单机卡数，`vram` 是每卡需求。`fit` 按待跑行列各池规格，不保证立即开跑。
 - 登记已有文件用 `labmon worker add pool <dir> batch.txt --project P`。重试沿用原入口。把空闲的普通清单转成联合清单用 `labmon worker add domain <dir> batch.txt --project P --pools A,B`。有认领或待核验结果时先完成收尾。`worker rm domain <dir> batch.txt --project P` 仅撤登记。
@@ -91,7 +93,7 @@ Query `project_root` and `public_root` via `labmon host list --json`. Reference 
 - **`Windows` hosts**: execute natively in PowerShell (do not switch to WSL2; override with `LABMON_WIN_SHELL=cmd`), referencing `$env:PY`. **PowerShell 5.1 lacks `&&`/`||`** — split steps with `after=`, wrap in Python, or write `; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`. Setting `PY=<dir>\python.exe` prepends sibling `Scripts` and `Library\bin` to `Path`.
 - **Single-container multi-GPU parallelism (TP / PP / FSDP / DeepSpeed / `device_map="auto"`)**:
   - Set `gpus=2`/`gpus=4` with accurate peak per-GPU `vram=` and total `cpus=`. The worker exports `LABMON_NGPUS` and `LABMON_MASTER_PORT` (respecting existing `MASTER_PORT`) and splits unset BLAS/OMP thread counts across GPUs (`$LABMON_CPUS` stays total).
-  - Recommended: `torchrun --nproc_per_node=$LABMON_NGPUS --master_port=$LABMON_MASTER_PORT train.py ...   # gpus=4 vram=30 cpus=16 est_min=120`.
+  - Recommended: `torchrun --nproc_per_node=$LABMON_NGPUS --master_port=$LABMON_MASTER_PORT train.py ...   # gpus=4 vram=30 cpus=16 est_min=120`（`120` 仅为示例，按真实工作量填写，禁照抄池上限）。
   - **Keep UUIDs for single- and multi-GPU runs**: the worker sets `CUDA_VISIBLE_DEVICES` to `GPU-<UUID>` values to prevent mismatch between `FASTEST_FIRST` and physical indices. When splitting into subprocesses, split by comma and pass each full UUID; inside a process inheriting the whole group, logical IDs are `0..N-1`.
   - **Frameworks requiring integer IDs** (e.g., some vLLM 0.8.x paths calling `int()`): inside the same container, verify via `nvidia-smi --query-gpu=index,uuid,pci.bus_id --format=csv` that NVML indices match CUDA `PCI_BUS_ID` order and UUIDs 1-to-1 before running `test -n "$LABMON_GPU_INDICES" && CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$LABMON_GPU_INDICES" python infer.py`. Never substitute if empty (CPU, MPS, MIG, or missing index) or unverified.
   - **Never run `deepspeed --include localhost:0,1`** (overrides UUID `CUDA_VISIBLE_DEVICES` and risks colliding on wrong GPUs); inherit `CUDA_VISIBLE_DEVICES` or use `torchrun`.
@@ -120,19 +122,25 @@ Every job must print `PROGRESS k/N` advancing with real steps inside its code (a
 
 ## Estimates: set by the session
 
-- `est_min` 按独占单卡的运行分钟数如实填写。worker 会参考历史调整预计时长。缺少 `est_min` 时不回填。
+- 任务行只认 `est_min=`（尾注 `#` 内），填正数分钟，可用小数；`est=`、`120m`、`2h`、`0` 等写法均无效。按独占单卡的完整运行分钟数估算，包括加载、训练、评测、检查点和收尾，不含排队时间。worker 会参考历史调整预计时长；缺少 `est_min` 时不回填。
+- **保守估时方法**：先查同项目、相近模型和工作量的成功实测。新模型、大数据集或多步流程没有可靠依据时，先排队试跑代表性样本，按总步数和实测速率推算，留足余量。无法可靠估算时保守估高，禁止按短时池上限倒填或卡线申报。
 - `vram=` 按单卡峰值如实填写。收到 `vram_high:` 后先核对后续阶段和同族历史，再下调未开跑同类变体的申报。联合清单还用它作为每卡准入下限，保留必要余量。
 - `ram=` 按实际需求填写，收到 `ram_high:` 后及时调低待跑行的申报。换用更大的模型时，显存需求和耗时仍在原量级才沿用原 `tag`，并按实际需求调高估值。OOM 后 worker 会调高该类任务的估值，排除代码问题后运行 `labmon queue retry`。
 - `cpus=`: follow `labmon worker status <host>` quota (not host `nproc`). Declare `cpus=` up front for multithreaded/DataLoader runs and read `$LABMON_CPUS` to prevent throttling. Prefer `$LABMON_ACCEL` (`cuda|mps|cpu`) for device selection. CPU-only jobs are capped and lowered in priority; never set `cpus=0`.
 
 ### 共有池单格时长
 
-`max_job_min` 是单格准入上限。运行中超过该时长不会因此被强杀。准入取声明的 `est_min` 与同项目内同族（同基础名）或同 `tag` 任务近期成功实测时长的最大值。
+`max_job_min` 是单格准入上限（等于上限放行，超过拦截；运行中超过该时长不会因此被强杀）。开放池直投也受限；单池借用代领沿用来源池上限；联合清单按实际执行池检查。准入取声明的 `est_min` 与同项目内同族（`base_name`，去掉末尾所有 `_-s`/`seed`/`rep` 加数字后缀，如 `x4_s146_seed0` → `x4`）或同 `tag` 任务最近 5 次有效成功实测时长的最大值。
 
-同一 `tag` 共享显存与时长准入历史，只给显存需求和耗时都同量级的任务共用。禁止给同一长任务换 `tag`、改名或故意低估 `est_min` 规避限时。若未开跑任务的真实 `est_min` 未超限，仅因与其他长任务混用粗粒度 `tag` 被其历史拦住，应按真实量级细分未开跑任务的 `tag`。同族历史仍计入准入。
+同一 `tag` 共享显存与时长准入历史，只给显存需求和耗时都同量级的任务共用。禁止给同一长任务低报 `est_min`、照抄池上限、改名、换 `tag`、假拆段或重置真实历史绕限。若未开跑任务的真实 `est_min` 未超限，仅因与其他长任务混用粗粒度 `tag` 被其历史拦住，应按真实量级细分未开跑任务的 `tag`。同族历史仍计入准入。
 
-- `job_time_unknown`：缺少 `est_min` 且无上述历史。补填 `est_min`，或改投不限时长的授权池。
-- `job_too_long`：拆短任务或改投能接收的其他授权池。确属不可拆分的长单步且无其他不限时长的授权池时，联系管理员。
+- **真可恢复短段 vs 假拆段**：按 epoch/step 真正拆成可独立完成、保存可恢复状态并退出的短段（各段单独排队、如实估时、用 `after=` 串联）合规；仅改名/拆清单、名义拆段但单次仍跑完长任务、或对每段虚报耗时均禁止。
+- **多池自动接单与阻塞/拒绝区分**：
+  - 联合清单按执行池逐行判断。某池显示 `job_too_long` 或 `job_time_unknown` 时，先查 `labmon worker fit domain <dir> <list> --list --project P`。其他允许池同时满足硬件与时长时，原行标本池跳过并由合规池自动认领（忙时等待资源即可），不要重投、复制清单或调低估时。
+  - 全部允许池均不合规时，已入队任务会标全局阻塞并触发 `job_limit:<清单>` 告警；需核对真实工作量、历史和允许池，缺依据则补真实 `est_min=`，确实超限则真拆短或改投能承接的授权池（不可拆且无合规池时联系管理员）。
+  - 提交时若返回 `409` 整批未提交，说明新行未入队（写前已在共享盘锁内核对实测历史，含退役主机记录）；修正后重新提交，不能干等。
+- `job_time_unknown`：缺少 `est_min=` 且无上述历史。补填真实 `est_min=`，或改投不限时长的授权池。
+- `job_too_long`：先核对是否有其他合规允许池自动承接；全部不合规时真拆短任务或改投能承接的其他授权池。确属不可拆分的长单步且无其他能承接的授权池时，联系管理员。
 
 ## Placement and concurrency
 

@@ -276,6 +276,14 @@ class BilingualGuideTest(SmallTest):
         self.assertIn("\n## Non-negotiable rules\n", body)
         self.assertNotIn("## 中文速查", body)
         self.assertLessEqual(len(body.encode()), 12_500)
+        for phrase in ("禁 SSH 绕队", "禁低报", "假拆段", "est_min=", "保守估高", "自动接单"):
+            self.assertIn(phrase, body)
+        lists = (base / "lists.md").read_text(encoding="utf-8")
+        for phrase in ("est_min=180", "`est=`", "`base_name`", "`409`", "假拆段"):
+            self.assertIn(phrase, lists)
+        alerts = (base / "alerts.md").read_text(encoding="utf-8")
+        for phrase in ("job_limit:<清单>", "共有池单格时长准入历史"):
+            self.assertIn(phrase, alerts)
         self.assertEqual(set(re.findall(r"\]\(([^#)]+\.md)(?:#[^)]+)?\)", body)), attachments)
         self.assertNotIn("```toml", body)
         self.assertEqual((base / "colab.md").read_text(encoding="utf-8").count("(unsafe) → Continue"), 1)

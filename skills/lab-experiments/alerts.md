@@ -12,6 +12,7 @@ When `labmon wait` exits with code 1, **re-attach `wait` with the exact same com
 
 - 无池能接或范围缩小，查 `labmon host list --project P` 与 `labmon queue ls domain --project P`。确认项目算力、池成员资格、共同项目目录和环境来源。旧版本请管理员升级共享盘程序与池内 worker。剩余池继续领，在跑任务按原机收尾。
 - 规格不足，运行 `labmon worker fit domain <dir> <list> --list --project P`，核对单机 `gpus` 和每卡 `vram`。离线、排空或规格未知时等状态恢复。不要靠提高 `par` 或复制任务解决。
+- `job_limit:<清单>`：已确认有任务暂无符合时长要求的执行池。先查原清单、`est_min=`、同项目同族及同 `tag` 近期成功实测，再用 `labmon worker fit domain <dir> <list> --list --project P` 核对各池。仅本池跳过且有其他合规池时继续等待，不要重投。全部受阻时按[共有池单格时长](lists.md#共有池单格时长)处理；若为提交 409 整批未提交，则须修正后重提。禁止低报、改名、换 `tag`、假拆段或清历史绕限。
 - 登记待确认，按原项目、清单与池范围重试原命令。若已登记但授权待确认，等同步后查一次列表。冻结或待核验先查 `queue log` 与产物，核实原执行机已收尾再重试。不要强收认领或改共享盘状态文件。
 
 ## 人工介入
@@ -52,7 +53,7 @@ labmon escalate resolve --project demo --key eval:scope
 - `failed:<job>`: inspect exit code and tail logs with `labmon status`:
   - **OOM kill**: the worker automatically raises the estimate for this class. Once you confirm it is not a code bug, run `labmon queue retry` without altering `vram=` or changing `tag`.
   - **Instant crash after renewal/container reset missing `$LABMON_CACHE`**: add `needs=` or idempotent rebuild at the start of the command per [lists.md](lists.md#where-files-go), then `queue retry`.
-  - **任务瘦身后仍被旧峰值拦住**。用 `labmon worker reset-hist <host|pool|all> --project <id> (--tag <tag> [--name <prefix>] | --name <prefix> | --all-tags)` 重置资源峰值与 OOM 下限。旧耗时也影响估时或截止准入时加 `--dur`。仅需重置整个项目时才用 `--all-tags`。两种重置都保留 `usage.jsonl`、历史曲线和公平份额。
+  - **任务瘦身后仍被旧峰值拦住**。用 `labmon worker reset-hist <host|pool|all> --project <id> (--tag <tag> [--name <prefix>] | --name <prefix> | --all-tags)` 重置资源峰值与 OOM 下限。旧耗时也影响估时或截止准入时加 `--dur`。`--dur` 会同时重置共有池单格时长准入历史，仅在真实工作量改变且旧实测失真时使用，禁止为绕过池上限而重置。仅需重置整个项目时才用 `--all-tags`。两种重置都保留 `usage.jsonl`、历史曲线和公平份额。
   - **Colab ephemeral failure**: check where outputs were written (Google Drive survives release; container local disk is wiped on teardown) and decide whether to sync back before releasing.
 - `cpu_low:<source>:<class>`: under-provisioned cores. Raise `cpus=` on queued jobs in this class and confirm code respects `$LABMON_CPUS`; if single-threaded is intended, setting `OMP_NUM_THREADS=1` suppresses the alert.
 - `cpu_high:<source>:<class>`: declared `cpus=` far exceeds usage. The worker converges automatically; to free cores immediately, lower `cpus=` on queued rows (no need to split train-then-CPU-summary rows).

@@ -45,7 +45,7 @@
   "killed": "Job {job} on {where} was terminated (exit code {code}).",
   "lane_at": "{prefix}Lane {number}{suffix}",
   "verify": "Job {job} in shared queue {queue} was interrupted on {where}. Its outcome is unknown. It won’t retry automatically. Check the output first. To retry, run {retry}",
-  "job_limit": "{queue}: jobs blocked by pool runtime limits: {count}. Check est_min and recent runtimes for similar jobs or jobs with the same tag. If short and long jobs share a tag, give queued jobs separate tags by runtime. If they exceed the limit, split them or choose a different pool.",
+  "job_limit": "{queue}: jobs blocked by pool runtime limits: {count}. Check est_min and recent runtimes for similar jobs or jobs with the same tag. Do not under-report est_min, rename jobs, or fake-split jobs to bypass limits. If short and long jobs share a tag, give queued jobs separate tags by runtime. If they exceed the limit, split them or choose a different pool.",
   "no_work": "No jobs have been running or queued since {at}. To continue, append the next batch to the existing queues. Check capacity first with labmon worker fit <host> <directory> <queue> --list --project {project}. Otherwise, no action is needed.",
   "batch_done": "The previous batch finished at {at}.",
   "write_names": "{count} jobs including {names}",

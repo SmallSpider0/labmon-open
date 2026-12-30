@@ -45,7 +45,7 @@
   "killed": "任务被终止（退出码 {code}）：{job}（{where}）",
   "lane_at": "{prefix}车道 {number}{suffix}",
   "verify": "共享清单 {queue} 的 {job} 上次中断、退出结果未知（{where}），不会自动重跑：先核对它的输出，要重跑执行 {retry}",
-  "job_limit": "{queue} 有 {count} 条任务暂无符合时长要求的执行池，请核实 est_min 与同 tag/同族近期实测历史。若仅因长短任务混用 tag 受阻，请按实际耗时为未开跑任务细分 tag。若确实超限，请拆短任务或调整目标池。",
+  "job_limit": "{queue} 有 {count} 条任务暂无符合时长要求的执行池，请核实 est_min 与同 tag/同族近期实测历史。禁止低报、改名或假拆段绕限。若仅因长短任务混用 tag 受阻，请按实际耗时为未开跑任务细分 tag。若确实超限，请拆短任务或调整目标池。",
   "no_work": "项目从 {at} 起没有活了：各车道跑空，也没有在等的任务。要接着跑就把下一批追加到各台的长期清单（先 labmon worker fit <主机> <目录> <清单> --list --project {project} 看能开几条车道）；确实做完了不用管",
   "batch_done": "上一批实验于 {at} 跑完",
   "write_names": "{names} 等 {count} 个任务",
