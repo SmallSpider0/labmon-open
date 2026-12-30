@@ -292,8 +292,8 @@
 <a id="c175"></a>
 ### 175. 部署判定、Traceback 提取、按需进程自诊与页面文本泄露检查
 
-- **唯一实现（全量）**：`tools/deploy.py`（`deploy`、`_update_remote`、`make_bundle`、`wait_new`、`business_check`）；`labmon/deploy.py`（`is_doc`、`is_worker`、`has_worker`、`is_page`、`log_text`、`tracebacks`、`apply`、`local_restart`、`_restart`、`_claim`、`planned_restart`、`status`、`diag`、`RUNNING`）；页面检查 `leak`（tests/pages/dom.js）
-- **口径**：**部署判定、Traceback 提取、按需进程自诊与页面文本泄露检查**：`labmon/deploy.py` 统一判定改动是否纯文档、是否需重启/拉起 worker/通知活跃会话/核对页面，并提取本次启动后 Traceback 与按需只读进程自诊 `diag`（仅内网管理员 `?diag=1`）；`business_check` 核对排期、本轮事件与日志增量；部署冒烟与页面单测共用 `leak` 拦截 `NaN`/`undefined`/`Infinity`。详见[部署文档](../deploy.md#部署)。
+- **唯一实现（全量）**：`tools/deploy.py`（`deploy`、`_update_remote`、`make_bundle`、`wait_new`、`business_check`）；`labmon/deploy.py`（`is_doc`、`is_worker`、`has_worker`、`is_page`、`log_text`、`last_start`、`tracebacks`、`crash_errors`、`apply`、`local_restart`、`_restart`、`_claim`、`planned_restart`、`status`、`diag`、`RUNNING`）；页面检查 `leak`（tests/pages/dom.js）
+- **口径**：**部署判定、Traceback 提取、按需进程自诊与页面文本泄露检查**：`labmon/deploy.py` 统一判定改动是否纯文档、是否需重启/拉起 worker/通知活跃会话/核对页面，并提取本次启动后的 Traceback 和运行错误类型计数，按需提供只读进程自诊 `diag`（仅内网管理员 `?diag=1`）；`business_check` 核对未受阻任务的排期、本轮事件与日志增量；部署冒烟与页面单测共用 `leak` 拦截 `NaN`/`undefined`/`Infinity`。详见[部署文档](../deploy.md#部署)。
 
 <a id="c199"></a>
 ### 199. HTTP 契约、静态哈希缓存、多级响应/ETag/304、Keep-Alive、gzip 与后台降频轮询

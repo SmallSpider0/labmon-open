@@ -241,8 +241,107 @@ class DeployTest(MediumTest):
         self.assertEqual(rc, 1, out)
         self.assertIn("推演近景和远景均为 0 块", "\n".join(out))
 
+    def test_blocked_project_queue(self):
+        from labmon.domain.user_view import _joint_row, _sched_rows
+        from labmon.overview import project_rows
+        from labmon.users import _enrich_waiting_row
+        lane = dict(project="p", root="/work", queue="q")
+        group = dict(id="p", groups=[dict(queued=1)])
+        sched = _sched_rows(dict(unique_queued=0), [dict(id="p", queued=1)])
+        paused = _sched_rows(sched, [dict(id="p", queued=1, paused=dict(hosts=None, until=None))])
+        joint = _joint_row(dict(joint="j", unfinished=1, run=0), {})
+        blocked = project_rows([dict(group, lanes=[joint])], {})
+        for reason, st, detail in (
+            ("全局暂停", {}, dict(sched=paused)),
+            ("清单暂停", dict(todo=[dict(lane, n=1, held="paused")]), {}),
+            ("无消费池", {}, dict(projects=blocked)),
+            ("规格不足", dict(todo=[dict(lane, n=1)], waiting=[
+                _enrich_waiting_row(dict(lane, name="a", code="nofit_gpu_count"))]), {}),
+            ("推演已说明阻塞", dict(todo=[dict(lane, n=1)], plan=dict(lanes=[dict(lane, stuck="放不下")])), {}),
+        ):
+            with self.subTest(reason=reason):
+                snap = dict(hosts=[dict(id="h", status=st)], sched=sched, projects=[group])
+                snap.update(detail)
+                self.assertEqual(DP._plan_problem(snap), "")
+                st["todo"] = [*st.get("todo", []), dict(lane, project="other", n=1)]
+                self.assertIn("0 块", DP._plan_problem(snap))
+
+    def test_pool_blocked_and_runnable_rows(self):
+        from labmon.pool import _rank_pool_items
+        lane = dict(project="p", root="/work", queue="q", joint="j", shared="pool")
+        for reason in ("model", "profile", "job_too_long"):
+            with self.subTest(reason=reason):
+                items, _ = _rank_pool_items([dict(lane, name="a", state="nofit", nofit_reason=reason)])
+                pool = dict(id="pool", queued=1, queue=dict(items=items))
+                todo = dict(lane, n=1)
+                snap = dict(pool=dict(unique_queued=1, pools=[pool]), hosts=[dict(id="h", status=dict(todo=[todo]))],
+                            projects=[dict(id="p", groups=[dict(queued=1)])])
+                self.assertEqual(DP._plan_problem(snap), "")
+                todo["n"] = 2
+                items.append(dict(lane, name="b", state="backlog"))
+                self.assertIn("0 块", DP._plan_problem(snap))
+
+    def test_shared_queue_requires_all_consumers_blocked(self):
+        lane = dict(project="p", root="/work", queue="q", shared="gpu")
+        summary = dict(host="pool:gpu", root="/work", queue="q", unfinished=1, run=0)
+        project = dict(id="p", lanes=[summary], groups=[dict(queued=1)])
+        paused = dict(id="a", status=dict(todo=[dict(lane, n=1, held="drain")]))
+        active = dict(id="b", status=dict(todo=[dict(lane, n=1)]))
+        snap = dict(projects=[project], hosts=[paused])
+        self.assertEqual(DP._plan_problem(snap), "")
+        for hosts in ([paused, active], [active, paused]):
+            snap["hosts"] = hosts
+            self.assertIn("0 块", DP._plan_problem(snap))
+        active["status"]["todo"][0]["held"] = "pause"
+        self.assertEqual(DP._plan_problem(snap), "")
+
+    def test_pause_is_scoped_to_host(self):
+        lane = dict(project="p", root="/work", queue="q", n=1)
+        sched = dict(projects=[dict(id="p", paused=dict(hosts=["a"], until=None), queued=1)])
+        snap = dict(sched=sched, hosts=[dict(id="a", status=dict(todo=[lane]))])
+        self.assertEqual(DP._plan_problem(snap), "")
+        snap["hosts"].append(dict(id="b", status=dict(todo=[lane], plan=dict(lanes=[]))))
+        self.assertIn("0 块", DP._plan_problem(snap))
+
+    def test_plain_todo_without_plan_in_admin_view(self):
+        from fixtures import isolated
+        from labmon import plan_view, users
+        isolated(self)
+        lane = dict(project="p", root="/work", queue="q")
+        st = dict(todo=[dict(lane, jobs=["a", "b"], held=None)], plan=dict(lanes=[]),
+                  running=[dict(lane, name="a")])
+        host = dict(id="h", status=st, worker_up=True)
+        counts = plan_view.QueueRows({"h": host}).counts({"h"}, set())
+        self.assertFalse(counts)
+        admin = users.Ident("boss", "admin", frozenset({"deploy"}), "token", "test")
+        snap = users.view(admin, dict(hosts=[host], projects=[dict(id="p", groups=[])], generated=100), lite=True)
+        todo = snap["hosts"][0]["status"]["todo"][0]
+        self.assertEqual(todo["n"], 2)
+        self.assertNotIn("jobs", todo)
+        self.assertIn("0 块", DP._plan_problem(snap))
+        for field in ("frozen", "verify", "claimed"):
+            with self.subTest(field=field):
+                todo[field] = ["b"]
+                self.assertEqual(DP._plan_problem(snap), "")
+                del todo[field]
+        todo["n"] = 1
+        self.assertEqual(DP._plan_problem(snap), "")
+        todo["queue"] = "other"
+        self.assertIn("0 块", DP._plan_problem(snap))
+
+    def test_group_counts_do_not_restore_unavailable_jobs(self):
+        lane = dict(project="p", root="/work", queue="q")
+        st = dict(todo=[dict(lane, n=3, verify=["b"], frozen=["c"], claimed=["a", "c"])],
+                  running=[dict(lane, name="a")])
+        project = dict(id="p", lanes=[dict(host="h", root="/work", queue="q", unfinished=3, run=1)],
+                       groups=[dict(queued=2)])
+        snap = dict(hosts=[dict(id="h", status=st)], projects=[project])
+        self.assertEqual(DP._plan_problem(snap), "")
+        st["todo"][0]["n"] += 1
+        self.assertIn("0 块", DP._plan_problem(snap))
+
     def test_aggregate_requires_scheduled_work(self):
-        from labmon.users import _lite_plan_todo
+        # 旧版总览直接保留原始聚合。
         for buckets, eta, expected in (([], None, 1), ([["p", "", 0, 0]], None, 1),
                                        ([["p", "", 0, 1]], None, 0), ([[1, 2]], None, 0), ([], 1000100, 0)):
             with self.subTest(buckets=buckets, eta=eta):
@@ -251,9 +350,46 @@ class DeployTest(MediumTest):
                 ag = dict(projects={"p": dict(total=2, eta=eta, overflow=0 if eta else 2)}, buckets=buckets)
                 st = r.hosts[0]["status"]
                 st["plan"] = dict(lanes=[dict(jobs=[dict(run=True, t1=r.t + 90)])], aggregate=ag)
-                _lite_plan_todo(st)
                 rc, out = r.run()
                 self.assertEqual(rc, expected, out)
+
+    def test_lite_far_projection(self):
+        from labmon import overview, users
+        from tests import fixtures
+        from tests.test_overview_far_agg import aggregate, publish
+        from tests.test_plan_view import T, entry
+
+        fixtures.isolated(self)
+        admin = users.Ident("boss", "admin", frozenset({"deploy"}), "token", "test")
+        for slot, eta, more in ((0, None, False), (1000, None, True), (None, T + 300, False),
+                                (None, T, False), (None, None, False)):
+            with self.subTest(slot=slot, eta=eta):
+                host = entry("node-a", 1, [])
+                host["status"]["plan_meta"]["input_versions"] = {"node-a": T}
+                buckets = [] if slot is None else [["proj", "", slot, 1]]
+                publish(host, aggregate(buckets, {"proj": eta}), skew=0)
+                occ = overview.occupancy([host], [], T, now=T)
+                raw = dict(hosts=[host], generated=T, projects=[dict(id="proj", groups=[])], occ=occ)
+                snap = users.view(admin, raw, lite=True)
+                self.assertNotIn("aggregate", snap["hosts"][0]["status"]["plan"])
+                self.assertEqual(snap["occ_plan_more"], more)
+                self.assertTrue(snap["occ_meta"]["node-a"]["far_agg"])
+                self.assertTrue(DP._has_queue(snap))
+                if slot == 0:
+                    row, = snap["occ"]["node-a"]
+                    self.assertEqual((row["st"], row["count"], row["t1"]), ("far", 1, T + 300))
+                    snap.pop("occ_meta")
+                if slot is not None or (eta or 0) > T:
+                    self.assertEqual(DP._plan_problem(snap), "")
+                else:
+                    self.assertIn("0 块", DP._plan_problem(snap))
+
+    def test_far_requires_future_interval(self):
+        for start, end in ((90, 100), (110, 110), (120, 110)):
+            with self.subTest(start=start, end=end):
+                row = dict(st="far", count=1, t0=start, t1=end)
+                snap = dict(generated=100, sched=dict(unique_queued=1), occ={"a": [row]})
+                self.assertIn("0 块", DP._plan_problem(snap))
 
     def test_empty_plan_blocks_success_actions_and_suggests_revert(self):
         r = self.rig(files=["labmon/overview.py"])
@@ -1642,6 +1778,74 @@ class LogTest(MediumTest):
 
     TB = ("[labmon] 11-09 10:00:01 全局页：采集出错\nTraceback (most recent call last):\n  File \"x.py\", line 1, in f\n    g()\n"
           "KeyError: 'hosts'\n")
+
+    def _status(self, started):
+        with mock.patch.dict(DP.D.RUNNING, started=started), mock.patch.object(DP.D, "busy", return_value={}), \
+                mock.patch.object(DP.D, "head", return_value="abc"):
+            return json.loads(json.dumps(DP.D.status()))
+
+    def test_remote_single_line_crash_delta(self):
+        prefix = "[labmon] 11-09 10:00:01 "
+        start = prefix + "服务启动：测试\n"
+        for name in ("NameError", "ImportError"):
+            line = prefix + f"Colab 池自动抢卡节拍异常：{name}('synthetic-detail')\n"
+            self.log.write_text(start + line)
+            before = self._status(10)
+            self.assertEqual(before["tracebacks"], [])
+            self.assertNotIn("synthetic-detail", json.dumps(before))
+            for restart in (False, True):
+                for new in (False, True):
+                    with self.subTest(name=name, restart=restart, new=new), \
+                            mock.patch.dict(DP.TARGET, url="https://board.invalid"), \
+                            mock.patch.object(DP, "http", return_value=(200, b'{"rows":[]}')):
+                        self.log.write_text(start + line + (start if restart else "") + (line if new else ""))
+                        status = self._status(101 if restart else 10)
+                        ok, msg = DP.business_check({}, dict(before=before), status, 100)
+                        self.assertEqual(ok, not new, msg)
+                        self.assertEqual(name in msg, new)
+                        self.assertNotIn("synthetic-detail", msg)
+                        self.assertEqual(status["crash_errors"].get(name, 0), int(not restart) + int(new))
+
+    def test_human_messages_in_records_and_logs(self):
+        from contextlib import redirect_stdout
+        from fixtures import isolated
+        from labmon import records, serve, users
+        isolated(self, primary=True)
+        text = "历史 NameError 已修复，请复核"
+        admin = users.Ident("boss", "admin", frozenset({"deploy"}), "token", "test")
+        with self.log.open("w") as f, redirect_stdout(f), mock.patch.object(serve.A, "unknown_project", return_value=None):
+            serve.Handler._api_admin_tell(mock.Mock(), "admin/tell", dict(project="p", msg=text), admin)
+        events = records.records(view="all", since=100)
+        self.assertTrue(any(e["kind"] == "admin_tell" and text in e["detail"] for e in events))
+        self.assertIn(text, self.log.read_text())
+        events += [dict(t=101, kind=kind, detail=text, msg=text) for kind in
+                   ("tell", "notify", "session_notify", "report", "report_triage",
+                    "project_maintenance", "maint", "queue_edit", "config", "project")]
+        prefix = "[labmon] 11-09 10:00:01 "
+        lines = ["定向提醒（管理员 → p）：请复核\n" + text, "命令行（管理员）：检查 " + text + "：退出码 0",
+                 "推送了（公告）：" + text, "推送失败（会话）：超时；消息：" + text, "借用 h：指令 add pause → " + text,
+                 "定向提醒（管理员 → p）：Traceback (most recent call last):\nImportError: 历史"]
+        messages = self.log.read_text() + "".join(prefix + line + "\n" for line in lines)
+        for remote in (False, True):
+            with self.subTest(remote=remote), mock.patch.object(DP, "remote", return_value=remote), \
+                    mock.patch.object(DP, "LOG", self.log), mock.patch.object(DP, "_new_records", return_value=events):
+                self.log.write_text(messages)
+                update = dict(off=0, before=dict(started=10, crash_errors={}))
+                ok, msg = DP.business_check({}, update, self._status(10), 100)
+                self.assertTrue(ok, msg)
+                with self.log.open("a") as f:
+                    f.write(prefix + "Colab 池自动抢卡节拍异常：NameError('x')\n")
+                ok, msg = DP.business_check({}, update, self._status(10), 100)
+                self.assertFalse(ok)
+                self.assertIn("NameError", msg)
+
+    def test_log_echo_preserves_runtime_errors(self):
+        prefix = "[labmon] 11-09 10:00:01 "
+        self.log.write_text(prefix + "推送失败（公告）：ImportError('x')；消息：NameError\n"
+                            + prefix + "定向提醒（管理员 → p）：历史服务启动：NameError\n"
+                            + prefix + "重跑已生效，审计写入失败，请核对服务日志补录（SyntaxError）{\"msg\":\"NameError\"}\n")
+        self.assertEqual(DP.D.last_start(self.log.read_text()), 0)
+        self.assertEqual(self._status(10)["crash_errors"], {"ImportError": 1, "SyntaxError": 1})
 
     def test_only_after_last_start(self):
         """没重启：只看最后一次「服务启动」之后的；之前的 Traceback 不算。"""

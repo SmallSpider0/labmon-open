@@ -1,6 +1,6 @@
 """部署（#164）：看板服务那份只放 main 的 checkout 收一个 git bundle、快进、按改动重启；本机部署脚本 tools/deploy.py 与服务端共用这里的判断。
 
-- 哪些改动不用重启（is_doc）、服务日志里一次启动以来的 Traceback（log_text、tracebacks）：脚本的本机模式读本机日志，
+- 哪些改动不用重启（is_doc）、服务日志里一次启动以来的异常（log_text、tracebacks、crash_errors）：脚本的本机模式读本机日志，
   远端模式经 GET /api/admin/deploy 读服务端算好的，同一份判断。
 - POST /api/admin/deploy {"bundle": base64}（serve.Handler 调 apply）：管理员的 deploy 作用域、只在内网入口（serve.ROUTES）。
   checkout 要在 main、没有未提交的改动；平台操作在做、另一次部署在做时拒绝；bundle 校验后 git fetch，不是快进的拒绝，再 merge --ff-only。
@@ -16,11 +16,13 @@ import ctypes
 import gc
 import heapq
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 from types import FrameType
 from typing import Callable, Iterator, Sequence, cast
@@ -171,6 +173,39 @@ def mark_start() -> None:
 
 
 # ---------- 服务日志 ----------
+_LOG_PREFIX = re.compile(r"^\[labmon\] (?:\d\d-\d\d \d\d:\d\d:\d\d )?", re.M)
+_START = re.compile(_LOG_PREFIX.pattern + r"服务启动：.*\n?", re.M)
+_CRASH = re.compile(r"\b(?:NameError|UnboundLocalError|ImportError|ModuleNotFoundError|SyntaxError|IndentationError|TabError)\b", re.ASCII)
+_ECHO = re.compile(
+    r"(?:定向提醒|命令行|部署通知|队列 API|推送了)（|(?:公告|会话消息|项目|账号|队列登记|调度|算力池|平台登记|平台纳管|外部主机)："
+    r"|问题报告(?:处置|自动推进)：|(?:借用|续租|抢卡) \S+：指令 .*? → |(?:lan|public) \S+ \"(?:GET|POST) "
+)
+
+
+def last_start(text: str) -> int:
+    """只认服务日志的启动记录头，提醒正文也可能引用启动日志。"""
+    return max((m.end() for m in _START.finditer(text)), default=0)
+
+
+def _runtime_lines(text: str) -> Iterator[str]:
+    """人工正文可能有换行。按 service.log 的记录头切分，推送失败只保留失败原因。"""
+    raw, *records = _LOG_PREFIX.split(text)
+    for record in [*raw.splitlines(), *records]:
+        if record.startswith("推送失败（"):
+            record = record.partition("；消息：")[0]
+        elif record.startswith("重跑已生效，审计写入失败"):
+            record = record.partition("{")[0]
+        if not _ECHO.match(record):
+            yield from record.splitlines()
+
+
+def crash_errors(text: str) -> Counter[str]:
+    """日志或事件中只统计固定异常类型，不返回异常参数、消息或命令。"""
+    if not _CRASH.search(text):
+        return Counter()
+    return Counter(name for line in _runtime_lines(text) for name in _CRASH.findall(line))
+
+
 def log_text(off: int | None, log: Path | None = None) -> str:
     """服务日志：off 给了就是那个位置之后的（重启前记下的长度；文件变短说明轮转过，连 .1 一起）；
     没给就是最后一次「服务启动」那一行之后的。log 缺省 service.LOG。"""
@@ -181,13 +216,14 @@ def log_text(off: int | None, log: Path | None = None) -> str:
         text = old[off:] + cur if len(cur) < off else cur[off:]
         return text.decode(errors="replace")
     text = (old + cur).decode(errors="replace")
-    i = text.rfind("服务启动：")
-    return text if i < 0 else text[i:].partition("\n")[2]
+    return text[last_start(text):]
 
 
 def tracebacks(text: str) -> list[str]:
     """日志里每个 Traceback 的异常那一行。"""
-    lines, out = text.splitlines(), []
+    if "Traceback" not in text:
+        return []
+    lines, out = list(_runtime_lines(text)), []
     for i, line in enumerate(lines):
         if "Traceback (most recent call last)" not in line:
             continue
@@ -240,8 +276,9 @@ def busy() -> dict:
 
 
 def status() -> dict:
-    """GET /api/admin/deploy：在跑的代码、checkout 现在的提交、启动时刻、正在做的平台操作、这次启动以来日志里的 Traceback。"""
-    return {**RUNNING, "head": head(), "busy": busy(), "tracebacks": tracebacks(log_text(None))}
+    """GET /api/admin/deploy：代码、启动时刻、平台操作和本次启动以来的日志摘要。"""
+    text = log_text(None)
+    return {**RUNNING, "head": head(), "busy": busy(), "tracebacks": tracebacks(text), "crash_errors": crash_errors(text)}
 
 
 # ---------- 按需进程自诊（#536，只读、零副作用）与 Linux glibc 低频内存回收（#884） ----------

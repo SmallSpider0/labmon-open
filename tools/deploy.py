@@ -7,7 +7,7 @@
 - 本机模式（看板服务就在这台，搬家前）：pull 主 checkout 本身，launchctl / systemctl 重启，读本机日志。
 - 远端模式（--to，或 ~/.config/labmon/deploy.toml 里写了 url，可选 ca；#164）：看板服务在常驻机上。确认本地 main 与 origin/main 一致，
   按服务端 checkout 现在的提交打增量 git bundle，经 POST /api/admin/deploy 传过去（服务端快进、要重启的自己等平台操作做完再重启），
-  等 GET /api/me 报出新提交；拉起 worker 经 POST /api/worker/start；平台操作与日志 Traceback 读 GET /api/admin/deploy。
+  等 GET /api/me 报出新提交；拉起 worker 经 POST /api/worker/start；平台操作与日志摘要读 GET /api/admin/deploy。
 环境里有测试用的 LABMON_STATE、LABMON_HOSTS、LABMON_LAN 时不动手（TEST_ENV）：平台操作在不在做按状态目录判断，不能被带偏。
 看板要登录（#160）：带部署令牌（deploy 作用域，管理员的；环境变量 LABMON_TOKEN 优先，否则 TOKEN_FILE），没有令牌、看板不认它时不动手。
 1. 平台操作在做就每 15 秒再看，最多等 --wait 分钟（缺省 30），等不到就停、不更新；
@@ -18,7 +18,7 @@
 5. 改了 worker（labmon_worker.py 或 labmon/worker/）的，各台没 stop 过、连得上的主机拉起 worker，再采集；
    第 4、5 步的最后一次采集后，快照不晚于采集请求、拉起成了的主机状态不晚于拉起的（新 worker 还没写出第一份状态），
    每 SETTLE_POLL_S 秒再采一次，最多等 SETTLE_S 秒（#70），等不到照样往下核对、由核对报没过；
-7. 核对：没有进行中的平台操作；本轮服务日志和事件无新异常，有排队任务时能看到未来排期；
+7. 核对：没有进行中的平台操作；本轮服务日志和事件无新异常，有未受阻的排队任务时能看到未来排期；
    各主机 worker 在写状态（worker_up、age 不超过 AGE_OK 秒，拉起过的状态晚于拉起时刻）；
    看板上的工作台与项目页下载下来，在 node 里用 tests/pages 的桩按路由渲染，不报错、不漏 NaN/undefined（tests/pages/smoke.js）。
 第 6 步（核对 HTML 文档）与改了页面时在内置浏览器里核对改动、关掉本任务开的标签仍由人做，结论里点名。
@@ -42,7 +42,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
 from email.utils import parsedate_to_datetime
 from http.client import IncompleteRead
 from pathlib import Path
@@ -66,8 +66,9 @@ import tomllib  # noqa: E402
 from labmon import caps as CP  # noqa: E402
 from labmon import client, config, service, state  # noqa: E402
 from labmon.http_contract import MAX_LIMIT  # noqa: E402
-from labmon.records import REPORT_STALE_S, REPORT_TRIAGE_GRACE_S  # noqa: E402
+from labmon.records import NOTIFY_KINDS, REPORT_STALE_S, REPORT_TRIAGE_GRACE_S  # noqa: E402
 from labmon import deploy as D  # noqa: E402
+from labmon.worker import plan_view as protocol, pure as WP  # noqa: E402
 
 ARTIFACTS = {"docs/workflow.html": "流程总览", "docs/intro.html": "项目介绍页"}      # 改了要核对 HTML 文档（AGENTS.md 的这两节有链接）
 POLL_S = 15            # 等平台操作做完时多久看一次
@@ -473,7 +474,7 @@ def clock() -> float:
 
 
 def server_status() -> dict | None:
-    """GET /api/admin/deploy（在跑的提交 commit、checkout 的 head、started、busy、tracebacks）；读不到是 None。"""
+    """GET /api/admin/deploy（在跑的提交、checkout、启动时刻、平台操作和日志摘要）；读不到是 None。"""
     code, body = http("GET", "/api/admin/deploy")
     try:
         return json.loads(body) if code == 200 else None
@@ -653,12 +654,119 @@ def host_check(snap: dict, started: dict) -> tuple[bool, str]:
     return good, "；".join(parts) or "没有主机"
 
 
+def _lane_key(row: dict, host=None) -> tuple:
+    project, path, _ = protocol.row_key(row, row)
+    # 联合清单可能投影到多个池，普通清单的相同路径则可能在不同主机上。
+    if row.get("joint"):
+        return project, "joint", row["joint"]
+    hid = host or row.get("host")
+    pool = row.get("shared") or WP.pool_id_of(hid)
+    return project, ("pool", pool) if pool else ("host", hid), path
+
+
+def _blocked(row: dict) -> bool:
+    from labmon import users
+    from labmon.pool import _WAIT_BLOCKED_STATES
+    state = row.get("state") or WP.wait_state(row)
+    return bool(row.get("held") or row.get("stuck") or row.get("nofit_reason") or row.get("stale")
+                or users.job_is_hold(row) or state in _WAIT_BLOCKED_STATES or state in WP.JOB_LIMIT_CODES)
+
+
+class _QueueLane:
+    """同一清单在项目、消费机和池中的投影。计数取最大值，具名任务只记一次。"""
+
+    def __init__(self):
+        self.pending = 0
+        self.blocked = False
+        self.consumer_blocks = {}
+        self.waiting = {}
+        self.pool_rows = {}
+
+    def observe(self, row, *, pool=False, paused=False):
+        rows = self.pool_rows if pool else self.waiting
+        name = row.get("name")
+        # 多个消费位置中有一个能跑就应有排期。
+        rows[name] = rows.get(name, True) and (paused or _blocked(row))
+
+    def counts(self):
+        # 池视图已合并各消费机的能力判定，优先于单机的等待原因。
+        rows = self.waiting | self.pool_rows
+        n = max(self.pending, len(rows))
+        blocked = self.blocked or (self.consumer_blocks and all(self.consumer_blocks.values()))
+        return n, 0 if blocked else n - sum(rows.values())
+
+
+def _host_queue(lanes, host, paused):
+    hid, st = host.get("id"), host.get("status") or {}
+    for row in (st.get("plan") or {}).get("lanes") or ():
+        if row.get("stuck"):
+            lanes[_lane_key(row, hid)].consumer_blocks[hid] = True
+    # 轻量 todo.n 含在跑行。冻结、待核验和认领可能重叠，按名字合并，避免被分组数重新计入。
+    running = {protocol.row_key(j, j) for j in st.get("running") or ()}
+    active = Counter(key[:2] for key in running)
+    unavailable = defaultdict(set)
+    for project, path, name in set(protocol.unavailable_rows(st)) - running:
+        unavailable[project, path].add(name)
+    for row in st.get("todo") or ():
+        key = _lane_key(row, hid)
+        lane = lanes[key]
+        path = protocol.row_key(row, row)[:2]
+        n = row.get("n", len(row.get("jobs") or ())) - active[path]
+        lane.pending = max(lane.pending, n)
+        lane.consumer_blocks.setdefault(hid, bool(row.get("held") or paused(row, hid)))
+        lane.waiting.update(dict.fromkeys(unavailable[path], True))
+    for row in st.get("waiting") or ():
+        lane = lanes[_lane_key(row, hid)]
+        if row.get("name"):
+            lane.observe(row, paused=lane.consumer_blocks.get(hid) or paused(row, hid))
+        elif row.get("held"):
+            lane.consumer_blocks[hid] = True
+
+
 def _has_queue(snap: dict) -> bool:
+    """没有未来排期时，先逐清单核对，摘要中尚未解释的排队数仍需排期。"""
+    from labmon import overview
     sched, pool = snap.get("sched") or {}, snap.get("pool") or {}
-    return (any((section.get("unique_queued") or 0) > 0 for section in (sched, pool))
-            or any((p.get("queued") or 0) > 0 for p in sched.get("projects") or ())
-            or any((p.get("queued") or 0) > 0 for p in pool.get("pools") or ())
-            or any((g.get("queued") or 0) > 0 for p in snap.get("projects") or () for g in p.get("groups") or ()))
+    hosts = [h for h in snap.get("hosts") or () if config.host_online(h) and not h.get("stopped")]
+    pauses = overview._pause_index(hosts, sched_data=sched)
+    global_paused = pauses[0]
+    lanes = defaultdict(_QueueLane)
+    grouped = Counter()
+
+    def paused(row, hid):
+        return overview._is_lane_indefinitely_paused(row.get("project"), hid, row.get("shared"),
+                                                     row.get("root"), row.get("queue"), hosts, *pauses)
+
+    for project in snap.get("projects") or ():
+        pid = project.get("id")
+        grouped[pid] = sum(g.get("queued") or 0 for g in project.get("groups") or ())
+        for row in project.get("lanes") or ():
+            if row.get("returned") or row.get("stale"):
+                continue
+            row = dict(row, project=pid)
+            lane = lanes[_lane_key(row)]
+            lane.blocked = row.get("joint_state") == "blocked" or row.get("no_consumer_confirmed") or paused(row, row.get("host"))
+            lane.pending = max(lane.pending, (row.get("unfinished") or 0) - (row.get("run") or 0))
+    for host in hosts:
+        _host_queue(lanes, host, paused)
+    for p in pool.get("pools") or ():
+        for row in (p.get("queue") or {}).get("items") or ():
+            lanes[_lane_key(row)].observe(row, pool=True, paused=paused(row, row.get("host")))
+
+    explained = Counter()
+    for (pid, _, _), lane in lanes.items():
+        n, runnable = lane.counts()
+        if runnable and pid not in global_paused:
+            return True
+        explained[pid] += n
+    for project in sched.get("projects") or ():
+        pid = project.get("id")
+        grouped[pid] = max(grouped[pid], project.get("queued") or 0)
+    if any(n > explained[pid] and pid not in global_paused for pid, n in grouped.items()):
+        return True
+    total = sum((explained | grouped).values())
+    return (any((section.get("unique_queued") or 0) > total for section in (sched, pool))
+            or any((p.get("queued") or 0) > total for p in pool.get("pools") or ()))
 
 
 def _has_tail(host: dict) -> bool:
@@ -673,20 +781,22 @@ def _has_tail(host: dict) -> bool:
 
 def _plan_problem(snap: dict) -> str:
     # 轻量总览的车道只留在跑任务。按时间线看未来块，不能把空车道或运行块算成推演。
-    if not _has_queue(snap):
-        return ""
     generated = snap.get("generated") or 0
-    if snap.get("occ_plan_more") and (snap.get("occ_plan_end") or 0) > generated:
-        return ""
-    if any(row.get("st") == "plan" and (row.get("t1") or 0) > max(generated, row.get("t0") or 0)
+    if any(row.get("st") in ("plan", "far") and (row.get("t1") or 0) > max(generated, row.get("t0") or 0)
            for rows in (snap.get("occ") or {}).values() for row in rows):
         return ""
+    # 窗口外的块和只有项目 ETA 的远景都可能不在首屏。空聚合也有 far_agg，须核对终点。
+    if (snap.get("occ_plan_end") or 0) > generated:
+        if snap.get("occ_plan_more") or any(isinstance(meta, dict) and meta.get("far_agg")
+                                            for meta in (snap.get("occ_meta") or {}).values()):
+            return ""
     if any(_has_tail(h) for h in snap.get("hosts") or ()):
         return ""
-    return "有排队任务，推演近景和远景均为 0 块"
+    return "有排队任务，推演近景和远景均为 0 块" if _has_queue(snap) else ""
 
 
-_CRASH = re.compile(r"\b(?:NameError|UnboundLocalError|ImportError|ModuleNotFoundError|SyntaxError|IndentationError|TabError)\b", re.ASCII)
+_HUMAN_EVENTS = frozenset((*NOTIFY_KINDS, "admin_tell", "tell", "report", "report_triage", "maint",
+                           "project_maintenance", "config", "project", "account", "queue_edit", "override", "kill"))
 HOLD_BURST = 3
 HOLD_WINDOW_S = 60
 
@@ -722,28 +832,34 @@ def _record_problems(deploy_ts: float, crashes: set[str]) -> list[str]:
         kind = row.get("kind")
         if kind == "reconcile_hold":
             holds.append(row["t"])
-        # 人工报告、回执和会话消息可能引用历史异常。
-        if kind not in ("report", "report_triage", "notify", "session_notify", "tell"):
-            for field in ("msg", "detail", "error"):
-                crashes.update(_CRASH.findall(str(row.get(field) or "")))
+        if kind in _HUMAN_EVENTS:
+            continue
+        for field in ("msg", "detail", "error"):
+            crashes.update(D.crash_errors(str(row.get(field) or "")))
     holds.sort()
     if any(t - holds[i] <= HOLD_WINDOW_S for i, t in enumerate(holds[HOLD_BURST - 1:])):
         return [f"{HOLD_WINDOW_S} 秒内新增至少 {HOLD_BURST} 次 reconcile_hold"]
     return []
 
 
-def _log_delta(update: dict, status: dict | None) -> tuple[list[str], str]:
+def _log_delta(update: dict, status: dict | None) -> tuple[int, set[str]]:
     if not remote():
         text = D.log_text(update["off"], LOG)
-        return D.tracebacks(text), text
+        return len(D.tracebacks(text)), set(D.crash_errors(text))
     if status is None:
-        return [], ""
-    traces = status.get("tracebacks") or []
+        return 0, set()
+    traces = Counter(status.get("tracebacks") or [])
     before = update["before"]
-    if status.get("started") == before.get("started"):
+    same = status.get("started") == before.get("started")
+    if same:
         # 同一进程返回启动以来的全部摘要。按次数扣减，保留本轮再次发生的同名异常。
-        traces = list((Counter(traces) - Counter(before.get("tracebacks") or [])).elements())
-    return traces, "\n".join(traces)
+        traces -= Counter(before.get("tracebacks") or [])
+    # 旧服务只给 Traceback。所有看板升级后可删。
+    if "crash_errors" not in status or same and "crash_errors" not in before:
+        return traces.total(), set(D.crash_errors("\n".join(traces)))
+    errors = Counter(status["crash_errors"]) - Counter(before["crash_errors"] if same else {})
+    # 远端返回的键也只允许输出已知异常类型。
+    return traces.total(), set(D.crash_errors("\n".join(errors)))
 
 
 def business_check(snap: dict | None, update: dict, status: dict | None, deploy_ts: float) -> tuple[bool, str]:
@@ -751,12 +867,11 @@ def business_check(snap: dict | None, update: dict, status: dict | None, deploy_
     problems = []
     crashes = set()
     try:
-        traces, text = _log_delta(update, status)
+        traces, crashes = _log_delta(update, status)
         if remote() and status is None:
             problems.append("读不到服务端的部署状态，日志没核对")
         if traces:
-            problems.append(f"新增 {len(traces)} 个 Traceback")
-        crashes.update(_CRASH.findall(text))
+            problems.append(f"新增 {traces} 个 Traceback")
         if snap is None:
             problems.append("没有总览，无法核对推演")
         elif problem := _plan_problem(snap):
@@ -887,7 +1002,7 @@ def wait_up(off: int) -> bool:
     """本机：重启后日志里出现新的「服务启动」、/api/me 答得上。"""
     t0 = _now()
     while _now() - t0 < UP_S:
-        if "服务启动：" in D.log_text(off, LOG) and http("GET", "/api/me", timeout=5)[0] == 200:
+        if D.last_start(D.log_text(off, LOG)) and http("GET", "/api/me", timeout=5)[0] == 200:
             return True
         _sleep(2)
     return False
