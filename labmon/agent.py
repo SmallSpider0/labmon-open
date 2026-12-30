@@ -254,6 +254,23 @@ def issue_token(hid: str, by: str, *, rotate: bool = False, t: float | None = No
 EPHEMERAL_TOKEN_TTL_S = 25 * 3600  # 临时 Agent 令牌硬过期上限（24h 运行上限 + 1h 收尾缓冲，释放即提前吊销）
 
 
+def handoff_available(tokens, hid, project, iid, op, now, *, before=None):
+    """首次恢复要求无有效凭据。重探只可接替原交接签给同一实例的令牌。"""
+    for token in tokens.values():
+        if token.get("host_id") != hid:
+            continue
+        expires = token.get("expires_at")
+        if type(expires) in (int, float) and 0 < expires < now:
+            continue
+        if not op or token.get("kind") != "ephemeral" or token.get("handoff_op") != op:
+            return False
+        if token.get("instance_id") != iid or token.get("project") != project:
+            return False
+        if before is not None and token["handoff_generation"] >= before:
+            return False
+    return True
+
+
 def issue_ephemeral_token(
     hid: str,
     *,
@@ -261,6 +278,7 @@ def issue_ephemeral_token(
     instance_id: str,
     by: str,
     ttl_s: float = EPHEMERAL_TOKEN_TTL_S,
+    handoff: tuple[str, int] | None = None,
     t: float | None = None,
 ) -> tuple[str, dict]:
     """为临时 Colab Agent 实例颁发绑定 (host_id, instance_id, project) 的受限临时 Agent 令牌（仅存 SHA-256 哈希）。"""
@@ -287,14 +305,19 @@ def issue_ephemeral_token(
     }
     with _edit_tokens() as d:
         _check_not_prepared(d, hid)
+        if handoff:
+            op, generation = handoff
+            if not handoff_available(d["tokens"], hid, project, instance_id, op, t, before=generation):
+                raise U.Denied(409, "实例已有其他有效凭据")
+            rec.update(handoff_op=op, handoff_generation=generation)
         keep = {}
         for k, v in d["tokens"].items():
             if not (isinstance(v, dict) and v.get("host_id") == hid):
                 keep[k] = v
                 continue
-            # 点 7（P1-V04）：同一 (host_id, instance_id) 重投签发短寿命令牌时，保留全部既有未过期同实例有效令牌绝不淘汰首枚令牌；实例释放/换新 instance_id 时统一吊销
+            # 普通重投保留同实例有效令牌。重探已证实原进程退出，在同一把锁下替换旧交接令牌。
             if (
-                v.get("kind") == "ephemeral"
+                not handoff and v.get("kind") == "ephemeral"
                 and str(v.get("instance_id") or "") == str(instance_id)
                 and float(v.get("expires_at") or 0) > t
             ):

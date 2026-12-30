@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
 import os
 import re
@@ -20,6 +21,14 @@ from .colab_vm_isolation import (
 
 VERSION = 1
 PUBLIC_PROTOCOL = 1
+RECOVERY_PROTOCOL = 1
+RECOVERY_KEYS = (*DRIVE_KEYS, "host_id", "session_name", "endpoint", "project", "submitted_by", "execution_gen", "reset_gen")
+RECOVERY_REQUEST = (*RECOVERY_KEYS, "recovery_op_id", "generation")
+
+
+def recovery_protected(*records):
+    """任一记录仍在恢复或要求保卡时，禁止释卡。"""
+    return any(record.get("recovery") or record.get("recovery_keep") for record in records)
 
 
 @contextlib.contextmanager
@@ -183,10 +192,28 @@ def _vm_compute_state(vm, reader, status):
         groups=[job for slot in slots for job in slot.get("stop_groups", ())])
 
 
-def inspect_attempt(state):
+def _gpu_observed(status):
+    info = status.get("info", {})
+    return (not isinstance(info, dict) or info.get("gpus") or status.get("gpu_procs")
+            or any(job.get("gpus") for job in status.get("running", ())))
+
+
+def _attempt_status(state, reader, require_empty):
+    """单槽恢复须排空队列。曾观测到的 GPU 分配不能被后续空快照抹掉。"""
+    import labmon_agent as agent
+    status = reader._read_status_local()
+    valid = agent._valid_slot_status(status)
+    if valid and state.get("is_cpu_only") is True and _gpu_observed(status):
+        state["gpu_used"] = True
+    if require_empty and (not valid or status.get("running") or status.get("waiting")):
+        raise ValueError("执行队列未排空")
+    return status
+
+
+def inspect_attempt(state, *, require_empty=False):
     import labmon_agent as agent
     reader = _reader(state)
-    status = reader._read_status_local()
+    status = _attempt_status(state, reader, require_empty)
     cleaned = state.get("cleaned")
     shared = state.get("shared")
     terminal = cleaned or state.get("drain_confirmed") or agent._terminal_usage(Path(reader._host_dir()) / "usage.jsonl", state)
@@ -258,7 +285,7 @@ def decide_release(state, evidence, *, now_mono, immediate=False):
     for key in ("guard_reason", "rescue_started", "delivery_expired", "takeover_until", "progress_until", "progress_action", "drive_error"):
         state.pop(key, None)
     # 计算结束不代表已清理，只有供给端持许可终检时才可认领。
-    return immediate and evidence[1] in ("confirmed", "not_required")
+    return not recovery_protected(state) and immediate and evidence[1] in ("confirmed", "not_required")
 
 
 def control_age(state, now):
@@ -274,7 +301,7 @@ def claim_release(root, expected, *, now_mono, inspect=inspect_attempt, immediat
             return False
         if offline_s is not None and control_age(state, now_mono) < offline_s:
             return False
-        ready = immediate and not state.get("rescue_owner")
+        ready = immediate and not state.get("rescue_owner") and not recovery_protected(state)
         changed = False
         for slot in guard_slots(state):
             before = dict(slot, stop_groups=list(slot.get("stop_groups", []))) if "stop_groups" in slot else slot.copy()
@@ -345,6 +372,7 @@ def _check_runtime_limit(root, now):
     # 与接单、清理共用文件锁。停止命令返回前不允许更换实例或绑定下一租约。
     with locked(root):
         vm = read_guard_state(root)
+        # 探测未通过时旧任务可能仍在运行。保卡只拦整机释放，计算截止照常生效。
         if vm.get("release_claimed"):
             return
         for slot in guard_slots(vm):
@@ -616,7 +644,7 @@ def guarded_class(base, root):
                 vm = state
                 aid = p.get("attempt_id")
                 if op == "pool_lease_reset":
-                    if vm.get("rescue_owner") and p.get("release"):
+                    if (recovery_protected(vm) or vm.get("rescue_owner")) and p.get("release"):
                         return {"ok": False, "rc": 2, "error": "实例保留未确认结果，禁止释卡"}
                     state = guard_slot(vm, aid)
                     old = self._active_slots.get(aid) or self._completed_slots.get(aid) or self._last_lease_identity or {}
@@ -643,6 +671,8 @@ def guarded_class(base, root):
                         publish_guard_state(root, vm)
                         return ack
                     if op == "pool_lease_start":
+                        vm.pop("recovery_keep", None)
+                        vm.pop("recovery", None)
                         bind = _append_slot if p.get("append_slot") else _bind
                         bind(vm, dict(p, ckpt_dir=os.path.join(self._safe_lease_dir(aid), "ckpt")), self._mono())
                     else:
@@ -654,6 +684,18 @@ def guarded_class(base, root):
                             state["autonomous_timeout"] = True
                     publish_guard_state(root, vm)
                 return ack
+
+        def _prepare_workspace(self, slot, *, cold=False):
+            path = super()._prepare_workspace(slot, cold=cold)
+            if slot.get("workspace_id"):
+                with locked(root):
+                    vm = read_guard_state(root)
+                    current = guard_slot(vm, slot["attempt_id"])
+                    if current.get("attempt_id") != slot["attempt_id"] or vm.get("release_claimed"):
+                        raise ValueError("登记工作区时租约已变化")
+                    current["workspace_id"] = slot["workspace_id"]
+                    publish_guard_state(root, vm)
+            return path
 
         def _register_lease_queue(self, aid, *args):
             with locked(root):
@@ -757,6 +799,7 @@ def guarded_class(base, root):
             with self._lease_cv, locked(root):
                 meta = super()._build_ephemeral_meta()
                 pl = meta["pool_lease"]
+                pl["recovery_protocol"] = RECOVERY_PROTOCOL
                 vm = read_guard_state(root)
                 changed = False
                 disk = disk_block(root) if vm.get("isolation_protocol") else None
@@ -874,7 +917,7 @@ def start(root, bundle, payload):
         runpy.run_path(bundle)["extract_bundle"](bundle, payload["worker_home"])
         now = time.monotonic()
         state = {k: payload[k] for k in ("instance_id", "vm_launch_op_id", "host_id", "worker_home", "idle_release_s")}
-        state.update(board_seen=now, guard_version=VERSION)
+        state.update(board_seen=now, guard_version=VERSION, accel=payload.get("accel"), high_mem=payload.get("high_mem"))
         _bind(state, payload, now)
         publish_guard_state(root, state)
         env = {k: os.environ[k] for k in ("PATH", "HOME", "TBE_RUNTIME_ADDR", "LANG") if k in os.environ}
@@ -889,6 +932,187 @@ def start(root, bundle, payload):
     raise ValueError("看门狗未就绪")
 
 
+def _live_guard(root, state):
+    import fcntl
+    with (root / "guard.pid").open(encoding="utf-8") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return int(handle.read()) == state["guard_pid"]
+    return False
+
+
+def _recovery_matches(state, request):
+    keys = ("instance_id", "host_id", "attempt_id", "lease_id", "job_id", "vm_launch_op_id",
+            "project", "submitted_by", "execution_gen")
+    return (not any(state.get(k) for k in ("shared", "slot_states", "release_claimed", "prepare"))
+            and request["reset_gen"] == request["lease_gen"] == request["execution_gen"]+1
+            and state["lease_gen"] in (request["execution_gen"], request["reset_gen"])
+            and all(state.get(k) and state[k] == request[k] and type(state[k]) is type(request[k]) for k in keys))
+
+
+def _recovery_compute(state):
+    import labmon_agent as agent
+    compute, result = inspect_attempt(state, require_empty=True)
+    terminal = bool(state.get("terminal") or state.get("drain_confirmed"))
+    # 只认冷启时的物理档位和本代绑定，恢复请求不能自报免检。
+    cpu = state.get("accel") == "CPU" and state.get("is_cpu_only") is True and not state.get("gpu_used")
+    if not terminal or compute != "ended" or (not cpu and not agent._check_vram_zero()[0]):
+        raise ValueError("尚未证实任务退出或显存排空")
+    return compute, result
+
+
+def _recovery_evidence(root, state, request):
+    if not _recovery_matches(state, request):
+        raise ValueError("原租约已变更")
+    used = state.get("gpu_used")
+    try:
+        compute, result = _recovery_compute(state)
+    except (OSError, ValueError):
+        # 探测、接管或结算复核失败时，只补记已发现的用卡证据。
+        if not used and state.get("gpu_used"):
+            publish_guard_state(root, dict(read_guard_state(root), gpu_used=True))
+        raise
+    decide_release(state, (compute, result), now_mono=time.monotonic())
+    proof = {k: request[k] for k in RECOVERY_REQUEST}
+    proof.update(guard_report(state, time.monotonic()))
+    cleaned = state.get("cleaned")
+    return dict(proof, agent_absent=False, terminal=True, compute_state=compute, gpu_clear=True, single_slot=True,
+                release_claimed=False, recovery_protocol=RECOVERY_PROTOCOL,
+                stage="cleaned" if cleaned else "exited", warm_state="warm_idle" if cleaned else "resetting")
+
+
+def _check_previous_agent(state):
+    pid = state.get("agent_pid")
+    if type(pid) is not int or pid <= 1 or not state.get("agent_starttime"):
+        raise ValueError("原进程身份不完整")
+    try:
+        Path("/proc/{}/stat".format(pid)).stat()
+    except FileNotFoundError:
+        Path("/proc/self/stat").stat()
+        return
+    raise ValueError("原进程仍在或进程号已被复用")
+
+
+def _self_starttime():
+    return int(Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19])
+
+
+def _claim_recovery(root, request, *, start):
+    """探测与接管分别在原锁下核验。未提交清理前不以任何形式运行旧清单。"""
+    with locked(root):
+        state = read_guard_state(root)
+        if not _live_guard(root, state) or not _recovery_matches(state, request):
+            raise ValueError("无法确认原看门狗")
+        _check_previous_agent(state)
+        binding = [request["recovery_op_id"], request["generation"]]
+        previous = state.get("recovery")
+        if previous and previous[0] == binding[0] and previous[1] > binding[1]:
+            raise ValueError("恢复探测已过期")
+        if start and previous != binding:
+            raise ValueError("恢复代次不匹配")
+        state.update(recovery_keep=True, recovery=binding)
+        publish_guard_state(root, state)
+        _verify_recovery_workspace(root, dict(state, lease_gen=request["reset_gen"]))
+        proof = _recovery_evidence(root, state, request)
+        if start:
+            state.update(agent_pid=os.getpid(), agent_starttime=_self_starttime(), lease_gen=request["reset_gen"])
+        publish_guard_state(root, state)
+        return dict(proof, agent_absent=not start)
+
+
+def _recovery_slot(root, state):
+    aid = state["attempt_id"]
+    directory = root.parent.parent / "leases" / aid
+    slot = {k: state[k] for k in ("attempt_id", "lease_id", "lease_gen", "submitted_by", "project")}
+    slot.update(lease_dir=str(directory), stop_groups=state.get("stop_groups", []),
+                workspace_id=tuple(state["workspace_id"]), stage="exited")
+    for name in ("work", "out", "ckpt"):
+        slot[name + "_dir"] = str(directory / name)
+    verify_archive(root, state, slot, allow_source=True)
+    return slot
+
+
+def _verify_recovery_workspace(root, state):
+    if not state.get("cleaned") or state.get("isolated_gen"):
+        _recovery_slot(root, state)
+    elif os.path.lexists(root.parent.parent / "leases" / state["attempt_id"]):
+        raise ValueError("原工作区尚未清理")
+
+
+def _recover_cleanup(root, obj, state, proof):
+    """目录必须命中启动时记录的设备号和 inode。未交付时只走同代撤权隔离。"""
+    if state.get("cleaned"):
+        return
+    slot = _recovery_slot(root, state)
+    aid = slot["attempt_id"]
+    obj._active_slots[aid] = slot
+    expected = identity(state)
+    if proof["result_state"] not in ("confirmed", "not_required"):
+        ok, _ = obj._prepare_slot_cleanup(aid, slot, expected, "等待同代撤权")
+        if not ok:
+            return
+    obj._withdraw_slot(slot["work_dir"])
+    obj._clear_pool_drain()
+    ok, _ = obj._cleanup_lease_dir(slot["lease_dir"], work_dir=slot["work_dir"], expected=expected)
+    if ok:
+        obj._active_slots.clear()
+
+
+def _resume_agent(obj, response, state):
+    obj.http.set_token(response["agent_token"])
+    obj._last_lease_identity = {k: state[k] for k in ("attempt_id", "lease_id", "lease_gen", "project")}
+    obj._lease_stage = "cleaned"
+    return obj.run_ephemeral()
+
+
+def _recovery_sync(obj, proof):
+    try:
+        return obj.http.request("POST", "/api/agent/sync", body={"recovery_receipt": proof}, timeout=15)
+    except (OSError, ValueError, http.client.HTTPException):
+        return 0, {}
+
+
+def _recovery_loop(root, obj, request, wait):
+    admitted = False
+    deadline = time.monotonic()+175
+    while time.monotonic() < deadline:
+        with locked(root):
+            state = read_guard_state(root)
+            if state.get("agent_pid") != os.getpid() or not _live_guard(root, state):
+                return 2
+            _verify_recovery_workspace(root, state)
+            proof = _recovery_evidence(root, state, request)
+            publish_guard_state(root, state)
+        if not admitted:
+            proof["stage"] = "exited"
+        code, response = _recovery_sync(obj, proof)
+        if code in (401, 403, 409):
+            return 2
+        if code == 200 and response.get("agent_token") and state.get("cleaned"):
+            return _resume_agent(obj, response, state)
+        if code == 200:
+            admitted = response.get("reconciling") is True
+            if admitted and response.get("cleanup") is True:
+                _recover_cleanup(root, obj, state, proof)
+        wait(5)
+    return 2
+
+
+def recover_agent(root, agent, state, request, *, wait=time.sleep):
+    """凭据从专用管道读取，核验前只提交回执，不进入常规同步与轮询循环。"""
+    _claim_recovery(root, request, start=True)
+    cls = guarded_class(agent.EphemeralAgent, root)
+    url = request["board_url"]
+    token = request.pop("recovery_token")
+    obj = cls([url], state["project"], state["host_id"], "", agent_token=token,
+              instance_id=state["instance_id"], colab_pool=request["pool_id"], lease_gen=request["reset_gen"],
+              worker_dir=os.path.dirname(state["worker_home"]), worker_home=state["worker_home"], keep_vm=True,
+              idle_release_s=state["idle_release_s"], accel=state.get("accel"), high_mem=state.get("high_mem"))
+    obj.http = agent._HttpClient([url], token, redirect_handler=_NoRedirect())
+    return _recovery_loop(root, obj, request, wait)
+
+
 def main():
     root = Path(__file__).resolve().parent
     if sys.argv[1] == "watch":
@@ -898,6 +1122,11 @@ def main():
     sys.path.insert(0, state["worker_home"])
     os.environ.pop("TBE_RUNTIME_ADDR", None)
     import labmon_agent as agent
+    if sys.argv[1] == "probe":
+        print(json.dumps(_claim_recovery(root, json.load(sys.stdin), start=False)))
+        return 0
+    if sys.argv[1] == "recover":
+        return recover_agent(root, agent, state, json.load(sys.stdin))
     return agent.main(sys.argv[2:], ephemeral_cls=guarded_class(agent.EphemeralAgent, root))
 
 

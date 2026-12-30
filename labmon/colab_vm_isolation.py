@@ -34,6 +34,7 @@ def _bind(state, payload, now):
         state.pop(key, None)
     capable = type(payload.get("job_id")) is int and payload["job_id"] > 0 and payload.get("submitted_by")
     state.update(isolation_protocol=1 if capable else 0, job_id=payload.get("job_id"),
+                 is_cpu_only=payload.get("is_cpu_only") is True,
                  execution_gen=payload.get("gen", payload.get("lease_gen")),
                  workspace_protocol=2 if capable else 1, sync_mode=payload.get("sync_mode"), attempt_id=payload["attempt_id"], lease_id=payload["lease_id"],
                  lease_gen=payload.get("gen", payload.get("lease_gen")), guard_state="active",
@@ -41,7 +42,7 @@ def _bind(state, payload, now):
                  project=payload.get("project"), submitted_by=payload.get("submitted_by"), jobs_name=payload.get("jobs_name"),
                  idle_release_s=payload.get("idle_release_s", state.get("idle_release_s", 0)),
                  ckpt_dir=payload["ckpt_dir"])
-    for key in ("forced_end", "stop_requested", "stop_groups", "withdrawn_at", "cleaned_ids", "cleaned_roots",
+    for key in ("workspace_id", "forced_end", "stop_requested", "stop_groups", "withdrawn_at", "cleaned_ids", "cleaned_roots",
                 "cleaned", "drain_confirmed", "idle_since", "rescue_started", "guard_reason", "task_limit", "terminal", "cursor", "takeover_until"):
         state.pop(key, None)
     if payload.get("task_deadline_s"):

@@ -21,7 +21,7 @@ from . import drive_plan as DP
 from ..colab_vm_guard import DRIVE_KEYS
 from .card_lifecycle import START_FIELDS, STOP_RETRY_FIELDS, card_eligibility, idle_projection, transition
 from .guard import (
-    RESCUE_KEYS, _online_pool_agent_host, delivery_expired, enter_result_rescue,
+    RESCUE_KEYS, refresh_idle_agent, _online_pool_agent_host, delivery_expired, enter_result_rescue,
     may_have_started, result_release_decision, release_permit,
 )
 from .billing import (
@@ -122,8 +122,9 @@ def finish_cleanup(slot, now):
     DP.clear(slot)
     for key in ("release_reason", "release_kind", "agent_drained", "abnormal_release", "release_deadline"):
         slot.pop(key, None)
-    slot.update(state="warm_idle", warm_agent_ready=True, agent_launched=True, job_id=None, attempt_id=None,
+    slot.update(state="warm_idle", agent_launched=True, job_id=None, attempt_id=None,
                 idle_since=round(now, 3))
+    refresh_idle_agent(slot, now)
     for key in (*START_FIELDS, "hold_from", "reconcile_reason", "compute_state"):
         slot.pop(key, None)
 
@@ -221,7 +222,8 @@ def settle_unstarted(conn, vm, slot, now, *, safe_failure=False, lost=False):
         remove_cleaned_slot(vm, slot)
     else:
         if slot.get("hold_from") != "cancel_prepare":
-            slot.update(state="warm_idle", warm_agent_ready=True, idle_since=round(now, 3))
+            slot.update(state="warm_idle", idle_since=round(now, 3))
+            refresh_idle_agent(slot, now)
             slot.pop("hold_from", None)
             slot.pop("reconcile_reason", None)
         DP.clear(slot)
@@ -1850,7 +1852,8 @@ def _enter_releasing_in_tx(
     idle_s: int | None = None,
 ) -> str | None:
     """将托管/已收编热卡原子置为 releasing 并在同事务登记唯一 stop 指令（记录供给侧同源 release_prov_base 并作废旧 stop_op_id，P0-Q03/P1-05/P1-2）。"""
-    if card.get("shared_slot") or not is_pool_owned_session(sname, grab, pool_id=pid):
+    from .card_lifecycle import recovery_protected
+    if recovery_protected(card) or card.get("shared_slot") or not is_pool_owned_session(sname, grab, pool_id=pid):
         return None
     decision = result_release_decision(card, now=now)
     if decision == "rescue":

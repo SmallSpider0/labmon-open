@@ -957,6 +957,9 @@ def matches_stop_target(target, card):
 def need_slot_stop(vm, card, release):
     if not release and card.get("release_kind") == "manual":
         raise ColabPoolError(409, "该任务已申请整机释卡，正在排空")
+    from .card_lifecycle import recovery_protected
+    if release and recovery_protected(vm):
+        raise ColabPoolError(409, "保卡重接中，暂不能释卡")
     if release and vm.get("rescue_owner"):
         raise ColabPoolError(409, "本机保留未交付结果，请仅停止本任务")
     if release and card.get("shared_slot"):

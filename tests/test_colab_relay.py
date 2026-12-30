@@ -91,6 +91,40 @@ def _spawn_until_eof(tc: unittest.TestCase) -> subprocess.Popen:
 
 
 class TestLaunchProbe(MediumTest):
+    def test_recovery_uses_only_child_stdin(self):
+        import io
+        import json
+        from contextlib import redirect_stdout
+        from labmon.colab_vm_guard import RECOVERY_REQUEST
+        secret = "synthetic-recovery-secret"
+        job = dict.fromkeys(RECOVERY_REQUEST, "test")
+        job.update(pool_id="colab:demo", board_url="https://board.invalid", phase="agent_pending",
+                   recovery_token=secret, seed_files=["forbidden"], jobs="forbidden")
+
+        def kernel(argv, timeout, source):
+            _assert_valid_colab_exec_argv(self, argv, expect_session="test")
+            self.assertNotIn(secret, repr((argv, source)))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                exec(source, {})
+            self.assertNotIn(secret, out.getvalue())
+            return 0, out.getvalue(), ""
+
+        with mock.patch.object(subprocess, "Popen") as popen, mock.patch.object(CR, "_upload_env") as upload:
+            popen.return_value.pid = 12345
+            self.assertTrue(CR.exec_recovery(kernel, "colab", job)["started"])
+            upload.assert_not_called()
+        popen.assert_called_once()
+        self.assertNotIn(secret, repr(popen.call_args))
+        self.assertEqual(popen.call_args.args[0][-1], "recover")
+        self.assertEqual(popen.call_args.kwargs["stdin"], subprocess.PIPE)
+        data = json.loads(popen.return_value.stdin.__enter__.return_value.write.call_args.args[0])
+        self.assertEqual(data.pop("recovery_token"), secret)
+        self.assertEqual(set(data), {*RECOVERY_REQUEST, "pool_id", "board_url"})
+        with self.assertRaises(CR.ProbeError) as err:
+            CR.exec_recovery(lambda *args: (1, secret, secret), "colab", job)
+        self.assertNotIn(secret, str(err.exception))
+
     def test_launch_error_stage_and_secrets(self):
         secret = "synthetic-secret"
         for stage, replies, before in (
@@ -954,6 +988,39 @@ class TestCli(LargeTest):
         self.assertEqual(sig_calls[0], 1)
 
 
+def _relay_board(case):
+    """无法监听回环端口时用本机套接字对，保留真实 HTTP 客户端、服务端和鉴权。"""
+    import http.client
+    import socket
+    from labmon import serve
+    try:
+        return FX.board(case, scopes=("read", "project"), name="boss", role="admin")
+    except PermissionError as exc:
+        if exc.errno not in (1, 13):
+            raise
+    # FX.board 已准备临时配置、账号与服务清理。只替换连接建立方式。
+    class LocalBoard(serve.Server):
+        def server_bind(self):
+            pass
+
+        def server_activate(self):
+            pass
+
+    server = LocalBoard(("127.0.0.1", 18080))
+    server.daemon_threads = False
+    case.addCleanup(server.server_close)
+    Path(os.environ["LABMON_CLIENT"]).write_text('[[servers]]\nurl = "http://127.0.0.1:18080"\n')
+
+    def connect(conn):
+        case.assertEqual((conn.host, conn.port), server.server_address)
+        conn.sock, peer = socket.socketpair()
+        conn.sock.settimeout(conn.timeout)
+        server.process_request(peer, ("127.0.0.1", 0))
+
+    case.enterContext(mock.patch.object(http.client.HTTPConnection, "connect", connect))
+    return server
+
+
 @unittest.skipIf(sys.platform == "win32", "依赖 POSIX 信号与 /proc 进程探测")
 class TestRelayEndToEndBoard(LargeTest):
     """真实临时看板（FX.board）+ 本机 python 充当远端 kernel：中继经 client.call 上报、收尾与远程 stop。"""
@@ -965,7 +1032,7 @@ class TestRelayEndToEndBoard(LargeTest):
                                            "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off"})
         env.start()
         self.addCleanup(env.stop)
-        self.srv = FX.board(self, scopes=("read", "project"), name="boss", role="admin")
+        self.srv = _relay_board(self)
         PJ.put_config("proj-a", 'id = "proj-a"\ntitle = "内网项目"\n', {}, None, owner="boss")
         self.srv.sync()
         self.td = Path(td.name)

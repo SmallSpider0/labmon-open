@@ -10,6 +10,8 @@ import sys
 import threading
 import urllib.parse
 
+from .colab_pool.card_lifecycle import recovery_protected
+
 
 class PollConnection:
     def __init__(self):
@@ -129,6 +131,16 @@ class SleepInhibitor:
 OFFLINE_STOP_S = 3600
 
 
+def stop_lease_matches(local, payload, status, keys):
+    """接管锁优先。收编或补登记的会话需要指令带齐整组租约身份。"""
+    if recovery_protected(status):
+        return False
+    if local.get("adopted") or not local.get("guard_version"):
+        if any(payload.get(k) is None for k in keys):
+            return False
+    return all(payload.get(k) is None or status.get(k) == payload[k] for k in keys)
+
+
 class ProviderWatchdog:
     def __init__(self, threshold=OFFLINE_STOP_S):
         self.threshold = max(OFFLINE_STOP_S, threshold)
@@ -149,7 +161,7 @@ class ProviderWatchdog:
 
     def decide(self, session, *, now):
         age = session.get("control_age_s")
-        if (not self.due(now) or self.google_seen is None or now - self.google_seen > 60
+        if (recovery_protected(session) or not self.due(now) or self.google_seen is None or now - self.google_seen > 60
                 or not isinstance(age, (float, int)) or not age >= self.threshold
                 or session.get("local_busy") or session.get("control_active")):
             return "hold"

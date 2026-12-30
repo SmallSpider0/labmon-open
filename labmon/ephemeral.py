@@ -16,6 +16,7 @@ from .worker.osutil import file_lock
 import json
 import math
 import re
+import secrets
 import threading
 import time
 from contextlib import contextmanager
@@ -961,6 +962,139 @@ def active_agent_host(hid: str, t: float | None = None) -> dict | None:
     if t > _online_deadline(rec, started):
         return None
     return dict(_agent_host_cfg(rec))
+
+
+# 恢复凭据与常规 Agent 令牌分域，进程重启后由下一轮探测重新授权。
+_RECOVERY_PREFIX = "lmr_"
+_RECOVERY_LOCK = threading.Lock()
+_RECOVERY: dict[str, tuple[float, str, dict]] = {}
+_HANDOFF: dict[str, tuple[dict, str]] = {}
+
+
+def _forget_recovery(key):
+    _RECOVERY.pop(key, None)
+    _HANDOFF.pop(key, None)
+
+
+def _channel_blocked(ch, iid):
+    return ch.stop_requested or ch.closed or ch.pending or ch.inflight or ch.instance_id not in (None, iid)
+
+
+def recovery_available(pid, card, now):
+    from . import agent
+    hid = card["host_id"]
+    rec = load_json(_file(hid), None)
+    if not _same_recovery_host(pid, rec, card):
+        return False
+    if rec.get("state") not in ("online", "down") or agent.is_online(hid, t=now):
+        return False
+    if any(rec.get(k) for k in ("released", "closing", "release_pending", "want_stop", "revoked", "token_revoked")):
+        return False
+    ch = agent._chan(hid)
+    if _channel_blocked(ch, card["instance_id"]):
+        return False
+    try:
+        tokens = agent._read_tokens(fresh=True)["tokens"]
+    except agent.TokenStoreError:
+        return False
+    return agent.handoff_available(tokens, hid, card["project"], card["instance_id"], card.get("recovery_op_id"), now)
+
+
+def _same_recovery_host(pid, rec, card):
+    return (isinstance(rec, dict) and rec.get("colab_pool") == pid and _is_agent_rec(rec)
+            and all(rec.get(k) == card[k] for k in ("host_id", "instance_id", "project", "attempt_id", "lease_id"))
+            and rec.get("expected_launch_op_id") == card["vm_launch_op_id"])
+
+
+def issue_recovery(pid, request, now):
+    from . import agent
+    from .colab_pool.recovery import RECOVERY_TTL
+    LS.need("签发受限恢复凭据")
+    raw = _RECOVERY_PREFIX + secrets.token_urlsafe(32)
+    with _RECOVERY_LOCK:
+        for key, (until, _, old) in list(_RECOVERY.items()):
+            if until <= now or old["host_id"] == request["host_id"]:
+                _forget_recovery(key)
+        _RECOVERY[_RECOVERY_PREFIX + agent._h(raw)] = (now + RECOVERY_TTL, pid, request.copy())
+    return raw
+
+
+def recovery_binding(who, now):
+    from . import users
+    with _RECOVERY_LOCK:
+        entry = _RECOVERY.get(who.token_hash)
+        if entry and now >= entry[0]:
+            _forget_recovery(who.token_hash)
+            entry = None
+    if not entry:
+        raise users.Denied(401, "恢复授权已过期")
+    return entry[1:]
+
+
+def auth_agent(headers, *, sync_only):
+    from . import agent, users
+    from .util import now
+    kind, _, raw = (headers.get("Authorization") or "").strip().partition(" ")
+    if not raw.startswith(_RECOVERY_PREFIX):
+        return agent.auth(headers, sync_only=sync_only, t=now())
+    if kind.lower() != "bearer" or not sync_only:
+        raise users.Denied(403, "恢复授权仅可提交恢复回执")
+    who = agent.AgentIdent("", _RECOVERY_PREFIX + agent._h(raw), "", ephemeral=True)
+    _, binding = recovery_binding(who, now())
+    who.host_id = binding["host_id"]
+    who.project = binding["project"]
+    who.instance_id = binding["instance_id"]
+    return who
+
+
+def finish_handoff(op):
+    """普通通道的同代空闲同步提交后，才撤销本次恢复授权与回包缓存。"""
+    with _RECOVERY_LOCK:
+        for key, (_, _, request) in list(_RECOVERY.items()):
+            if request["recovery_op_id"] == op:
+                _forget_recovery(key)
+    from . import agent
+    with agent._edit_tokens() as data:
+        for token in data["tokens"].values():
+            if token.get("handoff_op") == op:
+                token.pop("handoff_op")
+                token.pop("handoff_generation")
+
+
+def restricted_agent(who):
+    return who.token_hash.startswith(_RECOVERY_PREFIX)
+
+
+def retry_handoff(who, proof):
+    """只补发同一清理回执丢失的响应，普通通道首次同步后即失效。"""
+    from . import agent, users
+    with _RECOVERY_LOCK:
+        saved = _HANDOFF.get(who.token_hash)
+    if not saved or proof != saved[0] or agent._h(saved[1]) not in agent._read_tokens()["tokens"]:
+        raise users.Denied(409, "交接回执已失效")
+    return {"agent_token": saved[1]}
+
+
+def resume_recovered_agent(who, pid, request, proof, now):
+    """清理结算提交后才签普通实例令牌。复用原记录，绝不重新注册或清除停止意图。"""
+    from . import agent, users
+    LS.need("恢复原临时实例通道")
+    hid, iid = request["host_id"], request["instance_id"]
+    with _locked():
+        if not recovery_available(pid, request, now):
+            raise users.Denied(409, "实例身份或通道已变化")
+        ch = agent._chan(hid)
+        with ch.cond:
+            if _channel_blocked(ch, iid):
+                raise users.Denied(409, "原通道已停止或换代")
+            raw, _ = agent.issue_ephemeral_token(hid, project=request["project"], instance_id=iid,
+                                                 by=request["submitted_by"], t=now,
+                                                 handoff=(request["recovery_op_id"], request["generation"]))
+            ch.instance_id = iid
+            ch.status_verified = ch.probe_verified = False
+        with _RECOVERY_LOCK:
+            _HANDOFF[who.token_hash] = (proof.copy(), raw)
+    return {"agent_token": raw}
 
 
 def auth_agent_host(hid: str, *, instance_id: str | None = None) -> dict | None:

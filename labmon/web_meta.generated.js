@@ -252,6 +252,11 @@ const LABMON_WEB_META = {
       "label": "Agent 自动更新"
     },
     {
+      "desc": "供给端和实例均支持恢复协议时，可重接受限通道核对原租约",
+      "k": "colab_agent_recovery",
+      "label": "Colab 热卡保卡重接"
+    },
+    {
       "desc": "供给端和受管实例均确认隔离协议后才可保留本地结果并复用",
       "k": "colab_result_isolation",
       "label": "Colab 未交付产物隔离"

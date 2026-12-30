@@ -237,10 +237,10 @@ class AutoSync:
             endpoint = here.get("endpoint") or job.get("endpoint")
             if job.get("attempt_id") in deferred or job.get("mode") != "auto" or job.get("drive_stage") in ("expired", "confirmed"):
                 continue
-            if (not host._is_owned_locally(name, job) or not endpoint or endpoint != indexed.get(name, {}).get("endpoint")
+            cold = job["drive_stage"] == "preparing" and "previous_gen" not in job
+            if (not host._is_owned_locally(name, job, cold) or not endpoint or endpoint != indexed.get(name, {}).get("endpoint")
                     or not job.get("vm_launch_op_id") or job.get("pool_id") != host.pool_id):
                 continue
-            cold = job["drive_stage"] == "preparing" and "previous_gen" not in job
             if not cold and (here.get("launch_op_id") != job["vm_launch_op_id"] or here.get("instance_id") != job["instance_id"]):
                 continue
             if indexed[name].get("name") == "?":

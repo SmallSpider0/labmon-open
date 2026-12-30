@@ -86,10 +86,10 @@ class IdleRecovery(MediumTest):
         pool.handle_provider_ack(self.pid, ack, provider_id="p1", t=NOW+dt)
         self.assertEqual(self.card()["hold_from"], "process_dead")
 
-    def assert_idle(self):
+    def assert_idle(self, *, ready=True):
         card = self.card()
         self.assertEqual(card["state"], "warm_idle")
-        self.assertTrue(card["warm_agent_ready"])
+        self.assertIs(card["warm_agent_ready"], ready)
         self.assertEqual(card["cleaned_attempt_id"], self.report["attempt_id"])
         self.assertEqual(card["idle_since"], NOW+3)
         for key in ("hold_from", "reconcile_reason", "channel_lost_at", "last_cleanup"):
@@ -104,6 +104,16 @@ class IdleRecovery(MediumTest):
         self.assertNotEqual(start["attempt_id"], self.report["attempt_id"])
         self.assertEqual(self.card()["state"], "busy")
         self.assertEqual(self.link.op.call_args.args[0], "pool_lease_start")
+
+    def test_recovery_blocks_even_explicit_release(self):
+        self.clean()
+        for flag in ("recovery", "recovery_keep"):
+            card = dict(self.card(), **{flag: True})
+            self.assertIsNone(guard.release_permit(card, {}, NOW+9000, idle_s=0, manual=True))
+            grab_state = dict(warm_cards={HOST: card}, pending_outbox=[])
+            self.assertIsNone(pool._enter_releasing_in_tx(self.pid, self.owner.name, HOST, card, grab_state,
+                                                          NOW+9000, reason="测试", events=[], manual=True))
+            self.assertFalse(grab_state["pending_outbox"])
 
     def test_legacy_reconnect_dispatch(self):
         self.clean()
@@ -151,7 +161,8 @@ class IdleRecovery(MediumTest):
             notify.assert_not_called()
         pool.update_pool_config(self.pid, {"idle_release_s": 600}, who=None, t=NOW+17)
         self.heartbeat(602)
-        self.assert_idle()
+        # 通道已过期，原始空闲时钟仍决定释放时间。
+        self.assert_idle(ready=False)
         pool.colab_grab_tick(self.pid, t=NOW+603)
         self.assertEqual((self.card()["state"], self.card()["release_kind"]), ("releasing", "idle"))
 

@@ -16,7 +16,7 @@ from .card_lifecycle import (
 )
 from .model import (
     LIVE_SESSION_STATUSES, _card_end, _json_loads_dict, _queue_cancel_in_tx, card_slots, effective_idle_release_s, is_pool_owned_session,
-    managed_unconfirmed_cards, reconciled_sessions, session_changes_blocked, stop_kind,
+    idle_session, managed_unconfirmed_cards, reconciled_sessions, session_changes_blocked, stop_kind,
 )
 
 CHANNEL_HOLDS = card_lifecycle.CHANNEL_HOLDS
@@ -117,7 +117,7 @@ def guard_fields(raw: Mapping[str, Any], *, lease_meta: bool = False) -> dict[st
             out[key] = raw[key]
     if raw.get("drive_stage") in ("running", "pushing_ckpt", "finalizing", "pushing_out", "confirmed", "rescuing", "expired"):
         out["drive_stage"] = raw["drive_stage"]
-    for key in ("guard_version", "sync_protocol", "isolation_protocol", "sync_fail_count", "rescue_rem_s", "rescue_hard_rem_s"):
+    for key in ("guard_version", "sync_protocol", "recovery_protocol", "isolation_protocol", "sync_fail_count", "rescue_rem_s", "rescue_hard_rem_s"):
         val = raw.get(key)
         if type(val) is int and val >= 0:
             out[key] = val
@@ -293,7 +293,7 @@ def _online_pool_agent_host(
     rec = load_json(EP._file(hid), None)
     if not isinstance(rec, dict) or rec.get("state") != "online":
         return None
-    if instance_id and rec.get("instance_id") and str(rec["instance_id"]) != str(instance_id):
+    if instance_id and rec.get("instance_id") != instance_id:
         return None
     if attempt_id:
         scope, pl = _sync_lease_scope_aid(rec)
@@ -301,7 +301,54 @@ def _online_pool_agent_host(
             return None
     if not AG.is_online(hid, t=t):
         return None
-    return EP.active_agent_host(hid, t=t)
+    host = EP.active_agent_host(hid, t=t)
+    return host if not instance_id or (host and host.get("instance_id") == instance_id) else None
+
+
+def had_idle_agent(card):
+    return bool(card.get("warm_agent_ready") or card.get("agent_launched") or card.get("recovery_keep"))
+
+
+def refresh_idle_agent(card, now):
+    """已启动是历史事实，只有当前实例的普通通道在线才可复用。"""
+    iid = card.get("instance_id")
+    ready = bool(iid and _online_pool_agent_host(card.get("host_id"), iid, t=now) is not None)
+    if card.get("warm_agent_ready") is ready:
+        return False
+    if card.get("warm_agent_ready"):
+        card["agent_launched"] = True
+    card["warm_agent_ready"] = ready
+    return True
+
+
+def _offline_idle(card, session, occupied, now):
+    """换代须同时核实原会话空闲、没有库内占用且没有其他实例接管宿主。"""
+    from .. import ephemeral
+    from .recovery import RECOVERY_TTL
+    hid, iid = card.get("host_id"), card.get("instance_id")
+    if not hid or not iid or hid in occupied or iid in occupied or card.get("recovery") or card.get("missing_count"):
+        return False
+    if card.get("recovery_keep") and now < (card.get("idle_since") or now) + RECOVERY_TTL:
+        return False
+    if not idle_session(card, session) or session.get("instance_id") not in (None, iid) or _online_pool_agent_host(hid, iid, t=now):
+        return False
+    return _inactive_agent(card, load_json(ephemeral._file(hid), None))
+
+
+def _inactive_agent(card, rec):
+    if not rec:
+        return True
+    return (rec.get("instance_id") == card["instance_id"] and rec.get("state") != "releasing"
+            and not _vm_stopping(card, rec) and not rec.get("unmatched_running")
+            and not any(j.get("status") == "running" for j in rec.get("jobs") or ())
+            and not any(g.get("mem_used") for g in rec.get("gpus") or ()))
+
+
+def can_restart_idle(pid, grab, card, provider, occupied, now):
+    if provider.get("inflight_ops") or session_changes_blocked(provider, grab, pid):
+        return False
+    live = reconciled_sessions(provider, grab["warm_cards"])
+    return bool(live and _offline_idle(card, live.get(card["session_name"], {}), occupied, now))
 
 
 def _card_matches_pool_lease_identity(
@@ -381,7 +428,8 @@ def _idle_hold_ready(card, rec, session, provider, occupied, now, *, dispatch):
     """已运行的卡须同时具备清理回执与库内空闲证据。"""
     from ..agent import AGENT_STALE_S
     hid, iid = card.get("host_id"), card.get("instance_id")
-    if (not hid or not iid or hid in occupied or iid in occupied or card.get("warm_agent_ready") is not True
+    known_agent = card.get("warm_agent_ready") is True or (card.get("channel_lost_at") and card.get("agent_launched"))
+    if (not hid or not iid or hid in occupied or iid in occupied or not known_agent
             or card.get("orphan") or card.get("release_kind")):
         return False
     pl = rec.get("pool_lease") or {}
@@ -435,8 +483,37 @@ def recover_cancelled_stops_in_tx(conn, pid, grab, now, events, candidates):
     return changed
 
 
+def _unstarted_idle(idle, session, occupied):
+    hid, iid = idle.get("host_id"), idle.get("instance_id")
+    # 首次启动前没有 Agent 回执，须由供给端确认原会话仍在且没有执行。
+    return (any(idle.get(k) and idle[k] == session.get(k) for k in ("instance_id", "endpoint"))
+            and (not hid or session.get("host_id") in (None, hid))
+            and hid not in occupied and iid not in occupied and not idle_evidence_blocked(idle)
+            and not idle_evidence_blocked(session) and session.get("local_busy") is False
+            and session.get("status", "").upper() in LIVE_SESSION_STATUSES
+            and session.get("result_state") in (None, "not_required")
+            and not any(session.get(k) for k in ("attempt_id", "lease_id", "lease_gen", "remote_pid"))
+            and session.get("guard_state") in (None, "", "idle"))
+
+
+def _verify_idle(idle, session, provider, occupied, now, event, source):
+    from .. import ephemeral
+    hid, iid = idle.get("host_id"), idle.get("instance_id")
+    if (event == "cancelled_idle" and not any(idle.get(k) for k in (
+            "warm_agent_ready", "agent_launched", "vm_launch_op_id", "vm_init_attempt_id", "lease_gen",
+            "lease_id", "cleaned_attempt_id"))):
+        return _unstarted_idle(idle, session, occupied)
+    if event == "channel_idle" and not provider.get("inflight_ops") and _offline_idle(idle, session, occupied, now):
+        return True
+    rec = load_json(ephemeral._file(hid), None) if hid else None
+    return bool(provider.get("guard_version") == 1 and rec
+                and (source is None or source.get("pool_lease") == rec.get("pool_lease"))
+                and _idle_hold_ready(idle, rec, session, provider, occupied, now, dispatch=event == "channel_idle")
+                and _online_pool_agent_host(hid, iid, t=now) is not None)
+
+
 def _recover_idle_in_tx(conn, pid, grab, now, events, candidates, event, source=None, *, provider=None):
-    from .. import agent, ephemeral
+    from .. import agent
     if not candidates or grab.get("lease_frozen"):
         return False
     provider = provider or agent.provider_status(pid, t=now)
@@ -448,25 +525,7 @@ def _recover_idle_in_tx(conn, pid, grab, now, events, candidates, event, source=
     for name, card in candidates:
         session = live.get(name, {})
         idle = idle_projection(card) if event == "cancelled_idle" else card
-        hid, iid = idle.get("host_id"), idle.get("instance_id")
-        if (event == "cancelled_idle" and not any(idle.get(k) for k in (
-                "warm_agent_ready", "agent_launched", "vm_launch_op_id", "vm_init_attempt_id", "lease_gen",
-                "lease_id", "cleaned_attempt_id"))):
-            # 首次启动前没有 Agent 回执，须由供给端确认原会话仍在且没有执行。
-            verified = (any(idle.get(k) and idle[k] == session.get(k) for k in ("instance_id", "endpoint"))
-                        and (not hid or session.get("host_id") in (None, hid))
-                        and hid not in occupied and iid not in occupied and not idle_evidence_blocked(idle)
-                        and not idle_evidence_blocked(session) and session.get("local_busy") is False
-                        and session.get("status", "").upper() in LIVE_SESSION_STATUSES
-                        and session.get("result_state") in (None, "not_required")
-                        and not any(session.get(k) for k in ("attempt_id", "lease_id", "lease_gen", "remote_pid"))
-                        and session.get("guard_state") in (None, "", "idle"))
-        else:
-            rec = load_json(ephemeral._file(hid), None) if hid else None
-            verified = bool(provider.get("guard_version") == 1 and rec
-                            and (source is None or source.get("pool_lease") == rec.get("pool_lease"))
-                            and _idle_hold_ready(idle, rec, session, provider, occupied, now, dispatch=event == "channel_idle")
-                            and _online_pool_agent_host(hid, iid, t=now) is not None)
+        verified = _verify_idle(idle, session, provider, occupied, now, event, source)
         decision = transition(card, event, evidence={"idle_verified": verified}, now=now)
         if not decision.allowed:
             continue
@@ -474,6 +533,7 @@ def _recover_idle_in_tx(conn, pid, grab, now, events, candidates, event, source=
             for key in STOP_FIELDS:
                 card.pop(key, None)
         card["state"] = decision.state
+        refresh_idle_agent(card, now)
         if not isinstance(card.get("idle_since"), (int, float)):
             card["idle_since"] = round(now, 3)
         for key in ("hold_from", "reconcile_reason", "channel_lost_at"):
@@ -490,6 +550,8 @@ def reset_requests_release(card):
 
 def release_permit(card, grab, now, *, idle_s=None, manual=False):
     """登记、重派、投递共用。交付和身份是前提，旧排空标志与文案均不授权。"""
+    if card_lifecycle.recovery_protected(card):
+        return None
     if (card.get("rescue_owner") or card.get("shared_slot") or card.get("identity_conflict") or stop_kind(card) == "delivery_expired"
             or result_release_decision(card, now=now) != "allow"):
         return None

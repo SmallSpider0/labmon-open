@@ -40,7 +40,7 @@ from . import client as CL
 from . import colab_cli as CC
 from .colab_auto_sync import AutoSync, error_summary
 from . import colab_host_acks as ACK, colab_sync_receipts as SR
-from .colab_vm_guard import IDENTITY
+from .colab_vm_guard import IDENTITY, RECOVERY_PROTOCOL, RECOVERY_REQUEST
 from . import colab_host_guard as HG
 from . import colab_host_win as HW
 from .colab_pool import sharing
@@ -49,7 +49,7 @@ from .colab_drive_setup import DriveSetup
 from .colab_pool.model import (
     COLAB_ACCEL_SPECS, LIVE_SESSION_STATUSES, SINGLE_SHAPE_ACCELS, _sessions_snapshot_trustworthy, adopted_binding,
     conflicting_anonymous_sessions,
-    missing_identity, session_conflict, session_index, session_key, stop_kind, unnamed_session_count, valid_endpoint, web_binding, web_session_key,
+    idle_session, missing_identity, session_conflict, session_index, session_key, stop_kind, unnamed_session_count, valid_endpoint, web_binding, web_session_key,
 )
 from . import colab_drive as CD
 from . import colab_launch as CLN
@@ -1022,6 +1022,9 @@ class ColabHostDaemon:
         self.transport = BoardTransport(urls, token, ca=ca, servers=servers, requester=requester)
         self._provider_epoch: int | None = None
         self.state = ProviderLocalState(state_path or default_host_state_path(self.pool_id), self.pool_id)
+        self._receipt_lock = threading.Lock()
+        self._probe_receipts: dict[str, dict] = {}
+        self._recovering: set[str] = set()
         self.recovery = HG.RecoveryMonitor(self.transport.cancel_poll)
         self.inhibitor = HG.SleepInhibitor()
         self.watchdog = HG.ProviderWatchdog(offline_stop_s)
@@ -1322,13 +1325,24 @@ class ColabHostDaemon:
                          and (r.get("op") == "new" or not valid_endpoint(r.get("endpoint"))) for _, r in pending)
         )[0]
 
-    def _is_owned_locally(self, session_name: str, payload: Mapping[str, Any] | None = None) -> bool:
+    def _idle_predecessor(self, name, local, incoming):
+        """仅准备和冷启允许沿用同端点的空绑定，旧租约或看门狗仍在时保留原身份。"""
+        if not (web_binding(name, local) and web_binding(name, incoming) and incoming.get("pool_id") == self.pool_id
+                and incoming.get("instance_id") and local.get("instance_id") and local["instance_id"] == incoming.get("prev_instance_id")):
+            return False
+        if any(local.get(k) for k in ("launch_op_id", "lease_id", "guard_version", "recovery_keep", "local_busy", "guard_state")):
+            return False
+        return idle_session(incoming, dict(local, local_busy=False, guard_state=local.get("last_guard_state")))
+
+    def _is_owned_locally(self, session_name: str, payload: Mapping[str, Any] | None = None, cold=False) -> bool:
         if session_name.strip() in ("", "?"):
             return False
         local = self.state.managed_sessions(identities_only=True).get(session_name) or {}
         incoming = payload or {}
         if any(rec.get("pool_id", self.pool_id) != self.pool_id for rec in (incoming, local)):
             return False
+        if cold and self._idle_predecessor(session_name, local, incoming):
+            local = dict(local, instance_id=incoming["instance_id"])
         if session_conflict(local, incoming) or local.get("identity_conflict") or local.get("missing_sample"):
             return False
         if _has_adoption(local, incoming):
@@ -1714,6 +1728,90 @@ class ColabHostDaemon:
         confirmed = SR.acknowledged(sent, response.get("sync_ack_indices"))
         self.auto_sync.reconcile(jobs if trusted else None, sessions, sent=confirmed, deferred=deferred)
 
+    def _recovery_report(self):
+        with self._receipt_lock:
+            return dict(recovery_protocol=RECOVERY_PROTOCOL, recovery_receipts=list(self._probe_receipts.values()))
+
+    def _recovery_reply(self, body, response, code):
+        jobs = response.pop("recovery_assignments", [])
+        if (code != 200 or not response.get("reconcile_accepted") or not body["sessions_complete"]
+                or type(response.get("recovery_protocol")) is not int or response["recovery_protocol"] != RECOVERY_PROTOCOL
+                or not self.reconciled or response.get("stale_sample") or response.get("duplicate_sample")
+                or body["recovery_gen"] != self.recovery.generation):
+            return
+        accepted = response.get("recovery_ack_ids", [])
+        with self._receipt_lock:
+            for name, item in list(self._probe_receipts.items()):
+                if item["receipt_id"] in accepted:
+                    del self._probe_receipts[name]
+        for job in jobs:
+            self._schedule_recovery(job, body["recovery_gen"])
+
+    def _schedule_recovery(self, job, generation):
+        if not isinstance(job, dict) or job.get("pool_id") != self.pool_id or not all(job.get(k) for k in RECOVERY_REQUEST):
+            return
+        if job.get("phase") not in ("probe_pending", "agent_pending"):
+            return
+        name = job["session_name"]
+        if not self._is_owned_locally(name, job):
+            return
+        with self._receipt_lock:
+            if name in self._recovering:
+                return
+            self._recovering.add(name)
+        threading.Thread(target=self._recover_agent, args=(job, generation), daemon=True).start()
+
+    def _recovery_bound(self, name, job, deadline):
+        local = self.state.managed_sessions().get(name, {})
+        if (not self._is_owned_locally(name, job) or local.get("launch_op_id") != job["vm_launch_op_id"]
+                or any(local.get(k) != job[k] for k in ("instance_id", "host_id", "endpoint"))
+                or not self._needs_delivery_check(name, local)):
+            return False
+        sessions, error, _ = list_colab_sessions(self.runner, self.colab_bin, colab_config=self.colab_config,
+                                                colab_auth=self.colab_auth, wait=self.sleep, deadline=deadline)
+        cards = self._session_cards()
+        remote = (session_index(sessions, cards) or {}).get(name, {})
+        if error or remote.get("endpoint") != job["endpoint"] or remote.get("status", "").upper() not in LIVE_SESSION_STATUSES:
+            return False
+        if remote.get("name") == "?":
+            self._remember_endpoint(name, job["endpoint"], cards)
+        return True
+
+    def _recover_agent(self, job, generation):
+        name = job["session_name"]
+        deadline = time.monotonic()+65
+        try:
+            with CC.session_guard(self.colab_config, name, deadline=deadline):
+                if not self._recovery_bound(name, job, deadline) or not self._can_recover(generation):
+                    return
+                self.state.note_managed_session(name, dict(recovery_keep=job["attempt_id"]))
+                job["board_url"] = job.get("board_url") or self.transport.active_url()
+                result = CR.exec_recovery(CC.endpoint_runner(self.runner, job["endpoint"]), self.colab_bin, job,
+                                          colab_config=self.colab_config, colab_auth=self.colab_auth, deadline=deadline)
+                if job["phase"] == "probe_pending":
+                    self._save_probe(job, result)
+                elif result.get("started") is True and _valid_remote_pid(result.get("pid")) and type(result.get("starttime")) is int:
+                    self.state.note_managed_session(name, dict(remote_pid=result["pid"], remote_starttime=result["starttime"]))
+        except (CR.ProbeError, OSError, ValueError):
+            # 不记录异常文本、请求、响应。超时由控制面退避并重新探测。
+            pass
+        finally:
+            with self._receipt_lock:
+                self._recovering.discard(name)
+
+    def _can_recover(self, generation):
+        return self.reconciled and not self.stop_ev.is_set() and not self.recovery.pending.is_set() and generation == self.recovery.generation
+
+    def _save_probe(self, job, result):
+        fields = ("agent_absent", "single_slot", "compute_state", "terminal", "gpu_clear", "result_state",
+                  "guard_version", "recovery_protocol", "release_claimed")
+        receipt = {key: job[key] for key in RECOVERY_REQUEST}
+        if all(result.get(k) == job[k] for k in RECOVERY_REQUEST):
+            receipt.update({key: result[key] for key in fields if type(result.get(key)) in (bool, int, str)})
+        receipt["receipt_id"] = secrets.token_hex(16)
+        with self._receipt_lock:
+            self._probe_receipts[job["session_name"]] = receipt
+
     def send_heartbeat(
         self, *,
         sessions: list[dict[str, Any]] | None = None, sessions_ok: bool = True, sessions_error: str | None = None,
@@ -1765,7 +1863,7 @@ class ColabHostDaemon:
                 "host_label": socket.gethostname()[:60], "boot_id": self._boot_id,
                 "reconciled": self.reconciled or reconciling,
                 "guard_version": 1, "recovery_gen": self.recovery.generation,
-                "guard_events": self.state.guard_events(),
+                "guard_events": self.state.guard_events(), **self._recovery_report(),
                 "sessions_complete": bool(eff_ok and not ambiguous), "control_gen": self.state.control_gen(),
                 **self.sharing.report, "sync_protocol": 1, "isolation_protocol": 1,
                 "public_binding": self.sharing.public,
@@ -1851,6 +1949,7 @@ class ColabHostDaemon:
                         self._targets_at = self.clock()
                     if isinstance(resp.get("pool_members"), list):
                         self._pool_members = [str(m) for m in resp["pool_members"] if m]
+            self._recovery_reply(body, resp, code)
             if not reconciling:
                 self._apply_sync_reply(resp, sessions, body["sync_receipts"], complete=code == 200 and body["sessions_complete"],
                                        generation=body["recovery_gen"])
@@ -2100,7 +2199,7 @@ class ColabHostDaemon:
         with CC.session_guard(self.colab_config, name, deadline=deadline, required=False) as acquired:
             if not acquired:
                 return None
-            if not self._is_owned_locally(name, payload):
+            if not self._is_owned_locally(name, payload, cold=True):
                 return dict(op_id=op_id, op="launch_worker", ok=False, error_kind="forbidden", session_name=name)
             local = self.state.managed_sessions().get(name, {})
             if payload.get("guard_version") or local.get("adopted") or payload.get("adopted") or payload.get("endpoint"):
@@ -2115,7 +2214,9 @@ class ColabHostDaemon:
                     return None
                 if remote.get("name") == "?":
                     self._remember_endpoint(name, endpoint, cards)
-                payload = dict(payload, endpoint=endpoint)
+                # 只有同端点实测档位和池卡一致，才交给看门狗作为恢复依据。
+                accel = remote.get("accel")
+                payload = dict(payload, endpoint=endpoint, guard_accel=accel if accel == payload.get("accel") else None)
             return self._launch_verified(op_id, payload, deadline=deadline)
 
     def _launch_verified(self, op_id: str, payload: Mapping[str, Any], *, deadline: float) -> dict[str, Any]:
@@ -2231,7 +2332,8 @@ class ColabHostDaemon:
             "zipapp_b64": base64.b64encode(W.worker_zipapp_bytes()).decode("ascii"),
         }
         if payload.get("guard_version") == 1:
-            remote_args["guard"] = CR.guard_payload(dict(payload, worker_home=worker_home, ckpt_dir=ckpt_dir), op_id)
+            binding = dict(payload, worker_home=worker_home, ckpt_dir=ckpt_dir, accel=payload.get("guard_accel"))
+            remote_args["guard"] = CR.guard_payload(binding, op_id)
         if seed_files:
             remote_args["seed_files"] = seed_files
         # 首次收编先随本次启动落盘，回执丢失时可核验归属，明确失败则随在途记录清除。
@@ -2314,6 +2416,15 @@ class ColabHostDaemon:
     def _delivery_identity(local):
         return tuple(local.get(k) for k in (*IDENTITY, "launch_op_id", "origin_op_id", "endpoint", "sync_mode"))
 
+    @staticmethod
+    def _delivery_updates(current, status):
+        updates = {k: status[k] for k in ("attempt_id", "lease_gen", "lease_id") if k in status}
+        if status.get("recovery_keep") and _valid_remote_pid(status.get("agent_pid")) and type(status.get("agent_starttime")) is int:
+            updates.update(remote_pid=status["agent_pid"], remote_starttime=status["agent_starttime"])
+        if current.get("recovery_keep") and status.get("attempt_id") and status["attempt_id"] != current["recovery_keep"] and not status.get("recovery_keep"):
+            updates["recovery_keep"] = False
+        return updates
+
     def _check_delivery(self, name, local, *, mono: Callable[[], float] = time.monotonic):
         if not self._needs_delivery_check(name, local):
             return
@@ -2343,7 +2454,7 @@ class ColabHostDaemon:
                 with self._delivery_lock:
                     self._delivery_check_state.pop(name, None)
                 return
-            updates = {k: status[k] for k in ("attempt_id", "lease_gen", "lease_id") if k in status}
+            updates = self._delivery_updates(current, status)
             slots = status.get("slots") or [status]
             all_non_rescue = all(s.get("sync_mode") in ("auto", "off") for s in slots)
             with self._delivery_lock:
@@ -2414,6 +2525,8 @@ class ColabHostDaemon:
         deadline = time.monotonic() + DEFAULT_STOP_DEADLINE_S
         with CC.session_guard(self.colab_config, sname, deadline=deadline):
             local = self.state.managed_sessions().get(sname) or {}
+            if sname in vars(self).get("_recovering", ()) or HG.recovery_protected(local, payload):
+                return failed("stop_recovered")
             if not self._is_owned_locally(sname, payload):
                 return failed("forbidden")
             endpoint = local.get("endpoint") or payload.get("endpoint")
@@ -2466,13 +2579,9 @@ class ColabHostDaemon:
                         return failed("stop_identity")
                     status = self._vm_status(sname, current)
                     keys = ("attempt_id", "lease_gen", "lease_id")
-                    if local.get("adopted") and any(payload.get(k) is None for k in keys):
-                        return failed("stop_lease")
-                    if any(payload.get(k) is not None and status.get(k) != payload[k] for k in keys):
+                    if not HG.stop_lease_matches(local, payload, status, keys):
                         return failed("stop_lease")
                     if not local.get("guard_version"):
-                        if any(payload.get(k) is None for k in keys):
-                            return failed("stop_lease")
                         binding = {k: status[k] for k in keys if k in status}
                         binding.update(guard_version=status["guard_version"], endpoint=endpoint, attach_by=attach_by, instance_id=current["instance_id"],
                                        launch_op_id=current["launch_op_id"], adopted=_has_adoption(local, payload))
@@ -2563,7 +2672,7 @@ class ColabHostDaemon:
         return [(slot, self.watchdog.decide(dict(slot, **controls), now=now)) for slot in status.get("slots") or [status]]
 
     def _offline_session(self, name, local, generation):
-        if local.get("local_busy") or local.get("control_active") or self.auto_sync.blocks_delivery_check(name):
+        if HG.recovery_protected(local) or local.get("local_busy") or local.get("control_active") or self.auto_sync.blocks_delivery_check(name):
             return
         with CC.session_guard(self.colab_config, name, deadline=time.monotonic() + 10):
             status = self._vm_status(name, local)

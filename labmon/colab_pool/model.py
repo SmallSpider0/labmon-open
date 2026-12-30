@@ -1194,6 +1194,8 @@ def _queue_outbox_in_tx(
     cancel_op_id: str | None = None,
 ) -> None:
     """在 SQLite 写事务内原子登记待下发指令（绝不含明文令牌，配合 flush_pool_side_effects 消除丢单窗口，P1-04/P1-N08）。"""
+    if "recovery_token" in payload or "recovery_op_id" in payload:
+        raise ColabPoolError(409, "恢复任务只能随心跳下发")
     safe_pl = {str(k): v for k, v in payload.items() if str(k) not in ("agent_token", "token", "secret")}
     po = grab.setdefault("pending_outbox", [])
     if cancel_op_id:
@@ -1576,9 +1578,37 @@ def missing_identity(card, generation, first_sample=None):
     return hashlib.sha256(_json_dumps([generation, first_sample, *fields]).encode()).hexdigest()
 
 
+def idle_session(card, item):
+    """冷启前须由供给端明确证实原端点空闲，不能把缺失的忙闲采样当作空闲。"""
+    return (valid_endpoint(card.get("endpoint")) and item.get("endpoint") == card["endpoint"]
+            and item.get("host_id") in (None, card.get("host_id"))
+            and item.get("origin_op_id") in (None, card.get("origin_op_id"))
+            and str(item.get("status") or "ACTIVE").upper() in LIVE_SESSION_STATUSES
+            and item.get("local_busy") is False
+            and not any(item.get(k) for k in ("attempt_id", "guard_state", "remote_pid")))
+
+
+def _previous_web_session(card, item):
+    """仅供未领取的网页卡冷启识别上一代清单，不适用于指令、回执或已启动实例。"""
+    return (item.get("name") == "?" and card.get("state") == "launching"
+            and web_binding(card.get("session_name"), card)
+            and card.get("launch_op_id") and card.get("launch_claimed") != card["launch_op_id"]
+            and not card.get("process_started") and not card.get("agent_launched")
+            and item["instance_id"] == card.get("prev_instance_id") and idle_session(card, item))
+
+
 def session_conflict(card, item):
-    return any(card.get(k) and item.get(k) and card[k] != item[k]
-               for k in ("endpoint", "instance_id", "origin_op_id"))
+    if any(card.get(k) and item.get(k) and card[k] != item[k] for k in ("endpoint", "origin_op_id")):
+        return True
+    return bool(card.get("instance_id") and item.get("instance_id") and card["instance_id"] != item["instance_id"]
+                and not _previous_web_session(card, item))
+
+
+def rollback_instance(card):
+    """尚未投递就撤销时，下一轮仍从供给端认识的实例换代。"""
+    previous = card.pop("prev_instance_id", None)
+    if previous:
+        card["instance_id"] = previous
 
 
 def session_key(item, cards):

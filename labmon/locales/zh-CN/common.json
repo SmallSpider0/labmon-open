@@ -1363,6 +1363,8 @@
   "feat_colab_pool_admission_desc": "按物理卡寿命、池余额和成员近七天用量检查新申请与派单",
   "feat_colab_vm_slots_label": "Colab 同卡任务隔离",
   "feat_colab_vm_slots_desc": "仅受管实例上报槽位协议后可用，调度仍按单任务派发",
+  "feat_colab_agent_recovery_label": "Colab 热卡保卡重接",
+  "feat_colab_agent_recovery_desc": "供给端和实例均支持恢复协议时，可重接受限通道核对原租约",
   "feat_colab_result_isolation_label": "Colab 未交付产物隔离",
   "feat_colab_result_isolation_desc": "供给端和受管实例均确认隔离协议后才可保留本地结果并复用",
   "feat_colab_runtime_guard_label": "Colab 池独立看门狗",
