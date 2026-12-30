@@ -1449,21 +1449,6 @@ function diskPage(r = route()) {
   if (m.activeTab === "drive") return driveTab(r?.id || "");
   return diskTab();
 }
-// 独立顶层「人员与账号」页（#/people，仅管理员，#775）
-function peoplePage() {
-  if (LIVE && ME && !ME.admin) return `<div class="card empty">${esc(t("admin.people_admin_only"))}</div>`;
-  const F = D.fleet;
-  if (!F) return `<div class="card empty">${esc(t("admin.people_no_fleet"))}</div>` + peopleTab();
-  if (F.error) return fleetAlertBox(fleetAlerts(true, false)) + peopleTab();
-  const r = route(), o = fops(), P = fPanel();
-  const isMergeOp = o.op?.kind === "merge" && !!P.h && !P.sid && !P.pool;
-  const ph = isMergeOp ? DH.merge() : P.h && (P.sid && srvById(P.sid) ? DH.srv(P.sid) : !P.sid && P.pool ? DH.new(P.pool) : null);
-  let s = fleetAlertBox(fleetAlerts(true, false), true, true);
-  if (ph && !(r.drw && DH[r.drw.k](r.drw.id) === ph) && !(isMergeOp && r.drw?.k === "merge")) s += opStrip(P, ph);
-  if (P.h && !ph) s += `<div class="card" id="fpanel">${P.h}</div>`;
-  if (FERR && !P.h && !r.drw) s += `<div class="rn-err" style="margin:12px 0 0">${esc(FERR)}</div>`;
-  return s + peopleTab();
-}
 // 操作面板在某个抽屉里而那个抽屉没开着：页面顶上缩成一条，点「查看」打开它
 function opStrip(P, h) {
   const op = fops().op, x = P.sid ? srvById(P.sid) : null, st = op?.steps || [];

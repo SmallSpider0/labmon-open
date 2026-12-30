@@ -229,13 +229,13 @@
 <a id="c215"></a>
 ### 215. 全站统一存储展示组件（多存储域工作台与 Google Drive 两区共用）
 
-- **唯一实现（全量）**：`overview_js/storage.js`（`storageBar`、`storageTrendSvg`、`storageOverviewCard`、`diskTabsModel`、`diskTabsHtml`、`diskDomainSwitcherHtml`、`diskPublicSection`、`squarifyTreemap`、`diskWorkspaceSection`、`diskDrawer`、`driveDirRowsHtml`、`driveOwnerCard`、`driveSharedCard`、`driveTab`、`colabDriveResRow`、`colabDriveDrawer`）
-- **口径**：**全站统一存储展示组件（存储工作台与 Colab Drive 共用）**：存储页（`diskTab`）与 Colab Drive 存储块及独立侧滑抽屉（`driveOwnerCard`、`driveSharedCard`、`colabDriveDrawer`）共用 `overview_js/storage.js` 唯一存储组件群：`storageBar`（进度条+预警线+可选图例）、`storageTrendSvg`（30 天小/大趋势折线）与 `storageOverviewCard`（支持紧凑总览带 `strip=true` 与标准卡片两态）。存储工作台收口为顶部紧凑容量带、公共资源分区画廊（数据集与权重独立卡片网格 + 公共环境底部微卡流，含待清理置顶与 `⋯` 缓冲标记）与空间分布联动工作区（原生 SVG SpaceSniffer 1–3 层嵌套带标题头矩形图 + 右侧可展开按人树表，系统杂项收归树表末行，单击保留全盘结构联动展开、双击或点 `⤢` 局部放大，可切全图或完整 `.dkp` 宽表）；点 `↗`、宽表行或目录打开独立存储抽屉（`diskDrawer`，路由 `#/disk-drw/...`），与人物抽屉彻底解耦、不请求 `/fleet/person/`。Drive 额度取自账号配额，目录只扫白名单；从 Colab 池左栏 `Drive` 行 `明细 →` 打开 `#/colab/drive/<pool_id>` 独立侧滑抽屉（右上角保留「前往存储页 →」次入口）。
+- **唯一实现（全量）**：在线页壳 `web/src/pages/disk/`（`DiskPage.vue`、`DiskWideTable.vue`，共享 `web/src/utils/scrollActiveTab.ts` 与 `FilterMenu.vue`）；`overview_js/storage.js`（`storageBar`、`storageTrendSvg`、`storageOverviewCard`、`diskTabsModel`、`diskPublicSection`、`squarifyTreemap`、`diskWorkspaceParts`、`diskWorkspaceSection`、`diskWideTableModel`、`diskDrawer`、`driveDirRowsHtml`、`driveOwnerCard`、`driveSharedCard`、`driveTab`、`colabDriveResRow`、`colabDriveDrawer`）
+- **口径**：**全站统一存储展示组件（存储工作台与 Colab Drive 共用）**：在线存储页由预构建 Vue 3 岛 `v2-disk` 挂载 `DiskPage.vue`（顶栏选项卡 `<Teleport>`、多存储域 `.seg`/超 5 项复用 `FilterMenu.vue`、可排序宽表 `DiskWideTable.vue`），共享运行期 `v2-runtime`（Vue 3 runtime + `FilterMenu.vue`）；公共资源分区、SpaceSniffer 嵌套矩形图、独立存储抽屉（`diskDrawer`，路由 `#/disk-drw/...`）与 Colab Drive 存储块及侧滑抽屉（`driveOwnerCard`、`driveSharedCard`、`colabDriveDrawer`）仍复用 `overview_js/storage.js` 唯一实现（`diskWideTableModel` 为宽表唯一排序与热力投影），成员概览页 `#/people` 由 `v2-people`（`web/src/pages/people/`）渲染并复用宿主原语。Drive 额度取自账号配额，目录只扫白名单；从 Colab 池左栏 `Drive` 行 `明细 →` 打开 `#/colab/drive/<pool_id>` 独立侧滑抽屉（右上角保留「前往存储页 →」次入口）。
 
 <a id="c224"></a>
 ### 224. 前端轻量自绘单选筛选菜单（无原生 `<select>`、无图标叠加、超 8 项自动搜索）
 
-- **唯一实现（全量）**：`common.js`（`filterMenuDomId`、`filterMenuQuery`、`filterMenu`、`filterMenuSearch`、`filterMenuKey`、`visualViewBand`、`placePopVert`、`filterMenuPlace`、`filterMenuViewportBind`、`filterMenuFocusOpen`）
+- **唯一实现（全量）**：旧壳 `common.js`（`filterMenuDomId`、`filterMenuQuery`、`filterMenu`、`filterMenuSearch`、`filterMenuKey`、`visualViewBand`、`placePopVert`、`filterMenuPlace`、`filterMenuViewportBind`、`filterMenuFocusOpen`）；Vue 3 岛共享 `web/src/components/FilterMenu.vue`（经 `v2-runtime` 全局 `__LABMON_V2_SHARED__` 供 `v2-log`、`v2-disk` 等岛共用）
 - **口径**：**前端轻量自绘单选筛选菜单（无原生 `<select>`、无图标叠加、超 8 项自动搜索）**：工作台记录页（分类、服务器、成员及推送子维度）、项目页（>5 台时间线主机、>5 项任务明细计划项）、共享盘目录归属（`storage.js`）以及动态项超 4 个的公告可见范围（`announce.js`）与共享主机共有池/独立主机选择器（`account.js`）共用 `common.js:filterMenu` 渲染单层可点击选项浮层（带 `aria-haspopup="listbox"`、`aria-expanded`、`role="listbox"`/`role="option"`、`aria-selected`），选项超 8 项自动在浮层顶部附即时搜索框由 `filterMenuSearch` 就地过滤、键盘上下/Home/End/Enter/Esc 由 `filterMenuKey` 统一处理、定位统一走 `visualViewBand` + `filterMenuPlace` + `filterMenuViewportBind` 同时兼容软键盘 `visualViewport` 缩小与窄屏高 iframe 父滚动，彻底消除二级筛选下拉与 macOS/Safari 原生 `<select>` 忽略左内边距导致的图标叠加问题。
 
 <a id="c235"></a>

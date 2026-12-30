@@ -908,12 +908,15 @@ if (!editHtml.includes('data-cedf="sub_grant_day"') || !editHtml.includes('value
         ov["disk"] = dv
         src = collect.render_offline("overview.html", ov)
         js = (
-            "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
+            "const fs=require('fs'), vm=require('vm'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
             "const payload=JSON.parse(fs.readFileSync(0,'utf8'));\n"
             "const m=payload.html.match(/<script>([\\s\\S]*)<\\/script>/);\n"
             "const w=mkCtx(m[1], payload.ov, {hash: '#/disk', filename: 'overview.js'});\n"
-            "const out=w.document.getElementById('view').innerHTML;\n"
-            "const tbl=run(w, 'STG_TM_VIEW=\"table\"; render(false); document.getElementById(\"view\").innerHTML');\n"
+            "new vm.Script(fs.readFileSync('labmon/web_dist/v2-runtime.js','utf8'),{filename:'v2-runtime.js'}).runInContext(w);\n"
+            "new vm.Script(fs.readFileSync('labmon/web_dist/v2-disk.js','utf8'),{filename:'v2-disk.js'}).runInContext(w);\n"
+            "const out=run(w, 'render(true); document.getElementById(\"view\").innerHTML');\n"
+            "(async()=>{run(w, 'STG_TM_VIEW=\"table\"; render(false);'); await Promise.resolve(); await Promise.resolve();\n"
+            "const tbl=w.document.getElementById('view').innerHTML;\n"
             "const bar=run(w, 'diskBar(D.disk)');\n"
             "const drw=run(w, 'FDK={manage:true}; POP={k:\"menu:fm:dkown:sys_wk\",id:\"\"}; diskOwner(\"公共\", true)');\n"
             "console.log(JSON.stringify({\n"
@@ -923,7 +926,7 @@ if (!editHtml.includes('data-cedf="sub_grant_day"') || !editHtml.includes('value
             "  hasLegendMatch: /<i class=\"dot\\s*\" style=\"background:var\\(--pub\\)\"><\\/i>公共 /.test(bar),\n"
             "  hasUnclaimedGray: (out.includes('>unclaimed</b>') && tbl.includes('<b>unclaimed</b>')) && out.includes('background:var(--muted)'),\n"
             "  hasSplitOpt: drw.includes('data-fmopt=\"dkown:sys_wk\" data-fmval=\"sys_wk\"') && drw.includes('单独列出（sys_wk/）') && drw.includes('data-fmopt=\"dkown:sys_wk\" data-fmval=\"\"') && drw.includes('默认（公共）') && !drw.includes('<select'),\n"
-            "}));\n"
+            "}));})().catch(e=>{console.error(e);process.exit(1);});\n"
         )
         p = self._run_node(js, {"html": src, "ov": ov})
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -2854,7 +2857,12 @@ class HostMaintenancePageTest(LargeTest):
             "O.navigator.language='en-US';O.navigator.languages=['en-US'];run(O,'setLangPref(\"auto\")');\n"
             "const sideEn=O.document.getElementById('side').innerHTML,tabEn=O.document.getElementById('tabbar').innerHTML,topEn=O.document.getElementById('top').innerHTML;\n"
             "O.document.body.classList.add('mini');const sideMiniEn=run(O,'side(route())');O.document.body.classList.remove('mini');\n"
-            "const dkpEn=run(O,'diskWideTableHtml(D.disk,diskActiveDomainId(D.disk))');\n"
+            "const vm=require('vm'),rtJs=fs.readFileSync('labmon/web_dist/v2-runtime.js','utf8'),dkJs=fs.readFileSync('labmon/web_dist/v2-disk.js','utf8');\n"
+            "new vm.Script(rtJs,{filename:'v2-runtime.js'}).runInContext(O);new vm.Script(dkJs,{filename:'v2-disk.js'}).runInContext(O);\n"
+            "const dkpHost=O.document.createElement('div');\n"
+            "run(O,'STG_TM_VIEW=\"table\"');const dkpCtx=run(O,'buildOverviewDiskContext({kind:\"disk\"})');\n"
+            "const dkpH=O.__LABMON_V2__.mountDisk(dkpHost,run(O,'buildOverviewDiskBridge()'),{lang:'en',context:dkpCtx});\n"
+            "const dkpEn=dkpHost.innerHTML;dkpH.unmount();run(O,'STG_TM_VIEW=\"split\"');\n"
             "run(O,'setLangPref(\"zh-CN\")');const sideZh=O.document.getElementById('side').innerHTML,langZh=O.document.documentElement.lang;\n"
             "run(O,'setLangPref(\"en\")');const sideEn2=O.document.getElementById('side').innerHTML,langEn=O.document.documentElement.lang;\n"
             "const moreEn=run(O,'morePanel(route())');\n"

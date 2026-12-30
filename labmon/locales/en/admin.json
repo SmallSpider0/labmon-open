@@ -364,6 +364,7 @@
   "fleet_empty_none": "No platform hosts registered yet",
   "people_admin_only": "People and account management is visible to admins only.",
   "people_no_fleet": "Lab hosts are not configured yet. You can still manage existing accounts; register people in the dashboard host config to add more.",
+  "people_need_serve": "Open the people and accounts page via labmon serve.",
   "fleet_op_step": "{op}: step {cur} / {tot}",
   "fleet_op_stopped": "{op} stopped",
   "fleet_op_done": "{op} complete",

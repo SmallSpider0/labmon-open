@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, onUpdated, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, onUpdated, reactive, ref, watch } from "vue";
 import type { Language, RecordRow as RecordRowData, RecordView, ReportTriage, ReportsSummary } from "../../../../labmon/types/api.generated";
 import { type RecordsApiClient, createRecordsApiClient } from "../../api/client";
 import type { OverviewHostBridge, RecordsFilter, RecordsHostContext } from "../../bridge/types";
 import FilterMenu, { type FilterMenuOption } from "../../components/FilterMenu.vue";
+import { createActiveTabScroller } from "../../utils/scrollActiveTab";
 import RecordRow from "./RecordRow.vue";
 import {
   LOG_DAYS,
@@ -74,11 +75,11 @@ const onTabClick = (ev: MouseEvent, href: string) => {
   props.bridge.nav(href);
 };
 
+const tabScroller = createActiveTabScroller();
+const activeTabContainer = () => tabsTarget.value || tabsFallback.value;
+
 const scrollActiveTab = () => {
-  nextTick(() => {
-    const active = tabsTarget.value?.querySelector?.(".ftab.on") as HTMLElement | null;
-    active?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-  });
+  tabScroller.schedule(activeTabContainer());
 };
 
 onMounted(() => { resolveTabsTarget(); props.bridge.syncTopHeight?.(); scrollActiveTab(); });
@@ -89,7 +90,8 @@ const fKey = computed(() => filterKeyOf(flt()));
 const isNotify = computed(() => flt().cat === "notify");
 const curEffView = computed(() => effView(flt()));
 const isReport = computed(() => isReportView(flt()));
-watch([() => curEffView.value, () => isReport.value, () => tabsTarget.value], scrollActiveTab);
+const viewsSig = computed(() => (st.views ? LOG_VIEWS.map(([v]) => st.views?.[v] ?? "").join(",") : ""));
+watch([() => curEffView.value, () => isReport.value, () => tabsTarget.value, () => viewsSig.value, () => props.lang], scrollActiveTab);
 const hasPending = computed(() => lPending(flt()));
 const pendingOn = computed(() => isReport.value && hasPending.value);
 const logKeepHelpHtml = computed(() => { void props.lang; return props.bridge.helpTipHtml?.("log_keep") ?? ""; });
@@ -334,7 +336,7 @@ watch(
   { immediate: true },
 );
 
-onBeforeUnmount(() => { if (qTimer) clearTimeout(qTimer); store.dispose(); });
+onBeforeUnmount(() => { if (qTimer) clearTimeout(qTimer); tabScroller.cancel(); store.dispose(); });
 </script>
 
 <template>

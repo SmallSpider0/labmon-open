@@ -33,7 +33,7 @@ function createHarness(W, groupFilter = null) {
       e => R.push({g, n, ok: false, d: String(e && e.stack || e).split("\n").slice(0, 4).join(" | ").slice(0, 700)})));
   }
 
-  const raw = html => /<i id=x>|<script>|<!--/.test(html);                 // 没转义的恶意字符串
+  const raw = html => /<i id=x>|<script>|<!--(?!(?:v-if)?-->)/.test(html);                 // 没转义的恶意字符串（忽略 Vue 3 内部 <!--v-if--> 与 <!----> 锚点注释）
   const text = html => html.replace(/<[^>]*>/g, " ");
   const tips = html => [...html.matchAll(/data-tip="([^"]*)"/g)].map(m => m[1]).join("\n");
   // 全局 SVG 防拉伸不变量（#1162）：含 preserveAspectRatio="none" 的 <svg> 严禁含 <text>/<tspan>/<circle>/<ellipse>，且带可见描边（含属性、内联 style 与祖先 <svg>/<g> 继承）的 <path>/<polyline>/<line>/<rect>/<polygon> 必须声明 vector-effect="non-scaling-stroke"
@@ -115,9 +115,20 @@ function createHarness(W, groupFilter = null) {
   const NOW = OV.generated, H = 3600;
   freezeClock(NOW * 1000);          // “现在”就是快照的 generated（dom.js 的 freezeClock），之后建的上下文都用它
 
+  const _V2_DIST_DIR = path.resolve(__dirname, "../../..", "labmon", "web_dist");
+  const _V2_PEOPLE_SCRIPTS = ["v2-runtime.js", "v2-people.js"].map(f => {
+    const p = path.join(_V2_DIST_DIR, f);
+    return fs.existsSync(p) ? {name: f, script: new vm.Script(fs.readFileSync(p, "utf8"), {filename: f})} : null;
+  });
+  function injectV2People(O) {
+    if (!O || O.__LABMON_V2__?.mountPeople) return O;
+    for (const s of _V2_PEOPLE_SCRIPTS) if (s) s.script.runInContext(O);
+    return O;
+  }
   // 记录卡与记录页不经 fetch：recs 直接给出构造的记录；记录卡展开、选项卡由 RTAB 指定
   function ovCtx(snap, rows, hash = "#/") {
     const O = mkCtx(ovSrc, snap, {hash, filename: "overview.js"});
+    injectV2People(O);
     O.RR = rows; O.RTAB = "done";
     run(O, `recs = q => ({rows: RR, gen: D.generated, more: true});
       ST.get = (k, d) => k === "cardOpen" ? {"rec:home": 1, "rec:host": 1} : k === "recTab" ? {home: RTAB, host: RTAB} : d;`);
@@ -176,8 +187,10 @@ function createHarness(W, groupFilter = null) {
   };
   function accCtx(snap, me, hash = "#/", extra = {}) {
     const O = mkCtx(ovSrc, snap, {hash, filename: "overview.js", me, ...extra});
+    injectV2People(O);
     O.RR = RR;
     run(O, "recs = q => ({rows: RR, gen: D.generated, more: true})");
+    if (hash === "#/people") run(O, "render(true)");
     return O;
   }
 
@@ -190,7 +203,7 @@ function createHarness(W, groupFilter = null) {
     OV, OVE, OVS, PJ, PJE, PJS, RR, RRE, EVN, EVE, OVU, OVUM, OVUP, OVMG, OVMGU, PJMG,
     NOW, H, ROUTES, TABS,
     mkCtx, run, fire, freezeClock, leak, ADMIN_ME,
-    ovCtx, pjCtx, el, app, side, drw, focusText, clickOn, page, defs, once,
+    ovCtx, injectV2People, pjCtx, el, app, side, drw, focusText, clickOn, page, defs, once,
     USER_ME, PUB_ME, OWNER_ME, USERS, accCtx,
     get O() {
       if (!sharedO) sharedO = ovCtx(OV, RR);

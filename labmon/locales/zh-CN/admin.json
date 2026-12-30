@@ -364,6 +364,7 @@
   "fleet_empty_none": "当前还没有登记的平台服务器",
   "people_admin_only": "组内人员与账号管理只有管理员看得到。",
   "people_no_fleet": "还没有配置组内服务器。可以管理已登记人员的账号；如需新增人员，请管理员在看板主机登记。",
+  "people_need_serve": "请通过 labmon serve 打开人员与账号页。",
   "fleet_op_step": "{op}进行中：第 {cur} / {tot} 步",
   "fleet_op_stopped": "{op}停下了",
   "fleet_op_done": "{op}完成",

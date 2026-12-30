@@ -1,8 +1,20 @@
 {
   "entries": {
+    "v2-runtime": {
+      "file": "v2-runtime.js",
+      "sha256": "31a9228b7e509c917d665cfb4b512a2b88578bb356564116b0815976c96655c4"
+    },
     "v2-log": {
       "file": "v2-log.js",
-      "sha256": "b73b428b434b365e02c608a0a4a20fe9e3f9f546caef27029134ed676832c9a8"
+      "sha256": "71462fff0582d0d25a4f230291b3475cee290c9d8a8e2db8e70b91ffdc6db235"
+    },
+    "v2-people": {
+      "file": "v2-people.js",
+      "sha256": "b16aed96c587f91d80fe41a0f5244c62540b21e400945578557cdecc237195e1"
+    },
+    "v2-disk": {
+      "file": "v2-disk.js",
+      "sha256": "7e0d3a74f79d9b5fda18cd8d31c8c01222c19352d1a639dde65e751cfe25d81e"
     }
   },
   "format": "iife",

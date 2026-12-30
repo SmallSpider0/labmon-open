@@ -8,7 +8,7 @@
   },
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "build": "node scripts/build.mjs",
     "typecheck": "vue-tsc -p tsconfig.json --noEmit --pretty false && tsc -p tsconfig.node.json --noEmit --pretty false",
     "typecheck:api": "tsc -p tsconfig.api.json --noEmit --pretty false",
     "test": "vitest run"

@@ -596,17 +596,11 @@ module.exports = function register(ctx) {
     has(colabPage, 'class="pool-ws-grid"', "Colab 一级页应复用 54:46 双栏 .pool-ws-grid");
     assertAllTablesInScroll(colabPage, "#768/#1173 colabPage");
 
-    // 4. 管理员共享盘页（默认联动与宽表视图）与普通用户共享盘页：表格均在 .scroll 内且零异常泄漏
+    // 4. 管理员共享盘页（默认联动视图）与普通用户共享盘页：表格均在 .scroll 内且零异常泄漏（宽表已迁至 web/tests/disk-page.spec.ts）
     const admDisk = page(A, "#/disk");
     clean(admDisk, "#768 管理员共享盘页");
     has(admDisk, 'data-stg-tree-pane="1"');
     assertAllTablesInScroll(admDisk, "#768 admDisk");
-    run(A, 'STG_TM_VIEW = "table";');
-    const admDiskTbl = page(A, "#/disk");
-    clean(admDiskTbl, "#768 管理员共享盘宽表");
-    has(admDiskTbl, '<table class="dkp">');
-    assertAllTablesInScroll(admDiskTbl, "#768 admDiskTbl");
-    run(A, 'STG_TM_VIEW = "split";');
     const U = accCtx(OVU, OWNER_ME, "#/disk");
     const usrDisk = page(U, "#/disk");
     clean(usrDisk, "#768 普通用户共享盘页");
@@ -845,10 +839,7 @@ module.exports = function register(ctx) {
     run(A, 'DK_SORT = {col: "d24", dir: -1}');
     const dkD24Split = page(A, "#/disk");
     has(dkD24Split, 'class="stg-sort-btn on" data-dksort="d24"', "默认联动树表按 24h 排序应高亮按钮");
-    run(A, 'STG_TM_VIEW = "table"');
-    const dkD24 = page(A, "#/disk");
-    has(dkD24, 'class="dk-sort on r" aria-sort="descending"><button type="button" class="dk-th-btn" data-dksort="d24"', "宽表按 24 小时降序应标箭头与 aria-sort");
-    run(A, 'STG_TM_VIEW = "split"; DK_SORT = {col: "b", dir: -1}');
+    run(A, 'DK_SORT = {col: "b", dir: -1}');
 
     // 4. Colab Drive 横幅分级：非高优提示用紧凑灰底 .storage-note，高优超过 85% 用彩色告警横幅
     const mkOwn = drive => ({pool_id: "colab:boss", owner: "boss", label: "Boss 池", is_owner: true, drive});

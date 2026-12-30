@@ -238,7 +238,7 @@ module.exports = function register(ctx) {
     has(h, "专用池已占 3 / 4 卡（2 台）", "专用池分组按卡数与台数展示");
     has(h, "还能开 1 卡；端口自动挑", "专用池剩 1 卡（min(4-3, 2)）");
     has(h, "PERSON4 的作业在平台上找不到", "核对的提醒"); has(h, "掉线");
-    const p = page(O, "#/people"); has(p, "NEWBIE"); has(page(O, "#/people/NEWBIE"), "下个月来");
+    has(page(O, "#/people/NEWBIE"), "下个月来");
     const d = page(O, "#/disk"); has(d, "OWNER"); has(d, "stray_dir");
   });
   t("overview", "共享盘公共资源行标记、独立柔和色、抽屉目录拆出与 diskBar 图例一致（#912）", () => {
@@ -250,20 +250,9 @@ module.exports = function register(ctx) {
     ok(!ovHtml.includes("var(--border)"), "overview.html 不应引入未定义的 var(--border)");
     const dh = page(C, "#/disk");
     clean(dh, "#912 共享盘页");
-    // 联动树表与宽表：公共行使用 var(--pub) 标识色，树表不重复贴「公共资源」徽章，宽表保留徽章与一级目录副文案
+    // 联动树表：公共行使用 var(--pub) 标识色且不重复贴「公共资源」徽章；宽表视图已迁至 web/src/pages/disk/DiskWideTable.vue
     has(dh, 'background:var(--pub)', "共享盘页应为公共行与 diskBar 使用 var(--pub)");
     ok(!dh.includes('>公共资源</b><span class="badge b-pub'), "树表「公共资源」行不应紧挨着重复贴「公共资源」徽章");
-    run(C, 'STG_TM_VIEW = "table";');
-    const dhTbl = page(C, "#/disk");
-    clean(dhTbl, "#912 共享盘宽表");
-    has(dhTbl, 'class="badge b-pub nw"', "宽表公共行应带轻量 .b-pub 徽章");
-    has(dhTbl, ">公共资源</span>", "宽表公共行徽章文案应为公共资源");
-    has(dhTbl, 'class="sm mut dk-pub-dirs"', "宽表公共行应展示包含的一级目录副文案");
-    has(dhTbl, ".vscode-server/、datasets/、envs/、labmon/", "副文案应展示公共包含的一级目录");
-    has(tips(dhTbl), "公共归属与系统目录：.vscode-server/、datasets/、envs/、labmon/、weights/", "悬停提示应展示公共目录明细");
-    // 未认领目录仍显示灰色圆点与「目录」字样
-    ok(/background:var\(--muted\)[\s\S]*?<b>stray_dir<\/b>\s*<span class="sm mut nw"[^>]*>目录<\/span>/.test(dhTbl), "未认领目录应保持灰色与目录标记");
-    run(C, 'STG_TM_VIEW = "split";');
     // diskBar 中公共色块与下方图例一致使用 var(--pub)
     const barHtml = run(C, "diskBar(D.disk)");
     ok(/style="[^"]*background:var\(--pub\)[^"]*"[^>]*>公共</.test(barHtml) || /background:var\(--pub\)[\s\S]*?公共/.test(barHtml), "diskBar 色块应包含公共与 var(--pub)");
@@ -409,18 +398,9 @@ module.exports = function register(ctx) {
     const O = ovCtx(OV, RR);
     const ab = run(O, '["PERSON3", "PERSON4", "PERSON12", "OWNER", "alice-2", "ab_cd", "张三丰", ""].map(pabbr).join(",")');
     ok(ab === "P3,P4,P12,OW,A2,AC,张三,?", "缩写：" + ab);
-    const p = page(O, "#/people");
-    has(p, ">P3</span>"); has(p, ">P4</span>"); ok(!p.includes(">PER</span>"), "人员卡头像还是 PER");
-    has(p, 'style="--pc:', "共享盘上有配色的人，头像沿用那份配色");
-    const grid = p.slice(p.indexOf("people-grid"));
-    ok(!/class="ib"|data-place="card"/.test(grid), "人员卡上还有没文字的图标按钮");
-    has(grid, '<span class="pk sm">服务器</span>'); has(grid, '<span class="pk">看板账号</span>');
-    has(p, ">修改默认设置</button>", "默认设置是带文字的按钮");
     has(page(O, "#/people/OWNER"), "分配一台</button>", "分配一台在人员抽屉里");
-    // 提醒：平台服务器选项卡完整显示、指标条在；人员页收成一行可展开不放指标条；共享盘页独立无平台提醒条（#775）
+    // 提醒：平台服务器选项卡完整显示、指标条在；共享盘页独立无平台提醒条（#775）
     const sv = page(O, "#/hosts/scm"); has(sv, '<div class="fsum usum">'); has(sv, '<div class="alerts"><div>⚠');
-    const ph = page(O, "#/people"); ok(!ph.includes('<div class="fsum'), "#/people 还有指标条");
-    ok(/<details class="alerts fold fleet-al" data-fold="fleetal" ><summary>[\s\S]*?⚠ 组内 \d+ 条提醒/.test(ph), "#/people 的提醒没收成一行");
     const dh = page(O, "#/disk"); ok(!dh.includes('<div class="fsum'), "#/disk 还有指标条"); has(dh, "data-storage-card");
     // 独立共享盘页（#/disk）必须完整保留 notify: true 与 notify: false 两类告警，与侧栏告警角标一致（#775 复审回归）
     has(dh, "共享盘：OWNER 24 小时涨了 40 GiB", "管理员共享盘页必须显示 notify:true 的暴涨告警");
@@ -430,26 +410,11 @@ module.exports = function register(ctx) {
     // 统一主机页（#/hosts）顶部提醒条与侧栏「主机」角标口径一致：无重复自用机，但展示平台服务器非重复告警并链向 #/hosts/scm
     const ha = page(O, "#/hosts");
     has(ha, '<a href="#/hosts/scm">平台服务器</a>', "#/hosts 应展示平台服务器告警并链向平台选项卡");
-    run(O, 'const G0 = ST.get; ST.get = (k, d) => k === "cardOpen" ? {fleetal: true} : G0(k, d)');
-    has(page(O, "#/people"), 'data-fold="fleetal" open>', "展开后重画又收起");
     has(ovHtml, ".pop:has(> .pform) { width: min(560px", "人员设置浮窗的宽度");
-  });
-  t("overview", "人员卡按当前管理员显示我（#70）", () => {
-    const O = ovCtx(OV, RR);
-    run(O, 'ME = {...ME, fleet_person: "ME"}');
-    has(page(O, "#/people"), '>ME</b><span class="chip">我</span>');
-    run(O, 'ME = {...ME, fleet_person: "PERSON3"}');
-    has(page(O, "#/people"), '>PERSON3</b><span class="chip">我</span>');
-    ok(!page(O, "#/people").includes('>ME</b><span class="chip">我</span>'));
   });
 
   t("overview", "人员卡（#52）：借卡的用量算给借的人，主人那边记“借出”；自用主机也有占比条与逐小时条", () => {
-    const p = page(O, "#/people");
-    ok(!p.includes("看主机页") && !p.includes("自用主机的用量"), "自用主机不再特殊化");
-    const card = n => { const i = p.indexOf(`aria-label="${n} 的详情"`); const j = p.indexOf('class="fc pc', i); return p.slice(i, j < 0 ? undefined : j); };
-    const me = card("ME"), ow = card("OWNER");
-    has(me, "实验 88%"); has(me, "+1 台"); has(page(O, "#/people/ME"), "借 OWNER · 15105"); has(me, "借 OWNER 的 15105 16 小时");
-    has(ow, "借出 16 小时（35%）"); has(ow, "借给 ME 16 小时（15105）"); ok(!ow.includes("实验时利用率"), "借出不算进主人的利用率");
+    has(page(O, "#/people/ME"), "借 OWNER · 15105");
     has(page(O, "#/hosts/scm"), "fc-hs", "卡片墙"); ok((page(O, "#/hosts/scm").match(/class="fc-hs"/g) || []).length === 7, "自用主机的卡也有逐小时条（关机的那台没有）");
     const sa = page(O, "#/hosts/scm/srv/srv-a"); has(sa, "近 7 天"); has(sa, "近 30 天");
     has(run(O, 'hourStrip(D.fleet.servers[0], true)'), "借给 ME");
@@ -462,8 +427,7 @@ module.exports = function register(ctx) {
     const po = run(O, `perHist({d: {name: "OWNER", days: [{t: ${NOW - 86400}, h: {keepalive: 8, lent: 16}, util_job: null}], total: {...D.fleet.holders.find(h => h.holder === "OWNER")},
       servers: [{id: "srv-b", first: ${NOW - 86400}, last: ${NOW}, hours: 24, frac: {job: 0, lent: 0.66}, util_job: null, lent: 16, lent_to: [{id: "srv-b", to: "ME", h: 16}]}]}})`);
     has(po, "借出 16 小时"); has(po, "借出</span>", "图例"); clean(po, "主人的近 30 天");
-    // #716：人员页与人员抽屉标注三套按人用量口径；公共固定机在 perHist 中标注「公共固定机」并链向主机页，不误标「已不在清单里」
-    has(p, 'data-help="usage_scopes"', "人员页应挂三套用量口径问号提示");
+    // #716：人员页（已迁至 web/tests/people-page.spec.ts）与人员抽屉标注三套按人用量口径；公共固定机在 perHist 中标注「公共固定机」并链向主机页，不误标「已不在清单里」
     has(page(O, "#/people/ME"), 'data-help="usage_scopes"', "人员抽屉近 30 天应挂三套用量口径问号提示");
     const pubHist = run(O, `(() => {
       const prev = D.hosts.slice();
@@ -596,24 +560,10 @@ module.exports = function register(ctx) {
     has(narrow, ".dku:not(.lwt):not(.wdt):not(.storage-bktbl) tr:not(:first-child) { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));", "窄屏 3 列带标签网格行");
     has(narrow, ".dku.storage-bktbl tr:not(:first-child) { display: grid; grid-template-columns: minmax(0, 1fr) auto;", "Drive 分布表窄屏专用 2 列网格");
     has(narrow, ".dkp tr.link { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));", "按人表窄屏 3 列带标签网格行");
-    run(O, 'STG_TM_VIEW = "table";');
-    const d = page(O, "#/disk"), hd = d.slice(d.indexOf('<table class="dkp">'));
-    run(O, 'STG_TM_VIEW = "split";');
-    ok(hd.length > 20, "宽表视图按人表没有 dkp");
-    for (const c of ["近 30 天", "文件数", "最近修改"]) has(hd, `hide-sm">${c}</th>`, "窄屏收起 " + c);
-    has(hd, 'hide-sm" aria-sort=', "7 天列应在窄屏收起并支持排序");
-    has(hd, 'data-dksort="b"', "占用列应支持表头排序");
-    has(hd, 'data-dksort="d24"', "24 小时列应支持表头排序");
-    has(hd, 'data-dksort="d7"', "7 天列应支持表头排序");
-    has(hd, 'data-dksort="cold"', "90 天没改列应支持表头排序");
-    has(hd, '<th class="r">统计于</th>', "窄屏留着 统计于");
-    ok(!/<td class="nw"><i class="dot"/.test(hd), "按人表第一列不该 nowrap：长目录名会把右边几列挤出去");
-    // #179：只剩已删除单位、没有现存单位（t0 为空且 pending 为 0）的行不出现在「按人」表里，不出现「还没扫（0 个」
-    ok(!hd.includes("EXPORT_GONE"), "只剩已删除单位的行不该出现在按人表里");
-    ok(!hd.includes("还没扫（0 个"), "不该出现自相矛盾的「还没扫（0 个」");
-    has(hd, "stray_dir", "仍有待扫目录的行照常显示");
-    has(hd, "还没扫（3 个目录排着）", "pending > 0 时照常写还没扫");
-    ok(run(O, 'personDiskLine("EXPORT_GONE")') === "", "人员卡不该把只剩已删除单位的行写成待扫描");
+    // 宽表排序与展示断言已迁至 web/tests/disk-page.spec.ts；此处保留数据模型校验
+    const wm = run(O, 'diskWideTableModel(diskDetailData(), "@shared")');
+    ok(wm.rows.some(r => r.name === "stray_dir" && r.pending === 3), "仍有待扫目录的行照常返回");
+    ok(!wm.rows.some(r => r.name === "EXPORT_GONE"), "只剩已删除单位的行不该出现在宽表模型里");
   });
   t("overview", "共享盘增长的关注档（#108）：7 天内占满或暴涨告警「暴涨」，30 天内「在涨」，不只靠颜色、不借告警红", () => {
     const G = 2 ** 30, free = run(O, "D.disk.df.free"), lv = x => run(O, `diskHeat(${JSON.stringify(x)})?.lv ?? null`);
@@ -633,14 +583,6 @@ module.exports = function register(ctx) {
     const dSplit = page(O, "#/disk");
     has(dSplit, "heat-hi", "默认联动树表 OWNER 暴涨行应标高");
     has(dSplit, "⇈暴涨</span>", "默认联动树表带暴涨文字与箭头");
-    run(O, 'STG_TM_VIEW = "table";');
-    const d = page(O, "#/disk"), hd = d.slice(d.indexOf('<table class="dkp">'));
-    run(O, 'STG_TM_VIEW = "split";');
-    const own = hd.slice(hd.indexOf('data-drw="#/disk-drw/%40shared/OWNER"') - 110); ok(own.slice(0, 110).includes("heat-hi"), "OWNER 有暴涨告警：行标高");
-    has(own, '⇈暴涨</span>', "带文字与箭头"); has(own, '<span class="heat-n hi">+6.5</span>', "24 小时数字同色加粗");
-    ok(!hd.includes("color:var(--bad)\">+"), "增量不再用告警红");
-    const people = page(O, "#/people");
-    has(people, "⇈暴涨</span> · 共享盘", "人员卡把增长标记放在共享盘读数前");
     const css = ovHtml.replace(/\s+/g, " ");
     ok(/--heat: #[0-9a-f]{6}/.test(css) && !/--heat: var\(--(bad|warn|ok|accent)\)/.test(css), "关注档有自己的颜色");
   });
@@ -3424,8 +3366,7 @@ function registerStandaloneHosts({ok, ta, clean, has, ovSrc, mkCtx, RR, run, el,
     const uPubDrw = drw(U, "#/host-drw/lab-fix-1");
     ok(!uPubDrw.includes('data-wstart="lab-fix-1"') && !run(U, '(() => { POP = {k: "menu:host-more", id: "lab-fix-1"}; const s = hostDrawer("lab-fix-1"); POP = null; return s; })()').includes('data-wstart="lab-fix-1"'), "普通用户在公共固定机抽屉绝不能看到启动 worker");
     ok(!uPubDrw.includes("bob") && !uPubDrw.includes("charlie"), "普通用户在公共固定机抽屉绝不能看到授权名单");
-    // 彻底拦截 #/people 与 #/people/OWNER
-    has(page(U, "#/people"), "组内人员与账号管理只有管理员看得到");
+    // 彻底拦截 #/people 与 #/people/OWNER（在线 #/people 页面守卫已迁至 web/tests/people-page.spec.ts）
     page(U, "#/people/OWNER");
     ok(!run(U, "DKEY"), "普通用户访问 #/people/OWNER 不得打开人员抽屉");
     // #/me 收口（#756）：移除重复的「我的算力」表、外部主机卡片墙与 Colab 区块，保留页头紧凑摘要与命令行

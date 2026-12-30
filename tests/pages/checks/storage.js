@@ -15,12 +15,9 @@ module.exports = function registerStorageChecks(ctx) {
     const h = page(O, "#/disk");
     clean(h, "存储页 v2");
     ok(!/<select\b/i.test(h), "存储页严禁出现原生 <select>");
-    has(h, 'data-stg-domain="@shared"');
-    has(h, 'data-stg-domain="bay"');
-    has(h, 'data-stg-domain="local:gpu-ext"');
     has(el(O, "top").innerHTML, ">存储<");
 
-    // 三板块自上而下顺序：顶部紧凑容量带 → 公共资源分区画廊 → 空间分布与明细工作区
+    // 三板块自上而下顺序：顶部紧凑容量带 → 公共资源分区画廊 → 空间分布与明细工作区（多存储域切换已迁至 web/tests/disk-page.spec.ts）
     const iOverview = h.indexOf('class="card stg-ov-strip"');
     const iPub = h.indexOf('data-stg-pub="1"');
     const iWs = h.indexOf('data-stg-tm="1"');
@@ -29,21 +26,6 @@ module.exports = function registerStorageChecks(ctx) {
     ok(!h.includes('class="kpis"'), "顶部紧凑容量带不应再堆叠 4 张大块 KPI 卡");
     ok(!h.includes('class="tm-list'), "空间分布下方不应再渲染重复的 .tm-list 卡片网格");
     ok(!h.includes('data-fold="diskMisc"'), "页底不应再保留独立的系统杂项折叠条");
-
-    // >5 个存储域时自动切为 filterMenu（仍无原生 <select>）
-    const S6 = clone(OV);
-    S6.disk.domains = [
-      {domain_id: "@shared", kind: "shared", df: S6.disk.df, at: NOW, pending: 0},
-      {domain_id: "bay", kind: "shared", df: S6.disk.df, at: NOW, pending: 0},
-      {domain_id: "ridge", kind: "shared", df: S6.disk.df, at: NOW, pending: 0},
-      {domain_id: "local:n1", kind: "local", df: S6.disk.df, at: NOW, pending: 0},
-      {domain_id: "local:n2", kind: "local", df: S6.disk.df, at: NOW, pending: 0},
-      {domain_id: "local:n3", kind: "local", df: S6.disk.df, at: NOW, pending: 0},
-    ];
-    const h6 = page(ovCtx(S6, RR, "#/disk"), "#/disk");
-    clean(h6, "存储页 v2 多存储域 filterMenu");
-    has(h6, 'data-fmenu="stg:domain"');
-    ok(!/<select\b/i.test(h6), ">5 个存储域也不得出现原生 <select>");
   });
 
   // 辅助：用 OV.disk 中服务端唯一构树产出的 tree / public_resources 模拟 /api/disk/*（含 depth=1..3 descendants 与 category_counts）
@@ -99,6 +81,7 @@ module.exports = function registerStorageChecks(ctx) {
   function mkDiskCtx(snap, opts = {}) {
     const timers = [];
     const C = mkCtx(ovSrc, snap, {hash: "#/disk", filename: "overview.js", me: {...ADMIN_ME, scopes: ["read", "admin", "project", "deploy"]}, ...opts});
+    ctx.injectV2People(C);
     C.setTimeout = fn => { timers.push(fn); return timers.length; };
     const flush = async () => {
       for (let i = 0; i < 4; i++) {
@@ -225,7 +208,6 @@ module.exports = function registerStorageChecks(ctx) {
     has(h, 'data-stg-tmode="d7"');
     has(h, 'data-stg-tview="split"');
     has(h, 'data-stg-tview="map"');
-    has(h, 'data-stg-tview="table"');
     has(h, 'data-stg-tree-pane="1"');
     has(h, 'data-tm-hl="owner:OWNER"');
 
@@ -271,12 +253,7 @@ module.exports = function registerStorageChecks(ctx) {
     has(page(C, "#/disk"), "≥75% 90天未改");
     run(C, 'STG_TM_MODE = "d7";');
     has(page(C, "#/disk"), "≥200 GiB");
-    run(C, 'STG_TM_VIEW = "table";');
-    const hTbl = page(C, "#/disk");
-    has(hTbl, '<table class="dkp">');
-    has(hTbl, "近 30 天");
-
-    // 视觉降噪与柔和双主题 CSS 契约：彻底删除 .tm-lbl 白字与 text-shadow，且窄屏响应用单列卡片 + 精简 1 层图
+    // 宽表视图已迁至 web/src/pages/disk/DiskWideTable.vue；此处保留视觉降噪与柔和双主题 CSS 契约
     const css = require("fs").readFileSync(require("path").join(process.cwd(), "labmon", "overview.css"), "utf8");
     const tmLblRule = css.slice(css.indexOf(".tm-lbl {"), css.indexOf(".tm-lbl {") + 140);
     ok(!tmLblRule.includes("#ffffff") && !tmLblRule.includes("text-shadow"), "Treemap 文字必须彻底删除纯白字与 text-shadow");

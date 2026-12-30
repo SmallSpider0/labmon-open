@@ -15,15 +15,23 @@ DIST = ROOT / "labmon" / "web_dist"
 WEB = ROOT / "web"
 
 
+RUNTIME_BUDGET = 32 * 1024
+ISLAND_BUDGET = 20 * 1024
+
+
 class WebDistRatchetTest(SmallTest):
     def test_manifest_and_size(self):
         manifest = json.loads((DIST / "manifest.json").read_text(encoding="utf-8"))
         expected = {}
+        self.assertEqual(web_assets._V2_ISLAND_MODULES[0], "v2-runtime")
         for mod in web_assets._V2_ISLAND_MODULES:
             name = f"{mod}.js"
             raw = (DIST / name).read_bytes()
             self.assertTrue(raw, name)
-            self.assertLessEqual(len(gzip.compress(raw, compresslevel=9, mtime=0)), 40 * 1024, name)
+            budget = RUNTIME_BUDGET if mod == "v2-runtime" else ISLAND_BUDGET
+            self.assertLessEqual(len(gzip.compress(raw, compresslevel=9, mtime=0)), budget, name)
+            if mod != "v2-runtime":
+                self.assertIn(b"__LABMON_VUE__", raw, f"{name} 必须外部引用共享 Vue runtime")
             expected[mod] = {"file": name, "sha256": hashlib.sha256(raw).hexdigest()}
         self.assertEqual(manifest, {"entries": expected, "format": "iife", "schema_version": 1})
         self.assertEqual(set(DIST.rglob("*.js")), {DIST / entry["file"] for entry in expected.values()})

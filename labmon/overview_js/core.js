@@ -1579,7 +1579,10 @@ function topbar(r, colab = null) {
     rightAct = colabDriveOauthTopBtn(model, activeTab, r);
   } else if (r.kind === "disk") {
     title = t("common.nav_disk");
-    extra = typeof diskTabsHtml === "function" ? diskTabsHtml(r) : "";
+    const dm = typeof diskTabsModel === "function" ? diskTabsModel(r) : null;
+    extra = dm && dm.tabs.length > 1
+      ? (LIVE && window.__LABMON_V2__?.mountDisk ? '<nav id="v2-disk-tabs" class="ftabs" data-own></nav>' : resourceTabs(t("disk.tabs_aria"), "#/disk", dm.activeTab, dm.tabs))
+      : "";
   } else if (r.kind === "people") {
     title = t("common.nav_people");
   } else if (r.kind === "log") {
@@ -1633,7 +1636,7 @@ function topbar(r, colab = null) {
 /* ---------- 非首屏重模块按需懒加载与空闲预热（#1796 PR-2） ---------- */
 // HTTP 在线模式仅同步加载 i18n、common、ov-core、ov-home、ov-app，其余重模块经 __LABMON_LAZY_MODULES__ 并发去重懒加载并在首屏后空闲预热；
 // 离线单文件（inline=True）不注入清单，全部模块已就位，ensureOverviewModules 立即 resolve。
-const OV_LAZY_ALL = ["ov-help", "ov-account", "ov-sched", "ov-storage", "ov-fleet", "ov-fleetops", "ov-fleetgrab", "ov-project", "ov-colab", "ov-announce", "v2-log"];
+const OV_LAZY_ALL = ["v2-runtime", "ov-help", "ov-account", "ov-sched", "ov-storage", "ov-fleet", "ov-fleetops", "ov-fleetgrab", "ov-project", "ov-colab", "ov-announce", "v2-log", "v2-people", "v2-disk"];
 const OV_LAZY_LOADED = new Set();
 const OV_LAZY_PROM = new Map();
 const OV_LAZY_ERR = new Set();
@@ -1694,6 +1697,11 @@ function overviewLoadOne(name, {silent = false} = {}) {
 function ensureOverviewModules(names, opts = {}) {
   const need = overviewMissingModules(names);
   if (!need.length) return Promise.resolve();
+  const hasV2Island = need.some(n => n.startsWith("v2-") && n !== "v2-runtime");
+  if (hasV2Island && overviewMissingModules(["v2-runtime"]).length) {
+    const rest = need.filter(n => n !== "v2-runtime");
+    return overviewLoadOne("v2-runtime", opts).then(() => rest.length ? Promise.all(rest.map(n => overviewLoadOne(n, opts))).then(() => {}) : undefined);
+  }
   return Promise.all(need.map(n => overviewLoadOne(n, opts))).then(() => {});
 }
 function overviewModulesForPage(r) {
@@ -1702,10 +1710,10 @@ function overviewModulesForPage(r) {
   if (r.kind === "host") return ["ov-storage", "ov-fleet", "ov-fleetops", "ov-fleetgrab", "ov-sched", "ov-account", "ov-project"];
   if (r.kind === "pool") return ["ov-sched", "ov-fleet", "ov-fleetops", "ov-storage", "ov-project"];
   if (r.kind === "colab") return ["ov-colab", "ov-storage", "ov-fleet", "ov-fleetops", "ov-fleetgrab", "ov-account", "ov-sched"];
-  if (r.kind === "disk") return ["ov-storage", "ov-fleet", "ov-colab", "ov-account"];
-  if (r.kind === "people") return ["ov-fleet", "ov-account", "ov-storage", "ov-fleetops", "ov-sched"];
+  if (r.kind === "disk") return ["v2-runtime", "v2-disk", "ov-storage", "ov-fleet", "ov-colab", "ov-account"];
+  if (r.kind === "people") return ["v2-runtime", "v2-people", "ov-fleet", "ov-account", "ov-storage", "ov-fleetops", "ov-sched"];
   if (r.kind === "me") return ["ov-account", "ov-fleet", "ov-storage", "ov-colab"];
-  if (r.kind === "log") return ["v2-log"];
+  if (r.kind === "log") return ["v2-runtime", "v2-log"];
   return OV_LAZY_ALL;
 }
 function overviewModulesForDrawer(drw) {
