@@ -386,7 +386,10 @@ k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超
 
 - **阈值与默认参数**：
   - 有效心跳 `≤ 120s`（`PROVIDER_STALE_S`）视为在线；超过 `120s` 暂停普通新派发（`stale`）；达到 `180s`（`PROVIDER_OFFLINE_FREEZE_S`）进入供给端自动离线冻结（`provider_frozen: true`），冻结所有新派单入口（冷启、热复用、立即试抢、收编接单与发件箱物化延后），不阻断停止、对账与结果补传；仅新鲜且完整的重连对账（`sessions_complete: true`）自动解除供给端冻结，重复旧样本不刷新有效心跳时间。主备切换冻结 `lease_frozen` 保持独立，须人工核实解冻。
-  - 已空闲的热卡因 Agent 断线或保活进程退出而冻结时，Agent 同步和巡检都会复核。供给端须在线且会话完整、无歧义，原实例须重新报告空闲。上次租约已清理、交付已确认或无需交付，且没有任务、租约占用或停止请求时，卡恢复为 `warm_idle`，沿用原空闲计时。恢复只记一次事件。其他冻结原因仍按各自流程处理。
+  - 原临时令牌缺失时，单槽停单保卡可协商 `recovery_protocol=1`。供给心跳以 `recovery_assignments` 下发探测或接管，以 `recovery_receipts` 上报探测证据，`recovery_ack_ids` 确认收到。旧端、切主冻结、撤权、项目归档或整机停止中均不重签。卡片只投影 `recovery_ready`、进度与重试信息。
+  - `recovery` 在隔离态依次经过 `probe_pending`、`probe_verified`、`agent_pending`、`reconciling`。重试更换代次。短期凭据只经心跳响应与内存管道交给原实例，仅可向 `POST /api/agent/sync` 提交绑定主机、实例、项目、租约、尝试、执行代次、重置代次及 `recovery_op_id` 的 `recovery_receipt`。不重放任务。核实原任务退出、交付或同代撤权隔离及清理后才恢复普通通道，清除进度，刷新 `idle_since`。交接期间禁止释卡，下一单接管时解除保护。普通通道首次同步前，原凭据在有效期内可重交相同清理回执取回交接响应。
+  - 断线空卡沿用原空闲计时。原 Agent 在线并核实空闲后可直接复用。普通通道未恢复时，须核实原端点空闲、无任务和租约占用、无停机或交付阻塞，才可冷启。受限恢复交接保留 180 秒，期间只等原通道。
+  - 网页收编卡换代时，准备任务和 `launch_worker` 携带 `prev_instance_id`。仅在领取启动指令前，允许同端点的匿名心跳沿用该实例号。须明确报告 `local_busy=false`，无尝试、看门狗状态或远端进程。准备回执和启动指令始终核对新实例号。
   - 离线满 180s 且本池存在仍可能计费的托管卡（`managed_unconfirmed > 0`）时，事务内登记唯一事件并在事务外定向推送给池主（`service.notify(..., to=[owner], cat="host_lease")`），按离线周期、单代抢救与单次释放分别去重，无活跃托管卡不推手机。
   - `labmon colab host run / install --offline-stop-s <秒>` 默认和下限均为 3600 秒。供给端与看板失联、VM 上的看板同步和控制操作均中断满该时长，且能核实平台状态、没有在途操作、所有槽已结束并确认交付或无需交付时，本机守护才可自主停卡。缺少控制链路证据时保留。
   - 独立 VM 看门狗（`colab_vm_guard.py`）记录控制间隔，持锁复核停卡，不按本地空闲时间自主释放。自动交付在[正常等待窗](colab-pool.md#自动交付与抢救)内保持 `pending` 和 `active`。不可重试或等待超时才进入结果抢救，固定 `rescue_started_at`（后续报告只可缩短不顺延），常规抢救窗 `1500s`，交付截止 `1800s`。到期时 VM 在本地记 `delivery_expired=true` 并结束等待。自动交付记 `drive_stage=expired`，保留计算退出码和上游错误，缺少原因时用 `result_unconfirmed`。看板将对应槽置为 `reconcile_hold`（`hold_from=result_unconfirmed`），暂停复用。供给端和 VM 均上报 `isolation_protocol=1` 时，在线实例详情显示 `isolation_ready=true`。自动交付到期且协议就绪后可签发 `drive_stage=revoke`，携带原六项同步身份及 `execution_gen`。`cleaned` 必须回显当前重置代次及匹配的 `isolated_gen`、任务和物理启动身份。核验通过后可复用，原记录仍为 `expired`。交付到期和重置超时均不触发整机释放。同代交付确认后仍接收迟到的清理回执，按槽恢复复用或继续已申请的释放。自动模式须有供给端核验回执。同代租约一旦进入 `result_state="confirmed"` 即双端单调锁定（仅绑定新租约重置），清理租约目录前先持锁原子持久化终态与 `cleaned=True`（未确认拒绝删目录），且交付未确认或抢救窗内阻断 Agent 提前空闲/释卡超时退出。

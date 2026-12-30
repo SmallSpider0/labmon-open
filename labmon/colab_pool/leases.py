@@ -17,7 +17,7 @@ from ..records import log_events
 
 from . import drive_plan as DP
 from .card_lifecycle import START_FIELDS, transition
-from . import dispatch_queue
+from . import dispatch_queue, recovery
 from .slot_reap import (
     LeaseBatch, cleaned_slot_replay, completed_acks, lease_reports as _lease_reports,
     lease_snapshot, remember_completion, safe_failure as _safe_failure,
@@ -37,7 +37,7 @@ from .billing import (
 )
 from .ownership import is_colab_pool_id
 from .model import (
-    GRAB_TERMINAL, stop_kind, effective_idle_release_s,
+    GRAB_TERMINAL, stop_kind, effective_idle_release_s, web_binding, reconciled_sessions,
     _pool_effective_targets, _session_matches_targets, job_targets, queued_targets, _grab_already_delivered, _is_cpu_only_hints, INFLIGHT_GRAB_STATES,
     slot_resources, card_slots, slot_items, remove_cleaned_slot, _card_submitter, ColabPoolError, GRAB_LAUNCH_GRACE_S, _ACCEL_CANON, _json_dumps, _json_loads_dict, _mapping_or_empty,
     _new_host_id_for_session, _norm_colab_grab, _provider_row,
@@ -46,7 +46,8 @@ from .model import (
 )
 from .pools import _POOL_SELECT, _is_member_in_conn, _pool_grab, _require_member_in_tx, ensure_migrated
 from .guard import (
-    _card_matches_pool_lease_identity, _online_pool_agent_host, _sync_lease_scope_aid,
+    _card_matches_pool_lease_identity, _online_pool_agent_host, _occupied_identities, _sync_lease_scope_aid,
+    can_restart_idle, had_idle_agent, refresh_idle_agent,
     accepts_submitter, may_have_started, recover_idle_holds_in_tx, release_permit, reset_requests_release,
     freeze_card, _vm_stopping, hold_expired_result, reconcile_guard_report_in_tx, rescue_notice, result_release_decision, supply_blocked,
 )
@@ -252,6 +253,8 @@ def _enqueue_worker_launch_in_tx(
         **({"timeout_min": launch.timeout_min, "task_deadline_s": round(float(launch.timeout_min) * 60.0 + 30.0, 1)} if launch.timeout_min is not None else {}),
         **({"max_cu": launch.max_cu} if launch.max_cu is not None else {}),
     }
+    if card.get("prev_instance_id"):
+        payload["prev_instance_id"] = card["prev_instance_id"]
     if card["sync_mode"] == "auto":
         card["prepared_launch"] = payload
         return
@@ -264,6 +267,30 @@ def _recheck_warm_job(conn, pid, grab, card, jid, now, board_jobs, history, cont
     return _job_schedulable_in_conn(
         conn, pid, jid, grab=grab, card=card, now=now, board_jobs=board_jobs, history=history,
         check_cu_budget=False, include_inflight_grabs=False, context=context)
+
+
+def _cold_launch_allowed(conn, pid, grab, card, provider, now):
+    if grab.get("lease_frozen") or not (provider["online"] and provider["reconciled"]) or card.get("recovery"):
+        return False
+    if card.get("state") != "warm_idle" or card.get("attempt_id"):
+        return False
+    if not had_idle_agent(card):
+        name = card["session_name"]
+        if not web_binding(name, card):
+            return True
+        # 首次收编时清单尚无本地实例号。一旦有旧绑定，同样要验证已空闲。
+        item = (reconciled_sessions(provider, grab["warm_cards"]) or {}).get(name)
+        if not item or item.get("local_busy"):
+            return False
+        if not item.get("instance_id"):
+            return True
+    return can_restart_idle(pid, grab, card, provider, _occupied_identities(conn, pid), now)
+
+
+def _begin_cold_launch(card, sname):
+    if web_binding(sname, card) and card.get("instance_id"):
+        card["prev_instance_id"] = card["instance_id"]
+    card.pop("agent_launched", None)
 
 
 def _reserve_warm_card_launch_in_tx(
@@ -301,7 +328,7 @@ def _reserve_warm_card_launch_in_tx(
         return {"bound": False}
     replaced_tasks = _superseded_grabs(grab, exclude_task_ids, jid)
     prov_st = AG.provider_status(pid, t=now)
-    if grab.get("lease_frozen") or not (prov_st["online"] and prov_st["reconciled"]):
+    if not _cold_launch_allowed(conn, pid, grab, card, prov_st, now):
         return {"bound": False, "reason": "供给端未完成对账"}
     prov_inflight = frozenset(str(x) for x in (prov_st.get("inflight_ops") or []) if x)
     # 仅允许对明确未投递、不在 inflight_ops 且可原子撤销的旧抢卡释放原占槽；已投递/在途抢卡必须继续计入并发容量
@@ -344,6 +371,7 @@ def _reserve_warm_card_launch_in_tx(
     lid = _reserve_launch_slot_in_tx(conn, launch, card, now, job, res_cu, reuse_lid)
 
     init_gen = 1
+    _begin_cold_launch(card, sname)
     card.update(
         host_id=hid,
         instance_id=iid,
@@ -536,6 +564,7 @@ def _commit_launching_card_running_in_tx(
     if existing_att is not None:
         lrow = conn.execute("SELECT lease_id FROM colab_leases WHERE attempt_id = ? LIMIT 1", (aid,)).fetchone()
         card["state"] = "busy"
+        card.pop("recovery_keep", None)
         if card.get("sync_mode") == "auto":
             card["drive_stage"] = "running"
         card["submitted_by"] = existing_att[0] or sub
@@ -593,6 +622,7 @@ def _commit_launching_card_running_in_tx(
             (now, pid, hid),
         )
         card["state"] = "warm_idle"
+        refresh_idle_agent(card, now)
         card["idle_since"] = float(card.get("first_idle_at") or card.get("created_at") or now)
         card["job_id"] = None
         card["attempt_id"] = None
@@ -611,6 +641,7 @@ def _commit_launching_card_running_in_tx(
     lid = _bind_launched_attempt_in_tx(conn, attempt, card, now, sname, op_id, dict(pj, hints=j_hints), eff_tm, max_cu_v, reuse_lid)
 
     card["state"] = "busy"
+    card.pop("recovery_keep", None)
     card.pop("hold_from", None)
     card.pop("reconcile_reason", None)
     if card.get("sync_mode") == "auto":
@@ -1393,13 +1424,22 @@ def _clean_vm_slot(conn, report, vm, aid, releasing):
     return False, None
 
 
-def _isolated_cleanup(card, vm, pl):
+def _isolated_cleanup(card, vm, pl, grab):
     """撤权登记和本地隔离回执必须同代。已过期的交付状态留在原尝试。"""
+    if grab.get("lease_frozen") or vm.get("identity_conflict") or vm.get("missing_count"):
+        return False
+    return _isolation_generation(card, vm, pl) and _isolated_report(card, pl)
+
+
+def _isolated_report(card, pl):
     return (pl.get("stage") == "cleaned" and pl.get("guard_state") == "idle"
             and pl.get("warm_state") in ("busy", "warm_idle") and pl.get("drive_stage") == "expired"
             and pl.get("result_state") in ("pending", "failed") and card.get("result_state") != "confirmed"
-            and card.get("hold_from") == "result_unconfirmed" and card.get("sync_mode") == "auto"
-            and card.get("isolation_gen") and card["isolation_gen"] == card.get("reset_gen")
+            and card.get("hold_from") == "result_unconfirmed" and card.get("sync_mode") == "auto")
+
+
+def _isolation_generation(card, vm, pl):
+    return (card.get("isolation_gen") and card["isolation_gen"] == card.get("reset_gen")
             and pl.get("guard_version") == 1 and pl.get("isolation_protocol") == 1
             and type(pl.get("isolated_gen")) is int and pl["isolated_gen"] == card.get("execution_gen")
             and all(card.get(k) and pl.get(k) == card[k] for k in DRIVE_KEYS)
@@ -1476,7 +1516,80 @@ def _after_lease_batch(batch, pid, hid, iid, now):
         flush_pool_side_effects(pid, t=now)
 
 
-def _reconcile_slot_in_tx(conn, batch, pid, hid, iid, pl, now, drained, reset_release=None):
+def _recovery_authorized(conn, pid, card):
+    from .. import users
+    project, sub = card.get("project"), card.get("submitted_by")
+    account = users.account(sub)
+    if not account or not _is_member_in_conn(conn, pid, sub):
+        return False
+    try:
+        _require_project_active(project)
+    except ColabPoolError:
+        return False
+    return users.can_write_project(users.Ident(sub, account["role"], frozenset(), "session", ""), project)
+
+
+def _recovery_owned(name, card, grab, pid):
+    from .model import valid_endpoint, pending_manual_stop
+    if any(op.get("op") == "stop" and op.get("payload", {}).get("session_name") == name
+           for op in grab.get("pending_outbox", ())):
+        return False
+    return (is_pool_owned_session(name, grab, pool_id=pid) and valid_endpoint(card["endpoint"])
+            and not pending_manual_stop(grab, name, card["endpoint"]))
+
+
+def _recovery_controlled(pid, grab, card):
+    if not LS.primary() or grab.get("lease_frozen") or grab.get("lease_owner") != LS.ident():
+        return False
+    return (card.get("recovery_provider") is True and not _vm_stopping(card, dispatch=False)
+            and _recovery_owned(card["session_name"], card, grab, pid))
+
+
+def recovery_allowed(conn, pid, grab, card, now):
+    from .. import ephemeral
+    return (recovery.candidate(conn, pid, card) and _recovery_controlled(pid, grab, card)
+            and _recovery_authorized(conn, pid, card) and ephemeral.recovery_available(pid, card, now))
+
+
+def reconcile_recovery(who, body):
+    """受限同步只消费原代回执。禁止透传普通同步字段、指令或停止意图。"""
+    from .. import ephemeral, users
+    LS.need("核对托管实例恢复回执")
+    now = util.now()
+    pid, request = ephemeral.recovery_binding(who, now)
+    proof = body.get("recovery_receipt")
+    if set(body) != {"recovery_receipt"} or not isinstance(proof, dict):
+        raise users.Denied(403, "仅允许提交恢复回执")
+    with _lease_batch(pid, now) as (conn, batch):
+        card = batch.grab["warm_cards"].get(request["session_name"], {}) if batch else {}
+        if not card or supply_blocked(pid, now):
+            raise users.Denied(409, "原供给会话已变化")
+        if recovery.handoff_matches(card, request):
+            if _recovery_controlled(pid, batch.grab, card) and _recovery_authorized(conn, pid, request):
+                return ephemeral.retry_handoff(who, pid, request, proof, now)
+            raise users.Denied(409, "恢复交接授权已变化")
+        if not recovery_allowed(conn, pid, batch.grab, card, now) or not recovery.accept(card, request, proof, now):
+            raise users.Denied(409, "原租约或恢复授权已变化")
+        batch.changed = True
+        allowed = recovery.cleanup_allowed(card, proof)
+        if not allowed or not _reconcile_cleaned(conn, batch, pid, card, proof, now):
+            return {"reconciling": True, "cleanup": allowed}
+        recovery.complete(card, now)
+    return ephemeral.resume_recovered_agent(who, pid, request, proof, now)
+
+
+def _reconcile_cleaned(conn, batch, pid, card, proof, now):
+    """受限通道不得送普通同步。白名单只投影原代清理，复用交付核验和停单结算。"""
+    if proof.get("stage") != "cleaned" or proof.get("guard_state") != "idle" or proof.get("warm_state") != "warm_idle":
+        return False
+    fields = (*DRIVE_KEYS, "guard_version", "guard_state", "result_state", "drive_stage", "isolation_protocol",
+              "isolated_gen", "stage", "warm_state", "disk_block")
+    pl = {key: proof[key] for key in fields if key in proof}
+    _reconcile_slot_in_tx(conn, batch, pid, card["host_id"], card["instance_id"], pl, now, False, recovery=True)
+    return card.get("state") == "warm_idle"
+
+
+def _reconcile_slot_in_tx(conn, batch, pid, hid, iid, pl, now, drained, reset_release=None, *, recovery=False):
     """每次按当前槽位重新匹配。邻槽退出可能刚刚改变首槽或使整机恢复单槽。"""
     owner, grab, events = batch.owner, batch.grab, batch.events
     ws = str(pl.get("warm_state") or "")
@@ -1506,6 +1619,8 @@ def _reconcile_slot_in_tx(conn, batch, pid, hid, iid, pl, now, drained, reset_re
         out["ignored_identity_mismatch"] = True
         return out
     sname, card = matched_entry
+    if card.get("recovery") and not recovery:
+        return out
     vm = grab["warm_cards"][sname]
     report = _LeaseReport(pid, owner, sname, card, grab, now, out, events)
     releasing = vm.get("state") == "releasing"
@@ -1534,8 +1649,7 @@ def _reconcile_slot_in_tx(conn, batch, pid, hid, iid, pl, now, drained, reset_re
     _record_exit(conn, pl_aid, stage, now)
     if not releasing and stage in ("exited", "sync_failed"):
         changed |= hold_expired_result(card, now=now)
-    isolated = (not grab.get("lease_frozen") and not vm.get("identity_conflict") and not vm.get("missing_count")
-                and _isolated_cleanup(card, vm, pl))
+    isolated = _isolated_cleanup(card, vm, pl, grab)
     shared_cleanup, result_held, can_clean, late_cleanup = _cleanup_flags(card, vm, stage, ws, drained, now, isolated)
     if changed or late_cleanup:
         record_stage(conn, card, now)
@@ -1571,7 +1685,7 @@ def _reconcile_slot_in_tx(conn, batch, pid, hid, iid, pl, now, drained, reset_re
         need_flush = _reconcile_drained(conn, report, pl_aid, stage, batch.idle_s)
         changed |= need_flush
     elif ws == "warm_idle" and can_clean and (
-        late_cleanup or card.get("state") in ("busy", "resetting", "draining_release")
+        recovery or late_cleanup or card.get("state") in ("busy", "resetting", "draining_release")
         or (card.get("state") == "reconcile_hold" and card.get("hold_from") in ("reset_timeout", "reset_blocked"))
     ):
         if reset_requests_release(card):
@@ -1795,6 +1909,7 @@ def confirm_running(card):
     decision = transition(card, "running", evidence={"lease_matched": True})
     if not decision.allowed:
         return False
+    card.pop("recovery_keep", None)
     card.update(state=decision.state, warm_agent_ready=True, agent_launched=True, start_fail_count=0)
     if card.get("drive_stage") == "ready":
         card["drive_stage"] = "running"
@@ -1830,6 +1945,8 @@ def _reserve_online_warm_card_reuse_in_tx(
     iid = str(card.get("instance_id") or (ep_host.get("instance_id") if ep_host else "") or "").strip() or None
     if not hid:
         return {"bound": False, "reason": "热卡缺少 host_id"}
+    if card.get("recovery_keep") and not _online_pool_agent_host(hid, iid, t=now):
+        return {"bound": False, "reason": "等待原实例重新同步"}
     jid = int(job["job_id"])
     sname = str(card.get("session_name") or hid)
     replaced_tasks = _superseded_grabs(grab, exclude_task_ids, jid)

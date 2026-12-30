@@ -65,6 +65,15 @@ class VmTest(MediumTest):
         aliases.start()
         self.addCleanup(aliases.stop)
 
+    def test_recovery_excludes_release_under_guard_lock(self):
+        for flag in ("recovery", "recovery_keep"):
+            state = dict(self.state, **{flag: True})
+            guard.publish_guard_state(self.root, state)
+            self.assertFalse(guard.decide_release(state, ("ended", "confirmed"), now_mono=1, immediate=True))
+            self.assertFalse(guard.claim_release(self.root, guard.identity(state), now_mono=2,
+                                                 inspect=lambda _: ("ended", "confirmed"), immediate=True))
+            self.assertFalse(guard.read_guard_state(self.root).get("release_claimed"))
+
     def test_auto_sync_counts_failures_not_heartbeats(self):
         self.state.update(sync_mode="auto", compute_state="ended", result_state="pending")
         guard.publish_guard_state(self.root, self.state)

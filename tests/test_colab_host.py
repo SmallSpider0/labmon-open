@@ -3679,6 +3679,29 @@ class UnnamedSessionsTest(MediumTest):
                 self.assertNotIn(name, host._session_cards())
                 host.state.adoption_bindings({name: binding})
 
+    def test_web_idle_instance_rollover(self):
+        host = self.daemon
+        card = self.web_adopt()
+        name = card["session_name"]
+        local = dict(adopted=True, attach_by="endpoint", endpoint=card["endpoint"],
+                     instance_id=card["instance_id"], host_id=card["host_id"])
+        host.state.note_managed_session(name, local)
+        live = host._enrich_sessions([dict(name="?", endpoint=card["endpoint"])])
+        self.assertIs(live[0]["local_busy"], False)
+        job = dict(card, pool_id=self.pid, mode="auto", drive_stage="preparing", vm_launch_op_id="new",
+                   prev_instance_id=card["instance_id"], instance_id="next", attempt_id="next-job")
+        self.assertIn(name, host.auto_sync._allowed_jobs([job], live, ()))
+        self.assertFalse(host._is_owned_locally(name, job))
+        with mock.patch.object(host, "_launch_verified", return_value={"ok": True}):
+            self.assertTrue(host._exec_launch_worker("new", job)["ok"])
+        for fields in (dict(instance_id="third"), dict(attempt_id="busy"), dict(last_guard_state="active"),
+                       dict(launch_op_id="running"), dict(remote_pid=100)):
+            with self.subTest(fields=fields):
+                host.state.drop_managed_session(name)
+                host.state.note_managed_session(name, dict(local, **fields))
+                self.assertFalse(host.auto_sync._allowed_jobs([job], live, ()))
+                self.assertEqual(host._exec_launch_worker("new", job)["error_kind"], "forbidden")
+
     def test_web_receipt_restart_and_identity_conflicts(self):
         host = self.daemon
         card = self.web_adopt()
@@ -4445,6 +4468,27 @@ class UnnamedSessionsTest(MediumTest):
                        guard_version=1, lease_id="lease", lease_gen=7, attempt_id="last")
         status = dict(payload, vm_launch_op_id="physical", compute_state="ended", result_state="confirmed")
         return dict(op_id="release", op="stop", payload=dict(payload, release_kind="manual")), status
+
+    def test_recovery_checks_endpoint_and_blocks_stop_after_restart(self):
+        stop, status = self._guarded_stop()
+        self.daemon.reconciled = True
+        self.daemon.state.note_managed_session(self.name, dict(launch_op_id="physical", instance_id="instance", host_id="host"))
+        job = dict.fromkeys(CH.RECOVERY_REQUEST, "demo")
+        job.update(status, phase="probe_pending", pool_id=self.pid, origin_op_id="create")
+        with mock.patch.object(CR, "exec_recovery", return_value=job) as launch:
+            self.daemon._recover_agent(dict(job, endpoint="wrong"), self.daemon.recovery.generation)
+            launch.assert_not_called()
+            self.daemon._recover_agent(job, self.daemon.recovery.generation)
+            launch.assert_called_once()
+        self.assertEqual(len(self.daemon._recovery_report()["recovery_receipts"]), 1)
+        self.daemon.state = CH.ProviderLocalState(self.tmp / "host.json", self.pid)
+        self.assertFalse(self.daemon.handle_command(stop).get("confirmed"))
+        self.assertFalse(self.calls)
+        watch = self.daemon.watchdog
+        watch.observe_board(ok=False, mono=0)
+        watch.observe_google(ok=True, mono=watch.threshold)
+        status.update(control_age_s=watch.threshold, recovery_keep=True)
+        self.assertEqual(watch.decide(status, now=watch.threshold), "hold")
 
     def test_stop_after_missing_launch_reply_and_hot_reuse(self):
         stop, status = self._guarded_stop()

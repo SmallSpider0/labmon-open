@@ -30,6 +30,7 @@ import tempfile
 import threading
 import time
 import types
+import urllib.parse
 from typing import TYPE_CHECKING, Any, Callable, Required, Sequence, TypedDict, Unpack, cast
 
 from . import client
@@ -51,7 +52,7 @@ DEFAULT_MAX_PROBE_FAILS = 10
 STOP_POLL_S = 1.0
 MAX_LOG_CHUNK_BYTES = 64 * 1024
 _RELAY_ENTRIES = ("relay_probe", "relay_signal")
-_REMOTE_ENTRIES = _RELAY_ENTRIES + ("launch_detached", "launch_check", "guard_status")      # 供给端启动、保活与看门狗探测
+_REMOTE_ENTRIES = _RELAY_ENTRIES + ("launch_detached", "launch_check", "guard_status", "guard_recovery")      # 供给端启动、保活与看门狗探测
 
 _default_runner = CC.transport
 
@@ -198,7 +199,7 @@ def guard_payload(payload, op_id):
     data = guard_script_bytes()
     sha = hashlib.sha256(data).hexdigest()
     fields = ("instance_id", "host_id", "worker_home", "lease_id", "attempt_id", "lease_gen", "idle_release_s",
-              "job_id", "ckpt_dir", "task_deadline_s", "require_drive_sync", "sync_mode", "guard_version", "submitted_by", "project", "jobs_name")
+              "job_id", "high_mem", "ckpt_dir", "task_deadline_s", "require_drive_sync", "sync_mode", "guard_version", "submitted_by", "project", "jobs_name")
     return dict({key: payload.get(key) for key in fields}, vm_launch_op_id=op_id, sha=sha,
                 encoded=base64.b64encode(zlib.compress(data, 9)).decode("ascii"))
 
@@ -208,7 +209,7 @@ def build_remote_py_source(entry: str, args: dict[str, Any]) -> str:
 
     全是 ASCII（非 ASCII 字符一律转义），不用 sys.argv，跑完删掉临时函数，不留在 kernel 的全局变量里。
     """
-    if "env" in args or any(k in args for k in ("LABMON_TOKEN", "LABMON_AGENT_TOKEN")):
+    if "recovery_token" in args or "env" in args or any(k in args for k in ("LABMON_TOKEN", "LABMON_AGENT_TOKEN")):
         raise ValueError("禁止在远端源码中传入环境变量")
     if entry not in _REMOTE_ENTRIES:
         raise ValueError("未知的远端入口：{}".format(entry))
@@ -398,6 +399,45 @@ def exec_source_with_env(
                     rc = -1
                 if rc:
                     print("[labmon] 无法确认远端临时凭据已删除，请核对会话并撤销相关令牌", file=sys.stderr)
+
+
+def _recovery_url(value):
+    url = urllib.parse.urlsplit(value)
+    return url.scheme == "https" and url.hostname and not url.username and not url.query and not url.fragment
+
+
+def exec_recovery(runner, colab_bin, job, *, colab_config=None, colab_auth=None, deadline=None):
+    """CLI 的 stdin 是内核源码，可能留在输入历史。只传一次性掩码处理过的字节。"""
+    from .colab_vm_guard import RECOVERY_REQUEST
+    name = job["session_name"]
+    argv = build_colab_argv(colab_bin, "exec", colab_config=colab_config, colab_auth=colab_auth,
+                            server=name, extra_args=["--timeout", "30"])
+    args = {key: job[key] for key in RECOVERY_REQUEST}
+
+    def send():
+        source = build_remote_py_source("guard_recovery", args)
+        rc, out, _ = CC.colab(runner, argv, 35, source, deadline=deadline)
+        if rc:
+            raise ProbeError("远端恢复执行失败")
+        return parse_marked_json(out)
+
+    try:
+        with CC.session_guard(colab_config, name, deadline=deadline):
+            if job.get("phase") == "probe_pending":
+                return send()
+            if not _recovery_url(job["board_url"]):
+                raise ValueError()
+            token = job["recovery_token"].encode("ascii")
+            args["pad_size"] = len(token)
+            pad = bytes.fromhex(send()["pad"])
+            if not token or len(pad) != len(token):
+                raise ValueError()
+            del args["pad_size"]
+            args.update(masked=bytes(a ^ b for a, b in zip(token, pad)).hex(), board_url=job["board_url"], pool_id=job["pool_id"])
+            reply = send()
+            return {k: reply.get(k) for k in ("started", "pid", "starttime")}
+    except (KeyError, OSError, ValueError, subprocess.SubprocessError, ProbeError):
+        raise ProbeError("无法确认恢复进程") from None
 
 
 def exec_remote(

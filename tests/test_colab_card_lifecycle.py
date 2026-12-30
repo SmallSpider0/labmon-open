@@ -42,6 +42,11 @@ def _hold_values(tree):
 
 
 class Lifecycle(SmallTest):
+    def test_recovery_never_grants_idle_stop(self):
+        for flag in ("recovery", "recovery_keep"):
+            card = dict(state="warm_idle", idle_since=1, **{flag: True})
+            self.assertFalse(lifecycle.transition(card, "idle_stop", policy="idle", now=5000).actions)
+
     def test_every_hold_has_a_recovery_path(self):
         used = set()
         for _, rel in _repo_scan.iter_files(ROOT, "labmon/colab_pool"):

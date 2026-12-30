@@ -2806,6 +2806,19 @@ def colab_sig(user: str, *, pools: tuple | None = None) -> tuple:
     return ("hosts", cp_sig, ep_sig, DB.usage_sig())
 
 
+def _project_guard(card, pstat):
+    card.pop("slot_states", None)
+    card.pop("slot_batch", None)
+    card.pop("recovery_token", None)
+    progress = card.pop("recovery", None)
+    protocol = card.pop("recovery_protocol", None)
+    card["recovery_ready"] = bool(card.pop("recovery_provider", False) and pstat["online"] and protocol == 1)
+    if progress:
+        card["recovery"] = {k: progress[k] for k in ("phase", "retry_at", "retry_count", "last_error_code") if k in progress}
+    card["isolation_ready"] = bool(pstat["online"] and isolation_ready(pstat, card))
+    card["result_retained"] = bool(card.pop("rescue_owner", None))
+
+
 def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None = None) -> dict[str, Any]:
     """返回 Colab 池供给侧与自动抢卡完整脱敏视图（仅池主与授权成员可见，不限成员人数；非成员 403）。"""
     ensure_migrated()
@@ -2833,10 +2846,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
         controls = _project_actions(conn, pid, who, grab, pstat, now, manual, public,
                                     cards=cards, targets=targets, online=summary["provider_online"])
         for card in cards:
-            card.pop("slot_states", None)
-            card.pop("slot_batch", None)
-            card["isolation_ready"] = bool(pstat["online"] and isolation_ready(pstat, card))
-            card["result_retained"] = bool(card.pop("rescue_owner", None))
+            _project_guard(card, pstat)
         history_tasks = _fold_grab_history(grab)
         if not is_own or not _can_view_all_jobs(pid, who):
             _hide_other_jobs(cards, grab, _actor_name(who) or "", attempts, hide_others=not _can_view_all_jobs(pid, who), provider=is_own)

@@ -238,7 +238,7 @@
 | 226 | Colab 纯 Python Google Drive OAuth 与本机授权生命周期 | `drive_oauth.save_local_token` / `commit_local_refresh` / `clear_local_token`、`colab_drive.DriveAuthProvider`、`colab_drive_setup.DriveSetup`、`colab_drive_sync.py` | [→](concepts/colab.md#c226) |
 | 227 | 统一 Colab 池模型 | `colab_pool/`、`ephemeral._subscription_cycle`、`store.py`、`storage.js:ephEndedMeta` | [→](concepts/colab.md#c227) |
 | 228 | Colab 抢卡、供给代次、心跳与会话授权 | `agent.provider_record_heartbeat`、`colab_pool.provider._sample_order`、`colab_cli.new_refused`、`labmon_agent._win_task_error`、`colab_host.ProviderLocalState`、`colab_host._has_session_fields`、`ColabHostDaemon._is_owned_locally`、`colab_pool/model.py`（`normalize_colab_targets`、`COLAB_ACCEL_SPECS`、`session_key`、`session_index`、`missing_identity`、`anonymous_baseline`、`conflicting_anonymous_sessions`、`is_pool_owned_session`、`session_changes_blocked`）、`grab.py`、`sessions.confirm_missing_sessions`、`store.launch_reserved` | [→](concepts/colab.md#c228) |
-| 229 | Colab 池互信热卡连续复用 | `colab_pool/leases.py` / `attempts.py` / `guard.recover_idle_holds_in_tx` | [→](concepts/colab.md#c229) |
+| 229 | Colab 池互信热卡连续复用 | `colab_pool/leases.py` / `attempts.py` / `guard.recover_idle_holds_in_tx` / `guard.can_restart_idle` / `model.idle_session` / `recovery.py` | [→](concepts/colab.md#c229) |
 | 230 | Colab 池成员权重、公平选单 | `colab_pool/schedule.py` / `pools.py` | [→](concepts/colab.md#c230) |
 | 231 | Colab 池并发探测 | `colab_cli.classify_error`、`colab_pool/grab.py`、`grab_policy.py`、`grab_history.py` | [→](concepts/colab.md#c231) |
 | 232 | Colab 供给健康与释卡 | `colab_pool.guard.release_permit`、`model.stop_kind`、`colab_vm_guard.py`、`colab.js:colabSupplyMeta` | [→](concepts/colab.md#c232) |

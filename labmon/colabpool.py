@@ -27,7 +27,7 @@ from .records import log_events
 from .state import file_sig, load_json, read_rows_since, state_dir
 from .worker import ops as WOPS
 from .worker import pure as WP
-from .colab_pool import model, guard, pools, revocation, billing, schedule, attempts, provider, budgets, queue, leases, views, sessions, grab
+from .colab_pool import model, guard, pools, revocation, billing, schedule, attempts, provider, budgets, queue, leases, views, sessions, grab, recovery
 
 from .colab_pool.ownership import COLAB_POOL_PREFIX, COLAB_POOL_RE, is_colab_pool_id
 from .colab_pool.model import (
@@ -277,6 +277,7 @@ _sync_warm_cards_from_sessions = sessions._sync_warm_cards_from_sessions
 _inspect_orphaned_and_idle_cards_in_tx = sessions._inspect_orphaned_and_idle_cards_in_tx
 _reconcile_task_with_sessions_in_tx = sessions._reconcile_task_with_sessions_in_tx
 _converge_allocated_session_in_tx = sessions._converge_allocated_session_in_tx
+reconcile_recovery = leases.reconcile_recovery
 _select_next_colab_tier = grab._select_next_colab_tier
 _tick_pool_timeouts_and_absorb_in_tx = grab._tick_pool_timeouts_and_absorb_in_tx
 _tick_pool_dispatch_new_in_tx = grab._tick_pool_dispatch_new_in_tx
@@ -286,7 +287,7 @@ _handle_keepalive_ack = grab._handle_keepalive_ack
 
 
 # 与 worker 门面一致，覆盖与恢复旧入口时也更新持有同一绑定的子模块。
-_MODULES = (model, guard, pools, revocation, billing, schedule, attempts, provider, budgets, queue, leases, views, sessions, grab,)
+_MODULES = (model, guard, pools, revocation, billing, schedule, attempts, provider, budgets, queue, leases, views, sessions, grab, recovery,)
 
 
 class _Facade(_types.ModuleType):

@@ -2153,7 +2153,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(415, {"error": f"不支持的 Content-Encoding：{enc}"})
                     return False
             try:
-                return AG.auth(self.headers, sync_only=path == "/api/agent/sync")
+                return EP.auth_agent(self.headers, sync_only=path == "/api/agent/sync")
             except U.Denied as x:
                 self._agent_denied(path, x)
                 return False
@@ -4350,6 +4350,8 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, out)
 
     def _api_agent_sync(self, act: str, body: dict, who: AG.AgentIdent) -> None:
+        if EP.restricted_agent(who):
+            return self._json(200, CLP.reconcile_recovery(who, body))
         res, wake_ov, wake_ps = AG.sync(
             who.host_id,
             body,

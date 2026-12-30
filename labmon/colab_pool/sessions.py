@@ -19,7 +19,7 @@ from .attempts import (
     unstarted_job, settle_unstarted, start_excluded, _occupied_pool_slots_in_conn, _enter_releasing_in_tx, _next_queued_job_in_conn, stop_recovered,
 )
 from .leases import (
-    _running_lease_matches, cancel_unsent_append, confirm_running, consume_terminals, _commit_launching_card_running_in_tx, _ephemeral_matches_launch_card,
+    recovery_allowed, _running_lease_matches, cancel_unsent_append, confirm_running, consume_terminals, _commit_launching_card_running_in_tx, _ephemeral_matches_launch_card,
     _mark_card_resetting_in_tx, _reserve_warm_card_launch_in_tx,
 )
 from .pools import _POOL_SELECT
@@ -36,7 +36,7 @@ from .model import (
     missing_identity, session_key, session_index, unnamed_session_count, valid_endpoint, is_managed_session_name, is_pool_owned_session, task_targets,
 )
 from .guard import (
-    CHANNEL_HOLDS, _card_matches_pool_lease_identity, _occupied_identities, _online_pool_agent_host, _vm_stopping,
+    CHANNEL_HOLDS, can_restart_idle, had_idle_agent, refresh_idle_agent, _card_matches_pool_lease_identity, _occupied_identities, _online_pool_agent_host, _vm_stopping,
     delivery_expired, enter_result_rescue, freeze_card, hold_expired_result, may_have_started,
     recover_cancelled_stops_in_tx, recover_idle_holds_in_tx, reset_requests_release, result_release_decision, supply_blocked,
 )
@@ -353,6 +353,13 @@ class _Inspection:
     pending_lease_resets: list[dict[str, Any]] | None
 
 
+def _inspect_recovery_in_tx(conn, check, card, online):
+    from . import recovery
+    if not online or card.get("state") != "reconcile_hold" or card.get("recovery"):
+        return False
+    return recovery_allowed(conn, check.pid, check.grab, card, check.now) and recovery.begin(card, check.now)
+
+
 def _inspect_result_in_tx(conn, card, now):
     """交付截止优先于排空、重置超时和离线恢复。只结转本次交付，不改计算结果。"""
     if hold_expired_result(card, now=now):
@@ -632,6 +639,20 @@ def _inspect_deadline_in_tx(conn, check, card, rec):
     return True
 
 
+def _channel_failed(check, card, hid, rec):
+    from .. import agent
+    if rec.get("want_stop") or rec.get("state") == "releasing":
+        return True
+    if rec.get("state") == "down" and not rec.get("released"):
+        if card["state"] != "warm_idle":
+            return True
+        provider = agent.provider_status(check.pid, t=check.now)
+        return not can_restart_idle(check.pid, check.grab, card, provider, check.occupied, check.now)
+    assigned = float(card.get("assigned_at") or card.get("created_at") or 0)
+    return (card["state"] == "busy" and (not assigned or check.now - assigned >= GRAB_LAUNCH_GRACE_S)
+            and agent.token_info(hid) is None)
+
+
 def _inspect_busy_or_idle_in_tx(
     conn: sqlite3.Connection,
     check: _Inspection,
@@ -642,7 +663,6 @@ def _inspect_busy_or_idle_in_tx(
     st: str,
 ) -> bool:
     from .. import ephemeral as EP
-    from .. import agent as AG
     changed = False
     # 已在停止或已达终态的尝试优先按身份重置，隔离槽不能凭旧运行快照重新启动。
     if may_have_started(card) and card.get("attempt_id"):
@@ -658,6 +678,10 @@ def _inspect_busy_or_idle_in_tx(
             return True
     if st == "reconcile_hold":
         return _inspect_held_card_in_tx(check, sname, card, hid, iid)
+    if st == "warm_idle" and had_idle_agent(card):
+        changed = refresh_idle_agent(card, check.now)
+        if card.get("recovery_keep"):
+            return changed
     # 2) 检测 401 失联空卡、busy 卡缺失 ephemeral 关联自愈补写及终态补交
     if hid:
         ep_rec = load_json(EP._file(hid), None)
@@ -672,12 +696,7 @@ def _inspect_busy_or_idle_in_tx(
                     for j in (ep_rec.get("jobs") or [])
                 ):
                     check.pending_finish_recs.append((hid, iid, dict(ep_rec)))
-            ep_st = str(ep_rec.get("state") or "")
-            tok_missing = AG.token_info(hid) is None
-            assigned_at = float(card.get("assigned_at") or card.get("created_at") or 0)
-            past_launch_grace = (check.now - assigned_at) >= GRAB_LAUNCH_GRACE_S if assigned_at else True
-            if (ep_rec.get("want_stop") or ep_st == "releasing" or (ep_st == "down" and not ep_rec.get("released"))
-                    or (tok_missing and past_launch_grace and st == "busy")):
+            if _channel_failed(check, card, hid, ep_rec):
                 return freeze_card(card, "agent_offline", "Agent 通道异常，待核对实例", now=check.now)
             if st == "busy":
                 changed |= _inspect_deadline_in_tx(conn, check, card, ep_rec)
@@ -779,7 +798,8 @@ def _inspect_orphaned_and_idle_cards_in_tx(
                 continue
         if st != "releasing":
             changed |= _inspect_result_in_tx(conn, card, now)
-            if delivery_expired(card, now=now) or (card.get("sync_failed") and card.get("sync_mode") != "auto"):
+            changed |= _inspect_recovery_in_tx(conn, check, card, prov_online)
+            if card.get("recovery") or delivery_expired(card, now=now) or (card.get("sync_failed") and card.get("sync_mode") != "auto"):
                 continue
         # 重派前重验许可。已投递的旧指令可能已获 VM 释放锁，禁止直接恢复复用。
         if st == "releasing":

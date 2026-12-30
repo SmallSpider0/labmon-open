@@ -18,7 +18,7 @@ from .. import util
 from ..records import log_events
 from ..state import load_json
 
-from . import budgets, dispatch_queue
+from . import budgets, dispatch_queue, recovery
 from .grab_policy import (
     Change, HARD_REASONS, _limited_streak, _try_count, account_blocked, allocate, backoff_stage,
     needs_shorter_retry, new_failure_kind, record_retry, recoverable_trip, schedule_retry, web_inflight_block,
@@ -32,11 +32,11 @@ from .attempts import (
 from .billing import _effective_job_limits, _pool_defaults_in_conn, _pstate_balance_hwm_t, _reserve_cu_check_in_conn
 from .budgets import check_cu_budgets
 from .leases import (
-    reserve_packed_in_tx, _commit_launching_card_running_in_tx, _dispatch_reserved_pool_lease_start, _ephemeral_matches_launch_card,
+    recovery_allowed, reserve_packed_in_tx, _commit_launching_card_running_in_tx, _dispatch_reserved_pool_lease_start, _ephemeral_matches_launch_card,
     _reconcile_ephemeral_terminal_jobs, _reserve_online_warm_card_reuse_in_tx, _reserve_warm_card_launch_in_tx,
 )
 from .model import (
-    GRAB_TERMINAL, ColabPoolError, DEFAULT_IDLE_RELEASE_S, GRAB_429_BASE_S, GRAB_429_CAP_S, GRAB_DEFAULT_SETTINGS,
+    GRAB_TERMINAL, LIVE_SESSION_STATUSES, ColabPoolError, DEFAULT_IDLE_RELEASE_S, GRAB_429_BASE_S, GRAB_429_CAP_S, GRAB_DEFAULT_SETTINGS,
     GRAB_RECONCILE_ATTENTION_GRACE_S, GRAB_STOP_ALERT_STREAK, GRAB_STOP_RETRY_BASE_S, GRAB_STOP_RETRY_CAP_S, GRAB_SUBMIT_TIMEOUT_S, _ACCEL_CANON,
     tier_eligible, grab_web_guide_state, manual_stoppable, pending_manual_stop, manual_stop_conflict,
     anonymous_baseline, CREATE_CONFLICTS, is_quiet_reconciling_task, session_index, web_session_key, web_binding, adopted_binding, web_candidate, web_adoption_blocked, web_replacement_task, valid_endpoint, session_changes_blocked,
@@ -60,7 +60,7 @@ from .provider import (
     _advance_sample_watermark_in_tx, _ensure_lease_owner_checked_in_tx, flush_pool_side_effects,
     is_pool_dispatch_frozen, is_pool_lease_frozen,
 )
-from .guard import freeze_card, supply_blocked
+from .guard import freeze_card, had_idle_agent, supply_blocked
 from .sessions import (
     confirm_missing_sessions, confirm_web_adoption, _converge_allocated_session_in_tx, _inspect_orphaned_and_idle_cards_in_tx,
     _reconcile_task_with_sessions_in_tx, _sync_warm_cards_from_sessions,
@@ -670,8 +670,8 @@ def _absorb_waiting_jobs_in_tx(
                     assert pending_lease_starts is not None
                     pending_lease_starts.append(res_b)
                     pool_res.setdefault("absorbed", []).append({"job_id": qjob["job_id"], "session_name": sname, "warm_reuse": True})
-            elif card.get("agent_launched") or card.get("warm_agent_ready"):
-                # 已经启动过 Agent 的热卡暂时失联时，禁止回退为冷启重走 launch_worker
+            elif ep_h is not None and had_idle_agent(card):
+                # 已在线但本轮无法派发复用指令，不能另起一个 Agent。
                 continue
             else:
                 res_b = _reserve_warm_card_launch_in_tx(
@@ -1429,6 +1429,12 @@ def _merge_inflight_baselines(grab, inflight, heartbeat):
     return changed
 
 
+def _issue_recovery(pid, request, now):
+    from .. import ephemeral
+    from .provider import _resolve_board_url_for_ephemeral
+    return dict(board_url=_resolve_board_url_for_ephemeral(), recovery_token=ephemeral.issue_recovery(pid, request, now))
+
+
 def handle_provider_heartbeat(
     pool_id: str,
     body: Mapping[str, Any],
@@ -1459,6 +1465,8 @@ def handle_provider_heartbeat(
     assignments: list[dict[str, Any]] = []
     deferred: set[str] = set()
     acknowledged: list[int] = []
+    recovery_exchange = recovery.Exchange(body, issue=_issue_recovery, eligible=recovery_allowed, index=session_index,
+                                          statuses=LIVE_SESSION_STATUSES)
     exchange_changed = None
     accepted: list[str] = []
     reconciled_results: list[dict[str, Any]] = []
@@ -1504,7 +1512,7 @@ def handle_provider_heartbeat(
                 accepted, rec_changed = _consume_guard_events(grab, body, events, pid)
                 from . import sync
                 exchange_changed = sync.exchange(conn, pid, grab, hb_rec, body, now, assignments, events, deferred=deferred, acknowledged=acknowledged)
-                rec_changed |= bool(exchange_changed)
+                rec_changed |= bool(exchange_changed) | recovery_exchange.apply(conn, pid, grab, hb_rec, now)
                 baseline_changed = _merge_inflight_baselines(grab, hb_inflight, hb_rec)
                 for gt in grab["tasks"]:
                     if gt.get("status") == "needs_reconcile":
@@ -1566,6 +1574,7 @@ def handle_provider_heartbeat(
         "resolved_create_ids": resolved_creates,
         "reconcile_accepted": bool(hb_rec.get("reconciled")) and not legacy_missing,
         "confirmed_gone": confirmed_gone,
+        **recovery_exchange.reply(),
         "guard_bindings": bindings, "web_bindings": adopted,
         "accepted_guard_event_ids": accepted, "sync_assignments": assignments,
         "sync_ack_indices": acknowledged, "sync_exchange_ok": exchange_changed is not None, "sync_deferred": sorted(deferred),
@@ -1916,7 +1925,7 @@ def _handle_keepalive_ack(pid: str, op_id: str, body: Mapping[str, Any], now: fl
                 if isinstance(popped, dict):
                     _queue_cleanup_in_tx(grab, popped.get("host_id"), popped.get("instance_id"), now)
                 out["action"] = "reclaimed_cleaned"
-            elif ka_status == "process_dead" and card.get("state") != "releasing":
+            elif ka_status == "process_dead" and card.get("state") != "releasing" and not card.get("recovery_keep"):
                 freeze_card(card, "process_dead", "保活进程已退出，待核对实例", now=now)
                 out["action"] = "held"
         _record_processed_op(grab, op_id, "keepalive", out, ts)
@@ -2651,6 +2660,9 @@ def control_colab_grab_task(
 
 
 def need_warm_release(pid, grab, matched_sname, card, status, *, sname_in=None, hid_in=None):
+    from .card_lifecycle import recovery_protected
+    if card and recovery_protected(card):
+        raise ColabPoolError(409, "保卡重接中，暂不能释卡")
     if card is None or not matched_sname or not is_pool_owned_session(matched_sname, grab, pool_id=pid):
         raise ColabPoolError(404, "找不到对应的受管热卡，可能已释放")
     if session_changes_blocked(status, grab, pid):

@@ -261,6 +261,7 @@ class HostRuntime:
     accel: str | None = None    # "cuda" | "rocm" | "mps" | "tpu" | "cpu" | None
     win_maint_ready: bool = False
     gpu_error: str | None = None
+    recovery_ready: bool = False
     isolation_ready: bool = False
 
 
@@ -662,6 +663,7 @@ def host_runtime(entry: Mapping[str, Any] | None) -> HostRuntime:
         if not error and (not isinstance(st, dict) or st.get("gpu_procs_ok") is not True):
             error = "process_unavailable"
     return HostRuntime(os=os_name, accel=accel, gpu_error=error, win_maint_ready=entry.get("win_maint_ready") is True,
+                       recovery_ready=entry.get("recovery_ready") is True,
                        isolation_ready=entry.get("isolation_ready") is True)
 
 
@@ -1257,6 +1259,11 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         "Agent 自动更新", "常驻 Agent 通过 HTTPS 更新控制进程，保留在跑的实验",
         lambda c, _rt: ((True, "") if c.link == "agent" and c.source != "ephemeral"
                         else (False, _cap_notice("unsup_agent_auto_update"))),
+    ),
+    "colab_agent_recovery": FeatureSpec(
+        "Colab 热卡保卡重接", "供给端和实例均支持恢复协议时，可重接受限通道核对原租约",
+        lambda c, rt: (FEATURE_NEEDS["colab_warm_reuse"].check(c, rt) if rt and rt.recovery_ready
+                       else (False, _cap_notice("unsup_colab_agent_recovery"))),
     ),
     "colab_result_isolation": FeatureSpec(
         "Colab 未交付产物隔离", "供给端和受管实例均确认隔离协议后才可保留本地结果并复用",

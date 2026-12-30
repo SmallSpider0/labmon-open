@@ -2580,6 +2580,33 @@ def _guard_script(iid):
     return "/tmp/labmon/guard/" + iid + "/guard.py"
 
 
+def guard_recovery(args):
+    """原看门狗脚本独立核验。敏感值只经匿名管道送入子进程，不经过环境和内核源码。"""
+    import secrets
+    script = _guard_script(args["instance_id"])
+    key = (args["recovery_op_id"], args["generation"])
+    if "pad_size" in args:
+        pad = secrets.token_bytes(args["pad_size"])
+        setattr(sys, "_labmon_recovery", (key, pad))
+        return {"pad": pad.hex()}
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG") if k in os.environ}
+    env["LABMON_MANAGED_RELEASE"] = "1"
+    argv = [sys.executable, "-IB", script]
+    if "masked" not in args:
+        done = subprocess.run(argv + ["probe"], input=json.dumps(args).encode(), stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=25, env=env)
+        return json.loads(done.stdout) if not done.returncode else {}
+    previous, pad = getattr(sys, "_labmon_recovery", (None, None))
+    if previous != key:
+        return {}
+    delattr(sys, "_labmon_recovery")
+    masked = bytes.fromhex(args.pop("masked"))
+    if len(masked) != len(pad):
+        return {}
+    args["recovery_token"] = bytes(a ^ b for a, b in zip(masked, pad)).decode("ascii")
+    return launch_detached(args, recovery=(argv, env))
+
+
 def guard_status(args):
     """只返回实例身份与监督状态，停止前的最后核对与新租约共用锁。"""
     from pathlib import Path
@@ -2619,7 +2646,7 @@ def guard_status(args):
         finally:
             sys.path.pop(0)
     fields = ("instance_id", "attempt_id", "lease_id", "lease_gen", "vm_launch_op_id", "guard_version", "compute_state",
-              "result_state", "guard_state", "release_claimed", "guard_pid", "agent_pid", "agent_starttime", "project",
+              "result_state", "guard_state", "release_claimed", "recovery_keep", "guard_pid", "agent_pid", "agent_starttime", "project",
               "submitted_by", "require_drive_sync", "sync_mode")
     slots = state.get("slot_states") or {}
     target = slots.get(args.get("attempt_id")) if args.get("inspect_drive") else None
@@ -2635,7 +2662,7 @@ def guard_status(args):
     return dict(reply, accepted=accepted, drive_public_protocol=module.get("PUBLIC_PROTOCOL", 0))
 
 
-def launch_detached(args: Dict[str, Any]) -> Dict[str, Any]:
+def launch_detached(args: Dict[str, Any], *, recovery=None) -> Dict[str, Any]:
     """供给端在远端 kernel 里跑的一次启动：脱离 kernel（新会话）拉起命令，立刻返回，不等它跑完。
 
     args：argv（命令；给了 client_path 时是 labmon_ephemeral 的子命令与参数）、log（标准输出与错误都写这里，覆盖）、cwd、
@@ -2645,6 +2672,15 @@ def launch_detached(args: Dict[str, Any]) -> Dict[str, Any]:
     """
     import base64
     import zlib
+    if recovery is not None:
+        # 仅使用受控看门狗入口，禁止读取普通启动参数、清单与环境文件。
+        argv, env = recovery
+        proc = subprocess.Popen(argv + ["recover"], env=env, start_new_session=True, close_fds=True,
+                                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with proc.stdin as pipe:
+            pipe.write(json.dumps(args).encode())
+        info = _read_proc_stat(proc.pid)
+        return {"started": True, "pid": proc.pid, "starttime": info[1] if info else None}
     env = dict(os.environ)
     path = args.get("env_path")
     if path:

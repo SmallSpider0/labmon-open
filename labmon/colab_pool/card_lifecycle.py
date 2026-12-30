@@ -48,6 +48,20 @@ HOLD_RULES = {
 CHANNEL_HOLDS = tuple(k for k, rule in HOLD_RULES.items() if "channel_idle" in rule.allow_evidence)
 
 
+def recovery_candidate(card):
+    """重接始终留在隔离态，终态和交付仍须满足对应原因的证据表。"""
+    blocked = ("slot_states", "shared_slot", "active_slots", "append_cancel", "cancel_prepare",
+               "identity_conflict", "orphan", "missing_count", "stop_delivered", "stop_op_id", "release_kind",
+               "manual_stop", "stop_requested", "target_revoked", "revoked", "token_revoked")
+    return (card.get("state") == "reconcile_hold" and allows_evidence(card, "cleaned")
+            and card.get("guard_version") == 1 and not stopping(card, dispatch=False)
+            and not any(card.get(k) for k in blocked))
+
+
+def recovery_protected(card):
+    return bool(card.get("recovery") or card.get("recovery_keep"))
+
+
 def allows_evidence(card, event):
     rule = HOLD_RULES.get(card.get("hold_from"))
     return bool(rule and event in rule.allow_evidence)
@@ -229,7 +243,7 @@ def transition(card, event, *, evidence=None, policy=None, now=None):
         elif held and card.get("hold_from") == cause:
             return reject("unchanged")
     elif event == "idle_stop":
-        if card.get("missing_count") or policy != "idle" or (state == "releasing" and card.get("release_kind") != "idle"):
+        if recovery_protected(card) or card.get("missing_count") or policy != "idle" or (state == "releasing" and card.get("release_kind") != "idle"):
             return reject("no_permit")
         if card_eligibility(idle_projection(card) if state == "releasing" else card, now=now).outcome != "releasable":
             return reject("protected")

@@ -10,9 +10,9 @@ from ..colab_drive_sync import DriveSyncError, public_key, delivery_proof, valid
 from . import drive_plan as DP
 from ..colab_vm_guard import DRIVE_KEYS
 from .card_lifecycle import START_FIELDS
-from .guard import delivery_deadline, freeze_card, isolation_ready
+from .guard import refresh_idle_agent, delivery_deadline, freeze_card, isolation_ready
 from .attempts import settle_stopped_in_tx, record_stage, mark_not_started, rollback_prepare, clear_reset, _enter_releasing_in_tx, _is_project_archived, _update_attempt_meta_in_tx
-from .model import (stop_kind, remove_cleaned_slot, slot_items, GRAB_LAUNCH_GRACE_S, ColabPoolError, _json_loads_dict, _queue_outbox_in_tx,
+from .model import (rollback_instance, stop_kind, remove_cleaned_slot, slot_items, GRAB_LAUNCH_GRACE_S, ColabPoolError, _json_loads_dict, _queue_outbox_in_tx,
                     colab_pool_owner, is_pool_owned_session, _sessions_snapshot_trustworthy)
 from .pools import _is_member_in_conn
 
@@ -138,6 +138,8 @@ def _assignment(conn, pid, card, shares, now):
                lease_gen=card.get("reset_gen") or card["lease_gen"], verified=card.get("drive_verified", False))
     if card.get("shared_slot"):
         job["shared_slot"] = True
+    if card.get("prev_instance_id") and card["state"] == "launching":
+        job["prev_instance_id"] = card["prev_instance_id"]
     if stage == "preparing" and card["state"] == "start_pending":
         job["previous_gen"] = card["lease_gen"]-1
         if (card.get("start_binding") or {}).get("append"):
@@ -209,7 +211,8 @@ def _exchange_cancel(pid, name, card, receipts, jobs, now, grab, events):
                                    reason=card.pop("release_reason"), events=events if events is not None else [])
         else:
             card.pop("release_reason", None)
-            card.update(state="warm_idle", idle_since=now, warm_agent_ready=True)
+            card.update(state="warm_idle", idle_since=now)
+            refresh_idle_agent(card, now)
         return True
     jobs.append(dict(pending, pool_id=pid, mode="auto", drive_stage="cancel_prepare", session_name=name,
                      previous_gen=pending["lease_gen"]-1, append_slot=append, shared_slot=append, endpoint=card.get("endpoint"),
@@ -219,6 +222,8 @@ def _exchange_cancel(pid, name, card, receipts, jobs, now, grab, events):
 
 def _revoke_delivery(conn, pid, card, hb, jobs):
     """只发撤权指令，不下发目录或可用于上传的计划。旧端停在原地。"""
+    if card.get("recovery") and card["recovery"]["phase"] != "reconciling":
+        return False
     if (not isolation_ready(hb, card)
             or card.get("state") != "reconcile_hold" or card.get("hold_from") != "result_unconfirmed"
             or card.get("compute_state") != "ended" or card.get("sync_mode") != "auto"
@@ -371,9 +376,10 @@ def cancel_preparation(conn, pid, card, now, *, stopped=False, vm=None):
     for key in (*START_FIELDS, "pending_job", "launch_op_id", "launch_deadline"):
         card.pop(key, None)
     if not hot:
+        rollback_instance(card)
         card["state"] = "warm_idle"
     card.update(job_id=None, attempt_id=None, idle_since=now, result_state="not_required",
-                last_launch_error=msg, warm_agent_ready=hot)
+                last_launch_error=msg, warm_agent_ready=False)
     DB.colab_bump_gen(conn, pool_id=pid)
 
 

@@ -1313,6 +1313,15 @@ class PoolFlow(MediumTest):
             ok, _ = caps.supports(profile, "colab_result_isolation", runtime=caps.host_runtime(row))
             self.assertEqual(ok, row["isolation_ready"])
 
+    def test_recovery_waits_for_restricted_sync_before_revoking(self):
+        job = self.pushing_delivery()
+        self.hb.update(guard_version=1, isolation_protocol=1)
+        self.assert_delivery_expires(job)
+        for phase in ("probe_pending", "probe_verified", "agent_pending"):
+            self.transaction(lambda conn, grab, card: card.update(isolation_protocol=1, recovery=dict(phase=phase)))
+            self.assertFalse(self.exchange())
+            self.assertNotIn("isolation_gen", self.saved_card())
+
     def test_new_provider_old_vm_cannot_isolate(self):
         job = self.pushing_delivery()
         self.hb.update(guard_version=1, isolation_protocol=1)
@@ -1661,7 +1670,9 @@ class PoolFlow(MediumTest):
             self.transaction(invalidate)
             if hot:
                 self.assert_cancelled(job)
-            AG.provider_record_heartbeat(self.pid, dict(self.hb, sample_id="恢复"), provider_id="p1", t=self.now)
+                self.assertFalse(self.saved_card()["warm_agent_ready"])
+                self.hb["sessions"] = [dict(name=self.name, endpoint="test", local_busy=False)]
+            AG.provider_record_heartbeat(self.pid, dict(self.hb, sample_id="恢复", observed_at=self.now), provider_id="p1", t=self.now)
 
     def test_timeout_rescue(self):
         self.reserve()
@@ -3086,3 +3097,142 @@ class ManagedSession(MediumTest):
                 patch.object(CD, "run_remote_drive_action", return_value={"ok": True}) as m_run:
             engine._transfer(job, "prepare")
         self.assertEqual(m_run.call_args.kwargs["colab_auth"], "adc")
+
+
+class WebRelaunch(MediumTest):
+    """网页收编卡换代时，供给端仍只认识上一代。"""
+    pid, proj, name, now = PoolFlow.pid, PoolFlow.proj, PoolFlow.name, PoolFlow.now
+    transaction = PoolFlow.transaction
+    reserve = PoolFlow.reserve
+    saved_card = PoolFlow.saved_card
+
+    def setUp(self):
+        from labmon import ephemeral
+        PoolFlow.setup_pool(self)
+        key = model.web_session_key("test")
+        def adopt(conn, grab, card):
+            grab["warm_cards"][key] = grab["warm_cards"].pop(self.name)
+            card.update(session_name=key, adopted=True, attach_by="endpoint")
+            grab["adopted_sessions"][key] = dict(grab["adopted_sessions"].pop(self.name),
+                                                  session_name=key, attach_by="endpoint", endpoint="test")
+        self.transaction(adopt)
+        self.name = key
+        ephemeral.save_json(ephemeral._file(self.rec["host_id"]), dict(self.rec, state="down"))
+        self.idle = dict(name="?", endpoint="test", accel="A100", high_mem=True, host_id=self.rec["host_id"],
+                         instance_id=self.rec["instance_id"], adopted=True, local_busy=False, guard_state="")
+        self.beat()
+
+    def beat(self, *receipts, **fields):
+        self.now += 1
+        body = dict(self.hb, sessions=[dict(self.idle, **fields)], sample_id=str(self.now), observed_at=self.now,
+                    reconciled=True, sessions_complete=True, sync_receipts=list(receipts))
+        return CLP.handle_provider_heartbeat(self.pid, body, provider_id="p1", t=self.now)
+
+    def test_busy_before_reservation(self):
+        self.beat(local_busy=True)
+        CLP.colab_grab_tick(self.pid, t=self.now)
+        self.assertEqual(self.saved_card()["instance_id"], self.idle["instance_id"])
+        self.assertFalse(self.saved_card().get("pending_job"))
+
+    def test_stale_ready_dispatch(self):
+        self.transaction(lambda conn, grab, card: card.update(warm_agent_ready=True, agent_launched=True))
+        CLP.colab_grab_tick(self.pid, t=self.now)
+        card = self.saved_card()
+        self.assertEqual((card["state"], card.get("drive_stage")), ("launching", "preparing"))
+        self.assertFalse(card["warm_agent_ready"])
+        self.assertFalse(card.get("agent_launched"))
+        self.assertNotEqual(card["instance_id"], self.idle["instance_id"])
+        self.assertTrue(self.beat()["sync_assignments"])
+
+    def test_stale_ready_without_agent_record(self):
+        from labmon import ephemeral
+        ephemeral._file(self.rec["host_id"]).unlink()
+        self.transaction(lambda conn, grab, card: card.update(warm_agent_ready=True))
+        CLP.colab_grab_tick(self.pid, t=self.now)
+        self.assertEqual(self.saved_card()["state"], "launching")
+        self.assertTrue(self.beat()["sync_assignments"])
+
+    def test_offline_hold_waits_for_idle_proof(self):
+        self.transaction(lambda conn, grab, card: card.update(state="reconcile_hold", hold_from="agent_offline",
+                                                             warm_agent_ready=True, agent_launched=True))
+        for change in (dict(local_busy=True), dict(attempt_id="busy"), dict(guard_state="active")):
+            self.beat(**change)
+            CLP.colab_grab_tick(self.pid, t=self.now)
+            self.assertEqual(self.saved_card()["state"], "reconcile_hold")
+        self.beat()
+        CLP.colab_grab_tick(self.pid, t=self.now)
+        self.assertEqual(self.saved_card()["state"], "launching")
+        self.assertFalse(self.saved_card()["warm_agent_ready"])
+
+    def test_recovery_handoff_timeout_keeps_card_until_dispatch(self):
+        from labmon.colab_pool import recovery
+        self.transaction(lambda conn, grab, card: card.update(recovery_keep=True, idle_since=self.now,
+                                                             agent_launched=True, warm_agent_ready=True))
+        CLP.colab_grab_tick(self.pid, t=self.now)
+        card = self.saved_card()
+        self.assertEqual(card["state"], "warm_idle")
+        self.assertFalse(card["warm_agent_ready"])
+        self.assertIsNone(guard.release_permit(card, {}, self.now, manual=True))
+        self.now += recovery.RECOVERY_TTL
+        self.beat()
+        CLP.colab_grab_tick(self.pid, t=self.now)
+        self.assertEqual(self.saved_card()["state"], "launching")
+        self.assertTrue(self.saved_card()["recovery_keep"])
+        self.assertTrue(self.beat()["sync_assignments"])
+
+    def test_cancel_unclaimed_launch_restores_predecessor(self):
+        self.reserve(hot=False)
+        job, = self.beat()["sync_assignments"]
+        self.beat(dict(job, state="invalid_input"))
+        self.transaction(lambda conn, grab, card: sync.cancel_preparation(conn, self.pid, card, self.now))
+        card = self.saved_card()
+        self.assertEqual((card["state"], card["instance_id"]), ("warm_idle", self.idle["instance_id"]))
+        self.assertNotIn("prev_instance_id", card)
+        self.assertTrue(self.beat()["reconcile_accepted"])
+        self.reserve("clone", hot=False)
+        self.assertTrue(self.beat()["sync_assignments"])
+
+    def test_prepare_then_launch(self):
+        reserved = self.reserve(hot=False)
+        card = self.saved_card()
+        self.assertEqual((card["state"], card["drive_stage"]), ("launching", "preparing"))
+        self.assertFalse(model.session_conflict(card, self.idle))
+        self.assertEqual(model.session_key(self.idle, {self.name: card}), self.name)
+        reply = self.beat()
+        self.assertTrue(reply["reconcile_accepted"] and reply["sync_exchange_ok"])
+        status = AG.provider_status(self.pid, t=self.now)
+        self.assertTrue(status["reconciled"])
+        self.assertFalse(status["sessions_ambiguous"] or status["unnamed_session_count"])
+        job, = reply["sync_assignments"]
+        self.assertEqual(job["drive_stage"], "preparing")
+        self.assertEqual(job["instance_id"], reserved["instance_id"])
+        self.assertNotEqual(job["instance_id"], self.idle["instance_id"])
+        self.assertEqual(job["prev_instance_id"], self.idle["instance_id"])
+        self.assertTrue(self.beat(dict(job, state="ready", cwd_rel="."))["reconcile_accepted"])
+        cmd, = self.transaction(lambda conn, grab, card: grab["pending_outbox"])
+        self.assertEqual(cmd["op"], "launch_worker")
+        self.assertEqual(cmd["payload"]["instance_id"], job["instance_id"])
+        self.assertTrue(self.beat()["reconcile_accepted"])
+        self.assertFalse(self.beat(local_busy=True)["reconcile_accepted"])
+        self.assertFalse(AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"])
+        self.assertTrue(self.beat()["reconcile_accepted"])
+        launch, = AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"]
+        self.assertEqual(launch["op_id"], reserved["launch_op_id"])
+        self.assertEqual(launch["payload"]["prev_instance_id"], self.idle["instance_id"])
+        self.assertTrue(model.session_conflict(self.saved_card(), self.idle))
+        self.assertTrue(self.beat(instance_id=job["instance_id"], local_busy=True)["reconcile_accepted"])
+
+    def test_conflicting_heartbeat(self):
+        self.reserve(hot=False)
+        card = self.saved_card()
+        for change in (dict(local_busy=True), dict(local_busy=None), dict(attempt_id="busy"), dict(guard_state="active"),
+                       dict(instance_id="third"), dict(host_id="other"), dict(remote_pid=123), dict(origin_op_id="other")):
+            with self.subTest(change=change):
+                item = dict(self.idle, **change)
+                self.assertTrue(model.session_conflict(card, item))
+                self.assertEqual(model.session_key(item, {self.name: card}), "?")
+                reply = self.beat(**change)
+                self.assertFalse(reply["reconcile_accepted"] or reply["sync_assignments"])
+        for change in (dict(state="busy"), dict(process_started=True), dict(prev_instance_id=None),
+                       dict(attach_by="name"), dict(endpoint="other")):
+            self.assertTrue(model.session_conflict(dict(card, **change), self.idle))
