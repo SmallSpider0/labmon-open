@@ -437,6 +437,18 @@ labmon server restore ~/Library/Application\ Support/labmon/backups/labmon-backu
 - `~/.local/state/labmon/agent-<主机id>.update.json` 记录状态和最近 8 个失败版本。同一摘要按 1、5、30、120 分钟退避，另加最多 20% 随机延迟，第 5 次失败停试，自检失败或启动崩溃可提前至第 3 次。30 分钟最多切换 3 次，回滚不限。账本损坏、目录不可信或 Windows 高权限进程无法确认目录安全时，使用安装入口并暂停更新。
 - 将 `LABMON_AGENT_AUTO_UPDATE=0` 写入启动环境，下次启动生效。仍恢复未完成事务，保留备份和失败记录。普通同步、轮询和 worker 包管理照常。
 
+## 常驻 Agent 卸载
+
+在目标机运行 `labmon agent uninstall --host <主机id>`。独立脚本用 `python3 labmon_agent.py uninstall --host <主机id>`，Windows 用 `python`。看板删除主机和认证失败均不会触发本机卸载。
+
+每次安装生成新的安装编号。`~/.local/state/labmon/agent-<主机id>.install.json` 记录服务名、专属文件的身份摘要、卸载进度和错误码。卸载只清理核验通过的服务、默认令牌、启动器、进程标记和更新副本。共享入口、另存的脚本、原始令牌文件、证书、日志、CLI、worker 和实验数据保留。旧安装没有清单时仍照常运行，卸载时会保留文件并报告 `manifest_missing`。
+
+卸载中断后，启动器优先检查本地进度，停止同步和更新。可再次执行同一卸载命令收尾。
+
+- Windows 核对用户 SID 和计划任务入口。外部卸载先停 Agent，自卸载只注销任务。专属文件被锁时，辅助进程等待原进程退出，按 2、5、15、60、300 秒退避，最多重试五次。S4U 权限不足时不会自动提权。
+- macOS 先禁用当前用户的 LaunchAgent。自身无法安全执行 `bootout` 时记录 `bootout_pending`，需在终端执行卸载命令。重装会重新启用服务。
+- Linux 先禁用用户服务。worker 同组、组内还有其他进程或无法核实隔离时，保留 unit 并停在 `autostart_disabled`。新 unit 只向主进程发停止信号，退出码 78 阻止自动重启。等同组任务自然结束后可再次卸载。
+
 ## 原生 Windows Worker 常驻计划任务（不依赖 WSL2）
 
 仅面向被控端 Windows Worker / Agent（看板服务端 `labmon serve` 仍部署于 Linux / WSL2 / macOS）。原生 Windows 提供两条按场景互补的常驻安装路径（出站 Agent 协议细则见 [api.md「出站 HTTPS Agent 主机通道」](api.md#出站-https-agent-主机通道)）：
@@ -459,7 +471,6 @@ Windows 服务细节如下。
 - **默认免提权登录自启**：自动注册 Task Scheduler 计划任务 `labmon-agent-<主机id>`（`AtLogOn` / `InteractiveToken` / `LeastPrivilege`，普通用户无需管理员权限即可安装）；若需无人登录开机自启，以管理员身份运行并加 `--at-startup`（当前用户 `BootTrigger` + `S4U` + `HighestAvailable`）。
 - **零黑框与跨 `labmon update` 复用**：直接由 `pythonw.exe`（缺省回退 `python.exe`）承载运行，避免弹窗；客户端 `versions/<commit>/` 安装场景下自动选基础 Python（`sys.base_prefix`）并落位极薄稳定启动器 `%LOCALAPPDATA%\labmon\agent-launcher-<主机id>.py`，启动时动态解析 `%LOCALAPPDATA%\labmon\bin\` 固定命令入口（`labmon.exe` / `.labmon-target`，兼容历史 `labmon.cmd`）指向的最新版本（不锁旧版本目录、`labmon update` 清理旧版后照常生效）；独立单文件场景落位稳定路径 `~/.local/share/labmon/labmon_agent.py`。
 - **稳定性、日志与安全边界**：Task Scheduler XML 强制配置 `ExecutionTimeLimit = PT0S`、异常退出每 1 分钟重试最多 999 次、电池供电不中断、`MultipleInstances = IgnoreNew`；自动附带 `--log-file ~/.local/state/labmon/agent-<主机id>.log`（单份 5 MiB 自动 `.1` 轮转，解决 `pythonw.exe` `sys.stderr is None` 丢日志问题）；`--python` 与 `--worker-home` 全平台完整透传；令牌写入 `~/.config/labmon/agent-<主机id>.token` 并调用 `icacls` 移除继承仅保留当前用户访问，绝不进命令行或 XML。
-- **卸载**：运行 `python "$HOME\.local\share\labmon\labmon_agent.py" uninstall --host '<主机id>'`（或 `labmon agent uninstall --host '<主机id>'`），先优雅停止对应 Agent 进程（不误杀在跑 worker 与训练任务），再注销计划任务并清理启动器与令牌文件，完整保留实验数据与历史状态。
 
 ### 方式二：高级 PowerShell 脚本（纯本地 Worker 或固定服务器 `MachineBoot` SYSTEM 模式）
 

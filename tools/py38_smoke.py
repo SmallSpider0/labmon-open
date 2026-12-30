@@ -148,6 +148,16 @@ def _check_inproc_core_apis(tmpdir: Path, qroot: Path) -> None:
     tok = labmon_agent._resolve_token("demo-token", None, "h1")
     launcher_src = labmon_agent._build_win_launcher_source("/tmp/bin", "/tmp/agent.py")
     compile(launcher_src, "<win_launcher>", "exec")
+    # 只在临时用户目录验证清单与完成态，不调用真实平台服务。
+    from unittest.mock import patch
+    with patch.dict(os.environ, HOME=str(tmpdir), USERPROFILE=str(tmpdir)):
+        manifest = labmon_agent._new_manifest("test-agent")
+        with labmon_agent._install_lock("test-agent"):
+            labmon_agent._save_manifest(manifest, uninstall_state="completed")
+        if not labmon_agent._resume_uninstall("test-agent", manifest["install_id"]):
+            raise RuntimeError("已卸载的 Agent 不应启动")
+        if labmon_agent._read_manifest("test-agent") != manifest:
+            raise RuntimeError("安装清单读写不一致")
     labmon_agent._check_controller(labmon_agent.__file__)
     controller = labmon_agent._ControllerProcess(
         labmon_agent._installed_source(), labmon_agent.__file__, "smoke",
