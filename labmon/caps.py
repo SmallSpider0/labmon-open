@@ -997,6 +997,10 @@ def _check_gpu_idle_tight(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool
     return False, _cap_notice("unsup_idle_tight")
 
 
+def _maintenance_public(c: HostCaps) -> bool:
+    return c.source == "hosts" and c.tenancy == "public" and c.link == "ssh"
+
+
 def _check_maintenance(c: HostCaps, rt: HostRuntime | None) -> tuple[bool, str]:
     if c.source != "hosts" or c.tenancy == "borrowed" or c.runner != "worker" or not {"fetch", "override"} <= c.ops:
         return False, _cap_notice("unsup_maint")
@@ -1116,8 +1120,14 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
     "maintenance_retry": FeatureSpec(
         "运维代操作",
         "内网管理员代为重跑公共资源上的单条失败任务",
-        lambda c, rt: _check_job_retry(c, rt) if c.source == "hosts" and c.tenancy == "public" and c.link == "ssh"
-        else (False, _cap_notice("unsup_maintenance_retry")),
+        lambda c, rt: _check_job_retry(c, rt) if _maintenance_public(c)
+        else (False, _cap_notice("unsup_maintenance")),
+    ),
+    "maintenance_kill": FeatureSpec(
+        "运维代终止",
+        "内网管理员代为终止公共资源上的单条在跑任务",
+        lambda c, rt: _check_job_kill(c, rt) if _maintenance_public(c)
+        else (False, _cap_notice("unsup_maintenance")),
     ),
     "job_log": FeatureSpec(
         "在线查看任务日志（queue log）",

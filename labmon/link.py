@@ -117,7 +117,7 @@ if req.get('spec',{}).get('job_limit'):
         print(json.dumps({'ok':False,'code':409,'error':'请先升级远端时长准入模块'}))
         sys.exit(2)
     options['limit_check']=check_limits
-if req.get('spec',{}).get('maintenance') and getattr(pkg.ops,'MAINTENANCE_VERSION',None)!=1:
+if req.get('spec',{}).get('maintenance') and getattr(pkg.ops,'MAINTENANCE_VERSION',None)!=req['spec']['maintenance']['version']:
     print(json.dumps({'ok':False,'code':409,'error':'请先升级远端队列模块'}))
     sys.exit(2)
 res=pkg.ops.run_op(req['op'],req.get('spec') or {},allow_shared=req.get('allow_shared',True),**options)
@@ -219,6 +219,34 @@ class LinkError(Exception):
         self.code = int(code)
         self.msg = str(msg)
         self.maybe = bool(maybe)
+
+
+KILL_UNCERTAIN = "终止请求结果不明，请核对任务和操作记录，勿重复提交"
+
+
+def _kill_receipt(spec: dict, data: object, rc: object) -> dict:
+    """只接受与本次实例、操作人、处置和操作编号完全一致的运维回执。"""
+    unknown = LinkError(502, KILL_UNCERTAIN, maybe=True)
+    if not isinstance(data, dict) or type(rc) is not int:
+        raise unknown
+    if rc == 2 and data.get("ok") is False and data.keys() == {"ok", "code", "error"}:
+        code, msg = data["code"], data["error"]
+        if type(code) is int and 400 <= code < 500 and isinstance(msg, str) and msg.strip():
+            raise LinkError(code, msg)
+    m, req = spec["maintenance"], spec["req"]
+    expected: dict = dict(ok=True, instance=m["instance"], by=req["by"], requeue=req["requeue"])
+    version = data.get("version")
+    if rc != 0 or not isinstance(version, str) or not re.fullmatch("[a-f0-9]{64}", version):
+        raise unknown
+    if m["phase"] == "preview":
+        expected.update(version=version)
+    else:
+        if type(data.get("dedup")) is not bool:
+            raise unknown
+        expected.update(version=m["kill_version"], operation_id=m["operation_id"], dedup=data["dedup"])
+    if json.dumps(data, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise unknown
+    return data
 
 
 def _retry_receipt(spec: dict, data: object, rc: object, ok: object, error: object = None) -> dict:
@@ -407,6 +435,8 @@ class SSHLink(Link):
                     break
                 if spec.get("maintenance"):
                     raise LinkError(409, "请先升级远端队列模块")
+            if name == "queue_kill" and spec.get("maintenance"):
+                return _kill_receipt(spec, parsed, rc)
             if name == "queue_retry":
                 return _retry_receipt(spec, parsed, rc, rc == 0)
             if parsed is not None:

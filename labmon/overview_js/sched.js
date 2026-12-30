@@ -4553,8 +4553,8 @@ function recList(rows, o = {}) {
     }
     const isRep = e.kind === "report";
     if (e.kind === "project_maintenance") {
-      const mMeta = maintenanceResultMeta(e.result);
-      return row({tone: mMeta.tone, cat, label: lab, chips: chips(e),
+      const mMeta = maintenanceEventMeta(e);
+      return row({tone: mMeta.tone, cat, label: mMeta.title, chips: chips(e),
                   text: proj(e) + (e.project ? " " : "") + esc(maintenanceEventText(e)),
                   badge: `<span class="badge b-${mMeta.tone} tag-sm">${esc(mMeta.label)}</span>`,
                   detail: maintenanceEventDetail(e), time: tm(e.t), key: e.operation_id || rowKey(e), target: recTarget(e)});

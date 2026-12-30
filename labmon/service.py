@@ -232,7 +232,9 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
         return None
     if receipt is not None:
         if maintenance is not None:
-            if users.current_uid(targets[0][0]) != maintenance["owner_uid"] or not lease.primary():
+            recipient = targets[0][0]
+            if (users.current_uid(recipient) != maintenance["owner_uid"] or not lease.primary()
+                    or (maintenance.get("project") and users.owner_of(maintenance["project"]) != recipient)):
                 receipt.update(delivery_result="skipped")
                 return None
             receipt.update(delivery_result="failed")
@@ -368,7 +370,7 @@ def _send_one(conf: P.PushConfig, title: str, content: str, lang: str, *,
     """发送一次并记录各收件人的回执。"""
     error = detail = None
     try:
-        P.one(conf, content, title=title, lang=lang)
+        P.one(conf, content, title=title, lang=lang, severity=severity)
     except P.ERRORS as exc:
         error = P.personal_error(exc)
         detail = (P.err(exc) or error) if cli else error

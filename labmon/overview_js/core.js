@@ -1500,7 +1500,7 @@ function topbar(r, colab = null) {
     const manageAct = LIVE && (!isOtherProj || !!ME?.admin)
       ? (canOpenMaintenance(r.id)
         ? popMenu("proj-more", r.id, {label: t("common.nav_more"), cls: "btn", ariaLabel: t("common.nav_more")}, [
-            {label: t("common.evk_project_maintenance"), ico: "renew", drw: DH.maint(r.id), attrs: 'data-maint-entry="1"'},
+            {label: t("common.feat_maintenance_retry_label"), ico: "renew", drw: DH.maint(r.id), attrs: 'data-maint-entry="1"'},
             {label: t("common.core_manage"), ico: "gear", drw: DH.proj(r.id)},
           ])
         : `<button class="btn" data-drw="${esc(DH.proj(r.id))}" aria-label="${esc(t("common.core_manage"))}" ${tip(t("common.core_manage_tip"))}>${icon("gear")}<span class="dsk">${esc(t("common.core_manage"))}</span></button>`)
@@ -2562,7 +2562,7 @@ function dBackLabel(hash) {
   if (d.k === "ext") return !d.id ? t("member.sh_db_ext_new") : d.mode === "share" ? t("member.sh_db_ext_share") : d.id;
   if (d.k === "newproj") return t("common.nav_new_project");
   if (d.k === "proj") return D.projects.find(x => x.id === d.id)?.title || D.proj_meta?.[d.id]?.title || t("member.sh_db_proj");
-  if (d.k === "maint") return t("common.evk_project_maintenance");
+  if (d.k === "maint") return t("common.feat_maintenance_retry_label");
   if (d.k === "pool") return d.id ? t("member.sh_db_pool_edit", {id: d.id}) : t("member.sh_db_pool_new");
   if (d.k === "host") return D.hosts.find(x => x.id === d.id)?.label || d.id;
   if (d.k === "srv") return srvById(d.id)?.holder || d.id;

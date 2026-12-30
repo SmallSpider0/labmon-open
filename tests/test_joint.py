@@ -277,7 +277,7 @@ class JointCommitTest(JointBase, LargeTest):
             self.register("A,B")
         self.assertEqual(tried, [(op, h) for op in ("register", "publish") for h in ("nodeB", "nodeA")])
 
-    def maintenance_setup(self):
+    def maintenance_setup(self, *, local_module=False):
         self.token = make_token("u0")
         self.configure(suffix="/projects")
         reg = self.register("A,B")
@@ -286,7 +286,8 @@ class JointCommitTest(JointBase, LargeTest):
         self.mark = state / "task.failed"
         self.mark.touch()
         self.target = dict(project="demo", action="retry", host="domain", root=str(self.root), jobs="general.txt", job="task")
-        self.enterContext(mock.patch.object(QC.LK.SSHLink, "op", side_effect=self.local_op))
+        if not local_module:
+            self.enterContext(mock.patch.object(QC.LK.SSHLink, "op", side_effect=self.local_op))
         return reg["joint"]["id"]
 
     def test_maintenance_active_and_reduced(self):
@@ -309,6 +310,42 @@ class JointCommitTest(JointBase, LargeTest):
             self.assertFalse(self.mark.exists())
             self.assertEqual((JT.index_file().read_bytes(), self.auth()), before)
             self.assertEqual(PJ.owner("demo"), "u1")
+
+    def test_maintenance_kill_actual_host(self):
+        rid = self.maintenance_setup(local_module=True)
+        self.mark.unlink()
+        self.target.update(action="kill", requeue=True)
+        generation = self.auth()["generation"]
+        for n, pool in enumerate(("B", "A")):
+            host = "node" + pool
+            snap = ST.snapshot()
+            job = dict(kind="queue", project="demo", name="task", pid=1234, t0=util.now(), root=str(self.root),
+                       queue="general.txt", shared="domain", joint=rid, generation=generation, pool=pool, attempt=n+1)
+            for entry in snap["hosts"]:
+                entry.update(worker_up=True, error=None)
+                entry["status"]["running"] = [job] if entry["id"] == host else []
+            ST.save_json(ST.state_dir() / "snapshot.json", snap)
+            local = self.home / "hosts" / host
+            ST.save_json(local / "status.json", fake_status(host=host, running=[job]))
+            current = self.mark.parent / "current"
+            current.write_text(WQ.cur_line("task", 1234, job["t0"], host, n+1) + f" {pool} {generation}\n")
+            preview = self.request("maintenance/preview", self.target)
+            self.assertEqual(preview["joint_state"], "reduced" if n else "active")
+            self.assertEqual(preview["actual_host"], host)
+            body = dict(preview_id=preview["preview_id"], operation_id=f"operation-{n}", reason="主机需要维护", confirmed=True)
+            if not n:
+                CF.save_pool("B", hosts=["nodeB"], members=[])
+                self.request("maintenance/kill", body, 409)
+                self.request("maintenance/preview", self.target, 409)
+                self.assertFalse((local / "kills.json").exists())
+            else:
+                reply = self.request("maintenance/kill", body)
+                self.assertEqual(reply["after"], "kill_requested")
+                req, = json.loads((local / "kills.json").read_text())
+                self.assertEqual((req["joint"], req["generation"]), (rid, generation))
+                self.assertTrue(req["requeue"])
+        CF.save_pool("A", hosts=["nodeA"], members=[])
+        self.request("maintenance/preview", self.target, 409)
 
     def test_maintenance_invalid_grant(self):
         rid = self.maintenance_setup()
@@ -363,7 +400,7 @@ class JointCommitTest(JointBase, LargeTest):
         bodies = [dict(preview_id=ma.preview(w, self.target)["preview_id"], operation_id=f"operation-{i}",
                        reason="故障已排除", confirmed=True) for i, w in enumerate(admins)]
         with ThreadPoolExecutor(2) as pool:
-            results = [pool.submit(ma.execute, w, b, lambda pid: None) for w, b in zip(admins, bodies)]
+            results = [pool.submit(ma.execute, w, b, lambda pid: None, action="retry") for w, b in zip(admins, bodies)]
         self.assertEqual(sorted(f.result()[0] for f in results), [200, 409])
         self.assertFalse(self.mark.exists())
 

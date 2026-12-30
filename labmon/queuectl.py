@@ -1220,7 +1220,8 @@ def _run_remote(hid: str, home: str | None, op: str, spec: dict, *, ssh_fn: CF.S
             return QueueError(code, msg)
         return QueueError(code, f"{msg}（先前经 {last_err.split('：')[0]} 的那次连接中途断开，可能已经做成，请先核对清单）", maybe=True)
     if spec.get("maintenance"):
-        cands = [h for h in cands if h["id"] == spec["maintenance"]["via"] and CP.supports(CP.host_caps(h), "maintenance_retry")[0]]
+        feature = "maintenance_kill" if op == "queue_kill" else "maintenance_retry"
+        cands = [h for h in cands if h["id"] == spec["maintenance"]["via"] and CP.supports(CP.host_caps(h), feature)[0]]
         if len(cands) != 1:
             raise QueueError(403, "代办机资格已变化")
     for cand in cands:
@@ -1235,10 +1236,14 @@ def _run_remote(hid: str, home: str | None, op: str, spec: dict, *, ssh_fn: CF.S
         except L.SshBusyError as e:
             raise refused(429, str(e)) from e
         except (OSError, UnicodeError) as e:
+            if spec.get("maintenance") and op == "queue_kill":
+                raise QueueError(502, LK.KILL_UNCERTAIN, maybe=True) from e
             if op != "queue_retry":
                 raise
             raise QueueError(502, "重跑回执读取失败，操作可能已生效，请先核对清单", maybe=True) from e
         except LK.LinkTransportError as e:
+            if spec.get("maintenance") and op == "queue_kill":
+                raise QueueError(502, LK.KILL_UNCERTAIN, maybe=True) from e
             # 重跑会消费失败标记。断连后第二台可能清掉刚产生的新失败。
             if op == "queue_retry":
                 raise QueueError(502, f"{e.msg}，重跑结果不明，请先核对清单", maybe=True) from e
@@ -2822,7 +2827,11 @@ def _kill_down(hid: str, e: dict) -> str:
 
 
 def _kill_targets(who: U.Ident | None, project: str, hid: str, snap: dict | None,
-                  want_pool: bool) -> tuple[dict | None, str | None, str | None, set[str], list[str], str]:
+                  want_pool: bool, maintenance: dict | None = None) -> tuple[dict | None, str | None, str | None, set[str], list[str], str]:
+    if maintenance:
+        # 已按原主人核过登记和当前授权，不引入普通终止的旧池别名、孤儿池和收尾宿主。
+        ids = maintenance["consumers"]
+        return None, None, None, set(ids), ids, hid
     pcfg: dict | None = None
     pool_id: str | None = None
     pool_host: str | None = None
@@ -2870,8 +2879,8 @@ def _kill_targets(who: U.Ident | None, project: str, hid: str, snap: dict | None
 
 
 def _locate_kill_job(who: U.Ident | None, project: str, hid: str, snap: dict | None, want_pool: bool,
-                     job_name: str, norm_r: str | None) -> tuple[dict, int, str, dict | None, str | None]:
-    pcfg, pool_id, pool_host, active_set, target_hosts, target_label = _kill_targets(who, project, hid, snap, want_pool)
+                     job_name: str, norm_r: str | None, maintenance: dict | None = None) -> tuple[dict, int, str, dict | None, str | None]:
+    pcfg, pool_id, pool_host, active_set, target_hosts, target_label = _kill_targets(who, project, hid, snap, want_pool, maintenance)
     snap_hosts = {str(e.get("id")): e for e in (snap or {}).get("hosts") or []}
     aliases = _converted(project, hid, pcfg, who)
     if aliases and pcfg:
@@ -2889,6 +2898,9 @@ def _locate_kill_job(who: U.Ident | None, project: str, hid: str, snap: dict | N
         st = e.get("status") or {}
         for j in st.get("running") or []:
             if not isinstance(j, dict) or j.get("name") != job_name:
+                continue
+            if maintenance and (j.get("root") != norm_r or j.get("queue") != maintenance["jobs"]
+                                or j.get("shared") != WP.source_of(hid) or j.get("joint") != maintenance.get("joint_id")):
                 continue
             if hid == WP.DOMAIN and j.get("shared") != WP.DOMAIN:   # 域只认域清单的行
                 continue
@@ -2913,6 +2925,8 @@ def _locate_kill_job(who: U.Ident | None, project: str, hid: str, snap: dict | N
                     if th not in waiting_hosts and (not w.get("joint") or not who or U.may_host(who, th)):
                         waiting_hosts.append(th)
 
+    if maintenance and len(matches) != 1:
+        raise QueueError(409, "当前授权范围内没有唯一的在跑实例")
     if not matches:
         if waiting_hosts:
             raise QueueError(409, f"任务 {job_name} 当前在 {'、'.join(waiting_hosts)} 排队中而非运行中；如需移除待跑任务请改用 labmon queue rm")
@@ -2946,7 +2960,16 @@ def _locate_kill_job(who: U.Ident | None, project: str, hid: str, snap: dict | N
     if not isinstance(pid, int) or pid <= 1:
         raise QueueError(409, f"主机 {th} 上任务 {job_name} 缺少有效的运行进程 PID，无法下发终止")
 
-    if j.get("joint"):
+    if maintenance:
+        try:
+            instance = WP.kill_instance(th, j)
+        except (ValueError, KeyError):
+            raise QueueError(409, "仅能代为终止单条明确在跑的清单任务") from None
+        if (maintenance.get("instance", instance) != instance or
+                (j.get("joint") and maintenance["entry"]["hosts"].get(th) != j.get("pool"))):
+            raise QueueError(409, "预览已失效，请重新核对")
+        chosen["instance"] = instance
+    elif j.get("joint"):
         target = _resolve_reg(who, project, WP.DOMAIN, j["queue"], root=chosen["root"], snap=snap)
         if target.get("joint_id") != j["joint"]:
             raise QueueError(409, "联合登记已变化，请刷新后重试")
@@ -2965,7 +2988,8 @@ def _locate_kill_job(who: U.Ident | None, project: str, hid: str, snap: dict | N
 
 def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
              requeue: bool = False, release: bool = False, root: str | None = None, attempt_id: str | None = None,
-             snap: dict | None = None, ssh_fn: CF.SshRunner | None = None, actor_override: str | None = None) -> dict:
+             snap: dict | None = None, ssh_fn: CF.SshRunner | None = None, actor_override: str | None = None,
+             maintenance: dict | None = None) -> dict:
     """受控终止单个正在运行的任务（#340 / #1171）：校验主租约、权限隔离、快照定位运行实例（算力池共享清单的行定位到认领它的那台），
     Colab 池默认仅停此单保卡续跑（release=True 停止并释卡）；常驻主机向 hosts/<host>/kills.json 写入控制请求。"""
     try:
@@ -2986,6 +3010,10 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
         norm_r = WP.norm_path(r_raw)
 
     from . import colabpool as CLP
+    if maintenance is not None:
+        if (not who or who.role != "admin" or not maintenance or CLP.is_colab_pool_entry(hid)
+                or actor_override or release or attempt_id or not norm_r or maintenance["host"] != hid):
+            raise QueueError(403, "仅能代为终止单条明确在跑的清单任务")
     if CLP.is_colab_pool_entry(hid):
         # 统一经 split_colab_target 解析 colab:<owner>[:<jobs>]（P2-3）
         cp_pool, cp_jobs = _call_colab_pool(CLP.split_colab_target, hid)
@@ -3005,7 +3033,7 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
         except U.Denied as e:
             raise QueueError(e.code, e.msg) from e
     snap = snapshot() if snap is None else snap
-    chosen, pid, target_home, pcfg, pool_host = _locate_kill_job(who, project, hid, snap, want_pool, job_name, norm_r)
+    chosen, pid, target_home, pcfg, pool_host = _locate_kill_job(who, project, hid, snap, want_pool, job_name, norm_r, maintenance)
     th = chosen["host"]
     j = chosen["job"]
 
@@ -3023,6 +3051,15 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
         "by": actor,
         "t": now,
     }
+    if maintenance:
+        if target_home.rstrip("/") != maintenance["home"]:
+            raise QueueError(409, "预览已失效，请重新核对")
+        req.update(chosen["instance"], maintenance=True)
+        return _run_remote(hid, maintenance["home"], "queue_kill", {
+            **_queue_path_spec(maintenance), "project": project, "shared": WP.source_of(hid),
+            "worker_home": maintenance["home"], "host": th, "req": req,
+            "maintenance": dict(maintenance, instance=chosen["instance"]),
+        }, ssh_fn=ssh_fn, who=who, snap=snap)
     hidden = j.get("joint") and who and not U.may_host(who, th)
     try:
         res = _run_remote(th, target_home, "queue_kill", {

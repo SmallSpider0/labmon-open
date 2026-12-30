@@ -8,7 +8,7 @@
 
 [OpenAPI 3.1](openapi.json) 和 [TypeScript 声明](../labmon/types/api.generated.d.ts) 来自 `labmon/http_contract.py`。在仓库根目录运行 `python3.11 -I tools/gen_openapi.py` 更新，加 `--check` 只核对。生成器逐项比对 `serve.ROUTES` 与 `tests/route_contracts.json`，不写回权限快照。看板不提供规范页面。
 
-195 条路由已冻结权限。`GET /records.json` 和 `GET /api/me` 覆盖完整响应分支，事件允许扩展，个人 Colab 状态保留开放对象。`GET /overview.json` 只声明首屏与记录页投影，包括事件字典、报告摘要和普通用户的授权范围。其余 192 条路由未迁移。响应结构只在离线测试核对。
+196 条路由已冻结权限。`GET /records.json` 和 `GET /api/me` 覆盖完整响应分支，事件允许扩展，个人 Colab 状态保留开放对象。`GET /overview.json` 只声明首屏与记录页投影，包括事件字典、报告摘要和普通用户的授权范围。其余 193 条路由未迁移。响应结构只在离线测试核对。
 
 ## 全站公告
 
@@ -754,28 +754,32 @@ GET 的 `scope` 只选数据范围。省略、未知值和普通成员传入的 
 
 仅限内网主看板、管理员账号和实际 `admin` 作用域。公网返回 404，权限不足返回 403，备用看板返回 409，沿用客户端最低版本检查。先读 `GET /api/me?primary=1`，仅在 `entry=lan` 且 `maintenance_retry=true` 时展示独立入口。项目权限和普通队列接口保持原样，普通接口拒绝代操作字段。
 
-限他人未归档项目的一条已登记失败任务。目标、实际认领来源和代办机都要符合实验室公共资源要求。支持公共受管主机、公共池、公共同盘域及其联合清单。公共独立机须能复核租约、登记和原主人目录。排除个人机及其共享、组员自动接入、私人池、借用、出站 Agent、临时机和 Colab。禁止批量、强制重跑、换主及其他写操作。
+限有明确原主人的他人活跃项目，每次只操作登记清单中的一个任务。目标、实际认领来源和代办机都要符合实验室公共资源要求。支持公共受管主机、公共池、公共同盘域及其联合清单。公共独立机须能复核租约、登记和原主人目录。排除个人机及其共享、组员自动接入、私人池、借用、出站 Agent、临时机和 Colab。禁止批量、强制重跑、换主及其他写操作。
 
-三条接口均返回 `Cache-Control: private, no-store`，不接受查询参数。POST 只收最多 8 KiB 的 JSON 对象，拒绝重复键和额外字段。
+四条接口均返回 `Cache-Control: private, no-store`，不接受查询参数。POST 只收最多 8 KiB 的 JSON 对象，拒绝重复键和额外字段。
 
 | 接口 | 请求与回执 |
 |---|---|
-| `POST /api/maintenance/preview` | 只传 `action="retry", project, host, root, jobs, job`，均为字符串。使用登记入口、规范目录、清单相对路径和一个任务名。成功返回 `ok, eligible, preview_id, expires_in, actor, owner, action, project, host, root, queue, job, status, effect, joint_state, active_pools, joint_hint`。其中 `queue` 对应 `jobs`，`status=failed`。 |
+| `POST /api/maintenance/preview` | 必填字符串 `action, project, host, root, jobs, job`。失败任务用 `retry`，在跑任务用 `kill`。仅 `kill` 可传布尔 `requeue`，默认 `false`。使用登记入口、规范目录、清单相对路径和一个任务名。成功返回 `ok, eligible, preview_id, expires_in, actor, owner, action, project, host, root, queue, job, status, effect, joint_state, active_pools, joint_hint`。其中 `queue` 对应 `jobs`，重跑返回 `status=failed`，终止返回 `status=running` 和下述实例字段。 |
 | `POST /api/maintenance/retry` | 只传 `preview_id, operation_id, confirmed=true, reason`。客户端为每次确认生成唯一编号，使用 8–96 个英文字母、数字、下划线或短横线。原因去首尾空白后 4–200 字，禁止控制字符、换行和凭据。返回操作回执。 |
+| `POST /api/maintenance/kill` | 与重跑提交相同的四个字段，必须使用终止预览。提交时不可改动重排选择。 |
 | `GET /api/maintenance/operations/<id>` | 用操作编号只读查回执，找到返回 200，未找到返回 404。查不到也须先核对任务和输出。 |
 
 预览仅在原管理员会话和主节点有效，保留 120 秒，最多 256 条。普通清单的 `joint_state=null`、`active_pools=[]`。联合清单显示 `active` 或 `reduced` 及实际生效池。后者必须展示「当前仅在剩余有效池运行」。剩余池必须非空且全是合格公共池。撤权中、换主中、账号代次不符、授权失效、路径有歧义或登记版本变化均停止操作。
 
-回执含 `operation_id, t, actor, owner, project, host, action, queue, job, reason, before, after, result, ok, maybe, notification, wake`。成功另含 `retried, retry_seq, state_id`。保留并展示可选的 `error, audit_warning, state_warning`。任务从 `failed` 变为 `queued`、`unchanged` 或 `unknown`。同号同请求返回已有结果，参数冲突或预览失效返回 409，`error_code` 分别为 `operation_conflict` 和 `stale_preview`。意图无法写入返回 503（`audit_unavailable`），不下发。成功为 `succeeded`。明确拒绝为 `rejected`，不推送、不唤醒。遇 `in_progress`、`unknown`（502，`maybe=true`）、断连或回执不完整，只按原编号查单，禁止自动重发。
+终止预览绑定 `actual_host, pid, t0, root, queue, attempt, joint, generation` 和 `requeue`。只允许仍获授权的实际运行宿主，不含退池、孤儿池及收尾例外。拒绝成组、保活、非清单、启动未决和正在停止的任务。确认时在远端锁内复核登记、授权、运行状态与认领。默认请求终止，正常收尾记人工失败。选择重排时请求终止后重新排队。两种处置都由 worker 执行。
 
-成功或结果不明时，仅向原主人投递项目告警并唤醒该项目。投递状态为 `pending/sent/failed/skipped`，个人推送还可能为 `suppressed`。项目时间线 `global_events[]` 和操作记录中的 `kind=project_maintenance` 带 `t, msg, actor, owner, project, operation_id, action, queue, job, reason, result, before, after`。普通成员须仍为原主人且账号代次一致。同池成员、接手人及重建的同名账号不可见。
+回执含 `operation_id, t, actor, owner, project, host, action, queue, job, reason, before, after, result, ok, maybe, notification, wake`。重跑成功另含 `retried, retry_seq, state_id`。保留并展示可选的 `error, audit_warning, state_warning`。重跑从 `failed` 开始，成功为 `queued`。终止从 `running` 开始，回执另含 `actual_host, requeue`。成功为 `kill_requested`，只确认请求写入或已存在（`dedup=true`），进程退出及重排结果须另查。拒绝为 `unchanged`，结果不明为 `unknown`。同一实例已有不同操作人或处置的请求时返回 409 `kill_pending`，保留原请求。同号同请求返回已有结果，跨动作复用编号、参数冲突或预览失效返回 409，`error_code` 分别为 `operation_conflict` 和 `stale_preview`。意图无法写入返回 503（`audit_unavailable`），不下发。成功为 `succeeded`。明确拒绝为 `rejected`，不推送、不唤醒。遇 `in_progress`、`unknown`（502，`maybe=true`）、断连或回执不完整，只按原编号查单，禁止自动重发。
+
+已受理（`info`）或结果不明（`warn`）时，仅向原主人投递项目告警并唤醒该项目。重复命中待处理请求不再通知。个人推送遵守例行回执和勿扰设置。投递状态为 `pending/sent/failed/skipped`，个人推送还可能为 `suppressed`。项目时间线 `global_events[]` 和操作记录中的 `kind=project_maintenance` 带 `t, msg, actor, owner, project, operation_id, action, queue, job, reason, result, before, after`。终止事件另含 `actual_host, requeue`，成功时标明 `dedup`。普通成员须仍为原主人且账号代次一致。同池成员、接手人及重建的同名账号不可见。
 
 ```bash
 labmon queue retry <入口> <清单> --project <项目> --root <目录> --job <任务> --as-maintainer --admin-reason "故障已排除"
+labmon queue kill <入口> <任务> --project <项目> --root <目录> --jobs <清单> --as-maintainer --admin-reason "主机即将维护" [--requeue]
 labmon maintenance status <操作编号> --json
 ```
 
-交互时先核对预览再确认。非交互时须显式加 `--confirm-maintenance`。命令锁定同一内网主看板，普通请求遇 403 不会改用管理员令牌。
+代终止仅提供 CLI 和 API，禁止 `--release`。交互时先核对预览再确认。非交互时须显式加 `--confirm-maintenance`。命令锁定同一内网主看板，普通请求遇 403 不会改用管理员令牌。
 
 ## 存量单池扩池
 

@@ -1,4 +1,13 @@
 {
+  "maintenance_kill": "Request termination without requeueing",
+  "maintenance_kill_requeue": "Request termination and requeueing",
+  "maintenance_jobs": "Relative queue path, required for maintenance termination",
+  "maintenance_flag": "Act as an administrator on the LAN",
+  "maintenance_reason": "Reason shared with the original owner, 4–200 characters",
+  "maintenance_explicit": "Confirm the target and action in non-interactive use",
+  "maintenance_kill_args": "Maintenance termination requires --as-maintainer, --project, --root, --jobs and --admin-reason. Remove --release.",
+  "maintenance_kill_confirm": "Send a termination request for this running instance? [y/N] ",
+  "maintenance_uncertain": "Incomplete receipt. Check the operation ID before taking further action.",
   "maintenance_reduced": "Only the remaining authorized pools can run this job.",
   "maintenance_effect": "Requeue without changing the command. The original owner and experiment session will be notified.",
   "maintenance_lan": "No primary board is available on the LAN.",

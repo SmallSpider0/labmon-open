@@ -1,4 +1,9 @@
 {
+  "maintenance_stop": "terminate without requeueing",
+  "maintenance_requeue": "terminate and requeue",
+  "maintenance_kill_succeeded": "Admin {actor} requested to {mode} {project}/{job} on {host}. Request accepted. Exit is unconfirmed. Reason — {reason}.",
+  "maintenance_kill_rejected": "Admin {actor} requested to {mode} {project}/{job} on {host}. Request rejected. Reason — {reason}.",
+  "maintenance_kill_unknown": "Admin {actor} requested to {mode} {project}/{job} on {host}. Outcome unknown. Check the job before taking further action. Reason — {reason}.",
   "maintenance_succeeded": "Administrator {actor} requeued {job} in {project} because {reason}. Check the status and avoid duplicate submissions.",
   "maintenance_unknown": "Administrator {actor} requested a retry of {job} in {project} because {reason}. The outcome is unknown. Check the job and outputs before any further action.",
   "maintenance_rejected": "The retry of {job} in {project} requested by administrator {actor} was rejected. Submitted reason was {reason}.",

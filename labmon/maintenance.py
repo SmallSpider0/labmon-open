@@ -1,4 +1,4 @@
-"""内网管理员单次代重跑。预览只保存在本进程，操作意图与结果共用看板数据库。"""
+"""内网管理员单次代操作。预览只保存在本进程，操作意图与结果共用看板数据库。"""
 from __future__ import annotations
 
 import hashlib
@@ -11,19 +11,21 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Callable
 
-from . import caps, config as CF, i18n, joint, lease, pool, projects, queuectl as QC
+from . import caps, config as CF, i18n, joint, lease, link, pool, projects, queuectl as QC
 from . import records, service, state, store, users, util, waits, workerctl
 from .cli_contract import MAINTENANCE_ID as ID, validate_reason
 from .worker import ops, pure, queue
 
 TTL = 120
 MAX_BYTES = 8192
-ACTIONS = frozenset({"retry"})
+ACTIONS = frozenset({"retry", "kill"})
 PREVIEW = {"action", "project", "host", "root", "jobs", "job"}
 SUBMIT = {"preview_id", "operation_id", "confirmed", "reason"}
 RESERVED = SUBMIT | {"as_maintainer", "admin_reason", "confirm_maintenance", "maintenance",
                      "as-maintainer", "admin-reason", "confirm-maintenance", "owner_uid", "directory_account",
-                     "actor", "owner", "failure_version", "joint_state", "active_pools", "maintenance_retry"}
+                     "actor", "owner", "failure_version", "joint_state", "active_pools", "maintenance_retry",
+                     "maintenance_kill", "action", "actual_host", "instance", "kill_version", "dedup",
+                     "pid", "t0", "attempt", "joint", "generation"}
 _AUDIT_ERRORS = (sqlite3.Error, OSError, RuntimeError, ValueError, CF.ConfigError)
 _STALE = "预览已失效，请重新核对"
 
@@ -39,7 +41,8 @@ class MaintenanceContext:
     root: str
     jobs: str
     job: str
-    action: str = "retry"
+    action: str
+    requeue: bool
 
     @property
     def directory_account(self) -> str:
@@ -50,7 +53,8 @@ class MaintenanceContext:
 class _Preview:
     context: MaintenanceContext
     binding: str
-    failure: str
+    version: str
+    instance: dict | None
     expires: float
 
 
@@ -81,9 +85,9 @@ def _owner(project: str, who: users.Ident) -> tuple[str, str]:
     return owner, uid
 
 
-def _public(who: users.Ident, h: dict, pm: dict) -> bool:
+def _public(who: users.Ident, h: dict, pm: dict, action: str) -> bool:
     c = caps.host_caps(h, pool_map=pm)
-    return (caps.supports(c, "maintenance_retry")[0] and users.can_manage_host(who, h)
+    return (caps.supports(c, "maintenance_" + action)[0] and users.can_manage_host(who, h)
             and (not c.pool or not pm[c.pool].get("owner")))
 
 
@@ -96,6 +100,7 @@ def _resources(ctx: MaintenanceContext, who: users.Ident, target: dict, snap: di
     if not home or src != target.get("shared"):
         raise users.Denied(403, "无法核实登记来源")
     grant = {}
+    active = None
     if target.get("joint"):
         grant = joint.maintenance_grant(target, snap, ctx.owner_uid)
         ids = pool.shared_consumer_view(pure.DOMAIN, ctx.project, entries, pool_map=pm, hosts=list(hosts.values()),
@@ -108,20 +113,23 @@ def _resources(ctx: MaintenanceContext, who: users.Ident, target: dict, snap: di
         if src:
             ids = pool.shared_consumers(src, ctx.project, entries, regs=snap.get("regs"), pool_map=pm, hosts=list(hosts.values()))
             if src == pure.DOMAIN:
-                ids = sorted(set(ids) | {h["id"] for h in pool.domain_hosts(ctx.project, home=home)})
+                active = {h["id"] for h in pool.domain_hosts(ctx.project, home=home)}
             elif src not in pm or pm[src].get("owner") or not pm[src]["active_hosts"]:
                 raise users.Denied(403, "仅限在用的实验室公共池")
             else:
-                ids = sorted(set(ids) | set(pm[src]["active_hosts"]))
+                active = set(pm[src]["active_hosts"])
+            ids = sorted(set(ids) | active)
         else:
             if pool.exclusive_pool(ctx.host, pm):
                 raise users.Denied(403, "请使用公共池入口")
             ids = [ctx.host]
-    if not ids or any(h not in hosts or not _public(who, hosts[h], pm)
+    if not ids or any(h not in hosts or not _public(who, hosts[h], pm, ctx.action)
                       or hosts[h]["worker_home"].rstrip("/") != home for h in ids):
         raise users.Denied(403, "清单存在未授权的认领来源")
+    if ctx.action == "kill" and active is not None:
+        ids = sorted(active)
     cands = workerctl.via_candidates(ctx.host, home, who=who, snap=snap)
-    via = next((h["id"] for h in cands if h["id"] in ids and _public(who, h, pm)), None)
+    via = next((h["id"] for h in cands if h["id"] in ids and _public(who, h, pm, ctx.action)), None)
     if not via:
         raise users.Denied(403, "没有合格的公共代办机")
     spec: dict = dict(version=ops.MAINTENANCE_VERSION, holder=lease.ident(), host=ctx.host, home=home,
@@ -161,31 +169,47 @@ def _prepare(ctx: MaintenanceContext, who: users.Ident) -> tuple[dict, dict, dic
 
 
 def preview(who: users.Ident, body: dict) -> dict:
-    if (body.keys() != PREVIEW or not all(isinstance(v, str) and v.strip() and v.isprintable() for v in body.values())
+    fields = PREVIEW | {"requeue"} if body.get("action") == "kill" and "requeue" in body else PREVIEW
+    if (body.keys() != fields or type(body.get("requeue", False)) is not bool
+            or not all(isinstance(body[k], str) and body[k].strip() and body[k].isprintable() for k in PREVIEW)
             or body["action"] not in ACTIONS):
-        raise users.Denied(400, "请明确指定一个项目、入口、目录、清单和失败任务")
+        raise users.Denied(400, "请明确指定动作、项目、入口、目录、清单和单个任务")
     root, jobs = QC.check_queue_path(body["root"], body["jobs"])
     job = QC.validate_job_name(body["job"])
     with CF.HOSTS_LOCK, projects._reg_locked():
         _authorize(who)
         owner, uid = _owner(body["project"], who)
-        ctx = MaintenanceContext(who.name, _session(who), body["project"], owner, uid, body["host"], root, jobs, job)
+        ctx = MaintenanceContext(who.name, _session(who), body["project"], owner, uid, body["host"], root, jobs, job,
+                                 action=body["action"], requeue=body.get("requeue", False))
         snap, target, spec, binding = _prepare(ctx, who)
-    reply = QC.retry_registered(who, ctx.project, target, [job], snap, maintenance=dict(spec, phase="preview"))
+    instance = None
+    details = dict(root=root, queue=jobs)
+    if ctx.action == "kill":
+        reply = QC.kill_job(who, ctx.project, ctx.host, job, root=root, requeue=ctx.requeue, snap=snap,
+                            maintenance=dict(spec, phase="preview", **QC._queue_path_spec(target)))
+        instance = reply["instance"]
+        version = reply["version"]
+        details = dict(instance, requeue=ctx.requeue)
+        effect = "maintenance_kill_requeue" if ctx.requeue else "maintenance_kill"
+    else:
+        reply = QC.retry_registered(who, ctx.project, target, [job], snap, maintenance=dict(spec, phase="preview"))
+        version = reply.get("failure_version")
+        if not isinstance(version, str) or not re.fullmatch("[a-f0-9]{64}", version):
+            raise users.Denied(409, "远端未确认失败代次")
+        effect = "maintenance_effect"
     _authorize(who)
-    if not isinstance(reply.get("failure_version"), str) or not re.fullmatch("[a-f0-9]{64}", reply["failure_version"]):
-        raise users.Denied(409, "远端未确认失败代次")
     preview_id = secrets.token_hex(16)
     with _lock:
-        _previews[preview_id] = _Preview(ctx, binding, reply["failure_version"], util.now() + TTL)
+        _previews[preview_id] = _Preview(ctx, binding, version, instance, util.now() + TTL)
         while len(_previews) > 256:
             _previews.popitem(last=False)
     joint_state = spec.get("joint_state")
     return dict(ok=True, preview_id=preview_id, expires_in=TTL, action=ctx.action, project=ctx.project, actor=ctx.actor,
-                owner=owner, host=ctx.host, root=root, queue=jobs, job=job, status="failed", eligible=True,
+                owner=owner, host=ctx.host, job=job, status="running" if instance else "failed", eligible=True,
+                **details,
                 joint_state=joint_state, active_pools=spec.get("active_pools", []),
                 joint_hint=i18n.t("cli.maintenance_reduced", who.lang) if joint_state == "reduced" else "",
-                effect=i18n.t("cli.maintenance_effect", who.lang))
+                effect=i18n.t("cli." + effect, who.lang))
 
 
 def _validate(body: dict) -> str:
@@ -211,7 +235,7 @@ def _result(row: dict) -> dict:
     if row["result"] == "in_progress":
         data.update(error_code="in_progress", error="操作正在执行，请稍后查单")
     elif row["result"] == "rejected":
-        data["error_code"] = "stale_preview" if row["code"] == 409 else "rejected"
+        data["error_code"] = row.get("error_code", "stale_preview" if row["code"] == 409 else "rejected")
     return data
 
 
@@ -231,12 +255,13 @@ def status(who: users.Ident, oid: str) -> dict:
 
 
 def _complete(row: dict, result: str) -> None:
+    success = "kill_requested" if row["action"] == "kill" else "queued"
     row.update(result=result, ok=result == "succeeded", maybe=result == "unknown",
-               after={"succeeded": "queued", "unknown": "unknown", "rejected": "unchanged"}[result])
-    if result == "rejected":
+               after={"succeeded": success, "unknown": "unknown", "rejected": "unchanged"}[result])
+    if result == "rejected" or row.get("dedup"):
         row.update(notification="skipped", wake="skipped")
     elif result == "unknown":
-        row.update(code=502, error="重跑结果不明，请先核对任务和输出，勿重复提交")
+        row.update(code=502, error=link.KILL_UNCERTAIN if row["action"] == "kill" else "重跑结果不明，请先核对任务和输出，勿重复提交")
     try:
         if not store.save_maintenance(row, events=[records.maintenance_event(row)]):
             row["audit_warning"] = "结果已另行登记，请查操作状态"
@@ -245,7 +270,7 @@ def _complete(row: dict, result: str) -> None:
 
 
 def _deliver(row: dict, wake: Callable[[str], None] | None = None) -> None:
-    if row["result"] == "rejected" or not lease.primary():
+    if row["result"] == "rejected" or row.get("dedup") or not lease.primary():
         return
     pid, owner, uid = row["project"], row["owner"], row["owner_uid"]
     msg = records.maintenance_event(row)["msg"]
@@ -260,12 +285,13 @@ def _deliver(row: dict, wake: Callable[[str], None] | None = None) -> None:
         row["wake"] = "failed"
     if wake:
         wake(pid)
-    if users.current_uid(owner) != uid:
+    if users.owner_of(pid) != owner or users.current_uid(owner) != uid:
         row["notification"] = "skipped"
     elif row["notification"] in ("pending", "failed"):
-        receipt = {"owner_uid": uid, "delivery_result": "suppressed"}
+        receipt = {"owner_uid": uid, "project": pid, "delivery_result": "suppressed"}
         try:
-            service.notify([msg], to=[owner], cat="project_alert", maintenance=receipt)
+            service.notify([msg], to=[owner], cat="project_alert", maintenance=receipt,
+                           severity="info" if row["result"] == "succeeded" else "warn")
             row["notification"] = receipt["delivery_result"]
         except Exception:
             row["notification"] = "failed"
@@ -308,15 +334,23 @@ def _commit(row: dict, p: _Preview, who: users.Ident) -> dict | None:
         _complete(row, "rejected")
         return None
     try:
-        reply = QC.retry_registered(who, ctx.project, target, [ctx.job], snap,
-                                    maintenance=dict(spec, phase="retry", failure_version=p.failure, operation_id=row["operation_id"]))
-        row.update(retried=reply["retried"], retry_seq=reply["retry_seq"], state_id=reply["state_id"], code=200)
+        m = dict(spec, phase=ctx.action, operation_id=row["operation_id"])
+        if ctx.action == "kill":
+            reply = QC.kill_job(who, ctx.project, ctx.host, ctx.job, root=ctx.root, requeue=ctx.requeue, snap=snap,
+                                maintenance=dict(m, **QC._queue_path_spec(target), instance=p.instance, kill_version=p.version))
+            row.update(dedup=reply["dedup"], code=200)
+        else:
+            reply = QC.retry_registered(who, ctx.project, target, [ctx.job], snap,
+                                        maintenance=dict(m, failure_version=p.version))
+            row.update(retried=reply["retried"], retry_seq=reply["retry_seq"], state_id=reply["state_id"], code=200)
     except (QC.QueueError, users.Denied, CF.ConfigError) as exc:
         if isinstance(exc, QC.QueueError) and exc.maybe:
             _complete(row, "unknown")
         else:
             code = getattr(exc, "code", 409)
-            row.update(code=code, error=_STALE if code == 409 else "未执行，请重新核对权限、清单和失败状态")
+            row.update(code=code, error=_STALE if code == 409 else "未执行，请重新核对权限、清单和任务状态")
+            if ctx.action == "kill" and code == 409 and str(exc) == ops.KILL_PENDING:
+                row.update(error_code="kill_pending", error=ops.KILL_PENDING)
             _complete(row, "rejected")
         return None
     except Exception:
@@ -326,29 +360,39 @@ def _commit(row: dict, p: _Preview, who: users.Ident) -> dict | None:
     return dict(reply, host=ctx.host, root=ctx.root, jobs=ctx.jobs, project=ctx.project)
 
 
-def execute(who: users.Ident, body: dict, wake: Callable[[str], None]) -> tuple[int, dict]:
+def _fingerprint(identity: tuple, action: str, requeue: bool) -> str:
+    # 既有重跑记录沿用原摘要。跨动作另核持久化的 action。
+    return _digest(*identity, action, requeue) if action == "kill" else _digest(*identity)
+
+
+def execute(who: users.Ident, body: dict, wake: Callable[[str], None], *, action: str) -> tuple[int, dict]:
     reason = _validate(body)
     oid, preview_id = body["operation_id"], body["preview_id"]
     with CF.HOSTS_LOCK, projects._reg_locked():
         _authorize(who)
-        fingerprint = _digest(who.name, users.current_uid(who.name), preview_id, reason)
+        identity = (who.name, users.current_uid(who.name), preview_id, reason)
         try:
             old = _load(oid)
         except users.Denied as exc:
             return _refusal(oid, exc.code, "audit_unavailable", exc.msg)
         if old:
-            if old["fingerprint"] != fingerprint:
+            if old["action"] != action or old["fingerprint"] != _fingerprint(identity, action, old.get("requeue", False)):
                 return _refusal(oid, 409, "operation_conflict", "操作编号已用于其他请求")
             return old["code"], _result(old)
         with _lock:
             p = _previews.get(preview_id)
-        if not p or p.context.session != _session(who) or p.expires <= util.now():
+        if not p or p.context.action != action or p.context.session != _session(who) or p.expires <= util.now():
             return _refusal(oid, 409, "stale_preview", _STALE)
         ctx = p.context
+        fingerprint = _fingerprint(identity, action, ctx.requeue)
         row: dict = dict(operation_id=oid, fingerprint=fingerprint, actor=ctx.actor, owner=ctx.owner, owner_uid=ctx.owner_uid,
                    project=ctx.project, host=ctx.host, queue=ctx.jobs, job=ctx.job, action=ctx.action, reason=reason,
-                   binding=p.binding, failure=p.failure, result="in_progress", notification="pending", wake="pending",
-                   before="failed", after="unknown", t=util.now(), code=409, ok=False, maybe=True)
+                   binding=p.binding, result="in_progress", notification="pending", wake="pending",
+                   before="running" if p.instance else "failed", after="unknown", t=util.now(), code=409, ok=False, maybe=True)
+        if p.instance:
+            row.update(actual_host=p.instance["actual_host"], requeue=ctx.requeue)
+        else:
+            row.update(failure=p.version)
         try:
             if not store.save_maintenance(row, reserve=True):
                 return _refusal(oid, 409, "operation_conflict", "操作已登记，请查操作状态")
@@ -357,7 +401,7 @@ def execute(who: users.Ident, body: dict, wake: Callable[[str], None]) -> tuple[
         with _lock:
             _previews.pop(preview_id, None)
         result = _commit(row, p, who)
-    if result:
+    if result and action == "retry":
         try:
             waits.reset_retried(projects.out_dir(ctx.project), result)
         except _AUDIT_ERRORS:

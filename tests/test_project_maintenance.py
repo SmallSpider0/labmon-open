@@ -16,7 +16,7 @@ from tests import fixtures
 from tests.sizes import LargeTest, SmallTest
 
 
-class MaintenanceTest(LargeTest):
+class MaintenanceFixture:
     def setUp(self):
         self.tmp = fixtures.isolated(self, lan="off", primary=True).resolve()
         self.admin = fixtures.make_token("operator")
@@ -87,6 +87,8 @@ class MaintenanceTest(LargeTest):
     def retry(self, body, code=200, **kw):
         return self.request("/api/maintenance/retry", body, code, **kw)
 
+
+class MaintenanceTest(MaintenanceFixture, LargeTest):
     def test_retry_once(self):
         body = self.confirm()
         with mock.patch.object(waits, "reset_retried", wraps=waits.reset_retried) as reset:
@@ -112,7 +114,7 @@ class MaintenanceTest(LargeTest):
 
     def test_routes(self):
         token = fixtures.make_token("operator", scopes=("project",))
-        for path, body in (("preview", self.target), ("retry", {}), ("operations/operation-a", None)):
+        for path, body in (("preview", self.target), ("retry", {}), ("kill", {}), ("operations/operation-a", None)):
             path = "/api/maintenance/" + path
             self.request(path, body, 404, entry="public")
             self.request(path, body, 403, token=token)
@@ -132,12 +134,12 @@ class MaintenanceTest(LargeTest):
         self.assertFalse(self.request("/api/me", token=self.owner)["maintenance_retry"])
         self.board.min_client_commit = "minimum"
         with mock.patch.object(serve.DI, "client_status", return_value="below_minimum"):
-            for path, body in (("preview", self.target), ("retry", {}), ("operations/operation-a", None)):
+            for path, body in (("preview", self.target), ("retry", {}), ("kill", {}), ("operations/operation-a", None)):
                 self.request("/api/maintenance/" + path, body, serve.CL.CLIENT_OUTDATED, headers={serve.CLIENT_HEADER: "old"})
         self.remote.assert_not_called()
 
     def test_schema(self):
-        for action in ("kill", "add", "rm", "move", "new", "pause", "retry_force"):
+        for action in ("add", "rm", "move", "new", "pause", "retry_force"):
             self.request("/api/maintenance/preview", dict(self.target, action=action), 400)
         for bad in (dict(job=["task"]), dict(job="a,b"), dict(names=[]), dict(owner="u1"), dict(force=False), dict(all_failed=True)):
             self.request("/api/maintenance/preview", {**self.target, **bad}, 400)
@@ -457,7 +459,7 @@ class MaintenanceCliTest(SmallTest):
 
     @mock.patch.object(client.dist, "version", return_value="test")
     def test_duplicate_reply(self, _version):
-        for path in ("/api/maintenance/retry", "/api/maintenance/preview", "/api/maintenance/operations/operation-a"):
+        for path in ("/api/maintenance/retry", "/api/maintenance/kill", "/api/maintenance/preview", "/api/maintenance/operations/operation-a"):
             with self.assertRaises(ValueError):
                 link.unique_reply_fields([("ok", True), ("ok", False)])
             op = mock.MagicMock()

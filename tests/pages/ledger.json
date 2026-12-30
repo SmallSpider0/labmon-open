@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "total": 698,
+  "total": 699,
   "groups": {
     "announcements": {"domain": "全站公告横幅与管理抽屉", "count": 9},
     "archive": {"domain": "项目归档、恢复与侧栏入口", "count": 6},
@@ -16,7 +16,7 @@
     "home": {"domain": "总览时间线模型、复用与单轮 KPI 去重", "count": 3},
     "host": {"domain": "个人主机 CPU 配额、无卡中性态与徽章", "count": 1},
     "joint": {"domain": "同盘多算力池联合认领与去重展示", "count": 14},
-    "maintenance": {"domain": "运维代操作入口、三步抽屉与追踪", "count": 7},
+    "maintenance": {"domain": "运维代操作入口、三步抽屉与追踪", "count": 8},
     "manage": {"domain": "项目管理抽屉、登记分组与配置", "count": 19},
     "mobile": {"domain": "窄屏防溢出、表格卡片化与导航", "count": 19},
     "overview": {"domain": "工作台路由、抽屉与总览业务回归", "count": 297},
@@ -184,6 +184,7 @@
     {"id": "joint:5ec50c02d0", "g": "joint", "n": "英文词典零汉字残留且新增 CSS 不引入超宽固定像素"},
     {"id": "joint:25634ac80c", "g": "joint", "n": "项目页单车道联合展示、实际 exec_pool 与阻塞原因且不猜落点"},
     {"id": "maintenance:f8971e9837", "g": "maintenance", "n": "三步抽屉完整闭环：filterMenu 选目标、预检 reduced 提示、默认空未勾、严格请求字段与成功回执"},
+    {"id": "maintenance:acd04b2b97", "g": "maintenance", "n": "代终止回执区分处置，时间线和记录页不宣称已退出或已重排队"},
     {"id": "maintenance:c7a547f5ad", "g": "maintenance", "n": "切目标、切项目、关抽屉清空预览与表单状态"},
     {"id": "maintenance:3ad0df8e1c", "g": "maintenance", "n": "抽屉空态与 .card.empty 留白不贴边回归（#1897）"},
     {"id": "maintenance:2869aeedb3", "g": "maintenance", "n": "空态、不确定态（unknown/in_progress/网络异常/回执不全）禁一键重试并仅允许查单，以及 stale_preview 清理"},

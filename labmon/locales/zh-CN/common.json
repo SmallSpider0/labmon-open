@@ -1,4 +1,13 @@
 {
+  "feat_maintenance_kill_label": "运维代终止",
+  "feat_maintenance_kill_desc": "内网管理员代为终止公共资源上的单条在跑任务",
+  "maint_jst_running": "运行中",
+  "maint_jst_kill_requested": "已请求终止",
+  "maint_res_kill": "终止请求已受理，不重排",
+  "maint_res_kill_requeue": "终止并重排请求已受理",
+  "maint_ev_kill": "管理员 {actor} 对 {host} 上的 {project}/{job} 请求{mode}。{result}。原因为{reason}。",
+  "maint_ev_stop": "终止，不重排",
+  "maint_ev_requeue": "终止并重排",
   "feat_rocm_gpu_label": "AMD GPU 调度",
   "feat_rocm_gpu_desc": "通过 AMD SMI 核实显存和进程后按物理卡放行",
   "language": "语言",

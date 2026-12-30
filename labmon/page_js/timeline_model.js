@@ -909,9 +909,8 @@ function projectMaintenanceMarks(ev = EV) {
     const key = e.operation_id ? String(e.operation_id) : `${e.t}|${e.queue || ""}|${e.job || ""}|${e.result || ""}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    const meta = maintenanceResultMeta(e.result);
-    const title = t("common.evk_project_maintenance");
-    const head = `${title} · ${meta.label}${e.job ? ` · ${e.job}` : ""}`;
+    const meta = maintenanceEventMeta(e);
+    const head = `${meta.title} · ${meta.label}${e.job ? ` · ${e.job}` : ""}`;
     const det = maintenanceEventDetail(e);
     out.push({
       ts: e.t,

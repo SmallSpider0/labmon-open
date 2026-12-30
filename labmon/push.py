@@ -365,7 +365,7 @@ def split_notice(msg: str, default_title: str = "labmon", *, lang: str = "zh-CN"
     return default_title, s
 
 
-def one(conf: PushConfig, msg: str, title: str = "labmon", *, lang: str = "zh-CN") -> None:
+def one(conf: PushConfig, msg: str, title: str = "labmon", *, lang: str = "zh-CN", severity: str = DEFAULT_SEVERITY) -> None:
     """推一条（同步，超时 TIMEOUT_S）；正文经 body 处理，空的抛 ValueError、不发。
     失败抛 OSError、ValueError 或 subprocess.SubprocessError，由调用方记下（err 给一句短的）。"""
     msg = body(msg, lang=lang)
@@ -373,6 +373,8 @@ def one(conf: PushConfig, msg: str, title: str = "labmon", *, lang: str = "zh-CN
         raise ValueError("正文是空的，没推")
     if conf["push"] == "bark":
         fields = {"title": title, "body": msg, "group": "labmon"}
+        if severity == "info":
+            fields["level"] = "passive"
         if conf.get("encrypt_key"):           # 推送加密：参数 JSON 用 AES-CBC 加密、base64，以表单 ciphertext + iv 发到 /<设备 key>（Bark 文档）
             iv = secrets.token_hex(8)         # 16 位，每条随机，随请求带上
             ct = _aes_cbc(cast(str, conf["encrypt_key"]), iv, json.dumps(fields, ensure_ascii=False).encode())
@@ -384,7 +386,8 @@ def one(conf: PushConfig, msg: str, title: str = "labmon", *, lang: str = "zh-CN
                                          {"Content-Type": "application/json; charset=utf-8"}, method="POST")
     else:
         hd = {"Content-Type": "application/json; charset=utf-8"} | ({"Authorization": f"Bearer {conf['token']}"} if conf.get("token") else {})
-        req = urllib.request.Request(f"{conf['server']}/", json.dumps({"topic": conf["topic"], "title": title, "message": msg}, ensure_ascii=False).encode(),
+        req = urllib.request.Request(f"{conf['server']}/", json.dumps({"topic": conf["topic"], "title": title, "message": msg,
+                                                              **({"priority": 2} if severity == "info" else {})}, ensure_ascii=False).encode(),
                                      hd, method="POST")
     open_url = urllib.request.build_opener(_NoRedirect).open if conf.get("personal") else urllib.request.urlopen
     with open_url(req, timeout=TIMEOUT_S) as r:

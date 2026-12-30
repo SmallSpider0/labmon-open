@@ -163,7 +163,7 @@ labmon/serve.py         看板服务：采集、巡检与 HTTP；权限见 docs/
 labmon/http_contract.py 记录查询解析与 OpenAPI 契约
 labmon/http_views.py    按需查询与分页
 labmon/http_project_views.py  项目页、投影、明细与事件
-labmon/maintenance.py   代重跑预览、防重、结果与通知（docs/api.md）
+labmon/maintenance.py   内网管理员代重跑、代终止的预览、确认、查单与通知（docs/api.md）
 labmon/users.py         账号、会话、令牌、口令与权限投影（docs/api.md）
 labmon/deploy.py        收部署、运行提交与共用判断（is_doc、Traceback）
 labmon/service.py       service install 托管 serve（launchd/systemd）、日志、弹窗与手机推送

@@ -319,6 +319,26 @@ module.exports = function register(ctx) {
     clean(logHtml, "记录页运维代操作");
   });
 
+  t("maintenance", "代终止回执区分处置，时间线和记录页不宣称已退出或已重排队", () => {
+    for (const en of [false, true]) {
+      const pg = pjCtx(PJ_M, EV_M, LAN_MAINT_ME), adm = makeAdm();
+      const rows = [false, true].map((requeue, i) => ({kind: "project_maintenance", t: 1800000000 + i,
+        action: "kill", actual_host: "nodeA", job: "task", actor: "operator", project: "demo", reason: "check disk",
+        result: "succeeded", before: "running", after: "kill_requested", operation_id: "kill-demo-" + i, requeue}));
+      if (en) for (const ctx of [pg, adm]) run(ctx, 'setLangPref("en");');
+      pg.opsRows = adm.opsRows = rows;
+      const tips = run(pg, 'projectMaintenanceMarks({global_events: opsRows}).map(x => x.tip).join(" ")');
+      const html = run(adm, 'recList(opsRows)');
+      for (const text of [tips, html]) {
+        has(text, "nodeA");
+        has(text, en ? "without requeueing" : "不重排");
+        has(text, en ? "Termination and requeue request accepted" : "终止并重排请求已受理");
+        ok(!/已重排队|已退出|Requeued|exited|Admin retry/.test(text), "代终止被误标为重跑或已退出");
+        if (en) ok(!HAN.test(text), "代终止英文回执残留中文");
+      }
+    }
+  });
+
   t("maintenance", "英文界面下菜单、抽屉回执、时间线标记与记录页无中文残留", () => {
     const enMe = {...LAN_MAINT_ME, lang: "en", resolved_lang: "en"};
     const adm = makeAdm(enMe);
