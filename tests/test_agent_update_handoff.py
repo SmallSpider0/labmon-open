@@ -17,6 +17,7 @@ from labmon import labmon_agent as LA
 from tests import fixtures
 from tests.sizes import LargeTest, MediumTest, SmallTest
 from tests.test_colab_worker import _wait_until
+from tests.test_agent_auto_uninstall_e2e import HID, _AutoUninstallFixture
 
 
 def config(root):
@@ -38,7 +39,49 @@ def _source_request(http, base, sha, size, stream=None):
 """
 
 
-class HandoffTest(LargeTest):
+class _WorkerFixture:
+    def worker(self, host="host-a"):
+        env = fixtures.worker_env(self.root)
+        env.update(LABMON_DATA_ROOT=str(self.root), LABMON_NO_KA="1")
+        home = self.root / "home"
+        fixtures.copy_worker(home)
+        worker = subprocess.Popen([sys.executable, str(home / "labmon_worker.py"), "run", "--host", host,
+                                   "--standalone"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        self.addCleanup(self.finish, worker)
+        pid = home / "hosts" / host / "worker.pid"
+        self.assertTrue(_wait_until(lambda: pid.is_file() and pid.read_text(encoding="utf-8").strip() == str(worker.pid)))
+        return worker, pid
+
+    @staticmethod
+    def finish(proc):
+        if proc.poll() is None:
+            proc.terminate()
+        proc.wait(timeout=10)
+
+
+class AutoUninstallProcessTest(_WorkerFixture, _AutoUninstallFixture, LargeTest):
+    def test_real_worker_and_experiment_survive_deletion(self):
+        worker, pid = self.worker(HID)
+        job = subprocess.Popen([sys.executable, "-I", "-u", "-c",
+                                "import os, sys\nfor line in sys.stdin: print(os.getpid(), line.strip())"],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8")
+        self.addCleanup(job.stdout.close)
+        self.addCleanup(job.stdin.close)
+        self.addCleanup(self.finish, job)
+        self.install()
+        before = pid.read_bytes(), pid.stat().st_mtime_ns
+        for step in ("before", "after"):
+            self.assertIsNone(worker.poll())
+            self.assertIsNone(job.poll())
+            print(step, file=job.stdin, flush=True)
+            self.assertEqual(job.stdout.readline().strip(), f"{job.pid} {step}")
+            if step == "before":
+                self.offline()
+        self.assertEqual(self.tomb()["state"], "acknowledged")
+        self.assertEqual((pid.read_bytes(), pid.stat().st_mtime_ns), before)
+
+
+class HandoffTest(_WorkerFixture, LargeTest):
     def setUp(self):
         self.root = fixtures.isolated(self, lan="on")
         self.enterContext(mock.patch.dict(os.environ, HOME=str(self.root), USERPROFILE=str(self.root),
@@ -72,24 +115,6 @@ class HandoffTest(LargeTest):
         resp.headers["Content-Length"] = str(len(self.new))
         resp.headers["X-Labmon-Agent-SHA256"] = self.sha
         return resp
-
-    def worker(self):
-        env = fixtures.worker_env(self.root)
-        env.update(LABMON_DATA_ROOT=str(self.root), LABMON_NO_KA="1")
-        home = self.root / "home"
-        fixtures.copy_worker(home)
-        worker = subprocess.Popen([sys.executable, str(home / "labmon_worker.py"), "run", "--host", "host-a",
-                                   "--standalone"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
-        self.addCleanup(self.finish, worker)
-        pid = home / "hosts/host-a/worker.pid"
-        self.assertTrue(_wait_until(lambda: pid.is_file() and pid.read_text().strip() == str(worker.pid)))
-        return worker, pid
-
-    @staticmethod
-    def finish(proc):
-        if proc.poll() is None:
-            proc.terminate()
-        proc.wait(timeout=10)
 
     def test_standalone_run_and_stop(self):
         src = Path(LA.__file__).read_bytes()

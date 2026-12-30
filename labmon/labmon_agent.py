@@ -47,7 +47,6 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from xml.sax.saxutils import escape as _xml_escape
 
 try:
     import fcntl
@@ -5432,6 +5431,7 @@ def _build_win_task_xml(
     - 可选 at_startup（BootTrigger / S4U / HighestAvailable，当前用户无人登录开机自启，需提权）；
     - PT0S 永不超时、异常退出每 1 分钟重试最多 999 次、电池不中断、IgnoreNew 防重复实例；
     - 直接以 pythonw.exe（回退 python.exe）启动，无 .vbs / wscript.exe。"""
+    from xml.sax.saxutils import escape as _xml_escape
     args_str = subprocess.list2cmdline(args)
     if at_startup:
         trigger_xml = "    <BootTrigger>\n      <Enabled>true</Enabled>\n    </BootTrigger>"
@@ -5615,7 +5615,7 @@ def _ensure_linux_linger() -> Optional[str]:
 
 AGENT_UNINSTALLED_EXIT_CODE = 78
 _UNINSTALL_DELAYS = (2, 5, 15, 60, 300)
-_UNINSTALL_STATES = ("active", "uninstalling", "autostart_disabled", "files_cleaned", "completed")
+_UNINSTALL_STATES = ("active", "uninstalling", "autostart_disabled", "files_cleaned", "service_removed", "completed")
 
 
 class _UninstallError(Exception):
@@ -5642,6 +5642,7 @@ def _owned_paths(host):
     paths = dict(token=Path(_token_file_path(host)), update=store.ledger, pid=Path(_pid_file_path(host)),
                  source=store.path, backup=store.backup,
                  lock=Path(_agent_state_dir()) / ("agent-%s.lock" % host))
+    paths["revocation"] = paths["token"].with_suffix(".revocation")
     kind, name = _service_identity(host)
     if kind == "windows_task":
         paths["launcher"] = Path(_win_launcher_path(host))
@@ -5751,7 +5752,9 @@ def _read_manifest(host):
         raise _UninstallError("invalid_manifest")
     if (data.get("service_kind"), data.get("service_name")) != _service_identity(host):
         raise _UninstallError("service_mismatch")
-    if (not isinstance(data.get("install_id"), str) or not re.fullmatch("[a-f0-9]{32}", data["install_id"])
+    if (not _revocation_hex(data.get("install_id"))
+            or ("host_gen" in data and not _revocation_hex(data["host_gen"]))
+            or (data.get("deletion_id") is not None and not _revocation_hex(data["deletion_id"]))
             or not _valid_progress(data) or not _valid_ownership(host, data.get("owned_files"))):
         raise _UninstallError("invalid_manifest")
     return data
@@ -5772,7 +5775,7 @@ def _install_file(data, role, contents):
     path = _owned_paths(data["host_id"])[role]
     created = _checked_file(path) is None
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _publish_bytes(path, contents)
+    _publish_bytes(path, contents, private=role == "revocation")
     _record_file(data, role, path, created)
     return str(path)
 
@@ -5784,7 +5787,7 @@ def _check_install_locations(args, host):
     reserved = {path.resolve() for path in paths}
     if Path(__file__).resolve() in reserved:
         raise _UninstallError("unsafe_path")
-    for arg in ("token_file", "ca", "log_file"):
+    for arg in ("token_file", "revocation_key_file", "ca", "log_file"):
         value = getattr(args, arg, None)
         if value and Path(_expand(value)).resolve() in reserved:
             raise _UninstallError("unsafe_path")
@@ -5794,6 +5797,186 @@ def _check_install_locations(args, host):
             root = Path(_expand(value)).resolve()
             if any(root == path or root in path.parents for path in reserved):
                 raise _UninstallError("unsafe_path")
+
+
+def _revocation_hex(value, size=32):
+    return isinstance(value, str) and len(value) == size and re.fullmatch("[0-9a-f]+", value) is not None
+
+
+def _private_key_input(path):
+    path = Path(_expand(path))
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise _UninstallError("unsafe_path")
+    _safe_path(path)
+    if os.name != "nt" and info.st_mode & 0o077:
+        raise _UninstallError("unsafe_path")
+    with path.open("rb") as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise _UninstallError("file_changed")
+        raw = stream.read(67)
+    if not re.fullmatch(b"[0-9a-f]{64}(?:\r?\n)?", raw):
+        raise ValueError("卸载认证密钥文件格式不正确")
+    return raw.strip().decode("ascii")
+
+
+def _confirmation_settings(args):
+    # 延迟收尾时服务定义可能已删除。只在专属私密文件内保存确认所需的连接设置。
+    urls = [v.strip() for v in args.url.split(",") if v.strip()]
+    if not urls:
+        raise ValueError("缺少可信安装入口")
+    for url in urls:
+        parsed = urllib.parse.urlsplit(url)
+        if (not parsed.hostname or parsed.username is not None or parsed.query or parsed.fragment
+                or parsed.scheme != "https"):
+            raise ValueError("可信安装须使用不含凭据的 HTTPS 入口")
+    return dict(urls=urls, ca_path=_expand(args.ca) if args.ca else None,
+                tls_server_name=_validate_tls_server_name(getattr(args, "tls_server_name", None)))
+
+
+def _install_binding(args, data, previous, token):
+    generation = getattr(args, "host_gen", None)
+    iid = getattr(args, "install_id", None)
+    source = getattr(args, "revocation_key_file", None)
+    dest = _owned_paths(data["host_id"])["revocation"]
+    if previous and "revocation" in previous["owned_files"]:
+        old = _owned_file(previous, "revocation")
+    else:
+        old = None
+    if all(value is None for value in (generation, iid, source)):
+        if old:
+            old.unlink()
+        return
+    if not source or not _revocation_hex(generation) or not _revocation_hex(iid):
+        raise ValueError("可信安装须同时提供主机代次、新安装编号和卸载认证密钥文件")
+    if previous and previous["install_id"] == iid:
+        raise ValueError("重装须使用新的安装编号")
+    if not old and _checked_file(dest):
+        raise _UninstallError("file_changed")
+    key = _private_key_input(source)
+    if key == token:
+        raise ValueError("卸载认证密钥必须独立于主机令牌")
+    settings = _confirmation_settings(args)
+    data.update(install_id=iid, host_gen=generation)
+    _install_file(data, "revocation", json.dumps(dict(key=key, settings=settings)).encode("utf-8"))
+
+
+def _load_binding(data):
+    if not data or not _revocation_hex(data.get("host_gen")):
+        return None
+    try:
+        path = _owned_file(data, "revocation")
+        token = _owned_file(data, "token")
+        if not path or not token or (os.name != "nt" and path.stat().st_mode & 0o077):
+            return None
+        private = json.loads(path.read_text(encoding="utf-8"))
+        identity = {k: data[k] for k in ("host_id", "host_gen", "install_id")}
+        return _RevocationBinding(identity, private["key"], token.read_text(encoding="utf-8").strip(),
+                                  private["settings"])
+    except (_UninstallError, OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _revocation_proof(key, fields):
+    import hmac
+    raw = json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hmac.new(bytes.fromhex(key), raw, hashlib.sha256).hexdigest()
+
+
+def _unique_receipt(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("删除回执字段重复")
+    return obj
+
+
+class _RevocationBinding:
+    def __init__(self, identity, key, token, settings):
+        self.identity = identity
+        self.key = key
+        self.token = token
+        self.settings = settings
+
+    def challenge(self, req):
+        nonce = os.urandom(16).hex()
+        req.add_header("X-Labmon-Agent-Revocation", "1")
+        req.add_header("X-Labmon-Agent-Nonce", nonce)
+        for name, value in self.identity.items():
+            req.add_header("X-Labmon-" + name.replace("_", "-"), value)
+        return nonce
+
+    def verify(self, status, body, nonce, *, now=None):
+        import hmac
+        if status != 410 or not isinstance(body, dict) or not _revocation_hex(nonce):
+            return False
+        issued, expires = body.get("issued_at"), body.get("expires_at")
+        if type(issued) is not int or type(expires) is not int or expires != issued + 300:
+            return False
+        # 最多容忍签发方快 30 秒，不延长截止时间。
+        if not issued - 30 <= (time.time() if now is None else now) < expires:
+            return False
+        deletion, proof = body.get("deletion_id"), body.get("proof")
+        if not _revocation_hex(deletion) or not _revocation_hex(proof, 64) or type(body.get("protocol")) is not int:
+            return False
+        fields = dict(self.identity, protocol=1, code="host_deleted", nonce=nonce,
+                      deletion_id=deletion, issued_at=issued, expires_at=expires)
+        return body == dict(fields, proof=proof) and hmac.compare_digest(_revocation_proof(self.key, fields), proof)
+
+    def confirm(self, deletion):
+        client = _HttpClient(token=self.token, redirect_handler=_NoRedirect(), **self.settings)
+        for attempt in range(2):
+            url = client.urls[attempt % len(client.urls)] + "/api/agent/ack"
+            req = urllib.request.Request(url, method="POST", headers={
+                "Authorization": "Bearer " + self.token, "Content-Type": "application/json"})
+            fields = dict(self.identity, protocol=1, code="uninstall_completed", deletion_id=deletion,
+                          nonce=self.challenge(req))
+            req.data = json.dumps(dict(fields, proof=_revocation_proof(self.key, fields))).encode("utf-8")
+            try:
+                with client._opener.open(req, timeout=3) as response:
+                    if response.status == 200 and json.loads(response.read(256)) == {"ok": True}:
+                        return
+            except urllib.error.HTTPError as exc:
+                exc.close()
+            except (OSError, ValueError, http.client.HTTPException):
+                continue
+        _log("卸载确认未送达，继续清理本机凭据")
+
+
+class _RevocationTransport:
+    """仅包裹常驻 _HttpClient 的单次发送。轮转、重载和压缩回退各自生成挑战。"""
+
+    def __init__(self, client, binding, deleted):
+        self.opener = client._opener
+        self.binding = binding
+        self.deleted = deleted
+        self.revoked = False
+        client._opener = self
+
+    def open(self, req, timeout):
+        # 增量同步遇到非 200 会回退全量。删除已确认时不再发第二次业务请求。
+        if self.revoked:
+            raise urllib.error.HTTPError(req.full_url, 410, "Gone", {}, io.BytesIO(b"{}"))
+        path = urllib.parse.urlsplit(req.full_url).path
+        if (not path.endswith(("/api/agent/poll", "/api/agent/sync", "/api/agent/bundle", "/api/agent/ack"))
+                or req.get_header("Authorization") != "Bearer " + self.binding.token):
+            return self.opener.open(req, timeout=timeout)
+        nonce = self.binding.challenge(req)
+        try:
+            return self.opener.open(req, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 410:
+                raise
+            with exc:
+                try:
+                    raw = exc.read(4097)
+                    body = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_receipt) if len(raw) <= 4096 else None
+                except (ValueError, RecursionError):
+                    body = None
+            if self.binding.verify(exc.code, body, nonce):
+                self.revoked = True
+                self.deleted(body, nonce)
+            # 普通错误处理无需读取证明，也不能把代理返回的原文写入日志。
+            raise urllib.error.HTTPError(req.full_url, 410, "Gone", exc.headers, io.BytesIO(b"{}")) from None
 
 
 def _install_service(args: argparse.Namespace) -> int:
@@ -5808,12 +5991,13 @@ def _install_service(args: argparse.Namespace) -> int:
                 old = previous["owned_files"].get(role)
                 if old and _file_id(_owned_paths(host)[role]) == old["identity"]:
                     data["owned_files"][role] = old
-        return _register_service(args, data)
+        token = _resolve_token(args.token, args.token_file, host)
+        _install_binding(args, data, previous, token)
+        return _register_service(args, data, token)
 
 
-def _register_service(args, data):
+def _register_service(args, data, tok):
     hid = data["host_id"]
-    tok = _resolve_token(args.token, args.token_file, hid)
     tf = _install_file(data, "token", (tok + "\n").encode())
     if sys.platform == "win32":
         _secure_win_file(tf)
@@ -6190,7 +6374,14 @@ def _clean_owned(data):
     # 清单可能来自上一次中断。先核对整组，删除前再次核验，缺失文件按已清理处理。
     for role in data["owned_files"]:
         _owned_file(data, role)
-    for role in ("token", "backup", "source", "update", "pid", "lock", "launcher"):
+    roles = ("backup", "source", "update", "pid", "lock", "launcher")
+    if not data["deletion_id"]:
+        roles += ("token", "revocation")
+    _unlink_roles(data, roles)
+
+
+def _unlink_roles(data, roles):
+    for role in roles:
         if role in data["owned_files"]:
             path = _owned_file(data, role)
             if path:
@@ -6211,11 +6402,27 @@ def _finish_service(data, self_uninstall):
             _service_command(["launchctl", "bootout", target], "bootout_failed")
     elif kind == "systemd_user":
         _service_command(["systemctl", "--user", "daemon-reload"], "reload_failed")
+    if data["deletion_id"]:
+        _save_progress(data, uninstall_state="service_removed", last_error_code=None)
+    _finish_credentials(data)
+
+
+def _finish_credentials(data):
+    if data["deletion_id"]:
+        binding = _load_binding(data)
+        if binding:
+            try:
+                binding.confirm(data["deletion_id"])
+            except Exception:
+                _log("卸载确认不可用，继续清理本机凭据")
+        _unlink_roles(data, ("token", "revocation"))
     _save_progress(data, uninstall_state="completed", last_error_code=None, retry_at=0)
 
 
 def _uninstall_steps(data, self_uninstall):
     kind = data["service_kind"]
+    if data["uninstall_state"] == "service_removed":
+        return _finish_credentials(data)
     resuming = data["uninstall_state"] == "files_cleaned"
     if data["uninstall_state"] == "active":
         _save_progress(data, uninstall_state="uninstalling")
@@ -6256,8 +6463,8 @@ def _uninstall_locked(data, self_uninstall, retry):
     if data["uninstall_state"] == "completed":
         return 0
     if retry:
-        if (data["uninstall_state"] != "autostart_disabled" or data["last_error_code"] != "sharing_violation"
-                or not data["retry_at"] or data["retry_count"] >= len(_UNINSTALL_DELAYS)):
+        if (data["uninstall_state"] not in ("autostart_disabled", "service_removed")
+                or data["last_error_code"] != "sharing_violation" or not data["retry_at"] or data["retry_count"] >= len(_UNINSTALL_DELAYS)):
             return 1
         _save_progress(data, retry_count=data["retry_count"] + 1, retry_at=0)
     try:
@@ -6318,7 +6525,8 @@ def _cleanup_after_exit(host, install_id, pid, stamp, *, sleep=time.sleep):
             data = _read_manifest(host)
             if not data or data["install_id"] != install_id or not data["retry_at"]:
                 return 1
-            if data["uninstall_state"] != "autostart_disabled" or data["last_error_code"] != "sharing_violation":
+            if (data["uninstall_state"] not in ("autostart_disabled", "service_removed")
+                    or data["last_error_code"] != "sharing_violation"):
                 return 1
         except (OSError, _UninstallError):
             return 1
@@ -6561,12 +6769,17 @@ def _replace_source(tmp, dest, *, wait=time.sleep):
 
 
 @contextlib.contextmanager
-def _staged(dest, write):
+def _staged(dest, write, *, private=False):
     _safe_path(dest.parent)
     fd, name = tempfile.mkstemp(prefix=".agent-", suffix=".tmp", dir=str(dest.parent))
     tmp = Path(name)
     try:
         with os.fdopen(fd, "wb") as stream:
+            if private:
+                if sys.platform == "win32":
+                    _secure_win_file(str(tmp))
+                else:
+                    tmp.chmod(0o600)
             write(stream)
             stream.flush()
             os.fsync(stream.fileno())
@@ -6575,8 +6788,8 @@ def _staged(dest, write):
         tmp.unlink(missing_ok=True)
 
 
-def _publish_bytes(dest, data):
-    with _staged(dest, lambda stream: stream.write(data)) as tmp:
+def _publish_bytes(dest, data, *, private=False):
+    with _staged(dest, lambda stream: stream.write(data), private=private) as tmp:
         if tmp.read_bytes() != data:
             raise ValueError("暂存内容不一致")
         _replace_source(tmp, dest)
@@ -6657,6 +6870,7 @@ class _UpdateStore:
     def __init__(self, host):
         host = _validate_host_id(host)
         self.host = host
+        self.cancelled = False
         self.install_id = None
         self.path = Path.home() / ".local/share/labmon/agent" / host / "labmon_agent.py"
         self.backup = self.path.with_suffix(".py.bak")
@@ -6667,9 +6881,17 @@ class _UpdateStore:
     def now(self):
         return self.origin + time.monotonic()
 
+    @contextlib.contextmanager
+    def _write(self, role):
+        # 管道线程收到删除时先取消写入，再等安装锁。已在途的一次原子替换可安全收尾。
+        with _managed_write(self.host, self.install_id, role):
+            if self.cancelled:
+                raise _Deferred
+            yield
+
     def save(self, phase, **fields):
         state = dict(self.state, phase=phase, last_transition_at=self.now(), **fields)
-        with _managed_write(self.host, self.install_id, "update"):
+        with self._write("update"):
             _publish_bytes(self.ledger, json.dumps(state, allow_nan=False).encode())
         self.state = state
 
@@ -6679,7 +6901,7 @@ class _UpdateStore:
         for path in (self.ledger, self.path, self.backup):
             _safe_path(path)
         if not self.ledger.exists():
-            with _managed_write(self.host, self.install_id, "source"):
+            with self._write("source"):
                 _publish_bytes(self.path, installed)
             self.save("committed", schema=1, active_sha=hashlib.sha256(installed).hexdigest(),
                       failures={}, switches=[])
@@ -6721,11 +6943,11 @@ class _UpdateStore:
         if len(data) != size:
             raise ValueError("源码长度不一致")
         old = self.state["active_sha"]
-        with _managed_write(self.host, self.install_id, "backup"):
+        with self._write("backup"):
             _publish_bytes(self.backup, _verified_bytes(self.path, old))
             _verified_bytes(self.backup, old)
         self.save("publishing", previous_sha=old, target_sha=sha, transaction_id=tx)
-        with _managed_write(self.host, self.install_id, "source"):
+        with self._write("source"):
             _replace_source(tmp, self.path)
             if _verified_bytes(self.path, sha) != data:
                 raise ValueError("发布后源码不一致")
@@ -6735,8 +6957,9 @@ class _UpdateStore:
     def rollback(self, kind):
         if self.state["phase"] in _PENDING_PHASES:
             previous = self.state["active_sha"]
-            with _managed_write(self.host, self.install_id, "source"):
-                _publish_bytes(self.path, _verified_bytes(self.backup, previous))
+            backup = _verified_bytes(self.backup, previous)
+            with self._write("source"):
+                _publish_bytes(self.path, backup)
                 _verified_bytes(self.path, previous)
         if kind:
             self.fail(self.state["target_sha"], kind)
@@ -6760,7 +6983,7 @@ def _sync_delay(agent, backoff):
     if ok:
         return agent.interval, 2.0, True
     if code == 401:
-        _log("同步认证失败（401），60 秒后重试")
+        _log("同步认证失败（401），请核对令牌轮换、吊销或删机回执过期，60 秒后重试")
         return 60.0, backoff, False
     jitter = random.uniform(0.0, min(2.0, backoff * 0.25))
     return backoff + jitter, min(30.0, backoff * 2.0), False
@@ -6775,7 +6998,7 @@ def _send_message(stream, identity, event, **fields):
 class _ResidentAgent(LabmonAgent):
     """仅常驻控制进程参与交接。管道线程只变更意图，同步线程负责确认安全点。"""
 
-    def __init__(self, config, identity, enabled, output):
+    def __init__(self, config, identity, enabled, output, install_id=None):
         self._redirect_handler = _NoRedirect()
         super().__init__(**config)
         self.identity = identity
@@ -6794,6 +7017,38 @@ class _ResidentAgent(LabmonAgent):
         self.normal = False
         self.cursors = {}
         self.read_ids = {}
+        self._deleted_sent = False
+        self.binding = _load_binding(_active_install(self.host_id, install_id)) if install_id else None
+        if self.binding:
+            _RevocationTransport(self.http, self.binding, self._deleted)
+
+    def _deleted(self, receipt, nonce):
+        with self.control:
+            if self._deleted_sent:
+                return
+            self._deleted_sent = True
+            self.stop()
+            self._poll_stop.set()
+            _send_message(self.output, self.identity, "HOST_DELETED", receipt=receipt, nonce=nonce)
+
+    def _extra_sync_fields(self, **kwargs):
+        if self.binding and self.http._token == self.binding.token:
+            return dict(revocation_protocol=1, host_gen=self.binding.identity["host_gen"],
+                        install_id=self.binding.identity["install_id"])
+        return {}
+
+    def _send_sync(self, base_body, status, probe, degraded):
+        result = super()._send_sync(base_body, status, probe, degraded)
+        # 401 热重载后的重试沿用旧请求体。新令牌未绑定时立即改用普通心跳。
+        if (result[0] == 401 and self.binding and "install_id" in base_body
+                and self.http._token != self.binding.token):
+            plain = {k: v for k, v in base_body.items() if k not in ("revocation_protocol", "host_gen", "install_id")}
+            return super()._send_sync(plain, status, probe, degraded)
+        return result
+
+    def _handle_and_ack(self, cmd):
+        if not self._stop.is_set():
+            super()._handle_and_ack(cmd)
 
     def _collect_meta(self, data_root=None, *, status=None):
         meta = super()._collect_meta(data_root, status=status)
@@ -6869,6 +7124,8 @@ class _ResidentAgent(LabmonAgent):
 
     def command(self, msg):
         with self.control:
+            if self._stop.is_set():
+                return
             event = msg["event"]
             if event == "DRAIN":
                 self.drain = msg["identity"]
@@ -6919,6 +7176,8 @@ class _ResidentAgent(LabmonAgent):
                 continue
             delay, backoff, ok = _sync_delay(self, backoff)
             with self.control:
+                if self._stop.is_set():
+                    return
                 if ok:
                     with contextlib.suppress(BrokenPipeError):
                         self._after_sync()
@@ -6945,11 +7204,11 @@ def _run_agent_controller(source):
         return 1
     if msg.get("log_file"):
         _configure_log_file(msg["log_file"])
-    agent = _ResidentAgent(msg["config"], identity, msg["enabled"], writer)
+    agent = _ResidentAgent(msg["config"], identity, msg["enabled"], writer, msg.get("install_id"))
     try:
         if msg.get("base"):
             _source_request(agent.http, msg["base"], identity[1], len(source))
-        _send_message(writer, identity, "READY")
+        _send_message(writer, identity, "READY", revocation_protocol=1)
         for line in reader:
             cmd = json.loads(line)
             if cmd["event"] == "RETIRE":
@@ -6968,7 +7227,8 @@ def _run_agent_controller(source):
 class _ControllerProcess:
     """每个控制进程一对匿名管道。仅回收持有句柄的直接子进程。"""
 
-    def __init__(self, source, path, tx, config, enabled, base=None):
+    def __init__(self, source, path, tx, config, enabled, base=None, *, install_id=None, on_deleted=None):
+        self.on_deleted = on_deleted
         self.identity = [tx, hashlib.sha256(source).hexdigest()]
         self.events = queue.Queue()
         self.offer = None
@@ -6982,7 +7242,7 @@ class _ControllerProcess:
         self.reader.start()
         try:
             self.proc.stdin.write(source)
-            self.send("INIT", config=config, enabled=enabled, base=base, log_file=_LOG_FILE)
+            self.send("INIT", config=config, enabled=enabled, base=base, log_file=_LOG_FILE, install_id=install_id)
         except BaseException:
             self.close()
             raise
@@ -6991,7 +7251,11 @@ class _ControllerProcess:
         try:
             for line in self.proc.stdout:
                 msg = json.loads(line)
-                if msg["event"] == "SYNC" and msg["identity"] == self.identity:
+                # 删除不进入普通事件队列，交接等待、回滚及关闭管道期间都直接通知启动器。
+                if msg["event"] == "HOST_DELETED":
+                    if self.on_deleted and msg["identity"] == self.identity:
+                        self.on_deleted(msg.get("receipt"), msg.get("nonce"))
+                elif msg["event"] == "SYNC" and msg["identity"] == self.identity:
                     self.state = msg["state"]
                     self.offer = msg["offer"]
                 else:
@@ -7087,6 +7351,7 @@ class _AgentSupervisor:
         self.install_id = None
         self.uninstalling = False
         self.self_uninstall = False
+        self.binding = None
         self.manifest_version = None
         self.enabled = _update_enabled()
         self.stop = threading.Event()
@@ -7098,10 +7363,27 @@ class _AgentSupervisor:
         self.guard_start = time.monotonic()
         self.guard = [None]
 
-    def _begin_uninstall(self):
+    def _deleted(self, receipt, nonce):
+        # 只信本次安装的回执，不能把另一控制进程或重装前的事件当成当前删除。
+        if not self.binding or not self.binding.verify(410, receipt, nonce):
+            return
+        self.uninstalling = self.store.cancelled = True
+        self.pending = None
+        self.stop.set()
+        try:
+            self._begin_uninstall(receipt["deletion_id"])
+        except (OSError, _UninstallError):
+            _log("安装已变更或卸载进度无法保存，停止控制")
+
+    def _begin_uninstall(self, deletion_id=None):
         """只接受本机已绑定的安装。由 run 在控制进程、PID 和实例锁释放后收尾。"""
         with _install_lock(self.host):
             data = _active_install(self.host, self.install_id)
+            if deletion_id:
+                binding = _load_binding(data)
+                if not binding or binding.identity != self.binding.identity or binding.key != self.binding.key:
+                    raise _UninstallError("install_mismatch")
+                data["deletion_id"] = deletion_id
             _save_manifest(data, uninstall_state="uninstalling")
         self.uninstalling = self.self_uninstall = True
         self.stop.set()
@@ -7134,14 +7416,32 @@ class _AgentSupervisor:
             self.path = Path(__file__)
             self.source = installed
             _log("控制目录或更新账本不可用，使用安装入口，本次暂停更新")
-        self._launch()
+        try:
+            self._launch()
+        except _BadSource:
+            if not self.binding or self.source == installed:
+                raise
+            # 重装可能接续未实现撤销协议的旧控制副本。
+            self.source, self.path, self.enabled = installed, Path(__file__), False
+            self._launch()
 
-    def _launch(self, state=None):
+    def _controller(self, source, tx, base=None):
         if self.install_id and self._stopping():
             raise _Deferred
-        proc = _ControllerProcess(self.source, self.path, os.urandom(16).hex(), self.config, self.enabled)
+        return _ControllerProcess(source, self.path, tx, self.config, self.enabled, base,
+                                  install_id=self.install_id if self.binding else None, on_deleted=self._deleted)
+
+    def _ready(self, proc):
+        ready = proc.expect("READY", 10, self._stopping)
+        if self.binding and ready.get("revocation_protocol") != 1:
+            raise _BadSource
+        if self._stopping():
+            raise _Deferred
+
+    def _launch(self, state=None):
+        proc = self._controller(self.source, os.urandom(16).hex())
         try:
-            proc.expect("READY", 10, self._stopping)
+            self._ready(proc)
             proc.send("ACTIVATE", state=state)
         except BaseException:
             proc.close()
@@ -7159,13 +7459,15 @@ class _AgentSupervisor:
             return self.store.publish(tmp, sha, size, tx)
 
     def _handoff(self, candidate, offer):
-        candidate.expect("READY", 10, self._stopping)
+        self._ready(candidate)
         if self.current.offer != offer or self._stopping():
             raise _Deferred
         self.store.save("draining")
         state = self._drain(candidate.identity, offer)
         self.store.save("probation", switches=self.store.recent() + [self.store.now()])
         start = time.monotonic()
+        if self._stopping():
+            raise _Deferred
         candidate.send("ACTIVATE", state=state)
         active = candidate.expect("ACTIVE", _SYNC_SECONDS, self._stopping)
         if active.get("offer") != offer:
@@ -7181,6 +7483,8 @@ class _AgentSupervisor:
         self.store.commit()
 
     def _drain(self, identity, offer):
+        if self._stopping():
+            raise _Deferred
         self.current.send("DRAIN", identity)
         try:
             paused = self.current.expect("QUIESCED", _DRAIN_SECONDS, self._stopping, identity)
@@ -7220,6 +7524,8 @@ class _AgentSupervisor:
             elif kind:
                 self.store.fail(sha, kind)
         except Exception:
+            if self.uninstalling:
+                return
             self.enabled = False
             _log("更新状态无法恢复，保留原控制进程，本次暂停更新")
         if not self._stopping():
@@ -7227,6 +7533,8 @@ class _AgentSupervisor:
             self.defer_until = time.monotonic() + 60 if kind is None else 0
 
     def _resume(self, phase, state):
+        if self._stopping():
+            return
         if self.current.proc.poll() is not None:
             self.current.close()
             self._launch(state or self.current.state)
@@ -7239,7 +7547,7 @@ class _AgentSupervisor:
         candidate = None
         try:
             source = self._prepare(offer, tx)
-            candidate = _ControllerProcess(source, self.path, tx, self.config, self.enabled, base)
+            candidate = self._controller(source, tx, base)
             self._handoff(candidate, offer)
         except Exception as exc:
             kind = None if isinstance(exc, _Deferred) else "startup" if isinstance(exc, _BadSource) else "update"
@@ -7252,6 +7560,8 @@ class _AgentSupervisor:
         _log("Agent 控制进程已更新")
 
     def _tick(self):
+        if self.stop.is_set():
+            return
         offer = self.current.offer
         if not self.enabled or not offer or not self.store.allowed(offer[1]):
             self.pending = None
@@ -7264,18 +7574,33 @@ class _AgentSupervisor:
             self.pending = None
             self._update(offer)
 
+    def _probe_deletion(self, data):
+        self.binding = _load_binding(data)
+        if not self.binding or self.binding.token != self.http._token:
+            self.binding = None
+            return
+        _RevocationTransport(self.http, self.binding, self._deleted)
+        try:
+            self.http.request("GET", "/api/agent/poll?revocation_probe=1&timeout=0", timeout=3)
+        except (OSError, ValueError, http.client.HTTPException):
+            _log("启动撤销检查未连通，继续按常规同步重试")
+
     def run(self):
         if _resume_uninstall(self.host, self.install_id):
             return AGENT_UNINSTALLED_EXIT_CODE
         data = _read_manifest(self.host)
         if data:
             self.install_id = self.store.install_id = data["install_id"]
+        result = 0
         with _instance(self.host, self.worker_home, self.install_id) as self.owner:
             try:
-                self._start()
+                self._probe_deletion(data)
+                if not self._stopping():
+                    self._start()
                 while not self._stopping():
                     if self.current.proc.poll() is not None:
-                        return 1
+                        result = 1
+                        break
                     self._tick()
                     self.stop.wait(0.5)
             except _Deferred:
@@ -7286,7 +7611,7 @@ class _AgentSupervisor:
                     self.current.close()
         if self.self_uninstall:
             _uninstall_service(argparse.Namespace(host=self.host), self_uninstall=True, install_id=self.install_id)
-        return AGENT_UNINSTALLED_EXIT_CODE if self.uninstalling else 0
+        return AGENT_UNINSTALLED_EXIT_CODE if self.uninstalling else result
 
 
 def _register_resident(sub):
@@ -7311,6 +7636,9 @@ def _register_resident(sub):
             p.add_argument("--install-id", help=argparse.SUPPRESS)
             p.add_argument("--once", action="store_true", help="仅同步一次并退出（用于连通测试）")
         elif name == "install":
+            p.add_argument("--host-gen", help="可信安装通道核验的主机代次")
+            p.add_argument("--install-id", help="可信安装通道新登记的安装编号")
+            p.add_argument("--revocation-key-file", help="可信安装通道交付的独立卸载认证密钥文件")
             p.add_argument("--at-startup", action="store_true", help="仅 Windows：注册当前用户 S4U 开机自启任务（无人登录也可自启，需以管理员身份运行）")
 
     status = sub.add_parser("status", help="查询本机 Agent 服务状态")

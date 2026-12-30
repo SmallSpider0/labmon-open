@@ -393,7 +393,7 @@
 ### 198. 出站 HTTPS Agent 通道、两级哈希增量同步与防卡顿软上限
 
 - **安装**：`agent.start_guide` 生成 CLI 与下载命令；`labmon agent` 透传 `labmon_agent.main`，隔离安装时 POSIX 用固定软链、Windows 用稳定启动器。
-- `_install_service` 按主机生成安装清单。手动与自身[卸载](../deploy.md#常驻-agent-卸载)共用 `_uninstall_service`。`_AgentSupervisor` 先检查卸载进度，再恢复[自动更新](../deploy.md#常驻-agent-自动更新)。
+- `_install_service` 按主机生成安装清单。手动与自身[卸载](../deploy.md#常驻-agent-卸载)共用 `_uninstall_service`。`_AgentSupervisor` 先续办卸载，再探测删除，最后恢复[自动更新](../deploy.md#常驻-agent-自动更新)。`_RevocationTransport` 逐请求挑战，`_RevocationBinding.verify` 统一验签。`_ResidentAgent` 经匿名管道通知启动器，`_begin_uninstall` 锁定安装代次并持久化删除编号，阻止交接和回滚。`_finish_credentials` 在服务清理成功后先确认再删凭据。
 - **永久删除**。同名主机用 `config._host_generation` 区分代次。`exthost._remove_permanent` 统一删机和删号，`agent.prepare_deletion` / `maintain_deletions` 提交和恢复墓碑。`provision_revocation` 仅在可信安装时建立独立密钥，`revocation_response` 处理[签名 410 与受限完成确认](../api.md#常驻-agent-永久删除回执)。未确认保留 180 天，确认后再留 7 天。轮换、切 SSH 和临时机释放不产生墓碑。
 - **子命令**：`labmon_agent._prefer_console_python` 为 Windows 子命令选 `python.exe`（常驻用 `pythonw.exe`），`_run_child` 隔离 stdin、无窗执行并清理超时进程树。
 
