@@ -2682,6 +2682,24 @@ module.exports = function register(ctx) {
     const i103 = waitTblHtml.indexOf('data-mk="w:colab:colab:boss:103"');
     const i104 = waitTblHtml.indexOf('data-mk="w:colab:colab:boss:104"');
     ok(i101 > 0 && i101 < i102 && i102 < i103 && i103 < i104, `排队列表必须严格保持服务端顺序，禁止前端重排: ${JSON.stringify([i101, i102, i103, i104])}`);
+    // #2135：Colab「排队与申请中」行展示紧凑目标卡型短标（含多档去重、空交集警示、匿名他人行及手机端折行）
+    has(waitTblHtml.slice(i101, i102), 'colab-wait-gpu num" data-tip="L4">L4</span>', "排队行 101 应显示 L4 短标");
+    has(waitTblHtml.slice(i102, i103), 'colab-wait-gpu num" data-tip="A100 (高内存)">A100</span>', "排队行 102 高内存单档短标应为 A100 且悬停标明高内存");
+    has(waitTblHtml.slice(i104), 'colab-wait-gpu num" data-tip="H100">H100</span>', "排队行 104 应显示 H100 短标");
+    ok(run(C, 'colabWaitingGpuBadge({targets:[{accel:"A100",high_mem:true},{accel:"A100",high_mem:false}]})').includes(">A100</span>"), "同型号高低内存应去重为 A100");
+    const multiGpuTag = run(C, 'colabWaitingGpuBadge({targets:[{accel:"A100",high_mem:true},{accel:"L4",high_mem:false}]})');
+    has(multiGpuTag, ">A100/L4</span>", "双档位应精简为 A100/L4");
+    has(multiGpuTag, 'data-tip="A100(高内存) → L4"', "多档位悬停应展示完整顺位与高内存");
+    has(run(C, 'colabWaitingGpuBadge({targets:[{accel:"A100"},{accel:"L4"},{accel:"T4"}]})'), ">A100/L4+1</span>", "超两档应紧凑折叠为 +N");
+    has(run(C, 'colabWaitingGpuBadge({targets:[]})'), 'badge b-warn w-cap colab-wait-gpu" data-tip="无匹配档位">无匹配档位</span>', "空交集 targets:[] 应标警示无匹配档位");
+    ok(run(C, 'colabWaitingGpuBadge({accel:null})') === "", "无卡型信息时不编造假短标");
+    const anonGpuRow = run(C, 'waitTaskCell({colab_wait:true, other:true, person:"amy", gpu_n:1, targets:[{accel:"A100",high_mem:false},{accel:"L4",high_mem:false}]})');
+    has(anonGpuRow, '<div class="w-task"><div class="w-task-main">', "匿名行应包 w-task-main 以支持手机端折行防溢出");
+    has(anonGpuRow, ">A100/L4</span>", "匿名行应公开纯硬件卡型短标");
+    const nonColabRow = run(C, 'waitTaskCell({colab_wait:false, project:"proj-a", name:"j1", gpu_n:1, accel:"A100"})');
+    ok(!nonColabRow.includes("colab-wait-gpu"), "非 Colab 排队行不受影响");
+    const ovCssGpu = require("fs").readFileSync(path.join(__dirname, "../../../labmon/overview.css"), "utf8");
+    has(ovCssGpu, ".colab-wait-gpu { white-space: nowrap; flex-shrink: 0; max-width: 100%;", "卡型短标应防折断且限制最大宽度防溢出");
 
     // 2. 成员与邀请抽屉（池主多人池）：回显权重、近 7 天窗口 CU（非累计 cu_total）、校验非法值、支持恢复均分、留空默认 1、仅提交权重不碰池基础设置
     run(C, 'nav("#/colab/edit/colab%3Aboss/members")');

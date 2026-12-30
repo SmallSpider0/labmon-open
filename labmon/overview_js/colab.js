@@ -707,6 +707,34 @@ function colabWaitingRankHtml(x) {
 }
 
 /**
+ * 渲染 Colab「排队与申请中」行目标卡型紧凑短标（单档如 A100、多档如 A100/L4；完整顺位与高内存放悬停提示）。
+ * 仅消费后端下发的纯硬件字段 targets / accel / high_mem（匿名他人行同样可用，不泄露隐私）。
+ * @param {any} x
+ * @returns {string}
+ */
+function colabWaitingGpuBadge(x) {
+  if (!x) return "";
+  if (Array.isArray(x.targets)) {
+    if (!x.targets.length) {
+      return `<span class="badge b-warn w-cap colab-wait-gpu" ${tip(t("colab.targets_none"))}>${esc(t("colab.targets_none"))}</span>`;
+    }
+    /** @type {string[]} */
+    const uniq = [];
+    for (const item of x.targets) {
+      const name = String(item?.accel || "").trim();
+      if (name && !uniq.includes(name)) uniq.push(name);
+    }
+    if (!uniq.length) return "";
+    const shortTxt = uniq.length <= 2 ? uniq.join("/") : `${uniq.slice(0, 2).join("/")}+${uniq.length - 2}`;
+    return `<span class="badge b-mute w-cap colab-wait-gpu num" ${tip(colabGrabTargetsText(x.targets))}>${esc(shortTxt)}</span>`;
+  }
+  const accel = String(x.accel || "").trim();
+  if (!accel) return "";
+  const tipTxt = `${accel}${x.high_mem ? t("colab.targets_hm_sp") : ""}`;
+  return `<span class="badge b-mute w-cap colab-wait-gpu num" ${tip(tipTxt)}>${esc(accel)}</span>`;
+}
+
+/**
  * @param {ColabDeadline & {other?: boolean}} x
  */
 function colabDeadlineHtml(x) {
