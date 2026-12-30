@@ -146,8 +146,8 @@ class LocalizedNotifyTest(NotifyBase, MediumTest):
         self.assert_buckets(admin, "fleet_ops", "dashboard")
         self.assert_buckets(holder, "host_lease", "Contact an administrator")
         say = mock.Mock()
-        borrow._check_borrow_due("h", {}, 10, 20, None, name="gpu1", who="Ann", swap=False,
-                                 run=[], late=[], say=say, ovr=mock.Mock())
+        borrow._check_borrow_due(10, 20, None, name="gpu1", who="Ann", swap=False,
+                                 run=[], late=[], say=say)
         self.assert_buckets(say.call_args.args[2], "host_lease", "return to Ann")
 
     def test_hostcheck_and_maintenance(self):

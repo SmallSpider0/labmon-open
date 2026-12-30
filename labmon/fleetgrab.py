@@ -19,7 +19,7 @@ from . import fleet as F
 from . import fleetboot as FB
 from . import lease as LS
 from . import platform as P
-from .domain.fleet_recovery import MAX_ERR_STREAK, advance_error_streak
+from .domain.fleet_recovery import MAX_ERR_STREAK, advance_error_streak, next_reconcile
 from .records import log_events
 from .state import load_json, load_json_strict
 from .util import now as board_now
@@ -272,6 +272,7 @@ def _normalize_state(raw: dict[str, Any] | None) -> dict[str, Any]:
         )
     st["lease_owner"] = raw.get("lease_owner")
     st["next_check_at"] = raw.get("next_check_at")
+    st["reconcile_after"] = raw.get("reconcile_after")
     st["last_check"] = raw.get("last_check") if isinstance(raw.get("last_check"), dict) else None
     st["pool_cool"] = dict(raw.get("pool_cool") or {}) if isinstance(raw.get("pool_cool"), dict) else {}
     st["pool_capacity"] = dict(raw.get("pool_capacity") or {}) if isinstance(raw.get("pool_capacity"), dict) else {}
@@ -477,22 +478,21 @@ def retry_at(task: dict[str, Any]) -> float:
 
 
 def next_due_at(now: float | None = None) -> float | None:
-    """只读计算 SCM 目标池自动抢卡下一次需要唤醒的绝对时间戳（无 waiting 任务时返回 None，零平台请求）。"""
+    """只读计算 SCM 目标池自动抢卡下一次需要唤醒的绝对时间戳（含待核对提交，零平台请求）。"""
     cur = board_now() if now is None else float(now)
     st = load_state(strict=False)
     waiting = [x for x in (st.get("tasks") or []) if x.get("status") == "waiting"]
-    if not waiting:
-        return None
+    due = next_reconcile(st)
     raw_nxt = st.get("next_check_at")
     nxt = float(raw_nxt) if isinstance(raw_nxt, (int, float)) and not isinstance(raw_nxt, bool) else cur
-    cands: list[float] = []
+    cands: list[float] = [due[0]] if due else []
     for t in waiting:
         nretry = retry_at(t)
-        cands.append(max(nxt, nretry))
+        cands.append(max(nxt, nretry, st.get("reconcile_after") or 0))
         exp = t.get("expires_at")
         if isinstance(exp, (int, float)) and not isinstance(exp, bool):
             cands.append(float(exp))
-    return min(cands) if cands else nxt
+    return min(cands, default=None)
 
 
 def ensure_waiting_next_check(
@@ -1742,6 +1742,9 @@ def check_lease_owner(owner_id: str, now: float) -> tuple[bool, list[dict[str, A
 
     def _pause_all(d: dict[str, Any]) -> None:
         _changed, items = apply_lease_owner_guard(d, owner_id, now, on_reset_waiting=reset_unsubmitted_match)
+        for task in d["tasks"]:
+            if task["status"] == "needs_reconcile" and task.get("attempt"):
+                task["attempt"]["manual_only"] = True
         affected.extend(items)
 
     edit_state(_pause_all)
@@ -1854,6 +1857,49 @@ def update_task(task_id: str, updater: Callable[[dict[str, Any]], Any], *, now: 
         return out
 
     return edit_state(_mutate)
+
+
+def record_reconcile(task: dict, now: float, note: str, *, auto: bool, status: str | None = None,
+                     retry_after: int = 0) -> None:
+    """人工、自动核对共享证据。请求期间被关闭或换代的任务不能被旧结果重新打开。"""
+    def save(st: dict) -> None:
+        x = _find_task(st, task["id"])
+        a = x.get("attempt") or {}
+        if x["status"] != task["status"] or a.get("id") != task["attempt"].get("id"):
+            return
+        a.update(task["attempt"], reconcile_at=round(now))
+        if retry_after:
+            st["reconcile_after"] = max(st.get("reconcile_after") or 0, now + retry_after)
+            a["check_after"] = max(a.get("check_after") or 0, now + retry_after)
+        x.update(attempt=a, rev=x.get("rev", 0) + 1, updated_at=round(now), last_note="只读核对：" + note)
+        if auto:
+            x["last_err"] = None if status == "done" else note
+            if status:
+                x.update(status=status)
+                a["stage"] = status
+                if status in TERMINAL_STATUSES:
+                    x["done_at"] = round(now)
+    edit_state(save)
+
+
+def resolve_local(task: dict, action: str, account: str | None, now: float) -> str:
+    """显式关闭或重置，锁内复核版本和本轮无新作业证据。"""
+    def resolve(st: dict) -> str:
+        x = _find_task(st, task["id"], task.get("rev"))
+        if x["status"] not in ("cleanup_failed", "needs_reconcile"):
+            raise GrabError("抢卡状态已变化，请刷新")
+        if action == "reset_waiting":
+            if x["status"] != "needs_reconcile" or not (x.get("attempt") or {}).get("reconcile_no_new_job"):
+                raise GrabError("必须先执行只读核对并确认平台无新作业创建，才允许重置回守候")
+            note = "核对确认无新作业，重置回守候"
+            x.update(status="waiting", err_count=0, last_err=None, last_reason=None, attempt=None)
+            reset_unsubmitted_match(x)
+        else:
+            note = "确认手工善后并关闭"
+            x.update(status="done" if x["status"] == "cleanup_failed" else "cancelled", done_at=round(now))
+        x.update(rev=x.get("rev", 0) + 1, updated_at=round(now), last_note=f"已由 {account or '管理员'}{note}")
+        return note
+    return edit_state(resolve)
 
 
 def mark_running(

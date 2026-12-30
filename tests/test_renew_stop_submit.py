@@ -1228,6 +1228,92 @@ class FastRenewSwapHandoffTest(SmallTest):
 
         return FakeCli()
 
+    def _force_case(self):
+        self.cfg = dict(platform="https://example.invalid", platform_user="sample", lease_days=7,
+                        auto_renew=True, private_pools=["pool-a"], keepalive_cmd="bash /x/ka.sh",
+                        servers=[dict(id="s1", holder="ALICE", job="ALICE", ssh="root@192.0.2.10",
+                                      port=self.port, pool="pool-a")])
+        self.end = self.now + 1700
+        started = self.end - 7 * 86400
+        F._save_state({"s1": dict(started=started, sample=dict(state="keepalive", started=started))})
+        self.events = []
+        row = dict(id="j-old", taskName="ALICE", poolName="pool-a", runningCount=1, createTime=C.fmt_time(started, year=True))
+        self.client = self._make_handoff_cli(self.events, row)
+        self.enterContext(patch.object(FO, "session", return_value=dict(logged_in=True, state="ok")))
+        self.enterContext(patch.object(F, "ka_start", return_value=("ok", "已开")))
+        self.enterContext(patch.object(FO, "_until", side_effect=_poll_fast))
+        self.enterContext(patch.object(FO, "_auto_login", side_effect=AssertionError("不可触发登录")))
+
+    def _force_tick(self, t, client):
+        def start(kind, cfg, **kw):
+            self.assertEqual((kind, kw["auto_mode"]), ("renew", "force"))
+            save_json(F.state_file("op.json"), dict(kind=kind, ids=["s1"], active=True, servers={"s1": {}}))
+            FO.run_renew(cfg, client, **kw, pace=0, poll=0, ssh_poll=0, t=t, probe=lambda _: ("keepalive", ""),
+                         ssh_fn=lambda *a, **k: (0, "", ""), forget_fn=lambda _: None)
+        run = Mock(side_effect=start)
+        FO.auto_renew_tick(self.cfg, hosts=[], t=t, start_fn=run)
+        return run.call_count, FO.auto_renew_state()["tried"].get("s1", {})
+
+    def test_force_read_errors_cool_then_recover_in_same_period(self):
+        self._force_case()
+        t = self.now
+        for client in (None, Mock(jobs=Mock(side_effect=OSError("合成查询异常"))), Mock(jobs=Mock(return_value=[]))):
+            n, rec = self._force_tick(t, client)
+            self.assertEqual(n, 1)
+            self.assertNotIn("force", rec)
+            self.assertTrue(rec["preflight"]["err"])
+            t = rec["preflight"]["retry_at"]
+            self.assertEqual(self._force_tick(t - 1, self.client)[0], 0)
+            self.assertEqual(self.events, [])
+        n, rec = self._force_tick(t, self.client)
+        self.assertEqual(n, 1)
+        self.assertTrue(rec["force"]["ok"], rec)
+        self.assertNotIn("preflight", rec)
+        self.assertEqual(self.events.count("stop:j-old"), 1)
+        self.assertEqual(self.events.count("submit"), 1)
+
+    def test_force_baseline_failure_then_unknown_submission_trips(self):
+        self._force_case()
+        with patch.object(FO, "_snapshot_before_submit", side_effect=P.TransientError("限流", retry_after=400)):
+            n, rec = self._force_tick(self.now, self.client)
+        self.assertEqual(n, 1)
+        self.assertNotIn("force", rec)
+        self.assertNotIn("stop:j-old", self.events)
+        t = rec["preflight"]["retry_at"]
+        self.assertGreaterEqual(t, self.now + 400)
+        with patch.object(self.client, "submit", side_effect=OSError("回执未知")) as submit:
+            n, rec = self._force_tick(t, self.client)
+            self.assertEqual(n, 1)
+            self.assertFalse(rec["force"]["ok"])
+            self.assertTrue(FO._is_unresolved_submit(FO.auto_recover_state()["tried"]["s1"]))
+            self.assertEqual(self._force_tick(t + 600, self.client)[0], 0)
+            submit.assert_called_once()
+        self.assertEqual(self.events.count("stop:j-old"), 1)
+
+    def test_force_stop_failure_already_consumed(self):
+        self._force_case()
+        with patch.object(self.client, "stop", side_effect=P.AuthError("登录失效")) as stop:
+            _, rec = self._force_tick(self.now, self.client)
+            stop.assert_called_once()
+        self.assertFalse(rec["force"]["ok"])
+        self.assertEqual(self._force_tick(self.now + 900, self.client)[0], 0)
+        self.assertNotIn("submit", self.events)
+
+    def test_force_already_stopped_attempt_starts_at_submit(self):
+        self._force_case()
+        old = dict(id="j-old", taskName="ALICE", poolName="pool-a", runningCount=0)
+        with patch.object(FO, "find_old", return_value=(old, None, True)):
+            with patch.object(FO, "_snapshot_before_submit", side_effect=P.TransientError("临时故障")):
+                _, rec = self._force_tick(self.now, self.client)
+            self.assertNotIn("force", rec)
+            t = rec["preflight"]["retry_at"]
+            with patch.object(self.client, "submit", side_effect=P.Refused("拒绝")) as submit:
+                _, rec = self._force_tick(t, self.client)
+                submit.assert_called_once()
+            self.assertFalse(rec["force"]["ok"])
+            self.assertEqual(self._force_tick(t + 900, self.client)[0], 0)
+        self.assertNotIn("stop:j-old", self.events)
+
     def test_run_renew_zero_list_zero_human_and_fast_stop_poll(self) -> None:
         cfg = {
             "platform": "https://example.org", "platform_user": "u", "lease_days": 7,

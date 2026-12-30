@@ -30,8 +30,11 @@
 from __future__ import annotations
 
 from .worker.osutil import file_lock
+import secrets
+import subprocess
 import shlex
 import time
+from urllib.parse import quote
 from typing import TYPE_CHECKING, Callable, Iterable, Literal, Protocol, TypedDict, TypeVar, cast
 
 from . import i18n
@@ -404,6 +407,14 @@ def _guest_cut(hid: str, lease: float | None = None, *, host: dict | None = None
     return h, cutoff(h["borrow"], lease)[0]
 
 
+def return_due(s: dict, t: float) -> bool:
+    """平台巡检与提交前复核共用借用截止口径。"""
+    if is_returning(s["id"]):
+        return True
+    cut = _guest_cut(s["id"])[1] or parse_time(s.get("borrow_until"))
+    return bool(cut and t >= cut)
+
+
 def _sync(hid: str, ovr: _Override = _ovr, have: list[dict] | None = None, lease: float | None = None) -> int:
     """按主机清单补齐这台的 guest 与截止指令（缺了、时刻对不上或给对方留的量差得多才下，多了的撤掉）。have：worker 状态里的指令，None 就都下一遍。"""
     h, cut = _guest_cut(hid, lease)
@@ -421,20 +432,61 @@ def _sync(hid: str, ovr: _Override = _ovr, have: list[dict] | None = None, lease
     return rc
 
 
+def _return_lock(sid: str):
+    return file_lock(state_dir() / f"return-{quote(sid, safe='')}.lock")
+
+
+def _return_intent(s: dict, t: float, now: bool = False, running: list[dict] | None = None) -> dict:
+    """先写意图。重复请求沿用同一排空目标，只有明确要求现在停才记录获准暂停的项目。"""
+    LS.need("借用归还")
+    sid, since = s["id"], parse_time(s.get("borrow_since"))
+    server = FO._service_identity(s, {})["server"]
+    jid = (FO.boot().get(sid) or {}).get("job_id") if now else None
+    def save(sts: _State) -> dict:
+        st = sts.setdefault(sid, {"warned": []})
+        if not st.get("returning") or st.get("since", since) != since or st.get("server", server) != server:
+            st.update(returning=round(t), since=since, server=server, now=False, drain="borrow-" + secrets.token_hex(6), pauses=[])
+        if now:
+            st.update(now=True, pause_job=jid, pauses=sorted({j["project"] for j in running or [] if j.get("project")}))
+        return st
+    return _update(save)
+
+
+def _deliver_return(sid: str, st: dict, ovr: _Override, ws: dict | None = None) -> bool:
+    """只认 worker 本轮回报的本次排空。写入成功也要等下一轮采样，旧归还记录沿用无目标 drain。"""
+    target = st.get("drain")
+    ack = any(o.get("kind") == "drain" and o.get("target") == target and not o.get("until")
+              for o in (ws or {}).get("overrides") or [])
+    pending = list(st.get("pauses") or []) if st.get("now") else []
+    LS.need("借用排空")
+    try:
+        if not ack and ovr("add", "drain", sid, target):
+            return False
+        if pending and st.get("pause_job") != (FO.boot().get(sid) or {}).get("job_id"):
+            pending.clear()
+        for project in list(pending):
+            LS.need("借用归还暂停")
+            if ws is not None and not any(j.get("project") == project and not j.get("hold") for j in ws.get("running") or []):
+                pending.remove(project)
+            elif not ovr("add", "pause", sid, project, None, True):
+                pending.remove(project)
+    except (OSError, subprocess.TimeoutExpired, ConfigError):
+        return False
+    if pending != (st.get("pauses") or []):
+        _update(lambda d: d[sid].update(pauses=pending) if d.get(sid, {}).get("returning") == st["returning"] else None)
+    return ack
+
+
 def request_return(sid: str, now: bool = False, running: list[dict] | None = None, ovr: _Override = _ovr) -> str:
-    """要还：不再放新任务（drain），正在跑的跑完就还（check 里见到跑完了就 finish）。now：正在跑的按各自的停法停下（pause --now）。"""
-    _, s = _server(sid)
-    if not F.borrowed(s):
-        raise ConfigError(f"{label(s)} 没在借")
-    rc = ovr("add", "drain", sid)
-    for p in sorted({cast(str, j.get("project")) for j in running or [] if j.get("project")}) if now else []:
-        rc |= ovr("add", "pause", sid, p, None, True)
-    if rc == 255:
-        raise ConfigError(f"连不上 {label(s)}，给 worker 下指令失败：若作业已被平台停掉，先在组内服务器页点「与平台核对」，确认不在运行后会自动按已停归还")
-    if rc:
-        raise ConfigError(f"给 worker 下指令失败（退出码 {rc}）")
-    _update(lambda st: st.setdefault(sid, {"warned": []}).update(returning=round(time.time()), now=now))
-    msg = f"要还 {label(s)}：不再放新任务，" + ("正在跑的按各自的停法停下" if now else "正在跑的跑完") + "后自动归还"
+    """先登记归还，投递失败由巡检续做。"""
+    with _return_lock(sid):
+        _, s = _server(sid)
+        if not F.borrowed(s):
+            raise ConfigError(f"{label(s)} 没在借")
+        st = _return_intent(s, time.time(), now, running)
+        _deliver_return(sid, st, ovr)
+    now = bool(st.get("now"))
+    msg = f"已登记归还 {label(s)}，将自动核验排空，" + ("正在跑的按各自的停法停下" if now else "正在跑的跑完") + "后自动归还"
     log_events([{"kind": "borrow", "act": "return", "now": now, "host": sid, "who": s["holder"], "msg": msg}])   # act、now：项目页时间线按字段认「跑完就还」
     return msg
 
@@ -442,7 +494,13 @@ def request_return(sid: str, now: bool = False, running: list[dict] | None = Non
 def cancel_return(sid: str, ovr: _Override = _ovr, t: float | None = None) -> str:
     """撤销「跑完就还」：撤掉要还时下的 drain、清掉要还标记，照常放新任务。只在还没还掉、约定时间还没到时行
     （过了约定时间下一轮又会要还，先改约定）；「现在停」的不撤（正在跑的已经停了，撤了也挽回不了）。
-    记下撤销的时刻 kept：check 本轮开始时读到的要还比它早，合并时不再写回。"""
+    撤销与投递、归还按主机互斥。"""
+    LS.need("撤销借用归还")
+    with _return_lock(sid):
+        return _cancel_return(sid, ovr, t)
+
+
+def _cancel_return(sid: str, ovr: _Override, t: float | None) -> str:
     _, s = _server(sid)
     t = t or time.time()
     if not F.borrowed(s):
@@ -455,7 +513,7 @@ def cancel_return(sid: str, ovr: _Override = _ovr, t: float | None = None) -> st
     cut = _guest_cut(sid)[1]
     if cut and t >= cut:
         raise ConfigError(f"已过约定时间（{fmt_time(cut)}），撤了下一轮又会要还：先改约定到更晚，再撤销")
-    if ovr("rm", "drain", sid):
+    if ovr("rm", "drain", sid, st.get("drain")):
         raise ConfigError("撤 drain 指令失败")
     _update(lambda st: st.setdefault(sid, {"warned": []}).update(returning=None, now=None, kept=round(t)))
     msg = f"撤销要还 {label(s)}：照常放新任务" + (f"，{fmt_time(cut)} 前跑得完的才放行" if cut else "")
@@ -554,11 +612,13 @@ def finish(sid: str, ssh: Callable[[dict, str], tuple[int, str, str]] | None = N
         rc, out, err = (ssh or F.ssh)(s, remote)
         if rc == 255:
             if not gone:
-                raise ConfigError(f"连不上 {label(s)}，还没还（若作业已被平台停掉，先点「与平台核对」，确认不在运行后会自动按已停归还）：{err.strip()}")
+                raise ConfigError(f"连不上 {label(s)}，还没还（恢复连接或确认平台已停机后会自动归还）：{err.strip()}")
             ok, why = (clear_ovr or clear_overrides)(sid, home=h["worker_home"], skip={sid}, clear_queues=q_pol)
             if not ok:
                 ovr_note = i18n.notice("borrow_ovr_pending", reason=why)
             mb, do_probe = 0, False
+        elif rc and not gone:
+            raise ConfigError(f"归还清理失败（退出码 {rc}），下轮重试")
         else:
             mb = 0 if gone else next((int(x) for x in out.split() if x.isdigit()), 0)
     set_fleet_keys({"borrow_returned": fmt_time(time.time(), year=True)}, f"把 {label(s)} 还给 {s['holder']}", sid=sid)
@@ -724,18 +784,15 @@ def _borrow_signals(ws: dict, st: dict, swap: bool) -> tuple[list[dict], dict, l
     return late, g, back, back_kinds, tight
 
 
-def _check_borrow_due(hid: str, st: dict, t: float, cut: float | None, why: str | None, *,
+def _check_borrow_due(t: float, cut: float | None, why: str | None, *,
                       name: str, who: str, swap: bool, run: list[dict], late: list[dict],
-                      say: Callable[[str, str, str], None], ovr: _Override) -> None:
+                      say: Callable[[str, str, str], None]) -> None:
     if cut and cut - DUE_WARN_S <= t < cut:
         action = i18n.notice("borrow_swap" if swap else "borrow_running" if run else "borrow_stop", jobs=_jobs(run))
         say(f"soon:{round(cut)}", "borrow_due",
             i18n.notice("borrow_soon", severity="info", name=name, hours=f"{(cut - t) / 3600:.1f}", end=fmt_time(cut), who=who,
                         why=why, action=action, late=_late_text(late, why, user=True)))
     if cut and t >= cut:
-        if not swap and not st.get("returning"):
-            st["returning"] = round(t)
-            ovr("add", "drain", hid)
         prefix = "borrow_switch_" if swap else "borrow_"
         action = i18n.notice(prefix + ("after" if run else "now"), jobs=_jobs(run), who=who)
         say(f"due:{round(cut)}", "borrow_due", i18n.notice("borrow_due", name=name, end=fmt_time(cut), action=action, late=_late_text(late, why, user=True)))
@@ -758,7 +815,18 @@ def _check_borrowed_host(e: dict, b: dict, hid: str, t: float, lease: float | No
                          cfg: dict | None = None, boots: dict | None = None, ar: dict | None = None) -> bool:
     """检查一台借用机，写入快照与唤醒消息，返回本轮是否已归还。"""
     cut, why = cutoff(b, lease)
-    st = sts.setdefault(hid, {})
+    current: dict = {}
+    st = sts[hid] = state().get(hid) or {}
+    if not swap:
+        _, current = _server(hid)
+        if (not F.borrowed(current) or current["holder"] != b.get("holder")
+                or parse_time(current.get("borrow_since")) != b.get("since")):
+            return False
+        if st.get("returning") and (st.get("since", b.get("since")) != b.get("since")
+                                    or st.get("server") and st["server"] != FO._service_identity(current, {})["server"]):
+            return False
+        if cut and t >= cut and not st.get("returning"):
+            st = sts[hid] = _return_intent(current, t)
     st.setdefault("warned", [])
     ws = (e.get("status") or {}) if e.get("worker_up") else {}      # worker 不在时不算“跑完了”
     run = [j for j in ws.get("running", []) if not j.get("hold")]
@@ -767,7 +835,8 @@ def _check_borrowed_host(e: dict, b: dict, hid: str, t: float, lease: float | No
     who, name, msgs = b.get("holder") or i18n.notice("borrow_previous_owner"), e.get("label", hid), []
     say = lambda key, kind, msg, push=True: _say(st, key, kind, hid, b.get("holder"), msg, evs, msgs, push=push)   # noqa: E731
     hl = e.get("health") or {}                   # #171：掉线判定（health.link_step）+ 平台核对作业不在运行 → 按已停归还（#1096：开启自动拉起且未到期时暂缓）
-    if not swap and hl.get("state") == "down" and FO.job_stopped(hid, after=b.get("since"), down_since=hl.get("since"))[0]:
+    if (not swap and not ws and hl.get("state") == "down" and not e.get("lan_off")
+            and FO.borrow_job_stopped(current, hl.get("since"), bool(st.get("returning")), t) and LS.primary()):
         defer = (
             not st.get("returning")
             and (cut is None or t < cut)
@@ -799,7 +868,7 @@ def _check_borrowed_host(e: dict, b: dict, hid: str, t: float, lease: float | No
     away_on = bool(b.get("away") and t < b["away"])   # 说好不用还有效：新出现的对方 GPU 进程连着两轮才算回来（worker），一轮的不提醒
     if ws and not st.get("returning"):
         _sync(hid, ovr, ws.get("overrides") or [], lease)
-    _check_borrow_due(hid, st, t, cut, why, name=name, who=who, swap=swap, run=run, late=late, say=say, ovr=ovr)
+    _check_borrow_due(t, cut, why, name=name, who=who, swap=swap, run=run, late=late, say=say)
     if back and not away_on:
         if not st.get("back"):
             st["back"] = round(t)
@@ -828,7 +897,9 @@ def _check_borrowed_host(e: dict, b: dict, hid: str, t: float, lease: float | No
         st["seen"] = max([v["t"] for v in ws.get("voided") or [] if v.get("how") == "squeeze"] + [g.get("hit") or 0])
         st["bump"] = min(BUMP_MAX, round((st.get("bump") or 1.0) * BUMP_X ** len(hits), 2))
         say(f"hit:{st['seen']}", "borrow_hit", i18n.notice("borrow_hit", name=name, who=who, hits=i18n.notice_parts(hits[:3]), bump=f"{st['bump']:g}"))
-    if st.get("returning") and ws and not run and not swap:
+    drained = (not swap and st.get("returning") and F.worker_fresh(e) and isinstance(ws.get("running"), list)
+               and _deliver_return(hid, st, ovr, ws))
+    if drained and not run and LS.primary():
         try:
             done = finish_fn(hid, wrote=(ws.get("storage") or {}).get("wrote"), stuck=(ws.get("keepalive") or {}).get("stuck"),
                              mine=(ws.get("keepalive") or {}).get("mine"),
@@ -870,9 +941,12 @@ def _check_borrowed_host(e: dict, b: dict, hid: str, t: float, lease: float | No
 def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn: _Finish = finish, ovr: _Override = _ovr) -> tuple[list[str], list[dict]]:
     """每轮全局采集后调用：补齐指令、到点提醒、对方在用时提醒、要还且跑完了就归还；给借来的主机填 e["borrow"]。
     返回 (要弹的通知, wake 条目 [{key, msg, projects}]，projects 为 None 是各项目都报)。"""
+    if not LS.primary():
+        return [], []
     cfg_arg = cfg
     cfg = cfg if cfg is not None else F.conf() or {}
-    sts, fst = load_json(state_dir() / "borrow.json", {}), F._load_state()
+    sts: _State = {}
+    fst = F._load_state()
     boots = load_json(F.state_file("boot.json"), {})
     if not isinstance(boots, dict):
         boots = {}
@@ -886,9 +960,10 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn: _Fini
         e, swap = by[hid], bool(b.get("swap"))
         lease = None if swap else F.lease_end(fst.get(hid) or {}, cfg, host=e, boot_rec=boots.get(hid))
         messages: list[str] = []
-        if _check_borrowed_host(e, b, hid, t, lease, sts, swap=swap, finish_fn=finish_fn, ovr=ovr,
-                                evs=evs, out=messages, wake=wake, cfg=cfg, boots=boots, ar=ar):
-            returned_any = True
+        with _return_lock(hid):
+            if _check_borrowed_host(e, b, hid, t, lease, sts, swap=swap, finish_fn=finish_fn, ovr=ovr,
+                                    evs=evs, out=messages, wake=wake, cfg=cfg, boots=boots, ar=ar):
+                returned_any = True
         # 归还回执在 finish 判定，保活、看门狗和资源故障仍通知全体管理员。
         if messages and not swap:
             only = _borrow_recipient(servers.get(hid, {}), cfg)
@@ -913,10 +988,8 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn: _Fini
             c.update(warned=st.get("warned", [])[-20:], back=st.get("back"), tight=st.get("tight"), last=st.get("last"),
                      **{k: st[k] for k in ("bump", "seen", "away_back", "notify_at") if st.get(k)})
             c.pop("idle", None)
-            if st.get("done"):
+            if st.get("done") and c.get("drain") == st.get("drain"):
                 c.update(returning=None, done=st["done"])
-            elif st.get("returning") and not c.get("returning") and st["returning"] > (c.get("kept") or 0):   # 本轮中途撤销了的不写回
-                c["returning"] = st["returning"]
     _update(merge)
     return out, wake
 
