@@ -3818,6 +3818,8 @@ class SchedMixin(_C.WorkerHomeMixin):
                 deps.update(c[1])
             return c[3]
         f._has_model = True
+        # 并发档只用于挑选完赛样本。没有完赛历史时，同一型号只需冻结一档。
+        f._flat = not ix.ok.get(x["project"])
         f._est_min = x["est_min"]
         pre = (_C.GROUP_RE.match(x["name"] or "") or [None])[0]
         cls_k = bn if ((x["project"], bn) in ix.ok_cls or run or variant in ix.interrupts) else None

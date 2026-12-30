@@ -21,7 +21,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, NamedTuple, NotRequired, Sequence, TypedDict, cast, overload
 
@@ -1836,7 +1836,7 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
     for k in list(work["shared_dead"]):
         if k not in active_shared:
             del work["shared_dead"][k]
-    _recompute_all_done_ts(snap, t)
+    _recompute_all_done_ts(snap, t, PV.project_ends(work["wst"], cfg["id"]))
     eph_hids = {hid for hid, hc in work["hcfg"].items() if host_caps(hc).source == "ephemeral"}
     snap["attempts"] = _attempts(snap, cfg["id"], t, eph_hids=eph_hids)
     state["multiseg"] = sorted(work["multi"])[-200:]
@@ -3087,6 +3087,15 @@ def _par_hint(q: dict, lane: dict, cfg: dict, work: dict, alerts: list[dict], wh
                     "notify.parallel", {"where": _lane_location(where), "par": h["par"], "left": h["left"], "target": h["n"]})))
 
 
+def _shared_limits(out: dict, st: dict, sl: dict, project: str | None) -> None:
+    # 空前缀没有逐行车道。由已选分量的消费清单关联项目摘要。
+    if (st.get("plan_meta") or {}).get("stale_reason") == "partial" and sl.get("project") == project:
+        out["plan_version"] = PV.version(st)
+    out["par"] = out["par"] or sl.get("par")
+    if "per_host" in sl:
+        out["per_host"] = sl["per_host"]
+
+
 def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None, project: str | None = None,
                  pool_map: dict[str, dict] | None = None, all_hosts: list[dict] | None = None) -> dict:
     """算力池共享车道（#581）按领这个池的各台（池内成员与同共享盘借来的主机，#671）的 worker 状态（工作台快照，没过期、pure.consumes 认它在领这个池的）合出来的：
@@ -3129,9 +3138,7 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
             continue
         if sl is None or not e.get("worker_up"):
             continue
-        out["par"] = out["par"] or sl.get("par")
-        if "per_host" in sl:
-            out["per_host"] = sl["per_host"]
+        _shared_limits(out, st, sl, proj)
         for w in st.get("waiting") or []:
             if w.get("root") and same_list({"root": w["root"], "jobs": w.get("queue")}, q.get("root"), q.get("jobs")):
                 wait_items.append(w)
@@ -3214,12 +3221,36 @@ def _queued_times(jobs: list[dict], plans: dict, t: float, pid: str, par: int = 
             j["after"] = pl["after"]          # 等到谁跑完才轮到它（[[项目, 任务]]），时间线在空档上写
         pt1, end = pl["t1"], j["eta_ts"]
 
-def _recompute_all_done_ts(snap: dict, t: float) -> None:
+def _project_end(busy: list, jobs: list, summaries: dict) -> float | None:
+    """摘要已含近景。只补本版同一项目的全部待排行，不给单行或车道补时间。"""
+    exact = max((ln["eta_ts"] for ln in busy if ln.get("eta_ts")), default=None)
+    return _summary_end(busy, jobs, summaries, exact) if summaries else exact
+
+
+def _summary_end(busy: list, jobs: list, summaries: dict, exact: float | None) -> float | None:
+    active = [ln for ln in busy if not ln.get("paused")]
+    lanes = {ln["id"]: ln.get("plan_version") for ln in active}
+    versions = set(lanes.values()) & summaries.keys()
+    if not versions:
+        return exact
+    pending = Counter(lanes.get(j.get("lane")) for j in jobs if j.get("status") == "queued")
+    ends = []
+    for version in versions:
+        total, end = summaries[version]
+        if not end or total != pending[version]:
+            return None
+        ends.append(end)
+    if any(not ln.get("eta_ts") and ln.get("plan_version") not in versions for ln in active):
+        return None
+    return max(max(ends), exact or 0)
+
+
+def _recompute_all_done_ts(snap: dict, t: float, summaries: dict | None = None) -> None:
     """按当前车道重算项目级 all_done_ts / eta_reasons / eta_hi（唯一实现，供 _lanes 与查看者视图重算共用）。"""
     busy = [ln for ln in (snap.get("lanes") or ()) if isinstance(ln, dict) and ln.get("unfinished")]
     # 有意暂停的车道没有 ETA，不计；临时主机还在准备的车道完成时刻未知，整个项目的“全部完成”也写未知（#576 审查）
     prep = any(ln.get("prep") and not ln.get("paused") for ln in busy)
-    snap["all_done_ts"] = None if prep else max((ln["eta_ts"] for ln in busy if ln.get("eta_ts")), default=None)
+    snap["all_done_ts"] = None if prep else _project_end(busy, snap.get("jobs") or [], summaries or {})
     snap.pop("eta_reasons", None)
     snap.pop("eta_hi", None)
     if not prep:

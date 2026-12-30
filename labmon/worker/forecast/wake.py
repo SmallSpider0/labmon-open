@@ -287,6 +287,25 @@ def _watch_key(rooms, hosts, best, x, res_hosts, barriers):
         return best["lkey"], i, tuple(hosts)
 
 
+def _unreserved(rooms, hosts, barriers):
+    return not barriers and not any(rooms[h].reserved for h in hosts)
+
+
+def _reserved_cap(runner, s, hosts, x, t, barriers, res_hosts):
+    # 留卡期间原路径不写 memo，每次试放都计容量原因。仍逐行过策略，重放同一原因。
+    if not runner.wake_book or barriers or res_hosts is not None or len(hosts) != 1:
+        return False
+    v = runner.H[hosts[0]]
+    why = v.reserved and v.cap_wait(x, t)
+    if not why or _P.job_block(v.S["pol"], x):
+        return False
+    s["why"] = why
+    if runner.reasons is not None:
+        _add_cap(s["r_caps"], "card_cap")
+    count(runner.work, "wake_hits")
+    return True
+
+
 def try_fit(self, best, x, t, barriers, res_hosts, pref, scope, **options):
     """无预约副作用才按清单和规格合并。需选举时沿用逐行证明，仍按原顺序选举。"""
     s, i = best["s"], best["i"]
@@ -294,13 +313,15 @@ def try_fit(self, best, x, t, barriers, res_hosts, pref, scope, **options):
     key = proof = book = None
     wake = self.wake_book
     if _can_reuse(self, x, pref, options, wake):
+        if _reserved_cap(self, s, hosts, x, t, barriers, res_hosts):
+            return None
         if wake and (key := _watch_key(self.H, hosts, best, x, res_hosts, barriers)):
             book = wake
             # 限时、豁免、试跑和依赖已由选窗处理，沿用窗口代次，不在这里重算资格。
             if book.skip(key, s, x, t, barriers, res_hosts):
                 return None
             proof = []
-        elif not barriers and not any(self.H[h].reserved for h in hosts):
+        elif _unreserved(self.H, hosts, barriers):
             key = (best["lkey"], i, tuple(hosts))
             if _reuse_memos(self.failures.get(key), t, res_hosts):
                 return None

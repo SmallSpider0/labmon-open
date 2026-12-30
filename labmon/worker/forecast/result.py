@@ -11,6 +11,15 @@ from .rate import _dep_time
 from .snapshot import _live_runs
 
 
+def _begin_passes(marks, full):
+    # 空前缀重建沿用实际消耗的试放和事件计数，不把中断事件的放行写进计划。
+    marks.update(phase="main", pass_completed=0, partial=False, launched=0, horizon_covered_s=0)
+    if marks.get("tail_only"):
+        return {}
+    marks.update(ticks=0, fit_calls=0, ready_calls=0, max_candidates=0)
+    return full
+
+
 def _prefix(rows, covered):
     if covered is None:
         return rows
@@ -85,8 +94,7 @@ class _ForecastRun(_Passes):
         hist_use, hist_cuse = fc.fair_share["use"], fc.fair_share["cuse"]
         qs, shl, shared, full, info, guest_stuck_lanes, reg_lanes, syncing = fc.queues
         waits = _input_counts(fc.queues, marks)
-        marks.update(phase="main", pass_completed=0, partial=False, ticks=0, fit_calls=0,
-                     ready_calls=0, launched=0, max_candidates=0, horizon_covered_s=0)
+        full = _begin_passes(marks, full)
         shq = {k: dict(v) for k, v in shared.items()}
         more = self.par_more({k: q for k, q in full.items() if k not in shq or shq[k]["take"]}, base, now,
                              base["spare"], fc.events["shut"] and fc.events["throttled"]) if full else {}

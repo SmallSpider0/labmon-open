@@ -283,6 +283,7 @@ class LaneFrontier:
     def __init__(self, lane):
         self.pager = FrontierPager(lane["jobs"])
         self.windows = {}
+        self.rules = {}
         self.running_generation = 0
 
     def pick(self, window, par, cap, policy, pol, active, pool=None):
@@ -291,7 +292,9 @@ class LaneFrontier:
         if cached and cached[0] == stamp:
             return cached[1]
         q = window.q
-        blocked = _RT.forecast_block(pol, q, active, pool) if pol is not None else None
+        # 单机窗口无分池键，私有块解压时行名可能是占位名。
+        memo = self.rules.setdefault(policy, {}) if policy is not None and not q.get("_priv") else None
+        blocked = _RT.forecast_block(pol, q, active, pool, memo=memo) if pol is not None else None
         win = self.pager.pick(window, par, cap, blocked, policy, pol)
         if policy is not None and par <= 1 and blocked:
             win = [i for i in win if not blocked(q["jobs"][i])]

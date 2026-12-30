@@ -5,7 +5,7 @@ from . import frontier as _F
 from .. import common as _C, crash as _CR, deps as _DP, pure as _P, queue as _Q, sched as _S
 from .base import (
     CPU_PLAN_STEP, ETA_PLAN_STEP_S, HIST_SHARE_PLAN_STEP_H, RAM_PLAN_STEP_GB, RUN_TOT_PLAN_STEP_M,
-    SCRATCH_PLAN_STEP_GB, SPEC_ID, VRAM_PLAN_STEP_MB, _check_budget, _deadband_item, _plan_sample, spec_key,
+    SCRATCH_PLAN_STEP_GB, SPEC_ID, VRAM_PLAN_STEP_MB, _check_budget, _deadband_item, _instant_spec, _plan_sample, spec_key,
 )
 from .room import _RoomHost, _UNSET
 from .snapshot import _idle_mask, room_key
@@ -249,7 +249,23 @@ def _fit_key(fc, specs):
     """只比较能否放下。每次探测独占预约副本，绝不写回真实留卡表。"""
     base, speers, now = fc.hosts[fc.host], fc.speers, fc.as_of
 
+    cache = {}
+
     def fits(x, snap):
+        if not (x.get("gang") or snap.get("cut") or snap.get("holds") or snap.get("gholds")):
+            # 短键碰撞时仍比较完整即时规格。保留每个原始规格的键位置。
+            key = id(snap), x["key"], x.get("ngpu"), x.get("vram"), x.get("cpus"), x.get("ram")
+            row = _instant_spec(x)
+            old = cache.get(key)
+            if _P.job_block(snap.get("pol") or snap, x):
+                return False
+            if old and old[0] == row:
+                return old[1]
+            cache[key] = row, probe_fit(x, snap)
+            return cache[key][1]
+        return probe_fit(x, snap)
+
+    def probe_fit(x, snap):
         probe = _S.probe_snapshot(snap, brief=True)
         cards, _, _ = _S.evaluate_candidate(x, probe, now)
         # 成组成员放得下时只记最早可放时刻，仍需等其余成员。

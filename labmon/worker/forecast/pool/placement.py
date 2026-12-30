@@ -179,7 +179,7 @@ class _Placement(_PoolState):
                     res_hosts[h] = None
                 if bar_hits is None or not b[1] or _S.reason_owner(self.by_host[h].pol, b[1]) == bar_own:
                     return None
-            got = V.place(xh, t, end, _spec_done=True, cache=ps_cache, gpu_cpu_dyn=dyn,
+            got = V.probe(xh, t, end, _spec_done=True, cache=ps_cache, gpu_cpu_dyn=dyn,
                           bar_u=b[0] if b is not None and not blocked else None, indices=pref[1] if pref and h == pref[0] else None,
                           exact=self.exact)
             if got is not None and not blocked:

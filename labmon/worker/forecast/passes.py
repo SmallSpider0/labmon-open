@@ -27,6 +27,9 @@ def _backlog_base(sim: _SimInputs, hist_use, peer_wait):
 
 
 def _simulate(sim: _SimInputs, **outputs):
+    # 空前缀的普通私有行全部由联合堆接管，免去整遍本机预排。成组仍需本机占位。
+    if (_forecast_work.get() or {}).get("tail_only") and len(_priv_lanes(sim.queues)) == len(sim.queues):
+        return [], {}
     return simulate(**vars(sim), **outputs)
 
 
@@ -274,18 +277,22 @@ class _Passes:
 
     def _probe_next(self, now, lane, view, running):
         # 反馈只在本轮内复用。清单和策略已冻结，单机限额还受在跑行改期影响。
+        work = _forecast_work.get()
         cache = getattr(self, "_next_cache", None)
+        if work and "tail" in work:
+            cache = work.setdefault("next_cache", cache)
         if cache is None:
             return backlog_next(now, lane, view, running, host=self.host)
         active = tuple((y["project"], y["name"], _rel_t1(y)) for y in running)
         old = cache.get(lane["key"])
         if old and old[0] == view and old[1] == active:
             return old[2]
+        if work and work.get("tail_only"):
+            return None
         start = _time.monotonic()
         try:
             result = backlog_next(now, lane, view, running, host=self.host)
         finally:
-            work = _forecast_work.get()
             if work is not None:
                 work["next_s"] = work.get("next_s", 0) + (_time.monotonic() - start)
         cache[lane["key"]] = view, active, result

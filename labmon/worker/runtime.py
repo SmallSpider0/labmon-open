@@ -157,7 +157,7 @@ def canary_block(key, busy, reserve=False):
             busy.update(keys)
 
 
-def forecast_block(pol, lane, active, pool=None):
+def forecast_block(pol, lane, active, pool=None, *, memo=None):
     """按清单和执行池复用试跑窗口。推演不自行生成成功样本。"""
     project = lane["project"]
     rule = P.job_policy(pol, lane)
@@ -168,10 +168,20 @@ def forecast_block(pol, lane, active, pool=None):
 
     moves = lane.get("moves")
 
-    def blocked(job, reserve=True):
+    def static(job):
         code = move_block(rule, moves.get(job["name"]), project) if moves else None
         code = code or P.job_block(pol, job, project, lane)
-        key = canary_key(job, limit, job.get("known_short"), rule, project)
+        return code, None if code else canary_key(job, limit, job.get("known_short"), rule, project)
+
+    def blocked(job, reserve=True):
+        # 同一遍、同一清单和执行策略只解析一次行规格。试跑占座每次重新判定。
+        if memo is None:
+            code, key = static(job)
+        else:
+            name = job["name"]
+            if name not in memo:
+                memo[name] = static(job)
+            code, key = memo[name]
         return code or canary_block(key, busy, reserve=reserve and not job.get("joint_error"))
     return blocked
 

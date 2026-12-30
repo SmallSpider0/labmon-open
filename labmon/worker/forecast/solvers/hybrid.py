@@ -1,13 +1,15 @@
 """联合堆停在完整事件。远景只消费本遍剩余窗口，不回写逐行结果。"""
 import json
 import math
+import time as _time
 from collections import Counter
 from dataclasses import replace
 
 from ... import plan_view as _PV, pure as _P, sched as _S
-from ..base import _check_budget, _dyn_wpar_allowed, _priv_lanes
+from ..base import _NearTimeout, _check_budget, _dyn_wpar_allowed, _priv_lanes
 from ..fluid import _fluid_probe_host
 from ..frontier import LazyLaneView
+from ..rate import _dep_time, _timeout_at, _wall_end
 from .indexed import IndexedDES
 
 
@@ -20,16 +22,29 @@ class HybridFluid(IndexedDES):
         summary = {}
         local, shared = ir.source.queues[:2]
         # 按清单规模而非机器速度选档。小队列照常跑到自然收尾或预算边界。
-        if not budget.near_s and sum(len(q["jobs"]) for k, q in shared.items() if ir.source.queues[2][k]["fc"]) > 384:
-            budget = replace(budget, near_s=max(300, marks.get("prev_horizon", 0)))
+        if sum(len(q["jobs"]) for k, q in shared.items() if ir.source.queues[2][k]["fc"]) > 384:
+            budget = _near_budget(budget)
 
         def collect(runner):
-            summary.update(_Tail(runner, local).solve() or {})
+            marks.pop("near_limit", None)
+            start = _time.monotonic()
+            try:
+                summary.update(_Tail(runner, local).solve() or {})
+            finally:
+                marks["tail_s"] = _time.monotonic() - start
 
         marks["tail"] = collect
         try:
             result = super().solve(ir, budget, prev_state=prev_state)
+        except _NearTimeout:
+            # 半个事件不能发布，也不能让它改写远景的占用和依赖。用原输入重建空前缀。
+            marks.pop("near_limit")
+            marks["tail_only"] = True
+            result = super().solve(ir, budget, prev_state=prev_state)
         finally:
+            marks.pop("next_cache", None)
+            marks.pop("tail_only", None)
+            marks.pop("near_limit", None)
             marks.pop("tail")
         meta = result.publication["plan_meta"]
         if summary and meta["stale_reason"] == "partial":
@@ -38,6 +53,17 @@ class HybridFluid(IndexedDES):
             meta["precision"].update(far="bulk", far_complete=meta["aggregate_complete"])
             meta["plan_version"] = _PV.digest([meta["plan_version"], summary])
         return result
+
+
+def _near_budget(budget):
+    """用完一半软预算后在完整事件交接，六成强制退出。另为远景留出半轮与 1.5 秒中的较小值。"""
+    soft, hard = budget.soft_s, budget.hard_s
+    limit = .6 * soft if soft >= 0 else math.inf
+    if hard >= 0:
+        limit = min(limit, max(hard / 2, hard - 1.5))
+    budget.marks["near_limit"] = limit
+    target = budget.near_s or max(300, budget.marks.get("prev_horizon", 0))
+    return replace(budget, near_s=target, soft_s=min(limit, .5 * soft if soft >= 0 else limit))
 
 
 def _foldable(s, runner):
@@ -110,11 +136,16 @@ class _Tail:
         self.end = runner.now + runner.horizon
         self.start = runner.following
         self.visible = runner.now + runner.marks["horizon_covered_s"]
+        self.marks = runner.marks
+        self.marks.update(tail_ticks=0, tail_probes=0)
         runner.marks = None
         self.overlap = {}
         self.protected = {h: max((x["until"] for x in v.reserved.values()), default=0)
                           for h, v in runner.H.items()}
         self.until = dict.fromkeys(runner.H, 0)
+        # 近景已经停止改期。只认原对象，回收后的临时副本不能跨事件复用。
+        self.fixed = {id(y) for v in runner.H.values() for y in v.own + v.jobs if not y.get("reclaim")}
+        self.misses = set()
         self.cache, self.busy = {}, {h: [] for h in runner.H}
         self.bins, self.projects = Counter(), {}
         self.fast, self.slow = [], []
@@ -257,10 +288,12 @@ class _Tail:
     def tick(self, t, push):
         _check_budget()
         r = self.r
+        self.marks["tail_ticks"] += 1
+        self.misses.clear()
         self._advance(t)
         cands = self._heads(t, push)
         groups = r._partition(cands)
-        shares = r._shares(t, groups)
+        shares = self._shares(t, groups, cands)
         if len(cands) == 1 and cands[0].get("n", 0) > 1:
             self._split(cands[0], t, shares)
         for h, v in r.H.items():
@@ -272,6 +305,12 @@ class _Tail:
                 self._fill(h, v, b, rows, shares[b], t, push)
         self._charge(groups, t)
         return any(s["batch"] or r._hl(s) for s in r.st)
+
+    def _shares(self, t, groups, cands):
+        # 同项目内只比入窗顺序。仍逐事件记账，跨机分摊和多项目竞争时才展开份额。
+        if (len(cands) == 1 and cands[0].get("n", 0) > 1) or len({c["project"] for c in cands}) > 1:
+            return self.r._shares(t, groups)
+        return dict.fromkeys(groups, ({}, None, False))
 
     @staticmethod
     def _rows(group, h, t):
@@ -346,33 +385,47 @@ class _Tail:
         width = self._width(x, s, h, v, active, width, t)
         if width < 1:
             return
-        if not self._stable(v, active, x):
-            return self._measure(v, c, x, active, width, t)
+        if not self._stable(v, active, x, t):
+            return self._transient(v, c, x, active, width, t)
         # 卡位和清单决定占用，不能因行名或放行顺序不同而重复试放。
-        slots = tuple(sorted(y["_slot"] for y in active))
+        slots = tuple(sorted(y.get("_slot") or (id(y),) for y in active))
         key = (h, c["lkey"], s["sk"][c["i"]], id(x.get("durk")), width, slots)
         if key not in self.cache:
             self.cache[key] = self._measure(v, c, x, active, width, t)
         return self.cache[key]
 
+    def _transient(self, v, c, x, active, width, t):
+        # 同一轮补位只追加占用。清单、规格和并发槽位相同的失败只测一次。
+        s = c["s"]
+        key = (id(v), id(s), s["sk"][c["i"]], id(x.get("durk")), width, len(active), t)
+        if key not in self.misses:
+            probe = self._measure(v, c, x, active, width, t)
+            if not probe:
+                self.misses.add(key)
+            return probe
+
     def _measure(self, v, c, x, active, width, t):
         r, s = self.r, c["s"]
         if "group" in c:
             x = r._cand_job(s, s["L"]["jobs"][c["i"]], t)
-        if x["hold"] or any(x.get(k) for k in ("joint_error", "miss", "timeout_min")) or not (x.get("dur") or 0) > 0:
+        if x["hold"] or any(x.get(k) for k in ("joint_error", "miss")) or not (x.get("dur") or 0) > 0:
             return
+        self.marks["tail_probes"] += 1
         probe = _fluid_probe_host(v._base_snap(t), active, v.spec_for(x, r.ps_cache), t, width,
                                   model=v.model, card_cap=v.card_cap, cap_until=v.cap_until,
                                   cap_init_lanes=v.cap_init_lanes, ps_cache=r.ps_cache, hw_vram=v.hw_vram)
         if probe:
+            # 有墙钟上限的行不折批，按单行释放时刻推进，超时不解锁成功依赖。
+            if x.get("timeout_min"):
+                probe["dur_eff"], probe["timeout_risk"], _ = _wall_end(probe["dur_eff"], _timeout_at(x, 0))
             for y in probe["placed"]:
                 y["_slot"] = (id(s), s["sk"][c["i"]], id(x.get("durk")), tuple(y["gpus"]))
         return probe
 
-    @staticmethod
-    def _stable(v, active, x):
-        return (not v.card_cap and not v.ext_reg and not v.S["cut"] and not x.get("gpar_empty")
-                and all("_slot" in y for y in active))
+    def _stable(self, v, active, x, t):
+        # 限时基线到期前仍逐次测量。其余卡级基线只由初始在跑行与当前槽位决定。
+        return (not any(at > t for at in v.cap_until.values()) and not v.ext_reg and not v.S["cut"] and not x.get("gpar_empty")
+                and all("_slot" in y or id(y) in self.fixed for y in active))
 
     def _active(self, h, v, t):
         if self.until[h] > t or self.protected[h] > t or any(x["until"] > t for x in v.repairs.values()):
@@ -462,7 +515,7 @@ class _Tail:
             count, _, _, end = stats[0]
         self._consume(c, count)
         if (p, c["name"]) in r.dep_targets:
-            r.deps.set_end((p, c["name"]), end)
+            r.deps.set_end((p, c["name"]), _dep_time(dict(t1=end, timeout_risk=probe.get("timeout_risk"))))
         for _ in range(width):
             s["run"].append([p, c["name"], end, h, False])
         book.add_sim({}, p, cards * width, t, end)

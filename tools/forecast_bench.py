@@ -95,6 +95,9 @@ def _spec(name, lane, cards):
                  deps_any=["/".join(d[:2]) for d in deps if d[2:3] and d[2]])
     if "modes" in lane:
         hints.update(excl=lane["modes"][name], known_short=lane["known_short"])
+    elif isinstance(lane.get("known_short"), dict) and lane["known_short"].get(name):
+        hints["known_short"] = True
+    hints["timeout_min"] = (lane.get("timeouts") or {}).get(name) or lane.get("timeout_min")
     return pure.job_spec({"gpus": cards}, name, hints, hints, minutes)
 
 
@@ -102,7 +105,7 @@ def _specs(names, q, cards):
     """合成清单按声明参数复用生产规格。依赖行和快照逐行还原。"""
     cache = {}
     for name in names:
-        if "modes" not in q or name in q["deps"]:
+        if "modes" not in q or name in q["deps"] or name in (q.get("timeouts") or {}):
             yield _spec(name, q, cards)
             continue
         key = (*q["requirements"][name], q["admission"][name], q["modes"][name])
@@ -111,9 +114,22 @@ def _specs(names, q, cards):
         yield dict(cache[key], name=name)
 
 
+def _run_info(state, jobs):
+    """房间只记占用，投影还要核对运行模式和原车道。"""
+    active = {(x["project"], x["name"]): x for x in state["running"]}
+    info = {}
+    for job in jobs:
+        row = active.get((job["project"], job["name"]), {})
+        if row.get("share_gpu"):
+            job["share_gpu"] = True
+        fields = {k: row[k] for k in ("root", "queue", "joint", "shared", "generation") if k in row}
+        info[job.get("lane") or job["key"]] = dict(fields, project=job["project"], kind=row.get("kind", "slot"))
+    return info
+
+
 def _queues(states, local, counts):
     lanes, shared, speers = {}, {}, {}
-    info = {r.get("lane") or r["key"]: dict(project=r["project"], kind="slot") for r in local["jobs"]}
+    info = _run_info(states[0], local["jobs"])
     claimed = {(r["project"], r["name"]) for s in states for r in s["running"]}
     claimed.update((q["project"], n) for s in states for q in s["todo"] for n in q.get("claimed", ()))
     for st in states:
@@ -141,7 +157,8 @@ def _queues(states, local, counts):
                                            and w.get("wait_pool") == host["share"]["pool"]}
             shared[k] = dict(fc=True, take=states[0]["host"] in hosts, pk=k, pool=pool)
             speers[k] = {h: dict(take=True) for h in hosts}
-            info[k] = dict(project=p, shared=pool, joint=q.get("joint"), kind="queue")
+            info[k] = dict(project=p, shared=pool, joint=q.get("joint"), kind="queue",
+                           root=q["root"], queue=q["queue"], generation=q.get("generation"))
     return ([], lanes, shared, {}, info, {}, set(), set()), speers
 
 
@@ -193,7 +210,7 @@ def workload(states, change="", prev=None, engine=fc) -> Tuple[Any, Counter]:
                 ends[k] = 0
             elif status == "failed":
                 dead.add(k)
-    data: dict = dict(host=a, hosts={a: local, b: dict(t=peer["t"])}, views={b: view}, as_of=now,
+    data: dict = dict(host=a, hosts={a: local, b: dict(t=peer["t"], job_limit_revision=peer.get("job_limit_revision"))}, views={b: view}, as_of=now,
                 sim_base=local, policy=book["pol"], queues=queues, speers=speers, reqs=[], overrides=[],
                 dependencies=dict(dead=dead, blocked={}, lanes=[], index={}, stale=set(), ends=ends, running={}),
                 fair_share=dict(use=book["use"], cuse=book["cuse"], runs=[], wait=set(), extra=extra),
