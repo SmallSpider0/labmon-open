@@ -285,6 +285,19 @@ def _create_private_file(path: Path) -> None:
         pass
 
 
+class _Reader(sqlite3.Connection):
+    """只读连接随池换库一起关闭。用主库结构版本感知 WAL 中的建删表，普通数据提交不失效。"""
+    _schema: int | None = None
+    _tables: frozenset[str]
+
+    def tables(self) -> frozenset[str]:
+        version = self.execute("PRAGMA main.schema_version").fetchone()[0]
+        if version != self._schema:
+            self._tables = frozenset(row[0] for row in self.execute("SELECT name FROM sqlite_master WHERE type='table'"))
+            self._schema = version
+        return self._tables
+
+
 class _Writer(sqlite3.Connection):
     """仅在 write_transaction 借出期间记录本轮是否必须回滚。"""
     rollback_only: bool | None = None
@@ -319,7 +332,7 @@ def _open_conn(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
     conn = None
     try:
         conn = sqlite3.connect(target, uri=readonly, timeout=_BUSY_TIMEOUT_MS / 1000.0, isolation_level=None,
-                               check_same_thread=False, factory=sqlite3.Connection if readonly else _Writer)
+                               check_same_thread=False, factory=_Reader if readonly else _Writer)
         try:
             conn.execute("SELECT json_valid('{}')")
         except sqlite3.OperationalError as exc:
@@ -774,8 +787,12 @@ _SCHEMA_STEPS = {
 }
 
 
-def _has_table(conn: sqlite3.Connection, name: str) -> bool:
-    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+def _has_table(conn: sqlite3.Connection, name: str, *others: str) -> bool:
+    if isinstance(conn, _Reader):
+        return conn.tables().issuperset((name, *others))
+    # 写事务回滚后结构版本号可复用，写连接与外部连接始终直接查。
+    return all(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is not None
+               for table in (name, *others))
 
 
 def has_queue_gpu(conn: sqlite3.Connection) -> bool:
@@ -2178,12 +2195,13 @@ def migrate_all() -> dict[str, int]:
 # 版本签名（O(1) 替代整目录 file_sig 扫描，供 HTTP 响应缓存与 disk/colab 失效使用）
 # ==============================================================================
 
-def _table_gen(*tables: str) -> CacheSignature:
+def _table_gen(*tables: str, include_path: bool = True) -> CacheSignature:
     path = db_path()
+    prefix = (str(path),) if include_path else ()
     if not _readable_db(path):
-        return (str(path),) + (0,) * len(tables)
+        return prefix + (0,) * len(tables)
     with _read_conn(path) as conn:
-        return (str(path),) + _get_gens(conn, tables)
+        return prefix + _get_gens(conn, tables)
 
 
 def records_sig() -> CacheSignature:
@@ -2220,12 +2238,7 @@ def usage_sig() -> CacheSignature:
     return (str(state_dir()),) + _table_gen("usage")
 
 
-def project_events_sig(
-    pid: str,
-    hosts: Sequence[str],
-    *,
-    include_usage: bool = False,
-) -> tuple[Any, ...]:
+def project_events_sig(pid: str, hosts: Sequence[str], *, include_usage: bool = False) -> tuple[Any, ...]:
     """本项目关联主机集合、无主机项目事件与全局指令的轻量单调版本签名（唯一实现，#1589）：
     仅读 store_meta 中本项目及关联主机的代次，隔离无关主机高频写入 hostlog/usage 导致的缓存击穿。"""
     migrate_events()
@@ -2235,8 +2248,7 @@ def project_events_sig(
     uniq_hosts = sorted(dict.fromkeys(h for h in hosts if Path(h).name == h))
     keys = ["events_del", f"events_p:{pid}"]
     for h in uniq_hosts:
-        keys.append(f"events_h:{h}")
-        keys.append(f"hostlog:{h}")
+        keys.extend((f"events_h:{h}", f"hostlog:{h}"))
         if include_usage:
             keys.append(f"usage:{h}")
     path = db_path()
@@ -2285,40 +2297,27 @@ def colab_write_tx(action: str = "更新 Colab 池状态") -> Iterator[sqlite3.C
 def colab_read_conn() -> Iterator[sqlite3.Connection | None]:
     """严格只读打开 Colab 池表连接（未建库或旧备机尚未升到 v5 时返回 None，绝不触发 schema 写入，#1169）。"""
     path = db_path()
-    if not _readable_db(path):
-        yield None
-        return
-    with _read_conn(path) as conn:
-        if not _has_table(conn, "colab_pools"):
-            yield None
-            return
-        yield conn
+    with contextlib.ExitStack() as stack:
+        try:
+            conn = stack.enter_context(_read_conn(path))
+        except FileNotFoundError:
+            conn = None
+        yield conn if conn is not None and _has_table(conn, "colab_pools", "store_meta") else None
 
 
 def colab_bump_gen(conn: sqlite3.Connection, *, kind: str = "queue") -> None:
     """按变更类别递增 Colab 版本号：queue（队列/成员/租约）与 balance（余额/Drive）分开失效（#1169）。"""
-    if kind == "balance":
-        _bump_gen(conn, "colab_balance")
-    else:
-        _bump_gen(conn, "colab_pools")
+    _bump_gen(conn, "colab_balance" if kind == "balance" else "colab_pools")
 
 
 def colab_queue_sig() -> CacheSignature:
     """Colab 池队列/成员/租约变更签名（供 JobWatch 与项目视图精确失效，不被余额同步惊群唤醒）。"""
-    path = db_path()
-    if not _readable_db(path):
-        return (0,)
-    with _read_conn(path) as conn:
-        return _get_gens(conn, ("colab_pools",))
+    return _table_gen("colab_pools", include_path=False)
 
 
 def colab_sig() -> CacheSignature:
     """Colab 池全量版本签名（队列/成员/租约 + 余额/Drive，零写锁、备机旧库安全返回空签名，#1169）。"""
-    path = db_path()
-    if not _readable_db(path):
-        return (0, 0)
-    with _read_conn(path) as conn:
-        return _get_gens(conn, ("colab_pools", "colab_balance"))
+    return _table_gen("colab_pools", "colab_balance", include_path=False)
 
 
 def _guard_write(func: _WriteFunc) -> _WriteFunc:

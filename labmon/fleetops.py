@@ -29,6 +29,7 @@ boot.json 里它的开机参数留着（池的模板作业、新的人默认）�
 """
 from __future__ import annotations
 
+import copy
 import http.client
 import json
 import math
@@ -6496,7 +6497,17 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
 
 # ---------- 平台异常停机自动核对并重新开机保卡（#321/#1096） ----------
 def auto_recover_state() -> dict:
-    st = load_json(F.state_file("auto_recover.json"), {})
+    # 回退意图归一化等调用会就地改嵌套记录。
+    return copy.deepcopy(_recover_state_view())
+
+
+def _recover_state_view() -> dict:
+    """嵌套记录只读，供定时唤醒判定复用。"""
+    path = F.state_file("auto_recover.json")
+    st = cached_json(path)
+    if st is None:
+        # 保留旧读取语义：损坏时用空状态，合法的非字典仍由下方 get 报错。
+        st = load_json(path, {}) if path.is_file() else {}
     return {"lease_owner": st.get("lease_owner"), "paused": dict(st.get("paused") or {}),
             "policies": dict(st.get("policies") or {}), "skip": dict(st.get("skip") or {}),
             "detached": dict(st.get("detached") or {}), "origin_checks": dict(st.get("origin_checks") or {}),
@@ -6605,7 +6616,7 @@ def recover_view(cfg: dict | None = None, *, t: float | None = None) -> dict:
 
 def next_recover_due_at(now: float) -> float | None:
     """只唤醒故障和退避中的主机。普通失联仍随全站采集核对。"""
-    ar = auto_recover_state()
+    ar = _recover_state_view()
     if any(_unsent_preflight(tr) for tr in ar["tried"].values()) and not op().get("active"):
         return now
     if _recover_risks(ar) and ar["lease_owner"] != LS.ident():
