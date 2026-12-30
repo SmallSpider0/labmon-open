@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import ast
 import atexit
+import builtins
 import io
 import json
 import os
 import re
 import shutil
 import subprocess
+import symtable
 import sys
 import tempfile
 import threading
@@ -147,6 +149,54 @@ def _unpack_zipapp_to(zip_bytes: bytes, target_home: Path) -> Path:
         _CACHED_UNPACKED_ZIPAPP = (zip_bytes, cache_dir)
     shutil.copytree(_CACHED_UNPACKED_ZIPAPP[1], target_home, dirs_exist_ok=True)
     return pyz
+
+
+class TestEphemeralRuntime(MediumTest):
+    def test_runtime_globals_and_pid_reader(self):
+        source = W._ephemeral_runtime_source(Path(LA.__file__).read_text(encoding="utf-8"))
+        filename = "_ephemeral_runtime.py"
+        tree = ast.parse(source, filename, feature_version=(3, 8))
+        namespace = {"__name__": "_ephemeral_runtime", "__file__": filename}
+        exec(compile(tree, filename, "exec", dont_inherit=True), namespace)
+        # 用实际加载的名字核对所有作用域，避免把局部绑定或仅声明的全局名算作模块定义。
+        pending = [symtable.symtable(source, filename, "exec")]
+        missing = set()
+        while pending:
+            scope = pending.pop()
+            pending.extend(scope.get_children())
+            missing.update(symbol.get_name() for symbol in scope.get_symbols()
+                           if symbol.is_global() and symbol.is_referenced()
+                           and symbol.get_name() not in namespace and symbol.get_name() not in vars(builtins))
+        self.assertEqual(missing, set())
+        self.assertIn("_read_pid_file", namespace)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "worker.pid"
+            path.write_text('{"pid": 123}', encoding="utf-8")
+            self.assertEqual(namespace["_read_pid_file"](str(path)), 123)
+
+    def test_transitive_dependencies_in_pruned_region(self):
+        source = Path(LA.__file__).read_text(encoding="utf-8")
+        source = source.replace("def _has_parent_guard_env(", """
+_TEST_VALUE: int = 42
+def _test_leaf():
+    return _TEST_VALUE
+
+def _test_middle():
+    return (lambda: _test_leaf())()
+
+def _test_unused():
+    return 0
+
+def _has_parent_guard_env(""", 1)
+        source += """
+def _test_root():
+    return [_test_middle() for _test_unused in range(1)]
+"""
+        runtime = W._ephemeral_runtime_source(source)
+        namespace = {"__name__": "_ephemeral_runtime", "__file__": "_ephemeral_runtime.py"}
+        exec(compile(runtime, namespace["__file__"], "exec", dont_inherit=True), namespace)
+        self.assertNotIn("_test_unused", namespace)
+        self.assertEqual(namespace["_test_root"](), [42])
 
 
 class TestZipappBundle(LargeTest):
