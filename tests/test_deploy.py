@@ -1687,9 +1687,9 @@ class SmokeTest(LargeTest):
             (pdir / "events.json").write_bytes((self.site / "p" / pid / "events.json").read_bytes())
         res = DP.smoke(http_site)
         self.assertTrue(res and all(x["ok"] for x in res), [x for x in res or [] if not x["ok"]])
-        # 将 ov-fleet 的 hostsPage 临时改为抛错，确认 smoke.js 真正执行了该懒模块路由
+        # 将 ov-fleet 的 hostsAllModel 临时改为抛错，确认 smoke.js 真正执行了在线 #/hosts 懒模块与 v2-ops 岛
         fleet_js = next((http_site / "assets").glob("ov-fleet.*.js"))
-        fleet_js.write_text(fleet_js.read_text().replace("function hostsPage() {", 'function hostsPage() { throw new Error("lazy-boom"); ', 1))
+        fleet_js.write_text(fleet_js.read_text().replace("function hostsAllModel() {", 'function hostsAllModel() { throw new Error("lazy-boom"); ', 1))
         bad_res = DP.smoke(http_site)
         bad_fails = {x["w"]: x["d"] for x in bad_res if not x["ok"]}
         self.assertIn("工作台 #/hosts", bad_fails)
