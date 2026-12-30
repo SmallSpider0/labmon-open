@@ -154,6 +154,28 @@ class ForecastKeyStabilizeTest(UnitBase, SmallTest):
             self.w.forecast([], [], {}, self.now + 80, self.pol)
         self.assertEqual(self.w.plan["t"], self.now + 80)
 
+    def test_peer_run_clocks_are_sampled_once_for_key_and_events(self):
+        from labmon.worker import forecast_input as inputs, forecast_base as base
+        step = base.ETA_PLAN_STEP_S
+        clock = dict(equiv_run_s=50, mono_elapsed=60, natural_t1=100 * step - 1,
+                     timeout_min=60, pool_max_job_min=40, overrun_at=2500)
+        room = dict(run_clocks={"0": clock})
+        anchors = {}
+        old = self.m.room_key(room, anchors=anchors)
+        self.assertEqual(clock["natural_t1"], 100 * step - 1)
+        def key(**changes):
+            return self.m.room_key(dict(run_clocks={"0": dict(clock, **changes)}), anchors, {})
+        tick = key(equiv_run_s=87, mono_elapsed=97, natural_t1=clock["natural_t1"] + 37)
+        self.assertEqual(old, tick)
+        self.assertEqual(inputs._room_events(old), inputs._room_events(tick))
+        def shared(raw):
+            return [("lane", True, False, [], [("peer", True, raw)])]
+        for change in (dict(natural_t1=clock["natural_t1"] + step), dict(pool_max_job_min=30),
+                       dict(timeout_min=45), dict(overrun_at=2499), dict(idle=True)):
+            changed = key(**change)
+            self.assertNotEqual(inputs._room_events(old), inputs._room_events(changed))
+            self.assertEqual(list(inputs._shared_changes(shared(old), shared(changed))), ["peer_room.run_clocks"])
+
     def test_room_key_ram_hint_coarsened_to_2gib(self):
         base = {"jobs": [], "cards": [], "ram_hint": {"0": ["提示值", 10.0]}}
         rk0 = self.m.room_key(base)

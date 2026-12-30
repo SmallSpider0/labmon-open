@@ -13,7 +13,7 @@ from . import queue as _Q
 from . import deps as _DP
 from . import sched as _S
 from .forecast_base import (
-    FLUID_ENABLED, RESERVE_REUSE, _apply_sim_gates, _cap_sub, _check_budget, _dyn_wpar_allowed, _iint, _near_place,
+    FLUID_ENABLED, RESERVE_REUSE, STICKY_FAR_S, _apply_sim_gates, _cap_sub, _check_budget, _dyn_wpar_allowed, _iint, _near_place,
     _priv_lanes, _refresh_parallel, _sticky_release,
 )
 from .forecast_rate import (
@@ -405,7 +405,7 @@ class _BacklogRunner:
         self.indexed = not self.has_limits and self._indexable()
         if self.indexed:
             self.windows, self.wake, self.fair = {}, {now: self.st}, {}
-            for n, s in enumerate(self.st):
+            for n, s in enumerate(sorted(self.st, key=lambda lane: str(lane["L"]["key"]))):
                 s["order"] = n
 
     def _indexable(self):
@@ -452,7 +452,7 @@ class _BacklogRunner:
         return total / capacity + longest + 1 < self.horizon
 
     def _index_heads(self, cands):
-        """同项目、同等待归属只取最早行，平手按原清单序。"""
+        """同项目、同等待归属只取最早行，平手按清单键。"""
         for c in cands:
             s, p = c["s"], c["project"]
             L = s["L"]
@@ -667,7 +667,7 @@ class _BacklogRunner:
             key = (L["_priv_pi"], x["_orig_i"])
         else:
             key = (x["project"], x["name"])
-        pref = _near_place(self.prev_place.get(key), x, self.now, t)
+        pref = _near_place(self.prev_place.get(key), x, self.now, t, exact=self.exact)
         if pref:
             h = self.priv_host if L.get("_priv") else pref[0]
             if h in s["hosts"]:
@@ -815,7 +815,8 @@ class _BacklogRunner:
                 if bar_hits is None or not b[1] or _S.reason_owner(self.by_host[h].pol, b[1]) == bar_own:
                     return None
             got = V.place(xh, t, end, _spec_done=True, cache=ps_cache, gpu_cpu_dyn=dyn,
-                          bar_u=b[0] if b is not None and not blocked else None, indices=pref[1] if pref and h == pref[0] else None)
+                          bar_u=b[0] if b is not None and not blocked else None, indices=pref[1] if pref and h == pref[0] else None,
+                          exact=self.exact)
             if got is not None and not blocked:
                 return (h, V) + got
             if b is not None and (got is not None or V.code == "bar_ps"):
@@ -842,6 +843,8 @@ class _BacklogRunner:
                         try_caps[sub] = try_caps.get(sub, 0) + 1
         got = _S.select_placement(hosts, probe)
         if got is not None:
+            if self.exact and pref and not x.get("hold"):
+                return self._prefer_exact(x, t, got, pref[0], hosts, probe, joint)
             return got
         if cache_key is not None and all(not H[h].waiters and not H[h].reserved and not H[h].cap_self_lanes for h in hosts):
             hits = {}
@@ -859,6 +862,32 @@ class _BacklogRunner:
             for sub, cnt in try_caps.items():
                 s["r_caps"][sub] = s["r_caps"].get(sub, 0) + cnt
         return None
+
+    def _prefer_exact(self, x, t, got, target, hosts, probe, joint):
+        """只补试同优先级且尚未试过的原机。共用本轮准入与屏障，不等待。"""
+        first = got[0]
+        if target == first or target not in hosts or hosts.index(target) < hosts.index(first):
+            return got
+
+        def priority(h):
+            pool, cards = _P.host_fit_rank(len(self.H[h].S["cards"]), x["ngpu"], pol=self._host_policy(h),
+                                       project=x["project"], joint=joint)
+            return (pool, self.has_repairs and bool(_CR.match(self.H[h].repairs, x, t))), cards
+
+        rank, cards = priority(first)
+        old_rank, old_cards = priority(target)
+        if rank != old_rank:
+            return got
+        # 同装箱档跨池的先后来自账本轮转，旧落点不能抢回别池的轮次。
+        if self.by_host[first] is not self.by_host[target] and (not joint or cards == old_cards):
+            return got
+        old = probe(target)
+        if not old:
+            return got
+        end, old_end = got[-1], old[-1]
+        if end is not None and (old_end is None or old_end > end + STICKY_FAR_S):
+            return got
+        return old
 
     def _reservation_times(self, x, t, sk_i, res_hosts):
         has_md = bool(x.get("durk") and getattr(x["durk"], "_has_model", False))
@@ -1039,7 +1068,8 @@ class _BacklogRunner:
                 eff_since = max(rs, d) if d is not None else rs
                 s["row_since"][i] = eff_since
                 cands.append({"s": s, "eligible": eligible, "i": i, "r": r, "d": d, "dk": dk, "project": L["project"], "name": r["name"],
-                              "hold": r["hold"], "no_hold": r.get("no_hold"), "ngpu": r["ngpu"], "excl": r["excl"], "share_gpu": r.get("share_gpu"), "since": eff_since, "lkey": L["key"]})
+                              "hold": r["hold"], "no_hold": r.get("no_hold"), "ngpu": r["ngpu"], "excl": r["excl"], "share_gpu": r.get("share_gpu"),
+                              "since": eff_since, "lkey": L["key"], "_priv": L.get("_priv")})
         self.deps.schedule(push)
         self.init_done = True
         return cands
@@ -1240,16 +1270,17 @@ class _BacklogRunner:
             return any(_CR.match(self.H[h].repairs, x, t) for h in c["s"]["scopes"][book])
         u, cu, _ = share
         if self.exact and not self.has_repairs and len(avail) > 16:
-            # 项目内只比较入窗时间。首选放不下才展开其余行，平手仍按原顺序。
+            # 项目内沿用完整排序的入窗时间和平局规则，首选放不下才展开其余行。
             first = {}
-            for i, c in enumerate(avail):
+            for c in avail:
                 p = c["project"]
-                if p not in first or c["since"] < first[p][1]["since"]:
-                    first[p] = (i, c)
-            head = _S.candidate_order([c for _, c in sorted(first.values())], self.focus, book.pol, u, cu)[0]
+                order = c["since"], _S.forecast_identity(c)
+                if p not in first or order < first[p][0]:
+                    first[p] = (order, c)
+            head = _S.candidate_order([c for _, c in first.values()], self.focus, book.pol, u, cu, forecast=True)[0]
             yield head
             avail = [c for c in avail if c is not head[0]]
-        yield from _S.candidate_order(avail, self.focus, book.pol, u, cu, repair if self.has_repairs else None)
+        yield from _S.candidate_order(avail, self.focus, book.pol, u, cu, repair if self.has_repairs else None, forecast=True)
 
     def _orders(self, t, groups, shares, tried):
         """各池只提议本池首选。多池同时选同一行时，合并候选，再按池偏好和卡数试放。"""
@@ -1317,7 +1348,7 @@ class _BacklogRunner:
             dyn_cs = ([c for c in avail if not c["hold"] and c["ngpu"] > 0 and (book, c["lkey"], c["i"]) not in tried]
                       if (not r["hold"] and _S.job_ngpu(x) == 0) else None)
             y_box = [False] if dyn_cs else None
-            pref = self._preference(s, x, t) if self.prev_place and not self.exact else None
+            pref = self._preference(s, x, t) if self.prev_place else None
             got = self._fit(s, x, t, s["sk"][i], max(t, d) if r["hold"] and dk else None,
                             barriers=barriers or None, res_hosts=res_hs, bar_hits=bhits, bar_own=own_c, dyn_cands=dyn_cs, yielded=y_box, pref=pref, scope=scope)
             if got is None:
@@ -1332,7 +1363,7 @@ class _BacklogRunner:
                 if y_box and y_box[0]:
                     cpu_yielded.update((b, best["lkey"], i) for b in group)
                 continue
-            if pref and not barriers and (not best.get("eligible") or pref[0] in best["eligible"]):
+            if pref and not self.exact and not barriers and (not best.get("eligible") or pref[0] in best["eligible"]):
                 can_wait = not tried and len(self.st) == 1 and all(s["sk"][c["i"]] == s["sk"][i] for c in avail)
                 got = self._prefer_place(x, t, got, pref, can_wait, joint=s["host_pref"] and not r["hold"])
                 if got is None:

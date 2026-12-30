@@ -719,10 +719,10 @@ class _SimRunner:
                 cur_contended = self._is_contended_at(t, reqs)
                 rej = _S.admit(reqs, self.focus, self.pol, self._used(), t, self._place, self._shadow,
                                before=lambda r, rest: setattr(self, "rest", rest),
-                               cuse=self._cused(cur_contended), contended=cur_contended, holds=S["holds"])
+                               cuse=self._cused(cur_contended), contended=cur_contended, holds=S["holds"], forecast=True)
             else:
                 rej = _S.admit(reqs, self.focus, self.pol, self._used(), t, self._place, self._shadow,
-                               before=lambda r, rest: setattr(self, "rest", rest), holds=S["holds"])
+                               before=lambda r, rest: setattr(self, "rest", rest), holds=S["holds"], forecast=True)
             self.last.update({r["lane"]: why for r, why, _ in rej})
             if rej and S["par_t"]:
                 for lane in {r["lane"] for r, _, _ in rej if r["ngpu"]}:

@@ -180,7 +180,8 @@ def _candidate(h, st, members, now, offline):
     waiting = not versioned and any(P._fin(w.get("start")) for w in st.get("waiting") or ())
     rank = (authority, fresh, bool(meta.get("complete")), versioned, shared and not versioned, waiting,
             P._num(meta.get("planner_epoch")) or 0, at, h)
-    if not fresh and valid:
+    # 首轮超时的占位版本没有计算时间，视界从零起算，保留真实中止原因。
+    if not fresh and valid and not (not at and meta.get("stale_reason") == "budget"):
         meta = dict(meta, stale_reason="stale")
     elif fresh and not authority and (versioned or len(members) > 1):
         meta = dict(meta, complete=False, stale_reason="no_fc")
@@ -313,21 +314,27 @@ def _conflict(projected, skews):
                     add(job, job.get("host") or h, idx, P.plan_skew(job, skews.get(h, 0)), "plan")
         for job in live.values():
             add(job, h, idx, skews.get(h, 0), "live")
+    return interval_conflict(intervals)
+
+
+def interval_conflict(intervals, *, cross_only=False):
+    """短窗回填只比较运行与计划，分开记录两侧占用，避免同侧重叠误报。"""
     if not any(x[-1] for x in intervals):
         return None
     occupied, exclusive = {}, {}
     for start, end, h, cards, source, mode in sorted(intervals, key=lambda x: x[0]):
+        side = cross_only and source == "plan"
         for i in [None] + cards:
-            slot = h, i
+            slot = h, i, side
             locked = mode == "host" if i is None else mode in ("gpu", "host")
-            prev = (occupied if locked else exclusive).get(slot)
+            prev = (occupied if locked else exclusive).get((h, i, not side) if cross_only else slot)
             if prev and prev[0] > start:
                 if "plan" not in (source, prev[1]):
                     return "run-run"
                 return (prev[1] if source == "plan" else source) + "-plan"
             if slot not in occupied or occupied[slot][0] < end:
                 occupied[slot] = end, source
-            if locked:
+            if locked and (slot not in exclusive or exclusive[slot][0] < end):
                 exclusive[slot] = end, source
     return None
 

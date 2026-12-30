@@ -73,7 +73,7 @@ def _run_clock(jobs, S, t, update):
             update(y, end, None)
 
 
-def _prefer_cards(x, indices, S, cache, model=None):
+def _prefer_cards(x, indices, S, cache, model=None, *, exact=False):
     """以本轮快照比较拼卡耗时，重试选卡时仍与当次常规候选比较。"""
     def no_slower(old, picked):
         if old == picked:
@@ -82,7 +82,8 @@ def _prefer_cards(x, indices, S, cache, model=None):
         after = dur_on(x, S, old, model=model, cache=cache)
         return after == before or (after is not None and before is not None and after < before)
 
-    return dict(x, _sim_prefer=(indices, VRAM_PLAN_STEP_MB, no_slower))
+    # 联合推演可跨空闲显存档保留原卡，仍要满足预约、偶对和拼卡耗时检查。
+    return dict(x, _sim_prefer=(indices, float("inf") if exact else VRAM_PLAN_STEP_MB, no_slower))
 
 
 def _fluid_dep_targets(lanes):

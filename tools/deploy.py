@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """deploy：把 main 上这期间的提交部署到看板服务并核对（AGENTS.md「部署到看板」第 1–5、7 步，Issue #75、#164）。
 
-    python3.11 -I tools/deploy.py [--wait 分钟] [--to https://常驻机:端口/ [--ca CA 证书]]
+    python3.11 -I tools/deploy.py [--wait 分钟] [--serial-workers] [--to https://常驻机:端口/ [--ca CA 证书]]
 
 只在主 checkout（仓库目录本身，不在 worktree）的 main 上跑，由部署 agent 跑（急修时是当前会话）。两种模式：
 - 本机模式（看板服务就在这台，搬家前）：pull 主 checkout 本身，launchctl / systemctl 重启，读本机日志。
@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
 import gzip
 import json
 import os
@@ -505,6 +506,23 @@ def worker_start(hid: str) -> tuple[int, str]:
     return (d.get("rc", -1), (d.get("out") or "") + (d.get("err") or "")) if code == 200 else (-1, d.get("error") or f"HTTP {code or '连不上'}")
 
 
+def _start_workers(hosts: list[str], serial: bool):
+    """线程只返回本机的拉起时刻和结果。主线程按清单顺序记录、汇报。"""
+    def start(hid: str) -> tuple[str, float, int, str]:
+        stamp = clock()
+        try:
+            rc, text = worker_start(hid)
+        except Exception as exc:
+            rc, text = -1, type(exc).__name__
+        return hid, stamp, rc, text
+
+    if serial or len(hosts) < 2:
+        yield from map(start, hosts)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+            yield from executor.map(start, hosts)
+
+
 def make_bundle(base: str | None) -> bytes:
     """main 打成 git bundle：base 是服务端 checkout 现在的提交，本地有它就只打 base..main，没有打整份。"""
     rng = f"{base}..{D.BRANCH}" if base and subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{base}^{{commit}}"],
@@ -543,8 +561,8 @@ def wait_idle(wait_min: float) -> str:
 
 
 def state_after(snap: dict, h: dict, t: float) -> bool:
-    """这台 worker 的状态时刻（按 generated − age 换到看板时钟）不早于 t。"""
-    return snap.get("generated", 0) - h["age"] >= t
+    """这台 worker 的状态时刻（按 generated − age 换到看板时钟）晚于 t。"""
+    return snap.get("generated", 0) - h["age"] > t
 
 
 def platform_fault_skip(h: dict) -> str:
@@ -554,7 +572,7 @@ def platform_fault_skip(h: dict) -> str:
 
 
 def fresh(snap: dict | None, mark: float | None, started: dict) -> bool:
-    """快照不早于 mark（采集请求前的时刻）、started 里的各台在写状态且状态不早于拉起：核对读得到这次部署之后的样子。"""
+    """快照不早于 mark（采集请求前的时刻）、started 里的各台在写状态且状态晚于拉起：核对读得到这次部署之后的样子。"""
     if snap is None or mark is not None and snap.get("generated", 0) < mark:
         return False
     hs = {h["id"]: h for h in snap.get("hosts") or []}
@@ -926,7 +944,7 @@ def reports_deployed(before: float, allow_pending: bool) -> tuple[bool, str]:
 
 
 def deploy(wait_min: float, *, notify: bool = True, tell_projects: list[str] | None = None,
-           allow_pending_reports: bool = False) -> tuple[int, list[str]]:
+           allow_pending_reports: bool = False, serial_workers: bool = False) -> tuple[int, list[str]]:
     out: list[str] = []
     checks: list[tuple[bool | None, str]] = []
     # 0. 前提
@@ -973,7 +991,7 @@ def deploy(wait_min: float, *, notify: bool = True, tell_projects: list[str] | N
         if snap is None:
             checks.append((False, "采集没完成（POST /collect 没回快照）"))
         if (wk or pend) and snap:
-            bad, left = [], []
+            bad, left, targets = [], [], []
             for h in snap.get("hosts") or []:
                 hid = h["id"]
                 if h.get("stopped") or h.get("ephemeral") or not (h.get("auto") or h.get("status")) or not (wk or hid in pend or "*" in pend):
@@ -986,9 +1004,11 @@ def deploy(wait_min: float, *, notify: bool = True, tell_projects: list[str] | N
                     bad.append(f"{hid} 连不上、worker 没拉起（{h.get('error') or '不在内网'}）")
                     left.append(hid)
                     continue
-                say(f"拉起 {hid} 的 worker")
-                started[hid] = clock()
-                rc, text = worker_start(hid)
+                targets.append(hid)
+            if targets:
+                say(f"拉起 {'、'.join(targets)} 的 worker")
+            for hid, stamp, rc, text in _start_workers(targets, serial_workers):
+                started[hid] = stamp
                 if rc:
                     bad.append(f"{hid} 拉起失败（退出码 {rc}：{(text.strip().splitlines() or [''])[-1][:100]}）")
                     left.append(hid)
@@ -1073,6 +1093,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--wait", type=float, default=30, help="平台操作在做时最多等几分钟（缺省 30）")
     ap.add_argument("--to", help=f"远端模式：常驻机看板的内网入口地址（缺省取 {REMOTE_FILE} 的 url；都没有就是本机模式）")
     ap.add_argument("--ca", help="远端模式：内网入口证书的 CA（缺省取 deploy.toml 的 ca）")
+    ap.add_argument("--serial-workers", action="store_true", help="逐台拉起 worker，默认最多同时拉起四台")
     ap.add_argument("--allow-pending-reports", action="store_true", help="允许未分诊报告超过宽限期，仍列出编号和时长")
     ap.add_argument("--no-notify", action="store_true", help="部署验收通过后不通知活跃实验会话")
     ap.add_argument("--tell", action="append", metavar="PROJECT", help="仅通知指定活跃项目（可多次传入或用逗号分隔）")
@@ -1081,7 +1102,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         conf = {} if a.to else remote_conf()
         TARGET.update(url=a.to or conf.get("url"), ca=a.ca or conf.get("ca"))
-        rc, out = deploy(a.wait, notify=not a.no_notify, tell_projects=tell_projects, allow_pending_reports=a.allow_pending_reports)
+        rc, out = deploy(a.wait, notify=not a.no_notify, tell_projects=tell_projects,
+                         allow_pending_reports=a.allow_pending_reports, serial_workers=a.serial_workers)
     except Stop as e:
         rc, out = 2, [f"没部署：{e}"]
     print("\n".join(out), flush=True)

@@ -229,7 +229,11 @@ class SimAdmitParityMatrixTest(FirstDispatchMixin, SmallTest):
                 ran, _ = self._admit(lanes, _snap([_card()]), pol, **kw)
                 runner = self._dispatch(lanes, {"h0": _snap([_card()]), "h1": _snap([_card()])}, pol, **kw)
                 self.assertEqual(ran, [first])
-                self.assertEqual(runner.out[0]["name"], ran[0])
+                # 同项目同刻入窗时，真放行保留登记序，推演按清单键稳定排序。
+                expected = "late" if age == 10 else first
+                self.assertEqual(runner.out[0]["name"], expected)
+                reverse = self._dispatch(lanes[::-1], {"h0": _snap([_card()]), "h1": _snap([_card()])}, pol, **kw)
+                self.assertEqual(reverse.out[0]["name"], expected)
 
     def test_first_dispatch_wait_cap_backfill_and_tag(self):
         pol = dict(self.m.POLICY, cap=600)
