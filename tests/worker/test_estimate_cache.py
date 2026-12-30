@@ -102,3 +102,10 @@ class EstimateCacheTest(UnitBase, MediumTest):
                 self.s.estimate(self.hist, dict(self.job, name=str(i)))
                 self.assertLessEqual(len(self.ix.est), 4)
             self.assertEqual([k[2] for k in self.ix.est], ["21", "22", "23", "24"])
+
+    def test_durk_shares_cache_across_seeds(self):
+        w = self.w
+        w.queue_durs([])
+        for i in range(20):
+            w.dur_k(dict(self.job, name=f"train_seed{i}"))(1)
+        self.assertEqual(len(w.durk), 1)

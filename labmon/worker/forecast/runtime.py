@@ -222,7 +222,7 @@ class ForecastRuntime:
                 self._cancel()
             return self.poll(w)
         prior = self.pending and self.pending[0]
-        if prior and fc.as_of - prior.as_of < _C.FORECAST_EVERY and _same_events(fc.key, prior.key):
+        if prior and fc.as_of - prior.as_of < _C.FORECAST_EVERY and _same_events(fc.key, prior.key, True):
             self.poll(w)
             return True
         marks.pop("retry_key", None)

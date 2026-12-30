@@ -8,7 +8,7 @@ from dataclasses import replace
 from ... import plan_view as _PV, pure as _P, sched as _S
 from ..base import _NearTimeout, _check_budget, _dyn_wpar_allowed, _priv_lanes
 from ..fluid import _fluid_probe_host
-from ..frontier import LazyLaneView
+from ..frontier import LazyLaneView, trial_cap
 from ..rate import _dep_time, _timeout_at, _wall_end
 from .indexed import IndexedDES
 
@@ -78,8 +78,7 @@ def _foldable(s, runner):
         return False
     if (q.get("par") or 1) <= 1 and (len(jobs.representatives) > 1 or jobs.dependent or runner.dep_targets):
         return False
-    return all(not (x.get("hold") or x.get("gang") or x.get("timeout_min"))
-               and (x.get("known_short") or not runner.has_limits) for x in jobs.representatives)
+    return all(not (x.get("hold") or x.get("gang") or x.get("timeout_min")) for x in jobs.representatives)
 
 
 def _fold(s, targets, runner):
@@ -357,8 +356,7 @@ class _Tail:
             if plan:
                 c["split"] = plan["counts"][0]
 
-    @staticmethod
-    def _width(x, s, h, v, active, width, t):
+    def _width(self, x, s, h, v, active, width, t, name=None):
         q = s["L"]
         width = min(width, (q.get("par") or 1) - len(s["run"]))
         if q.get("per_host"):
@@ -370,7 +368,7 @@ class _Tail:
             if not ok:
                 return 0
             x["allowed"] = allowed
-        return width
+        return trial_cap(self.r, s, h, x, name, width)
 
     @staticmethod
     def _blocked(v, c, active):
@@ -387,7 +385,7 @@ class _Tail:
         if active and self._blocked(v, c, active):
             return
         x = c["r"] if "group" in c else r._cand_job(s, c["r"], t)
-        width = self._width(x, s, h, v, active, width, t)
+        width = self._width(x, s, h, v, active, width, t, c["name"])
         if width < 1:
             return
         if not self._stable(v, active, x, t):
@@ -507,7 +505,7 @@ class _Tail:
         width, dur, cards = probe["n"], probe["dur_eff"], probe["cards"]
         cut = r.H[h].S.get("cut")
         # 同一项目连续占用最多四十分钟后重新比较份额，单波耗时更长时至少推进一波。
-        n = min(n, width * max(1, int(2400 / dur)))
+        n = min(n, trial_cap(r, s, h, c["r"], c["name"], None) or width * max(1, int(2400 / dur)))
         count, end = n // width * width, t + dur * (n // width)
         if cut or end > self.end:
             stop = min(self.end, end)

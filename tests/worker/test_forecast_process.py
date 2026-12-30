@@ -79,6 +79,24 @@ class RefinementTest(MediumTest):
         st["running"].clear()
         self.assertNotIn("aggregate", pv.project({"a": st})["a"]["plan"])
 
+    def test_summary_survives_claimed_planned_row(self):
+        from labmon.worker import plan_view as pv
+        meta = pv.metadata("a", "a", {"a": 100, "b": 100}, 100, 0, "partial")
+        meta.update(aggregate_complete=True, precision=dict(near="exact", far="bulk", far_complete=True))
+        run_job = dict(name="r0", run=True, t0=10, t1=150, gpus=[0])
+        plan_job = dict(name="q1", t0=160, t1=220, gpus=[0], host="b")
+        lane = dict(project="p", root="/r", queue="q.txt", shared="pool_a", joint="j1", generation=1, jobs=[run_job, plan_job])
+        agg = dict(schema=1, step_s=21600, projects={"p": dict(total=10, overflow=0, eta=9000)}, buckets=[["p", "pool_a", 0, 9]], overflow=0)
+        st_a = dict(t=100, plan=dict(t=100, lanes=[lane], aggregate=agg), plan_meta=meta,
+                    running=[dict(run_job, project="p", root="/r", queue="q.txt")])
+        st_b = dict(t=100, running=[dict(name="q1", project="p", root="/r", queue="q.txt", t0=101, gpus=[0])])
+        proj = pv.project({"a": st_a, "b": st_b})
+        self.assertEqual([j["name"] for j in proj["a"]["plan"]["lanes"][0]["jobs"]], ["r0"])
+        self.assertIn("aggregate", proj["a"]["plan"])
+        self.assertTrue(proj["a"]["plan_meta"]["aggregate_complete"])
+        st_b["shared_lists"] = [dict(pool="pool_a", project="p", root="/r", jobs="q.txt", joint="j1", generation=2)]
+        self.assertNotIn("aggregate", pv.project({"a": st_a, "b": st_b})["a"]["plan"])
+
     def test_conflicting_window_can_recover_at_next_boundary(self):
         source = workload([lane("p", 620)])
         step = process._step

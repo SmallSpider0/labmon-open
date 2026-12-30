@@ -450,6 +450,15 @@ class _Dispatch(_Placement):
             return False
         return len(self.st) == 1 and not self.has_limits and not x.get("per_host") and not x.get("gpar")
 
+    def _refresh_cands(self, t, push, s, cands, t1):
+        if self.exact and (t1 is None or t1 > t):
+            cands = [c for c in cands if c["s"] is not s] + self._collect_cands(t, push, (s,))
+            if self.marks is not None:
+                self.marks["max_candidates"] = max(self.marks["max_candidates"], len(cands))
+        else:
+            cands = self._collect_cands(t, push)
+        return cands, self._partition(cands)
+
     def _tick_dispatch(self, t, cands, groups, shares, push):
         reasons = self.reasons
         tried, cpu_yielded, barriers, bar_fair, placed_owners = set(), set(), {}, set(), {}
@@ -564,8 +573,7 @@ class _Dispatch(_Placement):
                     if free == 0 and all(c["ngpu"] and not c["hold"] for c in cands):
                         break
             else:
-                cands = self._collect_cands(t, push)
-                groups = self._partition(cands)
+                cands, groups = self._refresh_cands(t, push, s, cands, t1)
             for b, rows in groups.items():
                 u, cu, cont = shares[b]
                 if not cont and rows and (b is book or not self.exact) and b._is_contended_at(t, rows):

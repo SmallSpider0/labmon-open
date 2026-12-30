@@ -560,3 +560,47 @@ class HybridReplayTest(MediumTest):
         result, _ = bench.solve(source)
         self.assertEqual(len(bench.eta(result)), 8)
         self.assertLessEqual(bench.payload_size(result), 256 * 1024)
+
+    def test_tail_folds_with_short_pool_limits(self):
+        states = bench.scale_states(480)
+        for st in states:
+            for q in st["todo"]:
+                q["known_short"] = False
+        src, _ = bench.workload(states)
+        seen = []
+        orig = _Tail.__init__
+        def record(tail, runner, local):
+            orig(tail, runner, local)
+            seen.append((len(tail.fast), len(tail.slow)))
+        budget = Budget(time.monotonic(), soft_s=-1, near_s=300)
+        with patch.object(_Tail, "__init__", record):
+            result = solvers.solve_selected(FrozenIR(src), budget, "hybrid_fluid")
+        self.assertEqual(result.diagnostics.actual_solver, "hybrid_fluid")
+        self.assertTrue(seen and seen[0][0] > 0)
+        self.assertTrue(result.publication["plan_meta"]["aggregate_complete"])
+        agg = result.publication["plan"]["aggregate"]
+        self.assertEqual(sum(p["total"] for p in agg["projects"].values()), 480)
+        self.assertEqual(sum(b[-1] for b in agg["buckets"]) + len(result.publication["starts"]), 480)
+        self.assertEqual(sum(bench.audit(src, 300, result.publication).values()), 0)
+
+    def test_tail_trial_serializes_across_same_pool_hosts(self):
+        states = bench.synthetic(4)
+        for i, st in enumerate(states):
+            st["shared_room"].update(ng=1, cards=[[0, 40960, 40960, ""]], max_job_min=10, jobs=[], nrun=0, run_clocks={})
+            st["share"] = dict(pool="short", local_use={})
+            st["todo"] = [dict(project="p", queue="q", root="r", joint="j1", par=4,
+                               jobs=[f"train_seed{j}" for j in range(480)], deps={}, util=40,
+                               requirements={f"train_seed{j}": [1, 8] for j in range(480)},
+                               admission={f"train_seed{j}": 2 for j in range(480)})]
+        src, _ = bench.workload(states)
+        active_peaks = []
+        orig_emit = _Tail._emit
+        def track(tail, h, book, c, probe, t, n, share):
+            res = orig_emit(tail, h, book, c, probe, t, n, share)
+            if res:
+                active_peaks.append(len([y for y in c["s"]["run"] if y[2] is None or y[2] > t]))
+            return res
+        with patch.object(_Tail, "_emit", track):
+            result = solvers.solve_selected(FrozenIR(src), Budget(time.monotonic(), soft_s=-1, near_s=300), "hybrid_fluid")
+        self.assertTrue(active_peaks and max(active_peaks) == 1)
+        self.assertEqual(result.publication["plan"]["aggregate"]["projects"]["p"]["eta"], src.as_of + 480 * 120)

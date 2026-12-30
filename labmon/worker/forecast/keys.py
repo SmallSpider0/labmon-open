@@ -146,13 +146,13 @@ def _pool_reservations(local, local_holds, states, peers):
                 yield host, (str(item[0]), str(item[1]))
 
 
-def _room_events(raw):
+def _room_events(raw, soft=False):
     """只在同伴摘要变化时比较离散事件，保留任务身份、卡归属、门控和依赖。"""
     if not raw:
         return None
     # room_key 已去掉连续计时。保留限额、触线和越过死区的自然结束时间。
     v = json.loads(raw)
-    for field in ("job_util", "live_cards", "plan_runs", "reclaim", "ps_d0", "ps_cr", "ps_k", "ram_hint", "est_t1", "cu"):
+    for field in ("job_util", "live_cards", "plan_runs", "reclaim", "ps_d0", "ps_cr", "ps_k", "ram_hint", "est_t1", "cu") + (("run_clocks",) if soft else ()):
         v.pop(field, None)
     if v.get("mem"):
         v["mem"][0] = None
@@ -177,19 +177,29 @@ def _share_members(rows):
     return Counter((r[0],) + tuple(r[2:]) for r in rows)
 
 
-def _shared_events(rows):
+def _shared_events(rows, soft=False):
     rooms = {}
     lanes = []
     for k, fc, proxy, claims, peers in rows:
         for h, _, raw in peers:
             if h not in rooms:
-                rooms[h] = _room_events(raw)
+                rooms[h] = _room_events(raw, soft)
         lanes.append((k, fc, proxy, [claim[:-1] for claim in claims], [(h, take) for h, take, _ in peers]))
     return lanes, rooms
 
 
-def _hard_part(name, value):
+def _soft_part(name, value):
+    if name == "eta":
+        return [(r[0], r[1], r[2] and r[2][2]) for r in value]
+    if name == "durs":
+        return (value[1:3], value[7:]) if value and len(value) >= 5 else value
+    return _shared_events(value, True) if name == "shared" else _hard_part(name, value)
+
+
+def _hard_part(name, value, soft=False):
     """默认按硬事件处理。混合分量只取离散部分，提示不进键。"""
+    if soft:
+        return _soft_part(name, value)
     if name in ("live_ram", "hist_share", "ext_profile", "capacity"):
         return None
     if name == "wait":
