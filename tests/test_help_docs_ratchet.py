@@ -275,7 +275,6 @@ class BilingualGuideTest(SmallTest):
         body = (base / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("\n## Non-negotiable rules\n", body)
         self.assertNotIn("## 中文速查", body)
-        self.assertLessEqual(len(body.encode()), 12_500)
         for phrase in ("禁 SSH 绕队", "禁低报", "假拆段", "est_min=", "保守估高", "自动接单"):
             self.assertIn(phrase, body)
         lists = (base / "lists.md").read_text(encoding="utf-8")

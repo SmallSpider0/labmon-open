@@ -4,7 +4,7 @@
 按概念或模块查表，详见 `docs/concepts/*.md`。
 [唯一入口棘轮](../tests/test_single_source_ratchet.py)核对高频入口和各页编号。
 
-分域：[核心基建(56)](concepts/core.md) · [权限与存储(20)](concepts/access.md) · [Worker 与调度(62)](concepts/worker.md) · [组内与平台(46)](concepts/fleet.md) · [算力池(11)](concepts/pool.md) · [Colab 池(12)](concepts/colab.md) · [前端组件(43)](concepts/ui.md)
+分域：[核心基建(58)](concepts/core.md) · [权限与存储(20)](concepts/access.md) · [Worker 与调度(62)](concepts/worker.md) · [组内与平台(46)](concepts/fleet.md) · [算力池(11)](concepts/pool.md) · [Colab 池(12)](concepts/colab.md) · [前端组件(43)](concepts/ui.md)
 
 写法：`worker` 指 `labmon/worker/`（入口 `labmon_worker.py`）；JS 标文件；其余为 `labmon/<模块>.<名字>`。
 
@@ -261,6 +261,7 @@
 | 249 | 内网只读诊断与脱敏 | `diag.system_diag`、`projection_diag`、`host_diag` | [→](concepts/core.md#c249) |
 | 250 | 项目人工介入待办、定级、消警和补推 | `escalate.change` / `rows` / `_deliver` | [→](concepts/core.md#c250) |
 | 251 | 运维代操作授权、确认与结果追踪 | `maintenance.MaintenanceContext` / `preview` / `execute` / `status` / `recover`、`joint.maintenance_grant`、`queuectl.retry_registered`、`store.save_maintenance` / `maintenance_rows`、`records.maintenance_event` | [→](concepts/access.md#c251) |
+| 252 | 静态门禁的导入图、函数复杂度与文档预算 | `tools/import_graph.py`、`tools/complexity_gate.py`、`tests/test_doc_budget_ratchet.py` | [→](concepts/core.md#c252) |
 
 ## 现有的兼容代码
 

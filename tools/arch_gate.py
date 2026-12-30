@@ -1,4 +1,4 @@
-"""全量静态导入循环、四层目录和 Python 文件行数棘轮。
+"""全量静态导入循环、四层目录和 文件增长提示。
 
 python3.11 -I tools/arch_gate.py check
 python3.11 -I tools/arch_gate.py --update  # 收紧基线后核对差异
@@ -7,27 +7,26 @@ from __future__ import annotations
 
 import argparse
 import ast
-import gc
 import json
 import sys
+from collections.abc import Set
 from importlib.util import resolve_name
+from math import ceil
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
 
-from tests import _repo_scan as scan
-from tests.test_arch_ratchet import Edge, client_import_errors, scan_import_graphs
+from tools.gate_base import base_text, changed_sources, resolve_base
+from tools.import_graph import Edge, ImportScan, client_import_errors, scan_context
 
 LAYERS = ("domain", "infra", "app", "api")
 # 过渡期只准应用层调用这些旧模块，迁移后逐项移除。
 APP_LEGACY = {"labmon.collect", "labmon.probe", "labmon.fleetops"}
-LIMIT = 600
-MARGIN = 80
 
 
-def components(edges: set[Edge]) -> list[list[str]]:
+def components(edges: Set[Edge]) -> list[list[str]]:
     """Tarjan 算法只保留至少两个模块的强连通分量。"""
     graph: dict[str, set[str]] = {}
     for src, dst in edges:
@@ -76,7 +75,7 @@ def cycle_errors(groups: list[list[str]], previous: list[list[str]]) -> list[str
     return errors
 
 
-def layer_errors(root: Path, rel: str) -> list[str]:
+def layer_errors(scan: ImportScan, rel: str) -> list[str]:
     """额外检查原始导入声明，覆盖图中没有的第三方库和未落盘模块。"""
     parts = Path(rel).parts
     if len(parts) < 3 or parts[1] not in LAYERS:
@@ -85,7 +84,7 @@ def layer_errors(root: Path, rel: str) -> list[str]:
     allowed = LAYERS[:LAYERS.index(layer) + 1]
     package = ".".join(parts[:-1])
     errors = []
-    for node in ast.walk(scan.parse_ast(root, rel)):
+    for node in ast.walk(scan.parse(rel)):
         if isinstance(node, ast.Import):
             targets = [alias.name for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
@@ -105,35 +104,43 @@ def layer_errors(root: Path, rel: str) -> list[str]:
     return errors
 
 
-def check(root: Path = ROOT, *, update: bool = False) -> list[str]:
-    """同一进程内复用全仓只读缓存，临时仓库改写后须刷新。"""
-    if root != ROOT:
-        scan.clear_cache()
-    path = root / "tools/arch_baseline.json"
+def size_hint(rel: str, before: int | None, after: int) -> str:
+    if before is None:
+        warn = after > 600
+        change = "新文件"
+    else:
+        warn = (after - before > max(80, ceil(before / 20))
+                or any(before < mark <= after for mark in (1500, 3000, 5000)))
+        change = f"原 {before} 行"
+    return f"提示：{rel} 共 {after} 行（{change}），可按职责拆分，不阻断" if warn else ""
+
+
+def check(root: Path = ROOT, *, update: bool = False, base_ref: str | None = None,
+          previous: dict[str, str | None] | None = None) -> list[str]:
+    relpath = "tools/arch_baseline.json"
+    path = root / relpath
     baseline = json.loads(path.read_text(encoding="utf-8"))
-    # 扫描期间 AST 全部由共享缓存持有，反复做分代回收只会重扫存活节点。
-    enabled = gc.isenabled()
-    gc.disable()
-    try:
-        top, delayed = scan_import_graphs(root)
-    finally:
-        if enabled:
-            gc.enable()
+    scan = scan_context(root)
+    top, delayed = scan.graphs
     groups = components(top | delayed)
     errors = cycle_errors(groups, baseline["cycles"])
     errors.extend(client_import_errors(top))
-    limits = {}
-    for _, rel in scan.iter_files(root, "labmon"):
-        errors.extend(layer_errors(root, rel))
-        lines = len(scan.read_text(root, rel).splitlines())
-        cap = baseline["line_limits"].get(rel, LIMIT)
-        if lines > cap:
-            errors.append(f"{rel} 共 {lines} 行，上限 {cap} 行")
-        if lines > LIMIT:
-            limits[rel] = min(cap, lines + MARGIN)
+    if previous is None and (base_ref or (root / ".git").exists()):
+        base = resolve_base(root, base_ref)
+        if base:
+            old = json.loads(base_text(root, base, relpath))
+            errors.extend(cycle_errors(baseline["cycles"], old["cycles"]))
+            previous = changed_sources(root, base)
+    for rel in scan.files:
+        errors.extend(layer_errors(scan, rel))
+        if previous is not None and rel in previous:
+            old_src = previous[rel]
+            before = None if old_src is None else len(old_src.splitlines())
+            after = len((root / rel).read_text(encoding="utf-8").splitlines())
+            if hint := size_hint(rel, before, after):
+                print(hint)
     if update and not errors:
-        data = {"cycles": groups, "line_limits": limits}
-        path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        path.write_text(json.dumps({"cycles": groups}, indent=2) + "\n", encoding="utf-8")
     return errors
 
 
@@ -141,8 +148,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["check"], nargs="?", default="check")
     parser.add_argument("--update", action="store_true", help="只收紧现有基线")
+    parser.add_argument("--base", "--base-ref", help="本地可用的基准分支或提交")
     args = parser.parse_args()
-    errors = check(update=args.update)
+    errors = check(update=args.update, base_ref=args.base)
     for error in errors:
         print(error, file=sys.stderr)
     if not errors:

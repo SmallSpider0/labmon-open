@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 from tests.sizes import LargeTest, SmallTest
-from tests.test_arch_ratchet import SERVER_ONLY, is_server_only
+from tools.import_graph import SERVER_ONLY, is_server_only
 
 
 def import_guard() -> str:

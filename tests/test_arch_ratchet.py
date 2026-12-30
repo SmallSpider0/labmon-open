@@ -1,23 +1,26 @@
 """AST 模块分层守卫、违规边精确集合棘轮与打包清单一致性单测（Issue #971）。
 
-设计要点（落实 #964 决策 2A 与 Astra Base-2 / P1-06）：
-- 复用 tests/_repo_scan.py 共享只读扫描与 AST 缓存，零第三方依赖；
+设计要点：
+- 复用 tools/import_graph.py 共享只读导入图，零第三方依赖；
 - 严格区分模块顶层导入图（top_level）与函数体内延迟导入图（in_function），绝不混图；
 - 相对导入 `from . import child` 解析到真实子模块，不将 worker 门面初始化边误报为子模块环；
 - 按具体 `(src_mod, dst_mod)` 违规边集合校验 tests/arch_budget.json，杜绝“删旧边换新边”。
 """
 from __future__ import annotations
 
-import ast
-from collections import defaultdict, deque
 import json
 import tempfile
 import tomllib
 import unittest
+from collections.abc import Set
 from pathlib import Path
 
-from tests import _repo_scan as SCAN
-from tests.sizes import SmallTest
+from tools.import_graph import Edge, _resolve_import_node, client_import_errors, module_name, scan_context, scan_import_graphs
+from tests.sizes import LargeTest, SmallTest
+from tools.gate_base import base_text, resolve_base
+
+# 推演分层测试从此处导入单条声明解析器，解析逻辑与整图共用。
+__all__ = ["_resolve_import_node", "scan_import_graphs"]
 
 ROOT = Path(__file__).resolve().parent.parent
 BUDGET_PATH = Path(__file__).resolve().parent / "arch_budget.json"
@@ -50,141 +53,14 @@ INFRA_MODS: frozenset[str] = frozenset({
     "labmon.caps",
 })
 
-Edge = tuple[str, str]
 RuleViolations = dict[str, dict[str, set[Edge]]]
-
-
-# config → records → store 仍共用记录和存储入口。worker 子模块会初始化门面，
-# 此处仅检查显式顶层边，实际包初始化由独立进程验证。
-CLIENT_ROOTS = frozenset({
-    "labmon", "labmon.__main__", "labmon.client", "labmon.dist", "labmon.projsync",
-    "labmon.cli_contract", "labmon.cli_format", "labmon.cli_notice", "labmon.project_contract", "labmon.reply_contract",
-})
-SERVER_ONLY = frozenset("labmon." + name for name in (
-    "serve", "http_contract", "http_views", "http_project_views", "api", "collect", "web_assets", "overview", "backup", "deploy", "service", "users", "projects",
-    "workerctl", "queuectl", "waits", "fleet", "fleetops", "fleetview", "fleetboot", "pool", "agent",
-    "platform", "lease", "lan", "probe", "maintenance", "maint", "hostmaint", "announcements",
-    "colabpool", "colab_pool", "link", "diag", "escalate", "hostcheck", "labmon_agent",
-))
-
-
-def is_server_only(mod: str) -> bool:
-    return ".".join(mod.split(".", 2)[:2]) in SERVER_ONLY
-
-
-def client_import_errors(top_edges: set[Edge]) -> list[str]:
-    """多源广度优先遍历，每个越界模块只报一条最短路径。"""
-    graph: dict[str, list[str]] = defaultdict(list)
-    for src, dst in sorted(top_edges):
-        graph[src].append(dst)
-    paths = {root: [root] for root in sorted(CLIENT_ROOTS)}
-    queue = deque(paths)
-    errors = []
-    while queue:
-        src = queue.popleft()
-        for dst in graph[src]:
-            if dst in paths:
-                continue
-            paths[dst] = [*paths[src], dst]
-            if is_server_only(dst):
-                errors.append("客户端顶层导入服务端：" + " → ".join(paths[dst]))
-            queue.append(dst)
-    return errors
 
 
 def _is_remote_mod(mod: str) -> bool:
     return mod in REMOTE_EXACT_MODS or mod.startswith("labmon.worker.")
 
 
-def _rel_to_mod(rel: str) -> str:
-    parts = list(Path(rel).with_suffix("").parts)
-    if parts and parts[-1] == "__init__":
-        parts = parts[:-1]
-    return ".".join(parts)
-
-
-def _resolve_import_node(
-    node: ast.AST,
-    *,
-    pkg_parts: list[str],
-    known_mods: set[str],
-    mod: str,
-) -> set[str]:
-    targets: set[str] = set()
-    if isinstance(node, ast.Import):
-        for alias in node.names:
-            parts = alias.name.split(".")
-            while parts:
-                cand = ".".join(parts)
-                if cand in known_mods:
-                    if cand != mod:
-                        targets.add(cand)
-                    break
-                parts.pop()
-    elif isinstance(node, ast.ImportFrom):
-        if node.level > 0:
-            up = node.level - 1
-            if up > len(pkg_parts):
-                return targets
-            base = pkg_parts[: len(pkg_parts) - up]
-            if node.module:
-                base = base + node.module.split(".")
-            base_mod = ".".join(base)
-        else:
-            base_mod = node.module or ""
-        if not base_mod.startswith("labmon"):
-            return targets
-        for alias in node.names:
-            if alias.name == "*":
-                if base_mod in known_mods and base_mod != mod:
-                    targets.add(base_mod)
-                continue
-            cand = f"{base_mod}.{alias.name}" if base_mod else alias.name
-            if cand in known_mods:
-                if cand != mod:
-                    targets.add(cand)
-            elif base_mod in known_mods and base_mod != mod:
-                targets.add(base_mod)
-    return targets
-
-
-def scan_import_graphs(root: Path = ROOT) -> tuple[set[Edge], set[Edge]]:
-    """扫描 root/labmon 下全部 .py 文件，返回 (top_level_edges, in_function_only_edges)。"""
-    files = SCAN.iter_files(root, "labmon", (".py",))
-    mod_by_rel = {rel: _rel_to_mod(rel) for _p, rel in files}
-    known_mods = set(mod_by_rel.values())
-    top_edges: set[Edge] = set()
-    func_edges: set[Edge] = set()
-
-    for rel, mod in sorted(mod_by_rel.items()):
-        is_pkg = rel.endswith("/__init__.py")
-        pkg_parts = mod.split(".") if is_pkg else mod.split(".")[:-1]
-        tree = SCAN.parse_ast(root, rel)
-        mod_top: set[str] = set()
-        mod_func: set[str] = set()
-
-        def _walk(node: ast.AST, in_func: bool) -> None:
-            # import 是语句，表达式子树内不会再出现导入语句。
-            if isinstance(node, ast.expr):
-                return
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
-                hits = _resolve_import_node(node, pkg_parts=pkg_parts, known_mods=known_mods, mod=mod)
-                (mod_func if in_func else mod_top).update(hits)
-                return
-            next_in_func = in_func or isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            for child in ast.iter_child_nodes(node):
-                _walk(child, next_in_func)
-
-        _walk(tree, False)
-        for dst in mod_top:
-            top_edges.add((mod, dst))
-        for dst in mod_func - mod_top:
-            func_edges.add((mod, dst))
-
-    return top_edges, func_edges
-
-
-def collect_layer_violations(top_edges: set[Edge], func_edges: set[Edge]) -> RuleViolations:
+def collect_layer_violations(top_edges: Set[Edge], func_edges: Set[Edge]) -> RuleViolations:
     """按五条分层规则分别提取 top_level 与 in_function 违规边集合。"""
     rules: RuleViolations = {
         name: {"top_level": set(), "in_function": set()}
@@ -212,7 +88,11 @@ def collect_layer_violations(top_edges: set[Edge], func_edges: set[Edge]) -> Rul
 
 
 def load_budget(path: Path = BUDGET_PATH) -> RuleViolations:
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    return parse_budget(path.read_text(encoding="utf-8"))
+
+
+def parse_budget(text: str) -> RuleViolations:
+    raw = json.loads(text)
     out: RuleViolations = {}
     for rule, scopes in raw["rules"].items():
         out[rule] = {
@@ -236,6 +116,14 @@ def check_arch_budget(actual: RuleViolations, budget: RuleViolations) -> list[st
     return errors
 
 
+class ArchBudgetBaseTest(LargeTest):
+    def test_exact_budget_cannot_expand(self) -> None:
+        base = resolve_base(ROOT)
+        if base:
+            old = parse_budget(base_text(ROOT, base, "tests/arch_budget.json"))
+            self.assertEqual(check_arch_budget(load_budget(), old), [])
+
+
 class ArchRatchetTest(SmallTest):
     """AST 模块分层守卫、防换边棘轮与打包配置一致性测试。"""
 
@@ -254,6 +142,17 @@ class ArchRatchetTest(SmallTest):
         self.assertEqual(actual["remote_to_board"]["in_function"], set())
         self.assertEqual(actual["worker_sub_to_facade"]["top_level"], set())
         self.assertEqual(actual["worker_sub_to_facade"]["in_function"], set())
+
+    def test_temporary_scan_does_not_evict_repository(self) -> None:
+        cached = scan_import_graphs()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.assertEqual(scan_import_graphs(root), (set(), set()))
+            (root / "labmon").mkdir()
+            (root / "labmon/a.py").write_text("import labmon.b", encoding="utf-8")
+            (root / "labmon/b.py").write_text("", encoding="utf-8")
+            self.assertIn(("labmon.a", "labmon.b"), scan_import_graphs(root)[0])
+        self.assertIs(scan_import_graphs(), cached)
 
     def test_budget_blocks_edge_swap(self) -> None:
         """删除一条旧违规边同时新增一条新违规边（总边数不变）必须被精确拦截。"""
@@ -330,8 +229,8 @@ class ArchRatchetTest(SmallTest):
         pyproj = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
         declared_pkgs = set(pyproj["tool"]["setuptools"]["packages"])
         actual_pkgs = {
-            _rel_to_mod(rel)
-            for _p, rel in SCAN.iter_files(ROOT, "labmon", (".py",))
+            module_name(rel)
+            for rel in scan_context().files
             if rel.endswith("/__init__.py")
         }
         missing_pkgs = sorted(actual_pkgs - declared_pkgs)
