@@ -1545,8 +1545,7 @@ def per_host_wait(limit, running_n):
 
 
 def gang_quota_conflict(limit, count):
-    if per_host_full(limit, count - 1):
-        return "同机同清单要齐启 %d 行，超过 per_host=%d" % (count, limit)
+    return "同机同清单要齐启 %d 行，超过 per_host=%d" % (count, limit) if per_host_full(limit, count - 1) else None
 
 
 def parse_job_lines(text):
@@ -2266,8 +2265,7 @@ def idle_gpu_cards(S, allowed=None, *, min_cards=1):
         job = h.get("job") or {}
         if h.get("excl") == "host" or job.get("excl") == "host":
             return []
-        busy_u.update(job.get("gpus") or ())
-        busy_u.update(c.get("uuid") if isinstance(c, dict) else c for c in h.get("cards") or ())
+        busy_u.update(job.get("gpus") or (), (c.get("uuid") if isinstance(c, dict) else c for c in h.get("cards") or ()))
     if "*" in busy_u:
         return []
     return sorted(int(c["i"]) for c in gs if c.get("uuid") not in busy_u and (allowed is None or int(c["i"]) in allowed))
