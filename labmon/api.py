@@ -899,9 +899,6 @@ def _domain_fit(rest: list[str], project: str, who: U.Ident | None) -> dict:
     allowed = {h for hosts in groups.values() for h in hosts}
     live = {h: e.get("status") or {} for h, e in by_host.items()
             if h in allowed and e.get("worker_up") and not (e.get("error") or e.get("stale") or e.get("returned"))}
-    pref = bool(rid) and all((live[h].get("share") or {}).get("pool") == pid
-                             and WP.host_pref_ready(live[h]["share"], live[h].get("caps"))
-                             for pid, hosts in groups.items() for h in hosts if h in live)
     counts = {h: len(P._sched_gpus(st)) for h, st in live.items()}
     for row in queue["rows"]:
         if row["status"] != "pending":
@@ -913,8 +910,7 @@ def _domain_fit(rest: list[str], project: str, who: U.Ident | None) -> dict:
         lines.append(f"{row['name']}  gpus={n}  vram={floor:g} GiB")
 
         def rank(h):
-            return WP.host_fit_rank(counts.get(h, 0), n, pol=live.get(h, {}).get("share"), project=project,
-                                    joint=pref and not hold)
+            return WP.card_fit_rank(counts.get(h, 0), n)
 
         ranked, reasons = [], {}
         for pid, hosts in sorted(groups.items()):

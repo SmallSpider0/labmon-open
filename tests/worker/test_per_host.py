@@ -129,8 +129,8 @@ class QuotaTest(UnitBase, MediumTest):
         self.assertEqual(len(restored["jobs"]), 1)
         self.assertIsNone(self.m.host_ready_wait(restored, x, T, immediate=True))
         self.assertEqual(self.m.host_ready_wait(restored, x, T), (0, 100))
-        self.assertIsNone(b._host_pref_yield(r, x, T, {}))
-        self.assertIsNotNone(b._host_pref_yield(dict(r, q=dict(q, per_host=None)), x, T, {}))
+        self.assertIsNone(b._host_pref_yield(r, x, T))
+        self.assertIsNotNone(b._host_pref_yield(dict(r, q=dict(q, per_host=None)), x, T))
         self.assertEqual(self.m.claim_try(q, "r1", b.host, T)[0], 1)
         restored["jobs"][0]["t1"] = None
         self.assertEqual(self.m.host_ready_wait(restored, x, T), (1, 1))

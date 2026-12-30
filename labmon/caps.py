@@ -20,7 +20,6 @@ from . import config as CF, i18n, storage
 from .worker.amd import has_rocm
 from .worker.pure import FAIR_SCOPE_CAP as FAIR_SCOPE_CAP  # noqa: F401
 from .worker.pure import PER_HOST_CAP as PER_HOST_CAP  # noqa: F401
-from .worker.pure import HOST_PREF_CAP as HOST_PREF_CAP  # noqa: F401
 from .worker.pure import JOINT_CAP as JOINT_CAP  # noqa: F401
 
 SOURCES = ("hosts", "member", "guest", "ephemeral")
@@ -1062,11 +1061,6 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         "联合清单授权",
         "共有池成员可接收清单级授权，另需 worker 声明联合协议",
         lambda c, rt: _check_pool_join(c, rt) if c.pool else (False, _cap_notice("unsup_joint_claim")),
-    ),
-    "pool_host_pref": FeatureSpec(
-        "联合清单选机偏好",
-        "同一登记的消费者均支持时，按项目优先选择执行池",
-        lambda c, rt: FEATURE_NEEDS["joint_claim"].check(c, rt),
     ),
     "pool_fair_scope": FeatureSpec(
         "同盘公平份额互通",

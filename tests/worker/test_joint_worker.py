@@ -718,17 +718,16 @@ class JointWorkerTest(JointWorkers, LargeTest):
         pm[pool]["admin_priority"] = True
         self.push(pm)
 
-    def test_preference_wait_and_scope(self):
+    def test_smaller_host_wait_and_scope(self):
         self.register("one|true # vram=6")
         self.priority()
         a, b = self.a, self.b
-        r = self.prep(b)
-        pol = b.policy()
+        r = self.prep(b, 4)
         peer = self.peer(a, 48)
         b.peer_st = {a.host: peer}
         r["since"] = self.now - 29.99
         def attempt():
-            return b.place(r, b.snapshot({}), launch=lambda *_: None, pol=pol)
+            return b.place(r, b.snapshot({}), launch=lambda *_: None)
         why, blocked = attempt()
         self.assertFalse(blocked)
         self.assertNotIn(a.host, why)
@@ -743,20 +742,14 @@ class JointWorkerTest(JointWorkers, LargeTest):
         r["since"] = self.now - 30
         self.assertIsNone(attempt())
         r["since"] = self.now
-        b.peer_st[a.host] = peer
-        for key, value in (("caps", [c for c in peer["caps"] if c != "hpref1"]),
-                           ("share", {"pool": "A"})):
-            b.peer_st[a.host] = dict(peer, **{key: value})
-            self.assertIsNone(attempt())
-            self.assertTrue(self.m.consumes(b.peer_st[a.host], "domain", "demo", joint=self.q["joint"]))
         for st in (dict(peer, t=self.now - 999), dict(peer, joint_scope={}), self.peer(a, 3),
                    dict(peer, shared_lists=[dict(peer["shared_lists"][0], drain=True)]),
                    dict(peer, overrides=[{"kind": "drain"}]), dict(peer, gate={"on": True})):
             b.peer_st = {a.host: st}
             self.assertIsNone(attempt())
-        normal = self.prep(a, 4)
+        normal = self.prep(a, 2)
         a.peer_st = {b.host: self.peer(b, 48)}
-        self.assertIsNone(a.place(normal, a.snapshot({}), launch=lambda *_: None, pol=a.policy()))
+        self.assertIsNone(a.place(normal, a.snapshot({}), launch=lambda *_: None))
 
     def test_ordinary_reservation_and_spill(self):
         self.register("pair|true # vram=6 gpus=2", pools=["A", "B"])
@@ -777,20 +770,18 @@ class JointWorkerTest(JointWorkers, LargeTest):
             busy(a, dur)
             b.peer_st = {a.host: self.peer(a, 48)}
             b.assign_pool_holds([r], {}, self.now, pol)
-            self.assertEqual((r["wait_pool"], r["no_hold"]), ("A", a.host))
-            blocked = b.place(r, b.snapshot({}), pol=pol)
-            self.assertTrue(blocked)
-            self.assertNotIn(a.host, blocked[0])
-            self.assertFalse(b.excl_hold)
+            self.assertEqual(r["wait_pool"], "B")
+            self.assertIsNotNone(b.place(r, b.snapshot({})))
+            self.assertIn(r["key"], b.excl_hold)
             a.peer_st = {b.host: self.peer(b, 48)}
             a.assign_pool_holds([ar], {}, self.now, a.policy())
-            self.assertEqual(ar["wait_pool"], "A")
-            self.assertIsNotNone(a.place(ar, a.snapshot({}), pol=a.policy()))
-            self.assertIn(ar["key"], a.excl_hold)
+            self.assertEqual((ar["wait_pool"], ar["no_hold"]), ("B", b.host))
+            self.assertIsNotNone(a.place(ar, a.snapshot({})))
+            self.assertFalse(a.excl_hold)
         b.running.clear()
         b.assign_pool_holds([r], {}, self.now, pol)
-        self.assertEqual(r["no_hold"], a.host)
-        self.assertIsNone(b.place(r, b.snapshot({}), pol=pol))
+        self.assertNotIn("no_hold", r)
+        self.assertIsNone(b.place(r, b.snapshot({})))
         self.assertEqual(wait_job_done(b, self.q, "pair"), "0")
         b.finish(r["key"])
         self.assertEqual(json.loads(Path(b.p.usage).read_text())["pool"], "B")
@@ -822,7 +813,6 @@ class JointWorkerTest(JointWorkers, LargeTest):
         for w in (a, b):
             st = self.forecast_status(w, {})
             self.assertIs(st["share"]["admin_prio"], w is a)
-            self.assertIn("hpref1", st["caps"])
             self.assertNotIn("owner_projects", st["share"])
 
         def solve(w, peer):
@@ -833,25 +823,17 @@ class JointWorkerTest(JointWorkers, LargeTest):
             ln, = st["plan"]["lanes"]
             return ln["jobs"][0]["host"]
 
-        self.assertEqual(solve(a, b), b.host)
-        self.assertEqual(solve(b, a), b.host)
-        key = a.plan_key
-        path = Path(b.p.status)
-        current = json.loads(path.read_text())
-        state.save_json(path, dict(current, caps=[c for c in current["caps"] if c != "hpref1"]))
         self.assertEqual(solve(a, b), a.host)
-        self.assertNotEqual(a.plan_key, key)
-        state.save_json(path, current)
-        self.assertEqual(solve(a, b), b.host)
+        self.assertEqual(solve(b, a), a.host)
         self.push()
         self.forecast_status(a, {})
         self.assertEqual(solve(b, a), a.host)
 
-    def test_joint_fit_list_follows_policy(self):
+    def test_joint_fit_list_ignores_priority(self):
         import io
         from contextlib import redirect_stdout
         self.register("one|true # vram=6 est_min=5", pools=["A", "B"])
-        for pool, target in (("A", self.b), ("B", self.a)):
+        for pool in ("A", "B"):
             self.priority(pool)
             for w in (self.a, self.b):
                 self.peer(w, 48)
@@ -860,10 +842,10 @@ class JointWorkerTest(JointWorkers, LargeTest):
                 rc = self.m.fit_list(self.a.p, str(self.root), self.path.name, "demo", [self.a.host, self.b.host])
             self.assertEqual(rc, 0, out.getvalue())
             groups = out.getvalue().split("== ")
-            self.assertIn("one ←", next(g for g in groups if g.startswith(target.host)))
+            self.assertIn("one ←", next(g for g in groups if g.startswith(self.a.host)))
             self.assertIn("不用拆清单", out.getvalue())
 
-    def test_only_priority_fits_and_admin_yields_in_reverse(self):
+    def test_only_one_host_fits_and_equal_capacity_does_not_yield(self):
         self.register("pair|true # gpus=2 vram=6", pools=["A", "B"])
         self.priority()
         a, b = self.a, self.b
@@ -877,7 +859,7 @@ class JointWorkerTest(JointWorkers, LargeTest):
         b._add_running(running_entry("busy", "other", [b.info["gpus"][0]["uuid"]], t0=self.now), new=True)
         b.assign_pool_holds([req], {}, self.now, b.policy())
         self.assertEqual(req["wait_pool"], "B")
-        self.assertIsNotNone(b.place(req, b.snapshot({}), pol=b.policy()))
+        self.assertIsNotNone(b.place(req, b.snapshot({})))
         self.assertIn(req["key"], b.excl_hold)
         b.running.clear()
         b.excl_hold.clear()
@@ -885,54 +867,24 @@ class JointWorkerTest(JointWorkers, LargeTest):
         st = self.peer(b, 48)
         st["share"]["owner_projects"] = ["demo"]
         a.peer_st = {b.host: st}
-        self.assertIsNotNone(a.place(ar, a.snapshot({}), pol=a.policy(), launch=lambda *_: self.fail()))
+        self.assertIsNone(a.place(ar, a.snapshot({}), launch=lambda *_: None))
         a.gate = True
-        self.assertIn("内存", a.place(ar, a.snapshot({}), pol=a.policy())[0])
+        self.assertIn("内存", a.place(ar, a.snapshot({}))[0])
 
-    def test_cpu_yield_and_unique_claim_after_wait(self):
+    def test_cpu_unique_claim(self):
         self.register("one|true # gpus=0", pools=["A", "B"])
         self.priority()
-        b = self.b
-        req = self.prep(b)
-        b.peer_st = {self.a.host: self.peer(self.a, 48)}
-        self.assertIsNone(b._host_pref_yield(req, dict(b.as_job(req), hold=True), self.now, b.policy()))
-        self.assertIsNotNone(b.place(req, b.snapshot({}), pol=b.policy(), launch=lambda *_: self.fail()))
-        self.assertFalse(self.m.read_current(self.q["state"]))
         hits = self.race("one", "one")
         self.assertEqual(sum(bool(att) for att, _, _ in hits), 1)
         self.assertEqual(len(self.m.read_current(self.q["state"])), 1)
 
-    def test_tick_grace_expires(self):
+    def test_cpu_starts_without_grace(self):
         self.register("cpu|true # gpus=0", pools=["A", "B"])
         self.priority()
         self.peer(self.a, 48)
         b = self.b
         b.tick(b.registry(), True)
-        self.assertFalse(b.running)
-        self.hosts.advance(30)
-        b.tick(b.registry(), False)
         self.assertEqual(wait_job_done(b, self.q, "cpu"), "0")
         b.finish(self.q["key"])
         rec = json.loads(Path(b.p.usage).read_text())
         self.assertEqual((rec["pool"], rec["attempt"]), ("B", 1))
-
-    def test_tick_grace_until_stopped(self):
-        self.register("cpu|true # gpus=0", pools=["A", "B"])
-        self.priority()
-        a, b = self.a, self.b
-        self.peer(a, 48)
-        b.tick(b.registry(), True)
-        self.assertFalse(b.running)
-        row, = json.loads(Path(b.p.status).read_text())["waiting"]
-        self.assertIn("首选池", row["why"])
-        self.assertNotIn(a.host, row["why"])
-        self.hosts.advance(20)
-        b.tick(b.registry(), False)
-        again, = json.loads(Path(b.p.status).read_text())["waiting"]
-        self.assertEqual(row["since"], again["since"])
-        Path(a.p.stopped).touch()
-        b.peers(self.hosts.now(), every=0)
-        b.tick(b.registry(), False)
-        self.assertEqual(wait_job_done(b, self.q, "cpu"), "0")
-        b.finish(self.q["key"])
-        self.assertEqual(len(Path(b.p.usage).read_text().splitlines()), 1)

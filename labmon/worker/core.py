@@ -2692,22 +2692,18 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         pol = dict(st, pool=q.get("_hosts", {}).get(host), own=owner)
         return _RT.guard(pol, dict(r), _S.hist_index(self.hist, self.hist_resets, dur=True).admit)
 
-    def _host_pref_yield(self, r, x, now, pol, peer_snaps=None):
+    def _host_pref_yield(self, r, x, now, peer_snaps=None):
         """仅为当前能接单的更优主机短暂让步。到期继续按本机资源放行。"""
         q = r.get("q") if r.get("kind") == "queue" else None
         if not q or not q.get("shared") or x.get("hold"):
             return None
         if r.get("since") is not None and now - r["since"] >= _P.ANTI_FRAG_WAIT_S:
             return None
-        joint = r.get("_host_pref")
-        if joint is None:
-            joint = self.host_pref_enabled(q, pol, now)
         need = int(x.get("ngpu") or 0)
-        whole = x.get("excl") == "host"
-        if not joint and (not need or whole):
+        if not need or x.get("excl") == "host":
             return None
         project = q["project"]
-        local = _P.host_fit_rank(len(self.info.get("gpus") or ()), need, pol=pol, project=project, joint=joint)
+        local = _P.card_fit_rank(len(self.info.get("gpus") or ()), need)
         list_pk = _P.list_key(q.get("root"), q.get("jobs"))
         if peer_snaps is None:
             peer_snaps = {}
@@ -2718,8 +2714,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if not room:
                 continue
             ng = room.get("ng") or len(room.get("cards") or ())
-            rank = _P.host_fit_rank(ng, need, pol=st.get("share"), project=project, joint=joint)
-            if rank[1][0] or rank >= local or (whole and rank[0] == local[0]):
+            rank = _P.card_fit_rank(ng, need)
+            if rank[0] or rank >= local:
                 continue
             if _P.per_host_full(q.get("per_host"), q.get("_claimed_by", {}).get(h, 0)):
                 continue
@@ -2733,8 +2729,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 peer_snaps[h] = (pt, _FC.room_run_snap(st, pt))
             probe = dict(x, lane=q["key"], per_host=q.get("per_host"), list_id=list_pk)
             if _FC.host_ready_wait(peer_snaps[h][1], probe, pt, immediate=True) == (0, 0.0):
-                target = "首选池" if rank[0] < local[0] else "池内少卡机"
-                return "%s此刻可接单，等待认领，满 %d 秒后本机接手" % (target, _P.ANTI_FRAG_WAIT_S)
+                return "少卡机此刻可接单，等待认领，满 %d 秒后本机接手" % _P.ANTI_FRAG_WAIT_S
         return None
 
     def _quota_wait(self, r):
@@ -2748,7 +2743,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         _S.release_quota_holds(r, dict(holds=self.excl_hold, gholds=self.gang_hold))
         return _P.per_host_wait(q["per_host"], n)
 
-    def place(self, r, S, launch=None, *, pol=None, peer_snaps=None):
+    def place(self, r, S, launch=None, *, peer_snaps=None):
         """真放行：按快照 S 调准入核心 place；能放就放（launch）并返回 None，否则返回 (等待原因, 是否卡在资源上)。
         核心之外只有真放行要做的：缺本地文件（miss）、在看资源前拷本地依赖与内存闸门（pre），以及并行清单加行的门槛（par_gate，#147：只缩小能用的卡、不加就写原因）。原因代码（快照的 code）记进 r["code"]，
         note_waits 据此算一直因 CPU 被挡了多久。"""
@@ -2784,7 +2779,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             return None
 
         # 选机让步必须在触发 stage_bg 拷依赖与修改 S["holds"] 之前无副作用探测并裁决，防白拷本地盘或误删预约（#889）
-        pref_why = self._host_pref_yield(r, x, now_t, pol, peer_snaps)
+        pref_why = self._host_pref_yield(r, x, now_t, peer_snaps)
         if pref_why:
             cards_probe, _, _ = _S.evaluate_candidate(x, S, now_t, lambda: pre(dry=True), probe=True)
             if cards_probe is not None:
@@ -2822,10 +2817,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
     def assign_pool_holds(self, admit_reqs, limits, now, pol):
         """共有算力池/域多机单点预约排空（#798，参考 Slurm 单节点排空预约 + 回填）：
         对可能触发 excl_hold 或 barrier 的共享清单请求，基于本机实时在跑快照与全池健康 peer 的 shared_room
-        普通联合任务优先在常规池内选预约点。由 pool_reservation 在候选中选一台承接排空，
+        由 pool_reservation 在候选中选一台承接排空，
         其余 M-1 台标记 r["no_hold"] = holder（不留卡、不成屏障、不闪停保活，但若此刻直接放得下仍照常抢跑）。
         被选主机失去资格时重选。返回同行容量快照，供本轮选机复用。"""
-        joint, cands_reqs, prefs = {}, [], {}
+        joint, cands_reqs = {}, []
         self._joint_reqs = []
         for r in admit_reqs:
             q = r.get("q") or {}
@@ -2833,9 +2828,6 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if r.get("kind") != "queue" or not q.get("shared") or (quota and not q.get("joint")):
                 continue
             if q.get("joint"):
-                if q["key"] not in prefs:
-                    prefs[q["key"]] = self.host_pref_enabled(q, pol, now)
-                r["_host_pref"] = prefs[q["key"]]
                 if not _S._is_gpu_req(r):
                     continue
                 r.pop("no_hold", None)
@@ -2909,8 +2901,6 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     cands[h] = w_h
                 if pk_pair and (pk_pair[0], pk_pair[1]) in peer_holds_map[h]:
                     cur_holders.append(h)
-            if r.get("_host_pref"):
-                cands = _S.reservation_hosts(cands, proj, lambda h: pol if h == self.host else self.peer_st[h]["share"])
             holder, wait = _S.pool_reservation(cands, cur_holders)
             if q.get("joint"):
                 joint[q["key"]][0][r["name"]] = (cands, holder)
@@ -2993,7 +2983,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             S = self.snapshot(limits, gpus, apps, reclaim_ka=True)
             if _S.job_ngpu(r) == 0:
                 S["gpu_cpu_dyn"] = _S.gpu_dyn_reserve(S, rest_box[0], now, lambda q, sp: self._gpu_probe_spec(q, sp, now))
-            return self.place(r, S, pol=pol, peer_snaps=peer_snaps)
+            return self.place(r, S, peer_snaps=peer_snaps)
 
         self._tick_ka_buf = (gpus, apps)
         try:

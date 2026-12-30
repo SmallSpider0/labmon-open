@@ -41,7 +41,7 @@ Check first. Reuse one project per topic across runs, ablations and sweeps. Neve
 
 1. Run `labmon host list [--project <id>]` (alias `labmon hosts`). Respect project scope, recheck after `page:compute:` and apply tags below. SCM “Lease until” means periodic renewal (default 7 days). Container and local disk reset; Shared Drive persists. Restore with `needs=`.
 2. Read [lists.md](lists.md) before writing scripts. Check roots and `$LABMON_SHARED`. Shared lists require `needs=` or rebuild guards for local dependencies. Pin unique files to one host.
-   - 优先复用清单。新建用 `labmon queue new pool <list>`，跨盘用 `pool:<id>` 选盘。同盘有权池自动联合，指定子集用 `domain --pools A,B`。普通项目先用常规池，管理员项目先用优先池，忙时互补。核对 `gpus`/`vram`，`gpus=N` 限单机。先跑 `labmon worker fit … --list`，再用 `labmon queue par` 给足独立批并发上限，不拆清单、不轮询搬任务。CPU 汇总与训练同清单。
+   - 优先复用清单。新建用 `labmon queue new pool <list>`，跨盘用 `pool:<id>` 选盘。同盘有权池自动联合，指定子集用 `domain --pools A,B`。核对 `gpus`/`vram`，`gpus=N` 限单机。先跑 `labmon worker fit … --list`，再用 `labmon queue par` 给足独立批并发上限，不拆清单、不轮询搬任务。CPU 汇总与训练同清单。
    - Order across workers via `after=`/`afterany=` (push instances may be upstream); use `gang=group:count` for multi-host DDP.
    - 限时池按人跨项目核对脚本。`est_min=` 没把握就保守估高。如实打 `PROGRESS k/N`，先在不限时池跑出实证最快。联合清单[自动接单](lists.md#共有池单格时长)，勿重投。扩池先跑 `labmon pool expand --preview`。
 3. Tar-sync code, then `labmon queue new / add / rm / par / retry`. See [queue move and worker add](lists.md#advanced-and-appendix).

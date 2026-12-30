@@ -62,11 +62,6 @@ const LABMON_WEB_META = {
       "label": "联合清单授权"
     },
     {
-      "desc": "同一登记的消费者均支持时，按项目优先选择执行池",
-      "k": "pool_host_pref",
-      "label": "联合清单选机偏好"
-    },
-    {
       "desc": "共有池成员可互通公平用量，另需组内在用 worker 均声明互通协议",
       "k": "pool_fair_scope",
       "label": "同盘公平份额互通"

@@ -1476,7 +1476,7 @@
   "pool_drw_pri_lbl": "管理员调度",
   "pool_drw_pri_fair": "公平份额（默认）",
   "pool_drw_pri_on": "管理员非抢占优先",
-  "pool_drw_pri_hint": "管理员项目优先使用本池，普通联合任务先用常规池。首选池忙时可由其他池接单，不打断在跑任务。",
+  "pool_drw_pri_hint": "本池有空卡时优先放行管理员项目，不打断在跑任务。",
   "pool_drw_pri_mem_intro": "勾选普通用户成员后可在行尾调整本池权重（省略或 ×1 为均分，仅按普通成员权重归一化到 100%）。",
   "pool_drw_share_lbl": "公平份额记账",
   "pool_drw_share_ind": "独立记账",

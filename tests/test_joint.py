@@ -1829,12 +1829,8 @@ class JointCommitTest(JointBase, LargeTest):
             ST.save_json(ST.state_dir() / "snapshot.json", snap)
             result = api.worker("fit", "domain", [str(self.root), path.name], project="demo", lst=True)
             return list(result["rows"][0]["fit"])
-        self.assertEqual(order(), ["B", "A"])
         first = snap["hosts"][0]["status"]
-        caps = first["caps"]
-        first["caps"] = [c for c in caps if c != WP.HOST_PREF_CAP]
         self.assertEqual(order(), ["A", "B"])
-        first["caps"] = caps
         first["share"]["owner_projects"] = ["demo"]
         self.assertEqual(order(), ["A", "B"])
         first["info"]["gpus"][0]["total"] = 1024
