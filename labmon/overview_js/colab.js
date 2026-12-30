@@ -434,10 +434,42 @@ const COLAB_GRAB_STATUS = {
 const COLAB_GRAB_TERM = new Set(["done", "cancelled", "failed", "expired"]);
 const COLAB_GRAB_NOCANCEL = new Set(["submitting", "running", "handoff", "needs_reconcile", "cleanup_failed"]);
 
+const COLAB_TRIP_KIND_KEY = {
+  auth: "colab.trip_kind_auth",
+  account_disabled: "colab.trip_kind_account_disabled",
+  forbidden: "colab.trip_kind_forbidden",
+  config: "colab.trip_kind_config",
+  ineligible_400: "colab.trip_kind_ineligible_400",
+};
+
+/** 唯一提取抢卡任务原始说明（硬故障/暂停时优先透出结构化 trip_kind）。 @param {any} task @param {any} reasonMeta */
+function colabGrabTaskNoteRaw(task, reasonMeta) {
+  const tripTxt = colabGrabTripKindText(task);
+  const raw = task?.last_err || task?.last_note || task?.reason || (reasonMeta ? reasonMeta.note : "");
+  if ((task?.status === "tripped" || task?.status === "paused") && tripTxt) {
+    return task.last_err && task.last_err !== tripTxt ? `${tripTxt} · ${task.last_err}` : tripTxt;
+  }
+  return raw;
+}
+
+/** 唯一判定抢卡任务是否处于免人工自动探针退避阶梯。 @param {any} task */
+function colabGrabIsAutoBackoff(task) {
+  return task?.status === "waiting" && Number(task?.backoff_stage || 0) > 0;
+}
+
+/** 唯一提取抢卡硬故障/暂停原因文案（优先认结构化 trip_kind）。 @param {any} task */
+function colabGrabTripKindText(task) {
+  const k = String(task?.trip_kind || "");
+  return Object.prototype.hasOwnProperty.call(COLAB_TRIP_KIND_KEY, k) ? t(COLAB_TRIP_KIND_KEY[k]) : "";
+}
+
 /** @param {string} st @param {any} [task] */
 function colabGrabStatusMeta(st, task = null) {
   if (st === "needs_reconcile" && task?.reconciling_quiet) {
     return {label: t("colab.grab_st_reconciling_quiet"), cls: "b-mute"};
+  }
+  if (st === "waiting" && colabGrabIsAutoBackoff(task)) {
+    return {label: t("colab.grab_st_auto_backoff"), cls: "b-warn"};
   }
   const hit = COLAB_GRAB_STATUS[String(st || "")];
   return hit ? {label: t(hit.key), cls: hit.cls} : {label: String(st || t("colab.share_unknown_badge")), cls: "b-mute"};
@@ -1235,6 +1267,7 @@ function colabGrabNextInfo(gp, now, pool = null) {
   const tierCool = gp.tier_cool && typeof gp.tier_cool === "object" ? gp.tier_cool : {};
   const ineligSet = _colabIneligibleSet(gp.ineligible_tiers);
   const waitingTasks = tasks.filter(t => t && t.status === "waiting");
+  if (tasks.length && !waitingTasks.length) return null;
   const coolVals = Object.entries(tierCool)
     .filter(([tk, v]) => !ineligSet.has(tk) && typeof v === "number" && Number.isFinite(v) && v > now)
     .map(([, v]) => v);
@@ -1471,10 +1504,13 @@ function colabTierKeyLabel(k) {
 
 function colabGrabAttTitle(att) {
   if (!att) return "";
+  const partial = !!(att.waiting_count > 0 && (att.tripped || att.paused));
+  if (att.frozen) return t("colab.gp_att_frozen");
+  if (partial && att.needs_reconcile) return t("colab.gp_att_partial_rec");
+  if (partial) return t("colab.gp_att_partial");
   if (att.tripped && att.needs_reconcile) return t("colab.gp_att_trip_rec");
   if (att.tripped) return t("colab.gp_att_tripped");
   if (att.needs_reconcile) return t("colab.gp_att_reconcile");
-  if (att.frozen) return t("colab.gp_att_frozen");
   if (att.paused_only) return t("colab.gp_att_paused");
   return att.title || "";
 }
@@ -2128,7 +2164,8 @@ function colabManualAdoptBtnHtml(pid, s, sm, canAct = false) {
   const stopping = colabManualIsStopping(pid, s);
   const mismatch = s.queue_match === false;
   const disp = colabManualDisplay(s);
-  const disReason = busy ? "" : (stopping ? t("colab.manual_stopping_tip") : (sm?.blocked ? (sm.title || t("colab.rack_adopt_paused_tip")) : disp.unavail));
+  const missingIdent = s.hasIdent === false;
+  const disReason = busy ? "" : (stopping ? t("colab.manual_stopping_tip") : (sm?.blocked ? (sm.title || t("colab.rack_adopt_paused_tip")) : (disp.unavail || (missingIdent ? t("colab.rack_adopt_missing_tip") : ""))));
   const disAttr = busy ? " disabled" : (disReason ? ` disabled ${tip(disReason)}` : "");
   const btnCls = mismatch ? "btn mini-btn" : "btn mini-btn pri";
   const mismatchTitle = !busy && !disReason && mismatch ? ` title="${esc(t("colab.manual_adopt_mismatch_tip"))}"` : "";
@@ -2205,6 +2242,9 @@ function colabManualRowsHtml(src, pid, sm, canOwnerAct = false, isOwner = !!src?
   const rows = list.map(s => {
     const key = colabManualKey(pid, s);
     const disp = colabManualDisplay(s, showShort);
+    const descTxt = disp.unavail
+      || (s.adoptable && !isOwner && !canOwnerAct ? t("colab.rack_adopt_owner_only") : "")
+      || (s.adoptable && isOwner && s.hasIdent === false ? t("colab.rack_adopt_missing_tip") : "");
     const asking = canOwnerAct && s.stoppable === true && !colabManualIsStopping(pid, s) && !COLAB_ADOPTING[key] && COLAB_MANUAL_STOP_ASK === key;
     const stopBtn = colabManualStopBtnHtml(pid, s, canOwnerAct);
     const adoptBtn = asking ? "" : colabManualAdoptBtnHtml(pid, s, sm, canOwnerAct);
@@ -2220,7 +2260,7 @@ function colabManualRowsHtml(src, pid, sm, canOwnerAct = false, isOwner = !!src?
     return `<div class="colab-manual-row" data-colab-manual-src="${esc(s.source)}">
       <div class="colab-manual-info">
         <div class="colab-manual-hd"><span class="badge b-mute tag-sm"${badgeAttr}>${esc(disp.badge)}</span><b class="colab-manual-nm"${nmShortAttr} title="${esc(disp.tipTitle)}">${esc(disp.title)}</b><span class="prc-sp num">${esc(disp.specTxt)}</span>${shortTagHtml}${mismatchHtml}</div>
-        ${disp.unavail ? `<div class="sm mut colab-manual-desc">${esc(disp.unavail)}</div>` : ""}
+        ${descTxt ? `<div class="sm mut colab-manual-desc">${esc(descTxt)}</div>` : ""}
       </div>
       ${actsHtml ? `<div class="colab-manual-act">${actsHtml}</div>` : ""}
     </div>`;
@@ -5421,13 +5461,27 @@ function colabGrabProgressSec(p, now) {
     const attMsg = colabFriendlyErr(att.msg, t(isOwner ? "colab.gp_fallback_tip" : "colab.gp_fallback_tip_mem"));
     return `<div class="lanbar${att.tripped ? " bad" : ""} colab-att-bar"><b>${esc(colabGrabAttTitle(att))}</b><span>${esc(attMsg)}</span><span class="sp"></span>${attBtn}</div>`;
   }
+  const activeTasks = Array.isArray(gp.tasks) ? gp.tasks : [];
+  const partialAtt = !!(att && att.waiting_count > 0 && (att.tripped || att.paused));
+  const tripCount = Number(att?.tripped_count ?? (att?.tripped ? activeTasks.filter(x => x?.status === "tripped").length : 0));
+  const hasAutoBackoff = activeTasks.some(colabGrabIsAutoBackoff);
+  const allAutoBackoff = activeTasks.length > 0 && activeTasks.every(colabGrabIsAutoBackoff);
   const canWriteGrab = isOwner && !isObs && LIVE && ME?.write !== false;
   const busy = !!COLAB_GRAB_BUSY[p.pool_id];
-  const nextInfo = colabGrabNextInfo(gp, now, p);
+  const rawNextInfo = att?.account_blocked ? null : colabGrabNextInfo(gp, now, p);
+  const nextInfo = rawNextInfo && partialAtt && ["wait", "tier", "rl", "probe"].includes(rawNextInfo.kind)
+    ? {
+        ...rawNextInfo,
+        label: t("colab.cd_lbl_other_retry"),
+        text: rawNextInfo.targetAt != null
+          ? colabGrabCountdownText(t("colab.cd_lbl_other_retry"), rawNextInfo.targetAt, now, rawNextInfo.kind)
+          : rawNextInfo.text,
+      }
+    : rawNextInfo;
   const hasAtt = !!(att && !att.paused_only) || gp.lease_frozen || gp.has_reconcile_attention;
-  const hasSessionCap = (gp.tasks || []).some(t => t && t.last_reason === "session_cap");
-  const hasTaskAtt = (gp.tasks || []).some(colabGrabTaskNeedsAttention);
-  const hasWarn = hasAtt || inRateLimit || hasSessionCap || hasTaskAtt;
+  const hasSessionCap = activeTasks.some(t => t && t.last_reason === "session_cap");
+  const hasTaskAtt = activeTasks.some(colabGrabTaskNeedsAttention);
+  const hasWarn = hasAtt || inRateLimit || hasSessionCap || hasTaskAtt || hasAutoBackoff;
   const titleTxt = colabGrabAttTitle(att) || (
     gp.lease_frozen ? t("colab.supply_lease_frozen_title")
       : gp.has_reconcile_attention ? t("colab.gp_title_reconcile")
@@ -5435,15 +5489,17 @@ function colabGrabProgressSec(p, now) {
       : (inRateLimit ? t("colab.gp_title_rl") : t("colab.gp_title_default"))
   );
   const badgeCls = att?.tripped || gp.lease_frozen || gp.has_reconcile_attention || hasTaskAtt
-    ? "b-bad" : (inRateLimit || hasSessionCap ? "b-warn" : (gp.has_reconcile_block ? "b-mute" : "b-acc"));
+    ? "b-bad" : (inRateLimit || hasSessionCap || hasAutoBackoff ? "b-warn" : (gp.has_reconcile_block ? "b-mute" : "b-acc"));
   const badgeTxt = gp.lease_frozen ? t("colab.supply_lease_frozen_lbl")
-    : att?.tripped ? t("colab.gp_badge_recover")
+    : (att?.tripped && partialAtt && tripCount > 0)
+      ? t(isOwner ? "colab.gp_badge_pending_owner" : "colab.gp_badge_pending_mem", {n: tripCount})
+    : att?.tripped ? t(isOwner ? "colab.gp_badge_recover" : "colab.gp_badge_await_owner")
     : (gp.has_reconcile_attention || att?.needs_reconcile) ? t("colab.grab_st_reconcile_lbl")
     : gp.has_reconcile_block ? t("colab.supply_reconciling_badge")
     : inRateLimit ? t("colab.cd_lbl_rl")
-    : (hasSessionCap ? t("colab.grab_rsn_session_cap") : t("colab.gp_badge_active", {n: gp.tasks.length || 1}));
+    : (hasSessionCap ? t("colab.grab_rsn_session_cap")
+      : (allAutoBackoff ? t("colab.grab_st_auto_backoff") : t("colab.gp_badge_active", {n: activeTasks.length || 1})));
   const poolEffTxt = colabGrabTargetsText(_colabEffectiveTargets(gp.targets, gp.ineligible_tiers));
-  const activeTasks = Array.isArray(gp.tasks) ? gp.tasks : [];
   let headTargetTxt = t("colab.gp_pool_default_targets", {targets: poolEffTxt});
   let headTargetTip = t("colab.gp_pool_default_targets_tip");
   if (activeTasks.length) {
@@ -5495,10 +5551,10 @@ function colabGrabProgressSec(p, now) {
       : "";
     const tTargets = _colabTaskTargetsText(task, gp.targets, gp.ineligible_tiers, {useMatched: true});
     const tryTxt = task.try_count > 0 ? t("colab.gp_try_n", {n: task.try_count}) : t("colab.gp_try_0");
-    const errRaw = task.last_err || task.last_note || (reasonMeta ? reasonMeta.note : "");
+    const errRaw = colabGrabTaskNoteRaw(task, reasonMeta);
     const noteTxt = colabFriendlyErr(errRaw, "");
     const retryTxt = task.next_retry_at && task.next_retry_at > now
-      ? t("colab.gp_next_retry", {ts: tsHM(task.next_retry_at)})
+      ? t(colabGrabIsAutoBackoff(task) ? "colab.gp_auto_retry_at" : "colab.gp_next_retry", {ts: tsHM(task.next_retry_at)})
       : "";
     const actsHtml = colabGrabActionBtns(p.pool_id, task, actCtx, "card");
     const titleItem = task.project && task.job_name ? `${task.project} / ${task.job_name}` : (task.job_name || task.id);
@@ -8193,25 +8249,29 @@ function colabGrabDrawer(pid) {
     ? d.grab_progress.tasks
     : (Array.isArray(pSnap?.grab_progress?.tasks) ? pSnap.grab_progress.tasks : []);
   const rows = tasks.length ? tasks.map(task => {
-    const stMeta = colabGrabStatusMeta(task.status, task);
-    const reasonMeta = colabGrabReasonMeta(task.last_reason);
-    const reasonTag = reasonMeta && task.last_reason === "session_cap"
+    const gpTask = gpTasks.find(x => x && x.id === task.id) || null;
+    const taskMeta = gpTask ? {...gpTask, ...task, backoff_stage: task.backoff_stage ?? gpTask.backoff_stage, trip_kind: task.trip_kind ?? gpTask.trip_kind} : task;
+    const stMeta = colabGrabStatusMeta(taskMeta.status, taskMeta);
+    const reasonMeta = colabGrabReasonMeta(taskMeta.last_reason);
+    const reasonTag = reasonMeta && taskMeta.last_reason === "session_cap"
       ? `<span class="badge ${reasonMeta.cls} tag-sm">${esc(reasonMeta.label)}</span>`
       : "";
-    const matchMeta = _colabGrabTaskMatchMeta(task, gpTasks);
+    const matchMeta = _colabGrabTaskMatchMeta(taskMeta, gpTasks);
     const matchTagHtml = _colabManualMatchTagHtml(matchMeta.accel, matchMeta.shortCode, isOwner);
-    const att = colabGrabTaskNeedsAttention(task);
-    const acts = colabGrabActionBtns(pid, task, actCtx, "drawer");
-    const noteTxt = colabFriendlyErr(task.last_err || task.last_note || task.reason || (reasonMeta ? reasonMeta.note : ""), "");
-    const tryN = Math.max(Number(task.try_count || 0), Number(task.err_count || 0) + (task.attempt ? 1 : 0));
+    const att = colabGrabTaskNeedsAttention(taskMeta);
+    const acts = colabGrabActionBtns(pid, taskMeta, actCtx, "drawer");
+    const noteTxt = colabFriendlyErr(colabGrabTaskNoteRaw(taskMeta, reasonMeta), "");
+    const tryN = Math.max(Number(taskMeta.try_count || 0), Number(taskMeta.err_count || 0) + (taskMeta.attempt ? 1 : 0));
     const drawerInelig = d?.ineligible_tiers || d?.grab?.ineligible_tiers || pSnap?.grab_progress?.ineligible_tiers;
     const metaBits = [
-      _colabTaskTargetsText(task, d?.targets || pSnap?.grab_progress?.targets, drawerInelig, {useMatched: true}),
+      _colabTaskTargetsText(taskMeta, d?.targets || pSnap?.grab_progress?.targets, drawerInelig, {useMatched: true}),
       tryN > 0 ? t("colab.gp_try_n", {n: tryN}) : t("colab.gd_try_none"),
-      task.next_retry_at && Number(task.next_retry_at) > now ? t("colab.gp_next_retry", {ts: tsHM(Number(task.next_retry_at))}) : "",
+      taskMeta.next_retry_at && Number(taskMeta.next_retry_at) > now
+        ? t(colabGrabIsAutoBackoff(taskMeta) ? "colab.gp_auto_retry_at" : "colab.gp_next_retry", {ts: tsHM(Number(taskMeta.next_retry_at))})
+        : "",
     ].filter(Boolean).join(" · ");
     return `<div class="grab-card${att ? " grab-att" : ""}">
-      <div class="chd wrap"><b>${esc(task.job_name || task.accel || task.id)}</b><span class="badge ${stMeta.cls}">${esc(stMeta.label)}</span>${reasonTag}${matchTagHtml}<span class="sp"></span>${acts}</div>
+      <div class="chd wrap"><b>${esc(taskMeta.job_name || taskMeta.accel || taskMeta.id)}</b><span class="badge ${stMeta.cls}">${esc(stMeta.label)}</span>${reasonTag}${matchTagHtml}<span class="sp"></span>${acts}</div>
       <div class="sm mut num" style="margin-top:3px">${esc(metaBits)}</div>
       ${noteTxt ? `<div class="sm mut" style="margin-top:4px">${esc(noteTxt)}</div>` : ""}
     </div>`;
@@ -8480,7 +8540,7 @@ async function colabPoolAct(act, d = {}) {
           : (x.source !== "web" && (x.session_name === sname || x.name === sname) && (!ep || !x.endpoint || x.endpoint === ep)))
         : null;
       const adoptKey = matched ? colabManualKey(pid, matched) : colabManualKey(pid, item);
-      if (matched && (!matched.adoptable || matched.stop_pending)) return;
+      if (matched && (!matched.adoptable || matched.hasIdent === false || matched.stop_pending)) return;
       if (COLAB_ADOPTING[adoptKey] || COLAB_MANUAL_STOPPING[adoptKey]) return;
       if (COLAB_MANUAL_STOP_ASK === adoptKey) COLAB_MANUAL_STOP_ASK = null;
       const dispName = isWeb ? colabManualDisplay(item).title : sname;

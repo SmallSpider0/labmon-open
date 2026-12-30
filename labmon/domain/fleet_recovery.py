@@ -10,6 +10,14 @@ from .fleet_lifecycle import _opt_ts, _is_submit_hard_tripped, _is_unresolved_su
 
 RECOVER_RETRY_DELAYS_S = (120, 300, 600)                # 提交前瞬态错误有限次退避：2m → 5m → 10m（#1096）
 RECOVER_FALLBACK_S = 180
+MAX_ERR_STREAK = 3
+
+
+def advance_error_streak(task: dict[str, Any], count_error: bool = True) -> int:
+    """已确认失败才计数，档位冷却和池级限流另行排期。"""
+    cnt = int(task.get("err_count") or 0) + (1 if count_error else 0)
+    task["err_count"] = cnt
+    return cnt
 
 DownInfo = tuple[bool, int, float | None]
 Candidate = tuple[tuple[float, int, float], float, dict, bool, bool]

@@ -11,6 +11,7 @@ from .. import lease as LS
 from .. import store as DB
 from ..state import load_json
 
+from .grab_policy import record_retry
 from .schedule import fresh_worker_status, fits_lifetime, _shortest_jobs, _QueueRound, refine_adopted_birth, session_born_at
 from .attempts import (
     _queue_plan_in_conn, record_stage,
@@ -957,6 +958,7 @@ def _restore_waiting(conn, pid, task, grab, att, ts) -> bool:
         _clear_create_conflict(task, att)
         att["reconciled_at"] = ts
         att["reconcile_found"] = False
+    record_retry(task, ts)
     return tier_cooled
 
 
@@ -1149,6 +1151,8 @@ def _converge_allocated_session_in_tx(
     ts = round(now)
     sname = str(card["session_name"])
     reset_web_guide(grab, now)
+    task.update(err_count=0, last_err=None, next_retry_at=None)
+    grab["error_streak"] = 0
     # 直接回执与对账发现走同一入口，先确认探测成功再按新上限签租，并清理对应档位瞬态失败计数。
     attempt = task.get("attempt") or {}
     if card.get("accel"):
@@ -1189,8 +1193,7 @@ def _converge_allocated_session_in_tx(
         bound = _reserve_warm_card_launch_in_tx(conn, pid, card, selected, grab, now, exclude_task_ids={tid}, fresh=True)
         if bound.get("bound"):
             reassigned = selected["job_id"] != orig_jid
-            task.update(status="done", done_at=ts, updated_at=ts, rev=int(task.get("rev") or 0) + 1,
-                        err_count=0, last_err=None)
+            task.update(status="done", done_at=ts, updated_at=ts, rev=int(task.get("rev") or 0) + 1)
             prefix = "对账确认已分配" if reconciled else "抢卡成功"
             # 抢卡意图仍属原提交者，转交时不要把新任务的名称写回原意图。
             task["last_note"] = (f"会话 {sname} 已转交下一兼容任务" if reassigned else

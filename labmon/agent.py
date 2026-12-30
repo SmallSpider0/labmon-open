@@ -2839,7 +2839,7 @@ def provider_record_heartbeat(
                 grab = _norm_colab_grab(json.loads(row[0]).get("grab"))
         count = unnamed_session_count(sessions, grab["warm_cards"] if grab else {})
     complete, _ = _sessions_snapshot_trustworthy(
-        sessions_ok, sessions, ambiguous=has_ambiguous, grab=grab, inflight=bool(body.get("inflight_ops")))
+        sessions_ok, sessions, ambiguous=has_ambiguous, grab=grab, inflight=body.get("inflight_ops", []))
     complete = bool(complete and isinstance(raw_sessions, list) and len(raw_sessions) == len(sessions)
                     and body.get("sessions_complete", True) is True)
     has_ambiguous |= sessions_ok and not complete

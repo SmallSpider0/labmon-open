@@ -15,6 +15,17 @@ from tests.test_colab_host import _enqueue_pool_job, _sample, T0, _ident, _seed_
 
 
 class ColabClassificationTest(SmallTest):
+    def test_classify_hard_new_failures(self):
+        for detail, code, kind, expected in [
+            ("", 401, "preflight", "auth"), ("", 403, "limited", "auth"),
+            ("invalid_grant", None, "", "auth"), ("HTTP 402", None, "", "account_disabled"),
+            ("", None, "account_banned", "account_disabled"), ("", None, "billing_disabled", "account_disabled"),
+            ("Error: No such option: --invalid", None, "", "config"), ("", None, "forbidden", "forbidden"),
+        ]:
+            reason = CC.classify_error(detail, command="new", http_code=code, error_kind=kind)
+            self.assertEqual(reason, expected)
+            self.assertTrue(CC.new_refused(reason))
+
     def test_generic_allocation_refusal_is_not_an_account_limit(self):
         message = (
             "[colab] Allocation refused (precondition failed). This can mean "
@@ -55,8 +66,16 @@ class ColabTierRetryTest(MediumTest):
     def check_round(self, order, duration):
         op = self.first(order)
         seen = [op["accel"]]
+        now = T0
         for step in range(1, len(order) + 1):
-            op, = self.fail_503(op, T0 + step * duration)
+            now += duration
+            dispatched = self.fail_503(op, now)
+            if step >= 3:
+                self.assertFalse(dispatched)
+                now += (300, 900)[step - 3]
+                AG.provider_record_heartbeat(self.pid, dict(_sample(now), sessions=[]), provider_id="p1", t=now)
+                dispatched = CP.colab_grab_tick(self.pid, t=now)["pools"][self.pid]["dispatched"]
+            op, = dispatched
             seen.append(op["accel"])
         self.assertEqual(seen, order + [order[0]])
 
@@ -72,8 +91,11 @@ class ColabTierRetryTest(MediumTest):
             op, = self.fail_503(op, T0 + delta)
         self.assertFalse(self.fail_503(op, T0 + 15))
         view = CP.get_pool_host_view(self.pid, who=self.owner, t=T0 + 15)["grab"]
-        self.assertEqual(view["next_check_at"], T0 + 35)
-        retry, = CP.colab_grab_tick(self.pid, t=T0 + 35)["pools"][self.pid]["dispatched"]
+        self.assertEqual(min(view["tier_cool"].values()), T0 + 35)
+        self.assertEqual(view["next_check_at"], T0 + 315)
+        self.assertFalse(CP.colab_grab_tick(self.pid, t=T0 + 35)["pools"][self.pid]["dispatched"])
+        AG.provider_record_heartbeat(self.pid, dict(_sample(T0 + 315), sessions=[]), provider_id="p1", t=T0 + 315)
+        retry, = CP.colab_grab_tick(self.pid, t=T0 + 315)["pools"][self.pid]["dispatched"]
         self.assertEqual(retry["accel"], "L4")
 
     def test_single_tier_503_retries_at_interval(self):
@@ -136,6 +158,172 @@ class ColabConcurrencyTest(MediumTest):
             state.update(tasks=list(reversed(tasks)), **patch)
             G._save_grab_in_tx(conn, self.pid, ps, state, T0)
             return [t["id"] for t in tasks]
+
+    def seed_trips(self, *patches, **pool):
+        with DB.colab_write_tx("准备历史申请") as conn:
+            ps, state = G._pool_grab(conn.execute(f"{G._POOL_SELECT} WHERE pool_id=?", (self.pid,)).fetchone())
+            jobs = G._queue_plan_in_conn(conn, self.pid, now=T0)
+            tasks = []
+            for i, patch in enumerate(patches):
+                job = jobs[i % len(jobs)]
+                task = dict(id=f"task-{i}", job_id=job["job_id"], rev=2, status="tripped", err_count=3,
+                            targets=job["targets"], last_err="保留错误证据", submitted_by=self.owner.name)
+                tasks.append({**task, **patch})
+            state.update(tasks=tasks, **pool)
+            G._save_grab_in_tx(conn, self.pid, ps, state, T0)
+
+    def test_departed_resume_and_tick_only_cancel_confirmed_old_job(self):
+        self.seed_trips(dict(job_id=900), dict(job_id=True), dict(job_id="900"), dict(job_id=None),
+                        dict(job_id=901, attempt=dict(submit_sent=True)), dict(job_id=902, status="needs_reconcile"),
+                        dict(targets=[], target_block_reason="任务已离开队列"), dict(job_id=903, status="paused"),
+                        lease_frozen=True, error_streak=7)
+        for tid in ("task-0", "task-7"):
+            with self.assertRaisesRegex(CP.ColabPoolError, "作业已离开本池队列") as cm:
+                CP.control_colab_grab_task(self.pid, "resume", tid, who=self.owner, t=T0 + 1)
+            self.assertEqual(cm.exception.code, 409)
+        self.assertFalse(self.tick(2))
+        result = self.view(2)
+        self.assertTrue(result["lease_frozen"])
+        self.assertEqual(result["error_streak"], 7)
+        self.assertEqual(len(result["tasks"]), 7)
+        old, = result["history"]
+        self.assertEqual((old["id"], old["status"], old["cancel_reason"]), ("task-0", "cancelled", "job_inactive"))
+        self.assertEqual((old["err_count"], old["last_err"], old["done_at"]), (3, "保留错误证据", T0 + 2))
+        self.assertFalse(self.tick(3))
+        self.assertEqual(self.view(3)["history"], [old])
+
+    def test_real_queue_removal_archives_hard_trip_and_keeps_original_evidence(self):
+        op, = self.tick(0)
+        self.ack(op, 1, error_kind="forbidden")
+        original = self.view(1)["tasks"][0]
+        CP.queue_rm(self.owner, "proj-a", self.pid, "jobs.txt", [original["job_name"]], t=T0 + 2)
+        with self.assertRaisesRegex(CP.ColabPoolError, "作业已离开本池队列"):
+            CP.control_colab_grab_task(self.pid, "resume", original["id"], who=self.owner, t=T0 + 3)
+        self.tick(4)
+        archived, = self.view(4)["history"]
+        self.assertEqual(archived["cancel_reason"], "job_inactive")
+        for field in ("id", "attempt", "last_err", "last_reason", "err_count"):
+            self.assertEqual(archived[field], original[field])
+
+    def test_mixed_failures_use_one_probe_streak_without_attention(self):
+        self.config(max_concurrent=1, targets=["T4"])
+        op, = self.tick(0)
+        self.ack(op, 1, http_code=412)
+        second, = self.tick(31)
+        delay = self.ack(second, 32, http_code=429)["delay_s"]
+        third, = self.tick(32 + delay)
+        now = 33 + delay
+        result = self.ack(third, now, error_kind="preflight")
+        self.assertEqual(result["err_count"], 3)
+        self.assertFalse(result["tripped"])
+        with mock.patch.object(CP.util, "now", return_value=T0 + now):
+            pool, = CP.overview_pools_for_user(self.owner)
+        self.assertIsNone(pool["grab_attention"])
+        self.assertEqual((pool["grab_summary"]["attention"], pool["grab_summary"]["waiting"]), (0, 1))
+        self.assertEqual(pool["grab_progress"]["tasks"][0]["backoff_stage"], 1)
+        self.assertEqual(pool["grab_progress"]["next_check_at"], T0 + now + 300)
+        CP.control_colab_grab_task(self.pid, "pause", third["task_id"], who=self.owner, t=T0 + now + 1)
+        self.tick(now + 300)
+        task = next(t for t in self.view(now + 300)["tasks"] if t["id"] == third["task_id"])
+        self.assertEqual((task["status"], task["last_reason"], task["next_retry_at"]), ("paused", "manual_pause", None))
+
+    def test_legacy_trips_require_queue_and_positive_evidence(self):
+        self.seed_trips(dict(last_reason="preflight"), dict(last_reason="reconcile_timeout"),
+                        dict(last_err="开卡前检查失败"), dict(last_reason="forbidden"),
+                        dict(last_reason="preflight", pause_requested=True), dict(last_reason="preflight", job_id=None),
+                        dict(last_reason="transient", attempt=dict(submit_sent=True)),
+                        dict(last_reason="preflight", http_code=400), dict(status="paused", last_reason="preflight"))
+        self.assertFalse(self.tick(2))
+        view = CP.get_pool_host_view(self.pid, who=self.owner, t=T0 + 2)
+        tasks = view["grab_progress"]["tasks"]
+        self.assertEqual([t["status"] for t in tasks], ["waiting"] * 2 + ["tripped"] * 6 + ["paused"])
+        self.assertEqual([t["backoff_stage"] for t in tasks], [1, 1] + [0] * 7)
+        self.assertEqual(tasks[2]["trip_kind"], "unknown")
+        self.assertEqual(tasks[3]["trip_kind"], "forbidden")
+        self.assertEqual(view["grab"]["next_check_at"], T0 + 302)
+        self.assertFalse(self.tick(301))
+        self.assertEqual(self.tick(302)[0]["task_id"], "task-0")
+
+    def test_old_auth_evidence_overrides_transient_and_paused_job_does_not_restart(self):
+        self.seed_trips(dict(last_reason="preflight", http_code=401, expires_at=T0 + 1),
+                        dict(status="paused", expires_at=T0 + 1))
+        self.assertFalse(self.tick(300))
+        view = CP.get_pool_host_view(self.pid, who=self.owner, t=T0 + 300)
+        self.assertEqual([t["trip_kind"] for t in view["grab_progress"]["tasks"]], ["auth", "paused"])
+        self.assertIsNone(view["grab_progress"]["next_check_at"])
+
+    def test_backoff_is_not_cancelled_by_capacity_shrink(self):
+        self.config(max_concurrent=1, targets=["T4"])
+        self.seed_trips(dict(last_reason="transient"))
+        self.assertFalse(self.tick(1))
+        with DB.colab_read_conn() as conn:
+            state = CP.get_provider_state(self.owner.name)["grab"]
+            _, changes = G._plan_enqueue(conn, self.pid, state, [{"accel": "T4"}], T0 + 2, 1, 1, {}, None)
+        change, = changes
+        self.assertTrue(change.parked)
+        self.assertFalse(change.cancel)
+        change.apply(T0 + 2)
+        self.assertEqual(change.task["next_retry_at"], T0 + 301)
+
+    def test_mixed_attention_and_reconcile_title(self):
+        self.seed_trips(dict(last_reason="forbidden"), dict(last_reason="preflight"), dict(status="waiting", err_count=0),
+                        dict(status="needs_reconcile", last_reason="anonymous_endpoint", attempt=dict(op_id="sample")))
+        self.assertFalse(self.tick(1))
+        member = _ident("bob")
+        join_colab_pool(self.pid, member.name, who=self.owner, t=T0 + 1)
+        with mock.patch.object(CP.util, "now", return_value=T0 + 2):
+            for viewer in (member, self.owner):
+                pool = next(p for p in CP.overview_pools_for_user(viewer) if p["pool_id"] == self.pid)
+                att = pool["grab_attention"]
+                self.assertTrue(att["tripped"] and att["needs_reconcile"])
+                self.assertEqual((att["tripped_count"], att["waiting_count"], att["auto_backoff_count"]), (1, 2, 1))
+                self.assertEqual(att["title"], "部分抢卡任务已暂停，有实例需确认")
+                self.assertEqual(pool["grab_summary"]["attention"], 2)
+                self.assertIsNone(pool["grab_progress"]["next_check_at"])
+                if viewer is member:
+                    self.assertNotIn("保留错误证据", att["msg"])
+
+    def test_hard_trip_has_no_retry_even_with_stale_countdown(self):
+        self.seed_trips(*[dict(last_reason="forbidden") for _ in range(5)], next_check_at=T0 + 100,
+                        rate_limit_until=T0 + 200)
+        self.assertIsNone(self.view(1)["next_check_at"])
+        self.assertIsNone(CP.next_colab_grab_due_at(T0 + 1))
+        self.assertFalse(self.tick(2))
+        self.assertIsNone(CP.get_provider_state(self.owner.name)["grab"]["next_check_at"])
+        with mock.patch.object(CP.util, "now", return_value=T0 + 3):
+            att = CP.overview_pools_for_user(self.owner)[0]["grab_attention"]
+        self.assertEqual((att["title"], att["tripped_count"], att["waiting_count"]), ("自动抢卡已暂停", 5, 0))
+
+    def test_account_failure_defers_other_jobs_until_explicit_resume(self):
+        first, second = self.tick(0)[0], self.tick(1)[0]
+        self.assertTrue(self.ack(first, 2, http_code=401)["tripped"])
+        self.assertFalse(self.tick(3600))
+        self.assertFalse(AG.provider_poll(self.pid, timeout=0, t=T0 + 3600)["commands"])
+        view = CP.get_pool_host_view(self.pid, who=self.owner, t=T0 + 3600)["grab_progress"]
+        self.assertIsNone(view["next_check_at"])
+        self.assertEqual(view["tasks"][0]["trip_kind"], "auth")
+        self.assertEqual(view["tasks"][1]["id"], second["task_id"])
+        CP.update_colab_grab_settings(self.pid, {"unfreeze": True}, who=self.owner, t=T0 + 3601)
+        self.assertFalse(self.tick(3602))
+        CP.control_colab_grab_task(self.pid, "resume", first["task_id"], who=self.owner, t=T0 + 3603)
+        self.assertTrue(self.tick(3800))
+
+    def test_probe_respects_limit_cooldown_and_expiry(self):
+        self.config(max_concurrent=1, targets=["T4"])
+        self.seed_trips(dict(last_reason="preflight", expires_at=T0 + 500), tier_cool={"T4:std": T0 + 420},
+                        rate_limit_until=T0 + 350)
+        self.assertFalse(self.tick(1))
+        self.assertEqual(self.view(1)["next_check_at"], T0 + 420)
+        self.assertFalse(self.tick(350))
+        self.assertFalse(self.tick(419))
+        op, = self.tick(420)
+        self.ack(op, 421, http_code=429)
+        task, = self.view(421)["tasks"]
+        self.assertEqual(task["next_retry_at"], T0 + 1321)
+        self.assertIsNone(self.view(421)["next_check_at"])
+        self.assertEqual(CP.next_colab_grab_due_at(T0 + 421), T0 + 500)
+        self.tick(500)
+        self.assertEqual(self.view(500)["history"][0]["status"], "expired")
 
     def test_thousand_ticks_preserve_five_intents(self):
         self.config(max_concurrent=5, targets=["T4"])
@@ -398,7 +586,7 @@ class ColabConcurrencyTest(MediumTest):
         self.assertEqual(self.view(2)["next_check_at"], T0 + 2)
         self.assertEqual(self.tick(2)[0]["task_id"], ids[-1])
 
-    def test_task_backoff_survives_replacement_and_trips(self):
+    def test_task_backoff_survives_replacement_and_probes(self):
         self.config(max_concurrent=1, targets=["T4"])
         op, = self.tick(0)
         tid = op["task_id"]
@@ -414,9 +602,28 @@ class ColabConcurrencyTest(MediumTest):
             op, = self.tick(retry_dt)
             self.assertEqual(op["task_id"], tid)
             dt = retry_dt
-        self.assertEqual(self.ack(op, dt + 1, error_kind="preflight", error="bad env")["action"], "tripped")
-        task, = self.view(dt + 1)["tasks"]
-        self.assertEqual((task["id"], task["status"], task["err_count"]), (tid, "tripped", 3))
+        with mock.patch.object(G, "_notify_colab_grab") as send:
+            for count, delay in enumerate((300, 900, 1800, 1800), 3):
+                dt += 1
+                result = self.ack(op, dt, error_kind="preflight")
+                self.assertEqual((result["action"], result["tripped"]), ("error_retry", False))
+                view = CP.get_pool_host_view(self.pid, who=self.owner, t=T0 + dt)
+                task, = view["grab_progress"]["tasks"]
+                self.assertEqual((task["id"], task["status"], task["err_count"]), (tid, "waiting", count))
+                self.assertEqual((task["backoff_stage"], task["trip_kind"]), (min(count - 2, 3), None))
+                self.assertEqual(task["next_retry_at"], T0 + dt + delay)
+                self.assertEqual(CP.next_colab_grab_due_at(T0 + dt), task["next_retry_at"])
+                self.assertEqual(view["grab"]["next_check_at"], task["next_retry_at"])
+                with self.assertRaisesRegex(CP.ColabPoolError, "退避"):
+                    CP.control_colab_grab_task(self.pid, "try_now", tid, who=self.owner, t=T0 + dt)
+                dt += delay
+                self.assertFalse(self.tick(dt - 1))
+                op, = self.tick(dt)
+                self.assertEqual(op["task_id"], tid)
+            send.assert_not_called()
+        self.assertEqual(self.ack(op, dt + 1, ok=True)["action"], "launched")
+        done, = self.view(dt + 1)["history"]
+        self.assertEqual((done["err_count"], done["next_retry_at"], done["last_err"]), (0, None, None))
 
     def test_task_backoff_not_replaced_by_better_rank(self):
         state = dict(tasks=[dict(id="1", job_id=1, status="waiting", err_count=1, next_retry_at=T0 + 120)], next_check_at=T0)
@@ -782,6 +989,83 @@ class WebAdoptionTest(MediumTest):
 
     def view(self):
         return CP.get_pool_host_view(self.pid, who=self.owner)
+
+    def pending_web_baseline(self):
+        _enqueue_pool_job(self.pid, "proj-a", "jobs.txt", "probe | echo ok # gpu=A100", self.owner, t=T0 + 2)
+        # 常规派单会被未收编实例挡住。只在构造历史申请时放开容量读取。
+        with mock.patch.object(G, "_new_occupancy", return_value=0):
+            op, = CP.colab_grab_tick(self.pid, t=T0 + 3)["pools"][self.pid]["dispatched"]
+        return op["op_id"]
+
+    def test_prior_web_endpoint_can_be_adopted_during_unrelated_new(self):
+        oid = self.pending_web_baseline()
+        self.assertTrue(self.beat(4, [self.web], inflight_ops=[oid])["reconcile_accepted"])
+        item, = self.view()["manual_sessions"]
+        self.assertTrue(item["adoptable"])
+        self.assertFalse(item["stoppable"])
+        join_colab_pool(self.pid, "bob", who=self.owner, t=T0 + 5)
+        from labmon import users
+        for member in (_ident("bob"), users.read_viewer(_ident("boss", "admin"), "all")):
+            projected, = CP.get_pool_host_view(self.pid, who=member)["manual_sessions"]
+            self.assertTrue(projected["adoptable"])
+            self.assertFalse({"endpoint", "endpoint_short"} & projected.keys())
+        self.adopt(403, user="eve", endpoint=self.web["endpoint"])
+        result = self.adopt(endpoint=self.web["endpoint"])
+        self.assertEqual(result["card"]["endpoint"], self.web["endpoint"])
+        self.assertEqual(self.view()["grab"]["tasks"][0]["attempt"]["op_id"], oid)
+
+    def test_baseline_survives_delivery_watermark_during_reconcile(self):
+        oid = self.pending_web_baseline()
+        CP.handle_grab_new_result(self.pid, oid, dict(error_kind="timeout"), t=T0 + 4)
+        self.assertTrue(self.beat(5, [self.web], inflight_ops=[oid])["reconcile_accepted"])
+        view = self.view()
+        task, = view["grab"]["tasks"]
+        self.assertEqual(task["status"], "needs_reconcile")
+        self.assertGreater(task["attempt"]["prov_base"]["observed_at"], task["attempt"]["submit_at"])
+        self.assertTrue(view["manual_sessions"][0]["adoptable"])
+        self.adopt(endpoint=self.web["endpoint"])
+        self.assertEqual(self.view()["grab"]["tasks"][0]["status"], "needs_reconcile")
+
+    def test_each_active_create_needs_its_own_prior_baseline(self):
+        oid = self.pending_web_baseline()
+        with DB.colab_write_tx("准备另一条在途申请") as conn:
+            ps, grab = G._pool_grab(conn.execute(f"{G._POOL_SELECT} WHERE pool_id=?", (self.pid,)).fetchone())
+            original = grab["tasks"][0]
+            att = dict(original["attempt"], op_id="new-other", baseline_endpoints=[])
+            grab["tasks"].append(dict(original, id="another", attempt=att))
+            G._save_grab_in_tx(conn, self.pid, ps, grab, T0 + 4)
+        self.assertFalse(self.beat(5, [self.web], inflight_ops=[oid, "new-other"])["reconcile_accepted"])
+        self.assertFalse(self.view()["manual_sessions"][0]["adoptable"])
+        self.assertIn("申请前", self.adopt(409, endpoint=self.web["endpoint"])["error"])
+
+    def test_unknown_ops_new_web_and_incomplete_samples_stay_blocked(self):
+        oid = self.pending_web_baseline()
+        for idx, (web, ops, extra) in enumerate([
+            (self.web, [oid, "unrelated"], {}), (dict(self.web, endpoint="web-late"), [oid], {}),
+            (self.web, [oid], dict(sessions_complete=False)), (self.web, [oid], dict(sessions_ambiguous=True)),
+        ], 4):
+            self.assertFalse(self.beat(idx, [web], inflight_ops=ops, **extra)["reconcile_accepted"])
+            self.assertFalse(self.view()["manual_sessions"][0]["adoptable"])
+            self.adopt(409, endpoint=web["endpoint"])
+        self.assertFalse(self.view()["warm_cards"])
+
+    def test_transaction_rechecks_baseline_time_and_capacity(self):
+        oid = self.pending_web_baseline()
+        self.beat(4, [self.web], inflight_ops=[oid])
+        self.assertTrue(self.view()["manual_sessions"][0]["adoptable"])
+        CP.update_pool_config(self.pid, {"max_concurrent": 1}, who=self.owner)
+        self.assertFalse(self.view()["manual_sessions"][0]["adoptable"])
+        self.adopt(409, endpoint=self.web["endpoint"])
+        CP.update_pool_config(self.pid, {"max_concurrent": 3}, who=self.owner)
+        original = self.view()["grab"]["tasks"][0]["attempt"]
+        for patch in (dict(submit_at=True), dict(submit_at=None), dict(baseline_at=T0 + 4),
+                      dict(baseline_endpoints=None), dict(baseline_at=None), dict(baseline_endpoints=[])):
+            with DB.colab_write_tx("模拟不完整的在途记录") as conn:
+                ps, grab = G._pool_grab(conn.execute(f"{G._POOL_SELECT} WHERE pool_id=?", (self.pid,)).fetchone())
+                grab["tasks"][0]["attempt"] = dict(original, **patch)
+                G._save_grab_in_tx(conn, self.pid, ps, grab, T0 + 5)
+            self.assertFalse(self.view()["manual_sessions"][0]["adoptable"])
+            self.assertIn("申请", self.adopt(409, endpoint=self.web["endpoint"])["error"])
 
     def test_route_identity_repeat_and_capacity(self):
         CP.update_pool_config(self.pid, {"max_concurrent": 1}, who=self.owner)

@@ -19,6 +19,7 @@ from . import fleet as F
 from . import fleetboot as FB
 from . import lease as LS
 from . import platform as P
+from .domain.fleet_recovery import MAX_ERR_STREAK, advance_error_streak
 from .records import log_events
 from .state import load_json, load_json_strict
 from .util import now as board_now
@@ -37,7 +38,6 @@ MIN_WAIT_H = 1
 MAX_WAIT_H = 720
 MIN_PRIORITY = 0
 MAX_PRIORITY = 9999
-MAX_ERR_STREAK = 3
 SOURCE_COOL_S = 40
 RETRY_BACKOFF_S = (120, 300)
 POOL_COOL_S = 180
@@ -2002,8 +2002,7 @@ def apply_task_error_streak(
     """统一连续错累计与 MAX_ERR_STREAK 熔断 tripped 转换（唯一实现，fleetgrab 与 colabpool 共用）。"""
     ts = round(now)
     was_tripped = str(task.get("status") or "") == "tripped"
-    cnt = int(task.get("err_count") or 0) + (1 if count_error else 0)
-    task["err_count"] = cnt
+    cnt = advance_error_streak(task, count_error)
     task["last_err"] = err
     if last_reason is not None:
         task["last_reason"] = last_reason

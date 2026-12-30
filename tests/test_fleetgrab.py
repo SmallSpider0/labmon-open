@@ -175,6 +175,18 @@ class GrabSchedulerClockTest(SmallTest):
         self.clock = self.enterContext(util.freeze_clock(T0))
         self.enterContext(mock.patch.object(SV.LS, "primary", return_value=True))
 
+    def test_scm_streak_still_trips_and_honors_pause(self):
+        task = dict(status="waiting")
+        for i, delay in enumerate((120, 300), 1):
+            self.assertEqual(FG.apply_task_error_streak(task, "提交失败", T0), (False, i))
+            self.assertEqual(task["next_retry_at"], T0 + delay)
+        self.assertEqual(FG.apply_task_error_streak(task, "暂时失败", T0, count_error=False), (False, 2))
+        paused = dict(task, pause_requested=True)
+        self.assertEqual(FG.apply_task_error_streak(paused, "提交失败", T0), (False, 3))
+        self.assertEqual(paused["status"], "paused")
+        self.assertEqual(FG.apply_task_error_streak(task, "提交失败", T0), (True, 3))
+        self.assertEqual((task["status"], task["next_retry_at"]), ("tripped", None))
+
     def test_slow_scm_checks_colab_with_current_time(self):
         import threading
 

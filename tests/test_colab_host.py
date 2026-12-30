@@ -348,11 +348,11 @@ class ColabGrabStateMachineTest(MediumTest):
         op1 = r1["dispatched"][0]["op_id"]
         self.assertEqual(r1["dispatched"][0]["accel"], "A100")
 
-        # 2) 412 满卡 → 冷却不计硬错，不进 tripped，立即顺延第 2 档 L4
+        # 2) 412 记一次未分配，冷却并顺延第 2 档 L4
         res412 = CLP.handle_grab_new_result(pid, op1, {"ok": False, "http_code": 412, "error_kind": "capacity"}, t=T0 + 5, rng=rng)
         self.assertEqual(res412["action"], "cooled_412")
         view1 = CLP.get_pool_host_view(pid, who=alice, t=T0 + 5)
-        self.assertEqual(view1["grab"]["tasks"][0]["err_count"], 0)
+        self.assertEqual(view1["grab"]["tasks"][0]["err_count"], 1)
         self.assertEqual(view1["grab"]["tasks"][0]["status"], "waiting")
 
         # 3) 400 无订阅资格 → 跳过顺延第 3 档 T4
@@ -373,15 +373,13 @@ class ColabGrabStateMachineTest(MediumTest):
         self.assertEqual(res429["action"], "backoff_429")
         self.assertGreaterEqual(res429["delay_s"], 60)
 
-        # 5) 调用前失败累计 3 次熔断 tripped 并发通知
+        # 5) 账号授权失效不能由自动探针重试，首次确定失败即停止并通知。
         now_t = T0 + 2000
         with mock.patch.object(CLP, "_notify_colab_grab") as notify_mock:
-            for idx in range(3):
-                CLP.handle_provider_heartbeat(pid, {**_sample(now_t), "reconciled": True, "sessions": []}, provider_id="p1", t=now_t, rng=rng)
-                view = CLP.get_pool_host_view(pid, who=alice, t=now_t)
-                op_id = view["grab"]["tasks"][0]["attempt"]["op_id"]
-                er = CLP.handle_grab_new_result(pid, op_id, {"ok": False, "error_kind": "preflight", "error": f"boom-{idx}"}, t=now_t + 2, rng=rng)
-                now_t += 600
+            CLP.handle_provider_heartbeat(pid, {**_sample(now_t), "reconciled": True, "sessions": []}, provider_id="p1", t=now_t, rng=rng)
+            view = CLP.get_pool_host_view(pid, who=alice, t=now_t)
+            op_id = view["grab"]["tasks"][0]["attempt"]["op_id"]
+            er = CLP.handle_grab_new_result(pid, op_id, {"ok": False, "http_code": 401}, t=now_t + 2, rng=rng)
             self.assertTrue(er["tripped"])
             self.assertEqual(notify_mock.call_count, 1)
             self.assertIn("Auto-Grab paused", notify_mock.call_args.args[1].render("en"))
@@ -5171,7 +5169,7 @@ class ColabGrabTimeoutFallbackTest(MediumTest):
         v1 = CLP.get_pool_host_view(pid, who=alice, t=T0 + 5)["grab"]
         self.assertEqual(v1["tier_cool"]["A100:std"], round(T0 + 5) + 30)
         self.assertEqual(v1["tasks"][0]["status"], "submitting")
-        self.assertEqual(v1["tasks"][0]["err_count"], 0)
+        self.assertEqual(v1["tasks"][0]["err_count"], 1)
         self.assertEqual(self._read_streaks(pid), {})
         self.assertIn("L4", v1["tasks"][0]["last_note"])
         self.assertNotIn("colab.example", v1["tasks"][0]["last_note"])
@@ -5637,18 +5635,24 @@ class ColabPendingCreateTest(MediumTest):
 
     def test_invalid_accel_refused_before_cli(self):
         self.cmd["payload"]["accel"] = "invalid"
-        self.assertEqual(self.daemon.handle_command(self.cmd)["error_kind"], "preflight")
+        self.assertEqual(self.daemon.handle_command(self.cmd)["error_kind"], "config")
+        self.assertEqual(self.task()["status"], "tripped")
         self.assertFalse(self.calls)
         self.assertTrue(self.task()["attempt"]["refused"])
         self.assertFalse(self.daemon.state.pending_creates())
         self.assertEqual(self.occupancy(), (0, 0))
 
-    def test_preflight_refusal_can_retry(self):
+    def test_missing_cli_waits_for_owner_repair(self):
         self.result = FileNotFoundError("CLI")
         self.daemon.handle_command(self.cmd)
         self.assertTrue(self.task()["attempt"]["refused"])
         self.assertEqual(self.occupancy(), (0, 0))
         self.assertTrue(self.daemon.state.completed_result(self.oid))
+        self.now += 181
+        self.daemon.send_heartbeat()
+        self.assertEqual(self.task()["status"], "tripped")
+        self.assertFalse(AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"])
+        CLP.control_colab_grab_task(self.pid, "resume", self.task()["id"], who=self.owner, t=self.now)
         self.now += 181
         self.daemon.send_heartbeat()
         self.assertNotEqual(self.poll("new")["op_id"], self.oid)
