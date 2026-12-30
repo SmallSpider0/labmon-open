@@ -3307,6 +3307,28 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(503, {"error": "看板服务正在重启，请稍后重试", "shutting_down": True})
         return self._json(200, out)
 
+    def _get_agent_source(self, who: AG.AgentIdent, path: str) -> None:
+        if not who.can_update:
+            return self._json(403, {"error": "仅常驻 Agent 可更新"})
+        if "?" in self.path or self.headers.get("X-Labmon-Agent-Update") != "1":
+            return self._json(400, {"error": "更新请求无效"})
+        return self._send_agent_source(install=False)
+
+    def _send_agent_source(self, *, install: bool) -> None:
+        try:
+            source = AG.leased_agent_source()
+        except ConfigError as exc:
+            return self._json(503, {"error": str(exc)})
+        if source is None:
+            return self._json(409, {"error": "主节点租约未确认", "standby": True})
+        data, sha = source
+        if install:
+            return self._send(200, data, "text/x-python; charset=utf-8",
+                              extra={"Content-Disposition": 'attachment; filename="labmon_agent.py"'})
+        if self.headers.get("X-Labmon-Agent-SHA256", sha) != sha:
+            return self._json(412, {"error": "发布版本已变更"})
+        return self._send(200, data, "application/octet-stream", extra={"X-Labmon-Agent-SHA256": sha})
+
     def _get_agent_bundle(self, who: AG.AgentIdent, path: str) -> None:
         tree = self.headers.get("X-Labmon-Worker-Tree") == "1"
         if tree:
@@ -5051,9 +5073,7 @@ class Handler(BaseHTTPRequestHandler):
                 data = src.replace(marker, "_EMBEDDED_PURE_Z: Optional[str] = {!r}".format(pure_z), 1).encode("utf-8")
                 return self._send(200, data, "text/x-python; charset=utf-8", extra={"Content-Disposition": 'attachment; filename="labmon_ephemeral.py"'})
             if what == "agent.py":
-                from .probe_source import standalone
-                data = standalone("labmon_agent.py").encode("utf-8")
-                return self._send(200, data, "text/x-python; charset=utf-8", extra={"Content-Disposition": 'attachment; filename="labmon_agent.py"'})
+                return self._send_agent_source(install=True)
             if what == "ca.crt":
                 ca = server_conf()["ca_cert"]
                 if not ca:
@@ -5943,6 +5963,7 @@ ROUTES = [
     _R("POST", r"/api/agent/sync", AGENT, handler="_api_agent_sync"),  # 出站 HTTPS Agent 周期同步（#402，绑定单台 host_id）
     _R("POST", r"/api/agent/ack", AGENT, handler="_api_agent_ack"),    # 出站 HTTPS Agent 指令回执（#402，绑定单台 host_id）
     _R("GET", r"/api/agent/poll", AGENT, handler="_get_agent_poll"),   # 出站 HTTPS Agent 长轮询（#402）
+    _R("GET", r"/api/agent/source", AGENT, handler="_get_agent_source"),
     _R("GET", r"/api/agent/bundle", AGENT, handler="_get_agent_bundle"),  # 出站 HTTPS Agent worker 代码包拉取（#402）
     _R("POST", r"/api/maintenance/preview", "admin", admin=True, lan=True, own="maintenance", handler="_api_maintenance_preview"),
     _R("POST", r"/api/maintenance/retry", "admin", admin=True, lan=True, own="maintenance", handler="_api_maintenance_execute"),

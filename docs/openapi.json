@@ -5,10 +5,10 @@
     "version": "1.0.0"
   },
   "x-coverage": {
-    "frozenRoutes": 196,
+    "frozenRoutes": 197,
     "full": 3,
     "projection": 1,
-    "unmigrated": 192
+    "unmigrated": 193
   },
   "security": [
     {

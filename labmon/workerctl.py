@@ -136,10 +136,10 @@ START_WAIT_S = 60       # 有旧 worker 时最多等多久让它交接（新 wor
                         # 超过 worker.TICK_SLOW_S（60 秒）的一轮本身就算慢
 
 
-def committed(name: str) -> str:
+def committed(name: str, *, commit: str | None = None) -> str:
     """本包里一个文件在 main 上已提交的版本：部署到服务器上的只取它，改了要先合进 main（本地的 main，合并后先 pull）。
     路径相对本包目录（./），仓库根在哪都一样。"""
-    return subprocess.run(["git", "-C", str(HERE), "show", f"{DEPLOY_REF}:./{name}"], capture_output=True, text=True, encoding="utf-8", check=True).stdout
+    return subprocess.run(["git", "-C", str(HERE), "show", f"{commit or DEPLOY_REF}:./{name}"], capture_output=True, text=True, encoding="utf-8", check=True).stdout
 
 
 def committed_probe() -> str:
@@ -180,7 +180,7 @@ def worker_bundle() -> tuple[str, list[str]]:
 
 
 # 轻量零依赖临时 worker/agent zipapp 引导入口（Python 3.8+ 纯标准库，#690 C4 / #739）：
-# 启动时将包内 labmon_worker.py、worker/**/*.py、probe.py、labmon_agent.py 原子解包到容器本地盘（绝不落 Drive FUSE），
+# 启动时将 worker、探针与临时运行时原子解包到容器本地盘（绝不落 Drive FUSE），
 # 再按首个子命令分发给 labmon_worker.py 或 labmon_agent.py（缺省直接进 labmon_agent.py）。
 _ZIPAPP_MAIN = """#!/usr/bin/env python3
 import hashlib
@@ -191,7 +191,7 @@ import zipfile
 import shutil
 
 
-from labmon_agent import _install_tree
+from _ephemeral_runtime import _install_tree
 
 def _find_flag(argv, names):
     for i, tok in enumerate(argv):
@@ -246,10 +246,23 @@ def extract_bundle(zip_path, target_home):
                 if nm.startswith("/") or ".." in nm.replace("\\\\", "/").split("/"):
                     continue
                 dst = zf.extract(info, tmp_dir)
+                if nm == "_ephemeral_runtime.py":
+                    nm = "labmon_agent.py"
+                    os.replace(dst, os.path.join(tmp_dir, nm))
+                    dst = os.path.join(tmp_dir, nm)
                 if nm in ("labmon_worker.py", "labmon_agent.py", "ka.sh"):
                     os.chmod(dst, 0o755)
             names = [n[7:] for n in zf.namelist() if n.startswith("worker/") and n.endswith(".py")]
         _install_tree(tmp_dir, target_home, names)
+        import glob
+        cache = os.path.join(target_home, "__pycache__")
+        if not os.path.islink(cache):
+            for stale in glob.glob(os.path.join(glob.escape(cache), "labmon_agent.*.pyc")):
+                os.unlink(stale)
+            try:
+                os.rmdir(cache)
+            except OSError:
+                pass
         tmp_s = os.path.join(tmp_dir, ".zipapp_sha.tmp")
         with open(tmp_s, "w", encoding="utf-8") as sf:
             sf.write(sha + "\\n")
@@ -581,8 +594,52 @@ def _strip_py_source(src: str) -> str:
     return _compress_py_indent(src)
 
 
+def _ephemeral_runtime_source(source: str) -> str:
+    """只保留共享定义、临时生命周期和临时命令。按 AST 范围置空，保留上游行号。"""
+    lines = source.splitlines(keepends=True)
+    tree = ast.parse(source)
+    defs = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
+    entry = defs["main"]
+    if not isinstance(entry, ast.FunctionDef):
+        raise ValueError("临时入口无效")
+
+    def clear(start: int, end: int) -> None:
+        for i in range(start - 1, end - 1):
+            lines[i] = "\n" if lines[i].endswith("\n") else ""
+
+    clear(defs["_validate_host_id"].lineno, defs["_has_parent_guard_env"].lineno)
+    clear(defs["_win_pid_alive_fallback"].lineno, entry.lineno)
+    methods = {n.name: n for n in defs["LabmonAgent"].body if isinstance(n, ast.FunctionDef)}
+    clear(methods["_wait_or_stop"].lineno, methods["stop"].lineno)
+    # 兼容部署分支仍在 main 内联注册常驻参数的版本。只选取临时入口所需语句。
+    for stmt in entry.body:
+        if not _ephemeral_statement(stmt):
+            clear(stmt.lineno, (stmt.end_lineno or stmt.lineno) + 1)
+    result = "".join(lines)
+    _check_ephemeral_runtime(result)
+    return result
+
+
+def _check_ephemeral_runtime(result: str) -> None:
+    names = {n.name for n in ast.walk(ast.parse(result)) if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
+    required = {"main", "EphemeralAgent", "build_ephemeral_parser", "_slot_compute_state", "_on_eph_sig"}
+    resident = {"_AgentSupervisor", "_run_agent_controller", "_install_service", "_UpdateStore",
+                "_ControllerProcess", "_ResidentAgent", "_source_request", "_register_resident"}
+    if not required <= names or names & resident:
+        raise ValueError("临时运行时提取失败")
+
+
+def _ephemeral_statement(stmt: ast.stmt) -> bool:
+    if isinstance(stmt, ast.Assign):
+        target = stmt.targets[0]
+        return isinstance(target, ast.Name) and target.id in {"ap", "sub", "p_eph", "args", "raw_argv"}
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+        return ast.unparse(stmt.value.func) == "build_ephemeral_parser"
+    return isinstance(stmt, ast.If) and ast.unparse(stmt.test) == "args.cmd == 'ephemeral'"
+
+
 def worker_zipapp_bytes(*, from_committed: bool = False) -> bytes:
-    """将统一 worker 包（labmon_worker.py、worker/**/*.py、probe.py、labmon_agent.py、ka.sh）
+    """将统一 worker 包（labmon_worker.py、worker/**/*.py、probe.py、临时运行时、ka.sh）
     打包为纯标准库零依赖轻量 zipapp（唯一实现，#690 C4 / #739 / #958）。
 
     - 缺省读取本包当前安装版本（无需目标机或本机有 git）；
@@ -625,10 +682,13 @@ def worker_zipapp_bytes(*, from_committed: bool = False) -> bytes:
         main = _ZIPAPP_MAIN
         if not any(n == "labmon_agent.py" and b"def _install_tree(" in data for n, data in entries):
             # 从旧提交打包时，旧版独立 Agent 没有递归安装器。
-            main = main.replace("from labmon_agent import _install_tree", inspect.getsource(_install_tree))
+            main = main.replace("from _ephemeral_runtime import _install_tree", inspect.getsource(_install_tree))
         _add("__main__.py", main.encode("utf-8"), 0o755)
         for nm, data in entries:
             mode = 0o755 if nm in ("labmon_worker.py", "labmon_agent.py", "ka.sh") else 0o644
+            if nm == "labmon_agent.py":
+                nm = "_ephemeral_runtime.py"
+                data = _ephemeral_runtime_source(data.decode("utf-8")).encode("utf-8")
             _add(nm, data, mode)
     out = buf.getvalue()
     if not from_committed:

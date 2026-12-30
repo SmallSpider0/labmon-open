@@ -131,7 +131,7 @@ labmon/serve.py / http_contract.py / http_views.py / http_project_views.py
 labmon/maintenance.py / users.py / deploy.py / service.py / push.py / escalate.py / announcements.py
 labmon/hostmaint.py / winmaint.py / maint.py / projects.py / projsync.py
 labmon/client.py / dist.py / api.py / failures.py / waits.py / lease.py / backup.py / hostcheck.py
-labmon/labmon_worker.py / labmon_agent.py / labmon_ephemeral.py
+labmon/labmon_worker.py / labmon_agent.py / labmon_ephemeral.py  执行器、出站 Agent（常驻自动更新）、临时接入
 labmon/agent.py / exthost.py / ephemeral.py / colabpool.py / queuectl.py
 labmon/colab_pool/          Colab 多池：card_lifecycle（显式状态机）、dispatch_queue（异步派发）、
                             slot_reap（完成槽单事务收敛）、pool_cache（按池分域缓存）、

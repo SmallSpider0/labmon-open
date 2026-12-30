@@ -163,6 +163,7 @@ class WatchTest(MediumTest):
             "/LABMON_PREFIX/api/agent/poll",
             "/LABMON_PREFIX/api/agent/ack",
             "/LABMON_PREFIX/api/agent/bundle",
+            "/LABMON_PREFIX/api/agent/source",
         ):
             self.assertIn(f"location = {p} {{", ng, f"nginx 模板缺少免 mTLS 精确路径：{p}")
         self.assertIn("client_max_body_size 16m;", ng)

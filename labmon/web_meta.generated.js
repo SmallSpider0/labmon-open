@@ -247,6 +247,11 @@ const LABMON_WEB_META = {
       "label": "Colab 同卡任务隔离"
     },
     {
+      "desc": "常驻 Agent 通过 HTTPS 更新控制进程，保留在跑的实验",
+      "k": "agent_auto_update",
+      "label": "Agent 自动更新"
+    },
+    {
       "desc": "供给端和受管实例均确认隔离协议后才可保留本地结果并复用",
       "k": "colab_result_isolation",
       "label": "Colab 未交付产物隔离"

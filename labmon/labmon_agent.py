@@ -18,20 +18,24 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import csv
 import gzip
+import hashlib
 import http.client
 import io
 import json
 import locale
 import os
 import plistlib
+import queue
 import random
 import re
 import shlex
 import shutil
 import signal
 import ssl
+import stat
 import subprocess
 import sys
 import tarfile
@@ -41,6 +45,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from xml.sax.saxutils import escape as _xml_escape
 
@@ -397,7 +402,8 @@ class _FileLock:
     """跨进程文件锁：复用唯一 worker.osutil.lock_file/unlock_file（POSIX fcntl.flock、Windows Win32 LockFileEx），
     保证与独立 worker 进程（worker.common.flock）锁住同一个 .lock 文件且永不退化为假进程内锁。"""
 
-    def __init__(self, path: str, worker_home: Optional[str] = None) -> None:
+    def __init__(self, path: str, worker_home: Optional[str] = None, *, nonblocking=False) -> None:
+        self.nonblocking = nonblocking
         self._path = path
         self._worker_home = worker_home
         self._fh = None
@@ -415,16 +421,16 @@ class _FileLock:
             osutil = _load_worker_osutil(self._worker_home)
             if osutil is not None:
                 self._osutil = osutil
-                self._tok = osutil.lock_file(self._fh)
+                self._tok = osutil.lock_file(self._fh, nonblocking=True) if self.nonblocking else osutil.lock_file(self._fh)
             elif fcntl is not None:
-                fcntl.flock(self._fh, fcntl.LOCK_EX)
+                fcntl.flock(self._fh, fcntl.LOCK_EX | (fcntl.LOCK_NB if self.nonblocking else 0))
             else:
                 try:
                     import msvcrt as _msvcrt
                 except ImportError as e:
                     raise OSError("当前环境缺少 worker.osutil、fcntl 与 msvcrt 跨进程文件锁实现") from e
                 self._fh.seek(0)
-                _msvcrt.locking(self._fh.fileno(), getattr(_msvcrt, "LK_LOCK", 1), 1)
+                _msvcrt.locking(self._fh.fileno(), getattr(_msvcrt, "LK_NBLCK", 2) if self.nonblocking else getattr(_msvcrt, "LK_LOCK", 1), 1)
                 self._msvcrt = _msvcrt
         except BaseException:
             try:
@@ -608,7 +614,8 @@ class _ServerNameHTTPSHandler(urllib.request.HTTPSHandler):
 
 class _HttpClient:
     def __init__(self, urls: List[str], token: str, ca_path: Optional[str] = None,
-                 token_file: Optional[str] = None, tls_server_name: Optional[str] = None) -> None:
+                 token_file: Optional[str] = None, tls_server_name: Optional[str] = None,
+                 redirect_handler=None) -> None:
         self.urls = [u.rstrip("/") for u in urls if u.strip()]
         if not self.urls:
             raise RuntimeError("至少需要一个看板地址（--url）")
@@ -635,6 +642,8 @@ class _HttpClient:
             handlers.append(_ServerNameHTTPSHandler(context=ctx, tls_server_name=self._tls_server_name))
         elif ctx is not None:
             handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        if redirect_handler is not None:
+            handlers.append(redirect_handler)
         self._opener = urllib.request.build_opener(*handlers)
 
     def _reload_token(self) -> bool:
@@ -777,7 +786,8 @@ class LabmonAgent:
     ) -> None:
         self.host_id = host_id
         self.http = _HttpClient(
-            urls, token, ca_path=ca_path, token_file=token_file, tls_server_name=tls_server_name
+            urls, token, ca_path=ca_path, token_file=token_file, tls_server_name=tls_server_name,
+            redirect_handler=getattr(self, "_redirect_handler", None),
         )
         self.data_root = _expand(data_root)
         self.worker_home = _expand(worker_home) if worker_home else os.path.join(self.data_root, "labmon")
@@ -1011,6 +1021,13 @@ class LabmonAgent:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
     # ---------------- 采集与探针 ----------------
+    def _completion_cursor(self, name, offset):
+        try:
+            stat = os.stat(os.path.join(self._host_dir(), name + ".jsonl"))
+        except OSError:
+            return None
+        return [stat.st_dev, stat.st_ino, offset] if 0 <= offset <= stat.st_size else None
+
     def _read_tail_jsonl(self, path: str, offset_attr: str, max_rows: int, full: bool = False,
                          max_bytes: int = 512 * 1024) -> Tuple[List[dict], int, bool]:
         """按条数与字节预算双重约束分批读取增量 JSONL，返回 (行列表, 本批提交游标, 是否还有后续未读行)，绝不提前修改自身游标：
@@ -1996,9 +2013,10 @@ class LabmonAgent:
 
     # ---------------- 主循环：双线程协作 + 退避重连 + 休眠唤醒检测 ----------------
     def _poll_loop(self) -> None:
+        stop = getattr(self, "_poll_stop", self._stop)
         backoff = 2.0
         last_wall = time.time()
-        while not self._stop.is_set():
+        while not stop.is_set():
             now_wall = time.time()
             if now_wall - last_wall > 60.0:
                 backoff = 2.0   # 检测到系统休眠唤醒，立即重置退避快速恢复
@@ -2021,21 +2039,21 @@ class LabmonAgent:
                             # 真正落盘确认仍由 sync_once() 使用 self._put_sig 完成
                             self._poll_seen_put_sig = srv_sig
                         elif not srv_sig:
-                            self._stop.wait(1.0)
+                            stop.wait(1.0)
                         self._wake_sync.set()
                     continue
                 if code == 401:
                     _log("长轮询认证失败（401）：令牌可能已被轮换或吊销，60 秒后重试")
-                    self._stop.wait(60.0)
+                    stop.wait(60.0)
                     continue
                 if code == 409 and isinstance(resp, dict) and resp.get("standby"):
-                    self._stop.wait(5.0)
+                    stop.wait(5.0)
                     continue
                 _log("长轮询返回 HTTP %s，%.1f 秒后重试" % (code, backoff))
             except Exception as e:  # noqa: BLE001
                 _log("长轮询网络异常：%s，%.1f 秒后重试" % (e, backoff))
             jitter = random.uniform(0.0, min(2.0, backoff * 0.25))
-            self._stop.wait(backoff + jitter)
+            stop.wait(backoff + jitter)
             backoff = min(30.0, backoff * 2.0)
 
     def _wait_or_stop(self, timeout_s: float, stop_file: Optional[str], my_pid: int, started_at: float, guard_box: Optional[List[Optional[dict]]] = None, guard_t0: Optional[float] = None) -> bool:
@@ -2067,25 +2085,8 @@ class LabmonAgent:
         _log("启动出站 Agent：host=%s，url=%s，data_root=%s" % (self.host_id, self.http.current_url(), self.data_root))
         guard_t0 = time.monotonic()
         guard_box: List[Optional[dict]] = [_parent_guard_from_env(self.worker_home, now=guard_t0)]
-        my_pid = os.getpid()
-        started_at = time.time()
-        pid_file = _pid_file_path(self.host_id)
-        stop_file = _stop_file_path(self.host_id)
-        proc_start = _win_proc_start(my_pid, self.worker_home) if (os.name == "nt" or sys.platform == "win32") else None
-        pid_meta: Dict[str, Any] = {"pid": my_pid, "host": self.host_id, "t": started_at}
-        if proc_start is not None:
-            pid_meta["proc_start"] = proc_start
-        try:
-            _write_atomic(pid_file, json.dumps(pid_meta))
-        except OSError:
-            pass
-        # 清理早于本次启动或其他旧 PID 残留的停止信号文件
-        try:
-            if os.path.isfile(stop_file) and not _stop_file_matches(stop_file, my_pid, started_at):
-                os.unlink(stop_file)
-        except OSError:
-            pass
-        try:
+        with _instance(self.host_id, self.worker_home) as owner:
+            stop_file, my_pid, started_at = owner
             t_poll = threading.Thread(target=self._poll_loop, name="agent-poll", daemon=True)
             t_poll.start()
             backoff = 2.0
@@ -2104,35 +2105,9 @@ class LabmonAgent:
                 if now_wall - last_wall > 60.0:
                     backoff = 2.0
                 last_wall = now_wall
-                ok = False
-                code = 0
-                try:
-                    ok, code = self.sync_once()
-                except Exception as e:  # noqa: BLE001
-                    _log("同步异常：%s，%.1f 秒后重试" % (e, backoff))
-                if ok:
-                    backoff = 2.0
-                    self._wait_or_stop(self.interval, stop_file, my_pid, started_at, guard_box=guard_box, guard_t0=guard_t0)
-                else:
-                    if code == 401:
-                        _log("同步认证失败（401）：令牌无效或已吊销，60 秒后重试")
-                        self._wait_or_stop(60.0, stop_file, my_pid, started_at, guard_box=guard_box, guard_t0=guard_t0)
-                    else:
-                        jitter = random.uniform(0.0, min(2.0, backoff * 0.25))
-                        self._wait_or_stop(backoff + jitter, stop_file, my_pid, started_at, guard_box=guard_box, guard_t0=guard_t0)
-                        backoff = min(30.0, backoff * 2.0)
+                delay, backoff, _ = _sync_delay(self, backoff)
+                self._wait_or_stop(delay, *owner, guard_box=guard_box, guard_t0=guard_t0)
             return 0
-        finally:
-            try:
-                if _read_pid_file(pid_file) == my_pid:
-                    os.unlink(pid_file)
-            except OSError:
-                pass
-            try:
-                if os.path.isfile(stop_file) and _stop_file_matches(stop_file, my_pid, started_at):
-                    os.unlink(stop_file)
-            except OSError:
-                pass
 
     def stop(self) -> None:
         self._stop.set()
@@ -2736,13 +2711,6 @@ class EphemeralAgent(LabmonAgent):
     @_active_lease.setter
     def _active_lease(self, slot):
         self._active_slots[slot["attempt_id"]] = slot
-
-    def _completion_cursor(self, name, offset):
-        try:
-            stat = os.stat(os.path.join(self._host_dir(), name + ".jsonl"))
-        except OSError:
-            return None
-        return [stat.st_dev, stat.st_ino, offset] if 0 < offset <= stat.st_size else None
 
     def _restore_completed_slots(self):
         """同实例重启可重发未确认槽。确认只改变文件后缀，保留本轮隔离证据。"""
@@ -5840,14 +5808,875 @@ def _uninstall_service(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: Optional[List[str]] = None, *, ephemeral_cls=EphemeralAgent) -> int:
-    ap = argparse.ArgumentParser(
-        prog="labmon_agent",
-        description="labmon 出站 HTTPS Agent 客户端（免入站 SSH）",
-        allow_abbrev=False,
-    )
-    sub = ap.add_subparsers(dest="cmd", required=True)
+# 以下常驻专用定义在构建临时运行时时整体排除。
+AGENT_UPDATE_PROTOCOL = 1
+AGENT_SOURCE_MAX_BYTES = 1024 * 1024
+_DRAIN_SECONDS = 120
+_HEALTH_SECONDS = 20
+_SYNC_SECONDS = 30
+_PENDING_PHASES = ("publishing", "preparing", "draining", "probation")
+_BACKOFF = (60, 300, 1800, 7200)
 
+
+class _Deferred(Exception):
+    """入口、发布版本或控制权发生变化，本次延期。"""
+
+
+class _BadSource(Exception):
+    """候选未通过独立自检或启动即退出。"""
+
+
+def _valid_target(sha, size):
+    return (isinstance(sha, str) and re.fullmatch("[0-9a-f]{64}", sha) is not None
+            and type(size) is int and 0 < size <= AGENT_SOURCE_MAX_BYTES)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    handler_order = 100
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _check_target(http, base, sha, size):
+    """仅向本机配置且实际完成心跳的 HTTPS 入口发送凭据。"""
+    if base not in http.urls or not base.startswith("https://") or not _valid_target(sha, size):
+        raise ValueError("无效更新目标")
+    url = urllib.parse.urlsplit(base)
+    if not url.hostname or url.username is not None or url.query or url.fragment:
+        raise ValueError("更新入口无效")
+
+
+def _source_request(http, base, sha, size, stream=None):
+    _check_target(http, base, sha, size)
+    headers = {"Accept": "application/octet-stream", "Accept-Encoding": "identity",
+               "X-Labmon-Agent-Update": str(AGENT_UPDATE_PROTOCOL), "X-Labmon-Agent-SHA256": sha}
+    for attempt in range(2):
+        headers["Authorization"] = "Bearer " + http._token
+        req = urllib.request.Request(base + "/api/agent/source", headers=headers,
+                                     method="HEAD" if stream is None else "GET")
+        try:
+            with http._opener.open(req, timeout=10 if stream is None else 30) as response:
+                return _verify_response(response, sha, size, stream)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            if exc.code in (409, 412):
+                raise _Deferred from None
+            if exc.code != 401 or attempt or not http._reload_token():
+                raise
+
+
+def _source_headers(response, sha, size):
+    headers = response.headers
+    if (response.status != 200 or headers.get("Content-Encoding", "identity").lower() != "identity"
+            or "Transfer-Encoding" in headers or headers.get_all("Content-Length") != [str(size)]
+            or headers.get_all("X-Labmon-Agent-SHA256") != [sha]):
+        raise ValueError("源码响应头不匹配")
+
+
+def _verify_response(response, sha, size, stream):
+    _source_headers(response, sha, size)
+    if stream is None:
+        return
+    digest = hashlib.sha256()
+    remaining = size
+    deadline = time.monotonic() + 30
+    while remaining >= 0:
+        if time.monotonic() > deadline:
+            raise TimeoutError
+        chunk = response.read(min(65536, remaining + 1))
+        if not chunk:
+            break
+        remaining -= len(chunk)
+        digest.update(chunk)
+        stream.write(chunk)
+    if remaining or digest.hexdigest() != sha:
+        raise ValueError("下载源码长度或摘要不匹配")
+
+
+_LOAD_CONTROLLER = """
+import sys, types
+module = types.ModuleType('_agent_control')
+module.__file__ = sys.argv[1]
+sys.modules[module.__name__] = module
+def load(source):
+    exec(compile(source, module.__file__, 'exec'), vars(module))
+"""
+_CHECK_CONTROLLER = _LOAD_CONTROLLER + """
+import os, py_compile, tempfile
+with tempfile.TemporaryDirectory() as tmp:
+    py_compile.compile(module.__file__, cfile=os.path.join(tmp, 'check.pyc'), doraise=True)
+with open(module.__file__, 'rb') as f:
+    load(f.read())
+if module.AGENT_UPDATE_PROTOCOL != int(sys.argv[2]) or not all(map(callable, (
+        module.LabmonAgent, module.main, module._run_agent_controller))):
+    raise SystemExit(1)
+print('{"ok":true}')
+"""
+_START_CONTROLLER = _LOAD_CONTROLLER + """
+source = sys.stdin.buffer.read(int(sys.argv[2]))
+load(source)
+raise SystemExit(module._run_agent_controller(source))
+"""
+
+
+def _controller_command(program, *args):
+    exe = _win_service_python(_is_in_dist_versions(__file__)) if os.name == "nt" else sys.executable
+    return [_prefer_console_python(exe), "-I", "-B", "-c", program, *map(str, args)]
+
+
+def _check_controller(path):
+    result = subprocess.run(_controller_command(_CHECK_CONTROLLER, path, AGENT_UPDATE_PROTOCOL),
+                            env=LabmonAgent._clean_child_env(), timeout=10, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **_no_window_kwargs())
+    if result.returncode or result.stdout.strip() != b'{"ok":true}':
+        raise _BadSource
+
+
+def _package_source(name: str) -> str:
+    if not __package__:
+        return (Path(__file__).parent / name).read_bytes().decode("utf-8")
+    import pkgutil
+    data = pkgutil.get_data(__package__, name)
+    if data is None:
+        raise FileNotFoundError(name)
+    return data.decode("utf-8")
+
+
+def _inline_amd(src: str, read: Callable[[str], str]) -> str:
+    # 分开写，避免组装后的脚本仍含注入点。
+    marker = "_amd = None  " "# 单文件注入点"
+    if marker not in src:
+        return src  # 已提交的旧版探针自带全部依赖。
+    parser = read("worker/amd.py")
+    inline = "import types\n_amd = types.ModuleType('amd')\nexec(%r, vars(_amd))" % parser
+    return src.replace(marker, inline, 1)
+
+
+def _installed_source():
+    # Windows 启动器直接执行包内脚本。独立下载的脚本已内联解析器，保留原字节。
+    if __package__:
+        src = _package_source("labmon_agent.py")
+    else:
+        path = Path(__file__)
+        data = path.read_bytes()
+        if _amd is not None or not (path.parent / "worker/amd.py").is_file():
+            return data
+        src = data.decode("utf-8")
+    return _inline_amd(src, _package_source).encode("utf-8")
+
+
+def _safe_path(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        raise PermissionError("更新路径不能经过链接")
+    if os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & 0o022):
+        raise PermissionError("更新路径权限不可信")
+
+
+def _win_elevated():
+    import ctypes
+    return bool(ctypes.windll.shell32.IsUserAnAdmin())
+
+
+def _check_update_dir(path):
+    # 普通用户配置目录无法证明仅管理员可写，高权限任务只用安装入口。
+    if os.name == "nt" and _win_elevated():
+        raise PermissionError("高权限任务暂停自动更新")
+    home = Path.home()
+    current = home
+    _safe_path(home)
+    for component in path.relative_to(home).parts:
+        current = current / component
+        _safe_path(current)
+        current.mkdir(mode=0o700, exist_ok=True)
+
+
+def _replace_source(tmp, dest, *, wait=time.sleep):
+    _safe_path(dest)
+    for delay in (0.2, 0.5, 1.0, 2.0, None):
+        try:
+            _atomic_replace(str(tmp), str(dest))
+            break
+        except OSError as exc:
+            if delay is None or getattr(exc, "winerror", None) not in (32, 33):
+                raise
+            wait(delay * random.uniform(1, 1.1))
+    if os.name != "nt":
+        with contextlib.suppress(OSError):
+            fd = os.open(dest.parent, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+
+@contextlib.contextmanager
+def _staged(dest, write):
+    _safe_path(dest.parent)
+    fd, name = tempfile.mkstemp(prefix=".agent-", suffix=".tmp", dir=str(dest.parent))
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            write(stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        yield tmp
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _publish_bytes(dest, data):
+    with _staged(dest, lambda stream: stream.write(data)) as tmp:
+        if tmp.read_bytes() != data:
+            raise ValueError("暂存内容不一致")
+        _replace_source(tmp, dest)
+
+
+def _verified_bytes(path, sha):
+    _safe_path(path)
+    with path.open("rb") as stream:
+        data = stream.read(AGENT_SOURCE_MAX_BYTES + 1)
+    if not _valid_target(sha, len(data)) or hashlib.sha256(data).hexdigest() != sha:
+        raise ValueError("控制源码摘要不一致")
+    return data
+
+
+def _valid_failure(sha, record):
+    return (_valid_target(sha, 1) and isinstance(record, dict)
+            and type(record.get("count")) is int and 1 <= record["count"] <= 5
+            and isinstance(record.get("blocked"), bool)
+            and isinstance(record.get("retry_at"), (float, int)) and 0 <= record["retry_at"] < 1e12
+            and record.get("kind") in ("startup", "update", "interrupted"))
+
+
+def _valid_failures(failures):
+    return (isinstance(failures, dict) and len(failures) <= 8
+            and all(_valid_failure(k, v) for k, v in failures.items()))
+
+
+def _valid_switches(switches):
+    return (isinstance(switches, list) and len(switches) <= 3
+            and all(type(t) in (float, int) and 0 <= t < 1e12 for t in switches))
+
+
+def _valid_ledger(state):
+    fields = {"schema", "phase", "active_sha", "previous_sha", "target_sha", "transaction_id",
+              "failures", "switches", "last_transition_at"}
+    if not isinstance(state, dict) or state.keys() - fields or state.get("schema") != 1:
+        return False
+    if not _valid_target(state.get("active_sha"), 1):
+        return False
+    failures, switches = state.get("failures"), state.get("switches")
+    if not _valid_failures(failures):
+        return False
+    if not _valid_switches(switches):
+        return False
+    phase = state.get("phase")
+    if phase in _PENDING_PHASES:
+        return state.get("previous_sha") == state["active_sha"] and _valid_target(state.get("target_sha"), 1)
+    return phase in ("committed", "backoff", "blocked")
+
+
+class _UpdateStore:
+    """仅启动器持有。active_sha 始终指向最后一次确认的健康版本。"""
+
+    def __init__(self, host):
+        host = _validate_host_id(host)
+        self.path = Path.home() / ".local/share/labmon/agent" / host / "labmon_agent.py"
+        self.backup = self.path.with_suffix(".py.bak")
+        self.ledger = Path(_agent_state_dir()) / ("agent-%s.update.json" % host)
+        self.state = {}
+        self.origin = time.time() - time.monotonic()
+
+    def now(self):
+        return self.origin + time.monotonic()
+
+    def save(self, phase, **fields):
+        state = dict(self.state, phase=phase, last_transition_at=self.now(), **fields)
+        _publish_bytes(self.ledger, json.dumps(state, allow_nan=False).encode())
+        self.state = state
+
+    def recover(self, installed):
+        _check_update_dir(self.ledger.parent)
+        _check_update_dir(self.path.parent)
+        for path in (self.ledger, self.path, self.backup):
+            _safe_path(path)
+        if not self.ledger.exists():
+            _publish_bytes(self.path, installed)
+            self.save("committed", schema=1, active_sha=hashlib.sha256(installed).hexdigest(),
+                      failures={}, switches=[])
+        else:
+            self.state = json.loads(self.ledger.read_bytes())
+            if not _valid_ledger(self.state):
+                raise ValueError("更新账本损坏")
+            self._bound_clock()
+            if self.state["phase"] in _PENDING_PHASES:
+                self.rollback("interrupted")
+        return _verified_bytes(self.path, self.state["active_sha"])
+
+    def _bound_clock(self):
+        now = self.now()
+        self.state["switches"] = [min(t, now) for t in self.state["switches"]]
+        for record in self.state["failures"].values():
+            record["retry_at"] = min(record["retry_at"], now + _BACKOFF[min(record["count"]-1, 3)] * 1.2)
+
+    def recent(self):
+        return [t for t in self.state["switches"] if t > self.now() - 1800]
+
+    def allowed(self, sha):
+        failure = self.state["failures"].get(sha, {})
+        return (sha != self.state["active_sha"] and len(self.recent()) < 3
+                and not failure.get("blocked") and self.now() >= failure.get("retry_at", 0))
+
+    def fail(self, sha, kind):
+        failures = self.state["failures"].copy()
+        count = failures.pop(sha, {}).get("count", 0) + 1
+        blocked = count >= (3 if kind == "startup" else 5)
+        delay = 0 if blocked else _BACKOFF[count - 1] * random.uniform(1, 1.2)
+        failures[sha] = dict(count=count, blocked=blocked, retry_at=self.now() + delay, kind=kind)
+        if len(failures) > 8:
+            del failures[next(iter(failures))]
+        self.save("blocked" if blocked else "backoff", failures=failures, target_sha=sha)
+
+    def publish(self, tmp, sha, size, tx):
+        data = _verified_bytes(tmp, sha)
+        if len(data) != size:
+            raise ValueError("源码长度不一致")
+        old = self.state["active_sha"]
+        _publish_bytes(self.backup, _verified_bytes(self.path, old))
+        _verified_bytes(self.backup, old)
+        self.save("publishing", previous_sha=old, target_sha=sha, transaction_id=tx)
+        _replace_source(tmp, self.path)
+        if _verified_bytes(self.path, sha) != data:
+            raise ValueError("发布后源码不一致")
+        self.save("preparing")
+        return data
+
+    def rollback(self, kind):
+        if self.state["phase"] in _PENDING_PHASES:
+            previous = self.state["active_sha"]
+            _publish_bytes(self.path, _verified_bytes(self.backup, previous))
+            _verified_bytes(self.path, previous)
+        if kind:
+            self.fail(self.state["target_sha"], kind)
+        else:
+            self.save("committed")
+
+    def commit(self):
+        sha = self.state["target_sha"]
+        _verified_bytes(self.path, sha)
+        failures = self.state["failures"].copy()
+        failures.pop(sha, None)
+        self.save("committed", active_sha=sha, failures=failures)
+
+
+def _sync_delay(agent, backoff):
+    try:
+        ok, code = agent.sync_once()
+    except Exception as exc:
+        _log("同步异常：%s，%.1f 秒后重试" % (exc, backoff))
+        ok, code = False, 0
+    if ok:
+        return agent.interval, 2.0, True
+    if code == 401:
+        _log("同步认证失败（401），60 秒后重试")
+        return 60.0, backoff, False
+    jitter = random.uniform(0.0, min(2.0, backoff * 0.25))
+    return backoff + jitter, min(30.0, backoff * 2.0), False
+
+
+def _send_message(stream, identity, event, **fields):
+    payload = dict(fields, event=event, identity=identity)
+    stream.write(json.dumps(payload).encode("ascii") + b"\n")
+    stream.flush()
+
+
+class _ResidentAgent(LabmonAgent):
+    """仅常驻控制进程参与交接。管道线程只变更意图，同步线程负责确认安全点。"""
+
+    def __init__(self, config, identity, enabled, output):
+        self._redirect_handler = _NoRedirect()
+        super().__init__(**config)
+        self.identity = identity
+        self.enabled = enabled
+        self.output = output
+        self.control = threading.Lock()
+        self.ownership = contextlib.ExitStack()
+        self._poll_stop = threading.Event()
+        self.poll_done = threading.Event()
+        self.poll_thread = None
+        self.sync_thread = None
+        self.drain = None
+        self.paused = True
+        self.synced = False
+        self.offer = None
+        self.normal = False
+        self.cursors = {}
+        self.read_ids = {}
+
+    def _collect_meta(self, data_root=None, *, status=None):
+        meta = super()._collect_meta(data_root, status=status)
+        meta.update(agent_sha=self.identity[1], agent_update_protocol=AGENT_UPDATE_PROTOCOL,
+                    agent_update_enabled=self.enabled)
+        return meta
+
+    def _apply_sync_response(self, resp, degraded):
+        # 后续包请求或 ACK 也会改 last_base，必须在应用响应前取值。
+        base = self.http.last_base()
+        changed = super()._apply_sync_response(resp, degraded)
+        self.normal = not degraded and not changed
+        self.offer = None
+        sha, size = resp.get("agent_sha"), resp.get("agent_size")
+        protocol = resp.get("agent_update_protocol")
+        if (self.enabled and type(protocol) is int and protocol == AGENT_UPDATE_PROTOCOL
+                and _valid_target(sha, size) and base and base.startswith("https://")):
+            self.offer = [base, sha, size]
+        return changed
+
+    def _read_tail_jsonl(self, path, offset_attr, *args, **kwargs):
+        name = os.path.basename(path).split(".")[0]
+        self.read_ids[name] = self._completion_cursor(name, 0)
+        before = self._completion_cursor(name, getattr(self, offset_attr))
+        if self.cursors.get(name) != before or before is None:
+            setattr(self, offset_attr, 0)
+        return super()._read_tail_jsonl(path, offset_attr, *args, **kwargs)
+
+    def _snapshot(self):
+        return dict(worker_home=self.worker_home, data_root=self.data_root,
+                    cursors=self.cursors, batch=self._batch_bytes, first=self._first_sync)
+
+    def _restore(self, state):
+        self._apply_host_cfg({k: state[k] for k in ("worker_home", "data_root")})
+        self._clear_sync_ack()
+        self._bundle_sha = self._read_bundle_sha()
+        self._first_sync = state["first"]
+        self._put_sig = self._poll_seen_put_sig = ""
+        self._batch_bytes = state["batch"]
+        self.cursors = state["cursors"]
+        for key, attr in (("events", "_ev_offset"), ("usage", "_usage_offset")):
+            saved = self.cursors.get(key)
+            valid = saved and saved == self._completion_cursor(key, saved[2])
+            setattr(self, attr, saved[2] if valid else 0)
+
+    def _poll_until_drained(self):
+        try:
+            self._poll_loop()
+        finally:
+            self.poll_done.set()
+            self._wake_sync.set()
+
+    def _start_poll(self):
+        self._poll_stop.clear()
+        self.poll_done.clear()
+        self.poll_thread = threading.Thread(target=self._poll_until_drained, name="agent-poll")
+        self.poll_thread.start()
+
+    def _activate(self, state):
+        if self.paused:
+            # 启动器意外退出后，旧进程仍可能在完成命令。直到旧进程排空才允许新实例接单。
+            path = os.path.join(_agent_state_dir(), "agent-%s.control.lock" % self.host_id)
+            self.ownership.enter_context(_FileLock(path))
+            if state:
+                self._restore(state)
+            if self.synced:
+                self._start_poll()
+        self.paused = False
+        self.drain = None
+        if self.sync_thread is None:
+            self.sync_thread = threading.Thread(target=self._loop, name="agent-sync")
+            self.sync_thread.start()
+
+    def command(self, msg):
+        with self.control:
+            event = msg["event"]
+            if event == "DRAIN":
+                self.drain = msg["identity"]
+                self._poll_stop.set()
+            elif event == "ACTIVATE":
+                self._activate(msg.get("state"))
+            elif event == "HEALTH":
+                if self.synced and self.sync_thread.is_alive() and self.poll_thread and self.poll_thread.is_alive():
+                    _send_message(self.output, self.identity, "HEALTHY")
+                return
+            self._wake_sync.set()
+
+    def _can_sync(self):
+        if self.paused:
+            return False
+        polling = self.poll_thread and not self.poll_done.is_set()
+        if self.drain and not polling:
+            self.paused = True
+            self.ownership.close()
+            _send_message(self.output, self.drain, "QUIESCED", state=self._snapshot())
+            return False
+        if self.synced and not polling and not self.drain:
+            self._start_poll()
+        return True
+
+    def _after_sync(self):
+        for name, offset in (("events", self._ev_offset), ("usage", self._usage_offset)):
+            if name in self.read_ids:
+                same_file = self.read_ids.pop(name) == self._completion_cursor(name, 0)
+                self.cursors[name] = self._completion_cursor(name, offset) if same_file else None
+        if self.normal and not self.synced and not self._stop.is_set():
+            self.synced = True
+            if not self.drain:
+                self._start_poll()
+            _send_message(self.output, self.identity, "ACTIVE", offer=self.offer)
+        _send_message(self.output, self.identity, "SYNC", offer=self.offer, state=self._snapshot())
+
+    def _loop(self):
+        backoff = 2.0
+        while True:
+            with self.control:
+                if self._stop.is_set():
+                    return
+                self._wake_sync.clear()
+                active = self._can_sync()
+            if not active:
+                self._wake_sync.wait()
+                continue
+            delay, backoff, ok = _sync_delay(self, backoff)
+            with self.control:
+                if ok:
+                    with contextlib.suppress(BrokenPipeError):
+                        self._after_sync()
+                if self.drain and not (self.poll_thread and self.poll_thread.is_alive()):
+                    delay = 0
+            self._wake_sync.wait(delay)
+
+    def close(self):
+        with self.control:
+            self.stop()
+            self._poll_stop.set()
+        for thread in (self.sync_thread, self.poll_thread):
+            if thread:
+                thread.join()
+        self.ownership.close()
+
+
+def _run_agent_controller(source):
+    """预启动期间仅复核发布入口，管道 EOF 与 RETIRE 都停止接单并等待在途请求。"""
+    reader, writer = sys.stdin.buffer, sys.stdout.buffer
+    msg = json.loads(reader.readline())
+    identity = msg["identity"]
+    if identity[1] != hashlib.sha256(source).hexdigest():
+        return 1
+    if msg.get("log_file"):
+        _configure_log_file(msg["log_file"])
+    agent = _ResidentAgent(msg["config"], identity, msg["enabled"], writer)
+    try:
+        if msg.get("base"):
+            _source_request(agent.http, msg["base"], identity[1], len(source))
+        _send_message(writer, identity, "READY")
+        for line in reader:
+            cmd = json.loads(line)
+            if cmd["event"] == "RETIRE":
+                break
+            agent.command(cmd)
+    except _Deferred:
+        _send_message(writer, identity, "DEFER")
+    except (OSError, ValueError, http.client.HTTPException):
+        with contextlib.suppress(OSError):
+            _send_message(writer, identity, "ERROR")
+    finally:
+        agent.close()
+    return 0
+
+
+class _ControllerProcess:
+    """每个控制进程一对匿名管道。仅回收持有句柄的直接子进程。"""
+
+    def __init__(self, source, path, tx, config, enabled, base=None):
+        self.identity = [tx, hashlib.sha256(source).hexdigest()]
+        self.events = queue.Queue()
+        self.offer = None
+        self.state = None
+        self.active = False
+        self.proc = subprocess.Popen(
+            _controller_command(_START_CONTROLLER, path, len(source)), stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, env=LabmonAgent._clean_child_env(), close_fds=True,
+            start_new_session=os.name != "nt", **_no_window_kwargs())
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+        try:
+            self.proc.stdin.write(source)
+            self.send("INIT", config=config, enabled=enabled, base=base, log_file=_LOG_FILE)
+        except BaseException:
+            self.close()
+            raise
+
+    def _read(self):
+        try:
+            for line in self.proc.stdout:
+                msg = json.loads(line)
+                if msg["event"] == "SYNC" and msg["identity"] == self.identity:
+                    self.state = msg["state"]
+                    self.offer = msg["offer"]
+                else:
+                    self.events.put(msg)
+        finally:
+            self.events.put(dict(event="EOF", identity=self.identity))
+
+    def send(self, event, identity=None, **fields):
+        if event == "ACTIVATE":
+            self.active = True
+        _send_message(self.proc.stdin, identity or self.identity, event, **fields)
+
+    def _check_event(self, event):
+        if event == "DEFER":
+            raise _Deferred
+        if event == "ERROR":
+            raise OSError("候选复核失败")
+        if event == "EOF" or self.proc.poll() is not None:
+            raise _BadSource
+
+    def expect(self, event, timeout, stopping, identity=None):
+        deadline = time.monotonic() + timeout
+        while not stopping():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError(event)
+            try:
+                msg = self.events.get(timeout=min(0.25, left))
+            except queue.Empty:
+                continue
+            self._check_event(msg["event"])
+            if msg["identity"] == (identity or self.identity) and msg["event"] == event:
+                return msg
+        raise _Deferred
+
+    def close(self):
+        with contextlib.suppress(OSError, ValueError):
+            self.send("RETIRE")
+        with contextlib.suppress(OSError):
+            self.proc.stdin.close()
+        try:
+            self.proc.wait(timeout=None if self.active else 2)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        self.reader.join()
+        self.proc.stdout.close()
+
+
+@contextlib.contextmanager
+def _instance(host, worker_home):
+    host = _validate_host_id(host)
+    Path(_agent_state_dir()).mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = os.path.join(_agent_state_dir(), "agent-%s.lock" % host)
+    with _FileLock(lock, nonblocking=True):
+        pid, started = os.getpid(), time.time()
+        pid_file, stop_file = _pid_file_path(host), _stop_file_path(host)
+        info = dict(pid=pid, host=host, t=started)
+        if os.name == "nt" or sys.platform == "win32":
+            stamp = _win_proc_start(pid, worker_home)
+            if stamp is not None:
+                info["proc_start"] = stamp
+        _write_atomic(pid_file, json.dumps(info))
+        try:
+            yield stop_file, pid, started
+        finally:
+            with contextlib.suppress(OSError):
+                if _read_pid_file(pid_file) == pid:
+                    os.unlink(pid_file)
+            with contextlib.suppress(OSError):
+                if _stop_file_matches(stop_file, pid, started):
+                    os.unlink(stop_file)
+
+
+def _update_enabled():
+    value = os.environ.get("LABMON_AGENT_AUTO_UPDATE", "1").strip().lower()
+    if value not in ("0", "false", "off", "1", "true", "on"):
+        _log("自动更新配置无效，本次暂停更新")
+    return value in ("1", "true", "on")
+
+
+class _AgentSupervisor:
+    """稳定启动器持有实例锁和健康版本，控制进程独占业务请求。"""
+
+    def __init__(self, config):
+        self.config = config
+        self.host = _validate_host_id(config["host_id"])
+        self.worker_home = config.get("worker_home") or os.path.join(_expand(config.get("data_root", DEFAULT_DATA_ROOT)), "labmon")
+        self.store = _UpdateStore(self.host)
+        self.enabled = _update_enabled()
+        self.stop = threading.Event()
+        keys = ("urls", "token", "ca_path", "token_file", "tls_server_name")
+        self.http = _HttpClient(redirect_handler=_NoRedirect(), **{key: config.get(key) for key in keys})
+        self.current = None
+        self.pending = None
+        self.defer_until = 0.0
+        self.guard_start = time.monotonic()
+        self.guard = [None]
+
+    def _stopping(self):
+        if self.stop.is_set():
+            return True
+        if (_stop_file_matches(*self.owner)
+                or _poll_parent_guard(self.guard, self.worker_home, self.guard_start)):
+            self.stop.set()
+        return self.stop.is_set()
+
+    def _start(self):
+        installed = _installed_source()
+        self.path = self.store.path
+        try:
+            self.source = self.store.recover(installed)
+        except Exception:
+            self.enabled = False
+            self.path = Path(__file__)
+            self.source = installed
+            _log("控制目录或更新账本不可用，使用安装入口，本次暂停更新")
+        self._launch()
+
+    def _launch(self, state=None):
+        proc = _ControllerProcess(self.source, self.path, os.urandom(16).hex(), self.config, self.enabled)
+        try:
+            proc.expect("READY", 10, self._stopping)
+            proc.send("ACTIVATE", state=state)
+        except BaseException:
+            proc.close()
+            raise
+        self.current = proc
+
+    def _prepare(self, offer, tx):
+        base, sha, size = offer
+        with _staged(self.path, lambda stream: _source_request(self.http, base, sha, size, stream)) as tmp:
+            _verified_bytes(tmp, sha)
+            _check_controller(tmp)
+            if self._stopping() or self.current.offer != offer:
+                raise _Deferred
+            _source_request(self.http, base, sha, size)
+            return self.store.publish(tmp, sha, size, tx)
+
+    def _handoff(self, candidate, offer):
+        candidate.expect("READY", 10, self._stopping)
+        if self.current.offer != offer or self._stopping():
+            raise _Deferred
+        self.store.save("draining")
+        state = self._drain(candidate.identity, offer)
+        self.store.save("probation", switches=self.store.recent() + [self.store.now()])
+        start = time.monotonic()
+        candidate.send("ACTIVATE", state=state)
+        active = candidate.expect("ACTIVE", _SYNC_SECONDS, self._stopping)
+        if active.get("offer") != offer:
+            raise _Deferred
+        self._health(candidate, start)
+        if self._stopping():
+            raise _Deferred
+        _source_request(self.http, *offer)
+        if candidate.proc.poll() is not None:
+            raise _BadSource
+        if candidate.offer != offer or self._stopping():
+            raise _Deferred
+        self.store.commit()
+
+    def _drain(self, identity, offer):
+        self.current.send("DRAIN", identity)
+        try:
+            paused = self.current.expect("QUIESCED", _DRAIN_SECONDS, self._stopping, identity)
+        except TimeoutError:
+            raise _Deferred from None
+        if self.current.offer != offer or self._stopping():
+            raise _Deferred
+        _source_request(self.http, *offer)
+        if self._stopping():
+            raise _Deferred
+        return paused["state"]
+
+    def _health(self, candidate, start, *, clock=time.monotonic):
+        deadline = start + _HEALTH_SECONDS
+        while clock() < deadline:
+            if candidate.proc.poll() is not None:
+                raise _BadSource
+            if self._stopping():
+                raise _Deferred
+            self.stop.wait(min(0.25, max(0, deadline - clock())))
+        candidate.send("HEALTH")
+        candidate.expect("HEALTHY", 5, self._stopping)
+
+    def _restore(self, candidate, sha, kind):
+        state = None
+        if candidate:
+            candidate.close()
+            state = candidate.state
+        phase = self.store.state["phase"]
+        if self._stopping():
+            kind = None
+        try:
+            if phase in _PENDING_PHASES:
+                self.store.rollback(kind)
+            elif kind:
+                self.store.fail(sha, kind)
+        except Exception:
+            self.enabled = False
+            _log("更新状态无法恢复，保留原控制进程，本次暂停更新")
+        if not self._stopping():
+            self._resume(phase, state)
+            self.defer_until = time.monotonic() + 60 if kind is None else 0
+
+    def _resume(self, phase, state):
+        if self.current.proc.poll() is not None:
+            self.current.close()
+            self._launch(state or self.current.state)
+        elif phase in ("draining", "probation"):
+            self.current.send("ACTIVATE", state=state)
+
+    def _update(self, offer):
+        base, sha, _ = offer
+        tx = os.urandom(16).hex()
+        candidate = None
+        try:
+            source = self._prepare(offer, tx)
+            candidate = _ControllerProcess(source, self.path, tx, self.config, self.enabled, base)
+            self._handoff(candidate, offer)
+        except Exception as exc:
+            kind = None if isinstance(exc, _Deferred) else "startup" if isinstance(exc, _BadSource) else "update"
+            if kind:
+                _log("Agent 更新未完成，保留原版本（%s）" % self.store.state["phase"])
+            self._restore(candidate, sha, kind)
+            return
+        old, self.current, self.source = self.current, candidate, source
+        old.close()
+        _log("Agent 控制进程已更新")
+
+    def _tick(self):
+        offer = self.current.offer
+        if not self.enabled or not offer or not self.store.allowed(offer[1]):
+            self.pending = None
+            return
+        now = time.monotonic()
+        if self.pending != offer:
+            self.pending = offer
+            self.due = now + random.uniform(0, 60)
+        if now >= max(self.due, self.defer_until):
+            self.pending = None
+            self._update(offer)
+
+    def run(self):
+        with _instance(self.host, self.worker_home) as self.owner:
+            try:
+                self._start()
+                while not self._stopping():
+                    if self.current.proc.poll() is not None:
+                        return 1
+                    self._tick()
+                    self.stop.wait(0.5)
+            except _Deferred:
+                if not self._stopping():
+                    raise
+            finally:
+                if self.current:
+                    self.current.close()
+        return 0
+
+
+def _register_resident(sub):
     for name, desc in (("run", "前台或守护模式运行 Agent"), ("install", "安装为本机常驻服务（macOS launchd / Linux systemd / Windows Task Scheduler）")):
         p = sub.add_parser(name, help=desc)
         p.add_argument("--url", "--server", dest="url", required=True, help="看板根地址（多个地址用逗号分隔，主备自动切换）")
@@ -5875,6 +6704,16 @@ def main(argv: Optional[List[str]] = None, *, ephemeral_cls=EphemeralAgent) -> i
     p_un = sub.add_parser("uninstall", help="卸载本机常驻 Agent 服务并清理令牌文件")
     p_un.add_argument("--host", required=True, help="host_id")
 
+
+def main(argv: Optional[List[str]] = None, *, ephemeral_cls=EphemeralAgent) -> int:
+    ap = argparse.ArgumentParser(
+        prog="labmon_agent",
+        description="labmon 出站 HTTPS Agent 客户端（免入站 SSH）",
+        allow_abbrev=False,
+    )
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    _register_resident(sub)
     p_eph = sub.add_parser(
         "ephemeral",
         help="在 Colab 等临时实例以临时出站 Agent 模式运行统一 labmon/worker/",
@@ -5965,13 +6804,14 @@ def main(argv: Optional[List[str]] = None, *, ephemeral_cls=EphemeralAgent) -> i
     if args.log_file:
         _configure_log_file(args.log_file)
     try:
+        args.host = _validate_host_id(args.host)
         tok = _resolve_token(args.token, args.token_file, args.host)
         # 解析令牌后立即从本进程环境抹除，确保后续任何 worker/探针/实验子进程都不可能继承凭据
         os.environ.pop("LABMON_AGENT_TOKEN", None)
         tok_file = args.token_file or (_token_file_path(args.host) if os.path.isfile(_token_file_path(args.host)) else None)
         urls = [u.strip() for u in args.url.split(",") if u.strip()]
-        agent = LabmonAgent(
-            urls, args.host, tok,
+        config = dict(
+            urls=urls, host_id=args.host, token=tok,
             ca_path=args.ca,
             data_root=args.data_root,
             worker_home=args.worker_home,
@@ -5981,18 +6821,20 @@ def main(argv: Optional[List[str]] = None, *, ephemeral_cls=EphemeralAgent) -> i
             tls_server_name=args.tls_server_name,
         )
         if args.once:
-            ok, code = agent.sync_once()
+            ok, code = LabmonAgent(**config).sync_once()
             return 0 if ok else (2 if code == 401 else 1)
 
+        supervisor = _AgentSupervisor(config)
+
         def _on_sig(_signum, _frame):
-            agent.stop()
+            supervisor.stop.set()
 
         for sig in (signal.SIGTERM, signal.SIGINT):
             try:
                 signal.signal(sig, _on_sig)
             except (ValueError, OSError):
                 pass
-        return agent.run_forever()
+        return supervisor.run()
     except Exception as exc:
         if args.log_file:
             _log("运行异常退出：%s" % exc)

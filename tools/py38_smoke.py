@@ -148,6 +148,16 @@ def _check_inproc_core_apis(tmpdir: Path, qroot: Path) -> None:
     tok = labmon_agent._resolve_token("demo-token", None, "h1")
     launcher_src = labmon_agent._build_win_launcher_source("/tmp/bin", "/tmp/agent.py")
     compile(launcher_src, "<win_launcher>", "exec")
+    labmon_agent._check_controller(labmon_agent.__file__)
+    controller = labmon_agent._ControllerProcess(
+        labmon_agent._installed_source(), labmon_agent.__file__, "smoke",
+        dict(urls=["https://example.com"], host_id="host-a", token="lma_test",
+             data_root=str(tmpdir), worker_home=str(tmpdir / "worker")), False)
+    try:
+        controller.expect("READY", 10, lambda: False)
+    finally:
+        controller.close()
+    _run_cmd([sys.executable, "-I", "-B", labmon_agent.__file__, "ephemeral", "--help"])
     if tok != "demo-token" or not launcher_src.strip():
         raise RuntimeError("labmon_agent 核心函数返回异常")
 

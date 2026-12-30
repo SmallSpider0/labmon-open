@@ -22,7 +22,7 @@ class OpenApiRatchetTest(SmallTest):
 
     def test_routes_and_authoritative_enums(self):
         gen.check_sources()
-        self.assertEqual(len(serve.ROUTES), 196)
+        self.assertEqual(len(serve.ROUTES), 197)
         for op in contract.OPERATIONS:
             route = serve.route_of(op.method, op.path)
             for key in ("method", "handler", "scope", "admin", "lan", "own", "ops"):
@@ -50,7 +50,7 @@ class OpenApiRatchetTest(SmallTest):
         doc = json.loads(raw)
         self.assertEqual(doc["openapi"], "3.1.0")
         self.assertTrue(doc["info"]["version"] and doc["info"]["title"])
-        self.assertEqual(doc["x-coverage"], {"frozenRoutes": 196, "full": 3, "projection": 1, "unmigrated": 192})
+        self.assertEqual(doc["x-coverage"], {"frozenRoutes": 197, "full": 3, "projection": 1, "unmigrated": 193})
         self.assertEqual(set(doc["paths"]), {"/records.json", "/api/me", "/overview.json", "/api/report/triage"})
         self.assertEqual(set(doc["components"]["securitySchemes"]), {"session", "bearer"})
         schemas = doc["components"]["schemas"]
