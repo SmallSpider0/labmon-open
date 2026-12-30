@@ -275,7 +275,7 @@ def _collect_disk_deps(project, root, jobs, parsed, cur, done, failed, peer_queu
         d_done |= {(qp, n) for n in pm_done}
         d_failed |= {(qp, n) for n in pm_failed}
         d_pending |= {(qp, n) for n in pm_pending}
-    return d_done, d_failed, d_pending
+    return sorted(d_done), sorted(d_failed), sorted(d_pending)
 
 
 def rewrite_par_header(text, par=None, per_host=None):
@@ -467,12 +467,42 @@ def _check_limits(cfg, lines, ctx):
     check(cfg["job_limit"], lines)
 
 
+def move_path(home, key):
+    return os.path.join(_P.joint_dir(home), key + ".moves")
+
+
+def _edit_rows(cfg, ctx, path, text, names, *, adding=False):
+    """持清单锁清理同名移池意图。只使用代办端的登记目录，追加也清掉中断编辑的残留。"""
+    key, home = cfg.get("joint_id"), ctx.get("default_worker_home")
+    if key and home:
+        if "joint_fences" not in cfg or not re.fullmatch("[0-9a-f]{32}", key):
+            raise _OpError(409, "无法核实联合登记")
+        journal = move_path(home, key)
+        try:
+            moves = _P.read_reg(journal)
+        except FileNotFoundError:
+            moves = {}
+        except (ValueError, TypeError, OSError) as exc:
+            raise _OpError(503, "移池记录不可核实，未改清单") from exc
+        if moves.keys() & names:
+            kept = json.dumps({k: v for k, v in moves.items() if k not in names})
+            if adding:  # 新行可见之前先撤销上次删除中断留下的同名意图。
+                _write_atomic(journal, kept)
+            else:
+                _write_atomic(path, text)
+                try:
+                    return _write_atomic(journal, kept)
+                except OSError as exc:
+                    raise _OpError(502, "清单已写入，移池记录清理失败") from exc
+    _write_atomic(path, text)
+
+
 def op_queue_add(cfg, *, allow_shared=True, **_ctx):
     root, jobs, project = cfg["root"], cfg["jobs"], cfg["project"]
     new_items = list(cfg.get("items") or ())
     before = cfg.get("before")
-    if cfg.get("restore") and not allow_shared:
-        return _err(400, "Agent 主机上没有算力池共享清单，不支持 restore 写回")
+    if cfg.get("restore") and not allow_shared and not cfg.get("same_ok"):
+        return _err(400, "固定清单写回须按原行核对")
     paths = _safe_list_paths(root, jobs)
     jp = paths[0] if paths else None
     if not jp or not os.path.isfile(jp):
@@ -500,22 +530,15 @@ def op_queue_add(cfg, *, allow_shared=True, **_ctx):
             pos = {}
             for idx, nm, _, _ in parsed:
                 pos.setdefault(nm, idx)
-            at, tail = {}, []
+            at = {}
             for it in new_items:
-                if it.get("before") in pos:
-                    at.setdefault(pos[it["before"]], []).append(it["line"])
-                else:
-                    tail.append(it["line"])
+                at.setdefault(pos.get(it.get("before")), []).append(it["line"])
             merged_lines = []
             for i, line in enumerate(raw_lines):
                 merged_lines += at.get(i, []) + [line]
-            merged_lines += tail
+            merged_lines += at.get(None, [])
         elif before:
-            hit_idx = None
-            for idx, nm, _, _ in parsed:
-                if nm == before:
-                    hit_idx = idx
-                    break
+            hit_idx = next((idx for idx, nm, _, _ in parsed if nm == before), None)
             if hit_idx is None:
                 return _err(404, "找不到插前目标任务：%s" % before)
             if before in cur or before in done or before in failed:
@@ -532,14 +555,9 @@ def op_queue_add(cfg, *, allow_shared=True, **_ctx):
             if cfg.get("preview") and cfg.get("job_limit"):
                 return {"ok": True}
         if new_items and not cfg.get("preview"):
-            _write_atomic(jp, merged_txt)
-    return {
-        "ok": True,
-        "added": [it["name"] for it in new_items],
-        "already": already,
-        "total": len(_P.parse_job_lines(merged_txt)),
-        "before": before,
-    }
+            _edit_rows(cfg, _ctx, jp, merged_txt, {it["name"] for it in new_items}, adding=True)
+    return dict(ok=True, added=[it["name"] for it in new_items], already=already,
+                total=len(_P.parse_job_lines(merged_txt)), before=before)
 
 
 def _list_removable_marks(st_dir, targets, *, shared=False, keep_names=(), cur=(), entries=None):
@@ -718,20 +736,12 @@ def op_queue_rm(cfg, **_ctx):
         kept = [line for i, line in enumerate(raw_lines) if i not in drop_idx]
         new_txt = "\n".join(kept) + ("\n" if kept else "")
         if not dry_run:
-            _write_atomic(jp, new_txt)
+            _edit_rows(cfg, _ctx, jp, new_txt, want)
             _drop_current(st_dir, forced_names)
             if cleaned_marks:
                 _remove_marks(st_dir, cleaned_marks)
-    return {
-        "ok": True,
-        "dry_run": dry_run,
-        "removed": removed,
-        "cascaded": cascaded,
-        "forced": forced,
-        "cleaned_marks": cleaned_marks,
-        "gone": gone,
-        "remaining": len(_P.parse_job_lines(new_txt)),
-    }
+    return dict(ok=True, dry_run=dry_run, removed=removed, cascaded=cascaded, forced=forced,
+                cleaned_marks=cleaned_marks, gone=gone, remaining=len(_P.parse_job_lines(new_txt)))
 
 
 def _wake_queue(jp, previous=None):
@@ -947,8 +957,8 @@ def op_queue_retry(cfg, **_ctx):
 def op_queue_extract(cfg, *, allow_shared=True, **_ctx):
     root, jobs = cfg["root"], cfg["jobs"]
     names = list(cfg.get("names") or ())
-    if cfg.get("cut") and not allow_shared:
-        return _err(400, "Agent 主机上没有算力池共享清单，不支持剪行")
+    if cfg.get("cut") and not allow_shared and cfg.get("expect") is None:
+        return _err(400, "固定清单剪行须提供预检原行")
     paths = _safe_list_paths(root, jobs)
     jp = paths[0] if paths else None
     if not jp or not os.path.isfile(jp):
@@ -988,17 +998,9 @@ def op_queue_extract(cfg, *, allow_shared=True, **_ctx):
             if cfg.get("expect") is not None and lines != cfg["expect"]:
                 return _err(409, "源清单里这几行刚被改过，没有挪：请重试")
             kept = [line for i, line in enumerate(txt.splitlines()) if i not in drop_idx]
-            _write_atomic(jp, "\n".join(kept) + ("\n" if kept else ""))
-    return {
-        "ok": True,
-        "lines": lines,
-        "anchors": anchors,
-        "done": sorted(done),
-        "failed": sorted(failed),
-        "disk_done": [list(x) for x in sorted(d_done)],
-        "disk_failed": [list(x) for x in sorted(d_failed)],
-        "disk_pending": [list(x) for x in sorted(d_pending)],
-    }
+            _edit_rows(cfg, _ctx, jp, "\n".join(kept) + ("\n" if kept else ""), want)
+    return dict(ok=True, lines=lines, anchors=anchors, done=sorted(done), failed=sorted(failed),
+                disk_done=list(map(list, d_done)), disk_failed=list(map(list, d_failed)), disk_pending=list(map(list, d_pending)))
 
 
 def op_queue_reorder(cfg, **_ctx):

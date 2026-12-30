@@ -1869,9 +1869,7 @@ class _QueueMove:
 
         peer_queues = _peer_queues(self.src, snap) if self.before_name else None
 
-        # 步骤 1：在源清单锁内预检并抽取原行（只读）。算力池共享清单（#581）的源在校验都过了之后，再进同一把锁剪掉（步骤 1b）：
-        # 池内各台随时在这把锁里认领，先写目标再删源的话，中间被认领的行会两边都跑
-        self.cut = bool(self.src.get("shared"))
+        # 先读原行，所有预检通过后再持锁核对并剪下。
         self.ext_spec = {
             **_queue_path_spec(self.src), "names": self.clean_names, "project": self.project,
             **({"peer_queues": peer_queues} if peer_queues is not None else {}),
@@ -1924,7 +1922,7 @@ class _QueueMove:
 
     def _check_destination(self) -> None:
         # 步骤 1a：只读预检目标清单，动源之前把目标会拒的先拒掉：清单在不在、同名行（整行一字不差且还没跑的算上次已挪过，
-        # 写入时不重写；内容不同、在跑、已结束的拒绝）、插前锚点。成环等只有写入时才知道的，写入拒了共享清单源照样写回
+        # 写入时不重写；内容不同、在跑、已结束的拒绝）、插前锚点。成环等只有写入时才知道的，写入被拒就按原位置写回
         rows = self._rows(self.dst)
         if rows is None:
             raise QueueError(502, f"读不了目标清单 {self.where_dst}，没有挪：请确认清单存在、主机连得上后重试")
@@ -1941,7 +1939,7 @@ class _QueueMove:
         try:
             res = _run_remote(reg["host"], reg["home"], "queue_ls", {"items": [_queue_path_spec(reg)]},
                               ssh_fn=self.ssh_fn, who=self.who)
-        except QueueError:
+        except (QueueError, OSError, UnicodeError):
             return None
         it = (res.get("items") or [{}])[0]
         if it.get("error"):
@@ -1964,11 +1962,14 @@ class _QueueMove:
         return "done" if not named else "refused" if ident == len(self.want) else "unknown"
 
     def _apply(self, reg: dict, op: str, spec: dict, kind: str) -> tuple[str, QueueError | None, dict]:
-        """挪行的一步写（剪源、写目标、写回源、删源）：done 做成了、refused 没做（远端明确拒了，或核过没做）、unknown 不知道。
+        """挪行的一步写（剪源、写目标、写回源）：done 做成了、refused 没做（远端明确拒了，或核过没做）、unknown 不知道。
         写入带 same_ok、删除带 expect，都按内容幂等；回包丢了（502）原样再发一次，再发还不成就按内容只读核一遍
         （旧版 Agent 不认这两个参数时，再发会报同名已在或找不到，靠这一遍不误判）；核不清就是不知道。"""
         def _call() -> dict:
-            return _run_remote(reg["host"], reg["home"], op, spec, ssh_fn=self.ssh_fn, who=self.who)
+            try:
+                return _run_remote(reg["host"], reg["home"], op, spec, ssh_fn=self.ssh_fn, who=self.who)
+            except (OSError, UnicodeError) as exc:
+                raise QueueError(502, "挪行回执读取失败，操作可能已生效", maybe=True) from exc
         try:
             return "done", None, _call()
         except QueueError as e:
@@ -1991,7 +1992,7 @@ class _QueueMove:
         return QueueError(code, msg)
 
     def _restore(self, why: str, maybe: bool = False) -> QueueError:
-        """共享清单源已剪掉（maybe：剪的那一步结果确定不了）、后面一步失败：按预读的原行写回源清单，各回原位置（anchors）。
+        """源行已剪掉（maybe：剪的那一步结果确定不了）、后面一步失败：按预读的原行写回源清单，各回原位置（anchors）。
         写回按内容幂等：整行原样已在的不重写（没剪）；写不回也核不清就把原行写进报错并记录，绝不静默丢任务。"""
         anchors = self.ext.get("anchors") or {}
         st, e, res = self._apply(self.src, "queue_add", {
@@ -2007,45 +2008,30 @@ class _QueueMove:
                                 "没有这几行就按原位置补回：" + " | ".join(self.raw_lines))
 
     def _transfer(self, parsed_items: list[dict]) -> None:
-        # _apply 仅在成功时可能没有异常，解包后需在失败分支显式收窄 e。
-        # 步骤 1b：共享清单的源在清单锁内再核一遍（没被认领、没标完、没待核验，行文本还是预读的原样）后剪掉。
-        # 远端明确拒了的没剪；回包丢了先原样再发、按内容核，还确定不了就按预读的原行写回（整行原样已在的不重写）
-        if self.cut:
-            st, e, _ = self._apply(self.src, "queue_extract", dict(self.ext_spec, cut=True, expect=self.raw_lines), "rm")
-            if st == "refused" and cast(QueueError, e).code == 502:
-                raise QueueError(502, f"从源清单剪下这几行时出错（{cast(QueueError, e).msg}）；按整行核对过，源清单没动，没有挪") from e
+        # 启动也持有源清单锁。剪下之后，旧窗口选中的行无法再通过启动复核。
+        st, e, _ = self._apply(self.src, "queue_extract", dict(self.ext_spec, cut=True, expect=self.raw_lines), "rm")
+        if e:
             if st == "refused":
-                raise cast(QueueError, e)
+                if e.code == 502:
+                    raise QueueError(502, f"从源清单剪下这几行时出错（{e.msg}）；按整行核对过，源清单没动，没有挪") from e
+                raise e
             if st == "unknown":
-                raise self._restore(f"从源清单剪下这几行时出错（{cast(QueueError, e).msg}）", maybe=True) from e
+                raise self._restore(f"从源清单剪下这几行时出错（{e.msg}）", maybe=True) from e
 
-        # 步骤 2：写入目标清单（整份原子替换；按内容幂等，回包丢了原样再发、按内容核）。明确没写进去：共享清单源写回，别的源本来没动；
-        # 确定不了：不写回也不删源，报错带原行并记录，免得同一行两边都能放行
+        # 仅确定目标没有写入时才恢复源行。
         st, e, _ = self._apply(self.dst, "queue_add", {
             **_queue_path_spec(self.dst), **self.limit_spec, "project": self.project, "same_ok": True,
             "items": [{"name": it["name"], "line": it["line"]} for it in parsed_items],
             "before": self.before_name,
         }, "add")
+        if st == "done":
+            return
+        err = cast(QueueError, e)
         if st == "refused":
-            if self.cut:
-                raise self._restore(f"写入目标清单 {self.where_dst} 失败（{cast(QueueError, e).msg}）") from e
-            raise cast(QueueError, e)
-        if st == "unknown":
-            raise self._unresolved(f"写入目标清单 {self.where_dst} 时回包丢了（{cast(QueueError, e).msg}），再发一次、按整行核对也确定不了写进去没有：" + (
-                f"源清单 {self.where_src} 里这几行已剪下。请先核对目标清单：有这几行就不用管；没有就把它们补回源清单：" + " | ".join(self.raw_lines)
-                if self.cut else "源清单没动。请先核对目标清单：有这几行就从源清单删掉它们（labmon queue rm），免得两边都跑；没有就重试")) from e
-
-        # 步骤 3：从源清单删掉原样的这几行（共享清单源在步骤 1b 已剪掉）：只删整行一字不差的，已经不在的算删过；
-        # 删不掉或确定不了就报错带原行并记录（任务已在目标清单，绝不静默两边都跑）
-        if not self.cut:
-            st, e, _ = self._apply(self.src, "queue_rm", {
-                **_queue_path_spec(self.src), "names": self.clean_names, "expect": self.want,
-            }, "rm")
-            if st != "done":
-                raise self._unresolved(
-                    f"任务已写入目标清单 {self.where_dst}，但从源清单 {self.where_src} 移除{'失败' if st == 'refused' else '的结果确定不了'}（{cast(QueueError, e).msg}）；"
-                    f"请检查两份清单并清理重复行（任务：{'、'.join(self.clean_names)}）",
-                    cast(QueueError, e).code if st == "refused" and cast(QueueError, e).code < 500 else 502) from e
+            raise self._restore(f"写入目标清单 {self.where_dst} 失败（{err.msg}）") from e
+        raise self._unresolved(f"写入目标清单 {self.where_dst} 时回包丢了（{err.msg}），再发一次、按整行核对也确定不了写进去没有："
+                               f"源清单 {self.where_src} 里这几行已剪下。请先核对目标清单：有这几行就不用管；没有就把它们补回源清单："
+                               + " | ".join(self.raw_lines)) from e
 
     def _run(self, snap: dict | None) -> dict:
         parsed_items = self._preflight(snap)
@@ -2056,7 +2042,7 @@ class _QueueMove:
                 "same_ok": True, "before": self.before_name, "items": [{"name": it["name"], "line": it["line"]} for it in parsed_items],
             }, ssh_fn=self.ssh_fn, who=self.who)
         self._transfer(parsed_items)
-        # 步骤 4：审计日志
+        # 记录挪行结果
         pos = f"（插在 {self.before_name} 前）" if self.before_name else ""
         msg = (f"{self.actor} 将 {len(self.clean_names)} 条任务从 {self.src['host']}:{self.src['jobs']} 挪到 {self.dst['host']}:{self.dst['jobs']}{pos}："
                f"{'、'.join(self.clean_names[:5])}" + (f" 等 {len(self.clean_names)} 条" if len(self.clean_names) > 5 else ""))
@@ -2084,11 +2070,10 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
     - 跨清单时：
       1. 校验源/目标同项目归属、权限与路径围栏；
       2. 在源清单锁内预检并抽取原行，核对均未跑/未结束；若指定 before 且被迁行带未完 after=/afterany= 依赖则硬拒 400（复用 #291 口径）；
-      3. 只读预检目标清单（在不在、同名行按名称 + 整行核对、插前锚点），算力池共享清单的源接着在锁内剪掉；
-      4. 原子写入目标清单（校验重名与成环；共享清单源写不进去就按原位置写回）；
-      5. 再从源清单删掉原样的这几行；
-      每一步写都按内容幂等（写入 same_ok、删除 expect），回包丢了原样再发一次、再按内容核，确定不了就报错带原行并记一条 move_unresolved，绝不静默丢任务或两边都跑；
-      6. 记录看板审计日志。"""
+      3. 只读预检目标清单（在不在、同名行按名称 + 整行核对、插前锚点），接着在源清单锁内核对原行并剪下；
+      4. 原子写入目标清单（校验重名与成环；确认写入失败时按原位置写回源清单）；
+      每一步写都按内容幂等（写入 same_ok、剪行 expect），回包丢了原样再发一次、再按内容核，确定不了就报错带原行并记一条 move_unresolved，绝不静默丢任务或两边都跑；
+      5. 记录看板审计日志。"""
     from . import colabpool as CLP
     from_cp = bool(from_host and CLP.is_colab_pool_entry(from_host))
     to_cp = bool(to_host and CLP.is_colab_pool_entry(to_host))

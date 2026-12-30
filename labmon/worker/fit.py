@@ -218,6 +218,9 @@ class FitHost:
             return self.slack["throttle"] + " → 不开新车道：先减线程（按 LABMON_CPUS 设线程数与 DataLoader 进程数）"
         return None
 
+    def admission(self, r, x):
+        return _RT.move_block(self.pol.get("pool"), r.get("migration")) or _P.job_block(self.pol, x)
+
     def queue_block(self, r, x, t):
         """这一行此刻资源放得下，按这台真放行的排队规则会不会让位：与真放行同一个 admit（公平份额、屏障与回填）排一遍，
         会让位返回原因，不会为 None（算力池以前只按资源说“立刻可放行”，搬过去被屏障挡住，下一轮又搬走）。
@@ -226,7 +229,7 @@ class FitHost:
         这一行当新来的加进去：开始等的时刻为此刻（搬来的清单在那台 worker 上从头计时）；这台本来就在等的同一行（同清单同名）沿用它的 since、不重复算。
         调度设置读这台的 sched.json（Worker.policy，同真放行），用量取状态的 share.use，优先取它的 focus 临时指令。
         原因里别的项目只说“他项任务”，不写项目与任务名。"""
-        code = _P.job_block(self.pol, x)
+        code = self.admission(r, x)
         if code:
             return _P.OVERRUN_WHY if r.get("overrun") else _S.WHY[code][1]
         if _P.barrier_of(self.st, t) is None:
@@ -304,7 +307,7 @@ class FitHost:
         if (reason := _S.quota_wait(x, self.S)):
             return None, reason
         why = self.blocked(x["project"])
-        code = _P.job_block(self.pol, x)
+        code = self.admission(r, x)
         if code:
             self.last_nofit = True
             return None, _P.OVERRUN_WHY if r.get("overrun") else _S.WHY[code][1]
@@ -625,7 +628,7 @@ def fit_list(p, root, jobs, project, hosts):
                 fh.why = _P.per_host_wait(limit, used)
                 return None
             r, e, x = fh.req(q, n, c, None)
-            code = _P.job_block(fh.pol, x) or _RT.canary_block(r.get("_canary"), busy[pool_key(fh.host)])
+            code = fh.admission(r, x) or _RT.canary_block(r.get("_canary"), busy[pool_key(fh.host)])
             if code:
                 guarded.append(code)
                 fh.why = "%s：%s" % (n, _P.OVERRUN_WHY if r.get("overrun") else _S.WHY[code][1])

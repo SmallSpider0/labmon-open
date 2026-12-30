@@ -107,7 +107,7 @@ else:
         sys.exit(0)
     pkg.__path__=[path]
     import worker.ops
-options={}
+options={'default_worker_home':wh}
 if req.get('spec',{}).get('job_limit'):
     os.environ["LABMON_HOME"]=wh
     pkg.__path__=[os.path.join(wh,'worker'),os.path.join(wh,'labmon_worker.py','worker')]

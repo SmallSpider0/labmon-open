@@ -547,3 +547,82 @@ class MigrationTest(MigrationFixture, MediumTest):
         self.assertEqual(self.j["migration"]["equiv_run_min"], 21)
         self.assertEqual(self.m.load_jsonl(self.a.p.usage)[0]["migration"]["state"], "stopping")
         self.assertEqual(self.j["migration"]["projected_min"], 2400)
+
+
+class MoveLifecycleTest(MigrationFixture, MediumTest):
+    def setUp(self):
+        super().setUp()
+        self.prepare()
+        self.progress()
+        self.a.finish(self.j["key"])
+        self.spec = dict(root=str(self.root), jobs=self.path.name, joint_id=self.rid, joint_fences=self.q["_fences"],
+                         project=self.q["project"], shared=True)
+        self.assertIn("job_s0", self.m.queue.refresh_moves(self.q))
+
+    def edit(self, op, **kw):
+        res = self.m.ops.run_op(op, dict(self.spec, **kw), default_worker_home=str(self.home))
+        self.assertTrue(res["ok"], res)
+        return res
+
+    def test_remove_and_reuse(self):
+        self.edit("queue_rm", names=["job_s0"], cascade_after=True)
+        self.assertFalse(self.m.queue.refresh_moves(self.q))
+        cmd = "true # gpus=2 vram=8 est_min=10"
+        self.edit("queue_add", items=[dict(name="job_s0", line="job_s0|" + cmd)])
+        q, = self.a.registry()
+        r = self.m.queue_req(q, self.m.job_of("job_s0", cmd))
+        self.assertNotIn("migration", r)
+        self.assertNotIn("_original_since", r)
+        self.assertTrue(self.m.load_jsonl(self.a.p.usage)[0]["migration"])
+        with patch.object(self.m.common, "load_hist", return_value=[]):
+            self.assertEqual(self.m.claim(q, r["name"], self.a.host, self.now)[0], 2)
+
+    def test_cut(self):
+        old = self.edit("queue_extract", names=["job_s0"])
+        self.assertIn("job_s0", self.m.queue.refresh_moves(self.q))
+        self.edit("queue_extract", names=["job_s0"], cut=True, expect=old["lines"])
+        self.assertFalse(self.m.queue.refresh_moves(self.q))
+
+    def test_changed_command(self):
+        cmd = "true # gpus=0 est_min=5"
+        self.path.write_text("job_s0|" + cmd + "\n")
+        q, = self.a.registry()
+        self.assertNotIn("migration", self.m.queue_req(q, self.m.job_of("job_s0", cmd)))
+        with patch.object(self.m.common, "load_hist", return_value=[]):
+            self.assertEqual(self.m.claim(q, "job_s0", self.a.host, self.now)[0], 2)
+
+    def test_original_pool(self):
+        path = config.hosts_file()
+        initial = path.read_text()
+        snap = state.snapshot()
+        previous = next(h["status"] for h in snap["hosts"] if h["id"] == self.a.host)
+        for limit in (3000, None):
+            # 看板依据上一轮上报的限时下发解除凭据，保留真实的授权换代和限时水印检查。
+            previous["max_job_min"] = self.a.policy()["max_job_min"]
+            state.save_json(state.state_dir() / "snapshot.json", snap)
+            path.write_text(initial.replace("max_job_min=120", f"max_job_min={limit}" if limit else ""))
+            joint.refresh(snap)
+            self.push()
+            q, = self.a.registry()
+            self.assertGreater(q["generation"], self.q["generation"])
+            self.m.list_jobs(q)
+            pol = self.a._job_pol = self.a.policy()
+            self.assertEqual(pol.get("max_job_min"), limit)
+            fh = self.m.FitHost(self.a.host, dict(info=self.a.info, gpu_procs_ok=True), [], {})
+            r, e, x = fh.req(q, "job_s0", self.cmd, None)
+            self.assertEqual(runtime.guard(pol, r, {}, q), "job_too_long")
+            self.assertEqual(self.a._window_policy(q)(self.m.job_of("job_s0", self.cmd)), "job_too_long")
+            self.assertIsNone(fh.open(r, e, x, self.now)[0])
+            self.assertTrue(fh.queue_block(r, x, self.now))
+            self.assertEqual(self.m.claim(q, r["name"], self.a.host, self.now)[1], "job_too_long")
+            self.assertEqual(self.m.claim_try(q, r["name"], self.a.host, self.now, recheck=lambda: True)[1], "job_too_long")
+            self.a.peer_st = {}
+            self.a.prep(r, self.now, {})
+            self.a.assign_pool_holds([r], {}, self.now, pol)
+            self.assertTrue(r["held"])
+            self.assertFalse(r["wait_pool"])
+            self.assertNotIn(r["key"], self.a.excl_hold)
+        bq, = self.b.registry()
+        self.assertEqual(self.m.claim(bq, "job_s0", self.b.host, self.now)[0], 2)
+        self.assertTrue(self.m.settle(bq, "job_s0", 0, self.b.host, 2, [(".done", "")]))
+        self.assertFalse(self.m.queue.refresh_moves(bq))
