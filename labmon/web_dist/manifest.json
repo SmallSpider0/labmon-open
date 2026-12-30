@@ -26,7 +26,7 @@
     },
     "v2-ops": {
       "file": "v2-ops.js",
-      "sha256": "6def88d193c892b8b1adb65dcb61c04f00245657e803ef94ea88fae6a02a31d4"
+      "sha256": "cd6e1acdfc310dd10b53592a22e6d13c80c94a5993a16738d8000d030bd686b0"
     }
   },
   "format": "iife",

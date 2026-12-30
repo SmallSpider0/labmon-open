@@ -280,6 +280,7 @@ describe("HostDetailPage", () => {
     const miss: HostDetailContext = {
       id: "h0",
       state: "missing",
+      missing: { before: "Host not found. ", href: "#/hosts", linkText: "Back to Hosts", after: "" },
       endedHtml: "",
       roTone: "",
       alertHtml: "",
@@ -294,6 +295,8 @@ describe("HostDetailPage", () => {
     const wMiss = mount(HostDetailPage, { props: { lang: "en", context: miss, bridge } });
     assertCleanRenderedText(wMiss.text());
     expect(wMiss.text()).toContain("Host not found");
+    expect(wMiss.text()).not.toContain("<a");
+    expect(wMiss.find('a[href="#/hosts"]').text()).toBe("Back to Hosts");
     wMiss.unmount();
 
     const ended: HostDetailContext = { ...miss, state: "ended", endedHtml: '<div class="eph-end">Ended</div>' };
@@ -454,8 +457,11 @@ describe("PoolPage", () => {
           candHtml: "",
           candModel: {
             inline: true,
-            countText: "1 server",
-            title: "Unassigned Resources",
+            countParts: [
+              { key: "admin.pool_cand_hosts_n", before: "", bold: "1", after: " host" },
+              { key: "admin.pool_cand_fleet_n", before: "", bold: "6", after: " servers" },
+            ],
+            title: "Unassigned Resources: ",
             expandText: "Expand",
             collapseText: "Collapse",
             hostsLabel: "Hosts",
@@ -472,6 +478,8 @@ describe("PoolPage", () => {
     const w = mount(PoolPage, { props: { lang: "en", context, bridge } });
     assertCleanRenderedText(w.text());
     expect(w.findAll(".pmy-card")).toHaveLength(3);
+    expect(w.find(".pcand-t").text()).not.toMatch(/<\/?b\b/);
+    expect(w.findAll(".pcand-t b").map((el) => el.text())).toEqual(["1", "6"]);
     expect(w.find(".pcand-hint-open").text()).toBe("Expand");
     expect(w.find(".pcand-hint-close").text()).toBe("Collapse");
     expect(w.find('.pcand-chip[href="#/hosts/scm/srv/s1"]').text()).toBe("OWNER");

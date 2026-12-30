@@ -9,7 +9,7 @@ defineProps<{
 <template>
   <details :class="model.inline ? 'dfold pool-cand pool-cand-inline' : 'card pool-cand'">
     <summary class="pcand-sum">
-      <span class="pcand-t">{{ model.title }}<span class="mut">{{ model.countText }}</span></span>
+      <span class="pcand-t">{{ model.title }}<span class="mut"><template v-for="(part, idx) in model.countParts" :key="part.key"><template v-if="idx > 0"> · </template>{{ part.before }}<b v-if="part.bold">{{ part.bold }}</b>{{ part.after }}</template></span></span>
       <span class="sp" />
       <span class="sm mut nw pcand-hint-open">{{ model.expandText }}</span>
       <span class="sm mut nw pcand-hint-close">{{ model.collapseText }}</span>

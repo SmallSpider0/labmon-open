@@ -20,7 +20,10 @@ onUpdated(() => { props.bridge.syncTopHeight?.(); props.bridge.onFlush?.(); });
 </script>
 
 <template>
-  <div v-if="context.state === 'missing'" class="card empty">{{ t("disk.host_not_found") }}</div>
+  <div v-if="context.state === 'missing'" class="card empty">
+    <template v-if="context.missing">{{ context.missing.before }}<a v-if="context.missing.href" :href="context.missing.href">{{ context.missing.linkText }}</a>{{ context.missing.after }}</template>
+    <template v-else>{{ t("disk.host_not_found") }}</template>
+  </div>
   <MorphHtml
     v-else-if="context.state === 'ended'"
     :html="context.endedHtml"

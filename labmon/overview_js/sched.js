@@ -1810,16 +1810,21 @@ function poolRackCard(h, eh, cards, cpu, mem, admin, now, gpuMatch = null) {
     ${slotsHtml}${cpuHtml}
     <div class="prc-ft">${footL}${footR}</div></div>`;
 }
+function poolCandCountPart(key, n) {
+  const raw = t(key, {n: "\u0000"});
+  const m = raw.match(/^(.*)<b>\u0000<\/b>(.*)$/);
+  return m ? {key, before: m[1], bold: String(n), after: m[2]} : {key, before: t(key, {n}), bold: "", after: ""};
+}
 function poolCandModel(admin, {inline = false} = {}) {
   if (!admin) return null;
   const hostIds = new Set((D.hosts || []).map(h => h.id));
   const outHosts = (D.hosts || []).filter(h => !h.pool_id && !isEphemeralHost(h) && !h.borrow && !isLocalDiskHost(h));
   const outFleet = (D.fleet?.servers || []).filter(s => s.manage ? !s.manage.hosted : !hostIds.has(s.id));
   if (!outHosts.length && !outFleet.length) return null;
-  const countText = [
-    outHosts.length ? t("admin.pool_cand_hosts_n", {n: outHosts.length}) : "",
-    outFleet.length ? t("admin.pool_cand_fleet_n", {n: outFleet.length}) : "",
-  ].filter(Boolean).join(" · ");
+  const countParts = [
+    outHosts.length ? poolCandCountPart("admin.pool_cand_hosts_n", outHosts.length) : null,
+    outFleet.length ? poolCandCountPart("admin.pool_cand_fleet_n", outFleet.length) : null,
+  ].filter(Boolean);
   const hostChips = outHosts.map(h => {
     const ng = h.status?.info?.gpus?.length;
     return {
@@ -1837,7 +1842,7 @@ function poolCandModel(admin, {inline = false} = {}) {
     };
   });
   return {
-    inline, countText,
+    inline, countParts,
     title: t("admin.pool_cand_title"),
     expandText: t("admin.pool_cand_expand"),
     collapseText: t("common.notify_det_collapse"),
@@ -1850,10 +1855,11 @@ function poolCandModel(admin, {inline = false} = {}) {
 }
 function poolCandFromModel(m) {
   if (!m) return "";
+  const countHtml = (m.countParts || []).map(p => `${esc(p.before)}${p.bold ? `<b>${esc(p.bold)}</b>` : ""}${esc(p.after)}`).join(" · ");
   const chipHtml = c => `<a class="pcand-chip" href="${esc(c.href)}" data-drw="${esc(c.href)}">${c.dot ? `<span class="cdot" style="background:${c.dot}"></span>` : ""}<b>${esc(c.label)}</b>${c.meta ? `<span class="mut${c.dot ? " num" : ""}">${esc(c.meta)}</span>` : ""}</a>`;
   const cls = m.inline ? "dfold pool-cand pool-cand-inline" : "card pool-cand";
   return `<details class="${cls}"><summary class="pcand-sum">
-    <span class="pcand-t">${esc(m.title)}<span class="mut">${esc(m.countText)}</span></span>
+    <span class="pcand-t">${esc(m.title)}<span class="mut">${countHtml}</span></span>
     <span class="sp"></span>
     <span class="sm mut nw pcand-hint-open">${esc(m.expandText)}</span><span class="sm mut nw pcand-hint-close">${esc(m.collapseText)}</span></summary>
     <div class="pcand-body">

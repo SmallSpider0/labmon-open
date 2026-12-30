@@ -1002,9 +1002,17 @@ export interface HostsPageProps {
   readonly context: HostsHostContext;
 }
 
+export interface OpsMissingLink {
+  readonly before: string;
+  readonly href: string;
+  readonly linkText: string;
+  readonly after: string;
+}
+
 export interface HostDetailContext {
   readonly id: string;
   readonly state: "missing" | "ended" | "ok";
+  readonly missing: OpsMissingLink | null;
   readonly endedHtml: string;
   readonly roTone: "" | "personal" | "host";
   readonly alertHtml: string;
@@ -1069,9 +1077,16 @@ export interface OpsPoolCandChip {
   readonly meta: string;
 }
 
+export interface OpsPoolCandCountPart {
+  readonly key: string;
+  readonly before: string;
+  readonly bold: string;
+  readonly after: string;
+}
+
 export interface OpsPoolCandModel {
   readonly inline: boolean;
-  readonly countText: string;
+  readonly countParts: ReadonlyArray<OpsPoolCandCountPart>;
   readonly title: string;
   readonly expandText: string;
   readonly collapseText: string;
