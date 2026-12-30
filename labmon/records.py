@@ -104,6 +104,7 @@ EVENT_KINDS = {
     "relaunch": ("拉起", "warn", "queue"), "worker_slow": ("worker 慢", "warn", "queue"), "wait": ("等待", "mute", "queue"), "dep": ("依赖", "bad", "queue"), "qend": ("队列结束", "mute", "queue"),
     "queue_edit": ("改队列", "mute", "queue"),                             # 受控队列 API 增删挪行审计（queuectl.py，#304）
     "kill": ("人工终止", "warn", "queue"),                                 # 受控终止运行中任务（queuectl.py / worker，#340）
+    "job_overrun": ("同类限流", "mute", "sched"),
     "timeout": ("硬超时终止", "bad", "queue"),                              # 任务超过 timeout_min 硬超时自动停机（#1171）
     "budget": ("预算止损", "warn", "queue"),                                # Colab 池任务触发 max_cu 预算止损（#1171）
     "collect": ("采集", "bad", "board"), "hostcheck": ("看板服务", "warn", "board"),     # hostcheck：看板服务所在机的体检提醒（#166）
@@ -1028,6 +1029,8 @@ def told(t: float | None = None) -> list[_Event]:
             ev: _Event = {"key": f"page:{r['what']}:{r['project']}:{int(round(r['t'] * 1000))}", "projects": [r["project"]], "msg": r["msg"]}
             if r.get("key"):
                 ev["key"] = r["key"]
+            if r.get("what") == "job_overrun":
+                ev.update(severity="info", category="project_alert")
             if r.get("what") == "maintenance":
                 ev.update(what="maintenance", owner_uid=r.get("owner_uid"))
             if isinstance(r.get("quiet"), bool):

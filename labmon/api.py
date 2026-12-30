@@ -872,7 +872,9 @@ def _domain_fit(rest: list[str], project: str, who: U.Ident | None) -> dict:
         return usage(queue["error"])
     by_host = {h["id"]: h for h in snap.get("hosts") or []}
     from .worker_history import lane_admission
-    evidence = lane_admission(by_host, {h for group in groups.values() for h in group}, project, target["root"], target["jobs"])
+    overruns, canaries = {}, {}
+    evidence = lane_admission(by_host, {h for group in groups.values() for h in group}, project, target["root"], target["jobs"],
+                              overruns=overruns, canaries=canaries)
     lines = [f"{rest[1]} · {' / '.join(sorted(groups))} · par={queue['par']}"]
     limit = queue.get("per_host")
     used = {}
@@ -926,6 +928,8 @@ def _domain_fit(rest: list[str], project: str, who: U.Ident | None) -> dict:
                 order = (0, rank(matched[0])) if matched and not reason else (1,)
                 checks[key] = order, reason or "ok", matched[0] if matched and not reason else None
             order, status, selected = checks[key]
+            if status == "ok" and set(hosts).intersection(canaries.get(row["name"], ())):
+                order, status, selected = (1,), WP.CANARY_WAIT, None
             ranked.append((order, pid, status, selected))
         ranked.sort()
         if limit and ranked and ranked[0][3]:
@@ -933,9 +937,18 @@ def _domain_fit(rest: list[str], project: str, who: U.Ident | None) -> dict:
             used[h] = used.get(h, 0) + 1
             free -= 1
         fit = {pid: status for _, pid, status, _ in ranked}
+        excluded = []
         for pid, status in fit.items():
-            lines.append(f"  {pid}  " + ("总并发已满" if status == "par" else WP.wait_state_info(status)["label"] if status in (*WP.JOB_LIMIT_CODES, "per_host") else i18n.t("cli.joint_fit_" + status, lang)))
-        rows.append(dict(name=row["name"], gpu_n=n, vram=floor, fit=fit))
+            if (status == "job_too_long" and row["name"] in overruns
+                    and P.capacity_overrun(by_host, groups[pid], project, row["name"], overruns[row["name"]])):
+                excluded.append(pid)
+                label = "同类实跑超限，已拦截"
+            elif status in (*WP.JOB_LIMIT_CODES, WP.CANARY_WAIT, "per_host"):
+                label = WP.wait_state_info(status)["label"]
+            else:
+                label = "总并发已满" if status == "par" else i18n.t("cli.joint_fit_" + status, lang)
+            lines.append(f"  {pid}  {label}")
+        rows.append(dict(name=row["name"], gpu_n=n, vram=floor, fit=fit, **({"overrun_pools": excluded} if excluded else {})))
     return dict(rc=0, out="\n".join(lines) + "\n", err="", rows=rows)
 
 

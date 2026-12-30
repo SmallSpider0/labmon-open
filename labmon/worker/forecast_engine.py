@@ -5,6 +5,7 @@ import math
 from . import common as _C
 from . import crash as _CR
 from . import pure as _P
+from . import runtime as _RT
 from .pure import _fin, _rel_t1
 from . import queue as _Q
 from . import deps as _DP
@@ -16,7 +17,7 @@ from .forecast_base import (
 from .forecast_rate import (
     _cut_bar_retry, _fluid_agg_add, _fluid_agg_flush, _fluid_attach_ps, _fluid_cacc_rows, _fluid_dep_targets,
     _fluid_job_ok, _fluid_probe_host_domains, _fluid_spec_id, _prefer_cards, _ps_apply_t1, _ps_init_live,
-    _ps_job_meta, _ps_launch_hook, _ps_needs_clock, _ps_recalc, dur_on,
+    _bind_limits, _run_clock, _ps_job_meta, _ps_launch_hook, _ps_needs_clock, _ps_recalc, dur_on,
 )
 from .forecast_room import (
     _apply_ext_reg, _norm_ext_reg, sim_snapshot,
@@ -149,8 +150,8 @@ class _DepWindows:
                     lane.met[i] = max(lane.met.get(i, 0), end)
                     continue
                 key = edge[:2]
-                if key not in self.downstream and end is not None:
-                    self._event(key, end)
+                if key not in self.downstream and self.ends.get(key) is not None:
+                    self._event(key, self.ends[key])
                 self.downstream.setdefault(key, []).append((lane, i))
                 lane.pending[i] = lane.pending.get(i, 0) + 1
             return i in lane.pending
@@ -184,6 +185,8 @@ class _DepWindows:
             if self.ends.get(key) != at:
                 continue
             for lane, i in self.downstream.pop(key, ()):
+                if isinstance(self.ends[key], _DP.TimeoutEnd) and any(e[:2] == key and not e[2] for e in lane.dk[i]):
+                    continue
                 lane.pending[i] -= 1
                 if not lane.pending[i]:
                     del lane.pending[i]
@@ -276,6 +279,10 @@ class _SimRunner:
         S["sim_util_gate"] = True
         if not isinstance(S.get("ufull_init"), dict):
             _init_ufull(S, S["jobs"], S.get("ufull") or S.get("ufull_init"))
+        if S.get("clock_full"):
+            measured = {}
+            _init_ufull(measured, S["jobs"], set(S["clock_full"]) - set(card_cap_until or ()))
+            S["clock_init"] = measured["ufull_init"]
         self.cap_init_lanes, self.cap_until = _init_card_cap(S["jobs"], card_cap, card_cap_until, now)
         self.sim_live_ram = (dict(live_ram) if live_ram is not None
                              else _S.live_ram_peaks(S["jobs"], now=now,
@@ -299,6 +306,7 @@ class _SimRunner:
         self.push_fn, self.rest, self.first_tick = None, (), True
         self._init_live_jobs()
         self.deps = _DepWindows(queues, now, self.ends, dead, self.dset)
+        _run_clock(S["jobs"], S, now, self._sync_ps_sim)
 
     def _init_live_jobs(self):
         S, now, live_out, _ext_adj = self.S, self.now, self.live_out, self._ext_adj
@@ -351,6 +359,8 @@ class _SimRunner:
                             ev[0] = adj[1]
                             break
                 y.pop("_ps", None)
+                if len(adj) > 2:
+                    y["_ext_clock"] = adj[2]
 
     def _cur_active_runs(self):
         return [_S.run_row(y, y["cards"], _rel_t1(y), self.t) for y in self.S["jobs"]
@@ -429,6 +439,7 @@ class _SimRunner:
         elif "fair_exempt_projects" in self.pol:
             yj.update(fair_charge=True, pool=self.pol.get("pool"), fair_owner=self.pol["own"].get(r["project"]))
         yj.update(e, **_ps_job_meta(r))
+        _bind_limits(yj, r, self.pol)
         rc = _S.job_reclaim_events(yj, t, S, live_ram=self.sim_live_ram, tail_min=r.get("v_tail"), end_t=e["t1"], is_new=True)
         if rc:
             yj["reclaim"] = rc
@@ -453,7 +464,10 @@ class _SimRunner:
                         ev[0] = adj[1]
                         break
             yj.pop("_ps", None)
+            if len(adj) > 2:
+                yj["_ext_clock"] = adj[2]
         self.deps.set_end((r["project"], r["name"]), e["t1"])
+        _run_clock(S["jobs"], S, t, self._sync_ps_sim)
         if self.push_fn is not None:
             for ts_p in ([e["t1"]] if e["t1"] is not None else []) + [ev[0] for ev in (yj.get("reclaim") or ())]:
                 self.push_fn(ts_p)
@@ -586,6 +600,7 @@ class _SimRunner:
                 break
             d_now, dirty = dirty, set()
             _ps_recalc(S["jobs"], cur_t, d_now, cache=self.ps_cache, on_update=self._sync_ps_sim)
+            _run_clock(S["jobs"], S, cur_t, self._sync_ps_sim)
 
     def _advance_clock(self, cur_t):
         self.t = cur_t
@@ -647,9 +662,10 @@ class _SimRunner:
                     if e is not None and e > t:
                         push(e)
             win_par = par_q if (eff_gpar_empty and eff_wpar is not None) else (eff_wpar or par_q)
-            def blocked(job):
-                return _P.job_block(self.pol, job, q["project"], q)
             limited = _P.job_policy(self.pol, q).get("max_job_min") or self.pol.get("job_limit_error")
+            if limited:
+                active = (y.get("name") for y in S["jobs"] if (y.get("lane") or y["key"]) == k)
+                blocked = _RT.forecast_block(self.pol, q, active)
             win, _ = _Q.pick_window_indices(window.ready, q["jobs"], q["project"], par_q, win_par - busy.get(k, 0) - xb,
                                              blocked=blocked if limited else None)
             if win:
@@ -934,6 +950,8 @@ class _SimRunner:
         return t_jump
 
     def _try_fluid_sim(self, rej_list, push):
+        if self.pol.get("max_job_min") or any(c.get("max_job_min") for c in self.pol.get("claim") or ()):
+            return None
         if self.pol.get("fair_scope") or self.pol.get("fair_exempt_projects"):
             return None
         if any(q.get("per_host") for q in self.queues):

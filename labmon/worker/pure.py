@@ -121,10 +121,18 @@ SCRATCH_CAP = "scratch1"
 SCRATCH_INVALID = "scratch= 只能写一次，值须为非负整数或小数（GiB）"
 SCRATCH_UPGRADE = "请先将所有执行主机的 worker 升级到支持 scratch= 的版本并等待状态同步"
 JOB_LIMIT_CAP = "joblimit1"
+JOB_GUARD_CAP = "jobguard1"
+FROZEN_LIMITS = ("timeout_min", "pool_max_job_min")
+RUNTIME_FIELDS = ("fail_reason", "timeout_kind", "equiv_run_min", "equiv_run_s", "mono_elapsed",
+                  "overrun_triggered", "overrun_at", *FROZEN_LIMITS)
+CANARY_WAIT = "job_canary_wait"
+OVERRUN_WHY = "同类任务等效运行已达本池上限，本池暂停放行后续同类。联合清单可由其他合规池接手。"
+
+
 HIST_N = 5
 JOB_LIMIT_CODES = ("job_time_unknown", "job_too_long")
-_JOB_HISTORY = "同项目内同基础名或同 tag 任务的近期成功实测时长"
-_JOB_LIMIT_HINT = ("单格准入取声明的 est_min 与%s的最大值。运行中超限不会因此被终止。"
+_JOB_HISTORY = "同项目内同基础名或同 tag 任务的近期成功实测时长或超限记录"
+_JOB_LIMIT_HINT = ("单格准入取声明的 est_min 与%s的最大值。运行中达到上限时继续运行，本池拦截后续同类。"
                    "禁止调低 est_min、改名、换 tag 或假拆段绕限。"
                    "超限请拆短任务或改投其他授权池。确属不可拆分的长单步，请联系管理员。" % _JOB_HISTORY)
 JOB_LIMIT_REJECTION = ("任务没有同时满足硬件与单格时长上限的主机，整批未提交。"
@@ -1391,7 +1399,7 @@ def normalize_hold(name, h):
 
 def usage_result(row):
     """转记、重排和作废行只计用量，不能给当前尝试结转结果。"""
-    return isinstance(row, dict) and not any(row.get(k) for k in ("proxy", "requeued", "void", "fenced"))
+    return isinstance(row, dict) and row.get("kind") != "overrun" and not any(row.get(k) for k in ("proxy", "requeued", "void", "fenced"))
 
 
 def usage_unknown(row):
@@ -1670,37 +1678,38 @@ def allocated_cards(j, all_cards):
 
 def _split_card(rows, full, live):
     """逐卡先给未知任务分剩余算力，再按主资源权重分摊。"""
-    shared = sum(not exclusive for _, _, _, exclusive in rows)
+    shared = sum(not exclusive for _, _, _, exclusive, _ in rows)
     residual = 0.0
     if full:
-        unknown = sum(u is None and not exclusive for _, _, u, exclusive in rows)
+        unknown = sum(u is None and not exclusive for _, _, u, exclusive, _ in rows)
         if unknown:
             cap = min(100.0, max(0.0, float(live))) if _fin(live) else 100.0
-            known = sum(u or 0.0 for _, _, u, _ in rows)
+            known = sum(u or 0.0 for _, _, u, _, _ in rows)
             residual = max(0.0, cap - known) / unknown
+    active = sum(eligible for *_, eligible in rows) if full else 0
     weights, total = [], 0.0
-    for key, vram, util, exclusive in rows:
+    for key, vram, util, exclusive, eligible in rows:
         w = 1.0 if exclusive else max(vram, (util or residual) / 100.0)
         if not w:
             w = 1.0 / shared
-        weights.append((key, w))
+        weights.append((key, w, 1.0 / active if eligible and active >= 2 else 1.0))
         total += w
     scale = total if full or shared < len(rows) else max(1.0, total)
-    for key, w in weights:
-        yield key, w / scale
+    for key, w, rate in weights:
+        yield key, w / scale, rate
 
 
-def gpu_shares(jobs, gpus, *, full=None, live_util=None):
+def gpu_accounting(jobs, gpus, *, full=None, live_util=None):
     """以任务对象 id 为键，逐卡分摊后合计。估值用 GiB，实测与卡容量用 MiB。"""
     totals, saturated = {}, set(full or ())
     for g in gpus:
         totals[g["uuid"]] = g.get("total") or 0
         if g.get("unacct_busy") or g.get("unacct_kind") == "external":
             saturated.discard(g["uuid"])
-    by_card, out = {}, {}
+    by_card, out, rates = {}, {}, {}
     for j in jobs:
         key, u = id(j), j.get("use") or {}
-        out[key] = 0.0
+        out[key], rates[key] = 0.0, []
         allocated = allocated_cards(j, totals)
         if not allocated:
             continue
@@ -1715,11 +1724,18 @@ def gpu_shares(jobs, gpus, *, full=None, live_util=None):
             total = totals.get(card, 0)
             mb = est if est > 0 else vb.get(card, 0)
             share = mb / total if mb > 0 and total > 0 else 0.0
-            by_card.setdefault(card, []).append((key, share, util, exclusive))
+            # 有实测空跑证据时不参与补偿，公平份额仍沿用原权重。
+            eligible = card in totals and not exclusive and j.get("ngpu") != 0 and u.get("vram") != 0 and (not vb or vb.get(card, 0) > 0)
+            by_card.setdefault(card, []).append((key, share, util, exclusive, eligible))
     for card, rows in by_card.items():
-        for key, share in _split_card(rows, card in saturated, (live_util or {}).get(card)):
+        for key, share, rate in _split_card(rows, card in saturated, (live_util or {}).get(card)):
             out[key] += share
-    return out
+            rates[key].append(rate)
+    return out, {k: max(0.5, sum(v) / len(v)) if v else 1.0 for k, v in rates.items()}
+
+
+def gpu_shares(jobs, gpus, *, full=None, live_util=None):
+    return gpu_accounting(jobs, gpus, full=full, live_util=live_util)[0]
 
 
 UNSPLIT_VRAM = ("unknown", "card_only")
@@ -1800,6 +1816,8 @@ def stop_reason(j, oom, requeue):
         return None
     if oom in ("ram", "vram"):
         return STOP_OOM
+    if j.get("timeout_hit"):
+        return STOP_TIMEOUT
     # 未重排单元没有退出码，原有估时一直采信这类行，不能借记证据改变样本集。
     if not j.get("stopping") or (j.get("kind") == "slot" and not requeue):
         return None
@@ -1811,7 +1829,7 @@ def stop_reason(j, oom, requeue):
 
 def exit_ok(h):
     """资源峰值沿用原退出码口径，包括响应停止后正常退出的进程。"""
-    return h.get("rc") == "0" or (h.get("rc") is None and h.get("kind") == "slot")
+    return h.get("kind") != "overrun" and h.get("fail_reason") != "timeout" and (h.get("rc") == "0" or (h.get("rc") is None and h.get("kind") == "slot"))
 
 
 def ran_ok(h):
@@ -1861,23 +1879,40 @@ def keep_recent(rows, t, value):
 
 
 def add_admit_sample(groups, h):
-    """只收明确归属的成功实测，返回该次成功的结束时刻。"""
-    t = sample_end(h) if ran_ok(h) else None
-    if t is None:
+    """超限只记准入下界，不作为成功时刻，也不清除租约中断下界。"""
+    overrun = h.get("kind") == "overrun"
+    minutes = h.get("min")
+    if overrun:
+        limit, m = h.get("pool_max_job_min"), h.get("equiv_run_min")
+        if not (_fin(limit) and limit > 0 and _fin(m) and m >= limit):
+            return None
+        # 等值仍准入，运行中触线说明真实时长严格更长。
+        minutes = max(m, limit) + max(1e-9, limit * 2**-52)
+    elif not ran_ok(h):
         return None
-    for k in admit_keys(h):
-        keep_recent(groups.setdefault(k, []), t, h["min"])
-    return t
+    t = sample_end(dict(h, min=minutes) if overrun else h)
+    if t is not None:
+        for k in admit_keys(h):
+            keep_recent(groups.setdefault(k, []), t, (minutes, overrun))
+    return None if overrun else t
 
 
-def admit_minutes(groups, r, deps=None):
+def admit_minutes(groups, r, deps=None, evidence=None):
+    """准入取最大值。只有同基础名的成功实测可以结束试跑。"""
     m = r.get("est_min")
     value = m if _fin(m) and m > 0 else 0
+    known, lower = False, 0
     for k in admit_keys(r):
         if deps is not None:
             deps.add(k)
-        for _, minutes in groups.get(k, ()):
+        for _, (minutes, overrun) in groups.get(k, ()):
             value = max(value, minutes)
+            if overrun:
+                lower = max(lower, minutes)
+            elif k[0] == "name":
+                known = True
+    if evidence is not None:
+        evidence.update(known_short=known, admit_overrun_min=lower)
     return value or None
 
 
@@ -1934,11 +1969,22 @@ def job_policy(pol, q):
     return pol
 
 
+def limit_exempt(rule, project):
+    return project in rule.get("job_limit_exempt_projects", ())
+
+
+def run_limits(pol, r, q=None):
+    """只在放行时冻结执行池或代领来源池的准入上限。"""
+    rule = job_policy(pol, q or r.get("q") or r)
+    exempt = r.get("hold") or is_hold(r.get("name")) or limit_exempt(rule, r.get("project"))
+    return {"pool_max_job_min": None if exempt else rule.get("max_job_min")}
+
+
 def job_block(pol, r, project=None, q=None):
     rule = job_policy(pol, q or r.get("q") or r)
     if pol.get("job_limit_error"):
         return "job_policy"
-    return job_limit_hit(rule.get("max_job_min"), (project or r.get("project")) in rule.get("job_limit_exempt_projects", ()),
+    return job_limit_hit(rule.get("max_job_min"), limit_exempt(rule, project or r.get("project")),
                          r.get("hold") or is_hold(r.get("name")), r.get("admit_min", r.get("est_min")))
 
 
@@ -1962,6 +2008,10 @@ def job_spec(info, n, h, est, dur, durk=None, cut=None, v_tail=None, c_ref=1.0):
     share_gpu = bool(h.get("share_gpu") or h.get("excl") == "none")
     excl = effective_excl(h["ngpu"], h.get("excl"), share_gpu)
     extra = {}
+    if h.get("known_short"):
+        extra["known_short"] = True
+    if h.get("timeout_min"):
+        extra["timeout_min"] = h["timeout_min"]
     q_meta = h.get("q")
     ngpu = h["ngpu"]
     if isinstance(q_meta, dict) and q_meta.get("joint") and not hold:
@@ -2222,7 +2272,7 @@ def shared_wait_tier(cw):
     使异构混池中可认领主机（如 4 卡机）严格优先于少卡机 nofit / 单机 miss / held，防等待原因污染。"""
     if not isinstance(cw, dict):
         return 3
-    if cw.get("code") in JOB_LIMIT_CODES or cw.get("held") or cw.get("miss") or str(cw.get("why") or "").startswith("缺本地文件"):
+    if cw.get("code") in (*JOB_LIMIT_CODES, CANARY_WAIT) or cw.get("held") or cw.get("miss") or str(cw.get("why") or "").startswith("缺本地文件"):
         return 3
     dep = cw.get("dep")
     if dep in DEAD_DEPS:
@@ -2612,7 +2662,7 @@ def forecast_ends(st, skew=0.0):
             for pj in (ln.get("jobs") or ()) if pp else ():
                 nm = _ne_str(pj.get("name")) if isinstance(pj, dict) else None
                 if nm:
-                    t1_v = _num(pj.get("t1"))
+                    t1_v = None if pj.get("timeout_risk") else _num(pj.get("t1"))
                     plan_ends[(pp, nm)] = t1_v - plan_skew(pj, skew) if t1_v is not None else None
     return plan_ends
 
@@ -3866,6 +3916,7 @@ def parse_iso_time(s, tz_offset=None):
 WAIT_STATES = (
     ("per_host", "本机并发已满", "info", "等本机这条清单的任务收尾，其他主机仍可接单"),
     ("job_time_unknown", "缺少时长", "bad", "缺少 est_min，且无%s。请填写 est_min 或选择不限时长的授权池。" % _JOB_HISTORY),
+    (CANARY_WAIT, "等待同类试跑", "mute", "本池已有同类任务试跑，等它成功后再并行。其他合规池仍可认领。"),
     ("job_too_long", "超过时长上限", "bad", "超过本池单格时长上限。" + _JOB_LIMIT_HINT),
     ("dep_fail", "依赖失败", "bad", "前置依赖失败或成环"),
     ("miss", "缺文件", "bad", "缺少依赖文件"),
@@ -3941,7 +3992,7 @@ def wait_state(w):
         return "paused"
     if dep == "wait" or w.get("wait") or "等依赖" in why or (why.startswith("等 ") and ("跑完" in why or "跑成功" in why or ("/" in why and not why.startswith("等 /")))):
         return "dep"
-    if code in JOB_LIMIT_CODES or code in ("per_host", "scratch", "nofit_scratch"):
+    if code in JOB_LIMIT_CODES or code in (CANARY_WAIT, "per_host", "scratch", "nofit_scratch"):
         return code
     if w.get("backlog"):
         return "backlog"

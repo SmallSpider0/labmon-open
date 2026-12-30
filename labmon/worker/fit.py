@@ -11,6 +11,7 @@ from . import keepalive as _K
 from . import measure as _M
 from . import pure as _P
 from . import queue as _Q
+from . import runtime as _RT
 from . import sched as _S
 from . import deps as _DP
 from .forecast_room import consumer_list, host_can_hold
@@ -177,7 +178,10 @@ class FitHost:
         return r, e, self.spec(r, e, d, q["gpus"] if q.get("_host") == self.host else None)
 
     def spec(self, r, e, d, allowed):
-        r["admit_min"] = (d or {}).get("admit_min", r.get("est_min"))
+        if _P.job_policy(self.pol, r.get("q")).get("max_job_min"):
+            _RT.guard(self.pol, r, _S.hist_index(self.hist, self.resets, dur=True).admit)
+        else:
+            r["admit_min"] = (d or {}).get("admit_min", r.get("est_min"))
         d = _S.cut_info(d)
         x = _P.job_spec(self.info, r["name"], r, e, d and d["min"], cut=d and d["cut"], c_ref=_S.dur_c_ref(d))
         return dict(x, **_S.quota_fields(r.get("q")), **({"shared": r["q"]["shared"]} if (r.get("q") or {}).get("shared") else {}), key="fit:%s" % r["name"], project=r["project"], allowed=allowed, cut_src=_S.cut_source(d))
@@ -224,7 +228,7 @@ class FitHost:
         原因里别的项目只说“他项任务”，不写项目与任务名。"""
         code = _P.job_block(self.pol, x)
         if code:
-            return _S.WHY[code][1]
+            return _P.OVERRUN_WHY if r.get("overrun") else _S.WHY[code][1]
         if _P.barrier_of(self.st, t) is None:
             return None                                   # 没有屏障：在等的上一轮都没放行，资源放得下的新来的照放
         me = {"kind": "queue", "key": x["key"], "project": x["project"], "name": x["name"], "since": t, "dur": x["dur"],
@@ -303,7 +307,13 @@ class FitHost:
         code = _P.job_block(self.pol, x)
         if code:
             self.last_nofit = True
-            return None, _S.WHY[code][1]
+            return None, _P.OVERRUN_WHY if r.get("overrun") else _S.WHY[code][1]
+        if r.get("_canary") and r.get("q"):
+            q = r["q"]
+            key = _P.list_key(q["root"], q["jobs"])
+            busy = {_P.base_name(j["name"]) for j in self.S["jobs"] if j.get("list_id") == key and j.get("project") == r["project"]}
+            if _RT.canary_block(r["_canary"], busy):
+                return None, _S.WHY[_P.CANARY_WAIT][1]
         hit = None if why else _S.override_reason(self.ovr, x, t, ("deadline",), (x.get("cut"), x.get("cut_src")), known=x["dur"] is not None)
         if why or hit:
             return None, why or hit[1]
@@ -371,7 +381,10 @@ class FitHost:
                 "；它单跑时利用率约 %d%%" % e["util"] if e["util"] is not None else "", "；同卡 %d 条时约要 %.0f 分钟（%s）" % (k, d["min"], d["src"]) if d else "")
         else:
             say = "不用 GPU，内存要 %.0f GiB（%s）、%d 核（%s）" % (rneed, rsrc, need, csrc)
-        S["jobs"].append(_S.apply_charge(x, S=S, cs=cs, t=t))
+        placed = _S.apply_charge(x, S=S, cs=cs, t=t)
+        if r.get("_canary") and r.get("q"):
+            placed["list_id"] = _P.list_key(r["q"]["root"], r["q"]["jobs"])
+        S["jobs"].append(placed)
         _CR.take(S["holds"], x, t)
         self.lanes.append((r["name"], [y["i"] for y in cs]))
         if hint:                                          # 没有实测的不与别的同卡（同一次 fit 后面分的也算）
@@ -590,31 +603,49 @@ def fit_list(p, root, jobs, project, hosts):
         used = len(by_host[fh.host])
         if _P.per_host_full(limit, used):
             fh.why = _P.per_host_wait(limit, used)
+    # 整条清单的试放还要计入其他主机的 current、PID 0 和本轮已选行。
+    busy = {}
+    def pool_key(h):
+        return q["_hosts"].get(h) if joint else q.get("shared")
+    for host, names in by_host.items():
+        busy.setdefault(pool_key(host), set()).update(_P.base_name(n) for n in names)
     left = list(todo)
-    while left and (not limit or len(running) + len(todo) - len(left) < q["par"]):
+    skipped = []
+    while left and (not limit or len(running) + len(todo) - len(left) - len(skipped) < q["par"]):
         n, c, _ = left[0]
         ng_need = _Q.job_of(n, c)["ngpu"]
         ordered = _S.eligible_hosts(fhs, ng_need, lambda f: len(f.cards), explain=True,
                                     joint=pref, policy=lambda f: f.pol, project=q["project"],
                                     tie=lambda f: (len(f.lanes), f.other["running"] + f.other["queued"], f.other["until"] or 0.0))
 
+        guarded = []
         def probe(fh):
             used = len(by_host[fh.host]) + len(fh.lanes)
             if _P.per_host_full(limit, used):
                 fh.why = _P.per_host_wait(limit, used)
                 return None
             r, e, x = fh.req(q, n, c, None)
+            code = _P.job_block(fh.pol, x) or _RT.canary_block(r.get("_canary"), busy[pool_key(fh.host)])
+            if code:
+                guarded.append(code)
+                fh.why = "%s：%s" % (n, _P.OVERRUN_WHY if r.get("overrun") else _S.WHY[code][1])
+                return None
             if joint and not host_can_hold(fh.st, q["shared"], q["project"], key, n, now=now, dur_min=x.get("cut"),
-                                           known=x["dur"] is not None, joint_q=q, scratch=x.get("scratch")):
+                                           known=x["dur"] is not None, joint_q=q, admit_min=x.get("admit_min"), scratch=x.get("scratch")):
                 return None
             say, why = fh.open(r, e, x, now)
             if say:
+                busy[pool_key(fh.host)].add(_P.base_name(n))
                 fh.say.append("  %s ← 卡 %s：%s" % (n, ",".join(map(str, fh.lanes[-1][1])), say) if x["ngpu"] else "  %s（不用 GPU）：%s" % (n, say))
                 return fh
             fh.why = "%s：%s" % (n, why)
         if _S.select_placement(ordered, probe) is None:
-            break
+            if not guarded:
+                break
+            skipped.append(left.pop(0))
+            continue
         left.pop(0)
+    left = skipped + left
     for fh in fhs:
         hint = _P.other_load_text(fh.other, now=now, show_until=True)
         print("== %s%s ==" % (fh.host, "（%s）" % hint if hint else ""))

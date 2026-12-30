@@ -97,7 +97,7 @@
 <a id="c96"></a>
 ### 96. 预计时长、同卡并发 `k`、跨卡型速度比、统计寿命兜底与 ETA 瓶颈归因
 
-- **单格准入**。派发、预检、认领和推演统一通过 `pure.job_block` 选执行池或代领来源，交 `job_limit_hit` 判断。历史由 `hist_index(..., dur=True)` 过滤水印，`HistIndex` 增量调用 `pure.add_admit_sample`，`admit_minutes` 合并声明和实测，`duration` 保留 `admit_min`。池上限不计截止余量、速度比、并发换算和[租约中断下界](#c47)。
+- **单格准入与联锁**。派发、预检、认领与推演共用 `pure.job_block`、`job_limit_hit` 及 `runtime.equiv_rate`（`[0.5,1]`），默认不强杀。未知同类限试跑 1 条，等效满限先落 `overrun` 负样本（`hist_shared` 跨机转送）再释放认领，不染估时/公平与 `after=`。
 - **唯一实现（全量）**：worker `duration`（`same_dur`、`ratio_dur`、`_scale_rows`、`borrowable`、`_est_dur`、`_sample_c_ref` / `dur_c_ref`、`with_cut`、`speed_ratio`、`near`、`rec_conc`、`conc_key`、`ran_ok`、`trusted`）、`fallback_run_dur` / `fallback_run_end`、`measure`（`conc`、`card_conc`）、`worker.pure.k_now` / `gpu_model`、`Worker.dur_k`（`dur_tier`、`_resolve_model_dur_info`）/ `k_of` / `run_tot`、`req_dur` / `dur_min`、`collect.eta_by_progress`；瓶颈归因与区间 `worker.pure.ETA_REASON_KEYS` / `ETA_REASON_SUBS` / `clean_eta_reasons` / `merge_eta_reasons` / `clean_eta_hi`；前端 `etaReasonText` / `etaReasonShort` / `etaHiValid` / `etaRangeParts` / `etaRangeText` / `etaDurRangeText`（common.js）、`laneEtaHi`（page_js/kpi.js）
 - **口径**：`hist_index(..., dur=True)` 为估时与推演提供时长索引，`queue_durs` 与 `dur_k` 共用其编号与分组版本；公平份额的 `hist_share` 和 `own_runs` 继续使用完整历史。按同型号同类 › 在跑进度（仅认 `eta.json` 含 `prog`）› 跨卡型速度比 `speed_ratio` › 借比值（含冷启动冲突收缩）› 清单估时求取。同类与各借用档共用 `_scale_rows` 逐条排除跨尺度放大（含 0 样本跳变防护），再按同卡并发度 `k` 挑近邻。同型号同类同估时保留实测中位数和最长用时。仅外推时按 `RATIO_CAP` 限制倍率。参考并发度 `c_ref` 只取采信样本。截止检查用含余量 `cut`；推演释放层对无估时在跑任务用 `fallback_run_dur`（60m 兜底）不改真准入保守契约；进度偏斜与 `clamp_progress_eta` 联动防误偏；瓶颈归因与完成区间经 `worker.pure` 白名单校验后由前端统一渲染。详见[worker 文档](../worker.md#预计时长)。
 

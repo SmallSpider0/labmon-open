@@ -263,7 +263,7 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
         kset |= {y.get("lane") or y.get("key") for y in done[nrun:] if y.get("gang")}
         if kset:
             items = items[:nrun] + [p for p in items[nrun:] if (p[1].get("lane") or p[1].get("key")) in kset] + [p for p in items[nrun:] if (p[1].get("lane") or p[1].get("key")) not in kset]
-    fair_jobs = {}
+    fair_jobs, clocks = {}, {}
     published = []
     jobs, kept_run, kept_b, ram_hint, est_t1, job_util, rec_map, vrel_idx, ps_d0_map, ps_k_map, ps_cr_map, proj_map, dk_cache = [], 0, 0, {}, {}, {}, {}, [], {}, {}, {}, {}, {}
     live_cards, steps, lanes = {}, {}, {}
@@ -275,6 +275,11 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
             continue
         jidx = len(jobs)
         published.append(y)
+        if y.get("pool_max_job_min") or y.get("timeout_min"):
+            clocks[str(jidx)] = {k: y[k] for k in ("pool_max_job_min", "timeout_min", "equiv_run_s", "overrun_at", "mono_elapsed", "natural_t1") if k in y}
+            u = y.get("use") or {}
+            if u.get("sus_on") or u.get("vram") == 0:
+                clocks[str(jidx)]["idle"] = True
         jobs.append(_P.encode_room_job(dict(
             t0=y.get("t0"), t1=y.get("t1"), name=y["name"], gpus=[idx[u] for u in g], vram=vr,
             ram=y.get("ram") or 0.0, cpu=y.get("cpu") or 0.0, ngpu=_S.job_ngpu(y), excl=y.get("excl"), tag=y.get("tag"),
@@ -365,6 +370,7 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
             **({"job_util": job_util} if job_util else {}),
             **({"reclaim": rec_map} if rec_map else {}),
             **({"vrel": vrel_idx} if vrel_idx else {}),
+            **({"run_clocks": clocks} if clocks else {}),
             **({"live_cards": live_cards} if live_cards else {}),
             **({"ps_d0": ps_d0_map} if ps_d0_map else {}),
             **({"ps_k": ps_k_map} if ps_k_map else {}),
@@ -576,6 +582,13 @@ class _RoomHost:
             fair = (v.get("fair_jobs") or {}).get(str(n))
             if fair:
                 extra_y.update(_P.fair_fields(fair), pool=fair.get("pool"))
+            clock = (v.get("run_clocks") or {}).get(str(n))
+            if clock:
+                extra_y.update({k: clock[k] for k in ("pool_max_job_min", "timeout_min", "equiv_run_s", "overrun_at", "mono_elapsed") if _fin(clock.get(k))})
+                if "natural_t1" in clock and (clock["natural_t1"] is None or _fin(clock["natural_t1"])):
+                    extra_y["natural_t1"] = clock["natural_t1"]
+                if clock.get("idle"):
+                    u_y["vram"] = 0
             n_cards = live_cards.get(str(n))
             if y["hold"] or n in vr_set:
                 n_cards = 0.0

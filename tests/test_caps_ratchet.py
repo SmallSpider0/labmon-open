@@ -102,6 +102,13 @@ def check_ratchet(actual: dict[str, dict[str, int]], baseline: dict[str, dict[st
 class CapsRatchetTest(SmallTest):
     """防回退棘轮与工作流静态契约校验。"""
 
+    def test_pool_job_limit_protocol(self):
+        from labmon import caps
+        from labmon.worker import common, pure
+        self.assertEqual(pure.JOB_GUARD_CAP, "jobguard1")
+        self.assertIn(pure.JOB_GUARD_CAP, common.CAPS)
+        self.assertIn("pool_job_limit", caps.FEATURE_NEEDS)
+
     def test_scratch_protocol(self):
         from labmon import caps
         from labmon.worker import common

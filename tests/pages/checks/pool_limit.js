@@ -48,13 +48,13 @@ module.exports = function register(ctx) {
     const A = mkAdm("#/pool/public/pool-limit-4h");
     const h4 = page(A, "#/pool/public/pool-limit-4h");
     clean(h4, "限长 4h 池");
-    has(h4, 'data-pool-limit="240" data-pool-limit-st="active"'); has(h4, "单格 ≤ 4 小时");
+    has(h4, 'data-pool-limit="240" data-pool-limit-st="active"'); has(h4, "准入 ≤ 4 小时");
     const hc = page(A, "#/pool/public/pool-limit-custom");
-    has(hc, 'data-pool-limit="90" data-pool-limit-st="pending"'); has(hc, "单格 ≤ 90 分钟 · 待同步");
+    has(hc, 'data-pool-limit="90" data-pool-limit-st="pending"'); has(hc, "准入 ≤ 90 分钟 · 待同步");
     const hu = page(A, "#/pool/public/pool-limit-upg");
-    has(hu, 'data-pool-limit="120" data-pool-limit-st="upgrade"'); has(hu, "单格 ≤ 2 小时 · 需升级");
+    has(hu, 'data-pool-limit="120" data-pool-limit-st="upgrade"'); has(hu, "准入 ≤ 2 小时 · 需升级");
     const he = page(A, "#/pool/public/pool-limit-err");
-    has(he, 'data-pool-limit="60" data-pool-limit-st="error"'); has(he, "单格 ≤ 1 小时 · 同步异常");
+    has(he, 'data-pool-limit="60" data-pool-limit-st="error"'); has(he, "准入 ≤ 1 小时 · 同步异常");
     ok(!page(A, "#/pool/public/pool-open").includes("data-pool-limit="), "不限长池不得显示限长徽标");
     ok(!page(A, "#/pool/public/pool-priv-nolimit").includes("data-pool-limit="), "个人池不得显示限长徽标");
     ok(!/<select\b/i.test(h4), "池卡不得使用原生 <select>");
@@ -138,6 +138,12 @@ module.exports = function register(ctx) {
     clean(expHtml, "扩池限长预览");
     has(expHtml, 'data-pex-limit="1"'); has(expHtml, "限长 限长 4h 池 ≤ 4 小时");
     has(expHtml, "请填写 est_min 或选择不限时长的授权池。");
+    const zhCanary = run(A, `waitStateMeta({state: "job_canary_wait"})`);
+    ok(zhCanary.label === "等待同类试跑" && zhCanary.tone === "mute", "job_canary_wait 中文短码应正确映射");
+    const zhEq = run(A, `jobRunGuardBadge({pool_max_job_min: 60, equiv_run_min: 25})`);
+    has(zhEq, "等效 25/60m");
+    const zhOvr = run(A, `jobRunGuardBadge({pool_max_job_min: 60, equiv_run_min: 61, overrun_triggered: true})`);
+    has(zhOvr, 'data-overrun-guard="1"'); has(zhOvr, "已触上限 61/60m · 已拦同类");
   });
 
   ta("pool_limit", "英文模式限长徽标、抽屉 5 档、阻塞兜底与扩池徽标零汉字残留", async () => {
@@ -148,7 +154,7 @@ module.exports = function register(ctx) {
     const E = mkAdm("#/pool/public/pool-limit-custom", enSnap, enMe);
     run(E, 'setLangPref("en");');
     const cHtml = page(E, "#/pool/public/pool-limit-custom");
-    has(cHtml, "≤ 90 min/job · Pending"); has(cHtml, "Too long"); has(cHtml, "No duration");
+    has(cHtml, "Admit ≤ 90 min · Pending"); has(cHtml, "Too long"); has(cHtml, "No duration");
     ok(!HAN.test(cHtml.match(/data-pool-limit="90"[^>]*>[^<]+/)[0]), "英文池卡限长徽标不得含汉字");
     ok(!HAN.test(run(E, 'poolJobLimitBadge({max_job_min: 120, job_limit_status: "upgrade"})')), "英文需升级徽标不得含汉字");
     const items = enSnap.pool.pools.flatMap(p => p.queue.items);
@@ -171,5 +177,9 @@ module.exports = function register(ctx) {
     has(enBlk, "Set est_min"); ok(!HAN.test(enBlk), "英文项目页阻塞兜底不得含汉字：" + enBlk);
     const enDest = run(E, `waitWhereCell({name: "j_all_blk", project: "proj-a", joint: "jreg-lim", joint_status: "skipped", nofit_reason: "job_too_long"})`);
     has(enDest, "No eligible pool"); ok(!HAN.test(enDest), "英文全池不合规落机文案不得含汉字：" + enDest);
+    const enCanary = run(E, `waitStateMeta({state: "job_canary_wait"})`);
+    has(enCanary.label, "Canary wait"); ok(!HAN.test(enCanary.why), "job_canary_wait 英文说明不得含汉字");
+    const enOvr = run(E, `jobRunGuardBadge({pool_max_job_min: 60, equiv_run_min: 61, overrun_triggered: true})`);
+    has(enOvr, "Over limit 61/60m"); ok(!HAN.test(enOvr), "英文超限联锁徽标不得含汉字：" + enOvr);
   });
 };

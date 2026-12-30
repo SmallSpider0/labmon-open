@@ -68,6 +68,10 @@ def gang_until(S, x, t):
 dep_keys = _P.dep_keys
 
 
+class TimeoutEnd(float):
+    """推演内部的强停释放时刻。仅 afterany 可以据此继续。"""
+
+
 def dep_end(keys, t0, ends, dead=()):
     """依赖（dep_keys）预计何时都满足：等的任务预计结束里最晚的，不早于 t0。推演（simulate：何时能开始，占位任务何时放行）与
     运行中、排队的占位任务的预计时长（Worker.req_dur，run_end 经它）都调这一处；看板取推演里的结果，不另算。
@@ -78,7 +82,7 @@ def dep_end(keys, t0, ends, dead=()):
         if (p, n) in dead and anyok:
             continue
         x = None if (p, n) in dead else ends.get((p, n))
-        if x is None:
+        if x is None or (isinstance(x, TimeoutEnd) and not anyok):
             return None
         xs.append(x)
     return max(xs)
@@ -98,7 +102,7 @@ def dep_blocked(keys, ends, dead=(), dead_deps=(), horizon_end=None):
     for k in keys or ():
         p, n, anyok = k[0], k[1], bool(k[2])
         pair = (p, n)
-        if pair in dead:
+        if pair in dead or (not anyok and isinstance(ends.get(pair), TimeoutEnd)):
             if not anyok and pair not in seen_f:
                 seen_f.add(pair)
                 failed.append(k)
@@ -407,8 +411,10 @@ class DepsMixin(_C.WorkerHomeMixin):
             verify = [n for n, _ in left if n + _P.VERIFY_EXT in ms]
             hit = (_P.override_hit(ovr, q["project"], _C.time.time(), kinds=("pause", "target_pause"), shared=_P.pause_scope(q))
                    or _P.override_hit(ovr, q["project"], None, kinds=("drain",)))
+            overruns = {n: h["admit_overrun_min"] for n, h in left if h.get("admit_overrun_min")}
             ln = {"project": q["project"], "root": q["root"], "queue": q["jobs"], "jobs": list(cur), "deps": {}, "gang": {},
                   **({"joint": q["key"], "generation": q.get("generation"), "claimed": claimed} if q.get("joint") else {}),
+                  **({"admit_overrun_min": overruns} if overruns else {}),
                   **({"admission": {n: h.get("admit_min", h.get("est_min")) for n, h in left}}
                      if q.get("shared") or getattr(self, "_job_pol", {}).get("max_job_min") else {}),
                   **({"requirements": {n: _P.joint_spec(h, self.qest.get(q["key"], {}).get(n)) for n, h in left}}

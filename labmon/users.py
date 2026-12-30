@@ -3409,7 +3409,7 @@ def _clean_restricted_jobs(nst: dict, st: dict, own_set: set, own_run_names: set
                 own_qs.append(q)
         nst["queues"] = own_qs
     if isinstance(st.get("todo"), list):
-        nst["todo"] = [_clean_pool_refs(_clean_dependencies({k: v for k, v in t.items() if k != "admission"}, own_set), vis_pools) for t in st["todo"]
+        nst["todo"] = [_clean_pool_refs(_clean_dependencies({k: v for k, v in t.items() if k not in ("admission", "admit_overrun_min")}, own_set), vis_pools) for t in st["todo"]
                        if isinstance(t, dict) and t.get("project") in own_set]
     if isinstance(st.get("plan"), dict):
         lanes = []
@@ -3510,7 +3510,7 @@ def _clean_admin_status(nst: dict, st: dict, own_set: set, raw_run: list, raw_ex
                 all_qs.append(q)
         nst["queues"] = all_qs
     if isinstance(st.get("todo"), list):
-        nst["todo"] = [{k: v for k, v in t.items() if k != "admission"} for t in st["todo"] if isinstance(t, dict)]
+        nst["todo"] = [{k: v for k, v in t.items() if k not in ("admission", "admit_overrun_min")} for t in st["todo"] if isinstance(t, dict)]
     if isinstance(st.get("plan"), dict):
         nst["plan"] = dict(st["plan"])
     if isinstance(st.get("voided"), list):

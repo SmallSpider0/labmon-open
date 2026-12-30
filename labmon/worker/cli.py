@@ -35,12 +35,15 @@ def slot_main(argv):
     ap.add_argument("--exclusive", choices=["gpu", "host", "none"])
     ap.add_argument("--cpus", type=float, help="要几个核（CPU 记账优先按它，没写按同类历史、再没有按 1 核；放行后导出成 LABMON_CPUS）")
     ap.add_argument("--io", choices=["heavy", "light"], help="读写重不重（只记录，准入不看）")
+    ap.add_argument("--timeout-min", type=float, help="放行后最多运行多少分钟")
     ap.add_argument("--est-min", type=float, help="估时（分钟）：没有历史时续租截止、约定归还前按它判断跑不跑得完")
     ap.add_argument("--stop", default="term", help="暂停时怎么停：term（SIGTERM，缺省）/ boundary / file:<路径>")
     ap.add_argument("--log", help="单元日志路径（工作台展开时看末尾）")
     ap.add_argument("--timeout", type=float, default=0, help="最多等多少秒（0 为一直等）；超时退出码 75")
     ap.add_argument("cmd", nargs=argparse.REMAINDER)
     a = ap.parse_args(argv)
+    if a.timeout_min is not None and not (_P._fin(a.timeout_min) and a.timeout_min > 0):
+        ap.error("--timeout-min 要填正数")
     cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
     if not cmd:
         ap.error("缺少要运行的命令：slot … -- <命令>")
@@ -57,7 +60,7 @@ def slot_main(argv):
     signal.signal(signal.SIGINT, bye)
     t0 = _C.time.time()
     _C.write(base + ".req", json.dumps({"pid": os.getpid(), "project": a.project, "name": a.name, "ram": a.ram, "vram": a.vram,
-                                     "gpus": a.gpus, "tag": a.tag, "excl": a.exclusive, "stop": a.stop, "log": a.log, "est_min": a.est_min,
+                                     "gpus": a.gpus, "tag": a.tag, "excl": a.exclusive, "stop": a.stop, "log": a.log, "est_min": a.est_min, "timeout_min": a.timeout_min,
                                      "cpus": a.cpus, "io": a.io,
                                      "cmd": " ".join(cmd), "t": t0}, ensure_ascii=False))
     wpid, last = _C.Paths(a.host).pid, t0 - 58

@@ -168,6 +168,9 @@ class QueueRows:
                         pid = lane["shared"]
                         self.backlog[pid] = self.backlog.get(pid, 0) + 1
                     row["todo"] = lane
+                    lower = (lane.get("admit_overrun_min") or {}).get(name)
+                    if lower:
+                        row["admit_overrun_min"] = max(lower, row.get("admit_overrun_min", 0))
         for i, w in enumerate(st.get("waiting") or ()):
             row = self._row(queue_key(self._homes[hid], hid, w, w, i), w)
             if row is not None:

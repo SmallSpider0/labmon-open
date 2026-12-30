@@ -762,19 +762,19 @@ def _job_limits(sh, hp, pm, hid, caps, admins, scope, allowed, now, previous):
                 p for p in admins if (allowed is None or p in allowed) and (projects is None or p in projects)
                 and hid in scope(p)["hosts"] and cfg["id"] in scope(p)["pools"])
 
-    if hp and hp.get("max_job_min") and WP.JOB_LIMIT_CAP not in caps:
+    if hp and hp.get("max_job_min") and WP.JOB_GUARD_CAP not in caps:
         sh.update(claim=[], allowed_projects=[])
         sh.pop("joint", None)
         return
     if hp:
         apply(sh, hp)
     elif sh.get("claim"):
-        sh["claim"] = [c for c in sh["claim"] if WP.JOB_LIMIT_CAP in caps or not pm.get(c["pool"], {}).get("max_job_min")]
+        sh["claim"] = [c for c in sh["claim"] if WP.JOB_GUARD_CAP in caps or not pm.get(c["pool"], {}).get("max_job_min")]
         for c in sh["claim"]:
             apply(c, pm.get(c["pool"], {}), c.get("projects"))
     protected = sh.get("max_job_min") or any(c.get("max_job_min") for c in sh.get("claim", ()))
     release = any(previous.get(k) for k in ("max_job_min", "job_limit_sources", "job_limit_error"))
-    if WP.JOB_LIMIT_CAP in caps and (protected or release):
+    if WP.JOB_GUARD_CAP in caps and (protected or release):
         sh["job_limit_until"] = int(now // 60) * 60 + 360
         sh["job_limit_revision"] = WP.limit_revision(sh)
 
@@ -3001,7 +3001,7 @@ def _keep_usage(
             row["pool"] = r["pool"]
         if r.get("stop_reason") in WP.STOP_REASONS and not (r.get("fenced") or r.get("void")):
             row["stop_reason"] = r["stop_reason"]
-        for k in ("attempt", "shared", "joint", "generation", *FAIR_FIELDS, "c_spans", "c_gpu_s", "attempt_id", "min", "sus", "cards", "gpu_s", "cores_mean", "cpu_s", "est_min", "tag", "gpu", "gpu_models", "conc", "ram_peak", "vram_peak", "vram_card_peak", "cores_peak", "give", "oom", "rc", "kind", "est", "cpus", "timeout_inst", "accel", "cu_rate", "mem_gb", "eph", "v_back", "v_tail"):
+        for k in ("attempt", "shared", "joint", "generation", *FAIR_FIELDS, *WP.RUNTIME_FIELDS, "c_spans", "c_gpu_s", "attempt_id", "min", "sus", "cards", "gpu_s", "cores_mean", "cpu_s", "est_min", "tag", "gpu", "gpu_models", "conc", "ram_peak", "vram_peak", "vram_card_peak", "cores_peak", "give", "oom", "rc", "kind", "est", "cpus", "timeout_inst", "accel", "cu_rate", "mem_gb", "eph", "v_back", "v_tail"):
             if r.get(k) is not None:
                 row[k] = r[k]
         row["ngpu"] = r["ngpu"] if r.get("ngpu") is not None else len(g)
@@ -3010,6 +3010,22 @@ def _keep_usage(
     with _KEEP_LOCK:
         DB.keep_usage(hid, formatted, t=t, keep_s=USAGE_KEEP_S, replace_keys=eff_replace or None)
         DK.keep_public_refs(hid, rows, t)
+    for row in formatted:
+        if row.get("kind") == "overrun":
+            _tell_overrun(hid, row, t)
+
+
+def _tell_overrun(hid: str, row: dict, now: float) -> None:
+    """用已入库的触限行提醒项目。SSH 重读尾部、重复同步都复用同一提醒键。"""
+    from . import records
+    from .worker.runtime import overrun_message
+    limit = row.get("pool_max_job_min")
+    if (row.get("overrun_triggered") and row.get("p") and row.get("n")
+            and not isinstance(limit, bool) and isinstance(limit, (int, float)) and _fin(limit) and limit > 0
+            and row["t"] >= now - records.TELL_KEEP_S and DB.row_attempt_id(row)):
+        key = "job_overrun:" + WP.sync_content_hash([hid, row["p"], row["attempt_id"]])[:32]
+        records.tell(row["p"], "job_overrun", overrun_message(dict(row, name=row["n"])), t=row["t"],
+                     src="算力池", quiet=True, key=key)
 
 
 def _occ_est(job: dict) -> dict:
@@ -3150,7 +3166,7 @@ def _occ_history(host: str, since: float, skip: str | None, project: str | None,
             return hit[1]
     rows = tuple((r.get("p"), r["n"], r.get("root"), r.get("queue"), r["s"], r["t"], r["st"],
                   tuple(r.get("g") or ()), tuple(r.get("gi") or ()))
-                 for _, r in DB.query_usage(host=host, since_t=start, exclude_project=skip, project=project))
+                 for _, r in DB.query_usage(host=host, since_t=start, exclude_project=skip, project=project) if r.get("kind") != "overrun")
     if len(rows) <= _OCC_ROWS and DB.usage_sig() == sig:
         with _OCC_LOCK:
             _OCC_HISTORY[key] = (ver, rows)

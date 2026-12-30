@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-from labmon import collect, config as CF, overview, pool, probe, projects, queuectl, state, users
+from labmon import api, collect, config as CF, overview, pool, probe, projects, queuectl, state, users
 from labmon.worker import common, ops, pure, sched
 from tests.fixtures import fake_status, memory_request, make_token
 from tests.sizes import MediumTest, SmallTest
@@ -65,6 +65,11 @@ class SettingsTest(JointBase, SmallTest):
         old = overview._to_worker([], time.time(), {}, {})[1](h)["sched.json"]
         self.assertEqual((old["allowed_projects"], old["claim"]), ([], []))
         self.assertNotIn("joint", old)
+        snap["hosts"][0]["status"]["caps"] = [pure.JOB_LIMIT_CAP]
+        legacy = overview._to_worker([], time.time(), {}, snap)[1](h)["sched.json"]
+        self.assertEqual(legacy["allowed_projects"], [])
+        self.assertNotIn("joint", legacy)
+        self.assertFalse(pool.limit_capable(snap["hosts"][0]))
 
     def test_capacity_intersection(self):
         def entry(n, limit):
@@ -110,14 +115,43 @@ class SettingsTest(JointBase, SmallTest):
         self.assertFalse(cycle(3)[1])
         self.assertFalse(work["joint_nofit"])
 
+    def test_joint_fit_and_collect(self):
+        target = dict(joint_id="reg", root="/demo", jobs="jobs.txt")
+        projections = {("disk", h): [dict(joint="reg", pool=p)] for h, p in
+                       (("srv-1", "pool-short"), ("srv-2", "pool-long"))}
+        row = dict(name="job_s1", status="pending", line="true # gpus=0 est_min=1")
+        lane = dict(project="p", root="/demo", queue="./jobs.txt", jobs=["job_s1"])
+        short = dict(max_job_min=10, todo=[dict(lane, admission={"job_s1": 10.001}, admit_overrun_min={"job_s1": 10.001})])
+        hosts = [dict(id="srv-1", worker_up=True, status=short),
+                 dict(id="srv-2", worker_up=True, status=dict(max_job_min=30, todo=[dict(lane, admission={"job_s1": 1})]))]
+        self.enterContext(mock.patch.object(api, "snapshot", return_value=dict(hosts=hosts)))
+        self.enterContext(mock.patch.object(api.QCTL, "_resolve_reg", return_value=target))
+        self.enterContext(mock.patch.object(api.JT, "projections", return_value=projections))
+        self.enterContext(mock.patch.object(api.QCTL, "_read_queue_groups", return_value=[dict(par=2, rows=[row])]))
+        def fit():
+            return api._domain_fit(["/demo", "jobs.txt"], "p", None)["rows"][0]
+        self.assertEqual(fit()["fit"], {"pool-short": "job_too_long", "pool-long": "ok"})
+        self.assertEqual(fit()["overrun_pools"], ["pool-short"])
+        q = dict(target, id="lane", project="p", joint=dict(id="reg"))
+        raw = dict(jobs=[dict(name="job_s1", cmd=row["line"])])
+        work = dict(wst={h["id"]: h for h in hosts}, worker_board_t=1, previous_nofit={}, joint_nofit={})
+        for consumers, reason in ((["srv-1", "srv-2"], None), (["srv-1"], "job_too_long")):
+            job = dict(id="job_s1", status="queued", ngpu=0)
+            collect._joint_limits(q, dict(consumers=consumers), [job], raw, work, [], 1)
+            self.assertTrue(job["overrun"])
+            self.assertEqual(job.get("nofit_reason"), reason)
+        short.update(todo=[lane], waiting=[dict(lane, name="job_s1", code=pure.CANARY_WAIT)])
+        self.assertEqual(fit()["fit"], {"pool-short": pure.CANARY_WAIT, "pool-long": "ok"})
+
     def test_view_order(self):
         st = dict(max_job_min=1, job_limit_exempt_projects=["private"], job_limit_revision="version",
-                  todo=[dict(project="p", jobs=["j"], admission={"j": 88})])
+                  todo=[dict(project="p", jobs=["j"], admission={"j": 88}, admit_overrun_min={"j": 88})])
         h = dict(id="a", status=st)
         for admin in (True, False, False, True):
             view = users._clean_host(h, {"p"}, admin=admin)
             self.assertNotIn("private", json.dumps(view))
             self.assertNotIn("admission", json.dumps(view))
+            self.assertNotIn("admit_overrun_min", json.dumps(view))
         self.assertEqual(st["todo"][0]["admission"], {"j": 88})
 
 
