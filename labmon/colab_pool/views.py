@@ -7,7 +7,6 @@ import sqlite3
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Dict, List, Sequence, Tuple
 
-from .. import fleetgrab as FG
 from .. import projects as PJ
 from .. import store as DB
 from .. import util
@@ -15,31 +14,34 @@ from ..state import snapshot, file_sig, read_rows_since, state_dir
 from ..worker import pure as WP
 
 from . import budgets, ownership, personal, quota, contributions, dispatch_queue, pool_cache, sharing
-from .attempts import _occupied_pool_slots_in_conn, _prefetch_board_deps_for_pool, _queue_plan_in_conn, active_pool_hosts_map
+from .attempts import PoolCapacityFull, available_pool_capacity, _occupied_pool_slots_in_conn, _prefetch_board_deps_for_pool, _queue_plan_in_conn, active_pool_hosts_map
 from .grab_history import split_history, ended
 from .grab_policy import NOTES as WAIT_NOTES, HARD_REASONS, _try_count, account_blocked, attention_title, backoff_stage, trip_kind
-from .grab import _web_guide, _visible_next_check, _waiting_intents
+from .grab import (
+    _web_guide, _visible_next_check, _waiting_intents, _manual_target, existing_adoption, need_free_attempt,
+    need_grab_control, need_try_provider, need_try_now, need_warm_release, need_sync,
+)
 from .schedule import card_deadline, draining, packing_histories, packing_history, _forecast_slots, _ordered_intents, _running_end
 from .billing import (
     _shared_seconds, _slot_vram, _vm_segments, _eval_running_cu_budget, _live_budget_rates, _merge_spans, _obs_rates_from_ep_map, _overlap_s,
     _pool_balance_cu_in_conn, _reserved_cu_in_conn, _reserve_cu_check_in_conn, _pool_observed_cu_rates_in_conn, _resolve_running_cu_rate,
 )
-from .guard import guard_view, isolation_ready, provider_health, RESCUE_KEYS
+from .guard import result_release_decision, release_permit, guard_view, isolation_ready, provider_health, RESCUE_KEYS
 from .ownership import is_colab_pool_id
 from .model import (
-    GRAB_TERMINAL, effective_idle_release_s,
+    GRAB_TERMINAL, effective_idle_release_s, _new_host_id_for_session, _refresh_unsubmitted_task_targets,
     COLAB_ACCEL_SPECS, POOL_CU_LIMITS, _is_cpu_only_hints, _ACCEL_CANON,
-    card_slots, slot_resources, ColabPoolError, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
+    slot_items, card_slots, slot_resources, ColabPoolError, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
     _pending_submission, _concurrency_summary, _card_attempt_id, _card_attempts, _card_submitter, _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
     _provider_row, canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_entry,
     CREATE_CONFLICTS, manual_endpoint_short, valid_endpoint, web_replacement_task,
-    manual_sessions, session_key, unnamed_session_count, effective_cap, is_quiet_reconciling_task, lease_work_dir, normalize_colab_grab_settings, normalize_colab_targets, task_targets, target_allowed,
+    manual_sessions, session_key, unnamed_session_count, grab_attention_reason, is_quiet_reconciling_task, lease_work_dir, normalize_colab_grab_settings, normalize_colab_targets, task_targets, target_allowed,
 )
 from .pools import (
-    _POOL_SELECT, _is_member_in_conn, ensure_migrated, is_owner, _list_pools_for_user, need_pool_owner, need_pool_read, pool_host_summary,
+    _POOL_SELECT, _is_member_in_conn, ensure_migrated, is_owner, _list_pools_for_user, need_card_release, need_pool_member, need_pool_owner, need_pool_read, pool_host_summary,
     get_pool, user_pool_ids,
 )
-from .queue import _check_queue_cycle, _load_queue_rows_in_conn
+from .queue import checked_kill_target, matches_stop_target, need_slot_stop, _check_queue_cycle, _load_queue_rows_in_conn
 
 if TYPE_CHECKING:
     from ..config import Actor
@@ -1161,6 +1163,7 @@ def _pool_waiting_preview(
             "since": job["created_at"] or None,
             "why": why,
         })
+    _waiting_actions(pid, viewer, items)
     return items, len(plan), queued_by_user
 
 
@@ -1508,6 +1511,219 @@ def _pool_warm_cards_preview(
     return out
 
 
+def _action(reason=None, *, confirm=False, visible=True):
+    """只描述新动作。已受理请求的幂等重放不再给出第二个入口。"""
+    return dict(allowed=reason is None, reason=reason, confirm=confirm, visible=visible)
+
+
+def _write_denial(pid, who, guard, *, account=False):
+    from .. import lease, users
+    if not isinstance(who, users.Ident):
+        return "缺少登录身份，仅可查看"
+    try:
+        users._require_scope(who, users.ACCOUNT if account else users.COLAB_POOL_WRITE)
+        if not lease.primary():
+            return "备用看板仅可查看，请切换到主看板"
+        guard(pid, who)
+    except users.Denied as exc:
+        return exc.msg
+    except ColabPoolError as exc:
+        return "仅池主可操作" if guard is need_pool_owner else exc.msg
+    return None
+
+
+def _checked(denial, check, *args, **kwargs):
+    if denial:
+        return denial
+    try:
+        check(*args, **kwargs)
+    except ColabPoolError as exc:
+        return exc.msg
+    return None
+
+
+def _manual_actions(conn, pid, who, grab, status, now, item, denial):
+    def verify(stopping):
+        name, live, _ = _manual_target(pid, grab, item["session_name"], item.get("endpoint"), status, stopping=stopping)
+        if stopping:
+            if item.get("stop_pending"):
+                raise ColabPoolError(409, "手工实例正在停止")
+            return
+        if existing_adoption(pid, grab, name, live, not item["session_name"]):
+            return
+        hid = live.get("host_id") or _new_host_id_for_session(name)
+        if conn is None:
+            raise ColabPoolError(409, "暂时无法确认可用容量")
+        if not item["session_name"]:
+            replacement = web_replacement_task(grab, status, live["endpoint"])
+            exclude = {replacement["id"]} if replacement else set()
+            try:
+                available_pool_capacity(conn, pid, hid, now, grab=grab, exclude_task_ids=exclude)
+            except PoolCapacityFull:
+                item["adoptable"] = False
+                raise ColabPoolError(409, "已满额，暂不可收编") from None
+            except ColabPoolError:
+                item["adoptable"] = False
+                raise ColabPoolError(409, "暂无可用槽位或实例仍被占用") from None
+        try:
+            need_free_attempt(conn, hid, name)
+        except ColabPoolError:
+            raise ColabPoolError(409, "该实例仍有运行任务") from None
+
+    adopt = _action(_checked(denial, verify, False), visible=not denial)
+    if denial and not is_owner(pid, who):
+        adopt.update(reason_code="owner_only", reason="仅池主可收编")
+    item["actions"] = dict(adopt=adopt,
+                           stop=_action(_checked(denial, verify, True), confirm=True, visible=not denial))
+
+
+def _queue_denial(pid, who, project, release=False):
+    from .. import lease, users
+    if not project or not isinstance(who, users.Ident):
+        return "没有可操作的任务"
+    try:
+        users._require_scope(who, "project")
+        if not lease.primary():
+            return "备用看板仅可查看，请切换到主看板"
+        users.need_queue_host_manage(who, pid, release=release)
+        (need_card_release if release else need_pool_member)(pid, who)
+        users.need_project(who, project)
+    except (users.Denied, ColabPoolError) as exc:
+        return exc.msg
+    return None
+
+
+def _waiting_actions(pid, who, items):
+    """按项目复用鉴权，启动预留与写事务共用 _launching_job_ids。"""
+    decisions = {}
+    for item in items:
+        project = item.get("project")
+        if project not in decisions:
+            decisions[project] = _queue_denial(pid, who, project)
+        denial = decisions[project]
+        why = denial or item["lock_reason"]
+        item["actions"] = dict(move=_action(why, visible=not denial),
+                               remove=_action(why, confirm=True, visible=not denial))
+
+
+def _stop_denial(conn, pid, who, grab, item, release):
+    """与 /queue/kill 共用项目、目标主机、池与当前执行尝试校验。只对可见作业返回原因。"""
+    project, jobs, name, aid = (item.get(k) for k in ("project", "jobs_name", "job_name", "attempt_id"))
+    if not all((project, jobs, name, aid)) or conn is None:
+        return "没有可操作的运行任务"
+    denial = _queue_denial(pid, who, project, release)
+    if denial:
+        return denial
+    try:
+        target, *_ = checked_kill_target(conn, pid, who, project, name, jobs, aid, None, who.name, release)
+    except ColabPoolError:
+        return "无权停止该任务或任务已变更"
+    for session, slot in slot_items(grab):
+        if matches_stop_target(target, slot):
+            return _checked(None, need_slot_stop, grab["warm_cards"][session], slot, release)
+    return None
+
+
+def _project_stops(conn, pid, who, grab, cards):
+    for card in cards:
+        slots = card.get("slots", [])
+        single = len(slots) <= 1
+        for item in slots:
+            item["actions"] = {"stop": _action(_stop_denial(conn, pid, who, grab, item, False), confirm=True)}
+        job = slots[0] if single and slots else card
+        if single:
+            card["actions"]["stop"] = job["actions"]["stop"] if slots else _action(
+                _stop_denial(conn, pid, who, grab, job, False), confirm=True)
+            card["actions"]["stop_release"] = _action(_stop_denial(conn, pid, who, grab, job, True), confirm=True)
+
+
+def _warm_actions(pid, who, grab, status, cards, now):
+    denial = _write_denial(pid, who, need_card_release)
+    for item in cards:
+        name = item.get("session_name")
+        card = grab["warm_cards"].get(name)
+        why = _checked(denial, need_warm_release, pid, grab, name, card, status)
+        if not why and card.get("state") == "releasing":
+            why = "正在释放"
+        risk = not why and result_release_decision(card, now=now) == "rescue"
+        if not why and not risk and not release_permit(card, grab, now, manual=True):
+            why = "会话归属或结果交付尚未确认，暂缓释放"
+        item["actions"] = {"release": dict(_action(why, confirm=True, visible=not denial), result_risk=risk)}
+
+
+def _task_actions(conn, pid, grab, task, refreshed, now, denial, try_denial):
+    st = task.get("status")
+    actions = {}
+    for op in ("resume", "pause", "cancel", "reconcile"):
+        why = _checked(denial, need_grab_control, conn, pid, op, task)
+        actions[op] = _action(why, confirm=op in ("pause", "cancel"),
+                              visible=not why and not (op == "pause" and st == "paused"))
+    why = _checked(try_denial, need_try_now, grab, refreshed, task.get("id"), refreshed.get("status"),
+                   _pending_submission(refreshed), now, True)
+    # 档位不匹配的原始原因可含其他项目参数，动作只留通用提示。
+    if why and why == refreshed.get("target_block_reason"):
+        why = "当前池没有匹配档位"
+    actions["try_now"] = _action(why, visible=not denial and refreshed.get("status") == "waiting"
+                                and not _pending_submission(refreshed) and not grab.get("lease_frozen"))
+    return actions
+
+
+def _try_preview(conn, pid, tasks, targets, now):
+    # 写事务刷新档位时可撤回未被领取的旧申请。用独立的任务与发件箱预演，不落库。
+    preview = [dict(task) for task in tasks]
+    candidates = [t for t in preview if t.get("status") == "waiting" or
+                  (t.get("status") == "submitting" and _mapping_or_empty(t.get("attempt")).get("op_id"))]
+    _refresh_unsubmitted_task_targets(conn, pid, {"tasks": candidates}, targets, round(now))
+    return preview
+
+
+def _project_tasks(conn, pid, grab, status, targets, now, online, denial):
+    tasks = grab["tasks"]
+    try_denial = _checked(denial, need_try_provider, status)
+    preview = _try_preview(conn, pid, tasks, targets, now) if not try_denial and conn is not None else tasks
+    for task, refreshed in zip(tasks, preview):
+        quiet = is_quiet_reconciling_task(task, now=now, provider_online=online, lease_frozen=bool(grab["lease_frozen"]))
+        st = task.get("status")
+        reason = grab_attention_reason(task, now=now, provider_online=online, lease_frozen=grab["lease_frozen"])
+        task.update(attention=dict(required=bool(reason), reason=reason), terminal=st in GRAB_TERMINAL,
+                    submit_sent=_pending_submission(task), reconciling_quiet=quiet,
+                    backoff_stage=backoff_stage(task), trip_kind=trip_kind(task), try_count=_try_count(task),
+                    actions=_task_actions(conn, pid, grab, task, refreshed, now, denial, try_denial))
+
+
+def _submission_actions(conn, pid, who, public):
+    if not public.get("public_submissions"):
+        return
+    denial = _write_denial(pid, who, need_pool_member)
+    actor = (_actor_name(who) or "").lower()
+    for item in public["public_submissions"]:
+        actions = {}
+        for op in ("approve", "reject", "withdraw"):
+            reason = _checked(denial, contributions.check_submission, conn, pid, actor, op, item, public["public_policy"])
+            actions[op] = _action(reason, confirm=op != "approve", visible=not reason)
+        item["actions"] = actions
+
+
+def _project_actions(conn, pid, who, grab, status, now, manual, public, *, cards=None, targets=None, online=False):
+    """每次按已鉴权身份构造，原始心跳及作业号只在脱敏前参与判定。"""
+    from .revocation import need_leave
+    _submission_actions(conn, pid, who, public)
+    owner = _write_denial(pid, who, need_pool_owner)
+    leave = _write_denial(pid, who, need_leave, account=True)
+    actions = {key: _action(owner) for key in ("edit_config", "save_policy", "manage_members", "manage_sharing", "grab_settings")}
+    actions.update(provider_token=_action(owner, confirm=True), unfreeze=_action(owner, confirm=True, visible=bool(grab["lease_frozen"])),
+                   sync=_action(_checked(owner, need_sync, status), visible=not owner), leave=_action(leave, confirm=True))
+    for item in manual:
+        _manual_actions(conn, pid, who, grab, status, now, item, owner)
+    if cards is not None:
+        _warm_actions(pid, who, grab, status, cards, now)
+        _project_tasks(conn, pid, grab, status, targets, now, online, owner)
+    role = "owner" if is_owner(pid, who) else "observer"
+    if role != "owner" and conn is not None and _is_member_in_conn(conn, pid, _actor_name(who) or ""):
+        role = "admin" if getattr(who, "role", None) == "admin" else "member"
+    return dict(actions=actions, viewer_role=role)
+
+
 def _grab_progress_view(
     grab: Mapping[str, Any],
     targets: Sequence[Mapping[str, Any]],
@@ -1575,6 +1791,7 @@ def _grab_progress_view(
                 "manual_endpoint_short": manual_endpoint_short(att.get("manual_endpoint"))}
                if att and "manual_endpoint" in att else {}),
             "updated_at": t.get("updated_at"),
+            "actions": t.get("actions", {}), "attention": t.get("attention"), "terminal": False,
             "submit_sent": sent,
             "reconciling_quiet": is_quiet_reconciling_task(t, now=now, provider_online=provider_online, lease_frozen=frozen),
         })
@@ -1618,8 +1835,7 @@ def _grab_attention_view(
     frozen = bool(grab.get("lease_frozen"))
     att_tasks = [
         x for x in raw_tasks
-        if x.get("status") in FG.ATTENTION_STATUSES
-        and not is_quiet_reconciling_task(x, now=cur_now, provider_online=provider_online, lease_frozen=frozen)
+        if grab_attention_reason(x, now=cur_now, provider_online=provider_online, lease_frozen=frozen)
     ]
     paused_tasks = [x for x in raw_tasks if x.get("status") == "paused"]
     tasks = att_tasks + paused_tasks
@@ -2271,7 +2487,8 @@ def pool_queue(pool_id: str, who: Actor, offset: int, limit: int) -> dict:
 
 
 def attach_pool_waiting(pools: list[dict[str, Any]], who: Actor, *, offset: int = 0, limit: int = 50) -> None:
-    """为列表和详情补齐与总览相同的排队预览，原始供给状态仅在服务端使用。"""
+    """为列表和详情补齐动作与排队预览，原始供给状态仅在服务端使用。"""
+    from .. import agent
     now = util.now()
     online = _live_budget_rates(now)[0] if any(p["job_counts"]["queued"] for p in pools) else {}
     with DB.colab_read_conn() as conn:
@@ -2279,6 +2496,8 @@ def attach_pool_waiting(pools: list[dict[str, Any]], who: Actor, *, offset: int 
             pid = pool["pool_id"]
             row = _provider_row(conn, pid) if conn is not None else None
             grab = _norm_colab_grab(_json_loads_dict(row[0] if row else "{}").get("grab"))
+            pool.update(_project_actions(conn, pid, who, grab, agent.provider_status(pid, t=now), now,
+                                         pool["host_summary"]["manual_sessions"], pool))
             pool["waiting"], pool["waiting_total"], _ = _pool_waiting_preview(
                 conn, pid, pool["label"], grab, viewer=who, pool=pool, now=now, online=online, offset=offset, limit=limit,
             )
@@ -2461,17 +2680,19 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None, live_at: fl
         for p in pools:
             pid = p["pool_id"]
             is_own = is_owner(pid, who)
-            raw_ps, grab = states[pid]
+            raw_ps, grab, status = states[pid]
             hsum = p["host_summary"]
             manual = hsum.get("manual_sessions", [])
-            _manual_capacity(conn, pid, grab, now, p["max_concurrent"], manual)
             waiting, waiting_total, queued_by_user, warm_cards, projection, pool_obs = _pool_schedule_preview(
                 conn, p, who, now, grab, ep_by_hid, obs_rates_by_accel, specs, snap_hosts, histories, raw_ps)
             eff_targets = p["effective_targets"]
             grab["next_check_at"] = _visible_next_check(conn, pid, grab, eff_targets, now, p["max_concurrent"], hsum["provider_online"])
+            controls = _project_actions(conn, pid, who, grab, status, current, manual, p,
+                                        cards=warm_cards, targets=eff_targets, online=hsum["provider_online"])
             _fold_grab_history(grab)
             if not is_own or not _can_view_all_jobs(pid, who):
                 _hide_other_jobs(warm_cards, grab, who.name, hide_others=not _can_view_all_jobs(pid, who), provider=is_own)
+            _project_stops(conn, pid, who, grab, warm_cards)
             _card_admission(conn, p, raw_ps, warm_cards, now)
             grab["tasks"] = _ordered_intents(grab["tasks"], waiting)
             prov_on = bool(hsum["provider_online"])
@@ -2519,7 +2740,7 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None, live_at: fl
             lots, next_lot, pre_open = quota.colab_lot_view(raw_ps, now)
             raw_expire_at = raw_ps.get("expire_at")
             item: dict[str, Any] = {
-                **_overview_pool_fields(p, is_own, raw_ps, hsum),
+                **_overview_pool_fields(p, is_own, raw_ps, hsum), **controls,
                 "balance": raw_ps.get("balance"),
                 "rate": raw_ps.get("rate"),
                 "active": raw_ps.get("active"),
@@ -2584,19 +2805,6 @@ def colab_sig(user: str, *, pools: tuple | None = None) -> tuple:
     return ("hosts", cp_sig, ep_sig, DB.usage_sig())
 
 
-def _manual_capacity(conn, pid, grab, now, limit, manual, status=None):
-    web = [s for s in manual if s["source"] == "web" and s["adoptable"]]
-    if not web:
-        return
-    from .. import agent as AG
-    cap = effective_cap(limit, grab)
-    occupied = _occupied_pool_slots_in_conn(conn, pid, grab, now) if conn else cap + 1
-    if occupied >= cap:
-        status = status or AG.provider_status(pid, t=now)
-        for item in web:
-            item["adoptable"] = occupied == cap and bool(web_replacement_task(grab, status, item.get("endpoint")))
-
-
 def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None = None) -> dict[str, Any]:
     """返回 Colab 池供给侧与自动抢卡完整脱敏视图（仅池主与授权成员可见，不限成员人数；非成员 403）。"""
     ensure_migrated()
@@ -2613,35 +2821,31 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
         public = contributions.view(conn, pid, pstate, None if is_own else _actor_name(who))
         if row:
             grab["next_check_at"] = _visible_next_check(conn, pid, grab, targets, now, row[3], pstat["online"] and pstat["reconciled"])
-        cards = list(grab["warm_cards"].values())
+        cards = [dict(card) for card in grab["warm_cards"].values()]
         attempts = _card_attempts(conn, pid, cards)
         for card in cards:
             if row:
                 card["idle_release_s"] = effective_idle_release_s(card, row[8])
             card.update(_slot_summary(card, attempts), card_deadline=card_deadline(card), draining=draining(card, now))
         summary = guard_view(pid, grab, provider_health(pstat, now=now), now=now, is_owner=is_own)
+        manual = manual_sessions(pid, grab, pstat, conn=conn, targets=targets, owner=is_own)
+        controls = _project_actions(conn, pid, who, grab, pstat, now, manual, public,
+                                    cards=cards, targets=targets, online=summary["provider_online"])
         for card in cards:
             card.pop("slot_states", None)
             card.pop("slot_batch", None)
             card["isolation_ready"] = bool(pstat["online"] and isolation_ready(pstat, card))
             card["result_retained"] = bool(card.pop("rescue_owner", None))
-        manual = manual_sessions(pid, grab, pstat, conn=conn, targets=targets, owner=is_own)
         history_tasks = _fold_grab_history(grab)
         if not is_own or not _can_view_all_jobs(pid, who):
             _hide_other_jobs(cards, grab, _actor_name(who) or "", attempts, hide_others=not _can_view_all_jobs(pid, who), provider=is_own)
+        _project_stops(conn, pid, who, grab, cards)
         progress = _grab_progress_view(grab, targets, now, provider_online=summary["provider_online"])
         if is_own:
             progress["web_guide"] = _web_guide(conn, pid, pstate, grab, targets, row[3] if row else 0, now,
                                                summary["provider_online"], pstat["reconciled"], summary["provider_frozen"], manual)
-        _manual_capacity(conn, pid, grab, now, row[3] if row else 0, manual, pstat)
     sessions = pstat.get("sessions") or []
-    prov_on = bool(summary["provider_online"])
-    frozen = bool(grab.get("lease_frozen"))
-    active_tasks = [
-        {**copy.deepcopy(x), "reconciling_quiet": is_quiet_reconciling_task(x, now=now, provider_online=prov_on, lease_frozen=frozen)}
-        for x in grab["tasks"]
-        if x.get("status") not in GRAB_TERMINAL
-    ]
+    active_tasks = [x for x in grab["tasks"] if not x["terminal"]]
     history_tasks.sort(key=ended, reverse=True)
     keys = ["online", "reconciled", "last_seen", "age_s", "sessions_complete", "guard_version", "isolation_protocol", "drive_available", *sharing.FIELDS]
     if is_own:
@@ -2661,6 +2865,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
                                                    **{k: s.get(k) for k in ("status", "accel", "high_mem", "managed")}))
     return {
         **summary,
+        **controls,
         **public,
         "ok": True,
         "pool_id": pid,
@@ -2670,7 +2875,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
         "provider": provider_view,
         "accel_specs": COLAB_ACCEL_SPECS,
         "targets": targets,
-        "warm_cards": list((grab.get("warm_cards") or {}).values()),
+        "warm_cards": cards,
         "manual_sessions": manual,
         "grab_progress": progress,
         "adoptable_sessions": [s for s in manual if s["source"] == "cli"],

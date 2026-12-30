@@ -3213,6 +3213,16 @@ def _shared_colab_preview(d):
     pool["timeline"]["items"].sort(key=lambda item: item["start_ts"])
 
 
+def _action(reason=None, *, confirm=False, visible=True):
+    return dict(allowed=reason is None, reason=reason, confirm=confirm, visible=visible)
+
+
+def _owner_actions():
+    actions = {key: _action() for key in ("edit_config", "save_policy", "manage_members", "manage_sharing", "grab_settings", "sync")}
+    actions.update(unfreeze=_action(confirm=True, visible=False), provider_token=_action(confirm=True))
+    return actions
+
+
 def overview_colab():
     """#1173 统一 Colab 池综合快照（严格对齐真实后端契约）：含 3 人多人共享池（热卡连跑 4 单、手工可收编会话、抢卡异常提示条、真实字节 Drive 含离池残留、90 天批次、按人拆账）+ 单人池 + 合成尾日志。"""
     GIB_B = 1073741824
@@ -3803,6 +3813,31 @@ def overview_colab():
             "artifact_dir": "labmon/colab-pools/boss/users/amy/proj-a/runs/exp_hot_4",
         },
     }
+    boss, amy, carol = d["colab_pools"]
+    boss.update(actions=_owner_actions(), viewer_role="owner")
+    for row in boss["waiting"]:
+        row["actions"] = dict(move=_action(row.get("lock_reason")), remove=_action(row.get("lock_reason"), confirm=True))
+    for row in boss["public_submissions"]:
+        row["actions"] = dict(reject=_action(confirm=True))
+    for row in (boss["public_submissions"][0], boss["public_submissions"][2]):
+        row["actions"]["approve"] = _action()
+    amy.update(actions={}, viewer_role="observer")
+    carol.update(actions={"leave": _action(confirm=True)}, viewer_role="member")
+    host = d["_colab_host"]["colab:boss"]
+    host.update(actions=_owner_actions(), viewer_role="owner")
+    for group in (boss["grab_progress"], host["grab"]):
+        waiting, tripped = group["tasks"]
+        waiting.update(actions=dict(try_now=_action(), pause=_action(confirm=True), cancel=_action(confirm=True)),
+                       attention=dict(required=False, reason=None))
+        tripped.update(actions=dict(resume=_action(), pause=_action(confirm=True), cancel=_action(confirm=True)),
+                       attention=dict(required=True, reason="tripped"))
+    busy, idle = boss["warm_cards"]
+    busy["actions"] = dict(stop=_action(confirm=True), stop_release=_action(confirm=True))
+    idle["actions"] = dict(release=_action(confirm=True))
+    cli, web, pending = boss["manual_sessions"]
+    for item in (cli, web):
+        item["actions"] = dict(adopt=_action(), stop=_action(confirm=True))
+    pending.update(stop_pending=True, actions=dict(adopt=_action("手工实例正在停止"), stop=_action("手工实例正在停止", confirm=True)))
     return d
 
 
@@ -3936,6 +3971,13 @@ def overview_colab_guard():
             "grab": {"lease_frozen": False, "settings": {"interval_s": 30, "default_wait_h": None}, "next_check_at": None, "tasks": [], "history": []},
         },
     }
+    for pool in (p_rescue, p_offline):
+        pool["actions"]["sync"] = _action("供给端离线")
+        pool["grab_progress"]["tasks"][0]["actions"]["try_now"] = _action("供给端离线，已自动冻结")
+        for item in pool["manual_sessions"]:
+            item["actions"] = dict(adopt=_action("供给端离线"), stop=_action("供给端离线", confirm=True))
+    d["_colab_host"]["colab:rescue"]["actions"] = p_rescue["actions"]
+    d["_colab_host"]["colab:rescue"]["grab"]["tasks"][0]["actions"] = dict(try_now=_action("供给端离线，已自动冻结"))
     return d
 
 

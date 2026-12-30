@@ -4,6 +4,11 @@
 module.exports = function register(ctx) {
   const {path, J, R, ok, t, ta, tips, H, BAD, clean, has, ovSrc, OV, ADMIN_ME, RR, EVN, mkCtx, run, ovCtx, pjCtx, el, app, drw, page} = ctx;
 
+  // 合成服务端响应，逐例指定操作结论，不在 DOM 桩内重算权限。
+  const ownerActions = () => structuredClone(J("overview_colab.json").colab_pools[0].actions);
+  const manualActions = () => structuredClone(J("overview_colab.json").colab_pools[0].manual_sessions[0].actions);
+  const blocked = reason => ({allowed: false, confirm: false, visible: true, reason});
+
   /* ---------- #213 推模式临时主机与云盘存储 ---------- */
   const OVEPH = J("overview_ephemeral.json"), PJEPH = J("project_ephemeral.json");
   t("overview", "推模式临时主机与个人 Colab（#213、#281）：Colab 徽标、已跑 Xh/24h、云盘低余量标红、个人摘要默认隐藏与开启展示、主机页运行时小条", () => {
@@ -111,6 +116,8 @@ module.exports = function register(ctx) {
   });
   ta("overview", "#288/#395 我的 Colab 在线实例聚合、近期使用情况图表与心跳单向远程停机 UI", async () => {
     const S = JSON.parse(JSON.stringify(OVEPH));
+    for (const h of S.hosts.filter(h => h.kind === "colab" || h.id === "colab-t4-01")) h.personal_pool = "colab:alice";
+    S.colab_pools = [{pool_id: "colab:alice", owner: "alice", is_owner: true, actions: ownerActions(), members: ["alice"], label: "Alice", balance: 85.5, rate: 1.96}];
     const usage7 = structuredClone(S.ephemeral_usage);
     const usage30 = {
       ...structuredClone(usage7),
@@ -252,6 +259,7 @@ module.exports = function register(ctx) {
     const S0 = JSON.parse(JSON.stringify(OVEPH));
     S0.access = {own: ["proj-a", "proj-b"], hosts: [], pools: []};
     S0.my_colab = {balance: 85.5, rate: 1.96, active: 1, updated: S0.generated - 60, expire_at: "2026-12-15"};
+    S0.colab_pools = [{...S0.my_colab, pool_id: "colab:alice", owner: "alice", is_owner: true, actions: ownerActions(), members: ["alice"], label: "Alice"}];
     let savedColab = {...S0.my_colab};
     const calls = [];
     const meUser = {name: "alice", role: "user", role_name: "普通用户", account: true, admin: false, write: true, entry: "lan", entry_name: "内网",
@@ -292,12 +300,12 @@ module.exports = function register(ctx) {
     ok(lotItems.includes("90 天到期"), "推算批次的悬停应写明按发放 + 90 天推算");
     ok(!run(C, 'colabStatItems({balance: 5, pre_open: false, expire_at: "2000-01-01"}, D.generated).join(" ")').includes("过期"), "记账前余额用完后手填日期不再提醒");
     ok(run(C, 'colabStatItems({balance: 5, expire_at: "2000-01-01"}, D.generated).join(" ")').includes("已过期"), "还没开始记账时仍按手填日期提醒");
-    ok(!run(C, '(() => { const prev = D.my_colab; D.my_colab = {balance: 5, pre_open: false}; CED = null; const h = colabEditDrawer("colab:alice"); CED = null; D.my_colab = prev; return h; })()').includes('data-cedf="expire_at"'), "记账前余额用完后编辑抽屉不显示手动补录到期日");
+    ok(!run(C, '(() => { const prev = D.colab_pools[0]; D.colab_pools[0] = {...prev, balance: 5, pre_open: false}; CED = null; const h = colabEditDrawer("colab:alice"); CED = null; D.colab_pools[0] = prev; return h; })()').includes('data-cedf="expire_at"'), "记账前余额用完后编辑抽屉不显示手动补录到期日");
     // #775/#1173 复审回归：Colab 一级页头部到期口径与 colabExpireFor / colabStatItems 保持同源（next_lot 优先、pre_open 门控、bad/warn 着色）
-    const ctLot = run(C, '(() => { const prev = D.my_colab; D.my_colab = {balance: 120, next_lot: {cu: 100, exp_date: "2000-01-01", pre: false}, pre_open: false, expire_at: "2099-01-01"}; const h = colabPage(); D.my_colab = prev; return h; })()');
+    const ctLot = run(C, '(() => { const prev = D.colab_pools[0]; D.colab_pools[0] = {...prev, balance: 120, next_lot: {cu: 100, exp_date: "2000-01-01", pre: false}, pre_open: false, expire_at: "2099-01-01"}; const h = colabPage(); D.colab_pools[0] = prev; return h; })()');
     has(ctLot, "最近一批约 100 CU 已过期", "Colab 池卡应按 next_lot 口径渲染已过期批次");
     has(ctLot, 'class="colab-exp-bad"', "已过期批次应标 bad 告警色");
-    const ctPreClosed = run(C, '(() => { const prev = D.my_colab; D.my_colab = {balance: 5, pre_open: false, expire_at: "2000-01-01"}; const h = colabPage(); D.my_colab = prev; return h; })()');
+    const ctPreClosed = run(C, '(() => { const prev = D.colab_pools[0]; D.colab_pools[0] = {...prev, balance: 5, pre_open: false, expire_at: "2000-01-01"}; const h = colabPage(); D.colab_pools[0] = prev; return h; })()');
     ok(!ctPreClosed.includes("已过期"), "pre_open=false 且无 next_lot 时不应展示手填过期日");
     // 总览 .hpool-strip 直达一级页面 #/colab；点击编辑打开 #/colab/edit/<pool_id> 右侧抽屉
     const homeHtml = page(C, "#/");
@@ -1353,7 +1361,7 @@ module.exports = function register(ctx) {
     const usrSnap = JSON.parse(JSON.stringify(snap));
     usrSnap.colab_pools = usrSnap.colab_pools.map(p => {
       if (p.pool_id !== "colab:boss") return p;
-      const cp = {...p, is_owner: false};
+      const cp = {...p, is_owner: false, viewer_role: "member", actions: {}};
       delete cp.subscription; delete cp.lots; delete cp.next_lot; delete cp.pre_open; delete cp.drive;
       if (cp.provider_info) delete cp.provider_info.configured;
       return cp;
@@ -1397,6 +1405,7 @@ module.exports = function register(ctx) {
           ok: true, status: 200,
           json: async () => ({
             ok: true, pool_id: "colab:boss", is_owner: true,
+          actions: ownerActions(), viewer_role: "owner",
             provider: {online: true, configured: true},
             accel_specs: specs, targets: [{accel: "T4", high_mem: false}],
             grab: {explicit_targets: true, tasks: []},
@@ -1445,7 +1454,7 @@ module.exports = function register(ctx) {
       }],
       waiting: [
         {job_id: 201, project: "proj-b", queue: "colab.txt", name: "bob_wait", user: "bob", status: "queued", state: "wait", locked: false, pool_id: "colab:alice", pool_rank: 1, since: snap.generated - 60},
-        {job_id: 202, project: "proj-a", queue: "colab.txt", name: "alice_wait", user: "alice", status: "queued", state: "wait", locked: false, pool_id: "colab:alice", pool_rank: 2, since: snap.generated - 30},
+        {job_id: 202, actions: {move: {allowed: true, visible: true}, remove: {allowed: true, visible: true, confirm: true}}, project: "proj-a", queue: "colab.txt", name: "alice_wait", user: "alice", status: "queued", state: "wait", locked: false, pool_id: "colab:alice", pool_rank: 2, since: snap.generated - 30},
       ],
       waiting_total: 2,
     }];
@@ -1685,6 +1694,7 @@ module.exports = function register(ctx) {
     S1.colab_pools = [{
       ...snap.colab_pools[1],
       pool_id: "colab:alice", owner: "alice", label: "Alice 池", members: ["alice"], shared: false, is_owner: true,
+          actions: ownerActions(), viewer_role: "owner",
       grab_attention: {tripped: false, needs_reconcile: false, paused: true, paused_only: true, count: 1, title: "自动申请已暂停", msg: "所有档位暂不可用，可随时恢复"},
     }];
     const meA = {name: "alice", role: "user", role_name: "普通用户", account: true, admin: false, write: true, ops: false, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project"]};
@@ -1756,6 +1766,7 @@ module.exports = function register(ctx) {
     const SF = JSON.parse(JSON.stringify(snap));
     SF._colab_host["colab:boss"] = {
       ok: true, pool_id: "colab:boss", is_owner: true, provider: {online: true, configured: true, pending_ops: {inflight: 1, outbox: 2, manual_stops: 1}}, targets: [],
+          actions: ownerActions(), viewer_role: "owner",
       grab: {lease_frozen: true, tasks: [{id: "cg-frz", status: "paused", job_name: "j_frz", last_note: "主备切换已冻结整池", attempt: {submit_sent: true, refused: false}}]},
     };
     const CF = mkCtx(ovSrc, SF, {hash: "#/colab", filename: "overview.js", fetch: frzFetch, me: {name: "boss", role: "admin", admin: true, write: true, own: ["proj-a"]}});
@@ -1783,6 +1794,7 @@ module.exports = function register(ctx) {
       if (u === "overview.json" || u.startsWith("overview.json?")) return {ok: true, status: 200, json: async () => structuredClone(SF)};
       return {ok: true, status: 200, json: async () => ({ok: true, lease_frozen: true, task: {id: "cg-frz", status: "waiting"}})};
     };
+    SF._colab_host["colab:boss"].grab.tasks = [{id: "cg-frz", status: "paused", actions: {resume: {allowed: true}}}];
     const CF2 = mkCtx(ovSrc, SF, {hash: "#/colab", filename: "overview.js", fetch: resFrozenFetch, me: {name: "boss", role: "admin", admin: true, write: true, own: ["proj-a"]}});
     CF2.RR = RR;
     run(CF2, 'nav("#/colab/grab/colab%3Aboss")');
@@ -1873,7 +1885,7 @@ module.exports = function register(ctx) {
     const memSnap = JSON.parse(JSON.stringify(snap));
     memSnap.colab_pools = [{
       ...snap.colab_pools[0],
-      is_owner: false,
+      is_owner: false, viewer_role: "member", actions: {},
       provider_online: false,
     }];
     delete memSnap.colab_pools[0].subscription;
@@ -2147,7 +2159,7 @@ module.exports = function register(ctx) {
     await run(C, 'colabPoolAct("grab-cancel", {cpid: "colab:boss", tid: "cg-wait-1", cpYes: "1"})');
     ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/grab/cancel" && b?.id === "cg-wait-1"), "确认后应请求 /grab/cancel");
     // 当 cancel 是唯一动作时也必须收进「更多 ▾」菜单，绝不平铺红字按钮
-    const onlyCancelHtml = run(C, 'colabGrabActionBtns("colab:boss", {id: "cg-only", status: "waiting", submit_sent: false}, {canManage: true, leaseFrozen: true, providerOnline: true, busy: false, now: D.generated}, "card")');
+    const onlyCancelHtml = run(C, 'colabGrabActionBtns("colab:boss", {id: "cg-only", actions: {cancel: {allowed:true,confirm:true}}}, {canManage: true, leaseFrozen: true, providerOnline: true, busy: false, now: D.generated}, "card")');
     ok(!onlyCancelHtml.includes('class="btn mini-btn dz"'), "即使仅含危险动作也不得平铺红字按钮");
     has(onlyCancelHtml, 'data-popmenu="colab-grab-more"', "危险动作必须收进 popMenu 更多菜单");
 
@@ -2213,7 +2225,8 @@ module.exports = function register(ctx) {
 
     // 5. 共享成员只读视角：可见抢卡进度与倒计时，无任何写按钮（无立即试抢/暂停/恢复/取消/立即释卡/同步余额）
     const memSnap = JSON.parse(JSON.stringify(snap));
-    memSnap.colab_pools = [{...snap.colab_pools[0], is_owner: false}];
+    memSnap.colab_pools = [{...memSnap.colab_pools[0], is_owner: false, viewer_role: "member", actions: {}}];
+    for (const x of [...memSnap.colab_pools[0].grab_progress.tasks, ...memSnap.colab_pools[0].warm_cards, ...memSnap.colab_pools[0].manual_sessions]) x.actions = {};
     delete memSnap.colab_pools[0].subscription;
     delete memSnap.colab_pools[0].lots;
     const amyMe = {name: "amy", role: "user", role_name: "普通用户", account: true, admin: false, write: true, ops: false, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project"]};
@@ -2229,11 +2242,31 @@ module.exports = function register(ctx) {
       "共享成员绝不可看到抢卡写操作按钮或更多菜单");
     ok(!hMem.includes('data-popmenu="colab-warm-more"') && !hMem.includes('data-cp-act="release-warm"') && !hMem.includes('data-cp-act="sync-provider"'),
       "共享成员绝不可看到池主空闲释卡菜单或同步余额按钮");
+    const adminSnap = JSON.parse(JSON.stringify(memSnap));
+    const pool = adminSnap.colab_pools[0];
+    pool.viewer_role = "admin";
+    pool.warm_cards[1].actions = {release: {allowed: true, confirm: true}};
+    const CA = mkCtx(ovSrc, adminSnap, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: {...amyMe, role: "admin", admin: true}});
+    const adminHtml = page(CA, "#/colab");
+    has(adminHtml, 'data-popmenu="colab-warm-more"', "已入池管理员可释放空闲卡");
+    ok(!adminHtml.includes('data-cp-act="grab-pause"'), "已入池管理员不能控制抢卡");
+    const old = JSON.parse(JSON.stringify(snap));
+    delete old.colab_pools[0].actions;
+    const COld = mkCtx(ovSrc, old, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: {...amyMe, name: "boss"}});
+    const oldHtml = page(COld, "#/colab");
+    has(oldHtml, "当前快照仅供查看");
+    ok(!oldHtml.includes('data-popmenu="colab-warm-more"') && !oldHtml.includes('data-cp-act="grab-pause"'), "缺少池动作时不能采信子项动作");
+    const before = calls.length;
+    await run(COld, 'colabPoolAct("grab-pause", {cpid:"colab:boss", tid:"cg-wait-1", cpYes:"1"})');
+    ok(before === calls.length, "旧快照不发送写请求");
   });
   ta("overview", "#1190 审查回归：主卡与抽屉共享抢卡动作判定（限流冷却一致）与 default_wait_h 空值回显", async () => {
     const snap = JSON.parse(JSON.stringify(J("overview_colab.json")));
     const rlUntil = snap.generated + 300;
     snap.colab_pools[0].grab_progress.rate_limit_until = rlUntil;
+    for (const group of [snap.colab_pools[0].grab_progress, snap._colab_host["colab:boss"].grab]) {
+      group.tasks[0].actions.try_now = blocked("处于 Colab 限流冷却中");
+    }
     snap._colab_host["colab:boss"].grab.rate_limit_until = rlUntil;
     snap._colab_host["colab:boss"].grab.settings = {interval_s: 180, default_wait_h: null};
     const calls = [];
@@ -2277,7 +2310,7 @@ module.exports = function register(ctx) {
       "限流冷却中抽屉「立即试抢」必须与主卡一致禁用并带限流原因提示");
 
     // 共享动作规格函数直接断言：供给端正在确认实例时也禁用
-    const actsUnrec = run(C, 'colabGrabActions({id: "t1", status: "waiting"}, {canManage: true, leaseFrozen: false, rateLimitUntil: null, providerOnline: true, providerReconciled: false, busy: false, now: D.generated})');
+    const actsUnrec = run(C, 'colabGrabActions({id: "t1", actions: {try_now: {allowed: false, reason: "供给端正在确认运行实例"}}}, {})');
     ok(actsUnrec[0]?.id === "try_now" && actsUnrec[0]?.disabled === true && actsUnrec[0]?.reason === "供给端正在确认运行实例",
       "供给端正在确认实例时共享动作规格应禁用立即试抢");
 
@@ -2449,7 +2482,7 @@ module.exports = function register(ctx) {
     // 10. needs_reconcile 阻断（含截断外 has_reconcile_block=true 与 tasks 中 needs_reconcile）：返回待核对阻断且无倒计时；lease_frozen 优先
     const rRecFlag = calc({
       targets: baseTargets,
-      has_reconcile_block: true,
+      has_reconcile_block: true, has_reconcile_attention: true,
       next_check_at: now + 60,
       tasks: [{id: "t-ready", status: "waiting", next_retry_at: null}],
     });
@@ -2458,6 +2491,7 @@ module.exports = function register(ctx) {
       "has_reconcile_block=true 时应返回需确认阻断且不显示倒计时：" + JSON.stringify(rRecFlag));
 
     const rRecTask = calc({
+      has_reconcile_block: true, has_reconcile_attention: true,
       targets: baseTargets,
       next_check_at: now + 60,
       tasks: [
@@ -2472,7 +2506,7 @@ module.exports = function register(ctx) {
     const rFrozenFirst = calc({
       targets: baseTargets,
       lease_frozen: true,
-      has_reconcile_block: true,
+      has_reconcile_block: true, has_reconcile_attention: true,
       tasks: [{id: "t-rec", status: "needs_reconcile"}],
     });
     ok(rFrozenFirst?.kind === "frozen" && rFrozenFirst?.targetAt === null,
@@ -2751,7 +2785,7 @@ module.exports = function register(ctx) {
     // 4. 非池主管理员（#1750 PR-1/PR-2：池管理仅归池主，非池主管理员不得外露「成员」写入口或代改权重）
     calls.length = 0;
     const admMemberSnap = JSON.parse(JSON.stringify(snap));
-    admMemberSnap.colab_pools = [{...snap.colab_pools[0], is_owner: false}];
+    admMemberSnap.colab_pools = [{...snap.colab_pools[0], is_owner: false, viewer_role: "admin", actions: {}}];
     const admMemberMe = {...ADMIN_ME, name: "amy", role: "admin", admin: true, write: true, scopes: ["read", "project", "admin"], own: ["proj-a"]};
     const CA = mkCtx(ovSrc, admMemberSnap, {hash: "#/colab", filename: "overview.js", fetch: mkFakeFetch(admMemberSnap), me: admMemberMe});
     CA.RR = RR;
@@ -2778,7 +2812,7 @@ module.exports = function register(ctx) {
     const memSnap = JSON.parse(JSON.stringify(snap));
     memSnap.colab_pools = [{
       ...snap.colab_pools[0],
-      is_owner: false,
+      is_owner: false, actions: {}, viewer_role: "member",
       waiting_total: 5,
       waiting: [
         {
@@ -2792,6 +2826,7 @@ module.exports = function register(ctx) {
         },
         {
           job_id: 202, project: "proj-a", queue: "colab.txt", name: "amy_own_job", user: "amy",
+          actions: {move: {allowed: true, visible: true}, remove: {allowed: true, visible: true, confirm: true}},
           status: "queued", state: "wait", locked: false, lock_reason: null,
           pool_id: "colab:boss", pool_label: "课题组 A100 共享 Colab 池", pool_rank: 2,
           fair_rank: 2, rank_reason: "fifo", member_cu_7d: 6.8, member_weight: 1.0, wait_s: 60,
@@ -2895,7 +2930,7 @@ module.exports = function register(ctx) {
     ok(rImm?.kind === "immediate" && rImm?.targetAt === null && rImm?.text === "即将立即申请",
       "try_count=0 且后端返回当前时刻时应直出「即将立即申请」且无假倒计时：" + JSON.stringify(rImm));
     const immHtml = run(C, `colabGrabProgressSec({pool_id:"colab:boss", provider_online:true,
-      grab_progress:{next_check_at:${now}, targets:[{accel:"L4"},{accel:"A100"},{accel:"T4"}], tasks:[{id:"t-new",status:"waiting",try_count:0,targets:[{accel:"A100"}]}]}}, ${now})`);
+      grab_progress:{active:true, next_check_at:${now}, targets:[{accel:"L4"},{accel:"A100"},{accel:"T4"}], tasks:[{id:"t-new",status:"waiting",try_count:0,targets:[{accel:"A100"}]}]}}, ${now})`);
     has(immHtml, 'data-cgrab-cd="0"', "首枪就绪也应挂到秒钟");
     has(immHtml, "data-cgrab-wait", "首枪就绪应补读概览");
     const immBadgeM = immHtml.match(/data-help="colab_grab_progress"[\s\S]*?<span class="badge b-mute tag-sm"([^>]*)>([^<]*)<\/span>/);
@@ -2903,7 +2938,7 @@ module.exports = function register(ctx) {
     ok(immBadgeM && immBadgeM[1].includes("池默认：L4 → A100 → T4"), "单任务顺位与池默认不同时 tooltip 应注明池默认顺序");
     has(immHtml, 'data-help="colab_grab_progress"', "主卡自动抢卡进度应挂载 colab_grab_progress");
     const multiHtml = run(C, `colabGrabProgressSec({pool_id:"colab:boss", provider_online:true,
-      grab_progress:{next_check_at:${now + 30}, tier_cool:{"A100:std":${now + 30},"L4:std":${now + 45}}, ineligible_tiers:{"T4:std":true},
+      grab_progress:{active:true, next_check_at:${now + 30}, tier_cool:{"A100:std":${now + 30},"L4:std":${now + 45}}, ineligible_tiers:{"T4:std":true},
         targets:[{accel:"L4"},{accel:"A100"},{accel:"T4"}],
         tasks:[{id:"t1",status:"waiting",try_count:1,targets:[{accel:"A100"},{accel:"T4"}]},{id:"t2",status:"waiting",try_count:1,targets:[{accel:"L4"}]}]}}, ${now})`);
     has(multiHtml, ">多顺位<", "多任务不同顺位时顶栏灰胶囊应显示「多顺位」");
@@ -2912,7 +2947,7 @@ module.exports = function register(ctx) {
     has(multiHtml, 'data-cgrab-kind="tier"', "档位冷却倒计时应透出 data-cgrab-kind=tier");
     has(multiHtml, "data-cgrab-wait", "有活跃待抢任务的档位冷却倒计时仍应挂 data-cgrab-wait 到期补读");
     const idleCoolHtml = run(C, `colabGrabProgressSec({pool_id:"colab:boss", provider_online:true,
-      grab_progress:{ineligible_tiers:{"T4:std":true}, tier_cool:{"L4:std":${now + 30}},
+      grab_progress:{active:true, ineligible_tiers:{"T4:std":true}, tier_cool:{"L4:std":${now + 30}},
         targets:[{accel:"L4"},{accel:"A100"},{accel:"T4"}], tasks:[]}}, ${now})`);
     has(idleCoolHtml, "池默认：L4 → A100", "无活跃任务仅剩冷却时显示过滤不可用档位后的池默认顺位");
     ok(run(C, 'colabGrabTargetsText(_colabEffectiveTargets([{accel:"T4"}], {"T4:std":true}))') === "T4",
@@ -2925,13 +2960,13 @@ module.exports = function register(ctx) {
     ok(multiMatchTxt === "顺位 2 · A100" && !multiMatchTxt.includes("命中"),
       "多档 matched_target 应显示顺位 2 · A100：" + multiMatchTxt);
     const matchHtml = run(C, `colabGrabProgressSec({pool_id:"colab:boss", provider_online:true,
-      grab_progress:{next_check_at:${now + 30}, targets:[{accel:"L4"},{accel:"A100"}],
+      grab_progress:{active:true, next_check_at:${now + 30}, targets:[{accel:"L4"},{accel:"A100"}],
         tasks:[{id:"t-s",status:"submitting",try_count:1,targets:[{accel:"A100"}],matched_target:{accel:"A100",tier:1}},
                {id:"t-m",status:"submitting",try_count:1,targets:[{accel:"L4"},{accel:"A100"}],matched_target:{accel:"A100",tier:2}}]}}, ${now})`);
     ok(!matchHtml.includes("命中 #") && matchHtml.includes(">顺位 2 · A100<") && matchHtml.includes(">A100<"),
       "抢卡进度行应去掉命中前缀并区分单档与多档顺位文案");
     // 显式空交集 targets: [] 表示无匹配档位（已阻塞），绝不能回退为池默认
-    const emptyIntGp = {
+    const emptyIntGp = {active: true,
       next_check_at: now + 30, targets: [{accel: "L4"}, {accel: "A100"}],
       tasks: [{id: "t-blk", job_name: "blk-job", status: "waiting", try_count: 1, targets: []}],
     };
@@ -3047,7 +3082,8 @@ module.exports = function register(ctx) {
 
     // 5. 普通成员与非池主管理员权限边界：不显示编辑并发按钮/输入框，管理员代改权重绝不提交并发字段
     const memSnap = JSON.parse(JSON.stringify(snap));
-    memSnap.colab_pools = [{...snap.colab_pools[0], is_owner: false}];
+    memSnap.colab_pools = [{...memSnap.colab_pools[0], is_owner: false, viewer_role: "member", actions: {}}];
+    for (const x of [...memSnap.colab_pools[0].grab_progress.tasks, ...memSnap.colab_pools[0].warm_cards, ...memSnap.colab_pools[0].manual_sessions]) x.actions = {};
     const memMe = {...ctx.USER_ME, name: "amy", role: "user", admin: false, write: true, own: ["proj-a"], scopes: ["read", "project"]};
     const CM = mkCtx(ovSrc, memSnap, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: memMe});
     CM.RR = RR;
@@ -3228,7 +3264,7 @@ module.exports = function register(ctx) {
     ok(!hDrwMem.includes("可能计费") && !hDrwMem.includes("结果抢救"), "普通成员抢卡抽屉不得泄露池主风险字段");
 
     // 6. colabWarmReleaseSpec 与 result_held：结果未确认时提前预警，返回 result_held=true 绝不报已停止
-    const specRisk = run(C, 'colabWarmReleaseSpec({pool_id: "colab:offrisk", is_owner: true}, {state: "warm_idle", session_name: "labmon-pool-boss-02", result_state: "pending"}, "colab-l4-idle", "L4")');
+    const specRisk = run(C, 'colabWarmReleaseSpec({pool_id: "colab:offrisk", actions: {}}, {actions:{release:{allowed:true,confirm:true,result_risk:true}},state: "warm_idle", session_name: "labmon-pool-boss-02", result_state: "pending"}, "colab-l4-idle", "L4")');
     ok(specRisk && specRisk.menuItem.sub.includes("结果未确认") && specRisk.subPop.body().includes("结果抢救"),
       "存在未确认结果时 colabWarmReleaseSpec 必须提示将转入抢救：" + JSON.stringify(specRisk));
     run(C, 'popToggle("colab", JSON.stringify(["release-warm", "colab:offrisk", "labmon-pool-boss-02"]), {route: location.hash});');
@@ -3323,7 +3359,7 @@ module.exports = function register(ctx) {
 
     // 4. 非池主只读态复用 colabKeepDurText
     const snapMem = structuredClone(snap);
-    snapMem.colab_pools[0] = {...snapMem.colab_pools[0], is_owner: false, idle_release_s: 3600};
+    snapMem.colab_pools[0] = {...snapMem.colab_pools[0], is_owner: false, viewer_role: "member", actions: {}, idle_release_s: 3600};
     const CMem = mkCtx(ovSrc, snapMem, {hash: "#/colab/edit/colab%3Aboss", filename: "overview.js", me: memMe});
     CMem.RR = RR;
     run(CMem, 'nav("#/colab/edit/colab%3Aboss")');
@@ -4004,7 +4040,7 @@ module.exports = function register(ctx) {
     ok(!emptyQueueHasCopy(el(COwn, "view").innerHTML), "空队列不应再展示泛用「复制给 AI」入口");
     ok(!emptyQueueHasCopy(el(COwn, "drwp").innerHTML), "抢卡抽屉空态不应再展示泛用「复制给 AI」入口");
     ok(!el(COwn, "view").innerHTML.includes("请把后续实验提交到"), "空队列不应再含旧的全量迁移文案");
-    const readOnly = run(COwn, 'CGRAB.data.is_owner = false; D.colab_pools[0].is_owner = false; colabGrabDrawer("colab:boss")');
+    const readOnly = run(COwn, 'CGRAB.data.is_owner = false; CGRAB.data.actions = {}; D.colab_pools[0].is_owner = false; colabGrabDrawer("colab:boss")');
     ok(!emptyQueueHasCopy(readOnly), "成员抢卡抽屉空态也不应展示泛用「复制给 AI」入口");
     ok(!readOnly.includes('data-cgrab="save-cfg"'), "成员不能保存配置");
     ok(!run(COwn, 'colabQueueSec({is_owner:true,pool_id:"colab:boss",waiting_total:1},new Map())').includes("data-copy"), "有排队但无明细时不展示空态入口");
@@ -5671,7 +5707,7 @@ module.exports = function register(ctx) {
         provider_online: true, provider_status: "online", provider_frozen: false, lease_frozen: false,
         supply_alert: null, rescue_count: 0, grab_attention: null,
         provider_info: {online: true, reconciled: true, configured: true, last_seen: now - 5, sessions_complete: true, guard_version: 1},
-        warm_cards: warmCards,
+        warm_cards: warmCards.map(c => ({actions: {release: blocked("暂缓释放")}, ...c})),
         warm_cards_count: warmCards.length,
       };
       const C = mkCtx(ovSrc, {...structuredClone(snap), hosts: [], colab_pools: [pool]}, {hash: "#/colab", filename: "overview.js", me: bossMe});
@@ -5755,7 +5791,7 @@ module.exports = function register(ctx) {
         provider_online: true, provider_status: "online", provider_frozen: false, lease_frozen: false,
         supply_alert: null, rescue_count: 0, grab_attention: null,
         provider_info: {online: true, reconciled: true, configured: true, last_seen: now - 5, sessions_complete: true, guard_version: 1},
-        warm_cards: warmCards, warm_cards_count: warmCards.length,
+        warm_cards: warmCards.map(c => ({actions: isOwner ? {release: blocked("暂缓释放")} : {}, ...c})), warm_cards_count: warmCards.length,
       };
       const C = mkCtx(ovSrc, {...structuredClone(snap), hosts: [], colab_pools: [pool]}, {hash: "#/colab", filename: "overview.js", me});
       C.RR = RR;
@@ -5837,6 +5873,7 @@ module.exports = function register(ctx) {
       colab_pools: [
         {
           pool_id: "colab:solo",
+          actions: ownerActions(), viewer_role: "owner",
           owner: "solo",
           label: "solo 的 Colab 池",
           members: ["solo"],
@@ -5858,6 +5895,7 @@ module.exports = function register(ctx) {
         },
         {
           pool_id: "colab:team",
+          actions: ownerActions(),
           owner: "solo",
           label: "团队共享 Colab 池",
           members: ["solo", "member1"],
@@ -6843,7 +6881,7 @@ module.exports = function register(ctx) {
     ok(!etaEn.includes("None queued"), "qN>0 且无预览时英文应显示 Unknown 而非 None queued：" + etaEn);
   });
 
-  t("overview", "#1705 网页手工卡展示、收编载荷契约、禁用态、防重连点与已收编网页标签", async () => {
+  ta("overview", "#1705 网页手工卡展示、收编载荷契约、禁用态、防重连点与已收编网页标签", async () => {
     const now = 1770000000;
     const bossMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project", "admin"], token_scopes: ["read", "project", "admin"]};
     const manualMix = [
@@ -6851,10 +6889,13 @@ module.exports = function register(ctx) {
       {source: "web", name: "?", session_name: "", endpoint: "m-s-kkb-usw4a0-3f8a9c1b", adoptable: true, accel: "L4", high_mem: true, status: "ACTIVE", host_id: null, instance_id: null},
       {source: "web", name: "?", session_name: "", endpoint: "demo-full", adoptable: false, accel: "T4", high_mem: false, status: "ACTIVE", host_id: null, instance_id: null},
     ];
+    manualMix[0].actions = manualActions();
+    manualMix[1].actions = manualActions();
+    manualMix[2].actions = {adopt: blocked("已满额，暂不可收编")};
     const mkSnap = (poolOverrides = {}) => ({
       generated: now, hosts: [], projects: [], ephemeral_ended: [], colab_invitation_count: 0,
       colab_pools: [{
-        pool_id: "colab:boss", owner: "boss", label: "Boss 池", members: ["boss"], shared: false, is_owner: true,
+        pool_id: "colab:boss", owner: "boss", label: "Boss 池", members: ["boss"], shared: false, is_owner: true, actions: ownerActions(),
         max_concurrent: 2, effective_cap: 2, gpu_order: ["L4", "T4"], high_mem: false,
         provider_online: true, provider_status: "online", provider_frozen: false, lease_frozen: false,
         provider_info: {online: true, reconciled: true, configured: true, guard_version: 1, sessions_complete: true, last_seen: now - 10},
@@ -6959,6 +7000,7 @@ module.exports = function register(ctx) {
     clean(hEdit, "#1705 设置抽屉无重复手工会话");
     ok(!hEdit.includes("data-colab-manual-sec") && !hEdit.includes("data-colab-manual-src"), "设置抽屉不应重复展示未收编手工卡");
     // 5. 英文模式零裸中文
+    manualMix[2].actions.adopt.reason = "Pool full; can’t adopt yet";
     const CE = mkCtx(ovSrc, mkSnap({label: "Boss Pool"}), {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", me: {...bossMe, lang: "en", resolved_lang: "en"}});
     const hEn = page(CE, "#/colab/mine/colab%3Aboss");
     has(hEn, "Web runtime · 3f8a9c1b");
@@ -6966,14 +7008,14 @@ module.exports = function register(ctx) {
     ok(!/[\u4e00-\u9fff]/.test(hEn.split("Boss Pool").join("")), "英文模式池卡不应含裸中文");
   });
 
-  t("overview", "#1675 20 分钟网页开卡引导、型号不匹配警示与池主内联二次确认停卡", async () => {
+  ta("overview", "#1675 20 分钟网页开卡引导、型号不匹配警示与池主内联二次确认停卡", async () => {
     const now = 1770000000;
     const bossMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project", "admin"], token_scopes: ["read", "project", "admin"]};
     const memMe = {name: "amy", role: "user", role_name: "成员", account: true, admin: false, write: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project"], token_scopes: ["read", "project"]};
     const makeManual = () => [
-      {source: "cli", name: "manual-match-l4", session_name: "manual-match-l4", endpoint: "ep-match", adoptable: true, accel: "L4", high_mem: false, status: "ACTIVE", host_id: "h-m", instance_id: "i-m", queue_match: true, queue_targets_text: "", stoppable: true},
-      {source: "web", name: "?", session_name: "", endpoint: "ep-downgrade", adoptable: true, accel: "T4", high_mem: false, status: "ACTIVE", host_id: null, instance_id: null, queue_match: false, queue_targets_text: "A100 / L4", stoppable: true},
-      {source: "web", name: "?", session_name: "", endpoint: "ep-stopping", adoptable: false, accel: "T4", high_mem: false, status: "ACTIVE", host_id: null, instance_id: null, queue_match: false, queue_targets_text: "A100 / L4", stoppable: false, stop_pending: true},
+      {source: "cli", name: "manual-match-l4", session_name: "manual-match-l4", endpoint: "ep-match", adoptable: true, accel: "L4", high_mem: false, status: "ACTIVE", host_id: "h-m", instance_id: "i-m", queue_match: true, queue_targets_text: "", stoppable: true, actions: manualActions()},
+      {source: "web", name: "?", session_name: "", endpoint: "ep-downgrade", adoptable: true, accel: "T4", high_mem: false, status: "ACTIVE", host_id: null, instance_id: null, queue_match: false, queue_targets_text: "A100 / L4", stoppable: true, actions: manualActions()},
+      {source: "web", name: "?", session_name: "", endpoint: "ep-stopping", adoptable: false, accel: "T4", high_mem: false, status: "ACTIVE", host_id: null, instance_id: null, queue_match: false, queue_targets_text: "A100 / L4", actions: {adopt: blocked("手工实例正在停止"), stop: blocked("手工实例正在停止")}, stoppable: false, stop_pending: true},
     ];
     const mkSnap = ({isOwner = true, webGuide = {active: true, waited_s: 1380, since: now - 1380, targets: ["A100", "L4"], targets_text: "A100 / L4"}, manual = makeManual()} = {}) => ({
       generated: now, hosts: [], projects: [], ephemeral_ended: [], colab_invitation_count: 0,
@@ -6983,7 +7025,7 @@ module.exports = function register(ctx) {
         provider_online: true, provider_status: "online", provider_frozen: false, lease_frozen: false,
         provider_info: {online: true, reconciled: true, configured: true, guard_version: 1, sessions_complete: true, last_seen: now - 5},
         warm_cards_count: 0, warm_cards: [],
-        manual_sessions: structuredClone(manual),
+        actions: isOwner ? ownerActions() : {}, manual_sessions: structuredClone(manual).map(x => isOwner ? x : {...x, actions: {}}),
         waiting: [], waiting_total: 0, job_counts: {queued: 1, running: 0, done: 0, failed: 0},
         member_stats: [{user: "boss", role: "owner", cu_total: 0, running: 0, queued: 1}, {user: "amy", role: "member", cu_total: 0, running: 0, queued: 0}],
         grab_progress: {
@@ -7003,8 +7045,8 @@ module.exports = function register(ctx) {
     let holdStop = null;
     const makeManualLive = () => makeManual().map(s => {
       const pend = pendingEps.has(s.endpoint);
-      if (pend) return {...s, stop_pending: true, stoppable: false};
-      return {...s, stop_pending: false, stoppable: true};
+      if (pend) return {...s, stop_pending: true, stoppable: false, actions: {adopt: blocked("手工实例正在停止"), stop: blocked("手工实例正在停止")}};
+      return {...s, stop_pending: false, stoppable: true, actions: manualActions()};
     });
     const stubFetch = async (u, opts) => {
       if (u === "api/me") return {ok: true, status: 200, json: async () => bossMe};
@@ -7058,11 +7100,13 @@ module.exports = function register(ctx) {
     await run(C, 'colabPoolAct("manual-stop-cancel", {cpid:"colab:boss"})');
     ok(!el(C, "view").innerHTML.includes("data-colab-manual-stop-confirm") && stopCalls.length === 0, "取消内联确认不应发请求");
     failNextStop = true;
+    await run(C, 'colabPoolAct("manual-stop-ask", {cpid:"colab:boss", msrc:"web", ep:"ep-downgrade"})');
     await run(C, 'colabPoolAct("manual-stop-go", {cpid:"colab:boss", msrc:"web", ep:"ep-downgrade"})');
     ok(stopCalls.length === 1 && JSON.stringify(stopCalls[0]) === '{"endpoint":"ep-downgrade"}', "网页卡停止请求体必须严格只传 {endpoint}");
     const hAfterFail = el(C, "view").innerHTML;
     const retryStop = hAfterFail.match(/<button[^>]*data-cp-act="manual-stop-ask"[^>]*data-ep="ep-downgrade"[^>]*>/);
     ok(retryStop && !retryStop[0].includes("disabled"), "停止请求失败后应恢复按钮可用");
+    await run(C, 'colabPoolAct("manual-stop-ask", {cpid:"colab:boss", msrc:"web", ep:"ep-downgrade"})');
     await run(C, 'colabPoolAct("manual-stop-go", {cpid:"colab:boss", msrc:"web", ep:"ep-downgrade"})');
     const hStopping = el(C, "view").innerHTML;
     const disAfterGo = hStopping.match(/<button[^>]*data-cp-act="adopt"[^>]*data-ep="ep-downgrade"[^>]*>/);
@@ -7071,6 +7115,7 @@ module.exports = function register(ctx) {
     await run(C, 'colabPoolAct("adopt", {cpid:"colab:boss", msrc:"web", ep:"ep-downgrade"})');
     ok(stopCalls.length === 2, "停止在途期间不得重复发起停止");
     // CLI 停止载荷只传 {session_name, endpoint?}
+    await run(C, 'colabPoolAct("manual-stop-ask", {cpid:"colab:boss", msrc:"cli", sname:"manual-match-l4", ep:"ep-match", hid:"h-m", iid:"i-m"})');
     await run(C, 'colabPoolAct("manual-stop-go", {cpid:"colab:boss", msrc:"cli", sname:"manual-match-l4", ep:"ep-match", hid:"h-m", iid:"i-m"})');
     ok(JSON.stringify(stopCalls[2]) === '{"session_name":"manual-match-l4","endpoint":"ep-match"}', "CLI 卡停止载荷不应带 host_id/instance_id");
     // 3b. 回归 1：停卡受理后若权威快照回执失败（stop_pending: false, stoppable: true），按钮必须立即恢复可重试
@@ -7089,6 +7134,7 @@ module.exports = function register(ctx) {
     // 3c. 回归 1b：304 未更新快照期间保留本地过渡态；第一轮新权威快照直接返回 stop_pending: false 也立刻释放
     recordPendingOnStop = false;
     overview304 = true;
+    await run(C, 'colabPoolAct("manual-stop-ask", {cpid:"colab:boss", msrc:"web", ep:"ep-downgrade"})');
     await run(C, 'colabPoolAct("manual-stop-go", {cpid:"colab:boss", msrc:"web", ep:"ep-downgrade"})');
     await run(C, 'poll()');
     ok(!!run(C, 'COLAB_MANUAL_STOPPING["colab:boss:web:ep-downgrade"]'), "304 未更新快照时不应误清本地停卡过渡态");
@@ -7104,6 +7150,7 @@ module.exports = function register(ctx) {
     let releaseStop = null;
     holdStop = new Promise(res => { releaseStop = res; });
     recordPendingOnStop = true;
+    await run(C, 'colabPoolAct("manual-stop-ask", {cpid:"colab:boss", msrc:"cli", sname:"manual-match-l4", ep:"ep-match"})');
     const stopP = run(C, 'colabPoolAct("manual-stop-go", {cpid:"colab:boss", msrc:"cli", sname:"manual-match-l4", ep:"ep-match"})');
     await Promise.resolve();
     ok(run(C, 'COLAB_MANUAL_STOPPING["colab:boss:cli:manual-match-l4:ep-match"]') === "sending", "请求往返期间应处于 sending 状态");
@@ -7123,7 +7170,7 @@ module.exports = function register(ctx) {
     await stopP;
     await run(C, 'poll()');
     // 4. 英文模式零裸中文
-    const CE = mkCtx(ovSrc, mkSnap(), {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", me: {...bossMe, lang: "en", resolved_lang: "en"}});
+    const CE = mkCtx(ovSrc, mkSnap({manual: makeManual().map(x => x.stop_pending ? {...x, actions: {adopt: blocked("Stopping")}} : x)}), {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", me: {...bossMe, lang: "en", resolved_lang: "en"}});
     const hEn = page(CE, "#/colab/mine/colab%3Aboss");
     has(hEn, "Open Colab web ↗");
     has(hEn, "Stop runtime");
@@ -7131,7 +7178,7 @@ module.exports = function register(ctx) {
     ok(!/[\u4e00-\u9fff]/.test(hEn.split("Boss Pool").join("")), "英文模式 #1675 界面不应含裸中文");
   });
 
-  t("overview", "#1800 手工卡收编与停卡按钮及操作入口按池主能力收敛", async () => {
+  ta("overview", "#1800 手工卡收编与停卡按钮及操作入口按池主能力收敛", async () => {
     const now = 1770000000;
     const ownerMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project", "admin"], token_scopes: ["read", "project", "admin"]};
     const memMe = {name: "amy", role: "user", role_name: "成员", account: true, admin: false, write: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project"], token_scopes: ["read", "project"]};
@@ -7139,8 +7186,8 @@ module.exports = function register(ctx) {
     const obsMe = {name: "adm", role: "admin", role_name: "管理员", account: true, admin: true, write: true, entry: "lan", entry_name: "内网", own: [], hosts: [], scopes: ["read", "project", "admin"], token_scopes: ["read", "project", "admin"]};
     const roOwnerMe = {...ownerMe, write: false};
     const makeManual = () => [
-      {source: "cli", name: "manual-cli-l4", session_name: "manual-cli-l4", endpoint: "ep-cli", adoptable: true, accel: "L4", high_mem: false, status: "ACTIVE", host_id: "h-c", instance_id: "i-c", queue_match: true, queue_targets_text: "", stoppable: true},
-      {source: "web", name: "?", session_name: "", endpoint: "m-s-web-11223344", adoptable: true, accel: "T4", high_mem: false, status: "ACTIVE", host_id: null, instance_id: null, queue_match: false, queue_targets_text: "L4", stoppable: true},
+      {source: "cli", name: "manual-cli-l4", session_name: "manual-cli-l4", endpoint: "ep-cli", adoptable: true, accel: "L4", high_mem: false, status: "ACTIVE", host_id: "h-c", instance_id: "i-c", queue_match: true, queue_targets_text: "", stoppable: true, actions: manualActions()},
+      {source: "web", name: "?", session_name: "", endpoint: "m-s-web-11223344", adoptable: true, accel: "T4", high_mem: false, status: "ACTIVE", host_id: null, instance_id: null, queue_match: false, queue_targets_text: "L4", stoppable: true, actions: manualActions()},
     ];
     const mkSnap = (poolOverrides = {}, members = ["boss", "amy", "ops"]) => ({
       generated: now, hosts: [], projects: [], ephemeral_ended: [], colab_invitation_count: 0,
@@ -7150,7 +7197,7 @@ module.exports = function register(ctx) {
         provider_online: true, provider_status: "online", provider_frozen: false, lease_frozen: false,
         provider_info: {online: true, reconciled: true, configured: true, guard_version: 1, sessions_complete: true, last_seen: now - 5},
         warm_cards_count: 0, warm_cards: [],
-        manual_sessions: structuredClone(makeManual()),
+        actions: ownerActions(), manual_sessions: structuredClone(makeManual()),
         waiting: [], waiting_total: 0, job_counts: {queued: 0, running: 0, done: 0, failed: 0},
         member_stats: members.map(u => ({user: u, role: u === "boss" ? "owner" : "member", cu_total: 0, running: 0, queued: 0})),
         ...poolOverrides,
@@ -7172,8 +7219,9 @@ module.exports = function register(ctx) {
     has(hOwn, 'data-colab-manual-banner="colab:boss"');
     has(hOwn, 'data-cp-act="adopt"');
     has(hOwn, 'data-cp-act="manual-stop-ask"');
-    ok(run(COwn, 'colabCanOwnerAct(D.colab_pools[0])') === true, "可写池主 colabCanOwnerAct 应为 true");
+    ok(run(COwn, 'colabAllowed(D.colab_pools[0], "edit_config")') === true, "可写池主 编辑资格应为 true");
     await run(COwn, 'colabPoolAct("adopt", {cpid:"colab:boss", msrc:"web", ep:"m-s-web-11223344"})');
+    await run(COwn, 'colabPoolAct("manual-stop-ask", {cpid:"colab:boss", msrc:"web", ep:"m-s-web-11223344"})');
     await run(COwn, 'colabPoolAct("manual-stop-go", {cpid:"colab:boss", msrc:"web", ep:"m-s-web-11223344"})');
     ok(reqs.length === 2, "池主触发收编与停卡应正常发出 2 个请求");
 
@@ -7187,7 +7235,8 @@ module.exports = function register(ctx) {
     ];
     for (const c of denyCases) {
       reqs.length = 0;
-      const snap = mkSnap(c.over);
+      const snap = mkSnap({...c.over, actions: {}});
+      for (const item of snap.colab_pools[0].manual_sessions) item.actions = {};
       const C = mkCtx(ovSrc, snap, {hash: c.hash, filename: "overview.js", me: c.me, fetch: mkFetch(snap)});
       const h = page(C, c.hash);
       clean(h, `#1800 ${c.label}`);
@@ -7202,7 +7251,7 @@ module.exports = function register(ctx) {
       ok(!h.includes('data-cp-act="manual-stop-ask"'), `${c.label} 不得显示停卡按钮`);
       ok(!h.includes('data-cp-act="manual-stop-go"'), `${c.label} 不得显示确认停卡按钮`);
       ok(!h.includes("colab-manual-act"), `${c.label} 不得渲染手工操作按钮栏`);
-      ok(run(C, 'colabCanOwnerAct(D.colab_pools[0])') === false, `${c.label} colabCanOwnerAct 应为 false`);
+      ok(run(C, 'colabAllowed(D.colab_pools[0], "edit_config")') === false, `${c.label} 编辑资格应为 false`);
       await run(C, 'colabPoolAct("adopt", {cpid:"colab:boss", msrc:"cli", sname:"manual-cli-l4", ep:"ep-cli"})');
       await run(C, 'colabPoolAct("adopt", {cpid:"colab:boss", msrc:"web", ep:"m-s-web-11223344"})');
       await run(C, 'colabPoolAct("manual-stop-ask", {cpid:"colab:boss", msrc:"web", ep:"m-s-web-11223344"})');
@@ -7277,11 +7326,11 @@ module.exports = function register(ctx) {
       manual_sessions: [
         {
           source: "web", name: "?", session_name: "", endpoint: "m-s-kkb-usw4a0-a1b2c3d4", endpoint_short: "a1b2c3d4",
-          adoptable: true, accel: "T4", high_mem: false, status: "ACTIVE", queue_match: false, queue_targets_text: "A100", stoppable: true,
+          adoptable: true, accel: "T4", high_mem: false, status: "ACTIVE", queue_match: false, queue_targets_text: "A100", stoppable: true, actions: manualActions(),
         },
         {
           source: "cli", name: "manual-cli-l4", session_name: "manual-cli-l4", endpoint: "ep-cli-long-99887766", endpoint_short: "99887766",
-          adoptable: true, accel: "L4", high_mem: false, status: "ACTIVE", queue_match: true, queue_targets_text: "", stoppable: true,
+          adoptable: true, accel: "L4", high_mem: false, status: "ACTIVE", queue_match: true, queue_targets_text: "", stoppable: true, actions: manualActions(),
         },
       ],
     };
@@ -7367,7 +7416,8 @@ module.exports = function register(ctx) {
       provider_info: {online: true, reconciled: true, configured: true, last_seen: now - 5},
       balance: 20, rate: 0, updated: now - 10, warm_cards: [], manual_online: [], waiting: [], waiting_total: 0,
       grab_progress: {active: false, lease_frozen: false, has_reconcile_block: false, has_reconcile_attention: false, targets: [{accel: "T4", high_mem: false}], tasks: []},
-      manual_sessions: [{source: "web", name: "?", session_name: "", adoptable: true, accel: "T4", high_mem: false, status: "ACTIVE", queue_match: true, queue_targets_text: ""}],
+      manual_sessions: [{source: "web", name: "?", session_name: "", adoptable: true, accel: "T4", high_mem: false, status: "ACTIVE",
+        actions: {adopt: {...blocked("仅池主可收编"), visible: false, reason_code: "owner_only"}}, queue_match: true, queue_targets_text: ""}],
     };
     // 1. 非池主视角脱敏 endpoint 但保留 adoptable=true：不再误报「暂不可收编」与「可收编 0 台」
     const CMem = mkCtx(ovSrc, {generated: now, hosts: [], projects: [], colab_pools: [{...basePool, is_owner: false, role: "member", readonly: true}], colab_invitation_count: 0}, {hash: "#/colab/shared/colab%3Aalice", filename: "overview.js", me: memMe});
@@ -7379,7 +7429,7 @@ module.exports = function register(ctx) {
     has(page(CMemEn, "#/colab/shared/colab%3Aalice"), "Owner only");
     // 2. 池主真缺 endpoint 时仍禁用按钮并提示「暂不可收编」，直接调用也拦截
     let adoptSent = 0;
-    const COwnMiss = mkCtx(ovSrc, {generated: now, hosts: [], projects: [], colab_pools: [{...basePool, is_owner: true, role: "owner", readonly: false}], colab_invitation_count: 0}, {hash: "#/colab/mine/colab%3Aalice", filename: "overview.js", me: ownerMe, fetch: async u => { if (String(u).includes("/adopt")) adoptSent += 1; return {ok: true, status: 200, json: async () => ({ok: true})}; }});
+    const COwnMiss = mkCtx(ovSrc, {generated: now, hosts: [], projects: [], colab_pools: [{...basePool, actions: ownerActions(), manual_sessions: basePool.manual_sessions.map(x => ({...x, actions: {adopt: blocked("暂不可收编")}})), is_owner: true, role: "owner", readonly: false}], colab_invitation_count: 0}, {hash: "#/colab/mine/colab%3Aalice", filename: "overview.js", me: ownerMe, fetch: async u => { if (String(u).includes("/adopt")) adoptSent += 1; return {ok: true, status: 200, json: async () => ({ok: true})}; }});
     const hOwnMiss = page(COwnMiss, "#/colab/mine/colab%3Aalice");
     has(hOwnMiss, "暂不可收编");
     ok(/data-cp-act="adopt"[^>]*disabled/.test(hOwnMiss), "池主缺 endpoint 时收编按钮应禁用");
@@ -7399,7 +7449,7 @@ module.exports = function register(ctx) {
     has(hBo, "自动重试 ");
     ok(!hBo.includes("is-bad") && !hBo.includes("b-bad") && !hBo.includes("需恢复"), "自动退避重试不应标红或显示需恢复");
     ok(run(CBo, "colabNavAlerts()") === 0, "纯自动退避重试不得触发侧栏红点");
-    run(CBo, 'CGRAB = {pid: "colab:alice", loading: false, busy: false, err: null, note: null, cfg: null, data: {pool_id: "colab:alice", is_owner: true, targets: [{accel: "T4", high_mem: false}], provider: {online: true, reconciled: true}, grab_progress: D.colab_pools[0].grab_progress, grab: {lease_frozen: false, tasks: [{id: "t-bo", status: "waiting", job_name: "j_bo", try_count: 3, err_count: 3, next_retry_at: ' + (now + 300) + ', last_note: "连续 3 次未开卡，稍后自动重试"}]}}}');
+    run(CBo, 'CGRAB = {pid: "colab:alice", loading: false, busy: false, err: null, note: null, cfg: null, data: {pool_id: "colab:alice", is_owner: true, targets: [{accel: "T4", high_mem: false}], provider: {online: true, reconciled: true}, grab_progress: D.colab_pools[0].grab_progress, grab: {lease_frozen: false, tasks: D.colab_pools[0].grab_progress.tasks}}}');
     const drwBo = run(CBo, 'colabGrabDrawer("colab:alice")');
     has(drwBo, "自动退避重试中");
     ok(!drwBo.includes("grab-att"), "抽屉中自动退避重试不应加 grab-att 红框");

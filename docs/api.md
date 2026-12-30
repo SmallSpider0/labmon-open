@@ -230,6 +230,17 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 
 回迁任务附 `recovery`，含原 `sid`、保底档 `tier`、首次保底作业 `job_id`、保底时原作业是否活跃 `live_source` 和 `original_pool`。新单记录原作业 `original_job_id` 和原登记身份 `original_source`。旧单缺少这两项时，先核对当前登记和已绑定作业。原机查询失败只暂缓该单回原池，登录失效除外。保底时原作业已停就立即核对，历史未查完则在后续选档前续查。确认原作业已停且没有同槽替代作业才清理原登记。失败返回 `{"error":"…"}`。400 表示参数或档位格式错误，401 未登录，403 无权，404 表示写入时找不到配置或主机，409 表示备节点、操作忙或当前状态不允许迁移。
 
+### Colab 池操作资格
+
+池列表、详情、总览和 `/host` 按当前登录身份返回 `viewer_role`（`owner` 池主、`admin` 已入池管理员、`member` 成员、`observer` 观察者）和 `actions`。每项含 `allowed`、`reason`（禁用原因，允许时为 null）、`confirm`（是否需要确认）、`visible`（是否提供入口）。离线或缺少对应结论时只读。写请求仍重新鉴权并复核实时状态。已在停止或释放的实例不提供重复操作，原请求仍可幂等重放。
+
+- 池级含 `edit_config`、`save_policy`、`manage_members`、`manage_sharing`、`provider_token`（轮换或撤销需确认）、`grab_settings`、`unfreeze`、`sync`、`leave`。公共资源提交逐条返回 `approve`、`reject`、`withdraw`。
+- 排队行含 `move`、`remove`，按项目权限和启动预留判断。请求中的目标位置、依赖和任务身份在提交时复核。
+- 手工实例含 `adopt`、`stop`。热卡含 `release`（`result_risk` 提示结果交付风险），运行任务按槽给出 `stop`，单槽另有 `stop_release`。
+- 抢卡任务含 `try_now`、`pause`、`resume`、`cancel`、`reconcile`。主卡进度与供给抽屉共用 `terminal`、`submit_sent` 和 `attention`（`required` 为真时 `reason` 给出状态码，静默核对期不提醒）。
+
+池写操作沿用各路由的项目或账号作用域及主租约。公网平台操作仍由 `can_ops` 校验，池内角色不能替代平台权限。总览缓存按身份、角色、令牌作用域与查看范围区分，成员变动使旧视图失效。
+
 ### Colab 池物理租约与任务槽位
 
 池主通过 `POST /api/colab/pools/<pid>/config` 设置热卡空闲释卡时长 `idle_release_s`，取 0–86400 的整数秒，越界回 400。新池默认 3600 秒（1 小时），已有池保留原值，省略字段不修改。0 表示空闲即释卡，手工收编的卡在首次租约前至少保留 900 秒。看板从确认空闲的 `idle_since` 计时，最后一槽完成交付和清理后重新起算。调整配置沿用原起点。启动、重置及其重派带最新 `idle_release_s`，Agent 同步响应在空闲时另带 `idle_elapsed_s`，供给端心跳同步配置。在用热卡无需重启。空闲到期且没有合适任务时，看板复核实例、交付和停卡许可后才发停卡指令。排空窗口、单任务超时、CU 限额和清理异常均不缩短保卡时间。

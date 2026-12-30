@@ -18,11 +18,16 @@ if TYPE_CHECKING:
     from ..config import Actor
 
 
-def leave_pool(pool_id, *, who):
+def need_leave(pool_id, who):
     pid = need_pool_member(pool_id, who)
-    name = _actor_name(who) or ""
     if is_owner(pid, who):
         raise ColabPoolError(409, "池主不能退出自己的池")
+    return pid
+
+
+def leave_pool(pool_id, *, who):
+    pid = need_leave(pool_id, who)
+    name = _actor_name(who) or ""
     now = util.now()
     with DB.colab_write_tx("退出 Colab 池") as conn:
         _require_member_in_tx(conn, pid, who)

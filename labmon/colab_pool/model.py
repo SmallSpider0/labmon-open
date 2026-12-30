@@ -974,6 +974,14 @@ def is_quiet_reconciling_task(
     )
 
 
+def grab_attention_reason(task, *, now, provider_online, lease_frozen):
+    """池计数、提醒与任务行共用关注状态，自动核对宽限期不提醒。"""
+    if task.get("status") in FG.ATTENTION_STATUSES and not is_quiet_reconciling_task(
+            task, now=now, provider_online=provider_online, lease_frozen=lease_frozen):
+        return task["status"]
+    return None
+
+
 def _blank_colab_grab() -> dict[str, Any]:
     return {
         "schema": FG.SCHEMA_VERSION,

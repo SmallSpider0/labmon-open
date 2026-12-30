@@ -4140,9 +4140,7 @@ function colabManualSessions(src) {
       const session_name = source === "web" ? "" : (rawSession || rawName);
       const name = source === "web" ? "" : (rawName || rawSession);
       const hasIdent = source === "web" ? !!endpoint : !!session_name;
-      const rawAdoptable = typeof s.adoptable === "boolean" ? s.adoptable : true;
-      // 非池主脱敏视角隐藏 endpoint，保留后端真实可收编态；实际操作仍受池主权限与 endpoint 校验约束
-      const adoptable = source === "web" && !endpoint ? rawAdoptable : (hasIdent && rawAdoptable);
+      const adoptable = s.adoptable === true;
       const queue_match = s.queue_match === true ? true : (s.queue_match === false ? false : null);
       return {
         source,
@@ -4159,7 +4157,7 @@ function colabManualSessions(src) {
         instance_id: typeof s.instance_id === "string" ? s.instance_id.trim() : "",
         queue_match,
         queue_targets_text: typeof s.queue_targets_text === "string" ? s.queue_targets_text.trim() : "",
-        stoppable: s.stoppable === true,
+        actions: s.actions,
         stop_pending: s.stop_pending === true,
       };
     });

@@ -379,7 +379,7 @@ module.exports = function register(ctx) {
 
     // 3) 共享 Colab 池（即使携带 readonly:true 且缺省 role，普通用户也绝不进入管理员观察者态）
     ok(!run(USR, 'colabIsObserver(D.colab_pools[0])'), "普通用户 colabIsObserver 必须为 false");
-    ok(!run(USR, 'colabCanOwnerAct(D.colab_pools[0])'), "普通用户 colabCanOwnerAct 必须为 false");
+    ok(!run(USR, 'colabAllowed(D.colab_pools[0], "manage_members")'), "普通用户 成员管理权限必须为 false");
     ok(!run(USR, 'colabCanManageWeights(D.colab_pools[0])'), "普通用户 colabCanManageWeights 必须为 false");
     ok(!run(USR, 'colabCanEdit("colab:owner")'), "普通用户 colabCanEdit 必须为 false");
     const cHtml = page(USR, "#/colab/shared/colab%3Aowner");

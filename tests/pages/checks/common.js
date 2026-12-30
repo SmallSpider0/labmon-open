@@ -105,7 +105,7 @@ module.exports = function register(ctx) {
     ok(run(P, 'showTip({clientX: 1, clientY: 1}, "p"); TIP.style.display') === "block");
   });
   t("common", "触屏（hover: none）下按钮不弹悬停提示、忽略兼容 mousemove，抽屉关闭立即 hideTip 且触屏不渲染 Esc 键盘提示（#411）", () => {
-    const C = ovCtx(OV, RR, "#/");
+    const C = ovCtx({...OV, colab_pools: J("overview_colab.json").colab_pools}, RR, "#/");
     run(C, `matchMedia = () => ({matches: false})`);
     const deskHead = run(C, 'dHead("", "测试", "")');
     const deskNav = run(C, 'dNav(["a", "b"], "a")');
@@ -173,7 +173,7 @@ module.exports = function register(ctx) {
       globalThis.__stack = stack;
     })()`);
     // 1) 在主机页 #/host/srv-a（含滚动位置）打开多类抽屉：背景始终为主机页、不丢滚动、关闭回 #/host/srv-a
-    const C = accCtx(OV, ADMIN_ME, "#/host/srv-a");
+    const C = accCtx({...OV, colab_pools: J("overview_colab.json").colab_pools}, ADMIN_ME, "#/host/srv-a");
     installHist(C);
     run(C, `document.getElementById("main").scrollTop = 260`);
     for (const [href, dk] of [["#/ext/srv-a", "ext:srv-a"], ["#/ext/edit/srv-a", "ext:srv-a"], ["#/colab/edit/colab:boss", "colabedit:colab:boss"], ["#/colab/edit/colab:boss/members", "colabedit:colab:boss:members"], ["#/hosts/scm/auto", "auto:"], ["#/archived", "arch:"], ["#/pool/new", "pool:"]]) {
@@ -232,7 +232,7 @@ module.exports = function register(ctx) {
       ["#/pool/new", "pool", undefined, "#/pool"],
       ["#/people/OWNER", "people", undefined, "#/people"],
     ]) {
-      const baseSnap = /^#\/colab\/(cu|events)\//.test(href) ? {...OV, colab_pools: J("overview_colab.json").colab_pools} : OV;
+      const baseSnap = /^#\/colab\/(cu|events|edit)\//.test(href) ? {...OV, colab_pools: J("overview_colab.json").colab_pools} : OV;
       const D0 = accCtx(baseSnap, ADMIN_ME, href);
       installHist(D0);
       ok(run(D0, `route().kind === ${JSON.stringify(kind)} && route().tab === ${JSON.stringify(tab)} && !!DKEY`), `直达 ${href} 应回退默认底页 ${kind}`);
