@@ -50,17 +50,18 @@ class OpenApiRatchetTest(SmallTest):
         doc = json.loads(raw)
         self.assertEqual(doc["openapi"], "3.1.0")
         self.assertTrue(doc["info"]["version"] and doc["info"]["title"])
-        self.assertEqual(doc["x-coverage"], {"frozenRoutes": 196, "full": 2, "projection": 1, "unmigrated": 193})
-        self.assertEqual(set(doc["paths"]), {"/records.json", "/api/me", "/overview.json"})
+        self.assertEqual(doc["x-coverage"], {"frozenRoutes": 196, "full": 3, "projection": 1, "unmigrated": 192})
+        self.assertEqual(set(doc["paths"]), {"/records.json", "/api/me", "/overview.json", "/api/report/triage"})
         self.assertEqual(set(doc["components"]["securitySchemes"]), {"session", "bearer"})
         schemas = doc["components"]["schemas"]
         for ref in re.findall(r'"\$ref": "([^"]+)"', raw):
             self.assertTrue(ref.startswith("#/components/schemas/"))
             self.assertIn(ref.split("/")[-1], schemas)
         for path, item in doc["paths"].items():
-            self.assertEqual(list(item), ["get"])
-            self.assertEqual(item["get"]["x-coverage"], "projection" if path == "/overview.json" else "full")
-            self.assertIn("200", item["get"]["responses"])
+            method = "post" if path == "/api/report/triage" else "get"
+            self.assertEqual(list(item), [method])
+            self.assertEqual(item[method]["x-coverage"], "projection" if path == "/overview.json" else "full")
+            self.assertIn("200", item[method]["responses"])
         op = doc["paths"]["/records.json"]["get"]
         self.assertEqual(set(op["responses"]), {"200", "304", "400", "401", "403", "426", "503"})
         self.assertNotIn("content", op["responses"]["304"])
@@ -69,6 +70,24 @@ class OpenApiRatchetTest(SmallTest):
         self.assertEqual(params["limit"], {"type": "integer", "minimum": 0, "default": 200})
         self.assertEqual(params["days"]["exclusiveMinimum"], 0)
         self.assertEqual(len(schemas["RecordsResp"]["oneOf"]), 2)
+
+    def test_report_triage_post(self):
+        doc = gen.document()
+        op = doc["paths"]["/api/report/triage"]["post"]
+        self.assertEqual(op["parameters"], [])
+        self.assertNotIn("HEAD", op["description"])
+        self.assertTrue(op["requestBody"]["required"])
+        self.assertEqual(op["requestBody"]["content"]["application/json"]["schema"], {"$ref": "#/components/schemas/ReportTriageReq"})
+        responses = op["responses"]
+        self.assertEqual(set(responses), {"200", "400", "401", "403", "404", "409", "415", "426"})
+        self.assertEqual(responses["200"]["content"]["application/json"]["schema"], {"$ref": "#/components/schemas/ReportTriageResp"})
+        schemas = doc["components"]["schemas"]
+        for name, key in (("ReportTriageSingle", "report_id"), ("ReportTriageBatch", "report_ids")):
+            self.assertEqual(set(schemas[name]["required"]), {"status", key})
+            self.assertEqual(schemas[name]["properties"]["status"], {"$ref": "#/components/schemas/ReportStatus"})
+        ids = schemas["ReportTriageBatch"]["properties"]["report_ids"]
+        self.assertEqual((ids["minItems"], ids["maxItems"]), (1, records.REPORT_BATCH))
+        self.assertEqual(schemas["ReportTriageResp"]["properties"]["rc"]["const"], 0)
 
     def test_unsupported_annotations_fail(self):
         for unsupported in (Any, set[str], dict[int, str], tuple[str, ...], bytes):

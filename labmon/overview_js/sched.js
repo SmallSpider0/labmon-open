@@ -4327,98 +4327,9 @@ const recNote = (f, n) => { const r = RECS[recQ(f, n)]?.rows; return r?.length ?
 // 连同期间与结束后 5 分钟里这几台的连接、平台类记录合成一条；挨着的同一类、同一台的合成一条（×N）。点 ×N 展开
 const RCAT = {link: "wifi", op: "cloud", config: "gear", lease: "hourglass", keepalive: "shield", disk: "db", sched: "zap", queue: "list", notify: "bell", board: "dash", report: "flag"};
 const REXP = new Set();            // 展开着的合并记录（按其中最新一条的 rowKey）
-const hostsOf = e => e.hosts || (e.host ? [e.host] : []);
-function recGroup(rows) {
-  const ops = [], inOp = new Map(), out = [];
-  for (let i = rows.length - 1; i >= 0; i--) {                       // 从旧到新：开始配上随后的完成或停下
-    const e = rows[i], o = ops.at(-1);
-    if (e.kind === "op_start") ops.push({start: e, end: null, rows: []});
-    else if ((e.kind === "op_done" || e.kind === "op_fail") && o && !o.end) o.end = e;
-  }
-  ops.forEach((o, i) => {
-    const hs = hostsOf(o.start), t1 = o.end ? o.end.t + 300 : ops[i + 1]?.start.t ?? Infinity;
-    for (const e of rows) {
-      const mine = e === o.start || e === o.end || !inOp.has(e) && !e.kind.startsWith("op_") && e.t >= o.start.t && e.t <= t1
-        && (e.kind === "login" ? e.t <= (o.end?.t ?? t1) : ["link", "op"].includes(evk(e.kind)[2]) && hostsOf(e).length && hostsOf(e).every(h => hs.includes(h)));
-      if (mine) { inOp.set(e, o); o.rows.push(e); }
-    }
-  });
-  const waitDay = new Map();                                          // 同日同主机同项目的 wait 允许跨多机交错合并（#939），不打乱高价值事件时序
-  for (const e of rows) {
-    const o = inOp.get(e);
-    if (o) { if (e === (o.end || o.start)) out.push({op: o}); continue; }
-    const isNotify = e.kind === "notify" || e.kind === "session_notify";
-    const dayStr = new Date(e.t * 1000).toDateString();
-    if (e.kind === "wait") {
-      const wk = `wait|${dayStr}|${hostsOf(e).join(",")}|${e.project || ""}`;
-      const prev = waitDay.get(wk);
-      if (prev) { prev.rows.push(e); continue; }
-      const item = {k: wk, rows: [e]};
-      waitDay.set(wk, item);
-      out.push(item);
-      continue;
-    }
-    const p = out.at(-1), k = isNotify ? `notify|${out.length}|${rowKey(e)}` : e.kind === "project_maintenance" && e.operation_id ? `pmaint|${e.operation_id}` : e.report_id ? `${e.kind}|${e.report_id}` : e.kind + "|" + hostsOf(e).join(",");
-    if (!isNotify && p?.k === k && new Date(p.rows[0].t * 1000).toDateString() === dayStr) p.rows.push(e);
-    else out.push({k, rows: [e]});
-  }
-  return out;
-}
-let _REC_IDX = null;
-function _recIdx() {
-  const hs = D.hosts || [], fl = D.fleet || null, gen = D.generated;
-  const hLen = hs.length, sLen = fl?.servers?.length || 0, mLen = fl?.mine?.length || 0;
-  if (_REC_IDX && _REC_IDX.gen === gen && _REC_IDX.hosts === hs && _REC_IDX.fleet === fl
-      && _REC_IDX.hLen === hLen && _REC_IDX.sLen === sLen && _REC_IDX.mLen === mLen) return _REC_IDX;
-  const hostMap = new Map(), fleetMap = new Map(), srvIds = new Set();
-  for (const h of hs) if (h && !hostMap.has(h.id)) hostMap.set(h.id, h);
-  if (fl) {
-    for (const s of (fl.servers || [])) {
-      if (!s) continue;
-      srvIds.add(s.id);
-      if (!fleetMap.has(s.id)) fleetMap.set(s.id, s);
-    }
-    for (const m of (fl.mine || [])) {
-      if (m && !fleetMap.has(m.id)) fleetMap.set(m.id, m);
-    }
-  }
-  _REC_IDX = {gen, hosts: hs, fleet: fl, hLen, sLen, mLen, hostMap, fleetMap, srvIds, reMap: new Map()};
-  return _REC_IDX;
-}
-// 这条记录说的是哪台：组内服务器取当时的使用人（who），自用主机取标签
-function recName(id, e) {
-  const idx = _recIdx(), h = idx.hostMap.get(id), x = idx.fleetMap.get(id);
-  return h ? h.label : x ? (e?.who || x.holder) : id;
-}
-// 正文：只说一台的，去掉正文开头重复的「名字（id）」（记录页前面有它的小签，主机页、抽屉里本来就是它）
-function recText(e) {
-  const hs = hostsOf(e);
-  if (hs.length !== 1) return e.msg;
-  const idx = _recIdx(), x = idx.fleetMap.get(hs[0]), h = idx.hostMap.get(hs[0]);
-  const ns = [hs[0], e.who, x?.holder, h?.label].filter(Boolean);
-  if (!ns.length) return e.msg;
-  const rk = ns.join("\0");
-  let re = idx.reMap.get(rk);
-  if (!re) {
-    const escNs = ns.map(n => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-    re = new RegExp(`^(?:${escNs.join("|")})(?:（[^）]*）)?\\s*`);
-    if (idx.reMap.size < 256) idx.reMap.set(rk, re);
-  }
-  const t = e.msg.replace(re, "");
-  return t || e.msg;
-}
-// 点一行去哪：在用主机打开主机详情抽屉，未登记的组内服务器开平台服务器抽屉，保活守护的设置开守护抽屉，人员的改动开这人的抽屉；已经在那儿了就不链（recDest 是不看当前地址的去处）
+// hostsOf / recGroup / _recIdx / recName / recText / recDest / splitNotifyDetail 已上收至 overview_js/core.js 作为总览片段与 Vue 记录页唯一实现
+// 点一行去哪：已经在那儿了就不链（recDest 是不看当前地址的去处）
 const recTarget = e => { const h = recDest(e); return h && h !== location.hash ? h : null; };
-function recDest(e) {
-  const hs = hostsOf(e), id = hs[0];
-  let h = null;
-  if (hs.length === 1) {
-    const idx = _recIdx();
-    h = idx.hostMap.has(id) ? DH.host(id) : idx.srvIds.has(id) ? DH.srv(id) : null;
-  } else if (!hs.length) h = evk(e.kind)[2] === "keepalive" || /保活守护/.test(e.msg) ? DH.auto() : e.who && fops().people?.[e.who] ? DH.person(e.who)
-    : visibleProject(e.project) ? "#/p/" + encodeURIComponent(e.project) : null;
-  return h;
-}
 const recNav = h => !h ? "" : `${parseDrw(h) ? "data-drw" : "data-go"}="${esc(h)}" tabindex="0" role="link"`;
 function reportTriagePop(e) {
   if (!LIVE || !ME?.admin || !e.report_id) return "";
@@ -4438,7 +4349,7 @@ function reportTriagePop(e) {
   return popConfirm(btn, open, body, go, true);
 }
 function _findReportRow(rid) {
-  const fromLog = LOG?.rows?.find(x => x.kind === "report" && x.report_id === rid);
+  const fromLog = typeof LOG !== "undefined" && LOG?.rows?.find(x => x.kind === "report" && x.report_id === rid);
   if (fromLog) return fromLog;
   for (const c of Object.values(RECS)) {
     const hit = c?.rows?.find(x => x.kind === "report" && x.report_id === rid);
@@ -4447,7 +4358,7 @@ function _findReportRow(rid) {
   return null;
 }
 function _patchReportTriage(rid, tr) {
-  if (LOG?.rows) for (const x of LOG.rows) if (x.kind === "report" && x.report_id === rid) x.triage = tr;
+  if (typeof LOG !== "undefined" && LOG?.rows) for (const x of LOG.rows) if (x.kind === "report" && x.report_id === rid) x.triage = tr;
   for (const c of Object.values(RECS)) if (c?.rows) for (const x of c.rows) if (x.kind === "report" && x.report_id === rid) x.triage = tr;
 }
 async function reportTriageAct(act, rid) {
@@ -4473,7 +4384,7 @@ async function reportTriageAct(act, rid) {
     if (r.body?.triage) _patchReportTriage(rid, r.body.triage);
     if (r.body?.reports_summary && typeof r.body.reports_summary === "object") D.reports_summary = r.body.reports_summary;
     const curR = route();
-    if (curR?.kind === "log" && logPending(curR.f) && LOG?.rows) {
+    if (curR?.kind === "log" && logPending(curR.f) && typeof LOG !== "undefined" && LOG?.rows) {
       LOG.rows = LOG.rows.filter(x => !(x.kind === "report" && x.report_id === rid));
     }
     if (POP === ref) POP = null;
@@ -4483,18 +4394,11 @@ async function reportTriageAct(act, rid) {
   render(false);
 }
 function notifyDetailHtml(bodyDet, key) {
-  if (!bodyDet) return "";
-  const lines = bodyDet.split("\n");
-  const chars = Array.from(bodyDet);
-  if (lines.length <= 2 && chars.length <= 120) return `<div class="rr-d">${esc(bodyDet)}</div>`;
+  const sd = splitNotifyDetail(bodyDet);
+  if (!sd.full) return "";
+  if (!sd.collapsible) return `<div class="rr-d">${esc(sd.full)}</div>`;
   const open = REXP.has(key);
-  let shown = bodyDet;
-  if (!open) {
-    const two = lines.slice(0, 2).join("\n");
-    const twoChars = Array.from(two);
-    shown = twoChars.length > 120 ? twoChars.slice(0, 120).join("") + "…" : (lines.length > 2 ? two + "…" : two);
-  }
-  return `<div class="rr-d${open ? "" : " rr-d-clip"}">${esc(shown)}</div>`
+  return `<div class="rr-d${open ? "" : " rr-d-clip"}">${esc(open ? sd.full : sd.preview)}</div>`
     + `<button type="button" class="rr-n rr-d-btn${open ? " on" : ""}" data-rexp="${esc(key)}" aria-expanded="${open}">${esc(t(open ? "common.notify_det_collapse" : "common.notify_det_expand"))}${icon("chev")}</button>`;
 }
 function recList(rows, o = {}) {

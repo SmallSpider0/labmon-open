@@ -6,7 +6,7 @@ const {mkCtx, run, fire, freezeClock, leak, ADMIN_ME} = require("../dom.js");
 const BAD = "<i id=x>&\"'<!--<script>alert(1)</script>";
 const BADESC = "&lt;i id=x&gt;&amp;&quot;&#39;&lt;!--&lt;script&gt;alert(1)&lt;/script&gt;";
 const ROUTES = [
-  "#/", "#/hosts", "#/hosts/scm", "#/hosts/custom", "#/hosts/colab", "#/pool", "#/disk", "#/people", "#/host/srv-a", "#/host/srv-b", "#/host/没有的主机", "#/log", "#/log?host=srv-a&cat=op&q=x",
+  "#/", "#/hosts", "#/hosts/scm", "#/hosts/custom", "#/hosts/colab", "#/pool", "#/disk", "#/people", "#/host/srv-a", "#/host/srv-b", "#/host/没有的主机",
   "#/hosts/scm/srv/srv-a", "#/hosts/scm/srv/srv-b", "#/hosts/scm/srv/srv-d", "#/hosts/scm/srv/srv-e", "#/hosts/scm/srv/srv-g", "#/hosts/scm/srv/gone",
   "#/people/OWNER", "#/people/ME", "#/people/NEWBIE", "#/people/GONE", "#/people/+", "#/hosts/scm/new/pool-public", "#/hosts/scm/auto",
   "#/hosts/scm/srv/srv-h", "#/hosts/scm/renew", "#/hosts/scm/renew/srv-d", "#/p/proj-a", "#/p/proj-a/manage", "#/p/proj-b/manage", "#/p/没有的项目/manage", "#/archived", "#/announcements", "#/project/new", "#/ext/new",
@@ -142,8 +142,6 @@ function createHarness(W, groupFilter = null) {
   }
   function page(O, hash) {                 // 按路由整页渲染（顶栏 + 正文 + 抽屉）
     O.location.hash = hash;
-    const key = hash.startsWith("#/log") ? (hash.split("?")[1] || "") : null;
-    if (key != null) { O.LKEY = key; run(O, "LOG = {key: new URLSearchParams(LKEY).toString(), rows: RR, cats: {op: 3, link: 4}, gen: D.generated, more: true}"); }
     run(O, "render(true)");
     return [el(O, "top").innerHTML, el(O, "view").innerHTML, run(O, 'DKEY ? document.getElementById("drwp").innerHTML : ""')].join("\n");
   }

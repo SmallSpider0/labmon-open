@@ -47,5 +47,31 @@ describe("web/src/api/client", () => {
     fetchMock.mockRejectedValueOnce(new TypeError("offline"));
     const netErr = await client.getOverview();
     expect(netErr).toEqual({ ok: false, status: 0, error: "offline", network: true });
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          rc: 0,
+          out: "ok",
+          report_id: "R-1",
+          report_ids: ["R-1"],
+          triage: { status: "accepted", by: "boss", t: 100, issue: 42, note: "noted" },
+          reports_summary: { pending: 0, total: 1 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    const triRes = await client.postReportTriage({ report_id: "R-1", status: "accepted", issue: 42, note: "noted" });
+    expect(triRes.ok).toBe(true);
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "/pfx/api/report/triage",
+      expect.objectContaining({
+        method: "POST",
+        cache: "no-store",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ report_id: "R-1", status: "accepted", issue: 42, note: "noted" }),
+      }),
+    );
   });
 });

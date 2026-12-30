@@ -1,6 +1,6 @@
 import "../../labmon/overview.css";
 import { createApiClient } from "./api/client";
-import { mountLogSmoke } from "./entries/v2-log";
+import { mountLogSmoke } from "./entries/v2-log-smoke";
 
 const root = document.getElementById("dev-root");
 if (root) {

@@ -283,14 +283,6 @@ module.exports = function register(ctx) {
     has(extDrw, "同组同学间互不可见项目与任务明细；实验室管理员可按需只读查看运行状态与日志以协助排障，但无法操控你的个人主机，也无法查看你的个人账号凭据。");
   });
 
-  t("auth_scope", "记录页支持管理员范围切换与项目筛选参数", () => {
-    const ADM = accCtx(OV, {...ADMIN_ME, name: "boss", account: true, write: true, ops: true});
-    const lHtml = page(ADM, "#/log?project=proj-amy&scope=all");
-    has(lHtml, 'data-lg="scope"');
-    has(lHtml, 'data-k="project"');
-    has(lHtml, 'data-k="scope"');
-  });
-
   t("auth_scope", "普通用户查看公共池/公共主机/共享个人机/共享 Colab 池/只读项目零排障只读提示且仍无管理写权 (#1816)", () => {
     const snap = JSON.parse(JSON.stringify(OV));
     const pubPool = snap.pool.pools[0];

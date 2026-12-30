@@ -311,7 +311,7 @@ module.exports = function register(ctx) {
     has(el(pg, "tlkey").innerHTML, "运维代操作");
 
     const adm = makeAdm();
-    const logHtml = page(adm, "#/log");
+    const logHtml = run(adm, 'recList(RR)');
     has(logHtml, "运维代操作");
     has(logHtml, "op-maint-demo-0001");
     has(logHtml, "op-maint-demo-0002");

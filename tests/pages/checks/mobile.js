@@ -931,18 +931,6 @@ module.exports = function register(ctx) {
     const rootHtml = run(AR, 'FDK = {}; diskOwner("ROOTTEST", true)');
     has(rootHtml, "（根目录下的文件）</code> <span class=\"mut num\">2.0 GiB</span>", "根目录仅汇总 . 与空路径，不得把未拆分一级目录 alpha 重复算入");
     has(rootHtml, "alpha/</code> <span class=\"mut num\">10.0 GiB</span>", "未拆分一级目录 alpha 应独立显示 10.0 GiB");
-
-    // 10. P2-3 / #1162 回归：记录页单层筛选浮层走 POP 单例，Esc 关闭并回焦触发按钮 #fm-lg_cat
-    const AL = accCtx(OV, ADMIN_ME, "#/log");
-    run(AL, 'LOG = {key: "", rows: [], cats: {}, views: {key: 0, all: 0}, gen: D.generated}; render(true);');
-    const fmBtn = {id: "fm-lg_cat", dataset: {fmenu: "lg:cat"}, disabled: false, tagName: "BUTTON", closest: q => (q === "[data-fmenu]" || q === ".popw") ? fmBtn : null};
-    fire(AL, "click", fmBtn);
-    ok(run(AL, 'POP && POP.k === "menu:fm:lg:cat" && POP.trigger === "fm-lg_cat"'), "点击分类筛选按钮应走 POP 单例并记录 trigger");
-    has(el(AL, "view").innerHTML, 'id="fm-lg_cat-panel"', "展开态应一步渲染单层选项浮层");
-    run(AL, 'FOC_LOG = null; const btn = {focus() { FOC_LOG = "fm-lg_cat"; }}; const _origGet = document.getElementById; document.getElementById = id => id === "fm-lg_cat" ? btn : _origGet.call(document, id);');
-    fire(AL, "keydown", {dataset: {}, closest: () => null, matches: () => false}, {key: "Escape"});
-    ok(run(AL, 'POP === null'), "按 Esc 应关闭记录筛选 POP");
-    ok(run(AL, 'FOC_LOG === "fm-lg_cat"'), "按 Esc 关闭记录筛选后应回焦至 #fm-lg_cat，实际：" + run(AL, 'FOC_LOG'));
   });
 
   t("mobile", "#1437 窄屏与抽屉内 .waittbl / .ovrtbl / .qtbl 等分两列防挤压成竖排", () => {

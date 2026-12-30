@@ -3389,7 +3389,7 @@
   "otherp_running": "Running",
   "otherp_alerts": "{n} alerts",
   "home_log_proj_aria": "Filter by project",
-  "home_log_proj_prefix": "Project: ",
+  "home_log_proj_prefix": "Project",
   "home_log_proj_all": "All projects",
   "home_log_proj_search": "Search projects…",
   "home_log_scope_aria": "Records visibility scope",

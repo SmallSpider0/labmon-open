@@ -1430,15 +1430,7 @@ module.exports = function register(ctx) {
     const dkEmpty = page(accCtx(emptyDiskSnap, P_ONLY), "#/disk"); clean(dkEmpty, "#549 无目录空态");
     has(dkEmpty, "共享盘上暂无本人目录。");
     ok(!dkEmpty.includes("尚未关联组内人员"), "纯池用户共享盘空态不应误报尚未关联组内人员");
-    // 4. 记录页：普通用户（fops().people 为空且 !f.who）隐藏空的「成员」筛选按钮；带 ?who=xxx 时直接展示；管理员正常显示
-    const logU = page(U, "#/log"); clean(logU, "#549 普通用户记录页");
-    ok(!logU.includes('data-fmenu="lg:who"') && !logU.includes("按成员筛选"), "普通用户无人员列表时应隐藏空的「成员」筛选按钮");
-    const logUWho = page(U, "#/log?who=pooluser"); clean(logUWho, "#549 带 who 参数记录页");
-    has(logUWho, 'data-fmenu="lg:who"');
-    const AdmLog = accCtx(OV, ADMIN_ME);
-    const logA = page(AdmLog, "#/log"); clean(logA, "#549 管理员记录页");
-    has(logA, 'data-fmenu="lg:who"'); has(logA, "成员：");
-    // 5. 主机页：非管理员隐藏恒空的「worker 日志」Tab；管理员正常显示
+    // 4. 主机页：非管理员隐藏恒空的「worker 日志」Tab；管理员正常显示（记录页无人员时隐藏 lg:who 已迁至 Vitest）
     const hid = snap.hosts[0].id;
     const hpU = page(U, `#/host/${encodeURIComponent(hid)}`); clean(hpU, "#549 普通用户主机页");
     ok(!hpU.includes("worker 日志"), "普通用户主机页应隐藏恒空的 worker 日志 Tab");
@@ -2277,7 +2269,7 @@ function registerAccountActions(ctx) {
     ];
     const ENLOG = ovCtx(OV, nRows);
     run(ENLOG, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan", lang: "en", resolved_lang: "en"};');
-    const nHtml = page(ENLOG, "#/log?cat=notify");
+    const nHtml = run(ENLOG, 'recList(RR)');
     clean(nHtml, "#1504 en notify rows");
     has(nHtml, "“Host offline &amp; leases” category is turned off", "cat_disabled 英文原因");
     has(nHtml, "No push channel configured", "no_push 英文原因");
@@ -2295,7 +2287,7 @@ function registerAccountActions(ctx) {
     ];
     const ENOP = ovCtx(OV, opRows);
     run(ENOP, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan", lang: "en", resolved_lang: "en"};');
-    const opHtml = page(ENOP, "#/log?view=all");
+    const opHtml = run(ENOP, 'recList(RR)');
     clean(opHtml, "#1504 en op group");
     has(opHtml, '<span class="rr-k">Renew</span>', "英文下折叠操作组徽标应显示 Renew");
     ok(!opHtml.includes('<span class="rr-k">续租</span>'), "英文下折叠操作组徽标不应残留中文 续租");

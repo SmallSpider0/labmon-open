@@ -199,7 +199,7 @@
 <a id="c204"></a>
 ### 204. 页面局部 DOM 差异更新与记录按天对齐
 
-- **唯一实现（全量）**：`morphHtml`（`morphKids`、`morphNode`、`mKey`，common.js）；项目页 `patchSections` / `patchJobTables`（page_js/render.js、page_js/jobs.js）；工作台 `render` / `drawer`（overview_js/app.js）；记录页 `logSync` / `logDays`（overview_js/home.js）
+- **唯一实现（全量）**：`morphHtml`（`morphKids`、`morphNode`、`mKey`，common.js）；项目页 `patchSections` / `patchJobTables`（page_js/render.js、page_js/jobs.js）；工作台 `render` / `drawer`（overview_js/app.js）；记录展示原语 `logPending` / `logHref` / `rowKey` / `hostsOf` / `recGroup` / `recName` / `recText` / `recDest` / `splitNotifyDetail`（overview_js/core.js，总览片段与 Vue 记录页经桥接共用）；记录页 Vue 3 岛（`web/src/pages/records/RecordsPage.vue`、`web/src/components/FilterMenu.vue`、`V2_ACTIVE`）
 - **口径**：**页面局部 DOM 差异更新与记录按天对齐**：同一路由/抽屉内刷新经 `common.js:morphHtml` 按 `id`/`data-mk` 就地更新差异节点并保留表单状态与 `data-own` 区域；记录页列表由 `logSync` 按天签名比对跳过未变日期；项目页 `patchSections`/`patchJobTables` 分区与按车道细粒度更新。
 
 <a id="c205"></a>

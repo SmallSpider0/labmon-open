@@ -633,37 +633,8 @@ module.exports = function register(ctx) {
         return new Promise(() => {});
       },
     });
+    // 首页记录卡默认折叠时不偷跑 /records.json；重复渲染同一路由时不重复读取 #top.offsetHeight（记录页 304/60s/A→B→A 已迁至 Vitest）
     ok(!reqs.some(([u]) => u.startsWith("records.json")), "首页记录卡默认折叠时不应发 /records.json：" + JSON.stringify(reqs));
-    // 切到记录页：首次拉取列表与 cats_only=1 解耦并发，定时刷新（mode="new"）60s 内不发 cats_only=1，超 60s 定期刷新 cats_only=1；换筛选 A→B→A 清除旧 ETag 不因 304 错留 B 的数据
-    run(O, 'location.hash = "#/log"; render(true)');
-    await new Promise(r => setImmediate(r));
-    const initReqs = reqs.filter(([u]) => u.startsWith("records.json"));
-    const firstList = initReqs.find(([u]) => !u.includes("cats_only=1"));
-    const firstCats = initReqs.find(([u]) => u.includes("cats_only=1"));
-    ok(firstList && !firstList[0].includes("cats=1"), "首次进记录页列表请求不应带 cats=1：" + JSON.stringify(initReqs));
-    ok(!!firstCats, "首次进记录页应并发单独拉取 cats_only=1：" + JSON.stringify(initReqs));
-    const nBeforeNew = reqs.length;
-    run(O, 'D.generated += 15; render(false)');
-    await new Promise(r => setImmediate(r));
-    const newReqs = reqs.slice(nBeforeNew).filter(([u]) => u.startsWith("records.json"));
-    ok(newReqs.length === 1 && !newReqs[0][0].includes("cats=1") && !newReqs[0][0].includes("cats_only=1"),
-      "记录页 60s 内定时增量刷新不应重复拉取角标：" + JSON.stringify(newReqs));
-    const nBeforeTtl = reqs.length;
-    run(O, 'LOG.catsAt -= LOG_CATS_TTL_MS + 1000; D.generated += 15; render(false)');
-    await new Promise(r => setImmediate(r));
-    const ttlReqs = reqs.slice(nBeforeTtl).filter(([u]) => u.startsWith("records.json"));
-    ok(ttlReqs.some(([u]) => !u.includes("cats=1") && !u.includes("cats_only=1")) && ttlReqs.some(([u]) => u.includes("cats_only=1")),
-      "超过 60s 后定时刷新应并发补刷 cats_only=1 且列表不带 cats=1：" + JSON.stringify(ttlReqs));
-    run(O, 'location.hash = "#/log?cat=op"; render(true)');
-    await new Promise(r => setImmediate(r));
-    const nBeforeBack = reqs.length;
-    run(O, 'location.hash = "#/log"; render(true)');
-    await new Promise(r => setImmediate(r));
-    const backReqs = reqs.slice(nBeforeBack).filter(([u]) => u.startsWith("records.json"));
-    const backList = backReqs.find(([u]) => !u.includes("cats_only=1"));
-    const backCats = backReqs.find(([u]) => u.includes("cats_only=1"));
-    ok(backList && backList[1] === null && backCats && backCats[1] === null,
-      "A→B→A 切回原筛选应清除列表与角标旧 ETag 重新拉取，避免 304 误显旧数据：" + JSON.stringify(backReqs));
     // 重复渲染同一路由时不重复读取 #top.offsetHeight
     let reads = 0;
     const topEl = el(O, "top");
@@ -2114,17 +2085,6 @@ function registerSvgAndFilterMenu(ctx) {
     ok(edgePj.tinyMax <= 40 && edgePj.shortAbsMax <= 45, "P2-3 短视口 maxHeight 绝不得反向突破实际可用高：" + JSON.stringify(edgePj));
     ok(edgePj.tightTop === -2 && edgePj.tightMax === 84, "P2-3 上下均不足时应回退到可视区内并按实际高限高：" + JSON.stringify(edgePj));
     ok(edgePj.afterPh.fmenu === null && edgePj.afterPh.vp === null && edgePj.afterPh.phAdd === 2 && edgePj.afterPh.phRm === 2, "P2-6 pagehide 应完整关闭菜单并解绑监听：" + JSON.stringify(edgePj.afterPh));
-
-    // P2-4 红队回归：记录页点击当前已选项（location.hash 不变）必须关闭浮层 DOM 并回焦触发按钮
-    const WSame = accCtx(OV, ADMIN_ME, "#/log?host=srv-a");
-    run(WSame, 'LOG = {key: "host=srv-a", rows: [], cats: {}, views: {key: 0, all: 0}, gen: D.generated}; render(true);');
-    run(WSame, 'popToggle("menu:fm:lg:host", "", {trigger: "fm-lg_host"}); render("keep");');
-    has(WSame.document.getElementById("view").innerHTML, 'id="fm-lg_host-panel"', "P2-4 前置：浮层应已展开");
-    run(WSame, 'SAME_FOC = null; const _og = document.getElementById; document.getElementById = id => id === "fm-lg_host" ? {focus() { SAME_FOC = id; }} : _og.call(document, id);');
-    const sameOpt = {dataset: {fmopt: "lg:host", fmval: "srv-a"}, disabled: false, closest(s) { return s === "[data-fmopt]" || s === ".popw" ? this : null; }};
-    ctx.fire(WSame, "click", sameOpt);
-    ok(run(WSame, 'POP === null && SAME_FOC === "fm-lg_host"'), "P2-4 点击当前已选项应清 POP 并回焦触发按钮");
-    ok(!WSame.document.getElementById("view").innerHTML.includes('id="fm-lg_host-panel"'), "P2-4 点击当前已选项后浮层 DOM 不得残留");
 
     // P2-5 红队回归：项目页主机数从 ≥6 降至 ≤5 时，drawTimeline 清空残留 FMENU、解绑监听且不再阻断 redraw()
     const S6 = JSON.parse(JSON.stringify(PJ));

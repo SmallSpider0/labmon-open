@@ -48,6 +48,10 @@ export default defineConfig({
     __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: "false",
     "process.env.NODE_ENV": '"production"',
   },
+  esbuild: {
+    legalComments: "none",
+    drop: ["debugger"],
+  },
   build: {
     outDir: DIST_DIR,
     emptyOutDir: true,
@@ -64,6 +68,8 @@ export default defineConfig({
     rollupOptions: {
       output: {
         inlineDynamicImports: true,
+        compact: true,
+        generatedCode: "es2015",
       },
     },
   },

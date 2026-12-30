@@ -1,31 +1,41 @@
 import { createApp, h, reactive } from "vue";
 import type { Language } from "../../../labmon/types/api.generated";
-import type { IslandHandle, LabmonV2Registry, LogSmokeProps, OverviewHostBridge } from "../bridge/types";
-import LogSmokeIsland from "../islands/LogSmokeIsland.vue";
+import type {
+  IslandHandle,
+  LabmonV2Registry,
+  OverviewHostBridge,
+  RecordsFilter,
+  RecordsHostContext,
+  RecordsPageProps,
+} from "../bridge/types";
+import RecordsPage from "../pages/records/RecordsPage.vue";
 
-export function mountLogSmoke(
+export function mountLog(
   container: HTMLElement,
   bridge: OverviewHostBridge,
-  initial: Partial<LogSmokeProps> = {},
-): IslandHandle<LogSmokeProps> {
+  initial: RecordsPageProps,
+): IslandHandle<RecordsPageProps> {
   const state = reactive<{
     lang: Language;
-    title: string | undefined;
-    count: number | undefined;
+    filter: RecordsFilter;
+    context: RecordsHostContext;
+    reloadToken: number;
   }>({
     lang: initial.lang ?? bridge.lang(),
-    title: initial.title,
-    count: initial.count,
+    filter: initial.filter,
+    context: initial.context,
+    reloadToken: initial.reloadToken ?? 0,
   });
 
   const app = createApp({
-    name: "LabmonV2LogSmokeRoot",
+    name: "LabmonV2LogRoot",
     render() {
-      return h(LogSmokeIsland, {
+      return h(RecordsPage, {
         lang: state.lang,
-        translate: bridge.t,
-        title: state.title,
-        count: state.count,
+        filter: state.filter,
+        context: state.context,
+        bridge,
+        reloadToken: state.reloadToken,
       });
     },
   });
@@ -37,12 +47,14 @@ export function mountLogSmoke(
     update(next) {
       if (!mounted) return;
       if (next.lang !== undefined) state.lang = next.lang;
-      if ("title" in next) state.title = next.title;
-      if ("count" in next) state.count = next.count;
+      if (next.filter !== undefined) state.filter = next.filter;
+      if (next.context !== undefined) state.context = next.context;
+      if (next.reloadToken !== undefined) state.reloadToken = next.reloadToken;
     },
-    onLangChange(lang) {
+    onLangChange(lang, wantReload) {
       if (!mounted) return;
       state.lang = lang;
+      if (wantReload) state.reloadToken += 1;
     },
     unmount() {
       if (!mounted) return;
@@ -55,7 +67,7 @@ export function mountLogSmoke(
 function registerIsland(): LabmonV2Registry | null {
   if (typeof window === "undefined") return null;
   const reg: LabmonV2Registry = window.__LABMON_V2__ ?? { version: 1 };
-  reg.mountLogSmoke = mountLogSmoke;
+  reg.mountLog = mountLog;
   window.__LABMON_V2__ = reg;
   return reg;
 }
