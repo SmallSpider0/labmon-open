@@ -3220,10 +3220,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.sleep_marks.pop(q["key"], None)
             reqs.extend(items)
         self.elsewhere = elsewhere
-        reqs.extend(self.slot_reqs())
-        if windows is None:  # 独立选窗到此已齐，tick 延至 gpu_state 再清理。
-            self.excl_hold = _S.live_excl_holds(self.excl_hold, reqs, now)
-        return waiting, reqs
+        return waiting, reqs + self.slot_reqs()
 
     def _queue_window(self, q, busy, rows, windows):
         """先判有无待办。tick 收集清单快照，等 dep_state 刷新后再选行；独立调用用当前依赖表。"""
@@ -3294,8 +3291,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     _Q.confirm_claim(q, j["name"], self.host, j["attempt"], j["pid"])
                 except OSError:
                     pass
-        others = []
-        pending_settle = False
+        others, pending_settle = [], False
         for c in cur:
             if any(_Q.is_claim(c, j["name"], j["pid"], self.host, j.get("attempt")) for j in lane):
                 continue
@@ -3318,6 +3314,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if q.get("joint") and pending_settle:
             return None, []
         _CR.consume_started(self, q, rows, others)
+        if windows is None:  # 独立选窗只撤同伴认领行的预约，tick 在 gpu_state 统一清理。
+            for c in others:
+                if c[3] != self.host:
+                    _S.release_excl_hold(self.excl_hold, _Q.run_key(q, c[0]))
         run = self.lane(q["key"])
         if q.get("drain"):                        # 认领来源已撤（#671）：手上在跑的照常核对、收尾，不再认领新行
             if not run:

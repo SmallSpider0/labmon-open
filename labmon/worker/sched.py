@@ -1013,7 +1013,7 @@ def cpu_give(cpus, cap, ngpu=1, cards=()):
 
 
 def live_excl_holds(holds, live, now):
-    """共享行被别机认领后退出窗口，释放旧预约，保留有效修复窗。"""
+    """按完整调度窗口清理独占预约，保留有效修复窗。"""
     excl = {r["key"] for r in live if r["excl"] and not r.get("no_hold") and not r.get("skip_reservation")}
     return {k: v for k, v in holds.items() if k in excl or (v.get("crash") and v["until"] > now)}
 
@@ -1214,10 +1214,14 @@ def quota_wait(x, S):
     return _P.per_host_wait(limit, n) if _P.per_host_full(limit, n) else None
 
 
+def release_excl_hold(holds, key):
+    if not (holds.get(key) or {}).get("crash"):
+        holds.pop(key, None)
+
+
 def release_quota_holds(x, S):
     key = x["key"]
-    if not (S.get("holds", {}).get(key) or {}).get("crash"):
-        S.get("holds", {}).pop(key, None)
+    release_excl_hold(S.get("holds", {}), key)
     S.get("gholds", {}).pop(key, None)
 
 
