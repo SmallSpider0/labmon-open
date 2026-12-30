@@ -3,6 +3,7 @@ import { onMounted, onUpdated, watch } from "vue";
 import type { Language } from "../../../../labmon/types/api.generated";
 import type { OpsHostBridge, PoolHostContext } from "../../bridge/types";
 import MorphHtml from "../../components/MorphHtml.vue";
+import PoolCandBar from "./PoolCandBar.vue";
 import PoolSwitcher from "./PoolSwitcher.vue";
 import PoolUserSummaryGrid from "./PoolUserSummaryGrid.vue";
 
@@ -58,8 +59,9 @@ watch(() => props.context.card?.id, () => {
       <div class="rn-note">{{ t("admin.pool_page_empty_admin") }}</div>
       <div v-if="!context.canPoolManage && context.lanTip" class="sm mut" style="margin-top: 8px">{{ context.lanTip }}</div>
     </div>
+    <PoolCandBar v-if="context.candModel" :model="context.candModel" />
     <MorphHtml
-      v-if="context.candHtml"
+      v-else-if="context.candHtml"
       :html="context.candHtml"
       :morph="bridge.morphHtml"
       :on-applied="bridge.onFlush"
@@ -227,8 +229,9 @@ watch(() => props.context.card?.id, () => {
             />
           </details>
 
+          <PoolCandBar v-if="context.card.details.candModel" :model="context.card.details.candModel" />
           <MorphHtml
-            v-if="context.card.details.candHtml"
+            v-else-if="context.card.details.candHtml"
             :html="context.card.details.candHtml"
             :morph="bridge.morphHtml"
             :on-applied="bridge.onFlush"

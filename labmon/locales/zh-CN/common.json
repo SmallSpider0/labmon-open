@@ -671,7 +671,7 @@
   "dl_work_def": "本机工作盘",
   "dl_work_tip": "{root}（{scope}，持久保存）：剩 {av} / {tot} GiB{gate}",
   "dl_work_gate_tip": "\n磁盘闸门已触发，已暂停放行新任务",
-  "dl_shared_peers": "与 {list}{more}互通",
+  "dl_shared_peers": "与 {list}{more} 互通",
   "dl_shared_more": " 等 {n} 台",
   "dl_shared_eta_sm": " · {d}天满",
   "dl_shared_eta_lg": "，约 {d} 天满",

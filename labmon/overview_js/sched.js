@@ -334,344 +334,6 @@ function poolNewBtn(cls = "pri") {
   const mini = cls.includes("mini-btn") ? " mini-btn" : "";
   return `<button class="btn${mini}" type="button" disabled ${tip(poolLanTip())}>+ ${esc(t("member.sh_db_pool_new"))}</button>`;
 }
-const canPoolExpand = () => canPoolManage();
-let PEX = null;
-function poolExpandBtn(cls = "mini-btn") {
-  if (!canPoolExpand() || !(D.pool?.pools?.length)) return "";
-  return `<button class="btn ${cls}" type="button" data-drw="${esc(DH.poolExpand())}">${icon("renew")}<span>${esc(t("admin.pool_exp_btn"))}</span></button>`;
-}
-function poolExpandLeave() { PEX = null; }
-const pexKey = it => JSON.stringify([it?.project || "", it?.pool || "", it?.root || "", it?.jobs || ""]);
-const pexHasIdentity = it => !!(it && typeof it.project === "string" && it.project && typeof it.pool === "string" && it.pool
-  && typeof it.root === "string" && it.root && typeof it.jobs === "string" && it.jobs
-  && typeof it.revision === "string" && it.revision
-  && Array.isArray(it.target_pools) && it.target_pools.length > 0 && it.target_pools.every(p => typeof p === "string" && p));
-const pexCanSelect = it => pexHasIdentity(it) && (it.status === "ready" || it.status === "running");
-const pexStatusMeta = status => {
-  const m = {
-    ready: ["b-ok", "admin.pool_exp_st_ready"],
-    expanded: ["b-ok", "admin.pool_exp_st_expanded"],
-    running: ["b-info", "admin.pool_exp_st_running"],
-    draining: ["b-warn", "admin.pool_exp_st_draining"],
-    pending: ["b-warn", "admin.pool_exp_st_pending"],
-    blocked: ["b-bad", "admin.pool_exp_st_blocked"],
-    skipped: ["b-mute", "admin.pool_exp_st_skipped"],
-    cancelled: ["b-mute", "admin.pool_exp_st_cancelled"],
-  }[status] || ["b-mute", ""];
-  return {cls: m[0], label: m[1] ? t(m[1]) : String(status || "")};
-};
-function pexHttpError(status, serverErr) {
-  if (serverErr) return String(serverErr);
-  if (status === 409) return t("admin.pool_exp_err_conflict");
-  if (status === 403) return t("admin.pool_exp_err_denied");
-  if (status === 404) return t("admin.pool_exp_err_not_found");
-  if (status === 400) return t("admin.pool_exp_err_bad_req");
-  return t("admin.pool_exp_err_unknown", {status});
-}
-function pexPickIdentity(it) {
-  return {
-    project: it.project,
-    pool: it.pool,
-    root: it.root,
-    jobs: it.jobs,
-    target_pools: [...it.target_pools],
-    revision: it.revision,
-  };
-}
-function pexFilterGroup(status) {
-  if (status === "ready" || status === "running" || status === "draining") return status;
-  return "other";
-}
-function pexDefaultSel(items) {
-  const sel = new Set();
-  for (const it of items) {
-    if (it.status === "ready" && pexHasIdentity(it)) sel.add(pexKey(it));
-  }
-  return sel;
-}
-async function poolExpandLoad(st, {keepReport = false} = {}) {
-  const visit = st.visit;
-  st.loading = true;
-  st.err = null;
-  if (!keepReport) st.report = null;
-  try {
-    const r = await api("api/pools/expand/preview", {cache: "no-store"});
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(pexHttpError(r.status, j?.error));
-    if (PEX !== st || st.visit !== visit) return;
-    const lim = Number(j?.limit);
-    st.limit = Number.isInteger(lim) && lim > 0 ? lim : 20;
-    st.items = Array.isArray(j?.items) ? j.items : [];
-    st.sel = pexDefaultSel(st.items);
-    st.drainRunning = false;
-  } catch (e) {
-    if (PEX === st && st.visit === visit) {
-      st.err = t("admin.pool_exp_err_load", {err: e?.message || String(e)});
-    }
-  }
-  if (PEX === st && st.visit === visit) {
-    st.loading = false;
-    render(false);
-  }
-}
-function pexSummarizeReport(kind, items) {
-  const counts = {};
-  for (const it of items) {
-    const k = String(it?.status || "unknown");
-    counts[k] = (counts[k] || 0) + 1;
-  }
-  return {kind, counts, items};
-}
-function pexReportHtml(rep) {
-  if (!rep || !Array.isArray(rep.items) || !rep.items.length) return "";
-  const title = t(rep.kind === "cancel" ? "admin.pool_exp_rep_cancel" : "admin.pool_exp_rep_apply");
-  const order = ["expanded", "draining", "running", "cancelled", "pending", "blocked", "skipped"];
-  const chips = [
-    `<span class="sm mut num">${esc(t("admin.pool_exp_rep_sum", {n: rep.items.length}))}</span>`,
-    ...order.filter(k => rep.counts[k] > 0).map(k => {
-      const sm = pexStatusMeta(k);
-      return `<span class="badge ${sm.cls} num">${esc(sm.label)} ${rep.counts[k]}</span>`;
-    }),
-  ].join("");
-  const rows = rep.items.map(it => {
-    const sm = pexStatusMeta(it.status);
-    const scope = Array.isArray(it.target_pools) && it.target_pools.length ? it.target_pools.join(" / ") : "";
-    return `<li class="pex-rep-row">
-      <div class="pex-rep-top"><span class="badge ${sm.cls}">${esc(sm.label)}</span><b>${esc(it.project || "")}</b><span class="sm mut">${esc(it.pool || "")}${scope ? ` → ${esc(scope)}` : ""}</span></div>
-      <div class="pex-path sm mut"><code>${esc(it.root || "")}/${esc(it.jobs || "")}</code></div>
-      ${it.reason ? `<div class="sm">${esc(it.reason)}</div>` : ""}
-    </li>`;
-  }).join("");
-  return `<div class="pex-report" role="status">
-    <div class="pex-rep-hd"><b>${esc(title)}</b><div class="pex-rep-chips">${chips}</div></div>
-    <details class="dfold pex-rep-fold"><summary>${esc(t("admin.pool_exp_rep_detail", {n: rep.items.length}))}</summary>
-      <ul class="pex-rep-list">${rows}</ul>
-    </details>
-  </div>`;
-}
-async function poolExpandSubmit(st, targets, {cancel = false} = {}) {
-  if (!st || st.busy || !targets.length) return;
-  const visit = st.visit;
-  const valid = targets.filter(pexHasIdentity);
-  if (!valid.length) return;
-  const lim = Number.isInteger(st.limit) && st.limit > 0 ? st.limit : 20;
-  const chunks = [];
-  for (let i = 0; i < valid.length; i += lim) chunks.push(valid.slice(i, i + lim));
-  st.busy = true;
-  st.busyCancel = cancel;
-  st.err = null;
-  st.progress = {done: 0, total: valid.length, batch: 1, batches: chunks.length};
-  render(false);
-  const collected = [];
-  const url = cancel ? "api/pools/expand/cancel" : "api/pools/expand/apply";
-  const drainRunning = !cancel && !!st.drainRunning;
-  let failed = false;
-  try {
-    for (let i = 0; i < chunks.length; i++) {
-      if (PEX !== st || st.visit !== visit) return;
-      st.progress = {done: collected.length, total: valid.length, batch: i + 1, batches: chunks.length};
-      render(false);
-      const payload = cancel
-        ? {items: chunks[i].map(pexPickIdentity)}
-        : {items: chunks[i].map(pexPickIdentity), drain_running: drainRunning};
-      let r, j;
-      try {
-        r = await postJSON(url, payload);
-        j = await r.json().catch(() => ({}));
-      } catch (e) {
-        const msg = e?.message || String(e);
-        st.err = collected.length
-          ? t("admin.pool_exp_err_batch_partial", {done: collected.length, batch: i + 1, batches: chunks.length, err: msg})
-          : t("admin.pool_exp_err_batch", {batch: i + 1, batches: chunks.length, err: msg});
-        failed = true;
-        break;
-      }
-      if (!r.ok) {
-        const msg = pexHttpError(r.status, j?.error);
-        st.err = collected.length
-          ? t("admin.pool_exp_err_batch_partial", {done: collected.length, batch: i + 1, batches: chunks.length, err: msg})
-          : t("admin.pool_exp_err_batch", {batch: i + 1, batches: chunks.length, err: msg});
-        failed = true;
-        break;
-      }
-      const batchItems = Array.isArray(j?.items) ? j.items : [];
-      collected.push(...batchItems);
-      st.progress = {done: Math.min(collected.length, valid.length), total: valid.length, batch: i + 1, batches: chunks.length};
-    }
-  } finally {
-    if (PEX === st && st.visit === visit) {
-      st.busy = false;
-      st.busyCancel = false;
-      st.progress = null;
-      if (collected.length) {
-        st.report = pexSummarizeReport(cancel ? "cancel" : "apply", collected);
-      }
-    }
-  }
-  if (PEX !== st || st.visit !== visit) return;
-  const changed = collected.some(x => x && (x.status === "expanded" || x.status === "draining" || x.status === "cancelled" || x.status === "pending"));
-  if (!failed || collected.length) {
-    const savedErr = st.err;
-    await poolExpandLoad(st, {keepReport: true});
-    if (PEX === st && st.visit === visit && savedErr) { st.err = savedErr; render(false); }
-  } else {
-    render(false);
-  }
-  if (changed && typeof collectNow === "function") collectNow(false);
-}
-function pexItemRowHtml(it, st) {
-  const key = pexKey(it);
-  const selectable = pexCanSelect(it);
-  const checked = selectable && st.sel.has(key);
-  const sm = pexStatusMeta(it.status);
-  const pools = Array.isArray(it.target_pools) && it.target_pools.length ? it.target_pools.join(" / ") : "";
-  const dis = st.busy || st.loading ? " disabled" : "";
-  const checkHtml = selectable
-    ? `<input type="checkbox" class="pex-ck" data-pexf="item" data-key="${esc(key)}"${checked ? " checked" : ""}${dis} aria-label="${esc(it.project)} ${esc(it.pool)}">`
-    : `<span class="pex-ck-sp" aria-hidden="true"></span>`;
-  const cancelBtn = it.status === "draining" && pexHasIdentity(it)
-    ? `<button type="button" class="btn mini-btn" data-pex="cancelone" data-key="${esc(key)}"${dis}>${esc(t("admin.pool_exp_cancel_one"))}</button>`
-    : "";
-  const scopeHtml = pools
-    ? `<span class="sm mut">${esc(it.pool || "")} → ${esc(pools)}</span>`
-    : `<span class="sm mut">${esc(it.pool || "")} · ${esc(t("admin.pool_exp_scope_empty"))}</span>`;
-  const autoTag = it.auto_expand ? `<span class="badge b-acc tag-sm">${esc(t("admin.pool_exp_auto_tag"))}</span>` : "";
-  const limitEntries = it.limits && typeof it.limits === "object"
-    ? Object.entries(it.limits).filter(([pid, m]) => pid && typeof m === "number" && Number.isSafeInteger(m) && m > 0)
-    : [];
-  const limitTag = limitEntries.length
-    ? `<span class="badge b-info tag-sm num" data-pex-limit="1" ${tip(t("admin.pool_exp_limit_tip"))}>${esc(t("admin.pool_exp_limit_badge", {list: limitEntries.map(([pid, m]) => `${jointPoolLabel(pid, D.pool?.pools)} ≤ ${poolJobLimitText(m)}`).join(langResolved() === "en" ? ", " : "、")}))}</span>`
-    : "";
-  return `<div class="pex-row${checked ? " is-sel" : ""}" data-pex-status="${esc(it.status || "")}">
-    ${checkHtml}
-    <div class="pex-main">
-      <div class="pex-hd"><b>${esc(it.project || "")}</b><span class="badge ${sm.cls}">${esc(sm.label)}</span>${autoTag}${limitTag}${scopeHtml}</div>
-      <div class="pex-path sm mut"><code>${esc(it.root || "")}/${esc(it.jobs || "")}</code></div>
-      ${it.reason ? `<div class="pex-reason sm">${esc(it.reason)}</div>` : ""}
-    </div>
-    ${cancelBtn ? `<div class="pex-ops">${cancelBtn}</div>` : ""}
-  </div>`;
-}
-function poolExpandDrawer() {
-  if (!canPoolExpand()) {
-    return dHead(`<span class="fav">${icon("renew")}</span>`, esc(t("admin.pool_exp_title")), esc(poolLanTip()))
-      + `<div class="db"><div class="card empty">${esc(poolLanTip())}</div></div>`
-      + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>${esc(t("common.close"))}</button></div></footer>`;
-  }
-  if (!PEX) {
-    PEX = {visit: Date.now(), loading: false, busy: false, busyCancel: false, progress: null, err: null, limit: 20, items: [], filter: "all", sel: new Set(), drainRunning: false, report: null};
-    poolExpandLoad(PEX);
-  }
-  const st = PEX;
-  const counts = {all: st.items.length, ready: 0, running: 0, draining: 0, other: 0};
-  const drainingItems = [];
-  for (const it of st.items) {
-    counts[pexFilterGroup(it.status)]++;
-    if (it.status === "draining" && pexHasIdentity(it)) drainingItems.push(it);
-  }
-  const shown = st.filter === "all" ? st.items : st.items.filter(it => pexFilterGroup(it.status) === st.filter);
-  const selected = st.items.filter(it => pexCanSelect(it) && st.sel.has(pexKey(it)));
-  const selRunningN = selected.filter(it => it.status === "running").length;
-  const dis = st.busy || st.loading ? " disabled" : "";
-  const refreshBtn = `<button type="button" class="btn mini-btn" data-pex="refresh"${dis}>${icon("renew")}<span>${esc(t("admin.pool_exp_refresh"))}</span></button>`;
-  const seg = `<div class="seg pex-seg" role="group" aria-label="${esc(t("admin.pool_exp_filter_aria"))}">`
-    + [["all", "admin.pool_exp_f_all"], ["ready", "admin.pool_exp_f_ready"], ["running", "admin.pool_exp_f_running"], ["draining", "admin.pool_exp_f_draining"], ["other", "admin.pool_exp_f_other"]]
-      .map(([k, lk]) => `<button type="button" data-pex="filter" data-v="${k}" class="${st.filter === k ? "on" : ""}" aria-pressed="${st.filter === k ? "true" : "false"}">${esc(t(lk))} <span class="num">${counts[k]}</span></button>`)
-      .join("") + `</div>`;
-  const hasSelRunning = st.items.some(it => it.status === "running" && pexCanSelect(it));
-  const selTools = counts.ready || counts.running || selected.length
-    ? `<div class="pex-sel-tools"><span class="sm mut num">${esc(t("admin.pool_exp_sel_count", {n: selected.length, limit: st.limit}))}</span><span class="sp"></span>`
-      + (counts.ready ? `<button type="button" class="lnk sm" data-pex="selready"${dis}>${esc(t("admin.pool_exp_sel_ready"))}</button>` : "")
-      + (hasSelRunning ? `<button type="button" class="lnk sm" data-pex="selrunning"${dis}>${esc(t("admin.pool_exp_sel_running"))}</button>` : "")
-      + (selected.length ? `<button type="button" class="lnk sm" data-pex="selclear"${dis}>${esc(t("admin.pool_exp_sel_clear"))}</button>` : "")
-      + `</div>`
-    : "";
-  const errHtml = st.err ? `<div class="rn-err pex-err">${esc(st.err)}${!st.busy ? ` <button type="button" class="lnk sm" data-pex="refresh">${esc(t("admin.pool_exp_retry"))}</button>` : ""}</div>` : "";
-  const progHtml = st.progress ? `<div class="rn-state pex-prog num" role="status">${esc(t("admin.pool_exp_progress", st.progress))}</div>` : "";
-  const listHtml = st.loading && !st.items.length
-    ? `<div class="card empty">${esc(t("admin.pool_exp_loading"))}</div>`
-    : !st.items.length
-      ? (st.err ? "" : `<div class="card empty">${esc(t("admin.pool_exp_empty"))}</div>`)
-      : !shown.length
-        ? `<div class="card empty">${esc(t("admin.pool_exp_filter_empty"))}</div>`
-        : `<div class="pex-list">${shown.map(it => pexItemRowHtml(it, st)).join("")}</div>`;
-  const drainBox = counts.running > 0
-    ? `<label class="pex-drain-opt${st.drainRunning ? " is-on" : ""}"><input type="checkbox" data-pexf="drainRunning"${st.drainRunning ? " checked" : ""}${dis}><span>${esc(t("admin.pool_exp_drain_opt"))}</span></label>`
-      + (selRunningN > 0 && !st.drainRunning ? `<div class="sm mut pex-drain-hint">${esc(t("admin.pool_exp_drain_hint", {n: selRunningN}))}</div>` : "")
-    : "";
-  const footNote = st.busy ? t("admin.pool_exp_disabled_busy") : (!selected.length ? t("admin.pool_exp_disabled_none") : "");
-  const submitLbl = st.busy && !st.busyCancel ? t("admin.pool_exp_submitting") : (selected.length ? t("admin.pool_exp_submit_n", {n: selected.length}) : t("admin.pool_exp_submit"));
-  const cancelAllBtn = drainingItems.length
-    ? `<button type="button" class="btn" data-pex="cancelall"${dis}>${esc(st.busy && st.busyCancel ? t("admin.pool_exp_cancelling") : t("admin.pool_exp_cancel_all", {n: drainingItems.length}))}</button>`
-    : "";
-  const body = `<div class="pex-body">
-    <div class="pex-toolbar">${seg}<span class="sp"></span>${refreshBtn}</div>
-    ${errHtml}${progHtml}${pexReportHtml(st.report)}${selTools}${listHtml}
-  </div>`;
-  const foot = `${drainBox}<div class="rn pex-foot">
-    <button type="button" class="btn pri" data-pex="apply"${st.busy || st.loading || !selected.length ? " disabled" : ""}>${esc(submitLbl)}</button>
-    ${cancelAllBtn}
-    <button type="button" class="btn" data-dclose${st.busy ? " disabled" : ""}>${esc(t("common.close"))}</button>
-    ${footNote ? `<span class="sm mut">${esc(footNote)}</span>` : ""}
-  </div>`;
-  return dHead(`<span class="fav">${icon("renew")}</span>`, esc(t("admin.pool_exp_title")), esc(t("admin.pool_exp_sub")))
-    + `<div class="db">${body}</div>`
-    + `<footer class="dft">${foot}</footer>`;
-}
-function poolExpandInput(t) {
-  if (!PEX || PEX.busy || !canPoolExpand()) return;
-  const k = t.dataset.pexf;
-  if (k === "item") {
-    const key = t.dataset.key || "";
-    const item = PEX.items.find(it => pexKey(it) === key);
-    if (!item || !pexCanSelect(item)) return;
-    if (t.checked) PEX.sel.add(key);
-    else PEX.sel.delete(key);
-    render(false);
-  } else if (k === "drainRunning") {
-    PEX.drainRunning = !!t.checked;
-    render(false);
-  }
-}
-async function poolExpandAct(act, d = {}) {
-  if (!PEX || !canPoolExpand()) return;
-  const st = PEX;
-  if (act === "filter") {
-    const v = d.v || "all";
-    st.filter = ["all", "ready", "running", "draining", "other"].includes(v) ? v : "all";
-    return render(false);
-  }
-  if (st.busy || st.loading) return;
-  if (act === "refresh") {
-    render(false);
-    return poolExpandLoad(st);
-  }
-  if (act === "selready") {
-    st.sel = pexDefaultSel(st.items);
-    return render(false);
-  }
-  if (act === "selrunning") {
-    st.sel = new Set(st.items.filter(it => it.status === "running" && pexCanSelect(it)).map(pexKey));
-    return render(false);
-  }
-  if (act === "selclear") {
-    st.sel.clear();
-    return render(false);
-  }
-  if (act === "apply") {
-    const selected = st.items.filter(it => pexCanSelect(it) && st.sel.has(pexKey(it)));
-    return poolExpandSubmit(st, selected, {cancel: false});
-  }
-  if (act === "cancelone") {
-    const target = st.items.find(it => pexKey(it) === (d.key || "") && it.status === "draining" && pexHasIdentity(it));
-    if (!target) return;
-    return poolExpandSubmit(st, [target], {cancel: true});
-  }
-  if (act === "cancelall") {
-    const targets = st.items.filter(it => it.status === "draining" && pexHasIdentity(it));
-    return poolExpandSubmit(st, targets, {cancel: true});
-  }
-}
 function poolEditBtn(pid, host = null, pool = null) {
   if (!LIVE || !ME?.admin) return "";
   if (pool && isReadonlyPool(pool)) return "";
@@ -2148,35 +1810,65 @@ function poolRackCard(h, eh, cards, cpu, mem, admin, now, gpuMatch = null) {
     ${slotsHtml}${cpuHtml}
     <div class="prc-ft">${footL}${footR}</div></div>`;
 }
-function poolCandBar(admin, {inline = false} = {}) {
-  if (!admin) return "";
+function poolCandCountPart(key, n) {
+  const raw = t(key, {n: "\u0000"});
+  const m = raw.match(/^(.*)<b>\u0000<\/b>(.*)$/);
+  return m ? {key, before: m[1], bold: String(n), after: m[2]} : {key, before: t(key, {n}), bold: "", after: ""};
+}
+function poolCandModel(admin, {inline = false} = {}) {
+  if (!admin) return null;
   const hostIds = new Set((D.hosts || []).map(h => h.id));
   const outHosts = (D.hosts || []).filter(h => !h.pool_id && !isEphemeralHost(h) && !h.borrow && !isLocalDiskHost(h));
   const outFleet = (D.fleet?.servers || []).filter(s => s.manage ? !s.manage.hosted : !hostIds.has(s.id));
-  if (!outHosts.length && !outFleet.length) return "";
-  const parts = [
-    outHosts.length ? t("admin.pool_cand_hosts_n", {n: outHosts.length}) : "",
-    outFleet.length ? t("admin.pool_cand_fleet_n", {n: outFleet.length}) : "",
-  ].filter(Boolean).join(" · ");
+  if (!outHosts.length && !outFleet.length) return null;
+  const countParts = [
+    outHosts.length ? poolCandCountPart("admin.pool_cand_hosts_n", outHosts.length) : null,
+    outFleet.length ? poolCandCountPart("admin.pool_cand_fleet_n", outFleet.length) : null,
+  ].filter(Boolean);
   const hostChips = outHosts.map(h => {
-    const ng = h.status?.info?.gpus?.length, dh = DH.host(h.id);
-    return `<a class="pcand-chip" href="${esc(dh)}" data-drw="${esc(dh)}"><span class="cdot" style="background:${hostDot(h)}"></span><b>${esc(h.label || h.id)}</b>${ng != null ? `<span class="mut num">${esc(t("admin.pool_n_cards_tight", {n: ng}))}</span>` : ""}</a>`;
-  }).join("");
+    const ng = h.status?.info?.gpus?.length;
+    return {
+      key: `h:${h.id}`, href: DH.host(h.id), dot: hostDot(h),
+      label: h.label || h.id, meta: ng != null ? t("admin.pool_n_cards_tight", {n: ng}) : "",
+    };
+  });
   const fleetChips = outFleet.map(s => {
-    const h = DH.srv(s.id);
-    return `<a class="pcand-chip" href="${esc(h)}" data-drw="${esc(h)}"><b>${esc(s.label || s.id)}</b>${s.holder ? `<span class="mut">${esc(s.holder)}</span>` : ""}</a>`;
-  }).join("");
-  const cls = inline ? "dfold pool-cand pool-cand-inline" : "card pool-cand";
+    const label = String(s.label || s.id || "").trim();
+    const holder = String(s.holder || "").trim();
+    // 标签与持有人同名时去重，避免渲染为「OWNER OWNER」。
+    return {
+      key: `s:${s.id}`, href: DH.srv(s.id), dot: "",
+      label, meta: holder && holder !== label ? holder : "",
+    };
+  });
+  return {
+    inline, countParts,
+    title: t("admin.pool_cand_title"),
+    expandText: t("admin.pool_cand_expand"),
+    collapseText: t("common.notify_det_collapse"),
+    hostsLabel: t("admin.pool_cand_hosts_lbl"),
+    fleetLabel: t("admin.pool_cand_fleet_lbl"),
+    hostChips, fleetChips,
+    newBtnHtml: poolNewBtn("mini-btn"),
+    goScmLabel: t("member.home_hosts_go_scm"),
+  };
+}
+function poolCandFromModel(m) {
+  if (!m) return "";
+  const countHtml = (m.countParts || []).map(p => `${esc(p.before)}${p.bold ? `<b>${esc(p.bold)}</b>` : ""}${esc(p.after)}`).join(" · ");
+  const chipHtml = c => `<a class="pcand-chip" href="${esc(c.href)}" data-drw="${esc(c.href)}">${c.dot ? `<span class="cdot" style="background:${c.dot}"></span>` : ""}<b>${esc(c.label)}</b>${c.meta ? `<span class="mut${c.dot ? " num" : ""}">${esc(c.meta)}</span>` : ""}</a>`;
+  const cls = m.inline ? "dfold pool-cand pool-cand-inline" : "card pool-cand";
   return `<details class="${cls}"><summary class="pcand-sum">
-    <span class="pcand-t">${esc(t("admin.pool_cand_title"))}<span class="mut">${parts}</span></span>
+    <span class="pcand-t">${esc(m.title)}<span class="mut">${countHtml}</span></span>
     <span class="sp"></span>
-    <span class="sm mut nw">${esc(t("admin.pool_cand_expand"))}</span></summary>
+    <span class="sm mut nw pcand-hint-open">${esc(m.expandText)}</span><span class="sm mut nw pcand-hint-close">${esc(m.collapseText)}</span></summary>
     <div class="pcand-body">
-      ${outHosts.length ? `<div class="pcand-grp"><span class="sm mut">${esc(t("admin.pool_cand_hosts_lbl"))}</span><div class="pcand-chips">${hostChips}</div></div>` : ""}
-      ${outFleet.length ? `<div class="pcand-grp"><span class="sm mut">${esc(t("admin.pool_cand_fleet_lbl"))}</span><div class="pcand-chips">${fleetChips}</div></div>` : ""}
-      <div class="row wrap" style="gap:8px;margin-top:6px">${poolNewBtn("mini-btn")}<a class="btn mini-btn" href="#/hosts/scm">${esc(t("member.home_hosts_go_scm"))}</a></div>
+      ${m.hostChips.length ? `<div class="pcand-grp"><span class="sm mut">${esc(m.hostsLabel)}</span><div class="pcand-chips">${m.hostChips.map(chipHtml).join("")}</div></div>` : ""}
+      ${m.fleetChips.length ? `<div class="pcand-grp"><span class="sm mut">${esc(m.fleetLabel)}</span><div class="pcand-chips">${m.fleetChips.map(chipHtml).join("")}</div></div>` : ""}
+      <div class="row wrap" style="gap:8px;margin-top:6px">${m.newBtnHtml}<a class="btn mini-btn" href="#/hosts/scm">${esc(m.goScmLabel)}</a></div>
     </div></details>`;
 }
+function poolCandBar(admin, opts = {}) { return poolCandFromModel(poolCandModel(admin, opts)); }
 
 const poolOccScopeTip = p => t(p?.sharedHost ? "admin.pool_occ_scope_host" : "admin.pool_occ_scope_pool");
 function poolShareMeta(p, adminView = poolViewAdmin()) {
@@ -2721,7 +2413,7 @@ function poolDetailsQueueModel(p, hostsById) {
     queueBodyHtml, queueEmptyText, queueLoadMore, fallbackEmptyHtml: "",
   };
 }
-function poolDetailsModel(p, hostsById, racksRaw, candHtml) {
+function poolDetailsModel(p, hostsById, racksRaw, candHtml, candModel = null) {
   return {
     mode: "public", sharedHtml: "",
     ...poolDetailsQueueModel(p, hostsById),
@@ -2731,6 +2423,7 @@ function poolDetailsModel(p, hostsById, racksRaw, candHtml) {
     racksMeta: t("admin.pool_racks_meta", {on: p.online, tot: p.total, gpus: p.gpus, free: p.free_gpus}),
     racksBodyHtml: racksRaw,
     candHtml,
+    candModel,
   };
 }
 function poolDetailsFromModel(d) {
@@ -2809,7 +2502,7 @@ function poolCardTagsHtml(p, host, hostsById, adminView) {
   const roPoolBadge = !host && isAdminRoPool(p) ? `<span class="badge b-mute tag-sm" data-pool-ro="1">${esc(t("admin.pool_private_ro_badge"))}</span>` : "";
   return [priTag, shareTag, limitTag, roPoolBadge, modelChip, specChips, maxFreeMemChip].filter(Boolean).join("");
 }
-function poolCardModel(p, hostsById, adminView, now, {candHtml = ""} = {}) {
+function poolCardModel(p, hostsById, adminView, now, {candHtml = "", candModel = null} = {}) {
   const host = p.sharedHost;
   const rawMembers = Array.isArray(p.members) ? p.members : (host && p.all_users ? ["*"] : null);
   const memLabel = Array.isArray(rawMembers)
@@ -2852,8 +2545,8 @@ function poolCardModel(p, hostsById, adminView, now, {candHtml = ""} = {}) {
     leftRestHtml = poolMemberRankings(p, usrInfo, {memberView: true}) + resBarsHtml;
   }
   const details = host
-    ? {mode: "shared", sharedHtml: sharedHostTasks(host, p.online), showQueueSection: false, queueHeading: "", queueBadgesHtml: "", queueSummary: "", queueFilter: "all", queueFilterAria: "", queueFilters: [], queueBodyHtml: "", queueEmptyText: "", queueLoadMore: null, fallbackEmptyHtml: "", racksFoldKey: "", racksOpen: false, racksTitle: "", racksMeta: "", racksBodyHtml: "", candHtml: ""}
-    : poolDetailsModel(p, hostsById, racksRaw, candHtml);
+    ? {mode: "shared", sharedHtml: sharedHostTasks(host, p.online), showQueueSection: false, queueHeading: "", queueBadgesHtml: "", queueSummary: "", queueFilter: "all", queueFilterAria: "", queueFilters: [], queueBodyHtml: "", queueEmptyText: "", queueLoadMore: null, fallbackEmptyHtml: "", racksFoldKey: "", racksOpen: false, racksTitle: "", racksMeta: "", racksBodyHtml: "", candHtml: "", candModel: null}
+    : poolDetailsModel(p, hostsById, racksRaw, candHtml, candModel);
   const roPool = !host && isReadonlyPool(p), admRoPool = !host && isAdminRoPool(p);
   return {
     id: p.id, label: p.label, adminView,
@@ -2943,8 +2636,8 @@ function poolPageModel() {
   const P = D.pool, admin = LIVE && !!ME?.admin, adminView = poolViewAdmin();
   const msgText = typeof PMSG === "string" ? PMSG : (PMSG?.text || "");
   const msgAct = typeof PMSG === "object" && PMSG?.act?.href && PMSG?.act?.label
-    && (PMSG.act.href !== DH.poolExpand() || canPoolExpand()) ? {label: PMSG.act.label, href: PMSG.act.href} : null;
-  const base = {msgText, msgAct, newBtnHtml: "", lanTip: "", candHtml: "", errorText: "", canPoolManage: canPoolManage(), fixLanText: "", switcher: null, card: null, schedHtml: ""};
+    ? {label: PMSG.act.label, href: PMSG.act.href} : null;
+  const base = {msgText, msgAct, newBtnHtml: "", lanTip: "", candHtml: "", candModel: null, errorText: "", canPoolManage: canPoolManage(), fixLanText: "", switcher: null, card: null, schedHtml: ""};
   const r = route(), {shared, tab} = poolPageState(r), hostsById = new Map((D.hosts || []).map(h => [h.id, h]));
   if (tab === "shared") {
     poolCleanupGpuFilters("", adminView);
@@ -2958,13 +2651,14 @@ function poolPageModel() {
   }
   if (!P || (!P.error && !(P.pools || []).length)) {
     if (!admin) return {...base, mode: "empty-user"};
-    return {...base, mode: "empty-admin", newBtnHtml: poolNewBtn("pri"), lanTip: !canPoolManage() ? poolLanTip() : "", candHtml: poolCandBar(admin), schedHtml: schedCard()};
+    const candModel = poolCandModel(admin);
+    return {...base, mode: "empty-admin", newBtnHtml: poolNewBtn("pri"), lanTip: !canPoolManage() ? poolLanTip() : "", candHtml: poolCandFromModel(candModel), candModel, schedHtml: schedCard()};
   }
   if (P.error) return {...base, mode: "error", errorText: t("admin.pool_page_cfg_err", {err: P.error}), newBtnHtml: admin ? poolNewBtn("pri") : "", fixLanText: t("admin.pool_page_fix_lan"), lanTip: poolLanTip()};
   const ps = P.pools || [], now = D.generated, cur = pickEntityItem(ps, r.item, p => p.id);
   poolCleanupGpuFilters(cur.id, adminView);
-  const candInline = poolCandBar(admin, {inline: true});
-  return {...base, mode: "ok", switcher: poolMultiSwitcherModel(ps, cur.id, false, now), card: poolCardModel(cur, hostsById, adminView, now, {candHtml: candInline}), schedHtml: schedCard(cur)};
+  const candModel = poolCandModel(admin, {inline: true});
+  return {...base, mode: "ok", switcher: poolMultiSwitcherModel(ps, cur.id, false, now), card: poolCardModel(cur, hostsById, adminView, now, {candHtml: poolCandFromModel(candModel), candModel}), schedHtml: schedCard(cur)};
 }
 function poolPageFromModel(m) {
   const act = m.msgAct ? ` <a class="lnk nw" href="${esc(m.msgAct.href)}" data-drw="${esc(m.msgAct.href)}">${esc(m.msgAct.label)}</a>` : "";
@@ -3780,10 +3474,7 @@ async function poolAct(act, d) {
         if (typeof extSyncPoolWeights === "function") extSyncPoolWeights(payload.id, mw);
         if (typeof standaloneMetaInvalidate === "function") standaloneMetaInvalidate();
         poolLeave();
-        poolMsg(
-          j.msg || t("admin.pool_save_done_msg"),
-          canPoolExpand() ? {href: DH.poolExpand(), label: t("admin.pool_save_expand_link")} : null
-        );
+        poolMsg(j.msg || t("admin.pool_save_done_msg"));
         closeDrw();
         return collectNow(false);                      // 后端已 wake_dirty() 唤醒新配置采集，复用该轮避免双轮叠加等待（#554）
       }

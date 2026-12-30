@@ -3360,12 +3360,17 @@ function hostRecTabs(h) {
   return tabs;
 }
 // 主机详情页（#/host/<id>）单一视图模型（在线 v2-ops 与离线单文件共用）
+function hostMissingModel() {
+  const raw = t("disk.host_not_found");
+  const m = raw.match(/^(.*)<a href="(#\/hosts)">([^<]+)<\/a>(.*)$/);
+  return m ? {before: m[1], href: m[2], linkText: m[3], after: m[4]} : {before: raw, href: "", linkText: "", after: ""};
+}
 function hostPageModel(id) {
   const h = D.hosts.find(x => x.id === id);
   if (!h) {
     const e = (D.ephemeral_ended || []).find(x => x.id === id);
-    if (e) return {id, state: "ended", endedHtml: ephEndedCard(e), roTone: "", alertHtml: "", hostCardHtml: "", renewHtml: "", waitText: "", adoptHtml: "", resHtml: "", tasksHtml: "", recHtml: ""};
-    return {id, state: "missing", endedHtml: "", roTone: "", alertHtml: "", hostCardHtml: "", renewHtml: "", waitText: "", adoptHtml: "", resHtml: "", tasksHtml: "", recHtml: ""};
+    if (e) return {id, state: "ended", missing: null, endedHtml: ephEndedCard(e), roTone: "", alertHtml: "", hostCardHtml: "", renewHtml: "", waitText: "", adoptHtml: "", resHtml: "", tasksHtml: "", recHtml: ""};
+    return {id, state: "missing", missing: hostMissingModel(), endedHtml: "", roTone: "", alertHtml: "", hostCardHtml: "", renewHtml: "", waitText: "", adoptHtml: "", resHtml: "", tasksHtml: "", recHtml: ""};
   }
   const st = h.status, roHost = isReadonlyHost(h);
   const admRoPersonal = isAdminRoPersonalHost(h), admRoHost = isAdminRoHost(h);
@@ -3378,13 +3383,13 @@ function hostPageModel(id) {
   if (!st) {
     const opL = hostOpLabel(h);
     return {
-      id, state: "ok", endedHtml: "", roTone, alertHtml, hostCardHtml, renewHtml,
+      id, state: "ok", missing: null, endedHtml: "", roTone, alertHtml, hostCardHtml, renewHtml,
       waitText: h.error && opL ? t("disk.host_op_wait", {op: opL}) : h.error || h.status_error || t("disk.host_no_worker_st"),
       adoptHtml: "", resHtml: "", tasksHtml: "", recHtml,
     };
   }
   return {
-    id, state: "ok", endedHtml: "", roTone, alertHtml, hostCardHtml, renewHtml, waitText: "",
+    id, state: "ok", missing: null, endedHtml: "", roTone, alertHtml, hostCardHtml, renewHtml, waitText: "",
     adoptHtml: canQ ? adoptCard(h) : "",
     resHtml: resCard(h),
     tasksHtml: tasksCard([h], jobsOf(h).map(j => ({...j, h})), (st.waiting || []).map(w => ({...w, h})), false),
@@ -3392,7 +3397,10 @@ function hostPageModel(id) {
   };
 }
 function hostPageFromModel(m) {
-  if (m.state === "missing") return `<div class="card empty">${esc(t("disk.host_not_found"))}</div>`;
+  if (m.state === "missing") {
+    const ms = m.missing || hostMissingModel();
+    return `<div class="card empty">${esc(ms.before)}${ms.href ? `<a href="${esc(ms.href)}">${esc(ms.linkText)}</a>` : ""}${esc(ms.after)}</div>`;
+  }
   if (m.state === "ended") return m.endedHtml;
   const roBar = m.roTone === "personal"
     ? `<div class="lanbar ro-notice" data-host-ro="1"><b>${esc(t("common.hst_other_ro_banner"))}</b></div>`

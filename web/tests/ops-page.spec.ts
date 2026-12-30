@@ -3,11 +3,13 @@ import { describe, expect, it, vi } from "vitest";
 import type {
   HostDetailContext,
   HostsHostContext,
+  MeHostContext,
   OpsHostBridge,
   PoolHostContext,
 } from "../src/bridge/types";
 import HostDetailPage from "../src/pages/ops/HostDetailPage.vue";
 import HostsPage from "../src/pages/ops/HostsPage.vue";
+import MePage from "../src/pages/ops/MePage.vue";
 import PoolPage from "../src/pages/ops/PoolPage.vue";
 
 const DICT: Readonly<Record<string, string>> = {
@@ -30,6 +32,13 @@ const DICT: Readonly<Record<string, string>> = {
   "admin.pool_page_title": "Compute Pools",
   "admin.pool_page_empty_admin": "Create a pool to start scheduling.",
   "member.sh_toggle_fold": "Toggle details",
+  "member.acct_me_offline": "Account settings require an online server",
+  "member.acct_av_change_aria": "Change avatar",
+  "member.acct_av_change_tip": "Click to upload avatar",
+  "member.acct_av_change_short": "Edit",
+  "member.acct_me_logout": "Log out",
+  "member.acct_cancel": "Cancel",
+  "member.acct_me_token_ro": "Token sessions are read-only",
 };
 
 function makeBridge(overrides: Partial<OpsHostBridge> = {}): OpsHostBridge {
@@ -271,6 +280,7 @@ describe("HostDetailPage", () => {
     const miss: HostDetailContext = {
       id: "h0",
       state: "missing",
+      missing: { before: "Host not found. ", href: "#/hosts", linkText: "Back to Hosts", after: "" },
       endedHtml: "",
       roTone: "",
       alertHtml: "",
@@ -285,6 +295,8 @@ describe("HostDetailPage", () => {
     const wMiss = mount(HostDetailPage, { props: { lang: "en", context: miss, bridge } });
     assertCleanRenderedText(wMiss.text());
     expect(wMiss.text()).toContain("Host not found");
+    expect(wMiss.text()).not.toContain("<a");
+    expect(wMiss.find('a[href="#/hosts"]').text()).toBe("Back to Hosts");
     wMiss.unmount();
 
     const ended: HostDetailContext = { ...miss, state: "ended", endedHtml: '<div class="eph-end">Ended</div>' };
@@ -338,10 +350,11 @@ describe("PoolPage", () => {
       mode: "empty-user",
       sharedEmpty: true,
       msgText: "Updated",
-      msgAct: { label: "Expand", href: "#/pool/expand" },
+      msgAct: { label: "Manage", href: "#/pool/new" },
       newBtnHtml: "",
       lanTip: "",
       candHtml: "",
+      candModel: null,
       errorText: "",
       canPoolManage: false,
       fixLanText: "",
@@ -351,7 +364,7 @@ describe("PoolPage", () => {
     };
     const wSh = mount(PoolPage, { props: { lang: "en", context: sharedEmpty, bridge } });
     assertCleanRenderedText(wSh.text());
-    expect(wSh.find('.rn-state a[data-drw="#/pool/expand"]').text()).toBe("Expand");
+    expect(wSh.find('.rn-state a[data-drw="#/pool/new"]').text()).toBe("Manage");
     expect(wSh.text()).toContain("No shared hosts available");
     wSh.unmount();
 
@@ -382,6 +395,7 @@ describe("PoolPage", () => {
       newBtnHtml: "",
       lanTip: "",
       candHtml: "",
+      candModel: null,
       errorText: "",
       canPoolManage: false,
       fixLanText: "",
@@ -440,7 +454,23 @@ describe("PoolPage", () => {
           racksTitle: "Hosts",
           racksMeta: "2/2 online",
           racksBodyHtml: '<div class="pracks">Racks</div>',
-          candHtml: '<div class="cand">Cand</div>',
+          candHtml: "",
+          candModel: {
+            inline: true,
+            countParts: [
+              { key: "admin.pool_cand_hosts_n", before: "", bold: "1", after: " host" },
+              { key: "admin.pool_cand_fleet_n", before: "", bold: "6", after: " servers" },
+            ],
+            title: "Unassigned Resources: ",
+            expandText: "Expand",
+            collapseText: "Collapse",
+            hostsLabel: "Hosts",
+            fleetLabel: "Fleet",
+            hostChips: [{ key: "h:h1", href: "#/host/h1", dot: "var(--ok)", label: "Node 1", meta: "2 GPUs" }],
+            fleetChips: [{ key: "s:s1", href: "#/hosts/scm/srv/s1", dot: "", label: "OWNER", meta: "" }],
+            newBtnHtml: '<button class="btn mini-btn" type="button">+ New pool</button>',
+            goScmLabel: "Platform Servers",
+          },
         },
       },
       schedHtml: '<div class="sched">Sched</div>',
@@ -448,6 +478,11 @@ describe("PoolPage", () => {
     const w = mount(PoolPage, { props: { lang: "en", context, bridge } });
     assertCleanRenderedText(w.text());
     expect(w.findAll(".pmy-card")).toHaveLength(3);
+    expect(w.find(".pcand-t").text()).not.toMatch(/<\/?b\b/);
+    expect(w.findAll(".pcand-t b").map((el) => el.text())).toEqual(["1", "6"]);
+    expect(w.find(".pcand-hint-open").text()).toBe("Expand");
+    expect(w.find(".pcand-hint-close").text()).toBe("Collapse");
+    expect(w.find('.pcand-chip[href="#/hosts/scm/srv/s1"]').text()).toBe("OWNER");
     expect(w.find('.ent-sw-item[aria-current="page"]').attributes("data-ent-id")).toBe("p1");
 
     await w.find('.ent-sw-item[data-ent-id="p2"]').trigger("click");
@@ -462,5 +497,87 @@ describe("PoolPage", () => {
     await racks.trigger("toggle");
     expect(bridge.setPoolRacksOpen).toHaveBeenCalledWith("p1", true);
     w.unmount();
+  });
+});
+
+describe("MePage", () => {
+  it("renders offline, token-ro, and ok account states safely", () => {
+    const bridge = makeBridge();
+    const offlineCtx: MeHostContext = {
+      mode: "offline",
+      tab: "profile",
+      name: "",
+      isAdmin: false,
+      isAccount: false,
+      roleLabel: "",
+      entryLabel: "",
+      canText: "",
+      summaryText: "",
+      avHtml: "",
+      avPick: false,
+      avBusy: false,
+      avPreview: null,
+      actionsMenuHtml: "",
+      logoutIconHtml: "",
+      feedbackHtml: "",
+      loadErr: "",
+      sections: [],
+      tokFold: null,
+    };
+    const wOff = mount(MePage, { props: { lang: "en", context: offlineCtx, bridge } });
+    assertCleanRenderedText(wOff.text());
+    expect(wOff.text()).toContain("Account settings require an online server");
+    wOff.unmount();
+
+    const roCtx: MeHostContext = {
+      ...offlineCtx,
+      mode: "token-ro",
+      name: "bot",
+      roleLabel: "Member",
+      canText: "Read only",
+      avHtml: '<span class="uav">B</span>',
+      sections: ['<section class="card client">CLI</section>'],
+    };
+    const wRo = mount(MePage, { props: { lang: "en", context: roCtx, bridge } });
+    assertCleanRenderedText(wRo.text());
+    expect(wRo.text()).toContain("Token sessions are read-only");
+    expect(wRo.find(".client").exists()).toBe(true);
+    wRo.unmount();
+
+    const xss = '<img src=x onerror="window.__xss=1">';
+    const okCtx: MeHostContext = {
+      ...offlineCtx,
+      mode: "ok",
+      tab: "security",
+      name: xss,
+      isAdmin: false,
+      isAccount: true,
+      roleLabel: "Member",
+      entryLabel: "LAN",
+      canText: "Manage own projects",
+      summaryText: "2 hosts · 1 pool",
+      avHtml: '<span class="uav">A</span>',
+      avPick: true,
+      avPreview: { src: "data:image/png;base64,AA==", label: "Preview 128px", saveLabel: "Save", busy: false },
+      actionsMenuHtml: '<button class="menu">Actions</button>',
+      logoutIconHtml: '<svg data-ico="power"></svg>',
+      feedbackHtml: '<div class="rn-state">Saved</div>',
+      loadErr: xss,
+      sections: ['<section class="card sess">Sessions</section>'],
+      tokFold: {
+        open: true,
+        summary: "API Tokens",
+        meta: "1 token",
+        headHtml: '<span class="help">?</span>',
+        bodyHtml: '<div class="tok-list">T1</div>',
+      },
+    };
+    const wOk = mount(MePage, { props: { lang: "en", context: okCtx, bridge } });
+    assertCleanRenderedText(wOk.text());
+    expect(wOk.findAll('img[src="x"]')).toHaveLength(0);
+    expect(wOk.find(".av-prev").text()).toContain("Preview 128px");
+    expect(wOk.find("details[data-tokfold]").attributes("open")).toBeDefined();
+    expect(wOk.find(".tok-list").text()).toBe("T1");
+    wOk.unmount();
   });
 });
