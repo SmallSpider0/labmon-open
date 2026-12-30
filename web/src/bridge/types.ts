@@ -105,6 +105,10 @@ export interface OverviewHostBridge {
     rows: ReadonlyArray<RecordRow>,
     catOf?: (kind: string) => string,
   ) => ReadonlyArray<SharedRecGroup>;
+  readonly rowKey?: (row: RecordRow) => string;
+  readonly hostsOf?: (row: RecordRow) => ReadonlyArray<string>;
+  readonly logPending?: (f: RecordsFilter) => boolean;
+  readonly logHref?: (f: RecordsFilter) => string;
   readonly recName?: (id: string, row: RecordRow | null) => string;
   readonly recText?: (row: RecordRow) => string;
   readonly recDest?: (row: RecordRow) => string | null;

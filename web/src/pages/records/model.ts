@@ -65,18 +65,6 @@ export const numField = (row: Readonly<Record<string, unknown>>, key: string): n
   return typeof v === "number" && Number.isFinite(v) ? v : null;
 };
 
-export function hostsOf(e: RecordRow): ReadonlyArray<string> {
-  if (Array.isArray(e.hosts) && e.hosts.length) {
-    return e.hosts.filter((h): h is string => typeof h === "string" && !!h);
-  }
-  return typeof e.host === "string" && e.host ? [e.host] : [];
-}
-
-export function rowKey(e: RecordRow): string {
-  const r = e as Readonly<Record<string, unknown>>, nid = strField(r, "nid");
-  return nid ? `${e.t}|${e.kind}|${nid}` : [e.t, e.kind, e.host || "", strField(r, "to"), strField(r, "category"), strField(r, "result"), strField(r, "code"), e.msg, e.detail || "", strField(r, "reason") || strField(r, "error")].join("|");
-}
-
 const compactCopy = (f: RecordsFilter): Record<string, string> => {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(f)) if (v) out[k] = v;
@@ -85,11 +73,6 @@ const compactCopy = (f: RecordsFilter): Record<string, string> => {
 
 export function filterKeyOf(f: RecordsFilter): string {
   return new URLSearchParams(compactCopy(f)).toString();
-}
-
-export function buildLogHref(f: RecordsFilter): string {
-  const qs = filterKeyOf(f);
-  return qs ? `#/log?${qs}` : "#/log";
 }
 
 export function effView(f: RecordsFilter): RecordView {
@@ -104,10 +87,6 @@ export function effView(f: RecordsFilter): RecordView {
 
 export function isReportView(f: RecordsFilter): boolean {
   return effView(f) === "report" && (!f.cat || f.cat === "report");
-}
-
-export function isPendingFilter(f: RecordsFilter): boolean {
-  return /^(?:1|true)$/i.test((f.pending || "").trim());
 }
 
 export const computeSince = (f: RecordsFilter, serverSince?: number, nowMs = Date.now()): number =>
@@ -175,6 +154,7 @@ export function mergeRows(
   mode: "" | "new" | "old",
   pendingOn: boolean,
   minT: number,
+  keyOf: (row: RecordRow) => string,
 ): RecordRow[] {
   const replace = !mode || (mode === "new" && pendingOn);
   const combined = mode === "old" ? [...existing, ...incoming] : replace ? [...incoming] : [...incoming, ...existing];
@@ -182,7 +162,7 @@ export function mergeRows(
   const out: RecordRow[] = [];
   for (const e of combined) {
     if (minT && e.t < minT) continue;
-    const k = rowKey(e);
+    const k = keyOf(e);
     if (seen.has(k)) continue;
     seen.add(k);
     out.push(e);
@@ -201,7 +181,10 @@ export interface RenderRecordItem {
   readonly item: GroupedRecord;
 }
 
-export function toRenderGroups(items: ReadonlyArray<SharedRecGroup>): RenderRecordItem[] {
+export function toRenderGroups(
+  items: ReadonlyArray<SharedRecGroup>,
+  keyOf: (row: RecordRow) => string,
+): RenderRecordItem[] {
   const seen = new Map<string, number>();
   const uniq = (base: string): string => {
     const n = seen.get(base) ?? 0;
@@ -210,12 +193,12 @@ export function toRenderGroups(items: ReadonlyArray<SharedRecGroup>): RenderReco
   };
   return items.map((raw) => {
     if (raw.op) {
-      const base = `op:${rowKey(raw.op.end || raw.op.start)}`;
+      const base = `op:${keyOf(raw.op.end || raw.op.start)}`;
       return { rk: uniq(base), item: { type: "op", key: base, op: raw.op } };
     }
     const first = raw.rows[0];
     const opId = first && first.kind === "project_maintenance" ? strField(first as Readonly<Record<string, unknown>>, "operation_id") : "";
-    const base = first ? (opId ? `pm:${opId}` : `r:${rowKey(first)}`) : `g:${raw.k}`;
+    const base = first ? (opId ? `pm:${opId}` : `r:${keyOf(first)}`) : `g:${raw.k}`;
     return { rk: uniq(base), item: { type: "rows", key: raw.k, rows: raw.rows } };
   });
 }
@@ -260,13 +243,14 @@ export function buildFilterChips(
     readonly accLabel: (id: string) => string;
     readonly pushCatLabel: (id: string) => string;
     readonly notifyResLabel: (id: string) => string;
+    readonly isPending: boolean;
   },
 ): FilterChipItem[] {
   const lm = (k: string, p?: Readonly<Record<string, unknown>>) => ctx.t(`member.home_log_${k}`, p);
   const sNum = f.since ? Number(f.since) : 0;
   const spec: ReadonlyArray<readonly [string, string, string | false]> = [
     ["cat", "list", !!f.cat && !(isReportView(f) && f.cat === "report") && ctx.catLabel(f.cat)],
-    ["pending", "flag", isPendingFilter(f) && lm("pending_only")],
+    ["pending", "flag", ctx.isPending && lm("pending_only")],
     ["days", "clock", !!f.days && lm(LOG_DAYS_LONG[f.days] ?? "days_long_n", LOG_DAYS_LONG[f.days] ? undefined : { n: f.days })],
     ["since", "clock", !!f.since && (sNum > 0 ? lm("since_from", { ts: ctx.ts(sNum) }) : `since=${f.since}`)],
     ["host", "server", !!f.host && ctx.hostLabel(f.host)],

@@ -4,7 +4,7 @@ import type { Language, RecordRow, ReportTriage, ReportsSummary } from "../../..
 import type { RecordsApiClient } from "../../api/client";
 import type { OverviewHostBridge, RecordsHostContext } from "../../bridge/types";
 import ReportTriagePopover from "./ReportTriagePopover.vue";
-import { type GroupedRecord, RCAT_ICON, hostsOf, numField, rowKey, strField } from "./model";
+import { type GroupedRecord, RCAT_ICON, numField, strField } from "./model";
 
 const props = defineProps<{
   item: GroupedRecord;
@@ -29,10 +29,12 @@ const fts = (s: number) => b.ts?.(s) ?? "";
 const ico = (n: string) => b.iconSvg?.(n) ?? "";
 const evk = (k: string) => b.eventKind?.(k) ?? { label: k, tone: "mute", cat: "board" };
 const primary = computed<RecordRow>(() => (props.item.type === "op" ? props.item.op.start : (props.item.rows[0] as RecordRow)));
+const rKeyOf = (e: RecordRow) => b.rowKey?.(e) ?? String(e.t);
+const hOf = (e: RecordRow) => b.hostsOf?.(e) ?? [];
 const rKey = computed(() => {
-  if (props.item.type === "op") return rowKey(props.item.op.end || props.item.op.start);
+  if (props.item.type === "op") return rKeyOf(props.item.op.end || props.item.op.start);
   const e = primary.value;
-  return (e.kind === "project_maintenance" && strField(e as Readonly<Record<string, unknown>>, "operation_id")) || rowKey(e);
+  return (e.kind === "project_maintenance" && strField(e as Readonly<Record<string, unknown>>, "operation_id")) || rKeyOf(e);
 });
 const open = computed(() => props.expandedKeys.has(rKey.value));
 const rName = (hid: string, e: RecordRow | null) => b.recName?.(hid, e) ?? hid;
@@ -57,7 +59,7 @@ const v = computed(() => {
     return {
       m: "op" as const, tm: tm(start.t), tn: em.tone, cls: "", cat: "op", lbl: b.fleetOpLabel?.(strField(start as Readonly<Record<string, unknown>>, "op") || rn, c.opNames) || rn,
       bdg: { t: em.label, c: `b-${em.tone}` }, txt: "", det: end ? end.msg.slice(end.msg.indexOf(rn) + rn.length).replace(/^\uff08[^\uff09]*\uff09/, "").replace(/^\u5b8c\u6210\uff1a?/, "") : "",
-      kids: [...rows].reverse(), more: t("member.sh_rec_items_n", { n: rows.length }), hs: props.showHost ? hostsOf(start) : [], p: null as string | null,
+      kids: [...rows].reverse(), more: t("member.sh_rec_items_n", { n: rows.length }), hs: props.showHost ? hOf(start) : [], p: null as string | null,
     };
   }
   const em = evk(e.kind);
@@ -85,7 +87,7 @@ const v = computed(() => {
     const mm = b.maintenanceMeta?.(raw) ?? { title: em.label, label: em.label, tone: em.tone };
     return {
       m: "maint" as const, tm: tm(e.t), tn: mm.tone, cls: "", cat: em.cat, lbl: mm.title, bdg: { t: mm.label, c: `b-${mm.tone} tag-sm` },
-      txt: b.maintenanceText?.(raw) ?? e.msg, det: b.maintenanceDetail?.(raw) ?? (e.detail || ""), hs: props.showHost ? hostsOf(e) : [], p: e.project || null, kids: null,
+      txt: b.maintenanceText?.(raw) ?? e.msg, det: b.maintenanceDetail?.(raw) ?? (e.detail || ""), hs: props.showHost ? hOf(e) : [], p: e.project || null, kids: null,
     };
   }
   const txt = rText(e), rep = e.kind === "report", n = rows.length, occ = rep ? numField(raw, "occurred") : null;
@@ -94,7 +96,7 @@ const v = computed(() => {
   return {
     m: rep ? ("report" as const) : ("gen" as const), tm: tm(e.t), tn: em.tone, cls: rep ? "rr-report" : "", cat: em.cat, lbl: txt.startsWith(em.label) ? "" : em.label,
     txt, det: [occ != null ? t("member.sh_rec_occurred", { ts: fts(occ) }) : "", e.detail || ""].filter(Boolean).join("\n"),
-    hs: props.showHost ? hostsOf(e) : [], p: e.project || null,
+    hs: props.showHost ? hOf(e) : [], p: e.project || null,
     kids: n > 1 ? rows : null, more: n > 1 ? t("member.sh_rec_repeat", { n, ts: tm((rows[n - 1] ?? e).t) }) : "",
     rid: rep ? strField(raw, "report_id") : "", rkm: rk ? b.reportKindMeta?.(rk) ?? null : null,
     tr, trm: tr?.status ? b.reportTriageMeta?.(tr.status) ?? null : null,
@@ -107,7 +109,7 @@ const kidRows = computed(() => {
   return (v.value.kids ?? []).map((kid, idx) => {
     const em = evk(kid.kind);
     return {
-      k: `${idx}:${rowKey(kid)}`,
+      k: `${idx}:${rKeyOf(kid)}`,
       tm: tm(kid.t),
       c: `var(--${em.tone === "mute" ? "muted" : em.tone})`,
       lbl: kid.msg.startsWith(em.label) ? "" : em.label,

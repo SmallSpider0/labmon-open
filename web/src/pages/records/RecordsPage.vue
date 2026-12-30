@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, onUpdated, reactive, ref, watch } from "vue";
-import type { Language, RecordView, ReportTriage, ReportsSummary } from "../../../../labmon/types/api.generated";
+import type { Language, RecordRow as RecordRowData, RecordView, ReportTriage, ReportsSummary } from "../../../../labmon/types/api.generated";
 import { type RecordsApiClient, createRecordsApiClient } from "../../api/client";
 import type { OverviewHostBridge, RecordsFilter, RecordsHostContext } from "../../bridge/types";
 import FilterMenu, { type FilterMenuOption } from "../../components/FilterMenu.vue";
@@ -9,15 +9,12 @@ import {
   LOG_DAYS,
   LOG_VIEWS,
   buildFilterChips,
-  buildLogHref,
   byName,
   effView,
   filterKeyOf,
   groupByDay,
-  isPendingFilter,
   isReportView,
   normalizeFilterPatch,
-  rowKey,
   tabFilter,
   toRenderGroups,
 } from "./model";
@@ -41,7 +38,10 @@ const catLbl = (k: string, fb = ""): string => props.bridge.eventCatLabel?.(k, f
 const pcatLbl = (id: string): string => props.bridge.pushCatLabel?.(id) ?? id;
 const nresLbl = (id: string): string => props.bridge.notifyResLabel?.(id) ?? id;
 
-const store = createRecordsStore({ client, formatErr: (msg) => lm("load_err", { msg }) });
+const rKeyOf = (row: RecordRowData): string => props.bridge.rowKey?.(row) ?? String(row.t);
+const lPending = (f: RecordsFilter): boolean => props.bridge.logPending?.(f) ?? false;
+const lHref = (f: RecordsFilter): string => props.bridge.logHref?.(f) ?? "#/log";
+const store = createRecordsStore({ client, formatErr: (msg) => lm("load_err", { msg }), rowKey: rKeyOf, logPending: lPending });
 const st = store.state;
 const ctx = () => props.context;
 const flt = () => props.filter;
@@ -64,7 +64,7 @@ const topTabs = computed(() => {
   const f = flt(), eff = curEffView.value, repOn = isReport.value;
   return LOG_VIEWS.map(([view, lk]: readonly [RecordView, string]) => ({
     v: view, l: lm(lk), on: view === "report" ? repOn : !f.cat && eff === view,
-    ct: st.views ? (st.views[view] ?? 0) : null, h: buildLogHref(tabFilter(f, view)),
+    ct: st.views ? (st.views[view] ?? 0) : null, h: lHref(tabFilter(f, view)),
   }));
 });
 
@@ -82,7 +82,7 @@ const fKey = computed(() => filterKeyOf(flt()));
 const isNotify = computed(() => flt().cat === "notify");
 const curEffView = computed(() => effView(flt()));
 const isReport = computed(() => isReportView(flt()));
-const hasPending = computed(() => isPendingFilter(flt()));
+const hasPending = computed(() => lPending(flt()));
 const pendingOn = computed(() => isReport.value && hasPending.value);
 const logKeepHelpHtml = computed(() => { void props.lang; return props.bridge.helpTipHtml?.("log_keep") ?? ""; });
 
@@ -169,7 +169,7 @@ const daysSeg = computed(() => {
   return out;
 });
 
-const chips = computed(() => { void props.lang; return buildFilterChips(flt(), { t, ts: fts, catLabel: (k) => catLbl(k), hostLabel: (id) => hostMap.value.get(id) ?? id, projLabel: (id) => projMap.value.get(id) ?? id, accLabel: (id) => accMap.value.get(id.toLowerCase())?.[1] ?? id, pushCatLabel: pcatLbl, notifyResLabel: nresLbl }); });
+const chips = computed(() => { void props.lang; return buildFilterChips(flt(), { t, ts: fts, catLabel: (k) => catLbl(k), hostLabel: (id) => hostMap.value.get(id) ?? id, projLabel: (id) => projMap.value.get(id) ?? id, accLabel: (id) => accMap.value.get(id.toLowerCase())?.[1] ?? id, pushCatLabel: pcatLbl, notifyResLabel: nresLbl, isPending: hasPending.value }); });
 
 const hasSubAny = computed(() => !!(flt().to || flt().ncat || flt().nres || hasPending.value));
 const totalCountText = computed<string | null>(() => {
@@ -196,7 +196,8 @@ const dayBlocks = computed(() => {
       groups: toRenderGroups(
         props.bridge.groupRecords
           ? props.bridge.groupRecords(blk.rows, catOf)
-          : blk.rows.map((e) => ({ k: rowKey(e), rows: [e] })),
+          : blk.rows.map((e) => ({ k: rKeyOf(e), rows: [e] })),
+        rKeyOf,
       ),
     };
   });
@@ -247,7 +248,7 @@ const hasReportSub = computed(() => { const f = flt(); return SUB_KEYS.some((k) 
 function applyPatch(patch: Readonly<Record<string, string>>): void {
   if (qTimer) { clearTimeout(qTimer); qTimer = null; }
   if (!("q" in patch) || patch.q !== qText.value.trim()) qText.value = patch.q ?? flt().q ?? "";
-  props.bridge.nav(buildLogHref(normalizeFilterPatch(flt(), patch)));
+  props.bridge.nav(lHref(normalizeFilterPatch(flt(), patch)));
 }
 
 function onSearchInput(ev: Event): void {
@@ -272,7 +273,7 @@ function onCatSelect(val: string): void {
 function onClearAll(): void {
   openMenuKey.value = openTriageRid.value = qText.value = "";
   if (qTimer) { clearTimeout(qTimer); qTimer = null; }
-  props.bridge.nav(curEffView.value !== "key" ? buildLogHref({ view: curEffView.value }) : "#/log");
+  props.bridge.nav(curEffView.value !== "key" ? lHref({ view: curEffView.value }) : "#/log");
 }
 
 const onTriageSaved = (p: { rid: string; triage: ReportTriage; summary: ReportsSummary }): void => {

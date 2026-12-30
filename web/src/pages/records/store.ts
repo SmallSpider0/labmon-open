@@ -13,7 +13,6 @@ import {
   LOG_LIMIT,
   computeSince,
   filterKeyOf,
-  isPendingFilter,
   mergeRows,
   toRecordsParams,
 } from "./model";
@@ -38,11 +37,15 @@ export interface RecordsState {
 export interface CreateRecordsStoreOptions {
   readonly client: RecordsApiClient;
   readonly formatErr: (msg: string) => string;
+  readonly rowKey?: (row: RecordRow) => string;
+  readonly logPending?: (f: RecordsFilter) => boolean;
   readonly now?: () => number;
 }
 
 export function createRecordsStore(options: CreateRecordsStoreOptions) {
   const nowFn = options.now ?? (() => Date.now());
+  const rowKeyFn = options.rowKey ?? ((row: RecordRow) => String(row.t));
+  const pendingFn = options.logPending ?? (() => false);
   const etags = new Map<string, string>();
   let listSeq = 0;
   let catsSeq = 0;
@@ -112,7 +115,7 @@ export function createRecordsStore(options: CreateRecordsStoreOptions) {
   ): Promise<void> {
     if (disposed) return;
     const nextKey = filterKeyOf(f);
-    const pendingOn = isPendingFilter(f);
+    const pendingOn = pendingFn(f);
     const replace = !mode || (mode === "new" && pendingOn);
     if (mode === "old" && (!state.rows || !state.rows.length)) return;
     const isSwitch = !mode && state.key !== nextKey;
@@ -173,7 +176,7 @@ export function createRecordsStore(options: CreateRecordsStoreOptions) {
         if (!("rows" in res.data) || !res.data.rows) return;
         const body = res.data;
         const minT = computeSince(f, body.since, nowFn());
-        state.rows = mergeRows(state.rows ?? [], body.rows, mode, pendingOn, minT);
+        state.rows = mergeRows(state.rows ?? [], body.rows, mode, pendingOn, minT, rowKeyFn);
         state.since = minT;
         if (mode !== "new" || replace) state.more = !!body.more;
         if (body.view) state.view = body.view;

@@ -3,20 +3,23 @@ import type { RecordRow } from "../../labmon/types/api.generated";
 import { createRecordsApiClient } from "../src/api/client";
 import {
   LOG_CATS_TTL_MS,
-  buildLogHref,
   effView,
-  isPendingFilter,
   isReportView,
   mergeRows,
   normalizeFilterPatch,
-  rowKey,
   tabFilter,
   toRenderGroups,
 } from "../src/pages/records/model";
 import { createRecordsStore } from "../src/pages/records/store";
 import { loadCoreRecHelpers } from "./helpers/recGroup";
 
-const { recGroup: groupRecords, splitNotifyDetail } = loadCoreRecHelpers();
+const {
+  logPending: isPendingFilter,
+  logHref: buildLogHref,
+  rowKey,
+  recGroup: groupRecords,
+  splitNotifyDetail,
+} = loadCoreRecHelpers();
 
 const NOW = 1_760_000_000;
 
@@ -83,7 +86,7 @@ describe("records model", () => {
       { t: NOW, kind: "notify", nid: "n2", category: "project_alert", channel: "ntfy", result: "sent", to: "amy", title: "实验项目", msg: "通知", detail: "同文" },
     ];
     expect(new Set(sameSec.map(rowKey)).size).toBe(4);
-    const merged = mergeRows([], sameSec, "", false, 0);
+    const merged = mergeRows([], sameSec, "", false, 0, rowKey);
     expect(merged.length).toBe(4);
 
     // 同日 wait 跨多机交错聚合且不打乱高价值事件
@@ -119,8 +122,8 @@ describe("records model", () => {
     const rB1: RecordRow = { t: noon - 20, kind: "dep", host: "srv-b", msg: "dep-b" };
     const rA2: RecordRow = { t: noon - 30, kind: "host_down", host: "srv-a", msg: "drop-2" };
     const rC1: RecordRow = { t: noon - 40, kind: "dep", host: "srv-c", msg: "dep-c" };
-    const rg1 = toRenderGroups(groupRecords([rA1, rB1, rA2, rC1], () => "link"));
-    const rg2 = toRenderGroups(groupRecords([rB1, rA1, rC1, rA2], () => "link"));
+    const rg1 = toRenderGroups(groupRecords([rA1, rB1, rA2, rC1], () => "link"), rowKey);
+    const rg2 = toRenderGroups(groupRecords([rB1, rA1, rC1, rA2], () => "link"), rowKey);
     expect(rg1.map((x) => x.item.key)).toEqual(["host_down|srv-a", "dep|srv-b", "host_down|srv-a", "dep|srv-c"]);
     expect(new Set(rg1.map((x) => x.rk)).size).toBe(4);
     expect(new Set(rg2.map((x) => x.rk)).size).toBe(4);
@@ -130,7 +133,7 @@ describe("records model", () => {
     const dup = toRenderGroups([
       { k: "host_down|srv-a", rows: [rA1] },
       { k: "host_down|srv-a", rows: [rA1] },
-    ]);
+    ], rowKey);
     expect(new Set(dup.map((x) => x.rk)).size).toBe(2);
 
     // report_triage 与原报告相邻不误合并；不同 operation_id 的代操作不合并；notify 不合并
@@ -231,7 +234,7 @@ describe("records store", () => {
     const client = createRecordsApiClient({
       fetch: async () => jsonResp(nextBody, 200),
     });
-    const store = createRecordsStore({ client, formatErr: (m) => m, now: () => NOW * 1000 });
+    const store = createRecordsStore({ client, formatErr: (m) => m, rowKey, logPending: isPendingFilter, now: () => NOW * 1000 });
     await store.load({ view: "report", pending: "1" }, "");
     expect(store.state.rows?.map((r) => r.report_id)).toEqual(["R-1", "R-2"]);
 
