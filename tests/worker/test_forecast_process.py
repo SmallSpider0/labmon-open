@@ -163,21 +163,22 @@ class RefinementTest(MediumTest):
 
     def check_windows(self, count):
         source = workload([lane("p", count)], cards=3 if count == 10001 else 2)
+        clock = BudgetClock(fixed=0)
         horizons, anchors, ends = [], {}, set()
-        for stage, result, counters in process._frames(source, lambda: False):
-            if stage <= 1:
-                self.assertLess(counters["solve_s"], 1)
-            self.assertTrue(result["starts"])
-            self.assertLessEqual(len(result["starts"]), 4096)
-            self.assertTrue(result["plan_meta"]["aggregate_complete"])
-            project = result["plan"]["aggregate"]["projects"]["p"]
-            self.assertEqual(project["total"], count)
-            self.assertGreater(project["eta"], source.as_of)
-            ends.add(project["eta"])
-            current = process._anchors(result)
-            self.assertTrue(process._extends(anchors, current))
-            anchors = current
-            horizons.append(result["plan_meta"]["exact_until"] - source.as_of)
+        with patch.object(worker.forecast, "_time", clock), patch.multiple(process, monotonic=clock.monotonic):
+            for stage, result, counters in process._frames(source, lambda: False):
+                self.assertEqual(counters["solve_s"], 0)
+                self.assertTrue(result["starts"])
+                self.assertLessEqual(len(result["starts"]), 4096)
+                self.assertTrue(result["plan_meta"]["aggregate_complete"])
+                project = result["plan"]["aggregate"]["projects"]["p"]
+                self.assertEqual(project["total"], count)
+                self.assertGreater(project["eta"], source.as_of)
+                ends.add(project["eta"])
+                current = process._anchors(result)
+                self.assertTrue(process._extends(anchors, current))
+                anchors = current
+                horizons.append(result["plan_meta"]["exact_until"] - source.as_of)
         self.assertIn(43200, horizons)
         self.assertTrue(counters["final"] and counters["capped"])
         self.assertEqual(len(ends), 1)
@@ -189,11 +190,13 @@ class RefinementTest(MediumTest):
 
     def test_sparse_windows_reach_full_horizon(self):
         source = workload([lane("p", 10000, minutes=12)], cards=1, limits=(15, 15))
+        clock = BudgetClock(fixed=0)
         windows = []
-        for stage, result, counters in process._frames(source, lambda: False):
-            windows.append(result["plan_meta"]["exact_until"] - source.as_of)
-            self.assertLessEqual(len(result["starts"]), 4096)
-            self.assertFalse(counters.get("capped"))
+        with patch.object(worker.forecast, "_time", clock), patch.multiple(process, monotonic=clock.monotonic):
+            for stage, result, counters in process._frames(source, lambda: False):
+                windows.append(result["plan_meta"]["exact_until"] - source.as_of)
+                self.assertLessEqual(len(result["starts"]), 4096)
+                self.assertFalse(counters.get("capped"))
         self.assertEqual(windows, [300, 3600, 43200, 86400, 604800, 2592000])
 
     def test_windows_below_ten_thousand(self):
