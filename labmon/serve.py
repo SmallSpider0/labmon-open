@@ -145,6 +145,7 @@ from . import link as LK
 from . import announcements as AN
 from . import maint as MT
 from . import colabpool as CLP
+from .colab_pool import pool_cache
 from . import drive_oauth as DO
 from . import overview as O
 from . import platform as PF
@@ -169,7 +170,7 @@ from . import escalate as ES, push as PS
 from .config import STALE_S, normalize_max_job_min, ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, effective_group_color, effective_project_color, group_count, home_key, host_owner, host_pair, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, set_pool_member_weight, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
     stale_limit, user_hosts, STALE_PAD_S, STALE_RUNS
 from .records import (REPORT_BATCH, REPORT_FIXED_LIMIT, REPORT_KINDS, REPORT_TRIAGE_STATUSES, ReportQuota, advance_reports,
-                      events_sig, log_events, project_events_sig, project_timeline_events, records, records_sig, report, report_headers, report_summary, tell, triage_report)
+                      log_events, project_events_sig, project_timeline_events, records, records_sig, report, report_headers, report_summary, tell, triage_report)
 from .service import log, notify, rotate_log
 from .state import cache_flight, cached_json, file_sig, load_json, snapshot, state_dir, write_atomic
 from . import store as DB
@@ -300,10 +301,10 @@ def _overview_cache_parts(who: U.Ident, snap_sig: tuple[int, int, int], projects
     colab = EP.colab_sig(who.name, pools=pools)
     # 个人旧文件、临时机归属影响可见性。余额、指标及事件代次仅供展示片段复核。
     legacy = colab[1][2:] if colab[0] in ("pool", "hosts") else colab
-    pool_scope, providers = U.overview_pool_scope(who)
+    pool_scope, instances = U.overview_pool_scope(who)
     scope = (who.lang, snap_sig, projects, O.occ_expiry_key(), AN.cache_sig(snap_sig=snap_sig), legacy, pool_scope, LS.view())
     perm = _perm_sig(hf, who=who, pools=pools)
-    return lkey, http_views.OverviewVersion(scope, perm, pools, (colab, providers), events_sig(), file_sig(LS._file()), DB.usage_rev())
+    return lkey, http_views.OverviewVersion(scope, perm, pools, (colab, instances), DB.events_sig(reports=True), file_sig(LS._file()), DB.usage_rev())
 
 
 def _vis_cache_parts(who: U.Ident, snap_sig: tuple[int, int, int] | None = None) -> tuple[tuple, tuple]:
@@ -4559,20 +4560,23 @@ class Handler(BaseHTTPRequestHandler):
         return running, DI.client_status(self.headers.get(CLIENT_HEADER), running, self.board.min_client_commit)
 
     def _api_colab_provider_heartbeat(self, act: str, body: dict, who: AG.ProviderIdent) -> None:
-        prior = DB.colab_queue_sig()
-        status = AG.provider_status(who.pool_id)
+        def version():
+            return pool_cache.queue_sig(DB, who.pool_id), pool_cache.health(AG.provider_status(who.pool_id))
+
+        prior = version()
         sched = getattr(self.board, "grab_sched", None)
         res = CLP.handle_provider_heartbeat(who.pool_id, body, provider_id=who.provider_id, wakeup=sched.wake_pool if sched else None)
         # 账本和指标由请求实时投影。重复、迟到及稳定心跳无需启动整轮跨主机采集。
-        if (not res.get("duplicate_sample") and not res.get("stale_sample") and
-                (prior != DB.colab_queue_sig() or bool(status["online"] and status["reconciled"]) != bool(res.get("provider_online")))):
+        if not res.get("duplicate_sample") and not res.get("stale_sample") and prior != version():
             self.board.overview.wake.set()
         running, status = self._client_version()
         return self._json(200, {**res, "commit": running, "client_status": status})
 
     def _api_colab_provider_ack(self, act: str, body: dict, who: AG.ProviderIdent) -> None:
+        prior = pool_cache.queue_sig(DB, who.pool_id)
         res = CLP.handle_provider_ack(who.pool_id, body, provider_id=who.provider_id)
-        self.board.overview.wake.set()
+        if prior != pool_cache.queue_sig(DB, who.pool_id):
+            self.board.overview.wake.set()
         return self._json(200, res)
 
     def _api_ephemeral_cleanup(self, act: str, body: dict, who: U.Ident) -> None:

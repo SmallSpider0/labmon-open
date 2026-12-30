@@ -15,7 +15,7 @@ from .. import util
 from ..state import snapshot, file_sig, read_rows_since, state_dir
 from ..worker import pure as WP
 
-from . import contributions, sharing
+from . import contributions, dispatch_queue, pool_cache, sharing
 from .attempts import _occupied_pool_slots_in_conn, _prefetch_board_deps_for_pool, _queue_plan_in_conn, active_pool_hosts_map
 from .grab_history import split_history, ended
 from .grab_policy import NOTES as WAIT_NOTES, HARD_REASONS, _try_count, account_blocked, attention_title, backoff_stage, trip_kind
@@ -2329,7 +2329,7 @@ def _hide_other_jobs(cards: list[dict[str, Any]], grab: Mapping[str, Any], viewe
         if submitter:
             card["submitted_by"] = submitter
         for item in [card, *card.get("slots", [])]:
-            for key in (() if provider else (*RESCUE_KEYS, "endpoint", "release_alerted", "origin_op_id", "guard_state", "result_state", "guard_version",
+            for key in (() if provider else (*RESCUE_KEYS, "endpoint", "release_alerted", "last_stop_error", "origin_op_id", "guard_state", "result_state", "guard_version",
                         "drive_stage", "drive_verified", "sync_mode", "delivery_until", "cancel_prepare", "append_cancel",
                         "start_op_payload", "start_requests", "start_binding", "pending_job", "cleaned_attempt_id",
                         "last_cleanup", "previous_lease_id", "vm_init_attempt_id", "prepared_launch", "launch_claimed", "sync_protocol", "isolation_protocol", "isolation_gen", "rescue_owner")):
@@ -2446,19 +2446,21 @@ def _timeline_hosts(snap):
     return {h["id"]: h for h in snap.get("hosts") or () if h.get("id") and h.get("instance_id")}
 
 
-def overview_pools_for_user(who: Actor, *, snap: dict | None = None) -> list[dict[str, Any]]:
+def overview_pools_for_user(who: Actor, *, snap: dict | None = None, live_at: float | None = None) -> list[dict[str, Any]]:
     """供 users.view 投影到 /overview.json 的 colab_pools 列表（严格仅本人所属池，绝不向非池主泄露订阅与个人明细）。"""
     from .. import ephemeral as EP
     from .. import users as U
     # 同一快照跨凭据重建时，排队时长、推演和时间线须共用采集时刻。
     now = U._occ_now(snap) if snap is not None else util.now()
+    # 实时总览复核此刻的供给与租约，离线快照按原采集时间重放。
+    current = now if live_at is None else live_at
     states: dict = {}
-    pools = _list_pools_for_user(who, include_ledger=True, t=now, overview_states=states)
+    pools = _list_pools_for_user(who, include_ledger=True, t=current, overview_states=states)
     snap_hosts = _timeline_hosts(snapshot() if snap is None else snap) if pools else {}
     ep_recs = EP._load_all_cached()
-    ep_by_hid, obs_rates_by_accel = _live_budget_rates(now, ep_recs)
+    ep_by_hid, obs_rates_by_accel = _live_budget_rates(current, ep_recs)
     specs = EP.spec_cu_rates(now) if pools else {}
-    lease_map = active_pool_hosts_map(t=now)
+    lease_map = active_pool_hosts_map(t=current)
     out: list[dict[str, Any]] = []
     with DB.colab_read_conn() as conn:
         histories = packing_histories(conn, [p["pool_id"] for p in pools if p["job_counts"]["queued"]], now)
@@ -2570,27 +2572,19 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None) -> list[dic
 
 def viewer_pools_sig(who: Actor | str | None) -> tuple[Any, ...]:
     """查看者池成员版本与队列状态签名（不含余额噪声，供项目快照缓存键与 JobWatch 精准失效，P1-03/04/P2-08）。"""
+    from .. import agent, users
     uname = _actor_name(who)
-    if not uname:
+    if not uname or not USER_ID_RE.fullmatch(uname):
         return (DB.colab_queue_sig(), ())
-    with DB.colab_read_conn() as conn:
-        if conn is None:
-            return (DB.colab_queue_sig(), ())
-        rows = conn.execute(
-            "SELECT p.pool_id, p.members_ver FROM colab_pools p "
-            "JOIN colab_pool_members m ON p.pool_id = m.pool_id "
-            "WHERE LOWER(m.user) = ? ORDER BY p.pool_id ASC",
-            (uname.lower(),),
-        ).fetchall()
-        shares = tuple(conn.execute(f"SELECT pool_id,binding_id,generation,state FROM {sharing.share_view(conn)} WHERE user=? ORDER BY pool_id,binding_id",
-                                    (uname,))) if DB._has_table(conn, "colab_drive_shares") else ()
-    return (DB.colab_queue_sig(), tuple((str(r[0]), int(r[1])) for r in rows), shares)
+    return pool_cache.viewer_sig(DB, uname, users.full_view(who), colab_pool_id(uname), agent.provider_status, sharing, util.now())
 
 
 def colab_pools_sig(user: str, *, pools: tuple | None = None) -> tuple[Any, ...]:
-    """供 /overview.json 缓存键使用的 Colab 池全量版本签名（零写锁）。"""
+    """在队列与成员签名上叠加可见池计费、邀请及旧文件。"""
     lf = _find_legacy_file(user) if isinstance(user, str) and USER_ID_RE.fullmatch(user) else None
-    return (DB.colab_sig(), viewer_pools_sig(user) if pools is None else pools, file_sig(lf) if lf is not None else None)
+    if pools is None:
+        pools = viewer_pools_sig(user)
+    return (pool_cache.balance_sig(DB, user, pools), pools, file_sig(lf) if lf is not None else None)
 
 
 def _manual_capacity(conn, pid, grab, now, limit, manual, status=None):
@@ -2658,6 +2652,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
                      "last_valid_heartbeat_at", "last_reconciled_at", "recovery_gen", "control_gen", "colab_cli"))
     provider_view = {k: pstat.get(k) for k in keys}
     if is_own:
+        provider_view["failures"] = dispatch_queue.failures(pid)
         provider_view["pending_ops"] = dict(inflight=len(pstat.get("inflight_ops") or ()),
                                             outbox=AG.provider_outbox_count(pid, grab["pending_outbox"]), manual_stops=len(grab.get("manual_stops", {})))
         if pstat.get("sessions_ok"):

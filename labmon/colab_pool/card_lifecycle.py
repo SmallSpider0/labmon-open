@@ -166,8 +166,9 @@ def card_eligibility(card, job=None, *, now=None, hardware_ok=False, lifetime_ok
 
 
 # 仅撤去本轮自然空闲停止写入的字段，保留空闲起点和物理租约身份。
+STOP_RETRY_FIELDS = ("stop_fail_count", "stop_timeout_count", "last_stop_error", "release_alerted")
 STOP_FIELDS = ("stop_op_id", "release_kind", "release_reason", "releasing_since", "releasing_at",
-               "release_prov_base", "stop_delivered", "next_stop_retry_at", "stop_fail_count", "cancelled_stop_op_id")
+               "release_prov_base", "stop_delivered", "next_stop_retry_at", "cancelled_stop_op_id", *STOP_RETRY_FIELDS)
 
 
 def idle_projection(card):

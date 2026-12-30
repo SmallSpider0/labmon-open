@@ -472,7 +472,7 @@ def _save_google_email(conn, name, email, now):
     pools = conn.execute("SELECT pool_id FROM colab_pool_members WHERE LOWER(user)=? AND role='member'", (name.lower(),)).fetchall()
     for pid, in pools:
         set_share_target_in_tx(conn, pid, name, email, now)
-    DB.colab_bump_gen(conn, kind="balance")
+        DB.colab_bump_gen(conn, pool_id=pid, kind="balance")
     return dict(ok=True, google_email=email, revision=revision+1, affected_pools=len(pools))
 
 
@@ -5545,37 +5545,39 @@ def _localize_view(out: dict, lang: str, *, raw_hosts: Iterable[Mapping[str, Any
 
 def overview_pool_scope(who: Ident) -> tuple[tuple, tuple]:
     """总览单独复核成员、共享授权、租约和拼卡绑定。进度、心跳不参与权限判定。"""
-    from . import agent as AG, ephemeral as EP
-    from .colab_pool import model, pools, sharing
+    from . import ephemeral as EP
+    from .colab_pool import model, pool_cache, pools, sharing
     # EP._belongs_to_user 先看租约，再看显式池、登记主人及提交人。在线指标更新不改变归属。
+    recs = EP._load_all_cached()
+    now = util.now()
     records = tuple((r.get("host_id"), r.get("instance_id"), r.get("project"), r.get("pushed_by"),
                      r.get("colab_pool"), r.get("personal_pool"), r.get("state"), EP._is_colab_rec(r))
-                    for r in EP._load_all_cached())
+                    for r in recs)
     with DB.colab_read_conn() as conn:
         if conn is None:
-            return (DB.db_ident(), records), ()
+            return (DB.db_ident(), records), pool_cache.instances(recs, EP, now)
         # 同一只读快照取齐各表。只留权限摘要，不把供给状态和目录写进缓存。
         conn.execute("BEGIN")
         try:
             identity = DB.db_ident(conn)
-            members = tuple(conn.execute("SELECT pool_id,user,role FROM colab_pool_members ORDER BY pool_id,user"))
+            rows = tuple(conn.execute(model._POOL_SELECT + pool_cache.VISIBLE_WHERE + " ORDER BY pool_id", (full_view(who), who.name.lower())))
+            visible = {r[0] for r in rows}
+            marks = ",".join("?" for _ in visible)
+            members = tuple(conn.execute(f"SELECT pool_id,user,role FROM colab_pool_members WHERE pool_id IN ({marks}) ORDER BY pool_id,user", tuple(visible)))
             shares = ()
             if DB._has_table(conn, "colab_drive_shares"):
                 table = sharing.share_view(conn)
                 scope = "scope" if table == "colab_all_shares" else "'personal'"
                 shares = tuple(conn.execute(f"""SELECT {scope},pool_id,user,binding_id,generation,state,folder_id,permission_id,
                     retired,error_code,accepted_invite,desired_email,granted_email,managed_permission
-                    FROM {table} ORDER BY 1,pool_id,user,binding_id"""))
+                    FROM {table} WHERE pool_id IN ({marks}) OR user=? ORDER BY 1,pool_id,user,binding_id""", (*visible, who.name)))
             # 同一次投影中创建又释放的租约也会推进末行，单比较活动集合会漏掉这一段。
-            newest = conn.execute("SELECT MAX(rowid) FROM colab_leases").fetchone()[0]
-            leases = tuple(conn.execute("""SELECT lease_id,pool_id,project,job_id,attempt_id,host_id,instance_id,holder,state,
+            newest = tuple(conn.execute(f"SELECT pool_id,MAX(rowid) FROM colab_leases WHERE pool_id IN ({marks}) GROUP BY pool_id", tuple(visible)))
+            leases = tuple(conn.execute(f"""SELECT lease_id,pool_id,project,job_id,attempt_id,host_id,instance_id,holder,state,
                 expires_at,expires_at IS NOT NULL AND expires_at<=?,meta_json FROM colab_leases
-                WHERE state IN ('active','releasing') ORDER BY lease_id""", (util.now(),)))
+                WHERE pool_id IN ({marks}) AND state IN ('active','releasing') ORDER BY lease_id""", (now, *visible)))
             configs = []
-            visible = {pid for pid, name, _ in members if name.lower() == who.name.lower()}
-            for row in conn.execute(model._POOL_SELECT + " ORDER BY pool_id"):
-                if full_view(who):
-                    visible.add(row[0])
+            for row in rows:
                 ps, grab = pools._pool_grab(row)
                 # ephemeral_projects 依据 _bound_vm_slots 区分单卡、拼卡及已清空的拼卡。
                 cards = [(k, c.get("host_id"), c.get("instance_id"), bool(c.get("slot_batch") or c.get("slot_states")),
@@ -5588,7 +5590,9 @@ def overview_pool_scope(who: Ident) -> tuple[tuple, tuple]:
         finally:
             conn.rollback()
     digest = hashlib.sha256(repr((records, members, shares, newest, leases, configs)).encode()).digest()
-    return (identity, digest), tuple(file_sig(AG._provider_state_file(pid)) for pid in sorted(visible))
+    if model.USER_ID_RE.fullmatch(who.name):
+        visible.add(model.colab_pool_id(who.name))
+    return (identity, digest), pool_cache.instances(recs, EP, now, visible, {r[5] for r in leases})
 
 
 def overview_live(who: Ident, snap: dict, out: dict, *, refresh: bool = False) -> dict:
@@ -5597,14 +5601,16 @@ def overview_live(who: Ident, snap: dict, out: dict, *, refresh: bool = False) -
     from .colab_pool.drive_plan import attach_history
     if not out:
         return out
-    for key in ("my_colab", "colab_pools"):
-        out.pop(key, None)
     live: dict = {"colab_invitation_count": len(CLP.invitations(who)),
                   "reports_summary": report_summary(see=lambda e: can_see_report(who, e))}
     if (personal := EP.colab_view(who.name)) is not None:
         live["my_colab"] = personal
-    if pools := CLP.overview_pools_for_user(who, snap=snap):
+    if pools := CLP.overview_pools_for_user(who, snap=snap, live_at=util.now()):
         live["colab_pools"] = pools
+    # 原位替换保留序列化顺序，避免相同内容刷新后 ETag 改变。
+    for key in ("my_colab", "colab_pools"):
+        if key not in live:
+            out.pop(key, None)
     out.update(observation(live) if refresh else live)
     attach_history(out, who)
     if refresh:

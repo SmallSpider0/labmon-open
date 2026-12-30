@@ -1,0 +1,114 @@
+"""池视图的版本边界。复用调用方的数据库连接与供给判定，不反向依赖调度模块。"""
+from __future__ import annotations
+
+import hashlib
+import json
+
+
+VISIBLE_WHERE = " WHERE ? OR pool_id IN (SELECT pool_id FROM colab_pool_members WHERE LOWER(user)=?)"
+
+
+def versions(db, conn, ids, *, balance=False):
+    """全局与已分池次数之差覆盖旧写者及无池号的更新。"""
+    domain = "colab_balance" if balance else "colab_pools"
+    keys = (domain, domain + ":scoped", *(f"{domain}:{pid}" for pid in ids))
+    total, scoped, *gens = db._get_gens(conn, keys)
+    return total - scoped, tuple(zip(ids, gens))
+
+
+def health(status):
+    """在线、对账、冻结及短暂列表故障的静默期均由供给侧判定。"""
+    return tuple(bool(status.get(k)) for k in (
+        "online", "reconciled", "provider_frozen", "quiet_session_failure",
+    ))
+
+
+def supply(status, fields):
+    """手工会话、能力及错误也影响展示。心跳时间、采样身份和探测时间不入签名。"""
+    keys = ("configured", "guard_version", "isolation_protocol", "sessions_complete", "sessions_ok",
+            "sessions_ambiguous", "sessions_error", "unnamed_session_count", "sessions", "colab_cli",
+            "drive_available", "inflight_ops", *fields)
+    data = {k: status.get(k) for k in keys if k != "drive_checked_at"}
+    if data.get("colab_cli"):
+        data["colab_cli"] = {k: v for k, v in data["colab_cli"].items() if k != "checked_at"}
+    return health(status), hashlib.sha256(json.dumps(data, sort_keys=True).encode()).digest()
+
+
+def queue_sig(db, pid):
+    """心跳仅比较本池业务，计费和另一池并发提交不唤醒采集。"""
+    with db.colab_read_conn() as conn:
+        return versions(db, conn, (pid,)) if conn is not None else db.colab_queue_sig()
+
+
+def project_sig(db, project):
+    """项目空闲复用也要发现首条队列和最后一条队列的删除。"""
+    with db.colab_read_conn() as conn:
+        if conn is None:
+            return db.colab_queue_sig()
+        ids = tuple(r[0] for r in conn.execute(
+            "SELECT pool_id FROM colab_queues WHERE project=? UNION SELECT pool_id FROM colab_leases "
+            "WHERE project=? AND state IN ('active','releasing') ORDER BY pool_id", (project, project)))
+        return versions(db, conn, ids)
+
+
+def viewer_sig(db, user, full, own, status, sharing, now):
+    """第一项是展示版本，后续项供权限复核。管理员全景覆盖所有池，包括尚未写库的个人默认池。"""
+    with db.colab_read_conn() as conn:
+        if conn is None:
+            return ((db.colab_queue_sig(), supply(status(own, t=now), sharing.FIELDS)), ())
+        conn.execute("BEGIN")
+        try:
+            # 项目修订和资源 ETag 只认本人所属池的成员版本。全景额外可见的池只扩大展示范围。
+            memberships = tuple(conn.execute(
+                "SELECT pool_id,members_ver FROM colab_pools" + VISIBLE_WHERE + " ORDER BY pool_id",
+                (False, user.lower())))
+            shares = ()
+            if db._has_table(conn, "colab_drive_shares"):
+                shares = tuple(conn.execute(
+                    f"SELECT pool_id,binding_id,generation,state FROM {sharing.share_view(conn)} "
+                    "WHERE user=? ORDER BY pool_id,binding_id", (user,)))
+            visible = {pid for pid, _ in memberships}
+            if full:
+                visible.update(pid for pid, in conn.execute("SELECT pool_id FROM colab_pools"))
+            ids = tuple(sorted(visible | {own}))
+            queue = versions(db, conn, ids)
+            expired = tuple(conn.execute(
+                "SELECT lease_id FROM colab_leases WHERE state='active' AND expires_at<=? "
+                f"AND pool_id IN ({','.join('?' for _ in ids)}) ORDER BY lease_id", (now, *ids)))
+        finally:
+            conn.rollback()
+    providers = tuple(supply(status(pid, t=now), sharing.FIELDS) for pid in ids)
+    return (queue, expired, providers), memberships, shares
+
+
+def balance_sig(db, user, pools):
+    """邀请到达时尚无成员行，撤销邀请也要刷新总览。"""
+    with db.colab_read_conn() as conn:
+        if conn is None or len(pools) < 3:
+            return db.colab_sig()
+        # 计费与队列用同一批可见池，含管理员未加入的池。
+        queue, _, _ = pools[0]
+        ids = tuple(pid for pid, _ in queue[1])
+        invites = ()
+        if db._has_table(conn, "colab_pool_invites"):
+            invites = tuple(conn.execute("SELECT invite_id FROM colab_pool_invites WHERE user=? ORDER BY invite_id", (user,)))
+        return versions(db, conn, ids, balance=True), invites
+
+
+def instances(records, ep, now, visible=None, leased=()):
+    """保留参与供给和计费的实例状态。在线仅看是否越过超时线，离线才用结束时刻。"""
+    active = {id(r) for r in ep._active_agent_records(records, now)}
+    result = []
+    for r in records:
+        host, pid = r.get("host_id"), r.get("colab_pool") or r.get("personal_pool")
+        if not (r.get("colab_pool") or ep._is_colab_rec(r)):
+            continue
+        if visible is not None and pid and pid not in visible and host not in leased:
+            # 跨池仅共享在线实测单价，其他池的心跳和结束时间与本次展示无关。
+            if id(r) in active and r.get("cu_rate"):
+                result.append((ep.rec_accel(r), r["cu_rate"]))
+            continue
+        ended = None if r.get("state") == "online" else r.get("down_at") or r.get("last_seen")
+        result.append((host, r.get("instance_id"), id(r) in active, r.get("label"), ep.rec_spec(r),
+                       r.get("cu_rate"), r.get("started_at") or r.get("first_seen"), ended))
+    return tuple(result)

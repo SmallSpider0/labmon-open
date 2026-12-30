@@ -2900,6 +2900,8 @@ def _commit_provider_heartbeat(st_path, pid, provider_id, now, body, sessions, s
     )
     last_seen = max(float(prev.get("last_seen") or 0.0), round(now, 3))
     if duplicate_sample or stale_sample:
+        # 旧记录只有 last_seen，先固化有效心跳，避免迟到样本把离线实例续成在线。
+        prev.setdefault("last_valid_heartbeat_at", prev.get("last_seen"))
         prev["last_seen"] = last_seen
         save_json(st_path, prev)
         return {**prev, "duplicate_sample": duplicate_sample, "stale_sample": stale_sample}

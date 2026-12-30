@@ -101,7 +101,7 @@ def _save(conn, r, now):
     r["updated_at"] = now
     cols = ",".join(f"{k}=:{k}" for k in r if k not in ("pool_id", "user", "scope"))
     conn.execute(f"UPDATE {_TABLE[r['scope']]} SET {cols} WHERE pool_id=:pool_id AND user=:user", r)
-    DB.colab_bump_gen(conn, kind="balance")
+    DB.colab_bump_gen(conn, pool_id=r["pool_id"], kind="balance")
 
 
 def _reconcile(r, now):
@@ -156,7 +156,7 @@ def bind_root(conn, pid, raw, now):
             LEFT JOIN colab_drive_shares s ON m.pool_id=s.pool_id AND m.user=s.user
             WHERE m.pool_id=? AND m.role='member'""", (pid,)):
         _target(conn, pid, name, email, now, invite, False, "public", binding["shared_id"])
-    DB.colab_bump_gen(conn, kind="balance")
+    DB.colab_bump_gen(conn, pool_id=pid, kind="balance")
 
 
 def _target(conn, pid, user, email, now, accepted, leaving, scope, folder=None):

@@ -3947,7 +3947,7 @@ def colab_sig(user: str, *, pools: tuple | None = None) -> tuple:
         return ("invalid",)
     from . import colabpool as CLP
     cp_sig = CLP.colab_pools_sig(user, pools=pools)
-    ep_sig = _load_all_cached_with_sig()[0]
+    ep_sig = _user_colab_hosts_info(user)
     if _has_saved_colab(user, DB.db_ident(), cp_sig):
         return ("pool", cp_sig, ep_sig)
     return ("hosts", cp_sig, ep_sig, DB.usage_sig())

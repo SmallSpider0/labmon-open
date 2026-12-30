@@ -18,13 +18,14 @@ from .. import util
 from ..records import log_events
 from ..state import load_json
 
+from . import dispatch_queue
 from .grab_policy import (
     Change, HARD_REASONS, _try_count, account_blocked, allocate, backoff_stage, record_retry,
     recoverable_trip, schedule_probe, web_inflight_block,
 )
 from .schedule import _QueueRound, _ordered_intents, packing_history
 from .attempts import (
-    _enter_releasing_in_tx, _expire_stale_leases_in_tx, _queue_plan_in_conn,
+    _enter_releasing_in_tx, stop_recovered, _expire_stale_leases_in_tx, _queue_plan_in_conn,
     _next_queued_job_in_conn, _warm_jobs_in_conn, _occupied_pool_slots_in_conn, _online_pool_agent_host,
     _prefetch_board_deps_for_pool, _check_pool_capacity_in_tx,
 )
@@ -46,7 +47,7 @@ from .model import (
     _new_managed_session_name, _norm_colab_grab, _norm_provider_baseline, _notify_colab_grab,
     _pool_effective_targets, _provider_row, _provider_sample_baseline, _queue_cancel_in_tx,
     _queue_cleanup_in_tx, _queue_outbox_in_tx, _record_processed_op, _refresh_unsubmitted_task_targets,
-    slot_items, _save_grab_in_tx, _session_matches_targets, _update_mem_watermark, canonical_pool_id, colab_pool_owner,
+    slot_items, _save_grab_in_tx, _write_provider_state_in_tx, _session_matches_targets, _update_mem_watermark, canonical_pool_id, colab_pool_owner,
     colab_tier_key, is_managed_session_name, is_pool_owned_session, next_colab_check_at,
     _grab_already_delivered, queued_job, queued_targets, task_targets, normalize_colab_targets, validate_colab_grab_settings, _sessions_snapshot_trustworthy,
 )
@@ -285,6 +286,7 @@ def _apply_grab_failure(
         reply.out.update(action="skipped_400", skipped_tier=tk, next_tier=next_tier)
     elif not CC.new_refused(err_kind):
         reply.task["status"] = "needs_reconcile"
+        repeated = reply.task.get("last_reason") == f"reconcile_{err_kind}" and reply.task.get("err_count")
         reply.task["last_reason"] = f"reconcile_{err_kind}"
         att["failure_kind"] = err_kind
         norm_http_code = CC.extract_http_code(detail, http_code=http_code)
@@ -310,7 +312,8 @@ def _apply_grab_failure(
             rec_op, reply.now,
         )
         # 例行瞬态/超时对账不再每轮刷 events；仅回执丢失异常保留审计日志
-        if err_kind == "lost":
+        if err_kind == "lost" and not repeated:
+            att["reported_loss"] = True
             reply.events.append({
                 "kind": "grab", "host": reply.pid, "who": reply.owner,
                 "msg": f"Colab 池 {reply.pid} 抢卡任务 {reply.task['id']} 回执丢失，已冻结为 needs_reconcile 等待只读对账",
@@ -497,6 +500,7 @@ def _expire_pending_grabs(
             sub_at = att.get("submit_at")
             if isinstance(sub_at, (int, float)) and (now - float(sub_at)) >= GRAB_SUBMIT_TIMEOUT_S:
                 gt["status"] = "needs_reconcile"
+                repeated = gt.get("last_reason") == "submit_timeout" and gt.get("err_count")
                 gt["last_reason"] = "submit_timeout"
                 gt["last_note"] = "开卡响应超时，正在确认是否已开卡"
                 gt["updated_at"] = ts
@@ -506,7 +510,8 @@ def _expire_pending_grabs(
                 att_d["stage"] = "needs_reconcile"
                 att_d["reconcile_at"] = round(now, 3)
                 changed = True
-                if events is not None:
+                if events is not None and not repeated:
+                    att_d["reported_loss"] = True
                     events.append({
                         "kind": "grab", "host": pid, "who": owner,
                         "msg": f"Colab 池 {pid} 抢卡任务 {gt['id']} 等待分配回执超时，已冻结为 needs_reconcile 等待只读核对",
@@ -669,7 +674,7 @@ def _tick_pool_timeouts_and_absorb_in_tx(
             boot_id=str(pstat.get("boot_id") or "") or None,
             observed_at=pstat.get("observed_at"),
             has_sample_identity=bool(pstat.get("has_sample_identity")),
-            from_reconciled=bool(pstat.get("reconciled", True)), conn=conn,
+            from_reconciled=bool(pstat.get("reconciled", True)), conn=conn, events=events,
         )
         if sync_changed:
             changed = True
@@ -947,7 +952,6 @@ def next_colab_grab_due_at(now: float | None = None) -> float | None:
             _, grab = _pool_grab(row)
             if grab.get("lease_frozen") or supply_blocked(pid, cur):
                 continue
-            from . import dispatch_queue
             if dispatch_queue.pending(grab, slot_items(grab)):
                 due_list.append(cur)
             targets = _pool_effective_targets(row, grab)
@@ -1151,7 +1155,7 @@ def colab_grab_tick(
         if pending_finish_recs:
             for f_hid, f_iid, f_rec in pending_finish_recs:
                 _reconcile_ephemeral_terminal_jobs(pid, f_hid, f_iid, f_rec, now)
-        from . import dispatch_queue, leases, sharing
+        from . import leases, sharing
         started = dispatch_queue.drain(
             pid, pending_lease_resets, pending_lease_starts, clock=util.now if t is None else lambda: now,
             flush=flush_pool_side_effects, reset=leases.dispatch_pool_lease_reset,
@@ -1211,7 +1215,8 @@ def _save_heartbeat_metrics(
             usage_saved = True if raw_usage else None
             if has_drive_sum or has_drive:
                 drive_saved = True
-        except Exception:  # noqa: BLE001 — 落库失败显式回报 False，让守护保留本地缓存下轮重发（P2-01）
+        except Exception as exc:  # noqa: BLE001 — 守护保留缓存，下轮重发
+            dispatch_queue.failed(pid, "metrics", exc)
             usage_saved = False if raw_usage else None
             if has_drive_sum or has_drive:
                 drive_saved = False
@@ -1219,7 +1224,8 @@ def _save_heartbeat_metrics(
         try:
             save_drive_summary(pid, body["drive_summary"], who=owner, t=now)
             drive_saved = True
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            dispatch_queue.failed(pid, "drive", exc)
             drive_saved = False
     return usage_saved, drive_saved
 
@@ -1287,6 +1293,10 @@ def _guard_bindings(pid, grab, sessions):
     return bindings, adopted
 
 
+def _reconcile_changed(result):
+    return result.get("changed") or result.get("action") not in ("kept_reconcile", "ignored_stale_reconcile")
+
+
 def _reschedule_after_reconcile(
     grab: dict[str, Any], row: tuple[Any, ...], reconciled: Sequence[Mapping[str, Any]], now: float,
 ) -> None:
@@ -1319,16 +1329,20 @@ def _resolved_create_ids(grab, pending):
 
 def _save_reconciled_sample_in_tx(
     conn, pid, pstate, grab, now, *, changed, has_sample_identity, provider_id,
-    provider_epoch, snapshot_seq, sample_key, sample_seq, boot_id, observed_at,
+    provider_epoch, snapshot_seq, sample_key, sample_seq, boot_id, observed_at, persist=False,
 ):
     """心跳和列表回执完成对账后，有变更才落盘，否则只更新内存水位。"""
-    if changed or (has_sample_identity and provider_epoch > grab["provider_epoch"]):
+    if changed or persist or (has_sample_identity and provider_epoch > grab["provider_epoch"]):
         if has_sample_identity:
             _advance_sample_watermark_in_tx(
                 grab, pid=pid, provider_epoch=provider_epoch, snapshot_seq=snapshot_seq, sample_key=sample_key, sample_seq=sample_seq,
                 provider_id=provider_id, boot_id=boot_id, observed_at=observed_at, has_sample_identity=True,
             )
-        _save_grab_in_tx(conn, pid, pstate, grab, now)
+        if changed:
+            _save_grab_in_tx(conn, pid, pstate, grab, now)
+        else:
+            # 在途操作基线与去重回执必须持久化，但不改变队列和配置版本。
+            _write_provider_state_in_tx(conn, pid, dict(pstate, grab=grab))
     elif has_sample_identity:
         _update_mem_watermark(pid, provider_epoch=provider_epoch, snapshot_seq=snapshot_seq, observed_at=observed_at, sample_seq=sample_seq,
                               provider_id=provider_id, boot_id=boot_id)
@@ -1427,7 +1441,7 @@ def handle_provider_heartbeat(
                 from . import sync
                 exchange_changed = sync.exchange(conn, pid, grab, hb_rec, body, now, assignments, events, deferred=deferred, acknowledged=acknowledged)
                 rec_changed |= bool(exchange_changed)
-                rec_changed |= _merge_inflight_baselines(grab, hb_inflight, hb_rec)
+                baseline_changed = _merge_inflight_baselines(grab, hb_inflight, hb_rec)
                 for gt in grab["tasks"]:
                     if gt.get("status") == "needs_reconcile":
                         r_out = _reconcile_task_with_sessions_in_tx(
@@ -1446,7 +1460,7 @@ def handle_provider_heartbeat(
                             events=events,
                         )
                         reconciled_results.append(r_out)
-                        if r_out.get("changed") or r_out.get("action") not in ("kept_reconcile", "ignored_stale_reconcile"):
+                        if _reconcile_changed(r_out):
                             rec_changed = True
                 pending = body.get("pending_create_ids")
                 if isinstance(pending, list) and pending:
@@ -1459,7 +1473,7 @@ def handle_provider_heartbeat(
                     or any(card.get("state") == "releasing" for card in _gone))
                 _reschedule_after_reconcile(grab, row, reconciled_results, now)
                 _save_reconciled_sample_in_tx(
-                    conn, pid, pstate, grab, now, changed=sw_hb or sync_changed or rec_changed,
+                    conn, pid, pstate, grab, now, changed=sw_hb or sync_changed or rec_changed, persist=baseline_changed,
                     has_sample_identity=hb_has_id, provider_id=str(provider_id), provider_epoch=hb_rec["provider_epoch"], snapshot_seq=hb_snap_seq,
                     sample_key=hb_skey, sample_seq=hb_sseq, boot_id=hb_boot, observed_at=hb_obs,
                 )
@@ -1681,6 +1695,7 @@ def _handle_stop_ack(
     confirmed = bool(body.get("ok") and body.get("confirmed") is True)
     detail = str(body.get("error") or body.get("detail") or "").strip()
     notify_msg: tuple[str, str] | None = None
+    events: list[dict[str, Any]] = []
     out: dict[str, Any] = {"confirmed": confirmed, "session_name": sname, "host_id": hid or None}
 
     with DB.colab_write_tx("处理 Colab 池热卡两阶段停卡回执") as conn:
@@ -1717,6 +1732,7 @@ def _handle_stop_ack(
                     ):
                         out["ignored_instance_mismatch"] = True
                     else:
+                        stop_recovered(pid, cur_card, events)
                         card = _remove_warm_card(conn, grab, sname, now)
                         grab.get("adopted_sessions", {}).pop(sname, None)
                         _mark_session_stopped_in_tx(grab, sname, now, pid=pid, stop_base=_ack_provider_baseline(pid, grab, body))
@@ -1737,25 +1753,28 @@ def _handle_stop_ack(
             if isinstance(card, dict):
                 cur_stop_op = str(card.get("stop_op_id") or "").strip()
                 # 迟到的旧 stop 失败回执（与当前 stop_op_id 不符且未确认消失）直接忽略不污染重试节拍
-                if cur_stop_op and op_id and cur_stop_op != op_id:
+                if card.get("state") != "releasing" or not cur_stop_op or cur_stop_op != op_id:
                     out["ignored_stale_stop"] = True
                 else:
                     cnt = int(card.get("stop_fail_count") or 0) + 1
-                    delay = FG.backoff_with_jitter(cnt, base_s=GRAB_STOP_RETRY_BASE_S, cap_s=GRAB_STOP_RETRY_CAP_S, rng=rng)
+                    failures = cnt - int(card.get("stop_timeout_count") or 0)
+                    delay = FG.backoff_with_jitter(failures, base_s=GRAB_STOP_RETRY_BASE_S, cap_s=GRAB_STOP_RETRY_CAP_S, rng=rng)
                     card["stop_fail_count"] = cnt
                     card["next_stop_retry_at"] = round(now + delay, 3)
-                    card["last_stop_error"] = detail or "stop_unconfirmed"
+                    card["last_stop_error"] = CC.failure_summary(detail, command="stop") if detail else "停卡未确认"
                     out["retry_in_s"] = delay
                     out["stop_fail_count"] = cnt
-                    if cnt >= GRAB_STOP_ALERT_STREAK and not card.get("release_alerted"):
+                    if failures >= GRAB_STOP_ALERT_STREAK and not card.get("release_alerted"):
                         card["release_alerted"] = True
-                        notify_msg = (owner, notice("stop", count=cnt))
+                        notify_msg = (owner, notice("stop", count=failures))
         _record_processed_op(grab, op_id, "stop", out, ts)
         _save_grab_in_tx(conn, pid, pstate, grab, now)
 
     if manual:
         msg = "已停止未收编手工实例" if confirmed else "手工实例停卡未确认，请核对会话列表"
-        log_events([dict(kind="grab", host=pid, who=owner, msg=msg)], now)
+        events.append(dict(kind="grab", host=pid, who=owner, msg=msg))
+    if events:
+        log_events(events, now)
     flush_pool_side_effects(pid, t=now)
     if notify_msg is not None:
         _notify_colab_grab(notify_msg[0], notify_msg[1])
@@ -1875,12 +1894,12 @@ def _handle_usage_ack(
         if not has_usage:
             detail_empty: dict[str, Any] = {"ok": ok, "usage_saved": None}
             _record_processed_op(grab, op_id, "usage", detail_empty, ts)
-            _save_grab_in_tx(conn, pid, pstate, grab, now)
+            _write_provider_state_in_tx(conn, pid, dict(pstate, grab=grab))
             return detail_empty
         if eff_sampled is None and not matched:
             detail_unm: dict[str, Any] = {"ok": True, "usage_saved": False, "ignored_unmatched": True}
             _record_processed_op(grab, op_id, "usage", detail_unm, ts)
-            _save_grab_in_tx(conn, pid, pstate, grab, now)
+            _write_provider_state_in_tx(conn, pid, dict(pstate, grab=grab))
             return detail_unm
         cur_hwm_t = _pstate_balance_hwm_t(pstate)
         if eff_sampled is not None and cur_hwm_t is not None and eff_sampled <= cur_hwm_t:
@@ -1888,7 +1907,7 @@ def _handle_usage_ack(
                 "ok": True, "usage_saved": False, "stale_sample": True, "sampled_at": eff_sampled,
             }
             _record_processed_op(grab, op_id, "usage", detail_stale, ts)
-            _save_grab_in_tx(conn, pid, pstate, grab, now)
+            _write_provider_state_in_tx(conn, pid, dict(pstate, grab=grab))
             return detail_stale
 
     assert isinstance(raw_usage, Mapping)
@@ -1912,7 +1931,7 @@ def _handle_usage_ack(
                     detail["stale_sample"] = True
             if usage_saved is True or detail.get("stale_sample"):
                 _record_processed_op(grab, op_id, "usage", detail, ts)
-                _save_grab_in_tx(conn, pid, pstate, grab, now)
+                _write_provider_state_in_tx(conn, pid, dict(pstate, grab=grab))
     return detail
 
 
@@ -2003,7 +2022,7 @@ def handle_provider_ack(
                         sessions_ok, sessions, ambiguous=sessions_amb, grab=grab, inflight=pstat_cur.get("inflight_ops", []))[0]
                     _, sync_changed, _gone = _sync_warm_cards_from_sessions(
                         grab, sessions, now,
-                        pid=pid,
+                        pid=pid, events=events,
                         sessions_ok=sessions_ok,
                         sessions_ambiguous=sessions_amb, provider_epoch=ack_epoch,
                         sample_key=ack_sample_key,
@@ -2042,7 +2061,7 @@ def handle_provider_ack(
                         detail["resolved_create_ids"] = _resolved_create_ids(grab, [attempt_oid])
                     _record_processed_op(grab, op_id, "sessions", detail, ts)
                     _save_reconciled_sample_in_tx(
-                        conn, pid, pstate, grab, now, changed=bool(sw_ack or sync_changed or reconciled or op_id),
+                        conn, pid, pstate, grab, now, changed=sw_ack or sync_changed or any(map(_reconcile_changed, reconciled)), persist=bool(op_id),
                         has_sample_identity=ack_fresh, provider_id=str(provider_id), provider_epoch=ack_epoch, snapshot_seq=None,
                         sample_key=ack_sample_key, sample_seq=ack_sseq, boot_id=ack_boot, observed_at=ack_obs_at,
                     )

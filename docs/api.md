@@ -403,7 +403,9 @@ k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超
 - 每行含 `id/host_id/label/accel/state/card_deadline/is_virtual`，状态为 `running/idle/planned/ended`（`ended` 为已释放、当前不在线的历史实例）。虚槽的 `host_id` 为空串，未知截止时间为 `null`。拼卡任务共用一行。
 - 时间块含 `id/lane_id/kind/start_ts/end_ts/owner/project/job/accel/est_switch_ts/over_budget/is_mine/redacted`。展示历史 `done/failed`、在跑或停止中的 `running` 和排队前 60 条中已排入槽位的 `queued`。无明确估时时按调度器的占槽终点画块。有读取权限的管理员和提交者可看明细，其他成员看到的 `project/job` 为空串、`redacted=true`，换卡时刻与预算提示隐藏。
 
-- **总览 `colab_pools[]` 与 `GET /api/colab/pools/<pool>/host` 权限投影**：
+- **总览 `colab_pools[]` 与 `GET /api/colab/pools/<pool>/host` 权限投影**
+
+总览按可见池的业务、计费与供给状态刷新。同一健康状态下，仅心跳时间、采样序号变化可复用总览及 ETag，最新心跳见池详情。停卡重派沿用同一轮记录，只在首次进入和重试后确认停卡时记事件。
 
 | 范围 | 字段 | 类型与语义 |
 |---|---|---|
@@ -411,6 +413,8 @@ k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超
 | 池主与成员共有（`provider_info` / `provider`） | `guard_version`、`sessions_complete`、`online`、`reconciled`、`last_seen` | 旧供给端缺省或 `guard_version=0` 时前端提示升级，不虚报保护已启用；详情池主另含 `last_valid_heartbeat_at`、`last_reconciled_at`、`recovery_gen`、`control_gen`；`colab_cli`（本机 `google-colab-cli` 版本与升级状态）严格仅池主可见，非池主成员视角彻底剥离 |
 | 仅池主可见（`provider_info` / `provider`） | `unnamed_session_count`、`sessions_ambiguous`、`sessions_error`、`pending_ops` | 服务端按列表重算尚未收编的未命名会话数。身份无法核实时标记歧义，查询失败时提供脱敏短因。详情 `provider.pending_ops` 为 `{inflight, outbox, manual_stops}`（三项可能重叠，仅作整池解冻核对提示）。 |
 | 仅池主可见（池顶层） | `managed_unconfirmed`、`guarded_count`、`rescue_count`、`rescue_until`、`rescue_hard_until`、`supply_alert` | 按受管实例去重计数；两项截止为最早看板 Unix 秒或 `null`；`supply_alert` 取 `rescuing`/`release_unconfirmed`/`offline`/`stale`/`reconciling`/`null`；任一托管卡停卡失败或待确认满 60 秒时优先显示 `release_unconfirmed`；普通成员响应不含上述字段 |
+| 仅池主可见（详情 `provider`） | `failures` | 按操作列出本进程累计失败次数 `count` 和最后错误 `last_error`（异常类型及可选系统错误码）。最多保留最近失败的 128 个池，重启清空 |
+| 仅池主可见（`warm_cards[]`） | `last_stop_error` | 本轮最后一次停卡失败的脱敏短因。`stop_fail_count` 包含未收到回执的重派次数，`next_stop_retry_at` 为下次重派时间。无回执不计入通知阈值 |
 | 仅池主可见（`warm_cards[]`） | `guard_version`、`guard_state`、`result_state`、`drive_stage`、`guard_reason`、`rescue_started_at`、`rescue_until`、`rescue_hard_until` | 未知或缺少 `guard_version` 时不可展示为已启用离线看门狗保护；`drive_stage` 展示供给端同步阶段（`preparing`/`ready`/`running`/`pushing_ckpt`/`finalizing`/`pushing_out`/`confirmed`/`rescuing`/`expired`），普通成员响应一律剥离 |
 | 池主与成员共有（`warm_cards[]` 非池主脱敏摘要） | `state`、`rescuing`、`rescue_eta`、`delivery_unconfirmed`、`result_retained`、`disk_block` | 本地保留标记跨任务有效，磁盘余量不足为 `low`、无法核实为 `unknown`、正常为空。非池主仅见状态和截止秒，不含 `guard_reason`、他人任务名或控制按钮 |
 | 非池主可选（池顶层） | `supply_block` | 仅在池内存在抢救保护（`rescuing`）或释放待确认（`release_unconfirmed`）实例时向非池主返回脱敏阻塞标识，不含计数与敏感诊断，不计入侧栏红点 |

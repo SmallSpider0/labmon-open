@@ -137,7 +137,7 @@ def queue_new(
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (pid, project, nj, nr, par_val, stop, actor, now, now, gpu),
             )
-            DB.colab_bump_gen(conn)
+            DB.colab_bump_gen(conn, pool_id=pid)
 
     extra = f"（par={par_val}）" if par_val > 1 else ""
     if gpu:
@@ -403,7 +403,7 @@ def queue_add(
             ordered_ids[insert_idx:insert_idx] = new_ids
             _reindex_positions(conn, qid, ordered_ids)
             conn.execute("UPDATE colab_queues SET updated_at = ? WHERE queue_id = ?", (now, qid))
-            DB.colab_bump_gen(conn)
+            DB.colab_bump_gen(conn, pool_id=pid)
             total = len(ordered_ids)
 
     added = [it["name"] for it in parsed]
@@ -519,7 +519,7 @@ def queue_rm(
             rem_ids = [r["job_id"] for r in existing if r["name"] not in targets]
             _reindex_positions(conn, qid, rem_ids)
             conn.execute("UPDATE colab_queues SET updated_at = ? WHERE queue_id = ?", (now, qid))
-            DB.colab_bump_gen(conn)
+            DB.colab_bump_gen(conn, pool_id=pid)
         remaining = len(existing) - len(ordered_targets)
 
     cascaded = [n for n in ordered_targets if n not in clean_names]
@@ -724,7 +724,7 @@ def queue_move(
                     raise ColabPoolError(400, f"重排后将导致依赖成环或并行死锁：{cyc}")
                 _reindex_positions(conn, sqid, [r["job_id"] for r in reordered])
                 conn.execute("UPDATE colab_queues SET updated_at = ? WHERE queue_id = ?", (now, sqid))
-                DB.colab_bump_gen(conn)
+                DB.colab_bump_gen(conn, pool_id=src_pid)
                 dqroot = sqroot
             else:
                 dqid, dqroot, dpar = _get_queue_in_conn(conn, dst_pid, project, dst_nj)
@@ -764,7 +764,9 @@ def queue_move(
                 _reindex_positions(conn, dqid, [r["job_id"] for r in combined])
                 _reindex_positions(conn, sqid, [r["job_id"] for r in srows if r["name"] not in set(clean_names)])
                 conn.execute("UPDATE colab_queues SET updated_at = ? WHERE queue_id IN (?, ?)", (now, sqid, dqid))
-                DB.colab_bump_gen(conn)
+                if dst_pid != src_pid:
+                    DB.colab_bump_gen(conn, pool_id=dst_pid)
+                DB.colab_bump_gen(conn, pool_id=src_pid)
 
     msg = f"{actor} 将 {len(clean_names)} 条任务从 {src_pid}:{src_nj} 移至 {dst_pid}:{dst_nj}"
     if src_pid != dst_pid:
@@ -816,7 +818,7 @@ def queue_par(
             if cyc:
                 raise ColabPoolError(400, f"调整 par={par_val} 后将触发依赖死锁：{cyc}")
             conn.execute("UPDATE colab_queues SET par = ?, updated_at = ? WHERE queue_id = ?", (par_val, now, qid))
-            DB.colab_bump_gen(conn)
+            DB.colab_bump_gen(conn, pool_id=pid)
 
     msg = f"{actor} 将 {pid} 的 {nj} 并行数调整为 par={par_val}（原 par={old_par}）"
     log_events([{
@@ -965,7 +967,7 @@ def _prepare_card_stop_in_tx(
                 return lease_id, 0, card.get("state") == "releasing"
             if card.get("drive_stage") == "preparing" and card.get("state") == "start_pending":
                 from .sync import cancel_preparation
-                cancel_preparation(conn, card, now, stopped=True)
+                cancel_preparation(conn, target.pid, card, now, stopped=True)
                 if release:
                     card.update(release_after_cancel=True, release_reason="准备期间取消并释卡")
                 _save_grab_in_tx(conn, target.pid, pstate, grab, now)
@@ -1118,7 +1120,7 @@ def _finish_unbound_kill(target: _StopTarget, now: float, requeue: bool) -> str:
                 "WHERE job_id = ? AND status = 'stopping'",
                 (now, now, target.job_id),
             )
-        DB.colab_bump_gen(conn)
+        DB.colab_bump_gen(conn, pool_id=target.pid)
     return actual_status
 
 
@@ -1179,7 +1181,7 @@ def queue_kill(
                 conn, target, now, release, lease_id, has_live_agent, rel_events)
             if not reset_gen:
                 local_status = conn.execute("SELECT status FROM colab_jobs WHERE job_id=?", (target.job_id,)).fetchone()[0]
-        DB.colab_bump_gen(conn)
+        DB.colab_bump_gen(conn, pool_id=pid)
 
     if rel_events:
         log_events(rel_events, now)
@@ -1342,7 +1344,7 @@ def queue_retry(
                     [now, qid, *retried],
                 )
                 conn.execute("UPDATE colab_queues SET updated_at = ? WHERE queue_id = ?", (now, qid))
-                DB.colab_bump_gen(conn)
+                DB.colab_bump_gen(conn, pool_id=pid)
 
     msg = (
         f"{actor} 重跑了 {pid} 的 {nj} 中 {len(retried)} 条任务：{'、'.join(retried[:5])}"
@@ -1540,6 +1542,8 @@ def remove_project(pid: str) -> None:
         blk = _unfinished_block_in_conn(conn, pid, now)
         if blk:
             raise ColabPoolError(409, f"项目 {pid} 无法清理：{blk}")
+        affected = conn.execute("SELECT pool_id FROM colab_queues WHERE project=? UNION SELECT pool_id FROM colab_leases WHERE project=?", (pid, pid)).fetchall()
         conn.execute("DELETE FROM colab_leases WHERE project = ? AND state IN ('released', 'expired')", (pid,))
         conn.execute("DELETE FROM colab_queues WHERE project = ?", (pid,))
-        DB.colab_bump_gen(conn)
+        for pool_id, in affected:
+            DB.colab_bump_gen(conn, pool_id=pool_id)

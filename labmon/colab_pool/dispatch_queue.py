@@ -2,11 +2,34 @@
 from __future__ import annotations
 
 import threading
+from collections import OrderedDict
 from contextlib import contextmanager
+
+from ..state import state_dir
 
 
 _active = set()
 _lock = threading.Lock()
+_failures = OrderedDict()
+
+
+def failed(pid, action, exc):
+    """即使写库失败也能查询本进程的最后错误。异常原文可能含凭据，只取类型与系统错误码。"""
+    key = state_dir(), pid
+    reason = type(exc).__name__
+    if isinstance(exc, OSError) and exc.errno:
+        reason += f" ({exc.errno})"
+    with _lock:
+        rows = _failures.setdefault(key, {})
+        rows[action] = dict(count=rows.get(action, {}).get("count", 0) + 1, last_error=reason)
+        _failures.move_to_end(key)
+        if len(_failures) > 128:
+            _failures.popitem(last=False)
+
+
+def failures(pid):
+    with _lock:
+        return {k: dict(v) for k, v in _failures.get((state_dir(), pid), {}).items()}
 
 
 @contextmanager
@@ -45,9 +68,8 @@ def drain(pid, resets, starts, *, clock, flush, reset, start, sharing, status):
     flush(pid, t=clock())
     try:
         sharing.dispatch(pid, status, clock())
-    except OSError:
-        # 目录操作已登记原编号，下轮补投。
-        pass
+    except OSError as exc:
+        failed(pid, "sharing", exc)
     results = []
     seen = set()
     for op, items in (("reset", resets), ("start", starts)):
@@ -60,8 +82,8 @@ def drain(pid, resets, starts, *, clock, flush, reset, start, sharing, status):
             if op == "reset":
                 try:
                     reset(host_id=item["host_id"], t=clock(), **payload)
-                except Exception:  # 失败时保留原重置代次，交给下轮巡检。
-                    continue
+                except Exception as exc:  # 保留原重置代次，交给下轮巡检。
+                    failed(pid, "reset", exc)
             else:
                 results.append(start(pid, item, clock()))
     return results

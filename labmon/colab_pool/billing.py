@@ -663,6 +663,7 @@ def _replay_windows(conn, pid, cutoff, previous):
         # 原分录中变为零分摊的尝试也须重算累计金额。
         previous_aids = [r[0] for r in conn.execute("SELECT attempt_id FROM colab_cu_ledger"+where, key) if r[0]]
         conn.execute("DELETE FROM colab_cu_ledger"+where, key)
+        DB.colab_bump_gen(conn, pool_id=pid, kind="balance")
         _settle_cu_delta_in_tx(conn, pid, t0=lo, t1=hi, delta_cu=units/CU_UNIT_SCALE,
                                previous_aids=previous_aids, **sample)
 
@@ -866,6 +867,8 @@ def save_provider_state(
                 merged.pop("pending_inst_spans", None)
 
         synced_ps, _ = _sync_pstate_drive_views(merged, members)
+        if synced_ps == cur_ps and not balance_settled:
+            return synced_ps
         _write_provider_state_in_tx(conn, pid, synced_ps, updated_at=now)
 
         cache: dict[str, dict[str, Any]] = {}
@@ -883,7 +886,7 @@ def save_provider_state(
             )
         if balance_settled:
             _refresh_provisional_in_tx(conn, pid, req_t, cache=cache)
-        DB.colab_bump_gen(conn, kind="balance")
+        DB.colab_bump_gen(conn, pool_id=pid, kind="balance")
     if reset:
         log_events([{"kind": "pool", "host": pid, "msg": "Colab 余额按月重置，本次差额未计入消费"}], req_t)
     return synced_ps
@@ -981,7 +984,7 @@ def record_ended_instance(
 
         if changed:
             _write_provider_state_in_tx(conn, pid, cur_ps, updated_at=now)
-            DB.colab_bump_gen(conn, kind="balance")
+            DB.colab_bump_gen(conn, pool_id=pid, kind="balance")
 
 
 def _positive_finite_float(val: object) -> float | None:

@@ -17,7 +17,7 @@ from ..worker import pure as WP
 
 from . import drive_plan as DP
 from ..colab_vm_guard import DRIVE_KEYS
-from .card_lifecycle import START_FIELDS, card_eligibility, idle_projection, transition
+from .card_lifecycle import START_FIELDS, STOP_RETRY_FIELDS, card_eligibility, idle_projection, transition
 from .guard import (
     RESCUE_KEYS, _online_pool_agent_host, delivery_expired, enter_result_rescue,
     may_have_started, result_release_decision, release_permit,
@@ -321,7 +321,7 @@ def _expire_stale_leases_in_tx(conn: sqlite3.Connection, pool_id: str, now: floa
             (eff_rel, str(lid)),
         )
         _stop_lease_attempts(conn, lid, now, grab)
-    DB.colab_bump_gen(conn)
+    DB.colab_bump_gen(conn, pool_id=pool_id)
     return len(exp_rows)
 
 
@@ -528,7 +528,7 @@ def record_attempt_start(
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)",
                     (lid, pid, project, job_id, aid, host_id, instance_id, sub, now, now, expires_at, _json_dumps(meta)),
                 )
-            DB.colab_bump_gen(conn)
+            DB.colab_bump_gen(conn, pool_id=pid)
     return {"attempt_id": aid, "lease_id": lid, "job_id": job_id, "pool_id": pid, "host_id": host_id}
 
 
@@ -581,7 +581,7 @@ def _record_attempt_finish_in_tx(
             status = "killed"
         if worker and old_st == status and end_ts is not None and record_compute_end(conn, attempt_id, now, end_ts=end_ts, correction=True) is not None:
             _reconcile_attempt_cu_in_tx(conn, attempt_id, now=now)
-            DB.colab_bump_gen(conn)
+            DB.colab_bump_gen(conn, pool_id=arow[1])
         return dict(attempt_id=attempt_id, job_id=arow[0], status=old_st, rc=arow[5], already_finished=True)
     if correcting:
         meta.pop("inferred_source")
@@ -644,7 +644,7 @@ def _record_attempt_finish_in_tx(
                     (job_st, rc, cutoff, log_text, last_line, last_line, now, artifact_dir, now, job_id, attempt_id),
                 )
     cu_rec = _reconcile_attempt_cu_in_tx(conn, attempt_id, now=now)
-    DB.colab_bump_gen(conn)
+    DB.colab_bump_gen(conn, pool_id=arow[1])
     return {
         "attempt_id": attempt_id, "job_id": job_id, "status": status,
         "job_status": final_job_st or status, "rc": rc, "already_finished": False,
@@ -739,7 +739,6 @@ def record_stage(conn, card, now):
             if not reason or reason == "result_unconfirmed":
                 reason = old.get("error_code") or "result_unconfirmed"
             meta["drive_result"]["error_code"] = reason
-        DB.colab_bump_gen(conn)
         return True
 
     _update_attempt_meta_in_tx(conn, card["attempt_id"], merge)
@@ -828,12 +827,14 @@ def settle_stopped_in_tx(conn, host_id, instance_id, now, *, strict_read=True, r
             log_t, last_l = _extract_ephemeral_job_log(ep_any_jobs_by_aid.get(aid))
             _record_attempt_finish_in_tx(conn, aid, status="killed", rc=143, log_text=log_t,
                                          last_line=last_l, now=now, inferred="instance_stopped")
+    affected = conn.execute("SELECT DISTINCT pool_id FROM colab_leases WHERE state IN ('releasing','active') AND " + scope, params).fetchall()
     cur = conn.execute("UPDATE colab_leases SET state='released', released_at=COALESCE(released_at, ?) "
                        "WHERE state IN ('releasing','active') AND " + scope, (now, *params))
     for aid, _, _, _ in rows:
         _set_attempt_kill_stage_in_tx(conn, aid, "released", now=now, require_stop_intent=True)
     if cur.rowcount > 0:
-        DB.colab_bump_gen(conn)
+        for pid, in affected:
+            DB.colab_bump_gen(conn, pool_id=pid)
     return finished
 
 
@@ -872,7 +873,7 @@ def acquire_lease(
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)",
                 (lid, pid, project, job_id, attempt_id, host_id, instance_id, eff_holder, now, now, expires_at, _json_dumps(meta)),
             )
-            DB.colab_bump_gen(conn)
+            DB.colab_bump_gen(conn, pool_id=pid)
     return {"lease_id": lid, "pool_id": pid, "project": project, "host_id": host_id, "state": "active"}
 
 
@@ -906,7 +907,8 @@ def release_lease(lease_id: str, *, state: str = "released", t: float | None = N
             if cur.rowcount > 0 and aid:
                 _stop_lease_attempts(conn, lease_id, now)
         if cur.rowcount > 0:
-            DB.colab_bump_gen(conn)
+            lease_pool, = conn.execute("SELECT pool_id FROM colab_leases WHERE lease_id=?", (lease_id,)).fetchone()
+            DB.colab_bump_gen(conn, pool_id=lease_pool)
             return True
     return False
 
@@ -1114,7 +1116,7 @@ def save_before_stop(pid: str, hid: str, iid: str | None, aid: str, now: float) 
     if tail:
         with DB.colab_write_tx("保留 Colab 停单前尾日志") as conn:
             if _save_tail_in_tx(conn, aid, tail, tail.splitlines()[-1][:500], now):
-                DB.colab_bump_gen(conn)
+                DB.colab_bump_gen(conn, pool_id=pid)
 
 
 def _save_tail_in_tx(conn: sqlite3.Connection, aid: str, text: str, last: str | None, now: float) -> int:
@@ -1142,11 +1144,12 @@ def _update_attempt_meta_in_tx(
     """在当前写事务内基于最新 meta_json 原子合并更新，避免旧快照覆盖中间写入字段（Lost Update）。"""
     if not attempt_id:
         return None
-    row = conn.execute("SELECT meta_json FROM colab_attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()
+    row = conn.execute("SELECT meta_json,pool_id FROM colab_attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()
     if row is None:
         return None
     am = _json_loads_dict(row[0])
     if mutator(am):
+        DB.colab_bump_gen(conn, pool_id=row[1])
         conn.execute("UPDATE colab_attempts SET meta_json = ? WHERE attempt_id = ?", (_json_dumps(am), attempt_id))
     return am
 
@@ -1693,6 +1696,13 @@ def _occupied_pool_slots_in_conn(
     return len(lease_hosts) + inflight_grab_n + extra_card_n
 
 
+def stop_recovered(pid, card, events):
+    """回执和可信列表均可确认消失。只有重试过的本轮停卡需要恢复事件。"""
+    if card.get("state") == "releasing" and card.get("stop_fail_count"):
+        events.append(dict(kind="grab", host=pid, who=colab_pool_owner(pid),
+                           msg=f"Colab 池 {pid} 会话 {card.get('session_name')} 重试后已确认停卡"))
+
+
 def _enter_releasing_in_tx(
     pid: str,
     owner: str,
@@ -1726,7 +1736,16 @@ def _enter_releasing_in_tx(
         # 仅新一轮自然空闲停止有未领取证明。重派继承整轮的已投递或未知状态。
         if card.get("state") == "warm_idle":
             card["stop_delivered"] = False
+    retry = card.get("state") == "releasing"
     prev_stop_op = str(card.get("stop_op_id") or "").strip() or None
+    if not retry:
+        for key in STOP_RETRY_FIELDS:
+            card.pop(key, None)
+    elif prev_stop_op and prev_stop_op not in grab["processed_ops"]:
+        # 已有失败回执的操作在回执处计数。无回执的操作只在被替换时计一次。
+        card["stop_fail_count"] = int(card.get("stop_fail_count") or 0) + 1
+        card["stop_timeout_count"] = int(card.get("stop_timeout_count") or 0) + 1
+        card["last_stop_error"] = "停卡回执超时"
     stop_op = f"stop-{secrets.token_hex(6)}"
     rel_ts = round(float(now), 6)
     eff_rel_base = _merge_provider_baseline(
@@ -1773,10 +1792,7 @@ def _enter_releasing_in_tx(
         now,
         cancel_op_id=prev_stop_op,
     )
-    events.append({
-        "kind": "grab",
-        "host": str(card.get("host_id") or pid),
-        "who": owner,
-        "msg": f"Colab 池 {pid} 对托管会话 {sname} 发起停卡：{reason}",
-    })
+    if not retry:
+        events.append(dict(kind="grab", host=str(card.get("host_id") or pid), who=owner,
+                           msg=f"Colab 池 {pid} 对托管会话 {sname} 发起停卡：{reason}"))
     return stop_op

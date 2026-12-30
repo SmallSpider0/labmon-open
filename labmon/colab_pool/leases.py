@@ -701,7 +701,7 @@ def _sync_ephemeral_running_logs(
             continue
         updated += _save_tail_in_tx(conn, aid_s, new_log, new_last, now)
     if updated:
-        DB.colab_bump_gen(conn)
+        DB.colab_bump_gen(conn, pool_id=pid)
     return updated
 
 
@@ -883,8 +883,8 @@ def _dispatch_finished(pid, hid, iid, now, grab, matched_done_aids):
                     attempt_id=c["reset_attempt_id"], gen=c.get("reset_gen") or c.get("lease_gen"),
                     release=reset_requests_release(c),
                     reason="任务结束，重置热卡准备复用", who="scheduler")
-            except Exception:  # noqa: BLE001 — 由巡检按当前代次重派
-                pass
+            except Exception as exc:  # noqa: BLE001 — 由巡检按当前代次重派
+                dispatch_queue.failed(pid, "reset", exc)
 
 
 def _reconcile_ephemeral_terminal_jobs(pid, hid, iid, rec, now):
@@ -1913,7 +1913,7 @@ def _reserve_online_warm_card_reuse_in_tx(
     DP.reserve(card, plan, now, hot=True, conn=conn, pid=pid)
     if context:
         context.bound(grab, jid, hid, res_cu)
-    DB.colab_bump_gen(conn)
+    DB.colab_bump_gen(conn, pool_id=pid)
     return {
         "bound": True,
         "warm_reuse": True,
@@ -2190,7 +2190,8 @@ def _dispatch_reserved_pool_lease_start(
                 from .. import link as LK
                 ack = LK.link_for(cast(dict, eh)).op("pool_lease_start", payload)
         except Exception as exc:  # noqa: BLE001
-            ack = {"ok": False, "rc": 255, "error": str(exc)}
+            dispatch_queue.failed(pid, "start", exc)
+            ack = {"ok": False, "rc": 255}
 
         start = _StartIdentity(pid, hid, iid, lid, aid, jid, lease_gen, request_id)
         if isinstance(ack, Mapping) and ack.get("ok"):

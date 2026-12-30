@@ -191,7 +191,7 @@ def run(pool_id, body, *, who=None, provider_id=None):
                 WHERE pool_id=? AND state IN ('copying','finalizing') AND updated_at<?""",
                 (ERRORS["uncertain"], pid, now-_BUSY))
             if expired.rowcount:
-                DB.colab_bump_gen(conn)
+                DB.colab_bump_gen(conn, pool_id=pid)
         cur = conn.execute("SELECT * FROM colab_public_submissions WHERE pool_id=? AND user=? AND resource=?", key)
         raw = cur.fetchone()
         row = dict(zip((c[0] for c in cur.description), raw)) if raw else None
@@ -215,5 +215,5 @@ def run(pool_id, body, *, who=None, provider_id=None):
         else:
             out = _finish(conn, key, row, mode, publisher, body, now)
         if action != "prepare":
-            DB.colab_bump_gen(conn)
+            DB.colab_bump_gen(conn, pool_id=pid)
         return dict(ok=True, **out)

@@ -42,7 +42,7 @@ def _owner_binding(conn, pid, fid, now):
     conn.execute("""INSERT INTO colab_drive_shares(pool_id,user,binding_id,generation,state,updated_at,folder_id,web_view_link)
                     VALUES(?,?,?,?,'shared',?,?,?)""",
                  (pid, owner, secrets.token_hex(16), row["generation"] + 1 if row else 1, now, fid, link))
-    DB.colab_bump_gen(conn)
+    DB.colab_bump_gen(conn, pool_id=pid)
 
 
 def _assignment_plan(conn, pid, card, stage):
@@ -338,7 +338,7 @@ def exchange(conn, pid, grab, hb, body, now, jobs, events=None, *, deferred=None
     return changed
 
 
-def cancel_preparation(conn, card, now, *, stopped=False, vm=None):
+def cancel_preparation(conn, pid, card, now, *, stopped=False, vm=None):
     """尚未投递启动。结束本次预约，恢复物理实例原代次，不向上一单发 reset。"""
     from .attempts import _record_attempt_finish_in_tx
     msg = "启动前已取消" if stopped else "输入准备失败或超时，请检查授权、目录绑定与项目包"
@@ -358,7 +358,7 @@ def cancel_preparation(conn, card, now, *, stopped=False, vm=None):
         rollback_prepare(card, vm=vm)
         if vm is not None:
             remove_cleaned_slot(vm, card)
-            DB.colab_bump_gen(conn)
+            DB.colab_bump_gen(conn, pool_id=pid)
             return
     else:
         conn.execute("UPDATE colab_leases SET state='released', released_at=? WHERE lease_id=? AND state='active'",
@@ -374,7 +374,7 @@ def cancel_preparation(conn, card, now, *, stopped=False, vm=None):
         card["state"] = "warm_idle"
     card.update(job_id=None, attempt_id=None, idle_since=now, result_state="not_required",
                 last_launch_error=msg, warm_agent_ready=hot)
-    DB.colab_bump_gen(conn)
+    DB.colab_bump_gen(conn, pool_id=pid)
 
 
 def inspect_delivery(conn, pid, card, now, *, vm=None):
@@ -382,7 +382,7 @@ def inspect_delivery(conn, pid, card, now, *, vm=None):
         return False
     if card.get("drive_stage") == "preparing":
         if card.get("prepare_failed") or not _assignment(conn, pid, card, DP.bindings(conn, pid), now):
-            cancel_preparation(conn, card, now, vm=vm)
+            cancel_preparation(conn, pid, card, now, vm=vm)
             return True
     elif now >= delivery_deadline(card) and card.get("drive_stage") not in ("expired", "confirmed"):
         card["delivery_until"] = delivery_deadline(card)

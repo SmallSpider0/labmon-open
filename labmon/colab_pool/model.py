@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Iterable, Sequence, cast
 
 from .. import fleetgrab as FG
+from . import dispatch_queue
 from .grab_history import split_history
 from .grab_policy import web_inflight_block
 from .. import store as DB
@@ -103,7 +104,8 @@ def _persisted_provider_watermark(pid: str | None) -> dict[str, Any]:
     try:
         from .. import agent as AG
         st = AG.provider_status(pid)
-    except Exception:  # noqa: BLE001 — 严格读盘由上层入口把关，辅助水印读失败回退空
+    except Exception as exc:  # noqa: BLE001 — 辅助水印读取不阻断调度
+        dispatch_queue.failed(pid, "watermark", exc)
         return {}
     raw_obs = st.get("observed_at")
     obs = float(raw_obs) if isinstance(raw_obs, (int, float)) and not isinstance(raw_obs, bool) and float(raw_obs) > 0 else 0.0
@@ -1975,7 +1977,7 @@ def _save_grab_in_tx(conn: sqlite3.Connection, pid: str, pstate: dict[str, Any],
     release_refs(conn, pid, grab, now)
     pstate["grab"] = grab
     _write_provider_state_in_tx(conn, pid, pstate, updated_at=now)
-    DB.colab_bump_gen(conn)
+    DB.colab_bump_gen(conn, pool_id=pid)
 
 
 def _new_managed_session_name(owner: str) -> str:
@@ -1989,8 +1991,7 @@ def _new_host_id_for_session(session_name: str) -> str:
     return slug
 
 
-def _notify_colab_grab(owner: str, msg: str, *, budget: bool = False) -> None:
-    """抢卡和预算通知共用单账号发送入口，保留双语词条。"""
+def _notify_colab_grab(owner: str, msg: str, *, budget: bool = False, pool_id: str | None = None) -> None:
     if not owner:
         return
     try:
@@ -1999,8 +2000,8 @@ def _notify_colab_grab(owner: str, msg: str, *, budget: bool = False) -> None:
             SV.notify([msg], to=[owner], cat="project_alert")
         else:
             SV.notify([msg], to=[owner], cat="host_lease")
-    except Exception:  # noqa: BLE001 — 通知失败绝不阻断状态机
-        pass
+    except Exception as exc:  # noqa: BLE001 — 通知失败绝不阻断状态机
+        dispatch_queue.failed(pool_id or colab_pool_id(owner), "notify", exc)
 
 
 _launching_job_ids = DB.launching_job_ids
