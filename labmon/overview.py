@@ -3160,6 +3160,11 @@ def occ_meta(host: dict, rows: list) -> dict:
     return meta
 
 
+def _occ_lock(job: dict) -> dict:
+    """短窗回填需保留整机独占，尤其是没有卡号的纯 CPU 任务。"""
+    return {"excl": "host"} if job.get("excl") == "host" else {}
+
+
 def _occ_source(row: dict, project: str | None) -> dict:
     return {"root": row.get("root"), "queue": row.get("queue")} if project is not None else {}
 
@@ -3254,7 +3259,7 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
                 t0 = stamp or worker_now
             t1, marks = _occ_run_end(j, planned.get(key, {}), t0, worker_now)
             rows.append({"p": j.get("project"), "n": j["name"], "lane": names.get((h["id"], j.get("root"), j.get("queue"))),
-                         "t0": t0 - skew, "t1": t1 - skew, "g": g, "st": "run", **marks, **stale, **_occ_source(j, project)})
+                         "t0": t0 - skew, "t1": t1 - skew, "g": g, "st": "run", **marks, **stale, **_occ_lock(j), **_occ_source(j, project)})
         for ln in plan_lanes:
             if ln.get("project") == skip or (project is not None and ln.get("project") != project):
                 continue
@@ -3285,7 +3290,7 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
                 elif not isinstance(end, (int, float)):
                     continue
                 rows.append({"p": ln.get("project"), "n": j["name"], "lane": lab, "t0": j["t0"] - offset, "t1": end - offset, "g": g, "st": "run" if j.get("run") else "plan",
-                             **marks, **_occ_source(ln, project), **({"after": j["after"]} if not project and j.get("after") else {}),
+                             **marks, **_occ_lock(j), **_occ_source(ln, project), **({"after": j["after"]} if not project and j.get("after") else {}),
                              **({"wait": j["wait"]} if not project and not j.get("run") and isinstance(j.get("wait"), list) and j["wait"] else {})})
         if rows or project is None:
             out[h["id"]] = rows
@@ -3311,7 +3316,7 @@ def _pool_occupancy(out, hosts, pools, names, include_cpu):
                            and len(set(g)) == len(g))
             placed = hid in cards and (cpu or valid_cards)
             row = {"p": p, "n": n, "lane": names.get((slot, v["root"], v["queue"])),
-                   "t0": v["t0"], "t1": v["t1"], "g": g if placed else [], "st": "plan", "pool_plan": True, **_occ_est(v)}
+                   "t0": v["t0"], "t1": v["t1"], "g": g if placed else [], "st": "plan", "pool_plan": True, **_occ_lock(v), **_occ_est(v)}
             if isinstance(v.get("wait"), list) and v["wait"]:
                 row["wait"] = v["wait"]
             if not placed and count is not None:

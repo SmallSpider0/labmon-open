@@ -304,6 +304,28 @@ class PlanContinuityTest(SmallTest):
                 self.assertFalse(overview.current_occ(again)["occ"]["node-b"])
             self.assertFalse(self.timeline(self.entries, T + 91, again)["occ"]["node-b"])
 
+    def test_host_exclusive_carry_in_both_directions(self):
+        for old_host, live_host, end, blocked in (
+            (False, True, 400, True), (True, False, 200, True),
+            (False, True, 120, False), (True, False, 120, False),
+            (False, False, 400, False),
+        ):
+            with self.subTest(old_host=old_host, live_host=live_host, end=end):
+                a = entry("node-a", 1, [], fc=False)
+                b = entry("node-b", 2, [("first", 120), ("second", 240)])
+                if old_host:
+                    b["status"]["plan"]["lanes"][0]["jobs"][0].update(gpus=[], ngpu=0, excl="host")
+                old = json.loads(json.dumps(self.timeline([a, b], T, {})))
+                self.assertEqual([r["n"] for r in old["occ"]["node-b"]], ["first", "second"])
+                live = dict(name="live", project="other", t0=T + 1, t1=T + end,
+                            gpus=[0] if old_host else [], excl="host" if live_host else None)
+                self.entries[1]["status"]["running"] = [live]
+                gap = self.timeline(self.entries, T + 10, old)
+                rows = gap["occ"]["node-b"]
+                self.assertEqual([r["n"] for r in rows if r["st"] == "run"], ["live"])
+                self.assertEqual([r["n"] for r in rows if r["st"] == "plan"],
+                                 [] if blocked else ["first", "second"])
+
     def test_cold_budget_keeps_reason_through_projection(self):
         for e in self.entries:
             h = e["id"]

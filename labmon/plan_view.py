@@ -320,7 +320,7 @@ def _same_plan_member(host: dict, prev: dict, same_storage: Callable[[dict, dict
 
 
 def _carry_plan(group: dict, occ: dict, prior: dict, pending: set, now: float, since: float) -> bool:
-    """只取仍有待办证据的旧行。新事实跨机去重，新增占卡与旧排期冲突时整版撤下。"""
+    """只取仍有待办证据的旧行。新事实跨机去重，新增占用与旧排期冲突时整版撤下。"""
     for h, host in group.items():
         st = host["status"]
         if any(not j.get("run") for ln in (st.get("plan") or {}).get("lanes") or () for j in ln.get("jobs") or ()):
@@ -334,18 +334,21 @@ def _carry_plan(group: dict, occ: dict, prior: dict, pending: set, now: float, s
     plans = {}
     for h in group:
         runs = {(r["p"], r["n"]): r for r in prior.get(h, ()) if r["st"] == "run"}
-        occupied: dict = {}
+        intervals = []
         for r in occ[h]:
             if r["st"] == "run":
                 before = runs.get((r["p"], r["n"]))
-                if before and before["g"] == r["g"] and before["t1"] >= r["t1"]:
+                if (before and before["g"] == r["g"] and before["t1"] >= r["t1"]
+                        and before.get("excl") == r.get("excl")):
                     continue
-                for i in r["g"]:
-                    occupied[i] = max(occupied.get(i, 0), r["t1"])
+                # 回填沿用新增占卡即避让的规则，不改变正常投影的共享卡语义。
+                intervals.append((r["t0"], r["t1"], h, r["g"], "run", r.get("excl") or "gpu"))
         plans[h] = [r for r in prior.get(h, ()) if r["st"] == "plan" and (r["p"], r["n"]) in pending
                     and r["t1"] > max(now, r["t0"])]
-        if any(occupied.get(i, 0) > r["t0"] for r in plans[h] for i in r["g"]):
-            return False
+        if intervals and plans[h]:
+            intervals.extend((r["t0"], r["t1"], h, r["g"], "plan", r.get("excl")) for r in plans[h])
+            if protocol.interval_conflict(intervals, cross_only=True):
+                return False
     for h, rows in plans.items():
         occ[h].extend(rows)
     return any(plans.values())
