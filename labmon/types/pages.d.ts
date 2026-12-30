@@ -70,7 +70,6 @@ declare global {
     error: {full: any; fullGen: any; fullDays: number; plan: any; planGen: any};
     person_colors: Readonly<Record<string, string>> | null;
     rowCache: Map<string, any>;
-    poolRowCache: Map<string, any>;
     hostIndexCache: Map<string, any>;
     tlCache: TlCache;
     entryRev: number;

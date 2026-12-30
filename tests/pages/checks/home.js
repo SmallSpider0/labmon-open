@@ -796,12 +796,13 @@ module.exports = function register(ctx) {
       {key: "p:beta", label: "Beta 池", pool: true, ids: ["srv-b1"]},
       {key: "", label: "其他主机", pool: false, ids: ["srv-u1"]},
     ]), `groupHostsByPool 输出顺序错误：${JSON.stringify(grps)}`);
-    // 2. 总览时间线「全部」视图行顺序：池 A 主机 → Alpha 池待领 → 池 B 主机 → Beta 池待领 → 未入池主机
+    // 2. 总览时间线「全部」视图行顺序：池 A 主机 → 池 B 主机 → 未入池主机（不再渲染「池待领」单独行，#2190）
     const tl = el(C, "tlbox").innerHTML;
-    const markers = ["srv-a1 卡 0", "srv-a2 卡 0", "Alpha 池 池待领", "srv-b1 卡 0", "Beta 池 池待领", "srv-u1 卡 0"];
+    const markers = ["srv-a1 卡 0", "srv-a2 卡 0", "srv-b1 卡 0", "srv-u1 卡 0"];
     const pos = markers.map(m => tl.indexOf(m));
     ok(pos.every(i => i >= 0) && pos.every((i, idx) => idx === 0 || i > pos[idx - 1]),
       `总览时间线「全部」视图渲染顺序错误：${JSON.stringify(markers.map((m, idx) => [m, pos[idx]]))}`);
+    ok(!tl.includes("池待领") && !tl.includes("pool-wait"), "总览时间线不应再渲染池待领单独行");
     // 3. 池筛选按钮顺序与总览/主机页分组头顺序一致
     const ctl = el(C, "tlctl").innerHTML;
     const btnPos = ['data-tlpool=""', 'data-tlpool="alpha"', 'data-tlpool="beta"', 'data-tlpool="__other__"'].map(m => ctl.indexOf(m));
@@ -3909,12 +3910,10 @@ module.exports = function register(ctx) {
     page(A, "#/");
     const info = run(A, `(() => {
       const r = occRows(occOf("srv-a"), "srv-a");
-      const pr = occPoolRows([{p: "proj-a", n: "pw_1", t0: D.generated + 600, t1: D.generated + 1800, g: [], st: "plan", pool_plan: true}], "pool-x");
-      return {card0: r.card(0).xs[0], cpu0: r.cpu[0], pool0: pr.xs[0]};
+      return {card0: r.card(0).xs[0], cpu0: r.cpu[0]};
     })()`);
     ok(info.card0.source === "occ" && info.card0.host === "srv-a" && info.card0.estKind === "overrun" && info.card0.estimatedEnd === D0.generated + 1800 && info.card0.actualEnd === null, `卡行任务应为规范 TimelineTask：${JSON.stringify(info.card0)}`);
     ok(info.cpu0.source === "occ" && info.cpu0.host === "srv-a" && info.cpu0.estKind === "rough" && info.cpu0.key.startsWith("cpu:srv-a\0"), `CPU 行任务应含稳定行键：${JSON.stringify(info.cpu0)}`);
-    ok(info.pool0.source === "occ" && info.pool0.state === "pool_plan" && info.pool0.plannedStart === D0.generated + 600 && info.pool0.plannedEnd === D0.generated + 1800, `池待领行应为规范 TimelineTask：${JSON.stringify(info.pool0)}`);
     const tl = el(A, "tlbox").innerHTML;
     clean(tl, "总览 P2.1 时间线");
     has(tl, 'data-est-kind="overrun"', "overrun 渲染应无回归");
@@ -4133,7 +4132,8 @@ module.exports = function register(ctx) {
     S.occ = {
       "srv-a": [
         {p: "proj-a", n: "near_run", lane: "l1", t0: now - 600, t1: now + 300, g: [0], st: "run"},
-        {p: "proj-a", n: "", lane: null, t0: nearEnd, t1: now + 6 * H, g: [], st: "far", count: 9},
+        {p: "proj-a", n: "", lane: null, t0: nearEnd, t1: now + 6 * H, g: [], st: "far", count: 12},
+        {p: "proj-b", n: "", lane: null, t0: nearEnd, t1: now + 6 * H, g: [], st: "far", count: 8},
         {p: null, n: "他人占用", lane: null, t0: now + 6 * H, t1: now + 12 * H, g: [], st: "far", count: 14, other: true, person: null, scope: "component"},
       ],
       "pool:a100": [
@@ -4203,9 +4203,10 @@ module.exports = function register(ctx) {
         allSpanH: Math.round((tlRange().t1 - tlRange().t0) / 3600),
       };
     })()`);
-    ok(stCheck.cpuLen === 0 && stCheck.farLen === 2, `物理机 st=far 须落专属远景行且绝不污染 CPU 行：${JSON.stringify(stCheck)}`);
+    ok(stCheck.cpuLen === 0 && stCheck.farLen === 3, `物理机 st=far 须落专属远景行且绝不污染 CPU 行：${JSON.stringify(stCheck)}`);
     ok(!stCheck.histHasFar && stCheck.poolFarCount === 4, `流式加载的 st=far 须合并进 forecast 且不得误入 history 层：${JSON.stringify(stCheck)}`);
     const svgFar = el(CA, "tlbox").innerHTML;
+    ok(!svgFar.includes("池待领") && !svgFar.includes("pool-wait"), "总览时间轴不再渲染池待领单独行，但后端池远景数据与总 ETA 完整保留");
     const tipFar = tips(svgFar);
     const ctlFar = el(CA, "tlctl").innerHTML;
     has(svgFar, 'data-tl-far="1"', "时间轴应渲染后端远景聚合块");
@@ -4239,6 +4240,8 @@ module.exports = function register(ctx) {
     SU.occ = {
       "srv-a": [
         {p: "proj-a", n: "my_run", lane: "l1", t0: now - 300, t1: now + 600, g: [0], st: "run"},
+        {p: "proj-a", n: "", lane: null, t0: now + 6 * H, t1: now + 20 * H, g: [], st: "far", count: 5},
+        {p: null, n: "他人占用", lane: null, t0: now + 24 * H, t1: now + 60 * H, g: [], st: "far", count: 7, other: true, person: "Bob"},
       ],
       "pool:a100": [
         {p: "proj-a", n: "", lane: null, t0: now + 6 * H, t1: now + 20 * H, g: [], st: "far", count: 5, pool_plan: true},
@@ -4255,6 +4258,7 @@ module.exports = function register(ctx) {
     ok(!uView.includes(`剩 ${dur60}`), "普通用户顶部绝不能显示他人 60h 排期");
     has(tips(uSvg), "Bob：7 项", "普通用户时间轴他人远景块应按可见成员名展示计数");
     ok(!uSvg.includes("proj-b"), "普通用户时间轴绝不泄露他人项目名");
+    ok(!uSvg.includes("池待领") && !uSvg.includes("pool-wait"), "普通用户时间轴同样不渲染池待领单独行");
 
     // 4) R2 回归：同一 6h 桶内不同项目因 ETA 不同裁出重叠区间且无近景任务时，须分到不同非负轨道、不同 y 坐标，互不覆盖
     const SO = clone(S);
@@ -4262,18 +4266,17 @@ module.exports = function register(ctx) {
     delete SO.occ_plan_until;
     SO.occ_plan_more = false;
     SO.occ = {
-      "srv-a": [],
-      "pool:a100": [
-        {p: "proj-a", n: "", lane: null, t0: nearEnd, t1: now + 3 * H, g: [], st: "far", count: 4, pool_plan: true},
-        {p: "proj-b", n: "", lane: null, t0: nearEnd, t1: now + 5 * H, g: [], st: "far", count: 6, pool_plan: true},
+      "srv-a": [
+        {p: "proj-a", n: "", lane: null, t0: nearEnd, t1: now + 3 * H, g: [], st: "far", count: 4},
+        {p: "proj-b", n: "", lane: null, t0: nearEnd, t1: now + 5 * H, g: [], st: "far", count: 6},
       ],
     };
     const COv = accCtx(SO, ADMIN_ME, "#/");
     page(COv, "#/");
     run(COv, `TL.cfg.set("tl", "day"); TL.v = null; drawTimeline();`);
     const ovInfo = run(COv, `(() => {
-      const pe = occPoolRows(occOf("pool:a100"), "a100");
-      const view = occGetFarView(pe.entry, D.generated, OCC_OTHER_LAY, "other", tlFarEnvKey(D.generated));
+      const oc = occRows(occOf("srv-a"), "srv-a");
+      const view = occGetFarView(oc.farEntry, D.generated, OCC_OTHER_LAY, "other", tlFarEnvKey(D.generated));
       const svg = document.getElementById("tlbox").innerHTML;
       const ys = [...svg.matchAll(/<g class="[^"]*tl-far-backend[^"]*"[^>]*><rect[^>]* y="([^"]+)"/g)].map(m => m[1]);
       return {tracks: view.aggs.map(a => a.track), layN: view.lay.n, ys};
@@ -4282,23 +4285,23 @@ module.exports = function register(ctx) {
       && ovInfo.ys.length === 2 && ovInfo.ys[0] !== ovInfo.ys[1],
     `重叠后端远景聚合桶须分配不同非负轨道与独立 y 坐标防覆盖：${JSON.stringify(ovInfo)}`);
 
-    // 5) #2188：增强远景聚合条可见度样式（底色/虚线/斜纹/标签类/图例）、近景不误裁首个远景桶、首屏 lite 自动预取远景分段与 month 模式 needPlanH
+    // 5) #2188/#2190：增强远景聚合条可见度样式（底色/虚线/斜纹/标签类/图例）、近景不误裁首个物理机远景桶与 month 模式 needPlanH
     has(svgDay, 'class="tl-far-bg"', "远景聚合条底板应带 tl-far-bg 类以适配深浅双主题不透明度变量");
     has(svgDay, 'tl-far-multi', "多项目与分量匿名远景块应带 tl-far-multi 类");
     has(svgDay, 'class="tl-far-txt"', "远景聚合条文字标签应带 tl-far-txt 类以应用加粗与护边样式");
     has(svgDay, 'stroke-width="1.25"', "远景聚合条虚线边框宽度应提升至 1.25");
     has(el(CA, "tlkey").innerHTML, 'url(#hatch-far)', "图例中的远景聚合样例应同步叠加斜纹图案");
-    // 物理机近景有 18 条 1-2h 任务、池远景仅 1 条 [2h, 6h] 桶：首屏 near 不得被 90% 长尾规则把首个远景桶截出右界
+    // 物理机近景有 18 条 1-2h 任务、物理机远景仅 1 条 [2h, 6h] 桶：首屏 near 不得被 90% 长尾规则把首个远景桶截出右界
     const SN = clone(S);
     delete SN.occ_days;
     delete SN.occ_plan_until;
     SN.occ_plan_more = false;
     SN.occ = {
-      "srv-a": Array.from({length: 18}, (_, i) => ({
-        p: "proj-a", n: `short_${i}`, lane: `l${i % 4}`, t0: now + i * 180, t1: now + 3600 + (i % 4) * 900, g: [i % 2], st: "plan",
-      })),
-      "pool:a100": [
-        {p: "proj-a", n: "", lane: null, t0: now + 2 * H, t1: now + 6 * H, g: [], st: "far", count: 15, pool_plan: true},
+      "srv-a": [
+        ...Array.from({length: 18}, (_, i) => ({
+          p: "proj-a", n: `short_${i}`, lane: `l${i % 4}`, t0: now + i * 180, t1: now + 3600 + (i % 4) * 900, g: [i % 2], st: "plan",
+        })),
+        {p: "proj-a", n: "", lane: null, t0: now + 2 * H, t1: now + 6 * H, g: [], st: "far", count: 15},
       ],
     };
     const CN = accCtx(SN, ADMIN_ME, "#/");
@@ -4306,7 +4309,7 @@ module.exports = function register(ctx) {
     const nearCheck = run(CN, `({t1: tlRange().t1, hasFar: document.getElementById("tlbox").innerHTML.includes('data-tl-far-src="backend"')})`);
     ok(nearCheck.t1 >= now + 6 * H && nearCheck.hasFar,
       `近景任务条数远多于远景桶时，首屏 near 仍应完整展示首个近端远景聚合条：${JSON.stringify(nearCheck)}`);
-    // 首屏 lite 下全部远景桶起点均 >=12h（D.occ 无 far 条目、但 occ_meta 带 far_agg）：near 模式自动预取首个远期分段并显出池远景行；month 模式无参 occNeedPlanH 不退化回 12h
+    // 首屏 lite 下物理机远景桶起点均 >=12h（D.occ["srv-a"] 无 far 条目、但 occ_meta 带 far_agg）：near 模式仍应自动预取首个远期分段并显出物理机远景行；month 模式无参 occNeedPlanH 不退化回 12h
     const SL = clone(S);
     SL.occ = {
       "srv-a": [{p: "proj-a", n: "near_run", lane: "l1", t0: now - 600, t1: now + 1800, g: [0], st: "run"}],
@@ -4328,8 +4331,11 @@ module.exports = function register(ctx) {
               plan_end: D.occ_plan_end,
               occ_meta: D.occ_meta,
               occ: {
+                "srv-a": [
+                  {p: "proj-a", n: "", lane: null, t0: D.generated + 12 * 3600, t1: D.generated + 18 * 3600, g: [], st: "far", count: 14},
+                ],
                 "pool:a100": [
-                  {p: "proj-a", n: "", lane: null, t0: D.generated + 12 * 3600, t1: D.generated + 18 * 3600, g: [], st: "far", count: 14, pool_plan: true},
+                  {p: "proj-b", n: "", lane: null, t0: D.generated + 12 * 3600, t1: D.generated + 18 * 3600, g: [], st: "far", count: 9, pool_plan: true},
                 ],
               },
               person_colors: {},
@@ -4341,10 +4347,16 @@ module.exports = function register(ctx) {
     `);
     page(CL, "#/");
     const preH = run(CL, `occNearPinPrefetchH(D.generated, 12)`);
-    ok(preH === 36, `首屏 lite 裁掉全部 >=12h 远景桶时，occNearPinPrefetchH 应预取首个远期分段 36h，实际 ${preH}`);
+    ok(preH === 36, `物理机带 far_agg 且首屏无物理机 far 桶时，occNearPinPrefetchH 应保留 36h 有界预取，实际 ${preH}`);
     await run(CL, `TIMELINE_STORE.inFlight.planProm || Promise.resolve()`);
-    const loadedFar = run(CL, `occOf("pool:a100").filter(x => x.st === "far").length`);
-    ok(loadedFar === 1, `自动预取后应加载出池远景聚合桶，实际 ${loadedFar}`);
+    const prefCheck = run(CL, `({hostFar: occOf("srv-a").filter(x => x.st === "far").length, hasPoolWait: document.getElementById("tlbox").innerHTML.includes("池待领")})`);
+    ok(prefCheck.hostFar === 1 && !prefCheck.hasPoolWait, `自动预取后应加载出物理机远景行且仍不渲染池待领单独行：${JSON.stringify(prefCheck)}`);
+    // 无 far_agg 摘要的普通物理机（仅运行短任务、无 pinned）不得触发无意义预取
+    const SLNoFar = clone(SL);
+    SLNoFar.occ_meta = {"srv-a": {plan_t: now, plan_state: "ready"}, plan_version: "pv-no-far"};
+    const CLNoFar = accCtx(SLNoFar, ADMIN_ME, "#/");
+    page(CLNoFar, "#/");
+    ok(run(CLNoFar, `occNearPinPrefetchH(D.generated, 12)`) === 12, "无 far_agg 且无 pinned 保底块时近景不应触发预取");
     const monthNeed = run(CL, `(() => { TL.cfg.set("tl", "month"); TL.v = null; return occNeedPlanH(); })()`);
     ok(monthNeed > 12, `month 模式无参 occNeedPlanH 应覆盖未来 +24h（>12h），实际 ${monthNeed}`);
   });

@@ -11,8 +11,14 @@ function checkDom(ctx, frame) {
   assert.ok(Number.isFinite(now), "时间线缺少当前时刻红线");
   const future = rect => Number(rect.match(/\bx="([^"]+)"/)?.[1]) >= now
     && Number(rect.match(/\bwidth="([^"]+)"/)?.[1]) > 0;
+  assert.ok(!svg.includes("pool-wait") && !svg.includes("池待领"), "总览时间线不应再渲染池待领单独行");
+  const hostHasFar = Object.entries(frame.full.occ).some(([hid, rows]) => !hid.startsWith("pool:") && (rows || []).some(r => r.st === "far"));
   const far = [...svg.matchAll(/<g [^>]*data-tl-far-src="backend"[^>]*>\s*(<rect\b[^>]*>)/g)];
-  assert.ok(far.some(m => future(m[1])), "红线右侧没有后端远景条");
+  if (hostHasFar) assert.ok(far.some(m => future(m[1])), "红线右侧没有物理机后端远景条");
+  const poolFar = Object.entries(frame.full.occ).filter(([hid]) => hid.startsWith("pool:")).flatMap(([, rows]) => rows || []).filter(r => r.st === "far");
+  if (poolFar.length) {
+    assert.ok(run(ctx, "Object.keys(occSource()).some(k => k.startsWith('pool:') && occOf(k).some(x => x.st === 'far'))"), "后端池远景数据应保留在 occSource 中");
+  }
   const own = Object.values(frame.full.occ).flat().filter(x => x.st === "plan" && x.p);
   assert.ok(own.length);
   // 窄条可能合并在同一个矩形中，悬浮提示仍须列全可见任务。

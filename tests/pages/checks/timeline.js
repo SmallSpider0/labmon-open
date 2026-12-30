@@ -784,23 +784,20 @@ module.exports = function register(ctx) {
     has(svg, "pool_host_plan", "物理主机行应渲染 pool_plan 未来块");
     has(svg, "算力池预计落机", "物理主机行 pool_plan 块 tooltip 应注明算力池预计落机");
     has(svg, 'stroke-dasharray="3 2"', "pool_plan 块应使用虚线边框区分");
-    has(svg, "池待领", "非空池应追加「<池名> · 池待领」泳道");
-    has(svg, "pool_wait_2g", "池待领行应展示 2 卡任务");
-    has(svg, "2 卡", "池待领行 gpu_n=2 应注明 2 卡");
-    has(svg, "纯 CPU", "池待领行 gpu_n=0 应注明纯 CPU");
-    has(svg, "卡位待定", "池待领行无 gpu_n 应注明卡位待定");
-    ok(!svg.includes("pool CPU"), "池待领行 g=[] 绝不能误判为物理机 CPU 行");
+    ok(!svg.includes("池待领") && !svg.includes("pool-wait") && !svg.includes("pool_wait_2g"), "总览时间线不应再渲染池待领单独行（#2190）");
+    ok(!svg.includes("pool CPU"), "池待领数据 g=[] 绝不能误判为物理机 CPU 行");
     has(key, "池预计", "视野内含 pool_plan 时图例应出现「池预计」");
     has(stuck, "缺少估时", "时间线区应露出受阻车道原因");
     has(stuck, "等待依赖任务", "时间线区应露出池等待项受阻原因");
     ok(!/NaN|undefined|null/.test(viewHtml + svg + stuck), "管理员视图不应出现 NaN/undefined/null");
-    // 池筛选切到「其他主机」时池待领行跟随隐藏；切到该池或「全部」重新显示
+    // 池筛选切到「其他主机」时隐藏该池物理主机行；切回该池或「全部」重新显示物理机池预计，且始终不渲染池待领单独行
     run(C, `TL_POOL = "__other__"; drawTimeline()`);
-    ok(!el(C, "tlbox").innerHTML.includes("池待领"), "切到非池筛选时池待领泳道应跟随隐藏");
+    ok(!el(C, "tlbox").innerHTML.includes("pool_host_plan") && !el(C, "tlbox").innerHTML.includes("池待领"), "切到非池筛选时池内物理机池预计应隐藏");
     run(C, `TL_POOL = "shared"; drawTimeline()`);
-    has(el(C, "tlbox").innerHTML, "池待领", "切到对应池筛选时池待领泳道应显示");
+    has(el(C, "tlbox").innerHTML, "pool_host_plan", "切到对应池筛选时池内物理机池预计应显示");
+    ok(!el(C, "tlbox").innerHTML.includes("池待领"), "切到对应池筛选时同样不渲染池待领单独行");
     run(C, `TL_POOL = ""; drawTimeline()`);
-    has(el(C, "tlbox").innerHTML, "池待领", "切回全部时池待领泳道应重新显示");
+    has(el(C, "tlbox").innerHTML, "pool_host_plan", "切回全部时物理机池预计应重新显示");
   });
   t("timeline", "总览时间线 wait 悬停展示上游主机/任务与预计解锁时间，脱敏依赖不泄露，occItemEq 比较 wait", () => {
     const D0 = clone(J("overview_pool_timeline.json"));
@@ -853,9 +850,9 @@ module.exports = function register(ctx) {
     const svg = el(C, "tlbox").innerHTML;
     const stuck = el(C, "tlstuck").innerHTML;
     has(viewHtml, "队列 2 条", "普通用户 shared_lists 为空但 pool.queue.lists=2 时仍应显示队列 2 条");
-    has(svg, "池待领", "普通用户所属池非空时应显示池待领泳道");
-    has(svg, "pool_wait_2g", "普通用户本人池预计块应保留明细");
-    has(svg, "他人占用", "普通用户视角他人池预计块应显示为他人占用");
+    ok(!svg.includes("池待领") && !svg.includes("pool-wait") && !svg.includes("pool_wait_2g"), "普通用户总览时间线同样不渲染池待领单独行（#2190）");
+    has(svg, "pool_host_plan", "普通用户物理主机行本人池预计块应保留明细");
+    has(svg, "他人占用", "普通用户视角物理主机行他人池预计块应显示为他人占用");
     has(svg, 'fill="url(#hatch)"', "普通用户视角他人池预计块应使用斜纹匿名样式");
     ok(!svg.includes("SECRET_OTHER_STUCK") && !stuck.includes("SECRET_OTHER_STUCK") && !viewHtml.includes("SECRET_OTHER_STUCK"),
        "普通用户视角绝不能泄露他人匿名 stuck 原因");

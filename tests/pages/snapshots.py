@@ -2811,6 +2811,10 @@ def overview_pool_timeline_user() -> dict:
         {"kind": "queue", "project": None, "name": None, "other": True, "shared": "shared", "backlog": True,
          "gpu_n": 2, "state": "backlog", "why": "排队中", "start": None, "stuck": "SECRET_OTHER_STUCK", "pool_rank": 2},
     ]
+    d["occ"]["srv-a"] = list(d["occ"].get("srv-a") or []) + [
+        {"p": None, "n": "他人占用", "lane": None, "t0": NOW + 50 * 60, "t1": NOW + 120 * 60,
+         "g": [1], "st": "plan", "pool_plan": True, "other": True},
+    ]
     d["occ"]["pool"] = [
         {"p": "proj-a", "n": "pool_wait_2g", "lane": "共享队列", "t0": NOW + 40 * 60, "t1": NOW + 130 * 60,
          "g": [], "st": "plan", "pool_plan": True, "gpu_n": 2},
