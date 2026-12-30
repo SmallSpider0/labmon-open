@@ -21,7 +21,7 @@ from .forecast_rate import (
     _dep_time, _ps_cr_of, _run_fields,
 )
 from .forecast_room import (
-    _hi_ext_reg, _live_runs, _norm_ext_reg, _room_count, consumer_list, joint_host_pool, peer_room, shared_room, sim_snapshot,
+    _hi_ext_reg, _live_runs, _norm_ext_reg, _room_count, consumer_list, joint_host_pool, peer_room, shared_list_rows, shared_room, sim_snapshot,
 )
 from .forecast_engine import (
     simulate,
@@ -163,6 +163,7 @@ class ForecastMixin:
         info: dict
         gone: set
         peer_ends: dict
+        qlists: dict
 
     pool_holds: list
     excl_hold: dict
@@ -173,6 +174,7 @@ class ForecastMixin:
     plan_key: Optional[dict]
     forecast_diag: Optional[dict]
     _forecast_retry: Optional[tuple] = None
+    _shared_paths: Optional[dict] = None
 
     # ---- 推演 ----
     def job_spec(self, n, h, est, dur, durk=None, cut=None, v_tail=None, c_ref=1.0):
@@ -215,7 +217,7 @@ class ForecastMixin:
                 continue
             if q.get("joint") and h in self.gone:
                 continue
-            s = consumer_list(st, q, h)
+            s = consumer_list(st, q, h, self._shared_paths)
             if s is not None:
                 out[h] = dict(s, take=False, next=None) if (st.get("disk_gate") or {}).get("on") else s
         if not q.get("_proxy"):
@@ -396,13 +398,32 @@ class ForecastMixin:
             init_holds.setdefault(item, []).append(h_k)
         return views, init_holds or None
 
+    def _probe_next(self, now, lane, view, running):
+        # 反馈只在本轮内复用。清单和策略已冻结，单机限额还受在跑行改期影响。
+        cache = getattr(self, "_next_cache", None)
+        if cache is None:
+            return backlog_next(now, lane, view, running, host=self.host)
+        active = tuple((y["project"], y["name"], _rel_t1(y)) for y in running)
+        old = cache.get(lane["key"])
+        if old and old[0] == view and old[1] == active:
+            return old[2]
+        start = _time.monotonic()
+        try:
+            result = backlog_next(now, lane, view, running, host=self.host)
+        finally:
+            work = _forecast_work.get()
+            if work is not None:
+                work["next_s"] = work.get("next_s", 0) + (_time.monotonic() - start)
+        cache[lane["key"]] = view, active, result
+        return result
+
     def _backlog_lists(self, now, shl, shq, speers, base, views, reg_lanes):
         view = views[self.host]
         lists = []
         for k, x in shl.items():
             v = shq[k]
             own_run = [y for y in base["jobs"] if (y.get("lane") or y["key"]) == k]
-            v["next"] = backlog_next(now, x, view, own_run) if v["take"] else None
+            v["next"] = self._probe_next(now, x, view, own_run) if v["take"] else None
             if not (v["fc"] and x["jobs"]):
                 continue
             hosts = [h for h, p in speers[k].items() if h != self.host and (
@@ -607,7 +628,7 @@ class ForecastMixin:
                 if q["key"] in own_k:
                     continue
                 if any(_P.consumes(st, pid, q["project"]) and _C.SHARED_CAP in (st.get("caps") or ())
-                       and any(not x.get("drain") and _P.same_list(q, x.get("root"), x.get("jobs")) for x in st.get("shared_lists") or ())
+                       and any(not x.get("drain") for x in shared_list_rows(st, q, self._shared_paths))
                        for st in self.peer_st.values()):
                     own_k.add(q["key"])
                     out.append(dict(q, _proxy=True))
@@ -749,6 +770,19 @@ class ForecastMixin:
             ext_hosts.append(host)
         return ext, ext_hosts
 
+    def _pending_rows(self, q, cur, claims, now):
+        if q.get("_forward"):
+            return set(), q["_forward"]["rows"]
+        proxy = q.get("_proxy")
+        rows = _Q.list_jobs(q) if proxy else self.qlists[q["key"]][1]
+        if proxy and not q.get("_jobs_ok"):
+            return None, []
+        rows = _CR.order(self.excl_hold, q, rows, now)
+        marks, pending = _Q.rows_left(q["state"], rows, list(cur) + [c[0] for c in claims], skip_verify=True)
+        if proxy:
+            pending = [(n, _Q.row_hints(n, cmd)) for n, cmd in pending]
+        return marks, pending
+
     def _forecast_collect_queues(self, queues, wait, now, pol, held, ctx, g_whole_reg):
         """组装推演队列，复用本轮标记排除已收尾或待核验的认领。"""
         fchs, proxy_qs = ctx["fchs"], ctx["proxy_qs"]
@@ -764,6 +798,7 @@ class ForecastMixin:
                 row_since_by.setdefault(lk, {})[r["name"]] = r["since"]
         for j in self.running.values():
             lanes.setdefault(_C.lane_key(j), []).append(j["name"])
+        runs, live = ctx["runs"], self.live_cpu()
         shq, shl, full = {}, {}, {}
         for q in list(queues) + proxy_qs:
             k, is_prx = q["key"], bool(q.get("_proxy"))
@@ -772,14 +807,7 @@ class ForecastMixin:
                 continue
             cur = set() if is_prx else set(lanes.get(k, ()))
             cl = [c for c in ctx["claims"].get(k, ()) if c[0] not in cur]
-            if q.get("_forward"):
-                marks, pend = set(), q["_forward"]["rows"]
-            else:
-                qrows = [(n, _Q.row_hints(n, c)) for n, c in _Q.list_jobs(q)] if is_prx else self.qlists[k][1]
-                if is_prx and not q.get("_jobs_ok"):
-                    continue
-                qrows = _CR.order(self.excl_hold, q, qrows, now)
-                marks, pend = _Q.rows_left(q["state"], qrows, list(cur) + [c[0] for c in cl], skip_verify=True)
+            marks, pend = self._pending_rows(q, cur, cl, now)
             if marks is None:
                 continue
             if "paused" in marks or q.get("drain"):
@@ -838,7 +866,7 @@ class ForecastMixin:
             for n, h in pend:
                 _check_budget()
                 x_r = {"key": k, "name": n, "project": q["project"], "gang": None if _C.is_hold(n) else h["gang"]}
-                dk_r = self.dur_k(dict(h, name=n, project=q["project"], root=q["root"], queue=q["jobs"]))
+                dk_r = self.dur_k(dict(h, name=n, project=q["project"], root=q["root"], queue=q["jobs"]), runs=runs)
                 if is_prx:
                     evidence = None if _C.is_hold(n) else dk_r(1)
                     dur_r, cut_r, cr_r = (evidence["min"], evidence["cut"], _S.dur_c_ref(evidence)) if evidence else (None, None, 1.0)
@@ -846,7 +874,7 @@ class ForecastMixin:
                     dur_r, cut_r = self.req_dur(x_r, now=now), self.req_dur(x_r, cut=True, now=now)
                     evidence = self.durs.get(k, {}).get(n)
                     cr_r = 1.0 if _C.is_hold(n) else _S.dur_c_ref(evidence)
-                est_r = self.qest.get(k, {}).get(n) or _S.estimate(self.hist, dict(h, name=n, project=q["project"]), live=self.live_cpu(), resets=getattr(self, "hist_resets", None))
+                est_r = self.qest.get(k, {}).get(n) or _S.estimate(self.hist, dict(h, name=n, project=q["project"]), live=live, resets=getattr(self, "hist_resets", None))
                 minutes = (evidence or {}).get("admit_min")
                 if is_prx:
                     ix = _S.hist_index(self.hist, getattr(self, "hist_resets", None), dur=True)
@@ -959,6 +987,7 @@ class ForecastMixin:
         old = self.plan_key
         try:
             fc = build_forecast_input(self, queues, reqs, limits, now, pol, samples=samples, marks=marks)
+            marks["solve"] = _time.monotonic()
             result = solve_forecast(fc, marks)
         except _ForecastBackoff:
             aborted = False
@@ -1157,6 +1186,7 @@ class _ForecastRun(ForecastMixin):
 
     def __init__(self, fc):
         self.host = fc.host
+        self._next_cache = {}
         self.peer_st = fc.hosts
         local = fc.hosts[fc.host]
         self.info = {"gpus": local["cards"]}
@@ -1226,7 +1256,7 @@ class _ForecastRun(ForecastMixin):
             out, stuck = _simulate(sim, on_dep=on_dep, first=first, book=book, live_out=live_sim,
                                    reasons=reasons, _ext_adj=bl_ext or None, prev_place=prev_place)
             sim_run = dict(sim_base, jobs=live_sim) if live_sim else sim_base
-            next_bl_ext = {}
+            next_bl_ext, bo = {}, []
             if shl:
                 marks["phase"] = "backlog"
                 combined = dict(ends_in)
@@ -1258,7 +1288,8 @@ class _ForecastRun(ForecastMixin):
             over = _time.monotonic() - t_go > _C.FORECAST_BUDGET_S
             if over:
                 break
-            if bl.lists and _soft_expired():
+            # 私有预排不能替代共享放行。反馈只认本遍实际产出的共享行。
+            if bo and _soft_expired():
                 marks["partial"] = True
                 break
             local_ends, run_ends, bl_ext = new_local, new_run, next_bl_ext

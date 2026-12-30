@@ -579,7 +579,7 @@ class _SimRunner:
         pref = _near_place(self.prev_place.get((r["project"], r["name"])), r, self.now, t) if self.prev_place else None
         if pref and pref[0] is None:
             rx = _prefer_cards(rx, pref[1], S, self.ps_cache)
-        dyn = _S.gpu_dyn_reserve(S, self.rest, t, check=self._check_dyn) if _S.job_ngpu(r) == 0 else 0.0
+        dyn = _S.gpu_dyn_reserve(S, self.rest, t, check=self._check_dyn) if _S.needs_cpu_yield(r) else 0.0
         cs, why, res = _S.evaluate_candidate(rx, S, t, dyn=dyn)
         cut_u, bar_u = S.get("cut"), r.get("_bar_until")
         if cs is not None and (cut_u or bar_u is not None or _CR.active(S["holds"], t)) and not rx["hold"]:

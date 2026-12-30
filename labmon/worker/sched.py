@@ -822,12 +822,14 @@ def cpu_room_for(x, S):
     return S["cpu_room"] - gpu_cpu_reserve(snap_ngpus(S), S["cpu_cap"])
 
 
-def _cpu_yield_reserve(x, S):
+def needs_cpu_yield(x):
     """纯 CPU 整机任务不能与后排 GPU 同跑，只扣静态保底。"""
     ngpu = job_ngpu(x)
-    if ngpu or _P.effective_excl(ngpu, x.get("excl"), x.get("share_gpu")) == "host":
-        return 0.0
-    return max(0.0, float(S.get("gpu_cpu_dyn") or 0.0))
+    return not ngpu and not _is_hold_req(x) and _P.effective_excl(ngpu, x.get("excl"), x.get("share_gpu")) != "host"
+
+
+def _cpu_yield_reserve(x, S):
+    return max(0.0, float(S.get("gpu_cpu_dyn") or 0.0)) if needs_cpu_yield(x) else 0.0
 
 
 def cpu_free_for(x, S):
@@ -3595,7 +3597,8 @@ class SchedMixin(_C.WorkerHomeMixin):
             est = self.qest[q["key"]] = {}
             mine = {j["name"]: (j, rk[k]) for k, j in self.running.items() if k in rk and _C.lane_key(j) == q["key"]}   # 这条清单在跑的（并行清单有几行，#147）
             for n, h in lists.get(q["key"], (0, []))[1]:
-                d = self.dur_k(mine[n][0], dd)(mine[n][1]) if n in mine else self.dur_k(dict(h, name=n, project=q["project"], root=q["root"], queue=q["jobs"]), dd)(kn)
+                job, level = mine[n] if n in mine else (dict(h, name=n, project=q["project"], root=q["root"], queue=q["jobs"]), kn)
+                d = self.dur_k(job, dd, runs=runs)(level)
                 if d:
                     minutes = d["min"]
                     out[n] = dict(d, min=round(minutes, 1)) if isinstance(minutes, (int, float)) else d
@@ -3607,7 +3610,7 @@ class SchedMixin(_C.WorkerHomeMixin):
                 est[n] = memo[k]
         for k, j in self.running.items():         # 在跑任务的预计结束（run_end 经 dur_k）也随这几组变：按它自己的并行数算一遍，记下用到的组
             if k in rk:
-                self.dur_k(j, dd)(rk[k])
+                self.dur_k(j, dd, runs=runs)(rk[k])
         self.durs_key = ((ixd.uid, ixd.ver(dd), ixe.uid, ixe.ver(de)),) + key[1:]
 
     def k_now(self):
@@ -3625,7 +3628,7 @@ class SchedMixin(_C.WorkerHomeMixin):
             return c or 1
         return _M.card_conc(j, on, self.running.values())
 
-    def run_tot(self, with_model=False):
+    def run_tot(self, with_model=False) -> dict:
         """全池在跑任务按日志进度估的总时长（#920）：汇聚本机 eta.json 与同共享盘新鲜同伴机 status.json 的 running[].prog_min。
         默认返回兼容 2 元组 {(项目, 同类名): [(任务, 分钟)]}；with_model=True 返回 3 元组附带型号。"""
         my_m = self.model()
@@ -3645,14 +3648,16 @@ class SchedMixin(_C.WorkerHomeMixin):
                         out.setdefault((j.get("project"), _C.base_name(j["name"])), []).append((j["name"], m, pm) if with_model else (j["name"], m))
         return out
 
-    def dur_k(self, r, deps=None, *, for_share=False):
+    def dur_k(self, r, deps=None, *, for_share=False, runs=None):
         """清单里一个任务在同卡有 k 条 labmon 任务（含自己）时的预计时长，支持按目标机型号 model 查表（#920）。"""
         q = r.get("q") or {}
         x = {"name": r["name"], "project": r.get("project"), "est_min": r.get("est_min"), "tag": r.get("tag"),
              "ngpu": r.get("ngpu", 1), "root": r.get("root") or q.get("root"), "queue": r.get("queue") or q.get("jobs")}
         variant = _C.hist_key(x, "tag_name")
         bn = variant[-1]
-        run = [(m, rm) for n, m, rm in self.run_tot(with_model=True).get((x["project"], bn), []) if n != x["name"]]
+        if runs is None:
+            runs = self.run_tot(with_model=True)
+        run = [(m, rm) for n, m, rm in runs.get((x["project"], bn), []) if n != x["name"]]
         rs = None if for_share else getattr(self, "hist_resets", None)
         # 在跑预记与推演会交替查同一行，分开存放完整历史和水印后的结果。
         ck = (x["project"], x["name"], x["est_min"], x["tag"], x["ngpu"], x["root"], x["queue"], tuple(run), bool(rs))
