@@ -117,6 +117,12 @@ const kidRows = computed(() => {
 function onAct(ev: Event): void {
   if (href.value && !(ev.target as HTMLElement | null)?.closest?.("button, a, input, .popw") && !b.selecting?.()) b.nav(href.value);
 }
+
+function onProjClick(ev: MouseEvent, pid: string): void {
+  if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button !== 0) return;
+  ev.preventDefault();
+  b.nav(`#/p/${encodeURIComponent(pid)}`);
+}
 </script>
 
 <template>
@@ -130,7 +136,7 @@ function onAct(ev: Event): void {
         <button v-for="hid in v.hs" :key="hid" type="button" class="rchip" :data-rf="hid" :data-tip="t('member.sh_rec_host_tip', { name: recName(hid, primary, context), id: hid })" @click.stop="onHost(hid)">{{ recName(hid, primary, context) }}</button>
         <span class="rr-x">
           <template v-if="v.p">
-            <span class="nw"><span class="dot" :style="{ background: projCol(v.p) }" /><a v-if="visProj(v.p)" :href="`#/p/${encodeURIComponent(v.p)}`" @click.stop.prevent="b.nav(`#/p/${encodeURIComponent(v.p)}`)">{{ v.p }}</a><span v-else>{{ v.p }}</span></span>
+            <span class="nw"><span class="dot" :style="{ background: projCol(v.p) }" /><a v-if="visProj(v.p)" :href="`#/p/${encodeURIComponent(v.p)}`" @click.stop="onProjClick($event, v.p)">{{ v.p }}</a><span v-else>{{ v.p }}</span></span>
             <span v-if="v.txt"> </span>
           </template>{{ v.txt }}
         </span>

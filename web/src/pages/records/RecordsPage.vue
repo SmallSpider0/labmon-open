@@ -292,23 +292,34 @@ watch(() => flt().q, (q) => {
   if (!qTimer && qText.value.trim() !== val.trim()) qText.value = val;
 });
 
+let pendingRefresh = false;
 watch(
-  [fKey, () => ctx().live, () => ctx().generated, () => JSON.stringify(ctx().reportsSummary ?? null), () => props.reloadToken ?? 0],
-  ([nextKey, live, nextGen, nextRepSig, nextReload], prev) => {
+  [fKey, () => ctx().live, () => ctx().generated, () => JSON.stringify(ctx().reportsSummary ?? null), () => props.reloadToken ?? 0, () => st.busy],
+  ([nextKey, live, nextGen, nextRepSig, nextReload, busy], prev) => {
     if (!live) return;
     if (!prev || nextReload !== prev[4]) {
+      pendingRefresh = false;
       if (prev && nextReload !== prev[4]) store.clearEtags();
       void store.load(flt(), "", { generated: nextGen, reportsSummary: ctx().reportsSummary });
       return;
     }
     if (nextKey !== prev[0]) {
+      pendingRefresh = false;
       openMenuKey.value = openTriageRid.value = "";
       void store.load(flt(), "", { generated: nextGen, reportsSummary: ctx().reportsSummary });
       return;
     }
-    const needRep = (isReport.value || hasPending.value) && nextRepSig !== prev[3] && st.repSig !== nextRepSig;
-    if (((nextGen !== prev[2] && st.gen !== nextGen) || needRep) && !st.busy) {
-      void store.load(flt(), "new", { generated: nextGen, reportsSummary: ctx().reportsSummary });
+    const needRep = (isReport.value || hasPending.value) && (nextRepSig !== prev[3] || pendingRefresh) && st.repSig !== nextRepSig;
+    const needGen = (nextGen !== prev[2] || pendingRefresh) && st.gen !== nextGen;
+    if (needGen || needRep) {
+      if (busy) {
+        pendingRefresh = true;
+      } else {
+        pendingRefresh = false;
+        void store.load(flt(), "new", { generated: nextGen, reportsSummary: ctx().reportsSummary });
+      }
+    } else if (!busy && prev[5]) {
+      pendingRefresh = false;
     }
   },
   { immediate: true },

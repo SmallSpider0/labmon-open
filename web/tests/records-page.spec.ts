@@ -697,4 +697,50 @@ describe("RecordsPage migrated ledger cases", () => {
     expect(patchTriageSpy).toHaveBeenCalledWith("R-sync-1", savedTriage, savedSummary);
     w.unmount();
   });
+
+  it("列表请求忙碌期间宿主推进 reportsSummary 后自动补刷；项目链接放行修饰键点击", async () => {
+    const rOld: RecordRow = { t: NOW - 10, kind: "report", report_id: "R-busy-1", reporter: "amy", msg: "pending bug" };
+    let resolveFirst!: (resp: Response) => void;
+    let listCalls = 0;
+    const fetchFn: typeof fetch = async (url) => {
+      if (String(url).includes("cats_only=1")) return mkJson({ view: "report", cats: { report: 1 }, views: { report: 1, all: 1 } });
+      listCalls++;
+      if (listCalls === 1) {
+        return new Promise<Response>((res) => { resolveFirst = res; });
+      }
+      return mkJson({ view: "report", rows: [], more: false, cats: null, views: null } satisfies RecordsResp);
+    };
+    const { w } = mountPage({
+      filter: { view: "report", pending: "1" },
+      context: makeContext({ reportsSummary: { pending: 1, total: 1 } }),
+      fetchFn,
+    });
+    expect(listCalls).toBe(1);
+    await w.setProps({ context: makeContext({ reportsSummary: { pending: 0, total: 1 } }) });
+    expect(listCalls).toBe(1);
+    resolveFirst(mkJson({ view: "report", rows: [rOld], more: false, cats: null, views: null } satisfies RecordsResp));
+    await flushPromises();
+    expect(listCalls).toBe(2);
+    expect(w.text()).not.toContain("pending bug");
+    w.unmount();
+
+    // 项目链接：Ctrl/Shift 保留浏览器默认行为，普通主键点击走站内导航
+    const navSpy = vi.fn();
+    const { w: wProj } = mountPage({
+      rows: [{ t: NOW - 5, kind: "dep", host: "srv-a", project: "proj-a", msg: "dep" }],
+      navSpy,
+    });
+    await flushPromises();
+    const a = wProj.find('a[href="#/p/proj-a"]');
+    const ctrlEv = new MouseEvent("click", { bubbles: true, cancelable: true, ctrlKey: true, button: 0 });
+    a.element.dispatchEvent(ctrlEv);
+    expect(ctrlEv.defaultPrevented).toBe(false);
+    expect(navSpy).not.toHaveBeenCalled();
+
+    const plainEv = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
+    a.element.dispatchEvent(plainEv);
+    expect(plainEv.defaultPrevented).toBe(true);
+    expect(navSpy).toHaveBeenCalledWith("#/p/proj-a");
+    wProj.unmount();
+  });
 });

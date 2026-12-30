@@ -1582,9 +1582,9 @@ document.addEventListener("click", e => {
   const rx = e.target.closest?.("[data-rexp]");
   if (rx) { const k = rx.dataset.rexp; REXP.has(k) ? REXP.delete(k) : REXP.add(k); return render("keep"); }     // 合并的记录：展开、收起
   const rf = e.target.closest?.("[data-rf]");
-  if (rf && route().kind !== "log") return nav(logHref({host: rf.dataset.rf}));   // 非记录页里的服务器小签：跳去记录页看它的
+  if (rf && !rf.closest?.("#v2-mount-log")) return nav(logHref({host: rf.dataset.rf}));   // 宿主渲染的服务器小签（含记录页上打开的抽屉）：跳去记录页看它的
   const rto = e.target.closest?.("[data-rto]");
-  if (rto && route().kind !== "log") return nav(logHref({cat: "notify", to: rto.dataset.rto}));   // 非记录页推送目标小签
+  if (rto && !rto.closest?.("#v2-mount-log")) return nav(logHref({cat: "notify", to: rto.dataset.rto}));   // 宿主渲染的推送目标小签
   const dn = e.target.closest?.("[data-dnav]");
   if (dn) return stepDrw(+dn.dataset.dnav);
   const rt = e.target.closest?.("[data-rtab]");
