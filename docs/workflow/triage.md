@@ -10,7 +10,7 @@
 
 ### 总控的等待、按需只读分诊与报告生命周期
 
-- **后台监听**：在主 checkout 后台挂 `python3 -I tools/issue_watch.py wait --reports-token ~/.config/labmon/reports.token`（输出不重定向，默认每 5 分钟轮询 GitHub Issue 与看板报告，任一路网络失败不影响另一路，满 1 小时往 stderr 提示）。加 `--reports-only` 仅监听报告与催办（不读写 Issue 已见列表、不自动回写 `fixed`）。首次运行记现有 Issue 为已见、待处理报告照报；未见过但已关的 Issue 或已处置报告直接记为已见。提交超 15 分钟未分诊再次唤醒（同号冷却 30 分钟）。每轮幂等把“以 completed 关闭”的单号交看板，关联报告自动推进为已修复。
+- **常驻后台监听（启动/重启/恢复必检）**：总控应在主 checkout 后台常驻挂起 `python3 -I tools/issue_watch.py wait --reports-only --reports-token ~/.config/labmon/reports.token`（仅监听生产报告与催办，不读写 Issue 已见列表、不自动回写 `fixed`），或省略 `--reports-only` 同时轮询 GitHub Issue 与看板报告（输出不重定向，默认每 5 分钟轮询，任一路网络失败不影响另一路，满 1 小时往 stderr 提示），以第一时间唤醒分诊新 `bug` 报告，缩短从用户上报到发现现网 P0 回归的盲区时间。**后台进程随会话/服务端重启必然清空，总控每次启动、重启或上下文压缩恢复时必须立刻检查并重新拉起 `issue_watch.py wait`**（已有活跃实例时会以退出码 4 提示，必要时用 `--replace` 切换）。首次运行记现有 Issue 为已见、待处理报告照报；未见过但已关的 Issue 或已处置报告直接记为已见。提交超 15 分钟未分诊再次唤醒（同号冷却 30 分钟）。双路模式下每轮幂等把“以 completed 关闭”的单号交看板，关联报告自动推进为已修复。
 - **令牌异常与退出码**：报告令牌无效/过期/作用域不够（退出码 4）时不重试，打完本轮新条目后以**退出码 3** 退出，由维护者按 [`docs/api.md`「问题报告」](../api.md#问题报告)重建令牌。退出码 0 时先重挂再处理新条目；非 0 或 Traceback 时不重挂，先查原因。
 - **单实例排他锁**：`wait` 对 `<stem>.wait.lock` 加非阻塞排他锁（复用 `worker.osutil.lock_file`）。已有活跃实例时默认报 PID 并以**退出码 4** 退出；加 `--replace` 或检测到孤儿进程时校验命令行后发送 `SIGTERM` 并等待最多 3 秒接管。新条目在 `stdout` 刷新后再写 `seen`，接管不吞通知。
 - **按需只读分诊（Triage）**：捕获新报告或非维护者新 GitHub Issue（如 `needs-triage`）时，先派按需只读 Triage 子代理（单条或整批审完即回收）执行 4 步核查：
