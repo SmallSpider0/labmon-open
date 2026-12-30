@@ -156,6 +156,7 @@ function mkDoc() {
     return el;
   };
   const doc = {
+    trackedElements() { return byId.values(); },
     getElementById(id) { if (!byId.has(id)) { const e = trackEl(mkEl()); e.id = id; byId.set(id, e); } return byId.get(id); },
     querySelector(sel) { return typeof sel === "string" && /^#[A-Za-z0-9_-]+$/.test(sel) ? doc.getElementById(sel.slice(1)) : null; },
     querySelectorAll() { return []; },

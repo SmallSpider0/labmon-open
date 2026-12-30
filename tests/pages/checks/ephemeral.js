@@ -4946,7 +4946,9 @@ module.exports = function register(ctx) {
     has(hMulti, 'class="pool-top-sub colab-pool-sub sm mut"', "Colab 池卡副行应挂 .colab-pool-sub 消除异常空白");
 
     // 顶栏两栏选项卡（我的池 N | 共享池 M，去掉「全部」）与路由兼容
-    const ownZoe = {...shellZoe, has_custom_config: true, next_lot: {exp_date: "2027-01-03"}};
+    // 保持在常规到期文案分支，临期三天内会改用预警文案。
+    const expDate = new Date((now + 14 * 86400) * 1000).toISOString().slice(0, 10);
+    const ownZoe = {...shellZoe, has_custom_config: true, next_lot: {exp_date: expDate}};
     const switchPools = (href, pools, mineCnt, sharedCnt, expectOn) => {
       run(CMem, `D.colab_pools = ${JSON.stringify(pools)}`);
       page(CMem, href);
@@ -4963,8 +4965,8 @@ module.exports = function register(ctx) {
     const mixed = [{...ownZoe, shared: true, members: ["zoe", "amy"]}, sharedBoss, sharedAmy];
     const defMine = switchPools("#/colab", mixed, 1, 2, "mine");
     has(defMine, 'data-colab-pool="colab:zoe"');
-    has(defMine, "2027-01-03 到期", "到期日期与「到期」之间应有空格");
-    ok(!defMine.includes("2027-01-03到期"), "不得粘连到期空格");
+    has(defMine, `${expDate} 到期`, "到期日期与「到期」之间应有空格");
+    ok(!defMine.includes(`${expDate}到期`), "不得粘连到期空格");
     ok(!/colab-multi-ghost|ent-sw-bar|data-colab-pool="colab:(boss|amy)"/.test(defMine), "「我的池」不堆砌冗余底部虚线引导卡");
     const mine = switchPools("#/colab/mine", mixed, 1, 2, "mine");
     has(mine, 'data-colab-pool="colab:zoe"');
