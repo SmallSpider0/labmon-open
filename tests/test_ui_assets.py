@@ -98,10 +98,10 @@ class PageAssetsTest(SmallTest):
             self.assertNotIn('rel="stylesheet"', inline)
             rels = web_assets._JS_SLOT.findall((C.HERE / tpl).read_text(encoding="utf-8"))
             self.assertEqual(rels[:2], ["web_meta.generated.js", "common.js"])
-            modules = ["web-meta", "common", *(f"{short}-{Path(r).stem}" for r in rels[2:])]
+            modules = [web_assets._SHARED_JS.get(r, f"{short}-{Path(r).stem}") for r in rels]
             self.assertLess(inline.index("const LABMON_WEB_META ="), inline.index("const FEATURE_META ="))
             lazy_mods = list(web_assets._LAZY_OVERVIEW_MODULES) if stem == "overview" else []
-            sync_mods = [m for m in modules if m not in web_assets._LAZY_OVERVIEW_SET] if stem == "overview" else modules
+            sync_mods = ["web-meta", "web-boot"] if stem == "overview" else modules
             lazy_urls = {m: prefix + names[m] for m in lazy_mods}
             for rel in [*rels, stem + ".css"]:
                 self.assertTrue(deploy.is_page("labmon/" + rel))
@@ -117,8 +117,13 @@ class PageAssetsTest(SmallTest):
                 self.assertIn(f'window.__LABMON_I18N_ASSETS__ = {json.dumps(urls)};', http)
                 if lazy_urls:
                     self.assertIn(f'window.__LABMON_LAZY_MODULES__ = {json.dumps(lazy_urls)};', http)
+                    boot = [prefix + names[m] for m in ("common", "ov-core", "ov-home", "ov-app")]
+                    self.assertIn(f'window.__LABMON_BOOT_SCRIPTS__ = {json.dumps(boot)};', http)
+                    self.assertEqual(re.findall(r'<link rel="preload" as="script" href="([^"]+)">', http), boot)
+                    expected.update(u.removeprefix(prefix) for u in boot)
                 else:
                     self.assertNotIn("window.__LABMON_LAZY_MODULES__ =", http)
+                    self.assertNotIn("web-boot.", http)
                 scripts = re.findall(r'<script src="([^"]+)" defer></script>', http)
                 self.assertEqual(scripts, [url, *(prefix + names[m] for m in sync_mods)])
                 for lm in lazy_mods:
@@ -472,6 +477,20 @@ const tick = () => new Promise(r => setImmediate(r));
 class ScriptAssetsTest(LargeTest):
     REQUIRES = frozenset({"node"})
 
+    def _module_inputs(self, html):
+        """语言与懒加载探针从数据就绪后开始，启动请求由页面冒烟单独覆盖。"""
+        init, = re.findall(r"<script>(.*?)</script>", html, re.S)
+        names = re.findall(r'<script src="assets/([^"]+)" defer></script>', html)
+        if boot := re.search(r"window\.__LABMON_BOOT_SCRIPTS__ = (\[.*?\]);", init):
+            urls = json.loads(boot[1])
+            self.assertEqual(urls, re.findall(r'<link rel="preload" as="script" href="([^"]+)">', html))
+            names.extend(url.removeprefix("assets/") for url in urls)
+            # dom.js 按模板声明注入本组夹具，移除启动清单以免重复发请求。
+            template = (C.HERE / "overview.html").read_text(encoding="utf-8")
+            declarations = template.split("<script>", 1)[1].split("/*__I18N:", 1)[0]
+            init = declarations + init.replace(boot[0], "")
+        return init, names
+
     def test_deferred_scripts_and_language_switch(self):
         """逐文件编译真实产物，在同一页上下文按模板顺序独立执行。"""
         from tests.pages import snapshots
@@ -482,8 +501,8 @@ class ScriptAssetsTest(LargeTest):
         for stem, data in (("overview", snapshots.overview()), ("page", snapshots.project())):
             for lang in ("zh-CN", "en"):
                 html = C.render_page(stem + ".html", {}, asset_prefix="assets/", lang=lang)
-                init, = re.findall(r"<script>(.*?)</script>", html, re.S)
-                pages.append([init, data, lang, re.findall(r'<script src="assets/([^"]+)" defer>', html)])
+                init, names = self._module_inputs(html)
+                pages.append([init, data, lang, names])
         code = """
         const {mkCtx} = require("./tests/pages/dom.js");
         const assert = require("node:assert/strict"), vm = require("node:vm");
@@ -541,8 +560,7 @@ class ScriptAssetsTest(LargeTest):
         scripts = {name: raw.decode() for name, (raw, _, _) in assets.items() if name.endswith(".js")}
         http = C.render_page("overview.html", {}, asset_prefix="assets/", lang="zh-CN")
         css = re.findall(r'href="assets/([^"]+\.css)"', http)
-        sync_names = re.findall(r'<script src="assets/([^"]+)" defer></script>', http)
-        init, = re.findall(r"<script>(.*?)</script>", http, re.S)
+        init, sync_names = self._module_inputs(http)
         lazy_map = json.loads(re.search(r"window\.__LABMON_LAZY_MODULES__ = (\{.*?\});", init).group(1))
         for mod in web_assets._LAZY_OVERVIEW_MODULES:
             self.assertIn(mod, lazy_map)
@@ -657,8 +675,8 @@ class PageVersionTest(MediumTest):
         root = fixtures.isolated(self, primary=True)
         tok = fixtures.make_token()
         with fixtures.page_assets(root):
-            for src in ("overview.css", "page.css", "page_js/core.js"):
-                stem = "page" if src.startswith("page_js/") else src.split(".")[0]
+            for src, stem, base in (("overview.css", "overview", "overview"), ("page.css", "page", "page"),
+                                    ("page_js/core.js", "page", "pg-core"), ("web_boot.js", "overview", "web-boot")):
                 ext = src.rsplit(".", 1)[1]
                 tpl = stem + ".html"
                 before = C.ui_version()
@@ -674,7 +692,6 @@ class PageVersionTest(MediumTest):
                 self.assertIn(f'name="labmon-ui-version" content="{version}"', C.render_page(tpl, {}, asset_prefix="assets/"))
                 self.assertIn(marker, C.render_page(tpl, {}))
                 new, = set(C.static_assets()) - old
-                base = "pg-core" if ext == "js" else stem
                 self.assertRegex(new, rf"^{base}\.[0-9a-f]{{12}}\.{ext}$")
                 code, headers, raw = fixtures.memory_get("/assets/" + new, tok)
                 self.assertEqual(code, 200)

@@ -320,6 +320,11 @@ class ClientDistTest(LargeTest):
         self.git("commit", "-qm", msg)
         return self.git("rev-parse", "HEAD")
 
+    def test_worker_zipapp_excludes_scripts(self):
+        from labmon import workerctl
+        with zipfile.ZipFile(io.BytesIO(workerctl.worker_zipapp_bytes())) as archive:
+            self.assertEqual([p for p in archive.namelist() if p.endswith(".js")], [])
+
     def test_builds_running_commit_even_after_main_moves(self):
         self._use_writable_repo()
         (self.package / "later.txt").write_text("新提交")
@@ -341,7 +346,7 @@ class ClientDistTest(LargeTest):
                                   "labmon/http_contract.py", "labmon/types/api.generated.d.ts",
                                   "labmon/http_views.py", "labmon/http_project_views.py",
                                   "labmon/web_assets.py", "labmon/overview.css", "labmon/page.css", "labmon/page_js/core.js", "labmon/page_js/app.js", "labmon/types/api.d.ts",
-                                  "labmon/overview.html", "labmon/web_meta.generated.js", "labmon/common.js", "labmon/overview_js/core.js", "labmon/overview_js/app.js"}, names)
+                                  "labmon/overview.html", "labmon/web_meta.generated.js", "labmon/common.js", "labmon/web_boot.js", "labmon/overview_js/core.js", "labmon/overview_js/app.js"}, names)
             self.assertFalse({"labmon/docs/intro.html", "labmon/docs/sub/deep.md", "labmon/skills/other/SKILL.md"} & names)
             self.assertEqual(SKILL_MD.encode(), z.read("labmon/skills/lab-experiments/SKILL.md"))
             self.assertIn("labmon/skills/lab-experiments/SKILL.md,sha256=", z.read(next(n for n in names if n.endswith("RECORD"))).decode())

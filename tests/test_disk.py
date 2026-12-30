@@ -1018,7 +1018,7 @@ class StorageTreeTest(_DiskFixture, SmallTest):
         self.assertNotIn("tree", snap["disk"])
         self.assertNotIn("public_resources", snap["disk"])
         html = out.read_text(encoding="utf-8")
-        raw = html.split("let D = ", 1)[1].split(";\n", 1)[0]
+        raw = html.split('<script id="labmon-offline-data" type="application/json">', 1)[1].split("</script>", 1)[0]
         embedded = json.loads(raw)
         self.assertIn("tree", embedded["disk"])
         rels = {r["relative_path"] for r in embedded["disk"]["public_resources"]}

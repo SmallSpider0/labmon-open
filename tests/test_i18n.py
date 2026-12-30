@@ -182,9 +182,10 @@ class LanguageAccountTest(MediumTest):
             self.assertIn("Lane 2", view["alerts"][0]["msg"])
         self.assertNotEqual(zh[0][1]["content_rev"], en[0][1]["content_rev"])
         self.assertEqual(en[3][1]["projects"][0]["alert_msgs"], [en[0][1]["alerts"][0]["msg"]])
-        for _, html in en[-2:]:
-            self.assertIn("Lane 2", html)
-            self.assertIn('"resolved_lang": "en"', html)
+        self.assertIn("Lane 2", en[-2][1])
+        self.assertIn('"resolved_lang": "en"', en[-2][1])
+        self.assertNotIn("Lane 2", en[-1][1])
+        self.assertIn('window.__LABMON_BOOT_LANG__ = "en";', en[-1][1])
         self.assertEqual({key[3] for key in serve._PROJ_VIEW_CACHE if key[0] == str(proj.out / "snapshot.json")}, {"zh-CN", "en"})
 
     def test_language_alone_changes_revisions_and_validators(self):
@@ -216,18 +217,19 @@ class LanguageAccountTest(MediumTest):
         state.save_json(state.state_dir() / "snapshot.json", {"generated": 1, "hosts": [], "projects": []})
         status, headers, raw = fixtures.memory_request("/", None, headers=self.headers)
         self.assertEqual(status, 200)
-        self.assertIn(b'"resolved_lang": "en"', raw)
+        self.assertIn(b'window.__LABMON_BOOT_LANG__ = "en";', raw)
         self.assertIn(b'src="assets/i18n-overview-en.', raw)
         self.headers["Accept-Language"] = "zh"
         status, headers, raw = fixtures.memory_request("/", None, headers=self.headers, etag=headers["ETag"])
         self.assertEqual(status, 200)
-        self.assertIn(b'"resolved_lang": "zh-CN"', raw)
+        self.assertIn(b'window.__LABMON_BOOT_LANG__ = "zh-CN";', raw)
         self.assertIn(b'src="assets/i18n-overview-zh-CN.', raw)
         self.request({"lang": "en"})
         status, headers, raw = fixtures.memory_request("/", None, headers=self.headers, etag=headers["ETag"])
         self.assertEqual(status, 200)
-        self.assertIn(b'"lang": "en"', raw)
-        self.assertIn(b'"resolved_lang": "en"', raw)
+        self.assertNotIn(b'"resolved_lang"', raw)
+        self.assertEqual(self.request()["lang"], "en")
+        self.assertIn(b'window.__LABMON_BOOT_LANG__ = "en";', raw)
         self.assertIn(b'src="assets/i18n-overview-en.', raw)
 
     def test_invalid_and_unauthorized_writes(self):

@@ -177,7 +177,7 @@
 | 165 | 组内 GPU 负载归类与按路径归人 | `fleet.classify`、`fleet.mark_keepalive`、`disk.whose` | [→](concepts/fleet.md#c165) |
 | 166 | 进程脚本解析 | `worker.pure.script_arg`、`ka.sh` `ka_procs` | [→](concepts/fleet.md#c166) |
 | 167 | 固定配色分配 | `config.PALETTE`、`config.PRIMARY_PALETTE_SIZE` | [→](concepts/ui.md#c167) |
-| 168 | 页面渲染、数据注入与模块静态资源 | `web_assets.WebAssets.render_page`、`web_assets.WebAssets.static_assets`、`tools/gen_web_meta.py` | [→](concepts/ui.md#c168) |
+| 168 | 页面渲染、轻壳启动与静态资源 | `web_assets.WebAssets`、`tools/gen_web_meta.py`、`web_boot.js` | [→](concepts/ui.md#c168) |
 | 169 | 页面租期文字与剩余时间格式化 | `leaseLeft`、`leaseSoon`、`leaseRem`、`leaseText` | [→](concepts/ui.md#c169) |
 | 170 | 悬停提示与双页 KPI 明细抽屉 | `TIP` / `placeTip` / `viewBand` / `showTip` / `pinTip` / `flashTip` / `hideTip` / `tipCheck` / `tipBind` | [→](concepts/ui.md#c170) |
 | 171 | 工作台导航 | `isAdminView`（common.js）、`navModel` / `addHostItem` / `canAddHost` / `tabbarDefaults` / `tabbarCatalog` / `tabbarSlots` / `tabbarEditAct` / `projPop` | [→](concepts/ui.md#c171) |

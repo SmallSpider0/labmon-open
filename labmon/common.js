@@ -683,6 +683,8 @@ const canUseHost = id => LIVE && (!!ME?.admin || id === DOMAIN_ID || !!ME?.hosts
 const opsNoteText = () => t("common.ops_note");
 const opsNote = (cls = "sm mut") => LIVE && ME?.admin && !ME.ops ? `<span class="${cls} opsn">${esc(t("common.ops_note"))}</span>` : "";
 function toLogin() {
+  const bootLogin = /** @type {{labmonToLogin?: () => void}} */ (globalThis).labmonToLogin;
+  if (typeof bootLogin === "function") return bootLogin();
   /** @type {Window} */
   let w = window;
   try { if (window.top !== window && window.top.location.pathname) w = window.top; } catch (e) { /* 嵌在别处：只跳自己 */ }

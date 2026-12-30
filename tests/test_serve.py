@@ -1568,8 +1568,9 @@ class AuthTest(_AuthFixture, MediumTest):
         me = json.loads(self.call(self.lan + "/api/me", cookie=sid)[2])
         self.assertEqual((me["name"], me["admin"], me["ops"], me["write"], me["entry"], len(me["sessions"])), ("boss", True, True, True, "lan", 1))
         page = self.call(self.lan + "/", cookie=sid)[2].decode()
-        self.assertIn('let ME = {"name": "boss"', page)                     # 发页面时填进 ME
-        self.assertIn("srv-secret-id", page)                                # 管理员看得到组内服务器
+        self.assertNotIn("boss", page)
+        self.assertNotIn("srv-secret-id", page)
+        self.assertIn(b"srv-secret-id", self.call(self.lan + "/overview.json", cookie=sid)[2])
         self.assertEqual(self.call(self.lan + "/login?next=p/x/", cookie=sid)[1]["Location"], "./p/x/")    # 已登录：直接回去
         self.assertEqual(self.call(self.lan + "/login?next=//evil.example", cookie=sid)[1]["Location"], "./")
         st, h, _ = self.call(self.wan + "/api/login", {"name": "boss", "password": "correct horse"})
@@ -1851,7 +1852,8 @@ class AuthTest(_AuthFixture, MediumTest):
         page = self.call(self.lan + "/", tok=user)[2].decode()
         self.assertNotIn("srv-secret-id", page)                             # 现渲染的：不发磁盘上带全量数据的 index.html
         self.assertNotIn("某人甲", page)
-        self.assertIn('"role": "user"', page)
+        self.assertNotIn('"role"', page)
+        self.assertEqual(json.loads(self.call(self.lan + "/api/me", tok=user)[2])["role"], "user")
         for path in ("/fleet/op.json", "/fleet/s1.json", "/fleet/person/x.json", "/fleet/plan.json", "/api/users"):
             self.assertEqual(self.call(self.lan + path, tok=user)[0], 403, path)
         rec = json.loads(self.call(self.lan + "/records.json?cats=1", tok=user)[2])
@@ -2752,13 +2754,15 @@ class AuthTest(_AuthFixture, MediumTest):
         K.hosts_file().write_text(
             '[[hosts]]\nid = "ext-amy"\nssh = "u@203.0.113.88"\nstandalone = true\nshare = "private"\nowner = "amy"\nusers = ["amy"]\n'
         )
-        # 1. GET / 无 snapshot.json 时即使存在未过滤 index.html 也返回 503，绝不回退泄露静态页
+        # 1. GET / 无快照时仍返回共享壳，绝不回退到未过滤的静态页
         (state_dir() / "index.html").write_text("<html>UNFILTERED_SECRET_STATIC</html>")
         snap_f = state_dir() / "snapshot.json"
         if snap_f.exists():
             snap_f.unlink()
         st_idx, _, bd_idx = self.call(self.lan + "/", tok=admin)
-        self.assertEqual(st_idx, 503)
+        self.assertEqual(st_idx, 200)
+        self.assertIn(b"__LABMON_BOOT_SCRIPTS__", bd_idx)
+        self.assertEqual(self.call(self.lan + "/overview.json", tok=admin)[0], 503)
         self.assertNotIn("UNFILTERED_SECRET_STATIC", bd_idx.decode())
 
         # 2. 管理员对他人个人私有主机 ext-amy 的所有使用与运维路由均 403 拒绝
@@ -5129,8 +5133,9 @@ class CacheGzipEtagTest(MediumTest):
         self.assertEqual(hd_ov.get("content-encoding"), "gzip")
         html_ov = gzip.decompress(b_ov).decode()
         self.assertIn(f'href="assets/{ov_css}"', html_ov)
-        self.assertIn(f'src="assets/{common_js}"', html_ov)
-        self.assertIn(f'src="assets/{ov_js}"', html_ov)
+        self.assertIn(f'as="script" href="assets/{common_js}"', html_ov)
+        self.assertIn(f'as="script" href="assets/{ov_js}"', html_ov)
+        self.assertIn('src="assets/web-boot.', html_ov)
         self.assertNotIn('src="/assets/', html_ov)
         st, _, b304 = self._req(base, "/", cookie=sid, headers={"Accept-Encoding": "gzip", "If-None-Match": hd_ov["etag"]})
         self.assertEqual((st, b304), (304, b""))
@@ -5744,8 +5749,41 @@ class ServePerf518Test(MediumTest):
         conn.close()
 
 
+class OverviewShellTest(MediumTest):
+    def test_shared_shell_before_collection(self):
+        fixtures.isolated(self, primary=True, reset_overview=True)
+        boss = fixtures.make_token()
+        user = fixtures.make_token("amy", role="user", scopes=("read",))
+        self.assertEqual(fixtures.memory_get("/", None)[0], 302)
+        for path in ("/api/me", "/overview.json"):
+            self.assertEqual(fixtures.memory_get(path, None)[0], 401)
+        self.assertEqual(fixtures.memory_get("/overview.json", user)[0], 503)
+        with (mock.patch.object(S, "_HTML_CACHE", S.OrderedDict()),
+              mock.patch.object(S, "_overview_packed_with_ident", side_effect=AssertionError),
+              mock.patch.object(Handler, "_me_packed", side_effect=AssertionError),
+              mock.patch.object(U, "view", side_effect=AssertionError),
+              mock.patch.object(C, "render_page_raw", wraps=C.render_page_raw) as render):
+            code, headers, html = fixtures.memory_get("/", boss)
+            self.assertEqual(code, 200)
+            self.assertEqual(headers["Cache-Control"], "private, no-cache")
+            self.assertIn(b"__LABMON_BOOT_SCRIPTS__", html)
+            self.assertNotRegex(html, rb'let (ME|D) |labmon-(offline-)?data|boss|amy')
+            self.assertEqual(headers["X-Labmon-UI-Version"], C.ui_version())
+            tag = headers["ETag"]
+            self.assertEqual(fixtures.memory_request("/index.html", user, entry="public", etag=tag)[0], 304)
+            save_json(state_dir() / "snapshot.json", {"hosts": [], "projects": [], "generated": 1})
+            code, forced, body = fixtures.memory_request("/?_ui=1", user, etag=tag)
+            self.assertEqual((code, body), (200, html))
+            self.assertEqual(forced["Cache-Control"], "no-store")
+            self.assertNotIn("ETag", forced)
+            self.assertEqual(render.call_count, 1)
+            key = ("overview-shell", "zh-CN")
+            self.assertEqual(list(S._HTML_CACHE), [key])
+            self.assertEqual(S._HTML_CACHE[key][0], ("zh-CN", C.asset_sig()))
+
+
 class ServePerf524Test(MediumTest):
-    """#524：首屏 / 与 /p/<id>/ HTML 整页缓存与 304 零重算、用户/入口/配置隔离、/records.json 304 零扫描、
+    """#524：总览按语言缓存，项目页按用户与入口隔离，HTML 命中 304 零重算、/records.json 304 零扫描、
     /p/<id>/events.json 精确输入签名缓存与失效、POST /collect?fresh 内网 90s vs 公网 45s 及缓存复用。"""
 
     def _req(self, base, path, *, method="GET", tok=None, headers=None, body=None):
@@ -5824,13 +5862,14 @@ class ServePerf524Test(MediumTest):
     def _check_cached_html(self, tok_boss, pid, lan):
         import gzip
 
-        # 1. GET / 首屏命中缓存后 304 零重算、200 复用预压缩 gzip，且 < 安全转义为 \u003c
+        # 1. GET / 首屏命中缓存后 304 零重算、200 复用预压缩 gzip，且不含任何快照或账号数据
         st, hd1, b1 = self._req(lan, "/", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
         self.assertEqual(st, 200)
         self.assertEqual(hd1.get("content-encoding"), "gzip")
         html1 = gzip.decompress(b1).decode("utf-8")
-        self.assertIn(r"\u003c/script>\u003c!--xss", html1)
-        self.assertIn('"entry": "lan"', html1)
+        self.assertNotIn("xss", html1)
+        self.assertNotIn('"entry"', html1)
+        self.assertIn("__LABMON_BOOT_SCRIPTS__", html1)
         with mock.patch.object(U, "view", side_effect=AssertionError("命中 HTML 缓存不应重跑 U.view")), \
                 mock.patch.object(C, "render_page_raw", side_effect=AssertionError("命中 HTML 缓存不应重渲染")):
             st304, _, b304 = self._req(lan, "/", tok=tok_boss, headers={"Accept-Encoding": "gzip", "If-None-Match": hd1["etag"]})
@@ -5854,24 +5893,18 @@ class ServePerf524Test(MediumTest):
         import gzip
         from labmon import ephemeral as EP
 
-        # 3. 切换用户（amy vs boss）与切换入口（lan vs public）严格隔离，绝不串缓存
-        st_u, hd_u, b_u = self._req(lan, "/", tok=tok_amy, headers={"Accept-Encoding": "gzip"})
-        self.assertEqual(st_u, 200)
-        self.assertNotEqual(hd_u["etag"], hd1["etag"])
-        html_u = gzip.decompress(b_u).decode("utf-8")
-        self.assertIn('"role": "user"', html_u)
-        self.assertNotIn("s1", html_u)
+        # 3. 同语言跨账号、入口共用一份壳，身份信息只从各自的 /api/me 获取。
+        for base, token, role, entry in ((lan, tok_amy, "user", "lan"), (pub, tok_boss, "admin", "public")):
+            st, hd, body = self._req(base, "/", tok=token, headers={"Accept-Encoding": "gzip"})
+            self.assertEqual((st, hd["etag"]), (200, hd1["etag"]))
+            self.assertNotIn('"role"', gzip.decompress(body).decode())
+            me = json.loads(self._req(base, "/api/me", tok=token)[2])
+            self.assertEqual((me["role"], me["entry"]), (role, entry))
 
-        st_pub, hd_pub, b_pub = self._req(pub, "/", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
-        self.assertEqual(st_pub, 200)
-        self.assertNotEqual(hd_pub["etag"], hd1["etag"])
-        self.assertIn('"entry": "public"', gzip.decompress(b_pub).decode("utf-8"))
-
-        # 4. 修改个人 Colab / 权限或模板签名后立即失效
+        # 4. 个人数据变动不影响壳，模板签名变动才重建。
         EP.save_colab("boss", {"balance": 88.0}, t=now)
-        st_c, hd_c, _ = self._req(lan, "/", tok=tok_boss, headers={"Accept-Encoding": "gzip", "If-None-Match": hd1["etag"]})
-        self.assertEqual(st_c, 200)
-        self.assertNotEqual(hd_c["etag"], hd1["etag"])
+        st_c, hd_c, body = self._req(lan, "/", tok=tok_boss, headers={"Accept-Encoding": "gzip", "If-None-Match": hd1["etag"]})
+        self.assertEqual((st_c, hd_c["etag"], body), (304, hd1["etag"], b""))
 
         with mock.patch.object(C, "asset_sig", return_value=("fake-shell-v2",)), \
                 mock.patch.object(C, "render_page_raw", wraps=C.render_page_raw) as spy_render:
@@ -7252,18 +7285,20 @@ class ServeMemCache530Test(MediumTest):
             self.assertEqual(st_gz2, 200)
             self.assertEqual(b_gz2, b_gz)
 
-        # 多用户隔离与内/公网入口 HTML 隔离
+        # 多用户 JSON 隔离，内外网共用同语言的总览壳
         st_al, _, b_al = self._req(lan, "/overview.json", tok=tok_alice)
         self.assertEqual(st_al, 200)
         self.assertNotEqual(b_al, b_id)
         st_pub, _, b_pub = self._req(pub, "/", tok=tok_boss)
         st_lan, _, b_lan = self._req(lan, "/", tok=tok_boss)
         self.assertEqual((st_pub, st_lan), (200, 200))
-        self.assertIn(b'"entry": "public"', b_pub)
-        self.assertIn(b'"entry": "lan"', b_lan)
+        self.assertEqual(b_pub, b_lan)
+        self.assertNotIn(b'"entry"', b_pub)
         with SV._RESP_CACHE_LOCK:
             self.assertEqual(len(SV._OVERVIEW_CACHE), 2)   # boss + alice
-            self.assertEqual(len(SV._HTML_CACHE), 3)       # boss-lan-ov + boss-lan-page + boss-pub-ov
+            self.assertEqual(len(SV._HTML_CACHE), 2)       # 总览壳与项目页
+            key = ("overview-shell", "zh-CN")
+            self.assertEqual(SV._HTML_CACHE[key][0], ("zh-CN", C.asset_sig()))
 
     def test_server_sync_cleans_dead_leaving_projects(self):
         """#530：Server.sync() 自动清理 self.leaving 中 not p.alive 的已退出项目引用，保留仍在收尾的线程。"""

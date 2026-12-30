@@ -1582,5 +1582,13 @@
   "per_host_cap_unsup": "This queue type does not support per-host limits.",
   "per_host_clear_sum": "Clear per-host cap",
   "cpu_soft_quota_note": "Quota {n} cores",
-  "cpu_soft_quota_tip": "{nproc} host cores total (CPU usage is host-wide); scheduling quota {quota} cores"
+  "cpu_soft_quota_tip": "{nproc} host cores total (CPU usage is host-wide); scheduling quota {quota} cores",
+  "boot_loading": "Loading…",
+  "boot_waiting": "Initial collection has not finished yet. Retrying automatically.",
+  "boot_mismatch": "Session identity does not match the snapshot. Please retry.",
+  "boot_net_err": "Unable to reach the board right now. Please retry.",
+  "boot_http_err": "Failed to load initial data",
+  "boot_script_err": "Failed to load page scripts. Please reload.",
+  "boot_retry": "Retry",
+  "boot_reload": "Reload"
 }

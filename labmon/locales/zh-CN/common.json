@@ -1582,5 +1582,13 @@
   "per_host_cap_unsup": "该队列类型不支持每机上限。",
   "per_host_clear_sum": "清除每机上限",
   "cpu_soft_quota_note": "配额 {n} 核",
-  "cpu_soft_quota_tip": "整机共 {nproc} 核（CPU 用量为整机统计），调度配额 {quota} 核"
+  "cpu_soft_quota_tip": "整机共 {nproc} 核（CPU 用量为整机统计），调度配额 {quota} 核",
+  "boot_loading": "加载中…",
+  "boot_waiting": "第一次采集还没完成，稍候自动刷新。",
+  "boot_mismatch": "会话身份与当前快照不一致，请重试。",
+  "boot_net_err": "暂时无法连接到看板服务，请重试。",
+  "boot_http_err": "首屏数据加载失败",
+  "boot_script_err": "页面脚本加载失败，请刷新重试。",
+  "boot_retry": "重试",
+  "boot_reload": "刷新页面"
 }

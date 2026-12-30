@@ -27,7 +27,7 @@ function mkDoc() {
     getElementById(id) { if (!byId.has(id)) { const e = mkEl(); e.id = id; byId.set(id, e); } return byId.get(id); },
     querySelector() { return null; }, querySelectorAll() { return []; },
     addEventListener(type, fn, opt) { (doc.on[type] ||= []).push({fn, cap: opt === true || !!opt?.capture}); }, removeEventListener() {}, createElement: mkEl,
-    documentElement: mkEl("html"), body: mkEl("body"), title: "", hidden: false, visibilityState: "visible", on: {},
+    documentElement: mkEl("html"), head: mkEl("head"), body: mkEl("body"), title: "", hidden: false, visibilityState: "visible", on: {},
   };
   doc.activeElement = doc.body;
   return doc;
@@ -61,7 +61,7 @@ function compilePage(script, filename, hasExplicitMe) {
     const srcD = script.replace(/^let D = .*$/m, 'let D = JSON.parse(__takeInit("d"));');
     if (srcD === script) throw new Error("脚本里没有 `let D = …` 这一行");
     const hasMe = /^let ME = .*$/m.test(srcD);
-    const unfilledMe = hasMe && /^let ME = \/\*__ME__\*\/null;/m.test(srcD);
+    const unfilledMe = hasMe && (/^let ME = \/\*__ME__\*\/null;/m.test(srcD) || (srcD.includes("labmon-offline-data") && /^let ME = null;/m.test(srcD)));
     const srcDMe = hasMe ? srcD.replace(/^let ME = .*$/m, 'let ME = JSON.parse(__takeInit("me"));') : srcD;
     entry = {hasMe, unfilledMe, srcD, srcDMe, scripts: new Map()};
     PAGE_CACHE.set(script, entry);
@@ -76,12 +76,7 @@ function compilePage(script, filename, hasExplicitMe) {
   return {compiled, wantMe};
 }
 
-// 建一个上下文并把页面脚本跑起来：脚本开头 `let D = …;`（及需要替换的 `let ME = …;`）按传入快照注入
-// protocol：缺省 http:（经看板服务打开，LIVE 为真）；file: 是直接打开渲染出的文件；embed：项目页嵌在工作台的 iframe 里（window.top 不是自己）
-// me：页面上的 ME（看板服务发页面时填的「我是谁」）；不给时模板里还没填的按管理员（ADMIN_ME），看板服务已填好的（部署时的 smoke.js）照原样
-// fetch：页面一装进来就拿到的 fetch（common.js 在它外面包一层：401 回登录页）；缺省永远不回
-// path：经看板服务打开时的路径（缺省 /：工作台在看板根）；反代加了前缀的写 /pfx/、/pfx/p/proj-a/（#165）
-function mkCtx(script, D, {hash = "#/", filename = "page.js", protocol = "http:", embed = false, me, fetch, path = "/", search = "", i18n} = {}) {
+function mkBaseCtx({hash = "#/", protocol = "http:", embed = false, fetch, path = "/", search = "", i18n} = {}) {
   const qs = search && !search.startsWith("?") ? "?" + search : (search || "");
   const ctx = vm.constants?.DONT_CONTEXTIFY ? vm.createContext(vm.constants.DONT_CONTEXTIFY) : vm.createContext({});
   Object.assign(ctx, {
@@ -107,6 +102,17 @@ function mkCtx(script, D, {hash = "#/", filename = "page.js", protocol = "http:"
   ctx.window = ctx.top = ctx.self = ctx.parent = ctx.globalThis = ctx;
   if (i18n && typeof i18n === "object") ctx.__LABMON_I18N__ = structuredClone(i18n);
   if (embed) ctx.top = ctx.parent = {frameChanged() {}};
+  return ctx;
+}
+
+// 建一个上下文并把页面脚本跑起来：脚本开头 `let D = …;`（及需要替换的 `let ME = …;`）按传入快照注入
+// protocol：缺省 http:（经看板服务打开，LIVE 为真）；file: 是直接打开渲染出的文件；embed：项目页嵌在工作台的 iframe 里（window.top 不是自己）
+// me：页面上的 ME（看板服务发页面时填的「我是谁」）；不给时模板里还没填的按管理员（ADMIN_ME），看板服务已填好的（部署时的 smoke.js）照原样
+// fetch：页面一装进来就拿到的 fetch（common.js 在它外面包一层：401 回登录页）；缺省永远不回
+// path：经看板服务打开时的路径（缺省 /：工作台在看板根）；反代加了前缀的写 /pfx/、/pfx/p/proj-a/（#165）
+function mkCtx(script, D, opts = {}) {
+  const {filename = "page.js", me} = opts;
+  const ctx = mkBaseCtx(opts);
   const {compiled, wantMe} = compilePage(script, filename, me !== undefined);
   const init = {d: JSON.stringify(D), me: wantMe ? JSON.stringify(me === undefined ? ADMIN_ME : me) : null};
   Object.defineProperty(ctx, "__takeInit", {
@@ -146,4 +152,26 @@ function fire(ctx, type, target, extra = {}) {
 // 渲染结果的文字里漏出的 NaN / undefined / Infinity：返回前后一段上下文，没有返回 null（check.js 与部署时的 smoke.js 共用）
 const leak = html => { const m = /\b(NaN|undefined|Infinity)\b/.exec(html); return m ? html.slice(Math.max(0, m.index - 80), m.index + 40) : null; };
 
-module.exports = {mkEl, mkDoc, mkCtx, run, fire, freezeClock, leak, ADMIN_ME};
+// 走真实在线轻壳启动器（不正则替换 let D / let ME）：执行 inline 配置 + defer 预置脚本，再由 web_boot.js 并发拉取 api/me 与 overview.json 后按序执行启动脚本。
+async function mkBootCtx(syncParts, deferEntries, readAsset, opts = {}) {
+  const ctx = mkBaseCtx(opts);
+  ctx.__LABMON_MANUAL_BOOT__ = true;
+  for (const part of syncParts) new vm.Script(part, {filename: opts.inlineFilename || "overview-shell.js"}).runInContext(ctx);
+  for (const item of deferEntries) new vm.Script(item.code, {filename: item.src}).runInContext(ctx);
+  if (typeof ctx.loadOverviewBootstrap !== "function") throw new Error("在线总览壳未加载 web_boot.js");
+  const loadScript = src => {
+    const code = readAsset(src);
+    new vm.Script(code, {filename: src}).runInContext(ctx);
+    return Promise.resolve(src);
+  };
+  const result = await ctx.loadOverviewBootstrap({
+    fetch: opts.fetch || ctx.fetch,
+    loadScript,
+    setTimeout: opts.setTimeout || ctx.setTimeout,
+    clearTimeout: opts.clearTimeout || ctx.clearTimeout,
+    retryDelayMs: opts.retryDelayMs ?? 0,
+  });
+  return {ctx, result};
+}
+
+module.exports = {mkEl, mkDoc, mkBaseCtx, mkCtx, mkBootCtx, run, fire, freezeClock, leak, ADMIN_ME};

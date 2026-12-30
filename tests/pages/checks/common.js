@@ -20,7 +20,13 @@ module.exports = function register(ctx) {
   t("syntax", "page.html 的脚本能编译", () => new vm.Script(pgSrc, {filename: "page.js"}));
   t("syntax", "渲染出的页面各只有 1 个防闪白 <script id=\"theme-init\"> 与 1 个主 <script>（数据里的 </script> 已转义）", () => {
     for (const [name, html] of [["overview.html", ovHtml], ["page.html", pgHtml], ["login.html", ctx.lgHtml]]) {
-      ok((html.match(/<script\b/g) || []).length === 2, `${name} 应恰有 2 个 <script>`);
+      const want = name === "overview.html" ? 3 : 2;
+      ok((html.match(/<script\b/g) || []).length === want, `${name} 应恰有 ${want} 个 <script>`);
+      if (name === "overview.html") {
+        const dm = html.match(/<script id="labmon-offline-data" type="application\/json">([\s\S]*?)<\/script>/);
+        ok(!!dm && !dm[1].includes("<"), "overview.html 缺少安全转义的 #labmon-offline-data");
+        JSON.parse(dm[1]);
+      }
       const m = html.match(/<script id="theme-init">([\s\S]*?)<\/script>/);
       ok(!!m, `${name} 缺少 <script id="theme-init">`);
       has(ovHtml, m[0], name + " 须与工作台共用一致的首屏脚本");

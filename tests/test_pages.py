@@ -58,7 +58,7 @@ class PagesTest(LargeTest):
         t0 = time.time()
         cls.render_dir = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
         w = cls.render_dir
-        # 用恶意快照渲染：数据里带 </script> 与 <!--，页面必须仍只有一个 <script>；脚本本身与数据无关（第一行 let D 由桩替换）
+        # 用恶意快照渲染：数据里带 </script> 与 <!--，页面必须仍只有一个普通 <script>，其中 let D 由桩替换
         C.write_page("overview.html", S.overview_evil(), Path(w, "overview.html"), title="调度总览")
         C.write_page("page.html", S.project_evil(), Path(w, "page.html"), title="题" + S.BAD)
         cls.html = {}
@@ -115,7 +115,7 @@ class PagesTest(LargeTest):
 
     def test_write_page_escapes_data_and_title(self):
         """数据里的 < 转成 \\u003c、标题转义：恶意字符串进不了页面结构。"""
-        for name, h in self.html.items():                                   # 只有一个 <script>：check.js 的 syntax 组数过
+        for name, h in self.html.items():                                   # 普通脚本只有一个，数据块另计
             self.assertNotIn("<i id=x>", h, name)
             self.assertNotIn("<!--<script>", h, name)
             self.assertNotIn("/*__DATA__*/null", h, name)
@@ -138,9 +138,11 @@ class PagesTest(LargeTest):
         pg_ext = C.render_page("page.html", {**S.project(), "sentinel": sentinel}, title="项目页", asset_prefix="../../assets/")
         self.assertIn(f'href="assets/{ov_css}"', ov_ext)
         self.assertIn(f'src="assets/{ov_i18n}"', ov_ext)
-        self.assertIn(f'src="assets/{common_js}"', ov_ext)
-        self.assertIn(f'src="assets/{ov_js}"', ov_ext)
-        self.assertIn(sentinel, ov_ext)
+        self.assertIn(f'as="script" href="assets/{common_js}"', ov_ext)
+        self.assertIn(f'as="script" href="assets/{ov_js}"', ov_ext)
+        self.assertNotIn(sentinel, ov_ext)
+        self.assertNotIn('id="labmon-data"', ov_ext)
+        self.assertIn('src="assets/web-boot.', ov_ext)
         self.assertIn(f'href="../../assets/{pg_css}"', pg_ext)
         self.assertIn(f'src="../../assets/{pg_i18n}"', pg_ext)
         self.assertIn(f'src="../../assets/{common_js}"', pg_ext)
@@ -148,23 +150,18 @@ class PagesTest(LargeTest):
         self.assertIn(sentinel, pg_ext)
         self.assertLess(len(ov_ext), len(self.html["overview"]) // 3)
         self.assertLess(len(pg_ext), len(self.html["page"]) // 2)
-        # #519/#1710：<head> 预加载顺序（CSS + i18n defer + common defer + 页面 defer 均在 </head> 与 application/json DATA 之前）+ 紧凑 JSON
-        for label, html, css_n, i18n_n, js_n in (
-            ("overview", ov_ext, f"assets/{ov_css}", f"assets/{ov_i18n}", f"assets/{ov_js}"),
-            ("page", pg_ext, f"../../assets/{pg_css}", f"../../assets/{pg_i18n}", f"../../assets/{pg_js}"),
-        ):
-            head_end = html.index("</head>")
-            data_pos = html.index('<script id="labmon-data" type="application/json">')
-            css_pos = html.index(f'href="{css_n}"')
-            i_pos = html.index(f'src="{i18n_n}" defer')
-            c_pos = html.index(f'src="{css_n.rsplit("/", 1)[0]}/{common_js}" defer')
-            j_pos = html.index(f'src="{js_n}" defer')
-            self.assertTrue(css_pos < i_pos < c_pos < j_pos < head_end < data_pos, f"{label} <head> 预加载顺序不对")
-            self.assertIn('JSON.parse(document.getElementById("labmon-data").textContent)', html)
+        # 项目页仍在 head 加载脚本，随后读取紧凑 JSON。
+        positions = [pg_ext.index(tag) for tag in (
+            f'href="../../assets/{pg_css}"', f'src="../../assets/{pg_i18n}" defer',
+            f'src="../../assets/{common_js}" defer', f'src="../../assets/{pg_js}" defer',
+            "</head>", '<script id="labmon-data" type="application/json">',
+        )]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn('JSON.parse(document.getElementById("labmon-data").textContent)', pg_ext)
         # #519：HTTP 拆分模式 fill(..., compact=True) 输出紧凑 JSON（无冗余空格）且 login.html 保持内联并复用内存模板缓存
         compact = C.fill("/*__DATA__*/null", "DATA", {"a": 1, "b": ["x", "<tag>"]}, compact=True)
         self.assertEqual(compact, '{"a":1,"b":["x","\\u003ctag>"]}')
-        self.assertIn(f'"sentinel":"{sentinel}"', ov_ext)
+        self.assertIn(f'"sentinel":"{sentinel}"', pg_ext)
         self.assertNotIn("login.", " ".join(assets))
         lg1 = C._pages._inline_template("login.html")
         lg2 = C._pages._inline_template("login.html")
@@ -226,8 +223,11 @@ class PagesTest(LargeTest):
             self.assertEqual(len(re.findall(r"<form\b", s)), {"overview_js/account.js": 2, "login.html": 1}.get(f, 0), f)
             if f == "common.js":
                 self.assertRegex(s, r'const postJSON = \(url, body = \{\}, how\) => api\(url, \{method: "POST", headers: \{"Content-Type": "application/json"\}')
-            # 请求都经 api（连不上时说人话、按需重试，#177）：模板里不另写 fetch；“看板服务连不上”的说法只在 common.js 的 netText
-            self.assertEqual(len(re.findall(r"\bfetch\(", s)), int(f == "common.js"), f)
+            # 总览启动时 common.js 尚未加载，只允许读请求。其余页面仍统一走 api。
+            if f == "web_boot.js":
+                self.assertNotRegex(s, r"""(?i)\bmethod\s*:\s*["'`](?!get["'`])""")
+            else:
+                self.assertEqual(len(re.findall(r"\bfetch\(", s)), int(f == "common.js"), f)
             self.assertEqual(s.count("看板服务连不上"), 0, f)
             if f == "common.js":
                 self.assertIn('t("common.net_down")', s)
@@ -245,7 +245,7 @@ class PagesTest(LargeTest):
 
     # ---- node 里的断言，按分组 ----
     def test_syntax(self):
-        """抽出的脚本能编译（与 node --check 同一件事）、页面只有一个 <script>、总览 KPI k3/k4 网格样式还在。"""
+        """抽出的脚本能编译（与 node --check 同一件事）、页面只有一个普通 <script>、总览 KPI k3/k4 网格样式还在。"""
         self._group("syntax")
 
     def test_overview(self):
@@ -2079,14 +2079,61 @@ class PreviewTest(SmallTest):
                     for f in ("index.html", "snapshot.json", "events.json"):
                         self.assertTrue(Path(d, "p", i, f).is_file(), f"p/{i}/{f}")
 
+    def _preview_get(self, directory, path, status=200):
+        from io import BytesIO
+        req = object.__new__(preview.Handler)
+        req.directory, req.prefix = str(directory), "/demo"
+        req.command, req.path, req.request_version = "GET", req.prefix + path, "HTTP/1.1"
+        req.requestline, req.headers, req.wfile = "GET " + req.path, {}, BytesIO()
+        req.log_request = lambda *args: None
+        req.do_GET()
+        head, body = req.wfile.getvalue().split(b"\r\n\r\n", 1)
+        self.assertEqual(int(head.split()[1]), status, path)
+        if path == "/api/me":
+            self.assertIn(b"Cache-Control: no-store", head)
+        return json.loads(body)
+
+    def test_preview_records_query(self):
+        from labmon import records, store
+        from labmon.http_contract import parse_records_query
+        from collections import Counter
+        from tests.fixtures import Clock
+        with tempfile.TemporaryDirectory() as d, Clock(fixed=S.NOW):
+            out = Path(d, "demo")
+            out.mkdir()
+            rows = [*S.records(), {"kind": "wait", "t": S.NOW, "msg": "等待", "host": "srv-a"}]
+            (out / "records.json").write_text(json.dumps({"rows": rows}), encoding="utf-8")
+            store.append_events(rows)
+            for query in ("", "limit=0", "view=all&cats=1&limit=2", "view=alerts&cats=1", "view=ops&cats_only=1",
+                          "cat=report&pending=1&cats=1", "cat=notify&nres=suppressed&cats=1&to=amy",
+                          f"host=srv-a&since={S.NOW-500}&before={S.NOW-250}&cats=1", "view=all&days=1&cats_only=1",
+                          "view=report&pending=true&cats_only=1&limit=0&before=1", "q=alpha&cats=1"):
+                with self.subTest(query=query):
+                    path = "/records.json?" + query
+                    result = self._preview_get(d, path)
+                    q = parse_records_query(path, S.NOW)
+                    cats, views = (Counter(), Counter()) if q.cats or q.cats_only else (None, None)
+                    data = records.records(host=q.host, who=q.who, cat=q.cat, q=q.q, since=q.since, before=q.before,
+                                           limit=q.limit + 1, view=q.view, pending=q.pending, to=q.to, nres=q.nres,
+                                           out_cats=cats, out_views=views, cats_only=q.cats_only)
+                    expected = {"view": q.view, "cats": cats, "views": views}
+                    if q.since:
+                        expected["since"] = q.since
+                    if not q.cats_only:
+                        expected.update(rows=data[:q.limit], more=len(data) > q.limit)
+                    self.assertEqual(result, expected)
+            for bad in ("limit=-1", "before=inf", "since=nan", "days=-1", "view=bad", "cats_only=x", "pending=2"):
+                self.assertIn("error", self._preview_get(d, "/records.json?" + bad, 400))
+
     def test_build_as_accounts(self):
-        """--as（#160）：ME 照看板服务填进两页，/api/me 与登录页写出来；管理员另有 /api/users，普通用户的快照没有组内服务器。"""
+        """--as（#160）：项目页填 ME，总览按账号取 JSON，/api/me 与登录页写出来；管理员另有 /api/users，普通用户的快照没有组内服务器。"""
         for who in preview.AS:
             with self.subTest(who), tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"LABMON_STATE": d + "/st"}):
                 try:
-                    out = Path(d, "site")
+                    out = Path(d, "demo")
                     ids = preview.build(out, "normal", preview.accounts(who))
-                    me = json.loads(Path(out, "api", "me.json").read_text(encoding="utf-8"))
+                    me = json.loads(Path(out, "me.json").read_text(encoding="utf-8"))
+                    self.assertEqual(self._preview_get(d, "/api/me"), me)
                     self.assertEqual((me["name"], me["entry"], me["ops"]), {"admin": ("boss", "lan", True), "public": ("boss", "public", False), "user": ("amy", "lan", False), "empty": ("carol", "lan", False)}[who])
                     self.assertEqual(Path(out, "api", "users.json").exists(), who in ("admin", "public"))
                     self.assertIn("用设置码激活", Path(out, "login.html").read_text(encoding="utf-8"))
@@ -2719,7 +2766,7 @@ class HostMaintenancePageTest(LargeTest):
                     "const h=run(ctx,'diskTab()');\n"
                     "console.log(JSON.stringify({live:run(ctx,'LIVE'),pub:h.includes('orbit-v1')&&h.includes('halo-7b'),tm:h.includes('tm-svg-dsk')}));\n"
                 )
-                embedded = json.loads(src.split("let D = ", 1)[1].split(";\n", 1)[0])
+                embedded = json.loads(src.split('<script id="labmon-offline-data" type="application/json">', 1)[1].split("</script>", 1)[0])
                 p = self._run_maint_node(js, {"html": src, "data": embedded})
                 self.assertEqual(p.returncode, 0, p.stderr)
                 res = json.loads(p.stdout.strip())

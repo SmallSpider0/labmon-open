@@ -400,7 +400,7 @@ def _ver_cache_load(
 
 
 def _overview_packed_with_ident(who: U.Ident, overview: Overview | None = None, *, need: _Scope = "read", admin: bool = False) -> tuple[_Packed | None, U.Ident]:
-    """获取 /overview.json 轻量化预计算响应缓存及复核后的最新身份（供 _overview_packed 与首屏 / 复用，#968）。"""
+    """获取 /overview.json 轻量化预计算响应缓存及复核后的最新身份（#968）。"""
     f = state_dir() / "snapshot.json"
 
     def _parts(u: U.Ident) -> tuple[tuple, tuple] | None:
@@ -420,7 +420,7 @@ def _overview_packed_with_ident(who: U.Ident, overview: Overview | None = None, 
 
 
 def _overview_packed(who: U.Ident, overview: Overview | None = None, *, need: _Scope = "read", admin: bool = False) -> _Packed | None:
-    """获取 /overview.json 轻量化预计算响应缓存（供 /overview.json、首屏 /、POST /collect 复用，#524/#528/#530/#968）。"""
+    """获取 /overview.json 轻量化预计算响应缓存（供 /overview.json、POST /collect 复用，#524/#528/#530/#968）。"""
     return _overview_packed_with_ident(who, overview, need=need, admin=admin)[0]
 
 
@@ -3408,19 +3408,14 @@ class Handler(BaseHTTPRequestHandler):
         return self._send_packed(packed, "text/html; charset=utf-8", cache="private, no-cache")
 
     def _get_overview_page(self, who: U.Ident, path: str) -> None:
-        r = self._matched_route
-        packed, who = _overview_packed_with_ident(who, self._live_overview, need=r.scope if r else "read", admin=bool(r and r.admin))
-        if packed is None or (packed[0] is not None and packed[0] in (b"{}", b"null", b"")):
-            return self._send(503, "<meta charset=utf-8><meta http-equiv=refresh content=5><p>第一次采集还没完成，稍候自动刷新。")
-        me_json, me_sig = self._me_packed(who)
         snapshot = C.asset_snapshot()
         self._page_version = snapshot.bundle.ui_version
         shell_sig = C.asset_sig(snapshot)
-        hkey = ("overview", str(state_dir()), str(hosts_file()), who.name, who.role, self.entry, self._lang)
-        hver = (self._lang, packed[2], me_sig, shell_sig)
+        hkey = ("overview-shell", self._lang)
+        hver = (self._lang, shell_sig)
         hpacked = _ver_cache_get(_HTML_CACHE, hkey, hver)
         if hpacked is None:
-            html = C.fill_raw(C.render_page_raw("overview.html", _packed_raw(packed).decode("utf-8"), asset_prefix="assets/", snapshot=snapshot, lang=self._lang), "ME", me_json)
+            html = C.render_page_raw("overview.html", asset_prefix="assets/", snapshot=snapshot, lang=self._lang)
             hpacked = _pack_response(html.encode("utf-8"))
             _ver_cache_put(_HTML_CACHE, hkey, hver, hpacked, _HTML_CACHE_MAX)
         return self._send_page(hpacked)
@@ -5955,7 +5950,7 @@ ROUTES = [
     _R("POST", r"/api/fleet/adopt", "admin", admin=True, lan=True, handler="_api_fleet_adopt"),      # 一键纳管未登记运行中 SCM 作业为自用主机（#890/#1100），仅内网管理员
     _R("GET", r"/assets/.*", "read", handler="_get_asset"),                     # 静态 JS/CSS 白名单资源（#460）：须登录，不匿名暴露；非法或未知路径由 _get_asset 回 404
     _R("GET", r"/intro\.html", "read", handler="_get_intro_html"),                                 # 按需图文版架构与算法介绍（#757，复用 docs/intro.html，须登录）
-    _R("GET", r"/|/index\.html", "read", handler="_get_overview_page"),        # 工作台首页：普通用户只看到自己的（users.view）
+    _R("GET", r"/|/index\.html", "read", handler="_get_overview_page"),        # 工作台首页：登录后按语言共享页面壳
     _R("GET", r"/overview\.json", "read", handler="_get_overview_json"),       # 工作台快照：普通用户只看到自己的（users.view）
     _R("GET", r"/records\.json", "read", handler="_get_records_json"),         # 记录流：普通用户只看到自己的（users.visible）
     _R("GET", r"/collect/status\.json", ("project", "deploy"), admin=True, handler="_get_collect_status"),
