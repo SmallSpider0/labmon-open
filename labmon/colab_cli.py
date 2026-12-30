@@ -1070,12 +1070,100 @@ _IDEMPOTENT_COLAB_CMDS = frozenset({"sessions", "status", "usage", "ls", "stop"}
 # 固定脚本只在 colab 所属环境运行。先关闭库的输出通道，再导入上游，
 # 避免请求异常、日志和退出时的回溯把代理地址或令牌带出子进程。
 _ASSIGNMENT_SCRIPT = r"""
-import json, logging, os, sys
+import json, logging, os, sys, time
 reply = os.dup(1)
 with open(os.devnull, "w") as sink:
     os.dup2(sink.fileno(), 1)
     os.dup2(sink.fileno(), 2)
 logging.disable(logging.CRITICAL)
+
+def bounded(until, fn, *args, **kwargs):
+    # WebSocket 建连、持续输出和关闭通道都可能超过空闲超时。主线程须能在父进程强杀前回收。
+    from concurrent.futures import Future
+    from threading import Thread
+    result = Future()
+    def invoke():
+        try:
+            result.set_result(fn(*args, **kwargs))
+        except BaseException as exc:
+            result.set_exception(exc)
+    Thread(target=invoke, daemon=True).start()
+    return result.result(timeout=max(0, until - time.monotonic()))
+
+def execute(rt, p):
+    from jupyter_kernel_client import manager
+    from threading import Event
+    remaining = p["deadline"] - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError()
+    reserve = min(2, remaining / 3)
+    work_until = p["deadline"] - reserve
+    close_until = p["deadline"] - reserve / 2
+    owned = rt.kernel_id is None
+    kernels = rt.url.rstrip("/") + "/api/kernels"
+    fetch = manager.fetch
+    pending = None
+    attempted = False
+    created = Event()
+
+    def delete(target):
+        url, token, headers = target
+        try:
+            return fetch(url, method="DELETE", token=token, headers=headers, timeout=reserve / 2)
+        except Exception as exc:
+            response = getattr(exc, "response", None)
+            if getattr(response, "status_code", None) not in (404, 410):
+                raise
+            return response
+
+    def start(request, kw):
+        # 上游握手后才填 rt.kernel_id，且启动超时会换客户端重试。一次命令只允许创建一次。
+        nonlocal pending, attempted
+        if request not in (kernels, rt.url + "/api/kernels"):
+            raise ValueError()
+        if not owned or attempted or time.monotonic() >= work_until:
+            raise TimeoutError()
+        attempted = True
+        try:
+            kw["timeout"] = min(kw["timeout"], close_until - time.monotonic())
+            response = fetch(request, **kw)
+            kid = response.json()["id"]
+            if not kid or kid in (".", "..") or any(c in kid for c in "/?#%"):
+                raise ValueError()
+            pending = (kernels + "/" + kid, kw["token"], kw["headers"])
+        finally:
+            created.set()
+        if time.monotonic() >= work_until:
+            raise TimeoutError()
+        return response
+
+    def tracked(request, **kw):
+        nonlocal pending
+        if kw.get("method") == "POST":
+            return start(request, kw)
+        if kw.get("method") == "DELETE":
+            if not pending or request != pending[0]:
+                raise ValueError()
+            response = delete(pending)
+            pending = None
+            return response
+        return fetch(request, **kw)
+
+    # 仅在一次性子进程内跟踪 Jupyter 的 HTTP 请求，不向父进程传递代理凭据。
+    manager.fetch = tracked
+    try:
+        return bounded(work_until, rt.execute_code, p["source"], timeout=p["idle"])
+    finally:
+        # stop 可能在关通道时失败，也会吞掉 DELETE 异常。只补删本次 POST 返回的内核。
+        try:
+            bounded(close_until, rt.stop, shutdown_kernel=owned)
+        finally:
+            # 截止时 POST 可能仍在途，等它交出 ID，禁止凭会话列表猜测归属。
+            if attempted:
+                created.wait(max(0, close_until - time.monotonic()))
+            target = pending
+            if target:
+                delete(target)
 
 def run(p):
     from colab_cli.common import State, AuthProvider
@@ -1109,17 +1197,13 @@ def run(p):
         ContentsClient(session).upload(*p["paths"])
         return ""
     from colab_cli.runtime import ColabRuntime
-    rt = ColabRuntime(url=info.url, token=info.token)
-    try:
-        outputs = rt.execute_code(p["source"], timeout=p["idle"])
-        if any(o.get("output_type") == "error" for o in outputs):
-            raise ValueError()
-        text = "".join(o["text"] for o in outputs if o.get("output_type") == "stream" and o.get("name") == "stdout")
-        if info.token in text or info.url.rstrip("/") in text or "colab-runtime-proxy-token" in text.lower():
-            raise ValueError()
-        return text
-    finally:
-        rt.stop(shutdown_kernel=False)
+    outputs = execute(ColabRuntime(url=info.url, token=info.token), p)
+    if any(o.get("output_type") == "error" for o in outputs):
+        raise ValueError()
+    text = "".join(o["text"] for o in outputs if o.get("output_type") == "stream" and o.get("name") == "stdout")
+    if info.token in text or info.url.rstrip("/") in text or "colab-runtime-proxy-token" in text.lower():
+        raise ValueError()
+    return text
 
 try:
     result = run(json.load(sys.stdin))
@@ -1156,7 +1240,7 @@ def endpoint_runner(runner: Runner, endpoint: str, *, python: Path | None = None
         interp = python or assignment_python(argv[0])
         if not interp or action not in (("exec", "upload", "stop") if endpoint else ("sessions",)):
             return 1, "", "调用失败"
-        request = dict(action=action, endpoint=endpoint, config=config, source=source,
+        request = dict(action=action, endpoint=endpoint, config=config, source=source, deadline=deadline,
                        auth=argv[argv.index("--auth")+1] if "--auth" in argv else "",
                        paths=argv[-2:] if action == "upload" else [],
                        idle=float(argv[argv.index("--timeout")+1]) if "--timeout" in argv else timeout)
