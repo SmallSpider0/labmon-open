@@ -15,6 +15,49 @@ from .forecast_rate import (
 )
 
 
+def _single_gpu_indexable(lanes, rooms, horizon):
+    """独占单卡串行窗口。只有任一空卡都能放下任一行，才可跳过满池的整段搜索。
+
+    满池的独占卡都已被占用，无法再留实体卡。屏障仅在本轮有效，空卡释放后直接试放。
+    视界可能截断时也保留原搜索，以记录最后一次试放的具体原因。
+    """
+    if not rooms:
+        return False
+    hosts = sorted(rooms)
+    total = longest = ram = cpu = mem = 0
+    for s in lanes:
+        L = s["L"]
+        if (s["hosts"] != hosts or s["run"] or not L["project"] or s.get("chunks") or L.get("cap_new")
+                or L.get("_priv") or L.get("allowed") is not None
+                or (L.get("par") or 1) != 1 or any(s["dk"])):
+            return False
+        length = 0
+        _check_budget()
+        for r in L["jobs"]:
+            if (r["hold"] or _C.is_hold(r["name"]) or r["ngpu"] != 1 or r["excl"] != "gpu"
+                    or _P.effective_excl(1, r["excl"], r.get("share_gpu")) != "gpu" or r.get("gang") or r.get("miss") or r.get("miss_hosts")
+                    or r.get("scratch") or r.get("scratch_error") or r.get("joint_error") or r.get("durk") or not _fin(r["dur"]) or r["dur"] < 1e-6):
+                return False
+            length += r["dur"] * 60
+            cpu, ram = max(cpu, r["cpus"]), max(ram, r["ram"])
+            mem = max(mem, _S.need_mb(max(r["vram"], r.get("vram_floor") or 0)))
+        total += length
+        longest = max(longest, length)
+    capacity = 0
+    for v in rooms.values():
+        S = v.S
+        n = len(S["cards"])
+        if (not n or len({c["uuid"] for c in S["cards"]}) != n or v.own or v.ext_n or v.unk_n
+                or v.ext_reg or v.card_cap or S["tags"] or S["cut"] or S["gpu_blocked"]
+                or S["owner"] or S["ext"] or S["unacct"] or S["unacct_info"] or S["ext_busy"] or S["ext_theirs"]
+                or (S["cpu_room"] is not None and n * cpu > S["cpu_room"])
+                or (S["room"] is not None and n * ram + S["margin"] > S["room"])
+                or any(min(c["free"], _S._card_avail_cap(c)) < mem for c in S["cards"])):
+            return False
+        capacity += n
+    # 满载时间不超过总卡秒 / 卡数，非满载时最后完成的那份清单必在跑。
+    return total / capacity + longest + 1 < horizon
+
 def _live_runs(snap, now, pol):
     return [row for y in snap["jobs"] if not y["hold"] and _S.same_source(y, pol)
             if (row := _S.fair_run(_S.run_row(y, y["cards"], _rel_t1(y), now), pol)) is not None]
@@ -677,17 +720,28 @@ class _RoomHost:
 
     def spec_for(self, x, cache=None):
         """按目标物理机型号 self.model 适配任务 x 的 dur / cut / c_ref（#920/#962）。"""
-        if not x.get("hold") and self.model and x.get("durk") and getattr(x["durk"], "_has_model", False):
-            dm, dc, _ = _ps_dur_info(x["durk"], 1, self.model, x.get("dur"), x.get("cut"), cache, fallback_cr=x.get("c_ref", 1.0))
-            cr = _ps_cr_of(x["durk"], dm, self.model, cache, fallback_cr=x.get("c_ref", 1.0))
-            if dm != x.get("dur") or dc != x.get("cut") or _cr_sig(cr) != _cr_sig(x.get("c_ref")):
-                nx = dict(x, dur=dm, cut=dc)
-                if cr is not None:
-                    nx["c_ref"] = cr
-                else:
-                    nx.pop("c_ref", None)
-                return nx
-        return x
+        curve = x.get("durk")
+        if x.get("hold") or not self.model or not getattr(curve, "_has_model", False):
+            return x
+        dur, cut, ref = x.get("dur"), x.get("cut"), x.get("c_ref", 1.0)
+        # 与分档时长共用求解器缓存。空元组表示原规格，无需复制当前行。
+        key = ("spec", id(curve), self.model, dur, cut, frozenset(ref.items()) if isinstance(ref, dict) else ref)
+        diff = cache.get(key) if cache is not None else None
+        if diff is None:
+            dm, dc, _ = _ps_dur_info(curve, 1, self.model, dur, cut, cache, fallback_cr=ref)
+            cr = _ps_cr_of(curve, dm, self.model, cache, fallback_cr=ref)
+            diff = (dm, dc, cr) if dm != dur or dc != cut or _cr_sig(cr) != _cr_sig(ref) else ()
+            if cache is not None:
+                cache[key] = diff
+        if not diff:
+            return x
+        dm, dc, cr = diff
+        result = dict(x, dur=dm, cut=dc)
+        if cr is None:
+            result.pop("c_ref", None)
+        else:
+            result["c_ref"] = cr.copy() if isinstance(cr, dict) else cr
+        return result
 
     def place(self, x, t, end=None, _spec_done=False, cache=None, gpu_cpu_dyn=0.0, bar_u=None, indices=None, exact=False):
         """x 此刻在这台放不放得下（准入核心 place 判）：返回 (快照, 卡, 预计结束) 或 None（原因记在 why）。"""

@@ -524,11 +524,11 @@ Schema v10 新增 `colab_public_submissions`。池配置的 `provider_state.publ
 - **时间线估时与计划年龄**。登录后，`/overview.json` 与 `/api/overview/occ.json`（含 `plan_only=1`）共用以下可选字段。时刻均为 Unix 秒。
   - `occ[主机][]` 的 `run`、`plan` 行可带字符串 `est_kind`。`overrun` 表示已超估时，预计结束会随运行延后。`rough` 表示无可靠时长，按统计或缺省时长估计释放。两者同时成立时优先标超时。正常历史、进度、显式估时和未记录来源的旧计划省略该字段。准备阶段和历史行不标。匿名行保留枚举，沿用原有结束时间裁剪，缺少结束时间时不补造。
   - `occ_meta.plan_version` 是可见物理机所属分量的版本摘要（24 位十六进制）。单分量通常与项目车道、池排期和依赖预测共用版本，多分量按版本去重排序后汇总。明确拒绝时把拒绝原因计入摘要，原版失效或恢复都会换版。缓存命中和软节流沿用原版。无可见版本时省略。原始成员、推演机和输入版本不下发。
-  - `occ_meta[主机]` 只含可见物理机的摘要。有效的 `status.plan.t` 记为 `plan_t: number`，计划年龄为 `max(0, generated - plan_t)` 秒。worker 超预算沿用旧版时附 `reuse: "budget"`。若分量暂缺整版未来排期，总览可在原计算后 90 秒内显示上版同盘同清单仍待办的行，保留原 `plan_t` 和版本，标 `incomplete`，`reuse` 与 `reason` 同为 `budget`、`no_fc` 或 `peer_stale`。只影响时间线。暂停、排空时撤下受阻行，空队列、权限或成员变化、限额变化及资源冲突立即失效。有投影状态时可单独返回状态。无摘要省略整个对象。
+  - `occ_meta[主机]` 只含可见物理机的摘要。有效的 `status.plan.t` 记为 `plan_t: number`，计划年龄为 `max(0, generated - plan_t)` 秒。worker 仅在硬截止或退避沿用旧版时附 `reuse: "budget"`。新鲜的近景计划不回填旧行。若分量暂缺整版未来排期，总览可在原计算后 90 秒内显示上版同盘同清单仍待办的行，保留原 `plan_t` 和版本，标 `incomplete`，`reuse` 与 `reason` 同为 `budget`、`no_fc` 或 `peer_stale`。只影响时间线。暂停、排空时撤下受阻行，空队列、权限或成员变化、限额变化及资源冲突立即失效。有投影状态时可单独返回状态。无摘要省略整个对象。
   - `plan_state` 在分窗前判定。可选的 `reason` 只取下列八个值，其他原因省略。按以下顺序判定。
     - `invalid` 表示整版拒绝，原因是 `conflict` 或 `job_policy`。保留真实运行与待办，清除旧预测。
     - `reused` 表示正常复用，原因是 `hit` 或 `soft_throttled`。
-    - `incomplete` 表示 `peer_stale`、`budget`、`no_fc`、`stale` 或计划不完整。
+    - `incomplete` 表示 `peer_stale`、`budget`、`no_fc`、`stale` 或计划不完整。软预算内已排出的近景正常显示，状态为 `incomplete`，不附 `reuse`。
     - 其余计划按实际落机判定。有未来 `plan` 块或已排定开始时刻的本机等待任务为 `ready`，合法无排期为 `empty`。
   - 可选的 `gap: {kind: "par_limited", t0, t1, par, cards, idle}` 说明计划起点至首次占卡变化间已证实的并行限制。区间为 `[t0, t1)`，整数 `par` 为其中一条受限清单的并行上限，`cards` 为主机卡数，`idle` 为原计划未占的卡数。仅当本机清单窗口已满、还有待跑单卡任务、调高并行数重推能提前完工且确实用到原计划空卡时返回。区间最晚止于重推新增任务结束。该原因只解释至少一张空卡，不能据此断定所有空卡都可用。共享清单、无重推证据或证据与当前占用不符时不标。摘要不含项目、队列、任务、路径、其他主机或重推明细。
 - **联合清单排队**。`joint_status` 取 `expected`（预计本池）、`shared`（其他池也可接）、`eligible`（可承接）、`nofit`（本池规格不足）或 `skipped`（本池因单格时长上限或缺少依据跳过，由其他合规池承接）。每个池的 `queue.queued_total` 计本池专属排队，`backlog` 保留本池共享清单待领口径。`joint_eligible` 计本池可参与的联合行，`joint_waiting` 仅计等待归属本池的联合行。详情与分页包含两类任务，截断时 `items_total` 为完整条数。本人联合行带 `joint` 登记标识和 `generation`，`wait_pool` 受可见范围限制。匿名行只用 `joint=true` 标识联合。总览 `sched.unique_queued` 按可见项目去重，`pool.unique_queued` 在分页前按可见池取并集。`pool.my_unique_queued` 只计其中本人项目的普通排队与联合待领，跨池同一行只计一次，不含池外任务。旧快照缺字段时数量未知。`my_stat.queued` 仍按公平等待归属计数。

@@ -2662,6 +2662,10 @@ def plan_skew(job, host_skew):
     return 0 if job.get("clock_source") == "planner" else host_skew
 
 
+def plan_dep_end(job):
+    return None if job.get("partial_end") else job.get("t1")  # 近景未覆盖的估计仅供展示。
+
+
 def forecast_ends(st, skew=0.0):
     """从选定的计划提取依赖结束时刻，按发布机时钟校正一次。"""
     plan_ends = {}
@@ -2669,9 +2673,8 @@ def forecast_ends(st, skew=0.0):
         for ln in st["plan"].get("lanes") or ():
             pp = _ne_str(ln.get("project")) if isinstance(ln, dict) else None
             for pj in (ln.get("jobs") or ()) if pp else ():
-                nm = _ne_str(pj.get("name")) if isinstance(pj, dict) else None
-                if nm:
-                    t1_v = None if pj.get("timeout_risk") else _num(pj.get("t1"))
+                if isinstance(pj, dict) and (nm := _ne_str(pj.get("name"))):
+                    t1_v = None if pj.get("timeout_risk") else _num(plan_dep_end(pj))
                     plan_ends[(pp, nm)] = t1_v - plan_skew(pj, skew) if t1_v is not None else None
     return plan_ends
 

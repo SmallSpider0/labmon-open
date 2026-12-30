@@ -16,7 +16,7 @@ RUN_FIELDS = ("natural_t1", "timeout_at", "timeout_risk", "truncated", "timeout_
 
 
 def _dep_time(y):
-    end = y.get("t1")
+    end = _P.plan_dep_end(y)
     return _DP.TimeoutEnd(end) if end is not None and y.get("timeout_risk") else end
 
 
@@ -609,7 +609,7 @@ def _ps_dur_parts(durk, k, model, fallback_dur=None, fallback_cut=None, cache=No
     return result
 
 
-def _ps_dur_info(durk, k, model, fallback_dur=None, fallback_cut=None, cache=None, fallback_cr=1.0):
+def _ps_dur_info(durk, k, model, fallback_dur=None, fallback_cut=None, cache=None, fallback_cr: Optional[Union[float, dict]] = 1.0):
     return _ps_dur_parts(durk, k, model, fallback_dur, fallback_cut, cache, fallback_cr)[:3]
 
 
@@ -786,7 +786,7 @@ def _ps_k_of(durk, dur1, model, dkc):
     return km or None
 
 
-def _ps_cr_of(durk, dur1, model, dkc, fallback_cr=1.0):
+def _ps_cr_of(durk, dur1, model, dkc, fallback_cr: Optional[Union[float, dict]] = 1.0):
     """提取 durk 全并发档（1..CONC_MAX）的规范化参考并发度规格（复用 dkc 缓存，#962）：
     全档 1.0 返回 None；全档恒定 >1.05 返回标量；存在分档差异（如 conc=2 与 conc=4 等时长）返回紧凑 {int_k: float}。"""
     cr_map = {kk: _ps_dur_info(durk, kk, model, dur1, None, dkc, fallback_cr=fallback_cr)[2]

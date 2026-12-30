@@ -328,7 +328,9 @@ worker 每轮（10 秒）现读主机容量与各任务 PSS 内存、核数、�
 - **私有队列统一事件堆与跨池连通分量联合推演**：各机 `shared_room` 附带压缩待排摘要 `priv` 与共享清单同入统一事件堆公平竞争；多池/同盘域存在重叠物理机时按连通分量合选 1 台联合推演（代理车道标 `proxy: true`）。共享清单推演（含精确 DES 与远景流体）均输出目标主机具体物理卡号 `gpus`（纯 CPU 与占位任务为 `[]`），`plan_lanes` 序列化时透传目标机整数卡号，供总览时间线直落每台主机对应卡行。
 - 互通或有豁免项目时使用逐事件推演。每池维护本池增量，同组汇总后按目标池权重比较。未参与执行的来源仅贡献历史和在跑量。缺来源策略或版本不齐时标记 `peer_stale`。
 - **双层混合推演（近景精确 DES + 远景流体推进）**：近景保护窗内（30 分钟 / 前 32 条）及小队列（剩余同质块 `< 48` 条）100% 保持逐任务 PS 精确模拟；越过近景窗口后对连续同质长尾块复用真实 `place`/PS 探针按分层公平份额批量推进，在任一主机 `cut`、外部回归 `t_reg`、限流/回收事件、依赖解锁、份额追平或长尾留尾拐点精确回切 DES。
-- **增量缓存与 30 秒预算兜底**：`usage.jsonl` 增量读取并按类建索引，份额由 `DecayAcc` 增量累加，屏障预约跨步复用。单机、共享积压与提示重推共用 30 秒预算（`FORECAST_BUDGET_S`）。超时保留上次完整排期和原时间戳，首轮超时则排期为空。仅在输出状态时写入本轮耗时秒数 `plan.over`，有旧排期时加 `plan.reuse="budget"`。计划行用 `est_overrun` 标记滚动外推，无可靠时长的在跑行保留 `t1=null`，另报 `est_end=true` 与统计释放时刻 `est_t1`。本机调高并行数的重推在 `more.extra` 记录当场启动的单卡行 `[卡序号, 结束秒]`，供[时间线](api.md)核对空卡。
+- **推演预算与发布**：`usage.jsonl` 增量读取并按类建索引，份额由 `DecayAcc` 增量累加，屏障预约跨步复用。从采集开始共用一个时钟。共享积压保留 30 天预约视界，超过 2 秒软预算后在完整事件之间收尾，至少先算完当前时刻。近景整版更新 `plan.t`，按原周期复算。`plan_meta` 记 `complete=false`、`stale_reason="partial"` 与 `horizon_covered_s`，失联等原因优先。未排到的行保留待办，不补旧预测或判为阻塞。跨界行的 `partial_end=true` 表示结束时间只供展示，不用于依赖。近景跳过完工上界和并行提示。
+- **硬截止**。单机、共享积压和提示重推共用 30 秒硬预算。超时保留上版排期和原时间戳，首轮超时则排期为空。状态附最近超时耗时秒数 `plan.over`，有旧排期时附 `plan.reuse="budget"`。同一输入连续超时后分别等待 30、60、120 秒，最长等一个刷新周期。释放资源、依赖解锁或策略变化会提前重试。
+- **估时**。计划行用 `est_overrun` 标记滚动外推，无可靠时长的在跑行保留 `t1=null`，另报 `est_end=true` 与统计释放时刻 `est_t1`。本机调高并行数的重推在 `more.extra` 记录当场启动的单卡行 `[卡序号, 结束秒]`，供[时间线](api.md)核对空卡。
 
 ### 推演位置稳定性
 
@@ -375,9 +377,11 @@ worker 每轮（10 秒）现读主机容量与各任务 PSS 内存、核数、�
 
 `status.json` 的 `forecast_diag` 每轮覆盖，独立于 `plan`。只记固定字段名、计数、时刻和索引，不记键值或任务标识。
 
-- `reason` 取 `cold`（首次）、`hit`（命中）、`soft_throttled`（软变化等待刷新）、`changed`（输入变化重算）或 `periodic`（周期刷新）。到期和输入变化同时发生时记 `periodic`。首次和命中时 `changed` 为空，其余情况列出相对上一版的差异，如 `wait.dur`、`peer_share.cards`、`peer_room.mem`、`peer_room.run_clocks`、`fit` 和 `pool_holds`。节流时保留原排期，`passes` 为 0。
+- `reason` 取 `cold`（首次）、`hit`（命中）、`soft_throttled`（软变化等待刷新）、`backoff`（硬超时退避，`timeouts` 记连续次数，`backoff_s` 记剩余秒数）、`changed`（输入变化重算）或 `periodic`（周期刷新）。到期和输入变化同时发生时记 `periodic`。首次和命中时 `changed` 为空，其余情况列出相对上一版的差异，如 `wait.dur`、`peer_share.cards`、`peer_room.mem`、`peer_room.run_clocks`、`fit` 和 `pool_holds`。节流时保留原排期，`passes` 为 0。
 - `periodic` 标记到期刷新，`prev_age_s` 是上一版计划年龄。以同伴快照的 `t` 为版本，`peer_version` 取最新时间戳，`peer_age_max_s` 取最旧快照的年龄。没有对应样本时为 `null`。
 - `elapsed_ms` 计整轮推演，含构键和结果装配，不含事后差异分析。`main_ms` 从重算准备计至主推演结束，`eta_hi_ms` 和 `par_hints_ms` 分别计上界估算与并发提示。`passes` 是进入主循环的遍数。`aborted` 表示预算中止，此时仍记录本轮触发原因，任务数和漂移按保留的计划统计。
+- `input_jobs`、`input_lanes`、`dep_edges` 计本轮实际展开的待排行、非空车道和依赖边，含联合堆接管的同伴私有行。命中不展开。`pass_started` 同 `passes`，`pass_completed` 只计推完的遍数。`abort_phase` 记硬截止阶段，`partial` 表示本轮发布近景。
+- `ticks`、`launched`、`max_candidates` 记录共享主推演累计事件数、放行数和候选峰值。`horizon_covered_s` 取最后一遍已完成事件距起点的秒数。`fit_calls` 与 `ready_calls` 分别计实际试放与预约前瞻调用，含选主探测和提示重推。
 - `jobs` 只数已排期且未开跑的任务。`common_jobs` 按项目和任务名匹配两版未来任务。每个共有任务依次判断跨机 `moved_host`、同机卡集合变化 `moved_gpu`、仅起止变化 `time_only`，最多计一次。`first_diverge` 给出最早发生变化的共有任务类别 `kind` 和新版按车道遍历未来任务的零基序号 `index`，按新版开始时间排序，同秒取序号小的。没有变化时为 `null`。
 
 ## 保活
