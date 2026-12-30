@@ -50,7 +50,7 @@ const t = (key: string, params?: Readonly<Record<string, unknown>>): string => {
         class="ob-ck-row"
         :class="{ done: row.ok, 'is-pri': row.pri, 'is-opt': row.opt }"
       >
-        <span class="ob-ck-ico" aria-hidden="true">{{ row.ok ? "\u2713" : "" }}</span>
+        <span class="ob-ck-ico" aria-hidden="true">{{ row.ok ? "✓" : "" }}</span>
         <div class="ob-ck-body">
           <div class="ob-ck-title">
             <b>{{ row.title }}</b>

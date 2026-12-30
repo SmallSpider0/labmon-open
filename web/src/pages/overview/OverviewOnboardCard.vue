@@ -27,7 +27,7 @@ const t = (key: string, params?: Readonly<Record<string, unknown>>): string => {
         class="ob-step"
         :class="{ done: step.ok, locked: step.locked }"
       >
-        <span class="ob-mark" aria-hidden="true">{{ step.ok ? "\u2713" : step.n }}</span>
+        <span class="ob-mark" aria-hidden="true">{{ step.ok ? "✓" : step.n }}</span>
         <div class="ob-body">
           <div class="ob-title">
             <b>{{ step.title }}</b>

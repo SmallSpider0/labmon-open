@@ -1674,13 +1674,11 @@ function homeRecCardModel() {
     .sort((a, b) => b.t1 - a.t1).slice(0, 10);
   const ovr = D.hosts.flatMap(h => (h.status?.overrides || []).map(o => ({...o, h})))
     .filter((o, i, a) => !o.global || a.findIndex(x => x.global && x.kind === o.kind && x.target === o.target) === i);
-  const tabs = [
-    {id: "done", name: t("member.home_rec_done_tab"), noteHtml: d.length ? `${ts(d[0].t1)} ${esc(d[0].name || "")}` : esc(t("member.home_rec_none")), body: () => doneTable(d, true)},
-    {id: "events", name: t("member.home_rec_events_tab"), noteHtml: typeof recNote === "function" ? recNote({}, 20) : "", body: () => typeof recSlice === "function" ? recSlice({}, 20) : `<div class="empty">${esc(t("common.loading"))}</div>`},
-    {id: "ovr", name: t("member.home_rec_ovr_tab"), noteHtml: ovr.length ? esc(t("member.home_rec_ovr_cnt", {n: ovr.length})) : esc(t("member.home_rec_none")), body: () => typeof ovrTable === "function" ? ovrTable(ovr, true) : `<div class="empty">${esc(t("common.loading"))}</div>`},
-  ];
-  const open = !!ST.get("cardOpen", {})["rec:home"], cur = tabs.find(tb => tb.id === ST.get("recTab", {}).home) || tabs[0];
-  return {key: "home", open, activeId: cur.id, tabs: tabs.map(({id, name, noteHtml}) => ({id, name, noteHtml})), bodyHtml: open ? cur.body() : ""};
+  return recCardModel("home", [
+    {id: "done", name: t("member.home_rec_done_tab"), note: d.length ? `${ts(d[0].t1)} ${esc(d[0].name || "")}` : esc(t("member.home_rec_none")), body: () => doneTable(d, true)},
+    {id: "events", name: t("member.home_rec_events_tab"), note: typeof recNote === "function" ? recNote({}, 20) : "", body: () => typeof recSlice === "function" ? recSlice({}, 20) : `<div class="empty">${esc(t("common.loading"))}</div>`},
+    {id: "ovr", name: t("member.home_rec_ovr_tab"), note: ovr.length ? esc(t("member.home_rec_ovr_cnt", {n: ovr.length})) : esc(t("member.home_rec_none")), body: () => typeof ovrTable === "function" ? ovrTable(ovr, true) : `<div class="empty">${esc(t("common.loading"))}</div>`},
+  ]);
 }
 function homeOverviewContext(opts = {}, getKpi = null) {
   const {show: showOb, noHost, poolAllReturned, colabPoolN, colabInvN, hasColabCompute} = homeOnboardState();
@@ -1754,7 +1752,7 @@ function home(opts = {}, getKpi = null) {
   const amHtml = homeAlertsHtml(ctx.alerts), introHtml = ctx.onboard ? homeOnboardCardHtml(ctx.onboard) : "";
   if (ctx.emptyOnboardOnly) return amHtml + introHtml;
   const topSlot = amHtml + ctx.personalHintHtml;
-  const recHtml = ctx.rec ? `<details class="card fold" data-fold="rec:${ctx.rec.key}" ${ctx.rec.open ? "open" : ""}><summary class="chd" style="flex-wrap:wrap">${icon("chev")}<b>${esc(t("member.home_rec_card_title"))}</b>${ctx.rec.tabs.map(tb => `<span class="rtab ${ctx.rec.open && tb.id === ctx.rec.activeId ? "on" : ""}" data-rtab="${tb.id}" data-rkey="${ctx.rec.key}" role="button">${esc(tb.name)}<span class="mut">${tb.noteHtml}</span></span>`).join("")}</summary>${ctx.rec.bodyHtml}</details>` : "";
+  const recHtml = ctx.rec ? recCardFromModel(ctx.rec) : "";
   const modHtml = id => id === "kpi" ? (ctx.kpis.cards.length ? homeKpiCards({cards: ctx.kpis.cards}, route().drw) : "")
     : id === "projects" ? (ctx.projects ? projectsSchedCardHtml(ctx.projects) : "") : id === "tasks" ? (ctx.tasks.visible ? tasksCardFromParts(ctx.tasks) : "")
     : id === "hosts" ? (ctx.hosts ? homeHostsCardHtml(ctx.hosts) : "") : id === "svc" ? svcCardFromModel(ctx.svc) : recHtml;
@@ -4163,11 +4161,16 @@ function cardRow(h, g, view, y, hh, c, farLine = "", vpDataRev = "", entryRev = 
 }
 
 // 记录卡：最近跑完、事件、临时指令等平时不看的，合成一张，默认收成一行；点哪项展开哪项，再点收起
-function recCard(key, tabs) {
+// 记录折叠卡唯一状态模型与渲染器（总览 Vue 组件、离线首页、主机页与主机抽屉共用）
+function recCardModel(key, tabs) {
   const open = !!ST.get("cardOpen", {})["rec:" + key], cur = tabs.find(tab => tab.id === ST.get("recTab", {})[key]) || tabs[0];
-  return `<details class="card fold" data-fold="rec:${key}" ${open ? "open" : ""}><summary class="chd" style="flex-wrap:wrap">${icon("chev")}<b>${esc(t("member.home_rec_card_title"))}</b>
-    ${tabs.map(tab => `<span class="rtab ${open && tab === cur ? "on" : ""}" data-rtab="${tab.id}" data-rkey="${key}" role="button">${esc(tab.name)}<span class="mut">${tab.note}</span></span>`).join("")}</summary>${open ? cur.body() : ""}</details>`;
+  return {key, open, activeId: cur.id, tabs: tabs.map(tab => ({id: tab.id, name: tab.name, noteHtml: tab.note ?? ""})), bodyHtml: open ? cur.body() : ""};
 }
+function recCardFromModel(m) {
+  return `<details class="card fold" data-fold="rec:${m.key}" ${m.open ? "open" : ""}><summary class="chd" style="flex-wrap:wrap">${icon("chev")}<b>${esc(t("member.home_rec_card_title"))}</b>`
+    + `${m.tabs.map(tab => `<span class="rtab ${m.open && tab.id === m.activeId ? "on" : ""}" data-rtab="${tab.id}" data-rkey="${m.key}" role="button">${esc(tab.name)}<span class="mut">${tab.noteHtml}</span></span>`).join("")}</summary>${m.bodyHtml}</details>`;
+}
+function recCard(key, tabs) { return recCardFromModel(recCardModel(key, tabs)); }
 
 /* ---------- 表格（总览与主机页共用） ---------- */
 const OPEN = new Set(ST.get("open", []));           // 展开了详情的任务

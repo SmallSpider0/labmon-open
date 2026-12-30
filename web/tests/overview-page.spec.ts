@@ -516,6 +516,7 @@ describe("OverviewPage", () => {
     });
     expect(wEmpty.find("#home-alerts").exists()).toBe(true);
     expect(wEmpty.findAll(".ob-step")).toHaveLength(2);
+    expect(wEmpty.find(".ob-mark").text()).toBe("✓");
     expect(wEmpty.find(".ob-never").text()).toContain("Never share secrets");
     expect(wEmpty.find(".kpis").exists()).toBe(false);
 
@@ -542,6 +543,7 @@ describe("OverviewPage", () => {
     });
     expect(wCheck.find("[data-home-checklist]").exists()).toBe(true);
     expect(wCheck.findAll(".ob-ck-row")).toHaveLength(2);
+    expect(wCheck.findAll(".ob-ck-ico")[1]?.text()).toBe("✓");
     expect(wCheck.find(".hpool-strip").exists()).toBe(true);
     expect(wCheck.findAll(".hp-item")).toHaveLength(2);
     expect(wCheck.findAll(".prow")).toHaveLength(1);
