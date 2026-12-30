@@ -2088,7 +2088,7 @@ function extHostDrawer(id, mode = "") {
         <div class="sm mut">${esc(t("member.acct_ext_share_desc"))}</div></div>`
     : "";
 
-  const agentState = st.agentRT?.online ? t("member.acct_ext_ag_online") : st.agentInfo?.prefix ? t("member.acct_ext_ag_prefix", {prefix: st.agentInfo.prefix}) : t("member.acct_ext_ag_wait");
+  const agentState = st.agentRT?.online ? t(st.agentRT.upgrade_required ? "member.acct_ext_ag_upgrade" : "member.acct_ext_ag_online") : st.agentInfo?.prefix ? t("member.acct_ext_ag_prefix", {prefix: st.agentInfo.prefix}) : t("member.acct_ext_ag_wait");
   const agentCard = isAg ? (st.agentTok || st.agentInfo ? `<div class="secret" role="status">
       <div class="row wrap"><b>${esc(t("member.acct_ext_ag_title"))}</b>
         <span class="sm mut">${esc(agentState)}</span><span class="sp"></span>

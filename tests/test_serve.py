@@ -1050,6 +1050,65 @@ class _AuthFixture:
             return e.code, e.headers, e.read()
 
 
+class BundleLogTest(MediumTest):
+    def test_agent_bundle_log_window_keep_alive(self):
+        from http.client import HTTPConnection
+        from types import SimpleNamespace
+        import socket
+        fixtures.isolated(self, lan="on", primary=True)
+        clock = self.enterContext(S.AG.util.freeze_clock())
+        user = make_token(scopes=("read",))
+        board = SimpleNamespace(shutdown_ev=threading.Event(), min_client_commit="a" * 40, secure=False)
+        server = SimpleNamespace(board=board, entry="lan", secure=False, dport=80, hosts={("localhost", 80)})
+        self.enterContext(mock.patch.object(S.AG, "_active_agent_host", side_effect=lambda hid, **kw: {"id": hid, "transport": "agent"}))
+        tokens = [S.AG.issue_token(h, "boss")[0] for h in ("agent-a", "agent-b")]
+        logs = self.enterContext(mock.patch.object(S, "log"))
+        pack = self.enterContext(mock.patch.object(S.AG, "bundle", return_value={"pkg_names": ["nested/mod.py"]}))
+        conn = HTTPConnection("localhost")
+        sock, peer = socket.socketpair()
+        conn.sock = sock
+        sock.settimeout(5)
+        thread = threading.Thread(target=Handler, args=(peer, ("127.0.0.1", 0), server))
+        thread.start()
+        self.addCleanup(peer.close)
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(conn.close)
+
+        def get(code, token, path="/api/agent/bundle", **headers):
+            conn.request("GET", path, headers={"Authorization": "Bearer " + token, **headers})
+            res = conn.getresponse()
+            res.read()
+            self.assertEqual(res.status, code)
+            self.assertIs(conn.sock, sock)
+
+        get(426, tokens[0])
+        get(426, tokens[1])
+        for _ in range(2):
+            get(426, tokens[0])
+        self.assertEqual(logs.call_count, 2)
+        with mock.patch.object(S.DI, "client_status", return_value="below_minimum"):
+            get(426, user, "/api/hosts", **{"X-Labmon-Client": "b" * 40})
+        get(401, "invalid")
+        get(403, user, "/api/users")
+        pack.side_effect = OSError("合成打包错误")
+        get(503, tokens[0])
+        pack.side_effect = None
+        self.assertEqual(logs.call_count, 6)
+        clock.advance(600)
+        get(426, tokens[0])
+        messages = [call.args[0] for call in logs.call_args_list]
+        self.assertEqual(len(messages), 7)
+        self.assertIn("agent-a", messages[0])
+        self.assertIn("agent-b", messages[1])
+        self.assertIn("已抑制 2 条", messages[-1])
+        self.assertIn("合成打包错误", messages[-2])
+        for token in tokens:
+            self.assertNotIn(token, str(messages))
+        get(200, tokens[0], **{"X-Labmon-Worker-Tree": "1"})
+        self.assertFalse(S.AG.host_runtime_view("agent-a")["upgrade_required"])
+        self.assertTrue(S.AG.host_runtime_view("agent-b")["upgrade_required"])
+
+
 class AuthTest(_AuthFixture, MediumTest):
     def test_problem_reports(self):
         admin = make_token(scopes=("admin",))

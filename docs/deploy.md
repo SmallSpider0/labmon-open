@@ -88,7 +88,7 @@ C=(--cacert ~/.config/labmon/ca.crt -H "Authorization: Bearer $(cat ~/.config/la
    这时第 3、4 步跳过，第 1、6、7 步照做（核对清单里“快照时刻晚于第 4、5 步”这条不用看），在部署报告里写明。
    远端模式由服务端自己重启（等平台操作做完再交给 systemd）：等 `curl -s "${C[@]}" "$URL/api/me"` 的 `commit` 是新提交、`started` 变了。本机模式：`git diff --stat ORIG_HEAD HEAD` 看改了哪些文件，要重启的 `labmon service restart`。
 4. `curl -s "${C[@]}" -X POST -H 'Content-Type: application/json' -d '{}' "$URL/collect?fresh"` 两次（看板只认带 JSON 类型与登录态的 POST）。页面在采集时才按模板重新生成；带 `fresh` 才不被 10 秒的节流挡掉，等请求之后开始的那一轮做完。
-5. 改了 worker（`labmon/labmon_worker.py` 或 `labmon/worker/`）时，经 `POST /api/worker/start` 并发拉起在用常驻主机，最多同时四台。`--serial-workers` 改为逐台拉起。跳过已停用和临时主机，逐台记录拉起时刻。单机失败不打断其他主机，汇总失败并留待下次补推。随后再 `POST /collect?fresh`，核对成功主机各自的新状态。
+5. 改了 worker（`labmon/labmon_worker.py` 或 `labmon/worker/`）时，跳过已停用和临时主机。共用同一 `worker_home` 的主机按清单顺序逐台推送、交接和验收。不同共享域和独立机最多并行四组，独立机路径相同也分组。共享域不明时，所有可能共享的主机串行。`--serial-workers` 让全部主机按原顺序串行。逐台记录拉起时刻，单机失败继续，留待下次补推。随后再 `POST /collect?fresh`，核对成功主机各自的新状态。
    部署的是看板那份 checkout 里 main 上已提交的版本（`workerctl.committed` / `worker_bundle`），分支上没合并的、工作区里没提交的都不会带上去。
 6. 这次带上去的提交改了 `docs/workflow.html` 或 `docs/intro.html` 的，按[流程总览](../AGENTS.md#流程总览)、[项目介绍页](../AGENTS.md#项目介绍页)核对随源码分发的 HTML 文档（脚本不做，结论里点名）。
 7. 按下面的清单核对。
@@ -432,6 +432,8 @@ labmon server restore ~/Library/Application\ Support/labmon/backups/labmon-backu
 仅面向被控端 Windows Worker / Agent（看板服务端 `labmon serve` 仍部署于 Linux / WSL2 / macOS）。原生 Windows 提供两条按场景互补的常驻安装路径（出站 Agent 协议细则见 [api.md「出站 HTTPS Agent 主机通道」](api.md#出站-https-agent-主机通道)）：
 
 ### 方式一：出站 Agent 常驻安装（推荐）
+
+看到「Agent 待升级」或拉包返回 HTTP 426 时，在目标机运行 `labmon update` 或重新下载独立脚本，然后重启 Agent。旧 worker 会保留，升级后首次同步即可恢复拉包。
 
 已装 CLI 的目标机直接运行以下命令。旧客户端若没有 `agent` 子命令，先运行 `labmon update`。
 

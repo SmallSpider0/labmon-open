@@ -10,14 +10,15 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor, wait
 from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import copy_worker, mkdtemp, no_git_env, skip_on_windows, worker_env  # noqa: E402
-from sizes import LargeTest, SmallTest  # noqa: E402
+from fixtures import copy_worker, isolated, mkdtemp, no_git_env, skip_on_windows, worker_env  # noqa: E402
+from sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
 from tests.worker.helpers import wait_until  # noqa: E402
 from labmon import workerctl  # noqa: E402
 
@@ -219,6 +220,73 @@ class StartTest(LargeTest):
         h = config.guest_host({"id": "guest", "ssh": "user@host", "holder": "Bob"},
                               [{"id": "a", "data_root": "/shared", "ka_bin": "/shared/ka"}])
         self.assertEqual((h["data_root"], h["ka_bin"]), ("/shared", "/shared/ka"))
+
+
+class StartLockTest(MediumTest):
+    def setUp(self):
+        def host(hid):
+            return {"id": hid, "standalone": False, "python": "python3", "shared": [],
+                    "worker_home": {"a": "/one/", "b": "/one", "c": "/two"}[hid]}
+
+        self.enterContext(mock.patch.object(workerctl, "host_conf", host))
+        self.need = self.enterContext(mock.patch.object(workerctl.LS, "need"))
+        self.enterContext(mock.patch.object(workerctl, "worker_bundle", return_value=("pkg", ["test.py"])))
+        self.enterContext(mock.patch.object(workerctl.subprocess, "run", return_value=mock.Mock(returncode=0)))
+        self.ssh = self.enterContext(mock.patch.object(workerctl, "ssh"))
+        self.lock = threading.Lock()
+        self.waiting = threading.Event()
+        observed = mock.MagicMock()
+        observed.__enter__.side_effect = self.acquire
+        observed.__exit__.side_effect = lambda *args: self.lock.release()
+        self.enterContext(mock.patch.dict(workerctl._START_LOCKS, {("shared", "/one"): observed}))
+
+    def acquire(self):
+        if self.lock.locked():
+            self.waiting.set()
+        self.assertTrue(self.lock.acquire(timeout=5))
+
+    def test_shared_lock_and_other_domain(self):
+        inside = threading.Event()
+        finished = threading.Event()
+        order = []
+
+        def run(h, cmd, stdin):
+            hid = h["id"]
+            order.append(hid)
+            self.assertEqual(stdin, "pkg")
+            self.assertIn(" ls --host ", cmd)
+            self.assertEqual(" --replace " in cmd, hid != "b")
+            if hid == "a":
+                inside.set()
+                self.assertTrue(finished.wait(3))
+                order.append("结束")
+                raise OSError()
+            if hid == "c":
+                finished.set()
+            return 0, ""
+
+        self.ssh.side_effect = run
+        with ThreadPoolExecutor(3) as pool:
+            first = pool.submit(workerctl.run_out, "start", "a", [])
+            self.assertTrue(inside.wait(3))
+            second = pool.submit(workerctl.run_out, "start", "b", [], deploy="if_missing")
+            self.assertTrue(self.waiting.wait(3))
+            self.assertEqual(pool.submit(workerctl.run_out, "start", "c", []).result(4), (0, ""))
+            with self.assertRaises(OSError):
+                first.result(4)
+            self.assertEqual(second.result(4), (0, ""))
+        self.assertEqual(order, ["a", "c", "结束", "b"])
+
+    def test_recheck_lease_after_wait(self):
+        with ThreadPoolExecutor(1) as pool:
+            with self.lock:
+                pending = pool.submit(workerctl.run_out, "start", "a", [])
+                self.assertTrue(self.waiting.wait(3))
+                self.need.side_effect = PermissionError("已切主")
+            with self.assertRaises(PermissionError):
+                pending.result(3)
+            self.ssh.assert_not_called()
+            self.assertFalse(self.lock.locked())
 
 
 class AddTest(SmallTest):
@@ -527,13 +595,16 @@ class NestedInstallTest(SmallTest):
 
     def test_agent_rejects_flat_installer_before_replacement(self):
         from labmon import serve
+        isolated(self)
+        raw, _ = serve.AG.issue_token("ag-test", "boss")
+        who = serve.AG.AgentIdent("ag-test", serve.AG._h(raw), "boss")
         handler = mock.Mock(headers={})
         bundle = dict(pkg_names=list(self.nested))
         with mock.patch.object(serve.AG, "bundle", return_value=bundle):
-            serve.Handler._get_agent_bundle(handler, None, "")
+            serve.Handler._get_agent_bundle(handler, who, "")
             self.assertEqual(handler._json.call_args.args[0], 426)
             handler.headers["X-Labmon-Worker-Tree"] = "1"
-            serve.Handler._get_agent_bundle(handler, None, "")
+            serve.Handler._get_agent_bundle(handler, who, "")
             handler._json.assert_called_with(200, bundle)
 
     def test_agent_installs_recursive_bundle(self):

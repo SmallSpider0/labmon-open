@@ -2411,6 +2411,7 @@
   "acct_ext_share_empty": "暂无其他可共享成员",
   "acct_ext_share_desc": "留空为纯个人私有；被共享成员（含管理员）仅可用本人项目与目录围栏，无主机管理权；有空资源时机主项目非抢占优先。撤回共享默认温和收尾。",
   "acct_ext_ag_title": "客户端直连令牌（免开 SSH）",
+  "acct_ext_ag_upgrade": "在线 · Agent 待升级，请更新并重启",
   "acct_ext_ag_online": "当前在线",
   "acct_ext_ag_prefix": "前缀 {prefix}…",
   "acct_ext_ag_wait": "等待首次连接",

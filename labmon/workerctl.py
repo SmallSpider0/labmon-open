@@ -1299,6 +1299,79 @@ def rm_many(hid: str, queues: list[tuple[str, str]], *, home: str | None, who: _
     return results + [(rc or 1, out[start:].strip() or "未收到移除登记回执")] * (len(queues) - len(results))
 
 
+_START_LOCKS_GUARD = threading.Lock()
+_START_LOCKS: dict[tuple, threading.Lock] = {}
+
+
+def _ssh_start(h: dict, hid: str, w: str, run: Callable[[dict, str, str], tuple[int, str]], deploy: object) -> tuple[int, str]:
+    """持有当前 worker_home 的锁，直到新进程交接和验收结束。"""
+    home = cast(str, h["worker_home"])
+    hq = shlex.quote(hid)
+    hcaps = CP.host_caps(h)
+    sh = f" --shared {shlex.quote(h['shared'][0])}" if h["shared"] and hcaps.disk_scan == "shared" else ""      # 共享盘用量由这台的 worker 统计
+    sa = " --standalone" if hcaps.home[0] == "local" else ""
+    # 一条连接：把 main 上已提交的 labmon_worker.py、worker/**/*.py 与停启保活的 ka.sh 打成 tar.gz 经标准输入送出，
+    # 先在 worker_home 下建临时目录解包（失败则清理退出、不破坏现有文件），再替换 worker/**/*.py、清掉已删模块、替换 ka.sh 与入口脚本，
+    # 最后后台拉起（--replace 让旧 worker 退出、由新进程接管任务）。后台那句单独写、不接在 cd 或 && 后面，否则 ssh 会挂到进程结束。
+    # deploy="if_missing"（主服务后台自动拉起 member_auto，#224）：远端已有 labmon_worker.py 时绝不覆盖共享盘代码也不 --replace，
+    # 仅在首次尚未安装时落地 main 已提交版本，彻底将常规自动拉起与管理员内网代码升级分离。
+    # 与 Agent 同步：首次启动也等新 PID，忽略残留 PID。交接时等旧 worker 做完当前轮。
+    # 再隔 START_CHECK_S 查 ls，启动即崩或仍是旧进程都带日志末尾返回 3。
+    log = shell_path(f"{home.rstrip('/')}/hosts/{hid}/worker.log")
+    pidf = shell_path(f"{home.rstrip('/')}/hosts/{hid}/worker.pid")
+    old_pid = f'previous=$(cat {pidf} 2>/dev/null); old=$previous; case "$old" in ""|*[!0-9]*) old=;; *) kill -0 "$old" 2>/dev/null || old=;; esac\n'
+    check = (
+        f'if [ -n "$old" ]; then count={START_WAIT_S}; step=1; '
+        f'else count={2 * min(START_WAIT_S, 15)}; step=0.5; fi\n'
+        'i=0; while [ "$i" -lt "$count" ]; do '
+        f'n=$(cat {pidf} 2>/dev/null); [ -n "$n" ] && [ "$n" != "$previous" ] && break; sleep "$step"; i=$((i+1)); done\n'
+        f"sleep {START_CHECK_S}; o=$({w} ls --host {hq}); echo \"$o\"\n"
+        f'case "$o" in\n'
+        f'  "worker：运行中 PID $old"|"worker：运行中 PID $old"[!0-9]*) '
+        f"echo '---- worker.log 末尾'; tail -n 12 {log}; "
+        f'echo "---- 旧 worker（PID ${{old}}）{START_WAIT_S} 秒内没交接给新 worker（新 worker 等它做完这一轮退出）"; exit 3;;\n'
+        f"  worker：运行中*) ;;\n"
+        f"  *) echo '---- worker.log 末尾'; tail -n 12 {log}; exit 3;;\n"
+        f"esac"
+    )
+    hq_home = shell_path(home.rstrip("/"))
+    b64, pkg_names = worker_bundle()
+    install = _install_cmd(h["python"], hq_home, pkg_names)
+    b64_dec = "(base64 -d < /dev/null >/dev/null 2>&1 && base64 -d || base64 -D)"
+    if deploy == "if_missing":
+        remote = (
+            f"mkdir -p {hq_home}\n"
+            f"if [ ! -f {hq_home}/labmon_worker.py ]; then\n"
+            f"  d=$(mktemp -d {hq_home}/.deploy.XXXXXX) || exit 1\n"
+            f'  if ! ({b64_dec} > "$d/.pkg.tgz" && tar -xzf "$d/.pkg.tgz" -C "$d" && {install}); then rm -rf "$d"; exit 1; fi\n'
+            f'  rm -rf "$d" 2>/dev/null || :\n'
+            f"else\n"
+            f"  cat >/dev/null\n"
+            f"fi\n"
+            f"o=$({w} ls --host {hq} 2>/dev/null)\n"
+            f"case \"$o\" in worker：运行中*) echo \"$o\"; exit 0;; esac\n"
+            + old_pid +
+            f"if {w} run --help 2>&1 | grep -q -- --daemon; then\n"
+            f"  {w} run --host {hq} --daemon{sh}{sa}\n"
+            f"elif command -v setsid >/dev/null 2>&1; then\n"
+            f"  setsid nohup {w} run --host {hq}{sh}{sa} > /dev/null 2>&1 < /dev/null &\n"
+            f"else\n"
+            f"  nohup {w} run --host {hq}{sh}{sa} > /dev/null 2>&1 < /dev/null &\n"
+            f"fi\n" + check
+        )
+    else:
+        remote = (
+            f"mkdir -p {hq_home} && d=$(mktemp -d {hq_home}/.deploy.XXXXXX) || exit 1\n"
+            f'if ! ({b64_dec} > "$d/.pkg.tgz" && tar -xzf "$d/.pkg.tgz" -C "$d" && {install}); then rm -rf "$d"; exit 1; fi\n'
+            f'rm -rf "$d" 2>/dev/null || :\n'
+            + old_pid +
+            f"{w} run --host {hq} --replace --daemon{sh}{sa}\n" + check
+        )
+    rc, out = run(h, remote, b64)
+    dirty = subprocess.run(["git", "-C", str(HERE), "diff", "--quiet", DEPLOY_REF, "--", "labmon_worker.py", "worker", "ka.sh"]).returncode
+    return rc, (f"（工作区的 labmon_worker.py、worker/ 或 ka.sh 与 {DEPLOY_REF} 上的不同，部署的是 {DEPLOY_REF} 上已提交的版本）\n" if dirty and deploy != "if_missing" else "") + out
+
+
 def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: str | None = None, **opts: str | bool | _Ident | None) -> tuple[int, str]:
     """worker 的部署拉起、停、看状态、登记队列：返回 (退出码, 输出)。add 登记到这台（别的主机上同一条清单的登记搬过来，页面上的「搬到…」就是它）；
     rm 对已归还或 SSH 失联的共享盘主机经共用 worker_home 的在用主机代办（via；home 同 via）；算力池（pool）的 add、rm 都经 via 代办。备用的看板服务上只许看（status、fit），改 worker 的到主那台做（#163）。"""
@@ -1341,72 +1414,12 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
     def _wcmd(hc: dict) -> str:
         return _worker_cmd(hc, user_fence if sub in ("add", "fit") else None, user_fence_child)
     if sub == "start":
-        deploy = opts.pop("deploy", True)
-        home = cast(str, h["worker_home"])
-        w = _wcmd(h)
-        hcaps = CP.host_caps(h)
-        sh = f" --shared {shlex.quote(h['shared'][0])}" if h["shared"] and hcaps.disk_scan == "shared" else ""      # 共享盘用量由这台的 worker 统计
-        sa = " --standalone" if hcaps.home[0] == "local" else ""
-        # 一条连接：把 main 上已提交的 labmon_worker.py、worker/**/*.py 与停启保活的 ka.sh 打成 tar.gz 经标准输入送出，
-        # 先在 worker_home 下建临时目录解包（失败则清理退出、不破坏现有文件），再替换 worker/**/*.py、清掉已删模块、替换 ka.sh 与入口脚本，
-        # 最后后台拉起（--replace 让旧 worker 退出、由新进程接管任务）。后台那句单独写、不接在 cd 或 && 后面，否则 ssh 会挂到进程结束。
-        # deploy="if_missing"（主服务后台自动拉起 member_auto，#224）：远端已有 labmon_worker.py 时绝不覆盖共享盘代码也不 --replace，
-        # 仅在首次尚未安装时落地 main 已提交版本，彻底将常规自动拉起与管理员内网代码升级分离。
-        # 与 Agent 同步：首次启动也等新 PID，忽略残留 PID。交接时等旧 worker 做完当前轮。
-        # 再隔 START_CHECK_S 查 ls，启动即崩或仍是旧进程都带日志末尾返回 3。
-        log = shell_path(f"{home.rstrip('/')}/hosts/{hid}/worker.log")
-        pidf = shell_path(f"{home.rstrip('/')}/hosts/{hid}/worker.pid")
-        old_pid = f'previous=$(cat {pidf} 2>/dev/null); old=$previous; case "$old" in ""|*[!0-9]*) old=;; *) kill -0 "$old" 2>/dev/null || old=;; esac\n'
-        check = (
-            f'if [ -n "$old" ]; then count={START_WAIT_S}; step=1; '
-            f'else count={2 * min(START_WAIT_S, 15)}; step=0.5; fi\n'
-            'i=0; while [ "$i" -lt "$count" ]; do '
-            f'n=$(cat {pidf} 2>/dev/null); [ -n "$n" ] && [ "$n" != "$previous" ] && break; sleep "$step"; i=$((i+1)); done\n'
-            f"sleep {START_CHECK_S}; o=$({w} ls --host {hq}); echo \"$o\"\n"
-            f'case "$o" in\n'
-            f'  "worker：运行中 PID $old"|"worker：运行中 PID $old"[!0-9]*) '
-            f"echo '---- worker.log 末尾'; tail -n 12 {log}; "
-            f'echo "---- 旧 worker（PID ${{old}}）{START_WAIT_S} 秒内没交接给新 worker（新 worker 等它做完这一轮退出）"; exit 3;;\n'
-            f"  worker：运行中*) ;;\n"
-            f"  *) echo '---- worker.log 末尾'; tail -n 12 {log}; exit 3;;\n"
-            f"esac"
-        )
-        hq_home = shell_path(home.rstrip("/"))
-        b64, pkg_names = worker_bundle()
-        install = _install_cmd(h["python"], hq_home, pkg_names)
-        b64_dec = "(base64 -d < /dev/null >/dev/null 2>&1 && base64 -d || base64 -D)"
-        if deploy == "if_missing":
-            remote = (
-                f"mkdir -p {hq_home}\n"
-                f"if [ ! -f {hq_home}/labmon_worker.py ]; then\n"
-                f"  d=$(mktemp -d {hq_home}/.deploy.XXXXXX) || exit 1\n"
-                f'  if ! ({b64_dec} > "$d/.pkg.tgz" && tar -xzf "$d/.pkg.tgz" -C "$d" && {install}); then rm -rf "$d"; exit 1; fi\n'
-                f'  rm -rf "$d" 2>/dev/null || :\n'
-                f"else\n"
-                f"  cat >/dev/null\n"
-                f"fi\n"
-                f"o=$({w} ls --host {hq} 2>/dev/null)\n"
-                f"case \"$o\" in worker：运行中*) echo \"$o\"; exit 0;; esac\n"
-                + old_pid +
-                f"if {w} run --help 2>&1 | grep -q -- --daemon; then\n"
-                f"  {w} run --host {hq} --daemon{sh}{sa}\n"
-                f"elif command -v setsid >/dev/null 2>&1; then\n"
-                f"  setsid nohup {w} run --host {hq}{sh}{sa} > /dev/null 2>&1 < /dev/null &\n"
-                f"else\n"
-                f"  nohup {w} run --host {hq}{sh}{sa} > /dev/null 2>&1 < /dev/null &\n"
-                f"fi\n" + check
-            )
-        else:
-            remote = (
-                f"mkdir -p {hq_home} && d=$(mktemp -d {hq_home}/.deploy.XXXXXX) || exit 1\n"
-                f'if ! ({b64_dec} > "$d/.pkg.tgz" && tar -xzf "$d/.pkg.tgz" -C "$d" && {install}); then rm -rf "$d"; exit 1; fi\n'
-                f'rm -rf "$d" 2>/dev/null || :\n'
-                + old_pid +
-                f"{w} run --host {hq} --replace --daemon{sh}{sa}\n" + check
-            )
-        rc, out = run(h, remote, b64)
-        dirty = subprocess.run(["git", "-C", str(HERE), "diff", "--quiet", DEPLOY_REF, "--", "labmon_worker.py", "worker", "ka.sh"]).returncode
-        return rc, (f"（工作区的 labmon_worker.py、worker/ 或 ka.sh 与 {DEPLOY_REF} 上的不同，部署的是 {DEPLOY_REF} 上已提交的版本）\n" if dirty and deploy != "if_missing" else "") + out
+        key_home = home_key(h)
+        with _START_LOCKS_GUARD:
+            lock = _START_LOCKS.setdefault(key_home, threading.Lock())
+        with lock:
+            LS.need("worker start")
+            return _ssh_start(h, hid, _wcmd(h), run, opts.get("deploy", True))
     extra = " ".join(shlex.quote(a) for a in args) + (f" --gpus {shlex.quote(gpus)}" if gpus else "")
     extra += " --idle" if opts.pop("idle", False) else ""
     extra += " --per-host-ready" if opts.pop("per_host_ready", False) else ""

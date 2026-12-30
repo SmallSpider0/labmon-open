@@ -425,10 +425,22 @@ class _PendingCmd:
     result: dict | None = None
 
 
+_UPGRADE_WINDOW_S = 600
+_UPGRADE_REASON = "Agent 待升级，请更新并重启 Agent"
+
+
+@dataclass
+class _BundleUpgrade:
+    token_hash: str
+    retry_at: float
+    suppressed: int = 0
+
+
 class _HostChan:
     def __init__(self) -> None:
         self.cond = threading.Condition()
         self.sync_lock = threading.Lock()
+        self.upgrade: _BundleUpgrade | None = None
         self.pending: list[dict] = []          # 待投递给 Agent 的控制指令
         self.inflight: dict[str, _PendingCmd] = {}
         self.pollers: int = 0
@@ -482,6 +494,7 @@ def clear_host(hid: str) -> None:
     if ch is not None:
         with ch.cond:
             ch.closed = True
+            ch.upgrade = None
             ch.pending.clear()
             for pc in ch.inflight.values():
                 pc.result = {"ok": False, "rc": 1, "error": f"主机 {hid} 已移除或退出 Agent 通道"}
@@ -542,11 +555,48 @@ def _bundle_sha() -> str | None:
         return None
 
 
+def record_bundle_426(who: AgentIdent) -> int | None:
+    """返回本次日志应汇总的重复次数，窗口内返回 None。重复请求不推迟重探。"""
+    ch = _chan(who.host_id)
+    with ch.cond:
+        now = util.now()
+        prev = ch.upgrade
+        # 打包期间可能已轮换令牌，迟到的旧请求不能覆盖新主体的状态。
+        if ch.closed or who.token_hash not in _read_tokens()["tokens"]:
+            return None
+        if prev and prev.token_hash == who.token_hash and now < prev.retry_at:
+            prev.suppressed += 1
+            return None
+        ch.upgrade = _BundleUpgrade(who.token_hash, now + _UPGRADE_WINDOW_S)
+        return prev.suppressed if prev and prev.token_hash == who.token_hash else 0
+
+
+def _bundle_upgrade(hid: str, token_hash: str | None = None, *, supported: bool = False) -> _BundleUpgrade | None:
+    """仅保留当前身份的协议状态。轮换或撤销令牌后，运行态查询也立即生效。"""
+    ch = _chan(hid)
+    with ch.cond:
+        prev = ch.upgrade
+        if prev is None:
+            return None
+        tokens = _read_tokens()["tokens"]
+        if token_hash is not None and token_hash not in tokens:
+            return None
+        if supported or (token_hash is not None and token_hash != prev.token_hash) or prev.token_hash not in tokens:
+            ch.upgrade = None
+        return ch.upgrade
+
+
+def worker_tree_supported(who: AgentIdent) -> None:
+    _bundle_upgrade(who.host_id, who.token_hash, supported=True)
+
+
 def require_current_bundle(hid: str, feature: str) -> str | None:
     """核对在线 Agent 当前同步的 worker_sha 是否与本看板当前 bundle 一致（不一致返回中文原因，#871）。
 
     防止将 --dry-run / --cascade-after 等依赖新版 worker/ops.py 的指令派发给旧版 Agent（旧端会忽略新参数直接真实删行）。
     """
+    if _bundle_upgrade(hid):
+        return _UPGRADE_REASON
     want = _bundle_sha()
     if not want:
         return f"无法核对 Agent 主机 {hid} 的 worker 包版本，暂不支持 {feature}"
@@ -1150,7 +1200,7 @@ class _AgentSync:
         meta = cast(dict, body.get("meta")) if isinstance(body.get("meta"), dict) else {}
         self.clean_meta = {
             k: meta.get(k)
-            for k in ("os", "release", "arch", "is_wsl", "py", "gpus", "data_root", "free_gb", "writable", "worker_sha", "agent_ver")
+            for k in ("os", "release", "arch", "is_wsl", "py", "gpus", "data_root", "free_gb", "writable", "worker_sha", "worker_tree", "agent_ver")
             if k in meta
         }
 
@@ -1418,7 +1468,7 @@ def sync(
     """处理 POST /api/agent/sync：支持两级内容哈希跳过与清单级增量合并（#572），保存 Agent 上报状态并返回待下发配置、put 文件、探针规格与指令。
     返回 (响应 JSON, 是否应唤醒 overview 采集, 应唤醒的项目 id 集合)。"""
     LS.need("Agent 状态同步")
-    t = time.time() if t is None else t
+    t = util.now() if t is None else t
     h = _active_agent_host(hid, allow_offline_ephemeral=True, instance_id=instance_id)
     if h is None:
         raise U.Denied(401, f"主机 {hid} 未启用 Agent 通道或已归还")
@@ -1509,7 +1559,6 @@ def sync(
         "probe_spec": merged_spec,
         "put": send_put,
         "put_sig": put_sig,
-        "worker_bundle_sha": _bundle_sha(),
         "commands": cmds,
         "status_sha": None if report.status_error else report.status_sha,
         "probe_sha": report.probe_sha,
@@ -1517,6 +1566,9 @@ def sync(
         "need_full_status": report.need_full_status,
         "need_full_probe": report.need_full_probe,
     }
+    upgrade = _bundle_upgrade(hid, token_hash, supported=report.clean_meta.get("worker_tree") is True)
+    if not upgrade or t >= upgrade.retry_at:
+        resp["worker_bundle_sha"] = _bundle_sha()
     if is_eph and h.get("colab_pool") and not closing:
         from .colab_pool.leases import current_idle_policy
         resp.update(current_idle_policy(h["colab_pool"], hid, instance_id, t))
@@ -1673,8 +1725,11 @@ def host_runtime_view(hid: str, t: float | None = None) -> dict:
     last_sync = st.get("last_sync")
     online = is_online(hid, t)
     meta = cast(dict, st.get("meta")) if isinstance(st.get("meta"), dict) else {}
+    upgrade = _bundle_upgrade(hid)
     return {
         "online": online,
+        "upgrade_required": upgrade is not None,
+        "upgrade_reason": _UPGRADE_REASON if upgrade else "",
         "last_sync": last_sync,
         "token_prefix": ti.get("prefix") if ti else None,
         "token_set": ti is not None,
@@ -1822,6 +1877,8 @@ def worker_run_out(h: dict, sub: str, args: list[str], gpus: str | None = None, 
     )
     if sub == "start":
         deploy = opts.pop("deploy", True)
+        if deploy != "if_missing" and _bundle_upgrade(hid):
+            return 1, _UPGRADE_REASON
         payload = {
             "host": hid,
             "deploy": deploy,

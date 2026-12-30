@@ -2411,6 +2411,7 @@
   "acct_ext_share_empty": "No other members available",
   "acct_ext_share_desc": "Leave empty to keep private. Shared members (including admins) can run only their own projects within directory scope and cannot manage this host. Owner projects get non-preemptive priority; revoking lets running jobs finish by default.",
   "acct_ext_ag_title": "Direct client token (no SSH)",
+  "acct_ext_ag_upgrade": "Online · Update and restart the Agent",
   "acct_ext_ag_online": "Online",
   "acct_ext_ag_prefix": "prefix {prefix}…",
   "acct_ext_ag_wait": "Waiting for first connection",

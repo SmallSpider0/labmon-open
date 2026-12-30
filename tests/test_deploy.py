@@ -237,7 +237,7 @@ class DeployTest(MediumTest):
         self.assertIn("b stop 过、不查", text)
 
     def test_parallel_worker_starts_and_partial_failure(self):
-        hosts = [dict(id=h, auto=True, worker_up=True, age=1) for h in "abcd"]
+        hosts = [dict(id=h, auto=True, worker_up=True, age=1, standalone=True, worker_home="/same") for h in "abcd"]
         rig = self.rig(files=["labmon/worker/sched.py"], hosts=hosts)
         barrier = threading.Barrier(4, timeout=5)
         def start(h):
@@ -257,14 +257,49 @@ class DeployTest(MediumTest):
         with mock.patch.object(DP, "PENDING_FILE", rig.pending):
             self.assertEqual(DP.pending(), ["a", "b"])
 
+    def test_shared_groups_from_admin_view(self):
+        from tests import fixtures
+        from labmon import overview, users
+        d = fixtures.isolated(self)
+        hosts = []
+        for hid, home in zip("abc", ("/one/", "/two", "/one")):
+            h = DP.config.host_defaults(dict(id=hid, worker_home=home, standalone=False, worker="auto"))
+            hosts.append(overview._host_entry(h, None, None, False, None, d, 100, pool_map={}))
+        admin = users.Ident("boss", "admin", frozenset({"deploy"}), "token", "test")
+        snap = users.view(admin, dict(hosts=hosts, projects=[], generated=100), lite=True)
+        entries = json.loads(json.dumps(snap["hosts"]))
+        self.assertEqual(DP._worker_groups(entries), [["a", "c"], ["b"]])
+        barrier = threading.Barrier(2, timeout=3)
+        done = threading.Event()
+
+        def start(hid):
+            if hid in "ab":
+                barrier.wait()
+            if hid == "a":
+                done.set()
+                raise OSError()
+            if hid == "c":
+                self.assertTrue(done.is_set())
+            return 0, ""
+
+        with mock.patch.object(DP, "worker_start", start):
+            rows = list(DP._start_workers(entries, False))
+        self.assertEqual([(hid, rc, msg) for hid, _, rc, msg in rows], [("a", -1, "OSError"), ("b", 0, ""), ("c", 0, "")])
+
+    def test_unknown_home_serializes_shared_only(self):
+        for unknown in ({}, {"caps": {"home": ["shared", ""]}}, {"standalone": False}):
+            hosts = [dict(id="a", worker_home="/one"), dict(id="b", **unknown),
+                     dict(id="c", caps={"home": ["shared", "/two"]}), dict(id="d", caps={"home": ["local", "d"]})]
+            self.assertEqual(DP._worker_groups(hosts), [["a", "b", "c"], ["d"]])
+
     def test_worker_clock_and_serial_escape(self):
         calls = []
         def start(h):
             calls.append((h, threading.current_thread()))
             return 0, ""
         with mock.patch.object(DP, "worker_start", start), mock.patch.object(DP, "clock", side_effect=[10, 20, 30]):
-            self.assertEqual([t for _, t, _, _ in DP._start_workers(["a", "b"], True)], [10, 20])
-            self.assertEqual(list(DP._start_workers(["c"], False)), [("c", 30, 0, "")])
+            self.assertEqual([t for _, t, _, _ in DP._start_workers([dict(id=h, standalone=True) for h in "ab"], True)], [10, 20])
+            self.assertEqual(list(DP._start_workers([dict(id="c")], False)), [("c", 30, 0, "")])
         self.assertEqual(calls, [(h, threading.current_thread()) for h in "abc"])
         snap = dict(generated=31, hosts=[dict(id=h, age=1, worker_up=True) for h in "abc"])
         self.assertFalse(DP.fresh(snap, 31, {"a": 10, "b": 20, "c": 30}))

@@ -1278,6 +1278,7 @@ class LabmonAgent:
             "free_gb": free_gb,
             "writable": wr,
             "worker_sha": self._bundle_sha,
+            "worker_tree": True,
             "agent_ver": AGENT_VERSION,
         }
 
