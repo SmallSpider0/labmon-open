@@ -509,7 +509,7 @@ class UninstallTest(SmallTest):
 class BundleTest(MediumTest):
     def test_no_resident_cleanup(self):
         blob = workerctl.worker_zipapp_bytes()
-        self.assertLessEqual(len(blob), 507947)
+        self.assertLessEqual(len(blob), workerctl.WORKER_ZIPAPP_MAX_BYTES)
         with zipfile.ZipFile(io.BytesIO(blob)) as archive:
             runtime = archive.read("_ephemeral_runtime.py")
         for term in (b"_uninstall_service", b"_read_manifest", b"_cleanup_after_exit", b".install.json",
