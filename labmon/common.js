@@ -2901,7 +2901,7 @@ const TL_DEFS = `<defs><pattern id="hatch" width="6" height="6" patternUnits="us
   <pattern id="hatch-bad" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(135)">
   <line x1="0" y1="0" x2="0" y2="6" stroke="var(--bad)" stroke-width="2" stroke-opacity=".42"/></pattern>
   <pattern id="hatchw" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(135)"><rect width="6" height="6" fill="var(--warn)" fill-opacity=".10"/><line x1="0" y1="0" x2="0" y2="6" stroke="var(--warn)" stroke-width="1.8" stroke-opacity=".46"/></pattern>
-  <pattern id="hatch-far" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="7" stroke="var(--muted)" stroke-width="1.2" stroke-opacity=".22"/></pattern></defs>`;
+  <pattern id="hatch-far" width="6.5" height="6.5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="6.5" stroke="var(--muted)" stroke-width="1.6" stroke-opacity="var(--tl-far-hatch-op, .34)"/></pattern></defs>`;
 // 画一张时间线：rows [{h 行高, draw(y, h, c) → 绘图区里的 SVG, lab(y, h, c) → 左栏行名与右边距的 SVG（可省）, sep 一组的开头（上面画一条贯通的分隔线，第一行不画）}]，
 // c 是坐标换算 {t0, t1, vt0, vt1, W, L, R, PW, narrow, X, cl, win, vwin, seen}；o.markers [{label, ts}] 里程碑（视图之外的在右上角提示），o.seen 收集图上出现了哪些画法（图例只列这些，按可视窗口 vt0/vt1 与 vwin 判定，避免过画缓冲污染），
 // 可选的 measure(y, h, c, visible) 先按锁定后的行高计算几何，返回值交给本行 draw。o.under(c, band) 的结果压在各行下面。TL.g 记下布局给拖动、缩放换算。
