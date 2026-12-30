@@ -417,6 +417,14 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 return False
         except (TypeError, ValueError):
             return False
+        if req.get("maintenance"):
+            # 普通请求允许时间误差。代终止只接受预览的那一次运行，接管后也不扩大范围。
+            try:
+                q = j.get("q") or {}
+                instance = _P.kill_instance(self.host, dict(j, root=q.get("root"), queue=q.get("jobs"), shared=q.get("shared")))
+                return all(req.get(k) == v for k, v in instance.items())
+            except (ValueError, KeyError):
+                return False
         if req.get("t0") is not None:
             try:
                 if abs(float(j.get("t0") or 0.0) - float(req["t0"])) > 2.0:

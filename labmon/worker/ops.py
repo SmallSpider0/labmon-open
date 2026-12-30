@@ -784,10 +784,24 @@ def _retry_locked(jp, st_dir, targets, present, cur, cur_after, shared):
     return seq, versions["state_id"], {n: initial[n] for n in targets if n in initial}, previous_mtimes
 
 
-MAINTENANCE_VERSION = 1
+MAINTENANCE_VERSION = 2
+KILL_PENDING = "已有不同处置或操作人的终止请求"
 
 
-def _maintenance_version(cfg, jp, txt, state, name):
+def _maintenance_locks(locks, cfg, paths):
+    m = cfg["maintenance"]
+    home = _expand(m["home"])
+    try:
+        for path in (_P.LEASE_FILE, "hosts/registry"):
+            locks.enter_context(_OS.file_lock(os.path.join(home, path + ".lock"), nonblocking=True))
+        _checked_dirs(cfg)
+        if os.path.islink(paths[1]) or os.path.realpath(paths[2]) != paths[2]:
+            raise _OpError(403, "请使用清单的真实登记路径")
+    except OSError:
+        raise _OpError(409, "租约或登记正忙")
+
+
+def _maintenance_registration(cfg, jp, state):
     """在租约、登记、清单三把锁内复核，不回传命令、环境或登记原文。"""
     m = cfg["maintenance"]
     home = _expand(m["home"])
@@ -813,6 +827,12 @@ def _maintenance_version(cfg, jp, txt, state, name):
             raise ValueError
     elif "joint" in reg or _P.lease_snapshot(home)[0] != m["holder"]:
         raise ValueError
+    return reg, path
+
+
+def _maintenance_version(cfg, jp, txt, state, name):
+    reg, path = _maintenance_registration(cfg, jp, state)
+    root, jobs = cfg["root"], cfg["jobs"]
     marker = os.path.join(state, name + ".failed")
     if not os.path.isfile(marker) or any(os.path.islink(os.path.join(state, f))
             for f in (name + ".failed", "current", _OS.RETRY_FILE, _P.JOINT_STATE)):
@@ -845,15 +865,7 @@ def op_queue_retry(cfg, **_ctx):
                     or all_failed or force or not cfg.get("joint_fences") or not m.get("home")
                     or m.get("phase") not in ("preview", "retry")):
                 return _err(400, "仅允许代为重跑一个失败任务")
-            home = _expand(m["home"])
-            try:
-                for path in (_P.LEASE_FILE, "hosts/registry"):
-                    locks.enter_context(_OS.file_lock(os.path.join(home, path + ".lock"), nonblocking=True))
-                _checked_dirs(cfg)
-                if os.path.islink(paths[1]) or os.path.realpath(paths[2]) != paths[2]:
-                    return _err(403, "请使用清单的真实登记路径")
-            except OSError:
-                return _err(409, "租约或登记正忙")
+            _maintenance_locks(locks, cfg, paths)
         locks.enter_context(_ListLock(paths[1], timeout=2 if m else None))
         with open(jp, "r", encoding="utf-8", errors="replace") as fh:
             txt = fh.read()
@@ -1210,6 +1222,53 @@ def op_queue_rollback_new(cfg, **_ctx):
     return {"ok": True}
 
 
+def _prepare_maintenance_kill(cfg, kp, locks):
+    """在同一组锁内核对实例。返回待追加列表，预览或去重时返回空值。"""
+    m, req, host = cfg["maintenance"], cfg["req"], cfg["host"]
+    if (m["version"] != MAINTENANCE_VERSION or m["phase"] not in ("preview", "kill")
+            or host not in m["consumers"] or host != req["actual_host"] or m["home"] != cfg["worker_home"]
+            or type(req["requeue"]) is not bool or not req["by"] or req["project"] != cfg["project"]
+            or (req["root"], req["queue"], req["joint"]) != (cfg["root"], cfg["jobs"], cfg.get("joint_id"))):
+        raise ValueError
+    paths = _safe_list_paths(cfg["root"], cfg["jobs"])
+    _maintenance_locks(locks, cfg, paths)
+    locks.enter_context(_ListLock(paths[1], strict=True, timeout=2))
+    if os.path.islink(kp + ".lock") or os.path.islink(os.path.dirname(kp)):
+        raise ValueError
+    if m["phase"] == "kill":
+        locks.enter_context(_ListLock(kp + ".lock", strict=True, timeout=2))
+    state = _checked_dirs(cfg)[0]
+    reg, path = _maintenance_registration(cfg, paths[0], state)
+    name = req["name"]
+    with open(paths[0], encoding="utf-8") as f:
+        cmd, = [c for _, n, c, _ in _P.parse_job_lines(f.read()) if n == name]
+    cur, done, failed, _, verify = _locked_state(state)
+    if name not in cur or name in done | failed | verify or _P.job_hints(cmd).get("gang"):
+        raise ValueError
+    claim = _OS.check_kill_claim(state, cfg)
+    status = _P.read_reg(os.path.join(os.path.dirname(kp), "status.json"))
+    job, = [j for j in status["running"] if j["name"] == name and j["project"] == req["project"]
+            and j.get("root") == req["root"] and j.get("queue") == req["queue"]]
+    instance = _P.kill_instance(host, job)
+    if (status["host"] != host or job.get("shared") != cfg.get("shared")
+            or (req["joint"] and job.get("pool") != m["entry"]["hosts"][host])
+            or any(req[k] != v for k, v in instance.items())):
+        raise ValueError
+    version = hashlib.sha256(json.dumps([reg, _P.file_sig(path, strict=True), _P.file_sig(paths[0], strict=True),
+                                         state, claim, instance, req["by"], req["requeue"]], sort_keys=True).encode()).hexdigest()
+    result = dict(ok=True, instance=instance, requeue=req["requeue"], by=req["by"], version=version)
+    if m["phase"] == "preview":
+        return result, None
+    if not m.get("operation_id") or version != m["kill_version"]:
+        raise ValueError
+    rows = _OS.read_kills(kp)
+    same = [r for r in rows if all(r[k] == req[k] for k in ("project", "name", "pid", "t0"))]
+    if any(r.get("mode") or r["by"] != req["by"] or r["requeue"] != req["requeue"]
+           or any(k in r and r[k] != v for k, v in instance.items()) for r in same):
+        raise _OpError(409, KILL_PENDING)
+    return dict(result, operation_id=m["operation_id"], dedup=bool(same)), None if same else rows
+
+
 def op_queue_kill(cfg, *, default_host=None, default_worker_home=None, **_ctx):
     wh_raw = cfg.get("worker_home") or default_worker_home or ""
     wh = os.path.expanduser(str(wh_raw)) if wh_raw else ""
@@ -1218,8 +1277,20 @@ def op_queue_kill(cfg, *, default_host=None, default_worker_home=None, **_ctx):
     if not wh or not host:
         return _err(409, "缺少目标主机的 worker_home 或主机 id")
     hdir = os.path.join(wh, "hosts", host)
-    os.makedirs(hdir, exist_ok=True)
     kp = os.path.join(hdir, "kills.json")
+    if "maintenance" in cfg:
+        with ExitStack() as locks:
+            try:
+                result, rows = _prepare_maintenance_kill(cfg, kp, locks)
+            except (ValueError, KeyError, TypeError, IndexError, AttributeError, OSError):
+                return _err(409, "运行实例、授权或终止请求文件无法核实")
+            except _OpError as exc:
+                return _err(409 if exc.code == 503 else exc.code, exc.error)
+            # 写入或解锁异常不得转换为明确拒绝，交给调用方按回执不明处理。
+            if rows is not None:
+                _write_atomic(kp, json.dumps(rows + [req], ensure_ascii=False, allow_nan=False))
+            return result
+    os.makedirs(hdir, exist_ok=True)
     with _ListLock(kp + ".lock", strict=False):
         cur = []
         if os.path.exists(kp):

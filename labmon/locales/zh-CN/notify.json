@@ -1,4 +1,9 @@
 {
+  "maintenance_stop": "终止，不重排",
+  "maintenance_requeue": "终止并重排",
+  "maintenance_kill_succeeded": "管理员 {actor} 对 {host} 上的 {project}/{job} 请求{mode}。请求已受理，尚未确认退出。原因为{reason}。",
+  "maintenance_kill_rejected": "管理员 {actor} 对 {host} 上的 {project}/{job} 请求{mode}，已拒绝。原因为{reason}。",
+  "maintenance_kill_unknown": "管理员 {actor} 对 {host} 上的 {project}/{job} 请求{mode}。结果不明，请核对任务，勿重复提交。原因为{reason}。",
   "maintenance_succeeded": "管理员 {actor} 已代为重跑 {project} 的 {job}。原因为{reason}。任务已重新排队，请核对状态，勿重复提交。",
   "maintenance_unknown": "管理员 {actor} 尝试重跑 {project} 的 {job}。原因为{reason}。结果不明，请先核对任务和输出，勿重复提交。",
   "maintenance_rejected": "管理员 {actor} 代为重跑 {project} 的 {job} 被拒绝。原因说明为{reason}。",

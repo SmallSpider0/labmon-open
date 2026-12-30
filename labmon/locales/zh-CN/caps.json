@@ -1,5 +1,5 @@
 {
-  "unsup_maintenance_retry": "运维代操作仅限实验室公共受管主机",
+  "unsup_maintenance": "运维代操作仅限实验室公共受管主机",
   "tag_sys_rocm": "AMD ROCm",
   "tag_sys_rocm_tip": "按物理卡绑定 HIP 设备",
   "unsup_ka_rocm": "AMD GPU 不支持现有保活",

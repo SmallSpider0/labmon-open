@@ -2373,12 +2373,12 @@ class Handler(BaseHTTPRequestHandler):
     def _api_maintenance_preview(self, act: str, body: dict, who: U.Ident) -> None:
         self._json(200, MA.preview(who, body))
 
-    def _api_maintenance_retry(self, act: str, body: dict, who: U.Ident) -> None:
+    def _api_maintenance_execute(self, act: str, body: dict, who: U.Ident) -> None:
         def wake(pid: str) -> None:
             if p := self.board.projects.get(pid):
                 p.wake.set()
             self.board.overview.wake.set()
-        self._json(*MA.execute(who, body, wake))
+        self._json(*MA.execute(who, body, wake, action=act.rsplit("/", 1)[-1]))
 
     def _own_queue(self, r: Route, path: str, who: U.Ident) -> bool:
         query = urlsplit(getattr(self, "path", None) or path).query
@@ -5874,7 +5874,8 @@ ROUTES = [
     _R("GET", r"/api/agent/poll", AGENT, handler="_get_agent_poll"),   # 出站 HTTPS Agent 长轮询（#402）
     _R("GET", r"/api/agent/bundle", AGENT, handler="_get_agent_bundle"),  # 出站 HTTPS Agent worker 代码包拉取（#402）
     _R("POST", r"/api/maintenance/preview", "admin", admin=True, lan=True, own="maintenance", handler="_api_maintenance_preview"),
-    _R("POST", r"/api/maintenance/retry", "admin", admin=True, lan=True, own="maintenance", handler="_api_maintenance_retry"),
+    _R("POST", r"/api/maintenance/retry", "admin", admin=True, lan=True, own="maintenance", handler="_api_maintenance_execute"),
+    _R("POST", r"/api/maintenance/kill", "admin", admin=True, lan=True, own="maintenance", handler="_api_maintenance_execute"),
     _R("GET", r"/api/maintenance/operations/" + MA.ID, "admin", admin=True, lan=True, own="maintenance", handler="_get_maintenance_status"),
     _R("GET", r"/api/queue/ls", "read", own="queue", handler="_get_queue_ls"),            # 受控队列查询（#304、#402）：普通用户仅看本人项目与可用主机/池
     _R("GET", r"/api/queue/log", "read", own="queue", handler="_get_queue_log"),          # 受限任务日志读取（#304、#402）

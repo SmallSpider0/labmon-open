@@ -1,4 +1,13 @@
 {
+  "maintenance_kill": "请求终止，不重排",
+  "maintenance_kill_requeue": "请求终止并重排",
+  "maintenance_jobs": "运维代终止必填，清单相对路径",
+  "maintenance_flag": "运维代操作，仅限内网管理员",
+  "maintenance_reason": "向原主人公开的原因，4–200 字",
+  "maintenance_explicit": "非交互时确认已核对目标和处置",
+  "maintenance_kill_args": "代终止须指定 --as-maintainer、--project、--root、--jobs 和 --admin-reason，禁止 --release",
+  "maintenance_kill_confirm": "确认向这个运行实例下发终止请求？[y/N] ",
+  "maintenance_uncertain": "回执不完整，请按操作编号查单，勿重复提交",
   "maintenance_reduced": "当前仅在剩余有效池运行",
   "maintenance_effect": "重新排队，不修改实验命令。将通知原主人与实验会话。",
   "maintenance_lan": "未找到可用的内网主看板",

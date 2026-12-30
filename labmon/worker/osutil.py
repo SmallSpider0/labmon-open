@@ -36,6 +36,55 @@ except ImportError:
     _msvcrt = None
 
 
+def read_kills(path):
+    """运维追加只能从完整请求列表开始，只有文件不存在才允许新建。"""
+    import json
+
+    def unique(items):
+        obj = dict(items)
+        if len(obj) != len(items):
+            raise ValueError
+        return obj
+
+    def invalid(_):
+        raise ValueError
+
+    if os.path.islink(path):
+        raise ValueError
+    try:
+        with open(path, encoding="utf-8") as f:
+            rows = json.load(f, object_pairs_hook=unique, parse_constant=invalid)
+    except FileNotFoundError:
+        return []
+    if not isinstance(rows, list) or any(
+            not isinstance(r, dict) or type(r.get("pid")) is not int or r["pid"] <= 1
+            or any(not isinstance(r.get(k), str) or not r[k] for k in ("project", "name", "by"))
+            or not _P._fin(r.get("t0")) or r["t0"] <= 0 or type(r.get("requeue")) is not bool for r in rows):
+        raise ValueError
+    return rows
+
+
+def check_kill_claim(state, cfg):
+    """共享认领时间可能早于启动，实际启动时间以宿主状态为准。"""
+    req, host = cfg["req"], cfg["host"]
+    name, att = req["name"], req["attempt"]
+    current = os.path.join(state, "current")
+    if os.path.islink(current):
+        raise ValueError
+    with open(current, encoding="utf-8") as f:
+        row, = [p for p in map(str.split, f) if p and p[0] == name]
+    suffix = "." + _P.attempt_tok(att) if att else ""
+    if (row[1] != str(req["pid"]) or row[4] != host or _P.pending_start(row)
+            or (att and (row[5] != _P.attempt_tok(att) or _P.parse_epoch_tok(row[6]) is None))
+            or (not att and row[5] != _P.epoch_tok(req["t0"]))
+            or os.path.lexists(os.path.join(state, name + suffix + ".rc"))):
+        raise ValueError
+    if req["joint"] and (len(row) != 9 or row[7] != cfg["maintenance"]["entry"]["hosts"][host]
+                         or row[8] != str(req["generation"])):
+        raise ValueError
+    return row
+
+
 # ---------- Win32 常量 ----------
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_SUSPENDED = 0x00000004

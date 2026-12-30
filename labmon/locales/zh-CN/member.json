@@ -1801,7 +1801,7 @@
   "page_tl_leg_nospan_tip": "labmon 没在采集",
   "page_tl_leg_restart": "重开/重排",
   "page_tl_leg_restart_tip": "换容器、续租、作废重排",
-  "page_tl_leg_maint_tip": "管理员代为重跑单条失败任务的审计记录",
+  "page_tl_leg_maint_tip": "管理员代重跑或代终止的操作记录",
   "page_tl_hid_done": "{n} 条已跑完",
   "page_tl_hid_idle": "{n} 条这段时间没有任务",
   "page_tl_hf_empty": "当前筛选下没有主机，{link}",

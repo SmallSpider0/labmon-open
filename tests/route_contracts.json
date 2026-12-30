@@ -76,6 +76,7 @@
   ["GET", "/api/agent/bundle", "__agent__", false, false, null, false],
   ["POST", "/api/maintenance/preview", "admin", true, true, "maintenance", false],
   ["POST", "/api/maintenance/retry", "admin", true, true, "maintenance", false],
+  ["POST", "/api/maintenance/kill", "admin", true, true, "maintenance", false],
   ["GET", "/api/maintenance/operations/[a-zA-Z0-9_-]{8,96}", "admin", true, true, "maintenance", false],
   ["GET", "/api/queue/ls", "read", false, false, "queue", false],
   ["GET", "/api/queue/log", "read", false, false, "queue", false],

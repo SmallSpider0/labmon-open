@@ -4531,10 +4531,16 @@ function eventKindMeta(k) {
   return hasI18nKey(dk) ? [t(dk), base[1], base[2]] : base;
 }
 // 运维代操作回执与事件唯一格式化入口（项目时间线、记录页与代操作抽屉共用，双语零残留）
-/** @param {string | null | undefined} result @returns {{label: string, tone: string}} */
-function maintenanceResultMeta(result) {
+/** @param {Record<string, any>} e */
+function maintenanceEventMeta(e) {
+  const title = t(e.action === "kill" ? "common.feat_maintenance_kill_label" : "common.feat_maintenance_retry_label");
+  return {title, ...maintenanceResultMeta(e.result, e)};
+}
+/** @param {string | null | undefined} result @param {Record<string, any>} [e] @returns {{label: string, tone: string}} */
+function maintenanceResultMeta(result, e) {
+  const success = e?.action === "kill" ? (e.requeue ? "common.maint_res_kill_requeue" : "common.maint_res_kill") : "common.maint_res_succeeded";
   const map = {
-    succeeded: ["common.maint_res_succeeded", "ok"],
+    succeeded: [success, "ok"],
     rejected: ["common.maint_res_rejected", "bad"],
     in_progress: ["common.maint_res_in_progress", "warn"],
     unknown: ["common.maint_res_unknown", "warn"],
@@ -4555,6 +4561,10 @@ function maintenanceDeliveryLabel(status) {
 /** @param {Record<string, any> | null | undefined} e @returns {string} */
 function maintenanceEventText(e) {
   if (!e) return "";
+  if (e.action === "kill") return t("common.maint_ev_kill", {
+    actor: e.actor, project: e.project, job: e.job, host: e.actual_host, reason: e.reason,
+    mode: t(e.requeue ? "common.maint_ev_requeue" : "common.maint_ev_stop"), result: maintenanceResultMeta(e.result, e).label,
+  });
   if (langResolved() !== "en" && e.msg) return String(e.msg);
   const res = String(e.result || "");
   const key = res === "succeeded" ? "common.maint_ev_msg_succeeded"
@@ -4569,7 +4579,7 @@ function maintenanceEventDetail(e) {
   const parts = [];
   if (e.queue) parts.push(t("common.maint_ev_queue", {queue: e.queue}));
   if (e.before && e.after) parts.push(t("common.maint_ev_state", {before: maintenanceStateLabel(e.before), after: maintenanceStateLabel(e.after)}));
-  if (e.result) parts.push(t("common.maint_ev_result", {result: maintenanceResultMeta(e.result).label}));
+  if (e.result) parts.push(t("common.maint_ev_result", {result: maintenanceResultMeta(e.result, e).label}));
   if (e.reason) parts.push(t("common.maint_ev_reason", {reason: e.reason}));
   if (e.operation_id) parts.push(t("common.maint_ev_opid", {id: e.operation_id}));
   return parts.join(" · ");

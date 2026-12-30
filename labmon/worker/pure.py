@@ -663,6 +663,22 @@ def pool_backlog(ln, run=False):
     return bool(ln.get("shared")) and not run
 
 
+def kill_instance(host, job):
+    """运维终止只认完整的单任务运行实例。看板和代办机共用。"""
+    if (job.get("kind") != "queue" or not job.get("root") or not job.get("queue")
+            or type(job.get("pid")) is not int or job["pid"] <= 1
+            or not _fin(job.get("t0")) or job["t0"] <= 0 or is_hold(job["name"])
+            or any(job.get(k) for k in ("group", "gang", "gn", "gang_with", "gang_stop", "hold",
+                                        "killing", "stopping", "timeout_hit", "fenced", "pending_start", "stop_reason"))):
+        raise ValueError
+    for key, required in (("attempt", job.get("shared")), ("generation", job.get("joint"))):
+        value = job.get(key)
+        if (required and (type(value) is not int or value < 1)) or (not required and value is not None):
+            raise ValueError
+    return dict(actual_host=host, **{k: job.get(k) for k in
+                ("pid", "t0", "root", "queue", "attempt", "joint", "generation")})
+
+
 def joint_authorized(auth, grant, reg, host, pool, holder, now):
     """认领方在强制登记锁内用盘上登记和授权复核下发项。holder 必须来自仍有效的主租约。"""
     try:

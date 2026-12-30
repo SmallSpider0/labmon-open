@@ -429,6 +429,26 @@ class EncryptedNotifyTest(NotifyBase, LargeTest):
 
 
 class NotifyDeliveryTest(NotifyBase, MediumTest):
+    def test_maintenance_kill_delivery(self):
+        from labmon import records, users
+        self.write('push = "ntfy"\ninclude_info = true\n[ntfy]\ntopic = "isolated"\n', user="u1")
+        receipt = {"owner_uid": "original", "project": "demo"}
+        row = dict(action="kill", actor="operator", project="demo", job="task", reason="check disk", actual_host="nodeA",
+                   t=1, requeue=True, result="succeeded")
+        with mock.patch.object(users, "_read", return_value={"users": {"u1": {"uid": "original", "lang": "en"}}}), \
+                mock.patch.object(users, "owner_of", return_value="u1") as owner, mock.patch.object(P, "one", wraps=P.one) as send:
+            for level, result in (("info", "succeeded"), ("warn", "unknown")):
+                msg = records.maintenance_event(dict(row, result=result))["msg"]
+                S.notify([msg], cat="project_alert", to=["u1"], maintenance=receipt, severity=level)
+                self.assertEqual(send.call_args.kwargs["severity"], level)
+                payload = json.loads(self.reqs[-1][0].data)
+                self.assertIn("terminate and requeue", payload["message"])
+                self.assertEqual(payload.get("priority"), 2 if level == "info" else None)
+            owner.return_value = "u2"
+            S.notify([msg], cat="project_alert", to=["u1"], maintenance=receipt)
+            self.assertEqual(receipt["delivery_result"], "skipped")
+            self.assertEqual(send.call_count, 2)
+
     def test_maintenance_uid_and_private_audit(self):
         from labmon import i18n, records, users
         self.write('push = "ntfy"\n[ntfy]\ntopic = "isolated"\n', user="u1")

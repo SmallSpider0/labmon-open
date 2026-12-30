@@ -99,6 +99,10 @@ with patch.object(client, "maintenance_primary", return_value="https://board.inv
     else:
         raise AssertionError("应拒绝过短原因")
     call.assert_called_once()
+    kill = "queue kill h a --project demo --jobs jobs.txt --root /example --requeue --as-maintainer --confirm-maintenance --admin-reason".split()
+    assert main([*kill, "主机需要维护"]) == 3
+    assert call.call_args.args[1] == "/api/maintenance/preview"
+    assert call.call_args.args[2]["action"] == "kill" and call.call_args.args[2]["requeue"] is True
 """)
 
     def test_project_conflict(self):

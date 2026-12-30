@@ -290,6 +290,8 @@
 <a id="c137"></a>
 ### 137. 停下重排、孤儿 rank 清理与受控终止
 
+- [运维代终止](access.md#c251)：固定公共代办机，严格锁读 `kills.json`，断连不重放。
+
 - **唯一实现（全量）**：worker `note_stop`、`send_signal`、`send_stop`、`stop_job`、`void_job`、`load_kills`、`begin_kill` / `_arm_kill`、`poll_kills`、`has_kills`、`Paths.kills`、`osutil.is_pgrp_alive` / `stop_process_tree`
 - **口径**：**停下重排、孤儿 rank 清理与受控终止**：作废、被挤掉、成组连带停、受控人工终止与外层退出后的孤儿 rank 清理统一经 `begin_kill`/`_arm_kill`/`poll_kills` 宽限升级 `SIGKILL`（避开 worker 与 `ka_mine_pgids()`，孤儿清理不改任务成败），停下重排经 `wake` 发 `void:` 唤醒会话。
 

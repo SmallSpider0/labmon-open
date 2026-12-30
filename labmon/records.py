@@ -497,13 +497,18 @@ PROJECT_TIMELINE_KINDS = frozenset({
 })
 # 时间线与权限过滤（users.SEE_FIELDS / project_mine）共用字段白名单；剥离 detail 等无关大字段
 MAINTENANCE_FIELDS = ("actor", "owner", "owner_uid", "operation_id", "action", "project", "queue", "job",
-                      "reason", "result", "before", "after")
+                      "reason", "result", "before", "after", "actual_host", "requeue", "dedup")
 
 
 def maintenance_event(row: dict) -> dict:
     from . import i18n
-    event = {k: row[k] for k in MAINTENANCE_FIELDS}
-    msg = i18n.notice("maintenance_" + row["result"], **{k: row[k] for k in ("project", "job", "actor", "reason")})
+    event = {k: row[k] for k in MAINTENANCE_FIELDS if k in row}
+    params = {k: row[k] for k in ("project", "job", "actor", "reason")}
+    key = "maintenance_"
+    if row["action"] == "kill":
+        key += "kill_"
+        params.update(host=row["actual_host"], mode=i18n.notice("maintenance_requeue" if row["requeue"] else "maintenance_stop"))
+    msg = i18n.notice(key + row["result"], **params)
     return dict(event, t=row["t"], kind="project_maintenance", msg=msg)
 
 

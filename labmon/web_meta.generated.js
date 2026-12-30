@@ -122,6 +122,11 @@ const LABMON_WEB_META = {
       "label": "运维代操作"
     },
     {
+      "desc": "内网管理员代为终止公共资源上的单条在跑任务",
+      "k": "maintenance_kill",
+      "label": "运维代终止"
+    },
+    {
       "desc": "远程读取指定任务的完整或尾部日志",
       "k": "job_log",
       "label": "在线查看任务日志（queue log）"
