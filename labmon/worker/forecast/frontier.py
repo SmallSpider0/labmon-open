@@ -330,7 +330,7 @@ def trial_cap(runner, state, h, x, name, width):
                 if width is None:
                     return 1
                 q = state["L"]
-                act = _pool_active(q, ((y[1], y[3]) for y in state["run"]), k[0], (h,))
+                act = _pool_active(q, ((y[1], y[3]) for y in state["run"]), k[0], hs)
                 return 0 if _RT.forecast_block(runner.H[h].S["pol"], q, act, k[0])(dict(x, name=name or x["name"])) else min(width, 1)
     return width
 
