@@ -1123,6 +1123,15 @@ def _drop_joint_wait(q, name):
         _C.write(_wait_path(q), json.dumps(rows))
 
 
+def _wait_owner_status(q, owner, peers):
+    """返回原归属机是否受磁盘限制、是否尚未上报同代清单。"""
+    gated = ((peers.get(owner) or {}).get("disk_gate") or {}).get("on")
+    unseen = owner not in peers or not any(
+        sl.get("joint") == q["key"] and sl.get("generation") == q["generation"]
+        for sl in peers[owner].get("shared_lists") or ())
+    return gated, unseen
+
+
 def _wait_choice(q, choices, old, host, now, peers):
     rows = {n: v for n, v in old.items() if v.get("revision") == q["_revision"] and v.get("generation") == q["generation"]
             and v.get("host") in q["_hosts"] and v.get("pool") == q["_hosts"][v["host"]]}
@@ -1130,9 +1139,7 @@ def _wait_choice(q, choices, old, host, now, peers):
         prev = rows.get(name) or {}
         owner = prev.get("host")
         # 未收到同代清单时给新归属留一轮传播时间，已知磁盘受限的同伴除外。
-        gated = ((peers.get(owner) or {}).get("disk_gate") or {}).get("on")
-        unseen = owner not in peers or not any(sl.get("joint") == q["key"] and sl.get("generation") == q["generation"]
-                                              for sl in peers[owner].get("shared_lists") or ())
+        gated, unseen = _wait_owner_status(q, owner, peers)
         if prev and (owner in cands or (not q.get("per_host") and owner != host and not gated
                                        and (not pick or (unseen and now - prev["since"] < _C.STATUS_STALE_S)))):
             continue
