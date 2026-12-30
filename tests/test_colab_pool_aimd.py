@@ -61,7 +61,8 @@ class ColabTierRetryTest(MediumTest):
         ack = CP.handle_grab_new_result(self.pid, op["op_id"], result, t=at - 1)
         self.assertEqual(ack["action"], "needs_reconcile")
         sample = {**_sample(at), "reconciled": True, "sessions_ok": True, "sessions": []}
-        return CP.handle_provider_heartbeat(self.pid, sample, provider_id="p1", t=at)["tick"]["dispatched"]
+        CP.handle_provider_heartbeat(self.pid, sample, provider_id="p1", t=at)
+        return CP.colab_grab_tick(self.pid, t=at)["pools"][self.pid]["dispatched"]
 
     def check_round(self, order, duration):
         op = self.first(order)

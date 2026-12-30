@@ -69,6 +69,7 @@ class SharingTest(MediumTest):
         if ready:
             hb.update(drive_share_protocol=1, drive_share_ready=True, drive_scope_level="app_only", drive_setup_code="ready")
         pool.handle_provider_heartbeat(self.pid, hb, provider_id="local")
+        pool.colab_grab_tick(self.pid)
         return agent.provider_poll(self.pid, timeout=0)["commands"]
 
     def ack(self, cmd, folder='folder'):
@@ -91,6 +92,7 @@ class SharingTest(MediumTest):
             seen = set()
             for _ in range(2):
                 pool.handle_provider_heartbeat(self.pid, hb, provider_id="local")
+                pool.colab_grab_tick(self.pid)
                 cmd, = agent.provider_poll(self.pid, timeout=0)["commands"]
                 self.assertEqual(cmd["op"], op)
                 scope = cmd["payload"]["scope"]
@@ -274,6 +276,34 @@ class SharingTest(MediumTest):
         self.assertEqual(result["invitations"][0]["pool_id"], "colab:delta")
         self.assertEqual(result["pools"][0]["my_drive"]["folder_id"], "folder")
         self.assertNotIn("@example.org", str(result))
+
+    def test_business_commit_precedes_outbox_ack_for_both_channels(self):
+        from unittest.mock import patch
+        from labmon.colab_pool import grab, sharing
+
+        self.join()
+        cmd, = self.poll()
+        pl = cmd["payload"]
+        share = dict(op=cmd["op"], op_id=cmd["op_id"], binding_id=pl["binding_id"], generation=pl["generation"],
+                     ok=True, managed_permission=True, folder_id="folder", permission_id="perm")
+        agent.provider_enqueue(self.pid, "usage", {}, op_id="metrics")
+        agent.provider_poll(self.pid, timeout=0)
+        usage = dict(op="usage", op_id="metrics", ok=False)
+        for module, handler, body in ((sharing, "apply_ack", share), (grab, "_handle_usage_ack", usage)):
+            with patch.object(module, handler, side_effect=sqlite3.OperationalError("事务回滚")):
+                with self.assertRaises(sqlite3.OperationalError):
+                    pool.handle_provider_ack(self.pid, body, provider_id="local")
+            self.assertTrue(agent.provider_op_was_delivered(self.pid, body["op_id"]))
+            with patch.object(agent, "_provider_write_outbox_snapshot", side_effect=OSError("确认写盘中断")):
+                with self.assertRaises(OSError):
+                    pool.handle_provider_ack(self.pid, body, provider_id="local")
+            self.assertTrue(agent.provider_op_was_delivered(self.pid, body["op_id"]))
+            replay = pool.handle_provider_ack(self.pid, body, provider_id="local")
+            self.assertTrue(replay["matched"])
+            if body is usage:
+                self.assertTrue(replay["detail"]["idempotent_replay"])
+            self.assertFalse(pool.handle_provider_ack(self.pid, body, provider_id="local")["matched"])
+        self.assertEqual(pool.member_management(self.pid, who="alpha")["active"][-1]["drive_share"]["state"], "shared")
 
     def test_expired_and_cross_pool_ack(self):
         self.join()

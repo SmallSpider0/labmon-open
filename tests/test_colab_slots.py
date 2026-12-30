@@ -2708,13 +2708,14 @@ class SlotLifecycle(_SlotFixture, MediumTest):
         with store.colab_write_tx("租约过期") as db:
             db.execute("UPDATE colab_leases SET expires_at=?", (self.now+1,))
         batches = []
-        for tick in (3, 4):
-            with patch.object(agent, "dispatch", return_value=dict(ok=True)) as send:
+        for tick in (3, 4, 5):
+            with patch.object(agent, "dispatch", return_value=dict(ok=tick != 3)) as send:
                 pool.colab_grab_tick(self.pid, t=self.now+tick)
             self.assertNotIn("pool_lease_start", [c.args[1] for c in send.call_args_list])
             batches.append([c.args[2] for c in send.call_args_list if c.args[1] == "pool_lease_reset"])
         self.assertEqual({p["attempt_id"] for p in batches[0]}, {self.aid, "second"})
         self.assertEqual(batches[0], batches[1])
+        self.assertEqual(batches[2], [])
         for i, payload in enumerate(batches[1]):
             self.assertFalse(payload["release"])
             ack = ag.execute_op("pool_lease_reset", dict(payload, sync_wait=True))

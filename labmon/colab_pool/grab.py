@@ -7,7 +7,7 @@ import random
 import secrets
 import sqlite3
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 from ..i18n import notice
 from .. import colab_cli as CC
@@ -46,7 +46,7 @@ from .model import (
     _new_managed_session_name, _norm_colab_grab, _norm_provider_baseline, _notify_colab_grab,
     _pool_effective_targets, _provider_row, _provider_sample_baseline, _queue_cancel_in_tx,
     _queue_cleanup_in_tx, _queue_outbox_in_tx, _record_processed_op, _refresh_unsubmitted_task_targets,
-    _save_grab_in_tx, _session_matches_targets, _update_mem_watermark, canonical_pool_id, colab_pool_owner,
+    slot_items, _save_grab_in_tx, _session_matches_targets, _update_mem_watermark, canonical_pool_id, colab_pool_owner,
     colab_tier_key, is_managed_session_name, is_pool_owned_session, next_colab_check_at,
     _grab_already_delivered, queued_job, queued_targets, task_targets, normalize_colab_targets, validate_colab_grab_settings, _sessions_snapshot_trustworthy,
 )
@@ -947,6 +947,9 @@ def next_colab_grab_due_at(now: float | None = None) -> float | None:
             _, grab = _pool_grab(row)
             if grab.get("lease_frozen") or supply_blocked(pid, cur):
                 continue
+            from . import dispatch_queue
+            if dispatch_queue.pending(grab, slot_items(grab)):
+                due_list.append(cur)
             targets = _pool_effective_targets(row, grab)
             due_list.extend(max(cur, float(t["expires_at"])) for t in _waiting_intents_with_expiry(grab))
             nxt = _visible_next_check(conn, pid, grab, targets, cur, int(row[3]), True, pstat=pstat)
@@ -1148,19 +1151,14 @@ def colab_grab_tick(
         if pending_finish_recs:
             for f_hid, f_iid, f_rec in pending_finish_recs:
                 _reconcile_ephemeral_terminal_jobs(pid, f_hid, f_iid, f_rec, now)
-        if pending_lease_resets:
-            from .leases import dispatch_pool_lease_reset
-            for pr in pending_lease_resets:
-                try:
-                    dispatch_pool_lease_reset(host_id=pr["host_id"], t=now, **pr["payload"])
-                except Exception:  # noqa: BLE001 — 仍由原代次巡检重派
-                    pass
-        if pending_lease_starts:
-            dispatched_reuse: list[dict[str, Any]] = []
-            for ps_item in pending_lease_starts:
-                dispatched_reuse.append(_dispatch_reserved_pool_lease_start(pid, ps_item, now))
-            pool_res["warm_lease_starts"] = dispatched_reuse
-        flush_pool_side_effects(pid, t=now)
+        from . import dispatch_queue, leases, sharing
+        started = dispatch_queue.drain(
+            pid, pending_lease_resets, pending_lease_starts, clock=util.now if t is None else lambda: now,
+            flush=flush_pool_side_effects, reset=leases.dispatch_pool_lease_reset,
+            start=_dispatch_reserved_pool_lease_start, sharing=sharing, status=pstat,
+        )
+        if started:
+            pool_res["warm_lease_starts"] = started
         if events:
             log_events(events, now)
         budget_res = check_cu_budgets(pid, t=now)
@@ -1360,6 +1358,7 @@ def handle_provider_heartbeat(
     provider_id: str,
     t: float | None = None,
     rng: random.Random | None = None,
+    wakeup: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """接收供给侧心跳：更新 Provider 状态、显式回报 usage_saved/drive_saved、按单调 snapshot_seq 唯一消费且稳定心跳零写库（P0-N01/P2-01/P2-07）。"""
     LS.need("接收 Colab 供给侧心跳")
@@ -1376,16 +1375,12 @@ def handle_provider_heartbeat(
     if hb_rec.get("duplicate_sample") or hb_rec.get("stale_sample"):
         return _repeat_heartbeat_reply(pid, owner, now, hb_rec)
 
-    from . import drive_plan, sharing
-    try:
-        sharing.dispatch(pid, hb_rec, now)
-    except OSError:
-        # outbox 写盘失败不影响算力心跳，下次按已登记的 op_id 幂等补投。
-        pass
+    from . import drive_plan
     usage_saved, drive_saved = _save_heartbeat_metrics(pid, owner, now, body)
 
     assignments: list[dict[str, Any]] = []
     deferred: set[str] = set()
+    acknowledged: list[int] = []
     exchange_changed = None
     accepted: list[str] = []
     reconciled_results: list[dict[str, Any]] = []
@@ -1430,7 +1425,7 @@ def handle_provider_heartbeat(
                 )
                 accepted, rec_changed = _consume_guard_events(grab, body, events, pid)
                 from . import sync
-                exchange_changed = sync.exchange(conn, pid, grab, hb_rec, body, now, assignments, events, deferred=deferred)
+                exchange_changed = sync.exchange(conn, pid, grab, hb_rec, body, now, assignments, events, deferred=deferred, acknowledged=acknowledged)
                 rec_changed |= bool(exchange_changed)
                 rec_changed |= _merge_inflight_baselines(grab, hb_inflight, hb_rec)
                 for gt in grab["tasks"]:
@@ -1470,17 +1465,18 @@ def handle_provider_heartbeat(
                 )
         if row is not None and not fresh:
             return _repeat_heartbeat_reply(pid, owner, now, dict(hb_rec, stale_sample=True))
-        flush_pool_side_effects(pid, t=now)
         if events:
             log_events(events, now)
 
-    tick_out = colab_grab_tick(pid, t=t, rng=rng)
-    FG.notify_grab_wake()
     pool = get_pool(pid, default_if_missing=True)
     bindings, adopted = [], {}
     if (pool and sessions_ok and hb_rec.get("has_sample_identity") and isinstance(body.get("sessions"), list)
             and len(hb_rec["sessions"]) == len(body["sessions"])):
-        bindings, adopted = _guard_bindings(pid, pool["provider_state"]["grab"], hb_rec["sessions"])
+        bindings, adopted = _guard_bindings(pid, _norm_colab_grab(pool["provider_state"].get("grab")), hb_rec["sessions"])
+    if wakeup is not None:
+        wakeup(pid)
+    else:
+        FG.notify_grab_wake()
     return {
         "ok": True,
         "pool_id": pid,
@@ -1494,9 +1490,9 @@ def handle_provider_heartbeat(
         "confirmed_gone": confirmed_gone,
         "guard_bindings": bindings, "web_bindings": adopted,
         "accepted_guard_event_ids": accepted, "sync_assignments": assignments,
-        "sync_exchange_ok": exchange_changed is not None, "sync_deferred": sorted(deferred),
+        "sync_ack_indices": acknowledged, "sync_exchange_ok": exchange_changed is not None, "sync_deferred": sorted(deferred),
         **public_assignment(pool, hb_rec),
-        "tick": (tick_out.get("pools") or {}).get(pid),
+        "tick": None, "provider_online": bool(hb_rec.get("reconciled")),
         "pool_members": list(pool["members"]) if pool else [owner],
         **({"drive_targets": drive_plan.scan_targets(pid, body.get("owner_folder_id"))}
            if body.get("want_drive_targets") is True and hb_rec.get("drive_share_ready") else {}),
@@ -1936,24 +1932,23 @@ def handle_provider_ack(
 
     from .. import agent as AG
     from . import sharing
-    if isinstance(body.get("op"), str) and body["op"] in sharing.OPS:
-        token = AG.provider_token_info(pid)
-        if token and token["provider_id"] != provider_id:
-            raise ColabPoolError(403, "供给端身份已变更")
-        sharing.apply_ack(pid, body, now)
-        return AG.provider_ack(pid, body, provider_id=provider_id, t=now)
     op = str(body.get("op") or "").strip()
     op_id = str(body.get("op_id") or "").strip()
-    if op == "sessions" and AG.provider_epoch(pid, provider_id, body) is None:
+    if op in (*sharing.OPS, "sessions") and AG.provider_epoch(pid, provider_id, body) is None:
         raise ColabPoolError(403, "供给端身份已变更")
     # 发件箱确认时就决定是否重投。原端点仍在时只复核，不能重启进程。
     reclaimed_but_live = op == "launch_worker" and _launch_reclaimed_but_live(pid, op_id, body, now)
     if reclaimed_but_live:
         body = dict(body, ok=False, error_kind="probe_error", retryable=False)
-    ack_res = AG.provider_ack(pid, body, provider_id=provider_id, t=now)
+    # 通道锁内只预检，业务提交成功才消费发件箱。若落盘失败，重放仍按原操作号结算。
+    ack_res = AG.provider_ack(pid, body, provider_id=provider_id, t=now, check_only=True)
+    if ack_res.get("ignored"):
+        return {**ack_res, "detail": {"ignored": True}}
     detail: dict[str, Any] = {}
 
-    if op == "drive_sync":
+    if op in sharing.OPS:
+        sharing.apply_ack(pid, body, now)
+    elif op == "drive_sync":
         # 上传回执只表示本次传输结束，最终交付由同代 VM 的同步标记确认。
         detail = {"matched": ack_res["matched"], "awaiting_confirmation": bool(ack_res["matched"] and body.get("ok"))}
     elif op == "new":
@@ -1961,7 +1956,7 @@ def handle_provider_ack(
             body = dict(body, ok=False, error_kind="unverified")
         detail = handle_grab_new_result(pid, op_id, body, t=now, rng=rng)
     elif op == "launch_worker":
-        detail = {"ignored": True} if ack_res.get("ignored") else _handle_launch_worker_ack(
+        detail = _handle_launch_worker_ack(
             pid, op_id, body, now, reclaimed_but_live=reclaimed_but_live)
     elif op == "sessions":
         ts = round(now)
@@ -2062,7 +2057,9 @@ def handle_provider_ack(
         detail = _handle_keepalive_ack(pid, op_id, body, now)
     elif op == "usage":
         detail = _handle_usage_ack(pid, op_id, body, now, matched=bool(ack_res.get("matched")))
-    return {**ack_res, "detail": detail}
+    result = AG.provider_ack(pid, body, provider_id=provider_id, t=now)
+    result["matched"] |= ack_res["matched"]
+    return result if op in sharing.OPS else {**result, "detail": detail}
 
 
 def _manual_target(pid, grab, requested, endpoint, now, *, stopping=False):
@@ -2321,7 +2318,7 @@ def update_colab_grab_settings(
             grab["ineligible_tiers"] = {}
         unfroze = False
         cur_cgen = int(grab.get("control_gen") or 0)
-        if body.get("unfreeze"):
+        if body.get("unfreeze") is True:
             grab["lease_frozen"] = False
             grab["lease_owner"] = LS.ident()
             unfroze = True
@@ -2391,25 +2388,6 @@ def _apply_grab_try_now_in_tx(
         _clear_tier_transient_streak(grab)
 
 
-def _sync_resume_control_gen(pid: str, now: float) -> None:
-    """恢复任务解冻后同步推进池控制代次，防止供给端残留延迟指令代次滞后。"""
-    from .. import agent as AG
-    with DB.colab_read_conn() as rconn:
-        r_cgen = _provider_row(rconn, pid) if rconn is not None else None
-    base_g = int(_norm_colab_grab(_json_loads_dict(r_cgen[0]).get("grab")).get("control_gen") or 0) if r_cgen is not None else 0
-    p_cgen = int(AG.provider_status(pid).get("control_gen") or 0)
-    new_max = AG.provider_refresh_deferred_gens(pid, max(base_g, p_cgen))
-    if new_max > base_g:
-        with DB.colab_write_tx("恢复任务解冻后同步推进控制代次") as conn2:
-            r2 = _provider_row(conn2, pid)
-            if r2 is not None:
-                ps2 = _json_loads_dict(r2[0])
-                g2 = _norm_colab_grab(ps2.get("grab"))
-                if new_max > int(g2.get("control_gen") or 0):
-                    g2["control_gen"] = new_max
-                    _save_grab_in_tx(conn2, pid, ps2, g2, now)
-
-
 def control_colab_grab_task(
     pool_id: str,
     action: str,
@@ -2440,6 +2418,8 @@ def control_colab_grab_task(
         if not (pstat.get("online") and pstat.get("reconciled")):
             raise ColabPoolError(409, "供给端离线或正在确认运行实例，暂不可立即试抢")
 
+    if action == "resume":
+        is_pool_lease_frozen(pid, t=now)
     deps = _prefetch_board_deps_for_pool(pid, now) if action == "try_now" and not tid else None
     with DB.colab_write_tx(f"Colab 池抢卡 {action}") as conn:
         row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
@@ -2484,10 +2464,7 @@ def control_colab_grab_task(
             task["last_reason"] = None
             task["next_retry_at"] = None
             task["matched_target"] = None
-            task["last_note"] = "已人工核对并恢复抢卡"
-            grab["lease_owner"] = LS.ident()
-            grab["lease_frozen"] = False
-            grab["error_streak"] = 0
+            task["last_note"] = "任务已恢复，整池仍冻结" if grab["lease_frozen"] else "已人工核对并恢复抢卡"
             if isinstance(task.get("job_id"), int):
                 grab.get("suppressed_jobs", {}).pop(str(task["job_id"]), None)
             _schedule_colab_next_check(grab, _pool_effective_targets(row, grab), now, force_recalc=True)
@@ -2545,11 +2522,9 @@ def control_colab_grab_task(
             fresh = next((x for x in r_grab["tasks"] if str(x.get("id") or "") == tid), None)
             if fresh is not None:
                 task_copy = copy.deepcopy(fresh)
-    if action == "resume":
-        _sync_resume_control_gen(pid, now)
     log_events([{"kind": "grab", "host": pid, "who": actor, "msg": f"{actor} 对 Colab 池 {pid} 抢卡任务 {tid} 执行 {action}"}], now)
     FG.notify_grab_wake()
-    out: dict[str, Any] = {"ok": True, "pool_id": pid, "task": task_copy}
+    out: dict[str, Any] = {"ok": True, "pool_id": pid, "task": task_copy, "lease_frozen": bool(grab["lease_frozen"])}
     if tick_res is not None:
         out["dispatched"] = (tick_res.get("pools") or {}).get(pid, {}).get("dispatched") or []
     return out

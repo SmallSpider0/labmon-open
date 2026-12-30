@@ -1755,7 +1755,7 @@ module.exports = function register(ctx) {
     };
     const SF = JSON.parse(JSON.stringify(snap));
     SF._colab_host["colab:boss"] = {
-      ok: true, pool_id: "colab:boss", is_owner: true, provider: {online: true, configured: true}, targets: [],
+      ok: true, pool_id: "colab:boss", is_owner: true, provider: {online: true, configured: true, pending_ops: {inflight: 1, outbox: 2, manual_stops: 1}}, targets: [],
       grab: {lease_frozen: true, tasks: [{id: "cg-frz", status: "paused", job_name: "j_frz", last_note: "主备切换已冻结整池", attempt: {submit_sent: true, refused: false}}]},
     };
     const CF = mkCtx(ovSrc, SF, {hash: "#/colab", filename: "overview.js", fetch: frzFetch, me: {name: "boss", role: "admin", admin: true, write: true, own: ["proj-a"]}});
@@ -1764,10 +1764,38 @@ module.exports = function register(ctx) {
     await new Promise(r => setTimeout(r, 15));
     const hFrz = el(CF, "drwp").innerHTML;
     has(hFrz, "主备切换已冻结整池", "抢卡抽屉应展示 t.last_note");
-    has(hFrz, 'data-cgrab="unfreeze"', "切主冻结态应提供解除冻结按钮");
+    has(hFrz, 'data-cgrab="unfreeze"', "切主冻结态应提供解冻整池按钮");
+    has(hFrz, "解冻整池", "冻结横幅应标明解冻整池作用范围");
     ok(!hFrz.includes('data-cgrab="reconcile"') && !hFrz.includes("发起只读核对"), "不再暴露多余的发起只读核对按钮：" + hFrz);
+    // B-13：首击只弹出整池解冻二次确认框，不直接发请求；取消/关闭不发送；二次确认后才 POST {unfreeze: true}
     await run(CF, 'colabGrabAct("unfreeze", "")');
-    ok(unfCalls.some(([u, b]) => u === "api/colab/pools/colab:boss/grab/settings" && b?.unfreeze === true), "点击解除冻结应 POST /grab/settings {unfreeze: true}");
+    ok(!unfCalls.some(([u]) => u.endsWith("/grab/settings")), "解冻整池首击只弹出确认框不直接发请求");
+    const hUnfPop = el(CF, "drwp").innerHTML;
+    has(hUnfPop, "在途操作 1、待发指令 2、待停手工卡 1", "解冻确认框应展示最新未决操作计数");
+    run(CF, 'popClose(); render(false);');
+    await run(CF, 'colabGrabAct("unfreeze", "", "1")');
+    ok(!unfCalls.some(([u]) => u.endsWith("/grab/settings")), "取消确认后不得发送解冻请求");
+    await run(CF, 'colabGrabAct("unfreeze", "")');
+    await run(CF, 'colabGrabAct("unfreeze", "", "1")');
+    ok(unfCalls.some(([u, b]) => u === "api/colab/pools/colab:boss/grab/settings" && b?.unfreeze === true), "确认解冻整池应 POST /grab/settings {unfreeze: true}");
+    // B-13：单任务恢复返回 lease_frozen=true 时，提示明确说明整池仍冻结，且普通成员无解冻按钮
+    const resFrozenFetch = async (u) => {
+      if (u === "overview.json" || u.startsWith("overview.json?")) return {ok: true, status: 200, json: async () => structuredClone(SF)};
+      return {ok: true, status: 200, json: async () => ({ok: true, lease_frozen: true, task: {id: "cg-frz", status: "waiting"}})};
+    };
+    const CF2 = mkCtx(ovSrc, SF, {hash: "#/colab", filename: "overview.js", fetch: resFrozenFetch, me: {name: "boss", role: "admin", admin: true, write: true, own: ["proj-a"]}});
+    CF2.RR = RR;
+    run(CF2, 'nav("#/colab/grab/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
+    await run(CF2, 'colabGrabAct("resume", "cg-frz")');
+    has(el(CF2, "drwp").innerHTML, "任务已恢复，整池仍冻结", "单任务恢复后若整池仍冻结应明确提示");
+    const SM = JSON.parse(JSON.stringify(snap));
+    SM._colab_host["colab:boss"] = {ok: true, pool_id: "colab:boss", is_owner: false, provider: {online: true, configured: true}, targets: [], grab: {lease_frozen: true, tasks: []}};
+    const CM = mkCtx(ovSrc, SM, {hash: "#/colab", filename: "overview.js", me: meA});
+    CM.RR = RR;
+    run(CM, 'nav("#/colab/grab/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
+    ok(!el(CM, "drwp").innerHTML.includes('data-cgrab="unfreeze"'), "非池主成员不可见解冻整池按钮");
     // R3 P2 #2：余额 0 + 月度订阅 + 历史手填 expire_at 且 pre_open=false 时，colabExpireFor 与 colabNavAlerts 绝不误报过期红点
     ok(run(CF, 'colabExpireFor({balance: 0, pre_open: false, lots: [], next_lot: null, expire_at: "2020-01-01", effective_expire_at: "2020-01-01"}, D.generated) === null'),
       "pre_open=false 且 lots 为空时 colabExpireFor 必须返回 null");

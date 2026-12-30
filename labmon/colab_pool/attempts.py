@@ -85,6 +85,7 @@ def _mark_card_resetting_in_tx(
     card["reset_attempt_id"] = r_aid
     card["reset_lease_id"] = r_lid
     card["reset_gen"] = r_gen
+    card.pop("reset_accepted_gen", None)
     card.pop("deadline_sample", None)
     card.pop("reset_idle_only", None)
     card["reset_release"] = bool(release)
@@ -96,7 +97,7 @@ def _mark_card_resetting_in_tx(
 
 def clear_reset(slot):
     """解绑指令和原执行身份一同失效。"""
-    for key in ("reset_attempt_id", "reset_lease_id", "reset_gen", "execution_gen", "isolation_gen", "reset_release", "reset_since", "reset_idle_only", "deadline_sample"):
+    for key in ("reset_attempt_id", "reset_lease_id", "reset_gen", "reset_accepted_gen", "execution_gen", "isolation_gen", "reset_release", "reset_since", "reset_idle_only", "deadline_sample"):
         slot.pop(key, None)
 
 

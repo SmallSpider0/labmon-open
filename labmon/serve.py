@@ -1399,11 +1399,12 @@ class Fleet:
                         log("组内服务器：" + m)
                 except Exception as e:  # noqa: BLE001 — 删不成只记下，探测照常，下一轮再删
                     log(f"组内服务器：已关机的这轮没删成登记（下一轮再试）：{e!r}")
-                try:
-                    CLP.colab_grab_tick()
-                except Exception as e:  # noqa: BLE001 — Colab 池抢卡节拍异常不阻断组内探测
-                    log(f"Colab 池自动抢卡节拍异常：{e!r}")
             msgs = F.tick(force=force, busy=FO.busy(), groups=groups, per_user=per_user)
+        if LS.primary():
+            try:
+                CLP.colab_grab_tick()
+            except Exception as exc:
+                log(f"Colab 池自动抢卡节拍异常：{exc!r}")
         F.notify_tick(groups, per_user)              # 掉线/恢复/租期归 host_lease、保活守护归 fleet_ops，未入池机另推非管理员持有人
         for m in msgs:
             log("组内服务器：" + m)
@@ -1467,6 +1468,8 @@ class _GrabScheduler:
         self.shutdown_ev = shutdown_ev
         self.wake = threading.Event()
         self._lock = threading.Lock()
+        self._pending_pools: set[str] = set()
+        self._pool_tick = lambda pid: CLP.colab_grab_tick(pid, t=self._now() if now_fn else None)
         self._now = now_fn or _now
         self._scm_due_fn = scm_due_fn or FG.next_due_at
         self._scm_tick_fn = scm_tick_fn or self._run_scm_tick
@@ -1492,40 +1495,51 @@ class _GrabScheduler:
             if messages:
                 notify(messages, cat="fleet_ops")
 
+    def wake_pool(self, pid: str) -> None:
+        with self._lock:
+            self._pending_pools.add(pid)
+        self.wake.set()
+
     def step(self) -> float:
         """执行单步判定与到期调度，返回下次建议等待秒数（无活跃任务返回 IDLE_WAIT_S）。"""
         if not LS.primary():
             return self._idle_wait_s
         deadlines: list[float] = []
         with self._lock:
-            for label, due_fn, tick_fn in (
-                (i18n.notice("recover_policy"), FO.next_recover_due_at, self._run_recover_tick),
-                ("SCM 目标池抢卡", self._scm_due_fn, self._scm_tick_fn),
-                ("Colab 池抢卡", self._colab_due_fn, self._colab_tick_fn),
-            ):
-                now = self._now()
+            pools, self._pending_pools = self._pending_pools, set()
+        for label, due_fn, tick_fn in (
+            (i18n.notice("recover_policy"), FO.next_recover_due_at, self._run_recover_tick),
+            ("SCM 目标池抢卡", self._scm_due_fn, self._scm_tick_fn),
+            ("Colab 池抢卡", self._colab_due_fn, self._colab_tick_fn),
+        ):
+            now = self._now()
+            try:
+                due_at = due_fn(now)
+            except Exception as exc:  # noqa: BLE001 — 单侧查到期异常不阻断另一侧
+                log(f"{label}到期检查失败：{exc!r}")
+                continue
+            if due_at is not None and due_at <= now:
                 try:
-                    due_at = due_fn(now)
-                except Exception as exc:  # noqa: BLE001 — 单侧查到期异常不阻断另一侧
-                    log(f"{label}到期检查失败：{exc!r}")
-                    continue
-                if due_at is None:
-                    continue
-                if due_at <= now:
+                    tick_fn(now)
+                except Exception as exc:  # noqa: BLE001 — 单次节拍异常不终止调度线程
+                    log(f"{label}到期调度异常：{exc!r}")
+            elif tick_fn is self._colab_tick_fn and pools:
+                for pid in sorted(pools):
                     try:
-                        tick_fn(now)
-                    except Exception as exc:  # noqa: BLE001 — 单次节拍异常不终止调度线程
-                        log(f"{label}到期调度异常：{exc!r}")
-                    after = self._now()
-                    try:
-                        due_at = due_fn(after)
-                    except Exception:  # noqa: BLE001
-                        continue
-                    if due_at is None:
-                        continue
-                    if due_at <= after:
-                        due_at = after + self._min_retry_s
-                deadlines.append(due_at)
+                        self._pool_tick(pid)
+                    except Exception as exc:
+                        log(f"Colab 池调度异常：{exc!r}")
+            else:
+                if due_at is not None:
+                    deadlines.append(due_at)
+                continue
+            after = self._now()
+            try:
+                due_at = due_fn(after)
+            except Exception:  # noqa: BLE001
+                continue
+            if due_at is not None:
+                deadlines.append(due_at if due_at > after else after + self._min_retry_s)
         if not deadlines:
             return self._idle_wait_s
         # 两侧串行执行，后端耗时也计入另一侧的等待或退避。
@@ -3165,11 +3179,13 @@ class Handler(BaseHTTPRequestHandler):
             prov_obs = float(qs["observed_at"]) if qs.get("observed_at") else None
         except ValueError:
             prov_obs = None
+        pending = qs.get("pending_acks", "").split(",")[:32]
         try:
             out = AG.provider_poll(
                 who.pool_id,
                 timeout=timeout,
                 stop_ev=self.board.shutdown_ev,
+                pending_acks=pending,
                 provider_boot_id=prov_boot,
                 provider_sample_seq=prov_sseq,
                 provider_observed_at=prov_obs,
@@ -4551,11 +4567,11 @@ class Handler(BaseHTTPRequestHandler):
     def _api_colab_provider_heartbeat(self, act: str, body: dict, who: AG.ProviderIdent) -> None:
         prior = DB.colab_queue_sig()
         status = AG.provider_status(who.pool_id)
-        res = CLP.handle_provider_heartbeat(who.pool_id, body, provider_id=who.provider_id)
+        sched = getattr(self.board, "grab_sched", None)
+        res = CLP.handle_provider_heartbeat(who.pool_id, body, provider_id=who.provider_id, wakeup=sched.wake_pool if sched else None)
         # 账本和指标由请求实时投影。重复、迟到及稳定心跳无需启动整轮跨主机采集。
-        tick = res.get("tick") or {}
         if (not res.get("duplicate_sample") and not res.get("stale_sample") and
-                (prior != DB.colab_queue_sig() or bool(status["online"] and status["reconciled"]) != bool(tick.get("provider_online")))):
+                (prior != DB.colab_queue_sig() or bool(status["online"] and status["reconciled"]) != bool(res.get("provider_online")))):
             self.board.overview.wake.set()
         running, status = self._client_version()
         return self._json(200, {**res, "commit": running, "client_status": status})

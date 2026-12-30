@@ -16,6 +16,7 @@ from ..records import log_events
 
 from . import drive_plan as DP
 from .card_lifecycle import START_FIELDS, transition
+from . import dispatch_queue
 from .schedule import _QueueRound, fits_lifetime, packing_history, packing_room, refine_adopted_birth, session_born_at
 from ..colab_vm_guard import DRIVE_KEYS
 from .attempts import (
@@ -44,7 +45,7 @@ from .guard import (
     freeze_card, _vm_stopping, hold_expired_result, reconcile_guard_report_in_tx, rescue_notice, result_release_decision, supply_blocked,
 )
 from .model import _notify_colab_grab
-from .provider import _ensure_lease_owner_checked_in_tx, flush_pool_side_effects, is_pool_dispatch_frozen
+from .provider import _ensure_lease_owner_checked_in_tx, flush_pool_side_effects, is_pool_dispatch_frozen, is_pool_lease_frozen
 
 
 def _superseded_grabs(
@@ -1959,6 +1960,8 @@ def _verify_start_dispatch_preconditions(
                 or not accepts_submitter(vm, c)
                 or _vm_stopping(vm) or not is_pool_owned_session(vm.get("session_name"), grab, pool_id=pid)):
             return False, "stale_card"
+        if c.get("start_accepted_at") is not None:
+            return False, "accepted"
         if c.get("start_deadline") and now >= c["start_deadline"]:
             return False, "start_timeout"
         if _append_reservation(c) and c is vm:
@@ -2156,34 +2159,37 @@ def _dispatch_reserved_pool_lease_start(
     if iid and not payload.get("instance_id"):
         payload["instance_id"] = iid
 
-    eh = ep_host if dispatch_fn else ep_host or _online_pool_agent_host(hid, iid, t=now)
-    if dispatch_fn is None and eh is None:
-        return dict(ok=False, pending_reconcile=True, attempt_id=aid, reason="offline")
-    request_id = uuid.uuid4().hex
-    pre_ok, pre_why = _verify_start_dispatch_preconditions(pid, hid, iid, lid, aid, jid, proj, lease_gen, now, request_id)
-    if not pre_ok:
-        if pre_why == "target_revoked":
-            return dict(ok=False, rolled_back=True, error="池允许档位已变更", attempt_id=aid)
-        # 任一派发都可能丢失回执。失权立即禁止新发，原预约保留到远端确认或超时对账。
-        if pre_why in ("frozen", "standby", "preparing", "awaiting_reconcile", "binding_revoked",
-                       "member_revoked", "project_archived"):
-            return {"ok": False, "deferred_frozen": True, "reason": pre_why, "attempt_id": aid}
-        return {"ok": False, "aborted": True, "reason": pre_why, "attempt_id": aid}
+    with dispatch_queue.claim(pid, hid) as acquired:
+        if not acquired:
+            return dict(ok=False, pending_reconcile=True, attempt_id=aid, reason="inflight")
+        eh = ep_host if dispatch_fn else ep_host or _online_pool_agent_host(hid, iid, t=now)
+        if dispatch_fn is None and eh is None:
+            return dict(ok=False, pending_reconcile=True, attempt_id=aid, reason="offline")
+        request_id = uuid.uuid4().hex
+        pre_ok, pre_why = _verify_start_dispatch_preconditions(pid, hid, iid, lid, aid, jid, proj, lease_gen, now, request_id)
+        if not pre_ok:
+            if pre_why == "target_revoked":
+                return dict(ok=False, rolled_back=True, error="池允许档位已变更", attempt_id=aid)
+            # 任一派发都可能丢失回执。失权立即禁止新发，原预约保留到远端确认或超时对账。
+            if pre_why in ("frozen", "standby", "preparing", "awaiting_reconcile", "binding_revoked",
+                           "member_revoked", "project_archived"):
+                return {"ok": False, "deferred_frozen": True, "reason": pre_why, "attempt_id": aid}
+            return {"ok": False, "aborted": True, "reason": pre_why, "attempt_id": aid}
 
-    payload.update(current_idle_policy(pid))
-    try:
-        if dispatch_fn is not None:
-            ack = dispatch_fn(hid, "pool_lease_start", payload)
-        else:
-            from .. import link as LK
-            ack = LK.link_for(cast(dict, eh)).op("pool_lease_start", payload)
-    except Exception as exc:  # noqa: BLE001
-        ack = {"ok": False, "rc": 255, "error": str(exc)}
+        payload.update(current_idle_policy(pid))
+        try:
+            if dispatch_fn is not None:
+                ack = dispatch_fn(hid, "pool_lease_start", payload)
+            else:
+                from .. import link as LK
+                ack = LK.link_for(cast(dict, eh)).op("pool_lease_start", payload)
+        except Exception as exc:  # noqa: BLE001
+            ack = {"ok": False, "rc": 255, "error": str(exc)}
 
-    start = _StartIdentity(pid, hid, iid, lid, aid, jid, lease_gen, request_id)
-    if isinstance(ack, Mapping) and ack.get("ok"):
-        return _accept_start_ack(start, now, ack, jname, proj)
-    return _reject_start_ack(start, now, ack)
+        start = _StartIdentity(pid, hid, iid, lid, aid, jid, lease_gen, request_id)
+        if isinstance(ack, Mapping) and ack.get("ok"):
+            return _accept_start_ack(start, now, ack, jname, proj)
+        return _reject_start_ack(start, now, ack)
 
 
 def dispatch_pool_lease_start(
@@ -2278,33 +2284,56 @@ def dispatch_pool_lease_reset(
     if not hid:
         raise ColabPoolError(400, "缺少目标热卡 host_id")
     eff_gen = int(gen) if isinstance(gen, int) and not isinstance(gen, bool) and gen > 0 else 1
-    with DB.colab_read_conn() as conn:
-        row = _provider_row(conn, pid) if conn else None
-    grab = _norm_colab_grab(_json_loads_dict(row[0]).get("grab")) if row else {}
-    card = next((c for name, c in slot_items(grab) if c.get("attempt_id") == attempt_id
-                 and c.get("host_id") == hid and is_pool_owned_session(name, grab, pool_id=pid)), None)
-    if (not card or card.get("state") not in ("resetting", "draining_release") or card.get("sync_failed")
-            or reset_requests_release(card) != release
-            or not _card_matches_pool_lease_identity(card, hid=hid, iid=instance_id or card.get("instance_id"),
-                                                     pl_aid=attempt_id, pl_lid=lease_id, pl_gen=eff_gen)):
-        raise ColabPoolError(409, "本代租约已变化或正在抢救，取消重派重置")
-    payload = {
-        **current_idle_policy(pid),
-        "pool_id": pid,
-        "instance_id": card["instance_id"],
-        "lease_id": str(lease_id or ""),
-        "attempt_id": str(attempt_id or ""),
-        "gen": eff_gen,
-        "release": bool(release),
-        "reason": str(reason or ""),
-        "who": str(who or "system"),
-    }
-    if card.get("reset_idle_only"):
-        payload["idle_only"] = True
-    if dispatch_fn is not None:
-        return dict(dispatch_fn(hid, "pool_lease_reset", payload))
-    ep_host = _online_pool_agent_host(hid, card["instance_id"], t=t)
-    if ep_host is None:
-        raise ColabPoolError(409, f"Colab 池热卡 {hid} 当前未在线，无法派发 pool_lease_reset")
-    from .. import link as LK
-    return dict(LK.link_for(ep_host).op("pool_lease_reset", payload, timeout=15.0))
+    if is_pool_lease_frozen(pid, t=t):
+        raise ColabPoolError(409, "池仍冻结，暂缓重置")
+    with dispatch_queue.claim(pid, hid) as acquired:
+        if not acquired:
+            return dict(ok=False, pending_reconcile=True)
+        with DB.colab_read_conn() as conn:
+            row = _provider_row(conn, pid) if conn else None
+        grab = _norm_colab_grab(_json_loads_dict(row[0]).get("grab")) if row else {}
+        card = next((c for name, c in slot_items(grab) if c.get("attempt_id") == attempt_id
+                     and c.get("host_id") == hid and is_pool_owned_session(name, grab, pool_id=pid)), None)
+        if (not card or card.get("state") not in ("resetting", "draining_release") or card.get("sync_failed")
+                or reset_requests_release(card) != release
+                or not _card_matches_pool_lease_identity(card, hid=hid, iid=instance_id or card.get("instance_id"),
+                                                         pl_aid=attempt_id, pl_lid=lease_id, pl_gen=eff_gen)):
+            raise ColabPoolError(409, "本代租约已变化或正在抢救，取消重派重置")
+        if card.get("reset_accepted_gen") == eff_gen:
+            return dict(ok=True, idempotent_replay=True)
+        payload = {
+            **current_idle_policy(pid),
+            "pool_id": pid,
+            "instance_id": card["instance_id"],
+            "lease_id": str(lease_id or ""),
+            "attempt_id": str(attempt_id or ""),
+            "gen": eff_gen,
+            "release": bool(release),
+            "reason": str(reason or ""),
+            "who": str(who or "system"),
+        }
+        if card.get("reset_idle_only"):
+            payload["idle_only"] = True
+        if dispatch_fn is not None:
+            ack = dict(dispatch_fn(hid, "pool_lease_reset", payload))
+        else:
+            ep_host = _online_pool_agent_host(hid, card["instance_id"], t=t)
+            if ep_host is None:
+                raise ColabPoolError(409, f"Colab 池热卡 {hid} 当前未在线，无法派发 pool_lease_reset")
+            from .. import link as LK
+            ack = dict(LK.link_for(ep_host).op("pool_lease_reset", payload, timeout=15.0))
+        data = _mapping_or_empty(ack.get("data"))
+        if (ack.get("ok") and data.get("release", release) == release
+                and _matches_echo(data, card["instance_id"], attempt_id, lease_id, eff_gen)):
+            with DB.colab_write_tx("记录本代重置已送达") as conn:
+                row = conn.execute(f"{_POOL_SELECT} WHERE pool_id=?", (pid,)).fetchone()
+                if row:
+                    ps, current = _pool_grab(row)
+                    for _, slot in slot_items(current):
+                        if (slot.get("state") in ("resetting", "draining_release") and not slot.get("sync_failed")
+                                and slot.get("instance_id") == card["instance_id"] and slot.get("reset_gen") == eff_gen
+                                and slot.get("reset_attempt_id") == attempt_id and slot.get("reset_lease_id") == lease_id):
+                            slot["reset_accepted_gen"] = eff_gen
+                            _save_grab_in_tx(conn, pid, ps, current, util.now() if t is None else t)
+                            break
+        return ack

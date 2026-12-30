@@ -5,6 +5,7 @@ import logging
 import secrets
 
 from .. import store as DB
+from .. import colab_sync_receipts as SR
 from ..colab_drive_sync import DriveSyncError, public_key, delivery_proof, valid_delivery
 from . import drive_plan as DP
 from ..colab_vm_guard import DRIVE_KEYS
@@ -194,8 +195,7 @@ def _exchange_cancel(pid, name, card, receipts, jobs, now, grab, events):
     if (not pending["vm_launch_op_id"] or pending["vm_launch_op_id"] != card.get("vm_launch_op_id")
             or pending["instance_id"] != card.get("instance_id") or (not append and pending["lease_gen"] != card["lease_gen"]+1)):
         return False
-    if any(isinstance(r, dict) and r.get("state") == "prepare_cancelled"
-           and all(r.get(k) == pending[k] for k in DRIVE_KEYS) for r in receipts):
+    if any(r["state"] == "prepare_cancelled" and SR.matches(r, pending) for r in receipts):
         if append:
             card.pop("append_cancel")
             if not card.get("release_after_cancel") and not card.get("hold_after_cancel"):
@@ -243,7 +243,16 @@ def _revoke_delivery(conn, pid, card, hb, jobs):
     return changed
 
 
-def exchange(conn, pid, grab, hb, body, now, jobs, events=None, *, deferred=None):
+def _settled(item, plan):
+    if not plan or not SR.matches(item, plan) or plan.get("drive_stage") == "revoke":
+        return True
+    if item["state"] == "verified":
+        return valid_delivery(item) and plan.get("verified") == delivery_proof(
+            item["folder_id"], item["generation"], item["final_gen"])
+    return plan.get("drive_stage") != ("cancel_prepare" if item["state"] == "prepare_cancelled" else "preparing")
+
+
+def exchange(conn, pid, grab, hb, body, now, jobs, events=None, *, deferred=None, acknowledged=None):
     """跳过返回 None，完成则返回是否改动池状态。暂不能核对的尝试不视为撤销。"""
     if (not hb.get("sync_protocol") or grab.get("lease_frozen")
             or not hb.get("reconciled", True) or not hb.get("sessions_complete", True)):
@@ -263,8 +272,8 @@ def exchange(conn, pid, grab, hb, body, now, jobs, events=None, *, deferred=None
                 sharing.bind_root(conn, pid, body.get("public_binding"), now)
     sync_ready = bool(hb.get("drive_sync_ready"))
     shares = DP.bindings(conn, pid) if sync_ready else None
-    receipts = body.get("sync_receipts")
-    receipts = receipts[:16] if isinstance(receipts, list) else []
+    batch = SR.batch(body.get("sync_receipts"))
+    receipts = [item for _, item in batch]
     changed = False
     for name, vm in grab["warm_cards"].items():
         if (vm.get("append_cancel") and is_pool_owned_session(name, grab, pool_id=pid)
@@ -301,7 +310,7 @@ def exchange(conn, pid, grab, hb, body, now, jobs, events=None, *, deferred=None
             jobs.append(job)
             continue
         for item in receipts:
-            if not isinstance(item, dict) or not all(item.get(k) == job[k] for k in DRIVE_KEYS):
+            if not SR.matches(item, job):
                 continue
             if job["drive_stage"] == "preparing" and item.get("state") == "invalid_input":
                 card["prepare_failed"] = True
@@ -309,15 +318,23 @@ def exchange(conn, pid, grab, hb, body, now, jobs, events=None, *, deferred=None
                 break
             if job["drive_stage"] == "preparing" and item.get("state") == "ready":
                 if not job.get("public") or item.get("public_key") == public_key(pid, job["public_binding"]):
-                    changed |= _prepared(card, grab, item, now, item["public_key"] if job.get("public") else None)
-                break
+                    if _prepared(card, grab, item, now, item["public_key"] if job.get("public") else None):
+                        changed = True
+                        break
+                continue
             if job["drive_stage"] != "preparing" and item.get("state") == "verified":
                 changed |= _verified(conn, card, item, now)
                 job["verified"] = card.get("drive_verified", False)
         else:
             jobs.append(job)
-    deferred.intersection_update(r.get("attempt_id") for r in receipts
-                                 if isinstance(r, dict) and isinstance(r.get("attempt_id"), str))
+    deferred.intersection_update(r["attempt_id"] for r in receipts)
+    if acknowledged is not None:
+        # 暂缓或仍在等待相应阶段的计划不能确认。已撤销的身份只结清本批原件。
+        plans = {job["attempt_id"]: job for job in jobs}
+        for index, item in batch:
+            aid = item["attempt_id"]
+            if aid not in deferred and _settled(item, plans.get(aid)):
+                acknowledged.append(index)
     return changed
 
 

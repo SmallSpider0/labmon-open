@@ -1451,6 +1451,135 @@ class PoolFlow(MediumTest):
         self.assertEqual(result["status"], "killed")
         self.assert_cancelled(job)
 
+    def beat(self, seq, receipts, *, wakeup=None, names=None):
+        names = names or [self.name]
+        live = [dict(name=n, endpoint="test" if n == self.name else "other", instance_id=f"inst-{i}",
+                     accel="A100", high_mem=True) for i, n in enumerate(names, 1)]
+        body = dict(self.hb, sessions=live, sample_id=str(seq), observed_at=self.now+seq, sync_receipts=receipts)
+        return CLP.handle_provider_heartbeat(self.pid, body, provider_id="p1", t=self.now+seq, wakeup=wakeup)
+
+    def scheduler(self):
+        return serve._GrabScheduler(Event(), now_fn=lambda: self.now+3, scm_due_fn=lambda now: None)
+
+    def test_commit_then_restart_drains_exact_start_once(self):
+        self.reserve()
+        job, = self.exchange()
+        ready = dict(job, state="ready", cwd_rel="src")
+        wrong = dict(ready, binding_generation=job["binding_generation"]+1)
+        old = self.scheduler()
+        with patch("labmon.link.link_for") as link:
+            first = self.beat(1, [wrong], wakeup=old.wake_pool)
+            self.assertEqual(first["sync_assignments"][0]["drive_stage"], "preparing")
+            reply = self.beat(2, [ready, ready], wakeup=old.wake_pool)
+            self.assertEqual(reply["sync_ack_indices"], [0])
+            self.assertTrue(old.wake.is_set())
+            self.assertIsNone(reply["tick"])
+            link.assert_not_called()
+            self.assertEqual(self.saved_card()["drive_stage"], "ready")
+            restarted = self.scheduler()
+            send = link.return_value.op
+            send.return_value = dict(ok=True, data=dict(stage="accepted"))
+            restarted.step()
+            old.step()
+            CLP.colab_grab_tick(self.pid, t=self.now+4)
+            send.assert_called_once()
+            op, payload = send.call_args.args
+            self.assertEqual((op, payload["instance_id"], payload["attempt_id"], payload["gen"]),
+                             ("pool_lease_start", job["instance_id"], job["attempt_id"], job["lease_gen"]))
+            self.assertEqual(list(self.saved_card()["start_requests"].values()), ["accepted"])
+
+    def test_restart_and_slow_reset_leave_heartbeat_available(self):
+        _, job = self.prepared()
+        self.report(job, warm_state="busy", stage="running", guard_state="active", drive_stage="running")
+        self.transaction(lambda db, g, c: leases._mark_card_resetting_in_tx(db, c, hid=self.name, now=self.now))
+        entered, finish = Event(), Event()
+        def slow(op, payload, **kwargs):
+            entered.set()
+            finish.wait(5)
+            raise TimeoutError()
+        sched = self.scheduler()
+        with patch("labmon.link.link_for") as link, ThreadPoolExecutor(max_workers=1) as worker:
+            send = link.return_value.op
+            send.side_effect = slow
+            future = worker.submit(sched.step)
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertFalse(sched._lock.locked())
+                before = time.monotonic()
+                reply = self.beat(4, [], wakeup=sched.wake_pool)
+                self.assertLess(time.monotonic() - before, 1)
+                self.assertTrue(reply["sync_exchange_ok"])
+                self.assertFalse(future.done())
+                send.assert_called_once()
+            finally:
+                finish.set()
+            future.result(timeout=2)
+            send.side_effect = None
+            send.return_value = dict(ok=True)
+            CLP.colab_grab_tick(self.pid, t=self.now+5)
+            CLP.colab_grab_tick(self.pid, t=self.now+6)
+            self.assertEqual(send.call_count, 2)
+            first, second = send.call_args_list
+            self.assertEqual(first.args[0], "pool_lease_reset")
+            self.assertEqual(first.args, second.args)
+            self.assertEqual(self.saved_card()["reset_accepted_gen"], first.args[1]["gen"])
+
+    def reserve_pair(self):
+        CLP.update_pool_config(self.pid, {"max_concurrent": 2}, who=self.owner, t=self.now)
+        CLP.queue_par(self.member, self.proj, self.pid, "jobs.txt", 2, t=self.now)
+        self.reserve()
+        first, = self.exchange()
+        _register_online_pool_card("card-2", "inst-2", now=self.now)
+        with patch.object(self, "name", "card-2"):
+            self.reserve("clone")
+            self.transaction(lambda conn, g, c: c.update(endpoint="other"))
+        return first
+
+    def test_deferred_receipt_cannot_hide_another_ready_attempt(self):
+        first = self.reserve_pair()
+        second, = [j for j in self.exchange() if j["attempt_id"] != first["attempt_id"]]
+        def deliver(db, grab, card):
+            card["missing_count"] = 1
+            batch = [dict(j, state="ready", cwd_rel="src") for j in (first, second, second)]
+            deferred, acknowledged = set(), []
+            sync.exchange(db, self.pid, grab, self.hb, dict(sync_receipts=batch), self.now, [],
+                          deferred=deferred, acknowledged=acknowledged)
+            self.assertEqual(deferred, {first["attempt_id"]})
+            self.assertEqual(acknowledged, [1])
+            self.assertEqual(card["drive_stage"], "preparing")
+            self.assertEqual(grab["warm_cards"]["card-2"]["drive_stage"], "ready")
+        self.transaction(deliver)
+
+    def test_slow_start_does_not_block_another_assignment(self):
+        first = self.reserve_pair()
+        names = [self.name, "card-2"]
+        sched = self.scheduler()
+        entered, finish = Event(), Event()
+        def slow(op, payload):
+            entered.set()
+            finish.wait(5)
+            raise TimeoutError()
+        with patch("labmon.link.link_for") as link, ThreadPoolExecutor(max_workers=1) as worker:
+            link.return_value.op.side_effect = slow
+            self.beat(1, [dict(first, state="ready", cwd_rel="src")], names=names, wakeup=sched.wake_pool)
+            link.assert_not_called()
+            future = worker.submit(sched.step)
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertFalse(sched._lock.locked())
+                start = time.monotonic()
+                reply = self.beat(4, [], names=names, wakeup=sched.wake_pool)
+                self.assertLess(time.monotonic()-start, 1)
+                self.assertTrue(reply["sync_exchange_ok"])
+                self.assertEqual([j["job_name"] for j in reply["sync_assignments"]], ["clone"])
+                self.assertFalse(future.done())
+                CLP.colab_grab_tick(self.pid, t=self.now+4)
+                link.return_value.op.assert_called_once()
+            finally:
+                finish.set()
+            future.result(timeout=2)
+        self.assertEqual(self.saved_card()["state"], "start_pending")
+
     def test_exchange_confirms_ready_only_after_commit(self):
         self.reserve()
         live = [dict(name=self.name, endpoint="test", instance_id="inst-1", accel="A100", high_mem=True)]
