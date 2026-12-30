@@ -97,7 +97,7 @@ def _seed_pool_env(tc) -> tuple[str, U.Ident, str]:
         {"targets": [{"accel": "A100", "high_mem": True}, {"accel": "L4", "high_mem": False}, {"accel": "T4", "high_mem": False}]},
         who=alice, t=T0,
     )
-    raw_tok, _ = AG.issue_provider_token(pid, "alice", t=T0)
+    raw_tok = fixtures.issue_test_provider(pid, "alice", t=T0)
     AG.provider_record_heartbeat(pid, {**_sample(T0), "reconciled": True, "sessions": []}, provider_id="p1", t=T0)
     return pid, alice, raw_tok
 
@@ -2929,7 +2929,7 @@ class ColabHostCodexReviewRegressionTest(MediumTest):
 
         def fake_req(_b: str, _m: str, path: str, bd: dict[str, Any] | None, _to: float) -> tuple[int, dict[str, Any]]:
             if path == "/api/colab/provider/heartbeat" and isinstance(bd, dict):
-                return 200, CLP.handle_provider_heartbeat(pid, bd, provider_id="p-alice", t=clk[0])
+                return 200, CLP.handle_provider_heartbeat(pid, bd, provider_id="p1", t=clk[0])
             return 200, {"ok": True}
 
         clk = [T0 + 10.0]
@@ -3228,6 +3228,8 @@ class UnnamedSessionsTest(MediumTest):
         self.daemon.state.note_managed_session("expired", dict(endpoint="gone"))
         self.daemon.state = CH.ProviderLocalState(self.tmp / "host.json", self.pid)
         self.assertTrue(self.web_adopt()["adopted"])
+        self.assertIn("expired", self.daemon.state.managed_sessions())
+        self.daemon.send_heartbeat()
         self.assertFalse(self.beats[-1][0]["sessions_ambiguous"])
         self.assertFalse(CH.ProviderLocalState(self.tmp / "host.json", self.pid).managed_sessions())
 
@@ -3300,6 +3302,8 @@ class UnnamedSessionsTest(MediumTest):
         self.daemon.send_heartbeat(sessions=[], sessions_ok=False)
         self.assertEqual(len(state.managed_sessions()), 4)
         self.daemon.send_heartbeat()
+        self.assertEqual(len(state.managed_sessions()), 4)
+        self.daemon.send_heartbeat()
         self.assertEqual(set(state.managed_sessions()), {"online", "pending", "active"})
         state.clear_pending_ack("ack")
         state.mark_completed("op", {}, now=self.now)
@@ -3319,6 +3323,130 @@ class UnnamedSessionsTest(MediumTest):
             self.assertFalse(trust(True, web, grab=dict(grab, tasks=[dict(status=status)]))[0])
         grab["warm_cards"]["old"].clear()
         self.assertFalse(trust(True, web, grab=grab)[0])
+
+    def _managed_heartbeat(self):
+        card = self._managed_probe()
+        _seed_created_card(self.pid, self.name)
+        card["origin_op_id"] = "new-" + self.name
+        self.daemon.state.note_managed_session(self.name, card)
+        self.live = [(self.name, card["endpoint"]), ("outside", "other")]
+        self.assertTrue(self.daemon.reconcile_on_startup()["ok"])
+        return card
+
+    def test_one_omission_retains_authority(self):
+        """语法完整但少报一行，重启后仍可保活、交付和停卡。"""
+        card = self._managed_heartbeat()
+        host = self.daemon
+        row = self.live.pop(0)
+        host.send_heartbeat()
+        host.state = CH.ProviderLocalState(self.tmp / "host.json", self.pid)
+        saved = host.state.managed_sessions()[self.name]
+        self.assertEqual({k: saved[k] for k in card}, card)
+        self.assertEqual(self._launch_card()["missing_count"], 1)
+        stop = dict(session_name=self.name, release_kind="manual", **card)
+        self.assertFalse(host._exec_stop("pause", stop, None)["confirmed"])
+        self.live.insert(0, row)
+        host.send_heartbeat()
+        self.assertFalse(self._launch_card().get("missing_count"))
+        with mock.patch.object(CR, "exec_remote", return_value=dict(alive=True)):
+            self.assertTrue(host.keepalive_due_sessions()[0]["alive"])
+        job = dict(stop, mode="auto", drive_stage="running", pool_id=self.pid, vm_launch_op_id=card["launch_op_id"])
+        self.assertIn(self.name, host.auto_sync._allowed_jobs([job], [dict(name=row[0], endpoint=row[1])], ()))
+        with mock.patch.object(host, "_verified_stop", return_value=dict(confirmed=False)) as verify:
+            host._exec_stop("resume", stop, None)
+            verify.assert_called_once()
+
+    def test_keepalive_list_omission_is_not_terminal(self):
+        card = self._managed_heartbeat()
+        self.daemon._remember_endpoint(self.name, card["endpoint"], self.daemon._session_cards())
+        self.live.pop(0)
+        result, = self.daemon.keepalive_due_sessions()
+        self.assertEqual(result["status"], "probe_error")
+        self.assertTrue(self.daemon._is_owned_locally(self.name, card))
+
+    def test_stop_precheck_omission_cannot_revoke_credentials(self):
+        card = self._managed_heartbeat()
+        row = dict(name=self.name, endpoint=card["endpoint"])
+        with mock.patch.object(CH, "list_colab_sessions", side_effect=[([], None, ""), ([row], None, "")]):
+            ack = self.daemon._exec_stop("review", dict(card, session_name=self.name, release_kind="manual"), None)
+        self.assertFalse(ack["confirmed"])
+        self.assertTrue(self.daemon._is_owned_locally(self.name, card))
+
+    def test_pending_stop_restart_cannot_prune_on_one_omission(self):
+        card = self._managed_heartbeat()
+        self.daemon.state.mark_inflight("stop", dict(card, op="stop", session_name=self.name, release_kind="manual"))
+        self.live.pop(0)
+        result, = self.daemon.reconcile_on_startup()["reconciled_ops"]
+        self.assertFalse(result["confirmed"])
+        self.assertIn(self.name, self.daemon.state.managed_sessions())
+
+    def test_missing_confirmation_survives_lost_reply(self):
+        self._managed_heartbeat()
+        self.live.pop(0)
+        host = self.daemon
+        host.send_heartbeat()
+        self.assertIn(self.name, host.state.managed_sessions())
+        with mock.patch.object(host.state, "prune_managed_sessions"):
+            _, reply = host.send_heartbeat()
+        self.assertIn(self.name, reply["confirmed_gone"])
+        self.assertFalse(CLP.get_provider_state(self.owner.name)["grab"]["warm_cards"])
+        host.send_heartbeat()
+        self.assertNotIn(self.name, host.state.managed_sessions())
+
+    def test_replacement_rejects_previous_confirmation(self):
+        self._managed_heartbeat()
+        self.live.pop(0)
+        host = self.daemon
+        host.send_heartbeat()
+        with mock.patch.object(host.state, "prune_managed_sessions"):
+            _, old = host.send_heartbeat()
+        for key in ("instance_id", "origin_op_id", "launch_op_id", "endpoint"):
+            host.state.note_managed_session(self.name, {key: "next"})
+            with mock.patch.object(host.transport, "request", return_value=(200, old)):
+                host.send_heartbeat()
+            self.assertEqual(host.state.managed_sessions()[self.name][key], "next")
+        host.send_heartbeat()
+        self.assertIn(self.name, host.state.managed_sessions())
+        host.send_heartbeat()
+        self.assertNotIn(self.name, host.state.managed_sessions())
+
+    def test_legacy_board_cannot_authorize_prune(self):
+        self._managed_heartbeat()
+        self.live.pop(0)
+        with mock.patch.object(self.daemon.transport, "request", return_value=(200, dict(ok=True, reconcile_accepted=True))):
+            for _ in range(3):
+                self.daemon.send_heartbeat()
+        self.assertIn(self.name, self.daemon.state.managed_sessions())
+
+    def test_legacy_host_skips_first_prune_and_recovers(self):
+        self._managed_heartbeat()
+        body, reply = self.beats[-1]
+        self.assertNotIn("provider_epoch", body)
+        self.daemon.send_heartbeat()
+        self.assertEqual(self.beats[-1][0]["provider_epoch"], reply["provider_epoch"])
+        for seq, sessions in enumerate(([], body["sessions"], [], []), 3):
+            legacy = dict(body, sample_seq=seq, sample_id=f"old-{seq}", sessions=sessions, observed_at=self.now+seq)
+            legacy.pop("missing_sessions")
+            result = CLP.handle_provider_heartbeat(self.pid, legacy, provider_id="p1", t=self.now+seq)
+            self.assertEqual(result["reconcile_accepted"], seq in (4, 6))
+            self.assertFalse(result["confirmed_gone"])
+
+    def test_control_change_during_confirmation_defers_cleanup(self):
+        self._managed_heartbeat()
+        self.live.pop(0)
+        host = self.daemon
+        host.send_heartbeat()
+        def switch(*args, **kwargs):
+            response = self.request(*args, **kwargs)
+            host.state.accept_control_gen(host.state.control_gen() + 1)
+            return response
+        with mock.patch.object(host.transport, "_requester", switch):
+            _, reply = host.send_heartbeat()
+            self.assertIn(self.name, reply["confirmed_gone"])
+        host.send_heartbeat()
+        self.assertIn(self.name, host.state.managed_sessions())
+        host.send_heartbeat()
+        self.assertNotIn(self.name, host.state.managed_sessions())
 
     def test_named_card_disappears_beside_unrelated_web_sessions(self):
         self.enterContext(mock.patch.object(CC, "MIN_INTERVAL", 0))
@@ -5196,6 +5324,7 @@ class ColabHostAuthPassthroughTest(MediumTest):
         self.assertEqual([c.kwargs["colab_auth"] for c in m_ex.call_args_list], ["adc", "adc"])
 
     def test_host_cli_and_service_args_persist_auth(self) -> None:
+        fixtures.isolated(self)
         args = CH.build_host_run_args(pool_id="colab:alice", urls=["https://b.local"], token_file=Path("/t.tok"), colab_auth="ADC")
         self.assertEqual(args[-2:], ["--colab-auth", "adc"])
         plist = plistlib.loads(CH.build_launchd_plist("colab:alice", args, Path("/h.log")))

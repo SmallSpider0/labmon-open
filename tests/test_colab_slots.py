@@ -2085,7 +2085,7 @@ class SlotLifecycle(_SlotFixture, MediumTest):
             for seq in (1, 2):
                 live, _, gone = sessions._sync_warm_cards_from_sessions(
                     state, rows, self.now+seq, pid=self.pid, conn=db, sessions_ambiguous=True,
-                    sample_key=f"probe-{seq}", observed_at=self.now+seq, sample_seq=seq, boot_id="boot",
+                    provider_id="p1", sample_key=f"probe-{seq}", observed_at=self.now+seq, sample_seq=seq, boot_id="boot",
                     orphan_context=(frozenset({"new"}), []))
                 self.assertEqual([c["name"] for c in live], [self.hid])
                 self.assertFalse(gone or state["orphan_candidates"] or vm.get("missing_count"))
@@ -2410,8 +2410,12 @@ class SlotLifecycle(_SlotFixture, MediumTest):
                 card = dict(slots[0], slot_states=slots, state="busy", missing_count=1)
                 vm = model._norm_colab_grab(dict(warm_cards={"vm": card}))
                 if normal:
-                    sessions._sync_warm_cards_from_sessions(vm, [], self.now, conn=db, sample_key="gone",
-                                                           observed_at=self.now, sample_seq=1, boot_id="boot")
+                    # 旧计数没有实例证据，先按当前身份重建，再用独立的新采样确认。
+                    for seq in (1, 2):
+                        _, _, gone = sessions._sync_warm_cards_from_sessions(
+                            vm, [], self.now+seq, conn=db, sample_key=f"gone-{seq}",
+                            observed_at=self.now+seq, sample_seq=seq, boot_id="boot")
+                        self.assertEqual(len(gone), seq-1)
                 else:
                     grab._remove_warm_card(db, vm, "vm", self.now)
                 self.assertFalse(vm["warm_cards"])

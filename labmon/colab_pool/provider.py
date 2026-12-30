@@ -19,7 +19,7 @@ from .model import (
     GRAB_TERMINAL, manual_stop_conflict, session_changes_blocked, session_conflict, stop_kind,
     _grab_already_delivered, _withdraw_unclaimed, _session_matches_targets, card_slots, slot_items, GRAB_LAUNCH_FAIL_TRIP, _has_provider_baseline, _json_loads_dict, _mapping_or_empty, _mem_watermark,
     _merge_provider_baseline, _norm_colab_grab, _notify_colab_grab, _persisted_provider_watermark,
-    _provider_row, _provider_sample_baseline, _same_sample_stream, _save_grab_in_tx,
+    _advance_watermark, _provider_row, _provider_sample_baseline, _same_sample_stream, _save_grab_in_tx,
     _sessions_snapshot_trustworthy, _update_mem_watermark, _write_provider_state_in_tx, canonical_pool_id,
     colab_pool_owner, is_pool_owned_session, _pool_effective_targets, queued_targets,
 )
@@ -715,13 +715,13 @@ def _sample_fresh_for_destructive(
     boot_id: str | None = None,
     observed_at: float | None,
     has_sample_identity: bool,
-    allow_same_sample_key: str | None = None,
+    snapshot_seq: int | None = None, provider_epoch: int | None = None, prov_wm=None,
 ) -> tuple[bool, str]:
     """铁律 1 唯一破坏性采样守门函数（零旁路，合并落盘与进程内水位线）：
     任何会累计 missing_count、删除 releasing 热卡或解除 needs_reconcile 复位 waiting 的观测，
     必须同时满足：可信无歧义 + 携带稳定 sample_id 与 observed_at + 未曾消费 + 不早于全池单调水位线 last_observed_at / last_sample_seq（P0-Q01/P0-Q02/P0-Q03/P0-V03/P2-V01）。"""
     fresh, reason = _sample_order(grab, pid, sample_key, sample_seq, provider_id, boot_id, observed_at,
-                                  has_sample_identity, allow_same_sample_key=allow_same_sample_key)
+                                  has_sample_identity, snapshot_seq=snapshot_seq, provider_epoch=provider_epoch, prov_wm=prov_wm)
     if not fresh:
         return False, reason
     trustworthy, why = _sessions_snapshot_trustworthy(sessions_ok, sessions, ambiguous=sessions_ambiguous, grab=grab)
@@ -731,42 +731,39 @@ def _sample_fresh_for_destructive(
 
 
 def _sample_order(grab, pid, sample_key, sample_seq, provider_id, boot_id, observed_at, has_sample_identity,
-                  *, allow_same_sample_key=None, snapshot_seq=None):
-    """先判时序，再由各消费方复核会话。心跳等待写事务时可能已有下一份快照入盘。"""
+                  *, snapshot_seq=None, provider_epoch=None, prov_wm=None):
+    """心跳、节拍与列表回执共用时序判定。快照须仍是文件头，回执只带采样坐标。"""
     if not has_sample_identity or not str(sample_key or "").strip() or observed_at is None:
         return False, "missing_sample_identity"
     skey = str(sample_key).strip()
-    is_same_pass = bool(allow_same_sample_key and skey == str(allow_same_sample_key).strip())
-    if not is_same_pass and skey in (grab.get("consumed_samples") or []):
-        return False, "duplicate_sample"
-    mem = _mem_watermark(pid)
-    prov_wm = _persisted_provider_watermark(pid)
-    # 三源合并水位（SQLite + 内存 + 持久化 Provider 状态文件）；若 prov_wm 正是当前刚入盘的同一采样则跳过自比
-    prov_is_self = bool(prov_wm and prov_wm.get("sample_key") and str(prov_wm["sample_key"]) == skey)
-    if snapshot_seq is not None and (not prov_is_self or prov_wm["last_consumed_snapshot_seq"] != snapshot_seq):
+    if prov_wm is None:
+        prov_wm = _persisted_provider_watermark(pid)
+    disk_epoch = int(prov_wm.get("provider_epoch") or 0)
+    epoch = disk_epoch if provider_epoch is None else provider_epoch
+    if epoch < disk_epoch or (disk_epoch and epoch == disk_epoch and prov_wm.get("last_sample_provider") not in (None, provider_id)):
+        return False, "stale_provider"
+    if epoch == disk_epoch and boot_id and boot_id in (prov_wm.get("retired_boots") or ()):
+        return False, "retired_boot"
+    same_file = bool(prov_wm.get("sample_key") == skey and epoch == disk_epoch)
+    if snapshot_seq is not None and pid and (not same_file or prov_wm["last_consumed_snapshot_seq"] != snapshot_seq):
         return False, "stale_snapshot"
-    if not is_same_pass and not prov_is_self and prov_wm and skey in (prov_wm.get("seen_samples") or []):
-        return False, "duplicate_sample"
-    wm_sources = (grab, mem) if prov_is_self else (grab, mem, prov_wm)
-    last_obs = max(
-        (float(src.get("last_observed_at") or 0.0) for src in wm_sources if _same_sample_stream(src, provider_id, boot_id)),
-        default=0.0,
-    )
-    if last_obs > 0.0 and float(observed_at) < last_obs:
-        return False, "stale_observed_at"
-    if not is_same_pass and sample_seq is not None and sample_seq > 0:
-        for src in wm_sources:
-            last_sseq = int(src.get("last_sample_seq") or 0)
-            last_prov = str(src.get("last_sample_provider") or "").strip()
-            last_boot = str(src.get("last_sample_boot") or "").strip()
-            same_boot = not boot_id or not last_boot or str(boot_id) == last_boot
-            if (
-                last_sseq > 0
-                and provider_id and last_prov and str(provider_id) == last_prov
-                and same_boot
-                and int(sample_seq) <= last_sseq
-            ):
-                return False, "stale_sample_seq"
+    for src in (grab, _mem_watermark(pid), {} if same_file else prov_wm):
+        previous = int(src.get("provider_epoch") or 0)
+        if epoch < previous:
+            return False, "stale_provider"
+        if epoch > previous:
+            continue
+        if snapshot_seq is not None and snapshot_seq <= int(src.get("last_consumed_snapshot_seq") or 0):
+            return False, "stale_snapshot"
+        if skey in (src.get("consumed_samples") or ()) or skey in (src.get("seen_samples") or ()):
+            return False, "duplicate_sample"
+        if not _same_sample_stream(src, provider_id, boot_id):
+            continue
+        if float(observed_at) < float(src.get("last_observed_at") or 0):
+            return False, "stale_observed_at"
+        if (sample_seq and provider_id and src.get("last_sample_provider") == provider_id
+                and sample_seq <= int(src.get("last_sample_seq") or 0)):
+            return False, "stale_sample_seq"
     return True, "ok"
 
 
@@ -774,6 +771,7 @@ def _advance_sample_watermark_in_tx(
     grab: dict[str, Any],
     *,
     pid: str | None = None,
+    provider_epoch: int,
     snapshot_seq: int | None,
     sample_key: str | None,
     sample_seq: int | None,
@@ -783,25 +781,10 @@ def _advance_sample_watermark_in_tx(
     has_sample_identity: bool,
 ) -> None:
     """推进全池单调采样水位线（落盘 + 进程内缓存同步更新；换新 boot_id 时重置同源时钟与序号流）。"""
-    last_seq = int(grab.get("last_consumed_snapshot_seq") or 0)
-    if snapshot_seq is not None and snapshot_seq > last_seq:
-        grab["last_consumed_snapshot_seq"] = int(snapshot_seq)
-    if not has_sample_identity:
+    sample = dict(provider_epoch=provider_epoch, snapshot_seq=snapshot_seq, observed_at=observed_at,
+                  sample_seq=sample_seq, provider_id=provider_id, boot_id=boot_id)
+    if not has_sample_identity or not _advance_watermark(grab, **sample):
         return
-    same_stream = _same_sample_stream(grab, provider_id, boot_id)
-    if observed_at is not None and (not same_stream or float(observed_at) > float(grab.get("last_observed_at") or 0.0)):
-        grab["last_observed_at"] = round(float(observed_at), 6)
-    if sample_seq is not None and sample_seq > 0:
-        if not same_stream or int(sample_seq) > int(grab.get("last_sample_seq") or 0):
-            grab["last_sample_seq"] = int(sample_seq)
-    elif not same_stream:
-        grab["last_sample_seq"] = 0
-    if not same_stream or not grab.get("last_sample_provider"):
-        if provider_id:
-            grab["last_sample_provider"] = str(provider_id)
-    if not same_stream or not grab.get("last_sample_boot"):
-        if boot_id:
-            grab["last_sample_boot"] = str(boot_id)
     skey = str(sample_key or "").strip()
     if skey:
         consumed = grab.setdefault("consumed_samples", [])
@@ -809,14 +792,7 @@ def _advance_sample_watermark_in_tx(
             consumed.append(skey)
             if len(consumed) > 64:
                 del consumed[:-64]
-    _update_mem_watermark(
-        pid,
-        snapshot_seq=snapshot_seq,
-        observed_at=observed_at,
-        sample_seq=sample_seq,
-        provider_id=provider_id,
-        boot_id=boot_id,
-    )
+    _update_mem_watermark(pid, **sample)
 
 
 def _advance_supply_alert(pid, grab, status, now):
