@@ -191,6 +191,7 @@ jobs:
           - {python-version: "3.13", shard: pages}
     env:
       PY_VER: ${{ matrix.python-version }}
+      LABMON_PAGES_WORKERS: ${{ matrix.shard == 'pages' && '3' || '1' }}
       CI_SUITE: ${{ matrix.shard == 'pages' && 'pages' || 'large' }}
       CI_INDEX: ${{ matrix.shard == 'pages' && '0' || matrix.shard }}
       CI_COUNT: ${{ matrix.python-version == '3.11' && matrix.shard != 'pages' && 4 || 1 }}

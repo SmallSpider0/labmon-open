@@ -41,7 +41,7 @@ python3.11 -I tools/type_gate.py all               # 类型门禁（pyright + ch
 - **测试隔离与并发**：`--workers auto` 默认取 `LABMON_TEST_WORKERS` 或本机 `CPU-2`（1–6，CI ≤ 4）；定向测试默认串行，`-j 1` 复现。运行器隔离 `LABMON_STATE`/`LABMON_HOSTS` 并置 `LABMON_NO_NOTIFY=1`、`LABMON_NO_KEYCHAIN=1`、`LABMON_LAN=off`、`LABMON_FAKE_DISK_FREE_GB=200`，单片独享临时目录与进程组。支持 `--timings`、`--worker-timeout`、`--report`、`--summary-md`、`--slowest`、`--disable-resource`、`--include-unclassified`。
 - **PR 状态与前台等 CI**：开 PR 或推新提交先查 `gh pr view <N> --json mergeable,mergeStateStatus`（冲突则先变基，解过冲突须复审）；再前台 `gh pr checks <N> --watch` 等完。推完约 5 分钟仍 `no checks reported` 立即排查，不干等。
 - **脆测试顺手修（无需请示）**：单跑 `-j 1` 核归属；确属墙钟抖动、竞态、未隔离或顺序耦合且与当前改动无关时，不重跑凑绿、不混入功能 PR，直接另开独立小 PR 修稳（改用 CPU 时间、事件同步、完全隔离），`/usr/bin/grep` 扫同模式隐患一并修，禁删测试、加 `skip` 或放宽断言。
-- **CI 并行门禁** PR 的 3.11 快测 2 路、慢测 4 路，每路 4 个进程，另设页面任务按账本分 3 路跑 Node。仅快测首片跑 20 种子模拟，仅慢测首片安装并强制运行类型反例。静态门禁、前端和 Python 3.8 冒烟并行。推 main 或手动运行加测 3.12、3.13，各一路快测和慢测。
+- **CI 并行门禁** PR 的 3.11 快测 2 路、慢测 4 路，每路 4 个进程，页面任务显式设 `LABMON_PAGES_WORKERS=3`，按账本分组并行。本地默认单进程，可设正整数指定并发上限。仅快测首片跑 20 种子模拟，仅慢测首片安装并强制运行类型反例。静态门禁、前端和 Python 3.8 冒烟并行。推 main 或手动运行加测 3.12、3.13，各一路快测和慢测。
 - **汇总与排障** `tests (3.11)` 和 `worker-py38` 仍为必需检查。汇总在上游失败时也运行，逐片取最新轮，核对提交、版本、计划、独立发现全集及执行结果。缺片、混轮、漏跑、重复或取消均阻断。摘要列出从创建到汇总的墙钟估算、首批排队、最长作业和测试阶段、慢测、夹具与未归因时间。PR 超过 150 秒标黄、180 秒标红。观察期仅告警，仓库变量 `CI_SLA_STRICT=1` 时首轮 PR 超 180 秒阻断，重跑不计入硬门禁。
 - **Windows 边界**：无需借道 WSL `/mnt/<盘符>`；原生跑 `ruff check labmon tools` 与涉及单测（改页面跑 `tests.test_pages`），Linux 全量由 CI 兜底。确需 WSL 复现请放原生 ext4 目录。
 - **公共夹具与页面测试**：多机场景复用 `tests/scenario.py` `World` 或 `tests/fixtures.Hosts`，大结构回归用 `tests/golden.py` `assert_golden`（`LABMON_UPDATE_GOLDEN=1` 更新）。改页面跑 `tests.test_pages`（快照在 `tests/pages/snapshots.py`，断言在 `tests/pages/checks/`）。

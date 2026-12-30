@@ -163,7 +163,7 @@ class TypeGateSmallTest(SmallTest):
             root = Path(td)
             exe = str(root / "bin" / "tsc")
             with mock.patch.object(TG, "acquire_heavy_node_lock") as heavy, mock.patch.object(TG, "acquire_cpu_slot") as cpu, \
-                    mock.patch.object(TG.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")):
+                    mock.patch.object(TG.runner, "run_captured_tree", return_value=mock.Mock(returncode=0, stdout="", stderr="")):
                 for version in ("6", TG.PINNED_TYPESCRIPT_VERSION):
                     (root / "package.json").write_text(json.dumps(dict(name="typescript", version=version)), encoding="utf-8")
                     self.assertEqual(TG.run_checkjs_gate(tsc_bin=exe)[0], 0)
@@ -180,13 +180,13 @@ class TypeGateSmallTest(SmallTest):
             self.assertIn("未找到 tsc", txt_miss)
 
             ok_proc = mock.Mock(returncode=0, stdout="", stderr="")
-            with mock.patch.object(TG.subprocess, "run", return_value=ok_proc):
+            with mock.patch.object(TG.runner, "run_captured_tree", return_value=ok_proc):
                 rc_ok, txt_ok = TG.run_checkjs_gate(cfg, repo_root=Path(td), tsc_bin="tsc")
             self.assertEqual(rc_ok, 0)
             self.assertIn("零类型报错", txt_ok)
 
             bad_proc = mock.Mock(returncode=2, stdout="a.js(1,7): error TS2322: Type 'string' is not assignable to type 'number'.\n", stderr="")
-            with mock.patch.object(TG.subprocess, "run", return_value=bad_proc):
+            with mock.patch.object(TG.runner, "run_captured_tree", return_value=bad_proc):
                 rc_bad, txt_bad = TG.run_checkjs_gate(cfg, repo_root=Path(td), tsc_bin="tsc")
             self.assertEqual(rc_bad, 1)
             self.assertIn("门禁拦截", txt_bad)

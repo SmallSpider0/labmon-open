@@ -27,6 +27,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from tests import run as runner  # noqa: E402
 from tools.gate_base import base_text, resolve_base
 from tools.local_slot_pool import acquire_cpu_slot, acquire_heavy_node_lock, lower_priority, node_env_with_heap_limit  # noqa: E402
 
@@ -326,10 +327,9 @@ def _run_type_command(cmd: list[str], repo_root: Path, timeout_s: int) -> subpro
     start = time.monotonic()
     with lock():
         acquired = time.monotonic()
-        proc = subprocess.run(
+        proc = runner.run_captured_tree(
             cmd, cwd=str(repo_root), env=node_env_with_heap_limit(os.environ),
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=timeout_s, check=False,
+            text=True, encoding="utf-8", errors="replace", timeout=timeout_s,
         )
         if acquired - start >= 0.1:
             print(f"类型检查排队 {acquired-start:.2f}s，执行 {time.monotonic()-acquired:.2f}s", file=sys.stderr)

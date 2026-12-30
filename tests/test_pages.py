@@ -1,14 +1,13 @@
 """两个页面（overview.html、page.html）的渲染测试：用 collect.write_page 渲染，抽出脚本编译，再在 node 里装进最小 DOM 桩按路由渲染并断言。
 
 快照由 tests/pages/snapshots.py 构造（正常、恶意字符串、字段大量缺省），DOM 桩在 tests/pages/dom.js，断言在 tests/pages/check.js：
-node 按分组并行，所有断言跑完后把结果以 JSON 回给这里，按分组落到各个测试方法（subTest 是每条断言）。
+node 默认串行，可按分组并行，所有断言跑完后把结果以 JSON 回给这里，按分组落到各个测试方法（subTest 是每条断言）。
 没有 node 时整组跳过。
 """
 import json
 import os
 import re
 import signal
-import subprocess
 import sys
 import tempfile
 import time
@@ -25,6 +24,7 @@ for p in (ROOT, HERE):
         sys.path.insert(0, p)
 
 from tools.local_slot_pool import acquire_heavy_node_lock, node_env_with_heap_limit  # noqa: E402
+from tests import run as runner  # noqa: E402
 from tests.fixtures import isolated  # noqa: E402
 from tests.sizes import LargeTest, SmallTest, scale_timeout  # noqa: E402
 from labmon import collect as C  # noqa: E402
@@ -37,14 +37,14 @@ SCRIPT = re.compile(r"<script>(.*?)</script>", re.S)
 
 def _node(args, *, timeout=30, **kwargs):
     with acquire_heavy_node_lock():
-        return subprocess.run(
+        return runner.run_captured_tree(
             [NODE, *args], env=node_env_with_heap_limit(os.environ, default_mb=3072), timeout=scale_timeout(timeout),
-            capture_output=True, text=True, encoding="utf-8", **kwargs,
+            text=True, encoding="utf-8", **kwargs,
         )
 
 
 class PagesTest(LargeTest):
-    """渲染一次、分组并行，结果按分组分到各测试方法。"""
+    """渲染一次，结果按分组分到各测试方法。"""
 
     REQUIRES = frozenset({"node"})
 

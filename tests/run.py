@@ -1332,11 +1332,13 @@ def _spawn_shard_process(
     cmd: list[str],
     log_fh: Any,
     popen_kwargs: dict[str, Any],
+    *,
+    stderr: Any = subprocess.STDOUT,
 ) -> tuple[subprocess.Popen[Any], _WinJobGuard | None]:
     """启动分片子进程并在 Windows 下强制绑定 WinJob（创建或绑定失败立即终止并报错）。"""
     raw_job = _osutil.WinJob() if _osutil.is_windows() else None
     try:
-        proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, **popen_kwargs)
+        proc = subprocess.Popen(cmd, stdout=log_fh, stderr=stderr, **popen_kwargs)
     except BaseException:
         if raw_job is not None:
             raw_job.close()
@@ -1352,6 +1354,26 @@ def _spawn_shard_process(
             raise OSError(f"WinJob.assign 绑定分片子进程 {proc.pid} 失败")
         return proc, _WinJobGuard(raw_job)
     return proc, None
+
+
+def run_captured_tree(
+    cmd: list[str], *, timeout: float, input: str | None = None, **kwargs: Any,
+) -> subprocess.CompletedProcess[str]:
+    """捕获工具输出。启动器异常退出时，仍按原进程组或 Windows Job 回收后代。"""
+    if os.name == "posix":
+        kwargs["start_new_session"] = True
+    if input is not None:
+        kwargs["stdin"] = subprocess.PIPE
+    proc, job = _spawn_shard_process(cmd, subprocess.PIPE, kwargs, stderr=subprocess.PIPE)
+    with proc:
+        try:
+            stdout, stderr = proc.communicate(input=input, timeout=timeout)
+        finally:
+            # 取消、超时或启动器已先退出都要检查整组。Popen 上下文负责关管道并 wait。
+            error = _terminate_process_group(proc, win_job=job, grace_s=0, skip_initial_sigterm=True)
+            if error:
+                raise subprocess.SubprocessError(error)
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def _run_shard_subprocess(

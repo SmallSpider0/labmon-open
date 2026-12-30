@@ -37,11 +37,16 @@ async function collect(rows, lanes, run) {
 
 async function main(dir) {
   const rows = ledger.tests.filter(row => (row.runner ?? "legacy") === "legacy");
+  const value = process.env.LABMON_PAGES_WORKERS ?? "1";
+  if (!/^[1-9][0-9]*$/.test(value)) throw new Error("LABMON_PAGES_WORKERS 必须为正整数");
+  const width = Math.min(Number(value), new Set(rows.map(row => row.g)).size);
   const controller = new AbortController();
   try {
-    const results = await collect(rows, partition(rows, 3), async groups => {
+    const results = await collect(rows, partition(rows, width), async groups => {
+      // 单路直接在当前进程跑完整检查，仍由 collect 核对账本。
+      if (width === 1) return require("./check.js");
       const {stdout} = await promisify(execFile)(process.execPath, [path.join(__dirname, "check.js"), dir, ...groups],
-        {signal: controller.signal, env: {...process.env, LABMON_PAGE_SHARD: "1"}});
+        {signal: controller.signal, killSignal: "SIGKILL", env: {...process.env, LABMON_PAGE_SHARD: "1"}});
       return JSON.parse(stdout);
     });
     process.stdout.write(JSON.stringify(results));

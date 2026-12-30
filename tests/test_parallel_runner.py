@@ -387,6 +387,73 @@ def _reserved_pool(slots):
 class ParallelRunnerLargeTest(LargeTest):
     """端到端真实子进程验证并行分片守恒、隔离、异常、取消、cwd 保留与独立会话清理。"""
 
+    @unittest.skipUnless(os.name == "posix" and shutil.which("node"), "需要 POSIX 进程组和 Node")
+    def test_page_node_reaps_tree_on_timeout_and_failure(self):
+        from tests.test_pages import _node
+
+        script = """
+        const child = require("child_process").spawn(process.execPath,
+          ["-e", "setTimeout(() => {}, 30000)"], {stdio: "ignore"});
+        require("fs").writeFileSync(process.argv[1], process.pid + " " + child.pid);
+        if (process.argv[2] === "fail") process.exit(7);
+        """
+        with tempfile.TemporaryDirectory() as td:
+            for mode in ("timeout", "fail"):
+                pid_file = Path(td, mode)
+                args = ["-e", script, str(pid_file), mode]
+                with self.subTest(mode=mode):
+                    if mode == "timeout":
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            _node(args, timeout=1)
+                    else:
+                        self.assertEqual(_node(args).returncode, 7)
+                    parent, child = map(int, pid_file.read_text().split())
+                    self.assertEqual(runner._pgid_state(parent), "gone")
+                    self.assertFalse(runner._is_pid_running(child))
+                    with self.assertRaises(ChildProcessError):
+                        os.waitpid(parent, os.WNOHANG)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node")
+    def test_page_worker_count_and_ledger(self):
+        import json
+        from tests.test_pages import _node
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ):
+            root = Path(td)
+            entry = root / "check_parallel.js"
+            shutil.copyfile(runner.ROOT / "tests/pages/check_parallel.js", entry)
+            rows = [dict(g=g, n="断言") for g in "abcd"]
+            (root / "ledger.json").write_text(json.dumps(dict(tests=rows)), encoding="utf-8")
+            (root / "check.js").write_text("""
+                const groups = process.argv.slice(3);
+                const rows = require("./ledger.json").tests
+                  .filter(r => !groups.length || groups.includes(r.g))
+                  .map(r => ({...r, ok: true, pid: process.pid, main: require.main === module}));
+                if (process.argv[2] === "missing") rows.pop();
+                if (require.main === module) process.stdout.write(JSON.stringify(rows));
+                else module.exports = Promise.resolve(rows);
+            """, encoding="utf-8")
+            for value, count in ((None, 1), ("1", 1), ("2", 2), ("3", 3), ("99", 4)):
+                with self.subTest(value=value):
+                    os.environ.pop("LABMON_PAGES_WORKERS", None)
+                    if value is not None:
+                        os.environ["LABMON_PAGES_WORKERS"] = value
+                    result = _node([entry, "complete"])
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    batch = json.loads(result.stdout)
+                    self.assertCountEqual([r["g"] for r in batch], list("abcd"))
+                    self.assertEqual(len({r["pid"] for r in batch}), count)
+                    self.assertEqual({r["main"] for r in batch}, {count > 1})
+                    if value in ("1", "3"):
+                        missing = _node([entry, "missing"])
+                        self.assertNotEqual(missing.returncode, 0)
+                        self.assertIn("缺少页面断言", missing.stderr)
+            for value in ("", "0", "-1", "1.5", "abc"):
+                os.environ["LABMON_PAGES_WORKERS"] = value
+                result = _node([entry, "complete"])
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("LABMON_PAGES_WORKERS 必须为正整数", result.stderr)
+
     def test_page_group_conservation(self):
         if not shutil.which("node"):
             self.skipTest("缺少 Node")

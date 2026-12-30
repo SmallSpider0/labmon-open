@@ -71,4 +71,6 @@ for (const mod of MODULES) {
   require(mod)(ctx);
 }
 
-ctx.finish().then(results => process.stdout.write(JSON.stringify(results)));
+const results = ctx.finish();
+if (require.main === module) results.then(rows => process.stdout.write(JSON.stringify(rows)));
+else module.exports = results;
