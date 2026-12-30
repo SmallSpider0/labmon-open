@@ -28,7 +28,7 @@ from . import storage
 from .records import log_events
 from .storage import mount_roots, public_root as public_resource_root, shared_mount_for, shared_mounts  # noqa: F401 — 共享挂载查询沿用原入口
 from .state import file_sig, state_root, write_atomic
-from .worker.pure import DOMAIN, GIB, GROUP_RE as AUTO_GROUP_RE, HOLD_RE, POOL, POOL_ID_RE, POOL_PREFIX, STALE_S, WIN_DRIVE_RE, has_path_anchor, is_abs_path, is_win_relative, is_pool_id, is_shared_host, norm_path, parse_iso_time, parse_tz_offset, path_parts, path_under, pool_host_id, pool_id_of, tz_from_offset  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import active_limit, DOMAIN, GIB, GROUP_RE as AUTO_GROUP_RE, HOLD_RE, POOL, POOL_ID_RE, POOL_PREFIX, STALE_S, WIN_DRIVE_RE, has_path_anchor, is_abs_path, is_win_relative, is_pool_id, is_shared_host, norm_path, parse_iso_time, parse_tz_offset, path_parts, path_under, pool_host_id, pool_id_of, tz_from_offset  # noqa: F401 — 与 worker 共用唯一实现
 
 if TYPE_CHECKING:
     _P = ParamSpec("_P")
@@ -2386,13 +2386,13 @@ def weight_users(members: list[str] | dict, *, users_map: dict | None = None) ->
 
 
 def normalize_max_job_min(value: object, owner: object = None) -> int | None:
-    if value is None:
+    if value is None or (type(value) is int and value == 0):
         return None
     if owner:
         raise ConfigError("个人池不支持单格任务时长上限")
-    if type(value) is not int or not 0 < value < 2**53:
+    if not (limit := active_limit(value)):
         raise ConfigError("max_job_min 要填安全范围内的正整数分钟")
-    return value
+    return limit
 
 
 def priority_admins(cfg: dict, accounts: dict) -> set[str]:

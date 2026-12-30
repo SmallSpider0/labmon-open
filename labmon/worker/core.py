@@ -21,6 +21,7 @@ from . import queue as _Q
 from . import disk as _D
 from . import measure as _M
 from . import migrate as _MG
+from . import move_state as _MS
 from . import lifecycle_guard as _LG
 from . import keepalive as _K
 from . import deps as _DP
@@ -494,13 +495,19 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 continue
             requeue = bool(req.get("requeue"))
             mode_txt = "完成后重新排队" if requeue else "记为人工终止 .failed"
-            if self.begin_kill(target, requeue, actor, now):
+            if _MG.requested_kill(self, target, req, actor, now):
                 handled = True
                 if target.get("kind") != "slot" and not target.get("state_gone") and os.path.isdir(target["q"]["state"]):
                     self.qlog(target["q"], "人工终止 %s（操作人 %s，已向进程组 PID %d 发 SIGTERM，%s）" % (target["name"], actor, target["pid"], mode_txt))
-                self.event("kill", "人工终止 %s（操作人 %s，已发 SIGTERM，%s）" % (target["name"], actor, mode_txt),
-                           name=target["name"], project=target.get("project"), by=actor, requeue=requeue)
+                self._kill_event(target, actor, mode_txt, requeue)
         return handled
+
+    def _kill_event(self, target, actor, mode, requeue):
+        msg = "人工终止 %s（操作人 %s，已发 SIGTERM，%s）" % (target["name"], actor, mode)
+        maintenance = (target.get("killing") or {}).get("maintenance")
+        self.event("kill", msg + (_P.MAINTENANCE_WHY if maintenance else ""),
+                   name=target["name"], project=target.get("project"), by=actor, requeue=requeue,
+                   **({"severity": "info", "quiet": True} if maintenance else {}))
 
     def begin_kill(self, j, requeue, actor, now, *, kind="kill", mono_now=None):
         """向一个在跑的任务进程组/树发 SIGTERM，经唯一 _arm_kill 记下终止状态（poll_kills 宽限 KILL_GRACE_S 后升级 SIGKILL，finish 按 kind 收尾）。
@@ -605,6 +612,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         """全主机通用 timeout_min= 硬超时看门狗（#1171 / P1-J）：优先排除已产生 .rc 或主进程已自然退出的任务，先落盘超时意图再发 SIGTERM。"""
         now = _C.time.time() if now is None else now
         mn = _C.time.monotonic() if mono_now is None else float(mono_now)
+        _MG.refresh_limits(self, self.running.values())
         for j in list(self.running.values()):
             timeout = _MG.check_limits(self, j, now, mn)
             if timeout is None:
@@ -729,7 +737,16 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if ka_err is not None:
                 return ka_err
         r["wait"] = None if _C.is_hold(r["name"]) or not r.get("since") else round((_C.time.time() - r["since"]) / 60, 1)
-        return self.start(r["q"], r, gpus) if r["kind"] == "queue" else self.grant(r, gpus)
+        return self.start(r["q"], r, gpus) if r["kind"] == "queue" else self._grant_trial(r, gpus)
+
+    def _grant_trial(self, r, gpus):
+        if not r.get("_trial_slot"):
+            return self.grant(r, gpus)
+        with _Q.reg_lock(required=True):
+            if not self._job_recheck(r) or _Q.trial_taken(r, {}, r["name"], self.host, (r["pid"], _C.time.time())):
+                r["code"] = _P.CANARY_WAIT
+                return _RT.guard_reason(r, r["code"], _S.WHY[r["code"]][1]), False
+            return self.grant(r, gpus)
 
     @staticmethod
     def _cpu_affinity_pool():
@@ -880,10 +897,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 projects = self.shared_scope(fresh).get(q["shared"], ())
                 if projects is not None and r.get("project") not in projects:
                     return False
-        if not _P.job_policy(fresh, r.get("q")).get("max_job_min"):
-            r.update(_P.run_limits(fresh, r))
-            return True
+        if not _P.active_limit(_P.job_policy(fresh, r.get("q")).get("max_job_min")):
+            return not _RT.guard(fresh, r, {})
         self.reload_hist()
+        self.refresh_trials(fresh)
         code = _RT.guard(fresh, r, _S.hist_index(self.hist, self.hist_resets, dur=True).admit)
         if code:
             r["code"] = code
@@ -904,7 +921,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 def recheck():
                     if not self._job_recheck(job):
                         return False
-                    fair.update(_RT.frozen(job), _canary=job.get("_canary"))
+                    fair.update(_RT.frozen(job), _canary=job.get("_canary"), _trial_slot=job.get("_trial_slot"))
                     return True
                 att, why, raced = _Q.claim_try(q, job["name"], self.host, _C.time.time(), stack=stack, cmd=job["cmd"], fair=fair,
                                                recheck=recheck)
@@ -917,7 +934,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 return None, _S.SKIP
             if why == _P.CANARY_WAIT:
                 job["code"] = why
-                return None, (_S.WHY[why][1], False)
+                return None, (_RT.guard_reason(job, why, _S.WHY[why][1]), False)
             if why:
                 return None, (why, False)
         else:
@@ -968,9 +985,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     return None, ("%s 已不在清单里，这次不放" % job["name"], False)
             if not self._job_recheck(job):
                 return None, (_P.OVERRUN_WHY, False) if job.get("overrun") else _S.SKIP
-            if _RT.canary_block(job.get("_canary"), {_P.base_name(c[0]) for c in current}):
+            if _RT.canary_block(job.get("_canary"), {_P.base_name(c[0]) for c in current}) or _Q.trial_taken(job, q, job["name"], self.host, None):
                 job["code"] = _P.CANARY_WAIT
-                return None, (_S.WHY[_P.CANARY_WAIT][1], False)
+                return None, (_RT.guard_reason(job, job["code"], _S.WHY[job["code"]][1]), False)
             try:
                 ms = set(os.listdir(st))
             except OSError:
@@ -1665,7 +1682,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         """用量行续写进本机 usage.jsonl（加锁；下一轮 reload_hist 读回来，各主机的记录都在共享盘上）。"""
         if rec.get("unsent"):
             # 移池预测先随认领暂存，发信号后才进入跨机历史。
-            return _MG.stage(rec)
+            return _MS.stage(rec)
         with _C.flock(self.p.usage):
             _C.append_jsonl(self.p.usage, rec)
 
@@ -2590,10 +2607,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         pol = pol or getattr(self, "_job_pol", {})
         r["_limit_rev"] = pol.get("job_limit_revision")
         code = _RT.guard(pol, r, _S.hist_index(self.hist, getattr(self, "hist_resets", None), dur=True).admit)
-        code = code or r.get("_window_code")
+        code = code or (r.get("_window_code") if r.get("pool_max_job_min") else None)
         if code and not r["held"]:
             r["code"] = code
-            r["held"] = (code, _P.OVERRUN_WHY if r.get("overrun") else _S.WHY[code][1])
+            r["held"] = (code, _RT.guard_reason(r, code, _S.WHY[code][1]))
             self.excl_hold.pop(r["key"], None)
             self.gang_hold.pop(r["key"], None)
         # 依赖没满足（dep_block）、成组的还不能排队（gang_block）：同被临时指令挡住。被临时指令挡着的也看依赖：
@@ -2666,6 +2683,15 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                    name=r["name"], project=r.get("project"))
         return None
 
+    def _peer_limit(self, r, host, st):
+        """仅在对方受限时复核，防止不限时主机给已拒绝该行的同伴让位。"""
+        q = r["q"]
+        if not _P.active_limit(_P.job_policy(st, q).get("max_job_min")):
+            return
+        owner = getattr(self, "_job_pol", {}).get("own", {})
+        pol = dict(st, pool=q.get("_hosts", {}).get(host), own=owner)
+        return _RT.guard(pol, dict(r), _S.hist_index(self.hist, self.hist_resets, dur=True).admit)
+
     def _host_pref_yield(self, r, x, now, pol, peer_snaps=None):
         """仅为当前能接单的更优主机短暂让步。到期继续按本机资源放行。"""
         q = r.get("q") if r.get("kind") == "queue" else None
@@ -2697,7 +2723,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 continue
             if _P.per_host_full(q.get("per_host"), q.get("_claimed_by", {}).get(h, 0)):
                 continue
-            if _RT.move_block(q.get("_hosts", {}).get(h), r.get("migration")):
+            if self._peer_limit(r, h, st):
                 continue
             if not _FC.host_can_hold(st, q["shared"], project, list_pk, r.get("name"),
                                      now=now, dur_min=r.get("cut"), known=r.get("dur") is not None, joint_q=q, admit_min=r.get("admit_min"), scratch=x.get("scratch")):
@@ -2842,7 +2868,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             r_dur = r["cut"] if "cut" in r else self.req_dur(r, cut=True)
             peers_ok = [h for h, st in sorted((self.peer_st or {}).items())
                         if h not in self.gone and not _P.per_host_full(q.get("per_host"), q.get("_claimed_by", {}).get(h, 0))
-                        and not _RT.move_block(q.get("_hosts", {}).get(h), r.get("migration"))
+                        and not self._peer_limit(r, h, st)
                         and _FC.host_can_hold(st, pid, proj, list_pk, r["name"], now=now, dur_min=r_dur, known=r.get("dur") is not None,
                                               joint_q=q, admit_min=r.get("admit_min"), scratch=r.get("scratch"))]
             if not peers_ok and not q.get("joint"):
@@ -3123,6 +3149,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         elsewhere = {}
         if first:
             self.adopt_left(queues)
+        self.refresh_trials(self._job_pol)
         for q in queues:
             if q.get("sleeping"):                    # 已休眠：每轮只由 registry 用 file_sig 查清单文件，不再读状态目录与标记
                 continue
@@ -3227,18 +3254,19 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         reqs = []
         for q, busy, rows, marks in windows:
             jobs, reports = _Q.next_jobs(q, busy, rows, skip_dead=self.dead_deps, return_dead=True,
-                                         blocked=self._window_policy(q, busy), waiting=self.dep_waiting, marks=marks)
+                                         blocked=self._window_policy(q, busy, rows), waiting=self.dep_waiting, marks=marks)
             reqs.extend(dict(_Q.queue_req(q, job), _window_report=True) for job in reports)
             reqs.extend(_Q.queue_req(q, job) for job in jobs)
         return reqs
 
-    def _window_policy(self, q, busy=()):
+    def _window_policy(self, q, busy=(), rows=()):
         pol = getattr(self, "_job_pol", {})
-        if (q.get("par") or 1) <= 1 or not (q.get("_moves") or _P.job_policy(pol, q).get("max_job_min")):
+        rule = _P.job_policy(pol, q)
+        if (q.get("par") or 1) <= 1 or not _P.active_limit(rule.get("max_job_min")):
             return None
         groups = _S.hist_index(self.hist, getattr(self, "hist_resets", None), dur=True).admit
-
-        active = {_P.base_name(n) for n in (q.get("_canary_busy", busy) if q.get("joint") else busy)}
+        names = q.get("_canary_busy", busy) if q.get("joint") else busy
+        active = _RT.active_canary_keys(names, rows, rule)
 
         def blocked(job):
             item = dict(job, project=q["project"])

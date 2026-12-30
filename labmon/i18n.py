@@ -48,7 +48,7 @@ CANONICAL_KEYS = {
         "common": ("role_admin", "role_user", "entry_lan", "entry_public", "dashboard", "lang_zh", "lang_menu_zh",
                    "htag_personal", "htag_personal_shared", "htag_colab_pool", "htag_eph", "htag_metered",
                    "htag_ext_ddl", "htag_ext", "htag_ret_ddl", "htag_disk_eph", "htag_disk_local", "htag_link_agent",
-                   "htag_link_push", "htag_sys_win", "htag_sys_mps", "htag_sys_mac", "htag_sys_tpu", "htag_sys_cpu", "fop_*"),
+                   "htag_link_push", "htag_sys_win", "htag_sys_mps", "htag_sys_mac", "htag_sys_tpu", "htag_sys_cpu", "pool_guard_trial", "pool_guard_requeue", "pool_guard_skipped", "pool_guard_recovery", "fop_*"),
         "member": ("acct_lan_only",),
         "colab": ("default_pool_label", "err_src_*", "err_word_*"),
         "admin": ("grab_recover_priority", "fleet_off_absent", "fleet_off_returned", "fleet_off_removed", "fleet_off_conflict"),

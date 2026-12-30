@@ -57,7 +57,7 @@ from .probe import aggregate_lane_waiting, par_dead_dep_stall
 from .state import _lock as _state_lock, cached_json, file_sig, last_probe_path as _last_probe_path, load_json, probe_cleared_map as _cleared_map, project_state_lock as _project_state_lock, save_json, snapshot, state_dir, valid_probe_ts as _valid_probe_ts
 from .worker.measure import UNACCT_FIELDS
 from .worker import pure as WP
-from .worker.pure import JOB_LIMIT_CODES, job_policy, clean_dep_pairs, list_key, norm_path, override_hit, path_key, probe_hashes
+from .worker.pure import JOB_LIMIT_CODES, active_limit, job_policy, clean_dep_pairs, list_key, norm_path, override_hit, path_key, probe_hashes
 from .worker.sched import dur_tier
 from .worker.pure import JOINT_ERRORS, joint_spec, DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, SKEW_MIN_SAMPLES, SKEW_PROJ_RATIO, base_name, clamp_progress_eta, clean_eta_hi, clean_eta_reasons, consumes, crash_views, dep_keys, is_hold, job_hints, list_path, merge_eta_reasons, mixed_gpu_clamp_ok, overrun_left, same_list, shm_small_warn  # noqa: F401 — 与 worker 共用唯一实现
 
@@ -2556,7 +2556,7 @@ def _joint_limits(q: dict, lane: dict, jobs: list[dict], raw: dict, work: dict, 
     blocked = rid and not consumers and work["joint_views"].get(rid, {}).get("joint_state") == "blocked"
     entries = work.get("wst", {})
     source_id = q.get("reg_shared")
-    if not rid and not any(job_policy((entries.get(h) or {}).get("status") or {}, {"shared": source_id}).get("max_job_min")
+    if not rid and not any(active_limit(job_policy((entries.get(h) or {}).get("status") or {}, {"shared": source_id}).get("max_job_min"))
                            for h in consumers):
         return
     pending = {r["name"] for r in raw.get("current") or ()}

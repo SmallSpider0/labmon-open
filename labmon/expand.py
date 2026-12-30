@@ -139,7 +139,7 @@ class _Scan:
         elig = PO.joint_eligibility(project, ids, hosts=self.hs, pool_map=self.pm, snap=self.snap, scope=lambda _: sc)
         if any(h["id"] in sc.get("borrowed_hosts", ()) and CF.home_key(h) == PO._dom_key(home) for h in self.hs):
             raise CF.ConfigError("可能失去借用主机代领")
-        limits = {p: self.pm[p].get("max_job_min") for p in ids if self.pm[p].get("max_job_min")}
+        limits = {p: self.pm[p].get("max_job_min") for p in ids if WP.active_limit(self.pm[p].get("max_job_min"))}
         unready = None
         for hid in elig["hosts"]:
             e = self.hosts.get(hid, {})

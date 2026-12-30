@@ -139,6 +139,10 @@ module.exports = function register(ctx) {
     has(zhOvr, 'data-overrun-guard="1"'); has(zhOvr, "已触上限 61/60m · 已拦同类");
     const migStop = run(A, `jobRunGuardBadge({pool_max_job_min: 120, migration: {state: "stopping", from_pool: "short", target_pool: "long", attempt: 1, equiv_run_min: 30, projected_min: 2400, intervals: 3, step: 30, total: 2400, limit_min: 120}})`);
     has(migStop, 'data-auto-migrate="stopping"'); has(migStop, "移池中 short → long"); has(migStop, "无需重提");
+    const maintenance = run(A, `jobMigrationBadge({state: "queued", maintenance: true, from_pool: "pool_short"})`);
+    has(maintenance, "维护重排 · 来自 pool_short"); has(maintenance, "自动恢复"); has(maintenance, "PROGRESS k/N");
+    has(zhOvr, "无上限长时池"); has(zhOvr, "≥2 分钟");
+    ok(!maintenance.includes("外推"), "维护重排不展示预测");
     const migQ = run(A, `jobMigrationBadge({state: "queued", attempt: 1, equiv_run_min: 30, projected_min: 2400, intervals: 3, step: 30, total: 2400, limit_min: 120})`);
     has(migQ, 'data-auto-migrate="queued"'); has(migQ, "已移池 短时池 → 待长池"); has(migQ, "不等同于已跑超限");
   });
@@ -177,6 +181,7 @@ module.exports = function register(ctx) {
     const enCanary = run(E, `waitStateMeta({state: "job_canary_wait"})`);
     has(enCanary.label, "Canary wait"); ok(!HAN.test(enCanary.why), "job_canary_wait 英文说明不得含汉字");
     const enOvr = run(E, `jobRunGuardBadge({pool_max_job_min: 60, equiv_run_min: 61, overrun_triggered: true})`);
+    has(enOvr, "48 hours"); has(enOvr, "PROGRESS k/N");
     has(enOvr, "Over limit 61/60m"); ok(!HAN.test(enOvr), "英文超限联锁徽标不得含汉字：" + enOvr);
     const enMig = run(E, `jobRunGuardBadge({pool_max_job_min: 120, migration: {state: "queued", from_pool: "short", target_pool: "long", attempt: 1, equiv_run_min: 30, projected_min: 2400, intervals: 3, step: 30, total: 2400, limit_min: 120}})`);
     has(enMig, "Migrated short"); has(enMig, "no resubmission is needed"); ok(!HAN.test(enMig), "英文自动移池徽标不得含汉字：" + enMig);

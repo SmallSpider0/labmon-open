@@ -41,10 +41,11 @@ class SettingsTest(JointBase, SmallTest):
         self.assertEqual(self.save(max_job_min=45)["max_job_min"], 45)
         self.assertEqual(self.save()["max_job_min"], 45)
         self.assertEqual(pool.manage_data({})["pools"][0]["max_job_min"], 45)
-        for bad in (False, True, 0, -1, 1.0, "60", 2**53, float("inf")):
+        for bad in (False, True, -1, 1.0, "60", 2**53, float("inf")):
             with self.assertRaises(CF.ConfigError):
                 self.save(max_job_min=bad)
             self.assertEqual(CF.pools()["A"]["max_job_min"], 45)
+        self.assertNotIn("max_job_min", self.save(max_job_min=0))
         self.assertNotIn("max_job_min", self.save(max_job_min=None))
         path = CF.hosts_file()
         path.write_text(path.read_text().replace("[pools.A]", '[pools.A]\nowner="u1"'))
@@ -142,9 +143,53 @@ class SettingsTest(JointBase, SmallTest):
             self.assertEqual(job.get("nofit_reason"), reason)
         short.update(todo=[lane], waiting=[dict(lane, name="job_s1", code=pure.CANARY_WAIT)])
         self.assertEqual(fit()["fit"], {"pool-short": pure.CANARY_WAIT, "pool-long": "ok"})
+        short["waiting"][0]["why"] = pure.TRIAL_WHY
+        self.assertIn(pure.TRIAL_WHY, api._domain_fit(["/demo", "jobs.txt"], "p", None)["out"])
+        long_lane = projections.pop(("disk", "srv-2"))
+        self.assertEqual(fit()["fit"], {"pool-short": pure.CANARY_WAIT})
+        self.assertIn(pure.TRIAL_WHY, api._domain_fit(["/demo", "jobs.txt"], "p", None)["out"])
+        projections["disk", "srv-2"] = long_lane
+        row["migration"] = dict(state="queued", maintenance=True, from_pool="pool-short")
+        self.assertEqual(fit()["fit"], {"pool-short": "job_too_long", "pool-long": "ok"})
+        self.assertNotIn("overrun_pools", fit())
+        self.assertEqual(api._domain_fit(["/demo", "jobs.txt"], "p", None)["out"].count(pure.MAINTENANCE_WHY), 1)
+        for disabled in (None, 0):
+            short.update(max_job_min=disabled)
+            self.assertEqual(fit()["fit"], {"pool-short": "ok", "pool-long": "ok"})
+
+    def test_queue_ls_guidance(self):
+        import io
+        from labmon import __main__ as cli
+        lane = dict(project="demo", root="/demo", jobs="jobs.txt")
+        row = dict(name="sample", status="pending", line="sample|true")
+        wait = dict(project="demo", root="/demo", queue="./jobs.txt", name="sample", code=pure.CANARY_WAIT,
+                    why=pure.TRIAL_WHY)
+        status = dict(max_job_min=20, waiting=[wait])
+        snap = dict(hosts=[dict(id="srv-a", status=status)], regs=[dict(host="srv-a", queues=[lane])])
+        self.enterContext(mock.patch.object(queuectl, "_check_registered"))
+        self.enterContext(mock.patch.object(queuectl, "_run_remote", return_value=dict(items=[dict(lane, rows=[row])])))
+        def output():
+            reply = queuectl.ls_queues(None, "demo", host="srv-a", snap=snap)
+            with mock.patch.object(cli, "_call", return_value=reply), mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(cli.cmd_queue(["ls", "--project", "demo", "--host", "srv-a"]), 0)
+            return out.getvalue()
+        self.assertIn(pure.TRIAL_WHY, output())
+        for note in pool.GUARD_REASONS:
+            self.assertEqual(pool.guard_text(note, "zh-CN"), note)
+            self.assertNotRegex(pool.guard_text(note, "en"), r"[一-龥]")
+            for word in ("自动恢复", "6 小时", "48 小时", "≥2 分钟", "无上限长时池", "不必改名", "换项目", "压低 est_min", "PROGRESS"):
+                self.assertIn(word, note)
+        wait.update(code="job_too_long", why=pure.MAINTENANCE_WHY)
+        self.assertIn(pure.MAINTENANCE_WHY, output())
+        wait["why"] = "其他诊断"
+        self.assertNotIn("其他诊断", output())
+        wait["why"] = pure.TRIAL_WHY
+        status["max_job_min"] = 0
+        self.assertNotIn("PROGRESS", output())
 
     def test_view_order(self):
-        st = dict(max_job_min=1, job_limit_exempt_projects=["private"], job_limit_revision="version",
+        st = dict(max_job_min=1, job_limit_exempt_projects=["private"], job_limit_revision="version", trial_paused=["private"],
+                  trial_bans={"private": ["private"]}, trial_serial=["private"],
                   todo=[dict(project="p", jobs=["j"], admission={"j": 88}, admit_overrun_min={"j": 88})])
         h = dict(id="a", status=st)
         for admin in (True, False, False, True):

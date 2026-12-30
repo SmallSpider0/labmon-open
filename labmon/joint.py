@@ -171,7 +171,7 @@ def _grants(home: str, disk: dict, snap: dict) -> dict:
                 members = elig["hosts"]
                 grants[rid] = {"reg": reg, "hosts": members, "fences": elig["fences"]}
                 # 同一授权代次中所有消费者都认识重排意图，旧版仍可照常认领、试跑。
-                limits = {p: pm[p].get("max_job_min") or 0 for p in set(members.values())}
+                limits = {p: WP.active_limit(pm[p].get("max_job_min")) or 0 for p in set(members.values())}
                 if len(limits) > 1 and any(limits.values()) and members.keys() <= migratable:
                     grants[rid]["migration_limits"] = limits
         except (CF.ConfigError, QC.QueueError):

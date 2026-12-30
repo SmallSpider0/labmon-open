@@ -59,7 +59,8 @@ class EquivRateTest(SmallTest):
             self.assertEqual(sched.duration([h], req)["min"], 5)
         rule = dict(project="p", all_tags=True, t=11, dur=True)
         self.assertEqual(sched.duration([h], next_job, resets=[rule])["admit_min"], 5)
-        ix.add([dict(h, kind="queue", name="job_s1", min=6, rc="0", t1=20+i) for i in range(pure.HIST_N)], 2)
+        ix.add([dict(project="p", tag="batch", kind="queue", name="job_s1", min=6, equiv_run_min=6, rc="0", t1=20+i)
+                for i in range(pure.HIST_N)], 2)
         self.assertEqual(pure.admit_minutes(ix.admit, next_job), 6)
 
     def test_only_wall_kills(self):
@@ -442,7 +443,7 @@ class RunClaimTest(JointWorkers, MediumTest):
         path = config.hosts_file()
         doc = path.read_text().replace('hosts=["nodeA"]', 'hosts=["nodeA","nodeB"]')
         path.write_text(doc[:doc.index("[pools.B]")] + doc[doc.index("[[hosts]]", doc.index("[pools.B]")):])
-        self.register("job_s0|true # est_min=8", "job_s1|true # est_min=8", "other|true # est_min=8", par=3, pools=["A", "C"])
+        self.register("job_s0|true # est_min=8", "job_s1|true # est_min=8", "other|echo other # est_min=8", par=3, pools=["A", "C"])
         pm = config.pools()
         pm["A"]["max_job_min"] = 10
         self.push(pm)
@@ -459,7 +460,7 @@ class RunClaimTest(JointWorkers, MediumTest):
         self.assertEqual(self.m.claim(long_q, other, self.c.host, self.now)[0], 1)
 
     def test_window_and_success(self):
-        self.register("job_s0|true # est_min=8", "job_s1|true # tag=batch", "other|true # est_min=8", par=2, pools=["A", "B"])
+        self.register("job_s0|true # est_min=8", "job_s1|true # tag=batch", "other|echo other # est_min=8", par=2, pools=["A", "B"])
         pm = config.pools()
         pm["A"]["max_job_min"] = 10
         self.push(pm)
@@ -497,9 +498,10 @@ class RunClaimTest(JointWorkers, MediumTest):
             send.assert_not_called()
         event, = [r for r in self.m.load_jsonl(w.p.events) if r["kind"] == "job_overrun"]
         self.assertEqual((event["severity"], event["category"]), ("info", "project_alert"))
+        self.assertIn(pure.TRIAL_GUIDE, event["msg"])
         w.reload_hist()
         self.assertNotIn(("demo", "job_s0"), w.hist_last())
-        self.assertEqual(w.hist_share(self.now, 86400), ({}, {}))
+        self.assertEqual(w.hist_share(self.now, common.HALF_LIFE_S), ({}, {}))
         self.assertFalse((self.st / "job_s0.done").exists())
         def blocked():
             self.assertEqual(self.m.claim(self.q, "job_s1", w.host, self.now)[1], "job_too_long")

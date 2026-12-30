@@ -1067,7 +1067,7 @@ def _queue_path_spec(reg: dict) -> dict:
 
 def _snap_running_names(snap: dict | None, root: str, jobs: str, *,
                         host: str | None = None, home: str | None = None,
-                        standalone: bool = False) -> set[str]:
+                        standalone: bool = False, entries: dict | None = None) -> set[str]:
     """从全局快照中查该清单此刻正在运行的任务名集合（用于写前快速拦截），按主机或共享盘域隔离。"""
     reg_meta: dict[str, tuple[str | None, bool, bool]] = {}
     for x in (snap or {}).get("regs") or []:
@@ -1111,6 +1111,8 @@ def _snap_running_names(snap: dict | None, root: str, jobs: str, *,
             elif eh != str(host):
                 continue
         st = e.get("status") or {}
+        if entries is not None:
+            entries[eh] = e
         for j in (st.get("running") or []) + (st.get("external") or []):
             if j.get("name") and WP.same_list({"root": j.get("root"), "jobs": j.get("queue")}, root, jobs):
                 out.add(str(j["name"]))
@@ -1258,6 +1260,45 @@ def _run_remote(hid: str, home: str | None, op: str, spec: dict, *, ssh_fn: CF.S
 
 
 # ---------- 四个受控队列操作 ----------
+def _queue_guidance(entries, project, it):
+    """只带回同盘同清单的固定提示，其他池能接手时也保留短池原因。"""
+    from .worker_history import lane_limit_waits
+    result = {}
+    for entry in entries.values():
+        st = entry.get("status") or {}
+        if not (WP.active_limit(st.get("max_job_min")) or st.get("job_limit_sources")):
+            continue
+        for w in lane_limit_waits(st, project, it["root"], it["jobs"]):
+            rule = WP.job_policy(st, w)
+            if (w.get("joint") == it.get("joint_id") and w.get("why") in PO.GUARD_REASONS
+                    and WP.active_limit(rule.get("max_job_min")) and not WP.limit_exempt(rule, project)):
+                result.setdefault(w["name"], w["why"])
+    return result
+
+
+def _queue_moves(who, project, found, snap):
+    if not any(it.get("joint") for it in found):
+        return {}, {}, None, None
+    allowed_hosts = U.access(who, snap).hosts if who and who.role != "admin" else None
+    allowed_pools = set(PO.user_pools(who)) if who else None
+    joint_views = JT.views(allowed_pools, lang=who.lang if who else "zh-CN")
+    moves = {}
+    for entry in (snap or {}).get("hosts") or ():
+        _host_moves(moves, entry.get("status") or {}, project, allowed_pools)
+    return joint_views, moves, allowed_hosts, allowed_pools
+
+
+def _host_moves(moves, st, project, allowed_pools):
+    from .worker.runtime import migration_view
+    for lane in st.get("todo") or ():
+        if lane.get("project") == project and lane.get("joint"):
+            for name, move in (lane.get("migrations") or {}).items():
+                moves[lane["joint"], name, "pending"] = migration_view(move, allowed_pools)
+    for job in st.get("running") or ():
+        if job.get("project") == project and job.get("joint") and job.get("migration"):
+            moves[job["joint"], job["name"], "running"] = migration_view(job["migration"], allowed_pools)
+
+
 def _read_queue_groups(who: U.Ident | None, project: str, found: list[dict], snap: dict | None, ssh_fn: CF.SshRunner | None) -> list[dict]:
     # 按共享域/主机分组批量读，减少 SSH 次数
     groups: dict[tuple[str, str], list[dict]] = {}
@@ -1265,23 +1306,7 @@ def _read_queue_groups(who: U.Ident | None, project: str, found: list[dict], sna
         gkey = ("home", it["home"].rstrip("/")) if it["home"] and not it.get("standalone") else ("host", it["host"])
         groups.setdefault(gkey, []).append(it)
 
-    joint_views = {}
-    moves = {}
-    allowed_hosts = allowed_pools = None
-    if any(it.get("joint") for it in found):
-        allowed_hosts = U.access(who, snap).hosts if who and who.role != "admin" else None
-        allowed_pools = set(PO.user_pools(who)) if who else None
-        joint_views = JT.views(allowed_pools, lang=who.lang if who else "zh-CN")
-        from .worker.runtime import migration_view
-        for entry in (snap or {}).get("hosts") or ():
-            st = entry.get("status") or {}
-            for lane in st.get("todo") or ():
-                if lane.get("project") == project and lane.get("joint"):
-                    for name, move in (lane.get("migrations") or {}).items():
-                        moves[lane["joint"], name, "pending"] = migration_view(move, allowed_pools)
-            for job in st.get("running") or ():
-                if job.get("project") == project and job.get("joint") and job.get("migration"):
-                    moves[job["joint"], job["name"], "running"] = migration_view(job["migration"], allowed_pools)
+    joint_views, moves, allowed_hosts, allowed_pools = _queue_moves(who, project, found, snap)
     queues_out: list[dict] = []
     for _gk, items in groups.items():
         rep = items[0]
@@ -1291,10 +1316,12 @@ def _read_queue_groups(who: U.Ident | None, project: str, found: list[dict], sna
         by_rj = {(r["root"], r["jobs"]): r for r in res.get("items") or []}
         for it in items:
             raw = by_rj.get((it["root"], it["jobs"])) or {}
+            entries = {}
             snap_run = _snap_running_names(
-                snap, it["root"], it["jobs"],
+                snap, it["root"], it["jobs"], entries=entries,
                 host=it["host"], home=it["home"], standalone=it.get("standalone", False),
             )
+            guidance = _queue_guidance(entries, project, it)
             rows = []
             counts = {"total": 0, "pending": 0, "running": 0, "done": 0, "failed": 0, "verify": 0}
             for row in raw.get("rows") or []:
@@ -1305,6 +1332,8 @@ def _read_queue_groups(who: U.Ident | None, project: str, found: list[dict], sna
                 move = moves.get((it.get("joint_id"), row["name"], st))
                 if move:
                     rows[-1]["migration"] = move
+                if st == "pending" and row["name"] in guidance:
+                    rows[-1]["why"] = guidance[row["name"]]
                 if it.get("joint") and row.get("pending_start"):
                     rows[-1]["pending_start"] = True
                 if (it.get("joint") and st == "running" and row.get("exec_pool")
@@ -1329,6 +1358,18 @@ def _call_colab_pool(fn, *args, **kwargs):
         raise QueueError(e.code, e.msg) from e
     except CF.ConfigError as e:
         raise QueueError(409, str(e)) from e
+
+
+def queue_note(row, lang):
+    move = row.get("migration")
+    if move:
+        from .worker.runtime import migration_message
+        if not move.get("maintenance"):
+            return migration_message(row["name"], move)
+        return PO.guard_text(WP.MAINTENANCE_WHY, lang)
+    if row.get("why") in PO.GUARD_REASONS:
+        return PO.guard_text(row["why"], lang)
+    return ""
 
 
 def _format_ls_queues(project: str, queues_out: list[dict], *, show_all: bool = False, full: bool = False, lang: str = "zh-CN") -> dict:
@@ -1362,9 +1403,8 @@ def _format_ls_queues(project: str, queues_out: list[dict], *, show_all: bool = 
                 line = r["line"] if full else clip_line(r["line"], 160)
                 status = i18n.t("cli.joint_pending_start", lang) if r.get("pending_start") else r["status"]
                 lines_out.append(f"  [{status}{at}] {line}")
-                if r.get("migration"):
-                    from .worker.runtime import migration_message
-                    lines_out.append("    " + migration_message(r["name"], r["migration"]))
+                if note := queue_note(r, lang):
+                    lines_out.append("    " + note)
     return {"ok": True, "project": project, "queues": queues_out, "out": "\n".join(lines_out) + "\n"}
 
 
@@ -1536,7 +1576,7 @@ def job_limits(project: str, target: dict, snap: dict, items: list[dict] | None 
     _check_joint_hints(target, items)
     pm = CF.pools()
     scratch = any(it["job"].get("scratch") for it in items or ())
-    limited = any(pc.get("max_job_min") for pc in pm.values())
+    limited = any(WP.active_limit(pc.get("max_job_min")) for pc in pm.values())
     if items is not None and not (limited or scratch):
         return {}
     src = target.get("shared") or WP.source_of(target["host"])
@@ -2660,11 +2700,11 @@ def registration_receipt(target: PO.Submission, who: U.Ident | None, reg: dict |
     lang = who.lang if who else "zh-CN"
     if reg:
         view = JT.views(set(PO.user_pools(who)) if who else None, lang=lang)[reg["joint"]["id"]]
-        limits = {p["id"]: p["max_job_min"] for p in target.configs if p.get("max_job_min")}
+        limits = {p["id"]: p["max_job_min"] for p in target.configs if WP.active_limit(p.get("max_job_min"))}
         return dict(host=WP.DOMAIN, entry=target.entry, **view, **({"limits": limits} if limits else {}))
     pc = target.configs[0]
     return dict(host=pc["host_id"], entry=target.entry, auto_expand=target.auto_expand,
-                **({"max_job_min": pc["max_job_min"]} if pc.get("max_job_min") else {}))
+                **({"max_job_min": pc["max_job_min"]} if WP.active_limit(pc.get("max_job_min")) else {}))
 
 
 def registration_note(target: PO.Submission, who: U.Ident | None) -> str:

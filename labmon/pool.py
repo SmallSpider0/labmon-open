@@ -27,6 +27,7 @@ from . import caps as CP
 from . import config as CF
 from . import disk as DK
 from . import health as HL
+from . import i18n
 from . import lease as LS
 from . import projects as PJ
 from . import renew as RN
@@ -424,7 +425,7 @@ def limit_capable(entry: dict) -> bool:
 
 
 def _limit_status(cfg: dict, entries: Mapping) -> dict:
-    limit = cfg.get("max_job_min")
+    limit = WP.active_limit(cfg.get("max_job_min"))
     if not limit:
         return {}
     result = dict(max_job_min=limit, job_limit_status="pending")
@@ -458,7 +459,7 @@ def joint_ready(sc: dict, chosen: dict, hs: list[dict], pm: dict, caps: Mapping[
         if members and all(hid in permitted and hid in active and CF.home_key(active[hid]) == _dom_key(pc["worker_home"])
                            and CP.supports(CP.host_caps(active[hid], pool_map=pm), "joint_claim")[0]
                            and (caps is None or (WP.joint_capable(caps.get(hid))
-                                                and (not pc.get("max_job_min") or WP.JOB_GUARD_CAP in caps[hid]))) for hid in members):
+                                                and (not WP.active_limit(pc.get("max_job_min")) or WP.JOB_GUARD_CAP in caps[hid]))) for hid in members):
             ready[pid] = pc
     return ready
 
@@ -1537,7 +1538,7 @@ def scratch_guard(hosts: Collection[str], entries: dict) -> dict:
 
 def limit_context(project: str, hosts: dict, pm: dict, entries: dict) -> dict:
     """已授权候选的紧凑规格。角色按原主人，远端还须复核生效版本。"""
-    if not any(pm.get(pid, {}).get("max_job_min") for pid in hosts.values()):
+    if not any(WP.active_limit(pm.get(pid, {}).get("max_job_min")) for pid in hosts.values()):
         return {}
     from .overview import job_limit_projects
     exempt = project in job_limit_projects(U._read()["users"], [project])
@@ -1545,9 +1546,9 @@ def limit_context(project: str, hosts: dict, pm: dict, entries: dict) -> dict:
     for hid, pid in hosts.items():
         e = entries.get(hid, {})
         st = e.get("status") or {}
-        limit = pm.get(pid, {}).get("max_job_min")
+        limit = WP.active_limit(pm.get(pid, {}).get("max_job_min"))
         rule = WP.job_policy(st, {"shared": pid})
-        if not e.get("worker_up") or not CF.host_online(e) or st.get("job_limit_error") or rule.get("max_job_min") != limit:
+        if not e.get("worker_up") or not CF.host_online(e) or st.get("job_limit_error") or WP.active_limit(rule.get("max_job_min")) != limit:
             continue
         if limit and (not limit_capable(e) or not st.get("job_limit_revision")
                       or WP.limit_exempt(rule, project) != exempt):
@@ -2128,6 +2129,38 @@ def pool_queue_all(pid: str, pcfg: dict, snap: dict) -> list[dict]:
     return []
 
 
+def _local_rules(pid, local, entries, project):
+    for h in local:
+        rule = (entries.get(h) or {}).get("status") or {}
+        if WP.active_limit(rule.get("max_job_min")) and not WP.limit_exempt(rule, project):
+            yield h, dict(rule, pool=pid)
+
+
+GUARD_REASONS = {WP.TRIAL_WHY: "pool_guard_trial", WP.MAINTENANCE_WHY: "pool_guard_requeue",
+                 WP.OVERRUN_WHY: "pool_guard_skipped"}
+
+
+def guard_text(why, lang):
+    key = GUARD_REASONS[why]
+    return i18n.t("common." + key, lang) + i18n.t("common.pool_guard_recovery", lang)
+
+
+def local_limit_wait(pid, move, cands, local, entries, project, reason=None, why=None):
+    from .worker.move_state import move_block
+    rules = dict(_local_rules(pid, local, entries, project))
+    if not rules:
+        return reason, why
+    if code := move_block(next(iter(rules.values())), move, project):
+        return code, WP.MAINTENANCE_WHY if move.get("maintenance") else WP.OVERRUN_WHY
+    waits = [w for h, w in cands if h in rules and w.get("code") in (WP.CANARY_WAIT, "job_too_long")]
+    if not reason and waits:
+        # 只沿用固定安全文案，不能把某一台的私有诊断扩散到其他视图。
+        code = "job_too_long" if any(w.get("code") == "job_too_long" for w in waits) else WP.CANARY_WAIT
+        return code, next((w["why"] for w in waits if w.get("code") == code and w.get("why") in GUARD_REASONS),
+                          WP.wait_state_info(code)["why"])
+    return reason, why
+
+
 def _joint_items(rows: PV.QueueRows, regs: list[dict], now: float | None) -> dict:
     """同一联合行先合并所有消费机，再按当前授权分发。分页和首屏使用同一份完整输入。"""
     if not rows.consumers:
@@ -2202,9 +2235,7 @@ def _joint_items(rows: PV.QueueRows, regs: list[dict], now: float | None) -> dic
                 local_reason, local_why = capacity(rid, pid, local, item.get("gpu_n"), floor, check)
                 state = ("nofit" if local_reason in JOINT_NOFIT else "expected" if item.get("est_host") in local
                          else "shared" if len(dests) > 1 else "eligible")
-                canary = any(h in local and w.get("code") == WP.CANARY_WAIT for h, w in cands)
-                if not local_reason and canary:
-                    local_reason, local_why = WP.CANARY_WAIT, WP.wait_state_info(WP.CANARY_WAIT)["why"]
+                local_reason, local_why = local_limit_wait(pid, row.get("migration"), cands, local, by_host, p, local_reason, local_why)
                 if local_reason in (*WP.JOB_LIMIT_CODES, WP.CANARY_WAIT):
                     overrun = lower and local_reason == "job_too_long" and capacity_overrun(by_host, local, p, n, lower)
                     if overrun:

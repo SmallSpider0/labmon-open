@@ -60,7 +60,7 @@ def resume(worker, job, old, now, mn):
     else:
         base = equiv = max(0.0, now - job["t0"])
     job.update(mono_t0=mn, mono_base=base, equiv_mono=mn, equiv_run_s=equiv)
-    job.update({k: old[k] for k in (*LIMITS, "timeout_hit", "timeout_kind", "overrun_triggered", "overrun_at") if k in old})
+    job.update({k: old[k] for k in (*LIMITS, "cmd_sig", "known_short", "timeout_hit", "timeout_kind", "overrun_triggered", "overrun_at") if k in old})
     if isinstance(old.get("killing"), dict):
         job["killing"] = dict(old["killing"])
         if not same_boot and job["killing"].get("mono_term") is not None:
@@ -73,6 +73,16 @@ def guard(pol, job, groups, q=None):
     job.update(P.run_limits(pol, job, q))
     limit = job["pool_max_job_min"]
     job.pop("overrun", None)
+    job.pop("_trial_wait", None)
+    job.update(_canary=None, _maintenance_move=False)
+    if not limit:
+        job.pop("_trial_slot", None)
+        job.pop("known_short", None)
+        job["admit_min"] = job.get("est_min")
+        return P.job_block(pol, job, q=q)
+    rule = P.job_policy(pol, q or job.get("q") or job)
+    own = P.trial_owners(pol)
+    job.update(fair_owner=own.get(job.get("project")), cmd_sig=P.command_sig({"cmd": job["cmd"]} if job.get("cmd") else job))
     evidence = {}
     job["admit_min"] = P.admit_minutes(groups, job, evidence=evidence)
     lane = q or job.get("q") or {}
@@ -80,41 +90,89 @@ def guard(pol, job, groups, q=None):
     if floor:
         job["admit_min"] = max(job["admit_min"] or 0, floor)
         evidence["admit_overrun_min"] = max(evidence["admit_overrun_min"], floor)
+    job["known_short"] = evidence["known_short"]
     rec = intent(lane, job["name"], job.get("cmd"))
-    code = move_block(pol.get("pool"), rec and rec["row"]["migration"]) or P.job_block(pol, job, q=q)
-    if limit and evidence["admit_overrun_min"] > limit:
+    move = rec and rec["row"]["migration"]
+    excluded = move_block(rule, move, job["project"])
+    job["_maintenance_move"] = bool(excluded and move.get("maintenance"))
+    code = excluded or P.job_block(pol, job, q=q)
+    if code:
+        job["_trial_wait"] = code == P.CANARY_WAIT or P.trial_banned(rule, job, job["project"])
+    if evidence["admit_overrun_min"] > limit:
         job["overrun"] = True
-    job["_canary"] = canary_key(job, limit, evidence["known_short"])
+    _trial_slot(job, rule, limit)
     return code
 
 
-def canary_key(job, limit, known):
-    if limit and not known and not job.get("hold") and not P.is_hold(job["name"]):
-        return job.get("_bn") or P.base_name(job["name"])
+def _trial_slot(job, rule, limit):
+    job["_canary"] = canary_key(job, limit, job["known_short"], rule, job.get("project"))
+    if job["_canary"] and rule.get("pool"):
+        serial = job["project"] in rule.get("trial_serial", ())
+        job.setdefault("_trial_wait", serial)
+        job["_trial_slot"] = (rule["pool"], P.trial_owner(job), serial, P.trial_family(job)[1])
+    else:
+        job.pop("_trial_slot", None)
+
+
+def guard_reason(job, code, fallback):
+    if code == "job_too_long" and job.get("_maintenance_move"):
+        return P.MAINTENANCE_WHY
+    if job.get("overrun"):
+        return P.OVERRUN_WHY
+    return P.TRIAL_WHY if code in (P.CANARY_WAIT, "job_too_long") and job.get("_trial_wait") else fallback
+
+
+def canary_key(job, limit, known, rule=None, project=None):
+    if not limit or known or job.get("hold") or P.is_hold(job["name"]):
+        return
+    base = job.get("_bn") or P.base_name(job["name"])
+    if not rule or not (rule.get("pool") or rule.get("limit_pool_id")):
+        return base
+    if project in rule.get("trial_serial", ()):
+        return (base, ("trial",))
+    sig = P.trial_family(job)[1]
+    return (base, ("script", sig)) if sig else base
+
+
+def active_canary_keys(names, rows=(), rule=None):
+    """把在跑任务基础名和脚本试跑键统一展开为占座集合。"""
+    keys = {P.base_name(n) for n in names if n}
+    if names and rows and rule and (rule.get("pool") or rule.get("limit_pool_id")):
+        wanted = set(names)
+        for n, cmd in rows:
+            if n in wanted and not P.is_hold(n):
+                sig = P.trial_family({"name": n, "cmd": cmd})[1]
+                if sig:
+                    keys.add(("script", sig))
+    return keys
 
 
 def canary_block(key, busy, reserve=False):
     """真认领只查在跑行，选窗时还要计入本轮已选的首行。"""
     if key:
-        if key in busy:
+        keys = key if isinstance(key, tuple) else (key,)
+        if any(k in busy for k in keys):
             return P.CANARY_WAIT
         if reserve:
-            busy.add(key)
+            busy.update(keys)
 
 
 def forecast_block(pol, lane, active, pool=None):
     """按清单和执行池复用试跑窗口。推演不自行生成成功样本。"""
     project = lane["project"]
     rule = P.job_policy(pol, lane)
-    limit = None if P.limit_exempt(rule, project) else rule.get("max_job_min")
+    if pool and not (rule.get("pool") or rule.get("limit_pool_id")):
+        rule = dict(rule, pool=pool)
+    limit = None if P.limit_exempt(rule, project) else P.active_limit(rule.get("max_job_min"))
     busy = {P.base_name(n) for n in active if n} if limit else set()
 
     moves = lane.get("moves")
 
     def blocked(job, reserve=True):
-        code = move_block(pool, moves.get(job["name"])) if moves else None
+        code = move_block(rule, moves.get(job["name"]), project) if moves else None
         code = code or P.job_block(pol, job, project, lane)
-        return code or canary_block(canary_key(job, limit, job.get("known_short")), busy, reserve=reserve)
+        key = canary_key(job, limit, job.get("known_short"), rule, project)
+        return code or canary_block(key, busy, reserve=reserve and not job.get("joint_error"))
     return blocked
 
 
@@ -127,7 +185,7 @@ def due(j, elapsed, mn):
 
 
 def reached(j):
-    limit = j.get("pool_max_job_min")
+    limit = P.active_limit(j.get("pool_max_job_min"))
     return bool(limit and not j.get("overrun_triggered") and not j.get("fenced")
                 and j.get("equiv_run_s", 0) >= limit * 60)
 
@@ -135,8 +193,8 @@ def reached(j):
 def overrun_message(row):
     if row.get("migration"):
         return migration_message(row["name"], migration_view(row["migration"], ()))
-    return "%s 等效运行已达本池 %g 分钟上限，任务继续运行。本池已拦截后续同类，其他合规池可接手。预计还要很久时请检查任务或移池。" % (
-        row["name"], row["pool_max_job_min"])
+    return "%s 等效运行已达本池 %g 分钟上限，任务继续运行。短时池收紧试跑，后续同类改道。%s" % (
+        row["name"], row["pool_max_job_min"], P.TRIAL_GUIDE)
 
 
 def overrun_row(worker, j, now, elapsed):
@@ -146,8 +204,8 @@ def overrun_row(worker, j, now, elapsed):
     start = (q.get("key"), j["attempt"]) if j.get("attempt") else P.epoch_tok(j["t0"])
     key = "overrun:" + P.sync_content_hash([worker.host, j["project"], j["name"], j.get("pid"), start])[:32]
     # 零时长独立行，不占真实结算键。shared_hist 使依赖和公平记账只消费最终结果。
-    return dict(usage(j, elapsed), host=worker.host, project=j["project"], name=j["name"], tag=j.get("tag"),
-                pool=j.get("pool") or q.get("shared"), attempt=j.get("attempt"), attempt_id=key,
+    return dict(usage(j, elapsed), fair_owner=j.get("fair_owner"), host=worker.host, project=j["project"], name=j["name"], tag=j.get("tag"),
+                pool=j.get("pool") or q.get("shared"), shared=q.get("shared"), attempt=j.get("attempt"), attempt_id=key,
                 t0=now, t1=now, min=0, gpu_s=0, ngpu=0, gpus=[], rc="unknown", shared_hist=True,
                 kind="overrun", overrun_at=now, overrun_triggered=True)
 
@@ -179,7 +237,7 @@ def overrun_fields(j):
 
 def checkpoint(j, elapsed, mn):
     advance(j, mn)
-    return dict(frozen(j), mono_elapsed=elapsed, equiv_mono=j["equiv_mono"], equiv_run_s=j["equiv_run_s"],
+    return dict(frozen(j), **{k: j[k] for k in ("cmd_sig", "known_short") if k in j}, mono_elapsed=elapsed, equiv_mono=j["equiv_mono"], equiv_run_s=j["equiv_run_s"],
                 equiv_rate=j.get("equiv_rate", 1.0), equiv_run_min=j["equiv_run_s"] / 60,
                 timeout_kind=j.get("timeout_kind"), **overrun_fields(j))
 
@@ -189,6 +247,8 @@ def usage(j, elapsed):
     equiv = hit.get("equiv_run_s", j.get("equiv_run_s", elapsed))
     row = dict(frozen(j), equiv_run_s=equiv, equiv_run_min=equiv / 60, mono_elapsed=hit.get("elapsed_s", elapsed),
                timeout_kind=j.get("timeout_kind"), **overrun_fields(j))
+    if sig := P.command_sig(j):
+        row["cmd_sig"] = sig
     if hit or (j.get("killing") or {}).get("kind") == "timeout":
         row.update(fail_reason="timeout", timeout_kind=j.get("timeout_kind") or "task_wall")
     return row
@@ -203,7 +263,7 @@ def message(j):
 
 def watch(job, out):
     """只从本次启动分隔行之后读取。重启前未作出决定的试跑不凭旧日志补推。"""
-    if (job.get("pool_max_job_min") and job.get("joint") and not job.get("timeout_min")
+    if (P.active_limit(job.get("pool_max_job_min")) and job.get("joint") and not job.get("timeout_min")
             and job["q"].get("_migration_limits") and job["name"] not in job["q"].get("_moves", {})):
         try:
             st = os.fstat(out.fileno())
@@ -240,7 +300,7 @@ def read_steps(job, s):
 def sample(job, mn, suspended):
     """每次只读新增完整行。中间换段、轮转或缺页就放弃本次预测，重复刷同一步不续期。"""
     s = job.get("_steps")
-    if not s or mn < s.get("next", 0):
+    if not s or not P.active_limit(job.get("pool_max_job_min")) or mn < s.get("next", 0):
         return
     s["next"] = mn + 30
     elapsed = job["equiv_run_s"] - suspended
@@ -278,10 +338,15 @@ def projection(points, elapsed, step, total, limit):
 
 
 def migration_view(move, pools=None):
-    return {k: v for k, v in move.items() if k not in ("from_pool", "target_pool") or pools is None or v in pools}
+    result = {k: v for k, v in move.items() if k not in ("from_pool", "target_pool") or pools is None or v in pools}
+    if pools is not None and "previous_pools" in result:
+        result["previous_pools"] = [p for p in result["previous_pools"] if p in pools]
+    return result
 
 
 def migration_message(name, move):
+    if move.get("maintenance"):
+        return "%s %s" % (name, P.MAINTENANCE_WHY)
     state = "正在停下重排" if move["state"] == "stopping" else "已重排，等待长时池"
     return ("%s 自动移池（%s → %s），%s。等效已跑 %.1f 分钟，进度 %d/%d，连续 %d 段外推 %.1f 分钟，"
             "本池上限 %g 分钟。无需重提。" % (

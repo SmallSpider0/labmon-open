@@ -850,6 +850,12 @@ def _worker_pool_clean(pcfg: dict, rest: list[str], project: str | None, own: bo
     return {"rc": rc, "out": ("\n".join(lines) + "\n") if lines else "", "err": ""}
 
 
+def _fit_pool_label(status, why, lang):
+    if status in (*WP.JOB_LIMIT_CODES, WP.CANARY_WAIT, "per_host"):
+        return P.guard_text(why, lang) if why in P.GUARD_REASONS else WP.wait_state_info(status)["label"]
+    return "总并发已满" if status == "par" else i18n.t("cli.joint_fit_" + status, lang)
+
+
 def _domain_fit(rest: list[str], project: str, who: U.Ident | None) -> dict:
     """同盘代办一次批量读取，按各池单机规格核对，不把瞬时空闲量当成硬件上限。"""
     if who:
@@ -910,7 +916,7 @@ def _domain_fit(rest: list[str], project: str, who: U.Ident | None) -> dict:
             return WP.host_fit_rank(counts.get(h, 0), n, pol=live.get(h, {}).get("share"), project=project,
                                     joint=pref and not hold)
 
-        ranked = []
+        ranked, reasons = [], {}
         for pid, hosts in sorted(groups.items()):
             if limit:
                 hosts = [h for h in hosts if WP.PER_HOST_CAP in (live.get(h, {}).get("caps") or ())
@@ -929,8 +935,9 @@ def _domain_fit(rest: list[str], project: str, who: U.Ident | None) -> dict:
                 order = (0, rank(matched[0])) if matched and not reason else (1,)
                 checks[key] = order, reason or "ok", matched[0] if matched and not reason else None
             order, status, selected = checks[key]
-            if status == "ok" and set(hosts).intersection(canaries.get(row["name"], ())):
-                order, status, selected = (1,), WP.CANARY_WAIT, None
+            blocked, reasons[pid] = P.local_limit_wait(pid, row.get("migration"), canaries.get(row["name"], {}).items(), hosts, by_host, project)
+            if status == "ok" and blocked:
+                order, status, selected = (1,), blocked, None
             ranked.append((order, pid, status, selected))
         ranked.sort()
         if limit and ranked and ranked[0][3]:
@@ -943,17 +950,15 @@ def _domain_fit(rest: list[str], project: str, who: U.Ident | None) -> dict:
             if (status == "job_too_long" and row["name"] in overruns
                     and P.capacity_overrun(by_host, groups[pid], project, row["name"], overruns[row["name"]])):
                 excluded.append(pid)
-                label = "同类实跑或外推超限，已拦截"
-            elif status in (*WP.JOB_LIMIT_CODES, WP.CANARY_WAIT, "per_host"):
-                label = WP.wait_state_info(status)["label"]
+                label = P.guard_text(WP.OVERRUN_WHY, lang)
             else:
-                label = "总并发已满" if status == "par" else i18n.t("cli.joint_fit_" + status, lang)
+                label = _fit_pool_label(status, reasons.get(pid), lang)
             lines.append(f"  {pid}  {label}")
         rows.append(dict(name=row["name"], gpu_n=n, vram=floor, fit=fit, **({"overrun_pools": excluded} if excluded else {})))
         if row.get("migration"):
-            from .worker.runtime import migration_message
             rows[-1]["migration"] = row["migration"]
-            lines.append("  " + migration_message(row["name"], row["migration"]))
+            if WP.MAINTENANCE_WHY not in reasons.values():
+                lines.append("  " + QCTL.queue_note(row, lang))
     return dict(rc=0, out="\n".join(lines) + "\n", err="", rows=rows)
 
 

@@ -12,6 +12,7 @@ import ntpath
 import os
 import posixpath
 import re
+import shlex
 import time
 
 COLD_BUCKET = 3  # 分龄中超过 90 天的首档
@@ -125,14 +126,23 @@ JOB_GUARD_CAP = "jobguard1"
 MIGRATE_CAP = "jobmigrate1"
 FROZEN_LIMITS = ("timeout_min", "pool_max_job_min")
 RUNTIME_FIELDS = ("fail_reason", "timeout_kind", "equiv_run_min", "equiv_run_s", "mono_elapsed",
-                  "overrun_triggered", "overrun_at", "migration", *FROZEN_LIMITS)
+                  "overrun_triggered", "overrun_at", "migration", "cmd_sig", *FROZEN_LIMITS)
 CANARY_WAIT = "job_canary_wait"
-OVERRUN_WHY = "同类任务实跑或稳定外推超限，本池暂停放行后续同类。联合清单可由其他合规池接手。"
+MIN_RECOVER_MIN = 2.0
+TRIAL_HOURS = (6, 12, 24, 48)
+TRIAL_WINDOW_S = TRIAL_HOURS[-1] * 3600
+TRIAL_GUIDE = ("超时任务全部结束后，试跑资格自动恢复。首次等 %d 小时，多次违规最长 %d 小时。"
+               "在无上限长时池跑通一次，等效不超限即可验证同类。长短池每跑通一条等效 ≥%g 分钟且不超限的任务，抵一笔。"
+               "不必改名、换项目或压低 est_min。请输出 PROGRESS k/N。" %
+               (TRIAL_HOURS[0], TRIAL_HOURS[-1], MIN_RECOVER_MIN))
+MAINTENANCE_WHY = "维护重排，试跑收紧。联合清单暂不回原限时池，无需重提。" + TRIAL_GUIDE
+TRIAL_WHY = "本项目账号因超时或维护重排，短时池暂缓新任务试跑。" + TRIAL_GUIDE
+OVERRUN_WHY = "同类实跑或外推超限，短时池已跳过，其他合规池可接手。" + TRIAL_GUIDE
 
 
 HIST_N = 5
 JOB_LIMIT_CODES = ("job_time_unknown", "job_too_long")
-_JOB_HISTORY = "同项目内同基础名或同 tag 任务的近期成功实测时长或超限记录"
+_JOB_HISTORY = "同项目同基础名、同 tag 或同用户同脚本的近期成功实测时长或超限记录"
 _JOB_LIMIT_HINT = ("单格准入取声明的 est_min 与%s的最大值。运行中达到上限时继续运行，本池拦截后续同类。"
                    "禁止调低 est_min、改名、换 tag 或假拆段绕限。"
                    "超限请拆短任务或改投其他授权池。确属不可拆分的长单步，请联系管理员。" % _JOB_HISTORY)
@@ -1398,9 +1408,12 @@ def normalize_hold(name, h):
     return dict(h, ngpu=0, scratch=0.0, excl=None, share_gpu=False, gang=None, gn=None, **({"gpus": []} if "gpus" in h else {}))
 
 
+EVIDENCE_KINDS = ("overrun", "maintenance")
+
+
 def usage_result(row):
     """转记、重排和作废行只计用量，不能给当前尝试结转结果。"""
-    return isinstance(row, dict) and row.get("kind") != "overrun" and not any(row.get(k) for k in ("proxy", "requeued", "void", "fenced"))
+    return isinstance(row, dict) and row.get("kind") not in EVIDENCE_KINDS and not any(row.get(k) for k in ("proxy", "requeued", "void", "fenced"))
 
 
 def usage_unknown(row):
@@ -1844,7 +1857,7 @@ def stop_reason(j, oom, requeue):
 
 def exit_ok(h):
     """资源峰值沿用原退出码口径，包括响应停止后正常退出的进程。"""
-    return h.get("kind") != "overrun" and h.get("fail_reason") != "timeout" and (h.get("rc") == "0" or (h.get("rc") is None and h.get("kind") == "slot"))
+    return h.get("kind") not in EVIDENCE_KINDS and h.get("fail_reason") != "timeout" and (h.get("rc") == "0" or (h.get("rc") is None and h.get("kind") == "slot"))
 
 
 def ran_ok(h):
@@ -1866,11 +1879,66 @@ def hist_keys(h, kinds, proj):
             out.append(("queue", h.get("root"), h.get("queue")))
     return out
 
-def admit_keys(r):
+def _entry_args(body, nested=False):
+    try:
+        args = shlex.split(body)
+    except ValueError:
+        return [body]
+    for i, arg in enumerate(args):
+        if not INTERP.match(posixpath.basename(arg)):
+            continue
+        script = script_arg(args[i:], "")
+        if not script:
+            continue
+        entry, start = script
+        rest = args[i+start:]
+        if entry == "-c" and rest:
+            if not nested and posixpath.basename(arg).endswith("sh"):
+                return _entry_args(rest[0], True) + rest[1:]
+            return rest
+        return [entry] + rest
+    for i, arg in enumerate(args):
+        if arg.endswith((".py", ".sh")):
+            return [posixpath.normpath(arg)] + args[i+1:]
+    while args and ("=" in args[0] or args[0] in ("env", "exec")):
+        args.pop(0)
+    return [""] + args if args else []
+
+
+def command_sig(r):
+    """只存摘要。脚本或模块作拒入依据，放行还要核对实际参数。"""
+    if r.get("cmd_sig") or not r.get("cmd"):
+        return r.get("cmd_sig")
+    args = _entry_args(job_body(r["cmd"]))
+    if not args:
+        return
+    # 保留参数边界，只忽略种子编号。不同规模的成功样本不能给新参数背书。
+    key = re.sub(r"\0--seed(?:=|\0)\d+(?=\0|$)", "", "\0".join(args))
+    entry = posixpath.basename(args[0]) or key
+    return sync_content_hash(entry)[:20] + "." + sync_content_hash(key)[:20]
+
+
+def trial_owners(pol):
+    """直接认领读看板原始 owner，常驻调度读其规范化后的 own。"""
+    own = pol.get("own", pol.get("owner"))
+    return own if isinstance(own, dict) else {}
+
+
+def trial_owner(r):
+    return "@" + r["fair_owner"] if r.get("fair_owner") else r.get("project")
+
+
+def admit_keys(r, sig=None):
     if r.get("project"):
         for k in hist_keys(r, ("name", "tag"), r["project"]):
             if k[2]:
                 yield k
+        sig = sig or command_sig(r)
+        if sig:
+            script = sig.split(".")[0]
+            yield "script", r["project"], script
+            if r.get("fair_owner"):
+                yield "script", trial_owner(r), script
 
 
 def sample_end(h):
@@ -1893,46 +1961,84 @@ def keep_recent(rows, t, value):
         rows.pop(0)
 
 
-def add_admit_sample(groups, h):
+def limit_pool(job):
+    """单池代领归来源池，联合清单和直投归开跑时的执行池。"""
+    source = (job.get("q") or job).get("shared")
+    return source if source and source != DOMAIN else job.get("pool")
+
+
+def trial_family(h):
+    return base_name(h.get("name") or ""), (command_sig(h) or "").split(".")[0]
+
+
+def trial_event(h, t, kind):
+    return t, h.get("host"), h.get("project"), h.get("name"), kind
+
+
+def _record_trial(trials, h, t):
+    """按开跑归属计数。维护只记窗口，不捏造超限分钟。"""
+    pool = limit_pool(h)
+    if not pool or h.get("migration"):
+        return
+    events = trials.setdefault(pool, {}).setdefault(trial_owner(h), {})
+    events[trial_event(h, t, h["kind"])] = trial_family(h)
+
+
+def _admit_sample_minutes(h, overrun):
+    if not overrun:
+        if not ran_ok(h):
+            return None
+        # 准入用等效独跑分钟；min 四舍五入到 0.1 分钟，物理下界留 0.05 分钟舍入容差。
+        equiv, wall = h.get("equiv_run_min"), h.get("min")
+        if _fin(equiv) and equiv > 0 and (not _fin(wall) or wall <= 0 or equiv >= max(0.0, wall - 0.05) * 0.5):
+            return equiv
+        return wall
+    limit, m = h.get("pool_max_job_min"), h.get("equiv_run_min")
+    if not (active_limit(limit) and _fin(m)):
+        return None
+    if h.get("migration"):
+        # 预测不冒充实跑。接手池上限等于预测值时仍可准入。
+        move = h["migration"]
+        projected = move.get("projected_min") if isinstance(move, dict) else None
+        return projected if _fin(projected) and projected > limit else None
+    if m >= limit:
+        return max(m, limit) + max(1e-9, limit * 2**-52)
+
+
+def add_admit_sample(groups, h, trials=None):
     """超限只记准入下界，不作为成功时刻，也不清除租约中断下界。"""
+    if h.get("kind") == "maintenance" and trials is not None:
+        if active_limit(h.get("pool_max_job_min")) and _fin(h.get("t1")):
+            _record_trial(trials, h, h["t1"])
+        return
     overrun = h.get("kind") == "overrun"
-    minutes = h.get("min")
-    if overrun:
-        limit, m = h.get("pool_max_job_min"), h.get("equiv_run_min")
-        if not (_fin(limit) and limit > 0 and _fin(m)):
-            return None
-        if h.get("migration"):
-            # 预测不冒充实跑。接手池上限等于预测值时仍可准入。
-            move = h["migration"]
-            if not isinstance(move, dict) or not _fin(move.get("projected_min")) or move["projected_min"] <= limit:
-                return None
-            minutes = move["projected_min"]
-        elif m >= limit:
-            minutes = max(m, limit) + max(1e-9, limit * 2**-52)
-        else:
-            return None
-    elif not ran_ok(h):
+    minutes = _admit_sample_minutes(h, overrun)
+    if minutes is None:
         return None
     t = sample_end(dict(h, min=minutes) if overrun else h)
     if t is not None:
-        for k in admit_keys(h):
-            keep_recent(groups.setdefault(k, []), t, (minutes, overrun))
+        if overrun and trials is not None:
+            _record_trial(trials, h, h.get("overrun_at") if _fin(h.get("overrun_at")) else t)
+        sig = command_sig(h)
+        for k in admit_keys(h, sig):
+            keep_recent(groups.setdefault(k, []), t, (minutes, overrun, sig))
     return None if overrun else t
 
 
 def admit_minutes(groups, r, deps=None, evidence=None):
-    """准入取最大值。只有同基础名的成功实测可以结束试跑。"""
+    """准入取最大值。标签和不同参数的成功只约束上限，旧记录按基础名认实测。"""
     m = r.get("est_min")
     value = m if _fin(m) and m > 0 else 0
     known, lower = False, 0
-    for k in admit_keys(r):
+    sig = command_sig(r)
+    for k in admit_keys(r, sig):
         if deps is not None:
             deps.add(k)
-        for _, (minutes, overrun) in groups.get(k, ()):
+        for _, (minutes, overrun, prior) in groups.get(k, ()):
             value = max(value, minutes)
             if overrun:
                 lower = max(lower, minutes)
-            elif k[0] == "name":
+            elif k[0] != "tag" and (not prior or prior == sig):
                 known = True
     if evidence is not None:
         evidence.update(known_short=known, admit_overrun_min=lower)
@@ -1943,8 +2049,13 @@ def policy_wait(row):
     return row.get("code") in (*JOB_LIMIT_CODES, CANARY_WAIT, "job_policy")
 
 
+def active_limit(value):
+    """配置、代领、运行与推演共用有效限长。0 是联合授权里的不限时哨兵。"""
+    return value if type(value) is int and 0 < value < 2**53 else None
+
+
 def job_limit_hit(limit, exempt, hold, admit_min):
-    if limit is None or exempt or hold:
+    if not active_limit(limit) or exempt or hold:
         return None
     if not _fin(admit_min) or admit_min <= 0:
         return "job_time_unknown"
@@ -1957,7 +2068,7 @@ def limit_revision(d):
     """主机和代领来源的有效规则摘要，不含续期时间。"""
     def rule(c):
         return (c.get("pool"), c.get("max_job_min"), c.get("job_limit_exempt_projects"))
-    return sync_content_hash([rule(d), [rule(c) for c in d.get("claim") or () if c.get("max_job_min")]])[:24]
+    return sync_content_hash([rule(d), [rule(c) for c in d.get("claim") or () if active_limit(c.get("max_job_min"))]])[:24]
 
 
 def valid_limit(d, now):
@@ -1968,19 +2079,24 @@ def valid_limit(d, now):
     if not _fin(exp) or exp <= now or d.get("job_limit_revision") != limit_revision(d):
         return False
     for c in [d] + list(d.get("claim") or ()):
-        if "max_job_min" not in c:
+        if c.get("max_job_min") is None or type(c.get("max_job_min")) is int and c["max_job_min"] == 0:
             continue
         m, ps = c["max_job_min"], c.get("job_limit_exempt_projects")
-        if not (type(m) is int and 0 < m < 2**53 and isinstance(ps, list) and all(isinstance(p, str) for p in ps)):
+        if not (active_limit(m) and isinstance(ps, list) and all(isinstance(p, str) for p in ps)):
             return False
     return True
 
 
 def limit_view(pol, status=False):
     """只转发推演所需的规则。"""
-    view = {k: pol[k] for k in ("max_job_min", "job_limit_exempt_projects", "job_limit_revision", "job_limit_error") if k in pol}
-    sources = [{k: c[k] for k in ("pool", "max_job_min", "job_limit_exempt_projects")}
-               for c in pol.get("claim") or pol.get("job_limit_sources") or () if c.get("max_job_min")]
+    fields = ("max_job_min", "job_limit_exempt_projects", "trial_paused", "trial_serial", "trial_bans", "limit_pool_id")
+    view = {k: pol[k] for k in ("job_limit_revision", "job_limit_error") if k in pol}
+    if active_limit(pol.get("max_job_min")):
+        view.update({k: pol[k] for k in fields if k in pol})
+        if pol.get("pool"):
+            view["limit_pool_id"] = pol["pool"]
+    sources = [{k: c[k] for k in ("pool", *fields) if k in c}
+               for c in pol.get("claim") or pol.get("job_limit_sources") or () if active_limit(c.get("max_job_min"))]
     if sources:
         view["job_limit_sources" if status else "claim"] = sources
     return view
@@ -1991,7 +2107,7 @@ def job_policy(pol, q):
     source = (q or {}).get("shared")
     if source and source != DOMAIN and source != pol.get("pool"):
         for c in pol.get("claim") or pol.get("job_limit_sources") or ():
-            if c.get("pool") == source and c.get("max_job_min"):
+            if c.get("pool") == source:
                 return c
     return pol
 
@@ -2004,15 +2120,38 @@ def run_limits(pol, r, q=None):
     """只在放行时冻结执行池或代领来源池的准入上限。"""
     rule = job_policy(pol, q or r.get("q") or r)
     exempt = r.get("hold") or is_hold(r.get("name")) or limit_exempt(rule, r.get("project"))
-    return {"pool_max_job_min": None if exempt else rule.get("max_job_min")}
+    return {"pool_max_job_min": None if exempt else active_limit(rule.get("max_job_min"))}
+
+
+def excluded_pools(move):
+    return (move["from_pool"], *move.get("previous_pools", ()))
+
+
+def excluded_here(rule, pools):
+    return (rule.get("pool") or rule.get("limit_pool_id")) in pools
+
+
+def trial_banned(rule, r, project):
+    bans = rule.get("trial_bans", {}).get(project)
+    return bans and not r.get("known_short") and any(k and k in bans for k in trial_family(r))
 
 
 def job_block(pol, r, project=None, q=None):
     rule = job_policy(pol, q or r.get("q") or r)
     if pol.get("job_limit_error"):
         return "job_policy"
-    return job_limit_hit(rule.get("max_job_min"), limit_exempt(rule, project or r.get("project")),
-                         r.get("hold") or is_hold(r.get("name")), r.get("admit_min", r.get("est_min")))
+    project = project or r.get("project")
+    limit = active_limit(rule.get("max_job_min"))
+    if not limit or limit_exempt(rule, project) or r.get("hold") or is_hold(r.get("name")):
+        return
+    if excluded_here(rule, r.get("excluded_pools", ())):
+        return "job_too_long"
+    if trial_banned(rule, r, project):
+        return "job_too_long"
+    code = job_limit_hit(limit, False, False, r.get("admit_min", r.get("est_min")))
+    if not code and r.get("known_short") is False and project in rule.get("trial_paused", ()):
+        return CANARY_WAIT
+    return code
 
 
 def joint_spec(h, est=None):
@@ -2033,6 +2172,21 @@ def hint_error(h, joint=False):
     return h.get("gpu_error") or h.get("scratch_error")
 
 
+def _limit_spec(n, h):
+    extra = {}
+    if "known_short" in h:
+        extra["known_short"] = h["known_short"]
+    if h.get("timeout_min"):
+        extra["timeout_min"] = h["timeout_min"]
+    q_meta = h.get("q")
+    if h.get("cmd_sig"):
+        extra["cmd_sig"] = h["cmd_sig"]
+    if q_meta and n in q_meta.get("_moves", {}):
+        move = q_meta["_moves"][n]["row"]["migration"]
+        extra["excluded_pools"] = excluded_pools(move)
+    return extra
+
+
 def job_spec(info, n, h, est, dur, durk=None, cut=None, v_tail=None, c_ref=1.0):
     """构造准入核心 place 认的任务规格 dict（as_job 与推演队列共用，含 dur/durk/cut/util/c_ref/v_tail/deps/gang）。"""
     hold = is_hold(n)
@@ -2040,11 +2194,7 @@ def job_spec(info, n, h, est, dur, durk=None, cut=None, v_tail=None, c_ref=1.0):
         h = normalize_hold(n, h)
     share_gpu = bool(h.get("share_gpu") or h.get("excl") == "none")
     excl = effective_excl(h["ngpu"], h.get("excl"), share_gpu)
-    extra = {}
-    if h.get("known_short"):
-        extra["known_short"] = True
-    if h.get("timeout_min"):
-        extra["timeout_min"] = h["timeout_min"]
+    extra = _limit_spec(n, h)
     q_meta = h.get("q")
     ngpu = h["ngpu"]
     if isinstance(q_meta, dict) and q_meta.get("joint") and not hold:

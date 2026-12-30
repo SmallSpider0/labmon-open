@@ -4376,6 +4376,12 @@ function waitRawWhyText(w, sm) {
   const raw = typeof w?.why === "string" ? w.why.trim() : "";
   if (!raw) return sm?.why || "";
   const code = w?.nofit_reason || w?.state || "";
+  if (langResolved() === "en" && isJobLimitCode(code)) {
+    const zh = i18nDomain("zh-CN", "common");
+    for (const key of ["pool_guard_trial", "pool_guard_requeue", "pool_guard_skipped"]) {
+      if (zh && raw === zh[key] + zh.pool_guard_recovery) return t("common." + key) + t("common.pool_guard_recovery");
+    }
+  }
   if (langResolved() === "en" && code === "per_host") return sm?.why || t("common.ws_why_per_host");
   if (langResolved() === "en" && (code === "scratch" || code === "nofit_scratch")) return sm?.why || raw;
   if (langResolved() === "en" && isJobLimitCode(code) && raw === WAIT_STATE_MAP[code]?.why) return sm?.why || raw;
@@ -4415,6 +4421,8 @@ function jobMigrationBadge(m) {
   const st = m.state === "stopping" ? "stopping" : m.state === "queued" ? "queued" : "";
   if (!st) return "";
   const fromP = typeof m.from_pool === "string" && m.from_pool ? m.from_pool : t("common.pool_guard_migrate_from_any");
+  const {maintenance: maintenanceMove} = m;
+  if (maintenanceMove) return `<span class="badge b-info tag-sm" data-maintenance-move="${st}" ${tip(t("common.pool_guard_requeue") + t("common.pool_guard_recovery"))}>${esc(t("common.pool_guard_maintenance", {from: fromP}))}</span>`;
   const toP = typeof m.target_pool === "string" && m.target_pool ? m.target_pool : t("common.pool_guard_migrate_to_any");
   const num = v => typeof v === "number" && Number.isFinite(v);
   const prog = num(m.step) && num(m.total) && m.total > 0 ? `${m.step}/${m.total}` : "—";
@@ -4435,7 +4443,7 @@ function jobRunGuardBadge(j) {
   const hasEq = typeof lim === "number" && Number.isFinite(lim) && lim > 0 && typeof eqMin === "number" && Number.isFinite(eqMin) && eqMin >= 0;
   if (j?.overrun_triggered) {
     const lbl = hasEq ? t("common.pool_guard_overrun_eq", {used: Math.round(eqMin), limit: lim}) : t("common.pool_guard_overrun");
-    return `<span class="badge b-warn tag-sm num" data-overrun-guard="1" ${tip(t("common.pool_guard_overrun_tip"))}>${esc(lbl)}</span>`;
+    return `<span class="badge b-warn tag-sm num" data-overrun-guard="1" ${tip(t("common.pool_guard_overrun_tip") + t("common.pool_guard_recovery"))}>${esc(lbl)}</span>`;
   }
   if (!hasEq) return "";
   return `<span class="badge b-mute tag-sm num" data-equiv-guard="1">${esc(t("common.pool_guard_equiv", {used: Math.round(eqMin), limit: lim}))}</span>`;

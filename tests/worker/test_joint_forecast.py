@@ -154,8 +154,8 @@ class JointForecastTest(SmallTest):
     def test_move_and_frozen_execution_pool(self):
         q = lane("lane", "p", [dict(task("job_s1"), admit_min=10)], par=2)
         q.update(host_pools={"a": "A", "b": "B"}, moves={"job_s1": {"from_pool": "A"}})
-        for pol in (policy("A"), policy("A", max_job_min=120)):
-            self.assertEqual(self.solve([q], a=ledger(pol))[0][0]["host"], "b")
+        for limit, want in ((None, "a"), (120, "b")):
+            self.assertEqual(self.solve([q], a=ledger(policy("A", max_job_min=limit)))[0][0]["host"], want)
         self.assertIsNone(worker.backlog_next(T, q, view((0, 40)), host="a"))
         q.update(hosts=["a"], moves={}, run=[("p", "job_s0", T + 600)], run_pools={"job_s0": "A"})
         for host in ("draining", "b", "revoked"):
