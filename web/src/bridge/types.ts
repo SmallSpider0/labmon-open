@@ -1,5 +1,6 @@
 import type {
   Language,
+  RecordRow,
   ReportsSummary,
 } from "../../../labmon/types/api.generated";
 import type { RecordsApiClient } from "../api/client";
@@ -76,11 +77,27 @@ export interface ReportMeta {
   readonly tone: string;
 }
 
+export interface OpGroup {
+  readonly start: RecordRow;
+  readonly end: RecordRow | null;
+  readonly rows: RecordRow[];
+}
+
+export type SharedRecGroup =
+  | { readonly op: OpGroup; readonly k?: undefined; readonly rows?: undefined }
+  | { readonly k: string; readonly rows: RecordRow[]; readonly op?: undefined };
+
 export interface OverviewHostBridge {
   readonly t: TranslateFn;
   readonly lang: () => Language;
   readonly nav: (href: string) => void;
+  readonly selecting?: () => boolean;
+  readonly fitPops?: () => void;
   readonly syncTopHeight?: () => void;
+  readonly groupRecords?: (
+    rows: ReadonlyArray<RecordRow>,
+    catOf?: (kind: string) => string,
+  ) => ReadonlyArray<SharedRecGroup>;
   readonly apiClient?: RecordsApiClient;
   readonly iconSvg?: (name: string) => string;
   readonly helpTipHtml?: (key: string) => string;

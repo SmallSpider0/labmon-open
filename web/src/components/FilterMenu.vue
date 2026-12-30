@@ -31,6 +31,7 @@ const props = defineProps<{
   onToggle?: (key: string) => void;
   onClose?: (refocus: boolean) => void;
   onSelect?: (val: string) => void;
+  onFitPops?: () => void;
 }>();
 
 const rootRef = ref<HTMLElement | null>(null);
@@ -112,6 +113,7 @@ watch(
     if (!isOpen) return;
     query.value = "";
     nextTick(() => {
+      props.onFitPops?.();
       const el = showSearch.value
         ? searchRef.value
         : (listRef.value?.querySelector<HTMLButtonElement>(".fm-opt.on:not([disabled])") ?? optBtns()[0]);
@@ -120,6 +122,10 @@ watch(
   },
   { immediate: true },
 );
+
+watch(query, () => {
+  if (props.open) nextTick(() => props.onFitPops?.());
+});
 
 onBeforeUnmount(() => document.removeEventListener("pointerdown", onDocDown, true));
 </script>

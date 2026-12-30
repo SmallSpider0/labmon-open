@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import type { ReportStatus, ReportTriage, ReportsSummary } from "../../../../labmon/types/api.generated";
 import type { RecordsApiClient } from "../../api/client";
 import type { OverviewHostBridge } from "../../bridge/types";
@@ -49,11 +49,16 @@ watch(
       draftIssue.value = props.current?.issue != null ? String(props.current.issue) : "";
       draftNote.value = props.current?.note ?? "";
       errMsg.value = "";
+      nextTick(() => props.bridge.fitPops?.());
     }
     bindDoc(isOpen);
   },
   { immediate: true },
 );
+
+watch(errMsg, () => {
+  if (props.open) nextTick(() => props.bridge.fitPops?.());
+});
 
 onBeforeUnmount(() => bindDoc(false));
 

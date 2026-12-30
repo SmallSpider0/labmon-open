@@ -4327,43 +4327,7 @@ const recNote = (f, n) => { const r = RECS[recQ(f, n)]?.rows; return r?.length ?
 // 连同期间与结束后 5 分钟里这几台的连接、平台类记录合成一条；挨着的同一类、同一台的合成一条（×N）。点 ×N 展开
 const RCAT = {link: "wifi", op: "cloud", config: "gear", lease: "hourglass", keepalive: "shield", disk: "db", sched: "zap", queue: "list", notify: "bell", board: "dash", report: "flag"};
 const REXP = new Set();            // 展开着的合并记录（按其中最新一条的 rowKey）
-const hostsOf = e => e.hosts || (e.host ? [e.host] : []);
-function recGroup(rows) {
-  const ops = [], inOp = new Map(), out = [];
-  for (let i = rows.length - 1; i >= 0; i--) {                       // 从旧到新：开始配上随后的完成或停下
-    const e = rows[i], o = ops.at(-1);
-    if (e.kind === "op_start") ops.push({start: e, end: null, rows: []});
-    else if ((e.kind === "op_done" || e.kind === "op_fail") && o && !o.end) o.end = e;
-  }
-  ops.forEach((o, i) => {
-    const hs = hostsOf(o.start), t1 = o.end ? o.end.t + 300 : ops[i + 1]?.start.t ?? Infinity;
-    for (const e of rows) {
-      const mine = e === o.start || e === o.end || !inOp.has(e) && !e.kind.startsWith("op_") && e.t >= o.start.t && e.t <= t1
-        && (e.kind === "login" ? e.t <= (o.end?.t ?? t1) : ["link", "op"].includes(evk(e.kind)[2]) && hostsOf(e).length && hostsOf(e).every(h => hs.includes(h)));
-      if (mine) { inOp.set(e, o); o.rows.push(e); }
-    }
-  });
-  const waitDay = new Map();                                          // 同日同主机同项目的 wait 允许跨多机交错合并（#939），不打乱高价值事件时序
-  for (const e of rows) {
-    const o = inOp.get(e);
-    if (o) { if (e === (o.end || o.start)) out.push({op: o}); continue; }
-    const isNotify = e.kind === "notify" || e.kind === "session_notify";
-    const dayStr = new Date(e.t * 1000).toDateString();
-    if (e.kind === "wait") {
-      const wk = `wait|${dayStr}|${hostsOf(e).join(",")}|${e.project || ""}`;
-      const prev = waitDay.get(wk);
-      if (prev) { prev.rows.push(e); continue; }
-      const item = {k: wk, rows: [e]};
-      waitDay.set(wk, item);
-      out.push(item);
-      continue;
-    }
-    const p = out.at(-1), k = isNotify ? `notify|${out.length}|${rowKey(e)}` : e.kind === "project_maintenance" && e.operation_id ? `pmaint|${e.operation_id}` : e.report_id ? `${e.kind}|${e.report_id}` : e.kind + "|" + hostsOf(e).join(",");
-    if (!isNotify && p?.k === k && new Date(p.rows[0].t * 1000).toDateString() === dayStr) p.rows.push(e);
-    else out.push({k, rows: [e]});
-  }
-  return out;
-}
+// hostsOf / recGroup 已上收至 overview_js/core.js 作为总览片段与 Vue 记录页唯一实现
 let _REC_IDX = null;
 function _recIdx() {
   const hs = D.hosts || [], fl = D.fleet || null, gen = D.generated;

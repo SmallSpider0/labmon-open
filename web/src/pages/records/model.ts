@@ -1,5 +1,5 @@
 import type { RecordRow, RecordView, RecordsParams } from "../../../../labmon/types/api.generated";
-import type { RecordsFilter, RecordsHostContext, TranslateFn } from "../../bridge/types";
+import type { OpGroup, RecordsFilter, RecordsHostContext, SharedRecGroup, TranslateFn } from "../../bridge/types";
 
 export const LOG_LIMIT = 200;
 export const LOG_CATS_TTL_MS = 60000;
@@ -191,111 +191,33 @@ export function mergeRows(
   return out;
 }
 
-export interface OpGroup {
-  readonly start: RecordRow;
-  end: RecordRow | null;
-  readonly rows: RecordRow[];
-}
-
 export type GroupedRecord =
   | { readonly type: "op"; readonly key: string; readonly op: OpGroup }
   | { readonly type: "rows"; readonly key: string; readonly rows: RecordRow[] };
 
-export function groupRecords(
-  rows: ReadonlyArray<RecordRow>,
-  catOf: (kind: string) => string,
-): GroupedRecord[] {
-  const ops: OpGroup[] = [];
-  const inOp = new Map<RecordRow, OpGroup>();
-  const out: GroupedRecord[] = [];
+export interface RenderRecordItem {
+  /** 独立组唯一且稳定的渲染标识，避免与聚合匹配键 key 混淆。 */
+  readonly rk: string;
+  readonly item: GroupedRecord;
+}
 
-  for (let i = rows.length - 1; i >= 0; i--) {
-    const e = rows[i];
-    if (!e) continue;
-    const last = ops[ops.length - 1];
-    if (e.kind === "op_start") {
-      ops.push({ start: e, end: null, rows: [] });
-    } else if ((e.kind === "op_done" || e.kind === "op_fail") && last && !last.end) {
-      last.end = e;
+export function toRenderGroups(items: ReadonlyArray<SharedRecGroup>): RenderRecordItem[] {
+  const seen = new Map<string, number>();
+  const uniq = (base: string): string => {
+    const n = seen.get(base) ?? 0;
+    seen.set(base, n + 1);
+    return n ? `${base}#${n}` : base;
+  };
+  return items.map((raw) => {
+    if (raw.op) {
+      const base = `op:${rowKey(raw.op.end || raw.op.start)}`;
+      return { rk: uniq(base), item: { type: "op", key: base, op: raw.op } };
     }
-  }
-
-  ops.forEach((op, idx) => {
-    const hs = hostsOf(op.start);
-    const nextOp = ops[idx + 1];
-    const t1 = op.end ? op.end.t + 300 : nextOp ? nextOp.start.t : Number.POSITIVE_INFINITY;
-    for (const e of rows) {
-      const eHosts = hostsOf(e);
-      const mine =
-        e === op.start ||
-        e === op.end ||
-        (!inOp.has(e) &&
-          !e.kind.startsWith("op_") &&
-          e.t >= op.start.t &&
-          e.t <= t1 &&
-          (e.kind === "login"
-            ? e.t <= (op.end?.t ?? t1)
-            : ["link", "op"].includes(catOf(e.kind)) && eHosts.length > 0 && eHosts.every((h) => hs.includes(h))));
-      if (mine) {
-        inOp.set(e, op);
-        op.rows.push(e);
-      }
-    }
+    const first = raw.rows[0];
+    const opId = first && first.kind === "project_maintenance" ? strField(first as Readonly<Record<string, unknown>>, "operation_id") : "";
+    const base = first ? (opId ? `pm:${opId}` : `r:${rowKey(first)}`) : `g:${raw.k}`;
+    return { rk: uniq(base), item: { type: "rows", key: raw.k, rows: raw.rows } };
   });
-
-  const waitDay = new Map<string, { readonly type: "rows"; readonly key: string; readonly rows: RecordRow[] }>();
-  for (const e of rows) {
-    const op = inOp.get(e);
-    if (op) {
-      const anchor = op.end || op.start;
-      if (e === anchor) {
-        out.push({ type: "op", key: rowKey(anchor), op });
-      }
-      continue;
-    }
-    const isNotify = e.kind === "notify" || e.kind === "session_notify";
-    const dayStr = new Date(e.t * 1000).toDateString();
-    if (e.kind === "wait") {
-      const wk = `wait|${dayStr}|${hostsOf(e).join(",")}|${e.project || ""}`;
-      const prev = waitDay.get(wk);
-      if (prev) {
-        prev.rows.push(e);
-        continue;
-      }
-      const item: { readonly type: "rows"; readonly key: string; readonly rows: RecordRow[] } = {
-        type: "rows",
-        key: wk,
-        rows: [e],
-      };
-      waitDay.set(wk, item);
-      out.push(item);
-      continue;
-    }
-    const raw = e as Readonly<Record<string, unknown>>;
-    const opId = strField(raw, "operation_id");
-    const rid = strField(raw, "report_id");
-    const key = isNotify
-      ? `notify|${out.length}|${rowKey(e)}`
-      : e.kind === "project_maintenance" && opId
-        ? `pmaint|${opId}`
-        : rid
-          ? `${e.kind}|${rid}`
-          : `${e.kind}|${hostsOf(e).join(",")}`;
-    const prev = out[out.length - 1];
-    if (
-      !isNotify &&
-      prev &&
-      prev.type === "rows" &&
-      prev.key === key &&
-      prev.rows[0] &&
-      new Date(prev.rows[0].t * 1000).toDateString() === dayStr
-    ) {
-      prev.rows.push(e);
-    } else {
-      out.push({ type: "rows", key, rows: [e] });
-    }
-  }
-  return out;
 }
 
 export interface DayGroup {

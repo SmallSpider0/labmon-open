@@ -113,7 +113,7 @@ const kidRows = computed(() =>
 );
 
 function onAct(ev: Event): void {
-  if (href.value && !(ev.target as HTMLElement | null)?.closest?.("button, a, input, .popw")) b.nav(href.value);
+  if (href.value && !(ev.target as HTMLElement | null)?.closest?.("button, a, input, .popw") && !b.selecting?.()) b.nav(href.value);
 }
 </script>
 

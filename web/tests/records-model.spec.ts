@@ -5,7 +5,6 @@ import {
   LOG_CATS_TTL_MS,
   buildLogHref,
   effView,
-  groupRecords,
   isPendingFilter,
   isReportView,
   mergeRows,
@@ -13,8 +12,12 @@ import {
   rowKey,
   splitNotifyDetail,
   tabFilter,
+  toRenderGroups,
 } from "../src/pages/records/model";
 import { createRecordsStore } from "../src/pages/records/store";
+import { loadCoreRecGroup } from "./helpers/recGroup";
+
+const groupRecords = loadCoreRecGroup();
 
 const NOW = 1_760_000_000;
 
@@ -96,9 +99,9 @@ describe("records model", () => {
       () => "queue",
     );
     expect(waitGrp.length).toBe(3);
-    expect(waitGrp[0]?.type === "rows" ? waitGrp[0].rows.length : 0).toBe(2);
-    expect(waitGrp[1]?.type === "rows" ? waitGrp[1].rows.length : 0).toBe(1);
-    expect(waitGrp[2]?.type === "rows" ? waitGrp[2].rows[0]?.kind : "").toBe("dep");
+    expect(waitGrp[0]?.rows?.length ?? 0).toBe(2);
+    expect(waitGrp[1]?.rows?.length ?? 0).toBe(1);
+    expect(waitGrp[2]?.rows?.[0]?.kind ?? "").toBe("dep");
 
     // 平台操作配对合成
     const opGrp = groupRecords(
@@ -110,8 +113,26 @@ describe("records model", () => {
       (k) => (k === "login" ? "link" : "op"),
     );
     expect(opGrp.length).toBe(1);
-    expect(opGrp[0]?.type).toBe("op");
-    expect(opGrp[0]?.type === "op" ? opGrp[0].op.rows.length : 0).toBe(3);
+    expect(opGrp[0]?.op?.rows.length ?? 0).toBe(3);
+
+    // 独立组（A、B、A、C ↔ B、A、C、A）聚合键 k 可重复，但渲染 rk 必须唯一且稳定
+    const rA1: RecordRow = { t: noon - 10, kind: "host_down", host: "srv-a", msg: "drop-1" };
+    const rB1: RecordRow = { t: noon - 20, kind: "dep", host: "srv-b", msg: "dep-b" };
+    const rA2: RecordRow = { t: noon - 30, kind: "host_down", host: "srv-a", msg: "drop-2" };
+    const rC1: RecordRow = { t: noon - 40, kind: "dep", host: "srv-c", msg: "dep-c" };
+    const rg1 = toRenderGroups(groupRecords([rA1, rB1, rA2, rC1], () => "link"));
+    const rg2 = toRenderGroups(groupRecords([rB1, rA1, rC1, rA2], () => "link"));
+    expect(rg1.map((x) => x.item.key)).toEqual(["host_down|srv-a", "dep|srv-b", "host_down|srv-a", "dep|srv-c"]);
+    expect(new Set(rg1.map((x) => x.rk)).size).toBe(4);
+    expect(new Set(rg2.map((x) => x.rk)).size).toBe(4);
+    expect([...rg1.map((x) => x.rk)].sort()).toEqual([...rg2.map((x) => x.rk)].sort());
+
+    // 即使两组锚点 rowKey 完全相同，toRenderGroups 仍通过后缀保证唯一
+    const dup = toRenderGroups([
+      { k: "host_down|srv-a", rows: [rA1] },
+      { k: "host_down|srv-a", rows: [rA1] },
+    ]);
+    expect(new Set(dup.map((x) => x.rk)).size).toBe(2);
 
     // report_triage 与原报告相邻不误合并；不同 operation_id 的代操作不合并；notify 不合并
     const mixed = groupRecords(

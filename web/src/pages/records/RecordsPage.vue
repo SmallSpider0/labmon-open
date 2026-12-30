@@ -14,11 +14,12 @@ import {
   effView,
   filterKeyOf,
   groupByDay,
-  groupRecords,
   isPendingFilter,
   isReportView,
   normalizeFilterPatch,
+  rowKey,
   tabFilter,
+  toRenderGroups,
 } from "./model";
 import { createRecordsStore } from "./store";
 
@@ -188,7 +189,11 @@ const dayBlocks = computed(() => {
       key: blk.key,
       count: blk.rows.length,
       title: (d.toDateString() === new Date().toDateString() ? t("member.home_today_prefix") : "") + t("member.home_weekday_fmt", { md: mdTs(blk.firstTs), w: t(`member.home_weekday_${d.getDay()}`) }),
-      groups: groupRecords(blk.rows, catOf),
+      groups: toRenderGroups(
+        props.bridge.groupRecords
+          ? props.bridge.groupRecords(blk.rows, catOf)
+          : blk.rows.map((e) => ({ k: rowKey(e), rows: [e] })),
+      ),
     };
   });
 });
@@ -339,6 +344,7 @@ onBeforeUnmount(() => { if (qTimer) clearTimeout(qTimer); store.dispose(); });
           :on-toggle="(k) => { openTriageRid = ''; openMenuKey = openMenuKey === k ? '' : k; }"
           :on-close="menuClose"
           :on-select="m.s"
+          :on-fit-pops="bridge.fitPops"
         />
         <span class="sp" />
         <span class="sm mut nw"><template v-if="totalCountText != null">{{ lm("total_cnt", { n: totalCountText }) }}</template><span v-if="logKeepHelpHtml" v-html="logKeepHelpHtml" /></span>
@@ -366,7 +372,7 @@ onBeforeUnmount(() => { if (qTimer) clearTimeout(qTimer); store.dispose(); });
           <section v-for="blk in dayBlocks" :key="blk.key" class="lgblk" :data-mk="`d:${blk.key}`">
             <div class="lgday"><b>{{ blk.title }}</b><span class="sm mut">{{ lm("day_cnt", { n: blk.count }) }}</span></div>
             <div class="rl">
-              <RecordRow v-for="item in blk.groups" :key="item.key" :item="item" :show-host="!filter.host" :lang="lang" :context="context" :bridge="bridge" :client="client" :expanded-keys="expandedKeys" :open-triage-rid="openTriageRid" :on-expand="(k) => expandedKeys.has(k) ? expandedKeys.delete(k) : expandedKeys.add(k)" :on-host="(hid) => applyPatch({ host: hid })" :on-to="(acc) => applyPatch({ view: '', cat: 'notify', to: acc, host: '', who: '' })" :on-triage="(rid) => { openMenuKey = ''; openTriageRid = rid && openTriageRid !== rid ? rid : ''; }" :on-saved="onTriageSaved" />
+              <RecordRow v-for="entry in blk.groups" :key="entry.rk" :item="entry.item" :show-host="!filter.host" :lang="lang" :context="context" :bridge="bridge" :client="client" :expanded-keys="expandedKeys" :open-triage-rid="openTriageRid" :on-expand="(k) => expandedKeys.has(k) ? expandedKeys.delete(k) : expandedKeys.add(k)" :on-host="(hid) => applyPatch({ host: hid })" :on-to="(acc) => applyPatch({ view: '', cat: 'notify', to: acc, host: '', who: '' })" :on-triage="(rid) => { openMenuKey = ''; openTriageRid = rid && openTriageRid !== rid ? rid : ''; }" :on-saved="onTriageSaved" />
             </div>
           </section>
         </div>

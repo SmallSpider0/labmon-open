@@ -2,7 +2,7 @@
   "entries": {
     "v2-log": {
       "file": "v2-log.js",
-      "sha256": "62ffe3ed2867df29f3f909b3ec69da43ef2998daf8145a5ca49a5857eb4b312c"
+      "sha256": "4dfd6c4fa3f10a6dbe66080f7274195f9d870506a8b4768a43054e309dfa1a78"
     }
   },
   "format": "iife",

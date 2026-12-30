@@ -3,6 +3,49 @@ const logHref = f => { const q = new URLSearchParams(Object.entries(f || {}).fil
 const rowKey = e => e.nid
   ? `${e.t}|${e.kind}|${e.nid}`
   : `${e.t}|${e.kind}|${e.host || ""}|${e.to || ""}|${e.category || ""}|${e.result || ""}|${e.code || ""}|${e.msg}|${e.detail || ""}|${e.reason || e.error || ""}`;
+/** @param {any} e @returns {string[]} */
+const hostsOf = e => (Array.isArray(e?.hosts) && e.hosts.length ? e.hosts.filter(Boolean) : e?.host ? [e.host] : []);
+// 一串记录的分组唯一实现（总览片段与 Vue 记录页经桥接共用）：
+// 一次平台操作（开始到完成或停下）连同期间与结束后 5 分钟里这几台的连接/平台类记录合成一条；
+// 同日同主机同项目的 wait 允许跨多机交错合并（#939）；挨着且同日同类的普通记录合成一条（×N），notify/pmaint/report 各自隔离。
+/** @param {any[]} rows @param {(kind: string) => string} [catOf] @param {(row: any) => string} [keyOf] @returns {any[]} */
+function recGroup(rows, catOf = k => evk(k)[2], keyOf = rowKey) {
+  const ops = [], inOp = new Map(), out = [];
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const e = rows[i], o = ops.at(-1);
+    if (e.kind === "op_start") ops.push({start: e, end: null, rows: []});
+    else if ((e.kind === "op_done" || e.kind === "op_fail") && o && !o.end) o.end = e;
+  }
+  ops.forEach((o, i) => {
+    const hs = hostsOf(o.start), t1 = o.end ? o.end.t + 300 : ops[i + 1]?.start.t ?? Infinity;
+    for (const e of rows) {
+      const ehs = hostsOf(e);
+      const mine = e === o.start || e === o.end || !inOp.has(e) && !e.kind.startsWith("op_") && e.t >= o.start.t && e.t <= t1
+        && (e.kind === "login" ? e.t <= (o.end?.t ?? t1) : ["link", "op"].includes(catOf(e.kind)) && ehs.length && ehs.every(h => hs.includes(h)));
+      if (mine) { inOp.set(e, o); o.rows.push(e); }
+    }
+  });
+  const waitDay = new Map();
+  for (const e of rows) {
+    const o = inOp.get(e);
+    if (o) { if (e === (o.end || o.start)) out.push({op: o}); continue; }
+    const isNotify = e.kind === "notify" || e.kind === "session_notify";
+    const dayStr = new Date(e.t * 1000).toDateString();
+    if (e.kind === "wait") {
+      const wk = `wait|${dayStr}|${hostsOf(e).join(",")}|${e.project || ""}`;
+      const prev = waitDay.get(wk);
+      if (prev) { prev.rows.push(e); continue; }
+      const item = {k: wk, rows: [e]};
+      waitDay.set(wk, item);
+      out.push(item);
+      continue;
+    }
+    const p = out.at(-1), k = isNotify ? `notify|${out.length}|${keyOf(e)}` : e.kind === "project_maintenance" && e.operation_id ? `pmaint|${e.operation_id}` : e.report_id ? `${e.kind}|${e.report_id}` : e.kind + "|" + hostsOf(e).join(",");
+    if (!isNotify && p?.k === k && new Date(p.rows[0].t * 1000).toDateString() === dayStr) p.rows.push(e);
+    else out.push({k, rows: [e]});
+  }
+  return out;
+}
 const LANOFF = () => D.lan?.ok === false;          // 本机不在内网（看板连不上平台与任何一台服务器）
 const canUseFullScope = () => !!(LIVE && ME?.admin);
 let VIEW_SCOPE = "default";                        // 管理员两层只读排障范围（仅 "default" | "all"；普通用户始终 "default"）

@@ -7,6 +7,9 @@ import type { Language, RecordRow, RecordsResp, ReportTriageResp } from "../../l
 import { createRecordsApiClient } from "../src/api/client";
 import type { OverviewHostBridge, RecordsFilter, RecordsHostContext } from "../src/bridge/types";
 import RecordsPage from "../src/pages/records/RecordsPage.vue";
+import { loadCoreRecGroup } from "./helpers/recGroup";
+
+const coreGroupRecords = loadCoreRecGroup();
 
 const REPO_ROOT = path.resolve(__dirname, "../..");
 const NOW = Math.floor(new Date(2026, 5, 10, 12, 0, 0).getTime() / 1000);
@@ -85,6 +88,8 @@ function makeBridge(
   navSpy = vi.fn(),
   patchSummary = vi.fn(),
   onUnauthorized = vi.fn(),
+  selectingSpy = vi.fn(() => false),
+  fitPopsSpy = vi.fn(),
 ): OverviewHostBridge {
   const t = makeT(lang);
   const statuses: ReadonlyArray<readonly [string, string, string]> = [
@@ -102,7 +107,10 @@ function makeBridge(
     t,
     lang: () => lang,
     nav: navSpy,
+    selecting: selectingSpy,
+    fitPops: fitPopsSpy,
     syncTopHeight: vi.fn(),
+    groupRecords: coreGroupRecords,
     apiClient: createRecordsApiClient({ fetch: fetchFn, onUnauthorized }),
     iconSvg: () => "<svg></svg>",
     helpTipHtml: (k) => `<button data-htip="${k}">?</button>`,
@@ -191,6 +199,8 @@ function mountPage(opts: {
   navSpy?: ReturnType<typeof vi.fn>;
   patchSummary?: ReturnType<typeof vi.fn>;
   onUnauthorized?: ReturnType<typeof vi.fn>;
+  selectingSpy?: ReturnType<typeof vi.fn>;
+  fitPopsSpy?: ReturnType<typeof vi.fn>;
 }) {
   const lang = opts.lang ?? "zh-CN";
   const rows = opts.rows ?? [];
@@ -205,7 +215,9 @@ function mountPage(opts: {
     return mkJson(resp);
   });
   const navSpy = opts.navSpy ?? vi.fn();
-  const bridge = makeBridge(lang, fetchFn, navSpy, opts.patchSummary, opts.onUnauthorized);
+  const selectingSpy = opts.selectingSpy ?? vi.fn(() => false);
+  const fitPopsSpy = opts.fitPopsSpy ?? vi.fn();
+  const bridge = makeBridge(lang, fetchFn, navSpy, opts.patchSummary, opts.onUnauthorized, selectingSpy, fitPopsSpy);
   const w = mount(RecordsPage, {
     attachTo: document.body,
     props: {
@@ -215,7 +227,7 @@ function mountPage(opts: {
       bridge,
     },
   });
-  return { w, navSpy, bridge };
+  return { w, navSpy, selectingSpy, fitPopsSpy, bridge };
 }
 
 function assertClean(html: string): void {
@@ -550,5 +562,78 @@ describe("RecordsPage migrated ledger cases", () => {
     await flushPromises();
     expect(w3.find('[data-fmenu="lg:who"]').exists()).toBe(true);
     w3.unmount();
+  });
+
+  it("独立组重排（A、B、A、C → B、A、C、A）无重复或错位记录", async () => {
+    const rA1: RecordRow = { t: NOW - 10, kind: "host_down", host: "srv-a", msg: "drop-A1" };
+    const rB1: RecordRow = { t: NOW - 20, kind: "dep", host: "srv-b", msg: "dep-B1" };
+    const rA2: RecordRow = { t: NOW - 30, kind: "host_down", host: "srv-a", msg: "drop-A2" };
+    const rC1: RecordRow = { t: NOW - 40, kind: "dep", host: "srv-c", msg: "dep-C1" };
+    let seq = [rA1, rB1, rA2, rC1];
+    const fetchFn: typeof fetch = async (url) => {
+      if (String(url).includes("cats_only=1")) {
+        return mkJson({ view: "key", cats: { link: 2, queue: 2 }, views: { key: 4, all: 4 } });
+      }
+      return mkJson({ view: "key", rows: seq, more: false, cats: null, views: null } satisfies RecordsResp);
+    };
+    const { w } = mountPage({ fetchFn, filter: {} });
+    await flushPromises();
+    expect(w.findAll(".rr").map((x) => x.text())).toHaveLength(4);
+    expect(w.findAll(".rr").map((x) => x.text()).some((x) => x.includes("drop-A1"))).toBe(true);
+    expect(w.findAll(".rr").map((x) => x.text()).some((x) => x.includes("drop-A2"))).toBe(true);
+
+    seq = [
+      { t: NOW - 5, kind: "dep", host: "srv-b", msg: "dep-B0" },
+      rA1,
+      { t: NOW - 25, kind: "dep", host: "srv-c", msg: "dep-C2" },
+      rA2,
+    ];
+    await w.setProps({ filter: { q: "reordered" } });
+    await flushPromises();
+    const texts = w.findAll(".rr").map((x) => x.text());
+    expect(texts).toHaveLength(4);
+    expect(texts[0]).toContain("dep-B0");
+    expect(texts[1]).toContain("drop-A1");
+    expect(texts[2]).toContain("dep-C2");
+    expect(texts[3]).toContain("drop-A2");
+    w.unmount();
+  });
+
+  it("拖选文字时点击记录行不误导航；打开报告处置弹窗与筛选菜单后触发 fitPops", async () => {
+    let isSelecting = true;
+    const selectingSpy = vi.fn(() => isSelecting);
+    const fitPopsSpy = vi.fn();
+    const navSpy = vi.fn();
+    const rows: RecordRow[] = [
+      { t: NOW - 10, kind: "host_down", host: "srv-a", msg: "srv-a 掉线" },
+      { t: NOW - 20, kind: "report", report_id: "R-fit-1", reporter: "amy", report_kind: "bug", msg: "界面错位" },
+    ];
+    const { w } = mountPage({ rows, navSpy, selectingSpy, fitPopsSpy });
+    await flushPromises();
+
+    // 有选区时点击行不导航，清空选区后正常打开详情抽屉
+    await w.find(".rr").trigger("click");
+    expect(selectingSpy).toHaveBeenCalled();
+    expect(navSpy).not.toHaveBeenCalled();
+    isSelecting = false;
+    await w.find(".rr").trigger("click");
+    expect(navSpy).toHaveBeenCalledWith("#/host-drw/srv-a");
+
+    // 打开报告处置弹窗后 DOM 提交触发 fitPops，校验错误出现后再次触发 fitPops
+    fitPopsSpy.mockClear();
+    await w.find('[data-rtriage="open"][data-rid="R-fit-1"]').trigger("click");
+    await nextTick();
+    expect(fitPopsSpy).toHaveBeenCalledTimes(1);
+    await w.find('[data-pop-field="issue"]').setValue("0");
+    await w.find('[data-rtriage="save"][data-rid="R-fit-1"]').trigger("click");
+    await nextTick();
+    expect(fitPopsSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+
+    // 打开筛选菜单后触发 fitPops
+    fitPopsSpy.mockClear();
+    await w.find('[data-fmenu="lg:cat"]').trigger("click");
+    await nextTick();
+    expect(fitPopsSpy).toHaveBeenCalledTimes(1);
+    w.unmount();
   });
 });

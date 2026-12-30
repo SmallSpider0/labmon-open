@@ -73,6 +73,7 @@ describe("FilterMenu", () => {
     const onSelect = vi.fn();
     const onClose = vi.fn();
     const onToggle = vi.fn();
+    const onFitPops = vi.fn();
     const w = mount(FilterMenu, {
       attachTo: document.body,
       props: {
@@ -86,13 +87,17 @@ describe("FilterMenu", () => {
         onSelect,
         onClose,
         onToggle,
+        onFitPops,
       },
     });
     await nextTick();
+    expect(onFitPops).toHaveBeenCalledTimes(1);
     const trig = w.find("#fm-lg_host").element as HTMLButtonElement;
     const panel = w.find("#fm-lg_host-panel");
     const search = w.find(".fm-q");
     await search.setValue("node-2");
+    await nextTick();
+    expect(onFitPops.mock.calls.length).toBeGreaterThanOrEqual(2);
     await search.trigger("keydown", { key: "Enter" });
     expect(onSelect).toHaveBeenCalledWith("opt-2");
     expect(onClose).toHaveBeenCalledWith(true);
