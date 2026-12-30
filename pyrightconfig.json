@@ -22,6 +22,7 @@
     "labmon/worker/forecast/pool/dispatch.py",
     "labmon/worker/forecast/pool/peer.py",
     "labmon/worker/forecast/pool/placement.py",
+    "labmon/worker/forecast/process.py",
     "labmon/worker/forecast/protocol.py",
     "labmon/worker/forecast/rate.py",
     "labmon/worker/forecast/result.py",

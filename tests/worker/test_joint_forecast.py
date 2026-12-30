@@ -282,7 +282,7 @@ class JointPolicyTest(UnitBase, MediumTest):
         for leader in "ab":
             w = self.hosts.worker(leader)
             for h in "ab":
-                sts[h]["shared_lists"] = [dict(pool=h.upper(), next=T if h == leader else T + 3600)]
+                sts[h]["info"] = dict(cpu_quota=16 if h == leader else 8)
             fc, _, comps = worker.comp_fc(sts)
             self.assertEqual(comps, [(["A", "B"], ["a", "aid", "b"])])
             self.assertEqual(set(fc.values()), {leader})

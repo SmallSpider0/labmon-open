@@ -6,11 +6,12 @@ from itertools import groupby
 from operator import itemgetter
 from typing import Callable
 from .. import common as _C, plan_view as _PV
+from .process import FORECAST_PROCESS, ForecastProcess, _context
 from .protocol import Budget, FrozenIR
 from .solvers import solve_selected
 from .base import _ForecastTimeout, _forecast_start
 from .collect import _Collect
-from .input import _ForecastBackoff, _same_events, build_forecast_input
+from .input import _FrozenDict, _ForecastBackoff, _same_events, build_forecast_input
 from .keys import _plan_changes
 from .result import solve_forecast
 
@@ -125,12 +126,40 @@ def _empty_partial(w, result, key):
     return bool(valid) and _same_events(key, w.plan_key)
 
 
+def _regresses(w, fc, result, stats):
+    """刷新时保留已发布的精度，换主后必须由新主接管。"""
+    old, meta = w.plan_meta or {}, result["plan_meta"]
+    if fc.key == w.plan_key and meta["exact_until"] < old.get("exact_until", 0):
+        return True
+    if not stats["partial"] or old.get("planner_host") != meta["planner_host"]:
+        return False
+    if "policy" in fc.key and fc.key["policy"] != w.plan_key.get("policy"):
+        return False
+    if old.get("aggregate_complete") and not meta["aggregate_complete"]:
+        return True
+    return "aggregate" in w.plan and not result["plan"].get("aggregate")
+
+
 class ForecastRuntime:
     """主循环独占发布权。整版换引用，命中和超时沿用上一版的占用差分。"""
     def __init__(self):
+        self.process = None
         self.reset()
 
+    def start(self, procs):
+        if FORECAST_PROCESS and self.process is None:
+            self.process = ForecastProcess(procs)
+
+    def close(self):
+        if self.process:
+            self.process.close()
+            self.process = None
+        self.pending = None
+        self.accepted = 0
+        self.status_frame = None
+
     def reset(self):
+        self.close()
         self.published = _initial()
 
     @property
@@ -150,6 +179,8 @@ class ForecastRuntime:
         try:
             fc = build_forecast_input(w, queues, reqs, limits, now, pol, samples=samples, marks=marks)
             marks["solve"] = _time.monotonic()
+            if self.process and self._dispatch(w, fc, marks, samples):
+                return
             if fc.reuse:
                 result = solve_forecast(fc, marks)
             else:
@@ -166,18 +197,71 @@ class ForecastRuntime:
         except _ForecastBackoff:
             aborted = False
         except _ForecastTimeout:
+            self._cancel()
             samples = {}
             aborted = True
         else:
             aborted = False
         finally:
             _forecast_start.reset(token)
+        self._publish(w, fc, pol, now, marks, result, aborted, old)
+        vars(w).update(samples)
+
+    def _cancel(self):
+        if self.process and self.pending:
+            self.process.submit(None)
+            self.pending = None
+
+    def _dispatch(self, w, fc, marks, samples):
+        proc = self.process
+        assert proc is not None
+        vars(w).update(samples)
+        if fc.reuse:
+            if self.pending and self.pending[2] != self.accepted:
+                self._cancel()
+            return self.poll(w)
+        prior = self.pending and self.pending[0]
+        if prior and prior.key == fc.key and fc.as_of - prior.as_of < _C.FORECAST_EVERY:
+            self.poll(w)
+            return True
+        marks.pop("retry_key", None)
+        self.pending = (_context(fc), marks, proc.submit(fc))
+        return True
+
+    def poll(self, w):
+        if not self.process or not self.pending:
+            return False
+        fc, marks, serial = self.pending
+        finished = self.process.request is None
+        frame = self.process.poll()
+        if not frame:
+            if finished:
+                self.pending = None
+            return False
+        seq, _, result, stats = frame
+        if seq != serial or _regresses(w, fc, result, stats) or _empty_partial(w, result, fc.key):
+            return False
+        result.update(plan_key=_FrozenDict(fc.key, **result["plan_key"]), _plan_anchors=fc.next_anchors)
+        self.accepted = serial
+        # 子进程单调时钟的原点可以不同。把各阶段耗时平移回采集端。
+        offset = marks["solve"] - stats.pop("start")
+        for name in ("eta_hi", "par_hints", "done"):
+            if name in stats:
+                stats[name] += offset
+        timing = dict(marks, **stats)
+        self._publish(w, fc, fc.policy, fc.as_of, timing, result, False, w.plan_key)
+        if stats["final"]:
+            self.pending = None
+        return True
+
+    def _publish(self, w, fc, pol, now, marks, result, aborted, old):
         last = w.forecast_diag or {}
         occ, marks["drift"] = self._changes(w, result, pol, aborted, last)
         marks["end"] = _time.monotonic()
         diag, retry = w._diagnose(fc, marks, aborted, result, now, old, last)
+        if "refinement" in marks:
+            diag["refinement"] = marks["refinement"]
         self.publish(result, diag, occ, retry)
-        vars(w).update(samples)
 
     def _changes(self, w, result, pol, aborted, last):
         occ = self.occ
@@ -217,25 +301,21 @@ def _reason(marks, old, key, periodic):
     if marks.get("empty_partial"):
         return "empty_partial"
     if marks.get("backoff"):
-        reason = "backoff"
-    elif old is None:
-        reason = "cold"
-    elif marks.get("soft"):
-        reason = "soft_throttled"
-    elif periodic:
-        reason = "periodic"
-    else:
-        reason = "hit" if old is key else "changed"
-    return reason
+        return "backoff"
+    if old is None:
+        return "cold"
+    if marks.get("soft"):
+        return "soft_throttled"
+    if periodic:
+        return "periodic"
+    return "hit" if old is key else "changed"
 
 
 def _forecast_diag(old, key, plan, now, marks, aborted, result, host, versions, jobs):
     age = now - plan["t"] if plan["t"] else None
     periodic = marks.get("periodic", False)
     reason = _reason(marks, old, key, periodic)
-    stats = marks.get("drift")
-    if stats is None:
-        stats = _plan_drift(plan, result["plan"], host)
+    stats = marks.get("drift") or _plan_drift(plan, result["plan"], host)
     diag = dict(stats, reason=reason, periodic=periodic, prev_age_s=None if age is None else round(age, 3),
                 changed=[] if old is None or old is key else _plan_changes(old, key),
                 peer_version=max(versions, default=None),
@@ -245,17 +325,17 @@ def _forecast_diag(old, key, plan, now, marks, aborted, result, host, versions, 
     diag.update(pass_started=marks["passes"], partial=bool(result and marks.get("partial")),
                 abort_phase=marks.get("phase", "input") if aborted else None)
     end = marks["end"]
-    for phase, following in (("main", "eta_hi"), ("eta_hi", "par_hints"), ("par_hints", "done")):
-        diag[phase + "_ms"] = round(1000 * (marks.get(following, end) - marks.get(phase, end)), 3)
     main = marks.get("main", end)
     sample = marks.get("sample", main)
-    diag["collect_ms"] = round(1000 * (sample - marks["start"]), 3)
-    diag["key_ms"] = round(1000 * (main - sample), 3)
-    diag["expand_ms"] = round(1000 * (marks.get("solve", end) - main), 3) if "main" in marks else 0
-    diag["next_ms"] = round(1000 * marks.get("next_s", 0), 3)
-    diag["tail_ms"] = round(1000 * marks.get("tail_s", 0), 3)
-    diag["publish_ms"] = round(1000 * (end - marks.get("done", end)), 3)
-    diag["elapsed_ms"] = round(1000 * (end - marks["start"]), 3)
+    for name, duration in (
+        ("collect", sample - marks["start"]), ("key", main - sample),
+        ("expand", marks.get("solve", end) - main if "main" in marks else 0),
+        ("tail", marks.get("tail_s", 0)), ("next", marks.get("next_s", 0)), ("publish", end - marks.get("done", end)),
+        ("elapsed", end - marks["start"]),
+    ):
+        diag[name + "_ms"] = round(1000 * duration, 3)
+    for name, following in (("main", "eta_hi"), ("eta_hi", "par_hints"), ("par_hints", "done")):
+        diag[name + "_ms"] = round(1000 * (marks.get(following, end) - marks.get(name, end)), 3)
     return diag
 
 

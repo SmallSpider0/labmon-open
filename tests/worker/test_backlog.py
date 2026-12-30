@@ -601,7 +601,7 @@ class BacklogSchedTest(UnitBase, SmallTest):
         self.assertEqual(k(row("x", 60, deps=["a"], durk=len)), k(row("y", 60)))        # 身份、依赖与开跑后的时长函数不进键
 
     def test_pool_cands(self):
-        # 积压推演机按池选（#671 PR2）：候选是读这个池全部项目的（池内成员），取它在本池各条清单（不算收尾的）里最早的 next、有没有一条报 fc；
+        # 积压推演机按池选（#671 PR2）：候选是读这个池全部项目的（池内成员）。
         # 借来只领个别项目的不当候选（它读不到别的项目的清单，推不了整个池）；成员都不在时退回领着这个池的任一台
         caps = ["shq1", "shq2"]
         sl = lambda *xs: [dict(zip(("pool", "next", "fc", "drain"), x)) for x in xs]
@@ -609,20 +609,20 @@ class BacklogSchedTest(UnitBase, SmallTest):
                "m2": {"shared_pools": ["p"], "shared_scope": {"p": None}, "caps": caps, "shared_lists": sl(("p", None, True, False), ("p", T, False, True))},
                "b": {"shared_pools": ["p"], "shared_scope": {"p": ["pa"]}, "caps": caps, "shared_lists": sl(("p", T, False, False))},
                "old": {"shared_pools": ["p"], "shared_scope": {"p": None}, "caps": [], "shared_lists": sl(("p", T, False, False))}}
-        self.assertEqual(self.m.pool_cands(sts, "p"), {"m1": (T + 30, False), "m2": (None, True)})
-        self.assertEqual(self.m.pool_cands({h: sts[h] for h in ("b", "old")}, "p"), {"b": (T, False)})
+        self.assertEqual(self.m.pool_cands(sts, "p"), {h: sts[h] for h in ("m1", "m2")})
+        self.assertEqual(self.m.pool_cands({h: sts[h] for h in ("b", "old")}, "p"), {"b": sts["b"]})
         self.assertTrue(self.m.consumes(sts["b"], "p", "pa") and not self.m.consumes(sts["b"], "p", whole=True))
 
     def test_domain_backlog_host_per_project(self):
-        # 域（#671 B4）的积压推演机按 (域, 项目) 各选一台（backlog_group）：候选是领域里这个项目的各台，只看这个项目那几条的 next 与 fc；
+        # 域（#671 B4）的积压推演机按 (域, 项目) 各选一台（backlog_group）：候选是领域里这个项目的各台。
         # 池仍按池选一台（键就是池 id）
         caps = ["shq1", "shq2", "dom1"]
         sl = lambda *xs: [dict(zip(("pool", "project", "next", "fc"), x)) for x in xs]
         sts = {"a": {"shared_pools": ["domain"], "shared_scope": {"domain": ["pa", "pb"]}, "caps": caps,
                      "shared_lists": sl(("domain", "pa", T + 60, False), ("domain", "pb", T, True))},
                "b": {"shared_pools": ["domain"], "shared_scope": {"domain": ["pa"]}, "caps": caps, "shared_lists": sl(("domain", "pa", T + 30, False))}}
-        self.assertEqual(self.m.pool_cands(sts, "domain", "pa"), {"a": (T + 60, False), "b": (T + 30, False)})
-        self.assertEqual(self.m.pool_cands(sts, "domain", "pb"), {"a": (T, True)})
+        self.assertEqual(self.m.pool_cands(sts, "domain", "pa"), sts)
+        self.assertEqual(self.m.pool_cands(sts, "domain", "pb"), {"a": sts["a"]})
         self.assertEqual((self.m.backlog_group("domain", "pa"), self.m.backlog_group("a100", "pa")), ("domain/pa", "a100"))
 
     def test_no_views(self):
@@ -3090,8 +3090,8 @@ class EtaP2bUnifiedHeapAndComponentsTest(UnitBase, MediumTest):
         self.assertIsNone(ln_sh["stuck"])
         self.assertGreater(ln_sh.get("eta_hi", 0), ln_sh["jobs"][-1]["t1"])
 
-    def test_p2b_comp_fc_overlap_disjoint_and_hysteresis(self):
-        # 机制二选主 comp_fc：不重叠退化原行为；有重叠 Tier 1 交集合选 1 台；交集为空 Tier 2 合选 1 台 + 滞回
+    def test_p2b_comp_fc_overlap_disjoint_and_capacity(self):
+        # 机制二选主 comp_fc：不重叠退化原行为；有重叠 Tier 1 交集合选 1 台；交集为空 Tier 2 合选算力最强的一台
         caps = list(self.m.CAPS)
         mk = lambda sp, sc, sl=(): {"caps": caps, "shared_pools": list(sp), "shared_scope": sc, "shared_lists": list(sl)}
         # 1) 不重叠两池：各独立选主
@@ -3102,7 +3102,7 @@ class EtaP2bUnifiedHeapAndComponentsTest(UnitBase, MediumTest):
             "h4": mk(["b"], {"b": None}, [{"pool": "b", "project": "p2", "next": 90, "fc": False}]),
         }
         fc_d, _, comps_d = self.m.comp_fc(sts_d)
-        self.assertEqual((fc_d["a"], fc_d["b"], len(comps_d)), ("h2", "h3", 2))
+        self.assertEqual((fc_d["a"], fc_d["b"], len(comps_d)), ("h1", "h3", 2))
         # 2) 链式重叠（h2 同属 a 与 b）：合为单分量，Tier 1 选交集唯一主机 h2
         sts_o = {
             "h1": mk(["a"], {"a": None}, [{"pool": "a", "project": "p1", "next": 10, "fc": False}]),
@@ -3111,16 +3111,17 @@ class EtaP2bUnifiedHeapAndComponentsTest(UnitBase, MediumTest):
         }
         fc_o, _, comps_o = self.m.comp_fc(sts_o)
         self.assertEqual((fc_o["a"], fc_o["b"], len(comps_o)), ("h2", "h2", 1))
-        # 3) 交集为空（h2 只是借用机，pool_cands 各自仅选 whole 成员 h1/h3）：Tier 2 选并集最快者，且守滞回
+        # 3) 交集为空（h2 只是借用机，pool_cands 各自仅选 whole 成员 h1/h3）：Tier 2 按并集算力选主
         sts_t2 = {
             "h1": mk(["a"], {"a": None}, [{"pool": "a", "project": "p1", "next": 100, "fc": False}]),
             "h2": mk(["a", "b"], {"a": ["p1"], "b": ["p2"]}, [{"pool": "a", "project": "p1", "next": 50, "fc": False}, {"pool": "b", "project": "p2", "next": 50, "fc": False}]),
             "h3": mk(["b"], {"b": None}, [{"pool": "b", "project": "p2", "next": 120, "fc": True}]),
         }
-        fc_t2, _, _ = self.m.comp_fc(sts_t2, hyst=60)
-        self.assertEqual((fc_t2["a"], fc_t2["b"]), ("h3", "h3"))  # 120 - 100 < 60 -> 滞回稳住 h3
-        fc_t2_sw, _, _ = self.m.comp_fc(sts_t2, hyst=10)
-        self.assertEqual((fc_t2_sw["a"], fc_t2_sw["b"]), ("h1", "h1"))  # 120 - 100 >= 10 -> 切到更快 h1
+        sts_t2["h3"]["info"] = {"nproc": 8}
+        for delay in (1, 36000):
+            sts_t2["h3"]["shared_lists"][0]["next"] = delay
+            fc_t2, _, _ = self.m.comp_fc(sts_t2)
+            self.assertEqual((fc_t2["a"], fc_t2["b"]), ("h3", "h3"))
 
     def test_p2b_multihost_domain_pool_component_joint_forecast_and_collect(self):
         # 多主机集成（无冒号路径 pool + domain，原生 Windows/Linux 全跑）：重叠分量零重复预约 + 跨池 proxy collect 消费 + 零误归属
@@ -3128,6 +3129,7 @@ class EtaP2bUnifiedHeapAndComponentsTest(UnitBase, MediumTest):
         now = T
         hs = Hosts(self.d)
         self.addCleanup(hs.close)
+        hs.freeze(now)
         ws = {h: hs.worker(h) for h in ("h1", "h2", "h3")}
         claims = {"h1": [{"pool": "pool", "projects": None}], "h2": [{"pool": "pool", "projects": None}, {"pool": "domain", "projects": ["pb"]}],
                   "h3": [{"pool": "domain", "projects": ["pb"]}]}
@@ -3150,15 +3152,12 @@ class EtaP2bUnifiedHeapAndComponentsTest(UnitBase, MediumTest):
             ws[h].shv = self.m.shared_room(self.m.sim_snapshot(ws[h].snapshot({}, now=now), None), [], now, nrun=0)
         st_snap = {h: {"t": now, "caps": list(self.m.CAPS), "shared_pools": ws[h].shared_pools(ws[h].policy()),
                        "shared_scope": ws[h].shared_scope(ws[h].policy()), "shared_lists": [dict(v, root=(qa if k == qa["key"] else qb)["root"], jobs=(qa if k == qa["key"] else qb)["jobs"]) for k, v in ws[h].shq.items()],
-                       "shared_room": ws[h].shv} for h in ws}
+                       "shared_room": ws[h].shv, "info": ws[h].info, "fc_since": ws[h]._fc_since(now, ws[h].shared_scope(), {})} for h in ws}
         ws["h2"].peer_st = {h: st_snap[h] for h in ("h1", "h3")}
         self.assertEqual(ws["h2"].pool_fc([qa, qb], ws["h2"].policy()), {"pool": "h2", "domain/pb": "h2"})
-        # 2) 代理场景：令 h1 任分量主推演机（h2 仅作 pool 借用方不入 whole 且 h2/h3 较慢），h1 代理推演 domain/pb，collect._shared_view 正确消费且零误归属
+        # 2) 代理场景：令 h1 任分量主推演机（h2 仅作 pool 借用方不入 whole 且 h1 的有效核数最多），h1 代理推演 domain/pb，collect._shared_view 正确消费且零误归属
         st_snap["h2"]["shared_scope"] = {"pool": ["pa"], "domain": ["pb"]}
-        for x in st_snap["h2"]["shared_lists"]:
-            x.update(next=int(now + 600), fc=False)
-        ws["h1"].shq[qa["key"]].update(next=int(now), fc=True)
-        st_snap["h3"]["shared_lists"][0].update(next=int(now + 600), fc=False)
+        ws["h1"].info["cpu_quota"] = 32
         ws["h1"].peer_st = {"h2": st_snap["h2"], "h3": st_snap["h3"]}
         ws["h1"].qlists[qa["key"]] = ((1, 1, 1), [(n, hs.m.hints(c)) for n, c in self.m.queue.list_jobs(qa)])
         ws["h1"].durs[qa["key"]] = {n: {"min": 30.0, "cut": 36.0, "src": "清单估时", "cut_src": "30 × 1.2"} for n in ("a1", "a2")}

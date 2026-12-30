@@ -1207,7 +1207,7 @@ class SharedBacklogTest(UnitBase, LargeTest):
         return [e for e in rows if kind is None or e.get("kind") == kind]
 
     def both(self):
-        """o 先认领 j1、j2（全池 par=2 已满），再互相读一轮对方上一轮报的“下一行最早何时能起”。"""
+        """o 先认领 j1、j2（全池 par=2 已满），再互读心跳和规划结果。"""
         so = self.tick(self.o)
         self.assertEqual(sorted(j["name"] for j in self.o.running.values()), ["j1", "j2"])
         for _ in range(2):
@@ -1222,7 +1222,7 @@ class SharedBacklogTest(UnitBase, LargeTest):
         st, so = self.both()
         S = {"t": st, "o": so}
         fc = [h for h, x in S.items() if x["shared_lists"][0]["fc"]]
-        self.assertEqual(len(fc), 1)                                                 # 只有一台推积压（同时刻按主机 id：o）
+        self.assertEqual(len(fc), 1)                                                 # 同一分量只由一台推积压
         self.assertTrue(all(x["shared_lists"][0]["next"] for x in S.values()))
         F, N = S[fc[0]], S["t" if fc == ["o"] else "o"]
         self.assertEqual(sorted(n for n, j in self.plan_rows(F).items() if not j.get("run")), ["j3", "j4", "j5"])   # 积压只在推演机的推演里
@@ -1418,16 +1418,105 @@ class SharedBacklogTest(UnitBase, LargeTest):
         self.assertIn("par=2", out.getvalue())
         self.assertEqual([(h, x.get("shared")) for h, x, _ in self.m.known_lists(self.w.p)], [("pool:a100", "a100")])
 
-    def test_backlog_host_choice_and_hysteresis(self):
+    def test_backlog_host_capacity_and_ties(self):
         bh = self.m.backlog_host
-        self.assertIsNone(bh({}, 600))
-        self.assertEqual(bh({"a": (100, False), "b": (50, False)}, 600), "b")       # 最早能起的
-        self.assertEqual(bh({"a": (100, False), "b": (100, False)}, 600), "a")      # 同时刻按主机 id
-        self.assertEqual(bh({"a": (100, True), "b": (50, False)}, 600), "a")        # 现任只晚不到 10 分钟：不换（滞回）
-        self.assertEqual(bh({"a": (1000, True), "b": (50, False)}, 600), "b")       # 晚过滞回：换
-        self.assertEqual(bh({"a": (100, True), "b": (100, True)}, 600), "a")        # 短暂两台都说自己推：收敛到一台
-        self.assertEqual(bh({"a": (None, True), "b": (50, False)}, 600), "b")       # 现任推不出何时能起：换
-        self.assertEqual(bh({"a": (None, False), "b": (None, False)}, 600), "a")    # 都说不出：按主机 id 定一台，免得没人推
+        self.assertIsNone(bh({}))
+        a = dict(nproc=144, cpu_quota=34, mem=dict(limit=512))
+        b = dict(nproc=144, cpu_quota=68)
+        cands = {"b": dict(info=b), "a": dict(info=a)}
+        self.assertEqual(bh(cands), "b")
+        a["cpu_quota"] = 68
+        self.assertEqual(bh(cands), "a")
+        b["mem"] = dict(limit=768)
+        self.assertEqual(bh(cands), "b")
+        b["mem"]["limit"] = 512
+        self.assertEqual(bh(cands), "a")
+        b.update(cpu_quota=None, nproc=72)
+        self.assertEqual(bh(cands), "b")
+        self.assertEqual(bh({"b": {}, "a": dict(info=dict(mem=None))}), "a")
+
+    def test_planner_heartbeat_roundtrip(self):
+        now = self.hosts.freeze()
+        a, b = self.w, self.o
+        self.tick(a)
+        self.tick(b)
+        a.info = dict(a.info, nproc=144, cpu_quota=68)
+        b.info = dict(b.info, nproc=144, cpu_quota=34)
+        pol = a.policy()
+
+        def status(w):
+            w.write_status([], [], {}, pol, {}, self.hosts.now())
+            return json.loads(Path(w.p.status).read_text())
+
+        for _ in range(3):
+            self.hosts.advance(100)
+            states = {w.host: status(w) for w in (b, a)}
+        self.assertEqual(states[a.host]["fc_since"], {"a100": now})
+        self.assertEqual(self.m.comp_fc(states)[0]["a100"], a.host)
+        a.ovr = [dict(kind="drain", target="maint-test")]
+        states[a.host] = status(a)
+        self.assertEqual(states[a.host]["fc_since"], {})
+        self.assertEqual(self.m.comp_fc(states)[0]["a100"], b.host)
+        a.ovr = []
+        states[a.host] = status(a)
+        self.assertEqual(states[a.host]["fc_since"], {"a100": now + 300})
+        self.assertEqual(self.m.comp_fc(states)[0]["a100"], b.host)
+
+    def test_planner_simultaneous_recovery_and_legacy(self):
+        bh = self.m.backlog_host
+        a = dict(info=dict(cpu_quota=68), t=410, fc_since={"p": 400})
+        b = dict(info=dict(cpu_quota=34), t=410, fc_since={"p": 380})
+        cands = {"a": a, "b": b}
+        self.assertEqual(bh(cands, {"p"}), "b")
+        b["fc_since"]["p"] = 400
+        self.assertEqual(bh(cands, {"p"}), "a")
+        b.pop("fc_since")
+        self.assertEqual(bh(cands, {"p"}), "a")
+        a["t"] = 700
+        a["fc_since"]["joint/x"] = 700
+        b["fc_since"] = {"p": 100}
+        self.assertEqual(bh(cands, {"p", "joint/x"}), "a")
+
+    def test_planner_health_and_recovery(self):
+        a, b = self.w, self.o
+        a.info, b.info = dict(cpu_quota=68), dict(cpu_quota=34)
+        pol = a.policy()
+        now = 10000
+        def heartbeat(w, t):
+            scope = w.shared_scope(pol)
+            since = w._fc_since(t, scope, {})
+            w._fc_heartbeat = t, since
+            peer = b if w is a else a
+            peer.peer_st[w.host] = dict(t=t, info=w.info, caps=self.m.CAPS, shared_pools=list(scope),
+                                        shared_scope=scope, fc_since=since, overrides=w.ovr)
+
+        def leader(t, expected):
+            for w in (a, b):
+                self.assertEqual(w._comp_fc_info([], pol, t)[0]["a100"], expected.host)
+
+        heartbeat(a, now)
+        heartbeat(b, now)
+        leader(now, a)
+        for sec in range(60, 361, 60):
+            heartbeat(b, now + sec)
+        self.assertEqual(b._comp_fc_info([], pol, now + 360)[0]["a100"], b.host)
+        for sec in (360, 480, 600, 659, 660):
+            heartbeat(a, now + sec)
+            heartbeat(b, now + sec)
+            leader(now + sec, b if sec < 660 else a)
+        a.ovr = [dict(kind="drain", target="maint-test")]
+        heartbeat(a, now + 661)
+        leader(now + 661, b)
+        a.ovr = []
+        heartbeat(a, now + 662)
+        leader(now + 662, b)
+        b.peer_st.pop(a.host)
+        self.assertEqual(b._comp_fc_info([], pol, now + 663)[0]["a100"], b.host)
+        heartbeat(a, now + 664)
+        b.peer_st[a.host].update(shared_scope={}, fc_since={})
+        self.assertEqual(b._comp_fc_info([], pol, now + 664)[0]["a100"], b.host)
+        a.gone.add(b.host)
+        self.assertEqual(a._comp_fc_info([], pol, now + 664)[0]["a100"], a.host)
 
     def test_frozen_claim_still_counts_for_deps(self):
         # o 认领着 j1 后失联（状态没有、看板没说归还）：那一行冻结，t 的 todo 照样列着它（frozen），j2 的 after=j1 按还会跑等，不报找不到

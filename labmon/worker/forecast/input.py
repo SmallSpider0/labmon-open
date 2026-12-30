@@ -10,7 +10,7 @@ from ..plan_view import backlog_group
 from .base import _call_durk, _check_budget, _prev_place
 from .keys import FORECAST_SOFT_MIN_S, _forecast_plan_key, _hard_part, _input_counts, _needs_scratch, _pending_fit, _pending_specs
 from .room import _UNSET, peer_room
-from .snapshot import _build_ext_reg
+from .snapshot import _build_ext_reg, _room_count
 
 
 def _same_events(key, previous):
@@ -145,7 +145,7 @@ def _missing_files(worker, wait, queues, speers):
     return {k: tuple(sorted(v)) for k, v in missing.items()}
 
 
-def _claim_samples(worker, queues, claims, speers, now, ends, blocked):
+def _claim_samples(worker, queues, claims, speers, now, ends, blocked, previous, anchors):
     """用同一份认领核对运行身份、依赖结束和告警宽限。握手不重置计时。"""
     index, matches, syncing, seen = {}, {}, set(), set()
     for q in queues:
@@ -156,6 +156,11 @@ def _claim_samples(worker, queues, claims, speers, now, ends, blocked):
                 continue
             st = worker.peer_st.get(host) or {}
             job, end = worker._claim_job(q, c, st, index)
+            if job and type(end) in (int, float):
+                # 认领按发布计划读结束，可能与房间的自然结束不同。超时依赖保留原类型。
+                row = dict(job, key=("claim", k), t1=end)
+                _anchor_ends(host, row, row, previous, anchors, now)
+                end = row["t1"]
             matches[k, name] = job, end
             pair = q["project"], name
             # 显式依赖只带项目和任务名。不同清单同名时，不能据其中一次认领暂缓整条依赖。
@@ -198,7 +203,7 @@ def _claim_input(q, bindings):
 def _forecast_samples(worker, queues, wait, now, pol):
     """采集主机门控、共享清单与份额。每份认领同时用于比较和排除已认领行。"""
     running = worker.running
-    fchs, all_grp, comps = worker._comp_fc_info(queues, pol)
+    fchs, all_grp, comps = worker._comp_fc_info(queues, pol, now)
     groups, members = next(((gs, hs) for gs, hs in comps if worker.host in hs), ([], [worker.host]))
     planner = fchs.get(groups[0]) if groups else worker.host
     proxy_qs = worker._proxy_shared_queues(queues, fchs, all_grp, pol)
@@ -300,11 +305,19 @@ def _readonly(*args, **kwargs):
 # 保留协议的 dict/list 类型判断和 JSON 编码。只冻结投影后的输入，共用的清单行只复制一次。
 class _FrozenDict(dict):
     __slots__ = ()
+
+    def __reduce__(self):
+        return type(self), (dict(self),)
+
     __setitem__ = __delitem__ = __ior__ = clear = pop = popitem = setdefault = update = _readonly
 
 
 class _FrozenList(list):
     __slots__ = ()
+
+    def __reduce__(self):
+        return type(self), (list(self),)
+
     __setitem__ = __delitem__ = __iadd__ = __imul__ = append = clear = extend = insert = pop = remove = reverse = sort = _readonly
 
 
@@ -428,15 +441,16 @@ class ForecastInput:
     published_at: float
     peer_versions: tuple
     expand: InitVar[Callable]
+    decoded: InitVar[Optional[dict]] = None  # 只在本轮构造比较键时复用锚定后的行，不随快照发布。
     key: dict = dc_field(init=False)
     next_anchors: dict = dc_field(init=False)
     reuse: str = dc_field(init=False)
     sim_base: dict = dc_field(init=False, default_factory=_FrozenDict)
     views: dict = dc_field(init=False, default_factory=_FrozenDict)
 
-    def __post_init__(self, expand):
+    def __post_init__(self, expand, decoded):
         # 先比较本轮必采字段。仅重算时展开清单、历史曲线和旧位置，采集器不留在快照里。
-        key, anchors = _forecast_plan_key(self)
+        key, anchors = _forecast_plan_key(self, decoded=decoded)
         reuse = ""
         if not self.fresh:
             if key == self.previous:
@@ -452,7 +466,7 @@ class ForecastInput:
             pending = _pending_specs(self)
             # 清单变动已触发重算，首个声明加入或最后一个移除时同步切换容量锚点。
             if _needs_scratch(self, pending) != anchors["needs_scratch"]:
-                updated, anchors = _forecast_plan_key(self, pending)
+                updated, anchors = _forecast_plan_key(self, pending, decoded)
                 key.update(updated)
             else:
                 _pending_fit(self, key, anchors, pending)
@@ -535,6 +549,60 @@ def _pool_policy(key):
         return hosts, {p: row[0] for p, row in ledgers.items()}
 
 
+def _anchor_ends(host, job, clock, previous, anchors, now):
+    """只稳定同一次运行的自然结束。截止截断、占位和未知结束不能借旧释放时刻。"""
+    end = job["t1"]
+    if job.get("hold") or end is None or end <= now or clock.get("natural_t1", end) != end or job.get("t0") is None:
+        return
+    key = (host, job.get("key"), job.get("project"), job["name"], job["t0"], tuple(_P.run_identity(job).items()))
+    old = previous.get(key)
+    cutoff = clock.get("timeout_at")
+    if old is not None and (not cutoff or max(old, end) < cutoff) and abs(end - old) < min(150, .05 * (end - now)):
+        end = job["t1"] = old
+        if "natural_t1" in clock:
+            clock["natural_t1"] = old
+    anchors[key] = end
+
+
+def _anchor_room(host, room, running, previous, anchors, now, decoded=None):
+    """只投影在跑前缀。房间行号会随完工移动，按原机开跑时刻找回尝试号。"""
+    if not room or not _room_count(room, "nrun"):
+        return room
+    live = {(j.get("project"), j.get("name"), j.get("t0")): j for j in running}
+    rows: list = list(room.get("jobs") or ())
+    clocks = dict(room.get("run_clocks") or {})
+    for i, job in _P.decode_room_jobs(rows, room["nrun"], decoded):
+        k = str(i)
+        project = (room.get("proj") or {}).get(k)
+        if not project or job["t0"] is None:
+            continue
+        actual = live.get((project, job["name"], job["t0"]), {})
+        job.update(project=project, key=(room.get("run_lanes") or {}).get(k), **_P.run_identity(actual))
+        end = job["t1"]
+        clock = dict(clocks.get(k) or {})
+        _anchor_ends(host, job, clock, previous, anchors, now)
+        if job["t1"] != end:
+            rows[i] = _P.encode_room_job(job)
+            if clock:
+                clocks[k] = clock
+    return dict(room, jobs=rows, **({"run_clocks": clocks} if clocks else {}))
+
+
+def _sample_peers(w, ctx, previous, anchored, now):
+    peers = {h: dict({k: st[k] for k in ("pool_holds", "disk_gate", "gate", "overrides", "t", "job_limit_revision", "job_limit_error") if k in st},
+                     shared_room=peer_room(st)) for h, st in w.peer_st.items()}
+    epoch = (getattr(w, "plan_meta", None) or {}).get("planner_epoch", getattr(w, "_prev_plan_epoch", 0))
+    decoded: dict = {h: {} for h in set(ctx["members"]).union(*ctx["speers"].values()) if h != w.host}
+    for h in decoded:
+        peers[h]["shared_room"] = _anchor_room(h, peers[h]["shared_room"], w.peer_st[h].get("running") or (),
+                                                previous, anchored, now, decoded[h])
+        meta = w.peer_st[h].get("plan_meta") or {}
+        peers[h]["version"] = meta.get("plan_version")
+        if type(meta.get("planner_epoch")) is int:
+            epoch = max(epoch, meta["planner_epoch"])
+    return peers, epoch, decoded
+
+
 def build_forecast_input(worker, queues, reqs, limits, now, pol, *, samples=None, marks=None):
     """采集时隔离增量缓存，成功后由 forecast 与计划一起发布。"""
     w = copy(worker)
@@ -547,35 +615,29 @@ def build_forecast_input(worker, queues, reqs, limits, now, pol, *, samples=None
     wait = [r for r in reqs if r["key"] not in w.running]
     events, ctx, shared, share = _forecast_samples(w, queues, wait, now, pol)
     base = w.snapshot(limits, gp=w.gp, now=now)
+    previous, anchored = (w._plan_anchors or {}).get("eta", {}), {}
+    for job in base["jobs"]:
+        _anchor_ends(w.host, job, job, previous, anchored, now)
     base["pol"] = _P.limit_view(pol)
     base["par_t"] = {k: w.par_t[k] for k in ctx["lvl"] if k in w.par_t and w.par_t[k] + _C.PAR_STEP_S > now}
-    events["par_step"] = tuple(sorted(base["par_t"].items()))
     requests = tuple(w.as_job(r, now) for r in sorted(wait, key=lambda x: x["key"]) if r.get("est"))
     resume = _P.renew_resume(w.ovr, pol.get("renew_window"))
     reg = _build_ext_reg(base, now, ctx["ext_prof"], g_whole=bool(ctx["g_whole"]), cut=w.cutoff(),
                          keep=w.keep(), other=w.other, owner_extra=ctx["g_gpus"])
-    peers = {h: dict({k: st[k] for k in ("pool_holds", "disk_gate", "gate", "overrides", "t", "job_limit_revision", "job_limit_error") if k in st},
-                     shared_room=peer_room(st)) for h, st in w.peer_st.items()}
-    epoch = (getattr(w, "plan_meta", None) or {}).get("planner_epoch", getattr(w, "_prev_plan_epoch", 0))
-    for h in set(ctx["members"]).union(*ctx["speers"].values()):
-        if h != w.host:
-            meta = w.peer_st[h].get("plan_meta") or {}
-            peers[h]["version"] = meta.get("plan_version")
-            if type(meta.get("planner_epoch")) is int:
-                epoch = max(epoch, meta["planner_epoch"])
+    peers, epoch, decoded = _sample_peers(w, ctx, previous, anchored, now)
     caps = w._forecast_card_caps(base, ctx["cards"], ctx["shut"], ctx["throttled"], ctx["stale_cap_cards"], now)
     # 满载标记仅供共享房间编码。本机模拟由 caps 控制宽限期。
     peers[w.host] = dict(base, epoch=epoch, model=w.model(), room_full=w.ufull, pool_holds=w.pool_holds,
                          reg=reg, caps=caps, spare=w.spare_cards(ctx["cards"], now))
     ends = w.dep_base_ends()
-    matches, syncing = _claim_samples(w, ctx["shared_queues"], ctx["claims"], ctx["speers"], now, ends, dd)
+    matches, syncing = _claim_samples(w, ctx["shared_queues"], ctx["claims"], ctx["speers"], now, ends, dd, previous, anchored)
     ctx.update(matches=matches, syncing=syncing)
     deps = dict(ends=ends, claim_ends={k: end for k, (job, end) in matches.items() if job}, syncing=syncing,
                 index=w.dep_idx, dead=w.dead, blocked=dd,
                 stale=frozenset(getattr(w, "dep_board_stale", None) or ()),
                 running={(k, j["name"]): _DP.dep_keys(j) for k, j in w.running.items()},
                 lanes=getattr(w, "dep_lanes", None) or w.peer_todo)
-    models = dict(key=w.durs_key, eta=(w.eta, w.eta_prog, w.eta_verified, w.eta_t))
+    models = dict(key=w.durs_key, eta=(w.eta, w.eta_prog, w.eta_verified, w.eta_t), anchored=anchored)
     # 单元申请不在清单的 durs_key 里。截止下界单独变化时，等卡后的放行时刻也要重算。
     deadline = w.cutoff()
     rows = tuple(dict({k: r[k] for k in ("key", "name", "project", "held", "wait_pool", "dur", "est", "dep", "ngpu", "scratch", "scratch_error", "excl", "share_gpu", "tag")
@@ -607,7 +669,7 @@ def build_forecast_input(worker, queues, reqs, limits, now, pol, *, samples=None
     frozen = _freeze(data, {})
     if marks is not None:
         marks["sample"] = _time.monotonic()
-    fc = ForecastInput(expand=expand, **frozen)
+    fc = ForecastInput(expand=expand, decoded=decoded, **frozen)
     if samples is not None:
         samples.update({k: v for k, v in vars(w).items() if v is not original.get(k, _UNSET)})
     return fc

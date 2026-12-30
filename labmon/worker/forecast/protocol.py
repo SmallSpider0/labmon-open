@@ -1,6 +1,6 @@
 """求解器只借用冻结输入，独占每遍工作区，结果整版交给发布者。"""
 from dataclasses import dataclass, field
-from typing import Any, FrozenSet, Protocol, Tuple
+from typing import Any, Callable, FrozenSet, Optional, Protocol, Tuple
 from .. import common as _C
 from .input import ForecastInput
 
@@ -17,6 +17,7 @@ class Budget:
     hard_s: float = field(default_factory=lambda: _C.FORECAST_BUDGET_S)
     marks: dict = field(default_factory=dict)
     near_s: float = 0
+    cancelled: Optional[Callable[[], bool]] = None
 
 
 @dataclass(frozen=True)

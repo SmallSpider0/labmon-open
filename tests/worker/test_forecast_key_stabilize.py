@@ -38,7 +38,7 @@ class ForecastKeyStabilizeTest(UnitBase, SmallTest):
 
     def test_eta_mtime_unrelated_and_jitter_hit_cache_but_large_shift_recomputes(self):
         # 锚点设在 300s 桶边界附近（+149s mod 300），验证 ±120s 跨边界横跳也命中死区
-        base_eta = (int(self.now) // 300 + 6) * 300 + 149
+        base_eta = (int(self.now) // 300 + 12) * 300 + 149
         self._write_eta(self.now, {"pa|j1": base_eta, "other|x": self.now + 900}, prog=["pa|j1"])
         self.w.forecast([], [], {}, self.now, self.pol)
         t0, k0 = self.w.plan["t"], self.w.plan_key
@@ -59,7 +59,7 @@ class ForecastKeyStabilizeTest(UnitBase, SmallTest):
         self.assertNotEqual(self.w.plan_key, k0)
 
     def test_eta_flags_validity_overdue_delete_and_interval_refresh(self):
-        base_eta = self.now + 1800
+        base_eta = self.now + 3600
         self._write_eta(self.now, {"pa|j1": base_eta}, prog=[])
         self.w.forecast([], [], {}, self.now, self.pol)
         t0 = self.w.plan["t"]
@@ -98,6 +98,84 @@ class ForecastKeyStabilizeTest(UnitBase, SmallTest):
         self.w.forecast([], [], {}, self.now + 210, self.pol)
         self.assertEqual(self.w.plan["t"], self.now + 200)
         self.assertNotEqual(t0, self.w.plan["t"])
+
+    def test_release_anchor_reaches_input_key_and_reaps(self):
+        fc, w = self.m.forecast, self.w
+        end = self.now + 4000
+
+        def update(offset, target):
+            now = self.now + offset
+            self._write_eta(now, {"pa|j1": target}, prog=["pa|j1"], bump_mtime=offset)
+            w.forecast([], [], {}, now, self.pol)
+            return w.plan_key["eta"][0][-1]
+
+        self.assertEqual(update(0, end), end)
+        plan = w.plan
+        self.assertEqual(update(61, end + 149), end)
+        self.assertIs(w.plan, plan)
+        self.assertEqual(w.forecast_diag["reason"], "hit")
+        projected = fc.build_forecast_input(w, [], [], {"tags": {"demo": 2}}, self.now + 62, self.pol)
+        self.assertEqual(projected.sim_base["jobs"][0]["t1"], end)
+        self.assertEqual(w.snapshot({}, now=self.now + 62)["jobs"][0]["t1"], end + 149)
+        self.assertEqual(update(63, end + 150), end + 150)
+        self.assertEqual(update(64, self.now + 1015), self.now + 1015)
+        self.assertEqual(update(65, self.now + 1065), self.now + 1065)  # 50 / 1000 恰好 5%
+        self.assertEqual(update(66, self.now + 1114), self.now + 1065)
+        w.running["run:j1"]["t0"] += 1
+        self.assertEqual(update(67, self.now + 1114), self.now + 1114)
+        self.assertEqual(len(w._plan_anchors["eta"]), 1)
+        w.running.clear()
+        w.forecast([], [], {}, self.now + 68, self.pol)
+        self.assertEqual(w._plan_anchors["eta"], {})
+
+    def test_peer_release_anchor_follows_attempt_not_room_index(self):
+        from labmon.worker.forecast.input import _anchor_room
+        job = dict(project="p", name="task", attempt="one", t0=50)
+        row = [50, 4000, "task", [0], [10], 0, 1, 1, None, None, 0, 0]
+        room = dict(nrun=1, jobs=[row], proj={"0": "p"}, run_clocks={"0": dict(natural_t1=4000)})
+        previous = {}
+        _anchor_room("a", room, [job], {}, previous, 100)
+        room.update(nrun=2, jobs=[[], [50, 4100, *row[2:]], row], proj={"1": "p"},
+                    run_clocks={"1": dict(natural_t1=4100, timeout_at=5000)})
+        def sample(host="a"):
+            return _anchor_room(host, room, [job], previous, {}, 130)
+
+        projected = sample()
+        self.assertEqual(projected["jobs"][1][1], 4000)
+        self.assertEqual(projected["run_clocks"]["1"], dict(natural_t1=4000, timeout_at=5000))
+        self.assertEqual(room["jobs"][1][1], 4100)
+        self.assertEqual(room["run_clocks"]["1"]["natural_t1"], 4100)
+        self.assertEqual(sample("b")["jobs"][1][1], 4100)
+        job["attempt"] = "two"
+        self.assertEqual(sample()["jobs"][1][1], 4100)
+        job["attempt"] = "one"
+        room["nrun"] = 1
+        self.assertEqual(sample()["jobs"][1][1], 4100)
+
+    def test_claim_end_uses_attempt_and_preserves_timeout(self):
+        from labmon.worker import deps
+        from labmon.worker.forecast.input import _claim_samples
+
+        w, now = self.w, self.now
+        q = dict(project="p", key="lane")
+        job = dict(project="p", name="task", t0=now - 60, attempt="one")
+        end = now + 4000
+        previous = {}
+
+        def collect(value):
+            anchors, ends = {}, {}
+            claim = ("task", None, job["t0"], "peer", job["attempt"])
+            with patch.object(w, "_claim_job", return_value=(job, value)):
+                matches, _ = _claim_samples(w, [q], {"lane": [claim]}, {}, now, ends, {}, previous, anchors)
+            previous.update(anchors)
+            self.assertEqual(ends["p", "task"], matches["lane", "task"][1])
+            return ends["p", "task"]
+
+        self.assertEqual(collect(end), end)
+        self.assertEqual(collect(end + 120), end)
+        self.assertIsInstance(collect(deps.TimeoutEnd(end + 90)), deps.TimeoutEnd)
+        job["attempt"] = "two"
+        self.assertEqual(collect(end + 110), end + 110)
 
     def test_durs_key_run_tot_deadband(self):
         base_dk = ((1, 1, 1, 1), "A100", (), 1, ((("pa", "j"), (("j1", 30, "A100"),)),), (), ())

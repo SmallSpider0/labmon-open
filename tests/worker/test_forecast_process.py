@@ -1,0 +1,325 @@
+"""真实 spawn、管道生命周期和冻结输入的分段发布。"""
+import json
+import multiprocessing as mp
+import os
+import pickle
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from unittest import skipUnless
+from unittest.mock import patch
+
+from labmon import worker, workerctl
+from labmon.worker.forecast import process, runtime
+from tests.fixtures import worker_env
+from tests.sizes import LargeTest, MediumTest
+from tests.worker.helpers import gpu_info, wait_until
+from tests.worker.test_forecast_hybrid import lane, workload
+from tools import forecast_bench as bench
+
+
+class RefinementTest(MediumTest):
+    def test_complete_anchored_prefix(self):
+        source = workload([lane("p", 620)], [lane("q", 320)])
+        frames = list(process._frames(source, lambda: False))
+        self.assertGreaterEqual(len(frames), 3)
+        first, last = frames[0][1], frames[-1][1]
+        self.assertTrue(first["starts"])
+        projects = first["plan"]["aggregate"]["projects"]
+        self.assertEqual(set(projects), {"p", "q"})
+        self.assertTrue(all(r["eta"] > source.as_of for r in projects.values()))
+        for (i, a, _), (j, b, _) in zip(frames, frames[1:]):
+            self.assertLess(i, j)
+            for field in ("exact_until", "planner_epoch"):
+                self.assertLess(a["plan_meta"][field], b["plan_meta"][field])
+            self.assertNotEqual(a["plan_meta"]["plan_version"], b["plan_meta"]["plan_version"])
+            self.assertTrue(a["starts"].items() <= b["starts"].items())
+            self.assertTrue(process._extends(process._anchors(a), process._anchors(b)))
+        self.assertNotIn("aggregate", last["plan"])
+        self.assertTrue(last["plan_meta"]["complete"])
+        self.assertEqual(len(last["starts"]), 940)
+
+    def test_summary_requires_unchanged_running_mode_and_rows(self):
+        from labmon.worker import plan_view as pv
+        meta = pv.metadata("a", "a", {"a": 100}, 100, 0, "partial")
+        job = dict(name="running", run=True, t0=10, t1=150, gpus=[0], share_gpu=True)
+        plan = dict(t=100, lanes=[dict(project="p", jobs=[job])], aggregate=dict(overflow=1))
+        st = dict(t=100, plan=plan, plan_meta=meta, running=[dict(job, project="p", share_gpu=True)])
+        self.assertIn("aggregate", pv.project({"a": st})["a"]["plan"])
+        st["running"][0]["share_gpu"] = False
+        self.assertNotIn("aggregate", pv.project({"a": st})["a"]["plan"])
+        st["running"].clear()
+        self.assertNotIn("aggregate", pv.project({"a": st})["a"]["plan"])
+
+    def test_conflicting_window_can_recover_at_next_boundary(self):
+        source = workload([lane("p", 620)])
+        step = process._step
+        def changed(*args):
+            data, marks = step(*args)
+            if args[2] == 1:
+                data["plan"]["lanes"][0]["jobs"][0]["t0"] += 1
+            return data, marks
+
+        with patch.object(process, "_step", changed):
+            frames = list(process._frames(source, lambda: False))
+        self.assertEqual(frames[0][0], 0)
+        self.assertNotIn(1, [stage for stage, _, _ in frames])
+        self.assertTrue(frames[-1][1]["plan_meta"]["complete"])
+
+    def test_tight_first_stage_counts_unresolved_tail(self):
+        source = workload([lane("p", 620)], [lane("q", 320)])
+        with patch.object(worker.common, "FORECAST_BUDGET_S", .3), patch.object(
+                process._Tail, "solve", side_effect=AssertionError("首帧预算不足时不逐事件推远景")):
+            first, marks = process._step(source, lambda: False, 0, 0)
+        agg = first["plan"]["aggregate"]
+        self.assertTrue(first["starts"])
+        self.assertEqual(marks["solver"], "hybrid_fluid")
+        self.assertFalse(first["plan_meta"]["precision"]["far_complete"])
+        self.assertEqual(agg["overflow"] + len(first["starts"]), 940)
+        self.assertEqual({p: row["total"] for p, row in agg["projects"].items()}, {"p": 620, "q": 320})
+        self.assertTrue(all(row["eta"] is None for row in agg["projects"].values()))
+
+    def test_local_tail(self):
+        src = workload([lane("p", 480)])
+        src.queues = (list(src.queues[1].values()), {}, {}, *src.queues[3:])
+        frames = list(process._frames(src, lambda: False))
+        first, last = frames[0][1], frames[-1][1]
+        projects = first["plan"]["aggregate"]["projects"]
+        self.assertEqual(projects["p"]["total"], 480)
+        self.assertEqual(projects["p"]["eta"], max(last["ends"].values()))
+        self.assertTrue(first["starts"].items() <= last["starts"].items())
+        self.assertEqual(len(last["starts"]), 480)
+        self.assertTrue(last["plan_meta"]["complete"])
+
+    def test_large_tail_and_cancel_inside_des(self):
+        source = workload([lane("p", 10000)])
+        frames = list(process._frames(source, lambda: False))
+        self.assertEqual(len(frames), 2)
+        for _, result, counters in frames:
+            self.assertLess(counters["solve_s"], 1)
+            self.assertTrue(result["starts"])
+            self.assertLess(len(result["starts"]), 4096)
+            self.assertTrue(result["plan_meta"]["aggregate_complete"])
+            self.assertEqual(result["plan"]["aggregate"]["projects"]["p"]["total"], 10000)
+        calls = 0
+
+        def cancelled():
+            nonlocal calls
+            calls += 1
+            return calls >= 20
+
+        with self.assertRaises(process._ForecastTimeout):
+            next(process._frames(source, cancelled))
+        self.assertEqual(calls, 20)
+
+
+def _limited_child(pipe):
+    worker.common.FORECAST_BUDGET_S = 0
+    process._child(pipe)
+
+
+class ProcessTest(LargeTest):
+    def setUp(self):
+        env = patch.dict(os.environ, LABMON_NO_NOTIFY="1", LABMON_NO_KEYCHAIN="1", LABMON_LAN="off",
+                         LABMON_FORECAST_SOLVER="hybrid_fluid", LABMON_FORECAST_RESOURCE_INDEX="1")
+        env.start()
+        self.addCleanup(env.stop)
+        self.proc = process.ForecastProcess()
+        self.addCleanup(self.proc.close)
+
+    def frame(self, serial, stage=0):
+        def received():
+            self.output = self.proc.poll()
+            return self.output and self.output[0] == serial and self.output[1] >= stage
+        self.assertTrue(wait_until(received, interval=.005), self.proc.failures)
+        return self.output
+
+    def test_spawn_overwrite_and_preempt(self):
+        slow = workload([lane("p", 3600, minutes=4)])
+        small = workload([lane("q", 14)])
+        serial = self.proc.submit(slow)
+        old = self.frame(serial)
+        self.assertTrue(old[2]["plan_meta"]["aggregate_complete"])
+        child = self.proc.child
+        self.assertEqual(child._start_method, "spawn")
+        for _ in range(40):
+            self.proc.submit(slow)
+        newest = self.proc.submit(small)
+        self.proc._accept(old)
+        current = self.frame(newest)
+        self.assertEqual(current[2]["starts"], worker.forecast.solve_forecast(small)["starts"])
+        self.assertIs(child, self.proc.child)
+        self.proc._accept((newest, -1, old[2], old[3]))
+        self.assertIsNone(self.proc.poll())
+
+    def test_live_two_pool_first_frame_and_bounded_tail(self):
+        for n in (10000, 100000):
+            src, _ = bench.workload(bench.scale_states(n))
+            seq = self.proc.submit(src)
+            first = self.frame(seq)
+            _, stage, result, marks = first
+            self.assertEqual(stage, 0)
+            self.assertEqual(len(bench.eta(result)), 8)
+            self.assertLessEqual(bench.payload_size(result), 256 * 1024)
+            self.assertLess(marks["solve_s"], self.perf_limit(1 if n == 10000 else 6))
+            if n == 10000:
+                refined = self.frame(seq, 1)
+                self.assertTrue(result["starts"].items() <= refined[2]["starts"].items())
+                self.proc._accept(first)
+                self.assertIsNone(self.proc.poll())
+
+    def test_backoff_restart_and_close(self):
+        source = workload([lane("p", 12)])
+        self.frame(self.proc.submit(source))
+        pid = self.proc.child.pid
+        self.proc.child.kill()
+        self.assertTrue(wait_until(lambda: self.proc.failures == 1))
+        self.assertGreater(self.proc.retry_at, time.monotonic())
+        serial = self.proc.submit(source)
+        self.assertIsNone(self.proc.poll())
+        self.frame(serial)
+        self.assertNotEqual(self.proc.child.pid, pid)
+        self.proc.close()
+        self.assertFalse(self.proc.thread.is_alive())
+        self.assertIsNone(self.proc.child)
+
+    @skipUnless(hasattr(signal, "SIGSTOP"), "需要 POSIX 暂停信号")
+    def test_unresponsive_child(self):
+        source = workload([lane("p", 14)])
+        self.frame(self.proc.submit(source))
+        pid = self.proc.child.pid
+        os.kill(pid, signal.SIGSTOP)
+        serial = self.proc.submit(source)
+        self.assertTrue(wait_until(lambda: self.proc.deadline > 0))
+        self.proc.deadline = time.monotonic() - 1
+        self.frame(serial)
+        self.assertNotEqual(pid, self.proc.child.pid)
+
+    def test_timeout_finishes_request_without_exiting_child(self):
+        ctx = mp.get_context("spawn")
+        parent, remote = ctx.Pipe()
+        child = ctx.Process(target=_limited_child, args=(remote,))
+        child.start()
+        remote.close()
+        try:
+            for serial in (1, 2):
+                parent.send((serial, workload([lane("p", 420)])))
+                self.assertTrue(parent.poll(5))
+                self.assertEqual(parent.recv(), (serial, None, None, None))
+                self.assertTrue(child.is_alive())
+        finally:
+            parent.close()
+            child.join(5)
+            if child.is_alive():
+                child.kill()
+                child.join()
+            child.close()
+
+    def test_pipe_eof(self):
+        ctx = mp.get_context("spawn")
+        parent, remote = ctx.Pipe()
+        child = ctx.Process(target=process._child, args=(remote,))
+        child.start()
+        remote.close()
+        try:
+            parent.send((1, workload([lane("p", 2200)])))
+            self.assertTrue(parent.poll(8))
+            self.assertTrue(parent.recv()[2]["starts"])
+            parent.close()
+            child.join(5)
+            self.assertEqual(child.exitcode, 0)
+        finally:
+            parent.close()
+            if child.is_alive():
+                child.kill()
+                child.join()
+            child.close()
+
+
+class WorkerSpawnTest(LargeTest):
+    def test_frozen_input_and_atomic_idle_publication(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker.common, "HOME", tmp):
+            w = worker.Worker("sample")
+            Path(w.p.dir).mkdir(parents=True)
+            w.info = gpu_info("sample", 1)
+            now = time.time()
+            req = w.prep(worker.new_req("slot", "slot-a", "demo", "row", id="a", pid=1, ngpu=1,
+                                       vram=2, est_min=12, t=now), now, {})
+            source = worker.forecast.build_forecast_input(w, [], [req], {}, now, worker.POLICY)
+            decoded = pickle.loads(pickle.dumps(source))
+            with self.assertRaises(TypeError):
+                decoded.sim_base["jobs"].append({})
+            rt = w._forecast_runtime
+            with patch.object(runtime, "FORECAST_PROCESS", False):
+                rt.start(w._procs)
+                self.assertIsNone(rt.process)
+                w.forecast([], [req], {}, now, worker.POLICY)
+            reference = rt.status(w)
+            rt.reset()
+            with patch.object(runtime, "FORECAST_PROCESS", True):
+                rt.start(w._procs)
+            try:
+                w.forecast([], [req], {}, now, worker.POLICY)
+                w.write_status([], [], {}, worker.POLICY, {}, now)
+                stamp = json.loads(Path(w.p.status).read_text())["t"]
+                self.assertTrue(wait_until(lambda: w._forecast_idle() or w.plan["t"]))
+                state = json.loads(Path(w.p.status).read_text())
+                self.assertEqual(state["t"], stamp)
+                self.assertEqual(w.plan, reference["plan"])
+                self.assertEqual(state["plan_meta"], reference["plan_meta"])
+                self.assertEqual(w.forecast_diag["refinement"], 0)
+                self.assertEqual(state["plan"], reference["plan"])
+                self.assertFalse(Path(w.p.events).exists())
+            finally:
+                rt.close()
+            self.assertFalse(w._procs)
+
+    def test_real_zipapp(self):
+        self._run_bundle(sys.executable)
+
+    @skipUnless(shutil.which("python3.8"), "本机无 Python 3.8")
+    def test_py38_bundle(self):
+        self._run_bundle(shutil.which("python3.8"))
+
+    def _run_bundle(self, python):
+        root = Path("/tmp/labmon")
+        root.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=root, prefix="fc-") as unpack, tempfile.TemporaryDirectory() as temp:
+            host, d = Path(unpack).name, Path(temp)
+            env = worker_env(d, LABMON_NO_NOTIFY="1", LABMON_NO_KEYCHAIN="1", LABMON_LAN="off")
+            env["LABMON_TICK"] = "10"
+            env.pop("PYTHONPATH", None)
+            env.pop("LABMON_FORECAST_PROCESS", None)
+            bundle = d / "sample.pyz"
+            bundle.write_bytes(workerctl.worker_zipapp_bytes())
+            self.assertLessEqual(bundle.stat().st_size, 524288)
+            status = d / "home" / "hosts" / host / "status.json"
+            entry = [python, "-IBS", str(bundle), "worker"]
+            (d / "jobs").mkdir()
+            (d / "jobs/q.txt").write_text("row|true # gpus=2 vram=30 est_min=5\n")
+            (d / "jobs/q.env").write_text("QUEUE_STATE=state\nQUEUE_LOGS=logs\n")
+            add = entry + ["add", str(d), "jobs/q.txt", "--project", "sample", "--host", host]
+            subprocess.run(add, cwd=d, env=env, capture_output=True, check=True, timeout=10)
+            command = entry + ["run", "--host", host]
+            with subprocess.Popen(command, cwd=d, env=env, stderr=subprocess.PIPE, text=True) as proc:
+                try:
+                    def published():
+                        return status.exists() and json.loads(status.read_text()).get("forecast_diag", {}).get("refinement") == 0
+                    self.assertTrue(wait_until(lambda: proc.poll() is not None or published(), timeout=15))
+                finally:
+                    proc.terminate()
+                    _, err = proc.communicate(timeout=10)
+                self.assertEqual(proc.returncode, 0, err)
+                self.assertNotIn("Traceback", err)
+                state = json.loads(status.read_text())
+                self.assertEqual(state["pid"], proc.pid)
+                self.assertTrue(state["plan"]["t"])
+                self.assertEqual(state["forecast_diag"]["input_jobs"], 1)
+                self.assertEqual(state["waiting"][0]["name"], "row")
+                self.assertTrue(state["plan_meta"]["complete"])
+                self.assertTrue((Path(unpack) / "labmon/worker/forecast/process.py").is_file())
+                self.assertFalse((status.parent / "worker.pid").exists())

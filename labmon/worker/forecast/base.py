@@ -14,16 +14,16 @@ FLUID_ENABLED = True    # 远景批聚合/流体混合推演开关（#920 P2c）
 
 # 推演 vs 真放行刻意简化白名单（② 类合理差异，#922；与 docs/worker.md、docs/scheduler.md 边界表 1:1 同步，由 test_sim_admit_parity.py 守卫）
 SIM_ADMIT_SIMPLIFICATIONS = (
-    ("needs_staging", "本地依赖拷贝（needs= / stage_bg 实时共享盘异步拷贝进度与瞬时失败）"),
-    ("mem_gate_transient", "容器匿名页瞬时内存闸门（gate）对私有长时排期的阻塞（共享 take 已同步置 False）"),
-    ("disk_gate_local_plan", "本地盘闸门（disk_gate）对私有长时排期的阻塞（共享 take 已同步置 False）"),
-    ("guest_short_jitter", "借用机未满 GUEST_STUCK_S 的瞬态超出预留抖动（sim_snapshot 与长时 forecast 默认仅留 ka 与 owner_extra=g_gpus 防误标 stuck；shadow 与 assign_pool_holds 经 keep_owner=True 在 t=now 严格拦截 S['owner']）"),
-    ("anti_frag_grace", "真机对更优执行池或同档少卡机最多让步 30 秒（ANTI_FRAG_WAIT_S）。推演按 host_fit_rank 直接选当前可行主机"),
-    ("fallback_run_end_isolation", "无估时在跑任务的统计释放时刻 est_t1 仅用于推演释放层，真放行准入侧严格保持 t1=None 不乐观回填"),
-    ("future_ext_regression", "基于历史分布的未来外部占用统计退潮外推（_ext_reg）与 eta_hi 上界估算"),
-    ("fluid_far_horizon", "大积压远景在事件数超阈值后切入同质批量流体聚合近似（FLUID_ENABLED）以满足 30 秒预算"),
-    ("forecast_fair_ties", "推演按微小公平份额死区和清单行序稳定平局，真放行保留原精度和入窗序"),
-    ("previous_placement", "离散事件推演在近似等价的合法位置间优先沿用上一版落机和落卡"),
+    ("needs_staging", "不模拟异步文件拷贝"),
+    ("mem_gate_transient", "私有忽略瞬时内存闸门"),
+    ("disk_gate_local_plan", "私有忽略本地盘闸门"),
+    ("guest_short_jitter", "忽略短时占卡抖动"),
+    ("anti_frag_grace", "不模拟短暂让步等待"),
+    ("fallback_run_end_isolation", "仅推演估算未知结束"),
+    ("future_ext_regression", "按历史估算占用退潮"),
+    ("fluid_far_horizon", "远景同质任务批量推进"),
+    ("forecast_fair_ties", "份额近似时按行排序"),
+    ("previous_placement", "近似等价时沿用原位"),
 )
 
 
@@ -34,7 +34,7 @@ _SIM_EPHEMERAL_KEYS = ("_out", "_book", "_row_i", "_ea_i", "_run_ref", "_asim", 
 # 独立调用的真准入、fit 与其他线程不继承这一轮预算。
 _limits: "ContextVar[Any]" = ContextVar("forecast_limits", default=None)
 _forecast_start = ContextVar("forecast_start", default=math.inf)
-_forecast_work: "ContextVar[Optional[dict]]" = ContextVar("forecast_work", default=None)  # 试放计数包含选主探测与提示重推。
+_forecast_work: "ContextVar[Optional[dict]]" = ContextVar("forecast_work", default=None)  # 试放计数包含接单探测与提示重推。
 
 
 class _ForecastTimeout(Exception):
@@ -48,6 +48,8 @@ class _NearTimeout(Exception):
 def _check_budget():
     start = _forecast_start.get()
     limit = _limits.get()
+    if limit and limit.cancelled and limit.cancelled():
+        raise _ForecastTimeout
     if start == math.inf:
         return
     elapsed = _time.monotonic() - start
@@ -66,7 +68,7 @@ def _soft_expired(extra=0.0):
 
 STICKY_NEAR_S = 30               # 近景与远景沿用原位置的开跑时间容差
 STICKY_FAR_S = 90
-ETA_PLAN_STEP_S = 300.0          # 在跑任务/同伴任务预计结束入 plan_key 的死区步长（秒，5 分钟，#1595）
+ETA_PLAN_STEP_S = 300.0          # 同伴任务预计结束入 plan_key 的死区步长（秒，5 分钟，#1595）
 RUN_TOT_PLAN_STEP_M = 5.0        # run_tot 按进度估总时长入 plan_key 的死区步长（分钟，#1595）
 SCRATCH_PLAN_STEP_GB = 16.0     # 有暂存需求时，本机与同伴机的暂存容量死区（GiB）
 RAM_PLAN_STEP_GB = 2.0           # live_ram 与在跑 acct.ram 入 plan_key 的死区步长（GiB，#1595）
@@ -419,3 +421,30 @@ def spec_key(r):
     backlog_sched 的放不下缓存（同一类的在一台放不下，到那台下一次变之前不再问 place）与 backlog_next 的去重都按它。"""
     return tuple((f, tuple(sorted(v.items())) if isinstance(v, dict) else tuple(v) if isinstance(v, list) else v)
                  for f, v in sorted(r.items()) if f not in SPEC_ID)
+
+
+def _lane_ends(rows):
+    ends = {}
+    for row in rows:
+        k = row["lane"]
+        if (row.get("t1") or 0) > ends.get(k, 0):
+            ends[k] = row["t1"]
+    return ends
+
+
+def _reasons(out, k, waited, ext, unknown, cuts, fair, caps):
+    rows = []
+    if ext and waited:
+        rows.append(dict(k="ext_busy", n=ext))
+    if unknown:
+        rows.append(dict(k="unknown_run", n=unknown))
+    if cuts:
+        rows.append(dict(k="host_cut", n=len(cuts), at=round(min(cuts))))
+    if fair:
+        rows.append(dict(k="fair_share", n=fair))
+    if caps and waited:
+        sub = max(caps, key=lambda x: (caps[x], x))
+        rows.append(dict(k="static_cap", sub=sub, n=caps[sub]))
+    cleaned = _P.clean_eta_reasons(rows)
+    if cleaned:
+        out[k] = cleaned

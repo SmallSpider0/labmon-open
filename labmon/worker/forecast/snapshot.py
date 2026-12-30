@@ -466,7 +466,7 @@ def _clock_key(clocks, stable, now):
             for i, clock in clocks.items()}
 
 
-def room_key(v, prev=None, anchors=None, *, scratch=True, now=None):
+def room_key(v, prev=None, anchors=None, *, scratch=True, now=None, decoded=None):
     """容量和时间相对上次发布的锚点防抖。截止和门控保留原值。"""
     if not v:
         return None
@@ -476,9 +476,9 @@ def room_key(v, prev=None, anchors=None, *, scratch=True, now=None):
 
     m = lambda t: None if t is None else round(t / 60)
     rows = []
-    for n, y in _P.decode_room_jobs(v.get("jobs")):
-        y.update(t0=stable(("start", n), y["t0"], 60), t1=stable(("end", n), y["t1"], 60),
-                 vram=[round(x / 256) for x in y["vram"]], ram=round(y["ram"]), cpu=round(y["cpu"]))
+    for n, job in _P.decode_room_jobs(v.get("jobs"), decoded=decoded):
+        y = dict(job, t0=stable(("start", n), job["t0"], 60), t1=stable(("end", n), job["t1"], 60),
+                 vram=[round(x / 256) for x in job["vram"]], ram=round(job["ram"]), cpu=round(job["cpu"]))
         rows.append((n, _P.encode_room_job(y)))
     pr = [(r[0], round(r[1], 3), m(r[2]), m(r[3])) for r in v.get("plan_runs") or ()]
     cards = [[c[0], c[1], stable(("free", c[0]), c[2], VRAM_PLAN_STEP_MB), c[3]] for c in v.get("cards") or ()]
@@ -495,8 +495,9 @@ def room_key(v, prev=None, anchors=None, *, scratch=True, now=None):
         base["cpu"] = stable("cpu", v["cpu"], CPU_PLAN_STEP)
     if isinstance(v.get("live_cards"), dict):
         base["live_cards"] = {k: stable(("share", k), n, _S.PEER_SHARE_PLAN_STEP) for k, n in v["live_cards"].items() if _fin(n)}
-    if isinstance(v.get("cu"), dict):
-        extra["cu"] = {k: m(val) for k, val in v["cu"].items() if _fin(val)}
+    for field in ("cu", "est_t1", "ps_d0"):
+        if isinstance(v.get(field), dict):
+            extra[field] = {k: m(val) for k, val in v[field].items() if _fin(val)}
     if isinstance(v.get("keep"), dict):
         extra["keep"] = {k: round(float(val) / 64) for k, val in v["keep"].items() if _fin(val) and float(val) > 0}
     if isinstance(v.get("hw"), dict):
@@ -525,10 +526,6 @@ def room_key(v, prev=None, anchors=None, *, scratch=True, now=None):
                             + ([er[5] <= _C.VOID_CPU] if len(er) >= 6 else []))
     if "plan_runs" in v:
         extra["plan_runs"] = pr
-    if isinstance(v.get("est_t1"), dict):
-        extra["est_t1"] = {k: m(val) for k, val in v["est_t1"].items() if _fin(val)}
-    if isinstance(v.get("ps_d0"), dict):
-        extra["ps_d0"] = {k: m(val) for k, val in v["ps_d0"].items() if _fin(val)}
     if isinstance(v.get("ps_cr"), dict):
         pcr = {k: cv for k, val in v["ps_cr"].items() for cv in [_cr_coarse(val)] if cv is not None}
         if pcr:

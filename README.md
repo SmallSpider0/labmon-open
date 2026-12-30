@@ -14,7 +14,7 @@
 [图文指南](docs/intro.html)可离线打开，看板内也可从「使用说明」展开。仓库中的主机、人员、地址与项目均为示例。
 
 - **多机与双池公平调度**：支持 CUDA、ROCm（需 `amd-smi` 完整进程查询）与 MPS 常驻机；同盘有权池自动联合，短时池两层防扩散与低沉没自动移池。
-- **未来推演排期**：看板（`#/p/<id>`、总览 `#/`）结合进度、依赖、公平份额与租期预测完成时间；推演支持策略感知前沿、2s 软预算渐进发布与部署期短窗回退。
+- **未来推演排期**：看板（`#/p/<id>`、总览 `#/`）结合进度、依赖、公平份额与租期预测完成时间；推演在独立进程中先排近期任务，再逐步细化远期排程。
 - **Colab 与临时算力池**：`labmon colab host` 托管抢卡、Drive 授权与三段同步，显式状态机、异步派发、完成槽单事务收敛与按池分域缓存。
 - **平台托管与借用自愈**：按权限提供监控、预备续租、借还与自动抢卡，托管与借用归还全自动自愈；开通账号的组员机默认接入本人调度，可切回「仅监控」。
 - **共享盘与成员配额**：按人统计共享盘用量、增量与冷数据，支持多用户登录隔离与按权限可见。
@@ -138,7 +138,7 @@ labmon/colab_pool/          Colab 多池：card_lifecycle（显式状态机）�
                             sharing / drive_plan / sync / guard / billing / grab / views（docs/concepts/colab.md）
 labmon/worker/              独立执行器（Python 3.8 标准库）：pure / osutil / ops / common / queue / disk / amd /
                             measure / keepalive / deps / sched / plan_view / migrate（低沉没自动移池）/
-                            forecast 与 forecast_frontier（策略感知前沿）/ core / fit / cli
+                            forecast/（前沿、求解器与常驻推演进程）/ core / fit / cli
 labmon/workerctl.py / renew.py / depchain.py / borrow.py / pool.py / joint.py
 labmon/fleet.py / fleetview.py / fleetops.py / fleetgrab.py / fleetboot.py / platform.py / disk.py
 labmon/fleet_probe.sh / fleet_guard.sh

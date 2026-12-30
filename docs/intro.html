@@ -1139,7 +1139,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
     <p class="prose" data-i18n="a_sim_2">看板从当前占用开始，逐次模拟任务结束、资源腾出和下一次放行。实际进度、外部占用或同卡并发变化时，预计时间也会变。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 278" role="img" aria-label="三条车道推演示意：车道 1 超预计后按已跑 20% 估剩余，并与同卡并发任务按动态速率重算；车道 2 大任务等车道 1 腾显存，外部占用过典型驻留后回归稳态；车道 3 时长不明在跑任务按统计寿命中位数估算释放，长队列渐进发布并输出基准到保守完成区间" data-i18n-attr="svg16_1_a">
+        <svg viewBox="0 0 760 278" role="img" aria-label="三条车道推演示意：车道 1 超预计后按已跑 20% 估剩余，并与同卡并发任务按动态速率重算；车道 2 大任务等车道 1 腾显存，外部占用过典型驻留后回归稳态；车道 3 时长不明在跑任务按统计寿命中位数估算释放，长队列先报近期排期与项目完成时间，再细化远期" data-i18n-attr="svg16_1_a">
           <defs>
             <pattern id="h4" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect class="f-lab2" width="6" height="6"/><line stroke="var(--lab)" stroke-width="1.5" x1="0" y1="0" x2="0" y2="6"/></pattern>
             <marker id="a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
@@ -1176,7 +1176,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <rect class="f-oth2" x="556" y="176" width="84" height="22" rx="3" stroke="var(--oth)" stroke-dasharray="4 2"/>
           <text class="s" x="564" y="191" data-i18n="svg16_17">~ 保守完成</text>
           <text class="s" x="146" y="214" data-i18n="svg16_18">时长不明在跑任务按统计中位数（默认 60m）估算释放，不确定性以「基准 ~ 保守」呈现</text>
-          <text class="s" x="20" y="266" data-i18n="svg16_19">缺本地文件、内存不足或超过租期等情况可能排不出时间，先看等待原因。</text>
+          <text class="s" x="20" y="266" data-i18n="svg16_19">长队列先看近期排期和项目完成时间，远期任务随后逐步展开。</text>
         </svg>
       </div>
       <figcaption data-i18n="a_sim_3">「基准」按常见情况估算，「保守」考虑占用持续更久的情况。两者都可能随采集结果变化。</figcaption>
@@ -1185,7 +1185,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
       <ul>
         <li data-i18n-rich="a_sim_5_r">在跑任务优先按<a href="#a-eta" data-i18n="a_sim_6">日志进度</a>估算。超过原估时后按已跑时长的两成估剩余，至少 10 分钟。</li>
         <li data-i18n="a_sim_7">不知道时长时参考同类任务寿命的中位数。外部占用按历史驻留时长估算，到了预计时间并不会强停进程。</li>
-        <li data-i18n="a_sim_8">同卡任务增减会改变各自速度。长队列与联算按预算先发布已算完任务，其余与升级切换短窗内沿用近期可靠排期，避免时间线闪烁。</li>
+        <li data-i18n="a_sim_8">同卡任务增减会改变速度。预计结束时间小幅波动时，排期保持稳定。超长队列的远期任务按项目汇总。</li>
         <li data-i18n="a_sim_9">缺文件、超过租期等情况可能排不出开跑时间。先看阻塞原因，再调整清单。</li>
       </ul>
       <p class="src" data-i18n-rich="a_sim_10_r">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#推演" data-i18n="a_sim_11">worker.md「推演」</a></p>

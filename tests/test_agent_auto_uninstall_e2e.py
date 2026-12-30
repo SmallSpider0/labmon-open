@@ -489,7 +489,7 @@ class RuntimeTest(MediumTest):
 
     def test_no_revocation_in_zipapp(self):
         raw = workerctl.worker_zipapp_bytes()
-        self.assertLessEqual(len(raw), 510040)
+        self.assertLessEqual(len(raw), workerctl.WORKER_ZIPAPP_MAX_BYTES)
         with zipfile.ZipFile(io.BytesIO(raw)) as z:
             runtime = z.read("_ephemeral_runtime.py")
         for symbol in (b"_Revocation", b"HOST_DELETED", b"uninstall_completed", b"_install_binding",

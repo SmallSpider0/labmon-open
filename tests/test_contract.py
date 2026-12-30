@@ -135,8 +135,16 @@ class ContractTest(LargeTest):
             self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_fields_flow_through(self):
-        ready = lambda s: s.get("running") and s.get("waiting") and (self.home / "usage.jsonl").exists()   # noqa: E731
-        self.assertTrue(wait_until(lambda: ready(self.status()), timeout=20), "未同时观察到运行、等卡和用量记录")
+        # 排期在采样心跳之后异步发布，等到对应的等待行进入计划再冻结。
+        def ready():
+            s = self.status()
+            if not (s.get("running") and s.get("waiting") and (self.home / "usage.jsonl").exists()):
+                return False
+            wait = s["waiting"][0]
+            return any(ln["project"] == wait["project"] and any(j["name"] == wait["name"] for j in ln["jobs"])
+                       for ln in s["plan"]["lanes"])
+
+        self.assertTrue(wait_until(ready, timeout=20), "未同时观察到运行、等卡、用量记录和对应排期")
         os.kill(self.worker.pid, signal.SIGSTOP)              # 冻住 worker：读的这几秒状态不变（任务进程照跑）
         try:
             st0 = self.status()
