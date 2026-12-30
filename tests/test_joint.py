@@ -741,8 +741,15 @@ class JointCommitTest(JointBase, LargeTest):
     def test_joint_fit_spec(self):
         from labmon import api
         path = self.root / "general.txt"
-        path.write_text("big|true # vram=24\nmodel|true # gpu=ModelX vram=4\nsmall|true # vram=4\nmissing|true\n")
+        model = "model|true # gpu=ModelX vram=4\n"
+        (self.root / "large.txt").write_text(model)
+        with self.assertRaisesRegex(CF.ConfigError, "型号"):
+            self.register(["A", "B"], jobs="large.txt")
+
+        path.write_text("big|true # vram=24\nsmall|true # vram=4\nmissing|true\n")
         rid = self.register(["A", "B"])["joint"]["id"]
+        # 模拟登记后绕过提交直接改盘，保留 missing 为末行以核对两池画像。
+        path.write_text(model + path.read_text())
         snap = ST.snapshot()
         for h in snap["hosts"]:
             h.update(worker_up=True, error=None)
