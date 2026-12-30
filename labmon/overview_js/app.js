@@ -538,13 +538,15 @@ function v2MountFn(kind) {
   if (kind === "host") return reg.mountHost || null;
   if (kind === "pool") return reg.mountPool || null;
   if (kind === "me") return reg.mountMe || null;
+  if (kind === "colab") return reg.mountColab || null;
   return null;
 }
 function flushV2FocusAndPops(kind) {
   if (!V2_ACTIVE || (kind && V2_ACTIVE.kind !== kind)) return;
   if (FFOCUS) { const f = document.getElementById(FFOCUS); if (f) { f.focus({preventScroll: true}); FFOCUS = null; } }
   if (FSCROLL) { const el = document.getElementById(FSCROLL); FSCROLL = null; el?.scrollIntoView({block: "nearest"}); }
-  if (kind === "pool") syncEntitySwitcherScroll();
+  if (kind === "pool" || kind === "colab") syncEntitySwitcherScroll();
+  if (kind === "colab" && typeof colabTimelineResize === "function" && typeof requestAnimationFrame === "function") requestAnimationFrame(() => colabTimelineResize());
   tipCheck();
   fitPops();
   if (kind === "home") {
@@ -556,7 +558,7 @@ function flushV2FocusAndPops(kind) {
     }
   }
 }
-function mountOrUpdateV2Island(kind, r, view, bannersHtml, how = false, getKpi = null) {
+function mountOrUpdateV2Island(kind, r, view, bannersHtml, how = false, getKpi = null, colabBase = null) {
   const mountFn = v2MountFn(kind);
   const mountId = `v2-mount-${kind}`;
   const nextProps = kind === "log"
@@ -573,14 +575,17 @@ function mountOrUpdateV2Island(kind, r, view, bannersHtml, how = false, getKpi =
               ? {lang: langResolved(), context: buildOverviewPoolContext()}
               : kind === "me"
                 ? {lang: langResolved(), context: buildOverviewMeContext(r.tab, r)}
-                : {lang: langResolved(), context: {...buildOverviewDiskContext(r), focusToken: how === true ? ++V2_FOCUS_SEQ : V2_FOCUS_SEQ}};
+                : kind === "colab"
+                  ? {lang: langResolved(), context: buildOverviewColabContext(r, colabBase || colabPageModel())}
+                  : {lang: langResolved(), context: {...buildOverviewDiskContext(r), focusToken: how === true ? ++V2_FOCUS_SEQ : V2_FOCUS_SEQ}};
   const nextKey = kind === "log"
     ? new URLSearchParams(Object.entries(nextProps.filter).filter(([, v]) => v).sort()).toString()
     : kind === "disk" ? `${r.tab || "all"}:${r.id || ""}`
     : kind === "hosts" ? `hosts:${r.tab || "all"}`
     : kind === "host" ? `host:${r.id || ""}`
     : kind === "pool" ? `pool:${r.tab || "all"}:${r.item || ""}`
-    : kind === "me" ? `me:${r.tab || "profile"}` : kind;
+    : kind === "me" ? `me:${r.tab || "profile"}`
+    : kind === "colab" ? `colab:${r.tab || ""}:${r.item || ""}` : kind;
   if (V2_ACTIVE && V2_ACTIVE.kind === kind && V2_ACTIVE.el?.isConnected && V2_ACTIVE.view === view) {
     const bEl = V2_ACTIVE.bEl;
     if (bEl && bEl._html !== bannersHtml) { morphHtml(bEl, bannersHtml); bEl._html = bannersHtml; }
@@ -611,6 +616,7 @@ function mountOrUpdateV2Island(kind, r, view, bannersHtml, how = false, getKpi =
       : kind === "people" ? buildOverviewPeopleBridge()
       : kind === "home" ? buildOverviewHomeBridge()
       : (kind === "hosts" || kind === "host" || kind === "pool" || kind === "me") ? buildOverviewOpsBridge()
+      : kind === "colab" ? buildOverviewColabBridge()
       : buildOverviewDiskBridge();
     V2_ACTIVE = {kind, view, bEl, el, filterKey: nextKey, handle: mountFn(el, bridge, nextProps)};
   }
@@ -655,6 +661,24 @@ function buildOverviewV2Context() {
     accounts: rawAccs.map(a => ({name: a.name, person: a.person || ""})),
     people: Object.keys(fops().people || {}),
     opNames: fops().names && typeof fops().names === "object" ? fops().names : {},
+  };
+}
+function buildOverviewColabBridge() {
+  return {
+    t,
+    lang: langResolved,
+    nav,
+    morphHtml,
+    syncTopHeight: () => { if (typeof syncTopHeight === "function") syncTopHeight(); },
+    fitPops: () => { if (typeof fitPops === "function") fitPops(); },
+    hideTip: () => { if (typeof hideTip === "function") hideTip(); },
+    onFlush: () => {
+      if (typeof tipCheck === "function") tipCheck();
+      if (typeof fitPops === "function") fitPops();
+    },
+    syncColabSwitcherScroll: () => {
+      if (typeof syncEntitySwitcherScroll === "function") syncEntitySwitcherScroll();
+    },
   };
 }
 function buildOverviewV2Bridge() {
@@ -853,9 +877,9 @@ function render(how, _kpiMemo = null) {
     if (homeNeed.length) ensureOverviewModules(homeNeed, {silent: true}).then(() => { if (route().kind === "home") render(false); }, () => {});
     return;
   }
-  if ((r.kind === "hosts" || r.kind === "host" || r.kind === "pool" || r.kind === "me") && LIVE && v2MountFn(r.kind)) {
+  if ((r.kind === "hosts" || r.kind === "host" || r.kind === "pool" || r.kind === "me" || r.kind === "colab") && LIVE && v2MountFn(r.kind)) {
     const bannersHtml = standbyBar() + lanBar() + (r.kind === "hosts" ? sessionBar() : "");
-    const updated = mountOrUpdateV2Island(r.kind, r, view, bannersHtml, how, getKpi);
+    const updated = mountOrUpdateV2Island(r.kind, r, view, bannersHtml, how, getKpi, colab);
     drawer(r, getKpi);
     if (updated) {
       const wantKind = r.kind;

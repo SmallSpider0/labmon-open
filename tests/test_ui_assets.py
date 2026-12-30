@@ -383,8 +383,10 @@ const tick = () => new Promise(r => setImmediate(r));
   assert.equal(run(ctx, 'OV_LAZY_ERR.has("ov-help")'), false);
   ctx.location.hash = "#/colab";
   run(ctx, "render(true)");
-  assert.ok(loads.some(e => e.dataset.ovLazy === "ov-colab"));
+  assert.ok(loads.some(e => e.dataset.ovLazy === "v2-runtime"));
   await tick(); await tick();
+  assert.ok(loads.some(e => e.dataset.ovLazy === "v2-colab"));
+  assert.ok(loads.some(e => e.dataset.ovLazy === "ov-colab"));
   assert.equal(run(ctx, "route().kind"), "colab");
   while (idleCbs.length) {
     idleCbs.shift()();

@@ -1225,6 +1225,122 @@ export interface OpsHostBridge {
   readonly syncPoolSwitcherScroll?: () => void;
 }
 
+export interface ColabSwitcherHeadPart {
+  readonly key: string;
+  readonly before: string;
+  readonly bold: string;
+  readonly after: string;
+}
+
+export interface ColabSwitcherItem {
+  readonly id: string;
+  readonly label: string;
+  readonly href: string;
+  readonly dot: "ok" | "warn" | "bad" | "off" | "acc";
+  readonly meta: string;
+  readonly tip: string;
+  readonly active: boolean;
+}
+
+export interface ColabSwitcherModel {
+  readonly ariaLabel: string;
+  readonly headCountText: string;
+  readonly headHelpHtml: string;
+  readonly headParts: ReadonlyArray<ColabSwitcherHeadPart>;
+  readonly items: ReadonlyArray<ColabSwitcherItem>;
+}
+
+export interface ColabSlimBarSeg {
+  readonly key: string;
+  readonly w: number;
+  readonly bg: string;
+  readonly op?: number;
+  readonly cls?: string;
+  readonly tip: string;
+}
+
+export interface ColabSlimBarModel {
+  readonly segs: ReadonlyArray<ColabSlimBarSeg>;
+  readonly runSlots: number;
+  readonly warmIdleSlots: number;
+  readonly grabSub: number;
+  readonly extCnt: number;
+  readonly effCap: number;
+}
+
+export interface ColabTopKeyTag {
+  readonly text: string;
+  readonly cls: string;
+  readonly ro: boolean;
+  readonly driveBadgePid: string;
+  readonly tip: string;
+}
+
+export interface ColabSubPart {
+  readonly key: string;
+  readonly kind: "text" | "span" | "code-tpl";
+  readonly text?: string;
+  readonly cls?: string;
+  readonly tip?: string;
+  readonly driveBadgePid?: string;
+  readonly capPid?: string;
+  readonly before?: string;
+  readonly code?: string;
+  readonly after?: string;
+}
+
+export interface ColabPoolCardModel {
+  readonly poolId: string;
+  readonly label: string;
+  readonly helpHtml: string;
+  readonly topKeyTag: ColabTopKeyTag;
+  readonly topActsHtml: string;
+  readonly subParts: ReadonlyArray<ColabSubPart>;
+  readonly slimBar: ColabSlimBarModel;
+  readonly manualBannerHtml: string;
+  readonly showActionsMissing: boolean;
+  readonly obsRoNote: string;
+  readonly supplyBannerHtml: string;
+  readonly upgradeBannerHtml: string;
+  readonly driveStripHtml: string;
+  readonly cliHintHtml: string;
+  readonly grabPanelHtml: string;
+  readonly checklistHtml: string;
+  readonly leftBodyHtml: string;
+  readonly rightHistHtml: string;
+  readonly bottomHtml: string;
+}
+
+export interface ColabHostContext {
+  readonly tab: "mine" | "shared";
+  readonly activePoolId: string;
+  readonly msgText: string;
+  readonly invHtml: string;
+  readonly oauthAdminHtml: string;
+  readonly emptyHtml: string;
+  readonly pushBannerHtml: string;
+  readonly switcher: ColabSwitcherModel | null;
+  readonly card: ColabPoolCardModel | null;
+  readonly sharedGhostHtml: string;
+}
+
+export interface ColabPageProps {
+  readonly lang: Language;
+  readonly context: ColabHostContext;
+}
+
+export interface ColabHostBridge {
+  readonly t: TranslateFn;
+  readonly lang: () => Language;
+  readonly nav: (href: string) => void;
+  readonly morphHtml?: (el: HTMLElement, html: string) => void;
+  readonly syncTopHeight?: () => void;
+  readonly fitPops?: () => void;
+  readonly hideTip?: () => void;
+  readonly onFlush?: () => void;
+  readonly syncColabSwitcherScroll?: () => void;
+}
+
 export interface LogSmokeProps {
   readonly lang: Language;
   readonly title?: string;
@@ -1289,6 +1405,11 @@ export interface LabmonV2Registry {
     bridge: OpsHostBridge,
     initial: MePageProps,
   ) => IslandHandle<MePageProps>;
+  mountColab?: (
+    container: HTMLElement,
+    bridge: ColabHostBridge,
+    initial: ColabPageProps,
+  ) => IslandHandle<ColabPageProps>;
 }
 
 declare global {

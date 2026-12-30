@@ -27,6 +27,10 @@
     "v2-ops": {
       "file": "v2-ops.js",
       "sha256": "cd6e1acdfc310dd10b53592a22e6d13c80c94a5993a16738d8000d030bd686b0"
+    },
+    "v2-colab": {
+      "file": "v2-colab.js",
+      "sha256": "f3f572c9c92876783a599d5bf9cdeda74109bc3a96a5326692aff9d0b9d2cadd"
     }
   },
   "format": "iife",
