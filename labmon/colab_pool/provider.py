@@ -14,7 +14,7 @@ from .guard import (
     _occupied_identities, freeze_card, guard_view, may_have_started, provider_health,
     release_permit, rescue_notice, supply_blocked,
 )
-from .attempts import confirm_instance_stopped
+from .attempts import confirm_instance_stopped, current_release_permit_in_conn, _prefetch_board_deps_for_pool
 from .model import (
     GRAB_TERMINAL, manual_stop_conflict, session_changes_blocked, session_conflict, stop_kind,
     _grab_already_delivered, _withdraw_unclaimed, _session_matches_targets, card_slots, slot_items, GRAB_LAUNCH_FAIL_TRIP, _has_provider_baseline, _json_loads_dict, _mapping_or_empty, _mem_watermark,
@@ -24,7 +24,7 @@ from .model import (
     colab_pool_owner, is_pool_owned_session, _pool_effective_targets, queued_targets,
 )
 from .billing import _reserve_cu_check_in_conn
-from .schedule import card_born_at, fits_lifetime
+from .schedule import _QueueRound, card_born_at, fits_lifetime, packing_history
 from .pools import _POOL_SELECT, _pool_grab
 
 
@@ -104,43 +104,46 @@ def record_stop_op_delivered(
     provider_boot_id: str | None = None,
     provider_sample_seq: int | None = None,
     provider_observed_at: float | None = None,
-) -> None:
-    """持久化记录 `stop` 指令投递/重投时刻的供给侧同源基线，杜绝停卡前迟到空快照提前删除 releasing 热卡（P1-2）。"""
-    if not LS.primary():
-        return
-    oid = str(op_id or "").strip()
-    if not oid:
-        return
-    pid = canonical_pool_id(pool_id)
-    with DB.colab_write_tx("持久化记录 Colab 池停卡指令投递基线") as conn:
-        row = _provider_row(conn, pid)
-        if row is None:
-            return
-        pstate = _json_loads_dict(row[0])
-        grab = _norm_colab_grab(pstate.get("grab"))
-        deliv_base = _provider_sample_baseline(
-            pid,
-            grab,
-            boot_id=provider_boot_id,
-            sample_seq=provider_sample_seq,
-            observed_at=provider_observed_at,
-        )
-        updated = False
-        for card in (grab.get("warm_cards") or {}).values():
-            if not isinstance(card, dict) or card.get("state") != "releasing":
+    t: float | None = None,
+    payload: Mapping[str, Any] | None = None,
+) -> bool:
+    """领取和撤单竞争同一写事务。只有当前指令仍获许可且已落库，长轮询才能返回它。"""
+    if not LS.primary() or not op_id.strip():
+        return False
+    pid, oid = canonical_pool_id(pool_id), op_id.strip()
+    now = util.now() if t is None else t
+    idle = payload is None or payload.get("release_kind") == "idle"
+    board_jobs = _prefetch_board_deps_for_pool(pid, now) if idle else {}
+    history = packing_history(pid, now) if idle else None
+    with DB.colab_write_tx("终检并领取 Colab 池停卡指令") as conn:
+        row = conn.execute(f"{_POOL_SELECT} WHERE pool_id=?", (pid,)).fetchone()
+        if row is None or not LS.primary():
+            return False
+        ps, grab = _pool_grab(row)
+        if oid in grab["pending_cancels"]:
+            return False
+        for name, card in grab["warm_cards"].items():
+            if card.get("state") != "releasing" or card.get("stop_op_id") != oid:
                 continue
-            if str(card.get("stop_op_id") or "").strip() != oid:
-                continue
-            if not card.get("stop_delivered"):
-                card["stop_delivered"] = True
-                updated = True
-            merged_b = _merge_provider_baseline(card.get("release_prov_base"), deliv_base)
-            if _has_provider_baseline(merged_b) and merged_b != card.get("release_prov_base"):
-                card["release_prov_base"] = merged_b
-                updated = True
-        if updated:
-            pstate["grab"] = grab
-            _write_provider_state_in_tx(conn, pid, pstate)
+            if (not is_pool_owned_session(name, grab, pool_id=pid) or
+                    (payload is not None and (name != payload.get("session_name") or not _command_matches_card(card, payload)))):
+                return False
+            occupied = _occupied_identities(conn, pid) if idle else set()
+            if not current_release_permit_in_conn(
+                    conn, pid, grab, card, now, row[8], board_jobs, history, _QueueRound(), occupied):
+                return False
+            base = _provider_sample_baseline(pid, grab, boot_id=provider_boot_id, sample_seq=provider_sample_seq,
+                                             observed_at=provider_observed_at)
+            merged = _merge_provider_baseline(card.get("release_prov_base"), base)
+            if _has_provider_baseline(merged) and merged != card.get("release_prov_base"):
+                card["release_prov_base"] = merged
+            elif card.get("stop_delivered") is True:
+                return True
+            card["stop_delivered"] = True
+            ps["grab"] = grab
+            _write_provider_state_in_tx(conn, pid, ps)
+            return True
+    return False
 
 
 def _resolve_board_url_for_ephemeral() -> str:
@@ -632,7 +635,11 @@ def materialize_provider_command(
     if payload.get("pool_id", pid) != pid or (card and not _command_matches_card(card, payload)):
         return None
     if op == "stop":
-        return _materialize_stop(pid, grab, card, sname, oid, out, now, defer_frozen, row[8])
+        command = _materialize_stop(pid, grab, card, sname, oid, out, now, defer_frozen, row[8])
+        if command and delivery is not None and payload.get("manual_stop") is not True:
+            if not record_stop_op_delivered(pid, oid, t=now, payload=payload, **delivery):
+                return None
+        return command
     if grab.get("lease_frozen"):
         return None
     # op == "launch_worker"：仅在对应热卡仍处于 launching 且 op_id 精确匹配时才在内存签发临时 agent_token 并绑定 expected_launch_op_id（铁律 2 / P0-Q04）

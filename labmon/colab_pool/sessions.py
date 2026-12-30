@@ -11,10 +11,11 @@ from .. import lease as LS
 from .. import store as DB
 from ..state import load_json
 
+from .card_lifecycle import allows_evidence, transition
 from .grab_policy import record_retry
-from .schedule import fresh_worker_status, fits_lifetime, _shortest_jobs, _QueueRound, refine_adopted_birth, session_born_at
+from .schedule import fresh_worker_status, _QueueRound, refine_adopted_birth, session_born_at
 from .attempts import (
-    _queue_plan_in_conn, record_stage,
+    current_release_permit_in_conn, record_stage,
     unstarted_job, settle_unstarted, start_excluded, _occupied_pool_slots_in_conn, _enter_releasing_in_tx, _next_queued_job_in_conn,
 )
 from .leases import (
@@ -23,7 +24,7 @@ from .leases import (
 )
 from .pools import _POOL_SELECT
 from .model import (
-    reset_web_guide, _launching_job_ids, _session_tier_key,
+    reset_web_guide, _launching_job_ids,
     effective_idle_release_s, card_slots, stop_kind,
     _pool_effective_targets, queued_targets,
     GRAB_503_COOL_S, GRAB_LAUNCH_GRACE_S, GRAB_TRANSIENT_TIER_COOL_S, GRAB_TRANSIENT_TIER_FAIL_THRESHOLD,
@@ -37,7 +38,7 @@ from .model import (
 from .guard import (
     CHANNEL_HOLDS, _card_matches_pool_lease_identity, _occupied_identities, _online_pool_agent_host, _vm_stopping,
     delivery_expired, enter_result_rescue, freeze_card, hold_expired_result, may_have_started,
-    recover_idle_holds_in_tx, release_permit, reset_requests_release, result_release_decision, supply_blocked,
+    recover_cancelled_stops_in_tx, recover_idle_holds_in_tx, reset_requests_release, result_release_decision, supply_blocked,
 )
 from .provider import _ensure_lease_owner_checked_in_tx, _advance_sample_watermark_in_tx, _sample_fresh_for_destructive
 
@@ -336,7 +337,10 @@ class _Inspection:
     now: float
     can_release: bool
     events: list[dict[str, Any]]
-    idle_candidates: dict
+    context: _QueueRound
+    board_jobs: Mapping | None
+    history: Any
+    occupied: set
     pending_bindings: list[tuple[str, str | None, int | None, str | None, str | None]] | None
     pending_finish_recs: list[tuple[str, str | None, dict[str, Any]]] | None
     pending_lease_starts: list[dict[str, Any]] | None
@@ -476,8 +480,7 @@ def _inspect_pending_start_in_tx(
     changed = False
     ep_rec = load_json(EP._file(hid), None) if hid else None
     cur_gen = int(card.get("lease_gen") or 0)
-    if _running_lease_matches(ep_rec, card, hid, iid):
-        confirm_running(card)
+    if _running_lease_matches(ep_rec, card, hid, iid) and confirm_running(card):
         if not card.get("shared_slot") and check.pending_bindings is not None:
             check.pending_bindings.append((hid, iid, card.get("job_id"), card.get("attempt_id"), card.get("job_name")))
         return True
@@ -489,9 +492,7 @@ def _inspect_pending_start_in_tx(
             return False
         if settle_unstarted(conn, card, card, check.now):
             return True
-        card["state"] = "reconcile_hold"
-        card["hold_from"] = "start_timeout"
-        card["reconcile_reason"] = "热卡启动对账超时且结果未明，已隔离热卡与任务防重复执行（待 Agent 明确回报或实例停机确认）"
+        freeze_card(card, "start_timeout", "热卡启动对账超时且结果未明，已隔离热卡与任务防重复执行（待 Agent 明确回报或实例停机确认）")
         card.pop("start_op_payload", None)
         check.events.append({"kind": "reconcile_hold", "host": check.pid, "project": str(card.get("project") or ""), "msg": f"Colab 池 {check.pid} 热卡 {sname} 启动超时未确认，已隔离对账防重复执行"})
         changed = True
@@ -521,10 +522,13 @@ def _inspect_held_card_in_tx(
     from .. import ephemeral as EP
     changed = False
     hf = str(card.get("hold_from") or "")
-    if (hf in ("reset_timeout", "process_dead") and hid and card.get("reset_gen") and not check.grab.get("lease_frozen")
+    if (hid and card.get("reset_gen") and not check.grab.get("lease_frozen")
             and check.pending_lease_resets is not None and _online_pool_agent_host(hid, iid, t=check.now) is not None
             and result_release_decision(card, now=check.now) == "allow"):
-        card.update(state="resetting", reset_since=check.now)
+        decision = transition(card, "reset_retry", evidence={"ready": True})
+        if not decision.allowed:
+            return False
+        card.update(state=decision.state, reset_since=check.now)
         card.pop("hold_from", None)
         card.pop("reconcile_reason", None)
         _enqueue_reset_retry(check.pid, card, check.pending_lease_resets, hid, iid, False)
@@ -532,8 +536,7 @@ def _inspect_held_card_in_tx(
     elif may_have_started(card) and card.get("attempt_id") and hid and not check.grab.get("lease_frozen"):
         ep_rec = load_json(EP._file(hid), None)
         if (_running_lease_matches(ep_rec, card, hid, iid) and (hf not in CHANNEL_HOLDS
-                or _online_pool_agent_host(hid, iid, t=check.now) is not None)):
-            confirm_running(card)
+                or _online_pool_agent_host(hid, iid, t=check.now) is not None) and confirm_running(card)):
             if not card.get("shared_slot") and check.pending_bindings is not None:
                 check.pending_bindings.append((hid, iid, card.get("job_id"), card.get("attempt_id"), card.get("job_name")))
             changed = True
@@ -673,10 +676,9 @@ def _inspect_busy_or_idle_in_tx(
                 changed |= _inspect_deadline_in_tx(conn, check, card, ep_rec)
 
     if st == "warm_idle" and check.can_release:
-        compatible = check.idle_candidates.get(_session_tier_key(card))
-        if compatible is not None and fits_lifetime(compatible, card, check.now):
-            return changed
-        kind = release_permit(card, check.grab, check.now, idle_s=check.idle_release_s)
+        kind = current_release_permit_in_conn(
+            conn, check.pid, check.grab, card, check.now, check.idle_release_s,
+            check.board_jobs, check.history, check.context, check.occupied)
         if kind:
             limit = effective_idle_release_s(card, check.idle_release_s)
             reason = "已到物理寿命上限" if kind == "lifetime" else f"空闲满 {limit} 秒且无兼容任务"
@@ -710,7 +712,7 @@ def _inspect_shared_in_tx(conn, check, name, vm, hid, iid):
     for slot in vm["slot_states"]:
         if slot["state"] == "resetting" and not slot.get("sync_failed"):
             changed |= _inspect_resetting_in_tx(check, name, slot, hid, iid)
-        elif slot.get("hold_from") in ("reset_timeout", "process_dead"):
+        elif allows_evidence(slot, "reset_retry"):
             changed |= _inspect_held_card_in_tx(check, name, slot, hid, iid)
     return changed
 
@@ -742,12 +744,12 @@ def _inspect_orphaned_and_idle_cards_in_tx(
     changed, _ = _ensure_lease_owner_checked_in_tx(grab, LS.ident(), now, pid=pid, owner=owner, events=events)
     changed |= bool(consume_terminals(conn, pid, grab, now, events=events))
     before = conn.total_changes, _launching_job_ids(grab)
-    candidates = []
-    if any(c.get("state") == "warm_idle" for c in warm.values()):
-        candidates = _queue_plan_in_conn(conn, pid, grab=grab, board_jobs=board_jobs, now=now, history=history, context=context)
+    cancelled = []
     can_release = prov_online and allow_release
+    occupied = _occupied_identities(conn, pid) if any(
+        c.get("state") in ("warm_idle", "releasing") for c in warm.values()) else set()
     check = _Inspection(
-        pid, owner, idle_release_s, grab, now, can_release, events, _shortest_jobs(candidates),
+        pid, owner, idle_release_s, grab, now, can_release, events, context or _QueueRound(), board_jobs, history, occupied,
         pending_bindings, pending_finish_recs, pending_lease_starts, pending_lease_resets,
     )
     for sname, card in list(warm.items()):
@@ -774,12 +776,11 @@ def _inspect_orphaned_and_idle_cards_in_tx(
                 continue
         # 重派前重验许可。已投递的旧指令可能已获 VM 释放锁，禁止直接恢复复用。
         if st == "releasing":
-            if not release_permit(card, grab, now, idle_s=idle_release_s):
+            if not current_release_permit_in_conn(
+                    conn, pid, grab, card, now, idle_release_s, board_jobs, history, check.context, occupied):
                 if grab.get("lease_frozen"):
                     continue
-                if op := card.pop("stop_op_id", None):
-                    _queue_cancel_in_tx(grab, op)
-                changed |= freeze_card(card, "stop_revalidate", "停卡许可已失效，待核对实例")
+                cancelled.append((sname, card))
                 continue
             if can_release:
                 nxt_retry = float(card.get("next_stop_retry_at") or 0)
@@ -823,6 +824,9 @@ def _inspect_orphaned_and_idle_cards_in_tx(
         # - reset_timeout 在 Agent 恢复在线后按原代次重查清理；
         # - start_timeout / start_uncertain 若快照中已出现四元组匹配的 busy/running 则恢复运行态。
         if st == "reconcile_hold":
+            if can_release and allows_evidence(card, "cancelled_idle") and card.get("cancelled_stop_op_id"):
+                cancelled.append((sname, card))
+                continue
             if _inspect_busy_or_idle_in_tx(conn, check, sname, card, hid, iid, st):
                 changed = True
             continue
@@ -832,6 +836,7 @@ def _inspect_orphaned_and_idle_cards_in_tx(
 
         if _inspect_busy_or_idle_in_tx(conn, check, sname, card, hid, iid, st):
             changed = True
+    changed |= recover_cancelled_stops_in_tx(conn, pid, grab, now, events, cancelled)
     # 恢复的空卡先参加本轮选单，下一轮沿用原空闲时钟核对释卡。
     if can_release:
         changed |= recover_idle_holds_in_tx(conn, pid, grab, now, events)

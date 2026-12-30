@@ -2626,7 +2626,7 @@ def provider_poll(
                 for updated in _provider_pick_batch(ch, pid, due):
                     deliv_ts = round(float(cur_now), 6)
                     count = int(updated.get("delivery_count") or 0) + 1
-                    if updated["op"] in ("new", "launch_worker"):
+                    if updated["op"] in ("new", "launch_worker", "stop"):
                         updated.pop("retry_at", None)
                         updated["picked_at"] = deliv_ts
                     else:
@@ -2672,7 +2672,7 @@ def provider_poll(
         # 仅在内存 HTTP 响应构造瞬间物化 launch_worker 短寿命 agent_token，明文永不落盘（P1-N08）
         try:
             delivery = dict(provider_boot_id=provider_boot_id, provider_sample_seq=provider_sample_seq,
-                            provider_observed_at=provider_observed_at) if item["op"] == "new" else None
+                            provider_observed_at=provider_observed_at) if item["op"] in ("new", "stop") else None
             mat = CLP.materialize_provider_command(pid, item, t=util.now() if t is None else now,
                                                    defer_frozen=True, delivery=delivery)
         except CLP.DispatchFrozen:
@@ -2685,19 +2685,8 @@ def provider_poll(
             except OSError:
                 pass
             continue
-        # 点 4 + P1-2：每次投递或重投 new/stop 均将供给侧同源逻辑坐标 (boot_id, sample_seq, observed_at) 持久化落库，彻底消除跨机墙钟比较
-        mat_op = str(mat.get("op") or "")
-        mat_oid = str(mat.get("op_id") or "")
-        if mat_op in ("new", "launch_worker"):
-            if not _confirm_provider_pick(ch, pid, item, deliv_ts_item):
-                continue
-        elif mat_op == "stop":
-            CLP.record_stop_op_delivered(
-                pid, mat_oid,
-                provider_boot_id=provider_boot_id,
-                provider_sample_seq=provider_sample_seq,
-                provider_observed_at=provider_observed_at,
-            )
+        if mat["op"] in ("new", "launch_worker", "stop") and not _confirm_provider_pick(ch, pid, item, deliv_ts_item):
+            continue
         cmds.append(mat)
     return {
         "ok": True,

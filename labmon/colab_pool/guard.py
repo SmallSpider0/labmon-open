@@ -7,16 +7,22 @@ from typing import Any, Mapping
 from ..i18n import notice
 from ..colab_vm_guard import RESULT_RESCUE_HARD_S, RESULT_RESCUE_S
 from ..state import load_json
+from . import card_lifecycle
+from .card_lifecycle import (
+    STOP_FIELDS, idle_projection, allows_evidence,
+    delivery_deadline, delivery_expired, transition,
+)
 from .model import (
-    LIVE_SESSION_STATUSES, _card_end, card_slots, effective_idle_release_s, is_pool_owned_session,
+    LIVE_SESSION_STATUSES, _card_end, _queue_cancel_in_tx, card_slots, effective_idle_release_s, is_pool_owned_session,
     managed_unconfirmed_cards, reconciled_sessions, session_changes_blocked, stop_kind,
 )
 
+CHANNEL_HOLDS = card_lifecycle.CHANNEL_HOLDS
+accepts_submitter = card_lifecycle.accepts_submitter
 PROVIDER_OFFLINE_FREEZE_S = 180
 SESSION_LIST_ALERT_STREAK = 2
 RELEASE_ALERT_GRACE_S = 60
 RESCUE_NOTIFY_GRACE_S = 60
-CHANNEL_HOLDS = ("agent_offline", "process_dead")
 GUARD_STATES = ("active", "idle", "rescuing", "releasing", "fallback")
 RESULT_STATES = ("not_required", "pending", "confirmed", "failed", "unknown")
 RESCUE_KEYS = ("sync_failed", "sync_fail_count", "rescue_started_at", "rescue_until", "rescue_hard_until",
@@ -69,8 +75,7 @@ def dispatch_block_reason(grab: Mapping[str, Any], health: ProviderHealth) -> st
 
 def _vm_stopping(card, rec=None, *, dispatch=True):
     """预约、追加与实际投递共用停止门禁，迟到的旧实例心跳不影响新实例。"""
-    if ((dispatch and card.get("disk_block")) or card.get("state") in ("draining_release", "releasing") or card.get("guard_state") in ("releasing", "fallback")
-            or any(card.get(k) for k in ("reset_release", "release_claimed", "agent_drained", "release_reason"))):
+    if card_lifecycle.stopping(card, dispatch=dispatch):
         return True
     if rec is None and card.get("instance_id") and card.get("host_id"):
         from .. import ephemeral as EP
@@ -87,11 +92,6 @@ def isolation_ready(hb, card):
     """两端均报告支持才允许发出隔离指令。"""
     return all(peer.get("guard_version") == 1 and type(peer.get("isolation_protocol")) is int
                and peer["isolation_protocol"] == 1 for peer in (hb, card))
-
-
-def accepts_submitter(card, job):
-    """同系统账号不能隔离跨成员读取。未确认副本在机时只给原提交者。"""
-    return not card.get("rescue_owner") or card["rescue_owner"] == job.get("submitted_by")
 
 
 def supply_blocked(pid: str, now: float) -> bool:
@@ -148,28 +148,19 @@ def enter_result_rescue(card: dict[str, Any], *, now: float, reason: str, remain
     return first
 
 
-def delivery_deadline(card: Mapping[str, Any]) -> float:
-    hard = card.get("rescue_hard_until", float("inf"))
-    if "delivery_until" in card:
-        return min(hard, card["delivery_until"])
-    if card.get("state") in ("resetting", "draining_release") and card.get("reset_since") is not None:
-        return min(hard, float(card["reset_since"]) + RESULT_RESCUE_HARD_S)
-    return hard
-
-
-def delivery_expired(card: Mapping[str, Any], *, now: float) -> bool:
-    """单次交付到期不代表计算已退出，也不授予物理释放权。"""
-    if card.get("result_state") == "confirmed":
-        return False
-    if card.get("drive_stage") == "expired" or card.get("hold_from") == "result_unconfirmed":
-        return True
-    if card.get("sync_mode") == "auto":
-        return now >= delivery_deadline(card)
-    return now >= card.get("rescue_hard_until", float("inf"))
-
-
 def all_slots_ended(card: Mapping[str, Any]) -> bool:
     return all(slot.get("compute_state") == "ended" for slot in card_slots(card))
+
+
+def result_release_decision(card: Mapping[str, Any], *, now: float) -> str:
+    if card.get("identity_conflict"):
+        return "hold"
+    if card.get("slot_states"):
+        # 先核对每个槽的退出证据，交付状态不能代替进程退出。
+        if not all_slots_ended(card) or any(result_release_decision(s, now=now) != "allow" for s in card_slots(card)):
+            return "hold"
+        return "allow"
+    return card_lifecycle.slot_result_release_decision(card, now=now)
 
 
 def hold_expired_result(card: dict[str, Any], *, now: float) -> bool:
@@ -186,49 +177,19 @@ def hold_expired_result(card: dict[str, Any], *, now: float) -> bool:
             card.setdefault("guard_reason", "result_unconfirmed")
             if card.get("sync_mode") == "auto":
                 card.update(drive_stage="expired", delivery_until=min(now, delivery_deadline(card)))
-    card.update(state="reconcile_hold", hold_from="result_unconfirmed", reconcile_reason="交付未确认，已保留实例和租约目录")
-    return True
-
-
-def result_release_decision(card: Mapping[str, Any], *, now: float) -> str:
-    if card.get("identity_conflict"):
-        return "hold"
-    if card.get("slot_states"):
-        # 先核对每个槽的退出证据，交付状态不能代替进程退出。
-        if not all_slots_ended(card) or any(result_release_decision(s, now=now) != "allow" for s in card_slots(card)):
-            return "hold"
-        return "allow"
-    if delivery_expired(card, now=now) or card.get("sync_failed") or card.get("rescue_started_at") is not None:
-        return "hold"
-    if card.get("sync_mode") == "auto" and (card.get("result_state") != "confirmed" or not card.get("drive_verified")):
-        return "hold"
-    if card.get("guard_version") and card.get("state") in ("busy", "start_pending") and (
-        card.get("guard_state") == "active" and not card.get("agent_drained")
-    ):
-        return "hold"
-    if card.get("result_state") in ("pending", "failed") or (
-        card.get("require_drive_sync") and card.get("result_state") != "confirmed"
-    ):
-        return "rescue"
-    return "allow"
+    return freeze_card(card, "result_unconfirmed", "交付未确认，已保留实例和租约目录")
 
 
 def freeze_card(card, cause, reason, *, now=None):
     """保留租约、执行身份和交付证据，等同一代次回报。"""
-    held = card.get("state") == "reconcile_hold"
-    if cause in CHANNEL_HOLDS:
-        # 新的故障使此前的空闲回报失效，但不能覆盖其他冻结原因。
-        if held and card.get("hold_from") not in CHANNEL_HOLDS:
-            return False
-        refresh = (now is not None and now > card.get("channel_lost_at", 0)
-                   and not card.get("attempt_id") and not card.get("pending_job") and not card.get("reset_gen"))
-        if refresh:
-            card["channel_lost_at"] = now
-        if held:
-            return refresh
-    elif held and card.get("hold_from") == cause:
+    decision = transition(card, "freeze", evidence={"cause": cause}, now=now)
+    if not decision.allowed:
         return False
-    card.update(state="reconcile_hold", hold_from=cause, reconcile_reason=reason)
+    if "refresh_channel" in decision.actions:
+        card["channel_lost_at"] = now
+        if card.get("state") == decision.state:
+            return True
+    card.update(state=decision.state, hold_from=cause, reconcile_reason=reason)
     return True
 
 
@@ -243,7 +204,7 @@ def may_have_started(slot):
     """启动未确认仍可能已执行。准备撤销和重置超时另有既定的对账路径。"""
     return slot.get("state") in ("busy", "start_pending") or (
         slot.get("state") == "reconcile_hold" and not slot.get("reset_gen") and
-        slot.get("hold_from") in ("start_uncertain", "start_timeout", "stale_gen_reject", *CHANNEL_HOLDS))
+        allows_evidence(slot, "running"))
 
 
 def _sync_lease_scope_aid(rec: Mapping[str, Any]) -> tuple[str | None, Mapping[str, Any] | None]:
@@ -353,17 +314,12 @@ def _idle_lease_matches(card, pl, session, provider):
                 pl_lid=pl.get("lease_id"), pl_gen=pl.get("lease_gen"), cleaned=True))
 
 
-def _idle_hold_ready(card, rec, session, provider, occupied, now):
-    """只解除已解绑空卡的通道冻结。清理回执与库内占用必须同时成立。"""
+def _idle_hold_ready(card, rec, session, provider, occupied, now, *, dispatch):
+    """已运行的卡须同时具备清理回执与库内空闲证据。"""
     from ..agent import AGENT_STALE_S
     hid, iid = card.get("host_id"), card.get("instance_id")
     if (not hid or not iid or hid in occupied or iid in occupied or card.get("warm_agent_ready") is not True
-            or any(card.get(k) for k in ("missing_count", "identity_conflict", "slot_states", "shared_slot", "orphan",
-                                         "release_after_cancel", "hold_after_cancel", "stop_op_id", "release_kind", "manual_stop"))
-            or any(card.get(k) is not None for k in (
-                "attempt_id", "job_id", "pending_job", "start_op_payload", "start_binding", "start_requests",
-                "reset_gen", "reset_attempt_id", "reset_lease_id", "cancel_prepare", "append_cancel", "last_cleanup",
-                "start_deadline", "start_accepted_at", "execution_gen", "reset_since"))):
+            or card.get("orphan") or card.get("release_kind")):
         return False
     pl = rec.get("pool_lease") or {}
     if (session.get("local_busy") is not False or session.get("guard_state") != "idle"
@@ -377,40 +333,89 @@ def _idle_hold_ready(card, rec, session, provider, occupied, now):
             or any(g.get("mem_used") for g in rec.get("gpus") or ())
             or rec.get("unmatched_running") or any(j.get("status") == "running" for j in rec.get("jobs") or ())):
         return False
-    return (not _vm_stopping(card, rec) and result_release_decision(card, now=now) == "allow"
+    return (not _vm_stopping(card, rec, dispatch=dispatch) and result_release_decision(card, now=now) == "allow"
             and _idle_lease_matches(card, pl, session, provider))
 
 
 def recover_idle_holds_in_tx(conn, pid, grab, now, events, *, source=None):
     """Agent 同步和周期巡检共用。只在有候选卡时读取一次供给快照和库内占用。"""
-    from .. import agent, ephemeral
-    cards = grab["warm_cards"]
-    candidates = [(name, c) for name, c in cards.items()
-                  if c.get("state") == "reconcile_hold" and c.get("hold_from") in CHANNEL_HOLDS
+    candidates = [(name, c) for name, c in grab["warm_cards"].items()
+                  if c.get("state") == "reconcile_hold" and allows_evidence(c, "channel_idle")
                   and not c.get("attempt_id") and c.get("host_id") and is_pool_owned_session(name, grab, pool_id=pid)
                   and (source is None or source.get("host_id") == c["host_id"])]
+    return _recover_idle_in_tx(conn, pid, grab, now, events, candidates, "channel_idle", source)
+
+
+def recover_cancelled_stops_in_tx(conn, pid, grab, now, events, candidates):
+    """只供停卡复核调用。未能同轮证实空闲就冻结，下一轮沿原撤单凭据重验。"""
+    from .. import agent
+    if not candidates:
+        return False
+    provider = agent.provider_status(pid, t=now, strict_read=True)
+    inflight = provider.get("inflight_ops") or ()
+    changed = False
+    for _, card in candidates:
+        if card.get("cancelled_stop_op_id") in inflight:
+            # 迟到的在途记录推翻了此前的撤单凭据，后续空闲报告不能再解冻。
+            card.pop("cancelled_stop_op_id")
+            changed = True
+        if card.get("state") == "releasing" and (op := card.pop("stop_op_id", None)):
+            _queue_cancel_in_tx(grab, op)
+            if (stop_kind(card) == "idle" and card.get("stop_delivered") is False
+                    and op not in inflight and not agent.provider_op_was_delivered(pid, op)):
+                card["cancelled_stop_op_id"] = op
+    proven = [(name, card) for name, card in candidates if card.get("cancelled_stop_op_id")]
+    changed |= _recover_idle_in_tx(conn, pid, grab, now, events, proven, "cancelled_idle", provider=provider)
+    for _, card in candidates:
+        if card.get("state") == "releasing":
+            changed |= freeze_card(card, "stop_revalidate", "停卡许可已失效，待核对实例")
+    return changed
+
+
+def _recover_idle_in_tx(conn, pid, grab, now, events, candidates, event, source=None, *, provider=None):
+    from .. import agent, ephemeral
     if not candidates or grab.get("lease_frozen"):
         return False
-    provider = agent.provider_status(pid, t=now)
-    live = reconciled_sessions(provider, cards)
-    if not live or provider.get("guard_version") != 1 or session_changes_blocked(provider, grab, pid):
+    provider = provider or agent.provider_status(pid, t=now)
+    live = reconciled_sessions(provider, grab["warm_cards"])
+    if not live or session_changes_blocked(provider, grab, pid) or (event == "cancelled_idle" and provider.get("inflight_ops")):
         return False
     occupied = _occupied_identities(conn, pid)
     changed = False
     for name, card in candidates:
-        rec = load_json(ephemeral._file(card["host_id"]), None)
-        if not rec or (source is not None and source.get("pool_lease") != rec.get("pool_lease")):
+        session = live.get(name, {})
+        idle = idle_projection(card) if event == "cancelled_idle" else card
+        hid, iid = idle.get("host_id"), idle.get("instance_id")
+        if (event == "cancelled_idle" and not any(idle.get(k) for k in (
+                "warm_agent_ready", "agent_launched", "vm_launch_op_id", "vm_init_attempt_id", "lease_gen",
+                "lease_id", "cleaned_attempt_id"))):
+            # 首次启动前没有 Agent 回执，须由供给端确认原会话仍在且没有执行。
+            verified = (any(idle.get(k) and idle[k] == session.get(k) for k in ("instance_id", "endpoint"))
+                        and (not hid or session.get("host_id") in (None, hid))
+                        and hid not in occupied and iid not in occupied and not idle_evidence_blocked(idle)
+                        and not idle_evidence_blocked(session) and session.get("local_busy") is False
+                        and session.get("status", "").upper() in LIVE_SESSION_STATUSES
+                        and session.get("result_state") in (None, "not_required")
+                        and not any(session.get(k) for k in ("attempt_id", "lease_id", "lease_gen", "remote_pid"))
+                        and session.get("guard_state") in (None, "", "idle"))
+        else:
+            rec = load_json(ephemeral._file(hid), None) if hid else None
+            verified = bool(provider.get("guard_version") == 1 and rec
+                            and (source is None or source.get("pool_lease") == rec.get("pool_lease"))
+                            and _idle_hold_ready(idle, rec, session, provider, occupied, now, dispatch=event == "channel_idle")
+                            and _online_pool_agent_host(hid, iid, t=now) is not None)
+        decision = transition(card, event, evidence={"idle_verified": verified}, now=now)
+        if not decision.allowed:
             continue
-        if not _idle_hold_ready(card, rec, live.get(name, {}), provider, occupied, now):
-            continue
-        if _online_pool_agent_host(card["host_id"], card["instance_id"], t=now) is None:
-            continue
-        card["state"] = "warm_idle"
+        if "clear_stop" in decision.actions:
+            for key in STOP_FIELDS:
+                card.pop(key, None)
+        card["state"] = decision.state
         if not isinstance(card.get("idle_since"), (int, float)):
             card["idle_since"] = round(now, 3)
         for key in ("hold_from", "reconcile_reason", "channel_lost_at"):
             card.pop(key, None)
-        events.append(dict(kind="grab", host=pid, msg=f"热卡 {name} 通道恢复，已核实空闲"))
+        events.append(dict(kind="grab", host=pid, msg=f"热卡 {name} {decision.message}"))
         changed = True
     return changed
 

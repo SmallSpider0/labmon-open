@@ -1,0 +1,260 @@
+"""热卡资格、冻结原因和状态转移。只读本轮证据，由调用方在原事务内执行决定。"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Mapping
+
+from ..colab_vm_guard import RESULT_RESCUE_HARD_S
+
+
+@dataclass(frozen=True)
+class HoldRule:
+    allow_evidence: frozenset[str]
+    recovery_path: str
+    forbidden_events: frozenset[str]
+    needs_manual: bool
+    occupies_capacity: bool = True
+    allow_dispatch: bool = False
+
+
+def _hold(path, *evidence, manual=False):
+    # 只有可信清单确认原实例消失才可统一结案，不能借此把旧卡恢复成待命。
+    allowed = frozenset((*evidence, "instance_gone"))
+    forbidden = frozenset({"channel_idle", "cancelled_idle", "running", "reset_retry", "dispatch"}) - allowed
+    return HoldRule(allowed, path, forbidden, manual)
+
+
+_CHANNEL = _hold("空卡双端核实，或按原代运行、清理回执结转", "channel_idle", "running", "cleaned")
+_START = _hold("原代确认运行或明确未执行后回排", "running", "unstarted")
+_LAUNCH = _hold("原实例首次同步补交，或确认实例消失", "launch_synced")
+HOLD_RULES = {
+    "agent_offline": _CHANNEL,
+    "process_dead": _hold(_CHANNEL.recovery_path, *_CHANNEL.allow_evidence, "reset_retry"),
+    "start_uncertain": _START,
+    "start_timeout": _START,
+    "stale_gen_reject": _START,
+    "reset_timeout": _hold("重派同代重置或接收迟到清理回执", "reset_retry", "cleaned"),
+    "reset_blocked": _hold("核实同代清理回执", "cleaned"),
+    "result_unconfirmed": _hold("确认交付并清理，或同代撤权隔离", "cleaned", "isolated"),
+    "cancel_prepare": _hold("原准备撤销回执结转", "prepare_cancelled"),
+    "launch_timeout": _LAUNCH,
+    "launch_failed": _LAUNCH,
+    "target_revoked": _hold("核对冷启预约与实例归属，确认消失后结案", manual=True),
+    "register_failed": _hold("核对注册环境，确认实例消失后结案", manual=True),
+    "start_failed": _hold("核对启动环境，确认实例消失后结案", manual=True),
+    "stopped": _hold("等待平台清单确认原实例消失"),
+    "stop_revalidate": _hold("核实未投递撤单和空卡，或等待原实例消失", "cancelled_idle"),
+}
+CHANNEL_HOLDS = tuple(k for k, rule in HOLD_RULES.items() if "channel_idle" in rule.allow_evidence)
+
+
+def allows_evidence(card, event):
+    rule = HOLD_RULES.get(card.get("hold_from"))
+    return bool(rule and event in rule.allow_evidence)
+
+
+def accepts_submitter(card, job):
+    """同系统账号不能隔离跨成员读取。未确认副本在机时只给原提交者。"""
+    return not card.get("rescue_owner") or card["rescue_owner"] == job.get("submitted_by")
+
+
+def delivery_deadline(card: Mapping[str, Any]) -> float:
+    hard = card.get("rescue_hard_until", float("inf"))
+    if "delivery_until" in card:
+        return min(hard, card["delivery_until"])
+    if card.get("state") in ("resetting", "draining_release") and card.get("reset_since") is not None:
+        return min(hard, float(card["reset_since"]) + RESULT_RESCUE_HARD_S)
+    return hard
+
+
+def delivery_expired(card: Mapping[str, Any], *, now: float) -> bool:
+    """单次交付到期不代表计算已退出，也不授予物理释放权。"""
+    if card.get("result_state") == "confirmed":
+        return False
+    if card.get("drive_stage") == "expired" or card.get("hold_from") == "result_unconfirmed":
+        return True
+    if card.get("sync_mode") == "auto":
+        return now >= delivery_deadline(card)
+    return now >= card.get("rescue_hard_until", float("inf"))
+
+
+def slot_result_release_decision(card: Mapping[str, Any], *, now: float) -> str:
+    """单槽交付核验。整卡有余槽时由 guard 逐槽汇总。"""
+    if card.get("result_held") or delivery_expired(card, now=now) or card.get("sync_failed") or card.get("rescue_started_at") is not None:
+        return "hold"
+    if card.get("sync_mode") == "auto" and (card.get("result_state") != "confirmed" or not card.get("drive_verified")):
+        return "hold"
+    if card.get("guard_version") and card.get("state") in ("busy", "start_pending") and (
+        card.get("guard_state") == "active" and not card.get("agent_drained")
+    ):
+        return "hold"
+    if card.get("result_state") in ("pending", "failed") or (
+        card.get("require_drive_sync") and card.get("result_state") != "confirmed"
+    ):
+        return "rescue"
+    return "allow"
+
+
+@dataclass(frozen=True)
+class Eligibility:
+    outcome: str
+    reason: str
+
+
+def stopping(card, *, dispatch):
+    """停止中的卡不能接单。磁盘限制只阻止派发，不阻止核实空闲后正常释放。"""
+    return bool((dispatch and card.get("disk_block")) or card.get("state") in ("draining_release", "releasing")
+                or card.get("guard_state") in ("releasing", "fallback")
+                or any(card.get(k) for k in ("reset_release", "release_claimed", "agent_drained", "release_reason")))
+
+
+START_FIELDS = ("start_op_payload", "start_binding", "start_requests", "start_deadline", "start_accepted_at")
+
+
+def _idle_blocker(card, now):
+    """排除看似空闲但仍有执行、交付或停机证据的卡。隔离后的副本另按提交者处理。"""
+    if card.get("identity_conflict") or card.get("orphan"):
+        return "identity"
+    if (any(card.get(k) for k in ("slot_states", "shared_slot", "active_slots", "active_attempt_ids", "local_busy"))
+            or any(card.get(k) is not None for k in (
+                "attempt_id", "job_id", "pending_job", *START_FIELDS,
+                "reset_gen", "reset_attempt_id", "reset_lease_id", "cancel_prepare", "append_cancel", "last_cleanup",
+                "execution_gen", "reset_since"))
+            or card.get("compute_state") not in (None, "ended")):
+        return "occupied"
+    if (stopping(card, dispatch=False) or card.get("guard_state") == "active" or any(card.get(k) for k in (
+            "stop_op_id", "release_kind",
+            "stop_requested", "release_after_cancel", "hold_after_cancel", "manual_stop", "reset_error"))):
+        return "stopping"
+    if (card.get("guard_state") == "rescuing" or card.get("sync_revoked") or card.get("isolation_gen")
+            or card.get("drive_stage") not in (None, "confirmed")
+            or (card.get("guard_version") and card.get("result_state") == "unknown")
+            or slot_result_release_decision(card, now=now if now is not None else 0) != "allow"):
+        return "result"
+    return None
+
+
+def card_eligibility(card, job=None, *, now=None, hardware_ok=False, lifetime_ok=False, match_only=False,
+                     queue_full=False, budget_ok=True, occupied=False):
+    """无任务时判定空卡能否释放。拼卡和推演只问匹配，执行占用由各自的槽位核对。"""
+    if card is not None:
+        if not match_only:
+            if card.get("state") != "warm_idle":
+                return Eligibility("hold", "state")
+            blocker = _idle_blocker(card, now)
+            if blocker or occupied:
+                return Eligibility("hold", blocker or "occupied")
+        if not accepts_submitter(card, job or {}) or (card.get("rescue_owner") and card.get("disk_block")):
+            return Eligibility("hold", "rescue_owner")
+        if card.get("disk_block"):
+            return Eligibility("releasable", "disk_block")
+        if not match_only and card.get("warm_agent_ready") and not card.get("instance_id"):
+            return Eligibility("keep_idle", "await_identity")
+    if job is None:
+        return Eligibility("releasable", "no_job")
+    if queue_full:
+        return Eligibility("releasable", "queue_full")
+    if not job.get("eligible", True):
+        return Eligibility("releasable", "job_ineligible")
+    if not hardware_ok:
+        return Eligibility("releasable", "hardware")
+    if not lifetime_ok:
+        return Eligibility("releasable", "lifetime")
+    if not budget_ok:
+        return Eligibility("releasable", "budget")
+    return Eligibility("dispatchable", "matched")
+
+
+# 仅撤去本轮自然空闲停止写入的字段，保留空闲起点和物理租约身份。
+STOP_FIELDS = ("stop_op_id", "release_kind", "release_reason", "releasing_since", "releasing_at",
+               "release_prov_base", "stop_delivered", "next_stop_retry_at", "stop_fail_count", "cancelled_stop_op_id")
+
+
+def idle_projection(card):
+    """只用于复核原空卡。能否真正回到待命由转移表决定。"""
+    idle = dict(card, state="warm_idle")
+    for key in STOP_FIELDS:
+        idle.pop(key, None)
+    return idle
+
+
+@dataclass(frozen=True)
+class Decision:
+    state: str
+    allowed: bool
+    reason: str
+    actions: tuple[str, ...]
+    message: str
+
+
+# 状态边与调用方提供的证据分开，登记动作仍由原事务执行。
+_EDGES = {
+    "freeze": (("warm_idle", "launching", "start_pending", "busy", "resetting", "draining_release",
+                "releasing", "reconcile_hold"), "reconcile_hold", "冻结复核"),
+    "running": (("start_pending", "busy", "reconcile_hold"), "busy", "本代已确认运行"),
+    "idle_stop": (("warm_idle", "releasing"), "releasing", "登记空闲停卡"),
+    "channel_idle": (("reconcile_hold",), "warm_idle", "通道恢复，已核实空闲"),
+    "cancelled_idle": (("releasing", "reconcile_hold"), "warm_idle", "已撤销未投递的空闲停卡"),
+    "reset_retry": (("reconcile_hold",), "resetting", "按原代次重派清理"),
+}
+
+
+def transition(card, event, *, evidence=None, policy=None, now=None):
+    """不修改卡片。拒绝时保持原状态，且不产生任何动作。"""
+    state = card.get("state")
+    proof = evidence or {}
+    edge = _EDGES.get(event)
+
+    def reject(reason):
+        return Decision(state, False, reason, (), "保持原状态")
+
+    if not edge or state not in edge[0]:
+        return reject("illegal_edge")
+    _, target, message = edge
+    held = state == "reconcile_hold"
+    actions: tuple[str, ...] = ()
+    if event == "freeze":
+        cause = proof.get("cause")
+        if cause not in HOLD_RULES:
+            return reject("unknown_hold")
+        if cause in CHANNEL_HOLDS:
+            if held and not allows_evidence(card, "channel_idle"):
+                return reject("protected_hold")
+            if (now is not None and now > card.get("channel_lost_at", 0) and not card.get("attempt_id")
+                    and not card.get("pending_job") and not card.get("reset_gen")):
+                actions = ("refresh_channel",)
+            elif held:
+                return reject("unchanged")
+        elif held and card.get("hold_from") == cause:
+            return reject("unchanged")
+    elif event == "idle_stop":
+        if card.get("missing_count") or policy != "idle" or (state == "releasing" and card.get("release_kind") != "idle"):
+            return reject("no_permit")
+        if card_eligibility(idle_projection(card) if state == "releasing" else card, now=now).outcome != "releasable":
+            return reject("protected")
+        actions = ("enqueue_stop",)
+    elif held and not allows_evidence(card, event):
+        return reject("wrong_evidence")
+    elif event == "running":
+        if not proof.get("lease_matched") or card.get("reset_gen"):
+            return reject("lease_unverified")
+        actions = ("clear_start",)
+    elif event == "reset_retry":
+        if not card.get("reset_gen") or not proof.get("ready"):
+            return reject("reset_unverified")
+        actions = ("retry_reset",)
+    else:
+        if card.get("missing_count") or not proof.get("idle_verified"):
+            return reject("idle_unverified")
+        idle = dict(card, state="warm_idle")
+        if event == "cancelled_idle":
+            if (card.get("release_kind") != "idle" or card.get("stop_delivered") is not False
+                    or not card.get("cancelled_stop_op_id") or card.get("stop_op_id")
+                    or card.get("stop_fail_count") or card.get("last_stop_error") or card.get("stop_error")
+                    or not isinstance(card.get("idle_since"), (int, float))):
+                return reject("stop_unverified")
+            idle = idle_projection(card)
+            actions = ("clear_stop",)
+        if card_eligibility(idle, now=now).outcome != "releasable":
+            return reject("protected")
+    return Decision(target, True, event, actions, message)

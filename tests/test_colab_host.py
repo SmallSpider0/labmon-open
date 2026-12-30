@@ -1112,9 +1112,9 @@ class ColabHostRedteamRegressionTest(MediumTest):
         d.poll_once()
         self.assertEqual(len(CH.ProviderLocalState(st_p, pid).pending_ack_items()), 0)
 
-    def test_p1_05_06_releasing_retry_alert_and_disappeared_card_convergence(self) -> None:
+    def _replace_disappeared_a100_with_t4(self, job_line: str) -> tuple[str, U.Ident]:
         pid, alice, _ = _seed_pool_env(self)
-        _enqueue_pool_job(pid, "proj-a", "jobs.txt", "j1 | python a.py", alice, t=T0)
+        _enqueue_pool_job(pid, "proj-a", "jobs.txt", job_line, alice, t=T0)
         _seed_created_card(pid, "labmon-pool-alice-z1")
         CLP.handle_provider_heartbeat(
             pid, {**_sample(T0 + 5), "reconciled": True, "sessions_ok": True, "sessions": [{"name": "labmon-pool-alice-z1", "endpoint": "e1", "accel": "A100", "high_mem": True}]},
@@ -1134,7 +1134,7 @@ class ColabHostRedteamRegressionTest(MediumTest):
         self.assertEqual(CLP.active_pool_hosts(pid), set())
         self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=T0 + 20)["warm_cards"], [])
 
-        # releasing 停卡连续失败 3 次：按退避重排、到点重试并发告警（P1-05 / P2-R02）
+        self.assertEqual(CLP.queue_ls(alice, "proj-a", pool_id=pid)[0]["rows"][0]["status"], "pending")
         CLP.update_pool_config(pid, {"idle_release_s": 0}, who=alice, t=T0 + 30)
         _seed_created_card(pid, "labmon-pool-alice-r9", T0 + 31)
         CLP.handle_provider_heartbeat(
@@ -1142,10 +1142,23 @@ class ColabHostRedteamRegressionTest(MediumTest):
                   "sessions": [{"name": "labmon-pool-alice-r9", "endpoint": "e9", "accel": "T4"}]},
             provider_id="p1", t=T0 + 31,
         )
+        return pid, alice
+
+    def test_requeued_job_uses_compatible_t4_before_idle_stop(self) -> None:
+        pid, alice = self._replace_disappeared_a100_with_t4("j1 | python a.py")
+        card = CLP.get_pool_host_view(pid, who=alice, t=T0 + 35)["warm_cards"][0]
+        self.assertEqual((card["state"], card["job_name"]), ("launching", "j1"))
+        self.assertNotIn("stop_op_id", card)
+
+    def test_p1_05_06_releasing_retry_alert_and_disappeared_card_convergence(self) -> None:
+        # 回排任务只接 A100，T4 才能自然空闲。连续失败 3 次后验证重试和告警（P1-05 / P2-R02）。
+        pid, alice = self._replace_disappeared_a100_with_t4("j1 | python a.py # gpu=A100")
         with mock.patch.object(CLP, "_notify_colab_grab") as notify_m:
             cur_t = T0 + 35
             for idx in range(3):
-                cur_stop = CLP.get_pool_host_view(pid, who=alice, t=cur_t)["warm_cards"][0]["stop_op_id"]
+                card = CLP.get_pool_host_view(pid, who=alice, t=cur_t)["warm_cards"][0]
+                self.assertEqual((card["state"], card["release_kind"]), ("releasing", "idle"))
+                cur_stop = card["stop_op_id"]
                 CLP.handle_provider_ack(
                     pid, {"op_id": cur_stop, "op": "stop", "ok": False, "confirmed": False, "session_name": "labmon-pool-alice-r9", "error": "net"},
                     provider_id="p1", t=cur_t, rng=random.Random(idx),

@@ -8,6 +8,7 @@ from .. import store as DB
 from ..colab_drive_sync import DriveSyncError, public_key, delivery_proof, valid_delivery
 from . import drive_plan as DP
 from ..colab_vm_guard import DRIVE_KEYS
+from .card_lifecycle import START_FIELDS
 from .guard import delivery_deadline, freeze_card, isolation_ready
 from .attempts import settle_stopped_in_tx, record_stage, mark_not_started, rollback_prepare, clear_reset, _enter_releasing_in_tx, _is_project_archived, _update_attempt_meta_in_tx
 from .model import (stop_kind, remove_cleaned_slot, slot_items, GRAB_LAUNCH_GRACE_S, ColabPoolError, _json_loads_dict, _queue_outbox_in_tx,
@@ -350,7 +351,7 @@ def cancel_preparation(conn, card, now, *, stopped=False, vm=None):
         for key in ("vm_launch_op_id", "vm_init_attempt_id", "lease_id", "lease_gen"):
             card.pop(key, None)
     DP.clear(card)
-    for key in ("start_op_payload", "start_deadline", "pending_job", "launch_op_id", "launch_deadline"):
+    for key in (*START_FIELDS, "pending_job", "launch_op_id", "launch_deadline"):
         card.pop(key, None)
     if not hot:
         card["state"] = "warm_idle"
