@@ -819,6 +819,24 @@ module.exports = function register(ctx) {
     const hostLabel = run(C, "hostShort(D.hosts[0])");
     has(svg, `等待 ${hostLabel} 的 A1 完成，预计 ${expectedAt} 解锁`, "单一可见上游依赖应展示主机、任务与预计解锁时间");
     has(svg, "等 他人任务 跑完才轮到", "脱敏依赖应仅显示他人任务占位");
+    // 历史终态记录（done/failed/stop）不得被当作上游依赖预计解锁时间
+    const D1 = clone(J("overview_pool_timeline.json"));
+    const oldEnd = now - 3600;
+    D1.occ[hostA] = [
+      {p: "proj-a", n: "A_old", lane: "q", t0: oldEnd - 1800, t1: oldEnd, g: [0], st: "done"},
+      {p: "proj-a", n: "A_fail", lane: "q", t0: oldEnd - 1800, t1: oldEnd, g: [0], st: "failed"},
+      {p: "proj-a", n: "A_stop", lane: "q", t0: oldEnd - 1800, t1: oldEnd, g: [0], st: "stop"},
+      {p: "proj-a", n: "B_hist", lane: "q", t0: now + 600, t1: now + 2400, g: [0], st: "plan", pool_plan: true, wait: [["proj-a", "A_old"]]},
+      {p: "proj-a", n: "B_fail", lane: "q", t0: now + 2400, t1: now + 3600, g: [0], st: "plan", pool_plan: true, wait: [["proj-a", "A_fail"]]},
+      {p: "proj-a", n: "B_stop", lane: "q", t0: now + 3600, t1: now + 4800, g: [0], st: "plan", pool_plan: true, wait: [["proj-a", "A_stop"]]},
+    ];
+    const C1 = ovCtx(D1, RR, "#/");
+    run(C1, "render(true); drawTimeline()");
+    const svg1 = el(C1, "tlbox").innerHTML;
+    has(svg1, "等 A_old 跑完才轮到", "仅存在 done 历史行时必须回退通用等待文案");
+    has(svg1, "等 A_fail 跑完才轮到", "仅存在 failed 历史行时必须回退通用等待文案");
+    has(svg1, "等 A_stop 跑完才轮到", "仅存在 stop 历史行时必须回退通用等待文案");
+    ok(!svg1.includes("解锁"), "历史终态记录不得展示预计解锁时间");
     // occItemEq 必须识别 wait 与 3 元素 any 差异
     ok(run(C, 'occItemEq({st:"plan",p:"a",n:"b",wait:[["a","u"]]}, {st:"plan",p:"a",n:"b",wait:[["a","u"]]}) === true'), "相同 wait 应相等");
     ok(run(C, 'occItemEq({st:"plan",p:"a",n:"b",wait:[["a","u"]]}, {st:"plan",p:"a",n:"b",wait:[["a","u","any"]]}) === false'), "不同长度 wait 项不得误判相等");

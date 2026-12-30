@@ -4503,7 +4503,7 @@ function occWaitDepTip(x) {
       for (const [hid, rows] of Object.entries(occ)) {
         if (!Array.isArray(rows) || hid.startsWith("pool:")) continue;
         for (const r of rows) {
-          if (!r || r.other || r.p !== dp || r.n !== dn) continue;
+          if (!r || r.other || (r.st !== "run" && r.st !== "plan") || r.p !== dp || r.n !== dn) continue;
           const end = tlNum(r.t1);
           if (end == null) continue;
           if (!hit || end > hit.t1) hit = {dep, hid, t1: end};
