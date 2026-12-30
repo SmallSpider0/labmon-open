@@ -3012,7 +3012,7 @@ def _keep_usage(
             row["pool"] = r["pool"]
         if r.get("stop_reason") in WP.STOP_REASONS and not (r.get("fenced") or r.get("void")):
             row["stop_reason"] = r["stop_reason"]
-        for k in ("attempt", "shared", "joint", "generation", *FAIR_FIELDS, *WP.RUNTIME_FIELDS, "c_spans", "c_gpu_s", "attempt_id", "min", "sus", "cards", "gpu_s", "cores_mean", "cpu_s", "est_min", "tag", "gpu", "gpu_models", "conc", "ram_peak", "vram_peak", "vram_card_peak", "cores_peak", "give", "oom", "rc", "kind", "est", "cpus", "timeout_inst", "accel", "cu_rate", "mem_gb", "eph", "v_back", "v_tail"):
+        for k in ("attempt", "shared", "joint", "generation", *FAIR_FIELDS, *WP.RUNTIME_FIELDS, "c_spans", "c_gpu_s", "attempt_id", "min", "sus", "cards", "gpu_s", "cores_mean", "cpu_s", "est_min", "tag", "gpu", "gpu_models", "conc", "ram_peak", "vram_peak", "vram_card_peak", "cores_peak", "give", "oom", "rc", "kind", "est", "cpus", "timeout_inst", "accel", "cu_rate", "mem_gb", "eph", "colab_instance", "v_back", "v_tail"):
             if r.get(k) is not None:
                 row[k] = r[k]
         row["ngpu"] = r["ngpu"] if r.get("ngpu") is not None else len(g)

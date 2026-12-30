@@ -121,6 +121,7 @@ class _HostTraits(_HostId, storage.HostStorage, total=False):
     ephemeral: bool
     colab_pool: str | None
     personal_pool: str | None
+    colab_instance: bool
     mode: str
     project: str
     instance_id: str | None

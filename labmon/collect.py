@@ -33,6 +33,7 @@ from . import agent as AG
 from . import caps as CP
 from . import disk as DK
 from . import ephemeral as EP
+from .colab_pool import budgets, quota
 from . import failures as F
 from . import fleetops as FO
 from . import i18n
@@ -1303,6 +1304,8 @@ def _push_host_sample(h: dict, hcaps: HostCaps, p: dict | None, err: str | None,
           "accel": p.get("accel") if p else None,
           "spec": p.get("spec") if p else None,      # 规格（#677，ephemeral.spec_of）：页面经 common.js ephemeralSpec 分组
           "cu_rate": p.get("cu_rate") if p else None}
+    if p:
+        EP._attach_colab_pool(hd, p)
     if p and p.get("running_n") is not None:
         hd["running_n"] = int(p["running_n"])
     if p and p.get("age") is not None:
@@ -1374,8 +1377,8 @@ def _probe_host_card(h: dict, hcaps: HostCaps, p: dict | None, err: str | None, 
             "handover_until": h.get("handover_until"),
             "artifact_dir": h.get("artifact_dir"),
             "want_stop": bool(h.get("want_stop")),
-            **({"colab_pool": str(h["colab_pool"])} if h.get("colab_pool") else {}),
         })
+        EP._attach_colab_pool(hd, h)
     if bop:
         ov = FO.op_view(bop["kind"], admin=owner_admin, label_override=bop.get("label"))
         hd["op_kind"], hd["op_label"] = ov["kind"], ov["label"]
@@ -3403,7 +3406,7 @@ def _gpu_idle_alerts(cfg: dict, snap: dict, glob_snap: dict, hist: list[dict], h
     phase_mode = EP.phase_gpu_idle_mode(hd.get("phase"), running_gpu_jobs) if tight_idle else "running"
     if tight_idle:
         if EP._valid_cu_rate(hd.get("cu_rate")) is None and spec_rates is None:
-            spec_rates = EP.spec_cu_rates(t)
+            spec_rates = budgets.spec_cu_rates(t)
         eff_min, _cu_rate, rate_desc = EP.gpu_idle_threshold(hd, al_cfg["gpu_idle_min"], spec_rates=spec_rates)
     else:
         eff_min, rate_desc = float(al_cfg["gpu_idle_min"]), ""
@@ -4110,8 +4113,8 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
     - host_down:<主机>:<实例>（to=both）：运行中失联/被回收（取代旧 ephemeral_down）；
     - host_expiring:<主机>:<实例>（to=both）：在线且连续运行满 22h（距 24h 上限 ≤ 2h），或在跑任务预计结束明显越过 24h 释放线（取代旧 ephemeral_ttl_warn）；
     - ephemeral_dup（to=agent）：同项目多实例重复 job_id；
-    - ephemeral_unmonitored（to=both）：项目主人的 Colab 活跃数连续两次同步都多于看板在线临时主机数（EP.unmonitored_colab，#676）；
-    - colab_budget（to=both）：本项目有在线 Colab 实例时，项目主人的 CU 按当前速率撑不到在跑任务的预计结束，或余额低于 EP.COLAB_LOW_CU（EP.colab_budget，#700）。
+    - ephemeral_unmonitored（to=both）：项目主人的 Colab 活跃数连续两次同步都多于本池在线 Colab 实例数（budgets.unmonitored_colab，#676）；
+    - colab_budget（to=both）：本项目有在线 Colab 实例时，项目主人的 CU 按当前速率撑不到在跑任务的预计结束，或余额低于 quota.COLAB_LOW_CU（budgets.colab_budget，#700）。
       key 按成立的条件种类（short、low），条件不变不重复叫醒；摘要过时或速率为 0（同步早于开机）不报。"""
     alerts = snap["alerts"]
     lane_host = {ln["id"]: ln["host"] for ln in snap["lanes"]}
@@ -4204,7 +4207,7 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
             i18n.Notice(f"同项目多个临时实例同时在跑任务 {jid}（{hosts_s}）{art_s}：存在云盘并发写入冲突风险，请核对并停止重复实例",
                         "notify.ephemeral_dup", {"job": jid}),
         ))
-    for um in EP.unmonitored_colab(cfg["id"], t):
+    for um in budgets.unmonitored_colab(cfg["id"], t):
         extra = um["active"] - um["online"]
         head = (f"Colab 上有 {um['active']} 台实例在计费，看板只在线 {um['online']} 台：{extra} 台没接上看板"
                 f"（{fmt_time(um['since'])} 起连续同步都多，最近一次 {fmt_time(um['updated'])}），可能卡在接入监控之前空烧额度")
@@ -4215,7 +4218,7 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
                      f"卡住或不再需要的 labmon colab stop -s <会话> 止损；不是本会话开的先问用户。"
                      f"处理完 labmon colab sync 一次，活跃数不再多于在线数告警即消失")
         alerts.append(alert(f"ephemeral_unmonitored:{um['user']}:{round(um['since'])}", "both", agent_msg, i18n.Notice(page_msg, "notify.unmonitored", {"count": extra})))
-    cb = EP.colab_budget(cfg["id"], snap, t, rates=False) if any(
+    cb = budgets.colab_budget(cfg["id"], snap, t, rates=False) if any(
         (caps_of_entry(h).source == "ephemeral" and h.get("ok")) or h.get("colab_pool")
         for h in snap["hosts"]
     ) else None
@@ -4223,7 +4226,7 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
         kinds = [k for k in ("short", "low") if cb[k]]
         # 项目告警进项目快照，看得到这个项目的管理员也看得到：只写结论，不写余额、速率这些个人数字（只本人可见，见 labmon status 的「Colab 额度」段）
         why = ([f"按当前速率撑不到本项目在跑 Colab 任务的预计结束 {fmt_time(cb['run_end'])}"] if cb["short"] else []) \
-            + ([f"余额低于 {EP.COLAB_LOW_CU:g} CU"] if cb["low"] else [])
+            + ([f"余额低于 {quota.COLAB_LOW_CU:g} CU"] if cb["low"] else [])
         head = f"Colab 额度告急：{'；'.join(why)}"
         page_msg = f"{head}，去充值或停掉不急的实例"
         agent_msg = (f"{head}。数字看 labmon status 的「Colab 额度」段；先让在跑任务把 checkpoint 存到 Drive，别再往 Colab 加新任务；"
@@ -4780,7 +4783,7 @@ def disk_low_alert(caps: HostCaps, hid: str, label: str, path: str, mount_label:
 def session_first(item: dict) -> bool:
     """会话可先处理的双端告警，保持原受众及唤醒键。"""
     return (item.get("to") == "both" and not item.get("wait_escalated")
-            and item["key"].startswith(("gpu_idle:", "throttle:", "host_cut:", "colab_budget:")))
+            and item["key"].startswith(("gpu_idle:", "throttle:", "host_cut:", "ephemeral_unmonitored:", "colab_budget:")))
 
 
 def alert(key: str, to: str, msg: str, page: str | None = None) -> dict:

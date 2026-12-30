@@ -1306,6 +1306,7 @@ class _AgentSync:
                     for row in self.usage:
                         r2 = dict(row)
                         r2["eph"] = 1
+                        r2["colab_instance"] = h.get("colab_instance", False)
                         if accel_v and not r2.get("accel"):
                             r2["accel"] = accel_v
                         if cu_v is not None and r2.get("cu_rate") is None:

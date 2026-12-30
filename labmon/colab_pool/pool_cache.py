@@ -97,11 +97,12 @@ def balance_sig(db, user, pools):
 
 def instances(records, ep, now, visible=None, leased=()):
     """保留参与供给和计费的实例状态。在线仅看是否越过超时线，离线才用结束时刻。"""
+    from .ownership import is_colab_instance
     active = {id(r) for r in ep._active_agent_records(records, now)}
     result = []
     for r in records:
         host, pid = r.get("host_id"), r.get("colab_pool") or r.get("personal_pool")
-        if not (r.get("colab_pool") or ep._is_colab_rec(r)):
+        if host not in leased and not is_colab_instance(r):
             continue
         if visible is not None and pid and pid not in visible and host not in leased:
             # 跨池仅共享在线实测单价，其他池的心跳和结束时间与本次展示无关。

@@ -26,15 +26,16 @@ from .billing import (
     _QueueBudget, _positive_finite_float, physical_occupancy, record_compute_end, _effective_job_limits, _pool_balance_cu_in_conn, _pool_defaults_in_conn, _reconcile_attempt_cu_in_tx,
     _reserve_cu_check_in_conn, _reserved_cu_in_conn,
 )
+from .ownership import is_colab_pool_id
 from .model import (
-    _drive_hints, _reparse_queued_job,
+    instance_leases, _drive_hints, _reparse_queued_job,
     _grab_already_delivered, _is_cpu_only_hints, job_targets, _pool_effective_targets,
     SNAPSHOT_BYTES, SNAPSHOT_LINES, LOG_MAX_BYTES, lease_work_dir,
     job_resource_hints, card_slots, detach_stopped_slots, remove_cleaned_slot, project_vm_identity, slot_items, slot_resources, _save_grab_in_tx, INFLIGHT_GRAB_STATES, ColabPoolError, effective_cap, DEFAULT_MAX_CONCURRENT, KILL_STAGE_LABELS, USER_ID_RE, _ACCEL_CANON,
     _blank_colab_grab, _has_provider_baseline, _json_dumps, _json_loads_dict, _launching_job_ids,
     _launching_queue_counts, _mapping_or_empty, _merge_provider_baseline, _norm_colab_grab,
     _provider_sample_baseline, _provider_row, _queue_cancel_in_tx, _queue_outbox_in_tx, canonical_pool_id, log_snapshot, colab_pool_id,
-    colab_pool_owner, is_colab_pool_id, is_managed_session_name, is_pool_owned_session,
+    colab_pool_owner, is_managed_session_name, is_pool_owned_session,
 )
 from .schedule import estimate_job, job_eligibility, _job_matches_card, _rank_and_forecast, _Forecast, _QueueRound
 from .pools import _POOL_SELECT, _member_fairness, _ensure_pool_row_in_tx, _is_member_in_conn, _require_member_in_tx, ensure_migrated, is_owner
@@ -914,53 +915,81 @@ def release_lease(lease_id: str, *, state: str = "released", t: float | None = N
 
 
 def active_pool_hosts_map(*, t: float | None = None) -> dict[str, dict[str, Any]]:
-    """一次查询返回当前全部未过期活跃/释放中租约的 host_id -> 租约绑定映射（P1-05/P2-08 单轮加载）。"""
-    now = util.now() if t is None else float(t)
+    """一次加载全部活跃和释放中的租约。"""
     with DB.colab_read_conn() as conn:
-        if conn is None:
-            return {}
-        rows = conn.execute(
-            "SELECT host_id, pool_id, project, job_id, attempt_id, instance_id, holder, state, lease_id "
-            "FROM colab_leases WHERE state = 'releasing' OR (state = 'active' AND (expires_at IS NULL OR expires_at > ?))",
-            (now,),
-        ).fetchall()
-    out: dict[str, dict[str, Any]] = {}
-    for hid, pid, proj, jid, aid, inst_id, holder, st, lid in rows:
-        if hid:
-            out[str(hid)] = {
-                "host_id": str(hid), "pool_id": str(pid), "project": str(proj),
-                "job_id": int(jid) if jid is not None else None,
-                "attempt_id": str(aid) if aid else None,
-                "instance_id": str(inst_id) if inst_id else None,
-                "holder": str(holder or ""), "state": str(st), "lease_id": str(lid),
-            }
-    return out
+        return instance_leases(conn, util.now() if t is None else t) if conn else {}
 
 
 def active_lease_for_host(host_id: str, *, t: float | None = None) -> dict[str, Any] | None:
-    """查询指定 host_id 当前有效的池卡槽租约绑定（供 ephemeral 服务端统一解析归属，P1-05）。"""
     if not host_id:
         return None
-    now = util.now() if t is None else float(t)
     with DB.colab_read_conn() as conn:
-        if conn is None:
-            return None
-        row = conn.execute(
-            "SELECT host_id, pool_id, project, job_id, attempt_id, instance_id, holder, state, lease_id "
-            "FROM colab_leases WHERE host_id = ? "
-            "AND (state = 'releasing' OR (state = 'active' AND (expires_at IS NULL OR expires_at > ?))) LIMIT 1",
-            (host_id, now),
-        ).fetchone()
-    if row is None:
-        return None
-    hid, pid, proj, jid, aid, inst_id, holder, st, lid = row
-    return {
-        "host_id": str(hid), "pool_id": str(pid), "project": str(proj),
-        "job_id": int(jid) if jid is not None else None,
-        "attempt_id": str(aid) if aid else None,
-        "instance_id": str(inst_id) if inst_id else None,
-        "holder": str(holder or ""), "state": str(st), "lease_id": str(lid),
-    }
+        return instance_leases(conn, util.now() if t is None else t, host_id).get(host_id) if conn else None
+
+
+def register_instance(rec, old, now, *, materialized_job=None):
+    from .. import users as U
+    from .ownership import registration
+
+    hid = rec["host_id"]
+    return registration(rec, {hid: active_lease_for_host(hid, t=now)}, U.owner_of,
+                        old=old, materialized_job=materialized_job)
+
+
+def record_instance_end(rec, ended_at):
+    """只为实际计费池保留待结算区间，普通临时机不写入池状态。"""
+    from .. import users as U
+    from .billing import record_ended_instance
+    from .ownership import instance_pool, is_colab_instance, matching_lease
+    from .quota import _fnum
+
+    et = round(_fnum(ended_at) or 0., 3)
+    if et <= 0 or not LS.primary():
+        return
+    hid = rec["host_id"]
+    lease = matching_lease(rec, {hid: active_lease_for_host(hid, t=et)})
+    if not is_colab_instance(rec, lease):
+        return
+    pid = instance_pool(rec, lease, U.owner_of)
+    if not pid:
+        return
+    acc = U.account(colab_pool_owner(pid))
+    if not acc:
+        return
+    start = _fnum(rec.get("started_at") or rec.get("first_seen")) or et
+    managed = bool(lease or rec.get("colab_pool"))
+    span = dict(host_id=hid, instance_id=rec.get("instance_id"), project=rec.get("project"),
+                colab_pool=pid if managed else None, billing_kind="pool" if managed else "personal",
+                started_at=round(min(start, et), 3), ended_at=et, cu_rate=rec.get("cu_rate"))
+    record_ended_instance(acc["name"], span, last_ended_at=et, create_if_missing=True, t=et)
+
+
+def backfill_rate(user, observed, saved, t, wake):
+    """结算后复核当前样本、唯一在线实例和租约。只改最新记录的空单价。"""
+    from .. import ephemeral as EP
+    from . import model
+    with EP._locked():
+        records = EP._load_all_unlocked()
+        with DB.colab_read_conn() as conn:
+            if conn is None:
+                return
+            with conn:
+                conn.execute("BEGIN")
+                row = model._provider_row(conn, model.colab_pool_id(user))
+                current = model._json_loads_dict(row[0]) if row else {}
+                if any(current.get(k) != saved.get(k) for k in ("active_at", "metrics_updated", "rate", "active")):
+                    return
+                obs = model.observe_instances(user, records, model.instance_leases(conn, t))
+        if len(obs.online) != 1:
+            return
+        candidate = obs.online[0]
+        if any(candidate.get(k) != observed.get(k) for k in ("host_id", "instance_id", "project", "first_seen")):
+            return
+        rec = next(r for r in records if r["host_id"] == candidate["host_id"])
+        if rec.get("cu_rate") is None:
+            EP.save_json(EP._file(rec["host_id"]), dict(rec, cu_rate=saved["rate"]))
+            if wake is not None and rec.get("project"):
+                wake.append(rec["project"])
 
 
 def active_pool_hosts(pool_id: str) -> set[str]:

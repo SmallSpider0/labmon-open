@@ -1853,8 +1853,11 @@ class ColabPoolRecheckRegressionTest(MediumTest):
         EP.push({"host_id": "vm-re", "instance_id": "i-new", "project": "proj-b",
                  "jobs": [{"id": "mat1", "status": "running", "start_ts": T0 + 1}]}, who="bob", who_role="user", t=T0 + 1)
         rec_new = next(r for r in EP._load_all_cached() if r["host_id"] == "vm-re")
-        self.assertFalse(EP._belongs_to_user(rec_new, U.account("alice")))
-        self.assertTrue(EP._belongs_to_user(rec_new, U.account("bob")))
+        from labmon.colab_pool import ownership
+        lease = ownership.matching_lease(rec_new, CLP.active_pool_hosts_map(t=T0 + 1))
+        self.assertIsNone(lease)
+        self.assertEqual(ownership.instance_pool(rec_new, lease, U.owner_of), "colab:bob")
+        self.assertFalse(ownership.is_colab_instance(rec_new, lease))
         cfg = dict(CF.load(PJ.cfg_file("proj-b")), hosts=[{"id": "vm-re", "label": "Re", "ephemeral": True, "ssh": None, "returned": None, "mounts": [], "checks": [], "shared": [], "worker_home": ""}],
                    queues=[{"id": "ephemeral:vm-re", "host": "vm-re", "root": "ephemeral/vm-re", "jobs": EP.EPHEMERAL_QUEUE, "type": "ephemeral", "discover": False, "reg": True, "reg_live": True, "hide_done_hours": 24, "read_via": None, "label": ""}])
         snap = CL.build(cfg, {"vm-re": EP.as_probe("vm-re", T0 + 2)}, PJ.out_dir("proj-b"), t=T0 + 2)
@@ -1998,9 +2001,10 @@ class ColabPoolRecheckRegressionTest(MediumTest):
         EP.save_colab("alice", {"balance": 100.0, "rate": 10.0, "updated": T0 + 100}, t=T0 + 100)
         ap = CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "jp", host_id="vm-cu", instance_id="i-pool", cu_rate=5.0, t=T0 + 100)
         CLP.record_attempt_finish(ap["attempt_id"], status="done", rc=0, t=T0 + 130)
-        pers_rec = {"host_id": "vm-cu", "instance_id": "i-pers", "project": "proj-a", "billing_kind": "personal",
+        from labmon.colab_pool.ownership import UsageSample
+        pers_rec = {"colab_instance": True, "host_id": "vm-cu", "instance_id": "i-pers", "project": "proj-a", "billing_kind": "personal",
                     "state": "down", "started_at": T0 + 130, "ended_at": T0 + 160, "cu_rate": 5.0}
-        CLP.save_provider_state("alice", {}, patch={"balance": 90.0, "rate": 0.0, "updated": T0 + 160}, explicit_updated=True, active_recs=[pers_rec], t=T0 + 160)
+        CLP.save_provider_state("alice", {}, patch={"balance": 90.0, "rate": 0.0, "updated": T0 + 160}, explicit_updated=True, sample=UsageSample([pers_rec]), t=T0 + 160)
         led = CLP.cu_ledger("colab:alice", who=alice, since=T0 + 100)
         self.assertAlmostEqual(led["by_kind"]["pool_job"], 5.0, places=3)
         self.assertAlmostEqual(led["by_kind"]["personal"], 5.0, places=3)
@@ -2231,7 +2235,7 @@ class ColabPoolRecheckRegressionTest(MediumTest):
         )
         CLP.record_attempt_finish(att2["attempt_id"], status="done", rc=0, t=T0 + 4500)
         EP.push({
-            "host_id": "vm-own", "instance_id": "inst-o2", "project": "proj-a",
+            "host_id": "vm-own", "instance_id": "inst-o2", "project": "proj-a", "kind": "colab",
             "cu_rate": 10.0, "started_at": T0 + 4500,
             "jobs": [{"id": "p1", "status": "running", "start_ts": T0 + 4500}],
         }, who="alice", who_role="user", t=T0 + 7190)

@@ -620,7 +620,7 @@ class ServeApiMatrixTest(MediumTest):
             mock.patch.object(S.DP, "tell_sessions", return_value={"msg": "ok", "notified": 0}),
             mock.patch.object(S.EP, "push", return_value=({"ok": True}, False)),
             mock.patch.object(S.EP, "register_agent", return_value=({"ok": True, "project": "p-alice"}, False)),
-            mock.patch.object(S.EP, "save_colab", return_value={"online_count": 0}),
+            mock.patch.object(S.budgets, "save_colab", return_value={"online_count": 0}),
             mock.patch.object(S.EP, "cleanup", return_value={"removed": [], "projects": []}),
             mock.patch.object(S.EP, "owner_project", side_effect=lambda hid: "p-alice" if hid == "eph-1" else None),
             mock.patch.object(S.EP, "request_stop", return_value={"ok": True, "project": "p-alice"}),

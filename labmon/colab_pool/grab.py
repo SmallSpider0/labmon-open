@@ -18,7 +18,7 @@ from .. import util
 from ..records import log_events
 from ..state import load_json
 
-from . import dispatch_queue
+from . import budgets, dispatch_queue
 from .grab_policy import (
     Change, HARD_REASONS, _try_count, account_blocked, allocate, backoff_stage, record_retry,
     recoverable_trip, schedule_probe, web_inflight_block,
@@ -1200,18 +1200,17 @@ def _save_heartbeat_metrics(
     has_drive_sum = isinstance(body.get("drive_summary"), Mapping)
     has_drive = isinstance(body.get("drive"), Mapping)
     if has_drive or (isinstance(raw_usage, Mapping) and raw_usage):
-        from .. import ephemeral as EP
         raw_usage = raw_usage if isinstance(raw_usage, Mapping) else {}
         usage_patch = dict(raw_usage)
         sampled_at = _extract_usage_sampled_at(body, raw_usage)
         if raw_usage and sampled_at is not None:
-            usage_patch.setdefault("updated", sampled_at)
+            usage_patch["updated"] = sampled_at
         if isinstance(body.get("drive"), Mapping):
             usage_patch["drive"] = dict(body["drive"])
         if has_drive_sum:
             usage_patch["drive_summary"] = dict(body["drive_summary"])
         try:
-            EP.save_colab(owner, usage_patch, t=now)
+            budgets.save_colab(owner, usage_patch, t=now)
             usage_saved = True if raw_usage else None
             if has_drive_sum or has_drive:
                 drive_saved = True
@@ -1878,7 +1877,7 @@ def _handle_usage_ack(
     raw_usage = body.get("usage")
     has_usage = ok and isinstance(raw_usage, Mapping) and bool(raw_usage)
     sampled_at = _extract_usage_sampled_at(body, raw_usage) if has_usage and isinstance(raw_usage, Mapping) else None
-    # 与 ephemeral.save_colab 一致钳位至 now + 60s，防止异常时钟漂移
+    # 与 budgets.save_colab 一致钳位至 now + 60s，防止异常时钟漂移
     eff_sampled = round(min(sampled_at, now + 60.0), 3) if sampled_at is not None else None
     owner = ""
 

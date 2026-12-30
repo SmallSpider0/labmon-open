@@ -11,10 +11,14 @@ import sqlite3
 import threading
 from pathlib import Path
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Iterable, Sequence, cast
+from typing import TYPE_CHECKING, Any, Iterable, Sequence
 
 from .. import fleetgrab as FG
 from . import dispatch_queue
+from .ownership import (
+    COLAB_ACCEL_SPECS, VALID_COLAB_ACCELS, USER_ID_RE,
+    ColabPoolError, canonical_pool_id, is_colab_pool_entry, colab_pool_id, colab_pool_owner,
+)
 from .grab_history import split_history
 from .grab_policy import web_inflight_block
 from .. import store as DB
@@ -32,9 +36,6 @@ _POOL_SELECT = (
 )
 
 
-COLAB_POOL_PREFIX = "colab:"
-USER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
-COLAB_POOL_RE = re.compile(r"^colab:[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 DEFAULT_MAX_CONCURRENT = 5
 PACK_POLICIES = ("pool", "same_user", "off")
 DEFAULT_PACK_POLICY = PACK_POLICIES[0]
@@ -323,55 +324,9 @@ def _update_mem_watermark(pid: str | None, **sample: Any) -> None:
         _advance_watermark(_MEM_WATERMARKS.setdefault(key, {}), **sample)
 
 
-class ColabPoolError(Exception):
-    """Colab 池配置、权限或原生队列操作错误，附带 HTTP 状态码。"""
-
-    def __init__(self, code: int, msg: str) -> None:
-        super().__init__(msg)
-        self.code = int(code)
-        self.msg = str(msg)
-
-
 def _max_batch_lines() -> int:
     from .. import queuectl as QCTL
     return int(QCTL.MAX_BATCH_LINES)
-
-
-def _cu_grant_tol() -> float:
-    from .. import ephemeral as EP
-    return float(EP.CU_GRANT_TOL)
-
-
-def is_colab_pool_entry(hid: object) -> bool:
-    """判断入口字符串是否以 colab: 开头（供 config.is_entry 统一识别）。"""
-    return isinstance(hid, str) and hid.startswith(COLAB_POOL_PREFIX)
-
-
-def is_colab_pool_id(hid: object) -> bool:
-    """判断字符串是否为合法的 colab:<owner> 池标识。"""
-    return isinstance(hid, str) and bool(COLAB_POOL_RE.fullmatch(hid))
-
-
-def colab_pool_owner(hid: object) -> str | None:
-    """从 colab:<owner> 提取 owner 部分，非法返回 None。"""
-    if not is_colab_pool_id(hid):
-        return None
-    return cast(str, hid)[len(COLAB_POOL_PREFIX):]
-
-
-def colab_pool_id(owner: str) -> str:
-    """按账号名构造规范化 Colab 池 ID（colab:<owner_lower>）。"""
-    if not isinstance(owner, str) or not USER_ID_RE.fullmatch(owner.strip()):
-        raise ColabPoolError(400, f"Colab 池主账号名不合法：{owner!r}")
-    return f"{COLAB_POOL_PREFIX}{owner.strip().lower()}"
-
-
-def canonical_pool_id(hid: object) -> str:
-    """校验并规范化 colab:<owner> 入口字符串，非法抛 400。"""
-    if not isinstance(hid, str) or not is_colab_pool_id(hid.strip()):
-        raise ColabPoolError(400, f"Colab 池标识格式不对：{hid!r}（应为 colab:<账号名>）")
-    s = hid.strip()
-    return f"{COLAB_POOL_PREFIX}{s[len(COLAB_POOL_PREFIX):].lower()}"
 
 
 def split_colab_target(raw: object) -> tuple[str, str | None]:
@@ -740,28 +695,6 @@ def _sync_pstate_drive_views(pstate: dict[str, Any], members: Sequence[str]) -> 
     return ps, drive_sum
 
 
-def _accel_spec(kind: str, vram_gb: float, ram_gb: int | None, cu_label: str, cu_level: int, *,
-                tflops: int = 0, tflops_label: str = "", cu_rate_ref: float = 0.0,
-                high_ram_gb: int | None = None, fixed_high_mem: bool = False, **details: Any) -> dict[str, Any]:
-    """参考消耗与算力只供选档比较，不参与计费。未知的内存档不推算容量。"""
-    return dict(type=kind, vram_gb=vram_gb, ram_gb=ram_gb, high_ram_gb=high_ram_gb,
-                tflops=tflops, tflops_label=tflops_label, cu_label=cu_label, cu_level=cu_level,
-                cu_rate_ref=cu_rate_ref, supports_high_mem=not fixed_high_mem,
-                fixed_high_mem=fixed_high_mem, **details)
-
-
-# 标称容量只供展示。worker_vram_mib 按小规格整 GiB 向下取值，另由 worker 统一预留余量。
-COLAB_ACCEL_SPECS = {
-    "T4": _accel_spec("GPU", 16, 13, "~1.1–1.8 CU/h", 1, worker_vram_mib=15 * 1024, tflops=65, tflops_label="65 TFLOPS", cu_rate_ref=1.5, high_ram_gb=51),
-    "L4": _accel_spec("GPU", 24, 53, "~1.7–3.0 CU/h", 2, worker_vram_mib=22 * 1024, tflops=121, tflops_label="121 TFLOPS", cu_rate_ref=2.4, fixed_high_mem=True),
-    "A100": _accel_spec("GPU", 40, 84, "~5.4–11.8 CU/h", 3, worker_vram_mib=39 * 1024, tflops=312, tflops_label="312 TFLOPS", cu_rate_ref=8.6, high_ram_gb=167, vram_label="40/80 GB", vram_max_gb=80),
-    "G4": _accel_spec("GPU", 96, 177, "~8.7+ CU/h", 3, worker_vram_mib=89 * 1024, tflops=500, tflops_label="~500 TFLOPS", cu_rate_ref=10.0, fixed_high_mem=True, model="RTX PRO 6000"),
-    "H100": _accel_spec("GPU", 80, 230, "~18+ CU/h", 4, worker_vram_mib=79 * 1024, tflops=989, tflops_label="~989 TFLOPS", cu_rate_ref=18.0, fixed_high_mem=True),
-    "CPU": _accel_spec("CPU", 0, 13, "~0.07–0.24 CU/h", 1, tflops=0, tflops_label="纯 CPU", cu_rate_ref=0.15, high_ram_gb=51),
-    "v5e1": _accel_spec("TPU", 16, 47, "~4.5 CU/h", 2, tflops=197, tflops_label="197 TFLOPS", cu_rate_ref=4.5, fixed_high_mem=True),
-    "v6e1": _accel_spec("TPU", 32, None, "~4.1 CU/h", 2, tflops=918, tflops_label="918 TFLOPS", cu_rate_ref=4.1, fixed_high_mem=True),
-}
-VALID_COLAB_ACCELS = tuple(COLAB_ACCEL_SPECS)
 SINGLE_SHAPE_ACCELS = frozenset(k.upper() for k, spec in COLAB_ACCEL_SPECS.items() if not spec["supports_high_mem"])
 _ACCEL_CANON: dict[str, str] = {x.lower(): x for x in VALID_COLAB_ACCELS}
 MANAGED_SESSION_PREFIX = "labmon-pool-"
@@ -2208,3 +2141,37 @@ def _card_submitter(card: Mapping[str, Any], attempts: Mapping[str, Mapping[str,
             or card.get("submitted_by") or _mapping_or_empty(card.get("start_op_payload")).get("submitted_by")
             or card.get("current_user"))
     return str(user).strip() if user else None
+
+
+def instance_leases(conn, now, host=None):
+    """读视图与计费写事务共用同一租约查询。"""
+    where = " AND host_id=?" if host else ""
+    rows = conn.execute(
+        "SELECT host_id, pool_id, project, job_id, attempt_id, instance_id, holder, state, lease_id "
+        "FROM colab_leases WHERE (state = 'releasing' OR (state = 'active' AND (expires_at IS NULL OR expires_at > ?)))" + where,
+        (now, host) if host else (now,),
+    )
+    out: dict[str, dict[str, Any]] = {}
+    for hid, pid, proj, jid, aid, inst_id, holder, st, lid in rows:
+        if hid:
+            out[str(hid)] = {
+                "host_id": str(hid), "pool_id": str(pid), "project": str(proj),
+                "job_id": int(jid) if jid is not None else None,
+                "attempt_id": str(aid) if aid else None,
+                "instance_id": str(inst_id) if inst_id else None,
+                "holder": str(holder or ""), "state": str(st), "lease_id": str(lid),
+            }
+    return out
+
+
+def observe_instances(owner, records, leases, *, projects=False):
+    """项目挂靠只在采样和告警时需要。每轮只取一次账号和项目归属。"""
+    from .. import projects as PJ, users as U
+    from .ownership import observe
+
+    acc = U.account(owner)
+    own = []
+    if projects and acc:
+        own = sorted(p for p in PJ.project_ids()
+                     if (name := U.owner_of(p)) == acc["name"] or (name is None and acc["role"] == "admin"))
+    return observe(colab_pool_id(owner), records, leases, U.owner_of, own)

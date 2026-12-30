@@ -384,7 +384,7 @@ class StopRetryTest(MediumTest):
             self.assertEqual(dispatch_queue.drain(self.pid, [item], [item], clock=lambda: T0, flush=mock.Mock(),
                                                   reset=reset, start=lambda *_: "已继续", sharing=mock.Mock(), status={}), ["已继续"])
             model._notify_colab_grab("alice", "合成通知")
-        with mock.patch.object(ephemeral, "save_colab", side_effect=ValueError("合成内容")):
+        with mock.patch.object(grab.budgets, "save_colab", side_effect=ValueError("合成内容")):
             self.assertEqual(grab._save_heartbeat_metrics(self.pid, "alice", T0, dict(usage={"balance": 2})), (False, None))
         failures = cp.get_pool_host_view(self.pid, who=self.owner, t=T0)["provider"]["failures"]
         self.assertEqual(failures["notify"], dict(count=2, last_error="RuntimeError"))

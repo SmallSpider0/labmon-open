@@ -3878,36 +3878,6 @@ def usage_rows_by_id(ids: Iterable[int | str]) -> dict[int, tuple[str, JsonRow]]
     return out
 
 
-def colab_usage_projects(ephemeral_queue: str) -> set[str]:
-    """查出存在 Colab 临时用量历史的项目集合（兼容推模式 queue == ephemeral_queue 与临时 Agent 模式 eph=1，#739）。"""
-    migrate_usage()
-    path = db_path()
-    if not _readable_db(path):
-        return set()
-    with _read_conn(path) as conn:
-        rows = conn.execute(
-            "SELECT DISTINCT host, p, queue, accel, payload FROM usage "
-            "WHERE p != '' AND (queue = ? OR accel != '' OR payload LIKE '%\"eph\":1%' OR payload LIKE '%\"eph\": 1%')",
-            (ephemeral_queue,),
-        ).fetchall()
-    out: set[str] = set()
-    for h, p, q, accel, raw in rows:
-        ps = str(p or "").strip()
-        if not ps:
-            continue
-        is_eph_row = (q == ephemeral_queue)
-        if not is_eph_row:
-            try:
-                r = json.loads(raw)
-            except ValueError:
-                continue
-            if not isinstance(r, dict) or not r.get("eph"):
-                continue
-        if str(h or "").lower().startswith("colab") or bool(accel):
-            out.add(ps)
-    return out
-
-
 # ==============================================================================
 # history 读写、原子替换与清理
 # ==============================================================================

@@ -1,6 +1,7 @@
-"""运行期 CU 预算检查、止损及确认。"""
+"""运行期 CU 预算与止损、个人用量读写、项目预算和漏监控告警。"""
 from __future__ import annotations
 
+import functools
 import sqlite3
 from typing import Any, Callable, Mapping
 
@@ -10,7 +11,11 @@ from .. import store as DB
 from .. import util
 from ..records import log_events
 
-from .attempts import save_before_stop, _mark_card_resetting_in_tx, stopping_lease, _online_pool_agent_host
+from ..ephemeral_fields import EphemeralError
+from . import billing, ownership, personal, pools
+from .model import observe_instances, USER_ID_RE, ColabPoolError
+from .quota import _valid_cu_rate, colab_sync_stale, colab_lot_view
+from .attempts import active_pool_hosts_map, backfill_rate, save_before_stop, _mark_card_resetting_in_tx, stopping_lease, _online_pool_agent_host
 from .leases import current_idle_policy, reconcile_reset_ack, settle_unstarted
 from .billing import (
     _shared_seconds,
@@ -345,3 +350,255 @@ def check_cu_budgets(
         }], now)
         warned.append(wc)
     return {"ok": True, "stopped": triggered, "warned": warned}
+
+
+SPEC_RATE_DAYS = 30              # colab_budget：规格的 CU/hr 回看最近这么多天的用量行（spec_cu_rates，#700）
+
+
+def _read_colab_file(user):
+    from .. import ephemeral as EP, projects as PJ
+    return personal.read_summary(pools.get_provider_state(user), EP._norm_drive, PJ.ID_RE.fullmatch)
+
+
+def _observed(user, t=None, *, projects=False):
+    from .. import ephemeral as EP
+    return observe_instances(user, EP._load_all_cached(), active_pool_hosts_map(t=t), projects=projects)
+
+
+def colab_usage_projects():
+    from .. import ephemeral as EP
+
+    def add(index, rows):
+        for _, hid, r in rows:
+            if r.get("p") and (r.get("queue") == EP.EPHEMERAL_QUEUE or r.get("eph")):
+                if ownership.is_colab_instance(dict(r, host_id=hid)):
+                    index.add(r["p"])
+
+    with DB.USAGE_INDEX_LOCK:
+        return set(DB.usage_index("colab_projects", set, add, any_keys=("eph", "queue")) or ())
+
+
+def _used_colab(user):
+    from .. import users as U
+    acc = U.account(user)
+    return bool(acc and any((owner := U.owner_of(pid)) == acc["name"] or (owner is None and acc["role"] == "admin")
+                            for pid in colab_usage_projects()))
+
+
+def _colab_with_context(user: str, t: float | None = None, *, keep_ledger: bool = False) -> tuple[dict, bool]:
+    """get_colab() 与 colab_view() 共用的无锁只读内部实现（#520）：
+    合并落盘与现存已结束 Colab 实例的最大结束时间戳，派生只读 last_ended_at（绝不覆写 rate/active），
+    并按此刻派生只读 sync_stale（colab_sync_stale，#676）。keep_ledger：留着原始批次账（colab_budget 要按同步时刻推续航），对外的视图不带。"""
+    if not isinstance(user, str) or not USER_ID_RE.fullmatch(user):
+        return dict(personal._blank_colab(), sync_stale=None), False
+    d = _read_colab_file(user)
+    obs = _observed(user, t)
+    rec_ended, live_n = obs.ended, len(obs.online)
+    stored_end = d.get("last_ended_at")
+    if rec_ended is not None:
+        d["last_ended_at"] = round(max(stored_end, rec_ended), 3) if stored_end is not None else round(rec_ended, 3)
+    t = util.now() if t is None else t
+    d["sync_stale"] = colab_sync_stale(d, live_n, t)
+    d["lots"], d["next_lot"], d["pre_open"] = colab_lot_view(d, t)
+    if not keep_ledger:
+        d.pop("ledger", None)
+    return d, bool(obs.records)
+
+
+def get_colab(user: str) -> dict:
+    """读取指定登录用户的个人 Colab 状态并派生只读 last_ended_at；绝不写入 hosts.toml，全程无 flock。"""
+    return _colab_with_context(user)[0]
+
+
+@functools.lru_cache(maxsize=128)
+def _has_saved_colab(user: str, db: DB.DbIdent | None, cp_sig: tuple) -> bool:
+    """同一库、池版本和旧文件下只需解析一次个人摘要。"""
+    return personal._has_colab_data(_read_colab_file(user))
+
+
+def colab_view(user: str) -> dict | None:
+    """供 users.view 注入快照的个人 my_colab 字段：仅本人可见。
+    自动判断该用户是否使用过 Colab（存在已保存的有效个人数据，或存在归属该用户的 Colab 临时主机/用量历史）；
+    从未用过 Colab 的用户返回 None（总览自动隐藏）。"""
+    d, has_host = _colab_with_context(user)
+    if personal._has_colab_data(d) or has_host or _used_colab(user):
+        return d
+    return None
+
+
+def spec_cu_rates(t: float, days: int = SPEC_RATE_DAYS) -> dict[str, float]:
+    """各规格最近观测到的 CU/hr（colab_budget 估排队任务用，#700）：最近 days 天 usage 里带 cu_rate 的 Colab 行，同规格取结束最晚的那条。
+    只是 Google 的计价，不带项目与人，所以不按看的人筛。"""
+    since = t - days * 86400
+    with DB.USAGE_INDEX_LOCK:
+        best = DB.usage_index("spec_cu_rates", dict, _add_spec_rates, any_keys=("cu_rate",))
+        return {sp: rate for sp, (end, rate) in (best or {}).items() if end >= since}
+
+
+def _add_spec_rates(best: dict[str, tuple[float, float]], rows: list[tuple[int, str, dict]]) -> None:
+    from .. import ephemeral as EP
+    # 延续原查询的下界窗口，不排除晚于快照的观测。同秒取后写入的行。
+    for _, _, r in rows:
+        if r.get("queue") != EP.EPHEMERAL_QUEUE and not r.get("eph"):
+            continue
+        if r.get("colab_instance") is False:
+            continue
+        rate, e = _valid_cu_rate(r.get("cu_rate")), r.get("t")
+        if not rate or isinstance(e, bool) or not isinstance(e, (int, float)):
+            continue
+        mem = r.get("mem_gb")
+        sp = EP.spec_of(r.get("accel"), mem if isinstance(mem, (int, float)) and not isinstance(mem, bool) else None)
+        sp = EP.cu_spec_key(sp)
+        if sp != EP.SPEC_UNKNOWN and (sp not in best or e >= best[sp][0]):
+            best[sp] = (float(e), rate)
+
+
+def _budget_hosts(snap: dict, owner: str | None, t: float):
+    """按快照顺序收集可用池，记录物理主机归属。"""
+    from .. import caps as CP
+
+    phys_hosts: dict[str, dict] = {}
+    host_pool: dict[str, str] = {}
+    pool_ids: list[str] = []
+
+    def _add_pool_id(p_raw: object) -> str | None:
+        if not ownership.is_colab_pool_id(p_raw):
+            return None
+        cp = ownership.canonical_pool_id(p_raw)
+        if owner and not pools.is_member(cp, owner):
+            return None
+        if cp not in pool_ids:
+            pool_ids.append(cp)
+        return cp
+
+    for ln in snap.get("lanes") or []:
+        if ln.get("type") == "colab_pool":
+            _add_pool_id(ln.get("host"))
+
+    leases = active_pool_hosts_map(t=t)
+    for h in snap.get("hosts") or []:
+        if h.get("pool") and ownership.is_colab_pool_id(h.get("id")):
+            _add_pool_id(h.get("id"))
+            continue
+        if CP.caps_of_entry(h).source != "ephemeral":
+            continue
+        lease = ownership.matching_lease(h, leases)
+        if not ownership.is_colab_instance(h, lease):
+            continue
+        cp_h = _add_pool_id(ownership.instance_pool(h, lease, lambda _: owner))
+        if cp_h:
+            hid = str(h["id"])
+            phys_hosts[hid] = h
+            host_pool[hid] = cp_h
+
+    return pool_ids, phys_hosts, host_pool
+
+
+def colab_budget(pid: str, snap: dict, t: float, *, rates: bool = True) -> dict | None:
+    """按 pool_id 分组计算本项目全部关联 Colab 池及手动实例的额度与续航预算（唯一实现，#700/#1169）：
+    - 每个关联 Colab 池独立查询该池主余额、速率与续航，绝不把多池混用同一账户；
+    - 0 台在线 VM 的 Colab 池原生排队任务同样计入 `queued_n`（有估时与可用速率算入 `queued_cu`，否则入 `queued_unknown`）。"""
+    from .. import ephemeral as EP
+    from .. import users as U
+
+    owner = U.owner_of(pid)
+    default_pool_id = ownership.colab_pool_id(owner) if (owner and USER_ID_RE.fullmatch(owner)) else None
+
+    pool_ids, phys_hosts, host_pool = _budget_hosts(snap, owner, t)
+    if not pool_ids:
+        if default_pool_id and pid in colab_usage_projects():
+            pool_ids.append(default_pool_id)
+        else:
+            return None
+
+    lane_by_id = {ln["id"]: ln for ln in snap.get("lanes") or [] if ln.get("id")}
+    by_spec: dict[str, float] | None = None
+    per_pool_results: list[dict[str, Any]] = []
+
+    def host_rate(h):
+        nonlocal by_spec
+        rate = _valid_cu_rate(h.get("cu_rate"))
+        if not rate and rates:
+            if by_spec is None:
+                by_spec = spec_cu_rates(t)
+            return EP.effective_cu_rate(h, spec_rates=by_spec)[0]
+        return rate
+
+    for pool_id in pool_ids:
+        pool_owner = ownership.colab_pool_owner(pool_id)
+        acc = U.account(pool_owner) if pool_owner else None
+        if acc is None:
+            continue
+        d, _ = _colab_with_context(acc["name"], t, keep_ledger=True)
+        hosts = {hid: h for hid, h in phys_hosts.items() if host_pool[hid] == pool_id}
+        per_pool_results.append(personal.pool_budget(pool_id, acc["name"], d, hosts, snap.get("jobs") or [], lane_by_id, t, host_rate))
+    return personal.summarize_colab_budget_pools(per_pool_results)
+
+
+def overview_cu_rates(records: list[dict], t: float) -> dict[str, float | None]:
+    """仅给在线卡片补单价，每池查一次账本，估价不写回实例与用量。"""
+    from .. import ephemeral as EP, users as U
+    missing = [r for r in records if r["state"] == "online" and not _valid_cu_rate(r.get("cu_rate")) and EP.rec_accel(r)]
+    if not missing:
+        return {}
+    leases = active_pool_hosts_map(t=t)
+    specs = None
+    observed: dict[str, dict[str, float]] = {}
+    rates: dict[str, float | None] = {}
+    with DB.colab_read_conn() as conn:
+        for rec in missing:
+            lease = ownership.matching_lease(rec, leases)
+            if not ownership.is_colab_instance(rec, lease):
+                continue
+            pool = ownership.instance_pool(rec, lease, U.owner_of)
+            if not pool:
+                continue
+            if specs is None:
+                specs = spec_cu_rates(t)
+            if pool not in observed:
+                observed[pool] = _pool_observed_cu_rates_in_conn(conn, pool)
+            rates[rec["host_id"]] = billing._resolve_running_cu_rate(ep_rec=rec, pool_obs_rates=observed[pool], spec_rates=specs)[0]
+    return rates
+
+
+def unmonitored_colab(pid: str, t: float) -> list[dict]:
+    """两次偏高至少相隔十分钟。按活跃采样判过时，补挂或换主人后立即重算。"""
+    from .. import users as U
+    owner = U.owner_of(pid)
+    out = []
+    for name in ([owner] if owner else U.admins()):
+        d = _read_colab_file(name)
+        since, seen, active = d["over_since"], d["active_at"], d["active"]
+        if since is None or seen is None or active is None or seen - since < ownership.UNMONITORED_GAP_S:
+            continue
+        obs = _observed(name, t, projects=True)
+        online = len(obs.online)
+        d.update(updated=seen, last_ended_at=max(d.get("last_ended_at") or 0, obs.ended or 0))
+        if active > online and not colab_sync_stale(d, online, t) and obs.home(d["over_project"]) == pid:
+            out.append(dict(user=name, active=active, online=online, since=since, updated=seen))
+    return out
+
+
+def save_colab(user: str, body: dict, *, t: float | None = None, wake: list[str] | None = None) -> dict:
+    """增量保存指定登录用户的 Colab 池账本与状态（写事务内按字段合并，单调余额基准共享 FIFO 与整数守恒拆账，#1169）。"""
+    from .. import ephemeral as EP
+    LS.need("保存个人 Colab 状态")
+    t = util.now() if t is None else float(t)
+    if not isinstance(body, dict):
+        raise EphemeralError(400, "请求体须为 JSON 对象")
+    if not isinstance(user, str) or not USER_ID_RE.fullmatch(user):
+        raise EphemeralError(400, f"用户名 {user!r} 不合法")
+    patch = personal.usage_patch(body, t)
+    sample = ownership.UsageSample(EP.tick(t))
+    try:
+        saved = billing.save_provider_state(user, {}, patch=patch, explicit_updated="updated" in body, sample=sample, t=t)
+    except ColabPoolError as exc:
+        raise EphemeralError(exc.code, exc.msg) from exc
+    assert sample.observed is not None
+    online = sample.observed.online
+    if sample.accepted:
+        if wake is not None:
+            wake.extend(dict.fromkeys(x for x in (sample.previous_home, saved.get("over_project")) if x))
+        if patch["active"] == 1 and patch.get("rate") and len(online) == 1 and online[0].get("cu_rate") is None:
+            backfill_rate(user, online[0], saved, t, wake)
+    return dict(get_colab(user), online_count=len(online))

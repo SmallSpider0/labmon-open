@@ -1517,14 +1517,13 @@ def remove(name: str, by: str, *, stop_fn=None) -> str:
         auto_hosts = [host_defaults(h) for h in user_hosts() if CP.host_caps(h).source == "member" and k.lower() in host_users(h)]
         from . import exthost as EH
         EH.cleanup_user_private_hosts(k, by)
-        from . import ephemeral as EP
         from .service import set_user_push
         set_host_users(k, [], by, removing=True)
         remove_pool_member(k, by)
         for pid in PJ.registered():
             PJ._set_owner(pid, None, by, previous=k)
         set_user_push(k, None)
-        EP.remove_user_colab(k)
+        CLP.remove_user_memberships(k)
         _remove_avatar_files(k)
         del d["users"][k]
         for kind in ("sessions", "tokens"):
@@ -2867,7 +2866,7 @@ _STATUS_KEYS = frozenset({
 
 # 结束记录不再是在线主机，只给所属项目看规格、终态和任务记录。
 _ENDED_KEYS = frozenset({
-    "id", "label", "project", "ephemeral", "colab_pool", "personal_pool", "transport", "mode", "spec", "accel", "instance_id", "started_at",
+    "id", "label", "project", "ephemeral", "colab_instance", "colab_pool", "personal_pool", "transport", "mode", "spec", "accel", "instance_id", "started_at",
     "down_at", "released", "releasing", "release_reason", "error", "lost_jobs", "cu_rate", "done", "caps", "tags", "unsupported",
 })
 
@@ -5546,12 +5545,11 @@ def _localize_view(out: dict, lang: str, *, raw_hosts: Iterable[Mapping[str, Any
 def overview_pool_scope(who: Ident) -> tuple[tuple, tuple]:
     """总览单独复核成员、共享授权、租约和拼卡绑定。进度、心跳不参与权限判定。"""
     from . import ephemeral as EP
-    from .colab_pool import model, pool_cache, pools, sharing
-    # EP._belongs_to_user 先看租约，再看显式池、登记主人及提交人。在线指标更新不改变归属。
+    from .colab_pool import model, ownership, pool_cache, pools, sharing
     recs = EP._load_all_cached()
     now = util.now()
     records = tuple((r.get("host_id"), r.get("instance_id"), r.get("project"), r.get("pushed_by"),
-                     r.get("colab_pool"), r.get("personal_pool"), r.get("state"), EP._is_colab_rec(r))
+                     r.get("colab_pool"), r.get("personal_pool"), r.get("state"), ownership.is_colab_instance(r))
                     for r in recs)
     with DB.colab_read_conn() as conn:
         if conn is None:
@@ -5597,13 +5595,14 @@ def overview_pool_scope(who: Ident) -> tuple[tuple, tuple]:
 
 def overview_live(who: Ident, snap: dict, out: dict, *, refresh: bool = False) -> dict:
     """仅在相同授权与快照下复用已脱敏的主视图。所有易变字段重新按当前查看者生成。"""
-    from . import colabpool as CLP, ephemeral as EP
+    from . import colabpool as CLP
+    from .colab_pool import budgets
     from .colab_pool.drive_plan import attach_history
     if not out:
         return out
     live: dict = {"colab_invitation_count": len(CLP.invitations(who)),
                   "reports_summary": report_summary(see=lambda e: can_see_report(who, e))}
-    if (personal := EP.colab_view(who.name)) is not None:
+    if (personal := budgets.colab_view(who.name)) is not None:
         live["my_colab"] = personal
     if pools := CLP.overview_pools_for_user(who, snap=snap, live_at=util.now()):
         live["colab_pools"] = pools

@@ -7,7 +7,7 @@ import threading
 from unittest import mock
 
 from labmon import colabpool as CLP, ephemeral as EP, projects, queuectl, serve, state, store, users, worker_history
-from labmon.colab_pool import pools, schedule, views
+from labmon.colab_pool import budgets, pools, schedule, views
 from tests import fixtures
 from tests.sizes import MediumTest
 
@@ -97,7 +97,7 @@ class PoolOverviewTest(MediumTest):
         self.assertIn("u2", self.overview()[0]["members"])
 
     def test_saved_summary_reuse(self):
-        with mock.patch.object(EP, "_read_colab_file", wraps=EP._read_colab_file) as read:
+        with mock.patch.object(budgets, "_read_colab_file", wraps=budgets._read_colab_file) as read:
             before = EP.colab_sig("u0")
             self.assertEqual(EP.colab_sig("u0"), before)
             read.assert_called_once_with("u0")
@@ -285,7 +285,7 @@ class UsageIndexTest(MediumTest):
             self.assertEqual(EP.spec_cu_rates(NOW), {"T4": 2})
             index = store._UIDX["spec_cu_rates"][2]
             store.keep_usage("other", [dict(n="x", s=NOW, t=NOW+1)], t=NOW)
-            with mock.patch.object(EP, "_add_spec_rates", wraps=EP._add_spec_rates) as add:
+            with mock.patch.object(budgets, "_add_spec_rates", wraps=budgets._add_spec_rates) as add:
                 self.assertEqual(EP.spec_cu_rates(NOW), {"T4": 2})
                 add.assert_not_called()
             store.keep_usage("src", [row(5, NOW+5, 3, eph=1), row(6, NOW+5, 4, eph=1)], t=NOW)
