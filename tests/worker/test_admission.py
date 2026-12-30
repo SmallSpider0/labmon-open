@@ -313,10 +313,19 @@ class AdmissionUnitTest(UnitBase, MediumTest):
             self.w.mem_events({"limit": 100, "anon": anon, "failcnt": int(anon <= 88)})
             self.assertIs(self.w.gate, blocked, anon)
         events = self.events("gate")
-        self.assertEqual(len(events), 2)
+        self.assertEqual(len(events), 1)
         self.assertIn("关闭", events[0]["msg"])
-        self.assertIn("恢复放行", events[1]["msg"])
         self.assertEqual(self.events("failcnt"), [])  # 滞回区间不算新的高压峰值
+
+    def test_mem_gate_log_window(self):
+        # 反复跨过两条线，阻挡始终生效，只有关闭日志限频。
+        for t, count in [(0, 1), (299, 1), (300, 2)]:
+            self.w.mem_events({"limit": 100, "anon": 91}, t=t)
+            self.assertTrue(self.w.gate)
+            self.assertEqual(len(self.events("gate")), count)
+            self.w.mem_events({"limit": 100, "anon": 84}, t=t + 0.5)
+            self.assertFalse(self.w.gate)
+            self.assertEqual(len(self.events("gate")), count)
 
     def test_mem_gate_container_reset(self):
         for started, oom in [(221, 1), (160, 0)]:
@@ -324,8 +333,10 @@ class AdmissionUnitTest(UnitBase, MediumTest):
                 self.w.mem_events({"limit": 100, "anon": 91, "oom_kill": 1}, started=100)
                 self.w.mem_events({"limit": 100, "anon": 88, "oom_kill": 1}, started=160)
                 self.assertTrue(self.w.gate)
+                before = self.events("gate")
                 self.w.mem_events({"limit": 100, "anon": 88, "oom_kill": oom}, started=started)
                 self.assertFalse(self.w.gate)
+                self.assertEqual(self.events("gate"), before)
 
     def test_mem_gate_restart(self):
         now = self.hosts.now()

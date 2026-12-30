@@ -1690,6 +1690,17 @@ class MeasureMixin:
             self.gpu_sample(t, jobs, only=(j,))
         return on
 
+    def _update_mem_gate(self, prev_gate, m, now):
+        """每轮更新准入状态。只记关闭，重复关闭沿用撞限日志的窗口长度，独立计时。"""
+        was = self.gate
+        self.gate = mem_gate_step(prev_gate, m)
+        if was or not self.gate:
+            return
+        last = getattr(self, "_gate_log_t", None)
+        if last is None or now - last >= _C.FAILCNT_WIN_S:
+            self.event("gate", "内存闸门关闭，停止放行：收不回的内存 %.1f / %.1f GiB" % (m["anon"], m["limit"]))
+            self._gate_log_t = now
+
     def mem_events(self, m, t=None, started=None):
         """内存闸门（收不回的内存到上限的 GATE；页缓存内核会先回收，不算）与撞上限事件（#262）：
         - 良性文件页缓存回收（大文件读写/mmap 触发）：无 oom_kill 且 anon / limit < GATE 时抑制 failcnt 刷屏；
@@ -1730,10 +1741,7 @@ class MeasureMixin:
                 prev_gate = False
             # 仅有效数值更新基线（容器重建无 started 时 oom < prev 平滑归新值）；单轮缺失或脏值保留原基线不抹零
             self.failcnt_oom = oom
-        on = mem_gate_step(prev_gate, m)
-        if on != self.gate:
-            self.event("gate", "内存闸门%s：收不回的内存 %.1f / %.1f GiB" % ("关闭，停止放行" if on else "打开，恢复放行", m["anon"], m["limit"]))
-            self.gate = on
+        self._update_mem_gate(prev_gate, m, now)
         if oom_delta > 0:
             self.ram_oom_until = max(getattr(self, "ram_oom_until", 0.0) or 0.0, now + _C.RAM_OOM_COOL_S)
             tot = self.failcnt_pend + fc_delta
