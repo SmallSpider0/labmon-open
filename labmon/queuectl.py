@@ -15,7 +15,8 @@ from typing import TYPE_CHECKING, Callable, Iterator, Literal, Protocol, cast, o
 from . import agent as AG
 from . import caps as CP
 from . import config as CF
-from .cli_contract import parse_queue_target  # noqa: F401 — 保留原入口
+from .cli_contract import MAX_BATCH_LINES, QUEUE_MAX_BYTES, parse_queue_target  # noqa: F401 — 保留队列接口的公开入口
+from .cli_format import queue_add_message, queue_warnings
 from . import disk as DK
 from . import joint as JT
 from . import i18n
@@ -44,8 +45,6 @@ if TYPE_CHECKING:
         def __call__(self, sub: str, hid: str, rest: list[str], /, *, project: str, stop: str | None,
                      own: bool, who: U.Ident | None) -> dict: ...
 
-QUEUE_MAX_BYTES = 256 * 1024   # POST /api/queue/{add,rm,move,par,new,kill,retry} 请求体上限（256 KiB）
-MAX_BATCH_LINES = 500          # 单次批量追加/移除/挪行上限
 MAX_NAME_LEN = 128             # 单个任务名长度上限
 _QUEUE_SEG_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
@@ -1490,9 +1489,7 @@ def _task_lease_warnings(target: dict, items: list[dict], snap: dict, t: float) 
         risk = R.task_lease_risk(candidates, t, job["est_min"])
         if risk:
             groups.setdefault(risk["kind"], []).append({"name": item["name"], **risk})
-    return [{"kind": kind, "count": len(rows), "tasks": rows,
-             "message": R.task_lease_message([row["name"] for row in rows], rows[0])}
-            for kind, rows in groups.items()]
+    return queue_warnings(groups, CF.fmt_time)
 
 
 def execution_hosts(project: str, target: dict, snap: dict, pm: dict) -> dict:
@@ -1600,8 +1597,7 @@ def add_jobs(who: U.Ident | None, project: str, host: str, jobs: str, lines: lis
 
     added = res.get("added") or [it["name"] for it in parsed_items]
     actor = who.name if who else "system"
-    pos = f"（插在 {before_name} 前）" if before_name else ""
-    msg = f"{actor} 向 {target['host']} 的 {target['jobs']} 追加 {len(added)} 条任务{pos}：{'、'.join(added[:5])}" + (f" 等 {len(added)} 条" if len(added) > 5 else "")
+    msg = f"{actor} " + queue_add_message(target["host"], target["jobs"], added, before_name)
     log_events([{
         "kind": "queue_edit", "host": target["host"], "project": project,
         "action": "add", "actor": actor, "queue": f"{target['root']}/{target['jobs']}",

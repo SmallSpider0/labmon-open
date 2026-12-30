@@ -1,6 +1,7 @@
 """命令行与看板共用的操作名、输入校验和响应约定。"""
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
 
@@ -10,12 +11,41 @@ WORKER_ACTS = ("start", "stop", "status", "add", "rm", "limit", "fit", "clean", 
 JOB_BAD_RC = 4        # wait --job 都有了结果、但不全是成功（失败、作废、找不到、不会再跑）的退出码；1 是新告警，2、3 已被参数错、配置错占着
 HOLD_MAX = 25         # 长轮询一次最多挂这么久（秒）：短于代理读取超时
 
+QUEUE_MAX_BYTES = 256 * 1024   # 队列写接口请求体上限
+MAX_BATCH_LINES = 500          # 单次追加、移除、挪行、重跑的任务数上限
+QUEUE_CHUNK_BYTES = QUEUE_MAX_BYTES * 3 // 4
+_ITEM_SEPARATOR = ", "
+
 HOST_MAINT_ACTIONS = ("manual", "install_and_reboot", "refresh_pause")
 ESCALATE_REASONS = {"auth_or_external": "授权或外部操作", "decision_gate": "等待决策",
                     "stalled": "进展停滞", "safety_stop": "安全暂停"}
 ESCALATE_HOLDINGS = {"blocked": "warn", "partial": "info"}
 DIAG_SECTIONS = ("process", "caches", "storage", "hosts", "forecast", "colab", "events")
 MAINTENANCE_ID = r"[a-zA-Z0-9_-]{8,96}"
+
+
+def request_bytes(value: object) -> bytes:
+    """HTTP 发送与队列分块共用同一套 JSON 编码。"""
+    return json.dumps(value, ensure_ascii=False, separators=(_ITEM_SEPARATOR, ": ")).encode("utf-8")
+
+
+def queue_add_chunks(fields: dict, rows: list[tuple[int, str]]) -> list[tuple[int, int]]:
+    """一次预检所有行，返回左闭右开的任务下标区间。保留原始行号供续交定位。"""
+    base = len(request_bytes({**fields, "lines": []}))
+    separator = len(_ITEM_SEPARATOR.encode())
+    chunks = []
+    start, size = 0, base
+    for i, (number, line) in enumerate(rows):
+        n = len(request_bytes(line))
+        if base + n > QUEUE_MAX_BYTES:
+            raise ValueError(f"第 {number} 行单独提交需 {base + n} 字节，超过请求体上限 {QUEUE_MAX_BYTES} 字节，未提交任何任务")
+        # 一条完整任务可单独用到硬上限，不能拆开命令。
+        if i > start and (i - start >= MAX_BATCH_LINES or size + separator + n > QUEUE_CHUNK_BYTES):
+            chunks.append((start, i))
+            start, size = i, base
+        size += n + (separator if i > start else 0)
+    chunks.append((start, len(rows)))
+    return chunks
 
 
 def parse_queue_target(spec: str) -> tuple[str, str]:

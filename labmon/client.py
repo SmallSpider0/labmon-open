@@ -37,6 +37,7 @@ from urllib.parse import quote, urlsplit
 
 from . import config, i18n
 from . import dist
+from .cli_contract import QUEUE_MAX_BYTES, request_bytes
 from .reply_contract import unique_reply_fields
 from .state import write_atomic
 from .worker import osutil
@@ -263,6 +264,14 @@ def opener(ctx: ssl.SSLContext | None = None, *handlers: urllib.request.BaseHand
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), *([urllib.request.HTTPSHandler(context=ctx)] if ctx else []), *handlers)
 
 
+def _disconnect_reason(error: object, data: bytes | None) -> str:
+    if isinstance(error, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)) or getattr(error, "winerror", None) in (10053, 10054):
+        if data and len(data) >= QUEUE_MAX_BYTES // 2:
+            return f"连接中断，请求体为 {len(data)} 字节，可能超过服务端上限，请先核对提交结果"
+        return "连接中断"
+    return str(error) or type(error).__name__
+
+
 def _once(srv: _Server, method: str, path: str, body: dict[str, Any] | None, headers: dict[str, str], timeout: float,
           op: urllib.request.OpenerDirector | None = None) -> tuple[int, dict[str, Any] | None, Message | dict[str, str]]:
     """发一次：返回 (状态码, JSON 或 None, 响应头)；请求没送到抛 _Down(sent=False)，发出去之后回话断了、超时了抛 _Down(sent=True)。"""
@@ -270,7 +279,7 @@ def _once(srv: _Server, method: str, path: str, body: dict[str, Any] | None, hea
     data = None
     if method in ("POST", "PUT", "PATCH", "DELETE"):
         hd["Content-Type"] = "application/json"
-        data = json.dumps(body if body is not None else {}, ensure_ascii=False).encode()
+        data = request_bytes(body if body is not None else {})
     req = urllib.request.Request(srv["url"] + path, data=data, method=method, headers=hd)
     try:
         # 跳转后的建连失败不能证明原写请求未送达。登录流程显式传入自己的 opener。
@@ -286,11 +295,11 @@ def _once(srv: _Server, method: str, path: str, body: dict[str, Any] | None, hea
     except urllib.error.URLError as e:
         # urllib 也会包装发送请求体时的断连。只有明确的建连前失败允许重发写请求。
         unsent = isinstance(e.reason, (ConnectionRefusedError, socket.gaierror, ssl.SSLCertVerificationError))
-        raise _Down(not unsent, str(e.reason)) from e
+        raise _Down(not unsent, _disconnect_reason(e.reason, data)) from e
     except (http.client.HTTPException, OSError) as e:  # 发出去之后等回话时断了、超时了
-        raise _Down(True, repr(e)) from e
+        raise _Down(True, _disconnect_reason(e, data)) from e
     try:
-        hook = unique_reply_fields if code == 409 or path == "/api/queue/retry" or path.startswith(("/api/maintenance/", "/api/me?primary=")) else None
+        hook = unique_reply_fields if code == 409 or path in ("/api/queue/retry", "/api/queue/add") or path.startswith(("/api/maintenance/", "/api/me?primary=")) else None
         js = json.loads(raw, object_pairs_hook=hook) if raw else None
     except (ValueError, RecursionError):
         js = None
@@ -326,6 +335,14 @@ class _Down(Exception):
     def __init__(self, sent: bool, why: str) -> None:
         super().__init__(why)
         self.sent, self.why = sent, why
+
+
+def _http_error_message(code: int, js: dict[str, Any] | None) -> str:
+    detail = js.get("error") if isinstance(js, dict) else None
+    msg = detail if isinstance(detail, str) and detail else f"HTTP {code}"
+    if code == 413:
+        msg = "HTTP 413 请求体过大" + (f"：{msg}" if msg != "HTTP 413" else "，请缩小请求或拆分提交")
+    return msg
 
 
 def call(method: str, path: str, body: dict[str, Any] | None = None, *, admin: bool = False, timeout: float = 60, patience: float = PATIENCE, idem: bool | None = None,
@@ -384,8 +401,7 @@ def call(method: str, path: str, body: dict[str, Any] | None = None, *, admin: b
                 _LAST_SERVER = s["url"]
                 _maybe_stale_hint(rh)
                 return js if isinstance(js, dict) else {}
-            detail = js.get("error") if isinstance(js, dict) else None
-            msg = detail if isinstance(detail, str) and detail else f"HTTP {code}"
+            msg = _http_error_message(code, js)
             uncertain = 300 <= code < 400 or code in RETRY or (code == 409 and (not isinstance(js, dict) or "standby" in js))
             if not idem and uncertain and "核对" not in msg:
                 msg += i18n.cli("uncertain")

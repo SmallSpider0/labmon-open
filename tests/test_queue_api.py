@@ -1,9 +1,11 @@
 """受控队列 API 与 labmon queue CLI 单元测试（Issue #304）。"""
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -12,7 +14,9 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -25,6 +29,7 @@ os.environ["LABMON_HOSTS"] = NO_HOSTS
 from tests.sizes import LargeTest, SmallTest  # noqa: E402
 from labmon import __main__ as CLI  # noqa: E402
 from labmon import api as A  # noqa: E402
+from labmon import cli_contract, util  # noqa: E402
 from labmon import config as CF  # noqa: E402
 from labmon import overview as OV  # noqa: E402
 from labmon import lease as LS  # noqa: E402
@@ -1685,6 +1690,94 @@ class QueueOpsAndServerTest(LargeTest):
             self.assertEqual(code, 200, raw)
             run.assert_called_once()
 
+    def _queue_http(self):
+        """只替换建连，用本地套接字对跑完整 HTTP 报文、鉴权、路由和清单写入。"""
+        board = SimpleNamespace(shutdown_ev=threading.Event(), min_client_commit=None, secure=False,
+                                overview=SimpleNamespace(wake=threading.Event()))
+        server = SimpleNamespace(board=board, entry="lan", secure=False, dport=80, hosts={("localhost", 80)})
+
+        def connect(conn):
+            conn.sock, peer = socket.socketpair()
+            conn.sock.settimeout(5)
+
+            def serve():
+                with peer:
+                    SV.Handler(peer, ("127.0.0.1", 0), server)
+
+            thread = threading.Thread(target=serve)
+            thread.start()
+            self.addCleanup(thread.join)
+
+        self.enterContext(mock.patch.object(http.client.HTTPConnection, "connect", connect))
+        self.enterContext(mock.patch.object(CLI.client, "token", return_value=self.amy_tok))
+        self.enterContext(mock.patch.object(CLI.client, "servers", return_value=[dict(url="http://localhost", ctx=None)]))
+        self.enterContext(mock.patch.object(SV, "log"))
+
+    def test_queue_add_stdin_http(self):
+        self._queue_http()
+        names = [f"task{i}" for i in range(850)]
+        lines = [name + ' | echo ' + '中"\\' * 56 for name in names]
+        self.assertGreater(len(json.dumps(lines, ensure_ascii=False).encode()), QCTL.QUEUE_MAX_BYTES)
+        data = "\n  # 说明\n".join("  " + line + "  " for line in lines)
+        with mock.patch("sys.stdin", io.StringIO(data)), mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as err, \
+                mock.patch.object(CLI.client, "_once", wraps=CLI.client._once) as sent:
+            rc = CLI.cmd_queue(["add", "h1", "q1.txt", "--project", "pa", "--stdin", "--json",
+                                "--root", str(self.pa_root), "--before", "j2"])
+        self.assertEqual(rc, 0, err.getvalue())
+        self.assertGreater(sent.call_count, 1)
+        for call in sent.call_args_list:
+            body = call.args[3]
+            self.assertLessEqual(len(json.dumps(body, ensure_ascii=False).encode()), QCTL.QUEUE_MAX_BYTES * 3 // 4)
+            self.assertEqual((body["root"], body["before"]), (str(self.pa_root), "j2"))
+        reply = json.loads(out.getvalue())
+        self.assertEqual(reply["added"], names)
+        self.assertEqual((reply["total"], reply["before"]), (853, "j2"))
+        self.assertIn("[labmon] amy 向 h1 的 q1.txt 追加 850 条任务（插在 j2 前）", reply["out"])
+        self.assertEqual(reply["out"].count("[labmon]"), 1)
+        actual = (self.pa_root / "q1.txt").read_text().splitlines()
+        self.assertEqual(actual, ["# header", "j1 | echo 1", *lines, "j2 | echo 2", "j3 | echo 3"])
+
+    def test_queue_413_http(self):
+        self._queue_http()
+        path = "/api/queue/add"
+        size = QCTL.QUEUE_MAX_BYTES + 4096
+        headers = {"Content-Type": "application/json", "Authorization": "Bearer " + self.amy_tok}
+        with closing(http.client.HTTPConnection("localhost")) as conn:
+            conn.request("POST", path, b"x" * size, headers)
+            with conn.getresponse() as resp:
+                raw = resp.read()
+                self.assertEqual(resp.status, 413)
+                self.assertEqual(resp.getheader("Connection"), "close")
+                self.assertEqual(int(resp.getheader("Content-Length")), len(raw))
+                self.assertEqual(resp.getheader("Content-Type"), "application/json")
+                for value in (str(size), str(QCTL.QUEUE_MAX_BYTES), "拆分"):
+                    self.assertIn(value, json.loads(raw)["error"])
+        # 只声明巨大的长度，客户端不发正文也不先关，服务端应主动结束。
+        with closing(http.client.HTTPConnection("localhost")) as conn:
+            conn.request("POST", path, headers={**headers, "Content-Length": str(2**40)})
+            with conn.sock.dup() as peer, conn.getresponse() as resp:
+                self.assertEqual(resp.status, 413)
+                self.assertIn(str(2**40), json.loads(resp.read())["error"])
+                peer.settimeout(2)
+                self.assertEqual(peer.recv(1), b"")
+        with self.assertRaises(CLI.client.Failed) as cm:
+            CLI.client.call("POST", path, {"lines": ["x" * size]})
+        self.assertEqual(cm.exception.code, 413)
+        self.assertIn("413", cm.exception.msg)
+        self.assertIn("拆分", cm.exception.msg)
+
+    def test_queue_limit_after_login_before_read(self):
+        large = b"x" * (QCTL.QUEUE_MAX_BYTES + 1)
+        path = "/api/queue/add"
+        with mock.patch.object(SV, "log"), mock.patch.object(SV.Handler, "_body", side_effect=AssertionError):
+            self.assertEqual(fixtures.memory_request(path, None, body=large)[0], 401)
+            with mock.patch.object(LS, "primary", return_value=False):
+                self.assertEqual(fixtures.memory_request(path, self.amy_tok, body=large)[0], 409)
+            for op in ("add", "rm", "move", "par", "new", "kill", "retry"):
+                code, headers, _ = fixtures.memory_request("/api/queue/" + op, self.amy_tok, body=large)
+                self.assertEqual((code, headers["Connection"]), (413, "close"), op)
+
     def test_http_routes_permissions_and_body_limit(self):
         """端到端 HTTP 路由：未登录 401、跨人/跨项目/跨主机 403、超体 413、正常 200。"""
         srv = SV.Server(("127.0.0.1", 0), [])
@@ -1895,6 +1988,122 @@ class QueueOpsAndServerTest(LargeTest):
 
 class QueueCliTest(SmallTest):
     """本机 CLI 参数解析测试（labmon queue ls|add|rm|move）。"""
+
+    def _stdin(self, text):
+        with mock.patch("sys.stdin", io.StringIO(text)), mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            rc = CLI.cmd_queue(["add", "h1", "q.txt", "--project", "pa", "--stdin", "--json"])
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_oversized_line_stops_before_first_write(self):
+        line = 'big | echo ' + '\\' * (QCTL.QUEUE_MAX_BYTES // 2)
+        size = len(json.dumps(dict(project="pa", host="h1", jobs="q.txt", lines=[line])).encode())
+        with mock.patch.object(CLI, "_call", return_value={}) as call:
+            rc, out, err = self._stdin("first | echo " + "x" * 200000 + "\n# 忽略\n\n" + line)
+        self.assertEqual(call.call_count, 0)
+        self.assertEqual((rc, out), (3, ""))
+        for word in ("第 4 行", str(size), str(QCTL.QUEUE_MAX_BYTES)):
+            self.assertIn(word, err)
+
+    def test_queue_add_byte_boundaries(self):
+        fields = dict(project="pa", host="h1", jobs="q.txt", root='目录\\"', before="anchor")
+        first, second = 'one | echo 中"\\', "two | echo "
+        def size(*lines):
+            return len(json.dumps(dict(fields, lines=lines), ensure_ascii=False).encode("utf-8"))
+        second += "x" * (cli_contract.QUEUE_CHUNK_BYTES - size(first, second))
+        rows = [(1, first), (2, second)]
+        self.assertEqual(cli_contract.queue_add_chunks(fields, rows), [(0, 2)])
+        rows[1] = (2, second + "x")
+        self.assertEqual(cli_contract.queue_add_chunks(fields, rows), [(0, 1), (1, 2)])
+        exact = first + "x" * (QCTL.QUEUE_MAX_BYTES - size(first))
+        self.assertEqual(cli_contract.queue_add_chunks(fields, [(1, exact), (2, first)]), [(0, 1), (1, 2)])
+        with self.assertRaisesRegex(ValueError, str(QCTL.QUEUE_MAX_BYTES + 1)):
+            cli_contract.queue_add_chunks(fields, [(1, exact + "x")])
+
+    def test_queue_add_line_colab_summary(self):
+        lines = [f"t{i} | echo " + "x" * (QCTL.QUEUE_MAX_BYTES // 2) for i in range(2)]
+        replies = [dict(ok=True, host="colab:demo", jobs="q.txt", backend="colab_pool", added=[n],
+                        target_blocks={n: "缺卡"}, job_ids={n: i + 1}, total=i + 5, out=f"已追加\n{n} 暂无法开卡，缺卡\n")
+                   for i, n in enumerate(("t0", "t1"))]
+        args = ["add", "colab:demo", "q.txt", "--project", "pa", "--json", "--line", lines[0], "--line", lines[1]]
+        with mock.patch.object(CLI, "_call", side_effect=replies) as sent, mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(CLI.cmd_queue(args), 0)
+        self.assertEqual([c.args[2]["lines"] for c in sent.call_args_list], [[line] for line in lines])
+        reply = json.loads(out.getvalue())
+        self.assertEqual(reply["job_ids"], {"t0": 1, "t1": 2})
+        self.assertEqual(reply["target_blocks"], {"t0": "缺卡", "t1": "缺卡"})
+        self.assertEqual(reply["total"], 6)
+        self.assertIn("追加 2 条任务", reply["out"])
+        self.assertEqual(reply["out"].count("暂无法开卡"), 2)
+
+    def test_queue_add_combines_lease_warnings(self):
+        replies = []
+        for name in ("first", "second"):
+            task = dict(name=name, kind="long", force=False, cutoff_ts=1700000000, multiple=False, limit_s=3600, duration_s=7200)
+            replies.append(dict(ok=True, host="h1", jobs="q.txt", added=[name], out="已追加\n",
+                                warnings=[dict(kind="long", count=1, tasks=[task], message="超时")]))
+        text = "\n".join(f"{name} | echo " + "x" * (QCTL.QUEUE_MAX_BYTES // 2) for name in ("first", "second"))
+        with mock.patch.object(CLI, "_call", side_effect=replies):
+            rc, out, err = self._stdin(text)
+        self.assertEqual((rc, err), (0, ""))
+        warning, = json.loads(out)["warnings"]
+        self.assertEqual(warning["count"], 2)
+        self.assertEqual([row["name"] for row in warning["tasks"]], ["first", "second"])
+        self.assertIn("共 2 项", warning["message"])
+
+    def test_queue_add_invalid_receipt_stops(self):
+        with mock.patch.object(CLI, "_call", return_value=dict(ok=True, added=[])) as call:
+            rc, out, err = self._stdin("\n".join(f"t{i} | true" for i in range(QCTL.MAX_BATCH_LINES + 1)))
+        self.assertEqual((rc, out, call.call_count), (3, "", 1))
+        self.assertIn("追加回执", err)
+        self.assertIn("已提交 0 块", err)
+
+    def test_413_drain_limits(self):
+        handler = object.__new__(SV.Handler)
+        handler.path = "/api/queue/add"
+        handler.connection = mock.Mock()
+        handler._json = mock.Mock()
+        handler.rfile = io.BytesIO(b"x" * (SV._DRAIN_MAX_BYTES + 1))
+        handler._too_large("队列操作", 2**40, QCTL.QUEUE_MAX_BYTES)
+        self.assertEqual(handler.rfile.tell(), SV._DRAIN_MAX_BYTES)
+        with util.freeze_monotonic() as clock:
+            def trickle(size):
+                clock.advance(SV._DRAIN_TIMEOUT)
+                return b"x"
+            handler.rfile = mock.Mock()
+            handler.rfile.read1.side_effect = trickle
+            handler._too_large("队列操作", 2**40, QCTL.QUEUE_MAX_BYTES)
+            handler.rfile.read1.assert_called_once()
+            self.assertLessEqual(handler.connection.settimeout.call_args.args[0], SV._DRAIN_TIMEOUT)
+
+    def test_queue_add_partial_failure(self):
+        lines = [f"t{i} | echo 1" for i in range(1001)]
+        first = dict(ok=True, added=[f"t{i}" for i in range(500)], out="成功\n")
+        with mock.patch.object(CLI.client, "call", side_effect=[first, CLI.client.Failed(409, "任务重名")]) as call:
+            rc, out, err = self._stdin("# 注释\n" + "\n".join(lines))
+        self.assertEqual((rc, out, call.call_count), (3, "", 2))
+        self.assertEqual(call.call_args.args[2]["lines"], lines[500:1000])
+        for word in ("3 块", "1001 条", "已提交 1 块", "500 条", "2–501", "第 2 块", "502–1001", "任务重名"):
+            self.assertIn(word, err)
+
+    def test_queue_add_connection_lost(self):
+        win = OSError("WinError 10053")
+        win.winerror = 10053
+        line = "job | echo " + "a" * (QCTL.QUEUE_MAX_BYTES * 3 // 4)
+        with mock.patch.object(CLI.client, "token", return_value=None), \
+                mock.patch.object(CLI.client.dist, "version", return_value="test"), \
+                mock.patch.object(CLI.client, "servers", return_value=[dict(url="http://localhost", ctx=None)] * 2), \
+                mock.patch.object(CLI.client, "opener") as opener:
+            for exc in (ConnectionResetError(), ConnectionAbortedError(), BrokenPipeError(), win, urllib.error.URLError(win)):
+                op = mock.Mock()
+                op.open.side_effect = exc
+                opener.return_value = op
+                rc, out, err = self._stdin(line)
+                op.open.assert_called_once()
+                self.assertEqual((rc, out), (2, ""))
+                self.assertIn("连接中断", err)
+                self.assertIn("请求体", err)
+                self.assertNotIn("WinError", err)
 
     def test_ls_display_flags(self):
         from labmon import colabpool
