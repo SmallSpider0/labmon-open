@@ -823,17 +823,18 @@ def consumer_list(st, q, host):
     return row
 
 
-def host_can_hold(st, pid, project, list_pk=None, name=None, *, now=None, dur_min=_UNSET, known=True, joint_q=None, admit_min=None, scratch=0.0):
+def host_can_hold(st, pid, project, list_pk=None, name=None, *, now=None, dur_min=_UNSET, known=True, joint_q=None, admit_min=None, scratch=0.0, requeue=False):
     """共有算力池/域单点预约排空（#798/#908）的候选主机资格唯一判定：
     主机状态 st 健康且正在消费来源 pid 下项目 project 的共享清单、已报 shared_room，无满盘闸门（disk_gate）、
     内存闸门（gate）、借用整机退让（guest.block）或挡住该项目的持久临时指令（drain / pause / guest target / 已过或不足以跑完的 deadline），
     且该清单与该行在 st 上未被整条阻塞或行级前置条件挡住（shared_lists.drain / !take、waiting 的 miss / held / dep / elsewhere）时返回 True。"""
-    if not isinstance(st, dict) or not st.get("shared_room"):
+    # 仅有在跑行时没有积压推演快照。移池用同一轮状态中的策略，资源由 FitHost 实测复核。
+    if not isinstance(st, dict) or not (st.get("room") if requeue else st.get("shared_room")):
         return False
     if (joint_q or {}).get("per_host") and _P.PER_HOST_CAP not in (st.get("caps") or ()):
         return False
-    view = peer_room(st)
-    if scratch and _S.scratch_block({"scratch": scratch}, dict(view or {}, jobs=[], brief=True)):
+    view = st if requeue else peer_room(st)
+    if scratch and not requeue and _S.scratch_block({"scratch": scratch}, dict(view or {}, jobs=[], brief=True)):
         return False
     if not view or _P.job_block(view, dict(name=name, admit_min=admit_min), project, joint_q or {"shared": pid}):
         return False
@@ -869,7 +870,7 @@ def host_can_hold(st, pid, project, list_pk=None, name=None, *, now=None, dur_mi
             if isinstance(sl, dict) and sl.get("pool") == pid and _P.path_key(_P.list_path(sl.get("root"), sl.get("jobs"))) == list_pk:
                 if meta and isinstance(joint_q, dict) and (sl.get("joint") != meta["id"] or sl.get("generation") != joint_q["generation"]):
                     return False
-                if sl.get("drain") or (not sl.get("take") and not sl.get("empty")):
+                if sl.get("drain") or not (sl.get("take") or (sl.get("idle_claim") if requeue else sl.get("empty"))):
                     return False
                 break
         else:

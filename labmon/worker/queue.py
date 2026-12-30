@@ -249,7 +249,7 @@ def _joint_remove(path, reg, fences, meta, saved_state):
                 return {"refused": "busy"}
             markers.append(marker)
         os.unlink(path)
-        for marker in markers:
+        for marker in (move_path(meta["id"]), *markers):
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(marker)
     return {"registered": meta["id"]}
@@ -638,7 +638,7 @@ def _joint_queue(snapshot, host, pol, grant):
         raise ValueError("联合授权已失效")
     q = _joint_load(reg, entry["fences"])
     return dict(q, file=path, _grant=grant, _hosts=entry["hosts"], _revision=auth["revision"],
-                generation=grant["generation"])
+                _migration_limits=entry.get("migration_limits"), generation=grant["generation"])
 
 
 def _joint_load(reg, fences):
@@ -650,7 +650,34 @@ def _joint_load(reg, fences):
     env = env_path(reg["root"], reg["jobs"])
     q.update(checked, shared=_P.DOMAIN, pool=_P.DOMAIN, joint=meta, _reg=reg, _fences=fences,
              env=env if os.path.isfile(env) else None)
+    refresh_moves(q)
     return q
+
+
+def move_path(key):  # 只信任同盘 worker 登记目录，不接受项目目录里的停机指令。
+    return os.path.join(_P.joint_dir(_C.HOME), key + ".moves")
+
+
+def refresh_moves(q):
+    try:
+        moves = _read_reg(move_path(q["key"]))
+    except FileNotFoundError:
+        moves = {}
+    except (ValueError, TypeError) as exc:
+        raise OSError("移池记录不可核实") from exc
+    floors = {}
+    for name, rec in moves.items():
+        key = _P.base_name(name)
+        floors[key] = max(floors.get(key, 0), rec["row"]["migration"]["projected_min"])
+    q.update(_moves=moves, _floors=floors)
+    return moves
+
+
+def moving(q, cur):
+    if q.get("joint"):
+        name, pid, _, host, attempt = cur
+        if (rec := refresh_moves(q).get(name)) and (rec["row"]["host"], rec["pid"], rec["row"]["attempt"]) == (host, pid, attempt):
+            return rec
 
 
 def joint_queues(host, pol, allowed):
@@ -682,6 +709,8 @@ def _joint_recheck(q, host):
     fresh = _joint_queue(_joint_snapshot(), host, pol, grant)
     if any(q[k] != fresh[k] for k in ("key", "project", "root", "jobs", "state", "logs", "env", "jobs_path", "joint", "generation", "_revision")):
         raise ValueError("联合登记已变化")
+    q.update(_moves=fresh["_moves"], _floors=fresh["_floors"])
+    return fresh
 
 
 def _drain_path(host, key):
@@ -925,7 +954,10 @@ def marked(ms, name):
 
 def queue_req(q, job):
     """清单队列 q 里的任务 job（job_of）→ 请求：真放行（Worker.requests）与 fit 共用。key 按 run_key（并行清单逐行一个，#147）。"""
-    return new_req("queue", run_key(q, job["name"]), q["project"], q=q, root=q["root"], queue=q["jobs"], **job)
+    r = new_req("queue", run_key(q, job["name"]), q["project"], q=q, root=q["root"], queue=q["jobs"], **job)
+    if rec := q.get("_moves", {}).get(job["name"]):
+        r.update(migration=dict(rec["row"]["migration"], state="queued"), _original_since=rec["since"])
+    return r
 
 
 def _parse_cur_line(line):
@@ -1217,15 +1249,18 @@ def joint_binding(q, cur):
     raise OSError("联合认领已变化")
 
 
+def joint_locks(locks):
+    locks.enter_context(_C.flock(os.path.join(_C.HOME, _P.LEASE_FILE), required=True, timeout=10))
+    locks.enter_context(reg_lock(required=True, timeout=10))
+
+
 def claim_try(q, name, host, t0, *, stack=None, cmd=None, fair=None, recheck=None):
     """启动方传入外层栈，租约锁与登记锁持续到握手结束。直接调用同样强制加锁。"""
     if not q.get("joint"):
         return _claim_locked(q, name, host, t0, cmd, fair, recheck)
     try:
         with contextlib.ExitStack() as local:
-            locks = stack if stack is not None else local
-            locks.enter_context(_C.flock(os.path.join(_C.HOME, _P.LEASE_FILE), required=True, timeout=10))
-            locks.enter_context(reg_lock(required=True, timeout=10))
+            joint_locks(stack if stack is not None else local)
             return _claim_locked(q, name, host, t0, cmd, fair, recheck)
     except _JOINT_ERRORS:
         return None, "联合授权、锁或认领状态不可核实，这轮不放行", False
@@ -1281,6 +1316,8 @@ def _claim_locked(q, name, host, t0, cmd, fair, recheck=None):
         joint = q.get("joint")
         if joint:
             _joint_recheck(q, host)
+            if (move := q["_moves"].get(name)) and move["row"]["pool"] == q["_grant"]["pool"]:
+                return None, "job_too_long", True
         text = _C.read(q["jobs_path"], None)
         if text is None:
             return None, "清单读不到，这轮不认领 %s" % name, False
@@ -1414,14 +1451,21 @@ def settle(q, name, pid, host, attempt, marks=()):
         keep = [l for l in lines if not is_claim(l.split(), name, pid, host, attempt)]
         if len(keep) == len(lines):
             return False
+        if q.get("joint"):
+            if moving(q, (name, pid, None, host, attempt)):
+                log = os.path.join(q["logs"], name + ".log")  # 仍持有 current，崩溃重试时不重复归档。
+                with contextlib.suppress(FileNotFoundError):
+                    os.rename(log, log + ".a%d" % attempt)
+                marks = ()
+            elif marks and name in q["_moves"]:
+                del q["_moves"][name]
+                _C.write(move_path(q["key"]), json.dumps(q["_moves"]))
         for ext, text in marks:
             _C.write(os.path.join(st, name + ext), text)
         _put_cur(st, [""] if q.get("joint") and not keep else keep)
         for f in {rc_path(st, name, attempt), rc_path(st, name)}:
-            try:
+            with contextlib.suppress(OSError):  # 已提交，残留退出码不影响下一次认领。
                 os.remove(f)
-            except OSError:                       # 已提交：没有或一时删不掉都不影响结果（按 attempt 分开，新的一次不会读到它）
-                pass
         return True
 
 

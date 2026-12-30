@@ -412,8 +412,13 @@ class DepsMixin(_C.WorkerHomeMixin):
             hit = (_P.override_hit(ovr, q["project"], _C.time.time(), kinds=("pause", "target_pause"), shared=_P.pause_scope(q))
                    or _P.override_hit(ovr, q["project"], None, kinds=("drain",)))
             overruns = {n: h["admit_overrun_min"] for n, h in left if h.get("admit_overrun_min")}
+            moves = {n: dict(q["_moves"][n]["row"]["migration"], state="queued")
+                     for n, _ in left if n in q.get("_moves", {}) and n not in claimed}
+            for n, move in moves.items():
+                overruns[n] = max(overruns.get(n, 0), move["projected_min"])
             ln = {"project": q["project"], "root": q["root"], "queue": q["jobs"], "jobs": list(cur), "deps": {}, "gang": {},
                   **({"joint": q["key"], "generation": q.get("generation"), "claimed": claimed} if q.get("joint") else {}),
+                  **({"migrations": moves} if moves else {}),
                   **({"admit_overrun_min": overruns} if overruns else {}),
                   **({"admission": {n: h.get("admit_min", h.get("est_min")) for n, h in left}}
                      if q.get("shared") or getattr(self, "_job_pol", {}).get("max_job_min") else {}),

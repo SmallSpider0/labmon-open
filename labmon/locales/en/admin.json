@@ -1499,7 +1499,7 @@
   "pool_drw_limit_ph": "Positive minutes",
   "pool_drw_limit_unit": "min",
   "pool_drw_limit_eq_h": "= {h}h",
-  "pool_drw_limit_hint": "Unverified siblings run 1 trial at a time. Reaching the limit in solo-equivalent runtime keeps the job running and blocks subsequent siblings here. Admin-owned projects are exempt by default.",
+  "pool_drw_limit_hint": "Unverified siblings run 1 trial at a time. Reaching the limit keeps the job running and blocks later siblings. Joint jobs stably projected at ≥ 4× the limit early on auto-requeue to an eligible longer pool. Admin-owned projects are exempt by default.",
   "pool_drw_limit_cur_st": "Current sync status: {st}",
   "pool_err_limit_req": "Enter a duration limit in positive integer minutes",
   "pool_err_limit_int": "Duration limit must be a positive integer within the safe range",

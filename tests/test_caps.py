@@ -70,6 +70,7 @@ EXPECTED_MATRIX: dict[str, dict[str, bool]] = {
     },
     "pool_host_pref": {name: name == "pool_member" for name in CP.CAP_PROFILES},
     "pool_fair_scope": {name: name == "pool_member" for name in CP.CAP_PROFILES},
+    "pool_auto_migrate": {name: name == "pool_member" for name in CP.CAP_PROFILES},
     "joint_claim": {name: name == "pool_member" for name in CP.CAP_PROFILES},
     "pool_job_limit": {
         "scm_self": True, "member_auto": False, "guest_borrow": True, "swap_borrow": True,

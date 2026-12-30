@@ -181,7 +181,7 @@ class RunClockTest(UnitBase, MediumTest):
         w.write_status([], [], {}, w.policy(), {}, self.hosts.advance(40))
         st = json.loads(Path(w.p.status).read_text())
         self.assertEqual(st["caps"], ["scratch1", "shq1", "shq2", "dom1", "joint1", "hpref1", "deps1", "deps2",
-                                      "gstop1", "expand1", "fair_scope1", "joblimit1", "per_host1", "jobguard1"])
+                                      "gstop1", "expand1", "fair_scope1", "joblimit1", "per_host1", "jobguard1", "jobmigrate1"])
         self.assertEqual(st["running"][0]["equiv_run_s"], 20)
         self.hosts.advance(30)
         w = self.hosts.worker("t")

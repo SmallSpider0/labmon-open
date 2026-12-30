@@ -72,6 +72,11 @@ const LABMON_WEB_META = {
       "label": "同盘公平份额互通"
     },
     {
+      "desc": "联合清单在起步期确认严重低估且有合规长时池时自动停下重排",
+      "k": "pool_auto_migrate",
+      "label": "短时池自动移池"
+    },
+    {
       "desc": "共有池成员和代领主机按执行池限长，同类先试跑一条，超限后拦截后续同类",
       "k": "pool_job_limit",
       "label": "单格任务时长上限"

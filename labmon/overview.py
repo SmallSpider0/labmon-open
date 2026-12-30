@@ -3018,13 +3018,14 @@ def _keep_usage(
 def _tell_overrun(hid: str, row: dict, now: float) -> None:
     """用已入库的触限行提醒项目。SSH 重读尾部、重复同步都复用同一提醒键。"""
     from . import records
-    from .worker.runtime import overrun_message
+    from .worker.runtime import event_kind, overrun_message
     limit = row.get("pool_max_job_min")
     if (row.get("overrun_triggered") and row.get("p") and row.get("n")
             and not isinstance(limit, bool) and isinstance(limit, (int, float)) and _fin(limit) and limit > 0
             and row["t"] >= now - records.TELL_KEEP_S and DB.row_attempt_id(row)):
-        key = "job_overrun:" + WP.sync_content_hash([hid, row["p"], row["attempt_id"]])[:32]
-        records.tell(row["p"], "job_overrun", overrun_message(dict(row, name=row["n"])), t=row["t"],
+        kind = event_kind(row)
+        key = kind + ":" + WP.sync_content_hash([hid, row["p"], row["attempt_id"]])[:32]
+        records.tell(row["p"], kind, overrun_message(dict(row, name=row["n"])), t=row["t"],
                      src="算力池", quiet=True, key=key)
 
 

@@ -1072,6 +1072,11 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         "共有池成员可互通公平用量，另需组内在用 worker 均声明互通协议",
         lambda c, rt: _check_pool_join(c, rt) if c.pool else (False, _cap_notice("unsup_pool_fair_scope")),
     ),
+    "pool_auto_migrate": FeatureSpec(
+        "短时池自动移池",
+        "联合清单在起步期确认严重低估且有合规长时池时自动停下重排",
+        lambda c, rt: FEATURE_NEEDS["joint_claim"].check(c, rt),
+    ),
     "pool_job_limit": FeatureSpec(
         "单格任务时长上限",
         "共有池成员和代领主机按执行池限长，同类先试跑一条，超限后拦截后续同类",

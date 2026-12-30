@@ -2177,6 +2177,8 @@ def _joint_items(rows: PV.QueueRows, regs: list[dict], now: float | None) -> dic
             item = items[0]
         owner = {w["wait_pool"] for _, w in cands if w.get("wait_pool") in dests}
         item.update(joint=rid, generation=rows.generation[rid], wait_pool=next(iter(owner)) if len(owner) == 1 else None)
+        if row.get("migration"):
+            item["migration"] = row["migration"]
         lower = row.get("admit_overrun_min")
         minutes = max(((row.get("todo") or {}).get("admission") or {}).get(n) or 0, lower or 0) or None
         req = ((row.get("todo") or {}).get("requirements") or {}).get(n)

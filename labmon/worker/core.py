@@ -20,6 +20,7 @@ from . import runtime as _RT
 from . import queue as _Q
 from . import disk as _D
 from . import measure as _M
+from . import migrate as _MG
 from . import keepalive as _K
 from . import deps as _DP
 from . import sched as _S
@@ -572,7 +573,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 return
             changed = False
             for r in (st.get("running") or ()):
-                if isinstance(r, dict) and r.get("pid") == j.get("pid") and r.get("name") == j.get("name"):
+                if (isinstance(r, dict) and r.get("pid") == j.get("pid") and r.get("name") == j.get("name")
+                        and (not j.get("joint") or all(r.get(k) == j.get(k) for k in ("joint", "generation", "attempt", "pstart")))):
                     if j.get("timeout_hit"):
                         r["timeout_hit"] = dict(j["timeout_hit"])
                     if isinstance(j.get("killing"), dict):
@@ -609,19 +611,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         now = _C.time.time() if now is None else now
         mn = _C.time.monotonic() if mono_now is None else float(mono_now)
         for j in list(self.running.values()):
-            if j.get("killing") or (not j.get("timeout_min") and (not j.get("pool_max_job_min") or j.get("overrun_triggered"))):
+            timeout = _MG.check_limits(self, j, now, mn)
+            if timeout is None:
                 continue
-            elapsed = self._job_mono_elapsed(j, mono_now=mn)
-            due = _RT.due(j, elapsed, mn)
-            if not due and not _RT.reached(j):
-                continue
-            # 主任务已写出 .rc 或已自然退出/PID 已复用：交给 settle() 按自然结束+孤儿清理处理，绝不误标 timeout_hit（P1-J）
-            if self._has_exit_file(j) or self._pid_reused(j) or not self.alive_job(j):
-                continue
-            if _RT.reached(j):
-                self._publish_overrun(j, now, mn)
-            if not due:
-                continue
+            due, elapsed = timeout
             j["timeout_kind"], tm = due
             j["timeout_hit"] = {"limit_min": tm, "elapsed_s": elapsed, "equiv_run_s": j["equiv_run_s"]}
             self._arm_kill(j, False, "timeout", now, "timeout", mono_now=mn)
@@ -658,14 +651,16 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 wake = True
                 continue
             kind = ki.get("kind") or "kill"
-            label = {"kill": "人工终止", "stop": "暂停停下", "void": "作废停下", "orphan": "清理残留子进程", "timeout": "硬超时终止"}.get(kind, "人工终止")
+            label = {"migrate": "自动移池", "kill": "人工终止", "stop": "暂停停下", "void": "作废停下", "orphan": "清理残留子进程", "timeout": "硬超时终止"}.get(kind, "人工终止")
             mterm = ki.get("mono_term")
             if _P._fin(mterm):
                 m_el = max(0.0, mn - float(mterm))
-                grace_s = m_el if (kind == "timeout" or mono_now is not None) else max(m_el, now - float(ki.get("t_term") or 0.0))
+                grace_s = m_el if (kind in ("timeout", "migrate") or mono_now is not None) else max(m_el, now - float(ki.get("t_term") or 0.0))
             else:
                 grace_s = now - float(ki.get("t_term") or 0.0)
             if ki.get("t_kill") is None and grace_s >= _C.KILL_GRACE_S:
+                if kind == "migrate" and not _MG.may_escalate(self, j, lead_up):
+                    continue
                 if lead_up:
                     ps0 = ki.get("pstart")
                     if ps0 is not None:
@@ -688,7 +683,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                         self.event(ev_kind, "%s %s：SIGTERM 宽限 %ds 后仍有残留进程，已发 SIGKILL 强杀" % (label, j["name"], int(_C.KILL_GRACE_S)),
                                    name=j["name"], project=j.get("project"))
                 except (OSError, ValueError) as e:
-                    ki["t_kill"] = now
+                    if kind != "migrate":
+                        ki["t_kill"] = now
                     self.wlog("%s %s 升级 SIGKILL 失败：%s" % (label, j["name"], e))
         return wake
 
@@ -1043,6 +1039,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 return blocked
             if q.get("joint"):
                 job = dict(job, pool=q["_grant"]["pool"], generation=q["generation"], joint=q["joint"]["id"])
+                job.pop("migration", None)  # 接手后是独立的新运行，不能沿用上一代的停止意图。
             if q["key"] not in self.active:
                 _C.write(os.path.join(st, "lock"), str(os.getpid()))
                 self.qlog(q, "队列启动 PID=%d 清单=%s（labmon worker）" % (os.getpid(), q["jobs"]))
@@ -1121,6 +1118,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                         g_lbl = ",".join("%d (MPS)" % c["i"] if c.get("backend") == "mps" else str(c["i"]) for c in gpus) or "无"
                         out.write("===== %s labmon 开始（GPU %s）=====\n" % (_C.now_str(), g_lbl))   # 分隔行，见 START_RE
                         out.flush()
+                        _RT.watch(job, out)
                         if intent:
                             # 只能独占创建。即使在写入内容之前崩溃，空文件仍阻止重跑和清理。
                             with open(intent, "x", encoding="utf-8") as marker:
@@ -1460,10 +1458,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         # 移出前结清同卡任务的共同区间，避免同轮先后退出时重复分配尾段。
         now = _C.time.time()
         live = self.gpu_sample(now)[id(j)]
-        if j.get("_pending_overrun"):
-            self._publish_overrun(j, now, _C.time.monotonic())
-            if j.get("_pending_overrun"):
-                return
+        if not _MG.publish_pending(self, j, now):
+            return
         j = self.running.pop(key)
         self.refresh_rates()
         self.cpu_aff.pop(key, None)
@@ -1517,6 +1513,11 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 if state_ok and os.path.exists(rcf):
                     os.remove(rcf)
                 self.void_note(j, rc)
+            elif j.get("migration"):
+                requeue = True
+                rc = None
+                j["migration"] = dict(j["migration"], state="queued")
+                say(_RT.migration_message(name, j["migration"]))
             elif ki:                              # 受控人工终止（#340）：默认写 .failed 防死循环重拉，--requeue 按作废重排
                 actor = ki.get("by") or "user"
                 if ki.get("requeue"):
@@ -1898,6 +1899,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.wlog("%s 的启动或退出状态不可核实，这一轮不接管：%s" % (name, e))
             return False
         old = self.prev.get((q["root"], q["jobs"], name, pid), {})
+        if q.get("joint") and att and old.get("attempt") != att:
+            old = {}
         if not gone and ("pool_max_job_min" not in old or ("pool" not in old and "fair_charge" not in old)):
             old = {**_Q.recover_fair(q, cur), **old}
         cmd = _Q.job_cmd(q, name) or old.get("cmd") or ""
@@ -1929,7 +1932,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if att:
             job["attempt"] = att
             try:
-                job.update(_Q.joint_binding(q, cur))
+                _MG.restore_claim(job, q, cur)
             except OSError:
                 return False
         env_aid = self._queue_attempt_id(q, old)
@@ -1952,7 +1955,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         alive = local and (_C.alive(pid, match, strict=True) if q.get("joint") else _C.alive(pid, match))
         if alive is None and rc is None:
             return False
-        if alive or (local and job.get("killing") and self._pgrp_alive(job)):
+        if job.get("migration") and (not same_boot or self._pid_reused(job)):
+            alive = False
+        if alive or (local and same_boot and (job.get("killing") or job.get("migration")) and self._pgrp_alive(job)):
             self._add_running(job, mono_now=mn_ad)
             if (job.get("ngpu", 1) or 0) == 0 and not _C.is_hold(name) and job.get("cpus") is not None and job["cpus"] >= 1:
                 avail, _ = self._cpu_affinity_pool()
@@ -1968,7 +1973,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if not gone:
                 _C.write(os.path.join(q["state"], "lock"), str(os.getpid()))   # lock 改指本进程，看板才认得队列还在
             self.wlog("接管运行中的 %s（PID %d%s）" % (name, pid, "，状态目录已删除" if gone else ""))
-        elif rc is not None or job.get("timeout_hit") or (isinstance(job.get("killing"), dict) and job["killing"].get("kind") == "timeout"):
+        elif rc is not None or job.get("migration") or job.get("timeout_hit") or (isinstance(job.get("killing"), dict) and job["killing"].get("kind") == "timeout"):
             self.active.add(q["key"])
             self._add_running(job, mono_now=mn_ad)
             self.finish(k)
@@ -2612,6 +2617,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if r["kind"] == "queue":
             q = r["q"]
             r["had_excl"] = (q["root"], q["jobs"], r["name"]) in self.excl_wait
+            if "_original_since" in r and not r["held"] and not r["dep"]:
+                r["since"] = min(r["since"], r["_original_since"])
             repair = _CR.match(self.excl_hold, r, now)
             if repair and not r["held"] and not r["dep"]:
                 r["since"] = min(r["since"], repair["since"])
@@ -3361,6 +3368,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             rc = _C.read(_Q.rc_path(q["state"], name, att), None, True)
             if q.get("joint") and rc is not None and not _P.valid_exit(rc):
                 return "retry"
+            if _Q.moving(q, c):
+                if offline:  # 失联不能证明残留进程已释放；归还后才可代收。
+                    return "retry"
+                return "done" if _Q.settle(q, name, pid, who, att) else "gone"
             if offline and rc is None:
                 return "retry"
             px = self.proxy_usage(q, c, rc) if rc is not None else None
@@ -3756,6 +3767,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                if any(q.get("joint") for q in queues) else {}),
             "shared_lists": [{"root": q["root"], "jobs": q["jobs"], "project": q["project"], "pool": q["shared"], "par": q.get("par") or 1, "per_host": q.get("per_host"),
                               **({"joint": q["key"], "generation": q.get("generation")} if q.get("joint") else {}),
+                              **({"idle_claim": True} if sq.get("idle_claim") else {}),
                               "empty": q.get("empty", False), "take": bool(sq.get("take") and not self.disk_gate.get("on")), "next": sq.get("next"),
                               "fc": bool(sq.get("fc")), **({"drain": True} if q.get("drain") else {}), **({"more": sq["more"]} if sq.get("more") else {})}
                              for q in queues if q.get("shared") for sq in [self.shq.get(q["key"]) or {}]],
@@ -3811,6 +3823,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                             if (w.get("q") or {}).get("joint") else {}),
                          "gpu_n": (0 if _C.is_hold(w["name"]) else w.get("ngpu")) if w.get("name") else None,
                          "vram": w.get("vram"), "code": w.get("code"), **({"had_excl": True} if w.get("had_excl") else {}),
+                         **({"migration": w["migration"]} if w.get("migration") else {}),
                          **({"tag": w["tag"]} if w.get("tag") else {}), **({"overrun": True} if w.get("overrun") else {}),
                          "excl": w.get("excl"), "est": w.get("est"), "why": w["why"], "since": w["since"], "cpus": w.get("cpus"), "io": w.get("io"), "scratch": w.get("scratch", 0.0),
                          "cpu_wait": w.get("cpu_wait"),          # 一直因 CPU 被挡满 CPU_ALERT_S 后写已挡了多少秒（note_waits），看板据此告警；没满为 None
