@@ -2393,12 +2393,17 @@ class AdmissionProcessTest(UnitBase, LargeTest):
             self.assertEqual(self.m.read_current(q["state"]), [("x1", lock.pid, float(int(t0)), None, None)])
             os.environ["LABMON_GPUS"] = ""
             try:
-                self.w.sample([q])
-                self.w.tick([q], False)
+                # 沙箱可能禁用 ps，仍用真实子进程验证旧队列不会被当成残留进程组。
+                cmdline = self.m.common.cmdline
+                with mock.patch.object(self.m.common, "cmdline", lambda pid: cmdline(pid) or (" ".join(lock.args) if pid == lock.pid else None)):
+                    self.w.sample([q])
+                    self.w.tick([q], False)
             finally:
                 os.environ.pop("LABMON_GPUS")
             st = json.loads(Path(self.w.p.status).read_text())
             e = st["external"][0]
+            self.assertFalse(st["running"])
+            self.assertEqual(self.m.read_pid(str(Path(q["state"], "lock"))), lock.pid)
             self.assertEqual((e["name"], e["pid"], e["t0"]), ("x1", lock.pid, float(int(t0))))
             self.assertNotIn("start", e)
             self.assertEqual(st["waiting"][0]["why"], "旧 gpu_queue.sh（PID %d）还在跑这条队列" % lock.pid)
@@ -2485,7 +2490,11 @@ class AdmissionProcessTest(UnitBase, LargeTest):
         Path(q["state"]).mkdir(parents=True, exist_ok=True)
         Path(q["state"], "a1.rc").write_text("0")
         self.hosts.freeze(t0 + 4200.0)
-        w2.adopt(q, ("a1", 101, t0, self.w.host))
+        # 旧状态没有 pstart，模拟 101 已被无关进程占用，进程树探测也能看到这个根。
+        with mock.patch.object(self.m.common, "cmdline", return_value="other"), mock.patch.object(self.m.common, "pstart", return_value=123), \
+                mock.patch.object(w2, "_pgrp_alive", return_value=True):
+            w2.adopt(q, ("a1", 101, t0, self.w.host))
+        self.assertFalse(w2.running)
         recs = self.m.load_jsonl(w2.p.usage)
         self.assertEqual((recs[-1]["min"], recs[-1]["sus"]), (40.0, 1800))
         # 未挂起过的任务 sus 为 0

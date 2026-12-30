@@ -1,4 +1,6 @@
 """本机认领在启动握手与进程组退出之间的资源归属。"""
+import os
+
 from . import common as C
 from . import measure as M
 from . import pure as P
@@ -37,9 +39,36 @@ def reconcile(worker, q, claims):
             del pending[key]
 
 
-def group_pending(worker, job, now, *, local=True, same_boot=True, adopting=False):
+def _legacy_queue(job, local):
+    """旧队列的根进程本身也会被进程树探测命中，须在查残留前让回管理权。"""
+    if job["q"].get("joint"):
+        return False
+    if local and C.alive(job["pid"], ("gpu_queue",)):
+        return True
+    lock = os.path.join(job["q"]["state"], "lock")
+    return not job.get("state_gone") and C.alive(C.read_pid(lock), ("gpu_queue",))
+
+
+def adopt_alive(worker, job, old, matched, local, same_boot):
+    """返回是否接管运行。旧队列仍在管理则返回 None，既不接管也不收尾。"""
+    if matched:
+        return same_boot and not worker._pid_reused(job)
+    if _legacy_queue(job, local):
+        return None
+    pid = job["pid"]
+    if not local or not same_boot or not pid:
+        return False
+    if not group_pending(worker, job, None, adopting=True):
+        return False
+    # 没有旧启动时刻时，只凭现读的 pstart 不能认领命令不符的同号进程。根已退或命令不可读仍查组。
+    if matched is False and old.get("pstart") is None and C.cmdline(pid) is not None:
+        return False
+    return True
+
+
+def group_pending(worker, job, now, *, adopting=False):
     """主进程已经退出。接管先恢复占用，常规收尾负责清理孤儿，沿用既有停止宽限。"""
-    if not local or not same_boot or not job.get("pid") or worker._pid_reused(job):
+    if not job.get("pid") or worker._pid_reused(job):
         return False
     if not worker._pgrp_alive(job):
         return False

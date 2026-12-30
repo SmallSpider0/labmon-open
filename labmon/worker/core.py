@@ -1963,11 +1963,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         alive = local and (_C.alive(pid, match, strict=True) if q.get("joint") else _C.alive(pid, match))
         if alive is None and rc is None:
             return False
-        if alive and (not same_boot or self._pid_reused(job)):
-            alive = False
+        alive = _LG.adopt_alive(self, job, old, alive, local, same_boot)
+        if alive is None:
+            return False
         if q.get("joint") and local:
             self._pending_starts.pop((q["key"], name, att), None)
-        if alive or _LG.group_pending(self, job, now_ad, local=local, same_boot=same_boot, adopting=True):
+        if alive:
             self._add_running(job, mono_now=mn_ad)
             if (job.get("ngpu", 1) or 0) == 0 and not _C.is_hold(name) and job.get("cpus") is not None and job["cpus"] >= 1:
                 avail, _ = self._cpu_affinity_pool()
@@ -1987,8 +1988,6 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.active.add(q["key"])
             self._add_running(job, mono_now=mn_ad)
             self.finish(k)
-        elif local and _C.alive(pid, ("gpu_queue",)) or (not gone and _C.alive(_C.read_pid(os.path.join(q["state"], "lock")), ("gpu_queue",))):
-            return False                          # 旧 gpu_queue.sh 还在管这条队列：尚未收尾，不判空
         elif not gone and shared:                 # 共享清单（#581 契约 ③）：进程已不在、没有本次退出码，结果未知：记待核验，不自动重跑
             why = "启动握手没做完（worker 在起进程前后退出）" if not pid else "进程已不在、没有留下退出码（多半是容器重启或续租）"
             try:
