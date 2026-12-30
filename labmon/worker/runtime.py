@@ -134,6 +134,19 @@ def canary_key(job, limit, known, rule=None, project=None):
     return (base, ("script", sig)) if sig else base
 
 
+def active_canary_keys(names, rows=(), rule=None):
+    """把在跑任务基础名和脚本试跑键统一展开为占座集合。"""
+    keys = {P.base_name(n) for n in names if n}
+    if names and rows and rule and (rule.get("pool") or rule.get("limit_pool_id")):
+        wanted = set(names)
+        for n, cmd in rows:
+            if n in wanted and not P.is_hold(n):
+                sig = P.trial_family({"name": n, "cmd": cmd})[1]
+                if sig:
+                    keys.add(("script", sig))
+    return keys
+
+
 def canary_block(key, busy, reserve=False):
     """真认领只查在跑行，选窗时还要计入本轮已选的首行。"""
     if key:

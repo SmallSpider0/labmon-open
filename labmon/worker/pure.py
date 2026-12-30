@@ -1988,9 +1988,9 @@ def _admit_sample_minutes(h, overrun):
     if not overrun:
         if not ran_ok(h):
             return None
-        # 准入用等效独跑分钟；若缺失或低于物理下界（0.5×实跑分钟，说明中途积分丢失）则安全回退实跑分钟。
+        # 准入用等效独跑分钟；min 四舍五入到 0.1 分钟，物理下界留 0.05 分钟舍入容差。
         equiv, wall = h.get("equiv_run_min"), h.get("min")
-        if _fin(equiv) and equiv > 0 and (not _fin(wall) or wall <= 0 or equiv >= wall * 0.5):
+        if _fin(equiv) and equiv > 0 and (not _fin(wall) or wall <= 0 or equiv >= max(0.0, wall - 0.05) * 0.5):
             return equiv
         return wall
     limit, m = h.get("pool_max_job_min"), h.get("equiv_run_min")

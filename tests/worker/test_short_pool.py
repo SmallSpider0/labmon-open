@@ -626,3 +626,27 @@ class DualPoolTest(JointWorkers, MediumTest):
             name = "job_l%02d_s0" % i
             self.assertEqual(self.m.claim(self.q, name, self.a.host, self.now)[1], code)
             self.assertEqual(self.m.claim(long_q, name, self.b.host, self.now)[0], 1)
+
+    def test_equiv_floor_tolerates_wall_rounding(self):
+        base = dict(name="job_l07_s0", project="proj_alpha", kind="queue", rc="0", t1=self.now - 10)
+        rounded = dict(base, min=150.0, equiv_run_min=74.99)
+        broken = dict(base, min=110.0, equiv_run_min=2.0)
+        req = dict(name="job_l07_s1", project="proj_alpha", est_min=60)
+        self.assertEqual(pure.admit_minutes(sched.HistIndex([rounded]).admit, req), 74.99)
+        self.assertEqual(pure.admit_minutes(sched.HistIndex([broken]).admit, req), 110.0)
+
+    def test_window_skips_same_script_for_other_job(self):
+        rows = [
+            ("alpha", "python exp.py # gpus=1 est_min=60"),
+            ("beta", "python exp.py # gpus=1 est_min=60"),
+            ("gamma", "python other.py # gpus=1 est_min=60"),
+        ]
+        q = dict(self.q, par=2, _canary_busy=["alpha"])
+        self.a._job_pol = self.a.policy()
+        blocked = self.a._window_policy(q, ["alpha"], rows)
+        picked, _ = self.m.queue.next_jobs(q, ["alpha"], rows, blocked=blocked, return_dead=True)
+        self.assertEqual([j["name"] for j in picked], ["gamma"])
+        self.assertEqual(
+            sorted(k for k in self.m.runtime.active_canary_keys(["alpha"], rows, {"pool": "pool_short"}) if isinstance(k, tuple)),
+            [("script", pure.trial_family({"name": "alpha", "cmd": rows[0][1]})[1])],
+        )

@@ -1407,7 +1407,7 @@ def _claim_locked(q, name, host, t0, cmd, fair, recheck=None):
         canary = fair.pop("_canary", None)
         if canary:
             names = pool_claims(q, bindings) if joint else [c[0] for c in parsed]
-            if _RT.canary_block(canary, {_P.base_name(n) for n in names}):
+            if _RT.canary_block(canary, _RT.active_canary_keys(names, rmap.items(), {"pool": fair.get("pool")} if fair else None)):
                 return None, _P.CANARY_WAIT, False
         markers = set(os.listdir(st))
         if marked(markers, name):

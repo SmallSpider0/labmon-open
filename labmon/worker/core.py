@@ -3262,18 +3262,19 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         reqs = []
         for q, busy, rows, marks in windows:
             jobs, reports = _Q.next_jobs(q, busy, rows, skip_dead=self.dead_deps, return_dead=True,
-                                         blocked=self._window_policy(q, busy), waiting=self.dep_waiting, marks=marks)
+                                         blocked=self._window_policy(q, busy, rows), waiting=self.dep_waiting, marks=marks)
             reqs.extend(dict(_Q.queue_req(q, job), _window_report=True) for job in reports)
             reqs.extend(_Q.queue_req(q, job) for job in jobs)
         return reqs
 
-    def _window_policy(self, q, busy=()):
+    def _window_policy(self, q, busy=(), rows=()):
         pol = getattr(self, "_job_pol", {})
-        if (q.get("par") or 1) <= 1 or not _P.active_limit(_P.job_policy(pol, q).get("max_job_min")):
+        rule = _P.job_policy(pol, q)
+        if (q.get("par") or 1) <= 1 or not _P.active_limit(rule.get("max_job_min")):
             return None
         groups = _S.hist_index(self.hist, getattr(self, "hist_resets", None), dur=True).admit
-
-        active = {_P.base_name(n) for n in (q.get("_canary_busy", busy) if q.get("joint") else busy)}
+        names = q.get("_canary_busy", busy) if q.get("joint") else busy
+        active = _RT.active_canary_keys(names, rows, rule)
 
         def blocked(job):
             item = dict(job, project=q["project"])
