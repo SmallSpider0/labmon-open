@@ -99,10 +99,17 @@ function refreshProjectTip() {
 }
 // V2 项目页 Vue 3 岛托管句柄（仅在线模式且 __LABMON_LAZY_MODULES__ 含 v2-runtime/v2-project 时挂载；离线单文件保持薄 HTML 渲染零请求）。
 let V2_PG_ACTIVE = null;
+let LAST_PG_CTX = null;
 let PG_V2_PROM = null;
 let PG_V2_ERR = false;
 let PG_V2_FLUSH_QUEUED = false;
 const PG_V2_AFTER_FLUSH = [];
+function syncProjectV2Jobs() {
+  if (!V2_PG_ACTIVE || !LAST_PG_CTX || !D) return;
+  const lang = typeof langResolved === "function" ? langResolved() : "zh-CN";
+  LAST_PG_CTX = {...LAST_PG_CTX, groups: D.groups.length ? projectGroupsCardModel() : null, jobs: projectJobsShellModel(null)};
+  V2_PG_ACTIVE.handle.update({lang, context: LAST_PG_CTX});
+}
 function pgLazyManifest() {
   const m = typeof window !== "undefined" ? window.__LABMON_LAZY_MODULES__ : null;
   return m && typeof m === "object" ? m : null;
@@ -114,6 +121,7 @@ function pgMountFn() {
 function unmountProjectV2Island() {
   PG_V2_FLUSH_QUEUED = false;
   PG_V2_AFTER_FLUSH.length = 0;
+  LAST_PG_CTX = null;
   if (!V2_PG_ACTIVE) return;
   try { V2_PG_ACTIVE.handle.unmount(); } catch (e) {}
   V2_PG_ACTIVE = null;
@@ -127,8 +135,9 @@ function runProjectV2Flush() {
   drawTimeline();
   refreshProjectTip();
   syncResourcesObserver();
-  while (PG_V2_AFTER_FLUSH.length && !FRAME_DESTROYED && V2_PG_ACTIVE) {
-    const fn = PG_V2_AFTER_FLUSH.shift();
+  const fns = PG_V2_AFTER_FLUSH.splice(0);
+  for (const fn of fns) {
+    if (FRAME_DESTROYED || !V2_PG_ACTIVE) break;
     try { fn(); } catch (e) {}
   }
 }
@@ -201,6 +210,31 @@ function buildProjectPageBridge() {
         SS.set("rclosed", [...cur]);
       }
     },
+    onJobFilter(kind, val) {
+      GF_AUTO_ALL = false;
+      if (kind === "lane") {
+        JDET_NET.lane = val || "";
+        JDET_NET.offset = 0;
+        JDET_NET.focusNote = "";
+        JDET_NET.focusHlKey = "";
+        JDET_NET.focusIdx = null;
+        loadJobsPage();
+      } else if (kind === "group") {
+        LS.set("gfilter", val || "");
+        if (D?.lite && LIVE) {
+          JDET_NET.group = val || "";
+          JDET_NET.offset = 0;
+          JDET_NET.focusNote = "";
+          JDET_NET.focusHlKey = "";
+          JDET_NET.focusIdx = null;
+          loadJobsPage();
+        } else {
+          syncProjectV2Jobs();
+        }
+      }
+    },
+    onFitMenu: key => filterMenuPlace(document.getElementById(filterMenuDomId(key) + "-panel")),
+    hideTip: () => hideTip(),
     onFlush: () => flushProjectV2(),
   };
 }
@@ -259,7 +293,9 @@ function render() {
       hideTip();
       for (const id of Object.keys(CH)) delete CH[id];
     }
-    const nextProps = {lang, context: projectPageContext()};
+    const nextCtx = projectPageContext();
+    LAST_PG_CTX = nextCtx;
+    const nextProps = {lang, context: nextCtx};
     for (const id of Object.keys(CH)) if (!chartIds.has(id)) delete CH[id];
     if (V2_PG_ACTIVE && V2_PG_ACTIVE.el === app) {
       V2_PG_ACTIVE.handle.update(nextProps);

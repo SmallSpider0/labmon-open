@@ -3310,5 +3310,46 @@ class HostMaintenancePageTest(LargeTest):
         self.assertTrue(res["hiCalled"], res)
         self.assertTrue(res["scrolled"], res)
 
+    def test_v2_project_m3_5b_resources_jobs_and_polish_css(self):
+        """M3-5b：原生 Vue 渲染资源卡与任务明细（含 lite 筛选/分页与 FilterMenu）及 3 处 page.css 抛光规则。"""
+        pj_data = S.project()
+        job = next(j for j in pj_data["jobs"] if not j.get("dep_ref"))
+        pj_lite = {**pj_data, "lite": True, "revisions": {"jobs": "r1", "resources": "res1"}, "lite_meta": {"jobs_total": 2, "history_omitted": False}}
+        pj_html = C.render_offline("page.html", pj_data, title=pj_data["title"])
+        js = (
+            "const fs=require('fs'),vm=require('vm'),{mkCtx,run,leak,ADMIN_ME}=require('./tests/pages/dom.js');\n"
+            "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.pg.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
+            "const P=mkCtx(m[1],inp.lite,{filename:'page.js',path:'/p/'+inp.lite.id+'/',me:{...ADMIN_ME,account:true,lang:'zh-CN',resolved_lang:'zh-CN'}});\n"
+            "new vm.Script(fs.readFileSync('labmon/web_dist/v2-runtime.js','utf8'),{filename:'v2-runtime.js'}).runInContext(P);\n"
+            "new vm.Script(fs.readFileSync('labmon/web_dist/v2-project.js','utf8'),{filename:'v2-project.js'}).runInContext(P);\n"
+            "P.sampleJob=inp.job;\n"
+            "(async()=>{\n"
+            "  run(P,'SS.set(\"resOpen\",true);SS.set(\"jobsOpen\",true);JDET_NET.loaded=true;JDET_NET.jobsRev=\"r1\";JDET_NET.items=[sampleJob];JDET_NET.total=2;JDET_NET.hasMore=true;render();');\n"
+            "  await Promise.resolve();await Promise.resolve();\n"
+            "  let nested=[];run(P,'afterProjectV2Flush(()=>{afterProjectV2Flush(()=>globalThis.__n.push(2));globalThis.__n.push(1);});');\n"
+            "  P.__n=nested;\n"
+            "  await Promise.resolve();await Promise.resolve();\n"
+            "  const midLen=nested.length;\n"
+            "  await Promise.resolve();await Promise.resolve();\n"
+            "  const html=P.document.getElementById('app').innerHTML;\n"
+            "  console.log(JSON.stringify({\n"
+            "    hasRes:html.includes('id=\"res-sec\"')&&html.includes('data-rw=\"6\"')&&html.includes('class=\"minis\"'),\n"
+            "    hasJobs:html.includes('id=\"jdet-body\"')&&html.includes('jdet-net')&&html.includes('data-jpage=\"next\"')&&html.includes('data-jstatus=\"active\"'),\n"
+            "    nestedDefer:midLen===1&&nested.join(',')==='1,2',\n"
+            "    clean:!leak(html),\n"
+            "  }));\n"
+            "})().catch(e=>{console.error(e);process.exit(1);});\n"
+        )
+        p = self._run_maint_node(js, {"pg": pj_html, "lite": pj_lite, "job": job})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout.strip())
+        for k, v in res.items():
+            self.assertTrue(v, f"M3-5b E2E 断言失败 {k}: {res}")
+        css = (C.HERE / "page.css").read_text(encoding="utf-8")
+        self.assertIn(".project-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 8px; }", css)
+        self.assertIn(".mini > .row.sm { flex-wrap: wrap; align-items: baseline; gap: 1px 6px; }", css)
+        self.assertIn(".jdet tr.run { background: color-mix(in srgb, var(--warn) 7%, transparent);", css)
+        self.assertIn(".jdet tr.run td, .jdet tr.hl td { background: transparent; }", css)
+
 if __name__ == "__main__":
     unittest.main()

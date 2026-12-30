@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { Language } from "../../../../labmon/types/api.generated";
 import type { ProjectHostBridge, ProjectResourcesContext } from "../../bridge/types";
-import MorphHtml from "../../components/MorphHtml.vue";
+import ProjectResourcesCard from "./ProjectResourcesCard.vue";
 
 const props = defineProps<{
   lang: Language;
@@ -35,8 +35,8 @@ function onToggle(ev: Event): void {
       {{ t("member.page_res_fold_hint") }}
     </summary>
     <div class="lazy-body">
-      <MorphHtml v-if="resources.open && resources.innerHtml" :html="resources.innerHtml" :morph="bridge.morphHtml" :on-applied="bridge.onFlush" />
+      <ProjectResourcesCard v-if="resources.open && resources.card" :lang="lang" :card="resources.card" :bridge="bridge" />
     </div>
   </details>
-  <MorphHtml v-else :html="resources.innerHtml" :morph="bridge.morphHtml" :on-applied="bridge.onFlush" />
+  <ProjectResourcesCard v-else-if="resources.card" :lang="lang" :card="resources.card" :bridge="bridge" />
 </template>

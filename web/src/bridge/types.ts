@@ -739,19 +739,115 @@ export interface ProjectRunningContext {
   readonly fullHtml: string;
 }
 
+export interface ProjectResourcesTileModel {
+  readonly labelHtml: string;
+  readonly valHtml: string;
+  readonly chartHtml: string;
+  readonly tip: string;
+}
+
+export interface ProjectResourcesHostModel {
+  readonly key: string;
+  readonly pool: string;
+  readonly returned: boolean;
+  readonly headHtml: string;
+  readonly retNote: string;
+  readonly chipsHtml: string;
+  readonly tiles: ReadonlyArray<ProjectResourcesTileModel>;
+}
+
+export interface ProjectResourcesCardModel {
+  readonly hrs: number;
+  readonly helpHtml: string;
+  readonly bannerKind: "" | "err" | "loading";
+  readonly bannerErr: string;
+  readonly hosts: ReadonlyArray<ProjectResourcesHostModel>;
+}
+
 export interface ProjectResourcesContext {
   readonly folded: boolean;
   readonly open: boolean;
   readonly foldEmbed: boolean;
   readonly hostCount: number;
   readonly warnHtml: string;
-  readonly innerHtml: string;
+  readonly card: ProjectResourcesCardModel | null;
+}
+
+export interface ProjectJobStatusTab {
+  readonly key: string;
+  readonly label: string;
+  readonly active: boolean;
+}
+
+export interface ProjectJobFilterOption {
+  readonly value: string;
+  readonly label: string;
+  readonly dot: string;
+  readonly search: string;
+}
+
+export interface ProjectJobNetRowModel {
+  readonly domId: string;
+  readonly idx: number;
+  readonly lane: string;
+  readonly id: string;
+  readonly running: boolean;
+  readonly hl: boolean;
+  readonly color: string;
+  readonly gpuBadge: string;
+  readonly ltBtnHtml: string;
+  readonly laneSub: string;
+  readonly vramHtml: string;
+  readonly drHtml: string;
+  readonly blkHtml: string;
+  readonly artText: string;
+  readonly artTip: string;
+  readonly statusBadgeHtml: string;
+  readonly migBadgeHtml: string;
+  readonly prog: string;
+  readonly execTxt: string;
+  readonly execPool: boolean;
+  readonly estHtml: string;
+  readonly usedText: string;
+  readonly startText: string;
+  readonly endText: string;
+  readonly outCls: string;
+  readonly outTxt: string;
+  readonly outTip: string;
+}
+
+export interface ProjectJobsNetBodyModel {
+  readonly focusNote: string;
+  readonly err: string;
+  readonly loading: boolean;
+  readonly loaded: boolean;
+  readonly emptyText: string;
+  readonly showZeroPrev: boolean;
+  readonly rows: ReadonlyArray<ProjectJobNetRowModel>;
+  readonly rangeText: string;
+  readonly pageText: string;
+  readonly canPrev: boolean;
+  readonly canNext: boolean;
+}
+
+export interface ProjectJobsInnerModel {
+  readonly isLite: boolean;
+  readonly statuses: ReadonlyArray<ProjectJobStatusTab>;
+  readonly q: string;
+  readonly laneValue: string;
+  readonly laneUseMenu: boolean;
+  readonly laneOptions: ReadonlyArray<ProjectJobFilterOption>;
+  readonly groupValue: string;
+  readonly groupUseMenu: boolean;
+  readonly groupOptions: ReadonlyArray<ProjectJobFilterOption>;
+  readonly net: ProjectJobsNetBodyModel | null;
+  readonly legacyBodyHtml: string;
 }
 
 export interface ProjectJobsContext {
   readonly total: number;
   readonly open: boolean;
-  readonly innerHtml: string;
+  readonly inner: ProjectJobsInnerModel | null;
 }
 
 export interface ProjectHostContext {
@@ -782,6 +878,9 @@ export interface ProjectHostBridge {
   readonly lang: () => Language;
   readonly morphHtml: (el: HTMLElement, html: string) => void;
   readonly onToggleDetails: (kind: "res" | "jobs" | "gdone" | "rgrp", open: boolean, key?: string) => void;
+  readonly onJobFilter?: (kind: "lane" | "group", val: string) => void;
+  readonly onFitMenu?: (key: string) => void;
+  readonly hideTip?: () => void;
   readonly onFlush: () => void;
 }
 

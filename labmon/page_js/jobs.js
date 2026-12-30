@@ -254,68 +254,117 @@ function jdetLaneFilterHtml(laneVal) {
     `<button type="button" data-jlane="${esc(l.id)}" class="${laneVal === l.id ? "on" : ""}">${esc(laneName(l, D.hosts))}</button>`
   ).join("")}</div>`;
 }
-function jdetNetRowHtml(j, idx, runIdx) {
+function jdetNetRowModel(j, idx, runIdx) {
   const l = jdetLaneObj(j.lane);
-  const dlEst = esc(t("member.page_jdet_dl_est")), dlUsed = esc(t("member.page_jdet_dl_used")), dlEnd = esc(t("member.page_jdet_dl_end"));
-  const est = j.dur_min == null ? "—" : j.est_min == null || Math.abs(j.dur_min - j.est_min) > .5
+  const estHtml = j.dur_min == null ? "—" : j.est_min == null || Math.abs(j.dur_min - j.est_min) > .5
     ? `<span style="border-bottom:1px dotted var(--muted)" ${tip((j.est_min != null ? t("member.page_jdet_est_list", {dur: dur(j.est_min * 60)}) : t("member.page_jdet_est_none")) + t("member.page_jdet_est_src", {src: j.dur_src}))}>${dur(j.dur_min * 60)}</span>` : dur(j.est_min * 60);
-  const prog = j.status === "running" && j.progress ? ` <span class="sm num mut nw">${j.progress[0]}/${j.progress[1]}</span>` : "";
+  const prog = j.status === "running" && j.progress ? `${j.progress[0]}/${j.progress[1]}` : "";
   const jHostGpus = hostOf(j.host || l.host)?.gpus || [];
-  const jGpuBadge = (j.gpus?.length > 1 || (j.gpu_n != null && j.gpu_n !== 1))
-    ? ` <span class="badge b-mute tag-sm num">${esc(gpuIndexText(j, jHostGpus))}</span>` : "";
+  const gpuBadge = (j.gpus?.length > 1 || (j.gpu_n != null && j.gpu_n !== 1)) ? gpuIndexText(j, jHostGpus) : "";
   const jMultiGpu = (jobGpuCount(j) || 0) > 1;
-  const jVdCompact = jMultiGpu ? vramDistHtml(j, jHostGpus, {compact: true}) : "";
+  const vramHtml = jMultiGpu ? vramDistHtml(j, jHostGpus, {compact: true}) : "";
   const out = jobOutCell(j, runIdx);
-  const ltBtn = pageJobLogTailBtn(j, l);
+  const ltBtnHtml = pageJobLogTailBtn(j, l);
   const drHtml = typeof colabDriveResultHtml === "function" ? colabDriveResultHtml(j, {compact: true}) : "";
   const key = `${j.lane}\0${j.id}`;
   const isHl = !!JDET_NET.focusHlKey && JDET_NET.focusHlKey === key && (JDET_NET.focusIdx == null || JDET_NET.focusIdx - JDET_NET.offset === idx);
-  const cls = [j.status === "running" ? "run" : "", isHl ? "hl" : ""].filter(Boolean).join(" ");
-  const laneSub = (D.lanes || []).length > 1 ? `<div class="sm mut ell jdet-lane">${esc(laneName(l, D.hosts))}</div>` : "";
+  const laneSub = (D.lanes || []).length > 1 ? laneName(l, D.hosts) : "";
   const execTxt = jobExecText(j, l);
-  const migBadge = j.migration ? ` ${jobMigrationBadge(j.migration)}` : "";
+  const migBadgeHtml = j.migration ? jobMigrationBadge(j.migration) : "";
   const blkHtml = jobBlockedHtml(j);
-  return `<tr id="job-${esc(j.lane)}-${esc(j.id)}" data-jidx="${idx}" data-job-lane="${esc(j.lane)}" data-job-id="${esc(j.id)}"${cls ? ` class="${cls}"` : ""}>`
-    + `<td class="mono"><span class="dot" style="background:${gcolor(j.group)}"></span> ${esc(j.id)}${jGpuBadge}${ltBtn ? ` ${ltBtn}` : ""}${laneSub}${jVdCompact ? `<div class="sm jdet-vram">${jVdCompact}</div>` : ""}${drHtml}${blkHtml}${j.artifact_dir ? `<div class="sm mut ell jdet-art" ${tip(t("member.page_job_art", {dir: j.artifact_dir}))}>${esc(t("member.page_jdet_art", {dir: j.artifact_dir}))}</div>` : ""}</td>`
-    + `<td>${badge(...stOf(j))}${migBadge}${prog}${execTxt ? ` <span class="sm mut nw"${j.exec_pool ? ' data-exec-loc="1"' : ""}>${esc(execTxt)}</span>` : ""}</td><td class="r" data-label="${dlEst}">${est}</td><td class="r" data-label="${dlUsed}">${j.actual_min != null ? dur(j.actual_min * 60) : j.elapsed_min != null ? dur(j.elapsed_min * 60) : "—"}</td>`
-    + `<td class="r hide-sm">${tsNear(jobT0(j))}</td><td class="r" data-label="${dlEnd}">${tsNear(jobT1(j))}</td><td class="mono ${out.cls} ell hide-sm" style="max-width:340px" ${out.tip ? tip(out.tip) : ""}>${esc(out.txt)}</td></tr>`;
+  const artDir = j.artifact_dir ? String(j.artifact_dir) : "";
+  return {
+    domId: `job-${j.lane}-${j.id}`,
+    idx,
+    lane: String(j.lane || ""),
+    id: String(j.id || ""),
+    running: j.status === "running",
+    hl: isHl,
+    color: gcolor(j.group),
+    gpuBadge,
+    ltBtnHtml,
+    laneSub,
+    vramHtml,
+    drHtml,
+    blkHtml,
+    artText: artDir ? t("member.page_jdet_art", {dir: artDir}) : "",
+    artTip: artDir ? t("member.page_job_art", {dir: artDir}) : "",
+    statusBadgeHtml: badge(...stOf(j)),
+    migBadgeHtml,
+    prog,
+    execTxt,
+    execPool: !!j.exec_pool,
+    estHtml,
+    usedText: j.actual_min != null ? dur(j.actual_min * 60) : j.elapsed_min != null ? dur(j.elapsed_min * 60) : "—",
+    startText: tsNear(jobT0(j)),
+    endText: tsNear(jobT1(j)),
+    outCls: out.cls,
+    outTxt: out.txt,
+    outTip: out.tip || "",
+  };
 }
-function jdetNetBodyHtml() {
+function jdetNetRowFromModel(r) {
+  const dlEst = esc(t("member.page_jdet_dl_est")), dlUsed = esc(t("member.page_jdet_dl_used")), dlEnd = esc(t("member.page_jdet_dl_end"));
+  const cls = [r.running ? "run" : "", r.hl ? "hl" : ""].filter(Boolean).join(" ");
+  return `<tr id="${esc(r.domId)}" data-jidx="${r.idx}" data-job-lane="${esc(r.lane)}" data-job-id="${esc(r.id)}"${cls ? ` class="${cls}"` : ""}>`
+    + `<td class="mono"><span class="dot" style="background:${r.color}"></span> ${esc(r.id)}${r.gpuBadge ? ` <span class="badge b-mute tag-sm num">${esc(r.gpuBadge)}</span>` : ""}${r.ltBtnHtml ? ` ${r.ltBtnHtml}` : ""}${r.laneSub ? `<div class="sm mut ell jdet-lane">${esc(r.laneSub)}</div>` : ""}${r.vramHtml ? `<div class="sm jdet-vram">${r.vramHtml}</div>` : ""}${r.drHtml}${r.blkHtml}${r.artText ? `<div class="sm mut ell jdet-art" ${tip(r.artTip)}>${esc(r.artText)}</div>` : ""}</td>`
+    + `<td>${r.statusBadgeHtml}${r.migBadgeHtml ? ` ${r.migBadgeHtml}` : ""}${r.prog ? ` <span class="sm num mut nw">${esc(r.prog)}</span>` : ""}${r.execTxt ? ` <span class="sm mut nw"${r.execPool ? ' data-exec-loc="1"' : ""}>${esc(r.execTxt)}</span>` : ""}</td><td class="r" data-label="${dlEst}">${r.estHtml}</td><td class="r" data-label="${dlUsed}">${esc(r.usedText)}</td>`
+    + `<td class="r hide-sm">${esc(r.startText)}</td><td class="r" data-label="${dlEnd}">${esc(r.endText)}</td><td class="mono ${r.outCls} ell hide-sm" style="max-width:340px" ${r.outTip ? tip(r.outTip) : ""}>${esc(r.outTxt)}</td></tr>`;
+}
+function jdetNetRowHtml(j, idx, runIdx) { return jdetNetRowFromModel(jdetNetRowModel(j, idx, runIdx)); }
+function projectJobsNetBodyModel() {
   JDET_OCC_SIG = runOccSig(EV);
-  const parts = [];
-  if (JDET_NET.focusNote) parts.push(`<div class="sm mut jdet-note" role="status">${esc(JDET_NET.focusNote)}</div>`);
-  if (JDET_NET.err) {
-    parts.push(`<div class="sm jdet-note" role="alert"><span class="jdet-err">${esc(t("member.page_jdet_load_err", {msg: JDET_NET.err}))}</span><button type="button" class="btn" data-jretry>${esc(t("member.page_retry"))}</button></div>`);
-  }
-  if (!JDET_NET.loaded && JDET_NET.loading) {
-    parts.push(`<div class="sm mut jdet-empty" role="status">${esc(t("member.page_jdet_loading"))}</div>`);
-    return parts.join("");
-  }
-  if (!JDET_NET.loaded) {
-    if (!JDET_NET.err) parts.push(`<div class="sm mut jdet-empty" role="status">${esc(t("member.page_jdet_loading"))}</div>`);
-    return parts.join("");
-  }
   const items = JDET_NET.items || [], total = JDET_NET.total ?? 0;
-  if (!items.length) {
-    const filtered = !!(JDET_NET.q.trim() || JDET_NET.status !== "all" || JDET_NET.group || JDET_NET.lane);
-    parts.push(`<div class="sm mut jdet-empty">${esc(t("member.page_jdet_empty") + (filtered ? t("member.page_jdet_empty_hint") : ""))}</div>`);
-    if (JDET_NET.offset > 0) {
-      parts.push(`<div class="jdet-pager"><span class="sm mut num">${esc(t("member.page_jdet_page_zero"))}</span><span class="sp"></span><button type="button" class="btn" data-jpage="prev"${JDET_NET.loading ? " disabled" : ""}>${esc(t("member.page_jdet_prev"))}</button></div>`);
-    }
-    return parts.join("");
-  }
-  const runIdx = buildRunEtaIndex();
-  const table = `<div class="scroll"><table class="jdet jdet-net"><tr class="m-hd"><th>${esc(t("member.page_jdet_th_job"))}</th><th>${esc(t("member.page_jdet_th_st"))}</th><th class="r">${esc(t("member.page_jdet_th_est"))}</th><th class="r">${esc(t("member.page_jdet_th_used"))}</th><th class="r hide-sm">${esc(t("member.page_jdet_th_start"))}</th><th class="r">${esc(t("member.page_jdet_th_end"))}</th><th class="hide-sm">${esc(t("member.page_jdet_th_out"))}</th></tr>${items.map((j, i) => jdetNetRowHtml(j, i, runIdx)).join("")}</table></div>`;
-  const from = JDET_NET.offset + 1, to = Math.min(JDET_NET.offset + items.length, total);
+  const filtered = !!(JDET_NET.q.trim() || JDET_NET.status !== "all" || JDET_NET.group || JDET_NET.lane);
   const pages = Math.max(1, Math.ceil(total / JDET_NET.limit));
   const cur = Math.min(pages, Math.floor(JDET_NET.offset / JDET_NET.limit) + 1);
-  const rangeTxt = total > 0 ? t("member.page_jdet_page_range", {from, to, total}) : t("member.page_jdet_page_zero");
-  const pager = `<div class="jdet-pager"><span class="sm mut num">${esc(rangeTxt)}</span>${JDET_NET.loading ? `<span class="sm mut">${esc(t("member.page_jdet_loading"))}</span>` : ""}<span class="sp"></span><button type="button" class="btn" data-jpage="prev"${JDET_NET.offset <= 0 || JDET_NET.loading ? " disabled" : ""}>${esc(t("member.page_jdet_prev"))}</button><span class="sm mut num">${esc(t("member.page_jdet_page_num", {cur, pages}))}</span><button type="button" class="btn" data-jpage="next"${!JDET_NET.hasMore || JDET_NET.loading ? " disabled" : ""}>${esc(t("member.page_jdet_next"))}</button></div>`;
+  const from = JDET_NET.offset + 1, to = Math.min(JDET_NET.offset + items.length, total);
+  const runIdx = JDET_NET.loaded && items.length ? buildRunEtaIndex() : null;
+  return {
+    focusNote: JDET_NET.focusNote || "",
+    err: JDET_NET.err || "",
+    loading: !!JDET_NET.loading,
+    loaded: !!JDET_NET.loaded,
+    emptyText: t("member.page_jdet_empty") + (filtered ? t("member.page_jdet_empty_hint") : ""),
+    showZeroPrev: !items.length && JDET_NET.offset > 0,
+    rows: runIdx ? items.map((j, i) => jdetNetRowModel(j, i, runIdx)) : [],
+    rangeText: total > 0 ? t("member.page_jdet_page_range", {from, to, total}) : t("member.page_jdet_page_zero"),
+    pageText: t("member.page_jdet_page_num", {cur, pages}),
+    canPrev: JDET_NET.offset > 0 && !JDET_NET.loading,
+    canNext: !!JDET_NET.hasMore && !JDET_NET.loading,
+  };
+}
+function jdetNetBodyHtml() {
+  const m = projectJobsNetBodyModel();
+  const parts = [];
+  if (m.focusNote) parts.push(`<div class="sm mut jdet-note" role="status">${esc(m.focusNote)}</div>`);
+  if (m.err) parts.push(`<div class="sm jdet-note" role="alert"><span class="jdet-err">${esc(t("member.page_jdet_load_err", {msg: m.err}))}</span><button type="button" class="btn" data-jretry>${esc(t("member.page_retry"))}</button></div>`);
+  if (!m.loaded) {
+    if (m.loading || !m.err) parts.push(`<div class="sm mut jdet-empty" role="status">${esc(t("member.page_jdet_loading"))}</div>`);
+    return parts.join("");
+  }
+  if (!m.rows.length) {
+    parts.push(`<div class="sm mut jdet-empty">${esc(m.emptyText)}</div>`);
+    if (m.showZeroPrev) parts.push(`<div class="jdet-pager"><span class="sm mut num">${esc(t("member.page_jdet_page_zero"))}</span><span class="sp"></span><button type="button" class="btn" data-jpage="prev"${m.loading ? " disabled" : ""}>${esc(t("member.page_jdet_prev"))}</button></div>`);
+    return parts.join("");
+  }
+  const table = `<div class="scroll"><table class="jdet jdet-net"><tr class="m-hd"><th>${esc(t("member.page_jdet_th_job"))}</th><th>${esc(t("member.page_jdet_th_st"))}</th><th class="r">${esc(t("member.page_jdet_th_est"))}</th><th class="r">${esc(t("member.page_jdet_th_used"))}</th><th class="r hide-sm">${esc(t("member.page_jdet_th_start"))}</th><th class="r">${esc(t("member.page_jdet_th_end"))}</th><th class="hide-sm">${esc(t("member.page_jdet_th_out"))}</th></tr>${m.rows.map(jdetNetRowFromModel).join("")}</table></div>`;
+  const pager = `<div class="jdet-pager"><span class="sm mut num">${esc(m.rangeText)}</span>${m.loading ? `<span class="sm mut">${esc(t("member.page_jdet_loading"))}</span>` : ""}<span class="sp"></span><button type="button" class="btn" data-jpage="prev"${m.canPrev ? "" : " disabled"}>${esc(t("member.page_jdet_prev"))}</button><span class="sm mut num">${esc(m.pageText)}</span><button type="button" class="btn" data-jpage="next"${m.canNext ? "" : " disabled"}>${esc(t("member.page_jdet_next"))}</button></div>`;
   parts.push(table, pager);
   return parts.join("");
 }
 function jdetQueryKey({lane, status, group, q, offset, limit, focus}) {
   return JSON.stringify([D?.id || "", lane || "", status || "active", group || "", (q || "").trim(), offset || 0, limit || JDET_PAGE_LIMIT, focus?.lane || "", focus?.id || ""]);
+}
+function scheduleHighlightFocusedJob(lane, id, hlKey, targetIdx) {
+  if (typeof V2_PG_ACTIVE !== "undefined" && V2_PG_ACTIVE) {
+    afterProjectV2Flush(() => {
+      if (JDET_NET.focusHlKey !== hlKey || JDET_NET.focusIdx !== targetIdx) return;
+      highlightFocusedJobRow(lane, id);
+    });
+  } else {
+    highlightFocusedJobRow(lane, id);
+  }
 }
 function highlightFocusedJobRow(lane, id) {
   const body = document.getElementById("jdet-body");
@@ -411,11 +460,13 @@ async function loadJobsPage({focus = null, allowRelax = false, silent = false, f
     JDET_NET.queryKey = jdetQueryKey({lane, status, group, q, offset: nextOff, limit: JDET_NET.limit, focus: null});
     if (focus?.lane && focus?.id) {
       if (body.focus_index != null && Number(body.focus_index) >= 0) {
+        const fIdx = Number(body.focus_index);
+        const hlKey = `${focus.lane}\0${focus.id}`;
         JDET_NET.focus = null;
-        JDET_NET.focusIdx = Number(body.focus_index);
-        JDET_NET.focusHlKey = `${focus.lane}\0${focus.id}`;
+        JDET_NET.focusIdx = fIdx;
+        JDET_NET.focusHlKey = hlKey;
         patchJobDetails();
-        highlightFocusedJobRow(focus.lane, focus.id);
+        scheduleHighlightFocusedJob(focus.lane, focus.id, hlKey, fIdx);
         return true;
       }
       if (allowRelax && (JDET_NET.lane || JDET_NET.status !== "all" || JDET_NET.group || JDET_NET.q.trim())) {
@@ -473,7 +524,7 @@ function focusJob(lane, id) {
         afterProjectV2Flush(() => {
           if (JDET_NET.focusHlKey !== hlKey || JDET_NET.focusIdx !== targetIdx) return;
           patchJobDetails();
-          highlightFocusedJobRow(hit.lane, hit.id);
+          scheduleHighlightFocusedJob(hit.lane, hit.id, hlKey, targetIdx);
         });
       } else {
         patchJobDetails();
@@ -518,6 +569,11 @@ function focusJob(lane, id) {
 }
 window.focusJobDetail = focusJob;
 function patchJobDetails() {
+  if (typeof V2_PG_ACTIVE !== "undefined" && V2_PG_ACTIVE && typeof syncProjectV2Jobs === "function") {
+    syncProjectV2Jobs();
+    tipCheck();
+    return;
+  }
   const body = document.getElementById("jdet-body"); if (!body) return;
   if (D?.lite && LIVE) {
     for (const b of document.querySelectorAll("[data-jstatus]")) {
@@ -593,16 +649,65 @@ function jobDetailsInner(tables) {
     ${gFiltHtml}</div>
     <div id="jdet-body">${jobDetailsBody(filt, gf, q, tables)}</div>`;
 }
+function projectJobsInnerModel(tables) {
+  const isLite = !!(D?.lite && LIVE);
+  const lanes = D?.lanes || [];
+  const groups = D?.groups || [];
+  if (isLite) {
+    return {
+      isLite: true,
+      statuses: JDET_STATUSES.map(k => ({key: k, label: t("member.page_jdet_st_" + k), active: k === JDET_NET.status})),
+      q: JDET_NET.q,
+      laneValue: JDET_NET.lane,
+      laneUseMenu: lanes.length > 5,
+      laneOptions: lanes.length > 1
+        ? [{value: "", label: lanes.length > 5 ? t("member.page_jdet_lane_all_n", {n: lanes.length}) : t("member.page_jdet_lane_all"), dot: "", search: ""},
+          ...lanes.map(l => ({value: String(l.id), label: laneName(l, D.hosts), dot: "", search: `${l.id} ${laneName(l, D.hosts)} ${l.queue || ""}`}))]
+        : [],
+      groupValue: JDET_NET.group,
+      groupUseMenu: groups.length > 5,
+      groupOptions: groups.length
+        ? [{value: "", label: groups.length > 5 ? t("member.page_jdet_all_grp_n", {n: groups.length}) : t("member.page_jdet_all_grp"), dot: "", search: ""},
+          ...groups.map(g => ({value: String(g.id), label: String(g.label), dot: String(g.color || ""), search: `${g.label} ${g.id}`}))]
+        : [],
+      net: projectJobsNetBodyModel(),
+      legacyBodyHtml: "",
+    };
+  }
+  const gf = LS.get("gfilter", ""), jq = SS.get("jq", ""), q = jq.trim().toLowerCase();
+  const filt = effectiveJobFilter(gf, q);
+  const cnt = jobDetailsCounts(gf, q);
+  return {
+    isLite: false,
+    statuses: [
+      {key: "open", label: t("member.page_jdet_f_open", {n: cnt.open}), active: filt === "open"},
+      {key: "all", label: t("member.page_tl_hf_all", {n: cnt.all}), active: filt === "all"},
+      {key: "failed", label: t("member.page_jdet_f_fail", {n: cnt.failed}), active: filt === "failed"},
+    ],
+    q: jq,
+    laneValue: "",
+    laneUseMenu: false,
+    laneOptions: [],
+    groupValue: gf,
+    groupUseMenu: groups.length > 5,
+    groupOptions: groups.length
+      ? [{value: "", label: groups.length > 5 ? t("member.page_jdet_all_grp_n", {n: groups.length}) : t("member.page_jdet_all_grp"), dot: "", search: ""},
+        ...groups.map(g => ({value: String(g.id), label: String(g.label), dot: String(g.color || ""), search: `${g.label} ${g.id}`}))]
+      : [],
+    net: null,
+    legacyBodyHtml: jobDetailsBody(filt, gf, q, tables),
+  };
+}
 function projectJobsShellModel(tables) {
   const sumN = D.lite && D.lite_meta ? (Number(D.lite_meta.jobs_total) || 0) : realJobsOf(D).length;
   if (!sumN) return null;
   const open = !!SS.get("jobsOpen", false);
-  return {total: sumN, open, innerHtml: open ? jobDetailsInner(tables) : ""};
+  return {total: sumN, open, inner: open ? projectJobsInnerModel(tables) : null};
 }
 function jobDetails(tables) {
   const m = projectJobsShellModel(tables);
   if (!m) return "";
-  return `<details class="jobs" ${m.open ? "open" : 'data-lazy="jobs"'}><summary>${esc(t("member.page_jdet_sum", {n: m.total}))}</summary><div class="lazy-body">${m.innerHtml}</div></details>`;
+  return `<details class="jobs" ${m.open ? "open" : 'data-lazy="jobs"'}><summary>${esc(t("member.page_jdet_sum", {n: m.total}))}</summary><div class="lazy-body">${m.open ? jobDetailsInner(tables) : ""}</div></details>`;
 }
 function hydrateLazy(det, skipNet = false) {
   const kind = det?.dataset?.lazy;
