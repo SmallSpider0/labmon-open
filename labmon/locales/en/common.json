@@ -819,6 +819,7 @@
   "occ_st_unknown": "Unknown result",
   "occ_st_run": "Running (ETA)",
   "occ_st_plan": "Planned",
+  "occ_st_far": "Far forecast",
   "occ_st_phase": "Running · {ph} (no ETA yet)",
   "occ_st_run_no_eta": "Running (no ETA)",
   "occ_st_pool_plan": "GPU Pool estimate",

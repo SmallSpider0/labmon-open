@@ -2897,11 +2897,18 @@ def _host_view_fields(h: Mapping[str, Any], keys: frozenset[str], my_colab_pools
     return out
 
 
+def _view_plan(plan: dict) -> dict:
+    """发布机可能代算其他池和私有项目。远景只从已授权的时间线读取。"""
+    return {k: v for k, v in plan.items() if k != "aggregate"}
+
+
 def _lite_plan_todo(nst: dict) -> None:
     """lite 视图（HTTP）把推演与还会跑的清单换成页面用到的汇总（#603，管理员与普通用户共用，在各自脱敏之后做）：
     plan.lanes[] 留车道字段、加 end（全部行最晚的 t1），jobs 只留在跑的行（按名找在跑任务的预计结束、共享清单按主机只算在跑的）；
     todo[] 去掉逐行的 jobs、deps、gang，加 n（这条清单还会跑几行，在跑的在内）。原地改 nst（已是 _clean_host 的拷贝），不动 snap。"""
     pl = nst.get("plan")
+    if isinstance(pl, dict):
+        nst["plan"] = _view_plan(pl)
     if isinstance(pl, dict) and isinstance(pl.get("lanes"), list):
         lanes = []
         for ln in pl["lanes"]:
@@ -2910,7 +2917,7 @@ def _lite_plan_todo(nst: dict) -> None:
             jobs = [j for j in ln.get("jobs") or [] if isinstance(j, dict)]
             lanes.append({**{k: v for k, v in ln.items() if k != "jobs"},
                           "end": max((j.get("t1") or 0 for j in jobs), default=0), "jobs": [j for j in jobs if j.get("run")]})
-        nst["plan"] = {**pl, "lanes": lanes}
+        nst["plan"]["lanes"] = lanes
     if isinstance(nst.get("todo"), list):
         nst["todo"] = [{**{k: v for k, v in t.items() if k not in ("jobs", "deps", "gang")}, "n": len(t.get("jobs") or [])}
                        for t in nst["todo"] if isinstance(t, dict)]
@@ -3528,7 +3535,7 @@ def _clean_admin_status(nst: dict, st: dict, own_set: set, raw_run: list, raw_ex
     if isinstance(st.get("todo"), list):
         nst["todo"] = [{k: v for k, v in t.items() if k not in ("admission", "admit_overrun_min", "migrations")} for t in st["todo"] if isinstance(t, dict)]
     if isinstance(st.get("plan"), dict):
-        nst["plan"] = dict(st["plan"])
+        nst["plan"] = _view_plan(st["plan"])
     if isinstance(st.get("voided"), list):
         nst["voided"] = [v for v in st["voided"] if isinstance(v, dict)]
     if isinstance(st.get("room"), dict):
@@ -3740,6 +3747,29 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
     return cast(HostView, nh)
 
 
+def _append_far(cleaned, merged, row, hid, own, keep, exclude, people):
+    """每个资源行独立归并。匿名桶只保留可见时段、完成量和协作显示名。"""
+    pid = row.get("p")
+    component = row.get("scope") == "component"
+    known = pid is not None and not component and pid not in (exclude or ())
+    if known and (keep or pid in own):
+        cleaned.append(dict(row))
+        return
+    person = people.person(pid, hid) if known and people else None
+    key = row["t0"], row["t1"], person, bool(row.get("pool_plan"))
+    if key in merged:
+        merged[key]["count"] += row["count"]
+        return
+    item = dict(st="far", p=None, n="他人占用", lane=None, other=True, person=person,
+                t0=row["t0"], t1=row["t1"], count=row["count"], g=[])
+    if row.get("pool_plan"):
+        item["pool_plan"] = True
+    if component:
+        item["scope"] = "component"
+    merged[key] = item
+    cleaned.append(item)
+
+
 def clean_occ(occ: dict | None, own_projects, *, now: float | None = None, since: float | None = None, people=None, times=None,
               keep_others: bool | set[str] | frozenset[str] = False, exclude_projs: set[str] | None = None,
               plan_from: float | None = None, plan_until: float | None = None, plan_only: bool = False,
@@ -3750,7 +3780,7 @@ def clean_occ(occ: dict | None, own_projects, *, now: float | None = None, since
       将 p/n/lane 脱敏为 None/「他人占用」/None 并剥离 after 等依赖明细，绝不泄露他人项目/任务/车道名。
     - keep_others=True 或集合（仅命中的公共/算力池主机）：保留各人各项目的真实色块、项目名与任务名；未命中的他人个人共享机继续脱敏。
     - since 非空时裁剪掉已结束且 t1 < since 的历史条目，始终保留在跑（run）、推演（plan）与无 t1 的条目；
-    - plan_from / plan_until / plan_only 控制未来推演（st == "plan"）按严格左闭右开时间窗 [plan_from, plan_until) 流式投影，
+    - plan_from / plan_until / plan_only 按起点将 plan 和 far 分入左闭右开时间窗 [plan_from, plan_until)，
       pin_plans 保留等待表首屏有预计时刻的任务，pin_hosts 为没有未来预测的物理机补首块，均标 pinned=True。
       meta 精确汇总当前可见范围内的 plan_more 与 plan_end。"""
     if not isinstance(occ, dict):
@@ -3772,6 +3802,7 @@ def clean_occ(occ: dict | None, own_projects, *, now: float | None = None, since
         if first_page and pin_hosts and plan_until is not None and not is_pool_id(hid):
             host_pins = _occ_host_plan_pins(rows, plan_until, now=now, pin_plans=pin_plans)
         cleaned = []
+        merged = {}
         for index, r in enumerate(rows):
             if not isinstance(r, dict):
                 continue
@@ -3780,20 +3811,20 @@ def clean_occ(occ: dict | None, own_projects, *, now: float | None = None, since
                 r = {k: v for k, v in r.items() if k != "est_kind"}
             t0 = r.get("t0")
             t1 = r.get("t1")
-            is_plan = (st == "plan")
+            is_plan = st in ("plan", "far")
             if plan_only and not is_plan:
                 continue
             is_pinned = False
             if is_plan:
-                if isinstance(t1, (int, float)) and not isinstance(t1, bool) and math.isfinite(t1):
+                if isinstance(t1, (int, float)) and _fin(t1):
                     ft1 = float(t1)
                     if plan_end is None or ft1 > plan_end:
                         plan_end = ft1
-                t0_val = float(t0) if isinstance(t0, (int, float)) and not isinstance(t0, bool) and math.isfinite(t0) else None
+                t0_val = float(t0) if isinstance(t0, (int, float)) and _fin(t0) else None
                 if plan_from is not None and t0_val is not None and t0_val < plan_from:
                     continue
                 if plan_until is not None and t0_val is not None and t0_val >= plan_until:
-                    if index in host_pins or (first_page and pin_plans and (r.get("p"), r.get("n")) in pin_plans):
+                    if st == "plan" and (index in host_pins or (first_page and pin_plans and (r.get("p"), r.get("n")) in pin_plans)):
                         is_pinned = True
                     else:
                         plan_more = True
@@ -3802,7 +3833,9 @@ def clean_occ(occ: dict | None, own_projects, *, now: float | None = None, since
                 if st not in ("run", "plan") and t1 is not None:
                     if not (isinstance(t1, (int, float)) and not isinstance(t1, bool) and math.isfinite(t1) and float(t1) >= since):
                         continue
-            if keep_this and not (exclude_projs and (not r.get("p") or r["p"] in exclude_projs)):
+            if st == "far":
+                _append_far(cleaned, merged, r, hid, own, keep_this, exclude_projs, people)
+            elif keep_this and not (exclude_projs and (not r.get("p") or r["p"] in exclude_projs)):
                 item = dict(r)
                 if is_pinned:
                     item["pinned"] = True
@@ -3876,6 +3909,7 @@ def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access 
                 base_meta = (base_meta + add_m)[:8]
         if any(base_meta):
             p["alert_msgs_i18n"] = base_meta
+        original_lanes = p.get("lanes")
         for key in ("lanes", "quiet"):
             if isinstance(p.get(key), list):
                 p[key] = [
@@ -3887,6 +3921,9 @@ def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access 
                              or ln["shared"] == DOMAIN or ln["shared"] in my_pools or CLP.is_colab_pool_id(ln["shared"]))
                     )
                 ]
+        if original_lanes and len(p["lanes"]) != len(original_lanes):
+            # 摘要没有逐行估时，撤权后不能继续使用裁剪前的整项目时刻。
+            p["all_done_ts"] = None
     p = _localize_project_alert(p, lang)
     c = p.get("compute")
     if not isinstance(c, dict):
@@ -4865,6 +4902,73 @@ def _admin_pool_filter(who: Ident, pool_map: dict) -> dict | None:
     return visible if len(visible) < len(pool_map) else None
 
 
+def _known_job_end(visible, own, named, exclude):
+    """补上尚无项目快照的在跑和近景排期，不把显示用的占位终点当作估时。"""
+    end = None
+    for hid, rows in visible.items():
+        for row in rows:
+            if not isinstance(row, dict) or row.get("st") not in ("plan", "run"):
+                continue
+            pid = row.get("p")
+            if not pid or pid in exclude or (pid not in own and hid not in named):
+                continue
+            t = row.get("t1")
+            if t is not None and _fin(t) and row.get("est_kind") != "rough":
+                end = max(end or t, t)
+    return end
+
+
+def _far_meta(selected, allowed, own, detail, exclude, meta):
+    """时间轴覆盖所有可见占用。作业完成时间只计有项目明细权限的部分。"""
+    far = set()
+    for plan in PV.far_plans(selected):
+        for pid, targets, end in plan.scoped_ends():
+            if targets & allowed:
+                far.add(plan.key)
+            if not targets <= allowed:
+                continue
+            if not end or pid in exclude:
+                continue
+            meta["plan_end"] = max(meta.get("plan_end") or end, end)
+            if pid in own or targets <= detail:
+                meta["jobs_done_ts"] = max(meta.get("jobs_done_ts") or end, end)
+        if plan.component and plan.host in allowed:
+            far.add(plan.key)
+    return far
+
+
+def _occ_summaries(snap, selected, hosts, visible, far):
+    from . import overview as OV
+    summaries: dict = {}
+    versions = set()
+    by_id = {h.get("id"): h for h in selected}
+    for hid, h in by_id.items():
+        if hid not in hosts or is_entry(hid):
+            continue
+        st = h.get("status") or {}
+        version = PV.version(st)
+        projection = st.get("plan_meta") or {}
+        partial = None
+        if projection.get("stale_reason") == "partial":
+            leader = by_id.get(projection.get("planner_host"), h)
+            partial = PV.partial_meta(leader, version in far)
+        if summary := OV.occ_meta(h, visible.get(hid, []), partial=partial):
+            summaries[hid] = summary
+            if ref := (snap.get("occ_meta") or {}).get("fallback", {}).get(hid):
+                summary.update(plan_t=ref["plan_t"], plan_state="incomplete", reuse=summary["reason"])
+                version = ref["plan_version"]
+            if version:
+                versions.add(version)
+    if versions:
+        summaries["plan_version"] = next(iter(versions)) if len(versions) == 1 else PV.protocol.digest(sorted(versions))
+    return summaries
+
+
+def _occ_slots(snap, pools):
+    return {p["host_id"] for p in (snap.get("pool") or {}).get("pools") or []
+            if is_pool_id(p.get("host_id")) and (pools is None or p.get("id") in pools)}
+
+
 def _overview_occ(snap, own, hosts, since, *, pools=None, detail=None, exclude=None, people=None, times=None,
                   plan_from: float | None = None, plan_until: float | None = None, plan_only: bool = False,
                   pin_plans: set[tuple[str | None, str | None]] | None = None, pin_hosts: bool = False, meta: dict | None = None):
@@ -4875,40 +4979,48 @@ def _overview_occ(snap, own, hosts, since, *, pools=None, detail=None, exclude=N
             meta["plan_more"] = False
             meta["plan_end"] = None
         return {}
-    slots = {p["host_id"] for p in (snap.get("pool") or {}).get("pools") or []
-             if is_pool_id(p.get("host_id")) and (pools is None or p.get("id") in pools)}
+    slots = _occ_slots(snap, pools)
     visible = {k: v for k, v in raw.items() if (k in slots if is_pool_id(k) else str(k) in hosts)}
-    if meta is not None:
-        from . import overview as OV
-        # 先按完整分量选版，再只汇总可见物理机。分窗裁剪不改变计划状态。
-        summaries: dict = {}
-        versions = set()
-        for h in PV.hosts(snap.get("hosts") or []):
-            hid = h.get("id")
-            if hid not in hosts or is_entry(hid):
-                continue
-            if summary := OV.occ_meta(h, visible.get(hid, [])):
-                summaries[hid] = summary
-                version = PV.version(h.get("status") or {})
-                if ref := (snap.get("occ_meta") or {}).get("fallback", {}).get(hid):
-                    summary.update(plan_t=ref["plan_t"], plan_state="incomplete", reuse=summary["reason"])
-                    version = ref["plan_version"]
-                if version:
-                    versions.add(version)
-        if versions:
-            summaries["plan_version"] = next(iter(versions)) if len(versions) == 1 else PV.protocol.digest(sorted(versions))
-        if summaries:
-            meta["occ_meta"] = summaries
     if detail is None:
         people = people or _ProjectPeople(snap, pools)
         if times is None:
             times = {h["id"]: _RunTimes(h.get("status") or {}) for h in snap.get("hosts") or [] if h.get("id") in visible}
-    return clean_occ(
+    cleaned = clean_occ(
         visible, own, now=snap.get("generated"), since=since, people=people, times=times,
         keep_others=detail | slots if detail is not None else False,
         exclude_projs=exclude, plan_from=plan_from, plan_until=plan_until,
         plan_only=plan_only, pin_plans=pin_plans, pin_hosts=pin_hosts, meta=meta, vis_pools=set(pools) if pools is not None else None,
     )
+    if meta is not None:
+        selected = PV.hosts(snap.get("hosts") or [])
+        named = detail | slots if detail is not None else set()
+        if "jobs_done_ts" in meta:
+            meta["jobs_done_ts"] = _known_job_end(visible, own, named, exclude or ())
+        far = _far_meta(selected, {h for h in hosts if not is_pool_id(h)} | slots, own, named, exclude or (), meta)
+        if summaries := _occ_summaries(snap, selected, hosts, visible, far):
+            meta["occ_meta"] = summaries
+    return cleaned
+
+
+def _inline_occ(out, snap, own, hosts, since, lite, *, pools, detail=None, exclude=None, people=None, times=None):
+    """全量与首屏共用一套可见范围和终点。窗口只决定本次下发哪些条。"""
+    until = _occ_now(snap) + VIEW_LITE_OCC_PLAN_HOURS * 3600.0 if lite else None
+    ids = set(pools) if pools is not None else None
+    meta: dict = {"jobs_done_ts": None}
+    out["occ"] = _overview_occ(
+        snap, own, hosts, since, pools=pools, detail=detail, exclude=exclude, people=people, times=times,
+        plan_until=until, pin_plans=_occ_pin_plans(snap, hosts, ids) if lite else None, pin_hosts=lite, meta=meta,
+    )
+    if "occ_meta" in meta:
+        out["occ_meta"] = meta["occ_meta"]
+    if meta.get("plan_end") is not None:
+        out["occ_plan_end"] = meta["plan_end"]
+    ends = [p.get("all_done_ts") for p in out.get("projects") or ()]
+    ends.append(meta.get("jobs_done_ts"))
+    out["jobs_done_ts"] = max((t for t in ends if _fin(t)), default=None)
+    if lite:
+        out.update(occ_days=VIEW_LITE_OCC_DAYS, occ_plan_until=until, occ_plan_more=bool(meta.get("plan_more")))
+        _mark_omitted_cpu_occ(out["hosts"], snap["occ"], out["occ"])
 
 
 def occ_days(days) -> float:
@@ -4960,8 +5072,8 @@ def view_occ(who: Ident, snap: dict | None, days: float = 7, acc: Access | None 
     since = None if plan_only else _occ_since(snap, d)
     meta: dict = {}
     if since is not None and occ_needs_usage(d, project):
-        hosts = [h for h in snap.get("hosts") or [] if h["id"] in occ_hosts]
-        rows = OV.occupancy(hosts, snap.get("projects") or [], since, now=_occ_now(snap), project=project)
+        rows = OV.occupancy(snap.get("hosts") or [], snap.get("projects") or [], since, now=_occ_now(snap), project=project,
+                            history_hosts=occ_hosts)
         if project is None:
             for hid in (snap.get("occ_meta") or {}).get("fallback", {}):
                 if hid in rows:
@@ -4972,9 +5084,10 @@ def view_occ(who: Ident, snap: dict | None, days: float = 7, acc: Access | None 
                             vis_pools=None if full_view(who) else set(_visible_pools(who)))
     elif who.role == "admin":
         detail = _admin_detail_hosts(who, snap, vis_hosts)
+        visible_map = _admin_pool_filter(who, pools())
         cleaned = _overview_occ(
-            snap, own_projs, occ_hosts, since, detail=detail, pools=_admin_pool_filter(who, pools()),
-            exclude=_admin_private_projects(snap, own_projs, detail),
+            snap, own_projs, occ_hosts, since, detail=detail, pools=visible_map,
+            exclude=_admin_private_projects(snap, own_projs, detail | _occ_slots(snap, visible_map)),
             plan_from=pf, plan_until=pu, plan_only=plan_only, meta=meta,
         )
     else:
@@ -5266,9 +5379,9 @@ def _mark_omitted_cpu_occ(hosts: list[HostView], raw_occ: dict, lite_occ: dict) 
         hid = str(h.get("id") or "")
         if not hid:
             continue
-        if any(isinstance(x, dict) and not x.get("g") for x in (lite_occ.get(hid) or [])):
+        if any(isinstance(x, dict) and x.get("st") != "far" and not x.get("g") for x in (lite_occ.get(hid) or [])):
             continue
-        if any(isinstance(x, dict) and not x.get("g") for x in (raw_occ.get(hid) or [])):
+        if any(isinstance(x, dict) and x.get("st") != "far" and not x.get("g") for x in (raw_occ.get(hid) or [])):
             h["occ_cpu_omitted"] = True
 
 
@@ -5302,10 +5415,11 @@ def _view_admin(who: Ident, snap: dict, av_map, occ_since, *, lite: bool, pool_m
     adm_projs, vis_hosts, _, _, hidden = _view_scope(who, snap)
     detail_hosts = _admin_detail_hosts(who, snap, vis_hosts)
     shared_views = _member_boards(who, snap.get("hosts") or [], vis_hosts - detail_hosts)
-    exclude_projs = _admin_private_projects(snap, adm_projs, detail_hosts)
     pool_map = pools()
-    pool_view = pool_module.summary(snap.get("pool"), who, pool_map=pool_map, exclude_projs=exclude_projs)
     visible_map = _admin_pool_filter(who, pool_map)
+    named = detail_hosts | _occ_slots(snap, visible_map)
+    exclude_projs = _admin_private_projects(snap, adm_projs, named)
+    pool_view = pool_module.summary(snap.get("pool"), who, pool_map=pool_map, exclude_projs=exclude_projs)
     pool_ids = set(visible_map) if visible_map is not None else None
     joint_views = _joint_views(pool_ids, who.lang, snap.get("projects") or [])
     entries = _pool_entries(visible_map) if visible_map is not None else None
@@ -5348,23 +5462,9 @@ def _view_admin(who: Ident, snap: dict, av_map, occ_since, *, lite: bool, pool_m
             h.update(host_permissions(who, ref))
     raw_detail_occ: dict | None = None
     if isinstance(snap.get("occ"), dict):
-        raw_detail_occ = {k: v for k, v in snap["occ"].items() if str(k) in detail_hosts or (is_pool_id(k) and str(k) not in hidden)}
-        occ_plan_until = (_occ_now(snap) + VIEW_LITE_OCC_PLAN_HOURS * 3600.0) if lite else None
-        pin_plans = _occ_pin_plans(snap, vis_hosts, pool_ids) if lite else None
-        occ_meta: dict = {}
-        out["occ"] = _overview_occ(
-            snap, adm_projs, vis_hosts, occ_since, pools=visible_map, detail=detail_hosts, exclude=exclude_projs,
-            plan_until=occ_plan_until, pin_plans=pin_plans, pin_hosts=lite, meta=occ_meta,
-        )
-        if "occ_meta" in occ_meta:
-            out["occ_meta"] = occ_meta["occ_meta"]
-        if lite:
-            out["occ_days"] = VIEW_LITE_OCC_DAYS
-            out["occ_plan_until"] = occ_plan_until
-            out["occ_plan_more"] = bool(occ_meta.get("plan_more"))
-            if occ_meta.get("plan_end") is not None:
-                out["occ_plan_end"] = occ_meta["plan_end"]
-            _mark_omitted_cpu_occ(out["hosts"], snap["occ"], out["occ"])
+        raw_detail_occ = {k: v for k, v in snap["occ"].items() if str(k) in named}
+        _inline_occ(out, snap, adm_projs, vis_hosts, occ_since, lite, pools=visible_map,
+                    detail=detail_hosts, exclude=exclude_projs)
     if "sched" in snap:
         out["sched"] = _clean_sched(snap.get("sched"), adm_projs, keep_others=True,
                                     detail_hosts=detail_hosts, vis_hosts=vis_hosts, snap=snap,
@@ -5708,22 +5808,8 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
             reg.pop("home", None)
     occ = snap.get("occ")
     if isinstance(occ, dict):
-        occ_plan_until = (_occ_now(snap) + VIEW_LITE_OCC_PLAN_HOURS * 3600.0) if lite else None
-        pin_plans = _occ_pin_plans(snap, acc.hosts, my_pool_ids) if lite else None
-        occ_meta: dict = {}
-        out["occ"] = _overview_occ(
-            snap, acc.projects, acc.hosts, occ_since, pools=u_pools, people=people, times=times,
-            plan_until=occ_plan_until, pin_plans=pin_plans, pin_hosts=lite, meta=occ_meta,
-        )
-        if "occ_meta" in occ_meta:
-            out["occ_meta"] = occ_meta["occ_meta"]
-        if lite:
-            out["occ_days"] = VIEW_LITE_OCC_DAYS
-            out["occ_plan_until"] = occ_plan_until
-            out["occ_plan_more"] = bool(occ_meta.get("plan_more"))
-            if occ_meta.get("plan_end") is not None:
-                out["occ_plan_end"] = occ_meta["plan_end"]
-            _mark_omitted_cpu_occ(out["hosts"], occ, out["occ"])
+        _inline_occ(out, snap, acc.projects, acc.hosts, occ_since, lite, pools=u_pools,
+                    people=people, times=times)
     else:
         out["occ"] = {}
     sv = snap.get("server")

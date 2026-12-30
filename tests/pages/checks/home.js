@@ -4106,6 +4106,156 @@ module.exports = function register(ctx) {
       && growRes.t2.find(([id]) => id === "next_p")?.[1] === 1,
     `无 t1 运行项随 now 1000→1100 增长须携 prevTracks 重排为 2 轨：${JSON.stringify(growRes)}`);
   });
+  ta("home", "#2169 总览接通 plan.aggregate 后端远景聚合条、物理机远景行、流式分窗与顶部真实总 ETA", async () => {
+    const H = 3600;
+    const S = clone(OV);
+    const now = S.generated;
+    const nearEnd = now + 300;
+    const farEtaA = now + 30 * H;
+    const farEtaB = now + 48 * H;
+    S.jobs_done_ts = farEtaB;
+    S.occ_plan_until = now + 12 * H;
+    S.occ_plan_more = true;
+    S.occ_plan_end = farEtaB;
+    S.occ_days = 2;
+    S.projects = (S.projects || []).map(p => (
+      p.id === "proj-a" ? {...p, all_done_ts: farEtaA}
+        : p.id === "proj-b" ? {...p, all_done_ts: farEtaB} : p
+    ));
+    S.pool = {
+      pools: [{
+        id: "a100", host_id: "pool:a100", label: "A100 池",
+        online: 2, total: 2, gpus: 4, free_gpus: 0, running: 2, queued: 60,
+        drain_ts: farEtaB, drain_prep: false,
+      }],
+    };
+    if (S.hosts?.[0]) S.hosts[0].pool_id = "a100";
+    S.occ = {
+      "srv-a": [
+        {p: "proj-a", n: "near_run", lane: "l1", t0: now - 600, t1: now + 300, g: [0], st: "run"},
+        {p: "proj-a", n: "", lane: null, t0: nearEnd, t1: now + 6 * H, g: [], st: "far", count: 9},
+        {p: null, n: "他人占用", lane: null, t0: now + 6 * H, t1: now + 12 * H, g: [], st: "far", count: 14, other: true, person: null, scope: "component"},
+      ],
+      "pool:a100": [
+        {p: "proj-a", n: "", lane: null, t0: nearEnd, t1: now + 6 * H, g: [], st: "far", count: 12, pool_plan: true},
+        {p: "proj-b", n: "", lane: null, t0: nearEnd, t1: now + 6 * H, g: [], st: "far", count: 8, pool_plan: true},
+      ],
+    };
+    S.occ_meta = {
+      "srv-a": {plan_t: now, plan_state: "ready", near_end: nearEnd, far_agg: true},
+      plan_version: "pv-far-1",
+    };
+
+    const CA = accCtx(S, ADMIN_ME, "#/");
+    run(CA, `
+      etagFetch = async (url) => {
+        if (url.includes("plan_only=1")) {
+          return {
+            notModified: false,
+            body: {
+              generated: D.generated,
+              plan_only: true,
+              plan_from: D.generated + 12 * 3600,
+              plan_until: D.generated + 84 * 3600,
+              plan_more: false,
+              plan_end: D.occ_plan_end,
+              occ_meta: D.occ_meta,
+              occ: {
+                "pool:a100": [
+                  {p: "proj-b", n: "", lane: null, t0: D.generated + 18 * 3600, t1: D.generated + 24 * 3600, g: [], st: "far", count: 20, pool_plan: true},
+                  {p: "proj-b", n: "", lane: null, t0: D.generated + 42 * 3600, t1: D.occ_plan_end, g: [], st: "far", count: 16, pool_plan: true},
+                ],
+              },
+              person_colors: {},
+            },
+          };
+        }
+        return {notModified: false, body: {occ: D.occ, occ_meta: D.occ_meta, days: 30, generated: D.generated, plan_more: false, plan_end: D.occ_plan_end}};
+      };
+    `);
+    page(CA, "#/");
+    // 1) 顶部 KPI / 项目卡 / 任务卡使用真实远景总 ETA（48h，而非近景 5 分钟尾巴）
+    const kpiHtml = el(CA, "view").innerHTML;
+    const expectProjATs = run(CA, `ts(D.generated + 30 * 3600)`);
+    const dur48 = run(CA, `dur(48 * 3600)`), dur30 = run(CA, `dur(30 * 3600)`);
+    has(kpiHtml, dur48, "顶部 KPI 工作卡副标题应反映 48h 真实远景总 ETA，而非近景尾巴");
+    has(kpiHtml, expectProjATs, "项目卡行应消费 projects[].all_done_ts 展示 30h 远景完成时刻");
+    // 打开 KPI 作业抽屉核对总 ETA 与分项目 ETA
+    const drwHtml = drw(CA, "#/kpi/work");
+    has(drwHtml, `剩 ${dur48}`, "KPI 作业抽屉总 ETA 应显示 48h 远景剩余时长");
+    has(drwHtml, `剩 ${dur30}`, "KPI 作业抽屉项目行应消费 projects[].all_done_ts 显示 30h 远景 ETA");
+
+    // 2) 切到 24h 与 7 天视窗并流式拉取远景分段，验证后端远景块、物理机专属远景行（不污染 CPU 行）、图例与不误显展开明细
+    page(CA, "#/");
+    await run(CA, `loadOverviewOccPlan(84)`);
+    run(CA, `TL.cfg.set("tl", "day"); TL.v = null; drawTimeline();`);
+    const svgDay = el(CA, "tlbox").innerHTML;
+    has(svgDay, "20 项", "24h 视窗下同时间桶多项目远景条应合并计数（12 + 8 = 20 项）并展示数量");
+    has(svgDay, "远景 14 项", "24h 视窗下分量降级匿名桶应以「远景 N 项」展示");
+    run(CA, `TL.cfg.set("tl", "week"); TL.v = null; drawTimeline();`);
+    const stCheck = run(CA, `(() => {
+      const oc = occRows(occOf("srv-a"), "srv-a");
+      return {
+        cpuLen: oc.cpu.length,
+        farLen: oc.far.length,
+        histHasFar: (TIMELINE_STORE.history.byHost["pool:a100"] || []).some(x => x.st === "far"),
+        poolFarCount: occOf("pool:a100").filter(x => x.st === "far").length,
+        allSpanH: Math.round((tlRange().t1 - tlRange().t0) / 3600),
+      };
+    })()`);
+    ok(stCheck.cpuLen === 0 && stCheck.farLen === 2, `物理机 st=far 须落专属远景行且绝不污染 CPU 行：${JSON.stringify(stCheck)}`);
+    ok(!stCheck.histHasFar && stCheck.poolFarCount === 4, `流式加载的 st=far 须合并进 forecast 且不得误入 history 层：${JSON.stringify(stCheck)}`);
+    const svgFar = el(CA, "tlbox").innerHTML;
+    const tipFar = tips(svgFar);
+    const ctlFar = el(CA, "tlctl").innerHTML;
+    has(svgFar, 'data-tl-far="1"', "时间轴应渲染后端远景聚合块");
+    has(svgFar, 'data-tl-far-src="backend"', "后端远景聚合块应带 backend 来源标记");
+    has(svgFar, 'url(#hatch-far)', "后端远景聚合块应叠加柔和斜纹区分近景精确块");
+    has(svgFar, "远景", "物理机远景行应显示「远景」行标签");
+    has(tipFar, "远景聚合估算", "后端远景块悬停应明确标明「远景聚合估算」");
+    has(tipFar, "随任务推进自动细化", "后端远景块悬停应包含动态细化说明，不误导用户点展开明细");
+    has(tipFar, "队列规模较大，已按分量匿名汇总", "分量降级桶悬停应包含分量匿名汇总提示");
+    ok(!ctlFar.includes("data-tl-far-mode"), "仅有后端聚合态 st=far 时不应误显「远景聚合 / 展开明细」切换控件");
+    has(el(CA, "tlkey").innerHTML, "远景聚合", "存在后端远景聚合块时图例应亮出「远景聚合」");
+    // 点击图例锁定 proj-b 应高亮对应远景块并淡化其他块
+    run(CA, `tlToggleFocus("proj-b");`);
+    has(el(CA, "tlbox").innerHTML, "tl-hit", "图例聚焦项目应高亮包含该项目的远景聚合块");
+    run(CA, `tlClearFocus();`);
+    // 英文模式验证无硬编码中文
+    run(CA, `ME = {...ME, lang: "en", resolved_lang: "en"}; drawTimeline();`);
+    const enSvg = el(CA, "tlbox").innerHTML;
+    has(tips(enSvg), "Far forecast estimate", "英文模式远景悬停应为英文");
+    has(enSvg, "Far", "英文模式物理机远景行标签应为 Far");
+
+    // 3) 普通用户视角：jobs_done_ts 仅反映本人项目 20h，不混入他人 60h；他人远景块按成员名脱敏且不泄露项目名
+    const SU = clone(S);
+    SU.hosts = (SU.hosts || []).filter(h => h.id === "srv-a");
+    SU.jobs_done_ts = now + 20 * H;
+    SU.occ_plan_end = now + 60 * H;
+    SU.occ_plan_more = false;
+    delete SU.occ_days;
+    delete SU.occ_plan_until;
+    SU.projects = (SU.projects || []).filter(p => p.id === "proj-a").map(p => ({...p, all_done_ts: now + 20 * H}));
+    SU.occ = {
+      "srv-a": [
+        {p: "proj-a", n: "my_run", lane: "l1", t0: now - 300, t1: now + 600, g: [0], st: "run"},
+      ],
+      "pool:a100": [
+        {p: "proj-a", n: "", lane: null, t0: now + 6 * H, t1: now + 20 * H, g: [], st: "far", count: 5, pool_plan: true},
+        {p: null, n: "他人占用", lane: null, t0: now + 24 * H, t1: now + 60 * H, g: [], st: "far", count: 7, pool_plan: true, other: true, person: "Bob"},
+      ],
+    };
+    const CU = accCtx(SU, USER_ME, "#/");
+    page(CU, "#/");
+    run(CU, `TL.cfg.set("tl", "all"); TL.v = null; drawTimeline();`);
+    const uView = el(CU, "view").innerHTML;
+    const uSvg = el(CU, "tlbox").innerHTML;
+    const dur20 = run(CU, `dur(20 * 3600)`), dur60 = run(CU, `dur(60 * 3600)`);
+    has(uView, `剩 ${dur20}`, "普通用户顶部「我的作业」应仅展示本人 20h ETA，不得混入他人 60h");
+    ok(!uView.includes(`剩 ${dur60}`), "普通用户顶部绝不能显示他人 60h 排期");
+    has(tips(uSvg), "Bob：7 项", "普通用户时间轴他人远景块应按可见成员名展示计数");
+    ok(!uSvg.includes("proj-b"), "普通用户时间轴绝不泄露他人项目名");
+  });
   t("home", "#1938 单轮 render 仅计算 1 次 homeKpiData 且快照/语言/ACC.me 变更立即失效", () => {
     const countOn = hash => {
       const O = accCtx(OV, ADMIN_ME, hash);

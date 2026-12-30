@@ -819,6 +819,7 @@
   "occ_st_unknown": "结果未知",
   "occ_st_run": "在跑（预计结束）",
   "occ_st_plan": "预计（推演）",
+  "occ_st_far": "远景估算",
   "occ_st_phase": "在跑 · {ph}（暂不推演结束，画到现在）",
   "occ_st_run_no_eta": "在跑（暂无预计结束）",
   "occ_st_pool_plan": "算力池预计落机",

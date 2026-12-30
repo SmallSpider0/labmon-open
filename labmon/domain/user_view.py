@@ -265,7 +265,8 @@ def _admin_private_projects(snap: dict | None, own_projects: set[str], detail_ho
             continue
         target = pub_projs if str(hid) in detail_hosts else priv_projs
         for r in rows:
-            if isinstance(r, dict) and not r.get("pool_plan") and r.get("p"):
+            # 远景桶的发布机不一定是项目实际执行机，不能据此给私有项目开放明细。
+            if isinstance(r, dict) and r.get("st") != "far" and not r.get("pool_plan") and r.get("p"):
                 target.add(str(r["p"]))
     for x in snap.get("regs") or []:
         if not isinstance(x, dict):

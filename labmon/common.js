@@ -2900,7 +2900,8 @@ const TL_DEFS = `<defs><pattern id="hatch" width="6" height="6" patternUnits="us
   <rect width="6" height="6" fill="var(--muted)" fill-opacity=".22"/><line x1="0" y1="0" x2="0" y2="6" stroke="var(--muted)" stroke-width="2.4" stroke-opacity=".75"/></pattern>
   <pattern id="hatch-bad" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(135)">
   <line x1="0" y1="0" x2="0" y2="6" stroke="var(--bad)" stroke-width="2" stroke-opacity=".42"/></pattern>
-  <pattern id="hatchw" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(135)"><rect width="6" height="6" fill="var(--warn)" fill-opacity=".10"/><line x1="0" y1="0" x2="0" y2="6" stroke="var(--warn)" stroke-width="1.8" stroke-opacity=".46"/></pattern></defs>`;
+  <pattern id="hatchw" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(135)"><rect width="6" height="6" fill="var(--warn)" fill-opacity=".10"/><line x1="0" y1="0" x2="0" y2="6" stroke="var(--warn)" stroke-width="1.8" stroke-opacity=".46"/></pattern>
+  <pattern id="hatch-far" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="7" stroke="var(--muted)" stroke-width="1.2" stroke-opacity=".22"/></pattern></defs>`;
 // 画一张时间线：rows [{h 行高, draw(y, h, c) → 绘图区里的 SVG, lab(y, h, c) → 左栏行名与右边距的 SVG（可省）, sep 一组的开头（上面画一条贯通的分隔线，第一行不画）}]，
 // c 是坐标换算 {t0, t1, vt0, vt1, W, L, R, PW, narrow, X, cl, win, vwin, seen}；o.markers [{label, ts}] 里程碑（视图之外的在右上角提示），o.seen 收集图上出现了哪些画法（图例只列这些，按可视窗口 vt0/vt1 与 vwin 判定，避免过画缓冲污染），
 // 可选的 measure(y, h, c, visible) 先按锁定后的行高计算几何，返回值交给本行 draw。o.under(c, band) 的结果压在各行下面。TL.g 记下布局给拖动、缩放换算。
@@ -3181,11 +3182,13 @@ function makeTimelineTask(raw) {
 }
 /** @param {any} x @param {{rowKey?: string; host?: string; generatedAt?: number | null; track?: number}} [opts] @returns {TimelineTask} */
 function occToTimelineTask(x, opts = {}) {
+  const isFar = x?.st === "far";
   const isPlan = x?.st === "plan";
+  const isFuture = isPlan || isFar;
   const isRun = x?.st === "run";
-  const isDone = !isPlan && !isRun;
+  const isDone = !isFuture && !isRun;
   const isPoolPlan = isPlan && !!x?.pool_plan;
-  const state = isPoolPlan ? "pool_plan" : (OCC_BAR[x?.st] || "done");
+  const state = isFar ? "far" : (isPoolPlan ? "pool_plan" : (OCC_BAR[x?.st] || "done"));
   const project = (x?.other || !x?.p) ? null : String(x.p);
   const host = String(opts.host ?? x?.host ?? "");
   const lane = String(x?.lane || "");
@@ -3194,18 +3197,18 @@ function occToTimelineTask(x, opts = {}) {
   const genAt = opts.generatedAt !== undefined ? opts.generatedAt : (typeof D !== "undefined" ? D?.generated : null);
   const k = opts.track !== undefined ? opts.track : (tlNum(x?.k) ?? undefined);
   return makeTimelineTask({
-    key: `${opts.rowKey || host}\0${project || (x?.other ? "__other__" : "")}\0${lane}\0${name}\0${t0 ?? ""}\0${t1 ?? ""}`,
+    key: `${opts.rowKey || host}\0${isFar ? "far\0" : ""}${project || (x?.other ? (x?.person || "__other__") : "")}\0${lane}\0${name}\0${t0 ?? ""}\0${t1 ?? ""}`,
     id: name,
     project,
     lane,
     host,
     name,
     state,
-    start: isPlan ? null : t0,
+    start: isFuture ? null : t0,
     actualEnd: isDone ? t1 : null,
     estimatedEnd: isRun ? t1 : null,
-    plannedStart: isPlan ? t0 : null,
-    plannedEnd: isPlan ? t1 : null,
+    plannedStart: isFuture ? t0 : null,
+    plannedEnd: isFuture ? t1 : null,
     gpus: x?.g,
     dependencies: [],
     after: x?.after,
@@ -3228,7 +3231,7 @@ const asTimelineTask = (x, opts = {}) => isTimelineTask(x) ? x : occToTimelineTa
 function tlTaskRange(x, now = TL?.cfg?.now?.() ?? D?.generated ?? 0) {
   if (!x) return {t0: null, t1: null};
   if (isTimelineTask(x)) {
-    const t0 = (x.state === "queued" || x.state === "pool_plan") ? (x.plannedStart ?? x.start) : (x.start ?? x.plannedStart);
+    const t0 = (x.state === "queued" || x.state === "pool_plan" || x.state === "far") ? (x.plannedStart ?? x.start) : (x.start ?? x.plannedStart);
     let t1 = null;
     if (x.state === "done" || x.state === "failed" || x.state === "stopped" || x.state === "unknown") t1 = x.actualEnd ?? x.estimatedEnd ?? x.plannedEnd;
     else if (x.state === "running") t1 = x.estimatedEnd ?? x.plannedEnd ?? (t0 != null ? Math.max(t0, now) : now);
@@ -3993,10 +3996,10 @@ function tlMoreBar(xa, y, w, h, lines, totalN = lines.length) {
   }
   return `<rect class="tl-more" x="${xa}" y="${y}" width="${w}" height="${h}" rx="3" fill="var(--muted)" fill-opacity=".22" stroke="var(--muted)" stroke-width="1" stroke-dasharray="2 2" ${tip(tt)}/>` + badge;
 }
-// 占用（工作台 overview.occupancy 给的：st 为 done / failed / stop / run / plan）画成任务条：已跑的实色，在跑的描边并填到现在，worker 推演的排队淡色；
+// 占用（工作台 overview.occupancy 给的：st 为 done / failed / stop / run / plan / far）画成任务条：已跑的实色，在跑的描边并填到现在，worker 推演的排队淡色，far 为远景聚合桶；
 // 同一行里重叠的分道（先 tlPack + tlRowLayout）。o.color(项目)、o.text(条) 悬停、o.label(条) 条上的字（放不下省略中间）、o.pre(条) 可选的前缀（原样留着）
-const OCC_BAR = {done: "done", failed: "failed", stop: "stopped", run: "running", plan: "queued", unknown: "unknown"};
-const OCC_ST_KEYS = {done: "common.occ_st_done", failed: "common.occ_st_failed", stop: "common.occ_st_stop", run: "common.occ_st_run", plan: "common.occ_st_plan", unknown: "common.occ_st_unknown"};
+const OCC_BAR = {done: "done", failed: "failed", stop: "stopped", run: "running", plan: "queued", far: "far", unknown: "unknown"};
+const OCC_ST_KEYS = {done: "common.occ_st_done", failed: "common.occ_st_failed", stop: "common.occ_st_stop", run: "common.occ_st_run", plan: "common.occ_st_plan", far: "common.occ_st_far", unknown: "common.occ_st_unknown"};
 // 估时可信度枚举（#1619）：仅读后端透传的 est_kind，绝不按时长/空白/计划年龄反推；准备阶段保留 ph，匿名无 t1 的 rough 不暗示已有估计释放时刻
 const estKindOf = x => {
   if (!x || (x.st !== "run" && x.st !== "plan")) return "";
@@ -4068,7 +4071,7 @@ function occDedupeRows(hostId, items) {
   let changed = false;
   for (let i = 0; i < items.length; i++) {
     const x = items[i];
-    if (!x || x.st === "plan" || x.other || x.p == null || x.p === "" || typeof x.t0 !== "number" || !Number.isFinite(x.t0)) {
+    if (!x || x.st === "plan" || x.st === "far" || x.other || x.p == null || x.p === "" || typeof x.t0 !== "number" || !Number.isFinite(x.t0)) {
       out.push(x);
       continue;
     }
@@ -4120,7 +4123,7 @@ function occProjectMerge({projectId, baseJobs, baseLanes, occByHost, histLaneLab
   for (const hid of Object.keys(occByHost)) {
     const rows = occDedupeRows(hid, occByHost[hid] || []);
     for (const r of rows) {
-      if (!r || r.st === "plan" || (r.p && projectId && r.p !== projectId)) continue;
+      if (!r || r.st === "plan" || r.st === "far" || (r.p && projectId && r.p !== projectId)) continue;
       const root = r.root || "", queue = r.queue || "", name = r.n || "", t0 = tlNum(r.t0), t1 = tlNum(r.t1);
       const fk = occRunDedupKey(hid, projectId, root, queue, name, t0);
       let idx = byFull.has(fk) ? byFull.get(fk) : -1;
@@ -4749,7 +4752,7 @@ function occCollectSeen(task, seen, opts = {}) {
     const rng = tlTaskRange(task, opts.now);
     if (rng.t0 == null || rng.t1 == null || !vwin(rng.t0, rng.t1)) return;
   }
-  if (raw?._farAgg) { seen.add("occ_far"); return; }
+  if (raw?._farAgg || raw?.st === "far" || task.state === "far") { seen.add("occ_far"); return; }
   const isPoolPlan = task.state === "pool_plan";
   const isOther = !task.project || !!raw.other;
   const anonHatch = isOther && !otherPersonName(raw);

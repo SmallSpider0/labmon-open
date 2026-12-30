@@ -1525,6 +1525,50 @@ def overview_timeline_trust() -> dict:
     return d
 
 
+def overview_far_agg() -> dict:
+    """#2169：总览接通 plan.aggregate 后端远景聚合条、物理机远景行与顶部真实总 ETA 离线合成预览。"""
+    d = overview()
+    near_end = NOW + 1800
+    eta_a, eta_b = NOW + 30 * H, NOW + 54 * H
+    d["jobs_done_ts"] = eta_b
+    d["occ_plan_end"] = eta_b
+    for p in d.get("projects") or ():
+        if p.get("id") == "proj-a":
+            p["all_done_ts"] = eta_a
+        elif p.get("id") == "proj-b":
+            p["all_done_ts"] = eta_b
+    d["pool"] = {
+        "pools": [{
+            "id": "a100", "host_id": "pool:a100", "label": "A100 池",
+            "online": 2, "total": 2, "gpus": 4, "free_gpus": 0, "running": 3, "queued": 72,
+            "drain_ts": eta_b, "drain_prep": False,
+        }],
+    }
+    if d.get("hosts"):
+        d["hosts"][0]["pool_id"] = "a100"
+        d["hosts"][0]["pool_label"] = "A100 池"
+    d["occ"]["srv-a"] = [
+        {"p": "proj-a", "n": "alpha_run_1", "lane": "车道 1", "t0": NOW - 2 * H, "t1": NOW + 3 * H, "g": [0], "st": "run"},
+        {"p": "proj-b", "n": "beta_near_1", "lane": "车道 2", "t0": NOW + 300, "t1": near_end, "g": [1], "st": "plan"},
+        {"p": "proj-a", "n": "", "lane": None, "t0": near_end, "t1": NOW + 6 * H, "g": [], "st": "far", "count": 9},
+        {"p": None, "n": "他人占用", "lane": None, "t0": NOW + 6 * H, "t1": NOW + 12 * H, "g": [], "st": "far", "count": 14, "other": True, "person": None, "scope": "component"},
+    ]
+    d["occ"]["pool:a100"] = [
+        {"p": "proj-a", "n": "", "lane": None, "t0": near_end, "t1": NOW + 6 * H, "g": [], "st": "far", "count": 12, "pool_plan": True},
+        {"p": "proj-b", "n": "", "lane": None, "t0": near_end, "t1": NOW + 6 * H, "g": [], "st": "far", "count": 8, "pool_plan": True},
+        {"p": "proj-a", "n": "", "lane": None, "t0": NOW + 6 * H, "t1": NOW + 12 * H, "g": [], "st": "far", "count": 15, "pool_plan": True},
+        {"p": "proj-b", "n": "", "lane": None, "t0": NOW + 12 * H, "t1": NOW + 18 * H, "g": [], "st": "far", "count": 18, "pool_plan": True},
+        {"p": "proj-a", "n": "", "lane": None, "t0": NOW + 18 * H, "t1": NOW + 24 * H, "g": [], "st": "far", "count": 11, "pool_plan": True},
+        {"p": "proj-b", "n": "", "lane": None, "t0": NOW + 24 * H, "t1": NOW + 30 * H, "g": [], "st": "far", "count": 16, "pool_plan": True},
+        {"p": "proj-b", "n": "", "lane": None, "t0": NOW + 36 * H, "t1": eta_b, "g": [], "st": "far", "count": 22, "pool_plan": True},
+    ]
+    d["occ_meta"] = {
+        "srv-a": {"plan_t": NOW, "plan_state": "ready", "near_end": near_end, "far_agg": True},
+        "plan_version": "pv-preview-far",
+    }
+    return d
+
+
 def overview_dense() -> dict:
     """overview() 的占用上再加 _dense_jobs：原有的长任务（srv-a 的 alpha_train_s1 到 +8 小时、排队到 +7 小时，srv-b 的 beta_eval_s7/s8 到 +4 小时）
     留着，与任务表对得上；它们正是近景的长尾规则要判的情形。"""
@@ -5362,6 +5406,7 @@ EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_m
          "overview_grab": overview_grab, "overview_member_colors": overview_member_colors, "project_member_colors": project_member_colors, "events_member_colors": project_events_member_colors,
          "overview_announcements": overview_announcements, "project_announcements": project_announcements,
          "overview_host_maint": overview_host_maint, "overview_timeline_trust": overview_timeline_trust,
+         "overview_far_agg": overview_far_agg,
          "timeline_history_occ": timeline_history_occ,
          "overview_merge": overview_merge,
          "overview_auth_scope": overview_auth_scope, "project_auth_scope_ro": project_auth_scope_ro,
