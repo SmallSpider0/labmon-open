@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import type { Language } from "../../../../labmon/types/api.generated";
 import type { ProjectHostBridge, ProjectJobsContext } from "../../bridge/types";
 import FilterMenu, { type FilterMenuOption } from "../../components/FilterMenu.vue";
@@ -26,6 +26,14 @@ watch(
     }
   },
 );
+
+watch(openMenu, (key) => {
+  props.bridge.onMenuState?.(key);
+});
+
+onBeforeUnmount(() => {
+  if (openMenu.value) props.bridge.onMenuState?.(null);
+});
 
 const laneMenuOptions = computed<FilterMenuOption[]>(() =>
   (props.jobs.inner?.laneOptions ?? []).map((o) => ({

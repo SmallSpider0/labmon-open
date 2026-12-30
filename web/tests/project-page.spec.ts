@@ -163,6 +163,7 @@ function makeBridge(langRef: { cur: Language }): ProjectHostBridge & {
   morphHtml: ReturnType<typeof vi.fn>;
   onToggleDetails: ReturnType<typeof vi.fn>;
   onJobFilter: ReturnType<typeof vi.fn>;
+  onMenuState: ReturnType<typeof vi.fn>;
   onFlush: ReturnType<typeof vi.fn>;
 } {
   return {
@@ -181,6 +182,7 @@ function makeBridge(langRef: { cur: Language }): ProjectHostBridge & {
     }),
     onToggleDetails: vi.fn(),
     onJobFilter: vi.fn(),
+    onMenuState: vi.fn(),
     onFlush: vi.fn(),
   };
 }
@@ -578,7 +580,14 @@ describe("ProjectPage", () => {
     expect(w.html()).not.toMatch(RAW_KEY_RE);
 
     await w.find('[data-fmenu="jlane"]').trigger("click");
+    expect(bridge.onMenuState).toHaveBeenLastCalledWith("jlane");
     await w.find('[data-fmopt="jlane"][data-fmval="l2"]').trigger("click");
     expect(bridge.onJobFilter).toHaveBeenCalledWith("lane", "l2");
+    expect(bridge.onMenuState).toHaveBeenLastCalledWith(null);
+
+    await w.find('[data-fmenu="jlane"]').trigger("click");
+    expect(bridge.onMenuState).toHaveBeenLastCalledWith("jlane");
+    w.unmount();
+    expect(bridge.onMenuState).toHaveBeenLastCalledWith(null);
   });
 });

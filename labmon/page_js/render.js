@@ -123,8 +123,9 @@ function unmountProjectV2Island() {
   PG_V2_AFTER_FLUSH.length = 0;
   LAST_PG_CTX = null;
   if (!V2_PG_ACTIVE) return;
-  try { V2_PG_ACTIVE.handle.unmount(); } catch (e) {}
+  const prev = V2_PG_ACTIVE;
   V2_PG_ACTIVE = null;
+  try { prev.handle.unmount(); } catch (e) {}
 }
 function runProjectV2Flush() {
   if (FRAME_DESTROYED || !V2_PG_ACTIVE) {
@@ -234,6 +235,17 @@ function buildProjectPageBridge() {
       }
     },
     onFitMenu: key => filterMenuPlace(document.getElementById(filterMenuDomId(key) + "-panel")),
+    onMenuState(key) {
+      const cur = key === "jlane" || key === "gfilt" ? key : null;
+      if (cur) {
+        FMENU = cur;
+        bindFilterMenuViewport(true);
+      } else if (FMENU === "jlane" || FMENU === "gfilt") {
+        FMENU = null;
+        bindFilterMenuViewport(false);
+        if (PENDING && !FRAME_DESTROYED && V2_PG_ACTIVE) redraw();
+      }
+    },
     hideTip: () => hideTip(),
     onFlush: () => flushProjectV2(),
   };
@@ -294,16 +306,17 @@ function render() {
       for (const id of Object.keys(CH)) delete CH[id];
     }
     const nextCtx = projectPageContext();
-    LAST_PG_CTX = nextCtx;
     const nextProps = {lang, context: nextCtx};
     for (const id of Object.keys(CH)) if (!chartIds.has(id)) delete CH[id];
     if (V2_PG_ACTIVE && V2_PG_ACTIVE.el === app) {
+      LAST_PG_CTX = nextCtx;
       V2_PG_ACTIVE.handle.update(nextProps);
       flushProjectV2();
     } else {
       unmountProjectV2Island();
       clearSections();
       app.textContent = "";
+      LAST_PG_CTX = nextCtx;
       V2_PG_ACTIVE = {el: app, handle: mountFn(app, buildProjectPageBridge(), nextProps)};
       runProjectV2Flush();
     }

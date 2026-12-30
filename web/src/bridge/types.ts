@@ -880,6 +880,7 @@ export interface ProjectHostBridge {
   readonly onToggleDetails: (kind: "res" | "jobs" | "gdone" | "rgrp", open: boolean, key?: string) => void;
   readonly onJobFilter?: (kind: "lane" | "group", val: string) => void;
   readonly onFitMenu?: (key: string) => void;
+  readonly onMenuState?: (openKey: "jlane" | "gfilt" | null) => void;
   readonly hideTip?: () => void;
   readonly onFlush: () => void;
 }

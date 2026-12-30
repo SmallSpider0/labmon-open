@@ -3294,21 +3294,20 @@ class HostMaintenancePageTest(LargeTest):
             "  run(L,'focusJob(focusHit.lane,focusHit.id);');\n"
             "  const syncHiBeforeFlush=hiCalled;\n"
             "  await Promise.resolve();await Promise.resolve();\n"
-            "  console.log(JSON.stringify({rebound,obsRebound,draws5Async,draws5Sync,syncHiBeforeFlush,patchSawBody,hiCalled,scrolled}));\n"
+            "  const hiAfterFirstFlush=hiCalled;\n"
+            "  await Promise.resolve();await Promise.resolve();\n"
+            "  console.log(JSON.stringify({rebound,obsRebound,draws5Async,draws5Sync,syncHiBeforeFlush,hiAfterFirstFlush,patchSawBody,hiCalled,scrolled}));\n"
             "})().catch(e=>{console.error(e);process.exit(1);});\n"
         )
         job = next(j for j in pj_data["jobs"] if not j.get("dep_ref"))
         p = self._run_maint_node(js, {"pg": pj_html, "lite": pj_lite, "job": job})
         self.assertEqual(p.returncode, 0, p.stderr)
         res = json.loads(p.stdout.strip())
-        self.assertTrue(res["rebound"], res)
-        self.assertTrue(res["obsRebound"], res)
-        self.assertEqual(res["draws5Async"], 5, res)
-        self.assertEqual(res["draws5Sync"], 1, res)
-        self.assertFalse(res["syncHiBeforeFlush"], res)
-        self.assertTrue(res["patchSawBody"], res)
-        self.assertTrue(res["hiCalled"], res)
-        self.assertTrue(res["scrolled"], res)
+        self.assertEqual(
+            res,
+            {"rebound": True, "obsRebound": True, "draws5Async": 5, "draws5Sync": 1,
+             "syncHiBeforeFlush": False, "hiAfterFirstFlush": False, "patchSawBody": True, "hiCalled": True, "scrolled": True},
+        )
 
     def test_v2_project_m3_5b_resources_jobs_and_polish_css(self):
         """M3-5b：原生 Vue 渲染资源卡与任务明细（含 lite 筛选/分页与 FilterMenu）及 3 处 page.css 抛光规则。"""
@@ -3350,6 +3349,46 @@ class HostMaintenancePageTest(LargeTest):
         self.assertIn(".mini > .row.sm { flex-wrap: wrap; align-items: baseline; gap: 1px 6px; }", css)
         self.assertIn(".jdet tr.run { background: color-mix(in srgb, var(--warn) 7%, transparent);", css)
         self.assertIn(".jdet tr.run td, .jdet tr.hl td { background: transparent; }", css)
+
+    def test_v2_project_m3_5b_r1_fixes_regression(self):
+        """PR #2118 R1 回归：首次挂载保留 LAST_PG_CTX 支持局部任务补丁，Vue 筛选菜单复用 visualViewport 监听。"""
+        pj_data = S.project()
+        job = next(j for j in pj_data["jobs"] if not j.get("dep_ref"))
+        pj_lite = {**pj_data, "lite": True, "revisions": {"jobs": "r1", "resources": "res1"}, "lite_meta": {"jobs_total": 2, "history_omitted": False}}
+        pj_html = C.render_offline("page.html", pj_data, title=pj_data["title"])
+        js = (
+            "const fs=require('fs'),vm=require('vm'),{mkCtx,run,ADMIN_ME}=require('./tests/pages/dom.js');\n"
+            "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.pg.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
+            "const P=mkCtx(m[1],inp.lite,{filename:'page.js',path:'/p/'+inp.lite.id+'/',me:{...ADMIN_ME,account:true,lang:'zh-CN',resolved_lang:'zh-CN'}});\n"
+            "new vm.Script(fs.readFileSync('labmon/web_dist/v2-runtime.js','utf8'),{filename:'v2-runtime.js'}).runInContext(P);\n"
+            "new vm.Script(fs.readFileSync('labmon/web_dist/v2-project.js','utf8'),{filename:'v2-project.js'}).runInContext(P);\n"
+            "const vvL=new Map();P.window.visualViewport={addEventListener:(e,fn)=>vvL.set(e,fn),removeEventListener:(e,fn)=>{if(vvL.get(e)===fn)vvL.delete(e);}};\n"
+            "P.sampleJob={...inp.job,id:'first-mount-job'};\n"
+            "(async()=>{\n"
+            "  run(P,'SS.set(\"jobsOpen\",true);render();');\n"
+            "  await Promise.resolve();await Promise.resolve();\n"
+            "  const ctxKept=run(P,'!!LAST_PG_CTX');\n"
+            "  run(P,'JDET_NET.loaded=true;JDET_NET.jobsRev=\"r1\";JDET_NET.items=[sampleJob];JDET_NET.total=1;patchJobDetails();');\n"
+            "  await Promise.resolve();await Promise.resolve();\n"
+            "  const patched=P.document.getElementById('app').innerHTML.includes('first-mount-job');\n"
+            "  const br=run(P,'buildProjectPageBridge()');\n"
+            "  let placed=null;const origPlace=P.filterMenuPlace;P.filterMenuPlace=el=>{placed=el?.id||el;return origPlace(el);};\n"
+            "  const origGet=P.document.getElementById.bind(P.document);\n"
+            "  P.document.getElementById=id=>id==='fm-jlane-panel'?{id,style:{},closest:()=>null}:origGet(id);\n"
+            "  br.onMenuState('jlane');\n"
+            "  const bound=vvL.has('resize')&&vvL.has('scroll');\n"
+            "  vvL.get('resize')?.();\n"
+            "  const placedId=placed;\n"
+            "  br.onMenuState(null);\n"
+            "  const unbound=!vvL.size;\n"
+            "  run(P,'FMENU=\"tlhost\";');br.onMenuState(null);\n"
+            "  const keepTlhost=run(P,'FMENU===\"tlhost\"');\n"
+            "  console.log(JSON.stringify({ctxKept,patched,bound,placedId,unbound,keepTlhost}));\n"
+            "})().catch(e=>{console.error(e);process.exit(1);});\n"
+        )
+        p = self._run_maint_node(js, {"pg": pj_html, "lite": pj_lite, "job": job})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout.strip()), {"ctxKept": True, "patched": True, "bound": True, "placedId": "fm-jlane-panel", "unbound": True, "keepTlhost": True})
 
 if __name__ == "__main__":
     unittest.main()
