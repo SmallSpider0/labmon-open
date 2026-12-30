@@ -10,6 +10,7 @@ import time
 
 from . import colab_cli as CC, colab_drive as CD, colab_drive_sync as DS, colab_relay as CR
 from .colab_vm_guard import DRIVE_KEYS, IDENTITY
+from . import colab_sync_receipts as SR
 from .colab_pool.model import session_index
 
 
@@ -48,7 +49,7 @@ def _same_assignment(current, job):
 def _pending(receipt, job):
     if not job or job.get("drive_stage") in ("expired", "confirmed", "revoke"):
         return False
-    if any(receipt.get(k) != job.get(k) for k in DRIVE_KEYS):
+    if not SR.matches(receipt, job):
         return False
     if receipt["state"] == "ready" and job.get("public"):
         if receipt.get("public_key") != DS.public_key(job["pool_id"], job["public_binding"]):
@@ -135,6 +136,7 @@ class AutoSync:
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="colab-sync")
         self.active = set()
         self.current = {}
+        self.rotation = SR.Rotation()
         self.retry = {}
         self._finishing_since = {}
         self.writers = [threading.Lock() for _ in range(64)]
@@ -202,8 +204,8 @@ class AutoSync:
             return name in self.current or (name, aid) in self.current
 
     def receipts(self):
-        return [_wire_receipt(receipt) for r in self.host.state.managed_sessions().values()
-                for receipt in [r.get("sync_receipt"), *(r.get("slot_receipts") or {}).values()] if receipt][:16]
+        with self.lock:
+            return [_wire_receipt(r) for r in self.rotation.take(self.host.state.managed_sessions(), self.current)]
 
     def _consume_receipts(self, local, plans, sent, deferred):
         """只清本轮已上报、已结清或撤销的回执。传输授权另按本地会话复核。"""
@@ -352,6 +354,8 @@ class AutoSync:
 
     def _receipt(self, job, state, *, log=None, **fields):
         info = {k: job[k] for k in DRIVE_KEYS}
+        if state != "prepare_cancelled":
+            info.update({k: job[k] for k in SR.BINDING if k in job})
         receipt = dict(info, state=state, **fields)
         name = job["session_name"]
         with self.lock:

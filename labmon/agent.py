@@ -28,7 +28,7 @@ import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator, Mapping, cast
+from typing import TYPE_CHECKING, Any, Iterator, Mapping, Sequence, cast
 
 from . import caps as CP
 from .colab_pool import sharing as _sharing
@@ -2416,11 +2416,13 @@ def provider_enqueue(
     return dict(cmd)
 
 
-def _due_outbox_cmds(ch: _ProviderChan, now: float, redeliver_s: float) -> list[dict[str, Any]]:
-    """严格队头 control_gen 保序投递（清单 7 / P0-R03 / P1-R06 / P1-V03）：
-    - 按 (control_gen ASC, created_at ASC, op_id ASC) 排序；
-    - 若存在任意更低 control_gen 的未确认命令仍在途等待重投（未满 redeliver_s），暂停投递所有更高 control_gen 命令，彻底杜绝跨重投周期的越序。"""
-    active = [rec for oid, rec in ch.outbox.items() if oid not in ch.cancelled_set]
+def _due_outbox_cmds(ch: _ProviderChan, now: float, redeliver_s: float, pending_acks=()) -> list[dict[str, Any]]:
+    """未执行的低代次指令仍阻断高代次。已执行待补回执时，仅放行无关实例。"""
+    from . import colab_host_acks as ACK
+    # 宿主机已执行、正在补确认的指令仍留在原发件箱。只信本池实际投递过的实例身份。
+    waiting = [(oid, ch.outbox[oid]) for oid in pending_acks[:32]
+               if isinstance(oid, str) and oid in ch.outbox and ch.outbox[oid].get("delivery_count")]
+    active = [rec for oid, rec in ch.outbox.items() if oid not in ch.cancelled_set and not ACK.blocked(waiting, rec)]
     blocking_gen: int | None = None
     due: list[dict[str, Any]] = []
     for rec in active:
@@ -2447,6 +2449,16 @@ def _due_outbox_cmds(ch: _ProviderChan, now: float, redeliver_s: float) -> list[
         str(x.get("op_id") or ""),
     ))
     return due
+
+
+def provider_outbox_count(pool_id: str, queued: Sequence[Mapping[str, Any]]) -> int:
+    """按操作号合并尚未刷出的事务意图与等待供给端确认的指令。"""
+    pid, _ = _norm_provider_pool_id(pool_id)
+    ch = _provider_chan(pid)
+    with ch.cond:
+        _provider_load_outbox_locked(ch, pid)
+        pending = {item["op_id"] for item in queued if item.get("op_id")}
+        return len((pending | ch.outbox.keys()) - ch.cancelled_set)
 
 
 def provider_op_delivered_at(pool_id: str, op_id: str) -> float | None:
@@ -2583,6 +2595,7 @@ def provider_poll(
     since_rev: int = 0,
     stop_ev: threading.Event | None = None,
     redeliver_s: float = PROVIDER_REDELIVER_S,
+    pending_acks: Sequence[str] = (),
     provider_boot_id: str | None = None,
     provider_sample_seq: int | None = None,
     provider_observed_at: float | None = None,
@@ -2611,7 +2624,7 @@ def provider_poll(
             if ch.closed:
                 raise U.Denied(401, f"Colab 池 {pid} 供给侧令牌已吊销或通道关闭")
             cur_now = util.now() if t is None else float(t)
-            due = _due_outbox_cmds(ch, cur_now, eff_redeliv)
+            due = _due_outbox_cmds(ch, cur_now, eff_redeliv, pending_acks)
             deferred_ids: list[str] = []
             if frozen:
                 deferred_ids = [str(r.get("op_id") or "") for r in due if str(r.get("op") or "") in ("new", "launch_worker") and r.get("op_id")]
@@ -2703,6 +2716,7 @@ def provider_ack(
     *,
     provider_id: str,
     t: float | None = None,
+    check_only: bool = False,
 ) -> dict[str, Any]:
     """接收供给侧对白名单指令的结构化执行回执：确认后从持久化 outbox 移除并唤醒等待方（P1-04）。"""
     LS.need("接收 Colab 供给侧指令回执")
@@ -2740,12 +2754,13 @@ def provider_ack(
                                 ignored=True, server_t=round(now, 3))
                 if followup:
                     next_outbox[op_id] = followup
-            _provider_write_outbox_snapshot(pid, ch.rev, next_outbox, ch.cancelled, max_delivered_gen=ch.max_delivered_gen)
-            ch.outbox = next_outbox
+            if not check_only:
+                _provider_write_outbox_snapshot(pid, ch.rev, next_outbox, ch.cancelled, max_delivered_gen=ch.max_delivered_gen)
+                ch.outbox = next_outbox
             matched = True
-        pc = ch.inflight.pop(op_id, None)
-        if pc is not None:
-            matched = True
+        pc = ch.inflight.get(op_id) if check_only else ch.inflight.pop(op_id, None)
+        matched |= pc is not None
+        if pc is not None and not check_only:
             pc.result = dict(body)
             pc.done.set()
             ch.cond.notify_all()

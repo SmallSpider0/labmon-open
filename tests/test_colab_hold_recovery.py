@@ -6,6 +6,7 @@ from labmon import agent, colabpool as pool, ephemeral, store
 from labmon.colab_pool import grab, guard, leases, model
 from labmon.colab_vm_isolation import guard_report
 from tests.sizes import MediumTest
+from tests.test_colab_host import _heartbeat_and_tick
 from tests.test_colab_warm_reuse import _register_online_pool_card, _setup_pool_env
 
 
@@ -51,7 +52,7 @@ class IdleRecovery(MediumTest):
         body = dict(sample_id=f"sample-{dt}", observed_at=NOW+dt, sessions=[item], guard_version=1,
                     sync_protocol=1, isolation_protocol=self.protocol)
         body.update(fields)
-        receive = grab.handle_provider_heartbeat if tick else agent.provider_record_heartbeat
+        receive = _heartbeat_and_tick if tick else agent.provider_record_heartbeat
         return receive(self.pid, body, provider_id="p1", t=NOW+dt)
 
     def clean(self, protocol=0):

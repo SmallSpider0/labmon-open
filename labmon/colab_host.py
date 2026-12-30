@@ -39,6 +39,7 @@ from . import agent as AG
 from . import client as CL
 from . import colab_cli as CC
 from .colab_auto_sync import AutoSync, error_summary
+from . import colab_host_acks as ACK, colab_sync_receipts as SR
 from .colab_vm_guard import IDENTITY
 from . import colab_host_guard as HG
 from . import colab_host_win as HW
@@ -80,7 +81,6 @@ DELIVERY_PROBE_BACKOFF_S = (30.0, 60.0, 120.0, 300.0)
 AUTO_DELIVERY_SKIP_S = 120.0
 DEFAULT_STATS_BACKOFF_BASE_S = 60.0
 DEFAULT_STATS_BACKOFF_CAP_S = 900.0
-_ACK_BOARD_DOWN_CODES = frozenset({0, 409, 429, 502, 503, 504})
 MAX_COMPLETED_OPS = 200
 GPU_ACCELS = frozenset(k.upper() for k, spec in COLAB_ACCEL_SPECS.items() if spec["type"] == "GPU")
 TPU_ACCELS = frozenset(k.upper() for k, spec in COLAB_ACCEL_SPECS.items() if spec["type"] == "TPU")
@@ -1646,6 +1646,8 @@ class ColabHostDaemon:
             self.state.queue_pending_ack(
                 op_id, clean_ack, now=self.clock(), record_completed=record_completed, keep_inflight=keep_inflight,
             )
+            if ACK.waiting_before(self.state.pending_ack_items(drive=op in sharing.OPS), op_id, clean_ack):
+                return 0, {}
         code, resp = self.transport.request("POST", "/api/colab/provider/ack", clean_ack, timeout=30.0)
         if op_id and (code == 200 or code in (400, 403)):
             self._accept_ack(op_id, clean_ack, code, resp)
@@ -1660,20 +1662,7 @@ class ColabHostDaemon:
         self.state.clear_pending_ack(op_id, resolved=[attempt] if attempt and attempt in resolved else (), now=self.clock())
 
     def _flush_pending_acks(self, *, drive=False) -> int:
-        """冲刷本地持久化的未确认 pending_acks，返回本次成功送达数（P1-04）。"""
-        sent = 0
-        for op_id, ack in self.state.pending_ack_items(drive=drive):
-            code, _resp = self.transport.request("POST", "/api/colab/provider/ack", ack, timeout=30.0)
-            if code == 200 or code in (400, 403):
-                self._accept_ack(op_id, ack, code, _resp)
-                if code == 200:
-                    sent += 1
-            elif code in _ACK_BOARD_DOWN_CODES:
-                _host_log(f"回执补发失败（op={ack.get('op')} op_id={op_id} code={code}），看板暂不可用，暂停本轮补发")
-                break
-            else:
-                _host_log(f"回执补发失败（op={ack.get('op')} op_id={op_id} code={code}），保留待重试并继续补发其余回执")
-        return sent
+        return ACK.flush(self, drive)
 
     def _publish_next(self, job):
         """心跳锁内只启动一个后台任务，慢复制不阻塞心跳和目录撤权。"""
@@ -1715,7 +1704,8 @@ class ColabHostDaemon:
                    and isinstance(jobs, list) and all(
                        isinstance(job, dict) and job.get("pool_id") == self.pool_id and job.get("mode") == "auto"
                        and all(job.get(k) is not None for k in required) for job in jobs))
-        self.auto_sync.reconcile(jobs if trusted else None, sessions, sent=sent, deferred=deferred)
+        confirmed = SR.acknowledged(sent, response.get("sync_ack_indices"))
+        self.auto_sync.reconcile(jobs if trusted else None, sessions, sent=confirmed, deferred=deferred)
 
     def send_heartbeat(
         self, *,
@@ -1881,6 +1871,8 @@ class ColabHostDaemon:
         mutated_sessions = False
         for op_id, rec in self.state.inflight_items():
             op = str(rec.get("op") or "")
+            if ACK.blocked(self.state.pending_ack_items(), rec):
+                continue
             sname = str(rec.get("session_name") or "")
             if has_amb and not (op == "new" and not _has_ambiguous_sessions(sessions)):
                 # 有未决匿名端点时只能探测已绑定的原进程，不能据此停卡或证明消失。
@@ -1969,7 +1961,7 @@ class ColabHostDaemon:
         complete = hb_ok and not self._local_ambiguous(hb_sessions)
         if not complete:
             blocked.append("会话列表不完整")
-        if pending := self.state.pending_ack_items():
+        if ACK.pool_barrier(pending := self.state.pending_ack_items()):
             blocked.append(f"待补发回执={len(pending)}")
         if generation != self.recovery.generation or self.recovery.pending.is_set():
             blocked.append(f"恢复代次变化 {generation}→{self.recovery.generation}")
@@ -2785,6 +2777,10 @@ class ColabHostDaemon:
         else:
             ack = {"op_id": op_id, "op": op, "ok": False, "error_kind": "forbidden", "error": f"不支持的操作：{op}"}
 
+        if gen_int is not None:
+            ack["control_gen"] = gen_int
+        if ACK.instance(cmd):
+            ack.setdefault("instance_id", ACK.instance(cmd))
         if op in ("launch_worker", "stop", "drive_sync") and ack.get("status") == "probe_error":
             if op == "launch_worker":
                 retry = bool(ack.get("retryable"))
@@ -2953,9 +2949,12 @@ class ColabHostDaemon:
         path = "/api/colab/provider/poll?" + "&".join(q_parts)
         min_hop = self.poll_timeout_s + 10.0
         generation = self.recovery.generation
-        if self.state.pending_ack_items() or not self.reconciled or self.watchdog.due(time.monotonic()):
+        pending = self.state.pending_ack_items()
+        if ACK.pool_barrier(pending) or not self.reconciled or self.watchdog.due(time.monotonic()):
             self._fail_streak += 1
             return []
+        if pending:
+            path += "&" + urllib.parse.urlencode({"pending_acks": ",".join(oid for oid, _ in pending[:32] if "," not in oid)})
         code, data = self.transport.request("GET", path, None, timeout=self.poll_timeout_s + 15.0,
                                             min_hop_timeout=min_hop, poll_generation=generation)
         if generation != self.recovery.generation or self.stop_ev.is_set():
@@ -2974,7 +2973,7 @@ class ColabHostDaemon:
             if cmd.get("op") in sharing.OPS:
                 if self._drive_busy.acquire(blocking=False):
                     self._drive_queue.put_nowait(cmd)
-            else:
+            elif not ACK.blocked(self.state.pending_ack_items(), cmd):
                 results.append(self.handle_command(cmd))
         return results
 

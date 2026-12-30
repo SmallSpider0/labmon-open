@@ -400,6 +400,7 @@ class DriveSetupTest(MediumTest):
         cfg = daemon.sharing.runtime[1]
         def step():
             daemon.send_heartbeat(sessions=[], reconciling=True)
+            pool.colab_grab_tick(self.pid)
             cmd, = agent.provider_poll(self.pid, timeout=0)["commands"]
             ack = daemon.handle_command(cmd)
             self.assertTrue(ack["ok"], ack)
@@ -490,6 +491,7 @@ class DriveSetupTest(MediumTest):
         st = agent.provider_status(self.pid)
         self.assertEqual(st["drive_scope_level"], "full")
         self.assertTrue(st["drive_sync_ready"])
+        pool.colab_grab_tick(self.pid)
         cmd, = agent.provider_poll(self.pid, timeout=0)["commands"]
         self.assertNotIn("@example.org", agent._provider_outbox_file(self.pid).read_text(encoding="utf-8"))
         ack = daemon.handle_command(cmd)
@@ -505,6 +507,7 @@ class DriveSetupTest(MediumTest):
         self.assertNotIn("webViewLink", row["my_drive"])
         pool.leave_pool(self.pid, who=who)
         daemon.send_heartbeat(sessions=[])
+        pool.colab_grab_tick(self.pid)
         cmd, = agent.provider_poll(self.pid, timeout=0)["commands"]
         self.assertTrue(daemon.handle_command(cmd)["ok"])
         self.assertFalse(self.fake.permissions)

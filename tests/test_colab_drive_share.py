@@ -39,6 +39,7 @@ class DriveRevokeTest(MediumTest):
         hb = dict(sessions=[], reconciled=True, drive_share_protocol=1, drive_share_ready=True,
                   drive_scope_level="full", drive_setup_code="ready")
         pool.handle_provider_heartbeat(self.pid, hb, provider_id="local")
+        pool.colab_grab_tick(self.pid)
         cmd, = agent.provider_poll(self.pid, timeout=0)["commands"]
         return cmd
 

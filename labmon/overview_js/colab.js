@@ -27,6 +27,8 @@ const cmsg = m => { CMSG = m; clearTimeout(CMT); CMT = setTimeout(() => { CMSG =
 const COLAB_SYNCING = {};      // pid -> 正在触发供给端即时同步
 /** @type {Record<string, boolean>} */
 const COLAB_GRAB_BUSY = {};    // pid -> 正在执行主卡抢卡写操作
+/** @type {Record<string, any>} */
+const COLAB_UNFREEZE_HOST = {}; // pid -> 整池解冻确认前临时读取的 /host 摘要
 const COLAB_WEB_URL = "https://colab.research.google.com/#create=true";
 /** @type {Record<string, boolean>} */
 const COLAB_ADOPTING = {};     // adoptKey -> 正在收编手工会话
@@ -266,6 +268,7 @@ function colabClearSensitive() {
   for (const k of Object.keys(COLAB_SER)) { delete COLAB_SER[k]; if (typeof etagClear === "function") etagClear(`cser:${k}`); }
   for (const k of Object.keys(COLAB_HIST_UI)) delete COLAB_HIST_UI[k];
   for (const k of Object.keys(COLAB_RACKS_TAB)) delete COLAB_RACKS_TAB[k];
+  for (const k of Object.keys(COLAB_UNFREEZE_HOST)) delete COLAB_UNFREEZE_HOST[k];
   for (const k of Object.keys(COLAB_LEDGER)) delete COLAB_LEDGER[k];
   if (typeof colabTimelineClearAll === "function") colabTimelineClearAll();
   for (const k of Object.keys(COLAB_Q_MORE)) delete COLAB_Q_MORE[k];
@@ -1445,6 +1448,52 @@ function colabConfirmed(key, yes) {
   popToggle("colab", key, {route: location.hash});
   render(false);
   return false;
+}
+
+/** @param {any} hostView @param {any} [gpFallback] */
+function colabUnfreezeImpact(hostView, gpFallback) {
+  const po = hostView?.provider?.pending_ops;
+  const tasks = Array.isArray(hostView?.grab?.tasks)
+    ? hostView.grab.tasks
+    : (Array.isArray(gpFallback?.tasks) ? gpFallback.tasks : []);
+  const rec = tasks.filter(x => x?.status === "needs_reconcile").length;
+  if (po && typeof po === "object") {
+    return t("colab.unfreeze_impact_counts", {
+      inflight: Number(po.inflight || 0),
+      outbox: Number(po.outbox || 0),
+      stops: Number(po.manual_stops || 0),
+      rec,
+    });
+  }
+  return hostView?.provider
+    ? t("colab.unfreeze_impact")
+    : t("colab.unfreeze_impact_unverified");
+}
+
+/** @param {string} pid */
+async function colabFetchHostForUnfreeze(pid) {
+  const pre = D?._colab_host?.[pid] || null;
+  if (pre) {
+    COLAB_UNFREEZE_HOST[pid] = pre;
+    return pre;
+  }
+  if (!LIVE) {
+    delete COLAB_UNFREEZE_HOST[pid];
+    return null;
+  }
+  const deadline = grabReadDeadline();
+  try {
+    const r = await api(withScope(colabPoolApi(pid, "/host")), {cache: "no-store"}, {signal: deadline.signal});
+    const j = await r.json().catch(() => null);
+    if (r.ok && j) {
+      COLAB_UNFREEZE_HOST[pid] = j;
+      return j;
+    }
+  } catch {} finally {
+    deadline.clear();
+  }
+  delete COLAB_UNFREEZE_HOST[pid];
+  return null;
 }
 
 function colabJobKey(act, pid, project, jobs, job, aid = "") {
@@ -5526,8 +5575,15 @@ function colabGrabProgressSec(p, now) {
   const coolHtml = coolEntries.length
     ? `<div class="colab-grab-cool sm mut">${esc(t("colab.gp_cool_row", {items: coolEntries.map(([k, u]) => t("colab.gp_cool_item", {tier: colabTierKeyLabel(k), rem: colabGrabCountdownStr(Number(u) - now), at: tsHM(Number(u))})).join(" · ")}))}</div>`
     : "";
+  const unfreezeView = COLAB_UNFREEZE_HOST[p.pool_id] || (CGRAB && CGRAB.pid === p.pool_id ? CGRAB.data : null);
   const unfreezeBtn = gp.lease_frozen && canWriteGrab
-    ? `<button type="button" class="btn mini-btn pri" data-cp-act="grab-unfreeze" data-cpid="${esc(p.pool_id)}"${busy ? " disabled" : ""}>${esc(t("colab.gp_unfreeze"))}</button>`
+    ? colabConfirmBtn(
+      JSON.stringify(["grab-unfreeze", p.pool_id]),
+      `data-cp-act="grab-unfreeze" data-cpid="${esc(p.pool_id)}"${busy ? " disabled" : ""}`,
+      t("colab.gp_unfreeze"),
+      colabUnfreezeImpact(unfreezeView, gp),
+      "btn mini-btn pri",
+    )
     : "";
   const drawerBtn = isObs ? "" : `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(p.pool_id))}">${isOwner ? `${icon("zap")}${esc(t("colab.hd_grab_policy"))}` : esc(t("colab.gp_view_detail"))}</button>`;
   const sm = colabSupplyMeta(p, now);
@@ -7985,6 +8041,20 @@ async function colabGrabAct(action, tid, yes = "") {
       return render(false);
     }
   }
+  if (action === "unfreeze") {
+    if (!st.data?.is_owner) return;
+    const key = JSON.stringify(["unfreeze", st.pid]);
+    if (yes !== "1") {
+      if (!popIs("colab", key)) {
+        const hv = await colabFetchHostForUnfreeze(st.pid);
+        if (CGRAB !== st) return;
+        if (hv) st.data = hv;
+      }
+      colabConfirmed(key, yes);
+      return;
+    }
+    if (!colabConfirmed(key, yes)) return;
+  }
   if (["pause", "cancel"].includes(action) && !colabConfirmed(JSON.stringify([action, st.pid, tid]), yes)) return;
   st.busy = true; st.err = null; st.note = null; render(false);
   try {
@@ -8013,9 +8083,11 @@ async function colabGrabAct(action, tid, yes = "") {
     } else {
       const isUnfreeze = action === "unfreeze";
       const suffix = isUnfreeze ? "/grab/settings" : `/grab/${encodeURIComponent(action)}`;
-      const j = await colabPost(colabPoolApi(st.pid, suffix), isUnfreeze ? {unfreeze: true} : {id: tid}, t("colab.act_generic"));
+      const j = await colabPost(colabPoolApi(st.pid, suffix), isUnfreeze ? {unfreeze: true} : {id: tid}, isUnfreeze ? t("colab.act_unfreeze") : t("colab.act_generic"));
+      if (isUnfreeze) delete COLAB_UNFREEZE_HOST[st.pid];
       const msgTxt = isUnfreeze ? t("colab.msg_unfrozen")
         : action === "try_now" ? (j.dispatched?.length ? t("colab.msg_try_dispatched") : t("colab.msg_try_checked"))
+        : action === "resume" ? (j?.lease_frozen ? t("colab.msg_grab_resumed_frozen") : t("colab.msg_grab_resumed"))
         : t("colab.msg_grab_updated");
       st.note = msgTxt;
       cmsg(msgTxt);
@@ -8198,7 +8270,7 @@ function colabGrabDrawer(pid) {
     ? t("colab.gd_frozen_both")
     : t("colab.gd_frozen_only");
   const frozenBar = isFrozen
-    ? `<div class="lanbar bad" style="margin-bottom:8px"><b>${esc(t("colab.gd_frozen_title"))}</b><span>${esc(frozenDesc)}</span><span class="sp"></span>${canWriteGrab ? `<button type="button" class="btn mini-btn pri" data-cgrab="unfreeze" data-tid=""${st.busy ? " disabled" : ""}>${esc(t("colab.gp_unfreeze"))}</button>` : ""}</div>`
+    ? `<div class="lanbar bad" style="margin-bottom:8px"><b>${esc(t("colab.gd_frozen_title"))}</b><span>${esc(frozenDesc)}</span><span class="sp"></span>${canWriteGrab ? colabConfirmBtn(JSON.stringify(["unfreeze", st.pid]), `data-cgrab="unfreeze" data-tid=""${st.busy ? " disabled" : ""}`, t("colab.gp_unfreeze"), colabUnfreezeImpact(d || COLAB_UNFREEZE_HOST[st.pid], pSnap?.grab_progress), "btn mini-btn pri") : ""}</div>`
     : "";
   const cfg = st.cfg || colabGrabSyncCfg(d);
   const axSec = colabGrabCfgSec(cfg);
@@ -8492,7 +8564,22 @@ async function colabPoolAct(act, d = {}) {
       if (!poolObj?.is_owner || COLAB_GRAB_BUSY[pid]) return;
       const sub = act.slice(5);
       const tid = d.tid || "";
-      if (["pause", "cancel"].includes(sub)) {
+      if (sub === "unfreeze") {
+        const key = JSON.stringify(["grab-unfreeze", pid]);
+        if (d.cpYes !== "1") {
+          if (!popIs("colab", key)) {
+            COLAB_GRAB_BUSY[pid] = true;
+            try {
+              await colabFetchHostForUnfreeze(pid);
+            } finally {
+              COLAB_GRAB_BUSY[pid] = false;
+            }
+          }
+          colabConfirmed(key, d.cpYes);
+          return;
+        }
+        if (!colabConfirmed(key, d.cpYes)) return;
+      } else if (["pause", "cancel"].includes(sub)) {
         if (!tid || !colabConfirmed(JSON.stringify([act, pid, tid]), d.cpYes)) return;
       }
       COLAB_GRAB_BUSY[pid] = true;
@@ -8500,6 +8587,7 @@ async function colabPoolAct(act, d = {}) {
       try {
         if (sub === "unfreeze") {
           await colabPost(colabPoolApi(pid, "/grab/settings"), {unfreeze: true}, t("colab.act_unfreeze"));
+          delete COLAB_UNFREEZE_HOST[pid];
           cmsg(t("colab.msg_unfrozen"));
         } else {
           const apiSub = sub === "try" ? "try_now" : sub;
@@ -8507,7 +8595,7 @@ async function colabPoolAct(act, d = {}) {
           cmsg(apiSub === "try_now"
             ? (j.dispatched?.length ? t("colab.msg_try_dispatched") : t("colab.msg_try_checked"))
             : apiSub === "pause" ? t("colab.msg_grab_paused")
-            : apiSub === "resume" ? t("colab.msg_grab_resumed")
+            : apiSub === "resume" ? (j?.lease_frozen ? t("colab.msg_grab_resumed_frozen") : t("colab.msg_grab_resumed"))
             : apiSub === "cancel" ? t("colab.msg_grab_cancelled")
             : t("colab.msg_grab_updated"));
         }

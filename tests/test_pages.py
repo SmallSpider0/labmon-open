@@ -700,7 +700,7 @@ if (!editHtml.includes('data-cedf="sub_grant_day"') || !editHtml.includes('value
         """#1675：真实心跳与排队→池主/成员视角投影→前端渲染警示与引导→真实 /manual/stop 鉴权与回执。"""
         from labmon import agent as AG, colabpool as CLP, projects as PJ, users as U
         from tests import fixtures
-
+        from tests.test_colab_host import _heartbeat_and_tick
         t0, now, pid, ep = float(S.NOW), float(S.NOW) + 1260.0, "colab:alice", "m-s-down-11223344"
         fixtures.Clock(fixed=t0).install(self)
         fixtures.add_account("admin", "admin", t=t0)
@@ -716,7 +716,7 @@ if (!editHtml.includes('data-cedf="sub_grant_day"') || !editHtml.includes('value
         _, provider = AG.issue_provider_token(pid, "alice", t=t0)
         CLP.queue_new(alice, "proj-a", pid, "jobs.txt", t=t0)
         CLP.queue_add(alice, "proj-a", pid, "jobs.txt", ["j1 | echo ok # gpu=A100"], t=t0)
-        hb = lambda sid, obs, sess, seq=1: CLP.handle_provider_heartbeat(pid, {"sample_id": sid, "boot_id": "b1", "sample_seq": seq, "observed_at": obs, "reconciled": True, "sessions_ok": True, "sessions_complete": True, "sessions": sess, "balance": 100.0}, provider_id=provider["provider_id"], t=obs)
+        hb = lambda sid, obs, sess, seq=1: _heartbeat_and_tick(pid, {"sample_id": sid, "boot_id": "b1", "sample_seq": seq, "observed_at": obs, "reconciled": True, "sessions_ok": True, "sessions_complete": True, "sessions": sess, "balance": 100.0}, provider_id=provider["provider_id"], t=obs)
         hb("s0", t0, [], 1)
         CLP.handle_grab_new_result(pid, CLP.get_pool(pid)["provider_state"]["grab"]["tasks"][0]["attempt"]["op_id"], {"ok": False, "http_code": 412}, t=t0 + 1)
         fixtures.Clock(fixed=now).install(self)

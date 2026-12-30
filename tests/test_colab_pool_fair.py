@@ -586,6 +586,7 @@ class ColabFairScheduleTest(MediumTest):
         t = self.now + 2 + idle["idle_release_s"]
         session = dict(name="manual", endpoint="ep-manual", accel="L4")
         CP.handle_provider_heartbeat(self.pid, dict(_sample(t), reconciled=True, sessions=[session]), provider_id="p1", t=t)
+        CP.colab_grab_tick(self.pid, t=t)
         released = CP.get_pool_host_view(self.pid, who=self.owner, t=t)["warm_cards"][0]
         self.assertIn("空闲满", released["release_reason"])
 

@@ -104,6 +104,7 @@ class PublicTest(MediumTest):
         self.homes[name] = home
         for _ in range(2):
             self.host.send_heartbeat(sessions=[])
+            pool.colab_grab_tick(self.pid)
             cmd, = agent.provider_poll(self.pid, timeout=0)["commands"]
             pl = cmd["payload"]
             body = dict(op=cmd["op"], op_id=cmd["op_id"], generation=pl["generation"],

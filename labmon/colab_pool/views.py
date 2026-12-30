@@ -2658,6 +2658,8 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
                      "last_valid_heartbeat_at", "last_reconciled_at", "recovery_gen", "control_gen", "colab_cli"))
     provider_view = {k: pstat.get(k) for k in keys}
     if is_own:
+        provider_view["pending_ops"] = dict(inflight=len(pstat.get("inflight_ops") or ()),
+                                            outbox=AG.provider_outbox_count(pid, grab["pending_outbox"]), manual_stops=len(grab.get("manual_stops", {})))
         if pstat.get("sessions_ok"):
             provider_view["unnamed_session_count"] = unnamed_session_count(sessions, grab["warm_cards"])
         provider_view["sessions"] = []

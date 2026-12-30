@@ -311,6 +311,8 @@ def _enqueue_reset_retry(
     iid: str | None,
     draining: bool,
 ) -> None:
+    if card.get("reset_accepted_gen") and card["reset_accepted_gen"] == card.get("reset_gen"):
+        return
     pending_lease_resets.append({
         "host_id": hid, "instance_id": iid,
         "payload": {
@@ -497,7 +499,7 @@ def _inspect_pending_start_in_tx(
         check.events.append({"kind": "reconcile_hold", "host": check.pid, "project": str(card.get("project") or ""), "msg": f"Colab 池 {check.pid} 热卡 {sname} 启动超时未确认，已隔离对账防重复执行"})
         changed = True
     elif (
-        card.get("drive_stage") != "preparing"
+        card.get("drive_stage") != "preparing" and card.get("start_accepted_at") is None
         and check.pending_lease_starts is not None
         and sop is not None
         and hid
@@ -529,6 +531,7 @@ def _inspect_held_card_in_tx(
         if not decision.allowed:
             return False
         card.update(state=decision.state, reset_since=check.now)
+        card.pop("reset_accepted_gen", None)
         card.pop("hold_from", None)
         card.pop("reconcile_reason", None)
         _enqueue_reset_retry(check.pid, card, check.pending_lease_resets, hid, iid, False)
