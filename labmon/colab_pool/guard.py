@@ -453,7 +453,7 @@ def release_permit(card, grab, now, *, idle_s=None, manual=False):
     return None
 
 
-def reconcile_guard_report_in_tx(card: dict[str, Any], report: Mapping[str, Any], *, now: float) -> bool:
+def reconcile_guard_report_in_tx(card: dict[str, Any], report: Mapping[str, Any], *, now: float, slot_replay: bool = False) -> bool:
     """调用者已在写事务中核对实例、尝试、租约和代次。"""
     if card.get("state") == "releasing":
         return False
@@ -466,7 +466,10 @@ def reconcile_guard_report_in_tx(card: dict[str, Any], report: Mapping[str, Any]
         if report.get("attempt_id") == card.get("cleaned_attempt_id") and "disk_block" in fields:
             card["disk_block"] = fields["disk_block"]
         return card != before
-    if report.get("stage") in ("exited", "sync_failed", "cleaned"):
+    if slot_replay:
+        # 末槽解绑已清空计算和交付阶段。重放仍可更新整机状态，不能写回上一单的阶段。
+        fields.pop("drive_stage", None)
+    elif report.get("stage") in ("exited", "sync_failed", "cleaned"):
         fields["compute_state"] = "ended"
     failures = fields.pop("sync_fail_count", None)
     remaining = fields.pop("rescue_hard_rem_s", None)

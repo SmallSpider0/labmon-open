@@ -2595,6 +2595,10 @@ class EphemeralAgent(LabmonAgent):
         self._lease_gen: int = init_gen
         self._active_slots: Dict[str, Dict[str, Any]] = {}
         self._completed_slots: Dict[str, Dict[str, Any]] = {}
+        self._pending_slots: Dict[str, Dict[str, Any]] = {}
+        self._unsaved_slots: Dict[str, str] = {}
+        self._completion_dir = os.path.join(self._host_dir(), "completed_slots")
+        self._restore_completed_slots()
         self._slot_ops: Dict[str, tuple] = {}
         self._gpu_used = False
         self._last_lease_identity: Optional[Dict[str, Any]] = None
@@ -2694,6 +2698,69 @@ class EphemeralAgent(LabmonAgent):
     def _active_lease(self, slot):
         self._active_slots[slot["attempt_id"]] = slot
 
+    def _completion_cursor(self, name, offset):
+        try:
+            stat = os.stat(os.path.join(self._host_dir(), name + ".jsonl"))
+        except OSError:
+            return None
+        return [stat.st_dev, stat.st_ino, offset] if 0 < offset <= stat.st_size else None
+
+    def _restore_completed_slots(self):
+        """同实例重启可重发未确认槽。确认只改变文件后缀，保留本轮隔离证据。"""
+        if not self.colab_pool or not os.path.isdir(self._completion_dir):
+            return
+        for name in os.listdir(self._completion_dir):
+            aid, ext = os.path.splitext(name)
+            if ext not in (".pending", ".acked") or not _ATTEMPT_ID_RE.fullmatch(aid):
+                continue
+            with open(os.path.join(self._completion_dir, name), encoding="utf-8") as stream:
+                saved = json.load(stream)
+            slot = saved["slot"]
+            if (slot.get("instance_id"), slot.get("pool_id"), slot.get("attempt_id")) != (self.instance_id, self.colab_pool, aid):
+                continue
+            self._completed_slots[aid] = slot
+            if ext == ".pending":
+                self._pending_slots[aid] = slot
+            # 清理前已确认的尾记录不能再以撤权身份从头上报。
+            if slot["stage"] == "cleaned":
+                self._first_sync = False
+                for key, attr in (("events", "_ev_offset"), ("usage", "_usage_offset")):
+                    if saved[key] and saved[key] == self._completion_cursor(key, saved[key][2]):
+                        setattr(self, attr, max(getattr(self, attr), saved[key][2]))
+
+    def _remember_completed_slot(self, slot):
+        aid = slot["attempt_id"]
+        self._completed_slots[aid] = self._pending_slots[aid] = slot
+        self._unsaved_slots[aid] = json.dumps(dict(slot=slot, events=self._completion_cursor("events", self._ev_offset),
+                                                 usage=self._completion_cursor("usage", self._usage_offset)))
+        self._save_completed_slots()
+
+    def _save_completed_slots(self):
+        for aid, data in list(self._unsaved_slots.items()):
+            try:
+                _write_atomic(os.path.join(self._completion_dir, aid + ".pending"), data, mode=0o600)
+            except OSError as exc:
+                _log("完成槽暂存失败，保留内存重传：%s" % exc)
+                continue
+            del self._unsaved_slots[aid]
+
+    def _ack_completed_slots(self, acks):
+        if not isinstance(acks, list):
+            return
+        for ack in acks:
+            aid = ack.get("attempt_id") if isinstance(ack, dict) else None
+            slot = self._pending_slots.get(aid) if isinstance(aid, str) else None
+            if not slot or aid in self._unsaved_slots or type(ack.get("lease_gen")) is not int or any(
+                    not slot.get(k) or ack.get(k) != slot[k] for k in ("instance_id", "lease_id", "lease_gen")):
+                continue
+            path = os.path.join(self._completion_dir, aid)
+            try:
+                os.replace(path + ".pending", path + ".acked")
+            except OSError as exc:
+                _log("完成槽确认暂存失败，继续重传：%s" % exc)
+                continue
+            del self._pending_slots[aid]
+
     def _slot_report(self, slot):
         keys = ("attempt_id", "lease_id", "lease_gen", "project", "work_dir", "jobs_name",
                 "stage", "autonomous_timeout", "prev_gen", "reset_error", "start_safe")
@@ -2777,6 +2844,7 @@ class EphemeralAgent(LabmonAgent):
             meta["drive_sync"] = self._read_drive_sync_state()
         if self.colab_pool:
             with self._lease_cv:
+                self._save_completed_slots()
                 al = dict(self._active_lease or self._last_lease_identity or {})
                 meta["drive_sync"] = self._read_drive_sync_state() if self._active_lease else None
                 mnow = self._mono()
@@ -2808,7 +2876,7 @@ class EphemeralAgent(LabmonAgent):
                     pl.update(slots[0])
                     pl["warm_state"] = self._warm_state
                 pl.update(slot_protocol=1, active_slots=slots, active_attempt_ids=list(self._active_slots),
-                          completed_slots=list(self._completed_slots.values()))
+                          completed_slots=[dict(slot) for slot in self._pending_slots.values()])
                 meta["pool_lease"] = pl
         return meta
 
@@ -2913,9 +2981,9 @@ class EphemeralAgent(LabmonAgent):
                             self._warm_state = self._lease_stage = "reset_blocked"
                             slot.update(stage="reset_blocked", warm_state="reset_blocked", reset_error=str(err))
                             continue
+                        if len(self._active_slots) > 1:
+                            self._remember_completed_slot(self._slot_report(slot))
                         self._last_lease_identity = self._active_slots.pop(aid)
-                        if self._active_slots:
-                            self._completed_slots[aid] = self._slot_report(slot)
                     if len(self._active_slots) > int(aid in self._active_slots):
                         self._warm_state = "busy"
                         continue
@@ -3024,11 +3092,16 @@ class EphemeralAgent(LabmonAgent):
                             or self._warm_state != "busy" or any(slot["lease_id"] != lid or slot.get("stage", "running") != "running"
                                                                for slot in self._active_slots.values())):
                         return {"ok": False, "rc": 2, "data": {"unexecuted": True, "reason": "busy_reject"}, "error": "热卡忙或槽位身份不匹配"}
-                elif p.get("append_slot") or self._warm_state not in ("warm_idle", "start_failed") or self._lease_q:
+                elif p.get("append_slot") or aid in self._pending_slots or self._warm_state not in ("warm_idle", "start_failed") or self._lease_q:
                     return {"ok": False, "rc": 2, "data": {"unexecuted": True, "reason": "state_reject"}, "error": "当前热卡状态禁止启动"}
                 else:
                     self._slot_ops.clear()
-                    self._completed_slots.clear()
+                    for retired in self._completed_slots.keys() - self._pending_slots.keys():
+                        try:
+                            os.unlink(os.path.join(self._completion_dir, retired + ".acked"))
+                        except FileNotFoundError:
+                            pass
+                        del self._completed_slots[retired]
                     self._warm_state = "starting"
                 self._start_safe = True
                 self._active_slots[aid] = dict(lease_id=lid, attempt_id=aid, lease_gen=gen, project=proj,
@@ -3640,8 +3713,8 @@ class EphemeralAgent(LabmonAgent):
                     self._active_slots[aid].update(warm_state="reset_blocked", stage="reset_blocked" if sync_ok else "sync_failed",
                                                    reset_error=proc_err or sync_err or dir_err)
                     return
-                finished = self._active_slots.pop(aid)
-                self._completed_slots[aid] = dict(self._slot_report(dict(ident, stage="cleaned")), **finished.get("guard_report", {}))
+                self._remember_completed_slot(dict(self._slot_report(dict(ident, stage="cleaned")), **self._active_slots[aid].get("guard_report", {})))
+                self._active_slots.pop(aid)
                 self._warm_state = "busy"
                 first = self._active_lease or {}
                 self._lease_env = first.get("env") or {}
@@ -3755,21 +3828,20 @@ class EphemeralAgent(LabmonAgent):
 
     def _extra_sync_fields(self, *, status: Optional[dict] = None, probe: Optional[dict] = None) -> Dict[str, Any]:
         self._refresh_phase(status=status, probe=probe)
-        meta = self._build_ephemeral_meta()
+        with self._lease_cv:
+            meta = self._build_ephemeral_meta()
+            if status and self._completed_slots:
+                self._prune_retired_status(status, meta["pool_lease"], list(self._completed_slots.values()))
         if status is not None:
             self._initial_gpus = []
         elif self._initial_gpus:
             meta["gpus"] = self._initial_gpus
-        lease = meta.get("pool_lease") or {}
-        if status and lease.get("completed_slots"):
-            self._prune_retired_status(status, lease)
         return {"ephemeral_meta": meta}
 
     @staticmethod
-    def _prune_retired_status(status, lease):
+    def _prune_retired_status(status, lease, done):
         """worker 的作废历史、磁盘映射等可能跨轮缓存。只裁本次上传副本，增量文件仍须逐条送达。"""
         # 同项目可同时占多槽，旧快照不能把已撤权尝试当成邻槽的运行记录。
-        done = list(lease["completed_slots"])
         if not lease["active_slots"] and lease.get("stage") == "cleaned":
             done.append(lease)
         retired = {s["project"] for s in done if s.get("project")}
@@ -3846,6 +3918,8 @@ class EphemeralAgent(LabmonAgent):
     def _on_sync_response(self, resp: dict) -> None:
         with self._lease_cv:
             self._refresh_idle_policy(resp)
+            if resp.get("ok") is True:
+                self._ack_completed_slots(resp.get("completed_slot_acks"))
         if isinstance(resp, dict) and resp.get("action") == "stop":
             if not self._remote_stop.is_set():
                 _log("收到看板远程停止指令（sync），准备优雅终止并释放实例")

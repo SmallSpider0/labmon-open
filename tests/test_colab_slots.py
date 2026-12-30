@@ -2505,9 +2505,34 @@ class SlotLifecycle(_SlotFixture, MediumTest):
         self.assertEqual(ag._ev_offset, Path(worker.p.events).stat().st_size)
         self.assertEqual(ag._usage_offset, Path(worker.p.usage).stat().st_size)
         self.assertEqual(ag.sync_once(), (True, 200))
+        self.assertTrue(self.batches[-1][2])
+        self.assertEqual(self.responses[-1]["completed_slot_acks"], [dict(
+            instance_id=self.iid, lease_id=self.lid, attempt_id="second", lease_gen=reset["gen"])])
         worker.event("wait", "邻槽", project="proj-a")
         self.assertEqual(ag.sync_once(), (True, 200))
-        self.assertEqual(self.batches[-1], (1, 0, True))
+        self.assertEqual(self.batches[-1], (1, 0, False))
+
+    def test_lost_completion_response_retries_after_commit(self):
+        ag = self.connected_agent()
+        reset = self.request_second_reset()
+        self.assertEqual(ag.execute_op("pool_lease_reset", reset)["data"]["stage"], "cleaned")
+        send = ag.http.request
+
+        def lose_response(*args, **kwargs):
+            self.assertEqual(send(*args, **kwargs)[0], 200)
+            return 503, {}
+
+        with patch.object(ag.http, "request", lose_response):
+            self.assertEqual(ag.sync_once(), (False, 503))
+        self.assertEqual(leases.slot_projects(self.pid, self.hid, self.iid), {"proj-a"})
+        self.assertEqual(ag.sync_once(), (True, 200))
+        self.assertEqual(self.responses[-1]["completed_slot_acks"], self.responses[-2]["completed_slot_acks"])
+        self.assertFalse(ag._build_ephemeral_meta()["pool_lease"]["completed_slots"])
+        self.assertEqual(ag.execute_op("pool_lease_reset", reset)["data"]["stage"], "cleaned")
+        self.assertIn("second", ag._completed_slots)
+        status = dict(voided=[dict(project="proj-b")], running=[dict(project="proj-a", attempt_id="second")])
+        ag._extra_sync_fields(status=status)
+        self.assertEqual(status, dict(voided=[], running=[]))
 
     def test_shared_slot_drains_before_revocation(self):
         ag = self.connected_agent()
@@ -2830,6 +2855,70 @@ class AgentSlots(LargeTest):
         ack = self.ag.execute_op("pool_lease_reset", dict(self.common, attempt_id=aid, gen=gen))
         self.assertTrue(ack["ok"], ack)
         self.assertEqual(ack["data"]["stage"], "cleaned", ack)
+
+    def test_partial_out_of_order_ack_survives_restart_and_new_lease(self):
+        self.start()
+        self.launch_task("c", 3, append=True)
+        self.ag._worker_running = lambda: False
+        for key in ("events", "usage"):
+            write_atomic(self.hdir/(key+".jsonl"), "{}\n")
+        self.ag._ev_offset = self.ag._usage_offset = 3
+        self.stop_slot("b", 4)
+        earlier = self.ag._build_ephemeral_meta()["pool_lease"]["completed_slots"][0]
+        self.stop_slot("c", 5)
+        later = self.ag._build_ephemeral_meta()["pool_lease"]["completed_slots"][1]
+
+        def pending(ag):
+            return {s["attempt_id"] for s in ag._build_ephemeral_meta()["pool_lease"]["completed_slots"]}
+
+        self.ag._on_sync_response(dict(ok=True))
+        self.ag._on_sync_response(dict(ok=False, completed_slot_acks=[earlier]))
+        self.assertEqual(pending(self.ag), {"b", "c"})
+        partial = [later, later, dict(earlier, instance_id="other"), dict(earlier, lease_id="other"),
+                   dict(earlier, lease_gen=5), dict(earlier, lease_gen=4.0)]
+        self.ag._on_sync_response(dict(ok=True, completed_slot_acks=partial))
+        self.assertEqual(pending(self.ag), {"b"})
+        self.assertEqual(set(self.ag._completed_slots), {"b", "c"})
+        self.stop_slot("a", 6)
+        self.ag._worker_running = lambda: True
+        self.launch_task("d", 7)
+        self.assertEqual(pending(self.ag), {"b"})
+        self.ag.stop()
+        write_atomic(self.hdir/"usage.jsonl", "{}\n{}\n")
+        restored, _ = warm.TestEphemeralAgentWarmReuse._mk_agent(self, str(self.root), settle=False)
+        self.addCleanup(restored.stop)
+        self.assertEqual((restored._ev_offset, restored._usage_offset), (3, 0))
+        self.assertEqual(pending(restored), {"b"})
+        restored._on_sync_response(dict(ok=True, completed_slot_acks=[later]))
+        self.assertEqual(pending(restored), {"b"})
+        restored._on_sync_response(dict(ok=True, completed_slot_acks=[earlier]))
+        self.assertFalse(pending(restored))
+
+    def test_completion_retries_local_write_and_ack_rename(self):
+        self.start()
+        self.ag._worker_running = lambda: False
+        write = labmon_agent._write_atomic
+
+        def fail_pending(path, *args, **kwargs):
+            if str(path).endswith(".pending"):
+                raise OSError("暂时写入失败")
+            write(path, *args, **kwargs)
+
+        with patch.object(labmon_agent, "_write_atomic", side_effect=fail_pending):
+            self.stop_slot("b", 3)
+        pending = self.ag._build_ephemeral_meta()["pool_lease"]["completed_slots"]
+        self.assertEqual([s["attempt_id"] for s in pending], ["b"])
+        ack = dict(ok=True, completed_slot_acks=pending)
+        with patch.object(os, "replace", side_effect=OSError("暂时无法改名")):
+            self.ag._on_sync_response(ack)
+        self.assertEqual(self.ag._build_ephemeral_meta()["pool_lease"]["completed_slots"], pending)
+        self.ag._on_sync_response(ack)
+        self.assertFalse(self.ag._build_ephemeral_meta()["pool_lease"]["completed_slots"])
+        self.ag.stop()
+        restored, _ = warm.TestEphemeralAgentWarmReuse._mk_agent(self, str(self.root), settle=False)
+        self.addCleanup(restored.stop)
+        self.assertFalse(restored._build_ephemeral_meta()["pool_lease"]["completed_slots"])
+        self.assertEqual(restored._slot_ack_state("b")["stage"], "cleaned")
 
     def launch_task(self, aid, gen, *, owner="alice", project="demo", append=False, cmd="echo ok"):
         ack = self.ag.execute_op("pool_lease_start", dict(self.common, attempt_id=aid, gen=gen,
