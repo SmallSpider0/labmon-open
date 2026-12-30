@@ -1544,6 +1544,10 @@ def per_host_wait(limit, running_n):
     return "本机这条清单已跑满 %d/%d 行，等本机任务收尾。其他主机仍可接单。" % (running_n, limit)
 
 
+def gang_quota_conflict(limit, count):
+    return "同机同清单要齐启 %d 行，超过 per_host=%d" % (count, limit) if per_host_full(limit, count - 1) else None
+
+
 def parse_job_lines(text):
     """解析清单正文中所有有效任务行（唯一实现，#725）：跳过空行、# 注释行与没有 | 的行。
     返回 [(行下标, 任务名, 原始命令含行尾提示, 原始整行), ...]，供 parse_jobs 与 worker.ops 共用。"""
@@ -2250,24 +2254,20 @@ def idle_gpu_cards(S, allowed=None, *, min_cards=1):
     gs = [c for c in (S.get("cards") or ()) if isinstance(c, dict) and c.get("backend") != "mps" and c.get("i") is not None]
     if len(gs) < min_cards:
         return []
-    busy_u = set(S.get("owner") or ()) | set(S.get("unacct") or ()) | set(S.get("unacct_info") or ()) | ext_busy_cards(S)
+    busy_u: "set[str | None]" = set(S.get("owner") or ()) | set(S.get("unacct") or ()) | set(S.get("unacct_info") or ()) | ext_busy_cards(S)
     for y in S.get("jobs") or ():
-        if not isinstance(y, dict):
-            continue
-        if y["hold"] if "hold" in y else is_hold(y.get("name")):
+        if not isinstance(y, dict) or (y["hold"] if "hold" in y else is_hold(y.get("name"))):
             continue
         if y.get("excl") == "host":
             return []
         busy_u.update(y.get("gpus") or ())
-    for h in (S.get("holds") or {}).values():
-        hc = h.get("cards") or ()
-        if "*" in hc:
+    for h in (*(S.get("holds") or {}).values(), *(S.get("gholds") or {}).values()):
+        job = h.get("job") or {}
+        if h.get("excl") == "host" or job.get("excl") == "host":
             return []
-        busy_u.update(hc)
-    for h in (S.get("gholds") or {}).values():
-        for c in (h.get("cards") or ()):
-            if isinstance(c, dict) and c.get("uuid"):
-                busy_u.add(c["uuid"])
+        busy_u.update(job.get("gpus") or (), (c.get("uuid") if isinstance(c, dict) else c for c in h.get("cards") or ()))
+    if "*" in busy_u:
+        return []
     return sorted(int(c["i"]) for c in gs if c.get("uuid") not in busy_u and (allowed is None or int(c["i"]) in allowed))
 
 

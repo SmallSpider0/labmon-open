@@ -7,6 +7,8 @@ from . import common as _C
 from . import pure as _P
 from . import plan_view as _PV
 from . import queue as _Q
+from . import runtime as _RT
+
 
 def gang_file(host):
     """主机 host 的 gang.json（成组成员此刻怎样，Worker.gang_publish 写）；读不到、写到一半的为 None。"""
@@ -27,6 +29,20 @@ def gang_bad(ms):
             else "凑不齐：要 %d 个，只见到 %d 个（%s）" % (n, len(ms), names) if len(ms) < n
             else "多了：要 %d 个，见到 %d 个（%s）；同一个组名同时只能有这么多行没跑完，几组就写几个组名" % (n, len(ms), names) if len(ms) > n
             else None)
+
+
+def _gang_conflict(local):
+    """整机互斥看本机全组，单机并发和限时池试跑按清单计算。"""
+    if len(local) > 1 and any(m["excl"] == "host" for m in local):
+        return "整机独占不能与同机其他成员一起开跑"
+    counts = collections.Counter(m["list_id"] for m in local)
+    active = collections.defaultdict(set)
+    for m in local:
+        lane = m["list_id"]
+        if (why := _P.gang_quota_conflict(m["per_host"], counts[lane])):
+            return why
+        if _RT.canary_block(m["canary"], active[lane], reserve=True):
+            return "%s 尚无合规成功记录，限时池只允许同基础名的一行先试跑" % m["canary"]
 
 
 def gang_cur(recs, k):
@@ -452,9 +468,13 @@ class DepsMixin(_C.WorkerHomeMixin):
                         any_only = [[p, x] for p, x, a in d if a and (p, x) not in hard_set]
                         if any_only:
                             ln.setdefault("deps_any", {})[n] = any_only
-                if h.get("gang") and not _C.is_hold(n):
+                if h.get("gang") and not q.get("shared") and not _C.is_hold(n):
                     ln["gang"][n] = [h["gang"], h.get("gn")]
-                    gl.setdefault((q["project"], n), {"key": _Q.run_key(q, n), "lane": q["key"], "gang": h["gang"], "n": h.get("gn"), "root": q["root"], "queue": q["jobs"]})
+                    job = dict(name=n, project=q["project"])
+                    limit = _P.run_limits(getattr(self, "_job_pol", {}), job, q)["pool_max_job_min"]
+                    gl.setdefault((q["project"], n), {"key": _Q.run_key(q, n), "lane": q["key"], "gang": h["gang"], "n": h.get("gn"),
+                                  "per_host": q.get("per_host"), "excl": h.get("excl"), "list_id": _P.list_key(q["root"], q["jobs"]),
+                                  "canary": _RT.canary_key(job, limit, h.get("known_short"))})
             if ln["jobs"]:
                 todo.append(ln)
         extra = [j for j in self.running.values() if _C.lane_key(j) not in seen] + [r for r in reqs if r["kind"] == "slot" and r["key"] not in self.running]
@@ -1053,9 +1073,11 @@ class DepsMixin(_C.WorkerHomeMixin):
                     ctx["why"].append(why)
                 elif ctx["at"] is not None:
                     ctx["at"] = max(ctx["at"], v["when"])
-            if ctx["bad"]:                        # 人数对不上：谁也不留、推演里同组的都不排
+            local = {k: self.gang_local[k] for k, v in mem[gk].items() if v["host"] is None and k in self.gang_local}
+            ctx["conflict"] = _gang_conflict(local.values())
+            if ctx["bad"] or ctx["conflict"]:
                 ctx["at"], ctx["now"] = None, False
-            loc = {(self.gang_local[k]["key"], k[1]) for k, v in mem[gk].items() if v["host"] is None and k in self.gang_local}
+            loc = {(m["key"], k[1]) for k, m in local.items()}
             self.gsim[gk] = {"at": ctx["at"], "local": {x: self.gang_eta.get(x) for x in loc}}
         self.gang_miss = {gk: t for gk, t in self.gang_miss.items() if gk in self.gctx}
         self.gang_watch(now)
@@ -1133,6 +1155,8 @@ class DepsMixin(_C.WorkerHomeMixin):
             return "missing", "成组 %s 没写人数：写成 gang=%s:人数（几个成员一起开跑）后下一轮生效" % (g, g)
         ctx = self.gctx.get(gk) or {"mem": {}, "why": [], "bad": "凑不齐：还没认出同组的成员"}
         ms, bad = ctx["mem"], ctx["bad"]
+        if ctx.get("conflict"):
+            return "cycle", "成组 %s 冲突：%s" % (g, ctx["conflict"])
         if bad:
             if self.local_home():
                 loc_n = sum(1 for v in ms.values() if v.get("host") is None)
@@ -1188,6 +1212,7 @@ class DepsMixin(_C.WorkerHomeMixin):
             if (not loc or not ctx["now"] or len(loc) != sum(v["host"] is None for v in ctx["mem"].values())
                     or any(h is None or h["name"] != r["name"] for h, r in zip(hs, loc))):
                 continue
+            started = []
             for idx, (r, h) in enumerate(zip(loc, hs)):
                 del self.gang_hold[r["key"]]
                 # 同伴 [主机, 任务, 它最近一次结束的时刻（gang_last：那之后的结束才算这一次的，gang_peer、gang_when 认同一次用）]
@@ -1196,18 +1221,32 @@ class DepsMixin(_C.WorkerHomeMixin):
                 got = self.launch(r, h["cards"])
                 if got is None:
                     done.add(r["key"])
-                    # launch 返回 None 但未进入 running：启动阶段遇 OSError 已记 .failed 与 gang_end("fail")，
-                    # 立即阻断并经 fail_unstarted 记失败同组剩余本机成员，绝不继续放行已失败组的其余成员（#508）。
                     rk = _Q.run_key(r["q"], r["name"]) if r["kind"] == "queue" else r["key"]
-                    if rk not in self.running:
-                        for rem in loc[idx + 1:]:
-                            self.gang_hold.pop(rem["key"], None)
-                            if rem["kind"] == "queue":
-                                self.fail_unstarted(rem["q"], rem, "同组的 %s 启动失败了" % r["name"], now=now)
-                            done.add(rem["key"])
-                        break
+                    if rk in self.running:
+                        started.append(self.running[rk])
+                        continue
+                    # 启动异常已记失败，剩余成员一起记失败。复核跳过或拒绝只重排。
+                    why = "同组的 %s 启动失败了" % r["name"]
                 else:
-                    self.wlog("成组 %s：%s 没放成（%s）" % (gk[1], r["name"], got[0]))
+                    if got is _C.SKIP:
+                        reason = "启动条件已变化"
+                    else:
+                        reason = got[0] if isinstance(got, tuple) else got
+                    why = "成组 %s 的 %s 未放行：%s，整组重排" % (gk[1], r["name"], reason)
+                    self.wlog(why)
+                    retry = {m["key"] for m in loc[idx:]}
+                    for w in waiting:
+                        if w["key"] in retry:
+                            w.update(why=why, code=None)
+                for j in started:
+                    self.gang_stop(j, "fail" if got is None else "stop", why)
+                for rem in loc[idx + 1:]:
+                    self.gang_hold.pop(rem["key"], None)
+                    if got is None:
+                        if rem["kind"] == "queue":
+                            self.fail_unstarted(rem["q"], rem, why, now=now)
+                        done.add(rem["key"])
+                break
         waiting[:] = [w for w in waiting if w["key"] not in done]
 
     def gang_watch(self, now):
@@ -1278,7 +1317,8 @@ class DepsMixin(_C.WorkerHomeMixin):
             if h and h["name"] == k[1]:
                 e.update(state="ready", t=round(h["t"]))
             else:
-                eta = self.gang_eta.get((m["key"], k[1]))
+                conflict = self.gctx.get((k[0], m["gang"]), {}).get("conflict")
+                eta = None if conflict else self.gang_eta.get((m["key"], k[1]))
                 e.update(state="wait", eta=eta and round(eta), why=w["why"] if w and w.get("name") in (k[1], None) else None)
             out.append(e)
         return out + [e for e in self.gang_ends if now - e["t1"] < _C.GANG_KEEP_S]

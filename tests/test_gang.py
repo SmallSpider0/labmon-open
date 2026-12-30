@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import Hosts, gate, load_worker, release, run_with_timeout  # noqa: E402
+from fixtures import Hosts, gate, load_worker, release, run_with_timeout, usage_row  # noqa: E402
 from tests.sizes import LargeTest, SmallTest  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
 
@@ -52,6 +52,27 @@ class GangPureTest(SmallTest):
     def job(self, name, project="p", **kw):
         return dict({"key": name, "project": project, "name": name, "ngpu": 1, "vram": 10.0, "src": "提示值", "ram": 1.0, "ram_src": "提示值", "excl": None,
                      "tag": None, "cpus": 1, "cpu_src": "缺省 1 核", "dur": 10.0, "hold": False, "cards": 0.25, "allowed": None, "gang": None}, **kw)
+
+    def test_idle_cards_follow_gang_scope(self):
+        cards = [dict(self.card(0), i=i, uuid=f"GPU-{i}") for i in range(4)]
+        for ngpu, excl, idle in ((0, "host", []), (1, "host", []), (2, None, [2, 3])):
+            s = self.snap(cards, gangs={("p", "g"): {"at": self.NOW, "local": {}}})
+            self.assertEqual(self.m.idle_gpu_cards(s), list(range(4)))
+            self.m.place(self.job("job_x", ngpu=ngpu, excl=excl, gang="g"), s, self.NOW)
+            self.assertEqual(s["code"], "gang_hold")
+            self.assertEqual(self.m.idle_gpu_cards(s), idle)
+
+    def test_quota_counts_only_other_members_of_same_list(self):
+        s = self.snap([], gangs={("p", "g"): {"at": self.NOW, "local": {}}})
+        x = self.job("job_x", ngpu=0, gang="g", lane="lane_a", list_id="list_a", per_host=1)
+        y = dict(x, name="job_y", key="job_y", lane="lane_b")
+        for _ in range(2):
+            self.m.place(x, s, self.NOW)
+            self.assertEqual(s["code"], "gang_hold")
+        self.assertEqual(self.m.place(y, s, self.NOW)[::2], (None, False))
+        self.assertEqual((s["code"], list(s["gholds"])), ("per_host", ["job_x"]))
+        self.m.place(dict(y, list_id="list_b"), s, self.NOW)
+        self.assertEqual(s["code"], "gang_hold")
 
     def test_hold_and_backfill(self):
         # a1 放得下、同组别的主机上的成员预计 30 分钟后才能放行：a1 留下卡（不开跑），原因写明；之后 10 分钟（×1.2）跑得完的 s 照样用这份资源（回填），
@@ -110,6 +131,16 @@ class GangPureTest(SmallTest):
     def spec(self, name, vram, dur, **kw):
         return dict({"name": name, "ngpu": 1, "vram": vram, "src": "提示值", "ram": 1.0, "ram_src": "提示值", "excl": None, "tag": None, "dur": dur, "hold": False,
                      "cpus": 1, "cpu_src": "缺省 1 核", "cards": vram / 40, "gang": None}, **kw)
+
+    def test_simulate_gang_respects_host_quota(self):
+        names = ("job_x", "job_y")
+        jobs = [self.spec(n, 0, 5, ngpu=0, gang="g") for n in names]
+        q = dict(self.q("lane_a", jobs), par=2)
+        local = {(self.m.run_key(q, name), name): self.NOW for name in names}
+        for limit in (1, 2):
+            gangs = {("p", "g"): dict(at=self.NOW, local=local)}
+            out, _ = self.m.simulate(self.NOW, self.snap([]), [dict(q, per_host=limit)], set(), gangs=gangs)
+            self.assertEqual({j["name"]: j["t0"] for j in out}, {} if limit == 1 else dict.fromkeys(names, self.NOW))
 
     def test_simulate_together(self):
         # 卡上 r 还要跑 60 分钟、占 30 GiB：a1（5 GiB）此刻放得下、b1（20 GiB）要等 r 跑完；同组的 a1 留着资源等 b1，两个都在 60 分钟时开跑。
@@ -238,6 +269,85 @@ class GangHostsTest(LargeTest):
         st = json.loads(Path(self.o.p.status).read_text())["running"][0]
         self.assertEqual((st["gang"], st["gn"], st["gang_with"], st["gang_stop"]), ("ddp", 2, [["t", "A", 0]], None))
         return a, b
+
+    def test_parallel_gang_limit_and_window(self):
+        for limit in (1, 2):
+            lines = [f"# labmon: par=2 per_host={limit}"] + [
+                f"{n}|{gate(self.d, n)} # gpus=0 gang=g:2" for n in ("job_x", "job_y")]
+            q, = self.hosts.queues({"lane_a": lines}, "proj_a")
+            problem = self.m.ops.check_cycle("\n".join(lines), "proj_a")
+            self.tick(self.t, [q], True)
+            self.assertFalse(self.t.gang_hold)
+            if limit == 1:
+                self.assertIn("per_host=1", problem or "")
+                self.assertIn("per_host=1", self.waiting(self.t)["job_x"][1])
+                self.assertFalse(self.t.running)
+            else:
+                self.assertIsNone(problem)
+                self.assertEqual({j["name"] for j in self.t.running.values()}, {"job_x", "job_y"})
+                for job in self.t.running.values():
+                    release(self.d, job["name"])
+                    self.ended(self.t, job)
+                self.tick(self.t, [q])
+
+    def test_canary_and_host_gang_conflicts(self):
+        for i, (other, history, exempt, mode, conflict) in enumerate((
+                ("job_s1", False, False, "", "试跑"), ("job_s1", True, False, "", None),
+                ("other_s1", False, False, "", None), ("job_s1", False, True, "", None),
+                ("other_s1", False, False, "excl=host", "整机独占"))):
+            with self.subTest(i=i):
+                project = f"proj_{i}"
+                w = self.hosts.worker(f"node{i}")
+                now = self.hosts.now()
+                pol = dict(max_job_min=10, job_limit_until=now + 300, job_limit_exempt_projects=[project] if exempt else [])
+                pol["job_limit_revision"] = self.m.pure.limit_revision(pol)
+                self.hosts.sched(w.host, pol)
+                if history:
+                    self.hosts.usage(w.host, [usage_row("job_s2", project, now - 300, now - 60)])
+                qs = self.hosts.queues({project: ["# labmon: par=2", f"job_s0|true # gpus=0 gang=g:2 est_min=5 {mode}",
+                                                   f"{other}|true # gpus=0 gang=g:2 est_min=5"]}, project)
+                with mock.patch.object(w, "launch", wraps=w.launch) as launch:
+                    self.tick(w, qs, True)
+                if conflict:
+                    self.assertIn(conflict, self.waiting(w)["job_s0"][1])
+                    self.assertIn(conflict, self.waiting(w)[other][1])
+                    self.assertIsNone(w.gsim[project, "g"]["at"])
+                    self.assertTrue(all(m["eta"] is None for m in w.gang_recs(now)))
+                    launch.assert_not_called()
+                else:
+                    self.assertEqual({j["name"] for j in w.running.values()}, {"job_s0", other}, self.waiting(w))
+                    for job in w.running.values():
+                        self.ended(w, job)
+                    self.tick(w, qs)
+                self.assertFalse(w.gang_hold)
+
+    def test_gang_stops_on_second_skip_refusal_or_failure(self):
+        w = self.hosts.worker("nodeA")
+        for result in (self.m.SKIP, ("清单已暂停", False), "清单已变化", None):
+            with self.subTest(result=result):
+                q = dict(par=3, key="lane_a")
+                reqs = [self.m.new_req("queue", self.m.run_key(q, n), "proj_a", n, q=q, gang="g", gn=3, ngpu=0)
+                        for n in ("job_x", "job_y", "job_z")]
+                w.gctx = {("proj_a", "g"): dict(now=True, mem={("proj_a", r["name"]): dict(host=None) for r in reqs})}
+                w.gang_hold = {r["key"]: dict(name=r["name"], cards=[]) for r in reqs}
+                waiting = [dict(r, why="已留好资源") for r in reqs]
+                w.running = {}
+
+                def launch(r, cards):
+                    if r is reqs[0]:
+                        w.running[r["key"]] = r
+                        return None
+                    return result
+
+                with mock.patch.object(w, "launch", side_effect=launch) as start, mock.patch.object(w, "fail_unstarted") as fail, \
+                        mock.patch.object(w, "gang_stop") as stop:
+                    w.gang_commit(reqs, waiting, self.hosts.now())
+                self.assertEqual(start.call_count, 2)
+                self.assertFalse(w.gang_hold)
+                stop.assert_called_once_with(reqs[0], "fail" if result is None else "stop", mock.ANY)
+                self.assertEqual(fail.call_count, int(result is None))
+                self.assertTrue(all("已留好资源" not in r["why"] for r in waiting))
+                w.running.clear()
 
     def test_start_together_and_fail_together(self):
         # 一起开跑；A 失败（退出码 3）：o 见 A 失败，按登记的停法（term）停 B，两边都记失败（.failed、用量行不算重排），事件写明

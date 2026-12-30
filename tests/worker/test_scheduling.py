@@ -643,7 +643,8 @@ class PlaceTest(SmallTest):
     def test_exclusive_gpu_blocked_is_resource_wait(self):
         # 卡都被在跑的独占任务（或别人留着）占着：算卡在资源上（等满 wait_cap 成屏障），推演也一样
         S = self.snap([self.card(0)], [self.ran("x", ["GPU-a"], excl="gpu", t1=None)])
-        self.assertEqual(self.both(self.job("e", excl="gpu"), S)[1:], ("独占：没有可用的卡", True))
+        self.assertEqual(self.both(self.job("e", excl="gpu"), S)[1:], ("独占：等卡 0 腾空（还在跑：x）", True))
+        self.assertEqual(S["holds"]["e"], {"cards": ["GPU-a"], "until": None})
         self.assertEqual(self.both(self.job("n"), S)[1:], ("没有可用显存够 10 GiB 的卡（提示值，另留 1 GiB）；有卡留给独占任务", True))
 
     def test_exclusive_host(self):
@@ -2506,6 +2507,95 @@ class ExclHoldBarrierTest(SmallTest):
             S["jobs"].append(self.m.acct_job(r, cs, self.NOW, self.NOW + (r["dur"] or 30) * 60, S["cpu_cap"], S["ngpus"]))
             return None
         return _pl
+
+    def test_joint_four_cards_drain_alternating_pairs(self):
+        m, now = self.m, self.NOW
+        short, long = self._snap(2), self._snap(4)
+        short["pol"] = dict(m.POLICY, max_job_min=10)
+        long["pol"] = dict(m.POLICY, max_job_min=180)
+        x = self._req("job_x", "proj_a", 1680, ngpu=4, dur=60, admit_min=60)
+        y = self._req("job_y", "proj_b", 1, ngpu=2, dur=5, admit_min=5)
+        self.assertIsNone(m.host_ready_wait(short, x, now))
+        cards = long["cards"]
+        ids = [c["uuid"] for c in cards]
+        runs = [m.acct_job(dict(y, name=f"job_{i}"), pair, now + start, now + end, 16, 4)
+                for i, (pair, start, end) in enumerate(((cards[:2], -30, 60), (cards[2:], 30, 120), (cards[:2], 90, 180)))]
+        for step, active in enumerate(((0,), (0, 1), (1,), (1, 2), (2,))):
+            with self.subTest(step=step):
+                self.NOW = now + 30 * step
+                long["jobs"] = [runs[i] for i in active]
+                release = max(j["t1"] for j in long["jobs"])
+                self.assertEqual(m.host_ready_wait(long, x, self.NOW), (0, release - self.NOW))
+                self.assertIsNone(m.host_ready_wait(long, x, self.NOW, immediate=True))
+                launched = []
+                due = self.NOW - x["since"] >= long["pol"]["cap"]
+                out = m.admit([x, y] if due else [x], set(), long["pol"], {"proj_b": 2}, self.NOW, self._place_fn(long, launched),
+                              lambda r: release, holds=long["holds"])
+                self.assertEqual((long["code"], launched), ("xgpu_wait", []))
+                self.assertEqual(bool(out[0][2].get("barrier")), step == 4)
+                if step == 4:
+                    self.assertEqual(out[1][2]["behind"], ["proj_a", "job_x"])
+                self.assertCountEqual(long["holds"]["job_x"]["cards"], ids)
+                self.assertEqual(long["holds"]["job_x"]["until"], release)
+        long["jobs"] = []
+        self.assertEqual([c["uuid"] for c in m.place(x, long, release)[0]], ids)
+        self.assertFalse(long["holds"])
+
+    def test_local_drain_does_not_admit_or_reserve_external_cards(self):
+        s = self._snap(4)
+        x = self._req("job_x", "proj_a", 1800, ngpu=4)
+        for i, mode in enumerate(("gpu", None)):
+            y = self._req(f"job_{i}", "proj_b", 1, excl=mode)
+            s["jobs"].append(self.m.acct_job(y, [s["cards"][i]], self.NOW, self.NOW + 60, 16))
+        for constrained in (x, dict(x, cpus=16), dict(x, ram=112)):
+            self.assertTrue(self.m.place(constrained, s, self.NOW)[2])
+            self.assertEqual(s["code"], "xgpu_wait")
+            self.assertEqual(len(s["holds"]["job_x"]["cards"]), 4)
+        for mode in ("gpu", None):
+            self.assertIsNone(self.m.place(dict(y, allowed=[0], dur=0.1, excl=mode), dict(s, holds={}), self.NOW)[0])
+        for key in ("owner", "unacct", "ext_theirs"):
+            blocked = dict(s, **{key: {"GPU-0"}})
+            self.assertFalse(self.m.place(dict(x, cpus=16), blocked, self.NOW)[2])
+            self.assertNotIn("job_x", s["holds"])
+        s["jobs"] = [dict(s["jobs"][0], gpus=[], vram={}, ngpu=0, excl=None)]
+        self.assertEqual(self.m.place(dict(x, cpus=16), s, self.NOW)[::2], (None, True))
+        self.assertEqual(s["code"], "cpu")
+
+    def test_no_gpu_or_unverified_never_blocks_cpu(self):
+        for n, allowed, stale, code in ((0, None, False, "no_gpu"), (2, [], False, "nofit_gpu_count"),
+                                        (1, None, False, "nofit_gpu_count"), (2, None, True, "gpu_blocked")):
+            for share in (False, True):
+                with self.subTest(n=n, allowed=allowed, stale=stale, share=share):
+                    s = self._snap(n, gpu_blocked=stale)
+                    x = self._req("job_x", "proj_a", 1800, ngpu=2, allowed=allowed, share_gpu=share)
+                    y = self._req("job_y", "proj_b", 1, ngpu=0)
+                    self.assertEqual(self.m.place(x, s, self.NOW)[::2], (None, False))
+                    self.assertEqual(s["code"], code)
+                    ran = []
+                    out = self.m.admit([x, y], set(), self.m.POLICY, {"proj_b": 2}, self.NOW, self._place_fn(s, ran))
+                    self.assertFalse(out[0][2].get("barrier"))
+                    self.assertEqual((ran, s["holds"]), ([("job_y", [])], {}))
+
+    def test_host_cpu_keeps_static_reserve_only(self):
+        m = self.m
+        x = self._req("job_x", "proj_a", 2000, ngpu=0, cpus=6, excl="host")
+        for tick in range(3):
+            self.NOW += 60
+            s = self._snap(1, cpu_room=8, cpu_cap=8)
+            y = self._req(f"job_{tick}", "proj_b", 1, cpus=4)
+            s["gpu_cpu_dyn"] = m.gpu_dyn_reserve(s, [y], self.NOW)
+            self.assertEqual(s["gpu_cpu_dyn"], 4)
+            self.assertEqual(m.cpu_free_for(x, s), (6, 2))
+            self.assertEqual(m.cpu_free_for(dict(x, ngpu=1), s), (8, 0))
+            normal = dict(x, excl=None)
+            self.assertEqual(m.cpu_free_for(normal, s), (4, 4))
+            self.assertEqual(m.place(normal, s, self.NOW)[::2], (None, False))
+            ran = []
+            m.admit([x, y], set(), m.POLICY, {"proj_b": 2}, self.NOW, self._place_fn(s, ran))
+            self.assertEqual(ran, [("job_x", [])])
+            s["jobs"] = [m.acct_job(y, s["cards"], self.NOW, self.NOW + 60, 8)]
+            self.assertTrue(m.place(x, s, self.NOW)[2])
+            self.assertEqual(s["holds"]["job_x"]["cards"], ["*"])
 
     def test_cap_barrier_releases_lower_excl_hold(self):
         """1799s 仍尊重旧预约，1800s 达 cap 无需 starve 即协调破环（含 until=None/过期），no_hold 不撤销。"""

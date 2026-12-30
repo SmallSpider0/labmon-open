@@ -2601,6 +2601,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         # 等不来的（DEAD_DEPS）不让截止、drain、pause 等单机暂缓遮住，按依赖报（进车道 bad，并行窗口停摆与任务 blocked 才判得准，#870）
         if r["held"]:
             r["dep"] = self.dep_block(r, now)
+            if code == _P.CANARY_WAIT and r.get("gang"):
+                r["dep"] = r["dep"] or self.gang_block(r, now)
             if r["dep"] and r["dep"][0] in _P.DEAD_DEPS:
                 r["held"] = None
             else:
@@ -3181,13 +3183,11 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     if self.adopt(q, c) is False:
                         pending_adopt = True
             run = self.lane(q["key"])
-            if not run:
-                lock = _C.read_pid(os.path.join(q["state"], "lock"))
-                if _C.alive(lock, ("gpu_queue",)):
-                    self.reg_idle.pop(q["key"], None)
-                    self.sleep_marks.pop(q["key"], None)
-                    waiting.append({"key": q["key"], "q": q, "name": None, "why": "旧 gpu_queue.sh（PID %d）还在跑这条队列" % lock})
-                    continue
+            if not run and _C.alive(lock := _C.read_pid(os.path.join(q["state"], "lock")), ("gpu_queue",)):
+                self.reg_idle.pop(q["key"], None)
+                self.sleep_marks.pop(q["key"], None)
+                waiting.append({"key": q["key"], "q": q, "name": None, "why": "旧 gpu_queue.sh（PID %d）还在跑这条队列" % lock})
+                continue
             if os.path.exists(os.path.join(q["state"], "paused")):
                 self.reg_idle.pop(q["key"], None)
                 self.sleep_marks.pop(q["key"], None)
@@ -3291,8 +3291,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     _Q.confirm_claim(q, j["name"], self.host, j["attempt"], j["pid"])
                 except OSError:
                     pass
-        others = []
-        pending_settle = False
+        others, pending_settle = [], False
         for c in cur:
             if any(_Q.is_claim(c, j["name"], j["pid"], self.host, j.get("attempt")) for j in lane):
                 continue
@@ -3315,6 +3314,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if q.get("joint") and pending_settle:
             return None, []
         _CR.consume_started(self, q, rows, others)
+        if windows is None:  # 独立选窗只撤同伴认领行的预约，tick 在 gpu_state 统一清理。
+            for c in others:
+                if c[3] != self.host:
+                    _S.release_excl_hold(self.excl_hold, _Q.run_key(q, c[0]))
         run = self.lane(q["key"])
         if q.get("drain"):                        # 认领来源已撤（#671）：手上在跑的照常核对、收尾，不再认领新行
             if not run:
@@ -3322,6 +3325,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             return None, []
         if os.path.exists(os.path.join(q["state"], "paused")):
             return (None if run else {"key": q["key"], "q": q, "name": None, "why": "已暂停（状态目录有 paused）"}), []
+        if (bad := _Q.pool_refuse(rows=rows)):
+            return dict(key=q["key"], q=q, name=None, why=bad), []
         if q.get("per_host"):
             # 启动认领可能尚未出现在同伴快照中，复用本轮已读的 current。
             counts = q["_claimed_by"] = {}
@@ -3481,8 +3486,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         gpus = self.refresh_gpus() if self.info.get("gpus") and any(r["ngpu"] > 0 or r["excl"] for r in reqs) else []
         apps = self.gpu_now() if self.gpu_sample_ok() and any(r["excl"] for r in reqs) else []
         live = [r for r in reqs if not r["held"] and not r.get("dep")]
-        excl = {r["key"] for r in live if r["excl"] and not r.get("no_hold") and not r.get("skip_reservation")}
-        self.excl_hold = {k: v for k, v in self.excl_hold.items() if k in excl or (v.get("crash") and v["until"] > now)}
+        self.excl_hold = _S.live_excl_holds(self.excl_hold, live, now)
         self._prune_gang_holds(live)
         return gpus, apps
 

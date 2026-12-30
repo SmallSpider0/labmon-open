@@ -382,8 +382,14 @@ def check_cycle(text, project, done=(), failed=(), running=()):
                 pos[v] = len(stack)
                 stack.append((v, iter(adj[v])))
     if groups and par > 1:
+        try:
+            limit = _P.list_per_host(text)
+        except ValueError as exc:
+            return str(exc)
         mates = {}
         for members in groups.values():
+            if (conflict := _P.gang_quota_conflict(limit, len(members))):
+                return conflict
             keys = {(project, n) for n in members}
             mates.update(dict.fromkeys(keys, keys))
         lanes = [(project, order, deps_map, par)]

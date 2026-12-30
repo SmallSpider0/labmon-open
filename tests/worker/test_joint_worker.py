@@ -172,6 +172,16 @@ class JointWorkerTest(JointWorkers, LargeTest):
         self.assertTrue(self.m.confirm_claim(self.q, "one", cur[3], 1, 123))
         self.assertFalse(self.m.confirm_claim(self.q, "one", self.c.host, 1, 456))
 
+    def test_peer_claim_releases_only_departed_reservation(self):
+        self.register("one|true # excl=gpu", "two|true # excl=gpu", par=2)
+        q, = self.b.registry()
+        _, (one, two) = self.b.requests([q], False)
+        self.b.excl_hold = {r["key"]: dict(cards=[card], until=None) for r, card in ((one, "a"), (two, "b"))}
+        self.assertEqual(self.m.claim_try(self.q, "one", self.a.host, self.now)[0], 1)
+        _, pending = self.b.requests([q], False)
+        self.assertEqual([r["name"] for r in pending], ["two"])
+        self.assertEqual(set(self.b.excl_hold), {two["key"]})
+
     def test_pending_claim_uses_host_quota(self):
         self.register("# labmon: per_host=1", "one|true", "two|true", par=3)
         self.assertEqual(self.m.claim_try(self.q, "one", self.a.host, self.now)[0], 1)
@@ -411,6 +421,25 @@ class JointWorkerTest(JointWorkers, LargeTest):
         self.assertIn("vram", self.prep(self.a)["stall"])
         state.write_atomic(self.path, "one|true # gpu=ModelX vram=4\n")
         self.assertIn("型号", self.prep(self.a)["stall"])
+
+    def test_joint_four_card_reservation_with_busy_pair(self):
+        self.register("job_x|true # gpus=4 vram=10 est_min=60", pools=["A", "B"])
+        pools = config.pools()
+        pools["A"]["max_job_min"], pools["B"]["max_job_min"] = 10, 180
+        self.push(pools)
+        self.assertEqual(self.prep(self.a, 2)["code"], "job_too_long")
+        w = self.b
+        r = self.prep(w, 4)
+        r["since"] -= 3600
+        cards = [c["uuid"] for c in w.info["gpus"]]
+        w._add_running(running_entry("job_y", "proj_b", cards[:2], t0=self.now, est_min=2, excl="gpu"), new=True)
+        pol = w.policy()
+        w.assign_pool_holds([r], {}, self.now, pol)
+        self.assertEqual(r["wait_pool"], "B")
+        out = self.m.admit([r], set(), pol, {}, self.now, lambda x: w.place(x, w.snapshot({})), holds=w.excl_hold)
+        self.assertTrue(out[0][2]["barrier"])
+        self.assertEqual(r["code"], "xgpu_wait")
+        self.assertCountEqual(w.excl_hold[r["key"]]["cards"], cards)
 
     def test_multicard_and_single_reservation(self):
         self.register("one|true # vram=30 gpus=2")
