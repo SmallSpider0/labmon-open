@@ -7,11 +7,10 @@ from urllib.parse import urlsplit
 
 from . import i18n, lease, maint, service, state, users, util
 from .agent import HOST_ID_RE
-from .config import ConfigError, is_pool_id, pool_id_of
+from .config import ConfigError, is_pool_id, pool_id_of, user_hosts
 from .cli_notice import LEVELS, hint  # noqa: F401 — 保留原入口
 
 _FIELDS = {"level", "title", "body", "starts_at", "ends_at", "scope", "link", "dismissible"}
-_PUSH_INTERVAL = 60
 
 
 def _path():
@@ -28,9 +27,9 @@ def _read() -> dict:
                 raise ValueError
             _validate(row, None)
         pending = data.get("pending", {})
-        if not _epoch(data.get("last_push", 0)) or not isinstance(pending, dict) or pending.keys() - data.get("items", {}).keys():
+        if not isinstance(pending, dict) or pending.keys() - data.get("items", {}).keys():
             raise ValueError
-        return data
+        return {"items": data.get("items", {}), "pending": pending}
     except (ValueError, KeyError, TypeError, OSError, users.Denied) as exc:
         raise ConfigError("公告文件读取失败，请管理员检查 announcements.json") from exc
 
@@ -92,7 +91,15 @@ def _scope(target: str) -> str:
     return f"pool:{pid}" if pid else f"host:{target}"
 
 
-def _visible(scope: str, who: users.Ident, view: dict) -> bool:
+def _host_index() -> dict:
+    return {h["id"]: h for h in user_hosts()}
+
+
+def _visible(scope: str, who: users.Ident, view: dict, hosts: dict | None = None) -> bool:
+    if who.role == "admin" and scope.startswith("host:"):
+        hid = scope.removeprefix("host:")
+        host = (hosts if hosts is not None else _host_index()).get(hid)
+        return not users.is_non_owner_personal(who.name, host)
     if scope == "all" or who.role == "admin":
         return True
     if scope.startswith("pool:"):
@@ -102,17 +109,14 @@ def _visible(scope: str, who: users.Ident, view: dict) -> bool:
 
 def _recipients(scope: str) -> list[str]:
     snap = state.snapshot()
+    hosts = _host_index() if scope.startswith("host:") else None
     names = []
     for name, account in users._read()["users"].items():
         who = users.Ident(name, account["role"], frozenset(), "token", "")
-        view = {} if scope == "all" else users.announcement_scope(who, snap)
-        if _visible(scope, who, view):
+        view = {} if scope == "all" or who.role == "admin" else users.announcement_scope(who, snap)
+        if _visible(scope, who, view, hosts):
             names.append(name)
     return names
-
-
-def _ready(data: dict, now: float) -> bool:
-    return now - data.get("last_push", -_PUSH_INTERVAL) >= _PUSH_INTERVAL
 
 
 def _send(row: dict, recipients: list[str]) -> None:
@@ -125,31 +129,35 @@ def push_due() -> None:
     """主节点采集后处理定时推送。按发送时权限选人，先落盘去重，再交给通知通道。"""
     if not _path().exists() or not lease.primary():
         return
+    while _push_next():
+        pass
+
+
+def _push_next() -> bool:
+    """逐条认领，投递失败时其余公告仍留在待发列表。"""
     with state._lock(_path()):
         data = _read()
         now = util.now()
-        pending = data.get("pending", {})
-        if not pending or not _ready(data, now):
-            return
+        pending = data["pending"]
         row = next((data["items"][k] for k in pending if _active(data["items"][k], now)), None)
         if row is None:
-            return
+            return False
         recipients = _recipients(row["scope"])
         del pending[row["id"]]
-        data["last_push"] = now
         lease.need("推送定时公告")
         state.save_json(_path(), data)
     _send(row, recipients)
+    return True
 
 
 def change(who: users.Ident, action: str, fields: dict) -> dict:
-    """仅管理员在主节点修改。发布时登记推送，按受众过滤并跨请求节流。"""
+    """仅管理员在主节点修改。发布时登记推送，按受众过滤。"""
     users._require_scope(who, "admin", admin=True)
     lease.need("修改公告")
     with state._lock(_path()):
         now = util.now()
         data = _read()
-        items = data.setdefault("items", {})
+        items = data["items"]
         fields = fields.copy()
         if action == "add":
             key = secrets.token_hex(10)
@@ -165,19 +173,16 @@ def change(who: users.Ident, action: str, fields: dict) -> dict:
             raise users.Denied(400, "请检查公告字段")
         if action == "remove":
             del items[key]
-            data.get("pending", {}).pop(key, None)
+            data["pending"].pop(key, None)
         else:
             row.update(fields)
             _validate(row, now)
             items[key] = row
         recipients = []
         if notify and row["starts_at"] > now:
-            data.setdefault("pending", {})[key] = True
+            data["pending"][key] = True
         elif notify:
-            if not _ready(data, now):
-                raise users.Denied(429, "公告推送间隔至少一分钟，请稍后再发")
             recipients = _recipients(row["scope"])
-            data["last_push"] = now
         lease.need("修改公告")
         state.save_json(_path(), data)
     _send(row, recipients)
@@ -186,6 +191,14 @@ def change(who: users.Ident, action: str, fields: dict) -> dict:
 
 def _active(row: dict, now: float) -> bool:
     return row["starts_at"] <= now and (row["ends_at"] is None or now < row["ends_at"])
+
+
+def _active_manual(rows: list[dict], now: float, who: users.Ident | None, view: dict) -> list[dict]:
+    active = [r for r in rows if _active(r, now)]
+    if not who:
+        return active
+    hosts = _host_index() if who.role == "admin" and any(r["scope"].startswith("host:") for r in active) else None
+    return [r for r in active if _visible(r["scope"], who, view, hosts)]
 
 
 def _targets(who: users.Ident, snap: dict, rows: list[dict], now: float) -> dict:
@@ -230,7 +243,7 @@ def cache_sig(who: users.Ident | None = None, *, snap_sig: tuple | None = None) 
         view = {}
         rules = _pause_rules(directory, snap_sig) if snap_sig else ()
         pause_items = tuple((k, until) for k, until in rules if _paused({"until": until}, now))
-    active = tuple(r for r in rows if _active(r, now) and (not who or _visible(r["scope"], who, view)))
+    active = tuple(_active_manual(rows, now, who, view))
     return (sig if not who or who.role == "admin" else None, active, maint.active(now), pause_items)
 
 
@@ -252,12 +265,11 @@ def announcements_view(who: users.Ident, now: float, *, overview_data: dict | No
         view = _targets(who, snap, rows, now)
     active = []
     admin = who.role == "admin"
-    for row in rows:
-        if _active(row, now) and _visible(row["scope"], who, view):
-            item = dict(row, source="manual")
-            if not admin:
-                item.pop("by", None)
-            active.append(item)
+    for row in _active_manual(rows, now, who, view):
+        item = dict(row, source="manual")
+        if not admin:
+            item.pop("by", None)
+        active.append(item)
     if current := maint.active(now):
         automatic = current.by == "hostmaint"
         body = i18n.t("notify.maint_auto" if automatic else "notify.maint_body", who.lang)
@@ -268,7 +280,7 @@ def announcements_view(who: users.Ident, now: float, *, overview_data: dict | No
         active.append(notice)
     for target, rule in (view.get("target_pause") or {}).items():
         scope = _scope(target)
-        if _paused(rule, now) and _visible(scope, who, view):
+        if _paused(rule, now) and (admin or _visible(scope, who, view)):
             title = i18n.t("notify.paused_pool" if is_pool_id(target) else "notify.paused_host", who.lang)
             active.append(_system("target_pause", scope, title, i18n.t("notify.paused_body", who.lang, target=target), rule.get("until")))
     active.sort(key=lambda r: (LEVELS.index(r["level"]), r["source"] == "manual", -r["created_at"]))

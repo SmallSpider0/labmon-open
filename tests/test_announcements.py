@@ -117,7 +117,6 @@ class AnnouncementsTest(SmallTest):
         with mock.patch.object(an.service, "notify") as send:
             self.assertEqual(self.request(body="池调整", scope="pool:lab", notify=True)[0], 200)
             self.assertEqual(set(send.call_args.kwargs["to"]), {"boss", "alice"})
-            self.assertEqual(self.request(body="再发", notify=True)[0], 429)
             send.assert_called_once()
         self.request(body="主机提醒", scope="host:h1", level="warn")
         self.request(body="内部", scope="host:private")
@@ -133,6 +132,43 @@ class AnnouncementsTest(SmallTest):
         self.assertEqual([r["body"] for r in self.request(method="GET", headers=other)[1]["announcements"]], ["紧急"])
         self.clock.advance(600)
         self.assertNotIn("target_pause", json.dumps(users.view(self.who, snap)["announcements"]))
+
+    def test_host_audience_and_management(self):
+        admin = users.check(self.admin, "admin")
+        member = self.who.name
+        fixtures.touch_changed(config.hosts_file(), "".join(
+            f'[[hosts]]\nid="{hid}"\nssh="demo@{hid}.invalid"\nstandalone=true\n{extra}\n'
+            for hid, extra in (("own", f'owner="{admin.name}"'), ("other", f'owner="{member}"'),
+                               ("shared", f'owner="{member}"\nusers=["{admin.name}"]'), ("public", ""))
+        ))
+        entries = [fixtures.host_entry(h, fixtures.fake_status(t=self.now, host=h["id"]), now=self.now)
+                   for h in config.active_hosts()]
+        snap = {"hosts": entries, "generated": self.now}
+        state.save_json(state.state_dir() / "snapshot.json", snap)
+        scopes = {"host:other", "host:shared", "host:own", "host:public", "host:unknown", "pool:lab", "all"}
+        excluded = {"host:other", "host:shared"}
+        for scope in sorted(scopes):
+            self.assertEqual(self.request(body=scope, scope=scope)[0], 200)
+            recipients = an._recipients(scope)
+            self.assertEqual(admin.name in recipients, scope not in excluded, scope)
+            self.assertEqual(member in recipients, scope in excluded | {"all"}, scope)
+        view = users.view(admin, snap, lite=True)
+        self.assertEqual({r["scope"] for r in view["announcements_all"]}, scopes)
+        self.assertEqual({r["scope"] for r in view["announcements"]}, scopes - excluded)
+        self.assertEqual(self.request(method="GET")[1]["announcements"], view["announcements"])
+        self.assertEqual({r["scope"] for r in an.cache_sig(admin)[1]}, scopes - excluded)
+        ordinary = self.request(method="GET", headers=self.member)[1]
+        self.assertEqual({r["scope"] for r in ordinary["announcements"]}, excluded | {"all"})
+        self.assertNotIn("all", ordinary)
+
+    def test_consecutive_pushes(self):
+        with mock.patch.object(an.service, "notify") as send:
+            for scope in ("host:first", "host:second", "all"):
+                self.assertEqual(self.request(scope=scope, body=scope, notify=True)[0], 200)
+            self.assertEqual(self.request(body=" ", notify=True)[0], 400)
+            self.assertEqual(self.request(body="提醒", headers=self.member, notify=True)[0], 403)
+            self.assertEqual(send.call_count, 3)
+            self.assertEqual(len(self.request(method="GET")[1]["all"]), 3)
 
     def test_cli_commands(self):
         def call(method, path, body=None, **kw):
@@ -191,16 +227,18 @@ class AnnouncementsTest(SmallTest):
             removed = self.request(body="已撤", starts_at=self.now+10, notify=True)[1]["id"]
             self.request("/remove", id=removed)
             self.request(body="预告", starts_at=self.now+10, notify=True)
+            self.request(body="同时", starts_at=self.now+10, notify=True)
             an.push_due()
             self.clock.advance(10)
             with mock.patch.object(lease, "primary", return_value=False):
                 an.push_due()
             send.assert_not_called()
             an.push_due()
-            self.clock.advance(100)
+            self.assertEqual(send.call_count, 2)
             an.push_due()
-            send.assert_called_once()
-            self.assertIn("预告", send.call_args.args[0][0])
+            self.assertEqual(send.call_count, 2)
+            for body in ("预告", "同时"):
+                self.assertTrue(any(body in c.args[0][0] for c in send.call_args_list))
 
     def test_project_page_and_host_pause(self):
         projects.put_config("demo", 'id = "demo"\ntitle = "示例"\n', owner="alice")

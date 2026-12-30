@@ -454,13 +454,13 @@ module.exports = function registerAnnouncementChecks(ctx) {
     has(pane, "data-ann-act=\"durMode\" data-v=\"none\" disabled", "urgent 禁用长期有效选项");
     has(pane, "data-annf=\"dismissible\" disabled", "urgent 禁用可关闭复选框");
 
-    // 模拟提交失败（429 推送冷却）：保留表单草稿并显示服务端 error
+    // 模拟提交失败：保留表单草稿并显示服务端 error
     fire(O, "click", mkBtn("[data-ann-tpl]", {}, {annTpl: "disk"}));
     fire(O, "input", {dataset: {annf: "body"}, type: "textarea", value: "今晚 23:00 清理共享盘临时缓存，请勿删错目录。"});
-    failNextPost = {status: 429, error: "公告推送间隔至少一分钟，请稍后再发"};
+    failNextPost = {status: 400, error: "到期时间必须晚于开始时间和当前时间"};
     await O.announceAct("save");
     pane = el(O, "drwp").innerHTML;
-    has(pane, "公告推送间隔至少一分钟，请稍后再发", "失败时展示服务端 error");
+    has(pane, "到期时间必须晚于开始时间和当前时间", "失败时展示服务端 error");
     ok(run(O, "ANN_DRW.form.body.includes('今晚 23:00 清理共享盘临时缓存')"), "失败时完整保留用户草稿");
 
     // 编辑期轮询防冲毁：轮询返回新 overview.json 后，正在输入的草稿丝毫未丢
