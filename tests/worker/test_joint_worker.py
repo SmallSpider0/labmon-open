@@ -172,6 +172,16 @@ class JointWorkerTest(JointWorkers, LargeTest):
         self.assertTrue(self.m.confirm_claim(self.q, "one", cur[3], 1, 123))
         self.assertFalse(self.m.confirm_claim(self.q, "one", self.c.host, 1, 456))
 
+    def test_peer_claim_releases_only_departed_reservation(self):
+        self.register("one|true # excl=gpu", "two|true # excl=gpu", par=2)
+        q, = self.b.registry()
+        _, (one, two) = self.b.requests([q], False)
+        self.b.excl_hold = {r["key"]: dict(cards=[card], until=None) for r, card in ((one, "a"), (two, "b"))}
+        self.assertEqual(self.m.claim_try(self.q, "one", self.a.host, self.now)[0], 1)
+        _, pending = self.b.requests([q], False)
+        self.assertEqual([r["name"] for r in pending], ["two"])
+        self.assertEqual(set(self.b.excl_hold), {two["key"]})
+
     def test_pending_claim_uses_host_quota(self):
         self.register("# labmon: per_host=1", "one|true", "two|true", par=3)
         self.assertEqual(self.m.claim_try(self.q, "one", self.a.host, self.now)[0], 1)

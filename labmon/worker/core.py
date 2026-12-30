@@ -3183,13 +3183,11 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     if self.adopt(q, c) is False:
                         pending_adopt = True
             run = self.lane(q["key"])
-            if not run:
-                lock = _C.read_pid(os.path.join(q["state"], "lock"))
-                if _C.alive(lock, ("gpu_queue",)):
-                    self.reg_idle.pop(q["key"], None)
-                    self.sleep_marks.pop(q["key"], None)
-                    waiting.append({"key": q["key"], "q": q, "name": None, "why": "旧 gpu_queue.sh（PID %d）还在跑这条队列" % lock})
-                    continue
+            if not run and _C.alive(lock := _C.read_pid(os.path.join(q["state"], "lock")), ("gpu_queue",)):
+                self.reg_idle.pop(q["key"], None)
+                self.sleep_marks.pop(q["key"], None)
+                waiting.append({"key": q["key"], "q": q, "name": None, "why": "旧 gpu_queue.sh（PID %d）还在跑这条队列" % lock})
+                continue
             if os.path.exists(os.path.join(q["state"], "paused")):
                 self.reg_idle.pop(q["key"], None)
                 self.sleep_marks.pop(q["key"], None)
@@ -3222,7 +3220,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.sleep_marks.pop(q["key"], None)
             reqs.extend(items)
         self.elsewhere = elsewhere
-        return waiting, reqs + self.slot_reqs()
+        reqs.extend(self.slot_reqs())
+        if windows is None:  # 独立选窗到此已齐，tick 延至 gpu_state 再清理。
+            self.excl_hold = _S.live_excl_holds(self.excl_hold, reqs, now)
+        return waiting, reqs
 
     def _queue_window(self, q, busy, rows, windows):
         """先判有无待办。tick 收集清单快照，等 dep_state 刷新后再选行；独立调用用当前依赖表。"""
@@ -3485,8 +3486,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         gpus = self.refresh_gpus() if self.info.get("gpus") and any(r["ngpu"] > 0 or r["excl"] for r in reqs) else []
         apps = self.gpu_now() if self.gpu_sample_ok() and any(r["excl"] for r in reqs) else []
         live = [r for r in reqs if not r["held"] and not r.get("dep")]
-        excl = {r["key"] for r in live if r["excl"] and not r.get("no_hold") and not r.get("skip_reservation")}
-        self.excl_hold = {k: v for k, v in self.excl_hold.items() if k in excl or (v.get("crash") and v["until"] > now)}
+        self.excl_hold = _S.live_excl_holds(self.excl_hold, live, now)
         self._prune_gang_holds(live)
         return gpus, apps
 

@@ -1012,6 +1012,12 @@ def cpu_give(cpus, cap, ngpu=1, cards=()):
     return cpus if lim is None else min(cpus, lim)
 
 
+def live_excl_holds(holds, live, now):
+    """共享行被别机认领后退出窗口，释放旧预约，保留有效修复窗。"""
+    excl = {r["key"] for r in live if r["excl"] and not r.get("no_hold") and not r.get("skip_reservation")}
+    return {k: v for k, v in holds.items() if k in excl or (v.get("crash") and v["until"] > now)}
+
+
 def hold_until(S, cards, t, *, request=None):
     """为独占任务留着的卡（cards 为 None 是整台）预计何时腾空：上面 labmon 任务的预计结束取最晚的；这之前跑得完的任务可以回填。
     有一个时长不明的（t1 为 None）就不知道（None），不回填。占位任务与不用卡、不占 CPU 的任务不算。"""
