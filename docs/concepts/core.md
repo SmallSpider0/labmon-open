@@ -12,7 +12,7 @@
 ### 2. 远端持久化代码仅取 main 已提交版本；轻量 zipapp 打包
 
 - **唯一实现（全量）**：`workerctl.committed`（`DEPLOY_REF`、`committed_tree`、`worker_bundle`）、`agent.agent_source`、`workerctl.worker_zipapp_bytes`（`workerctl._ephemeral_runtime_source`、`_bundle_probe`、`_strip_py_source`、`workerctl.WORKER_ZIPAPP_MAX_BYTES`）
-- **口径**：**远端持久化代码仅取 main 已提交版本；轻量 zipapp 打包**：传到服务器持久使用的 `labmon_worker.py`、`worker/*.py`、`ka.sh` 与共享盘 README 仅取 `main` 已提交版本，不带未合并分支或脏工作区。常驻 Agent 初装与更新取 `deploy.RUNNING` 指定的部署提交，经 `probe_source.standalone` 组装。临时 zipapp 将 `_ephemeral_runtime.py` 解包为 `labmon_agent.py`。探针与 `worker/osutil.py` 完全相同的生成段只存一次，直接解压时从同包导入，正式安装按条目注释中的行区间还原独立探针。`_strip_py_source` 去掉注释和文档串、压缩空白，保留回溯行号。体积上限见 `workerctl.WORKER_ZIPAPP_MAX_BYTES`，测试另校验打包预算。
+- **口径**：**远端持久化代码仅取 main 已提交版本；轻量 zipapp 打包**：传到服务器持久使用的 `labmon_worker.py`、`worker/*.py`、`ka.sh` 与共享盘 README 仅取 `main` 已提交版本，不带未合并分支或脏工作区。常驻 Agent 初装与更新取 `deploy.RUNNING` 指定的部署提交，经 `probe_source.standalone` 组装。临时 zipapp 将 `_ephemeral_runtime.py` 解包为 `labmon_agent.py`。探针与 `worker/osutil.py` 完全相同的生成段只存一次，直接解压时从同包导入，正式安装按条目注释中的行区间还原独立探针。`_strip_py_source` 去掉注释和文档串、压缩空白，保留回溯行号。仅临时包将 `ka.sh` 顶部六行用法说明置空，保留解释器行和脚本正文。体积上限见 `workerctl.WORKER_ZIPAPP_MAX_BYTES`，测试另校验打包预算。
 
 <a id="c3"></a>
 ### 3. 本机是否在内网；主机是否需要内网；按主机并行探测

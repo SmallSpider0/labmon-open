@@ -279,8 +279,14 @@ class RoomProtocolTest(UnitBase, SmallTest):
         self.assertIn("fit", run(2)["changed"])
         view["cards"][0][2] += 1
         self.assertIn("fit", run(3)["changed"])
+        # 未翻转试放时也区分小幅波动和容量骤降。
+        view["mem"][0] = 96
+        self.assertEqual(run(3.5)["reason"], "soft_throttled")
         view["mem"][0] = 16
-        self.assertEqual(run(4)["reason"], "soft_throttled")
+        diag = run(4)
+        self.assertEqual(diag["reason"], "changed")
+        self.assertTrue(diag["hard_changed"])
+        self.assertNotIn("fit", diag["changed"])
         view["mem"][0] -= 0.01
         self.assertIn("fit", run(5)["changed"])
         view["mem"][0] = 100

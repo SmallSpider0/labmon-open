@@ -99,6 +99,13 @@ class ForecastSuite(FirstDispatchMixin, UnitBase, MediumTest):
                 self.assertEqual(jobs, (a if winner == 1 else b)["status"]["plan"]["lanes"][0]["jobs"])
 
     def test_tick_replay(self):
+        # 三桶可合并，原来的四桶在下跌和恢复时都单独触发。
+        self.replay(192, dict(cold=1, changed=1, periodic=14, hit=43, soft_throttled=2), 16)
+
+    def test_tick_replay_capacity_boundary(self):
+        self.replay(256, dict(cold=1, changed=4, periodic=14, hit=42), 19)
+
+    def replay(self, drop, expected, count):
         w, fc = self.w, self.m.forecast
         self.hosts.freeze(NOW)
         self.cards(40000, 40000)
@@ -115,7 +122,7 @@ class ForecastSuite(FirstDispatchMixin, UnitBase, MediumTest):
                 w.running["next"] = running_entry("next", "sample", ["GPU-a"], key="next", t0=now, excl="gpu", est_min=30)
                 w.dep_idx["sample", "active"] = "done"
             reqs[0]["dur"] = 11 + (tick % 3) * .01
-            w.info["gpus"][1]["free"] = 40000 - (256 if tick in (1, 31) else tick % 2 * 8)
+            w.info["gpus"][1]["free"] = 40000 - (drop if tick in (1, 31) else tick % 2 * 8)
             old = w.plan
             w.forecast([], reqs, {}, now, self.m.POLICY)
             diag = w.forecast_diag
@@ -123,18 +130,24 @@ class ForecastSuite(FirstDispatchMixin, UnitBase, MediumTest):
             recomputed += w.plan is not old
             self.assertFalse(diag["aborted"])
             if tick == 30:
-                self.assertEqual(diag["reason"], "changed")
+                # 四桶回升触发重算后，换行恰好落在周期刷新点。
+                self.assertEqual(diag["reason"], "periodic" if drop == 256 else "changed")
                 self.assertIn("running", diag["changed"])
                 self.assertEqual(w.plan["t"], now)
             elif tick:
-                self.assertNotEqual(diag["reason"], "changed")
+                if drop == 256 and tick in (1, 2, 31, 32):
+                    self.assertEqual(diag["reason"], "changed")
+                    self.assertIn("capacity", diag["changed"])
+                    self.assertTrue(diag["hard_changed"])
+                else:
+                    self.assertNotEqual(diag["reason"], "changed")
                 drift = fc._plan_drift(old, w.plan, w.host)
                 compared += drift["common_jobs"]
                 moved += drift["moved_host"] + drift["moved_gpu"]
         self.assertEqual(compared, 59 * 6)
         self.assertEqual(moved, 0)
-        self.assertEqual(reasons, dict(cold=1, changed=1, periodic=14, hit=43, soft_throttled=2))
-        self.assertEqual(recomputed, 16)
+        self.assertEqual(reasons, expected)
+        self.assertEqual(recomputed, count)
 
     def test_joint_physical_card_intervals(self):
         w, now = self.w, self.hosts.freeze(NOW)
