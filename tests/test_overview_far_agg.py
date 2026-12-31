@@ -117,8 +117,9 @@ class FarContinuityTest(SmallTest):
         leader = self.entries[1]
         leader["status"]["plan"]["t"] = T - 15
         publish(leader, aggregate([["proj", "", 2, 2]], {"proj": T + 800}))
-        self.old = deepcopy(self.timeline(self.entries, T, {}))
         st = leader["status"]
+        st["plan"]["aggregate"]["projects"]["proj"]["total"] = len(st["todo"][0]["jobs"])
+        self.old = deepcopy(self.timeline(self.entries, T, {}))
         st["plan"]["t"] = T + 10
         del st["plan"]["aggregate"]
         st["plan_meta"].update(stale_reason="budget", computed_at=T + 10)
@@ -135,6 +136,44 @@ class FarContinuityTest(SmallTest):
         out = {}
         U._inline_occ(out, snap, {"proj"}, hosts, T - 60, False, pools={}, detail=set())
         return out
+
+    def test_shared_tail_keeps_buckets_but_requires_covered_pending_jobs(self):
+        from labmon.worker.queue import control
+        names = ["first", "second", "extra"]
+        stamp = control(["header", *names])
+        for host in self.old["hosts"]:
+            host["status"]["shared_lists"][0]["ctl"] = stamp
+        for jobs, appended, covered in ((names, False, True), (names, True, True), (names[1:], True, True),
+                                        (names + ["new"], True, False), (names[1:] + ["new"], True, False)):
+            with self.subTest(jobs=jobs, appended=appended):
+                entries = deepcopy(self.entries)
+                for host in entries:
+                    st = host["status"]
+                    st["shared_lists"][0]["ctl"] = control(["header", *names, "new"]) if appended else stamp
+                    st["todo"][0]["jobs"] = jobs
+                prior = self.old
+                for dt in (30, 60):
+                    snap = self.timeline(entries, T + dt, prior)
+                    project = dict(id="proj", lanes=[dict(unfinished=len(jobs))], all_done_ts=None)
+                    snap["projects"] = [project]
+                    out = dict(projects=[project])
+                    U._inline_occ(out, snap, {"proj"}, {"node-a", "node-b"}, T - 60, False, pools={}, detail=set())
+                    row, = [r for r in out["occ"]["node-b"] if r["st"] == "far"]
+                    self.assertEqual(row["t1"], T + 793)
+                    self.assertEqual(out["projects"][0]["all_done_ts"], T + 793 if covered else None)
+                    self.assertIs(out.get("jobs_done_complete", True), covered)
+                    if not covered:
+                        self.assertNotEqual(out["jobs_done_ts"], T + 793)
+                    prior = snap
+
+    def test_shared_tail_removal_revokes_buckets(self):
+        from labmon.worker.queue import control
+        for host in self.old["hosts"]:
+            host["status"]["shared_lists"][0]["ctl"] = control(["header", "first", "second", "extra"])
+        for host in self.entries:
+            host["status"]["shared_lists"][0]["ctl"] = control(["header", "first", "second"])
+            host["status"]["todo"][0]["jobs"] = ["first", "second"]
+        self.assertNotIn("far_fallback", self.timeline(self.entries, T + 30, self.old)["occ_meta"])
 
     def test_original_clock_scope_expiry_and_pool_isolation(self):
         both = {"node-a", "node-b"}

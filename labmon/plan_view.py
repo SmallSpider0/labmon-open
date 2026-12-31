@@ -1,5 +1,6 @@
 """看板计划投影入口。只对同盘快照选版，保留原探针与 worker 状态。"""
 import re
+from collections import Counter
 from functools import cached_property
 from typing import Callable, TypedDict
 
@@ -143,8 +144,9 @@ def partial_meta(entry: dict, far: bool) -> dict:
 class FarPlan:
     """选版后只有发布机保有摘要。桶按完成量计数，项目估时已包含近景。"""
 
-    def __init__(self, entry: dict, key: str, data: dict, entries):
+    def __init__(self, entry: dict, key: str, data: dict, entries, uncovered=()):
         self.entries = entries
+        self.uncovered = uncovered
         self.host = entry.get("id")
         self.key = key
         self.skew = planner_skew(entry)
@@ -170,6 +172,8 @@ class FarPlan:
 
     def project_eta(self, project):
         """旧桶仍按发布时刻截断。追加后即使刚好完工同样多的任务，也不能按总数回退。"""
+        if project in self.uncovered:
+            return None
         counts = self.projects[project].get("joint_counts")
         if counts:
             _, evidence, pending = self.joint_progress
@@ -227,7 +231,7 @@ def far_plans(entries, *, fallback=None):
         if (source["status"].get("plan_meta") or {}).get("stale_reason") != "partial" or data.get("schema", 1) != 1:
             continue
         if key := version(st):
-            yield FarPlan(source, key, data, entries)
+            yield FarPlan(source, key, data, entries, (ref or {}).get("uncovered", ()))
 
 
 def _joint_covered(data, lane, names, count):
@@ -820,7 +824,32 @@ def _joint_control(data, lane):
     return bool(row and len(row) >= 3 and row[2] and WP.control_matches(row[2], lane.get("ctl")) and row[0] == lane.get("generation"))
 
 
-def _carry_far(group, previous, old, now):
+def _shared_pending(group, ordinary, queues):
+    for hid, host in group.items():
+        for lane in host["status"].get("todo") or ():
+            if lane.get("shared") and lane.get("project") in ordinary:
+                yield queues.key(hid, lane, lane)[:-1], lane["jobs"]
+
+
+def _shared_coverage(ref, previous, group, queues):
+    """连续回填始终对照原版待办。按清单行去重，完工、认领不算新增。"""
+    projects = ref["source"]["status"]["plan"]["aggregate"]["projects"]
+    ordinary = {p for p, row in projects.items() if not row.get("joint_counts")}
+    if not ordinary:
+        return ref
+    original = ref.get("shared_pending")
+    if original is None:
+        original = list(_shared_pending(previous, ordinary, queues))
+    current = {(*prefix, name) for prefix, names in _shared_pending(group, ordinary, queues)
+               for name in names if (*prefix, name) in queues.pending}
+    counts = Counter(p for _, p, _, _ in current)
+    uncovered = {p for p, n in counts.items() if n > projects[p]["total"]}
+    current.difference_update((*prefix, name) for prefix, names in original for name in names)
+    uncovered.update(p for _, p, _, _ in current)
+    return dict(ref, shared_pending=original, uncovered=sorted(uncovered))
+
+
+def _carry_far(group, previous, old, now, queues):
     if not all(_stable_far_member(host, previous[h]) for h, host in group.items()):
         return None
     ref = _occ_reference(previous, old, now, far=True)
@@ -831,7 +860,7 @@ def _carry_far(group, previous, old, now):
         return None
     data = source["plan"]["aggregate"]
     if _far_controls(group, data) and _far_controls(previous, data):
-        return ref
+        return _shared_coverage(ref, previous, group, queues)
     return None
 
 
@@ -862,7 +891,7 @@ def timeline(hosts: list, occ: dict, t: float, old: dict, queues: QueueRows | No
 
 def _fill_gap(group, last, old, t, queues, result):
     meta = result["occ_meta"]
-    if far := _carry_far(group, last, old, t):
+    if far := _carry_far(group, last, old, t, queues):
         meta.setdefault("far_fallback", {})[far["source"]["id"]] = far
     if all(_same_plan_member(group[h], last[h]) for h in group):
         ref = _occ_reference(last, old, t)
