@@ -4361,12 +4361,13 @@ def clean_eta_hi(v, base_ts=None):
 SKEW_MIN_SAMPLES, SKEW_PROJ_RATIO, SKEW_STABLE_SPREAD, SKEW_ELAPSED_GUARD, SKEW_CAP_MULT, SKEW_FALLBACK_MULT = 3, 1.4, 1.35, 0.90, 1.15, 1.25
 
 
-@lru_cache(maxsize=4096)
 def base_name(name):
     """同类任务：去掉末尾的种子、重复编号（x4_s146_seed0 → x4）。"""
     return re.sub(r"([_-](s|seed|rep)\d+)+$", "", name)
 
 
+# reset-hist 用 inspect.getsource 抽取函数，缓存包装留在模块内。
+base_name = lru_cache(maxsize=4096)(base_name)
 HIST_RESET_KEEP_S = 90 * 86400
 
 
