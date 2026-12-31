@@ -809,6 +809,26 @@ def list_jobs(q):
     return parse_jobs(text or "")
 
 
+def control(q, rows, previous=None):
+    """只在重读原文时核对有序前缀。缓存只留长度与摘要，不传命令。"""
+    n, stamp, marker, revision = previous or (0, None, None, None)
+    current = _C.read(os.path.join(q["state"], _OP._CONTROL))
+    digest = _P.sync_content_hash(rows)
+    if current != marker:
+        revision = current
+    elif n and _P.sync_content_hash(rows[:n]) != stamp:
+        revision = _P.sync_content_hash([stamp, digest])
+    return len(rows), digest, current, revision
+
+
+def control_id(q, marks, revision):
+    try:
+        seq = _OS.retry_versions(q["state"])["seq"] if _OS.RETRY_FILE in marks else 0
+    except (OSError, ValueError):
+        return None
+    return _P.sync_content_hash([revision, seq, q.get("par"), q.get("per_host"), "paused" in marks])[:24]
+
+
 def list_par(text):
     """清单声明的并行数（#147）：复用 worker.pure.list_par，封顶 _C.PAR_MAX。"""
     return _P.list_par(text, max_par=_C.PAR_MAX)

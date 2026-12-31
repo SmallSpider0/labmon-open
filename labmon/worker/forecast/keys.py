@@ -54,7 +54,7 @@ def _capacity_key(base, prev, anchors, scratch):
 
 def _limits(base):
     return (base.get("scratch_margin"), base["cpu_cap"], base["limit"], base.get("mem_cap"),
-            tuple(c.get("vram_cap") for c in base["cards"]), tuple(sorted(base["tags"].items())))
+            tuple(sorted(base["tags"].items())))
 
 
 def _near_capacity(a, b):
@@ -158,7 +158,7 @@ def _pool_reservations(local, local_holds, states, peers):
                 yield host, (str(item[0]), str(item[1]))
 
 
-def _room_events(raw, soft=False):
+def _room_events(raw):
     """只在同伴摘要变化时比较离散事件，保留任务身份、卡归属、门控和依赖。"""
     if not raw:
         return None
@@ -172,8 +172,6 @@ def _room_events(raw, soft=False):
     v["jobs"] = [(i, {k: val for k, val in zip(_P.ROOM_JOB, row) if k not in ("t0", "t1", "vram", "ram", "cpu")})
                  for i, row in v["jobs"]]
     _private_events(v)
-    if soft:
-        _room_runs(v)
     if v.get("ext_reg"):
         v["ext_reg"] = v["ext_reg"][4:]
     return v
@@ -188,56 +186,37 @@ def _private_events(v):
             job[10] = {k: val for k, val in (job[10] or {}).items() if k in ("g", "d", "da", "nm", "am", "sc", "se")}
 
 
-def _room_runs(v):
-    clocks = v.pop("run_clocks", {})
-    for i, j in v["jobs"]:
-        clock = clocks.get(str(i), {})
-        clock.pop("natural_t1", None)
-        j.update(clock)
-    if not any(j.get("excl") == "host" for _, j in v["jobs"]) and not any(
-            j[5] == "host" for lane in v.get("priv", ()) for j in lane[-1]):
-        v.pop("ocpu", None)
-
-
 def _share_members(rows):
     return Counter((r[0],) + tuple(r[2:]) for r in rows)
 
 
-def _shared_events(rows, soft=False):
+def _shared_events(rows):
     rooms = {}
     lanes = []
     for k, fc, proxy, claims, peers in rows:
         for h, _, raw in peers:
             if h not in rooms:
-                rooms[h] = _room_events(raw, soft)
+                rooms[h] = _room_events(raw)
         lanes.append((k, fc, proxy, [claim[:-1] for claim in claims], [(h, take) for h, take, _ in peers]))
     return (lanes, rooms), {h: v.pop("capacity") for h, v in rooms.items() if v}
 
 
-def _rows(name, rows):
-    return [r[:2] + r[3:] if name == "running" else r[:3] + r[5:] for r in rows]
-
-
-def _hard_part(name, value, soft=False):
+def _hard_part(name, value):
     """默认按硬事件处理。混合分量只取离散部分，提示不进键。"""
-    if soft and name == "eta":
-        return [(r[0], r[1], r[2] and r[2][2]) for r in value]
     if name in ("live_ram", "hist_share", "ext_profile"):
         return None
     if name in ("wait", "running"):
-        return _rows(name, value)
+        return [r[:2] + r[3:] if name == "running" else r[:3] + r[5:] for r in value]
     if name == "unacct":
         return [r[:1] + r[2:] for r in value]
     if name == "peer_ends":
         return value[0], [k for k, _ in value[1]]
     if name == "durs" and value and len(value) >= 5:
-        if soft:
-            return value[1:3], value[7:]
         return value[:3], [(g, [r[0] for r in rows]) for g, rows in value[4]]
-    return _share_part(name, value)
+    return _share_events(name, value)
 
 
-def _share_part(name, value):
+def _share_events(name, value):
     if name == "peer_share":
         return _share_members(value)
     if name == "pool_ledgers" and value:
@@ -245,6 +224,30 @@ def _share_part(name, value):
     if name == "backlog_share" and value:
         return value[0], _share_members(value[1]), value[-1]
     return value
+
+
+def _parts(k, v):
+    if k == "capacity":
+        return None, {None: v}
+    if k == "shared":
+        return _shared_events(v)
+    return _hard_part(k, v), {}
+
+
+def _events(key, previous):
+    """仅用于缓存、软节流和退避。"""
+    for k, v in key.items():
+        if k not in previous:
+            yield k
+        elif v != previous[k]:
+            a, x = _parts(k, v)
+            b, y = _parts(k, previous[k])
+            if a != b or any(not _near_capacity(x[h], y[h]) for h in x.keys() & y.keys()):
+                yield k
+
+
+def _same_events(key, previous):
+    return not any(_events(key, previous))
 
 
 def _pending_specs(fc):
@@ -313,11 +316,40 @@ def _fit_key(fc, specs):
     return tuple(result)
 
 
+def _policy(value):
+    if isinstance(value, dict):
+        return {k: _policy(v) for k, v in value.items() if k not in ("trial_serial", "external_contended", "sleeping")}
+    if isinstance(value, (list, tuple)):
+        return [_policy(v) for v in value]
+    return value
+
+
+def _control_change(old, new):
+    """抢占仅认控制事件。估计、占用、可加行卡和任务进展只进缓存键。"""
+    if old.get("component") != new.get("component"):
+        return "planner" if old.get("component", (None,))[0] != new.get("component", (None,))[0] else "topology"
+    if new.get("empty") and not old.get("empty"):
+        return "empty"
+    for k in ("topology", "overrides", "gate", "disk_gate", "allow_shared_gpu", "peer_controls", "guest_whole", "guest_gpus",
+              "limits", "quotas", "policy", "job_limits", "host_pref", "controls", "inventory", "peer_inventory"):
+        a, b = old.get(k), new.get(k)
+        if a != b and _changed(k, a, b):
+            return k
+
+
+def _changed(k, a, b):
+    if k in ("controls", "peer_inventory"):
+        return bool(a and b and any(a[h] != b[h] for h in a.keys() & b.keys() if None not in (a[h], b[h])))
+    if k == "inventory":
+        return a is not None and b is not None
+    return k not in ("policy", "job_limits") or _policy(a) != _policy(b)
+
+
 def _plan_changes(old, new):
     """只解释已发生的键差异，不参与命中判定。"""
     changed = []
     for name, value in new.items():
-        prev = old[name]
+        prev = old.get(name, _UNSET)
         if prev == value:
             continue
         parts = []
@@ -383,9 +415,9 @@ def _forecast_plan_key(fc, pending=None, decoded=None):
         "plan_refs": tuple((h, fc.hosts.get(h, {}).get("version"))
                            for h, _ in (fc.previous or {}).get("plan_refs", ())),
         "durs": durs_key,
-        "overrides": json.dumps(fc.overrides, sort_keys=True),
+        "overrides": fc.overrides,
         "eta": _eta_plan_key(running, *fc.duration_models["eta"], now=now),
-        "policy": json.dumps(pol, sort_keys=True),
+        "policy": pol,
         "dep_idx": frozenset(dep["index"].items()),
         "dead_deps": frozenset((k, v[0]) for k, v in dep["blocked"].items()),
         "dep_board_stale": dep["stale"],

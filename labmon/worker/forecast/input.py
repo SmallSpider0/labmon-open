@@ -8,41 +8,9 @@ from . import frontier as _F
 from .. import common as _C, deps as _DP, keepalive as _K, pure as _P, queue as _Q, sched as _S
 from ..plan_view import backlog_group
 from .base import _call_durk, _check_budget, _prev_place
-from .keys import _near_capacity, _rows, _shared_events, FORECAST_SOFT_MIN_S, _forecast_plan_key, _hard_part, _input_counts, _needs_scratch, _pending_fit, _pending_specs
+from .keys import _same_events, FORECAST_SOFT_MIN_S, _forecast_plan_key, _input_counts, _needs_scratch, _pending_fit, _pending_specs
 from .room import _UNSET, peer_room
 from .snapshot import _build_ext_reg, _room_count
-
-
-def _parts(name, value, soft):
-    if name == "capacity":
-        return None, {None: value}
-    if name == "shared":
-        return _shared_events(value, soft)
-    return _hard_part(name, value, soft), {}
-
-
-def _events(key, previous, soft, anchors=()):
-    for k, v in key.items():
-        if k not in previous:
-            yield k
-            continue
-        # 相邻采样负责逐跳验证启停，容量还要对照未随采样移动的基准。
-        bases = (previous,) + anchors if k in ("capacity", "shared") else (previous,)
-        current = None
-        for base in bases:
-            if not base or v == base.get(k):
-                continue
-            current = current or _parts(k, v, soft)
-            part, caps = _parts(k, base[k], soft)
-            if any(not _near_capacity(current[1][h], caps[h]) for h in current[1].keys() & caps.keys()):
-                yield "capacity"
-                break
-            if base is previous and current[0] != part:
-                yield k
-
-
-def _same_events(key, previous, soft=False):
-    return not any(_events(key, previous, soft))
 
 
 class _ForecastBackoff(Exception):
@@ -228,6 +196,33 @@ def _claim_input(q, bindings):
     return rows
 
 
+def _inventory(info, ok=True):
+    """未知样本不能撤卡。查实无卡时返回空元组。"""
+    if info.get("gpus") is None or _P.admission_info(info, ok).get("gpu_blocked") or info.get("gpu_procs_ok") is False:
+        return None
+    return tuple(sorted((g["i"], g["uuid"], g.get("backend")) for g in info["gpus"]))
+
+
+def _peer_controls(st):
+    sh = st.get("share") or {}
+    guest = st.get("guest") or {}
+    return (tuple(bool((st.get(k) or {}).get("on")) for k in ("gate", "disk_gate")),
+            st.get("overrides"), st.get("limits"), bool(guest.get("block")), guest.get("stuck_gpus"),
+            tuple(sh.get(k) for k in "pool weight person_weight half_life_h wait_cap_min admin_prio fair_scope".split()))
+
+
+def _controls(w, queues, members, speers, wait):
+    peers = {h: w.peer_st[h] for h in set(members).union(*speers.values()) - {w.host}}
+    lanes = {q["key"]: tuple(q.get(k) for k in "shared generation _hosts drain root jobs gpus".split()) for q in queues}
+    return dict(inventory=_inventory(w.info, w.gp_ok),
+                peer_inventory={h: _inventory(st.get("info") or {}, st.get("gpu_procs_ok")) for h, st in peers.items()},
+                topology=(lanes, {k: sorted(ps) for k, ps in speers.items()}),
+                controls={q["key"]: (q.get("ctl"), q.get("par"), q.get("per_host")) for q in queues
+                          if not q.get("sleeping") and q.get("ctl", True) and q.get("_jobs_ok", True)},
+                empty=bool(queues) and not wait and all(q.get("empty") for q in queues),
+                peer_controls={h: _peer_controls(st) for h, st in peers.items()})
+
+
 def _forecast_samples(worker, queues, wait, now, pol):
     """采集主机门控、共享清单与份额。每份认领同时用于比较和排除已认领行。"""
     running = worker.running
@@ -280,6 +275,7 @@ def _forecast_samples(worker, queues, wait, now, pol):
                     (_P.file_sig(q["jobs_path"]), _P.file_sig(q["state"])) if q.get("_proxy") else None)
                    for q in all_sh_qs)
     events = {
+        **_controls(worker, list(queues) + proxy_qs, members, speers, wait),
         "bindings": bindings,
         "missing_files": _missing_files(worker, wait, all_sh_qs, speers),
         "host_pref": frozenset(q["key"] for q in all_sh_qs if q.get("joint")
@@ -289,9 +285,6 @@ def _forecast_samples(worker, queues, wait, now, pol):
                                    if w.get("joint") and w.get("wait_pool") and w.get("name"))) if planner == worker.host else (),
         "missing_joint": missing_scope or planner == worker.host and any(len(all_grp[g]) == 3 and all_grp[g][2] not in speers for g in groups),
         "component": (planner, tuple(members)),
-        "queues": tuple((q["key"], q.get("drain"), q.get("sleeping"), q.get("generation"), q.get("par"), q.get("per_host"),
-                         tuple(q.get("gpus") or ()), (q.get("root"), q.get("jobs"))) for q in queues),
-        "proxy_limits": tuple((q["key"], q["per_host"]) for q in proxy_qs if q.get("per_host")),
         "todo": json.dumps(worker.todo),
         "ka": frozenset(worker.other["ka"]),
         "unacct": tuple(sorted((u, round((v.get("deduct") or 0.0) / 128), v.get("kind"), bool(v.get("busy"))) for u, v in (worker.other.get("unacct") or {}).items())),
@@ -302,7 +295,7 @@ def _forecast_samples(worker, queues, wait, now, pol):
         "gpar_empty_cards": gpar_empty_cards,
         "gpar_ext_busy": gpar_ext_busy,
         "cards": tuple(cards or ()),
-        "gpu_state": (bool(live_info.get("gpu_blocked")), tuple((g.get("uuid"), g.get("backend")) for g in all_g_fc)),
+        "gpu_state": bool(live_info.get("gpu_blocked")),
         "par_level": tuple(sorted(lvl.items())),
         "guest_whole": bool(g_whole),
         "guest_gpus": frozenset(g_gpus),
@@ -316,10 +309,8 @@ def _forecast_samples(worker, queues, wait, now, pol):
         "stale_cap_cards": stale_cap_cards,
         "ext_profile": ext_prof_key,
     }
-    ctx = {"members": members, "fchs": fchs, "proxy_qs": proxy_qs, "speers": speers, "cards": cards, "shut": shut,
-           "throttled": throttled, "gpar_empty_lanes": gpar_empty_lanes, "lvl": lvl,
-           "g_whole": g_whole, "g_gpus": g_gpus, "stale_cap_cards": stale_cap_cards, "ext_prof": ext_prof,
-           "claims": claims, "shared_queues": all_sh_qs, "disk_gate": events["disk_gate"], "gate": events["gate"]}
+    ctx = dict(events, members=members, fchs=fchs, proxy_qs=proxy_qs, speers=speers, cards=cards,
+               lvl=lvl, g_whole=g_whole, g_gpus=g_gpus, ext_prof=ext_prof, claims=claims, shared_queues=all_sh_qs)
     share = dict(runs=peer_runs, use=hist_use, cuse=hist_cuse, wait=peer_wait, extra=extra, expanded=bool(expanded),
                  hist=_share_signatures(worker))
     return events, ctx, shared, share
@@ -576,136 +567,6 @@ def _pool_policy(key):
         return hosts, {p: row[0] for p, row in ledgers.items()}
 
 
-def _room_progress(before, after):
-    """同伴运行前缀可增减，原机私有索引、卡位、限额与同一次运行的独占不能变。"""
-    if before == after:
-        return True
-    if not before or not after:
-        return False
-
-    def split(room):
-        runs = room.pop("identities", {})
-        n = room.pop("nrun", 0)
-        projects = room.pop("proj", {})
-        jobs = room.pop("jobs")
-        room["future"] = [j for _, j in jobs[n:]]
-        for k in ("run_lanes", "steps", "fair_jobs"):
-            room.pop(k, None)
-        return {(projects.get(str(i)), j["name"]): (j, runs.get(str(i))) for i, j in jobs[:n]}
-    a, b = split(before), split(after)
-    return before == after and all(a[k] == b[k] for k in a.keys() & b.keys())
-
-
-def _active(key):
-    (rows, rooms), _ = _shared_events(key.get("shared", ()), True)
-    claims = {(k, r[0]): r[1:3] for k, _, _, cs, _ in rows for r in cs}
-    runs = {(r[0], r[1]): r[2:] for r in _rows("running", key.get("running", ()))}
-    return [r[:3] + r[4:] for r in rows], rooms, claims, runs
-
-
-def _remaining(key, active, edges, names):
-    """只跳过有运行或认领证据的行，剩余行的顺序、依赖和规格逐项核对。"""
-    paths = {q[-1]: q[0] for q in key.get("queues", ())}
-    for lane in json.loads(key["todo"]):
-        if not lane.get("root"):
-            yield lane
-            continue
-        path = lane["root"], lane["queue"]
-        k = lane.get("joint") or paths.get(path) or _Q.qslug(*path)
-        drop = _active_names(lane, k, names, active)
-        lane["jobs"] = [n for n in lane["jobs"] if n not in drop]
-        lane.pop("claimed", None)
-        for field in filter(lambda v: isinstance(v, dict), lane.values()):
-            for n in drop:
-                field.pop(n, None)
-        if lane["jobs"]:
-            _lane_edges(lane, k, edges)
-            yield lane
-
-
-def _active_names(lane, k, names, active):
-    names.update((lane["project"], n, k) for n in lane["jobs"])
-    return {n for n in lane["jobs"] if (k, n) in active or (k + "|" + n, n) in active}
-
-
-def _lane_edges(lane, k, edges):
-    any_map = lane.pop("deps_any", {})
-    for n, deps in lane.pop("deps", {}).items():
-        row = _Q.run_key(dict(lane, key=k), n), n
-        edges.update((row, tuple(d), d in any_map.get(n, ())) for d in deps)
-
-
-def _progress(old, new, anchors=()):
-    """允许合并的正常进展。未知事件仍然抢占，单纯删行不能当成完工。"""
-    changes = set(_events(new, old, True, anchors)) - {"ext_cpu"}
-    if not changes:
-        return True
-    if changes.difference(("todo", "shared", "running", "eta", "wait", "peer_share", "peer_wait",
-                           "pool_ledgers", "backlog_share", "peer_ends", "dep_idx", "bindings")):
-        return False
-    if _pool_policy(old) != _pool_policy(new) or old.get("backlog_share", ())[:1] != new.get("backlog_share", ())[:1]:
-        return False
-    if "bindings" in changes and any(row.get("moves") for key in (old, new) for row in key["bindings"].values()):
-        return False
-    return _local_progress(old, new)
-
-
-def _local_progress(old, new):
-    a, left, c, r = _active(old)
-    b, right, d, s = _active(new)
-    if a != b or any(not _room_progress(left[h], right[h]) for h in left):
-        return False
-    for x, y in ((c, d), (r, s)):
-        if any(x[k] != y[k] for k in x.keys() & y.keys()):
-            return False
-    if len(c.keys() ^ d.keys()) + len(r.keys() ^ s.keys()) > 32:
-        return False
-    current = d.keys() | s.keys()
-    active = current | c.keys() | r.keys()
-    if not isinstance(new.get("todo"), str):
-        return False
-    before, after, names, jobs = set(), set(), set(), set()
-    head = list(_remaining(old, active, before, names))
-    tail = list(_remaining(new, current, after, jobs))
-    if head != tail or jobs - names or not tail and old["todo"] != new["todo"]:
-        return False
-    # 清空快速路径也会撤下仍在队列内的 pending，不能据此认定外部前置完工。
-    exits = names - jobs if new["dep_idx"] else names
-    return _dep_progress(old, new, before, after, active, {row[:2] for row in exits})
-
-
-def _dep_progress(old, new, before, after, active, finished):
-    """索引还包含无依赖的待办。最后一条依赖消解时，整张索引会清空。"""
-    a, b = old["dep_idx"], new["dep_idx"]
-    if any(state != "done" for _, state in b - a):
-        return False
-    refs = {pair for _, pair, _ in after}
-    for k, state in a - b:
-        if (k, "done") in b and state == "pending":
-            continue
-        if k in refs or state != "done" and not (state == "pending" and k in finished):
-            return False
-    proof = _DP.DepsMixin()
-    proof.dep_idx = {**dict(a), **dict(b)}
-    proof.dep_board_stale = new.get("dep_board_stale")
-    return _edges_met(before, after, proof) and _stable_rows(old, new, active, before, proof)
-
-
-def _edges_met(before, after, proof):
-    # 失败即使能放行 afterany，也不能作为正常完工的证据。
-    return after <= before and all(proof.dep_met((*pair, False)) for _, pair, _ in before - after)
-
-
-def _stable_rows(old, new, active, edges, proof):
-    x, y = ({v[:2]: v[2:] for v in _rows("wait", key["wait"])} for key in (old, new))
-    changed = {k for k in x.keys() & y.keys() if x[k] != y[k]}
-    if changed:
-        ready = {k for k, _, _ in edges} - {k for k, pair, _ in edges if not proof.dep_met((*pair, False))}
-        if not changed <= ready or any(not x[k][1] or y[k] != (x[k][0], False, x[k][2]) for k in changed):
-            return False
-    return x.keys() - y.keys() <= active
-
-
 def _anchor_ends(host, job, clock, previous, anchors, now):
     """只稳定同一次运行的自然结束。截止截断、占位和未知结束不能借旧释放时刻。"""
     end = job["t1"]
@@ -780,6 +641,7 @@ def build_forecast_input(worker, queues, reqs, limits, now, pol, *, samples=None
     for job in base["jobs"]:
         _anchor_ends(w.host, job, job, previous, anchored, now)
     base["pol"] = _P.limit_view(pol)
+    events["quotas"] = (getattr(w, "_vram_quota_gb", None), base["kept"], base["guest"], bool(w.guest_block(now)))
     base["par_t"] = {k: w.par_t[k] for k in ctx["lvl"] if k in w.par_t and w.par_t[k] + _C.PAR_STEP_S > now}
     requests = tuple(w.as_job(r, now) for r in sorted(wait, key=lambda x: x["key"]) if r.get("est"))
     resume = _P.renew_resume(w.ovr, pol.get("renew_window"))

@@ -193,7 +193,7 @@ def _queues(states, local, counts):
             spec = lists.get(path, {})
             hosts = [s["host"] for s in states] if q.get("joint") else [st["host"]]
             pool = q.get("shared") or st["share"]["pool"]
-            lanes[k] = dict(key=k, joint=q.get("joint"), project=p, kind="queue", shared=pool,
+            lanes[k] = dict(key=k, joint=q.get("joint"), ctl=q.get("ctl"), project=p, kind="queue", shared=pool,
                             jobs=jobs, run=[], hosts=hosts, par=spec.get("par") or q.get("par") or 6,
                             per_host=spec.get("per_host") or q.get("per_host"), allowed=None, since=local["t"], ext=[], ext_hosts=[])
             if q.get("joint"):

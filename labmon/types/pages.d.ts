@@ -3,10 +3,12 @@ import type {ColabActions, AnnouncementItem, AnnouncementLevel, Language, MeLang
 
 declare global {
   let ME: MeResp | null;
-  let D: Partial<Pick<OverviewSnap | ProjectSnap, "generated" | "hosts"> & Pick<OverviewSnap, "regs" | "person_colors">> & Record<string, any>;
+  let D: Partial<Pick<OverviewSnap | ProjectSnap, "generated" | "hosts"> & Pick<OverviewSnap, "regs" | "person_colors">> & {jobs_done_complete?: boolean, jobs_done_ts?: number | null} & Record<string, any>;
   let EV: ProjectEvents & Record<string, any>;
   interface OccFarMeta {
     plan_state?: string;
+    plan_t?: number;
+    near_end?: number;
     far_agg?: boolean;
     far_slots?: string[];
     far_join?: number;

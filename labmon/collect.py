@@ -21,7 +21,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections import Counter, OrderedDict
+from collections import OrderedDict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, NamedTuple, NotRequired, Sequence, TypedDict, cast, overload
 
@@ -3089,7 +3089,7 @@ def _par_hint(q: dict, lane: dict, cfg: dict, work: dict, alerts: list[dict], wh
 
 def _shared_limits(out: dict, st: dict, sl: dict, project: str | None) -> None:
     # 空前缀没有逐行车道。由已选分量的消费清单关联项目摘要。
-    if (st.get("plan_meta") or {}).get("stale_reason") == "partial" and sl.get("project") == project:
+    if not (st.get("plan_meta") or {}).get("complete", True) and sl.get("project") == project:
         out["plan_version"] = PV.version(st)
     out["par"] = out["par"] or sl.get("par")
     if "per_host" in sl:
@@ -3171,7 +3171,7 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
                 if j.get("run"):
                     plans[j["name"]] = j
                 elif j["name"] not in plans:
-                    plans[j["name"]] = PV.queued_times(j, PV.clock_skew(e))
+                    plans[j["name"]] = PV.queued_times(j, PV.planner_skew(e))
     wait_items = [w for w in wait_items if w.get("code") not in JOB_LIMIT_CODES]
     agg = aggregate_lane_waiting(wait_items, shared=True)
     out.update(waiting=agg["wait"], dep=agg["dep"], head=agg["head"], bad=agg["bad"], cycles=agg["cycles"],
@@ -3227,17 +3227,26 @@ def _project_end(busy: list, jobs: list, summaries: dict) -> float | None:
     return _summary_end(busy, jobs, summaries, exact) if summaries else exact
 
 
+def _confirmed_end(summary, names):
+    total, end, *proof = summary
+    if total == len(names) or proof and PV.protocol.digest(sorted(names)) in proof:
+        return end
+
+
 def _summary_end(busy: list, jobs: list, summaries: dict, exact: float | None) -> float | None:
     active = [ln for ln in busy if not ln.get("paused")]
     lanes = {ln["id"]: ln.get("plan_version") for ln in active}
     versions = set(lanes.values()) & summaries.keys()
     if not versions:
         return exact
-    pending = Counter(lanes.get(j.get("lane")) for j in jobs if j.get("status") == "queued")
+    pending: dict = {}
+    for job in jobs:
+        if job.get("status") == "queued":
+            pending.setdefault(lanes.get(job.get("lane")), []).append(job.get("id") or "")
     ends = []
     for version in versions:
-        total, end = summaries[version]
-        if not end or total != pending[version]:
+        end = _confirmed_end(summaries[version], pending.get(version, []))
+        if not end:
             return None
         ends.append(end)
     if any(not ln.get("eta_ts") and ln.get("plan_version") not in versions for ln in active):

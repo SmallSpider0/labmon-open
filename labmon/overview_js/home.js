@@ -896,6 +896,9 @@ function poolComputeAvailability(poolViews, now) {
 }
 
 // 总览 KPI 方案 A 双视角唯一数据构造（卡片与右侧明细抽屉共用，零漂移）
+function jobsDoneEnd() {
+  return D.jobs_done_complete === false ? null : finiteNum(D.jobs_done_ts);
+}
 function homeKpiData() {
   const selfView = !!(LIVE && ME && !ME.admin);
   const now = D.generated || Math.floor(Date.now() / 1000);
@@ -994,7 +997,7 @@ function homeKpiData() {
     else endBy.delete(p.id);
   }
   if (Object.hasOwn(D, "jobs_done_ts")) {
-    const jt = finiteNum(D.jobs_done_ts);
+    const jt = jobsDoneEnd();
     if (jt != null && jt > 0) {
       let topProj = null;
       for (const [pid, et] of endBy) {
@@ -2253,7 +2256,7 @@ function tasksCardParts(hs, jobs, allw, showHost, opts = {}) {
   const waitTotal = waitMeta ? waitMeta.waitTotal : waits.length;
   const waitOmitted = waitMeta ? (waitMeta.omitted || 0) : 0;
   const legacyEnd = Math.max(0, ...hs.map(h => planEnd(h)));
-  const end = showHost && Object.hasOwn(D, "jobs_done_ts") ? (finiteNum(D.jobs_done_ts) || 0) : legacyEnd;
+  const end = showHost && Object.hasOwn(D, "jobs_done_ts") ? (jobsDoneEnd() || 0) : legacyEnd;
   const late = hs.filter(h => h.lease_end && planEnd(h, true) > h.lease_end), prep = hs.some(h => planPrep(h));
   const visPoolsAll = showHost ? (D.pool?.pools || []) : [];
   const {warn: stuckWarn, horizon: stuckHorizon} = splitTimelineStuck(collectTimelineStuck(hs, visPoolsAll, {selfOnly: !!(showHost && LIVE && ME)}));

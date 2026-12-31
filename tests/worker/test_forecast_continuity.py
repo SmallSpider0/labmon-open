@@ -8,7 +8,8 @@ from unittest.mock import patch
 from labmon import diag, overview, plan_view, pool
 from labmon.worker import plan_view as protocol, queue
 from labmon.worker.forecast import process, runtime
-from labmon.worker.forecast.input import _anchor_room, _progress
+from labmon.worker.forecast.input import _anchor_room, _inventory, _peer_controls
+from labmon.worker.forecast.keys import _control_change
 from labmon.worker.forecast.protocol import PlanResult, SolverDiagnostics
 from tests import fixtures
 from tests.sizes import MediumTest
@@ -54,12 +55,16 @@ class ContinuityTest(MediumTest):
         self.w = runtime.ForecastMixin()
         self.w.host, self.w.peer_st, self.w.todo = "a", {}, []
         self.rt = self.w._forecast_runtime = runtime.ForecastRuntime()
+        self.set_process()
+
+    def set_process(self):
         with patch.object(process.ForecastProcess, "_supervise", return_value=None):
             self.proc = self.rt.process = process.ForecastProcess()
             self.proc.thread.join()
         self.addCleanup(self.rt.close)
 
     def dispatch(self, src):
+        self.now = src.as_of
         t = monotonic()
         self.rt._dispatch(self.w, src, dict(start=t, solve=t, key=src.key), {})
 
@@ -69,11 +74,11 @@ class ContinuityTest(MediumTest):
         marks = dict(start=monotonic(), passes=1, partial=state != "complete", final=state != "refining",
                      state=state, horizon_covered_s=depth)
         self.proc._accept((serial, stage, result, marks))
-        return self.rt.poll(self.w)
+        return self.rt.poll(self.w, self.now)
 
     def finish(self, state="exhausted"):
         self.proc._accept((self.proc.serial, None, None, state))
-        return self.rt.poll(self.w)
+        return self.rt.poll(self.w, self.now)
 
     def test_frozen_trigger_and_redaction(self):
         for i, reason, age in ((0, "cold", None), (1, "changed", 15), (10, "periodic", 135)):
@@ -116,10 +121,10 @@ class ContinuityTest(MediumTest):
             peer = ("b", True, room_key(view))
             return sample(0, shared=((KEY, "a", None, (), (peer,)),)).key
         initial = key(room)
-        self.assertTrue(_progress(initial, key(dict(room, nrun=0, jobs=[], proj={}))))
-        self.assertFalse(_progress(initial, key(dict(room, priv_key="new"))))
+        self.assertIsNone(_control_change(initial, key(dict(room, nrun=0, jobs=[], proj={}))))
+        self.assertIsNone(_control_change(initial, key(dict(room, priv_key="new"))))
         room["jobs"][0][8] = "host"
-        self.assertFalse(_progress(initial, key(room)))
+        self.assertIsNone(_control_change(initial, key(room)))
 
     def test_one_candidate_and_absolute_grace(self):
         self.dispatch(sample(0))
@@ -147,7 +152,8 @@ class ContinuityTest(MediumTest):
         self.assertFalse(self.deliver(2, 172800, False))
         self.assertFalse(self.finish("timeout"))
         self.assertEqual(self.w.plan_meta["exact_until"], START + 120 + 3600)
-        self.assertIsNotNone(self.rt.candidate)
+        self.assertIsNone(self.rt.candidate)
+        self.assertEqual(self.w.forecast_diag["decision"], "retained")
         self.dispatch(sample(9, policy=2))
         self.assertIsNone(self.rt.candidate)
 
@@ -166,27 +172,76 @@ class ContinuityTest(MediumTest):
         self.dispatch(sample(3))
         self.deliver(3, 86400)
         events = (dict(policy=2), dict(component=("b", ("a", "b"))), dict(job_limits=(1,)),
-                  dict(fit=(False,)), dict(todo="[]", running=(), shared=()))
+                  dict(gate=True), dict(empty=True, todo="[]", running=(), shared=()))
         for i, changes in enumerate(events, 2):
             serial = self.proc.serial
             self.dispatch(sample(i * 2, **changes))
             self.assertGreater(self.proc.serial, serial)
             self.assertTrue(self.deliver(0, 1800, False))
             self.assertTrue(self.w.forecast_diag["preempted"])
-            self.assertEqual(self.w.forecast_diag["preempted_stage"], 3)
+            self.assertEqual(self.w.forecast_diag["preempted_stage"], 4)
+            self.assertIn(self.w.forecast_diag["preempt_reason"], ("policy", "planner", "job_limits", "gate", "empty"))
+            self.proc._accept((serial, 4, publication(sample(0), 604800), {}))
+            self.assertFalse(self.rt.poll(self.w, self.now))
+            self.assertEqual(self.w.plan_meta["horizon_covered_s"], 1800)
             self.dispatch(sample(i * 2 + 1))
             self.deliver(3, 86400)
 
-    def test_cancel_retry_dependencies_and_bulk_replacement(self):
-        old, new = sample(0).key, sample(1).key
-        self.assertTrue(_progress(old, new))
-        lane_row, = json.loads(new["todo"])
-        for jobs in (lane_row["jobs"][:-1], ["added"] + lane_row["jobs"], ["other"] * 100,
-                     ["p0"] + lane_row["jobs"]):
-            self.assertFalse(_progress(old, dict(new, todo=json.dumps([dict(lane_row, jobs=jobs)]))))
-        self.assertFalse(_progress(old, dict(new, dep_idx=frozenset({(("p", "x"), "unknown")}))))
-        self.assertFalse(_progress(old, dict(old, running=((KEY + "|p0", "p0", 0, START + 1),))))
-        self.assertFalse(_progress(old, dict(old, shared=((KEY, "a", None, (("p0", "a", 2, False, True, True, 0),), ()),))))
+    def test_deferred_loop(self):
+        a, b, c = sample(0), sample(1), sample(2)
+        self.dispatch(a)
+        self.deliver(3, 86400)
+        self.finish()
+        self.dispatch(b)
+        self.dispatch(c)
+        for mode in ("hit", "soft_throttled"):
+            a.as_of, a.reuse = c.as_of + 1, mode
+            self.dispatch(a)
+            self.assertIs(self.rt.deferred[0], c)
+        self.finish()
+        self.assertIs(self.proc.request[1], c)
+        self.dispatch(sample(3))
+        c.reuse = "hit"
+        self.dispatch(c)
+        self.assertIsNone(self.rt.deferred)
+
+    def test_failed_child_refreshes_request(self):
+        self.dispatch(sample(0))
+        self.deliver(3, 86400)
+        self.proc.faulted = True
+        self.dispatch(sample(1))
+        self.assertEqual(self.proc.serial, 2)
+        self.assertEqual(self.rt.pending[1]["trigger"]["preempt_reason"], "fault")
+        self.assertFalse(self.deliver(0, 0))
+        self.assertEqual(self.w.plan["t"], START)
+
+    def test_exact_expiry_on_idle_poll(self):
+        for age in (119.999, 120, 120.001):
+            self.dispatch(sample(0))
+            self.deliver(3, 86400)
+            self.finish()
+            self.dispatch(sample(1))
+            self.assertFalse(self.deliver(1, 3600))
+            serial = self.proc.serial
+            self.assertEqual(self.rt.poll(self.w, START + age), age >= 120)
+            self.assertEqual(self.w.plan["t"], START + (15 if age >= 120 else 0))
+            self.assertEqual(self.proc.serial, serial)
+            self.finish()
+            self.rt.reset()
+            self.set_process()
+
+    def test_depth_and_zero_coverage(self):
+        self.dispatch(sample(0))
+        self.deliver(3, 86400)
+        self.finish()
+        self.dispatch(sample(1))
+        self.assertFalse(self.deliver(0, 0))
+        self.assertIsNone(self.rt.candidate)
+        self.assertFalse(self.deliver(1, 86399))
+        self.assertEqual(self.w.plan_meta["horizon_covered_s"], 86400)
+        self.assertTrue(self.deliver(2, 86400))
+        self.assertFalse(self.deliver(3, 604800, False))
+        self.assertTrue(self.deliver(4, 3600, state="complete"))
 
     def test_deadline_and_delayed_terminal(self):
         self.dispatch(sample(0))
@@ -202,13 +257,13 @@ class ContinuityTest(MediumTest):
         self.assertEqual(self.w.forecast_diag["state"], "refining")
         self.dispatch(sample(9))
         self.assertEqual(self.proc.serial, 3)
-        self.assertEqual(self.w.forecast_diag["state"], "timeout")
+        self.assertEqual(self.rt.pending[1]["trigger"]["preempt_reason"], "expired")
         self.assertEqual(self.w.forecast_diag["decision"], "expired")
         self.assertEqual(self.w.plan["t"], START + 15)
         self.proc._accept((3, 2, publication(sample(9), 43200),
                            dict(start=monotonic(), partial=True, final=False, passes=1)))
         self.proc._accept((3, None, None, "exhausted"))
-        self.assertTrue(self.rt.poll(self.w))
+        self.assertTrue(self.rt.poll(self.w, self.now))
         self.assertIsNone(self.rt.pending)
         self.assertEqual(self.w.forecast_diag["state"], "exhausted")
 
@@ -271,7 +326,7 @@ class ContinuityTest(MediumTest):
         frames = process._frames(src, lambda: False)
         for _ in range(4):
             self.proc._accept((self.proc.serial, *next(frames)))
-            self.rt.poll(self.w)
+            self.rt.poll(self.w, self.now)
         self.finish()
         edge = self.w.plan_meta["exact_until"]
         self.assertEqual(edge, START + 86400)
@@ -287,12 +342,12 @@ class ContinuityTest(MediumTest):
             expected = (1, 3, 4)[(i - 1) % 3]
             if expected != 4:
                 self.proc._accept((last, *next(frames)))
-                self.rt.poll(self.w)
+                self.rt.poll(self.w, self.now)
                 self.assertGreaterEqual(self.w.plan_meta["exact_until"], edge)
             stage, pub, marks = next(frames)
             self.assertEqual(stage, expected)
             self.proc._accept((last, stage, pub, marks))
-            self.rt.poll(self.w)
+            self.rt.poll(self.w, self.now)
             d = self.w.forecast_diag
             self.assertEqual(d["changed"], ["todo", "running", "shared.claims"])
             self.assertEqual(d["reason"], "changed")
@@ -358,43 +413,57 @@ class ContinuityTest(MediumTest):
         self.assertTrue(self.deliver(1, 3600))
         self.assertEqual(self.w.plan["t"], src.as_of)
 
-    def test_capacity_drift(self):
-        for peer in (False, True):
-            self.rt.process = None
-            self.rt.reset()
-            self.rt.process = self.proc
-            serial = self.proc.serial
-            for step in range(5):
-                src = sample(0, **capacity(step, peer))
-                src.as_of += step * 16
-                self.dispatch(src)
-                if not step:
-                    self.deliver(3, 86400)
-                self.assertEqual(self.proc.serial, serial + 1 + int(step == 4))
-            self.assertTrue(self.deliver(0, 1800))
-            self.assertTrue(self.w.forecast_diag["preempted"])
+    def test_twenty_combined_frames(self):
+        def noisy(i):
+            flip = i % 2
+            return sample(i, pool_ledgers=({}, {"p": ({}, [(i, flip)], [])}), peer_share=((i, flip),),
+                          peer_wait=(i,), stale_cap_cards=(flip,), cards=(flip,), shut=flip,
+                          bindings={"q": dict(moves={"a": flip})}, joint_wait=(i,), par_level=(i,),
+                          fit=(flip,), ext_cpu=flip, dep_idx=((i, flip),), durs=(i,), eta=(i,),
+                          wait=(), peer_ends=((), ()), **capacity(i))
 
-
-    def test_capacity_drift_since_publication_or_request(self):
-        self.dispatch(sample(0, **capacity(0)))
-        self.deliver(3, 86400)
-        self.finish()
-        def tick(i, delta):
-            src = sample(0, **capacity(delta))
-            src.as_of += i * 16
+        self.dispatch(noisy(0))
+        edge, serial = 0, self.proc.serial
+        for i in range(1, 21):
+            src = noisy(i)
+            todo = json.loads(src.key["todo"])
+            todo[0]["jobs"] += ["extra%d" % j for j in range(i)]
+            src.key["todo"] = json.dumps(todo)
             self.dispatch(src)
-        # 相邻和当前请求都只差两桶，但距发布版已累计四桶。
-        tick(1, 2)
-        tick(2, 4)
-        self.assertEqual(self.proc.serial, 3)
-        self.assertTrue(self.deliver(3, 86400))
-        self.finish()
-        # 回升到发布版附近，与当前请求相差四桶，同样应抢断。
-        tick(3, 6)
-        tick(4, 4)
-        self.assertEqual(self.proc.serial, 4)
-        tick(5, 2)
-        self.assertEqual(self.proc.serial, 5)
+            self.assertEqual(self.proc.serial, serial)
+            for stage in ((0, 1), (2, 3), (4,))[(i - 1) % 3]:
+                self.deliver(stage, (1800, 3600, 43200, 86400, 604800)[stage])
+                self.assertGreaterEqual(self.w.plan_meta["exact_until"], edge)
+                if stage == 3:
+                    self.assertEqual(self.w.forecast_diag["horizon_covered_s"], 86400)
+            self.assertGreaterEqual(self.w.plan_meta["exact_until"], edge)
+            self.assertEqual(self.w.forecast_diag["refinement"], stage)
+            edge = self.w.plan_meta["exact_until"]
+            if stage == 4:
+                self.assertEqual(self.w.plan_meta["horizon_covered_s"], 604800)
+                self.finish()
+                serial += 1
+                self.assertIs(self.proc.request[1], src)
+
+    def test_inventory_survives_unknown(self):
+        a = dict(i=0, uuid="a")
+        b = dict(i=1, uuid="b")
+        for peer in (True, False):
+            def tick(info):
+                inv = _inventory(info)
+                self.dispatch(sample(0, **(dict(peer_inventory={"b": inv}) if peer else dict(inventory=inv))))
+            tick(dict(gpus=[a]))
+            serial = self.proc.serial
+            for u in (89, 91, 87, 84):
+                tick(dict(gpus=[dict(a, util=u)]))
+            for failure in (dict(gpus_stale=True), dict(gpu_error="query"), dict(gpu_procs_ok=False)):
+                tick(dict(gpus=[], **failure))
+            self.assertEqual(self.proc.serial, serial)
+            for cards in ([a, b], [b], [dict(b, i=0)], [a], []):
+                tick(dict(gpus=cards))
+                serial += 1
+                self.assertEqual(self.proc.serial, serial)
+            self.finish()
 
     def test_reuse_deadline_and_return_from_hard_change(self):
         src = sample(0, ext_cpu=False)
@@ -434,19 +503,19 @@ class ProgressTest(MediumTest):
         for i in range(1, 6):
             new = dict(old, **capacity(i))
             self.assertEqual(runtime._same_events(new, old), i < 4)
-            self.assertEqual(_progress(old, dict(new, ext_cpu=True)), i < 4)
-        cards = old["capacity"][-1]
-        for changed in (cards[:1], cards[::-1], (("c", 100), cards[1])):
-            self.assertFalse(_progress(old, dict(old, capacity=(10, 20, 30, changed))))
-        for i in range(3):
-            for value in (None, old["capacity"][i] + 4):
-                cap = list(old["capacity"])
-                cap[i] = value
-                new = dict(old, capacity=tuple(cap))
-                self.assertFalse(_progress(old, new))
-                self.assertFalse(_progress(new, old))
-        for change in (dict(limits=(2,)), dict(fit=(False,)), dict(job_limits=(2,))):
-            self.assertFalse(_progress(old, dict(old, ext_cpu=True, **change)))
+            self.assertIsNone(_control_change(old, dict(new, ext_cpu=True)))
+        for changed in ((), (("b", 90), ("a", 100)), (("c", 100),)):
+            self.assertIsNone(_control_change(old, dict(old, capacity=(10, 20, 30, changed))))
+        self.assertIsNone(_control_change(old, dict(old, fit=(False,))))
+        for change in (dict(limits=(2,)), dict(job_limits=(2,)), dict(gate=True), dict(disk_gate=True)):
+            self.assertTrue(_control_change(old, dict(old, ext_cpu=True, **change)))
+
+    def test_peer_borrowing_gate_ignores_elapsed_time(self):
+        def controls(reason):
+            return {"peer_controls": {"b": _peer_controls(dict(guest=dict(block=reason)))}}
+        old = controls("冷却 1 分钟")
+        self.assertIsNone(_control_change(old, controls("冷却 2 分钟")))
+        self.assertEqual(_control_change(old, controls(None)), "peer_controls")
 
     def test_peer_capacity_and_gates(self):
         old = sample(0, **capacity(0, True)).key
@@ -456,12 +525,12 @@ class ProgressTest(MediumTest):
         for i in range(1, 6):
             new = changes(dict(room, mem=[30 + i, 2, 50], cpu=20 - i))
             self.assertEqual(runtime._same_events(new, old), i < 4)
-            self.assertEqual(_progress(old, new), i < 4)
-        self.assertTrue(_progress(old, changes(dict(room, ocpu=True))))
+            self.assertIsNone(_control_change(old, new))
+        self.assertIsNone(_control_change(old, changes(dict(room, ocpu=True))))
         for change in (dict(cpu=None), dict(cap=10), dict(gate=True), dict(cards=[]),
                        dict(mem=[30, 3, 50]), dict(cards=[[0, 200, 100, "o"]])):
-            self.assertFalse(_progress(old, changes(dict(room, **change))))
-        self.assertFalse(_progress(old, changes(None)))
+            self.assertIsNone(_control_change(old, changes(dict(room, **change))))
+        self.assertIsNone(_control_change(old, changes(None)))
 
     def test_peer_retry_exclusive_and_clock(self):
         from labmon.worker.forecast.snapshot import room_key
@@ -472,71 +541,19 @@ class ProgressTest(MediumTest):
             live = [dict(project="p", name="item", attempt=attempt, t0=t)]
             anchored = _anchor_room("b", view, live, {}, {}, START)
             return sample(0, **shared_room(json.loads(room_key(anchored)))).key
-        self.assertTrue(_progress(key(), key(cpu=2)))
+        self.assertIsNone(_control_change(key(), key(cpu=2)))
         for changed in (key(2), key(t=START + 1), key(mode="host"), key(limit=11)):
-            self.assertFalse(_progress(key(), changed))
-        self.assertFalse(_progress(key(mode="host"), key(mode="host", cpu=2)))
+            self.assertIsNone(_control_change(key(), changed))
+        self.assertIsNone(_control_change(key(mode="host"), key(mode="host", cpu=2)))
 
-    def deps(self, state="pending", target="a", any_ok=False, locked=True, jobs=("b", "c")):
-        row = dict(project="p", root="r", queue="q", jobs=jobs, deps={})
-        if target:
-            row["deps"]["b"] = [["p", target]]
-            if any_ok:
-                row["deps_any"] = row["deps"]
-        idx = {(("p", "c"), "pending")}
-        if state:
-            idx.add((("p", "a"), state))
-        wait = ((KEY, "b", False, 1, (), locked, ()),)
-        return sample(0, todo=json.dumps([row]), shared=(), running=(), wait=wait, dep_idx=frozenset(idx)).key
-
-    def test_dep_states_and_unlock(self):
-        old, done = self.deps(), self.deps("done", locked=False)
-        self.assertTrue(_progress(old, done))
-        self.assertFalse(_progress(done, old))
-        self.assertFalse(_progress(old, self.deps(locked=False)))
-        self.assertFalse(_progress(done, self.deps("done")))
-        gone = self.deps(None, None, locked=False)
-        self.assertTrue(_progress(done, gone))
-        self.assertTrue(_progress(gone, self.deps("done", None, locked=False)))
-        self.assertFalse(_progress(done, self.deps(None, locked=False)))
-        self.assertFalse(_progress(old, gone))
-        for state in ("failed", "unknown", "stale"):
-            bad = self.deps(state)
-            for other in (done, old, gone):
-                self.assertFalse(_progress(bad, other))
-                self.assertFalse(_progress(other, bad))
-            self.assertFalse(_progress(bad, self.deps(state, None)))
-        for hold, spec in ((True, ()), (False, ("host",))):
-            self.assertFalse(_progress(old, dict(done, wait=((KEY, "b", hold, 1, (), False, spec),))))
-
-    def test_untrusted_completion_and_added_job(self):
-        stale = frozenset({("p", "a")})
-        old = dict(self.deps("done"), dep_board_stale=stale)
-        new = dict(self.deps("done", None, locked=False), dep_board_stale=stale)
-        self.assertFalse(_progress(old, new))
-        self.assertFalse(_progress(self.deps("failed", any_ok=True), self.deps("failed", None)))
-        before = self.deps()
-        lane_row, = json.loads(before["todo"])
-        lane_row["jobs"].append("d")
-        lane_row["deps"]["d"] = [["p", "c"]]
-        added = dict(before, todo=json.dumps([lane_row]))
-        self.assertFalse(_progress(before, added))
-        self.assertFalse(_progress(before, dict(added, running=((KEY, "d", 0, START),))))
-        self.assertFalse(_progress(before, dict(before, dep_idx=frozenset())))
-
-    def test_typed_edges_and_queue(self):
-        old = self.deps()
-        for any_ok in (True, False):
-            before = self.deps(any_ok=any_ok)
-            self.assertTrue(_progress(before, self.deps("done", None, locked=False)))
-            self.assertFalse(_progress(before, self.deps(target=None)))
-            self.assertFalse(_progress(before, self.deps(any_ok=not any_ok)))
-            self.assertFalse(_progress(before, self.deps(target="c")))
-            self.assertFalse(_progress(self.deps(target=None), before))
-        self.assertFalse(_progress(old, self.deps(None)))
-        for jobs in (("b",), ("c", "b"), ("b", "c", "d")):
-            self.assertFalse(_progress(old, self.deps(jobs=jobs)))
-        self.assertFalse(_progress(old, self.deps(target="c", jobs=("b", "c", "d"))))
+    def test_derived_policy(self):
+        policy = dict(claim=[dict(pool="p", max_job_min=5)])
+        old = sample(0, policy=json.loads(json.dumps(policy))).key
+        policy.update(external_contended=True, trial_serial=["p"])
+        policy["claim"][0].update(trial_serial=["p"])
+        self.assertIsNone(_control_change(old, dict(old, policy=json.loads(json.dumps(policy)))))
+        policy["claim"][0].update(max_job_min=4)
+        self.assertEqual(_control_change(old, dict(old, policy=json.loads(json.dumps(policy)))), "policy")
 
 
 class StripTest(MediumTest):
@@ -607,6 +624,54 @@ class StripTest(MediumTest):
 
 
 class ProgressInputTest(UnitBase, MediumTest):
+    def test_raw_control_and_trusted_empty(self):
+        self.prepare_chain(3)
+        w, q = self.w, self.q
+        path = Path(q["jobs_path"])
+        rt, proc = self.start_runtime()
+
+        def tick(reason=None):
+            number = proc.serial
+            w.requests([q], False, self.pol)
+            w.queue_durs([q])
+            w.list_state([q])
+            src = self.m.forecast.build_forecast_input(w, [q], [], {}, START, self.pol)
+            rt._dispatch(w, src, dict(key=src.key, start=monotonic(), solve=monotonic()), {})
+            self.assertEqual(proc.serial, number + int(reason is not None or not number))
+            if reason:
+                self.assertEqual(rt.pending[1]["trigger"]["preempt_reason"], reason)
+
+        rows = path.read_text().splitlines()
+        tick()
+        rows.append("extra|true # vram=8")
+        path.write_text("\n".join(rows))
+        tick()
+        with patch.object(self.m.common, "read", return_value=None):
+            tick()
+        tick()
+        for suffix in (" after=item-0", " afterany=item-0", " excl=host", " ram=32", " gpu=2"):
+            rows[-1] = "extra|true #" + suffix
+            path.write_text("\n".join(rows))
+            tick("controls")
+        # 两轮之间删后原样补回，清单内容相同，操作标记仍须换代。
+        self.m.ops._edit_list(path, "\n".join(rows[:-1]), q["state"])
+        path.write_text("\n".join(rows))
+        tick("controls")
+        rows.reverse()
+        path.write_text("\n".join(rows))
+        tick("controls")
+        path.write_text("\n".join(rows[1:]))
+        tick("controls")
+        (self.state / "paused").touch()
+        tick("controls")
+        (self.state / "paused").unlink()
+        tick("controls")
+        (self.state / ".labmon-retries.json").write_text(json.dumps(dict(seq=1, jobs={"item-0": 1})))
+        tick("controls")
+        for i in range(3):
+            (self.state / ("item-%s.done" % i)).touch()
+        tick("empty")
+
     def test_real_worker_queue_completion(self):
         self.hosts.freeze(START)
         self.cards(40000)
@@ -626,10 +691,10 @@ class ProgressInputTest(UnitBase, MediumTest):
         (state / "item-0.done").touch()
         after = capture(1)
         self.assertNotEqual(before.key["todo"], after.key["todo"])
-        self.assertTrue(_progress(before.key, after.key), runtime._plan_changes(before.key, after.key))
+        self.assertIsNone(_control_change(before.key, after.key), runtime._plan_changes(before.key, after.key))
         self.w.running[q["key"]]["excl"] = "host"
         changed = self.m.forecast.build_forecast_input(self.w, [q], [], {}, START + 16, pol)
-        self.assertFalse(_progress(after.key, changed.key))
+        self.assertIsNone(_control_change(after.key, changed.key))
 
     def test_cpu_exclusive_and_quota(self):
         self.hosts.freeze(START)
@@ -644,13 +709,13 @@ class ProgressInputTest(UnitBase, MediumTest):
             low, high = snapshot(self.m.VOID_CPU), snapshot(self.m.VOID_CPU + .1)
             self.assertNotEqual(low["ext_cpu"], high["ext_cpu"])
             self.assertEqual(low["fit"] != high["fit"], mode == "host")
-            self.assertEqual(_progress(low, high), mode != "host")
+            self.assertIsNone(_control_change(low, high))
         self.w._mem_quota_gb = 127
         quota = snapshot(self.m.VOID_CPU + .1)
         self.assertNotEqual(quota["limits"], high["limits"])
-        self.assertFalse(_progress(high, quota))
+        self.assertTrue(_control_change(high, quota))
         self.w._vram_quota_gb = 39
-        self.assertFalse(_progress(quota, snapshot(self.m.VOID_CPU + .1)))
+        self.assertTrue(_control_change(quota, snapshot(self.m.VOID_CPU + .1)))
 
     def prepare_chain(self, count, *, exclusive=False):
         self.hosts.freeze(START)
@@ -697,9 +762,9 @@ class ProgressInputTest(UnitBase, MediumTest):
         first, old, new = (self.capture(i) for i in range(3))
         self.assertEqual(dict(first.key["dep_idx"])["sample", "item-0"], "pending")
         self.assertEqual(dict(old.key["dep_idx"])["sample", "item-0"], "done")
-        self.assertTrue(_progress(first.key, old.key))
+        self.assertIsNone(_control_change(first.key, old.key))
         self.assertFalse(new.key["dep_idx"])
-        self.assertTrue(_progress(old.key, new.key), runtime._plan_changes(old.key, new.key))
+        self.assertIsNone(_control_change(old.key, new.key), runtime._plan_changes(old.key, new.key))
 
     def start_runtime(self):
         rt = self.w._forecast_runtime
@@ -709,7 +774,7 @@ class ProgressInputTest(UnitBase, MediumTest):
         self.addCleanup(rt.close)
         return rt, proc
 
-    def test_pending_host_exclusive_preempts_on_busy_peer_cpu_crossing(self):
+    def test_pending_host_exclusive_recalculates_without_preemption(self):
         self.prepare_chain(2, exclusive=True)
         boundary = self.capture(0)
 
@@ -719,14 +784,14 @@ class ProgressInputTest(UnitBase, MediumTest):
 
         low, high = snapshot(self.m.VOID_CPU - .1), snapshot(self.m.VOID_CPU + .1)
         # 两机都有在跑任务，试放始终失败。只有同伴的整机独占门控翻转。
-        self.assertFalse(_progress(low.key, high.key))
-        self.assertFalse(_progress(high.key, low.key))
+        self.assertIsNone(_control_change(low.key, high.key))
+        self.assertIsNone(_control_change(high.key, low.key))
         self.assertEqual(low.key["fit"], (False, False, False, False))
         self.assertEqual(high.key["fit"], (False, False, False, True))
         for src in (snapshot(None), boundary):
-            self.assertTrue(_progress(low.key, src.key))
+            self.assertIsNone(_control_change(low.key, src.key))
         rt, proc = self.start_runtime()
-        for src, serial in ((low, 1), (boundary, 1), (high, 2)):
+        for src, serial in ((low, 1), (boundary, 1), (high, 1)):
             rt._dispatch(self.w, src, dict(start=monotonic(), solve=monotonic(), key=src.key), {})
             self.assertEqual(proc.serial, serial)
 
@@ -745,7 +810,7 @@ class ProgressInputTest(UnitBase, MediumTest):
                 self.assertNotEqual(fc.key["shared"][0][3], prior["shared"][0][3])
                 self.assertNotEqual(fc.key["shared"][0][4], prior["shared"][0][4])
                 self.assertNotEqual(fc.key["dep_idx"], prior["dep_idx"])
-                self.assertTrue(_progress(prior, fc.key), runtime._plan_changes(prior, fc.key))
+                self.assertIsNone(_control_change(prior, fc.key), runtime._plan_changes(prior, fc.key))
             prior = fc.key
             rt._dispatch(self.w, fc, dict(start=monotonic(), solve=monotonic(), key=fc.key), {})
             self.assertEqual(proc.serial, 1 if not i else 2 + (i - 1) // 3)
@@ -757,7 +822,7 @@ class ProgressInputTest(UnitBase, MediumTest):
                 data["plan_meta"].update(planner_host="t", input_versions={"t": src.as_of})
                 marks = dict(start=monotonic(), passes=1, partial=True, final=False, state="refining")
                 proc._accept((proc.serial, stage, data, marks))
-                rt.poll(self.w)
+                rt.poll(self.w, fc.as_of)
                 meta = self.w.plan_meta
                 self.assertGreaterEqual(meta["exact_until"], edge)
                 edge = meta["exact_until"]
@@ -769,4 +834,4 @@ class ProgressInputTest(UnitBase, MediumTest):
                 self.assertEqual(overview.occ_meta(visible, [])["near_end"], edge)
             if not i or stage == 4:
                 proc._accept((proc.serial, None, None, "exhausted"))
-                rt.poll(self.w)
+                rt.poll(self.w, fc.as_of)

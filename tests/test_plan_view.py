@@ -70,6 +70,37 @@ class PlanViewTest(SmallTest):
                 self.assertEqual(selected["waiting"][0]["name"], "a")
                 self.assertEqual(entries, before)
 
+    def test_joint_control_and_cross_host_progress(self):
+        pv = plan_view.protocol
+        lane = dict(project="p", joint="r", generation=3, shared="pool", requirements={}, ctl="v1")
+        rows = [dict(name=n, host="b", gpus=[0], t0=T + i * 100, t1=T + i * 100 + 80, excl="gpu")
+                for i, n in enumerate("abcd", 1)]
+        agg = dict(joint={"r": [3, pv.digest(list("abcd")), "v1"]}, projects={"p": dict(total=4)})
+        owner = dict(t=T, plan_meta=pv.metadata("a", "a", {"a": T, "b": T}, T, 0, "partial"),
+                     plan=dict(t=T, aggregate=agg, lanes=[dict(lane, jobs=rows)]), running=[])
+        actual = dict(project="p", joint="r", name="c", gpus=[0], t0=T, t1=T + 50, excl="gpu")
+
+        def project(dt, jobs="bcd", running=(), drain=False, **fields):
+            todo = dict(lane, jobs=list(jobs))
+            todo.update(fields)
+            peer = dict(t=T + dt, todo=[todo], running=list(running), shared_lists=[dict(joint="r", generation=3, drain=drain)])
+            return pv.project({"a": owner, "b": peer})["a"]
+
+        for dt in (2, 5, 15, 22):
+            for jobs, claimed, runs, expected in (("bcd", [], [], "bcd"), ("abcd", ["a"], [], "bcd"),
+                                                   ("bcd", ["b"], [actual], "d"), ("bcde", ["b"], [], "cd")):
+                view = project(dt, jobs, runs, claimed=claimed)
+                self.assertNotIn("aggregate_strip_reason", view["plan_meta"])
+                self.assertEqual(view["plan"]["aggregate"], agg)
+                self.assertEqual([j["name"] for j in view["plan"]["lanes"][0]["jobs"]], list(expected))
+            for fields in (dict(generation=4), dict(jobs="abc", ctl="v2"), dict(jobs="abce", ctl="v3"),
+                           dict(jobs=""), dict(drain=True), dict(jobs="bc", ctl=None)):
+                result = project(dt, **fields)
+                self.assertNotIn("aggregate", result["plan"])
+                self.assertEqual(result["plan_meta"]["aggregate_strip_reason"], "joint_generation")
+            conflict = project(dt, running=[dict(actual, name="other", t1=T + 260)])
+            self.assertEqual(conflict["plan_meta"]["aggregate_strip_reason"], "conflict")
+
     def test_joint_pending_matches_input_during_claims(self):
         pv = plan_view.protocol
         lane = dict(project="p", generation=3, joint="reg", requirements={}, jobs=["a", "b"])
@@ -183,6 +214,34 @@ class PlanViewTest(SmallTest):
             self.assertEqual(selected[1]["status"]["waiting"], [dict(st["waiting"][0], start=None)])
             occ = overview.occupancy(selected, [], T)
             self.assertEqual([(j["n"], j["st"]) for rows in occ.values() for j in rows], [("live", "run")])
+
+    def test_planner_clock_and_coverage(self):
+        self.a["clock_skew"] = -17
+        for skew in (-10, -2, 0, 2, 10):
+            self.b["clock_skew"] = skew
+            for seconds, complete, state in ((-1, True, "incomplete"), (0, False, "incomplete"),
+                                              (120, False, "incomplete"), (120, True, "ready")):
+                self.b["status"]["plan_meta"].update(complete=False, stale_reason="partial",
+                    horizon_covered_s=seconds, precision=dict(near_complete=complete))
+                meta = self.timeline_meta()
+                for h in plan_view.hosts([self.a, self.b]):
+                    summary = overview.occ_meta(h, [dict(st="run", t0=T - 60, t1=T + 600)])
+                    self.assertEqual(summary["plan_t"], T - skew)
+                    self.assertEqual(summary["near_end"], T - skew + max(0, seconds))
+                    self.assertEqual(summary["plan_state"], state)
+                    self.assertEqual(meta[h["id"]]["plan_t"], T - skew)
+                    if meta[h["id"]]["plan_state"] == "ready":
+                        self.assertGreater(meta[h["id"]]["near_end"], T - skew)
+
+    def test_busy_component_needs_no_future_launch(self):
+        for h in (self.a, self.b):
+            st = h["status"]
+            st["plan"]["lanes"] = []
+            st["plan_meta"].update(stale_reason="partial", complete=False, horizon_covered_s=120)
+            st["running"] = [dict(name=h["id"], project="proj", t0=T - 60, t1=T + 900, gpus=[0])]
+        meta = self.timeline_meta()
+        for hid in ("node-a", "node-b"):
+            self.assertEqual(meta[hid], dict(plan_t=T, plan_state="ready", near_end=T + 120))
 
     def test_plan_state_before_window_and_reason_whitelist(self):
         raw = self.b["status"]["plan_meta"]
@@ -616,6 +675,7 @@ class PlanContinuityTest(SmallTest):
         job.update(timeout_at=T + 170, timeout_risk=True, truncated=True, natural_t1=T + 400)
         old = self.timeline([a, b], T, {})
         gap = self.timeline(self.entries, T + 70, old)
+        self.assertEqual(gap["occ_meta"]["fallback"]["node-a"]["plan_t"], T - 20)
         row, = gap["occ"]["node-b"]
         self.assertEqual((row["t0"], row["timeout_at"], row["natural_t1"]), (T + 100, T + 150, T + 380))
         self.assertTrue(row["timeout_risk"] and row["truncated"])

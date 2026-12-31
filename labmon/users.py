@@ -4933,26 +4933,33 @@ def _known_job_end(visible, own, named, exclude):
     return end
 
 
-def _far_meta(selected, allowed, own, detail, exclude, meta):
+def _far_end(meta, pid, end, detail):
+    if not end:
+        if detail:
+            meta.setdefault("missing", set()).add(pid)
+        return
+    meta["plan_end"] = max(meta.get("plan_end") or end, end)
+    if detail:
+        meta["jobs_done_ts"] = max(meta.get("jobs_done_ts") or end, end)
+
+
+def _far_meta(plans, allowed, own, detail, exclude, meta):
     """时间轴覆盖所有可见占用。作业完成时间只计有项目明细权限的部分。"""
     far = set()
-    for plan in PV.far_plans(selected):
+    for plan in plans:
         for pid, targets, end in plan.scoped_ends():
             if targets & allowed:
                 far.add(plan.key)
             if not targets <= allowed:
                 continue
-            if not end or pid in exclude:
-                continue
-            meta["plan_end"] = max(meta.get("plan_end") or end, end)
-            if pid in own or targets <= detail:
-                meta["jobs_done_ts"] = max(meta.get("jobs_done_ts") or end, end)
+            if pid not in exclude:
+                _far_end(meta, pid, end, pid in own or targets <= detail)
         if plan.component and plan.host in allowed:
             far.add(plan.key)
     return far
 
 
-def _occ_summaries(snap, selected, hosts, visible, far):
+def _occ_summaries(snap, selected, hosts, visible, far, fallback):
     from . import overview as OV
     summaries: dict = {}
     versions = set()
@@ -4965,13 +4972,16 @@ def _occ_summaries(snap, selected, hosts, visible, far):
         projection = st.get("plan_meta") or {}
         partial = None
         if projection.get("stale_reason") == "partial":
-            leader = by_id.get(projection.get("planner_host"), h)
-            partial = PV.partial_meta(leader, version in far)
+            partial = PV.partial_meta(h, version in far)
         if summary := OV.occ_meta(h, visible.get(hid, []), partial=partial):
             summaries[hid] = summary
             if ref := (snap.get("occ_meta") or {}).get("fallback", {}).get(hid):
                 summary.update(plan_t=ref["plan_t"], plan_state="incomplete", reuse=summary["reason"])
                 version = ref["plan_version"]
+            if carried := fallback.get(projection.get("planner_host")):
+                source = carried["source"]
+                version = PV.protocol.digest([version, PV.version(source["status"])])
+                summary["far_agg"] = True
             if version:
                 versions.add(version)
     if versions:
@@ -5072,6 +5082,56 @@ def _occ_slots(snap, pools):
             if is_pool_id(p.get("host_id")) and (pools is None or p.get("id") in pools)}
 
 
+def _visible_far(snap, selected, hosts, pools, slots):
+    """当前版按池可见。旧版还须看得到规划机，并逐池确认仍有授权的活跃成员。"""
+    from . import overview as OV
+    refs = (snap.get("occ_meta") or {}).get("far_fallback") or {}
+    if not refs:
+        return {}, {}
+    by_id = {h["id"]: h for h in selected if h.get("id") in hosts}
+    accepted, extra = {}, {}
+    for planner in refs.keys() & by_id.keys():
+        rows = {}
+        OV._far_occupancy(rows, [by_id[planner]], None, fallback=refs)
+        targets = _far_targets(snap, rows, by_id, pools)
+        active = {slot for keys in targets.values() for slot in keys}
+        if not rows or not rows.keys() <= ({planner} | (slots & active)):
+            continue
+        accepted[planner] = refs[planner]
+        for target, items in rows.items():
+            extra.setdefault(target, []).extend(items)
+    return accepted, extra
+
+
+def _occ_estimates(snap, selected, visible, hosts, slots, pools, own, detail, exclude, times, meta, fallback):
+    named = detail | slots if detail is not None else set()
+    if "jobs_done_ts" in meta:
+        meta["jobs_done_ts"] = _known_job_end(visible, own, named, exclude)
+    plans = list(PV.far_plans(selected, fallback=fallback))
+    allowed = {h for h in hosts if not is_pool_id(h)} | slots
+    far = _far_meta(plans, allowed, own, named, exclude, meta)
+    summaries = _occ_summaries(snap, selected, hosts, visible, far, fallback)
+    _project_far(summaries, snap, selected, hosts, visible, pools, own, named, exclude, times)
+    if summaries:
+        meta["occ_meta"] = summaries
+    missing = PV.uncovered_projects(selected, plans, hosts)
+    meta.setdefault("missing", set()).update(p for h, p in missing if p not in exclude and (p in own or h in named))
+    if fallback:
+        meta["carried"] = _carried_ends(plans, fallback, snap, exclude)
+
+
+def _carried_ends(plans, fallback, snap, exclude):
+    """裁过车道的项目不能复原整项目时刻。"""
+    counts = {p["id"]: len(p.get("lanes") or ()) for p in snap.get("projects") or ()}
+    carried = {}
+    for plan in plans:
+        if plan.host in fallback:
+            for pid in plan.projects.keys() - exclude:
+                prior, _ = carried.get(pid, (0, None))
+                carried[pid] = max(prior, plan.eta(pid)), counts.get(pid)
+    return carried
+
+
 def _overview_occ(snap, own, hosts, since, *, pools=None, detail=None, exclude=None, people=None, times=None,
                   plan_from: float | None = None, plan_until: float | None = None, plan_only: bool = False,
                   pin_plans: set[tuple[str | None, str | None]] | None = None, pin_hosts: bool = False, meta: dict | None = None):
@@ -5083,7 +5143,11 @@ def _overview_occ(snap, own, hosts, since, *, pools=None, detail=None, exclude=N
             meta["plan_end"] = None
         return {}
     slots = _occ_slots(snap, pools)
+    selected = PV.hosts(snap.get("hosts") or [])
     visible = {k: v for k, v in raw.items() if (k in slots if is_pool_id(k) else str(k) in hosts)}
+    fallback, extra = _visible_far(snap, selected, hosts, pools, slots)
+    for target, rows in extra.items():
+        visible[target] = visible.get(target, []) + rows
     if detail is None:
         people = people or _ProjectPeople(snap, pools)
         if times is None:
@@ -5095,16 +5159,48 @@ def _overview_occ(snap, own, hosts, since, *, pools=None, detail=None, exclude=N
         plan_only=plan_only, pin_plans=pin_plans, pin_hosts=pin_hosts, meta=meta, vis_pools=set(pools) if pools is not None else None,
     )
     if meta is not None:
-        selected = PV.hosts(snap.get("hosts") or [])
-        named = detail | slots if detail is not None else set()
-        if "jobs_done_ts" in meta:
-            meta["jobs_done_ts"] = _known_job_end(visible, own, named, exclude or ())
-        far = _far_meta(selected, {h for h in hosts if not is_pool_id(h)} | slots, own, named, exclude or (), meta)
-        summaries = _occ_summaries(snap, selected, hosts, visible, far)
-        _project_far(summaries, snap, selected, hosts, visible, pools, own, named, exclude, times)
-        if summaries:
-            meta["occ_meta"] = summaries
+        _occ_estimates(snap, selected, visible, hosts, slots, pools, own, detail, exclude or (), times, meta, fallback)
     return cleaned
+
+
+def project_forecast(view, viewer):
+    """项目页只在完成权限裁剪后读显示回填，绝不写回采集或调度快照。"""
+    from . import collect as CL, overview as OV
+    board = OV.current_occ(OV.snapshot())
+    if not (board.get("occ_meta") or {}).get("far_fallback"):
+        return view
+    _, _, hosts, _, _ = _view_scope(viewer, board)
+    allowed = _admin_pool_filter(viewer, pools()) if viewer.role == "admin" else _visible_pools(viewer)
+    selected = PV.hosts(board["hosts"])
+    refs, _ = _visible_far(board, selected, hosts, allowed, _occ_slots(board, allowed))
+    if not any(view.get("id") in ref["source"]["status"]["plan"]["aggregate"]["projects"] for ref in refs.values()):
+        return view
+    entries = {h["id"]: h for h in selected}
+    ends = PV.project_ends(entries, view.get("id"), fallback=refs)
+    if ends:
+        CL._recompute_all_done_ts(view, board["generated"], ends)
+    return view
+
+
+def _project_estimate(project, meta):
+    pid = project.get("id")
+    if pid in meta["missing"]:
+        return dict(project, all_done_ts=None)
+    end, count = meta.get("carried", {}).get(pid, (None, None))
+    lanes = project.get("lanes") or ()
+    if end and len(lanes) == count and any(ln.get("unfinished") for ln in lanes):
+        return dict(project, all_done_ts=max(end, project.get("all_done_ts") or 0))
+    return project
+
+
+def _job_estimates(out, meta):
+    if meta.get("missing"):
+        out["jobs_done_complete"] = False
+    if meta.get("carried") or meta.get("missing"):
+        out["projects"] = [_project_estimate(p, meta) for p in out.get("projects") or ()]
+    ends = [p.get("all_done_ts") for p in out.get("projects") or ()]
+    ends.append(meta.get("jobs_done_ts"))
+    out["jobs_done_ts"] = max((t for t in ends if _fin(t)), default=None)
 
 
 def _inline_occ(out, snap, own, hosts, since, lite, *, pools, detail=None, exclude=None, people=None, times=None):
@@ -5120,9 +5216,7 @@ def _inline_occ(out, snap, own, hosts, since, lite, *, pools, detail=None, exclu
         out["occ_meta"] = meta["occ_meta"]
     if meta.get("plan_end") is not None:
         out["occ_plan_end"] = meta["plan_end"]
-    ends = [p.get("all_done_ts") for p in out.get("projects") or ()]
-    ends.append(meta.get("jobs_done_ts"))
-    out["jobs_done_ts"] = max((t for t in ends if _fin(t)), default=None)
+    _job_estimates(out, meta)
     if lite:
         out.update(occ_days=VIEW_LITE_OCC_DAYS, occ_plan_until=until, occ_plan_more=bool(meta.get("plan_more")))
         _mark_omitted_cpu_occ(out["hosts"], snap["occ"], out["occ"])

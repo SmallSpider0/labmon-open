@@ -209,16 +209,23 @@ def row_key(ln, job):
     return ln.get("project"), path, job.get("name")
 
 
+def _revoked(st, sl):
+    return sl.get("drain") or "joint_scope" in st and sl["joint"] not in st["joint_scope"]
+
+
 def joint_versions(states, evidence=None):
     """按代次、快照时刻选择完整待办，同刻优先采用有明细的清单。"""
     versions, latest, pending = {}, {}, {}
     for st in states:
         for sl in st.get("shared_lists") or ():
             rid = sl.get("joint")
-            if rid:
-                versions[rid] = max(sl.get("generation") or 0, versions.get(rid, 0))
-                if sl.get("empty"):
-                    _note_joint(st, sl, latest, pending, evidence, False)
+            if not rid:
+                continue
+            versions[rid] = max(sl.get("generation") or 0, versions.get(rid, 0))
+            if evidence is not None and _revoked(st, sl):
+                evidence[rid, "revoked"] = True
+            if sl.get("empty"):
+                _note_joint(st, sl, latest, pending, evidence, False)
         for lane in st.get("todo") or ():
             if lane.get("joint") and "requirements" in lane:
                 _note_joint(st, lane, latest, pending, evidence, True)
@@ -243,20 +250,25 @@ def _note_joint(st, lane, latest, pending, evidence, detail):
 def _summary_valid(leader, versions, evidence, live):
     gens, pending = versions
     summary = (leader.get("plan") or {}).get("aggregate") or {}
-    for rid, (gen, stamp) in summary.get("joint", {}).items():
+    for rid, (gen, stamp, *control) in summary.get("joint", {}).items():
         lane = evidence.get(rid, {})
         current = lane.get("generation") or 0
-        if max(gens.get(rid, 0), current) > gen:
+        if max(gens.get(rid, 0), current) > gen or (rid, "revoked") in evidence:
             return False
         if rid not in pending or current < gen:
             continue
-        names = pending[rid]
-        # 新认领仍在完整待办里。发布前已占用、冻结或待核验的行则不在推演输入里。
-        if digest(sorted(names)) != stamp:
-            available = sorted(n for n in names if row_key(lane, {"name": n}) not in live)
-            if digest(available) != stamp:
-                return False
+        if not _joint_match(lane, pending[rid], stamp, control, live):
+            return False
     return True
+
+
+def _joint_match(lane, names, stamp, control, live):
+    if not names:
+        return False
+    if control and control[0] and lane.get("ctl"):
+        return control[0] == lane["ctl"]
+    # 旧协议兼查完整待办与排除在跑、认领、冻结后的集合。
+    return digest(sorted(names)) == stamp or digest(sorted(n for n in names if row_key(lane, {"name": n}) not in live)) == stamp
 
 
 def current_row(lane, name, versions):
@@ -318,7 +330,7 @@ def _filter_lane(ln, cur, live, versions, seen, st):
             if m:
                 jobs.append(m)
         elif not current_row(ln, key[-1], versions):
-            reason = "joint_generation"
+            # 同代已完成的行只退出近景。控制版本和旧协议清单摘要统一在 _summary_valid 核对。
             continue
         elif sh and key[1] and (key in seen or seen.add(key)):
             reason = "duplicate"

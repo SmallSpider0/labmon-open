@@ -44,6 +44,27 @@ class RefinementTest(MediumTest):
         updated, _ = process._step(src, lambda: False, 1, 300)
         self.assertNotEqual(local["plan_meta"]["plan_version"], updated["plan_meta"]["plan_version"])
 
+    def test_control_version_reaches_tail(self):
+        src = workload([dict(lane("p", 480, joint="reg"), generation=3)], cards=1)
+        q, = src.queues[1].values()
+        src.queues = ([], {q["key"]: dict(q, ctl="control")}, *src.queues[2:])
+        first, _ = process._step(src, lambda: False, 1, 300)
+        self.assertEqual(first["plan"]["aggregate"]["joint"]["reg"][2], "control")
+
+    def test_overflow_at_initial_event_excludes_all_tied_rows(self):
+        for local in (False, True):
+            src = workload([lane("p", 480)], cards=4)
+            if local:
+                src.queues = (list(src.queues[1].values()), {}, {}, *src.queues[3:])
+            with patch.object(process, "_ROW_LIMIT", 1):
+                data, marks = process._step(src, lambda: False, 1, 300)
+            self.assertTrue(marks["capped"])
+            self.assertFalse(data["starts"])
+            self.assertEqual(data["plan_meta"]["exact_until"], src.as_of)
+            self.assertEqual(data["plan_meta"]["horizon_covered_s"], 0)
+            self.assertFalse(data["plan_meta"]["precision"]["near_complete"])
+            self.assertEqual(data["plan"]["aggregate"]["projects"]["p"]["total"], 480)
+
     def test_medium_joint_progresses_to_completion(self):
         source = workload([lane("p", 640, minutes=6, joint="j")], [lane("q", 480, minutes=6)], limits=(8, 8))
         # 同步驱动子进程的求解循环，逐档收取，避免较快的下一档覆盖单槽。
@@ -172,13 +193,14 @@ class RefinementTest(MediumTest):
 
         def publish(serial, queues):
             src = workload(queues)
-            src.key = {"todo": json.dumps(queues)}
+            self.now = src.as_of
+            src.key = {"todo": json.dumps(queues), "topology": tuple(q["project"] for q in queues)}
             src.peer_versions = ()
             frames = process._frames(src, lambda: False)
             rt.process = SimpleNamespace(request=None, submit=lambda _: serial, poll=lambda: (serial, *next(frames)))
             now = time.monotonic()
             rt._dispatch(w, src, dict(start=now, solve=now, key=src.key), {})
-            self.assertTrue(rt.poll(w))
+            self.assertTrue(rt.poll(w, self.now))
 
         publish(1, [lane("p", 12)])
         self.assertTrue(w.plan_meta["aggregate_complete"])
@@ -188,10 +210,10 @@ class RefinementTest(MediumTest):
         publish(2, [lane("p", 10000), blocked])
         first = w.starts
         self.assertTrue(first)
-        self.assertTrue(rt.poll(w))
+        self.assertTrue(rt.poll(w, self.now))
         self.assertIsNotNone(rt.pending)
         while rt.pending:
-            self.assertTrue(rt.poll(w))
+            self.assertTrue(rt.poll(w, self.now))
         self.assertLessEqual(len(w.starts), 4096)
         self.assertTrue(first.items() < w.starts.items())
         self.assertFalse(w.plan_meta["aggregate_complete"])

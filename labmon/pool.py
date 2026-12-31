@@ -1223,11 +1223,13 @@ def _pool_drain_stats(
                         continue
                     if is_shared and not j.get("run"):
                         continue
-                    tv = _num_or_none(j.get("t1"))
+                    tv = _num_or_none(PV.queued_times(j, PV.clock_skew(by_host[hid_s])).get("t1"))
                     if tv is not None and tv > t and (max_t1 is None or tv > max_t1):
                         max_t1 = tv
             elif not is_shared:
                 ev = _num_or_none(ln.get("end"))
+                if ev is not None:
+                    ev -= PV.clock_skew(by_host[hid_s])
                 if ev is not None and ev > t and (max_t1 is None or ev > max_t1):
                     max_t1 = ev
     index = _PoolQueueIndex(pid, pcfg, list(regs), by_host)
@@ -1754,7 +1756,7 @@ def _pool_queue_plan(index: _PoolQueueIndex, by_host: _Hosts) -> tuple[_Rows, _P
             ordered_consumers.append((hid, st))
     plan_seq = 0
     for hid, st in ordered_consumers:
-        offset = PV.clock_skew(by_host[hid])
+        offset = PV.planner_skew(by_host[hid])
         for ln in (st.get("plan") or {}).get("lanes") or []:
             if not isinstance(ln, dict) or ln.get("shared") != index.pid:
                 continue

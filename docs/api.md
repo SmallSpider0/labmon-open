@@ -563,12 +563,13 @@ Schema v10 新增 `colab_public_submissions`。池配置的 `provider_state.publ
 - **时间线估时与计划年龄**。登录后，`/overview.json` 与 `/api/overview/occ.json`（含 `plan_only=1`）共用以下可选字段。时刻均为 Unix 秒。
   - `occ[主机][]` 的 `run`、`plan` 行可带字符串 `est_kind`。`overrun` 表示已超估时，预计结束会随运行延后。`rough` 表示无可靠时长，按统计或缺省时长估计释放。两者同时成立时优先标超时。正常历史、进度、显式估时和未记录来源的旧计划省略该字段。准备阶段和历史行不标。匿名行保留枚举，沿用原有结束时间裁剪，缺少结束时间时不补造。
   - `occ_meta.plan_version` 是可见物理机所属分量的版本摘要（24 位十六进制）。单分量通常与项目车道、池排期和依赖预测共用版本，多分量按版本去重排序后汇总。整版拒绝或发布机远景撤销时，原因计入分量版本。恢复时同步换版。缓存命中和软节流沿用原版。无可见版本时省略。原始成员、推演机和输入版本不下发。
-  - `occ_meta[主机]` 只含可见物理机的摘要。有效的 `status.plan.t` 记为 `plan_t: number`，计划年龄为 `max(0, generated - plan_t)` 秒。worker 仅在硬截止或退避沿用旧版时附 `reuse: "budget"`。新近景不补旧行，撤掉远景或换主后不从旧版补桶。若分量暂缺整版未来排期，总览可在原计算后 90 秒内显示上版同盘同清单仍待办的行，保留原 `plan_t` 和版本，标 `incomplete`，`reuse` 与 `reason` 同为 `budget`、`no_fc` 或 `peer_stale`。只影响时间线。回填复核认领、授权代次、移池、试跑和限时。暂停、排空、资源冲突或缺少必要超时证据时撤下受阻行。有投影状态时可单独返回状态。存在直投远景或授权可承接共享池远景时另附 `far_agg: true`、可选 `far_slots: string[]`（已授权且当前活跃可承接的池来源键，离线/排空/维护阻断/退池不列出）与可选 `far_join: int`（完整可见近景最晚结束与 `near_end` 的较大值，向上取整）；原始 `occ["pool:<id>"]` 不复制到 `occ[主机]`，同一快照的 lite/full/`view_occ` 返回等价元数据。无摘要省略整个对象。
-  - `plan_state` 在分窗前判定。可选的 `reason` 只取下列八个值，其他原因省略。按以下顺序判定。
-    - `invalid` 表示整版拒绝，原因是 `conflict` 或 `job_policy`。保留真实运行与待办，清除旧预测。
+  - `occ_meta[主机]` 只列可见物理机。分量共用规划机校时后的 `plan_t`，年龄取 `max(0, generated - plan_t)`。近景边界 `near_end` 为起点加非负覆盖秒数。共享池远景只存于 `occ["pool:<id>"]`。直投或可承接远景的机器带 `far_agg: true`。可选的 `far_slots` 列当前获权且有活跃成员承接的池键，`far_join` 取可见近景最晚结束和边界的较大值，向上取整。首屏与分窗共用摘要。
+  - `budget`、`no_fc`、`peer_stale` 时，整版缺排期可沿用原计划起点后 90 秒内仍待办且无冲突的行，保留原 `plan_t` 和版本，`reuse` 记原因。新近景不补旧行。上述中断或暂缺摘要时，若共享盘、分量、规划机、清单控制版本、资源与策略均未变，且规划机可见、池仍获权，可显示原 `computed_at` 校时后未满 120 秒的完整远景。沿用原桶和项目估时，连续回填不续期。换代、撤单、清空、替换、重试、换主、退池、撤权、冲突或已全量排完立即撤下。回填只供显示。仍有未覆盖待办时，`jobs_done_complete: false` 表示 `jobs_done_ts` 只到已知任务，不能作为全部完成时间。
+  - `plan_state` 在分窗前判定，`reason` 仅返回以下已知原因。
+    - `invalid` 表示整版拒绝，原因是 `conflict` 或 `job_policy`。保留真实运行与待办。
     - `reused` 表示正常复用，原因是 `hit` 或 `soft_throttled`。
-    - `incomplete` 表示 `peer_stale`、`budget`、`no_fc`、`stale` 或计划不完整。软预算内已排出的近景正常显示，状态为 `incomplete`，不附 `reuse`。
-    - 其余计划按实际落机判定。有未来 `plan` 块或已排定开始时刻的本机等待任务为 `ready`，合法无排期为 `empty`。
+    - `incomplete` 表示 `peer_stale`、`budget`、`no_fc`、`stale` 或近景不足。零覆盖或近景未完成时仍可展示远景。
+    - `ready` 表示有有效排期。分段推演须有正覆盖，`near_end > plan_t`，可包含整段正忙的机器。完整计划无未来排期时为 `empty`。
   - 可选的 `gap: {kind: "par_limited", t0, t1, par, cards, idle}` 说明计划起点至首次占卡变化间已证实的并行限制。区间为 `[t0, t1)`，整数 `par` 为其中一条受限清单的并行上限，`cards` 为主机卡数，`idle` 为原计划未占的卡数。仅当本机清单窗口已满、还有待跑单卡任务、调高并行数重推能提前完工且确实用到原计划空卡时返回。区间最晚止于重推新增任务结束。该原因只解释至少一张空卡，不能据此断定所有空卡都可用。共享清单、无重推证据或证据与当前占用不符时不标。摘要不含项目、队列、任务、路径、其他主机或重推明细。
 - **联合清单排队**。`joint_status` 取 `expected`（预计本池）、`shared`（其他池也可接）、`eligible`（可承接）、`nofit`（本池规格不足）或 `skipped`（本池因单格时长上限或缺少依据跳过，由其他合规池承接）。每个池的 `queue.queued_total` 计本池专属排队，`backlog` 保留本池共享清单待领口径。`joint_eligible` 计本池可参与的联合行，`joint_waiting` 仅计等待归属本池的联合行。详情与分页包含两类任务，截断时 `items_total` 为完整条数。本人联合行带 `joint` 登记标识和 `generation`，`wait_pool` 受可见范围限制。匿名行只用 `joint=true` 标识联合。总览 `sched.unique_queued` 按可见项目去重，`pool.unique_queued` 在分页前按可见池取并集。`pool.my_unique_queued` 只计其中本人项目的普通排队与联合待领，跨池同一行只计一次，不含池外任务。旧快照缺字段时数量未知。`my_stat.queued` 仍按公平等待归属计数。
 - **总览共享清单预计时段**（`/overview.json` 与 `/api/overview/occ.json`）共用 `occ`。算力池按清单去重后按时间窗返回有效时段。新增项带 `pool_plan: true`、`st: "plan"`、秒级 `t0 < t1` 和原有 `p/n/lane/g`。积压推演机（精确 DES 与流体）对共享清单输出目标主机具体物理卡号 `gpus`（纯 CPU 为 `[]`），已知目标与有效卡号的直接写入 `occ[主机 id]`（纯 CPU 在目标主机用 `g: []`）。仅缺目标或卡号缺失/无效时兜底写入 `occ[pool.pools[i].host_id]`（默认池 `pool`，命名池 `pool:<id>`），无待领项则省略该键。池行的 `g: []` 表示未定位，所需卡数 `gpu_n` 为非负整数，未知时省略。池行仅管理员和池成员可见，非本人明细沿用下文占用脱敏规则。预计块不参与主机负载、留卡或项目页事件。

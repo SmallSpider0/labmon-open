@@ -56,7 +56,8 @@ class QueueRmForceTest(SmallTest):
         self.assertEqual(self.on_disk(), before)
 
         self.assertEqual(self.rm(cascade_after=True), {**preview, "dry_run": False})
-        self.assertEqual(list(self.state.iterdir()), [self.state / "attempts.json"])
+        self.assertCountEqual(self.state.iterdir(), [self.state / "attempts.json", self.state / ".labmon-control"])
+        self.assertTrue((self.state / ".labmon-control").read_text().isdigit())
         self.assertEqual(self.jobs.read_text(), "# labmon: par=3\njob_3 | true\n")
         self.assertEqual((self.state / "attempts.json").read_text(), '{"job_1": 1, "job_2": 1}')
         self.assertFalse(queue.holds(self.q, "job_1", 1234, "srv-a", 1))

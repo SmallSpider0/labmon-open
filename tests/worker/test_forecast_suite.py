@@ -194,7 +194,7 @@ class ForecastSuite(FirstDispatchMixin, UnitBase, MediumTest):
 _FORECAST_LAYERS = (
     "base res_index wake frontier rate snapshot windows room keys input pool.peer pool.placement "
     "pool.dispatch pool.bulk fluid pool engine passes collect result protocol solvers.exact "
-    "solvers.indexed solvers.hybrid solvers process runtime"
+    "solvers.hybrid solvers process runtime"
 ).split()
 
 

@@ -304,4 +304,4 @@ class RoomProtocolTest(UnitBase, SmallTest):
             current.write_text("job-a 123 2025-01-01 00:00:00 host-b a%d\n" % attempt, encoding="utf-8")
             self.assertIn("shared.claims", run(10 + attempt)["changed"])
         q["drain"] = True
-        self.assertIn("queues", run(13)["changed"])
+        self.assertIn("topology", run(13)["changed"])

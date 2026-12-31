@@ -120,11 +120,11 @@
 | 108 | 调度设置下发、限长与权重写回 | `config.normalize_max_job_min` / `overview.job_limit_projects` / `config.priority_admins` / `config.sched` / `set_pool_member_weight` | [→](concepts/pool.md#c108) |
 | 109 | 目标暂停、项目级暂停/优先 | `config.set_target_pause` / `worker.pure.target_pause_hit` | [→](concepts/worker.md#c109) |
 | 110 | 看板写给 worker 的文件下发通道 | `worker.queue.joint_update` / `joint_queues`、`worker.pure.joint_authorized`、`overview._to_worker` / `_refresh_joint_sched`，经 `overview.fetch`或 `link.link_for(h).put`下发 | [→](concepts/worker.md#c110) |
-| 111 | 分量推演与分池记账 | `worker.forecast.input._progress` / `_dep_progress` / `_edges_met`、`worker.forecast.keys._near_capacity`、`ForecastRuntime._publish` / `_release`、`worker.plan_view.topology` / `strip_aggregate` / `_policy_matches` / `project` / `_conflict` / `interval_conflict` / `same_run`、`plan_view.queued_times` / `version` / `carry_allowed` / `carry_conflict`、`worker.pure.shared_components`、`worker.forecast_room.shared_list_rows`、`worker.forecast_input.ForecastInput` / `_claim_samples` / `_SimInputs` / `_BacklogInputs`、`worker.forecast.frontier.has_bans` / `LaneFrontier` / `HostResIndex.snapshot` / `WakeBook.early`、`worker.forecast.base.ext_paused` / `rate._ps_sync` / `solvers.hybrid._Tail`、`worker.forecast_pool.backlog_sched` / `_BacklogRunner._windows` / `_refill_priv` / `_PoolLedger`、`fit` | [→](concepts/worker.md#c111) |
+| 111 | 分量推演与分池记账 | `worker.queue.control` / `control_id`、`worker.forecast.input._inventory`、`worker.forecast.keys._control_change` / `_near_capacity`、`ForecastRuntime._publish` / `_release`、`worker.plan_view.topology` / `strip_aggregate` / `_policy_matches` / `project` / `_conflict` / `interval_conflict` / `same_run`、`plan_view.queued_times` / `version` / `carry_allowed` / `carry_conflict`、`worker.pure.shared_components`、`worker.forecast_room.shared_list_rows`、`worker.forecast_input.ForecastInput` / `_claim_samples` / `_SimInputs` / `_BacklogInputs`、`worker.forecast.frontier.has_bans` / `LaneFrontier` / `HostResIndex.snapshot` / `WakeBook.early`、`worker.forecast.base.ext_paused` / `rate._ps_sync` / `solvers.hybrid._Tail`、`worker.forecast_pool.backlog_sched` / `_BacklogRunner._windows` / `_refill_priv` / `_PoolLedger`、`fit` | [→](concepts/worker.md#c111) |
 | 112 | 依赖链空等唤醒 | `depchain.dep_chain_wakes` | [→](concepts/worker.md#c112) |
 | 113 | 工作台在跑任务预计结束 | `etaOf`（overview_js/home.js） | [→](concepts/ui.md#c113) |
 | 114 | 超时任务剩余时长兜底估计 | `worker.pure.overrun_left` | [→](concepts/worker.md#c114) |
-| 115 | 各卡与纯 CPU 占用时间线归并及视窗流式加载 | `plan_view.far_plans`、`pool.active_pool_member`、`overview.occupancy` / `occ_meta`、`users.view_occ` / `_overview_occ` / `_inline_occ` / `clean_occ` / `occ_window` / `_project_far` | [→](concepts/worker.md#c115) |
+| 115 | 各卡与纯 CPU 占用时间线归并及视窗流式加载 | `plan_view._plan_base` / `timeline` / `far_plans` / `project_ends`、`pool.active_pool_member`、`overview.occupancy` / `occ_meta`、`users.view_occ` / `_overview_occ` / `_inline_occ` / `clean_occ` / `occ_window` / `_project_far` | [→](concepts/worker.md#c115) |
 | 116 | 工作台用量记录查询与独立机历史转送索引 | `store.keep_usage` / `query_usage` / `has_usage` / `drop_usage_rows` / `usage_index` / `usage_index_drop` / `usage_rows_by_id` | [→](concepts/access.md#c116) |
 | 117 | 等待原因结构化字段 | `worker.queue.check_needs` / `need_mounts` / `local_need` / `local_deps` | [→](concepts/worker.md#c117) |
 | 118 | 容量单位常量 | `worker.pure.GIB`、页面 `GIB` | [→](concepts/core.md#c118) |
@@ -264,6 +264,8 @@
 | 252 | 静态门禁的导入图、函数复杂度与文档预算 | `tools/import_graph.py`、`tools/complexity_gate.py`、`tests/test_doc_budget_ratchet.py` | [→](concepts/core.md#c252) |
 
 ## 现有的兼容代码
+
+- 联合清单旧摘要仅含代次和待办摘要。旧 worker 与快照退出且控制版本可核实时，可删 `worker.plan_view._joint_match` 的旧格式校验。
 
 - 本机部署核实旧看板缺重启登记路由并确认空闲后升级。旧服务未返回 `crash_errors` 时只核对 Traceback。全量升级后可删 `tools/deploy.py` 的 `_legacy_board` 和 `_log_delta` 中的旧服务分支。
 

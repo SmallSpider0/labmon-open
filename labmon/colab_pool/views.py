@@ -835,7 +835,7 @@ def filter_project_snapshot_for_viewer(snap: dict[str, Any], viewer: Actor | str
     from .drive_plan import attach
     out["jobs"] = [dict(j) for j in kept_jobs]
     attach(out["jobs"], proj_id, viewer)
-    return CL.without_project_ends(out)
+    return CL.without_project_ends(U.project_forecast(out, viewer) if isinstance(viewer, U.Ident) else out)
 
 
 def waits_deps_overlay(

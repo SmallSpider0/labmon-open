@@ -3,7 +3,7 @@ import re
 from typing import Callable, TypedDict
 
 from . import caps
-from .worker import plan_view as protocol, pure as WP, runtime as RT
+from .worker import common as WC, plan_view as protocol, pure as WP, runtime as RT
 from .worker.pure import _num
 
 INVALID_REASONS = ("conflict", "job_policy")
@@ -89,7 +89,8 @@ def by_host(entries: dict, skews: dict | None = None) -> dict:
     offsets = {h: (skews or {}).get(h, clock_skew(entries[h])) for h in states}
     for h, st in protocol.project(states, homes, unavailable, offsets, superseded=superseded).items():
         view = {k: v for k, v in st.items() if k not in ("plan_peers", "plan_index")}
-        out[h] = dict(entries[h], status=view, _plan_selected=True)
+        planner = (st.get("plan_meta") or {}).get("planner_host")
+        out[h] = dict(entries[h], status=view, _plan_selected=True, _planner_skew=offsets.get(planner, offsets[h]))
     return out
 
 
@@ -111,10 +112,17 @@ def version(st: dict) -> str | None:
     return None
 
 
-def _plan_base(entry: dict) -> float | None:
-    st = entry["status"]
-    stamp = _num((st.get("plan") or {}).get("t")) or _num(st["plan_meta"].get("computed_at"))
-    return stamp - clock_skew(entry) if stamp else None
+def planner_skew(entry: dict) -> float:
+    return entry.get("_planner_skew", clock_skew(entry))
+
+
+def _plan_base(entry: dict, *, computed: bool = False, require_t: bool = False) -> float | None:
+    """投影只换算一次。旧摘要缺起点可用计算时刻，显示计划年龄须有真实起点。"""
+    st = entry.get("status") or {}
+    stamp = None if computed else _num((st.get("plan") or {}).get("t"))
+    if not stamp and not require_t:
+        stamp = _num((st.get("plan_meta") or {}).get("computed_at"))
+    return stamp - planner_skew(entry) if stamp and stamp > 0 else None
 
 
 def near_end(entry: dict) -> float | None:
@@ -137,9 +145,10 @@ class FarPlan:
     def __init__(self, entry: dict, key: str, data: dict):
         self.host = entry.get("id")
         self.key = key
-        self.skew = clock_skew(entry)
+        self.skew = planner_skew(entry)
         self.base = _plan_base(entry)
         self.near = near_end(entry)
+        self.data = data
         self.projects = data.get("projects") or {}
         self.step = _num(data.get("step_s")) or 0
         self.component = data.get("scope") == "component"
@@ -184,22 +193,82 @@ class FarPlan:
             yield project, targets.get(project, {self.host}), self.eta(project)
 
 
-def far_plans(entries):
+def far_plans(entries, *, fallback=None):
+    """默认只读本轮。显示端显式传入按权限复核的整版引用，绝不写回主机。"""
     for entry in entries:
         st = entry.get("status") or {}
-        data = (st.get("plan") or {}).get("aggregate")
-        if not data or not entry.get("_plan_selected") or offline(entry):
+        if not entry.get("_plan_selected") or offline(entry):
             continue
-        if (st.get("plan_meta") or {}).get("stale_reason") != "partial" or data.get("schema", 1) != 1:
+        ref = (fallback or {}).get(entry.get("id"))
+        source = ref["source"] if ref else entry
+        data = (source["status"].get("plan") or {}).get("aggregate")
+        if not data:
+            continue
+        if (source["status"].get("plan_meta") or {}).get("stale_reason") != "partial" or data.get("schema", 1) != 1:
             continue
         if key := version(st):
-            yield FarPlan(entry, key, data)
+            yield FarPlan(source, key, data)
 
 
-def project_ends(entries: dict, project: str) -> dict:
-    """项目页另按同版待排数校验完整性，溢出项目保留数量与未知结束时间。"""
-    return {plan.key: (plan.projects[project].get("total"), plan.eta(project))
-            for plan in far_plans(entries.values()) if project in plan.projects}
+def _pending_signatures(plan, entries, project):
+    """同控制版本的联合清单可用最新待办复核，不能只凭数目接近就认同一批。"""
+    if not plan.data.get("joint") or not plan.eta(project):
+        return ()
+    states = [h["status"] for h in entries.values() if version(h.get("status") or {}) == plan.key]
+    evidence = {}
+    _, pending = protocol.joint_versions(states, evidence)
+    rows = [evidence[r] for r in plan.data["joint"] if evidence.get(r, {}).get("project") == project]
+    if not rows or not all(_joint_control(plan.data, lane) for lane in rows):
+        return ()
+    return _pending_names(states, rows, pending, project)
+
+
+def _pending_names(states, rows, pending, project):
+    names = {n for row in rows for n in pending.get(row["joint"], ())}
+    held = {n for row in rows for n in row.get("claimed") or ()}
+    held.update(j["name"] for st in states for j in st.get("running") or () if j.get("project") == project)
+    return tuple(protocol.digest(sorted(ns)) for ns in (names, names - held) if ns)
+
+
+def project_ends(entries: dict, project: str, *, fallback=None) -> dict:
+    """项目页只核对同一分量的待排证据，不改逐行计划。"""
+    result = {}
+    for plan in far_plans(entries.values(), fallback=fallback):
+        if project in plan.projects:
+            proof = _pending_signatures(plan, entries, project)
+            result[plan.key] = (plan.projects[project].get("total"), plan.eta(project), *proof)
+    return result
+
+
+def _unplaced(group, visible, covered):
+    states = [h["status"] for h in group.values()]
+    placed = {protocol.row_key(ln, j) for st in states for ln in (st.get("plan") or {}).get("lanes") or ()
+              for j in ln.get("jobs") or () if j.get("t1")}
+    for st in states:
+        placed.update(protocol.unavailable_rows(st))
+        placed.update(protocol.row_key(j, j) for j in st.get("running") or ())
+    for h in visible.intersection(group):
+        st = group[h]["status"]
+        yield from _uncovered_lanes(h, st, placed, covered)
+
+
+def _uncovered_lanes(h, st, placed, covered):
+    key = version(st)
+    for lane in st.get("todo") or ():
+        p = lane.get("project")
+        if (key, p) not in covered and any(protocol.row_key(lane, {"name": n}) not in placed for n in lane.get("jobs") or ()):
+            yield h, p
+
+
+def uncovered_projects(entries, plans, visible):
+    """按分量排除已落位、在跑和已认领行。只返回查看者范围内未覆盖的项目。"""
+    covered = {(plan.key, p) for plan in plans for p in plan.projects if plan.eta(p)}
+    missing = set()
+    for group in _occ_groups(entries).values():
+        st = next(iter(group.values()))["status"]
+        if not st["plan_meta"].get("complete"):
+            missing.update(_unplaced(group, visible, covered))
+    return missing
 
 
 def queue_key(home: str | None, hid: str | None, lane: dict, job: dict, index: int | None = None) -> tuple:
@@ -393,7 +462,9 @@ class _OccReference(TypedDict):
     until: float
 
 
-def _occ_reference(group: dict, old: dict, now: float) -> _OccReference | None:
+def _occ_reference(group: dict, old: dict, now: float, *, far: bool = False) -> dict | None:
+    if far:
+        return _far_reference(group, old, now)
     prior = (old.get("occ_meta") or {}).get("fallback", {})
     host = next(iter(group.values()))
     st = host["status"]
@@ -405,12 +476,12 @@ def _occ_reference(group: dict, old: dict, now: float) -> _OccReference | None:
     else:
         if not meta.get("complete") or meta.get("stale_reason") not in (None, "hit", "soft_throttled"):
             return None
-        stamp = (st.get("plan") or {}).get("t") or meta.get("computed_at")
-        if not WP._fin(stamp) or stamp <= 0:
-            return None
         planner = group.get(meta.get("planner_host"), host)
-        ref = _OccReference(plan_t=stamp, plan_version=version(st), until=stamp - clock_skew(planner) + _OCC_GRACE_S)
-    return ref if 0 <= ref["until"] - now <= _OCC_GRACE_S else None
+        stamp = _plan_base(planner)
+        if stamp is None:
+            return None
+        ref = _OccReference(plan_t=stamp, plan_version=version(st), until=stamp + _OCC_GRACE_S)
+    return dict(ref) if 0 <= ref["until"] - now <= _OCC_GRACE_S else None
 
 
 def same_resources(st, before):
@@ -420,8 +491,8 @@ def same_resources(st, before):
         return False
 
     def resources(state):
-        cards = {(g["i"], g.get("uuid")) for g in (state.get("info") or {}).get("gpus") or ()}
-        keys = ("pool", "project", "root", "jobs", "joint", "generation", "per_host")
+        cards = {(g["i"], g.get("uuid"), g.get("backend")) for g in (state.get("info") or {}).get("gpus") or ()}
+        keys = ("pool", "project", "root", "jobs", "joint", "generation", "per_host", "par", "ctl")
         lists = {tuple(q.get(k) for k in keys) for q in state.get("shared_lists") or ()
                  if not q.get("drain") and not q.get("empty")}
         return cards, lists
@@ -515,16 +586,9 @@ def carry_conflict(h, prior, keys, rows, live_keys, plans):
         return protocol.interval_conflict(intervals, cross_only=True)
 
 
-def _same_plan_member(host: dict, prev: dict, same_storage: Callable[[dict, dict], bool]) -> bool:
-    if offline(host) or offline(prev) or not same_storage(host, prev):
-        return False
-    if any(host.get(k) != prev.get(k) for k in ("pool_id", "owner", "share", "borrow", "member_holder", "shared_count")):
-        return False
-    st, before = host["status"], prev["status"]
-    meta = st["plan_meta"]
-    if meta.get("stale_reason") not in _OCC_TRANSIENT or st.get("job_limit_error"):
-        return False
-    return _same_component(meta, before["plan_meta"]) and same_resources(st, before)
+def _same_plan_member(host: dict, prev: dict) -> bool:
+    meta = host["status"]["plan_meta"]
+    return meta.get("stale_reason") in _OCC_TRANSIENT and _same_component(meta, prev["status"]["plan_meta"])
 
 
 def _same_component(meta: dict, previous: dict) -> bool:
@@ -590,31 +654,177 @@ def _carry_plan(group: dict, occ: dict, old: dict, queues: QueueRows, now: float
     return any(plans.values())
 
 
+def _far_reference(group, old, now):
+    """只存一次原发布者的摘要和时钟，不从上轮采集时刻重新起算。"""
+    meta = next(iter(group.values()))["status"]["plan_meta"]
+    planner = meta.get("planner_host")
+    if planner not in group:
+        return None
+    prior = (old.get("occ_meta") or {}).get("far_fallback", {}).get(planner)
+    if prior:
+        return prior if 0 < prior["until"] - now <= WC.FORECAST_FRESH_S else None
+    host = group[planner]
+    meta = host["status"]["plan_meta"]
+    plan = next(far_plans([host]), None)
+    at = _plan_base(host, computed=True)
+    if not plan or not at or not 0 <= now - at < WC.FORECAST_FRESH_S:
+        return None
+    if not _complete_far(plan, meta):
+        return None
+    source = dict(id=planner, clock_skew=plan.skew, status=dict(
+        plan_meta=meta, plan=dict(t=host["status"]["plan"].get("t"), aggregate=plan.data)))
+    return dict(source=source, until=at + WC.FORECAST_FRESH_S)
+
+
+def _complete_far(plan, meta):
+    return (meta.get("aggregate_complete") and (meta.get("precision") or {}).get("far_complete") is not False
+            and plan.base and plan.step > 0 and plan.buckets and not plan.data.get("overflow")
+            and plan.projects and all(plan.eta(p) for p in plan.projects))
+
+
+def _far_gap(meta):
+    reason = meta.get("stale_reason")
+    strip = meta.get("aggregate_strip_reason")
+    if meta.get("complete") or strip not in (*_OCC_TRANSIENT, "missing", None):
+        return False
+    return reason in _OCC_TRANSIENT or (reason == "partial" and strip == "missing")
+
+
+def _stable_member(host, prev, same_storage):
+    if offline(host) or offline(prev) or not same_storage(host, prev):
+        return False
+    fields = ("pool_id", "owner", "share", "borrow", "member_holder", "shared_count")
+    if any(host.get(k) != prev.get(k) for k in fields):
+        return False
+    st, before = host["status"], prev["status"]
+    return not st.get("job_limit_error") and same_resources(st, before)
+
+
+def _stable_far_member(host, prev):
+    from .worker.forecast.input import _peer_controls
+    st, before = host["status"], prev["status"]
+    meta, last = st["plan_meta"], before["plan_meta"]
+    if host.get("status_error") or prev.get("status_error") or caps.shared_home_of_entry(host) != caps.shared_home_of_entry(prev):
+        return False
+    if before.get("todo") and st.get("todo") == []:
+        return False
+    if not _far_gap(meta) or _peer_controls(st) != _peer_controls(before):
+        return False
+    return _same_far_component(meta, last) and _same_runs(st, before)
+
+
+def _same_far_component(meta, last):
+    fields = ("component_id", "planner_host", "job_limits")
+    if not meta.get("component_id") or any(meta.get(k) != last.get(k) for k in fields):
+        return False
+    return set(meta.get("input_versions") or ()) == set(last.get("input_versions") or ())
+
+
+def _same_runs(st, before):
+    def attempts(state):
+        return {protocol.row_key(ln, {}): WP.run_identity(ln) for ln in state.get("todo") or ()
+                if "attempt" in ln or "attempt_id" in ln}
+    if attempts(st) != attempts(before):
+        return False
+    runs = {protocol.row_key(j, j): j for j in before.get("running") or ()}
+    for job in st.get("running") or ():
+        prior = runs.get(protocol.row_key(job, job))
+        if prior and (not protocol.same_run(prior, job.get("t0"), job) or protocol.mode(prior) != protocol.mode(job)):
+            return False
+    return True
+
+
+def _far_controls(group, data):
+    """只有带控制证据的共享清单可沿用。清空、撤权或读不到版本均停用。"""
+    states = [h["status"] for h in group.values()]
+    evidence = {}
+    versions = protocol.joint_versions(states, evidence)
+    if not protocol._summary_valid({"plan": {"aggregate": data}}, versions, evidence, set()):
+        return False
+    controls = set()
+    for st in states:
+        if not _controlled_lists(st, data, controls):
+            return False
+    return data["projects"].keys() <= controls and all(
+        rid in evidence and _joint_control(data, evidence[rid]) for rid in data.get("joint", {}))
+
+
+def _controlled_lists(st, data, controls):
+    for lane in st.get("shared_lists") or ():
+        if lane.get("project") not in data["projects"] or lane.get("empty"):
+            continue
+        if lane.get("drain") or not lane.get("ctl"):
+            return False
+        controls.add(lane["project"])
+    return _controlled_pending(st, data, controls)
+
+
+def _controlled_pending(st, data, controls):
+    for lane in st.get("todo") or ():
+        if lane.get("held") or lane.get("verify") or lane.get("frozen"):
+            return False
+        if lane.get("project") in data["projects"] and not lane.get("jobs"):
+            return False
+        if lane.get("joint"):
+            if not _joint_control(data, lane):
+                return False
+            controls.add(lane["project"])
+    return True
+
+
+def _joint_control(data, lane):
+    row = data.get("joint", {}).get(lane["joint"])
+    return bool(row and len(row) >= 3 and row[2] and row[2] == lane.get("ctl") and row[0] == lane.get("generation"))
+
+
+def _carry_far(group, previous, old, now):
+    if not all(_stable_far_member(host, previous[h]) for h, host in group.items()):
+        return None
+    ref = _occ_reference(previous, old, now, far=True)
+    if not ref:
+        return None
+    source = ref["source"]["status"]
+    if set(source["plan_meta"].get("input_versions") or ()) != group.keys():
+        return None
+    data = source["plan"]["aggregate"]
+    if _far_controls(group, data) and _far_controls(previous, data):
+        return ref
+    return None
+
+
 def timeline(hosts: list, occ: dict, t: float, old: dict, queues: QueueRows | None,
              scope: str, same_storage: Callable[[dict, dict], bool]) -> dict:
     """本轮推演短暂缺失时，按分量补回仍有效的排期。"""
-    result: dict = dict(occ=occ, occ_meta=dict(scope=scope))
-    if queues:
-        result["occ_meta"]["keys"] = queues.occ_keys
-    if not queues or not old.get("occ") or (old.get("occ_meta") or {}).get("scope") != scope:
+    meta: dict = dict(scope=scope)
+    result = dict(occ=occ, occ_meta=meta)
+    if not queues:
         return result
-    groups = _occ_groups(hosts)
-    gaps = [ids for ids, group in groups.items()
-            if ids <= queues.hosts.keys()
-            and next(iter(group.values()))["status"]["plan_meta"].get("stale_reason") in _OCC_TRANSIENT]
+    meta["keys"] = queues.occ_keys
+    if not old.get("occ") or (old.get("occ_meta") or {}).get("scope") != scope:
+        return result
+    gaps = {ids: group for ids, group in _occ_groups(hosts).items()
+            if _far_gap(next(iter(group.values()))["status"]["plan_meta"])}
     if not gaps:
         return result
     previous = _occ_groups(old["hosts"])
-    for ids in gaps:
-        group = groups[ids]
-        if ids not in previous or not all(_same_plan_member(group[h], previous[ids][h], same_storage) for h in ids):
+    for ids, group in gaps.items():
+        if ids not in previous or not ids <= queues.hosts.keys():
             continue
-        ref = _occ_reference(previous[ids], old, t)
-        if not ref:
+        last = previous[ids]
+        if not all(_stable_member(group[h], last[h], same_storage) for h in ids):
             continue
-        if _carry_plan(group, occ, old, queues, t, carry_since(ref["until"])):
-            result["occ_meta"].setdefault("fallback", {}).update(dict.fromkeys(ids, ref))
+        _fill_gap(group, last, old, t, queues, result)
     return result
+
+
+def _fill_gap(group, last, old, t, queues, result):
+    meta = result["occ_meta"]
+    if far := _carry_far(group, last, old, t):
+        meta.setdefault("far_fallback", {})[far["source"]["id"]] = far
+    if all(_same_plan_member(group[h], last[h]) for h in group):
+        ref = _occ_reference(last, old, t)
+        if ref and _carry_plan(group, result["occ"], old, queues, t, carry_since(ref["until"])):
+            meta.setdefault("fallback", {}).update(dict.fromkeys(group, ref))
 
 
 def occ_scope() -> str:
@@ -625,21 +835,26 @@ def occ_scope() -> str:
 
 def occ_expiry_key(snap: dict, clock: Callable[[], float]) -> tuple:
     """即使采集未换版，过期时也让总览与分窗响应重新裁剪。"""
-    fallback = (snap.get("occ_meta") or {}).get("fallback")
-    if not fallback:
-        return ()
+    meta = snap.get("occ_meta") or {}
     now = clock()
-    return tuple(h for h, ref in fallback.items() if now > ref["until"])
+    return tuple(h for h, ref in meta.get("fallback", {}).items() if now > ref["until"]) + tuple(
+        ("far", h) for h, ref in meta.get("far_fallback", {}).items() if now >= ref["until"])
 
 
 def current_occ(snap: dict, clock: Callable[[], float], scope: Callable[[], str]) -> dict:
     """读取旧快照时复核期限和权限，绝不改共享缓存。"""
     meta = snap.get("occ_meta") or {}
-    fallback = meta.get("fallback")
-    if not fallback:
+    fallback = meta.get("fallback", {})
+    far = meta.get("far_fallback", {})
+    if not fallback and not far:
         return snap
     now = clock()
-    keep = {h: ref for h, ref in fallback.items() if now <= ref["until"]} if meta["scope"] == scope() else {}
+    valid = meta["scope"] == scope()
+    active = {h: ref for h, ref in far.items() if now < ref["until"]} if valid else {}
+    if len(active) != len(far):
+        meta = dict(meta, far_fallback=active)
+        snap = dict(snap, occ_meta=meta)
+    keep = {h: ref for h, ref in fallback.items() if now <= ref["until"]} if valid else {}
     expired = fallback.keys() - keep.keys()
     if not expired:
         return snap

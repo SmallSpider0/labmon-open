@@ -3859,7 +3859,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
     def _shared_status(self, q):
         sq = self.shq.get(q["key"]) or {}
         return {"root": q["root"], "jobs": q["jobs"], "project": q["project"], "pool": q["shared"],
-                "par": q.get("par") or 1, "per_host": q.get("per_host"),
+                "par": q.get("par") or 1, "per_host": q.get("per_host"), "ctl": q.get("ctl"),
                 **({"joint": q["key"], "generation": q.get("generation")} if q.get("joint") else {}),
                 **({"idle_claim": True} if sq.get("idle_claim") else {}),
                 "empty": q.get("empty", False), "take": bool(sq.get("take") and not self.disk_gate.get("on")),
