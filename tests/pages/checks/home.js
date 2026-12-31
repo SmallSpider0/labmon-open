@@ -4260,7 +4260,7 @@ module.exports = function register(ctx) {
     ok(!uSvg.includes("proj-b"), "普通用户时间轴绝不泄露他人项目名");
     ok(!uSvg.includes("池待领") && !uSvg.includes("pool-wait"), "普通用户时间轴同样不渲染池待领单独行");
 
-    // 4) R2 回归：同一 6h 桶内不同项目因 ETA 不同裁出重叠区间且无近景任务时，须分到不同非负轨道、不同 y 坐标，互不覆盖
+    // 4) ETA 不同的重叠桶取并集，保留两个来源的完成量与原始区间。
     const SO = clone(S);
     delete SO.occ_days;
     delete SO.occ_plan_until;
@@ -4279,11 +4279,12 @@ module.exports = function register(ctx) {
       const view = occGetFarView(oc.farEntry, D.generated, OCC_OTHER_LAY, "other", tlFarEnvKey(D.generated));
       const svg = document.getElementById("tlbox").innerHTML;
       const ys = [...svg.matchAll(/<g class="[^"]*tl-far-backend[^"]*"[^>]*><rect[^>]* y="([^"]+)"/g)].map(m => m[1]);
-      return {tracks: view.aggs.map(a => a.track), layN: view.lay.n, ys};
+      const a = view.aggs[0];
+      return {n: view.aggs.length, track: a.track, count: a.count, ends: a.sources.map(x => x.raw.t1), layN: view.lay.n, ys};
     })()`);
-    ok(ovInfo.tracks.length === 2 && ovInfo.tracks[0] === 0 && ovInfo.tracks[1] === 1 && ovInfo.layN >= 2
-      && ovInfo.ys.length === 2 && ovInfo.ys[0] !== ovInfo.ys[1],
-    `重叠后端远景聚合桶须分配不同非负轨道与独立 y 坐标防覆盖：${JSON.stringify(ovInfo)}`);
+    ok(ovInfo.n === 1 && ovInfo.track === -1 && ovInfo.count === 10 && ovInfo.layN === 1 && ovInfo.ys.length === 1
+      && ovInfo.ends.join() === [now + 3 * H, now + 5 * H].join(),
+    `重叠后端远景桶须单轨合并并保留原 ETA：${JSON.stringify(ovInfo)}`);
 
     // 5) #2188/#2190：增强远景聚合条可见度样式（底色/虚线/斜纹/标签类/图例）、近景不误裁首个物理机远景桶与 month 模式 needPlanH
     has(svgDay, 'class="tl-far-bg"', "远景聚合条底板应带 tl-far-bg 类以适配深浅双主题不透明度变量");
@@ -4416,5 +4417,86 @@ module.exports = function register(ctx) {
     // 无效 KPI 抽屉重定向回首页：单轮链仅算 1 次
     const badR = countOn("#/kpi/not-exists");
     ok(badR.c === 1, `#/kpi/not-exists 重定向回首页应复用同轮结果，实际 ${badR.c}`);
+  });
+  ta("home", "#2207 预览首屏到远景分片、单轨归并和长窗队尾", async () => {
+    for (const frame of ctx.J("far_preview.json")) {
+      const C = accCtx(frame.view, frame.me), calls = [], now = frame.view.generated;
+      const svg = () => el(C, "tlbox").innerHTML;
+      const go = mode => run(C, `tlClick({dataset:{tl:"${mode}"}})`);
+      C.fetchPart = async url => {
+        if (calls.length > 8) throw Error("重复请求 " + url);
+        calls.push(url);
+        if (!url.includes("plan_only=1")) return {body: url.includes("days=30") ? frame.month : frame.full};
+        return {body: url.includes("plan_from_h=36") ? frame.tail : frame.first};
+      };
+      run(C, `tlStoreResetPlan(); etagFetch = fetchPart; const origShow = tlShow;
+        tlShow = (box, rows, opts) => { globalThis.keys = rows.map(r => r.key); return origShow(box, rows, opts); };`);
+      page(C, "#/");
+      has(el(C, "tlctl").innerHTML, "正在加载远景");
+      await run(C, "TIMELINE_STORE.inFlight.planProm");
+      ok(calls.some(u => u.includes("plan_until_h=36")), "近景应预取首段");
+      ok(run(C, `occOf("srv-a").some(x => x.farSlot && x.t0 === D.generated + 15*3600 && x.farSource.t0 === D.generated + 12*3600)`));
+      go("day");
+      has(el(C, "tlbar").innerHTML, "预计还有 106 小时 →");
+      has(svg(), "预计完成 12 项");
+      has(svg(), "tl-far-mark");
+      has(tips(svg()), "此段与已知排期并行");
+      ok(run(C, `(() => {
+        const e = occRows(occOf("srv-e"), "srv-e").farEntry;
+        const v = occGetFarView(e, D.generated, OCC_OTHER_LAY, "other", tlFarEnvKey(D.generated));
+        return !v.nearTasks.length && v.lay.n === 1 && v.aggs.length === 2
+          && v.aggs[0].count === 5 && v.aggs[0].t0 === v.aggs[0].t1
+          && v.aggs[1].count === 25 && v.aggs[1].sources.length === 4
+          && v.aggs[1].t0 === D.generated + 14*3600 && v.aggs[1].t1 === D.generated + 24*3600;
+      })()`), "直投、共享、分量归并或完全覆盖桶计数不对");
+      go("week");
+      ok(run(C, "occNeedPlanH() >= 124 && occNeedPlanH(tlRange()) >= 124"));
+      has(svg(), "tl-far-link");
+      has(svg(), "tl-far-ref");
+      has(svg(), "池合计 14 项");
+      has(tips(svg()), "共享池 B · 整池预计完成 14 项");
+      has(svg(), 'aria-label="共享估算"');
+      has(tips(svg()), "多台主机共同承担");
+      await run(C, "Promise.all([TIMELINE_STORE.inFlight.fullProm, TIMELINE_STORE.inFlight.planProm])");
+      for (const mode of ["all", "week", "month"]) {
+        go(mode);
+        const win = run(C, "tlRange()");
+        ok(win.t1 > now + 124 * H, mode + " 窗内缺队尾");
+        if (mode !== "all") {
+          const span = mode === "week" ? 168 : 720;
+          ok(win.t1 - win.t0 === span * H && win.t1 === now + (124 + span * .02) * H);
+        }
+        has(tips(svg()), run(C, "ts(D.occ_plan_end)"), "末桶应实际出图");
+        ok(C.keys.filter(k => k === "far:srv-a").length === 1 && new Set(C.keys).size === C.keys.length);
+        ok(!C.keys.includes("far:srv-d") && !svg().includes("池待领") && !svg().includes("pool-wait"));
+      }
+      run(C, 'TL_POOL = "pool-a"; drawTimeline()');
+      ok(!el(C, "tlctl").innerHTML.includes("data-tl-far-mode"), "仅后端远景不能展开明细");
+      el(C, "tlbox").clientWidth = 375;
+      for (const theme of ["light", "dark"]) {
+        C.document.documentElement.setAttribute("data-theme", theme);
+        go("month");
+        has(svg(), 'aria-label="预计完成 228 项"', "窄屏连续桶碰撞时应归并所有完成量");
+        has(tips(svg()), run(C, "ts(D.occ_plan_end)"));
+        go("day");
+        has(svg(), 'aria-label="预计完成 12 项"', "放大后恢复原始时间桶");
+        ok(!svg().includes("NaN"));
+      }
+      ok(calls.length <= 5, JSON.stringify(calls));
+      run(C, 'tlClick({dataset:{tl:"all"}})');
+      ok(run(C, 'TL.cfg.get("tl") === "all" && tlRange().t1 > D.occ_plan_end'));
+      const bare = clone(frame.view);
+      bare.hosts = bare.hosts.slice(0, 1);
+      bare.hosts[0].status.info.gpus = [];
+      bare.occ = {};
+      const B = accCtx(bare, frame.me);
+      run(B, "tlStoreResetPlan(); etagFetch = async () => ({body: globalThis.part})");
+      B.part = frame.first;
+      page(B, "#/");
+      ok(run(B, '!!TLH'), "无卡主机仅凭远景摘要也应保留时间线");
+      has(el(B, "tlctl").innerHTML, "正在加载远景");
+      await run(B, "TIMELINE_STORE.inFlight.planProm");
+      has(el(B, "tlbox").innerHTML, 'data-tl-far-src="backend"');
+    }
   });
 };

@@ -5,6 +5,31 @@ declare global {
   let ME: MeResp | null;
   let D: Partial<Pick<OverviewSnap | ProjectSnap, "generated" | "hosts"> & Pick<OverviewSnap, "regs" | "person_colors">> & Record<string, any>;
   let EV: ProjectEvents & Record<string, any>;
+  interface OccFarMeta {
+    plan_state?: string;
+    far_agg?: boolean;
+    far_slots?: string[];
+    far_join?: number;
+  }
+  interface OccFarBucket {
+    st: "far";
+    t0: number;
+    t1: number;
+    count?: number;
+    scope?: string;
+    pool_plan?: boolean;
+    p?: string | null;
+    person?: string;
+    other?: boolean;
+  }
+  interface OccFarProjection extends OccFarBucket {
+    farSource: OccFarBucket;
+    farSlot?: string;
+    farPrimary: boolean;
+    farShared: boolean;
+    farCovered: boolean;
+    farJoin?: number;
+  }
   interface TimelineStoreHistoryLayer {
     byHost: Record<string, any[]>;
     byKey: Map<string, any>;
@@ -29,7 +54,7 @@ declare global {
     planVersion: any;
     planComplete: boolean;
     lastAt: number;
-    lastView: {occ: any; gen: any; planVersion: any; untilH: number; until: number; more: boolean; meta?: Record<string, any> | null; metaOwner?: string} | null;
+    lastView: {occ: any; farKey: string; gen: any; planVersion: any; untilH: number; until: number; more: boolean; meta?: Record<string, any> | null; metaOwner?: string} | null;
     person_colors: Readonly<Record<string, string>> | null;
   }
   interface TlIvIndex {

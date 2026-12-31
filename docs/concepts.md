@@ -124,11 +124,11 @@
 | 112 | 依赖链空等唤醒 | `depchain.dep_chain_wakes` | [→](concepts/worker.md#c112) |
 | 113 | 工作台在跑任务预计结束 | `etaOf`（overview_js/home.js） | [→](concepts/ui.md#c113) |
 | 114 | 超时任务剩余时长兜底估计 | `worker.pure.overrun_left` | [→](concepts/worker.md#c114) |
-| 115 | 各卡与纯 CPU 占用时间线归并及视窗流式加载 | `plan_view.far_plans`、`overview.occupancy` / `occ_meta`、`users.view_occ` / `_overview_occ` / `_inline_occ` / `clean_occ` | [→](concepts/worker.md#c115) |
+| 115 | 各卡与纯 CPU 占用时间线归并及视窗流式加载 | `plan_view.far_plans`、`pool.active_pool_member`、`overview.occupancy` / `occ_meta`、`users.view_occ` / `_overview_occ` / `_inline_occ` / `clean_occ` / `occ_window` / `_project_far` | [→](concepts/worker.md#c115) |
 | 116 | 工作台用量记录查询与独立机历史转送索引 | `store.keep_usage` / `query_usage` / `has_usage` / `drop_usage_rows` / `usage_index` / `usage_index_drop` / `usage_rows_by_id` | [→](concepts/access.md#c116) |
 | 117 | 等待原因结构化字段 | `worker.queue.check_needs` / `need_mounts` / `local_need` / `local_deps` | [→](concepts/worker.md#c117) |
 | 118 | 容量单位常量 | `worker.pure.GIB`、页面 `GIB` | [→](concepts/core.md#c118) |
-| 119 | 时间线绘制、拖拽缩放、空态画布 | `common.js:TL_*`、`page_js/timeline_view.js` | [→](concepts/ui.md#c119) |
+| 119 | 时间线绘制、拖拽缩放、空态画布 | `common.js:TL_*` / `tlPresetWindow`、`page_js/timeline_view.js` | [→](concepts/ui.md#c119) |
 | 120 | 项目页时间线依赖连线 | `depLines`、`depChain`、`depOn`、`depHover` | [→](concepts/ui.md#c120) |
 | 121 | 触屏二次轻点确认 | `tapTwice`（page_js/groups.js、`gsqClick`） | [→](concepts/ui.md#c121) |
 | 122 | 自动归组前缀正则 | `worker.pure.GROUP_RE` | [→](concepts/worker.md#c122) |

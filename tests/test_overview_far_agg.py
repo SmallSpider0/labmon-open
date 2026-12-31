@@ -148,7 +148,9 @@ class FarVisibilityTest(MediumTest):
         self.assertTrue(lite["occ_plan_more"])
         self.assertFalse(lite["occ"]["pool:a100"])
         for hid in ("srv-a", "srv-b"):
-            self.assertEqual(lite["occ_meta"][hid], dict(plan_t=NOW, plan_state="ready", far_agg=True, near_end=NOW + 2 * H))
+            self.assertEqual(lite["occ_meta"][hid], dict(
+                plan_t=NOW, plan_state="ready", far_agg=True, near_end=NOW + 2 * H,
+                far_slots=["pool:a100"], far_join=NOW + 2 * H))
         first = U.view_occ(self.alice, self.snap, plan_only=True, plan_from=NOW + 12 * H, plan_until=NOW + 18 * H)
         self.assertEqual(first["occ_meta"], lite["occ_meta"])
         self.assertTrue(first["plan_more"])
@@ -162,6 +164,115 @@ class FarVisibilityTest(MediumTest):
         for view in (lite, first, tail, U.view(self.alice, self.snap)):
             self.assertNotRegex(json.dumps(view), "p-bob|bob-next|no-access|priv-boss")
         self.assertEqual(before, self.snap)
+
+    def test_join_uses_all_visible_cards_even_outside_window(self):
+        rows = self.snap["occ"]["srv-b"]
+        for i, (start, end) in enumerate(((1, 4), (13, 18), (17, 23))):
+            rows.append(dict(st="plan", p="p-alice", n=f"near-{i}", t0=NOW + start * H, t1=NOW + end * H, g=[i]))
+        rows.append(dict(st="run", p="p-alice", n="long", t0=NOW - H, t1=NOW + 21 * H, g=[3]))
+        before = deepcopy(self.snap)
+        for who in (self.alice, self.boss):
+            lite = U.view(who, self.snap, lite=True)
+            self.assertEqual([r["n"] for r in lite["occ"]["srv-b"]], ["near-0", "long"])
+            m = lite["occ_meta"]["srv-b"]
+            self.assertEqual(m["far_join"], NOW + 23 * H)
+            self.assertIs(type(m["far_join"]), int)
+            self.assertEqual(m["far_slots"], ["pool:a100"])
+            for view in (U.view(who, self.snap), U.view_occ(who, self.snap),
+                         U.view_occ(who, self.snap, plan_only=True, plan_from=NOW + 40 * H)):
+                self.assertEqual(view["occ_meta"], lite["occ_meta"])
+        self.assertEqual(self.snap, before)
+
+    def test_anonymous_run_join_does_not_reveal_raw_eta(self):
+        eta = NOW + 5 * H + .25
+        job = dict(project="p-bob", name="hidden", gpus=[0], t0=NOW - H, prog=dict(eta_ts=eta))
+        self.peer["status"]["running"] = [job]
+        self.snap["occ"]["srv-b"] = [dict(st="run", p="p-bob", n="hidden", g=[0], t0=NOW - H, t1=NOW + 99 * H)]
+        before = deepcopy(self.snap)
+        full = U.view_occ(self.alice, self.snap)
+        self.assertEqual(full["occ"]["srv-b"][0]["t1"], eta)
+        for view in (full, U.view(self.alice, self.snap, lite=True), U.view_occ(self.alice, self.snap, plan_only=True)):
+            self.assertEqual(view["occ_meta"]["srv-b"]["far_join"], NOW + 5 * H + 1)
+        self.assertEqual(self.snap, before)
+
+    def test_direct_only_and_revoked_pool_on_visible_host(self):
+        self.snap["pool"]["pools"][0].update(id="hidden", host_id="pool:hidden")
+        self.snap["occ"]["srv-b"] = [
+            dict(st="plan", t0=NOW, t1=NOW + H, p="p-alice", n="near", g=[0]),
+            dict(st="far", t0=NOW + 20 * H, t1=NOW + 26 * H, p=None, n="", g=[], count=2, scope="component"),
+        ]
+        for view in (U.view(self.alice, self.snap, lite=True), U.view_occ(self.alice, self.snap, plan_only=True)):
+            self.assertNotIn("pool:hidden", view["occ"])
+            meta = view["occ_meta"]
+            self.assertNotIn("far_slots", meta["srv-b"])
+            self.assertNotIn("far_slots", meta["srv-a"])
+            self.assertTrue(meta["srv-b"]["far_agg"])
+            self.assertEqual(meta["srv-b"]["far_join"], NOW + 2 * H)
+
+    def test_inactive_member_is_not_a_target(self):
+        member = self.snap["pool"]["pools"][0]["hosts"][1]
+        for target, overrides in (
+            (self.peer, [dict(worker_up=False), dict(returned=True), dict(stale=True), dict(stopped=True),
+                         dict(error="offline"), dict(status_error="lost"), dict(lan_off=True), dict(maintenance=dict(state="draining"))]),
+            (member, [dict(drain=True), dict(online=False), dict(disk_gate=True), dict(returned=True)]),
+            (self.peer["status"], [dict(disk_gate=dict(on=True)), dict(overrides=[dict(kind="drain")]),
+                                   dict(shared_scope={"a100": ["unrelated"]})]),
+        ):
+            for change in overrides:
+                with self.subTest(change=change):
+                    old = target.copy()
+                    target.update(change)
+                    meta = U.view_occ(self.alice, self.snap)["occ_meta"]
+                    target.clear()
+                    target.update(old)
+                    self.assertNotIn("far_slots", meta.get("srv-b", {}))
+                    self.assertEqual(meta["srv-a"]["far_slots"], ["pool:a100"])
+        self.peer["maintenance"] = dict(state="scheduled")
+        self.peer["status"]["shared_scope"] = {"a100": ["p-bob"]}
+        self.assertEqual(U.view_occ(self.alice, self.snap)["occ_meta"]["srv-b"]["far_slots"], ["pool:a100"])
+
+    def test_only_current_authorized_members_and_valid_buckets(self):
+        cfg = U._visible_pools(self.alice)
+        group = self.snap["pool"]["pools"][0]
+        self.snap["pool"]["pools"].append(dict(group, id="hidden", host_id="pool:hidden"))
+
+        def summaries():
+            meta = {}
+            U._overview_occ(self.snap, set(), {"srv-a", "srv-b"}, None, pools=cfg, meta=meta)
+            return meta["occ_meta"]
+
+        cfg["a100"]["hosts"] = ["srv-a"]
+        self.assertNotIn("far_slots", summaries()["srv-b"])
+        cfg["a100"]["hosts"] = ["srv-a", "srv-b"]
+        cfg["a100"]["active_hosts"] = ["srv-b"]
+        self.assertNotIn("far_slots", summaries()["srv-a"])
+        cfg["a100"]["active_hosts"] = ["srv-a", "srv-b"]
+        group["hosts"] = group["hosts"][:1]
+        self.assertNotIn("far_slots", summaries()["srv-b"])
+        self.assertEqual(summaries()["srv-a"]["far_slots"], ["pool:a100"])
+        rows = self.snap["occ"]["pool:a100"]
+        rows[:] = [dict(rows[0], count=0), dict(rows[0], t1=NOW)]
+        self.assertNotIn("far_slots", summaries()["srv-a"])
+
+    def test_direct_and_multiple_sources_preserve_original_counts(self):
+        cfg = U._visible_pools(self.alice)
+        cfg["extra"] = dict(cfg["a100"], id="extra", host_id="pool:extra")
+        group = self.snap["pool"]["pools"][0]
+        self.snap["pool"]["pools"].insert(0, dict(group, id="extra", host_id="pool:extra"))
+        self.host["status"].update(shared_pools=["a100", "extra"], shared_scope={"a100": None, "extra": []})
+        row = self.snap["occ"]["pool:a100"][0]
+        self.snap["occ"]["pool:extra"] = [dict(row, p=None, count=6)]
+        self.snap["occ"]["srv-a"] = [dict(row, pool_plan=False, count=2),
+                                     dict(st="run", p="p-alice", n="late", g=[0], t0=NOW, t1=NOW + 19 * H)]
+        meta = {}
+        before = deepcopy(self.snap)
+        occ = U._overview_occ(self.snap, {"p-alice"}, {"srv-a"}, None, pools=cfg, meta=meta)
+        m = meta["occ_meta"]["srv-a"]
+        self.assertEqual(m["far_slots"], ["pool:a100", "pool:extra"])
+        self.assertEqual(m["far_join"], NOW + 19 * H)
+        self.assertEqual([r["count"] for r in occ["srv-a"] if r["st"] == "far"], [2])
+        self.assertEqual(sum(r["count"] for rows in occ.values() for r in rows if r["st"] == "far"), 20)
+        self.assertEqual(self.snap, before)
 
     def test_admin_all_visible_jobs_and_private_aggregate(self):
         public: dict = dict(self.snap, hosts=[self.host, self.peer])
@@ -255,6 +366,8 @@ class FarVisibilityTest(MediumTest):
             view = U.view_occ(self.alice, self.snap, days=days, acc=acc)
             self.assertIn("pool:a100", view["occ"])
             self.assertNotIn("srv-a", view["occ"])
+            self.assertNotIn("srv-a", view["occ_meta"])
+            self.assertEqual(view["occ_meta"]["srv-b"]["far_slots"], ["pool:a100"])
             self.assertEqual(view["plan_end"], NOW + 27 * H)
 
     def test_revoked_lane_drops_snapshot_eta(self):
@@ -285,3 +398,43 @@ class FarVisibilityTest(MediumTest):
         proj.snapshot = lambda: {"hosts": [{"id": "srv-a"}]}
         for days in (1, 30):
             self.assertEqual(serve.proj_events(proj, days=days)["occ"], {"srv-a": []})
+
+
+class FarPreviewTest(MediumTest):
+    def test_lite_and_preview_windows(self):
+        from tests.pages import preview
+
+        for who in ("admin", "user"):
+            with self.subTest(who=who):
+                out = fixtures.isolated(self) / "site"
+                preview.build(out, "far_agg", preview.accounts(who, kind="far_agg"))
+                lite = json.loads((out / "overview.json").read_text())
+                full = json.loads((out / "api/overview/occ_full.json").read_text())
+                first = preview._preview_occ(full, dict(plan_only="1", plan_from_h="12", plan_until_h="36"))
+                tail = preview._preview_occ(full, dict(plan_only="1", plan_from_h="36"))
+                now = lite["generated"]
+                self.assertEqual(lite["occ_plan_until"], now + 12 * H)
+                self.assertEqual(lite["occ_plan_end"], now + 124 * H)
+                self.assertEqual(lite["jobs_done_ts"], lite["occ_plan_end"])
+                self.assertTrue(first["plan_more"])
+                self.assertFalse(tail["plan_more"])
+                meta = lite["occ_meta"]
+                for part in (first, tail, full):
+                    self.assertEqual(part["occ_meta"], meta)
+                    self.assertEqual(part["plan_end"], lite["occ_plan_end"])
+                    self.assertEqual(part["colors"], lite["colors"])
+                    self.assertEqual(part["person_colors"], full["person_colors"])
+                for hid, pid, hours in (("a", "a", 15), ("b", "b", 20), ("c", "b", 12), ("e", "c", 14)):
+                    host = meta["srv-" + hid]
+                    self.assertEqual(host["far_slots"], ["pool:pool-" + pid])
+                    self.assertTrue(host["far_agg"])
+                    self.assertEqual(host["far_join"], now + hours * H)
+                self.assertNotIn("far_slots", meta.get("srv-d", {}))
+                for slot in ("pool:pool-a", "pool:pool-b"):
+                    self.assertFalse(lite["occ"][slot])
+                    self.assertEqual(first["occ"][slot] + tail["occ"][slot], full["occ"][slot])
+                self.assertEqual(tail["occ"]["pool:pool-a"][-1]["t1"], now + 124 * H)
+                self.assertTrue(any(r.get("scope") == "component" for r in first["occ"]["srv-e"]))
+                if who == "user":
+                    self.assertNotIn("proj-b", json.dumps(first))
+                    self.assertTrue(any(r.get("person") for r in first["occ"]["pool:pool-b"]))

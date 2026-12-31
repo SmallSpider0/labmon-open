@@ -4,7 +4,40 @@ const {freezeClock, mkCtx, run, leak} = require("./dom");
 const {script, frames} = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
 freezeClock(frames[0].view.generated * 1000);
 
+function checkProjection(ctx, frame) {
+  const {occ, occ_meta: meta} = frame.full;
+  const {t0, t1} = run(ctx, "tlRange()");
+  const owners = new Map();
+  for (const {id} of frame.view.hosts) {
+    const slots = meta[id]?.far_slots || [];
+    const rows = ctx.farRows.filter(r => r.key === "far:" + id);
+    const targets = slots.flatMap(slot => (occ[slot] || []).filter(x => x.st === "far"));
+    if (!targets.length) continue;
+    assert.equal(rows.length, 1, id + " 需要唯一物理机远景行");
+    const join = meta[id].far_join ?? -Infinity;
+    if (targets.some(x => Math.max(join, x.t0, t0) < Math.min(t1, x.t1))) {
+      assert.ok(ctx.farSvg[id]?.includes('data-tl-far-src="backend"'), id + " 窗内缺少共享远景条");
+    }
+    for (const agg of ctx.farBlocks[id]) {
+      assert.equal(agg.count, agg.sources.reduce((n, x) => n + (x.primary ? x.raw.count : 0), 0));
+      for (const src of agg.sources) {
+        if (!src.slot) continue;
+        assert.ok(slots.includes(src.slot), "投影越过授权范围");
+        if (!src.primary) continue;
+        assert.ok(!owners.has(src.raw), "同一池桶重复显示数字");
+        owners.set(src.raw, src.count);
+      }
+    }
+  }
+  const slots = new Set(frame.view.hosts.flatMap(h => meta[h.id]?.far_slots || []));
+  for (const slot of slots) for (const x of occ[slot] || []) {
+    if (x.st === "far") assert.equal(owners.get(x), x.count, slot + " 完成数缺失");
+  }
+  assert.ok(!ctx.farRows.some(r => /pool-wait|^far:pool:/.test(r.key)));
+}
+
 function checkDom(ctx, frame) {
+  checkProjection(ctx, frame);
   const doc = ctx.document;
   const svg = doc.getElementById("tlbox").innerHTML;
   const now = Number(svg.split("</defs>").pop().match(/<line x1="([^"]+)"[^>]*stroke="var\(--bad\)"/)?.[1]);
@@ -35,7 +68,18 @@ function checkDom(ctx, frame) {
 
 async function render() {
   const ctx = mkCtx(script, frames[0].view, {me: frames[0].me, filename: "overview.js"});
-  run(ctx, `etagFetch = async url => {
+  run(ctx, `const showRows = tlShow, drawFar = hostFarRow;
+  tlShow = (box, rows, opts) => {
+    globalThis.farRows = rows;
+    globalThis.farSvg = {};
+    globalThis.farBlocks = {};
+    return showRows(box, rows, opts);
+  };
+  hostFarRow = (h, view, ...args) => {
+    farBlocks[h.id] = view.aggs;
+    return farSvg[h.id] = drawFar(h, view, ...args);
+  };
+  etagFetch = async url => {
     if (url.startsWith("api/overview/occ.json")) return {body: frame.full};
     if (url.startsWith("overview.json")) return {body: frame.view};
     throw Error("未知接口 " + url);

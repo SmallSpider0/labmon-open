@@ -218,7 +218,7 @@ def _preview_pool_options(kind: str, snap: dict, listing: dict) -> dict:
              "standalone": True, "borrow": False, "share_host": True, "eligible": False, "why": "独立主机不共享集群 worker_home，不可入池",
              "pool_id": None, "pool_label": None,
              "from_fleet": False, "fleet_holder": "", "can_demote": False, "demote_why": ""},
-        ] if kind != "multigpu" else [
+        ] if kind not in ("multigpu", "far_agg") else [
             {
                 "id": h["id"], "label": h.get("label") or h["id"], "worker_home": "/root/data1/labmon",
                 "gpus": len(((h.get("status") or {}).get("info") or {}).get("gpus") or []),
@@ -254,7 +254,7 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
     hosts = [{"id": "srv-a", "label": "主机 A", "ssh": "root@192.0.2.1", "port": 15155, "worker_home": "/root/data1/labmon", "users": ["amy"]},
              {"id": "srv-b", "label": "主机 B", "ssh": "root@192.0.2.2", "port": 15156, "worker_home": "/root/data1/labmon"},
              {"id": "srv-old2", "label": "旧主机", "ssh": "root@192.0.2.3", "port": 15157, "returned": True}]
-    if kind == "multigpu":
+    if kind in ("multigpu", "far_agg"):
         hosts = [
             {"id": h["id"], "label": h.get("label") or h["id"], "ssh": f"root@192.0.2.{10 + idx}", "port": 15200 + idx,
              "worker_home": "/root/data1/labmon", **({"users": ["amy"]} if h["id"] != "brw2-a" else {})}
@@ -294,7 +294,7 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
     orig_gemail = snap.get("_google_email")
     orig_qlogs = snap.get("_queue_logs")
     raw_snap = snap
-    use_lite = kind in ("lite", "pool_backlog")
+    use_lite = kind in ("lite", "pool_backlog", "far_agg")
     preview_active_hosts = list(hosts)
     if ident.role == "admin" and isinstance(snap.get("disk"), dict):
         known_ids = {h["id"] for h in preview_active_hosts}
@@ -318,9 +318,10 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
         stack.enter_context(patch.object(U, "user_hosts", return_value=hosts))
         stack.enter_context(patch.object(U, "active_hosts", return_value=preview_active_hosts))
         stack.enter_context(patch.object(CF, "pools", return_value=pm_mock))
-        if kind == "per_host":
-            # U.me 使用 users 模块顶部导入的 pools，离线预览无 joint.json 索引，补齐两处桩使普通用户 amy 可完整验收
+        if kind in ("per_host", "far_agg"):
+            # 管理员视图和 U.me 使用 users 模块顶部导入的 pools。
             stack.enter_context(patch.object(U, "pools", return_value=pm_mock))
+        if kind == "per_host":
             stack.enter_context(patch.object(U, "_joint_views", return_value={
                 "jreg-a": {"joint": "jreg-a", "pools": ["pool-east", "pool-west"], "joint_state": "active"},
             }))
@@ -330,6 +331,7 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
             ov_api = out / "api" / "overview"
             ov_api.mkdir(parents=True, exist_ok=True)
             full_occ = U.view_occ(ident, raw_snap, days=7, acc=acc)
+            full_occ["colors"] = snap.get("colors") or {}
             (ov_api / "occ_full.json").write_text(json.dumps(full_occ, ensure_ascii=False), encoding="utf-8")
         for pid in pm_mock:
             q_full = U.view_pool_queue(ident, raw_snap, pid, offset=0, limit=500, acc=acc)
@@ -888,6 +890,53 @@ def _records_payload(rows: list[dict], q) -> dict:
     return result
 
 
+def _preview_occ(data: dict, qs: dict) -> dict:
+    """复用正式分窗，保留完整可见计划的摘要和终点。"""
+    import math
+    from labmon import users as U
+
+    gen = float(data.get("generated") or 0)
+    days = U.occ_days(qs.get("days"))
+    plan_only = (qs.get("plan_only") or "").strip().lower() in ("1", "true", "yes")
+    project = qs.get("project")
+
+    def hours(key):
+        try:
+            n = float(qs[key + "_h"]) if key + "_h" in qs else (float(qs[key]) - gen) / 3600
+            return n if math.isfinite(n) else None
+        except (KeyError, ValueError, TypeError):
+            return None
+
+    start, end = hours("plan_from"), hours("plan_until")
+    lo = max(0, min(720, math.floor(start))) if start is not None else None
+    hi = math.ceil(end) if end is not None and 0 < end <= 720 else None
+    if lo is not None and hi is not None and hi <= lo:
+        hi = lo + 1
+    pf = gen + lo * 3600 if lo is not None else None
+    pu = gen + hi * 3600 if hi is not None else None
+    since = None if plan_only else gen - days * 86400
+    resp = {k: data[k] for k in ("generated", "person_colors", "colors") if k in data}
+    resp.update(occ={}, plan_more=False, plan_end=None)
+    if not project:
+        resp.update(plan_end=data.get("plan_end"), occ_meta=data.get("occ_meta", {}))
+    for hid, rows in data["occ"].items():
+        if project:
+            rows = [r for r in rows if r.get("p") == project and r["st"] not in ("plan", "far")]
+        kept = [r for r, _ in U.occ_window(rows, since=since, plan_from=pf, plan_until=pu,
+                                           plan_only=plan_only, meta=resp)]
+        if kept or not (plan_only or project):
+            resp["occ"][hid] = kept
+    if plan_only:
+        resp["plan_only"] = True
+    else:
+        resp["days"] = int(days) if days.is_integer() else days
+    if pf is not None:
+        resp["plan_from"] = pf
+    if pu is not None:
+        resp["plan_until"] = pu
+    return resp
+
+
 class Handler(SimpleHTTPRequestHandler):
     """静态目录，另把看板服务的几个无扩展名的路由对到文件上（/login、/api/me、/api/users）。"""
     ALIAS = {"/login": "/login.html", "/api/users": "/api/users.json",
@@ -1113,84 +1162,9 @@ class Handler(SimpleHTTPRequestHandler):
         if u.path == self.prefix + "/api/overview/occ.json":
             fp = Path(self.translate_path(self.prefix + "/api/overview/occ_full.json"))
             if fp.is_file():
-                import math as _math
                 data = json.loads(fp.read_text(encoding="utf-8"))
                 qs = {k: v[0] for k, v in parse_qs(u.query).items()}
-                plan_only = (qs.get("plan_only") or "").strip().lower() in ("1", "true", "yes")
-                gen = float(data.get("generated") or 0)
-                from labmon.users import occ_days
-                days = occ_days(qs.get("days"))
-                project = qs.get("project")
-                fh = None
-                if "plan_from_h" in qs:
-                    try:
-                        fh = max(0, min(720, int(_math.floor(float(qs["plan_from_h"])))))
-                    except (ValueError, TypeError):
-                        pass
-                uh = None
-                if "plan_until_h" in qs:
-                    try:
-                        uv = float(qs["plan_until_h"])
-                        if 0 < uv <= 720:
-                            uh = int(_math.ceil(uv))
-                    except (ValueError, TypeError):
-                        pass
-                eff_from = (gen + fh * 3600.0) if fh is not None else None
-                eff_until = (gen + uh * 3600.0) if uh is not None else None
-                since = None if plan_only else (gen - days * 86400.0)
-                out_occ: dict = {}
-                plan_more = False
-                plan_end = None
-                for hid, rows in (data.get("occ") or {}).items():
-                    kept = []
-                    for r in rows or []:
-                        st = r.get("st")
-                        is_plan = (st == "plan")
-                        if project and (r.get("p") != project or is_plan):
-                            continue
-                        if plan_only and not is_plan:
-                            continue
-                        if is_plan:
-                            t1 = r.get("t1")
-                            if isinstance(t1, (int, float)) and (plan_end is None or t1 > plan_end):
-                                plan_end = float(t1)
-                            t0 = r.get("t0")
-                            if eff_from is not None and isinstance(t0, (int, float)) and t0 < eff_from:
-                                continue
-                            if eff_until is not None and isinstance(t0, (int, float)) and t0 >= eff_until:
-                                plan_more = True
-                                continue
-                        elif since is not None and st not in ("run", "plan"):
-                            t1 = r.get("t1")
-                            if isinstance(t1, (int, float)) and t1 < since:
-                                continue
-                        kept.append(r)
-                    if kept or not (plan_only or project):
-                        out_occ[hid] = kept
-                resp: dict = {"occ": out_occ, "generated": data.get("generated"), "plan_more": plan_more, "plan_end": plan_end}
-                if plan_only:
-                    resp["plan_only"] = True
-                else:
-                    resp["days"] = int(days) if days == int(days) else round(days, 3)
-                if eff_from is not None:
-                    resp["plan_from"] = eff_from
-                if eff_until is not None:
-                    resp["plan_until"] = eff_until
-                body = json.dumps(resp, ensure_ascii=False).encode("utf-8")
-                etag = f'"preview-occ-{hashlib.sha256(body).hexdigest()[:12]}"'
-                if self.headers.get("If-None-Match") == etag:
-                    self.send_response(304)
-                    self.send_header("ETag", etag)
-                    self.end_headers()
-                    return
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "private, no-cache")
-                self.send_header("ETag", etag)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
+                return self._send_json(200, _preview_occ(data, qs), etag_prefix="preview-occ")
         pool_pfx = self.prefix + "/api/pool/"
         if u.path.startswith(pool_pfx) and u.path.endswith("/queue.json"):
             pid = u.path[len(pool_pfx):-len("/queue.json")]
