@@ -254,6 +254,20 @@ def issue_token(hid: str, by: str, *, rotate: bool = False, t: float | None = No
 EPHEMERAL_TOKEN_TTL_S = 25 * 3600  # 临时 Agent 令牌硬过期上限（24h 运行上限 + 1h 收尾缓冲，释放即提前吊销）
 
 
+def revoke_handoff(request):
+    """只收回同一实例、本次恢复操作中已经失效的交接轮次。"""
+    def matches(token):
+        return (token.get("handoff_op") == request["recovery_op_id"]
+                and token.get("instance_id") == request["instance_id"]
+                and token.get("host_id") == request["host_id"]
+                and token.get("project") == request["project"]
+                and 0 < token.get("handoff_generation", 0) <= request.get("handoff_generation", request["generation"]))
+
+    if any(matches(t) for t in _read_tokens()["tokens"].values()):
+        with _edit_tokens() as data:
+            data["tokens"] = {key: t for key, t in data["tokens"].items() if not matches(t)}
+
+
 def handoff_available(tokens, hid, project, iid, op, now, *, before=None):
     """首次恢复要求无有效凭据。重探只可接替原交接签给同一实例的令牌。"""
     for token in tokens.values():
@@ -404,6 +418,7 @@ def _authenticate(hkey: str, t: float, sync_only: bool) -> AgentIdent:
         raise U.Denied(401, "Agent 令牌无效或已吊销")
     hid = str(rec["host_id"])
     is_eph_tok = rec.get("kind") == "ephemeral"
+    _check_handoff(rec)
     caps = _token_host_caps(hid, rec, is_eph_tok, t, sync_only)
     _touch_token(hkey, rec, t)
     return AgentIdent(
@@ -815,6 +830,13 @@ def _chan(hid: str) -> _HostChan:
         return ch
 
 
+def _check_handoff(rec):
+    if rec.get("handoff_op"):
+        from . import ephemeral
+        if not ephemeral.handoff_active(rec):
+            raise U.Denied(401, "交接授权已失效")
+
+
 def _check_channel(ch: _HostChan, hid: str, instance_id: str | None, token_hash: str | None = None) -> dict:
     """先取通道再复核令牌，旧请求不能在同名重建后拿走新指令。"""
     if ch.closed or (instance_id and ch.instance_id and ch.instance_id != instance_id):
@@ -829,6 +851,7 @@ def _check_channel(ch: _HostChan, hid: str, instance_id: str | None, token_hash:
         raise AgentAuthUnavailable(401, "Agent 令牌无效或已吊销") from None
     if not rec or rec.get("host_id") != hid:
         raise U.Denied(401, "Agent 令牌无效或已吊销")
+    _check_handoff(rec)
     return rec
 
 
@@ -3481,6 +3504,7 @@ def _commit_provider_heartbeat(st_path, pid, provider_id, now, body, sessions, s
         "last_reconciled_at": now if reconciled else prev.get("last_reconciled_at"),
         "guard_version": 1 if body.get("guard_version") == 1 else 0,
         "isolation_protocol": int(type(body.get("isolation_protocol")) is int and body["isolation_protocol"] == 1),
+        "recovery_cancel_protocol": int(type(body.get("recovery_cancel_protocol")) is int and body["recovery_cancel_protocol"] == 1),
         "recovery_gen": body.get("recovery_gen") if type(body.get("recovery_gen")) is int else 0,
         "control_gen": gen_val,
         **capabilities,
@@ -3569,7 +3593,7 @@ def provider_status(pool_id: str, *, t: float | None = None, strict_read: bool =
         "reconciled": health.reconciled,
         "provider_frozen": health.offline_frozen,
         "last_valid_heartbeat_at": raw.get("last_valid_heartbeat_at", last_seen),
-        **{k: raw.get(k) for k in ("last_reconciled_at", "offline_latched", "guard_version", "isolation_protocol", "recovery_gen", "sessions_complete")},
+        **{k: raw.get(k) for k in ("last_reconciled_at", "offline_latched", "guard_version", "isolation_protocol", "recovery_gen", "sessions_complete", "recovery_cancel_protocol")},
         "control_gen": int(raw.get("control_gen") or 0),
         **_sharing.capabilities(raw),
         "drive_available": bool(raw.get("drive_available")),

@@ -13,7 +13,7 @@ from .. import util
 from ..state import snapshot, file_sig, read_rows_since, state_dir
 from ..worker import pure as WP
 
-from . import budgets, ownership, personal, quota, contributions, dispatch_queue, pool_cache, sharing
+from . import budgets, ownership, personal, quota, contributions, dispatch_queue, pool_cache, sharing, recovery
 from .attempts import PoolCapacityFull, available_pool_capacity, _occupied_pool_slots_in_conn, _prefetch_board_deps_for_pool, _queue_plan_in_conn, active_pool_hosts_map
 from .grab_history import split_history, ended
 from .grab_policy import NOTES as WAIT_NOTES, HARD_REASONS, _try_count, account_blocked, attention_title, backoff_stage, trip_kind
@@ -1373,6 +1373,59 @@ def _cancel_preview(card):
     return {"cancel_message": cancel_message(progress)} if progress else {}
 
 
+_CANCEL_REASONS = {
+    "result_unconfirmed": "结果交付未确认，继续保卡",
+    "provider_upgrade": "等待供给端升级后核验",
+    "vm_upgrade": "原实例看门狗不支持取消核验，继续保卡",
+    "provider_unverified": "等待供给端核对原实例",
+    "identity_conflict": "原实例或租约已变化",
+    "channel_busy": "等待原通道退出",
+    "occupied": "实例仍有任务或租约",
+    "unverified": "尚未确认计算退出和显存排空",
+    "timeout": "原实例核验超时，等待重试",
+    "stale": "核验已过期，等待重新核验",
+}
+
+
+def _recovery_preview(card):
+    p = card.get("recovery") or {}
+    if not p:
+        return {}
+    keys = ("phase", "retry_at", "retry_count", "last_error_code")
+    if recovery.cancelled(p):
+        keys += ("generation", "cancelled_at", "cancel_from", "cancel_reason", "cancel_after", "diagnostic", "release_verified_at",
+                 "message", "blocked_by", "blocked_reason")
+    return {"recovery": {k: p[k] for k in keys if k in p}}
+
+
+def _cancel_reason(card, p, status, grab, now, why):
+    code = p.get("last_error_code") or "awaiting_probe"
+    if result_release_decision(card, now=now) != "allow" or card.get("rescue_owner"):
+        code = "result_unconfirmed"
+    elif not status.get("online") or not status.get("reconciled") or grab.get("lease_frozen"):
+        code = "provider_unverified"
+    elif not recovery.supports_cancel(status):
+        code = "provider_upgrade"
+    elif p["phase"] == "cancel_verified" and why:
+        code = "stale"
+    return code
+
+
+def _cancel_action(conn, pid, grab, status, card, item, now, denial):
+    p = card["recovery"]
+    why = _checked(None, need_warm_release, pid, grab, card["session_name"], card, status,
+                   conn=conn, now=now, sname_in=card["session_name"], hid_in=card.get("host_id"),
+                   instance_id=card.get("instance_id"), confirm_recovery_cancel=True, recovery_generation=p["generation"])
+    code = _cancel_reason(card, p, status, grab, now, why)
+    message = "原实例已核实，可确认释卡" if not why else "正在取消保卡重接，仍在计费"
+    reason = _CANCEL_REASONS.get(code, message) if why else None
+    item.update(_recovery_preview(card))
+    item["recovery_cancel_protocol"] = int(status.get("online", False) and recovery.supports_cancel(status) and recovery.supports_cancel(p))
+    item["recovery"].update(message=message, blocked_by=code if why else None, blocked_reason=reason)
+    item["actions"] = {"release": dict(_action(denial or reason, confirm=True, visible=not denial),
+                                         result_risk=False, confirm_recovery_cancel=True, recovery_generation=p["generation"])}
+
+
 def _pool_warm_cards_preview(
     conn: sqlite3.Connection | None,
     pid: str,
@@ -1496,7 +1549,7 @@ def _pool_warm_cards_preview(
             "accel": accel_s,
             "high_mem": bool(c.get("high_mem")),
             "state": st,
-            **_cancel_preview(c),
+            **_cancel_preview(c), **_recovery_preview(c),
             "card_deadline": card_deadline(c), "draining": draining(c, cur_now),
             "reuse_count": rc_val,
             **_slot_summary(c, att_by_id),
@@ -1645,13 +1698,16 @@ def _project_stops(conn, pid, who, grab, cards):
             card["actions"]["stop_release"] = _action(_stop_denial(conn, pid, who, grab, job, True), confirm=True)
 
 
-def _warm_actions(pid, who, grab, status, cards, now):
+def _warm_actions(conn, pid, who, grab, status, cards, now):
     denial = _write_denial(pid, who, need_card_release)
     for item in cards:
         name = item.get("session_name")
         card = grab["warm_cards"].get(name)
+        if card and recovery.cancelled(card.get("recovery")):
+            _cancel_action(conn, pid, grab, status, card, item, now, denial)
+            continue
         why = _checked(denial, need_warm_release, pid, grab, name, card, status)
-        if not why and card.get("state") == "releasing":
+        if card and card.get("state") == "releasing" and (not why or card.get("cancel_release")):
             why = "正在释放"
         risk = not why and result_release_decision(card, now=now) == "rescue"
         if not why and not risk and not release_permit(card, grab, now, manual=True):
@@ -1724,7 +1780,7 @@ def _project_actions(conn, pid, who, grab, status, now, manual, public, *, cards
     for item in manual:
         _manual_actions(conn, pid, who, grab, status, now, item, owner)
     if cards is not None:
-        _warm_actions(pid, who, grab, status, cards, now)
+        _warm_actions(conn, pid, who, grab, status, cards, now)
         _project_tasks(conn, pid, grab, status, targets, now, online, owner)
     role = "owner" if is_owner(pid, who) else "observer"
     if role != "owner" and conn is not None and _is_member_in_conn(conn, pid, _actor_name(who) or ""):
@@ -2824,11 +2880,17 @@ def _project_guard(card, pstat):
     card.pop("slot_states", None)
     card.pop("slot_batch", None)
     card.pop("recovery_token", None)
-    progress = card.pop("recovery", None)
+    releasing = card.pop("cancel_release", None)
+    progress = card.get("recovery")
+    capability = card.pop("recovery_cancel_protocol", 0)
+    card["recovery_cancel_protocol"] = int(pstat["online"] and recovery.supports_cancel(pstat)
+                                           and (recovery.supports_cancel(progress or {}) or capability == 1))
     protocol = card.pop("recovery_protocol", None)
     card["recovery_ready"] = bool(card.pop("recovery_provider", False) and pstat["online"] and protocol == 1)
     if progress:
-        card["recovery"] = {k: progress[k] for k in ("phase", "retry_at", "retry_count", "last_error_code") if k in progress}
+        card.update(_recovery_preview(card))
+    if releasing or recovery.cancelled(progress):
+        card["recovery_ready"] = False
     card["isolation_ready"] = bool(pstat["online"] and isolation_ready(pstat, card))
     card["result_retained"] = bool(card.pop("rescue_owner", None))
 
@@ -2872,7 +2934,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
     sessions = pstat.get("sessions") or []
     active_tasks = [x for x in grab["tasks"] if not x["terminal"]]
     history_tasks.sort(key=ended, reverse=True)
-    keys = ["online", "reconciled", "last_seen", "age_s", "sessions_complete", "guard_version", "isolation_protocol", "drive_available", *sharing.FIELDS]
+    keys = ["online", "reconciled", "last_seen", "age_s", "sessions_complete", "guard_version", "isolation_protocol", "recovery_cancel_protocol", "drive_available", *sharing.FIELDS]
     if is_own:
         keys.extend(("token", "configured", "host_label", "version", "os", "sessions_ok", "sessions_ambiguous", "sessions_error", "unnamed_session_count",
                      "last_valid_heartbeat_at", "last_reconciled_at", "recovery_gen", "control_gen", "colab_cli"))

@@ -3381,6 +3381,50 @@ module.exports = function register(ctx) {
     ok(run(C, "CGRAB === null"), "权限角色变化后 colabPruneAccess 必须立即清空旧 CGRAB 缓存防敏感字段串用");
   });
 
+  ta("overview", "#2183 Colab 成员撤权取消重接展示与确认释卡透传回归", async () => {
+    const snap = structuredClone(J("overview_colab.json"));
+    const calls = [];
+    const bossMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, ops: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project", "admin"]};
+    const p = snap.colab_pools[0];
+    p.warm_cards = [
+      {
+        session_name: "labmon-pool-boss-c1", host_id: "colab-c1", instance_id: "inst-c1", accel: "L4",
+        state: "reconcile_hold",
+        recovery: {phase: "cancel_pending", generation: 2, blocked_by: "result_unconfirmed", blocked_reason: "结果交付未确认，继续保卡"},
+        actions: {release: {allowed: false, visible: true, confirm: true, reason: "结果交付未确认，继续保卡", confirm_recovery_cancel: true, recovery_generation: 2}},
+      },
+      {
+        session_name: "labmon-pool-boss-c2", host_id: "colab-c2", instance_id: "inst-c2", accel: "L4",
+        state: "reconcile_hold",
+        recovery: {phase: "cancel_verified", generation: 5, blocked_by: null, blocked_reason: null},
+        actions: {release: {allowed: true, visible: true, confirm: true, reason: null, confirm_recovery_cancel: true, recovery_generation: 5}},
+      },
+    ];
+    const C = mkCtx(ovSrc, snap, {
+      hash: "#/colab", filename: "overview.js", me: bossMe,
+      fetch: async (u, o) => {
+        const body = o?.body ? JSON.parse(o.body) : null;
+        calls.push([u, body]);
+        if (u.endsWith("/cards/release")) return {ok: true, status: 200, json: async () => ({ok: true, session_name: body.session_name})};
+        if (u === "overview.json" || u.startsWith("overview.json?")) return {ok: true, status: 200, json: async () => structuredClone(snap)};
+        return {ok: true, status: 200, json: async () => ({ok: true})};
+      },
+    });
+    const html = run(C, "colabPage()");
+    has(html, "取消重接", "取消恢复卡应显示取消重接徽标");
+    has(html, "正在取消保卡重接，仍在计费", "cancel_pending 卡应提示持续计费");
+    has(html, "结果交付未确认，继续保卡", "cancel_pending 卡应展示阻塞原因");
+    has(html, "原实例已核实，可确认释卡", "cancel_verified 卡应展示已核实可释卡提示");
+    const spec = run(C, 'colabWarmReleaseSpec(D.colab_pools[0], D.colab_pools[0].warm_cards[1], "colab-c2", "L4")');
+    ok(spec && spec.menuItem.label.includes("确认取消重接并释卡") && spec.menuItem.attrs.includes('data-rec-gen="5"'),
+      "cancel_verified 卡应生成专属确认规格与代次属性");
+    run(C, 'popToggle("colab", JSON.stringify(["release-warm", "colab:boss", "labmon-pool-boss-c2"]), {route: location.hash});');
+    await run(C, 'colabPoolAct("release-warm", {cpid: "colab:boss", sname: "labmon-pool-boss-c2", hid: "colab-c2", iid: "inst-c2", recCancel: "1", recGen: "5", cpYes: "1"})');
+    const relCall = calls.find(([u]) => u.endsWith("/cards/release"));
+    ok(relCall && relCall[1].confirm_recovery_cancel === true && relCall[1].recovery_generation === 5 && relCall[1].instance_id === "inst-c2",
+      "取消恢复确认释卡必须原样透传 confirm_recovery_cancel/recovery_generation/instance_id：" + JSON.stringify(relCall));
+  });
+
   ta("overview", "#2002 Colab 热卡保留外提主区、默认 3600s、预设/自定义换算、0 值警示与中英文回归", async () => {
     const snap = JSON.parse(JSON.stringify(J("overview_colab.json")));
     const calls = [];

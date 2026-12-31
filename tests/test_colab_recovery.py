@@ -21,19 +21,24 @@ class RecoveryBase(MediumTest):
     saved_card = auto.PoolFlow.saved_card
     result_state = auto.PoolFlow.result_state
 
-    def prepare_hold(self, accel="A100"):
+    def prepare_hold(self, accel="A100", *, off=False):
         self.enterContext(patch.dict(ephemeral._RECOVERY, clear=True))
         self.enterContext(patch.dict(ephemeral._HANDOFF, clear=True))
         self.setup_pool(accel=accel)
-        reservation, self.job = self.prepared()
+        if off:
+            reservation = self.reserve("skip")
+            self.job = self.saved_card()
+        else:
+            reservation, self.job = self.prepared()
         self.start_payload = reservation["payload"]
-        self.report(self.job, stage="running", warm_state="busy", guard_state="active", drive_stage="running",
+        delivery = dict(result_state="not_required") if off else dict(drive_stage="running")
+        self.report(self.job, stage="running", warm_state="busy", guard_state="active", **delivery,
                     recovery_protocol=1, isolation_protocol=1)
         self.rec.update(project=self.proj, attempt_id=self.job["attempt_id"], lease_id=self.job["lease_id"],
                         state="down", managed_release=True, expected_launch_op_id="launch")
         ephemeral.save_json(ephemeral._file(self.name), self.rec)
         with self.assertRaises(pool.ColabPoolError):
-            pool.queue_kill(self.member, self.proj, self.pid, "train", release=False, t=self.now,
+            pool.queue_kill(self.member, self.proj, self.pid, "skip" if off else "train", release=False, t=self.now,
                         dispatch_fn=lambda *a: dict(ok=False, error="通道失联"))
         self.now += 1801
         self.inspect_cards(self.now)
@@ -41,6 +46,52 @@ class RecoveryBase(MediumTest):
                        guard_version=1, recovery_protocol=1, isolation_protocol=1, sessions_complete=True,
                        reconciled=True)
         self.clock = self.enterContext(fixtures.Clock(fixed=self.now))
+
+    def delivered(self):
+        from labmon.colab_pool import attempts, sync
+
+        def confirm(conn, grab, card):
+            receipt = dict(folder_id="result", generation="g", final_gen="g")
+            self.assertTrue(sync._verified(conn, card, receipt, self.now))
+            card.update(result_state="confirmed", drive_stage="confirmed", hold_from="reset_timeout")
+            attempts.record_stage(conn, card, self.now)
+        self.transaction(confirm)
+
+    def cancel_job(self):
+        self.hb.update(recovery_cancel_protocol=1)
+        self.now += 181
+        reply = self.heartbeat()
+        self.assertEqual(len(reply["recovery_assignments"]), 1, self.saved_card())
+        job, = reply["recovery_assignments"]
+        self.assertNotIn("recovery_token", job)
+        self.assertEqual(job["phase"], "cancel_probe")
+        return dict(job, receipt_id="cancel", guard_version=1, recovery_protocol=1,
+                    agent_absent=True, release_claimed=False, terminal=True, single_slot=True,
+                    compute_state="ended", gpu_clear=True, result_state="confirmed", sync_mode="auto")
+
+    def verify_cancel(self):
+        self.issue()
+        self.delivered()
+        self.remove()
+        proof = self.cancel_job()
+        self.assertEqual(self.heartbeat(proof)["recovery_ack_ids"], ["cancel"])
+        self.assertEqual(self.saved_card()["recovery"]["phase"], "cancel_verified")
+        return self.confirmation()
+
+    def confirmation(self):
+        card = self.saved_card()
+        return dict(session_name=self.name, host_id=card["host_id"], instance_id=card["instance_id"],
+                    confirm_recovery_cancel=True, recovery_generation=card["recovery"]["generation"])
+
+    def release(self, args):
+        return pool.release_warm_card(self.pid, **args, who=self.owner, t=self.now)
+
+    def stops(self):
+        return [row for row in agent.provider_poll(self.pid, timeout=0, t=self.now)["commands"] if row["op"] == "stop"]
+
+    def rejoin(self):
+        invite = pool.add_member(self.pid, self.member.name, who=self.owner, t=self.now)
+        pool.accept_invite(self.pid, invite["invite_id"], who=self.member, t=self.now)
 
     def heartbeat(self, *receipts):
         self.now += 1
@@ -344,6 +395,61 @@ class GuardRecovery(RecoveryBase):
         status.return_value = dict(running=[], waiting=[], info=dict(gpus=[]))
         return vm, probe, status
 
+    def test_cancel_probe_and_final_claim(self):
+        vm, old, status = self.prepare_vm()
+        self.enterContext(patch.object(labmon_agent, "_check_vram_zero", return_value=(True, "")))
+        self.delivered()
+        pool.remove_member(self.pid, self.member.name, who=self.owner, t=self.now)
+        request = self.cancel_job()
+        state = vm_guard.read_guard_state(vm.root)
+        vm_guard.publish_guard_state(vm.root, dict(state, result_state="confirmed"))
+        proof = vm_guard.cancel_probe(vm.root, request)
+        with self.assertRaises(ValueError):
+            vm_guard._claim_recovery(vm.root, old, start=True)
+        self.assertTrue(proof["agent_absent"])
+        self.assertNotIn("recovery_token", proof)
+        self.heartbeat(dict(proof, receipt_id="cancel"))
+        self.release(self.confirmation())
+        stop, = self.stops()
+        identity = stop["payload"]["cancel_identity"]
+
+        sampled = vm_guard.read_guard_state(vm.root)["cancel_verified_mono"]
+        def claim(**kw):
+            return vm_guard.claim_release(vm.root, vm_guard.identity(state), now_mono=sampled+1, immediate=True, **kw)
+        self.assertFalse(vm_guard.claim_release(vm.root, vm_guard.identity(state), now_mono=sampled+90,
+                                                immediate=True, cancel_identity=identity))
+        self.assertFalse(claim())
+        self.assertFalse(claim(cancel_identity=dict(identity, generation=99)))
+        self.assertFalse(claim(cancel_identity=identity, offline_s=100))
+        status.return_value = dict(running=[], waiting=[{"name": "other"}])
+        with self.assertRaises(ValueError):
+            claim(cancel_identity=identity)
+        self.assertTrue(vm_guard.read_guard_state(vm.root)["recovery_keep"])
+        status.return_value = dict(running=[], waiting=[])
+        self.assertTrue(claim(cancel_identity=identity))
+        final = vm_guard.read_guard_state(vm.root)
+        self.assertTrue(final["release_claimed"])
+        self.assertFalse(vm_guard.recovery_protected(final))
+        self.assertEqual((vm.source / "out/result").read_text(), "唯一结果")
+
+    def test_cancel_rechecks_queue_gpu_and_retained_result(self):
+        vm, old, status = self.prepare_vm("CPU")
+        request = dict(old, generation=2, cancel_probe_id="first")
+        status.return_value = dict(running=[dict(attempt_id=vm.aid, gpus=["gpu-0"])])
+        with self.assertRaisesRegex(ValueError, "执行队列未排空"):
+            vm_guard.cancel_probe(vm.root, request)
+        status.return_value = dict(running=[], waiting=[])
+        with patch.object(labmon_agent, "_check_vram_zero", return_value=(False, "占用")), self.assertRaises(ValueError):
+            vm_guard.cancel_probe(vm.root, request)
+        with patch.object(labmon_agent, "_check_vram_zero", return_value=(True, "")):
+            vm_guard.cancel_probe(vm.root, request)
+            state = vm_guard.read_guard_state(vm.root)
+            self.assertFalse(vm_guard.claim_release(vm.root, vm_guard.identity(state), now_mono=state["cancel_verified_mono"],
+                                                    immediate=True, cancel_identity=state["cancel_identity"]))
+        with self.assertRaises(ValueError):
+            vm_guard._claim_recovery(vm.root, old, start=False)
+        self.assertFalse(vm_guard.read_guard_state(vm.root).get("release_claimed"))
+
     def test_failed_probe_preserves_compute_limits(self):
         vm, probe, status = self.prepare_vm()
         status.return_value = dict(running=[dict(attempt_id=vm.aid)])
@@ -441,3 +547,322 @@ class GuardRecovery(RecoveryBase):
         self.assertEqual(steps, ["exited", "exited", "cleaned", "cleaned"])
         self.addCleanup(resumed.stop)
         return resumed
+
+
+class RevokedRecovery(RecoveryBase):
+    probe = Recovery.probe
+    issue = Recovery.issue
+    sync = Recovery.sync
+    cleaned = Recovery.cleaned
+
+    def setUp(self):
+        self.prepare_hold()
+
+    def remove(self):
+        pool.remove_member(self.pid, self.member.name, who=self.owner, t=self.now)
+        return self.saved_card()["recovery"]
+
+    def test_before_probe_and_repeat(self):
+        self.transaction(lambda conn, grab, card: recovery.begin(card, self.now))
+        first = self.remove()
+        self.assertEqual(first["phase"], "cancel_pending")
+        self.now += 500
+        self.assertEqual(first, self.remove())
+        self.assertFalse(self.heartbeat()["recovery_assignments"])
+
+    def test_leave_after_probe(self):
+        old = self.probe()
+        pool.leave_pool(self.pid, who=self.member)
+        self.assertFalse(self.heartbeat(old)["recovery_assignments"])
+        self.assertGreater(self.saved_card()["recovery"]["generation"], old["generation"])
+
+    def test_delete_after_verification(self):
+        self.heartbeat(self.probe())
+        pool.remove_user_memberships(self.member.name)
+        self.assertEqual(self.saved_card()["recovery"]["cancel_from"], "probe_verified")
+        self.assertFalse(self.heartbeat()["recovery_assignments"])
+        self.assertFalse(ephemeral._RECOVERY)
+
+    def test_rejoin_cannot_restore(self):
+        proof = self.issue()
+        self.remove()
+        self.rejoin()
+        self.now += 700
+        self.assertFalse(self.heartbeat(proof)["recovery_assignments"])
+        with self.assertRaises(users.Denied):
+            self.sync(proof)
+        self.assertFalse(ephemeral._RECOVERY)
+        self.assertEqual(self.saved_card()["recovery"]["phase"], "cancel_pending")
+
+    def test_leave_during_cleanup(self):
+        proof = self.issue()
+        self.sync(proof)
+        pool.leave_pool(self.pid, who=self.member)
+        with self.assertRaises(users.Denied):
+            self.sync(dict(proof, stage="cleaned", warm_state="warm_idle", guard_state="idle"))
+        revoke, = self.heartbeat()["sync_assignments"]
+        self.assertEqual(revoke["drive_stage"], "revoke")
+        self.assertFalse({"folder_id", "remote_spec", "auth"} & revoke.keys())
+        self.check_state("stopping", "releasing")
+
+    def test_handoff_cancel_and_late_sync(self):
+        proof = self.cleaned()
+        normal = self.sync(proof)
+        end = self.check_state("killed", "released")
+        self.remove()
+        with self.assertRaises(users.Denied):
+            self.ordinary_sync(normal, proof)
+        self.assertFalse(recovery.confirm_handoff(self.saved_card(), proof, self.now))
+        self.assertFalse(ephemeral._RECOVERY or ephemeral._HANDOFF)
+        self.assertEqual(end, self.check_state("killed", "released"))
+
+    def test_duplicate_stop(self):
+        self.issue()
+        before = self.saved_card()
+        with self.assertRaises(pool.ColabPoolError):
+            pool.queue_kill(self.member, self.proj, self.pid, "train", requeue=True, t=self.now,
+                            dispatch_fn=lambda *a: dict(ok=False))
+        after = self.saved_card()
+        for key in ("lease_gen", "reset_gen", "recovery"):
+            self.assertEqual(before[key], after[key])
+        with store.colab_read_conn() as conn:
+            self.assertEqual(conn.execute("SELECT requeue_on_stop FROM colab_jobs WHERE job_id=?",
+                                          (self.job["job_id"],)).fetchone()[0], 0)
+
+    def test_completed_handoff_is_untouched(self):
+        proof = self.cleaned()
+        self.ordinary_sync(self.sync(proof), dict(proof, pool_id=self.pid, active_slots=[], keepalive_idle=True))
+        pool.remove_member(self.pid, self.member.name, who=self.owner, t=self.now)
+        self.assertNotIn("recovery", self.saved_card())
+        self.assertTrue(self.saved_card()["recovery_keep"])
+
+    def test_missing_member_backfill(self):
+        self.issue()
+        with patch.object(users, "can_write_project", return_value=False):
+            self.inspect_cards(self.now)
+        self.assertEqual(self.saved_card()["recovery"]["phase"], "agent_pending")
+        with store.colab_write_tx("模拟升级前退池") as conn:
+            conn.execute("DELETE FROM colab_pool_members WHERE pool_id=? AND user=?", (self.pid, self.member.name))
+        self.inspect_cards(self.now)
+        self.assertEqual(self.saved_card()["recovery"]["phase"], "cancel_pending")
+
+    def test_handoff_uses_original_delivery_ledger(self):
+        proof = self.issue()
+        self.delivered()
+        proof.update(result_state="confirmed", drive_stage="confirmed")
+        self.sync(proof)
+        self.sync(dict(proof, stage="cleaned", guard_state="idle", warm_state="warm_idle"))
+        end = self.check_state("killed", "released")
+        self.remove()
+        self.heartbeat(self.cancel_job())
+        card = self.saved_card()
+        self.assertEqual(card["state"], "warm_idle")
+        self.assertEqual(card["recovery"]["phase"], "cancel_verified")
+        self.release(self.confirmation())
+        self.assertEqual(len(self.stops()), 1)
+        self.assertEqual(end, self.check_state("killed", "released"))
+
+    def test_cancelled_handoff_keeps_other_credentials(self):
+        proof = self.cleaned()
+        normal = self.sync(proof)
+        other, _ = agent.issue_ephemeral_token(self.name, instance_id=proof["instance_id"], project=self.proj,
+                                                by=self.member.name, t=self.now)
+        self.remove()
+        with self.assertRaises(users.Denied):
+            self.ordinary_sync(normal, proof)
+        self.assertIn(agent._h(other), agent._read_tokens()["tokens"])
+
+    def test_cancel_diagnostics_and_no_busy_loop(self):
+        from labmon.colab_pool import dispatch_queue
+        self.issue()
+        start = self.remove()["cancelled_at"]
+        events = []
+
+        def inspect(conn, grab, card):
+            recovery.inspect_cancel_in_tx(conn, self.pid, grab, card, self.now, events)
+            recovery._retry(card["recovery"], self.now, "timeout")
+            self.assertEqual(card["recovery"]["phase"], "cancel_pending")
+            return list(dispatch_queue.cancel_deadlines(grab, self.now))
+
+        for dt, due in ((0, 180), (180, 300), (300, 600), (600, None), (10000, None)):
+            self.now = start + dt
+            deadlines = self.transaction(inspect)
+            self.assertEqual(min(deadlines, default=None), start + due if due else None)
+            self.assertEqual(pool.next_colab_grab_due_at(self.now), start + due if due else None)
+        self.assertEqual(len(events), 1)
+
+    def test_manual_transition_requires_current_evidence(self):
+        from labmon.colab_pool import card_lifecycle
+        args = self.verify_cancel()
+        card = self.saved_card()
+        before = json.dumps(card)
+        proof = dict(generation=args["recovery_generation"], release_ready=True)
+
+        def decide(target, policy="manual", now=self.now, **updates):
+            return card_lifecycle.transition(target, "recovery_cancel_release", evidence=dict(proof, **updates),
+                                             policy=policy, now=now)
+        self.assertEqual(decide(card).actions, ("consume_recovery", "enqueue_stop"))
+        self.assertFalse(decide(card, policy="idle").allowed)
+        self.assertFalse(decide(card, release_ready=False).allowed)
+        self.assertFalse(decide(card, generation=99).allowed)
+        self.assertFalse(decide(card, now=self.now+90).allowed)
+        for update in (dict(state="busy"), dict(hold_from="stop_revalidate"), dict(host_id="other"),
+                       dict(drive_verified=None), dict(pending_job="next")):
+            self.assertFalse(decide(dict(card, **update)).allowed)
+        self.assertEqual(json.dumps(card), before)
+        self.assertFalse(self.stops())
+
+    def test_projection_is_redacted_and_permission_aware(self):
+        self.issue()
+        self.delivered()
+        self.remove()
+        self.rejoin()
+        self.hb.update(recovery_cancel_protocol=1)
+        self.heartbeat()
+        def preview(actor):
+            row, = pool.get_pool_host_view(self.pid, who=actor, t=self.now)["warm_cards"]
+            for field in ("recovery_op_id", "cancel_probe_id", "recovery_token", "provider_baseline", "cancel_release"):
+                self.assertNotIn(field, json.dumps(row))
+            self.assertFalse(row["recovery_ready"])
+            return row
+        pending = preview(self.owner)
+        self.assertFalse(pending["actions"]["release"]["allowed"])
+        self.assertEqual(pending["recovery"]["blocked_by"], "awaiting_probe")
+        self.heartbeat(self.cancel_job())
+        self.assertFalse(preview(self.member)["actions"]["release"]["visible"])
+        self.assertTrue(preview(self.owner)["actions"]["release"]["allowed"])
+        self.release(self.confirmation())
+        self.assertFalse(preview(self.owner)["actions"]["release"]["allowed"])
+
+    def test_verified_release(self):
+        from labmon import caps
+        args = self.verify_cancel()
+        row, = pool.get_pool_host_view(self.pid, who=self.owner, t=self.now)["warm_cards"]
+        self.assertTrue(row["actions"]["release"]["allowed"], row["actions"])
+        self.assertTrue(row["actions"]["release"]["confirm_recovery_cancel"])
+        profile = caps.host_caps(ephemeral._agent_host_cfg(self.rec))
+        self.assertTrue(caps.supports(profile, "recovery_cancel_protocol", runtime=caps.host_runtime(row))[0])
+        result = self.release(args)
+        self.assertFalse(result["already_releasing"])
+        self.assertTrue(self.release(args)["already_releasing"])
+        self.assertEqual(self.saved_card()["state"], "releasing")
+        self.assertNotIn("recovery", self.saved_card())
+        self.assertNotIn("recovery_op_id", agent._provider_outbox_file(self.pid).read_text())
+        self.assertNotIn("cancel_identity", agent._provider_outbox_file(self.pid).read_text())
+        stop, = self.stops()
+        self.assertEqual(stop["op_id"], result["stop_op_id"])
+        self.assertEqual(stop["payload"]["cancel_identity"]["generation"], args["recovery_generation"])
+        self.assertFalse(self.stops())
+        self.check_state("stopping", "releasing")
+
+    def test_proof_expires_before_stop_delivery(self):
+        args = self.verify_cancel()
+        result = self.release(args)
+        self.now += 91
+        self.inspect_cards(self.now)
+        self.assertEqual(self.saved_card()["state"], "releasing")
+        self.assertFalse(self.stops())
+        self.heartbeat(self.cancel_job())
+        self.inspect_cards(self.now)
+        renewed = self.release(args)
+        self.assertTrue(renewed["already_releasing"])
+        stop, = self.stops()
+        self.assertEqual(stop["op_id"], renewed["stop_op_id"])
+        self.assertNotEqual(stop["op_id"], result["stop_op_id"])
+        self.assertFalse(self.stops())
+
+    def test_confirmation_http(self):
+        args = self.verify_cancel()
+        path = "/api/colab/pools/" + self.pid + "/cards/release"
+
+        def post(user, body, expected, role="user"):
+            token = fixtures.make_token(user, role, ("read", "project", "admin") if role == "admin" else ("read", "project"))
+            code, _, raw = fixtures.memory_request(path, token, body=body)
+            self.assertEqual(code, expected, raw)
+            return json.loads(raw)
+        for user in ("bob", "charlie"):
+            post(user, args, 403)
+        post("boss", args, 403, "admin")
+        for update in (dict(instance_id="other"), dict(host_id="next"), dict(recovery_generation=1),
+                       dict(recovery_generation=True), dict(confirm_recovery_cancel=1), dict(confirm_recovery_cancel=False)):
+            post("alice", dict(args, **update), 409)
+        post("alice", dict(session_name=self.name), 409)
+        self.assertFalse(self.stops())
+        fixtures.join_colab_pool(self.pid, "boss", who=self.owner, t=self.now)
+        self.assertTrue(post("boss", args, 200, "admin")["stop_op_id"])
+        self.assertTrue(post("alice", args, 200)["already_releasing"])
+
+    def test_unconfirmed_result_and_old_peers(self):
+        self.issue()
+        self.remove()
+        self.now += 181
+        self.assertFalse(self.heartbeat()["recovery_assignments"])
+        self.assertEqual(self.saved_card()["recovery"]["last_error_code"], "provider_upgrade")
+        proof = self.cancel_job()
+        self.heartbeat(dict(proof, recovery_cancel_protocol=0))
+        self.assertEqual(self.saved_card()["recovery"]["last_error_code"], "vm_upgrade")
+        self.heartbeat(self.cancel_job())
+        self.assertEqual(self.saved_card()["recovery"]["last_error_code"], "result_unconfirmed")
+        self.assertFalse(self.stops())
+
+    def test_delivery_rechecked_at_confirmation(self):
+        args = self.verify_cancel()
+        original = self.saved_card()
+        for update in (dict(result_state="unknown"), dict(result_state="pending"), dict(result_state="failed"),
+                       dict(drive_stage="expired"), dict(result_held=True), dict(isolated_gen=original["reset_gen"]),
+                       dict(sync_mode="off"), dict(identity_conflict=True), dict(lease_id="new")):
+            with self.subTest(update=update):
+                self.transaction(lambda conn, grab, card: card.update(update))
+                with self.assertRaises(pool.ColabPoolError) as exc:
+                    self.release(args)
+                self.assertEqual(exc.exception.code, 409)
+                self.assertFalse(self.stops())
+                self.transaction(lambda conn, grab, card: card.update({k: original.get(k) for k in update}))
+
+    def test_auto_cannot_claim_off(self):
+        self.issue()
+        self.remove()
+        proof = dict(self.cancel_job(), sync_mode="off", result_state="not_required")
+        self.heartbeat(proof)
+        self.assertEqual(self.saved_card()["recovery"]["phase"], "cancel_pending")
+
+    def test_missing_requires_two_samples(self):
+        self.issue()
+        self.remove()
+        self.hb["sessions"] = []
+        self.heartbeat()
+        self.assertEqual(self.saved_card()["missing_count"], 1)
+        self.heartbeat()
+        with self.assertRaises(KeyError):
+            self.saved_card()
+        self.check_state("killed", "released")
+        self.assertFalse(self.stops())
+
+    def test_changed_between_pick_and_delivery(self):
+        from labmon.colab_pool import provider
+        self.release(self.verify_cancel())
+        claim = provider.record_stop_op_delivered
+
+        def changed(*args, **kwargs):
+            self.transaction(lambda conn, grab, card: card.update(lease_gen=50))
+            return claim(*args, **kwargs)
+        with patch.object(provider, "record_stop_op_delivered", side_effect=changed) as spy:
+            self.assertFalse(self.stops())
+            spy.assert_called_once()
+        self.assertFalse(self.saved_card().get("stop_delivered"))
+
+
+class OffRecovery(RecoveryBase):
+    probe = Recovery.probe
+    issue = Recovery.issue
+    remove = RevokedRecovery.remove
+
+    def test_no_delivery_required(self):
+        self.prepare_hold(off=True)
+        self.issue()
+        self.remove()
+        self.heartbeat(dict(self.cancel_job(), sync_mode="off", result_state="not_required"))
+        card = self.saved_card()
+        self.assertEqual(card["recovery"]["phase"], "cancel_verified", card["recovery"].get("last_error_code"))
+        self.release(self.confirmation())
+        self.assertEqual(len(self.stops()), 1)

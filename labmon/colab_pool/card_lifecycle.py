@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from ..colab_vm_guard import RESULT_RESCUE_HARD_S, recovery_protected
+from ..colab_vm_guard import RESULT_RESCUE_HARD_S, recovery_protected, PROOF_TTL, RECOVERY_KEYS, RECOVERY_CANCEL_PROTOCOL
 
 
 @dataclass(frozen=True)
@@ -20,6 +20,8 @@ class HoldRule:
 def _hold(path, *evidence, manual=False):
     # 只有可信清单确认原实例消失才可统一结案，不能借此把旧卡恢复成待命。
     allowed = frozenset((*evidence, "instance_gone"))
+    if "cleaned" in allowed:
+        allowed |= {"recovery_cancel_release"}
     forbidden = frozenset({"channel_idle", "cancelled_idle", "running", "reset_retry", "dispatch"}) - allowed
     return HoldRule(allowed, path, forbidden, manual)
 
@@ -46,6 +48,41 @@ HOLD_RULES = {
     "stop_revalidate": _hold("核实未投递撤单和空卡，或等待原实例消失", "cancelled_idle"),
 }
 CHANNEL_HOLDS = tuple(k for k, rule in HOLD_RULES.items() if "channel_idle" in rule.allow_evidence)
+
+
+CANCEL_PHASES = ("cancel_pending", "cancel_verified")
+
+
+def cancelled(progress):
+    return bool(progress and ("cancelled_at" in progress or progress.get("cancel_reason")
+                              or progress.get("phase") in CANCEL_PHASES))
+
+
+def supports_cancel(peer):
+    value = peer.get("recovery_cancel_protocol")
+    return type(value) is int and value == RECOVERY_CANCEL_PROTOCOL
+
+
+def original_identity(card, p):
+    if not all(p.get(k) for k in RECOVERY_KEYS):
+        return False
+    if card.get("cleaned_attempt_id") == p["attempt_id"] and not card.get("attempt_id"):
+        keys = ("host_id", "instance_id", "session_name", "vm_launch_op_id", "endpoint", "lease_id", "lease_gen", "project", "submitted_by")
+    elif card.get("reset_attempt_id") == p["attempt_id"] and card.get("reset_lease_id") == p["lease_id"]:
+        keys = RECOVERY_KEYS
+    else:
+        return False
+    return all(type(card.get(k)) is type(p[k]) and card[k] == p[k] for k in keys)
+
+
+def fresh_cancel(p, now):
+    verified = p.get("release_verified_at")
+    if not supports_cancel(p) or type(verified) not in (int, float) or now is None:
+        return False
+    return (p.get("phase") == "cancel_verified" and "cancelled_at" in p and p.get("cancel_reason") == "member_revoked"
+            and bool(p.get("cancel_probe_id")) and type(p.get("generation")) is int and p["generation"] > 0
+            and type(p.get("verified_generation")) is int and p["verified_generation"] == p["generation"]
+            and p["cancelled_at"] <= verified <= now < verified + PROOF_TTL)
 
 
 def recovery_candidate(card):
@@ -205,6 +242,7 @@ _EDGES = {
     "freeze": (("warm_idle", "launching", "start_pending", "busy", "resetting", "draining_release",
                 "releasing", "reconcile_hold"), "reconcile_hold", "冻结复核"),
     "running": (("start_pending", "busy", "reconcile_hold"), "busy", "本代已确认运行"),
+    "recovery_cancel_release": (("reconcile_hold", "warm_idle"), "releasing", "核实原实例后手动释卡"),
     "idle_stop": (("warm_idle", "releasing"), "releasing", "登记空闲停卡"),
     "prepare_cancelled": (("reconcile_hold",), "warm_idle", "已确认撤销输入准备"),
     "channel_idle": (("reconcile_hold",), "warm_idle", "通道恢复，已核实空闲"),
@@ -250,6 +288,42 @@ def _idle_decision(card, event, proof, now):
     return idle, None
 
 
+def cancel_projection(card, generation, now):
+    """仅供手动核验使用，原卡的恢复保护由登记停卡的事务消费。"""
+    p = card.get("recovery") or {}
+    if type(generation) is not int or not fresh_cancel(p, now) or generation != p["generation"]:
+        return None
+    if not original_identity(card, p):
+        return None
+    if not recovery_candidate(card) or any(card.get(k) for k in (
+            "rescue_owner", "isolated_gen", "isolation_gen", "sync_revoked", "pending_job", "active_attempt_ids", "local_busy")):
+        return None
+    projected = dict(card)
+    projected.pop("recovery")
+    projected.pop("recovery_keep", None)
+    if projected.get("drive_stage") == "expired" or slot_result_release_decision(projected, now=now) != "allow":
+        return None
+    return projected
+
+
+def _cancel_permitted(card, policy, proof, now):
+    return policy == "manual" and proof.get("release_ready") is True and cancel_projection(card, proof.get("generation"), now)
+
+
+def _freeze_actions(card, cause, held, now):
+    if cause in CHANNEL_HOLDS:
+        if held and not allows_evidence(card, "channel_idle"):
+            return (), "protected_hold"
+        if (now is not None and now > card.get("channel_lost_at", 0) and not card.get("attempt_id")
+                and not card.get("pending_job") and not card.get("reset_gen")):
+            return ("refresh_channel",), None
+        if held:
+            return (), "unchanged"
+    elif held and card.get("hold_from") == cause:
+        return (), "unchanged"
+    return (), None
+
+
 def transition(card, event, *, evidence=None, policy=None, now=None):
     """不修改卡片。拒绝时保持原状态，且不产生任何动作。"""
     state = card.get("state")
@@ -268,16 +342,9 @@ def transition(card, event, *, evidence=None, policy=None, now=None):
         cause = proof.get("cause")
         if cause not in HOLD_RULES:
             return reject("unknown_hold")
-        if cause in CHANNEL_HOLDS:
-            if held and not allows_evidence(card, "channel_idle"):
-                return reject("protected_hold")
-            if (now is not None and now > card.get("channel_lost_at", 0) and not card.get("attempt_id")
-                    and not card.get("pending_job") and not card.get("reset_gen")):
-                actions = ("refresh_channel",)
-            elif held:
-                return reject("unchanged")
-        elif held and card.get("hold_from") == cause:
-            return reject("unchanged")
+        actions, error = _freeze_actions(card, cause, held, now)
+        if error:
+            return reject(error)
     elif event == "idle_stop":
         if recovery_protected(card) or card.get("missing_count") or policy != "idle" or (state == "releasing" and card.get("release_kind") != "idle"):
             return reject("no_permit")
@@ -286,6 +353,10 @@ def transition(card, event, *, evidence=None, policy=None, now=None):
         actions = ("enqueue_stop",)
     elif held and not allows_evidence(card, event):
         return reject("wrong_evidence")
+    elif event == "recovery_cancel_release":
+        if not _cancel_permitted(card, policy, proof, now):
+            return reject("no_permit")
+        actions = ("consume_recovery", "enqueue_stop")
     elif event == "running":
         if not proof.get("lease_matched") or card.get("reset_gen"):
             return reject("lease_unverified")

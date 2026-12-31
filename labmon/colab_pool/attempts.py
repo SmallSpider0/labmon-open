@@ -21,6 +21,7 @@ from . import drive_plan as DP
 from ..colab_vm_guard import DRIVE_KEYS
 from .card_lifecycle import START_FIELDS, STOP_RETRY_FIELDS, pending_cancel, card_eligibility, idle_projection, transition
 from .guard import (
+    verified_cancel,
     RESCUE_KEYS, refresh_idle_agent, _online_pool_agent_host, delivery_expired, enter_result_rescue,
     may_have_started, result_release_decision, release_permit,
 )
@@ -1668,6 +1669,10 @@ def idle_eligibility_in_conn(conn, pid, grab, card, now, board_jobs, history, co
 
 def current_release_permit_in_conn(conn, pid, grab, card, now, idle_s, board_jobs, history, context, occupied):
     """重派和实际领取都按当前队列复核。只有自然空闲许可受新任务影响。"""
+    if card.get("cancel_release"):
+        from .. import agent
+        if not verified_cancel(conn, pid, grab, card, now, agent.provider_status(pid, t=now), releasing=True):
+            return None
     kind = release_permit(card, grab, now, idle_s=idle_s)
     if kind == "idle" or (kind == "lifetime" and card.get("state") == "warm_idle"):
         conflict = card.get("host_id") in occupied or card.get("instance_id") in occupied
@@ -1857,6 +1862,35 @@ def stop_recovered(pid, card, events):
                            msg=f"Colab 池 {pid} 会话 {card.get('session_name')} 重试后已确认停卡"))
 
 
+def _release_decision(card, grab, now, manual, idle_s, generation):
+    from .card_lifecycle import recovery_protected
+    if recovery_protected(card) and generation is None:
+        return None
+    if generation is None and result_release_decision(card, now=now) == "rescue":
+        enter_result_rescue(card, now=now, reason="result_unconfirmed")
+        return None
+    kind = release_permit(card, grab, now, idle_s=idle_s, manual=manual, recovery_generation=generation)
+    if not kind:
+        return None
+    if generation is not None:
+        decision = transition(card, "recovery_cancel_release", policy=kind, now=now,
+                              evidence=dict(generation=generation, release_ready=True))
+        if not decision.allowed:
+            return None
+        card["cancel_release"] = card.pop("recovery")
+        card["cancel_release"]["release_confirmed"] = True
+        card.pop("recovery_keep", None)
+        return kind, decision.state
+    if kind != "idle":
+        return kind, "releasing"
+    decision = transition(card, "idle_stop", policy=kind, now=now)
+    if not decision.allowed:
+        return None
+    if card.get("state") == "warm_idle":
+        card["stop_delivered"] = False
+    return kind, decision.state
+
+
 def _enter_releasing_in_tx(
     pid: str,
     owner: str,
@@ -1870,27 +1904,15 @@ def _enter_releasing_in_tx(
     release_base: Mapping[str, Any] | None = None,
     manual: bool = False,
     idle_s: int | None = None,
+    recovery_generation: int | None = None,
 ) -> str | None:
     """将托管/已收编热卡原子置为 releasing 并在同事务登记唯一 stop 指令（记录供给侧同源 release_prov_base 并作废旧 stop_op_id，P0-Q03/P1-05/P1-2）。"""
-    from .card_lifecycle import recovery_protected
-    if recovery_protected(card) or card.get("shared_slot") or not is_pool_owned_session(sname, grab, pool_id=pid):
+    if card.get("shared_slot") or not is_pool_owned_session(sname, grab, pool_id=pid):
         return None
-    decision = result_release_decision(card, now=now)
-    if decision == "rescue":
-        enter_result_rescue(card, now=now, reason="result_unconfirmed")
+    result = _release_decision(card, grab, now, manual, idle_s, recovery_generation)
+    if not result:
         return None
-    kind = release_permit(card, grab, now, idle_s=idle_s, manual=manual)
-    if not kind:
-        return None
-    next_state = "releasing"
-    if kind == "idle":
-        decision_idle = transition(card, "idle_stop", policy=kind, now=now)
-        if not decision_idle.allowed:
-            return None
-        next_state = decision_idle.state
-        # 仅新一轮自然空闲停止有未领取证明。重派继承整轮的已投递或未知状态。
-        if card.get("state") == "warm_idle":
-            card["stop_delivered"] = False
+    kind, next_state = result
     retry = card.get("state") == "releasing"
     prev_stop_op = str(card.get("stop_op_id") or "").strip() or None
     if not retry:

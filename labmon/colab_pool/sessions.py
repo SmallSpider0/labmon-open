@@ -19,7 +19,7 @@ from .attempts import (
     unstarted_job, settle_unstarted, start_excluded, _occupied_pool_slots_in_conn, _enter_releasing_in_tx, _next_queued_job_in_conn, stop_recovered,
 )
 from .leases import (
-    recovery_allowed, _running_lease_matches, cancel_unsent_append, confirm_running, consume_terminals, _commit_launching_card_running_in_tx, _ephemeral_matches_launch_card,
+    inspect_recovery_cancel, recovery_allowed, _running_lease_matches, cancel_unsent_append, confirm_running, consume_terminals, _commit_launching_card_running_in_tx, _ephemeral_matches_launch_card,
     _mark_card_resetting_in_tx, _reserve_warm_card_launch_in_tx,
 )
 from .pools import _POOL_SELECT
@@ -355,7 +355,7 @@ class _Inspection:
 
 def _inspect_recovery_in_tx(conn, check, card, online):
     from . import recovery
-    if not online or card.get("state") != "reconcile_hold" or card.get("recovery"):
+    if card.get("recovery") or not online or card.get("state") != "reconcile_hold":
         return False
     return recovery_allowed(conn, check.pid, check.grab, card, check.now) and recovery.begin(card, check.now)
 
@@ -785,6 +785,7 @@ def _inspect_orphaned_and_idle_cards_in_tx(
         iid = str(card.get("instance_id") or "") or None
         st = str(card.get("state") or "")
 
+        changed |= inspect_recovery_cancel(conn, pid, grab, card, now, events)
         if st == "releasing" and _cancel_expired_stop(conn, check, card):
             changed = True
             st = card["state"]
@@ -805,7 +806,8 @@ def _inspect_orphaned_and_idle_cards_in_tx(
         if st == "releasing":
             if not current_release_permit_in_conn(
                     conn, pid, grab, card, now, idle_release_s, board_jobs, history, check.context, occupied):
-                if grab.get("lease_frozen"):
+                # 已确认的取消卡保持禁止派单，等原实例补齐新的核验证据。
+                if grab.get("lease_frozen") or card.get("cancel_release"):
                     continue
                 cancelled.append((sname, card))
                 continue

@@ -12,6 +12,7 @@ from ..records import log_events
 
 from . import dispatch_queue
 from .guard import (
+    verified_cancel,
     _occupied_identities, freeze_card, guard_view, may_have_started, provider_health,
     release_permit, rescue_notice, supply_blocked,
 )
@@ -128,6 +129,8 @@ def record_stop_op_delivered(
                 continue
             if (not is_pool_owned_session(name, grab, pool_id=pid) or
                     (payload is not None and (name != payload.get("session_name") or not _command_matches_card(card, payload)))):
+                return False
+            if not _cancel_stop_matches(conn, pid, grab, card, payload, now):
                 return False
             occupied = _occupied_identities(conn, pid) if idle else set()
             if not current_release_permit_in_conn(
@@ -550,6 +553,25 @@ def _launch_admitted(pid, oid, sname, payload, now, defer, *, claim=False):
     return False
 
 
+def _cancel_stop_matches(conn, pid, grab, card, payload, now, *, materialize=False):
+    from .. import agent
+    from . import recovery
+    p = card.get("cancel_release")
+    if not p:
+        return not payload or "cancel_identity" not in payload
+    if not payload or payload.get("release_kind") != "manual":
+        return False
+    if not verified_cancel(conn, pid, grab, card, now, agent.provider_status(pid, t=now), releasing=True):
+        return False
+    keys = ("host_id", "instance_id", "endpoint", "session_name", "attempt_id", "lease_gen", "lease_id")
+    if not all(payload.get(k) == p[k] for k in keys):
+        return False
+    identity = recovery.cancel_identity(p)
+    if materialize:
+        payload["cancel_identity"] = identity
+    return payload.get("cancel_identity") == identity
+
+
 def _materialize_stop(pid, grab, card, sname, oid, out, now, defer_frozen, idle_s):
     """停卡重投也要按当前卡核对交付、归属与手动标记。"""
     from .. import agent
@@ -580,6 +602,10 @@ def _materialize_stop(pid, grab, card, sname, oid, out, now, defer_frozen, idle_
         if defer_frozen:
             raise DispatchFrozen
         return None
+    if card.get("cancel_release"):
+        with DB.colab_read_conn() as conn:
+            if not _cancel_stop_matches(conn, pid, grab, card, payload, now, materialize=True):
+                return None
     if card.get("orphan"):
         with DB.colab_read_conn() as conn:
             if conn is None or _occupied_identities(conn, pid).intersection((card.get("host_id"), card.get("instance_id"))):

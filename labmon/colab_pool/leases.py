@@ -47,7 +47,7 @@ from .model import (
 from .pools import _POOL_SELECT, _is_member_in_conn, _pool_grab, _require_member_in_tx, ensure_migrated
 from .guard import (
     _card_matches_pool_lease_identity, _online_pool_agent_host, _occupied_identities, _sync_lease_scope_aid,
-    can_restart_idle, had_idle_agent, refresh_idle_agent,
+    can_restart_idle, had_idle_agent, refresh_idle_agent, _recovery_owned,
     accepts_submitter, may_have_started, recover_idle_holds_in_tx, release_permit, reset_requests_release,
     freeze_card, _vm_stopping, hold_expired_result, reconcile_guard_report_in_tx, rescue_notice, result_release_decision, supply_blocked,
 )
@@ -1539,15 +1539,6 @@ def _recovery_authorized(conn, pid, card):
     return users.can_write_project(users.Ident(sub, account["role"], frozenset(), "session", ""), project)
 
 
-def _recovery_owned(name, card, grab, pid):
-    from .model import valid_endpoint, pending_manual_stop
-    if any(op.get("op") == "stop" and op.get("payload", {}).get("session_name") == name
-           for op in grab.get("pending_outbox", ())):
-        return False
-    return (is_pool_owned_session(name, grab, pool_id=pid) and valid_endpoint(card["endpoint"])
-            and not pending_manual_stop(grab, name, card["endpoint"]))
-
-
 def _recovery_controlled(pid, grab, card):
     if not LS.primary() or grab.get("lease_frozen") or grab.get("lease_owner") != LS.ident():
         return False
@@ -1555,9 +1546,30 @@ def _recovery_controlled(pid, grab, card):
             and _recovery_owned(card["session_name"], card, grab, pid))
 
 
+def inspect_recovery_cancel(conn, pid, grab, card, now, events):
+    from .. import ephemeral
+    from .model import _provider_sample_baseline, _has_provider_baseline
+    progress = card.get("recovery") or card.get("cancel_release")
+    if not progress:
+        return False
+    member = progress.get("submitted_by")
+    baseline = None
+    if not recovery.cancelled(progress) and member and not _is_member_in_conn(conn, pid, member):
+        baseline = _provider_sample_baseline(pid, grab)
+    changed = recovery.inspect_cancel_in_tx(conn, pid, grab, card, now, events, revoked_baseline=baseline)
+    if recovery.cancelled(progress):
+        if not _has_provider_baseline(progress.get("provider_baseline")):
+            base = _provider_sample_baseline(pid, grab)
+            if _has_provider_baseline(base):
+                progress["provider_baseline"] = base
+                changed = True
+        ephemeral.cancel_recovery(progress)
+    return changed
+
+
 def recovery_allowed(conn, pid, grab, card, now):
     from .. import ephemeral
-    if not recovery.candidate(conn, pid, card) or not _recovery_controlled(pid, grab, card):
+    if recovery.cancelled(card.get("recovery")) or not recovery.candidate(conn, pid, card) or not _recovery_controlled(pid, grab, card):
         return False
     original = card["recovery"] if card["state"] == "warm_idle" else card
     return _recovery_authorized(conn, pid, original) and ephemeral.recovery_available(pid, original, now)
@@ -1643,6 +1655,8 @@ def _reconcile_slot_in_tx(conn, batch, pid, hid, iid, pl, now, drained, reset_re
         out["ignored_identity_mismatch"] = True
         return out
     sname, card = matched_entry
+    if card.get("cancel_release"):
+        return out
     if card.get("recovery") and not restricted:
         if ordinary and not drained:
             _confirm_handoff(batch, card, pl, now)

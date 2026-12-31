@@ -238,7 +238,7 @@
 | 226 | Colab 纯 Python Google Drive OAuth 与本机授权生命周期 | `drive_oauth.save_local_token` / `commit_local_refresh` / `clear_local_token`、`colab_drive.DriveAuthProvider`、`colab_drive_setup.DriveSetup`、`colab_drive_sync.py` | [→](concepts/colab.md#c226) |
 | 227 | 统一 Colab 池模型 | `colab_pool/`、`ephemeral._subscription_cycle`、`store.py`、`storage.js:ephEndedMeta` | [→](concepts/colab.md#c227) |
 | 228 | Colab 抢卡、供给代次、心跳与会话授权 | `agent.provider_record_heartbeat`、`colab_pool.provider._sample_order`、`colab_cli.new_refused`、`labmon_agent._win_task_error`、`colab_host.ProviderLocalState`、`colab_host._has_session_fields`、`ColabHostDaemon._is_owned_locally`、`colab_pool/model.py`（`normalize_colab_targets`、`COLAB_ACCEL_SPECS`、`session_key`、`session_index`、`missing_identity`、`anonymous_baseline`、`conflicting_anonymous_sessions`、`is_pool_owned_session`、`session_changes_blocked`）、`grab.py`、`sessions.confirm_missing_sessions`、`store.launch_reserved` | [→](concepts/colab.md#c228) |
-| 229 | Colab 池互信热卡连续复用 | `colab_pool/leases.py` / `attempts.py` / `guard.recover_idle_holds_in_tx` / `guard.can_restart_idle` / `model.idle_session` / `recovery.py` / `colab_vm_guard.recovery_protected` | [→](concepts/colab.md#c229) |
+| 229 | Colab 池互信热卡连续复用 | `colab_pool/leases.py` / `attempts.py` / `card_lifecycle.transition` / `guard.recover_idle_holds_in_tx` / `guard.can_restart_idle` / `model.idle_session` / `recovery.py` / `ephemeral.cancel_recovery` / `colab_vm_guard.recovery_protected` | [→](concepts/colab.md#c229) |
 | 230 | Colab 池成员权重、公平选单 | `colab_pool/schedule.py` / `pools.py` | [→](concepts/colab.md#c230) |
 | 231 | Colab 池并发探测 | `colab_cli.classify_error`、`colab_pool/grab.py`、`grab_policy.py`、`grab_history.py` | [→](concepts/colab.md#c231) |
 | 232 | Colab 供给健康与释卡 | `colab_pool.guard.release_permit`、`model.stop_kind`、`colab_vm_guard.py`、`colab.js:colabSupplyMeta` | [→](concepts/colab.md#c232) |
@@ -278,6 +278,8 @@
 - 旧 `wait.dt` 是相对末时刻的秒偏移。`store._wait_parts` 还原旧点，`page_js/timeline_model.js` 的 `evMaxWaitDt` / `waitHitsIn` 按偏移索引和精确裁剪。旧写端退出、存量数据滚过 30 天且备份恢复窗口关闭后可删这三处偏移分支。
 
 - `waits.blocked_versions` 将旧版 `escalated_blocked` 列表视为配置版本未知。存量项目及可恢复备份均已写回新版回执后可删列表转换。
+
+- 升级前遗留的未取消 `card["recovery"]` 在巡检确认原正式成员明确不存在时补登记取消；历史恢复记录结清后可删该兼容补登分支。
 
 - `WorkDisk.summary` 对缺 `ext_devs` 的旧扫描索引按挂点合并。存量工作盘索引刷新并过冷备保留期后可删。
 

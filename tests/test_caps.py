@@ -237,6 +237,7 @@ EXPECTED_MATRIX: dict[str, dict[str, bool]] = {
         "pub_standalone_ssh": False, "personal_agent_mac": False, "personal_agent_win": False,
         "leased_other": False, "pool_member": False, "colab_ephemeral": False, "colab_agent": False, "colab_pool": True,
     },
+    "recovery_cancel_protocol": {name: False for name in CP.CAP_PROFILES},
     "colab_agent_recovery": {name: False for name in CP.CAP_PROFILES},
     "colab_result_isolation": {name: False for name in CP.CAP_PROFILES},  # 静态档案没有双端握手
     "colab_prepare_cancel": {

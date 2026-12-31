@@ -6,11 +6,11 @@ from typing import TYPE_CHECKING, Any, Sequence
 
 from .. import lease as LS, store as DB, util
 from ..records import log_events
-from . import sharing, sync
+from . import sharing, sync, recovery
 from .attempts import stopping_lease
 from .leases import _mark_card_resetting_in_tx, may_have_started, settle_unstarted
 from .model import (slot_items, ColabPoolError, USER_ID_RE, _actor_name, _canonical_user, _card_attempts, _card_submitter,
-                    _find_legacy_file, _save_grab_in_tx, colab_pool_id, colab_pool_owner)
+                    _find_legacy_file, _provider_sample_baseline, _save_grab_in_tx, colab_pool_id, colab_pool_owner)
 from .pools import (_POOL_SELECT, _ensure_pool_row_in_tx, _pool_grab, _pool_unfinished_reason_in_conn,
                     _require_member_in_tx, _row_to_pool, ensure_migrated, is_owner, need_pool_member, need_pool_owner)
 
@@ -31,7 +31,8 @@ def leave_pool(pool_id, *, who):
     now = util.now()
     with DB.colab_write_tx("退出 Colab 池") as conn:
         _require_member_in_tx(conn, pid, who)
-        _, targets = _revoke_member_in_tx(conn, pid, name.lower(), now)
+        _, targets, revoked = _revoke_member_in_tx(conn, pid, name.lower(), now)
+    _finish_revocation(revoked)
     _notify_stop_targets(targets, actor=name, now=now)
     log_events([{"kind": "pool", "host": pid, "who": name, "msg": "已退出 Colab 池"}])
     return {"ok": True}
@@ -42,7 +43,7 @@ def _revoke_member_in_tx(
     pool_id: str,
     target_lower: str,
     now: float,
-) -> tuple[bool, list[tuple[str, str | None, str | None]]]:
+) -> tuple[bool, list[tuple[str, str | None, str | None]], list[dict]]:
     """在写事务内原子撤权并处置该成员在池内的全部任务（P1-02）：
     - queued/verify 立即标为 killed（不再可领跑、不阻挡项目归档）；
     - 输入准备中直接结束尝试并撤销预约，其余运行任务转为 stopping，返回待通知停机的实例清单。"""
@@ -88,11 +89,14 @@ def _revoke_member_in_tx(
         if lhost:
             stop_targets.append((str(lhost), str(inst_id) if inst_id else None, str(aid) if aid else None))
     # 若被移除成员有处于 start_pending 的已预约热卡，未发启动时撤销准备，已发启动时重置
+    revoked = []
     prow_rm = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pool_id,)).fetchone()
-    if prow_rm is not None and (removed or stop_targets):
+    if prow_rm is not None:
         pstate_rm, grab_rm = _pool_grab(prow_rm)
         revoked_aids = {str(a) for _, _, a in stop_targets if a}
         grab_changed_rm = (pstate_rm.get("member_weights") or {}).pop(target_lower, None) is not None
+        revoked = recovery.cancel_for_member(grab_rm, target_lower, now, _provider_sample_baseline(pool_id, grab_rm))
+        grab_changed_rm |= bool(revoked)
         cards = (grab_rm.get("warm_cards") or {}).values()
         attempts = _card_attempts(conn, pool_id, cards)
         for name, card in list(slot_items(grab_rm)):
@@ -121,13 +125,21 @@ def _revoke_member_in_tx(
                 _mark_card_resetting_in_tx(conn, card, hid=str(card.get("host_id") or ""), now=now)
         if grab_changed_rm:
             _save_grab_in_tx(conn, pool_id, pstate_rm, grab_rm, now)
-    if removed or c_q.rowcount > 0 or c_sp.rowcount > 0 or stop_targets:
+    if removed or revoked or c_q.rowcount > 0 or c_sp.rowcount > 0 or stop_targets:
         conn.execute(
             "UPDATE colab_pools SET members_ver = members_ver + 1, updated_at = ? WHERE pool_id = ?",
             (now, pool_id),
         )
         DB.colab_bump_gen(conn, pool_id=pool_id)
-    return removed, stop_targets
+    return removed, stop_targets, revoked
+
+
+def _finish_revocation(revoked):
+    from .. import ephemeral, fleetgrab
+    if revoked:
+        fleetgrab.notify_grab_wake()
+        for progress in revoked:
+            ephemeral.cancel_recovery(progress)
 
 
 def _notify_stop_targets(targets: Sequence[tuple[str, str | None, str | None]], *, actor: str, now: float) -> None:
@@ -157,10 +169,11 @@ def remove_member(pool_id: str, member: str, *, who: Actor | str | None, t: floa
 
     with DB.colab_write_tx("移除 Colab 池成员") as conn:
         _ensure_pool_row_in_tx(conn, owner, t=now)
-        _removed, stop_targets = _revoke_member_in_tx(conn, pid, target.lower(), now)
+        _removed, stop_targets, revoked = _revoke_member_in_tx(conn, pid, target.lower(), now)
         row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
         assert row is not None
         res = _row_to_pool(conn, row, for_viewer=who)
+    _finish_revocation(revoked)
     _notify_stop_targets(stop_targets, actor=actor, now=now)
     log_events([{"kind": "pool", "host": pid, "who": actor, "msg": f"{actor} 将 {target} 移出 Colab 池 {pid}"}])
     return res
@@ -184,8 +197,10 @@ def remove_user_memberships(user: str) -> None:
             "SELECT pool_id FROM colab_pool_members WHERE LOWER(user) = ? AND pool_id != ?",
             (uname.lower(), pid),
         ).fetchall()
+        revoked = []
         for (opid,) in other_pools:
-            _rem, st = _revoke_member_in_tx(conn, str(opid), uname.lower(), now)
+            _rem, st, pending = _revoke_member_in_tx(conn, str(opid), uname.lower(), now)
+            revoked.extend(pending)
             stop_targets.extend(st)
         conn.execute("DELETE FROM account_google WHERE user=?", (uname,))
         conn.execute("DELETE FROM colab_pool_invites WHERE user=? OR pool_id=?", (uname, pid))
@@ -202,6 +217,7 @@ def remove_user_memberships(user: str) -> None:
         conn.execute("DELETE FROM colab_pool_members WHERE LOWER(user) = ? OR pool_id = ?", (uname.lower(), pid))
         conn.execute("DELETE FROM colab_pools WHERE pool_id = ?", (pid,))
         DB.colab_bump_gen(conn, pool_id=pid)
+    _finish_revocation(revoked)
     from .. import agent
     if agent.provider_token_info(pid):
         agent.revoke_provider_token(pid, by=uname)

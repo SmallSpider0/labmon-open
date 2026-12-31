@@ -1047,6 +1047,55 @@ def auth_agent(headers, *, sync_only):
     return who
 
 
+def cancel_recovery(progress):
+    """取消不会把交接令牌转正。重探前签发、仍未交接的旧代令牌也须收回。"""
+    from . import agent
+    request = dict(progress, generation=progress.get("cancel_generation", progress["generation"]) - 1)
+    _revoke_recovery(request, agent)
+
+
+def _revoke_recovery(request, agent):
+    keys = ("recovery_op_id", "host_id", "instance_id")
+    with _RECOVERY_LOCK:
+        for key, (_, _, old) in list(_RECOVERY.items()):
+            if all(old[k] == request[k] for k in keys) and old["generation"] <= request["generation"]:
+                _forget_recovery(key)
+        for key, (old, _) in list(_HANDOFF.items()):
+            if all(old.get(k) == request[k] for k in keys) and old.get("generation", 0) <= request["generation"]:
+                _HANDOFF.pop(key)
+    agent.revoke_handoff(request)
+
+
+def _handoff_card(pid, hid):
+    from . import store
+    from .colab_pool import model
+    with store.colab_read_conn() as conn:
+        row = model._provider_row(conn, pid) if conn is not None else None
+        if row:
+            grab = model._norm_colab_grab(model._json_loads_dict(row[0]).get("grab"))
+            if not grab.get("lease_frozen"):
+                return next((c for c in grab["warm_cards"].values() if c.get("host_id") == hid), {})
+    return {}
+
+
+def handoff_active(token):
+    from .colab_pool import recovery
+    host = load_json(_file(token["host_id"]), {}) or {}
+    card = _handoff_card(host.get("colab_pool"), token["host_id"])
+    p = card.get("recovery") or {}
+    return (not recovery.cancelled(p) and p.get("recovery_op_id") == token["handoff_op"]
+            and p["generation"] >= token["handoff_generation"] and card.get("instance_id") == token["instance_id"]
+            and recovery.handoff_matches(card, p))
+
+
+def _need_handoff(pid, request):
+    from . import agent, users
+    from .colab_pool import recovery
+    if not recovery.awaiting_sync(_handoff_card(pid, request["host_id"]), request):
+        _revoke_recovery(request, agent)
+        raise users.Denied(409, "恢复交接已取消或换代")
+
+
 def finish_handoff(op):
     """普通通道的同代空闲同步提交后，才撤销本次恢复授权与回包缓存。"""
     with _RECOVERY_LOCK:
@@ -1080,6 +1129,7 @@ def resume_recovered_agent(who, pid, request, proof, now):
     from . import agent, users
     LS.need("恢复原临时实例通道")
     hid, iid = request["host_id"], request["instance_id"]
+    _need_handoff(pid, request)
     with _locked():
         if not recovery_available(pid, request, now):
             raise users.Denied(409, "实例身份或通道已变化")
@@ -1093,7 +1143,9 @@ def resume_recovered_agent(who, pid, request, proof, now):
             ch.instance_id = iid
             ch.status_verified = ch.probe_verified = False
         with _RECOVERY_LOCK:
-            _HANDOFF[who.token_hash] = (proof.copy(), raw)
+            if who.token_hash in _RECOVERY:
+                _HANDOFF[who.token_hash] = (proof.copy(), raw)
+    _need_handoff(pid, request)
     return {"agent_token": raw}
 
 

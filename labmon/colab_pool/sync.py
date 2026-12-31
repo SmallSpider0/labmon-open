@@ -106,7 +106,7 @@ def _assignment(conn, pid, card, shares, now):
     def reject(reason):
         logging.getLogger(__name__).debug("同步未授权 reason=%s", reason)
 
-    if card.get("identity_conflict") or not card.get("attempt_id"):
+    if card.get("identity_conflict") or card_lifecycle.cancelled(card.get("recovery")) or not card.get("attempt_id"):
         return reject("identity_mismatch")
     stage = card.get("drive_stage", "running")
     if (card.get("sync_mode") != "auto" or card["state"] in ("warm_idle", "releasing")
@@ -491,9 +491,17 @@ def cancel_exchange_result(changed, conn, pid, grab, now, events, provider):
     return changed
 
 
+def _can_revoke_delivery(conn, pid, card):
+    from . import recovery
+    p = card.get("recovery")
+    if recovery.cancelled(p):
+        return recovery.original_identity(card, p) and recovery.candidate(conn, pid, card)
+    return not p or p["phase"] == "reconciling"
+
+
 def _revoke_delivery(conn, pid, card, hb, jobs):
     """只发撤权指令，不下发目录或可用于上传的计划。旧端停在原地。"""
-    if card.get("recovery") and card["recovery"]["phase"] != "reconciling":
+    if not _can_revoke_delivery(conn, pid, card):
         return False
     if (not isolation_ready(hb, card)
             or card.get("state") != "reconcile_hold" or card.get("hold_from") != "result_unconfirmed"
@@ -571,7 +579,7 @@ def exchange(conn, pid, grab, hb, body, now, jobs, events=None, *, deferred=None
             continue
         if card.get("hold_from") == "cancel_prepare":
             continue
-        if card.get("drive_stage") == "expired":
+        if card.get("drive_stage") == "expired" or card_lifecycle.cancelled(card.get("recovery")):
             changed |= _revoke_delivery(conn, pid, card, hb, jobs)
             continue
         accept_only = bool(card.get("drive_verified") and card.get("drive_stage", "running") != "preparing")

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "total": 700,
+  "total": 701,
   "groups": {
     "announcements": {
       "domain": "全站公告横幅与管理抽屉",
@@ -72,7 +72,7 @@
     },
     "overview": {
       "domain": "工作台路由、抽屉与总览业务回归",
-      "count": 299
+      "count": 300
     },
     "per_host": {
       "domain": "清单单机并发上限提示与调并发",
@@ -1496,6 +1496,11 @@
       "id": "overview:bc07ad1e8c",
       "g": "overview",
       "n": "#2002 Colab 热卡保留外提主区、默认 3600s、预设/自定义换算、0 值警示与中英文回归"
+    },
+    {
+      "id": "overview:2183c0ab9f",
+      "g": "overview",
+      "n": "#2183 Colab 成员撤权取消重接展示与确认释卡透传回归"
     },
     {
       "id": "overview:335f568030",

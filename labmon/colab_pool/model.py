@@ -1056,6 +1056,23 @@ def _cancel_time(value, default=None):
     return value if type(value) in (int, float) and math.isfinite(value) and value >= 0 else default
 
 
+def _restore_recovery(card):
+    from .card_lifecycle import cancelled, CANCEL_PHASES
+    progress = card.get("recovery") or card.get("cancel_release")
+    if not cancelled(progress):
+        return
+    if progress.get("phase") not in CANCEL_PHASES or not progress.get("cancel_probe_id"):
+        progress["phase"] = "cancel_pending"
+        progress.pop("sent_at", None)
+        progress.pop("release_verified_at", None)
+    progress.setdefault("cancelled_at", progress.get("requested_at", 0))
+    progress.setdefault("cancel_after", progress["cancelled_at"])
+    progress.setdefault("retry_at", progress["cancel_after"])
+    progress.setdefault("retry_count", 0)
+    progress.setdefault("warned", False)
+    progress["provider_baseline"] = _norm_provider_baseline(progress.get("provider_baseline"))
+
+
 def cancel_progress(start, baseline, seen, raw=None):
     """撤销时长只用看板时间。供给采样和实例同步各自保留登记水位。"""
     data = raw or {}
@@ -1156,6 +1173,7 @@ def _norm_colab_grab(raw: object) -> dict[str, Any]:
     for card in st["warm_cards"].values():
         _restore_start_binding(card)
         _restore_cancel(card)
+        _restore_recovery(card)
     st["adopted_sessions"] = {
         str(k): dict(v) for k, v in (raw.get("adopted_sessions") or {}).items()
         if isinstance(v, (dict, Mapping)) and str(k).strip()

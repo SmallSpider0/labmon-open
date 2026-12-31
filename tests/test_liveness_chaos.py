@@ -38,6 +38,131 @@ class RecoveryChaos(rec.RecoveryBase):
     sync = rec.Recovery.sync
     confirm_handoff = rec.Recovery.confirm_handoff
 
+    cleaned = rec.Recovery.cleaned
+    remove = rec.RevokedRecovery.remove
+
+    def test_revoked_recovery_never_reissues_after_restart(self):
+        watch_release(self)
+        self.prepare_hold()
+        old = self.issue()
+        start = self.remove()
+        ephemeral._RECOVERY.clear()
+        ephemeral._HANDOFF.clear()
+        for sec, phase in ((180, "verifying"), (300, "blocked"), (600, "attention"), (3600, "attention")):
+            self.now = start["cancelled_at"] + sec
+            self.inspect_cards(self.now)
+            for _ in range(2):
+                self.assertFalse(self.heartbeat(old)["recovery_assignments"])
+            p = self.saved_card()["recovery"]
+            self.assertEqual((p["phase"], p["diagnostic"]), ("cancel_pending", phase))
+            self.assertEqual(p["warned"], sec >= 600)
+        self.rejoin()
+        self.assertFalse(self.heartbeat(old)["recovery_assignments"])
+        self.assertFalse(ephemeral._RECOVERY)
+        with self.assertRaises(users.Denied):
+            self.sync(old)
+
+    def test_revoked_handoff_does_not_settle_twice(self):
+        for stage in ("before", "after", "response"):
+            with self.subTest(stage=stage):
+                case = rec.RevokedRecovery()
+                try:
+                    case.setUp()
+                    self.revoked_handoff(case, stage)
+                finally:
+                    case.doCleanups()
+
+    def revoked_handoff(self, case, stage):
+        proof = case.cleaned()
+        issued = []
+        end = []
+
+        def revoke():
+            end.append(case.check_state("killed", "released"))
+            with store.colab_read_conn() as db:
+                end.append(db.execute("SELECT COUNT(*), SUM(cu) FROM colab_cu_ledger").fetchone())
+            case.remove()
+
+        original = agent.issue_ephemeral_token
+        resume = ephemeral.resume_recovered_agent
+
+        def inject(*args, **kw):
+            if stage == "before":
+                revoke()
+                return resume(*args, **kw)
+            result = original(*args, **kw)
+            issued.append(result[0])
+            revoke()
+            return result
+
+        if stage == "response":
+            issued.append(case.sync(proof)["agent_token"])
+            revoke()
+        else:
+            target = (ephemeral, "resume_recovered_agent") if stage == "before" else (agent, "issue_ephemeral_token")
+            with patch.object(*target, side_effect=inject), self.assertRaises(users.Denied):
+                case.sync(proof)
+        for token in issued:
+            with self.assertRaises(users.Denied):
+                case.ordinary_sync(dict(agent_token=token), proof)
+        case.inspect_cards(case.now+1000)
+        self.assertFalse(ephemeral._RECOVERY or ephemeral._HANDOFF)
+        self.assertIsNone(agent.token_info(case.name))
+        self.assertEqual(case.check_state("killed", "released"), end[0])
+        with store.colab_read_conn() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*), SUM(cu) FROM colab_cu_ledger").fetchone(), end[1])
+
+    def test_revoked_recovery_release_requires_fresh_proof(self):
+        self.prepare_hold()
+        args = self.verify_cancel()
+        for mutate in (dict(identity_conflict=True), dict(active_slots=["new"]), dict(rescue_owner="bob"),
+                       dict(sync_failed=True), dict(drive_verified=None)):
+            before = self.saved_card()
+            self.transaction(lambda conn, grab, card: card.update(mutate))
+            with self.assertRaises(pool.ColabPoolError):
+                self.release(args)
+            self.transaction(lambda conn, grab, card: card.update({k: before.get(k) for k in mutate}))
+        self.transaction(lambda conn, grab, card: grab.update(lease_frozen=True))
+        with self.assertRaises(pool.ColabPoolError):
+            self.release(args)
+        self.transaction(lambda conn, grab, card: grab.update(lease_frozen=False))
+        status = agent.provider_status(self.pid, t=self.now)
+        for changes in (dict(online=False), dict(observed_at=1), dict(sessions_complete=False)):
+            with patch.object(agent, "provider_status", return_value=dict(status, **changes)), self.assertRaises(pool.ColabPoolError):
+                self.release(args)
+        self.now += 100
+        with self.assertRaises(pool.ColabPoolError):
+            self.release(args)
+        proof = self.cancel_job()
+        self.heartbeat(proof)
+        with self.assertRaises(pool.ColabPoolError):
+            self.release(args)
+        current = self.confirmation()
+        op = self.release(current)["stop_op_id"]
+        self.assertTrue(self.release(current)["already_releasing"])
+        self.assertEqual([c["op_id"] for c in self.stops()], [op])
+
+    def test_revoked_recovery_preserves_unconfirmed_result(self):
+        watch_release(self)
+        self.prepare_hold()
+        proof = self.issue()
+        self.sync(proof)
+        self.remove()
+        self.rejoin()
+        for isolated in (False, True):
+            self.now += 10000
+            self.hb.update(boot_id="new" if isolated else "first")
+            self.inspect_cards(self.now)
+            job = self.cancel_job()
+            reply = self.heartbeat(dict(job, isolated_gen=job["execution_gen"] if isolated else 0))
+            self.assertTrue(all(a["drive_stage"] == "revoke" for a in reply["sync_assignments"]))
+            self.assertEqual(self.saved_card()["recovery"]["phase"], "cancel_pending")
+            self.assertNotEqual(self.saved_card()["result_state"], "confirmed")
+            self.assertEqual(self.result_state(self.job), "expired")
+            self.assertIsNone(guard.release_permit(self.saved_card(), {}, self.now, manual=True))
+            self.assertFalse(ephemeral._RECOVERY)
+            self.check_state("stopping", "releasing")
+
     def retry(self, proof):
         # 看板重启仅丢失内存授权，磁盘上的租约与恢复进度原样保留。
         ephemeral._RECOVERY.clear()

@@ -2584,6 +2584,14 @@ def guard_recovery(args):
     """原看门狗脚本独立核验。敏感值只经匿名管道送入子进程，不经过环境和内核源码。"""
     import secrets
     script = _guard_script(args["instance_id"])
+    action = "probe"
+    if "cancel_probe_id" in args:
+        import runpy
+        if runpy.run_path(script).get("RECOVERY_CANCEL_PROTOCOL") != 1:
+            return {"recovery_cancel_protocol": 0}
+        if any(k in args for k in ("pad_size", "masked", "recovery_token")):
+            return {}
+        action = "cancel_probe"
     key = (args["recovery_op_id"], args["generation"])
     if "pad_size" in args:
         pad = secrets.token_bytes(args["pad_size"])
@@ -2593,8 +2601,10 @@ def guard_recovery(args):
     env["LABMON_MANAGED_RELEASE"] = "1"
     argv = [sys.executable, "-IB", script]
     if "masked" not in args:
-        done = subprocess.run(argv + ["probe"], input=json.dumps(args).encode(), stdout=subprocess.PIPE,
+        done = subprocess.run(argv + [action], input=json.dumps(args).encode(), stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, timeout=25, env=env)
+        if action == "cancel_probe" and done.returncode:
+            return {"recovery_cancel_protocol": 1}
         return json.loads(done.stdout) if not done.returncode else {}
     previous, pad = getattr(sys, "_labmon_recovery", (None, None))
     if previous != key:
@@ -2610,6 +2620,20 @@ def guard_recovery(args):
 def _guard_update(module, root, args, report):
     options = {"report": report} if "prepare_summary" in module else {}
     return module["update_control"](root, args, time.monotonic(), **options)
+
+
+def _guard_claim(module, root, expected, args):
+    options = {}
+    if args.get("offline_s") is not None:
+        if "control_age" not in module:
+            return False
+        options["offline_s"] = args["offline_s"]
+    if "cancel_identity" in args:
+        if module.get("RECOVERY_CANCEL_PROTOCOL") != 1 or options:
+            return False
+        options["cancel_identity"] = args["cancel_identity"]
+    result = module["claim_release"](root, expected, now_mono=time.monotonic(), immediate=True, **options)
+    return result or "cancel_identity" not in args
 
 
 def guard_status(args):
@@ -2642,12 +2666,8 @@ def guard_status(args):
             expected = module["identity"](args)
             if expected != module["identity"](state):
                 return {"error": "租约已切换"}
-            options = {}
-            if args.get("offline_s") is not None:
-                if "control_age" not in module:
-                    return {"error": "无法核实看板失联时长"}
-                options["offline_s"] = args["offline_s"]
-            module["claim_release"](root, expected, now_mono=time.monotonic(), immediate=True, **options)
+            if not _guard_claim(module, root, expected, args):
+                return {"error": "停卡核验未通过"}
             state = module["read_guard_state"](root)
         finally:
             sys.path.pop(0)
@@ -2659,6 +2679,9 @@ def guard_status(args):
     if target:
         state = dict(state, **target)
     reply = {k: state.get(k) for k in fields}
+    reply["recovery_cancel_protocol"] = module.get("RECOVERY_CANCEL_PROTOCOL", 0)
+    if state.get("cancel_identity"):
+        reply["cancel_identity"] = state["cancel_identity"]
     reply.update(report)
     reply.update(module.get("prepare_summary", lambda _: {})(state))
     if "control_age" in module and "board_seen" in state:
