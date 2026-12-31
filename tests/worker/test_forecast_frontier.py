@@ -9,8 +9,10 @@ from tests.sizes import MediumTest, SmallTest
 from tests.worker.helpers import UnitBase
 from tests.worker.test_backlog import T, row, view
 from tests.worker.test_forecast_budget import backlog_input
+from tests.worker.test_forecast_hybrid import trial_source
 from tests.worker.test_joint_forecast import lane, ledger, policy, task
 from tests.worker.test_sim_admit_parity import _card, _snap
+from tools import forecast_bench as bench
 
 
 def limited(limit=10, **kw):
@@ -161,6 +163,21 @@ class FrontierTest(SmallTest):
 
 
 class FrontierReplayTest(MediumTest):
+    def test_banned_prefix_across_page(self):
+        families = ["train"] * 256 + ["eval"] * 164
+        results = []
+        for enabled in (False, True):
+            with patch.object(frontier, "FORECAST_FRONTIER", enabled):
+                src = trial_source(families, trial_bans={"p": ["train"]})
+                q, = src.queues[1].values()
+                self.assertEqual(isinstance(q["jobs"], frontier.LazyLaneView), enabled)
+                data, _ = bench.solve(src, "indexed_des", soft=-1)
+                results.append((data["starts"], data["ends"]))
+        expected = [f"eval_seed{i}" for i in range(256, 420)]
+        self.assertEqual(set(results[0][0]), {(queue.run_key(q, name), name) for name in expected})
+        self.assertEqual(set(results[0][1]), {("p", name) for name in expected})
+        self.assertEqual(*results)
+
     def compare(self, lanes, views, **kw):
         old = replay(False, lanes, views, **kw)
         new = replay(True, lanes, views, **kw)

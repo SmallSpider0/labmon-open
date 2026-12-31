@@ -1,6 +1,7 @@
 """混合推演只发布近景行和同版的项目摘要。"""
 import os
 import time
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 from copy import copy
 from unittest.mock import patch
@@ -42,6 +43,22 @@ def workload(a, b=(), *, cards=2, pools=("a", "b"), limits=(8, 2)):
 
 def summary(source, near=1):
     return bench.solve(source, near=near)[0]["plan"]["aggregate"]
+
+
+def trial_source(families, *, cards=1, par=4, known=False, peer=None, **policy):
+    """除任务名外共用同一规格。给出第二个池的策略时，两池共接联合清单。"""
+    names = [f"{family}_seed{i}" for i, family in enumerate(families)]
+    q = dict(project="p", queue="q", root="r", par=par, jobs=names, deps={}, util=40,
+             requirements=dict.fromkeys(names, (1, 10)), admission=dict.fromkeys(names, 1),
+             modes=dict.fromkeys(names, "gpu"), known_short=known)
+    states = bench.synthetic(4)
+    if peer is not None:
+        q.update(joint="joint", shared=pure.DOMAIN)
+    for st, rule in zip(states, (policy, peer)):
+        st["todo"] = [] if rule is None else [q]
+        st["shared_room"] = dict(view(*[(0, 40)] * cards), nrun=0, max_job_min=10)
+        st["shared_room"].update(rule or {})
+    return bench.workload(states)[0]
 
 
 class HybridTest(SmallTest):
@@ -228,6 +245,18 @@ class HybridTest(SmallTest):
             self.assertEqual(check.call_count, 2)
             r.H["a"].S["pol"]["max_job_min"] = 3
             self.assertEqual(r._windows(s, 3, 3, T + 10)[0], [])
+
+    def test_next_banned_template_without_running(self):
+        bans = {"p": ["train"]}
+        for families, expected in ((["train"] * 20, None), (["train"] * 20 + ["eval"], T)):
+            src = trial_source(families, trial_bans=bans)
+            q, = src.queues[1].values()
+            self.assertEqual(len(q["jobs"].representatives), 1)
+            rule = dict(pool="a", max_job_min=10, trial_bans=bans)
+            for policy in (rule, dict(pool="b", claim=[rule])):
+                room = dict(view((0, 40)), **policy)
+                for jobs in (list(q["jobs"]), q["jobs"]):
+                    self.assertEqual(fc.backlog_next(T, dict(q, jobs=jobs), room), expected)
 
     def test_next_probes_only_distinct_resources_until_release(self):
         jobs = [dict(row("item%d" % i, i + 1), admit_min=i + 1) for i in range(500)]
@@ -560,6 +589,114 @@ class HybridReplayTest(MediumTest):
         result, _ = bench.solve(source)
         self.assertEqual(len(bench.eta(result)), 8)
         self.assertLessEqual(bench.payload_size(result), 256 * 1024)
+
+    def test_tail_mixed_trial_bans(self):
+        for pair in (("train", "eval"), ("eval", "train")):
+            src = trial_source(pair * 210, trial_bans={"p": ["train"]})
+            q, = src.queues[1].values()
+            self.assertEqual(len(q["jobs"].representatives), 1)
+            for soft in (0, -1):
+                with self.subTest(first=pair[0], soft=soft):
+                    data, _ = bench.solve(src, near=300, soft=soft)
+                    starts = data["starts"]
+                    self.assertEqual(bool(starts), soft != 0)
+                    self.assertTrue(all(pure.base_name(name) == "eval" for _, name in starts))
+                    agg = data["plan"]["aggregate"]
+                    self.assertEqual(agg["projects"]["p"], dict(total=420, overflow=210, eta=None))
+                    self.assertEqual(agg["overflow"], 210)
+                    self.assertFalse(data["plan_meta"]["aggregate_complete"])
+                    self.assertEqual(sum(b[-1] for b in agg["buckets"]), 210 - len(starts))
+
+    def test_tail_trial_bans_serial_head(self):
+        for i in (0, 1):
+            families = ["eval"] * 420
+            families[i] = "train"
+            src = trial_source(families, par=1, trial_bans={"p": ["train"]})
+            data, _ = bench.solve(src, soft=0)
+            agg = data["plan"]["aggregate"]
+            self.assertEqual(agg["projects"]["p"], dict(total=420, overflow=420 - i, eta=None))
+            self.assertEqual(agg["buckets"], [["p", "a", 0, 1]] if i else [])
+
+    def test_tail_trial_bans_cross_pool(self):
+        src = trial_source(["train", "eval", "eval"] * 140, trial_bans={"p": ["train"]},
+                           peer=dict(trial_bans={"p": ["eval"]}))
+        data, _ = bench.solve(src, soft=0)
+        agg = data["plan"]["aggregate"]
+        self.assertEqual(agg["buckets"], [["p", "a", 0, 280], ["p", "b", 0, 140]])
+        self.assertEqual(agg["projects"]["p"], dict(total=420, overflow=0, eta=src.as_of + 280 * 60))
+
+    def test_tail_trial_bans_unlimited_pool(self):
+        src = trial_source(["eval", "train"] * 210, trial_bans={"p": ["train"]}, peer=dict(max_job_min=None))
+        emit = _Tail._emit
+        placed = []
+
+        def record(tail, h, book, c, probe, t, n, share):
+            self.assertEqual(c["name"], c["r"]["name"])
+            result = emit(tail, h, book, c, probe, t, n, share)
+            if result:
+                placed.append((c["name"], h))
+            return result
+
+        with patch.object(_Tail, "_emit", record):
+            data, _ = bench.solve(src, soft=0)
+        expected = [(f"eval_seed{i}", "a") if i % 2 == 0 else (f"train_seed{i}", "b") for i in range(420)]
+        self.assertCountEqual(placed, expected)
+        agg = data["plan"]["aggregate"]
+        self.assertEqual(agg["overflow"], 0)
+        self.assertEqual(agg["buckets"], [["p", "a", 0, 210], ["p", "b", 0, 210]])
+        self.assertEqual(agg["projects"]["p"]["eta"], src.as_of + 210 * 60)
+
+    def test_tail_trial_bans_exemptions(self):
+        bans = {"p": ["train"]}
+        for options in (dict(known=True, trial_bans=bans), dict(job_limit_exempt_projects=["p"], trial_bans=bans),
+                        dict(trial_bans={"q": ["train"]})):
+            with self.subTest(options=options):
+                src = trial_source(["train"] * 420, **options)
+                data, _ = bench.solve(src, soft=0)
+                self.assertTrue(data["plan_meta"]["aggregate_complete"])
+                agg = data["plan"]["aggregate"]
+                self.assertEqual(agg["projects"]["p"], dict(total=420, overflow=0, eta=src.as_of + 420 * 60))
+                self.assertEqual(sum(b[-1] for b in agg["buckets"]), 420)
+
+    def test_tail_distinct_trial_families(self):
+        src = trial_source(["train", "eval"] * 210, cards=2)
+        exact, _ = bench.solve(src, "indexed_des", soft=-1)
+        data, _ = bench.solve(src, soft=0)
+        eta = max(exact["ends"].values())
+        self.assertEqual(eta, src.as_of + 210 * 60)
+        self.assertEqual(data["plan"]["aggregate"]["projects"]["p"], dict(total=420, overflow=0, eta=eta))
+
+    def test_tail_trial_bans_script(self):
+        signature = pure.command_sig(dict(cmd="python train.py --seed 1"))
+        spec = pure.job_spec
+
+        def signed(info, name, hints, *args):
+            return spec(info, name, dict(hints, cmd_sig=signature), *args)
+
+        with patch.object(pure, "job_spec", signed):
+            src = trial_source(["renamed", "other"] * 210, trial_bans={"p": [signature.split(".")[0]]})
+        data, _ = bench.solve(src, soft=0)
+        agg = data["plan"]["aggregate"]
+        self.assertEqual(agg["projects"]["p"], dict(total=420, overflow=420, eta=None))
+        self.assertEqual(agg["buckets"], [])
+
+    def test_tail_component_sparse_buckets(self):
+        src = trial_source(["eval"] * 420)
+        original = _Tail._summary
+
+        def oversized(tail):
+            # 多池明细超过摘要上限，桶号故意倒序且不连续。
+            tail.bins = Counter({("p", f"pool{i}", bucket): n
+                                 for i in range(5000) for bucket, n in ((9, 2), (2, 1))})
+            tail.projects["p"]["total"] = 15000
+            return original(tail)
+
+        with patch.object(_Tail, "_summary", oversized):
+            data, _ = bench.solve(src, soft=0)
+        agg = data["plan"]["aggregate"]
+        self.assertEqual(agg["scope"], "component")
+        self.assertEqual(agg["buckets"], [[2, 5000], [9, 10000]])
+        self.assertEqual(sum(b[-1] for b in agg["buckets"]), agg["projects"]["p"]["total"])
 
     def test_tail_folds_with_short_pool_limits(self):
         states = bench.scale_states(480)
