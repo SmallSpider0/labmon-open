@@ -542,6 +542,36 @@ class PoolFlow(PoolFixture, MediumTest):
         self.assertEqual(active["attempt_id"], job["attempt_id"])
         self.assert_origin(active)
 
+    def test_ready_deadline_only_allows_bounded_launch_probes(self):
+        from labmon.colab_pool import provider
+        self.reserve(hot=False)
+        job, = self.exchange()
+        self.now += 20
+        self.exchange(dict(job, state="ready", cwd_rel="code"))
+        deadline = self.now + 240
+        self.assertEqual(self.saved_card()["launch_deadline"], deadline)
+        cmd, = AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"]
+        pl = cmd["payload"]
+        self.assertIn("agent_token", pl)
+        ack = dict(op=cmd["op"], op_id=cmd["op_id"], ok=False, error_kind="probe_error", retryable=False,
+                   session_name=self.name, instance_id=pl["instance_id"], endpoint=pl["endpoint"])
+        CLP.handle_provider_ack(self.pid, ack, provider_id="p1", t=self.now + 19)
+        self.assertEqual(self.saved_card()["last_probe_error_at"], self.now + 19)
+        self.now = deadline
+        self.hb.update(sample_id="复核", observed_at=self.now)
+        AG.provider_record_heartbeat(self.pid, self.hb, provider_id="p1", t=self.now)
+        self.inspect_cards(self.now)
+        card = self.saved_card()
+        self.assertEqual((card["launch_deadline"], card["hold_from"]), (deadline, "launch_timeout"))
+        with patch("labmon.ephemeral.register_agent", side_effect=AssertionError("禁止重签")):
+            probe, = AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"]
+            self.assertTrue(probe["payload"]["probe_only"])
+            self.assertNotIn("agent_token", probe["payload"])
+            late = CLP.materialize_provider_command(self.pid, cmd, t=self.now)
+            self.assertTrue(late is None or late["payload"]["probe_only"])
+            self.assertIsNone(CLP.materialize_provider_command(self.pid, probe, t=deadline+provider.LAUNCH_PROBE_GRACE_S))
+        self.assertEqual(self.saved_card()["pending_job"]["attempt_id"], job["attempt_id"])
+
     def test_shrink_after_cold_input_ready(self):
         self.reserve(hot=False)
         job, = self.exchange()

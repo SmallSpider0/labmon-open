@@ -289,6 +289,9 @@ def _cold_launch_allowed(conn, pid, grab, card, provider, now):
 
 
 def _begin_cold_launch(card, sname):
+    for key in list(card):
+        if key.startswith("launch_probe_") or key in ("launch_claimed", "launch_retry"):
+            card.pop(key)
     if web_binding(sname, card) and card.get("instance_id"):
         card["prev_instance_id"] = card["instance_id"]
     card.pop("agent_launched", None)
@@ -574,6 +577,7 @@ def _commit_launching_card_running_in_tx(
         card["launch_op_id"] = op_id
         card.pop("pending_job", None)
         card.pop("launch_deadline", None)
+        card.pop("launch_probe_next_at", None)
         card.pop("process_started", None)
         out_idem = {
             "launched": True, "session_name": sname, "host_id": hid, "instance_id": iid,
@@ -659,6 +663,7 @@ def _commit_launching_card_running_in_tx(
     card["launch_fail_count"] = 0
     card.pop("pending_job", None)
     card.pop("launch_deadline", None)
+    card.pop("launch_probe_next_at", None)
     card.pop("process_started", None)
     # 若 Agent 已率先经 sync 上线而 Provider 的 launch_worker ACK 丢失，同事务撤销已完成 launch_op_id 防队头保序空等重投窗口
     if op_id:

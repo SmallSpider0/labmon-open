@@ -268,6 +268,30 @@ class IdleRecovery(MediumTest):
             self.assertFalse(guard.recover_idle_holds_in_tx(conn, self.pid, dict(base, lease_frozen=True), NOW+7, []))
             self.assertTrue(guard.recover_idle_holds_in_tx(conn, self.pid, base, NOW+7, []))
 
+    def test_unrelated_readonly_launch_does_not_block_idle_recovery(self):
+        self.clean()
+        self.disconnect()
+        self.change(endpoint="endpoint-demo")
+        self.heartbeat(8, tick=False, session=dict(attempt_id=None, guard_state=None), inflight_ops=["probe"])
+        status = agent.provider_status(self.pid, t=NOW+8)
+        with store.colab_write_tx("验证另一张卡的复核不阻塞空卡") as conn:
+            state = json.loads(model._provider_row(conn, self.pid)[0])["grab"]
+            idle = state["warm_cards"][HOST]
+            other = dict(session_name="other", instance_id="vm-other", host_id="host-other", endpoint="endpoint-other",
+                         state="launching", launch_op_id="probe", launch_claimed="probe")
+            state["warm_cards"]["other"] = other
+            self.assertFalse(guard.can_restart_idle(self.pid, state, idle, status, set(), NOW+8))
+            self.assertFalse(guard.recover_idle_holds_in_tx(conn, self.pid, state, NOW+8, []))
+            other["launch_probe_code"] = "probe_error"
+            for key in ("endpoint", "host_id", "instance_id"):
+                original, other[key] = other[key], idle[key]
+                self.assertFalse(guard.can_restart_idle(self.pid, state, idle, status, set(), NOW+8))
+                other[key] = original
+            self.assertTrue(guard.can_restart_idle(self.pid, state, idle, status, set(), NOW+8))
+            self.assertTrue(guard.recover_idle_holds_in_tx(conn, self.pid, state, NOW+8, []))
+            self.assertEqual(idle["state"], "warm_idle")
+            self.assertEqual(other["state"], "launching")
+
     def test_db_occupancy(self):
         self.clean()
         self.disconnect()

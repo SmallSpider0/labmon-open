@@ -352,8 +352,23 @@ def _inactive_agent(card, rec):
             and not any(g.get("mem_used") for g in rec.get("gpus") or ()))
 
 
+def _idle_inflight(provider, grab, idle):
+    """只排除已收到执行不明回执、转为只读复核的另一台卡。未知操作仍按全池拦截。"""
+    pending = set(provider.get("inflight_ops") or ())
+    if not pending:
+        return False
+    for card in grab["warm_cards"].values():
+        oid = card.get("launch_op_id")
+        if (oid in pending and DB.launch_reserved(card) and card.get("launch_claimed") == oid
+                and card.get("launch_probe_code") == "probe_error" and not card.get("identity_conflict")
+                and all(card.get(k) and idle.get(k) and card[k] != idle[k]
+                        for k in ("session_name", "endpoint", "host_id", "instance_id"))):
+            pending.remove(oid)
+    return bool(pending)
+
+
 def can_restart_idle(pid, grab, card, provider, occupied, now):
-    if provider.get("inflight_ops") or session_changes_blocked(provider, grab, pid):
+    if _idle_inflight(provider, grab, card) or session_changes_blocked(provider, grab, pid):
         return False
     live = reconciled_sessions(provider, grab["warm_cards"])
     return bool(live and _offline_idle(card, live.get(card["session_name"], {}), occupied, now))
@@ -510,14 +525,14 @@ def _unstarted_idle(idle, session, occupied):
             and session.get("guard_state") in (None, "", "idle"))
 
 
-def _verify_idle(idle, session, provider, occupied, now, event, source):
+def _verify_idle(idle, session, provider, occupied, now, event, source, grab):
     from .. import ephemeral
     hid, iid = idle.get("host_id"), idle.get("instance_id")
     if (event == "cancelled_idle" and not any(idle.get(k) for k in (
             "warm_agent_ready", "agent_launched", "vm_launch_op_id", "vm_init_attempt_id", "lease_gen",
             "lease_id", "cleaned_attempt_id"))):
         return _unstarted_idle(idle, session, occupied)
-    if event == "channel_idle" and not provider.get("inflight_ops") and _offline_idle(idle, session, occupied, now):
+    if event == "channel_idle" and not _idle_inflight(provider, grab, idle) and _offline_idle(idle, session, occupied, now):
         return True
     rec = load_json(ephemeral._file(hid), None) if hid else None
     return bool(provider.get("guard_version") == 1 and rec
@@ -532,14 +547,16 @@ def _recover_idle_in_tx(conn, pid, grab, now, events, candidates, event, source=
         return False
     provider = provider or agent.provider_status(pid, t=now)
     live = reconciled_sessions(provider, grab["warm_cards"])
-    if not live or session_changes_blocked(provider, grab, pid) or (event == "cancelled_idle" and provider.get("inflight_ops")):
+    if not live or session_changes_blocked(provider, grab, pid):
         return False
     occupied = _occupied_identities(conn, pid)
     changed = False
     for name, card in candidates:
         session = live.get(name, {})
         idle = idle_projection(card) if event == "cancelled_idle" else card
-        verified = _verify_idle(idle, session, provider, occupied, now, event, source)
+        if event == "cancelled_idle" and _idle_inflight(provider, grab, idle):
+            continue
+        verified = _verify_idle(idle, session, provider, occupied, now, event, source, grab)
         decision = transition(card, event, evidence={"idle_verified": verified}, now=now)
         if not decision.allowed:
             continue
