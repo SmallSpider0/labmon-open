@@ -4146,6 +4146,14 @@ module.exports = function register(ctx) {
       plan_version: "pv-far-1",
     };
 
+    const partial = clone(S);
+    partial.jobs_done_complete = false;
+    partial.occ_meta["srv-a"] = {plan_t: now, plan_state: "incomplete", near_end: now, far_agg: true};
+    const gap = accCtx(partial, ADMIN_ME, "#/");
+    page(gap, "#/");
+    ok(run(gap, 'homeKpiData().last === null && jobsDoneEnd() === null'), "未覆盖待办不能把近景尾端当总 ETA");
+    ok(run(gap, 'tlFarBoundary({hasBackendFar:true}, D.generated, D.occ_plan_end, 0, occNearEndForHost("srv-a")).cut === D.generated'),
+      "零近景仍可显示原始远景边界");
     const CA = accCtx(S, ADMIN_ME, "#/");
     run(CA, `
       etagFetch = async (url) => {

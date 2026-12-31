@@ -331,6 +331,28 @@ class ForecastDiagTest(UnitBase, SmallTest):
         self.w.forecast([], [self.req_a], {}, self.now + offset, self.m.POLICY)
         return self.w.forecast_diag
 
+    def test_inventory_uses_verified_samples(self):
+        w = self.w
+        w.gp_ok = True
+        def read():
+            return self.m.forecast.build_forecast_input(w, [], [], {}, self.now, self.m.POLICY).key["inventory"]
+        cards = w.info["gpus"]
+        initial = read()
+        self.assertEqual(initial, tuple((g["i"], g["uuid"], None) for g in cards))
+        for util in (89, 91, 87, 84):
+            cards[0]["util"] = util
+            self.assertEqual(read(), initial)
+        for flag in ("gpus_stale", "gpu_error"):
+            with patch.dict(w.info, {flag: True}):
+                self.assertIsNone(read())
+        w.gp_ok = False
+        self.assertIsNone(read())
+        w.gp_ok = True
+        cards[0]["i"], cards[1]["i"] = 1, 0
+        self.assertNotEqual(read(), initial)
+        cards.clear()
+        self.assertEqual(read(), ())
+
     def test_key_hit_duration_and_periodic(self):
         cold = self._run(0)
         self.assertIn("pool_holds", self.w.plan_key)

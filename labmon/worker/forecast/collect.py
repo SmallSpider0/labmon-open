@@ -180,8 +180,16 @@ class _Collect(_Passes):
                 stamp = at
                 latest = dict(key=rid, project=project, shared=pid, joint={"id": rid},
                               root=sl["root"], jobs=sl["jobs"], par=sl["par"], per_host=sl.get("per_host"), gpus=None,
-                              generation=at[0], _hosts=data["_hosts"], _proxy=True, _forward=data)
+                              generation=at[0], _hosts=data["_hosts"], _proxy=True, _forward=data,
+                              ctl=data.get("ctl"), empty=sl.get("empty"))
         return latest
+
+    def _proxy_status(self, pid, q):
+        rows = ((st["t"], sl) for st in self.peer_st.values()
+                if _P.consumes(st, pid, q["project"]) and _C.SHARED_CAP in (st.get("caps") or ())
+                for sl in shared_list_rows(st, q, self._shared_paths) if not sl.get("drain"))
+        _, sl = max(rows, default=(0, None), key=lambda row: row[0])
+        return sl
 
     def _proxy_shared_queues(self, queues, fchs, all_grp, pol):
         own_k, sc, out = {q["key"] for q in queues}, self.shared_scope(pol), []
@@ -200,11 +208,10 @@ class _Collect(_Passes):
             for q in self.shared_dir(pid, lambda reg, pr=proj: pr is None or reg["project"] == pr):
                 if q["key"] in own_k:
                     continue
-                if any(_P.consumes(st, pid, q["project"]) and _C.SHARED_CAP in (st.get("caps") or ())
-                       and any(not x.get("drain") for x in shared_list_rows(st, q, self._shared_paths))
-                       for st in self.peer_st.values()):
+                sl = self._proxy_status(pid, q)
+                if sl:
                     own_k.add(q["key"])
-                    out.append(dict(q, _proxy=True))
+                    out.append(dict(q, _proxy=True, ctl=sl.get("ctl"), empty=sl.get("empty")))
         return out
 
     def pool_fc(self, queues, pol):
@@ -397,7 +404,7 @@ class _Collect(_Passes):
                           "pk": _P.path_key(_P.list_path(q["root"], q["jobs"])), **({"_proxy": True} if is_prx else {})}
                 if q.get("joint") and not is_prx and fch and fch not in q["_hosts"]:
                     # 不转发命令、环境和文件依赖。认领包含本机行，代理据此扣全局窗口。
-                    shq[k]["forward"] = dict(_hosts=q["_hosts"], generation=q["generation"],
+                    shq[k]["forward"] = dict(_hosts=q["_hosts"], generation=q["generation"], ctl=q.get("ctl"),
                                              claims=ctx["claims"][k], bindings=frozen,
                                              rows=[(n, dict(h, needs=[]))
                                                    for n, h in pend])
@@ -492,7 +499,7 @@ class _Collect(_Passes):
                           for r in self.peer_st[h].get("waiting") or () if r.get("joint") == k
                           and r.get("generation") == q["generation"] and r.get("wait_pool") == q["_hosts"][h]}
                 owners.update({r["name"]: r["wait_pool"] for r in wait if _C.lane_key(r) == k and r.get("wait_pool")})
-                qe.update(binding, wait_pools=owners, host_pools=q["_hosts"], **frozen)
+                qe.update(binding, ctl=q.get("ctl"), wait_pools=owners, host_pools=q["_hosts"], **frozen)
             if q.get("per_host") and cl:
                 qe["claimed"] = dict(Counter(ext_hosts or ()))
             if k in shq:

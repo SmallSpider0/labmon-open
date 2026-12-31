@@ -492,7 +492,16 @@ def _edit_journal(cfg, ctx):
         raise _OpError(503, "移池记录不可核实，未改清单") from exc
 
 
-def _edit_rows(cfg, ctx, path, text, names, *, adding=False):
+_CONTROL = ".labmon-control"
+
+
+def _edit_list(path, text, state):
+    # 让两次采样间的删后同名补回也有凭据。普通尾部追加不换代。
+    _write_atomic(os.path.join(state, _CONTROL), str(time.time_ns()))
+    _write_atomic(path, text)
+
+
+def _edit_rows(cfg, ctx, path, text, names, state, *, adding=False):
     """剪行先撤行再清意图；追加先清残留或恢复原意图，再让行可见。"""
     journal, moves = _edit_journal(cfg, ctx)
     removed = {n: moves.pop(n) for n in names if n in moves}
@@ -506,7 +515,10 @@ def _edit_rows(cfg, ctx, path, text, names, *, adding=False):
             moves[name] = saved[name]
         if removed or restoring:
             _write_atomic(journal, json.dumps(moves))
-    _write_atomic(path, text)
+    if adding and not cfg.get("before"):
+        _write_atomic(path, text)
+    else:
+        _edit_list(path, text, state)
     if removed and not adding:
         try:
             _write_atomic(journal, json.dumps(moves))
@@ -573,7 +585,7 @@ def op_queue_add(cfg, *, allow_shared=True, **_ctx):
             if cfg.get("preview") and cfg.get("job_limit"):
                 return {"ok": True}
         if new_items and not cfg.get("preview"):
-            _edit_rows(cfg, _ctx, jp, merged_txt, {it["name"] for it in new_items}, adding=True)
+            _edit_rows(cfg, _ctx, jp, merged_txt, {it["name"] for it in new_items}, st_dir, adding=True)
     return dict(ok=True, added=[it["name"] for it in new_items], already=already,
                 total=len(_P.parse_job_lines(merged_txt)), before=before)
 
@@ -754,7 +766,7 @@ def op_queue_rm(cfg, **_ctx):
         kept = [line for i, line in enumerate(raw_lines) if i not in drop_idx]
         new_txt = "\n".join(kept) + ("\n" if kept else "")
         if not dry_run:
-            _edit_rows(cfg, _ctx, jp, new_txt, want)
+            _edit_rows(cfg, _ctx, jp, new_txt, want, st_dir)
             _drop_current(st_dir, forced_names)
             if cleaned_marks:
                 _remove_marks(st_dir, cleaned_marks)
@@ -1016,7 +1028,7 @@ def op_queue_extract(cfg, *, allow_shared=True, **_ctx):
             if cfg.get("expect") is not None and lines != cfg["expect"]:
                 return _err(409, "源清单里这几行刚被改过，没有挪：请重试")
             kept = [line for i, line in enumerate(txt.splitlines()) if i not in drop_idx]
-            moves = _edit_rows(cfg, _ctx, jp, "\n".join(kept) + ("\n" if kept else ""), want)
+            moves = _edit_rows(cfg, _ctx, jp, "\n".join(kept) + ("\n" if kept else ""), want, st_dir)
             if moves:
                 receipt["moves"] = moves
     return dict(ok=True, **receipt, lines=lines, anchors=anchors, done=sorted(done), failed=sorted(failed),
@@ -1100,7 +1112,7 @@ def op_queue_reorder(cfg, **_ctx):
             cyc = check_cycle(new_txt, project, done, failed, cur)
             if cyc:
                 return _err(400, "重排后依赖成环或窗口死锁，已拒绝落盘：%s" % cyc)
-            _write_atomic(jp, new_txt)
+            _edit_list(jp, new_txt, st_dir)
     return {
         "ok": True,
         "reordered": names,
@@ -1145,8 +1157,9 @@ def op_queue_par(cfg, **_ctx):
     if not jp or not os.path.isfile(jp):
         return _err(404, "清单文件不存在：%s" % (jp or jobs))
     with _ListLock(paths[1]):
-        txt, new_txt = checked_par_edit(jp, _checked_dirs(cfg)[0], project, cfg.get("par"), cfg.get("per_host"))
-        _write_atomic(jp, new_txt)
+        st_dir = _checked_dirs(cfg)[0]
+        txt, new_txt = checked_par_edit(jp, st_dir, project, cfg.get("par"), cfg.get("per_host"))
+        _edit_list(jp, new_txt, st_dir)
     return dict(ok=True, **par_receipt(txt, new_txt))
 
 

@@ -6,7 +6,7 @@
 
 `overview/pool_expand.json` 保存配置代次 `epochs`、自动检查签名 `seen` 和逐份软排空 `drains`。排空项绑定原登记、主人、共享盘、目标范围与本次暂停标记。`overview/joint.json` 中扩池产生的登记用 `expansion` 标明批准版本，未确认时保留 `recovery` 供对账。
 
-worker 内部的 `plan.aggregate` 沿用 `schema=1`。参与推演的联合清单按登记标识写入可选 `joint`，值为 `[代次, digest(排序后的待办名)]`，含仅在远景出现的清单。该字段计入 `plan_version` 和 192 KiB 摘要上限。无联合清单时省略。旧版缺此字段时沿用近景校验。读侧同代先核对完整待办，再剔除运行、认领、冻结和待核验行复核。两者都不符或清单换代时，分量共用撤销码 `joint_generation`，只改变可见投影版本。
+worker 的 `plan.aggregate` 沿用 `schema=1`。参与推演的联合清单按登记标识写入 `joint`，含仅在远景出现的清单。值为 `[代次, digest(排序后的待办名), 控制凭据]`，计入 `plan_version` 和 192 KiB 上限。待办和代理车道的 `ctl` 含控制头及逐行累积摘要。远景只保留长度、控制头和末段，按原长度核对前缀。同代完工、认领或尾部追加保留远景桶。清单追加、待办超量或同数换行时，整项目 ETA 留空，等待新推演。`projects[项目].joint_counts` 记录有控制凭据的各联合清单计入的待办数，合计覆盖整项目且当前待办均可核对时，才按最新任务名复核估时。换代、控制版本变更、撤权或确认清空时撤下摘要，记 `joint_generation`。任一端缺控制版本时按旧二元格式核对完整待办或剔除运行、认领、冻结和待核验行后的集合。缺 `joint` 时沿用近景校验。
 
 联合清单只生成一条逻辑车道。`lanes[].joint` 标识登记，`plan_version` 标记推演版本。响应按查看者补 `pools/joint_state/joint_hint`，不公开原始登记或 `plan_meta`。`jobs[].exec_pool` 与 `host` 记录实际执行位置，未知或不可见时省略。`nofit_reason` 与 `blocked_why` 见[接口](api.md)。
 

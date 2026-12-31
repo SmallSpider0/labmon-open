@@ -9,6 +9,7 @@ from .cli_contract import DIAG_SECTIONS as SECTIONS
 from .colab_pool import guard, model, pools as pool_data, views
 
 _CODES = frozenset("""
+fault planner topology controls inventory peer_inventory guest_whole guest_gpus gate disk_gate peer_controls allow_shared_gpu limits quotas policy job_limits host_pref overrides empty
 refining complete capped exhausted cancelled published candidate retained backoff
 cold soft_throttled periodic hit changed offline slow ok error failed timeout probe_error
 alive process_dead reclaimed busy launching reconcile_hold warm_idle releasing stopping running lost
@@ -68,7 +69,7 @@ def _numbers(row, keys):
 
 _FORECAST_KEYS = frozenset("""
 todo running shared.claims shared.peers shared.queues shared.fc shared.proxy peer_take
-fit component policy job_limits queues proxy_limits dep_idx dead_deps dep_board_stale
+fit inventory peer_inventory controls peer_controls topology empty quotas component policy job_limits queues proxy_limits dep_idx dead_deps dep_board_stale
 excl_hold pool_holds gate disk_gate durs eta peer_share peer_share.cards pool_ledgers
 backlog_share peer_wait peer_ends hist_share wait wait.held wait.dur wait.est wait.dep wait.spec
 peer_room peer_room.jobs peer_room.mem peer_room.cpu peer_room.mem_hi peer_room.cards
@@ -87,7 +88,7 @@ def _forecast(h):
     result = _numbers(f, "jobs common_jobs moved_host moved_gpu time_only periodic prev_age_s "
                       "peer_version peer_age_max_s aborted passes elapsed_ms main_ms eta_hi_ms par_hints_ms "
                       "request_seq published_seq refinement preempted preempted_stage hard_changed horizon_covered_s partial")
-    result.update((k, _code(f[k])) for k in ("reason", "state", "decision") if k in f)
+    result.update((k, _code(f[k])) for k in ("reason", "state", "decision", "preempt_reason") if k in f)
     if isinstance(f.get("stage_s"), dict):
         result["stage_s"] = {str(k): v for k, v in f["stage_s"].items() if str(k) in "0 1 2 3 4 5".split()
                              and isinstance(v, (float, int))}

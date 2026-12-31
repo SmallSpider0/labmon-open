@@ -205,6 +205,12 @@ class HybridTest(SmallTest):
             self.assertEqual(selected["plan"]["lanes"], data["plan"]["lanes"])
             self.assertEqual(selected["waiting"][0]["name"], "p0")
 
+    def test_joint_control_reaches_summary(self):
+        src = workload([dict(lane("p", 420, joint="reg"), generation=3, ctl="v1")])
+        gen, stamp, ctl = summary(src)["joint"]["reg"]
+        self.assertEqual((gen, ctl), (3, "v1"))
+        self.assertEqual(stamp, plan_view.protocol.digest(sorted("p%d" % i for i in range(420))))
+
     def test_release_reservation_invalidates_parallel_wait(self):
         v = fc._RoomHost(view((1, 40), (0, 40)))
         v.own[0]["lane"] = "q"
@@ -504,7 +510,7 @@ class HybridReplayTest(MediumTest):
             with patch.object(_Tail, "_summary", return_value=None):
                 w.forecast([], [], {}, src.as_of, src.policy)
                 self.assertIs(w.plan, prior)
-                self.assertEqual(w.forecast_diag["decision"], "candidate")
+                self.assertEqual(w.forecast_diag["decision"], "retained")
                 self.assertEqual(w.forecast_diag["reason"], "changed")
                 src.key = {"policy": 2}
                 w.forecast([], [], {}, src.as_of, src.policy)
@@ -581,7 +587,7 @@ class HybridReplayTest(MediumTest):
             return w.plan_meta["precision"]["near_complete"], w.plan_meta["precision"]["far_complete"], n
 
         self.assertEqual(coverage(), (True, False, 0))
-        # 新版补齐远景但只算到本轮起点，先保留旧近景。旧版满 120 秒时候选仍有效。
+        # 新版补齐远景但只算到本轮起点，即使旧版到期也不允许零覆盖替换。
         src.as_of += 16
         with self._slow_machine(), patch.object(runtime, "build_forecast_input", return_value=src), \
                 patch.object(common, "FORECAST_SOFT_BUDGET_S", .5), patch.object(common, "FORECAST_BUDGET_S", 2), \
@@ -589,13 +595,13 @@ class HybridReplayTest(MediumTest):
             w.forecast([], [], {}, src.as_of, src.policy)
         self.assertFalse(w.forecast_diag["aborted"])
         self.assertEqual(coverage(), (True, False, 0))
-        self.assertEqual(w.forecast_diag["decision"], "candidate")
+        self.assertEqual(w.forecast_diag["decision"], "retained")
         tick = copy(src)
         tick.as_of = prior.as_of + common.FORECAST_EVERY
-        self.assertTrue(w._forecast_runtime._observe(w, tick))
-        self.assertEqual(w.forecast_diag["decision"], "expired")
-        self.assertEqual(w.plan["t"], src.as_of)
-        self.assertEqual(coverage(), (True, True, 8))
+        self.assertIsNone(w._forecast_runtime._observe(w, tick))
+        self.assertIsNone(w._forecast_runtime.candidate)
+        self.assertEqual(w.plan["t"], prior.as_of)
+        self.assertEqual(coverage(), (True, False, 0))
 
     def test_slow_fit_reserves_tail_and_discards_torn_tick(self):
         src = backlog_input(1500)
@@ -607,7 +613,8 @@ class HybridReplayTest(MediumTest):
         self.assertLessEqual(clock.time(), .311)
         self.assertFalse(data["starts"])
         self.assertEqual(data["plan_meta"]["exact_until"], src.as_of)
-        self.assertTrue(data["plan_meta"]["precision"]["near_complete"])
+        self.assertEqual(data["plan_meta"]["horizon_covered_s"], 0)
+        self.assertFalse(data["plan_meta"]["precision"]["near_complete"])
         self.assertTrue(data["plan_meta"]["precision"]["far_complete"])
         self.assertTrue(data["plan_meta"]["aggregate_complete"])
         rows = data["plan"]["aggregate"]["projects"]
@@ -630,7 +637,7 @@ class HybridReplayTest(MediumTest):
 
         with patch.object(fc, "_time", clock):
             data = solvers.solve_selected(FrozenIR(src), Budget(0, soft_s=0), "hybrid_fluid").publication
-            self.assertTrue(data["plan_meta"]["precision"]["near_complete"])
+            self.assertFalse(data["plan_meta"]["precision"]["near_complete"])
             self.assertFalse(data["plan_meta"]["precision"]["far_complete"])
             self.assertFalse(data["plan_meta"]["aggregate_complete"])
             self.assertEqual(data["plan"]["aggregate"]["overflow"], 415)

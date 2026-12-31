@@ -67,7 +67,7 @@ class FarProjectionTest(SmallTest):
             self.assertEqual(item, dict(row, p=None, n="他人占用", other=True, person=None))
         meta = {}
         U._overview_occ(dict(hosts=self.hosts, occ=occ), {"proj"}, {"node-b"}, None, meta=meta)
-        self.assertEqual(meta["occ_meta"]["node-b"], dict(plan_state="ready", far_agg=True))
+        self.assertEqual(meta["occ_meta"]["node-b"], dict(plan_state="incomplete", far_agg=True))
         self.assertEqual(meta["jobs_done_ts"], T + 443)
         self.assertEqual(meta["plan_end"], T + 593)
 
@@ -106,6 +106,93 @@ class FarProjectionTest(SmallTest):
         self.assertFalse(any(OV.occupancy(self.hosts, [], T).values()))
         self.assertFalse(list(PV.far_plans(self.hosts)))
         self.assertFalse(list(PV.far_plans([dict(selected["node-b"], worker_up=False)])))
+
+
+class FarContinuityTest(SmallTest):
+    def setUp(self):
+        fixtures.isolated(self)
+        self.entries = [entry("node-a", 1, [], fc=False), entry("node-b", 2, [("first", 120)])]
+        for host in self.entries:
+            host["status"]["shared_lists"][0]["ctl"] = "stable"
+        leader = self.entries[1]
+        leader["status"]["plan"]["t"] = T - 15
+        publish(leader, aggregate([["proj", "", 2, 2]], {"proj": T + 800}))
+        self.old = deepcopy(self.timeline(self.entries, T, {}))
+        st = leader["status"]
+        st["plan"]["t"] = T + 10
+        del st["plan"]["aggregate"]
+        st["plan_meta"].update(stale_reason="budget", computed_at=T + 10)
+        leader["clock_skew"] = -3
+
+    @staticmethod
+    def timeline(entries, now, old):
+        hosts = PV.hosts(entries)
+        queues = PV.QueueRows({h["id"]: h for h in hosts})
+        return dict(generated=now, hosts=hosts, **OV._timeline(hosts, [], now, old, queues))
+
+    @staticmethod
+    def view(snap, hosts):
+        out = {}
+        U._inline_occ(out, snap, {"proj"}, hosts, T - 60, False, pools={}, detail=set())
+        return out
+
+    def test_original_clock_scope_expiry_and_pool_isolation(self):
+        both = {"node-a", "node-b"}
+        snap = self.timeline(self.entries, T + 35, self.old)
+        ref = snap["occ_meta"]["far_fallback"]["node-b"]
+        self.assertEqual(ref["until"], T - 7 + 120)
+        self.assertEqual(ref["source"]["status"]["plan_meta"]["computed_at"], T)
+        self.assertIsNone(pool._pool_far_end("pool", {h["id"]: h for h in snap["hosts"]}, T))
+        hidden = self.view(snap, {"node-a"})
+        self.assertNotIn("far_agg", hidden["occ_meta"]["node-a"])
+        self.assertNotEqual(hidden["jobs_done_ts"], T + 793)
+        scope = snap["occ_meta"]["scope"]
+        live = PV.current_occ(snap, lambda: T + 112, lambda: scope)
+        view = self.view(live, both)
+        self.assertEqual(view["jobs_done_ts"], T + 793)
+        self.assertEqual(view["occ_plan_end"], T + 793)
+        row, = [r for r in view["occ"]["node-b"] if r["st"] == "far"]
+        self.assertEqual((row["t0"], row["t1"]), (T - 22 + 600, T + 793))
+        self.assertEqual(PV.occ_expiry_key(snap, lambda: T + 112), ())
+        self.assertTrue(PV.occ_expiry_key(snap, lambda: T + 113))
+        for dt, sig in ((112, "revoked"), (113, scope), (114, scope)):
+            expired = PV.current_occ(snap, lambda: T + dt, lambda: sig)
+            self.assertFalse(expired["occ_meta"]["far_fallback"])
+            out = self.view(expired, both)
+            self.assertIs(out["jobs_done_complete"], False)
+            self.assertNotEqual(out["occ_meta"]["plan_version"], view["occ_meta"]["plan_version"])
+            self.assertFalse(any(r["st"] == "far" for r in out["occ"]["node-b"]))
+        self.assertIs(live, snap)
+
+    def test_control_resource_and_authority_changes_revoke(self):
+        changes = [
+            ("list", dict(ctl="retry")), ("list", dict(ctl=None)), ("list", dict(generation=4)),
+            ("list", dict(empty=True)), ("list", dict(drain=True)), ("list", dict(par=6)),
+            ("meta", dict(planner_host="node-a")), ("meta", dict(component_id="new")),
+            ("meta", dict(complete=True, stale_reason=None)), ("meta", dict(stale_reason="conflict")),
+            ("meta", dict(stale_reason="stale")), ("meta", dict(stale_reason="job_policy")),
+            ("status", dict(job_limit_revision="changed")), ("status", dict(todo=[])),
+            ("status", dict(shared_lists=[])), ("status", dict(overrides=[dict(kind="pause", target="proj")])),
+            ("status", dict(gate=dict(on=True))), ("status", dict(shared_scope={})),
+            ("status", dict(todo=[dict(project="proj", attempt=2, jobs=["first"])])),
+            ("status", dict(info=dict(gpus=[]))), ("status", dict(todo=[dict(project="proj", jobs=[])])),
+            ("host", dict(pool_id="elsewhere")), ("host", dict(returned=True)), ("host", dict(data_root="/other")),
+        ]
+        for target, diff in changes:
+            with self.subTest(target=target, diff=diff):
+                entries = deepcopy(self.entries)
+                leader = entries[1]
+                st = leader["status"]
+                {"list": st["shared_lists"][0], "meta": st["plan_meta"], "host": leader, "status": st}[target].update(diff)
+                gap = self.timeline(entries, T + 25, self.old)
+                self.assertNotIn("far_fallback", gap["occ_meta"])
+        self.assertNotIn("far_fallback", self.timeline(self.entries[1:], T + 25, self.old)["occ_meta"])
+
+    def test_incomplete_source_is_never_reused(self):
+        for field, value in (("aggregate_complete", False), ("precision", dict(far_complete=False))):
+            old = deepcopy(self.old)
+            old["hosts"][1]["status"]["plan_meta"][field] = value
+            self.assertNotIn("far_fallback", self.timeline(self.entries, T + 25, old)["occ_meta"])
 
 
 def viewer(name, role="user"):
@@ -149,7 +236,7 @@ class FarVisibilityTest(MediumTest):
         self.assertFalse(lite["occ"]["pool:a100"])
         for hid in ("srv-a", "srv-b"):
             self.assertEqual(lite["occ_meta"][hid], dict(
-                plan_t=NOW, plan_state="ready", far_agg=True, near_end=NOW + 2 * H,
+                plan_t=NOW, plan_state="incomplete", far_agg=True, near_end=NOW + 2 * H,
                 far_slots=["pool:a100"], far_join=NOW + 2 * H))
         first = U.view_occ(self.alice, self.snap, plan_only=True, plan_from=NOW + 12 * H, plan_until=NOW + 18 * H)
         self.assertEqual(first["occ_meta"], lite["occ_meta"])
@@ -377,6 +464,16 @@ class FarVisibilityTest(MediumTest):
         self.assertIsNone(view["projects"][0]["all_done_ts"])
         self.assertEqual(view["jobs_done_ts"], NOW + 17 * H)
         self.assertEqual(p["all_done_ts"], NOW + 100 * H)
+
+    def test_hidden_work_cannot_restore_mixed_far_end(self):
+        p = self.snap["projects"][0]
+        p["lanes"] = [dict(host="pool:a100", unfinished=2), dict(host="pool:hidden", unfinished=1)]
+        p["all_done_ts"] = eta = NOW + 17 * H
+        for view in (U.view(self.alice, self.snap), U.view_occ(self.alice, self.snap, plan_only=True)):
+            self.assertNotEqual(view.get("jobs_done_ts"), eta)
+            self.assertFalse(any(row["st"] == "far" and row["t1"] == eta
+                                 for rows in view["occ"].values() for row in rows))
+        self.assertEqual(self.snap["projects"][0]["all_done_ts"], eta)
 
     def test_mixed_pool_project_cannot_extend_one_pool(self):
         self.agg["buckets"].extend([["mixed", "a100", 0, 1], ["mixed", "hidden", 11, 2]])

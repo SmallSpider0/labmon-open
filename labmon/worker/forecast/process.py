@@ -79,12 +79,12 @@ class _LocalTail(_Tail):
         self.projects, self.bins = {}, Counter()
 
     def capture(self, marks, queues, running, out):
-        if not out or marks["input_jobs"] <= 384:
+        if not out or marks["input_jobs"] <= min(384, _ROW_LIMIT):
             return
         starts = sorted(j["t0"] for j in out)
         edge = max(self.visible, starts[0])
         if len(starts) > _ROW_LIMIT and starts[_ROW_LIMIT] <= edge:
-            edge = max((t for t in starts[:_ROW_LIMIT] if t < starts[_ROW_LIMIT]), default=starts[0] - 1)
+            edge = max((t for t in starts[:_ROW_LIMIT] if t < starts[_ROW_LIMIT]), default=self.r.now - 1)
             marks["capped"] = True
         if starts[-1] <= edge:
             return
@@ -249,6 +249,7 @@ class ForecastProcess:
                 self._renew()
                 self.grace = True
             self.serial += 1
+            self.faulted = False
             self.terminal = None
             self.request = (self.serial, fc)
             self.output = None
@@ -392,6 +393,7 @@ class ForecastProcess:
             if self.stop.is_set():
                 break
             life = monotonic() - start
+            self.faulted = True
             self.failures = 1 if life >= 60 else min(7, self.failures + 1)
             delay = min(60, 2 ** (self.failures - 1))
             self.retry_at = monotonic() + delay

@@ -581,10 +581,14 @@ class JointWorkerTest(JointWorkers, LargeTest):
         with mock.patch.object(self.m.pure, "backlog_host", return_value=self.a.host):
             peer = self.forecast_status(self.b, {})
             self.assertNotIn("synthetic", json.dumps(peer["shared_room"]["joint_lanes"]))
+            ctl = peer["shared_room"]["joint_lanes"][right]["ctl"]
+            self.assertTrue(ctl)
+            self.assertEqual(ctl, next(q["ctl"] for q in peer["todo"] if q["joint"] == right))
             st = self.forecast_status(self.a, {self.b.host: peer})
         by = {ln["joint"]: ln for ln in st["plan"]["lanes"]}
         self.assertEqual(set(by), {self.rid, right})
         self.assertTrue(by[right]["proxy"])
+        self.assertEqual(self.a.plan_key["controls"][right][0], ctl)
         self.assertEqual(by[right]["jobs"][0]["host"], self.b.host)
         self.assertFalse(any(q["key"] == right for q in self.a.registry()))
 

@@ -759,6 +759,7 @@ class _ForecastRun(_Passes):
             marks["local_tail"](marks, qs, sim_run["jobs"], out)
         if marks["partial"]:
             covered = now + marks["horizon_covered_s"]
+            marks["horizon_covered_s"] = max(0, covered - now)
             stuck, on_dep = {}, {}
             out = [e for e in out if e["t0"] <= covered]
             first = {k: t for k, t in first.items() if t is not None and t <= covered}
@@ -847,9 +848,10 @@ class _ForecastRun(_Passes):
             reason = "partial"
         meta = _PV.metadata(fc.host, planner, inputs, fc.as_of, fc.hosts[fc.host]["epoch"], reason)
         if covered is not None:
+            covered = max(covered, fc.as_of)
             meta["horizon_covered_s"] = covered - fc.as_of
         meta.update(exact_until=meta["horizon_end"] if covered is None else covered,
-                    precision=dict(near="exact", near_complete=True), aggregate_complete=meta["complete"])
+                    precision=dict(near="exact", near_complete=covered is None or covered > fc.as_of), aggregate_complete=meta["complete"])
         revisions = {h: (fc.policy if h == fc.host else fc.hosts[h]).get("job_limit_revision") for h in inputs if h in fc.hosts}
         if any(revisions.values()):
             meta["job_limits"] = revisions

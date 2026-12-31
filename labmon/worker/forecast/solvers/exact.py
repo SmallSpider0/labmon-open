@@ -1,4 +1,5 @@
 """稳定入口保留原有近景、远景开关与事件边界。"""
+import os
 from typing import FrozenSet
 from .. import res_index
 from ..base import _forecast_start, _limits
@@ -25,3 +26,13 @@ class ExactDES:
             res_index.enabled.reset(policy)
             _limits.reset(limits)
             _forecast_start.reset(start)
+
+
+class IndexedDES(ExactDES):
+    indexed = True
+    name = "indexed_des"
+    capabilities = ExactDES.capabilities.union(("resource_index", "reservation_timeline"))
+
+    def supports(self, ir):
+        enabled = os.getenv("LABMON_FORECAST_RESOURCE_INDEX", "1").strip().lower() not in ("0", "false", "off")
+        return enabled, "" if enabled else "disabled"

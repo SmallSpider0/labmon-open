@@ -5,8 +5,7 @@ from types import MappingProxyType
 from typing import Mapping
 from ..base import _ForecastTimeout
 from ..protocol import ForecastSolver, PlanResult, SolverDiagnostics
-from .exact import ExactDES
-from .indexed import IndexedDES
+from .exact import ExactDES, IndexedDES
 from .hybrid import HybridFluid
 
 SOLVER_REGISTRY: Mapping[str, ForecastSolver] = MappingProxyType({s.name: s for s in (ExactDES(), IndexedDES(), HybridFluid())})

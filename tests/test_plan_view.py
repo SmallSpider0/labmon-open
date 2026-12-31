@@ -33,6 +33,79 @@ class PlanViewTest(SmallTest):
         self.a = entry("node-a", 1, [("first", 60), ("second", 180), ("extra", 240)])
         self.b = entry("node-b", 2, [("first", 120), ("second", 60)])
 
+    def test_project_end_requires_all_lanes_after_filtering(self):
+        from labmon.colab_pool.views import _filter_pool_entries
+        from tests.worker.test_forecast_hybrid import lane, summary, workload
+        joint = dict(lane("p", 2, joint="r", par=1), generation=3, ctl="v1")
+        private = dict(lane("p", 3), jobs=["p2"], queue="other")
+        st = self.b["status"]
+        st["plan_meta"].update(complete=False, stale_reason="partial")
+        version = plan_view.version(st)
+        entries = {"node-b": dict(self.b, _plan_selected=True)}
+        shared = dict(id="public", host="node-b", unfinished=2, plan_version=version)
+        hidden = dict(shared, id="other", host="colab:bob", unfinished=1)
+        jobs = [dict(id=n, lane="public", status="queued") for n in joint["jobs"]]
+        other = dict(id="p2", lane="other", status="queued")
+        agg = st["plan"]["aggregate"] = summary(workload([joint, private], cards=1))
+        self.assertEqual(agg["projects"]["p"]["total"], 3)
+        # 即使私有车道刚从实时待办消失，本版摘要仍包含它。
+        for todo in ([joint, private], [joint]):
+            st["todo"] = todo
+            snap = dict(id="p", lanes=[shared, hidden], jobs=jobs + [other])
+            ends = plan_view.project_ends(entries, "p")
+            collect._recompute_all_done_ts(snap, T, ends)
+            self.assertEqual(snap["all_done_ts"], agg["projects"]["p"]["eta"])
+            view = json.loads(json.dumps(snap))
+            _filter_pool_entries(set(), snap, view, set())
+            self.assertEqual(view["jobs"], jobs)
+            collect.recompute_view_derived_state(view, None, T)
+            self.assertIsNone(view["all_done_ts"])
+            self.assertEqual(len(ends[version]), 2)
+        # 纯联合项目同代完工或认领一行，剩余集合仍可证明整项目。
+        agg = st["plan"]["aggregate"] = summary(workload([joint], cards=1))
+        for current in (dict(joint, jobs=["p1"]), dict(joint, claimed=["p0"])):
+            st["todo"] = [current]
+            view = dict(id="p", lanes=[shared], jobs=jobs[1:])
+            collect._recompute_all_done_ts(view, T, plan_view.project_ends(entries, "p"))
+            self.assertEqual(view["all_done_ts"], agg["projects"]["p"]["eta"])
+        st["todo"] = [joint, private]
+        self.assertEqual(len(plan_view.project_ends(entries, "p")[version]), 2)
+        st["todo"] = [joint]
+        view = dict(lanes=[shared], jobs=[jobs[0], dict(jobs[1], id="unrelated")])
+        collect._recompute_all_done_ts(view, T, plan_view.project_ends(entries, "p"))
+        self.assertIsNone(view["all_done_ts"])
+
+    def test_joint_eta_requires_unchanged_list_after_progress(self):
+        from tests.worker.test_forecast_hybrid import lane, summary, workload
+        ctl = "a" * 48
+        joint = dict(lane("p", 2, joint="r", par=1), generation=3, ctl=ctl)
+        st = self.b["status"]
+        st["plan_meta"].update(complete=False, stale_reason="partial")
+        agg = st["plan"]["aggregate"] = summary(workload([joint], cards=1))
+        self.assertEqual(agg["projects"]["p"]["total"], 2)
+        eta = agg["projects"]["p"]["eta"]
+        self.assertIsNotNone(eta)
+        version = plan_view.version(st)
+        entries = {"node-b": dict(self.b, _plan_selected=True)}
+        for names, suffix, expected in ((["p0", "p1", "p2"], "b" * 24, None),
+                                        (["p1", "p2"], "b" * 24, None),
+                                        (["p2"], "b" * 24, None),
+                                        (["p0", "p1", "p2"], "", None),
+                                        (["p1", "p2"], "", None),
+                                        (["p1"], "", eta)):
+            with self.subTest(names=names, suffix=suffix):
+                st["todo"] = [dict(joint, jobs=names, ctl=ctl + suffix)]
+                selected = plan_view.by_host(entries)
+                self.assertEqual(next(plan_view.far_plans(selected.values())).data, agg)
+                ends = plan_view.project_ends(selected, "p")
+                if expected is None:
+                    self.assertEqual(ends[version], (2, None))
+                view = dict(lanes=[dict(id="batch", unfinished=len(names), plan_version=version)],
+                            jobs=[dict(id=n, lane="batch", status="queued") for n in names])
+                collect._recompute_all_done_ts(view, T, ends)
+                self.assertEqual(view["all_done_ts"], expected)
+                self.assertEqual(collect._confirmed_end(ends[version], names), expected)
+
     def test_tail_joint_version_and_waiting_projection(self):
         entries = {"node-a": self.a, "node-b": self.b}
         st, peer = self.b["status"], self.a["status"]
@@ -69,6 +142,37 @@ class PlanViewTest(SmallTest):
                 self.assertEqual(selected["plan"]["lanes"], st["plan"]["lanes"])
                 self.assertEqual(selected["waiting"][0]["name"], "a")
                 self.assertEqual(entries, before)
+
+    def test_joint_control_and_cross_host_progress(self):
+        pv = plan_view.protocol
+        lane = dict(project="p", joint="r", generation=3, shared="pool", requirements={}, ctl="v1")
+        rows = [dict(name=n, host="b", gpus=[0], t0=T + i * 100, t1=T + i * 100 + 80, excl="gpu")
+                for i, n in enumerate("abcd", 1)]
+        agg = dict(joint={"r": [3, pv.digest(list("abcd")), "v1"]}, projects={"p": dict(total=4)})
+        owner = dict(t=T, plan_meta=pv.metadata("a", "a", {"a": T, "b": T}, T, 0, "partial"),
+                     plan=dict(t=T, aggregate=agg, lanes=[dict(lane, jobs=rows)]), running=[])
+        actual = dict(project="p", joint="r", name="c", gpus=[0], t0=T, t1=T + 50, excl="gpu")
+
+        def project(dt, jobs="bcd", running=(), drain=False, **fields):
+            todo = dict(lane, jobs=list(jobs))
+            todo.update(fields)
+            peer = dict(t=T + dt, todo=[todo], running=list(running), shared_lists=[dict(joint="r", generation=3, drain=drain)])
+            return pv.project({"a": owner, "b": peer})["a"]
+
+        for dt in (2, 5, 15, 22):
+            for jobs, claimed, runs, expected in (("bcd", [], [], "bcd"), ("abcd", ["a"], [], "bcd"),
+                                                   ("bcd", ["b"], [actual], "d"), ("bcde", ["b"], [], "cd")):
+                view = project(dt, jobs, runs, claimed=claimed)
+                self.assertNotIn("aggregate_strip_reason", view["plan_meta"])
+                self.assertEqual(view["plan"]["aggregate"], agg)
+                self.assertEqual([j["name"] for j in view["plan"]["lanes"][0]["jobs"]], list(expected))
+            for fields in (dict(generation=4), dict(jobs="abc", ctl="v2"), dict(jobs="abce", ctl="v3"),
+                           dict(jobs=""), dict(drain=True), dict(jobs="bc", ctl=None)):
+                result = project(dt, **fields)
+                self.assertNotIn("aggregate", result["plan"])
+                self.assertEqual(result["plan_meta"]["aggregate_strip_reason"], "joint_generation")
+            conflict = project(dt, running=[dict(actual, name="other", t1=T + 260)])
+            self.assertEqual(conflict["plan_meta"]["aggregate_strip_reason"], "conflict")
 
     def test_joint_pending_matches_input_during_claims(self):
         pv = plan_view.protocol
@@ -183,6 +287,34 @@ class PlanViewTest(SmallTest):
             self.assertEqual(selected[1]["status"]["waiting"], [dict(st["waiting"][0], start=None)])
             occ = overview.occupancy(selected, [], T)
             self.assertEqual([(j["n"], j["st"]) for rows in occ.values() for j in rows], [("live", "run")])
+
+    def test_planner_clock_and_coverage(self):
+        self.a["clock_skew"] = -17
+        for skew in (-10, -2, 0, 2, 10):
+            self.b["clock_skew"] = skew
+            for seconds, complete, state in ((-1, True, "incomplete"), (0, False, "incomplete"),
+                                              (120, False, "incomplete"), (120, True, "ready")):
+                self.b["status"]["plan_meta"].update(complete=False, stale_reason="partial",
+                    horizon_covered_s=seconds, precision=dict(near_complete=complete))
+                meta = self.timeline_meta()
+                for h in plan_view.hosts([self.a, self.b]):
+                    summary = overview.occ_meta(h, [dict(st="run", t0=T - 60, t1=T + 600)])
+                    self.assertEqual(summary["plan_t"], T - skew)
+                    self.assertEqual(summary["near_end"], T - skew + max(0, seconds))
+                    self.assertEqual(summary["plan_state"], state)
+                    self.assertEqual(meta[h["id"]]["plan_t"], T - skew)
+                    if meta[h["id"]]["plan_state"] == "ready":
+                        self.assertGreater(meta[h["id"]]["near_end"], T - skew)
+
+    def test_busy_component_needs_no_future_launch(self):
+        for h in (self.a, self.b):
+            st = h["status"]
+            st["plan"]["lanes"] = []
+            st["plan_meta"].update(stale_reason="partial", complete=False, horizon_covered_s=120)
+            st["running"] = [dict(name=h["id"], project="proj", t0=T - 60, t1=T + 900, gpus=[0])]
+        meta = self.timeline_meta()
+        for hid in ("node-a", "node-b"):
+            self.assertEqual(meta[hid], dict(plan_t=T, plan_state="ready", near_end=T + 120))
 
     def test_plan_state_before_window_and_reason_whitelist(self):
         raw = self.b["status"]["plan_meta"]
@@ -616,6 +748,7 @@ class PlanContinuityTest(SmallTest):
         job.update(timeout_at=T + 170, timeout_risk=True, truncated=True, natural_t1=T + 400)
         old = self.timeline([a, b], T, {})
         gap = self.timeline(self.entries, T + 70, old)
+        self.assertEqual(gap["occ_meta"]["fallback"]["node-a"]["plan_t"], T - 20)
         row, = gap["occ"]["node-b"]
         self.assertEqual((row["t0"], row["timeout_at"], row["natural_t1"]), (T + 100, T + 150, T + 380))
         self.assertTrue(row["timeout_risk"] and row["truncated"])

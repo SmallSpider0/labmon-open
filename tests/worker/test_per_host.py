@@ -253,7 +253,7 @@ class EstimateTest(UnitBase, SmallTest):
         initial = w.plan_key
         qs[0]["per_host"] = 1
         w.forecast(qs, reqs, {}, T + 1, pol)
-        self.assertNotEqual(initial["queues"], w.plan_key["queues"])
+        self.assertNotEqual(initial["controls"], w.plan_key["controls"])
         self.assertEqual(w.plan["t"], T + 1)
 
     def test_local_and_global_clock(self):

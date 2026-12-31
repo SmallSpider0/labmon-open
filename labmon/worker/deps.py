@@ -437,6 +437,7 @@ class DepsMixin(_C.WorkerHomeMixin):
             joint_claims = set(claimed) if q.get("joint") else None
             skip = cur if joint_claims is not None else cur + [n for n in claimed if n not in frozen]
             ms, left = _Q.rows_left(q["state"], c[1], skip, joint_claims=joint_claims)
+            q["ctl"] = _Q.control_id(q, ms, c[2]) if ms is not None and len(c) > 2 else None
             ms = ms or set()
             # 待核验的行（#581）：依赖照样按还会跑认，但项目方重试之前不会开跑，推演不排它（rows_left 的 skip_verify）；另列出来
             verify = [n for n, _ in left if n + _P.VERIFY_EXT in ms]
@@ -445,7 +446,7 @@ class DepsMixin(_C.WorkerHomeMixin):
             overruns = {n: h["admit_overrun_min"] for n, h in left if h.get("admit_overrun_min")}
             moves = queued_moves(q, left, claimed, overruns)
             ln = {"project": q["project"], "root": q["root"], "queue": q["jobs"], "jobs": list(cur), "deps": {}, "gang": {},
-                  **({"joint": q["key"], "generation": q.get("generation"), "claimed": claimed} if q.get("joint") else {}),
+                  **({"joint": q["key"], "generation": q.get("generation"), "ctl": q["ctl"], "claimed": claimed} if q.get("joint") else {}),
                   **({"migrations": moves} if moves else {}),
                   **_pending_limits(left, moves),
                   **({"admission": {n: h.get("admit_min", h.get("est_min")) for n, h in left}}

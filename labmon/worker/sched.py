@@ -3891,20 +3891,29 @@ class SchedMixin(_C.WorkerHomeMixin):
         if h is not None or rs is not None:
             self.hist_v += 1
 
+    def _queue_lists(self, queues):
+        lists = {}
+        for q in queues:
+            k = q["key"]
+            if q.get("sleeping"):
+                continue
+            sig = _P.file_sig(q["jobs_path"])
+            if not sig:
+                continue
+            old = self.qlists.get(k)
+            if old and old[0] == sig:
+                lists[k] = old
+                continue
+            rows = _Q.list_jobs(q)
+            if q["_jobs_ok"]:
+                lists[k] = sig, [(n, _Q.row_hints(n, cmd)) for n, cmd in rows], _Q.control(rows)
+        return lists
+
     def queue_durs(self, queues):
         """各队列清单里每个任务的预计时长（duration，写进状态）与资源估计（estimate），推演（forecast）与截止前的准入用；
         清单、历史与型号都没变就沿用上次的。运行中任务的依赖（deps、deps_any）也按此刻的清单行更新：占位任务跑着时补写的 after= 下一轮就生效
         （它是开跑时从清单行读的，不更新就要等 worker 重启接管）。"""
-        lists = {}
-        for q in queues:
-            if q.get("sleeping"):                 # 休眠队列不读清单与不重算估时（#164）
-                continue
-            try:
-                m = _C.fsig(q["jobs_path"])
-            except OSError:
-                continue
-            c = self.qlists.get(q["key"])
-            lists[q["key"]] = c if c and c[0] == m else (m, [(n, _Q.row_hints(n, cmd)) for n, cmd in _Q.list_jobs(q)])
+        lists = self._queue_lists(queues)
         self.qlists = lists
         for j in self.running.values():
             k = _C.lane_key(j)

@@ -12,7 +12,7 @@ from ..fluid import _fluid_probe_host
 from ..frontier import LazyLaneView, has_bans, trial_cap
 from ..keys import _active_queues
 from ..rate import _dep_time, _ps_recalc, _ps_sync, _timeout_at, _wall_end
-from .indexed import IndexedDES
+from .exact import IndexedDES
 
 
 class HybridFluid(IndexedDES):
@@ -248,7 +248,12 @@ class _Tail:
             jobs = q["jobs"]
             names = jobs.names if isinstance(jobs, LazyLaneView) else (x["name"] for x in jobs)
             gen = q.get("generation") or info[q["key"]].get("generation") or 0
-            joint[q["joint"]] = [gen, _PV.digest(sorted(names))]
+            row = [gen, _PV.digest(sorted(names))]
+            ctl = q.get("ctl")
+            if ctl:
+                row.append(_P.control_stamp(ctl))
+                self.projects[q["project"]].setdefault("joint_counts", {})[q["joint"]] = len(jobs)
+            joint[q["joint"]] = row
         return joint
 
     def _summary(self):

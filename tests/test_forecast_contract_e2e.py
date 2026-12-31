@@ -3,9 +3,11 @@ import json
 import os
 from collections import Counter
 from itertools import islice, pairwise
+from threading import Event
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from labmon import collect, config, overview, plan_view, pool, projects, serve, state
+from labmon import collect, config, overview, plan_view, pool, projects, serve, state, users
 from labmon.worker import common, forecast
 from labmon.worker.forecast import process
 from tests import fixtures
@@ -20,19 +22,19 @@ QUEUES = {
 }
 
 
-def solve(source, count=1):
-    """每个完整事件消耗 10ms，保留求解器自己的软截止、取整和远景计算。"""
+def solve(source, count=1, *, tick_s=.01, soft=.15):
+    """按完整事件推进预算时钟，保留求解器自己的软截止、取整和远景计算。"""
     clock = BudgetClock(fixed=0)
     tick = forecast._BacklogRunner._tick
 
     def advance(*args):
         more = tick(*args)
-        clock.advance(.01)
+        clock.advance(tick_s)
         return more
 
     with (
         patch.dict(os.environ, LABMON_FORECAST_SOLVER="hybrid_fluid"),
-        patch.multiple(common, FORECAST_SOFT_BUDGET_S=.15, FORECAST_BUDGET_S=2),
+        patch.multiple(common, FORECAST_SOFT_BUDGET_S=soft, FORECAST_BUDGET_S=2),
         patch.object(forecast, "_time", clock),
         patch.multiple(process, monotonic=clock.monotonic),
         patch.object(forecast._BacklogRunner, "_tick", advance),
@@ -51,7 +53,7 @@ class ForecastContractTest(LargeTest):
             by_host[h].append(self.queues[p])
         self.source = workload(by_host["a"], by_host["b"], cards=1, pools=("pool-a", "pool-b"))
         self.now = self.source.as_of
-        fixtures.Clock(fixed=self.now).install(self)
+        self.clock = fixtures.Clock(fixed=self.now).install(self)
         self.tokens = {}
         for name in ("boss", "alice", "bob"):
             role = "admin" if name == "boss" else "user"
@@ -66,7 +68,7 @@ class ForecastContractTest(LargeTest):
             cfg.write_text(f'[project]\nid="{p}"\n')
             state.save_json(cfg.parent / "meta.json", {"owner": owner})
 
-    def _hosts(self, publication):
+    def _hosts(self, publication, *, skews=None, delay=0, peer=None):
         hosts = []
         for cfg in config.user_hosts():
             h = cfg["id"]
@@ -77,7 +79,15 @@ class ForecastContractTest(LargeTest):
                           running=[], external=[], waiting=[], shared_lists=lists)
             if h == "a":
                 status.update({k: publication[k] for k in ("plan", "plan_meta", "plan_index", "plan_peers")})
-            entry = fixtures.host_entry(cfg, status, clock=self.now, pool_map=config.pools())
+            skew = (skews or {}).get(h, 0)
+            if peer:
+                for item in lists:
+                    item.update(ctl="v1")
+                lists[0].update(joint="reg", generation=3)
+                status.update(todo=[peer if h == "b" else self.queues["public-run"]])
+                if h == "b":
+                    status["t"] += delay
+            entry = fixtures.host_entry(cfg, status, clock=self.now + skew, pool_map=config.pools())
             overview._annotate(entry, cfg, [], {}, {}, self.now)
             hosts.append(entry)
         return hosts
@@ -146,6 +156,165 @@ class ForecastContractTest(LargeTest):
             ends.append(meta["near_end"])
         if ends:
             self.assertEqual(meta["far_join"], max(ends))
+
+    def _timeline(self, entries, now, old=None):
+        hosts = plan_view.hosts(entries)
+        rows = plan_view.QueueRows({h["id"]: h for h in hosts})
+        return dict(generated=now, hosts=hosts, projects=[], colors={}, pool=pool.tick(hosts, [], now),
+                    **overview._timeline(hosts, [], now, old or {}, rows))
+
+    def test_planner_skew_and_real_near_timeout(self):
+        for soft in (0, .15):
+            pub = solve(self.source, soft=soft)[0]
+            meta = pub["plan_meta"]
+            self.assertEqual(meta["precision"]["near_complete"], bool(soft))
+            self.assertEqual(bool(pub["starts"]), bool(soft))
+            for skew in (-10, -2, 0, 2, 10):
+                hosts = self._hosts(pub, skews={"a": skew, "b": -17})
+                snap = self._timeline(hosts, self.now)
+                state.save_json(state.overview_snapshot_path(), snap)
+                frame = self.frame("boss")
+                for h in "ab":
+                    summary = frame["view"]["occ_meta"][h]
+                    self.assertEqual(summary, frame["full"]["occ_meta"][h])
+                    self.assertEqual(summary["plan_t"], self.now - skew)
+                    self.assertEqual(summary["near_end"], meta["exact_until"] - skew)
+                    self.assertTrue(summary["far_agg"])
+                    self.assertEqual(summary["plan_state"], "ready" if soft else "incomplete")
+                    if soft:
+                        self.assertGreater(summary["near_end"], summary["plan_t"])
+                eta = max(r["eta"] for r in pub["plan"]["aggregate"]["projects"].values())
+                self.assertEqual(frame["view"]["jobs_done_ts"], eta - skew)
+
+    def _long_plan(self):
+        q = dict(lane("public-run", 1239, minutes=6, joint="reg"), root="/jobs/public-run",
+                 ctl="v1", generation=3, shared="pool-a")
+        other = [dict(lane(p, 1620, minutes=2), root="/jobs/" + p) for p in ("private-red", "private-blue")]
+        self.queues = {x["project"]: x for x in [q, *other]}
+        src = workload([q], other, cards=1, pools=("pool-a", "pool-b"))
+        with patch.object(process, "_WINDOWS", (6480,)):
+            pub = solve(src, tick_s=.0001)[0]
+        self.assertEqual(len(pub["plan"]["aggregate"]["buckets"]), 57)
+        self.assertEqual(max(j["t1"] for _, j in forecast._future_jobs(pub["plan"])), self.now + 1.9 * 3600)
+        return pub, q
+
+    def _assert_long_eta(self, snap, peer, *, appended=False):
+        entries = {h["id"]: h for h in snap["hosts"]}
+        ver = plan_view.version(entries["a"]["status"])
+        project = peer["project"]
+        jobs = [dict(id=n, lane="batch", status="queued") for n in peer["jobs"] if n not in peer.get("claimed", ())]
+        ln = dict(id="batch", host="pool:pool-a", root=peer["root"], queue="q", plan_version=ver, unfinished=len(jobs))
+        proj = dict(id=project, lanes=[ln], jobs=jobs)
+        fallback = snap["occ_meta"].get("far_fallback")
+        ends = plan_view.project_ends(entries, project, fallback=fallback)
+        collect._recompute_all_done_ts(proj, self.now, ends)
+        eta = self.now + 123.9 * 3600
+        self.assertEqual(proj["all_done_ts"], None if appended else eta)
+        if fallback:
+            collect._recompute_all_done_ts(proj, self.now, plan_view.project_ends(entries, project))
+            self.assertIsNone(proj["all_done_ts"])
+        state.save_json(serve.Project(project).out / "snapshot.json", proj)
+        snap["projects"] = serve.Overview([serve.Project(project)]).proj_info()
+        state.save_json(state.overview_snapshot_path(), snap)
+        frame = self.frame("boss")
+        self.assertEqual(self.frame("alice")["view"]["projects"][0]["all_done_ts"], None if appended else eta)
+        if appended:
+            self.assertIs(frame["view"]["jobs_done_complete"], False)
+        else:
+            for field in ("occ_plan_end", "jobs_done_ts"):
+                self.assertEqual(frame["view"][field], eta)
+            self.assertEqual(frame["full"]["plan_end"], eta)
+        if fallback:
+            self.assertEqual(self._read_project()["all_done_ts"], None if appended else eta)
+        self.assertEqual(sum(r["st"] == "far" for rows in frame["full"]["occ"].values() for r in rows), 57)
+        return frame
+
+    def _read_project(self):
+        board = SimpleNamespace(shutdown_ev=Event(), projects={"public-run": serve.Project("public-run")},
+                                min_client_commit=None, secure=False)
+        code, _, body = fixtures.memory_request("/p/public-run/snapshot.json", self.tokens["alice"], board=board)
+        self.assertEqual(code, 200)
+        data = json.loads(body)
+        self.assertNotIn("_project_ends", data)
+        return data
+
+    def test_async_claims_and_progress_keep_entire_horizon(self):
+        pub, q = self._long_plan()
+        names = q["jobs"]
+        for delay in (2, 5, 15, 22):
+            for done, claims, extra in ((1, 0, []), (0, 1, []), (1, 2, []), (0, 0, ["new"])):
+                with self.subTest(delay=delay, done=done, claims=claims, extra=extra):
+                    peer = dict(q, jobs=names[done:] + extra, claimed=names[done:done + claims])
+                    hosts = self._hosts(pub, peer=peer, delay=delay)
+                    self._assert_long_eta(self._timeline(hosts, self.now + delay), peer, appended=bool(extra))
+
+    def test_appended_jobs_keep_carried_buckets_without_project_eta(self):
+        pub, q = self._long_plan()
+        self._assert_long_eta(self._timeline(self._hosts(pub, peer=q), self.now), q)
+        old = self._timeline(self._hosts(pub, peer=q), self.now)
+        self.clock.set(self.now + 30)
+        peer = dict(q, jobs=q["jobs"] + ["new"])
+        meta = dict(pub["plan_meta"], stale_reason="budget", computed_at=self.now + 30)
+        plan = dict(pub["plan"], t=self.now + 30)
+        del plan["aggregate"]
+        hosts = self._hosts(dict(pub, plan_meta=meta, plan=plan), peer=peer, delay=30)
+        snap = self._timeline(hosts, self.now + 30, old)
+        self.assertTrue(snap["occ_meta"].get("far_fallback"))
+        self._assert_long_eta(snap, peer, appended=True)
+
+    def test_transient_gap_preserves_source_until_original_expiry(self):
+        pub, q = self._long_plan()
+        old = self._timeline(self._hosts(pub, peer=q), self.now)
+        original = self._assert_long_eta(old, q)
+        # 首次访问已建好测试账号的项目索引，固定本轮权限签名。
+        old = self._timeline(self._hosts(pub, peer=q), self.now)
+        for reason in ("budget", "peer_stale", "partial", "no_fc"):
+            prior = old
+            for dt in (30, 75, 119, 120):
+                self.clock.set(self.now + dt)
+                meta = dict(pub["plan_meta"], stale_reason=reason, computed_at=self.now + dt)
+                plan = dict(pub["plan"], t=self.now + dt)
+                del plan["aggregate"]
+                hosts = self._hosts(dict(pub, plan_meta=meta, plan=plan), peer=q, delay=dt)
+                snap = self._timeline(hosts, self.now + dt, json.loads(json.dumps(prior)))
+                if dt < 120:
+                    frame = self._assert_long_eta(snap, q)
+                    for key in ("pool:pool-a", "pool:pool-b"):
+                        self.assertEqual(frame["full"]["occ"][key], original["full"]["occ"][key])
+                    self.assertNotIn("aggregate", snap["hosts"][0]["status"]["plan"])
+                    self.assertFalse(list(plan_view.far_plans(snap["hosts"])))
+                    self.assertNotRegex(json.dumps(self.frame("alice")), 'private-red|private-blue|"aggregate"')
+                else:
+                    # 尚未替换磁盘快照，上一秒的三个 HTTP 缓存也须同步过期。
+                    self.assertIsNone(self._read_project()["all_done_ts"])
+                    expired = self.frame("alice")
+                    self.assertIs(expired["view"]["jobs_done_complete"], False)
+                    self.assertIsNone(expired["view"]["projects"][0]["all_done_ts"])
+                    self.assertNotEqual(expired["full"]["occ_meta"]["plan_version"], frame["full"]["occ_meta"]["plan_version"])
+                    self.assertNotIn("far_fallback", snap["occ_meta"])
+                    state.save_json(state.overview_snapshot_path(), snap)
+                    frame = self.frame("boss")
+                    self.assertIs(frame["view"]["jobs_done_complete"], False)
+                    self.assertFalse(any(r["st"] == "far" for rows in frame["full"]["occ"].values() for r in rows))
+                prior = snap
+
+    def test_hidden_planner_or_pool_revocation_removes_carried_buckets(self):
+        pub, q = self._long_plan()
+        old = self._timeline(self._hosts(pub, peer=q), self.now)
+        hosts = self._hosts(pub, peer=q, delay=15)
+        hosts[0]["status"]["plan_meta"] = dict(pub["plan_meta"], stale_reason="budget")
+        gap = self._timeline(hosts, self.now + 15, old)
+        self.assertIn("far_fallback", gap["occ_meta"])
+        entries = {h["id"]: h for h in gap["hosts"]}
+        self.assertIsNone(pool._pool_far_end("pool-a", entries, self.now))
+        pools = config.pools()
+        for visible, allowed in (({"b"}, pools), ({"a", "b"}, {"pool-a": pools["pool-a"]})):
+            meta = {"jobs_done_ts": None}
+            rows = users._overview_occ(gap, {q["project"]}, visible, None, pools=allowed, meta=meta)
+            self.assertFalse(any(r["st"] == "far" for group in rows.values() for r in group))
+            self.assertNotIn("far_agg", meta["occ_meta"]["b"])
+            self.assertLess(meta["jobs_done_ts"] or 0, self.now + 2 * 3600)
+            self.assertIn(q["project"], meta["missing"])
 
     def test_more_members_keep_single_copy_of_pool_buckets(self):
         pub = solve(self.source)[0]

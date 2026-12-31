@@ -460,9 +460,17 @@ def _view_deps() -> http_views.ViewDeps:
     )
 
 
+def _project_perm_sig(**kwargs) -> tuple:
+    board = O.snapshot()
+    sig = _perm_sig(**kwargs)
+    if (board.get("occ_meta") or {}).get("far_fallback"):
+        return (*sig, board.get("generated"), O.occ_expiry_key())
+    return sig
+
+
 def _project_view_deps() -> http_project_views.ProjectDeps:
     caches = http_project_views.ProjectCaches(
-        _ver_cache_get, _ver_cache_put, _perm_sig,
+        _ver_cache_get, _ver_cache_put, _project_perm_sig,
         (_PROJ_VIEW_CACHE, _PROJ_VIEW_CACHE_MAX), (_PROJ_SNAP_CACHE, _PROJ_SNAP_CACHE_MAX),
         (_EVENTS_RESP_CACHE, _EVENTS_RESP_CACHE_MAX),
     )

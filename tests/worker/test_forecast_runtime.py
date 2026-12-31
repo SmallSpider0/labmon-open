@@ -84,7 +84,7 @@ class PendingTest(MediumTest):
         self.key = dict(live_ram=1, todo=("x",), shared=self.shared(1), dep_idx=(), job_limits=(), fit=True)
         self.dispatch(0)
         self.ready(1)
-        self.assertTrue(self.rt.poll(self.w))
+        self.assertTrue(self.rt.poll(self.w, self.now))
 
     @staticmethod
     def shared(attempt):
@@ -92,8 +92,9 @@ class PendingTest(MediumTest):
         return (("q", "a", None, claims, ()),)
 
     def dispatch(self, offset, **changes):
+        self.now = 1000 + offset
         key = dict(self.key, **changes)
-        src = SimpleNamespace(as_of=1000 + offset, key=key, next_anchors={}, peer_versions=(), policy={}, reuse="")
+        src = SimpleNamespace(as_of=self.now, key=key, next_anchors={}, peer_versions=(), policy={}, reuse="")
         t = time.monotonic()
         self.assertTrue(self.rt._dispatch(self.w, src, dict(start=t, solve=t, key=key), {}))
 
@@ -109,7 +110,7 @@ class PendingTest(MediumTest):
 
     def finish(self):
         self.proc._accept((self.proc.serial, None, None, None))
-        self.assertFalse(self.rt.poll(self.w))
+        self.assertFalse(self.rt.poll(self.w, self.now))
         self.assertIsNone(self.rt.pending)
 
     def test_stage_clock_is_local_and_wait_is_separate(self):
@@ -124,7 +125,7 @@ class PendingTest(MediumTest):
             received = marks["solve"] + wait + .244
             with patch.object(runtime, "_time") as clock:
                 clock.monotonic.side_effect = [received, received + .003]
-                self.assertTrue(self.rt.poll(self.w))
+                self.assertTrue(self.rt.poll(self.w, self.now))
             diag = self.w.forecast_diag
             for key, value in dict(collect=10, key=20, main=240, expand=40, tail=50, next=10,
                                    eta_hi=30, par_hints=10, publish=7, **{"async": wait * 1000}).items():
@@ -149,7 +150,7 @@ class PendingTest(MediumTest):
         self.w.plan_key = None
         self.dispatch(10)
         self.ready(1)
-        self.assertTrue(self.rt.poll(self.w))
+        self.assertTrue(self.rt.poll(self.w, self.now))
         prior, serial = self.rt.pending, self.proc.serial
         self.dispatch(25, eta=(("r1", ("a", 1), (False, True, True), 2600),),
                       durs=((2, 2, 2, 2), "G1", (("q", 1),), 1, ((("p", "j"), (("j1", 20, "G1"), ("j2", 15, "G1"))),), (), (), ()),
@@ -157,10 +158,11 @@ class PendingTest(MediumTest):
         self.assertIs(self.rt.pending, prior)
         self.assertEqual(self.proc.serial, serial)
         self.ready(12)
-        self.assertTrue(self.rt.poll(self.w))
+        self.assertTrue(self.rt.poll(self.w, self.now))
         self.assertEqual(self.w.plan_meta["exact_until"], 1010 + 43200)
         self.dispatch(30, durs=((2, 2, 2, 2), "G1", (("q", 2),), 1, (), (), (), ()))
-        self.assertEqual(self.proc.serial, serial + 1)
+        self.assertEqual(self.proc.serial, serial)
+        self.assertIsNotNone(self.rt.deferred)
 
     def test_soft_change_polls_ready_frame(self):
         self.ready(12)
@@ -171,50 +173,50 @@ class PendingTest(MediumTest):
 
     def test_soft_refresh_cannot_shorten_exact_window(self):
         self.ready(12)
-        self.assertTrue(self.rt.poll(self.w))
+        self.assertTrue(self.rt.poll(self.w, self.now))
         old = self.rt.published
         # 上次请求已结束，软变化可以重投，但不能缩窗。
         self.finish()
         self.dispatch(61, live_ram=2)
         self.ready(1)
-        self.assertFalse(self.rt.poll(self.w))
+        self.assertFalse(self.rt.poll(self.w, self.now))
         self.assertIs(self.rt.published, old)
         self.w.plan_meta.pop("computed_at")
         self.finish()
         self.dispatch(62, live_ram=3)
         self.ready(1)
-        self.assertTrue(self.rt.poll(self.w))
+        self.assertTrue(self.rt.poll(self.w, self.now))
 
     def test_hard_change_preempts_refinement(self):
-        changes = (dict(todo=("x", "y")), dict(todo=()), dict(shared=self.shared(0)),
-                   dict(shared=self.shared(2)), dict(dep_idx=("x",)), dict(job_limits=(1,)), dict(fit=False))
+        changes = (dict(job_limits=(1,)), dict(gate=True), dict(disk_gate=True), dict(overrides="pause"),
+                   dict(topology=("p",)), dict(limits=(5,)))
         for i, change in enumerate(changes):
             with self.subTest(change=change):
                 self.ready(12)
-                self.assertTrue(self.rt.poll(self.w))
+                self.assertTrue(self.rt.poll(self.w, self.now))
                 serial = self.proc.serial
                 self.dispatch(2 * i + 1, **change)
                 self.assertEqual(self.proc.serial, serial + 1)
                 self.ready(1)
-                self.assertTrue(self.rt.poll(self.w))
+                self.assertTrue(self.rt.poll(self.w, self.now))
                 self.assertEqual(self.w.plan_meta["exact_until"], 1001 + 2 * i + 3600)
                 self.dispatch(2 * i + 2)
 
     def test_periodic_refresh_is_bounded(self):
         self.ready(12)
-        self.assertTrue(self.rt.poll(self.w))
+        self.assertTrue(self.rt.poll(self.w, self.now))
         self.dispatch(119, live_ram=2)
         self.assertEqual(self.proc.serial, 1)
         self.dispatch(120)
         self.assertEqual(self.proc.serial, 2)
         self.ready(1)
         # 首档到达时旧版已满 120 秒，立即换版，无须等耗尽。
-        self.assertTrue(self.rt.poll(self.w))
+        self.assertTrue(self.rt.poll(self.w, 1120))
         self.assertEqual(self.w.forecast_diag["decision"], "expired")
         self.finish()
         self.dispatch(120, live_ram=2)
         self.ready(1)
-        self.assertTrue(self.rt.poll(self.w))
+        self.assertTrue(self.rt.poll(self.w, self.now))
         self.proc._accept((self.proc.serial, None, None, "exhausted"))
-        self.assertFalse(self.rt.poll(self.w))
+        self.assertFalse(self.rt.poll(self.w, self.now))
         self.assertEqual(self.w.plan_meta["exact_until"], 1120 + 3600)

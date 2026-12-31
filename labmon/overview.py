@@ -3046,7 +3046,7 @@ def _occ_run_end(j: dict, planned: dict, t0: float, now: float) -> tuple[float, 
     return PV.protocol.run_end(j, planned, t0, now)
 
 
-def _par_gap(st: dict, rows: list, start: float) -> dict | None:
+def _par_gap(st: dict, rows: list, start: float, skew: float) -> dict | None:
     """只在调高并行数的重推确实用上原计划空卡时说明，止于首个占卡变化。"""
     cards = {g["i"] for g in (st.get("info") or {}).get("gpus") or []}
     if len(cards) < 2:
@@ -3062,7 +3062,7 @@ def _par_gap(st: dict, rows: list, start: float) -> dict | None:
             continue
         jobs = lane.get("jobs") or []
         running = [j for j in jobs if j.get("run") and j.get("gpus")]
-        if len(running) != par or not any(not j.get("run") and j.get("gpus") and _fin(j.get("t0")) and j["t0"] > start for j in jobs):
+        if len(running) != par or not any(not j.get("run") and j.get("gpus") and _fin(j.get("t0")) and j["t0"] - plan_skew(j, skew) > start for j in jobs):
             continue
         candidates.append((par, more["extra"], {(lane.get("project"), j.get("name")) for j in running}))
     if not candidates:
@@ -3091,8 +3091,8 @@ def _par_gap(st: dict, rows: list, start: float) -> dict | None:
             if not isinstance(pair, list) or len(pair) != 2:
                 continue
             card, until = pair
-            if type(card) is int and card in cards - busy and _fin(until) and until > start:
-                return {"kind": "par_limited", "t0": start, "t1": min(end, until), "par": par,
+            if type(card) is int and card in cards - busy and _fin(until) and until - skew > start:
+                return {"kind": "par_limited", "t0": start, "t1": min(end, until - skew), "par": par,
                         "cards": len(cards), "idle": len(cards - busy)}
     return None
 
@@ -3101,13 +3101,13 @@ def occ_meta(host: dict, rows: list, *, partial: dict | None = None) -> dict:
     """可见物理机的计划摘要。仅从已记录的推演生成白名单值。"""
     st = host.get("status") or {}
     plan = st.get("plan") or {}
-    t = plan.get("t")
+    t = PV._plan_base(host, require_t=True)
     meta: dict = {}
-    if isinstance(t, (int, float)) and _fin(t) and t > 0:
+    if t is not None:
         meta["plan_t"] = t
         if plan.get("reuse") == "budget":
             meta["reuse"] = "budget"
-        if gap := _par_gap(st, rows, t):
+        if gap := _par_gap(st, rows, t, PV.clock_skew(host)):
             meta["gap"] = gap
     projection = st.get("plan_meta")
     if not projection:
@@ -3121,9 +3121,9 @@ def occ_meta(host: dict, rows: list, *, partial: dict | None = None) -> dict:
         meta.update(plan_state="incomplete", reason=reason)
     elif reason == "legacy" and not meta:
         return {}
-    elif reason == "partial":
+    elif reason == "partial" or "horizon_covered_s" in projection:
         meta.update(_partial_meta(host, rows, partial))
-    elif projection.get("complete") is False:
+    elif projection.get("complete") is False or (projection.get("precision") or {}).get("near_complete") is False:
         meta["plan_state"] = "incomplete"
     else:
         # 按落机后的完整时间线判定。共享车道在发布机上，实际排期可能全部落在别处。
@@ -3136,8 +3136,20 @@ def occ_meta(host: dict, rows: list, *, partial: dict | None = None) -> dict:
 def _partial_meta(host: dict, rows: list, partial: dict | None) -> dict:
     if partial is None:
         partial = PV.partial_meta(host, any(PV.far_plans([host])))
-    ready = partial.get("far_agg") or any(r.get("st") in ("plan", "far") for r in rows)
+    projection = host["status"]["plan_meta"]
+    base = PV._plan_base(host, require_t=True)
+    end = partial.get("near_end")
+    # 机器整段正忙时可以没有新放行，远景桶本身不证明近景有效。
+    ready = (base is not None and end is not None and end > base
+             and any(_in_near(r, base, end) for r in rows)
+             and (projection.get("precision") or {}).get("near_complete") is not False)
     return dict(partial, plan_state="ready" if ready else "incomplete")
+
+
+def _in_near(row, base, end):
+    start, stop = row.get("t0"), row.get("t1")
+    return (row.get("st") in ("run", "plan") and _fin(start) and _fin(stop)
+            and start < stop and start <= end and stop > base)
 
 
 def _occ_lock(job: dict, bound: list, cards, skew: float = 0) -> dict:
@@ -3299,8 +3311,8 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
     return out
 
 
-def _far_occupancy(out: dict, hosts: list, skip: str | None) -> None:
-    for plan in PV.far_plans(hosts):
+def _far_occupancy(out: dict, hosts: list, skip: str | None, *, fallback=None) -> None:
+    for plan in PV.far_plans(hosts, fallback=fallback):
         for target, pid, start, end, count in plan.intervals():
             if skip is not None and pid in (skip, None):
                 continue
