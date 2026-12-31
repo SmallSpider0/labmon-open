@@ -241,7 +241,7 @@
 | 229 | Colab 池互信热卡连续复用 | `leases.settle_unstarted_launch` / `launch_conflict` / `attempts.py` / `card_lifecycle.transition` / `guard.recover_idle_holds_in_tx` / `guard.can_restart_idle` / `guard._idle_inflight` / `model.idle_session` / `recovery.py` / `ephemeral.cancel_recovery` / `colab_vm_guard.recovery_protected` | [→](concepts/colab.md#c229) |
 | 230 | Colab 池成员权重、公平选单 | `colab_pool/schedule.py` / `pools.py` | [→](concepts/colab.md#c230) |
 | 231 | Colab 池并发探测 | `colab_cli.classify_error`、`colab_pool/grab.py`、`grab_policy.py`、`grab_history.py` | [→](concepts/colab.md#c231) |
-| 232 | Colab 供给健康与释卡 | `sessions._inspect_launching_in_tx`、`provider.queue_launch_probe`、`colab_pool.guard.release_permit`、`model.stop_kind`、`colab_vm_guard.py`、`colab.js:colabSupplyMeta` | [→](concepts/colab.md#c232) |
+| 232 | Colab 供给健康与释卡 | `sessions._inspect_launching_in_tx`、`provider.queue_launch_probe` / `launch_holds` / `_launch_alerts`、`views._project_launch`、`colab_pool.guard.release_permit`、`model.stop_kind`、`colab_vm_guard.py`、`colab.js:colabSupplyMeta` | [→](concepts/colab.md#c232) |
 | 233 | Colab 池成员邀请确认制 | `colab_pool/sharing.py`、`colab.js`（`colabDriveSetupMeta`、`colabDriveShareMeta`） | [→](concepts/colab.md#c233) |
 | 234 | Colab 池三段 Drive 同步与回执确认 | `drive_plan.py`、`attempts.attempt_origin`、`sync._assignment_plan`、`AutoSync._authorization_failure`、`attempts.rollback_prepare`、`sync.reconcile_cancellations`、`colab_vm_guard._cancel_prepare`、`colab_vm_isolation.cancel_proven`、`colab_sync_receipts.CANCEL_ERRORS` | [→](concepts/colab.md#c234) |
 | 235 | 全站唯一共用可拖动时间轴组件与统一抢卡巡检间隔 | `common.js`，公共样式 `overview.css` | [→](concepts/ui.md#c235) |

@@ -18,6 +18,52 @@ class HealthTest(SmallTest):
         held.pop("pending_job")
         self.assertFalse(provider._has_active_lease_switch_work(dict(warm_cards={"vm": dict(busy, slot_states=[held])})))
 
+    def test_launch_billing_requires_original_live_session(self):
+        card = dict(state="reconcile_hold", hold_from="launch_failed", launch_op_id="launch",
+                    endpoint="endpoint-a", instance_id="one", launch_deadline=T0, accel="T4")
+        remote = dict(name="demo", endpoint="endpoint-a", instance_id="one", status="ACTIVE")
+        status = dict(online=True, reconciled=True, sessions_ok=True, sessions_complete=True,
+                      has_sample_identity=True, sessions=[remote])
+        grab = dict(warm_cards={"demo": card}, supply={})
+        notices = []
+
+        def tick():
+            keys = provider._launch_alerts(grab, status, T0 + 901, notices)
+            grab["supply"]["launch_alerts"] = keys
+            return keys
+
+        for change in (dict(endpoint="other"), dict(instance_id="two"), dict(status="STOPPED")):
+            status["sessions"] = [dict(remote, **change)]
+            self.assertFalse(tick())
+        status["sessions"] = [remote]
+        status["sessions_complete"] = False
+        self.assertFalse(tick())
+        status["sessions_complete"] = True
+        self.assertEqual(tick(), [["one", "launch"]])
+        card["instance_id"] = remote["instance_id"] = "two"
+        self.assertEqual(tick(), [["two", "launch"]])
+        del card["instance_id"]
+        del remote["instance_id"]
+        self.assertEqual(tick(), [["demo", "launch"]])
+        self.assertEqual(tick(), [["demo", "launch"]])
+        card["state"] = "warm_idle"
+        self.assertFalse(tick())
+        self.assertEqual(len(notices), 3)
+
+    def test_launch_hold_at_preserves_first_freeze_time(self):
+        card = dict(state="launching", hold_from=None)
+        self.assertTrue(guard.freeze_card(card, "launch_timeout", "timeout", now=T0))
+        self.assertEqual(card["launch_probe_hold_at"], T0)
+        self.assertTrue(guard.freeze_card(card, "launch_failed", "failed", now=T0 + 300))
+        self.assertEqual(card["launch_probe_hold_at"], T0)
+        self.assertFalse(guard.freeze_card(card, "launch_failed", "failed"))
+        self.assertEqual(card["launch_probe_hold_at"], T0)
+        other = dict(state="launching", hold_from=None)
+        self.assertTrue(guard.freeze_card(other, "launch_timeout", "timeout"))
+        self.assertNotIn("launch_probe_hold_at", other)
+        self.assertTrue(guard.freeze_card(other, "launch_failed", "failed", now=T0 + 60))
+        self.assertEqual(other["launch_probe_hold_at"], T0 + 60)
+
     def test_boundaries_and_view(self):
         status = {"last_valid_heartbeat_at": T0, "reconciled": True}
         for age in (119, 120, 121, 179, 180, 181):

@@ -591,7 +591,7 @@ def _inspect_launching_in_tx(
         return True
     dl = float(card.get("launch_deadline") or 0)
     if card.get("state") == "launching" and dl and check.now >= dl:
-        changed = freeze_card(card, "launch_timeout", "启动超时，待核对实例和任务")
+        changed = freeze_card(card, "launch_timeout", "启动超时，待核对实例和任务", now=check.now)
     return queue_launch_probe(check.pid, check.grab, card, check.now) or changed
 
 

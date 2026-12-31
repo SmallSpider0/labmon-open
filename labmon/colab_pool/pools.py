@@ -403,6 +403,14 @@ def _pool_has_custom_config(
     return int(grab.get("settings_rev") or 0) > 0 or any(gset.get(k) != v for k, v in GRAB_DEFAULT_SETTINGS.items())
 
 
+def _hide_launch_internal(state):
+    """仅裁剪请求视图，保留事务重验所需的原始证明。"""
+    grab = state.get("grab") or {}
+    (grab.get("supply") or {}).pop("launch_alerts", None)
+    for card in (grab.get("warm_cards") or {}).values():
+        card.pop("launch_probe_pending", None)
+
+
 def _row_to_pool(
     conn: sqlite3.Connection,
     row: tuple[Any, ...],
@@ -441,6 +449,8 @@ def _row_to_pool(
     counts = {str(st): int(cnt) for st, cnt in j_rows}
     now = util.now() if t is None else t
     grab = _norm_colab_grab(synced_ps.get("grab"))
+    if for_viewer is not None and is_viewer_owner:
+        _hide_launch_internal(exposed_ps)
     from .. import agent as AG
     pstat = AG.provider_status(str(pid), t=now)
     if overview_states is not None:

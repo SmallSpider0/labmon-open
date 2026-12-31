@@ -3060,6 +3060,29 @@ function colabRacksSec(p, liveEntries, now) {
       } else if (isResetting) {
         guardParts.push(`<span class="colab-guard-item is-warn">${esc(t("colab.rack_resetting_tip"))}</span>`);
       }
+      if (p.is_owner && wc && Object.prototype.hasOwnProperty.call(wc, "launch_hold_billing")) {
+        const lParts = [t(wc.launch_hold_billing === true ? "colab.rack_launch_hold_billing" : "colab.rack_launch_hold_unknown")];
+        if (typeof wc.launch_probe_hold_at === "number" && Number.isFinite(wc.launch_probe_hold_at)) {
+          lParts.push(dur(Math.max(0, Math.round(now - wc.launch_probe_hold_at))));
+        }
+        if (typeof wc.launch_probe_count === "number" && wc.launch_probe_count > 0) {
+          lParts.push(t("colab.rack_launch_probe_cnt", {n: wc.launch_probe_count}));
+        }
+        if (wc.launch_probe_code) lParts.push(String(wc.launch_probe_code));
+        if (typeof wc.launch_probe_next_at === "number" && wc.launch_probe_next_at > now) {
+          lParts.push(t("colab.rack_launch_probe_next", {rem: dur(Math.ceil(wc.launch_probe_next_at - now))}));
+        }
+        const lTip = [
+          wc.launch_probe_first_error_code
+            ? t("colab.rack_launch_first_err", {
+                code: wc.launch_probe_first_error_code,
+                at: typeof wc.launch_probe_first_error_at === "number" ? ts(wc.launch_probe_first_error_at) : "-",
+              })
+            : "",
+          t("colab.rack_launch_hold_tip"),
+        ].filter(Boolean).join("\n");
+        guardParts.push(`<span class="colab-guard-item ${wc.launch_hold_billing === true ? "is-bad" : "is-warn"}" ${tip(lTip)}>${esc(lParts.join(" · "))}</span>`);
+      }
       if (isRecCancel && !isDriveExpired && !isRescuing) {
         const ready = rec.phase === "cancel_verified" && !rec.blocked_by;
         const recMsg = ready ? t("colab.rack_rec_cancel_ready") : t("colab.rack_rec_cancel_wait");

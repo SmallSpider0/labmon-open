@@ -4753,6 +4753,107 @@ class UnnamedSessionsTest(MediumTest):
         self.assertFalse(grab["lease_frozen"])
         return card, ack
 
+    def _billing_tick(self, advance=0):
+        self.now += advance
+        self.daemon.send_heartbeat()
+        return CLP.colab_provider_health_tick(t=self.now)["notices"]
+
+    def _billing_keys(self):
+        return CLP.get_pool(self.pid)["provider_state"]["grab"]["supply"].get("launch_alerts", [])
+
+    def test_launch_billing_timeout_dedup_offline_and_late_sync(self):
+        card, _ = self._timed_out_launch()
+        notify = self.enterContext(mock.patch("labmon.service.notify"))
+        self.assertEqual(self._billing_tick(890), 0)
+        with mock.patch.object(LS, "primary", return_value=False):
+            self.assertEqual(CLP.colab_provider_health_tick(t=self.now + 10)["notices"], 0)
+        self.assertFalse(self._billing_keys())
+        self.assertEqual(self._billing_tick(10), 1)
+        msg = notify.call_args.args[0][0]
+        for part in (card["accel"], self.name, "15 分钟", "launch_timeout", "不要反复重启守护",
+                     "先核实远端无运行进程和待存结果，再决定停机释卡"):
+            self.assertIn(part, msg)
+        self.assertEqual(notify.call_args.kwargs["to"], [self.owner.name])
+        keys = [[card["instance_id"], card["launch_op_id"]]]
+        self.assertEqual(self._billing_keys(), keys)
+        DB.close_all(DB.db_path())
+        AG._PROV_HUBS.clear()
+        self.assertEqual(self._billing_tick(), 0)
+        notify.assert_called_once()
+        self.now += 1000
+        CLP.colab_provider_health_tick(t=self.now)
+        self.assertEqual(self._billing_keys(), keys)
+        self.assertEqual(self._billing_tick(), 0)
+        notify.reset_mock()
+        CLP.on_ephemeral_agent_synced(self._late_sync(card), t=self.now + 2)
+        self.assertEqual(self._billing_tick(3), 0)
+        self.assertFalse(self._billing_keys())
+        self.assertEqual(self._billing_tick(), 0)
+        notify.assert_not_called()
+
+    def test_launch_billing_probe_views_and_new_operation(self):
+        cmd = self._cold_launch()
+        start = self.now
+        self._launch_reply(cmd, "probe_error")
+        next_at = self._launch_card()["launch_probe_next_at"]
+        view, = CLP.overview_pools_for_user(self.owner, snap={"generated": self.now})
+        self.assertEqual(view["warm_cards"][0]["launch_probe_next_at"], next_at)
+        self.now = self._launch_card()["launch_deadline"] + 1
+        self._launch_reply(cmd, "lost", launch_probe_seq=1)
+        held = self.now
+        self.now += 1200
+        notify = self.enterContext(mock.patch("labmon.service.notify"))
+        CLP.colab_provider_health_tick(t=self.now)
+        self.assertFalse(self._billing_keys())
+        self.assertIsNone(self._launch_card()["launch_hold_billing"])
+        self.assertEqual(self._billing_tick(), 1)
+        self.assertIn("lost", notify.call_args.args[0][0])
+        self._change_launch(lambda c, g, v: v.update(launch_probe_pending={"internal": True}))
+        view, = CLP.overview_pools_for_user(self.owner, snap={"generated": self.now})
+        pool = CLP.get_pool(self.pid, for_viewer=self.owner)
+        self.assertNotIn("launch_probe_pending", json.dumps(pool))
+        self.assertNotIn("launch_alerts", json.dumps(pool))
+        from tests.fixtures import join_colab_pool
+        join_colab_pool(self.pid, "bob", who=self.owner, t=self.now)
+        m_view = next(p for p in CLP.overview_pools_for_user(_ident("bob"), snap={"generated": self.now})
+                      if p["pool_id"] == self.pid)
+        self.assertNotIn("launch_hold_billing", json.dumps(m_view["warm_cards"]))
+        for card in (view["warm_cards"][0], self._launch_card()):
+            self.assertNotIn("launch_probe_pending", card)
+            self.assertEqual(card["launch_probe_first_error_at"], start)
+            self.assertEqual(card["launch_probe_first_error_code"], "probe_error")
+            self.assertEqual(card["launch_probe_at"], held)
+            self.assertEqual(card["launch_probe_count"], 2)
+            self.assertEqual(card["launch_probe_code"], "lost")
+            self.assertEqual(card["launch_probe_hold_at"], held)
+            self.assertIs(card["launch_hold_billing"], True)
+        self._change_launch(lambda c, g, v: v.update(launch_op_id="next"))
+        self.assertEqual(self._billing_tick(), 1)
+        self.assertEqual(self._billing_keys(), [[cmd["payload"]["instance_id"], "next"]])
+        self.assertEqual(self._billing_tick(), 0)
+
+    def test_launch_billing_missing_instance_closes_silently(self):
+        self.enterContext(mock.patch.object(CC, "MIN_INTERVAL", 0))
+        self._timed_out_launch()
+        with mock.patch("labmon.service.notify") as notify:
+            self.assertEqual(self._billing_tick(901), 1)
+            self.live = [("manual", "other")]
+            self.assertEqual(self._billing_tick(), 0)
+            self.assertIsNone(self._launch_card()["launch_hold_billing"])
+            self.assertTrue(self._billing_keys())
+            self.assertEqual(self._billing_tick(), 0)
+            self.assertFalse(CLP.get_pool_host_view(self.pid, who=self.owner, t=self.now)["warm_cards"])
+            self.assertFalse(self._billing_keys())
+            notify.assert_called_once()
+
+    def test_launch_billing_short_hold_recovers_silently(self):
+        card, _ = self._timed_out_launch()
+        with mock.patch("labmon.service.notify") as notify:
+            self.assertEqual(self._billing_tick(60), 0)
+            CLP.on_ephemeral_agent_synced(self._late_sync(card), t=self.now + 2)
+            self.assertEqual(self._billing_tick(1000), 0)
+            notify.assert_not_called()
+
     def _late_sync(self, card):
         return EP.sync_agent_state(card["host_id"], status={"running": [{"name": "train", "project": "proj-a"}]},
                                    instance_id=card["instance_id"], t=self.now + 2, defer_pool_sync=True)["_pool_sync_rec"]

@@ -26,6 +26,7 @@ from .billing import (
     _shared_seconds, _slot_vram, _vm_segments, _eval_running_cu_budget, _live_budget_rates, _merge_spans, _obs_rates_from_ep_map, _overlap_s,
     _pool_balance_cu_in_conn, _reserved_cu_in_conn, _reserve_cu_check_in_conn, _pool_observed_cu_rates_in_conn, _resolve_running_cu_rate,
 )
+from .provider import launch_holds
 from .guard import result_release_decision, release_permit, guard_view, isolation_ready, provider_health, RESCUE_KEYS
 from .ownership import is_colab_pool_id
 from .model import (
@@ -1713,11 +1714,25 @@ def _project_stops(conn, pid, who, grab, cards):
             card["actions"]["stop_release"] = _action(_stop_denial(conn, pid, who, grab, job, True), confirm=True)
 
 
+def _project_launch(item, card, holds):
+    name = item.get("session_name")
+    if card and (name in holds or card.get("state") == "launching"):
+        for key in ("hold_from", "launch_probe_since", "launch_probe_at", "launch_probe_count", "launch_probe_code",
+                    "launch_probe_next_at", "launch_probe_first_error_at", "launch_probe_first_error_code"):
+            if key in card:
+                item[key] = card[key]
+        item.update(holds.get(name, {}))
+
+
 def _warm_actions(conn, pid, who, grab, status, cards, now):
     denial = _write_denial(pid, who, need_card_release)
+    owner_view = is_owner(pid, who)
+    holds = launch_holds(grab, status) if owner_view else None
     for item in cards:
         name = item.get("session_name")
         card = grab["warm_cards"].get(name)
+        if holds is not None:
+            _project_launch(item, card, holds)
         if card and recovery.cancelled(card.get("recovery")):
             _cancel_action(conn, pid, grab, status, card, item, now, denial)
             continue

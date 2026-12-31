@@ -261,6 +261,8 @@ def freeze_card(card, cause, reason, *, now=None):
         if card.get("state") == decision.state:
             return True
     card.update(state=decision.state, hold_from=cause, reconcile_reason=reason)
+    if card_lifecycle.allows_evidence(card, "launch_synced") and now is not None:
+        card.setdefault("launch_probe_hold_at", now)
     return True
 
 
