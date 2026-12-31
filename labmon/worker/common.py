@@ -321,7 +321,8 @@ UTIL_LOW = 50            # 卡近 UTIL_WIN_S 的利用率低于这个 %，且上
 CPU_BOUND_FRAC = 0.9     # 在跑任务近 CPU_FIT_WARM_S 各 1 分钟窗口核数的平均不少于给它的核数的这么多，算被 CPU 卡住、可能给少了（cpu_fit 的 low）
 
 
-CPU_SPARE_FRAC, CPU_SPARE_MIN = 0.5, 1.0   # cpu_fit 的 high 告警：写了 cpus= 的在跑任务整段 1 分钟峰值不到给的核数的这么多、且少至少这么多核，算给多了（#46）；cpu_shrink 也复用 CPU_SPARE_MIN（至少小 1 核才收敛，#292）
+CPU_ADVISE_FRAC = 0.8    # 降核后峰值上限，与加核门槛留出迟滞
+CPU_SPARE_FRAC, CPU_SPARE_MIN = 0.5, 1.0   # 降核还须峰值不超过半数、至少空出 1 核；cpu_shrink 复用最小差值
 
 
 CPU_SHRINK_N = 1         # 写了 cpus= 的同类至少这么多条有效样本（完赛/跑满 5 分钟历史或满 CPU_LIVE_SHRINK_S 在跑轨迹）且按实测峰值加裕量至少少 CPU_SPARE_MIN 核时，没开跑的连续收敛记账（cpu_shrink，#91、#292）

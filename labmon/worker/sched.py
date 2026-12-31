@@ -3425,15 +3425,14 @@ def cpu_higher_peak(hist, j, give, resets=None):
 
 def cpu_fit(j, cap, util, room=None, cards=(), hist_peak=None, thread_cap=None, higher_peak=None):
     """在跑的任务 j（状态 running 的形状：name、gpus、est、use）开跑时给的核数是给少了还是给多了（#46；#37 的“被 CPU 卡住”也是它）。
-    从开始量窗口核数起满 CPU_WARM_S（cpu_warm）才判；给的核数 give 是开跑时导出的 LABMON_CPUS（cpus_export(cpu_threads)）；util 各卡近 UTIL_WIN_S 的利用率 {uuid: %}。
-    - low（给少了、被 CPU 卡住）：近 CPU_WARM_S 各 1 分钟窗口核数（use.pks）的平均不少于 give × CPU_BOUND_FRAC，且所用的卡里有利用率低于 UTIL_LOW 的
+    从开始量窗口核数起满 CPU_FIT_WARM_S（cpu_warm）才判；给的核数 give 是开跑时导出的 LABMON_CPUS（cpus_export(cpu_threads)）；util 各卡近 UTIL_WIN_S 的利用率 {uuid: %}。
+    - low（给少了、被 CPU 卡住）：近 CPU_FIT_WARM_S 各 1 分钟窗口核数（use.pks）的平均不少于 give × CPU_BOUND_FRAC，且所用的卡里有利用率低于 UTIL_LOW 的
       （卡吃饱了加核也没用；不用卡的不判，单线程脚本本来就只用 1 核）。若队列 .env / 命令行已显式固定线程上限 <= give（thread_cap），
       或同类历史在曾分配更高 give（> 当前 give）的完成记录中最高 1 分钟峰值仍 <= give × 1.1（higher_peak），证明加核也吃不进去，直接抑制 low（#286）。
       sug 建议写的 cpus= 是 give 的 2 倍，封顶到这一类每条最多能给的（room：cpu_budget 的结果，#112；
       不给时封顶到记账上限 cap）；不比 give 多（已给到上限、配额被别的任务与同类分完了）为 None。low 另带 room 原样（看板写进告警：配额、别的任务记了多少）。
-    - high（给多了）：估计来自清单的 cpus=（est.cpu_src 是“提示值”；按历史估的会往实测靠、按实测收小了记账的已经让出，都不判），跑到现在的 1 分钟峰值 use.cores_peak
-      （若传了同类历史完成最高峰值 hist_peak，则与它取大，避免已知后段高核的多阶段同类任务在前段早判）不超过 give × CPU_SPARE_FRAC、且少至少 CPU_SPARE_MIN 核
-      （看整段峰值：开头加载阶段用过的核不算多给）。sug 按实测峰值估（cpu_from_peak，同 estimate）。
+    - high（给多了）：仅手写 cpus= 且未收小记账。全程与同类历史峰值取大，不超过给核的一半且至少少 1 核。
+      峰值还须不超过半数向上取整的 80%，避免加核后又降；降核后峰值占比不超过 80%，与 low 留出迟滞。
     返回 {how, avg 近 10 分钟平均核数, peak 整段峰值, give, sug}（low 另有 room），都不是为 None。占位任务、没有估计的不判。
     gpu_slack（fit 开车道）只取 low；状态里运行中任务的 cpu_fit 是它，看板据此出只给实验会话的 cpu_low:、cpu_high: 告警。"""
     u, e = j.get("use") or {}, j.get("est")
@@ -3449,8 +3448,11 @@ def cpu_fit(j, cap, util, room=None, cards=(), hist_peak=None, thread_cap=None, 
         lim = room["per"] if room else cap
         return dict(out, how="low", sug=2 * give if lim is None else min(2 * give, lim) if lim > give else None, room=room)
     eff_peak = max(peak, hist_peak) if hist_peak is not None else peak
-    if is_hint_src(e.get("cpu_src")) and e.get("cpus") and eff_peak <= give * _C.CPU_SPARE_FRAC and give - eff_peak >= _C.CPU_SPARE_MIN:
-        return dict(out, how="high", sug=cpu_from_peak(peak))
+    if (is_hint_src(e.get("cpu_src")) and e.get("cpus") and eff_peak <= give * _C.CPU_SPARE_FRAC
+            and give - eff_peak >= _C.CPU_SPARE_MIN and eff_peak <= ((give + 1) // 2) * _C.CPU_ADVISE_FRAC):
+        sug = max(cpu_from_peak(eff_peak), math.ceil(eff_peak / _C.CPU_ADVISE_FRAC - 1e-9))
+        if sug < give:
+            return dict(out, how="high", sug=sug)
     return None
 
 
