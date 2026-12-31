@@ -44,7 +44,7 @@ from .colab_vm_guard import PREPARE_CANCEL_PROTOCOL, IDENTITY, RECOVERY_PROTOCOL
 from . import colab_host_guard as HG
 from . import colab_host_win as HW
 from .colab_pool import sharing
-from .colab_pool.provider import launch_action, launch_ack_matches, launch_probe_delay, LAUNCH_PROBE_GRACE_S
+from .colab_pool.provider import launch_unstarted, launch_action, launch_ack_matches, launch_probe_delay, LAUNCH_PROBE_GRACE_S
 from .colab_drive_setup import DriveSetup
 from .colab_pool.model import (
     GRAB_LAUNCH_GRACE_S, COLAB_ACCEL_SPECS, LIVE_SESSION_STATUSES, SINGLE_SHAPE_ACCELS, _sessions_snapshot_trustworthy, adopted_binding,
@@ -670,6 +670,8 @@ class ProviderLocalState:
                     seq = payload.get("launch_probe_seq", 0)
                     delay = launch_probe_delay(seq, payload.get("probe_wait_s"))
                     current.update(launch_probe_seq=seq, launch_probe_next_at=now + delay)
+                    if payload.get("env_removed") is True:
+                        current["env_removed"] = True
                     current.setdefault("launch_probe_until", (current.get("started_at") or now)
                                        + GRAB_LAUNCH_GRACE_S + LAUNCH_PROBE_GRACE_S)
             if (rec and rec["op"] == "new" and not payload.get("ok")
@@ -2441,6 +2443,7 @@ class ColabHostDaemon:
         self.state.mark_inflight(op_id, {
             "op": "launch_worker", "session_name": sname, "host_id": hid, "instance_id": iid, "pool_id": self.pool_id,
             "log": log_path, "started_at": round(self.clock(), 3), "adopted": adopted,
+            "control_gen": payload.get("control_gen"),
             "launch_retry": payload.get("launch_retry", 0),
             "launch_probe_until": self.clock() + (deadline - time.monotonic()) + LAUNCH_PROBE_GRACE_S,
             **{k: payload.get(k) for k in ("lease_gen", "attempt_id", "lease_id", "guard_version", "endpoint", "attach_by", "sync_mode")},
@@ -2455,6 +2458,7 @@ class ColabHostDaemon:
         except CR.ProbeError as exc:
             return {"op_id": op_id, "op": "launch_worker", "ok": False, "session_name": sname, "host_id": hid,
                     "instance_id": iid, "status": "probe_error", "retryable": exc.before_exec,
+                    "env_removed": exc.env_removed and not exc.before_exec,
                     "probe_wait_s": _probe_wait(exc, self.clock()),
                     "error": CC.failure_summary(str(exc), "probe_error"), "error_kind": "probe_error"}
         if payload.get("guard_version") and not (started.get("guard_version") == 1 and started.get("guard_pid")):
@@ -2617,6 +2621,22 @@ class ColabHostDaemon:
             return seconds is None or (self.idle_release_s is not None and seconds < self.idle_release_s)
         return kind in ("automatic", "delivery_expired")
 
+    def _unstarted_stop_clear(self, name, local, payload, deadline):
+        oid = payload.get("unstarted_op_id")
+        if not oid:
+            return stop_kind(payload) != "launch_failed"
+        ack = self.state.completed_result(oid) or {}
+        expected = ack.get("unstarted") or {}
+        if (not launch_unstarted(ack, expected) or not self._launch_quiet(name, local)
+                or any(ack.get(k) != payload.get(k) for k in ("pool_id", "session_name", "host_id", "endpoint"))):
+            return False
+        binding = dict(ack, **expected, launch_op_id=oid, attach_by=payload.get("attach_by"))
+        try:
+            status = self._vm_status(name, binding, probe_launch=True, verify_unstarted=True, deadline=deadline)
+        except CR.ProbeError:
+            return False
+        return not status.get("error_kind") and launch_unstarted(status, expected)
+
     def _verified_stop(self, sname, payload, *, generation=None):
         def failed(kind, *, retry=False, detail=""):
             error = CC.failure_summary(detail, kind)
@@ -2664,7 +2684,8 @@ class ColabHostDaemon:
                     # 尚未下发停卡时，首份列表漏行不能当作终态。再次查到原卡就交回看板复核。
                     return check_session() or failed("stop_revalidate")
                 return result
-            if generation is None and self._stop_needs_review(payload):
+            if generation is None and (self._stop_needs_review(payload)
+                                       or not self._unstarted_stop_clear(sname, local, payload, deadline)):
                 return failed("stop_revalidate")
             if generation is not None and (not local.get("guard_version") or self.auto_sync.blocks_delivery_check(sname)):
                 return failed("stop_pending")
@@ -3039,7 +3060,7 @@ class ColabHostDaemon:
             with CC.session_guard(self.colab_config, payload.get("session_name")):
                 ack = self._exec_new(op_id, payload, gen_int)
         elif op == "launch_worker":
-            ack = self._launch_command(op_id, payload, prev)
+            ack = self._launch_command(op_id, dict(payload, control_gen=gen_int), prev)
             if ack is None:
                 # 复核未到期或启动前身份未核准，等待重投，不写完成回执。
                 return dict(_launch_identity(op_id, payload), ok=False, status="probe_error",
@@ -3302,9 +3323,28 @@ class ColabHostDaemon:
         pid, stamp = _inflight_remote_proc(local, rec, rec.get("instance_id"))
         if not rec.get("guard_version") or (pid and local.get("guard_version") and local.get("launch_op_id") == op_id):
             return pid, stamp, {}
-        status = self._vm_status(name, dict(rec, launch_op_id=op_id), probe_launch=True)
+        return self._recover_guard(op_id, name, local, rec, pid)
+
+    def _launch_quiet(self, name, local):
+        busy = ("guard_version", "launch_op_id", "attempt_id", "lease_id", "recovery_keep", "cancel_hold",
+                "local_busy", "control_active", "last_guard_state", "remote_pid", "active_slots")
+        return not any(local.get(k) for k in busy) and not self.auto_sync.blocks_delivery_check(name)
+
+    def _can_verify_unstarted(self, op_id, name, local, rec):
+        pending = self.state.inflight_items() + self.state.pending_ack_items()
+        return (rec.get("guard_version") == 1 and rec.get("env_removed") is True and type(rec.get("control_gen")) is int
+                and self._launch_quiet(name, local)
+                and not any(oid != op_id and item.get("session_name") == name for oid, item in pending))
+
+    def _recover_guard(self, op_id, name, local, rec, pid):
+        verify = not pid and self._can_verify_unstarted(op_id, name, local, rec)
+        options = {"verify_unstarted": True} if verify else {}
+        status = self._vm_status(name, dict(rec, launch_op_id=op_id), probe_launch=True, **options)
         if status.get("guard_missing") is True and not pid:
-            return None, None, {"guard_missing": True}
+            result = {"guard_missing": True}
+            if verify and not status.get("error_kind") and launch_unstarted(status, rec):
+                result.update(unstarted=status["unstarted"], control_gen=rec["control_gen"])
+            return None, None, result
         pid = _valid_remote_pid(status.get("agent_pid"))
         if pid and status.get("agent_starttime"):
             # 等 launch_check 确认存活后再写入托管表，避免失败的启动留下收编凭证。
@@ -3341,7 +3381,7 @@ class ColabHostDaemon:
         try:
             valid_pid, eff_st, recovered = self._recover_launch(op_id, sname, loc, rec, sessions=sessions)
             if recovered.get("guard_missing"):
-                return lost, True, False
+                return dict(lost, **recovered), True, False
             if valid_pid is None:
                 return uncertain("在途启动缺少有效 remote_pid")
             default_log = f"{LE.LAUNCH_DIR}/{hid or sname}-{iid}.log" if iid else f"{LE.LAUNCH_DIR}/{hid or sname}.log"

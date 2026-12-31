@@ -1250,7 +1250,7 @@ def stop_kind(record: Mapping[str, Any]) -> str:
         "结果抢救硬窗届满，交付未确认，执行止损", "共享槽结果抢救期满", "结果抢救期满"
     ):
         return "delivery_expired"
-    return record["release_kind"] if record.get("release_kind") in ("idle", "lifetime", "orphan") else "automatic"
+    return record["release_kind"] if record.get("release_kind") in ("idle", "lifetime", "orphan", "launch_failed") else "automatic"
 
 
 def _queue_outbox_in_tx(

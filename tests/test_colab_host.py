@@ -4151,6 +4151,413 @@ class UnnamedSessionsTest(MediumTest):
             self.assertFalse(AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"])
             self.assertEqual(self._launch_card()["state"], "reconcile_hold")
 
+    def _unstarted_launch(self, cmd=None):
+        self.enterContext(mock.patch.object(CC, "MIN_INTERVAL", 0))
+        cmd = cmd or self._cold_launch()
+        fault = CR.ProbeError("启动回包丢失")
+        fault.env_removed = True
+        with mock.patch.object(CR, "exec_remote", side_effect=fault):
+            self.daemon.handle_command(cmd)
+        self.now = self._launch_card()["launch_deadline"]
+        self.daemon.send_heartbeat()
+        CLP.colab_grab_tick(self.pid, t=self.now)
+        self.assertEqual(self._launch_card()["hold_from"], "launch_timeout")
+        return cmd
+
+    def _unstarted_probe(self, cmd, *, deliver=True):
+        from tests.test_colab_relay import launch_probe_vm
+        probe = launch_probe_vm(self.tmp)
+
+        def remote(runner, binary, entry, args, **kwargs):
+            self.assertEqual(entry, "guard_status")
+            self.assertTrue(args["verify_unstarted"])
+            return probe(args)
+
+        host = self.daemon
+        oid = cmd["op_id"]
+        with mock.patch.object(CR, "exec_remote", side_effect=remote):
+            if deliver:
+                host.poll_once()
+                return host.state.completed_result(oid)
+            return host._probe_inflight_launch_worker(oid, host.state.get_inflight(oid))[0]
+
+    def _assert_unreserved(self, cmd, state):
+        card = self._launch_card()
+        self.assertEqual(card["state"], state)
+        self.assertFalse(DB.launch_reserved(card))
+        self.assertFalse(any(card.get(k) for k in ("pending_job", "launch_op_id", "attempt_id", "job_id", "drive_stage")))
+        self.assertFalse(self.daemon.state.get_inflight(cmd["op_id"]))
+        self.assertFalse(self.daemon.state.pending_ack_items())
+        grab = CLP.get_pool(self.pid)["provider_state"]["grab"]
+        self.assertEqual(grab["processed_ops"][cmd["op_id"]]["result"]["action"], "requeued")
+        self.assertFalse(any(item["op_id"] == cmd["op_id"] for item in grab["pending_outbox"]))
+        self.assertNotIn(cmd["op_id"], json.loads(AG._provider_outbox_file(self.pid).read_text())["items"])
+        with DB.colab_read_conn() as conn:
+            pl = cmd["payload"]
+            self.assertEqual(conn.execute("SELECT state FROM colab_leases WHERE lease_id=?", (pl["lease_id"],)).fetchone()[0], "released")
+            self.assertEqual(conn.execute("SELECT status FROM colab_jobs WHERE job_id=?", (pl["job_id"],)).fetchone()[0], "queued")
+            self.assertFalse(conn.execute("SELECT 1 FROM colab_attempts").fetchone())
+
+    def test_unstarted_probe_requeues_and_reuses(self):
+        cmd = self._unstarted_launch()
+        ack = self._unstarted_probe(cmd)
+        self.assertEqual(ack["control_gen"], cmd["control_gen"])
+        self._assert_unreserved(cmd, "warm_idle")
+        with self.assertRaises(EP.EphemeralError):
+            self._late_sync(cmd["payload"])
+        self.daemon.send_heartbeat()
+        CLP.colab_grab_tick(self.pid, t=self.now)
+        retry = self._poll_launch(0)
+        self.assertEqual(retry["payload"]["job_id"], cmd["payload"]["job_id"])
+        self.assertNotEqual(retry["payload"]["instance_id"], cmd["payload"]["instance_id"])
+        for old in (ack, dict(ack, ok=True), dict(ack, error_kind="reclaimed")):
+            CLP.handle_provider_ack(self.pid, old, provider_id="p1", t=self.now)
+            self.assertEqual(self._launch_card()["launch_op_id"], retry["op_id"])
+
+    def _blocked_unstarted(self):
+        cmd = self._unstarted_launch()
+        host = self.daemon
+        host.state.mark_inflight("other", dict(op="stop", session_name="other-card"))
+        host.send_heartbeat()
+        ack = self._unstarted_probe(cmd)
+        self._assert_still_reserved(cmd)
+        self.assertTrue(self._pending_proof())
+        self.assertNotIn("launch_probe_pending", self._launch_card())
+        self.assertFalse(host.state.get_inflight(cmd["op_id"]) or host.state.pending_ack_items())
+        self.assertNotIn(cmd["op_id"], json.loads(AG._provider_outbox_file(self.pid).read_text())["items"])
+        host.state.mark_completed("other", dict(ok=True), now=self.now)
+        return cmd, ack
+
+    def test_unstarted_tick_after_other_operation(self):
+        cmd, ack = self._blocked_unstarted()
+        count = self._launch_card()["launch_probe_count"]
+        for delay in (5, 15, 120):
+            CLP.colab_grab_tick(self.pid, t=self.now + delay)
+            self.assertFalse(AG.provider_poll(self.pid, timeout=0, t=self.now + delay)["commands"])
+        self.now += 121
+        self.daemon.send_heartbeat()
+        CLP.colab_grab_tick(self.pid, t=self.now)
+        self._assert_unreserved(cmd, "warm_idle")
+        self.assertEqual(self._launch_card()["launch_probe_count"], count)
+        with self.assertRaises(EP.EphemeralError):
+            self._late_sync(cmd["payload"])
+        self.assertTrue(CLP.handle_provider_ack(self.pid, ack, provider_id="p1", t=self.now)["detail"]["idempotent_replay"])
+
+    def test_unstarted_replay_after_other_operation(self):
+        cmd, ack = self._blocked_unstarted()
+        self.daemon.send_heartbeat()
+        detail = CLP.handle_provider_ack(self.pid, ack, provider_id="p1", t=self.now)["detail"]
+        self.assertEqual(detail["action"], "requeued")
+        self._assert_unreserved(cmd, "warm_idle")
+        self.assertEqual(self._launch_card()["unstarted_count"], 1)
+
+    def test_unstarted_received_during_lease_freeze(self):
+        cmd = self._unstarted_launch()
+        with mock.patch.object(LS, "ident", return_value="new-primary"):
+            ack = self._unstarted_probe(cmd)
+            self.assertTrue(CLP.get_pool(self.pid)["provider_state"]["grab"]["lease_frozen"])
+            self._assert_still_reserved(cmd, ack)
+            self.daemon.send_heartbeat()
+            CLP.colab_grab_tick(self.pid, t=self.now)
+            self.assertTrue(DB.launch_reserved(self._launch_card()))
+            CLP.update_colab_grab_settings(self.pid, {"unfreeze": True}, who=self.owner, t=self.now)
+            CLP.colab_grab_tick(self.pid, t=self.now)
+            self._assert_unreserved(cmd, "warm_idle")
+
+    def _pending_proof(self):
+        return CLP.get_pool(self.pid)["provider_state"]["grab"]["warm_cards"][self.name].get("launch_probe_pending")
+
+    def test_unstarted_waits_for_reconciliation(self):
+        cmd = self._unstarted_launch()
+        ack = self._unstarted_probe(cmd, deliver=False)
+        self.daemon.reconciled = False
+        self.daemon.send_heartbeat()
+        self.daemon._deliver_ack(cmd["op_id"], ack)
+        self.assertTrue(self._pending_proof())
+        CLP.colab_grab_tick(self.pid, t=self.now)
+        self.assertTrue(DB.launch_reserved(self._launch_card()))
+        self.daemon.reconciled = True
+        self.daemon.send_heartbeat()
+        CLP.colab_grab_tick(self.pid, t=self.now)
+        self._assert_unreserved(cmd, "warm_idle")
+
+    def test_unstarted_heartbeat_while_ack_queued(self):
+        cmd = self._unstarted_launch()
+        ack = self._unstarted_probe(cmd, deliver=False)
+        host = self.daemon
+        host.state.queue_pending_ack(cmd["op_id"], ack, now=self.now)
+        host.send_heartbeat()
+        self.assertTrue(self.beats[-1][0]["sessions"][0]["local_busy"])
+        self.assertNotIn(cmd["op_id"], self.beats[-1][0]["inflight_ops"])
+        host._flush_pending_acks()
+        self._assert_still_reserved(cmd)
+        host.send_heartbeat()
+        CLP.colab_grab_tick(self.pid, t=self.now)
+        self._assert_unreserved(cmd, "warm_idle")
+
+    def test_unstarted_attempt_blocks_even_while_provider_busy(self):
+        cmd, ack = self._blocked_unstarted()
+        self._change_launch(self._occupy_launch)
+        CLP.colab_grab_tick(self.pid, t=self.now)
+        self.assertFalse(self._pending_proof())
+        self._change_launch(lambda c, g, v: c.execute("DELETE FROM colab_attempts WHERE attempt_id='neighbor'"))
+        self.daemon.send_heartbeat()
+        CLP.colab_grab_tick(self.pid, t=self.now)
+        self._assert_still_reserved(cmd, ack)
+
+    def test_unstarted_sync_wins_during_wait(self):
+        cmd, ack = self._blocked_unstarted()
+        self._late_sync(cmd["payload"])
+        self.daemon.send_heartbeat()
+        CLP.colab_grab_tick(self.pid, t=self.now+3)
+        self.assertEqual(self._launch_card()["state"], "busy")
+        self.assertFalse(self._pending_proof())
+        self.assertTrue(CLP.handle_provider_ack(self.pid, ack, provider_id="p1", t=self.now+4)["detail"]["launched"])
+        with DB.colab_read_conn() as conn:
+            rows = conn.execute("SELECT attempt_id,status FROM colab_attempts").fetchall()
+        self.assertEqual([tuple(r) for r in rows], [(cmd["payload"]["attempt_id"], "running")])
+
+    def test_unstarted_new_process_invalidates_proof(self):
+        cmd, ack = self._blocked_unstarted()
+        self.assertTrue(self._pending_proof())
+        self.daemon.state.note_managed_session(self.name, dict(remote_pid=123))
+        self.daemon.send_heartbeat()
+        # 两次巡检之间进程又退出，空闲心跳不能恢复已失效的证明。
+        self.assertFalse(self._pending_proof())
+        self.daemon.state.note_managed_session(self.name, dict(remote_pid=None))
+        self.daemon.send_heartbeat()
+        CLP.colab_grab_tick(self.pid, t=self.now)
+        self._assert_still_reserved(cmd, ack)
+
+    def test_unstarted_identity_changes_during_wait(self):
+        cmd, ack = self._blocked_unstarted()
+        self.daemon.send_heartbeat()
+        original = CLP.get_pool(self.pid)["provider_state"]["grab"]["warm_cards"][self.name]
+        for key in ("launch_op_id", "launch_control_gen", "attempt_id", "lease_id", "lease_gen",
+                    "launch_retry", "launch_probe_seq", "instance_id", "vm_launch_op_id", "endpoint"):
+            with self.subTest(key=key):
+                value = original[key] + 1 if type(original[key]) is int else "changed"
+                self._change_launch(lambda c, g, v: g["warm_cards"].update({self.name: dict(original, **{key: value})}))
+                CLP.colab_grab_tick(self.pid, t=self.now)
+                self.assertFalse(self._pending_proof())
+                self._assert_still_reserved(cmd, ack)
+
+    def test_unstarted_frozen_alive_cancels_pending(self):
+        cmd, ack = self._blocked_unstarted()
+        self._change_launch(lambda c, g, v: g.update(lease_frozen=True))
+        alive = dict(ack, ok=True, pid=123)
+        alive.pop("unstarted")
+        CLP.handle_provider_ack(self.pid, alive, provider_id="p1", t=self.now)
+        CLP.update_colab_grab_settings(self.pid, {"unfreeze": True}, who=self.owner, t=self.now)
+        self.daemon.send_heartbeat()
+        CLP.colab_grab_tick(self.pid, t=self.now)
+        self.assertFalse(self._pending_proof())
+        self._assert_still_reserved(cmd, ack)
+
+    def test_unstarted_pending_trip_after_cache_eviction(self):
+        cmd, ack = self._blocked_unstarted()
+        def evict(conn, grab, card):
+            grab["processed_ops"].pop(cmd["op_id"])
+            card["unstarted_count"] = 2
+        self._change_launch(evict)
+        self.daemon.send_heartbeat()
+        CLP.colab_grab_tick(self.pid, t=self.now)
+        self._assert_unreserved(cmd, "releasing")
+        self.assertEqual(self._launch_card()["release_kind"], "launch_failed")
+        stop, = AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"]
+        self.assertEqual(stop["op"], "stop")
+        CLP.handle_provider_ack(self.pid, ack, provider_id="p1", t=self.now)
+        self.assertEqual(self._launch_card()["stop_op_id"], stop["op_id"])
+
+    def test_unstarted_window_expires_during_wait(self):
+        cmd, ack = self._blocked_unstarted()
+        self.now = self._launch_card()["launch_deadline"] + CH.LAUNCH_PROBE_GRACE_S
+        self.daemon.send_heartbeat()
+        CLP.colab_grab_tick(self.pid, t=self.now)
+        self.assertFalse(self._pending_proof())
+        self._assert_still_reserved(cmd, ack)
+        self.assertFalse(AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"])
+
+    def test_lost_without_proof_never_pending(self):
+        cmd = self._unstarted_launch()
+        ack = self._unstarted_probe(cmd, deliver=False)
+        ack.pop("unstarted")
+        self.daemon._deliver_ack(cmd["op_id"], ack)
+        count = self._launch_card()["launch_probe_count"]
+        for delay in (15, 120, 300):
+            self.now += delay
+            self.daemon.send_heartbeat()
+            CLP.colab_grab_tick(self.pid, t=self.now)
+            self._assert_still_reserved(cmd, ack)
+            self.assertFalse(self._pending_proof())
+            self.assertEqual(self._launch_card()["launch_probe_count"], count)
+            self.assertFalse(AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"])
+        self.assertFalse(self.daemon.state.inflight_items() or self.daemon.state.pending_ack_items())
+
+    def test_unstarted_trip_uses_managed_stop(self):
+        cmd = self._unstarted_launch()
+        for count in (1, 2):
+            self._unstarted_probe(cmd)
+            self._assert_unreserved(cmd, "warm_idle")
+            self.assertEqual(self._launch_card()["unstarted_count"], count)
+            self.daemon.send_heartbeat()
+            CLP.colab_grab_tick(self.pid, t=self.now)
+            cmd = self._unstarted_launch(self._poll_launch(0))
+        ack = self._unstarted_probe(cmd)
+        self._assert_unreserved(cmd, "releasing")
+        self.assertEqual(self._launch_card()["release_kind"], "launch_failed")
+        self.daemon.send_heartbeat()
+        stop, = AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"]
+        self.assertEqual(stop["op"], "stop")
+        CLP.handle_provider_ack(self.pid, dict(ack, ok=True), provider_id="p1", t=self.now)
+        self.assertEqual(self._launch_card()["stop_op_id"], stop["op_id"])
+        self.live.append(("outside", "other"))
+        from tests.test_colab_relay import launch_probe_vm
+        def check(*args, **kwargs):
+            return launch_probe_vm(self.tmp, apps=apps)(args[3])
+        with mock.patch.object(CR, "exec_remote", side_effect=check):
+            apps = "42, 1"
+            self.assertFalse(self.daemon._verified_stop(self.name, stop["payload"])["confirmed"])
+            self.assertEqual([call[1] for call in self.calls], ["new"])
+            apps = ""
+            self.assertTrue(self.daemon.handle_command(stop)["confirmed"])
+        CLP.handle_provider_ack(self.pid, ack, provider_id="p1", t=self.now)
+        self.assertFalse(CLP.get_pool_host_view(self.pid, who=self.owner, t=self.now)["warm_cards"])
+        self.assertEqual([call[1] for call in self.calls], ["new", "stop"])
+
+    def test_unstarted_first_sync_wins(self):
+        cmd = self._unstarted_launch()
+        ack = self._unstarted_probe(cmd, deliver=False)
+        rec = self._late_sync(cmd["payload"])
+        self._unstarted_probe(cmd)
+        self.assertFalse(self.daemon.state.get_inflight(cmd["op_id"]))
+        for _ in range(2):
+            detail = CLP.handle_provider_ack(self.pid, ack, provider_id="p1", t=self.now+3)["detail"]
+            self.assertTrue(detail["launched"])
+            CLP.on_ephemeral_agent_synced(rec, t=self.now+4)
+        self.assertEqual(self._launch_card()["state"], "busy")
+        with DB.colab_read_conn() as conn:
+            rows = conn.execute("SELECT attempt_id,status FROM colab_attempts").fetchall()
+        self.assertEqual([tuple(r) for r in rows], [(cmd["payload"]["attempt_id"], "running")])
+        self.assertFalse(json.loads(AG._provider_outbox_file(self.pid).read_text())["items"])
+
+    def _assert_still_reserved(self, cmd, ack=None):
+        if ack is not None:
+            CLP.handle_provider_ack(self.pid, ack, provider_id="p1", t=self.now)
+        card = self._launch_card()
+        self.assertEqual(card["state"], "reconcile_hold")
+        self.assertEqual(card["pending_job"]["job_id"], cmd["payload"]["job_id"])
+        self.assertTrue(DB.launch_reserved(card))
+        with DB.colab_read_conn() as conn:
+            row = conn.execute("SELECT state FROM colab_leases WHERE lease_id=?", (cmd["payload"]["lease_id"],)).fetchone()
+            self.assertEqual(row[0], "active")
+
+    def test_unstarted_after_unverified_retry_stays_held(self):
+        cmd = self._cold_launch()
+        pl = cmd["payload"]
+        missing = dict(guard_missing=True, instance_id=pl["instance_id"], vm_launch_op_id=cmd["op_id"])
+        with mock.patch.object(CR, "exec_remote", side_effect=[CR.ProbeError("删除未确认"), missing]) as remote:
+            self.daemon.handle_command(cmd)
+            lost = self.daemon.handle_command(self._poll_launch())
+            self.assertNotIn("verify_unstarted", remote.call_args.args[3])
+            self.assertNotIn("unstarted", lost)
+        retry = self._unstarted_launch(self._poll_launch())
+        self.assertEqual(retry["payload"]["launch_retry"], 1)
+        ack = self._unstarted_probe(retry)
+        self.assertIn("unstarted", ack)
+        self._assert_still_reserved(retry, ack)
+
+    def test_unstarted_commit_rollback_and_replay(self):
+        cmd = self._unstarted_launch()
+        ack = self._unstarted_probe(cmd, deliver=False)
+        with mock.patch("labmon.colab_pool.grab._save_grab_in_tx", side_effect=RuntimeError("模拟写入中断")):
+            with self.assertRaisesRegex(RuntimeError, "模拟写入中断"):
+                CLP.handle_provider_ack(self.pid, ack, provider_id="p1", t=self.now)
+        card = self._launch_card()
+        self.assertTrue(DB.launch_reserved(card))
+        with DB.colab_read_conn() as conn:
+            row = conn.execute("SELECT state FROM colab_leases WHERE lease_id=?", (card["lease_id"],)).fetchone()
+        self.assertEqual(row[0], "active")
+        self._unstarted_probe(cmd)
+        self._assert_unreserved(cmd, "warm_idle")
+
+    def test_unstarted_stop_in_channel(self):
+        cmd = self._unstarted_launch()
+        ack = self._unstarted_probe(cmd, deliver=False)
+        channel = AG._chan(cmd["payload"]["host_id"])
+        with mock.patch.object(channel, "stop_requested", True):
+            self._assert_still_reserved(cmd, ack)
+        path = EP._file(cmd["payload"]["host_id"])
+        rec = json.loads(path.read_text())
+        path.write_text(json.dumps(dict(rec, want_stop=True)))
+        self._assert_still_reserved(cmd, dict(ack, launch_probe_seq=2))
+
+    def test_unstarted_proof_must_be_complete(self):
+        cmd = self._unstarted_launch()
+        ack = self._unstarted_probe(cmd, deliver=False)
+        proof = ack["unstarted"]
+        changes = [dict(unstarted=None), dict(guard_missing=False), dict(control_gen=None), dict(control_gen=True),
+                   dict(control_gen=ack["control_gen"]+1), dict(launch_retry=1), dict(online=True), dict(reconciled=False),
+                   dict(agent_pid=5), dict(alive=True), dict(guard_pid=4), dict(active_slots=["busy"]), dict(lease_gen=3)]
+        changes.extend({key: "other"} for key in ("endpoint", "host_id", "instance_id", "op_id", "pool_id", "session_name"))
+        changes.extend(dict(unstarted={k: v for k, v in proof.items() if k != key}) for key in proof)
+        changes.extend(dict(unstarted=dict(proof, **{k: v})) for k, v in (
+            ("lease_id", "other"), ("lease_gen", 2), ("lease_gen", True), ("attempt_id", "other"),
+            ("no_entry", 1), ("no_output", False), ("no_compute", False)))
+        for seq, change in enumerate(changes, 1):
+            with self.subTest(change=change):
+                self._assert_still_reserved(cmd, dict(ack, launch_probe_seq=seq, **change))
+        # 同一序号的普通 lost 不能遮住更强证明。
+        CLP.handle_provider_ack(self.pid, dict(ack, launch_probe_seq=seq), provider_id="p1", t=self.now)
+        self.assertEqual(self._launch_card()["state"], "warm_idle")
+
+    def _change_launch(self, fn):
+        from labmon.colab_pool import model
+        with DB.colab_write_tx("合成启动冲突") as conn:
+            ps = json.loads(model._provider_row(conn, self.pid)[0])
+            g = ps["grab"]
+            fn(conn, g, g["warm_cards"][self.name])
+            model._save_grab_in_tx(conn, self.pid, ps, g, self.now)
+
+    def test_unstarted_conflicts_fail_closed(self):
+        cmd = self._unstarted_launch()
+        ack = self._unstarted_probe(cmd, deliver=False)
+        changes = [dict(active_slots=["other"]), dict(active_attempt_ids=["other"]), dict(start_requests={"k": 1}),
+                   dict(local_busy=True), dict(process_started=True), dict(compute_state="running"),
+                   dict(result_state="pending"), dict(result_state="failed"), dict(drive_stage="finalizing"),
+                   dict(sync_revoked=True), dict(revoked=True), dict(token_revoked=True), dict(stop_requested=True),
+                   dict(manual_stop=True), dict(stop_op_id="stop"), dict(release_reason="停止"), dict(want_stop=True),
+                   dict(launch_unverified=True), dict(lease_gen=2), dict(launch_control_gen=0), dict(vm_launch_op_id="other"), dict(launch_claimed="other"),
+                   dict(hold_from="target_revoked"), dict(rescue_started_at=self.now), dict(result_held=True)]
+        original = CLP.get_pool(self.pid)["provider_state"]["grab"]["warm_cards"][self.name]
+        for seq, change in enumerate(changes, 1):
+            with self.subTest(change=change):
+                self._change_launch(lambda c, g, v: g["warm_cards"].update({self.name: dict(original, **change)}))
+                self._assert_still_reserved(cmd, dict(ack, launch_probe_seq=seq))
+                self.assertEqual(self._launch_card().get("stop_op_id"), change.get("stop_op_id"))
+        self._change_launch(lambda c, g, v: g["warm_cards"].update({self.name: original}))
+        self._change_launch(lambda c, g, v: g.update(lease_frozen=True))
+        self._assert_still_reserved(cmd, dict(ack, launch_probe_seq=seq+1))
+
+    def _occupy_launch(self, conn, grab, card):
+        conn.execute("""INSERT INTO colab_attempts(attempt_id,pool_id,project,job_name,host_id,instance_id,status,start_ts)
+                        VALUES('neighbor',?,'proj-a','other',?,?,'running',?)""",
+                     (self.pid, card["host_id"], card["instance_id"], self.now))
+
+    def test_unstarted_running_attempt_and_missing_reservation(self):
+        cmd = self._unstarted_launch()
+        ack = self._unstarted_probe(cmd, deliver=False)
+        self._change_launch(self._occupy_launch)
+        self._assert_still_reserved(cmd, ack)
+        self._change_launch(lambda c, g, v: c.execute("DELETE FROM colab_attempts WHERE attempt_id='neighbor'"))
+        self._change_launch(lambda c, g, v: v["pending_job"].update(lease_gen=9))
+        self._assert_still_reserved(cmd, dict(ack, launch_probe_seq=2))
+        self._change_launch(lambda c, g, v: v["pending_job"].update(lease_gen=1))
+        self._change_launch(lambda c, g, v: c.execute("DELETE FROM colab_leases WHERE lease_id=?", (v["lease_id"],)))
+        CLP.handle_provider_ack(self.pid, dict(ack, launch_probe_seq=3), provider_id="p1", t=self.now)
+        self.assertTrue(DB.launch_reserved(self._launch_card()))
+        self.assertFalse(self._launch_card().get("stop_op_id"))
+
     def test_held_lost_replay_then_real_sync(self):
         cmd = self._cold_launch()
         self.now = self._launch_card()["launch_deadline"] + 1

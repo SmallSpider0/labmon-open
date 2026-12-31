@@ -19,7 +19,7 @@ from .attempts import (
     unstarted_job, settle_unstarted, start_excluded, _occupied_pool_slots_in_conn, _enter_releasing_in_tx, _next_queued_job_in_conn, stop_recovered,
 )
 from .leases import (
-    inspect_recovery_cancel, recovery_allowed, _running_lease_matches, cancel_unsent_append, confirm_running, consume_terminals, _commit_launching_card_running_in_tx, _ephemeral_matches_launch_card,
+    launch_conflict, inspect_recovery_cancel, recovery_allowed, _running_lease_matches, cancel_unsent_append, confirm_running, consume_terminals, _commit_launching_card_running_in_tx, _ephemeral_matches_launch_card,
     _mark_card_resetting_in_tx, _reserve_warm_card_launch_in_tx,
 )
 from .pools import _POOL_SELECT
@@ -199,6 +199,15 @@ def confirm_missing_sessions(grab, heartbeat, requested):
     return confirmed, pending != previous
 
 
+def _discard_conflicting_proofs(warm, sessions):
+    changed = False
+    for card in warm.values():
+        if card.get("launch_probe_pending") and launch_conflict(card, sessions):
+            card.pop("launch_probe_pending")
+            changed = True
+    return changed
+
+
 def _sync_warm_cards_from_sessions(
     grab: dict[str, Any],
     sessions: Sequence[Mapping[str, Any]],
@@ -266,6 +275,7 @@ def _sync_warm_cards_from_sessions(
                    and indexed.get(k, {}).get("endpoint") == c["endpoint"]}
     seen_names, live_list, changed = _merge_live_sessions(
         sample, grab, now, sessions, adopted_map, visible, pid or "", presence_only=not fresh_dest)
+    changed |= _discard_conflicting_proofs(warm, sessions)
     if orphan_context:
         events = orphan_context[1]
     if fresh_dest:

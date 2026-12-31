@@ -91,7 +91,37 @@ def _spawn_until_eof(tc: unittest.TestCase) -> subprocess.Popen:
     return proc
 
 
+def launch_probe_vm(tmp, *, apps="", memory="0, 0"):
+    """只替换目录和硬件采样，其余走实际下发的中继代码。"""
+    ns = {}
+    exec(CR.remote_source(("guard_status",)), ns)
+    ns["_guard_script"] = lambda iid: str(tmp / "guard" / iid / "guard.py")
+    ns["shutil"] = mock.Mock(which=lambda _: "nvidia-smi")
+    ns["_gpu_output"] = lambda argv: apps if "compute-apps" in argv[1] else memory
+    return ns["guard_status"]
+
+
 class TestLaunchProbe(MediumTest):
+    def test_launch_entry_and_output_evidence(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        args = dict(probe_launch=True, verify_unstarted=True, vm_launch_op_id="launch-test",
+                    instance_id="vm", attempt_id="att-test", lease_id="test", lease_gen=1)
+        probe = launch_probe_vm(tmp)
+        self.assertIn("unstarted", probe(args))
+        for options in (dict(apps="42, 0"), dict(memory="0, 1"), dict(memory="0, N/A"), dict(memory="")):
+            self.assertNotIn("unstarted", launch_probe_vm(tmp, **options)(args))
+        for part in ("out", "ckpt"):
+            target = tmp / "leases" / "att-test" / part / "output"
+            target.parent.mkdir(parents=True)
+            target.touch()
+            self.assertNotIn("unstarted", probe(args))
+            target.unlink()
+        root = tmp / "guard" / "vm"
+        path = tmp / "env"
+        with mock.patch.object(LE, "_guard_script", return_value=str(root / "guard.py")):
+            self.assertIsNone(LE._launch_env(dict(guard=args, env_path=path)))
+        self.assertTrue(root.is_dir())
+        self.assertNotIn("unstarted", probe(args))
     def test_cancel_probe_never_starts_agent(self):
         import io
         import json
@@ -164,11 +194,21 @@ class TestLaunchProbe(MediumTest):
                 with self.assertRaises(CR.ProbeError) as ctx:
                     CR.exec_source_with_env(mock.Mock(), "colab", lambda _: "pass",
                                             env={"LABMON_AGENT_TOKEN": secret}, entry="launch_detached")
+                self.assertTrue(ctx.exception.env_removed)
                 self.assertEqual(ctx.exception.before_exec, before)
                 self.assertIn(stage, str(ctx.exception))
                 self.assertNotIn(secret, str(ctx.exception))
                 self.assertLessEqual(call.call_args_list[0].args[2], 20)
                 self.assertIn("os.unlink", call.call_args.args[3])
+
+    def test_cleanup_failure_cannot_prove_unstarted(self):
+        replies = [(0, "", ""), (1, "", "timeout"), (1, "", "timeout")]
+        with mock.patch.object(CR.CC, "colab", side_effect=replies), mock.patch("sys.stderr"):
+            with self.assertRaises(CR.ProbeError) as ctx:
+                CR.exec_source_with_env(mock.Mock(), "colab", lambda _: "pass",
+                                        env={"TEST": "synthetic"}, entry="launch_detached")
+        self.assertFalse(ctx.exception.before_exec)
+        self.assertFalse(ctx.exception.env_removed)
 
     def test_cancel_capability_requires_exact_installed_digest(self):
         for digest, expected in (

@@ -205,6 +205,20 @@ def valid_start(conn, pid, card):
     if not row:
         return False
     plan = _json_loads_dict(row[0]).get("drive_plan") or {}
+    return _bound_plan(conn, pid, card, plan)
+
+
+def unstarted_plan(conn, pid, card, meta):
+    plan = meta.get("drive_plan")
+    mode = card.get("sync_mode")
+    if (not isinstance(plan, dict) or plan.get("mode") != mode or meta.get("drive_result")
+            or card.get("require_drive_sync") is not (mode in ("auto", "legacy"))):
+        return False
+    return mode in ("off", "unavailable", "legacy") or (mode == "auto" and _bound_plan(conn, pid, card, plan))
+
+
+def _bound_plan(conn, pid, card, plan):
+    from .. import agent
     binding = bindings(conn, pid).get(card["submitted_by"].lower())
     return (matches(plan, binding) and public_matches(plan, binding)
             and (not plan.get("public") or bool(agent.provider_status(pid).get("drive_public_ready"))))

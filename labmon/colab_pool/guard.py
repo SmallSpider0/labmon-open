@@ -15,7 +15,7 @@ from .card_lifecycle import (
     delivery_deadline, delivery_expired, transition,
 )
 from .model import (
-    LIVE_SESSION_STATUSES, _card_end, _json_loads_dict, _queue_cancel_in_tx, card_slots, effective_idle_release_s, is_pool_owned_session,
+    LIVE_SESSION_STATUSES, GRAB_LAUNCH_FAIL_TRIP, _card_end, _json_loads_dict, _queue_cancel_in_tx, card_slots, effective_idle_release_s, is_pool_owned_session,
     idle_session, managed_unconfirmed_cards, reconciled_sessions, session_changes_blocked, stop_kind,
 )
 
@@ -665,7 +665,10 @@ def _automatic_permit(card, grab, now, idle_s):
 
 
 def _idle_permit(card, now, idle_s):
-    # 只有物理终点可提前结束保卡。排空和收尾缓冲均由调度端处理。
+    if (card.get("unstarted_count", 0) >= GRAB_LAUNCH_FAIL_TRIP
+            and (card.get("state") == "warm_idle" or (card.get("state") == "releasing" and stop_kind(card) == "launch_failed"))
+            and card_lifecycle.card_eligibility(idle_projection(card), now=now).outcome == "releasable"):
+        return "launch_failed"
     end = _card_end(card)
     if end is not None and now >= end:
         return "lifetime"

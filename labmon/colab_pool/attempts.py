@@ -1674,6 +1674,8 @@ def current_release_permit_in_conn(conn, pid, grab, card, now, idle_s, board_job
         if not verified_cancel(conn, pid, grab, card, now, agent.provider_status(pid, t=now), releasing=True):
             return None
     kind = release_permit(card, grab, now, idle_s=idle_s)
+    if card.get("unstarted_op_id") and occupied.intersection((card.get("host_id"), card.get("instance_id"))):
+        return None
     if kind == "idle" or (kind == "lifetime" and card.get("state") == "warm_idle"):
         conflict = card.get("host_id") in occupied or card.get("instance_id") in occupied
         idle = idle_projection(card) if card.get("state") == "releasing" else card
