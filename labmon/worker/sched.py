@@ -3892,7 +3892,7 @@ class SchedMixin(_C.WorkerHomeMixin):
             self.hist_v += 1
 
     def _queue_lists(self, queues):
-        lists, controls = {}, getattr(self, "_controls", {})
+        lists = {}
         for q in queues:
             k = q["key"]
             if q.get("sleeping"):
@@ -3906,9 +3906,7 @@ class SchedMixin(_C.WorkerHomeMixin):
                 continue
             rows = _Q.list_jobs(q)
             if q["_jobs_ok"]:
-                controls[k] = _Q.control(q, rows, controls.get(k))
-                lists[k] = sig, [(n, _Q.row_hints(n, cmd)) for n, cmd in rows]
-        self._controls = {q["key"]: controls.get(q["key"]) for q in queues}
+                lists[k] = sig, [(n, _Q.row_hints(n, cmd)) for n, cmd in rows], _Q.control(rows)
         return lists
 
     def queue_durs(self, queues):

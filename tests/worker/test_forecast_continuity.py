@@ -1,5 +1,6 @@
 """繁忙池连续换行时的发布、采集与时间线。全部输入由合成清单构造。"""
 import json
+from copy import copy
 from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace
@@ -16,7 +17,7 @@ from tests.sizes import MediumTest
 from tests.test_overview_far_agg import aggregate, publish
 from tests.test_plan_view import T, entry
 from tests.worker.helpers import UnitBase, running_entry
-from tests.worker.test_forecast_hybrid import lane
+from tests.worker.test_forecast_hybrid import lane, summary, workload
 from tools import forecast_bench as bench
 
 START = 1000000
@@ -624,6 +625,59 @@ class StripTest(MediumTest):
 
 
 class ProgressInputTest(UnitBase, MediumTest):
+    def test_joint_control_converges_after_direct_edit(self):
+        self.prepare_chain(3)
+        q = dict(self.q, joint={"id": KEY}, generation=3, key=KEY)
+        path = Path(q["jobs_path"])
+        base = path.read_text().splitlines()
+        extended = base + ["extra|true # vram=8"]
+        consumers = {}
+
+        def read(host):
+            # 各消费者只共享文件，分别保留清单缓存。新主机从空缓存开始。
+            if host not in consumers:
+                consumers[host] = copy(self.w), q.copy()
+            w, local = consumers[host]
+            w.qlists = w._queue_lists([local])
+            w.list_state([local])
+            return w.todo[0]
+
+        def accepts(old, new):
+            evidence = {}
+            versions = protocol.joint_versions([dict(todo=[new])], evidence)
+            src = dict(old, par=1, deps={}, admission=dict.fromkeys(old["jobs"], 1), known_short=True)
+            agg = summary(workload([src], cards=1))
+            self.assertLess(len(json.dumps(agg["joint"][KEY][2])), 100)
+            return protocol._summary_valid(dict(plan=dict(aggregate=agg)), versions, evidence, set())
+
+        for changed in (base[::-1] + extended[-1:], base + ["extra|true # vram=16"], extended[1:], base):
+            with self.subTest(changed=changed):
+                consumers.clear()
+                path.write_text("\n".join(base))
+                short = read("a")
+                read("b")
+                path.write_text("\n".join(extended))
+                long = read("b")
+                self.assertEqual(long["ctl"], read("cold")["ctl"])
+                self.assertTrue(accepts(short, long))
+                path.write_text("\n".join(changed))
+                a, b, cold = map(read, ("a", "b", "restart"))
+                self.assertEqual(a["ctl"], b["ctl"])
+                self.assertEqual(a["ctl"], cold["ctl"])
+                self.assertFalse(accepts(long, a))
+                self.assertTrue(accepts(a, b))
+                self.assertTrue(accepts(b, cold))
+                self.assertTrue(accepts(cold, read("a")))
+                # 经操作入口写回相同正文，标记仍要换代。随后追加不再撤销。
+                self.m.ops._edit_list(path, "\n".join(changed), q["state"])
+                edited = read("b")
+                self.assertFalse(accepts(b, edited))
+                self.assertEqual(edited["ctl"], read("a")["ctl"])
+                path.write_text("\n".join(changed + ["last|true"]))
+                appended = read("new")
+                self.assertEqual(appended["ctl"], read("b")["ctl"])
+                self.assertTrue(accepts(edited, appended))
+
     def test_raw_control_and_trusted_empty(self):
         self.prepare_chain(3)
         w, q = self.w, self.q

@@ -437,8 +437,7 @@ class DepsMixin(_C.WorkerHomeMixin):
             joint_claims = set(claimed) if q.get("joint") else None
             skip = cur if joint_claims is not None else cur + [n for n in claimed if n not in frozen]
             ms, left = _Q.rows_left(q["state"], c[1], skip, joint_claims=joint_claims)
-            control = getattr(self, "_controls", {}).get(q["key"])
-            q["ctl"] = _Q.control_id(q, ms, control[-1]) if ms is not None and control else None
+            q["ctl"] = _Q.control_id(q, ms, c[2]) if ms is not None and len(c) > 2 else None
             ms = ms or set()
             # 待核验的行（#581）：依赖照样按还会跑认，但项目方重试之前不会开跑，推演不排它（rows_left 的 skip_verify）；另列出来
             verify = [n for n, _ in left if n + _P.VERIFY_EXT in ms]

@@ -3569,6 +3569,18 @@ def sync_content_hash(obj, *, ignore_keys=()):
     return hashlib.sha256(raw).hexdigest()
 
 
+def control_stamp(ctl):
+    """摘要只存长度、控制头和末段。末段已累计此前全部行。"""
+    return [len(ctl), ctl[:24], ctl[-24:]] if len(ctl) > 24 else ctl
+
+
+def control_matches(old, new):
+    """按原长度核对前缀，反向删尾必须换代。旧版短标记只认全等。"""
+    if isinstance(old, list):
+        return bool(new and control_stamp(new[:old[0]]) == old)
+    return old == new or bool(old and new and len(old) > 24 and new.startswith(old))
+
+
 def probe_queue_hashes(probe):
     """probe['queues'] 各清单条目的确定性 SHA-256 映射 {queue_key: sha256}（唯一实现，#572）。"""
     qs = probe.get("queues") if isinstance(probe, dict) else None

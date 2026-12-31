@@ -266,7 +266,7 @@ def _joint_match(lane, names, stamp, control, live):
     if not names:
         return False
     if control and control[0] and lane.get("ctl"):
-        return control[0] == lane["ctl"]
+        return P.control_matches(control[0], lane["ctl"])
     # 旧协议兼查完整待办与排除在跑、认领、冻结后的集合。
     return digest(sorted(names)) == stamp or digest(sorted(n for n in names if row_key(lane, {"name": n}) not in live)) == stamp
 

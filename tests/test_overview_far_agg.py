@@ -465,6 +465,16 @@ class FarVisibilityTest(MediumTest):
         self.assertEqual(view["jobs_done_ts"], NOW + 17 * H)
         self.assertEqual(p["all_done_ts"], NOW + 100 * H)
 
+    def test_hidden_work_cannot_restore_mixed_far_end(self):
+        p = self.snap["projects"][0]
+        p["lanes"] = [dict(host="pool:a100", unfinished=2), dict(host="pool:hidden", unfinished=1)]
+        p["all_done_ts"] = eta = NOW + 17 * H
+        for view in (U.view(self.alice, self.snap), U.view_occ(self.alice, self.snap, plan_only=True)):
+            self.assertNotEqual(view.get("jobs_done_ts"), eta)
+            self.assertFalse(any(row["st"] == "far" and row["t1"] == eta
+                                 for rows in view["occ"].values() for row in rows))
+        self.assertEqual(self.snap["projects"][0]["all_done_ts"], eta)
+
     def test_mixed_pool_project_cannot_extend_one_pool(self):
         self.agg["buckets"].extend([["mixed", "a100", 0, 1], ["mixed", "hidden", 11, 2]])
         self.agg["projects"]["mixed"] = dict(total=3, eta=NOW + 71 * H)

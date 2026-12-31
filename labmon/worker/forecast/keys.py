@@ -338,7 +338,10 @@ def _control_change(old, new):
 
 
 def _changed(k, a, b):
-    if k in ("controls", "peer_inventory"):
+    if k == "controls":
+        return bool(a and b and any(a[h][1:] != b[h][1:] or not _P.control_matches(a[h][0], b[h][0])
+                                    for h in a.keys() & b.keys()))
+    if k == "peer_inventory":
         return bool(a and b and any(a[h] != b[h] for h in a.keys() & b.keys() if None not in (a[h], b[h])))
     if k == "inventory":
         return a is not None and b is not None

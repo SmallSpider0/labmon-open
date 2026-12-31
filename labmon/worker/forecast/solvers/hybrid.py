@@ -249,8 +249,10 @@ class _Tail:
             names = jobs.names if isinstance(jobs, LazyLaneView) else (x["name"] for x in jobs)
             gen = q.get("generation") or info[q["key"]].get("generation") or 0
             row = [gen, _PV.digest(sorted(names))]
-            if q.get("ctl"):
-                row.append(q["ctl"])
+            ctl = q.get("ctl")
+            if ctl:
+                row.append(_P.control_stamp(ctl))
+                self.projects[q["project"]].setdefault("joint_counts", {})[q["joint"]] = len(jobs)
             joint[q["joint"]] = row
         return joint
 

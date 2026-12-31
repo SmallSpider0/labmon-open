@@ -3229,7 +3229,10 @@ def _project_end(busy: list, jobs: list, summaries: dict) -> float | None:
 
 def _confirmed_end(summary, names):
     total, end, *proof = summary
-    if total == len(names) or proof and PV.protocol.digest(sorted(names)) in proof:
+    # 有完整待办证据时，同数换行也不能借旧估时。
+    if proof:
+        return end if PV.protocol.digest(sorted(names)) in proof else None
+    if total == len(names):
         return end
 
 

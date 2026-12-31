@@ -33,6 +33,48 @@ class PlanViewTest(SmallTest):
         self.a = entry("node-a", 1, [("first", 60), ("second", 180), ("extra", 240)])
         self.b = entry("node-b", 2, [("first", 120), ("second", 60)])
 
+    def test_project_end_requires_all_lanes_after_filtering(self):
+        from labmon.colab_pool.views import _filter_pool_entries
+        from tests.worker.test_forecast_hybrid import lane, summary, workload
+        joint = dict(lane("p", 2, joint="r", par=1), generation=3, ctl="v1")
+        private = dict(lane("p", 3), jobs=["p2"], queue="other")
+        st = self.b["status"]
+        st["plan_meta"].update(complete=False, stale_reason="partial")
+        version = plan_view.version(st)
+        entries = {"node-b": dict(self.b, _plan_selected=True)}
+        shared = dict(id="public", host="node-b", unfinished=2, plan_version=version)
+        hidden = dict(shared, id="other", host="colab:bob", unfinished=1)
+        jobs = [dict(id=n, lane="public", status="queued") for n in joint["jobs"]]
+        other = dict(id="p2", lane="other", status="queued")
+        agg = st["plan"]["aggregate"] = summary(workload([joint, private], cards=1))
+        self.assertEqual(agg["projects"]["p"]["total"], 3)
+        # 即使私有车道刚从实时待办消失，本版摘要仍包含它。
+        for todo in ([joint, private], [joint]):
+            st["todo"] = todo
+            snap = dict(id="p", lanes=[shared, hidden], jobs=jobs + [other])
+            ends = plan_view.project_ends(entries, "p")
+            collect._recompute_all_done_ts(snap, T, ends)
+            self.assertEqual(snap["all_done_ts"], agg["projects"]["p"]["eta"])
+            view = json.loads(json.dumps(snap))
+            _filter_pool_entries(set(), snap, view, set())
+            self.assertEqual(view["jobs"], jobs)
+            collect.recompute_view_derived_state(view, None, T)
+            self.assertIsNone(view["all_done_ts"])
+            self.assertEqual(len(ends[version]), 2)
+        # 纯联合项目同代完工或认领一行，剩余集合仍可证明整项目。
+        agg = st["plan"]["aggregate"] = summary(workload([joint], cards=1))
+        for current in (dict(joint, jobs=["p1"]), dict(joint, claimed=["p0"])):
+            st["todo"] = [current]
+            view = dict(id="p", lanes=[shared], jobs=jobs[1:])
+            collect._recompute_all_done_ts(view, T, plan_view.project_ends(entries, "p"))
+            self.assertEqual(view["all_done_ts"], agg["projects"]["p"]["eta"])
+        st["todo"] = [joint, private]
+        self.assertEqual(len(plan_view.project_ends(entries, "p")[version]), 2)
+        st["todo"] = [joint]
+        view = dict(lanes=[shared], jobs=[jobs[0], dict(jobs[1], id="unrelated")])
+        collect._recompute_all_done_ts(view, T, plan_view.project_ends(entries, "p"))
+        self.assertIsNone(view["all_done_ts"])
+
     def test_tail_joint_version_and_waiting_projection(self):
         entries = {"node-a": self.a, "node-b": self.b}
         st, peer = self.b["status"], self.a["status"]

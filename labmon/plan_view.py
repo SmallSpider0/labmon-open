@@ -212,22 +212,34 @@ def far_plans(entries, *, fallback=None):
 
 def _pending_signatures(plan, entries, project):
     """同控制版本的联合清单可用最新待办复核，不能只凭数目接近就认同一批。"""
-    if not plan.data.get("joint") or not plan.eta(project):
+    summary = plan.projects[project]
+    counts = summary.get("joint_counts")
+    if not counts or sum(counts.values()) != summary.get("total") or not plan.eta(project):
         return ()
     states = [h["status"] for h in entries.values() if version(h.get("status") or {}) == plan.key]
+    if not _only_joint(states, project, counts):
+        return ()
     evidence = {}
     _, pending = protocol.joint_versions(states, evidence)
-    rows = [evidence[r] for r in plan.data["joint"] if evidence.get(r, {}).get("project") == project]
-    if not rows or not all(_joint_control(plan.data, lane) for lane in rows):
+    rows = [evidence[r] for r in counts if r in pending and evidence[r].get("project") == project]
+    if len(rows) != len(counts) or not all(_joint_control(plan.data, lane) for lane in rows):
         return ()
     return _pending_names(states, rows, pending, project)
 
 
+def _only_joint(states, project, counts):
+    """本版计数覆盖全项目后，还要排除采样间新来的普通车道和未参与估时的联合车道。"""
+    return all(lane.get("joint") in counts for st in states for lane in st.get("todo") or ()
+               if lane.get("project") == project and lane.get("jobs"))
+
+
 def _pending_names(states, rows, pending, project):
-    names = {n for row in rows for n in pending.get(row["joint"], ())}
+    names = [n for row in rows for n in pending[row["joint"]]]
+    if len(names) != len(set(names)):
+        return ()
     held = {n for row in rows for n in row.get("claimed") or ()}
     held.update(j["name"] for st in states for j in st.get("running") or () if j.get("project") == project)
-    return tuple(protocol.digest(sorted(ns)) for ns in (names, names - held) if ns)
+    return tuple(protocol.digest(sorted(ns)) for ns in (names, set(names) - held) if ns)
 
 
 def project_ends(entries: dict, project: str, *, fallback=None) -> dict:
@@ -492,11 +504,13 @@ def same_resources(st, before):
 
     def resources(state):
         cards = {(g["i"], g.get("uuid"), g.get("backend")) for g in (state.get("info") or {}).get("gpus") or ()}
-        keys = ("pool", "project", "root", "jobs", "joint", "generation", "per_host", "par", "ctl")
-        lists = {tuple(q.get(k) for k in keys) for q in state.get("shared_lists") or ()
+        keys = ("pool", "project", "root", "jobs", "joint", "generation", "per_host", "par")
+        lists = {tuple(q.get(k) for k in keys): q.get("ctl") for q in state.get("shared_lists") or ()
                  if not q.get("drain") and not q.get("empty")}
         return cards, lists
-    return resources(st) == resources(before)
+    cards, current = resources(st)
+    prior, old = resources(before)
+    return cards == prior and current.keys() == old.keys() and all(WP.control_matches(old[k], v) for k, v in current.items())
 
 
 def carry_identity(lane, job):
@@ -774,7 +788,7 @@ def _controlled_pending(st, data, controls):
 
 def _joint_control(data, lane):
     row = data.get("joint", {}).get(lane["joint"])
-    return bool(row and len(row) >= 3 and row[2] and row[2] == lane.get("ctl") and row[0] == lane.get("generation"))
+    return bool(row and len(row) >= 3 and row[2] and WP.control_matches(row[2], lane.get("ctl")) and row[0] == lane.get("generation"))
 
 
 def _carry_far(group, previous, old, now):

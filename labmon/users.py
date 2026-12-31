@@ -3400,6 +3400,12 @@ def _clean_pool_refs(row: dict, vis_pools) -> dict:
             for k, v in row.items() if k != "wait_pool" or not v or v in vis_pools}
 
 
+def _public_lists(rows):
+    """清单控制证据只供选版，完整页和首屏都不透传有序前缀。"""
+    return [{k: v for k, v in row.items() if k not in ("admission", "admit_overrun_min", "migrations", "ctl")}
+            for row in rows if isinstance(row, dict)]
+
+
 def _clean_restricted_jobs(nst: dict, st: dict, own_set: set, own_run_names: set, own_all_names: set,
                            raw_run: list, raw_ext: list, vis_hosts, vis_pools, people, hid, times) -> None:
     """仅展示本人任务明细，其他项目仅留匿名占用。"""
@@ -3432,8 +3438,8 @@ def _clean_restricted_jobs(nst: dict, st: dict, own_set: set, own_run_names: set
                 own_qs.append(q)
         nst["queues"] = own_qs
     if isinstance(st.get("todo"), list):
-        nst["todo"] = [_clean_pool_refs(_clean_dependencies({k: v for k, v in t.items() if k not in ("admission", "admit_overrun_min", "migrations")}, own_set), vis_pools) for t in st["todo"]
-                       if isinstance(t, dict) and t.get("project") in own_set]
+        nst["todo"] = [_clean_pool_refs(_clean_dependencies(t, own_set), vis_pools) for t in _public_lists(st["todo"])
+                       if t.get("project") in own_set]
     if isinstance(st.get("plan"), dict):
         lanes = []
         for ln in st["plan"].get("lanes") or ():
@@ -3452,8 +3458,8 @@ def _clean_restricted_jobs(nst: dict, st: dict, own_set: set, own_run_names: set
     if isinstance(st.get("voided"), list):
         nst["voided"] = [v for v in st["voided"] if isinstance(v, dict) and v.get("project") in own_set]
     if isinstance(st.get("shared_lists"), list):   # 算力池共享清单（#581）每项带项目名与清单路径：只留本人项目的
-        nst["shared_lists"] = [_clean_pool_refs(x, vis_pools) for x in st["shared_lists"]
-                               if isinstance(x, dict) and x.get("project") in own_set]
+        nst["shared_lists"] = [_clean_pool_refs(x, vis_pools) for x in _public_lists(st["shared_lists"])
+                               if x.get("project") in own_set]
     if isinstance(st.get("room"), dict):
         nst["room"] = _clean_room(st, own_set, show_others=False)
 
@@ -3532,8 +3538,9 @@ def _clean_admin_status(nst: dict, st: dict, own_set: set, raw_run: list, raw_ex
             else:
                 all_qs.append(q)
         nst["queues"] = all_qs
-    if isinstance(st.get("todo"), list):
-        nst["todo"] = [{k: v for k, v in t.items() if k not in ("admission", "admit_overrun_min", "migrations")} for t in st["todo"] if isinstance(t, dict)]
+    for key in ("todo", "shared_lists"):
+        if isinstance(st.get(key), list):
+            nst[key] = _public_lists(st[key])
     if isinstance(st.get("plan"), dict):
         nst["plan"] = _view_plan(st["plan"])
     if isinstance(st.get("voided"), list):
@@ -3901,6 +3908,15 @@ def _target_visible(target, pools, colab_pools):
     return (pid is None or pools is None or pid in pools) and CLP.target_allowed(target, colab_pools)
 
 
+def _visible_lane(ln, blocked, pools, colab_pools):
+    from . import colabpool as CLP
+    shared = ln.get("shared")
+    return (not blocked or str(ln.get("host")) not in blocked) and all(
+        _target_visible(ln.get(k), pools, colab_pools) for k in ("host", "shared", "id")
+    ) and (pools is None or not isinstance(shared, str) or shared == DOMAIN
+           or shared in pools or CLP.is_colab_pool_id(shared))
+
+
 def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access | None = None,
                         my_pools: set[str] | None = None, my_colab_pools: set[str] | None = None,
                         lang: str = "zh-CN", joint_views: dict | None = None) -> dict:
@@ -3929,12 +3945,7 @@ def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access 
             if isinstance(p.get(key), list):
                 p[key] = [
                     _joint_row(ln, joint_views or {}, acc.hosts if acc else None) if isinstance(ln, dict) else ln for ln in p[key]
-                    if not isinstance(ln, dict) or (
-                        (not blocked or str(ln.get("host")) not in blocked)
-                        and all(_target_visible(ln.get(k), my_pools, mcp) for k in ("host", "shared", "id"))
-                        and (my_pools is None or not isinstance(ln.get("shared"), str)
-                             or ln["shared"] == DOMAIN or ln["shared"] in my_pools or CLP.is_colab_pool_id(ln["shared"]))
-                    )
+                    if not isinstance(ln, dict) or _visible_lane(ln, blocked, my_pools, mcp)
                 ]
         if original_lanes and len(p["lanes"]) != len(original_lanes):
             # 摘要没有逐行估时，撤权后不能继续使用裁剪前的整项目时刻。
@@ -5132,7 +5143,18 @@ def _carried_ends(plans, fallback, snap, exclude):
     return carried
 
 
-def _overview_occ(snap, own, hosts, since, *, pools=None, detail=None, exclude=None, people=None, times=None,
+def _filter_far_work(snap, visible, pools, scope):
+    """远景桶的末端也含整项目估时。隐藏未完车道时，当前版和回填版都不能下发该项目的桶。"""
+    hidden, colab_pools = scope
+    clipped = {p["id"] for p in snap.get("projects") or () if any(
+        ln.get("unfinished") and not _visible_lane(ln, hidden, pools, colab_pools) for ln in p.get("lanes") or ())}
+    if clipped:
+        for target, rows in visible.items():
+            visible[target] = [r for r in rows if r.get("st") != "far" or r.get("p") not in clipped]
+    return clipped
+
+
+def _overview_occ(snap, own, hosts, since, *, scope=(None, None), pools=None, detail=None, exclude=None, people=None, times=None,
                   plan_from: float | None = None, plan_until: float | None = None, plan_only: bool = False,
                   pin_plans: set[tuple[str | None, str | None]] | None = None, pin_hosts: bool = False, meta: dict | None = None):
     """内联与按需共用。池待领虚拟行按池成员资格授权，不从某台可见主机反推。"""
@@ -5148,6 +5170,7 @@ def _overview_occ(snap, own, hosts, since, *, pools=None, detail=None, exclude=N
     fallback, extra = _visible_far(snap, selected, hosts, pools, slots)
     for target, rows in extra.items():
         visible[target] = visible.get(target, []) + rows
+    clipped = _filter_far_work(snap, visible, pools, scope)
     if detail is None:
         people = people or _ProjectPeople(snap, pools)
         if times is None:
@@ -5159,7 +5182,7 @@ def _overview_occ(snap, own, hosts, since, *, pools=None, detail=None, exclude=N
         plan_only=plan_only, pin_plans=pin_plans, pin_hosts=pin_hosts, meta=meta, vis_pools=set(pools) if pools is not None else None,
     )
     if meta is not None:
-        _occ_estimates(snap, selected, visible, hosts, slots, pools, own, detail, exclude or (), times, meta, fallback)
+        _occ_estimates(snap, selected, visible, hosts, slots, pools, own, detail, clipped.union(exclude or ()), times, meta, fallback)
     return cleaned
 
 
@@ -5203,13 +5226,13 @@ def _job_estimates(out, meta):
     out["jobs_done_ts"] = max((t for t in ends if _fin(t)), default=None)
 
 
-def _inline_occ(out, snap, own, hosts, since, lite, *, pools, detail=None, exclude=None, people=None, times=None):
+def _inline_occ(out, snap, own, hosts, since, lite, *, pools, scope=(None, None), detail=None, exclude=None, people=None, times=None):
     """全量与首屏共用一套可见范围和终点。窗口只决定本次下发哪些条。"""
     until = _occ_now(snap) + VIEW_LITE_OCC_PLAN_HOURS * 3600.0 if lite else None
     ids = set(pools) if pools is not None else None
     meta: dict = {"jobs_done_ts": None}
     out["occ"] = _overview_occ(
-        snap, own, hosts, since, pools=pools, detail=detail, exclude=exclude, people=people, times=times,
+        snap, own, hosts, since, scope=scope, pools=pools, detail=detail, exclude=exclude, people=people, times=times,
         plan_until=until, pin_plans=_occ_pin_plans(snap, hosts, ids) if lite else None, pin_hosts=lite, meta=meta,
     )
     if "occ_meta" in meta:
@@ -5267,7 +5290,9 @@ def view_occ(who: Ident, snap: dict | None, days: float = 7, acc: Access | None 
             base_out["plan_until"] = pu
         return base_out
     snap = OV.current_occ(snap)
-    own_projs, vis_hosts, occ_hosts, _, _ = _view_scope(who, snap, acc)
+    own_projs, vis_hosts, occ_hosts, _, hidden = _view_scope(who, snap, acc)
+    from . import colabpool as CLP
+    scope = hidden, None if full_view(who) else CLP.user_pool_ids(who)
     since = None if plan_only else _occ_since(snap, d)
     meta: dict = {}
     if since is not None and occ_needs_usage(d, project):
@@ -5285,13 +5310,13 @@ def view_occ(who: Ident, snap: dict | None, days: float = 7, acc: Access | None 
         detail = _admin_detail_hosts(who, snap, vis_hosts)
         visible_map = _admin_pool_filter(who, pools())
         cleaned = _overview_occ(
-            snap, own_projs, occ_hosts, since, detail=detail, pools=visible_map,
+            snap, own_projs, occ_hosts, since, scope=scope, detail=detail, pools=visible_map,
             exclude=_admin_private_projects(snap, own_projs, detail | _occ_slots(snap, visible_map)),
             plan_from=pf, plan_until=pu, plan_only=plan_only, meta=meta,
         )
     else:
         cleaned = _overview_occ(
-            snap, own_projs, occ_hosts, since, pools=_visible_pools(who),
+            snap, own_projs, occ_hosts, since, scope=scope, pools=_visible_pools(who),
             plan_from=pf, plan_until=pu, plan_only=plan_only, meta=meta,
         )
     vis_people: set[str] = set()
@@ -5663,7 +5688,7 @@ def _view_admin(who: Ident, snap: dict, av_map, occ_since, *, lite: bool, pool_m
     if isinstance(snap.get("occ"), dict):
         raw_detail_occ = {k: v for k, v in snap["occ"].items() if str(k) in named}
         _inline_occ(out, snap, adm_projs, vis_hosts, occ_since, lite, pools=visible_map,
-                    detail=detail_hosts, exclude=exclude_projs)
+                    detail=detail_hosts, exclude=exclude_projs, scope=(hidden, my_colab_pools))
     if "sched" in snap:
         out["sched"] = _clean_sched(snap.get("sched"), adm_projs, keep_others=True,
                                     detail_hosts=detail_hosts, vis_hosts=vis_hosts, snap=snap,
@@ -6008,7 +6033,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     occ = snap.get("occ")
     if isinstance(occ, dict):
         _inline_occ(out, snap, acc.projects, acc.hosts, occ_since, lite, pools=u_pools,
-                    people=people, times=times)
+                    people=people, times=times, scope=(hidden, my_colab_pools))
     else:
         out["occ"] = {}
     sv = snap.get("server")

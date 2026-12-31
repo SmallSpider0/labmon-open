@@ -809,24 +809,23 @@ def list_jobs(q):
     return parse_jobs(text or "")
 
 
-def control(q, rows, previous=None):
-    """只在重读原文时核对有序前缀。缓存只留长度与摘要，不传命令。"""
-    n, stamp, marker, revision = previous or (0, None, None, None)
-    current = _C.read(os.path.join(q["state"], _OP._CONTROL))
-    digest = _P.sync_content_hash(rows)
-    if current != marker:
-        revision = current
-    elif n and _P.sync_content_hash(rows[:n]) != stamp:
-        revision = _P.sync_content_hash([stamp, digest])
-    return len(rows), digest, current, revision
+def control(rows):
+    """逐行累计有序前缀，冷启动也能核对任意旧版。只缓存摘要，不传命令。"""
+    h = hashlib.sha256()
+    parts = []
+    for row in rows:
+        h.update(json.dumps(row).encode())
+        parts.append(h.hexdigest()[:24])
+    return "".join(parts)
 
 
 def control_id(q, marks, revision):
     try:
+        marker = _C.read(os.path.join(q["state"], _OP._CONTROL), strict=True) if _OP._CONTROL in marks else None
         seq = _OS.retry_versions(q["state"])["seq"] if _OS.RETRY_FILE in marks else 0
     except (OSError, ValueError):
         return None
-    return _P.sync_content_hash([revision, seq, q.get("par"), q.get("per_host"), "paused" in marks])[:24]
+    return _P.sync_content_hash([marker, seq, q.get("par"), q.get("per_host"), "paused" in marks])[:24] + revision
 
 
 def list_par(text):

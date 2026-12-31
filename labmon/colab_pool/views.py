@@ -567,6 +567,20 @@ def _filter_pool_entries(allowed: set[str], snap: dict[str, Any], out: dict[str,
     return hidden_hids, hidden_lids
 
 
+def _clip_project_ends(snap, out, hidden_lids):
+    """裁掉未完工作后，即使剩余行数恰好等于旧总数，也不能恢复原版估时。空池不影响覆盖。"""
+    def active(rows):
+        return sum(j.get("status") in ("queued", "running") for j in rows)
+
+    jobs = snap.get("jobs") or ()
+    hidden = any(ln.get("id") in hidden_lids and ln.get("unfinished") for ln in snap.get("lanes") or ())
+    if hidden or (len(jobs) != len(out["jobs"]) and active(jobs) != active(out["jobs"])):
+        if out.get("_project_ends"):
+            out["_project_ends"] = dict.fromkeys(out["_project_ends"], (None, None))
+        return True
+    return False
+
+
 def _restore_visible_pools(
     out: dict[str, Any],
     proj_id: object,
@@ -779,6 +793,7 @@ def filter_project_snapshot_for_viewer(snap: dict[str, Any], viewer: Actor | str
         snap = U.project_joint_view(snap, viewer, hidden)
         out.update({k: snap[k] for k in ("quiet", "compute") if k in snap})
     hidden_hids, hidden_lids = _filter_pool_entries(allowed, snap, out, hidden)
+    clipped = _clip_project_ends(snap, out, hidden_lids)
     added_pool_data, loaded_pcfg = _restore_visible_pools(out, proj_id, allowed, snap)
     kept_lanes, kept_jobs = out["lanes"], out["jobs"]
     # 4. 过滤 stale
@@ -835,7 +850,7 @@ def filter_project_snapshot_for_viewer(snap: dict[str, Any], viewer: Actor | str
     from .drive_plan import attach
     out["jobs"] = [dict(j) for j in kept_jobs]
     attach(out["jobs"], proj_id, viewer)
-    return CL.without_project_ends(U.project_forecast(out, viewer) if isinstance(viewer, U.Ident) else out)
+    return CL.without_project_ends(U.project_forecast(out, viewer) if not clipped and isinstance(viewer, U.Ident) else out)
 
 
 def waits_deps_overlay(

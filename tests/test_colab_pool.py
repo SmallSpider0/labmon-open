@@ -2431,6 +2431,22 @@ class ColabPoolRecheckRegressionTest(MediumTest):
                 self.assertNotIn("_project_ends", admin)
                 self.assertEqual(raw, json.loads(json.dumps(snap)))
 
+    def test_hidden_work_blocks_cached_proof_and_forecast_fallback(self):
+        # 裁剪后恰好与旧摘要等数，或命中旧快照只覆盖联合行的证明。
+        shared = dict(id="batch", host="h1", unfinished=2, plan_version="v")
+        private = dict(shared, id="other", host="colab:bob", unfinished=1)
+        jobs = [dict(id=n, lane="batch", status="queued") for n in ("a", "b")]
+        jobs.append(dict(id="c", lane="other", status="queued"))
+        snap = dict(id="proj-a", generated=T0, lanes=[shared, private], jobs=jobs, all_done_ts=T0 + 500)
+        proof = CL.PV.protocol.digest(["a", "b"])
+        for prior in ((2, T0 + 500), (3, T0 + 500, proof)):
+            snap["_project_ends"] = {"v": prior}
+            with mock.patch.object(U, "project_forecast", wraps=U.project_forecast) as fallback:
+                view = S._project_projection(snap, _ident("alice"), "proj-a")
+                self.assertIsNone(view["all_done_ts"])
+                fallback.assert_not_called()
+            self.assertEqual(snap["_project_ends"]["v"], prior)
+
     def test_summary_inputs_stay_in_base_snapshot(self):
         from labmon import api
         snap = dict(id="proj-a", generated=T0, lanes=[], jobs=[])
