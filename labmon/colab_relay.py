@@ -37,7 +37,7 @@ from . import client
 from . import colab_cli as CC
 from .colab_cli import Runner as Runner
 from . import ephemeral as EP
-from . import labmon_ephemeral as LE, colab_vm_isolation as VI
+from . import labmon_agent as LA, labmon_ephemeral as LE, colab_vm_isolation as VI
 from .worker import pure as WP
 
 _BEGIN_MARK = "__LABMON_RELAY_JSON_BEGIN__"
@@ -101,6 +101,7 @@ class ProbeError(RuntimeError):
     def __init__(self, message: str, kind: str = "other", *, before_exec: bool = False) -> None:
         super().__init__(message)
         self.kind = kind
+        self.env_removed = False
         self.before_exec = before_exec
         self.next_retry_at = CC.kernel_retry(message) or 0.0
 
@@ -153,7 +154,7 @@ def remote_source(entries: tuple[str, ...] = _RELAY_ENTRIES) -> str:
             obj = getattr(LE, name, None)
         if isinstance(obj, types.ModuleType):
             mods.add(name)
-        elif inspect.isfunction(obj) and obj.__module__ in (LE.__name__, WP.__name__, VI.__name__):
+        elif inspect.isfunction(obj) and obj.__module__ in (LE.__name__, WP.__name__, VI.__name__, LA.__name__):
             raw = inspect.getsource(obj)
             funcs[name] = _strip_docstrings(raw)
             src_mod = sys.modules[obj.__module__]
@@ -171,6 +172,7 @@ def remote_source(entries: tuple[str, ...] = _RELAY_ENTRIES) -> str:
             raise RuntimeError("远端源码不支持引用 {}（{}）".format(name, type(obj).__name__))
 
     if "guard_status" in entries:
+        visit("_check_vram_zero", prefer_mod=LA)
         for helper in ("prepare_summary", "cancel_proven"):
             visit(helper, prefer_mod=VI)
     for entry in entries:
@@ -372,12 +374,29 @@ def exec_source_with_env(
                 raise ProbeError("启动参数含敏感信息，已拒绝发送")
         return source
 
+    def remove_env(path):
+        # 上传部分成功、启动请求未到达或回包丢失时只补删文件，绝不重放启动。
+        cleanup = f"import os\ntry: os.unlink({path!r})\nexcept FileNotFoundError: pass"
+        try:
+            if on_step:
+                on_step("cleanup")
+            limit = min(15.0, deadline - time.monotonic()) if drive else min(15.0, timeout)
+            if CC.uses_transport(runner):
+                remove = build_colab_argv(colab_bin, "remove_env", colab_config=colab_config, colab_auth=auth, server=server)
+                rc, _, _ = CC.colab(runner, [*remove, path], limit)
+            else:
+                rc, _, _ = CC.colab(runner, exec_args(limit), limit, cleanup)
+        except (OSError, subprocess.SubprocessError):
+            rc = -1
+        return rc
+
     argv = exec_args(timeout)
     source = checked_source(argv)
     with CC.session_guard(colab_config, server, deadline=work_until):
         if drive and work_until - time.monotonic() < 1:
             raise ProbeError("同步已超时", "timeout")
         uploading = bool(remote_path and env)
+        failure = None
         try:
             if remote_path and env:
                 if on_step:
@@ -403,26 +422,20 @@ def exec_source_with_env(
             if not result.get("error"):
                 remote_path = None
             return result
+        except ProbeError as exc:
+            failure = exc
+            raise
         except (OSError, subprocess.SubprocessError) as exc:
             command = "upload" if uploading else "exec"
             kind = ("timeout" if isinstance(exc, (subprocess.TimeoutExpired, TimeoutError))
                     else CC.classify_error(str(exc), command=command))
-            raise ProbeError(f"colab {command} " + CC.failure_summary(str(exc), kind), kind, before_exec=uploading) from None
+            failure = ProbeError(f"colab {command} " + CC.failure_summary(str(exc), kind), kind, before_exec=uploading)
+            raise failure from None
         finally:
             if remote_path:
-                # 上传部分成功、启动请求未到达或回包丢失时只补删文件，绝不重放启动。
-                cleanup = f"import os\ntry: os.unlink({remote_path!r})\nexcept FileNotFoundError: pass"
-                try:
-                    if on_step:
-                        on_step("cleanup")
-                    limit = min(15.0, deadline - time.monotonic()) if drive else min(15.0, timeout)
-                    if CC.uses_transport(runner):
-                        remove = build_colab_argv(colab_bin, "remove_env", colab_config=colab_config, colab_auth=auth, server=server)
-                        rc, _, _ = CC.colab(runner, [*remove, remote_path], limit)
-                    else:
-                        rc, _, _ = CC.colab(runner, exec_args(limit), limit, cleanup)
-                except (OSError, subprocess.SubprocessError):
-                    rc = -1
+                rc = remove_env(remote_path)
+                if failure is not None:
+                    failure.env_removed = rc == 0
                 if rc:
                     print("[labmon] 无法确认远端临时凭据已删除，请核对会话并撤销相关令牌", file=sys.stderr)
 

@@ -6,6 +6,7 @@ import math
 import random
 import secrets
 import sqlite3
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
@@ -32,7 +33,7 @@ from .attempts import (
 from .billing import _effective_job_limits, _pool_defaults_in_conn, _pstate_balance_hwm_t, _reserve_cu_check_in_conn
 from .budgets import check_cu_budgets
 from .leases import (
-    inspect_recovery_cancel, recovery_allowed, reserve_packed_in_tx, _commit_launching_card_running_in_tx, _dispatch_reserved_pool_lease_start, _ephemeral_matches_launch_card,
+    launch_proved, settle_unstarted_launch, inspect_recovery_cancel, recovery_allowed, reserve_packed_in_tx, _commit_launching_card_running_in_tx, _dispatch_reserved_pool_lease_start, _ephemeral_matches_launch_card,
     _reconcile_ephemeral_terminal_jobs, _reserve_online_warm_card_reuse_in_tx, _reserve_warm_card_launch_in_tx,
 )
 from .model import (
@@ -1643,7 +1644,17 @@ def _launch_error_detail(card, body, code, out):
     return body, detail or body.get("error_kind") or code
 
 
-def _launch_failure(card, body, code, now, out):
+def _retry_launch(card, body, code, now, out, proved):
+    # 同一次预约的每轮执行都要可排除，末轮的证明不能替前一轮背书。
+    if code == "lost" and not proved:
+        card["launch_unverified"] = True
+    card.pop("launch_claimed", None)
+    card.update(launch_retry=body.get("launch_retry", 0) + 1)
+    card.pop("launch_probe_seq", None)
+    out.update(action="launch_retry", retry_at=now + LAUNCH_BACKOFF_S)
+
+
+def _launch_failure(card, body, code, now, out, proved):
     """启动截止只撤回执行权限。隔离后仍接收原进程的只读证据。"""
     body, detail = _launch_error_detail(card, body, code, out)
     _record_probe_error(card, detail, now)
@@ -1651,11 +1662,7 @@ def _launch_failure(card, body, code, now, out):
     action = launch_action(body)
     if (action == "launch_retry" and body.get("can_retry_launch") and card["state"] == "launching"
             and now + LAUNCH_BACKOFF_S < deadline and not card.get("process_started")):
-        card.pop("launch_claimed", None)
-        card.update(launch_retry=body.get("launch_retry", 0) + 1)
-        card.pop("launch_probe_seq", None)
-        out.update(action=action, retry_at=now + LAUNCH_BACKOFF_S)
-        return
+        return _retry_launch(card, body, code, now, out, proved)
     if card["state"] == "launching" and now >= deadline:
         freeze_card(card, "launch_failed", "Agent 启动失败，待核对实例和任务")
     if action == "probe_retry":
@@ -1672,7 +1679,7 @@ def _launch_failure(card, body, code, now, out):
     out.update(action="held", error=detail)
 
 
-def _apply_launch_evidence(conn, pid, grab, card, body, now, out):
+def _apply_launch_evidence(conn, pid, grab, card, body, now, out, proved):
     name = card["session_name"]
     hid, iid = card["host_id"], card["instance_id"]
     code, seq = out["launch_probe_code"], out["launch_probe_seq"]
@@ -1692,10 +1699,10 @@ def _apply_launch_evidence(conn, pid, grab, card, body, now, out):
         _queue_cleanup_in_tx(grab, hid, iid, now)
         out["action"] = "reclaimed_cleaned"
     else:
-        _launch_failure(card, body, code, now, out)
+        _launch_failure(card, body, code, now, out, proved)
 
 
-def _launch_receipt(card, body, entry):
+def _launch_receipt(card, body, entry, proved):
     """同一轮可有不同结论。只记这轮已见的有限类别，不保存原始回执。"""
     cached = entry.get("result") or {}
     seq = body.get("launch_probe_seq", card.get("launch_probe_seq", 0))
@@ -1704,7 +1711,8 @@ def _launch_receipt(card, body, entry):
         return {"ignored": True}, ()
     same = (retry, seq) == (cached.get("launch_retry"), cached.get("launch_probe_seq"))
     seen = entry.get("evidence", []) if same else []
-    if code in seen:
+    evidence = "unstarted" if proved else code
+    if evidence in seen:
         # 业务已提交但发件箱写失败，沿用原定时间补写，不再次推进轮次。
         return dict(cached, idempotent_replay=True), ()
     if retry != card.get("launch_retry", retry) or seq < card.get("launch_probe_seq", 0):
@@ -1713,10 +1721,10 @@ def _launch_receipt(card, body, entry):
         return {"ignored": True}, ()
     out = dict(launched=False, session_name=card["session_name"], host_id=card["host_id"],
                instance_id=card["instance_id"], launch_retry=retry, launch_probe_seq=seq, launch_probe_code=code)
-    return out, [*seen, code]
+    return out, [*seen, evidence]
 
 
-def _launch_result_in_tx(conn, pid, owner, grab, op_id, body, now):
+def _launch_result_in_tx(conn, pid, owner, grab, op_id, body, now, events):
     from .. import ephemeral as EP
     entry = grab["processed_ops"].get(op_id) or {}
     card = _launch_ack_card(grab, op_id, body)
@@ -1730,9 +1738,13 @@ def _launch_result_in_tx(conn, pid, owner, grab, op_id, body, now):
     rec = load_json(EP._file(card["host_id"]), None)
     if _ephemeral_matches_launch_card(rec, card):
         return _commit_launching_card_running_in_tx(conn, pid, owner, card["session_name"], card, grab, op_id, now, rec)
-    out, evidence = _launch_receipt(card, body, entry)
+    proved = launch_proved(pid, card, body, now)
+    out, evidence = _launch_receipt(card, body, entry, proved)
     if evidence:
-        _apply_launch_evidence(conn, pid, grab, card, body, now, out)
+        _apply_launch_evidence(conn, pid, grab, card, body, now, out, proved)
+        if (proved and out.get("action") == "held"
+                and settle_unstarted_launch(conn, pid, grab, card, rec, now, events)):
+            out.update(action="requeued", releasing=card["state"] == "releasing")
         _record_processed_op(grab, op_id, "launch_worker", out, round(now))
         grab["processed_ops"][op_id]["evidence"] = evidence
     return out
@@ -1744,6 +1756,24 @@ def _handle_launch_worker_ack(pid, op_id, body, now):
     from .. import ephemeral as EP
 
     events = []
+    # 与首次同步同序加锁，事务提交后仍在临时机锁内退役预注册，杜绝旧通道补写。
+    with EP._locked() if body.get("unstarted") else nullcontext():
+        out = _commit_launch_ack(pid, op_id, body, now, events)
+        if body.get("unstarted") and out.get("action") == "requeued":
+            EP.retire_unstarted_unlocked(out["host_id"], out["instance_id"], now)
+
+    if out.get("launched") and out.get("host_id") and out.get("attempt_id"):
+        EP.sync_pool_attempt_binding(out["host_id"], out.get("instance_id"), job_id=out.get("job_id"),
+                                     attempt_id=out["attempt_id"], materialized_job=out.get("job_name"))
+    if (out.get("aborted") or out.get("action") == "reclaimed_cleaned") and out.get("host_id"):
+        AG.revoke_token(out["host_id"], instance_id=out.get("instance_id"))
+    flush_pool_side_effects(pid, t=now)
+    if events:
+        log_events(events, now)
+    return out
+
+
+def _commit_launch_ack(pid, op_id, body, now, events):
     with DB.colab_write_tx("处理 Colab 池热卡启动回执") as conn:
         row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
         if row is None or body.get("pool_id", pid) != pid:
@@ -1754,18 +1784,9 @@ def _handle_launch_worker_ack(pid, op_id, body, now):
         if grab.get("lease_frozen"):
             out = {"launched": False, "frozen_held": True, "session_name": body.get("session_name"), "op_id": op_id}
         else:
-            out = _launch_result_in_tx(conn, pid, owner, grab, op_id, body, now)
+            out = _launch_result_in_tx(conn, pid, owner, grab, op_id, body, now, events)
         if switched or not (out.get("ignored") or out.get("idempotent_replay") or out.get("frozen_held")):
             _save_grab_in_tx(conn, pid, pstate, grab, now)
-
-    if out.get("launched") and out.get("host_id") and out.get("attempt_id"):
-        EP.sync_pool_attempt_binding(out["host_id"], out.get("instance_id"), job_id=out.get("job_id"),
-                                     attempt_id=out["attempt_id"], materialized_job=out.get("job_name"))
-    if (out.get("aborted") or out.get("action") == "reclaimed_cleaned") and out.get("host_id"):
-        AG.revoke_token(out["host_id"], instance_id=out.get("instance_id"))
-    flush_pool_side_effects(pid, t=now)
-    if events:
-        log_events(events, now)
     return out
 
 

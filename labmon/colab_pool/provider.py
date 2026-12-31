@@ -132,7 +132,7 @@ def record_stop_op_delivered(
                 return False
             if not _cancel_stop_matches(conn, pid, grab, card, payload, now):
                 return False
-            occupied = _occupied_identities(conn, pid) if idle else set()
+            occupied = _occupied_identities(conn, pid) if idle or card.get("unstarted_op_id") else set()
             if not current_release_permit_in_conn(
                     conn, pid, grab, card, now, row[8], board_jobs, history, _QueueRound(), occupied):
                 return False
@@ -481,14 +481,14 @@ def launch_probe_delay(count, cooldown=0):
     return max(delay, cooldown) if type(cooldown) in (int, float) else delay
 
 
-def launch_probe_allowed(card, now):
+def launch_probe_allowed(card, now, *, settling=False):
     deadline = card.get("launch_deadline")
     return bool(deadline and now < deadline + LAUNCH_PROBE_GRACE_S and DB.launch_reserved(card)
                 and card.get("launch_op_id") and card.get("launch_claimed") == card["launch_op_id"]
                 and card.get("hold_from") in (None, "launch_timeout", "launch_failed")
                 and not card.get("identity_conflict") and not card.get("process_started")
                 and valid_endpoint(card.get("endpoint")) and card.get("instance_id") and card.get("host_id")
-                and card.get("launch_probe_code") not in ("lost", "before_exec"))
+                and (settling or card.get("launch_probe_code") not in ("lost", "before_exec")))
 
 
 def _launch_probe_payload(pid, card):
@@ -509,6 +509,20 @@ def queue_launch_probe(pid, grab, card, now):
     retry = now + _LAUNCH_PROBE_DELAYS[-1]
     card["launch_probe_next_at"] = retry if launch_probe_allowed(card, retry) else None
     return True
+
+
+def launch_unstarted(body, expected):
+    """供给端和看板共用。只接受完整的未执行证明，不从丢失或旧版本字段推断。"""
+    proof = body.get("unstarted")
+    keys = ("attempt_id", "lease_id", "lease_gen")
+    conflict = ("alive", "online", "pid", "process_started", "remote_pid", "guard_pid", "agent_pid", "guard_state", "guard_version",
+                "active_slots", "active_attempt_ids", "compute_state", "result_state", "slot_states")
+    return (body.get("guard_missing") is True and isinstance(proof, dict)
+            and not any(body.get(k) for k in conflict)
+            and all(proof.get(k) is True for k in ("no_entry", "no_compute", "no_output"))
+            and type(proof.get("lease_gen")) is int and proof["lease_gen"] > 0
+            and all(expected.get(k) and proof.get(k) == expected[k] for k in keys)
+            and all(k not in body or (type(body[k]) is type(proof[k]) and body[k] == proof[k]) for k in keys))
 
 
 def launch_action(body):
@@ -617,7 +631,8 @@ def _launch_admitted(pid, oid, sname, payload, now, defer, *, claim=False):
             if claim:
                 card.pop("prev_instance_id", None)
                 card.pop("launch_probe_code", None)
-                card.update(launch_claimed=oid, launch_retry=payload.get("launch_retry", 0))
+                card.update(launch_claimed=oid, launch_retry=payload.get("launch_retry", 0),
+                            launch_control_gen=payload.get("control_gen"))
                 _save_grab_in_tx(conn, pid, ps, grab, now)
             return True
     if event:
@@ -683,6 +698,8 @@ def _materialize_stop(pid, grab, card, sname, oid, out, now, defer_frozen, idle_
             if conn is None or _occupied_identities(conn, pid).intersection((card.get("host_id"), card.get("instance_id"))):
                 return None
     payload.update(release_kind=kind, idle_release_s=idle_s)
+    if card.get("unstarted_op_id"):
+        payload["unstarted_op_id"] = card["unstarted_op_id"]
     if card.get("vm_launch_op_id"):
         payload["vm_launch_op_id"] = card["vm_launch_op_id"]
     return out
@@ -753,6 +770,7 @@ def materialize_provider_command(
         return None
     if payload.get("probe_only"):
         return out
+    payload["control_gen"] = cmd.get("control_gen")
     if not _launch_admitted(pid, oid, sname, payload, now, defer_frozen):
         return None
     if card.get("sync_mode") == "auto" and not _can_start_prepared(pid, card):

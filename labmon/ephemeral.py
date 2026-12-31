@@ -2023,6 +2023,16 @@ def _revoke_closed_unlocked(hid: str, instance_id: str | None, token_hash: str |
     AG.clear_host(hid)
 
 
+def retire_unstarted_unlocked(hid, iid, now):
+    """调用方持有临时机锁。只关闭未同步的预注册，不声明平台已停机。"""
+    rec = load_json(_file(hid), None)
+    if rec and rec.get("instance_id") == iid and rec.get("synced_once") is False:
+        if not rec.get("closing"):
+            rec.update(state="down", closing=True, down_at=now, down_reason="冷启动确认未执行")
+            save_json(_file(hid), rec)
+        _revoke_closed_unlocked(hid, iid)
+
+
 def _is_release_confirmed(rec: Mapping[str, Any]) -> bool:
     """判断临时实例是否已确认释放停机（唯一判定：state=='down' 且 released is True，供推模式/Agent/人工确认清理共用，R3 P1-1/P2-1）。"""
     return rec.get("state") == "down" and bool(rec.get("released"))

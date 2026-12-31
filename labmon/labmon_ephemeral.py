@@ -2698,6 +2698,51 @@ def _guard_missing(root):
     return True
 
 
+def _empty_launch_dir(path, args):
+    """只接受空目录或本次空输入的同步元数据，不扫描工作区。"""
+    import stat
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return True
+    if not stat.S_ISDIR(mode):
+        return False
+    for child in path.iterdir():
+        if path.name != "ckpt" or child.name != ".sync_state.json" or not stat.S_ISREG(child.lstat().st_mode):
+            return False
+        data = json.loads(child.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("stage") != "ok":
+            return False
+        if data.get("run_id") != args["instance_id"] or data.get("attempt_id") != args["attempt_id"]:
+            return False
+        empty = ("last_gen", "committed_token", "final_gen", "final_token", "err_kind", "ckpt_err_kind")
+        if (data.get("final_ok") is not False or any(data.get(k) != "" for k in empty)
+                or set(data) - {*empty, "final_ok", "stage", "run_id", "attempt_id", "updated_at"}):
+            return False
+    return True
+
+
+def _missing_launch(root, args):
+    reply = dict(guard_missing=True, instance_id=args["instance_id"], vm_launch_op_id=args["vm_launch_op_id"])
+    aid = args.get("attempt_id")
+    if not args.get("verify_unstarted") or not aid or not re.fullmatch(r"att-[a-zA-Z0-9_-]+", aid):
+        return reply
+    # 启动方已确认一次性环境被删除。能读到环境的进程必先建目录，晚到的进程无法再读取。
+    try:
+        root.lstat()
+        return reply
+    except FileNotFoundError:
+        pass
+    lease = root.parents[1] / "leases" / aid
+    if lease.is_symlink() or not all(_empty_launch_dir(lease / part, args) for part in ("out", "ckpt")):
+        return reply
+    check = globals().get("_check_vram_zero")
+    if check and check()[0] is True:
+        reply["unstarted"] = dict(no_entry=True, no_compute=True, no_output=True,
+                                  **{k: args[k] for k in ("attempt_id", "lease_id", "lease_gen")})
+    return reply
+
+
 def guard_status(args):
     """撤销请求只允许查询和写撤销记录，禁止混入其他操作。"""
     if args.get("drive_action") != "cancel_prepare" and "cancel_attempt_id" not in args:
@@ -2719,7 +2764,7 @@ def _guard_status(args):
     script = _guard_script(args["instance_id"])
     root = Path(script).parent
     if args.get("probe_launch") and _guard_missing(root):
-        return {"guard_missing": True, "instance_id": args["instance_id"], "vm_launch_op_id": args["vm_launch_op_id"]}
+        return _missing_launch(root, args)
     source = Path(script).read_bytes()
     digest = hashlib.sha256(source).hexdigest()
     module = {"__name__": "_labmon_guard", "__file__": script}
@@ -2795,6 +2840,24 @@ def _guard_reply(module, state, args):
     return dict(reply, drive_public_protocol=module.get("PUBLIC_PROTOCOL", 0))
 
 
+def _launch_env(args):
+    env = dict(os.environ)
+    path = args.get("env_path")
+    if path:
+        if args.get("guard"):
+            # 必须先留痕再打开一次性环境。该目录贯穿整次实例生命周期。
+            os.makedirs(os.path.dirname(_guard_script(args["guard"]["instance_id"])), exist_ok=True)
+        try:
+            try:
+                with open(path, encoding="utf-8") as stream:
+                    env.update(json.load(stream))
+            finally:
+                os.unlink(path)
+        except (OSError, ValueError, TypeError):
+            return None
+    return env
+
+
 def launch_detached(args: Dict[str, Any], *, recovery=None) -> Dict[str, Any]:
     """供给端在远端 kernel 里跑的一次启动：脱离 kernel（新会话）拉起命令，立刻返回，不等它跑完。
 
@@ -2814,17 +2877,9 @@ def launch_detached(args: Dict[str, Any], *, recovery=None) -> Dict[str, Any]:
             pipe.write(json.dumps(args).encode())
         info = _read_proc_stat(proc.pid)
         return {"started": True, "pid": proc.pid, "starttime": info[1] if info else None}
-    env = dict(os.environ)
-    path = args.get("env_path")
-    if path:
-        try:
-            try:
-                with open(path, encoding="utf-8") as stream:
-                    env.update(json.load(stream))
-            finally:
-                os.unlink(path)
-        except (OSError, ValueError, TypeError):
-            return {"error": "远端启动环境读取或清理失败"}
+    env = _launch_env(args)
+    if env is None:
+        return {"error": "远端启动环境读取或清理失败"}
     log = os.path.abspath(os.path.expanduser(str(args["log"])))
     client = args.get("client_path")
     argv = [str(x) for x in args.get("argv") or []]

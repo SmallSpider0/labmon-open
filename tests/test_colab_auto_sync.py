@@ -572,6 +572,49 @@ class PoolFlow(PoolFixture, MediumTest):
             self.assertIsNone(CLP.materialize_provider_command(self.pid, probe, t=deadline+provider.LAUNCH_PROBE_GRACE_S))
         self.assertEqual(self.saved_card()["pending_job"]["attempt_id"], job["attempt_id"])
 
+    def test_unstarted_cold_drive_reservation(self):
+        from tests.test_colab_relay import launch_probe_vm
+        self.reserve(hot=False)
+        job, = self.exchange()
+        self.exchange(dict(job, state="ready", cwd_rel="."))
+        cmd, = AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"]
+        pl = cmd["payload"]
+        self.now = self.saved_card()["launch_deadline"] + 1
+        live = dict(name=self.name, endpoint="test", status="ACTIVE", local_busy=False)
+        self.hb.update(sample_id="核对", observed_at=self.now, sessions=[live], reconciled=True, sessions_complete=True)
+        AG.provider_record_heartbeat(self.pid, self.hb, provider_id="p1", t=self.now)
+        # 用输入准备实际写出的空同步元数据。只有工作区输入，不存在训练产出。
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        ckpt = tmp / "leases" / pl["attempt_id"] / "ckpt"
+        ckpt.mkdir(parents=True)
+        DS.write_sync_state(ckpt / DS.SYNC_STATE_FILE, stage="ok", run_id=pl["instance_id"], attempt_id=pl["attempt_id"])
+        args = dict(probe_launch=True, verify_unstarted=True, vm_launch_op_id=cmd["op_id"],
+                    **{k: pl[k] for k in ("instance_id", "lease_id", "lease_gen", "attempt_id")})
+        evidence = launch_probe_vm(tmp)(args)
+        ack = dict(op="launch_worker", op_id=cmd["op_id"], ok=False, error_kind="lost", control_gen=cmd["control_gen"],
+                   launch_retry=0, launch_probe_seq=1, reconciled=True, pool_id=self.pid, session_name=self.name,
+                   endpoint=pl["endpoint"], host_id=pl["host_id"], **evidence)
+        def seed(conn, grab, card):
+            conn.execute("""INSERT INTO colab_public_refs(pool_id,shared_id,resource,job_id,attempt_id,lease_id,lease_gen,last_used_at)
+                VALUES(?,?,?,?,?,?,?,?)""", (self.pid, "demo", "weights/test", pl["job_id"], pl["attempt_id"],
+                                              pl["lease_id"], pl["lease_gen"], self.now))
+        self.transaction(seed)
+        self.transaction(lambda conn, g, c: conn.execute("UPDATE colab_drive_shares SET generation=generation+1"))
+        detail = CLP.handle_provider_ack(self.pid, ack, provider_id="p1", t=self.now)["detail"]
+        self.assertEqual(detail["action"], "held")
+        self.assertTrue(DB.launch_reserved(self.saved_card()))
+        self.transaction(lambda conn, g, c: conn.execute("UPDATE colab_drive_shares SET generation=generation-1"))
+        ack["launch_probe_seq"] += 1
+        detail = CLP.handle_provider_ack(self.pid, ack, provider_id="p1", t=self.now)["detail"]
+        self.assertEqual(detail["action"], "requeued")
+        card = self.saved_card()
+        self.assertEqual((card["state"], card["result_state"]), ("warm_idle", "not_required"))
+        self.assertFalse(any(k in card for k in ("pending_job", "lease_id", "prepared_launch", "drive_stage", "sync_mode")))
+        with DB.colab_read_conn() as conn:
+            self.assertEqual(conn.execute("SELECT active FROM colab_public_refs WHERE attempt_id=?", (pl["attempt_id"],)).fetchone()[0], 0)
+            self.assertIsNotNone(CLP._job_schedulable_in_conn(conn, self.pid, pl["job_id"], now=self.now,
+                                grab=CLP.get_pool(self.pid)["provider_state"]["grab"]))
+
     def test_shrink_after_cold_input_ready(self):
         self.reserve(hot=False)
         job, = self.exchange()

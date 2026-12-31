@@ -22,13 +22,13 @@ def _hold(path, *evidence, manual=False):
     allowed = frozenset((*evidence, "instance_gone"))
     if "cleaned" in allowed:
         allowed |= {"recovery_cancel_release"}
-    forbidden = frozenset({"channel_idle", "cancelled_idle", "running", "reset_retry", "dispatch"}) - allowed
+    forbidden = frozenset({"channel_idle", "cancelled_idle", "launch_unstarted", "running", "reset_retry", "dispatch"}) - allowed
     return HoldRule(allowed, path, forbidden, manual)
 
 
 _CHANNEL = _hold("空卡双端核实，或按原代运行、清理回执结转", "channel_idle", "running", "cleaned")
 _START = _hold("原代确认运行或明确未执行后回排", "running", "unstarted")
-_LAUNCH = _hold("原实例首次同步补交，或确认实例消失", "launch_synced")
+_LAUNCH = _hold("原实例首次同步、核实从未启动或确认实例消失", "launch_synced", "launch_unstarted")
 HOLD_RULES = {
     "agent_offline": _CHANNEL,
     "process_dead": _hold(_CHANNEL.recovery_path, *_CHANNEL.allow_evidence, "reset_retry"),
@@ -85,12 +85,14 @@ def fresh_cancel(p, now):
             and p["cancelled_at"] <= verified <= now < verified + PROOF_TTL)
 
 
-def recovery_candidate(card):
+def recovery_candidate(card, *, event="cleaned"):
     """清理前须满足隔离原因的证据表，清理后只续办尚未确认的交接。"""
     blocked = ("slot_states", "shared_slot", "active_slots", "append_cancel", "cancel_prepare",
                "identity_conflict", "orphan", "missing_count", "stop_delivered", "stop_op_id", "release_kind",
                "manual_stop", "stop_requested", "target_revoked", "revoked", "token_revoked")
-    held = card.get("state") == "reconcile_hold" and allows_evidence(card, "cleaned")
+    held = card.get("state") == "reconcile_hold" and allows_evidence(card, event)
+    if event == "launch_unstarted":
+        return held and not stopping(card, dispatch=False) and not any(card.get(k) for k in blocked)
     handoff = card.get("state") == "warm_idle" and card.get("recovery_keep") and card.get("recovery")
     return (bool(held or handoff)
             and card.get("guard_version") == 1 and not stopping(card, dispatch=False)
@@ -244,6 +246,7 @@ _EDGES = {
     "running": (("start_pending", "busy", "reconcile_hold"), "busy", "本代已确认运行"),
     "recovery_cancel_release": (("reconcile_hold", "warm_idle"), "releasing", "核实原实例后手动释卡"),
     "idle_stop": (("warm_idle", "releasing"), "releasing", "登记空闲停卡"),
+    "launch_unstarted": (("reconcile_hold",), "warm_idle", "确认未启动，解除预约"),
     "prepare_cancelled": (("reconcile_hold",), "warm_idle", "已确认撤销输入准备"),
     "channel_idle": (("reconcile_hold",), "warm_idle", "通道恢复，已核实空闲"),
     "cancelled_idle": (("releasing", "reconcile_hold"), "warm_idle", "已撤销未投递的空闲停卡"),
@@ -273,8 +276,28 @@ def _stop_unverified(card):
                 or not isinstance(card.get("idle_since"), (int, float)))
 
 
+def _unstarted_idle(card, proof):
+    # 只豁免准备阶段的初始 unknown。其余执行、结果和停止证据仍由空卡资格统一拦截。
+    blocked = ("process_started", "remote_pid", "agent_launched", "warm_agent_ready", "guard_version", "guard_state",
+               "recovery_keep", "rescue_owner", "isolated_gen", "guard_reason", "delivery_until", "drive_verified",
+               "prepare_until", "prepared_launch", "prepare_failed", "sync_fail_count", "rescue_until", "rescue_hard_until",
+               "want_stop", "stop_by", "release_pending", "cancel_release", "cancelled_stop_op_id")
+    if not recovery_candidate(card, event="launch_unstarted") or any(card.get(k) for k in blocked):
+        return None
+    stage = "ready" if card.get("sync_mode") == "auto" else None
+    if (proof.get("reservation_verified") is not True or card.get("drive_stage") != stage
+            or card.get("result_state") != "unknown" or card.get("compute_state") is not None):
+        return None
+    return dict(card, state="warm_idle", pending_job=None, job_id=None, attempt_id=None,
+                drive_stage=None, sync_mode=None, require_drive_sync=False, result_state="not_required")
+
+
 def _idle_decision(card, event, proof, now):
     idle = dict(card, state="warm_idle")
+    if event == "launch_unstarted":
+        idle = _unstarted_idle(card, proof)
+        if not idle:
+            return None, "launch_unverified"
     if event == "prepare_cancelled":
         if not proof.get("cancel_verified"):
             return None, "cancel_unverified"
