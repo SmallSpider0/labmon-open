@@ -1844,18 +1844,19 @@ def _pool_waiting(index: _PoolQueueIndex, by_host: _Hosts, ordered_consumers: _R
     return shared_cands, direct_items
 
 
+def active_pool_member(hid: str, st: dict, members: set[str], view: dict, now: float) -> bool:
+    """在线消费者中，正式成员仍可接单。摘要和 worker 状态任一阻断即排除。"""
+    return (hid in members and not view.get("drain") and not view.get("returned")
+            and view.get("online") is not False and not view.get("down") and not view.get("disk_gate")
+            and not _disk_gated(st) and not _has_override(st, "drain", now))
+
+
 def _has_active_pool_member(index: _PoolQueueIndex, hviews: list[dict] | None, now: float | None) -> bool:
     """是否存在至少一台在线、未归还、非 drain 且正在消费本池的正式成员机。"""
     now_ts = float(now) if now is not None else util.now()
-    inactive = {
-        str(hv.get("id") or "")
-        for hv in (hviews or ())
-        if isinstance(hv, dict) and (hv.get("drain") or hv.get("returned"))
-    }
-    return any(
-        hid in index.pool_host_set and hid not in inactive and not _disk_gated(st) and not _has_override(st, "drain", now_ts)
-        for hid, st in index.consumers
-    )
+    views = {hv.get("id"): hv for hv in hviews or () if isinstance(hv, dict)}
+    return any(active_pool_member(hid, st, index.pool_host_set, views.get(hid, {}), now_ts)
+               for hid, st in index.consumers)
 
 
 def _shared_wait_item(index: _PoolQueueIndex, dk: _JobKey, cands: _Rows, plan_shared: _Plan,

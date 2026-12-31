@@ -2507,4 +2507,60 @@ module.exports = function register(ctx) {
     ok(sb.calls === 2 && !!sb.errPlan && sb.errGen === sb.gen,
       `首段返回过期 plan_version 须重拉全量并止损，绝不得无限重拉：${JSON.stringify(sb)}`);
   });
+  ta("timeline", "#2207 共享来源主位、逐机预取与切窗撤销", async () => {
+    const {view, first, tail, me} = J("far_preview.json")[0];
+    const C = accCtx(view, me), pending = [];
+    C.hold = url => new Promise(resolve => pending.push({url, resolve}));
+    run(C, `tlStoreResetPlan(); etagFetch = hold; TLH = {hs: D.hosts, showHost:true}; TL.v = null;
+      const meta = D.occ_meta, a = meta["srv-a"], b = meta["srv-b"], other = meta["srv-c"];
+      const near = D.occ["srv-a"][0], direct = D.occ["srv-e"].find(occIsFar);
+      const pin = () => occNearPinPrefetchH(D.generated, 12);
+      const shared = id => occOf(id).filter(x => x.farSlot === "pool:pool-b");
+      const sum = () => tlFarCountSum(Object.values(occSource()).flat());
+    `);
+    ok(run(C, "pin() === 36"), "已有直投桶仍须预取其他主机的共享桶");
+    ok(run(C, `(() => {
+      const raw = D.occ;
+      TLH.hs = D.hosts.slice(0, 1);
+      D.occ = {"srv-a":[near], "pool:pool-a":[direct]};
+      const loaded = pin();
+      D.occ = {"srv-a":[near,direct]};
+      const missing = pin();
+      delete a.far_slots;
+      const behind = pin();
+      a.far_slots = ["pool:pool-a"];
+      D.occ = raw; TLH.hs = D.hosts;
+      return loaded === 12 && missing === 36 && behind === 12 && tlFarCountSum([{st:"far"},{st:"far",count:0}]) === 0;
+    })()`), "预取须扫描普通 plan 后的桶，缺计数的引用不得补 1");
+    run(C, 'other.far_slots.push("pool:pool-a")');
+    first.occ_meta = tail.occ_meta = run(C, "D.occ_meta");
+    const load = run(C, "loadOverviewOccPlan(36)");
+    pending.shift().resolve({body: first});
+    await load;
+    ok(run(C, `shared("srv-b").every(x => x.farPrimary) && shared("srv-c").every(x => !x.farPrimary)
+      && tlFarCountSum(shared("srv-b")) === 0 && tlFarCountSum(shared("srv-c")) === 0`));
+    const before = run(C, "sum()");
+    ok(run(C, `D.hosts.reverse(); b.far_join = D.generated + 24*3600;
+      shared("srv-c")[0].farPrimary && !shared("srv-b").some(x => x.farSource.t1 <= b.far_join)`),
+      "首位已被近景覆盖时应让仍有区间的主机展示数字");
+    ok(run(C, `b.far_join = D.generated + 20*3600;
+      TL_POOL = "pool-b"; occOf("srv-c").some(x => x.farSlot === "pool:pool-a" && x.farPrimary)`));
+    ok(run(C, `TL_POOL = ""; TLH.hs = D.hosts.filter(h => h.id === "srv-c");
+      shared("srv-c").every(x => x.farPrimary) && sum()`) === before, "筛选重选不能改变全局完成数");
+    run(C, `TLH.hs = D.hosts; TL.cfg.set("tl","week");`);
+    const older = run(C, "loadOverviewOccPlan(84)"), newer = run(C, 'TL.cfg.set("tl","month"); loadOverviewOccPlan(occNeedPlanH())');
+    ok(run(C, 'shared("srv-c").length === 3'), "切窗等待期间不能清空已到分片");
+    ok(pending.length === 2 && pending.every(p => p.url.includes("plan_from_h=36")), JSON.stringify(pending));
+    pending.pop().resolve({body: tail});
+    await newer;
+    pending.pop().resolve({body: {...tail, occ: {}}});
+    ok(!await older && run(C, 'shared("srv-c").length === 4 && occOf("srv-a").some(x => x.t1 === D.occ_plan_end)'));
+    ok(run(C, `D.generated += 60; D.occ_plan_until += 60; shared("srv-c").length === 4`), "同授权换代应保留旧条");
+    const inflight = run(C, "loadOverviewOccPlan(36, {force:true})");
+    ok(run(C, `delete other.far_slots; !shared("srv-c").length && !TIMELINE_STORE.forecast.lastView`), "撤权后禁复用旧引用");
+    pending.pop().resolve({body: first});
+    ok(!await inflight && run(C, '!shared("srv-c").length'), "迟到的分片不能恢复已撤授权");
+    ok(run(C, `tlPresetWindow("week", 0, 24*3600) === TL_WIN.week && tlPresetWindow("month",0,null) === TL_WIN.month
+      && tlPresetWindow("week", 0, 999*3600)[0] === -6 && tlPresetWindow("month", 0, 999*3600)[0] === -6`));
+  });
 };

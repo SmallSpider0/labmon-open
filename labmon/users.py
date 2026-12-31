@@ -80,7 +80,7 @@ from . import util
 from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_allows_user, host_owner, host_shared_users, host_users, is_entry, is_other_private_host, is_personal_host, is_public_standalone, member_owner, norm_host_short, pause_by, pools, remove_pool_member, resolve_person_colors, resolve_pool, sched, set_host_users, share_host, user_hosts
 from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, report_summary, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
-from .worker.pure import _rel_t1, is_abs_path, is_win_relative, norm_path
+from .worker.pure import _num, _rel_t1, consumes, is_abs_path, is_win_relative, norm_path
 from .worker.pure import FAIR_FIELDS, CRASH_PREFIX, DOMAIN, WAIT_STATE_MAP, _fin, pool_backlog, pool_id_of, target_pause_view, clean_eta_hi, clean_eta_reasons, fair_ranks, is_hold, is_pool_id, list_path, other_load, path_key, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 from .worker.queue import qslug  # noqa: F401 — 与 worker 共用队列 slug 唯一实现
 
@@ -3770,6 +3770,53 @@ def _append_far(cleaned, merged, row, hid, own, keep, exclude, people):
     cleaned.append(item)
 
 
+def _occ_history_visible(row, since):
+    t1 = row.get("t1")
+    return since is None or row.get("st") == "run" or t1 is None or (_fin(t1) and t1 >= since)
+
+
+def _occ_pinned(row, index, host_pins, pin_plans):
+    return row["st"] == "plan" and (index in host_pins or (pin_plans and (row.get("p"), row.get("n")) in pin_plans))
+
+
+def _later_end(previous, end):
+    return end if end is not None and (previous is None or end > previous) else previous
+
+
+def occ_window(rows, *, since, plan_from, plan_until, plan_only, meta, host_pins=(), pin_plans=None):
+    """按原始起点分窗。离线预览对已脱敏的条目只做这一步，保留匿名桶的成员归属。"""
+    end = meta.get("plan_end")
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        if row.get("st") not in ("plan", "far"):
+            if not plan_only and _occ_history_visible(row, since):
+                yield row, False
+            continue
+        t0 = _num(row.get("t0"))
+        end = _later_end(end, _num(row.get("t1")))
+        if plan_from is not None and t0 is not None and t0 < plan_from:
+            continue
+        outside = plan_until is not None and t0 is not None and t0 >= plan_until
+        if outside and not _occ_pinned(row, index, host_pins, pin_plans):
+            meta["plan_more"] = True
+            continue
+        yield row, outside
+    meta["plan_end"] = end
+
+
+def _occ_detail(row, keep, exclude):
+    return keep and not (exclude and (not row.get("p") or row["p"] in exclude))
+
+
+def _occ_other_end(row, timing, now):
+    """匿名运行条与远景衔接共用查看者能看到的结束时刻。"""
+    if row.get("st") != "run" or (now is not None and row.get("stale_at")):
+        return row.get("t1")
+    eta = timing.occ(row) if timing else row.get("t1")
+    return max(now, eta) if now is not None and _fin(eta) else eta
+
+
 def clean_occ(occ: dict | None, own_projects, *, now: float | None = None, since: float | None = None, people=None, times=None,
               keep_others: bool | set[str] | frozenset[str] = False, exclude_projs: set[str] | None = None,
               plan_from: float | None = None, plan_until: float | None = None, plan_only: bool = False,
@@ -3791,8 +3838,7 @@ def clean_occ(occ: dict | None, own_projects, *, now: float | None = None, since
     own = set(own_projects or ())
     keep_set = keep_others if isinstance(keep_others, (set, frozenset)) else None
     out: dict = {}
-    plan_more = False
-    plan_end: float | None = None
+    window: dict = {"plan_more": False, "plan_end": None}
     first_page = not plan_only and plan_from is None
     for hid, rows in occ.items():
         if not isinstance(rows, list):
@@ -3803,39 +3849,15 @@ def clean_occ(occ: dict | None, own_projects, *, now: float | None = None, since
             host_pins = _occ_host_plan_pins(rows, plan_until, now=now, pin_plans=pin_plans)
         cleaned = []
         merged = {}
-        for index, r in enumerate(rows):
-            if not isinstance(r, dict):
-                continue
+        for r, is_pinned in occ_window(rows, since=since, plan_from=plan_from, plan_until=plan_until,
+                                       plan_only=plan_only, meta=window, host_pins=host_pins,
+                                       pin_plans=pin_plans if first_page else None):
             st = r.get("st")
             if "est_kind" in r and (st not in ("run", "plan") or r["est_kind"] not in ("rough", "overrun")):
                 r = {k: v for k, v in r.items() if k != "est_kind"}
-            t0 = r.get("t0")
-            t1 = r.get("t1")
-            is_plan = st in ("plan", "far")
-            if plan_only and not is_plan:
-                continue
-            is_pinned = False
-            if is_plan:
-                if isinstance(t1, (int, float)) and _fin(t1):
-                    ft1 = float(t1)
-                    if plan_end is None or ft1 > plan_end:
-                        plan_end = ft1
-                t0_val = float(t0) if isinstance(t0, (int, float)) and _fin(t0) else None
-                if plan_from is not None and t0_val is not None and t0_val < plan_from:
-                    continue
-                if plan_until is not None and t0_val is not None and t0_val >= plan_until:
-                    if st == "plan" and (index in host_pins or (first_page and pin_plans and (r.get("p"), r.get("n")) in pin_plans)):
-                        is_pinned = True
-                    else:
-                        plan_more = True
-                        continue
-            elif since is not None:
-                if st not in ("run", "plan") and t1 is not None:
-                    if not (isinstance(t1, (int, float)) and not isinstance(t1, bool) and math.isfinite(t1) and float(t1) >= since):
-                        continue
             if st == "far":
                 _append_far(cleaned, merged, r, hid, own, keep_this, exclude_projs, people)
-            elif keep_this and not (exclude_projs and (not r.get("p") or r["p"] in exclude_projs)):
+            elif _occ_detail(r, keep_this, exclude_projs):
                 item = dict(r)
                 if is_pinned:
                     item["pinned"] = True
@@ -3846,13 +3868,7 @@ def clean_occ(occ: dict | None, own_projects, *, now: float | None = None, since
                     item["pinned"] = True
                 cleaned.append(item)
             else:
-                timing = (times or {}).get(hid)
-                eta = timing.occ(r) if timing and st == "run" else r.get("t1")
-                if st == "run" and now is not None:
-                    if r.get("stale_at"):
-                        eta = t1
-                    elif isinstance(eta, (int, float)) and _fin(eta):
-                        eta = max(now, eta)
+                eta = _occ_other_end(r, (times or {}).get(hid), now)
                 item = {
                     **({"stale_at": r["stale_at"]} if st == "run" and "stale_at" in r else {}),
                     "person": people.person(r.get("p"), hid) if people else None,
@@ -3875,8 +3891,7 @@ def clean_occ(occ: dict | None, own_projects, *, now: float | None = None, since
         if not plan_only or cleaned:
             out[hid] = cleaned
     if meta is not None:
-        meta["plan_more"] = plan_more
-        meta["plan_end"] = plan_end
+        meta.update(window)
     return out
 
 
@@ -4964,6 +4979,94 @@ def _occ_summaries(snap, selected, hosts, visible, far):
     return summaries
 
 
+def _valid_far(row):
+    if not isinstance(row, dict) or row.get("st") != "far":
+        return False
+    start, end = _num(row.get("t0")), _num(row.get("t1"))
+    return start is not None and end is not None and start < end and (_num(row.get("count")) or 0) > 0
+
+
+def _far_consumer(host, pid, projects):
+    """只在原始桶全有项目名且 worker 明确排除了全部项目时否决。"""
+    st = host.get("status") or {}
+    if PV.offline(host) or host.get("status_error"):
+        return False
+    if (host.get("maintenance") or {}).get("state") not in (None, "idle", "scheduled"):
+        return False
+    if None in projects or (st.get("shared_pools") is None and st.get("shared_pool") is None):
+        return True
+    return any(consumes(st, pid, project) for project in projects)
+
+
+def _far_members(group, cfg, by_id, projects, now):
+    """当前正式成员与快照取交集。发布机无需可见。"""
+    from . import pool as PO
+    members = set(cfg.get("hosts", ()))
+    if "active_hosts" in cfg:
+        members.intersection_update(cfg["active_hosts"])
+    for view in group.get("hosts") or ():
+        hid = view.get("id")
+        host = by_id.get(hid)
+        if not host or not PO.active_pool_member(hid, host.get("status") or {}, members, view, now):
+            continue
+        if _far_consumer(host, group["id"], projects):
+            yield hid
+
+
+def _far_targets(snap, visible, by_id, pools):
+    """池键从授权后的完整占用取，首屏裁剪不影响引用。"""
+    targets: dict[str, set[str]] = {}
+    now = _occ_now(snap)
+    for group in (snap.get("pool") or {}).get("pools") or ():
+        slot = group.get("host_id")
+        if slot not in visible or not is_pool_id(slot):
+            continue
+        projects = {r.get("p") or None for r in visible[slot] if _valid_far(r)}
+        if not projects:
+            continue
+        if not isinstance(pools, dict):
+            pools = _pool_configs()
+        cfg = pools.get(group.get("id"))
+        if not cfg or cfg.get("host_id", slot) != slot:
+            continue
+        for hid in _far_members(group, cfg, by_id, projects, now):
+            targets.setdefault(hid, set()).add(slot)
+    return targets
+
+
+def _far_join(rows, near_end, own, keep, exclude, timing, now):
+    """整机所有卡取最晚近景，保留窗外排期，向上取整避免与小数秒的条尾重叠。"""
+    tail = near_end
+    for row in rows:
+        if not isinstance(row, dict) or row.get("st") not in ("run", "plan"):
+            continue
+        start, end = _num(row.get("t0")), row.get("t1")
+        if row.get("p") not in own and not _occ_detail(row, keep, exclude):
+            end = _occ_other_end(row, timing, now)
+        end = _num(end)
+        if start is not None and end is not None and start < end:
+            tail = _later_end(tail, end)
+    return math.ceil(tail) if tail is not None else None
+
+
+def _project_far(summaries, snap, selected, hosts, visible, pools, own, named, exclude, times):
+    by_id = {h["id"]: h for h in selected if h.get("id") in hosts and not is_entry(h["id"])}
+    targets = _far_targets(snap, visible, by_id, pools)
+    for hid in by_id:
+        rows = visible.get(hid, ())
+        slots = targets.get(hid)
+        if not slots and not any(_valid_far(r) for r in rows):
+            continue
+        summary = summaries.setdefault(hid, {})
+        summary["far_agg"] = True
+        if slots:
+            summary["far_slots"] = sorted(slots)
+        join = _far_join(rows, summary.get("near_end"), own, hid in named, exclude,
+                         (times or {}).get(hid), snap.get("generated"))
+        if join is not None:
+            summary["far_join"] = join
+
+
 def _occ_slots(snap, pools):
     return {p["host_id"] for p in (snap.get("pool") or {}).get("pools") or []
             if is_pool_id(p.get("host_id")) and (pools is None or p.get("id") in pools)}
@@ -4997,7 +5100,9 @@ def _overview_occ(snap, own, hosts, since, *, pools=None, detail=None, exclude=N
         if "jobs_done_ts" in meta:
             meta["jobs_done_ts"] = _known_job_end(visible, own, named, exclude or ())
         far = _far_meta(selected, {h for h in hosts if not is_pool_id(h)} | slots, own, named, exclude or (), meta)
-        if summaries := _occ_summaries(snap, selected, hosts, visible, far):
+        summaries = _occ_summaries(snap, selected, hosts, visible, far)
+        _project_far(summaries, snap, selected, hosts, visible, pools, own, named, exclude, times)
+        if summaries:
             meta["occ_meta"] = summaries
     return cleaned
 

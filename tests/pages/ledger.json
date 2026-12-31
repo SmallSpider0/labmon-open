@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "total": 701,
+  "total": 703,
   "groups": {
     "announcements": {
       "domain": "全站公告横幅与管理抽屉",
@@ -48,7 +48,7 @@
     },
     "home": {
       "domain": "总览时间线模型、复用与单轮 KPI 去重",
-      "count": 4
+      "count": 5
     },
     "host": {
       "domain": "个人主机 CPU 配额、无卡中性态与徽章",
@@ -100,7 +100,7 @@
     },
     "timeline": {
       "domain": "双页时间线缩放、滞回与增量性能",
-      "count": 66
+      "count": 67
     }
   },
   "tests": [
@@ -804,6 +804,11 @@
       "id": "home:637461c729",
       "g": "home",
       "n": "#2169 总览接通 plan.aggregate 后端远景聚合条、物理机远景行、流式分窗与顶部真实总 ETA"
+    },
+    {
+      "id": "home:ff97482cc7",
+      "g": "home",
+      "n": "#2207 预览首屏到远景分片、单轨归并和长窗队尾"
     },
     {
       "id": "host:f5408e5110",
@@ -3621,6 +3626,11 @@
       "id": "timeline:ae74aa6234",
       "g": "timeline",
       "n": "总览时间线 wait 悬停展示上游主机/任务与预计解锁时间，脱敏依赖不泄露，occItemEq 比较 wait"
+    },
+    {
+      "id": "timeline:05f52e3f41",
+      "g": "timeline",
+      "n": "#2207 共享来源主位、逐机预取与切窗撤销"
     }
   ]
 }

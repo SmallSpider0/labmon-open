@@ -1,6 +1,7 @@
 """Issue #1253：总览时间线按视窗流式加载无限条与等待表按需分页加载更多的上游集成单测。"""
 from __future__ import annotations
 
+import errno
 import json
 import time
 import urllib.error
@@ -31,7 +32,20 @@ def _clear_resp_caches() -> None:
             c.clear()
 
 
-def _http_get(base: str, path: str, *, tok: str | None = None, etag: str | None = None) -> tuple[int, dict, bytes]:
+def _board_url(case) -> str | None:
+    """禁止监听回环端口时，改用内存流走同一 Handler 和响应头。"""
+    try:
+        srv = fixtures.board(case)
+    except PermissionError as exc:
+        if exc.errno != errno.EPERM or exc.filename is not None:
+            raise
+        return None
+    return f"http://127.0.0.1:{srv.server_address[1]}"
+
+
+def _http_get(base: str | None, path: str, *, tok: str | None = None, etag: str | None = None) -> tuple[int, dict, bytes]:
+    if base is None:
+        return fixtures.memory_request(path, tok, etag=etag)
     hdrs: dict[str, str] = {}
     if tok:
         hdrs["Authorization"] = f"Bearer {tok}"
@@ -311,8 +325,7 @@ class StreamTimelineAndWaitingHttpTest(MediumTest):
     def test_occ_window_streaming_merge_and_etag(self):
         _, _, tokens = _setup_backlog_cluster(self, n_short=260)
         _clear_resp_caches()
-        srv = fixtures.board(self)
-        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        base = _board_url(self)
         st0, _, b0 = _http_get(base, "/overview.json", tok=tokens["boss"])
         self.assertEqual(st0, 200)
         ov = json.loads(b0)
@@ -352,11 +365,32 @@ class StreamTimelineAndWaitingHttpTest(MediumTest):
         self.assertFalse(full_occ["plan_more"])
         self.assertEqual(sum(1 for rows in full_occ["occ"].values() for r in rows if r.get("st") == "plan"), 264)
 
+    def test_far_windows_preserve_raw_starts_and_host_join(self):
+        _, snap, tokens = _setup_backlog_cluster(self, n_short=4)
+        slot = "pool:a100"
+        buckets = [dict(st="far", t0=NOW + t * H, t1=NOW + (t + 6) * H, p="p-alice", n="", lane=None,
+                        g=[], count=5, pool_plan=True) for t in (10, 12, 24)]
+        snap["occ"][slot].extend(buckets)
+        ST.save_json(ST.overview_snapshot_path(), snap)
+        _clear_resp_caches()
+        base = _board_url(self)
+        parts = []
+        for path in ("/overview.json", "/api/overview/occ.json?plan_only=1&plan_from_h=12&plan_until_h=24",
+                     "/api/overview/occ.json?plan_only=1&plan_from_h=24", "/api/overview/occ.json"):
+            status, _, raw = _http_get(base, path, tok=tokens["alice"])
+            self.assertEqual(status, 200)
+            parts.append(json.loads(raw))
+        full = parts.pop()
+        self.assertEqual(full["occ_meta"]["srv-a"]["far_join"], NOW + 18 * H)
+        for view, expected in zip(parts, buckets, strict=True):
+            self.assertEqual(view["occ_meta"], full["occ_meta"])
+            self.assertEqual([r for r in view["occ"][slot] if r["st"] == "far"], [expected])
+        self.assertEqual([r for r in full["occ"][slot] if r["st"] == "far"], buckets)
+
     def test_pool_queue_pagination_end_to_end_and_filters(self):
         _, _, tokens = _setup_backlog_cluster(self, n_short=260)
         _clear_resp_caches()
-        srv = fixtures.board(self)
-        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        base = _board_url(self)
         ov = json.loads(_http_get(base, "/overview.json", tok=tokens["boss"])[2])
         first_120 = ov["pool"]["pools"][0]["queue"]["items"]
         self.assertEqual(len(first_120), PO.POOL_QUEUE_ITEMS_MAX)
@@ -392,8 +426,7 @@ class StreamTimelineAndWaitingHttpTest(MediumTest):
 
     def test_dual_order_admin_user_isolation_no_cache_bleed(self):
         _, _, tokens = _setup_backlog_cluster(self, n_short=260)
-        srv = fixtures.board(self)
-        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        base = _board_url(self)
 
         for order in (("boss", "alice"), ("alice", "boss")):
             _clear_resp_caches()

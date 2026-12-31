@@ -133,6 +133,44 @@ class ForecastContractTest(LargeTest):
                     counts[row["p"]] += row["count"]
         self.assertEqual(counts, {p: n for p, (_, _, n) in QUEUES.items()})
 
+    def assert_projection(self, frame, hid, source):
+        full = frame["full"]
+        meta = full["occ_meta"][hid]
+        self.assertEqual(meta, frame["view"]["occ_meta"][hid])
+        self.assertEqual(meta["far_slots"], [source])
+        self.assertIs(meta["far_agg"], True)
+        rows = full["occ"].get(hid, [])
+        self.assertFalse(any(r["st"] == "far" and r.get("pool_plan") for r in rows))
+        ends = [r["t1"] for r in rows if r["st"] in ("plan", "run")]
+        if "near_end" in meta:
+            ends.append(meta["near_end"])
+        if ends:
+            self.assertEqual(meta["far_join"], max(ends))
+
+    def test_more_members_keep_single_copy_of_pool_buckets(self):
+        pub = solve(self.source)[0]
+        edge, _ = self.publish(pub)
+        before = self.frame("boss")
+        self.assert_projection(before, "a", "pool:pool-a")
+        path = self.root / "hosts.toml"
+        cfg = path.read_text().replace('hosts=["a"]', 'hosts=["a","c","d","e"]')
+        path.write_text(cfg + "".join(
+            f'[[hosts]]\nid="{h}"\nssh="test@{h}.invalid"\nworker="auto"\nworker_home="/shared/worker"\n'
+            for h in ("c", "d", "e")))
+        self.publish(pub)
+        after = self.frame("boss")
+        self.assert_coverage(after, edge)
+        self.assertEqual(sum(r["count"] for rows in after["full"]["occ"].values() for r in rows if r["st"] == "far"),
+                         sum(b[-1] for b in pub["plan"]["aggregate"]["buckets"]))
+        for hid in ("a", "c", "d", "e"):
+            self.assert_projection(after, hid, "pool:pool-a")
+        self.assert_projection(after, "b", "pool:pool-b")
+        for key in ("pool:pool-a", "pool:pool-b"):
+            self.assertEqual(before["full"]["occ"][key], after["full"]["occ"][key])
+        code, _, body = fixtures.memory_request("/api/overview/occ.json?plan_only=1&plan_from_h=12", self.tokens["boss"])
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["occ_meta"], after["full"]["occ_meta"])
+
     def test_tight_budget(self):
         edge, eta = self.publish(solve(self.source)[0])
         f = self.frame("boss")
@@ -243,5 +281,6 @@ class ForecastContractTest(LargeTest):
             for h in ("a", "b"):
                 with self.subTest(edge=edge, host=h):
                     self.assertEqual(frame["view"]["occ_meta"][h]["near_end"], edge)
+                    self.assert_projection(frame, h, "pool:pool-" + h)
                     self.assert_near(rows[h], jobs, h, edge)
                     self.assert_far(rows["pool:pool-" + h], edge, plan["aggregate"]["projects"])

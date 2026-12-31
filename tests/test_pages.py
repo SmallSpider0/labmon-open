@@ -43,6 +43,25 @@ def _node(args, *, timeout=30, **kwargs):
         )
 
 
+def _far_preview_frames():
+    """让页面桩直接消费离线预览的首屏与两段响应。"""
+    from contextlib import ExitStack
+
+    for role in ("admin", "user"):
+        with ExitStack() as stack:
+            class Scope:
+                addCleanup = staticmethod(stack.callback)
+            site = isolated(Scope(), lan="on") / "site"
+            preview.build(site, "far_agg", preview.accounts(role, kind="far_agg"))
+            full = json.loads((site / "api/overview/occ_full.json").read_text())
+            frame = dict(view=json.loads((site / "overview.json").read_text()),
+                         me=json.loads((site / "me.json").read_text()), full=full,
+                         month=preview._preview_occ(full, dict(days="30")),
+                         first=preview._preview_occ(full, dict(plan_only="1", plan_from_h="12", plan_until_h="36")),
+                         tail=preview._preview_occ(full, dict(plan_only="1", plan_from_h="36")))
+        yield frame
+
+
 class PagesTest(LargeTest):
     """渲染一次，结果按分组分到各测试方法。"""
 
@@ -85,6 +104,7 @@ class PagesTest(LargeTest):
             C.project_revisions(full)
             with open(os.path.join(w, name + "_lite.json"), "w", encoding="utf-8") as f:
                 json.dump(SV.project_lite_projection(full), f, ensure_ascii=False)
+        Path(w, "far_preview.json").write_text(json.dumps(list(_far_preview_frames())), encoding="utf-8")
         r = _node([os.path.join(HERE, "pages", "check_parallel.js"), w], timeout=120)
         if r.returncode != 0:
             raise AssertionError(f"check.js 跑挂了（返回 {r.returncode}）：\n{r.stderr[-3000:]}")

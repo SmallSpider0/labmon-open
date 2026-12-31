@@ -2614,12 +2614,19 @@ function tlFit(now, xs) {
   TL.fw = r.w;
   return {t0: r.t0, t1: r.t1};
 }
+// 总览绘制和分片请求共用。未提供队尾的页面沿用原预设。
+function tlPresetWindow(mode, now, end = null) {
+  const span = mode === "week" ? 168 : mode === "month" ? 720 : 0;
+  if (!span || !Number.isFinite(end) || end <= now + 24 * 3600) return TL_WIN[mode];
+  const future = Math.min(span - 6, Math.max(24, (end - now) / 3600 + span * .02));
+  return [future - span, future];
+}
 function tlRange() {
   const now = TL.cfg.now();
   if (TL.v) return {t0: now + TL.v.a, t1: now + TL.v.b};
   const m = TL.cfg.get("tl", "near"), mode = TL_WIN[m] ? m : "near";
   if (mode === "near") return tlFit(now, TL.cfg.near());
-  if (mode !== "all") { const [b, a] = TL_WIN[mode]; return {t0: now + b * 3600, t1: now + a * 3600}; }
+  if (mode !== "all") { const [b, a] = tlPresetWindow(mode, now, TL.cfg.planEnd?.()); return {t0: now + b * 3600, t1: now + a * 3600}; }
   const [s, e] = TL.cfg.all();
   const t0 = Math.max(now - TL_MAX + 86400, Math.min(now - 1800, s ?? now)), t1 = Math.max(now + 1800, e ?? now), p = (t1 - t0) * .02;
   return {t0: t0 - p, t1: t1 + p};
@@ -3071,7 +3078,7 @@ function tlShow(box, rows, o = {}) {
   }
   const bar = document.getElementById("tlbar");
   if (bar) {
-    const h = (o.pre || "") + tlBar();
+    const h = (o.pre || "") + tlBar() + (o.post || "");
     if (bar._tlh !== h) { morphHtml(bar, h); bar._tlh = h; }
   }
   return seen;
@@ -3810,11 +3817,11 @@ function tlRowLayout(totalN, o) {
   return {n, total: Math.max(1, totalN || 1), cap, over, h, pad, barGap: o.barGap, singleGap: o.singleGap, barGapX: o.barGapX, minLabelW: o.minLabelW, minLabelTh: o.minLabelTh};
 }
 // 同轨像素碰撞聚合（#178、#1614）：按当前缩放把可见条转成像素盒 [xa, xe]，间距小于 minGap 的合并成「+N 个」聚合条（tlMoreBar），缩放放大后自动展开独立任务
-function tlOverflow(items, c, gap = TL_BAR_GAP_X, minGap = gap) {
+function tlOverflow(items, c, gap = TL_BAR_GAP_X, minGap = gap, minWidth = 1.5) {
   const xs = items.map(x => {
     const t0 = tlNum(x?.t0), t1 = tlNum(x?.t1);
     const rng = (t0 != null && t1 != null) ? {t0, t1} : tlTaskRange(x);
-    const xa = c.cl(rng.t0), xe = Math.max(xa + 1.5, c.cl(rng.t1) - gap);
+    const xa = c.cl(rng.t0), xe = Math.max(xa + minWidth, c.cl(rng.t1) - gap);
     return {x, xa, xe};
   }).sort((a, b) => (a.xa - b.xa) || (a.xe - b.xe));
   const cs = [];

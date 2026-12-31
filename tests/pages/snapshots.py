@@ -1525,47 +1525,72 @@ def overview_timeline_trust() -> dict:
     return d
 
 
+def _far_host(hid, pid, cards, *, online=True):
+    label = "共享池 " + pid[-1].upper()
+    gpus = [dict(i=i, uuid=f"GPU-{hid}-{i}", name="演示卡", total=40960, used=0, util=0) for i in range(cards)]
+    st = dict(t=NOW, host=hid, info=dict(gpus=gpus), shared_pools=[pid], running=[], external=[],
+              waiting=[], queues=[], todo=[], overrides=[], plan=dict(t=NOW, lanes=[]))
+    if online:
+        st["plan_meta"] = dict(component_id=pid, planner_host=hid, planner_epoch=1, plan_version="preview-" + pid,
+                               computed_at=NOW, complete=False, stale_reason="partial",
+                               horizon_covered_s=(6 if pid == "pool-c" else 12) * H)
+    return _with_caps(dict(id=hid, label=f"演示节点 {hid[-1].upper()} · {cards} 卡", pool_id=pid, pool_label=label,
+                           worker_up=online, pool_exclusive=True, lease_end=None, done=[], log=[], status=st,
+                           error=None if online else "离线", series=[], busy=gpu_busy(st, [])), pool_label=label)
+
+
+def _far_pool(pid, hosts, rows):
+    from labmon import pool
+    by_id = {h["id"]: h for h in hosts if h["pool_id"] == pid}
+    members = [pool._host_view(hid, {}, by_id, NOW) for hid in by_id]
+    live = [h for h in members if h["online"]]
+    return dict(id=pid, host_id="pool:" + pid, label=next(iter(by_id.values()))["pool_label"],
+                hosts=members, members=["amy", "bob"], exclusive=True, online=len(live), total=len(members),
+                gpus=sum(h["gpus"] for h in live), free_gpus=sum(h["free_gpus"] for h in live),
+                running=0, queued=sum(r["count"] for r in rows), queue=dict(items=[], lists=1),
+                drain_ts=max(r["t1"] for r in rows), drain_prep=False, **pool.pool_gpu_stats(members))
+
+
 def overview_far_agg() -> dict:
-    """#2169：总览接通 plan.aggregate 后端远景聚合条、物理机远景行与顶部真实总 ETA 离线合成预览。"""
+    """单机长尾、多机延迟首桶、直投与池桶重叠。按真实查看者生成首屏摘要。"""
     d = overview()
-    near_end = NOW + 1800
-    eta_a, eta_b = NOW + 30 * H, NOW + 54 * H
-    d["jobs_done_ts"] = eta_b
-    d["occ_plan_end"] = eta_b
-    for p in d.get("projects") or ():
-        if p.get("id") == "proj-a":
-            p["all_done_ts"] = eta_a
-        elif p.get("id") == "proj-b":
-            p["all_done_ts"] = eta_b
-    d["pool"] = {
-        "pools": [{
-            "id": "a100", "host_id": "pool:a100", "label": "A100 池",
-            "online": 2, "total": 2, "gpus": 4, "free_gpus": 0, "running": 3, "queued": 72,
-            "drain_ts": eta_b, "drain_prep": False,
-        }],
+    d["hosts"] = [_far_host("srv-a", "pool-a", 2), _far_host("srv-b", "pool-b", 4),
+                  _far_host("srv-c", "pool-b", 1), _far_host("srv-d", "pool-b", 2, online=False),
+                  _far_host("srv-e", "pool-c", 2)]
+    d["regs"] = []
+    d["projects"][0].update(owner="amy", all_done_ts=NOW + 124 * H)
+    d["projects"][1].update(owner="boss", all_done_ts=NOW + 42 * H)
+    d["sched"]["projects"][1]["person"] = "BOSS"
+
+    def near(hid, card, start, end):
+        return dict(st="plan", p="proj-a", n=f"near-{hid}-{card}", lane="演示车道",
+                    t0=NOW + start * H, t1=NOW + end * H, g=[card])
+
+    def far(start, end, count, project="proj-a", **extra):
+        return dict(st="far", p=project, n="", lane=None, g=[], count=count,
+                    t0=NOW + start * H, t1=NOW + end * H, **extra)
+
+    d["occ"] = {
+        "srv-a": [near("a", 0, 0, 13), near("a", 1, 0, 15)],
+        "srv-b": [near("b", 0, 0, 9), near("b", 1, 13, 20)],
+        "srv-c": [near("c", 0, 0, 11)],
+        "srv-d": [],
+        "srv-e": [near("e", 0, 0, 14), far(6, 12, 3), far(12, 17, 5),
+                  far(18, 24, 9, None, scope="component")],
+        "pool:pool-b": [far(18, 24, 8, pool_plan=True), far(18, 24, 6, "proj-b", pool_plan=True),
+                        far(24, 30, 4, None, pool_plan=True), far(36, 42, 7, "proj-b", pool_plan=True)],
+        "pool:pool-c": [far(6, 12, 2, pool_plan=True), far(12, 18, 7, "proj-b", pool_plan=True),
+                        far(16, 22, 4, pool_plan=True)],
     }
-    if d.get("hosts"):
-        d["hosts"][0]["pool_id"] = "a100"
-        d["hosts"][0]["pool_label"] = "A100 池"
-    d["occ"]["srv-a"] = [
-        {"p": "proj-a", "n": "alpha_run_1", "lane": "车道 1", "t0": NOW - 2 * H, "t1": NOW + 3 * H, "g": [0], "st": "run"},
-        {"p": "proj-b", "n": "beta_near_1", "lane": "车道 2", "t0": NOW + 300, "t1": near_end, "g": [1], "st": "plan"},
-        {"p": "proj-a", "n": "", "lane": None, "t0": near_end, "t1": NOW + 6 * H, "g": [], "st": "far", "count": 9},
-        {"p": None, "n": "他人占用", "lane": None, "t0": NOW + 6 * H, "t1": NOW + 12 * H, "g": [], "st": "far", "count": 14, "other": True, "person": None, "scope": "component"},
-    ]
-    d["occ"]["pool:a100"] = [
-        {"p": "proj-a", "n": "", "lane": None, "t0": near_end, "t1": NOW + 6 * H, "g": [], "st": "far", "count": 12, "pool_plan": True},
-        {"p": "proj-b", "n": "", "lane": None, "t0": near_end, "t1": NOW + 6 * H, "g": [], "st": "far", "count": 8, "pool_plan": True},
-        {"p": "proj-a", "n": "", "lane": None, "t0": NOW + 6 * H, "t1": NOW + 12 * H, "g": [], "st": "far", "count": 15, "pool_plan": True},
-        {"p": "proj-b", "n": "", "lane": None, "t0": NOW + 12 * H, "t1": NOW + 18 * H, "g": [], "st": "far", "count": 18, "pool_plan": True},
-        {"p": "proj-a", "n": "", "lane": None, "t0": NOW + 18 * H, "t1": NOW + 24 * H, "g": [], "st": "far", "count": 11, "pool_plan": True},
-        {"p": "proj-b", "n": "", "lane": None, "t0": NOW + 24 * H, "t1": NOW + 30 * H, "g": [], "st": "far", "count": 16, "pool_plan": True},
-        {"p": "proj-b", "n": "", "lane": None, "t0": NOW + 36 * H, "t1": eta_b, "g": [], "st": "far", "count": 22, "pool_plan": True},
-    ]
-    d["occ_meta"] = {
-        "srv-a": {"plan_t": NOW, "plan_state": "ready", "near_end": near_end, "far_agg": True},
-        "plan_version": "pv-preview-far",
-    }
+    # 单机池走发布摘要的真实裁剪，末桶收在项目 ETA，管理员也能看到完整队尾。
+    from labmon import overview as OV, plan_view as PV
+    buckets = [["proj-a", "pool-a", slot, 12] for slot in range(2, 21)]
+    d["hosts"][0]["status"]["plan"]["aggregate"] = dict(
+        schema=1, step_s=6 * H, buckets=buckets, overflow=0,
+        projects={"proj-a": dict(total=2 + len(buckets) * 12, overflow=0, eta=NOW + 124 * H)})
+    OV._far_occupancy(d["occ"], PV.hosts(d["hosts"]), None)
+    d["pool"] = dict(pools=[_far_pool(pid, d["hosts"], d["occ"]["pool:" + pid])
+                            for pid in ("pool-a", "pool-b", "pool-c")])
     return d
 
 

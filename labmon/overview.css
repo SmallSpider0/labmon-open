@@ -494,6 +494,16 @@ svg.spark { flex: 1; min-width: 0; width: 100%; height: 22px; cursor: crosshair;
 .tl-ctl:empty { display: none; }
 .tl-ctl .seg { margin-left: 0; flex: none; max-width: 100%; }
 .tl-ctl .tl-far-seg button { white-space: nowrap; }
+#tlbar .tl-far-more { margin-left: auto; color: var(--muted); font-size: 12px; white-space: nowrap; }
+#tlbar .tl-far-more:hover, #tlbar .tl-far-more:focus-visible { color: var(--fg); text-decoration: underline; }
+#tlbox .tl-far-link { stroke: var(--muted); stroke-opacity: .55; stroke-dasharray: 3 4; stroke-width: 1.5; pointer-events: none; }
+#tlbox .tl-far-mark { fill: var(--muted); stroke: var(--bg); stroke-width: 1.5; }
+#tlbox .tl-far-block.tl-far-ref .tl-far-bg { fill-opacity: calc(var(--tl-far-fill-op) * .48); stroke-opacity: .5; }
+#tlbox .tl-far-ref .tl-far-hatch { opacity: .55; }
+@media (max-width: 480px) {
+  #tlbar .tl-far-more { min-height: 28px; font-size: 11px; }
+  #tlbox .tl-far-mark { stroke-width: 2; }
+}
 #tlbox .tl-far-line { stroke: var(--muted); stroke-opacity: .56; stroke-width: 1.1; stroke-dasharray: 3 3; pointer-events: none; }
 #tlbox .tl-far-lbl { font-size: 9.5px; font-weight: 550; fill: var(--muted); pointer-events: none; }
 #tlbox .tl-far-block { cursor: default; }
