@@ -40,7 +40,7 @@ from .guard import (
     delivery_expired, enter_result_rescue, freeze_card, hold_expired_result, may_have_started,
     recover_cancelled_stops_in_tx, recover_idle_holds_in_tx, reset_requests_release, result_release_decision, supply_blocked,
 )
-from .provider import _ensure_lease_owner_checked_in_tx, _advance_sample_watermark_in_tx, _sample_fresh_for_destructive
+from .provider import queue_launch_probe, _ensure_lease_owner_checked_in_tx, _advance_sample_watermark_in_tx, _sample_fresh_for_destructive
 
 
 @dataclass(frozen=True)
@@ -581,8 +581,8 @@ def _inspect_launching_in_tx(
         return True
     dl = float(card.get("launch_deadline") or 0)
     if card.get("state") == "launching" and dl and check.now >= dl:
-        return freeze_card(card, "launch_timeout", "启动超时，待核对实例和任务")
-    return changed
+        changed = freeze_card(card, "launch_timeout", "启动超时，待核对实例和任务")
+    return queue_launch_probe(check.pid, check.grab, card, check.now) or changed
 
 
 def _deadline_sample(card, rec, now):

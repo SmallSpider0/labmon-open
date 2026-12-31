@@ -44,10 +44,10 @@ from .colab_vm_guard import PREPARE_CANCEL_PROTOCOL, IDENTITY, RECOVERY_PROTOCOL
 from . import colab_host_guard as HG
 from . import colab_host_win as HW
 from .colab_pool import sharing
-from .colab_pool.provider import launch_action
+from .colab_pool.provider import launch_action, launch_ack_matches, launch_probe_delay, LAUNCH_PROBE_GRACE_S
 from .colab_drive_setup import DriveSetup
 from .colab_pool.model import (
-    COLAB_ACCEL_SPECS, LIVE_SESSION_STATUSES, SINGLE_SHAPE_ACCELS, _sessions_snapshot_trustworthy, adopted_binding,
+    GRAB_LAUNCH_GRACE_S, COLAB_ACCEL_SPECS, LIVE_SESSION_STATUSES, SINGLE_SHAPE_ACCELS, _sessions_snapshot_trustworthy, adopted_binding,
     conflicting_anonymous_sessions,
     idle_session, missing_identity, session_conflict, session_index, session_key, stop_kind, unnamed_session_count, valid_endpoint, web_binding, web_session_key,
 )
@@ -110,6 +110,26 @@ def _has_session_fields(record: Mapping[str, Any]) -> bool:
 
 def _has_adoption(local: Mapping[str, Any], incoming: Mapping[str, Any]) -> bool:
     return local.get("adopted") is True or incoming.get("adopted") is True
+
+
+def _launch_identity(op_id, rec):
+    return dict(op_id=op_id, op="launch_worker", launch_retry=rec.get("launch_retry", 0), launch_probe_seq=0,
+                **{k: rec.get(k) for k in ("pool_id", "session_name", "endpoint", "host_id", "instance_id")})
+
+
+def _bound_launch(pool_id, rec):
+    return (rec.get("op") == "launch_worker" and rec.get("pool_id") == pool_id
+            and valid_endpoint(rec.get("endpoint")) and rec.get("session_name")
+            and rec.get("instance_id") and rec.get("host_id"))
+
+
+def _readonly_launch(pool_id, rec):
+    """已从执行返回且落盘等待复核。正在启动、身份不全的记录仍拦截维护。"""
+    return _bound_launch(pool_id, rec) and rec.get("launch_probe_next_at") is not None
+
+
+def _probe_wait(error, now):
+    return max(0, (CC.kernel_retry(str(error)) or 0) - now)
 
 
 def _inflight_remote_proc(
@@ -623,8 +643,7 @@ class ProviderLocalState:
                         or rec.get("instance_id") != binding["instance_id"] or rec.get("endpoint") != binding["endpoint"]):
                     return
                 self.data["inflight_ops"].pop(op)
-                self._complete_unlocked(op, dict(op_id=op, op="launch_worker", session_name=name, ok=True,
-                                                 instance_id=rec["instance_id"], host_id=rec.get("host_id")), now)
+                self._complete_unlocked(op, dict(_launch_identity(op, rec), ok=True), now)
             elif not _has_session_fields(current):
                 return
             self.data["managed_sessions"][name] = {**current, **binding}
@@ -645,6 +664,14 @@ class ProviderLocalState:
             payload = dict(ack_body)
             payload.pop("_done_at", None)
             self.data["pending_acks"][op_id] = payload
+            if keep_inflight and payload.get("op") == "launch_worker" and payload.get("error_kind") == "probe_error":
+                current = self.data["inflight_ops"].get(op_id)
+                if current and current.get("instance_id") == payload.get("instance_id"):
+                    seq = payload.get("launch_probe_seq", 0)
+                    delay = launch_probe_delay(seq, payload.get("probe_wait_s"))
+                    current.update(launch_probe_seq=seq, launch_probe_next_at=now + delay)
+                    current.setdefault("launch_probe_until", (current.get("started_at") or now)
+                                       + GRAB_LAUNCH_GRACE_S + LAUNCH_PROBE_GRACE_S)
             if (rec and rec["op"] == "new" and not payload.get("ok")
                     and not CC.new_refused(payload.get("error_kind", ""))):
                 # 和待发回执一次落盘，网络确认只清回执，不能丢创建意图。
@@ -766,6 +793,33 @@ class ProviderLocalState:
                 for name, card in before.items() if _has_session_fields(card)
                 and name not in names and card.get("endpoint") not in endpoints}
 
+    def _prune_barriers(self):
+        names, endpoints, pending, probes = set(), set(), set(), {}
+        for field in ("inflight_ops", "pending_creates", "pending_acks"):
+            for oid, rec in self.data[field].items():
+                if field == "inflight_ops" and _readonly_launch(self.pool_id, rec):
+                    probes[oid] = rec
+                    continue
+                pending.add(oid)
+                names.add(rec.get("session_name"))
+                if rec.get("endpoint"):
+                    endpoints.add(rec["endpoint"])
+        return names, endpoints, pending, probes
+
+    def _finish_missing_probe(self, name, card, probes, pending):
+        related = [(oid, rec) for oid, rec in probes.items()
+                   if rec["session_name"] == name or rec["endpoint"] == card.get("endpoint")
+                   or oid == card.get("launch_op_id")]
+        if not related:
+            return True
+        oid, rec = related[0]
+        if (len(related) != 1 or oid in pending or rec["session_name"] != name or rec["endpoint"] != card.get("endpoint")
+                or card.get("instance_id") not in (None, rec["instance_id"]) or card.get("launch_op_id") not in (None, oid)):
+            return False
+        self.data["inflight_ops"].pop(oid)
+        self._complete_unlocked(oid, dict(_launch_identity(oid, rec), ok=False, error_kind="reclaimed"), util.now())
+        return True
+
     def prune_managed_sessions(self, before, body, confirmed):
         """只在同代次第二次缺失且看板明确确认后清理。采样期间更新的记录留到下一轮。"""
         missing = body["missing_sessions"]
@@ -773,13 +827,7 @@ class ProviderLocalState:
             if self.data["control_gen"] != body["control_gen"] or self.data["sample_seq"] != body["sample_seq"]:
                 return
             managed = self.data["managed_sessions"]
-            names, endpoints, pending = set(), set(), set()
-            for field in ("inflight_ops", "pending_creates", "pending_acks"):
-                for op_id, rec in self.data[field].items():
-                    pending.add(op_id)
-                    names.add(rec.get("session_name"))
-                    if rec.get("endpoint"):
-                        endpoints.add(rec["endpoint"])
+            names, endpoints, pending, probes = self._prune_barriers()
             changed = False
             for name, card in before.items():
                 if managed.get(name) != card:
@@ -798,6 +846,8 @@ class ProviderLocalState:
                     continue
                 if (name in names or card.get("endpoint") in endpoints
                         or card.get("origin_op_id") in pending or card.get("launch_op_id") in pending):
+                    continue
+                if not self._finish_missing_probe(name, card, probes, pending):
                     continue
                 del managed[name]
                 changed = True
@@ -1125,12 +1175,16 @@ class ColabHostDaemon:
             with self._work_gate:
                 self._background_jobs -= 1
 
+    def _only_launch_probes(self):
+        return all(_readonly_launch(self.pool_id, rec) for _, rec in self.state.inflight_items())
+
     def _update_idle(self, *, sync_locked: bool = False, allow_unreconciled: bool = False) -> bool:
         return ((self.reconciled or allow_unreconciled) and not self.stop_ev.is_set() and not self.recovery.pending.is_set()
                 and not self._background_jobs and not self._drive_busy.locked() and self._drive_queue.empty()
                 and not (self._offline_check and self._offline_check.is_alive())
                 and not (self._public_thread and self._public_thread.is_alive())
-                and not self.auto_sync.has_pending_work(locked=sync_locked) and not self.state.inflight_items()
+                and not self.auto_sync.has_pending_work(locked=sync_locked)
+                and self._only_launch_probes()
                 and not self.state.pending_ack_items() and not self.state.pending_ack_items(drive=True))
 
     def _update_failed(self, commit: str, stage: str, exc: Exception) -> None:
@@ -2050,20 +2104,9 @@ class ColabHostDaemon:
                 current = self.state.get_inflight(op_id)
                 if not current:
                     continue
-                endpoint = current.get("endpoint") or cards.get(sname, {}).get("endpoint")
-                if sname in by_name and (not endpoint or by_name[sname].get("endpoint") == endpoint):
-                    ack_body, done, keep = self._probe_inflight_launch_worker(op_id, current, sessions=sessions)
-                elif self._verify_reclaimed_via_sessions(sname, endpoint, sessions=sessions):
-                    ack_body = dict(op_id=op_id, op=op, ok=False, reconciled=True, session_name=sname,
-                                    host_id=current.get("host_id"), instance_id=current.get("instance_id"),
-                                    error_kind="reclaimed", error="会话已回收或不存在")
-                    done, keep = True, False
-                else:
-                    ack_body = dict(op_id=op_id, op=op, ok=False, reconciled=True, session_name=sname,
-                                    host_id=current.get("host_id"), instance_id=current.get("instance_id"),
-                                    status="probe_error", error_kind="probe_error", error="会话身份待复核")
-                    done, keep = False, True
-                self._deliver_ack(op_id, ack_body, record_completed=done, keep_inflight=keep)
+                if not self._launch_probe_due(current):
+                    continue
+                ack_body = self._run_launch_probe(op_id, current, sessions=sessions)
                 reconciled_ops.append(ack_body)
             elif op == "stop":
                 if (sname not in by_name and sname not in managed_before
@@ -2399,6 +2442,7 @@ class ColabHostDaemon:
             "op": "launch_worker", "session_name": sname, "host_id": hid, "instance_id": iid, "pool_id": self.pool_id,
             "log": log_path, "started_at": round(self.clock(), 3), "adopted": adopted,
             "launch_retry": payload.get("launch_retry", 0),
+            "launch_probe_until": self.clock() + (deadline - time.monotonic()) + LAUNCH_PROBE_GRACE_S,
             **{k: payload.get(k) for k in ("lease_gen", "attempt_id", "lease_id", "guard_version", "endpoint", "attach_by", "sync_mode")},
         })
         _host_log(f"启动远端统一 Agent：op_id={op_id}")
@@ -2411,6 +2455,7 @@ class ColabHostDaemon:
         except CR.ProbeError as exc:
             return {"op_id": op_id, "op": "launch_worker", "ok": False, "session_name": sname, "host_id": hid,
                     "instance_id": iid, "status": "probe_error", "retryable": exc.before_exec,
+                    "probe_wait_s": _probe_wait(exc, self.clock()),
                     "error": CC.failure_summary(str(exc), "probe_error"), "error_kind": "probe_error"}
         if payload.get("guard_version") and not (started.get("guard_version") == 1 and started.get("guard_pid")):
             started["error"] = "远端看门狗未就绪"
@@ -2870,6 +2915,61 @@ class ColabHostDaemon:
         except Exception:  # noqa: BLE001 — 只回传失败类别
             return {"op_id": op_id, "op": "drive_sync", "ok": False, "session_name": sname, "error": "同步失败，等待交付复核", "error_kind": "other"}
 
+    def _launch_probe_due(self, rec):
+        return rec.get("launch_probe_next_at", 0) <= self.clock() < rec.get("launch_probe_until", float("inf"))
+
+    def _run_launch_probe(self, oid, rec, *, sessions=None):
+        ack, done, keep = self._probe_inflight_launch_worker(oid, rec, sessions=sessions)
+        self._deliver_ack(oid, ack, record_completed=done, keep_inflight=keep)
+        return ack
+
+    def _probe_due_launches(self):
+        """主轮询串行复用同号复核。按最近到期时间缩短长轮询，未送达的回执仍是屏障。"""
+        timeout = self.poll_timeout_s
+        for oid, rec in self.state.inflight_items():
+            if (not _readonly_launch(self.pool_id, rec)
+                    or ACK.blocked(self.state.pending_ack_items(), rec)):
+                continue
+            if self._launch_probe_due(rec):
+                if not self.reconciled or self.stop_ev.is_set():
+                    break
+                self._run_launch_probe(oid, rec)
+                rec = self.state.get_inflight(oid)
+            if rec and rec.get("launch_probe_next_at", 0) < rec["launch_probe_until"] and self.clock() < rec["launch_probe_until"]:
+                timeout = min(timeout, max(1, rec["launch_probe_next_at"] - self.clock()))
+        return timeout
+
+    def _launch_command(self, oid, payload, prev):
+        rec = self.state.get_inflight(oid)
+        if rec:
+            if (payload.get("probe_only") or _readonly_launch(self.pool_id, rec)) and (
+                    not _bound_launch(self.pool_id, rec) or not launch_ack_matches(payload, rec) or not self._launch_probe_due(rec)):
+                return None
+            return self._run_launch_probe(oid, rec)
+        if payload.get("probe_only"):
+            # 已回收的缓存与看板冲突时重读会话，绝不凭旧缓存再确认消失。
+            ack = dict(_launch_identity(oid, payload), ok=False, reconciled=True,
+                       launch_probe_seq=payload.get("launch_probe_seq", 1))
+            if (prev and prev.get("error_kind") == "reclaimed"
+                    and launch_ack_matches(payload, prev)
+                    and self._verify_reclaimed_via_sessions(payload["session_name"], payload.get("endpoint"))):
+                ack.update(error_kind="reclaimed", error="会话已回收或不存在")
+            else:
+                ack.update(status="probe_error", error_kind="probe_error", error="缺少启动记录")
+            self._deliver_ack(oid, ack, record_completed=False)
+            return ack
+        return self._exec_launch_worker(oid, payload)
+
+    @staticmethod
+    def _replay_completed(prev, op, payload):
+        if op != "launch_worker" or prev.get("op") != op:
+            return True
+        if payload.get("probe_only"):
+            return prev.get("error_kind") not in ("reclaimed", "probe_error")
+        # 确认未启动的回执也要去重，只有看板签发的下一轮才能重新执行。
+        return not (launch_action(prev) == "launch_retry" and payload.get("launch_retry") == prev.get("launch_retry", 0) + 1
+                    and all(payload.get(k) == prev.get(k) for k in ("session_name", "instance_id")))
+
     def handle_command(self, cmd: Mapping[str, Any]) -> dict[str, Any]:
         """执行单条受限白名单指令并持久投递结构化 ack（幂等去重 + control_gen 校验 + 白名单校验 + pending_acks 持久化）。"""
         op_id = str(cmd.get("op_id") or "").strip()
@@ -2884,12 +2984,7 @@ class ColabHostDaemon:
             return ack
 
         prev = self.state.completed_result(op_id, include_pending=op == "new")
-        # 确认未启动的回执也要去重，只有看板签发的下一轮才能重新执行。
-        if (prev and op == "launch_worker" and prev.get("op") == op and launch_action(prev) == "launch_retry"
-                and not payload.get("probe_only") and payload.get("launch_retry") == prev.get("launch_retry", 0) + 1
-                and all(payload.get(k) == prev.get(k) for k in ("session_name", "instance_id"))):
-            prev = None
-        if prev is not None:
+        if prev is not None and self._replay_completed(prev, op, payload):
             prev.pop("_done_at", None)
             self._deliver_ack(op_id, prev, record_completed=False)
             return prev
@@ -2944,26 +3039,14 @@ class ColabHostDaemon:
             with CC.session_guard(self.colab_config, payload.get("session_name")):
                 ack = self._exec_new(op_id, payload, gen_int)
         elif op == "launch_worker":
-            # 铁律 4（P1-Q04）：若同 op_id 仍在本地 inflight_ops 中，重投时先走远端 launch_check 探测对账而非盲目二次 launch_detached
-            inflight_rec = self.state.get_inflight(op_id)
-            if inflight_rec is not None:
-                ack, rec_done, keep_inf = self._probe_inflight_launch_worker(op_id, inflight_rec)
-                self._deliver_ack(op_id, ack, record_completed=rec_done, keep_inflight=keep_inf)
+            ack = self._launch_command(op_id, payload, prev)
+            if ack is None:
+                # 复核未到期或启动前身份未核准，等待重投，不写完成回执。
+                return dict(_launch_identity(op_id, payload), ok=False, status="probe_error",
+                            error_kind="probe_error", error="启动前未能复核会话身份")
+            if ack.get("reconciled"):
                 return ack
-            if payload.get("probe_only"):
-                # 即使本机在途记录丢失，只读指令也没有重新启动的权限。
-                ack = dict(op=op, op_id=op_id, ok=False, status="probe_error", error_kind="probe_error",
-                           session_name=payload.get("session_name"), instance_id=payload.get("instance_id"),
-                           error="缺少启动记录")
-            else:
-                ack = self._exec_launch_worker(op_id, payload)
-                if ack is None:
-                    # 启动前复核未通过，保留原指令等待重投，不写回执。
-                    error = "启动前未能复核会话身份"
-                    _host_log(f"launch_worker 暂缓 error_kind=probe_error，{error}")
-                    return dict(op=op, op_id=op_id, ok=False, status="probe_error", error_kind="probe_error",
-                                session_name=payload.get("session_name"), instance_id=payload.get("instance_id"), error=error)
-            ack["launch_retry"] = payload.get("launch_retry", 0)
+            ack.update(_launch_identity(op_id, payload))
         elif op == "stop":
             ack = self._exec_stop(op_id, payload, gen_int)
         elif op == "drive_sync":
@@ -3154,12 +3237,13 @@ class ColabHostDaemon:
         self._flush_pending_acks()
         # P1-2：长轮询领单携带本机最新逻辑采样坐标 (boot_id, sample_seq, observed_at)，供服务端建立供给侧同源因果基线
         cur_sseq = self.state.sample_seq()
-        q_parts = [f"timeout={self.poll_timeout_s:g}", f"boot_id={urllib.parse.quote(self._boot_id, safe='')}", f"sample_seq={cur_sseq}"]
+        poll_timeout = self._probe_due_launches()
+        q_parts = [f"timeout={poll_timeout:g}", f"boot_id={urllib.parse.quote(self._boot_id, safe='')}", f"sample_seq={cur_sseq}"]
         eff_obs_t = max(float(self._last_observed_at or 0.0), float(self.clock() or 0.0))
         if eff_obs_t > 0.0:
             q_parts.append(f"observed_at={eff_obs_t:.6f}")
         path = "/api/colab/provider/poll?" + "&".join(q_parts)
-        min_hop = self.poll_timeout_s + 10.0
+        min_hop = poll_timeout + 10.0
         generation = self.recovery.generation
         pending = self.state.pending_ack_items()
         if ACK.pool_barrier(pending) or not self.reconciled or self.watchdog.due(time.monotonic()):
@@ -3167,7 +3251,7 @@ class ColabHostDaemon:
             return []
         if pending:
             path += "&" + urllib.parse.urlencode({"pending_acks": ",".join(oid for oid, _ in pending[:32] if "," not in oid)})
-        code, data = self.transport.request("GET", path, None, timeout=self.poll_timeout_s + 15.0,
+        code, data = self.transport.request("GET", path, None, timeout=poll_timeout + 15.0,
                                             min_hop_timeout=min_hop, poll_generation=generation)
         if generation != self.recovery.generation or self.stop_ev.is_set():
             return []
@@ -3228,19 +3312,31 @@ class ColabHostDaemon:
             return pid, status["agent_starttime"], dict(rec, **current, remote_starttime=status["agent_starttime"], launch_op_id=op_id)
         return None, None, {}
 
+    def _launch_session_result(self, base, rec, sessions):
+        name = base["session_name"]
+        cards = self._session_cards()
+        endpoint = rec.get("endpoint") or cards.get(name, {}).get("endpoint")
+        remote = (session_index(sessions, cards) or {}).get(name)
+        if remote and (not endpoint or remote.get("endpoint") == endpoint):
+            return None
+        if self._verify_reclaimed_via_sessions(name, endpoint, sessions=sessions):
+            return dict(base, ok=False, error_kind="reclaimed", error="会话已回收或不存在"), True, False
+        return dict(base, ok=False, status="probe_error", error_kind="probe_error", error="会话身份待复核"), False, True
+
     def _probe_inflight_launch_worker(self, op_id: str, rec: Mapping[str, Any], *, sessions=None) -> tuple[dict[str, Any], bool, bool]:
         """对已在本地 inflight_ops 中的 launch_worker 重投执行只读 launch_check 探测，绝不盲目二次启动，也绝不拿 PID 1 冒充 Agent 存活（P1-Q04/Codex R2-P2）。"""
         sname = str(rec.get("session_name") or "").strip()
         hid = str(rec.get("host_id") or "")
         iid = str(rec.get("instance_id") or "")
         loc = self.state.managed_sessions(identities_only=True).get(sname) or {}
-        base = dict(op_id=op_id, op="launch_worker", reconciled=True, session_name=sname, host_id=hid,
-                    instance_id=iid, launch_retry=rec.get("launch_retry", 0))
+        base = dict(_launch_identity(op_id, rec), reconciled=True, launch_probe_seq=rec.get("launch_probe_seq", 0) + 1)
 
         def uncertain(reason):
             return dict(base, ok=False, status="probe_error", error_kind="probe_error",
-                        error=CC.failure_summary(reason, "probe_error")), False, True
+                        probe_wait_s=_probe_wait(reason, self.clock()), error=CC.failure_summary(reason, "probe_error")), False, True
 
+        if sessions is not None and (result := self._launch_session_result(base, rec, sessions)):
+            return result
         lost = dict(base, ok=False, error_kind="lost", error="远端未发现启动进程", retryable=True)
         try:
             valid_pid, eff_st, recovered = self._recover_launch(op_id, sname, loc, rec, sessions=sessions)

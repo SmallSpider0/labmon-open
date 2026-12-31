@@ -18,7 +18,7 @@ from .guard import (
 )
 from .attempts import confirm_instance_stopped, current_release_permit_in_conn, _prefetch_board_deps_for_pool
 from .model import (
-    GRAB_TERMINAL, rollback_instance, manual_stop_conflict, session_changes_blocked, session_conflict, stop_kind,
+    valid_endpoint, _queue_outbox_in_tx, GRAB_TERMINAL, rollback_instance, manual_stop_conflict, session_changes_blocked, session_conflict, stop_kind,
     _grab_already_delivered, _withdraw_unclaimed, _session_matches_targets, card_slots, slot_items, GRAB_LAUNCH_FAIL_TRIP, _has_provider_baseline, _json_loads_dict, _mapping_or_empty, _mem_watermark,
     _merge_provider_baseline, _norm_colab_grab, _notify_colab_grab, _persisted_provider_watermark,
     _advance_watermark, _provider_row, _provider_sample_baseline, _same_sample_stream, _save_grab_in_tx,
@@ -471,6 +471,44 @@ def _provider_admitted(conn, pid, now, ps, user, defer, *, card=None):
 
 LAUNCH_RETRY_LIMIT = 2
 LAUNCH_BACKOFF_S = 5
+LAUNCH_PROBE_GRACE_S = 900
+_LAUNCH_PROBE_DELAYS = (LAUNCH_BACKOFF_S, 15, 30, 60, 120)
+
+
+def launch_probe_delay(count, cooldown=0):
+    """两端各用本机时钟，只传冷却剩余秒数。"""
+    delay = _LAUNCH_PROBE_DELAYS[min(count, len(_LAUNCH_PROBE_DELAYS) - 1)]
+    return max(delay, cooldown) if type(cooldown) in (int, float) else delay
+
+
+def launch_probe_allowed(card, now):
+    deadline = card.get("launch_deadline")
+    return bool(deadline and now < deadline + LAUNCH_PROBE_GRACE_S and DB.launch_reserved(card)
+                and card.get("launch_op_id") and card.get("launch_claimed") == card["launch_op_id"]
+                and card.get("hold_from") in (None, "launch_timeout", "launch_failed")
+                and not card.get("identity_conflict") and not card.get("process_started")
+                and valid_endpoint(card.get("endpoint")) and card.get("instance_id") and card.get("host_id")
+                and card.get("launch_probe_code") not in ("lost", "before_exec"))
+
+
+def _launch_probe_payload(pid, card):
+    payload = {k: card.get(k) for k in ("session_name", "endpoint", "host_id", "instance_id",
+                                       "lease_id", "lease_gen", "attempt_id", "adopted")}
+    return dict(payload, pool_id=pid, probe_only=True, attach_by=card.get("attach_by", "name"),
+                guard_version=1, launch_retry=card.get("launch_retry", 0),
+                launch_probe_seq=card.get("launch_probe_seq", 0) + 1)
+
+
+def queue_launch_probe(pid, grab, card, now):
+    """补回遗失的同号复核。未收到新证据时只低频补单，不推进探测次数。"""
+    due = card.get("launch_probe_next_at", card.get("launch_deadline"))
+    if not due or now < due or not launch_probe_allowed(card, now):
+        return False
+    grab["control_gen"] += 1
+    _queue_outbox_in_tx(grab, "launch_worker", _launch_probe_payload(pid, card), card["launch_op_id"], now)
+    retry = now + _LAUNCH_PROBE_DELAYS[-1]
+    card["launch_probe_next_at"] = retry if launch_probe_allowed(card, retry) else None
+    return True
 
 
 def launch_action(body):
@@ -483,21 +521,32 @@ def launch_action(body):
     return "probe_retry" if body.get("error_kind") == "probe_error" else None
 
 
-def launch_followup(cmd, body, now):
+def launch_ack_matches(payload, body):
+    keys = ("session_name", "instance_id", "endpoint", "host_id", "pool_id")
+    return (body.get("launch_retry", 0) == payload.get("launch_retry", 0)
+            and all(not body.get(k) or body[k] == payload.get(k) for k in keys))
+
+
+def launch_followup(cmd, body, now, decision=None):
     """原编号留在持久发件箱。旧轮次回执不撤单、不消耗重试次数。"""
     payload = cmd["payload"]
     count = payload.get("launch_retry", 0)
-    if (any(body.get(k) and body[k] != payload.get(k) for k in ("session_name", "instance_id"))
-            or body.get("launch_retry", 0) != count):
+    if decision is None:
+        decision = dict(action=launch_action(body))
+    if not launch_ack_matches(payload, body) or decision.get("ignored"):
         return cmd
-    action = launch_action(body)
-    if not action:
+    action = decision.get("action")
+    if action not in ("probe_retry", "launch_retry"):
         return None
     retry = action == "launch_retry"
     if retry and not all(body.get(k) for k in ("session_name", "instance_id")):
         return cmd
-    updated = dict(cmd, retry_at=now + LAUNCH_BACKOFF_S,
-                   payload=dict(payload, probe_only=not retry, launch_retry=count + int(retry)))
+    seq = decision.get("launch_probe_seq", 0) + 1
+    if not retry and payload.get("launch_probe_seq", 0) >= seq:
+        return cmd
+    updated = dict(cmd, retry_at=decision.get("retry_at", now + LAUNCH_BACKOFF_S),
+                   payload=dict(payload, probe_only=not retry, launch_retry=count + int(retry),
+                                launch_probe_seq=0 if retry else seq))
     updated.pop("picked_at", None)
     return updated
 
@@ -512,6 +561,28 @@ def _command_matches_card(card, payload):
         card.get(k) and card[k] == payload.get(k) for k in ("endpoint", "instance_id", "host_id"))
 
 
+def _launch_open(card, payload, now):
+    return (card.get("state") == "launching" and now < (card.get("launch_deadline") or 0)
+            and not card.get("process_started") and not card.get("launch_probe_next_at")
+            and payload.get("launch_retry", 0) == card.get("launch_retry", payload.get("launch_retry", 0)))
+
+
+def _materialize_launch(card, pid, oid, payload, now):
+    """复核只返回原身份，不经过注册、签发或启动预算分支。"""
+    if not card or not oid or card.get("launch_op_id") != oid or not LS.primary():
+        return False
+    if payload.get("probe_only") or not _launch_open(card, payload, now):
+        if (not launch_probe_allowed(card, now) or payload.get("pool_id") != pid
+                or payload.get("launch_retry", 0) != card.get("launch_retry", 0)
+                or any(payload.get(k) != card[k] for k in ("endpoint", "host_id", "instance_id"))):
+            return False
+        payload.clear()
+        payload.update(_launch_probe_payload(pid, card))
+        return True
+    payload["launch_budget_s"] = card["launch_deadline"] - now
+    return True
+
+
 def _launch_admitted(pid, oid, sname, payload, now, defer, *, claim=False):
     """冷启签发前与返回前复核预约，未执行的禁用实例冻结复核。"""
     event = None
@@ -521,7 +592,7 @@ def _launch_admitted(pid, oid, sname, payload, now, defer, *, claim=False):
             return False
         ps, grab = _pool_grab(pool)
         card = grab["warm_cards"].get(sname)
-        if (not card or grab["lease_frozen"] or card.get("state") != "launching"
+        if (not card or grab["lease_frozen"] or not _launch_open(card, payload, now)
                 or card.get("launch_op_id") != oid or card.get("instance_id") != payload.get("instance_id")
                 or not _command_matches_card(card, payload) or not is_pool_owned_session(sname, grab, pool_id=pid)):
             return False
@@ -545,7 +616,8 @@ def _launch_admitted(pid, oid, sname, payload, now, defer, *, claim=False):
             payload["idle_release_s"] = pool[8]
             if claim:
                 card.pop("prev_instance_id", None)
-                card["launch_claimed"] = oid
+                card.pop("launch_probe_code", None)
+                card.update(launch_claimed=oid, launch_retry=payload.get("launch_retry", 0))
                 _save_grab_in_tx(conn, pid, ps, grab, now)
             return True
     if event:
@@ -677,18 +749,10 @@ def materialize_provider_command(
     # op == "launch_worker"：仅在对应热卡仍处于 launching 且 op_id 精确匹配时才在内存签发临时 agent_token 并绑定 expected_launch_op_id（铁律 2 / P0-Q04）
     hid = str(payload.get("host_id") or "").strip()
     iid = str(payload.get("instance_id") or "").strip()
-    if not (isinstance(card, Mapping) and card.get("state") == "launching" and str(card.get("launch_op_id") or "") == oid):
-        return None
-    if not is_pool_owned_session(sname, grab, pool_id=pid) or (iid and str(card.get("instance_id") or "") != iid):
-        return None
-
-    deadline = float(card.get("launch_deadline") or 0)
-    if deadline and now >= deadline:
+    if not is_pool_owned_session(sname, grab, pool_id=pid) or not _materialize_launch(card, pid, oid, payload, now):
         return None
     if payload.get("probe_only"):
         return out
-    if deadline:
-        payload["launch_budget_s"] = deadline - now
     if not _launch_admitted(pid, oid, sname, payload, now, defer_frozen):
         return None
     if card.get("sync_mode") == "auto" and not _can_start_prepared(pid, card):

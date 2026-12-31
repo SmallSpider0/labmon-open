@@ -3251,6 +3251,7 @@ def provider_ack(
     provider_id: str,
     t: float | None = None,
     check_only: bool = False,
+    launch_decision: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """接收供给侧对白名单指令的结构化执行回执：确认后从持久化 outbox 移除并唤醒等待方（P1-04）。"""
     LS.need("接收 Colab 供给侧指令回执")
@@ -3266,6 +3267,7 @@ def provider_ack(
     now = util.now() if t is None else float(t)
     ch = _provider_chan(pid)
     matched = False
+    launch_context = {}
     with ch.cond:
         _provider_load_outbox_locked(ch, pid)
         if op_id in ch.outbox:
@@ -3280,9 +3282,11 @@ def provider_ack(
                 if op != "drive_sync" or any(body.get(k) != v for k, v in expect.items()):
                     raise U.Denied(409, "交付回执身份不匹配")
             next_outbox = {k: v for k, v in ch.outbox.items() if k != op_id}
-            if op == "launch_worker" and not body.get("ok") and body.get("error_kind") in ("probe_error", "lost"):
+            if op == "launch_worker":
                 from .colab_pool.provider import launch_followup
-                followup = launch_followup(cmd, body, now)
+                # 巡检补回的纯身份指令没有首单执行参数，不能升级为启动。
+                launch_context = {"can_retry_launch": bool(cmd["payload"].get("project"))}
+                followup = launch_followup(cmd, body, now, launch_decision or {})
                 if followup is cmd:
                     return dict(ok=True, pool_id=pid, op_id=op_id, provider_id=provider_id, matched=False,
                                 ignored=True, server_t=round(now, 3))
@@ -3304,6 +3308,7 @@ def provider_ack(
         "op_id": op_id,
         "provider_id": provider_id,
         "matched": matched,
+        **(launch_context if check_only else {}),
         "server_t": round(now, 3),
     }
 
