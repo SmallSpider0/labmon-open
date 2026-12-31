@@ -81,6 +81,16 @@ class _Placement(_PoolState):
 
     _try_fit = _W.try_fit
 
+    def _policy_hosts(self, x, scope):
+        # 只缓存本遍、该行在各机的静态准入。试跑占座和移池仍由每次选窗重判。
+        memo = x.get("_limits")
+        if memo is None:
+            return [h for h in scope if not _P.job_block(self.H[h].S["pol"], x)]
+        for h in scope:
+            if h not in memo:
+                memo[h] = not _P.job_block(self.H[h].S["pol"], x)
+        return [h for h in scope if memo[h]]
+
     def _fit(self, s, x, t, k, end=None, barriers=None, res_hosts=None, bar_hits=None, bar_own=None, dyn_cands=None, yielded=None, pref=None, scope=None, proof=None):
         """x 此刻在哪台、哪几张卡放得下（经 _RoomHost.place 问准入核心 place，带单点屏障回填与纯 CPU 动态让核校验，#921）。"""
         if self.work is not None:
@@ -93,7 +103,7 @@ class _Placement(_PoolState):
         if not scope:
             return None
         if self.has_limits:
-            scope = [h for h in scope if not _P.job_block(H[h].S["pol"], x)]
+            scope = self._policy_hosts(x, scope)
             if not scope:
                 return None
         joint = s["host_pref"] and not x.get("hold")
@@ -300,6 +310,7 @@ class _Placement(_PoolState):
 
     def _pick_barrier(self, x, t, sk_i, res_hosts, bk, barriers, best):
         """每台主机至多承接最高优先级屏障。"""
+        # 即使本轮已有屏障，也要登记前瞻结果。后续回填会沿用此次选举的预约点。
         cands_h = self._reservation_times(x, t, sk_i, res_hosts)
         if best["s"]["host_pref"]:
             cands_h = _S.reservation_hosts(cands_h, x["project"], self._host_policy)

@@ -194,10 +194,19 @@ def _util_gate_mode(r, jobs):
     if (r.get("par") or 1) <= 1:
         return False
     lk = r.get("lane") or r.get("key")
-    n = sum(1 for y in jobs if not y.get("hold") and not y.get("vrel") and (y.get("lane") or y.get("key")) == lk and y.get("gpus"))
+    return _lane_gate(jobs, lk, r.get("par_lvl") or 0)
+
+
+def _lane_gate(jobs, lk, level):
+    n = 0
+    for y in jobs:
+        if (y.get("lane") or y.get("key")) == lk and y.get("gpus") and not y.get("hold") and not y.get("vrel"):
+            n += 1
+            if n >= level:
+                return True
     if n <= 0:
         return False
-    return "prefer" if n < (r.get("par_lvl") or 0) else True
+    return "prefer"
 
 
 def _iint(v):

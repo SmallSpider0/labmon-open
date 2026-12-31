@@ -4,6 +4,7 @@
 消除“worker 不 import 本包，各一份、口径相同”的重复实现。
 """
 import datetime
+from functools import lru_cache
 import hashlib
 import heapq
 import json
@@ -1396,6 +1397,7 @@ def rewrite_queue_env(base_env, state_dir, logs_dir):
     return "\n".join(lines) + "\n", st, lg
 
 
+@lru_cache(maxsize=4096)
 def is_hold(name):
     """占位任务认定：名字里按词认 hold / pause——开头、结尾，或被 _ . - 或数字隔开。"""
     return bool(HOLD_RE.search(name or ""))
@@ -1704,8 +1706,13 @@ def allocated_cards(j, all_cards):
     return (all_cards or cards) if j.get("excl") == "host" else cards
 
 
-def _split_card(rows, full, live):
+def _split_card(rows, full, live, rates_only=False):
     """逐卡先给未知任务分剩余算力，再按主资源权重分摊。"""
+    active = sum(eligible for *_, eligible in rows) if full else 0
+    if rates_only:
+        for key, _, _, _, eligible in rows:
+            yield key, 0.0, _card_rate(active, eligible)
+        return
     shared = sum(not exclusive for _, _, _, exclusive, _ in rows)
     residual = 0.0
     if full:
@@ -1714,20 +1721,41 @@ def _split_card(rows, full, live):
             cap = min(100.0, max(0.0, float(live))) if _fin(live) else 100.0
             known = sum(u or 0.0 for _, _, u, _, _ in rows)
             residual = max(0.0, cap - known) / unknown
-    active = sum(eligible for *_, eligible in rows) if full else 0
     weights, total = [], 0.0
     for key, vram, util, exclusive, eligible in rows:
         w = 1.0 if exclusive else max(vram, (util or residual) / 100.0)
         if not w:
             w = 1.0 / shared
-        weights.append((key, w, 1.0 / active if eligible and active >= 2 else 1.0))
+        weights.append((key, w, _card_rate(active, eligible)))
         total += w
     scale = total if full or shared < len(rows) else max(1.0, total)
     for key, w, rate in weights:
         yield key, w / scale, rate
 
 
-def gpu_accounting(jobs, gpus, *, full=None, live_util=None, compensate=True):
+def _card_rate(active, eligible):
+    return 1.0 / active if eligible and active >= 2 else 1.0
+
+
+def _vram_estimate(j, u, vb):
+    est = ((j.get("est") or {}).get("vram") or 0) * 1024
+    cards = j.get("gpus")
+    if not vb and cards and est <= 0:
+        return (u.get("vram") or 0) / len(cards)
+    return est
+
+
+def _vram_share(totals, card, est, vb):
+    total = totals.get(card, 0)
+    mb = est if est > 0 else vb.get(card, 0)
+    return mb / total if mb > 0 and total > 0 else 0.0
+
+
+def _can_compensate(j, u, vb, card, totals, exclusive):
+    return card in totals and not exclusive and j.get("ngpu") != 0 and u.get("vram") != 0 and (not vb or vb.get(card, 0) > 0)
+
+
+def gpu_accounting(jobs, gpus, *, full=None, live_util=None, compensate=True, rates_only=False):
     """以任务对象 id 为键，逐卡分摊后合计。估值用 GiB，实测与卡容量用 MiB。"""
     totals, saturated = {}, set(full or ())
     for g in gpus:
@@ -1737,27 +1765,25 @@ def gpu_accounting(jobs, gpus, *, full=None, live_util=None, compensate=True):
     by_card, out, rates = {}, {}, {}
     for j in jobs:
         key, u = id(j), j.get("use") or {}
-        out[key], rates[key] = 0.0, []
+        rates[key] = []
+        if not rates_only:
+            out[key] = 0.0
         allocated = allocated_cards(j, totals)
         if not allocated:
             continue
-        cards = j.get("gpus") or ()
-        est = ((j.get("est") or {}).get("vram") or 0) * 1024
         vb = u.get("vram_by") or {}
-        if not vb and cards and est <= 0:
-            est = (u.get("vram") or 0) / len(cards)
+        est = 0 if rates_only else _vram_estimate(j, u, vb)
         exclusive = j.get("excl") in ("gpu", "host")
-        util = None if exclusive else job_util(j)
+        util = None if exclusive or rates_only else job_util(j)
         for card in allocated:
-            total = totals.get(card, 0)
-            mb = est if est > 0 else vb.get(card, 0)
-            share = mb / total if mb > 0 and total > 0 else 0.0
+            share = 0.0 if rates_only else _vram_share(totals, card, est, vb)
             # 有实测空跑证据时不参与补偿，公平份额仍沿用原权重。
-            eligible = card in totals and not exclusive and j.get("ngpu") != 0 and u.get("vram") != 0 and (not vb or vb.get(card, 0) > 0)
+            eligible = _can_compensate(j, u, vb, card, totals, exclusive)
             by_card.setdefault(card, []).append((key, share, util, exclusive, eligible))
     for card, rows in by_card.items():
-        for key, share, rate in _split_card(rows, card in saturated, (live_util or {}).get(card)):
-            out[key] += share
+        for key, share, rate in _split_card(rows, card in saturated, (live_util or {}).get(card), rates_only):
+            if not rates_only:
+                out[key] += share
             rates[key].append(rate if compensate else 1.0)
     return out, {k: max(0.5, sum(v) / len(v)) if v else 1.0 for k, v in rates.items()}
 
@@ -3201,12 +3227,17 @@ def fair_person(own, project):
     return project[1:] if isinstance(project, str) and project.startswith("@") else own.get(project)
 
 
-def person_use(pol, use):
+def person_use(pol, use, people=None):
     """各人员键（pol["own"]）名下几个项目的用量之和 {人员键: 卡·时}；没写人员键的项目合在键 None 下。
     worker 放行顺序（fair_key）、算力池（pool.py）与看板调度卡（overview.sched_view）共用。"""
     own, out = pol.get("own") or {}, {}
     for q, v in use.items():
-        pk = fair_person(own, q)
+        if people is None:
+            pk = fair_person(own, q)
+        else:
+            if q not in people:
+                people[q] = fair_person(own, q)
+            pk = people[q]
         out[pk] = out.get(pk, 0.0) + v
     return out
 
@@ -4335,6 +4366,8 @@ def base_name(name):
     return re.sub(r"([_-](s|seed|rep)\d+)+$", "", name)
 
 
+# reset-hist 用 inspect.getsource 抽取函数，缓存包装留在模块内。
+base_name = lru_cache(maxsize=4096)(base_name)
 HIST_RESET_KEEP_S = 90 * 86400
 
 

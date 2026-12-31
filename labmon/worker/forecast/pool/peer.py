@@ -244,12 +244,17 @@ class _PoolLedger:
         self.sim_uacc = _S.DecayAcc(pol["hl"], now)
         self.sim_cacc = _S.DecayAcc(pol["hl"], now) if cuse is not None else None
         self.pwait = set(peer_wait or ())
-        self.prev_contended = False
+        self.prev_contended = self.single = False
+        self.running_contended = None
+        self.people = {}
+        self.used_at = None
+        self.live_at = self.current = None
         self.active_peer, self.active_sim = [], []
         for row in peer_runs or ():
             self.add_run(row)
 
     def add_run(self, row, *, future=False):
+        self.live_at = self.used_at = self.running_contended = None
         if not (isinstance(row, (list, tuple)) and len(row) >= 4 and row[0]):
             return
         if future:
@@ -273,23 +278,35 @@ class _PoolLedger:
         # PS 调速时通过任务引用原地修正结束时间。
         job["_asim"] = [project, cards, start, end]
         self.active_sim.append(job["_asim"])
+        self.live_at = self.used_at = self.running_contended = None
 
     def advance(self, pt, t, contended):
+        self.live_at = self.used_at = self.running_contended = None
+        charge = self.sim_cacc if contended else None
         for rows in (self.active_sim, self.active_peer):
+            if not rows:
+                continue
+            if charge is not None and t > pt:
+                charge.interval(rows, pt, t)
             keep = []
             for row in rows:
-                p, n, a, b = row[:4]
-                end = min(t, b) if b is not None else t
-                if contended and self.sim_cacc is not None and end > max(pt, a):
-                    self.sim_cacc.add(p, n, max(pt, a), end, t)
+                b = row[3]
                 if b is not None and b <= t:
-                    self.sim_uacc.add(p, n, a, b, t)
+                    self.sim_uacc.add(row[0], row[1], row[2], b, t)
                 else:
                     keep.append(row)
             rows[:] = keep
 
     def _live(self, t, active=True):
-        return [r for rs in (self.active_sim, self.active_peer) for r in rs if r[2] <= t and (not active or r[3] is None or r[3] > t)]
+        if self.live_at != t:
+            self.started = [r for rs in (self.active_sim, self.active_peer) for r in rs if r[2] <= t]
+            self.live_at = t
+            self.current = None
+        if not active:
+            return self.started
+        if self.current is None:
+            self.current = [r for r in self.started if r[3] is None or r[3] > t]
+        return self.current
 
     def _cur_active_runs(self, cur_t):
         return [(r[0], r[1]) for r in self._live(cur_t)]
@@ -297,12 +314,20 @@ class _PoolLedger:
     def _is_contended_at(self, cur_t, cur_cands):
         if "external_contended" in self.pol:
             return self.pol["external_contended"]
+        if self.single:
+            return False
+        if self.running_contended is None or self.running_contended[0] != cur_t:
+            active = self._live(cur_t)
+            busy = _S.contended_from(self.pol, active, charged_runs=True, people_cache=self.people)
+            self.running_contended = cur_t, busy, active
+        if self.running_contended[1]:
+            return True
         pool = self.pol.get("pool")
         wp = _S.wait_gpu_projs(c for c in cur_cands if not c["s"]["L"].get("joint")
                               or (pool and c["s"]["L"].get("wait_pools", {}).get(c["name"]) == pool))
         if cur_t <= self.now + 1e-6 and self.pwait:
             wp |= self.pwait
-        return _S.contended_from(self.pol, self._cur_active_runs(cur_t), wp, now=cur_t, charged_runs=True)
+        return bool(wp) and _S.contended_from(self.pol, self.running_contended[2], wp, charged_runs=True, people_cache=self.people)
 
     def _charge_contended(self, t, cu):
         out = dict(cu)
@@ -314,12 +339,22 @@ class _PoolLedger:
     def _compute_share(self, t, cands):
         pol = self.pol
         d_fac = 0.5 ** ((t - self.now) / pol["hl"])
+        u = self._usage(t, pol, d_fac)
+        return self._competition(t, cands, pol, d_fac, u)
+
+    def _usage(self, t, pol, d_fac):
+        if self.used_at == t:
+            return self.used.copy()
         u = {p: v * d_fac for p, v in self.use0.items()}
         for p, v in self.sim_uacc.value(t).items():
             u[p] = u.get(p, 0.0) + v
         started = self._live(t, False)
         if started:
             u = _S.usage(started, t, pol["hl"], base=u, default_min=_C.DEFAULT_CHARGE_MIN)
+        self.used_at, self.used = t, u.copy()
+        return u
+
+    def _competition(self, t, cands, pol, d_fac, u):
         cur_contended = self._is_contended_at(t, cands)
         if self.cuse0 is not None and self.sim_cacc is not None:
             cu = {p: v * d_fac for p, v in self.cuse0.items()}
@@ -387,6 +422,8 @@ class _PoolState:
         self.wake_book = _W.WakeBook(self) if _W.FORECAST_WAKE_INDEX and self.exact else None
         self.deps.timeline.work = self.work
         self._bind_own_runs()
+        self._check_owners()
+        self.by_pool = sorted(self.books.values(), key=lambda b: b.pol.get("pool") or "")
         # 先绑定在跑任务，再按车道逐机恢复候选资格，单机暂停不能拖慢同池其他主机。
         self.resume = []
         if any(v and v.get("target_pause") for v in views.values()):
@@ -403,6 +440,11 @@ class _PoolState:
             self.windows, self.wake, self.fair = {}, {now: self.st}, {}
             for n, s in enumerate(sorted(self.st, key=lambda lane: str(lane["L"]["key"]))):
                 s["order"] = n
+
+    def _check_owners(self):
+        for book in self.books.values():
+            projects = book.pwait.union((s["L"]["project"] for s in self.st), (r[0] for r in book.active_peer))
+            book.single = len({_P.fair_person(book.pol.get("own") or {}, p) for p in projects if p}) <= 1
 
     @staticmethod
     def _pgate(L, cur_t):
@@ -569,7 +611,7 @@ class _PoolState:
             if V.card_cap:
                 V.init_cc(now)
                 self.ev += [u for u in V.cap_until.values() if _fin(u) and now < u < now + horizon]
-            _S.apply_reclaims([y for y in V.own if (y["t0"] is None or y["t0"] <= now) and (_rel_t1(y) is None or _rel_t1(y) > now)], now)
+            _S.apply_reclaims([y for y in V.own if (y["t0"] is None or y["t0"] <= now) and ((at := _rel_t1(y)) is None or at > now)], now)
             _ps_init_live(V.own, now, model=V.model, cache=self.ps_cache, active=V.active_at(now))
             _run_clock(V.active_at(now), V.S, now, self._make_ps_updater(h_id, V, self.ev.append))
 
@@ -577,6 +619,8 @@ class _PoolState:
         cleared = False
         def _upd(y, new_t1, new_vrel_t):
             nonlocal cleared
+            book = self.by_host[h_id]
+            book.live_at = book.used_at = book.running_contended = None
             _ps_apply_t1(y, new_t1, new_vrel_t, self.deps.set_end, ends_at=V.ends_at)
             if V.versions:
                 V.versions.retime(y, new_t1, new_vrel_t, notify=not cleared or not V.index)

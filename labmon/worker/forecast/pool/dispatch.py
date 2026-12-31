@@ -6,10 +6,18 @@ from ... import common as _C, crash as _CR, pure as _P, queue as _Q, sched as _S
 from ...pure import _fin, _rel_t1
 from ..base import _check_budget, _refresh_parallel, spec_key
 from ..rate import (
-    _bind_limits, _future_row, _ps_factor, _ps_init_job, _ps_job_meta, _ps_launch_hook, _ps_needs_clock,
+    _bind_limits, _future_row, _natural_end, _ps_factor, _ps_init_job, _ps_job_meta, _ps_launch_hook, _ps_needs_clock,
     _ps_recalc, _run_clock,
 )
 from .placement import _Placement
+
+
+def _split_done(jobs, t):
+    active, done = [], []
+    for y in jobs:
+        end = _rel_t1(y)
+        (done if end is not None and end <= t else active).append(y)
+    return active, done
 
 
 class _Dispatch(_Placement):
@@ -131,43 +139,84 @@ class _Dispatch(_Placement):
                 win = [i for i in win if choices[i]]
             if win:
                 s["blocked"] = s["late_blocked"] = s["gang"] = None
-            base_rs = s["base_rs"]
-            for i in win:
-                r, dk = L["jobs"][i], s["dk"][i]
-                eligible = choices[i] if choices is not None else None
-                if r.get("miss_hosts"):
-                    eligible = [h for h in eligible or s["hosts"] if h not in r["miss_hosts"]]
-                    if not eligible:
-                        continue
-                rs = s["row_since"].get(i)
-                if rs is None:
-                    if base_rs is not None:
-                        rs = base_rs.pop(r["name"], t)
-                    else:
-                        rs = s["since"] if not self.init_done else t
-                    s["row_since"][i] = rs
-                d = self.deps.ready_at(s["window"], i, rs)
-                if dk and d is None:
-                    s["blocked"] = i if s["blocked"] is None else s["blocked"]
-                    continue
-                if r.get("gang"):
-                    s["gang"] = i if s["gang"] is None else s["gang"]
-                    continue
-                if d is not None and d > t:
-                    if d > self.now + self.horizon:
-                        s["late_blocked"] = i if s["late_blocked"] is None else s["late_blocked"]
-                    push(d)
-                    continue
-                eff_since = max(rs, d) if d is not None else rs
-                s["row_since"][i] = eff_since
-                cands.append({"s": s, "eligible": eligible, "i": i, "r": r, "d": d, "dk": dk, "project": L["project"], "name": r["name"],
-                              "hold": r["hold"], "no_hold": r.get("no_hold"), "ngpu": r["ngpu"], "excl": r["excl"], "share_gpu": r.get("share_gpu"),
-                              "since": eff_since, "lkey": L["key"], "_priv": L.get("_priv")})
+            self._window_candidates(cands, s, win, choices, t, push)
         self.deps.schedule(push)
         self.init_done = True
         if self.marks is not None:
             self.marks["max_candidates"] = max(self.marks["max_candidates"], len(cands))
         return cands
+
+    def _candidate_time(self, s, i, r, dk, t, push):
+        base_rs = s["base_rs"]
+        rs = s["row_since"].get(i)
+        if rs is None:
+            if base_rs is not None:
+                rs = base_rs.pop(r["name"], t)
+            else:
+                rs = s["since"] if not self.init_done else t
+            s["row_since"][i] = rs
+        d = self.deps.ready_at(s["window"], i, rs)
+        if dk and d is None:
+            s["blocked"] = i if s["blocked"] is None else s["blocked"]
+            return
+        if r.get("gang"):
+            s["gang"] = i if s["gang"] is None else s["gang"]
+            return
+        if d is not None and d > t:
+            if d > self.now + self.horizon:
+                s["late_blocked"] = i if s["late_blocked"] is None else s["late_blocked"]
+            push(d)
+            return
+        eff_since = max(rs, d) if d is not None else rs
+        s["row_since"][i] = eff_since
+        return d, eff_since
+
+    @staticmethod
+    def _reusable(s, front):
+        return front and not s["L"].get("_priv") and s["window"].par > 1
+
+    def _window_candidates(self, cands, s, win, choices, t, push):
+        front = s["window"].frontier
+        if front and front.selected is win and len(front.candidates) == len(win):
+            cands.extend(front.candidates.values())
+            return
+        self._append_window(cands, s, win, choices, t, push)
+        if front:
+            front.selected = win
+
+    def _append_window(self, cands, s, win, choices, t, push):
+        L, front = s["L"], s["window"].frontier
+        reuse = self._reusable(s, front)
+        old = front.candidates if reuse else {}
+        current = {}
+        for i in win:
+            eligible = choices[i] if choices is not None else None
+            if i in old and old[i]["eligible"] == eligible:
+                current[i] = old[i]
+                cands.append(old[i])
+                continue
+            r, dk = L["jobs"][i], s["dk"][i]
+            if r.get("miss_hosts"):
+                eligible = [h for h in eligible or s["hosts"] if h not in r["miss_hosts"]]
+            if eligible == []:
+                continue
+            ready = self._candidate_time(s, i, r, dk, t, push)
+            if ready is None:
+                continue
+            d, eff_since = ready
+            c = {"s": s, "eligible": eligible, "i": i, "r": r, "d": d, "dk": dk, "project": L["project"],
+                 "name": r["name"], "hold": r["hold"], "no_hold": r.get("no_hold"), "ngpu": r["ngpu"],
+                 "excl": r["excl"], "share_gpu": r.get("share_gpu"), "since": eff_since, "lkey": L["key"],
+                 "_priv": L.get("_priv")}
+            c["_identity"] = _S.forecast_identity(c)
+            if reuse and not r.get("miss_hosts"):
+                c["_job"] = self._cand_job(s, r, t)
+                c["_job"]["_limits"] = {}
+                _W.prepare(c, self.H)
+                current[i] = c
+            cands.append(c)
+        if front:
+            front.candidates = current
 
     def _advance_lanes(self, t):
         if self.first_tick:
@@ -185,21 +234,24 @@ class _Dispatch(_Placement):
 
     @staticmethod
     def _release_host(V, pt_ev, t):
-        done_v = [y for y in V.jobs if _rel_t1(y) is not None and _rel_t1(y) <= t]
-        V.jobs = [y for y in V.jobs if _rel_t1(y) is None or _rel_t1(y) > t]
+        V.jobs, done_v = _split_done(V.jobs, t)
         dirty = {u for y in done_v if not y.get("hold") for u in (y.get("gpus") or ())}
         ch_j, vr_j = _S.apply_reclaims(V.jobs, t)
-        own_act = [y for y in V.own if (y["t0"] is None or y["t0"] <= t) and (_rel_t1(y) is None or _rel_t1(y) > t)]
-        ch_o, vr_o = _S.apply_reclaims(own_act, t)
-        dirty |= vr_j | vr_o
-        for y in V.own:
+        own_act = []
+        for y in V.own if t < V.expired else ():
             rt1, t0_y = _rel_t1(y), y.get("t0")
+            if (t0_y is None or t0_y <= t) and (rt1 is None or rt1 > t):
+                own_act.append(y)
             if rt1 == t and y.get("lane"):
                 done_v.append(y)
             ended = rt1 is not None and pt_ev < rt1 <= t
             started = t0_y is not None and pt_ev < t0_y <= t and (rt1 is None or rt1 > t)
             if not y.get("hold") and (ended or started):
                 dirty.update(y.get("gpus") or ())
+        if not own_act and t < V.expired and all(y["t1"] is not None and y["t1"] <= t for y in V.own):
+            V.expired = t
+        ch_o, vr_o = _S.apply_reclaims(own_act, t)
+        dirty |= vr_j | vr_o
         act_all = own_act + V.jobs
         if done_v and (V.S["par_hi"] or V.own):
             _refresh_parallel(V.S, act_all + done_v, t)
@@ -208,7 +260,7 @@ class _Dispatch(_Placement):
 
     def _init_own_ps(self, V, own_act, act_all, pt_ev, t, update):
         for y in own_act:
-            t0_y, rt1 = y.get("t0"), y.get("natural_t1", _rel_t1(y))
+            t0_y, rt1 = y.get("t0"), _natural_end(y)
             if t0_y is None or not (pt_ev < t0_y <= t) or y.get("_ps") or y.get("hold") or y.get("vrel") or not y.get("gpus") or rt1 is None:
                 continue
             if y.get("durk") is None and not y.get("_ps_k") and y.get("util") is None:
@@ -232,8 +284,10 @@ class _Dispatch(_Placement):
                 update(y, new_t1, new_vt)
 
     def _refresh_ps(self, V, t, dirty, update):
-        _ps_recalc(V.active_at(t) + V.jobs, t, dirty, model=V.model, cache=self.ps_cache, on_update=update, index=V.index)
-        _run_clock(V.active_at(t) + V.jobs, V.S, t, update)
+        jobs = V.active_at(t) + V.jobs
+        version = V.ver
+        _ps_recalc(jobs, t, dirty, model=V.model, cache=self.ps_cache, on_update=update, index=V.index)
+        _run_clock(jobs if version == V.ver else V.active_at(t) + V.jobs, V.S, t, update)
 
     def _advance_hosts(self, pt_ev, t, push):
         for h_id, V in self.H.items() if pt_ev is not None and t > pt_ev else ():
@@ -250,16 +304,13 @@ class _Dispatch(_Placement):
                 self.prev_t = t
                 d_now, dirty = dirty, set()
                 self._refresh_ps(V, t, d_now, update)
-                done_e = [y for y in V.jobs if _rel_t1(y) is not None and _rel_t1(y) <= t]
+                live, done_e = _split_done(V.jobs, t)
                 if done_e:
                     _refresh_parallel(V.S, V.jobs, t)
-                    V.jobs = [y for y in V.jobs if _rel_t1(y) is None or _rel_t1(y) > t]
+                    V.jobs = live
                     dirty |= {u for y in done_e if not y.get("hold") for u in (y.get("gpus") or ())}
-                for y in own_act:
-                    rt1 = _rel_t1(y)
-                    if rt1 is not None and rt1 <= t and not y.get("hold"):
-                        dirty.update(y.get("gpus") or ())
-                own_act = [y for y in own_act if _rel_t1(y) is None or _rel_t1(y) > t]
+                own_act, ended = _split_done(own_act, t)
+                dirty.update(u for y in ended if not y.get("hold") for u in y.get("gpus") or ())
         if pt_ev is not None:
             self.prev_t = t
         # 所有主机完成调速后再恢复容量，首轮也要处理。
@@ -378,10 +429,13 @@ class _Dispatch(_Placement):
             return {self.local: cands}
         groups = {b: [] for b in self.books.values()}
         for c in cands:
-            s = c["s"]
-            for book in s["scopes"]:
-                if not c.get("eligible") or any(self.by_host[h] is book for h in c["eligible"]):
-                    groups[book].append(c)
+            scopes = c["s"]["scopes"]
+            if c.get("eligible"):
+                if "_books" not in c or self.resume:
+                    c["_books"] = tuple(b for b in scopes if any(self.by_host[h] is b for h in c["eligible"]))
+                scopes = c["_books"]
+            for book in scopes:
+                groups[book].append(c)
         return groups
 
     def _sticky_order(self, ranked):
@@ -405,26 +459,33 @@ class _Dispatch(_Placement):
             x = self._cand_job(c["s"], c["r"], t)
             return any(_CR.match(self.H[h].repairs, x, t) for h in c["s"]["scopes"][book])
         u, cu, _ = share
-        if self.prev_place and not self.has_repairs and len(avail) > 1:
-            yield from self._sticky_order(_S.candidate_order(avail, self.focus, book.pol, u, cu, forecast=True))
+        if not self.has_repairs and self.prev_place and len(avail) > 1:
+            yield from self._sticky_order(_S.candidate_order(avail, self.focus, book.pol, u, cu, forecast=True, people=book.people))
             return
         if self.exact and not self.has_repairs and len(avail) > 16:
             # 项目内沿用完整排序的入窗时间和平局规则，首选放不下才展开其余行。
             first = {}
             for c in avail:
                 p = c["project"]
-                order = c["since"], _S.forecast_identity(c)
+                order = c["since"], c["_identity"]
                 if p not in first or order < first[p][0]:
                     first[p] = (order, c)
-            head = _S.candidate_order([c for _, c in first.values()], self.focus, book.pol, u, cu, forecast=True)[0]
+            head = _S.candidate_order([c for _, c in first.values()], self.focus, book.pol, u, cu, forecast=True, people=book.people)[0]
             yield head
             avail = [c for c in avail if c is not head[0]]
-        yield from _S.candidate_order(avail, self.focus, book.pol, u, cu, repair if self.has_repairs else None, forecast=True)
+        yield from _S.candidate_order(avail, self.focus, book.pol, u, cu, repair if self.has_repairs else None, forecast=True, people=book.people)
+
+    def _ordered(self, t, book, avail, share):
+        if len(avail) == 1:
+            return iter(avail)
+        if not self.has_repairs and not self.prev_place and all(c["project"] == avail[0]["project"] for c in avail):
+            return iter(sorted(avail, key=lambda c: (c["since"], c["_identity"])))
+        return (c for c, _ in self._rank(t, book, avail, share))
 
     def _orders(self, t, groups, shares, tried):
         """各池只提议本池首选。多池同时选同一行时，合并候选，再按池偏好和卡数试放。"""
         heads, orders = {}, {}
-        books = sorted(groups, key=lambda b: b.pol.get("pool") or "")
+        books = self.by_pool
         turn = self.launched_n % len(books)
         for book in books[turn:] + books[:turn]:
             if self.prune and not self.open_hosts[book]:
@@ -432,18 +493,19 @@ class _Dispatch(_Placement):
             avail = groups[book] if not tried else [c for c in groups[book] if (book, c["lkey"], c["i"]) not in tried]
             if not avail:
                 continue
-            order = self._rank(t, book, avail, shares[book])
+            order = self._ordered(t, book, avail, shares[book])
             orders[book] = order
-            heads[book] = next(order)[0]
+            heads[book] = next(order)
         while heads:
-            best = next(iter(heads.values()))
-            group = [b for b, c in heads.items() if c is best]
+            first = next(iter(heads))
+            best = heads[first]
+            group = [first] if len(heads) == 1 else [b for b, c in heads.items() if c is best]
             yield best, group
             for b in group:
                 del heads[b]
                 following = next(orders[b], None)
                 if following:
-                    heads[b] = following[0]
+                    heads[b] = following
 
     def _may_wait(self, target, scope, barriers, x):
         if barriers or (scope is not None and target not in scope):
@@ -458,6 +520,17 @@ class _Dispatch(_Placement):
         else:
             cands = self._collect_cands(t, push)
         return cands, self._partition(cands)
+
+    def _scope(self, best, group):
+        scope = None
+        if self.prune:
+            scope = [h for b in group for h in self.open_hosts[b]]
+        elif len(self.books) > 1:
+            scopes = best["s"]["scopes"]
+            scope = scopes[group[0]] if len(group) == 1 else [h for b in group for h in scopes[b]]
+        if best.get("eligible"):
+            scope = [h for h in best["eligible"] if scope is None or h in scope]
+        return scope
 
     def _tick_dispatch(self, t, cands, groups, shares, push):
         reasons = self.reasons
@@ -485,25 +558,21 @@ class _Dispatch(_Placement):
             book = group[0]
             pol, avail = book.pol, groups[book]
             cur_contended = shares[book][2]
-            scope = None
-            if self.prune:
-                scope = [h for b in group for h in self.open_hosts[b]]
-            elif len(self.books) > 1:
-                scope = [h for b in group for h in best["s"]["scopes"][b]]
-            if best.get("eligible"):
-                scope = [h for h in best["eligible"] if scope is None or h in scope]
+            scope = self._scope(best, group)
             s, i, r = best["s"], best["i"], best["r"]
             L = s["L"]
-            x = self._cand_job(s, r, t)
+            x = best.get("_job") or self._cand_job(s, r, t)
             res_hs = {} if _S.needs_reservation(best, t, pol) and (best["lkey"], i) not in reserved else None
-            own_c = _S.reason_owner(pol, L["project"]) if (reasons is not None and L["project"]) else None
+            own_c = _S.reason_owner(pol, L["project"]) if reasons is not None and barriers else None
             bhits = set() if (reasons is not None and barriers and cur_contended and own_c is not None and (book, L["key"]) not in bar_fair) else None
             dyn_cs = ([c for c in avail if not c["hold"] and c["ngpu"] > 0 and (book, c["lkey"], c["i"]) not in tried]
-                      if _S.needs_cpu_yield(x) else None)
+                      if not x["ngpu"] and _S.needs_cpu_yield(x) else None)
             y_box = [False] if dyn_cs else None
             pref = self._preference(s, x, t) if self.prev_place else None
-            got = self._try_fit(best, x, t, barriers, res_hs, pref, scope,
-                                bar_hits=bhits, bar_own=own_c, dyn_cands=dyn_cs, yielded=y_box)
+            got = None
+            if not (self.wake_book and self.wake_book.early(best, scope, t, barriers, res_hs, pref, dyn_cs, self, bhits, own_c)):
+                got = self._try_fit(best, x, t, barriers, res_hs, pref, scope,
+                                    bar_hits=bhits, bar_own=own_c, dyn_cands=dyn_cs, yielded=y_box)
             if got is None:
                 if reasons is not None:
                     s["r_wait"] = True
@@ -565,7 +634,7 @@ class _Dispatch(_Placement):
             elif self.exact and not self.has_limits and (t1 is None or t1 > t):
                 # 非瞬时任务正好占回一个窗口位置，其余候选保持原序。
                 cands.remove(best)
-                for b in s["scopes"]:
+                for b in best.get("_books", s["scopes"]):
                     if groups[b] is not cands:
                         groups[b].remove(best)
                 if x.get("excl") == "gpu" and not x.get("hold"):

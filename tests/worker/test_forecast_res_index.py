@@ -99,6 +99,89 @@ class ResourceTest(SmallTest):
             y = v.at(T + t)["jobs"][0]
             self.assertEqual((y["cpu"], y["vram"]["c0"]), (cpu, mb))
 
+    def test_readonly_resources_skip_boundary_and_retime(self):
+        from labmon.worker import sched
+
+        room = view((5, 40), (0, 40))
+        room["jobs"].append([T + 90, T + 360, "future", [1], [4000], 0, 0, 1, None, None, 0, 0])
+        room["reclaim"] = {"0": [[T + 60, "vram", 0]]}
+        v = fc._RoomHost(room)
+        idx = v.index
+        assert idx is not None
+        v.own[0].update(util=20, _uf_init=True, tag="p")
+        jobs = idx.snapshot(v, T, T + 90, (), True)
+        self.assertIs(idx.snapshot(v, T, T + 10, (), True), jobs)
+        self.assertEqual(jobs.tag_counts["p"], 1)
+        self.assertEqual(sched.card_util_load(jobs, "c0"), 20)
+        self.assertTrue(sched.card_util_full(jobs, "c0", init_n=1))
+        self.assertFalse(sched.card_util_full(jobs, "c0", init_n=2))
+        snap = dict(v.S, jobs=jobs)
+        free = sched.card_free(snap)
+        free.clear()
+        self.assertEqual(sched.card_free(snap), sched.card_free(dict(snap, jobs=list(jobs))))
+        self.assertEqual(len(idx.snapshot(v, T, T + 91, (), True)), 2)
+        self.assertFalse(idx.snapshot(v, T, T + 90, (0,), True))
+        later = idx.snapshot(v, T + 60, T + 90, (), True)
+        self.assertFalse(sched.card_util_full(later, "c0", init_n=1))
+        v.own[0]["t1"] = T
+        idx.retime(v.own[0])
+        self.assertFalse(idx.snapshot(v, T, T + 90, (), True))
+
+    def test_snapshot_reuses_only_same_release_interval(self):
+        room = view((5, 40))
+        room["reclaim"] = {"0": [[T + 15, "vram", 0]]}
+        v = fc._RoomHost(room)
+        v.index.timeline(v)
+        before = v.at(T, readonly=True)["jobs"]
+        self.assertIs(before, v.at(T + 14, readonly=True)["jobs"])
+        freed = v.at(T + 15, readonly=True)["jobs"]
+        self.assertIsNot(freed, before)
+        self.assertEqual(freed[0]["vram"]["c0"], 0)
+        self.assertFalse(v.at(T + 300, readonly=True)["jobs"])
+
+    def test_clock_reuses_only_same_card_members(self):
+        from labmon.worker.forecast import rate
+        from labmon.worker import pure
+
+        jobs = [dict(name=str(i), util=60, gpus=["c"], ngpu=1) for i in range(2)]
+        snap = dict(cards=[{"uuid": "c", "total": 40960}])
+        with patch.object(pure, "gpu_accounting", wraps=pure.gpu_accounting) as account:
+            first = rate._clock_rates(jobs, snap)
+            self.assertEqual(set(first.values()), {.5})
+            self.assertIs(rate._clock_rates(jobs[:], snap), first)
+            jobs[0]["vrel"] = True
+            self.assertIsNone(rate._clock_rates(jobs, snap))
+            jobs[0] = dict(name="next", util=60, gpus=["c"], ngpu=1)
+            second = rate._clock_rates(jobs, snap)
+            self.assertEqual(set(second), set(map(id, jobs)))
+        self.assertEqual(account.call_count, 2)
+
+    def test_competition_interval_preserves_decay_and_order(self):
+        from labmon.worker import sched
+
+        rows = [("p", .3, T, T + 8), ("q", 1., T + 1, None), ("p", .2, T, None)] * 17
+        actual, expected = [sched.DecayAcc(120, T) for _ in range(2)]
+        actual.interval(rows, T, T + 10)
+        for p, n, a, b in rows:
+            expected.add(p, n, a, min(b or T + 10, T + 10), T + 10)
+        self.assertEqual(actual.value(T + 50), expected.value(T + 50))
+        self.assertEqual(actual.sig(), expected.sig())
+        self.assertEqual(actual.cnt, expected.cnt)
+
+    def test_rates_only_matches_allocation(self):
+        from labmon.worker import pure
+
+        jobs = [_run_job("both", ["a", "b"]), _run_job("left", ["a"]), _run_job("right", ["b"]),
+                _run_job("empty", ["b"], use=dict(vram=0)), _run_job("alone", ["a"], excl="gpu"),
+                _run_job("cpu", []), _run_job("off", ["a"], use=dict(vram_by={"a": 0}))]
+        for external in (True, False):
+            cards = [dict(uuid="a", total=40960), dict(uuid="b", total=40960, unacct_busy=external)]
+            for compensate in (True, False):
+                for full in (set(), {"a"}, {"a", "b"}):
+                    args = dict(full=full, compensate=compensate)
+                    expected = pure.gpu_accounting(jobs, cards, **args)[1]
+                    self.assertEqual(pure.gpu_accounting(jobs, cards, rates_only=True, **args), ({}, expected))
+
     def test_multicard_one_integral(self):
         jobs = [_run_job("pair", ["a", "b"], util=70), _run_job("left", ["a"], util=80),
                 _run_job("right", ["b"], util=60), _run_job("unrelated", ["c"], util=60)]
@@ -114,6 +197,20 @@ class ResourceTest(SmallTest):
         self.assertEqual(changes, [(T + 816, None)] * 2)
         self.assertEqual(indexed[0]["_ps"], jobs[0]["_ps"])
         self.assertEqual([j["name"] for j in idx.affected({"a", "b"})], ["pair", "left", "right"])
+
+    def test_existing_barrier_still_records_next_reservation(self):
+        runner = fc._BacklogRunner(T, [], {"a": view((5, 40))})
+        x = dict(task("head"), key="q", project="p", lane="q", allowed=None)
+        best = dict(s={"host_pref": True}, since=T, name="head")
+        key = ("q", 0)
+        runner.prev_hold[key] = ["a"]
+        barriers = {"a": (T + 60, "p", "first", None, 1)}
+        spec = fc.spec_key(x)
+        runner._pick_barrier(x, T, spec, {"a": None}, key, barriers, best)
+        self.assertEqual(barriers["a"][2], "first")
+        with patch.object(runner.H["a"], "reservation", wraps=runner.H["a"].reservation) as probe:
+            self.assertEqual(runner._reservation_times(x, T + 10, spec, {"a": None}), {"a": (0, 290.)})
+            probe.assert_not_called()
 
     def test_retimed_reservation_reuses_only_verified_slot(self):
         stats = []

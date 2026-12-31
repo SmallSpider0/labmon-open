@@ -40,7 +40,8 @@ class _SpecIds(dict):
             cache = self.table.templates
             if id(row) not in cache:
                 cache[id(row)] = self.table.intern(row)
-            return cache[id(row)]
+            self[i] = value = cache[id(row)]
+            return value
         self[i] = value = self.table.intern(self.jobs[i])
         return value
 
@@ -290,6 +291,8 @@ class LaneFrontier:
         self.windows = {}
         self.rules = {}
         self.running_generation = 0
+        self.candidates = {}
+        self.selected = None
 
     def pick(self, window, par, cap, policy, pol, active, pool=None):
         stamp = (window.version, window.dep_generation, self.running_generation, par, cap)

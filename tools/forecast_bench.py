@@ -5,6 +5,8 @@
 """
 import argparse
 import gc
+import cProfile
+import pstats
 from collections import Counter
 from contextlib import ExitStack, redirect_stdout, redirect_stderr
 from copy import deepcopy
@@ -44,6 +46,49 @@ def synthetic(n) -> List[dict]:
                 proj={"0": "active"}, ps_d0={"0": 240}, ps_cr={"0": 1})
     return [dict(t=now, host=h, shared_room=deepcopy(room), todo=rows, shared_lists=[], running=[],
                  share=dict(pool=h, local_use={})) for h in ("a", "b")]
+
+
+SCENARIOS = ("plain", "limit_trial", "limit_bans", "mixed_limit", "ps_retime", "barrier", "fold_bans")
+WEEK = 7 * 86400
+
+
+def scenario(name, n=3000):
+    """四条联合清单，共享六卡。折批反例固定为双机单卡、同池同模板。"""
+    if name not in SCENARIOS:
+        raise ValueError(name)
+    fold = name == "fold_bans"
+    states = synthetic(4 if fold else n)
+    lanes = states[0]["todo"]
+    if fold:
+        names = [f"{family}_seed{i}" for family, count in (("good", 370), ("bad", 10), ("ok", 100))
+                 for i in range(count)]
+        lanes = [dict(lanes[0], jobs=names, project="p", deps={}, requirements=dict.fromkeys(names, [1, 8]))]
+    for lane in lanes:
+        jobs = lane["jobs"]
+        modes = dict.fromkeys(jobs, "gpu" if fold else "none")
+        if name == "barrier":
+            modes.update(dict.fromkeys(jobs[::29], "host"))
+        lane.update(par=4 if fold else 5, known_short=False, modes=modes, shared=pure.DOMAIN,
+                    admission={x: 60 if fold else 25 + i % 31 for i, x in enumerate(jobs)})
+        if name == "ps_retime":
+            lane.update(util=75, timeouts=dict.fromkeys(jobs[::9], 37), v_tail=4)
+    for i, st in enumerate(states):
+        st["todo"] = lanes
+        room = st["shared_room"]
+        size = 1 if fold else 4 - 2 * i
+        room.update(ng=size, cards=[[g, 40960, 40960, ""] for g in range(size)])
+        if fold:
+            st["share"]["pool"] = "short"
+            room.update(max_job_min=90, trial_bans={"p": ["bad"]})
+        elif name != "plain" and (i or name in ("limit_trial", "limit_bans")):
+            room.update(max_job_min=60)
+            if name in ("limit_bans", "mixed_limit"):
+                room["trial_bans"] = {"p0": lanes[0]["jobs"][::19]}
+    return states
+
+
+def step7(source, engine=fc):
+    return engine.process._step(source, lambda: False, 4, WEEK)
 
 
 def scale_states(n):
@@ -98,7 +143,7 @@ def _spec(name, lane, cards):
     elif isinstance(lane.get("known_short"), dict) and lane["known_short"].get(name):
         hints["known_short"] = True
     hints["timeout_min"] = (lane.get("timeouts") or {}).get(name) or lane.get("timeout_min")
-    return pure.job_spec({"gpus": cards}, name, hints, hints, minutes)
+    return pure.job_spec({"gpus": cards}, name, hints, hints, minutes, **({"v_tail": lane["v_tail"]} if "v_tail" in lane else {}))
 
 
 def _specs(names, q, cards):
@@ -549,22 +594,71 @@ def jitter(states, original, near):
     return out
 
 
-def audit(source, near, expected):
+def _blocked_members(source, runner, placed, stuck):
+    """完整推演仍可能阻塞。只计入明确报阻塞、且仍留在该窗口内的原行。"""
+    if not stuck or runner.partial:
+        return 0
+    left = []
+    for state in runner.st:
+        q = state["L"]
+        if q["key"] in stuck and not q.get("_priv"):
+            for i in (*state["left"], *state["window"].pending):
+                left.append((q["project"], q["jobs"][i]["name"]))
+    members = Counter((q["project"], j["name"]) for q in source.queues[1].values() for j in q["jobs"])
+    actual = Counter((y["project"], y["name"]) for y in placed)
+    actual.update(left)
+    return len(left) if actual == members else 0
+
+
+def audit(source, near, expected, *, stage=False, engine=fc):
     """另跑带探针的一遍，核每批实际消耗及依赖解锁，不把探针开销算入计时。"""
-    from labmon.worker.forecast.solvers.hybrid import _Tail
-    from labmon.worker import deps
+    _Tail = engine.process._Tail
+    deps = engine.frontier._DP
+    consume = _Tail._consume
+    members = []
+    consumed = set()
+    positions: dict = {}
+
+    def record(self, c, count):
+        state = c["s"]
+        if "group" in c:
+            # 段首可能已跨多波，实际位置以消耗前的剩余行数计算。
+            start, _ = state["batch"][c["group"]][-1]
+            lane = positions.setdefault((id(self), id(state["L"]["jobs"])), {})
+            index = lane.setdefault(start, start)
+            members.extend(range(index, index + count))
+            lane[start] += count
+        elif c["i"] == state["left"][0]:
+            members.extend(state["left"][:count])
+        else:
+            members.append(c["i"])
+        counts["members"] += int(count != len(members))
+        q = state["L"]
+        for i in members:
+            key = id(self), q["key"], i
+            counts["duplicate"] += int(key in consumed)
+            consumed.add(key)
+            row = q["jobs"][i]
+            ready = deps.dep_end(pure.dep_keys(row, c["project"]), self.start, self.r.ends, self.r.dead)
+            counts["dep"] += int(ready is None or ready > at[0])
+        consume(self, c, count)
+
     emit = _Tail._emit
     counts = Counter()
     intervals = []
+    at = [0.]
 
     def check(self, h, book, c, probe, t, n, share):
         r = self.r
         q, x = c["s"]["L"], c["r"]
-        ready = deps.dep_end(pure.dep_keys(x, c["project"]), self.start, r.ends, r.dead)
+        members.clear()
+        at[0] = t
         placed: Optional[List[dict]] = emit(self, h, book, c, probe, t, n, share)
         if placed:
-            counts["policy"] += int(h not in q["hosts"] or bool(pure.job_block(r.H[h].S["pol"], x, q["project"], q)))
-            counts["dep"] += int(ready is None or ready > t)
+            for i in members:
+                row = q["jobs"][i]
+                counts["policy"] += int(h not in q["hosts"] or h in (row.get("miss_hosts") or ())
+                                        or bool(pure.job_block(r.H[h].S["pol"], row, q["project"], q)))
             active = c["s"]["run"]
             counts["par"] += int(len(active) > (q.get("par") or 1))
             counts["per_host"] += int(bool(q.get("per_host")) and sum(y[3] == h for y in active) > q["per_host"])
@@ -574,12 +668,23 @@ def audit(source, near, expected):
                 intervals.append((t, row["t1"], h, row["gpus"], "plan", row.get("excl")))
         return placed
 
-    with patch.object(_Tail, "_emit", check):
-        data, _ = solve(source, near=near, soft=-1)
+    build = engine._BacklogRunner._build_result
+    blocked = 0
+
+    def result(runner):
+        nonlocal blocked
+        placed, stuck = build(runner)
+        if runner.marks is not None:
+            blocked = _blocked_members(source, runner, placed, stuck)
+        return placed, stuck
+
+    with patch.object(_Tail, "_emit", check), patch.object(_Tail, "_consume", record), \
+            patch.object(engine._BacklogRunner, "_build_result", result):
+        data, _ = step7(source, engine) if stage else solve(source, near=near, soft=-1)
     counts["exclusive"] = int(bool(plan_view.interval_conflict(intervals)))
     counts["near_conflict"] = int(bool(plan_view._conflict({source.host: data}, {})))
-    summary = data["plan"]["aggregate"]
-    counts["accounting"] = int(sum(row[-1] for row in summary["buckets"]) + len(data["starts"]) + summary["overflow"]
+    summary = data["plan"].get("aggregate", dict(buckets=[], overflow=0))
+    counts["accounting"] = int(blocked + sum(row[-1] for row in summary["buckets"]) + len(data["starts"]) + summary["overflow"]
                                != sum(len(q["jobs"]) for q in source.queues[1].values()))
     counts["repeat"] = int(data != expected)
     return dict(counts)
@@ -673,8 +778,64 @@ def failed(row):
                    for v in row["jitter"].values()))
 
 
+def _profile7(source, engine):
+    profiler = cProfile.Profile()
+    start = time.perf_counter()
+    data, marks = profiler.runcall(step7, source, engine)
+    elapsed = time.perf_counter() - start
+    stats = pstats.Stats(profiler)
+    calls = Counter()
+    hot = []
+    for (path, line, name), (_, n, own, _, _) in stats.stats.items():
+        calls[name] += n
+        hot.append((round(own, 5), Path(path).name, line, name, n))
+    names = ("_fit", "probe", "_place", "_plain_place", "_pick_barrier", "_reservation_times",
+             "place", "_shared_cards", "_collect_cands", "_refresh_cands", "_rel_t1", "card_need",
+             "card_util_full", "_cand_job", "fair_key", "forecast_identity", "usage", "_rank", "_orders",
+             "gpu_accounting", "_run_clock", "job_block", "try_fit", "_tick_dispatch", "early",
+             "<method 'get' of 'dict' objects>", "<method 'search' of 're.Pattern' objects>")
+    return data, marks, dict(profile_s=elapsed, calls=stats.total_calls, hot=sorted(hot, reverse=True)[:10],
+                             counts={k: calls[k] for k in names})
+
+
+def _valid7(source, data, marks):
+    return (data["plan_meta"]["exact_until"] - source.as_of >= WEEK and not marks.get("capped")
+            and marks["solver"] == "hybrid_fluid" and not marks["fallback"])
+
+
+def compare7(name, n, repeat, reference):
+    states = scenario(name, n)
+    engines = {"baseline": reference, "current": fc}
+    sources = {k: workload(states, engine=e)[0] for k, e in engines.items()}
+    timings: dict = {k: [] for k in engines}
+    report, expected = {}, None
+    for i in range(repeat + 1):
+        for k in list(engines)[::1 if i % 2 else -1]:
+            src = sources[k]
+            start = time.perf_counter()
+            data, marks = step7(src, engines[k])
+            elapsed = time.perf_counter() - start
+            if i:
+                timings[k].append(elapsed)
+            if expected is None:
+                expected = data
+            if data != expected or not _valid7(src, data, marks):
+                raise ValueError("逐档发布或覆盖不一致")
+    for k, engine in engines.items():
+        src = sources[k]
+        data, marks, profile = _profile7(src, engine)
+        checks = audit(src, WEEK, data, stage=True, engine=engine)
+        report[k] = dict(profile, seconds=median(timings[k]), checks=checks, violations=sum(checks.values()),
+                         diff=int(data != expected), valid=_valid7(src, data, marks),
+                         covered=data["plan_meta"]["exact_until"] - src.as_of, starts=len(data["starts"]),
+                         overflow=data["plan"].get("aggregate", {}).get("overflow", 0),
+                         **{key: marks.get(key) for key in ("solver", "fallback", "capped", "ticks", "fit_calls")})
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stage7", choices=(*SCENARIOS, "all"), help="真实七天档，要求 --baseline-dir")
     parser.add_argument("--snapshot", type=Path)
     parser.add_argument("--baseline-dir", type=Path)
     parser.add_argument("--solvers", default="indexed_des")
@@ -685,10 +846,16 @@ def main():
     parser.add_argument("--limit", type=int, default=96)
     parser.add_argument("--repeat", type=int, default=5)
     args = parser.parse_args()
-    args.jobs = args.jobs or (10000 if args.scale else 128)
+    args.jobs = args.jobs or (3000 if args.stage7 else 10000 if args.scale else 128)
     try:
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            if args.scale:
+            if args.stage7:
+                old = baseline(args.baseline_dir)
+                names = SCENARIOS if args.stage7 == "all" else (args.stage7,)
+                report = {name: compare7(name, args.jobs, args.repeat, old) for name in names}
+                rc = int(any(row["diff"] or row["violations"] or not row["valid"]
+                             for pair in report.values() for row in pair.values()))
+            elif args.scale:
                 report = scale_bench(args)
                 rc = int(any(failed(row) for row in report))
             else:

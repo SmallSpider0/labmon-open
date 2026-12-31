@@ -126,7 +126,7 @@ def _step(fc, cancelled, stage, near):
     return data, marks
 
 
-def _frames(fc, cancelled):
+def _frames(fc, cancelled, progress=None):
     anchors, edge = {}, float("-inf")
     for stage, near in enumerate(_WINDOWS):
         if cancelled():
@@ -137,7 +137,12 @@ def _frames(fc, cancelled):
         meta = data["plan_meta"]
         current = _anchors(data)
         covered = meta["exact_until"] - fc.as_of
+        marks["solve_s"] = monotonic() - marks["start"]
+        if cancelled():
+            return
         if covered <= edge or not _extends(anchors, current):
+            if progress:
+                progress(stage, marks["solve_s"])
             del data, meta, current, marks
             continue
         anchors, edge = current, covered
@@ -145,7 +150,7 @@ def _frames(fc, cancelled):
             meta["planner_epoch"] += stage
             meta["plan_version"] = _PV.digest([meta["plan_version"], meta["planner_epoch"]])
         marks["final"] = not marks["partial"] or bool(marks.get("capped"))
-        marks.update(refinement=stage, solve_s=monotonic() - marks["start"])
+        marks["refinement"] = stage
         yield stage, data, marks
         del data, meta, current
         if marks["final"]:
@@ -180,7 +185,10 @@ def _child(pipe):
             if isinstance(fc, bytes):
                 fc = pickle.loads(zlib.decompress(fc))
             if fc is not None:
-                for frame in _frames(fc, lambda: latest is not request):
+                def progress(stage, elapsed):
+                    pipe.send((serial, stage, None, elapsed))
+
+                for frame in _frames(fc, lambda: latest is not request, progress):
                     if latest is not request:
                         break
                     pipe.send((serial, *frame))
@@ -206,7 +214,9 @@ class ForecastProcess:
         self.lock = threading.Lock()
         self.stop = threading.Event()
         self.serial = self.failures = 0
-        self.stage = -1
+        self.stage = self.completed = self.retired = -1
+        self.running_stage = None
+        self.durations: dict = {}
         self.request: Any = None
         self.output: Any = None
         self.child: Any = None
@@ -227,7 +237,10 @@ class ForecastProcess:
             self.serial += 1
             self.request = (self.serial, fc)
             self.output = None
-            self.stage = -1
+            self.stage = self.completed = -1
+            self.running_stage = 0 if fc is not None else None
+            self.edge, self.durations = -1, {}
+            self.as_of = getattr(fc, "as_of", 0)
             return self.serial
 
     def poll(self):
@@ -236,18 +249,34 @@ class ForecastProcess:
             return frame
 
     def _accept(self, frame):
-        serial, stage, _, _ = frame
+        serial, stage, data, stats = frame
         with self.lock:
             if serial != self.serial:
-                if stage is None and self.request:
+                if stage is None and self.retired < serial < self.serial and self.request:
+                    self.retired = serial
                     self._renew()
                 return
+            if not self.request:
+                return
             if stage is None:
-                self.request = None
+                self.running_stage = self.request = None
                 self.deadline = 0.
-            elif stage > self.stage:
+            elif self.request[1] is not None and self.completed < stage < len(_WINDOWS):
+                # 只认严格递增的已完成档。进展不占发布槽，也不移动已接收档。
+                self.completed = stage
+                self.durations[stage] = round(stats if data is None else stats.get("solve_s", 0.), 3)
                 self._renew()
-                self.stage, self.output = stage, frame
+                if data is not None:
+                    self.stage, self.output = stage, frame
+                    stats["stage_s"] = self.durations.copy()
+                self.running_stage = self._next_stage(stage, data, stats)
+
+    def _next_stage(self, stage, data, stats):
+        if data is not None:
+            if stats["final"]:
+                return None
+            self.edge = data["plan_meta"]["exact_until"] - self.as_of
+        return next((i for i in range(stage + 1, len(_WINDOWS)) if _WINDOWS[i] > self.edge), None)
 
     def _exchange(self, pipe):
         sent = 0
@@ -327,6 +356,8 @@ class ForecastProcess:
         try:
             self.log(f"forecast_restart reason={self.reason} pid={self.pid} exit={self.code} "
                      f"seq={self.serial} stage={self.stage} life_s={life:.1f} failures={self.failures} retry_s={delay}"
+                     + (f" accepted_stage={self.stage} running_stage={self.running_stage} stage_s={self.durations}"
+                        if self.serial else "")
                      + (" error=" + self.error if self.error else ""))
         except Exception:
             pass

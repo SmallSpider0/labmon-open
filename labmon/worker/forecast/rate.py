@@ -47,40 +47,60 @@ def _run_clock(jobs, S, t, update):
     timed = [y for y in jobs if y.get("pool_max_job_min") or y.get("timeout_min")]
     if not timed:
         return
+    rates = _clock_rates(jobs, S)
+    for y in timed:
+        _advance_clock(y, t, rates[id(y)] if rates else 1., update)
+
+
+def _clock_rates(jobs, S):
+    jobs = jobs if isinstance(jobs, _S._CardJobs) else _S._CardJobs(jobs)
     init = S.get("clock_init", S.get("ufull_init")) or {}
     external = set(S.get("ext_busy") or ()) | set(S.get("unacct") or ()) | set(S.get("ext_theirs") or ())
     full = {c["uuid"] for c in S["cards"] if c["uuid"] not in external
             and _S.card_util_full(jobs, c["uuid"], init_n=init.get(c["uuid"], 0))}
-    rates = _P.gpu_accounting(jobs, S["cards"], full=full, compensate=not S.get("gpu_blocked"))[1]
-    for y in timed:
-        if y.get("_ext_clock"):
-            # 联合推演已计入另一批同卡任务，本机重放沿用其自然结束、截止与释放。
-            if not y.get("_replayed"):
-                y["_replayed"] = True
-                y.update(y["_ext_clock"])
-                update(y, _rel_t1(y), None)
-            continue
-        rate = rates[id(y)]
-        last, old, used = y.get("_clock", (t, rate, y.get("equiv_run_s") or 0.0))
-        used += (t - last) * old
-        y["_clock"] = t, rate, used
-        natural = y.setdefault("natural_t1", _rel_t1(y))
-        limit = y.get("pool_max_job_min")
-        end = natural
-        if y.get("timeout_min"):
-            at = y["timeout_at"] = _timeout_at(y, t)
-            end, risk, truncated = _wall_end(natural, at)
-            y.update(timeout_kind="task_wall", timeout_risk=risk, truncated=truncated)
-        if limit:
-            # 只标出预计触线时刻。越线后不再按新的拼卡速率改写过去。
-            at = y.get("overrun_at")
-            if at is None or at > t:
-                at = t + max(0, limit * 60 - used) / rate
-            y.update(overrun_at=at, overrun_risk=end is None or end > at)
-        signature = (natural, y.get("overrun_at"), end)
-        if y.get("_published") != signature or _rel_t1(y) != end:
-            y["_published"] = signature
-            update(y, end, None)
+    if not full or S.get("gpu_blocked"):
+        return None
+    # 同一主机推演内卡属性与任务分卡固定，回收显存会使任务离卡。
+    stamp = tuple((id(y), y.get("vrel")) for y in jobs), full
+    old = S.get("_rates")
+    if old and old[0] == stamp and old[1] is S["cards"]:
+        return old[2]
+    rates = _P.gpu_accounting(jobs, S["cards"], full=full, rates_only=True)[1]
+    S["_rates"] = stamp, S["cards"], rates, jobs
+    return rates
+
+
+def _advance_clock(y, t, rate, update):
+    if y.get("_ext_clock"):
+        # 联合推演已计入另一批同卡任务，本机重放沿用其自然结束、截止与释放。
+        if not y.get("_replayed"):
+            y["_replayed"] = True
+            y.update(y["_ext_clock"])
+            update(y, _rel_t1(y), None)
+        return
+    last, old, used = y.get("_clock") or (t, rate, y.get("equiv_run_s") or 0.0)
+    used += (t - last) * old
+    y["_clock"] = t, rate, used
+    if "natural_t1" not in y:
+        y["natural_t1"] = _rel_t1(y)
+    natural = y["natural_t1"]
+    limit = y.get("pool_max_job_min")
+    end = natural
+    if y.get("timeout_min"):
+        at = y["timeout_at"] = _timeout_at(y, t)
+        end, risk, truncated = _wall_end(natural, at)
+        y.update(timeout_kind="task_wall", timeout_risk=risk, truncated=truncated)
+    if limit:
+        # 只标出预计触线时刻。越线后不再按新的拼卡速率改写过去。
+        at = y.get("overrun_at")
+        if at is None or at > t:
+            left = limit * 60 - used
+            at = t + (left if left > 0 else 0) / rate
+        y["overrun_at"], y["overrun_risk"] = at, end is None or end > at
+    signature = (natural, y.get("overrun_at"), end)
+    if y.get("_published") != signature or _rel_t1(y) != end:
+        y["_published"] = signature
+        update(y, end, None)
 
 
 def _prefer_cards(x, indices, S, cache, model=None, *, exact=False):
@@ -194,12 +214,16 @@ def _exclude_cards(rx, S, cs):
     return rem if rx["ngpu"] <= len(rem) < len(cur) else None
 
 
+def _natural_end(y):
+    return y["natural_t1"] if "natural_t1" in y else _rel_t1(y)
+
+
 def _ps_init_live(jobs, now, model=None, cache=None, active=None, limit=None):
     all_j = jobs if active is None else active
     for i, y in enumerate(jobs):
         if limit is not None and i >= limit:
             break
-        t0_y, rt1 = y.get("t0"), y.get("natural_t1", _rel_t1(y))
+        t0_y, rt1 = y.get("t0"), _natural_end(y)
         if (t0_y is not None and t0_y > now) or rt1 is None or rt1 <= now or y.get("hold") or not y.get("gpus") or y.get("vrel"):
             continue
         if y.get("_ps"):
@@ -488,7 +512,7 @@ def _ps_would_exceed(x, cs, jobs, t, lim_t, model=None, cache=None):
         return False
     cset = {c["uuid"] for c in cs}
     peers = [y for y in jobs if y.get("_ps") and not y.get("vrel") and (cset & set(y.get("gpus") or ()))
-             and _rel_t1(y) is not None and _rel_t1(y) <= lim_t + 1e-6]
+             and (end := _rel_t1(y)) is not None and end <= lim_t + 1e-6]
     if not peers:
         return False
     probe = list(jobs) + [{"hold": False, "vrel": None, "gpus": list(cset),

@@ -666,6 +666,80 @@ class HybridReplayTest(MediumTest):
         self.assertEqual(eta, src.as_of + 210 * 60)
         self.assertEqual(data["plan"]["aggregate"]["projects"]["p"], dict(total=420, overflow=0, eta=eta))
 
+    def test_weekly_ordinary_and_trial_call_bounds(self):
+        for name in ("plain", "mixed_limit"):
+            source = bench.workload(bench.scenario(name, 128))[0]
+            data, marks, profile = bench._profile7(source, fc)
+            self.assertTrue(bench._valid7(source, data, marks))
+            self.assertEqual(len(data["starts"]), 128)
+            self.assertEqual(sum(bench.audit(source, bench.WEEK, data, stage=True).values()), 0)
+            counts = profile["counts"]
+            self.assertGreater(counts["early"], 0)
+            self.assertLess(counts["try_fit"], counts["early"])
+            self.assertLessEqual(counts["_cand_job"], 4 * 128)
+            self.assertLessEqual(counts["forecast_identity"], 4 * 128)
+            self.assertLessEqual(counts["card_need"], 2 * counts["_place"])
+
+    def test_feedback_reuses_only_completed_equivalent_inputs(self):
+        from labmon.worker.forecast import passes
+
+        src = bench.workload(bench.scenario("plain", 128))[0]
+        solve = passes._Passes._feedback
+
+        def uncached(run, *args, **kwargs):
+            run._feedback_cache = None
+            return solve(run, *args, **kwargs)
+
+        with patch.object(passes, "backlog_sched", wraps=passes.backlog_sched) as schedule:
+            with patch.object(passes._Passes, "_feedback", uncached):
+                expected, before = bench.step7(src)
+            self.assertEqual(schedule.call_count, before["passes"])
+            schedule.reset_mock()
+            current, after = bench.step7(src)
+            self.assertEqual(schedule.call_count, 1)
+        self.assertGreater(before["passes"], 1)
+        self.assertEqual(after["pass_completed"], before["pass_completed"])
+        self.assertLess(after["ticks"], before["ticks"])
+        self.assertEqual(current, expected)
+
+    def test_weekly_audit_counts_only_verified_blocked_members(self):
+        states = bench.scenario("plain", 64)
+        q = states[0]["todo"][0]
+        q["deps"][q["jobs"][-1]] = [["p0", "missing"]]
+        src = bench.workload(states)[0]
+        data, marks = bench.step7(src)
+        self.assertTrue(bench._valid7(src, data, marks))
+        self.assertLess(len(data["starts"]), 64)
+        self.assertEqual(sum(bench.audit(src, bench.WEEK, data, stage=True).values()), 0)
+        build = fc._BacklogRunner._build_result
+
+        def lose_one(runner):
+            rows, stuck = build(runner)
+            return rows[1:], stuck
+
+        with patch.object(fc._BacklogRunner, "_build_result", lose_one):
+            self.assertEqual(bench.audit(src, bench.WEEK, data, stage=True)["accounting"], 1)
+
+    def test_audit_detects_banned_non_head_members(self):
+        from labmon.worker.forecast.solvers import hybrid
+
+        source = bench.workload(bench.scenario("fold_bans"))[0]
+        data, marks = bench.step7(source)
+        self.assertTrue(bench._valid7(source, data, marks))
+        self.assertEqual(data["plan"]["aggregate"]["overflow"], 10)
+        self.assertEqual(sum(bench.audit(source, bench.WEEK, data, stage=True).values()), 0)
+        fold = hybrid._fold
+        def merge(s, runner):
+            # 故意让第一段吞下紧随其后的十行禁跑任务，首行仍可接单。
+            fold(s, runner)
+            for groups in s["batch"].values():
+                if groups[-1][0] + groups[-1][1] == 370:
+                    groups[-1][1] += 10
+
+        with patch.object(hybrid, "_fold", merge):
+            checks = bench.audit(source, bench.WEEK, data, stage=True)
+        self.assertEqual(checks["policy"], 10)
+
     def test_tail_trial_bans_script(self):
         signature = pure.command_sig(dict(cmd="python train.py --seed 1"))
         spec = pure.job_spec

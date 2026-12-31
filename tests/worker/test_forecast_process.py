@@ -264,6 +264,64 @@ class SupervisionTest(MediumTest):
             proc._accept((proc.serial, None, None, None))
             self.assertEqual(proc.deadline, 0)
 
+    def test_unpublished_stage_renews_once_and_keeps_output(self):
+        proc = self.proc
+        clock = BudgetClock(fixed=100)
+        serial = proc.submit(SimpleNamespace(as_of=0))
+        with patch.multiple(process, monotonic=clock.monotonic):
+            data = dict(plan_meta=dict(exact_until=3600))
+            proc._accept((serial, 0, data, dict(final=False, solve_s=7)))
+            self.assertEqual((proc.stage, proc.running_stage), (0, 2))
+            clock.set(129)
+            proc._accept((serial, 2, None, 29.0))
+            limit = 129 + worker.common.FORECAST_BUDGET_S + 5
+            self.assertEqual(proc.deadline, limit)
+            self.assertEqual((proc.stage, proc.running_stage), (0, 3))
+            self.assertIs(proc.poll()[2], data)
+            self.assertIsNone(proc.poll())
+            clock.set(135)
+            for stage in (2, 1, -1, len(process._WINDOWS)):
+                proc._accept((serial, stage, None, 6.0))
+            self.assertEqual(proc.deadline, limit)
+            proc._accept((serial, 3, data, dict(final=False, solve_s=6)))
+            self.assertEqual(proc.poll()[3]["stage_s"], {0: 7, 2: 29, 3: 6})
+
+    def test_cancel_and_exhausted_progress_cannot_mask_deadline(self):
+        proc = self.proc
+        clock = BudgetClock(fixed=1)
+        serial = proc.submit(SimpleNamespace(as_of=0))
+        with patch.multiple(process, monotonic=clock.monotonic):
+            for i in range(len(process._WINDOWS)):
+                clock.set(1 + 29 * i)
+                proc._accept((serial, i, None, 29.0))
+            limit = proc.deadline
+            self.assertIsNone(proc.running_stage)
+            clock.set(limit)
+            proc._accept((serial, i, None, 29.0))
+            proc._watch(SimpleNamespace(is_alive=lambda: True))
+            self.assertEqual(proc.reason, "deadline")
+            cancel = proc.submit(None)
+            before = proc.deadline
+            clock.set(limit + 1)
+            proc._accept((serial, 2, None, 1.))
+            proc._accept((cancel, 0, None, 1.))
+            self.assertEqual(proc.deadline, before)
+            proc._accept((cancel, None, None, None))
+            self.assertEqual(proc.deadline, 0)
+            self.assertIsNone(proc.poll())
+
+    def test_frames_report_only_finished_unpublished_stages(self):
+        def step(source, cancelled, stage, near):
+            meta = dict(exact_until=10, planner_epoch=1, plan_version="v")
+            return dict(plan_meta=meta), dict(start=time.monotonic(), partial=True)
+
+        events = []
+        with patch.object(process, "_step", step), patch.object(process, "_anchors", return_value={}):
+            frames = process._frames(SimpleNamespace(as_of=0), lambda: len(events) >= 2,
+                                     lambda stage, elapsed: events.append(stage))
+            self.assertEqual([row[0] for row in frames], [0])
+        self.assertEqual(events, [1, 2])
+
     def test_backoff_rate_and_callback_failure(self):
         proc = self.proc
         delays = []

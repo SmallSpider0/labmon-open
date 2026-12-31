@@ -1,8 +1,10 @@
 """历史水印的离线命令、传输与看板契约。"""
 from __future__ import annotations
 
+import inspect
 import io
 import json
+import re
 import sys
 import time
 from contextlib import redirect_stderr
@@ -17,6 +19,11 @@ from tests.sizes import LargeTest, MediumTest, SmallTest
 
 
 class ResetArgsTest(SmallTest):
+    def test_ssh_base_name_source(self):
+        ns = {"re": re}
+        exec(inspect.getsource(pure.base_name), ns)
+        self.assertEqual(ns["base_name"]("step_s2_seed3"), "step")
+
     @mock.patch.object(cli.dist, "version", lambda: "dev")
     def test_explicit_dur_only(self):
         argv = ["worker", "reset-hist", "sample", "--project", "demo", "--all-tags"]
