@@ -21,7 +21,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
 
 from fixtures import dead_pid, gate, isolated, pid_alive, release, running_job, usage_row  # noqa: E402
 from tests.sizes import LargeTest  # noqa: E402
-from helpers import UnitBase, wait_until  # noqa: E402
+from helpers import UnitBase, wait_group_exit, wait_job_done, wait_until  # noqa: E402
 from labmon import probe as P  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
 
@@ -879,7 +879,8 @@ class SharedClaimTest(UnitBase, LargeTest):
             self.tick(self.w)
         self.assertTrue(j["fenced"])
         self.assertEqual((j["killing"]["by"], j["stopping"]), ("隔离", True))         # 停下本机这一份，免得两次认领同时写输出
-        wait_gone(j["pid"])                                                     # SIGTERM 后进程组退出
+        wait_gone(j["pid"])
+        wait_group_exit(self.w, j)
         self.tick(self.w)
         self.assertEqual(self.w.running, {})
         self.assertEqual(sorted(p.name for p in Path(q["state"]).glob("j1.*")), [])   # 结果作废：不写标记，本次退出码文件删掉
@@ -934,7 +935,8 @@ class SharedClaimTest(UnitBase, LargeTest):
         (j2,) = w2.running.values()
         self.assertEqual((j2["name"], j2["pid"], j2["attempt"], j2["fenced"]), ("j1", j["pid"], 1, True))
         self.assertEqual(j2["killing"]["by"], "隔离")
-        wait_gone(j["pid"])                                                     # SIGTERM 后进程组退出
+        wait_gone(j["pid"])
+        wait_group_exit(w2, j2)
         self.tick(w2)
         self.assertEqual(w2.running, {})
         self.assertEqual(self.cur(q), ["j1 0 o a2"])                                 # o 的那一格不动
@@ -2019,12 +2021,13 @@ jobs = "jobs/q.txt"
             p.kill()
             p.wait()
 
-    @unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash 任务与 os.killpg")
+    @unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash 任务")
     def test_legacy_name_moved_back_tracked_once(self):
         # Codex 审查 #120：t 上不带目录哈希的旧名登记（11-06 前，如 s.json）在跑 j1 时搬到 o、又搬回 t（搬回来的用 qslug 命名）：
         # t 沿用手上那一项、改记到新名下，不按新名再接管一次（同一个任务盯两份，收尾时 .done 与 .failed 都有）
         self.fo.unlink()
         self.assertEqual(self.ft.name, "s.json")
+        self.hosts.queues({"s": [f"j1|{gate(self.d)}   # gpus=0", "j2|sleep 30   # gpus=0"]}, "pa")
         self.w.tick(self.w.registry(), True)
         self.assertEqual([(k, j["name"]) for k, j in self.w.running.items()], [("s", "j1")])
         self.newer(self.ft, -60)
@@ -2036,10 +2039,9 @@ jobs = "jobs/q.txt"
         self.w.tick(self.w.registry(), False)
         key = self.m.qslug(self.q["root"], "jobs/q.txt")
         self.assertEqual([(k, j["name"]) for k, j in self.w.running.items()], [(key, "j1")])
-        pid = self.w.running[key]["pid"]
-        Path(self.q["state"], "j1.rc").write_text("0\n")
-        os.killpg(pid, 9)
-        wait_gone(pid)
+        # 让外层脚本等子进程退出并写回真实退出码，避免只回收组长就检查收尾。
+        release(self.d)
+        self.assertEqual(wait_job_done(self.w, self.w.running[key]["q"], "j1"), "0")
         self.w.tick(self.w.registry(), False)
         self.assertTrue(Path(self.q["state"], "j1.done").exists())
         self.assertFalse(Path(self.q["state"], "j1.failed").exists())
@@ -2159,7 +2161,8 @@ class ParallelListTest(UnitBase, LargeTest):
     """清单声明并行数（#147）：`# labmon: par=N` 的清单在一台上最多同时跑 N 行，worker 每轮按清单顺序补到上限（窗口）；current 一行一个在跑的。"""
 
     def lines(self, n, par=3, extra=None):
-        rows = ["# labmon: par=%d" % par] + ["j%d|sleep 30   # gpus=0" % i for i in range(1, n + 1)]
+        names = (f"j{i}" for i in range(1, n + 1))
+        rows = ["# labmon: par=%d" % par] + [f"{name}|{gate(self.d, name)}   # gpus=0" for name in names]
         return rows + list(extra or ())
 
     def setup_list(self, rows):
@@ -2184,10 +2187,7 @@ class ParallelListTest(UnitBase, LargeTest):
         st = json.loads(Path(self.w.p.status).read_text())
         self.assertEqual(st["queues"][0]["par"], 3)
         self.assertEqual(len(st["running"]), 3)
-        j2 = next(j for j in self.w.running.values() if j["name"] == "j2")
-        os.killpg(j2["pid"], signal.SIGKILL)
-        os.waitpid(j2["pid"], 0)
-        Path(self.q["state"], "j2.rc").write_text("0\n")
+        self.end("j2")
         self.w.tick(self.w.registry(), False)
         self.assertTrue(Path(self.q["state"], "j2.done").exists())
         self.assertEqual(sorted(j["name"] for j in self.w.running.values()), ["j1", "j3", "j4"])
@@ -2261,10 +2261,7 @@ class ParallelListTest(UnitBase, LargeTest):
         self.setup_list(self.lines(4, par=2))
         self.w.tick(self.w.registry(), True)
         Path(self.q["state"], "paused").write_text("x")
-        j1 = next(j for j in self.w.running.values() if j["name"] == "j1")
-        os.killpg(j1["pid"], signal.SIGKILL)
-        os.waitpid(j1["pid"], 0)
-        Path(self.q["state"], "j1.rc").write_text("0\n")
+        self.end("j1")
         self.w.tick(self.w.registry(), False)
         self.assertEqual([j["name"] for j in self.w.running.values()], ["j2"])
 
@@ -2300,11 +2297,10 @@ class ParallelListTest(UnitBase, LargeTest):
         st = json.loads(Path(self.w.p.status).read_text())
         self.assertEqual(st["waiting"][0]["elsewhere"], ["o", "j1"])
 
-    def end(self, w, name, rc=0):
-        j = next(j for j in w.running.values() if j["name"] == name)
-        os.killpg(j["pid"], signal.SIGKILL)
-        os.waitpid(j["pid"], 0)
-        Path(self.q["state"], name + ".rc").write_text("%d\n" % rc)
+    def end(self, name):
+        release(self.d, name)
+        q = next(j["q"] for j in self.w.running.values() if j["name"] == name)
+        self.assertEqual(wait_job_done(self.w, q, name), "0")
 
     def test_moved_to_other_host_waits_for_all_lines(self):
         # 多主机（#95 + #147）：t 上并行跑着两行时清单搬到 o。t 把手上两行都跑完（adopt_left 之前就在 running 里，照常收尾），
@@ -2320,13 +2316,13 @@ class ParallelListTest(UnitBase, LargeTest):
         self.assertEqual(sorted(j["name"] for j in self.w.running.values()), ["j1", "j2"])    # 搬走后 t 不再加行，手上的接着跑
         o.tick(o.registry(), True)
         self.assertEqual(o.running, {})
-        self.end(self.w, "j1")
+        self.end("j1")
         self.w.tick(self.w.registry(), False)
         self.assertEqual([j["name"] for j in self.w.running.values()], ["j2"])
         self.assertEqual([c[0] for c in self.m.read_current(self.q["state"])], ["j2"])
         o.tick(o.registry(), False)
         self.assertEqual(o.running, {})                                                       # 还有 t 放的一行：整条清单这台不放
-        self.end(self.w, "j2")
+        self.end("j2")
         self.w.tick(self.w.registry(), False)
         self.assertEqual(self.w.running, {})
         o.tick(o.registry(), False)

@@ -16,6 +16,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import Hosts, gate, load_worker, release, run_with_timeout, usage_row  # noqa: E402
+from tests.worker.helpers import wait_group_exit  # noqa: E402
 from tests.sizes import LargeTest, SmallTest  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
 
@@ -242,6 +243,7 @@ class GangHostsTest(LargeTest):
 
         run_with_timeout(self, wait_for_job, timeout=limit, label=f"等任务 {j['name']} 退出")
         self.assertFalse(w.alive_job(j))
+        wait_group_exit(w, j, limit)
 
     def start_both(self, qa, qb):
         """t 先认出 A（凑不齐，先等）→ o 认出 B、留好资源 → t 见 B 就绪，留好就开跑 A → o 见 A 开跑，跟上开跑 B。"""
