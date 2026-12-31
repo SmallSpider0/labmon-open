@@ -350,6 +350,7 @@ class AutoSync:
     def _work(self, key, job):
         name = job["session_name"]
         failed = "grant_changed"
+        retry_at = 0.0
         log = _SyncLog(job, self.retry.get(key, (0, 0))[0] + 1)
         try:
             log("guard_lock")
@@ -359,6 +360,8 @@ class AutoSync:
         except Exception as exc:
             log(log.step, exc)
             failed = _guard_failure(exc, log.step)
+            if isinstance(exc, CR.ProbeError):
+                retry_at = exc.next_retry_at
             reason = _failure_reason(exc)
             if not reason or not self._authorized(job):
                 return
@@ -376,9 +379,9 @@ class AutoSync:
                 except Exception as report_error:
                     log("guard_fail", report_error)
         finally:
-            self._record_retry(key, job, failed, log.step)
+            self._record_retry(key, job, failed, log.step, retry_at)
 
-    def _record_retry(self, key, job, failed, step):
+    def _record_retry(self, key, job, failed, step, retry_at=0):
         with self.lock:
             self.active.discard(key)
             if not _same_stage(self.current.get(key), job):
@@ -388,6 +391,7 @@ class AutoSync:
             delay = (5, 15, 30, 60, 120)[min(count, 5)-1]*random.uniform(.9, 1.1) if count else 30
             if job["drive_stage"] == "cancel_prepare" and (SR.probe_only(failed, count) or job.get("cancel_mode") == "probe_only"):
                 delay = SR.PROBE_DELAY
+            delay = max(delay, retry_at - util.now())
             self.retry[key] = count, util.monotonic() + delay, failed, step, job.get("_capability"), job.get("_ready")
 
     @staticmethod

@@ -1334,7 +1334,7 @@ def run_remote_drive_action(
             probe = CR.exec_source_with_env(
                 run, exe, lambda _: _build_remote_stub(env_path=None, payload={}, script_path=script_path,
                                                         expected_sha=sha, script_zb64=None),
-                entry="drive_sync", colab_config=colab_config, colab_auth=colab_auth, server=server, timeout=15, deadline=deadline,
+                entry="drive_check", colab_config=colab_config, colab_auth=colab_auth, server=server, timeout=15, deadline=deadline,
             )
             if probe.get("need_script"):
                 script_zb64 = base64.b64encode(zlib.compress(script_bytes, 9)).decode("ascii")

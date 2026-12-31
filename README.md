@@ -143,6 +143,7 @@ labmon/workerctl.py / renew.py / depchain.py / borrow.py / pool.py / joint.py
 labmon/fleet.py / fleetview.py / fleetops.py / fleetgrab.py / fleetboot.py / platform.py / disk.py
 labmon/fleet_probe.sh / fleet_guard.sh
 labmon/colab_auto_sync.py / colab_cli.py / drive_oauth.py / colab_drive.py / colab_drive_setup.py
+labmon/colab_kernel.py / colab_kernel_ledger.py / colab_kernel_runtime.py  本机受管控制内核、台账与隔离执行
 labmon/colab_drive_sync.py / colab_host.py / colab_host_guard.py / colab_vm_guard.py
 labmon/colab_host_acks.py / colab_sync_receipts.py / colab_launch.py / colab_relay.py
 tools/complexity_gate.py / gate_base.py / import_graph.py / type_gate.py  复杂度、导入图与类型门禁

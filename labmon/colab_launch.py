@@ -11,6 +11,7 @@ import zlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, TypedDict
 
+from . import util
 from . import caps as CP
 from . import client
 from . import colab_cli as CC
@@ -166,7 +167,7 @@ def _preregister_worker(ns: argparse.Namespace) -> tuple[_PreRegistration, None]
         "instance_id": iid,
         "label": (getattr(ns, "label", None) or ns.host_id).strip(),
         "ttl_s": getattr(ns, "ttl", None) or LA.DEFAULT_EPHEMERAL_TTL,
-        "client_t": time.time(),
+        "client_t": util.now(),
     }
     wdir = getattr(ns, "worker_dir", None)
     if isinstance(wdir, str) and wdir.strip().startswith("/"):
@@ -226,7 +227,7 @@ def _rollback_pre_reg(pre_reg: _PreRegistration | None, *, reason: str, cancel_i
             "POST",
             "/api/agent/sync",
             {
-                "clock": int(time.time()),
+                "clock": int(util.now()),
                 "ephemeral_meta": meta,
             },
             auth_token=ag_tok,
@@ -343,7 +344,7 @@ def keepalive_cli(
                     print("[labmon] 连续 {} 次连不上远端：实例可能已被回收或连接断了。核对活跃数并止损：{}".format(fails, hint),
                           file=sys.stderr, flush=True)
                     return 3
-                sleep(min(every, MIN_KEEPALIVE_S))
+                sleep(max(min(every, MIN_KEEPALIVE_S), e.next_retry_at - util.now()))
                 continue
             fails = 0
             if check["starttime"] is None:

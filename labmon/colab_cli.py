@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -18,8 +19,9 @@ import time
 import urllib.request
 import weakref
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional, Sequence, Tuple, cast
+from typing import Any, Callable, Mapping, Optional, Sequence, Tuple
 
+from . import util
 from .worker import osutil
 
 Runner = Callable[[Sequence[str], float, Optional[str]], Tuple[int, str, str]]
@@ -959,7 +961,17 @@ def _subcommand(argv: Sequence[str]) -> str:
 
 def _session(argv: Sequence[str]) -> tuple[str, str]:
     config = _split_global_opts(argv)[0]
-    return (config, argv[argv.index("-s") + 1] if "-s" in argv else "")
+    return config, _option(argv, "-s", "--session")
+
+
+def _option(argv, *names):
+    for idx, token in enumerate(argv):
+        if token in names and idx+1 < len(argv):
+            return argv[idx+1]
+        key, sep, value = token.partition("=")
+        if sep and key in names:
+            return value
+    return ""
 
 
 @contextlib.contextmanager
@@ -1007,6 +1019,25 @@ def session_guard(colab_config, server, *, deadline=None, required=True):
             lock.release()
 
 
+def _call_budget(key, deadline, delay, retryable):
+    pause = _last.get(key, 0) + MIN_INTERVAL - time.monotonic()
+    if pause > 0:
+        if deadline is not None and deadline - time.monotonic() <= pause:
+            return 0
+        time.sleep(pause)
+    remaining = None if deadline is None else deadline - time.monotonic()
+    # 幂等命令首轮最多用掉约三分之二，慢超时后仍留一次退避与重试。
+    if retryable and remaining is not None and delay and delay == BACKOFF[0] and remaining > 3 * delay:
+        remaining *= 2 / 3
+    return remaining
+
+
+def _retry_delay(idx, detail, delay):
+    if re.search(r"unexpected[_ ]eof|handshake", detail, re.I):
+        return (0.5, 1, 2, 0)[idx]
+    return delay
+
+
 def _call(argv: Sequence[str], invoke: Callable[[float | None], tuple[int, str, str]], *,
           probe: bool, wait: Callable[[float], None] = time.sleep,
           deadline: float | None = None) -> tuple[int, str, str]:
@@ -1017,32 +1048,22 @@ def _call(argv: Sequence[str], invoke: Callable[[float | None], tuple[int, str, 
         with session_guard(*key, deadline=deadline, required=False) as acquired:
             if not acquired:
                 return -1, "", "timeout"
-            pause = _last.get(key, 0) + MIN_INTERVAL - time.monotonic()
-            if pause > 0:
-                if deadline is not None:
-                    left_p = deadline - time.monotonic()
-                    if left_p <= pause:
-                        return -1, "", "timeout"
-                time.sleep(pause)
-            rem = None if deadline is None else (deadline - time.monotonic())
+            rem = _call_budget(key, deadline, delay, probe and cmd in _IDEMPOTENT_COLAB_CMDS)
             if rem is not None and rem <= 0:
                 return -1, "", "timeout"
-            # 幂等命令首轮最多用掉约三分之二，慢超时后仍留一次退避与重试。
-            if probe and cmd in _IDEMPOTENT_COLAB_CMDS and rem is not None and delay and delay == BACKOFF[0] and rem > 3 * delay:
-                rem *= 2 / 3
             _last[key] = time.monotonic()
             try:
                 rc, out, err = invoke(rem)
             except (OSError, subprocess.TimeoutExpired) as exc:
-                if re.search(r"unexpected[_ ]eof|handshake", str(exc), re.I):
-                    delay = (0.5, 1, 2, 0)[idx]
+                delay = _retry_delay(idx, str(exc), delay)
                 if not probe or not delay or (not isinstance(exc, subprocess.TimeoutExpired) and classify_error(str(exc), command=cmd) != "transient"):
                     raise
                 if deadline is not None and (deadline - time.monotonic()) <= delay:
                     raise
                 rc, out, err = -1, "", str(exc) or "timeout"
-        if re.search(r"unexpected[_ ]eof|handshake", err + out, re.I):
-            delay = (0.5, 1, 2, 0)[idx]
+        if cmd == "exec" and kernel_retry(err) is not None:
+            return rc, out, err
+        delay = _retry_delay(idx, err + out, delay)
         if not rc or not probe or not delay or classify_error(err + "\n" + out, command=cmd) not in ("transient", "limited"):
             return rc, out, err
         if deadline is not None:
@@ -1055,8 +1076,15 @@ def _call(argv: Sequence[str], invoke: Callable[[float | None], tuple[int, str, 
 
 def transport(argv: Sequence[str], timeout: float, stdin_text: str | None = None, *,
               env: dict[str, str] | None = None, deadline: float | None = None) -> tuple[int, str, str]:
+    if _subcommand(argv) in _MANAGED_CMDS:
+        remaining = timeout if deadline is None else min(timeout, deadline - time.monotonic())
+        return _AssignmentRunner(transport, "", None, True)(argv, remaining, stdin_text, env=env)
     penv = process_env(env, deadline=deadline)
     eff_to = timeout if deadline is None else min(timeout, deadline - time.monotonic())
+    return _run_process(argv, eff_to, stdin_text, penv)
+
+
+def _run_process(argv, eff_to, stdin_text, penv):
     if eff_to <= 0:
         return -1, "", "timeout"
     proc = subprocess.run(list(argv), input=stdin_text, capture_output=True, text=True, encoding="utf-8",
@@ -1064,161 +1092,23 @@ def transport(argv: Sequence[str], timeout: float, stdin_text: str | None = None
     return proc.returncode, proc.stdout or "", proc.stderr or ""
 
 
+_MANAGED_CMDS = ("exec", "remove_env", "upload_env")
 _IDEMPOTENT_COLAB_CMDS = frozenset({"sessions", "status", "usage", "ls", "stop"})
 
 
-# 固定脚本只在 colab 所属环境运行。先关闭库的输出通道，再导入上游，
-# 避免请求异常、日志和退出时的回溯把代理地址或令牌带出子进程。
+# 只把固定引导程序放到命令行。先关闭库输出，再从当前安装目录导入同一份实现。
 _ASSIGNMENT_SCRIPT = r"""
-import json, logging, os, sys, time
+import logging, os, sys
 reply = os.dup(1)
 with open(os.devnull, "w") as sink:
     os.dup2(sink.fileno(), 1)
     os.dup2(sink.fileno(), 2)
 logging.disable(logging.CRITICAL)
-
-def bounded(until, fn, *args, **kwargs):
-    # WebSocket 建连、持续输出和关闭通道都可能超过空闲超时。主线程须能在父进程强杀前回收。
-    from concurrent.futures import Future
-    from threading import Thread
-    result = Future()
-    def invoke():
-        try:
-            result.set_result(fn(*args, **kwargs))
-        except BaseException as exc:
-            result.set_exception(exc)
-    Thread(target=invoke, daemon=True).start()
-    return result.result(timeout=max(0, until - time.monotonic()))
-
-def execute(rt, p):
-    from jupyter_kernel_client import manager
-    from threading import Event
-    remaining = p["deadline"] - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError()
-    reserve = min(2, remaining / 3)
-    work_until = p["deadline"] - reserve
-    close_until = p["deadline"] - reserve / 2
-    owned = rt.kernel_id is None
-    kernels = rt.url.rstrip("/") + "/api/kernels"
-    fetch = manager.fetch
-    pending = None
-    attempted = False
-    created = Event()
-
-    def delete(target):
-        url, token, headers = target
-        try:
-            return fetch(url, method="DELETE", token=token, headers=headers, timeout=reserve / 2)
-        except Exception as exc:
-            response = getattr(exc, "response", None)
-            if getattr(response, "status_code", None) not in (404, 410):
-                raise
-            return response
-
-    def start(request, kw):
-        # 上游握手后才填 rt.kernel_id，且启动超时会换客户端重试。一次命令只允许创建一次。
-        nonlocal pending, attempted
-        if request not in (kernels, rt.url + "/api/kernels"):
-            raise ValueError()
-        if not owned or attempted or time.monotonic() >= work_until:
-            raise TimeoutError()
-        attempted = True
-        try:
-            kw["timeout"] = min(kw["timeout"], close_until - time.monotonic())
-            response = fetch(request, **kw)
-            kid = response.json()["id"]
-            if not kid or kid in (".", "..") or any(c in kid for c in "/?#%"):
-                raise ValueError()
-            pending = (kernels + "/" + kid, kw["token"], kw["headers"])
-        finally:
-            created.set()
-        if time.monotonic() >= work_until:
-            raise TimeoutError()
-        return response
-
-    def tracked(request, **kw):
-        nonlocal pending
-        if kw.get("method") == "POST":
-            return start(request, kw)
-        if kw.get("method") == "DELETE":
-            if not pending or request != pending[0]:
-                raise ValueError()
-            response = delete(pending)
-            pending = None
-            return response
-        return fetch(request, **kw)
-
-    # 仅在一次性子进程内跟踪 Jupyter 的 HTTP 请求，不向父进程传递代理凭据。
-    manager.fetch = tracked
-    try:
-        return bounded(work_until, rt.execute_code, p["source"], timeout=p["idle"])
-    finally:
-        # stop 可能在关通道时失败，也会吞掉 DELETE 异常。只补删本次 POST 返回的内核。
-        try:
-            bounded(close_until, rt.stop, shutdown_kernel=owned)
-        finally:
-            # 截止时 POST 可能仍在途，等它交出 ID，禁止凭会话列表猜测归属。
-            if attempted:
-                created.wait(max(0, close_until - time.monotonic()))
-            target = pending
-            if target:
-                delete(target)
-
-def run(p):
-    from colab_cli.common import State, AuthProvider
-    st = State()
-    st.config_path = p["config"] or None
-    if p["auth"]:
-        st.auth_provider = AuthProvider(p["auth"])
-    rows = list(st.client.list_assignments())
-    action, endpoint = p["action"], p["endpoint"]
-    if action == "sessions":
-        # sync_sessions 会刷新本地 JSON。只读已有名称，复用守护的会话行解析器。
-        names = {s.endpoint: s.name for s in st.store.list().values()}
-        return "\n".join(
-            f"[{names.get(a.endpoint, '?')}] {a.endpoint} | Hardware: {a.accelerator.value}"
-            f" | Shape: {a.machine_shape.name} | Variant: {a.variant.name}" for a in rows
-        ) or "[colab] No active sessions found on server."
-    matches = [a for a in rows if a.endpoint == endpoint]
-    if not matches:
-        return None
-    a, = matches
-    if action == "stop":
-        st.client.unassign(endpoint)
-        return ""
-    info = a.runtime_proxy_info
-    if not info or not info.url or not info.token:
-        raise ValueError()
-    if action == "upload":
-        from colab_cli.state import SessionState
-        from colab_cli.contents import ContentsClient
-        session = SessionState(name=endpoint, endpoint=endpoint, url=info.url, token=info.token)
-        ContentsClient(session).upload(*p["paths"])
-        return ""
-    from colab_cli.runtime import ColabRuntime
-    outputs = execute(ColabRuntime(url=info.url, token=info.token), p)
-    if any(o.get("output_type") == "error" for o in outputs):
-        raise ValueError()
-    text = "".join(o["text"] for o in outputs if o.get("output_type") == "stream" and o.get("name") == "stdout")
-    if info.token in text or info.url.rstrip("/") in text or "colab-runtime-proxy-token" in text.lower():
-        raise ValueError()
-    return text
-
-try:
-    result = run(json.load(sys.stdin))
-    payload = ["missing", ""] if result is None else ["ok", result]
-except BaseException as exc:
-    # 只回传有限分类。即使 upload 抛出带查询串的 HTTPError 也不序列化异常。
-    code = getattr(getattr(exc, "response", None), "status_code", None)
-    kind = "HTTP %d" % code if code in (401, 403, 429, 500, 502, 503, 504) else "failed"
-    if isinstance(exc, TimeoutError) or type(exc).__name__ in ("ReadTimeout", "ConnectTimeout"):
-        kind = "timeout"
-    elif type(exc).__name__ in ("ConnectionError", "ProxyError", "SSLError"):
-        kind = "connection reset"
-    payload = [kind, ""]
-with os.fdopen(reply, "w", encoding="utf-8") as stream:
-    json.dump(payload, stream)
+sys.path.insert(0, %r)
+os.environ["LABMON_STATE"] = %r
+from labmon.colab_kernel import child_main
+child_main(reply)
+os._exit(0)
 """
 
 
@@ -1232,41 +1122,120 @@ def assignment_python(colab_bin: str) -> Path | None:
     return _shebang_python(exe)
 
 
-def endpoint_runner(runner: Runner, endpoint: str, *, python: Path | None = None) -> Runner:
-    """让原有 colab() 锁、重试和 relay 上传/执行共用端点通道。空端点只允许只读清单。"""
-    def invoke(argv: Sequence[str], timeout: float, source: str | None, *, env=None) -> tuple[int, str, str]:
-        deadline = time.monotonic() + timeout
+def _assignment_call(runner, interp, request, deadline, env=None):
+    from .state import state_root
+    script = _ASSIGNMENT_SCRIPT % (str(Path(__file__).resolve().parents[1]), str(state_root().absolute()))
+    args = [str(interp), "-I", "-B", "-c", script]
+    if runner is transport:
+        env = process_env(env, deadline=deadline)
+    timeout = deadline - util.monotonic()
+    if timeout <= 0:
+        raise subprocess.TimeoutExpired(args, 0)
+    data = json.dumps(dict(request, budget=timeout))
+    if runner is transport:
+        return _run_process(args, timeout, data, env)
+    if env is not None and _runner_accepts_env(runner):
+        return runner(args, timeout, data, env=env)
+    return runner(args, timeout, data)
+
+
+def cleanup_due(colab_bin, config, auth, *, wait=0, runner=None, key="", python=None, env=None, operation=""):
+    from . import colab_kernel
+
+    def clean(target, generation):
+        interp = python or assignment_python(colab_bin)
+        if interp:
+            request = dict(action="cleanup", key=target, generation=generation, endpoint="", name="",
+                           config=config, auth=auth)
+            _assignment_call(runner or transport, interp, request, util.monotonic() + 8, env)
+
+    colab_kernel.cleanup_due(clean, key=key, wait=wait, operation=operation)
+
+
+_KERNEL_STATUS = re.compile(r"控制内核 (cooldown|busy|create_unknown|delete_pending|corrupt|transient|stale|endpoint) next_retry_at=(\d{1,12})")
+
+
+def kernel_retry(detail):
+    match = _KERNEL_STATUS.fullmatch(detail.strip())
+    if not match:
+        return None
+    if match[1] == "corrupt":
+        return util.now() + 300
+    return float(match[2])
+
+
+def _reply(out, action):
+    status, value = json.loads(out)
+    if status == "ok" and isinstance(value, str):
+        return 0, value, ""
+    if status == "missing":
+        return 1, "", _MESSAGES["reclaimed"]
+    if status in ("timeout", "connection reset") or _KERNEL_STATUS.fullmatch(status):
+        return 1, "", status
+    return 1, "", failure_summary(str(status), command=action)
+
+
+def _assignment_result(runner, interp, p, deadline, env):
+    def compensate():
+        if p["action"] != "exec":
+            return
+        from . import colab_kernel_ledger as ledger
+        with contextlib.suppress(OSError, RuntimeError):
+            key = ledger.digest(p["endpoint"]) if p["endpoint"] else ""
+            cleanup_due("", p["config"], p["auth"], runner=runner, key=key, python=interp, env=env, operation=p["operation"])
+
+    try:
+        rc, out, _ = _assignment_call(runner, interp, p, deadline, env)
+        if not rc:
+            return _reply(out, p["action"])
+        failure = rc, "", "调用失败"
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout
+        failure = -1, "", "timeout"
+    except (ValueError, TypeError, OSError):
+        out = None
+        failure = 1, "", "调用失败"
+    compensate()
+    if p["action"] == "exec" and out:
+        with contextlib.suppress(ValueError, TypeError):
+            result = _reply(out, "exec")
+            if not result[0]:
+                return result
+    return failure
+
+
+class _AssignmentRunner:
+    def __init__(self, runner, endpoint, python, exec_only):
+        self.runner = runner
+        self.endpoint = endpoint
+        self.python = python
+        self.exec_only = exec_only
+
+    def __call__(self, argv, timeout, source, *, env=None, entry=""):
+        from .colab_kernel import REUSABLE
+        deadline = util.monotonic() + timeout
         config, action = _split_global_opts(argv)
-        interp = python or assignment_python(argv[0])
-        if not interp or action not in (("exec", "upload", "stop") if endpoint else ("sessions",)):
+        if self.exec_only and action not in _MANAGED_CMDS:
+            return self.runner(argv, timeout, source, env=env)
+        interp = self.python or assignment_python(argv[0])
+        allowed = (*_MANAGED_CMDS, "upload", "stop") if self.endpoint or self.exec_only else ("sessions",)
+        if not interp or action not in allowed:
             return 1, "", "调用失败"
-        request = dict(action=action, endpoint=endpoint, config=config, source=source, deadline=deadline,
-                       auth=argv[argv.index("--auth")+1] if "--auth" in argv else "",
+        request = dict(action=action, endpoint=self.endpoint, name=_session(argv)[1], config=config, source=source,
+                       reuse=entry in REUSABLE, path=argv[-1] if action.endswith("_env") else "",
+                       auth=_option(argv, "--auth"), operation=secrets.token_hex(12),
                        paths=argv[-2:] if action == "upload" else [],
-                       idle=float(argv[argv.index("--timeout")+1]) if "--timeout" in argv else timeout)
-        args = [str(interp), "-I", "-B", "-c", _ASSIGNMENT_SCRIPT]
-        try:
-            if runner is transport:
-                rc, out, _ = transport(args, timeout, json.dumps(request), env=env, deadline=deadline)
-            elif env is not None and _runner_accepts_env(runner):
-                rc, out, _ = cast(Callable[..., tuple[int, str, str]], runner)(args, timeout, json.dumps(request), env=env)
-            else:
-                rc, out, _ = runner(args, timeout, json.dumps(request))
-            if rc:
-                return rc, "", "调用失败"
-            status, value = json.loads(out)
-        except subprocess.TimeoutExpired:
-            return -1, "", "timeout"
-        except (ValueError, TypeError, OSError):
-            return 1, "", "调用失败"
-        if status == "ok" and isinstance(value, str):
-            return 0, value, ""
-        if status == "missing":
-            return 1, "", _MESSAGES["reclaimed"]
-        if status in ("timeout", "connection reset"):
-            return 1, "", status
-        return 1, "", failure_summary(str(status), command=action)
-    return invoke
+                       idle=float(_option(argv, "--timeout") or timeout))
+        return _assignment_result(self.runner, interp, request, deadline, env)
+
+
+def endpoint_runner(runner: Runner, endpoint: str, *, python: Path | None = None, exec_only=False) -> Runner:
+    """统一具名和网页会话。具名通道仅接管执行及其临时文件补删。"""
+    return _AssignmentRunner(runner, endpoint, python, exec_only)
+
+
+def uses_transport(runner):
+    return runner is transport or (isinstance(runner, _AssignmentRunner) and runner.runner is transport)
 
 
 def _runner_accepts_env(runner: Runner) -> bool:
@@ -1288,6 +1257,17 @@ def _new_env(env: Mapping[str, str] | None) -> dict[str, str]:
     return {**os.environ, **(env or {}), "COLAB_CLI_ASSIGN_RETRIES": "0"}
 
 
+def _invoke(runner, argv, limit, source, env, entry, deadline):
+    if runner is transport:
+        return transport(argv, limit, source, env=env, deadline=deadline)
+    safe_env = {k: v for k, v in env.items() if k not in _SECRET_ENV_KEYS} if env is not None else None
+    if isinstance(runner, _AssignmentRunner):
+        return runner(argv, limit, source, env=safe_env, entry=entry)
+    if safe_env is not None and _runner_accepts_env(runner):
+        return runner(argv, limit, source, env=safe_env)
+    return runner(argv, limit, source)
+
+
 def colab(runner: Runner, argv: Sequence[str], timeout: float, source: str | None = None, *,
           entry: str = "", wait: Callable[[float], None] = time.sleep,
           deadline: float | None = None, idempotent: bool = False,
@@ -1302,19 +1282,14 @@ def colab(runner: Runner, argv: Sequence[str], timeout: float, source: str | Non
         merged_env = {**os.environ, **env} if env is not None else None
     if deadline is None:
         deadline = time.monotonic() + timeout
-    if runner is transport:
-        invoke: Callable[[float | None], tuple[int, str, str]] = (
-            lambda rem: transport(argv, timeout if rem is None else min(timeout, rem), source,
-                                  env=merged_env, deadline=deadline)
-        )
-    elif merged_env is not None and _runner_accepts_env(runner):
-        safe_env = {k: v for k, v in merged_env.items() if k not in _SECRET_ENV_KEYS}
-        env_runner = cast(Callable[..., tuple[int, str, str]], runner)
-        invoke = lambda rem: env_runner(argv, timeout if rem is None else min(timeout, rem), source, env=safe_env)
-    else:
-        invoke = lambda rem: runner(argv, timeout if rem is None else min(timeout, rem), source)
+    if runner is transport and command in _MANAGED_CMDS:
+        runner = endpoint_runner(runner, "", exec_only=True)
+    def invoke(rem):
+        limit = timeout if rem is None else min(timeout, rem)
+        return _invoke(runner, argv, limit, source, merged_env, entry, deadline)
+
     allow_retry = (
-        (command == "exec" and entry in ("relay_probe", "launch_check", "guard_status"))
+        (command == "exec" and not isinstance(runner, _AssignmentRunner) and entry in ("relay_probe", "launch_check", "guard_status"))
         or (idempotent and command in _IDEMPOTENT_COLAB_CMDS)
     )
     return _call(
