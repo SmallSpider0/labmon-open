@@ -246,7 +246,7 @@ def backlog_next(now, q, view, running=(), *, host="_"):
     runner = _BacklogRunner(now, [lane], {"_": view}, use_priv=False)
     state, = runner.st
     room = runner.H["_"]
-    trials = bool(run and runner.has_limits)
+    trials = bool(run and runner.has_limits or _F.has_bans(room.S["pol"], q))
     specs, best = [], None
 
     def tick(t, push):

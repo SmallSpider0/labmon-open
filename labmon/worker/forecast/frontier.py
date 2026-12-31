@@ -210,6 +210,11 @@ class RunningRows(list):
         return self.active
 
 
+def has_bans(pol, q):
+    """只判断模板能否代表整组，单行准入仍由 job_block 裁定。"""
+    return _P.job_policy(pol, q).get("trial_bans", {}).get(q["project"])
+
+
 class FrontierPager:
     """页间延续同一个试跑占用集，等价于按原序一次扫描整个就绪集合。"""
 
@@ -245,7 +250,7 @@ class FrontierPager:
 
     def _all_blocked(self, pol, q):
         jobs = self.jobs
-        if not isinstance(jobs, LazyLaneView) or len(jobs.representatives) > PAGE:
+        if not isinstance(jobs, LazyLaneView) or len(jobs.representatives) > PAGE or has_bans(pol, q):
             return False
         # job_block 还通过名称识别占位。只有所有模板均被拒且没有占位名才可外推。
         return (all(_P.job_block(pol, x, q["project"], q) for x in jobs.representatives)
@@ -323,7 +328,7 @@ def _pool_active(q, rows, pool, hosts):
     return (name for name, host in rows if _Q.in_claim_pool(pool, fr.get(name), not host or host in hosts))
 
 
-def trial_cap(runner, state, h, x, name, width):
+def trial_cap(runner, state, h, x, width):
     if runner.has_limits and not x.get("known_short"):
         for k, hs in policy_groups(runner, state).items():
             if h in hs and _P.active_limit(k[2]) and not k[3]:
@@ -331,7 +336,7 @@ def trial_cap(runner, state, h, x, name, width):
                     return 1
                 q = state["L"]
                 act = _pool_active(q, ((y[1], y[3]) for y in state["run"]), k[0], hs)
-                return 0 if _RT.forecast_block(runner.H[h].S["pol"], q, act, k[0])(dict(x, name=name or x["name"])) else min(width, 1)
+                return 0 if _RT.forecast_block(runner.H[h].S["pol"], q, act, k[0])(x) else min(width, 1)
     return width
 
 
