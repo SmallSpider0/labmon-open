@@ -37,7 +37,7 @@ from .billing import (
 )
 from .ownership import is_colab_pool_id
 from .model import (
-    GRAB_TERMINAL, stop_kind, effective_idle_release_s, web_binding, reconciled_sessions,
+    GRAB_TERMINAL, stop_kind, effective_idle_release_s, web_binding, web_sample_ready, reconciled_sessions, session_conflict,
     rollback_instance, idle_session, session_changes_blocked, _pool_effective_targets, _session_matches_targets, job_targets, queued_targets, _grab_already_delivered, _is_cpu_only_hints, INFLIGHT_GRAB_STATES,
     slot_resources, card_slots, slot_items, remove_cleaned_slot, _card_submitter, ColabPoolError, GRAB_LAUNCH_GRACE_S, _ACCEL_CANON, _json_dumps, _json_loads_dict, _mapping_or_empty,
     _new_host_id_for_session, _norm_colab_grab, _provider_row,
@@ -553,6 +553,7 @@ def _commit_launching_card_running_in_tx(
     if not isinstance(pj, Mapping) or not isinstance(pj.get("job_id"), int):
         return {"launched": False, "aborted": True, "reason": "缺少启动预留任务信息", "session_name": sname}
 
+    card.pop("launch_probe_pending", None)
     refine_adopted_birth(card, session_born_at(ep_rec or {}, now))
     jid = int(pj["job_id"])
     aid = str(pj.get("attempt_id") or f"att-{uuid.uuid4().hex[:12]}")
@@ -704,7 +705,7 @@ def launch_proved(pid, card, body, now):
             and gen == card["launch_control_gen"] and body.get("error_kind") == "lost"
             and body.get("pool_id") == pid and body.get("reconciled") is True and body.get("ok") is False
             and type(body.get("launch_probe_seq")) is int and body["launch_probe_seq"] > 0
-            and body.get("launch_retry") == card.get("launch_retry")
+            and type(body.get("launch_retry")) is int and body["launch_retry"] == card.get("launch_retry")
             and launch_unstarted(body, card) and _original_launch(card, body, now))
 
 
@@ -725,30 +726,55 @@ def _launch_channel_clear(pid, card, rec):
             and rec.get("expected_launch_op_id") == card["launch_op_id"] and rec.get("state") in ("online", "down")
             and all(rec.get(k) == card.get(k) for k in ("host_id", "instance_id", "project"))
             and not any(rec.get(k) for k in blocked) and not _vm_stopping(card, rec)
+            and not any(g.get("mem_used") for g in rec.get("gpus") or ())
             and not ephemeral._channel_blocked(agent._chan(card["host_id"]), card["instance_id"]))
 
 
 def _launch_session_clear(pid, grab, card, now):
+    """只有暂缺可用观察、切主或其他操作在途返回 None。原会话冲突直接拒绝。"""
     from .. import agent
-    status = agent.provider_status(pid, t=now, strict_read=True)
-    name = card["session_name"]
-    if (not LS.primary() or grab.get("lease_frozen") or grab.get("lease_owner") != LS.ident()
-            or status.get("provider_frozen") or session_changes_blocked(status, grab, pid)
-            or not _recovery_owned(name, card, grab, pid)):
+    name, oid = card["session_name"], card["launch_op_id"]
+    if not _recovery_owned(name, card, grab, pid):
         return False
-    live = reconciled_sessions(status, grab["warm_cards"]) or {}
-    # 上次心跳可能仍把本次只读复探标作忙。回执只结清这一项。
+    status = agent.provider_status(pid, t=now, strict_read=True)
     inflight = set(status.get("inflight_ops") or ())
-    oid = card["launch_op_id"]
-    return not inflight - {oid} and _original_session(card, live.get(name, {}), oid in inflight)
+    # 清单尚未对账时也不能忽略原卡已出现的执行或身份冲突。
+    if launch_conflict(card, status.get("sessions") or ()):
+        return False
+    if not web_sample_ready(pid, grab, status):
+        return None
+    live = reconciled_sessions(status, grab["warm_cards"]) or {}
+    idle = _original_session(card, live.get(name, {}), oid in inflight)
+    if idle is not True:
+        return idle
+    if (not LS.primary() or grab.get("lease_frozen") or grab.get("lease_owner") != LS.ident()
+            or inflight - {oid} or session_changes_blocked(status, grab, pid)):
+        return None
+    return True
+
+
+def launch_conflict(card, sessions):
+    """原端点或原名称一旦出现竞争证据，后续空闲清单不能让旧证明重新生效。"""
+    for item in sessions:
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("name") != card["session_name"] and item.get("endpoint") != card["endpoint"]:
+            continue
+        if (session_conflict(card, item) or item.get("host_id") not in (None, card["host_id"])
+                or any(item.get(k) for k in ("attempt_id", "guard_state", "remote_pid", "lease_id", "lease_gen",
+                                              "active_slots", "active_attempt_ids", "stop_requested", "release_claimed"))):
+            return True
+    return False
 
 
 def _original_session(card, item, probing):
-    if probing and item.get("local_busy") is True:
+    # 复探从在途移入待发回执时仍会报忙。只有同号在途可由本次回执结清，否则等明确空闲。
+    busy = item.get("local_busy")
+    if busy is None or (busy is True and not probing):
+        return None
+    if probing and busy is True:
         item = dict(item, local_busy=False)
-    return (idle_session(card, item) and item.get("instance_id") in (None, card["instance_id"])
-            and not any(item.get(k) for k in ("lease_id", "lease_gen", "active_slots", "active_attempt_ids",
-                                               "stop_requested", "release_claimed")))
+    return idle_session(card, item) and item.get("instance_id") in (None, card["instance_id"])
 
 
 def _pending_launch_matches(conn, pid, card):
@@ -787,15 +813,18 @@ def _reservation_clear(conn, pid, card, now):
             and DP.unstarted_plan(conn, pid, card, meta))
 
 
-def settle_unstarted_launch(conn, pid, grab, card, rec, now, events):
-    """只消费原实例的未执行证明。不改队列行，不伪造已运行尝试或交付回执。"""
+def settle_unstarted_launch(conn, pid, grab, card, rec, now, events) -> bool | None:
+    """仅 None 表示可暂存证明。False 终止本次核验，True 已结转，均不改队列行。"""
     if not _launch_channel_clear(pid, card, rec):
         return False
-    if not _launch_session_clear(pid, grab, card, now) or not _reservation_clear(conn, pid, card, now):
+    if not _reservation_clear(conn, pid, card, now):
         return False
     decision = transition(card, "launch_unstarted", now=now, evidence=dict(idle_verified=True, reservation_verified=True))
     if not decision.allowed:
         return False
+    ready = _launch_session_clear(pid, grab, card, now)
+    if ready is not True:
+        return ready
     conn.execute("UPDATE colab_leases SET state='released',released_at=? WHERE pool_id=? AND lease_id=? AND state='active'",
                  (now, pid, card["lease_id"]))
     oid = card["launch_op_id"]

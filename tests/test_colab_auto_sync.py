@@ -572,7 +572,7 @@ class PoolFlow(PoolFixture, MediumTest):
             self.assertIsNone(CLP.materialize_provider_command(self.pid, probe, t=deadline+provider.LAUNCH_PROBE_GRACE_S))
         self.assertEqual(self.saved_card()["pending_job"]["attempt_id"], job["attempt_id"])
 
-    def test_unstarted_cold_drive_reservation(self):
+    def _cold_drive_proof(self):
         from tests.test_colab_relay import launch_probe_vm
         self.reserve(hot=False)
         job, = self.exchange()
@@ -599,6 +599,30 @@ class PoolFlow(PoolFixture, MediumTest):
                 VALUES(?,?,?,?,?,?,?,?)""", (self.pid, "demo", "weights/test", pl["job_id"], pl["attempt_id"],
                                               pl["lease_id"], pl["lease_gen"], self.now))
         self.transaction(seed)
+        return pl, ack
+
+    def test_unstarted_drive_binding_changes_during_wait(self):
+        pl, ack = self._cold_drive_proof()
+        self.now += 1
+        self.hb.update(sample_id="在途", observed_at=self.now, inflight_ops=["other"])
+        AG.provider_record_heartbeat(self.pid, self.hb, provider_id="p1", t=self.now)
+        CLP.handle_provider_ack(self.pid, ack, provider_id="p1", t=self.now)
+        self.assertTrue(self.saved_card()["launch_probe_pending"])
+        self.transaction(lambda conn, g, c: conn.execute("UPDATE colab_drive_shares SET generation=generation+1"))
+        self.now += 1
+        self.hb.update(sample_id="空闲", observed_at=self.now, inflight_ops=[])
+        AG.provider_record_heartbeat(self.pid, self.hb, provider_id="p1", t=self.now)
+        CLP.colab_grab_tick(self.pid, t=self.now)
+        self.assertNotIn("launch_probe_pending", self.saved_card())
+        self.transaction(lambda conn, g, c: conn.execute("UPDATE colab_drive_shares SET generation=generation-1"))
+        detail = CLP.handle_provider_ack(self.pid, ack, provider_id="p1", t=self.now)["detail"]
+        self.assertEqual(detail["action"], "held")
+        self.assertTrue(DB.launch_reserved(self.saved_card()))
+        with DB.colab_read_conn() as conn:
+            self.assertEqual(conn.execute("SELECT active FROM colab_public_refs WHERE attempt_id=?", (pl["attempt_id"],)).fetchone()[0], 1)
+
+    def test_unstarted_cold_drive_reservation(self):
+        pl, ack = self._cold_drive_proof()
         self.transaction(lambda conn, g, c: conn.execute("UPDATE colab_drive_shares SET generation=generation+1"))
         detail = CLP.handle_provider_ack(self.pid, ack, provider_id="p1", t=self.now)["detail"]
         self.assertEqual(detail["action"], "held")

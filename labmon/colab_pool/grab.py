@@ -1202,6 +1202,7 @@ def colab_grab_tick(
             if changed or c1 or c2:
                 _save_grab_in_tx(conn, pid, pstate, grab, now)
 
+        _retry_unstarted_launches(pid, grab, t)
         if pending_bindings:
             from .. import ephemeral as EP
             for b_hid, b_iid, b_jid, b_aid, b_jn in pending_bindings:
@@ -1724,42 +1725,116 @@ def _launch_receipt(card, body, entry, proved):
     return out, [*seen, evidence]
 
 
-def _launch_result_in_tx(conn, pid, owner, grab, op_id, body, now, events):
+def _retry_unstarted_launches(pid, grab, t):
+    """巡检事务外再取临时机锁。锁内重读预约并核对候选证明。"""
+    for name, card in grab["warm_cards"].items():
+        pending = card.get("launch_probe_pending")
+        if pending and LS.primary():
+            now = util.now() if t is None else float(t)
+            _handle_launch_worker_ack(pid, pending["op_id"], pending, now, pending_name=name)
+
+
+def _launch_proof(card, body):
+    """仅保存通过校验的原始身份和证明字段，不存整份回执或执行参数。"""
+    keys = ("pool_id", "session_name", "endpoint", "host_id", "instance_id", "op_id", "control_gen",
+            "launch_retry", "launch_probe_seq", "guard_missing", "error_kind", "ok", "reconciled")
+    proof = ("attempt_id", "lease_id", "lease_gen", "no_entry", "no_compute", "no_output")
+    return dict({k: body[k] for k in keys}, unstarted={k: body["unstarted"][k] for k in proof},
+                launch_deadline=card["launch_deadline"], job_id=card.get("job_id"))
+
+
+def _cached_launch_result(entry, body):
+    cached = entry.get("result") or {}
+    if (cached and cached.get("action") not in ("launch_retry", "probe_retry")
+            and all(body.get(k) == cached.get(k) for k in ("session_name", "instance_id"))):
+        return dict(cached, idempotent_replay=True)
+    return {"ignored": True}
+
+
+def _launch_result_in_tx(conn, pid, owner, grab, op_id, body, now, events, pending_name):
     from .. import ephemeral as EP
     entry = grab["processed_ops"].get(op_id) or {}
     card = _launch_ack_card(grab, op_id, body)
+    proved = bool(card and launch_proved(pid, card, body, now))
+    if pending_name:
+        candidate = grab["warm_cards"].get(pending_name) or {}
+        if candidate.get("launch_probe_pending") != body or not LS.primary():
+            return {"ignored": True}
+        if card is not candidate or not proved:
+            candidate.pop("launch_probe_pending")
+            return {"action": "held"}
     if not card or not DB.launch_reserved(card):
-        cached = entry.get("result") or {}
-        if (cached and cached.get("action") not in ("launch_retry", "probe_retry")
-                and all(body.get(k) == cached.get(k) for k in ("session_name", "instance_id"))):
-            return dict(cached, idempotent_replay=True)
-        return {"ignored": True}
+        return _cached_launch_result(entry, body)
     # 优先认原实例真实同步，即使此时收到的是失败回执或同一份旧回执。
     rec = load_json(EP._file(card["host_id"]), None)
-    if _ephemeral_matches_launch_card(rec, card):
+    if not grab.get("lease_frozen") and _ephemeral_matches_launch_card(rec, card):
         return _commit_launching_card_running_in_tx(conn, pid, owner, card["session_name"], card, grab, op_id, now, rec)
-    proved = launch_proved(pid, card, body, now)
+    return _apply_launch_receipt(conn, pid, grab, card, rec, body, entry, now, events, proved)
+
+
+def _apply_launch_receipt(conn, pid, grab, card, rec, body, entry, now, events, proved):
+    pending = card.get("launch_probe_pending")
+    if grab.get("lease_frozen"):
+        # 冻结期间只收证明。原实例报活仍须撤销旧证明，不签发下一轮或提交运行。
+        if not proved:
+            if pending and body.get("ok"):
+                card.pop("launch_probe_pending")
+                return {"action": "held"}
+            return {"ignored": True}
+        body = dict(body, can_retry_launch=False)
+    if pending and proved and pending["launch_probe_seq"] == body["launch_probe_seq"]:
+        return _resume_launch_proof(conn, pid, grab, card, rec, now, events, body)
+    oid = card["launch_op_id"]
     out, evidence = _launch_receipt(card, body, entry, proved)
     if evidence:
+        card.pop("launch_probe_pending", None)
         _apply_launch_evidence(conn, pid, grab, card, body, now, out, proved)
-        if (proved and out.get("action") == "held"
-                and settle_unstarted_launch(conn, pid, grab, card, rec, now, events)):
-            out.update(action="requeued", releasing=card["state"] == "releasing")
-        _record_processed_op(grab, op_id, "launch_worker", out, round(now))
-        grab["processed_ops"][op_id]["evidence"] = evidence
+        if proved and out.get("action") == "held":
+            _settle_launch_proof(conn, pid, grab, card, rec, now, events, body, out)
+        _record_launch_result(grab, oid, out, evidence, now)
     return out
 
 
-def _handle_launch_worker_ack(pid, op_id, body, now):
+def _record_launch_result(grab, oid, out, evidence, now):
+    _record_processed_op(grab, oid, "launch_worker", out, round(now))
+    grab["processed_ops"][oid]["evidence"] = evidence
+
+
+def _settle_launch_proof(conn, pid, grab, card, rec, now, events, body, out):
+    settled = settle_unstarted_launch(conn, pid, grab, card, rec, now, events)
+    if settled is None:
+        card["launch_probe_pending"] = _launch_proof(card, body)
+    elif settled:
+        out.update(action="requeued", releasing=card["state"] == "releasing")
+
+
+def _resume_launch_proof(conn, pid, grab, card, rec, now, events, body):
+    """重验不推进探测轮次。即使去重记录已滚出，也只消费原预约上这一份证明。"""
+    pending = card.pop("launch_probe_pending")
+    if (pending != _launch_proof(card, body) or pending["launch_probe_seq"] != card.get("launch_probe_seq")
+            or card.get("launch_probe_code") != "lost" or not launch_proved(pid, card, pending, now)):
+        return {"action": "held"}
+    out, evidence = _launch_receipt(card, pending, {}, True)
+    out["action"] = "held"
+    _settle_launch_proof(conn, pid, grab, card, rec, now, events, pending, out)
+    if card.get("launch_probe_pending"):
+        return dict(out, idempotent_replay=True)
+    if out["action"] == "requeued":
+        _record_launch_result(grab, pending["op_id"], out, evidence, now)
+    return out
+
+
+def _handle_launch_worker_ack(pid, op_id, body, now, *, pending_name=None):
     """先提交实际决策，事务外按同一份结果补绑定、清理与销单。"""
     from .. import agent as AG
     from .. import ephemeral as EP
 
     events = []
     # 与首次同步同序加锁，事务提交后仍在临时机锁内退役预注册，杜绝旧通道补写。
-    with EP._locked() if body.get("unstarted") else nullcontext():
-        out = _commit_launch_ack(pid, op_id, body, now, events)
-        if body.get("unstarted") and out.get("action") == "requeued":
+    proving = body.get("unstarted")
+    with EP._locked() if proving else nullcontext():
+        out = _commit_launch_ack(pid, op_id, body, now, events, pending_name)
+        if proving and out.get("action") == "requeued":
             EP.retire_unstarted_unlocked(out["host_id"], out["instance_id"], now)
 
     if out.get("launched") and out.get("host_id") and out.get("attempt_id"):
@@ -1767,13 +1842,15 @@ def _handle_launch_worker_ack(pid, op_id, body, now):
                                      attempt_id=out["attempt_id"], materialized_job=out.get("job_name"))
     if (out.get("aborted") or out.get("action") == "reclaimed_cleaned") and out.get("host_id"):
         AG.revoke_token(out["host_id"], instance_id=out.get("instance_id"))
-    flush_pool_side_effects(pid, t=now)
+    # 巡检由本轮 dispatch_queue.drain 统一刷出撤单和受管停卡。
+    if not pending_name:
+        flush_pool_side_effects(pid, t=now)
     if events:
         log_events(events, now)
     return out
 
 
-def _commit_launch_ack(pid, op_id, body, now, events):
+def _commit_launch_ack(pid, op_id, body, now, events, pending_name):
     with DB.colab_write_tx("处理 Colab 池热卡启动回执") as conn:
         row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
         if row is None or body.get("pool_id", pid) != pid:
@@ -1781,12 +1858,11 @@ def _commit_launch_ack(pid, op_id, body, now, events):
         owner = str(row[1])
         pstate, grab = _pool_grab(row)
         switched, _ = _ensure_lease_owner_checked_in_tx(grab, LS.ident(), now, pid=pid, owner=owner, events=events)
-        if grab.get("lease_frozen"):
-            out = {"launched": False, "frozen_held": True, "session_name": body.get("session_name"), "op_id": op_id}
-        else:
-            out = _launch_result_in_tx(conn, pid, owner, grab, op_id, body, now, events)
-        if switched or not (out.get("ignored") or out.get("idempotent_replay") or out.get("frozen_held")):
+        out = _launch_result_in_tx(conn, pid, owner, grab, op_id, body, now, events, pending_name)
+        if switched or not (out.get("ignored") or out.get("idempotent_replay")):
             _save_grab_in_tx(conn, pid, pstate, grab, now)
+        if grab.get("lease_frozen"):
+            return {"launched": False, "frozen_held": True, "session_name": body.get("session_name"), "op_id": op_id}
     return out
 
 

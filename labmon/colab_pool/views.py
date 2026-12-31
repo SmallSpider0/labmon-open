@@ -2892,6 +2892,7 @@ def colab_sig(user: str, *, pools: tuple | None = None) -> tuple:
 
 
 def _project_guard(card, pstat):
+    card.pop("launch_probe_pending", None)
     card.pop("slot_states", None)
     card.pop("slot_batch", None)
     card.pop("recovery_token", None)
