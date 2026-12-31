@@ -805,6 +805,9 @@ def worker_zipapp_bytes(*, from_committed: bool = False) -> bytes:
             comment = b""
             if arcname == "probe.py":
                 data, comment = _bundle_probe(data, dict(entries).get("worker/osutil.py", b""))
+            if arcname == "ka.sh":
+                # 仅置空脚本开头的六行用法说明，保留解释器、行号和全部正文。
+                data = re.sub(rb"\A(#![^\n]*\n)(?:# [^\n]*\n){6}", rb"\1" + b"\n" * 6, data)
             if arcname.endswith(".py"):
                 data = _strip_py_source(data.decode("utf-8")).encode("utf-8")
             zi = zipfile.ZipInfo(arcname, date_time=(2026, 1, 1, 0, 0, 0))

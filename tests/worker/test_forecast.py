@@ -266,9 +266,15 @@ class ForecastInputTest(UnitBase, SmallTest):
                 mock.patch.object(fc, "_prev_place", side_effect=AssertionError):
             w.forecast([self.q], [], {}, self.now + 1, self.pol)
             self.assertEqual(w.forecast_diag["reason"], "hit")
-            w.info["gpus"][0]["free"] -= 512
+            # 三桶内跳过展开，原来的 512 MiB 跌幅跨八桶，必须当轮重算。
+            w.info["gpus"][0]["free"] -= 192
             w.forecast([self.q], [], {}, self.now + 2, self.pol)
             self.assertEqual(w.forecast_diag["reason"], "soft_throttled")
+        w.info["gpus"][0]["free"] -= 512 - 192
+        w.forecast([self.q], [], {}, self.now + 3, self.pol)
+        self.assertEqual(w.forecast_diag["reason"], "changed")
+        self.assertIn("capacity", w.forecast_diag["changed"])
+        self.assertTrue(w.forecast_diag["hard_changed"])
 
 
 class ForecastTest(UnitBase, SmallTest):

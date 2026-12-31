@@ -192,6 +192,15 @@ def _test_root():
 class TestZipappBundle(LargeTest):
     """1. 唯一 zipapp 打包（workerctl.worker_zipapp_bytes）大小、Python 3.8 语法与零依赖自解包校验。"""
 
+    def test_zipapp_preserves_shell_body(self):
+        source = (W.HERE / "ka.sh").read_bytes().splitlines(keepends=True)
+        self.assertTrue(source[0].startswith(b"#!"))
+        self.assertTrue(all(line.startswith(b"# ") for line in source[1:7]))
+        with zipfile.ZipFile(io.BytesIO(W.worker_zipapp_bytes())) as zf:
+            packed = zf.read("ka.sh").splitlines(keepends=True)
+            self.assertEqual(zf.getinfo("ka.sh").external_attr >> 16, 0o755)
+        self.assertEqual(packed, source[:1] + [b"\n"] * 6 + source[7:])
+
     def test_zipapp_contents_size_py38_and_executable(self):
         # 用本进程 CPU 耗时而非墙钟，避免 CI 并发 runner 调度抖动误挂（#1599）
         t0 = time.process_time()

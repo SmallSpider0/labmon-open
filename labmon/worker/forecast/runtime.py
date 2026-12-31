@@ -117,8 +117,7 @@ def _initial():
 
 def _regresses(w, result):
     old, meta = w.plan_meta or {}, result["plan_meta"]
-    if (meta.get("complete") or not old.get("computed_at") or old.get("planner_host") != meta.get("planner_host")
-            or meta.get("aggregate_complete") and not old.get("aggregate_complete")):
+    if meta.get("complete") or not old.get("computed_at") or old.get("planner_host") != meta.get("planner_host"):
         return False
     return (meta["exact_until"] < old.get("exact_until", 0)
             or old.get("aggregate_complete") and not meta.get("aggregate_complete")
@@ -161,20 +160,20 @@ class ForecastRuntime:
         self.published = dict(self.published, **result, forecast_diag=diag, _forecast_retry=retry, occ=occ)
 
     def forecast(self, w, queues, reqs, limits, now, pol):
-        marks = {"start": _time.monotonic(), "passes": 0,
-                 "periodic": w.plan_key is not None and now - w.plan["t"] >= _C.FORECAST_EVERY}
+        marks = {"start": _time.monotonic(), "passes": 0}
         token = _forecast_start.set(marks["start"])
         samples, result, fc = {}, {}, None
         aborted = False
         try:
             fc = build_forecast_input(w, queues, reqs, limits, now, pol, samples=samples, marks=marks)
             marks["solve"] = _time.monotonic()
-            if self.process and self._dispatch(w, fc, marks, samples):
+            if not self.process:
+                self._observe(w, fc)
+            elif self._dispatch(w, fc, marks, samples):
                 return
             if fc.reuse:
                 solve_forecast(fc, marks)
             else:
-                self._observe(w, fc)
                 self._begin(w, fc, marks)
                 prior = (w.plan_meta or {}).get("horizon_covered_s")
                 if prior and not self.invalid:
@@ -203,7 +202,9 @@ class ForecastRuntime:
         self.now = fc.as_of
         previous = (self.latest or w.plan_key) if self.pending or w.plan_key is not None else None
         self.latest = fc.key
-        if previous is not None and _progress(previous, fc.key):
+        anchors = (None if self.invalid else w.plan_key, self.pending and self.pending[0].key)
+        if previous is not None and _progress(previous, fc.key, anchors):
+            self._release(w)
             return True
         self.invalid = True
         self.candidate = None
@@ -223,31 +224,27 @@ class ForecastRuntime:
 
     def _dispatch(self, w, fc, marks, samples):
         vars(w).update(samples)
-        if fc.reuse:
-            self.latest, self.now = fc.key, fc.as_of
-            self.deferred = None
-            cancelled = bool(self.pending)
-            if self.pending:
-                if self.seq == self.accepted or _same_events(fc.key, self.pending[0].key, True):
-                    self.poll(w)
-                    return True
-                self._finish(w, *self.pending[:2], "cancelled")
-                self._cancel()
-            self.latest, self.invalid, self.candidate = w.plan_key, False, None
-            return cancelled
         stable = self._observe(w, fc)
         if self.pending and stable:
             prior = self.pending[0]
             if fc.as_of - prior.as_of < _C.FORECAST_EVERY:
-                # 只留最后一份新输入。当前请求先冲深档，终结后立即接续。
-                self.deferred = None if _same_events(fc.key, prior.key, True) else (fc, marks)
+                # 命中只带比较键，不能接续求解。
+                self.deferred = None if fc.reuse or fc.key == prior.key else (fc, marks)
                 self.poll(w)
                 return True
             self.deferred = None
             self.poll(w)
             if self.pending:
                 self._finish(w, *self.pending[:2], "timeout")
-        self._begin(w, fc, marks)
+        if fc.reuse:
+            self.invalid = False
+            if not self.pending:
+                return False
+            if not stable:
+                self._finish(w, *self.pending[:2], "cancelled")
+            self._cancel()
+        else:
+            self._begin(w, fc, marks)
         return True
 
     def poll(self, w):
@@ -270,7 +267,7 @@ class ForecastRuntime:
                 self.accepted = serial
             finished = stats["final"]
         elif finished and getattr(self.process, "terminal", None):
-            accepted = self._finish(w, fc, marks, self.process.terminal)
+            self._finish(w, fc, marks, self.process.terminal)
         if finished:
             self.pending = None
             if self.deferred:
@@ -284,16 +281,18 @@ class ForecastRuntime:
             self._publish(w, fc, fc.policy, fc.as_of, marks, {}, False)
         else:
             self.published["forecast_diag"] = dict(diag, state=state)
-        return self._release(w, state)
 
-    def _release(self, w, state):
-        if not self.candidate or state not in ("capped", "exhausted", "timeout"):
+    def _release(self, w):
+        if not self.candidate:
             return False
         rank, result, occ = self.candidate
-        if self.now - w.plan_meta.get("computed_at", 0) < _C.FORECAST_EVERY:
-            return False
-        self.publish(result, dict(w.forecast_diag, state=state, decision="expired", published_seq=rank[-1]), occ, None)
-        return True
+        cutoff = self.now - _C.FORECAST_EVERY
+        if rank[2] <= cutoff:
+            self.candidate = None
+        elif w.plan_meta.get("computed_at", 0) <= cutoff:
+            self.publish(result, dict(w.forecast_diag, decision="expired", published_seq=rank[-1]), occ, None)
+            return True
+        return False
 
     def _publish(self, w, fc, pol, now, marks, result, aborted):
         last = w.forecast_diag or {}
@@ -302,14 +301,15 @@ class ForecastRuntime:
         diag, retry = w._diagnose(fc, marks, aborted, result, now, w.plan_key, last)
         if result and not self.invalid and _regresses(w, result):
             meta = result["plan_meta"]
-            rank = (meta["aggregate_complete"], meta["exact_until"], now, self.seq)
-            if not self.candidate or rank >= self.candidate[0] or now - self.candidate[0][2] >= _C.FORECAST_EVERY:
+            rank = (meta["aggregate_complete"], meta["exact_until"], meta["computed_at"], self.seq)
+            # _observe 已按本轮时间淘汰过期候选，迟到的旧帧不能挤掉有效帧。
+            if self.now - rank[2] < _C.FORECAST_EVERY and (not self.candidate or rank >= self.candidate[0]):
                 self.candidate = rank, result, occ
             diag["decision"] = "candidate"
             self.published["forecast_diag"] = diag
-            return self._release(w, diag["state"])
+            return self._release(w)
         self.publish(result, diag, occ, retry)
-        return bool(result) or aborted and self._release(w, "timeout")
+        return bool(result)
 
     def _changes(self, w, result, pol, aborted, last):
         occ = self.occ
@@ -386,7 +386,7 @@ def _timings(diag, marks):
 
 def _trigger(old, key, plan, now, marks) -> dict:
     age = now - plan["t"] if plan["t"] else None
-    periodic = marks.get("periodic", age is not None and age >= _C.FORECAST_EVERY)
+    periodic = age is not None and age >= _C.FORECAST_EVERY
     changed = [] if old is None or old is key else _plan_changes(old, key)
     return dict(reason=_reason(marks, old, key, periodic), periodic=periodic, changed=changed,
                 hard_changed=bool(changed and not _same_events(key, old)),

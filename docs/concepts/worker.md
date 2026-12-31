@@ -192,7 +192,7 @@
 - **依赖与选窗**。`forecast.windows._DepWindows` 预解析依赖键，按上游登记直接下游和完工事件。`_LaneWindow` 保存未满足计数和原序就绪下标。`advance` 核对最新结束时间，计数归零才插回。`_SimRunner._collect_reqs` 和 `forecast_pool._BacklogRunner._windows` 按剩余并发与执行池策略取窗，`_refill_priv` 按就绪数补齐私有行。`fluid_limit` 在依赖与就绪行交错时禁止跳步，整条车道等待时保留下次唤醒。`forecast_input._missing_files` 复用准入已确认的缺文件状态，按主机限制落点。
 - **远景准入与结算**。`base.ext_paused` 统一借用门控。`_RoomHost.future` 提供预约起点，`_Tail._window` 按段首的 `skip` 和目标机区间复用 `_jobs_at`。普通主机复用稳态槽位。拼卡只改远景副本，用 `rate._ps_recalc` 推进工作量，`_ps_sync` 同步依赖、并发和账本，`_settle` 只结算已完成的波次。
 - **跨事件复用**。`LaneFrontier` 只复用重新入窗且可选主机不变的并行候选。`WakeBook.early` 在试放前逐机校验资源版本、失效时刻和失败记录。换窗后只认覆盖全部主机的普通失败，末次复核仍逐行试放。`HostResIndex.snapshot` 按主机版本、释放区间、计划边界和跳过行缓存 `sched._CardJobs`。改期和回收使旧视图失效。限时钟在无满载卡时按原速推进，满载时按在跑成员和离卡状态复用 `pure.gpu_accounting(rates_only=True)` 的逐卡速率。收敛检查保留每遍反馈，只有清除待排行旧排期后的输入完全相同才复用上一遍完整结果。
-- **跨轮发布**。`worker.forecast.input._progress` 比较相邻采样，只跳过有运行或认领证据的行。`ForecastRuntime._publish` 统一判断边界与完整性，候选和已发布版各自保留整套索引、估时、房间和锚点。`_begin` 冻结请求的触发原因，各档沿用。见[推演输入与发布](../worker.md#推演输入与发布)。
+- **跨轮发布**。`worker.forecast.input._progress` 逐轮核对启停和认领，`_dep_progress` 与 `_edges_met` 按 `DepsMixin.dep_met` 校验前置成功和剩余依赖。`forecast.keys._near_capacity` 统一比较本机与同伴容量，兼查当前请求和发布锚点。`ForecastRuntime._publish` 同时保护近景边界和远景完整性，`_release` 分别核对发布版与候选的有效期，整版更换索引、估时、房间和锚点。`_begin` 冻结请求的触发原因，各档沿用。见[推演输入与发布](../worker.md#推演输入与发布)。
 - **整版投影**。`_policy_matches` 在选版和投影时逐台核对限长策略。双方均无版本可通过，缺失受限成员、版本不符或读取出错则降级。完整合规的权威版可接管。`_conflict` 只核对选中版，区分计划之间、缓存运行与计划、仅实时运行与计划、运行之间的独占重叠。回填查整机独占。策略失效或冲突时保留运行与待办，撤下整版未来排期，不回选或拼接旧版。
 - **运行与时钟**。`same_run` 供冲突检查和 `overview._occ_run_end` 按启动时刻识别重跑。起点取整差只用于匹配，独占区间严格左闭右开。`worker.pure.plan_skew` 识别已校时的联合私有行，运行与固定预订用原机时钟。项目页和池队列共用 `plan_view.queued_times`，共享排期按发布机校时一次。
 

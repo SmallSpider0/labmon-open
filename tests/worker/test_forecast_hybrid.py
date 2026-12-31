@@ -581,11 +581,20 @@ class HybridReplayTest(MediumTest):
             return w.plan_meta["precision"]["near_complete"], w.plan_meta["precision"]["far_complete"], n
 
         self.assertEqual(coverage(), (True, False, 0))
+        # 新版补齐远景但只算到本轮起点，先保留旧近景。旧版满 120 秒时候选仍有效。
+        src.as_of += 16
         with self._slow_machine(), patch.object(runtime, "build_forecast_input", return_value=src), \
                 patch.object(common, "FORECAST_SOFT_BUDGET_S", .5), patch.object(common, "FORECAST_BUDGET_S", 2), \
                 patch.dict(os.environ, LABMON_FORECAST_SOLVER="hybrid_fluid"):
             w.forecast([], [], {}, src.as_of, src.policy)
         self.assertFalse(w.forecast_diag["aborted"])
+        self.assertEqual(coverage(), (True, False, 0))
+        self.assertEqual(w.forecast_diag["decision"], "candidate")
+        tick = copy(src)
+        tick.as_of = prior.as_of + common.FORECAST_EVERY
+        self.assertTrue(w._forecast_runtime._observe(w, tick))
+        self.assertEqual(w.forecast_diag["decision"], "expired")
+        self.assertEqual(w.plan["t"], src.as_of)
         self.assertEqual(coverage(), (True, True, 8))
 
     def test_slow_fit_reserves_tail_and_discards_torn_tick(self):
