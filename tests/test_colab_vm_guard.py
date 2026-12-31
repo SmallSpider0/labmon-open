@@ -119,6 +119,70 @@ class VmTest(MediumTest):
         self.assertEqual(report["cancelled"], {str(n): 2 for n in range(2, 6)})
         self.assertEqual(set(report), {"launch", "prepare", "gen", "cancelled"})
 
+    def test_targeted_status_rechecks_disk_and_never_accepts_a_bare_true(self):
+        from labmon.colab_vm_isolation import cancel_proven
+        script = self.root / "guard.py"
+        script.write_bytes(colab_relay.guard_script_bytes())
+        vm = dict(self.state, cancelled_prepares=dict(target=2, b=2, c=2, d=2, e=2))
+        guard.publish_guard_state(self.root, vm)
+        self.enterContext(patch.object(labmon_ephemeral, "_guard_script", return_value=str(script)))
+        reply = labmon_ephemeral.guard_status(dict(vm, cancel_attempt_id="target"))
+        self.assertEqual((reply["guard_version"], reply["prepare_cancel_protocol"]), (1, 2))
+        self.assertEqual(reply["cancel_guard"]["cancelled"], {"target": 2})
+        self.assertTrue(cancel_proven(reply, "launch", "target", 2))
+        script.write_text("from labmon.colab_vm_guard import read_guard_state, PREPARE_CANCEL_PROTOCOL\n"
+                          "def update_control(*args): return True\n")
+        req = dict(self.state, cancel_attempt_id="target", next_gen=2, drive_action="cancel_prepare")
+        for change in (dict(cancelled_prepares=["target"]), dict(cancelled_prepares={}),
+                       dict(cancelled_prepares={"target": True}), dict(release_claimed=True),
+                       dict(prepare="target"), dict(slot_states={"target": dict(self.state, attempt_id="target")})):
+            guard.publish_guard_state(self.root, dict(vm, **change))
+            result = labmon_ephemeral.guard_status(req)
+            self.assertFalse(result["accepted"])
+            self.assertEqual(result["reject_code"], "cancel_proof_missing")
+
+    def test_compat_checks_live_queue_and_process_groups(self):
+        vm = dict(self.state, cleaned=True, guard_state="idle", compute_state="ended", result_state="confirmed")
+        self.enterContext(patch.object(guard, "_live_guard", return_value=True))
+        reader = labmon_agent.EphemeralAgent
+        self.enterContext(patch.object(reader, "_worker_running", return_value=False))
+        status = self.enterContext(patch.object(reader, "_read_status_local"))
+        for sample in (None, dict(waiting=[{}]), dict(running=[{}])):
+            status.return_value = sample
+            self.assertEqual(guard._compat_compute(self.root, vm), "guard_state_unknown")
+        status.return_value = dict(running=[], waiting=[])
+        with patch.object(reader, "_inspect_live_queues", return_value=(True, False)):
+            self.assertEqual(guard._compat_compute(self.root, vm), "guard_compat_unsafe")
+        vm["stop_groups"] = [dict(attempt_id="a", pid=42)]
+        with patch.object(osutil, "is_pgrp_alive", return_value=True):
+            self.assertEqual(guard._compat_compute(self.root, vm), "guard_compat_unsafe")
+
+    def test_compat_fails_closed_under_both_locks(self):
+        import hashlib
+        root = self.root / "guard" / "vm"
+        root.mkdir(parents=True)
+        (root / "guard.py").write_bytes(b"demo")
+        digest = hashlib.sha256(b"demo").hexdigest()
+        vm = dict(self.state, cleaned=True, guard_state="idle", compute_state="ended", result_state="confirmed")
+        req = dict(vm, cancel_attempt_id="target", next_gen=2)
+        self.enterContext(patch.object(guard, "_live_guard", return_value=True))
+        check = self.enterContext(patch.object(guard, "inspect_attempt", return_value=("unknown", "confirmed")))
+        report = {}
+        for fields in ({}, dict(cleaned=False), dict(lease_gen=2), dict(stop_requested=True), dict(release_claimed=True),
+                       dict(vm_launch_op_id="other"), dict(slot_states={"b": dict(self.state, attempt_id="b")}), dict(shared=True)):
+            state = dict(vm, **fields)
+            guard.publish_guard_state(root, state)
+            self.assertFalse(guard.compat_cancel(root, req, report, digest))
+            self.assertEqual(guard.read_guard_state(root), state)
+        check.assert_called_once_with(vm, require_empty=True)
+        guard.publish_guard_state(root, vm)
+        with guard._drive_lock(root, "vm"):
+            self.assertFalse(guard.compat_cancel(root, req, report, digest))
+            self.assertEqual(report["reject_code"], "drive_writer_busy")
+        self.assertFalse(guard.compat_cancel(root, req, report, "wrong"))
+        self.assertEqual(report["reject_code"], "guard_protocol_unknown")
+        self.assertEqual(guard.read_guard_state(root), vm)
+
     def test_recovery_excludes_release_under_guard_lock(self):
         for flag in ("recovery", "recovery_keep"):
             state = dict(self.state, **{flag: True})

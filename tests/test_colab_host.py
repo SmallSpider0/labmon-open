@@ -3297,6 +3297,24 @@ class UnnamedSessionsTest(MediumTest):
         self.assertFalse(self.beats[-1][0]["sessions_ambiguous"])
         self.assertFalse(CH.ProviderLocalState(self.tmp / "host.json", self.pid).managed_sessions())
 
+    def test_cancel_hold_survives_provider_restart_and_blocks_offline_stop(self):
+        self.daemon.state.note_managed_session(self.name, dict(cancel_hold="target", guard_version=1))
+        state = CH.ProviderLocalState(self.tmp / "host.json", self.pid)
+        local = state.managed_sessions()[self.name]
+        with mock.patch.object(self.daemon, "_vm_status") as probe:
+            self.daemon._offline_session(self.name, local, 1)
+            self.assertFalse(self.daemon._verified_stop(self.name, {}, generation=1)["ok"])
+            probe.assert_not_called()
+        self.daemon.send_heartbeat()
+        self.assertEqual(self.beats[-1][0]["prepare_cancel_protocol"], 2)
+
+    def test_vm_status_uses_structured_error_kind(self):
+        local = dict(instance_id="vm", launch_op_id="launch")
+        with mock.patch.object(CH.CR, "exec_remote", return_value=dict(error="合成", error_kind="stop_changed")):
+            with self.assertRaises(CH.CR.ProbeError) as error:
+                self.daemon._vm_status(self.name, local)
+            self.assertEqual(error.exception.kind, "stop_changed")
+
     def pending_receipts(self):
         self.daemon.reconciled = True
         base = dict(instance_id="vm", vm_launch_op_id="launch", lease_id="lease", lease_gen=1)

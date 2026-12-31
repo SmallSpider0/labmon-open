@@ -37,7 +37,7 @@ from . import client
 from . import colab_cli as CC
 from .colab_cli import Runner as Runner
 from . import ephemeral as EP
-from . import labmon_ephemeral as LE
+from . import labmon_ephemeral as LE, colab_vm_isolation as VI
 from .worker import pure as WP
 
 _BEGIN_MARK = "__LABMON_RELAY_JSON_BEGIN__"
@@ -152,10 +152,10 @@ def remote_source(entries: tuple[str, ...] = _RELAY_ENTRIES) -> str:
             obj = getattr(LE, name, None)
         if isinstance(obj, types.ModuleType):
             mods.add(name)
-        elif inspect.isfunction(obj) and obj.__module__ in (LE.__name__, WP.__name__):
+        elif inspect.isfunction(obj) and obj.__module__ in (LE.__name__, WP.__name__, VI.__name__):
             raw = inspect.getsource(obj)
             funcs[name] = _strip_docstrings(raw)
-            src_mod = WP if obj.__module__ == WP.__name__ else LE
+            src_mod = sys.modules[obj.__module__]
             for n in _code_names(obj.__code__) + _default_names(raw):
                 if src_mod is WP and isinstance(getattr(WP, n, None), types.ModuleType):
                     mods.add(n)
@@ -169,6 +169,9 @@ def remote_source(entries: tuple[str, ...] = _RELAY_ENTRIES) -> str:
         elif obj is not None and name not in ("Any", "Dict", "List", "Optional", "Sequence", "Tuple"):
             raise RuntimeError("远端源码不支持引用 {}（{}）".format(name, type(obj).__name__))
 
+    if "guard_status" in entries:
+        for helper in ("prepare_summary", "cancel_proven"):
+            visit(helper, prefer_mod=VI)
     for entry in entries:
         visit(entry)
     head = ["from __future__ import annotations"]
@@ -214,6 +217,12 @@ def build_remote_py_source(entry: str, args: dict[str, Any]) -> str:
         raise ValueError("禁止在远端源码中传入环境变量")
     if entry not in _REMOTE_ENTRIES:
         raise ValueError("未知的远端入口：{}".format(entry))
+    source = remote_source((entry,))
+    if entry == "guard_status" and args.get("compat_cancel"):
+        if args.get("drive_action") != "cancel_prepare" or args.get("claim") or args.get("limit"):
+            raise ProbeError("兼容请求仅可撤销准备", "guard_request_invalid")
+        encoded = base64.b64encode(zlib.compress(guard_script_bytes(), 9)).decode("ascii")
+        source += f"\n_COMPAT_GUARD = {encoded!r}\n"
     return (
         "def _labmon_relay(src, entry, args):\n"
         "    import json\n"
@@ -225,7 +234,7 @@ def build_remote_py_source(entry: str, args: dict[str, Any]) -> str:
         "    print(%r)\n"
         "_labmon_relay(%s, %s, %s)\n"
         "del _labmon_relay\n"
-    ) % (_BEGIN_MARK, _END_MARK, ascii(remote_source((entry,))), ascii(entry), ascii(json.dumps(args, ensure_ascii=True)))
+    ) % (_BEGIN_MARK, _END_MARK, ascii(source), ascii(entry), ascii(json.dumps(args, ensure_ascii=True)))
 
 
 COLAB_AUTH_MODES = ("oauth2", "adc")
@@ -274,16 +283,16 @@ def parse_marked_json(text: str) -> dict[str, Any]:
     clean = CC.strip_traceback_frames(text)
     s_idx = clean.rfind(_BEGIN_MARK)
     if s_idx < 0:
-        raise ProbeError("远端输出缺少结果标记")
+        raise ProbeError("远端输出缺少结果标记", "guard_reply_invalid")
     e_idx = clean.find(_END_MARK, s_idx + len(_BEGIN_MARK))
     if e_idx < 0:
-        raise ProbeError("远端输出不完整（缺少结束标记）")
+        raise ProbeError("远端输出不完整（缺少结束标记）", "guard_reply_invalid")
     try:
         obj = json.loads(clean[s_idx + len(_BEGIN_MARK):e_idx].strip())
     except ValueError:
-        raise ProbeError("远端 JSON 解析失败") from None
+        raise ProbeError("远端 JSON 解析失败", "guard_reply_invalid") from None
     if not isinstance(obj, dict):
-        raise ProbeError("远端返回结果须为 JSON 对象")
+        raise ProbeError("远端返回结果须为 JSON 对象", "guard_reply_invalid")
     return obj
 
 
@@ -475,7 +484,7 @@ def exec_remote(
         colab_bin,
         _build,
         env=env,
-        entry="" if args.get("claim") or args.get("limit") or args.get("drive_action") == "failed" else entry,
+        entry="" if args.get("compat_cancel") or args.get("claim") or args.get("limit") or args.get("drive_action") == "failed" else entry,
         colab_config=colab_config,
         colab_auth=colab_auth,
         server=server,

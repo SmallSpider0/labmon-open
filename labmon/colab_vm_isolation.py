@@ -49,22 +49,46 @@ def _bind(state, payload, now):
         state["task_limit"] = now + payload["task_deadline_s"]
 
 
-def cancel_guard_summary(launch, prepare, gen, records):
+def cancel_guard_summary(launch, prepare, gen, records, target=None):
     """看门狗发出和看板接收共用相同的字段、笔数和长度上限。"""
     if not isinstance(launch, str) or len(launch) > 128:
         return {}
-    recent = list(records.items())[-4:] if isinstance(records, dict) else ()
+    recent = ()
+    if isinstance(records, dict):
+        recent = [(target, records.get(target))] if target else list(records.items())[-4:]
     cancelled = {k: v for k, v in recent if isinstance(k, str) and len(k) <= 128 and type(v) is int}
     return {"cancel_guard": dict(launch=launch, prepare=str(prepare or "")[:128],
                                  gen=gen if type(gen) is int else None, cancelled=cancelled)}
 
 
-def prepare_summary(state):
-    """只回传最近四笔撤销和当前准备，不暴露工作区或公共资源。"""
-    if not state.get("cancelled_prepares") and not state.get("prepare"):
+def prepare_summary(state, target=None):
+    """心跳只回传最近四笔，供给端可单查目标。"""
+    if state.get("release_claimed") or not (state.get("cancelled_prepares") or state.get("prepare")):
         return {}
     return cancel_guard_summary(state.get("vm_launch_op_id"), state.get("prepare"),
-                                state.get("prepare_gen"), state.get("cancelled_prepares"))
+                                state.get("prepare_gen"), state.get("cancelled_prepares"), target)
+
+
+def _cancel_clear(reply, aid):
+    slots = reply.get("slots", [])
+    if reply.get("release_claimed") or not isinstance(slots, list):
+        return False
+    # 回执外层尝试号指撤销对象，实例快照外层尝试号指当前槽。
+    if reply.get("state") != "prepare_cancelled" and reply.get("attempt_id") == aid and reply.get("cleaned") is not True:
+        return False
+    return all(isinstance(s, dict) and s.get("attempt_id") and s["attempt_id"] != aid for s in slots)
+
+
+def cancel_proven(reply, launch, aid, gen):
+    """仅接受原启动号的目标代次记录，当前准备、活跃槽和释放声明均优先阻断。"""
+    proof = reply.get("cancel_guard")
+    if not isinstance(proof, dict) or not _cancel_clear(reply, aid):
+        return False
+    records = proof.get("cancelled")
+    if not isinstance(records, dict) or type(records.get(aid)) is not int:
+        return False
+    return (bool(launch) and proof.get("launch") == launch and type(gen) is int and gen > 0
+            and records[aid] == gen and isinstance(proof.get("prepare"), str) and proof["prepare"] != aid)
 
 
 def guard_report(state, now):

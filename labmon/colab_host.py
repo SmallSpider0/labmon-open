@@ -40,7 +40,7 @@ from . import client as CL
 from . import colab_cli as CC
 from .colab_auto_sync import AutoSync, error_summary
 from . import colab_host_acks as ACK, colab_sync_receipts as SR
-from .colab_vm_guard import IDENTITY, RECOVERY_PROTOCOL, RECOVERY_REQUEST, RECOVERY_CANCEL_PROTOCOL
+from .colab_vm_guard import PREPARE_CANCEL_PROTOCOL, IDENTITY, RECOVERY_PROTOCOL, RECOVERY_REQUEST, RECOVERY_CANCEL_PROTOCOL
 from . import colab_host_guard as HG
 from . import colab_host_win as HW
 from .colab_pool import sharing
@@ -710,8 +710,17 @@ class ProviderLocalState:
             cur.update(info)
             if self.data["managed_sessions"].get(session_name) == cur:
                 return
-            self.data["managed_sessions"][session_name] = cur
-            self._save_unlocked()
+            sessions = self.data["managed_sessions"]
+            previous = sessions.get(session_name)
+            sessions[session_name] = cur
+            try:
+                self._save_unlocked()
+            except (OSError, ValueError, TypeError):
+                if previous is None:
+                    sessions.pop(session_name)
+                else:
+                    sessions[session_name] = previous
+                raise
 
     def drop_managed_session(self, session_name: str) -> None:
         with self._lock:
@@ -979,7 +988,9 @@ def _session_runner(host, name, binding):
     return CC.endpoint_runner(runner, target["endpoint"])
 
 
-def _stop_protected(host, name, local, payload, cancel):
+def _stop_protected(host, name, local, payload, cancel, offline=False):
+    if offline and (local.get("cancel_hold") or host.auto_sync.blocks_delivery_check(name)):
+        return True
     if name in vars(host).get("_recovering", ()):
         return True
     if cancel:
@@ -1906,7 +1917,7 @@ class ColabHostDaemon:
                 **self.sharing.report, "sync_protocol": 1, "isolation_protocol": 1,
                 "public_binding": self.sharing.public,
                 "owner_folder_id": self.sharing.runtime[1]["owner_id"] if self.sharing.runtime else None,
-                "cancel_errors": self.auto_sync.cancel_errors(),
+                "prepare_cancel_protocol": PREPARE_CANCEL_PROTOCOL, "cancel_errors": self.auto_sync.cancel_errors(),
                 "sync_receipts": self.auto_sync.receipts() if sync_receipts is None else sync_receipts,
                 "drive_available": bool(self.drive_auth is not None or self.sharing.runtime is not None or CD.has_local_drive_auth()),
                 "inflight_ops": sorted(inflight), "pending_create_ids": list(pending_now),
@@ -2430,8 +2441,10 @@ class ColabHostDaemon:
             deadline = min(deadline, time.monotonic() + CLN.CHECK_TIMEOUT_S)
         reply = CR.exec_remote(_session_runner(self, name, local), self.colab_bin, "guard_status", args, colab_config=self.colab_config,
                                colab_auth=self.colab_auth, server=name, timeout=CLN.CHECK_TIMEOUT_S, wait=self.sleep, deadline=deadline)
-        if reply.get("error") == "租约已切换":
-            raise CR.ProbeError("租约已切换", "stop_changed")
+        if not isinstance(reply, dict):
+            raise CR.ProbeError("实例回包无效", "guard_reply_invalid")
+        if reply.get("error_kind") in ("stop_changed", "stop_identity", "guard_request_invalid", "guard_state_unknown"):
+            raise CR.ProbeError("实例控制核验未通过", reply["error_kind"])
         if (reply.get("instance_id") != local.get("instance_id") or not reply.get("instance_id")
                 or reply.get("vm_launch_op_id") != local.get("launch_op_id")):
             raise CR.ProbeError("实例或启动身份不匹配", "stop_identity")
@@ -2565,7 +2578,7 @@ class ColabHostDaemon:
         with CC.session_guard(self.colab_config, sname, deadline=deadline):
             local = self.state.managed_sessions().get(sname) or {}
             cancel = HG.cancel_stop(local, payload) and generation is None
-            if _stop_protected(self, sname, local, payload, cancel):
+            if _stop_protected(self, sname, local, payload, cancel, generation is not None):
                 return failed("stop_recovered")
             if not self._is_owned_locally(sname, payload):
                 return failed("forbidden")
@@ -2712,7 +2725,7 @@ class ColabHostDaemon:
         return [(slot, self.watchdog.decide(dict(slot, **controls), now=now)) for slot in status.get("slots") or [status]]
 
     def _offline_session(self, name, local, generation):
-        if HG.recovery_protected(local) or local.get("local_busy") or local.get("control_active") or self.auto_sync.blocks_delivery_check(name):
+        if local.get("cancel_hold") or HG.recovery_protected(local) or local.get("local_busy") or local.get("control_active") or self.auto_sync.blocks_delivery_check(name):
             return
         with CC.session_guard(self.colab_config, name, deadline=time.monotonic() + 10):
             status = self._vm_status(name, local)

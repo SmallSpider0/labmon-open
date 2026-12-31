@@ -23,6 +23,22 @@ from tests.test_colab_warm_reuse import _register_online_pool_card, _setup_pool_
 
 
 class SyncContract(SmallTest):
+    def test_cancel_diagnostics_rotation_and_unknown_fallback(self):
+        from labmon import colab_auto_sync as auto
+        engine = auto.AutoSync(None)
+        self.addCleanup(engine.pool.shutdown)
+        for i in range(35):
+            engine.current[i] = dict(attempt_id=str(i), lease_gen=2, drive_stage="cancel_prepare")
+            engine.retry[i] = (24, time.monotonic()+500, "guard_timeout")
+        sent = set()
+        for _ in range(3):
+            batch = engine.cancel_errors()
+            self.assertEqual(len(batch), 16)
+            self.assertTrue(all(item["delay"] <= 300 for item in batch))
+            sent.update(item["attempt_id"] for item in batch)
+        self.assertEqual(len(sent), 35)
+        self.assertEqual(auto._guard_failure(RuntimeError(), "guard_lock"), "remote_error")
+
     def test_hints(self):
         parse = queue._parse_and_validate_line
         self.assertTrue(model._pool_requires_drive_sync_from_ps(dict(drive_share_ready=True)))
@@ -67,6 +83,11 @@ class SyncContract(SmallTest):
             for action, entry in (("failed", ""), ("pushing_out", "guard_status")):
                 CR.exec_remote(None, "colab", "guard_status", dict(drive_action=action))
                 self.assertEqual(execute.call_args.kwargs["entry"], entry)
+
+    def test_compat_does_not_replay_in_cli(self):
+        with patch.object(CR, "exec_source_with_env") as execute:
+            CR.exec_remote(None, "colab", "guard_status", dict(compat_cancel=True, drive_action="cancel_prepare"))
+            self.assertEqual(execute.call_args.kwargs["entry"], "")
 
     def test_normal_then_rescue(self):
         state = dict(sync_mode="auto", guard_state="active")
@@ -319,6 +340,11 @@ def _cancel_client(case, plan, root):
         return host, submit.call_args.args[-1]
 
 
+def cancel_receipt(plan):
+    vm = dict(vm_launch_op_id=plan["vm_launch_op_id"], cancelled_prepares={plan["attempt_id"]: plan["lease_gen"]})
+    return dict(plan, state="prepare_cancelled", **G.prepare_summary(vm))
+
+
 def cancel_idle_sample(pid, card, now, **fields):
     """生成同一代的双端清理快照，经租约白名单落到实例文件。"""
     from labmon import ephemeral
@@ -335,7 +361,7 @@ def cancel_idle_sample(pid, card, now, **fields):
     ephemeral.save_json(AG._state_file(hid), dict(last_sync=now, meta=dict(os="linux")))
     item = dict(host_id=hid, instance_id=iid, endpoint=card.get("endpoint", "test"), name=card["session_name"],
                 lease_gen=gen, attempt_id=aid, guard_state="idle", local_busy=False, status="ACTIVE")
-    return dict(sessions=[item], observed_at=now, sync_protocol=1, guard_version=1, provider_epoch=1,
+    return dict(sessions=[item], observed_at=now, sync_protocol=1, prepare_cancel_protocol=2, guard_version=1, provider_epoch=1,
                 reconciled=True, sessions_ok=True, sessions_complete=True, sessions_ambiguous=False, has_sample_identity=True)
 
 
@@ -351,7 +377,7 @@ class PoolFixture:
     def setup_pool(self, *, accel="A100"):
         _, self.owner, self.member, self.other, _ = _setup_pool_env(self, now=self.now)
         self.rec = _register_online_pool_card(self.name, "inst-1", accel=accel, high_mem=accel == "A100", now=self.now)
-        self.hb = dict(sessions=[], sample_id="同步", observed_at=self.now+1, sync_protocol=1, drive_sync_ready=True,
+        self.hb = dict(sessions=[], sample_id="同步", observed_at=self.now+1, prepare_cancel_protocol=2, sync_protocol=1, drive_sync_ready=True,
                        drive_scope_level="full", drive_share_protocol=1, drive_share_ready=True, drive_setup_code="ready")
         AG.provider_record_heartbeat(self.pid, self.hb, provider_id="p1", t=self.now+1)
         with DB.colab_write_tx("合成成员目录绑定") as conn:
@@ -698,12 +724,12 @@ class PoolFlow(PoolFixture, MediumTest):
         self.assertEqual(cancel["drive_stage"], "cancel_prepare")
         self.transaction(lambda conn, grab, card: card.update(start_fail_count=3, hold_after_cancel=True))
         with patch.object(sync.attempts, "_enter_releasing_in_tx", return_value=None):
-            self.assertFalse(self.exchange(dict(cancel, state="prepare_cancelled")))
+            self.assertFalse(self.exchange(cancel_receipt(cancel)))
         card = self.saved_card()
         self.assertTrue(card["release_after_cancel"])
         self.assertEqual(card["cancel_progress"]["last_error_code"], "release_pending")
         self.assertEqual(card["state"], "reconcile_hold")
-        self.assertFalse(self.exchange(dict(cancel, state="prepare_cancelled")))
+        self.assertFalse(self.exchange(cancel_receipt(cancel)))
         card = self.saved_card()
         self.assertNotIn("release_after_cancel", card)
         self.assertEqual(card["state"], "releasing")
@@ -739,7 +765,7 @@ class PoolFlow(PoolFixture, MediumTest):
             self.assertEqual(card.get("start_fail_count"), count)
             self.assertNotIn("stop_op_id", card)
             self.assertFalse(card.get("release_after_cancel"))
-            ack = dict(cancel, state="prepare_cancelled")
+            ack = cancel_receipt(cancel)
             self.assertEqual(self.exchange(dict(ack, attempt_id="old")), [cancel])
             self.assertFalse(self.exchange(ack))
             self.assertFalse(self.exchange(ack))
@@ -1900,11 +1926,11 @@ class ManagedSession(MediumTest):
         return auth_provider.run_with_auth(run, managed_check=managed_check)
 
     def status(self, name, local, *, inspect_drive=False, deadline=None, **control):
-        ok = bool(control) and G.update_control(self.guard, dict(local, vm_launch_op_id="launch", **control), time.monotonic())
+        ok = bool(control.get("drive_action") or control.get("prepare")) and G.update_control(self.guard, dict(local, vm_launch_op_id="launch", **control), time.monotonic())
         state = G.read_guard_state(self.guard)
         if inspect_drive:
             state.update(G.drive_status(state))
-        return dict(state, accepted=ok, drive_public_protocol=1)
+        return dict(state, accepted=ok, drive_public_protocol=1, prepare_cancel_capability="native", **G.prepare_summary(state))
 
     def step(self):
         self.host.reconciled = True
@@ -2780,6 +2806,20 @@ class ManagedSession(MediumTest):
             step.assert_called_once()
             self.assertEqual(step.call_args.args[0], job)
         self.assertNotIn(self.name, self.engine.retry)
+
+    def test_cancel_receipt_write_and_authorization_failures(self):
+        self.job.update(previous_gen=2, lease_gen=3, drive_stage="cancel_prepare")
+        self.host.reconciled = True
+        self.engine.current[self.name] = job = dict(self.job, deadline=time.monotonic()+60)
+        reply = cancel_receipt(job)
+        with patch.object(self.engine, "_receipt", return_value=False):
+            self.assertEqual(self.engine._save_cancel(job, reply, None), "receipt_store_failed")
+            self.host.reconciled = False
+            self.assertEqual(self.engine._save_cancel(job, reply, None), "grant_changed")
+        self.host.reconciled = True
+        with patch.object(self.host.state, "_save_unlocked", side_effect=OSError):
+            self.assertEqual(self.engine._save_cancel(job, reply, None), "receipt_store_failed")
+        self.assertFalse(self.engine.receipts())
 
     def test_cancel_guard(self):
         import fcntl

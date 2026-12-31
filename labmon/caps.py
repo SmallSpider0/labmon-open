@@ -1278,7 +1278,7 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
                        else (False, _cap_notice("unsup_colab_result_isolation"))),
     ),
     "colab_prepare_cancel": FeatureSpec(
-        "Colab 输入准备撤销", "受管实例可随租约回报原代撤销记录",
+        "Colab 输入准备撤销", "按启动号和代次核验撤销记录，已核实的旧版单槽可限次兼容撤销",
         lambda c, rt: FEATURE_NEEDS["colab_runtime_guard"].check(c, rt),
     ),
     "colab_runtime_guard": FeatureSpec(

@@ -316,6 +316,13 @@ class HostCapsTest(_CapsFixture, SmallTest):
         self.assertTrue(AG.COLAB_POOL_OPS.isdisjoint(CP.SSH_OPS))
         self.assertTrue(AG.COLAB_POOL_OPS.isdisjoint(CP.EPHEMERAL_AGENT_OPS))
 
+    def test_prepare_cancel_is_separate_from_guard_version(self):
+        from labmon import colab_vm_guard as guard
+        profile = CP.CAP_PROFILES["colab_pool"]
+        caps = CP.host_caps(dict(profile.cfg), pool_map=profile.pool_map)
+        self.assertTrue(CP.FEATURE_NEEDS["colab_prepare_cancel"].check(caps, None)[0])
+        self.assertEqual((guard.VERSION, guard.PREPARE_CANCEL_PROTOCOL), (1, 2))
+
     def test_cap_profiles_cover_all_orthogonal_axes(self):
         """元测试：CAP_PROFILES 必须覆盖全部枚举值（source/link/runner/disk_scan/lifetime/billing/platform_ops/tenancy/keepalive）。"""
         seen: dict[str, set] = {

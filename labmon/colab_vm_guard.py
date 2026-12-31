@@ -14,12 +14,13 @@ import time
 import urllib.parse
 import urllib.request
 
-from .colab_vm_isolation import (
+from .colab_vm_isolation import (  # noqa: F401 — 导出 cancel_proven 供远端 guard 模块读取
     DRIVE_KEYS, IDENTITY, RESULT_RESCUE_HARD_S, RESULT_RESCUE_S, _bind, _sync_dir, archive_attempt,
-    disk_block, prepare_summary, guard_report, guard_slot, guard_slots, identity, verify_archive,
+    cancel_proven as cancel_proven, disk_block, prepare_summary, guard_report, guard_slot, guard_slots, identity, verify_archive,
 )
 
 VERSION = 1
+PREPARE_CANCEL_PROTOCOL = 2
 PUBLIC_PROTOCOL = 1
 RECOVERY_PROTOCOL = 1
 RECOVERY_CANCEL_PROTOCOL = 1
@@ -495,7 +496,37 @@ def _cancel_replay(cancelled, aid, gen, report):
     return cancelled[aid] == gen or _reject(report, "generation_changed")
 
 
-def _cancel_prepare(root, state, aid, gen, *, now=0, append=None, report=None):
+def _compat_check(root, request):
+    """双锁内重新读盘。旧代实例全部换租后可删。"""
+    vm = read_guard_state(root)
+    if (identity(vm) != identity(request) or not all(identity(vm))
+            or not vm.get("vm_launch_op_id") or vm["vm_launch_op_id"] != request.get("vm_launch_op_id")):
+        return "identity_mismatch"
+    if type(vm["lease_gen"]) is not int or vm["lease_gen"] + 1 != request["next_gen"]:
+        return "generation_changed"
+    if (not _idle_generation(vm, request) or vm.get("cleaned") is not True
+            or any(vm.get(k) for k in ("shared", "stop_requested", "release_claimed", "prepare_append"))
+            or recovery_protected(vm) or request.get("append_slot") or request.get("release_after_cancel")):
+        return "guard_compat_unsafe"
+    return _compat_compute(root, vm)
+
+
+def _compat_compute(root, vm):
+    try:
+        if not _live_guard(root, vm):
+            return "guard_not_live"
+        sys.path.insert(0, vm["worker_home"])
+        try:
+            compute, _ = inspect_attempt(vm, require_empty=True)
+        finally:
+            sys.path.pop(0)
+    except (ImportError, OSError, ValueError, KeyError, TypeError, AttributeError):
+        return "guard_state_unknown"
+    if compute != "ended":
+        return "guard_state_unknown" if compute == "unknown" else "guard_compat_unsafe"
+
+
+def _cancel_prepare(root, state, aid, gen, *, now=0, append=None, report=None, compat=None):
     """调用方持看门狗锁。独立写入者退出后，一并封住已过期的旧准备与目标。"""
     if not aid or type(gen) is not int or gen <= 0:
         return _reject(report, "identity_mismatch")
@@ -510,6 +541,10 @@ def _cancel_prepare(root, state, aid, gen, *, now=0, append=None, report=None):
     with _drive_lock(root, state["instance_id"]) as acquired:
         if not acquired:
             return _reject(report, "drive_writer_busy")
+        if compat is not None:
+            error = _compat_check(root, compat)
+            if error:
+                return _reject(report, error)
         return _publish_cancel(root, state, targets, report)
 
 
@@ -529,12 +564,24 @@ def _idle_generation(vm, request):
             and request.get("next_gen") == vm["lease_gen"] + 1 and vm.get("compute_state") == "ended")
 
 
-def _cancel_control(root, vm, request, now, report):
+def _cancel_control(root, vm, request, now, report, *, compat=False):
     append = bool(request.get("append_slot"))
-    if not append and (_stop_blocks_start(vm) or not _idle_generation(vm, request)):
+    if not compat and not append and (_stop_blocks_start(vm) or not _idle_generation(vm, request)):
         return _reject(report, "prepare_active")
     return _cancel_prepare(root, vm, request.get("cancel_attempt_id"), request.get("next_gen"),
-                           now=now, append=append, report=report)
+                           now=now, append=append, report=report, compat=request if compat else None)
+
+
+def compat_cancel(root, request, report, digest):
+    """仅供前代实例一次性撤销。存量换租后可删，绝不进入其他控制分支。"""
+    import hashlib
+    with locked(root):
+        if hashlib.sha256((root / "guard.py").read_bytes()).hexdigest() != digest:
+            return _reject(report, "guard_protocol_unknown")
+        vm = read_guard_state(root)
+        now = time.monotonic()
+        vm["control_seen"] = now
+        return _cancel_control(root, vm, request, now, report, compat=True)
 
 
 def _append_ready(vm, request):

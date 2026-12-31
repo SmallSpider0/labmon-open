@@ -43,6 +43,15 @@ def _hold_values(tree):
 
 
 class Lifecycle(SmallTest):
+    def test_cancel_progress_migration_and_immediate_diagnostics(self):
+        from labmon.colab_pool import model, sync
+        raw = dict(retry_count=24, last_error_code="guard_auth_error")
+        progress = model.cancel_progress(100, {}, 0, raw)
+        self.assertEqual((progress["compat_attempts"], progress["cancel_mode"]), (0, "normal"))
+        self.assertIn("授权失效", sync.cancel_message(progress))
+        progress.update(compat_attempts=3, cancel_mode="probe_only", cancel_protocol=1, last_step="guard_compat")
+        self.assertEqual(model.cancel_progress(100, {}, 0, progress), progress)
+
     def test_recovery_protection_is_shared(self):
         protected = lifecycle.recovery_protected
         self.assertIs(protected, colab_host_guard.recovery_protected)

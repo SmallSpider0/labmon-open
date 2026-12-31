@@ -9,6 +9,7 @@ import threading
 
 from . import colab_cli as CC, colab_drive as CD, colab_drive_sync as DS, colab_relay as CR
 from .colab_vm_guard import DRIVE_KEYS, IDENTITY
+from .colab_vm_isolation import cancel_proven
 from . import colab_sync_receipts as SR, util
 from .colab_pool.model import session_index
 
@@ -19,6 +20,28 @@ _FINISHING_STAGES = frozenset(("preparing", "cancel_prepare", "pushing_ckpt", "f
 _VERIFY_SKIP_REASONS = frozenset(("final_ok_false", "verify_mismatch", "invalid_delivery",
                                   "unreconciled", "provider_stopping", "grant_missing", "deadline_expired",
                                   "grant_replaced", "grant_changed"))
+
+
+def _guard_failure(exc, step):
+    if isinstance(exc, CR.ProbeError):
+        kind = exc.kind
+        if kind in ("stop_identity", "stop_endpoint", "stop_missing"):
+            return "identity_mismatch"
+        return {"timeout": "guard_timeout", "auth": "guard_auth_error", "stop_changed": "generation_changed",
+                "stop_guard_version": "guard_protocol_unknown", "guard_reply_invalid": "guard_reply_invalid",
+                "guard_request_invalid": "guard_request_invalid", "guard_state_unknown": "guard_state_unknown"
+                }.get(kind, "guard_transport_error")
+    if isinstance(exc, TimeoutError):
+        return "session_lock_busy" if step == "guard_lock" else "guard_timeout"
+    if isinstance(exc, OSError):
+        return "guard_transport_error"
+    if isinstance(exc, (ValueError, KeyError, TypeError)):
+        return "guard_request_invalid"
+    return "remote_error"
+
+
+def _proven(job, reply):
+    return cancel_proven(reply, job["vm_launch_op_id"], job["attempt_id"], job["lease_gen"])
 
 
 def _failure_reason(exc):
@@ -50,6 +73,8 @@ def _pending(receipt, job):
         return False
     if not SR.matches(receipt, job):
         return False
+    if receipt["state"] == "prepare_cancelled" and not _proven(job, receipt):
+        return False
     if receipt["state"] == "ready" and job.get("public"):
         if receipt.get("public_key") != DS.public_key(job["pool_id"], job["public_binding"]):
             return False
@@ -68,6 +93,8 @@ def _saved_receipt(local, job):
 def _same_grant(current, job):
     """普通续期沿用授权，撤销、暂停或切换准备阶段后不再沿用。"""
     return (_same_assignment(current, job)
+            and all(current.get(k) == job.get(k) for k in ("cancel_mode", "compat_ticket", "release_after_cancel",
+                                                          "previous_lease_id", "cleaned_attempt_id", "cancel_block"))
             and (current["drive_stage"] == "revoke") == (job["drive_stage"] == "revoke")
             and (current["drive_stage"] == "cancel_prepare") == (job["drive_stage"] == "cancel_prepare")
             and (current["drive_stage"] == "preparing") == (job["drive_stage"] == "preparing"))
@@ -113,7 +140,7 @@ class _SyncLog:
 
     def __call__(self, step, exc=None, reason=None):
         from .colab_host import _host_log
-        if step not in ("guard_lock", "guard_inspect", "guard_reserve", "guard_progress", "guard_verify",
+        if step not in (*SR.CANCEL_STEPS, "guard_progress", "guard_verify",
                         "guard_accept", "guard_fail", "writer", "auth", "need_script", "upload", "exec", "cleanup",
                         "report", "transfer_done", "verify_skip", "verified", "done"):
             step = "other"
@@ -136,6 +163,7 @@ class AutoSync:
         self.active = set()
         self.current = {}
         self.rotation = SR.Rotation()
+        self.error_rotation = SR.Rotation()
         self.retry = {}
         self._finishing_since = {}
         self.writers = [threading.Lock() for _ in range(64)]
@@ -216,6 +244,10 @@ class AutoSync:
             slots = here.get("slot_receipts") or {}
             pending = {aid: r for aid, r in slots.items() if keep(r, (name, aid))}
             updates = {}
+            plan = plans.get(name) or {}
+            hold = plan.get("attempt_id") if plan.get("drive_stage") == "cancel_prepare" else None
+            if here.get("cancel_hold") != hold and here.get("cancel_hold") not in deferred:
+                updates["cancel_hold"] = hold
             if pending != slots:
                 updates["slot_receipts"] = pending
             if here.get("sync_receipt") and not keep(here["sync_receipt"], name):
@@ -284,7 +316,7 @@ class AutoSync:
                 if (host.sharing.runtime is None and job["drive_stage"] not in ("cancel_prepare", "revoke")
                         and not accept_only and not board_verified):
                     continue
-                if name in self.active or util.monotonic() < self.retry.get(name, (0, 0))[1]:
+                if job.get("probe_wait_s") or name in self.active or util.monotonic() < self.retry.get(name, (0, 0))[1]:
                     continue
                 self.active.add(name)
                 self.pool.submit(self._work, name, job)
@@ -326,7 +358,7 @@ class AutoSync:
                     failed = self.step(job, log)
         except Exception as exc:
             log(log.step, exc)
-            failed = "remote_error"
+            failed = _guard_failure(exc, log.step)
             reason = _failure_reason(exc)
             if not reason or not self._authorized(job):
                 return
@@ -344,14 +376,19 @@ class AutoSync:
                 except Exception as report_error:
                     log("guard_fail", report_error)
         finally:
-            with self.lock:
-                self.active.discard(key)
-                if _same_stage(self.current.get(key), job):
-                    count = self.retry.get(key, (0, 0))[0]+1 if failed else 0
-                    delay = (5, 15, 30, 60, 120)[min(count, 5)-1]*random.uniform(.9, 1.1) if count else 30
-                    self.retry[key] = count, util.monotonic() + delay, failed
-                else:
-                    self.retry.pop(key, None)
+            self._record_retry(key, job, failed, log.step)
+
+    def _record_retry(self, key, job, failed, step):
+        with self.lock:
+            self.active.discard(key)
+            if not _same_stage(self.current.get(key), job):
+                self.retry.pop(key, None)
+                return
+            count = self.retry.get(key, (0, 0))[0]+1 if failed else 0
+            delay = (5, 15, 30, 60, 120)[min(count, 5)-1]*random.uniform(.9, 1.1) if count else 30
+            if job["drive_stage"] == "cancel_prepare" and (SR.probe_only(failed, count) or job.get("cancel_mode") == "probe_only"):
+                delay = SR.PROBE_DELAY
+            self.retry[key] = count, util.monotonic() + delay, failed, step, job.get("_capability"), job.get("_ready")
 
     @staticmethod
     def _identity(job):
@@ -430,10 +467,18 @@ class AutoSync:
     def cancel_errors(self):
         """只回传原尝试、代次和短码，禁止回传异常原文。"""
         with self.lock:
-            return [dict(attempt_id=job["attempt_id"], lease_gen=job["lease_gen"], code=retry[2],
-                         count=retry[0], delay=max(0, int(retry[1]-util.monotonic())))
-                    for key, job in self.current.items() if job["drive_stage"] == "cancel_prepare"
-                    and (retry := self.retry.get(key)) and len(retry) > 2 and retry[2] in SR.CANCEL_ERRORS][:SR.LIMIT]
+            pending = {}
+            for key, job in self.current.items():
+                retry = self.retry.get(key)
+                if job["drive_stage"] != "cancel_prepare" or not retry or len(retry) < 3 or retry[2] not in SR.CANCEL_ERRORS:
+                    continue
+                item = dict(attempt_id=job["attempt_id"], lease_gen=job["lease_gen"], code=retry[2],
+                            count=retry[0], delay=max(0, min(300, int(retry[1]-util.monotonic()))))
+                if len(retry) >= 6:
+                    item.update(last_step=retry[3], capability=retry[4], ready=retry[5] is True,
+                                compat_ticket=job.get("compat_ticket", 0))
+                pending[key] = item
+            return self.error_rotation.rotate(pending, {})
 
     @staticmethod
     def _reservation_error(job, prev, control, cancel):
@@ -448,22 +493,126 @@ class AutoSync:
         elif prev.get("guard_state") != "idle":
             return "prepare_active"
 
-    def _reserve(self, job, local, vm_status, cancel):
+    def _reserve(self, job, local, vm_status):
         prev = vm_status(local, "guard_inspect")
         if job.get("public") and prev.get("drive_public_protocol") != 1:
             raise DS.DriveSyncError("热卡需更新公共资源协议", kind="conflict")
-        control = (dict(drive_action="cancel_prepare", cancel_attempt_id=job["attempt_id"])
-                   if cancel else dict(prepare=job["attempt_id"]))
+        control = dict(prepare=job["attempt_id"])
         if job.get("public"):
             control["public_prepare_s"] = DS.PUBLIC_PREPARE_S
-        if error := self._reservation_error(job, prev, control, cancel):
+        if error := self._reservation_error(job, prev, control, False):
             return error
         if not self._authorized(job):
             return "grant_changed"
         ack = vm_status(dict(local, **prev), "guard_reserve", next_gen=job["lease_gen"], **control)
         if not ack.get("accepted"):
-            code = ack.get("reject_code")
-            return code if code in SR.CANCEL_ERRORS else "guard_rejected"
+            return "guard_rejected"
+
+    def _save_cancel(self, job, reply, log):
+        if not _proven(job, reply):
+            return "cancel_proof_missing"
+        if log:
+            log("receipt")
+        try:
+            saved = self._receipt(job, "prepare_cancelled", cancel_guard=reply["cancel_guard"])
+        except (OSError, ValueError, TypeError):
+            return "receipt_store_failed"
+        if not saved:
+            return "receipt_store_failed" if self._authorized(job) else "grant_changed"
+        if log:
+            log("done")
+
+    def _compat_control(self, job, local, prev, control):
+        ticket = job["compat_ticket"]
+        if (type(ticket) is not int or not 1 <= ticket <= SR.COMPAT_LIMIT or job.get("append_slot")
+                or job.get("release_after_cancel") or job["_capability"] != "legacy_generation"):
+            return "guard_compat_unsafe"
+        if (prev.get("slots") or prev.get("stop_requested") or prev.get("cleaned") is not True
+                or prev.get("compute_state") != "ended" or prev.get("guard_live") is not True):
+            return "guard_compat_unsafe"
+        # 同一看板授权在本机也只消费一次，包括丢包后重启和重复心跳。
+        binding = [job[k] for k in DRIVE_KEYS]
+        used = local.get("compat_used") or {}
+        if used.get("binding") == binding and used["ticket"] >= ticket:
+            return "guard_compat_failed"
+        self.host.state.note_managed_session(job["session_name"], dict(compat_used=dict(binding=binding, ticket=ticket)))
+        control["compat_cancel"] = True
+
+    def _cancel_write(self, job, local, prev, vm_status, control, log):
+        if job.get("cancel_mode") == "compat":
+            if not job.get("compat_ticket"):
+                return "guard_request_invalid"
+            if log:
+                log("guard_compat")
+            if error := self._compat_control(job, local, prev, control):
+                return error
+        if not self._authorized(job):
+            return "grant_changed"
+        step = "guard_compat" if control.get("compat_cancel") else "guard_reserve"
+        ack = vm_status(dict(local, **prev), step, drive_action="cancel_prepare", **control)
+        if ack.get("accepted") is True:
+            return self._save_cancel(job, ack, log)
+        code = ack.get("reject_code")
+        if isinstance(code, str) and code in SR.CANCEL_ERRORS:
+            return code
+        if ack.get("accepted") is not False:
+            return "guard_reply_invalid"
+        if job["_capability"] == "legacy_generation":
+            return "guard_compat_failed" if control.get("compat_cancel") else "guard_legacy_blocked"
+        return "guard_rejected"
+
+    @staticmethod
+    def _cancel_identity(job, prev):
+        if (prev.get("release_claimed") or prev.get("instance_id") != job["instance_id"]
+                or prev.get("vm_launch_op_id") != job["vm_launch_op_id"]):
+            return "identity_mismatch"
+        if job.get("cancel_mode") == "compat":
+            if not job.get("previous_lease_id") or job["previous_lease_id"] != prev.get("lease_id"):
+                return "identity_mismatch"
+            if job.get("cleaned_attempt_id") and job["cleaned_attempt_id"] != prev.get("attempt_id"):
+                return "identity_mismatch"
+        proof = prev.get("cancel_guard") or {}
+        records = proof.get("cancelled", {}) if isinstance(proof, dict) else None
+        if not isinstance(records, dict):
+            return "guard_reply_invalid"
+        known = records.get(job["attempt_id"])
+        if known is not None and known != job["lease_gen"]:
+            return "generation_changed"
+
+    @staticmethod
+    def _probe_result(job, cap):
+        code = job["cancel_block"]
+        job["_ready"] = cap != job.get("cancel_capability") or code in (
+            "guard_auth_error", "guard_timeout", "guard_transport_error", "guard_reply_invalid",
+            "remote_error", "guard_not_live", "identity_mismatch", "generation_changed")
+        return code
+
+    def _cancel(self, job, local, vm_status, log):
+        control = dict(cancel_attempt_id=job["attempt_id"], next_gen=job["lease_gen"])
+        job.update(_ready=False, _capability=None)
+        if job.get("cancel_mode") not in (None, "normal", "probe_only", "compat"):
+            return "guard_request_invalid"
+        prev = vm_status(local, "guard_inspect", cancel_attempt_id=job["attempt_id"])
+        cap = prev.get("prepare_cancel_capability")
+        job["_capability"] = cap if cap in SR.CAPABILITIES else "unknown"
+        if cap in ("unsupported", "legacy_list"):
+            return "guard_cancel_unsupported"
+        if cap not in ("native", "legacy_generation"):
+            return "guard_protocol_unknown"
+        if error := self._cancel_identity(job, prev):
+            return error
+        if error := self._reservation_error(job, prev, control, True):
+            return error
+        if _proven(job, prev):
+            return self._save_cancel(job, prev, log)
+        if prev.get("guard_live") is False and prev.get("guard_pid"):
+            return "guard_not_live"
+        if job.get("cancel_mode") == "probe_only":
+            return self._probe_result(job, cap)
+        # 旧端遇到未过期的其他准备只会拒收，等待过期再消耗兼容授权。
+        if cap == "legacy_generation" and prev.get("other_prepare_live"):
+            return "other_prepare"
+        return self._cancel_write(job, local, prev, vm_status, control, log)
 
     def step(self, job, log=None):
         host = self.host
@@ -482,19 +631,15 @@ class AutoSync:
                           execution_gen=job["execution_gen"], rc=job.get("rc"))
             return
         saved = _saved_receipt(local, job)
-        cancel = job["drive_stage"] == "cancel_prepare"
-        if cancel or job["drive_stage"] == "preparing":
-            if not cancel and saved:
+        if job["drive_stage"] == "cancel_prepare":
+            return self._cancel(job, local, vm_status, log)
+        if job["drive_stage"] == "preparing":
+            if saved:
                 return
-            if cancel or "previous_gen" in job:
-                error = self._reserve(job, local, vm_status, cancel)
+            if "previous_gen" in job:
+                error = self._reserve(job, local, vm_status)
                 if error:
                     return error
-                if cancel:
-                    self._receipt(job, "prepare_cancelled")
-                    if log:
-                        log("done")
-                    return
             ready = self._transfer(job, "prepare", log)
             if ready.get("marker") == "SYNC_IN_OK" and self._authorized(job):
                 fields = {}
