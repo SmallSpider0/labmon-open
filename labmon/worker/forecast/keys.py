@@ -2,7 +2,7 @@
 import json
 from collections import Counter
 from . import frontier as _F
-from .. import crash as _CR, deps as _DP, pure as _P, queue as _Q, sched as _S
+from .. import common as _C, crash as _CR, deps as _DP, pure as _P, queue as _Q, sched as _S
 from .base import (
     CPU_PLAN_STEP, ETA_PLAN_STEP_S, HIST_SHARE_PLAN_STEP_H, RAM_PLAN_STEP_GB, RUN_TOT_PLAN_STEP_M,
     SCRATCH_PLAN_STEP_GB, SPEC_ID, VRAM_PLAN_STEP_MB, _check_budget, _deadband_item, _instant_spec, _plan_sample, spec_key,
@@ -268,8 +268,8 @@ def _pending_specs(fc):
 
 
 def _fit_key(fc, specs):
-    """只比较能否放下。每次探测独占预约副本，绝不写回真实留卡表。"""
-    base, speers, now = fc.hosts[fc.host], fc.speers, fc.as_of
+    """比较试放结果与整机独占门控。每次探测独占预约副本，绝不写回真实留卡表。"""
+    base, now = fc.hosts[fc.host], fc.as_of
 
     cache = {}
 
@@ -297,20 +297,19 @@ def _fit_key(fc, specs):
     for x in specs:
         _check_budget()
         result.append(fits(x, base))
-        for h in sorted(speers.get(x["key"], {})):
+        for h in sorted(fc.speers.get(x["key"], {})):
             if h == fc.host:
                 continue
             if h not in hosts:
                 view = fc.hosts[h].get("shared_room")
                 if not view:
                     continue
-                room = _RoomHost(view, drop_book=True)
-                hosts[h] = room.at(now)
+                hosts[h] = _RoomHost(view, drop_book=True).at(now)
             result.append(fits(x, hosts[h]))
     # 即使另有资源不足，整机独占对外部 CPU 的门槛也必须立即生效。
     if any(x.get("excl") == "host" for rows in (specs, fc.reqs, base["jobs"]) for x in rows):
         result.append(fc.events["ext_cpu"])
-        result.extend(bool(s["cpu"]) for s in hosts.values())
+        result.extend(s["cpu"] is not None and s["cpu"] > _C.VOID_CPU for s in hosts.values())
     return tuple(result)
 
 

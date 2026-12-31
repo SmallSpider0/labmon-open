@@ -273,7 +273,6 @@ def _forecast_samples(worker, queues, wait, now, pol):
     ext_leg_u = frozenset(u for ex in (getattr(worker, "ext", None) or {}).values() if isinstance(ex, dict) and not _C.is_hold(ex.get("name")) for u in (ex.get("gpus") or ()))
     ks_cur = worker.ka_stuck()
     ka_stuck_u = frozenset(g["uuid"] for g in (worker.info.get("gpus") or ()) if isinstance(g, dict) and g.get("uuid") and _K.ka_card_stuck(ks_cur, g.get("i")))
-    ext_cpu_busy = bool(getattr(worker, "cpu_n", 0) >= 2 and float((worker.other.get("cpu") or 0.0)) > _C.VOID_CPU)
     bindings = {}
     claims = {q["key"]: _claim_input(q, bindings) for q in all_sh_qs}
     shared = tuple((q["key"], q["project"], fchs.get(backlog_group(q["shared"], q["project"], q.get("joint"))),
@@ -312,7 +311,7 @@ def _forecast_samples(worker, queues, wait, now, pol):
         "ext_gpu": ext_gp_u,
         "ext_legacy": ext_leg_u,
         "ka_stuck": ka_stuck_u,
-        "ext_cpu": ext_cpu_busy,
+        "ext_cpu": getattr(worker, "cpu_n", 0) >= 2 and float(worker.other.get("cpu") or 0.0) > _C.VOID_CPU,
         "contended": bool(contended_now),
         "stale_cap_cards": stale_cap_cards,
         "ext_profile": ext_prof_key,

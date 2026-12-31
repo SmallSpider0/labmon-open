@@ -652,10 +652,12 @@ class ProgressInputTest(UnitBase, MediumTest):
         self.w._vram_quota_gb = 39
         self.assertFalse(_progress(quota, snapshot(self.m.VOID_CPU + .1)))
 
-    def prepare_chain(self, count):
+    def prepare_chain(self, count, *, exclusive=False):
         self.hosts.freeze(START)
         lines = ["item-%d|true # vram=8 est_min=60" % i + (" after=item-%d" % (i - 1) if 0 < i < min(24, count - 2) else "")
                  for i in range(count)]
+        if exclusive:
+            lines[-1] += " excl=host"
         self.q, = self.hosts.queues({"batch": lines}, "sample")
         self.q["shared"] = "fleet"
         self.state = Path(self.q["state"])
@@ -699,13 +701,38 @@ class ProgressInputTest(UnitBase, MediumTest):
         self.assertFalse(new.key["dep_idx"])
         self.assertTrue(_progress(old.key, new.key), runtime._plan_changes(old.key, new.key))
 
-    def test_busy_pool_dependency_progress_keeps_deep_plan(self):
-        self.prepare_chain(256)
+    def start_runtime(self):
         rt = self.w._forecast_runtime
         with patch.object(process.ForecastProcess, "_supervise", return_value=None):
             proc = rt.process = process.ForecastProcess()
             proc.thread.join()
         self.addCleanup(rt.close)
+        return rt, proc
+
+    def test_pending_host_exclusive_preempts_on_busy_peer_cpu_crossing(self):
+        self.prepare_chain(2, exclusive=True)
+        boundary = self.capture(0)
+
+        def snapshot(cpu):
+            self.w.peer_st["z"]["shared_room"]["ocpu"] = cpu
+            return self.m.forecast.build_forecast_input(self.w, [self.q], [], {}, START, self.pol)
+
+        low, high = snapshot(self.m.VOID_CPU - .1), snapshot(self.m.VOID_CPU + .1)
+        # 两机都有在跑任务，试放始终失败。只有同伴的整机独占门控翻转。
+        self.assertFalse(_progress(low.key, high.key))
+        self.assertFalse(_progress(high.key, low.key))
+        self.assertEqual(low.key["fit"], (False, False, False, False))
+        self.assertEqual(high.key["fit"], (False, False, False, True))
+        for src in (snapshot(None), boundary):
+            self.assertTrue(_progress(low.key, src.key))
+        rt, proc = self.start_runtime()
+        for src, serial in ((low, 1), (boundary, 1), (high, 2)):
+            rt._dispatch(self.w, src, dict(start=monotonic(), solve=monotonic(), key=src.key), {})
+            self.assertEqual(proc.serial, serial)
+
+    def test_busy_pool_dependency_progress_keeps_deep_plan(self):
+        self.prepare_chain(256)
+        rt, proc = self.start_runtime()
         edge = 0
         for i in range(21):
             fc = self.capture(i)
