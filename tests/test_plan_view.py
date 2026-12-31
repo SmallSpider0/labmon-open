@@ -33,6 +33,70 @@ class PlanViewTest(SmallTest):
         self.a = entry("node-a", 1, [("first", 60), ("second", 180), ("extra", 240)])
         self.b = entry("node-b", 2, [("first", 120), ("second", 60)])
 
+    def test_tail_joint_version_and_waiting_projection(self):
+        entries = {"node-a": self.a, "node-b": self.b}
+        st, peer = self.b["status"], self.a["status"]
+        st["plan_meta"].update(complete=False, stale_reason="partial", aggregate_complete=True,
+                               precision=dict(far="bulk", far_complete=True))
+        st["plan"]["aggregate"] = dict(schema=1, projects={"tail": dict(total=2, eta=T + 600)},
+                                       joint={"reg": [3, plan_view.protocol.digest(["a", "b"])]})
+        st["waiting"] = [dict(project="tail", joint="reg", name="a")]
+        todo = dict(joint="reg", project="tail", generation=3, requirements={}, jobs=["b", "a"])
+        st["todo"].append(todo)
+        peer["t"] = T + 1
+        peer["todo"].append(dict(todo, generation=2, jobs=["old"]))
+        peer["shared_lists"].append(dict(joint="other", generation=9))
+        for update, valid in (({}, True), (dict(generation=2, empty=True), True),
+                              (dict(generation=3, empty=True), False), (dict(generation=4), False)):
+            with self.subTest(update=update):
+                peer["shared_lists"][-1] = dict(joint="reg", **update) if update else dict(joint="other", generation=9)
+                before = deepcopy(entries)
+                view = plan_view.by_host(entries)
+                selected = view["node-b"]["status"]
+                version = plan_view.version(selected)
+                self.assertEqual(version == plan_view.version(st), valid)
+                self.assertEqual(plan_view.version(view["node-a"]["status"]), version)
+                for host, row in view.items():
+                    meta = row["status"]["plan_meta"]
+                    reason = "not_winner" if host == "node-a" else None
+                    self.assertEqual(meta.get("aggregate_strip_reason"), reason if valid else "joint_generation")
+                    self.assertEqual(meta["plan_version"], st["plan_meta"]["plan_version"])
+                self.assertEqual(bool(list(plan_view.far_plans(view.values()))), valid)
+                self.assertEqual(bool(plan_view.project_ends(view, "tail")), valid)
+                self.assertEqual("aggregate" in selected["plan"], valid)
+                self.assertEqual(selected["plan_meta"]["aggregate_complete"], valid)
+                self.assertEqual(selected["plan_meta"]["precision"]["far_complete"], valid)
+                self.assertEqual(selected["plan"]["lanes"], st["plan"]["lanes"])
+                self.assertEqual(selected["waiting"][0]["name"], "a")
+                self.assertEqual(entries, before)
+
+    def test_joint_pending_matches_input_during_claims(self):
+        pv = plan_view.protocol
+        lane = dict(project="p", generation=3, joint="reg", requirements={}, jobs=["a", "b"])
+        summary = dict(schema=1, projects={"p": dict(total=2, eta=T + 600)}, joint={"reg": [3, pv.digest(["a", "b"])]})
+        st = dict(t=T, plan_meta=pv.metadata("h", "h", {"h": T}, T, 0, "partial"),
+                  plan=dict(t=T, lanes=[], aggregate=summary), todo=[lane], running=[])
+
+        def check(valid):
+            selected = pv.project({"h": st})["h"]
+            self.assertEqual("aggregate" in selected["plan"], valid)
+            self.assertEqual(plan_view.version(selected) == plan_view.version(st), valid)
+            self.assertEqual(selected["plan_meta"].get("aggregate_strip_reason"), None if valid else "joint_generation")
+
+        check(True)
+        lane["claimed"] = ["a"]
+        check(True)
+        lane.update(claimed=["c"], verify=["v"], frozen=["f"], jobs=["running", "f", "c", "v", "a", "b"])
+        st["running"] = [dict(project="p", joint="reg", name="running")]
+        check(True)
+        st["running"].clear()
+        lane["jobs"].remove("running")
+        check(True)
+        lane["jobs"][-1] = "replacement"
+        check(False)
+        del summary["joint"]
+        check(True)
+
     def check_pages(self, entries, selected):
         before = deepcopy(entries)
         by = {e["id"]: e for e in entries}

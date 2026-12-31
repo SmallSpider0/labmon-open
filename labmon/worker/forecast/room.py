@@ -3,7 +3,7 @@ from typing import Optional
 from . import res_index as _R
 from .. import common as _C, crash as _CR, keepalive as _K, pure as _P, sched as _S
 from ..pure import _fin, _norm_cr_spec, _rel_t1
-from .base import _apply_sim_gates, _check_budget, _iint, _init_card_cap, _init_ufull, _util_gate_mode
+from .base import _apply_sim_gates, _check_budget, _iint, _init_card_cap, _init_ufull, _util_gate_mode, ext_paused
 from .rate import _cr_sig, _cut_bar_retry, _dur_cut_on, _prefer_cards, _ps_cr_of, _ps_dur_info
 from .snapshot import _apply_ext_reg, _norm_ext_reg, _restore_clock, _room_count
 from .wake import HostVersions, count
@@ -156,6 +156,11 @@ class _RoomHost:
         self.reset_index()
         self.expired = float("inf")
 
+    def future(self, t):
+        if self.index:
+            return [at for at in self.index.starts if at > t]
+        return sorted(y["t0"] for y in self.own if y["t0"] is not None and y["t0"] > t)
+
     def instant(self, t):
         return not (self.waiters or self.repairs or self.S["cut"] or any((y["t0"] or t) > t for y in self.own))
 
@@ -218,6 +223,9 @@ class _RoomHost:
                 self._S_reg = s2
             return self._S_reg
         return self.S
+
+    def ext_paused(self, t):
+        return ext_paused(self.ext_reg, t)
 
     def apply_ext_reg(self, t):
         if not self.ext_reg or t < self.ext_t:
@@ -319,7 +327,7 @@ class _RoomHost:
     def place(self, x, t, end=None, _spec_done=False, cache=None, gpu_cpu_dyn=0.0, bar_u=None, indices=None, exact=False):
         """x 此刻在这台放不放得下（准入核心 place 判）：返回 (快照, 卡, 预计结束) 或 None（原因记在 why）。"""
         count(self.work, "place_calls")
-        if self.ext_reg and self.ext_reg[4] and t < self.ext_t:
+        if self.ext_paused(t):
             self.why, self.code, self.firm, self.res = "借来的主机：对方超出预留，暂不放行", "ext_gpu", True, False
             return None
         xh = x if _spec_done else self.spec_for(x, cache=cache)
@@ -429,7 +437,7 @@ class _RoomHost:
                 hold_ext = [ex for ex in (self.S.get("ext") or ()) if not (isinstance(ex, dict) and not ex.get("hold") and not _C.idle_job(ex))]
                 unk_n = len(unk) + len(unk_ext)
                 for ev_t in [t] + evs:
-                    if self.ext_reg and self.ext_reg[4] and ev_t < self.ext_t:
+                    if self.ext_paused(ev_t):
                         continue
                     S0: dict = dict(self._base_snap(ev_t), ext=hold_ext)
                     xh_u = xh

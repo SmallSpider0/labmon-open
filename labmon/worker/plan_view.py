@@ -209,29 +209,54 @@ def row_key(ln, job):
     return ln.get("project"), path, job.get("name")
 
 
-def joint_versions(states):
-    """每份登记取最新代。完整待办比滞后的预测优先，空清单可撤掉上一版最后一行。"""
+def joint_versions(states, evidence=None):
+    """按代次、快照时刻选择完整待办，同刻优先采用有明细的清单。"""
     versions, latest, pending = {}, {}, {}
     for st in states:
         for sl in st.get("shared_lists") or ():
             rid = sl.get("joint")
             if rid:
-                gen = sl.get("generation") or 0
-                versions[rid] = max(gen, versions.get(rid, 0))
-                at = (gen, st.get("t") or 0)
-                if sl.get("empty") and at > latest.get(rid, (-1, 0)):
-                    latest[rid], pending[rid] = at, set()
+                versions[rid] = max(sl.get("generation") or 0, versions.get(rid, 0))
+                if sl.get("empty"):
+                    _note_joint(st, sl, latest, pending, evidence, False)
         for lane in st.get("todo") or ():
-            rid = lane.get("joint")
-            if rid and "requirements" in lane:
-                at = (lane.get("generation") or 0, st.get("t") or 0)
-                if at >= latest.get(rid, (-1, 0)):
-                    latest[rid], pending[rid] = at, set(lane["jobs"])
+            if lane.get("joint") and "requirements" in lane:
+                _note_joint(st, lane, latest, pending, evidence, True)
     return versions, {rid: ns for rid, ns in pending.items() if latest[rid][0] >= versions.get(rid, 0)}
 
 
 def _generation(lane, gens):
     return (lane.get("generation") or 0) >= gens.get(lane["joint"], 0)
+
+
+def _note_joint(st, lane, latest, pending, evidence, detail):
+    rid = lane["joint"]
+    at = (lane.get("generation") or 0, st.get("t") or 0, detail)
+    if at < latest.get(rid, (-1, 0, False)):
+        return
+    latest[rid] = at
+    pending[rid] = set(lane["jobs"]) if detail else set()
+    if evidence is not None:
+        evidence[rid] = lane
+
+
+def _summary_valid(leader, versions, evidence, live):
+    gens, pending = versions
+    summary = (leader.get("plan") or {}).get("aggregate") or {}
+    for rid, (gen, stamp) in summary.get("joint", {}).items():
+        lane = evidence.get(rid, {})
+        current = lane.get("generation") or 0
+        if max(gens.get(rid, 0), current) > gen:
+            return False
+        if rid not in pending or current < gen:
+            continue
+        names = pending[rid]
+        # 新认领仍在完整待办里。发布前已占用、冻结或待核验的行则不在推演输入里。
+        if digest(sorted(names)) != stamp:
+            available = sorted(n for n in names if row_key(lane, {"name": n}) not in live)
+            if digest(available) != stamp:
+                return False
+    return True
 
 
 def current_row(lane, name, versions):
@@ -458,7 +483,8 @@ def _project_component(members, winner, meta, offline, skews):
         meta = dict(meta, complete=False, stale_reason="peer_stale")
     # 独立请求只参与本机运行比对，不能占用其他主机的同名清单行。
     live = {}
-    versions = joint_versions(members.values())
+    evidence = {}
+    versions = joint_versions(members.values(), evidence)
     for st in members.values():
         for j in st.get("running") or ():
             key = row_key(j, j)
@@ -471,7 +497,7 @@ def _project_component(members, winner, meta, offline, skews):
         projected = {h: _project_member(st, leader, h == winner, meta, live, versions, private.get(h))
                      for h, st in members.items()}
         if not (len(members) > 1 or leader.get("plan_meta") or leader.get("running")) or not _conflict(projected, skews):
-            return _summary(projected, winner, meta)
+            return _summary(projected, winner, meta, _summary_valid(leader, versions, evidence, live))
         reason = "conflict"
     else:
         reason = "job_policy"
@@ -481,13 +507,13 @@ def _project_component(members, winner, meta, offline, skews):
     return _summary(rejected, winner, meta)
 
 
-def _summary(projected, winner, meta):
+def _summary(projected, winner, meta, summary_valid=True):
     """成员共用发布者的撤销状态。只有发布者携带桶，落选副本不参与版本计算。"""
     owner = projected[winner]
     reason = meta.get("stale_reason")
     if reason == "partial":
         reason = next((r for s in projected.values() if (r := s["plan_meta"].get("aggregate_strip_reason"))
-                       and r != "not_winner"), None)
+                       and r != "not_winner"), None if summary_valid else "joint_generation")
         if not reason and owner["plan"].get("aggregate"):
             return projected
         reason = reason or "missing"

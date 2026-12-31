@@ -159,7 +159,7 @@ class _Placement(_PoolState):
                     if V.card_cap and not V._cc_ready:
                         V.init_cc(t)
                     def _chk_dyn(c_d, S_p, _V=V):
-                        if _V.ext_reg and _V.ext_reg[4] and t < _V.ext_t:
+                        if _V.ext_paused(t):
                             return None
                         cx = self._cand_job(c_d["s"], c_d["r"], t)
                         xr, _, _ = _apply_sim_gates(cx, S_p, t, card_cap=_V.card_cap,

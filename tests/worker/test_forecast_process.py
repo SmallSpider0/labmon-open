@@ -25,6 +25,25 @@ from tools import forecast_bench as bench
 
 
 class RefinementTest(MediumTest):
+    def test_joint_evidence_matches_count_and_local_tails(self):
+        q = dict(lane("p", 480, joint="reg"), generation=3)
+        src = workload([q], cards=1)
+        clock = BudgetClock(fixed=0)
+        with (patch.object(worker.common, "FORECAST_BUDGET_S", .3),
+              patch.object(worker.forecast, "_time", clock),
+              patch.multiple(process, monotonic=clock.monotonic)):
+            counted, marks = process._step(src, lambda: False, 0, 0)
+        self.assertTrue(marks["capped"])
+        regular, _ = process._step(src, lambda: False, 1, 300)
+        src.queues = (list(src.queues[1].values()), {}, {}, *src.queues[3:])
+        local, _ = process._step(src, lambda: False, 1, 300)
+        expected = {"reg": [3, worker.plan_view.digest(sorted(q["jobs"]))]}
+        for data in (counted, regular, local):
+            self.assertEqual(data["plan"]["aggregate"]["joint"], expected)
+        src.queues[0][0] = dict(src.queues[0][0], generation=4)
+        updated, _ = process._step(src, lambda: False, 1, 300)
+        self.assertNotEqual(local["plan_meta"]["plan_version"], updated["plan_meta"]["plan_version"])
+
     def test_medium_joint_progresses_to_completion(self):
         source = workload([lane("p", 640, minutes=6, joint="j")], [lane("q", 480, minutes=6)], limits=(8, 8))
         # 同步驱动子进程的求解循环，逐档收取，避免较快的下一档覆盖单槽。

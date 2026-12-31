@@ -2,7 +2,7 @@
 import time as _time
 from ..pure import _fin
 from .base import _check_budget, _forecast_start, _forecast_work
-from .passes import _ForecastRun, _prefix as _prefix
+from .passes import _ForecastRun, _prefix as _prefix  # noqa: F401
 
 
 def solve_forecast(fc, marks=None):

@@ -318,16 +318,21 @@ def _ps_apply_t1(y, new_t1, new_vrel_t, set_end, rows=None, ends_at=None, live_o
         for dst in (eo, y.get("_book"), ly):
             if dst is not None:
                 dst.update(_run_fields(y))
+    _ps_sync(y, new_t1, set_end, has_real, eo)
+    if rows is not None and y.get("_row_i") is not None:
+        rows[y["_row_i"]][3] = new_t1
+    if ends_at is not None and y.get("_ea_i") is not None:
+        ends_at[y["_ea_i"]] = new_t1
+
+
+def _ps_sync(y, new_t1, set_end, has_real=True, eo=None):
+    """精确行与远景槽位共用并行额度、依赖和公平账本的改期引用。"""
     if y.get("_run_ref") is not None:
         y["_run_ref"][2] = new_t1
     pr = eo["project"] if eo is not None else (y.get("project") or (y["_run_ref"][0] if y.get("_run_ref") is not None else None))
     nm = eo["name"] if eo is not None else y.get("name")
     if has_real and pr and nm and not y.get("hold"):
         set_end((pr, nm), _dep_time(y))
-    if rows is not None and y.get("_row_i") is not None:
-        rows[y["_row_i"]][3] = new_t1
-    if ends_at is not None and y.get("_ea_i") is not None:
-        ends_at[y["_ea_i"]] = new_t1
     if y.get("_asim") is not None:
         y["_asim"][3] = new_t1
 
@@ -340,7 +345,7 @@ def _cr_wire(cr_spec):
     return ns
 
 
-def _cr_at(cr_spec, k=1):
+def _cr_at(cr_spec, k: float = 1):
     """按并发度 k 从标量或分档 c_ref 规格取参考并发度（唯一实现，缺省或 <=1.05 按 1.0，#962）。"""
     if isinstance(cr_spec, dict):
         kk = _S.conc_key(k)
@@ -439,22 +444,42 @@ def _ps_factor(y, jobs, model=None, cache=None):
     gs = y.get("gpus") or ()
     if y.get("hold") or y.get("vrel") or not gs:
         return 1.0
+    # 单卡按单跑利用率估算，无并发曲线或参考归一化时，只需同卡总负载。
+    if len(gs) == 1 and not y.get("durk") and not y.get("_ps_k") and not y.get("_ps_cr"):
+        util = y.get("util")
+        if not util:
+            return 1.0
+        if _fin(util) and 0 < util <= 100:
+            return _ps_util_factor(util, 1., jobs, gs)
+    return _ps_curve_factor(y, jobs, gs, model, cache)
+
+
+def _ps_curve_factor(y, jobs, gs, model, cache):
     k = sum(sum(1 for o in jobs if not o.get("hold") and not o.get("vrel") and u in (o.get("gpus") or ())) for u in gs) / len(gs)
     cr_raw = y.get("_ps_cr")
     c_ref = _cr_at(cr_raw, k)
     dk_fn = y.get("durk")
     if dk_fn is not None:
-        d1, _, cr1 = _ps_dur_info(dk_fn, 1, model, y.get("_dur1"), None, cache, fallback_cr=cr_raw)
-        dk, _, crk = _ps_dur_info(dk_fn, k, model, y.get("_dur1"), None, cache, fallback_cr=cr_raw)
-        if k > 1.0 + 1e-9 and _fin(d1) and _fin(dk) and d1 > 0 and dk > 0 and abs(float(dk) - float(d1)) > 1e-6:
-            return max(0.25, min(12.0, float(dk) / float(d1)))
-        c_ref = crk if crk > 1.05 else cr1
-    else:
-        pk = y.get("_ps_k")
-        if k > 1.0 + 1e-9 and pk:
-            fv = pk.get(_S.conc_key(k))
-            if _fin(fv) and fv > 0 and abs(float(fv) - 1.0) > 1e-6:
-                return max(0.25, min(12.0, float(fv)))
+        return _ps_measured(y, jobs, gs, model, cache, k, dk_fn, cr_raw)
+    pk = y.get("_ps_k")
+    if k > 1.0 + 1e-9 and pk:
+        fv = pk.get(_S.conc_key(k))
+        if _fin(fv) and fv > 0 and abs(float(fv) - 1.0) > 1e-6:
+            return max(0.25, min(12.0, float(fv)))
+    return _ps_fallback(y, jobs, gs, k, c_ref)
+
+
+def _ps_measured(y, jobs, gs, model, cache, k, dk_fn, cr_raw):
+    d1, _, cr1 = _ps_dur_info(dk_fn, 1, model, y.get("_dur1"), None, cache, fallback_cr=cr_raw)
+    dk, _, crk = _ps_dur_info(dk_fn, k, model, y.get("_dur1"), None, cache, fallback_cr=cr_raw)
+    if (k > 1.0 + 1e-9 and d1 is not None and dk is not None and _fin(d1) and _fin(dk)
+            and d1 > 0 and dk > 0 and abs(float(dk) - float(d1)) > 1e-6):
+        return max(0.25, min(12.0, float(dk) / float(d1)))
+    c_ref = crk if crk > 1.05 else cr1
+    return _ps_fallback(y, jobs, gs, k, c_ref)
+
+
+def _ps_fallback(y, jobs, gs, k, c_ref):
     if k <= 1.0 + 1e-9 and c_ref <= 1.05:
         return 1.0
     u_val = y.get("util")
@@ -476,17 +501,18 @@ def _ps_targets(index, jobs, dirty, skip):
     return index.affected(dirty)
 
 
-def _ps_recalc(jobs, t, dirty_cards, model=None, cache=None, skip=None, on_update=None, index=None):
+def _ps_recalc(jobs, t, dirty_cards, model=None, cache=None, skip=None, on_update=None, index=None, peers=None):
     """离散事件点推进剩余工作量并重算同卡在跑任务 t1（#920/#962）。"""
     if not dirty_cards:
         return
+    active = jobs if peers is None else peers
     for y in _ps_targets(index, jobs, dirty_cards, skip):
         if y is skip or y.get("vrel") or not y.get("_ps"):
             continue
         lt, rem, d0, old_f = y["_ps"]
         if t > lt:
             rem = max(0.0, rem - (t - lt) / (d0 * old_f))
-        new_f = _ps_factor(y, index.affected(y["gpus"]) if index else jobs, model, cache)
+        new_f = _ps_factor(y, index.affected(y["gpus"]) if index else active, model, cache)
         if y.get("_ps_fmin") and new_f < y["_ps_fmin"]:
             new_f = float(y["_ps_fmin"])
         if abs(new_f - old_f) <= 1e-9:
@@ -595,3 +621,49 @@ def _make_pk_durk(du, cu, pk, c_ref=1.0, base=None):
         return out
     f._fluid_ck = ("pk", round(float(du), 4), None if cu is None else round(float(cu), 4), _cr_sig(cr_n), tuple(sorted(km.items())))
     return f
+
+
+def _fluid_dk_sig(r, models=(), cache=None, sig_memo=None):
+    """按 O(1) 语义键 _fluid_ck 或并发倍率曲线计算 durk 闭包语义签名（真实 dur_k/_make_pk_durk 零次调用 duration/base_name，#920）。"""
+    dk = r.get("durk")
+    if dk is None:
+        return None
+    fck = getattr(dk, "_fluid_ck", None)
+    if fck is not None:
+        return fck
+    has_m = bool(getattr(dk, "_has_model", False))
+    ms = tuple(sorted(set(models))) if (has_m and models) else (None,)
+    mk = (id(dk), ms)
+    if sig_memo is not None and mk in sig_memo:
+        return sig_memo[mk]
+    dur1, cut1 = r.get("dur"), r.get("cut")
+    cr_fb = r.get("c_ref", 1.0)
+    rows = []
+    for m in ms:
+        d1, c1, _ = _ps_dur_info(dk, 1, m, dur1, cut1, cache, fallback_cr=cr_fb)
+        km = _ps_k_of(dk, dur1, m, cache)
+        crm = _ps_cr_of(dk, dur1, m, cache, fallback_cr=cr_fb)
+        rows.append((m, None if d1 is None else round(float(d1), 4),
+                     None if c1 is None else round(float(c1), 4),
+                     _cr_sig(crm),
+                     tuple(sorted(km.items())) if km else None))
+    sig = (has_m, tuple(rows))
+    if sig_memo is not None:
+        sig_memo[mk] = sig
+    return sig
+
+
+def _fluid_spec_id(r, allowed=None, par_gate=False, models=(), cache=None, sig_memo=None):
+    """流体同质规格键（资源/时长/语义 durk 曲线/c_ref/限卡/吃满门控口径，忽略 _orig_i/_bn 元字段，#920/#962）。"""
+    al = None if allowed is None else tuple(allowed)
+    cr_r = _cr_sig(r.get("c_ref"))
+    return (
+        int(r.get("ngpu") or 0), round(float(r.get("vram") or 0.0), 3), r.get("src"),
+        round(float(r.get("ram") or 0.0), 3), r.get("ram_src"),
+        round(float(r.get("cpus") or 0.0), 3), r.get("cpu_src"), r.get("scratch", 0.0), r.get("scratch_error"),
+        r.get("excl"), bool(r.get("share_gpu")), r.get("tag"),
+        r.get("admit_min"), round(float(r.get("dur") or 0.0), 4),
+        None if r.get("cut") is None else round(float(r["cut"]), 4), r.get("cut_base"),
+        None if r.get("util") is None else round(float(r["util"]), 2), cr_r,
+        _fluid_dk_sig(r, models=models, cache=cache, sig_memo=sig_memo), al, bool(par_gate),
+    )

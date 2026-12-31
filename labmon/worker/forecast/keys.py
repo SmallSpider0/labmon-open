@@ -14,9 +14,13 @@ from .snapshot import _idle_mask, room_key
 FORECAST_SOFT_MIN_S = 60         # 连续估计变化距上次发布至少等一分钟
 
 
-def _input_counts(lanes, marks):
+def _active_queues(lanes):
     qs, shl, shared = lanes[:3]
-    active = [q for q in list(qs) + [v for k, v in shl.items() if shared[k]["fc"]] if q["jobs"]]
+    return [q for q in list(qs) + [v for k, v in shl.items() if shared[k]["fc"]] if q["jobs"]]
+
+
+def _input_counts(lanes, marks):
+    active = _active_queues(lanes)
     waits = {(_Q.run_key(q, x["name"]), x["name"]): _DP.dep_keys(x, q["project"]) for q in active
              for x in (_F.dependency_rows(q["jobs"]) if _F.FORECAST_FRONTIER else q["jobs"])}
     marks.update(input_lanes=len(active), input_jobs=sum(len(q["jobs"]) for q in active),
