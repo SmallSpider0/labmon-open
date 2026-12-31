@@ -3707,7 +3707,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
 
     def _forecast_idle(self):
         rt = self._forecast_runtime
-        if rt.status_frame and rt.poll(self):
+        before = self.forecast_diag
+        if rt.status_frame and (rt.poll(self) or before is not self.forecast_diag):
             status, queues, waiting, now = rt.status_frame
             self._forecast_waits(waiting, now)
             self._emit_status(status, queues, waiting)

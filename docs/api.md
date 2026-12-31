@@ -554,8 +554,8 @@ Schema v10 新增 `colab_public_submissions`。池配置的 `provider_state.publ
   - 在跑块 `t1` 至少到采集时刻，未来估时保留。worker 慢或状态达到过期门槛时，`run` 行附 `stale_at`，表示校正主机时差后的最后状态时刻。匿名占用也保留此标记。两页以此提示数据停滞，不把它当作结束时间。
 - **时间线估时与计划年龄**。登录后，`/overview.json` 与 `/api/overview/occ.json`（含 `plan_only=1`）共用以下可选字段。时刻均为 Unix 秒。
   - `occ[主机][]` 的 `run`、`plan` 行可带字符串 `est_kind`。`overrun` 表示已超估时，预计结束会随运行延后。`rough` 表示无可靠时长，按统计或缺省时长估计释放。两者同时成立时优先标超时。正常历史、进度、显式估时和未记录来源的旧计划省略该字段。准备阶段和历史行不标。匿名行保留枚举，沿用原有结束时间裁剪，缺少结束时间时不补造。
-  - `occ_meta.plan_version` 是可见物理机所属分量的版本摘要（24 位十六进制）。单分量通常与项目车道、池排期和依赖预测共用版本，多分量按版本去重排序后汇总。明确拒绝时把拒绝原因计入摘要，原版失效或恢复都会换版。缓存命中和软节流沿用原版。无可见版本时省略。原始成员、推演机和输入版本不下发。
-  - `occ_meta[主机]` 只含可见物理机的摘要。有效的 `status.plan.t` 记为 `plan_t: number`，计划年龄为 `max(0, generated - plan_t)` 秒。worker 仅在硬截止或退避沿用旧版时附 `reuse: "budget"`。新鲜的近景计划不回填旧行。若分量暂缺整版未来排期，总览可在原计算后 90 秒内显示上版同盘同清单仍待办的行，保留原 `plan_t` 和版本，标 `incomplete`，`reuse` 与 `reason` 同为 `budget`、`no_fc` 或 `peer_stale`。只影响时间线。回填复核认领、授权代次、移池、试跑和限时。暂停、排空、资源冲突或缺少必要超时证据时撤下受阻行。有投影状态时可单独返回状态。无摘要省略整个对象。
+  - `occ_meta.plan_version` 是可见物理机所属分量的版本摘要（24 位十六进制）。单分量通常与项目车道、池排期和依赖预测共用版本，多分量按版本去重排序后汇总。整版拒绝或发布机远景撤销时，原因计入分量版本。恢复时同步换版。缓存命中和软节流沿用原版。无可见版本时省略。原始成员、推演机和输入版本不下发。
+  - `occ_meta[主机]` 只含可见物理机的摘要。有效的 `status.plan.t` 记为 `plan_t: number`，计划年龄为 `max(0, generated - plan_t)` 秒。worker 仅在硬截止或退避沿用旧版时附 `reuse: "budget"`。新近景不补旧行，撤掉远景或换主后不从旧版补桶。若分量暂缺整版未来排期，总览可在原计算后 90 秒内显示上版同盘同清单仍待办的行，保留原 `plan_t` 和版本，标 `incomplete`，`reuse` 与 `reason` 同为 `budget`、`no_fc` 或 `peer_stale`。只影响时间线。回填复核认领、授权代次、移池、试跑和限时。暂停、排空、资源冲突或缺少必要超时证据时撤下受阻行。有投影状态时可单独返回状态。无摘要省略整个对象。
   - `plan_state` 在分窗前判定。可选的 `reason` 只取下列八个值，其他原因省略。按以下顺序判定。
     - `invalid` 表示整版拒绝，原因是 `conflict` 或 `job_policy`。保留真实运行与待办，清除旧预测。
     - `reused` 表示正常复用，原因是 `hit` 或 `soft_throttled`。
@@ -635,7 +635,7 @@ Schema v10 新增 `colab_public_submissions`。池配置的 `provider_state.publ
 
 - `/overview.json` 的 `hosts[].status.info.gpus[]` 和 `/p/<id>/snapshot.json` 的 `hosts[].gpus[]` 共用 [逐卡归属字段](schema.md#工作台的全局快照与接口)。普通成员和池成员可读获准主机的归属、物理差额与暂停状态。总览中的他人任务保留匿名卡位，普通成员的项目快照只展示能核实属于本项目的 GPU 进程详情（`pid` 为 `null` 时页面显示「未核实归属进程」）。前端显存条统一消费 `unacct_kind` 区分外部占卡、仅整卡显存、进程不可见与查询失败。
 - `labmon status`、`labmon worker status`、`labmon worker fit` 和 `labmon host list` 都按卡说明显存归属。驱动只报整卡用量时，独用按增量估算，拼卡提示无法拆分，查询失败时说明是否维持原暂停。主机清单通过可选的 `gpu_notes` 字符串列表返回这些说明，不含任务名或路径。
-- worker 的 `status.json` 在首次推演后带 [`forecast_diag`](worker.md#推演缓存诊断)，仅保留最近一轮摘要。异步精化时 `publish_ms` 只计当前帧装配与接纳，前序档和传输等待归入 `async_ms`。看板的主机状态白名单不下发该字段。
+- worker 的 `status.json` 在首次推演后带 [`forecast_diag`](worker.md#推演缓存诊断)，同一请求各档沿用提交时的触发原因。异步精化时 `publish_ms` 只计当前帧装配与接纳，前序档和传输等待归入 `async_ms`。看板的主机状态白名单不下发该字段。
 - worker 状态 `running[].cards` 表示当前分摊的卡数，`gpu_s` 是已累计卡秒。离卡或挂起后当前卡数为零，累计值保留。`shared_room.live_cards` 按运行行号给出推演用的即时卡数。
 - worker 的 `running[].pool` 和 `usage.jsonl` 的 `pool` 记录开跑时的池 ID，池外为 `null`。`share.pool` 表示当前份额所属池，`share.run` 只列归属相符的在跑任务。主机换池不转移[历史份额](worker.md#准入)。
 - `usage.jsonl` 的 `stop_reason` 记录本次运行的终止原因。`lease_stop` 表示续租前按声明停法发出请求并重排，`kill` 表示人工终止，`timeout` 表示硬超时，`oom` 由原字段 `oom` 细分显存和内存。正常退出、普通代码失败、作废、代收或证据不足时为 `null`，旧行缺键等同未知。未重排的单元沿用原无退出码口径，暂不标原因。

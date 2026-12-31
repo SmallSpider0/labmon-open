@@ -196,16 +196,18 @@ def _soft_part(name, value):
     return _shared_events(value, True) if name == "shared" else _hard_part(name, value)
 
 
+def _rows(name, rows):
+    return [r[:2] + r[3:] if name == "running" else r[:3] + r[5:] for r in rows]
+
+
 def _hard_part(name, value, soft=False):
     """默认按硬事件处理。混合分量只取离散部分，提示不进键。"""
     if soft:
         return _soft_part(name, value)
     if name in ("live_ram", "hist_share", "ext_profile", "capacity"):
         return None
-    if name == "wait":
-        return [r[:3] + r[5:] for r in value]
-    if name == "running":
-        return [r[:2] + r[3:] for r in value]
+    if name in ("wait", "running"):
+        return _rows(name, value)
     if name == "unacct":
         return [r[:1] + r[2:] for r in value]
     if name == "peer_ends":
@@ -326,7 +328,8 @@ def _forecast_plan_key(fc, pending=None, decoded=None):
         run_rows.append((k, j["name"], rtok, bool(j.get("ram_no_shrink")),
                          bool(j.get("vrel")), (j.get("use") or {}).get("v_off") is not None,
                          j.get("pool_max_job_min"), j.get("timeout_min"), j.get("equiv_rate"), j.get("overrun_at"),
-                         j["t0"], tuple(j["gpus"]), _idle_mask(j, j["gpus"]), j.get("scratch"), j.get("excl"), j.get("pool"), j.get("fair_charge"), j.get("fair_owner"), j.get("fair_epoch")))
+                         j["t0"], tuple(j["gpus"]), _idle_mask(j, j["gpus"]), j.get("scratch"), j.get("excl"), j.get("pool"), j.get("fair_charge"), j.get("fair_owner"), j.get("fair_epoch"),
+                         _P.run_identity(j), j.get("share_gpu")))
     live_ram_key, live_ram_next = _deadband_map(
         pa.get("live_ram"),
         sorted((k, float(v)) for k, v in live_ram.items()),

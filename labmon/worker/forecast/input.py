@@ -8,13 +8,19 @@ from . import frontier as _F
 from .. import common as _C, deps as _DP, keepalive as _K, pure as _P, queue as _Q, sched as _S
 from ..plan_view import backlog_group
 from .base import _call_durk, _check_budget, _prev_place
-from .keys import FORECAST_SOFT_MIN_S, _forecast_plan_key, _hard_part, _input_counts, _needs_scratch, _pending_fit, _pending_specs
+from .keys import _rows, _shared_events, FORECAST_SOFT_MIN_S, _forecast_plan_key, _hard_part, _input_counts, _needs_scratch, _pending_fit, _pending_specs
 from .room import _UNSET, peer_room
 from .snapshot import _build_ext_reg, _room_count
 
 
+def _events(key, previous, soft):
+    for k, v in key.items():
+        if k not in previous or v != previous[k] and _hard_part(k, v, soft) != _hard_part(k, previous[k], soft):
+            yield k
+
+
 def _same_events(key, previous, soft=False):
-    return all(_hard_part(k, v, soft) == _hard_part(k, previous[k], soft) for k, v in key.items() if v != previous[k])
+    return not any(_events(key, previous, soft))
 
 
 class _ForecastBackoff(Exception):
@@ -262,8 +268,8 @@ def _forecast_samples(worker, queues, wait, now, pol):
                                    if w.get("joint") and w.get("wait_pool") and w.get("name"))) if planner == worker.host else (),
         "missing_joint": missing_scope or planner == worker.host and any(len(all_grp[g]) == 3 and all_grp[g][2] not in speers for g in groups),
         "component": (planner, tuple(members)),
-        "queues": tuple((q["key"], q.get("drain"), q.get("sleeping"), q.get("generation"), q.get("par"), q.get("per_host"), tuple(q.get("gpus") or ()))
-                        for q in queues),
+        "queues": tuple((q["key"], q.get("drain"), q.get("sleeping"), q.get("generation"), q.get("par"), q.get("per_host"),
+                         tuple(q.get("gpus") or ()), (q.get("root"), q.get("jobs"))) for q in queues),
         "proxy_limits": tuple((q["key"], q["per_host"]) for q in proxy_qs if q.get("per_host")),
         "todo": json.dumps(worker.todo),
         "ka": frozenset(worker.other["ka"]),
@@ -544,9 +550,104 @@ def _placements(w, now, qs, views, key):
 
 
 def _pool_policy(key):
-    if key["pool_ledgers"]:
+    if key.get("pool_ledgers"):
         hosts, ledgers = key["pool_ledgers"]
         return hosts, {p: row[0] for p, row in ledgers.items()}
+
+
+def _room_progress(before, after):
+    """同伴运行前缀可增减，原机私有索引、卡位、限额与同一次运行的独占不能变。"""
+    if before == after:
+        return True
+    if not before or not after:
+        return False
+
+    def split(room):
+        n = room.pop("nrun", 0)
+        projects = room.pop("proj", {})
+        jobs = room.pop("jobs")
+        room["future"] = [j for _, j in jobs[n:]]
+        for k in ("run_lanes", "steps", "fair_jobs"):
+            room.pop(k, None)
+        return {(projects.get(str(i)), j["name"]): j for i, j in jobs[:n]}
+    a, b = split(before), split(after)
+    return before == after and all(a[k] == b[k] for k in a.keys() & b.keys())
+
+
+def _active(key):
+    rows, rooms = _shared_events(key.get("shared", ()), True)
+    claims = {(k, r[0]): r[1:3] for k, _, _, cs, _ in rows for r in cs}
+    runs = {(r[0], r[1]): r[2:] for r in _rows("running", key.get("running", ()))}
+    return [r[:3] + r[4:] for r in rows], rooms, claims, runs
+
+
+def _remaining(key, active):
+    """只跳过有运行或认领证据的行，剩余行的顺序、依赖和规格逐项核对。"""
+    paths = {q[-1]: q[0] for q in key.get("queues", ())}
+    for lane in json.loads(key["todo"]):
+        if not lane.get("root"):
+            yield lane
+            continue
+        path = lane["root"], lane["queue"]
+        k = lane.get("joint") or paths.get(path) or _Q.qslug(*path)
+        drop = {n for n in lane["jobs"] if (k, n) in active or (k + "|" + n, n) in active}
+        lane["jobs"] = [n for n in lane["jobs"] if n not in drop]
+        lane.pop("claimed", None)
+        for field in filter(lambda v: isinstance(v, dict), lane.values()):
+            for n in drop:
+                field.pop(n, None)
+        if lane["jobs"]:
+            yield lane
+
+
+def _progress(old, new):
+    """允许合并的正常进展。未知事件仍然抢占，单纯删行不能当成完工。"""
+    changes = set(_events(new, old, True))
+    if not changes:
+        return True
+    if changes.difference(("todo", "shared", "running", "eta", "wait", "peer_share", "peer_wait",
+                           "pool_ledgers", "backlog_share", "peer_ends", "dep_idx", "bindings")):
+        return False
+    if _pool_policy(old) != _pool_policy(new) or old.get("backlog_share", ())[:1] != new.get("backlog_share", ())[:1]:
+        return False
+    if "dep_idx" in changes:
+        deps = new["dep_idx"]
+        if not isinstance(deps, frozenset) or any(v != "done" for _, v in deps - old["dep_idx"]):
+            return False
+        if dict(old["dep_idx"]).keys() - dict(deps).keys():
+            return False
+    if "bindings" in changes and any(row.get("moves") for key in (old, new) for row in key["bindings"].values()):
+        return False
+    return _local_progress(old, new)
+
+
+def _local_progress(old, new):
+    a, left, c, r = _active(old)
+    b, right, d, s = _active(new)
+    if a != b or any(not _room_progress(left[h], right[h]) for h in left):
+        return False
+    for x, y in ((c, d), (r, s)):
+        if any(x[k] != y[k] for k in x.keys() & y.keys()):
+            return False
+    active = c.keys() | d.keys() | r.keys() | s.keys()
+    if len(c.keys() ^ d.keys()) + len(r.keys() ^ s.keys()) > 32:
+        return False
+    if not _stable_rows(old, new, active):
+        return False
+    if old.get("todo") == new.get("todo") and c.keys() == d.keys() and r.keys() == s.keys():
+        return True
+    if not active or not isinstance(new.get("todo"), str):
+        return False
+    tail = list(_remaining(new, d.keys() | s.keys()))
+    return bool(tail) and tail == list(_remaining(old, active))
+
+
+def _stable_rows(old, new, active):
+    if old.get("wait") != new.get("wait"):
+        x, y = ({v[:2]: v[2:] for v in _rows("wait", key["wait"])} for key in (old, new))
+        if any(x[k] != y[k] for k in x.keys() & y.keys()) or not (x.keys() - y.keys()) <= active:
+            return False
+    return True
 
 
 def _anchor_ends(host, job, clock, previous, anchors, now):

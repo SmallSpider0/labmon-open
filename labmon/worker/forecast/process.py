@@ -126,6 +126,14 @@ def _step(fc, cancelled, stage, near):
     return data, marks
 
 
+def _state(marks, more=False):
+    if not marks.get("partial"):
+        return "complete"
+    if marks.get("capped"):
+        return "capped"
+    return "refining" if more else "exhausted"
+
+
 def _frames(fc, cancelled, progress=None):
     anchors, edge = {}, float("-inf")
     for stage, near in enumerate(_WINDOWS):
@@ -149,7 +157,8 @@ def _frames(fc, cancelled, progress=None):
         if stage:
             meta["planner_epoch"] += stage
             meta["plan_version"] = _PV.digest([meta["plan_version"], meta["planner_epoch"]])
-        marks["final"] = not marks["partial"] or bool(marks.get("capped"))
+        marks["state"] = _state(marks, stage + 1 < len(_WINDOWS))
+        marks["final"] = marks["state"] != "refining"
         marks["refinement"] = stage
         yield stage, data, marks
         del data, meta, current
@@ -181,27 +190,31 @@ def _child(pipe):
             continue
         fc = request.pop()
         serial = request[0]
+        state = "cancelled"
         try:
             if isinstance(fc, bytes):
                 fc = pickle.loads(zlib.decompress(fc))
             if fc is not None:
+                state = "exhausted"
+
                 def progress(stage, elapsed):
                     pipe.send((serial, stage, None, elapsed))
 
                 for frame in _frames(fc, lambda: latest is not request, progress):
                     if latest is not request:
                         break
+                    state = frame[2]["state"] if frame[2]["final"] else "exhausted"
                     pipe.send((serial, *frame))
                     del frame
         except _ForecastTimeout:
-            pass
+            state = "timeout"
         except Exception:
             # 请求数据和异常正文不能随子进程回溯写入日志。
             os._exit(1)
         fc = frame = None
         gc.collect()
         # 被覆盖的请求也报告已经退出求解，供监督线程确认进展。
-        pipe.send((serial, None, None, None))
+        pipe.send((serial, None, None, state if latest is request else "cancelled"))
 
 
 class ForecastProcess:
@@ -235,6 +248,7 @@ class ForecastProcess:
                 self._renew()
                 self.grace = True
             self.serial += 1
+            self.terminal = None
             self.request = (self.serial, fc)
             self.output = None
             self.stage = self.completed = -1
@@ -259,6 +273,9 @@ class ForecastProcess:
             if not self.request:
                 return
             if stage is None:
+                self.terminal = stats
+                if self.output and stats:
+                    self.output[3].update(final=True, state=stats)
                 self.running_stage = self.request = None
                 self.deadline = 0.
             elif self.request[1] is not None and self.completed < stage < len(_WINDOWS):

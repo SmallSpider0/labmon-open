@@ -214,7 +214,8 @@ class HybridTest(SmallTest):
         st["running"][0]["excl"] = "host"
         self.assertFalse(plan_view.project_ends(plan_view.by_host(entries), "proj"))
         st["running"].clear()
-        self.assertFalse(plan_view.project_ends(plan_view.by_host(entries), "proj"))
+        self.assertEqual(plan_view.project_ends(plan_view.by_host(entries), "proj"),
+                         plan_view.project_ends(selected, "proj"))
 
     def test_winner_only_and_no_double_count(self):
         a = entry("node-a", 1, [("first", 60)])
@@ -351,7 +352,8 @@ class HybridReplayTest(MediumTest):
             with patch.object(_Tail, "_summary", return_value=None):
                 w.forecast([], [], {}, src.as_of, src.policy)
                 self.assertIs(w.plan, prior)
-                self.assertEqual(w.forecast_diag["reason"], "empty_partial")
+                self.assertEqual(w.forecast_diag["decision"], "candidate")
+                self.assertEqual(w.forecast_diag["reason"], "changed")
                 src.key = {"policy": 2}
                 w.forecast([], [], {}, src.as_of, src.policy)
                 self.assertIsNot(w.plan, prior)

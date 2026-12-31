@@ -220,16 +220,21 @@ def _default_worker_home(argv):
     return "/tmp/labmon/work/labmon"
 
 
+def _restore_probe(zf, info):
+    start, left, right = map(int, info.comment.split())
+    lines = zf.read(info).splitlines(True)
+    lines[start:start+right-left] = zf.read("worker/osutil.py").splitlines(True)[left:right]
+    return b"".join(lines)
+
+
 def extract_bundle(zip_path, target_home):
     os.makedirs(target_home, exist_ok=True)
     with open(zip_path, "rb") as fh:
         sha = hashlib.sha256(fh.read()).hexdigest()[:24]
     stamp = os.path.join(target_home, ".zipapp_sha")
-    wpath = os.path.join(target_home, "labmon_worker.py")
-    apath = os.path.join(target_home, "labmon_agent.py")
-    ppath = os.path.join(target_home, "probe.py")
+    required = ("labmon_worker.py", "labmon_agent.py", "probe.py")
     try:
-        if os.path.isfile(stamp) and os.path.isfile(wpath) and os.path.isfile(apath) and os.path.isfile(ppath):
+        if os.path.isfile(stamp) and all(os.path.isfile(os.path.join(target_home, n)) for n in required):
             with open(stamp, "r", encoding="utf-8") as sf:
                 if sf.read().strip() == sha:
                     with zipfile.ZipFile(zip_path) as zf:
@@ -247,6 +252,9 @@ def extract_bundle(zip_path, target_home):
                 if nm.startswith("/") or ".." in nm.replace("\\\\", "/").split("/"):
                     continue
                 dst = zf.extract(info, tmp_dir)
+                if nm == "probe.py" and info.comment:
+                    with open(dst, "wb") as f:
+                        f.write(_restore_probe(zf, info))
                 if nm == "_ephemeral_runtime.py":
                     nm = "labmon_agent.py"
                     os.replace(dst, os.path.join(tmp_dir, nm))
@@ -739,6 +747,27 @@ def _ephemeral_statement(stmt: ast.stmt) -> bool:
     return isinstance(stmt, ast.If) and ast.unparse(stmt.test) == "args.cmd == 'ephemeral'"
 
 
+def _bundle_probe(source: bytes, osutil: bytes) -> tuple[bytes, bytes]:
+    """生成段只存一份。直接解压时从同包导入，正式安装按行还原独立探针。"""
+    begin, end = "# 探针共享段开始".encode(), "# 探针共享段结束".encode()
+    if begin not in osutil or end not in osutil:
+        return source, b""
+    left = osutil.index(b"\n", osutil.index(begin)) + 1
+    right = osutil.index(end)
+    block = osutil[left:right]
+    start = source.find(block)
+    if start < 0 or not block:
+        return source, b""
+    outside = source.replace(block, b"", 1).decode()
+    refs = _runtime_globals(symtable.symtable(outside, "probe.py", "exec"))
+    names = sorted(_runtime_bindings([block.decode()]).intersection(refs))
+    stub = ("sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\n"
+            "from worker.osutil import " + ", ".join(names) + "\nsys.path.pop(0)\n").encode()
+    stub += b"\n" * (block.count(b"\n") - stub.count(b"\n"))
+    offsets = (source[:start].count(b"\n"), osutil[:left].count(b"\n"), osutil[:right].count(b"\n"))
+    return source.replace(block, stub, 1), b"%d %d %d" % offsets
+
+
 def worker_zipapp_bytes(*, from_committed: bool = False) -> bytes:
     """将统一 worker 包（labmon_worker.py、worker/**/*.py、probe.py、临时运行时、ka.sh）
     打包为纯标准库零依赖轻量 zipapp（唯一实现，#690 C4 / #739 / #958）。
@@ -773,10 +802,14 @@ def worker_zipapp_bytes(*, from_committed: bool = False) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         def _add(arcname: str, data: bytes, mode: int = 0o644) -> None:
+            comment = b""
+            if arcname == "probe.py":
+                data, comment = _bundle_probe(data, dict(entries).get("worker/osutil.py", b""))
             if arcname.endswith(".py"):
                 data = _strip_py_source(data.decode("utf-8")).encode("utf-8")
             zi = zipfile.ZipInfo(arcname, date_time=(2026, 1, 1, 0, 0, 0))
             zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.comment = comment
             zi.external_attr = (mode & 0xFFFF) << 16
             zf.writestr(zi, data, compresslevel=9)
 

@@ -9,6 +9,7 @@ from .cli_contract import DIAG_SECTIONS as SECTIONS
 from .colab_pool import guard, model, pools as pool_data, views
 
 _CODES = frozenset("""
+refining complete capped exhausted cancelled published candidate retained backoff
 cold soft_throttled periodic hit changed offline slow ok error failed timeout probe_error
 alive process_dead reclaimed busy launching reconcile_hold warm_idle releasing stopping running lost
 pending stopped expired blocked waiting retry transient forbidden ambiguous failed_to_start
@@ -65,12 +66,34 @@ def _numbers(row, keys):
     return {k: row[k] for k in keys.split() if k in row and (row[k] is None or isinstance(row[k], (int, float)))}
 
 
+_FORECAST_KEYS = frozenset("""
+todo running shared.claims shared.peers shared.queues shared.fc shared.proxy peer_take
+fit component policy job_limits queues proxy_limits dep_idx dead_deps dep_board_stale
+excl_hold pool_holds gate disk_gate durs eta peer_share peer_share.cards pool_ledgers
+backlog_share peer_wait peer_ends hist_share wait wait.held wait.dur wait.est wait.dep wait.spec
+peer_room peer_room.jobs peer_room.mem peer_room.cpu peer_room.mem_hi peer_room.cards
+peer_room.run_clocks peer_room.job_util peer_room.live_cards peer_room.priv peer_room.plan_runs
+peer_room.ram_hint capacity limits live_ram ram_off plan_refs gangs bindings joint_wait missing_joint
+missing_files host_pref ka unacct allow_shared_gpu shut throttled cards gpu_state par_level
+gpar_empty_lanes gpar_empty_cards gpar_ext_busy guest_whole guest_gpus ext_gpu ext_legacy
+ka_stuck ext_cpu contended stale_cap_cards ext_profile overrides
+""".split())
+
+
 def _forecast(h):
     f = (h.get("status") or {}).get("forecast_diag") or h.get("forecast_diag")
     if not f:
         return None
-    return dict(_numbers(f, "jobs common_jobs moved_host moved_gpu time_only periodic prev_age_s "
-                         "peer_version peer_age_max_s aborted passes elapsed_ms main_ms eta_hi_ms par_hints_ms"), reason=_code(f.get("reason")))
+    result = _numbers(f, "jobs common_jobs moved_host moved_gpu time_only periodic prev_age_s "
+                      "peer_version peer_age_max_s aborted passes elapsed_ms main_ms eta_hi_ms par_hints_ms "
+                      "request_seq published_seq refinement preempted preempted_stage hard_changed horizon_covered_s partial")
+    result.update((k, _code(f[k])) for k in ("reason", "state", "decision") if k in f)
+    if isinstance(f.get("stage_s"), dict):
+        result["stage_s"] = {str(k): v for k, v in f["stage_s"].items() if str(k) in "0 1 2 3 4 5".split()
+                             and isinstance(v, (float, int))}
+    if isinstance(f.get("changed"), list):
+        result["changed"] = sorted(_FORECAST_KEYS.intersection(k for k in f["changed"] if isinstance(k, str)))
+    return result
 
 
 def _host(h, maintenance, now, generated, name):

@@ -77,7 +77,9 @@ class RefinementTest(MediumTest):
         st["running"][0]["share_gpu"] = False
         self.assertNotIn("aggregate", pv.project({"a": st})["a"]["plan"])
         st["running"].clear()
-        self.assertNotIn("aggregate", pv.project({"a": st})["a"]["plan"])
+        projected = pv.project({"a": st})["a"]["plan"]
+        self.assertEqual(projected["aggregate"], plan["aggregate"])
+        self.assertFalse(projected["lanes"][0]["jobs"])
 
     def test_summary_survives_claimed_planned_row(self):
         from labmon.worker import plan_view as pv
@@ -154,9 +156,9 @@ class RefinementTest(MediumTest):
             src.key = {"todo": json.dumps(queues)}
             src.peer_versions = ()
             frames = process._frames(src, lambda: False)
-            rt.process = SimpleNamespace(request=None, poll=lambda: (serial, *next(frames)))
+            rt.process = SimpleNamespace(request=None, submit=lambda _: serial, poll=lambda: (serial, *next(frames)))
             now = time.monotonic()
-            rt.pending = (process._context(src), dict(start=now, solve=now, key=src.key), serial)
+            rt._dispatch(w, src, dict(start=now, solve=now, key=src.key), {})
             self.assertTrue(rt.poll(w))
 
         publish(1, [lane("p", 12)])
@@ -457,6 +459,8 @@ class ProcessTest(LargeTest):
     def test_unresponsive_child(self):
         source = workload([lane("p", 14)])
         self.frame(self.proc.submit(source))
+        # 先收齐上一轮终止回执，避免迟到的进展为下一轮续期。
+        self.assertTrue(wait_until(lambda: self.proc.request is None))
         pid = self.proc.child.pid
         os.kill(pid, signal.SIGSTOP)
         serial = self.proc.submit(source)
@@ -507,7 +511,7 @@ class ProcessTest(LargeTest):
             for serial in (1, 2):
                 parent.send((serial, workload([lane("p", 420)])))
                 self.assertTrue(parent.poll(5))
-                self.assertEqual(parent.recv(), (serial, None, None, None))
+                self.assertEqual(parent.recv(), (serial, None, None, "timeout"))
                 self.assertTrue(child.is_alive())
         finally:
             parent.close()

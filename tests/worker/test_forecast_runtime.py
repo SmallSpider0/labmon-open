@@ -38,11 +38,13 @@ class RuntimeTest(UnitBase, SmallTest):
         rt = w._forecast_runtime
         previous = rt.published
         meta = dict(w.plan_meta, aggregate_complete=False, complete=False, stale_reason="partial")
-        result = dict(plan_meta=meta, plan=dict(t=now + 60, lanes=[]))
+        result = dict(plan_meta=meta, plan=dict(t=now + 60, lanes=[]), starts={}, plan_key={}, shv={}, plan_peers={})
         for key in (w.plan_key, dict(w.plan_key, live_ram=12345)):
-            frames = iter([(1, 0, result, dict(partial=True)), None])
-            rt.process = SimpleNamespace(request=None, poll=lambda: next(frames), close=lambda: None)
-            rt.pending = (SimpleNamespace(key=key), {}, 1)
+            t = time.monotonic()
+            frames = iter([(1, 0, result.copy(), dict(partial=True, final=False, start=t, passes=1)), None])
+            rt.process = SimpleNamespace(request=None, submit=lambda _: 1, poll=lambda: next(frames), close=lambda: None)
+            src = SimpleNamespace(key=key, as_of=now + 60, next_anchors={}, peer_versions=(), policy={}, reuse="")
+            rt._dispatch(w, src, dict(start=t, solve=t), {})
             self.assertFalse(rt.poll(w))
             self.assertFalse(rt.poll(w))
             self.assertIsNone(rt.pending)
@@ -210,4 +212,7 @@ class PendingTest(MediumTest):
         self.finish()
         self.dispatch(120, live_ram=2)
         self.ready(1)
+        self.assertFalse(self.rt.poll(self.w))
+        self.proc._accept((self.proc.serial, None, None, "exhausted"))
         self.assertTrue(self.rt.poll(self.w))
+        self.assertEqual(self.w.plan_meta["exact_until"], 1120 + 3600)
