@@ -1658,6 +1658,8 @@ def _retry_launch(card, body, code, now, out, proved):
 def _launch_failure(card, body, code, now, out, proved):
     """启动截止只撤回执行权限。隔离后仍接收原进程的只读证据。"""
     body, detail = _launch_error_detail(card, body, code, out)
+    card.setdefault("launch_probe_first_error_at", now)
+    card.setdefault("launch_probe_first_error_code", code)
     _record_probe_error(card, detail, now)
     deadline = card.get("launch_deadline") or 0
     action = launch_action(body)
@@ -1665,7 +1667,7 @@ def _launch_failure(card, body, code, now, out, proved):
             and now + LAUNCH_BACKOFF_S < deadline and not card.get("process_started")):
         return _retry_launch(card, body, code, now, out, proved)
     if card["state"] == "launching" and now >= deadline:
-        freeze_card(card, "launch_failed", "Agent 启动失败，待核对实例和任务")
+        freeze_card(card, "launch_failed", "Agent 启动失败，待核对实例和任务", now=now)
     if action == "probe_retry":
         if not card.get("launch_claimed") and card["state"] == "launching":
             return
@@ -1676,7 +1678,7 @@ def _launch_failure(card, body, code, now, out, proved):
             return
         card["launch_probe_next_at"] = None
     if card["state"] == "launching":
-        freeze_card(card, "launch_failed", "Agent 启动失败，待核对实例和任务")
+        freeze_card(card, "launch_failed", "Agent 启动失败，待核对实例和任务", now=now)
     out.update(action="held", error=detail)
 
 

@@ -11,6 +11,7 @@ from .. import util
 from ..records import log_events
 
 from . import dispatch_queue
+from .card_lifecycle import allows_evidence
 from .guard import (
     verified_cancel,
     _occupied_identities, freeze_card, guard_view, may_have_started, provider_health,
@@ -18,6 +19,7 @@ from .guard import (
 )
 from .attempts import confirm_instance_stopped, current_release_permit_in_conn, _prefetch_board_deps_for_pool
 from .model import (
+    LIVE_SESSION_STATUSES, reconciled_sessions,
     valid_endpoint, _queue_outbox_in_tx, GRAB_TERMINAL, rollback_instance, manual_stop_conflict, session_changes_blocked, session_conflict, stop_kind,
     _grab_already_delivered, _withdraw_unclaimed, _session_matches_targets, card_slots, slot_items, GRAB_LAUNCH_FAIL_TRIP, _has_provider_baseline, _json_loads_dict, _mapping_or_empty, _mem_watermark,
     _merge_provider_baseline, _norm_colab_grab, _notify_colab_grab, _persisted_provider_watermark,
@@ -916,6 +918,47 @@ def _advance_sample_watermark_in_tx(
     _update_mem_watermark(pid, **sample)
 
 
+def launch_holds(grab, status):
+    """只认完整清单里的原实例。缺报或身份不明时不能推断已停费。"""
+    cards = grab["warm_cards"]
+    held = {name: card for name, card in cards.items()
+            if card.get("state") == "reconcile_hold" and allows_evidence(card, "launch_synced")}
+    live = reconciled_sessions(status, cards) if held else None
+    result = {}
+    for name, card in held.items():
+        remote = (live or {}).get(name)
+        confirmed = (remote and str(remote.get("status") or "ACTIVE").upper() in LIVE_SESSION_STATUSES
+                     and remote.get("host_id") in (None, card.get("host_id"))
+                     and (valid_endpoint(card.get("endpoint")) or
+                          (card.get("instance_id") and card["instance_id"] == remote.get("instance_id"))))
+        result[name] = dict(launch_hold_billing=True if confirmed else None,
+                            launch_probe_hold_at=card.get("launch_probe_hold_at") or card.get("launch_deadline"))
+    return result
+
+
+def _launch_alerts(grab, status, now, notices):
+    previous = grab["supply"].get("launch_alerts", [])
+    active = []
+    for name, hold in launch_holds(grab, status).items():
+        card = grab["warm_cards"][name]
+        key = [card.get("instance_id") or name, card.get("launch_op_id")]
+        if key in previous:
+            active.append(key)
+            continue
+        deadline = card.get("launch_deadline") or 0
+        since = hold["launch_probe_hold_at"]
+        if not hold["launch_hold_billing"] or not key[1] or not since:
+            continue
+        if now < max(deadline, since) + LAUNCH_PROBE_GRACE_S:
+            continue
+        code = card.get("launch_probe_code")
+        reason = code if code and code != "alive" else card["hold_from"]
+        notices.append(notice("launch_billing", accel=card.get("accel") or "GPU", session=name,
+                              minutes=int((now - since) // 60), reason=reason))
+        active.append(key)
+    return active
+
+
 def _advance_supply_alert(pid, grab, status, now):
     health = provider_health(status, now=now)
     summary = guard_view(pid, grab, health, now=now, is_owner=True)
@@ -935,6 +978,9 @@ def _advance_supply_alert(pid, grab, status, now):
               "version": status.get("guard_version") or 0}
     if isinstance(cli, Mapping) and (cli.get("version") or cli.get("latest")):
         supply["cli"] = f"{cli.get('version') or ''}|{cli.get('latest') or ''}|{int(bool(cli.get('outdated')))}|{int(bool(cli.get('update_available')))}"
+    alerts = _launch_alerts(grab, status, now, notices)
+    if alerts:
+        supply["launch_alerts"] = alerts
     grab["supply"] = supply
     return bool(notices or previous != grab["supply"]), notices
 

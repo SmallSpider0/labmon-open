@@ -40,6 +40,7 @@
   "stop": "Colab 池连续 {count} 次停卡未确认，请核对托管会话，避免继续消耗 CU。",
   "start": "Colab 池 {pool} 热卡 {session} 启动结果未明（{reason}），已隔离对账防重复执行",
   "register": "Colab 池 {pool} 热卡 {session} 注册临时 Agent 连续失败 {count} 次，已保留实例待核对。{reason}",
+  "launch_billing": "Colab {accel} 实例 {session} 冷启动隔离已持续 {minutes} 分钟，仍在计费。启动未确认，错误码 {reason}。不要反复重启守护，先核实远端无运行进程和待存结果，再决定停机释卡。",
   "offline": "Colab 供给端离线，仍有 {count} 张托管卡可能计费。已暂停新派单，请恢复连接并核对任务及结果。",
   "rescue_auto": "Colab 产物与完整日志尚未确认，已暂停复用。供给端将自动重试，请检查连接、授权与本人目录绑定。",
   "rescue_missing": "Colab 实验结果尚未同步，缺少已登记的交付目标。请用原尝试身份执行 push-out。",
