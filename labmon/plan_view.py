@@ -1,5 +1,6 @@
 """看板计划投影入口。只对同盘快照选版，保留原探针与 worker 状态。"""
 import re
+from functools import cached_property
 from typing import Callable, TypedDict
 
 from . import caps
@@ -142,7 +143,8 @@ def partial_meta(entry: dict, far: bool) -> dict:
 class FarPlan:
     """选版后只有发布机保有摘要。桶按完成量计数，项目估时已包含近景。"""
 
-    def __init__(self, entry: dict, key: str, data: dict):
+    def __init__(self, entry: dict, key: str, data: dict, entries):
+        self.entries = entries
         self.host = entry.get("id")
         self.key = key
         self.skew = planner_skew(entry)
@@ -158,6 +160,23 @@ class FarPlan:
         row = self.projects.get(project) or {}
         end = _num(row.get("eta"))
         return end - self.skew if end and not row.get("overflow") else None
+
+    @cached_property
+    def joint_progress(self):
+        states = [h["status"] for h in self.entries if version(h.get("status") or {}) == self.key]
+        evidence = {}
+        _, pending = protocol.joint_versions(states, evidence)
+        return states, evidence, pending
+
+    def project_eta(self, project):
+        """旧桶仍按发布时刻截断。追加后即使刚好完工同样多的任务，也不能按总数回退。"""
+        counts = self.projects[project].get("joint_counts")
+        if counts:
+            _, evidence, pending = self.joint_progress
+            for rid, count in counts.items():
+                if rid in pending and not _joint_covered(self.data, evidence[rid], pending[rid], count):
+                    return None
+        return self.eta(project)
 
     def _bins(self):
         for bucket in self.buckets:
@@ -190,11 +209,12 @@ class FarPlan:
         for target, project, _, _ in self._bins():
             targets.setdefault(project, set()).add(target)
         for project in self.projects:
-            yield project, targets.get(project, {self.host}), self.eta(project)
+            yield project, targets.get(project, {self.host}), self.project_eta(project)
 
 
 def far_plans(entries, *, fallback=None):
     """默认只读本轮。显示端显式传入按权限复核的整版引用，绝不写回主机。"""
+    entries = tuple(entries)
     for entry in entries:
         st = entry.get("status") or {}
         if not entry.get("_plan_selected") or offline(entry):
@@ -207,22 +227,30 @@ def far_plans(entries, *, fallback=None):
         if (source["status"].get("plan_meta") or {}).get("stale_reason") != "partial" or data.get("schema", 1) != 1:
             continue
         if key := version(st):
-            yield FarPlan(source, key, data)
+            yield FarPlan(source, key, data, entries)
 
 
-def _pending_signatures(plan, entries, project):
+def _joint_covered(data, lane, names, count):
+    if not _joint_control(data, lane) or len(names) > count:
+        return False
+    _, digest, stamp = data["joint"][lane["joint"]][:3]
+    ctl = lane["ctl"]
+    if stamp != ctl and stamp != WP.control_stamp(ctl):
+        return False
+    return len(names) < count or protocol.digest(sorted(names)) == digest
+
+
+def _pending_signatures(plan, project):
     """同控制版本的联合清单可用最新待办复核，不能只凭数目接近就认同一批。"""
     summary = plan.projects[project]
     counts = summary.get("joint_counts")
-    if not counts or sum(counts.values()) != summary.get("total") or not plan.eta(project):
+    if not counts or sum(counts.values()) != summary.get("total"):
         return ()
-    states = [h["status"] for h in entries.values() if version(h.get("status") or {}) == plan.key]
+    states, evidence, pending = plan.joint_progress
     if not _only_joint(states, project, counts):
         return ()
-    evidence = {}
-    _, pending = protocol.joint_versions(states, evidence)
     rows = [evidence[r] for r in counts if r in pending and evidence[r].get("project") == project]
-    if len(rows) != len(counts) or not all(_joint_control(plan.data, lane) for lane in rows):
+    if len(rows) != len(counts):
         return ()
     return _pending_names(states, rows, pending, project)
 
@@ -247,8 +275,9 @@ def project_ends(entries: dict, project: str, *, fallback=None) -> dict:
     result = {}
     for plan in far_plans(entries.values(), fallback=fallback):
         if project in plan.projects:
-            proof = _pending_signatures(plan, entries, project)
-            result[plan.key] = (plan.projects[project].get("total"), plan.eta(project), *proof)
+            end = plan.project_eta(project)
+            proof = _pending_signatures(plan, project) if end else ()
+            result[plan.key] = (plan.projects[project].get("total"), end, *proof)
     return result
 
 
@@ -274,7 +303,7 @@ def _uncovered_lanes(h, st, placed, covered):
 
 def uncovered_projects(entries, plans, visible):
     """按分量排除已落位、在跑和已认领行。只返回查看者范围内未覆盖的项目。"""
-    covered = {(plan.key, p) for plan in plans for p in plan.projects if plan.eta(p)}
+    covered = {(plan.key, p) for plan in plans for p in plan.projects if plan.project_eta(p)}
     missing = set()
     for group in _occ_groups(entries).values():
         st = next(iter(group.values()))["status"]

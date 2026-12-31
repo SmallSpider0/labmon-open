@@ -198,7 +198,7 @@ class ForecastContractTest(LargeTest):
         self.assertEqual(max(j["t1"] for _, j in forecast._future_jobs(pub["plan"])), self.now + 1.9 * 3600)
         return pub, q
 
-    def _assert_long_eta(self, snap, peer):
+    def _assert_long_eta(self, snap, peer, *, appended=False):
         entries = {h["id"]: h for h in snap["hosts"]}
         ver = plan_view.version(entries["a"]["status"])
         project = peer["project"]
@@ -209,7 +209,7 @@ class ForecastContractTest(LargeTest):
         ends = plan_view.project_ends(entries, project, fallback=fallback)
         collect._recompute_all_done_ts(proj, self.now, ends)
         eta = self.now + 123.9 * 3600
-        self.assertEqual(proj["all_done_ts"], eta)
+        self.assertEqual(proj["all_done_ts"], None if appended else eta)
         if fallback:
             collect._recompute_all_done_ts(proj, self.now, plan_view.project_ends(entries, project))
             self.assertIsNone(proj["all_done_ts"])
@@ -217,12 +217,15 @@ class ForecastContractTest(LargeTest):
         snap["projects"] = serve.Overview([serve.Project(project)]).proj_info()
         state.save_json(state.overview_snapshot_path(), snap)
         frame = self.frame("boss")
-        for field in ("occ_plan_end", "jobs_done_ts"):
-            self.assertEqual(frame["view"][field], eta)
-        self.assertEqual(self.frame("alice")["view"]["projects"][0]["all_done_ts"], eta)
-        self.assertEqual(frame["full"]["plan_end"], eta)
+        self.assertEqual(self.frame("alice")["view"]["projects"][0]["all_done_ts"], None if appended else eta)
+        if appended:
+            self.assertIs(frame["view"]["jobs_done_complete"], False)
+        else:
+            for field in ("occ_plan_end", "jobs_done_ts"):
+                self.assertEqual(frame["view"][field], eta)
+            self.assertEqual(frame["full"]["plan_end"], eta)
         if fallback:
-            self.assertEqual(self._read_project()["all_done_ts"], eta)
+            self.assertEqual(self._read_project()["all_done_ts"], None if appended else eta)
         self.assertEqual(sum(r["st"] == "far" for rows in frame["full"]["occ"].values() for r in rows), 57)
         return frame
 
@@ -243,7 +246,21 @@ class ForecastContractTest(LargeTest):
                 with self.subTest(delay=delay, done=done, claims=claims, extra=extra):
                     peer = dict(q, jobs=names[done:] + extra, claimed=names[done:done + claims])
                     hosts = self._hosts(pub, peer=peer, delay=delay)
-                    self._assert_long_eta(self._timeline(hosts, self.now + delay), peer)
+                    self._assert_long_eta(self._timeline(hosts, self.now + delay), peer, appended=bool(extra))
+
+    def test_appended_jobs_keep_carried_buckets_without_project_eta(self):
+        pub, q = self._long_plan()
+        self._assert_long_eta(self._timeline(self._hosts(pub, peer=q), self.now), q)
+        old = self._timeline(self._hosts(pub, peer=q), self.now)
+        self.clock.set(self.now + 30)
+        peer = dict(q, jobs=q["jobs"] + ["new"])
+        meta = dict(pub["plan_meta"], stale_reason="budget", computed_at=self.now + 30)
+        plan = dict(pub["plan"], t=self.now + 30)
+        del plan["aggregate"]
+        hosts = self._hosts(dict(pub, plan_meta=meta, plan=plan), peer=peer, delay=30)
+        snap = self._timeline(hosts, self.now + 30, old)
+        self.assertTrue(snap["occ_meta"].get("far_fallback"))
+        self._assert_long_eta(snap, peer, appended=True)
 
     def test_transient_gap_preserves_source_until_original_expiry(self):
         pub, q = self._long_plan()

@@ -75,6 +75,37 @@ class PlanViewTest(SmallTest):
         collect._recompute_all_done_ts(view, T, plan_view.project_ends(entries, "p"))
         self.assertIsNone(view["all_done_ts"])
 
+    def test_joint_eta_requires_unchanged_list_after_progress(self):
+        from tests.worker.test_forecast_hybrid import lane, summary, workload
+        ctl = "a" * 48
+        joint = dict(lane("p", 2, joint="r", par=1), generation=3, ctl=ctl)
+        st = self.b["status"]
+        st["plan_meta"].update(complete=False, stale_reason="partial")
+        agg = st["plan"]["aggregate"] = summary(workload([joint], cards=1))
+        self.assertEqual(agg["projects"]["p"]["total"], 2)
+        eta = agg["projects"]["p"]["eta"]
+        self.assertIsNotNone(eta)
+        version = plan_view.version(st)
+        entries = {"node-b": dict(self.b, _plan_selected=True)}
+        for names, suffix, expected in ((["p0", "p1", "p2"], "b" * 24, None),
+                                        (["p1", "p2"], "b" * 24, None),
+                                        (["p2"], "b" * 24, None),
+                                        (["p0", "p1", "p2"], "", None),
+                                        (["p1", "p2"], "", None),
+                                        (["p1"], "", eta)):
+            with self.subTest(names=names, suffix=suffix):
+                st["todo"] = [dict(joint, jobs=names, ctl=ctl + suffix)]
+                selected = plan_view.by_host(entries)
+                self.assertEqual(next(plan_view.far_plans(selected.values())).data, agg)
+                ends = plan_view.project_ends(selected, "p")
+                if expected is None:
+                    self.assertEqual(ends[version], (2, None))
+                view = dict(lanes=[dict(id="batch", unfinished=len(names), plan_version=version)],
+                            jobs=[dict(id=n, lane="batch", status="queued") for n in names])
+                collect._recompute_all_done_ts(view, T, ends)
+                self.assertEqual(view["all_done_ts"], expected)
+                self.assertEqual(collect._confirmed_end(ends[version], names), expected)
+
     def test_tail_joint_version_and_waiting_projection(self):
         entries = {"node-a": self.a, "node-b": self.b}
         st, peer = self.b["status"], self.a["status"]

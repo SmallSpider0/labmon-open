@@ -5138,8 +5138,9 @@ def _carried_ends(plans, fallback, snap, exclude):
     for plan in plans:
         if plan.host in fallback:
             for pid in plan.projects.keys() - exclude:
-                prior, _ = carried.get(pid, (0, None))
-                carried[pid] = max(prior, plan.eta(pid)), counts.get(pid)
+                if end := plan.project_eta(pid):
+                    prior, _ = carried.get(pid, (0, None))
+                    carried[pid] = max(prior, end), counts.get(pid)
     return carried
 
 
