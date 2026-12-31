@@ -46,6 +46,49 @@ def replay(enabled, lanes, views, **kw):
 
 
 class FrontierTest(SmallTest):
+    def test_remove_only_from_eligible_pools(self):
+        states = bench.scenario("plain", 12)
+        for q in states[0]["todo"]:
+            q["per_host"] = 1
+        source = bench.workload(states)[0]
+        data, marks = bench.step7(source)
+        self.assertEqual(len(data["starts"]), 12)
+        self.assertTrue(bench._valid7(source, data, marks))
+        self.assertEqual(sum(bench.audit(source, bench.WEEK, data, stage=True).values()), 0)
+
+    def test_cached_candidate_rejoins_resumed_host(self):
+        jobs = [sweep("a"), sweep("b"), sweep("c")]
+        q = dict(lane("x", "p", jobs, par=3), hosts=["a", "b"])
+        with patch.object(frontier, "FORECAST_FRONTIER", True):
+            lanes = forecast_input._freeze_lanes(([q], {}), {}, {}, {})[0][0]
+            r = fc._BacklogRunner(T, lanes, {"a": view((0, 40)), "b": view((0, 40))}, **dual())
+            s, = r.st
+            r.resume = [(s, {"a": T, "b": T + 20})]
+            r._prepare(T, [].append)
+            first = r._collect_cands(T, [].append)
+            self.assertFalse(r._partition(first)[r.by_host["b"]])
+            r._prepare(T + 20, [].append)
+            second = r._collect_cands(T + 20, [].append)
+            self.assertIs(first[0], second[0])
+            self.assertIs(r._partition(second)[r.by_host["b"]][0], first[0])
+            self.assertEqual(second[0]["since"], T)
+
+    def test_usage_isolated_until_same_tick_launch(self):
+        from labmon.worker import sched
+        from labmon.worker.forecast.pool.peer import _PoolLedger
+
+        book = _PoolLedger(T, policy("A"), {}, {}, [], [])
+        book.add_sim({}, "p", 1, T, T + 90)
+        with patch.object(sched, "usage", wraps=sched.usage) as usage:
+            first = book._compute_share(T, [])[0]
+            expected = first.copy()
+            first.clear()
+            self.assertEqual(book._compute_share(T, [])[0], expected)
+            self.assertEqual(usage.call_count, 1)
+            book.add_sim({}, "p", 1, T, T + 90)
+            self.assertGreater(book._compute_share(T, [])[0]["p"], expected["p"])
+            self.assertEqual(usage.call_count, 2)
+
     def test_intern_matches_static_spec(self):
         table = frontier.SpecInterner(fc.spec_key)
         a = sweep("a", c_ref={1: 2, 2: 3})

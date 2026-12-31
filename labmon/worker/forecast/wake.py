@@ -5,8 +5,8 @@ from typing import NamedTuple, Optional
 
 from . import res_index as _R
 from .. import common as _C
-from .. import pure as _P
-from .base import _add_cap, _forecast_work
+from .. import pure as _P, sched as _S
+from .base import _add_cap, _forecast_work, _util_gate_mode
 
 
 FORECAST_WAKE_INDEX = os.getenv("LABMON_FORECAST_WAKE_INDEX", "1").strip().lower() not in ("0", "false", "off")
@@ -171,12 +171,14 @@ class WakeBook:
             store = self.elections if election else self.failures
             store[key] = t, watches, window
 
-    def skip(self, key, s, x, t, barriers, res_hosts=None):
+    def skip(self, key, s, x, t, barriers, res_hosts=None, early=False):
         old = (self.elections if res_hosts is not None else self.failures).get(key)
         if not old or (res_hosts is not None and old[0] == t):
             return False
         when, watches, window = old
-        if window is not s.get("window_stamp"):
+        if window is not s.get("window_stamp") and not (early and _complete(key, watches)):
+            return False
+        if early and any(w[1].waiters for w in watches):
             return False
         if not all(_watch_valid(w, x, when, t, barriers) for w in watches):
             return False
@@ -184,6 +186,24 @@ class WakeBook:
         self._replay(watches, s, res_hosts)
         count(self.work, "wake_hits" if when == t else "wake_skips")
         return True
+
+    def early(self, best, scope, t, barriers, res_hosts, pref, dyn, runner=None, hits=None, owner=None):
+        if self.audit or pref or dyn:
+            return False
+        x = best.get("_job")
+        if runner and x and x.get("_simple") and not runner.has_repairs:
+            hosts = best["s"]["hosts"] if scope is None else scope
+            if hosts and cached(runner, x, hosts, t, barriers, res_hosts, hits, owner, best["s"]):
+                count(self.work, "wake_hits")
+                return True
+        # 同一对象已重新通过选窗。必须逐机覆盖，换窗不能把上一窗的部分失败当作全体失败。
+        old = best.get("_watch")
+        if not old or res_hosts is not None:
+            return False
+        s = best["s"]
+        hosts = tuple(s["hosts"] if scope is None else scope)
+        key = old.get(hosts)
+        return key and self.skip(key, s, best["_job"], t, barriers, early=True)
 
     def _replay(self, watches, s, res_hosts):
         for h, _, _, m, _, _ in watches:
@@ -195,6 +215,10 @@ class WakeBook:
                     _add_cap(s["r_caps"], m.code)
             elif res_hosts is not None and m[2]:
                 res_hosts[h] = None
+
+
+def _complete(key, watches):
+    return len(watches) == len(key[2]) and not any(isinstance(w[3], HeldFailure) for w in watches)
 
 
 def memo_hit(v, m, t):
@@ -246,7 +270,9 @@ def _held(v, x, t, hold):
     return HeldFailure(v.ver, v.versions.until(v, t), v.res, v.code, v.why, v.reserved.copy(), bool(transient), hold, stamp)
 
 
-def _can_reuse(runner, x, pref, options, wake):
+def _can_reuse(runner, x, pref, options, wake, hosts):
+    if x.get("_simple") and not any(runner.H[h].reserved for h in hosts):
+        return False
     return (runner.exact and not runner.has_repairs and not pref and not options.get("dyn_cands")
             and x["ngpu"] and not x["hold"] and not x.get("per_host") and not x.get("gpar")
             and x.get("wpar_lim") is None and not (wake and wake.audit))
@@ -279,7 +305,10 @@ def _save_proof(runner, book, key, t, proof, s, barriers, hosts, election):
 def _watch_key(rooms, hosts, best, x, res_hosts, barriers):
     s, i = best["s"], best["i"]
     if _can_watch(rooms, hosts, x, res_hosts):
-        return best["lkey"], s["sk"][i], tuple(hosts), id(x.get("durk"))
+        key = best["lkey"], s["sk"][i], tuple(hosts), id(x.get("durk"))
+        if "_job" in best:
+            best.setdefault("_watch", {})[key[2]] = key
+        return key
     # 只复用上一拍同一行的逐机结果，本轮仍经原选举建立留卡和屏障。
     if (_R.enabled.get() and res_hosts is not None and not barriers and not x.get("durk")
             and _P.effective_excl(x["ngpu"], x["excl"], x.get("share_gpu"))
@@ -306,13 +335,84 @@ def _reserved_cap(runner, s, hosts, x, t, barriers, res_hosts):
     return True
 
 
+def prepare(c, rooms):
+    x, s = c["_job"], c["s"]
+    if (x["ngpu"] == 1 and not x["hold"] and not x.get("durk") and not x["excl"] and not x.get("per_host")
+            and not x.get("gpar") and x.get("wpar_lim") is None
+            and x["allowed"] is None and not _P.is_hold(x["name"]) and not s["L"].get("_priv")
+            and all(rooms[h].index and not rooms[h].waiters for h in s["hosts"])):
+        c["_simple"] = x["_simple"] = s["sk"][c["i"]], (), x["lane"], None
+
+
+def _pressure(v, x, t):
+    # 仅对没有时间门槛、没有未来占位的当前快照证明不足。成功选卡仍走原路径。
+    if v.card_cap or v.ext_reg or x["lane"] in v.S["par_t"] and v.S["par_t"][x["lane"]] + _C.PAR_STEP_S > t:
+        return
+    if not _P._fin(x["dur"]) or t + x["dur"] * 60 <= t or v.index.starts and v.index.starts[-1] > t:
+        return
+    if not _S._plain_gpu(x, v.S):
+        return
+    S = v.at(t, readonly=True)
+    gate = _util_gate_mode(x, S["jobs"])
+    rejected = _S._plain_place(dict(x, _util_gate=gate) if gate else x, S, bound=True)
+    if rejected:
+        return S["code"], rejected[1]
+
+
+def _reject(runner, state, h, x, t, votes):
+    v = runner.H[h]
+    failure = _pressure(v, x, t)
+    if not failure:
+        return False
+    code, why = failure
+    v.code, v.why, v.firm, v.res = code, why, True, True
+    v.memo[x["_simple"]] = v.ver, v.until(t), True, code
+    state["why"] = why
+    if runner.reasons is not None:
+        _add_cap(state["r_caps"], code)
+    if votes is not None:
+        votes[h] = None
+    return True
+
+
+def _foreign_barrier(hits, barrier, owner, pol):
+    return hits is not None and barrier[1] and _S.reason_owner(pol, barrier[1]) != owner
+
+
+def cached(runner, x, hosts, t, barriers, votes, hits, owner, state):
+    # 依次检查单机策略、失败记录和屏障。多机全部失败才提交预约票。
+    if runner.has_limits:
+        hosts = runner._policy_hosts(x, hosts)
+    passed = []
+    key = x["_simple"]
+    for h in hosts:
+        v = runner.H[h]
+        if v.reserved or not v.S["cards"]:
+            return False
+        m = v.memo.get(key)
+        if memo_hit(v, m, t):
+            if votes is not None and m[2]:
+                passed.append(h)
+            continue
+        b = barriers.get(h)
+        if not b or _P.fits_before(t, x["dur"], b[0]):
+            return len(hosts) == 1 and _reject(runner, state, h, x, t, votes)
+        if _foreign_barrier(hits, b, owner, runner.by_host[h].pol):
+            return False
+        if votes is not None:
+            passed.append(h)
+    if votes is not None:
+        votes.update(dict.fromkeys(passed))
+    return True
+
+
 def try_fit(self, best, x, t, barriers, res_hosts, pref, scope, **options):
     """无预约副作用才按清单和规格合并。需选举时沿用逐行证明，仍按原顺序选举。"""
     s, i = best["s"], best["i"]
     hosts = s["hosts"] if scope is None else scope
     key = proof = book = None
     wake = self.wake_book
-    if _can_reuse(self, x, pref, options, wake):
+    if _can_reuse(self, x, pref, options, wake, hosts):
         if _reserved_cap(self, s, hosts, x, t, barriers, res_hosts):
             return None
         if wake and (key := _watch_key(self.H, hosts, best, x, res_hosts, barriers)):

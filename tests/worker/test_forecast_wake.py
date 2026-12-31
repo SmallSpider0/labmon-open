@@ -139,6 +139,33 @@ class WakeTest(SmallTest):
         book.remember("unknown", T, [("a", v, "unknown", (0, T + 10, True, "unknown"))])
         self.assertNotIn("unknown", r.failures)
 
+    def test_early_requires_full_proof_and_rechecks_generation(self):
+        q = lane("x", "p", [row("item", 4)])
+        r = fc._BacklogRunner(T, [q], {h: view((2, 40)) for h in "ab"}, **dual())
+        s, = r.st
+        v, book = r.H["a"], r.wake_book
+        assert book and v.versions
+        v.memo["k"] = m = v.ver, T + 10, True, "vram"
+        proof = [("a", v, "k", m)]
+        key = "x", 1, ("a",), 0
+        best = dict(s=s, _job={}, _watch={("a",): key})
+        book.remember(key, T, proof, object())
+        def early():
+            return book.early(best, ["a"], T + 1, {}, None, None, None)
+        self.assertTrue(early())
+        r.H["b"].versions.change(wake.VRAM)
+        v.versions.change(wake.RAM)
+        self.assertTrue(early())
+        book.audit = True
+        self.assertFalse(early())
+        book.audit = False
+        v.versions.change(wake.VRAM)
+        self.assertFalse(early())
+        wide = "x", 1, ("a", "b"), 0
+        best["_watch"]["a", "b"] = wide
+        book.remember(wide, T, proof, object())
+        self.assertFalse(book.early(best, ["a", "b"], T + 1, {}, None, None, None))
+
     def test_replay_waits_only_for_unchanged_holds(self):
         q = lane("x", "p", [row("item", 4)])
         marks = counters()

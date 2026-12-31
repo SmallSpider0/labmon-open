@@ -46,7 +46,15 @@ def wait_gpu_projs(reqs):
     return out
 
 
-def contended_from(pol, runs=(), wait_projs=(), now=None, *, charged_runs=False):
+def _person(own, project, cache):
+    if cache is None:
+        return _P.fair_person(own, project)
+    if project not in cache:
+        cache[project] = _P.fair_person(own, project)
+    return cache[project]
+
+
+def contended_from(pol, runs=(), wait_projs=(), now=None, *, charged_runs=False, people_cache=None):
     """竞争态唯一判定（#797；真放行 Worker.is_contended、推演 forecast.simulate、FitHost.queue_block 与 admit 共用）：
     口径内存在 >= 2 个不同人员键（pol["own"]，未写归 None）在跑非占位 GPU 任务或排队要非占位 GPU 卡时返回 True；
     真正 1 人独用（含单人多项目或未配置 owner）时为 False。
@@ -67,7 +75,7 @@ def contended_from(pol, runs=(), wait_projs=(), now=None, *, charged_runs=False)
                 if row[8] is True and row[10] == pol.get("pool"):
                     people.add(row[9] or _P.fair_person(own, row[0]))
             elif charged_runs or _P.fair_chargeable(pol, row[0], legacy=True):
-                people.add(_P.fair_person(own, row[0]))
+                people.add(_person(own, row[0], people_cache))
         if len(people) >= 2:
             return True
     return False
@@ -158,9 +166,10 @@ def usage(rows, t, hl, base=None, default_min=0.0):
             if not p:
                 continue
             b = t + default_min * 60.0 if b is None else b
-            e = min(b, t)
+            e = b if b < t else t
             past = (math.exp(-k * (t - e)) - math.exp(-k * (t - a))) / k if e > a else 0.0
-            out[p] = out.get(p, 0.0) + n * (past + max(0.0, b - max(a, t))) / 3600
+            start = a if a > t else t
+            out[p] = out.get(p, 0.0) + n * (past + (b - start if b > start else 0.0)) / 3600
     return out
 
 
@@ -226,6 +235,23 @@ class DecayAcc:
             self.raw_h[p] = self.raw_h.get(p, 0.0) + gh
         if expires is not None:
             heapq.heappush(self.q, (expires, p, n, a, b))
+
+    def interval(self, rows, pt, t):
+        """竞争期按原行序逐笔入账，同一事件区间共用指数差。只用于无过期窗口的推演账本。"""
+        weight = self._w(1, pt, t)
+        for row in rows:
+            p, n, a, b = row[:4]
+            if a > pt or b is not None and b < t:
+                start, end = max(pt, a), t if b is None else min(t, b)
+                if end > start:
+                    self.add(p, n, start, end, t)
+            else:
+                self.s[p] = self.s.get(p, 0.) + n * weight
+                self.cnt[p] = self.cnt.get(p, 0) + 1
+                if n > 0:
+                    self.raw_h[p] = self.raw_h.get(p, 0.) + n * (t - pt) / 3600.
+                if t > self.max_b:
+                    self.max_b = float(t)
 
     def sig(self):
         """份额历史变更的累计卡·时签名（免疫半衰期衰减，供 plan_key 套死区防短任务打穿，#877/#1595）。"""
@@ -311,9 +337,52 @@ def vram_tail_min(hist, r, resets=None):
 _UTIL_UNSET = object()
 
 
+class _CardJobs(list):
+    """只供一次资源快照读取。拼接留卡、替换任务后自动回到普通列表。"""
+
+    free_vram: Optional[tuple] = None
+    full: set
+
+    peak: float
+
+    def available(self, S, ram, cpu):
+        if not hasattr(self, "exclusive"):
+            self.exclusive = any(y["excl"] for y in self)
+            self.ram, self.cpu = ram_free(S), cpu_free(S)
+        return (not self.exclusive and (self.ram is None or ram + S["margin"] <= self.ram)
+                and (self.cpu is None or cpu <= 0 or cpu <= self.cpu + 1e-6))
+
+    @property
+    def tag_counts(self):
+        counts = {}
+        for y in self:
+            if not y.get("hold"):
+                tag = y.get("tag")
+                counts[tag] = counts.get(tag, 0) + 1
+        return counts
+
+    def loads(self):
+        if not hasattr(self, "util_by_gpu"):
+            groups = {}
+            for y in self:
+                if not y.get("util") or y.get("hold") or y.get("vrel"):
+                    continue
+                cards = y.get("gpus") or ()
+                for u in cards if len(cards) < 2 else dict.fromkeys(cards):
+                    groups.setdefault(u, []).append(y)
+            self.util_by_gpu = {u: _load(rows) for u, rows in groups.items()}
+        return self.util_by_gpu
+
+
 def card_util_load(jobs, u):
     """卡 u 上当前活跃非占位 GPU 任务（未 vrel 离卡）的单跑利用率之和（%，#920）。"""
-    return sum(float(j["util"]) for j in jobs if not j.get("hold") and not j.get("vrel") and u in (j.get("gpus") or ()) and _num_ok(j.get("util")) and j["util"] > 0)
+    if isinstance(jobs, _CardJobs):
+        return jobs.loads().get(u, 0.)
+    return _load(j for j in jobs if not j.get("hold") and not j.get("vrel") and u in (j.get("gpus") or ()))
+
+
+def _load(rows):
+    return sum(float(j["util"]) for j in rows if _num_ok(j.get("util")) and j["util"] > 0)
 
 
 def card_util_full(jobs, u, *, live_util=_UTIL_UNSET, was_full=False, init_n=0):
@@ -322,7 +391,20 @@ def card_util_full(jobs, u, *, live_util=_UTIL_UNSET, was_full=False, init_n=0):
     一旦有任一初始任务退出或离卡立即回落到活跃任务单跑利用率之和统一重判。"""
     if live_util is not _UTIL_UNSET:
         return _M.util_full(was_full, live_util)
-    if init_n > 0 and sum(1 for j in jobs if not j.get("hold") and not j.get("vrel") and j.get("_uf_init") and u in (j.get("gpus") or ())) >= init_n:
+    if isinstance(jobs, _CardJobs):
+        loads = jobs.loads()
+        if init_n > 0 and _initial(jobs, u) >= init_n:
+            return True
+        return u in loads and _M.util_full(False, loads[u])
+    return _util_full(jobs, u, init_n)
+
+
+def _initial(jobs, u):
+    return sum(1 for j in jobs if j.get("_uf_init") and not j.get("hold") and not j.get("vrel") and u in (j.get("gpus") or ()))
+
+
+def _util_full(jobs, u, init_n):
+    if init_n > 0 and _initial(jobs, u) >= init_n:
         return True
     return any(not j.get("hold") and not j.get("vrel") and u in (j.get("gpus") or ()) for j in jobs) and _M.util_full(False, card_util_load(jobs, u))
 
@@ -753,14 +835,25 @@ def _merge_unseen_vram(u, jobs, gap, guest):
     return gap
 
 
-def card_free(S):
+def _free(S):
     """快照里各卡此刻还能给新任务的显存 {UUID: MB}：卡的 free 减去在跑任务的记账。"""
-    out = {c["uuid"]: c["free"] for c in S["cards"]}
-    for j in S["jobs"]:
+    jobs, cards = S["jobs"], S["cards"]
+    if isinstance(jobs, _CardJobs) and jobs.free_vram and jobs.free_vram[0] is cards:
+        return jobs.free_vram[1]
+    out = {c["uuid"]: c["free"] for c in cards}
+    for j in jobs:
         for u, mb in j["vram"].items():
             if u in out:
                 out[u] -= mb
+    if isinstance(jobs, _CardJobs):
+        jobs.free_vram = cards, out
+        jobs.peak = max(out.values(), default=0)
     return out
+
+
+def card_free(S):
+    free = _free(S)
+    return free.copy() if isinstance(S["jobs"], _CardJobs) else free
 
 
 def ram_free(S):
@@ -1148,7 +1241,7 @@ def scratch_block(x, S):
     return None
 
 
-def nofit(x, S):
+def nofit(x, S, needs=None):
     """labmon 的任务全停也放不下（估计值加余量超过容器内存、卡数或总显存不够、或要的核数超过全停时能给的）：返回原因。
     这类请求每轮照样再试，但不算“卡在资源上”，不会成为不让越过的那一个，免得整台主机的所有项目都停住。"""
     if x.get("joint_error"):
@@ -1173,7 +1266,7 @@ def nofit(x, S):
                 available = f"这台检测到 {len(cards)} 张，清单限制后只有 {count} 张可选"
                 advice = "调整清单的选卡范围"
             return why_of(S, "nofit_gpu_count", ngpu=ngpu, count=count, available=available, advice=advice)
-        enough = sum(not c["total"] or _card_cap(c) >= card_need(x, c) for c in cs)
+        enough = sum(not c["total"] or _card_cap(c) >= (needs[id(c)] if needs else card_need(x, c)) for c in cs)
         if enough < ngpu:
             if x.get("vram_floor") and sum(_card_cap(c) >= need_mb(x["vram_floor"]) for c in cs) < ngpu:
                 return why_of(S, "nofit_joint", note="显存不足：需要 %d 张卡，每卡至少 %g GiB，另留 1 GiB" % (ngpu, x["vram_floor"]))
@@ -1192,8 +1285,11 @@ def nofit(x, S):
 def tag_full(x, S):
     """同 tag 在跑的已到上限（limits.json 的 tags；占位任务不算）：返回原因。"""
     lim = S["tags"].get(x["tag"] or "")
-    n = sum(j["tag"] == x["tag"] for j in S["jobs"] if not j["hold"])
-    if lim is not None and n >= lim:
+    if lim is None:
+        return
+    jobs = S["jobs"]
+    n = jobs.tag_counts.get(x["tag"], 0) if isinstance(jobs, _CardJobs) else sum(j["tag"] == x["tag"] for j in jobs if not j["hold"])
+    if n >= lim:
         return why_of(S, "tag", tag=x["tag"], n=n, lim=lim)
     return None
 
@@ -1251,7 +1347,9 @@ def place(x, S, t, pre=None):
         S["code"] = code
         S.get("gholds", {}).pop(x.get("key"), None)
         return None, WHY[code][1], False
-    gh, gk = S.setdefault("gholds", {}), (x["project"], x["gang"]) if x.get("gang") else None
+    if not x.get("gang") and not S.setdefault("gholds", {}):
+        return _place(x, S, t, pre)
+    gh, gk = S["gholds"], (x["project"], x["gang"]) if x.get("gang") else None
     mine = gh.get(x["key"])
     held = [h for k, h in gh.items() if k != x["key"] and (h["gang"] == gk or not fits_before(t, x["dur"], h["until"]))]
     until = _DP.gang_until(S, x, t) if gk else None
@@ -1365,16 +1463,16 @@ def _place_check_host_excl(x, S, t, all_jobs, unacct_info, w):
     return None
 
 
-def _place_pick_excl_gpu(x, S, t, mine, pool, all_jobs, unacct_info, flex_note, kept, w):
+def _place_pick_excl_gpu(x, S, t, mine, pool, all_jobs, unacct_info, flex_note, kept, w, needs):
     """卡级独占（excl == 'gpu' 且 ngpu > 0）选卡与留卡；建立或刷新预约时总是写入新字典对象，供 admit 识别本轮是否重新确认预约。"""
     free = card_free(S)                                  # MB
     ext_th = S.get("ext_theirs")
     occ = {c["uuid"]: _C.intruders("gpu", [c["uuid"]], all_jobs, S["gp"], None, unacct=unacct_info, ext_busy=ext_th) for c in pool}
     # 本机独占或拼卡都能等到腾空，立即启动仍只从本轮准入允许的卡里选。
-    cand = [c for c in pool if not occ[c["uuid"]][1] and _card_avail_cap(c) >= card_need(x, c)]
+    cand = [c for c in pool if not occ[c["uuid"]][1] and _card_avail_cap(c) >= needs[id(c)]]
     usable = {c["uuid"] for c in cand}
     keep = [u for u in (S["holds"].get(x["key"]) or {}).get("cards", []) if u in usable]
-    empty = [c for c in mine if c["uuid"] in usable and not occ[c["uuid"]][0] and free[c["uuid"]] >= card_need(x, c)]
+    empty = [c for c in mine if c["uuid"] in usable and not occ[c["uuid"]][0] and free[c["uuid"]] >= needs[id(c)]]
     if len(empty) >= x["ngpu"]:
         S["holds"].pop(x["key"], None)
         S["flex"] = flex_note
@@ -1406,27 +1504,42 @@ def _vram_free_note(x, mine, free):
     return "%s%s%s %.1f GiB%s" % (head, tag, "最多剩" if ng == 1 else "仅剩", acct / 1024, tail)
 
 
-def _place_pick_shared_gpu(x, S, mine, jobs, allowed_cards, blocked, mps_busy, ext_cards, unacct_set, flex_note, kept, w):
-    """非独占 GPU 请求选卡、利用率门控与显存不足归因。"""
-    free = card_free(S)                                      # MB
-    ufull_u = set()
+def _below_full(S, enough):
+    init = S.get("ufull_init") or {}
+    jobs = S["jobs"]
+    if isinstance(jobs, _CardJobs) and isinstance(init, dict):
+        if not hasattr(jobs, "full"):
+            jobs.full = {c["uuid"] for c in S["cards"] if card_util_full(jobs, c["uuid"], init_n=init.get(c["uuid"], 0))}
+        return [c for c in enough if c["uuid"] not in jobs.full]
+    return [c for c in enough if not card_util_full(jobs, c["uuid"], init_n=init.get(c["uuid"], 0)
+                                                    if isinstance(init, dict) else int(c["uuid"] in init))]
+
+
+def _shared_cards(x, S, mine, needs, flex_note=None, *, bound=False, free=None):
+    if free is None:
+        free = _free(S)
+    enough = [c for c in mine if free[c["uuid"]] >= needs[id(c)]]
     ug = x.get("_util_gate") if S.get("sim_util_gate") else False
-    if ug:
-        init_uf = S.get("ufull_init") or {}
-        for c in mine:
-            cu = c["uuid"]
-            in_n = init_uf.get(cu, 0) if isinstance(init_uf, dict) else (1 if cu in init_uf else 0)
-            if card_util_full(jobs, cu, init_n=in_n):
-                ufull_u.add(cu)
-    ok = [c for c in mine if c["uuid"] not in ufull_u and free[c["uuid"]] >= card_need(x, c)]
+    ok = _below_full(S, enough) if ug and len(enough) >= x["ngpu"] else enough
     if len(ok) < x["ngpu"] and ug == "prefer":
-        ok = [c for c in mine if free[c["uuid"]] >= card_need(x, c)]
+        ok = enough
     if len(ok) >= x["ngpu"]:
+        if bound:
+            return False
         S["flex"] = flex_note
         return pick_cards(ok, x["ngpu"], lambda c: (-free[c["uuid"]],),
                           sim_prefer=x.get("_sim_prefer") if S.get("sim_util_gate") else None), None, False
-    if ufull_u and ug != "prefer" and sum(1 for c in mine if free[c["uuid"]] >= card_need(x, c)) >= x["ngpu"]:
-        return None, w("card_cap"), True
+    if len(enough) >= x["ngpu"]:
+        return None, why_of(S, "card_cap"), True
+
+
+def _place_pick_shared_gpu(x, S, mine, jobs, allowed_cards, blocked, mps_busy, ext_cards, unacct_set, flex_note, kept, w, needs):
+    """非独占 GPU 请求选卡、利用率门控与显存不足归因。"""
+    picked = _shared_cards(x, S, mine, needs, flex_note)
+    if picked:
+        return picked
+    if S["brief"] and not mps_busy and not S["owner"]:
+        return None, w("vram", ka_s=""), True
     mps_hit = [c for c in allowed_cards if c["uuid"] in mps_busy]
     if mps_hit and len(allowed_cards) - len(mps_hit) < x["ngpu"]:
         names = sorted({j["name"] for j in jobs if set(j["gpus"]) & mps_busy})
@@ -1435,7 +1548,7 @@ def _place_pick_shared_gpu(x, S, mine, jobs, allowed_cards, blocked, mps_busy, e
     owner = ",".join(str(c["i"]) for c in S["cards"] if c["uuid"] in S["owner"] and not c["ka"])
     ext_s = "；卡 %s %s" % (",".join(str(c["i"]) for c in ext_cards),
                            _retained_pause(ext_cards) or "有外部（如宿主机）占卡暂停放行") if ext_cards else ""
-    return None, w("vram", vram=x["vram"], src=x["src"], kept=kept, left=_vram_free_note(x, mine, free),
+    return None, w("vram", vram=x["vram"], src=x["src"], kept=kept, left="" if S["brief"] else _vram_free_note(x, mine, _free(S)),
                    held="；有卡留给独占任务" if blocked - S["owner"] - unacct_set else "",
                    ka="；卡 %s 上有对方另起、ka.sh 停不了的保活，不放（要停请对方停）" % ka if ka else "", ka_s="（卡 %s 有停不了的保活）" % ka if ka else "",
                    owner="；对方在用卡 %s（超出预留或刚回落，%d 分钟内不放）" % (owner, _C.GUEST_QUIET_S / 60) if owner else "", note=ext_s), True
@@ -1476,6 +1589,65 @@ def _place_capacity(x, S, blocked, w):
     return None, None, (None, why, not gpu_yield)
 
 
+def _place_needs(x, cards):
+    if not x["ngpu"]:
+        return x, {}
+    if cards and is_hint_src(x["src"]):
+        return x, dict.fromkeys(map(id, cards), card_need(x, cards[0]))
+    needs = {id(c): card_need(x, c) for c in cards}
+    if needs and min(needs.values()) < need_mb(x["vram"]):
+        x = dict(x, src=x["src"] + "，超过整卡按整卡算")
+    return x, needs
+
+
+def _paused(x, S, t, w):
+    if S.get("target_pause"):
+        pause = _P.target_pause_hit(S["target_pause"], x.get("project"), t, x.get("shared"))
+        if pause:
+            return None, w("pool_pause", note=_C.ovr_text(pause)), False
+    if x["hold"]:
+        return [], None, False
+    if S.get("gpu_blocked") and (x["ngpu"] or x.get("excl")):
+        if S.get("gpu_pause"):
+            return None, w("ext_gpu", idx=S["gpu_pause"][0], retained=S["gpu_pause"][1]), False
+        return None, w("gpu_blocked"), False
+
+
+def _plain_gpu(x, S):
+    return (x["ngpu"] == 1 and not x["hold"] and not x["excl"] and not _C.is_hold(x["name"]) and not S["holds"] and not S["cut"]
+            and not x.get("miss") and not x.get("scratch") and not x.get("scratch_error") and not x.get("joint_error")
+            and not S["tags"] and not S["owner"] and not S["unacct"] and not S["gpu_blocked"] and not S.get("target_pause"))
+
+
+def _plain_place(x, S, *, bound=False):
+    # 同一房间的物理上限不随放行变化。动态占用不足时仍由原路径区分让核、内存和独占。
+    cards, jobs = S["cards"], S["jobs"]
+    key = (id(cards), x["src"], x["vram"], x.get("vram_floor"), "vram_floor" in x,
+           x["ram"], x["ram_src"], x["cpus"], x["cpu_src"], None if x["allowed"] is None else tuple(x["allowed"]))
+    cache = S.setdefault("_demands", {})
+    demand = cache.get(key)
+    if demand is None:
+        if not cards or any(c.get("backend") == "mps" for c in cards):
+            return
+        spec, needs = _place_needs(x, cards)
+        if nofit(spec, S, needs):
+            return
+        mine = [c for c in cards if x["allowed"] is None or c["i"] in x["allowed"]]
+        demand = cache[key] = mine, needs, ram_need(x, S)[0], cpu_need(x, S)[0], min(needs.values())
+    mine, needs, ram, cpu, floor = demand
+    if not jobs.available(S, ram, cpu):
+        return
+    S["code"] = S["flex"] = None
+    free = _free(S)
+    if jobs.peak >= floor:
+        if bound and not x.get("_util_gate"):
+            return
+        picked = _shared_cards(x, S, mine, needs, bound=bound, free=free)
+        if picked is not None:
+            return picked
+    return None, why_of(S, "vram", ka_s=""), True
+
+
 def _place(x, S, t, pre=None):
     """准入核心：放不放一个请求 x（Worker.as_job / job_spec 的形状）：按资源快照 S 定，规则只有这一份，只经 place（外面一层是成组）调。
     返回 (给哪几张卡, 原因, 是否卡在资源上)：放行时卡是快照里的卡（不用卡为 []）、原因 None；不放时卡为 None。
@@ -1495,26 +1667,21 @@ def _place(x, S, t, pre=None):
     独占任务轮到时先留住要腾空的卡（整机独占留住整台），记下预计何时腾空（hold_until）：别的任务预计在那之前跑完的照放（回填）；
     因为别的原因放不了（缺文件、放不下、截止、tag 上限、pre）时不留。
     挡着的是 labmon 之外的进程（借来的主机上多半是对方）时不留、也不算卡在资源上：留着它们也不会走，只会把别的任务一起堵住。"""
+    if pre is None and isinstance(S["jobs"], _CardJobs) and S["brief"] and _plain_gpu(x, S):
+        result = _plain_place(x, S)
+        if result:
+            return result
     w = lambda code, **kw: why_of(S, code, **kw)
-    S["code"] = None
-    S["flex"] = None
-    if S.get("target_pause"):
-        pause = _P.target_pause_hit(S["target_pause"], x.get("project"), t, x.get("shared"))
-        if pause:
-            return None, w("pool_pause", note=_C.ovr_text(pause)), False
-    if x["hold"]:
-        return [], None, False
-    if S.get("gpu_blocked") and (x["ngpu"] or x.get("excl")):
-        if S.get("gpu_pause"):
-            return None, w("ext_gpu", idx=S["gpu_pause"][0], retained=S["gpu_pause"][1]), False
-        return None, w("gpu_blocked"), False
+    S["code"] = S["flex"] = None
+    paused = _paused(x, S, t, w)
+    if paused:
+        return paused
     eff_excl = _P.effective_excl(x.get("ngpu"), x.get("excl"), x.get("share_gpu"))
     if eff_excl != x.get("excl"):
         x = dict(x, excl=eff_excl)
-    if x["ngpu"] and any(card_need(x, c) < need_mb(x["vram"]) for c in S["cards"]):
-        x = dict(x, src=x["src"] + "，超过整卡按整卡算")          # 原因里写明
+    x, needs = _place_needs(x, S["cards"])
     cut = S["cut"]
-    why = x.get("miss") or scratch_block(x, S) or nofit(x, S)
+    why = x.get("miss") or scratch_block(x, S) or nofit(x, S, needs)
     if not why and x["ngpu"] and not S["cards"]:
         code = "no_gpu_darwin" if S.get("os") == "darwin" else "no_gpu"
         why = w("gpu_blocked" if snap_ngpus(S) else code)
@@ -1543,7 +1710,7 @@ def _place(x, S, t, pre=None):
     unacct_set = set(S.get("unacct") or ())
     unacct_info = S.get("unacct_info") or {}
     mps_uuids = {c["uuid"] for c in S["cards"] if c.get("backend") == "mps"}
-    mps_busy = {u for j in jobs for u in j["gpus"] if u in mps_uuids}
+    mps_busy = mps_uuids and {u for j in jobs for u in j["gpus"] if u in mps_uuids}
     unavailable = held | S["owner"] | unacct_set
     blocked = unavailable | mps_busy | {u for j in jobs if j["excl"] == "gpu" for u in j["gpus"]}
     allowed_cards = [c for c in S["cards"] if x["allowed"] is None or c["i"] in x["allowed"]]
@@ -1568,13 +1735,13 @@ def _place(x, S, t, pre=None):
         pool = [c for c in allowed_cards if c["uuid"] not in unavailable]
         if not pool and all(c["uuid"] in held for c in allowed_cards):
             return None, w("xgpu_none"), True
-        picked = _place_pick_excl_gpu(x, S, t, mine, pool, all_jobs, unacct_info, flex_note, kept, w)
+        picked = _place_pick_excl_gpu(x, S, t, mine, pool, all_jobs, unacct_info, flex_note, kept, w, needs)
         return picked if picked[0] is None or wait is None else wait
     if wait:
         return wait
     if x["ngpu"] == 0:
         return [], None, False
-    return _place_pick_shared_gpu(x, S, mine, jobs, allowed_cards, blocked, mps_busy, ext_cards, unacct_set, flex_note, kept, w)
+    return _place_pick_shared_gpu(x, S, mine, jobs, allowed_cards, blocked, mps_busy, ext_cards, unacct_set, flex_note, kept, w, needs)
 
 
 def _person_weight(pol, pk):
@@ -1703,16 +1870,23 @@ def _fair_bands(values):
     return bands
 
 
-def candidate_order(reqs, focus, pol, use, cuse=None, repair=None, *, forecast=False):
+def candidate_order(reqs, focus, pol, use, cuse=None, repair=None, *, forecast=False, people=None):
     """同一份额下只排一次。修复窗优先，其次按 fair_key。真放行完全平手保留入窗次序。"""
-    tot = person_use(pol, use if cuse is None else cuse)
-    ranked = [(r, fair_key(r, focus, pol, use, tot)) for r in reqs]
+    tot = person_use(pol, use if cuse is None else cuse, people)
+    # 同项目只有入窗时间不同。只缓存本次排序，下一次放行后的份额仍重算。
+    keys = {}
+    ranked = []
+    for r in reqs:
+        p = r["project"]
+        if p not in keys:
+            keys[p] = fair_key(r, focus, pol, use, tot)[:4]
+        ranked.append((r, (*keys[p], r["since"])))
     if forecast and len(ranked) > 1:
         people = _fair_bands(k[1] for _, k in ranked)
         projects = _fair_bands(k[3] for _, k in ranked)
         def order(pair):
             r, (owner, mine, normal, ratio, since) = pair
-            return (not repair(r) if repair else False, owner, people[mine], normal, projects[ratio], since, forecast_identity(r))
+            return (not repair(r) if repair else False, owner, people[mine], normal, projects[ratio], since, r.get("_identity") or forecast_identity(r))
         ranked.sort(key=order)
         return ranked
     ranked.sort(key=(lambda pair: (not repair(pair[0]), pair[1])) if repair else lambda pair: pair[1])
@@ -1777,6 +1951,8 @@ def barrier_blocks(r, now, until):
 
 def needs_reservation(r, now, pol):
     """独占请求可以提前留卡，只有等满上限才能拦住其他卡上的回填。"""
+    if r.get("_simple"):
+        return now - r["since"] >= pol["cap"] and not r["no_hold"] and not r.get("skip_reservation")
     return _barrier_due(r, now, pol) or (not r.get("no_hold") and not r.get("skip_reservation") and not _is_hold_req(r) and
             _P.effective_excl(r.get("ngpu"), r.get("excl"), r.get("share_gpu")) in ("gpu", "host"))
 

@@ -122,6 +122,18 @@ class _LaneWindow:
         return min(self.pending) if self.pending else self.first_dead
 
 
+def _clear_pending(lanes, ends):
+    # 本轮待排上游只能由本轮放行写入完成时间，不能沿用上轮的排期。
+    for q in lanes:
+        jobs = q["jobs"]
+        if ends:
+            names = jobs.names if isinstance(jobs, _F.LazyLaneView) else (job["name"] for job in jobs)
+            for name in names:
+                ends.pop((q["project"], name), None)
+        for name in q.get("_priv_nms") or ():
+            ends.pop((q["project"], name), None)
+
+
 class _DepWindows:
     """一次推演共用一份反向索引。事件到时才解锁，拼卡改期后旧事件失效。"""
 
@@ -133,15 +145,7 @@ class _DepWindows:
         if self.index:
             self.downstream = self.index.downstream
         self.wake = None
-        # 本轮待排上游只能由本轮放行写入完成时间，不能沿用上轮的排期。
-        for q in lanes:
-            jobs = q["jobs"]
-            if ends:
-                names = jobs.names if isinstance(jobs, _F.LazyLaneView) else (job["name"] for job in jobs)
-                for name in names:
-                    ends.pop((q["project"], name), None)
-            for name in q.get("_priv_nms") or ():
-                ends.pop((q["project"], name), None)
+        _clear_pending(lanes, ends)
         for q in lanes:
             lane = self.lanes[q["key"]] = _LaneWindow(q)
             jobs = q["jobs"]

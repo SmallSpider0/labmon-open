@@ -640,6 +640,59 @@ def _prune_runtime_nodes(lines: list[str], nodes: list[ast.stmt]) -> str:
             lines[start:start + len(block)] = block
 
 
+def _runtime_signatures(source: str) -> str:
+    """临时命令不用延迟求值的函数注解。保留参数、默认值、装饰器和每一行。"""
+    tree = ast.parse(source)
+    if not any(isinstance(n, ast.ImportFrom) and n.module == "__future__"
+               and any(a.name == "annotations" for a in n.names) for n in tree.body):
+        return source
+    lines = source.encode().splitlines(keepends=True)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.arg):
+            expr, sep = node.annotation, b":"
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            expr, sep = node.returns, b"->"
+        else:
+            continue
+        if expr and expr.end_lineno == expr.lineno:
+            i = expr.lineno - 1
+            a = lines[i].rfind(sep, 0, expr.col_offset)
+            if a >= 0 and not lines[i][a+len(sep):expr.col_offset].strip():
+                lines[i] = lines[i][:a] + b" " * (int(expr.end_col_offset or 0) - a) + lines[i][expr.end_col_offset:]
+    return b"".join(lines).decode()
+
+
+def _prune_log(lines, defs, removed):
+    # 日志文件仅常驻入口配置。临时运行时保留 stderr，其他引用仍由符号表核对。
+    removed += [defs[n] for n in ("_configure_log_file", "_write_log_file") if n in defs]
+    for node in defs["_log"].body:
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "_LOG_FILE":
+            _blank_runtime_lines(lines, node.lineno - 1, node.end_lineno or node.lineno)
+
+
+def _prune_overrides(lines, defs, methods):
+    # 临时入口只实例化 EphemeralAgent。仅裁掉子类完全接管且没有回调基类的常驻实现。
+    overrides = {n.name: n for n in defs["EphemeralAgent"].body if isinstance(n, ast.FunctionDef)}
+    for name in ("_worker_running", "_extra_sync_fields", "_on_sync_response", "_on_poll_response"):
+        if name in methods and name in overrides and not any(
+                isinstance(node, ast.Attribute) and node.attr == name and ast.unparse(node.value) != "self"
+                for node in ast.walk(defs["EphemeralAgent"])):
+            node = methods[name]
+            _blank_runtime_lines(lines, _statement_start(node) - 1, node.end_lineno or node.lineno)
+
+
+def _bundled_helpers(lines, defs):
+    """临时入口与 worker 同包解开。保留原模块查找，只省去单文件运行时的后备锁和替换逻辑。"""
+    helpers = {
+        "_FileLock": "def _FileLock(path, worker_home=None, *, nonblocking=False): return _load_worker_osutil(worker_home).file_lock(path, nonblocking=nonblocking)",
+        "_atomic_replace": "def _atomic_replace(src, dst, worker_home=None): _load_worker_osutil(worker_home).atomic_replace(src, dst)",
+    }
+    for key, text in helpers.items():
+        node = defs[key]
+        _blank_runtime_lines(lines, node.lineno - 1, node.end_lineno)
+        lines[node.lineno - 1] = text + "\n"
+
+
 def _ephemeral_runtime_source(source: str) -> str:
     """只保留共享定义、临时生命周期和临时命令。按 AST 范围置空，保留上游行号。"""
     lines = source.splitlines(keepends=True)
@@ -651,13 +704,19 @@ def _ephemeral_runtime_source(source: str) -> str:
 
     removed = tree.body[tree.body.index(defs["_validate_host_id"]):tree.body.index(defs["_has_parent_guard_env"])]
     removed += tree.body[tree.body.index(defs["_win_pid_alive_fallback"]):tree.body.index(entry)]
+    if "_terminal_usage" in defs:
+        removed.append(defs["_terminal_usage"])
+    _bundled_helpers(lines, defs)
+    _prune_log(lines, defs, removed)
     methods = {n.name: n for n in defs["LabmonAgent"].body if isinstance(n, ast.FunctionDef)}
+    _prune_overrides(lines, defs, methods)
     _blank_runtime_lines(lines, methods["_wait_or_stop"].lineno - 1, methods["stop"].lineno - 1)
     # 兼容部署分支仍在 main 内联注册常驻参数的版本。只选取临时入口所需语句。
     for stmt in entry.body:
         if not _ephemeral_statement(stmt):
             _blank_runtime_lines(lines, stmt.lineno - 1, stmt.end_lineno or stmt.lineno)
     result = _prune_runtime_nodes(lines, removed)
+    result = _runtime_signatures(result)
     _check_ephemeral_runtime(result)
     return result
 

@@ -349,6 +349,8 @@ def _forecast_diag(old, key, plan, now, marks, aborted, result, host, versions, 
     diag.update((name, marks.get(name, 0)) for name in _COUNTERS)
     diag.update(pass_started=marks["passes"], partial=bool(result and marks.get("partial")),
                 abort_phase=marks.get("phase", "input") if aborted else None)
+    if "stage_s" in marks:
+        diag["stage_s"] = marks["stage_s"]
     _timings(diag, marks)
     return diag
 

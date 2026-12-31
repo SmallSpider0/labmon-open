@@ -6,6 +6,8 @@ from .. import common as _C, deps as _DP, pure as _P, queue as _Q, sched as _S
 from ..pure import _fin, _rel_t1
 from .base import _check_budget, _forecast_work, _iint, _priv_lanes, spec_key
 from .engine import simulate
+from .windows import _clear_pending
+from . import res_index as _R
 from .input import _BacklogInputs, _SimInputs, _backlog_share
 from .keys import _pool_reservations
 from .pool import backlog_next, backlog_sched, lane_end
@@ -338,6 +340,26 @@ class _Passes:
                              peer_wait=bl.peer_wait, dead_deps=bl.dead_deps, live_ram=bl.live_ram, syncing=bl.syncing,
                              init_holds=bl.init_holds, host_pool=bl.host_pool, pools=bl.pools, **outputs)
 
+    def _feedback(self, now, bl, live, marks, on_dep, reasons, priv_out, prev_place):
+        # 本轮清单、策略和原计划已冻结。待排行的上遍排期会被依赖窗口清空。
+        # 未提供死依赖闭包时仍要用原始终态推导，不能提前清空。
+        ends = bl.ends.copy()
+        if bl.dead_deps is not None:
+            _clear_pending(bl.lists, ends)
+        key = replace(bl, ends={k: (type(v), v) for k, v in ends.items()}), on_dep.copy(), reasons.copy()
+        last = getattr(self, "_feedback_cache", None)
+        if last and key == last[0]:
+            _, result, saved, horizon = last
+            for dst, src in zip((live, on_dep, reasons, priv_out, self.peer_out), saved):
+                dst.update(src)
+            marks["horizon_covered_s"] = horizon
+            return result
+        result = self._solve_backlog(now, bl, live_out=live, priv_host=self.host, peer_out=self.peer_out,
+                                     on_dep=on_dep, reasons=reasons, priv_out=priv_out, prev_place=prev_place, marks=marks)
+        if not marks["partial"]:
+            self._feedback_cache = key, result, (live, on_dep, reasons, priv_out, self.peer_out), marks["horizon_covered_s"]
+        return result
+
     def _main_backlog(self, sim, bl, shl, shq, speers, book, waits, reg_lanes, peer_runs, live_out, fc, **outputs):
         wait = self._shared_wait(shl, book, waits)
         refs = self._private_refs(shl, sim.queues, sim.dead_deps)
@@ -352,7 +374,10 @@ class _Passes:
         if not lists:
             return bl, ([], {})
         bl_live = {} if live_out is not None else None
-        res = self._solve_backlog(sim.now, bl, live_out=bl_live, priv_host=self.host, peer_out=self.peer_out, **outputs)
+        if "marks" in outputs and _R.enabled.get():
+            res = self._feedback(sim.now, bl, bl_live, **outputs)
+        else:
+            res = self._solve_backlog(sim.now, bl, live_out=bl_live, priv_host=self.host, peer_out=self.peer_out, **outputs)
         if bl_live and live_out is not None:
             for kk, adj in bl_live.items():
                 if len(kk) == 2 and kk[0] == self.host and 0 <= kk[1] < len(own_map):

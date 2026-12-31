@@ -59,7 +59,7 @@ class HostResIndex(CardRuns):
         self.card_version = dict.fromkeys(self.bits, 0)
         self.resource_version = self.hold_version = self.policy_version = self.timeline_version = 0
         self.starts = sorted(y["t0"] for y in room.own if y["t0"] is not None)
-        self.snapshots, self.confirmed, self.releases, self.free_at = {}, {}, {}, {}
+        self.snapshots, self.confirmed, self.releases = {}, {}, {}
         self.stamp = self.line = self.holds = self.policy = None
         self.capacity_key = self.at = self.base = None
         self.boundaries = ()
@@ -105,32 +105,34 @@ class HostResIndex(CardRuns):
             self.card_version[u] = self.card_version.get(u, 0) + 1
         self.line = None
         self.snapshots.clear()
-        self.free_at.clear()
         if reset:
             self.clear()
 
-    def snapshot(self, v, t, end, skip):
+    def snapshot(self, v, t, end, skip, readonly=False):
         # end 只影响本机未来计划。新启动的行也可能恰在 end，故同刻零时长单独处理。
         if self.stamp != v.ver:
             self.snapshots.clear()
-            self.free_at.clear()
             self.stamp = v.ver
         if end is None or (end > t and (not v.jobs or (v.jobs[-1]["t0"] or t) <= t)):
             bound = len(self.starts) if end is None else bisect_left(self.starts, end)
         else:
             bound = (end,)
-        key = t, bound, tuple(skip)
+        # 行的结束和回收只在事件点改变。不同试放时刻落在同一区间就共用快照。
+        line = self.line if self.line and self.line[0][0] == v.ver else None
+        slot = (bisect_right(line[1], t), bisect_right(line[1], t + 1e-9)) if line else t
+        key = bool(line), slot, bound, tuple(skip)
         jobs = self.snapshots.get(key)
         if jobs is None:
             if len(self.snapshots) >= 32:
                 self.snapshots.clear()
-            jobs = self.snapshots[key] = v._jobs_at(t, end, skip)
-        return jobs.copy()
+            jobs = self.snapshots[key] = _S._CardJobs(v._jobs_at(t, end, skip))
+        return jobs if readonly else jobs.copy()
 
     def timeline(self, v):
         stamp = v.ver, v.ext_t, v.renew_resume, tuple(h["until"] for h in v.repairs.values())
         if self.line is None or self.line[0] != stamp:
             self.timeline_version += 1
+            self.snapshots.clear()
             self.line = stamp, sorted(set(v._times()))
         return self.line[1]
 
@@ -177,6 +179,8 @@ class HostResIndex(CardRuns):
         self._exclusive(jobs)
 
     def retime(self, y):
+        self.line = None
+        self.snapshots.clear()
         for u in y.get("gpus") or ():
             self.dirty.add(u)
             self.card_version[u] = self.card_version.get(u, 0) + 1
@@ -212,10 +216,23 @@ class HostResIndex(CardRuns):
             return False
         return True
 
+    def _complex(self, v, t):
+        if self.starts and self.starts[-1] > t:
+            return True
+        return (any(y["t1"] is None or y.get("reclaim") and y["t1"] <= t for y in v.own)
+                or any(y["t1"] is None for y in v.jobs))
+
     def window(self, v, x, t, limit):
         """返回可以试放的事件区间。未知结束和有依赖反馈的行保留原来的完整前瞻。"""
         if not self._eligible(v, x):
             return None
+        if not x["excl"] and not v.reserved and not v.S["ext"] and not self._complex(v, t):
+            line = self.timeline(v)
+            start, stop = bisect_right(line, t), bisect_right(line, limit)
+            if x["ngpu"] and x["dur"] is not None:
+                while start < stop and not self._fits_memory(v, x, line[start], self.physical_mask):
+                    start += 1
+            return line[start:stop]
         self.prepare(v, t)
         if not self.simple:
             return None
@@ -254,13 +271,14 @@ class HostResIndex(CardRuns):
 
     def _fits_memory(self, v, x, at, mask):
         S = v._base_snap(at)
-        free = self.free_at.get(at)
-        if free is None:
-            if len(self.free_at) >= 32:
-                self.free_at.clear()
-            free = self.free_at[at] = _S.card_free(dict(S, jobs=self.snapshot(v, at, None, ())))
-        return sum(1 for c in S["cards"] if mask & self.bits[c["uuid"]]
-                   and free[c["uuid"]] >= _S.card_need(x, c)) >= x["ngpu"]
+        free = _S._free(dict(S, jobs=self.snapshot(v, at, None, (), True)))
+        n = x["ngpu"]
+        for c in S["cards"]:
+            if mask & self.bits[c["uuid"]] and free[c["uuid"]] >= _S.card_need(x, c):
+                n -= 1
+                if not n:
+                    return True
+        return False
 
     def witness(self, v, x, at):
         """无截止和回填时，独占试放只依赖该点仍占资源的行，排空前的改期不影响它。"""

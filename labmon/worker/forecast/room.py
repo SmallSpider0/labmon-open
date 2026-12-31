@@ -154,6 +154,7 @@ class _RoomHost:
         self.jobs, self.ends_at, self.ver, self.memo, self.why, self.code, self.firm, self.res = [], [], 0, {}, None, None, True, False
         self._cap_stamp, self._cap_waits = None, {}
         self.reset_index()
+        self.expired = float("inf")
 
     def instant(self, t):
         return not (self.waiters or self.repairs or self.S["cut"] or any((y["t0"] or t) > t for y in self.own))
@@ -229,7 +230,7 @@ class _RoomHost:
 
     def times(self):
         """本机 plan 的各行释放、稳态回收与外部占用回归事件时刻：积压推演的事件。"""
-        ts = [_rel_t1(y) for y in self.own if _rel_t1(y) is not None]
+        ts = [at for y in self.own if (at := _rel_t1(y)) is not None]
         if self.renew_resume:
             ts.append(self.renew_resume)
         ts += [ev[0] for y in self.own for ev in (y.get("reclaim") or ())]
@@ -250,16 +251,41 @@ class _RoomHost:
         return self.waiters.get((x.get("project"), x.get("name")), ())
 
     def active_at(self, t):
-        return [_S.reclaimed_job(y, t) for y in self.own if (y["t0"] is None or y["t0"] <= t) and (_rel_t1(y) is None or _rel_t1(y) > t)]
+        if t >= self.expired:
+            return []
+        return [_S.reclaimed_job(y, t) for y in self.own if (y["t0"] is None or y["t0"] <= t) and ((at := _rel_t1(y)) is None or at > t)]
 
     def _jobs_at(self, t, end, sk):
-        return [_S.reclaimed_job(y, t) for y in [y for n, y in enumerate(self.own) if n not in sk] + self.jobs
-                if (_rel_t1(y) is None or _rel_t1(y) > t) and (end is None or y["t0"] is None or y["t0"] < end)]
+        own = () if t >= self.expired else self.own
+        if sk:
+            own = [y for n, y in enumerate(own) if n not in sk]
+        rows = [_S.reclaimed_job(y, t) for y in own if ((at := _rel_t1(y)) is None or at > t)
+                and (end is None or y["t0"] is None or y["t0"] < end)]
+        if self.jobs:
+            self._append_jobs(rows, t, end)
+        return rows
 
-    def at(self, t, end=None, x=None):
+    def _append_jobs(self, rows, t, end):
+        # 已放行行由活动堆维护。遇到回收、未来释放或结束边界时逐行判。
+        if end is None or (self.index and (self.jobs[-1]["t0"] or t) <= t < end):
+            if self.versions and (not self.versions.events.heap or self.versions.events.heap[0][0] > t + 1e-9):
+                rows.extend(self.jobs)
+                return
+            self._remaining(rows, t)
+            return
+        rows.extend(_S.reclaimed_job(y, t) for y in self.jobs if ((at := _rel_t1(y)) is None or at > t)
+                    and (y["t0"] is None or y["t0"] < end))
+
+    def _remaining(self, rows, t):
+        for y in self.jobs:
+            at = y["t1"] if y["t1"] is not None else _rel_t1(y)
+            if at is None or at > t:
+                rows.append(_S.reclaimed_job(y, t) if y.get("reclaim") else y)
+
+    def at(self, t, end=None, x=None, readonly=False):
         """t 起跑、end 前跑完的一行眼里的快照（#920/#921）。"""
         S, sk = self._base_snap(t), self.skip(x) if x is not None else ()
-        S["jobs"] = self.index.snapshot(self, t, end, sk) if self.index else self._jobs_at(t, end, sk)
+        S["jobs"] = self.index.snapshot(self, t, end, sk, readonly) if self.index else self._jobs_at(t, end, sk)
         S["holds"], S["gholds"] = _CR.active(self.repairs, t), {}
         if self.reserved:
             S["holds"].update(self.reserved)
@@ -306,7 +332,7 @@ class _RoomHost:
             self.init_cc(t)
         while True:
             _check_budget()
-            S = self.at(t, e, xh)
+            S = self.at(t, e, xh, True)
             xh_c, gate_code, why_g = _apply_sim_gates(xh, S, t, card_cap=self.card_cap,
                                               cap_until=self.cap_until, cap_init_lanes=self.cap_init_lanes)
             if xh_c is None:
@@ -354,8 +380,8 @@ class _RoomHost:
 
     def _live(self, xh, t):
         sk = set(self.skip(xh))
-        live = [y for n, y in enumerate(self.own) if n not in sk and (_rel_t1(y) is None or _rel_t1(y) > t)]
-        live += [y for y in self.jobs if _rel_t1(y) is None or _rel_t1(y) > t]
+        live = [y for n, y in enumerate(self.own) if n not in sk and ((at := _rel_t1(y)) is None or at > t)]
+        live += [y for y in self.jobs if (at := _rel_t1(y)) is None or at > t]
         return live
 
     def reservation(self, x, t, end_lim, cache, key):
@@ -439,7 +465,7 @@ class _RoomHost:
         return min((u for u in self._times() if u > t), default=float("inf"))
 
     def _times(self):
-        ts = self.times() + [_rel_t1(y) for y in self.jobs if _rel_t1(y) is not None]
+        ts = self.times() + [at for y in self.jobs if (at := _rel_t1(y)) is not None]
         ts += [ev[0] for y in self.jobs for ev in (y.get("reclaim") or ())]
         return ts
 
