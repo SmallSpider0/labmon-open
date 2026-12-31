@@ -121,7 +121,7 @@ labmon escalate resolve --project demo --key eval:scope
 
 ## Parallelism and multi-host execution
 
-- `dep_blocked:<project>:<upstream-host>:<upstream-job>`: upstream is stuck while another usable host sits idle. Move the upstream into a shared list (`domain` or `pool[:<id>]`) using the suggested command; if it will clear shortly or data transfer is prohibitive, leave it and explain why to the user.
+- `dep_blocked:<project>:<upstream-host>:<upstream-job>`: 上游受阻，同一可写共享盘上有获权、系统一致且满足卡数和逐卡显存要求的主机。按提示新建共享清单，核对登记回执中的 `domain` 或 `pool:<id>` 再挪行。跨项目请联系上游处理。
 - `par:<project>:<lane>:<current-par>`: window is full while hosts still have room. Raise parallelism with the suggested `labmon queue par` command.
 - `no_work:<start>`: the project has no work left. Let `labmon wait` exit on its own. Killing it after a `labmon status` check can leave completion unacknowledged and trigger an owner alert after the grace period. When re-attaching `labmon wait --job` while watched jobs are still running/queued, a leftover `no_work:<start>` prints as a non-blocking note and clears automatically without exiting 1.
 

@@ -38,19 +38,12 @@ def _capacities(pid: str, hosts: dict, scope: dict, pm: dict, now: float) -> dic
         flags = pool._host_gpu_card_flags(st)
         if not flags["gs"]:
             continue
-        free = pool._free_gpu_count(st, flags)
-        mb = [v for busy, v in pool._host_sched_free_cards(st, flags) if not busy]
-        out[target, hid] = free, mb
+        out[target, hid] = pool.idle_capacity(st, flags)
     return out
 
 
 def _task_key(item: dict) -> tuple:
     return item["project"], pool._list_pk(item.get("root"), item.get("queue")), item["name"]
-
-
-def _maintaining(host: dict) -> bool:
-    m = host.get("maintenance")
-    return m.get("state") != "idle" if isinstance(m, dict) and m else bool(m)
 
 
 def observe(pid: str, snap: dict, scope: dict, pm: dict, old: History, now: float) -> tuple[History, str | None]:
@@ -59,7 +52,7 @@ def observe(pid: str, snap: dict, scope: dict, pm: dict, old: History, now: floa
     if not 0 <= now - t < pure.STALE_S:
         return new, None
     hosts = {e["id"]: e for e in snap["hosts"] if e["id"] in scope["hosts"] and e.get("worker_up")
-             and config.host_online(e) and not (e.get("op_kind") or _maintaining(e) or e.get("drain"))
+             and config.host_online(e) and not (e.get("op_kind") or pool.maintaining(e) or e.get("drain"))
              and (e.get("age") or 0) + now - t < pure.STALE_S}
     caps = _capacities(pid, hosts, scope, pm, now)
     running = {_task_key(j) for e in hosts.values() for j in e["status"].get("running") or [] if j.get("project") == pid}
@@ -96,11 +89,11 @@ def _choose(waits: dict, caps: dict, old: History, new: History, now: float) -> 
             delay = f"已等 {config.fmt_dur(waited)}，暂无预计开跑时间"
         vram = max((w.get("vram", (w.get("est") or {}).get("vram")) or 0) for w, _ in rows)
         need = sched.need_mb(vram) if vram else 0
-        for (alt, host), (free, mb) in caps.items():
+        for (alt, host), capacity in caps.items():
             if alt == src or (src, host) in caps:
                 continue
-            count = sum(v >= need for v in mb) if need else free
-            if count < n:
+            count = capacity.match(n, need)
+            if not count:
                 continue
             k = (*key, alt, host, n, need)
             since = old.idle.get(k, t) if 0 <= t - old.sampled < pure.STALE_S else t
@@ -108,6 +101,7 @@ def _choose(waits: dict, caps: dict, old: History, new: History, now: float) -> 
             if not eligible or hint or t - since < ALT_HINT_IDLE_S or (src, alt) in new.sent:
                 continue
             new.sent[src, alt] = now
+            mb = capacity.mb
             memory = f"，单卡最大剩 {max(mb) / 1024:g} GiB" if mb else ""
             hint = (f"提示：{src} {delay}；{alt} 已连续空闲 {int((t - since) // 60)} 分钟"
                     f"（单机可用 {count} 卡{memory}）。若环境与数据就绪，可自行评估是否改投。")
