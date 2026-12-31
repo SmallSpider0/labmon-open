@@ -867,7 +867,7 @@ class PressTest(_PressBase, SmallTest):
 
     def test_cpu_fit(self):
         # #46：给少、给多由 cpu_fit 一处判定。满 10 分钟（cpu_warm）才判；给少 = 近 10 分钟平均 ≥ 给的 × 0.9、所用的卡有利用率 < 50% 的，
-        # 建议 2 倍封顶到配额（已到配额为 None）；给多 = 写了 cpus=、整段 1 分钟峰值 ≤ 给的一半且少至少 1 核，建议照 estimate 的峰值 ×1.1 取整
+        # 建议 2 倍封顶到配额（已到配额为 None）；给多 = 写了 cpus=、整段 1 分钟峰值 ≤ 给的一半且少至少 1 核，降核后峰值不超过建议核数的 80%
         fit, t = self.m.cpu_fit, 10000.0
         warm = lambda avg, peak=None: {"t": t, "pk0": t - 700, "pks": [[t - 60 * i, avg] for i in range(10)], "cores": avg,   # noqa: E731
                                        "cores_peak": avg if peak is None else peak}
@@ -885,7 +885,7 @@ class PressTest(_PressBase, SmallTest):
         self.assertIsNone(fit(job(1, warm(0.98), name="hold_x"), 8, low))                # 占位任务
         self.assertIsNone(fit({"name": "x", "gpus": ["GPU-a"], "use": warm(0.98), "est": None}, 8, low))
         # 给多：只认写了 cpus= 的（估计来自提示值）；看整段峰值，开头加载阶段冒过尖的不算写多
-        self.assertEqual(fit(job(5, warm(0.9, 1.2), src="提示值"), 8, low), {"how": "high", "avg": 0.9, "peak": 1.2, "give": 5, "sug": 1})
+        self.assertEqual(fit(job(5, warm(0.9, 1.2), src="提示值"), 8, low), {"how": "high", "avg": 0.9, "peak": 1.2, "give": 5, "sug": 2})
         self.assertEqual(fit(job(8, warm(0.9, 1.2), gpus=(), src="提示值"), 6, {})["give"], 6)   # 给的按配额封顶；不用卡的也报给多
         self.assertIsNone(fit(job(5, warm(0.9, 3.0), src="提示值"), 8, low))              # 峰值过了一半
         self.assertIsNone(fit(job(2, warm(0.5, 1.1), src="提示值"), 8, low))              # 只少 0.9 核
@@ -906,6 +906,68 @@ class PressTest(_PressBase, SmallTest):
         self.assertEqual(self.m.cpu_cls({"name": "x_s1_seed2", "tag": None}), {"by": "name", "cls": "x"})
         self.assertEqual(self.m.cpu_from_peak(1.2), 1)                                    # 与 estimate 的峰值 ×1.1 取整同一处
         self.assertEqual(self.m.cpu_from_peak(1.5), 2)
+
+    def _cpu_job(self, give, peak):
+        t = self.hosts.now()
+        j = running_entry("train", "pa", ["GPU-a"], t0=t - 700, cpus=give, root=str(self.d))
+        j["use"] = {"t": t, "pk0": t - 700, "pks": [[t - 60 * i, peak] for i in range(10)], "cores_peak": peak}
+        return j
+
+    def _cpu_advice(self, give, peak, **kw):
+        return self.m.cpu_fit(self._cpu_job(give, peak), 64, {"GPU-a": 30}, **kw)
+
+    def test_cpu_high_boundaries(self):
+        for give, peak in [(1, 0), (2, 0.81), (2, 0.90), (2, 1.00), (4, 1.8), (4, 2.0)]:
+            self.assertIsNone(self._cpu_advice(give, peak), (give, peak))
+        for give, peak, sug in [(2, 0.8, 1), (3, 1.0, 2), (4, 1.6, 2)]:
+            f = self._cpu_advice(give, peak)
+            self.assertEqual((f["how"], f["sug"]), ("high", sug))
+        f = self._cpu_advice(8, 0.8, hist_peak=2.5)
+        self.assertEqual((f["peak"], f["sug"]), (0.8, 4))
+        self.assertIsNone(self._cpu_advice(8, 0.8, hist_peak=3.3))
+
+    def test_cpu_high_to_low(self):
+        for give in range(1, 33):
+            for tenth in range(5 * give + 1):
+                peak = tenth / 10
+                f = self._cpu_advice(give, peak)
+                if give == 1 or peak > 0.8 * ((give + 1) // 2):
+                    self.assertIsNone(f, (give, peak))
+                    continue
+                sug = f["sug"]
+                self.assertEqual(f["how"], "high")
+                self.assertLess(sug, give)
+                self.assertLessEqual(peak, 0.8 * sug)
+                # 可能继续建议降核，但不应反向加核。
+                for load in (peak, peak + 0.09 * sug):
+                    self.assertNotEqual((self._cpu_advice(sug, load) or {}).get("how"), "low", (give, peak, sug))
+
+    def test_cpu_low_to_high(self):
+        for give in range(1, 33):
+            peak = round(0.9 * give, 2) + 0.01
+            for per in range(give + 1, 2 * give + 1):
+                f = self._cpu_advice(give, peak, room={"per": per})
+                self.assertEqual((f["how"], f["sug"]), ("low", per))
+                for load in (peak, peak - 0.09 * give):
+                    self.assertIsNone(self._cpu_advice(f["sug"], load), (give, load, per))
+
+    def test_cpu_dynamic_threads_without_history(self):
+        self.w.info = dict(self.w.info, cpu_quota=8.0)
+        cards = [{"uuid": "GPU-a", "util": 30}]
+
+        def run(give):
+            j = self._cpu_job(give, 1.0)
+            j["cmd"] = "OMP_NUM_THREADS=$LABMON_CPUS python train.py"
+            self.w.running = {j["key"]: j}
+            self.w.cpu_hints(self.w.snapshot({}), {"GPU-a": 30})
+            bound = self.m.gpu_slack(cards, [j], None, 8)["bound"]
+            self.assertEqual("GPU-a" in bound, give == 1)
+            return j["cpu_fit"]
+
+        low = run(1)
+        self.assertEqual((low["how"], low["sug"]), ("low", 2))
+        self.assertIsNone(run(low["sug"]))
+        self.assertEqual(self.m.cpu_shrink(2, [{"give": 2, "cores_peak": 1.0}]), 1)
 
     def test_cpu_hints_latch_per_run(self):
         # 同一次运行判出给少了就留到跑完：测量在门槛两侧来回时状态里的 cpu_fit 不消失（看板的 cpu_low: 不反复叫醒会话，Codex 审 #65）；新的一次运行重新判

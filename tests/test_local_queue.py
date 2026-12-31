@@ -496,6 +496,34 @@ class LocalQueueTest(LargeTest):
         old = {k: v for k, v in low.items() if k not in ("by", "cls")}
         self.assertEqual(list(alerts(run(old, name="a_s1"), run(old, name="a_s2"))), ["cpu_low:job:a_s1", "cpu_low:job:a_s2"])   # 还没升级的 worker 不给 cls：按任务名各一条
 
+    def test_cpu_hints_to_host_alerts(self):
+        from fixtures import Hosts
+        from tests.worker.helpers import running_entry
+
+        hosts = Hosts(self.d)
+        self.addCleanup(hosts.close)
+        w = hosts.worker("a")
+        w.info = dict(w.info, cpu_quota=8.0)
+        cfg = {"id": "out", "alerts": {"gpu_idle_min": 30, "gpu_idle_util": 5.0}, "hosts": [{"id": "a", "checks": []}]}
+        lane = {"id": "a1", "host": "a", "label": "车道 1", "root": str(self.d), "queue": "jobs/q.txt"}
+
+        def alerts(give, peak):
+            t = hosts.now()
+            j = running_entry("train", "out", ["GPU-a"], t0=t - 700, cpus=give, root=lane["root"], jobs=lane["queue"])
+            j["cpus"] = give
+            j["use"] = {"t": t, "pk0": t - 700, "pks": [[t - 60 * i, peak] for i in range(10)], "cores_peak": peak}
+            w.running = {j["key"]: j}
+            with mock.patch.object(w, "util10", return_value={"GPU-a": 30}):
+                w.write_status([], [], {}, w.policy(), {}, t)
+            status = json.loads(Path(w.p.status).read_text())
+            snap = {"hosts": [{"id": "a", "ok": True, "label": "甲"}], "lanes": [lane], "jobs": [], "alerts": []}
+            C._host_alerts(cfg, snap, {}, [], {"hosts": [{"id": "a", "status": status}]}, t)
+            return {a["key"]: a["msg"] for a in snap["alerts"] if a["key"].startswith("cpu_")}
+
+        self.assertEqual(alerts(2, 1.0), {})
+        self.assertIn("cpus=1", alerts(2, 0.8)["cpu_high:name:train"])
+        self.assertEqual(alerts(1, 0.8), {})
+
     def test_cpu_low_per_host_sug(self):
         """#112：同类在两台上都给少了，两台的配额不同：建议值按主机分写、各写配额，不取最大值（照最大值写在配额小的那台上会超）。"""
         cfg = {"id": "out", "alerts": {"gpu_idle_min": 30, "gpu_idle_util": 5.0},

@@ -131,7 +131,7 @@
 ### 101. GPU 吃不满与核数适配建议（`LABMON_CPUS`）
 
 - **唯一实现（全量）**：worker `gpu_slack`、`cpu_fit`（`cpu_cls`、`cpu_budget`、`thread_cap`、`job_thread_cap`、`cpu_hist_rows`、`cpu_higher_peak`、`Worker.cpu_hints`）、`cpu_from_peak`、`cpus_export`；看板 `collect._cpu_fit_alerts` / `_cpu_room_text`
-- **口径**：开跑满 `CPU_FIT_WARM_S`（10m）后判核数偏少（受限且卡低载，排除显式锁线程或更高核无增益历史）或偏多（`cpus=` 明显富余），看板聚合同类输出只给会话的 `cpu_low:`/`cpu_high:`，建议核数封顶至 `cpu_budget`。
+- **口径**：满 `CPU_FIT_WARM_S`，均值 ≥ 90% 且卡低载才加核，按 `cpu_budget` 封顶，排除锁线程或加核无增益。手写 `cpus=` 降核要求当前与历史峰值均 ≤ `80% × min(⌈give / 2⌉, sug)`，避免反向建议。看板按类合并 `cpu_low:`、`cpu_high:`，只发给会话。
 
 <a id="c102"></a>
 ### 102. 放不下原因代码、CPU/RAM 记账占用与阻塞告警

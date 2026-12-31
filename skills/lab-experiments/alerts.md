@@ -55,8 +55,8 @@ labmon escalate resolve --project demo --key eval:scope
   - **Instant crash after renewal/container reset missing `$LABMON_CACHE`**: add `needs=` or idempotent rebuild at the start of the command per [lists.md](lists.md#where-files-go), then `queue retry`.
   - **任务瘦身后仍被旧峰值拦住**。用 `labmon worker reset-hist <host|pool|all> --project <id> (--tag <tag> [--name <prefix>] | --name <prefix> | --all-tags)` 重置资源峰值与 OOM 下限。旧耗时也影响估时或截止准入时加 `--dur`。`--dur` 会同时重置共有池单格时长准入历史，仅在真实工作量改变且旧实测失真时使用，禁止为绕过池上限而重置。仅需重置整个项目时才用 `--all-tags`。两种重置都保留 `usage.jsonl`、历史曲线和公平份额。
   - **Colab ephemeral failure**: check where outputs were written (Google Drive survives release; container local disk is wiped on teardown) and decide whether to sync back before releasing.
-- `cpu_low:<source>:<class>`: under-provisioned cores. Raise `cpus=` on queued jobs in this class and confirm code respects `$LABMON_CPUS`; if single-threaded is intended, setting `OMP_NUM_THREADS=1` suppresses the alert.
-- `cpu_high:<source>:<class>`: declared `cpus=` far exceeds usage. The worker converges automatically; to free cores immediately, lower `cpus=` on queued rows (no need to split train-then-CPU-summary rows).
+- `cpu_low:<source>:<class>`：按建议值调高同类待跑任务的 `cpus=`，确认代码使用 `$LABMON_CPUS`。有意单线程运行时可设 `OMP_NUM_THREADS=1`。
+- `cpu_high:<source>:<class>`：手写核数偏多，worker 会自动收小记账。想立即让出核，可把待跑行的 `cpus=` 改为告警建议值，无需拆分训练与 CPU 汇总。
 - `ram_high:<source>:<class>`: manual `ram=` far exceeds steady-state usage. Leave running jobs alone and lower or remove `ram=` on queued rows in this class.
 - `vram_high:<来源>:<类>` 表示手写单卡显存明显高于实测。先核对后续阶段和同族历史的最高用量，确认有余量再调低未开跑同类变体的 `vram=`。在跑任务不必停，记账不变。独用期间利用率低只是一条排查线索。
 - `est_low:<清单>:<类>` 提醒手写估时偏低。在跑任务不必停。先用 `labmon status` 核对进度，按实跑耗时调高同清单未开跑同类任务的 `est_min`，或拆短任务。没有待跑同类时，复核下次提单的估时。同轮有 `task_lease:` 时先处理租期风险。
