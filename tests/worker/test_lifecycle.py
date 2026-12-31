@@ -21,7 +21,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
 
 from fixtures import WORKER, isolated, load_worker, pid_alive  # noqa: E402
 from tests.sizes import LargeTest, SmallTest  # noqa: E402
-from helpers import WorkerBase, UnitBase, wait_until  # noqa: E402
+from helpers import WorkerBase, UnitBase, wait_group_exit, wait_until  # noqa: E402
 from labmon import probe as P  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
 
@@ -1026,6 +1026,7 @@ class TestAdoptOrphanStateGone(UnitBase, LargeTest):
                 os.waitpid(pid, 0)
             except ChildProcessError:
                 pass
+            wait_group_exit(w2, rj)
             w2.tick(w2.registry(), False)
 
             self.assertEqual(w2.running, {})
@@ -1130,6 +1131,7 @@ class QueueKillTest(UnitBase, LargeTest):
             }]))
             self.w.tick(self.w.registry(), False)
             self.assertTrue(self._wait_dead(pid), "SIGTERM 后进程组应在短时间内退出")
+            wait_group_exit(self.w, j)
             self.w.tick(self.w.registry(), False)
 
             self.assertEqual(self.w.running, {})
@@ -1160,6 +1162,7 @@ class QueueKillTest(UnitBase, LargeTest):
             }]))
             self.w.tick(self.w.registry(), False)
             self.assertTrue(self._wait_dead(pid1))
+            wait_group_exit(self.w, j)
             self.w.tick(self.w.registry(), False)
 
             self.assertFalse((Path(q["state"]) / "j1.failed").exists())
@@ -1250,6 +1253,7 @@ class QueueKillTest(UnitBase, LargeTest):
             j2["killing"]["t_term"] -= (self.m.KILL_GRACE_S + 1)
             w2.tick(w2.registry(), False)
             self.assertTrue(self._wait_dead(pid))
+            wait_group_exit(w2, j2)
             w2.tick(w2.registry(), False)
             self.assertEqual(w2.running, {})
             self.assertTrue((Path(q["state"]) / "j_adopt.failed").exists())

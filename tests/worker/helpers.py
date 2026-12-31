@@ -31,6 +31,12 @@ def wait_until(condition, timeout=10.0, *, interval=0.05):
     return True
 
 
+def wait_group_exit(w, job, timeout=10.0):
+    """信号发给整组，回收组长后还要等其余成员退出，下一轮才能收尾。"""
+    if not wait_until(lambda: not w._pgrp_alive(job), timeout):
+        raise AssertionError(f"任务 {job['name']} 的进程组仍有存活成员")
+
+
 def wait_job_done(w, q, name, timeout=20.0):
     """先回收启动任务的子进程，再读非空退出码。外层 shell 的退出码不代表任务结果。"""
     from labmon.worker.queue import rc_path, run_key
