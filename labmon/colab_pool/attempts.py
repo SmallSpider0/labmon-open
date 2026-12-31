@@ -19,7 +19,7 @@ from ..worker import pure as WP
 
 from . import drive_plan as DP
 from ..colab_vm_guard import DRIVE_KEYS
-from .card_lifecycle import START_FIELDS, STOP_RETRY_FIELDS, card_eligibility, idle_projection, transition
+from .card_lifecycle import START_FIELDS, STOP_RETRY_FIELDS, pending_cancel, card_eligibility, idle_projection, transition
 from .guard import (
     RESCUE_KEYS, refresh_idle_agent, _online_pool_agent_host, delivery_expired, enter_result_rescue,
     may_have_started, result_release_decision, release_permit,
@@ -36,7 +36,7 @@ from .model import (
     job_resource_hints, card_slots, detach_stopped_slots, remove_cleaned_slot, project_vm_identity, slot_items, slot_resources, _save_grab_in_tx, INFLIGHT_GRAB_STATES, ColabPoolError, effective_cap, DEFAULT_MAX_CONCURRENT, KILL_STAGE_LABELS, USER_ID_RE, _ACCEL_CANON,
     _blank_colab_grab, _has_provider_baseline, _json_dumps, _json_loads_dict, _launching_job_ids,
     _launching_queue_counts, _mapping_or_empty, _merge_provider_baseline, _norm_colab_grab,
-    _provider_sample_baseline, _provider_row, _queue_cancel_in_tx, _queue_outbox_in_tx, canonical_pool_id, log_snapshot, colab_pool_id,
+    cancel_progress, _provider_sample_baseline, _provider_row, _queue_cancel_in_tx, _queue_outbox_in_tx, canonical_pool_id, log_snapshot, colab_pool_id,
     colab_pool_owner, is_managed_session_name, is_pool_owned_session,
 )
 from .schedule import estimate_job, job_eligibility, _job_matches_card, _rank_and_forecast, _Forecast, _QueueRound
@@ -129,14 +129,36 @@ def finish_cleanup(slot, now):
         slot.pop(key, None)
 
 
-def rollback_prepare(card, *, vm=None):
-    """保留待撤销身份，恢复物理代次。未收到 VM 确认前禁止调度。"""
-    if vm is not None:
-        vm["append_cancel"] = {k: card.get(k) for k in DRIVE_KEYS}
+def cancel_baseline(vm, pid, now):
+    from .. import ephemeral
+    rec = load_json(ephemeral._file(vm["host_id"]), {}) if vm.get("host_id") else {}
+    seen = rec.get("last_seen") if rec.get("instance_id") == vm.get("instance_id") else None
+    return cancel_progress(now, _provider_sample_baseline(pid, {}), seen)
+
+
+def rollback_prepare(card, *, vm=None, pid=None, now=None, cancel=True):
+    """原准备身份留到远端封住迟到请求为止。末槽已清理时以真实清理身份为准。"""
+    root = card if vm is None else vm
+    binding = _mapping_or_empty(card.get("start_binding"))
+    if cancel:
+        if pending_cancel(root):
+            return
+        key = "append_cancel" if root is not card or binding.get("append") else "cancel_prepare"
+        root[key] = {k: card.get(k) for k in DRIVE_KEYS}
+        root["cancel_progress"] = cancel_baseline(root, pid, util.now() if now is None else now)
+    if root is not card:
         return
-    card.update(state="reconcile_hold", hold_from="cancel_prepare", reconcile_reason="等待实例确认撤销输入准备",
-                cancel_prepare={k: card.get(k) for k in DRIVE_KEYS}, lease_gen=card["lease_gen"]-1,
-                lease_id=card.get("previous_lease_id"), result_state="not_required")
+    _restore_physical(card, _mapping_or_empty(binding.get("previous")), cancel, now)
+
+
+def _restore_physical(card, prior, cancel, now):
+    card.update(lease_gen=prior.get("lease_gen", card["lease_gen"]-1),
+                lease_id=prior.get("lease_id", card.get("previous_lease_id")),
+                cleaned_attempt_id=prior.get("cleaned_attempt_id", card.get("cleaned_attempt_id")))
+    _consume_last_cleanup(card)
+    if cancel:
+        card.update(state="reconcile_hold", hold_from="cancel_prepare", reconcile_reason="正在撤销输入准备",
+                    idle_since=prior.get("idle_since") or card.get("idle_since") or now, result_state="not_required")
 
 
 def mark_not_started(conn, card, now):
@@ -186,7 +208,7 @@ def confirm_cleanup(conn, aid, now):
 def unstarted_job(conn, slot):
     """只接受仍在本槽的当前尝试。冻结时已按安全失败记过零时长的预约可继续结转。"""
     return conn.execute(
-        "SELECT j.status FROM colab_attempts a JOIN colab_jobs j ON j.current_attempt_id=a.attempt_id "
+        "SELECT j.status,a.pool_id FROM colab_attempts a JOIN colab_jobs j ON j.current_attempt_id=a.attempt_id "
         "WHERE a.attempt_id=? AND j.job_id=? AND a.job_id=j.job_id AND a.status IN ('running','stopping') "
         "AND j.status IN ('running','stopping') AND (a.end_ts IS NULL OR (? AND a.end_ts=a.start_ts)) AND a.host_id=? AND a.instance_id IS ?",
         (slot["attempt_id"], slot["job_id"], bool((slot.get("start_binding") or {}).get("safe_failure")), slot["host_id"], slot.get("instance_id"))).fetchone()
@@ -216,8 +238,8 @@ def settle_unstarted(conn, vm, slot, now, *, safe_failure=False, lost=False):
     slot["lease_gen"] = binding.get("gen", slot["lease_gen"])
     clear_reset(slot)
     # Agent 上报安全失败时已认领本代，准备已被消费。派发前拒收才需要远端撤销。
-    if slot.get("sync_mode") == "auto" and not safe_failure:
-        rollback_prepare(slot, vm=vm if binding.get("append") else None)
+    if not safe_failure:
+        rollback_prepare(slot, vm=vm if binding.get("append") else None, pid=row[1], now=now, cancel=slot.get("sync_mode") == "auto")
     if slot is not vm:
         remove_cleaned_slot(vm, slot)
     else:
@@ -230,9 +252,7 @@ def settle_unstarted(conn, vm, slot, now, *, safe_failure=False, lost=False):
         slot.update(job_id=None, attempt_id=None, result_state="not_required")
         if safe_failure:
             slot["cleaned_attempt_id"] = aid
-        elif binding.get("previous"):
-            slot.update(binding["previous"])
-        _consume_last_cleanup(slot)
+            _consume_last_cleanup(slot)
         for key in START_FIELDS:
             slot.pop(key, None)
     return True

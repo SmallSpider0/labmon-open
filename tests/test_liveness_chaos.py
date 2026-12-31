@@ -4,11 +4,12 @@ import json
 import queue
 import random
 import urllib.error
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from labmon import agent, colabpool as pool, ephemeral, store, users
+from labmon import agent, colabpool as pool, ephemeral, store, users, util
 from labmon import exthost, labmon_agent as resident
 from labmon.colab_pool import attempts, guard, recovery
 from tests import test_agent_auto_update as update
@@ -452,3 +453,216 @@ class ResidentChaos(_AutoUninstallFixture, MediumTest):
 
     def test_delete_during_probation_lost_ack(self):
         self.delete_in_update("delete_trial", True)
+
+
+class CancelChaos(auto.PoolFixture, MediumTest):
+    """使用真实预约、账本和心跳。只在本地临时目录与合成实例间丢包。"""
+
+    def setUp(self):
+        super().setUp()
+        self.reserve()
+        self.transaction(lambda db, grab, card: auto.sync.cancel_preparation(db, self.pid, card, self.now))
+        card = self.saved_card()
+        self.pending = card["cancel_prepare"]
+        self.ack = dict(self.pending, state="prepare_cancelled")
+        self.assertEqual((card["lease_id"], card["lease_gen"], card["cleaned_attempt_id"]), ("prev", 2, "prev"))
+        self.assertEqual(card["idle_since"], self.now-12)
+        self.origin = self.now
+        self.clock = fixtures.Clock(fixed=self.now).install(self)
+        watch_release(self)
+
+    def beat(self, dt, *receipts, session=None, report=None, **extra):
+        self.now = self.clock.set(self.origin+dt)
+        body = auto.cancel_idle_sample(self.pid, self.saved_card(), self.now, **(report or {}))
+        body["sessions"][0].update(session or {})
+        body.update(sample_id=str(dt), boot_id="boot", sample_seq=dt, recovery_protocol=None, sync_receipts=list(receipts))
+        body.update(extra)
+        return pool.handle_provider_heartbeat(self.pid, body, provider_id="p1", t=self.now)
+
+    def restart(self):
+        from labmon.colab_pool import model
+        agent._provider_chan(self.pid).outbox.clear()
+        agent._PROV_HUBS.clear()
+        agent._HUBS.clear()
+        model._MEM_WATERMARKS.clear()
+        self.assertEqual(self.saved_card()["cancel_progress"]["started_at"], self.origin)
+
+    def test_lost_delivery_provider_restart_and_ack_replay(self):
+        first, = self.beat(1)["sync_assignments"]
+        self.restart()
+        job, = self.beat(31, boot_id="new")["sync_assignments"]
+        self.assertEqual(job, first)
+        root, vm, _, _ = self.reserve_on_vm(job)
+        ack = self.cancel_on_vm(job, (root, vm, None, None))
+        self.restart()
+        state = auto.G.read_guard_state(root)
+        self.assertEqual(state["cancelled_prepares"][job["attempt_id"]], job["lease_gen"])
+        self.assertTrue(auto.G.update_control(root, dict(vm, drive_action="cancel_prepare",
+                        cancel_attempt_id=job["attempt_id"], next_gen=job["lease_gen"]), 50))
+        from labmon.colab_host import ColabHostDaemon
+        client = ColabHostDaemon(pool_id=self.pid, urls=["https://board.invalid"], token="合成", state_path=root/"provider.json")
+        self.addCleanup(client.auto_sync.pool.shutdown)
+        self.assertEqual(client.auto_sync.receipts(), [ack])
+        self.assertEqual(self.beat(61, boot_id="new")["sync_assignments"], [job])
+        for dt in (91, 121):
+            reply = self.beat(dt, ack, boot_id="new")
+            self.assertEqual(reply["sync_ack_indices"], [0])
+            self.assertEqual(self.saved_card()["state"], "warm_idle")
+            self.assertNotIn("cancel_progress", self.saved_card())
+
+    def test_old_hold_rebuilds_baseline_once_and_restores_cleaned_attempt(self):
+        def migrate(db, grab, card):
+            card.pop("cancel_progress")
+            card.pop("cleaned_attempt_id")
+        self.transaction(migrate)
+        self.beat(11, self.ack, report=dict(attempt_id="prev"))
+        old = self.saved_card()["cancel_progress"]
+        self.assertEqual(old["agent_last_seen_at_start"], self.now)
+        self.assertEqual(old["started_at"], self.origin)
+        self.assertTrue(old["proof"])
+        self.assertFalse(self.inspect_cards(self.now+1))
+        self.assertEqual(self.saved_card()["cancel_progress"], old)
+        self.beat(41, report=dict(attempt_id="prev"))
+        self.assertEqual(self.saved_card()["state"], "warm_idle")
+        self.assertEqual(self.saved_card()["cleaned_attempt_id"], "prev")
+
+    def test_bad_receipt_and_missing_nonexecution_evidence(self):
+        for dt, change in enumerate((dict(lease_id="other"), dict(lease_gen=4)), 1):
+            reply = self.beat(dt, dict(self.ack, **change))
+            self.assertFalse(reply["sync_ack_indices"])
+            self.assertEqual(reply["sync_deferred"], [self.pending["attempt_id"]])
+            self.assertEqual(reply["sync_assignments"][0]["lease_id"], self.pending["lease_id"])
+        with store.colab_write_tx("模拟缺失未执行证据") as conn:
+            conn.execute("UPDATE colab_attempts SET end_ts=start_ts+1 WHERE attempt_id=?", (self.pending["attempt_id"],))
+        reply = self.beat(3, self.ack)
+        self.assertFalse(reply["sync_ack_indices"])
+        self.assertEqual(reply["sync_deferred"], [self.pending["attempt_id"]])
+        self.assertEqual(self.saved_card()["cancel_progress"]["last_error_code"], "attempt_unverified")
+
+    def test_mixed_receipts_only_ack_the_exact_original(self):
+        reply = self.beat(1, dict(self.ack, lease_gen=7), self.ack, dict(self.ack, lease_id="other"))
+        self.assertEqual(reply["sync_ack_indices"], [1])
+        self.assertEqual(self.saved_card()["state"], "warm_idle")
+
+    def test_no_early_ack_and_later_valid_sample(self):
+        for dt, fields, reason in ((1, dict(lease_gen=7), "generation_changed"),
+                                   (2, dict(lease_gen=2, vm_launch_op_id="new"), "identity_mismatch")):
+            self.transaction(lambda db, grab, card: card.update(fields))
+            reply = self.beat(dt, self.ack)
+            self.assertFalse(reply["sync_ack_indices"])
+            self.assertEqual(reply["sync_deferred"], [self.pending["attempt_id"]])
+            self.assertEqual(self.saved_card()["cancel_progress"]["last_error_code"], reason)
+        self.transaction(lambda db, grab, card: card.update(vm_launch_op_id="launch"))
+        self.assertEqual(self.beat(3, self.ack)["sync_ack_indices"], [0])
+        self.assertEqual(self.saved_card()["state"], "warm_idle")
+
+    def test_persistent_proof_waits_for_idle_and_vacant_ledger(self):
+        reply = self.beat(1, self.ack, session=dict(local_busy=True))
+        self.assertEqual(reply["sync_ack_indices"], [0])
+        self.assertFalse(reply["sync_assignments"])
+        self.assertEqual(self.saved_card()["cancel_progress"]["acknowledged_at"], self.now)
+        self.restart()
+        for dt, changes in enumerate((
+                dict(session=dict(guard_state="active")), dict(reconciled=False),
+                dict(sessions_complete=False), dict(sessions_ok=False), dict(inflight_ops=["op"]),
+                dict(report=dict(guard_state="active")), dict(report=dict(active_slots=[self.pending])),
+                dict(report=dict(result_state="pending")), dict(report=dict(drained=True)),
+                dict(report=dict(cancel_guard=dict(launch="launch", prepare="new", gen=3))),
+                dict(report=dict(instance_id="other")), dict(report=dict(lease_gen=9)),
+                dict(report=dict(cancel_guard=dict(launch="old"))), dict(sessions_ambiguous=True)), 2):
+            with self.subTest(changes=changes):
+                self.beat(dt, **changes)
+                self.assertEqual(self.saved_card()["state"], "reconcile_hold")
+                self.assertEqual(self.saved_card()["cancel_progress"]["acknowledged_at"], self.origin+1)
+        with store.colab_write_tx("插入同机竞争租约") as db:
+            db.execute("INSERT INTO colab_leases(pool_id,lease_id,host_id,instance_id,project,state,acquired_at) "
+                       "VALUES (?,'other',?,'inst-1','proj-b','active',?)", (self.pid, self.name, self.now))
+        self.beat(20)
+        self.assertEqual(self.saved_card()["cancel_progress"]["last_error_code"], "occupied")
+        with store.colab_write_tx("竞争租约退出") as db:
+            db.execute("UPDATE colab_leases SET state='released' WHERE lease_id='other'")
+            db.execute("INSERT INTO colab_attempts(attempt_id,project,job_name,job_id,pool_id,host_id,instance_id,status,start_ts) "
+                       "VALUES ('competing','proj-b','other',?,?,?,?,'running',?)",
+                       (self.pending["job_id"], self.pid, self.name, "inst-1", self.now))
+        self.beat(21)
+        self.assertEqual(self.saved_card()["cancel_progress"]["last_error_code"], "occupied")
+        with store.colab_write_tx("竞争尝试退出") as db:
+            db.execute("UPDATE colab_attempts SET status='killed', end_ts=? WHERE attempt_id='competing'", (self.now,))
+        self.assertTrue(self.inspect_cards(self.now+1))
+        self.assertEqual(self.saved_card()["state"], "warm_idle")
+        self.assertEqual(self.saved_card()["idle_since"], self.origin-12)
+
+    def test_legacy_provider_without_sync_waits_for_agent_proof(self):
+        from labmon.colab_pool import dispatch_queue
+        for dt, phase in ((1, "pending"), (180, "verifying"), (300, "blocked"), (600, "attention")):
+            reply = self.beat(dt, self.ack, sync_protocol=0)
+            self.assertFalse(reply["sync_ack_indices"])
+            self.assertFalse(reply["sync_assignments"])
+            p = self.saved_card()["cancel_progress"]
+            self.assertEqual((p["phase"], p["last_error_code"]), (phase, "sync_unavailable"))
+            self.restart()
+        self.assertTrue(self.saved_card()["cancel_progress"]["warned"])
+        self.assertFalse(self.inspect_cards(self.now+1))
+        self.assertFalse(list(dispatch_queue.cancel_deadlines(dict(warm_cards={"a": self.saved_card()}), self.now)))
+        self.assertIn("撤销准备超时", pool.get_pool_host_view(self.pid, who=self.owner, t=self.now)["warm_cards"][0]["cancel_message"])
+        proof = auto.G.guard_report(dict(guard_version=1, vm_launch_op_id="launch",
+                                    cancelled_prepares={self.pending["attempt_id"]: 3}), 1)
+        self.beat(601, sync_protocol=0, report=dict(cancel_guard=dict(proof["cancel_guard"], launch="other")))
+        self.assertEqual(self.saved_card()["state"], "reconcile_hold")
+        rec = json.loads(ephemeral._file(self.name).read_text())
+        report = dict(rec["pool_lease"], **proof)
+        with patch("labmon.fleetgrab.notify_grab_wake") as wake:
+            agent.sync(self.name, dict(status={"running": []}, ephemeral_meta=dict(pool_lease=report, drained=False)),
+                       instance_id="inst-1", t=self.now+1)
+            self.assertTrue(wake.called)
+        self.assertEqual(self.saved_card()["state"], "warm_idle")
+
+    def test_680_rounds_other_prepare_then_recover(self):
+        job, = self.beat(1)["sync_assignments"]
+        root, vm, _, _ = self.reserve_on_vm(job)
+        vm.update(prepare="other", prepare_gen=3, prepare_until=680*30)
+        auto.G.publish_guard_state(root, vm)
+        client, cancel = auto._cancel_client(self, job, root)
+        def remote(name, current, *, deadline=None, **control):
+            if not control:
+                return auto.G.read_guard_state(root)
+            report = {}
+            accepted = auto.G.update_control(root, dict(current, **control), elapsed, report=report)
+            return dict(report, accepted=accepted)
+        client._vm_status = remote
+        engine = client.auto_sync
+        self.enterContext(patch("labmon.colab_host._host_log"))
+        self.enterContext(patch("labmon.colab_auto_sync.CC.session_guard", return_value=nullcontext()))
+        mono = self.enterContext(util.freeze_monotonic())
+        self.enterContext(patch("labmon.colab_auto_sync.random.uniform", return_value=1.0))
+        submit = self.enterContext(patch.object(engine.pool, "submit"))
+        sessions = [dict(name=self.name, endpoint=cancel["endpoint"])]
+        count = 0
+        for tick in range(1, 683):
+            elapsed = int(mono.advance(30))
+            if tick == 1:
+                engine._work(self.name, cancel)
+                count += 1
+            else:
+                submit.reset_mock()
+                engine.reconcile([cancel], sessions)
+                if submit.called:
+                    fn, key, current = submit.call_args.args
+                    fn(key, current)
+                    count += 1
+            if tick >= 680 and engine.receipts():
+                break
+            self.assertEqual(auto.G.read_guard_state(root)["prepare"], "other")
+            errors = engine.cancel_errors()
+            self.assertEqual((errors[0]["code"], errors[0]["count"]), ("other_prepare", count))
+            self.assertEqual(self.beat(elapsed, cancel_errors=errors)["sync_assignments"], [job])
+            self.assertEqual(self.saved_card()["state"], "reconcile_hold")
+            if tick % 100 == 0:
+                self.restart()
+        self.assertLess(count, 180)
+        self.assertGreater(count, 160)
+        self.assertEqual(self.saved_card()["cancel_progress"]["phase"], "attention")
+        self.assertFalse(engine.cancel_errors())
+        self.assertEqual(auto.G.read_guard_state(root)["cancelled_prepares"], {"other": 3, job["attempt_id"]: 3})
+        self.beat(elapsed, *engine.receipts())
+        self.assertEqual(self.saved_card()["state"], "warm_idle")

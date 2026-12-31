@@ -87,6 +87,19 @@ class Lifecycle(SmallTest):
                 if cause not in lifecycle.CHANNEL_HOLDS:
                     self.assertIn("channel_idle", rule.forbidden_events)
 
+    def test_prepare_cancelled_requires_both_proofs_and_only_thaws_its_own_hold(self):
+        for cause, rule in lifecycle.HOLD_RULES.items():
+            card = dict(state="reconcile_hold", hold_from=cause, cancel_prepare=dict(attempt_id="old"))
+            event = "prepare_cancelled"
+            for evidence in (dict(idle_verified=True), dict(cancel_verified=True)):
+                self.assertFalse(lifecycle.transition(card, event, evidence=evidence).allowed)
+            proof = dict(idle_verified=True, cancel_verified=True)
+            result = lifecycle.transition(card, event, evidence=proof)
+            self.assertEqual(result.allowed, event in rule.allow_evidence)
+            self.assertEqual(result.state, "warm_idle" if cause == "cancel_prepare" else "reconcile_hold")
+            self.assertFalse(lifecycle.transition(dict(card, result_held=True), event, evidence=proof).allowed)
+            self.assertIn("cancel_prepare", card)
+
     def test_edges_are_pure_and_rejections_have_no_side_effects(self):
         card = dict(state="warm_idle", idle_since=10)
         result = lifecycle.transition(card, "idle_stop", policy="idle", now=40)

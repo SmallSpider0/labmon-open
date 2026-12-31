@@ -6,11 +6,10 @@ import hashlib
 import random
 import re
 import threading
-import time
 
 from . import colab_cli as CC, colab_drive as CD, colab_drive_sync as DS, colab_relay as CR
 from .colab_vm_guard import DRIVE_KEYS, IDENTITY
-from . import colab_sync_receipts as SR
+from . import colab_sync_receipts as SR, util
 from .colab_pool.model import session_index
 
 
@@ -107,7 +106,7 @@ class _SyncLog:
             return hashlib.sha256(job[key].encode()).hexdigest()[:8]
 
         self.prefix = f"Drive pool={tag('pool_id')} session={tag('session_name')} attempt={attempt}"
-        self.start = time.monotonic()
+        self.start = util.monotonic()
         self.stage = {"preparing": "prepare", "cancel_prepare": "cancel_prepare", "revoke": "revoke",
                       "running": "push_ckpt"}.get(job["drive_stage"], "push_out")
         self.step = "guard_lock"
@@ -120,7 +119,7 @@ class _SyncLog:
             step = "other"
         if step != "cleanup":
             self.step = step
-        elapsed = time.monotonic() - self.start
+        elapsed = util.monotonic() - self.start
         detail = ""
         if exc is not None:
             detail = " " + error_summary(exc)
@@ -171,7 +170,7 @@ class AutoSync:
         if not self.current:
             self._finishing_since.clear()
             return False
-        now = time.monotonic() if now is None else now
+        now = util.monotonic() if now is None else now
         local = self.host.state.managed_sessions()
         for k in [k for k in self._finishing_since if k not in self.current]:
             self._finishing_since.pop(k, None)
@@ -195,7 +194,7 @@ class AutoSync:
             shared = [(key, job) for key, job in self.current.items() if isinstance(key, tuple) and key[0] == name]
             if not shared:
                 return False
-            now = time.monotonic()
+            now = util.monotonic()
             local = self.host.state.managed_sessions()
             return any(self._is_finishing_locked(key, job, local, now) for key, job in shared)
 
@@ -224,6 +223,12 @@ class AutoSync:
             if updates:
                 self.host.state.note_managed_session(name, updates)
 
+    @staticmethod
+    def _paused(job, deferred):
+        # 错代回执不能消费。看板仍明确下发本代撤销时，按本机身份复核后重试。
+        return (job.get("mode") != "auto" or job.get("drive_stage") in ("expired", "confirmed")
+                or (job.get("attempt_id") in deferred and job.get("drive_stage") != "cancel_prepare"))
+
     def _allowed_jobs(self, jobs, sessions, deferred):
         """本地会话身份只决定能否执行，不能用于推断看板已消费回执。"""
         host = self.host
@@ -235,7 +240,7 @@ class AutoSync:
             name = job["session_name"]
             here = local.get(name, {})
             endpoint = here.get("endpoint") or job.get("endpoint")
-            if job.get("attempt_id") in deferred or job.get("mode") != "auto" or job.get("drive_stage") in ("expired", "confirmed"):
+            if self._paused(job, deferred):
                 continue
             cold = job["drive_stage"] == "preparing" and "previous_gen" not in job
             if (not host._is_owned_locally(name, job, cold) or not endpoint or endpoint != indexed.get(name, {}).get("endpoint")
@@ -245,7 +250,7 @@ class AutoSync:
                 continue
             if indexed[name].get("name") == "?":
                 host._remember_endpoint(name, endpoint, cards)
-            allowed[_sync_key(job)] = dict(job, deadline=time.monotonic()+job.get("remaining_s", 1800))
+            allowed[_sync_key(job)] = dict(job, deadline=util.monotonic()+job.get("remaining_s", 1800))
         return allowed
 
     def reconcile(self, jobs, sessions, *, sent=None, deferred=()):
@@ -279,7 +284,7 @@ class AutoSync:
                 if (host.sharing.runtime is None and job["drive_stage"] not in ("cancel_prepare", "revoke")
                         and not accept_only and not board_verified):
                     continue
-                if name in self.active or time.monotonic() < self.retry.get(name, (0, 0))[1]:
+                if name in self.active or util.monotonic() < self.retry.get(name, (0, 0))[1]:
                     continue
                 self.active.add(name)
                 self.pool.submit(self._work, name, job)
@@ -296,7 +301,7 @@ class AutoSync:
             return "provider_stopping"
         if current is None:
             return "grant_missing"
-        if not time.monotonic() < min(current["deadline"], job["deadline"]):
+        if not util.monotonic() < min(current["deadline"], job["deadline"]):
             return "deadline_expired"
         if current.get("_grant") is not job.get("_grant"):
             return "grant_replaced"
@@ -312,16 +317,16 @@ class AutoSync:
 
     def _work(self, key, job):
         name = job["session_name"]
-        failed = False
+        failed = "grant_changed"
         log = _SyncLog(job, self.retry.get(key, (0, 0))[0] + 1)
         try:
             log("guard_lock")
-            with CC.session_guard(self.host.colab_config, name, deadline=min(job["deadline"], time.monotonic()+10)):
+            with CC.session_guard(self.host.colab_config, name, deadline=min(job["deadline"], util.monotonic()+10)):
                 if self._authorized(job):
-                    self.step(job, log)
+                    failed = self.step(job, log)
         except Exception as exc:
             log(log.step, exc)
-            failed = True
+            failed = "remote_error"
             reason = _failure_reason(exc)
             if not reason or not self._authorized(job):
                 return
@@ -330,7 +335,7 @@ class AutoSync:
                     self._receipt(job, "invalid_input")
             elif job["drive_stage"] not in ("cancel_prepare", "revoke"):
                 try:
-                    with CC.session_guard(self.host.colab_config, name, deadline=min(job["deadline"], time.monotonic()+10)):
+                    with CC.session_guard(self.host.colab_config, name, deadline=min(job["deadline"], util.monotonic()+10)):
                         if not self._authorized(job) or not _same_stage(self.current.get(key), job):
                             return
                         log("guard_fail")
@@ -344,7 +349,7 @@ class AutoSync:
                 if _same_stage(self.current.get(key), job):
                     count = self.retry.get(key, (0, 0))[0]+1 if failed else 0
                     delay = (5, 15, 30, 60, 120)[min(count, 5)-1]*random.uniform(.9, 1.1) if count else 30
-                    self.retry[key] = count, time.monotonic() + delay
+                    self.retry[key] = count, util.monotonic() + delay, failed
                 else:
                     self.retry.pop(key, None)
 
@@ -422,6 +427,44 @@ class AutoSync:
             else:
                 self.host.state.note_managed_session(name, dict(sync_receipt=None))
 
+    def cancel_errors(self):
+        """只回传原尝试、代次和短码，禁止回传异常原文。"""
+        with self.lock:
+            return [dict(attempt_id=job["attempt_id"], lease_gen=job["lease_gen"], code=retry[2],
+                         count=retry[0], delay=max(0, int(retry[1]-util.monotonic())))
+                    for key, job in self.current.items() if job["drive_stage"] == "cancel_prepare"
+                    and (retry := self.retry.get(key)) and len(retry) > 2 and retry[2] in SR.CANCEL_ERRORS][:SR.LIMIT]
+
+    @staticmethod
+    def _reservation_error(job, prev, control, cancel):
+        if job.get("append_slot"):
+            if prev.get("lease_id") != job["lease_id"]:
+                return "identity_mismatch"
+            if not cancel and prev.get("guard_state") != "active":
+                return "prepare_active"
+            control["append_slot"] = True
+        elif prev.get("lease_gen") != job["previous_gen"]:
+            return "generation_changed"
+        elif prev.get("guard_state") != "idle":
+            return "prepare_active"
+
+    def _reserve(self, job, local, vm_status, cancel):
+        prev = vm_status(local, "guard_inspect")
+        if job.get("public") and prev.get("drive_public_protocol") != 1:
+            raise DS.DriveSyncError("热卡需更新公共资源协议", kind="conflict")
+        control = (dict(drive_action="cancel_prepare", cancel_attempt_id=job["attempt_id"])
+                   if cancel else dict(prepare=job["attempt_id"]))
+        if job.get("public"):
+            control["public_prepare_s"] = DS.PUBLIC_PREPARE_S
+        if error := self._reservation_error(job, prev, control, cancel):
+            return error
+        if not self._authorized(job):
+            return "grant_changed"
+        ack = vm_status(dict(local, **prev), "guard_reserve", next_gen=job["lease_gen"], **control)
+        if not ack.get("accepted"):
+            code = ack.get("reject_code")
+            return code if code in SR.CANCEL_ERRORS else "guard_rejected"
+
     def step(self, job, log=None):
         host = self.host
         name = job["session_name"]
@@ -444,26 +487,9 @@ class AutoSync:
             if not cancel and saved:
                 return
             if cancel or "previous_gen" in job:
-                prev = vm_status(local, "guard_inspect")
-                if job.get("public") and prev.get("drive_public_protocol") != 1:
-                    raise DS.DriveSyncError("热卡需更新公共资源协议", kind="conflict")
-                append = bool(job.get("append_slot"))
-                # 追加使用所有活跃槽的最大代次，首槽仍是看门狗控制身份。
-                if not append and (prev.get("lease_gen") != job["previous_gen"] or prev.get("guard_state") != "idle"):
-                    return
-                control = (dict(drive_action="cancel_prepare", cancel_attempt_id=job["attempt_id"])
-                           if cancel else dict(prepare=job["attempt_id"]))
-                if job.get("public"):
-                    control["public_prepare_s"] = DS.PUBLIC_PREPARE_S
-                if append:
-                    if prev.get("lease_id") != job["lease_id"] or (not cancel and prev.get("guard_state") != "active"):
-                        return
-                    control["append_slot"] = True
-                if not self._authorized(job):
-                    return
-                ack = vm_status(dict(local, **prev), "guard_reserve", next_gen=job["lease_gen"], **control)
-                if not ack.get("accepted"):
-                    return
+                error = self._reserve(job, local, vm_status, cancel)
+                if error:
+                    return error
                 if cancel:
                     self._receipt(job, "prepare_cancelled")
                     if log:
@@ -556,7 +582,7 @@ class AutoSync:
             if not host.sharing.report.get("drive_public_ready") or binding != job.get("public_binding"):
                 raise DS.DriveSyncError("公共目录绑定已变化", kind="binding_conflict")
             args.update(pool_id=host.pool_id, public=DS.public_assets(job["public"]), public_binding=binding)
-        deadline = min(job["deadline"], time.monotonic() + CD.sync_timeout(action, args))
+        deadline = min(job["deadline"], util.monotonic() + CD.sync_timeout(action, args))
         verified_auth = None
 
         def authorized(auth):
@@ -578,12 +604,12 @@ class AutoSync:
         writer = self.writers[hash(dest) % len(self.writers)]
         if log:
             log("writer")
-        if not writer.acquire(timeout=max(0, deadline - time.monotonic())):
+        if not writer.acquire(timeout=max(0, deadline - util.monotonic())):
             raise TimeoutError("等待同步写锁超时")
         try:
             if log:
                 log("auth")
-            timeout = deadline - time.monotonic()
+            timeout = deadline - util.monotonic()
             if timeout <= CR.ENV_CLEANUP_RESERVE_S:
                 raise TimeoutError("同步授权到期")
             if not self._authorized(job):

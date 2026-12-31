@@ -1868,6 +1868,7 @@ class ColabHostDaemon:
                 **self.sharing.report, "sync_protocol": 1, "isolation_protocol": 1,
                 "public_binding": self.sharing.public,
                 "owner_folder_id": self.sharing.runtime[1]["owner_id"] if self.sharing.runtime else None,
+                "cancel_errors": self.auto_sync.cancel_errors(),
                 "sync_receipts": self.auto_sync.receipts() if sync_receipts is None else sync_receipts,
                 "drive_available": bool(self.drive_auth is not None or self.sharing.runtime is not None or CD.has_local_drive_auth()),
                 "inflight_ops": sorted(inflight), "pending_create_ids": list(pending_now),

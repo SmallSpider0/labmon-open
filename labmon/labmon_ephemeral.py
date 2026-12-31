@@ -2607,6 +2607,11 @@ def guard_recovery(args):
     return launch_detached(args, recovery=(argv, env))
 
 
+def _guard_update(module, root, args, report):
+    options = {"report": report} if "prepare_summary" in module else {}
+    return module["update_control"](root, args, time.monotonic(), **options)
+
+
 def guard_status(args):
     """只返回实例身份与监督状态，停止前的最后核对与新租约共用锁。"""
     from pathlib import Path
@@ -2627,8 +2632,9 @@ def guard_status(args):
     if state.get("vm_launch_op_id") != args.get("vm_launch_op_id"):
         return {"error": "启动身份不匹配"}
     accepted = False
+    report = {}
     if any(args.get(key) for key in ("limit", "takeover", "missing_target", "prepare", "drive_action")):
-        accepted = module["update_control"](root, args, time.monotonic())
+        accepted = _guard_update(module, root, args, report)
         state = module["read_guard_state"](root)
     if args.get("claim"):
         sys.path.insert(0, state["worker_home"])
@@ -2653,6 +2659,8 @@ def guard_status(args):
     if target:
         state = dict(state, **target)
     reply = {k: state.get(k) for k in fields}
+    reply.update(report)
+    reply.update(module.get("prepare_summary", lambda _: {})(state))
     if "control_age" in module and "board_seen" in state:
         reply["control_age_s"] = module["control_age"](state, time.monotonic())
     if args.get("inspect_drive") and "drive_status" in module:

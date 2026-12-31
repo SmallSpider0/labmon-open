@@ -862,6 +862,8 @@ def _inspect_orphaned_and_idle_cards_in_tx(
 
         if _inspect_busy_or_idle_in_tx(conn, check, sname, card, hid, iid, st):
             changed = True
+    from .sync import reconcile_cancellations
+    changed |= reconcile_cancellations(conn, pid, grab, now, events)
     changed |= recover_cancelled_stops_in_tx(conn, pid, grab, now, events, cancelled)
     # 恢复的空卡先参加本轮选单，下一轮沿用原空闲时钟核对释卡。
     if can_release:

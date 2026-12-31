@@ -243,7 +243,7 @@
 | 231 | Colab 池并发探测 | `colab_cli.classify_error`、`colab_pool/grab.py`、`grab_policy.py`、`grab_history.py` | [→](concepts/colab.md#c231) |
 | 232 | Colab 供给健康与释卡 | `colab_pool.guard.release_permit`、`model.stop_kind`、`colab_vm_guard.py`、`colab.js:colabSupplyMeta` | [→](concepts/colab.md#c232) |
 | 233 | Colab 池成员邀请确认制 | `colab_pool/sharing.py`、`colab.js`（`colabDriveSetupMeta`、`colabDriveShareMeta`） | [→](concepts/colab.md#c233) |
-| 234 | Colab 池三段 Drive 同步与回执确认 | `drive_plan.py`、`attempts.attempt_origin`、`sync._assignment_plan`、`AutoSync._authorization_failure` | [→](concepts/colab.md#c234) |
+| 234 | Colab 池三段 Drive 同步与回执确认 | `drive_plan.py`、`attempts.attempt_origin`、`sync._assignment_plan`、`AutoSync._authorization_failure`、`attempts.rollback_prepare`、`sync.reconcile_cancellations`、`colab_vm_guard._cancel_prepare` | [→](concepts/colab.md#c234) |
 | 235 | 全站唯一共用可拖动时间轴组件与统一抢卡巡检间隔 | `common.js`，公共样式 `overview.css` | [→](concepts/ui.md#c235) |
 | 236 | 全站唯一 4 档浅深主题控制器 | `common.js`，首屏防闪白内联 `<script id="theme-init">`，样式驱动 `:root[data-theme="dark"]` + 无 JS 降级 | [→](concepts/ui.md#c236) |
 | 237 | 离线测试运行器 | `tests/run.py`、`tests/sizes.py`、`tools/local_slot_pool.py` | [→](concepts/core.md#c237) |

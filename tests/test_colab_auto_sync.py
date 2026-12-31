@@ -319,7 +319,27 @@ def _cancel_client(case, plan, root):
         return host, submit.call_args.args[-1]
 
 
-class PoolFlow(MediumTest):
+def cancel_idle_sample(pid, card, now, **fields):
+    """生成同一代的双端清理快照，经租约白名单落到实例文件。"""
+    from labmon import ephemeral
+    hid, iid = card["host_id"], card["instance_id"]
+    aid, gen = card.get("cleaned_attempt_id") or fields.get("attempt_id"), card["lease_gen"]
+    report = dict(pool_id=pid, instance_id=iid, lease_id=card["lease_id"], attempt_id=aid, lease_gen=gen,
+                  warm_state="warm_idle", keepalive_idle=True, stage="cleaned", active_slots=[],
+                  guard_version=1, sync_protocol=1, guard_state="idle", result_state="not_required")
+    report.update(fields)
+    path = ephemeral._file(hid)
+    rec = json.loads(path.read_text())
+    rec.update(last_seen=now, pool_lease=guard.norm_pool_lease_meta(report), drained=False)
+    ephemeral.save_json(path, rec)
+    ephemeral.save_json(AG._state_file(hid), dict(last_sync=now, meta=dict(os="linux")))
+    item = dict(host_id=hid, instance_id=iid, endpoint=card.get("endpoint", "test"), name=card["session_name"],
+                lease_gen=gen, attempt_id=aid, guard_state="idle", local_busy=False, status="ACTIVE")
+    return dict(sessions=[item], observed_at=now, sync_protocol=1, guard_version=1, provider_epoch=1,
+                reconciled=True, sessions_ok=True, sessions_complete=True, sessions_ambiguous=False, has_sample_identity=True)
+
+
+class PoolFixture:
     pid = "colab:alice"
     proj = "proj-b"
     name = "card-1"
@@ -360,6 +380,8 @@ class PoolFlow(MediumTest):
         def bind(conn, grab, card):
             job = CLP._job_schedulable_in_conn(conn, self.pid, self.ids[name], grab=grab, now=self.now)
             self.assertTrue(job)
+            if hot and not card.get("lease_id"):
+                card.update(lease_id="prev", cleaned_attempt_id="prev", guard_version=1, guard_state="idle")
             reserve = leases._reserve_online_warm_card_reuse_in_tx if hot else leases._reserve_warm_card_launch_in_tx
             result = reserve(conn, self.pid, card, job, grab, self.now)
             self.assertTrue(result["bound"])
@@ -370,10 +392,59 @@ class PoolFlow(MediumTest):
     def exchange(self, *receipts):
         def send(conn, grab, card):
             jobs = []
-            sync.exchange(conn, self.pid, grab, self.hb, dict(sync_receipts=list(receipts)), self.now, jobs)
+            hb = self.hb
+            if card.get("cancel_prepare") and any(r["state"] == "prepare_cancelled" for r in receipts):
+                self.now += 1
+                hb = dict(hb, **cancel_idle_sample(self.pid, card, self.now))
+            sync.exchange(conn, self.pid, grab, hb, dict(sync_receipts=list(receipts)), self.now, jobs)
             return jobs
         return self.transaction(send)
 
+    def saved_card(self):
+        with DB.colab_read_conn() as conn:
+            return json.loads(model._provider_row(conn, self.pid)[0])["grab"]["warm_cards"][self.name]
+
+
+    def reserve_on_vm(self, cancel):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "guard" / cancel["instance_id"]
+        root.mkdir(parents=True)
+        script = root / "guard.py"
+        script.write_bytes(CR.guard_script_bytes())
+        prev = dict(instance_id=cancel["instance_id"], vm_launch_op_id=cancel["vm_launch_op_id"],
+                    lease_gen=cancel["previous_gen"], lease_id="prev", attempt_id="prev", guard_version=1,
+                    cleaned=True, guard_state="idle", compute_state="ended", idle_release_s=600)
+        G.publish_guard_state(root, prev)
+        old = dict(prev, prepare=cancel["attempt_id"], next_gen=cancel["lease_gen"])
+        origin = time.monotonic() - 20
+        self.assertTrue(G.update_control(root, old, origin+10))
+        self.assertGreater(G.read_guard_state(root)["prepare_until"], time.monotonic())
+        return root, prev, old, origin
+
+    def cancel_on_vm(self, cancel, reservation=None):
+        from labmon import colab_relay, labmon_ephemeral
+        root, prev, old, origin = reservation or self.reserve_on_vm(cancel)
+        script = root / "guard.py"
+        host, cancel = _cancel_client(self, cancel, root)
+        engine = host.auto_sync
+        def remote(runner, binary, entry, args, **kwargs):
+            self.assertEqual(entry, "guard_status")
+            return labmon_ephemeral.guard_status(args)
+        with patch.object(labmon_ephemeral, "_guard_script", return_value=str(script)), \
+                patch.object(colab_relay, "exec_remote", side_effect=remote):
+            engine.step(cancel)
+            engine.step(cancel)
+        if reservation:
+            return engine.receipts()[0]
+        self.assertTrue(G.update_control(root, dict(old, prepare="next"), origin+20))
+        return engine.receipts()[0]
+
+
+    def inspect_cards(self, now):
+        return self.transaction(lambda conn, grab, card: sessions._inspect_orphaned_and_idle_cards_in_tx(
+            conn, self.pid, self.owner.name, -1, grab, now, events=[]))
+
+
+class PoolFlow(PoolFixture, MediumTest):
     def test_public_queue_reservation_and_release(self):
         from labmon.colab_pool import sharing
         root = dict(shared_id="demo", shared_category_ids={c: "demo-"+c for c in DS.SYNC_ASSETS})
@@ -592,39 +663,6 @@ class PoolFlow(MediumTest):
         self.assert_cancelled(job)
         self.assertEqual(self.result_state(job), "not_started")
 
-    def reserve_on_vm(self, cancel):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "guard" / cancel["instance_id"]
-        root.mkdir(parents=True)
-        script = root / "guard.py"
-        script.write_bytes(CR.guard_script_bytes())
-        prev = dict(instance_id=cancel["instance_id"], vm_launch_op_id=cancel["vm_launch_op_id"],
-                    lease_gen=cancel["previous_gen"], lease_id="prev", attempt_id="prev", guard_version=1,
-                    cleaned=True, guard_state="idle", compute_state="ended", idle_release_s=600)
-        G.publish_guard_state(root, prev)
-        old = dict(prev, prepare=cancel["attempt_id"], next_gen=cancel["lease_gen"])
-        origin = time.monotonic() - 20
-        self.assertTrue(G.update_control(root, old, origin+10))
-        self.assertGreater(G.read_guard_state(root)["prepare_until"], time.monotonic())
-        return root, prev, old, origin
-
-    def cancel_on_vm(self, cancel, reservation=None):
-        from labmon import colab_relay, labmon_ephemeral
-        root, prev, old, origin = reservation or self.reserve_on_vm(cancel)
-        script = root / "guard.py"
-        host, cancel = _cancel_client(self, cancel, root)
-        engine = host.auto_sync
-        def remote(runner, binary, entry, args, **kwargs):
-            self.assertEqual(entry, "guard_status")
-            return labmon_ephemeral.guard_status(args)
-        with patch.object(labmon_ephemeral, "_guard_script", return_value=str(script)), \
-                patch.object(colab_relay, "exec_remote", side_effect=remote):
-            engine.step(cancel)
-            engine.step(cancel)
-        if reservation:
-            return engine.receipts()[0]
-        self.assertTrue(G.update_control(root, dict(old, prepare="next"), origin+20))
-        return engine.receipts()[0]
-
     def assert_cancelled(self, job):
         self.assertEqual(self.transaction(lambda conn, g, c: c["state"]), "reconcile_hold")
         self.hb["drive_sync_ready"] = False
@@ -658,8 +696,16 @@ class PoolFlow(MediumTest):
         self.assertTrue(self.saved_card().get("release_after_cancel"))
         cancel, = self.exchange()
         self.assertEqual(cancel["drive_stage"], "cancel_prepare")
+        self.transaction(lambda conn, grab, card: card.update(start_fail_count=3, hold_after_cancel=True))
+        with patch.object(sync.attempts, "_enter_releasing_in_tx", return_value=None):
+            self.assertFalse(self.exchange(dict(cancel, state="prepare_cancelled")))
+        card = self.saved_card()
+        self.assertTrue(card["release_after_cancel"])
+        self.assertEqual(card["cancel_progress"]["last_error_code"], "release_pending")
+        self.assertEqual(card["state"], "reconcile_hold")
         self.assertFalse(self.exchange(dict(cancel, state="prepare_cancelled")))
         card = self.saved_card()
+        self.assertNotIn("release_after_cancel", card)
         self.assertEqual(card["state"], "releasing")
         self.assertTrue(card["stop_op_id"])
 
@@ -1107,11 +1153,6 @@ class PoolFlow(MediumTest):
         self.transaction(lambda conn, g, c: conn.execute("UPDATE colab_drive_shares SET generation=generation+1"))
         self.assertNotIn(b"private-folder", read(self.member))
 
-    def saved_card(self):
-        with DB.colab_write_tx("核对落库身份") as conn:
-            row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id=?", (self.pid,)).fetchone()
-            return json.loads(row[0])["grab"]["warm_cards"][self.name]
-
     def test_revoke_preparing(self):
         for action in ("remove", "leave", "delete"):
             with self.subTest(action=action), patch("labmon.ephemeral.request_stop_for_attempt") as stop:
@@ -1159,10 +1200,6 @@ class PoolFlow(MediumTest):
         self.assertNotIn("release_after_cancel", card)
         self.assertTrue(G.claim_release(root, G.identity(prev), now_mono=time.monotonic(), immediate=True,
                                         inspect=lambda state: ("ended", "not_required")))
-
-    def inspect_cards(self, now):
-        return self.transaction(lambda conn, grab, card: sessions._inspect_orphaned_and_idle_cards_in_tx(
-            conn, self.pid, self.owner.name, -1, grab, now, events=[]))
 
     def assert_delivery_expires(self, job):
         end = self.now + 1800
@@ -1670,7 +1707,8 @@ class PoolFlow(MediumTest):
             self.transaction(invalidate)
             if hot:
                 self.assert_cancelled(job)
-                self.assertFalse(self.saved_card()["warm_agent_ready"])
+                self.assertTrue(self.saved_card()["warm_agent_ready"])
+                self.now += AG.AGENT_STALE_S + 1
                 self.hb["sessions"] = [dict(name=self.name, endpoint="test", local_busy=False)]
             AG.provider_record_heartbeat(self.pid, dict(self.hb, sample_id="恢复", observed_at=self.now), provider_id="p1", t=self.now)
 

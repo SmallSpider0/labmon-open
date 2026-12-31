@@ -217,7 +217,7 @@ def _claim_budget_stop(cand: dict[str, Any], now: float) -> tuple[str, int, bool
                         return lid, 0, first_trigger
                     if c.get("state") == "start_pending" and c.get("drive_stage") == "preparing":
                         from .sync import cancel_preparation
-                        cancel_preparation(conn, pid, c, now, stopped=True)
+                        cancel_preparation(conn, pid, c, now, stopped=True, vm=grab["warm_cards"][name])
                         _save_grab_in_tx(conn, pid, pstate, grab, now)
                         return lid, 0, first_trigger
                     if c.get("reset_release") or c.get("state") in ("draining_release", "releasing"):

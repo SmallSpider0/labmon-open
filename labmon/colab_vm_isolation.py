@@ -49,8 +49,27 @@ def _bind(state, payload, now):
         state["task_limit"] = now + payload["task_deadline_s"]
 
 
+def cancel_guard_summary(launch, prepare, gen, records):
+    """看门狗发出和看板接收共用相同的字段、笔数和长度上限。"""
+    if not isinstance(launch, str) or len(launch) > 128:
+        return {}
+    recent = list(records.items())[-4:] if isinstance(records, dict) else ()
+    cancelled = {k: v for k, v in recent if isinstance(k, str) and len(k) <= 128 and type(v) is int}
+    return {"cancel_guard": dict(launch=launch, prepare=str(prepare or "")[:128],
+                                 gen=gen if type(gen) is int else None, cancelled=cancelled)}
+
+
+def prepare_summary(state):
+    """只回传最近四笔撤销和当前准备，不暴露工作区或公共资源。"""
+    if not state.get("cancelled_prepares") and not state.get("prepare"):
+        return {}
+    return cancel_guard_summary(state.get("vm_launch_op_id"), state.get("prepare"),
+                                state.get("prepare_gen"), state.get("cancelled_prepares"))
+
+
 def guard_report(state, now):
     out = {k: state[k] for k in ("guard_version", "guard_state", "result_state", "guard_reason") if k in state}
+    out.update(prepare_summary(state))
     out["sync_protocol"] = 1
     if state.get("isolation_protocol") == 1:
         out["isolation_protocol"] = 1

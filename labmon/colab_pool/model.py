@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Iterable, Sequence
 
 from .. import fleetgrab as FG
 from . import dispatch_queue
+from .card_lifecycle import pending_cancel
 from .ownership import (
     COLAB_ACCEL_SPECS, VALID_COLAB_ACCELS, USER_ID_RE,
     ColabPoolError, canonical_pool_id, is_colab_pool_entry, colab_pool_id, colab_pool_owner,
@@ -1051,6 +1052,39 @@ def _blank_colab_grab() -> dict[str, Any]:
     }
 
 
+def _cancel_time(value, default=None):
+    return value if type(value) in (int, float) and math.isfinite(value) and value >= 0 else default
+
+
+def cancel_progress(start, baseline, seen, raw=None):
+    """撤销时长只用看板时间。供给采样和实例同步各自保留登记水位。"""
+    data = raw or {}
+    phase = data.get("phase")
+    code = data.get("last_error_code")
+    count = data.get("retry_count")
+    return dict(started_at=start, provider_baseline=_norm_provider_baseline(baseline),
+                agent_last_seen_at_start=_cancel_time(seen, 0),
+                phase=phase if phase in ("pending", "verifying", "blocked", "attention", "cancelled") else "pending",
+                retry_count=count if type(count) is int and count > 0 else 0,
+                retry_at=_cancel_time(data.get("retry_at"), start),
+                last_progress_at=_cancel_time(data.get("last_progress_at"), start),
+                last_error_code=code if isinstance(code, str) and re.fullmatch("[a-z_]{1,32}", code) else None,
+                acknowledged_at=_cancel_time(data.get("acknowledged_at")), warned=data.get("warned") is True,
+                proof=data.get("proof") if isinstance(data.get("proof"), dict) else None)
+
+
+def _restore_cancel(card):
+    data = card.pop("cancel_progress", None)
+    if not isinstance(data, dict) or not pending_cancel(card):
+        return
+    start = _cancel_time(data.get("started_at"))
+    if start is not None:
+        progress = cancel_progress(start, data.get("provider_baseline"), data.get("agent_last_seen_at_start"), data)
+        if progress["proof"] != pending_cancel(card):
+            progress.update(proof=None, acknowledged_at=None)
+        card["cancel_progress"] = progress
+
+
 def _norm_colab_grab(raw: object) -> dict[str, Any]:
     st = _blank_colab_grab()
     if not isinstance(raw, Mapping):
@@ -1121,6 +1155,7 @@ def _norm_colab_grab(raw: object) -> dict[str, Any]:
     } if isinstance(raw.get("warm_cards"), Mapping) else {}
     for card in st["warm_cards"].values():
         _restore_start_binding(card)
+        _restore_cancel(card)
     st["adopted_sessions"] = {
         str(k): dict(v) for k, v in (raw.get("adopted_sessions") or {}).items()
         if isinstance(v, (dict, Mapping)) and str(k).strip()
@@ -2143,6 +2178,8 @@ def detach_stopped_slots(vm):
         vm.pop(key, None)
     vm.pop("slot_states", None)
     vm.pop("append_cancel", None)
+    vm.pop("cancel_prepare", None)
+    vm.pop("cancel_progress", None)
     # 实例关闭回执仅撤销槽位。未登记停卡时等待平台列表确认消失。
     if releasing:
         vm["state"] = "releasing"

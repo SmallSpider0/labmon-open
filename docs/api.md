@@ -487,7 +487,8 @@ Schema v10 新增 `colab_public_submissions`。池配置的 `provider_state.publ
   - 仅收到 HTTP 200、会话查询失败、切主冻结、旧看板缺确认或计划不完整时，供给端暂停新动作，保留普通和共享槽回执，按原周期重发。撤销或暂停后即使再收到相同计划，旧任务也不能借新授权继续传输。
   - 自动上传核验清单后，`push_out` 随 `final_ok=true` 返回 `final_gen`、任务、租约、启动身份与成员目录 `member_folder_id`，`folder_id` 仍指产物目录。旧端字段不全时供给端用 `inspect_drive` 复核。供给端按完整计划保存 `verified` 回执，心跳重发至看板回显匹配摘要，再由 VM 在锁内核对本代身份、产物目录和两份代次并接受 `accept`。仅有摘要仍下发计划，双端确认后等待 `cleaned` 期间停发。热卡准备就绪、尚未开始计算时不派上传检查。
   - 自动准备、断点和产物回传共用心跳给出的 `remaining_s`，声明公共资源的准备阶段最多 1200 秒，其余每轮最多 300 秒。传输有进展时，VM 每隔至少 15 秒发一行固定心跳。连续 60 秒无输出即超时，首次瞬断约 5 秒后可在后续心跳重试。脚本探测不带凭据，每次上传凭据前重查租约。探测、上传凭据、异常补删各限 15、20、15 秒。元数据和小文件请求最多 20 秒，分块传输单次最多 90 秒。供给端日志仅记池与会话摘要、阶段、尝试序号、步骤、耗时和错误分类。
-  - 热卡首槽准备取消、失败或启动明确拒收后，卡进入 `reconcile_hold`。追加槽仅撤销自身准备。心跳下发 `drive_stage="cancel_prepare"`，不含文件计划，撤权后仍可清理。供给端确认 VM 已撤销预约后回报 `state="prepare_cancelled"`。实例、启动操作、租约、代次、任务与尝试全部匹配后，首槽已申请释卡或达到三次失败阈值的转入 `releasing`，其余首槽恢复 `warm_idle`。断连期间下一单不计准备时间。
+  - 热卡首槽准备取消、失败或启动明确拒收后进入 `reconcile_hold`，追加槽只锁本次追加。`sync_protocol=1` 按原身份重发 `cancel_prepare`，不含文件计划，撤权后仍可清理。`prepare_cancelled` 回执错代暂缓确认。`cancel_errors` 只报短码、次数、退避和尝试身份。`cancel_progress` 持久化起点、基线、诊断和撤销证明。实例的 `cancel_guard` 回报启动号、当前准备和最近四笔撤销，可替代回执。旧供给端无同步协议时只认实例证明。
+  - 撤销后复核原尝试未执行、无竞争租约和任务、实例与供给端均确认空闲且结果安全。追加撤销不动邻槽。首槽先兑现释卡，登记停卡成功才清意图。否则连续三次启动失败保留 `reconcile_hold` 并标记 `start_failed`，其余恢复 `warm_idle`，沿用原空闲起点。断连期间下一单不计准备时间。
   - 可见排队预览行可带 `drive_stage="preparing"` 与 `drive_block_reason`（`invalid_drive`、`drive_auth_upgrade_required`、`drive_binding_pending`、`drive_not_ready`）；他人匿名行剥离上述明细。
 - **本人交付投影（`drive_result`）与 `waits.py` 交付等待**：
   - 队列列表行（`GET /api/queue/ls`）、按查看者裁剪的总览 `hosts[].done` 与 `ephemeral_ended[].done`、项目快照 `jobs[]`、`/api/wait` `jobs[]` 与 `GET /api/colab/pools/<pool_id>/result` 共用同一 `drive_result` 结构：

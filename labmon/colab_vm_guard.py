@@ -16,7 +16,7 @@ import urllib.request
 
 from .colab_vm_isolation import (
     DRIVE_KEYS, IDENTITY, RESULT_RESCUE_HARD_S, RESULT_RESCUE_S, _bind, _sync_dir, archive_attempt,
-    disk_block, guard_report, guard_slot, guard_slots, identity, verify_archive,
+    disk_block, prepare_summary, guard_report, guard_slot, guard_slots, identity, verify_archive,
 )
 
 VERSION = 1
@@ -48,6 +48,7 @@ def _append_slot(vm, payload, now):
         vm.pop(key, None)
     if not vm.get("slot_states"):
         first = dict(vm, shared=True)
+        first.pop("cancelled_prepares", None)
         vm["slot_states"] = {first["attempt_id"]: first}
     slot = {k: vm[k] for k in ("instance_id", "host_id", "worker_home", "vm_launch_op_id",
                                 "guard_version", "idle_release_s", "board_seen")}
@@ -427,32 +428,80 @@ def _drive_lock(root, iid):
         yield True
 
 
-def _cancel_prepare(root, state, aid, gen):
-    """持有看门狗锁，等独立同步进程退出后才确认撤销。同一物理代次拒绝迟到的旧请求。"""
-    if not aid or state.get("prepare") not in (None, aid):
-        return False
+def _reject(report, code):
+    if report is not None:
+        report["reject_code"] = code
+    return False
+
+
+def _cancel_marker(root, aid, gen):
+    if not isinstance(aid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", aid):
+        raise ValueError("准备身份无效")
+    marker = root.parent.parent / "leases" / aid / "public.json"
+    if marker.exists():
+        ref = json.loads(marker.read_text(encoding="utf-8"))
+        if ref.get("attempt_id") != aid or ref.get("lease_gen") != gen:
+            raise ValueError("公共资源身份已变化")
+        return marker
+
+
+def _cancel_targets(state, aid, gen, now, append):
+    old = state.get("prepare")
+    prev = state.get("prepare_gen")
+    if not old:
+        return {aid: gen}, None
+    if old == aid:
+        if prev not in (None, gen) or append is not None and bool(state.get("prepare_append")) != append:
+            return {}, "generation_changed"
+        return {aid: gen}, None
+    until = state.get("prepare_until")
+    if type(prev) is not int or prev <= 0 or type(until) not in (int, float) or not 0 < until <= now:
+        return {}, "other_prepare"
+    return {old: prev, aid: gen}, None
+
+
+def _publish_cancel(root, state, targets, report):
+    try:
+        markers = [_cancel_marker(root, aid, gen) for aid, gen in targets.items()]
+    except (ValueError, OSError):
+        return _reject(report, "identity_mismatch")
+    for marker in markers:
+        if marker:
+            marker.unlink()
+    for key in ("prepare", "prepare_until", "prepare_append", "prepare_gen"):
+        state.pop(key, None)
+    cancelled = state.setdefault("cancelled_prepares", {})
+    if isinstance(cancelled, list):
+        # 存量单槽只记录尝试号，保留迟到拦截。本代结束后由 _bind 清空。
+        cancelled = state["cancelled_prepares"] = dict.fromkeys(cancelled)
+    cancelled.update(targets)
+    publish_guard_state(root, state)
+    return True
+
+
+def _cancel_replay(cancelled, aid, gen, report):
+    # 存量列表没有代次，只能拦迟到准备。本次仍须持写锁重新核验。
+    if not isinstance(cancelled, dict) or cancelled.get(aid) is None:
+        return None
+    return cancelled[aid] == gen or _reject(report, "generation_changed")
+
+
+def _cancel_prepare(root, state, aid, gen, *, now=0, append=None, report=None):
+    """调用方持看门狗锁。独立写入者退出后，一并封住已过期的旧准备与目标。"""
+    if not aid or type(gen) is not int or gen <= 0:
+        return _reject(report, "identity_mismatch")
+    replay = _cancel_replay(state.get("cancelled_prepares"), aid, gen, report)
+    if replay is not None:
+        return replay
+    targets, error = _cancel_targets(state, aid, gen, now, append)
+    if error:
+        return _reject(report, error)
+    if any(s.get("attempt_id") in targets for s in guard_slots(state)):
+        return _reject(report, "prepare_active")
     with _drive_lock(root, state["instance_id"]) as acquired:
         if not acquired:
-            return False
-        if Path(aid).name != aid or aid in (".", ".."):
-            return False
-        marker = root.parent.parent / "leases" / aid / "public.json"
-        if marker.exists():
-            ref = json.loads(marker.read_text(encoding="utf-8"))
-            if ref["attempt_id"] != aid or ref["lease_gen"] != gen:
-                return False
-            marker.unlink()
-        state.pop("prepare", None)
-        state.pop("prepare_until", None)
-        state.pop("prepare_append", None)
-        state.pop("prepare_gen", None)
-        cancelled = state.setdefault("cancelled_prepares", {})
-        if isinstance(cancelled, list):
-            # 存量单槽只记录尝试号，保留原来的迟到拦截。此代结束后由 _bind 清空。
-            cancelled = state["cancelled_prepares"] = dict.fromkeys(cancelled)
-        cancelled[aid] = gen
-        publish_guard_state(root, state)
-        return True
+            return _reject(report, "drive_writer_busy")
+        return _publish_cancel(root, state, targets, report)
 
 
 def _stop_blocks_start(vm):
@@ -466,56 +515,69 @@ def _stop_blocks_start(vm):
     return False
 
 
-def update_control(root, request, now):
+def _idle_generation(vm, request):
+    return (not vm.get("slot_states") and vm.get("cleaned") and vm.get("guard_state") == "idle"
+            and request.get("next_gen") == vm["lease_gen"] + 1 and vm.get("compute_state") == "ended")
+
+
+def _cancel_control(root, vm, request, now, report):
+    append = bool(request.get("append_slot"))
+    if not append and (_stop_blocks_start(vm) or not _idle_generation(vm, request)):
+        return _reject(report, "prepare_active")
+    return _cancel_prepare(root, vm, request.get("cancel_attempt_id"), request.get("next_gen"),
+                           now=now, append=append, report=report)
+
+
+def _append_ready(vm, request):
+    live = [s for s in guard_slots(vm) if not s.get("cleaned")]
+    return (live and all(s.get("lease_id") == request.get("lease_id")
+                         and s.get("compute_state") in ("starting", "running") for s in live)
+            and request.get("next_gen") == max(s["lease_gen"] for s in live)+1
+            and request["prepare"] not in {s["attempt_id"] for s in guard_slots(vm)})
+
+
+def _vacate_prepare(root, vm, now):
+    """换单与撤销共用过期准备清理，写入未结束时不覆盖原标记。"""
+    if not vm.get("prepare"):
+        return now >= vm.get("prepare_until", 0)
+    until = vm.get("prepare_until")
+    if type(until) not in (int, float) or not 0 < until <= now:
+        return False
+    return _cancel_prepare(root, vm, vm["prepare"], vm.get("prepare_gen"), now=now)
+
+
+def _reserve_prepare(root, vm, request, now):
+    if (vm.get("isolation_protocol") and disk_block(root)) or _stop_blocks_start(vm):
+        return False
+    append = bool(request.get("append_slot"))
+    ready = _append_ready if append else _idle_generation
+    if not ready(vm, request) or request["prepare"] in vm.get("cancelled_prepares", ()):
+        return False
+    if vm.get("prepare") == request["prepare"]:
+        return vm.get("prepare_gen") == request["next_gen"]
+    if not _vacate_prepare(root, vm, now):
+        return False
+    budget = max(300, request.get("public_prepare_s", 0))
+    vm.update(prepare=request["prepare"], prepare_until=now+budget+120, prepare_append=append, prepare_gen=request["next_gen"])
+    return True
+
+
+def update_control(root, request, now, *, report=None):
     """接管必须命中启动身份和当前租约。仅在常规抢救窗内登记，绝不滚动延长硬窗。"""
     with locked(root):
         vm = read_guard_state(root)
         state = guard_slot(vm, request.get("attempt_id"))
         if (vm.get("release_claimed") or identity(state) != identity(request) or state.get("vm_launch_op_id") != request.get("vm_launch_op_id")
                 or state.get("release_claimed")):
-            return False
+            return _reject(report, "identity_mismatch")
         vm["control_seen"] = now
         cancel = request.get("drive_action") == "cancel_prepare"
-        if cancel and request.get("append_slot"):
-            # 首槽可能已换代或清理。控制身份仍须命中当前实例，撤销依据是原准备编号与代次。
-            aid = request.get("cancel_attempt_id")
-            gen = request.get("next_gen")
-            cancelled = vm.get("cancelled_prepares", {})
-            if not aid or type(gen) is not int or gen <= 0 or aid in {s["attempt_id"] for s in guard_slots(vm)}:
+        if cancel:
+            return _cancel_control(root, vm, request, now, report)
+        if request.get("prepare"):
+            if not _reserve_prepare(root, vm, request, now):
                 return False
-            if aid in cancelled:
-                return isinstance(cancelled, dict) and cancelled[aid] == gen
-            if vm.get("prepare") and (not vm.get("prepare_append") or vm.get("prepare_gen") != gen):
-                return False
-            # 撤销也可能先于准备到达。持锁记住原尝试，随后到达的准备不得重新占用实例。
-            return _cancel_prepare(root, vm, aid, gen)
-        if request.get("prepare") or cancel:
-            if not cancel and vm.get("isolation_protocol") and disk_block(root):
-                return False
-            if _stop_blocks_start(vm):
-                return False
-            append = bool(request.get("append_slot"))
-            if append:
-                live = [s for s in guard_slots(vm) if not s.get("cleaned")]
-                if (not live or any(s.get("lease_id") != request.get("lease_id")
-                                    or s.get("compute_state") not in ("starting", "running") for s in live)
-                        or request.get("next_gen") != max(s["lease_gen"] for s in live)+1
-                        or request.get("prepare") in {s["attempt_id"] for s in guard_slots(vm)}):
-                    return False
-                state = vm
-            elif (vm.get("slot_states") or not state.get("cleaned") or state.get("guard_state") != "idle"
-                  or request.get("next_gen") != state["lease_gen"]+1
-                  or state.get("compute_state") != "ended"):
-                return False
-            if cancel:
-                return _cancel_prepare(root, state, request.get("cancel_attempt_id"), request["next_gen"])
-            if request["prepare"] in state.get("cancelled_prepares", ()):
-                return False
-            if state.get("prepare") != request["prepare"]:
-                if now < state.get("prepare_until", 0):
-                    return False
-                budget = max(300, request.get("public_prepare_s", 0))
-                state.update(prepare=request["prepare"], prepare_until=now+budget+120, prepare_append=append, prepare_gen=request["next_gen"])
+            state = vm
         elif request.get("drive_action") == "revoke":
             if (state.get("isolation_protocol") != 1 or state.get("sync_mode") != "auto"
                     or state.get("cleaned") or state.get("result_state") not in ("pending", "failed")
@@ -832,6 +894,7 @@ def guarded_class(base, root):
                     item.update(guard_report(state, self._mono()))
                     if not self._private_workspace:
                         item.pop("isolation_protocol", None)
+                pl.update(prepare_summary(vm))
                 if changed:
                     publish_guard_state(root, vm)
                 return meta

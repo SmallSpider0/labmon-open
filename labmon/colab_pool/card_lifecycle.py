@@ -206,10 +206,48 @@ _EDGES = {
                 "releasing", "reconcile_hold"), "reconcile_hold", "冻结复核"),
     "running": (("start_pending", "busy", "reconcile_hold"), "busy", "本代已确认运行"),
     "idle_stop": (("warm_idle", "releasing"), "releasing", "登记空闲停卡"),
+    "prepare_cancelled": (("reconcile_hold",), "warm_idle", "已确认撤销输入准备"),
     "channel_idle": (("reconcile_hold",), "warm_idle", "通道恢复，已核实空闲"),
     "cancelled_idle": (("releasing", "reconcile_hold"), "warm_idle", "已撤销未投递的空闲停卡"),
     "reset_retry": (("reconcile_hold",), "resetting", "按原代次重派清理"),
 }
+
+
+def pending_cancel(card):
+    return card.get("append_cancel") or card.get("cancel_prepare")
+
+
+def cancel_idle_projection(card):
+    idle = dict(card, state="warm_idle")
+    for key in ("cancel_prepare", "append_cancel", "cancel_progress", "hold_from", "reconcile_reason",
+                "hold_after_cancel", "channel_lost_at"):
+        idle.pop(key, None)
+    if idle.pop("release_after_cancel", False):
+        for key in ("release_reason", "release_kind", "manual_stop"):
+            idle.pop(key, None)
+    return idle
+
+
+def _stop_unverified(card):
+    return (card.get("release_kind") != "idle" or card.get("stop_delivered") is not False
+                or not card.get("cancelled_stop_op_id") or card.get("stop_op_id")
+                or card.get("stop_fail_count") or card.get("last_stop_error") or card.get("stop_error")
+                or not isinstance(card.get("idle_since"), (int, float)))
+
+
+def _idle_decision(card, event, proof, now):
+    idle = dict(card, state="warm_idle")
+    if event == "prepare_cancelled":
+        if not proof.get("cancel_verified"):
+            return None, "cancel_unverified"
+        idle = cancel_idle_projection(card)
+    if event == "cancelled_idle":
+        if _stop_unverified(card):
+            return None, "stop_unverified"
+        idle = idle_projection(card)
+    if card_eligibility(idle, now=now).outcome != "releasable":
+        return None, "protected"
+    return idle, None
 
 
 def transition(card, event, *, evidence=None, policy=None, now=None):
@@ -259,15 +297,9 @@ def transition(card, event, *, evidence=None, policy=None, now=None):
     else:
         if card.get("missing_count") or not proof.get("idle_verified"):
             return reject("idle_unverified")
-        idle = dict(card, state="warm_idle")
+        _, error = _idle_decision(card, event, proof, now)
+        if error:
+            return reject(error)
         if event == "cancelled_idle":
-            if (card.get("release_kind") != "idle" or card.get("stop_delivered") is not False
-                    or not card.get("cancelled_stop_op_id") or card.get("stop_op_id")
-                    or card.get("stop_fail_count") or card.get("last_stop_error") or card.get("stop_error")
-                    or not isinstance(card.get("idle_since"), (int, float))):
-                return reject("stop_unverified")
-            idle = idle_projection(card)
             actions = ("clear_stop",)
-        if card_eligibility(idle, now=now).outcome != "releasable":
-            return reject("protected")
     return Decision(target, True, event, actions, message)
