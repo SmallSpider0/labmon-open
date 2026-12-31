@@ -5,7 +5,7 @@ from ... import common as _C, plan_view as _PV, pure as _P, queue as _Q, runtime
 from ...pure import _rel_t1
 from ..base import _lane_ends, _reasons, _check_budget, _instant_spec, _limits, _soft_expired, spec_key
 from ..windows import _stuck_reason
-from .bulk import _Bulk
+from ..fluid import _Bulk
 from .dispatch import _Dispatch
 from ..base import FLUID_ENABLED  # noqa: F401
 from .peer import _PoolLedger, _apply_priv_out, _pack_priv, _unpack_priv  # noqa: F401

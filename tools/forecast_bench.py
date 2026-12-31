@@ -665,7 +665,7 @@ def audit(source, near, expected, *, stage=False, engine=fc):
             counts["horizon"] += int(t <= self.visible or t < self.start or placed[0]["t1"] > self.end)
             counts["width"] += int(len(placed) != probe["n"] or any(len(y["gpus"]) != x["ngpu"] for y in placed))
             for row in placed:
-                intervals.append((t, row["t1"], h, row["gpus"], "plan", row.get("excl")))
+                intervals.append((t, h, row))
         return placed
 
     build = engine._BacklogRunner._build_result
@@ -681,7 +681,10 @@ def audit(source, near, expected, *, stage=False, engine=fc):
     with patch.object(_Tail, "_emit", check), patch.object(_Tail, "_consume", record), \
             patch.object(engine._BacklogRunner, "_build_result", result):
         data, _ = step7(source, engine) if stage else solve(source, near=near, soft=-1)
-    counts["exclusive"] = int(bool(plan_view.interval_conflict(intervals)))
+    # 拼入和释放都可能改期。保留实际占位引用，核对所有最终区间，也检查改期后的视界。
+    final = [(t, row["t1"], h, row["gpus"], "plan", row.get("excl")) for t, h, row in intervals]
+    counts["horizon"] += sum(end > data["plan_meta"]["horizon_end"] for _, end, *_ in final)
+    counts["exclusive"] = int(bool(plan_view.interval_conflict(final)))
     counts["near_conflict"] = int(bool(plan_view._conflict({source.host: data}, {})))
     summary = data["plan"].get("aggregate", dict(buckets=[], overflow=0))
     counts["accounting"] = int(blocked + sum(row[-1] for row in summary["buckets"]) + len(data["starts"]) + summary["overflow"]

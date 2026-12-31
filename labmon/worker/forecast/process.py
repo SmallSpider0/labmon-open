@@ -72,6 +72,7 @@ def _extends(old, new):
 class _LocalTail(_Tail):
     """单机已有流体推进，只借用联合摘要的计数、分桶和体积限制。"""
     def __init__(self, fc, near):
+        self.queues = fc.queues
         self.r = SimpleNamespace(now=fc.as_of, horizon=_C.FORECAST_S)
         self.end = fc.as_of + self.r.horizon
         self.visible = fc.as_of + (near or 300)
@@ -113,7 +114,7 @@ def _step(fc, cancelled, stage, near):
         def count_tail(runner):
             marks.pop("near_limit", None)
             marks["capped"] = True
-            tail = _Tail(runner, fc.queues[0])
+            tail = _Tail(runner, fc)
             local.projects, local.bins = tail.projects, tail.bins
         marks["count_tail"] = count_tail
     try:

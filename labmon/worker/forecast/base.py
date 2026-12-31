@@ -167,6 +167,10 @@ def _init_ufull(S, jobs, uf_cards, limit=None):
     S["ufull_init"] = cnt
 
 
+def ext_paused(reg, t):
+    return bool(reg and reg[4] and t < reg[0])
+
+
 def _dyn_wpar_allowed(cand, S_probe, cur_n=None):
     """CFS 限流空卡豁免核验（#889/#920）。"""
     if _P.job_block(S_probe.get("pol") or {}, cand):

@@ -363,14 +363,16 @@ class _CardJobs(list):
 
     def loads(self):
         if not hasattr(self, "util_by_gpu"):
-            groups = {}
+            loads = {}
             for y in self:
-                if not y.get("util") or y.get("hold") or y.get("vrel"):
+                util = y.get("util")
+                if not util or y.get("hold") or y.get("vrel"):
                     continue
+                value = float(util) if _num_ok(util) and util > 0 else 0.
                 cards = y.get("gpus") or ()
                 for u in cards if len(cards) < 2 else dict.fromkeys(cards):
-                    groups.setdefault(u, []).append(y)
-            self.util_by_gpu = {u: _load(rows) for u, rows in groups.items()}
+                    loads[u] = loads.get(u, 0.) + value
+            self.util_by_gpu = loads
         return self.util_by_gpu
 
 

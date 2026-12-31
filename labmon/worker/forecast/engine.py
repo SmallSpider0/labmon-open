@@ -1,17 +1,14 @@
 """推演：单机事件推进。"""
-from .. import common as _C, crash as _CR, deps as _DP, pure as _P, queue as _Q, runtime as _RT, sched as _S
+from .. import common as _C, crash as _CR, pure as _P, sched as _S
 from ..pure import _rel_t1
 from .base import (
-    _lane_ends, _reasons, RESERVE_REUSE, _apply_sim_gates, _cap_sub, _check_budget, _eff_card_cap, _near_place, _refresh_parallel,
-    _limits, _sticky_release,
+    RESERVE_REUSE, _apply_sim_gates, _cap_sub, _check_budget, _eff_card_cap, _near_place, _sticky_release, ext_paused,
 )
 from .fluid import _SimBulk
 from .rate import (
-    _bind_limits, _cut_bar_retry, _future_row, _prefer_cards, _ps_job_meta, _ps_launch_hook, _ps_needs_clock,
-    _ps_recalc, _run_clock, dur_on,
+    _cut_bar_retry, _prefer_cards, _ps_needs_clock,
+    dur_on,
 )
-from .snapshot import _apply_ext_reg
-from .windows import _stuck_reason
 from .base import FLUID_ENABLED  # noqa: F401
 from .windows import _DepWindows, _LaneWindow  # noqa: F401
 
@@ -32,60 +29,11 @@ class _SimRunner(_SimBulk):
         self.smemo[(r["key"], r["name"])] = (u, len(self.ends_at))
         return u
 
-    def _launch(self, r, cs):
-        S, t, book = self.S, self.t, self.book
-        window = self.deps.lanes[r["lane"]]
-        dk = window.dk[r["_i"]]
-        d = dur_on(r, S, cs, cache=self.ps_cache)
-        end = _DP.dep_end(dk, t, self.ends, self.dead) if r["hold"] and dk else t + d * 60 if d is not None else None
-        e = _future_row(r, t, end, cs, r["project"], key=r["key"], lane=r["lane"], _i=r["_i"],
-                        after=self.freed if t > r["since"] else (), **({"gang": r["gang"]} if r.get("gang") else {}))
-        yj = _S.apply_charge(r, pol=self.pol, S=S, cs=cs, t=t, end=e["t1"])
-        if yj.get("fair_charge") is False:
-            yj["cards"] = 0.0
-        elif "fair_exempt_projects" in self.pol:
-            yj.update(fair_charge=True, pool=self.pol.get("pool"), fair_owner=self.pol["own"].get(r["project"]))
-        yj.update(e, **_ps_job_meta(r))
-        _bind_limits(yj, r, self.pol)
-        rc = _S.job_reclaim_events(yj, t, S, live_ram=self.sim_live_ram, tail_min=r.get("v_tail"), end_t=e["t1"], is_new=True)
-        if rc:
-            yj["reclaim"] = rc
-        yj["_out"], yj["_ea_i"] = e, len(self.ends_at)
-        if book is not None:
-            bk = dict(yj, **({"vram": dict(yj["vram"])} if yj.get("vram") else {}), **({"reclaim": [list(ev) for ev in rc]} if rc else {}))
-            yj["_book"] = bk
-            book.append(bk)
-        S["jobs"].append(yj)
-        self.out.append(e)
-        self.ends_at.append(e["t1"])
-        window.ready.remove(r["_i"])
-        window.version += 1
-        _ps_launch_hook(yj, r, cs, S["jobs"], t, e["t1"], None, self.ps_cache, self._sync_ps_sim, self.card_runs)
-        if book is not None and yj.get("_ps"):
-            yj["_book"]["_ps_d0"] = float(yj["_ps"][2])
-        adj = self._ext_adj.get((r["key"], r["name"])) if self._ext_adj else None
-        if adj and adj[0] is not None and adj[0] > t and not r["hold"]:
-            e["t1"] = yj["t1"] = self.ends_at[yj["_ea_i"]] = adj[0]
-            if adj[1] is not None and yj.get("reclaim"):
-                for ev in yj["reclaim"]:
-                    if ev[1] == "vram":
-                        ev[0] = adj[1]
-                        break
-            yj.pop("_ps", None)
-            if len(adj) > 2:
-                yj["_ext_clock"] = adj[2]
-        self.deps.set_end((r["project"], r["name"]), e["t1"])
-        _run_clock(S["jobs"], S, t, self._sync_ps_sim)
-        if self.push_fn is not None:
-            for ts_p in ([e["t1"]] if e["t1"] is not None else []) + [ev[0] for ev in (yj.get("reclaim") or ())]:
-                self.push_fn(ts_p)
-
     def _eff_card_cap(self, S_probe, cur_t):
         return _eff_card_cap(S_probe["jobs"], self.card_cap, self.cap_until, self.cap_init_lanes, cur_t)
 
     def _check_dyn(self, cand, S_probe):
-        rp = S_probe.get("_ext_reg")
-        if rp and rp[4] and self.t < rp[0]:
+        if ext_paused(S_probe.get("_ext_reg"), self.t):
             return None
         xr, _, _ = _apply_sim_gates(cand, S_probe, self.t, card_cap=self.card_cap,
                                     cap_until=self.cap_until, cap_init_lanes=self.cap_init_lanes,
@@ -121,8 +69,7 @@ class _SimRunner(_SimBulk):
         if self.deferred:
             return _S.SKIP
         S, t, lk, reasons = self.S, self.t, r["lane"], self.reasons
-        rp = S.get("_ext_reg")
-        if rp and rp[4] and t < rp[0]:
+        if ext_paused(S.get("_ext_reg"), t):
             if reasons is not None:
                 self.r_wait.add(lk)
             self.stuck_res[lk] = True
@@ -180,141 +127,6 @@ class _SimRunner(_SimBulk):
             self.gstuck[lk] = r
         return why, res
 
-    def _release_done(self, cur_t):
-        S = self.S
-        self.freed = []
-        ch_r, vrel_u = _S.apply_reclaims(S["jobs"], cur_t)
-        if ch_r:
-            self.smemo.clear()
-        if vrel_u:
-            for y in S["jobs"]:
-                if y.get("vrel") and y["cards"] and y["project"]:
-                    self.sim_uacc.add(y.get("_fair_key", y["project"]), y["cards"], y.get("_charge_t", y["t0"]), y["vrel"], cur_t)
-                    y["cards"] = 0.0
-        dirty = set(vrel_u)
-        while True:
-            _check_budget()
-            done = [y for y in S["jobs"] if _rel_t1(y) is not None and _rel_t1(y) <= cur_t]
-            if done:
-                _refresh_parallel(S, S["jobs"], cur_t)
-                for y in done:
-                    lane = self.deps.lanes.get(y.get("lane") or y["key"])
-                    if lane and lane.frontier:
-                        lane.frontier.running_generation += 1
-                    rt1 = _rel_t1(y)
-                    if not y["hold"] and y["project"] and y["cards"] > 0 and rt1 is not None and rt1 > y["t0"]:
-                        self.sim_uacc.add(y.get("_fair_key", y["project"]), y["cards"], y.get("_charge_t", y["t0"]), rt1, cur_t)
-                S["jobs"] = [y for y in S["jobs"] if not (_rel_t1(y) is not None and _rel_t1(y) <= cur_t)]
-                self.freed.extend([y["project"], y["name"]] for y in done if not y["hold"])
-                dirty |= {u for y in done if not y["hold"] for u in y["gpus"]}
-            if not dirty:
-                break
-            d_now, dirty = dirty, set()
-            _ps_recalc(S["jobs"], cur_t, d_now, cache=self.ps_cache, on_update=self._sync_ps_sim, index=self.card_runs)
-            _run_clock(S["jobs"], S, cur_t, self._sync_ps_sim)
-
-    def _advance_clock(self, cur_t):
-        self.t = cur_t
-        if self.first_tick:
-            self.first_tick = False
-        else:
-            if self.cuse0 is not None and cur_t > self.prev_t:
-                pt = self.prev_t
-                for y in self.S["jobs"]:
-                    if not self.prev_contended or y["hold"] or not y["project"] or y["cards"] <= 0:
-                        continue
-                    rt1 = _rel_t1(y)
-                    e = cur_t if rt1 is None else min(cur_t, rt1)
-                    if e > pt:
-                        self.sim_cacc.add(y.get("_fair_key", y["project"]), y["cards"], pt, e, cur_t)
-                for row in self.pruns:
-                    p, n, a, b = row[:4]
-                    if not _S.run_contended(row, self.prev_contended) or not p or n <= 0:
-                        continue
-                    s0 = max(pt, a)
-                    e = cur_t if b is None else min(cur_t, b)
-                    if e > s0:
-                        self.sim_cacc.add(p, n, s0, e, cur_t)
-            self._release_done(cur_t)
-            self.prev_t = cur_t
-        if self.S.get("renew_resume") and cur_t >= self.S["renew_resume"]:
-            self.cut = self.S["cut"] = None
-            del self.S["renew_resume"]
-            self.smemo.clear()
-        reg_c = self.S.get("_ext_reg")
-        if reg_c and cur_t >= reg_c[0]:
-            _apply_ext_reg(self.S, reg_c)
-            self.smemo.clear()
-
-    def _collect_reqs(self, push):
-        t, S = self.t, self.S
-        self.deps.advance(t)
-        busy, reqs = {}, []
-        for y in S["jobs"]:
-            busy[y.get("lane") or y["key"]] = busy.get(y.get("lane") or y["key"], 0) + 1
-        for q in self.queues:
-            k = q["key"]
-            if self.resume and t < self.resume[k]:
-                continue
-            par_q = q.get("par") or 1
-            gu = q.get("gpar_until")
-            gactive = gu is None or t < gu
-            eff_wpar = q.get("wpar") if gactive else None
-            eff_gpar = q.get("gpar") if gactive else None
-            eff_gpar_empty = bool(gactive and q.get("gpar_empty"))
-            eff_allowed = q["allowed"]
-            window = self.deps.lanes[k]
-            has_live = bool(window.ready or window.pending)
-            if gu is not None and t < gu and (q.get("wpar") or q.get("gpar") or q.get("gpar_empty")) and has_live:
-                push(gu)
-            xb = sum(1 for e in q.get("ext") or () if e is None or e > t)
-            if has_live:
-                for e in q.get("ext") or ():
-                    if e is not None and e > t:
-                        push(e)
-            win_par = par_q if (eff_gpar_empty and eff_wpar is not None) else (eff_wpar or par_q)
-            limited = _P.job_policy(self.pol, q).get("max_job_min") or self.pol.get("job_limit_error")
-            cap = win_par - busy.get(k, 0) - xb
-            active = (y.get("name") for y in S["jobs"] if (y.get("lane") or y["key"]) == k)
-            if window.frontier:
-                win = window.frontier.pick(window, par_q, cap, None, self.pol if limited else None, active)
-            else:
-                blocked = _RT.forecast_block(self.pol, q, active) if limited else None
-                win, _ = _Q.pick_window_indices(window.ready, q["jobs"], q["project"], par_q, cap, blocked=blocked)
-            if win:
-                self.blocked.pop(k, None)
-            base_rs = self.base_rs_map[k]
-            for i in win:
-                r_job = q["jobs"][i]
-                rs = self.row_since[k].get(i)
-                if rs is None:
-                    if base_rs is not None:
-                        rs = base_rs.pop(r_job["name"], t)
-                    else:
-                        rs = q["since"] if not self.init_done else t
-                    self.row_since[k][i] = rs
-                r = dict(r_job, shared=q.get("shared"), key=_Q.run_key(q, r_job["name"]), lane=k, _i=i, kind=q["kind"], project=q["project"],
-                         since=rs, allowed=eff_allowed, per_host=q.get("per_host"), par=q.get("par") or 1, par_lvl=q.get("par_lvl") or 0, gpar=eff_gpar,
-                         wpar_lim=eff_wpar if (eff_gpar_empty and eff_wpar is not None) else None,
-                         gpar_empty=bool(eff_gpar_empty and eff_wpar is not None),
-                         **({"cap_new": True} if q.get("cap_new") else {}))
-                r["charge"] = _S.charge_hours(r["cards"], r["dur"])
-                dk = window.dk[i]
-                d = self.deps.ready_at(window, i, rs)
-                if dk and d is None:
-                    self.blocked.setdefault(k, r)
-                elif d is not None and d > t:
-                    if d > self.now + self.horizon:
-                        self.blocked.setdefault(k, r)
-                    push(d)
-                else:
-                    if d is not None:
-                        self.row_since[k][i] = r["since"] = max(rs, d)
-                    reqs.append(r)
-        self.deps.schedule(push)
-        self.init_done = True
-        return reqs
-
     def _tick(self, cur_t, push):
         self.push_fn = push
         self.deferred = False
@@ -367,61 +179,6 @@ class _SimRunner(_SimBulk):
                 tj = self._fluid_step(rej, push)
                 return tj if tj is not None else True
             self._release_done(t)
-
-    def _fluid_step(self, rej, push):
-        limit = _limits.get()
-        if self.deferred or (limit and limit.cancelled and self.t - self.now <= limit.near_s):
-            return None
-        return self._try_fluid_sim(rej, push)
-
-    def _initial_events(self):
-        S, now, horizon = self.S, self.now, self.horizon
-        ev0 = [_rel_t1(y) for y in S["jobs"] if _rel_t1(y) is not None]
-        ev0.extend(h["until"] for h in _CR.active(S["holds"], now).values())
-        ev0.extend(self.resume.values())
-        ev0.extend(t + _C.PAR_STEP_S for t in S["par_t"].values())
-        ev0.append(S.get("renew_resume"))
-        ev0 += [ev[0] for y in S["jobs"] for ev in (y.get("reclaim") or ()) if now < ev[0] < now + horizon]
-        if S.get("_ext_reg") and now < S["_ext_reg"][0] < now + horizon:
-            ev0.append(S["_ext_reg"][0])
-        if self.pruns:
-            ev0 += [row[3] for row in self.pruns if len(row) >= 4 and row[3] is not None and now < row[3] < now + horizon]
-        return ev0
-
-    def _build_result(self, hit_end):
-        never = {y.get("lane") or y["key"]: y for y in self.S["jobs"] if _rel_t1(y) is None}
-        unknown = "、".join(y["name"] for y in never.values() if not y["hold"])
-        stuck = {}
-        waiting = self.deps.sync_waits(self.syncing)
-        for q in self.queues:
-            k = q["key"]
-            window = self.deps.lanes[k]
-            bi = window.blocked()
-            if not window.ready and bi is None:
-                continue
-            y, b, g = never.get(k), self.blocked.get(k), self.gstuck.get(k)
-            if bi is not None:
-                b = dict(q["jobs"][bi], project=q["project"])
-            if (not y and not g and not q.get("ext") and self.resume.get(k, self.now) <= self.now + self.horizon
-                    and self.deps.sync_only(q, waiting, self.now + self.horizon)):
-                continue
-            fallback = ("等 %s 腾出资源，它不知道要跑多久" % unknown if unknown and self.stuck_res.get(k)
-                        else "推演到 %d 天后还没轮到" % (self.horizon / 86400) if hit_end
-                        else "一直排不上，" + (self.last.get(k) or "原因不明"))
-            stuck[k] = _stuck_reason(k, y, b, g, self.on_dep, b["project"] if b else q["project"], _DP.dep_keys(b) if b else (),
-                                     ends=self.ends, dead=self.dead, dead_deps=self.dset, horizon_end=self.now + self.horizon,
-                                     ext_unk=(None in (q.get("ext") or ()) and len(window.ready) == len(q["jobs"])), fallback=fallback)
-        if self.reasons is not None:
-            end_by = _lane_ends(self.out)
-            for q in self.queues:
-                k = q["key"]
-                waited = k in self.r_wait or k in stuck
-                estimated = waited or self.init_unk_n and any((y.get("lane") or y["key"]) == k and y.get("est_end") for y in self.snap.get("jobs") or ())
-                cut = self.cut and not self.S.get("renew_resume") and self.cut[0]
-                cuts = [cut] if cut and (k in self.r_cut or end_by.get(k, 0) > cut) else []
-                _reasons(self.reasons, k, waited, self.init_ext_n, self.init_unk_n if estimated else 0,
-                         cuts, self.r_fair.get(k), self.r_caps.get(k))
-        return self.out, stuck
 
     def run(self):
         hit_end = _P.event_clock(self.now, self._tick, self._initial_events(), self.now + self.horizon)

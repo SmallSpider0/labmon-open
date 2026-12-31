@@ -501,7 +501,7 @@ class _PoolState:
         now, horizon, H = self.now, self.horizon, self.H
         ev = self.ev
         ev += [u for x in H.values() for u in x.times()]
-        ev += [y["t0"] for x in H.values() for y in x.own if y.get("t0") is not None and now < y["t0"] < now + horizon]
+        ev += [at for x in H.values() for at in x.future(now) if at < now + horizon]
         ev += [at for book in self.books.values() for row in book.active_peer
                for at in row[2:4] if at is not None and now < at < now + horizon]
         self.deps = _DepWindows(all_lists, now, self.ends, self.dead, self.dset)

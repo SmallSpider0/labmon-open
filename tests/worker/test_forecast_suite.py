@@ -4,11 +4,13 @@ from collections import Counter, defaultdict
 from copy import deepcopy
 import json
 from pathlib import Path
+import subprocess
+import sys
 from unittest.mock import patch
 
 from labmon import plan_view, worker
 from tests import test_plan_view as plans
-from tests.sizes import MediumTest, SmallTest
+from tests.sizes import LargeTest, MediumTest, SmallTest
 from tests.test_arch_ratchet import _resolve_import_node
 from tests.worker import test_backlog as backlog
 from tests.worker.helpers import UnitBase, gpu_info, running_entry
@@ -176,12 +178,28 @@ class ForecastSuite(FirstDispatchMixin, UnitBase, MediumTest):
                 self.assertLessEqual(previous[1], following[0])
 
 
+_FORECAST_LAYERS = (
+    "base res_index wake frontier rate snapshot windows room keys input pool.peer pool.placement "
+    "pool.dispatch pool.bulk fluid pool engine passes collect result protocol solvers.exact "
+    "solvers.indexed solvers.hybrid solvers process runtime"
+).split()
+
+
+class ForecastImports(LargeTest):
+    def test_independent_imports(self):
+        # 每个子模块都作为新解释器的首个导入，避免已加载的包掩盖循环依赖。
+        for name in _FORECAST_LAYERS:
+            with self.subTest(module=name):
+                proc = subprocess.run(
+                    [sys.executable, "-EBS", "-c", f"import labmon.worker.forecast.{name}"],
+                    cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=10)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
 class ForecastModules(SmallTest):
     def test_layers_and_exports(self):
         root = Path(worker.forecast.__file__).parent
-        order = ("base res_index wake frontier rate snapshot windows fluid engine room keys input pool.peer "
-                 "pool.placement pool.dispatch pool.bulk pool passes collect result protocol solvers.exact solvers.indexed solvers.hybrid "
-                 "solvers process runtime").split() + [""]
+        order = _FORECAST_LAYERS + [""]
         self.assertFalse(list(root.parent.glob("forecast*.py")))
         files = {".".join(p.relative_to(root).with_suffix("").parts if p.stem != "__init__"
                            else p.parent.relative_to(root).parts): p for p in root.rglob("*.py")}
@@ -203,6 +221,10 @@ class ForecastModules(SmallTest):
                     self.assertNotIn(symbol, ("Worker", "worker"))
             seen.add(mod)
         fc = worker.forecast
+        self.assertIs(fc.pool._Bulk, fc.fluid._Bulk)
+        self.assertTrue(issubclass(fc.fluid._Bulk, fc.pool.placement._Placement))
+        self.assertIs(fc.result._ForecastRun, fc.passes._ForecastRun)
+        self.assertIs(fc.result._prefix, fc.passes._prefix)
         exports = """FLUID_ENABLED RESERVE_REUSE ROOM_JOB SIM_ADMIT_SIMPLIFICATIONS ForecastMixin
                      _RoomHost _apply_ext_reg _apply_sim_gates _build_ext_reg _cut_bar_retry _ps_dur_info _ps_factor
                      _ps_util_factor _resolve_model_dur backlog_group backlog_next backlog_sched card_cap_allowed

@@ -62,6 +62,149 @@ def trial_source(families, *, cards=1, par=4, known=False, peer=None, **policy):
 
 
 class HybridTest(SmallTest):
+    def check_peer(self, n, expected, *, start=None, end=None, mode="gpu", kept=False, pause=None, **room):
+        src = workload([lane("a", 2, par=1)], [lane("p", n, par=1)], cards=1)
+        if start is not None:
+            room["jobs"] = [dict(name="book", t0=T + start, t1=T + end, gpus=[0], ngpu=1,
+                                 vram=[10240], excl=mode)]
+        if kept:
+            room.update(priv=[], nkeep=1)
+        if pause is not None:
+            room["ext_reg"] = [T + 600, [], 1, 0, pause]
+            if pause:
+                src.speers = {k: dict(b=dict(take=False)) if "b" in v else v for k, v in src.speers.items()}
+        src.views = {"b": dict(src.views["b"], **room)}
+        exact = bench.solve(src, "indexed_des")[0]
+        if pause and expected:
+            self.assertEqual(next(t for (_, name), t in exact["starts"].items() if name == "p0"), T + 600)
+        agg = summary(src)
+        if expected:
+            self.assertEqual(exact["ends"]["p", "p%d" % (n - 1)], T + expected)
+            self.assertEqual(agg["projects"]["p"], dict(total=n, overflow=0, eta=T + expected))
+        else:
+            self.assertNotIn(("p", "p0"), exact["ends"])
+            self.assertEqual(agg["projects"]["p"], dict(total=n, overflow=n, eta=None))
+
+    def test_tail_pause_resumes_at_event(self):
+        self.check_peer(3, 780, pause=1)
+        self.check_peer(3, 180, pause=0)
+        with patch.object(common, "FORECAST_S", 500):
+            self.check_peer(3, None, pause=1)
+
+    def test_tail_future_booking_and_wave_boundary(self):
+        for n, start, end, eta in ((3, 600, 1200, 180), (3, 120, 300, 360),
+                                   (3, 119, 300, 420), (20, 240, 600, 1560)):
+            for mode in ("gpu", "host"):
+                with self.subTest(n=n, start=start, mode=mode):
+                    self.check_peer(n, eta, start=start, end=end, mode=mode, kept=mode == "host")
+
+    def test_tail_waiter_only_skips_its_own_reservation(self):
+        for name, eta in (("p1", 420), ("p2", 480)):
+            src = workload([lane("a", 2, par=1)], [lane("p", 4, par=1)], cards=1)
+            book = dict(name="book", t0=T + 60, t1=T + 300, gpus=[0], ngpu=1,
+                        vram=[10240], excl="host", wait=[["p", name]])
+            src.views = {"b": dict(src.views["b"], jobs=[book])}
+            exact = bench.solve(src, "indexed_des")[0]
+            self.assertEqual(exact["ends"]["p", "p3"], T + eta)
+            self.assertEqual(summary(src)["projects"]["p"]["eta"], T + eta)
+
+    def test_tail_rechecks_reservation_after_ps_expansion(self):
+        # 原来只查到 120 秒，拼卡后需查到 150 秒。恰在终点开始的整机预约不冲突。
+        for start, eta in ((149, 420), (150, 360)):
+            q = dict(lane("p", 3, mode="none", par=1), util=75)
+            src = workload([lane("a", 2, par=1)], [q], cards=1)
+            book = dict(name="book", t0=T + start, t1=T + 300, gpus=[0], ngpu=1,
+                        vram=[10240], excl="host")
+            live = dict(book, name="live", t0=T + 60, t1=T + start, excl=None)
+            src.views = {"b": dict(src.views["b"], jobs=[book, live], job_util={"1": 75})}
+            exact = bench.solve(src, "indexed_des")[0]
+            self.assertEqual(exact["ends"]["p", "p2"], T + eta)
+            self.assertEqual(summary(src)["projects"]["p"]["eta"], T + eta)
+
+    def test_tail_ps_retimes_both_lanes(self):
+        for n, util, seconds in ((3, 75, 270), (20, 75, 1800), (20, 40, 1200)):
+            for order in ("pq", "qp"):
+                with self.subTest(n=n, util=util, order=order):
+                    src = workload([dict(lane(p, n, mode="none", par=1), util=util) for p in order], cards=1)
+                    exact, _ = bench.solve(src, "indexed_des")
+                    near, _ = bench.solve(src, "indexed_des", near=1)
+                    result, _ = bench.solve(src, near=1)
+                    self.assertEqual(result["plan"]["lanes"], near["plan"]["lanes"])
+                    agg = result["plan"]["aggregate"]
+                    for p in order:
+                        self.assertEqual(exact["ends"][p, p + str(n - 1)], T + seconds)
+                        self.assertEqual(agg["projects"][p], dict(total=n, overflow=0, eta=T + seconds))
+                    self.assertEqual(sum(b[-1] for b in agg["buckets"]), 2 * (n - 1))
+                    self.assertEqual(result, bench.solve(src, near=1)[0])
+
+    def test_tail_ps_release_and_dependency(self):
+        p = dict(lane("p", 3, minutes=2, mode="none", par=1), util=75)
+        q = dict(lane("q", 3, mode="none", par=1), util=75)
+        for any_ok in (True, False):
+            child = lane("child", 1)
+            child["deps"] = {"child0": [["p", "p2", any_ok]]}
+            src = workload([p, q], [child], cards=1)
+            exact, _ = bench.solve(src, "indexed_des")
+            agg = summary(src)
+            for project, last in (("p", "p2"), ("q", "q2"), ("child", "child0")):
+                self.assertEqual(agg["projects"][project]["eta"], exact["ends"][project, last])
+            self.assertEqual(agg["overflow"], 0)
+            self.assertEqual(agg["projects"]["child"]["eta"], agg["projects"]["p"]["eta"] + 60)
+
+    def test_tail_ps_reclaim_retimes_ledger_and_parallel_slot(self):
+        p, q = [dict(lane(k, 2, mode="none", par=1), util=75) for k in "pq"]
+        p.update(v_tail=5)
+        p["admission"]["p1"] = q["admission"]["q1"] = 6
+        src = workload([p, q], cards=1, limits=(30, 30))
+        exact = bench.solve(src, "indexed_des")[0]
+        settle, settled = _Tail._settle, {}
+
+        def record(tail, y, t):
+            if t >= y["t1"]:
+                self.assertEqual(y["_run_ref"][2], y["t1"])
+                self.assertEqual(y["_asim"][3], y["t1"])
+                self.assertNotIn(y["name"], settled)
+                settled[y["name"]] = y["t1"]
+            settle(tail, y, t)
+
+        with patch.object(_Tail, "_settle", record):
+            agg = summary(src)
+        self.assertEqual(settled, {"p1": T + 630, "q1": T + 590})
+        for k in "pq":
+            self.assertEqual(agg["projects"][k]["eta"], exact["ends"][k, k + "1"])
+
+    def test_tail_ps_timeout_changes_dependency_result(self):
+        p, q = [dict(lane(k, 2, mode="none", par=1), util=75) for k in "pq"]
+        p["timeouts"] = {"p1": 1.25}
+        for any_ok in (False, True):
+            child = lane("child", 1)
+            child["deps"] = {"child0": [["p", "p1", any_ok]]}
+            src = workload([p, q], [child], cards=1)
+            exact = bench.solve(src, "indexed_des")[0]
+            agg = summary(src)
+            self.assertEqual(agg["projects"]["p"]["eta"], exact["ends"]["p", "p1"])
+            self.assertEqual(agg["projects"]["q"]["eta"], round(exact["ends"]["q", "q1"]))
+            self.assertEqual(agg["projects"]["child"]["eta"], exact["ends"].get(("child", "child0")))
+            self.assertEqual(agg["overflow"], int(not any_ok))
+
+    def test_tail_only_joint_revision(self):
+        q = dict(lane("p", 3, joint="reg", par=1), generation=3)
+        q["deps"]["p0"] = [["a", "a1"]]
+        src = workload([lane("a", 2, par=1), q], cards=1)
+        exact, _ = bench.solve(src, "indexed_des")
+        data, _ = bench.solve(src, near=1)
+        agg = data["plan"]["aggregate"]
+        self.assertEqual(agg["projects"]["p"]["eta"], exact["ends"]["p", "p2"])
+        self.assertEqual(agg["joint"], {"reg": [3, plan_view.protocol.digest(q["jobs"])]})
+        self.assertEqual([ln["project"] for ln in data["plan"]["lanes"]], ["a"])
+        st = dict(data, t=T, todo=[q], waiting=[dict(project="p", joint="reg", name="p0")])
+        for gen, names in ((3, q["jobs"]), (4, q["jobs"]), (3, []), (3, ["other"])):
+            st["todo"] = [dict(q, generation=gen, jobs=names)]
+            selected = plan_view.protocol.project({"a": st, "b": dict(t=T)})["a"]
+            self.assertEqual("aggregate" in selected["plan"], gen == 3 and names == q["jobs"])
+            self.assertEqual(selected["plan"]["lanes"], data["plan"]["lanes"])
+            self.assertEqual(selected["waiting"][0]["name"], "p0")
+
     def test_release_reservation_invalidates_parallel_wait(self):
         v = fc._RoomHost(view((1, 40), (0, 40)))
         v.own[0]["lane"] = "q"
@@ -307,6 +450,15 @@ class HybridTest(SmallTest):
 
 
 class HybridReplayTest(MediumTest):
+    def test_tail_ps_counts_only_finished_waves_across_six_hours(self):
+        src = workload([dict(lane(p, 245, mode="none", par=1), util=75) for p in "pq"], cards=1)
+        exact = bench.solve(src, "indexed_des")[0]
+        agg = summary(src)
+        for p in "pq":
+            self.assertEqual(exact["ends"][p, p + "244"], T + 245 * 90)
+            self.assertEqual(agg["projects"][p], dict(total=245, overflow=0, eta=T + 245 * 90))
+        self.assertEqual(agg["buckets"], [[p, "a", i, n] for p in "pq" for i, n in enumerate((239, 5))])
+
     def test_tail_wall_clock_releases_without_claiming_success(self):
         q = lane("p", 410, par=1)
         q["deps"]["p1"] = [["p", "p0"]]
@@ -575,7 +727,7 @@ class HybridReplayTest(MediumTest):
         totals = full["plan"]["aggregate"]
         self.assertEqual(sum(p["total"] for p in totals["projects"].values()), 4000)
         self.assertEqual(sum(b[-1] for b in totals["buckets"]) + len(full["starts"]), 4000)
-        self.assertEqual(set(totals), {"schema", "step_s", "projects", "buckets", "overflow"})
+        self.assertEqual(set(totals), {"schema", "step_s", "projects", "buckets", "overflow", "joint"})
         self.assertEqual(sum(bench.audit(source, 300, full).values()), 0)
 
     def test_jitter_and_size(self):
@@ -738,7 +890,16 @@ class HybridReplayTest(MediumTest):
                 if groups[-1][0] + groups[-1][1] == 370:
                     groups[-1][1] += 10
 
-        with patch.object(hybrid, "_fold", merge):
+        # 同时模拟错误复用上一波的段首身份，避免真正的试跑门控先挡住故障注入。
+        head = hybrid._head
+        def stale_head(s, h=None):
+            c = head(s, h)
+            if c and 370 <= c["i"] < 380:
+                x = s["L"]["jobs"][369]
+                c.update(r=x, name=x["name"])
+            return c
+
+        with patch.object(hybrid, "_fold", merge), patch.object(hybrid, "_head", stale_head):
             checks = bench.audit(source, bench.WEEK, data, stage=True)
         self.assertEqual(checks["policy"], 10)
 
