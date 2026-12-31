@@ -199,8 +199,8 @@
 <a id="c112"></a>
 ### 112. 依赖链空等唤醒
 
-- **唯一实现（全量）**：`depchain.dep_chain_wakes`（`_host_allows_project`、`_pool_maps`；`overview` 每轮调）
-- **口径**：**依赖链空等唤醒**：上游推演卡在依赖（`stuck_dep`）致下游空等且集群存在项目可用空闲机时，发 `dep_blocked:` 仅唤醒实验会话，建议拆分至共享清单（池或同盘域 `domain`）由空闲机认领。
+- **唯一实现（全量）**：`depchain.dep_chain_wakes`（`_waiting_specs`、`_host_allows_project`、`_migration_entry`、`_matching_candidates`；`overview` 每轮调）
+- **口径**：**依赖链空等唤醒**：掉线、worker 停止、排空、借用截止或对方持续用回导致上游滞留。仅当同一可写共享盘有项目可用、系统一致且[单机容量](pool.md#c219)满足上游规格的主机，才发 `dep_blocked:` 唤醒下游。跨项目省略路径、目标和命令。
 
 <a id="c114"></a>
 ### 114. 超时任务剩余时长兜底估计

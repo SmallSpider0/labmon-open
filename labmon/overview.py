@@ -1814,7 +1814,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     wake = wake + _cycle_wakes(hosts) + crash_wakes(hosts, t)
     all_view_hosts = hosts + eph_hosts                # 临时主机（#213）：只进入快照主机表与时间线 occupancy，不碰 health/renew/borrow/disk/fleet/sched_view/regs
     if lan["ok"]:
-        wake = wake + DC.dep_chain_wakes(hosts, t, scope_hosts=list(hcfg.values()), pool_map=pm)
+        wake = wake + DC.dep_chain_wakes(hosts, t, scope_hosts=list(hcfg.values()), pool_map=pm, regs=regs)
     # 先构造 sched_view，再汇总看板项目与调度项目的并集 ID 单次查库同时取全量 totals 与按主机拆桶 totals_by_host（#1131）
     boards = list((pool_data or {}).get("pools") or [])
     boards.extend(h["shared_board"] for h in hosts if h.get("shared_board"))

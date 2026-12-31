@@ -228,7 +228,7 @@
 | 216 | 排队去重、单池投影、时长与硬件阻塞 | `pool.limit_context` / `collect._joint_limits` / `_no_consumer` / `worker.plan_view.row_key` / `joint_versions` / `_summary_valid`、`plan_view._handoff` / `QueueRows`、`pool.pool_queue_all` / `_visible_count` / `joint_capacity`、`worker.pure.joint_spec` / `wait_state` | [→](concepts/pool.md#c216) |
 | 217 | Linux 看板进程 glibc 内存回收与 64 MiB arena 自诊 | `service.DEFAULT_MALLOC_ARENA_MAX` / `unit_text` / `_unit_has_arena_limit` | [→](concepts/core.md#c217) |
 | 218 | 单容器多卡模型并行运行时与异构混池调度收口 | `worker.pure.effective_excl` / `card_fit_rank` / `host_fit_rank` / `ANTI_FRAG_WAIT_S` / `shared_wait_tier` / `ext_other_vram_mb` / `ext_busy_cards` / `idle_gpu_cards` / `cfs_exempt_lane` / `SHM_MIN_GIB` / `shm_small_warn` | [→](concepts/pool.md#c218) |
-| 219 | 多卡主机与模型并行 GUI 展示 | `collect._enrich_job_gpu`、`common.js:gpuModelSummary` | [→](concepts/pool.md#c219) |
+| 219 | 多卡主机与模型并行 GUI 展示 | `collect._enrich_job_gpu`、`pool.idle_capacity`、`IdleCapacity.match`、`common.js:gpuModelSummary` | [→](concepts/pool.md#c219) |
 | 220 | 升格入池组内 SCM 常驻主机识别与续租/worker 善后链路 | `config._host_fleet_match_kind` / `host_for_fleet_server` / `fleet_server_for_host` / `promoted_fleet_host` / `is_promoted_fleet` / `fleet_host_id` / `is_scm_slot` / `is_fleet_worker_managed` / `is_scm_managed_host` / `host_platform` | [→](concepts/fleet.md#c220) |
 | 221 | 看板时刻、预算与冻结时钟 | `labmon/util.py` | [→](concepts/core.md#c221) |
 | 222 | 目标池自动抢卡状态机、多档位阶梯升级 | `labmon/fleetgrab.py`、`fleetgrab.js` | [→](concepts/fleet.md#c222) |
@@ -249,7 +249,7 @@
 | 237 | 离线测试运行器 | `tests/run.py`、`tests/sizes.py`、`tools/local_slot_pool.py` | [→](concepts/core.md#c237) |
 | 238 | 全站公告、系统横幅、公告推送 | `announcements.change` / `announcements_view` / `cache_sig` / `push_due`；`cli_notice.hint` | [→](concepts/ui.md#c238) |
 | 239 | Colab 物理租约 | `colab_pool/leases.py` / `billing.py` | [→](concepts/colab.md#c239) |
-| 240 | 主机维护 | `hostmaint.py`、`winmaint.py`、`common.js:hostMaintState` | [→](concepts/fleet.md#c240) |
+| 240 | 主机维护 | `hostmaint.py`、`pool.maintaining`、`winmaint.py`、`common.js:hostMaintState` | [→](concepts/fleet.md#c240) |
 | 241 | PR 自动请审与进度监听 | `tools/codex_auto_review.py` 的 `is_review_request` / `is_codex_bot_login` / `parse_codex_review_state` | [→](concepts/core.md#c241) |
 | 242 | 按存储域绑定成员目录与账号代次 | `storage.resolve_member_dirs` | [→](concepts/access.md#c242) |
 | 243 | 多域磁盘与目录树 | `disk.storage_tree`、`users.storage_views`、`api.disk_query_result` | [→](concepts/access.md#c243) |

@@ -244,7 +244,7 @@
 <a id="c92"></a>
 ### 92. `labmon wait` 长轮询
 
-- **唯一实现（全量）**：`cli_contract.HOLD_MAX` / `JOB_BAD_RC`；`waits.wait`（`POST /api/wait`）、`__main__.cmd_wait`；长排队空卡提示 `wait_hint.poll` / `observe` / `_capacities` / `_choose`
+- **唯一实现（全量）**：`cli_contract.HOLD_MAX` / `JOB_BAD_RC`；`waits.wait`（`POST /api/wait`）、`__main__.cmd_wait`；长排队空卡提示 `wait_hint.poll` / `observe` / `_capacities` / `_choose`，共用[单机空卡匹配](pool.md#c219)
 - **口径**：**`labmon wait` 长轮询**：有新告警或目标任务有结果即返回，否则最多挂 `HOLD_MAX` 秒；并发受全局 `SLOTS` 与单账号 `ACCOUNT_SLOTS` 限制（超限回 429）；`rid` 缓存 `RID_KEEP_S` 秒防断线重发重复消费。
 
 <a id="c93"></a>

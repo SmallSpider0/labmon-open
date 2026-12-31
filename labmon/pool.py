@@ -287,13 +287,13 @@ def domain_projects(regs: list[dict] | None, hk: tuple) -> set[str]:
             for q in x.get("queues") or [] if q.get("shared") == DOMAIN and "joint" not in q and q.get("project")}
 
 
-def domain_hosts(project: str, *, scope: dict | None = None, home: str | None = None) -> list[dict]:
+def domain_hosts(project: str, *, scope: dict | None = None, home: str | None = None, hosts: list[dict] | None = None) -> list[dict]:
     """项目 project 在域里能用、会领它的域共享清单的在用主机（#671 B4，与 claim_sources 的域那条同一口径）：可用算力里的自用主机（static_hosts）
     与借给它的主机（borrowed_hosts），去掉独立主机、出站 Agent 主机、组员自动接入的。home 给了只留这块盘上的（会领这块盘上域登记的那几台）。"""
     sc = scope or PJ.compute_scope(project)
-    ids = set(sc.get("static_hosts") or ()) | set(sc.get("borrowed_hosts") or ())
+    ids = set(sc.get("static_hosts", ())) | set(sc.get("borrowed_hosts", ()))
     hk = _dom_key(home) if home else None
-    return [h for h in CF.active_hosts() if str(h["id"]) in ids and CP.host_caps(h).claim
+    return [h for h in (CF.active_hosts() if hosts is None else hosts) if str(h["id"]) in ids and may_claim(h)
             and (hk is None or CF.home_key(h) == hk)]
 
 
@@ -387,25 +387,34 @@ class Submission(NamedTuple):
             raise CF.ConfigError("项目或可用算力已变化，请刷新后重试")
 
 
-def submission_target(project: str, hid: str, pools: str | list[str] | None, who: U.Ident | None, snap: dict | None) -> Submission:
+def _submission_pools(hid: str, who: U.Ident | None, sc: dict, pm: dict) -> list[str]:
+    if hid != POOL and (who is None or who.role == "admin") and WP.pool_id_of(hid) not in pm:
+        raise U.Denied(400, f"找不到算力池 {hid}（hosts.toml 尚未配置 [pools.<id>]）")
+    pools = _submission_group(submission_groups(sc, pm, who), hid)
+    if not pools:
+        raise U.Denied(403, "没有可用的算力池或不在项目可用算力范围内")
+    return pools
+
+
+def submission_target(project: str, hid: str, pools: str | list[str] | None, who: U.Ident | None, snap: dict | None, *,
+                      configured: tuple[list[dict], dict, dict] | None = None) -> Submission:
     """只用于新建与登记。普通域、旧清单管理和配置引用仍沿用原入口。"""
     from . import joint
     if who:
         U.need_project(who, project)
-    hs, pm = CF.active_hosts(), CF.pools()
+    if configured is None:
+        hs, pm = CF.active_hosts(), CF.pools()
+        sc = PJ.compute_scope(project, hosts=hs, pool_map=pm)
+    else:
+        hs, pm, sc = configured
     snap = snapshot() if snap is None else snap
-    sc = PJ.compute_scope(project, hosts=hs, pool_map=pm)
     actor = PJ._scope_actor(project, strict=True)
     pool_entry = hid if pools is None else None
     if hid == POOL and who is None:
         raise U.Denied(403, "自动选池需要登录")
     owner_key = joint._owner_key(project)
     if pools is None:
-        if hid != POOL and (who is None or who.role == "admin") and WP.pool_id_of(hid) not in pm:
-            raise U.Denied(400, f"找不到算力池 {hid}（hosts.toml 尚未配置 [pools.<id>]）")
-        pools = _submission_group(submission_groups(sc, pm, who), hid)
-        if not pools:
-            raise U.Denied(403, "没有可用的算力池或不在项目可用算力范围内")
+        pools = _submission_pools(hid, who, sc, pm)
         if len(pools) == 1:
             pc = pm[pools[0]]
             if not pc.get("active_hosts"):
@@ -525,7 +534,8 @@ def domain_reg_homes(project: str, snap: dict | None = None, root: str | None = 
 
 
 def domain_home(project: str, *, new: bool = False, root: str | None = None, jobs: str | None = None,
-                snap: dict | None = None, scope: dict | None = None, joint: str | list[str] | None = None) -> str:
+                snap: dict | None = None, scope: dict | None = None, joint: str | list[str] | None = None,
+                hosts: list[dict] | None = None) -> str:
     """项目 project 的域在哪块共享盘（唯一实现，#671 B4）。一个项目的域登记只在一块盘上（总控 2026-12-05 定，#699 方向 A）：
     - 看板上已有它的域登记：就是登记所在的那块盘。看、调已有清单（queue ls/par/retry/rm/move/kill、worker rm、页面撤回与搬走）都走它，不看眼下的可用算力；
       新建（new：queue new、worker add、搬进域）也只落在这块盘上，可用算力里已没有这块盘上的主机时报错，先撤掉或搬走旧的；
@@ -545,7 +555,7 @@ def domain_home(project: str, *, new: bool = False, root: str | None = None, job
                              f"{fix}" + (f"；清单 {jobs} 几块盘上都有，动不了" if jobs and not new else ""))
     if have and not new:
         return next(iter(have.values()))
-    homes = {CF.home_key(h): h["worker_home"] for h in domain_hosts(project, scope=scope)}
+    homes = {CF.home_key(h): h["worker_home"] for h in domain_hosts(project, scope=scope, hosts=hosts)}
     if have:
         hk, home = next(iter(have.items()))
         if hk in homes:
@@ -923,6 +933,26 @@ def _host_sched_free_cards(st: dict, fl: dict | None = None) -> list[tuple[bool,
             continue
         cards.append((is_busy, max(0, int(math.floor(avail_f)))))
     return cards
+
+
+def maintaining(host: dict) -> bool:
+    m = host.get("maintenance")
+    return m.get("state") != "idle" if isinstance(m, dict) and m else bool(m)
+
+
+class IdleCapacity(NamedTuple):
+    """同一台主机的空卡数与已知可放显存。无显存门槛的长排队提示只看卡数。"""
+    free: int
+    mb: list[int]
+
+    def match(self, n: int, need: float) -> int:
+        count = sum(v >= need for v in self.mb) if need else self.free
+        return count if count >= n else 0
+
+
+def idle_capacity(st: dict, flags: dict) -> IdleCapacity:
+    mb = [v for busy, v in _host_sched_free_cards(st, flags) if not busy]
+    return IdleCapacity(_free_gpu_count(st, flags), mb)
 
 
 def _card_sched_free_mb(st: dict, fl: dict | None = None) -> int | None:
