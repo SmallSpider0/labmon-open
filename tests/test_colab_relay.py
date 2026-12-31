@@ -91,6 +91,33 @@ def _spawn_until_eof(tc: unittest.TestCase) -> subprocess.Popen:
 
 
 class TestLaunchProbe(MediumTest):
+    def test_cancel_probe_never_starts_agent(self):
+        import io
+        import json
+        from contextlib import redirect_stdout
+        from labmon.colab_vm_guard import RECOVERY_REQUEST
+        job = dict.fromkeys(RECOVERY_REQUEST, "test")
+        job.update(phase="cancel_probe", cancel_probe_id="proof", pool_id="colab:demo")
+
+        def kernel(argv, timeout, source):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                exec(source, {})
+            return 0, out.getvalue(), ""
+
+        with mock.patch("runpy.run_path", return_value={}) as script, mock.patch.object(subprocess, "run") as run, \
+                mock.patch.object(subprocess, "Popen") as launch:
+            self.assertEqual(CR.exec_recovery(kernel, "colab", job)["recovery_cancel_protocol"], 0)
+            run.assert_not_called()
+            script.return_value = {"RECOVERY_CANCEL_PROTOCOL": 1}
+            run.return_value = subprocess.CompletedProcess([], 0, b'{"recovery_cancel_protocol":1}')
+            self.assertEqual(CR.exec_recovery(kernel, "colab", job)["recovery_cancel_protocol"], 1)
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0][-1], "cancel_probe")
+            sent = json.loads(run.call_args.kwargs["input"])
+            self.assertEqual(set(sent), {*RECOVERY_REQUEST, "cancel_probe_id"})
+            launch.assert_not_called()
+
     def test_recovery_uses_only_child_stdin(self):
         import io
         import json

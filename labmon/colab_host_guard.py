@@ -131,9 +131,40 @@ class SleepInhibitor:
 OFFLINE_STOP_S = 3600
 
 
+def same_recovery(local, request):
+    return (local.get("recovery_keep") in (None, False, request.get("attempt_id"))
+            and local.get("attempt_id") in (None, request.get("attempt_id"))
+            and local.get("lease_id") in (None, request.get("lease_id"))
+            and local.get("lease_gen") in (None, request.get("execution_gen"), request.get("reset_gen")))
+
+
+def cancel_stop(local, payload):
+    request = payload.get("cancel_identity")
+    if not isinstance(request, dict) or payload.get("release_kind") != "manual":
+        return False
+    if not all(request.get(k) for k in ("cancel_probe_id", "generation", "execution_gen", "reset_gen")):
+        return False
+    if request.get("vm_launch_op_id") != local.get("launch_op_id"):
+        return False
+    if not same_recovery(local, request):
+        return False
+    return (all(request.get(k) and request[k] == payload.get(k) for k in (
+                "host_id", "instance_id", "session_name", "endpoint", "vm_launch_op_id", "attempt_id", "lease_id", "lease_gen"))
+            and all(local.get(k) == request[k] for k in ("instance_id", "host_id", "endpoint")))
+
+
+def cancel_matches(status, request):
+    return (type(status.get("recovery_cancel_protocol")) is int and status["recovery_cancel_protocol"] == 1
+            and status.get("cancel_identity") == request and status.get("attempt_id") == request["attempt_id"]
+            and status.get("lease_id") == request["lease_id"]
+            and status.get("lease_gen") in (request["execution_gen"], request["reset_gen"]))
+
+
 def stop_lease_matches(local, payload, status, keys):
     """接管锁优先。收编或补登记的会话需要指令带齐整组租约身份。"""
-    if recovery_protected(status):
+    if "cancel_identity" in payload:
+        return cancel_stop(local, payload) and cancel_matches(status, payload["cancel_identity"])
+    if recovery_protected(status) or status.get("cancel_identity"):
         return False
     if local.get("adopted") or not local.get("guard_version"):
         if any(payload.get(k) is None for k in keys):

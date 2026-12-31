@@ -4608,6 +4608,9 @@ class Handler(BaseHTTPRequestHandler):
             unquote(m[1]),
             session_name=_str_field(body, "session_name") or _str_field(body, "session") or None,
             host_id=_str_field(body, "host_id") or None,
+            instance_id=body.get("instance_id"),
+            confirm_recovery_cancel=body.get("confirm_recovery_cancel", False),
+            recovery_generation=body.get("recovery_generation"),
             who=who,
         )
         self.board.overview.wake.set()

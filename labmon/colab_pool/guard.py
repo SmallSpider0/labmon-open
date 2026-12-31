@@ -117,7 +117,7 @@ def guard_fields(raw: Mapping[str, Any], *, lease_meta: bool = False) -> dict[st
             out[key] = raw[key]
     if raw.get("drive_stage") in ("running", "pushing_ckpt", "finalizing", "pushing_out", "confirmed", "rescuing", "expired"):
         out["drive_stage"] = raw["drive_stage"]
-    for key in ("guard_version", "sync_protocol", "recovery_protocol", "isolation_protocol", "sync_fail_count", "rescue_rem_s", "rescue_hard_rem_s"):
+    for key in ("guard_version", "sync_protocol", "recovery_protocol", "recovery_cancel_protocol", "isolation_protocol", "sync_fail_count", "rescue_rem_s", "rescue_hard_rem_s"):
         val = raw.get(key)
         if type(val) is int and val >= 0:
             out[key] = val
@@ -332,7 +332,7 @@ def refresh_idle_agent(card, now):
 def _offline_idle(card, session, occupied, now):
     """换代须同时核实原会话空闲、没有库内占用且没有其他实例接管宿主。"""
     from .. import ephemeral
-    from .recovery import RECOVERY_TTL
+    from ..colab_vm_guard import RECOVERY_TTL
     hid, iid = card.get("host_id"), card.get("instance_id")
     if not hid or not iid or hid in occupied or iid in occupied or card.get("recovery") or card.get("missing_count"):
         return False
@@ -562,8 +562,69 @@ def reset_requests_release(card):
     return bool(card.get("reset_release")) and stop_kind(card) == "manual"
 
 
-def release_permit(card, grab, now, *, idle_s=None, manual=False):
+def _recovery_owned(name, card, grab, pid):
+    from .model import valid_endpoint, pending_manual_stop
+    if any(op.get("op") == "stop" and (not card.get("cancel_release") or op.get("op_id") != card.get("stop_op_id"))
+           and op.get("payload", {}).get("session_name") == name
+           for op in grab.get("pending_outbox", ())):
+        return False
+    return (is_pool_owned_session(name, grab, pool_id=pid) and valid_endpoint(card.get("endpoint"))
+            and not pending_manual_stop(grab, name, card.get("endpoint")))
+
+
+def _remote_matches(card, remote, p):
+    return (remote.get("endpoint") == card["endpoint"]
+            and str(remote.get("status", "")).upper() in LIVE_SESSION_STATUSES
+            and all(not remote.get(k) or remote[k] == card.get(k) for k in ("host_id", "instance_id", "origin_op_id"))
+            and remote.get("attempt_id") in (None, p["attempt_id"])
+            and remote.get("lease_id") in (None, p["lease_id"])
+            and remote.get("vm_launch_op_id") in (None, p["vm_launch_op_id"])
+            and remote.get("lease_gen") in (None, p["execution_gen"], p["reset_gen"]))
+
+
+def _fresh_session(pid, grab, card, p, status):
+    from . import model
+    from .. import lease
+    if not lease.primary() or grab.get("lease_frozen") or grab.get("lease_owner") != lease.ident():
+        return False
+    if status.get("inflight_ops") or model.session_changes_blocked(status, grab, pid):
+        return False
+    live = model.reconciled_sessions(status, grab["warm_cards"])
+    if not live or not _remote_matches(card, live.get(p["session_name"], {}), p):
+        return False
+    # 探测前可能仍显示原进程忙。手动确认和领取须另见供给端空闲采样。
+    remote = live[p["session_name"]]
+    if p["phase"] == "cancel_verified" and (remote.get("local_busy") or remote.get("guard_state") not in (None, "", "idle")):
+        return False
+    return (_recovery_owned(p["session_name"], card, grab, pid)
+            and model._is_sample_after_provider_baseline(p["provider_baseline"], **model._norm_provider_baseline(status)))
+
+
+def cancel_environment(pid, grab, card, progress, now, status):
+    from .. import ephemeral
+    if not _fresh_session(pid, grab, card, progress, status):
+        return "provider_unverified"
+    if not ephemeral.recovery_available(pid, dict(progress, recovery_op_id=None), now):
+        return "channel_busy"
+    return None
+
+
+def verified_cancel(conn, pid, grab, card, now, status, *, releasing=False):
+    from . import recovery
+    return recovery.cancel_release_ready(conn, pid, grab, card, now, status, environment=cancel_environment, releasing=releasing)
+
+
+def release_permit(card, grab, now, *, idle_s=None, manual=False, recovery_generation=None):
     """登记、重派、投递共用。交付和身份是前提，旧排空标志与文案均不授权。"""
+    if recovery_generation is not None:
+        projected = card_lifecycle.cancel_projection(card, recovery_generation, now)
+        if not manual or not projected or grab.get("lease_frozen"):
+            return None
+        return release_permit(projected, grab, now, manual=True)
+    return _ordinary_permit(card, grab, now, idle_s, manual)
+
+
+def _ordinary_permit(card, grab, now, idle_s, manual):
     if any((card_lifecycle.recovery_protected(card), card_lifecycle.pending_cancel(card))):
         return None
     if (card.get("rescue_owner") or card.get("shared_slot") or card.get("identity_conflict") or stop_kind(card) == "delivery_expired"
@@ -571,6 +632,10 @@ def release_permit(card, grab, now, *, idle_s=None, manual=False):
         return None
     if manual or stop_kind(card) == "manual":
         return "manual"
+    return _automatic_permit(card, grab, now, idle_s)
+
+
+def _automatic_permit(card, grab, now, idle_s):
     if grab.get("lease_frozen") or card.get("missing_count"):
         return None
     if card.get("orphan"):
@@ -579,6 +644,10 @@ def release_permit(card, grab, now, *, idle_s=None, manual=False):
         return "orphan"
     if card.get("slot_states") or card.get("attempt_id") or card.get("pending_job"):
         return None
+    return _idle_permit(card, now, idle_s)
+
+
+def _idle_permit(card, now, idle_s):
     # 只有物理终点可提前结束保卡。排空和收尾缓冲均由调度端处理。
     end = _card_end(card)
     if end is not None and now >= end:

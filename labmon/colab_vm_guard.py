@@ -22,6 +22,9 @@ from .colab_vm_isolation import (
 VERSION = 1
 PUBLIC_PROTOCOL = 1
 RECOVERY_PROTOCOL = 1
+RECOVERY_CANCEL_PROTOCOL = 1
+RECOVERY_TTL = 180
+PROOF_TTL = 90
 RECOVERY_KEYS = (*DRIVE_KEYS, "host_id", "session_name", "endpoint", "project", "submitted_by", "execution_gen", "reset_gen")
 RECOVERY_REQUEST = (*RECOVERY_KEYS, "recovery_op_id", "generation")
 
@@ -294,7 +297,7 @@ def control_age(state, now):
     return max(0, now - max(state["board_seen"], state.get("control_seen", 0)))
 
 
-def claim_release(root, expected, *, now_mono, inspect=inspect_attempt, immediate=False, offline_s=None):
+def claim_release(root, expected, *, now_mono, inspect=inspect_attempt, immediate=False, offline_s=None, cancel_identity=None):
     """与启动受理共用文件锁。先占释放权，再做网络请求。"""
     with locked(root):
         state = read_guard_state(root)
@@ -302,27 +305,33 @@ def claim_release(root, expected, *, now_mono, inspect=inspect_attempt, immediat
             return False
         if offline_s is not None and control_age(state, now_mono) < offline_s:
             return False
-        ready = immediate and not state.get("rescue_owner") and not recovery_protected(state)
-        changed = False
-        for slot in guard_slots(state):
-            before = dict(slot, stop_groups=list(slot.get("stop_groups", []))) if "stop_groups" in slot else slot.copy()
-            try:
-                evidence = inspect(slot)
-            except (OSError, ValueError):
-                evidence = ("unknown", "unknown")
-            ready &= decide_release(slot, evidence, now_mono=now_mono, immediate=immediate)
-            changed |= slot != before
-        if ready and state.get("slot_states") and inspect is inspect_attempt:
-            # 逐槽判定只覆盖已知任务，抢占整机释放权前再检查无法归属的进程与等待项。
-            reader = _reader(state)
-            ready = _vm_compute_state(state, reader, reader._read_status_local()) == "ended"
-        if ready:
-            state.update(release_claimed=True, guard_state="releasing")
-            if immediate:
-                state["provider_claim_until"] = now_mono + 60
-        if changed or ready:
-            publish_guard_state(root, state)
-        return bool(state.get("release_claimed"))
+        if cancel_identity is not None:
+            return immediate and offline_s is None and _claim_cancel(root, state, expected, cancel_identity, now_mono)
+        return _claim_ordinary(root, state, now_mono, inspect, immediate)
+
+
+def _claim_ordinary(root, state, now_mono, inspect, immediate):
+    ready = immediate and not state.get("rescue_owner") and not recovery_protected(state)
+    changed = False
+    for slot in guard_slots(state):
+        before = dict(slot, stop_groups=list(slot.get("stop_groups", []))) if "stop_groups" in slot else slot.copy()
+        try:
+            evidence = inspect(slot)
+        except (OSError, ValueError):
+            evidence = ("unknown", "unknown")
+        ready &= decide_release(slot, evidence, now_mono=now_mono, immediate=immediate)
+        changed |= slot != before
+    if ready and state.get("slot_states") and inspect is inspect_attempt:
+        # 逐槽判定只覆盖已知任务，抢占整机释放权前再检查无法归属的进程与等待项。
+        reader = _reader(state)
+        ready = _vm_compute_state(state, reader, reader._read_status_local()) == "ended"
+    if ready:
+        state.update(release_claimed=True, guard_state="releasing")
+        if immediate:
+            state["provider_claim_until"] = now_mono + 60
+    if changed or ready:
+        publish_guard_state(root, state)
+    return bool(state.get("release_claimed"))
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -733,6 +742,9 @@ def guarded_class(base, root):
                         publish_guard_state(root, vm)
                         return ack
                     if op == "pool_lease_start":
+                        vm.pop("cancelled_recovery", None)
+                        vm.pop("cancel_identity", None)
+                        vm.pop("cancel_verified_mono", None)
                         vm.pop("recovery_keep", None)
                         vm.pop("recovery", None)
                         bind = _append_slot if p.get("append_slot") else _bind
@@ -861,6 +873,7 @@ def guarded_class(base, root):
             with self._lease_cv, locked(root):
                 meta = super()._build_ephemeral_meta()
                 pl = meta["pool_lease"]
+                pl["recovery_cancel_protocol"] = RECOVERY_CANCEL_PROTOCOL
                 pl["recovery_protocol"] = RECOVERY_PROTOCOL
                 vm = read_guard_state(root)
                 changed = False
@@ -1061,12 +1074,72 @@ def _self_starttime():
     return int(Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19])
 
 
+def _cancel_binding(state, request):
+    previous = state.get("recovery")
+    binding = [request["recovery_op_id"], request["generation"]]
+    if previous and (previous[0] != binding[0] or previous[1] > binding[1]):
+        raise ValueError("原恢复身份已变化")
+    if not request.get("cancel_probe_id") or type(binding[1]) is not int:
+        raise ValueError("缺少取消核验身份")
+    return binding
+
+
+def _cancel_evidence(root, state, request):
+    _check_previous_agent(state)
+    _verify_recovery_workspace(root, dict(state, lease_gen=request["reset_gen"]))
+    held = state.get("drive_stage") == "expired" or any(state.get(k) for k in (
+        "rescue_owner", "isolated_gen", "isolation_gen", "sync_revoked", "result_held", "sync_failed", "delivery_expired"))
+    proof = _recovery_evidence(root, state, request)
+    return dict(proof, recovery_cancel_protocol=RECOVERY_CANCEL_PROTOCOL, agent_absent=True,
+                cancel_probe_id=request["cancel_probe_id"], sync_mode=state.get("sync_mode"), result_held=held)
+
+
+def cancel_probe(root, request):
+    """先封住原操作的迟到接管。探测失败仍保卡，不启动进程或清理目录。"""
+    with locked(root):
+        state = read_guard_state(root)
+        if not _live_guard(root, state) or not _recovery_matches(state, request):
+            raise ValueError("无法确认原看门狗")
+        binding = _cancel_binding(state, request)
+        state.update(cancelled_recovery=binding, recovery=binding, recovery_keep=True)
+        state.pop("cancel_identity", None)
+        publish_guard_state(root, state)
+        proof = _cancel_evidence(root, state, request)
+        state["cancel_verified_mono"] = time.monotonic()
+        state["cancel_identity"] = {k: request[k] for k in (*RECOVERY_KEYS, "generation", "cancel_probe_id")}
+        publish_guard_state(root, state)
+        return proof
+
+
+def _claim_cancel(root, state, expected, request, now):
+    if not request or request != state.get("cancel_identity") or identity(state) != expected:
+        return False
+    if not 0 <= now - state.get("cancel_verified_mono", -PROOF_TTL) < PROOF_TTL:
+        return False
+    binding = state.get("cancelled_recovery")
+    if not binding or binding != state.get("recovery") or binding[1] != request["generation"]:
+        return False
+    if not _live_guard(root, state) or not _recovery_matches(state, request):
+        return False
+    proof = _cancel_evidence(root, state, dict(request, recovery_op_id=binding[0]))
+    required = "not_required" if state.get("sync_mode") == "off" else "confirmed"
+    if proof["result_held"] or proof["result_state"] != required or state.get("sync_mode") not in ("auto", "off", "legacy"):
+        return False
+    state.pop("recovery")
+    state.pop("recovery_keep")
+    state.update(release_claimed=True, guard_state="releasing", provider_claim_until=now + 60)
+    publish_guard_state(root, state)
+    return True
+
+
 def _claim_recovery(root, request, *, start):
     """探测与接管分别在原锁下核验。未提交清理前不以任何形式运行旧清单。"""
     with locked(root):
         state = read_guard_state(root)
         if not _live_guard(root, state) or not _recovery_matches(state, request):
             raise ValueError("无法确认原看门狗")
+        if state.get("cancelled_recovery"):
+            raise ValueError("原恢复已永久取消")
         _check_previous_agent(state)
         binding = [request["recovery_op_id"], request["generation"]]
         previous = state.get("recovery")
@@ -1185,6 +1258,9 @@ def main():
     sys.path.insert(0, state["worker_home"])
     os.environ.pop("TBE_RUNTIME_ADDR", None)
     import labmon_agent as agent
+    if sys.argv[1] == "cancel_probe":
+        print(json.dumps(cancel_probe(root, json.load(sys.stdin))))
+        return 0
     if sys.argv[1] == "probe":
         print(json.dumps(_claim_recovery(root, json.load(sys.stdin), start=False)))
         return 0

@@ -1434,7 +1434,27 @@ function colabJobKey(act, pid, project, jobs, job, aid = "") {
 }
 
 /**
- * 空闲热卡（warm_idle）「立即释卡」唯一操作规格（popMenu「更多 ▾」菜单项与 subPops 原地 popConfirm 共用）。
+ * 取消保卡重接阻塞短码到本地化说明的唯一映射。
+ * @param {any} rec
+ */
+function colabRecoveryCancelReason(rec) {
+  const code = String(rec?.blocked_by || "");
+  if (code === "awaiting_probe") return t("colab.rec_blk_awaiting_probe");
+  if (code === "result_unconfirmed") return t("colab.rec_blk_result_unconfirmed");
+  if (code === "provider_upgrade") return t("colab.rec_blk_provider_upgrade");
+  if (code === "vm_upgrade") return t("colab.rec_blk_vm_upgrade");
+  if (code === "provider_unverified") return t("colab.rec_blk_provider_unverified");
+  if (code === "identity_conflict") return t("colab.rec_blk_identity_conflict");
+  if (code === "channel_busy") return t("colab.rec_blk_channel_busy");
+  if (code === "occupied") return t("colab.rec_blk_occupied");
+  if (code === "unverified") return t("colab.rec_blk_unverified");
+  if (code === "timeout") return t("colab.rec_blk_timeout");
+  if (code === "stale") return t("colab.rec_blk_stale");
+  return String(rec?.blocked_reason || "");
+}
+
+/**
+ * 空闲热卡（warm_idle）或已核实取消重接卡「立即释卡」唯一操作规格（popMenu「更多 ▾」菜单项与 subPops 原地 popConfirm 共用）。
  * @param {any} p
  * @param {any} wc
  * @param {string} hid
@@ -1446,19 +1466,31 @@ function colabWarmReleaseSpec(p, wc, hid, label) {
   const safeHid = String(hid || wc.host_id || "").trim();
   const keyId = sname || safeHid;
   if (!keyId) return null;
-  const resultRisk = wc.actions.release.result_risk;
+  const relAct = wc.actions.release;
+  const cancelRec = !!relAct.confirm_recovery_cancel;
+  const recGen = cancelRec && typeof relAct.recovery_generation === "number" && Number.isFinite(relAct.recovery_generation)
+    ? relAct.recovery_generation : null;
+  const iid = String(wc.instance_id || "").trim();
+  const resultRisk = !cancelRec && !!relAct.result_risk;
   const popKey = JSON.stringify(["release-warm", p.pool_id, keyId]);
-  const attrs = `data-cp-act="release-warm" data-cpid="${esc(p.pool_id)}" data-sname="${esc(sname)}" data-hid="${esc(safeHid)}"`;
-  const title = t("colab.warm_rel_title");
-  const impact = resultRisk
-    ? t("colab.warm_rel_impact_risk", {name: sname || label || keyId})
-    : t("colab.warm_rel_impact", {name: sname || label || keyId});
+  const attrs = `data-cp-act="release-warm" data-cpid="${esc(p.pool_id)}" data-sname="${esc(sname)}" data-hid="${esc(safeHid)}"`
+    + (iid ? ` data-iid="${esc(iid)}"` : "")
+    + (cancelRec ? ` data-rec-cancel="1"${recGen !== null ? ` data-rec-gen="${esc(String(recGen))}"` : ""}` : "");
+  const title = cancelRec ? t("colab.warm_rel_cancel_title") : t("colab.warm_rel_title");
+  const impact = cancelRec
+    ? t("colab.warm_rel_cancel_impact", {name: sname || label || keyId})
+    : (resultRisk
+      ? t("colab.warm_rel_impact_risk", {name: sname || label || keyId})
+      : t("colab.warm_rel_impact", {name: sname || label || keyId}));
+  const sub = cancelRec
+    ? t("colab.warm_rel_cancel_sub")
+    : (resultRisk ? t("colab.warm_rel_sub_risk") : t("colab.warm_rel_sub"));
   return {
     keyId,
     popKey,
     menuItem: {
       label: title,
-      sub: resultRisk ? t("colab.warm_rel_sub_risk") : t("colab.warm_rel_sub"),
+      sub,
       ico: "power",
       danger: true,
       attrs,
@@ -2846,6 +2878,8 @@ function colabRacksSec(p, liveEntries, now) {
       : "";
     const reuseBadge = shared ? `<span class="badge b-acc tag-sm num">${esc(t("colab.rack_parallel", {n: wc.slots.length}))}</span>` : reuseN > 1 ? `<span class="badge b-ok tag-sm num">${esc(t("colab.rack_reused", {n: reuseN}))}</span>` : "";
     const dStage = p.is_owner && typeof colabDriveStageMeta === "function" ? colabDriveStageMeta(wc?.drive_stage) : null;
+    const rec = wc?.recovery || null;
+    const isRecCancel = !!(rec && (rec.phase === "cancel_pending" || rec.phase === "cancel_verified"));
     const isDriveExpired = !!(wc?.delivery_unconfirmed || (p.is_owner && wc?.drive_stage === "expired"));
     const isRescuing = !!(!isDriveExpired && (wc?.rescuing || (p.is_owner && (wc?.guard_state === "rescuing" || wc?.rescue_until != null || wc?.drive_stage === "rescuing"))));
     const isResetting = !!(!isDriveExpired && !isRescuing && wc?.state === "resetting");
@@ -2879,6 +2913,8 @@ function colabRacksSec(p, liveEntries, now) {
       ? `<span class="badge b-warn tag-sm">${esc(t("colab.rack_slot_starting"))}</span>`
       : wc?.state === "start_pending"
       ? `<span class="badge b-warn tag-sm">${esc(t("colab.rack_st_accepting"))}</span>`
+      : isRecCancel
+      ? `<span class="badge b-warn tag-sm">${esc(t("colab.rack_rec_cancel_badge"))}</span>`
       : wc?.state === "reconcile_hold"
       ? `<span class="badge b-warn tag-sm">${esc(t("colab.supply_reconciling_badge"))}</span>`
       : wc?.state === "resetting"
@@ -2977,7 +3013,8 @@ function colabRacksSec(p, liveEntries, now) {
       const muted = isResetting || wc.state === "draining_release";
       const key = isDriveExpired ? "rack_expired_lbl" : isRescuing ? "rack_rescuing_btn"
         : isResetting ? "rack_st_resetting" : muted ? "rack_st_draining" : "rack_release";
-      relBtn = `<button type="button" class="btn mini-btn${muted && !isDriveExpired && !isRescuing ? "" : " dz"}" disabled ${tip(wc.actions.release.reason)}>${esc(t("colab." + key))}</button>`;
+      const relTip = (isRecCancel && rec?.blocked_by ? colabRecoveryCancelReason(rec) : "") || wc.actions.release.reason;
+      relBtn = `<button type="button" class="btn mini-btn${muted && !isDriveExpired && !isRescuing ? "" : " dz"}" disabled ${tip(relTip)}>${esc(t("colab." + key))}</button>`;
     } else if (!isManaged && p.actions && !colabIsObserver(p) && h && !h.colab_pool && !isReadonlyHost(h) && D.hosts?.includes(h)) {
       relBtn = ephStopPop(h, "colab", t("colab.rack_release"));
     }
@@ -3023,6 +3060,15 @@ function colabRacksSec(p, liveEntries, now) {
       } else if (isResetting) {
         guardParts.push(`<span class="colab-guard-item is-warn">${esc(t("colab.rack_resetting_tip"))}</span>`);
       }
+      if (isRecCancel && !isDriveExpired && !isRescuing) {
+        const ready = rec.phase === "cancel_verified" && !rec.blocked_by;
+        const recMsg = ready ? t("colab.rack_rec_cancel_ready") : t("colab.rack_rec_cancel_wait");
+        guardParts.push(`<span class="colab-guard-item is-warn">${esc(recMsg)}</span>`);
+        if (rec.blocked_by && rec.blocked_by !== "awaiting_probe") {
+          const blkTxt = colabRecoveryCancelReason(rec);
+          if (blkTxt && blkTxt !== recMsg) guardParts.push(`<span class="colab-guard-item is-warn">${esc(blkTxt)}</span>`);
+        }
+      }
     }
     if (!wcIdle && !shared) {
       const maxCu = typeof wc?.max_cu === "number" && Number.isFinite(wc.max_cu) && wc.max_cu > 0 ? wc.max_cu : null;
@@ -3043,7 +3089,7 @@ function colabRacksSec(p, liveEntries, now) {
         const remMin = Math.max(0, Math.round(tmMin - elMin));
         guardParts.push(`<span class="colab-guard-item${tmRatio >= 0.85 ? " is-warn" : ""}" ${tip(t("colab.rack_tm_tip", {el: elMin, max: Math.round(tmMin), rem: remMin}))}>${t("colab.rack_tm_lbl", {el: `<b>${elMin}`, max: `${Math.round(tmMin)}</b>`})}</span>`);
       }
-    } else if (!wc?.cancel_message && !wc?.result_retained && !wc?.draining && wc?.idle_since && (wc?.idle_release_s ?? p.idle_release_s) != null) {
+    } else if (!isRecCancel && !wc?.cancel_message && !wc?.result_retained && !wc?.draining && wc?.idle_since && (wc?.idle_release_s ?? p.idle_release_s) != null) {
       const limS = Number(wc.idle_release_s ?? p.idle_release_s);
       const idleS = Math.max(0, Math.round(now - Number(wc.idle_since)));
       if (limS > 0) {
@@ -8624,7 +8670,15 @@ async function colabPoolAct(act, d = {}) {
       if (!colabAllowed(matchWc, "release") || !matchWc.actions.release.confirm) return;
       if (!colabConfirmed(JSON.stringify(["release-warm", pid, keyId]), d.cpYes)) return;
       render(false);
-      const j = await colabPost(colabPoolApi(pid, "/cards/release"), {session_name: d.sname || undefined, host_id: d.hid || undefined}, t("colab.act_rel_warm"));
+      /** @type {Record<string, any>} */
+      const relBody = {session_name: d.sname || undefined, host_id: d.hid || undefined};
+      if (matchWc.actions.release.confirm_recovery_cancel || d.recCancel === "1") {
+        relBody.instance_id = d.iid || matchWc.instance_id || undefined;
+        relBody.confirm_recovery_cancel = true;
+        const rawGen = d.recGen !== undefined && d.recGen !== "" ? Number(d.recGen) : matchWc.actions.release.recovery_generation;
+        if (typeof rawGen === "number" && Number.isFinite(rawGen)) relBody.recovery_generation = rawGen;
+      }
+      const j = await colabPost(colabPoolApi(pid, "/cards/release"), relBody, t("colab.act_rel_warm"));
       cmsg(j.result_held
         ? t("colab.msg_rel_held")
         : (j.already_releasing ? t("colab.msg_rel_already") : t("colab.msg_rel_sent", {id: j.session_name || keyId})));

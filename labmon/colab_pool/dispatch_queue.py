@@ -52,6 +52,13 @@ def claim(pid, host_id):
 def cancel_deadlines(grab, now):
     """只为尚未跨过的诊断阈值设闹钟。重投随心跳，过期不反复返回当前时刻。"""
     for card in grab["warm_cards"].values():
+        recovery = card.get("recovery") or card.get("cancel_release") or {}
+        if "cancelled_at" in recovery:
+            for sec, _ in CANCEL_PHASES:
+                if recovery["cancelled_at"] + sec > now:
+                    yield recovery["cancelled_at"] + sec
+            if recovery.get("retry_at", 0) > now:
+                yield recovery["retry_at"]
         progress = card.get("cancel_progress")
         if not progress:
             continue

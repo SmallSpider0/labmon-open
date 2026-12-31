@@ -4480,6 +4480,30 @@ class UnnamedSessionsTest(MediumTest):
         status = dict(payload, vm_launch_op_id="physical", compute_state="ended", result_state="confirmed")
         return dict(op_id="release", op="stop", payload=dict(payload, release_kind="manual")), status
 
+    def test_cancel_claim_requires_vm_confirmation(self):
+        stop, status = self._guarded_stop()
+        d = self.daemon
+        d.reconciled = True
+        self.live.append(("personal", "other"))
+        local = dict(launch_op_id="physical", instance_id="instance", host_id="host", guard_version=1, recovery_keep="last")
+        d.state.note_managed_session(self.name, local)
+        request = dict(status, generation=2, cancel_probe_id="check", execution_gen=6, reset_gen=7)
+        stop["payload"].update(vm_launch_op_id="physical", cancel_identity=request)
+        status.update(cancel_identity=request, recovery_cancel_protocol=1, recovery_keep=True, lease_gen=6)
+        for bad in (dict(recovery_cancel_protocol=0), dict(cancel_identity={}), dict(lease_gen=8)):
+            with mock.patch.object(d, "_vm_status", return_value=dict(status, **bad)):
+                self.assertEqual(d._verified_stop(self.name, stop["payload"])["error_kind"], "stop_lease")
+        with mock.patch.object(d, "_vm_status", side_effect=[status, dict(status, release_claimed=True)]) as remote:
+            self.assertFalse(d._verified_stop(self.name, stop["payload"])["ok"])
+            self.assertEqual(remote.call_args.kwargs["cancel_identity"], request)
+        self.assertFalse(self.calls)
+        self.assertTrue(d.state.managed_sessions()[self.name]["recovery_keep"])
+        claimed = dict(status, recovery_keep=False, release_claimed=True)
+        with mock.patch.object(d, "_vm_status", side_effect=[status, claimed]):
+            self.assertTrue(d._verified_stop(self.name, stop["payload"])["confirmed"])
+        self.assertFalse(d.state.managed_sessions()[self.name]["recovery_keep"])
+        self.assertEqual([call[1] for call in self.calls], ["stop"])
+
     def test_recovery_checks_endpoint_and_blocks_stop_after_restart(self):
         stop, status = self._guarded_stop()
         self.daemon.reconciled = True

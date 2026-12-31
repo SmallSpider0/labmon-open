@@ -4,10 +4,9 @@ from __future__ import annotations
 import json
 import secrets
 
-from ..colab_vm_guard import RECOVERY_KEYS, RECOVERY_PROTOCOL
-from . import card_lifecycle
-
-RECOVERY_TTL = 180
+from ..colab_vm_guard import RECOVERY_KEYS, RECOVERY_PROTOCOL, RECOVERY_TTL, RECOVERY_CANCEL_PROTOCOL
+from . import card_lifecycle, dispatch_queue
+from .card_lifecycle import cancelled, PROOF_TTL, original_identity, supports_cancel
 
 
 def negotiated(peer):
@@ -61,7 +60,7 @@ def _identity(card):
 
 
 def begin(card, now):
-    if card.get("recovery"):
+    if card.get("recovery") or card.get("cancel_release"):
         return False
     card["recovery"] = dict(_identity(card), recovery_op_id=secrets.token_hex(16), phase="probe_pending",
                             generation=1, requested_at=now, retry_at=now, retry_count=0)
@@ -82,7 +81,69 @@ def _probe_ready(proof, *, absent=True):
             and proof.get("terminal") is True and proof.get("single_slot") is True)
 
 
+def _cancel(card, now, baseline):
+    p = card["recovery"]
+    if cancelled(p):
+        return False
+    phase = p["phase"]
+    sent = p.pop("sent_at", None)
+    until = now
+    if sent is not None and phase != "probe_verified":
+        ttl = PROOF_TTL if phase == "probe_pending" else RECOVERY_TTL
+        until = max(now, sent + ttl, p["retry_at"])
+    p.update(cancel_from=phase, phase="cancel_pending", cancelled_at=now, cancel_reason="member_revoked",
+             cancel_after=until, generation=p["generation"] + 1, cancel_generation=p["generation"] + 1, provider_baseline=baseline, warned=False,
+             retry_count=0, retry_at=max(until, now + dispatch_queue.CANCEL_PHASES[0][0]), diagnostic="waiting")
+    for key in ("verified_at", "last_error_code"):
+        p.pop(key, None)
+    if not original_identity(card, p):
+        p["last_error_code"] = "identity_conflict"
+    return True
+
+
+def cancel_for_member(grab, target_lower, now, baseline):
+    revoked = []
+    for card in grab["warm_cards"].values():
+        p = card.get("recovery") or {}
+        if str(p.get("submitted_by") or "").lower() == target_lower and _cancel(card, now, baseline):
+            revoked.append(p)
+    return revoked
+
+
+def inspect_cancel_in_tx(conn, pid, grab, card, now, events, *, revoked_baseline=None):
+    """旧池仅在正式成员确已缺失时补登记。超时只影响诊断和下一次核验。"""
+    p = card.get("recovery") or card.get("cancel_release")
+    if not p:
+        return False
+    before = p.copy()
+    if not cancelled(p):
+        if revoked_baseline is None:
+            return False
+        _cancel(card, now, revoked_baseline)
+    if p["phase"] == "cancel_verified" and not card_lifecycle.fresh_cancel(p, now):
+        _retry_cancel(p, now, "stale", immediate=True)
+    for seconds, phase in dispatch_queue.CANCEL_PHASES:
+        if now >= p["cancelled_at"] + seconds:
+            p["diagnostic"] = phase
+    if p.get("diagnostic") == "attention" and not p["warned"] and p["phase"] == "cancel_pending":
+        p["warned"] = True
+        events.append(dict(kind="grab", host=pid, msg="取消保卡重接已超过 10 分钟，原实例仍在计费"))
+    return before != p
+
+
+def _retry_cancel(p, now, code, *, immediate=False):
+    count = p["retry_count"] + 1
+    delay = 0 if immediate else min(300, 5 * 2 ** min(count, 6))
+    if not p.get("release_confirmed"):
+        p["generation"] += 1
+    p.update(phase="cancel_pending", retry_count=count, last_error_code=code, retry_at=now + delay)
+    for key in ("sent_at", "release_verified_at", "cancel_probe_id", "verified_generation"):
+        p.pop(key, None)
+
+
 def _retry(progress, now, code):
+    if cancelled(progress):
+        return
     count = progress["retry_count"] + 1
     progress.update(phase="probe_pending", generation=progress["generation"]+1, retry_count=count,
                     last_error_code=code, retry_at=now + min(300, 5 * 2**min(count, 6)))
@@ -100,6 +161,8 @@ def _accept_probe(card, progress, receipt, now):
 
 def _advance(card, pid, progress, exchange, now):
     request = _request(progress)
+    if cancelled(progress):
+        return False
     if progress["phase"] == "probe_pending" and "sent_at" in progress and now < progress["retry_at"]:
         for receipt in exchange.receipts:
             if _match(receipt, request):
@@ -121,22 +184,148 @@ def _assign(pid, progress, request, card, now, exchange):
         if k in card:
             job[k] = card[k]
     if progress["phase"] == "probe_verified":
-        if now - progress["verified_at"] > 90:
+        if now - progress["verified_at"] > PROOF_TTL:
             _retry(progress, now, "stale")
             return True
         job.update(phase="agent_pending", **exchange.issue(pid, request, now))
         progress["phase"] = "agent_pending"
-    progress.update(sent_at=now, retry_at=now + (RECOVERY_TTL if "recovery_token" in job else 90))
+    progress.update(sent_at=now, retry_at=now + (RECOVERY_TTL if "recovery_token" in job else PROOF_TTL))
     exchange.jobs.append(job)
     return True
 
 
+def _exclusive_attempt(conn, pid, card, p):
+    if not original_identity(card, p) or not _same_attempt(conn, pid, p):
+        return False
+    return not conn.execute("""
+        SELECT 1 FROM colab_leases WHERE (host_id=? OR instance_id=?) AND state IN ('active','releasing')
+        AND lease_id!=? UNION ALL
+        SELECT 1 FROM colab_attempts WHERE instance_id=? AND status IN ('running','stopping') AND attempt_id!=?
+        """, (p["host_id"], p["instance_id"], p["lease_id"], p["instance_id"], p["attempt_id"])).fetchone()
+
+
+def _delivery_allowed(conn, card, p, now):
+    if any(card.get(k) for k in ("rescue_owner", "isolated_gen", "isolation_gen", "sync_revoked", "sync_failed", "result_held")):
+        return False
+    if card_lifecycle.slot_result_release_decision(card, now=now) != "allow" or card.get("drive_stage") == "expired":
+        return False
+    row = conn.execute("SELECT meta_json FROM colab_attempts WHERE attempt_id=?", (p["attempt_id"],)).fetchone()
+    meta = json.loads(row[0])
+    mode = (meta.get("drive_plan") or {}).get("mode")
+    if not mode or mode != p.get("vm_mode") or card.get("sync_mode", mode) != mode:
+        return False
+    return _matching_delivery(mode, card, p, meta)
+
+
+def _matching_delivery(mode, card, p, meta):
+    if mode == "off":
+        return p.get("vm_result") == "not_required" and card.get("result_state") == "not_required"
+    if p.get("vm_result") != "confirmed":
+        return False
+    if mode == "auto":
+        if card.get("attempt_id"):
+            return bool(card.get("drive_verified") and card.get("result_state") == "confirmed")
+        result = meta.get("drive_result") or {}
+        return result.get("state") == "confirmed" and bool(result.get("folder_id") and result.get("verified_at"))
+    return mode == "legacy" and card.get("result_state") == "confirmed"
+
+
+def _cancel_block(conn, pid, grab, card, p, now, status, environment):
+    if not supports_cancel(status):
+        return "provider_upgrade"
+    if not _exclusive_attempt(conn, pid, card, p):
+        return "identity_conflict"
+    blocked = environment(pid, grab, card, p, now, status)
+    if blocked:
+        return blocked
+    if any(card.get(k) for k in ("pending_job", "active_attempt_ids", "active_slots", "slot_states", "cancel_prepare", "append_cancel",
+                                 "stop_requested", "manual_stop", "reset_release", "token_revoked", "revoked",
+                                 "shared_slot", "local_busy", "identity_conflict", "missing_count", "release_claimed")):
+        return "occupied"
+    return None
+
+
+def cancel_release_ready(conn, pid, grab, card, now, status, *, environment, releasing=False):
+    """登记、视图和领取时都查原尝试。交付确认不得从已清空的热卡字段推断。"""
+    p = card.get("cancel_release" if releasing else "recovery") or {}
+    if not conn or not card_lifecycle.fresh_cancel(p, now):
+        return False
+    if releasing:
+        if not p.get("release_confirmed") or card.get("release_kind") != "manual" or card.get("state") != "releasing":
+            return False
+    elif not card_lifecycle.cancel_projection(card, p["generation"], now):
+        return False
+    return not _cancel_block(conn, pid, grab, card, p, now, status, environment) and _delivery_allowed(conn, card, p, now)
+
+
+def cancel_identity(p):
+    return dict(_identity(p), generation=p["generation"], cancel_probe_id=p["cancel_probe_id"])
+
+
+def _accept_cancel(conn, card, p, receipt, now):
+    if not supports_cancel(receipt):
+        _retry_cancel(p, now, "vm_upgrade")
+        return
+    p["recovery_cancel_protocol"] = RECOVERY_CANCEL_PROTOCOL
+    if not _probe_ready(receipt) or receipt.get("isolated_gen") or receipt.get("result_held"):
+        _retry_cancel(p, now, "unverified")
+        return
+    if receipt.get("sync_mode") not in ("off", "auto", "legacy") or receipt.get("result_state") not in (
+            "not_required", "confirmed", "failed", "pending", "unknown"):
+        _retry_cancel(p, now, "result_unconfirmed")
+        return
+    p.update(vm_result=receipt["result_state"], vm_mode=receipt["sync_mode"])
+    if card.get("attempt_id"):
+        card["compute_state"] = "ended"
+    if not _delivery_allowed(conn, card, p, now):
+        _retry_cancel(p, now, "result_unconfirmed")
+        return
+    p.update(phase="cancel_verified", release_verified_at=p["sent_at"], verified_generation=p["generation"],
+             retry_at=p["sent_at"] + PROOF_TTL, retry_count=0)
+    p.pop("last_error_code", None)
+
+
+def _cancel_candidate(conn, pid, card):
+    if card.get("cancel_release"):
+        return card.get("state") == "releasing" and card.get("release_kind") == "manual"
+    return candidate(conn, pid, card)
+
+
+def _probe_cancel(conn, pid, grab, card, now, exchange, p):
+    if p["phase"] == "cancel_verified" or now < p["cancel_after"]:
+        return
+    block = _cancel_block(conn, pid, grab, card, p, now, exchange.status, exchange.environment)
+    if block or not _cancel_candidate(conn, pid, card):
+        p["last_error_code"] = block or "identity_conflict"
+        return
+    if "sent_at" in p:
+        if now >= p["retry_at"]:
+            _retry_cancel(p, now, "timeout")
+            return
+        match = dict(_request(p), cancel_probe_id=p["cancel_probe_id"])
+        for receipt in exchange.receipts:
+            if _match(receipt, match):
+                exchange.acks.append(receipt["receipt_id"])
+                _accept_cancel(conn, card, p, receipt, now)
+                break
+    elif now >= p["retry_at"]:
+        p.update(sent_at=now, retry_at=now + PROOF_TTL, cancel_probe_id=secrets.token_hex(16))
+        job = dict(_request(p), phase="cancel_probe", pool_id=pid, cancel_probe_id=p["cancel_probe_id"],
+                   recovery_cancel_protocol=RECOVERY_CANCEL_PROTOCOL)
+        for key in ("origin_op_id", "adopted", "attach_by"):
+            if key in card:
+                job[key] = card[key]
+        exchange.jobs.append(job)
+
+
 class Exchange:
     """只存放本轮心跳的返回值，不挂到供给侧持久队列。"""
-    def __init__(self, body, *, issue, eligible, index, statuses):
+    def __init__(self, body, *, issue, eligible, index, statuses, inspect, environment):
+        self.inspect, self.environment = inspect, environment
         self.issue, self.eligible, self.index = issue, eligible, index
         self.statuses = statuses
         self.enabled = negotiated(body)
+        self.cancel_enabled = self.enabled and supports_cancel(body)
         items = body.get("recovery_receipts")
         self.receipts = [r for r in items[:64] if isinstance(r, dict) and isinstance(r.get("receipt_id"), str)
                          and len(r["receipt_id"]) <= 64] if isinstance(items, list) else []
@@ -146,7 +335,7 @@ class Exchange:
     def reply(self):
         if not self.enabled:
             return {}
-        return dict(recovery_protocol=RECOVERY_PROTOCOL, recovery_assignments=self.jobs, recovery_ack_ids=self.acks)
+        return dict(recovery_protocol=RECOVERY_PROTOCOL, recovery_cancel_protocol=int(self.cancel_enabled), recovery_assignments=self.jobs, recovery_ack_ids=self.acks)
 
     def _ready(self, live, name, card):
         remote = live.get(name, {})
@@ -154,7 +343,9 @@ class Exchange:
                 and str(remote.get("status", "")).upper() in self.statuses
                 and all(not remote.get(k) or remote[k] == card.get(k) for k in ("instance_id", "host_id")))
 
-    def apply(self, conn, pid, grab, hb, now):
+    def apply(self, conn, pid, grab, hb, now, events=None):
+        self.events = events if events is not None else []
+        self.status = dict(hb, online=True, recovery_cancel_protocol=int(self.cancel_enabled))
         if hb.get("sessions_ambiguous") or not hb.get("sessions_complete") or hb.get("inflight_ops"):
             return False
         live = self.index(hb["sessions"], grab["warm_cards"])
@@ -166,11 +357,17 @@ class Exchange:
             if bool(card.get("recovery_provider")) != ready:
                 card["recovery_provider"] = ready
                 changed = True
-            if ready and (card.get("state") == "reconcile_hold" or card.get("recovery")):
+            if ready and (card.get("state") == "reconcile_hold" or card.get("recovery") or card.get("cancel_release")):
                 changed |= self._visit(conn, pid, grab, card, now)
         return changed
 
     def _visit(self, conn, pid, grab, card, now):
+        changed = self.inspect(conn, pid, grab, card, now, self.events)
+        p = card.get("recovery") or card.get("cancel_release")
+        if cancelled(p):
+            before = p.copy()
+            _probe_cancel(conn, pid, grab, card, now, self, p)
+            return changed or before != p
         if not self.eligible(conn, pid, grab, card, now):
             return False
         begin(card, now)
@@ -180,7 +377,7 @@ class Exchange:
 def accept(card, request, proof, now):
     """仅受限同步有权推进到核验态，探测与接管不能互作回执。"""
     progress = card.get("recovery") or {}
-    if progress.get("phase") not in ("agent_pending", "reconciling") or now >= progress["retry_at"]:
+    if cancelled(progress) or progress.get("phase") not in ("agent_pending", "reconciling") or now >= progress["retry_at"]:
         return False
     if not _match(request, _request(progress)):
         return False
@@ -213,28 +410,27 @@ def cleaned(proof):
 
 def handoff_matches(card, request):
     """清理已撤去任务绑定，只能沿原物理租约和末次清理身份续接。"""
-    keys = ("host_id", "instance_id", "session_name", "vm_launch_op_id", "endpoint", "lease_id", "lease_gen", "project", "submitted_by")
     return (card.get("state") == "warm_idle" and card.get("recovery_keep") and not card.get("attempt_id")
-            and card.get("cleaned_attempt_id") == request["attempt_id"]
-            and _match(card, {k: request[k] for k in keys}))
+            and original_identity(card, request))
 
 
 def awaiting_sync(card, request):
     progress = card.get("recovery") or {}
-    return (progress.get("phase") == "handoff_pending" and handoff_matches(card, request)
+    return (not cancelled(progress) and progress.get("phase") == "handoff_pending" and handoff_matches(card, request)
             and _match(request, _request(progress)))
 
 
 def await_handoff(card, now):
     # 和清理同事务提交。原授权到期后仍可按原身份换代探测，不重做结算。
-    card["recovery"]["phase"] = "handoff_pending"
+    progress = card["recovery"]
+    progress.update(phase="handoff_pending", handoff_generation=progress["generation"])
     card.update(recovery_keep=True, idle_since=now, warm_agent_ready=False)
 
 
 def confirm_handoff(card, pl, now):
     """普通同步已匹配租约四元组。迟到的普通同步也可结束尚在退避的探测。"""
     progress = card["recovery"]
-    if not handoff_matches(card, progress) or pl.get("stale") or pl.get("drained") or pl.get("active_slots"):
+    if cancelled(progress) or not handoff_matches(card, progress) or pl.get("stale") or pl.get("drained") or pl.get("active_slots"):
         return False
     if not cleaned(pl) or pl.get("instance_id") != progress["instance_id"] or pl.get("keepalive_idle") is False:
         return False

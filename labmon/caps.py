@@ -261,6 +261,7 @@ class HostRuntime:
     accel: str | None = None    # "cuda" | "rocm" | "mps" | "tpu" | "cpu" | None
     win_maint_ready: bool = False
     gpu_error: str | None = None
+    recovery_cancel_protocol: int = 0
     recovery_ready: bool = False
     isolation_ready: bool = False
 
@@ -663,6 +664,7 @@ def host_runtime(entry: Mapping[str, Any] | None) -> HostRuntime:
         if not error and (not isinstance(st, dict) or st.get("gpu_procs_ok") is not True):
             error = "process_unavailable"
     return HostRuntime(os=os_name, accel=accel, gpu_error=error, win_maint_ready=entry.get("win_maint_ready") is True,
+                       recovery_cancel_protocol=int(type(entry.get("recovery_cancel_protocol")) is int and entry["recovery_cancel_protocol"] == 1),
                        recovery_ready=entry.get("recovery_ready") is True,
                        isolation_ready=entry.get("isolation_ready") is True)
 
@@ -1259,6 +1261,11 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         "Agent 自动更新", "常驻 Agent 通过 HTTPS 更新控制进程，保留在跑的实验",
         lambda c, _rt: ((True, "") if c.link == "agent" and c.source != "ephemeral"
                         else (False, _cap_notice("unsup_agent_auto_update"))),
+    ),
+    "recovery_cancel_protocol": FeatureSpec(
+        "Colab 取消保卡重接", "供给端和看门狗均支持无凭据核验后才可手动释卡",
+        lambda c, rt: (FEATURE_NEEDS["colab_runtime_guard"].check(c, rt) if rt and rt.recovery_cancel_protocol == 1
+                       else (False, _cap_notice("unsup_colab_agent_recovery"))),
     ),
     "colab_agent_recovery": FeatureSpec(
         "Colab 热卡保卡重接", "供给端和实例均支持恢复协议时，可重接受限通道核对原租约",

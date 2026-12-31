@@ -40,7 +40,7 @@ from . import client as CL
 from . import colab_cli as CC
 from .colab_auto_sync import AutoSync, error_summary
 from . import colab_host_acks as ACK, colab_sync_receipts as SR
-from .colab_vm_guard import IDENTITY, RECOVERY_PROTOCOL, RECOVERY_REQUEST
+from .colab_vm_guard import IDENTITY, RECOVERY_PROTOCOL, RECOVERY_REQUEST, RECOVERY_CANCEL_PROTOCOL
 from . import colab_host_guard as HG
 from . import colab_host_win as HW
 from .colab_pool import sharing
@@ -979,6 +979,27 @@ def _session_runner(host, name, binding):
     return CC.endpoint_runner(runner, target["endpoint"])
 
 
+def _stop_protected(host, name, local, payload, cancel):
+    if name in vars(host).get("_recovering", ()):
+        return True
+    if cancel:
+        return not payload.get("guard_version") or host.auto_sync.blocks_delivery_check(name)
+    return "cancel_identity" in payload or HG.recovery_protected(local, payload)
+
+
+def _claim_stop(host, name, current, status, payload, options, cancel):
+    if cancel:
+        options["cancel_identity"] = payload["cancel_identity"]
+    state = host._vm_status(name, {**current, **status}, claim=True, **options)
+    if cancel:
+        if not state.get("release_claimed") or state.get("recovery_keep") or not HG.cancel_matches(state, payload["cancel_identity"]):
+            return {}
+        if any(state.get(k) != status.get(k) for k in ("lease_gen", "attempt_id", "lease_id")):
+            return {}
+        host.state.note_managed_session(name, dict(recovery_keep=False))
+    return state
+
+
 class ColabHostDaemon:
     """Colab 池供给侧本机常驻守护。支持离线合成 Runner + HttpRequester + 确定性时钟单测。"""
 
@@ -1730,7 +1751,7 @@ class ColabHostDaemon:
 
     def _recovery_report(self):
         with self._receipt_lock:
-            return dict(recovery_protocol=RECOVERY_PROTOCOL, recovery_receipts=list(self._probe_receipts.values()))
+            return dict(recovery_protocol=RECOVERY_PROTOCOL, recovery_cancel_protocol=RECOVERY_CANCEL_PROTOCOL, recovery_receipts=list(self._probe_receipts.values()))
 
     def _recovery_reply(self, body, response, code):
         jobs = response.pop("recovery_assignments", [])
@@ -1744,13 +1765,21 @@ class ColabHostDaemon:
             for name, item in list(self._probe_receipts.items()):
                 if item["receipt_id"] in accepted:
                     del self._probe_receipts[name]
+        self._schedule_assignments(jobs, response, body)
+
+    def _schedule_assignments(self, jobs, response, body):
         for job in jobs:
+            if isinstance(job, dict) and job.get("phase") == "cancel_probe" and response.get("recovery_cancel_protocol") != RECOVERY_CANCEL_PROTOCOL:
+                continue
             self._schedule_recovery(job, body["recovery_gen"])
 
     def _schedule_recovery(self, job, generation):
         if not isinstance(job, dict) or job.get("pool_id") != self.pool_id or not all(job.get(k) for k in RECOVERY_REQUEST):
             return
-        if job.get("phase") not in ("probe_pending", "agent_pending"):
+        if job.get("phase") == "cancel_probe":
+            if not job.get("cancel_probe_id") or "recovery_token" in job:
+                return
+        elif job.get("phase") not in ("probe_pending", "agent_pending"):
             return
         name = job["session_name"]
         if not self._is_owned_locally(name, job):
@@ -1763,6 +1792,8 @@ class ColabHostDaemon:
 
     def _recovery_bound(self, name, job, deadline):
         local = self.state.managed_sessions().get(name, {})
+        if job["phase"] == "cancel_probe" and not HG.same_recovery(local, job):
+            return False
         if (not self._is_owned_locally(name, job) or local.get("launch_op_id") != job["vm_launch_op_id"]
                 or any(local.get(k) != job[k] for k in ("instance_id", "host_id", "endpoint"))
                 or not self._needs_delivery_check(name, local)):
@@ -1785,10 +1816,11 @@ class ColabHostDaemon:
                 if not self._recovery_bound(name, job, deadline) or not self._can_recover(generation):
                     return
                 self.state.note_managed_session(name, dict(recovery_keep=job["attempt_id"]))
-                job["board_url"] = job.get("board_url") or self.transport.active_url()
+                if job["phase"] == "agent_pending":
+                    job["board_url"] = job.get("board_url") or self.transport.active_url()
                 result = CR.exec_recovery(CC.endpoint_runner(self.runner, job["endpoint"]), self.colab_bin, job,
                                           colab_config=self.colab_config, colab_auth=self.colab_auth, deadline=deadline)
-                if job["phase"] == "probe_pending":
+                if job["phase"] in ("probe_pending", "cancel_probe"):
                     self._save_probe(job, result)
                 elif result.get("started") is True and _valid_remote_pid(result.get("pid")) and type(result.get("starttime")) is int:
                     self.state.note_managed_session(name, dict(remote_pid=result["pid"], remote_starttime=result["starttime"]))
@@ -1806,8 +1838,14 @@ class ColabHostDaemon:
         fields = ("agent_absent", "single_slot", "compute_state", "terminal", "gpu_clear", "result_state",
                   "guard_version", "recovery_protocol", "release_claimed")
         receipt = {key: job[key] for key in RECOVERY_REQUEST}
-        if all(result.get(k) == job[k] for k in RECOVERY_REQUEST):
+        if job["phase"] == "cancel_probe":
+            receipt["cancel_probe_id"] = job["cancel_probe_id"]
+            receipt["recovery_cancel_protocol"] = result.get("recovery_cancel_protocol", 0)
+            fields += ("isolated_gen", "result_held", "sync_mode")
+        if all(type(result.get(k)) is type(v) and result[k] == v for k, v in receipt.items()):
             receipt.update({key: result[key] for key in fields if type(result.get(key)) in (bool, int, str)})
+        if job["phase"] == "cancel_probe" and receipt.get("compute_state") == "ended":
+            self.state.note_managed_session(job["session_name"], dict(last_guard_state=result.get("guard_state")))
         receipt["receipt_id"] = secrets.token_hex(16)
         with self._receipt_lock:
             self._probe_receipts[job["session_name"]] = receipt
@@ -2526,7 +2564,8 @@ class ColabHostDaemon:
         deadline = time.monotonic() + DEFAULT_STOP_DEADLINE_S
         with CC.session_guard(self.colab_config, sname, deadline=deadline):
             local = self.state.managed_sessions().get(sname) or {}
-            if sname in vars(self).get("_recovering", ()) or HG.recovery_protected(local, payload):
+            cancel = HG.cancel_stop(local, payload) and generation is None
+            if _stop_protected(self, sname, local, payload, cancel):
                 return failed("stop_recovered")
             if not self._is_owned_locally(sname, payload):
                 return failed("forbidden")
@@ -2598,7 +2637,7 @@ class ColabHostDaemon:
                         if any(action != "stop" for _, action in self._offline_actions(status, time.monotonic())):
                             return failed("stop_recovered")
                         options["offline_s"] = self.watchdog.threshold
-                    state = self._vm_status(sname, {**current, **status}, claim=True, **options)
+                    state = _claim_stop(self, sname, current, status, payload, options, cancel)
                     if any(state.get(k) != status.get(k) for k in keys):
                         return failed("stop_changed")
                     if not state.get("release_claimed"):
@@ -2759,6 +2798,7 @@ class ColabHostDaemon:
             "release_kind": kind,
             "op": "stop", "session_name": sname, "host_id": hid, "instance_id": iid, "pool_id": self.pool_id,
             **{k: payload.get(k) for k in ("attempt_id", "lease_gen", "lease_id", "endpoint", "attach_by", "origin_op_id", "orphan", "guard_version", "vm_launch_op_id")},
+            **({"cancel_identity": payload["cancel_identity"]} if payload.get("cancel_identity") else {}),
             "adopted": bool(payload.get("adopted")), "started_at": round(self.clock(), 3), "control_gen": control_gen,
         })
         _host_log(f"执行两阶段停卡 stop：op_id={op_id}")

@@ -32,7 +32,7 @@ from .attempts import (
 from .billing import _effective_job_limits, _pool_defaults_in_conn, _pstate_balance_hwm_t, _reserve_cu_check_in_conn
 from .budgets import check_cu_budgets
 from .leases import (
-    recovery_allowed, reserve_packed_in_tx, _commit_launching_card_running_in_tx, _dispatch_reserved_pool_lease_start, _ephemeral_matches_launch_card,
+    inspect_recovery_cancel, recovery_allowed, reserve_packed_in_tx, _commit_launching_card_running_in_tx, _dispatch_reserved_pool_lease_start, _ephemeral_matches_launch_card,
     _reconcile_ephemeral_terminal_jobs, _reserve_online_warm_card_reuse_in_tx, _reserve_warm_card_launch_in_tx,
 )
 from .model import (
@@ -60,7 +60,7 @@ from .provider import (
     _advance_sample_watermark_in_tx, _ensure_lease_owner_checked_in_tx, flush_pool_side_effects,
     is_pool_dispatch_frozen, is_pool_lease_frozen,
 )
-from .guard import freeze_card, had_idle_agent, supply_blocked
+from .guard import cancel_environment, verified_cancel, freeze_card, had_idle_agent, supply_blocked
 from .sessions import (
     confirm_missing_sessions, confirm_web_adoption, _converge_allocated_session_in_tx, _inspect_orphaned_and_idle_cards_in_tx,
     _reconcile_task_with_sessions_in_tx, _sync_warm_cards_from_sessions,
@@ -998,13 +998,13 @@ def next_colab_grab_due_at(now: float | None = None) -> float | None:
         due_list: list[float] = []
         for row in rows:
             pid = str(row[0])
+            _, grab = _pool_grab(row)
+            due_list.extend(dispatch_queue.cancel_deadlines(grab, cur))
             pstat = AG.provider_status(pid, t=cur)
             if not (pstat["online"] and pstat["reconciled"]):
                 continue
-            _, grab = _pool_grab(row)
             if grab.get("lease_frozen") or supply_blocked(pid, cur):
                 continue
-            due_list.extend(dispatch_queue.cancel_deadlines(grab, cur))
             if dispatch_queue.pending(grab, slot_items(grab)) or any(_stale_retries(grab, cur)):
                 due_list.append(cur)
             targets = _pool_effective_targets(row, grab)
@@ -1467,7 +1467,7 @@ def handle_provider_heartbeat(
     deferred: set[str] = set()
     acknowledged: list[int] = []
     recovery_exchange = recovery.Exchange(body, issue=_issue_recovery, eligible=recovery_allowed, index=session_index,
-                                          statuses=LIVE_SESSION_STATUSES)
+                                          statuses=LIVE_SESSION_STATUSES, inspect=inspect_recovery_cancel, environment=cancel_environment)
     exchange_changed = None
     accepted: list[str] = []
     reconciled_results: list[dict[str, Any]] = []
@@ -1514,7 +1514,7 @@ def handle_provider_heartbeat(
                 from . import sync
                 exchange_changed = sync.exchange(conn, pid, grab, hb_rec, body, now, assignments, events, deferred=deferred, acknowledged=acknowledged)
                 rec_changed |= sync.cancel_exchange_result(exchange_changed, conn, pid, grab, now, events, hb_rec)
-                rec_changed |= recovery_exchange.apply(conn, pid, grab, hb_rec, now)
+                rec_changed |= recovery_exchange.apply(conn, pid, grab, hb_rec, now, events)
                 baseline_changed = _merge_inflight_baselines(grab, hb_inflight, hb_rec)
                 for gt in grab["tasks"]:
                     if gt.get("status") == "needs_reconcile":
@@ -2661,7 +2661,35 @@ def control_colab_grab_task(
     return out
 
 
-def need_warm_release(pid, grab, matched_sname, card, status, *, sname_in=None, hid_in=None):
+def _need_cancel_release(conn, pid, grab, card, status, now, name, hid, iid, confirm, generation):
+    if not card or confirm is not True or type(generation) is not int or not all((name, hid, iid)):
+        raise ColabPoolError(409, "请核对原实例并确认取消重接后释卡")
+    p = card.get("cancel_release") or card.get("recovery") or {}
+    if (name, hid, iid, generation) != (card.get("session_name"), card.get("host_id"), card.get("instance_id"), p.get("generation")):
+        raise ColabPoolError(409, "原实例或核验代次已变化，请刷新页面")
+    if card.get("state") == "releasing" and card.get("cancel_release"):
+        return
+    if not verified_cancel(conn, pid, grab, card, now, status):
+        raise ColabPoolError(409, "原实例或交付尚未核实，请刷新页面")
+
+
+def _release_target(warm, name, hid):
+    if name:
+        return name, warm.get(name)
+    return next(((key, card) for key, card in warm.items() if card.get("host_id") == hid), ("", None))
+
+
+def need_warm_release(pid, grab, matched_sname, card, status, *, sname_in=None, hid_in=None, conn=None, now=None,
+                      instance_id=None, confirm_recovery_cancel=False, recovery_generation=None):
+    if confirm_recovery_cancel is not False or recovery_generation is not None or (card and card.get("cancel_release")):
+        return _need_cancel_release(conn, pid, grab, card, status, now, sname_in, hid_in, instance_id,
+                                    confirm_recovery_cancel, recovery_generation)
+    if instance_id is not None and (not card or card.get("instance_id") != instance_id):
+        raise ColabPoolError(409, "原实例已变化，请刷新页面")
+    _need_idle_release(pid, grab, matched_sname, card, status, sname_in, hid_in)
+
+
+def _need_idle_release(pid, grab, matched_sname, card, status, sname_in, hid_in):
     from .card_lifecycle import recovery_protected
     if card and recovery_protected(card):
         raise ColabPoolError(409, "保卡重接中，暂不能释卡")
@@ -2683,6 +2711,9 @@ def release_warm_card(
     *,
     session_name: str | None = None,
     host_id: str | None = None,
+    instance_id: str | None = None,
+    confirm_recovery_cancel: bool = False,
+    recovery_generation: int | None = None,
     who: Actor | str | None,
     t: float | None = None,
 ) -> dict[str, Any]:
@@ -2708,21 +2739,11 @@ def release_warm_card(
         if row is None:
             raise ColabPoolError(404, f"找不到 Colab 池 {pid}")
         pstate, grab = _pool_grab(row)
-        warm = grab.get("warm_cards") or {}
-        card: dict[str, Any] | None = None
-        if sname_in:
-            cand = warm.get(sname_in)
-            if isinstance(cand, dict):
-                matched_sname = sname_in
-                card = cand
-        elif hid_in:
-            for k, v in warm.items():
-                if isinstance(v, dict) and str(v.get("host_id") or "").strip() == hid_in:
-                    matched_sname = str(k)
-                    card = v
-                    break
+        matched_sname, card = _release_target(grab["warm_cards"], sname_in, hid_in)
         from .. import agent as AG
-        need_warm_release(pid, grab, matched_sname, card, AG.provider_status(pid, t=now), sname_in=sname_in, hid_in=hid_in)
+        need_warm_release(pid, grab, matched_sname, card, AG.provider_status(pid, t=now), sname_in=sname_in, hid_in=hid_in,
+                          conn=conn, now=now, instance_id=instance_id, confirm_recovery_cancel=confirm_recovery_cancel,
+                          recovery_generation=recovery_generation)
         assert card is not None
         st = card.get("state")
         if st == "releasing":
@@ -2732,8 +2753,10 @@ def release_warm_card(
             stop_op = _enter_releasing_in_tx(
                 pid, owner, matched_sname, card, grab, now, manual=True,
                 reason=f"{actor} 手动立即释卡（省 CU）",
-                events=events,
+                events=events, recovery_generation=recovery_generation,
             )
+            if recovery_generation is not None and not stop_op:
+                raise ColabPoolError(409, "原实例保护已变化，请刷新页面")
             _save_grab_in_tx(conn, pid, pstate, grab, now)
 
     if not already_releasing:

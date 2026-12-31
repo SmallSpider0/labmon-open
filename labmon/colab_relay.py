@@ -424,6 +424,9 @@ def exec_recovery(runner, colab_bin, job, *, colab_config=None, colab_auth=None,
 
     try:
         with CC.session_guard(colab_config, name, deadline=deadline):
+            if job.get("phase") == "cancel_probe":
+                args["cancel_probe_id"] = job["cancel_probe_id"]
+                return send()
             if job.get("phase") == "probe_pending":
                 return send()
             if not _recovery_url(job["board_url"]):
