@@ -102,6 +102,7 @@ class ProbeError(RuntimeError):
         super().__init__(message)
         self.kind = kind
         self.before_exec = before_exec
+        self.next_retry_at = CC.kernel_retry(message) or 0.0
 
 
 def _code_names(code: types.CodeType) -> list[str]:
@@ -297,18 +298,35 @@ def parse_marked_json(text: str) -> dict[str, Any]:
 
 
 def _upload_env(runner: Runner, argv: list[str], env: dict, timeout: float) -> None:
-    """本机只暂存一次启动的环境，上传输出不可回显。"""
-    fd, path = tempfile.mkstemp(prefix=".labmon_env_")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(env, stream)
-        rc, out, err = CC.colab(runner, [*argv[:-1], path, argv[-1]], timeout, deadline=time.monotonic() + timeout)
-        if rc:
-            detail = err + "\n" + out
-            kind = "timeout" if err.strip() == "timeout" else CC.classify_error(detail, command="upload")
-            raise ProbeError("colab upload " + CC.failure_summary(detail, kind), kind, before_exec=True)
-    finally:
-        os.unlink(path)
+    """真实通道只经管道传给隔离解释器，保留自定义 runner 的文件上传契约。"""
+    if CC.uses_transport(runner):
+        rc, out, err = CC.colab(runner, argv, timeout, json.dumps(env))
+    else:
+        fd, path = tempfile.mkstemp(prefix=".labmon_env_")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(env, stream)
+            rc, out, err = CC.colab(runner, [*argv[:-1], path, argv[-1]], timeout, deadline=time.monotonic() + timeout)
+        finally:
+            os.unlink(path)
+    if rc:
+        detail = err + "\n" + out
+        kind = "timeout" if err.strip() == "timeout" else CC.classify_error(detail, command="upload")
+        raise ProbeError("colab upload " + CC.failure_summary(detail, kind), kind, before_exec=True)
+
+
+def _exec_result(rc, out, err, env):
+    if rc:
+        if CC.kernel_retry(err) is not None:
+            raise ProbeError(err, "kernel_blocked")
+        detail = err + "\n" + out
+        timed_out = err.strip() == "timeout" or "no message from the kernel" in detail.lower()
+        kind = "timeout" if timed_out else CC.classify_error(detail, command="exec")
+        raise ProbeError(f"colab exec 退出码 {rc}，" + CC.failure_summary(detail, kind), kind)
+    result = parse_marked_json(out + "\n" + err)
+    if env and any(value and value in str(result) for k, value in env.items() if k.endswith("_TOKEN")):
+        raise ProbeError("远端返回含敏感信息，已丢弃")
+    return result
 
 
 def exec_source_with_env(
@@ -334,7 +352,7 @@ def exec_source_with_env(
     - 校验远端标记 JSON 绝不回显任何 *_TOKEN 字段值。
     """
     auth = normalize_colab_auth(colab_auth)
-    drive = entry == "drive_sync"
+    drive = entry in ("drive_sync", "drive_check")
     deadline = deadline if deadline is not None else time.monotonic() + timeout + (0 if drive else 5)
     work_until = deadline - (ENV_CLEANUP_RESERVE_S if drive and env else 0)
     remote_path = "/content/.labmon_env_" + secrets.token_hex(16) if env else None
@@ -364,7 +382,8 @@ def exec_source_with_env(
             if remote_path and env:
                 if on_step:
                     on_step("upload")
-                upload = build_colab_argv(colab_bin, "upload", colab_config=colab_config, colab_auth=auth, server=server)
+                upload = build_colab_argv(colab_bin, "upload_env" if CC.uses_transport(runner) else "upload",
+                                          colab_config=colab_config, colab_auth=auth, server=server)
                 _upload_env(runner, [*upload, remote_path], env, min(20, timeout, work_until - time.monotonic()))
                 uploading = False
             if drive:
@@ -380,14 +399,7 @@ def exec_source_with_env(
                 work_until = min(work_until, time.monotonic() + timeout)
             total_timeout = timeout if drive else timeout + 5
             rc, out, err = CC.colab(runner, argv, total_timeout, source, entry=entry, wait=wait, deadline=work_until)
-            if rc:
-                detail = err + "\n" + out
-                timed_out = err.strip() == "timeout" or "no message from the kernel" in detail.lower()
-                kind = "timeout" if timed_out else CC.classify_error(detail, command="exec")
-                raise ProbeError(f"colab exec 退出码 {rc}，" + CC.failure_summary(detail, kind), kind)
-            result = parse_marked_json(out + "\n" + err)
-            if env and any(value and value in str(result) for k, value in env.items() if k.endswith("_TOKEN")):
-                raise ProbeError("远端返回含敏感信息，已丢弃")
+            result = _exec_result(rc, out, err, env)
             if not result.get("error"):
                 remote_path = None
             return result
@@ -404,7 +416,11 @@ def exec_source_with_env(
                     if on_step:
                         on_step("cleanup")
                     limit = min(15.0, deadline - time.monotonic()) if drive else min(15.0, timeout)
-                    rc, _, _ = CC.colab(runner, exec_args(limit), limit, cleanup)
+                    if CC.uses_transport(runner):
+                        remove = build_colab_argv(colab_bin, "remove_env", colab_config=colab_config, colab_auth=auth, server=server)
+                        rc, _, _ = CC.colab(runner, [*remove, remote_path], limit)
+                    else:
+                        rc, _, _ = CC.colab(runner, exec_args(limit), limit, cleanup)
                 except (OSError, subprocess.SubprocessError):
                     rc = -1
                 if rc:
@@ -426,7 +442,7 @@ def exec_recovery(runner, colab_bin, job, *, colab_config=None, colab_auth=None,
 
     def send():
         source = build_remote_py_source("guard_recovery", args)
-        rc, out, _ = CC.colab(runner, argv, 35, source, deadline=deadline)
+        rc, out, _ = CC.colab(runner, argv, 35, source, entry="guard_recovery", deadline=deadline)
         if rc:
             raise ProbeError("远端恢复执行失败")
         return parse_marked_json(out)

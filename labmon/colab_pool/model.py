@@ -17,7 +17,7 @@ from .. import fleetgrab as FG
 from . import dispatch_queue
 from .card_lifecycle import pending_cancel
 from .ownership import (
-    COLAB_ACCEL_SPECS, VALID_COLAB_ACCELS, USER_ID_RE,
+    COLAB_ACCEL_SPECS, VALID_COLAB_ACCELS, USER_ID_RE, valid_endpoint, web_session_key,
     ColabPoolError, canonical_pool_id, is_colab_pool_entry, colab_pool_id, colab_pool_owner,
 )
 from .grab_history import split_history
@@ -1616,16 +1616,6 @@ def effective_idle_release_s(card: Mapping[str, Any], pool_idle_release_s: int) 
             and not card.get("lease_id") and not card.get("cleaned_attempt_id")):
         return max(seconds, ADOPTED_INITIAL_IDLE_MIN_S)
     return seconds
-
-
-def valid_endpoint(value: object) -> bool:
-    """只接受不透明的实例标识，禁止把代理地址或查询串当作端点。"""
-    return isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,119}", value))
-
-
-def web_session_key(endpoint: str) -> str:
-    """池内稳定索引。所有远端操作仍核对完整端点，绝不把该键传给 CLI。"""
-    return "web-" + hashlib.sha256(endpoint.encode()).hexdigest()[:24]
 
 
 def web_binding(name, card):

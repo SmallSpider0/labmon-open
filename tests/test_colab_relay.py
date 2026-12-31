@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+import json
 import os
 import select
 import shutil
@@ -928,13 +929,15 @@ class TestCli(LargeTest):
         seen = {}
 
         def fake_run(argv, **kw):
+            self.assertNotIn("print(1)", str(argv))
             seen.update(kw)
-            return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout='["ok","ok"]' , stderr="")
 
-        with mock.patch.dict(os.environ, {"LABMON_TOKEN": "lmt_x", "LABMON_AGENT_TOKEN": "fake", "KEEP_ME": "1"}), \
+        with mock.patch.object(CR.CC, "assignment_python", return_value=Path(sys.executable)), \
+                mock.patch.dict(os.environ, {"LABMON_TOKEN": "lmt_x", "LABMON_AGENT_TOKEN": "fake", "KEEP_ME": "1"}), \
                 mock.patch.object(CR.CC, "_system_proxy", return_value={}), mock.patch.object(CR.subprocess, "run", side_effect=fake_run):
             self.assertEqual(CR._default_runner(["colab", "exec"], 15.0, "print(1)"), (0, "ok", ""))
-        self.assertEqual(seen["input"], "print(1)")
+        self.assertEqual(json.loads(seen["input"])["source"], "print(1)")
         self.assertEqual(seen["encoding"], "utf-8")
         self.assertNotIn("LABMON_TOKEN", seen["env"])
         self.assertNotIn("LABMON_AGENT_TOKEN", seen["env"])

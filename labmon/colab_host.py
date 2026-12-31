@@ -982,6 +982,8 @@ def _session_runner(host, name, binding):
         endpoint = local.get("endpoint") or binding.get("endpoint")
         if endpoint and getattr(host, "_recovered_endpoints", {}).get(name) == endpoint:
             return CC.endpoint_runner(runner, endpoint)
+        if endpoint and runner is CC.transport:
+            return CC.endpoint_runner(runner, endpoint, exec_only=True)
         return runner
     if not web_binding(name, target):
         raise CR.ProbeError("网页实例身份不符", "stop_endpoint")
@@ -2006,11 +2008,16 @@ class ColabHostDaemon:
                 self._update_after_heartbeat(code, resp, body["sessions_complete"], check_update)
         return code, resp
 
+    def _cleanup_kernels(self, wait=0):
+        if self.runner is CC.transport:
+            CC.cleanup_due(self.colab_bin, self.colab_config, self.colab_auth, wait=wait)
+
     def reconcile_on_startup(self, *, check_update: bool = False) -> dict[str, Any]:
         """进程启动/重启后先冲刷未送达 ACK，再只读核对 `colab sessions`（采样时刻即刻固化，执行过停卡等变更则强制重采新快照，P0-V03/P1-V10）。"""
         self.reconciled = False
         check_update = check_update and self._update_idle(allow_unreconciled=True)
         self.auto_sync.reconcile(None, [])
+        self._cleanup_kernels()
         generation, reason = self.recovery.begin_reconcile()
         self._flush_pending_acks()
         managed_before = self.state.managed_sessions()
@@ -3285,6 +3292,7 @@ class ColabHostDaemon:
                 with self._background() as running:
                     if not running:
                         return
+                    self._cleanup_kernels()
                     self.keepalive_due_sessions()
                     managed = self.state.managed_sessions()
                     with self._delivery_lock:
@@ -3388,6 +3396,7 @@ class ColabHostDaemon:
                 supervisor.join(timeout=2)
             self.auto_sync.pool.shutdown(wait=False, cancel_futures=True)
             self.inhibitor.close()
+            self._cleanup_kernels(wait=2)
             if hb_thread is not None:
                 hb_thread.join(timeout=2.0)
             if ka_thread is not None:

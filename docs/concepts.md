@@ -234,7 +234,7 @@
 | 222 | 目标池自动抢卡状态机、多档位阶梯升级 | `labmon/fleetgrab.py`、`fleetgrab.js` | [→](concepts/fleet.md#c222) |
 | 223 | 项目永久累计卡·时与 CPU 核·时统计与展示 | `store.py` `project_totals` | [→](concepts/core.md#c223) |
 | 224 | 前端轻量自绘单选筛选菜单 | `common.js` | [→](concepts/ui.md#c224) |
-| 225 | 本机 Colab CLI 子进程 | `colab_cli.py`、`colab_relay.build_colab_argv` | [→](concepts/colab.md#c225) |
+| 225 | 本机 Colab CLI 与受管控制内核 | `colab_cli.py`、`colab_relay.build_colab_argv`、`colab_kernel.py`、`colab_kernel_ledger.py`、`colab_kernel_runtime.py` | [→](concepts/colab.md#c225) |
 | 226 | Colab 纯 Python Google Drive OAuth 与本机授权生命周期 | `drive_oauth.save_local_token` / `commit_local_refresh` / `clear_local_token`、`colab_drive.DriveAuthProvider`、`colab_drive_setup.DriveSetup`、`colab_drive_sync.py` | [→](concepts/colab.md#c226) |
 | 227 | 统一 Colab 池模型 | `colab_pool/`、`ephemeral._subscription_cycle`、`store.py`、`storage.js:ephEndedMeta` | [→](concepts/colab.md#c227) |
 | 228 | Colab 抢卡、供给代次、心跳与会话授权 | `agent.provider_record_heartbeat`、`colab_pool.provider._sample_order`、`colab_cli.new_refused`、`labmon_agent._win_task_error`、`colab_host.ProviderLocalState`、`colab_host._has_session_fields`、`ColabHostDaemon._is_owned_locally`、`colab_pool/model.py`（`normalize_colab_targets`、`COLAB_ACCEL_SPECS`、`session_key`、`session_index`、`missing_identity`、`anonymous_baseline`、`conflicting_anonymous_sessions`、`is_pool_owned_session`、`session_changes_blocked`）、`grab.py`、`sessions.confirm_missing_sessions`、`store.launch_reserved` | [→](concepts/colab.md#c228) |

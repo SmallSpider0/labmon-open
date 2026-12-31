@@ -1,6 +1,7 @@
 """临时实例类型、计费归属与活跃数。只读调用方提供的观测和租约。"""
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from dataclasses import dataclass
@@ -11,6 +12,16 @@ COLAB_POOL_PREFIX = "colab:"
 USER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 COLAB_POOL_RE = re.compile(r"^colab:[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 UNMONITORED_GAP_S = 600          # ephemeral_unmonitored：首次偏高后要再隔满 10 分钟的一次同步仍偏高才报（避开开卡空档与 --unassign-delay 300 宽限，#676）
+
+
+def valid_endpoint(value: object) -> bool:
+    """只接受不透明的实例标识，禁止把代理地址或查询串当作端点。"""
+    return isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,119}", value))
+
+
+def web_session_key(endpoint: str) -> str:
+    """池内稳定索引。所有远端操作仍核对完整端点，绝不把该键传给 CLI。"""
+    return "web-" + hashlib.sha256(endpoint.encode()).hexdigest()[:24]
 
 
 class ColabPoolError(Exception):
