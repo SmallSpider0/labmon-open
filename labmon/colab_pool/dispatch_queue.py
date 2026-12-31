@@ -62,6 +62,8 @@ def cancel_deadlines(grab, now):
         progress = card.get("cancel_progress")
         if not progress:
             continue
+        if progress.get("cancel_mode") == "probe_only" and progress.get("retry_at", 0) > now:
+            yield progress["retry_at"]
         for sec, _ in CANCEL_PHASES:
             if progress["started_at"] + sec > now:
                 yield progress["started_at"] + sec

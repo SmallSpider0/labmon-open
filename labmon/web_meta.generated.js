@@ -267,7 +267,7 @@ const LABMON_WEB_META = {
       "label": "Colab 未交付产物隔离"
     },
     {
-      "desc": "受管实例可随租约回报原代撤销记录",
+      "desc": "按启动号和代次核验撤销记录，已核实的旧版单槽可限次兼容撤销",
       "k": "colab_prepare_cancel",
       "label": "Colab 输入准备撤销"
     },

@@ -169,6 +169,31 @@ class TestLaunchProbe(MediumTest):
                 self.assertLessEqual(call.call_args_list[0].args[2], 20)
                 self.assertIn("os.unlink", call.call_args.args[3])
 
+    def test_cancel_capability_requires_exact_installed_digest(self):
+        for digest, expected in (
+            ("829d87be8eb6a48dbc43bc9debe1a8173a6b1fc9ea0428dd91a9af28182e2254", "unsupported"),
+            ("4f5db23a1a7ca0d6fe752f13c3286bfd880f553ae120ff4f7ce97a49f6eaf719", "legacy_list"),
+            ("b073492a70a1d01e1341c55b6f6cfc364585efaa023b0c2962c7c1c1ebc0a2ae", "legacy_list"),
+            ("7c82597701898f020396d938ceaf527f1efef9cba209ae13344241b18b0b6346", "legacy_generation"),
+            ("201a2cd230d6443310c77ced61edb0f543a01eb168b5fa4229fca4739d0fcf99", "native"),
+            ("9bdfe48860d806a6778a51d290f1db4b0aa4400a2062a324fb9a715907fac48c", "native"),
+        ):
+            self.assertEqual(LE._cancel_capability({}, digest), expected)
+            self.assertEqual(LE._cancel_capability(dict(VERSION=1), digest[:-1]), "unknown")
+            self.assertEqual(LE._cancel_capability(dict(PREPARE_CANCEL_PROTOCOL=3), digest), "unknown")
+        self.assertEqual(LE._cancel_capability(dict(PREPARE_CANCEL_PROTOCOL=2), ""), "native")
+
+    def test_guard_invalid_reply_and_restricted_source(self):
+        for raw in ("", CR._BEGIN_MARK, CR._BEGIN_MARK+"{"+CR._END_MARK, _wrap_json([])):
+            with self.assertRaises(CR.ProbeError) as error:
+                CR.parse_marked_json(raw)
+            self.assertEqual(error.exception.kind, "guard_reply_invalid")
+        with self.assertRaises(CR.ProbeError):
+            CR.build_remote_py_source("guard_status", dict(compat_cancel=True, claim=True))
+        src = CR.remote_source(("guard_status",))
+        ast.parse(src, feature_version=(3, 8))
+        self.assertNotIn("def launch_detached", src)
+
     def test_guard_absent_is_explicit_only_for_launch_probe(self):
         with tempfile.TemporaryDirectory() as temp:
             script = Path(temp) / "missing" / "guard.py"

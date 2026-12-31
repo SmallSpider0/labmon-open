@@ -2636,43 +2636,144 @@ def _guard_claim(module, root, expected, args):
     return result or "cancel_identity" not in args
 
 
+def _cancel_capability(module, digest):
+    """只认独立协议和下发单文件的完整摘要。无显式协议的存量换租后可删。"""
+    if "PREPARE_CANCEL_PROTOCOL" in module:
+        version = module["PREPARE_CANCEL_PROTOCOL"]
+        return "native" if type(version) is int and version == 2 else "unknown"
+    return {
+        "201a2cd230d6443310c77ced61edb0f543a01eb168b5fa4229fca4739d0fcf99": "native",
+        "9bdfe48860d806a6778a51d290f1db4b0aa4400a2062a324fb9a715907fac48c": "native",
+        "7c82597701898f020396d938ceaf527f1efef9cba209ae13344241b18b0b6346": "legacy_generation",
+        "4f5db23a1a7ca0d6fe752f13c3286bfd880f553ae120ff4f7ce97a49f6eaf719": "legacy_list",
+        "b073492a70a1d01e1341c55b6f6cfc364585efaa023b0c2962c7c1c1ebc0a2ae": "legacy_list",
+        "829d87be8eb6a48dbc43bc9debe1a8173a6b1fc9ea0428dd91a9af28182e2254": "unsupported",
+    }.get(digest, "unknown")
+
+
+def _guard_live(module, root, state):
+    if "_live_guard" not in module:
+        return None
+    try:
+        return module["_live_guard"](root, state)
+    except (OSError, KeyError, ValueError, TypeError):
+        return False
+
+
+def _compat_update(root, args, digest, report):
+    """源码由中继在构造时固定，不从控制请求读取。前代换租后可删。"""
+    import base64
+    import zlib
+    ns = {"__name__": "_labmon_cancel"}
+    try:
+        source = zlib.decompress(base64.b64decode(globals()["_COMPAT_GUARD"]))
+        exec(compile(source, "<guard-cancel>", "exec"), ns)
+        return ns["compat_cancel"](root, args, report, digest)
+    except (KeyError, OSError, ValueError, TypeError, ImportError):
+        report["reject_code"] = "guard_compat_failed"
+        return False
+
+
+def _guard_control(module, root, args, report, capability, digest):
+    if args.get("drive_action") == "cancel_prepare":
+        if capability not in ("native", "legacy_generation"):
+            report["reject_code"] = "guard_protocol_unknown" if capability == "unknown" else "guard_cancel_unsupported"
+            return False
+        if args.get("compat_cancel"):
+            if capability != "legacy_generation" or args.get("append_slot") or args.get("release_after_cancel"):
+                report["reject_code"] = "guard_compat_unsafe"
+                return False
+            return _compat_update(root, args, digest, report)
+    return _guard_update(module, root, args, report)
+
+
+def _guard_missing(root):
+    # 看门狗先原子发布状态，再启进程。权限、损坏或残留进程锁均不能证明未启动。
+    for name in ("guard.json", "guard.pid"):
+        try:
+            (root / name).stat()
+            return False
+        except FileNotFoundError:
+            pass
+    return True
+
+
 def guard_status(args):
-    """只返回实例身份与监督状态，停止前的最后核对与新租约共用锁。"""
+    """撤销请求只允许查询和写撤销记录，禁止混入其他操作。"""
+    if args.get("drive_action") != "cancel_prepare" and "cancel_attempt_id" not in args:
+        return _guard_status(args)
+    if any(args.get(k) for k in ("claim", "limit", "takeover", "missing_target", "prepare", "inspect_drive")):
+        return {"error_kind": "guard_request_invalid"}
+    if not args.get("cancel_attempt_id") or args.get("drive_action") not in (None, "cancel_prepare"):
+        return {"error_kind": "guard_request_invalid"}
+    try:
+        return _guard_status(args)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError, SyntaxError):
+        return {"error_kind": "guard_state_unknown"}
+
+
+def _guard_status(args):
+    """只返回实例身份与监督状态。摘要与执行使用同一份文件内容。"""
+    import hashlib
     from pathlib import Path
-    import runpy
     script = _guard_script(args["instance_id"])
     root = Path(script).parent
-    if args.get("probe_launch"):
-        # 看门狗先原子发布状态，再启进程。只认明确缺失，权限、损坏或残留进程锁均不能证明未启动。
-        try:
-            (root / "guard.json").stat()
-        except FileNotFoundError:
-            try:
-                (root / "guard.pid").stat()
-            except FileNotFoundError:
-                return {"guard_missing": True, "instance_id": args["instance_id"], "vm_launch_op_id": args["vm_launch_op_id"]}
-    module = runpy.run_path(script)
+    if args.get("probe_launch") and _guard_missing(root):
+        return {"guard_missing": True, "instance_id": args["instance_id"], "vm_launch_op_id": args["vm_launch_op_id"]}
+    source = Path(script).read_bytes()
+    digest = hashlib.sha256(source).hexdigest()
+    module = {"__name__": "_labmon_guard", "__file__": script}
+    exec(compile(source, script, "exec"), module)
+    capability = _cancel_capability(module, digest)
     state = module["read_guard_state"](root)
-    if state.get("vm_launch_op_id") != args.get("vm_launch_op_id"):
-        return {"error": "启动身份不匹配"}
+    if state.get("vm_launch_op_id") != args.get("vm_launch_op_id") or state.get("instance_id") != args["instance_id"]:
+        return {"error": "启动身份不匹配", "error_kind": "stop_identity"}
     accepted = False
     report = {}
     if any(args.get(key) for key in ("limit", "takeover", "missing_target", "prepare", "drive_action")):
-        accepted = _guard_update(module, root, args, report)
+        accepted = _guard_control(module, root, args, report, capability, digest)
         state = module["read_guard_state"](root)
     if args.get("claim"):
         sys.path.insert(0, state["worker_home"])
         try:
             expected = module["identity"](args)
             if expected != module["identity"](state):
-                return {"error": "租约已切换"}
+                return {"error": "租约已切换", "error_kind": "stop_changed"}
             if not _guard_claim(module, root, expected, args):
-                return {"error": "停卡核验未通过"}
+                return {"error": "停卡核验未通过", "error_kind": "stop_identity"}
             state = module["read_guard_state"](root)
         finally:
             sys.path.pop(0)
+    reply = _guard_reply(module, state, args)
+    reply.update(report, accepted=accepted, guard_live=_guard_live(module, root, state),
+                 prepare_cancel_capability=capability,
+                 prepare_cancel_protocol={"native": 2, "legacy_generation": 1}.get(capability, 0))
+    if accepted and args.get("drive_action") == "cancel_prepare":
+        verify = globals().get("cancel_proven", module.get("cancel_proven"))
+        if not verify or not verify(reply, args["vm_launch_op_id"], args.get("cancel_attempt_id"), args.get("next_gen")):
+            reply.update(accepted=False, reject_code="cancel_proof_missing")
+    return reply
+
+
+def _other_prepare_live(state, target):
+    if not state.get("prepare") or state["prepare"] == target:
+        return False
+    until = state.get("prepare_until")
+    return type(until) not in (int, float) or not 0 < until <= time.monotonic()
+
+
+def _guard_summary(module, state, target):
+    """中继随包带上本版投影函数。独立调用沿用已安装脚本的签名。"""
+    if "prepare_summary" in globals():
+        return globals()["prepare_summary"](state, target)
+    if "PREPARE_CANCEL_PROTOCOL" in module and "prepare_summary" in module:
+        return module["prepare_summary"](state, target)
+    return module["prepare_summary"](state) if "prepare_summary" in module else {}
+
+
+def _guard_reply(module, state, args):
     fields = ("instance_id", "attempt_id", "lease_id", "lease_gen", "vm_launch_op_id", "guard_version", "compute_state",
-              "result_state", "guard_state", "release_claimed", "recovery_keep", "guard_pid", "agent_pid", "agent_starttime", "project",
+              "cleaned", "stop_requested", "result_state", "guard_state", "release_claimed", "recovery_keep", "guard_pid", "agent_pid", "agent_starttime", "project",
               "submitted_by", "require_drive_sync", "sync_mode")
     slots = state.get("slot_states") or {}
     target = slots.get(args.get("attempt_id")) if args.get("inspect_drive") else None
@@ -2682,15 +2783,16 @@ def guard_status(args):
     reply["recovery_cancel_protocol"] = module.get("RECOVERY_CANCEL_PROTOCOL", 0)
     if state.get("cancel_identity"):
         reply["cancel_identity"] = state["cancel_identity"]
-    reply.update(report)
-    reply.update(module.get("prepare_summary", lambda _: {})(state))
+    reply.update(_guard_summary(module, state, args.get("cancel_attempt_id")))
+    if args.get("cancel_attempt_id"):
+        reply["other_prepare_live"] = _other_prepare_live(state, args["cancel_attempt_id"])
     if "control_age" in module and "board_seen" in state:
         reply["control_age_s"] = module["control_age"](state, time.monotonic())
     if args.get("inspect_drive") and "drive_status" in module:
         reply.update(module["drive_status"](state))
     if slots:
         reply["slots"] = [{k: slot.get(k) for k in fields} for slot in slots.values() if not slot.get("cleaned")]
-    return dict(reply, accepted=accepted, drive_public_protocol=module.get("PUBLIC_PROTOCOL", 0))
+    return dict(reply, drive_public_protocol=module.get("PUBLIC_PROTOCOL", 0))
 
 
 def launch_detached(args: Dict[str, Any], *, recovery=None) -> Dict[str, Any]:

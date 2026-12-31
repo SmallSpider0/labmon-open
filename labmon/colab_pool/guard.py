@@ -170,7 +170,7 @@ def _lease_slots(items, instance_id):
 def _cancel_guard(raw, out):
     from ..colab_vm_isolation import cancel_guard_summary
     proof = raw.get("cancel_guard")
-    if isinstance(proof, dict):
+    if isinstance(proof, dict) and not raw.get("release_claimed"):
         out.update(cancel_guard_summary(proof.get("launch"), proof.get("prepare"), proof.get("gen"), proof.get("cancelled")))
 
 

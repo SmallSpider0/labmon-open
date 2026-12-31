@@ -589,7 +589,7 @@ class CancelChaos(auto.PoolFixture, MediumTest):
         self.transaction(lambda db, grab, card: auto.sync.cancel_preparation(db, self.pid, card, self.now))
         card = self.saved_card()
         self.pending = card["cancel_prepare"]
-        self.ack = dict(self.pending, state="prepare_cancelled")
+        self.ack = auto.cancel_receipt(self.pending)
         self.assertEqual((card["lease_id"], card["lease_gen"], card["cleaned_attempt_id"]), ("prev", 2, "prev"))
         self.assertEqual(card["idle_since"], self.now-12)
         self.origin = self.now
@@ -749,11 +749,11 @@ class CancelChaos(auto.PoolFixture, MediumTest):
         auto.G.publish_guard_state(root, vm)
         client, cancel = auto._cancel_client(self, job, root)
         def remote(name, current, *, deadline=None, **control):
-            if not control:
-                return auto.G.read_guard_state(root)
+            if not control.get("drive_action"):
+                return dict(auto.G.read_guard_state(root), prepare_cancel_capability="native")
             report = {}
             accepted = auto.G.update_control(root, dict(current, **control), elapsed, report=report)
-            return dict(report, accepted=accepted)
+            return dict(report, accepted=accepted, **auto.G.prepare_summary(auto.G.read_guard_state(root)))
         client._vm_status = remote
         engine = client.auto_sync
         self.enterContext(patch("labmon.colab_host._host_log"))
@@ -790,4 +790,207 @@ class CancelChaos(auto.PoolFixture, MediumTest):
         self.assertFalse(engine.cancel_errors())
         self.assertEqual(auto.G.read_guard_state(root)["cancelled_prepares"], {"other": 3, job["attempt_id"]: 3})
         self.beat(elapsed, *engine.receipts())
+        self.assertEqual(self.saved_card()["state"], "warm_idle")
+
+    def _failure(self, code, *, cap="legacy_generation", ticket=0, count=1, **fields):
+        return dict(attempt_id=self.pending["attempt_id"], lease_gen=self.pending["lease_gen"],
+                    code=code, capability=cap, compat_ticket=ticket, count=count, delay=30,
+                    last_step="guard_compat" if ticket else "guard_reserve", **fields)
+
+    def test_24_rejections_are_visible_without_guessing_legacy(self):
+        for dt in range(1, 25):
+            error = self._failure("guard_rejected", cap=None, count=dt)
+            plan, = self.beat(dt, cancel_errors=[error])["sync_assignments"]
+            self.assertNotIn("compat_ticket", plan)
+            p = self.saved_card()["cancel_progress"]
+            self.assertEqual(p["last_progress_at"], self.origin+1)
+            self.assertIn("未接受撤销", auto.sync.cancel_message(p))
+        self.assertEqual((p["retry_count"], p["compat_attempts"]), (24, 0))
+        self.assertFalse(self.beat(25, prepare_cancel_protocol=0)["sync_assignments"])
+
+    def test_channel_errors_never_authorize_compat(self):
+        client, job = self._client()
+        engine = client.auto_sync
+        for kind, expected in (("timeout", "guard_timeout"), ("auth", "guard_auth_error"),
+                               ("transient", "guard_transport_error"), ("stop_missing", "identity_mismatch"),
+                               ("stop_identity", "identity_mismatch"), ("stop_endpoint", "identity_mismatch"),
+                               ("stop_changed", "generation_changed"), ("stop_guard_version", "guard_protocol_unknown"),
+                               ("guard_reply_invalid", "guard_reply_invalid")):
+            with patch.object(client, "_vm_status", side_effect=auto.CR.ProbeError("旧版拒收", kind)):
+                engine._work(self.name, job)
+            error, = engine.cancel_errors()
+            self.assertEqual(error["code"], expected)
+            self.assertNotEqual(error["capability"], "legacy_generation")
+        with patch("labmon.colab_auto_sync.CC.session_guard", side_effect=TimeoutError):
+            engine._work(self.name, job)
+        self.assertEqual(engine.cancel_errors()[0]["code"], "session_lock_busy")
+        self.assertFalse(engine.receipts())
+
+    def _client(self):
+        job, = self.beat(1)["sync_assignments"]
+        root, _, _, _ = self.reserve_on_vm(job)
+        self.enterContext(patch("labmon.colab_host._host_log"))
+        self.enterContext(patch("labmon.colab_auto_sync.CC.session_guard", return_value=nullcontext()))
+        return auto._cancel_client(self, job, root)
+
+    def test_unknown_and_bare_success_cannot_confirm(self):
+        client, job = self._client()
+        for cap in ("unknown", "unsupported", "legacy_list", "native", "legacy_generation"):
+            prev = dict(prepare_cancel_capability=cap, instance_id=job["instance_id"], vm_launch_op_id="launch", lease_gen=2, guard_state="idle")
+            with patch.object(client, "_vm_status", side_effect=[prev, dict(accepted=True)]) as call:
+                code = client.auto_sync.step(job)
+            if cap in ("native", "legacy_generation"):
+                self.assertEqual(code, "cancel_proof_missing")
+            else:
+                self.assertEqual(call.call_count, 1)
+                self.assertNotIn("drive_action", call.call_args.kwargs)
+            self.assertFalse(client.auto_sync.receipts())
+        self.assertFalse(self.beat(2, dict(self.pending, state="prepare_cancelled"))["sync_ack_indices"])
+        self.assertEqual(self.saved_card()["state"], "reconcile_hold")
+
+    def test_release_intent_and_neighbor_forbid_compat(self):
+        self.transaction(lambda db, grab, card: card.update(release_after_cancel=True))
+        error = self._failure("guard_legacy_blocked")
+        plan, = self.beat(1, cancel_errors=[error])["sync_assignments"]
+        self.assertNotIn("compat_ticket", plan)
+        self.assertEqual(plan["cancel_mode"], "probe_only")
+        self.assertTrue(self.saved_card()["release_after_cancel"])
+        self.assertIn("手动释卡", auto.sync.cancel_message(self.saved_card()["cancel_progress"]))
+        card = dict(self.saved_card(), release_after_cancel=False, append_cancel=self.pending, attempt_id="neighbor",
+                    cancel_progress=auto.model.cancel_progress(self.now, {}, 0))
+        fields, code = auto.sync._cancel_plan(card, error, self.now)
+        self.assertNotIn("compat_ticket", fields)
+        self.assertEqual(code, "guard_compat_unsafe")
+        self.assertEqual(card["attempt_id"], "neighbor")
+
+    def test_auth_recovery_needs_read_only_observation(self):
+        error = self._failure("guard_auth_error", cap=None)
+        plan, = self.beat(1, cancel_errors=[error])["sync_assignments"]
+        self.assertEqual((plan["cancel_mode"], plan["probe_wait_s"]), ("probe_only", 300))
+        self.restart()
+        plan, = self.beat(301)["sync_assignments"]
+        self.assertEqual(plan["probe_wait_s"], 0)
+        root, prev, _, _ = self.reserve_on_vm(plan)
+        client, cancel = auto._cancel_client(self, plan, root)
+        with patch.object(client, "_vm_status", return_value=dict(prev, prepare_cancel_capability="native")) as probe, \
+                patch("labmon.colab_host._host_log"), patch("labmon.colab_auto_sync.CC.session_guard"):
+            client.auto_sync._work(self.name, cancel)
+        probe.assert_called_once()
+        self.assertNotIn("drive_action", probe.call_args.kwargs)
+        resumed, = self.beat(331, cancel_errors=client.auto_sync.cancel_errors())["sync_assignments"]
+        self.assertEqual(resumed["cancel_mode"], "normal")
+        self.assertFalse(client.auto_sync.receipts())
+
+    def test_compat_budget_survives_restarts_and_replayed_reports(self):
+        for i in range(3):
+            error = self._failure("guard_compat_failed" if i else "guard_legacy_blocked", ticket=i)
+            plan, = self.beat(10*i+1, cancel_errors=[error])["sync_assignments"]
+            self.assertEqual(plan["compat_ticket"], i+1)
+            self.restart()
+            self.assertEqual(self.beat(10*i+2, cancel_errors=[error])["sync_assignments"], [plan])
+        error = self._failure("guard_compat_failed", ticket=3)
+        plan, = self.beat(31, cancel_errors=[error])["sync_assignments"]
+        self.assertEqual(plan["cancel_mode"], "probe_only")
+        self.restart()
+        p = self.saved_card()["cancel_progress"]
+        self.assertEqual(p["compat_attempts"], 3)
+        self.assertIn("三次上限", auto.sync.cancel_message(p))
+        timeout = self._failure("guard_timeout", cap=None)
+        self.beat(340, cancel_errors=[timeout])
+        again, = self.beat(700)["sync_assignments"]
+        self.assertNotIn("compat_ticket", again)
+        self.assertEqual(again["cancel_block"], "guard_compat_limit")
+
+    def test_680_rounds_unsupported_probe_only(self):
+        client, job = self._client()
+        engine = client.auto_sync
+        mono = self.enterContext(util.freeze_monotonic())
+        probe = self.enterContext(patch.object(client, "_vm_status", return_value=dict(prepare_cancel_capability="unsupported")))
+        engine._work(self.name, job)
+        submit = self.enterContext(patch.object(engine.pool, "submit"))
+        for tick in range(1, 681):
+            mono.advance(30)
+            plan, = self.beat(30*tick, cancel_errors=engine.cancel_errors())["sync_assignments"]
+            self.assertEqual(plan["cancel_mode"], "probe_only")
+            submit.reset_mock()
+            engine.reconcile([dict(plan, adopted=True, attach_by="name")], [dict(name=self.name, endpoint=job["endpoint"])])
+            if submit.called:
+                fn, key, current = submit.call_args.args
+                fn(key, current)
+        self.assertTrue(60 <= probe.call_count <= 69, probe.call_count)
+        self.assertFalse(any("drive_action" in call.kwargs for call in probe.call_args_list))
+        progress = self.saved_card()["cancel_progress"]
+        self.assertEqual(progress["last_progress_at"], self.origin+30)
+        self.assertEqual(progress["compat_attempts"], 0)
+
+    def _legacy_kernel(self, root, vm):
+        """只替换合成旧脚本的摘要及临时目录，执行实际中继和本机合成脚本。"""
+        import fcntl
+        import hashlib
+        import sys
+        script = root / "guard.py"
+        script.write_text("from labmon.colab_vm_guard import read_guard_state, _live_guard\n"
+                          "def update_control(*args): return False\n")
+        pf = self.enterContext((root / "guard.pid").open("w"))
+        fcntl.flock(pf, fcntl.LOCK_EX)
+        pf.write("42")
+        pf.flush()
+        vm.update(guard_pid=42, host_id="demo", worker_home=str(root), ckpt_dir=str(root / "ckpt"),
+                  result_state="confirmed", prepare="expired", prepare_gen=3, prepare_until=1)
+        auto.G.publish_guard_state(root, vm)
+        self.enterContext(patch.dict(sys.modules, labmon_agent=resident))
+        self.enterContext(patch.object(resident.EphemeralAgent, "_read_status_local", return_value=dict(running=[], waiting=[])))
+        self.enterContext(patch.object(resident.EphemeralAgent, "_worker_running", return_value=False))
+        digest = hashlib.sha256(script.read_bytes()).hexdigest()
+        src = auto.CR.remote_source(("guard_status",))
+        src = src.replace("7c82597701898f020396d938ceaf527f1efef9cba209ae13344241b18b0b6346", digest)
+        src += "\n_guard_script = lambda iid: " + repr(str(script))
+        def run(runner, binary, entry, args, **kwargs):
+            with patch.object(auto.CR, "remote_source", return_value=src):
+                code = auto.CR.build_remote_py_source(entry, args)
+            with auto.redirect_stdout(io.StringIO()) as out:
+                exec(code, {})
+            return auto.CR.parse_marked_json(out.getvalue())
+        return run
+
+    def test_legacy_expiry_lost_compat_reply_and_late_start(self):
+        job, = self.beat(1)["sync_assignments"]
+        root, vm, late, _ = self.reserve_on_vm(job)
+        kernel = self._legacy_kernel(root, vm)
+        installed = (root / "guard.py").read_bytes()
+        self.enterContext(patch("labmon.colab_host._host_log"))
+        self.enterContext(patch("labmon.colab_auto_sync.CC.session_guard", return_value=nullcontext()))
+        client, cancel = auto._cancel_client(self, job, root)
+        with patch.object(auto.CR, "exec_remote", side_effect=kernel):
+            client.auto_sync._work(self.name, cancel)
+        error, = client.auto_sync.cancel_errors()
+        self.assertEqual(error["code"], "guard_legacy_blocked")
+        plan, = self.beat(2, cancel_errors=[error])["sync_assignments"]
+        self.assertEqual(plan["compat_ticket"], 1)
+        client, cancel = auto._cancel_client(self, plan, root)
+        def lose(*args, **kwargs):
+            result = kernel(*args, **kwargs)
+            if args[3].get("compat_cancel"):
+                self.assertTrue(result["accepted"], result)
+                raise auto.CR.ProbeError("回包丢失", "timeout")
+            return result
+        with patch.object(auto.CR, "exec_remote", side_effect=lose), self.assertRaises(auto.CR.ProbeError):
+            client.auto_sync.step(cancel)
+        self.assertFalse(client.auto_sync.receipts())
+        self.restart()
+        client, cancel = auto._cancel_client(self, plan, root)
+        with patch.object(auto.CR, "exec_remote", side_effect=kernel) as probe:
+            self.assertIsNone(client.auto_sync.step(cancel))
+        probe.assert_called_once()
+        self.assertEqual((root / "guard.py").read_bytes(), installed)
+        state = auto.G.read_guard_state(root)
+        self.assertEqual(state["cancelled_prepares"], {"expired": 3, job["attempt_id"]: 3})
+        self.assertFalse(auto.G.update_control(root, late, 500))
+        cls = auto.G.guarded_class(resident.EphemeralAgent, root)
+        agent = cls(urls=["https://board.invalid"], project="demo", host_id="demo", token="", agent_token="合成",
+                    instance_id=vm["instance_id"], colab_pool=self.pid, lease_id="prev", attempt_id="prev", lease_gen=2,
+                    worker_dir=str(root), worker_home=str(root), started_at=1, jobs_file=str(root / "jobs.txt"))
+        ack = agent._enqueue_pool_op("pool_lease_start", dict(job, gen=3, sync_mode="auto"))
+        self.assertFalse(ack["ok"])
+        self.assertEqual(self.beat(10, *client.auto_sync.receipts())["sync_ack_indices"], [0])
         self.assertEqual(self.saved_card()["state"], "warm_idle")

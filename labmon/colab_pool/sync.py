@@ -9,7 +9,8 @@ from .. import store as DB
 from .. import colab_sync_receipts as SR
 from ..colab_drive_sync import DriveSyncError, public_key, delivery_proof, valid_delivery
 from . import drive_plan as DP
-from ..colab_vm_guard import DRIVE_KEYS
+from ..colab_vm_guard import DRIVE_KEYS, PREPARE_CANCEL_PROTOCOL
+from ..colab_vm_isolation import cancel_proven
 from .card_lifecycle import START_FIELDS
 from ..state import load_json
 from . import attempts, card_lifecycle, dispatch_queue, guard, model
@@ -194,7 +195,7 @@ def _verified(conn, card, receipt, now):
 
 
 _REASONS = {
-    **SR.CANCEL_ERRORS,
+    **{code: error.message for code, error in SR.CANCEL_ERRORS.items()},
     "sync_unavailable": "供给端不支持撤销，等待实例确认",
     "provider_unverified": "等待供给端核对实例",
     "agent_unverified": "等待实例报告空闲",
@@ -209,6 +210,9 @@ def cancel_message(progress):
     reason = _REASONS.get(progress.get("last_error_code"), "等待实例确认")
     if progress["phase"] == "attention":
         return "撤销准备超时，" + reason
+    detail = SR.CANCEL_ERRORS.get(progress.get("last_error_code"))
+    if not progress.get("proof") and (detail and detail.immediate or progress.get("last_error_code") == "sync_unavailable"):
+        return "撤销准备受阻，" + reason
     if progress["phase"] == "verifying":
         return "正在复核撤销，" + reason
     if progress["phase"] == "blocked":
@@ -221,21 +225,80 @@ def _phase(age, confirmed):
     return "cancelled" if confirmed and phase in ("pending", "verifying") else phase
 
 
-def _retry_reason(progress, now, reason, remote):
-    if not remote or progress["proof"] or reason in ("generation_changed", "identity_mismatch", "attempt_unverified"):
-        return reason
-    # 心跳只汇总退避轮次，秒级倒计时由供给端的单调时钟负责。
-    if remote["count"] > progress["retry_count"] and (not progress["retry_count"] or now >= progress["retry_at"] + 90):
-        progress.update(retry_count=remote["count"], retry_at=now + remote["delay"])
-    return remote["code"]
+def _pause_cancel(p, code, now):
+    if p["cancel_mode"] != "probe_only":
+        p["retry_at"] = now + SR.PROBE_DELAY
+    p.update(cancel_mode="probe_only", cancel_block=code)
+    return code
 
 
-def _observe(card, now, reason, remote):
+def _report_mode(p, remote, now):
+    """通道瞬断不解除原写入限制。只读复核需命中本轮阻塞原因。"""
+    code, count = remote["code"], remote["count"]
+    step, cap = remote.get("last_step"), remote.get("capability")
+    if step in SR.CANCEL_STEPS:
+        p["last_step"] = step
+    p["retry_count"] = max(p["retry_count"], count)
+    if p["cancel_mode"] == "probe_only":
+        if (remote.get("ready") is True and code == p["cancel_block"] and step == "guard_inspect"
+                and cap in ("native", "legacy_generation") and now >= p["retry_at"]):
+            p.update(cancel_mode="normal", cancel_block=None, retry_at=now)
+            return None
+        return p["cancel_block"] or code
+    if cap in SR.CAPABILITIES:
+        p.update(cancel_capability=cap, cancel_protocol={"native": 2, "legacy_generation": 1}.get(cap, 0))
+    if SR.probe_only(code, count):
+        return _pause_cancel(p, code, now)
+    if now >= p["retry_at"]:
+        p["retry_at"] = now + remote["delay"]
+    return code
+
+
+def _compat_decision(card, p, remote, code, now):
+    """在看板写事务内签发单次授权。重复回报旧序号不消耗下一次。"""
+    if p["cancel_capability"] != "legacy_generation":
+        return code
+    if p["cancel_mode"] != "compat" and code not in ("guard_legacy_blocked", "cancel_proof_missing"):
+        return code
+    if card.get("release_after_cancel"):
+        return _pause_cancel(p, "guard_release_pending", now)
+    if any(card.get(k) for k in ("append_cancel", "attempt_id", "slot_states", "stop_requested")):
+        return _pause_cancel(p, "guard_compat_unsafe", now)
+    if not remote or remote.get("capability") != "legacy_generation":
+        return code
+    if remote.get("last_step") not in ("guard_reserve", "guard_compat"):
+        return code
+    if p["compat_attempts"] >= SR.COMPAT_LIMIT:
+        return _pause_cancel(p, "guard_compat_limit", now)
+    p.update(cancel_mode="compat", compat_attempts=p["compat_attempts"]+1, retry_at=now, cancel_block=None)
+    return code
+
+
+def _cancel_plan(card, remote, now):
+    p = card["cancel_progress"]
+    code = p["cancel_block"] or p["last_error_code"]
+    ticket = p["compat_attempts"] if p["cancel_mode"] == "compat" else 0
+    if remote and remote.get("compat_ticket", 0) != ticket:
+        remote = None
+    if remote:
+        code = _report_mode(p, remote, now)
+    code = _compat_decision(card, p, remote, code, now)
+    fields = dict(cancel_mode=p["cancel_mode"])
+    if p["cancel_mode"] == "compat":
+        fields.update(compat_ticket=p["compat_attempts"], previous_lease_id=card.get("lease_id"),
+                      cleaned_attempt_id=card.get("cleaned_attempt_id"))
+    elif p["cancel_mode"] == "probe_only":
+        fields.update(cancel_block=p["cancel_block"] or code, cancel_capability=p["cancel_capability"],
+                      probe_wait_s=min(SR.PROBE_DELAY, max(0, int(p["retry_at"]-now))))
+    return fields, code if code in SR.CANCEL_ERRORS else None
+
+
+def _observe(card, now, reason):
     progress = card["cancel_progress"]
     phase = _phase(now - progress["started_at"], progress["proof"])
-    reason = _retry_reason(progress, now, reason, remote)
-    if (phase, reason) != (progress["phase"], progress["last_error_code"]):
-        progress.update(phase=phase, last_error_code=reason, last_progress_at=now)
+    if reason != progress["last_error_code"]:
+        progress.update(last_error_code=reason, last_progress_at=now)
+    progress["phase"] = phase
     if card.get("hold_from") == "cancel_prepare":
         card["reconcile_reason"] = cancel_message(progress)
 
@@ -245,7 +308,8 @@ def _remote_errors(body):
     for item in items[:SR.LIMIT] if isinstance(items, list) else ():
         if (isinstance(item, dict) and isinstance(item.get("code"), str) and item["code"] in SR.CANCEL_ERRORS
                 and type(item.get("count")) is int and type(item.get("delay")) is int
-                and 0 < item["count"] and 0 <= item["delay"] <= 300):
+                and type(item.get("compat_ticket", 0)) is int and type(item.get("lease_gen")) is int
+                and 0 < item["count"] and 0 <= item["delay"] <= SR.PROBE_DELAY):
             yield item
 
 
@@ -297,11 +361,10 @@ def _agent_record(pid, card, now, source):
 
 def _agent_proof(rec, pending):
     pl = rec.get("pool_lease") or {}
-    proof = pl.get("cancel_guard") or {}
     return (not pl.get("stale") and pl.get("pool_id") == rec.get("colab_pool")
             and pl.get("instance_id") == pending["instance_id"] and pl.get("guard_version") == 1
-            and proof.get("launch") == pending["vm_launch_op_id"] and proof.get("prepare") != pending["attempt_id"]
-            and proof.get("cancelled", {}).get(pending["attempt_id"]) == pending["lease_gen"])
+            and cancel_proven(dict(pl, slots=pl.get("active_slots", [])), pending["vm_launch_op_id"],
+                              pending["attempt_id"], pending["lease_gen"]))
 
 
 def _idle_candidate(card, rec):
@@ -410,24 +473,33 @@ class _CancelReview:
 
     def _confirmed(self, rec, pending):
         return _agent_proof(rec, pending) or any(
-            r["state"] == "prepare_cancelled" and SR.matches(r, pending) for r in self.receipts)
+            r["state"] == "prepare_cancelled" and SR.matches(r, pending)
+            and cancel_proven(r, pending["vm_launch_op_id"], pending["attempt_id"], pending["lease_gen"]) for r in self.receipts)
+
+    def _plan(self, name, card, pending):
+        remote = next((e for e in self.errors if e.get("attempt_id") == pending["attempt_id"]
+                       and e.get("lease_gen") == pending["lease_gen"]), None)
+        fields, code = _cancel_plan(card, remote, self.now)
+        append = bool(card.get("append_cancel"))
+        self.jobs.append(dict(pending, pool_id=self.pid, mode="auto", drive_stage="cancel_prepare", session_name=name,
+                              previous_gen=pending["lease_gen"]-1, append_slot=append, shared_slot=append,
+                              **fields, **{k: card.get(k) for k in ("endpoint", "origin_op_id", "adopted", "attach_by")}))
+        return code
 
     def _resend(self, name, card, pending):
-        if self.provider.get("sync_protocol") != 1:
+        if self.provider.get("sync_protocol") != 1 or self.provider.get("prepare_cancel_protocol") != PREPARE_CANCEL_PROTOCOL:
+            self._defer(pending)
             return "sync_unavailable"
-        if self.jobs is not None:
-            append = bool(card.get("append_cancel"))
-            self.jobs.append(dict(pending, pool_id=self.pid, mode="auto", drive_stage="cancel_prepare", session_name=name,
-                                  previous_gen=pending["lease_gen"]-1, append_slot=append, shared_slot=append,
-                                  **{k: card.get(k) for k in ("endpoint", "origin_op_id", "adopted", "attach_by")}))
+        code = self._plan(name, card, pending) if self.jobs is not None else card["cancel_progress"]["last_error_code"]
         for receipt in self.receipts:
             if receipt["state"] == "prepare_cancelled" and receipt["attempt_id"] == pending["attempt_id"]:
                 self._defer(pending)
+                if SR.matches(receipt, pending):
+                    return "cancel_proof_missing"
                 return "generation_changed" if receipt.get("lease_gen") != pending["lease_gen"] else "identity_mismatch"
-        if not self.live:
-            return "provider_unverified"
-        code = card["cancel_progress"]["last_error_code"]
-        return code if code in SR.CANCEL_ERRORS else None
+        if code in SR.CANCEL_ERRORS:
+            return code
+        return None if self.live else "provider_unverified"
 
     def apply(self, name, card):
         pending = card_lifecycle.pending_cancel(card)
@@ -436,9 +508,7 @@ class _CancelReview:
             card["cancel_progress"] = self._legacy_progress(card, pending)
         reason = self._exchange_cancel(name, card, pending)
         if "cancel_progress" in card:
-            remote = next((e for e in self.errors if e.get("attempt_id") == pending.get("attempt_id")
-                           and e.get("lease_gen") == pending.get("lease_gen")), None)
-            _observe(card, self.now, reason, remote)
+            _observe(card, self.now, reason)
             self._warn_once(card["cancel_progress"])
         return before != card
 

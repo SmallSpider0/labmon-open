@@ -2934,7 +2934,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
     sessions = pstat.get("sessions") or []
     active_tasks = [x for x in grab["tasks"] if not x["terminal"]]
     history_tasks.sort(key=ended, reverse=True)
-    keys = ["online", "reconciled", "last_seen", "age_s", "sessions_complete", "guard_version", "isolation_protocol", "recovery_cancel_protocol", "drive_available", *sharing.FIELDS]
+    keys = ["online", "reconciled", "last_seen", "age_s", "sessions_complete", "guard_version", "isolation_protocol", "prepare_cancel_protocol", "recovery_cancel_protocol", "drive_available", *sharing.FIELDS]
     if is_own:
         keys.extend(("token", "configured", "host_label", "version", "os", "sessions_ok", "sessions_ambiguous", "sessions_error", "unnamed_session_count",
                      "last_valid_heartbeat_at", "last_reconciled_at", "recovery_gen", "control_gen", "colab_cli"))

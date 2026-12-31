@@ -1073,13 +1073,29 @@ def _restore_recovery(card):
     progress["provider_baseline"] = _norm_provider_baseline(progress.get("provider_baseline"))
 
 
+def _cancel_protocol(data):
+    from .. import colab_sync_receipts as SR
+    attempts = data.get("compat_attempts", 0)
+    step = data.get("last_step")
+    mode = data.get("cancel_mode")
+    block = data.get("cancel_block")
+    cap = data.get("cancel_capability")
+    protocol = data.get("cancel_protocol")
+    return dict(cancel_protocol=protocol if type(protocol) is int and protocol in (1, 2) else 0,
+                cancel_capability=cap if cap in SR.CAPABILITIES else None,
+                cancel_block=block if isinstance(block, str) and block in SR.CANCEL_ERRORS else None,
+                cancel_mode=mode if mode in ("probe_only", "compat") else "normal",
+                compat_attempts=min(SR.COMPAT_LIMIT, attempts) if type(attempts) is int and attempts >= 0 else SR.COMPAT_LIMIT,
+                last_step=step if step in SR.CANCEL_STEPS else None)
+
+
 def cancel_progress(start, baseline, seen, raw=None):
     """撤销时长只用看板时间。供给采样和实例同步各自保留登记水位。"""
     data = raw or {}
     phase = data.get("phase")
     code = data.get("last_error_code")
     count = data.get("retry_count")
-    return dict(started_at=start, provider_baseline=_norm_provider_baseline(baseline),
+    return dict(**_cancel_protocol(data), started_at=start, provider_baseline=_norm_provider_baseline(baseline),
                 agent_last_seen_at_start=_cancel_time(seen, 0),
                 phase=phase if phase in ("pending", "verifying", "blocked", "attention", "cancelled") else "pending",
                 retry_count=count if type(count) is int and count > 0 else 0,

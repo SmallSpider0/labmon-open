@@ -1370,7 +1370,7 @@
   "feat_colab_result_isolation_label": "Colab 未交付产物隔离",
   "feat_colab_result_isolation_desc": "供给端和受管实例均确认隔离协议后才可保留本地结果并复用",
   "feat_colab_prepare_cancel_label": "Colab 输入准备撤销",
-  "feat_colab_prepare_cancel_desc": "受管实例可随租约回报原代撤销记录",
+  "feat_colab_prepare_cancel_desc": "按启动号和代次核验撤销记录，已核实的旧版单槽可限次兼容撤销",
   "feat_colab_runtime_guard_label": "Colab 池独立看门狗",
   "feat_colab_runtime_guard_desc": "托管实例按租约代次保护结果并限时释放，实际启用以实例上报为准",
   "feat_colab_warm_reuse_label": "Colab 池互信热卡连续复用",

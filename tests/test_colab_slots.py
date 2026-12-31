@@ -1479,9 +1479,11 @@ class SlotLifecycle(_SlotFixture, MediumTest):
         job, = exchange([])
         host, cancel = _cancel_client(self, job, root)
         def remote(name, current, *, deadline=None, **control):
-            if not control:
-                return guard.read_guard_state(root)
-            return dict(accepted=guard.update_control(root, dict(current, **control), 71))
+            if not control.get("drive_action"):
+                return dict(guard.read_guard_state(root), prepare_cancel_capability="native")
+            accepted = guard.update_control(root, dict(current, **control), 71)
+            state = guard.read_guard_state(root)
+            return dict(state, accepted=accepted, **guard.prepare_summary(state))
         host._vm_status = remote
         host.auto_sync.step(cancel)
         receipt, = host.auto_sync.receipts()
@@ -1809,7 +1811,8 @@ class SlotLifecycle(_SlotFixture, MediumTest):
         self.assertTrue(leases._reject_start_ack(start, self.now+2, self.refusal())["rolled_back"])
         self.assertFalse(leases._reject_start_ack(start, self.now+3, self.refusal())["rolled_back"])
         def cancel(db, state, vm):
-            ack = dict(vm["append_cancel"], state="prepare_cancelled")
+            from tests.test_colab_auto_sync import cancel_receipt
+            ack = cancel_receipt(vm["append_cancel"])
             self.assertNotIn("release_after_cancel", vm)
             sync.exchange(db, self.pid, state, dict(sync_protocol=1), dict(sync_receipts=[ack]), self.now+4, [])
             self.assertNotIn("append_cancel", vm)
@@ -1831,7 +1834,8 @@ class SlotLifecycle(_SlotFixture, MediumTest):
         vm = self.card_from_disk()
         self.assertNotIn("stop_op_id", vm)
         self.assertTrue(vm["release_after_cancel"])
-        ack = dict(vm["append_cancel"], state="prepare_cancelled")
+        from tests.test_colab_auto_sync import cancel_receipt
+        ack = cancel_receipt(vm["append_cancel"])
         def exchange(db, state, card):
             from tests.test_colab_auto_sync import cancel_idle_sample
             card.update(guard_version=1, sync_protocol=1, guard_state="idle", result_state="not_required")
