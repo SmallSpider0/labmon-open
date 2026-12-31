@@ -248,7 +248,7 @@ class TestZipappBundle(LargeTest):
             self.assertIn("class EphemeralAgent", (wh / "labmon_agent.py").read_text(encoding="utf-8"))
             self.assertTrue((wh / "labmon_worker.py").is_file())
             self.assertTrue((wh / "worker" / "ops.py").is_file())
-            self.assertTrue((wh / "probe.py").is_file())
+            self.assertEqual((wh / "probe.py").read_bytes(), W._strip_py_source((W.HERE / "probe.py").read_text(encoding="utf-8")).encode())
 
 
 class TestZipappStripSource(SmallTest):
@@ -325,6 +325,15 @@ class TestZipappBundleFullAudit(MediumTest):
     """1c. 全包 20 文件校验：from_committed=False/True 一致性、py38 语法、定义与实测 Traceback 行号 100% 一致（#958）。"""
     TEST_DEADLINE_S = 30.0
 
+    def _installed_probe(self, zf, nm, stripped):
+        ast.parse(stripped, filename=nm, feature_version=(3, 8))
+        boot = {"__name__": "bundle"}
+        with mock.patch.dict(sys.modules, _ephemeral_runtime=LA):
+            exec(zf.read("__main__.py"), boot)
+        restored = boot["_restore_probe"](zf, zf.getinfo(nm)).decode()
+        self.assertEqual(restored, W._strip_py_source((W.HERE / nm).read_text(encoding="utf-8")))
+        return restored
+
     def test_zipapp_all_entries_lineno_traceback_and_committed_path(self):
         W._ZIPAPP_CACHE.clear()
         raw_fs = W.worker_zipapp_bytes(from_committed=False)
@@ -342,6 +351,8 @@ class TestZipappBundleFullAudit(MediumTest):
             self.assertGreaterEqual(len(names), 19)
             for nm in names:
                 stripped = zf.read(nm).decode("utf-8")
+                if nm == "probe.py":
+                    stripped = self._installed_probe(zf, nm, stripped)
                 t_new = ast.parse(stripped, filename=nm, feature_version=(3, 8))
                 self.assertIsNone(re.search(r"\b(__doc__|getdoc|cleandoc)\b", stripped), f"{nm} 不应存在运行时 docstring 依赖")
                 if nm == "_ephemeral_runtime.py":

@@ -230,12 +230,16 @@ def joint_versions(states):
     return versions, {rid: ns for rid, ns in pending.items() if latest[rid][0] >= versions.get(rid, 0)}
 
 
+def _generation(lane, gens):
+    return (lane.get("generation") or 0) >= gens.get(lane["joint"], 0)
+
+
 def current_row(lane, name, versions):
     rid = lane.get("joint")
     if not rid:
         return True
     gens, pending = versions
-    return (lane.get("generation") or 0) >= gens.get(rid, 0) and (rid not in pending or name in pending[rid])
+    return _generation(lane, gens) and (rid not in pending or name in pending[rid])
 
 
 def unavailable_rows(st):
@@ -257,29 +261,50 @@ def _matched_run(job, current, key, st):
         return dict(job, excl=mode(actual), share_gpu=actual.get("share_gpu"))
 
 
-def strip_aggregate(view, meta, original=None, keep=False):
-    """换代、冲突或落选时，摘要与它的完整性声明一起撤下。"""
-    if original and meta.get("stale_reason") == "partial" and (keep or view["plan"]["lanes"] == original.get("lanes")):
-        return
-    if view["plan"].pop("aggregate", None) is not None:
-        precision = dict(meta.get("precision") or {}, far_complete=False)
-        view["plan_meta"] = dict(meta, aggregate_complete=False, precision=precision)
+def strip_aggregate(view, meta, reason):
+    """撤下摘要时一起撤销完整性声明，只写固定原因码。"""
+    if view["plan"].pop("aggregate", None) is not None or meta.get("aggregate_strip_reason") or (meta.get("precision") or {}).get("far") or reason == "missing":
+        view["plan_meta"] = dict(meta, aggregate_complete=False, aggregate_strip_reason=reason,
+                                 precision=dict(meta.get("precision") or {}, far_complete=False))
+
+
+def _row_reason(j, actual, matched):
+    if j.get("run"):
+        # 已结束的运行行仅从近景退出。
+        if matched:
+            return "run_excl_changed" if matched is not j else None
+        return "run_restarted" if actual else None
+    if actual:
+        if any(actual.get(k) != v for k, v in P.run_identity(j).items()):
+            return "run_restarted"
+        if mode(j) != mode(actual):
+            return "run_excl_changed"
 
 
 def _filter_lane(ln, cur, live, versions, seen, st):
-    jobs, keep, sh = [], True, ln.get("shared")
+    jobs, reason, sh = [], None, ln.get("shared")
+    active = live if sh else cur
+    if ln.get("joint") and not _generation(ln, versions[0]):
+        reason = "joint_generation"
     for j in ln.get("jobs") or ():
         key = row_key(ln, j)
         if j.get("run"):
             m = _matched_run(j, cur, key, st)
-            keep = keep and m is j
             if m:
                 jobs.append(m)
-        elif not current_row(ln, key[-1], versions) or (sh and key[1] and (key in seen or seen.add(key))):
-            keep = False
-        elif key not in (live if sh else cur):
+        elif not current_row(ln, key[-1], versions):
+            reason = "joint_generation"
+            continue
+        elif sh and key[1] and (key in seen or seen.add(key)):
+            reason = "duplicate"
+            continue
+        elif key not in active:
             jobs.append(j)
-    return dict(ln, jobs=jobs), keep
+            continue
+        else:
+            m = None
+        reason = reason or _row_reason(j, active.get(key), m)
+    return dict(ln, jobs=jobs), reason
 
 
 def _project_member(st, leader, own, meta, live, versions, private=None):
@@ -302,14 +327,17 @@ def _project_member(st, leader, own, meta, live, versions, private=None):
                 lanes.append(dict({k: ln[k] for k in ("project", "root", "queue", "kind", "shared", "joint", "generation") if k in ln}, jobs=jobs))
             elif lanes[i] is not ln:
                 lanes[i] = dict(lanes[i], jobs=jobs + lanes[i]["jobs"])
-    keep = own
+    reason = None
     if live or versions[0] or isinstance(st.get("running"), list):
         seen, current = set(), {row_key(j, j): j for j in st.get("running") or ()}
         for i, ln in enumerate(lanes):
-            lanes[i], ok = _filter_lane(ln, current, live, versions, seen, st)
-            keep = keep and ok
+            lanes[i], invalid = _filter_lane(ln, current, live, versions, seen, st)
+            reason = reason or invalid
     out = dict(st, plan=dict(plan, lanes=lanes), plan_meta=meta)
-    strip_aggregate(out, meta, plan if own else None, keep=keep)
+    if not own:
+        strip_aggregate(out, meta, "not_winner")
+    if reason and plan.get("aggregate"):
+        out["plan_meta"] = dict(meta, aggregate_strip_reason=reason)
     if st.get("waiting") and not (own and not lanes and not st.get("plan_meta")):
         starts = {row_key(ln, j): j.get("t0")
                   for ln in lanes for j in ln.get("jobs") or () if not j.get("run")}
@@ -429,25 +457,47 @@ def _project_component(members, winner, meta, offline, skews):
     if any(private.get(h) is None for h in peers):
         meta = dict(meta, complete=False, stale_reason="peer_stale")
     # 独立请求只参与本机运行比对，不能占用其他主机的同名清单行。
-    live = set()
+    live = {}
     versions = joint_versions(members.values())
     for st in members.values():
         for j in st.get("running") or ():
             key = row_key(j, j)
             if key[1]:
-                live.add(key)
-        live.update(key for key in unavailable_rows(st) if key[1])
+                live[key] = j
+        for key in unavailable_rows(st):
+            if key[1]:
+                live.setdefault(key, None)
     if _policy_matches(meta, members):
         projected = {h: _project_member(st, leader, h == winner, meta, live, versions, private.get(h))
                      for h, st in members.items()}
         if not (len(members) > 1 or leader.get("plan_meta") or leader.get("running")) or not _conflict(projected, skews):
-            return projected
+            return _summary(projected, winner, meta)
         reason = "conflict"
     else:
         reason = "job_policy"
     # 整版拒绝，保留真实占用和待办，不从落选版本找替代行。
     meta = dict(meta, complete=False, stale_reason=reason)
-    return {h: _project_member(st, leader, False, meta, live, versions) for h, st in members.items()}
+    rejected = {h: _project_member(st, leader, False, meta, live, versions) for h, st in members.items()}
+    return _summary(rejected, winner, meta)
+
+
+def _summary(projected, winner, meta):
+    """成员共用发布者的撤销状态。只有发布者携带桶，落选副本不参与版本计算。"""
+    owner = projected[winner]
+    reason = meta.get("stale_reason")
+    if reason == "partial":
+        reason = next((r for s in projected.values() if (r := s["plan_meta"].get("aggregate_strip_reason"))
+                       and r != "not_winner"), None)
+        if not reason and owner["plan"].get("aggregate"):
+            return projected
+        reason = reason or "missing"
+    elif reason not in ("peer_stale", "job_policy", "conflict", "budget", "no_fc", "stale"):
+        reason = "invalid" if owner["plan"].get("aggregate") else None
+    if reason:
+        strip_aggregate(owner, owner["plan_meta"], reason)
+        for st in projected.values():
+            st["plan_meta"] = owner["plan_meta"]
+    return projected
 
 
 def project(states, homes=None, offline=(), skews=None, *, superseded=()):

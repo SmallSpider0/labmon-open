@@ -191,6 +191,7 @@
 
 - **依赖与选窗**。`forecast_engine._DepWindows` 预解析依赖键，按上游登记直接下游和完工事件。`_LaneWindow` 保存未满足计数和原序就绪下标。`advance` 核对最新结束时间，计数归零才插回。`_SimRunner._collect_reqs` 和 `forecast_pool._BacklogRunner._windows` 按剩余并发与执行池策略取窗，`_refill_priv` 按就绪数补齐私有行。`fluid_limit` 在依赖与就绪行交错时禁止跳步，整条车道等待时保留下次唤醒。`forecast_input._missing_files` 复用准入已确认的缺文件状态，按主机限制落点。
 - **跨事件复用**。`LaneFrontier` 只复用重新入窗且可选主机不变的并行候选。`WakeBook.early` 在试放前逐机校验资源版本、失效时刻和失败记录。换窗后只认覆盖全部主机的普通失败，末次复核仍逐行试放。`HostResIndex.snapshot` 按主机版本、释放区间、计划边界和跳过行缓存 `sched._CardJobs`。改期和回收使旧视图失效。限时钟在无满载卡时按原速推进，满载时按在跑成员和离卡状态复用 `pure.gpu_accounting(rates_only=True)` 的逐卡速率。收敛检查保留每遍反馈，只有清除待排行旧排期后的输入完全相同才复用上一遍完整结果。
+- **跨轮发布**。`worker.forecast.input._progress` 比较相邻采样，只跳过有运行或认领证据的行。`ForecastRuntime._publish` 统一判断边界与完整性，候选和已发布版各自保留整套索引、估时、房间和锚点。见[推演输入与发布](../worker.md#推演输入与发布)。
 - **整版投影**。`_policy_matches` 在选版和投影时逐台核对限长策略。双方均无版本可通过，缺失受限成员、版本不符或读取出错则降级。完整合规的权威版可接管。`_conflict` 只核对选中版，区分计划之间、缓存运行与计划、仅实时运行与计划、运行之间的独占重叠。回填查整机独占。策略失效或冲突时保留运行与待办，撤下整版未来排期，不回选或拼接旧版。
 - **运行与时钟**。`same_run` 供冲突检查和 `overview._occ_run_end` 按启动时刻识别重跑。起点取整差只用于匹配，独占区间严格左闭右开。`worker.pure.plan_skew` 识别已校时的联合私有行，运行与固定预订用原机时钟。项目页和池队列共用 `plan_view.queued_times`，共享排期按发布机校时一次。
 
@@ -209,7 +210,7 @@
 <a id="c115"></a>
 ### 115. 各卡与纯 CPU 占用时间线归并及视窗流式加载
 
-- `users._overview_occ` 在分窗前按可见物理机汇总 `overview.occ_meta`。状态取落机后的排期，拒绝原因计入 `plan_view.version`，字段见[占用历史接口](../api.md)。
+- `users._overview_occ` 在分窗前按可见物理机汇总 `overview.occ_meta`。状态取落机后的排期，`worker.plan_view.strip_aggregate` 撤销无效远景，分量共用的撤销原因计入 `plan_view.version`，落选副本不改变版本，字段见[占用历史接口](../api.md)。
 - **唯一实现（全量）**：`overview._keep_usage`、`store.query_usage`、`users.occ_days` / `occ_needs_usage`、`overview.occupancy` / `_far_occupancy` / `_occ_run_end` / `_occ_est` / `occ_meta` / `_par_gap`、`plan_view.far_plans` / `near_end` / `partial_meta`、`worker.pure._rel_t1` / `worker.forecast.par_hints`、`overview._pool_occupancy`、`pool.timeline_plan`、`users._overview_occ` / `_inline_occ`、`users._occ_host_plan_pins`、`users.clean_occ`、`users.view_occ`；前端 `estKindOf` / `occEstNote`（common.js）、`TIMELINE_STORE` / `createTimelineStore` / `tlStoreSyncOwner` / `tlStoreResetPlan` / `tlStoreIngestHistory` / `tlStoreIngestRunning` / `tlStoreMaterialize` / `occPlanVersion` / `occStableKey` / `occFullMatchesGen` / `occPlanAligned` / `occCurrentBase` / `occSource` / `occVisibleContext` / `occVisiblePoolInfo` / `occProjectionState` / `occStripHostsFromMap` / `occEffectiveMeta` / `occMetaSource` / `occMetaOf` / `occGapClip` / `tlMetaBarHtml` / `occDisplayedGen` / `occStaleAgeText` / `occStatusHint` / `occNearPinPrefetchH` / `occNeedPlanH` / `loadOverviewOcc` / `loadOverviewOccPlan` / `ensureOverviewOcc` / `TL_FAR` / `TL_FAR_HORIZON_S` / `buildBackendFarAggs` / `buildFarHorizonRow` / `tlFarLabel` / `tlFarOneSvg` / `tlFarBarsSvg` / `hostFarRow`（overview_js/home.js）
 - `overview._occ_history` 按主机、项目筛选、库身份、用量代次与分钟下界复用历史列。每次按精确时刻裁剪，重算卡号、车道、在跑和计划。
 - 总览与项目页共用 [占用历史接口](../api.md)。采集保留 7 天，首屏取 48 小时。更长窗口与单项目按 `store.USAGE_KEEP_S` 上限查库，单项目先核 `users.need_project_read`，仅返回该项目历史与在跑块。`_occ_run_end` 以采集时刻为下限，`occupancy` 按 `worker_slow` 或 `config.STALE_S` 标注最后状态时刻 `stale_at`。

@@ -67,7 +67,7 @@ def _handoff(entries: dict) -> tuple[dict, set]:
             lanes.append(lane)
         if hid in old:
             updates["plan"] = dict(plan, lanes=lanes)
-            protocol.strip_aggregate(updates, st.get("plan_meta") or {})
+            protocol.strip_aggregate(updates, st.get("plan_meta") or {}, "handoff")
         if updates:
             out[hid] = dict(entry, status=dict(st, **updates))
     return out, {h for h, ids in old.items() if ids & current}
@@ -105,6 +105,8 @@ def version(st: dict) -> str | None:
         parts = [meta.get("component_id"), meta["plan_version"]]
         if meta.get("stale_reason") in INVALID_REASONS:
             parts.append(meta["stale_reason"])
+        if meta.get("aggregate_strip_reason") not in (None, "not_winner"):
+            parts.append(meta["aggregate_strip_reason"])
         return protocol.digest(parts)
     return None
 
@@ -522,15 +524,19 @@ def _same_plan_member(host: dict, prev: dict, same_storage: Callable[[dict, dict
     meta = st["plan_meta"]
     if meta.get("stale_reason") not in _OCC_TRANSIENT or st.get("job_limit_error"):
         return False
-    prev_meta = before["plan_meta"]
-    if meta.get("job_limits") != prev_meta.get("job_limits"):
+    return _same_component(meta, before["plan_meta"]) and same_resources(st, before)
+
+
+def _same_component(meta: dict, previous: dict) -> bool:
+    if meta.get("aggregate_strip_reason") or meta.get("job_limits") != previous.get("job_limits"):
+        return False
+    if meta.get("planner_host") and meta["planner_host"] != previous.get("planner_host"):
         return False
     # 冷启动占位版只有本机输入，此时以投影分组和实际消费关系为准。
-    if meta.get("computed_at") and prev_meta.get("computed_at") and (
-            meta.get("component_id") != prev_meta.get("component_id")
-            or set(meta.get("input_versions") or ()) != set(prev_meta.get("input_versions") or ())):
-        return False
-    return same_resources(st, before)
+    if not meta.get("computed_at") or not previous.get("computed_at"):
+        return True
+    return (meta.get("component_id") == previous.get("component_id")
+            and set(meta.get("input_versions") or ()) == set(previous.get("input_versions") or ()))
 
 
 def carry_since(now: float | None) -> float:

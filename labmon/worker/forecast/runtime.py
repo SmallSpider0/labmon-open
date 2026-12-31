@@ -6,12 +6,12 @@ from itertools import groupby
 from operator import itemgetter
 from typing import Callable
 from .. import common as _C, plan_view as _PV
-from .process import FORECAST_PROCESS, ForecastProcess, _context
+from .process import FORECAST_PROCESS, ForecastProcess, _context, _state
 from .protocol import Budget, FrozenIR
 from .solvers import solve_selected
 from .base import _ForecastTimeout, _forecast_start
 from .collect import _Collect
-from .input import _FrozenDict, _ForecastBackoff, _same_events, build_forecast_input
+from .input import _FrozenDict, _ForecastBackoff, _progress, _same_events, build_forecast_input
 from .keys import _plan_changes
 from .result import solve_forecast
 
@@ -115,31 +115,15 @@ def _initial():
                 _forecast_retry=None, _prev_plan_epoch=0)
 
 
-def _empty_partial(w, result, key):
-    """同一批输入没有新预测时保留旧版。换主、策略变化和正常清空仍按新结果发布。"""
-    if w.plan_key is None or not w.plan_meta or result["plan_meta"].get("stale_reason") != "partial":
-        return False
-    if result["starts"] or result["plan_meta"].get("aggregate_complete") or any(v.get("rows") for v in result["plan_peers"].values()):
-        return False
-    projects = (result["plan"].get("aggregate") or {}).get("projects", {})
-    if any(row["eta"] for row in projects.values()):
-        return False
-    valid = w.starts or w.plan_meta.get("aggregate_complete")
-    return bool(valid) and _same_events(key, w.plan_key)
-
-
-def _regresses(w, fc, result, stats):
-    """同一主规划机、同一批硬事件才保留旧远景。"""
+def _regresses(w, result):
     old, meta = w.plan_meta or {}, result["plan_meta"]
-    shorter = meta["exact_until"] < old.get("exact_until", 0)
-    if shorter and fc.key == w.plan_key:
-        return True
-    if not stats["partial"] or old.get("planner_host") != meta["planner_host"]:
+    if (meta.get("complete") or not old.get("computed_at") or old.get("planner_host") != meta.get("planner_host")
+            or meta.get("aggregate_complete") and not old.get("aggregate_complete")):
         return False
-    lost = (old.get("aggregate_complete") and not meta["aggregate_complete"]
-            or "aggregate" in w.plan and not result["plan"].get("aggregate"))
-    recent = meta["computed_at"] - old.get("computed_at", 0) < _C.FORECAST_EVERY
-    return (lost or shorter and recent) and _same_events(fc.key, w.plan_key)
+    return (meta["exact_until"] < old.get("exact_until", 0)
+            or old.get("aggregate_complete") and not meta.get("aggregate_complete")
+            or "aggregate" in w.plan and not result["plan"].get("aggregate")
+            or w.starts and not result["starts"] and not meta.get("aggregate_complete"))
 
 
 class ForecastRuntime:
@@ -157,7 +141,9 @@ class ForecastRuntime:
             self.process.close()
             self.process = None
         self.pending = None
-        self.accepted = 0
+        self.accepted = self.seq = self.now = 0
+        self.latest = self.deferred = self.candidate = None
+        self.invalid = False
         self.status_frame = None
 
     def reset(self):
@@ -169,64 +155,99 @@ class ForecastRuntime:
         return self.published.get("occ")
 
     def publish(self, result, diag, occ, retry):
+        if result:
+            self.invalid = False
+            self.candidate = None
         self.published = dict(self.published, **result, forecast_diag=diag, _forecast_retry=retry, occ=occ)
 
     def forecast(self, w, queues, reqs, limits, now, pol):
-        """本轮采集、求解和诊断全部完成后一次发布，超时只更新诊断。"""
         marks = {"start": _time.monotonic(), "passes": 0,
                  "periodic": w.plan_key is not None and now - w.plan["t"] >= _C.FORECAST_EVERY}
         token = _forecast_start.set(marks["start"])
         samples, result, fc = {}, {}, None
-        old = w.plan_key
+        aborted = False
         try:
             fc = build_forecast_input(w, queues, reqs, limits, now, pol, samples=samples, marks=marks)
             marks["solve"] = _time.monotonic()
             if self.process and self._dispatch(w, fc, marks, samples):
                 return
             if fc.reuse:
-                result = solve_forecast(fc, marks)
+                solve_forecast(fc, marks)
             else:
+                self._observe(w, fc)
+                self._begin(w, fc, marks)
                 prior = (w.plan_meta or {}).get("horizon_covered_s")
-                if prior and old and _same_events(fc.key, old):
+                if prior and not self.invalid:
                     marks["prev_horizon"] = prior
-                data = solve_selected(FrozenIR(fc), Budget(marks["start"], marks=marks)).unpack(marks)
-                if _empty_partial(w, data, fc.key):
-                    samples = {}
-                    marks["empty_partial"] = True
-                else:
-                    result = data
+                result = solve_selected(FrozenIR(fc), Budget(marks["start"], marks=marks)).unpack(marks)
+                marks.update(state=_state(marks), refinement=0)
         except _ForecastBackoff:
-            aborted = False
+            pass
         except _ForecastTimeout:
             self._cancel()
             samples = {}
             aborted = True
-        else:
-            aborted = False
+            marks["state"] = "timeout"
         finally:
             _forecast_start.reset(token)
-        self._publish(w, fc, pol, now, marks, result, aborted, old)
-        vars(w).update(samples)
+        if self._publish(w, fc, pol, now, marks, result, aborted) or not result:
+            vars(w).update(samples)
 
     def _cancel(self):
         if self.process and self.pending:
             self.process.submit(None)
-            self.pending = None
+            self.pending = self.deferred = None
+
+    def _observe(self, w, fc):
+        # 相邻采样逐跳核对，避免数轮前已运行、现已完工的行被误当作撤单。
+        self.now = fc.as_of
+        previous = (self.latest or w.plan_key) if self.pending or w.plan_key is not None else None
+        self.latest = fc.key
+        if previous is not None and _progress(previous, fc.key):
+            return True
+        self.invalid = True
+        self.candidate = None
+        return False
+
+    def _begin(self, w, fc, marks):
+        proc = self.process
+        stage = proc.stage if proc and self.pending else None
+        trigger = _trigger(w.plan_key, fc.key, w.plan, fc.as_of, {})
+        self.seq = proc.submit(fc) if proc else self.seq + 1
+        trigger.update(request_seq=self.seq, preempted=stage is not None, preempted_stage=stage)
+        marks["trigger"] = trigger
+        if proc:
+            marks.pop("retry_key", None)
+            self.pending = (_context(fc), marks, self.seq)
+            self.deferred = None
 
     def _dispatch(self, w, fc, marks, samples):
-        proc = self.process
-        assert proc is not None
         vars(w).update(samples)
         if fc.reuse:
-            if self.pending and self.pending[2] != self.accepted:
+            self.latest, self.now = fc.key, fc.as_of
+            self.deferred = None
+            cancelled = bool(self.pending)
+            if self.pending:
+                if self.seq == self.accepted or _same_events(fc.key, self.pending[0].key, True):
+                    self.poll(w)
+                    return True
+                self._finish(w, *self.pending[:2], "cancelled")
                 self._cancel()
-            return self.poll(w)
-        prior = self.pending and self.pending[0]
-        if prior and fc.as_of - prior.as_of < _C.FORECAST_EVERY and _same_events(fc.key, prior.key, True):
+            self.latest, self.invalid, self.candidate = w.plan_key, False, None
+            return cancelled
+        stable = self._observe(w, fc)
+        if self.pending and stable:
+            prior = self.pending[0]
+            if fc.as_of - prior.as_of < _C.FORECAST_EVERY:
+                # 只留最后一份新输入。当前请求先冲深档，终结后立即接续。
+                self.deferred = None if _same_events(fc.key, prior.key, True) else (fc, marks)
+                self.poll(w)
+                return True
+            self.deferred = None
             self.poll(w)
-            return True
-        marks.pop("retry_key", None)
-        self.pending = (_context(fc), marks, proc.submit(fc))
+            if self.pending:
+                self._finish(w, *self.pending[:2], "timeout")
+        self._begin(w, fc, marks)
         return True
 
     def poll(self, w):
@@ -235,31 +256,60 @@ class ForecastRuntime:
         fc, marks, serial = self.pending
         finished = self.process.request is None
         frame = self.process.poll()
-        if not frame:
-            if finished:
-                self.pending = None
-            return False
-        received = _time.monotonic()
-        seq, _, result, stats = frame
-        if seq != serial or _regresses(w, fc, result, stats) or _empty_partial(w, result, fc.key):
-            return False
-        result.update(plan_key=_FrozenDict(fc.key, **result["plan_key"]), _plan_anchors=fc.next_anchors)
-        self.accepted = serial
-        timing = dict(marks, **stats)
-        timing.update(start=marks["start"], stage_start=stats["start"], received=received)
-        self._publish(w, fc, fc.policy, fc.as_of, timing, result, False, w.plan_key)
-        if stats["final"]:
+        accepted = False
+        if frame:
+            seq, stage, result, stats = frame
+            if seq != serial:
+                return False
+            timing = dict(marks, **stats)
+            timing.update(start=marks["start"], stage_start=stats["start"], received=_time.monotonic(),
+                          refinement=stage, state=stats.get("state") or _state(stats, not stats["final"]))
+            result.update(plan_key=_FrozenDict(fc.key, **result["plan_key"]), _plan_anchors=fc.next_anchors)
+            accepted = self._publish(w, fc, fc.policy, fc.as_of, timing, result, False)
+            if accepted:
+                self.accepted = serial
+            finished = stats["final"]
+        elif finished and getattr(self.process, "terminal", None):
+            accepted = self._finish(w, fc, marks, self.process.terminal)
+        if finished:
             self.pending = None
+            if self.deferred:
+                self._begin(w, *self.deferred)
+        return accepted
+
+    def _finish(self, w, fc, marks, state):
+        diag = w.forecast_diag or {}
+        if diag.get("request_seq") != self.seq:
+            marks.update(state=state, passes=0)
+            self._publish(w, fc, fc.policy, fc.as_of, marks, {}, False)
+        else:
+            self.published["forecast_diag"] = dict(diag, state=state)
+        return self._release(w, state)
+
+    def _release(self, w, state):
+        if not self.candidate or state not in ("capped", "exhausted", "timeout"):
+            return False
+        rank, result, occ = self.candidate
+        if self.now - w.plan_meta.get("computed_at", 0) < _C.FORECAST_EVERY:
+            return False
+        self.publish(result, dict(w.forecast_diag, state=state, decision="expired", published_seq=rank[-1]), occ, None)
         return True
 
-    def _publish(self, w, fc, pol, now, marks, result, aborted, old):
+    def _publish(self, w, fc, pol, now, marks, result, aborted):
         last = w.forecast_diag or {}
         occ, marks["drift"] = self._changes(w, result, pol, aborted, last)
         marks["end"] = _time.monotonic()
-        diag, retry = w._diagnose(fc, marks, aborted, result, now, old, last)
-        if "refinement" in marks:
-            diag["refinement"] = marks["refinement"]
+        diag, retry = w._diagnose(fc, marks, aborted, result, now, w.plan_key, last)
+        if result and not self.invalid and _regresses(w, result):
+            meta = result["plan_meta"]
+            rank = (meta["aggregate_complete"], meta["exact_until"], now, self.seq)
+            if not self.candidate or rank >= self.candidate[0] or now - self.candidate[0][2] >= _C.FORECAST_EVERY:
+                self.candidate = rank, result, occ
+            diag["decision"] = "candidate"
+            self.published["forecast_diag"] = diag
+            return self._release(w, diag["state"])
         self.publish(result, diag, occ, retry)
+        return bool(result) or aborted and self._release(w, "timeout")
 
     def _changes(self, w, result, pol, aborted, last):
         occ = self.occ
@@ -297,8 +347,6 @@ _COUNTERS = ("input_jobs", "input_lanes", "dep_edges", "pass_completed", "ticks"
 
 def _reason(marks, old, key, periodic):
     # 命中直接返回，定时重算即使值相等也会换成新键。
-    if marks.get("empty_partial"):
-        return "empty_partial"
     if marks.get("backoff"):
         return "backoff"
     if old is None:
@@ -336,21 +384,26 @@ def _timings(diag, marks):
         diag[name + "_ms"] = round(1000 * max(0., duration), 3)
 
 
-def _forecast_diag(old, key, plan, now, marks, aborted, result, host, versions, jobs):
+def _trigger(old, key, plan, now, marks) -> dict:
     age = now - plan["t"] if plan["t"] else None
-    periodic = marks.get("periodic", False)
-    reason = _reason(marks, old, key, periodic)
+    periodic = marks.get("periodic", age is not None and age >= _C.FORECAST_EVERY)
+    changed = [] if old is None or old is key else _plan_changes(old, key)
+    return dict(reason=_reason(marks, old, key, periodic), periodic=periodic, changed=changed,
+                hard_changed=bool(changed and not _same_events(key, old)),
+                prev_age_s=None if age is None else round(age, 3))
+
+
+def _forecast_diag(old, key, plan, now, marks, aborted, result, host, versions, jobs):
     stats = marks.get("drift") or _plan_drift(plan, result["plan"], host)
-    diag = dict(stats, reason=reason, periodic=periodic, prev_age_s=None if age is None else round(age, 3),
-                changed=[] if old is None or old is key else _plan_changes(old, key),
+    trigger = marks.get("trigger") or _trigger(old, key, plan, now, marks)
+    diag = dict(stats, **trigger, decision="published" if result else "retained",
                 peer_version=max(versions, default=None),
                 peer_age_max_s=round(max(0, now - min(versions)), 3) if versions else None,
                 aborted=aborted, passes=marks["passes"])
     diag.update((name, marks.get(name, 0)) for name in _COUNTERS)
     diag.update(pass_started=marks["passes"], partial=bool(result and marks.get("partial")),
                 abort_phase=marks.get("phase", "input") if aborted else None)
-    if "stage_s" in marks:
-        diag["stage_s"] = marks["stage_s"]
+    diag.update((k, marks[k]) for k in ("stage_s", "refinement", "state") if k in marks)
     _timings(diag, marks)
     return diag
 
