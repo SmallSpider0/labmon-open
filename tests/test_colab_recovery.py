@@ -1,5 +1,6 @@
 """托管热卡失联后的同实例恢复。全部身份和会话均为离线合成。"""
 import json
+import math
 from unittest.mock import patch
 
 from labmon import agent, colabpool as pool, ephemeral, store, users
@@ -395,7 +396,7 @@ class GuardRecovery(RecoveryBase):
         status.return_value = dict(running=[], waiting=[], info=dict(gpus=[]))
         return vm, probe, status
 
-    def test_cancel_probe_and_final_claim(self):
+    def _prepare_cancel_claim(self, sampled):
         vm, old, status = self.prepare_vm()
         self.enterContext(patch.object(labmon_agent, "_check_vram_zero", return_value=(True, "")))
         self.delivered()
@@ -404,6 +405,10 @@ class GuardRecovery(RecoveryBase):
         state = vm_guard.read_guard_state(vm.root)
         vm_guard.publish_guard_state(vm.root, dict(state, result_state="confirmed"))
         proof = vm_guard.cancel_probe(vm.root, request)
+        verified = vm_guard.read_guard_state(vm.root)
+        self.assertIsInstance(verified["cancel_verified_mono"], float)
+        # 只固定这份凭证的采样时刻，保留探测写入的身份和恢复状态。
+        vm_guard.publish_guard_state(vm.root, dict(verified, cancel_verified_mono=sampled))
         with self.assertRaises(ValueError):
             vm_guard._claim_recovery(vm.root, old, start=True)
         self.assertTrue(proof["agent_absent"])
@@ -411,12 +416,16 @@ class GuardRecovery(RecoveryBase):
         self.heartbeat(dict(proof, receipt_id="cancel"))
         self.release(self.confirmation())
         stop, = self.stops()
-        identity = stop["payload"]["cancel_identity"]
+        return vm, vm_guard.identity(state), status, stop["payload"]["cancel_identity"]
 
-        sampled = vm_guard.read_guard_state(vm.root)["cancel_verified_mono"]
+    def test_cancel_probe_and_final_claim(self):
+        sampled = 508.0  # 加上 90 秒再回减，恰好落在失效点。
+        vm, expected, status, identity = self._prepare_cancel_claim(sampled)
+
         def claim(**kw):
-            return vm_guard.claim_release(vm.root, vm_guard.identity(state), now_mono=sampled+1, immediate=True, **kw)
-        self.assertFalse(vm_guard.claim_release(vm.root, vm_guard.identity(state), now_mono=sampled+90,
+            return vm_guard.claim_release(vm.root, expected, now_mono=sampled+1, immediate=True, **kw)
+
+        self.assertFalse(vm_guard.claim_release(vm.root, expected, now_mono=sampled+90,
                                                 immediate=True, cancel_identity=identity))
         self.assertFalse(claim())
         self.assertFalse(claim(cancel_identity=dict(identity, generation=99)))
@@ -431,6 +440,19 @@ class GuardRecovery(RecoveryBase):
         self.assertTrue(final["release_claimed"])
         self.assertFalse(vm_guard.recovery_protected(final))
         self.assertEqual((vm.source / "out/result").read_text(), "唯一结果")
+
+    def test_cancel_claim_straddles_proof_ttl(self):
+        sampled = 508.73153527437904
+        vm, expected, _, identity = self._prepare_cancel_claim(sampled)
+        # 加法向下舍入，失效点落在两个相邻浮点数之间。先试过期，成功认领会消耗凭证。
+        before = sampled + vm_guard.PROOF_TTL
+        after = math.nextafter(before, math.inf)
+        self.assertLess(before - sampled, vm_guard.PROOF_TTL)
+        self.assertGreater(after - sampled, vm_guard.PROOF_TTL)
+        self.assertFalse(vm_guard.claim_release(vm.root, expected, now_mono=after,
+                                                immediate=True, cancel_identity=identity))
+        self.assertTrue(vm_guard.claim_release(vm.root, expected, now_mono=before,
+                                               immediate=True, cancel_identity=identity))
 
     def test_cancel_rechecks_queue_gpu_and_retained_result(self):
         vm, old, status = self.prepare_vm("CPU")
