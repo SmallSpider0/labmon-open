@@ -298,6 +298,65 @@ class FarVisibilityTest(MediumTest):
         self.assertIsNone(view["projects"][0]["all_done_ts"])
         self.assertIs(view["jobs_done_complete"], False)
 
+    def _mixed_near(self, historical):
+        pid = "p-alice"
+        q = dict(project=pid, root="/proj", queue="q", shared="domain", joint="rid-a", generation=3)
+        todo = dict(q, ctl="v1", jobs=["active", "started"], claimed=["active"], requirements={})
+        st, peer = self.host["status"], self.peer["status"]
+        st.update(todo=[todo], waiting=[], running=[dict(q, name="active", gpus=[0], t0=NOW - 60, t1=NOW + H)])
+        peer.update(t=NOW + 3, running=[dict(q, name="started", gpus=[0], t0=NOW + 1, t1=NOW + H)])
+        agg = aggregate([["p-bob", "a100", 3, 1]], {"p-bob": NOW + 4 * H}, H)
+        if historical:
+            peer["todo"] = [dict(todo, jobs=list(todo["jobs"]))]
+            todo["jobs"].append("finished")
+        else:
+            todo["jobs"].append("near")
+            peer["todo"] = [dict(todo, claimed=["active", "started"])]
+            job = dict(name="near", host=self.host["id"], gpus=[1], t0=NOW + 60, t1=NOW + H)
+            st["plan"]["lanes"] = [dict(q, jobs=[job])]
+            agg["joint"] = {"rid-a": [3, PV.protocol.digest(["near", "started"]), "v1"]}
+            agg["projects"][pid] = dict(eta=NOW + H, total=2, joint_counts={"rid-a": 2})
+        publish(self.host, agg, covered=2 * H, skew=0)
+        self.snap["projects"][0]["all_done_ts"] = NOW + H
+        self.refresh()
+        selected = PV.hosts(self.snap["hosts"][:2])
+        self.assertIn("aggregate", selected[0]["status"]["plan"])
+        self.assertEqual(selected[1]["status"]["plan_meta"]["aggregate_strip_reason"], "not_winner")
+        plans = list(PV.far_plans(selected))
+        allowed = {h["id"] for h in selected}
+        self.assertFalse(PV.uncovered_projects(selected, [], allowed))
+        meta = {}
+        U._far_meta(plans, allowed, {pid}, set(), set(), meta)
+        self.assertNotIn(pid, meta.get("missing", ()))
+        if not historical:
+            self.assertEqual(meta["jobs_done_ts"], NOW + H)
+
+    def test_mixed_near_and_obsolete_todo_by_viewer(self):
+        self.snap["hosts"] = [self.host, self.peer]
+        for historical in (False, True):
+            self.host["status"]["plan"]["lanes"] = []
+            self._mixed_near(historical)
+            for viewer in (self.alice, self.boss):
+                lite, full = (U.view(viewer, self.snap, lite=flag) for flag in (True, False))
+                for key in ("jobs_done_ts", "jobs_done_complete", "occ_plan_end", "occ_meta"):
+                    self.assertEqual(lite.get(key), full.get(key))
+                for view in (lite, full):
+                    self.assertIsNot(view.get("jobs_done_complete"), False)
+                    if viewer == self.alice:
+                        self.assertEqual(view["projects"][0]["all_done_ts"], NOW + H)
+                        self.assertEqual(view["jobs_done_ts"], NOW + H)
+                    else:
+                        self.assertNotIn("p-alice", [p["id"] for p in view["projects"]])
+                        self.assertEqual(view["jobs_done_ts"], NOW + 4 * H)
+                    for host in (self.host, self.peer):
+                        info = view["occ_meta"][host["id"]]
+                        self.assertEqual(info["plan_state"], "ready")
+                        self.assertIn("pool:a100", info["far_slots"])
+        self.snap["projects"][0]["lanes"] = [dict(host="pool:hidden", unfinished=1)]
+        for lite in (True, False):
+            view = U.view(self.alice, self.snap, lite=lite)
+            self.assertIsNone(view["projects"][0]["all_done_ts"])
+
     def test_member_scope_anonymous_merge_and_windows(self):
         before = deepcopy(self.snap)
         lite = U.view(self.alice, self.snap, lite=True)

@@ -165,22 +165,18 @@ class FarPlan:
 
     @cached_property
     def joint_progress(self):
-        states = [h["status"] for h in self.entries if version(h.get("status") or {}) == self.key]
+        members = [h for h in self.entries if version(h.get("status") or {}) == self.key]
+        states = [h["status"] for h in members]
         evidence = {}
         _, pending = protocol.joint_versions(states, evidence)
-        waiting = _pending_names(states, evidence, pending)
+        progress = _joint_rows(members, self.base, pending, evidence, self.data)
         covered = {}
-        for rid, names in pending.items():
-            lane = evidence[rid]
-            project = lane.get("project")
+        for rid, rows in progress.items():
+            project = rows.lane.get("project")
             count = self.projects.get(project, {}).get("joint_counts", {}).get(rid)
-            if count is None or (rid, "revoked") in evidence:
-                continue
-            # 发布后才开跑的行仍在原摘要内。完整待办超数时，扣除后必须恰好匹配。
-            if len(names) > count and len(waiting[rid]) == count:
-                names = waiting[rid]
-            if _joint_covered(self.data, lane, names, count):
-                covered[project, rid] = names, waiting[rid]
+            original = rows.published(count, self.data["joint"][rid][1])
+            if original is not None:
+                covered[project, rid] = original, rows.waiting
         return states, covered
 
     def project_eta(self, project):
@@ -246,28 +242,90 @@ def far_plans(entries, *, fallback=None):
             yield FarPlan(source, key, data, entries, (ref or {}).get("uncovered", ()))
 
 
-def _pending_names(states, evidence, pending):
-    """认领取最新完整清单，运行取同版各机。路径相同也要核对登记与代次。"""
-    waiting = {rid: names.difference(evidence[rid].get("claimed") or ()) for rid, names in pending.items()}
-    for st in states:
-        for job in st.get("running") or ():
-            rid = job.get("joint")
-            if rid not in waiting:
-                continue
-            lane = evidence[rid]
-            if job.get("generation") == lane.get("generation") and protocol.row_key(job, job) == protocol.row_key(lane, job):
-                waiting[rid].discard(job["name"])
-    return waiting
+def _joint_rows(members, base, pending, evidence, data):
+    progress = {rid: _JointRows(evidence[rid], names) for rid, names in pending.items()
+                if (rid, "revoked") not in evidence and _joint_eligible(data, evidence[rid])}
+    for member in members:
+        _note_progress(member, base, progress)
+    return progress
 
 
-def _joint_covered(data, lane, names, count):
-    if lane.get("frozen") or lane.get("verify") or not _joint_control(data, lane) or len(names) > count:
+def _joint_eligible(data, lane):
+    if lane.get("frozen") or lane.get("verify") or lane.get("drain") or not _joint_control(data, lane):
         return False
-    _, digest, stamp = data["joint"][lane["joint"]][:3]
-    ctl = lane["ctl"]
-    if stamp != ctl and stamp != WP.control_stamp(ctl):
-        return False
-    return len(names) < count or protocol.digest(sorted(names)) == digest
+    stamp = data["joint"][lane["joint"]][2]
+    return stamp == lane["ctl"] or stamp == WP.control_stamp(lane["ctl"])
+
+
+class _JointRows:
+    """当前待排只扣最新认领和同版运行。旧清单只供还原发布集合。"""
+
+    def __init__(self, lane, names):
+        self.lane = lane
+        self.names = names
+        self.waiting = names.difference(lane.get("claimed") or ())
+        self.early_runs: set = set()
+        self.early_claims: set = set()
+        self.samples: list = []
+        self.planned: set = set()
+
+    def matches(self, row):
+        return (row.get("generation") == self.lane.get("generation")
+                and protocol.row_key(row, {}) == protocol.row_key(self.lane, {}))
+
+    def sample(self, lane, early):
+        if "requirements" not in lane or lane.get("ctl") != self.lane["ctl"]:
+            return
+        if lane.get("frozen") or lane.get("verify") or lane.get("drain"):
+            return
+        self.samples.append(lane)
+        if early and lane.get("claimed"):
+            self.early_claims.update(set(lane["claimed"]).intersection(lane["jobs"]))
+
+    def candidates(self, required):
+        yield self.names
+        yield required | self.planned
+        for lane in self.samples:
+            # 每份认领独立还原，避免把不同采样时刻的认领拼成一个版本。
+            names = set(lane["jobs"])
+            yield names
+            names = names - self.early_runs
+            yield names
+            yield names.difference(lane.get("claimed") or ())
+
+    def published(self, count, digest):
+        # W 必须全部在发布集合 P 内。N - P 即使已开跑，也须有发布前运行或认领证据。
+        # 历史认领若已释放，该行会回到 W，不能再从当前待排中扣掉。
+        required = self.waiting | self.names.difference(self.early_runs, self.early_claims)
+        if count is None or len(required) > count:
+            return None
+        candidates = (required,) if len(required) == count else self.candidates(required)
+        for names in candidates:
+            if len(names) == count and required <= names and protocol.digest(sorted(names)) == digest:
+                return names
+        return None
+
+
+def _matching_rows(progress, items):
+    for item in items or ():
+        rows = progress.get(item.get("joint"))
+        if rows and rows.matches(item):
+            yield rows, item
+
+
+def _note_progress(member, base, progress):
+    st = member["status"]
+    cutoff = base + clock_skew(member) if base is not None else 0
+    sampled = _num(st.get("t")) or 0
+    for rows, job in _matching_rows(progress, st.get("running")):
+        rows.waiting.discard(job["name"])
+        # since 可早于实际开跑。缺 t0 时，只能用已观测到运行的采样时刻。
+        if 0 < (_num(job.get("t0")) or sampled) <= cutoff:
+            rows.early_runs.add(job["name"])
+    for rows, lane in _matching_rows(progress, st.get("todo")):
+        rows.sample(lane, 0 < sampled <= cutoff)
+    for rows, lane in _matching_rows(progress, protocol._lanes(st)):
+        rows.planned.update(j["name"] for j in lane.get("jobs") or () if not j.get("run"))
 
 
 def _pending_signatures(plan, project):
@@ -287,7 +345,7 @@ def _pending_signatures(plan, project):
     if len(names) != len(set(names)):
         return ()
     candidates = (names,) if len(names) == len(queued) else (names, queued)
-    return tuple(protocol.digest(sorted(ns)) for ns in candidates if ns)
+    return tuple(protocol.digest(sorted(ns)) for ns in candidates)
 
 
 def _only_joint(states, project, counts):
@@ -309,21 +367,25 @@ def project_ends(entries: dict, project: str, *, fallback=None) -> dict:
 
 def _unplaced(group, visible, covered):
     states = [h["status"] for h in group.values()]
-    placed = {protocol.row_key(ln, j) for st in states for ln in (st.get("plan") or {}).get("lanes") or ()
+    placed = {protocol.row_key(ln, j) for st in states for ln in protocol._lanes(st)
               for j in ln.get("jobs") or () if j.get("t1")}
     for st in states:
         placed.update(protocol.unavailable_rows(st))
         placed.update(protocol.row_key(j, j) for j in st.get("running") or ())
+    versions = protocol.joint_versions(states)
     for h in visible.intersection(group):
         st = group[h]["status"]
-        yield from _uncovered_lanes(h, st, placed, covered)
+        yield from _uncovered_lanes(h, st, placed, covered, versions)
 
 
-def _uncovered_lanes(h, st, placed, covered):
+def _uncovered_lanes(h, st, placed, covered, versions):
     key = version(st)
     for lane in st.get("todo") or ():
         p = lane.get("project")
-        if (key, p) not in covered and any(protocol.row_key(lane, {"name": n}) not in placed for n in lane.get("jobs") or ()):
+        if (key, p) not in covered and any(
+            protocol.current_row(lane, n, versions) and protocol.row_key(lane, {"name": n}) not in placed
+            for n in lane.get("jobs") or ()
+        ):
             yield h, p
 
 

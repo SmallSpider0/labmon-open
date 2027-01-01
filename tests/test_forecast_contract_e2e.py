@@ -228,6 +228,74 @@ class ForecastContractTest(LargeTest):
         self.assertEqual(card["all_done_ts"], eta)
         self.assertEqual(self._read_project()["all_done_ts"], eta)
 
+    def _progress_frame(self, publication, peer, runs, delay):
+        pid = peer["project"]
+        self.clock.set(self.now + delay)
+        hosts = self._hosts(publication, peer=peer, delay=delay, skews={"a": delay, "b": delay})
+        for host, job in zip(hosts, runs):
+            host["status"]["running"] = [job]
+        snap = self._timeline(hosts, self.now + delay)
+        selected = {h["id"]: h for h in snap["hosts"]}
+        st = selected["a"]["status"]
+        plans = {j["name"]: j for ln in st["plan"]["lanes"] for j in ln["jobs"]}
+        waiting = set(peer["jobs"]).difference(peer["claimed"], (j["name"] for j in runs))
+        jobs = [dict(id=n, lane="batch", status="queued") for n in sorted(waiting)]
+        jobs.extend(dict(id=j["name"], lane="batch", status="running", eta_ts=j["t1"]) for j in runs)
+        ln = dict(id="batch", host="pool:pool-a", root=peer["root"], queue="q", plan_version=plan_view.version(st))
+        collect._queued_times(jobs, plans, self.now, pid, exact=True)
+        collect.summarize_lane_jobs(ln, jobs)
+        project = dict(id=pid, lanes=[ln], jobs=jobs)
+        ends = plan_view.project_ends(selected, pid)
+        collect._recompute_all_done_ts(project, self.now, ends)
+        if publication["plan_meta"]["complete"]:
+            self.assertFalse(ends)
+            eta = max(j["t1"] for j in plans.values())
+        else:
+            eta = publication["plan"]["aggregate"]["projects"][pid]["eta"]
+            self.assertEqual(pool._pool_far_end("pool-a", selected, self.now), eta)
+            self.assertIsNone(pool._pool_far_end("pool-b", selected, self.now))
+            self.assertEqual(pool._pool_drain_stats("pool-a", {"hosts": ["a"]}, selected,
+                                                   [dict(id="a", online=True)], self.now), (eta, False))
+        self.assertEqual(project["all_done_ts"], eta)
+        proj = serve.Project(pid)
+        state.save_json(proj.out / "snapshot.json", project)
+        snap["projects"] = serve.Overview([proj]).proj_info()
+        state.save_json(state.overview_snapshot_path(), snap)
+        frame = self.frame("alice")
+        self.assertEqual(self._read_project()["all_done_ts"], eta)
+        self.assertEqual(frame["view"]["projects"][0]["all_done_ts"], eta)
+        self.assertIsNot(frame["view"].get("jobs_done_complete"), False)
+        self.assertEqual(frame["view"]["jobs_done_ts"], eta)
+        self.assertEqual(frame["view"]["occ_plan_end"], eta)
+        self.assertEqual(frame["full"]["plan_end"], eta)
+
+    def test_joint_continuous_publications(self):
+        from tools import forecast_bench
+        pid = "public-run"
+        q = dict(lane(pid, 16, joint="reg"), root="/jobs/public-run", generation=3, ctl="v1", shared="pool-a")
+        names = q["jobs"]
+        q["claimed"] = names[:1]
+        self.queues[pid] = q
+        identity = {k: q[k] for k in ("project", "joint", "root", "queue", "generation", "shared")}
+        active = dict(identity, name=names[0], t0=self.now - 10, t1=self.now + 40, gpus=[], excl="cpu")
+        started = dict(active, name=names[2], t0=self.now + 1, t1=self.now + 50, gpus=[0], excl="gpu")
+        source = workload([q], cards=1, pools=("pool-a", "pool-a"))
+        pub = forecast_bench.solve(source, near=1)[0]
+        self.assertEqual(pub["plan_meta"]["stale_reason"], "partial")
+        self.assertEqual(pub["plan"]["aggregate"]["projects"][pid]["joint_counts"], {"reg": len(names) - 1})
+        self._progress_frame(pub, q, [active], 0)
+        self._progress_frame(pub, q, [active, started], 2)
+        peer = dict(q, jobs=names[:2] + names[3:])
+        self._progress_frame(pub, peer, [active], 3)
+        peer = dict(peer, claimed=names[:2])
+        self._progress_frame(pub, peer, [active], 4)
+        self.queues[pid] = peer
+        source = workload([peer], cards=1, pools=("pool-a", "pool-a"))
+        for delay, near in ((5, 61), (6, 3600)):
+            pub = forecast_bench.solve(source, near=near)[0]
+            self.assertEqual(pub["plan_meta"]["complete"], delay == 6)
+            self._progress_frame(pub, peer, [active], delay)
+
     def _long_plan(self):
         q = dict(lane("public-run", 1239, minutes=6, joint="reg"), root="/jobs/public-run",
                  ctl="v1", generation=3, shared="pool-a")

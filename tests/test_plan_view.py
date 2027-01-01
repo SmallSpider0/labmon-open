@@ -63,17 +63,23 @@ class PlanViewTest(SmallTest):
             self.assertEqual(len(ends[version]), 2)
         # 纯联合项目同代完工或认领一行，剩余集合仍可证明整项目。
         agg = st["plan"]["aggregate"] = summary(workload([joint], cards=1))
+        entries["node-a"] = self._older_member(st, joint)
         for current in (dict(joint, jobs=["p1"]), dict(joint, claimed=["p0"])):
             st["todo"] = [current]
             view = dict(id="p", lanes=[shared], jobs=jobs[1:])
             collect._recompute_all_done_ts(view, T, plan_view.project_ends(entries, "p"))
             self.assertEqual(view["all_done_ts"], agg["projects"]["p"]["eta"])
+        del entries["node-a"]
         st["todo"] = [joint, private]
         self.assertEqual(len(plan_view.project_ends(entries, "p")[version]), 2)
         st["todo"] = [joint]
         view = dict(lanes=[shared], jobs=[jobs[0], dict(jobs[1], id="unrelated")])
         collect._recompute_all_done_ts(view, T, plan_view.project_ends(entries, "p"))
         self.assertIsNone(view["all_done_ts"])
+
+    def _older_member(self, st, lane):
+        peer = dict(st, t=st["t"] - 1, todo=[lane], plan=dict(t=T, lanes=[]))
+        return dict(self.a, status=peer, _plan_selected=True)
 
     def _joint_entries(self, runs, claims=()):
         from tests.worker.test_forecast_hybrid import lane, summary, workload
@@ -89,7 +95,7 @@ class PlanViewTest(SmallTest):
         for host in (self.a, self.b):
             host["status"]["todo"] = [dict(todo)]
             host["status"]["plan"]["lanes"] = []
-        self.a["status"]["t"] += 1
+        self.b["status"]["t"] = T - 1
         return {"node-a": self.a, "node-b": self.b}, q, agg
 
     def test_joint_running_and_claimed_are_counted_once(self):
@@ -115,6 +121,94 @@ class PlanViewTest(SmallTest):
         end, = plan_view.project_ends(plan_view.by_host(entries), "proj").values()
         for names in (q["jobs"], q["jobs"][1:]):
             self.assertEqual(collect._confirmed_end(end, names), agg["projects"]["proj"]["eta"])
+
+    def test_mixed_runs_use_local_clock_and_domain_identity(self):
+        entries, q, agg = self._joint_entries(1)
+        current, old = self.a["status"], self.b["status"]
+        for st in (current, old):
+            st["t"] = T + 20
+            st["todo"][0].update(shared="domain", pool=None, claimed=["run-0", q["jobs"][0]])
+        self.a["clock_skew"] = 8
+        run, = old["running"]
+        old["running"] = []
+        current["running"] = [dict(run, shared="domain", pool="pool-a", t0=T + 7)]
+        old["running"] = [dict(run, name=q["jobs"][0], t0=T + 1, pool="pool-b")]
+        end, = plan_view.project_ends(plan_view.by_host(entries), "proj").values()
+        for names in (q["jobs"], q["jobs"][1:]):
+            self.assertEqual(collect._confirmed_end(end, names), agg["projects"]["proj"]["eta"])
+        current["running"][0].update(t0=T + 9, since=T - 10)
+        self.assertIsNone(next(iter(plan_view.project_ends(plan_view.by_host(entries), "proj").values()))[1])
+
+    def test_old_member_proves_completion_and_async_claims(self):
+        entries, q, agg = self._joint_entries(1, ["held"])
+        peer = self.a["status"]
+        peer["t"] = T + 3
+        todo, = peer["todo"]
+        names = q["jobs"]
+        for done, claims in ((0, 1), (1, 0), (1, 2)):
+            with self.subTest(done=done, claims=claims):
+                todo.update(jobs=["run-0", "held"] + names[done:], claimed=["held"] + names[done:done + claims])
+                end, = plan_view.project_ends(plan_view.by_host(entries), "proj").values()
+                self.assertEqual(collect._confirmed_end(end, names[done + claims:]), agg["projects"]["proj"]["eta"])
+                self.assertIsNone(collect._confirmed_end(end, ["new"] + names[done + claims + 1:]))
+        todo["claimed"] = []
+        self.assertIsNone(next(iter(plan_view.project_ends(plan_view.by_host(entries), "proj").values()))[1])
+
+    def test_old_digest_cannot_hide_new_rows_or_missing_proof(self):
+        entries, q, _ = self._joint_entries(1)
+        current, old = self.a["status"], self.b["status"]
+        current["t"] = T + 5
+        todo, = current["todo"]
+        run, = old["running"]
+        for removed, active in ((0, False), (1, False), (0, True), (1, True)):
+            with self.subTest(removed=removed, active=active):
+                todo["jobs"] = ["run-0", "new"] + q["jobs"][removed:]
+                current["running"] = [dict(run, name="new", t0=T + 1, since=T - 2)] if active else []
+                end, = plan_view.project_ends(plan_view.by_host(entries), "proj").values()
+                self.assertIsNone(end[1])
+        # 新旧行同时运行，移除新行后 W 仍是原摘要的子集。新增行本身也必须有发布前证据。
+        todo["jobs"] = ["run-0", "new"] + q["jobs"]
+        current["running"].append(dict(run, name=q["jobs"][0], t0=T + 2))
+        for ctl in (q["ctl"], q["ctl"] + "b" * 24):
+            todo["ctl"] = ctl
+            end, = plan_view.project_ends(plan_view.by_host(entries), "proj").values()
+            self.assertIsNone(end[1])
+        todo["ctl"] = q["ctl"]
+        current["running"] = []
+        todo["jobs"] = q["jobs"][2:]
+        original, = old["todo"]
+        for change in (dict(queue="other"), dict(generation=2), dict(joint="other"), dict(ctl="other"),
+                       dict(project="other"), dict(jobs=todo["jobs"])):
+            old["todo"] = [dict(original, **change)]
+            end, = plan_view.project_ends(plan_view.by_host(entries), "proj").values()
+            self.assertIsNone(end[1], change)
+        old["todo"] = [original]
+        old["shared_lists"].append(dict(joint="rid-a", generation=3))
+        old["joint_scope"] = {}
+        self.assertFalse(any(p.project_eta("proj") for p in plan_view.far_plans(plan_view.by_host(entries).values())))
+
+    def test_current_empty_queue_still_requires_proof(self):
+        entries, q, agg = self._joint_entries(1)
+        current = self.a["status"]
+        current["t"] = T + 3
+        current["todo"][0]["claimed"] = q["jobs"]
+        end, = plan_view.project_ends(plan_view.by_host(entries), "proj").values()
+        self.assertEqual(collect._confirmed_end(end, []), agg["projects"]["proj"]["eta"])
+        self.assertIsNone(collect._confirmed_end(end, ["other"]))
+        current["todo"][0]["claimed"] = ["new"] + q["jobs"]
+        current["todo"][0]["jobs"] = ["new"] + q["jobs"]
+        end, = plan_view.project_ends(plan_view.by_host(entries), "proj").values()
+        self.assertIsNone(end[1])
+
+    def test_unplaced_only_counts_current_rows_on_visible_members(self):
+        entries, _, _ = self._joint_entries(1)
+        current = self.a["status"]
+        current["todo"][0]["jobs"] = ["run-0"]
+        selected = list(plan_view.by_host(entries).values())
+        self.assertFalse(plan_view.uncovered_projects(selected, [], set(entries)))
+        current["todo"][0]["jobs"].append("new")
+        self.assertFalse(plan_view.uncovered_projects(selected, [], {"node-b"}))
+        self.assertEqual(plan_view.uncovered_projects(selected, [], set(entries)), {("node-a", "proj")})
 
     def test_joint_invalid_progress_cannot_prove_coverage(self):
         entries, q, _ = self._joint_entries(1)
@@ -164,6 +258,7 @@ class PlanViewTest(SmallTest):
         self.assertIsNotNone(eta)
         version = plan_view.version(st)
         entries = {"node-b": dict(self.b, _plan_selected=True)}
+        entries["node-a"] = self._older_member(st, joint)
         for names, suffix, expected in ((["p0", "p1", "p2"], "b" * 24, None),
                                         (["p1", "p2"], "b" * 24, None),
                                         (["p2"], "b" * 24, None),
