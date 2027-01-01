@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from labmon import collect, config, overview, plan_view, pool, projects, serve, state, users
-from labmon.worker import common, forecast
+from labmon.worker import common, forecast, pure
 from labmon.worker.forecast import process
 from tests import fixtures
 from tests.sizes import LargeTest
@@ -185,6 +185,48 @@ class ForecastContractTest(LargeTest):
                         self.assertGreater(summary["near_end"], summary["plan_t"])
                 eta = max(r["eta"] for r in pub["plan"]["aggregate"]["projects"].values())
                 self.assertEqual(frame["view"]["jobs_done_ts"], eta - skew)
+
+    def test_joint_claim_eta_from_hybrid_to_project_viewer(self):
+        pid = "public-run"
+        q = self.queues[pid] = dict(lane(pid, 4, joint="reg"), root="/jobs/public-run", shared=pure.DOMAIN,
+                                    generation=3, ctl="v1", claimed=[pid + "0"])
+        others = [self.queues[p] for p in ("private-red", "private-blue")]
+        pub = solve(workload([q], others, cards=1, pools=("pool-a", "pool-b")))[0]
+        agg = pub["plan"]["aggregate"]
+        self.assertEqual(agg["projects"][pid]["joint_counts"], {"reg": 3})
+        hosts = self._hosts(pub, peer=q, skews={"a": 7})
+        grants = {}
+        for cfg, host in zip(config.user_hosts(), hosts):
+            hid = host["id"]
+            host["status"].update(caps=[pure.JOINT_CAP], joint_scope={"reg": pid})
+            host["status"]["shared_lists"][0]["pool"] = pure.DOMAIN
+            grants[config.home_key(cfg), hid] = [dict(pool="pool-" + hid, joint="reg", project=pid)]
+        snap = self._timeline(hosts, self.now)
+        selected = {h["id"]: h for h in snap["hosts"]}
+        spec = dict(id="batch", project=pid, reg_shared=pure.DOMAIN, root=q["root"], jobs=q["queue"],
+                    joint=dict(id="reg"))
+        with patch("labmon.joint.projections", return_value=grants):
+            sv = collect._shared_view(spec, selected, self.now)
+        self.assertEqual(set(sv["plans"]), set(q["jobs"][1:]))
+        ln = dict(id="batch", host=pure.DOMAIN, root=q["root"], queue=q["queue"])
+        jobs = [dict(id=n, lane=ln["id"], status="queued") for n in q["jobs"][1:]]
+        jobs.append(dict(id=q["claimed"][0], lane=ln["id"], status="running", where="b", eta_ts=self.now + 10))
+        collect._apply_shared_view(spec, ln, jobs, sv, dict(id=pid), {})
+        collect._queued_times(jobs, sv["plans"], self.now, pid, exact=True)
+        collect.summarize_lane_jobs(ln, jobs)
+        project = dict(id=pid, lanes=[ln], jobs=jobs)
+        ends = plan_view.project_ends(selected, pid)
+        collect._recompute_all_done_ts(project, self.now, ends)
+        eta = max(ln["eta_ts"], agg["projects"][pid]["eta"] - 7)
+        self.assertEqual(ends[ln["plan_version"]][1], agg["projects"][pid]["eta"] - 7)
+        self.assertEqual(project["all_done_ts"], eta)
+        proj = serve.Project(pid)
+        state.save_json(proj.out / "snapshot.json", project)
+        snap["projects"] = serve.Overview([proj]).proj_info()
+        state.save_json(state.overview_snapshot_path(), snap)
+        card, = self.frame("alice")["view"]["projects"]
+        self.assertEqual(card["all_done_ts"], eta)
+        self.assertEqual(self._read_project()["all_done_ts"], eta)
 
     def _long_plan(self):
         q = dict(lane("public-run", 1239, minutes=6, joint="reg"), root="/jobs/public-run",

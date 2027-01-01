@@ -168,7 +168,20 @@ class FarPlan:
         states = [h["status"] for h in self.entries if version(h.get("status") or {}) == self.key]
         evidence = {}
         _, pending = protocol.joint_versions(states, evidence)
-        return states, evidence, pending
+        waiting = _pending_names(states, evidence, pending)
+        covered = {}
+        for rid, names in pending.items():
+            lane = evidence[rid]
+            project = lane.get("project")
+            count = self.projects.get(project, {}).get("joint_counts", {}).get(rid)
+            if count is None or (rid, "revoked") in evidence:
+                continue
+            # 发布后才开跑的行仍在原摘要内。完整待办超数时，扣除后必须恰好匹配。
+            if len(names) > count and len(waiting[rid]) == count:
+                names = waiting[rid]
+            if _joint_covered(self.data, lane, names, count):
+                covered[project, rid] = names, waiting[rid]
+        return states, covered
 
     def project_eta(self, project):
         """旧桶仍按发布时刻截断。追加后即使刚好完工同样多的任务，也不能按总数回退。"""
@@ -176,10 +189,9 @@ class FarPlan:
             return None
         counts = self.projects[project].get("joint_counts")
         if counts:
-            _, evidence, pending = self.joint_progress
-            for rid, count in counts.items():
-                if rid in pending and not _joint_covered(self.data, evidence[rid], pending[rid], count):
-                    return None
+            _, covered = self.joint_progress
+            if any((project, rid) not in covered for rid in counts):
+                return None
         return self.eta(project)
 
     def _bins(self):
@@ -234,8 +246,22 @@ def far_plans(entries, *, fallback=None):
             yield FarPlan(source, key, data, entries, (ref or {}).get("uncovered", ()))
 
 
+def _pending_names(states, evidence, pending):
+    """认领取最新完整清单，运行取同版各机。路径相同也要核对登记与代次。"""
+    waiting = {rid: names.difference(evidence[rid].get("claimed") or ()) for rid, names in pending.items()}
+    for st in states:
+        for job in st.get("running") or ():
+            rid = job.get("joint")
+            if rid not in waiting:
+                continue
+            lane = evidence[rid]
+            if job.get("generation") == lane.get("generation") and protocol.row_key(job, job) == protocol.row_key(lane, job):
+                waiting[rid].discard(job["name"])
+    return waiting
+
+
 def _joint_covered(data, lane, names, count):
-    if not _joint_control(data, lane) or len(names) > count:
+    if lane.get("frozen") or lane.get("verify") or not _joint_control(data, lane) or len(names) > count:
         return False
     _, digest, stamp = data["joint"][lane["joint"]][:3]
     ctl = lane["ctl"]
@@ -250,28 +276,24 @@ def _pending_signatures(plan, project):
     counts = summary.get("joint_counts")
     if not counts or sum(counts.values()) != summary.get("total"):
         return ()
-    states, evidence, pending = plan.joint_progress
+    states, covered = plan.joint_progress
     if not _only_joint(states, project, counts):
         return ()
-    rows = [evidence[r] for r in counts if r in pending and evidence[r].get("project") == project]
-    if len(rows) != len(counts):
+    names, queued = [], []
+    for rid in counts:
+        original, current = covered[project, rid]
+        names.extend(original)
+        queued.extend(current)
+    if len(names) != len(set(names)):
         return ()
-    return _pending_names(states, rows, pending, project)
+    candidates = (names,) if len(names) == len(queued) else (names, queued)
+    return tuple(protocol.digest(sorted(ns)) for ns in candidates if ns)
 
 
 def _only_joint(states, project, counts):
     """本版计数覆盖全项目后，还要排除采样间新来的普通车道和未参与估时的联合车道。"""
     return all(lane.get("joint") in counts for st in states for lane in st.get("todo") or ()
                if lane.get("project") == project and lane.get("jobs"))
-
-
-def _pending_names(states, rows, pending, project):
-    names = [n for row in rows for n in pending[row["joint"]]]
-    if len(names) != len(set(names)):
-        return ()
-    held = {n for row in rows for n in row.get("claimed") or ()}
-    held.update(j["name"] for st in states for j in st.get("running") or () if j.get("project") == project)
-    return tuple(protocol.digest(sorted(ns)) for ns in (names, set(names) - held) if ns)
 
 
 def project_ends(entries: dict, project: str, *, fallback=None) -> dict:

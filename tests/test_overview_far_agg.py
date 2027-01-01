@@ -264,6 +264,40 @@ class FarVisibilityTest(MediumTest):
     def refresh(self):
         self.snap["occ"] = OV.occupancy(self.snap["hosts"], [], NOW, now=NOW)
 
+    def test_near_joint_eta_with_other_project_in_far_buckets(self):
+        pid = "p-alice"
+        eta = NOW + H
+        q = dict(project=pid, root="/proj", queue="q", shared="a100", joint="rid-a", generation=3)
+        todo = dict(q, ctl="v1", jobs=["active", "near"], claimed=["active"], requirements={})
+        job = dict(name="near", host=self.host["id"], gpus=[0], t0=NOW + 60, t1=eta)
+        agg = aggregate([["p-bob", "a100", 3, 1]], {pid: eta, "p-bob": NOW + 4 * H}, H)
+        agg["joint"] = {"rid-a": [3, PV.protocol.digest(["near"]), "v1"]}
+        agg["projects"][pid].update(joint_counts={"rid-a": 1})
+        st = self.host["status"]
+        st["plan"]["lanes"] = [dict(q, jobs=[job])]
+        st["todo"] = [todo]
+        publish(self.host, agg, covered=2 * H, skew=0)
+        st["plan_meta"]["precision"] = dict(far=True)
+        self.snap["projects"][0]["all_done_ts"] = eta
+        self.refresh()
+        owner, peer, _ = PV.hosts(self.snap["hosts"])
+        meta = owner["status"]["plan_meta"]
+        self.assertEqual(meta["stale_reason"], "partial")
+        self.assertTrue(meta["aggregate_complete"])
+        copy = peer["status"]["plan_meta"]
+        self.assertEqual(copy["aggregate_strip_reason"], "not_winner")
+        self.assertFalse(copy["aggregate_complete"])
+        self.assertNotIn("aggregate", peer["status"]["plan"])
+        self.assertEqual(owner["status"]["plan"]["lanes"][0]["jobs"], [job])
+        view = U.view(self.alice, self.snap)
+        self.assertEqual(view["projects"][0]["all_done_ts"], eta)
+        self.assertIsNot(view.get("jobs_done_complete"), False)
+        todo["jobs"].append("unplaced")
+        self.refresh()
+        view = U.view(self.alice, self.snap)
+        self.assertIsNone(view["projects"][0]["all_done_ts"])
+        self.assertIs(view["jobs_done_complete"], False)
+
     def test_member_scope_anonymous_merge_and_windows(self):
         before = deepcopy(self.snap)
         lite = U.view(self.alice, self.snap, lite=True)
