@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "total": 705,
+  "total": 706,
   "groups": {
     "announcements": {
       "domain": "全站公告横幅与管理抽屉",
@@ -72,7 +72,7 @@
     },
     "overview": {
       "domain": "工作台路由、抽屉与总览业务回归",
-      "count": 302
+      "count": 303
     },
     "per_host": {
       "domain": "清单单机并发上限提示与调并发",
@@ -1516,6 +1516,11 @@
       "id": "overview:fa5207ae32",
       "g": "overview",
       "n": "#2227 PR-2：Colab 统计健康横幅区分登录过期、代理异常、连续失败与过期，且仅池主可见"
+    },
+    {
+      "id": "overview:6b9d3f2c1a",
+      "g": "overview",
+      "n": "#2227 PR-3：Drive 体检失败与公共目录等待态不误报升级，仅真实旧协议提示升级"
     },
     {
       "id": "overview:335f568030",

@@ -1714,6 +1714,8 @@ function checkUiPlainLanguage(ctx) {
       ["overview_colab.json", ["#/", "#/colab", "#/colab/edit/colab%3Aboss", "#/colab/edit/colab%3Aboss/members", "#/colab/grab/colab%3Aboss", "#/colab/cu/colab%3Aboss", "#/colab/events/colab%3Aboss"]],
       ["overview_colab_guard.json", ["#/colab", "#/colab/grab/colab%3Arescue", "#/colab/grab/colab%3Amemberoff"]],
       ["overview_colab_supply.json", ["#/colab", "#/colab/mine/colab%3Alatched", "#/colab/mine/colab%3Aunchecked", "#/colab/mine/colab%3Ahistory", "#/colab/grab/colab%3Aunchecked"]],
+      ["overview_colab_drive_probe.json", ["#/colab", "#/colab/edit/colab%3Aboss", "#/colab/edit/colab%3Aboss/members"]],
+      ["overview_colab_drive_probe_expired.json", ["#/colab", "#/colab/edit/colab%3Aboss", "#/colab/edit/colab%3Aboss/members"]],
       ["overview_colab_invite.json", ["#/", "#/colab", "#/colab/edit/colab%3Aboss", "#/me"]],
       ["overview_grab.json", ["#/hosts/scm", "#/hosts/scm/grab", "#/hosts/scm/grab/srv%3Asrv-g"]],
       ["overview_recover.json", ["#/hosts/scm", "#/hosts/scm/recover/srv-e", "#/hosts/scm/grab/task%3Ag_up10"]],

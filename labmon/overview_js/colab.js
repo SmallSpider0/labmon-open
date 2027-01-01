@@ -170,10 +170,17 @@ function colabDriveSetupMeta(pool) {
   }
   const isPend = code === "pending" || code === "enable_pending";
   const transient = rawCode === "network" || rawCode === "rate_limit";
+  const relogin = code === "token_expired";
   return {
     known: true, ready: false, protocol: 1, syncProtocol, autoSyncReady: false, scope, code,
     level: /** @type {"ok" | "warn" | "bad" | "mute"} */ (isPend ? "mute" : "warn"),
-    badge: isPend ? t("colab.drive_badge_checking") : transient ? t("colab.drive_badge_flaky") : t("colab.drive_badge_setup_needed"),
+    badge: isPend
+      ? t("colab.drive_badge_checking")
+      : transient
+        ? t("colab.drive_badge_flaky")
+        : relogin
+          ? t("colab.drive_badge_relogin")
+          : t("colab.drive_badge_setup_needed"),
     label: colabDriveErrorText(code),
     canBidirectional: false, upgradeRequired: false, checkedAt,
   };
@@ -216,10 +223,31 @@ function colabDriveShareMeta(ds) {
       canRetry: false, webViewLink: null, folderId: null, needsEmail: false, externalAccess: true, errorCode: errCode,
     };
   }
+  const waitingSetup = () => {
+    if (errCode === "network" || errCode === "rate_limit") {
+      return {level: "warn", badge: t("colab.share_wait_flaky_badge"), text: reason};
+    }
+    if (errCode === "token_expired") {
+      return {level: "warn", badge: t("colab.share_wait_relogin_badge"), text: reason};
+    }
+    if (errCode === "login_required") {
+      return {level: "warn", badge: t("colab.share_wait_login_badge"), text: reason};
+    }
+    if (errCode === "pending" || errCode === "enable_pending") {
+      return {level: "mute", badge: t("colab.share_wait_checking_badge"), text: reason};
+    }
+    if (errCode === "upgrade_required") {
+      return {level: "warn", badge: t("colab.drive_badge_upgrade"), text: reason};
+    }
+    if (errCode === "binding_conflict" || errCode === "permission_conflict" || errCode === "policy") {
+      return {level: "warn", badge: t("colab.share_wait_blocked_badge"), text: reason};
+    }
+    return {level: "mute", badge: t("colab.share_waiting_setup_badge"), text: t("colab.share_waiting_setup_text")};
+  };
   const map = {
     needs_email:      {level: "warn", badge: t("colab.share_needs_email_badge"), text: t("colab.share_needs_email_text"), needsEmail: true},
     waiting_provider: {level: "mute", badge: t("colab.share_waiting_provider_badge"), text: t("colab.share_waiting_provider_text")},
-    waiting_setup:    {level: "mute", badge: t("colab.share_waiting_setup_badge"), text: t("colab.share_waiting_setup_text")},
+    waiting_setup:    waitingSetup(),
     grant_pending:    {level: "acc",  badge: t("colab.share_grant_pending_badge"), text: t("colab.share_grant_pending_text")},
     granting:         {level: "acc",  badge: t("colab.share_granting_badge"), text: t("colab.share_granting_text")},
     shared:           {level: "ok",   badge: t("colab.share_shared_badge"), text: t("colab.share_shared_text")},

@@ -435,6 +435,9 @@ class ProviderLocalState:
         self.pool_id = pool_id
         self._lock = threading.Lock()
         self.data = self._load()
+        probe = self.data["drive_probe"]
+        if probe.get("latest"):
+            probe["latest"] = sharing.host_report(probe["latest"])
 
     def _blank(self) -> dict[str, Any]:
         return {
@@ -564,7 +567,7 @@ class ProviderLocalState:
     def drive_probe(self, report=None):
         with self._lock:
             if report is not None:
-                self.data["drive_probe"]["latest"] = sharing.capabilities(report)
+                self.data["drive_probe"]["latest"] = sharing.host_report(report)
                 self._save_unlocked()
             return dict(self.data["drive_probe"].get("latest", {}))
 
@@ -2009,7 +2012,7 @@ class ColabHostDaemon:
                 "guard_version": 1, "recovery_gen": self.recovery.generation,
                 "guard_events": self.state.guard_events(), **self._recovery_report(),
                 "sessions_complete": bool(eff_ok and not ambiguous), "control_gen": self.state.control_gen(),
-                **self.sharing.report, "sync_protocol": 1, "isolation_protocol": 1,
+                **self.sharing.report, **sharing.HOST_PROTOCOLS, "isolation_protocol": 1,
                 "public_binding": self.sharing.public,
                 "owner_folder_id": self.sharing.runtime[1]["owner_id"] if self.sharing.runtime else None,
                 "prepare_cancel_protocol": PREPARE_CANCEL_PROTOCOL, "cancel_errors": self.auto_sync.cancel_errors(),
@@ -3827,7 +3830,7 @@ def service_status(
     now = util.now()
     report = lstate.drive_probe()
     if now - report.get("drive_checked_at", 0) > 3600:
-        report = sharing.capabilities(DriveSetup(pid).probe())
+        report = DriveSetup(pid).probe()
     cli_info = lstate.colab_cli()
     svc_colab_bin = _installed_service_colab_bin(cfg_p, mgr) if installed else None
     cached_colab_bin = lstate.colab_bin()

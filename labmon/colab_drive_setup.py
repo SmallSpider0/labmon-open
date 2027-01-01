@@ -9,7 +9,7 @@ from . import colab_drive as CD
 from . import colab_drive_sync as DS
 from . import drive_oauth as DO
 from . import util
-from .colab_pool.sharing import capabilities
+from .colab_pool.sharing import HOST_PROTOCOLS, capabilities, host_report
 from .state import load_json, load_json_strict, write_atomic
 
 _HINT = {
@@ -155,8 +155,8 @@ class DriveSetup:
 
     def _initial_report(self, previous):
         # 仅沿用上次体检的心跳字段，客户端与目录操作仍等首轮真实体检。
-        cached = capabilities(previous)
-        pending = dict(drive_share_protocol=1, drive_setup_code="pending")
+        cached = host_report(previous)
+        pending = dict(HOST_PROTOCOLS, drive_setup_code="pending")
         if not cached["drive_sync_ready"] or not cached["drive_checked_at"]:
             return capabilities(pending)
         cfg = load_json(self.path, {})
@@ -175,8 +175,7 @@ class DriveSetup:
 
     def probe(self, *, publish=True):
         self.public = {}
-        report = dict(drive_share_protocol=1, drive_scope_level="none", drive_share_ready=False,
-                      drive_public_protocol=1, drive_public_ready=False)
+        report = dict(HOST_PROTOCOLS)
         try:
             cfg = load_json_strict(self.path, {})
             if not isinstance(cfg, dict) or cfg.get("pool_id", self.pid) != self.pid:
@@ -244,17 +243,17 @@ class DriveSetup:
             report.update(
                 drive_setup_code="ready",
                 drive_share_ready=True,
-                sync_protocol=1,
                 drive_sync_ready=auth["expires_at"] - provider._clock() <= 3700,
             )
         except Exception as exc:
             self.public = {}
             self.client = self.runtime = None
-            report["drive_public_ready"] = False
+            report.pop("drive_public_code", None)
             report["drive_setup_code"] = classify(exc)
         report["drive_checked_at"] = round(util.now())
+        report = capabilities(report)
         if publish:
-            self.report = capabilities(report)
+            self.report = report
         return report
 
     def execute(self, op, payload, state, oid):

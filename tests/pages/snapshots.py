@@ -4250,6 +4250,27 @@ def overview_colab_invite(*, shared=True):
     return d
 
 
+def overview_colab_drive_probe(code="network"):
+    """独立预览网络波动或授权过期时的池卡、供给端和成员公共目录。"""
+    from labmon.colab_pool import sharing
+    d = overview_colab_invite(shared=False)
+    pid = "colab:boss"
+    pool = d["colab_pools"][0]
+    d["colab_pools"] = [pool]
+    members = d["_colab_members"][pid]
+    report = sharing.capabilities(dict(sharing.HOST_PROTOCOLS, drive_setup_code=code, drive_checked_at=NOW - 12))
+    for row in (pool, pool["provider_info"], d["_colab_host"][pid]["provider"], members):
+        row.update(report)
+    for member in members["active"]:
+        if member["user"] in ("amy", "bob"):
+            member["public_share"] = dict(state="waiting_setup", error_code=report["drive_public_code"], can_retry=False)
+    return d
+
+
+def overview_colab_drive_probe_expired():
+    return overview_colab_drive_probe("token_expired")
+
+
 def overview_colab_auto_sync():
     """#1219：Colab 池供给端全自动三段 Drive 同步、同步就绪/未就绪、排队阻塞原因、热卡多阶段（正常上传不误报抢救）与成员 AI 推拉预览。"""
     d = overview_colab_invite(shared=False)
@@ -5479,6 +5500,8 @@ EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_m
          "overview_ephemeral": overview_ephemeral, "project_ephemeral": project_ephemeral,
          "overview_colab": overview_colab, "overview_colab_guard": overview_colab_guard, "overview_colab_invite": overview_colab_invite,
          "overview_colab_supply": overview_colab_supply,
+         "overview_colab_drive_probe": overview_colab_drive_probe,
+         "overview_colab_drive_probe_expired": overview_colab_drive_probe_expired,
          "overview_colab_auto_sync": overview_colab_auto_sync, "project_colab_auto_sync": project_colab_auto_sync,
          "overview_profiles": overview_profiles,
          "overview_multigpu": overview_multigpu, "overview_multigpu_user": overview_multigpu_user, "project_multigpu": project_multigpu,

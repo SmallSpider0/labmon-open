@@ -471,6 +471,20 @@ class PoolFixture:
 
 
 class PoolFlow(PoolFixture, MediumTest):
+    def test_protocol_without_drive_auth_blocks_plan_and_prepare(self):
+        from labmon.colab_pool import sharing
+        self.reserve()
+        ready = self.hb
+        self.hb = dict(ready, **sharing.capabilities(dict(ready, drive_setup_code="token_expired")))
+        self.assertEqual(self.hb["sync_protocol"], 1)
+        job = dict(submitted_by=self.member.name, hints={"drive": "alt"})
+        shares = dict(self.transaction(lambda conn, grab, card: DP.bindings(conn, self.pid)))
+        self.assertIsNone(DP.plan_for(job, (self.hb, shares, True)))
+        self.assertEqual(job["drive_block_reason"], "drive_not_ready")
+        self.assertEqual(self.exchange(), [])
+        self.hb = ready
+        self.assertEqual(self.exchange()[0]["drive_stage"], "preparing")
+
     def test_public_queue_reservation_and_release(self):
         from labmon.colab_pool import sharing
         root = dict(shared_id="demo", shared_category_ids={c: "demo-"+c for c in DS.SYNC_ASSETS})
