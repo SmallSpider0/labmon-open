@@ -75,6 +75,83 @@ class PlanViewTest(SmallTest):
         collect._recompute_all_done_ts(view, T, plan_view.project_ends(entries, "p"))
         self.assertIsNone(view["all_done_ts"])
 
+    def _joint_entries(self, runs, claims=()):
+        from tests.worker.test_forecast_hybrid import lane, summary, workload
+        q = dict(lane("proj", 103, joint="rid-a"), generation=3, ctl="a" * 48)
+        st = self.b["status"]
+        st["plan_meta"].update(complete=False, stale_reason="partial", aggregate_complete=True)
+        agg = st["plan"]["aggregate"] = summary(workload([q], cards=1))
+        self.assertEqual(agg["projects"]["proj"]["joint_counts"], {"rid-a": 103})
+        active = [f"run-{i}" for i in range(runs)]
+        identity = {k: q[k] for k in ("project", "joint", "generation", "root", "queue")}
+        st["running"] = [dict(identity, name=n) for n in active]
+        todo = dict(q, jobs=active + list(claims) + q["jobs"], claimed=list(claims))
+        for host in (self.a, self.b):
+            host["status"]["todo"] = [dict(todo)]
+            host["status"]["plan"]["lanes"] = []
+        self.a["status"]["t"] += 1
+        return {"node-a": self.a, "node-b": self.b}, q, agg
+
+    def test_joint_running_and_claimed_are_counted_once(self):
+        for runs, claims in ((12, []), (1, []), (1, [f"claim-{i}" for i in range(11)]), (0, ["claim"])):
+            with self.subTest(runs=runs, claims=claims):
+                entries, q, agg = self._joint_entries(runs, claims)
+                if runs:
+                    self.b["status"]["todo"][0]["claimed"] = []
+                selected = plan_view.by_host(entries)
+                peer = selected["node-a"]["status"]
+                self.assertEqual(peer["plan_meta"]["aggregate_strip_reason"], "not_winner")
+                self.assertNotIn("aggregate", peer["plan"])
+                end, = plan_view.project_ends(selected, "proj").values()
+                eta = agg["projects"]["proj"]["eta"]
+                self.assertIsNotNone(eta)
+                self.assertEqual(collect._confirmed_end(end, q["jobs"]), eta)
+                self.assertIsNone(collect._confirmed_end(end, peer["todo"][0]["jobs"]))
+
+    def test_joint_start_after_publication_keeps_both_proofs(self):
+        entries, q, agg = self._joint_entries(0)
+        run = {k: q[k] for k in ("project", "joint", "generation", "root", "queue")}
+        self.b["status"]["running"] = [dict(run, name=q["jobs"][0])]
+        end, = plan_view.project_ends(plan_view.by_host(entries), "proj").values()
+        for names in (q["jobs"], q["jobs"][1:]):
+            self.assertEqual(collect._confirmed_end(end, names), agg["projects"]["proj"]["eta"])
+
+    def test_joint_invalid_progress_cannot_prove_coverage(self):
+        entries, q, _ = self._joint_entries(1)
+        selected = plan_view.by_host(entries)
+        peer = selected["node-a"]["status"]
+        todo = peer["todo"][0]
+        names = todo["jobs"]
+        for change in (dict(jobs=names[:-1] + ["new"]), dict(jobs=names + ["new"]),
+                       dict(jobs=names[1:-1] + ["new"], ctl=q["ctl"] + "b" * 24),
+                       dict(generation=4), dict(ctl="other"), dict(project="other"),
+                       dict(frozen=["run-0"], claimed=["run-0"]), dict(verify=["run-0"]),
+                       dict(jobs=q["jobs"], frozen=[q["jobs"][0]])):
+            with self.subTest(fields=list(change)):
+                peer["todo"] = [dict(todo, **change)]
+                self.assertEqual(list(plan_view.project_ends(selected, "proj").values()), [(103, None)])
+        peer["todo"] = [todo]
+        peer["shared_lists"].append(dict(joint="rid-a", generation=3, drain=True))
+        self.assertEqual(list(plan_view.project_ends(selected, "proj").values()), [(103, None)])
+
+    def test_joint_running_requires_same_list_and_registration(self):
+        entries, q, agg = self._joint_entries(1)
+        st = self.b["status"]
+        run, = st["running"]
+        other = dict(q, joint="rid-b", jobs=["run-0", "other"], claimed=["run-0"])
+        agg["joint"]["rid-b"] = [3, plan_view.protocol.digest(["other"]), plan_view.WP.control_stamp(q["ctl"])]
+        agg["projects"]["proj"]["joint_counts"]["rid-b"] = 1
+        agg["projects"]["proj"]["total"] += 1
+        st["todo"].append(other)
+        for change in (None, dict(joint="rid-b"), dict(queue="other"), dict(project="other"), dict(generation=2)):
+            with self.subTest(change=change):
+                st["running"] = [dict(run, **change)] if change else []
+                selected = plan_view.by_host(entries)
+                self.assertEqual(list(plan_view.project_ends(selected, "proj").values()), [(104, None)])
+        st["running"] = [run]
+        end, = plan_view.project_ends(plan_view.by_host(entries), "proj").values()
+        self.assertEqual(collect._confirmed_end(end, q["jobs"] + ["other"]), agg["projects"]["proj"]["eta"])
+
     def test_joint_eta_requires_unchanged_list_after_progress(self):
         from tests.worker.test_forecast_hybrid import lane, summary, workload
         ctl = "a" * 48
