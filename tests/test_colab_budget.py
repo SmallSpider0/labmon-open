@@ -350,7 +350,7 @@ class DriveQuotaTest(MediumTest):
     """#700/#712/#1239：纯 Python Drive v3 额度读取、方案 D 门控扫描、脱敏聚合、超时/规模降级、回收站清理与服务端走势点。"""
 
     def setUp(self):
-        self.enterContext(mock.patch.object(EP.CC, "_system_proxy", return_value={}))
+        FX.isolate_colab_proxy(self)
         self.enterContext(mock.patch.object(EP.CC, "MIN_INTERVAL", 0))
 
     def _make_provider(self, *, now: float = T0):

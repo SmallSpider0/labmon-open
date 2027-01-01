@@ -374,6 +374,18 @@ declare global {
     hardUntil: number | null;
   };
   function colabSupplyBanner(pool: any, now?: number, opts?: {surface?: "card" | "drawer"}): string;
+  function colabStatsHealthMeta(pool: any, opts?: {hasStaleRisk?: boolean}): {
+    kind: string;
+    issue: "usage" | "drive";
+    level: "warn";
+    title: string;
+    badge: string;
+    message: string;
+    extra: string;
+    streak: number;
+    lastSuccessAt: number | null;
+  } | null;
+  function colabStatsHealthBanner(pool: any, opts?: {hasStaleRisk?: boolean}): string;
   function colabGuardReasonText(reason: string | null | undefined): string;
   function colabDriveErrorText(code: string | null | undefined): string;
   function colabDriveSetupMeta(pool: any): {

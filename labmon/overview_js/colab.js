@@ -569,6 +569,26 @@ function colabStaleRateRiskBanner(pool, sm, stale) {
   </div>`;
 }
 
+/**
+ * 唯一统计健康横幅（主卡与设置抽屉共用，复用 .colab-supply-banner 样式；仅池主可见、不改变在线态）。
+ * @param {any} pool
+ * @param {{hasStaleRisk?: boolean}} [opts]
+ */
+function colabStatsHealthBanner(pool, opts = {}) {
+  const st = colabStatsHealthMeta(pool, opts);
+  if (!st) return "";
+  const tip = st.issue === "drive" ? "colab_drive" : "colab_cu";
+  return `<div class="colab-supply-banner is-warn" data-colab-stats-health="${esc(pool?.pool_id || "")}" data-stats-status="${esc(st.kind)}" data-stats-issue="${esc(st.issue)}">
+    <div class="colab-supply-hd">
+      <b>${esc(st.title)}</b>
+      <span class="badge b-warn tag-sm">${esc(st.badge)}</span>
+      ${helpTip(tip)}
+    </div>
+    <div class="colab-supply-msg sm">${esc(st.message)}</div>
+    ${st.extra ? `<div class="colab-supply-sub sm mut">${esc(st.extra)}</div>` : ""}
+  </div>`;
+}
+
 
 /**
  * 统一生成 Colab 池自动探测并发摘要（主卡、编辑抽屉与只读详情共用唯一实现）。
@@ -6069,6 +6089,8 @@ function colabPoolCardModel(p, hostsById, now) {
   const exp = colabExpireFor({expire_at: p.expire_at, effective_expire_at: p.effective_expire_at, lots: p.lots, next_lot: p.next_lot, pre_open: p.pre_open}, now);
   const subParts = colabPoolSubPartsModel(p, shared, modeTxt, driveSetup, upgradeSt, ownerUpgradeTop, driveNeedsTop, capInfo, gpuOrder, sm, stale, exp);
   const bottomHtml = colabTimelineSec(p, hostsById, now) + colabQueueSec(p, hostsById, now) + colabRacksSec(p, liveEntries, now);
+  const staleRiskHtml = isObs ? "" : colabStaleRateRiskBanner(p, sm, stale);
+  const statsHealthHtml = isObs ? "" : colabStatsHealthBanner(p, {hasStaleRisk: !!staleRiskHtml});
   return {
     poolId: p.pool_id,
     label: p.label,
@@ -6080,7 +6102,7 @@ function colabPoolCardModel(p, hostsById, now) {
     manualBannerHtml: colabManualAdoptBanner(p, now),
     showActionsMissing: !p.actions || !LIVE,
     obsRoNote: isObs ? t("colab.obs_ro_note") : "",
-    supplyBannerHtml: isObs ? "" : colabSupplyBanner(p, now, {surface: "card"}) + colabStaleRateRiskBanner(p, sm, stale),
+    supplyBannerHtml: isObs ? "" : colabSupplyBanner(p, now, {surface: "card"}) + staleRiskHtml + statsHealthHtml,
     upgradeBannerHtml: !isObs && p.is_owner ? colabProviderUpgradeBanner(p, driveSetup) : "",
     driveStripHtml: isObs || checklistHtml ? "" : (p.is_owner ? colabDriveSetupStrip(p) : colabMyDriveStrip(p)),
     cliHintHtml: !isObs && p.is_owner ? colabCliVersionStrip(p) : "",
@@ -7367,6 +7389,7 @@ function colabEditDrawer(pid, section = "") {
   const provSec = isOwner ? `<section class="card" data-colab-prov-sec="1"><div class="chd wrap"><b>${esc(t("colab.ed_prov_title"))}</b>${helpTip("colab_guard")}<span class="badge ${provBadgeCls}">${esc(provMeta.label)}</span>${provDriveMeta.known ? `<span class="badge b-${provDriveMeta.level} tag-sm">${esc(provDriveMeta.badge)}</span>` : ""}</div>
     <div class="sm mut">${esc(t("colab.ed_prov_desc"))}</div>
     ${provDiag}
+    ${colabStatsHealthBanner(provPool)}
     ${provDriveMeta.known ? `<div class="sm ${provDriveMeta.ready ? "mut" : "colab-exp-warn"}" style="margin-top:4px">${esc(provDriveMeta.label)}</div>` : ""}
     ${provMeta.sessionHint ? `<div class="sm mut">${esc(provMeta.sessionHint)}</div>` : ""}
     ${provMeta.upgradeHint ? `<div class="rn-state sm colab-supply-hint">${esc(provMeta.upgradeHint)}</div>` : ""}

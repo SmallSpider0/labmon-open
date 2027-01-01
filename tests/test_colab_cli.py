@@ -1,4 +1,5 @@
 """Colab CLI 回溯、错误摘要、版本检测与幂等重试的离线回归。"""
+import io
 import threading
 import sys
 import time
@@ -56,6 +57,160 @@ class ColabTracebackTest(SmallTest):
         self.assertEqual(CC.strip_traceback_frames(trace), "[colab] stopping\nRuntimeError: session not found")
         self.assertEqual(CC.classify_error(trace, command="stop"), "reclaimed")
         self.assertEqual(CC.failure_summary(trace), "会话已回收或不存在")
+
+
+class ProxyTest(SmallTest):
+    def setUp(self):
+        self.enterContext(mock.patch.object(CC, "_system_proxy", return_value={}))
+        self.enterContext(mock.patch.object(CC, "_probe_cache", None))
+        self.enterContext(mock.patch.object(CC, "MIN_INTERVAL", 0))
+        self.connect = self.enterContext(mock.patch.object(CC.socket, "create_connection"))
+        self.env = {"https_proxy": "http://localhost:8991", "HTTP_PROXY": "http://localhost:8991",
+                    "NO_PROXY": "board.invalid", "no_proxy": "lan.invalid", "KEEP": "yes"}
+
+    def test_local_probe_and_direct_before_invocation(self):
+        self.connect.side_effect = ConnectionRefusedError()
+        for op in ("usage", "new", "stop"):
+            with mock.patch.object(CC.subprocess, "run", return_value=CC.subprocess.CompletedProcess([], 0, "ok", "")) as run:
+                rc, _, _ = CC.colab(CC.transport, ["colab", op], 10, env=self.env, board_hosts=["server.invalid"])
+                self.assertEqual(rc, 0)
+                run.assert_called_once()
+                selected = run.call_args.kwargs["env"]
+                self.assertNotIn("https_proxy", selected)
+                self.assertNotIn("HTTP_PROXY", selected)
+                self.assertEqual(selected["KEEP"], "yes")
+                self.assertEqual(selected["NO_PROXY"], selected["no_proxy"])
+                self.assertIn("board.invalid,lan.invalid", selected["NO_PROXY"])
+                if op == "usage":
+                    self.assertIn("server.invalid", selected["NO_PROXY"])
+        self.connect.assert_called_once_with(("127.0.0.1", 8991), timeout=.35)
+        self.assertIn("https_proxy", self.env)
+
+    def test_probe_only_numeric_loopback_and_expires(self):
+        with CC.util.freeze_monotonic(10) as clock:
+            for address in ("proxy.invalid", "192.0.2.12", "[2001:db8::1]", "localhost.invalid"):
+                CC.process_env({"HTTPS_PROXY": "http://" + address + ":8099"})
+            self.connect.assert_not_called()
+            env = {"ALL_PROXY": "socks5://[::1]:8099"}
+            self.connect.side_effect = OSError()
+            self.assertNotIn("ALL_PROXY", CC.process_env(env))
+            self.connect.assert_called_once_with(("::1", 8099), timeout=.35)
+            self.connect.side_effect = None
+            clock.advance(CC.PROXY_TTL)
+            self.assertIn("ALL_PROXY", CC.process_env(env))
+
+    def test_retry_direct_once_for_reads_and_never_replay_mutations(self):
+        from labmon import colab_kernel
+        from labmon.colab_pool import grab_policy
+        error = "ProxyError: OAuth proxy tunnel failed HTTP 503"
+        for op in ("usage", "sessions", "status", "ls", "new", "stop"):
+            runner = mock.Mock(side_effect=[(1, "", error), (0, "ok", "")])
+            rc, _, _ = CC.colab(runner, ["colab", op], 10, env=self.env, idempotent=True, wait=self.fail)
+            if op in ("new", "stop"):
+                runner.assert_called_once()
+                self.assertEqual(rc, 1)
+            else:
+                self.assertEqual((rc, runner.call_count), (0, 2))
+                if op == "sessions":
+                    self.assertLessEqual(runner.call_args.args[1], 5)
+                self.assertIn("https_proxy", runner.call_args_list[0].kwargs["env"])
+                self.assertNotIn("https_proxy", runner.call_args.kwargs["env"])
+                self.assertIn("lan.invalid", runner.call_args.kwargs["env"]["NO_PROXY"])
+        self.assertEqual(grab_policy.new_failure_kind(error, None, ""), "proxy")
+        self.assertFalse(CC.new_refused("proxy"))
+        self.assertNotIn("proxy", grab_policy.HARD_REASONS)
+        self.assertEqual(colab_kernel._error(type("ProxyError", (Exception,), {})()), "ProxyError")
+
+    def test_direct_response_survives_both_proxy_failures(self):
+        for reachable in (False, True):
+            self.connect.side_effect = None if reachable else ConnectionRefusedError()
+            for message, kind in (
+                ("invalid_grant", "auth"), ("HTTP 401", "auth"), ("HTTP 403", "auth"),
+                ("HTTP 429", "limited"), ("HTTP 500", "transient"),
+                ("HTTP 503 connection reset", "transient"), ("HTTP 504 Gateway Timeout", "transient"),
+                ("JSONDecodeError", "other"), ("HTTP 400", "other"),
+            ):
+                with self.subTest(reachable=reachable, message=message), mock.patch.object(CC, "_probe_cache", None):
+                    direct = (2, "usage", message)
+                    replies = [(1, "", "ProxyError"), direct] if reachable else [direct]
+                    runner = mock.Mock(side_effect=replies)
+                    result = CC.colab(runner, ["colab", "usage"], 10, env=self.env)
+                    self.assertEqual(result, direct)
+                    self.assertEqual(runner.call_count, len(replies))
+                    self.assertEqual(CC.classify_error(result[2], command="usage"), kind)
+
+    def test_direct_connection_failures_keep_proxy_diagnosis(self):
+        self.connect.side_effect = ConnectionRefusedError()
+        for message in ("ConnectTimeout", "DNS failure", "Connection refused", "Connection reset",
+                        "Network is unreachable", "RemoteDisconnected: no HTTP response", "timeout", ""):
+            with self.subTest(message=message):
+                runner = mock.Mock(return_value=(1, "", message))
+                result = CC.colab(runner, ["colab", "usage"], 10, env=self.env, idempotent=True, wait=self.fail)
+                self.assertEqual(result, (1, "", "ProxyError"))
+                self.assertEqual(CC.classify_error(result[2], command="usage"), "proxy")
+                runner.assert_called_once()
+
+    def test_direct_http_failure_keeps_idempotent_retry(self):
+        self.connect.side_effect = ConnectionRefusedError()
+        for message in ("HTTP 429", "HTTP 503"):
+            with self.subTest(message=message):
+                runner = mock.Mock(side_effect=[(1, message, ""), (0, "ok", "")])
+                waits = []
+                result = CC.colab(runner, ["colab", "usage"], 10, env=self.env, idempotent=True, wait=waits.append)
+                self.assertEqual(result, (0, "ok", ""))
+                self.assertEqual(waits, [CC.BACKOFF[0]])
+                self.assertEqual(runner.call_count, 2)
+
+    def test_direct_exceptions_distinguish_connection_and_local_errors(self):
+        self.connect.side_effect = ConnectionRefusedError()
+        for exc in (ConnectionRefusedError(), CC.socket.gaierror(), CC.subprocess.TimeoutExpired("colab", 1)):
+            with self.subTest(exc=exc):
+                runner = mock.Mock(side_effect=exc)
+                self.assertEqual(CC.colab(runner, ["colab", "usage"], 10, env=self.env), (-1, "", "ProxyError"))
+        with self.assertRaises(FileNotFoundError):
+            CC.colab(mock.Mock(side_effect=FileNotFoundError("colab")), ["colab", "usage"], 10, env=self.env)
+
+    def test_sync_reports_direct_login_or_network_failure(self):
+        from labmon import client, ephemeral
+        self.connect.side_effect = ConnectionRefusedError()
+        self.enterContext(mock.patch.dict(CC.os.environ, self.env))
+        self.enterContext(mock.patch.object(client, "urls", return_value=[]))
+        for message, hint, excluded in (("invalid_grant", "登录已失效", "代理"), ("ConnectTimeout", "代理", "登录")):
+            proc = CC.subprocess.CompletedProcess([], 1, "", message)
+            with self.subTest(message=message), mock.patch.object(CC.subprocess, "run", return_value=proc) as run, \
+                    mock.patch("sys.stderr", io.StringIO()) as err:
+                self.assertEqual(ephemeral.sync_colab_usage(colab_bin=sys.executable, dry_run=True), 3)
+                run.assert_called_once()
+                self.assertNotIn("https_proxy", run.call_args.kwargs["env"])
+                self.assertIn(hint, err.getvalue())
+                self.assertNotIn(excluded, err.getvalue())
+
+    def test_double_failure_never_prompts_login(self):
+        for reachable in (False, True):
+            self.connect.side_effect = None if reachable else OSError()
+            with mock.patch.object(CC, "_probe_cache", None):
+                replies = [(1, "", "OAuth endpoint timeout: login required")]
+                if reachable:
+                    replies.insert(0, (1, "", "SOCKS proxy connect error"))
+                runner = mock.Mock(side_effect=replies)
+                rc, _, err = CC.colab(runner, ["colab", "usage"], 10, env=self.env, idempotent=True, wait=self.fail)
+                self.assertEqual((rc, runner.call_count), (1, len(replies)))
+                self.assertEqual(CC.classify_error(err, command="usage"), "proxy")
+
+    def test_usage_failures(self):
+        for kind, messages in (
+            ("auth", ("OAuth expired", "not logged in", "HTTP 400 invalid_grant", "401 Unauthorized",
+                      "login required", "OAuth access token has expired", "no credentials")),
+            ("offline", ("OAuth DNS failure", "oauth2.example: name resolution failed")),
+            ("transient", ("OAuth connection reset", "OAuth endpoint timed out", "HTTP 521", "ConnectTimeout",
+                           "OAuth connection failed: login required")),
+            ("limited", ("HTTP 429", "too many requests")),
+            ("proxy", ("ProxyError", "HTTP proxy connect error", "proxy connection refused",
+                       "tunnel connection failed: 403 Forbidden", "SOCKS5 proxy unreachable", "HTTP 407")),
+            ("other", ("OAuth endpoints", "unknown output")),
+        ):
+            for message in messages:
+                self.assertEqual(CC.classify_error(message, command="usage"), kind, message)
 
 
 class ColabCliVersionTest(SmallTest):
@@ -321,7 +476,6 @@ class ColabNewTimeoutAndEnvTest(SmallTest):
         transient_cases = (
             "SSLError: UNEXPECTED_EOF_WHILE_READING",
             "SSLError: TLS handshake timed out",
-            "ProxyError: Cannot connect to proxy",
             "HTTP 502 Bad Gateway",
             "HTTP 504 Gateway Timeout",
         )
@@ -351,7 +505,7 @@ class ColabNewTimeoutAndEnvTest(SmallTest):
         s4 = CC.failure_summary("SSLError: UNEXPECTED_EOF_WHILE_READING", "transient", command="new")
         self.assertEqual(s4, "连接抖动 · SSLError · UNEXPECTED_EOF_WHILE_READING")
         s5 = CC.failure_summary("requests.exceptions.ProxyError: HTTPSConnectionPool(host='p.example'): Cannot connect to proxy", command="new")
-        self.assertEqual(s5, "连接抖动 · ProxyError")
+        self.assertEqual(s5, "代理连接失败 · ProxyError")
         self.assertNotIn("p.example", s5)
         self.assertEqual(CC.failure_summary("HTTP 503 Service Unavailable", command="new"), "Colab 暂不可用 (503)")
         self.assertEqual(CC.failure_summary("HTTP 500 Internal Server Error", command="new"), "Colab 服务异常 (500)")
@@ -678,7 +832,7 @@ class AssignmentFixture:
         self.local = root / "input"
         self.local.write_text("synthetic")
         self.enterContext(mock.patch.object(CC, "MIN_INTERVAL", 0))
-        self.enterContext(mock.patch.object(CC, "_system_proxy", return_value={}))
+        fixtures.isolate_colab_proxy(self)
 
     def reset_state(self):
         fixtures.isolated(self)

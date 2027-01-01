@@ -2052,24 +2052,25 @@ def _handle_keepalive_ack(pid: str, op_id: str, body: Mapping[str, Any], now: fl
     return out
 
 
-def _handle_usage_ack(
-    pid: str,
-    op_id: str,
-    body: Mapping[str, Any],
-    now: float,
-    *,
-    matched: bool,
-) -> dict[str, Any]:
-    """处理 usage 同步回执：持久化 op_id 幂等去重 + 不可变原始采样时间单调水位校验，严禁迟到重发污染余额与高水位拆账。"""
+def _usage_ack_skip(pstate, ok, usage, sampled, matched):
+    if not ok or not usage:
+        return {"ok": ok, "usage_saved": None}
+    if sampled is None and not matched:
+        return {"ok": True, "usage_saved": False, "ignored_unmatched": True}
+    hwm = _pstate_balance_hwm_t(pstate)
+    if sampled is not None and hwm is not None and sampled <= hwm:
+        return {"ok": True, "usage_saved": False, "stale_sample": True, "sampled_at": sampled}
+    return None
+
+
+def _handle_usage_ack(pid, op_id, body, now, *, matched, provider_id):
+    """账本按操作号去重。事务结束后再取心跳锁，统计按原采样时间合并。"""
+    from .. import agent
     ts = round(now)
     ok = bool(body.get("ok"))
-    raw_usage = body.get("usage")
-    has_usage = ok and isinstance(raw_usage, Mapping) and bool(raw_usage)
-    sampled_at = _extract_usage_sampled_at(body, raw_usage) if has_usage and isinstance(raw_usage, Mapping) else None
-    # 与 budgets.save_colab 一致钳位至 now + 60s，防止异常时钟漂移
-    eff_sampled = round(min(sampled_at, now + 60.0), 3) if sampled_at is not None else None
-    owner = ""
-
+    usage = body.get("usage") if isinstance(body.get("usage"), Mapping) else {}
+    sampled = _extract_usage_sampled_at(body, usage)
+    eff_sampled = round(min(sampled, now + 60.0), 3) if sampled is not None else None
     with DB.colab_write_tx("核验 Colab usage 回执去重与高水位") as conn:
         row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
         if row is None:
@@ -2079,25 +2080,21 @@ def _handle_usage_ack(
         if op_id and op_id in grab["processed_ops"]:
             cached = dict((grab["processed_ops"][op_id] or {}).get("result") or {})
             return {**cached, "idempotent_replay": True}
-        if not has_usage:
-            detail_empty: dict[str, Any] = {"ok": ok, "usage_saved": None}
-            _record_processed_op(grab, op_id, "usage", detail_empty, ts)
+        detail = _usage_ack_skip(pstate, ok, usage, eff_sampled, matched)
+        if detail:
+            _record_processed_op(grab, op_id, "usage", detail, ts)
             _write_provider_state_in_tx(conn, pid, dict(pstate, grab=grab))
-            return detail_empty
-        if eff_sampled is None and not matched:
-            detail_unm: dict[str, Any] = {"ok": True, "usage_saved": False, "ignored_unmatched": True}
-            _record_processed_op(grab, op_id, "usage", detail_unm, ts)
-            _write_provider_state_in_tx(conn, pid, dict(pstate, grab=grab))
-            return detail_unm
-        cur_hwm_t = _pstate_balance_hwm_t(pstate)
-        if eff_sampled is not None and cur_hwm_t is not None and eff_sampled <= cur_hwm_t:
-            detail_stale: dict[str, Any] = {
-                "ok": True, "usage_saved": False, "stale_sample": True, "sampled_at": eff_sampled,
-            }
-            _record_processed_op(grab, op_id, "usage", detail_stale, ts)
-            _write_provider_state_in_tx(conn, pid, dict(pstate, grab=grab))
-            return detail_stale
 
+    if detail is None:
+        detail = _save_usage_sample(pid, op_id, now, owner, usage, eff_sampled)
+    saved = detail.get("usage_saved") is True and any(usage.get(k) is not None for k in ("balance", "rate", "active"))
+    if matched and sampled and (not ok or saved):
+        agent.provider_record_usage(pid, provider_id, body, now=now, sampled_at=sampled, ok=ok)
+    return detail
+
+
+def _save_usage_sample(pid, op_id, now, owner, raw_usage, eff_sampled):
+    ts = round(now)
     assert isinstance(raw_usage, Mapping)
     usage_patch = dict(raw_usage)
     if eff_sampled is not None:
@@ -2259,7 +2256,7 @@ def handle_provider_ack(
     elif op == "keepalive":
         detail = _handle_keepalive_ack(pid, op_id, body, now)
     elif op == "usage":
-        detail = _handle_usage_ack(pid, op_id, body, now, matched=bool(ack_res.get("matched")))
+        detail = _handle_usage_ack(pid, op_id, body, now, matched=bool(ack_res.get("matched")), provider_id=provider_id)
     result = AG.provider_ack(pid, body, provider_id=provider_id, t=now, launch_decision=detail)
     result["matched"] |= ack_res["matched"]
     return result if op in sharing.OPS else {**result, "detail": detail}

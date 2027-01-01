@@ -55,7 +55,7 @@ class AdapterTest(SmallTest):
             self.assertNotIn("LABMON_TOKEN", env)
             self.assertEqual(env["HTTPS_PROXY"], "http://proxy.example:8080")
             self.assertEqual(env["ALL_PROXY"], "socks5://tunnel.example:1080")
-            self.assertEqual(env["NO_PROXY"], ".example")
+            self.assertEqual(env["NO_PROXY"], ".example,localhost,127.0.0.1,::1")
             self.assertIn("HTTP_PROXY", CC.process_env({}))
             read.assert_called_once()
         CC._proxy_cache = (0, {})
@@ -88,7 +88,7 @@ class AdapterTest(SmallTest):
         self.assertEqual(env["HTTP_PROXY"], "http://proxy.example:7890")
         self.assertEqual(env["HTTPS_PROXY"], "http://proxy.example:7890")
         self.assertNotIn("http_proxy", env)
-        self.assertEqual(env["NO_PROXY"], "localhost,.internal,127.0.0.1,board.example")
+        self.assertEqual(env["NO_PROXY"], "localhost,.internal,127.0.0.1,board.example,::1")
         self.assertEqual(env["no_proxy"], env["NO_PROXY"])
         self.assertTrue(CC._proxy_known)
 

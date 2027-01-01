@@ -724,7 +724,29 @@ export interface ColabCliVersionInfo {
   readonly checked_at?: number;
 }
 
+export type ColabStatsHealthErrorKind = "auth" | "proxy" | "offline" | "transient" | "limited" | "other";
+export type ColabStatsHealthStatus = "ok" | "retrying" | "auth" | "proxy" | "failed" | "stale";
+export type ColabStatsHealthIssue = "usage" | "drive";
+
+export interface ColabStatsHealthSample {
+  readonly status: ColabStatsHealthStatus;
+  readonly error_kind: ColabStatsHealthErrorKind | null;
+  readonly fail_streak: number;
+  readonly last_attempt_at: number;
+  readonly last_success_at: number | null;
+}
+
+/** 仅池主可见。空通道表示尚未采样，issue 为空时无需提示。 */
+export interface ColabStatsHealth {
+  readonly status: ColabStatsHealthStatus;
+  readonly issue: ColabStatsHealthIssue | null;
+  readonly usage: ColabStatsHealthSample | null;
+  readonly drive: ColabStatsHealthSample | null;
+}
+
 export interface ColabPoolProviderInfo {
+  /** 仅池主可见，旧供给端未上报时为 null。 */
+  readonly stats_health?: ColabStatsHealth | null;
   readonly online?: boolean;
   readonly reconciled?: boolean;
   readonly last_seen?: number | null;
@@ -938,6 +960,8 @@ export interface ColabGrabProgressTask {
 }
 
 export interface ColabPoolHostView {
+  /** 仅池主可见，旧供给端未上报时为 null。 */
+  readonly stats_health?: ColabStatsHealth | null;
   readonly pool_id: string;
   readonly is_owner: boolean;
   readonly provider: ColabPoolProviderInfo;
@@ -961,6 +985,8 @@ export interface ColabPoolHostView {
 }
 
 export interface ColabPoolItem {
+  /** 仅池主可见，旧供给端未上报时为 null。 */
+  readonly stats_health?: ColabStatsHealth | null;
   readonly actions?: ColabPoolActions;
   readonly viewer_role?: ColabViewerRole;
   readonly role?: "owner" | "member" | "observer";

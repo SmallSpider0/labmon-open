@@ -43,7 +43,7 @@ from . import colab_host_acks as ACK, colab_sync_receipts as SR
 from .colab_vm_guard import PREPARE_CANCEL_PROTOCOL, IDENTITY, RECOVERY_PROTOCOL, RECOVERY_REQUEST, RECOVERY_CANCEL_PROTOCOL
 from . import colab_host_guard as HG
 from . import colab_host_win as HW
-from .colab_pool import sharing
+from .colab_pool import guard, sharing
 from .colab_pool.provider import launch_unstarted, launch_action, launch_ack_matches, launch_probe_delay, LAUNCH_PROBE_GRACE_S
 from .colab_drive_setup import DriveSetup
 from .colab_pool.model import (
@@ -82,7 +82,7 @@ DEFAULT_FAIL_BACKOFF_CAP_S = 30.0
 DELIVERY_PROBE_BACKOFF_S = (30.0, 60.0, 120.0, 300.0)
 AUTO_DELIVERY_SKIP_S = 120.0
 DEFAULT_STATS_BACKOFF_BASE_S = 60.0
-DEFAULT_STATS_BACKOFF_CAP_S = 900.0
+DEFAULT_STATS_BACKOFF_CAP_S = 120.0
 MAX_COMPLETED_OPS = 200
 GPU_ACCELS = frozenset(k.upper() for k, spec in COLAB_ACCEL_SPECS.items() if spec["type"] == "GPU")
 TPU_ACCELS = frozenset(k.upper() for k, spec in COLAB_ACCEL_SPECS.items() if spec["type"] == "TPU")
@@ -1160,6 +1160,8 @@ class ColabHostDaemon:
         self._delivery_lock = threading.Lock()
         self._delivery_check_state: dict[str, tuple[tuple[Any, ...], int, float]] = {}
         self._stats_force = False
+        self._stats_health = {}
+        self._stats_proxy = None
         self._stats_fail_streak = 0
         self._stats_next_due = 0.0
         self._cli_version_info: dict[str, Any] | None = self.state.colab_cli()
@@ -1620,83 +1622,118 @@ class ColabHostDaemon:
             if self._stats_next_due > 0.0:
                 rem = self._stats_next_due - self.clock()
                 if rem > 0.0:
-                    return min(DEFAULT_STATS_BACKOFF_CAP_S, max(0.05, rem))
+                    return min(CC.PROXY_TTL, max(0.05, rem))
                 return 0.0 if self.reconciled else base_wake_s
         return base_wake_s
 
-    def _refresh_usage_and_drive_cache(self, *, force: bool = False, usage_only: bool = False) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        """独立低频统计采集：采集 usage 与 Drive 池空间摘要写入缓存，绝不阻塞常规周期心跳线程（P1-N04/P2-01）。"""
-        self._refresh_cli_version(force=False, allow_exec=not usage_only)
-        now = self.clock()
+    def _stats_ready(self, force, usage_only):
+        # 只在采集线程或显式刷新中检查，探测期间不占心跳读取缓存的锁。
+        fingerprint = CC.proxy_fingerprint() if CC.uses_transport(self.runner) else None
         with self._stats_lock:
-            is_force = force or (not usage_only and self._stats_force)
-            due = is_force or self._stats_due_unlocked(now)
-            if not usage_only and self._stats_force:
+            previous = self._stats_proxy
+            self._stats_proxy = fingerprint
+            if self._stats_next_due and previous and fingerprint and (
+                previous[0] != fingerprint[0] or (fingerprint[1] and not previous[1])
+            ):
+                self._stats_next_due = 0.0
+                self._stats_fail_streak = 0
+                force = True
+            if not force and not self._stats_due_unlocked(self.clock()):
+                return False
+            if not usage_only:
                 self._stats_force = False
-        if due:
-            usage, _err, _kind = read_colab_usage(
-                self.runner, self.colab_bin, colab_config=self.colab_config, colab_auth=self.colab_auth, wait=self.sleep,
-                on_notice=self._note_cli_update_notice,
-            )
-            usage_sampled_at = round(float(self.clock()), 3) if usage else None
-            drive_sum: dict[str, Any] | None = None
-            drive_attempted = False
-            drive_ok = False
-            runtime = self.sharing.runtime
-            binding = runtime[1] if runtime else None
-            eff_pool_root = self.pool_root or (binding and binding["pool_root"])
-            if not usage_only and eff_pool_root and (self.drive_auth is not None or CD.has_local_drive_auth()):
-                drive_attempted = True
-                try:
-                    with self._stats_lock:
-                        members_snap = list(self._pool_members)
-                        targets = self._drive_targets
-                    if not binding and self.sharing.path.exists():
-                        binding = load_json_strict(self.sharing.path, {})
-                        if not binding or binding.get("pool_id") != self.pool_id:
-                            raise ValueError("供给端目录绑定不匹配")
-                    dr = EP.read_drive_quota(
-                        quiet=True, auth_provider=self.drive_auth, pool_root=eff_pool_root, pool_members=members_snap,
-                        drive_targets=targets, binding=binding,
-                    )
-                    if isinstance(dr, dict):
-                        scan = dr.get("scan")
-                        if dr.get("total_gb") is not None or (isinstance(scan, dict) and isinstance(scan.get("pool_summary"), dict)):
-                            # 同一采样带回个人配额与池摘要，避免仅守护同步时缺少趋势。
-                            fitted = CD.fit_colab_payload_budget({"drive": dr}, owner=CLP.colab_pool_owner(self.pool_id))["drive"]
-                            detail = dict(fitted.get("scan") or {})
-                            drive_sum = dict(detail.pop("pool_summary", {}))
-                            if fitted.get("total_gb") is not None:
-                                quota = {k: v for k, v in fitted.items() if k != "scan"}
-                                if detail or fitted.get("scan") is None:
-                                    quota["scan"] = detail or None
-                                drive_sum["_quota"] = quota
-                            drive_ok = True
-                except Exception:  # noqa: BLE001 — Drive 统计失败绝不阻断 CU 同步与守护主循环
-                    pass
-            stats_ok = bool(usage) and (not drive_attempted or drive_ok)
-            backoff_log: tuple[int, float] | None = None
-            with self._stats_lock:
-                if usage:
-                    self._pending_usage = dict(usage)
-                    self._pending_usage_at = usage_sampled_at
-                    self._pending_usage_gen += 1
-                if not usage_only:
-                    self._pending_drive_summary = dict(drive_sum) if drive_sum else None
-                    self._pending_drive_gen += 1
-                if stats_ok:
-                    self._stats_fail_streak = 0
-                    self._stats_next_due = 0.0
-                elif not self._stats_force:
-                    self._stats_fail_streak += 1
-                    delay = min(
-                        DEFAULT_STATS_BACKOFF_CAP_S,
-                        DEFAULT_STATS_BACKOFF_BASE_S * (2 ** min(self._stats_fail_streak - 1, 4)),
-                    )
-                    self._stats_next_due = self.clock() + delay
-                    backoff_log = (self._stats_fail_streak, delay)
-            if backoff_log is not None:
-                _host_log(f"统计刷新失败（streak={backoff_log[0]}），{backoff_log[1]:g}s 后重试")
+            return True
+
+    def _record_stats(self, key, ok, kind):
+        with self._stats_lock:
+            at = round(self.clock(), 3)
+            sample = guard.stats_sample(self._stats_health.get(key), at, ok=ok, kind=kind)
+            self._stats_health[key] = sample
+        if not ok:
+            _host_log(f"{key} 统计刷新失败，类别={sample['error_kind']}，连续失败={sample['fail_streak']}")
+        return sample
+
+    def _sample_usage(self):
+        usage, err, kind = read_colab_usage(
+            self.runner, self.colab_bin, colab_config=self.colab_config, colab_auth=self.colab_auth, wait=self.sleep,
+            on_notice=self._note_cli_update_notice,
+        )
+        ok = bool(usage) and not err
+        sample = self._record_stats("usage", ok, kind)
+        return usage if ok else None, sample
+
+    def _drive_summary(self, binding, root):
+        with self._stats_lock:
+            members = list(self._pool_members)
+            targets = self._drive_targets
+        if not binding and self.sharing.path.exists():
+            binding = load_json_strict(self.sharing.path, {})
+            if not binding or binding.get("pool_id") != self.pool_id:
+                raise ValueError("供给端目录绑定不匹配")
+        dr = EP.read_drive_quota(
+            quiet=True, raise_errors=True, auth_provider=self.drive_auth, pool_root=root, pool_members=members,
+            drive_targets=targets, binding=binding,
+        )
+        return self._fit_drive_summary(dr)
+
+    def _fit_drive_summary(self, dr):
+        if not isinstance(dr, dict):
+            return None
+        scan = dr.get("scan")
+        if dr.get("total_gb") is None and not (isinstance(scan, dict) and isinstance(scan.get("pool_summary"), dict)):
+            return None
+        # 同一采样带回个人配额与池摘要，避免仅守护同步时缺少趋势。
+        fitted = CD.fit_colab_payload_budget({"drive": dr}, owner=CLP.colab_pool_owner(self.pool_id))["drive"]
+        detail = dict(fitted.get("scan") or {})
+        summary = dict(detail.pop("pool_summary", {}))
+        if fitted.get("total_gb") is not None:
+            quota = {k: v for k, v in fitted.items() if k != "scan"}
+            if detail or fitted.get("scan") is None:
+                quota["scan"] = detail or None
+            summary["_quota"] = quota
+        return summary
+
+    def _sample_drive(self):
+        runtime = self.sharing.runtime
+        binding = runtime[1] if runtime else None
+        root = self.pool_root or (binding and binding["pool_root"])
+        if not root or (self.drive_auth is None and not CD.has_local_drive_auth()):
+            return None, True
+        kind = "other"
+        try:
+            summary = self._drive_summary(binding, root)
+        except Exception as exc:  # noqa: BLE001 — Drive 失败不阻断 CU 同步
+            summary = None
+            code = getattr(exc, "code", None) or getattr(exc, "kind", None)
+            kind = {"login_required": "auth", "token_expired": "auth", "auth": "auth",
+                    "network": "transient", "timeout": "transient", "rate_limit": "limited"}.get(code)
+            kind = kind or CC.classify_error(str(exc), command="usage")
+        ok = summary is not None
+        self._record_stats("drive", ok, kind)
+        return summary, ok
+
+    def _refresh_usage_and_drive_cache(self, *, force=False, usage_only=False):
+        """统计结果按代次交给心跳，合并退避只控制采集节拍。"""
+        self._refresh_cli_version(force=False, allow_exec=not usage_only)
+        if not self._stats_ready(force, usage_only):
+            return self._read_cached_usage_and_drive()
+        usage, sample = self._sample_usage()
+        drive_sum, drive_ok = (None, True) if usage_only else self._sample_drive()
+        with self._stats_lock:
+            if usage:
+                self._pending_usage = dict(usage)
+                self._pending_usage_at = sample["last_attempt_at"]
+                self._pending_usage_gen += 1
+            if not usage_only:
+                self._pending_drive_summary = dict(drive_sum) if drive_sum else None
+                self._pending_drive_gen += 1
+            if usage and drive_ok:
+                self._stats_fail_streak = 0
+                self._stats_next_due = 0.0
+            elif not self._stats_force:
+                self._stats_fail_streak += 1
+                delay = DEFAULT_STATS_BACKOFF_BASE_S * (2 ** min(self._stats_fail_streak - 1, 4))
+                self._stats_next_due = self.clock() + min(DEFAULT_STATS_BACKOFF_CAP_S, delay)
         return self._read_cached_usage_and_drive()
 
     def _read_cached_usage_and_drive_with_gen(
@@ -1984,6 +2021,9 @@ class ColabHostDaemon:
                 "sample_id": eff_sid, "sample_seq": eff_sseq, "observed_at": eff_obs,
                 "sessions": sessions,
             }
+            with self._stats_lock:
+                if self._stats_health:
+                    body["stats_health"] = dict(self._stats_health)
             body["missing_sessions"] = self.state.missing_sessions(
                 managed_before or {}, sessions, body["control_gen"], eff_sid) if body["sessions_complete"] else {}
             if self._provider_epoch is not None:
@@ -3039,19 +3079,16 @@ class ColabHostDaemon:
                 **({"error": err, "error_kind": kind} if err else {}),
             }
         elif op == "usage":
-            usage, err, kind = read_colab_usage(
-                self.runner, self.colab_bin, colab_config=self.colab_config, colab_auth=self.colab_auth, wait=self.sleep,
-                on_notice=self._note_cli_update_notice,
-            )
-            sampled_at = round(float(self.clock()), 3)
+            usage, stats = self._sample_usage()
             ack = {
-                "op_id": op_id,
-                "op": "usage",
-                "ok": err is None,
-                "usage": usage,
-                "sampled_at": sampled_at,
-                **({"error": err, "error_kind": kind} if err else {}),
+                "op_id": op_id, "op": "usage", "ok": bool(usage), "usage": usage,
+                "sampled_at": stats["last_attempt_at"],
             }
+            if self._provider_epoch is not None:
+                ack["provider_epoch"] = self._provider_epoch
+            if not usage:
+                kind = stats["error_kind"]
+                ack.update(error_kind=kind, error=CC.failure_summary("", kind))
         elif op == "new":
             if self.state.get_inflight(op_id):
                 self.recovery.request_recovery("核对在途申请")

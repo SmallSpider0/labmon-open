@@ -1270,7 +1270,7 @@ def pool_host_summary(
         "configured": bool(pstat.get("configured")),
     }
     if is_viewer_owner:
-        prov_info.update({k: pstat.get(k) for k in ("sessions_ambiguous", "sessions_error", "unnamed_session_count",
+        prov_info.update({k: pstat.get(k) for k in ("stats_health", "sessions_ambiguous", "sessions_error", "unnamed_session_count",
                                                   "unreconciled_since", "offline_latched")})
         if pstat.get("sessions_ok"):
             prov_info["unnamed_session_count"] = unnamed_session_count(sessions, grab["warm_cards"])
@@ -1278,6 +1278,7 @@ def pool_host_summary(
         prov_info["colab_cli"] = dict(pstat["colab_cli"])
     return {
         **gview,
+        **({"stats_health": prov_info["stats_health"]} if is_viewer_owner else {}),
         "provider_info": prov_info,
         "warm_cards_count": sum(1 for c in (grab.get("warm_cards") or {}).values() if isinstance(c, dict) and c.get("state") == "warm_idle"),
         "active_cards_count": sum(1 for c in (grab.get("warm_cards") or {}).values() if isinstance(c, dict) and c.get("state") in WARM_CARD_ACTIVE_STATES),

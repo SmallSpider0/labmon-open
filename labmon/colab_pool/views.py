@@ -2828,10 +2828,10 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None, live_at: fl
                 "expire_at": raw_expire_at if is_own else None,
                 "effective_expire_at": quota.colab_effective_expire_at(next_lot, raw_expire_at, pre_open),
                 **{key: hsum.get(key) for key in ("provider_online", "provider_status", "provider_frozen", "lease_frozen")},
-                **({key: hsum.get(key) for key in ("managed_unconfirmed", "rescue_count", "rescue_until", "rescue_hard_until", "supply_alert", "guarded_count")} if is_own
+                **({key: hsum.get(key) for key in ("stats_health", "managed_unconfirmed", "rescue_count", "rescue_until", "rescue_hard_until", "supply_alert", "guarded_count")} if is_own
                    else ({"supply_block": hsum["supply_block"]} if hsum.get("supply_block") else {})),
                 **sharing.capabilities(hsum["provider_info"]),
-                "provider_info": hsum["provider_info"] if is_own else {k: v for k, v in hsum["provider_info"].items() if k != "colab_cli"},
+                "provider_info": hsum["provider_info"] if is_own else {k: v for k, v in hsum["provider_info"].items() if k not in ("colab_cli", "stats_health")},
                 "warm_cards_count": hsum["warm_cards_count"],
                 "warm_cards": warm_cards,
                 "manual_online": manual_online,
@@ -2938,6 +2938,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
         _project_stops(conn, pid, who, grab, cards)
         progress = _grab_progress_view(grab, targets, now, provider_online=summary["provider_online"])
         if is_own:
+            summary["stats_health"] = pstat.get("stats_health")
             summary.update(_pool_usage_fields(pstate, grab, now, owner=True, conn=conn, user=colab_pool_owner(pid)))
             progress["web_guide"] = _web_guide(conn, pid, pstate, grab, targets, row[3] if row else 0, now,
                                                summary["provider_online"], pstat["reconciled"], summary["provider_frozen"], manual)
@@ -2948,7 +2949,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
     if is_own:
         keys.extend(("token", "configured", "host_label", "version", "os", "sessions_ok", "sessions_ambiguous", "sessions_error", "unnamed_session_count",
                      "last_valid_heartbeat_at", "last_reconciled_at", "unreconciled_since", "offline_latched",
-                     "recovery_gen", "control_gen", "colab_cli"))
+                     "recovery_gen", "control_gen", "colab_cli", "stats_health"))
     provider_view = {k: pstat.get(k) for k in keys}
     if is_own:
         provider_view["failures"] = dispatch_queue.failures(pid)

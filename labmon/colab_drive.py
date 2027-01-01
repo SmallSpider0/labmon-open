@@ -916,7 +916,7 @@ def _quota_client(provider, opener, timeout, refresh=None):
     )
 
 
-def _quota_session(auth_provider, opener, quiet):
+def _quota_session(auth_provider, opener, quiet, raise_errors):
     provider = auth_provider if auth_provider is not None else DriveAuthProvider(opener=opener)
     if auth_provider is None and not has_local_drive_auth():
         return None
@@ -935,10 +935,14 @@ def _quota_session(auth_provider, opener, quiet):
         rotated = False
         return provider, client, about, lambda: rotated
     except DriveAuthError as exc:
+        if raise_errors:
+            raise
         if not quiet:
             print(f"[labmon] 读取 Google Drive 额度失败：{provider.redact(str(exc))}", file=sys.stderr)
         return None
     except (CDS.DriveSyncError, OSError, ValueError):
+        if raise_errors:
+            raise
         if not quiet:
             print("[labmon] 未读到 Google Drive 额度，跳过", file=sys.stderr)
         return None
@@ -1012,6 +1016,7 @@ class _QuotaScan:
 
 def read_drive_quota(
     *,
+    raise_errors: bool = False,
     quiet: bool = False,
     scan: bool = False,
     now: float | None = None,
@@ -1031,7 +1036,7 @@ def read_drive_quota(
     2. 用 about 的 permissionId 和真实目录 ID 隔离缓存，算 live = max(0, used - trashed)；
     3. 仅当无本地缓存、|live - last_live| >= 64 MiB 且满冷却（默认 45 分钟）或 scan=True（--scan-drive）时，
        触发一次纯 Python Drive v3 列表扫描并在本机内存脱敏聚合；失败只沿用同身份、同根的缓存。"""
-    session = _quota_session(auth_provider, opener, quiet)
+    session = _quota_session(auth_provider, opener, quiet, raise_errors)
     if session is None:
         return None
     provider, client, about, rotated = session

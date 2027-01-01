@@ -13,7 +13,7 @@ from ..domain.fleet_recovery import MAX_ERR_STREAK, advance_error_streak
 
 PROBE_DELAYS = (300, 900, 1800)
 BACKOFF_REASONS = frozenset({"limited", "limited_429"})
-PERIODIC_REASONS = frozenset({"preflight", "transient", "timeout", "offline", "submit_timeout",
+PERIODIC_REASONS = frozenset({"preflight", "transient", "timeout", "offline", "proxy", "submit_timeout",
                               "capacity", "capacity_412", "unavailable"})
 RETRYABLE = PERIODIC_REASONS | BACKOFF_REASONS
 HARD_REASONS = {

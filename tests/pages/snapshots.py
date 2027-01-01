@@ -4055,14 +4055,16 @@ def overview_colab_guard():
 
 
 def overview_colab_supply():
-    """三个空池共用真实供给判定。_colab_supply 仅供测试核对巡检结果，不放进池接口。"""
+    """五个空池共用真实供给判定。_colab_supply 仅供测试核对巡检结果，不放进池接口。"""
     from labmon.colab_pool import guard, provider, quota
     d = overview_ephemeral()
     d.update(colab_pools=[], _colab_host={}, _colab_supply={}, _colab_series={}, colab_invitation_count=0)
-    for pid, label, age, latched, since, rate in (
-        ("colab:latched", "重连仍冻结", 5, True, NOW - 40, 0),
-        ("colab:unchecked", "会话核对失败", 5, False, NOW - 180, 0),
-        ("colab:history", "历史统计过期", 300, False, None, 13.1),
+    for pid, label, age, latched, since, rate, kind in (
+        ("colab:latched", "重连仍冻结", 5, True, NOW - 40, 0, None),
+        ("colab:unchecked", "会话核对失败", 5, False, NOW - 180, 0, None),
+        ("colab:history", "历史统计过期", 300, False, None, 13.1, None),
+        ("colab:stats_auth", "OAuth 需重登", 5, False, None, 0, "auth"),
+        ("colab:stats_proxy", "代理故障统计连续失败", 5, False, None, 0, "proxy"),
     ):
         status = dict(configured=True, last_seen=NOW-age, last_valid_heartbeat_at=NOW-age,
                       offline_latched=latched, unreconciled_since=since, reconciled=since is None,
@@ -4074,6 +4076,14 @@ def overview_colab_supply():
         provider._advance_supply_alert(pid, grab, status, NOW)
         d["_colab_supply"][pid] = grab["supply"]
         usage = dict(rate=rate, active=int(rate > 0), updated=NOW - (2100 if rate else 15))
+        if kind:
+            usage["updated"] = NOW - 1000
+            sample = guard.stats_sample(None, usage["updated"], ok=True)
+            for offset in ((10,) if kind == "auth" else (190, 130, 10)):
+                sample = guard.stats_sample(sample, NOW - offset, ok=False, kind=kind)
+            drive = guard.stats_sample(None, NOW - 10, ok=True)
+            info["stats_health"] = guard.stats_health_view(dict(usage=sample, drive=drive), now=NOW)
+            usage["stats_health"] = info["stats_health"]
         actions = _owner_actions()
         if not health.online:
             actions["sync"] = _action("供给端离线")

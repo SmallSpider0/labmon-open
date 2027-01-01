@@ -305,6 +305,15 @@ def mkdtemp(case, prefix: str = "labmon-test-", *, procs: bool = False) -> Path:
     return tmp
 
 
+def isolate_colab_proxy(case):
+    """隔离宿主的系统代理和环境代理，保留测试显式设置代理的能力。"""
+    from unittest import mock
+    from labmon import colab_cli
+
+    case.enterContext(mock.patch.object(colab_cli, "_system_proxy", return_value={}))
+    case.enterContext(mock.patch.dict(os.environ, colab_cli._direct_env(os.environ), clear=True))
+
+
 def isolated(
     case,
     *,

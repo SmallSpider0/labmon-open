@@ -123,6 +123,29 @@ class PoolCacheTest(MediumTest):
         for pid, signature in prior.items():
             self.assertNotEqual(signature, pool_cache.queue_sig(store, pid))
 
+    def test_stats_signature_debounces_attempts_and_detects_thresholds(self):
+        sample = guard.stats_sample(None, T0 - 1790, ok=True)
+        self.beat(1, stats_health=dict(usage=sample))
+        tag, item = self.overview()
+        self.assertEqual(item["stats_health"]["status"], "ok")
+        self.clock.advance(10)
+        self.assertNotEqual(self.overview()[0], tag)
+        self.assertEqual(self.overview()[1]["stats_health"]["status"], "stale")
+        sample = guard.stats_sample(sample, T0 + 10, ok=True)
+        self.beat(2, stats_health=dict(usage=sample))
+        previous = self.overview()[0]
+        for seq, kind, expected in ((3, "offline", "retrying"), (4, "offline", "retrying"),
+                                    (5, "offline", "failed"), (6, "transient", "failed"),
+                                    (7, "proxy", "proxy"), (8, "auth", "auth"), (9, None, "ok")):
+            self.clock.advance(1)
+            sample = guard.stats_sample(sample, T0 + 10 + seq, ok=kind is None, kind=kind)
+            self.beat(seq, stats_health=dict(usage=sample))
+            tag, item = self.overview()
+            self.assertEqual(tag == previous, seq == 4)
+            self.assertEqual(item["stats_health"]["status"], expected)
+            self.assertEqual(item["stats_health"]["usage"]["error_kind"], kind)
+            previous = tag
+
     def test_stable_heartbeat_and_health_deadlines(self):
         self.beat(1)
         tag, item = self.overview()

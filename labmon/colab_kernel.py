@@ -166,7 +166,9 @@ def _error(exc):
         return str(exc)
     if isinstance(exc, TimeoutError) or type(exc).__name__ in ("ReadTimeout", "ConnectTimeout"):
         return "timeout"
-    if type(exc).__name__ in ("ConnectionError", "ProxyError", "SSLError"):
+    if type(exc).__name__ == "ProxyError":
+        return "ProxyError"
+    if type(exc).__name__ in ("ConnectionError", "SSLError"):
         return "connection reset"
     code = getattr(getattr(exc, "response", None), "status_code", None)
     return "HTTP %d" % code if code in (401, 403, 429, 500, 502, 503, 504) else "failed"

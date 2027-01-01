@@ -1314,7 +1314,7 @@ class ColabHostRedteamRegressionTest(MediumTest):
         sess, perr = CH.parse_colab_sessions(ansi_banner, rc=0)
         self.assertIsNone(perr)
         self.assertEqual(sess[0]["name"], "s1")
-        self.assertEqual(CC.classify_error("ProxyError: Cannot connect to proxy", command="stop"), "transient")
+        self.assertEqual(CC.classify_error("ProxyError: Cannot connect to proxy", command="stop"), "proxy")
         self.assertNotIn("--high-mem", CH.build_colab_new_argv("colab", "labmon-pool-a-1", accel="V5E1", high_mem=True))
 
         # P2-03 + P2-04 + 切主整池冻结 + P2-05 + P2-07
@@ -6340,6 +6340,75 @@ class ColabHostWeaknetPolishTest(SmallTest):
             self.assertEqual(len(hb_bodies), 1)
             self.assertNotIn("usage", hb_bodies[0])
 
+    def test_stats_proxy_change_interrupts_backoff(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            now = [T0]
+            d = self._make_daemon(Path(td), clock=lambda: now[0], runner=CC.transport)
+            d.reconciled = True
+            states = [(1, False), (1, False), (1, True), (2, True)]
+            with mock.patch.object(CC, "proxy_fingerprint", side_effect=states) as probe, \
+                 mock.patch.object(d, "_refresh_cli_version"), \
+                 mock.patch.object(CH, "read_colab_usage", return_value=(None, "失败", "proxy")) as read:
+                for calls in (1, 1, 2, 3):
+                    d._refresh_usage_and_drive_cache()
+                    self.assertEqual(read.call_count, calls)
+                    self.assertEqual(d._stats_fail_streak, 1)
+                    self.assertEqual(d._stats_health["usage"]["fail_streak"], calls)
+                    now[0] += 5
+                self.assertEqual(d.send_heartbeat(sessions=[])[0], 200)
+                self.assertEqual(probe.call_count, 4)
+
+    def test_usage_and_drive_health_independent_and_sanitized(self):
+        import tempfile
+
+        now = [T0]
+        replies = [(None, "private.invalid", "auth"), ({"balance": 0}, None, ""),
+                   (None, "private.invalid", "proxy"), (None, None, "ok"), ({"balance": 1}, None, "")]
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(CH, "_host_log") as log, \
+             mock.patch.object(CH, "read_colab_usage", side_effect=replies), \
+             mock.patch.object(EP, "read_drive_quota", side_effect=[{"total_gb": 20}, OSError("private.invalid")]) as drive:
+            d = self._make_daemon(Path(td), pool_root="pool", drive_auth=mock.Mock(), clock=lambda: now[0])
+            d.send_heartbeat(sessions=[], include_usage=True)
+            self.assertEqual(d._last_usage_sync, T0)
+            self.assertIsNone(d._stats_health["usage"]["last_success_at"])
+            self.assertEqual(d._stats_health["usage"]["error_kind"], "auth")
+            self.assertEqual(d._stats_health["drive"]["last_success_at"], T0)
+            now[0] += 1
+            d._refresh_usage_and_drive_cache(force=True)
+            self.assertEqual(d._stats_health["usage"]["fail_streak"], 0)
+            self.assertEqual(d._stats_health["usage"]["last_success_at"], T0 + 1)
+            previous = d._stats_health["drive"]
+            self.assertEqual((previous["error_kind"], previous["fail_streak"], previous["last_success_at"]), ("other", 1, T0))
+            now[0] += 1
+            d._refresh_usage_and_drive_cache(force=True, usage_only=True)
+            self.assertEqual(d._stats_health["usage"]["error_kind"], "proxy")
+            now[0] += 1
+            self.assertFalse(d.handle_command(dict(op="usage", op_id="manual", payload={}))["ok"])
+            self.assertEqual(d._stats_health["usage"]["fail_streak"], 2)
+            self.assertEqual(d._stats_health["usage"]["last_success_at"], T0 + 1)
+            now[0] += 1
+            self.assertTrue(d.handle_command(dict(op="usage", op_id="again", payload={}))["ok"])
+            self.assertEqual(d._stats_health["usage"]["last_success_at"], T0 + 4)
+            self.assertEqual(d._stats_health["drive"], previous)
+            self.assertEqual(drive.call_count, 2)
+            self.assertNotIn("private.invalid", str(log.mock_calls))
+            self.assertIn("连续失败=2", str(log.mock_calls))
+
+    def test_drive_quota_error_is_visible_only_to_stats_caller(self):
+        import tempfile
+
+        self.enterContext(mock.patch.object(CC, "MIN_INTERVAL", 0))
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(CD, "_quota_client") as client:
+            auth = mock.Mock()
+            client.return_value.get_about_quota.side_effect = CD.DriveAuthError("token_expired")
+            self.assertIsNone(CD.read_drive_quota(auth_provider=auth, quiet=True))
+            d = self._make_daemon(Path(td), pool_root="pool", drive_auth=auth)
+            d._refresh_usage_and_drive_cache(force=True)
+            self.assertEqual(d._stats_health["drive"]["error_kind"], "auth")
+            self.assertEqual(d._stats_health["usage"]["error_kind"], "other")
+
     def test_stats_backoff_progression_and_reset(self) -> None:
         import tempfile
 
@@ -6356,7 +6425,7 @@ class ColabHostWeaknetPolishTest(SmallTest):
                 for _ in range(6):
                     d._refresh_usage_and_drive_cache(force=False)
                     delays.append(d._stats_next_due - now[0])
-                    self.assertEqual(d._stats_wait_timeout(), delays[-1])
+                    self.assertEqual(d._stats_wait_timeout(), CC.PROXY_TTL)
                     d._stats_wake.clear()
                     self.assertEqual(d.send_heartbeat(sessions=[], include_usage=False)[0], 200)
                     self.assertFalse(d._stats_wake.is_set())
@@ -6364,7 +6433,7 @@ class ColabHostWeaknetPolishTest(SmallTest):
                     d._refresh_usage_and_drive_cache(force=False)
                     self.assertEqual(calls[0], prev_calls)
                     now[0] = d._stats_next_due
-            self.assertEqual(delays, [60.0, 120.0, 240.0, 480.0, 900.0, 900.0])
+            self.assertEqual(delays, [60.0, 120.0, 120.0, 120.0, 120.0, 120.0])
             d._request_stats_refresh()
             self.assertEqual((d._stats_fail_streak, d._stats_next_due, d._stats_force), (0, 0.0, True))
             self.assertEqual(d._stats_wait_timeout(), 0.0)
@@ -6421,7 +6490,7 @@ class ColabHostWeaknetPolishTest(SmallTest):
                 self.assertEqual(d._last_usage_sync, T0)
                 now[0] = T0 + 30.0
                 d._stats_wake.clear()
-                self.assertEqual(d._stats_wait_timeout(), 30.0)
+                self.assertEqual(d._stats_wait_timeout(), CC.PROXY_TTL)
                 self.assertEqual(d.send_heartbeat(sessions=[], include_usage=False)[0], 200)
                 self.assertFalse(d._stats_wake.is_set())
                 d._refresh_usage_and_drive_cache(force=False)

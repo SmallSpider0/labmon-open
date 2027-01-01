@@ -966,6 +966,7 @@ class TestCli(LargeTest):
                 self.assertNotIn("unexpected extra argument", r.stdout + r.stderr)
 
     def test_default_runner_strips_token_and_uses_stdin(self):
+        FX.isolate_colab_proxy(self)
         seen = {}
 
         def fake_run(argv, **kw):
@@ -975,7 +976,7 @@ class TestCli(LargeTest):
 
         with mock.patch.object(CR.CC, "assignment_python", return_value=Path(sys.executable)), \
                 mock.patch.dict(os.environ, {"LABMON_TOKEN": "lmt_x", "LABMON_AGENT_TOKEN": "fake", "KEEP_ME": "1"}), \
-                mock.patch.object(CR.CC, "_system_proxy", return_value={}), mock.patch.object(CR.subprocess, "run", side_effect=fake_run):
+                mock.patch.object(CR.subprocess, "run", side_effect=fake_run):
             self.assertEqual(CR._default_runner(["colab", "exec"], 15.0, "print(1)"), (0, "ok", ""))
         self.assertEqual(json.loads(seen["input"])["source"], "print(1)")
         self.assertEqual(seen["encoding"], "utf-8")

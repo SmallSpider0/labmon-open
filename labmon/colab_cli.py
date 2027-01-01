@@ -5,17 +5,20 @@ import contextlib
 import hashlib
 import importlib.metadata
 import inspect
+import ipaddress
 import json
 import math
 import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 import weakref
 from pathlib import Path
@@ -43,7 +46,7 @@ _MESSAGES = {
     "session_cap": "账号并发会话已满", "capacity": "当前档位无卡", "limited": "请求限流", "ineligible": "机型不可用或订阅资格不足",
     "account_disabled": ACCOUNT_CHECK, "unavailable": "Colab 暂不可用 (503)",
     "auth": "Google 登录已失效，请在本机重新运行 colab usage",
-    "offline": "本机网络离线", "transient": "连接抖动", "timeout": "操作超时", "reclaimed": "会话已回收或不存在",
+    "proxy": "代理连接失败", "offline": "本机网络离线", "transient": "连接抖动", "timeout": "操作超时", "reclaimed": "会话已回收或不存在",
     "stop_identity": "停卡实例或启动身份不匹配", "stop_endpoint": "停卡端点不匹配",
     "stop_pending": "孤立会话仍有操作待核对", "stop_recovered": "连接已恢复，取消离线停卡",
     "stop_lease": "停卡租约与远端不符", "stop_changed": "领取释放权期间租约已变化",
@@ -505,7 +508,7 @@ NO_SESSIONS_RE = re.compile(
 )
 
 
-_HTTP_CODES = "400|401|402|403|404|410|412|429|500|502|503|504"
+_HTTP_CODES = "400|401|402|403|404|407|410|412|429|5[0-9]{2}"
 _HTTP_CODE_RE = re.compile(
     rf"\b(?:http(?:/[0-9.]+)?|status(?:[\s:=]+code)?|error)\s*[:=#]?\s*({_HTTP_CODES})\b"
     rf"|\bcode\s*[:=#]\s*({_HTTP_CODES})\b"
@@ -638,18 +641,56 @@ def _new_response_kind(kind, code, text, outcome):
     return "unavailable" if code == "503" else None
 
 
+_PROXY_ERROR = re.compile(
+    r"proxyerror|proxy error|proxy authentication required|(?:connect|connection) to (?:the )?proxy|"
+    r"(?:proxy|socks[45]?).{0,50}(?:connect|refused|tunnel|unreachable|failed|timeout)|"
+    r"tunnel connection failed|proxyconnect|代理连接失败"
+)
+_AUTH_ERROR = re.compile(
+    r"not (?:authenticated|logged in)|unauthenticated|^unauthorized$|login required|please run [`'\"]?colab login|"
+    r"authentication required|no credentials|credentials not found|"
+    r"(?:oauth2?|login|credentials?|token)(?: (?:access |refresh )?token| credentials?| session)? (?:has |is )?expired|"
+    r"token has been expired|credentials have expired|未登录|登录已过期"
+)
+
+
+def _connection_kind(s, command):
+    if re.search(r"network is (?:unreachable|down)|offline|no route to host|name resolution|nodename nor servname|"
+                 r"name or service not known|internet disconnected|\bdns\b|failed to resolve|gaierror|nameresolutionerror", s):
+        return "offline"
+    if _CERT_ERR_RE.search(s):
+        return "other"
+    if command in ("new", "create") and (_NEW_TIMEOUT_RE.search(s) or (
+        not re.search(r"ssl(?:eof)?|tls|handshake", s)
+        and re.search(r"\b(?:timed? ?out|timeout|readtimeout|connecttimeout)\b", s)
+    )):
+        return "timeout"
+    if re.search(r"ssl eof|ssl(?:eof)?error|tls handshake|ssl handshake|maxretryerror|timed? ?out|"
+                 r"connect(?:ion)? failed|failed to (?:establish|connect)|connection(?:error| ?reset| ?refused| aborted)|"
+                 r"unexpected[_ ]eof|eof occurred in violation of protocol|broken pipe", s):
+        return "transient"
+    return "other"
+
+
 def classify_error(detail: str, *, command: str = "", http_code: object = None, error_kind: str = "",
                    outcome: object = None) -> str:
     """统一解析本机 CLI 与供给端回执。只有明确会话限制才能把普通 412 升为账号拒绝。"""
     s = strip_traceback_frames(detail).lower()
     code = extract_http_code(s, http_code=http_code)
     kind = error_kind.strip().lower()
+    if kind == "proxy" or code == "407" or _PROXY_ERROR.search(s):
+        return "proxy"
     if command == "new" and (response := _new_response_kind(kind, code, s, outcome)):
         return response
     if code == "429" or kind in ("limited", "rate_limit", "rate_limit_429"):
         return "limited"
-    # 兼容匹配旧版/历史 google-colab-cli 的 colab login 报错文本
-    auth = re.search(r"not authenticated|please run [`'\"]?colab login|invalid_grant|oauth.{0,40}expired|authentication required", s)
+    if "invalid_grant" in s:
+        return "auth"
+    if command == "usage" and not code:
+        network = _connection_kind(s, command)
+        if network != "other":
+            return network
+    auth = _AUTH_ERROR.search(s)
     if command == "new" and not code and re.search(r"(?m)^\s*(?:error: )?(?:no such option:|invalid value for |missing option )", s):
         return "config"
     if command == "sessions":
@@ -671,7 +712,7 @@ def classify_error(detail: str, *, command: str = "", http_code: object = None, 
         if re.search(r"\b(?:capacity|temporary usage|usage limits?)\b", reason):
             return "capacity"
         return "session_cap"
-    if code in ("400", "401", "403", "410", "412", "500", "502", "503", "504") or (command == "new" and code.startswith("5")):
+    if code in ("400", "401", "403", "410", "412") or code.startswith("5"):
         return _map_http_code(code, command)
     if kind == "capacity_412":
         return "capacity"
@@ -692,18 +733,7 @@ def classify_error(detail: str, *, command: str = "", http_code: object = None, 
     if re.search(r"(?:session|runtime|assignment|server).{0,80}(?:not found|does not exist|expired|reclaimed|terminated|\b410\b)"
                  r"|no (?:active )?(?:session|runtime)|会话已回收", s):
         return "transient" if command == "sessions" else "reclaimed"
-    if re.search(r"network is (?:unreachable|down)|offline|no route to host|name resolution|nodename nor servname|name or service not known|internet disconnected", s):
-        return "offline"
-    if command in ("new", "create") and not _CERT_ERR_RE.search(s):
-        if _NEW_TIMEOUT_RE.search(s) or (
-            not re.search(r"ssl(?:eof)?|tls|handshake|proxyerror|cannot connect to proxy|tunnel connection failed", s)
-            and re.search(r"\b(?:timed? ?out|timeout|readtimeout|connecttimeout)\b", s)
-        ):
-            return "timeout"
-    if not _CERT_ERR_RE.search(s) and re.search(
-            r"ssl eof|ssl(?:eof)?error|tls handshake|ssl handshake|maxretryerror|timed? ?out|connect failed|connection (?:reset|aborted)|unexpected[_ ]eof|eof occurred in violation of protocol|broken pipe|proxyerror|cannot connect to proxy|tunnel connection failed", s):
-        return "transient"
-    return "other"
+    return _connection_kind(s, command)
 
 
 def diagnostic(detail: str, *, command: str = "") -> str:
@@ -798,7 +828,8 @@ def parse_proxy(output: str) -> dict[str, str]:
 
 
 def invalidate_proxy_cache() -> None:
-    global _proxy_cache
+    global _proxy_cache, _probe_cache
+    _probe_cache = None
     with _proxy_lock:
         _proxy_cache = (0, _proxy_cache[1])
 
@@ -913,24 +944,88 @@ def _system_proxy(*, deadline: float | None = None, clock=time.monotonic) -> dic
         _proxy_lock.release()
 
 
-def process_env(env: dict[str, str] | None = None, *, deadline: float | None = None,
-                managed: bool = False, board_hosts: Sequence[str] = ()) -> dict[str, str]:
+_PROXY_NAMES = ("https_proxy", "all_proxy", "http_proxy")
+_probe_cache = None
+
+
+def _direct_env(env):
+    return {k: v for k, v in env.items() if k.lower() not in _PROXY_NAMES}
+
+
+def _loopback_endpoint(url):
+    """只认回环字面地址，localhost 也不交给外部解析。"""
+    try:
+        parsed = urllib.parse.urlsplit(url if "://" in url else "//" + url)
+        host = parsed.hostname
+        if host == "localhost":
+            host = "127.0.0.1"
+        if host and ipaddress.ip_address(host).is_loopback and parsed.port:
+            return host, parsed.port
+    except ValueError:
+        pass
+    return None
+
+
+def _proxy_reachable(url, deadline):
+    global _probe_cache
+    endpoint = _loopback_endpoint(url)
+    if endpoint is None:
+        return True
+    now = util.monotonic()
+    cached = _probe_cache
+    if cached and cached[0] == endpoint and now < cached[1]:
+        return cached[2]
+    timeout = .35 if deadline is None else min(.35, deadline - now)
+    if timeout <= 0:
+        return False
+    try:
+        with socket.create_connection(endpoint, timeout=timeout):
+            reachable = True
+    except OSError:
+        reachable = False
+    _probe_cache = (endpoint, now + PROXY_TTL, reachable)
+    return reachable
+
+
+def _configured_env(env, deadline, managed, board_hosts):
     base = os.environ if env is None else env
     result = {k: v for k, v in base.items() if k not in _SECRET_ENV_KEYS}
     snapshot = _system_proxy(deadline=deadline)
-    if managed or _board_hosts:
-        if _platform() in ("darwin", "win32") and (_proxy_known or snapshot):
-            for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
-                result.pop(name, None)
-                result.pop(name.lower(), None)
-        exceptions = [result.get("NO_PROXY", ""), result.get("no_proxy", ""), snapshot.get("NO_PROXY", ""), *board_hosts, *_board_hosts]
-        result["no_proxy"] = result["NO_PROXY"] = ",".join(dict.fromkeys(x.strip() for x in ",".join(exceptions).split(",") if x.strip()))
+    if (managed or _board_hosts) and _platform() in ("darwin", "win32") and (_proxy_known or snapshot):
+        result = _direct_env(result)
+    exceptions = [result.get("NO_PROXY", ""), result.get("no_proxy", ""), snapshot.get("NO_PROXY", ""),
+                  *board_hosts, *_board_hosts, "localhost", "127.0.0.1", "::1"]
+    result["no_proxy"] = result["NO_PROXY"] = ",".join(dict.fromkeys(x.strip() for x in ",".join(exceptions).split(",") if x.strip()))
     for key, val in snapshot.items():
         if key.lower() not in result:
             result.setdefault(key, val)
     result.setdefault("PYTHONIOENCODING", "utf-8")
     result.setdefault("PYTHONUTF8", "1")
     return result
+
+
+def _proxy_plan(env=None, *, deadline=None, managed=False, board_hosts=()):
+    result = _configured_env(env, deadline, managed, board_hosts)
+    # Google 请求走 HTTPS。只探测实际选中的代理，避免被闲置的 HTTP 或 SOCKS 端口拖累。
+    proxies = tuple(result.get(k) or result.get(k.upper()) or "" for k in _PROXY_NAMES)
+    reachable = _proxy_reachable(next(filter(None, proxies), ""), deadline)
+    return (result if reachable else _direct_env(result)), (hash((proxies, result["NO_PROXY"])), reachable)
+
+
+def proxy_fingerprint():
+    """仅供本进程比较配置和回环端口状态，不落盘、不上传。"""
+    return _proxy_plan()[1]
+
+
+class _ResolvedEnv(dict):
+    """本次只读请求已选定的环境。下层启动进程时不可再次注入系统代理。"""
+
+
+def process_env(env: Optional[Mapping[str, str]] = None, *, deadline: Optional[float] = None,
+                managed: bool = False, board_hosts: Sequence[str] = ()) -> dict:
+    if isinstance(env, _ResolvedEnv):
+        return env
+    return _proxy_plan(env, deadline=deadline, managed=managed, board_hosts=board_hosts)[0]
 
 
 def _split_global_opts(argv: Sequence[str]) -> tuple[str, str]:
@@ -1093,7 +1188,8 @@ def _run_process(argv, eff_to, stdin_text, penv):
 
 
 _MANAGED_CMDS = ("exec", "remove_env", "upload_env")
-_IDEMPOTENT_COLAB_CMDS = frozenset({"sessions", "status", "usage", "ls", "stop"})
+_READ_ONLY_COLAB_CMDS = frozenset({"sessions", "status", "usage", "ls"})
+_IDEMPOTENT_COLAB_CMDS = _READ_ONLY_COLAB_CMDS | {"stop"}
 
 
 # 只把固定引导程序放到命令行。先关闭库输出，再从当前安装目录导入同一份实现。
@@ -1260,7 +1356,9 @@ def _new_env(env: Mapping[str, str] | None) -> dict[str, str]:
 def _invoke(runner, argv, limit, source, env, entry, deadline):
     if runner is transport:
         return transport(argv, limit, source, env=env, deadline=deadline)
-    safe_env = {k: v for k, v in env.items() if k not in _SECRET_ENV_KEYS} if env is not None else None
+    safe_env = env
+    if env is not None and not isinstance(env, _ResolvedEnv):
+        safe_env = {k: v for k, v in env.items() if k not in _SECRET_ENV_KEYS}
     if isinstance(runner, _AssignmentRunner):
         return runner(argv, limit, source, env=safe_env, entry=entry)
     if safe_env is not None and _runner_accepts_env(runner):
@@ -1268,10 +1366,56 @@ def _invoke(runner, argv, limit, source, env, entry, deadline):
     return runner(argv, limit, source)
 
 
+def _direct_connection_failed(detail, command):
+    """只有直连未收到响应时才沿用代理诊断。服务端 5xx 也属于 transient。"""
+    clean = strip_traceback_frames(detail).lower()
+    if not clean:
+        return True
+    kind = classify_error(clean, command=command)
+    if kind == "proxy":
+        return True
+    if extract_http_code(clean) or kind not in ("offline", "transient", "other"):
+        return False
+    return _connection_kind(clean, command) != "other" or bool(re.search(
+        r"remotedisconnected|no (?:http )?response|closed connection without response", clean,
+    ))
+
+
+def _read_with_proxy(command, env, deadline, invoke, board_hosts):
+    """端口已断时只发直连。实际代理请求失败后也只补一次，沿用原截止时间。"""
+    resolved, (_, reachable) = _proxy_plan(env, deadline=deadline, board_hosts=board_hosts)
+    if reachable:
+        try:
+            result = invoke(_ResolvedEnv(resolved), False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            if classify_error(str(exc), command=command) != "proxy":
+                raise
+            result = (-1, "", "ProxyError")
+        rc, out, err = result
+        if not rc or classify_error(err + "\n" + out, command=command) != "proxy":
+            return result
+        if time.monotonic() >= deadline:
+            return rc, "", "ProxyError"
+        resolved = _direct_env(resolved)
+    try:
+        direct = invoke(_ResolvedEnv(resolved), True)
+    except (ConnectionError, TimeoutError, socket.gaierror, subprocess.TimeoutExpired):
+        return -1, "", "ProxyError"
+    except OSError as exc:
+        if not _direct_connection_failed(str(exc), command):
+            raise
+        return -1, "", "ProxyError"
+    rc, out, err = direct
+    if rc and _direct_connection_failed(err + "\n" + out, command):
+        return rc, "", "ProxyError"
+    return direct
+
+
 def colab(runner: Runner, argv: Sequence[str], timeout: float, source: str | None = None, *,
           entry: str = "", wait: Callable[[float], None] = time.sleep,
           deadline: float | None = None, idempotent: bool = False,
-          env: Mapping[str, str] | None = None, endpoint: str | None = None) -> tuple[int, str, str]:
+          env: Mapping[str, str] | None = None, endpoint: str | None = None,
+          board_hosts: Sequence[str] = ()) -> tuple[int, str, str]:
     """exec、upload、stop 可传 endpoint。保留原逻辑参数作会话锁键，不用合成名称执行 CLI。"""
     if endpoint is not None:
         runner = endpoint_runner(runner, endpoint)
@@ -1286,6 +1430,12 @@ def colab(runner: Runner, argv: Sequence[str], timeout: float, source: str | Non
         runner = endpoint_runner(runner, "", exec_only=True)
     def invoke(rem):
         limit = timeout if rem is None else min(timeout, rem)
+        if command in _READ_ONLY_COLAB_CMDS and (uses_transport(runner) or (env is not None and _runner_accepts_env(runner))):
+            def read(selected, direct):
+                # 独立心跳要读清单，代理故障后的直连最多占用 5 秒。
+                budget = min(limit, 5.0) if direct and command == "sessions" else limit
+                return _invoke(runner, argv, min(budget, deadline - time.monotonic()), source, selected, entry, deadline)
+            return _read_with_proxy(command, merged_env, deadline, read, board_hosts)
         return _invoke(runner, argv, limit, source, merged_env, entry, deadline)
 
     allow_retry = (
@@ -1302,16 +1452,9 @@ def colab(runner: Runner, argv: Sequence[str], timeout: float, source: str | Non
 
 
 def run(argv: list[str], *, timeout: float, env: dict[str, str] | None = None,
-        deadline: float | None = None) -> subprocess.CompletedProcess[str]:
-    sub = _subcommand(argv)
-    if sub == "new":
-        env = _new_env(env)
-    rc, out, err = _call(
-        argv,
-        lambda rem: transport(argv, timeout if rem is None else min(timeout, rem), env=env, deadline=deadline),
-        probe=sub in ("usage", "sessions", "status"),
-        deadline=deadline,
-    )
+        deadline: Optional[float] = None, board_hosts: Sequence[str] = ()) -> subprocess.CompletedProcess[str]:
+    rc, out, err = colab(transport, argv, timeout, env=env, deadline=deadline, board_hosts=board_hosts,
+                         idempotent=_subcommand(argv) in ("usage", "sessions", "status"))
     return subprocess.CompletedProcess(argv, rc, out, err)
 
 

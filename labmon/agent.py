@@ -3463,7 +3463,7 @@ def _commit_provider_heartbeat(st_path, pid, provider_id, now, body, sessions, s
     inflight_ops = [str(x)[:80] for x in raw_inflight[:32]] if isinstance(raw_inflight, list) else []
     control_gen = body.get("control_gen")
     gen_val = int(control_gen) if type(control_gen) is int and control_gen >= 0 else 0
-    from .colab_pool.guard import provider_health, session_list_failure
+    from .colab_pool.guard import merge_stats_health, provider_health, session_list_failure
     old_health = provider_health(prev, now=now)
     # 旧端完整清单仅维持在线，不能解除已记录的核对阻塞。旧供给端退出后可删。
     legacy_ready = (
@@ -3518,6 +3518,8 @@ def _commit_provider_heartbeat(st_path, pid, provider_id, now, body, sessions, s
         "seen_samples": seen_samples,
         "version": str(body.get("version") or "")[:40] or None,
         "colab_cli": colab_cli_info,
+        "stats_health": merge_stats_health(prev.get("stats_health") if same_boot_or_legacy else None,
+                                           body.get("stats_health") if valid_heartbeat else None, now=now),
         "os": str(body.get("os") or "")[:40] or None,
         "host_label": str(body.get("host_label") or "")[:80] or None,
         "reconciled": reconciled,
@@ -3543,6 +3545,27 @@ def _commit_provider_heartbeat(st_path, pid, provider_id, now, body, sessions, s
     st_path.parent.mkdir(parents=True, exist_ok=True)
     save_json(st_path, rec)
     return rec
+
+
+def provider_record_usage(pid, provider_id, body, *, now, sampled_at, ok):
+    """与心跳在同一池锁内提交手动结果，不推进通信或对账水位。"""
+    from .colab_pool.guard import merge_stats_health, stats_sample
+    LS.need("更新手动 CU 统计状态")
+    path = _provider_state_file(pid)
+    with _provider_state_lock(path):
+        state = load_json_strict(path, {})
+        epoch = provider_epoch(pid, provider_id, body)
+        if epoch is None or epoch != state.get("provider_epoch") or provider_id != state.get("provider_id"):
+            return
+        boot = body.get("provider_boot_id")
+        if boot and boot != state.get("boot_id"):
+            return
+        previous = state.get("stats_health") or {}
+        sample = stats_sample(previous.get("usage"), sampled_at, ok=ok, kind=body.get("error_kind"))
+        merged = merge_stats_health(previous, {"usage": sample}, now=now)
+        if merged != previous:
+            state["stats_health"] = merged
+            save_json(path, state)
 
 
 def provider_status(pool_id: str, *, t: float | None = None, strict_read: bool = False) -> dict[str, Any]:
@@ -3579,6 +3602,7 @@ def provider_status(pool_id: str, *, t: float | None = None, strict_read: bool =
             "unreconciled_since": None,
             "control_gen": 0,
             "colab_cli": None,
+            "stats_health": None,
             **_sharing.capabilities({}, connected=False),
             "drive_available": False,
             "inflight_ops": [],
@@ -3588,7 +3612,7 @@ def provider_status(pool_id: str, *, t: float | None = None, strict_read: bool =
         }
     last_seen = raw.get("last_seen")
     from . import colab_cli as CC
-    from .colab_pool.guard import provider_health
+    from .colab_pool.guard import provider_health, stats_health_view
     health = provider_health({**raw, "configured": tok is not None}, now=now)
     online = health.online
     return {
@@ -3611,6 +3635,7 @@ def provider_status(pool_id: str, *, t: float | None = None, strict_read: bool =
         "age_s": round(health.age_s, 1) if health.age_s is not None else None,
         "version": raw.get("version"),
         "colab_cli": CC.normalize_colab_cli_info(raw.get("colab_cli")),
+        "stats_health": stats_health_view(raw.get("stats_health"), now=now),
         "os": raw.get("os"),
         "host_label": raw.get("host_label"),
         "reconciled": health.reconciled,

@@ -10,6 +10,28 @@ from tests.test_colab_host import T0, _ident, _seed_pool_env, _seed_created_card
 
 
 class HealthTest(SmallTest):
+    def test_stats_status_and_sample_whitelist(self):
+        self.assertIsNone(guard.stats_health_view(None, now=T0))
+        self.assertIsNone(guard.stats_health_view({"usage": {"fail_streak": True}}, now=T0))
+        good = guard.stats_sample(None, T0, ok=True)
+        for age, status in ((0, "ok"), (1799, "ok"), (1800, "stale")):
+            view = guard.stats_health_view(dict(usage=good), now=T0 + age)
+            self.assertEqual(view["status"], status)
+            self.assertIsNone(view["drive"])
+        for kind in ("auth", "proxy", "offline", "transient", "limited", "other", "private.invalid"):
+            sample = good
+            for count in range(1, 4):
+                sample = guard.stats_sample(sample, T0 + count, ok=False, kind=kind)
+                raw = dict(usage=dict(sample, error_kind=kind, stderr="private.invalid"), extra="private.invalid")
+                view = guard.stats_health_view(raw, now=T0 + 4)
+                expected = kind if kind in ("auth", "proxy") else ("retrying" if count < 3 else "failed")
+                self.assertEqual(view["status"], expected)
+                self.assertEqual(view["issue"], None if expected == "retrying" else "usage")
+                self.assertNotIn("private.invalid", str(view))
+            drive = guard.stats_health_view(dict(usage=good, drive=sample), now=T0 + 4)
+            self.assertEqual(drive["issue"], "drive")
+            self.assertEqual(drive["usage"]["status"], "ok")
+
     def test_switch_checks_reserved_launch_on_card_and_slot(self):
         held = dict(state="reconcile_hold", hold_from="launch_failed", pending_job={"job_id": 1})
         busy = dict(state="busy")
@@ -137,13 +159,95 @@ class SupplyTest(MediumTest):
         self.assertEqual(view["supply_alert"], None if view["provider_status"] == "online" else view["provider_status"])
         return status["session_list_fail_streak"], view["provider_status"], view["provider"]["sessions_error"]
 
+    def test_stats_real_heartbeat_recovery_and_owner_only(self):
+        from labmon import colab_host, colab_cli
+        join_colab_pool(self.pid, "bob", who="alice", t=T0)
+        now = [T0 + 5]
+        sent = []
+
+        def request(_base, _method, _path, body, _timeout):
+            sent.append(body)
+            return 200, grab.handle_provider_heartbeat(self.pid, body, provider_id="p1", t=now[0])
+
+        def run(argv, *_):
+            if now[0] == T0 + 5:
+                return 1, "", "invalid_grant private.invalid"
+            return 0, "Current balance: 12", ""
+
+        d = colab_host.ColabHostDaemon(pool_id=self.pid, urls=["https://board.invalid"], token="synthetic",
+                                       state_path=self.tmp / "host.json", clock=lambda: now[0], runner=run, requester=request)
+        d.reconciled = True
+        self.enterContext(patch.object(colab_cli, "MIN_INTERVAL", 0))
+        with patch.object(service, "notify") as send:
+            self.assertEqual(d.send_heartbeat(sessions=[], include_usage=True)[0], 200)
+            provider.colab_provider_health_tick(t=now[0])
+            send.assert_not_called()
+        self.assertNotIn("private.invalid", str(sent))
+        status = agent.provider_status(self.pid, t=now[0])
+        self.assertEqual(status["stats_health"]["status"], "auth")
+        self.assertTrue(agent.provider_online(self.pid, t=now[0]))
+        for who in (_ident("alice"), _ident("bob"), users.read_viewer(_ident("boss", "admin"), "all")):
+            items = views.overview_pools_for_user(who, snap=dict(generated=now[0]))
+            pool = next(p for p in items if p["pool_id"] == self.pid)
+            host = views.get_pool_host_view(self.pid, who=who, t=now[0])
+            row = pools.get_pool(self.pid, for_viewer=who, t=now[0])
+            self.assertEqual(host["provider_status"], "online")
+            self.assertFalse(host["provider_frozen"] or host["lease_frozen"])
+            if who.name == "alice":
+                for obj in (pool, pool["provider_info"], host, host["provider"], row["host_summary"]):
+                    self.assertEqual(obj["stats_health"], status["stats_health"])
+            else:
+                self.assertNotIn("stats_health", str((pool, host, row)))
+        now[0] += 5
+        self.assertEqual(d.send_heartbeat(sessions=[], include_usage=True)[0], 200)
+        self.assertEqual(agent.provider_status(self.pid, t=now[0])["stats_health"]["status"], "ok")
+
+    def test_usage_ack_heartbeat_order_and_legacy_host(self):
+        self.assertIsNone(agent.provider_status(self.pid, t=T0)["stats_health"])
+        good = guard.stats_sample(None, T0 + 1, ok=True)
+        stats = dict(usage=good, drive=good)
+        def beat(seq, boot="a", **fields):
+            body = dict(_sample(T0 + seq), sessions=[], boot_id=boot, sample_seq=seq, **fields)
+            return agent.provider_record_heartbeat(self.pid, body, provider_id="p1", t=T0 + seq)
+
+        def ack(op_id, at, ok, **extra):
+            body = dict(op_id=op_id, op="usage", ok=ok, sampled_at=T0 + at, provider_boot_id="a", **extra)
+            if ok:
+                body["usage"] = {"balance": 12}
+            agent.provider_enqueue(self.pid, "usage", op_id=op_id, t=T0+1)
+            grab.handle_provider_ack(self.pid, body, t=T0+10, provider_id="p1")
+            return agent.provider_status(self.pid, t=T0+10)["stats_health"]
+
+        beat(2, stats_health=stats)
+        failed = ack("first", 4, False, error_kind="proxy")
+        self.assertEqual(failed["issue"], "usage")
+        self.assertEqual(failed["drive"]["status"], "ok")
+        self.assertEqual(failed["usage"]["last_success_at"], T0+1)
+        self.assertEqual(ack("first", 4, False, error_kind="proxy"), failed)
+        self.assertEqual(ack("late", 3, True), failed)
+        beat(5, stats_health=stats)
+        self.assertEqual(agent.provider_status(self.pid, t=T0+5)["stats_health"], failed)
+        self.assertTrue(beat(3, stats_health=stats)["stale_sample"])
+        self.assertEqual(agent.provider_status(self.pid, t=T0+5)["stats_health"], failed)
+        recovered = ack("new", 6, True)
+        self.assertEqual(recovered["status"], "ok")
+        self.assertEqual(recovered["drive"], failed["drive"])
+        self.assertEqual(ack("older", 5, False, error_kind="auth"), recovered)
+        beat(7, boot="b", stats_health=stats)
+        self.assertTrue(beat(8, stats_health=failed)["stale_sample"])
+        self.assertEqual(ack("old-boot", 9, False, error_kind="proxy")["status"], "ok")
+        beat(10, boot="b")
+        self.assertIsNone(agent.provider_status(self.pid, t=T0+10)["stats_health"])
+
     def test_session_list_alert_streak(self):
         from labmon import colab_cli
         error = colab_cli.failure_summary("SSLError: UNEXPECTED_EOF_WHILE_READING")
+        proxy = colab_cli.failure_summary("ProxyError", command="sessions")
         for dt, err, count, state in (
             (1, "", 0, "online"), (15, error, 1, "online"), (15, error, 1, "online"),
             (30, "", 0, "online"), (45, error, 1, "online"), (60, error, 2, "reconciling"),
             (75, error, 3, "reconciling"), (90, "", 0, "online"),
+            (105, proxy, 1, "online"), (120, proxy, 2, "reconciling"),
         ):
             with self.subTest(dt=dt):
                 self.assertEqual(self._heartbeat_view(dt, err), (count, state, err or None))
@@ -256,11 +360,15 @@ class SupplyTest(MediumTest):
     def test_project_budget_hides_stale_usage_from_members(self):
         join_colab_pool(self.pid, "bob", who="alice", t=T0)
         ephemeral.save_colab("alice", dict(rate=13.1, active=1, balance=60), t=T0)
+        sample = guard.stats_sample(None, T0, ok=False, kind="auth")
+        agent.provider_record_heartbeat(self.pid, dict(_sample(T0+1), sessions=[], stats_health=dict(usage=sample)),
+                                        provider_id="p1", t=T0+1)
         lane = dict(id="q", host=self.pid, type="colab_pool")
         snap = dict(id="proj-a", generated=T0+1900, hosts=[], lanes=[lane], jobs=[], summary={})
         snap["colab_budget"] = ephemeral.colab_budget("proj-a", snap, T0+1900, rates=False)
         for name in ("bob", "alice"):
             budget = views.filter_project_snapshot_for_viewer(snap, _ident(name))["colab_budget"]
+            self.assertNotIn("stats_health", str(budget))
             for item in (budget, budget["pools"][0]):
                 self.assertEqual(item["balance"], 60)
                 if name == "alice":

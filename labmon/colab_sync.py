@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 import sys
 import time
+import urllib.parse
 from typing import Any, Callable, Iterable
 
 from . import colab_cli as CC
@@ -14,11 +14,6 @@ from .ephemeral_fields import EphemeralError
 
 COLAB_SYNC_EVERY_S = 900.0       # 本机长跑命令（keepalive、relay）顺带同步 CU 余额的间隔（PeriodicSync，#700）：小于判过时的 30 分钟
 COLAB_RELAY_HINT = "labmon colab relay -s <会话> --pid <PID> [--log <PATH>] --project <项目ID> --host-id <主机> --job <任务ID>"
-# 兼容匹配旧版/历史 google-colab-cli 的 colab login 报错文本
-_COLAB_AUTH_ERR_RE = re.compile(
-    r"not\s+logged\s+in|login\s+required|please\s+run\s+.*colab\s+login|oauth|unauthorized|unauthenticated|no\s+credentials|credentials\s+not\s+found|invalid_grant",
-    re.IGNORECASE,
-)
 
 
 def _show_subscription(c):
@@ -82,31 +77,17 @@ def colab_subscription_cli(
     return 0
 
 
-def _usage_result(exe, proc):
+def _usage_result(proc):
     combined = "\n".join(x for x in (proc.stdout, proc.stderr) if x).strip()
     clean_out = CC.strip_traceback_frames(combined)
-    if proc.returncode != 0:
-        if _COLAB_AUTH_ERR_RE.search(clean_out):
-            print(
-                "[labmon] 本机 google-colab-cli 尚未登录 Google 账号或登录已过期。\n"
-                "请先在本机终端执行 `colab usage` 完成 OAuth 登录后重试（看板绝不托管个人 Google 凭据）。",
-                file=sys.stderr,
-            )
-            return None
-        print(f"[labmon] `{exe} usage` 退出码 {proc.returncode}：{CC.diagnostic(clean_out)}", file=sys.stderr)
-        return None
-    parsed = CC.parse_colab_usage(clean_out)
+    parsed = CC.parse_colab_usage(clean_out) if not proc.returncode else None
     if not parsed:
-        if _COLAB_AUTH_ERR_RE.search(clean_out):
-            print(
-                "[labmon] 本机 google-colab-cli 尚未登录 Google 账号。请先执行 `colab usage` 登录后重试。",
-                file=sys.stderr,
-            )
-            return None
-        print(
-            "[labmon] 无法从 `colab usage` 输出中解析 Current balance / Usage rate / Active assignments。",
-            file=sys.stderr,
-        )
+        kind = CC.classify_error(clean_out, command="usage")
+        if kind == "other" and not proc.returncode:
+            message = "无法从 `colab usage` 输出中解析 Current balance / Usage rate / Active assignments。"
+        else:
+            message = CC.failure_summary(clean_out, kind, command="usage")
+        print(f"[labmon] {message}", file=sys.stderr)
         return None
     if "rate" not in parsed:
         balance = f" Current balance: {parsed['balance']:.2f} CU" if "balance" in parsed else ""
@@ -179,11 +160,15 @@ def sync_colab_usage(client, find_colab_bin, build_argv, usage_payload, *,
         print(f"[labmon] 参数无效：{e}", file=sys.stderr)
         return 2
     try:
-        proc = CC.run(usage_argv, timeout=30, deadline=time.monotonic() + CC.READ_DEADLINE_S)
+        hosts = [urllib.parse.urlsplit(url).hostname or "" for url in client.urls()]
+    except (OSError, ValueError):
+        hosts = []
+    try:
+        proc = CC.run(usage_argv, timeout=30, deadline=time.monotonic() + CC.READ_DEADLINE_S, board_hosts=hosts)
     except (OSError, subprocess.SubprocessError) as e:
         print(f"[labmon] 执行 `{exe} usage` 失败：{CC.diagnostic(str(e), command='usage')}", file=sys.stderr)
         return 3
-    parsed = _usage_result(exe, proc)
+    parsed = _usage_result(proc)
     if not parsed:
         return 3
     payload, drive = usage_payload(parsed, dry_run=dry_run, quiet_drive=quiet_drive, scan_drive=scan_drive,

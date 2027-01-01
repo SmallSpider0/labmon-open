@@ -227,7 +227,7 @@ class TestKeepaliveAndStop(SmallTest):
 class TestSyncAfterStopHint(SmallTest):
     def test_after_stop_hint_says_stop_not_relay(self):
         self.enterContext(mock.patch.object(CR.CC, "MIN_INTERVAL", 0))
-        self.enterContext(mock.patch.object(CR.CC, "_system_proxy", return_value={}))
+        FX.isolate_colab_proxy(self)
         self.enterContext(mock.patch.object(EP, "read_drive_quota", return_value=None))
         proc = subprocess.CompletedProcess(["colab", "usage"], 0, stdout="Current balance: 10 CU\nUsage rate: 1.5 CU/hr\nActive assignments: 2\n", stderr="")
         for after_stop, want, unwanted in ((True, "逐个执行 labmon colab stop", "relay"), (False, "labmon colab relay -s <会话>", "逐个")):
