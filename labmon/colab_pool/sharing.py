@@ -18,6 +18,7 @@ RETRYABLE_ERRORS = TRANSIENT_ERRORS | frozenset({
 })
 SETUP_CODES = ERRORS | {"ready", "pending", "upgrade_required", "no_project", "api_disabled", "project_denied",
                         "scan_incomplete", "enable_pending", "dependencies_missing", "quota_denied"}
+HOST_PROTOCOLS = dict(drive_share_protocol=1, drive_public_protocol=1, sync_protocol=1)
 FIELDS = ("drive_public_protocol", "drive_public_ready", "drive_public_code", "sync_protocol", "drive_sync_ready", "drive_scope_level", "drive_share_ready", "drive_setup_code", "drive_checked_at", "drive_share_protocol")
 # 离池撤权记录唯一过滤口径（member_management 与池主快照 revocations_count 共用）
 REVOCATION_WHERE = (
@@ -33,6 +34,15 @@ def revocations_count(conn, pid: str) -> int:
         return 0
     row = conn.execute(f"SELECT COUNT(*) FROM {share_view(conn)} s WHERE {REVOCATION_WHERE}", (pid,)).fetchone()
     return int(row[0]) if row else 0
+
+
+def _public_code(public, code, error):
+    if not public:
+        return "upgrade_required"
+    # 旧供给端在基础体检提前失败时也会填入升级提示。
+    if isinstance(error, str) and error in SETUP_CODES and error != "upgrade_required":
+        return error
+    return "unknown" if code == "ready" else code
 
 
 def capabilities(raw, *, connected=None):
@@ -63,11 +73,23 @@ def capabilities(raw, *, connected=None):
     public = int(raw.get("drive_public_protocol") == 1)
     error = raw.get("drive_public_code")
     return dict(drive_public_protocol=public, drive_public_ready=bool(public and ready and raw.get("drive_public_ready") is True),
-                drive_public_code=error if isinstance(error, str) and error in SETUP_CODES else "upgrade_required",
+                drive_public_code=_public_code(public, code, error),
                 sync_protocol=sync, drive_sync_ready=bool(sync and ready and level == "full" and raw.get("drive_sync_ready") is True),
                 drive_share_protocol=protocol, drive_scope_level=level, drive_setup_code=code,
                 drive_share_ready=ready,
                 drive_checked_at=checked if isinstance(checked, (int, float)) and 0 < checked < 1e12 else 0)
+
+
+def host_report(previous):
+    """先按旧协议核实就绪位，再声明本机当前支持的协议，绝不对自身残留 upgrade_required。"""
+    cached = capabilities(previous)
+    merged = {**cached, **HOST_PROTOCOLS}
+    if merged["drive_setup_code"] == "upgrade_required":
+        merged["drive_setup_code"] = "pending"
+        merged.pop("drive_public_code", None)
+    elif merged["drive_public_code"] == "upgrade_required":
+        merged.pop("drive_public_code", None)
+    return capabilities(merged)
 
 
 def share_view(conn):

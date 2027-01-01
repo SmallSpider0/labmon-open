@@ -3075,7 +3075,7 @@ def _management_snapshot(conn, pid, who, info):
         for row in active:
             if row["user"].lower() in public:
                 view = public[row["user"].lower()]
-                if view["state"] in ("shared", "grant_pending") and not info.get("drive_public_ready"):
+                if view["state"] in ("shared", "grant_pending", "waiting_setup") and not info.get("drive_public_ready"):
                     view.update(state="waiting_setup", error_code=info.get("drive_public_code"))
                 row["public_share"] = view
     pending = [dict(user=user, invite_id=iid, invited_at=t, status="pending")

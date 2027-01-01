@@ -168,7 +168,7 @@
   "tip_colab_invite_drive_p2": "成员可写本人目录，公共资源只读。",
   "tip_colab_auto_sync_def": "开跑前拉输入、运行中存断点、结束后自动回传产物和日志到云盘。",
   "tip_colab_auto_sync_p1": "用 --project 传源码，--public 投放资源。",
-  "tip_colab_auto_sync_p2": "云盘凭据留在本机。",
+  "tip_colab_auto_sync_p2": "云盘凭据留本机，断网或过期不误报升级。",
   "tip_colab_grab_progress_def": "按实际顺位自动试抢；任务指定机型时取交集。",
   "tip_colab_grab_progress_p1": "遇满卡、503 或限流会按倒计时自动顺延或等待解冷。",
   "tip_colab_grab_progress_p2": "未收到开卡结果时先确认是否已开卡，不重复申请；等待满 20 分钟会引导网页开卡。",

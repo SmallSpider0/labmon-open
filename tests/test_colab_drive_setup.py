@@ -74,6 +74,100 @@ class DriveRestartTest(SmallTest):
             daemon.send_heartbeat(sessions=[])
         return request.call_args.args[2]
 
+    def test_public_code_legacy_snapshot(self):
+        sharing = host.sharing
+        path = agent._provider_state_file(self.pid)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for code in ("network", "token_expired", "login_required", "pending", "scope_unknown",
+                     "scope_insufficient", "oauth_client_missing", "rate_limit", "binding_conflict", "policy"):
+            for extra in ({}, {"drive_public_code": ""}, {"drive_public_code": "upgrade_required"}):
+                with self.subTest(code=code, extra=extra):
+                    raw = dict(drive_share_protocol=1, drive_public_protocol=1, sync_protocol=1,
+                               drive_setup_code=code, drive_scope_level="full", drive_share_ready=True,
+                               drive_public_ready=True, drive_sync_ready=True, **extra)
+                    path.write_text(json.dumps(raw))
+                    caps = sharing.capabilities(raw)
+                    self.assertEqual(set(caps), set(sharing.FIELDS))
+                    for row in (caps, agent.provider_status(self.pid)):
+                        self.assert_probe_blocked(row, code)
+
+    def assert_probe_blocked(self, row, code):
+        for key in ("drive_share_protocol", "drive_public_protocol", "sync_protocol"):
+            self.assertEqual(row[key], 1)
+        for key in ("drive_share_ready", "drive_public_ready", "drive_sync_ready"):
+            self.assertIs(row[key], False)
+        self.assertEqual(row["drive_setup_code"], code)
+        self.assertEqual(row["drive_public_code"], code)
+
+    def test_public_code_protocol_boundaries(self):
+        caps = host.sharing.capabilities
+        for connected, code in ((False, "setup_required"), (True, "upgrade_required")):
+            self.assertEqual(caps(dict(drive_public_code="network"), connected=connected), dict(
+                drive_share_protocol=0, drive_public_protocol=0, sync_protocol=0, drive_checked_at=0,
+                drive_scope_level="none", drive_share_ready=False, drive_sync_ready=False,
+                drive_public_ready=False, drive_setup_code=code, drive_public_code=code))
+        ready = dict(drive_share_protocol=1, drive_public_protocol=1, drive_setup_code="ready",
+                     drive_scope_level="full", drive_share_ready=True, drive_public_ready=True)
+        for extra in ({}, {"drive_public_code": []}, {"drive_public_code": "upgrade_required"}):
+            row = caps(dict(ready, **extra))
+            self.assertEqual(row["drive_public_code"], "unknown")
+            self.assertTrue(row["drive_public_ready"])
+        self.assertEqual(caps(dict(ready, drive_setup_code="network", drive_public_code="policy"))[
+            "drive_public_code"], "policy")
+
+    def test_failed_probe_to_member_views(self):
+        from labmon import store
+        from labmon.colab_pool import pools, views
+        fixtures.add_account("alpha", "admin")
+        fixtures.add_account("beta", "user")
+        fixtures.join_colab_pool(self.pid, "beta", who="alpha")
+        self.enterContext(patch.object(agent, "provider_token_info", return_value=dict(provider_id="local", provider_epoch=0)))
+        member = users.Ident("beta", "user", frozenset(["read"]), "token", "session")
+        with store.colab_write_tx("合成待授权公共目录") as conn:
+            conn.execute("""INSERT INTO colab_public_shares(pool_id,user,binding_id,state,updated_at)
+                            VALUES(?,'beta','demo','grant_pending',100)""", (self.pid,))
+        daemon = self.daemon()
+        for code in ("pending", "network", "token_expired", "login_required"):
+            with self.subTest(code=code):
+                if code != "pending":
+                    error = drive.DriveAuthError("合成异常", code=code)
+                    with patch.object(daemon.drive_auth, "checked_auth", side_effect=error):
+                        self.assert_probe_blocked(daemon.sharing.probe(), code)
+                daemon.state.drive_probe(daemon.sharing.report)
+                body = self.heartbeat(daemon)
+                self.assertEqual(body["isolation_protocol"], 1)
+                agent.provider_record_heartbeat(self.pid, body, provider_id="local")
+                for row in (daemon.state.drive_probe(), body, agent.provider_status(self.pid),
+                            pools.pool_host_summary(self.pid)["provider_info"],
+                            views.get_pool_host_view(self.pid, who="alpha")["provider"],
+                            views.get_pool_host_view(self.pid, who="beta")["provider"]):
+                    self.assert_probe_blocked(row, code)
+                overview = next(p for p in views.overview_pools_for_user(member) if p["pool_id"] == self.pid)
+                self.assert_probe_blocked(overview, code)
+                self.assertNotIn("public_drive", overview)
+                rows = views.member_management(self.pid, who="alpha")["active"]
+                public = next(r["public_share"] for r in rows if r["user"] == "beta")
+                self.assertEqual(public, dict(state="waiting_setup", error_code=code, can_retry=False))
+                with store.colab_write_tx("合成已授权公共目录") as conn:
+                    conn.execute("UPDATE colab_public_shares SET state='shared' WHERE pool_id=?", (self.pid,))
+
+    def test_public_probe_failure_and_binding_guard(self):
+        daemon = self.daemon()
+        for code in ("policy", "binding_conflict", "network"):
+            with patch.object(sync, "bind_public", side_effect=drive.DriveAuthError(code, code=code)):
+                daemon.sharing.probe()
+            row = daemon.sharing.report
+            self.assertEqual(row["drive_public_code"], code)
+            self.assertFalse(row["drive_public_ready"])
+            self.assertTrue(row["drive_share_ready"])
+            self.assertEqual(row["drive_setup_code"], "ready")
+        self.assertTrue(daemon.sharing.probe()["drive_public_ready"])
+        body = dict(self.heartbeat(daemon), public_binding={})
+        agent.provider_record_heartbeat(self.pid, body, provider_id="local")
+        status = agent.provider_status(self.pid)
+        self.assertFalse(status["drive_public_ready"])
+        self.assertEqual(status["drive_public_code"], "binding_conflict")
+
     def test_first_boot_and_restart_then_failed_probe(self):
         first = self.daemon()
         self.assertEqual(self.heartbeat(first)["drive_setup_code"], "pending")
@@ -148,14 +242,37 @@ class DriveRestartTest(SmallTest):
                                        (1860, "ready"), (3660, "scope_insufficient")])
         self.assertEqual(observed, [(c, c) for c in ("network", "ready", "login_required", "ready", "scope_insufficient")])
 
+    def test_legacy_local_probe_restart(self):
+        daemon = self.daemon()
+        ready = daemon.sharing.probe()
+        for protocol in (None, 0):
+            cached = dict(ready, drive_public_code="upgrade_required", drive_setup_code="network")
+            if protocol is None:
+                cached.pop("sync_protocol")
+            else:
+                cached["sync_protocol"] = protocol
+            daemon.state.data["drive_probe"]["latest"] = cached
+            daemon.state._save_unlocked()
+            restarted = self.daemon()
+            self.assert_probe_blocked(restarted.state.drive_probe(), "network")
+            self.assert_probe_blocked(self.heartbeat(restarted), "pending")
+            status = host.service_status(self.pid, cli_probe=lambda: ("0.8.2", None))
+            self.assert_probe_blocked(status, "network")
+            cached["drive_setup_code"] = "ready"
+            self.assert_probe_blocked(daemon.sharing._initial_report(cached), "pending")
+        self.assert_probe_blocked(host.sharing.host_report({}), "pending")
+        self.assert_probe_blocked(host.sharing.host_report(dict(ready, drive_share_protocol=0)), "pending")
+
     def test_incompatible_restart(self):
         first = self.daemon()
         ready = first.state.drive_probe(first.sharing.probe())
         self.assertEqual(self.daemon(pool_root="other").sharing.report["drive_setup_code"], "pending")
         self.token.write_text(json.dumps(dict(self.auth, scope=self.auth["scope"] + ".file")))
-        self.assertEqual(self.daemon().sharing.report["drive_setup_code"], "scope_insufficient")
+        self.assert_probe_blocked(self.daemon().sharing.report, "scope_insufficient")
+        self.token.write_text(json.dumps(dict(self.auth, scope="")))
+        self.assert_probe_blocked(self.daemon().sharing.report, "scope_unknown")
         self.token.unlink()
-        self.assertEqual(self.daemon().sharing.report["drive_setup_code"], "login_required")
+        self.assert_probe_blocked(self.daemon().sharing.report, "login_required")
         for change in (dict(sync_protocol=0), dict(drive_checked_at=0), dict(drive_share_protocol=0)):
             first.state.drive_probe(dict(ready, **change))
             self.assertEqual(self.daemon().sharing.report["drive_setup_code"], "pending")

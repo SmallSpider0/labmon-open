@@ -7842,4 +7842,58 @@ module.exports = function register(ctx) {
       ok(killPayloads.length === 2, "多槽卡无 stop_release 时应拦截整卡释放");
     }
   });
+  ta("overview", "#2227 PR-3：Drive 体检失败与公共目录等待态不误报升级，仅真实旧协议提示升级", async () => {
+    const ownerMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, ops: true, entry: "lan", entry_name: "内网", own: [], hosts: [], scopes: ["read", "project"]};
+    const cases = [
+      ["overview_colab_drive_probe.json", "Drive 网络波动", "公共：网络波动", "网络连接异常，稍后自动重试"],
+      ["overview_colab_drive_probe_expired.json", "Drive 需重登", "公共：授权过期", "Google Drive 授权已过期"],
+    ];
+    for (const [file, topBadge, pubBadge, reason] of cases) {
+      const snap = JSON.parse(JSON.stringify(J(file)));
+      const pid = "colab:boss";
+      const C = mkCtx(ovSrc, snap, {
+        hash: "#/colab", filename: "overview.js", me: ownerMe,
+        fetch: async u => {
+          if (String(u).includes("/members")) return {ok: true, status: 200, json: async () => structuredClone(snap._colab_members[pid])};
+          if (String(u).includes("/host")) return {ok: true, status: 200, json: async () => structuredClone(snap._colab_host[pid])};
+          return {ok: true, status: 200, json: async () => structuredClone(snap)};
+        },
+      });
+      const hCard = page(C, "#/colab");
+      has(hCard, topBadge, file + " 主卡应准确展示 Drive 异常");
+      ok(!hCard.includes("待升级供给端") && !hCard.includes("upgrade_required"), file + " 主卡不应误报升级");
+      page(C, "#/colab/edit/colab%3Aboss/members");
+      await new Promise(r => setTimeout(r, 20));
+      const hMem = el(C, "drwp").innerHTML;
+      has(hMem, pubBadge, file + " 公共目录应准确展示等待原因");
+      has(hMem, reason, file + " 悬停提示应携带真实脱敏原因");
+      ok(!hMem.includes("待升级供给端") && !hMem.includes("等池主配置"), file + " 公共目录不应误报升级或未配置");
+    }
+    const C = mkCtx(ovSrc, JSON.parse(JSON.stringify(J("overview_colab_drive_probe.json"))), {hash: "#/colab", filename: "overview.js", me: ownerMe});
+    for (const [code, badge, level] of [
+      ["network", "网络波动", "warn"],
+      ["rate_limit", "网络波动", "warn"],
+      ["token_expired", "授权过期", "warn"],
+      ["login_required", "待登录", "warn"],
+      ["pending", "体检中", "mute"],
+      ["enable_pending", "体检中", "mute"],
+      ["binding_conflict", "暂不可用", "warn"],
+      ["upgrade_required", "待升级供给端", "warn"],
+      ["setup_required", "等池主配置", "mute"],
+    ]) {
+      const m = run(C, `colabDriveShareMeta({state: "waiting_setup", error_code: "${code}"})`);
+      ok(m.badge === badge && m.level === level, `waiting_setup(${code}) 期望 ${badge}/${level}，实际 ${JSON.stringify(m)}`);
+    }
+    const tokMeta = run(C, 'colabDriveSetupMeta({drive_share_protocol: 1, drive_public_protocol: 1, sync_protocol: 1, drive_share_ready: false, drive_setup_code: "token_expired"})');
+    ok(tokMeta.badge === "Drive 需重登" && !tokMeta.upgradeRequired && tokMeta.syncProtocol === 1 && !tokMeta.autoSyncReady, "token_expired 应显示需重登且保留协议 1");
+    const oldMeta = run(C, 'colabDriveSetupMeta({drive_share_protocol: 0, drive_public_protocol: 0, sync_protocol: 0, provider_online: true})');
+    ok(oldMeta.upgradeRequired && oldMeta.badge === "待升级供给端", "真实旧协议仍须提示升级供给端");
+    const CEn = mkCtx(ovSrc, JSON.parse(JSON.stringify(J("overview_colab_drive_probe_expired.json"))), {hash: "#/colab", filename: "overview.js", me: {...ownerMe, lang: "en", resolved_lang: "en"}});
+    has(page(CEn, "#/colab"), "Drive expired");
+    ok(run(CEn, 'colabDriveShareMeta({state: "waiting_setup", error_code: "network"}).badge') === "Network issue", "network 英文公共目录徽标");
+    ok(run(CEn, 'colabDriveShareMeta({state: "waiting_setup", error_code: "token_expired"}).badge') === "Auth expired", "token_expired 英文公共目录徽标");
+    const memPool = {pool_id: "colab:boss", is_owner: false, owner: "boss", drive_share_protocol: 1, drive_public_protocol: 1, sync_protocol: 1, drive_setup_code: "network", drive_public_code: "network", my_drive: {state: "waiting_setup", error_code: "network"}};
+    const hRow = run(C, `colabDriveResRow(${JSON.stringify(memPool)})`);
+    ok(!hRow.includes("待升级供给端"), "成员存储行不应误报升级");
+  });
 };

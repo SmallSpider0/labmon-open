@@ -168,7 +168,7 @@
   "tip_colab_invite_drive_p2": "Your own folder is read-write; shared assets are read-only.",
   "tip_colab_auto_sync_def": "Pulls inputs on start, saves checkpoints mid-run, and uploads outputs and logs.",
   "tip_colab_auto_sync_p1": "Use --project to upload source and --public for shared assets.",
-  "tip_colab_auto_sync_p2": "Drive credentials stay on your own machine.",
+  "tip_colab_auto_sync_p2": "Drive credentials stay local; errors won’t ask to upgrade.",
   "tip_colab_grab_progress_def": "Tries active tiers in order; task hints intersect pool tiers.",
   "tip_colab_grab_progress_p1": "Full (412), 503, or rate limits auto-defer with countdown.",
   "tip_colab_grab_progress_p2": "When start status is uncertain, check first—no duplicate launches. After 20m, a link guides manual web launch.",

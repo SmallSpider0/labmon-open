@@ -690,6 +690,7 @@ export interface ColabPoolMembersResp {
     readonly role: "owner" | "member" | string;
     readonly google_email: string | null;
     readonly drive_share: ColabDriveShareView | null;
+    readonly public_share?: ColabDriveShareView;
   }[];
   readonly pending: readonly {
     readonly user: string;
