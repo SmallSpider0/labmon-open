@@ -1366,29 +1366,49 @@ def _invoke(runner, argv, limit, source, env, entry, deadline):
     return runner(argv, limit, source)
 
 
+def _direct_connection_failed(detail, command):
+    """只有直连未收到响应时才沿用代理诊断。服务端 5xx 也属于 transient。"""
+    clean = strip_traceback_frames(detail).lower()
+    if not clean:
+        return True
+    kind = classify_error(clean, command=command)
+    if kind == "proxy":
+        return True
+    if extract_http_code(clean) or kind not in ("offline", "transient", "other"):
+        return False
+    return _connection_kind(clean, command) != "other" or bool(re.search(
+        r"remotedisconnected|no (?:http )?response|closed connection without response", clean,
+    ))
+
+
 def _read_with_proxy(command, env, deadline, invoke, board_hosts):
     """端口已断时只发直连。实际代理请求失败后也只补一次，沿用原截止时间。"""
     resolved, (_, reachable) = _proxy_plan(env, deadline=deadline, board_hosts=board_hosts)
-    try:
-        result = invoke(_ResolvedEnv(resolved), not reachable)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        if reachable and classify_error(str(exc), command=command) != "proxy":
-            raise
-        result = (-1, "", "ProxyError")
-    rc, out, err = result
-    if not rc:
-        return result
     if reachable:
-        if classify_error(err + "\n" + out, command=command) != "proxy":
+        try:
+            result = invoke(_ResolvedEnv(resolved), False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            if classify_error(str(exc), command=command) != "proxy":
+                raise
+            result = (-1, "", "ProxyError")
+        rc, out, err = result
+        if not rc or classify_error(err + "\n" + out, command=command) != "proxy":
             return result
-        if time.monotonic() < deadline:
-            try:
-                direct = invoke(_ResolvedEnv(_direct_env(resolved)), True)
-                if not direct[0]:
-                    return direct
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-    return rc, "", "ProxyError"
+        if time.monotonic() >= deadline:
+            return rc, "", "ProxyError"
+        resolved = _direct_env(resolved)
+    try:
+        direct = invoke(_ResolvedEnv(resolved), True)
+    except (ConnectionError, TimeoutError, socket.gaierror, subprocess.TimeoutExpired):
+        return -1, "", "ProxyError"
+    except OSError as exc:
+        if not _direct_connection_failed(str(exc), command):
+            raise
+        return -1, "", "ProxyError"
+    rc, out, err = direct
+    if rc and _direct_connection_failed(err + "\n" + out, command):
+        return rc, "", "ProxyError"
+    return direct
 
 
 def colab(runner: Runner, argv: Sequence[str], timeout: float, source: str | None = None, *,
