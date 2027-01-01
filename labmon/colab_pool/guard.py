@@ -39,6 +39,7 @@ class ProviderHealth:
     needs_reconcile: bool
     age_s: float | None
     quiet_session_failure: bool
+    reconcile_failed: bool
 
 
 def session_list_failure(prev: Mapping[str, Any], health: ProviderHealth, *, same_process: bool,
@@ -62,7 +63,10 @@ def provider_health(pstat: Mapping[str, Any], *, now: float) -> ProviderHealth:
     online = bool(pstat.get("configured", True) and age is not None and age <= PROVIDER_STALE_S)
     frozen = bool((age is not None and age >= PROVIDER_OFFLINE_FREEZE_S) or pstat.get("offline_latched"))
     ready = bool(pstat.get("reconciled")) and not frozen
-    return ProviderHealth(online, ready, frozen, online and not ready, age, bool(pstat.get("quiet_session_failure")))
+    pending = online and not ready
+    since = pstat.get("unreconciled_since")
+    failed = pending and not frozen and since is not None and now - since >= PROVIDER_OFFLINE_FREEZE_S
+    return ProviderHealth(online, ready, frozen, pending, age, bool(pstat.get("quiet_session_failure")), failed)
 
 
 def dispatch_block_reason(grab: Mapping[str, Any], health: ProviderHealth) -> str | None:
@@ -71,7 +75,7 @@ def dispatch_block_reason(grab: Mapping[str, Any], health: ProviderHealth) -> st
     if health.offline_frozen:
         return "offline"
     if health.needs_reconcile:
-        return "reconciling"
+        return "reconcile_failed" if health.reconcile_failed else "reconciling"
     return None if health.online else "stale"
 
 
@@ -828,9 +832,7 @@ def instance_release_in_grace(rec: Mapping[str, Any], now: float) -> bool:
 
 def guard_view(pid: str, grab: Mapping[str, Any], health: ProviderHealth, *, now: float, is_owner: bool) -> dict[str, Any]:
     block = dispatch_block_reason({}, health)
-    reason = block
-    if health.needs_reconcile:
-        reason = None if health.quiet_session_failure else "reconciling"
+    reason = None if block == "reconciling" and health.quiet_session_failure else block
     out: dict[str, Any] = {"provider_online": block is None, "provider_frozen": health.offline_frozen,
                            "provider_status": reason or "online", "lease_frozen": bool(grab.get("lease_frozen"))}
     cards = managed_unconfirmed_cards(grab, pool_id=pid)

@@ -587,8 +587,10 @@ export interface ArchivedProject {
 export type ColabRankReason = "direct" | "fair" | "fifo" | "starvation_guard";
 export type ColabEtaState = "estimated" | "waiting_grab" | "blocked";
 export type ColabGrabReason = "session_cap" | "capacity_412" | "limited_429" | "ineligible_400" | string;
-export type ColabProviderStatus = "online" | "stale" | "offline" | "reconciling";
-export type ColabSupplyAlert = "rescuing" | "release_unconfirmed" | "offline" | "stale" | "reconciling";
+export type ColabProviderStatus = "online" | "stale" | "offline" | "reconciling" | "reconcile_failed";
+export type ColabSupplyBlock = "rescuing" | "release_unconfirmed";
+export type ColabSupplyAlert = ColabSupplyBlock | Exclude<ColabProviderStatus, "online">;
+export type ColabSyncStale = Readonly<{reason: "age" | "ended"; age_s: number}>;
 export type ColabGuardState = "active" | "idle" | "rescuing" | "releasing" | "fallback";
 export type ColabResultState = "not_required" | "pending" | "confirmed" | "failed" | "unknown";
 export type ColabGuardReason = "result_unconfirmed" | "drive_auth_expired" | "missing_target" | "runtime_limit" | "release_failed";
@@ -749,6 +751,9 @@ export interface ColabPoolProviderInfo {
   readonly sessions_ambiguous?: boolean;
   readonly last_valid_heartbeat_at?: number | null;
   readonly last_reconciled_at?: number | null;
+  /** 仅池主可见。连续未对账的看板起点，完整对账后清空。 */
+  readonly unreconciled_since?: number | null;
+  readonly offline_latched?: boolean | null;
   readonly recovery_gen?: number;
   readonly control_gen?: number;
   readonly [key: string]: unknown;
@@ -934,6 +939,19 @@ export interface ColabGrabProgressTask {
 
 export interface ColabPoolHostView {
   readonly pool_id: string;
+  readonly is_owner: boolean;
+  readonly provider: ColabPoolProviderInfo;
+  readonly provider_online: boolean;
+  readonly provider_status: ColabProviderStatus;
+  readonly provider_frozen: boolean;
+  readonly lease_frozen: boolean;
+  readonly supply_block?: ColabSupplyBlock;
+  readonly managed_unconfirmed?: number;
+  readonly supply_alert?: ColabSupplyAlert | null;
+  readonly rate?: number | null;
+  readonly active?: number | null;
+  readonly updated?: number | null;
+  readonly sync_stale?: ColabSyncStale | null;
   readonly viewer_role: ColabViewerRole;
   readonly actions: ColabPoolActions;
   readonly manual_sessions: readonly ColabManualSessionItem[];
@@ -982,7 +1000,7 @@ export interface ColabPoolItem {
   rate?: number | null;
   active?: number | null;
   updated?: number | null;
-  sync_stale?: unknown;
+  sync_stale?: ColabSyncStale | null;
   expire_at?: string | number | null;
   effective_expire_at?: string | number | null;
   pre_open?: boolean | null;
@@ -999,6 +1017,7 @@ export interface ColabPoolItem {
   rescue_until?: number | null;
   rescue_hard_until?: number | null;
   supply_alert?: ColabSupplyAlert | null;
+  supply_block?: ColabSupplyBlock;
   sync_protocol?: 0 | 1 | number;
   drive_sync_ready?: boolean;
   drive_scope_level?: ColabDriveScopeLevel;

@@ -4054,6 +4054,47 @@ def overview_colab_guard():
     return d
 
 
+def overview_colab_supply():
+    """三个空池共用真实供给判定。_colab_supply 仅供测试核对巡检结果，不放进池接口。"""
+    from labmon.colab_pool import guard, provider, quota
+    d = overview_ephemeral()
+    d.update(colab_pools=[], _colab_host={}, _colab_supply={}, _colab_series={}, colab_invitation_count=0)
+    for pid, label, age, latched, since, rate in (
+        ("colab:latched", "重连仍冻结", 5, True, NOW - 40, 0),
+        ("colab:unchecked", "会话核对失败", 5, False, NOW - 180, 0),
+        ("colab:history", "历史统计过期", 300, False, None, 13.1),
+    ):
+        status = dict(configured=True, last_seen=NOW-age, last_valid_heartbeat_at=NOW-age,
+                      offline_latched=latched, unreconciled_since=since, reconciled=since is None,
+                      guard_version=1, sessions_complete=since is None)
+        health = guard.provider_health(status, now=NOW)
+        info = dict(status, online=health.online, reconciled=health.reconciled)
+        info.pop("last_valid_heartbeat_at")
+        grab = dict(warm_cards={}, supply={})
+        provider._advance_supply_alert(pid, grab, status, NOW)
+        d["_colab_supply"][pid] = grab["supply"]
+        usage = dict(rate=rate, active=int(rate > 0), updated=NOW - (2100 if rate else 15))
+        actions = _owner_actions()
+        if not health.online:
+            actions["sync"] = _action("供给端离线")
+        targets = [dict(accel="L4", high_mem=False)]
+        progress = dict(active=False, lease_frozen=False, settings=dict(interval_s=30, default_wait_h=None),
+                        tasks=[], targets=targets, history_count=0, next_check_at=None)
+        common = dict(pool_id=pid, is_owner=True, viewer_role="owner", actions=actions,
+                      **guard.guard_view(pid, grab, health, now=NOW, is_owner=True),
+                      **usage, sync_stale=quota.colab_sync_stale(usage, 0, NOW), grab_progress=progress,
+                      manual_sessions=[], adoptable_sessions=[], warm_cards=[], accel_specs=COLAB_ACCEL_SPECS)
+        d["colab_pools"].append(dict(common, owner="boss", label=label, role="owner", members=["boss"], shared=False,
+                                     provider_info=info, balance=60, max_concurrent=1, effective_cap=1, effective_targets=targets,
+                                     warm_cards_count=0, active_leases=0, manual_online=[], adoptable_sessions_count=0,
+                                     grab_attention=None, queues_count=0, job_counts=dict(queued=0, running=0),
+                                     waiting=[], waiting_total=0, member_stats=[]))
+        d["_colab_host"][pid] = dict(common, ok=True, targets=targets, grab=dict(progress, history=[]),
+                                     provider=dict(info, last_valid_heartbeat_at=NOW-age, age_s=age, sessions=[]))
+        d["_colab_series"][pid] = {k: colab_pool_series(pid, k, members=("boss",)) for k in ("24h", "7d", "30d")}
+    return d
+
+
 def overview_colab_invite(*, shared=True):
     """#1216：Colab 池邀请确认、接受填邮箱、三分区成员管理、双后端分级授权与共享状态合成预览快照。"""
     import copy
@@ -5427,6 +5468,7 @@ EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_m
          "project_scale": project_scale, "project_legacy_done": project_legacy_done, "project_dense_gaps": project_dense_gaps, "events_dense_gaps": project_events_dense_gaps,
          "overview_ephemeral": overview_ephemeral, "project_ephemeral": project_ephemeral,
          "overview_colab": overview_colab, "overview_colab_guard": overview_colab_guard, "overview_colab_invite": overview_colab_invite,
+         "overview_colab_supply": overview_colab_supply,
          "overview_colab_auto_sync": overview_colab_auto_sync, "project_colab_auto_sync": project_colab_auto_sync,
          "overview_profiles": overview_profiles,
          "overview_multigpu": overview_multigpu, "overview_multigpu_user": overview_multigpu_user, "project_multigpu": project_multigpu,

@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from functools import lru_cache
+
+from . import quota
 
 
 VISIBLE_WHERE = " WHERE ? OR pool_id IN (SELECT pool_id FROM colab_pool_members WHERE LOWER(user)=?)"
@@ -19,7 +22,7 @@ def versions(db, conn, ids, *, balance=False):
 def health(status):
     """在线、对账、冻结及短暂列表故障的静默期均由供给侧判定。"""
     return tuple(bool(status.get(k)) for k in (
-        "online", "reconciled", "provider_frozen", "quiet_session_failure",
+        "online", "reconciled", "provider_frozen", "quiet_session_failure", "reconcile_failed",
     ))
 
 
@@ -81,7 +84,19 @@ def viewer_sig(db, user, full, own, status, sharing, now):
     return (queue, expired, providers), memberships, shares
 
 
-def balance_sig(db, user, pools):
+@lru_cache(maxsize=128)
+def _usage_samples(db, db_id, queue, balance, decode):
+    """按库和可见池代次缓存时间判定所需的三个字段，避免轮询时反复解析整池。"""
+    ids = tuple(pid for pid, _ in queue[1])
+    with db.colab_read_conn() as conn:
+        if conn is None:
+            return ()
+        rows = conn.execute(f"SELECT provider_state FROM colab_pools WHERE pool_id IN ({','.join('?' for _ in ids)}) ORDER BY pool_id", ids)
+        samples = (decode(raw) for raw, in rows)
+        return tuple({k: ps.get(k) for k in ("updated", "rate", "active")} for ps in samples)
+
+
+def balance_sig(db, user, pools, now, decode):
     """邀请到达时尚无成员行，撤销邀请也要刷新总览。"""
     with db.colab_read_conn() as conn:
         if conn is None or len(pools) < 3:
@@ -92,7 +107,12 @@ def balance_sig(db, user, pools):
         invites = ()
         if db._has_table(conn, "colab_pool_invites"):
             invites = tuple(conn.execute("SELECT invite_id FROM colab_pool_invites WHERE user=? ORDER BY invite_id", (user,)))
-        return versions(db, conn, ids, balance=True), invites
+        balance = versions(db, conn, ids, balance=True)
+        db_id = db.db_ident(conn)
+    samples = _usage_samples(db, db_id, queue, balance, decode)
+    # 实例结束由实例和业务代次覆盖，此处只看自然过期，不把逐秒增长的 age_s 放进签名。
+    expired = tuple(bool(quota.colab_sync_stale(ps, 0, now)) for ps in samples)
+    return balance, invites, expired
 
 
 def instances(records, ep, now, visible=None, leased=()):

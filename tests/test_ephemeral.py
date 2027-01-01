@@ -4329,6 +4329,9 @@ class TestEphemeralUnmonitored676(MediumTest):
         self.assertIsNone(EP.colab_sync_stale(base, 1, t), "仍有在线 Colab 实例且未满 30 分钟时不算过时")
         aged = dict(base, updated=t - EP.COLAB_SYNC_STALE_S, last_ended_at=None)
         self.assertEqual(EP.colab_sync_stale(aged, 1, t)["reason"], "age")
+        for sample in (dict(aged, rate=13.1, active=0), dict(aged, rate=0, active=1)):
+            self.assertIsNone(EP.colab_sync_stale(sample, 0, t - 1))
+            self.assertEqual(EP.colab_sync_stale(sample, 0, t), {"reason": "age", "age_s": 1800})
         zero = dict(base, rate=0.0, active=0, updated=t - 7200)
         self.assertIsNone(EP.colab_sync_stale(zero, 0, t), "已归零的静止快照不标过时")
         self.assertIsNone(EP.colab_sync_stale(dict(base, updated=None), 0, t))

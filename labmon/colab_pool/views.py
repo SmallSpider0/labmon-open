@@ -40,7 +40,7 @@ from .model import (
 )
 from .pools import (
     _POOL_SELECT, _is_member_in_conn, ensure_migrated, is_owner, _list_pools_for_user, need_card_release, need_pool_member, need_pool_owner, need_pool_read, pool_host_summary,
-    get_pool, user_pool_ids,
+    get_pool, user_pool_ids, _pool_usage_fields,
 )
 from .queue import checked_kill_target, matches_stop_target, need_slot_stop, _check_queue_cycle, _load_queue_rows_in_conn
 
@@ -677,8 +677,7 @@ def _filter_budget_for_viewer(
 ) -> None:
     # 6. 过滤与脱敏 colab_budget（按查看者执行池主/普通成员共享字段白名单，绝不向非池主泄露 subscription/drive 等个人明细）
     _SHARED_BUDGET_KEYS = (
-        "user", "pool_id", "balance", "rate", "updated", "sync_stale",
-        "effective_expire_at", "until", "run_end", "queued_n", "queued_cu",
+        "user", "pool_id", "balance", "effective_expire_at", "run_end", "queued_n", "queued_cu",
         "queued_unknown", "short", "low",
     )
 
@@ -688,7 +687,9 @@ def _filter_budget_for_viewer(
             ep = colab_pool_id(entry["user"])
         if ep and is_colab_pool_id(ep) and is_owner(ep, viewer):
             return dict(entry)
-        return {k: entry[k] for k in _SHARED_BUDGET_KEYS if k in entry}
+        # 过期速率及按它推算的续航只留给池主核对。
+        keys = _SHARED_BUDGET_KEYS if entry.get("sync_stale") else (*_SHARED_BUDGET_KEYS, "rate", "updated", "until")
+        return {k: entry[k] for k in keys if k in entry}
 
     def _sanitize_budget(raw_cb: Mapping[str, Any] | None) -> dict[str, Any] | None:
         if not isinstance(raw_cb, Mapping):
@@ -2802,26 +2803,11 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None, live_at: fl
             if is_own:
                 grab_prog["web_guide"] = _web_guide(conn, pid, raw_ps, grab, eff_targets, p["max_concurrent"], now,
                                                     prov_on, hsum["provider_info"]["reconciled"], hsum["provider_frozen"], manual)
-            # 合并活跃热卡与归属本池/池主的在线手工实例（按 host_id 去重），并与已结束手工实例最大结束时刻对齐 colab_sync_stale
-            live_hids: set[str] = set()
-            live_anon = 0
-            for wc in warm_cards:
-                if wc.get("state") in WARM_CARD_ACTIVE_STATES:
-                    whid = str(wc.get("host_id") or "").strip()
-                    if whid:
-                        live_hids.add(whid)
-                    else:
-                        live_anon += 1
             obs = ownership.observe(pid, ep_recs, lease_map, U.owner_of, [])
             warm_hids = {str(wc.get("host_id") or "").strip() for wc in warm_cards if wc.get("host_id")}
             manual_online: list[dict[str, Any]] = []
-            rec_ended = obs.ended
             for rec in obs.online:
                 ehid = str(rec.get("host_id") or "").strip()
-                if ehid:
-                    live_hids.add(ehid)
-                else:
-                    live_anon += 1
                 if ehid and ehid not in warm_hids:
                     manual_online.append({
                         "host_id": ehid,
@@ -2833,20 +2819,12 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None, live_at: fl
                         "cu_rate": _resolve_running_cu_rate(ep_rec=rec, pool_obs_rates=pool_obs, spec_rates=specs)[0],
                         "started_at": rec.get("started_at") or rec.get("first_seen"),
                     })
-            live_n = len(live_hids) + live_anon
-            ps_for_stale = raw_ps
-            if rec_ended is not None and rec_ended > float(raw_ps.get("last_ended_at") or 0):
-                ps_for_stale = dict(raw_ps, last_ended_at=rec_ended)
-            sync_stale = quota.colab_sync_stale(ps_for_stale, live_n, now)
             lots, next_lot, pre_open = quota.colab_lot_view(raw_ps, now)
             raw_expire_at = raw_ps.get("expire_at")
             item: dict[str, Any] = {
                 **_overview_pool_fields(p, is_own, raw_ps, hsum), **controls,
                 "balance": raw_ps.get("balance"),
-                "rate": raw_ps.get("rate"),
-                "active": raw_ps.get("active"),
-                "updated": raw_ps.get("updated"),
-                "sync_stale": sync_stale,
+                **_pool_usage_fields(raw_ps, grab, current, owner=is_own, obs=obs),
                 "expire_at": raw_expire_at if is_own else None,
                 "effective_expire_at": quota.colab_effective_expire_at(next_lot, raw_expire_at, pre_open),
                 **{key: hsum.get(key) for key in ("provider_online", "provider_status", "provider_frozen", "lease_frozen")},
@@ -2891,7 +2869,7 @@ def colab_pools_sig(user: str, *, pools: tuple | None = None) -> tuple[Any, ...]
     lf = _find_legacy_file(user) if isinstance(user, str) and USER_ID_RE.fullmatch(user) else None
     if pools is None:
         pools = viewer_pools_sig(user)
-    return (pool_cache.balance_sig(DB, user, pools), pools, file_sig(lf) if lf is not None else None)
+    return (pool_cache.balance_sig(DB, user, pools, util.now(), _json_loads_dict), pools, file_sig(lf) if lf is not None else None)
 
 
 def colab_sig(user: str, *, pools: tuple | None = None) -> tuple:
@@ -2960,6 +2938,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
         _project_stops(conn, pid, who, grab, cards)
         progress = _grab_progress_view(grab, targets, now, provider_online=summary["provider_online"])
         if is_own:
+            summary.update(_pool_usage_fields(pstate, grab, now, owner=True, conn=conn, user=colab_pool_owner(pid)))
             progress["web_guide"] = _web_guide(conn, pid, pstate, grab, targets, row[3] if row else 0, now,
                                                summary["provider_online"], pstat["reconciled"], summary["provider_frozen"], manual)
     sessions = pstat.get("sessions") or []
@@ -2968,7 +2947,8 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
     keys = ["online", "reconciled", "last_seen", "age_s", "sessions_complete", "guard_version", "isolation_protocol", "prepare_cancel_protocol", "recovery_cancel_protocol", "drive_available", *sharing.FIELDS]
     if is_own:
         keys.extend(("token", "configured", "host_label", "version", "os", "sessions_ok", "sessions_ambiguous", "sessions_error", "unnamed_session_count",
-                     "last_valid_heartbeat_at", "last_reconciled_at", "recovery_gen", "control_gen", "colab_cli"))
+                     "last_valid_heartbeat_at", "last_reconciled_at", "unreconciled_since", "offline_latched",
+                     "recovery_gen", "control_gen", "colab_cli"))
     provider_view = {k: pstat.get(k) for k in keys}
     if is_own:
         provider_view["failures"] = dispatch_queue.failures(pid)

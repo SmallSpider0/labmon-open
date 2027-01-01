@@ -959,23 +959,29 @@ def _launch_alerts(grab, status, now, notices):
     return active
 
 
+def _offline_alert(previous, status, health, count, now, notices):
+    # 两轮巡检之间可能已恢复又失联。旧提醒沿用首次巡检时刻，旧摘要写回且备份退出后可删回退。
+    alerted_at = previous.get("alerted_at", now) if previous.get("alerted") else None
+    if health.reconciled or (alerted_at is not None and (status.get("last_reconciled_at") or 0) > alerted_at):
+        alerted_at = None
+    if health.offline_frozen and count > 0 and alerted_at is None:
+        notices.append(notice("offline", count=count))
+        alerted_at = now
+    return {"alerted": True, "alerted_at": alerted_at} if alerted_at is not None else {"alerted": False}
+
+
 def _advance_supply_alert(pid, grab, status, now):
     health = provider_health(status, now=now)
     summary = guard_view(pid, grab, health, now=now, is_owner=True)
     previous = grab["supply"]
     notices = []
-    count = summary["managed_unconfirmed"]
-    alerted = previous.get("alerted", False) and (health.offline_frozen or not health.reconciled)
-    if health.offline_frozen and count and not alerted:
-        notices.append(notice("offline", count=count))
-        alerted = True
+    offline = _offline_alert(previous, status, health, summary["managed_unconfirmed"], now, notices)
     for _, card in slot_items(grab):
         rescue = rescue_notice(card, now=now)
         if rescue:
             notices.append(rescue)
     cli = status.get("colab_cli")
-    supply = {"status": summary["provider_status"], "alerted": alerted,
-              "version": status.get("guard_version") or 0}
+    supply = {"status": summary["provider_status"], **offline, "version": status.get("guard_version") or 0}
     if isinstance(cli, Mapping) and (cli.get("version") or cli.get("latest")):
         supply["cli"] = f"{cli.get('version') or ''}|{cli.get('latest') or ''}|{int(bool(cli.get('outdated')))}|{int(bool(cli.get('update_available')))}"
     alerts = _launch_alerts(grab, status, now, notices)

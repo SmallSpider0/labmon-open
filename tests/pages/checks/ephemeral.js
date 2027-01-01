@@ -3381,6 +3381,90 @@ module.exports = function register(ctx) {
     ok(run(C, "CGRAB === null"), "权限角色变化后 colabPruneAccess 必须立即清空旧 CGRAB 缓存防敏感字段串用");
   });
 
+  ta("overview", "#2227 PR-1：冻结优先于核对失败/确认中、持续核对失败满 180s 转 reconcile_failed、空池历史非零速率过期风险仅池主可见", async () => {
+    const snap = JSON.parse(JSON.stringify(J("overview_colab_supply.json")));
+    const now = snap.generated;
+    const bossMe = {...ADMIN_ME, name: "boss", own: ["proj-a"], scopes: ["read", "project", "admin"]};
+    const fakeFetch = async url => {
+      const m = String(url).match(/\/api\/colab\/pools\/([^/]+)\/host/);
+      if (m) {
+        const pid = decodeURIComponent(m[1]);
+        const hv = snap._colab_host?.[pid];
+        if (hv) return {ok: true, status: 200, json: async () => hv, text: async () => JSON.stringify(hv)};
+      }
+      return {ok: true, status: 200, json: async () => ({ok: true}), text: async () => "{}"};
+    };
+    const C = mkCtx(ovSrc, snap, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: bossMe});
+    C.RR = RR;
+
+    // 1. colabSupplyMeta 冻结优先与 reconcile_failed 语义
+    const meta = p => run(C, `colabSupplyMeta(${JSON.stringify(p)}, ${now})`);
+    const latched = meta({is_owner: true, provider_online: false, provider_frozen: true, provider_status: "reconciling", supply_alert: "reconciling", managed_unconfirmed: 0});
+    ok(latched.kind === "offline_frozen" && latched.providerStatus === "offline" && latched.blocked, "provider_frozen=true 必须优先于 reconciling：" + JSON.stringify(latched));
+    const latchedFail = meta({is_owner: true, provider_online: false, provider_frozen: true, provider_status: "reconcile_failed", supply_alert: "reconcile_failed", managed_unconfirmed: 0});
+    ok(latchedFail.kind === "offline_frozen" && latchedFail.providerStatus === "offline", "provider_frozen=true 必须优先于 reconcile_failed：" + JSON.stringify(latchedFail));
+    const recFailOwner = meta({is_owner: true, provider_online: false, provider_frozen: false, provider_status: "reconcile_failed", supply_alert: "reconcile_failed", provider_info: {online: true, reconciled: false, unreconciled_since: now - 195, sessions_error: "连接超时"}});
+    ok(recFailOwner.kind === "reconcile_failed" && recFailOwner.level === "warn" && !recFailOwner.attention && recFailOwner.blocked && recFailOwner.showBanner, "池主持续核对失败应出 warn 横幅且不计红点：" + JSON.stringify(recFailOwner));
+    ok(recFailOwner.extra.includes("连接超时") && recFailOwner.extra.includes("已持续"), "池主核对失败应展示短因与持续时长：" + JSON.stringify(recFailOwner));
+    const recFailMem = meta({is_owner: false, provider_online: false, provider_frozen: false, provider_status: "reconcile_failed", provider_info: {online: true, reconciled: false, unreconciled_since: now - 195, sessions_error: "连接超时"}});
+    ok(recFailMem.kind === "reconcile_failed" && !recFailMem.sessionHint && !recFailMem.extra, "成员不得看到会话错误或持续起点诊断：" + JSON.stringify(recFailMem));
+
+    // 2. colabGrabNextInfo 覆盖 reconcile_failed 与冻结优先
+    const rFail = run(C, `colabGrabNextInfo({targets: [{accel: "L4"}], next_check_at: ${now + 60}, tasks: [{id: "t1", status: "waiting"}]}, ${now}, {provider_online: false, provider_frozen: false, provider_status: "reconcile_failed"})`);
+    ok(rFail?.kind === "reconcile_failed" && rFail?.targetAt === null && rFail?.label === "核对失败", "抢卡进度应展示核对失败且无假倒计时：" + JSON.stringify(rFail));
+    const rFrozOverFail = run(C, `colabGrabNextInfo({targets: [{accel: "L4"}], tasks: [{id: "t1", status: "waiting"}]}, ${now}, {provider_online: false, provider_frozen: true, provider_status: "reconcile_failed"})`);
+    ok(rFrozOverFail?.kind === "provider_frozen", "抢卡进度冻结应优先于核对失败：" + JSON.stringify(rFrozOverFail));
+
+    // 3. 合成快照整页渲染：切换条、主卡与抢卡抽屉一致
+    const hLatched = page(C, "#/colab/mine/colab%3Alatched");
+    clean(hLatched, "#2227 overview_colab_supply #/colab/mine/colab:latched");
+    has(hLatched, 'data-colab-supply="colab:latched" data-supply-kind="offline_frozen"', "重连仍冻结池主卡应显示离线冻结而非确认中");
+    const uncheckedPill = hLatched.match(/<a [^>]*data-ent-id="colab:unchecked"[^>]*>[\s\S]*?<\/a>/)?.[0] || "";
+    has(uncheckedPill, "ent-sw-dot-warn", "核对失败池切换条应标黄");
+    has(uncheckedPill, "核对失败", "核对失败池切换条应显示核对失败");
+    const hUnchecked = page(C, "#/colab/mine/colab%3Aunchecked");
+    clean(hUnchecked, "#2227 overview_colab_supply #/colab/mine/colab:unchecked");
+    has(hUnchecked, 'data-colab-supply="colab:unchecked" data-supply-kind="reconcile_failed"', "长期核对失败池主卡应显示 reconcile_failed");
+    has(hUnchecked, "会话核对失败，已暂停派单");
+    has(hUnchecked, "通信仍在线");
+    const hHistory = page(C, "#/colab/mine/colab%3Ahistory");
+    clean(hHistory, "#2227 overview_colab_supply #/colab/mine/colab:history");
+    has(hHistory, 'data-colab-stale-risk="colab:history"', "空池历史非零速率过期风险应渲染池主提示条");
+    has(hHistory, "1 个活跃实例");
+    has(hHistory, "13.1 CU/h");
+    has(hHistory, "Colab 网页");
+    ok(!hHistory.includes("仍在扣费"), "历史过期速率不得声称当前仍在扣费");
+    ok(snap._colab_supply["colab:history"].alerted === false, "空池历史非零速率不触发手机推送去重位");
+
+    // 4. 普通成员视角严禁出现历史非零速率过期风险提示（按后端权限契约剥离过期字段；另验证即便脏数据带字段 banner 也拒绝渲染）
+    const memSnap = JSON.parse(JSON.stringify(snap));
+    memSnap.colab_pools = memSnap.colab_pools.map(p => p.pool_id === "colab:history"
+      ? {...p, is_owner: false, owner: "boss", members: ["boss", "amy"], shared: true, role: "member"}
+      : p);
+    const amyMe = {name: "amy", role: "user", role_name: "普通用户", account: true, admin: false, write: true, ops: false, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project"]};
+    const CMem = mkCtx(ovSrc, memSnap, {hash: "#/colab/shared/colab%3Ahistory", filename: "overview.js", fetch: fakeFetch, me: amyMe});
+    CMem.RR = RR;
+    const hMemHist = page(CMem, "#/colab/shared/colab%3Ahistory");
+    clean(hMemHist, "#2227 overview_colab_supply member history");
+    ok(!hMemHist.includes('data-colab-stale-risk="colab:history"'), "即使脏数据保留历史字段，成员视角也绝不得渲染池主过期风险横幅");
+    const memCleanSnap = JSON.parse(JSON.stringify(memSnap));
+    memCleanSnap.colab_pools = memCleanSnap.colab_pools.map(p => p.pool_id === "colab:history"
+      ? {...p, rate: null, active: null, updated: null, sync_stale: null}
+      : p);
+    const CMemClean = mkCtx(ovSrc, memCleanSnap, {hash: "#/colab/shared/colab%3Ahistory", filename: "overview.js", fetch: fakeFetch, me: amyMe});
+    CMemClean.RR = RR;
+    const hMemClean = page(CMemClean, "#/colab/shared/colab%3Ahistory");
+    ok(!hMemClean.includes('data-colab-stale-risk="colab:history"') && !hMemClean.includes("13.1"), "成员视角不得展示池主历史非零速率过期提示");
+
+    // 5. 抢卡抽屉同步显示 reconcile_failed
+    run(C, 'nav("#/colab/grab/colab%3Aunchecked")');
+    await new Promise(r => setTimeout(r, 15));
+    const hDrwUnchecked = el(C, "drwp").innerHTML;
+    clean(hDrwUnchecked, "#2227 抢卡抽屉核对失败");
+    has(hDrwUnchecked, 'data-colab-supply="colab:unchecked" data-supply-kind="reconcile_failed"');
+    ok(!hDrwUnchecked.includes('data-cgrab="unfreeze"'), "核对失败抢卡抽屉不得展示人工解冻按钮");
+  });
+
   ta("overview", "#2183 Colab 成员撤权取消重接展示与确认释卡透传回归", async () => {
     const snap = structuredClone(J("overview_colab.json"));
     const calls = [];

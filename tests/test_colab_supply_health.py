@@ -2,11 +2,11 @@
 import json
 from unittest.mock import patch
 
-from labmon import agent, ephemeral, service, store
-from labmon.colab_pool import guard, leases, model, provider
+from labmon import agent, ephemeral, service, store, users
+from labmon.colab_pool import grab, guard, leases, model, pools, provider, views
 from tests.fixtures import join_colab_pool
 from tests.sizes import SmallTest, MediumTest
-from tests.test_colab_host import T0, _seed_pool_env, _seed_created_card, _sample
+from tests.test_colab_host import T0, _ident, _seed_pool_env, _seed_created_card, _sample
 
 
 class HealthTest(SmallTest):
@@ -71,10 +71,25 @@ class HealthTest(SmallTest):
             self.assertEqual(health.online, age <= 120)
             self.assertEqual(health.offline_frozen, age >= 180)
             self.assertEqual(guard.dispatch_block_reason({"lease_frozen": True}, health), "lease_frozen")
-            for owner in (True, False, False, True):
+            for owner in (True, False):
                 view = guard.guard_view("colab:alice", {}, health, now=T0 + age, is_owner=owner)
                 self.assertEqual("supply_alert" in view, owner)
                 self.assertEqual(view["provider_online"], age <= 120)
+                self.assertEqual(view["provider_status"], "online" if age <= 120 else "stale" if age < 180 else "offline")
+
+    def test_reconcile_timeout_does_not_override_freeze_or_stale(self):
+        now = T0 + 180
+        for age, latched, expected in ((0, False, "reconcile_failed"), (120, False, "reconcile_failed"),
+                                       (121, False, "stale"), (179, False, "stale"),
+                                       (180, False, "offline"), (1, True, "offline")):
+            status = dict(last_valid_heartbeat_at=now - age, unreconciled_since=T0,
+                          offline_latched=latched, quiet_session_failure=True, reconciled=False)
+            health = guard.provider_health(status, now=now)
+            self.assertEqual(guard.dispatch_block_reason({}, health), expected)
+            view = guard.guard_view("colab:alice", {}, health, now=now, is_owner=True)
+            self.assertEqual(view["provider_status"], expected)
+            self.assertEqual(view["provider_frozen"], expected == "offline")
+            self.assertFalse(view["provider_online"])
 
     def test_cleanup_budget_starts_after_delivery_confirmation(self):
         from labmon.colab_pool import sessions
@@ -105,8 +120,6 @@ class SupplyTest(MediumTest):
         self.name = model.managed_session_prefix("alice") + "demo"
 
     def _heartbeat_view(self, dt, error="", boot="a", *, reconciled=True):
-        from labmon.colab_pool import grab, pools, views
-        from tests.test_colab_host import _ident
         now = T0 + dt
         body = dict(_sample(now), sessions=[], sessions_ok=not error, sessions_error=error, boot_id=boot, reconciled=reconciled)
         grab.handle_provider_heartbeat(self.pid, body, provider_id="p1", t=now)
@@ -116,8 +129,10 @@ class SupplyTest(MediumTest):
         self.assertEqual(agent.provider_online(self.pid, t=now), not error)
         view = views.get_pool_host_view(self.pid, who=_ident("alice"), t=now)
         summary = pools.pool_host_summary(self.pid, t=now)
-        for key in ("provider_status", "supply_alert", "provider_online"):
+        for key in ("provider_status", "supply_alert", "provider_online", "provider_frozen"):
             self.assertEqual(summary[key], view[key])
+        self.assertEqual(status["unreconciled_since"], view["provider"]["unreconciled_since"])
+        self.assertEqual(status["unreconciled_since"], summary["provider_info"]["unreconciled_since"])
         self.assertEqual(view["provider_online"], not error)
         self.assertEqual(view["supply_alert"], None if view["provider_status"] == "online" else view["provider_status"])
         return status["session_list_fail_streak"], view["provider_status"], view["provider"]["sessions_error"]
@@ -139,10 +154,120 @@ class SupplyTest(MediumTest):
             self.assertEqual(self._heartbeat_view(dt, "HTTP 404", reconciled=False), (count, state, "连接抖动 · 404"))
         self._heartbeat_view(3)
         for dt, err, boot in ((4, "invalid_grant", "a"), (6, "HTTP 403", "a"), (8, "SSLError", "b"),
-                              (130, "SSLError", "b"), (320, "SSLError", "b")):
+                              (130, "SSLError", "b")):
             with self.subTest(dt=dt):
                 self.assertEqual(self._heartbeat_view(dt, err, boot)[1], "reconciling")
                 self.assertEqual(self._heartbeat_view(dt + 1, boot=boot)[:2], (0, "online"))
+
+    def _supply(self):
+        return pools.get_provider_state("alice")["grab"]["supply"]
+
+    def test_frozen_reconnect_and_restart(self):
+        self._heartbeat_view(1)
+        self.assertEqual(self._heartbeat_view(181, "SSLError")[1], "offline")
+        self.assertEqual(self._heartbeat_view(281, "SSLError", boot="b")[1], "offline")
+        now = T0 + 361
+        status = agent.provider_status(self.pid, t=now, strict_read=True)
+        self.assertTrue(status["online"])
+        self.assertTrue(status["offline_latched"])
+        self.assertEqual(status["unreconciled_since"], T0 + 181)
+        self.assertTrue(provider.is_pool_dispatch_frozen(self.pid, t=now))
+        provider.colab_provider_health_tick(t=now)
+        self.assertEqual(self._supply()["status"], "offline")
+        self.assertEqual(self._heartbeat_view(362, boot="b")[1], "online")
+        self.assertFalse(agent.provider_status(self.pid, t=T0+362)["offline_latched"])
+
+    def test_failure_start_survives_replay_and_late_success(self):
+        self._heartbeat_view(1)
+        self._heartbeat_view(10, "SSLError")
+        for dt, sample, ok in ((20, 10, True), (30, 5, True), (80, 80, False), (120, 120, False)):
+            body = dict(_sample(T0 + sample), boot_id="a", sessions=[], sessions_ok=ok, reconciled=ok)
+            grab.handle_provider_heartbeat(self.pid, body, provider_id="p1", t=T0 + dt)
+            status = agent.provider_status(self.pid, t=T0 + dt, strict_read=True)
+            self.assertEqual(status["unreconciled_since"], T0 + 10)
+            self.assertEqual(status["last_reconciled_at"], T0 + 1)
+            self.assertEqual(status["last_valid_heartbeat_at"], T0 + max(10, sample))
+        for dt, expected in ((189, "reconciling"), (190, "reconcile_failed")):
+            now = T0 + dt
+            self.assertTrue(provider.is_pool_dispatch_frozen(self.pid, t=now))
+            provider.colab_provider_health_tick(t=now)
+            self.assertEqual(self._supply()["status"], expected)
+            self.assertFalse(self._supply()["alerted"])
+        self.assertEqual(self._heartbeat_view(191, "SSLError")[1], "reconcile_failed")
+        self.assertEqual(self._heartbeat_view(192)[1], "online")
+        self.assertIsNone(agent.provider_status(self.pid, t=T0+192)["unreconciled_since"])
+
+    def test_old_state_starts_at_first_valid_incomplete_heartbeat(self):
+        from labmon import state
+        path = agent._provider_state_file(self.pid)
+        raw = state.load_json_strict(path, {})
+        raw.pop("unreconciled_since", None)
+        raw["reconciled"] = False
+        state.save_json(path, raw)
+        for dt in (50, 120, 230):
+            body = dict(_sample(T0+dt), sessions=[], reconciled=False)
+            grab.handle_provider_heartbeat(self.pid, body, provider_id="p1", t=T0+dt)
+            self.assertEqual(agent.provider_status(self.pid, t=T0+dt)["unreconciled_since"], T0+50)
+        self.assertEqual(pools.pool_host_summary(self.pid, t=T0+230)["provider_status"], "reconcile_failed")
+
+    def test_switch_freeze_survives_provider_recovery(self):
+        self._prepare_card(state="start_pending")
+        with store.colab_write_tx("模拟切主") as conn:
+            ps = json.loads(model._provider_row(conn, self.pid)[0])
+            ps["grab"]["lease_owner"] = "previous"
+            model._write_provider_state_in_tx(conn, self.pid, ps)
+        self.assertTrue(provider.is_pool_lease_frozen(self.pid, t=T0+1))
+        for dt, error, expected in ((181, "SSLError", "offline"), (182, "", "online")):
+            self.assertEqual(self._heartbeat_view(dt, error)[1], expected)
+            view = views.get_pool_host_view(self.pid, who="alice", t=T0+dt)
+            self.assertTrue(view["lease_frozen"])
+            self.assertEqual(view["provider_frozen"], bool(error))
+            self.assertTrue(provider.is_pool_dispatch_frozen(self.pid, t=T0+dt))
+
+    def test_historical_usage_is_owner_only_and_never_pages_empty_pool(self):
+        join_colab_pool(self.pid, "bob", who="alice", t=T0)
+        ephemeral.save_colab("alice", dict(rate=13.1, active=1, balance=60), t=T0)
+        fresh = pools.get_pool(self.pid, for_viewer="bob", t=T0+1799)["provider_state"]
+        self.assertEqual((fresh["rate"], fresh["active"]), (13.1, 1))
+        now = T0 + 1900
+        with patch.object(service, "notify") as send:
+            for dt in (180, 1799, 1800, 1900):
+                provider.colab_provider_health_tick(t=T0+dt)
+            send.assert_not_called()
+        self.assertFalse(self._supply()["alerted"])
+        for who in (_ident("alice"), _ident("bob"), users.read_viewer(_ident("boss", "admin"), "all")):
+            overview = views.overview_pools_for_user(who, snap=dict(generated=T0), live_at=now)
+            pool = next(p for p in overview if p["pool_id"] == self.pid)
+            host = views.get_pool_host_view(self.pid, who=who, t=now)
+            if who.name != "alice":
+                shared = pools.get_pool(self.pid, for_viewer=who, t=now)["provider_state"]
+                self.assertFalse({"rate", "active", "sync_stale"} & shared.keys())
+            for item, key in ((pool, "provider_info"), (host, "provider")):
+                self.assertEqual(item["provider_status"], "offline")
+                if who.name == "alice":
+                    self.assertEqual(item["managed_unconfirmed"], 0)
+                    self.assertEqual(item["sync_stale"], dict(reason="age", age_s=1900))
+                    self.assertEqual((item["rate"], item["active"], item["updated"]), (13.1, 1, T0))
+                else:
+                    self.assertFalse({"sync_stale", "rate", "active", "supply_alert", "managed_unconfirmed"} & item.keys())
+                    self.assertNotIn("unreconciled_since", item[key])
+                    self.assertNotIn("offline_latched", item[key])
+
+    def test_project_budget_hides_stale_usage_from_members(self):
+        join_colab_pool(self.pid, "bob", who="alice", t=T0)
+        ephemeral.save_colab("alice", dict(rate=13.1, active=1, balance=60), t=T0)
+        lane = dict(id="q", host=self.pid, type="colab_pool")
+        snap = dict(id="proj-a", generated=T0+1900, hosts=[], lanes=[lane], jobs=[], summary={})
+        snap["colab_budget"] = ephemeral.colab_budget("proj-a", snap, T0+1900, rates=False)
+        for name in ("bob", "alice"):
+            budget = views.filter_project_snapshot_for_viewer(snap, _ident(name))["colab_budget"]
+            for item in (budget, budget["pools"][0]):
+                self.assertEqual(item["balance"], 60)
+                if name == "alice":
+                    self.assertEqual(item["sync_stale"]["reason"], "age")
+                    self.assertEqual(item["rate"], 13.1)
+                else:
+                    self.assertFalse({"rate", "updated", "sync_stale", "until"} & item.keys())
 
     def test_legacy_heartbeat_keeps_online_without_advancing_sample_or_thawing(self):
         body = {"sessions": [], "reconciled": True, "boot_id": "boot-a"}
@@ -193,6 +318,31 @@ class SupplyTest(MediumTest):
             self.assertEqual(send.call_count, 1)
             self.assertEqual(send.call_args.kwargs, {"to": ["alice"], "cat": "host_lease"})
             self.assertIn("Colab provider offline", service._render(send.call_args.args[0], "en")[0][1])
+
+    def test_offline_rearms_after_recovery_between_ticks(self):
+        _seed_created_card(self.pid, self.name)
+        with patch.object(service, "notify") as send:
+            for dt in (180, 181):
+                provider.colab_provider_health_tick(t=T0+dt)
+            self.assertEqual(send.call_count, 1)
+            self._heartbeat_view(182, "SSLError")
+            provider.colab_provider_health_tick(t=T0+182)
+            self.assertEqual(send.call_count, 1)
+            body = dict(_sample(T0+183), sessions=[dict(name=self.name, origin_op_id="new-"+self.name)])
+            agent.provider_record_heartbeat(self.pid, body, provider_id="p1", t=T0+183)
+            for dt in (363, 364):
+                provider.colab_provider_health_tick(t=T0+dt)
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(send.call_args.kwargs, {"to": ["alice"], "cat": "host_lease"})
+            visible = pools.get_pool(self.pid, for_viewer="alice", t=T0+364)["provider_state"]
+            self.assertNotIn("alerted_at", visible["grab"]["supply"])
+            agent.provider_record_heartbeat(self.pid, dict(body, **_sample(T0+365)), provider_id="p1", t=T0+365)
+            provider.colab_provider_health_tick(t=T0+365)
+            self.assertFalse(self._supply()["alerted"])
+            self.assertEqual(send.call_count, 2)
+            for dt in (545, 546):
+                provider.colab_provider_health_tick(t=T0+dt)
+            self.assertEqual(send.call_count, 3)
 
     def _prepare_card(self, **fields):
         _seed_created_card(self.pid, self.name)
