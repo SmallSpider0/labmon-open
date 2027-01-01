@@ -3623,8 +3623,10 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
   const providerFrozen = pool?.provider_frozen === true;
   const leaseFrozen = !!(pool?.lease_frozen ?? pool?.grab_progress?.lease_frozen ?? pool?.grab?.lease_frozen);
   const rawStatus = typeof pool?.provider_status === "string" ? pool.provider_status : "";
-  const hasExplicitStatus = ["online", "stale", "offline", "reconciling"].includes(rawStatus);
-  const providerStatus = hasExplicitStatus ? rawStatus : (providerFrozen ? "offline" : (providerOnline ? "online" : "offline"));
+  const hasExplicitStatus = ["online", "stale", "offline", "reconciling", "reconcile_failed"].includes(rawStatus);
+  const rawProviderStatus = hasExplicitStatus ? rawStatus : (providerFrozen ? "offline" : (providerOnline ? "online" : "offline"));
+  // 冻结状态优先于核对中/核对失败，避免旧响应或脏缓存覆盖离线事实
+  const providerStatus = providerFrozen ? "offline" : rawProviderStatus;
   const configured = provInfo && typeof provInfo.configured === "boolean" ? provInfo.configured : null;
   const lastSeen = provInfo && typeof provInfo.last_seen === "number" && Number.isFinite(provInfo.last_seen) ? provInfo.last_seen : null;
   const isUnconfigured = !providerOnline && !providerFrozen && configured === false && lastSeen == null;
@@ -3657,8 +3659,9 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
 
   const unnamed = isOwner ? Number(provInfo?.unnamed_session_count) || 0 : 0;
   let sessionHint = "";
-  const reconciling = providerStatus === "reconciling" || supplyAlert === "reconciling";
-  if (isOwner && reconciling) {
+  const reconcileFailed = !providerFrozen && (providerStatus === "reconcile_failed" || supplyAlert === "reconcile_failed");
+  const reconciling = !providerFrozen && !reconcileFailed && (providerStatus === "reconciling" || supplyAlert === "reconciling");
+  if (isOwner && (reconciling || reconcileFailed)) {
     if (provInfo?.sessions_error) {
       const cleanErr = colabFriendlyErr(String(provInfo.sessions_error).slice(0, 100), "");
       sessionHint = t("colab.supply_sess_err", {err: cleanErr});
@@ -3669,6 +3672,9 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
   } else if (unnamed && providerOnline && providerStatus === "online" && !provInfo?.sessions_ambiguous) {
     sessionHint = t("colab.supply_sess_skipped", {n: unnamed});
   }
+  const unreconciledSince = isOwner && provInfo && typeof provInfo.unreconciled_since === "number" && Number.isFinite(provInfo.unreconciled_since) && provInfo.unreconciled_since > 0
+    ? provInfo.unreconciled_since
+    : null;
   const blocked = !providerOnline || providerFrozen || leaseFrozen || providerStatus !== "online";
   /** @param {Record<string, any>} fields */
   const mk = fields => ({
@@ -3696,6 +3702,7 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
   /** @type {string[]} */
   const extraParts = [];
   if (providerFrozen) extraParts.push(t("colab.supply_extra_frozen"));
+  else if (reconcileFailed) extraParts.push(sessionHint || t("colab.supply_rec_fail_title"));
   else if (reconciling) extraParts.push(sessionHint || t("colab.supply_reconciling_title"));
   else if (providerStatus === "stale" && !isUnconfigured) extraParts.push(t("colab.supply_extra_stale"));
   if (leaseFrozen) extraParts.push(t("colab.supply_extra_lease_frozen"));
@@ -3792,23 +3799,7 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
     });
   }
 
-  // 5a. 在线核对中
-  if (reconciling) {
-    return mk({
-      kind: "reconciling",
-      level: "warn",
-      label: t("colab.supply_reconciling_lbl"),
-      bannerBadge: t("colab.supply_reconciling_badge"),
-      title: sessionHint ? t("colab.supply_reconciling_title_hint") : t("colab.supply_reconciling_title"),
-      message: isOwner
-        ? sessionHint || t("colab.supply_reconciling_msg_owner")
-        : t("colab.supply_reconciling_msg_mem"),
-      attention: false,
-      showBanner: true,
-    });
-  }
-
-  // 5b. 供给端离线冻结（池主无托管卡，或普通成员）
+  // 5a. 供给端离线冻结（池主无托管卡，或普通成员；严格优先于核对失败与核对中）
   if (providerFrozen) {
     return mk({
       kind: "offline_frozen",
@@ -3819,6 +3810,45 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
       message: isOwner
         ? t("colab.supply_off_frozen_msg_owner")
         : t("colab.supply_queue_paused_msg"),
+      attention: false,
+      showBanner: true,
+    });
+  }
+
+  // 5b. 持续会话核对失败满 3 分钟（通信仍在线，不伪造物理断线）
+  if (reconcileFailed) {
+    /** @type {string[]} */
+    const failExtra = [];
+    if (isOwner && sessionHint) failExtra.push(sessionHint);
+    if (isOwner && unreconciledSince != null && now > unreconciledSince) {
+      failExtra.push(t("colab.supply_rec_fail_dur", {dur: dur(Math.round(now - unreconciledSince))}));
+    }
+    return mk({
+      kind: "reconcile_failed",
+      level: "warn",
+      label: isOwner ? t("colab.supply_rec_fail_lbl_owner") : t("colab.supply_rec_fail_lbl_mem"),
+      bannerBadge: t("colab.supply_rec_fail_badge"),
+      title: t("colab.supply_rec_fail_title"),
+      message: isOwner
+        ? t("colab.supply_rec_fail_msg_owner")
+        : t("colab.supply_rec_fail_msg_mem"),
+      extra: failExtra.join(t("colab.sep_semi")),
+      attention: false,
+      showBanner: true,
+    });
+  }
+
+  // 5c. 在线核对中
+  if (reconciling) {
+    return mk({
+      kind: "reconciling",
+      level: "warn",
+      label: t("colab.supply_reconciling_lbl"),
+      bannerBadge: t("colab.supply_reconciling_badge"),
+      title: sessionHint ? t("colab.supply_reconciling_title_hint") : t("colab.supply_reconciling_title"),
+      message: isOwner
+        ? sessionHint || t("colab.supply_reconciling_msg_owner")
+        : t("colab.supply_reconciling_msg_mem"),
       attention: false,
       showBanner: true,
     });

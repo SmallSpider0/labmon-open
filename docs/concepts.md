@@ -241,7 +241,7 @@
 | 229 | Colab 池互信热卡连续复用 | `leases.settle_unstarted_launch` / `launch_conflict` / `attempts.py` / `card_lifecycle.transition` / `guard.recover_idle_holds_in_tx` / `guard.can_restart_idle` / `guard._idle_inflight` / `model.idle_session` / `recovery.py` / `ephemeral.cancel_recovery` / `colab_vm_guard.recovery_protected` | [→](concepts/colab.md#c229) |
 | 230 | Colab 池成员权重、公平选单 | `colab_pool/schedule.py` / `pools.py` | [→](concepts/colab.md#c230) |
 | 231 | Colab 池并发探测 | `colab_cli.classify_error`、`colab_pool/grab.py`、`grab_policy.py`、`grab_history.py` | [→](concepts/colab.md#c231) |
-| 232 | Colab 供给健康与释卡 | `sessions._inspect_launching_in_tx`、`provider.queue_launch_probe` / `launch_holds` / `_launch_alerts`、`views._project_launch`、`colab_pool.guard.release_permit`、`model.stop_kind`、`colab_vm_guard.py`、`colab.js:colabSupplyMeta` | [→](concepts/colab.md#c232) |
+| 232 | Colab 供给健康与释卡 | `sessions._inspect_launching_in_tx`、`provider.queue_launch_probe` / `launch_holds` / `_launch_alerts`、`views._project_launch`、`colab_pool.guard.release_permit`、`model.stop_kind`、`colab_vm_guard.py`、`core.js:colabSupplyMeta` | [→](concepts/colab.md#c232) |
 | 233 | Colab 池成员邀请确认制 | `colab_pool/sharing.py`、`colab.js`（`colabDriveSetupMeta`、`colabDriveShareMeta`） | [→](concepts/colab.md#c233) |
 | 234 | Colab 池三段 Drive 同步与回执确认 | `drive_plan.py`、`attempts.attempt_origin`、`sync._assignment_plan`、`AutoSync._authorization_failure`、`attempts.rollback_prepare`、`sync.reconcile_cancellations`、`colab_vm_guard._cancel_prepare`、`colab_vm_isolation.cancel_proven`、`colab_sync_receipts.CANCEL_ERRORS` | [→](concepts/colab.md#c234) |
 | 235 | 全站唯一共用可拖动时间轴组件与统一抢卡巡检间隔 | `common.js`，公共样式 `overview.css` | [→](concepts/ui.md#c235) |
@@ -302,6 +302,7 @@
 - 旧版单槽 Guard 的 `cancelled_prepares` 只存尝试号。`_cancel_prepare` 首次写入时转为按代记录，旧实例全部换租后可删列表转换。
 - 旧自动同步计划缺原任务号时，`queue._preserve_delivery_ids` 删队前从外键补齐；单槽核租约指向，拼卡核槽租约；缺目录号仍核绑定代次。旧尝试结清、迁移完且不恢复旧备份后可删。
 - `model.stop_kind` 识别旧超时停卡文案（见 colab.md#c232，结清后可删）。
+- `agent.py` 对缺少 `unreconciled_since` 的旧供给健康记录从下一次有效未对账心跳起算；存量状态和备份全量写回且旧供给端退出后可删缺键回退及旧端完整清单保留阻塞分支。`provider._advance_supply_alert` 对缺恢复锚点的旧提醒沿用首次巡检时刻，旧摘要写回且备份退出后可删回退。
 - Colab 旧账缺原始在线实例采样。`billing._replay_windows` 跳过这类窗口，避免用当前实例追溯历史。旧窗口全部早于活动尝试后可删。
 - `failures.remember` / `_bind_legacy_failures` 为裸键和无目录时间键保存清单、任务、目录和标记证据。旧裸键还要求失败行唯一，已知清单不按车道编号或同名任务回退。精确时间直接比对，旧探针校时舍入每侧最多 0.05 秒。旧时间键按截断的秒区间匹配。裸键缺标记时间且两次日志结束秒相同时，兼容同秒写标记或标记先于日志不超过一秒。`failure_aliases` 把迟到回执归到原事件，`failure_migrations` 随渠道回收。旧快照和等待状态迁完、旧探针全部退出后可删上述兼容。
 

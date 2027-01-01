@@ -59,6 +59,7 @@ KINDS = {"normal": ("overview", "project", "records", "project_events"),
          "recover": ("overview_recover", "project", "records", "project_events"),     # #1509：平台故障自动拉起 15s 侦测、满卡守候、保底回迁与独立策略抽屉预览
          "merge": ("overview_merge", "project", "records", "project_events"),     # #1508：同物理节点多台单卡合并多卡抽屉预览
          "colab": ("overview_colab", "project_ephemeral", "records", "project_events"),     # #1173：统一 Colab 独立页（单人/3人多人池、趋势过滤、离池Drive残留、尾日志抽屉）预览
+         "colab_supply": ("overview_colab_supply", "project_ephemeral", "records", "project_events"),     # #2227：Colab 供给健康（冻结优先、核对失败、历史非零速率过期风险）预览
          "colab_invite": ("overview_colab_invite", "project_ephemeral", "records", "project_events"),     # #1216：Colab 邀请确认、接受填邮箱、三分区成员管理与分级 Drive 共享预览
          "colab_auto_sync": ("overview_colab_auto_sync", "project_colab_auto_sync", "records", "project_events"),     # #1219：Colab 池自动三段 Drive 同步、排队阻塞、热卡多阶段与项目页本人 AI 优先取回入口预览
          "member_colors": ("overview_member_colors", "project_member_colors", "records", "project_events_member_colors"),     # #1235/#1251：双视角全站成员唯一高对比配色、项目锚定人主色、明文进度与无名灰斜纹对照预览

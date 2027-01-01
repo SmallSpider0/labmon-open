@@ -180,7 +180,7 @@
   "tip_colab_cap_p1": "Records observed cap when full and re-checks periodically.",
   "tip_colab_queue_grab_def": "Set allowed machine tiers and order; unchecked never start.",
   "tip_colab_queue_grab_p1": "Drag or use ↑↓ to order; set poll interval and wait limit.",
-  "tip_colab_guard_def": "Managed GPUs stay awake, retry brief drops, pause after 3 min.",
+  "tip_colab_guard_def": "Managed GPUs stay awake; offline or failed checks >3 min pause dispatch.",
   "tip_colab_guard_p1": "Skips unnamed sessions (?); conflicts pause dispatch for owner review.",
   "tip_colab_guard_p2": "Long outages confirm sync before stopping to save CU.",
   "tip_colab_guard_p3": "Alerts on 2 sync errors or 60s stall.",

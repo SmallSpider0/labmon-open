@@ -3395,6 +3395,22 @@ def provider_record_heartbeat(
                                           complete, has_ambiguous, count, capabilities)
 
 
+def _heartbeat_times(prev, now, valid, reconciled, frozen):
+    """去重后按看板接收时间计时，连续失败沿用首轮起点。"""
+    # 旧记录从下一次有效未对账心跳起算。存量状态和可恢复备份全量写回后可删缺键回退。
+    since = prev.get("unreconciled_since")
+    if reconciled:
+        since = None
+    elif valid and since is None:
+        since = now
+    return {
+        "offline_latched": frozen and not reconciled,
+        "last_valid_heartbeat_at": now if valid else prev.get("last_valid_heartbeat_at", prev.get("last_seen")),
+        "last_reconciled_at": now if reconciled else prev.get("last_reconciled_at"),
+        "unreconciled_since": since,
+    }
+
+
 def _commit_provider_heartbeat(st_path, pid, provider_id, now, body, sessions, sessions_ok,
                                complete, has_ambiguous, count, capabilities):
     """在单池锁内复核水位并替换文件。清单和目录绑定已在锁外核对。"""
@@ -3449,9 +3465,10 @@ def _commit_provider_heartbeat(st_path, pid, provider_id, now, body, sessions, s
     gen_val = int(control_gen) if type(control_gen) is int and control_gen >= 0 else 0
     from .colab_pool.guard import provider_health, session_list_failure
     old_health = provider_health(prev, now=now)
-    # 旧端明确对账的完整清单可维持在线，但不能替代采样身份解冻或推进水位。
+    # 旧端完整清单仅维持在线，不能解除已记录的核对阻塞。旧供给端退出后可删。
     legacy_ready = (
         complete and body.get("reconciled") is True and not old_health.offline_frozen
+        and prev.get("unreconciled_since") is None
         and not any(k in body for k in ("guard_version", "sessions_complete", "sample_id", "sample_seq", "observed_at"))
     )
     valid_heartbeat = has_sample_identity or legacy_ready
@@ -3467,7 +3484,8 @@ def _commit_provider_heartbeat(st_path, pid, provider_id, now, body, sessions, s
     else:
         snap_seq = prev_seq
     eff_sessions = sessions if sessions_ok and valid_heartbeat else prev.get("sessions", [])
-    if sessions_ok and has_sample_identity and obs_at is not None:
+    # 列表失败也有采样身份。无序号时仍须挡住更早的成功样本，快照序号只在列表成功时推进。
+    if has_sample_identity and obs_at is not None:
         eff_obs: float | None = round(max(prev_obs, obs_at) if same_boot_or_legacy else obs_at, 6)
     elif same_boot_or_legacy and prev_obs > 0.0:
         eff_obs = round(prev_obs, 6)
@@ -3504,9 +3522,7 @@ def _commit_provider_heartbeat(st_path, pid, provider_id, now, body, sessions, s
         "host_label": str(body.get("host_label") or "")[:80] or None,
         "reconciled": reconciled,
         "sessions_complete": complete,
-        "offline_latched": old_health.offline_frozen and not reconciled,
-        "last_valid_heartbeat_at": now if valid_heartbeat else prev.get("last_valid_heartbeat_at", prev.get("last_seen")),
-        "last_reconciled_at": now if reconciled else prev.get("last_reconciled_at"),
+        **_heartbeat_times(prev, now, valid_heartbeat, reconciled, old_health.offline_frozen),
         "guard_version": 1 if body.get("guard_version") == 1 else 0,
         "isolation_protocol": int(type(body.get("isolation_protocol")) is int and body["isolation_protocol"] == 1),
         "prepare_cancel_protocol": 2 if type(body.get("prepare_cancel_protocol")) is int and body["prepare_cancel_protocol"] == 2 else 0,
@@ -3560,6 +3576,7 @@ def provider_status(pool_id: str, *, t: float | None = None, strict_read: bool =
             "sample_key": None,
             "has_sample_identity": False,
             "reconciled": False,
+            "unreconciled_since": None,
             "control_gen": 0,
             "colab_cli": None,
             **_sharing.capabilities({}, connected=False),
@@ -3598,6 +3615,8 @@ def provider_status(pool_id: str, *, t: float | None = None, strict_read: bool =
         "host_label": raw.get("host_label"),
         "reconciled": health.reconciled,
         "provider_frozen": health.offline_frozen,
+        "reconcile_failed": health.reconcile_failed,
+        "unreconciled_since": raw.get("unreconciled_since"),
         "last_valid_heartbeat_at": raw.get("last_valid_heartbeat_at", last_seen),
         **{k: raw.get(k) for k in ("last_reconciled_at", "offline_latched", "guard_version", "isolation_protocol", "recovery_gen", "sessions_complete", "prepare_cancel_protocol", "recovery_cancel_protocol")},
         "control_gen": int(raw.get("control_gen") or 0),

@@ -81,7 +81,7 @@ _LEGACY_COLAB_KEYS = frozenset({
     "last_ended_at", "active_at", "over_since", "over_project", "drive", "ledger",
     "drive_summary", "balance_updated", "metrics_updated",
 })
-_SHARED_PROVIDER_KEYS = ("balance", "rate", "active", "updated", "balance_updated", "metrics_updated")
+_SHARED_PROVIDER_KEYS = ("balance", "updated", "balance_updated", "metrics_updated")
 _MIGRATE_LOCK = threading.Lock()
 _MIGRATED_DIR_SIG: dict[str, tuple[int, int, int] | None] = {}
 _MEM_WM_LOCK = threading.Lock()

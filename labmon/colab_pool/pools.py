@@ -17,7 +17,7 @@ from .. import util
 from ..records import log_events
 from ..state import file_sig, load_json
 
-from . import contributions, pool_cache, sharing
+from . import contributions, pool_cache, quota, sharing
 from .guard import guard_view, provider_health
 from .ownership import ACTIVE_FIELDS, is_colab_pool_id, metrics_watermark
 from .model import (
@@ -32,7 +32,7 @@ from .model import (
     _pool_effective_targets, _pool_requires_drive_sync_from_ps, _provider_row,
     _refresh_unsubmitted_task_targets, _save_grab_in_tx, _sync_pstate_drive_views, _write_provider_state_in_tx,
     canonical_pool_id, colab_pool_id, colab_pool_owner, manual_sessions, unnamed_session_count,
-    grab_attention_reason, normalize_colab_targets, normalize_drive_summary,
+    grab_attention_reason, instance_leases, normalize_colab_targets, normalize_drive_summary, observe_instances,
 )
 
 if TYPE_CHECKING:
@@ -335,6 +335,24 @@ def _drive_view(state, summary, owner, viewer, members, folder_id=None):
     return safe, storage
 
 
+def _pool_usage_fields(ps, grab, now, *, owner, obs=None, conn=None, user=None):
+    """总览复用批量观测，单池读取按同一归属合并结束证据。过期数值仅供池主核对。"""
+    fields = {k: ps.get(k) for k in ("rate", "active", "updated") if owner or k in ps}
+    if not ps.get("updated"):
+        return dict(fields, sync_stale=None) if owner else fields
+    if obs is None:
+        from .. import ephemeral as EP
+        obs = observe_instances(user, EP._load_all_cached(), instance_leases(conn, now) if conn else {})
+    if obs.ended is not None and obs.ended > (ps.get("last_ended_at") or 0):
+        ps = dict(ps, last_ended_at=obs.ended)
+    # 释机判定只区分全空和仍有在线实例，手工实例和热卡重叠时也只记一次。
+    live = bool(obs.online) or any(c.get("state") in WARM_CARD_ACTIVE_STATES for c in grab["warm_cards"].values())
+    stale = quota.colab_sync_stale(ps, int(live), now)
+    if owner:
+        return dict(fields, sync_stale=stale)
+    return {} if stale else fields
+
+
 def _shared_provider_summary(pstate: Mapping[str, Any], drive_sum: dict[str, Any]) -> dict[str, Any]:
     """池详情共享字段清单（不包含池主个人原始订阅/账单/Drive 扫描明细）。"""
     out: dict[str, Any] = {k: pstate.get(k) for k in _SHARED_PROVIDER_KEYS if k in pstate}
@@ -406,7 +424,9 @@ def _pool_has_custom_config(
 def _hide_launch_internal(state):
     """仅裁剪请求视图，保留事务重验所需的原始证明。"""
     grab = state.get("grab") or {}
-    (grab.get("supply") or {}).pop("launch_alerts", None)
+    supply = grab.get("supply") or {}
+    supply.pop("launch_alerts", None)
+    supply.pop("alerted_at", None)
     for card in (grab.get("warm_cards") or {}).values():
         card.pop("launch_probe_pending", None)
 
@@ -449,6 +469,8 @@ def _row_to_pool(
     counts = {str(st): int(cnt) for st, cnt in j_rows}
     now = util.now() if t is None else t
     grab = _norm_colab_grab(synced_ps.get("grab"))
+    if not is_viewer_owner and overview_states is None:
+        exposed_ps.update(_pool_usage_fields(raw_ps, grab, now, owner=False, conn=conn, user=owner))
     if for_viewer is not None and is_viewer_owner:
         _hide_launch_internal(exposed_ps)
     from .. import agent as AG
@@ -1248,7 +1270,8 @@ def pool_host_summary(
         "configured": bool(pstat.get("configured")),
     }
     if is_viewer_owner:
-        prov_info.update({k: pstat.get(k) for k in ("sessions_ambiguous", "sessions_error", "unnamed_session_count")})
+        prov_info.update({k: pstat.get(k) for k in ("sessions_ambiguous", "sessions_error", "unnamed_session_count",
+                                                  "unreconciled_since", "offline_latched")})
         if pstat.get("sessions_ok"):
             prov_info["unnamed_session_count"] = unnamed_session_count(sessions, grab["warm_cards"])
     if is_viewer_owner and isinstance(pstat.get("colab_cli"), Mapping):

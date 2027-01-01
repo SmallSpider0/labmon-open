@@ -540,6 +540,35 @@ function colabSupplyBanner(pool, now = (D?.generated || Date.now() / 1000), opts
   </div>`;
 }
 
+/**
+ * 池主空池历史非零速率过期风险提示（复用 colabSyncStale，仅展示历史观测并提醒核对网页，不推送手机）。
+ * @param {any} pool
+ * @param {any} sm
+ * @param {any} stale
+ */
+function colabStaleRateRiskBanner(pool, sm, stale) {
+  if (!pool?.is_owner || colabIsObserver(pool) || !stale) return "";
+  if (["offline_risk", "rescuing", "release_unconfirmed"].includes(sm?.kind)) return "";
+  if (typeof pool.managed_unconfirmed === "number" && pool.managed_unconfirmed > 0) return "";
+  const histRate = typeof pool.rate === "number" && Number.isFinite(pool.rate) && pool.rate > 0 ? pool.rate : 0;
+  const histActive = typeof pool.active === "number" && Number.isFinite(pool.active) && pool.active > 0 ? Math.round(pool.active) : 0;
+  if (!histRate && !histActive) return "";
+  const ts = tsNear(Number(pool.updated));
+  const msg = histActive && histRate
+    ? t("colab.stale_risk_msg_both", {n: histActive, rate: fmtCu(histRate), ts})
+    : histRate
+      ? t("colab.stale_risk_msg_rate", {rate: fmtCu(histRate), ts})
+      : t("colab.stale_risk_msg_act", {n: histActive, ts});
+  return `<div class="colab-supply-banner is-warn" data-colab-stale-risk="${esc(pool?.pool_id || "")}">
+    <div class="colab-supply-hd">
+      <b>${esc(t("colab.stale_risk_title"))}</b>
+      <span class="badge b-warn tag-sm">${esc(t("colab.stale_risk_badge"))}</span>
+      ${helpTip("colab_cu")}
+    </div>
+    <div class="colab-supply-msg sm">${esc(msg)}</div>
+  </div>`;
+}
+
 
 /**
  * 统一生成 Colab 池自动探测并发摘要（主卡、编辑抽屉与只读详情共用唯一实现）。
@@ -1156,6 +1185,9 @@ function colabGrabNextInfo(gp, now, pool = null) {
   }
   if (provFrozen) {
     return {targetAt: null, label: t("colab.gnext_prov_frozen_lbl"), text: t("colab.gnext_prov_frozen_txt"), kind: "provider_frozen"};
+  }
+  if (provStatus === "reconcile_failed") {
+    return {targetAt: null, label: t("colab.supply_rec_fail_badge"), text: t("colab.gnext_rec_fail_txt"), kind: "reconcile_failed"};
   }
   if (provStatus === "reconciling") {
     return {targetAt: null, label: t("colab.supply_reconciling_badge"), text: t("colab.gnext_reconciling_txt"), kind: "reconciling"};
@@ -6048,7 +6080,7 @@ function colabPoolCardModel(p, hostsById, now) {
     manualBannerHtml: colabManualAdoptBanner(p, now),
     showActionsMissing: !p.actions || !LIVE,
     obsRoNote: isObs ? t("colab.obs_ro_note") : "",
-    supplyBannerHtml: isObs ? "" : colabSupplyBanner(p, now, {surface: "card"}),
+    supplyBannerHtml: isObs ? "" : colabSupplyBanner(p, now, {surface: "card"}) + colabStaleRateRiskBanner(p, sm, stale),
     upgradeBannerHtml: !isObs && p.is_owner ? colabProviderUpgradeBanner(p, driveSetup) : "",
     driveStripHtml: isObs || checklistHtml ? "" : (p.is_owner ? colabDriveSetupStrip(p) : colabMyDriveStrip(p)),
     cliHintHtml: !isObs && p.is_owner ? colabCliVersionStrip(p) : "",
@@ -6143,6 +6175,7 @@ function colabMultiSwitcherModel(realPools, activeId, tab, hostsById, now = (D?.
     offline_risk: t("colab.sw_short_offline_risk"),
     lease_frozen: t("colab.supply_lease_frozen_lbl"),
     reconciling: t("colab.supply_reconciling_badge"),
+    reconcile_failed: t("colab.supply_rec_fail_badge"),
     offline_frozen: t("colab.sw_short_offline"),
     offline_member: t("colab.sw_short_offline"),
     offline: t("colab.sw_short_offline"),
