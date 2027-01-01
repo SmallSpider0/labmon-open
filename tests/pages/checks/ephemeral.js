@@ -3465,6 +3465,71 @@ module.exports = function register(ctx) {
     ok(!hDrwUnchecked.includes('data-cgrab="unfreeze"'), "核对失败抢卡抽屉不得展示人工解冻按钮");
   });
 
+  ta("overview", "#2227 PR-2：Colab 统计健康横幅区分登录过期、代理异常、连续失败与过期，且仅池主可见", async () => {
+    const snap = structuredClone(J("overview_colab_supply.json"));
+    const now = snap.generated;
+    const bossMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, ops: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project", "admin"]};
+    const fakeFetch = async u => {
+      const mHost = String(u).match(/^api\/colab\/pools\/([^/]+)\/host$/);
+      if (mHost) return {ok: true, status: 200, json: async () => structuredClone(snap._colab_host[decodeURIComponent(mHost[1])])};
+      return {ok: true, status: 200, json: async () => ({ok: true}), text: async () => "{}"};
+    };
+    const C = mkCtx(ovSrc, snap, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: bossMe});
+    C.RR = RR;
+
+    // 1. colabStatsHealthMeta 纯判定：ok/retrying/null 静默，auth/proxy/failed/stale 分级清晰，且覆盖顶层显式 null
+    const sm = (p, opts = {}) => run(C, `colabStatsHealthMeta(${JSON.stringify(p)}, ${JSON.stringify(opts)})`);
+    ok(sm({is_owner: true, stats_health: null, provider_info: {stats_health: {status: "auth", issue: "usage"}}}) === null, "顶层显式 stats_health:null 不得回退读旧嵌套字段");
+    ok(sm({is_owner: true, stats_health: {status: "ok", issue: null}}) === null, "ok 不出横幅");
+    ok(sm({is_owner: true, stats_health: {status: "retrying", issue: null}}) === null, "retrying 不出横幅");
+    const driveAuth = sm({is_owner: true, stats_health: {status: "auth", issue: "drive", usage: {status: "ok"}, drive: {status: "auth", fail_streak: 2, last_success_at: null}}});
+    ok(driveAuth && driveAuth.title.includes("Drive") && driveAuth.message.includes("labmon colab drive-login") && driveAuth.extra.includes("CU 统计正常") && driveAuth.extra.includes("尚无成功记录"), "Drive 登录过期文案与单通道正常提示异常：" + JSON.stringify(driveAuth));
+    const failedCu = sm({is_owner: true, stats_health: {status: "failed", issue: "usage", usage: {status: "failed", fail_streak: 4, last_success_at: now - 400}, drive: {status: "ok"}}});
+    ok(failedCu && failedCu.badge === "连续失败" && failedCu.extra.includes("4 次") && failedCu.extra.includes("Drive 统计正常"), "CU 连续失败提示异常：" + JSON.stringify(failedCu));
+    ok(sm({is_owner: true, stats_health: {status: "stale", issue: "usage"}}, {hasStaleRisk: true}) === null, "已有历史非零速率过期横幅时不重复渲染第二条 CU stale 横幅");
+
+    // 2. 合成快照整页渲染：provider_status 仍为 online，不触发离线提醒与侧栏红点
+    const hAuth = page(C, "#/colab/mine/colab%3Astats_auth");
+    clean(hAuth, "#2227 overview_colab_supply #/colab/mine/colab:stats_auth");
+    has(hAuth, 'data-colab-stats-health="colab:stats_auth" data-stats-status="auth" data-stats-issue="usage"');
+    has(hAuth, "colab usage");
+    has(hAuth, "Drive 统计正常");
+    ok(!hAuth.includes('data-colab-supply="colab:stats_auth"'), "登录过期不得伪装成供给端离线横幅");
+    const hProxy = page(C, "#/colab/mine/colab%3Astats_proxy");
+    clean(hProxy, "#2227 overview_colab_supply #/colab/mine/colab:stats_proxy");
+    has(hProxy, 'data-colab-stats-health="colab:stats_proxy" data-stats-status="proxy" data-stats-issue="usage"');
+    has(hProxy, "本机代理不可达或网络波动");
+    has(hProxy, "已连续失败 3 次");
+    ok(!hProxy.includes('data-colab-supply="colab:stats_proxy"'), "代理异常不得伪装成供给端离线横幅");
+    ok(snap._colab_supply["colab:stats_auth"].alerted === false && snap._colab_supply["colab:stats_proxy"].alerted === false, "统计异常不触发手机推送");
+
+    // 3. 设置抽屉同步渲染统计健康横幅
+    run(C, 'nav("#/colab/edit/colab%3Astats_auth")');
+    await new Promise(r => setTimeout(r, 15));
+    const hEdit = el(C, "drwp").innerHTML;
+    clean(hEdit, "#2227 设置抽屉统计健康");
+    has(hEdit, 'data-colab-stats-health="colab:stats_auth" data-stats-status="auth" data-stats-issue="usage"');
+
+    // 4. 成员视角零泄露（即使脏数据保留 stats_health 也不得渲染）
+    const memSnap = JSON.parse(JSON.stringify(snap));
+    memSnap.colab_pools = memSnap.colab_pools.map(p => p.pool_id === "colab:stats_auth"
+      ? {...p, is_owner: false, owner: "boss", members: ["boss", "amy"], shared: true, role: "member"}
+      : p);
+    const amyMe = {name: "amy", role: "user", role_name: "普通用户", account: true, admin: false, write: true, ops: false, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project"]};
+    const CMem = mkCtx(ovSrc, memSnap, {hash: "#/colab/shared/colab%3Astats_auth", filename: "overview.js", fetch: fakeFetch, me: amyMe});
+    CMem.RR = RR;
+    const hMem = page(CMem, "#/colab/shared/colab%3Astats_auth");
+    clean(hMem, "#2227 overview_colab_supply member stats_auth");
+    ok(!hMem.includes("data-colab-stats-health") && !hMem.includes("colab usage"), "普通成员不得看到池主统计健康横幅或重登指令");
+
+    // 5. 英文渲染
+    const CEn = mkCtx(ovSrc, snap, {hash: "#/colab/mine/colab%3Astats_proxy", filename: "overview.js", fetch: fakeFetch, me: {...bossMe, lang: "en", resolved_lang: "en"}});
+    CEn.RR = RR;
+    const hEn = page(CEn, "#/colab/mine/colab%3Astats_proxy");
+    has(hEn, "Local proxy unreachable or network unstable");
+    has(hEn, "3 failure(s) in a row");
+  });
+
   ta("overview", "#2183 Colab 成员撤权取消重接展示与确认释卡透传回归", async () => {
     const snap = structuredClone(J("overview_colab.json"));
     const calls = [];

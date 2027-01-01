@@ -2203,6 +2203,7 @@ class EphemeralSelfService288Test(_EphemeralSelfService, LargeTest):
 
 class EphemeralSyncCliTest(_EphemeralSelfService, LargeTest):
     def test_colab_sync_parse_errors_dry_run_and_push(self):
+        FX.isolate_colab_proxy(self)
         sample = (
             "Current balance: 85.50 compute units\n"
             "Usage rate: 1.96 compute units/hr\n"
@@ -2271,7 +2272,56 @@ class EphemeralSyncCliTest(_EphemeralSelfService, LargeTest):
 
 class EphemeralLocalCliTest(LargeTest):
     def setUp(self):
+        FX.isolate_colab_proxy(self)
         self.root = FX.isolated(self)
+
+    def test_sync_direct_fallback_pushes_once(self):
+        from labmon import client
+        exe = self.root / "fake_colab"
+        exe.write_text("#!/bin/sh\n"
+                       'if [ -n "$HTTPS_PROXY" ]; then echo "ProxyError" >&2; exit 1; fi\n'
+                       'case "$NO_PROXY" in *board.invalid*) echo "Current balance: 72.25 CU";; *) exit 2;; esac\n')
+        exe.chmod(0o755)
+        provider = FX.make_token("amy", role="user", scopes=("project",))
+
+        def push(method, path, body):
+            code, _, raw = FX.memory_request(path, provider, body=body, method=method)
+            self.assertEqual(code, 200)
+            return json.loads(raw)
+
+        with mock.patch.object(client, "urls", return_value=["https://board.invalid/"]), \
+             mock.patch.object(client, "call", side_effect=push) as post, \
+             mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://proxy.invalid:8099", "https_proxy": ""}), \
+             mock.patch("sys.stderr", io.StringIO()), mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(EP.sync_colab_usage(colab_bin=str(exe)), 0)
+        post.assert_called_once()
+        self.assertEqual(EP.get_colab("amy")["balance"], 72.25)
+
+    def test_sync_network_errors_are_not_login_failures(self):
+        from labmon import colab_cli, colab_host
+        exe = self.root / "colab_fake"
+        self.enterContext(mock.patch.object(colab_cli, "BACKOFF", (0, 0)))
+        self.enterContext(mock.patch.object(colab_cli, "MIN_INTERVAL", 0))
+        for text, kind, hint in (
+            ("OAuth endpoint DNS failure", "offline", "网络"),
+            ("oauth2.example timed out", "transient", "连接"),
+            ("proxy tunnel failed: OAuth", "proxy", "代理"),
+            ("HTTP 429", "limited", "限流"),
+            ("invalid_grant", "auth", "登录"),
+            ("not logged in", "auth", "登录"),
+            ("OAuth token expired", "auth", "登录"),
+        ):
+            exe.write_text(f"#!/bin/sh\necho '{text} private.invalid' >&2\nexit 1\n")
+            exe.chmod(0o755)
+            err = io.StringIO()
+            with mock.patch("sys.stderr", err):
+                self.assertEqual(EP.sync_colab_usage(colab_bin=str(exe), dry_run=True), 3)
+            self.assertIn(hint, err.getvalue())
+            self.assertNotIn("private.invalid", err.getvalue())
+            self.assertEqual("登录" in err.getvalue(), kind == "auth")
+            self.assertEqual(colab_host.read_colab_usage(colab_cli.transport, str(exe))[2], kind)
+        with mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(EP.sync_colab_usage(colab_bin=str(exe), colab_auth="bad"), 2)
 
     def test_parse_colab_usage_ansi_variants_and_missing_rate_hint(self):
         """#364：parse_colab_usage 先去 ANSI、放宽速率变体、防误匹配，且缺失 rate 时显式提示。"""
@@ -3638,7 +3688,7 @@ class EphemeralAttachAndSyncHintTest(LargeTest):
         self._check_sync_relay_hint(root, base, amy_tok, _post)
 
     def _check_sync_relay_hint(self, root, base, amy_tok, _post):
-        # 2) CLI sync_colab_usage：active=1 > online_count=0 -> 追加一行 relay 补挂提示
+        FX.isolate_colab_proxy(self)
         client_toml = root / "client.toml"
         client_toml.write_text(f'[[servers]]\nurl = "{base}"\n')
 

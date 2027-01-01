@@ -9,7 +9,7 @@ from ..ephemeral_fields import EphemeralError
 from ..i18n import notice
 from ..colab_vm_guard import RESULT_RESCUE_HARD_S, RESULT_RESCUE_S
 from ..state import load_json
-from . import card_lifecycle
+from . import card_lifecycle, quota
 from .card_lifecycle import (
     STOP_FIELDS, idle_projection, allows_evidence,
     delivery_deadline, delivery_expired, transition,
@@ -31,6 +31,91 @@ RESCUE_KEYS = ("sync_failed", "sync_fail_count", "rescue_started_at", "rescue_un
                "guard_reason", "guard_alerted", "release_deadline", "reset_error", "takeover_until")
 
 
+STATS_KINDS = ("auth", "proxy", "offline", "transient", "limited", "other")
+STATS_CHANNELS = ("usage", "drive")
+
+
+def _stats_error_kind(kind):
+    if kind == "timeout":
+        return "transient"
+    return kind if kind in STATS_KINDS else "other"
+
+
+def stats_sample(previous, at, *, ok, kind=None):
+    """只记录一次真实尝试。手动查询和周期采集共用同一计数。"""
+    prev = previous or {}
+    return {
+        "last_attempt_at": at,
+        "last_success_at": at if ok else prev.get("last_success_at"),
+        "fail_streak": 0 if ok else prev.get("fail_streak", 0) + 1,
+        "error_kind": None if ok else _stats_error_kind(kind),
+    }
+
+
+def _stats_time(value, now):
+    if type(value) in (int, float) and 0 < value <= now + 60:
+        return round(value, 3)
+    return None
+
+
+def _stats_channel(raw, now):
+    if not isinstance(raw, Mapping):
+        return None
+    attempt = _stats_time(raw.get("last_attempt_at"), now)
+    success = _stats_time(raw.get("last_success_at"), now)
+    count = raw.get("fail_streak")
+    if not attempt or type(count) is not int or count < 0 or (success and success > attempt):
+        return None
+    if not count:
+        return stats_sample(None, attempt, ok=True) if success == attempt and not raw.get("error_kind") else None
+    kind = raw.get("error_kind")
+    return dict(last_attempt_at=attempt, last_success_at=success, fail_streak=count,
+                error_kind=_stats_error_kind(kind))
+
+
+def merge_stats_health(previous, incoming, *, now):
+    """只接收两组白名单字段，按各自采样时间合并。相同时刻的回执和心跳只生效一次。"""
+    if not isinstance(incoming, Mapping):
+        return None
+    result = {}
+    for key in STATS_CHANNELS:
+        old = _stats_channel((previous or {}).get(key), now)
+        new = _stats_channel(incoming.get(key), now)
+        if old and (not new or old["last_attempt_at"] >= new["last_attempt_at"]):
+            new = old
+        elif old and old["last_success_at"] and (new["last_success_at"] or 0) < old["last_success_at"]:
+            new["last_success_at"] = old["last_success_at"]
+        result[key] = new
+    return result if any(result.values()) else None
+
+
+def _stats_status(sample, now, stale_s):
+    if sample["error_kind"] in ("auth", "proxy"):
+        return sample["error_kind"]
+    if sample["last_success_at"] and now - sample["last_success_at"] >= stale_s:
+        return "stale"
+    if sample["fail_streak"] >= 3:
+        return "failed"
+    return "retrying" if sample["fail_streak"] else "ok"
+
+
+def stats_health_view(raw, *, now, stale_s=quota.COLAB_SYNC_STALE_S):
+    """只供池主展示。默认两个正常采样周期无成功即过期，零速率也检查。"""
+    result = merge_stats_health(None, raw, now=now)
+    if not result:
+        return None
+    priority = ("ok", "retrying", "stale", "failed", "proxy", "auth")
+    status, issue = "ok", None
+    for key in STATS_CHANNELS:
+        sample = result[key]
+        if sample:
+            current = sample["status"] = _stats_status(sample, now, stale_s)
+            if priority.index(current) > priority.index(status):
+                status = current
+                issue = key if current != "retrying" else None
+    return dict(result, status=status, issue=issue)
+
+
 @dataclass(frozen=True)
 class ProviderHealth:
     online: bool
@@ -50,7 +135,7 @@ def session_list_failure(prev: Mapping[str, Any], health: ProviderHealth, *, sam
     streak = 0 if sessions_ok else previous + 1
     quiet = bool(
         0 < streak < SESSION_LIST_ALERT_STREAK and same_process
-        and health.online and health.reconciled and error and colab_cli.summary_kind(error) == "transient"
+        and health.online and health.reconciled and error and colab_cli.summary_kind(error) in ("transient", "proxy")
         and "401" not in error and "403" not in error
     )
     return {"session_list_fail_streak": streak, "quiet_session_failure": quiet}

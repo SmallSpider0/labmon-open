@@ -26,12 +26,17 @@ def health(status):
     ))
 
 
-def supply(status, fields):
+def supply(status, fields, *, owner=True):
     """手工会话、能力及错误也影响展示。心跳时间、采样身份和探测时间不入签名。"""
     keys = ("configured", "guard_version", "isolation_protocol", "sessions_complete", "sessions_ok",
             "sessions_ambiguous", "sessions_error", "unnamed_session_count", "sessions", "colab_cli",
             "drive_available", "inflight_ops", *fields)
     data = {k: status.get(k) for k in keys if k != "drive_checked_at"}
+    stats = status.get("stats_health") if owner else None
+    if stats:
+        data["stats_health"] = (stats["status"], stats["issue"], [
+            (stats[k]["status"], stats[k]["error_kind"]) if stats[k] else None for k in ("usage", "drive")
+        ])
     if data.get("colab_cli"):
         data["colab_cli"] = {k: v for k, v in data["colab_cli"].items() if k != "checked_at"}
     return health(status), hashlib.sha256(json.dumps(data, sort_keys=True).encode()).digest()
@@ -80,7 +85,7 @@ def viewer_sig(db, user, full, own, status, sharing, now):
                 f"AND pool_id IN ({','.join('?' for _ in ids)}) ORDER BY lease_id", (now, *ids)))
         finally:
             conn.rollback()
-    providers = tuple(supply(status(pid, t=now), sharing.FIELDS) for pid in ids)
+    providers = tuple(supply(status(pid, t=now), sharing.FIELDS, owner=pid == own) for pid in ids)
     return (queue, expired, providers), memberships, shares
 
 

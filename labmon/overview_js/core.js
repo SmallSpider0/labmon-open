@@ -3898,6 +3898,65 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
   // 6. 正常在线
   return mk({});
 }
+
+/**
+ * 唯一统计健康判定展示投影（严格仅池主可见，独立于 provider_online 与侧栏红点）。
+ * 直接消费后端 guard.stats_health_view() 结果，不复制阈值判定。
+ * @param {any} pool
+ * @param {{hasStaleRisk?: boolean}} [opts]
+ */
+function colabStatsHealthMeta(pool, opts = {}) {
+  if (!pool?.is_owner || colabIsObserver(pool)) return null;
+  const hasTop = Object.prototype.hasOwnProperty.call(pool, "stats_health");
+  const sh = hasTop ? pool.stats_health : (pool.provider_info?.stats_health ?? pool.provider?.stats_health ?? null);
+  if (!sh || typeof sh !== "object") return null;
+  const status = typeof sh.status === "string" ? sh.status : "";
+  const issue = sh.issue === "usage" || sh.issue === "drive" ? sh.issue : null;
+  if (!issue || !["auth", "proxy", "failed", "stale"].includes(status)) return null;
+  if (status === "stale" && issue === "usage" && opts.hasStaleRisk) return null;
+  const isDrive = issue === "drive";
+  const sample = sh[issue] && typeof sh[issue] === "object" ? sh[issue] : null;
+  const other = sh[isDrive ? "usage" : "drive"];
+  const streak = typeof sample?.fail_streak === "number" && Number.isFinite(sample.fail_streak)
+    ? Math.max(0, Math.round(sample.fail_streak))
+    : 0;
+  const lastSuccessAt = typeof sample?.last_success_at === "number" && Number.isFinite(sample.last_success_at) && sample.last_success_at > 0
+    ? sample.last_success_at
+    : null;
+  const titleKey = status === "auth"
+    ? (isDrive ? "colab.stats_auth_drive_title" : "colab.stats_auth_usage_title")
+    : status === "proxy"
+      ? (isDrive ? "colab.stats_proxy_drive_title" : "colab.stats_proxy_usage_title")
+      : status === "failed"
+        ? (isDrive ? "colab.stats_fail_drive_title" : "colab.stats_fail_usage_title")
+        : (isDrive ? "colab.stats_stale_drive_title" : "colab.stats_stale_usage_title");
+  const badgeKey = status === "auth" ? "colab.stats_auth_badge"
+    : status === "proxy" ? "colab.stats_proxy_badge"
+      : status === "failed" ? "colab.stats_fail_badge"
+        : "colab.stats_stale_badge";
+  const msgKey = status === "auth"
+    ? (isDrive ? "colab.stats_auth_drive_msg" : "colab.stats_auth_usage_msg")
+    : status === "proxy" ? "colab.stats_proxy_msg"
+      : status === "failed" ? "colab.stats_fail_msg"
+        : "colab.stats_stale_msg";
+  /** @type {string[]} */
+  const extraParts = [];
+  if (streak > 0) extraParts.push(t("colab.stats_streak", {n: streak}));
+  if (lastSuccessAt != null) extraParts.push(t("colab.stats_last_ok", {ts: tsNear(lastSuccessAt)}));
+  else if (sample) extraParts.push(t("colab.stats_no_ok"));
+  if (other?.status === "ok") extraParts.push(t(isDrive ? "colab.stats_other_usage_ok" : "colab.stats_other_drive_ok"));
+  return {
+    kind: status,
+    issue,
+    level: /** @type {"warn"} */ ("warn"),
+    title: t(titleKey),
+    badge: t(badgeKey),
+    message: t(msgKey),
+    extra: extraParts.join(t("colab.sep_semi")),
+    streak,
+    lastSuccessAt,
+  };
+}
 /**
  * 读取 Colab 池当前有效并发上限唯一入口（严格消费后端 effective_cap，绝不在前端重算）。
  * @param {any} p
