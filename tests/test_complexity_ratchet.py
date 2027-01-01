@@ -114,7 +114,7 @@ class ComplexityTest(SmallTest):
         self.assertIn("无效", check(replace(ex, owner=""))[0])
 
     def test_existing_exemption_in_worktree(self):
-        ex = gate.Exemption("new", FILE, "f", gate.Metrics(16, 15, 1, 30), "待拆分", "维护组", date.today())
+        ex = gate.Exemption("new", FILE, "f", gate.Metrics(16, 15, 1, 30), "待拆分", "维护组", date.max)
         with tempfile.TemporaryDirectory() as tmp, patch.object(gate, "resolve_base", return_value="base"), \
                 patch.object(gate, "changed_sources", return_value={}) as changes:
             root = Path(tmp)
@@ -140,7 +140,7 @@ class ComplexityTest(SmallTest):
                 self.assertIn("已过期", gate.check(root)[0])
 
     def test_growth_exemption_without_delta_or_base(self):
-        ex = gate.Exemption("growth", FILE, "f", gate.Metrics(16, 15, 1, 30), "待拆分", "维护组", date.today())
+        ex = gate.Exemption("growth", FILE, "f", gate.Metrics(16, 15, 1, 30), "待拆分", "维护组", date.max)
         for previous in (None, {FILE: branches(15)}):
             with self.subTest(previous=previous), redirect_stdout(io.StringIO()):
                 self.assertEqual(gate.compare(previous, {FILE: branches(15)}, (ex,)), [])
@@ -164,7 +164,7 @@ class ComplexityTest(SmallTest):
                     patch.object(gate, "changed_sources", return_value={FILE: branches(16)}):
                 self.assertIn("[growth]", gate.check(root, "branch")[0])
                 resolve.assert_called_once_with(root, "branch")
-                ex = gate.Exemption("growth", FILE, "f", gate.Metrics(20, 19, 1, 38), "待提取分支", "维护组", date.today())
+                ex = gate.Exemption("growth", FILE, "f", gate.Metrics(20, 19, 1, 38), "待提取分支", "维护组", date.max)
                 with patch.object(gate, "EXEMPTIONS", (ex,)), redirect_stdout(io.StringIO()):
                     self.assertEqual(gate.check(root), [])
 
