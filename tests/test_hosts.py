@@ -60,11 +60,12 @@ class HostsCliTest(_HostsFixture, LargeTest):
         import io
         from labmon.__main__ import main
         fixtures.board(self, scopes=("admin",))                                       # 经看板接口（#162）：时刻在命令行这边解析，看板那边写清单
+        self.addCleanup(setattr, K, "time", K.time)
+        K.time = fixtures.Clock(fixed=dt.datetime(2027, 1, 1, 12).timestamp())
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(main(["host", "return", "g1", "--at", "今天 00:00"]), 0)
         self.assertIn("主机 g1 标为已归还", out.getvalue())
-        today = dt.date.today().strftime("%Y-%m-%d")
-        self.assertIn(f'returned = "{today} 00:00"', (self.d / "hosts.toml").read_text())
+        self.assertIn('returned = "2027-01-01 00:00"', (self.d / "hosts.toml").read_text())
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(main(["host", "return", "g2", "--at", "乱写"]), 3)                    # 认不出：不写进清单
         self.assertNotIn('returned = "乱写"', (self.d / "hosts.toml").read_text())

@@ -4575,29 +4575,62 @@ class ProjectReloadTest(SmallTest):
 
 
 class ParseUntilTest(SmallTest):
+    def setUp(self):
+        super().setUp()
+        from labmon import __main__ as cli
+        # 相对时长、月日解析和将来校验共用同一个冻结时钟。
+        self.clock = fixtures.Clock()
+        for module in (cli, K):
+            self.addCleanup(setattr, module, "time", module.time)
+            module.time = self.clock
+
     def test_past_month_day(self):
         import datetime as dt
         from labmon.__main__ import parse_until
-        now = dt.datetime.now()
-        long_ago = (now - dt.timedelta(days=200)).strftime("%m-%d")
-        self.assertEqual(dt.datetime.fromtimestamp(parse_until(long_ago)).year, now.year + 1)   # 过了半年以上的月日：算明年（12 月底写 01-05）
-        for past in ((now - dt.timedelta(days=3)).strftime("%m-%d"), f"{now.year - 1}-{long_ago}", (now - dt.timedelta(minutes=5)).strftime("%m-%d %H:%M")):
-            with self.assertRaises(SystemExit) as c:                                           # 近期已经过去的、写全年份的过去：拒绝，不悄悄变成明年
+        # 元旦没有更早的月日。去年 6 月 15 日去掉年份后，指的是今年 6 月。
+        for now, arg, expected in (
+            (dt.datetime(2027, 1, 1, 12), "06-15", dt.datetime(2027, 6, 15, 23, 59, 59)),
+            (dt.datetime(2027, 1, 1, 12), "01-01", dt.datetime(2027, 1, 1, 23, 59, 59)),
+            (dt.datetime(2027, 6, 15, 12), "06-17 18:00", dt.datetime(2027, 6, 17, 18)),
+            (dt.datetime(2027, 12, 31, 12), "06-14", dt.datetime(2028, 6, 14, 23, 59, 59)),
+            (dt.datetime(2027, 12, 31, 12), "01-02 18:00", dt.datetime(2028, 1, 2, 18)),
+        ):
+            with self.subTest(now=now, arg=arg):
+                self.clock.set(now.timestamp())
+                self.assertEqual(parse_until(arg), expected.timestamp())
+
+        self.clock.set(dt.datetime(2027, 6, 15, 12).timestamp())
+        for past in ("06-12", "2026-06-15", "06-15 11:55", "06-15 12:00"):
+            with self.subTest(past=past), self.assertRaisesRegex(SystemExit, "已经过去"):
                 parse_until(past)
-            self.assertIn("已经过去", str(c.exception))
-        soon = (now + dt.timedelta(days=2)).strftime("%m-%d")
-        self.assertEqual(dt.datetime.fromtimestamp(parse_until(soon + " 18:00")).strftime("%m-%d %H:%M"), soon + " 18:00")
+
+    def test_leap_day(self):
+        import datetime as dt
+        from labmon.__main__ import parse_until
+        leap_end = dt.datetime(2028, 2, 29, 23, 59, 59).timestamp()
+        self.clock.set(dt.datetime(2027, 12, 31, 12).timestamp())
+        with self.assertRaisesRegex(SystemExit, "看不懂"):
+            parse_until("02-29")
+        self.assertEqual(parse_until("2028-02-29"), leap_end)
+        self.clock.set(dt.datetime(2028, 2, 28, 12).timestamp())
+        self.assertEqual(parse_until("02-29"), leap_end)
+        self.assertEqual(parse_until("明天 18:37"), dt.datetime(2028, 2, 29, 18, 37).timestamp())
+        self.clock.set(dt.datetime(2028, 12, 31, 12).timestamp())
+        # 顺延到 2029 年时没有 2 月 29 日。
+        with self.assertRaisesRegex(SystemExit, "看不懂"):
+            parse_until("02-29")
 
     def test_minutes_and_relative_days(self):
         """精确到分（Issue #9）：+30m、明天 HH:MM、只写 HH:MM；只写日期的仍取当天结束。"""
         import datetime as dt
         from labmon.__main__ import parse_until
-        t0 = time.time()
-        self.assertAlmostEqual(parse_until("+30m"), t0 + 1800, delta=5)
-        self.assertAlmostEqual(parse_until("+1.5h"), t0 + 5400, delta=5)
-        tom = dt.date.today() + dt.timedelta(days=1)
-        self.assertEqual(parse_until("明天 18:37"), dt.datetime.combine(tom, dt.time(18, 37)).timestamp())
-        self.assertEqual(parse_until(tom.strftime("%m-%d")), dt.datetime.combine(tom, dt.time(23, 59, 59)).timestamp())
+        t0 = dt.datetime(2027, 12, 31, 12).timestamp()
+        self.clock.set(t0)
+        self.assertEqual(parse_until("+30m"), t0 + 1800)
+        self.assertEqual(parse_until("+1.5h"), t0 + 5400)
+        self.assertEqual(parse_until("18:37"), dt.datetime(2027, 12, 31, 18, 37).timestamp())
+        self.assertEqual(parse_until("明天 18:37"), dt.datetime(2028, 1, 1, 18, 37).timestamp())
+        self.assertEqual(parse_until("01-01"), dt.datetime(2028, 1, 1, 23, 59, 59).timestamp())
         with self.assertRaises(SystemExit) as c:
             parse_until("今天 00:00")                                                         # 今天已经过去的时刻
         self.assertIn("到期时间", str(c.exception))
