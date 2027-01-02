@@ -1779,6 +1779,8 @@ class ColabHostDaemon:
         clean_ack = dict(ack)
         clean_ack.pop("_done_at", None)
         op = clean_ack.get("op")
+        if op == "launch_worker" and not clean_ack.get("ok"):
+            clean_ack.update(CC.probe_fields(clean_ack))
         if not clean_ack.get("ok") and op in ("new", "stop", "launch_worker", "sessions"):
             kind = str(clean_ack.get("error_kind") or "other")
             cmd_name = str(op) if op in ("new", "stop", "sessions") else ""
@@ -2345,7 +2347,8 @@ class ColabHostDaemon:
             if not acquired:
                 return None
             if not self._is_owned_locally(name, payload, cold=True):
-                return dict(op_id=op_id, op="launch_worker", ok=False, error_kind="forbidden", session_name=name)
+                return dict(op_id=op_id, op="launch_worker", ok=False, error_kind="forbidden", session_name=name,
+                            probe_stage="ownership", probe_cause="identity_conflict", exec_state="not_sent")
             local = self.state.managed_sessions().get(name, {})
             if payload.get("guard_version") or local.get("adopted") or payload.get("adopted") or payload.get("endpoint"):
                 sessions, err, _ = list_colab_sessions(self.runner, self.colab_bin, colab_config=self.colab_config,
@@ -2502,7 +2505,7 @@ class ColabHostDaemon:
             return {"op_id": op_id, "op": "launch_worker", "ok": False, "session_name": sname, "host_id": hid,
                     "instance_id": iid, "status": "probe_error", "retryable": exc.before_exec,
                     "env_removed": exc.env_removed and not exc.before_exec,
-                    "probe_wait_s": _probe_wait(exc, self.clock()),
+                    **exc.diagnostics("execute"), "probe_wait_s": _probe_wait(exc, self.clock()),
                     "error": CC.failure_summary(str(exc), "probe_error"), "error_kind": "probe_error"}
         if payload.get("guard_version") and not (started.get("guard_version") == 1 and started.get("guard_pid")):
             started["error"] = "远端看门狗未就绪"
@@ -2510,6 +2513,7 @@ class ColabHostDaemon:
             detail = str(started["error"])
             kind = CC.classify_error(detail, command="exec")
             return {"op_id": op_id, "op": "launch_worker", "ok": False, "session_name": sname, "host_id": hid, "instance_id": iid,
+                    "probe_stage": "execute", "probe_cause": "execution_error", "exec_state": "reply_received",
                     "error": CC.failure_summary(detail, kind), "error_kind": kind}
         valid_pid = _valid_remote_pid(started.get("pid"))
         pid = valid_pid or 0
@@ -3019,7 +3023,8 @@ class ColabHostDaemon:
                     and self._verify_reclaimed_via_sessions(payload["session_name"], payload.get("endpoint"))):
                 ack.update(error_kind="reclaimed", error="会话已回收或不存在")
             else:
-                ack.update(status="probe_error", error_kind="probe_error", error="缺少启动记录")
+                ack.update(status="probe_error", error_kind="probe_error", error="缺少启动记录",
+                           probe_stage="ownership", probe_cause="missing_record", exec_state="not_sent")
             self._deliver_ack(oid, ack, record_completed=False)
             return ack
         return self._exec_launch_worker(oid, payload)
@@ -3104,7 +3109,8 @@ class ColabHostDaemon:
             if ack is None:
                 # 复核未到期或启动前身份未核准，等待重投，不写完成回执。
                 return dict(_launch_identity(op_id, payload), ok=False, status="probe_error",
-                            error_kind="probe_error", error="启动前未能复核会话身份")
+                            error_kind="probe_error", error="启动前未能复核会话身份",
+                            probe_stage="sessions", probe_cause="unverified", exec_state="not_sent")
             if ack.get("reconciled"):
                 return ack
             ack.update(_launch_identity(op_id, payload))
@@ -3346,18 +3352,18 @@ class ColabHostDaemon:
                 not local and not rec.get("guard_version") and not rec.get("adopted")
                 and rec.get("pool_id", self.pool_id) == self.pool_id
                 and CLP.is_managed_session_name(name, owner=CLP.colab_pool_owner(self.pool_id)))):
-            return None, None, {}
+            raise CR.ProbeError("托管实例身份不符", "stop_endpoint")
         if rec.get("guard_version") or rec.get("adopted"):
             if sessions is None:
                 sessions, err, _ = list_colab_sessions(self.runner, self.colab_bin, colab_config=self.colab_config,
                                                        colab_auth=self.colab_auth, wait=self.sleep)
                 if err or _has_ambiguous_sessions(sessions):
-                    return None, None, {}
+                    raise CR.ProbeError("会话清单待复核", "unverified")
             cards = self._session_cards()
             cards.setdefault(name, rec)
             remote = (session_index(sessions, cards) or {}).get(name, {})
             if not rec.get("endpoint") or remote.get("endpoint") != rec["endpoint"]:
-                return None, None, {}
+                raise CR.ProbeError("托管实例身份不符", "stop_endpoint")
             if remote.get("name") == "?":
                 self._remember_endpoint(name, rec["endpoint"], cards)
         pid, stamp = _inflight_remote_proc(local, rec, rec.get("instance_id"))
@@ -3401,7 +3407,8 @@ class ColabHostDaemon:
             return None
         if self._verify_reclaimed_via_sessions(name, endpoint, sessions=sessions):
             return dict(base, ok=False, error_kind="reclaimed", error="会话已回收或不存在"), True, False
-        return dict(base, ok=False, status="probe_error", error_kind="probe_error", error="会话身份待复核"), False, True
+        return dict(base, ok=False, status="probe_error", error_kind="probe_error", error="会话身份待复核",
+                    probe_stage="ownership", probe_cause="identity_conflict", exec_state="not_sent"), False, True
 
     def _probe_inflight_launch_worker(self, op_id: str, rec: Mapping[str, Any], *, sessions=None) -> tuple[dict[str, Any], bool, bool]:
         """对已在本地 inflight_ops 中的 launch_worker 重投执行只读 launch_check 探测，绝不盲目二次启动，也绝不拿 PID 1 冒充 Agent 存活（P1-Q04/Codex R2-P2）。"""
@@ -3412,19 +3419,23 @@ class ColabHostDaemon:
         base = dict(_launch_identity(op_id, rec), reconciled=True, launch_probe_seq=rec.get("launch_probe_seq", 0) + 1)
 
         def uncertain(reason):
-            return dict(base, ok=False, status="probe_error", error_kind="probe_error",
-                        probe_wait_s=_probe_wait(reason, self.clock()), error=CC.failure_summary(reason, "probe_error")), False, True
+            fields = (reason.diagnostics(stage) if isinstance(reason, CR.ProbeError) else
+                      dict(probe_stage=stage, probe_cause="invalid_reply", exec_state="reply_received"))
+            return dict(base, ok=False, status="probe_error", error_kind="probe_error", **fields,
+                        probe_wait_s=_probe_wait(reason, self.clock()), error=CC.failure_summary(str(reason), "probe_error")), False, True
 
         if sessions is not None and (result := self._launch_session_result(base, rec, sessions)):
             return result
         lost = dict(base, ok=False, error_kind="lost", error="远端未发现启动进程", retryable=True)
         try:
+            stage = "guard_status"
             valid_pid, eff_st, recovered = self._recover_launch(op_id, sname, loc, rec, sessions=sessions)
             if recovered.get("guard_missing"):
                 return dict(lost, **recovered), True, False
             if valid_pid is None:
                 return uncertain("在途启动缺少有效 remote_pid")
             default_log = f"{LE.LAUNCH_DIR}/{hid or sname}-{iid}.log" if iid else f"{LE.LAUNCH_DIR}/{hid or sname}.log"
+            stage = "launch_check"
             chk = CR.exec_remote(
                 _session_runner(self, sname, rec), self.colab_bin, "launch_check",
                 {"pid": valid_pid, "starttime": eff_st, "log": str(rec.get("log") or default_log)},
@@ -3434,7 +3445,7 @@ class ColabHostDaemon:
             if exc.kind == "reclaimed" and self._verify_reclaimed_via_sessions(
                     sname, rec.get("endpoint") or loc.get("endpoint")):
                 return dict(base, ok=False, error_kind="reclaimed", error=CC.failure_summary(str(exc), exc.kind)), True, False
-            return uncertain(str(exc))
+            return uncertain(exc)
         if chk.get("error"):
             return uncertain("远端进程探测失败")
         if chk.get("alive") is True or chk.get("online") is True:

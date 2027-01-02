@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, cast
 
 from ..i18n import notice
+from .. import colab_cli as CC
 from .. import lease as LS
 from .. import projects as PJ
 from .. import store as DB
@@ -290,6 +291,8 @@ def _cold_launch_allowed(conn, pid, grab, card, provider, now):
 
 
 def _begin_cold_launch(card, sname):
+    for field in (*CC.probe_fields({}), "launch_lost_count", "probe_error_count", "last_probe_error", "last_probe_error_at"):
+        card.pop(field, None)
     for key in list(card):
         if key.startswith("launch_probe_") or key in ("launch_claimed", "launch_retry", "launch_control_gen", "launch_unverified"):
             card.pop(key)

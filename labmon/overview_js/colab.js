@@ -540,6 +540,119 @@ function colabGuardReasonText(reason) {
     : "";
 }
 
+const COLAB_PROBE_STAGE_KEY = {
+  sessions: "colab.rack_probe_stage_sessions",
+  ownership: "colab.rack_probe_stage_ownership",
+  upload_env: "colab.rack_probe_stage_upload_env",
+  kernel_budget: "colab.rack_probe_stage_kernel_budget",
+  kernel_create: "colab.rack_probe_stage_kernel_create",
+  kernel_attach: "colab.rack_probe_stage_kernel_attach",
+  ws_connect: "colab.rack_probe_stage_ws_connect",
+  execute: "colab.rack_probe_stage_execute",
+  guard_status: "colab.rack_probe_stage_guard_status",
+  launch_check: "colab.rack_probe_stage_launch_check",
+  parse_reply: "colab.rack_probe_stage_parse_reply",
+};
+
+const COLAB_PROBE_CAUSE_KEY = {
+  create_limit_60s: "colab.rack_probe_cause_create_limit_60s",
+  create_limit_600s: "colab.rack_probe_cause_create_limit_600s",
+  cooldown: "colab.rack_probe_cause_cooldown",
+  busy: "colab.rack_probe_cause_busy",
+  create_unknown: "colab.rack_probe_cause_create_unknown",
+  delete_pending: "colab.rack_probe_cause_delete_pending",
+  corrupt: "colab.rack_probe_cause_corrupt",
+  transient: "colab.rack_probe_cause_transient",
+  stale: "colab.rack_probe_cause_stale",
+  endpoint: "colab.rack_probe_cause_endpoint",
+  kernel_blocked: "colab.rack_probe_cause_kernel_blocked",
+  timeout: "colab.rack_probe_cause_timeout",
+  connection_failed: "colab.rack_probe_cause_connection_failed",
+  execution_error: "colab.rack_probe_cause_execution_error",
+  identity_conflict: "colab.rack_probe_cause_identity_conflict",
+  invalid_reply: "colab.rack_probe_cause_invalid_reply",
+  missing_record: "colab.rack_probe_cause_missing_record",
+  unverified: "colab.rack_probe_cause_unverified",
+  auth: "colab.rack_probe_cause_auth",
+  proxy: "colab.rack_probe_cause_proxy",
+  offline: "colab.rack_probe_cause_offline",
+  limited: "colab.rack_probe_cause_limited",
+  reclaimed: "colab.rack_probe_cause_reclaimed",
+  other: "colab.rack_probe_cause_other",
+};
+
+const COLAB_PROBE_EXEC_KEY = {
+  not_sent: "colab.rack_probe_exec_not_sent",
+  submitted_unknown: "colab.rack_probe_exec_submitted_unknown",
+  reply_received: "colab.rack_probe_exec_reply_received",
+};
+
+/**
+ * 格式化池主冷启动诊断字段；未知枚举安全忽略，不将 not_sent 解释为可重试。
+ * @param {any} map
+ * @param {unknown} val
+ * @returns {string}
+ */
+function colabProbeLabel(map, val) {
+  return typeof val === "string" && Object.prototype.hasOwnProperty.call(map, val) ? t(map[val]) : "";
+}
+
+/**
+ * 构建冷启动隔离条的脱敏摘要与悬停明细（仅池主调用）。
+ * @param {any} wc
+ * @param {number} now
+ * @returns {{parts: string[], tip: string}}
+ */
+function colabLaunchHoldDiag(wc, now) {
+  const parts = [t(wc.launch_hold_billing === true ? "colab.rack_launch_hold_billing" : "colab.rack_launch_hold_unknown")];
+  if (typeof wc.launch_probe_hold_at === "number" && Number.isFinite(wc.launch_probe_hold_at)) {
+    parts.push(dur(Math.max(0, Math.round(now - wc.launch_probe_hold_at))));
+  }
+  const hasSplit = (typeof wc.launch_lost_count === "number" && wc.launch_lost_count > 0)
+    || (typeof wc.probe_error_count === "number" && wc.probe_error_count > 0);
+  if (typeof wc.launch_probe_count === "number" && wc.launch_probe_count > 0) {
+    parts.push(t("colab.rack_launch_probe_cnt", {n: wc.launch_probe_count}));
+  }
+  if (hasSplit && typeof wc.probe_error_count === "number" && wc.probe_error_count > 0) {
+    parts.push(t("colab.rack_launch_err_cnt", {n: wc.probe_error_count}));
+  }
+  if (typeof wc.launch_lost_count === "number" && wc.launch_lost_count > 0) {
+    parts.push(t("colab.rack_launch_lost_cnt", {n: wc.launch_lost_count}));
+  }
+  const causeText = colabProbeLabel(COLAB_PROBE_CAUSE_KEY, wc.probe_cause);
+  if (causeText) {
+    const winTag = wc.probe_cause === "create_limit_60s" && typeof wc.create_count_60s === "number"
+      ? `（${wc.create_count_60s}/2）`
+      : (wc.probe_cause === "create_limit_600s" && typeof wc.create_count_600s === "number" ? `（${wc.create_count_600s}/4）` : "");
+    parts.push(`${causeText}${winTag}`);
+  } else if (wc.launch_probe_code) {
+    parts.push(String(wc.launch_probe_code));
+  }
+  if (typeof wc.launch_probe_next_at === "number" && wc.launch_probe_next_at > now) {
+    parts.push(t("colab.rack_launch_probe_next", {rem: dur(Math.ceil(wc.launch_probe_next_at - now))}));
+  }
+  const tipLines = [];
+  const firstCause = colabProbeLabel(COLAB_PROBE_CAUSE_KEY, wc.launch_probe_first_cause);
+  const firstStage = colabProbeLabel(COLAB_PROBE_STAGE_KEY, wc.launch_probe_first_stage);
+  const firstLabel = [firstStage, firstCause].filter(Boolean).join(" / ") || (wc.launch_probe_first_error_code ? String(wc.launch_probe_first_error_code) : "");
+  if (firstLabel) {
+    tipLines.push(t("colab.rack_launch_first_err", {
+      code: firstLabel,
+      at: typeof wc.launch_probe_first_error_at === "number" ? ts(wc.launch_probe_first_error_at) : "-",
+    }));
+  }
+  const lastStage = colabProbeLabel(COLAB_PROBE_STAGE_KEY, wc.probe_stage);
+  const lastExec = colabProbeLabel(COLAB_PROBE_EXEC_KEY, wc.exec_state);
+  const lastDetail = [lastStage, causeText, lastExec].filter(Boolean).join(" / ");
+  if (lastDetail) tipLines.push(t("colab.rack_launch_last_diag", {detail: lastDetail}));
+  const cntParts = [];
+  if (typeof wc.create_count_60s === "number") cntParts.push(`60s: ${wc.create_count_60s}/2`);
+  if (typeof wc.create_count_600s === "number") cntParts.push(`600s: ${wc.create_count_600s}/4`);
+  if (cntParts.length) tipLines.push(t("colab.rack_launch_create_cnt", {detail: cntParts.join(" · ")}));
+  tipLines.push(t("colab.rack_launch_hold_tip"));
+  return {parts, tip: tipLines.join("\n")};
+}
+
 
 /**
  * 唯一供给风险与结果抢救横幅渲染（主卡与抢卡抽屉共用；自动恢复型供给冻结绝不展示人工解冻按钮）。
@@ -3141,27 +3254,8 @@ function colabRacksSec(p, liveEntries, now) {
         guardParts.push(`<span class="colab-guard-item is-warn">${esc(t("colab.rack_resetting_tip"))}</span>`);
       }
       if (p.is_owner && wc && Object.prototype.hasOwnProperty.call(wc, "launch_hold_billing")) {
-        const lParts = [t(wc.launch_hold_billing === true ? "colab.rack_launch_hold_billing" : "colab.rack_launch_hold_unknown")];
-        if (typeof wc.launch_probe_hold_at === "number" && Number.isFinite(wc.launch_probe_hold_at)) {
-          lParts.push(dur(Math.max(0, Math.round(now - wc.launch_probe_hold_at))));
-        }
-        if (typeof wc.launch_probe_count === "number" && wc.launch_probe_count > 0) {
-          lParts.push(t("colab.rack_launch_probe_cnt", {n: wc.launch_probe_count}));
-        }
-        if (wc.launch_probe_code) lParts.push(String(wc.launch_probe_code));
-        if (typeof wc.launch_probe_next_at === "number" && wc.launch_probe_next_at > now) {
-          lParts.push(t("colab.rack_launch_probe_next", {rem: dur(Math.ceil(wc.launch_probe_next_at - now))}));
-        }
-        const lTip = [
-          wc.launch_probe_first_error_code
-            ? t("colab.rack_launch_first_err", {
-                code: wc.launch_probe_first_error_code,
-                at: typeof wc.launch_probe_first_error_at === "number" ? ts(wc.launch_probe_first_error_at) : "-",
-              })
-            : "",
-          t("colab.rack_launch_hold_tip"),
-        ].filter(Boolean).join("\n");
-        guardParts.push(`<span class="colab-guard-item ${wc.launch_hold_billing === true ? "is-bad" : "is-warn"}" ${tip(lTip)}>${esc(lParts.join(" · "))}</span>`);
+        const diag = colabLaunchHoldDiag(wc, now);
+        guardParts.push(`<span class="colab-guard-item ${wc.launch_hold_billing === true ? "is-bad" : "is-warn"}" ${tip(diag.tip)}>${esc(diag.parts.join(" · "))}</span>`);
       }
       if (isRecCancel && !isDriveExpired && !isRescuing) {
         const ready = rec.phase === "cancel_verified" && !rec.blocked_by;

@@ -30,7 +30,9 @@ class Blocked(RuntimeError):
     """仅传固定分类与下次允许时间，禁止附带上游异常。"""
 
     def __init__(self, reason, retry_at: float = 0):
+        self.counts = None
         self.reason = reason
+        self.probe_cause = reason
         self.next_retry_at = math.ceil(retry_at)
         super().__init__(f"控制内核 {reason} next_retry_at={self.next_retry_at}")
 
@@ -179,14 +181,23 @@ class Ledger:
         self.record = record
         return record
 
+    def create_counts(self, now):
+        return {f"create_count_{window}s": sum(t > now - window for t in self.record.attempts)
+                for window in (60, 600)}
+
     def budget(self):
         r = self.record
         now = util.now()
         attempts = sorted(t for t in r.attempts if t > now - 600)
-        after = max(r.create_after, attempts[-2] + 60 if len(attempts) >= 2 else 0,
-                    attempts[-4] + 600 if len(attempts) >= 4 else 0)
+        limits = {"cooldown": r.create_after,
+                  "create_limit_60s": attempts[-2] + 60 if len(attempts) >= 2 else 0,
+                  "create_limit_600s": attempts[-4] + 600 if len(attempts) >= 4 else 0}
+        cause, after = max(limits.items(), key=lambda item: item[1])
         if after > now:
-            raise Blocked("cooldown", after)
+            blocked = Blocked("cooldown", after)
+            blocked.probe_cause = cause
+            blocked.counts = self.create_counts(now)
+            raise blocked
         return attempts + [now]
 
     def intent(self):

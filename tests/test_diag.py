@@ -209,6 +209,27 @@ class DiagnosticTest(MediumTest):
         self.assertTrue(legacy.exists() and events.exists())
         self.assertFalse(store.db_path().exists())
 
+    def test_launch_details_only_for_pool_owner(self):
+        card = dict(host_id="node-bad", instance_id="vm-x", state="launching", launch_op_id="op-x",
+                    probe_stage="kernel_budget", probe_cause="create_limit_600s", exec_state="not_sent",
+                    create_count_60s=True, create_count_600s=4, launch_probe_count=4,
+                    launch_probe_first_stage="SECRET", launch_lost_count=1, probe_error_count=3)
+        with store.colab_write_tx() as conn:
+            pid = pools._ensure_pool_row_in_tx(conn, "user-x", t=self.now)
+            data = json.dumps(dict(grab=dict(warm_cards={"session-x": card})))
+            conn.execute("UPDATE colab_pools SET provider_state=? WHERE pool_id=?", (data, pid))
+        for viewer in (None, "user-y", "user-x"):
+            host = diag.host_diag("node-bad", viewer=viewer)
+            system = diag.system_diag("colab", only_abnormal=False, viewer=viewer)
+            for item in (host["instance"], system["colab"]["items"][0]["instances"]["items"][0]):
+                if viewer != "user-x":
+                    self.assertFalse(set(pools.launch_diagnostics({})).intersection(item))
+                    continue
+                self.assertEqual(item["probe_cause"], "create_limit_600s")
+                self.assertIsNone(item["create_count_60s"])
+                self.assertIsNone(item["launch_probe_first_stage"])
+                self.assertEqual((item["launch_probe_count"], item["probe_error_count"], item["launch_lost_count"]), (4, 3, 1))
+
     def test_pool_receipts_and_redaction(self):
         fixtures.make_token("user-x")
         card = dict(host_id="node-bad", instance_id="vm-x", state="launching", launch_op_id="op-x",

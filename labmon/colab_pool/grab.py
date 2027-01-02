@@ -1634,15 +1634,29 @@ def _launch_evidence(body):
     return kind if kind in ("lost", "reclaimed", "probe_error") else "launch_failed"
 
 
-def _launch_error_detail(card, body, code, out):
+def _launch_error_detail(body, code, out):
     detail = str(body.get("error") or body.get("detail") or "").strip()
     if code == "reclaimed":
         # 同端点仍在，不能把回收缓存当作消失证明。
         out["status"] = "probe_error"
         return dict(body, error_kind="probe_error", retryable=False), "probe_error"
-    if body.get("reconciled") and code == "probe_error":
-        detail = card.get("last_probe_error") or detail
-    return body, detail or body.get("error_kind") or code
+    kind = "probe_error" if code == "before_exec" else code
+    if not detail:
+        return body, kind
+    return body, CC.failure_summary(detail, "" if code == "launch_failed" else kind)
+
+
+def _record_launch_failure(card, body, code, detail, now):
+    fields = CC.probe_fields(body)
+    if "launch_probe_first_error_at" not in card:
+        card.update(launch_probe_first_stage=fields["probe_stage"], launch_probe_first_cause=fields["probe_cause"])
+    card.setdefault("launch_probe_first_error_at", now)
+    card.setdefault("launch_probe_first_error_code", code)
+    if code == "lost":
+        card["launch_lost_count"] = card.get("launch_lost_count", 0) + 1
+        return
+    card.update(fields)
+    _record_probe_error(card, detail, now)
 
 
 def _retry_launch(card, body, code, now, out, proved):
@@ -1657,10 +1671,8 @@ def _retry_launch(card, body, code, now, out, proved):
 
 def _launch_failure(card, body, code, now, out, proved):
     """启动截止只撤回执行权限。隔离后仍接收原进程的只读证据。"""
-    body, detail = _launch_error_detail(card, body, code, out)
-    card.setdefault("launch_probe_first_error_at", now)
-    card.setdefault("launch_probe_first_error_code", code)
-    _record_probe_error(card, detail, now)
+    body, detail = _launch_error_detail(body, code, out)
+    _record_launch_failure(card, body, code, detail, now)
     deadline = card.get("launch_deadline") or 0
     action = launch_action(body)
     if (action == "launch_retry" and body.get("can_retry_launch") and card["state"] == "launching"
@@ -1688,6 +1700,8 @@ def _apply_launch_evidence(conn, pid, grab, card, body, now, out, proved):
     code, seq = out["launch_probe_code"], out["launch_probe_seq"]
     card.setdefault("launch_retry", out["launch_retry"])
     card.setdefault("launch_probe_since", now)
+    card.setdefault("launch_lost_count", 0)
+    card.setdefault("probe_error_count", 0)
     card.update(launch_probe_at=now, launch_probe_seq=seq, launch_probe_code=code,
                 launch_probe_count=card.get("launch_probe_count", 0) + 1)
     card.pop("launch_probe_next_at", None)

@@ -134,6 +134,46 @@ class RuntimeTest(SmallTest):
         self.assertEqual((len(r.attempts), r.create_failures, r.create_after), (3, 0, 0))
         self.assertEqual(self.events, [("POST", ""), ("GET", "status"), ("POST", ""), ("DELETE", "owned"), ("POST", "")])
 
+    def test_budget_diagnostics_reach_relay_without_changing_retry(self):
+        def blocked(cause, short, long, retry_at):
+            with self.assertRaises(L.Blocked) as caught:
+                self.execute(False)
+            data = json.dumps([K._error(caught.exception), self.rt.probe])
+            with self.assertRaises(relay.ProbeError) as failure:
+                relay._exec_result(*CC._reply(data, "exec"), {})
+            exc = failure.exception
+            self.assertFalse(exc.before_exec)
+            self.assertEqual((exc.kind, exc.next_retry_at), ("kernel_blocked", retry_at))
+            self.assertEqual(exc.diagnostics("execute"), dict(probe_stage="kernel_budget", probe_cause=cause,
+                             exec_state="not_sent", create_count_60s=short, create_count_600s=long))
+            summary = CC.failure_summary(str(exc), "probe_error")
+            self.assertEqual(CC.failure_summary(summary, "probe_error"), "控制内核阻断")
+
+        for _ in range(2):
+            self.execute(False)
+        blocked("create_limit_60s", 2, 2, 1060)
+        self.clock.advance(60)
+        for _ in range(2):
+            self.execute(False)
+        blocked("create_limit_600s", 2, 4, 1600)
+        self.clock.advance(600)
+        self.replies["POST"] = response(429)
+        with self.assertRaises(L.Blocked):
+            self.execute(False)
+        blocked("cooldown", 1, 1, math.ceil(self.record().create_after))
+
+    def test_probe_fields_closed_and_legacy(self):
+        secret = "stderr SECRET https://endpoint.invalid/token"
+        bad = dict(probe_stage=[secret], probe_cause=secret, exec_state=123, create_count_60s=True,
+                   create_count_600s=5, stderr=secret)
+        self.assertEqual(CC.probe_fields(bad), dict.fromkeys(set(bad) - {"stderr"}))
+        for value in (-1, 5, "1", 1.0, {}, None):
+            self.assertIsNone(CC.probe_fields(dict(create_count_60s=value))["create_count_60s"])
+        self.assertEqual(CC.probe_fields({}), CC.probe_fields(bad))
+        with self.assertRaises(relay.ProbeError) as caught:
+            relay._exec_result(*CC._reply(json.dumps([secret, bad]), "exec"), {})
+        self.assertNotIn("SECRET", str(caught.exception) + str(caught.exception.diagnostics("execute")))
+
     def test_unknown_quota_blocks_even_health_probe_until_window_opens(self):
         for _ in range(3):
             self.execute(False)
@@ -242,6 +282,28 @@ class RuntimeTest(SmallTest):
             with self.assertRaises(TimeoutError), L.locked(self.key) as book:
                 rt.create_once(book)
             self.assertEqual(self.record().generation, 0)
+
+    def test_execute_state_and_parse_failure(self):
+        client, probe = Mock(), {}
+        client.execute.side_effect = TimeoutError("SECRET")
+        with self.assertRaises(TimeoutError):
+            R.execute_request(client, "pass", 5, time.monotonic()+10, probe=probe)
+        self.assertEqual(probe, {"exec_state": "submitted_unknown"})
+        client.execute.side_effect = None
+        client.execute.return_value = "new"
+        client.get_iopub_msg.return_value = dict(parent_header=dict(msg_id="new"), header=dict(msg_type="status"),
+                                                content=dict(execution_state="idle"))
+        client.get_shell_msg.return_value = dict(parent_header=dict(msg_id="new"), header=dict(msg_type="execute_reply"),
+                                                content=dict(status="error"))
+        with self.assertRaises(RuntimeError):
+            R.execute_request(client, "pass", 5, time.monotonic()+10, probe=probe)
+        self.assertEqual(probe, {"exec_state": "reply_received"})
+        with self.assertRaises(relay.ProbeError) as failure:
+            relay._exec_result(0, "SECRET", "stderr SECRET", {})
+        fields = failure.exception.diagnostics("execute")
+        self.assertEqual((fields["probe_stage"], fields["probe_cause"], fields["exec_state"]),
+                         ("parse_reply", "invalid_reply", "reply_received"))
+        self.assertNotIn("SECRET", str(failure.exception))
 
     def test_late_messages_and_markers(self):
         def msg(mid, kind, **content):

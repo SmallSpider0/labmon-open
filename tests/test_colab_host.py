@@ -4104,6 +4104,74 @@ class UnnamedSessionsTest(MediumTest):
         self.assertEqual(self._launch_card()["state"], "reconcile_hold")
         self.assertTrue(host.state.get_inflight(oid))
 
+    def test_launch_diagnostics_owner_first_latest_and_lost(self):
+        from tests.fixtures import join_colab_pool
+        from labmon.colab_pool import pools
+        cmd = self._cold_launch()
+        first = dict(probe_stage="kernel_budget", probe_cause="create_limit_60s", exec_state="not_sent",
+                     create_count_60s=2, create_count_600s=2)
+        latest = dict(first, probe_cause="create_limit_600s", create_count_600s=4)
+        def blocked(fields):
+            payload = json.dumps(["控制内核 cooldown next_retry_at=0", dict(fields, stderr="SECRET")])
+            with self.assertRaises(CR.ProbeError) as caught:
+                CR._exec_result(*CC._reply(payload, "exec"), {})
+            return caught.exception
+
+        secret = "stderr https://endpoint.invalid/SECRET " + cmd["payload"]["agent_token"]
+        missing = dict(guard_missing=True, instance_id=cmd["payload"]["instance_id"], vm_launch_op_id=cmd["op_id"])
+        faults = [blocked(first), CR.ProbeError(secret, "timeout"), blocked(latest), missing]
+        with mock.patch.object(CR, "exec_remote", side_effect=faults), mock.patch.object(CH, "_host_log") as log:
+            acks = [self.daemon.handle_command(cmd)]
+            self.assertEqual(CC.probe_fields(acks[0]), first)
+            for delay in (5, 15, 30):
+                acks.append(self.daemon.handle_command(self._poll_launch(delay)))
+            self.assertEqual(acks[-1]["error_kind"], "lost")
+            self.assertEqual(acks[1]["probe_stage"], "guard_status")
+            self.assertEqual(CC.probe_fields(acks[2]), latest)
+            self.assertFalse(acks[0]["retryable"])
+        join_colab_pool(self.pid, "bob", who=self.owner, t=self.now)
+        def views(who):
+            overview = next(p for p in CLP.overview_pools_for_user(who, snap={"generated": self.now})
+                            if p["pool_id"] == self.pid)
+            return CLP.get_pool_host_view(self.pid, who=who, t=self.now), overview
+
+        for view in views(self.owner):
+            card = view["warm_cards"][0]
+            self.assertEqual(CC.probe_fields(card), latest)
+            self.assertEqual((card["launch_probe_first_stage"], card["launch_probe_first_cause"]),
+                             ("kernel_budget", "create_limit_60s"))
+            self.assertEqual((card["probe_error_count"], card["launch_lost_count"], card["launch_probe_count"]), (3, 1, 4))
+            self.assertEqual(card["launch_probe_code"], "lost")
+            for marker in ("SECRET", "endpoint.invalid", cmd["payload"]["agent_token"]):
+                self.assertNotIn(marker, str(log.call_args_list) + str(acks) + str(card))
+        member = json.dumps(views(_ident("bob")))
+        for field in (*pools.launch_diagnostics({}), "last_probe_error", "launch_probe_first_error_code"):
+            self.assertNotIn(field, member)
+
+    def test_legacy_and_untrusted_launch_ack(self):
+        cmd = self._cold_launch()
+        self._launch_reply(cmd, "probe_error")
+        self.assertTrue(all(v is None for v in CC.probe_fields(self._launch_card()).values()))
+        secret = "SECRET https://endpoint.invalid stderr"
+        self._launch_reply(cmd, "probe_error", launch_probe_seq=1, reconciled=True, error=secret,
+                           probe_stage=secret, probe_cause=[secret], exec_state=False,
+                           create_count_60s=-1, create_count_600s=999)
+        card = self._launch_card()
+        self.assertNotIn("SECRET", str(card))
+        self.assertTrue(all(card[k] is None for k in CC.probe_fields({})))
+
+    def test_register_twice_waits_for_first_sync(self):
+        with mock.patch.object(EP, "log_events") as log:
+            cmd = self._cold_launch()
+            with mock.patch.object(CR, "exec_remote", side_effect=CR.ProbeError("上传失败", before_exec=True)):
+                self.daemon.handle_command(cmd)
+            retry = self._poll_launch()
+        self.assertEqual(retry["op_id"], cmd["op_id"])
+        events = [e for call in log.call_args_list for e in call.args[0] if e["kind"] == "host_up"]
+        self.assertEqual([e["msg"] for e in events], ["已登记临时 Agent，等待远端首次同步"] * 2)
+        self.assertEqual(self._launch_card()["state"], "launching")
+        self.assertFalse(EP.load_json(EP._file(cmd["payload"]["host_id"]), {}).get("synced_once"))
+
     def test_launch_probe_respects_kernel_cooldown_and_pending_ack(self):
         cmd = self._cold_launch()
         host = self.daemon

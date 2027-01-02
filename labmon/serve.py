@@ -3271,13 +3271,13 @@ class Handler(BaseHTTPRequestHandler):
             redact = q.get("redact") in ("1", "true")
             limit = int(q.get("limit", "10" if projection else "20"))
             if "/host/" in path:
-                out = diag.host_diag(unquote(path.rsplit("/", 1)[1]), redact, limit)
+                out = diag.host_diag(unquote(path.rsplit("/", 1)[1]), redact, limit, viewer=who)
             elif projection:
                 out = diag.projection_diag(q.get("target", ""), q.get("as_user", who.name),
                                            q.get("lite") in ("1", "true"), limit, redact, live_snapshot=current_snapshot)
             else:
                 out = diag.system_diag(q.get("sections", ""), q.get("only_abnormal") not in ("0", "false"),
-                                       limit, int(q.get("since_s", "3600")), redact, board=self.board, live_snapshot=current_snapshot)
+                                       limit, int(q.get("since_s", "3600")), redact, board=self.board, live_snapshot=current_snapshot, viewer=who)
         except ValueError:
             return self._json(400, {"error": "诊断参数无效"})
         except LookupError:

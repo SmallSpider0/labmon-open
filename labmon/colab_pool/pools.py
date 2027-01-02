@@ -10,6 +10,7 @@ from pathlib import Path
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Sequence
 
+from .. import colab_cli as CC
 from .. import config as CF
 from .. import lease as LS
 from .. import store as DB
@@ -421,6 +422,32 @@ def _pool_has_custom_config(
     return int(grab.get("settings_rev") or 0) > 0 or any(gset.get(k) != v for k, v in GRAB_DEFAULT_SETTINGS.items())
 
 
+def launch_diagnostics(card):
+    fields = CC.probe_fields(card)
+    first = CC.probe_fields(dict(probe_stage=card.get("launch_probe_first_stage"), probe_cause=card.get("launch_probe_first_cause")))
+    fields.update(launch_probe_first_stage=first["probe_stage"], launch_probe_first_cause=first["probe_cause"])
+    for key in ("launch_probe_count", "launch_lost_count", "probe_error_count"):
+        value = card.get(key, 0)
+        fields[key] = value if type(value) is int and value >= 0 else None
+    return fields
+
+
+_PRIVATE_PROBE = {*launch_diagnostics({}), "last_probe_error", "last_probe_error_at", "launch_retry", "launch_unverified"}
+
+
+def project_launch_card(card, owner):
+    """热卡详情直接复制快照，按查看者裁剪，池主也要复核历史字段。"""
+    if not owner:
+        for key in list(card):
+            if key.startswith("launch_probe_") or key in _PRIVATE_PROBE:
+                card.pop(key)
+    elif card.get("launch_op_id") or _PRIVATE_PROBE.intersection(card):
+        card.update(launch_diagnostics(card))
+        detail = card.get("last_probe_error")
+        if detail and detail != "probe_error":
+            card["last_probe_error"] = CC.failure_summary(str(detail), CC.summary_kind(str(detail)) or "probe_error")
+
+
 def _hide_launch_internal(state):
     """仅裁剪请求视图，保留事务重验所需的原始证明。"""
     grab = state.get("grab") or {}
@@ -429,6 +456,7 @@ def _hide_launch_internal(state):
     supply.pop("alerted_at", None)
     for card in (grab.get("warm_cards") or {}).values():
         card.pop("launch_probe_pending", None)
+        project_launch_card(card, True)
 
 
 def _row_to_pool(

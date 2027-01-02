@@ -1406,7 +1406,8 @@ def register_agent(
         "ephemeral": True,
         "instance_id": iid,
         "same_inst": same_inst,
-        "msg": f"临时 Agent 主机 {label}（{iid}）已注册接入统一 worker",
+        "msg": ("已登记临时 Agent，等待远端首次同步" if expected_launch_op_id and not rec["synced_once"]
+                else f"临时 Agent 主机 {label}（{iid}）已注册接入统一 worker"),
     }], t)
     resp = {
         "ok": True,

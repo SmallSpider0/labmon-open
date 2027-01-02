@@ -39,6 +39,7 @@ from .model import (
     manual_sessions, session_key, unnamed_session_count, grab_attention_reason, is_quiet_reconciling_task, lease_work_dir, normalize_colab_grab_settings, normalize_colab_targets, task_targets, target_allowed,
 )
 from .pools import (
+    launch_diagnostics, project_launch_card,
     _POOL_SELECT, _is_member_in_conn, ensure_migrated, is_owner, _list_pools_for_user, need_card_release, need_pool_member, need_pool_owner, need_pool_read, pool_host_summary,
     get_pool, user_pool_ids, _pool_usage_fields,
 )
@@ -1718,10 +1719,11 @@ def _project_stops(conn, pid, who, grab, cards):
 def _project_launch(item, card, holds):
     name = item.get("session_name")
     if card and (name in holds or card.get("state") == "launching"):
-        for key in ("hold_from", "launch_probe_since", "launch_probe_at", "launch_probe_count", "launch_probe_code",
+        for key in ("hold_from", "launch_probe_since", "launch_probe_at", "launch_probe_code",
                     "launch_probe_next_at", "launch_probe_first_error_at", "launch_probe_first_error_code"):
             if key in card:
                 item[key] = card[key]
+        item.update(launch_diagnostics(card))
         item.update(holds.get(name, {}))
 
 
@@ -2932,6 +2934,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
                                     cards=cards, targets=targets, online=summary["provider_online"])
         for card in cards:
             _project_guard(card, pstat)
+            project_launch_card(card, is_own)
         history_tasks = _fold_grab_history(grab)
         if not is_own or not _can_view_all_jobs(pid, who):
             _hide_other_jobs(cards, grab, _actor_name(who) or "", attempts, hide_others=not _can_view_all_jobs(pid, who), provider=is_own)
