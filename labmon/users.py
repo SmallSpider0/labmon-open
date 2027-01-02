@@ -2057,10 +2057,14 @@ def pause_ok(who: Ident, pid: str, host: str | None = None, snap: dict | None = 
     """能不能加、改或撤项目 pid 的暂停：管理员都能；普通用户只能动自己下的，已有别人下的（管理员、没记是谁的）还没到期的暂停时不能，
     免得重下一次把管理员的暂停改成自己的再撤（#16）。项目是不是他的另由 need_project 核。
     host 为空：项目级的（主机清单 [sched.pause]、[sched.pause_by]；调用方持 HOSTS_LOCK，判断与写入之间别人改不了）。
-    host 给了：只在那台单独下的（--host，那台的 overrides.json，#27），按全局快照 snap（缺省现读）里那台 worker 状态的 overrides 认（projects.host_ovr）；
+    host 为 Colab 池时只核该池单独下的暂停和下达人。普通主机按快照 snap（缺省现读）里 worker 状态的 overrides 认（projects.host_ovr）；
     快照可能晚一轮、读不到的当没有，所以普通用户写那台时另带 expect_by，worker 在锁里再核一次现状。归档挑撤哪些也只经它。"""
     if who.role == "admin":
         return True
+    from .colab_pool.ownership import is_colab_pool_entry
+    if host and is_colab_pool_entry(host):
+        from .config import pool_pause_key, project_pauses
+        return (host, pid) not in project_pauses().pools or _is(pause_by().get(pool_pause_key(host, pid)), who.name)
     if host is None:
         return pid not in (sched().get("pause") or {}) or _is(pause_by().get(pid), who.name)
     return all(_is(by, who.name) for h, kind, by in PJ.host_ovr(pid, snapshot() if snap is None else snap) if h == host and kind == "pause")

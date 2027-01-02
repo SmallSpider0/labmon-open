@@ -14,6 +14,7 @@ from .. import lease as LS
 from .. import projects as PJ
 from .. import store as DB
 from .. import util
+from ..config import project_pauses
 from ..records import log_events
 
 from . import drive_plan as DP, reservations as R
@@ -325,6 +326,8 @@ def _reserve_warm_card_launch_in_tx(
     iid = f"inst-{secrets.token_hex(6)}"
     aid = f"att-{uuid.uuid4().hex[:12]}"
     jid = int(job["job_id"])
+    if not context and (why := project_pauses(now).reason(pid, job["project"])):
+        return {"bound": False, "reason": why}
     if context:
         checked = _recheck_warm_job(conn, pid, grab, card, jid, now, board_jobs, history, context)
         if not checked:
@@ -2228,6 +2231,17 @@ def _reserve_online_warm_card_reuse_in_tx(
     }
 
 
+_START_BLOCKS = {"target_revoked": "池允许档位已变更", "project_paused": "项目已暂停"}
+
+
+def _start_block(pid, project, now, vm, targets):
+    if project_pauses(now).reason(pid, project):
+        return "project_paused"
+    if not _session_matches_targets(vm, targets):
+        return "target_revoked"
+    return None
+
+
 def _verify_start_dispatch_preconditions(
     pid: str,
     hid: str,
@@ -2294,10 +2308,11 @@ def _verify_start_dispatch_preconditions(
         if _is_project_archived(proj):
             return False, "project_archived"
         targets, _ = job_targets(_json_loads_dict(jrow[3]), _pool_effective_targets(prow, grab))
-        if not _session_matches_targets(vm, targets):
+        blocked = _start_block(pid, proj, now, vm, targets)
+        if blocked:
             if settle_unstarted(rconn, vm, c, now):
                 _save_grab_in_tx(rconn, pid, pstate, grab, now)
-                return False, "target_revoked"
+                return False, blocked
             return False, "awaiting_reconcile"
         if start_excluded(c):
             if not fits_lifetime(c["start_binding"], vm, now):
@@ -2471,8 +2486,8 @@ def _dispatch_reserved_pool_lease_start(
         request_id = uuid.uuid4().hex
         pre_ok, pre_why = _verify_start_dispatch_preconditions(pid, hid, iid, lid, aid, jid, proj, lease_gen, now, request_id)
         if not pre_ok:
-            if pre_why == "target_revoked":
-                return dict(ok=False, rolled_back=True, error="池允许档位已变更", attempt_id=aid)
+            if pre_why in _START_BLOCKS:
+                return dict(ok=False, rolled_back=True, error=_START_BLOCKS[pre_why], attempt_id=aid)
             # 任一派发都可能丢失回执。失权立即禁止新发，原预约保留到远端确认或超时对账。
             if pre_why in ("frozen", "standby", "preparing", "awaiting_reconcile", "binding_revoked",
                            "member_revoked", "project_archived"):

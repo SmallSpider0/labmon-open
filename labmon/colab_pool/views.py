@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Sequence, Tuple
 from .. import projects as PJ
 from .. import store as DB
 from .. import util
+from ..config import project_pauses
 from ..state import snapshot, file_sig, read_rows_since, state_dir
 from ..worker import pure as WP
 
@@ -303,6 +304,14 @@ def _project_consumers_in_conn(
     return consumers_by_pool, materialized_targets, eph_by_hid
 
 
+def _lane_wait(counts, paused, cycle, online):
+    if counts["running"] or not counts["unfinished"]:
+        return None, cycle
+    if paused:
+        return paused, None
+    return None, cycle or (None if online else "暂无在线 Colab VM，等待分配")
+
+
 def project_lanes_and_jobs(
     pid: str,
     *,
@@ -344,6 +353,7 @@ def project_lanes_and_jobs(
         lanes: list[dict[str, Any]] = []
         jobs: list[dict[str, Any]] = []
 
+        pauses = project_pauses(t)
         for qid, pool_id, jname, qroot, par, plabel in qrows:
             p_str = str(pool_id)
             if p_str not in allowed:
@@ -356,6 +366,7 @@ def project_lanes_and_jobs(
                 pid, lid, jrows, groups=groups, auto_groups=auto_groups, eph_by_hid=eph_by_hid, t=t,
             )
             cyc_err = _check_queue_cycle(pid, int(par), [(r["name"], r["line"], r["status"]) for r in jrows])
+            paused, waiting = _lane_wait(counts, pauses.reason(p_str, pid), cyc_err, consumers_by_pool.get(p_str))
             lanes.append({
                 "id": lid,
                 "label": str(jname),
@@ -370,12 +381,8 @@ def project_lanes_and_jobs(
                 "missing": False,
                 "stale": False,
                 "started": bool(jrows),
-                "paused": None,
-                "waiting": cyc_err if cyc_err else (
-                    "暂无在线 Colab VM，等待分配"
-                    if (counts["unfinished"] > 0 and counts["running"] == 0 and not consumers_by_pool.get(p_str))
-                    else None
-                ),
+                "paused": paused,
+                "waiting": waiting,
                 "dep": "cycle" if cyc_err else None,
                 "par": int(par),
                 "running_n": counts["running"],
@@ -1052,6 +1059,24 @@ def _waiting_costs(plan, online, pool_obs, specs):
             job["budget_ddl"] = available is not None and job["est_cu"] > round(available, 4)
 
 
+def _blocking_reason(job, visible, gt, gt_st):
+    """只向有权查看任务的人说明项目自身的阻塞条件。"""
+    blocked = "暂未满足调度条件"
+    if job["pause_reason"]:
+        return job["pause_reason"] if visible else blocked
+    if visible and job.get("target_block_reason"):
+        return job["target_block_reason"]
+    if gt_st == "tripped":
+        return "自动抢卡已暂停，等待池主核对后恢复"
+    if gt_st == "paused":
+        return HARD_REASONS.get(trip_kind(gt)) or "自动抢卡已暂停"
+    if visible and job.get("drive_block_reason"):
+        return "请检查供给端完整 Drive 授权与本人目录绑定"
+    if visible and job.get("budget_block_reason"):
+        return job["budget_block_reason"]
+    return blocked if job["eta_state"] == "blocked" else None
+
+
 def _pool_waiting_preview(
     conn: sqlite3.Connection | None,
     pid: str,
@@ -1065,7 +1090,7 @@ def _pool_waiting_preview(
     pool: Mapping[str, Any] | None = None,
     now: float | None = None,
     online: Mapping[str, Mapping[str, Any]] | None = None,
-    pool_obs=None, specs=None, histories=None, provider_state=None,
+    pool_obs=None, specs=None, histories=None, provider_state=None, pause_at=None,
 ) -> tuple[list[dict[str, Any]], int, dict[str, int]]:
     """统一排位后再截取预览，保留全量按人计数；普通成员公开纯硬件规格并隐藏他人实验隐私。"""
     if conn is None:
@@ -1090,7 +1115,7 @@ def _pool_waiting_preview(
     if not has_queue:
         return [], 0, {}
     plan = _queue_plan_in_conn(
-        conn, pid, grab=grab, now=now, forecast=forecast, fairness=pool, targets=targets, include_inflight_grabs=False,
+        conn, pid, grab=grab, now=now, forecast=forecast, fairness=pool, targets=targets, include_inflight_grabs=False, pause_at=pause_at,
         board_jobs=_prefetch_board_deps_for_pool(pid, now), provider_state=provider_state,
         history=packing_history(pid, now) if histories is None else histories.get(pid),
     )
@@ -1121,7 +1146,7 @@ def _pool_waiting_preview(
     for job in page:
         jid_i, hints, sub_by = job["job_id"], job["hints"], job["submitted_by"]
         visible = _can_view_all_jobs(pid, viewer) or sub_by.lower() == (_actor_name(viewer) or "").lower()
-        gt = grab_by_job.get(jid_i)
+        gt = None if job["pause_reason"] else grab_by_job.get(jid_i)
         gt_st = str(gt.get("status") or "") if gt is not None else ""
         is_reserved = jid_i in reservations
         is_launching = is_reserved or gt_st in ("submitting", "running")
@@ -1134,18 +1159,8 @@ def _pool_waiting_preview(
             why = fields["reservation_reason"]
         elif is_launching:
             why = "正在申请新 Colab 实例"
-        elif visible and job.get("target_block_reason"):
-            why = job["target_block_reason"]
-        elif gt_st == "tripped":
-            why = "自动抢卡已暂停，等待池主核对后恢复"
-        elif gt_st == "paused":
-            why = HARD_REASONS.get(trip_kind(gt)) or "自动抢卡已暂停"
-        elif visible and job.get("drive_block_reason"):
-            why = "请检查供给端完整 Drive 授权与本人目录绑定"
-        elif visible and job.get("budget_block_reason"):
-            why = job["budget_block_reason"]
-        elif job["eta_state"] == "blocked":
-            why = "暂未满足调度条件"
+        elif reason := _blocking_reason(job, visible, gt, gt_st):
+            why = reason
         elif mismatch:
             why = "空闲卡型号不符，正在等匹配的卡"
         elif gt_st == "waiting":
@@ -1752,7 +1767,7 @@ def _task_actions(conn, pid, grab, task, refreshed, now, denial, try_denial):
         actions[op] = _action(why, confirm=op in ("pause", "cancel"),
                               visible=not why and not (op == "pause" and st == "paused"))
     why = _checked(try_denial, need_try_now, grab, refreshed, task.get("id"), refreshed.get("status"),
-                   _pending_submission(refreshed), now, True)
+                   _pending_submission(refreshed), now, True, paused=task.get("project_paused"))
     # 档位不匹配的原始原因可含其他项目参数，动作只留通用提示。
     if why and why == refreshed.get("target_block_reason"):
         why = "当前池没有匹配档位"
@@ -1774,7 +1789,10 @@ def _project_tasks(conn, pid, grab, status, targets, now, online, denial):
     tasks = grab["tasks"]
     try_denial = _checked(denial, need_try_provider, status)
     preview = _try_preview(conn, pid, tasks, targets, now) if not try_denial and conn is not None else tasks
+    pauses = project_pauses(now)
     for task, refreshed in zip(tasks, preview):
+        if task.get("status") == "waiting" and (why := pauses.reason(pid, task.get("project"))):
+            task.update(project_paused=True, parked=True, next_retry_at=None, last_note=why, last_err=None)
         quiet = is_quiet_reconciling_task(task, now=now, provider_online=online, lease_frozen=bool(grab["lease_frozen"]))
         st = task.get("status")
         reason = grab_attention_reason(task, now=now, provider_online=online, lease_frozen=grab["lease_frozen"])
@@ -1870,6 +1888,7 @@ def _grab_progress_view(
                 "high_mem": bool(mt.get("high_mem")),
                 "tier": mt.get("tier"),
             } if mt and mt.get("accel") else None,
+            **({"project_paused": True} if t.get("project_paused") else {}),
             **({"parked": True} if t.get("parked") and t.get("status") == "waiting" else {}),
             "try_count": try_n,
             "err_count": int(t.get("err_count") or 0),
@@ -2718,7 +2737,8 @@ def _overview_pool_fields(p, is_own, raw_ps, hsum) -> dict[str, Any]:
     }
 
 
-def _pool_schedule_preview(conn, p, who, now, grab, ep_by_hid, obs_rates_by_accel, specs, snap_hosts, histories=None, provider_state=None):
+def _pool_schedule_preview(conn, p, who, now, grab, ep_by_hid, obs_rates_by_accel, specs, snap_hosts, histories=None, provider_state=None,
+                           *, pause_at=None):
     """总览与单池历史共用同一份排队推演和热卡视图。"""
     pid = p["pool_id"]
     is_own = is_owner(pid, who)
@@ -2726,7 +2746,7 @@ def _pool_schedule_preview(conn, p, who, now, grab, ep_by_hid, obs_rates_by_acce
     projection: dict = {}
     waiting, waiting_total, queued_by_user = _pool_waiting_preview(
         conn, pid, p["label"], grab, viewer=who, pool=p, now=now, online=ep_by_hid, pool_obs=pool_obs, specs=specs, timeline=projection,
-        histories=histories, provider_state=provider_state)
+        histories=histories, provider_state=provider_state, pause_at=pause_at)
     warm_cards = _pool_warm_cards_preview(
         conn, pid, grab,
         now=now,
@@ -2784,9 +2804,9 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None, live_at: fl
             hsum = p["host_summary"]
             manual = hsum.get("manual_sessions", [])
             waiting, waiting_total, queued_by_user, warm_cards, projection, pool_obs = _pool_schedule_preview(
-                conn, p, who, now, grab, ep_by_hid, obs_rates_by_accel, specs, snap_hosts, histories, raw_ps)
+                conn, p, who, now, grab, ep_by_hid, obs_rates_by_accel, specs, snap_hosts, histories, raw_ps, pause_at=current)
             eff_targets = p["effective_targets"]
-            grab["next_check_at"] = _visible_next_check(conn, pid, grab, eff_targets, now, p["max_concurrent"], hsum["provider_online"])
+            grab["next_check_at"] = _visible_next_check(conn, pid, grab, eff_targets, current, p["max_concurrent"], hsum["provider_online"])
             controls = _project_actions(conn, pid, who, grab, status, current, manual, p,
                                         cards=warm_cards, targets=eff_targets, online=hsum["provider_online"])
             _fold_grab_history(grab)
@@ -2859,7 +2879,8 @@ def viewer_pools_sig(who: Actor | str | None) -> tuple[Any, ...]:
     uname = _actor_name(who)
     if not uname or not USER_ID_RE.fullmatch(uname):
         return (DB.colab_queue_sig(), ())
-    return pool_cache.viewer_sig(DB, uname, users.full_view(who), colab_pool_id(uname), agent.provider_status, sharing, util.now())
+    now = util.now()
+    return pool_cache.viewer_sig(DB, uname, users.full_view(who), colab_pool_id(uname), agent.provider_status, sharing, now, project_pauses(now))
 
 
 def colab_pools_sig(user: str, *, pools: tuple | None = None) -> tuple[Any, ...]:

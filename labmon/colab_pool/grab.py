@@ -16,6 +16,7 @@ from .. import fleetgrab as FG
 from .. import lease as LS
 from .. import store as DB
 from .. import util
+from ..config import project_pauses
 from ..records import log_events
 from ..state import load_json
 
@@ -862,6 +863,11 @@ class _NewPlan:
     choice: tuple[dict[str, Any], int, dict[str, Any], float | None, float] | None = None
 
 
+def _ready_intents(waiting, plan):
+    paused = {j["job_id"] for j in plan if j.get("pause_reason")}
+    return [t for t in waiting if not _pending_submission(t) and t.get("job_id") not in paused]
+
+
 def _plan_new(
     conn: sqlite3.Connection, pid: str, grab: Mapping[str, Any], targets: list[dict[str, Any]], now: float,
     *, prov_online: bool, occupied: int | None, max_c: int,
@@ -895,7 +901,7 @@ def _plan_new(
                        if not (edit := edits.get(t["id"])) or not edit.cancel]
         if candidate:
             waiting.append({"job_id": candidate["job_id"]})
-    waiting = [t for t in waiting if not _pending_submission(t)]
+    waiting = _ready_intents(waiting, plan)
     if not waiting:
         # 仅剩在途申请且池有空位，巡检到点后不重复唤醒。
         inflight = any(t.get("status") == "submitting" for t in grab["tasks"])
@@ -961,6 +967,16 @@ def _new_occupancy(conn, pid, grab, now, pstat=None):
     return _occupied_pool_slots_in_conn(conn, pid, grab, now)
 
 
+def _has_grab_demand(conn, pid, grab, waiting, now):
+    """旧意图可能还在退避。没有未暂停的需求时不显示重试或探测倒计时。"""
+    pauses = project_pauses(now)
+    if any(not pauses.reason(pid, task.get("project")) for task in waiting):
+        return True
+    blocked = {t.get("job_id") for t in grab["tasks"] if t.get("status") in ("paused", "tripped")}
+    queued = conn.execute("SELECT job_id, project FROM colab_jobs WHERE pool_id=? AND status='queued'", (pid,))
+    return any(jid not in blocked and not pauses.reason(pid, project) for jid, project in queued)
+
+
 def _visible_next_check(conn: sqlite3.Connection | None, pid: str, grab: Mapping[str, Any],
                         targets: list[dict[str, Any]], now: float, configured: int, online: bool, *, pstat=None) -> float | None:
     if not online or grab.get("lease_frozen") or account_blocked(grab):
@@ -968,11 +984,8 @@ def _visible_next_check(conn: sqlite3.Connection | None, pid: str, grab: Mapping
     waiting = _waiting_intents(grab, now)
     if conn is None:
         return grab.get("next_check_at") if waiting else None
-    if not waiting:
-        paused_jobs = {t.get("job_id") for t in grab["tasks"] if t.get("status") in ("paused", "tripped")}
-        queued = conn.execute("SELECT job_id FROM colab_jobs WHERE pool_id=? AND status='queued'", (pid,))
-        if not any(jid not in paused_jobs for jid, in queued):
-            return None
+    if not _has_grab_demand(conn, pid, grab, waiting, now):
+        return None
     occupied = _new_occupancy(conn, pid, grab, now, pstat)
     if occupied is None or occupied >= configured:
         return None
@@ -2636,7 +2649,9 @@ def update_colab_grab_settings(
     return {"ok": True, "pool_id": pid, **out}
 
 
-def need_try_now(grab, task, tid, st, sent, now, ready):
+def need_try_now(grab, task, tid, st, sent, now, ready, *, paused=None):
+    if paused:
+        raise ColabPoolError(409, "项目已暂停，恢复后再试抢")
     if grab.get("lease_frozen"):
         raise ColabPoolError(409, "主备切换已冻结本池自动申请，请先核实已开会话并解除冻结")
     if not ready:
@@ -2672,7 +2687,9 @@ def _apply_grab_try_now_in_tx(
     ts: int,
 ) -> None:
     """校验并激活单条 waiting 抢卡任务的立即试抢（防切主冻结、在途提交与 429 限流连刷）。"""
-    need_try_now(grab, task, tid, st, sent, now, not supply_blocked(str(row[0]), now))
+    pid = str(row[0])
+    need_try_now(grab, task, tid, st, sent, now, not supply_blocked(pid, now),
+                 paused=project_pauses(now).reason(pid, task.get("project")))
     task["next_retry_at"] = None
     task["last_note"] = "已由池主触发立即试抢"
     grab["next_check_at"] = ts

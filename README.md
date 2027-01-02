@@ -77,6 +77,7 @@ labmon worker add pool[:<id>] ROOT JOBS --project <id>
 labmon worker fit srv-a 任务名… | fit srv-a ROOT JOBS --list --project P | limit srv-a heavy=2 | rm srv-a ROOT JOBS
 labmon pool expand --preview | pause pool:lab --minutes 30 --allow proj-a --reason "腾空四卡" | resume pool:lab
 labmon pause <项目> [--until 11-10] [--now] [--host srv-a] | resume | focus <项目> --until … | unfocus | drain|undrain srv-a
+labmon pause <项目> --host colab:<池主> --until +3h   # 仅暂停本池抢卡与派单，同范围用 unpause 恢复
 labmon disk migrate-preview | public --json
 
 # 组内服务器、公告、维护与冷备

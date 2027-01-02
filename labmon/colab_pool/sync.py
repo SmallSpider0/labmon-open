@@ -728,7 +728,7 @@ def _cancel_hot(conn, pid, card, vm, now, stopped, msg):
     rollback_prepare(card, vm=vm, pid=pid, now=now)
 
 
-def cancel_preparation(conn, pid, card, now, *, stopped=False, vm=None):
+def cancel_preparation(conn, pid, card, now, *, stopped=False, vm=None, requeue=False):
     """尚未投递启动。结束本次预约，恢复物理实例原代次，不向上一单发 reset。"""
     msg = "启动前已取消" if stopped else "输入准备失败或超时，请检查授权、目录绑定与项目包"
     hot = card["state"] != "launching"
@@ -741,8 +741,12 @@ def cancel_preparation(conn, pid, card, now, *, stopped=False, vm=None):
     else:
         conn.execute("UPDATE colab_leases SET state='released', released_at=? WHERE lease_id=? AND state='active'",
                      (now, card["lease_id"]))
-        conn.execute("""UPDATE colab_jobs SET status='failed', rc=125, last_line=?, end_ts=?, updated_at=?
-                        WHERE job_id=? AND status='queued'""", (msg, now, now, card["job_id"]))
+        if requeue:
+            msg = "项目已暂停，已撤销启动预约"
+            card["idle_since"] = card.get("first_idle_at") or card.get("created_at") or now
+        else:
+            conn.execute("""UPDATE colab_jobs SET status='failed', rc=125, last_line=?, end_ts=?, updated_at=?
+                            WHERE job_id=? AND status='queued'""", (msg, now, now, card["job_id"]))
         for key in ("vm_launch_op_id", "vm_init_attempt_id", "lease_id", "lease_gen"):
             card.pop(key, None)
     DP.clear(card)

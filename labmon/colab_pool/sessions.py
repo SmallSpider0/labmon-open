@@ -40,7 +40,7 @@ from .guard import (
     delivery_expired, enter_result_rescue, freeze_card, hold_expired_result, may_have_started,
     recover_cancelled_stops_in_tx, recover_idle_holds_in_tx, reset_requests_release, result_release_decision, supply_blocked,
 )
-from .provider import launch_conflict, queue_launch_probe, _ensure_lease_owner_checked_in_tx, _advance_sample_watermark_in_tx, _sample_fresh_for_destructive
+from .provider import launch_conflict, pause_blocks_launch, queue_launch_probe, _ensure_lease_owner_checked_in_tx, _advance_sample_watermark_in_tx, _sample_fresh_for_destructive
 
 
 @dataclass(frozen=True)
@@ -599,6 +599,8 @@ def _inspect_launching_in_tx(
                 check.pending_bindings.append((hid, iid, com.get("job_id"), com.get("attempt_id"), com.get("job_name")))
             if check.pending_finish_recs is not None and isinstance(ep_rec, dict) and ep_rec.get("jobs"):
                 check.pending_finish_recs.append((hid, iid, dict(ep_rec)))
+        return True
+    if pause_blocks_launch(conn, check.pid, card, check.now) and card["state"] == "warm_idle":
         return True
     dl = float(card.get("launch_deadline") or 0)
     if card.get("state") == "launching" and dl and check.now >= dl:

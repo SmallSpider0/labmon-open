@@ -9,6 +9,7 @@ from .. import fleetgrab as FG
 from .. import projects as PJ
 from .. import store as DB
 from .. import util
+from ..config import project_pauses
 from ..records import log_events, retry_audit
 from ..state import load_json
 from ..worker import ops as WOPS
@@ -282,6 +283,7 @@ def queue_ls(
             params,
         ).fetchall()
         out: list[dict[str, Any]] = []
+        pauses = project_pauses()
         for qid, pid, jname, qroot, par, _stop, gpu in qrows:
             pids = str(pid)
             if allowed_pids is not None and pids not in allowed_pids:
@@ -300,6 +302,7 @@ def queue_ls(
                 "pool": pids,
                 "par": int(par), "gpu": gpu,
                 "backend": "colab_pool",
+                "paused": pauses.reason(pids, project),
                 "counts": counts,
                 "rows": rows_out,
             })

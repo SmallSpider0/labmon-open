@@ -420,11 +420,13 @@ python3 <worker_home>/labmon_worker.py slot --host <主机> --project <id> --nam
 
 ## 临时指令
 
-项目级 `pause` / `focus` 默认全主机生效，存于主机清单 `[sched.pause]`/`[sched.focus]`（配 `[sched.pause_by]`），随 `sched.json` 下发；带 `--host` 的指令、`drain` 与看板 `deadline` 存于各机 `hosts/<主机>/overrides.json`。
+项目级 `pause` / `focus` 默认全主机生效，存于主机清单 `[sched.pause]`/`[sched.focus]`（配 `[sched.pause_by]`），随 `sched.json` 下发；指定普通主机或共有池的指令、`drain` 与看板 `deadline` 存于各机 `hosts/<主机>/overrides.json`。
 
 ```bash
 labmon pause <项目> [--until 11-10] [--now]   # 停止放行新请求；--now 按登记停法停在跑任务（普通用户仅可改/撤自己下的暂停）
-labmon resume <项目>
+labmon resume <项目>                          # 也可用 unpause
+labmon pause <项目> --host colab:<池主> --until +3h
+labmon unpause <项目> --host colab:<池主>
 labmon focus <项目> --until 11-17             # 同人项目内优先，不越过他人
 labmon unfocus <项目>
 labmon pool pause pool:lab --minutes 30 --allow proj-a,proj-b --reason "腾空四卡"
@@ -434,6 +436,7 @@ labmon drain <主机> [--until …]               # 主机停止放行新请求
 labmon undrain <主机>
 ```
 
+- **Colab**。全局暂停和单池暂停分别生效。两者都解除或到期后，队列自动恢复抢卡和派单。单池暂停要求已加入该池，不支持 `--now`。已交付的开卡请求仍需对账，暂停不停止在跑任务，也不释放已开的卡。
 - **管理员暂停放行**。内网管理员用 `pool pause` 指定池入口或单机 ID，再次设置会替换该目标的规则。省略 `--allow` 会拦住所有新请求，包括新登记的清单、单元申请和占位任务。在跑任务自然结束，保活照常。放行名单只解除这一层限制，仍须符合主机权限、项目暂停、排空、截止和资源条件。多层同时生效时须逐层通过。
 - **生效与恢复**。看板将 `[sched.target_pause]` 中对应的指令随 `sched.json` 发给当前各成员，包括后来入池的主机。池成员连本机队列也受限，池外代领机只限制该池的清单。以各机 `status.overrides` 回报为准，离线或未升级的 worker 无法保证应用新设置。可指定正整数分钟或 `--until` 时间（也认 Unix 秒），缺省持续到管理员执行 `pool resume`。worker 自行判断到期。推演把到期列为事件，届时重新参与排序与准入，仍可能等待资源。
 - `--until` 支持日期时间（`11-10`、`11-10 18:30`、`明天 9:00`、`21:45`）或相对时长（`+30m`、`+3h`、`+2d`）。不带 `--host` 的 `pause --now` 会向各在线机发一次 `once` 停机并等待全局暂停送达（最多 30 分钟）。

@@ -26,6 +26,7 @@ from . import util
 from .util import clip_line as _clip_line
 from . import ephemeral as EP
 from .colab_pool import budgets
+from .colab_pool.ownership import is_colab_pool_entry
 from . import fleet as F
 from . import i18n
 from . import joint as JT
@@ -713,17 +714,48 @@ def target_override(who: U.Ident, target: str, pause: bool, until: float | None,
     return o.done(0)
 
 
+def _override_targets(who, target, host_ids, verb):
+    """共有池展开到实际主机，Colab 保留规范池名，在看板本地写暂停。"""
+    try:
+        hosts, draining, pool_map = QCTL.expand_override_hosts(who, target, host_ids, verb=verb)
+    except QCTL.QueueError as e:
+        if e.code == 403:
+            raise U.Denied(403, e.msg) from e
+        raise ConfigError(e.msg) from e
+    for h in hosts:
+        if who is not None and not is_colab_pool_entry(h):
+            if h not in draining:
+                U.need_host(who, h)
+            U.need_host_project(who, h, target)
+    return hosts, pool_map
+
+
+def _override_each_target(o, hosts, action, kind, target, until, now, by, own, pool_map):
+    local = [h for h in hosts if is_colab_pool_entry(h)]
+    if local and now:
+        raise ConfigError("指定 Colab 池只能暂停新任务，请去掉 --now")
+    for h in local:
+        o.p("[labmon] " + set_sched_ovr(kind, target, action == "add", until, by=by, host=h))
+    workers = [h for h in hosts if h not in local]
+    if not workers:
+        return []
+    return W.override_each(action, kind, target, workers, until, now, by=by if kind in ("pause", "focus") else None,
+                           expect_by=by if own and kind == "pause" else None,
+                           **cast("_HostPools", {"host_pools": pool_map} if action == "add" and kind == "pause" and pool_map else {}))
+
+
 def override(verb: str, target: str, host_ids: list[str] | None, until: float | None, now: bool, immediate_hosts: list[str] | None = None,
              by: str | None = None, check: Callable[[str | None], None] | None = None, own: bool = False, who: U.Ident | None = None) -> dict:
-    """labmon pause|resume|focus|unfocus|drain|undrain：项目的不带 --host 记在主机清单（所有主机，含之后加入的，#96），带 --host 的、drain 与 --now
+    """labmon pause|resume|unpause|focus|unfocus|drain|undrain：全局指令和 Colab 单池暂停记在主机清单。指定普通主机、共有池、drain 与即时停机
     经 workerctl.override_each 下给那几台。每台一行：worker 打印的“生效中：…”，或 ssh 连不上的原因。
-    by：谁下的（项目级暂停记进主机清单 [sched.pause_by]，#16；带 --host 的暂停、优先记进那几台指令的 by，#27）。
+    by：谁下的（全局和单池暂停记在 [sched.pause_by]，单机指令记在该机的 by）。
     check(主机或 None)：暂停写之前核能不能动（users.need_pause，不行抛 users.Denied）：项目级的在主机清单的锁里核一次（None），带 --host 的逐台核，都过了才写。
     own：普通用户（#27）：带 --host 的暂停另带 expect_by，worker 在锁里再核一次那台的现状（看板按快照核，快照可能晚一轮）。"""
     o = Out()
     action, kind = OVR[verb]
     try:
         with HOSTS_LOCK if kind != "drain" else nullcontext():
+            pool_map: dict[str, str] = {}
             if kind == "drain":
                 if host_ids:
                     return usage("drain / undrain 的主机写在位置参数上（labmon drain 29），不用 --host")
@@ -739,24 +771,7 @@ def override(verb: str, target: str, host_ids: list[str] | None, until: float | 
                         if not is_entry(h) and (why := U.check_host_feature(h, "pause", who=who)):
                             o.err(f"[labmon] {why}")
                             return o.done(2)
-                draining_ids: set[str] = set()
-                pool_map: dict[str, str] = {}
-                if host_ids:
-                    try:
-                        exp_ids, draining_ids, pool_map = QCTL.expand_override_hosts(who, target, host_ids, verb=verb)
-                    except QCTL.QueueError as e:
-                        if e.code == 403:
-                            raise U.Denied(403, e.msg) from e
-                        raise ConfigError(e.msg) from e
-                else:
-                    exp_ids = None
-                if who is not None and exp_ids:
-                    for h in exp_ids:
-                        if h not in draining_ids:
-                            U.need_host(who, h)
-                        U.need_host_project(who, h, target)
-                if exp_ids:
-                    hs = exp_ids
+                    hs, pool_map = _override_targets(who, target, host_ids, verb)
                 else:
                     hs = [str(h["id"]) for h in controllable_hosts_for_project(who, target)]
                 tgt = target
@@ -775,13 +790,7 @@ def override(verb: str, target: str, host_ids: list[str] | None, until: float | 
                 if kind != "drain" and check is not None:
                     for h in hs:
                         check(h)
-                rs = W.override_each(action, kind, tgt, hs, until, now, by=by if kind in ("pause", "focus") else None,
-                                     expect_by=by if own and kind == "pause" else None,
-                                     # 仅 pause 分支读取 pool_map，该分支已在上面初始化。
-                                     **cast(
-                                         "_HostPools",
-                                         {"host_pools": pool_map} if action == "add" and kind == "pause" and pool_map else {},  # pyright: ignore[reportPossiblyUnboundVariable, reportUnboundVariable]
-                                     ))
+                rs = _override_each_target(o, hs, action, kind, tgt, until, now, by, own, pool_map)
     except ConfigError as e:
         o.err(f"[labmon] {e}")
         return o.done(3)

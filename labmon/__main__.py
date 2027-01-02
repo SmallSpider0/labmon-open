@@ -46,7 +46,7 @@
     labmon pool pause <pool:id|主机> [--minutes N | --until TS] [--allow 项目1,项目2] [--reason 原因]  管理员暂停新放行
     labmon pool expand --preview | --apply [--drain-running] | --cancel  确认和取消从标准输入读取选中的预览项
     labmon pool resume <pool:id|主机>  提前恢复
-    labmon pause|resume|focus|unfocus <项目> [--host id] [--until 11-10|+3h] [--now]  临时指令（项目的不带 --host 记在主机清单、所有主机生效；--now 只用于 pause）
+    labmon pause|resume|unpause|focus|unfocus <项目> [--host id] [--until 11-10|+3h] [--now]  临时指令（项目的不带 --host 记在主机清单、所有主机生效；--now 只用于 pause）
     labmon drain|undrain <主机> [--until …]                  这台主机不再放行新任务（要 admin 令牌）
     labmon project list [--json]                          列出工作台可见项目（含已归档）
     labmon project init <主机|pool|pool:<id>> [项目名]      按论文或课题初始化远端项目目录，列出共享资源（省略项目名时只列资源）
@@ -759,7 +759,7 @@ def cmd_override(argv: list[str]) -> int:
     """临时指令经 POST /api/override/<动作>（api.override）；drain、undrain 要 admin 令牌；focus、unfocus 与 pause、resume 均允许项目主人操作本人项目（resume 只撤自己下的暂停，#16、#535）。"""
     ap = argparse.ArgumentParser(prog=f"labmon {argv[0]}")
     ap.add_argument("target", help="项目名（与 worker 里的项目名一致，见工作台）或主机 id（drain）")
-    ap.add_argument("--host", action="append", help="只对这台主机（缺省：所有主机，含之后加入的：记在主机清单的 [sched.pause] / [sched.focus]）")
+    ap.add_argument("--host", action="append", help="只对指定主机生效，暂停和恢复也可指定 colab:<池主>，缺省为所有主机")
     ap.add_argument("--until", help="到期：11-10（当天结束）、11-10 18:30、明天 9:00、+30m、+3h、+2d；缺省无期限")
     ap.add_argument("--now", action="store_true", help="pause：立即按各自的停法停下正在跑的")
     a = ap.parse_args(argv[1:])

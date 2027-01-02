@@ -23,7 +23,7 @@ from .ownership import (
 from .grab_history import split_history
 from .grab_policy import unavailable_delay, web_inflight_block
 from .. import store as DB
-from ..config import GIB
+from ..config import GIB, project_pauses
 from ..worker import pure as WP
 from ..state import load_json, state_dir
 
@@ -1484,16 +1484,19 @@ def job_targets(hints: Mapping[str, Any], allowed: Sequence[dict[str, Any]]) -> 
 
 
 def queued_job(conn, pid, job_id):
-    return conn.execute("SELECT hints_json FROM colab_jobs WHERE pool_id=? AND job_id=? AND status='queued'",
+    return conn.execute("SELECT hints_json, project FROM colab_jobs WHERE pool_id=? AND job_id=? AND status='queued'",
                         (pid, job_id)).fetchone()
 
 
 def queued_targets(conn: sqlite3.Connection, pid: str, job_id: int, allowed: list[dict[str, Any]],
-                   *, task: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                   *, task: dict[str, Any] | None = None, dispatch_at: float | None = None) -> list[dict[str, Any]]:
     row = queued_job(conn, pid, job_id)
     choices, reason = job_targets(_json_loads_dict(row[0]), allowed) if row else ([], "任务已离开队列")
     if task is not None:
         task.update(targets=choices, target_block_reason=reason)
+    # 暂停只挡本次投递，保留真实档位以便恢复后继续申请。
+    if dispatch_at is not None and row and project_pauses(dispatch_at).reason(pid, row[1]):
+        return []
     return choices
 
 
@@ -1810,7 +1813,7 @@ def _manual_busy(item):
 
 def _guide_tasks(grab):
     return [t for t in grab["tasks"] if t.get("status") in ("waiting", "submitting", "running")
-            and not t.get("cancel_requested")]
+            and not t.get("cancel_requested") and not t.get("project_paused")]
 
 
 def reset_web_guide(grab, now):

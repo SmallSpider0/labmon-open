@@ -157,15 +157,16 @@ class HostsConcurrentTest(_HostsFixture, MediumTest):
         # 增、撤、到期各记一条 override 记录（没有 host，项目页时间线据此画区间）；到期的不下发，expire_sched 删掉那行
         import time
         hf = self.d / "hosts.toml"
-        now = time.time()
+        now = int(time.time()) + 0.5
         self.assertIn("所有主机", K.set_sched_ovr("pause", "demo-b", True, now + 3600))
         K.set_sched_ovr("focus", "a.b", True)                                          # 无期限；不是裸键的 id 加引号
         K.set_weight("demo-b", 2)
         text = hf.read_text()
-        self.assertIn(f'[sched.pause]\ndemo-b = "{K.fmt_time(now + 3600, year=True)}"\n', text)
+        u = int(now) + 3601
+        self.assertIn(f'[sched.pause]\ndemo-b = "{K.fmt_time(u, year=True, sec=True)}"\n', text)
         self.assertIn('[sched.focus]\n"a.b" = true\n', text)
         self.assertTrue(text.startswith(USER))                                          # 别的行不动
-        u = K.parse_time(K.fmt_time(now + 3600, year=True))
+        self.assertIn("demo-b", K.sched(now + 3600)["pause"])
         self.assertEqual(K.sched(), {"weight": {"demo-b": 2}, "pause": {"demo-b": u}, "focus": {"a.b": None}})
         self.assertEqual(K.sched(now + 7200), {"weight": {"demo-b": 2}, "focus": {"a.b": None}})     # 到期的不下发
         with self.assertRaises(ConfigError):                                            # 已经过去的到期拒绝，提示与命令行同一句

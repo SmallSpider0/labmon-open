@@ -9,6 +9,7 @@ from .. import fleetgrab as FG
 from .. import lease as LS
 from .. import store as DB
 from .. import util
+from ..config import project_pauses
 from ..records import log_events
 
 from . import dispatch_queue, reservations as R
@@ -71,7 +72,7 @@ def record_grab_op_delivered(
         jid = task.get("job_id")
         current: dict[str, Any] = {"targets": allowed, "target_block_reason": None}
         if isinstance(jid, int):
-            allowed = queued_targets(conn, pid, jid, allowed, task=current)
+            allowed = queued_targets(conn, pid, jid, allowed, task=current, dispatch_at=now)
         matches = payload is None or (payload.get("accel") == target["accel"]
                   and bool(payload.get("high_mem")) == target["high_mem"]
                   and payload.get("session_name") == att.get("session_name"))
@@ -913,6 +914,17 @@ def _claim_launch(card, oid, payload):
                 launch_probe_seq=payload.get("launch_probe_seq", 0), launch_control_gen=payload.get("control_gen"))
 
 
+def pause_blocks_launch(conn, pid, card, now):
+    """暂停时禁止签发。仅回收从未交付的冷启动预约，其余继续对账。"""
+    from .. import agent
+    from .sync import cancel_preparation
+    if not project_pauses(now).reason(pid, card.get("project")):
+        return False
+    if card.get("state") == "launching" and launch_undelivered(pid, card, agent.provider_status(pid, t=now, strict_read=True)):
+        cancel_preparation(conn, pid, card, now, requeue=True)
+    return True
+
+
 def _launch_admitted(pid, oid, sname, payload, now, defer, *, claim=False):
     """冷启签发前与返回前复核预约，未执行的禁用实例冻结复核。"""
     event = None
@@ -927,6 +939,10 @@ def _launch_admitted(pid, oid, sname, payload, now, defer, *, claim=False):
                 or card.get("launch_op_id") != oid or card.get("instance_id") != payload.get("instance_id")
                 or not _command_matches_card(card, payload) or not is_pool_owned_session(sname, grab, pool_id=pid)
                 or not _retry_still_safe(conn, pid, grab, card, now)):
+            return False
+        if pause_blocks_launch(conn, pid, card, now):
+            if card["state"] == "warm_idle":
+                _save_grab_in_tx(conn, pid, ps, grab, now)
             return False
         targets = queued_targets(conn, pid, card["job_id"], _pool_effective_targets(pool, grab))
         if not _session_matches_targets(card, targets):

@@ -38,7 +38,7 @@ from .util import monotonic
 from . import workerctl as W
 from .config import (DOMAIN, HOSTS_LOCK, POOL, POOL_PREFIX, ConfigError, _write_checked, active_hosts, done_files, done_key, fmt_dur, fmt_time,
                      host_allows_user, host_owner, is_admin_private_host, is_entry, is_other_private_host, load, pool_host_id, pool_id_of, pools, resolve_pool, sched,
-                     set_project, set_sched_ovr, set_weight)
+                     project_pauses, set_project, set_sched_ovr, set_weight)
 from .project_contract import ProjectFiles, PushResult, Refused, RemoteConfig, _Stored, ver_of  # noqa: F401 — 保留原入口
 from .records import log_events, tell
 from .state import file_sig, load_json, save_json, snapshot, state_dir, state_root, write_atomic
@@ -1062,6 +1062,21 @@ def _remove_regs(regs: list[dict], who: Ident | None, expect_project: str | None
     return done, bad, skip
 
 
+def _clear_project_overrides(pid, pause_ok, left):
+    if pause_ok is None:
+        set_weight(pid, None)
+    set_sched_ovr("focus", pid, False)
+    if pause_ok is None or pause_ok(None):
+        set_sched_ovr("pause", pid, False)
+    for pool, project in project_pauses().pools:
+        if project != pid:
+            continue
+        if pause_ok is None or pause_ok(pool):
+            set_sched_ovr("pause", pid, False, host=pool)
+        else:
+            left.append("Colab 池暂停")
+
+
 def archive(pid: str, psnap: dict | None, glob: dict | None, interval: float = 60, by: str = "用命令行", check_owner: _Check | None = None, own: bool = False,
             who: Actor | None = None) -> str:
     """归档一个项目（见模块说明）。移除登记、撤按主机的指令有一处失败就停在那里：不撤调度、不记归档，报回已移除的与失败的（worker rm 重做无害，再来一次接着做）；
@@ -1112,14 +1127,7 @@ def archive(pid: str, psnap: dict | None, glob: dict | None, interval: float = 6
             msg = f"归档 {pid} 没做完：" + "；".join(bad) + (f"。已移除 {len(done)} 条登记（{gone}）" if done else "") + "。调度与看板都没动，连上后再归档一次接着做"
             log_events([{"kind": "project", "msg": msg[:400]}])
             raise ConfigError(msg)
-        if pause_ok is None:                                # 各自只在有那一行时改、记一条（暂停、优先记成 override 的撤销，项目页时间线的区间照样闭合）
-            set_weight(pid, None)
-            for kind in ("pause", "focus"):
-                set_sched_ovr(kind, pid, False)
-        else:
-            set_sched_ovr("focus", pid, False)
-            if pause_ok(None):
-                set_sched_ovr("pause", pid, False)
+        _clear_project_overrides(pid, pause_ok, left)
         sw = sched() if pause_ok is not None else {}
         kept = [n for k, n in (("weight", "权重"), ("focus", "优先"), ("pause", "暂停")) if pid in (sw.get(k) or {})] + left
         title = (psnap or {}).get("title") or pid

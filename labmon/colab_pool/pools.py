@@ -741,7 +741,7 @@ def is_member(pool_id: str, who: Actor | str | None) -> bool:
         return _is_member_in_conn(conn, pid, uname)
 
 
-def need_pool_member(pool_id: object, who: Actor | str | None) -> str:
+def need_pool_member(pool_id: object, who: Actor | str | None, *, require_existing: bool = False) -> str:
     """对象级权限校验（防枚举 403）：非池成员一律抛 ColabPoolError(403)，返回规范 pool_id。"""
     if not isinstance(pool_id, str) or not is_colab_pool_id(pool_id.strip()):
         if who is not None:
@@ -750,6 +750,11 @@ def need_pool_member(pool_id: object, who: Actor | str | None) -> str:
     pid = canonical_pool_id(pool_id)
     if who is not None and not is_member(pid, who):
         raise ColabPoolError(403, _DENIED_MSG)
+    if require_existing:
+        ensure_migrated()
+        with DB.colab_read_conn() as conn:
+            if conn is None or _provider_row(conn, pid) is None:
+                raise ColabPoolError(404, f"找不到 Colab 池 {pid}")
     return pid
 
 

@@ -48,7 +48,7 @@ def queue_sig(db, pid):
         return versions(db, conn, (pid,)) if conn is not None else db.colab_queue_sig()
 
 
-def project_sig(db, project):
+def project_sig(db, project, pauses=None):
     """项目空闲复用也要发现首条队列和最后一条队列的删除。"""
     with db.colab_read_conn() as conn:
         if conn is None:
@@ -56,10 +56,11 @@ def project_sig(db, project):
         ids = tuple(r[0] for r in conn.execute(
             "SELECT pool_id FROM colab_queues WHERE project=? UNION SELECT pool_id FROM colab_leases "
             "WHERE project=? AND state IN ('active','releasing') ORDER BY pool_id", (project, project)))
-        return versions(db, conn, ids)
+        reasons = tuple(pauses.reason(pid, project) for pid in ids) if pauses is not None else ()
+        return versions(db, conn, ids), reasons
 
 
-def viewer_sig(db, user, full, own, status, sharing, now):
+def viewer_sig(db, user, full, own, status, sharing, now, pauses=None):
     """第一项是展示版本，后续项供权限复核。管理员全景覆盖所有池，包括尚未写库的个人默认池。"""
     with db.colab_read_conn() as conn:
         if conn is None:
@@ -86,7 +87,8 @@ def viewer_sig(db, user, full, own, status, sharing, now):
         finally:
             conn.rollback()
     providers = tuple(supply(status(pid, t=now), sharing.FIELDS, owner=pid == own) for pid in ids)
-    return (queue, expired, providers), memberships, shares
+    paused = (tuple(pauses.global_projects), tuple(k for k in pauses.pools if k[0] in ids)) if pauses is not None else ((), ())
+    return (queue, expired, providers, paused), memberships, shares
 
 
 @lru_cache(maxsize=128)
@@ -107,7 +109,7 @@ def balance_sig(db, user, pools, now, decode):
         if conn is None or len(pools) < 3:
             return db.colab_sig()
         # 计费与队列用同一批可见池，含管理员未加入的池。
-        queue, _, _ = pools[0]
+        queue = pools[0][0]
         ids = tuple(pid for pid, _ in queue[1])
         invites = ()
         if db._has_table(conn, "colab_pool_invites"):
