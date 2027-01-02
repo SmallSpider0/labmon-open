@@ -853,7 +853,7 @@ export type ColabProbeCause = "cooldown" | "busy" | "create_unknown" | "delete_p
   | "missing_record" | "unverified" | "auth" | "proxy" | "offline" | "limited" | "reclaimed" | "other";
 
 export interface ColabWarmCardItem {
-  /** 仅池主可见。执行状态只描述本次调用，不作为允许重试的证明。 */
+  /** 仅池主可见。执行状态只描述本次调用，不能单独授权重试。 */
   readonly probe_stage?: ColabProbeStage | null;
   readonly probe_cause?: ColabProbeCause | null;
   readonly exec_state?: "not_sent" | "submitted_unknown" | "reply_received" | null;
@@ -861,6 +861,9 @@ export interface ColabWarmCardItem {
   readonly create_count_600s?: number | null;
   readonly launch_probe_first_stage?: ColabProbeStage | null;
   readonly launch_probe_first_cause?: ColabProbeCause | null;
+  /** 下次启动核验或只读复核的 Unix 秒。 */
+  readonly launch_probe_next_at?: number | null;
+  /** 有效回执数，含发送前等待内核额度的回执。 */
   readonly launch_probe_count?: number | null;
   readonly launch_lost_count?: number | null;
   readonly probe_error_count?: number | null;

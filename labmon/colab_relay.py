@@ -341,7 +341,7 @@ def _upload_env(runner: Runner, argv: list[str], env: dict, timeout: float) -> N
 def _exec_result(rc, out, err, env):
     if rc:
         if CC.kernel_retry(err) is not None:
-            raise ProbeError(err, "kernel_blocked")
+            raise ProbeError(err, "kernel_blocked", before_exec=CC.kernel_budget_wait(getattr(err, "probe", {})))
         detail = err + "\n" + out
         timed_out = err.strip() == "timeout" or "no message from the kernel" in detail.lower()
         kind = "timeout" if timed_out else CC.classify_error(detail, command="exec")

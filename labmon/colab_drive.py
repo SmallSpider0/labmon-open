@@ -6,7 +6,7 @@
   https://www.googleapis.com/auth/drive，由 `drive_oauth.py` 维护两级桌面 OAuth Client ID 与本机 0600 凭据）；
 - `refresh_token`、`client_secret` 永不离开本机：`DriveAuthProvider` 按真实过期时间在内存刷新短寿命 `access_token`
   （真 Singleflight 合并普通与强制刷新并共享失败、严格校验真实到期时间与最小剩余寿命、仅向 VM 内存下发短寿命 access_token）；
-- 按需懒下发独立单文件 `labmon/colab_drive_sync.py` 至远端 `/tmp/labmon/drive_sync.py` 并按 SHA-256 校验缓存；
+- 下发独立单文件 `labmon/colab_drive_sync.py` 至远端 `/tmp/labmon/drive_sync.py` 并按 SHA-256 校验缓存；
 - 维护池双层目录规范（`<pool_root>/shared/{datasets,weights,envs}/` 与 `<pool_root>/users/<user>/projects/<proj>/`），
   支持任意多位互信成员（无人数硬上限）、支持成员侧 `--root-folder-id` 与快捷方式映射，提供按人 + 共用资产空间汇总及
   8 KiB 请求体预算裁剪（绝不连带阻断 CU 同步，对齐 #1169/#1173）。
@@ -1103,7 +1103,7 @@ def usage_payload(read_quota, parsed, *, dry_run, quiet_drive, scan_drive, pool_
 
 
 # ---------------------------------------------------------------------------
-# 按需懒下发 colab_drive_sync.py（SHA-256 校验缓存）与远端安全执行
+# 下发 colab_drive_sync.py（SHA-256 校验缓存）与远端安全执行
 # ---------------------------------------------------------------------------
 
 def sync_script_info() -> Tuple[bytes, str]:
@@ -1309,7 +1309,7 @@ def run_remote_drive_action(
     managed_check=None,
     on_step: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
-    """经 #1168 安全通道在远端 Colab VM 执行 Drive 同步动作（按需懒下发 + SHA-256 缓存 + 401 刷新重试）。"""
+    """经 #1168 安全通道在远端 Colab VM 执行 Drive 同步动作（SHA-256 校验缓存 + 401 刷新重试）。"""
     managed = bool(payload.get("automatic"))
     if managed != (managed_check is not None) or (managed and not server):
         raise DriveAuthError("缺少受管租约")
@@ -1332,20 +1332,6 @@ def run_remote_drive_action(
         safe_payload["team_drive"] = str(auth.get("team_drive") or "")
         env = {CDS.TOKEN_ENV_KEY: str(auth["access_token"])}
 
-        if managed and script_zb64 is None:
-            # 缓存命中也只探测，不携带凭据、不启动同步。正式执行仍复核 SHA。
-            if on_step:
-                on_step("need_script")
-            probe = CR.exec_source_with_env(
-                run, exe, lambda _: _build_remote_stub(env_path=None, payload={}, script_path=script_path,
-                                                        expected_sha=sha, script_zb64=None),
-                entry="drive_check", colab_config=colab_config, colab_auth=colab_auth, server=server, timeout=15, deadline=deadline,
-            )
-            if probe.get("need_script"):
-                script_zb64 = base64.b64encode(zlib.compress(script_bytes, 9)).decode("ascii")
-            elif not probe.get("ok"):
-                raise CR.ProbeError("同步脚本探测失败", "transient")
-
         def build_source(env_path):
             # 为 VM 回收子进程和 CLI 取回结果留出时间。跨机器只传剩余秒数。
             left = deadline - time.monotonic() - CR.ENV_CLEANUP_RESERVE_S
@@ -1353,7 +1339,9 @@ def run_remote_drive_action(
                                       script_path=script_path, expected_sha=sha, script_zb64=script_zb64)
 
         for attempt in range(2):
-            # 探测和脚本补发期间都可能收到撤权心跳。
+            # 受管同步在同一独立内核中校验、按需安装并执行，手动同步仍按需补发。
+            if (managed or attempt) and script_zb64 is None:
+                script_zb64 = base64.b64encode(zlib.compress(script_bytes, 9)).decode("ascii")
             _check_managed_auth(managed_check, auth)
             res = CR.exec_source_with_env(
                 run,
@@ -1367,8 +1355,7 @@ def run_remote_drive_action(
                 timeout=timeout, idle_timeout=SYNC_IDLE_TIMEOUT_S if managed else None,
                 deadline=deadline, on_step=on_step,
             )
-            if res.get("need_script") and attempt == 0 and script_zb64 is None:
-                script_zb64 = base64.b64encode(zlib.compress(script_bytes, 9)).decode("ascii")
+            if res.get("need_script") and script_zb64 is None:
                 continue
             if not res.get("ok"):
                 err_msg = auth_provider.redact(str(res.get("error") or "远端 Drive 同步失败"))

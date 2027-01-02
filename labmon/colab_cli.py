@@ -1293,8 +1293,17 @@ class _KernelFailure(str):
 def kernel_probe(detail):
     match = _KERNEL_STATUS.fullmatch(detail.strip())
     if match:
-        return dict(probe_stage="kernel_budget", probe_cause=match[1], exec_state="not_sent")
+        # 旧文本只能还原分类，不能证明本次 execute 未发送。
+        return dict(probe_stage="kernel_budget", probe_cause=match[1])
     return {}
+
+
+def kernel_budget_wait(fields):
+    """只认受管执行层在提交前报告的创建或退役冷却。"""
+    return (fields.get("exec_state") == "not_sent"
+            and fields.get("probe_stage") in ("kernel_budget", "kernel_create")
+            and fields.get("probe_cause") in ("create_limit_60s", "create_limit_600s", "cooldown",
+                                              "busy", "create_unknown", "delete_pending", "kernel_blocked"))
 
 
 def kernel_retry(detail):

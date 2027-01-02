@@ -117,7 +117,7 @@ def _sync_key(job):
 def error_summary(exc):
     kind = getattr(exc, "kind", getattr(exc, "code", "other"))
     if kind not in ("timeout", "network", "auth", "busy", "manifest", "binding_conflict", "conflict",
-                    "io", "fence", "permission_conflict", "seqlock", "rate_limit", "transient", "limited"):
+                    "io", "fence", "permission_conflict", "seqlock", "rate_limit", "transient", "limited", "kernel_blocked"):
         kind = "other"
     cls = type(exc).__name__
     if cls not in ("DriveSyncError", "DriveAuthError", "ProbeError", "TimeoutError", "OSError", "ValueError"):
@@ -141,7 +141,7 @@ class _SyncLog:
     def __call__(self, step, exc=None, reason=None):
         from .colab_host import _host_log
         if step not in (*SR.CANCEL_STEPS, "guard_progress", "guard_verify",
-                        "guard_accept", "guard_fail", "writer", "auth", "need_script", "upload", "exec", "cleanup",
+                        "guard_accept", "guard_fail", "writer", "auth", "upload", "exec", "cleanup",
                         "report", "transfer_done", "verify_skip", "verified", "done"):
             step = "other"
         if step != "cleanup":

@@ -3,7 +3,7 @@
 
 设计约束：
 - 仅使用 Python 3.8+ 标准库，绝不导入 labmon 内部包，绝不打进 worker_zipapp；
-- 按需懒下发至远端 VM `/tmp/labmon/drive_sync.py` 并做 SHA-256 内容校验缓存；
+- 按 SHA-256 核验缓存，按需安装至远端 VM `/tmp/labmon/drive_sync.py`；
 - 仅在内存中消费短寿命 OAuth2 `access_token`，日志与异常消息一律脱敏；
 - 支持个人盘、Shared Drive（优先显式 root_folder_id）与 Drive 文件夹快捷方式（shortcutDetails.targetId）；
 - 唯一 308 Range 解析、严格前进停滞上限、跨分块递增退避、非幂等创建对账防重名、MD5 流式下载校验；

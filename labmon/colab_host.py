@@ -113,7 +113,8 @@ def _has_adoption(local: Mapping[str, Any], incoming: Mapping[str, Any]) -> bool
 
 
 def _launch_identity(op_id, rec):
-    return dict(op_id=op_id, op="launch_worker", launch_retry=rec.get("launch_retry", 0), launch_probe_seq=0,
+    return dict(op_id=op_id, op="launch_worker", launch_retry=rec.get("launch_retry", 0),
+                launch_probe_seq=rec.get("launch_probe_seq", 0),
                 **{k: rec.get(k) for k in ("pool_id", "session_name", "endpoint", "host_id", "instance_id")})
 
 
@@ -129,7 +130,7 @@ def _readonly_launch(pool_id, rec):
 
 
 def _probe_wait(error, now):
-    return max(0, (CC.kernel_retry(str(error)) or 0) - now)
+    return max(0, getattr(error, "next_retry_at", 0) - now)
 
 
 def _inflight_remote_proc(
@@ -2491,6 +2492,7 @@ class ColabHostDaemon:
             "log": log_path, "started_at": round(self.clock(), 3), "adopted": adopted,
             "control_gen": payload.get("control_gen"),
             "launch_retry": payload.get("launch_retry", 0),
+            "launch_probe_seq": payload.get("launch_probe_seq", 0),
             "launch_probe_until": self.clock() + (deadline - time.monotonic()) + LAUNCH_PROBE_GRACE_S,
             **{k: payload.get(k) for k in ("lease_gen", "attempt_id", "lease_id", "guard_version", "endpoint", "attach_by", "sync_mode")},
         })
@@ -3033,10 +3035,13 @@ class ColabHostDaemon:
     def _replay_completed(prev, op, payload):
         if op != "launch_worker" or prev.get("op") != op:
             return True
+        action = launch_action(prev)
+        if action == "budget_wait":
+            return not launch_ack_matches(payload, prev, resume=True)
         if payload.get("probe_only"):
             return prev.get("error_kind") not in ("reclaimed", "probe_error")
         # 确认未启动的回执也要去重，只有看板签发的下一轮才能重新执行。
-        return not (launch_action(prev) == "launch_retry" and payload.get("launch_retry") == prev.get("launch_retry", 0) + 1
+        return not (action == "launch_retry" and payload.get("launch_retry") == prev.get("launch_retry", 0) + 1
                     and all(payload.get(k) == prev.get(k) for k in ("session_name", "instance_id")))
 
     def handle_command(self, cmd: Mapping[str, Any]) -> dict[str, Any]:

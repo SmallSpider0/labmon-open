@@ -2056,4 +2056,4 @@ class Py38RuntimeAndStubTest(LargeTest):
                                        server="s1", managed_check=lambda _a: True)
             with mock.patch("sys.stdout", io.StringIO()):
                 self.assertEqual(CD.drive_cli(["push-out", "--dst-remote", "p/out", "--colab-auth", "ADC"], auth_provider=prov), 0)
-        self.assertEqual(seen_auth, ["ADC", "oauth2", "adc", "adc", "adc", "adc"])
+        self.assertEqual(seen_auth, ["ADC", "oauth2", "adc", "adc", "adc"])

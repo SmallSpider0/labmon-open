@@ -133,30 +133,67 @@ class DriveBudget(SmallTest):
         out = io.StringIO()
         with patch.object(DS, "run_action", side_effect=error), patch("sys.stdin", io.StringIO("{}")), redirect_stdout(out):
             self.assertEqual(DS.main(), 1)
-        replies = [dict(ok=True, need_script=False), json.loads(out.getvalue())]
+        replies = [json.loads(out.getvalue())]
         with patch.object(CR, "exec_source_with_env", side_effect=replies), self.assertRaises(DS.DriveSyncError) as caught:
             engine._transfer(job, "prepare")
         self.assertTrue(caught.exception.retryable)
         self.assertEqual(caught.exception.status, 403)
         self.assertIsNone(auto._failure_reason(caught.exception))
 
-    def test_revoked_during_probe_never_uploads(self):
-        for missing in (True, False):
-            def revoke(*args, **kwargs):
-                self.assertNotIn("env", kwargs)
-                engine.current.clear()
-                return dict(ok=not missing, need_script=missing)
+    def test_revoked_after_account_check_never_uploads(self):
+        engine, job = self.engine(self.fail)
+        original = CD._check_managed_auth
 
-            engine, job = self.engine(self.fail)
-            with patch.object(CR, "exec_source_with_env", side_effect=revoke) as remote, self.assertRaises(CD.DriveAuthError):
+        def revoke(check, auth):
+            original(check, auth)
+            engine.current.clear()
+
+        with patch.object(CD, "_check_managed_auth", revoke), patch.object(CR, "exec_source_with_env") as remote:
+            with self.assertRaises(CD.DriveAuthError):
                 engine._transfer(job, "prepare")
-            remote.assert_called_once()
-            self.assertNotIn("env", remote.call_args.kwargs)
+            remote.assert_not_called()
+
+    def test_one_managed_request_installs_or_reuses_verified_script(self):
+        engine, job = self.engine(self.fail)
+        script = self.root / "drive_sync.py"
+        env = self.root / "env.json"
+        original = CD._build_remote_stub
+
+        def build(**kw):
+            return original(**dict(kw, script_path=str(script)))
+
+        def invoke(runner, exe, source, **kw):
+            self.assertEqual(kw["entry"], "drive_sync")
+            env.write_text(json.dumps(kw["env"]))
+            stub = source(str(env))
+            self.assertNotIn("tok-valid-1", stub)
+            out = io.StringIO()
+            with patch.object(subprocess, "Popen") as spawn, redirect_stdout(out):
+                proc = spawn.return_value.__enter__.return_value
+                proc.returncode = 0
+                proc.stdout.read1.side_effect = [b'{"ok":true,"marker":"SYNC_IN_OK","cwd_rel":"."}\n', b""]
+                with patch.object(select, "select", return_value=([proc.stdout], [], [])):
+                    exec(stub, {})
+            self.assertFalse(env.exists())
+            self.assertEqual(script.read_bytes(), CD.sync_script_info()[0])
+            self.assertEqual(spawn.call_args.args[0][-1], str(script))
+            self.assertNotIn("tok-valid-1", out.getvalue())
+            return CR.parse_marked_json(out.getvalue())
+
+        with patch.object(CD, "_build_remote_stub", build), patch.object(CR, "exec_source_with_env", side_effect=invoke) as remote:
+            for count in (1, 2, 3):
+                if count == 2:
+                    script.write_bytes(b"outdated")
+                before = script.stat().st_ino if script.exists() else None
+                self.assertEqual(engine._transfer(job, "prepare")["marker"], "SYNC_IN_OK")
+                self.assertEqual(remote.call_count, count)
+                if count == 3:
+                    self.assertEqual(script.stat().st_ino, before)
 
     def test_refresh_must_recheck_drive_account(self):
         engine, job = self.engine(self.fail)
         provider, config = engine.host.sharing.runtime
-        replies = [dict(ok=False, need_script=True), dict(ok=False, kind="auth")]
+        replies = [dict(ok=False, kind="auth")]
         accounts = [dict(user=dict(permissionId=who)) for who in ("owner", "different")]
         credentials = [dict(access_token=value) for value in ("old", "fresh")]
         with patch.object(provider, "export_vm_auth", side_effect=credentials), \
@@ -164,7 +201,7 @@ class DriveBudget(SmallTest):
                 patch.object(CR, "exec_source_with_env", side_effect=replies) as remote, self.assertRaises(CD.DriveAuthError):
             engine._transfer(job, "prepare")
         self.assertEqual(about.call_count, 2)
-        self.assertEqual(remote.call_count, 2)
+        remote.assert_called_once()
         self.assertEqual(remote.call_args.kwargs["env"][DS.TOKEN_ENV_KEY], "old")
 
     def test_half_open_then_ready(self):
@@ -184,14 +221,14 @@ class DriveBudget(SmallTest):
         self.assertEqual(len([c for c in requests.call_args_list if "/about?" in c.args[0].full_url]), 2)
         self.assertEqual(host.state.note_managed_session.call_args.args[1]["sync_receipt"]["state"], "ready")
         self.assertLess(self.clock.time() - start, 278)
-        self.assertEqual([k for k, _ in calls], ["need_script", "upload", "exec", "cleanup", "need_script", "upload", "exec"])
+        self.assertEqual([k for k, _ in calls], ["upload", "exec", "cleanup", "upload", "exec"])
         for key, limit in calls:
             if key == "exec":
                 self.assertTrue(150 < limit <= 273)
             else:
-                self.assertTrue(0 < limit <= dict(need_script=15, upload=20, cleanup=15)[key])
+                self.assertTrue(0 < limit <= dict(upload=20, cleanup=15)[key])
         logs = str(log.call_args_list)
-        for field in ("stage=prepare", "attempt=2", "step=upload", "step=need_script", "step=exec", "timeout"):
+        for field in ("stage=prepare", "attempt=2", "step=upload", "step=exec", "timeout"):
             self.assertIn(field, logs)
         for value in ("private", "tok-valid-1", "/tmp", "member", "@", "os.unlink"):
             self.assertNotIn(value, logs)
@@ -205,18 +242,15 @@ class DriveBudget(SmallTest):
         if source.startswith("import os"):
             calls.append(("cleanup", timeout))
             return 0, "", ""
-        if ".labmon_env_" not in source:
-            calls.append(("need_script", timeout))
-            result = dict(ok=False, need_script=True)
-        else:
-            calls.append(("exec", timeout))
-            idle = float(argv[argv.index("--timeout") + 1])
-            self.assertEqual(idle, 60)
-            if sum(key == "exec" for key, _ in calls) == 1:
-                self.clock.advance(idle)
-                return 1, "", "Timeout waiting for output: no message from the kernel for 60s."
-            self.clock.advance(150)
-            result = dict(ok=True, marker="SYNC_IN_OK", cwd_rel=".")
+        self.assertIn(".labmon_env_", source)
+        calls.append(("exec", timeout))
+        idle = float(argv[argv.index("--timeout") + 1])
+        self.assertEqual(idle, 60)
+        if sum(key == "exec" for key, _ in calls) == 1:
+            self.clock.advance(idle)
+            return 1, "", "Timeout waiting for output: no message from the kernel for 60s."
+        self.clock.advance(150)
+        result = dict(ok=True, marker="SYNC_IN_OK", cwd_rel=".")
         return 0, CR._BEGIN_MARK + json.dumps(result) + CR._END_MARK, ""
 
     def test_all_stages_keep_total_budget_after_upload(self):
@@ -233,7 +267,7 @@ class DriveBudget(SmallTest):
                     self.assertTrue(255 < budget <= 270)
                     self.clock.advance(150)
                     return 0, "__LABMON_SYNC_HB__\n" * 10 + CR._BEGIN_MARK + '{"ok":true}' + CR._END_MARK, ""
-                return 0, CR._BEGIN_MARK + '{"ok":true,"need_script":false}' + CR._END_MARK, ""
+                self.fail("受管同步不应单独探测脚本")
 
             with self.subTest(action=action):
                 engine, job = self.engine(run)
@@ -451,7 +485,7 @@ class DriveBudget(SmallTest):
         self.assertIn("kind=other", str(log.call_args))
         self.assertNotIn("private", str(log.call_args))
 
-    def test_managed_check_required_before_probe(self):
+    def test_managed_check_required_before_upload(self):
         runner = Mock()
         provider = CD.DriveAuthProvider(clock=lambda: 1, credential_source=lambda: dict(
             access_token="tok-valid-1", expires_at=3200, scope="https://www.googleapis.com/auth/drive"))

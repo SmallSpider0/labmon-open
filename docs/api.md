@@ -386,12 +386,13 @@ k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超
 
 冷启 `launch_worker` 在输入就绪后有 240 秒启动窗口。到达 `launch_deadline` 即停止签发和重试，保留原任务预约、预留租约与上报通道。
 
-- 启动前未取得会话锁或未核准端点，守护暂缓，不发回执。明确执行前失败才回传 `probe_error` 和 `retryable=true`。窗口内确认进程丢失也可申请重试。仅原启动指令可在 5 秒后重新核验，`launch_retry` 从 0 起最多重试两次。
-- 执行结果未知时保留在途记录。看板与守护按 5、15、30、60 秒退避，此后每 120 秒核对一次，遵守控制内核冷却，最晚到启动截止后 15 分钟。只读 `probe_only` 绑定原池、会话、端点、主机、实例和启动编号，不带启动令牌。看板停投时守护仍按期核对。
+- 启动前未取得会话锁或未核准端点，守护暂缓，不发回执。上传失败或窗口内确认进程丢失时，原启动指令可在 5 秒后重新核验，`launch_retry` 从 0 起最多重试两次。
+- 原启动在发送前遇到内核冷却时，供给端返回 `probe_error`、`retryable=true`、`exec_state=not_sent` 和剩余秒数 `probe_wait_s`。看板按本地时钟计算 `retry_at`，保留启动编号和轮次，不发 `guard_status`。若能在原截止前继续，到期按下一回执序号重核身份、授权和剩余时间。否则保留预约并隔离。
+- 执行已提交但结果未知时保留在途记录，只读复核。复核本身的 `not_sent`、旧端缺字段或仅有冷却文本均不能授权启动。看板与守护按 5、15、30、60 秒退避，此后每 120 秒核对一次，遵守控制内核冷却，最晚到启动截止后 15 分钟。只读 `probe_only` 绑定原池、会话、端点、主机、实例和启动编号，不带启动令牌。看板停投时守护仍按期核对。
 - 同一启动轮次按 `launch_probe_seq` 和证据去重。主机详情的 `last_probe_error` 和 `last_probe_error_at` 保留脱敏短因与时间。原实例首次真实同步优先确认运行。回收结论与在线端点冲突时继续只读核对。单独 `lost` 或 `guard_missing` 保留预约。
-- 池主机详情和总览的 `warm_cards[]` 在冷启动与隔离期间仅向池主按已有证据返回首次回执 `launch_probe_since`、末次回执 `launch_probe_at` 与结论 `launch_probe_code`、累计有效回执数 `launch_probe_count`（含初次）、下次复核 `launch_probe_next_at`（空或缺省表示未排定）、首错 `launch_probe_first_error_at` 与 `launch_probe_first_error_code`。时间均为 Unix 秒。
-- 池主可见首错 `launch_probe_first_stage`、`launch_probe_first_cause` 和最近一次非 `lost` 失败的 `probe_stage`、`probe_cause`、`exec_state`、`create_count_60s`、`create_count_600s`。枚举见 [ColabWarmCardItem](../labmon/types/api.d.ts)，创建计数为 0–4 的整数。旧供给端缺项或非法值为 `null`。执行状态仅描述该次调用，不授权重试。管理诊断同样只向池主返回这些字段。
-- `launch_lost_count` 单计 `lost`，保留上次探测错误。`probe_error_count` 统计其余失败，沿用保活错误计数。旧快照的历史混合计数无法拆分，下一次冷启动重新累计。预登记事件表示等待首次同步。
+- 池主机详情和总览的 `warm_cards[]` 在冷启动与隔离期间仅向池主按已有证据返回首次回执 `launch_probe_since`、末次回执 `launch_probe_at` 与结论 `launch_probe_code`、累计有效回执数 `launch_probe_count`（含初次）、下次启动核验或只读复核 `launch_probe_next_at`（空或缺省表示未排定）、首错 `launch_probe_first_error_at` 与 `launch_probe_first_error_code`。时间均为 Unix 秒。
+- 池主可见首错 `launch_probe_first_stage`、`launch_probe_first_cause` 和最近一次非 `lost` 失败的 `probe_stage`、`probe_cause`、`exec_state`、`create_count_60s`、`create_count_600s`。枚举见 [ColabWarmCardItem](../labmon/types/api.d.ts)，创建计数为 0–4 的整数。旧供给端缺项或非法值为 `null`。执行状态仅描述该次调用，单独使用不能授权重试。管理诊断同样只向池主返回这些字段。
+- `launch_lost_count` 单计 `lost`，保留上次探测错误。原启动等待内核额度只计有效回执。`probe_error_count` 统计其余失败，沿用保活错误计数。旧快照的历史混合计数无法拆分，下一次冷启动重新累计。预登记事件表示等待首次同步。
 - `reconcile_hold` 且 `hold_from` 为 `launch_timeout` 或 `launch_failed` 时，`launch_probe_hold_at` 为隔离起点，旧卡用启动截止时间估算。`launch_hold_billing=true` 表示已核对清单仍见原实例活跃，按持续计费提示，`null` 表示待核实。隔离外省略该字段。暂存证明和推送去重键不返回。
 - 启动先建实例守护目录再打开一次性环境。执行回包丢失后，供给端须确认已删除该环境，复核原端点仍在线、守护目录从未创建、GPU 无计算进程且显存归零、本次输出与断点目录无产物，才可随 `lost` 返回原启动 `control_gen` 和 `unstarted`。其中 `no_entry`、`no_compute`、`no_output` 须均为真，`attempt_id`、`lease_id`、`lease_gen` 须匹配。旧端或证据不全继续隔离。
 - 仅启动超时或失败隔离可用此证明。其他操作在途、切主冻结或供给清单暂未对账时，原卡保留证明，结束远端探测。巡检和同回执重放只在原复核窗口内重验，不增加探测次数。证明绑定原池、会话、端点、主机、实例、任务、启动编号、控制代次、启动轮次、探测序号、尝试和租约代次。
@@ -504,7 +505,7 @@ Schema v10 新增 `colab_public_submissions`。池配置的 `provider_state.publ
   - 看板完成同步交换并提交事务后才返回 `sync_exchange_ok=true`，即使本轮没有写入也可确认。供给端只在完整采样获 `reconcile_accepted=true`、本机同代对账完成且交换获确认后采用 `sync_assignments[]`。可选 `sync_deferred[]` 列出本轮暂不能核对的尝试编号，这些回执留待补发。其余尝试以确认的计划为准，空列表撤销全部传输授权。只清理本次已发且已结清或被撤销的回执，保留传输期间新到的回执。
   - 仅收到 HTTP 200、会话查询失败、切主冻结、旧看板缺确认或计划不完整时，供给端暂停新动作，保留普通和共享槽回执，按原周期重发。撤销或暂停后即使再收到相同计划，旧任务也不能借新授权继续传输。
   - 自动上传核验清单后，`push_out` 随 `final_ok=true` 返回 `final_gen`、任务、租约、启动身份与成员目录 `member_folder_id`，`folder_id` 仍指产物目录。旧端字段不全时供给端用 `inspect_drive` 复核。供给端按完整计划保存 `verified` 回执，心跳重发至看板回显匹配摘要，再由 VM 在锁内核对本代身份、产物目录和两份代次并接受 `accept`。仅有摘要仍下发计划，双端确认后等待 `cleaned` 期间停发。热卡准备就绪、尚未开始计算时不派上传检查。
-  - 自动准备、断点和产物回传共用心跳给出的 `remaining_s`，声明公共资源的准备阶段最多 1200 秒，其余每轮最多 300 秒。传输有进展时，VM 每隔至少 15 秒发一行固定心跳。连续 60 秒无输出即超时，首次瞬断约 5 秒后可在后续心跳重试。脚本探测不带凭据，每次上传凭据前重查租约。探测、上传凭据、异常补删各限 15、20、15 秒。元数据和小文件请求最多 20 秒，分块传输单次最多 90 秒。供给端日志仅记池与会话摘要、阶段、尝试序号、步骤、耗时和错误分类。
+  - 自动准备、断点和产物回传共用心跳给出的 `remaining_s`，声明公共资源的准备阶段最多 1200 秒，其余每轮最多 300 秒。传输有进展时，VM 每隔至少 15 秒发一行固定心跳。连续 60 秒无输出即超时，首次瞬断约 5 秒后可在后续心跳重试。受管同步在同一独立内核中核对脚本 SHA-256、按需原子安装并执行。正常首次准备和启动各建一个内核。每次上传一次性凭据前重查租约，上传限 20 秒，异常补删限 15 秒。元数据和小文件请求最多 20 秒，分块传输单次最多 90 秒。供给端日志仅记池与会话摘要、阶段、尝试序号、步骤、耗时和错误分类。
   - 热卡首槽准备取消、失败或启动拒收后进入 `reconcile_hold`，追加槽只锁本次追加。供给端声明 `sync_protocol=1` 和 `prepare_cancel_protocol=2` 才接收 `cancel_prepare`。实例保留 `guard_version=1`，检查返回 `prepare_cancel_capability`。仅 `native` 与已审计的 `legacy_generation` 可写。实例心跳的 `cancel_guard` 限最近四条，供给端按目标查询。回执 `prepare_cancelled` 须带同启动号、同尝试及代次的持久记录，目标仍在准备、活跃或已声明释放时拒收。旧供给端可等待实例心跳证明。
   - `cancel_errors` 每批轮转 16 条，只报尝试身份、短码、能力、步骤、次数、授权序号和退避等状态。`cancel_progress` 持久化 `cancel_protocol`、`cancel_mode`、`compat_attempts`、`last_step`、时间基线和证明。`normal` 正常撤销，前代拒收后仅无释卡意图的空闲单槽可领 `compat` 授权，同一目标最多三次。协议未知、不支持、授权失效或耗尽次数改为 `probe_only`，每 300 秒只读复核。
   - 撤销后复核原尝试未执行、无竞争租约和任务、实例与供给端均确认空闲且结果安全。追加撤销不动邻槽。首槽先兑现释卡，登记停卡成功才清意图。否则连续三次启动失败保留 `reconcile_hold` 并标记 `start_failed`，其余恢复 `warm_idle`，沿用原空闲起点。断连期间下一单不计准备时间。
