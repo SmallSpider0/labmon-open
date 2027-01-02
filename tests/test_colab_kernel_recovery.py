@@ -55,11 +55,15 @@ class RecoveryTest(AssignmentFixture, LargeTest):
                 r = book.intent()
                 book.change(r.generation, "starting", kernel_id="managed")
                 book.clear(r.generation)
-        with self.assertRaises(relay.ProbeError) as failure:
-            relay._exec_result(*self.call("exec", source="probe", entry="launch_detached"), {})
-        self.assertEqual(failure.exception.diagnostics("execute"),
-                         dict(probe_stage="kernel_budget", probe_cause="create_limit_60s",
-                              create_count_60s=2, create_count_600s=2, exec_state="not_sent"))
+        for _ in range(2):
+            with self.assertRaises(relay.ProbeError) as failure:
+                relay._exec_result(*self.call("exec", source="probe", entry="launch_detached"), {})
+            self.assertTrue(failure.exception.before_exec)
+            self.assertEqual(failure.exception.diagnostics("execute"),
+                             dict(probe_stage="kernel_budget", probe_cause="create_limit_60s",
+                                  create_count_60s=2, create_count_600s=2, exec_state="not_sent"))
+            with L.locked(book.key) as reopened:
+                self.assertEqual(reopened.record, book.record)
         self.assertFalse(self.events.exists())
 
     def test_late_response_never_creates_twice(self):

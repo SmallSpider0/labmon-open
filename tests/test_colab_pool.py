@@ -1287,6 +1287,18 @@ class ColabPoolCapsScopeAndHttpTest(MediumTest):
 
 
 class ColabPoolSmallUnitTest(SmallTest):
+    def test_budget_wait_at_retry_cap_keeps_round_and_delay(self):
+        from labmon.colab_pool.provider import launch_followup
+        identity = dict(session_name="demo", instance_id="vm", endpoint="ep", host_id="host",
+                        pool_id="pool", launch_retry=2, launch_probe_seq=3)
+        cmd = dict(op="launch_worker", op_id="first", payload=dict(identity, project="demo"))
+        ack = dict(identity, error_kind="probe_error", retryable=True, probe_stage="kernel_budget",
+                   probe_cause="cooldown", exec_state="not_sent", probe_wait_s=37)
+        next_cmd = launch_followup(cmd, ack, T0)
+        self.assertEqual(next_cmd["retry_at"], T0 + 37)
+        self.assertEqual(next_cmd["payload"], dict(cmd["payload"], launch_probe_seq=4, probe_only=False))
+        self.assertIs(launch_followup(next_cmd, ack, T0 + 1), next_cmd)
+
     def test_launch_followup_replay_and_cap(self):
         from labmon.colab_pool.provider import launch_followup
         identity = dict(session_name="demo", instance_id="vm")

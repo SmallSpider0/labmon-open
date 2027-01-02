@@ -48,6 +48,25 @@ class LedgerTest(SmallTest):
                 book.intent()
         self.assertFalse(book.record.kernel_id)
 
+    def test_long_window_wins_across_restart_and_retirement(self):
+        for moment in (1000, 1030, 1080, 1120):
+            self.clock.set(moment)
+            with L.locked(self.key) as book:
+                gen = book.intent().generation
+                book.change(gen, "starting", kernel_id="control")
+                book.clear(gen)
+        for moment, short in ((1126.4, 2), (1140, 1), (1599.9, 0)):
+            self.clock.set(moment)
+            with L.locked(self.key) as book, self.assertRaises(L.Blocked) as caught:
+                book.intent()
+            self.assertEqual(caught.exception.probe_cause, "create_limit_600s")
+            self.assertEqual(caught.exception.counts, dict(create_count_60s=short, create_count_600s=4))
+            self.assertEqual(caught.exception.next_retry_at, 1600)
+            self.assertEqual(book.record.attempts, [1000, 1030, 1080, 1120])
+        self.clock.set(1600)
+        with L.locked(self.key) as book:
+            self.assertEqual(book.intent().attempts, [1030, 1080, 1120, 1600])
+
     def test_corrupt_or_misplaced_record_freezes(self):
         with L.locked(self.key) as book:
             book.change(book.intent().generation, "leased", kernel_id="control")

@@ -57,7 +57,7 @@ from .pools import (
     need_pool_owner, need_card_release, save_drive_summary,
 )
 from .provider import (
-    public_assignment, launch_action, launch_probe_allowed, launch_probe_delay, LAUNCH_BACKOFF_S, _sample_order,
+    public_assignment, launch_action, launch_probe_allowed, launch_probe_delay, launch_retry_at, _sample_order,
     _advance_sample_watermark_in_tx, _ensure_lease_owner_checked_in_tx, flush_pool_side_effects,
     is_pool_dispatch_frozen, is_pool_lease_frozen,
 )
@@ -1609,8 +1609,9 @@ def _reclaimed_but_live(pid, card, now):
     return any(s.get("endpoint") == endpoint for s in pstat.get("sessions") or ())
 
 
-def _record_probe_error(card, detail, now):
-    card["probe_error_count"] = int(card.get("probe_error_count") or 0) + 1
+def _record_probe_error(card, detail, now, *, count=True):
+    if count:
+        card["probe_error_count"] = int(card.get("probe_error_count") or 0) + 1
     card["last_probe_error"] = detail or "probe_error"
     card["last_probe_error_at"] = round(now, 3)
 
@@ -1629,7 +1630,7 @@ def _launch_evidence(body):
     if body.get("ok"):
         return "alive"
     kind = body.get("error_kind")
-    if kind == "probe_error" and body.get("retryable") is True:
+    if kind == "probe_error" and body.get("retryable") is True and launch_action(body) != "probe_retry":
         return "before_exec"
     return kind if kind in ("lost", "reclaimed", "probe_error") else "launch_failed"
 
@@ -1646,7 +1647,7 @@ def _launch_error_detail(body, code, out):
     return body, CC.failure_summary(detail, "" if code == "launch_failed" else kind)
 
 
-def _record_launch_failure(card, body, code, detail, now):
+def _record_launch_failure(card, body, code, detail, now, action):
     fields = CC.probe_fields(body)
     if "launch_probe_first_error_at" not in card:
         card.update(launch_probe_first_stage=fields["probe_stage"], launch_probe_first_cause=fields["probe_cause"])
@@ -1656,28 +1657,42 @@ def _record_launch_failure(card, body, code, detail, now):
         card["launch_lost_count"] = card.get("launch_lost_count", 0) + 1
         return
     card.update(fields)
-    _record_probe_error(card, detail, now)
+    _record_probe_error(card, detail, now, count=action != "budget_wait")
 
 
-def _retry_launch(card, body, code, now, out, proved):
+def _retry_launch(card, body, code, now, out, proved, action):
+    if not body.get("can_retry_launch") or card["state"] != "launching" or card.get("process_started"):
+        return False
+    deadline = card.get("launch_deadline") or 0
+    retry_at = launch_retry_at(body, action, now)
+    if action == "budget_wait" and card.get("launch_claimed") == card["launch_op_id"]:
+        # 未发送的启动沿用本轮和原截止，只推进回执序号。到期由看板重签。
+        out["retry_at"] = retry_at
+        if retry_at >= deadline:
+            return False
+        card["launch_probe_next_at"] = retry_at
+        out["action"] = action
+        return True
+    if action != "launch_retry" or retry_at >= deadline:
+        return False
     # 同一次预约的每轮执行都要可排除，末轮的证明不能替前一轮背书。
     if code == "lost" and not proved:
         card["launch_unverified"] = True
     card.pop("launch_claimed", None)
     card.update(launch_retry=body.get("launch_retry", 0) + 1)
     card.pop("launch_probe_seq", None)
-    out.update(action="launch_retry", retry_at=now + LAUNCH_BACKOFF_S)
+    out.update(action=action, retry_at=retry_at)
+    return True
 
 
 def _launch_failure(card, body, code, now, out, proved):
     """启动截止只撤回执行权限。隔离后仍接收原进程的只读证据。"""
     body, detail = _launch_error_detail(body, code, out)
-    _record_launch_failure(card, body, code, detail, now)
     deadline = card.get("launch_deadline") or 0
     action = launch_action(body)
-    if (action == "launch_retry" and body.get("can_retry_launch") and card["state"] == "launching"
-            and now + LAUNCH_BACKOFF_S < deadline and not card.get("process_started")):
-        return _retry_launch(card, body, code, now, out, proved)
+    _record_launch_failure(card, body, code, detail, now, action)
+    if _retry_launch(card, body, code, now, out, proved, action):
+        return
     if card["state"] == "launching" and now >= deadline:
         freeze_card(card, "launch_failed", "Agent 启动失败，待核对实例和任务", now=now)
     if action == "probe_retry":
@@ -1761,7 +1776,7 @@ def _launch_proof(card, body):
 
 def _cached_launch_result(entry, body):
     cached = entry.get("result") or {}
-    if (cached and cached.get("action") not in ("launch_retry", "probe_retry")
+    if (cached and cached.get("action") not in ("launch_retry", "probe_retry", "budget_wait")
             and all(body.get(k) == cached.get(k) for k in ("session_name", "instance_id"))):
         return dict(cached, idempotent_replay=True)
     return {"ignored": True}

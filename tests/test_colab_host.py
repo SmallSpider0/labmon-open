@@ -3661,6 +3661,68 @@ class UnnamedSessionsTest(MediumTest):
         self.assertEqual(self.web_calls, ["upload", "exec", "exec", "exec", "exec", "stop"])
         self.assertEqual(self.live, [("other", "other")])
 
+    def _drive_launch_job(self, kind):
+        from tests.test_colab_drive import _make_drive_opener
+        from tests.test_colab_drive_setup import MemoryDrive
+        host = self.daemon
+        host.sharing.provider = CD.DriveAuthProvider(clock=lambda: 1, opener=_make_drive_opener(MemoryDrive()),
+            credential_source=lambda: dict(access_token="tok-valid-1", expires_at=3200,
+                                           granted_scopes=["https://www.googleapis.com/auth/drive"]))
+        host.sharing.path = self.tmp / "drive.json"
+        self.assertTrue(host.sharing.probe()["drive_sync_ready"])
+        self.enterContext(mock.patch.object(CC, "MIN_INTERVAL", 0))
+        self.enterContext(mock.patch.object(host.auto_sync.pool, "submit"))
+        self.live = [] if kind == "pool" else [("?" if kind == "web" else "manual", "fixture-a")]
+        if kind == "pool":
+            host.reconciled = True
+        else:
+            self.assertTrue(host.reconcile_on_startup()["ok"])
+        if kind == "web":
+            CLP.adopt_manual_session(self.pid, endpoint="fixture-a", who=self.owner, t=self.now)
+        elif kind == "named":
+            CLP.adopt_manual_session(self.pid, "manual", who=self.owner, t=self.now)
+        host.send_heartbeat(sessions=[] if kind == "pool" else None)
+        _enqueue_pool_job(self.pid, "proj-a", "jobs.txt", "train | echo ok # gpu=T4 drive=demo", self.owner, t=self.now)
+        result = CLP.colab_grab_tick(self.pid, t=self.now)["pools"][self.pid]
+        if kind == "pool":
+            new, = result["dispatched"]
+            self.name = new["session_name"]
+            self.assertTrue(host.handle_command(dict(op_id=new["op_id"], op="new", payload=new))["ok"])
+        host.send_heartbeat()
+        job, = host.auto_sync.current.values()
+        self.assertEqual(job["drive_stage"], "preparing")
+        return job
+
+    def _drive_cold_start(self, kind):
+        from labmon import colab_kernel_ledger as ledger
+        from tests.test_colab_auto_sync import cold_kernels
+        job = self._drive_launch_job(kind)
+        host = self.daemon
+        with cold_kernels(self, host, job) as events:
+            host.auto_sync.step(job)
+            receipt, = host.auto_sync.receipts()
+            self.assertEqual(receipt["state"], "ready")
+            host.send_heartbeat(sessions=[dict(name=self.live[0][0], endpoint=job["endpoint"], accel="T4")])
+            cmd = self._poll_launch(0)
+            self.assertEqual(cmd["op_id"], job["vm_launch_op_id"])
+            self.assertTrue(host.handle_command(cmd)["ok"])
+        self.assertEqual(events, ["POST", "drive_sync", "DELETE control-1", "POST", "launch_detached", "DELETE control-2"])
+        with ledger.locked(ledger.digest(job["endpoint"])) as book:
+            self.assertEqual((book.record.state, book.record.generation), ("empty", 2))
+            self.assertEqual(book.create_counts(book.record.updated), dict(create_count_60s=2, create_count_600s=2))
+        self.assertTrue(self._launch_card()["process_started"])
+        CLP.on_ephemeral_agent_synced(self._late_sync(self._launch_card()), t=self.now+2)
+        self.assertEqual(self._launch_card()["state"], "busy")
+
+    def test_web_drive_cold_start(self):
+        self._drive_cold_start("web")
+
+    def test_named_drive_cold_start(self):
+        self._drive_cold_start("named")
+
+    def test_pool_drive_cold_start(self):
+        self._drive_cold_start("pool")
+
     def test_web_prepare_receipts_before_first_launch(self):
         host = self.daemon
         card = self.web_adopt()
@@ -4126,9 +4188,10 @@ class UnnamedSessionsTest(MediumTest):
             for delay in (5, 15, 30):
                 acks.append(self.daemon.handle_command(self._poll_launch(delay)))
             self.assertEqual(acks[-1]["error_kind"], "lost")
-            self.assertEqual(acks[1]["probe_stage"], "guard_status")
+            self.assertEqual(acks[1]["probe_stage"], "execute")
+            self.assertEqual(acks[1]["exec_state"], "submitted_unknown")
             self.assertEqual(CC.probe_fields(acks[2]), latest)
-            self.assertFalse(acks[0]["retryable"])
+            self.assertTrue(acks[0]["retryable"])
         join_colab_pool(self.pid, "bob", who=self.owner, t=self.now)
         def views(who):
             overview = next(p for p in CLP.overview_pools_for_user(who, snap={"generated": self.now})
@@ -4140,7 +4203,7 @@ class UnnamedSessionsTest(MediumTest):
             self.assertEqual(CC.probe_fields(card), latest)
             self.assertEqual((card["launch_probe_first_stage"], card["launch_probe_first_cause"]),
                              ("kernel_budget", "create_limit_60s"))
-            self.assertEqual((card["probe_error_count"], card["launch_lost_count"], card["launch_probe_count"]), (3, 1, 4))
+            self.assertEqual((card["probe_error_count"], card["launch_lost_count"], card["launch_probe_count"]), (2, 1, 4))
             self.assertEqual(card["launch_probe_code"], "lost")
             for marker in ("SECRET", "endpoint.invalid", cmd["payload"]["agent_token"]):
                 self.assertNotIn(marker, str(log.call_args_list) + str(acks) + str(card))
@@ -4171,6 +4234,129 @@ class UnnamedSessionsTest(MediumTest):
         self.assertEqual([e["msg"] for e in events], ["已登记临时 Agent，等待远端首次同步"] * 2)
         self.assertEqual(self._launch_card()["state"], "launching")
         self.assertFalse(EP.load_json(EP._file(cmd["payload"]["host_id"]), {}).get("synced_once"))
+
+    def _kernel_block(self, until, cause="create_limit_60s"):
+        fields = dict(probe_stage="kernel_budget", probe_cause=cause, exec_state="not_sent",
+                      create_count_60s=2, create_count_600s=4 if cause == "create_limit_600s" else 2)
+        reply = json.dumps([f"控制内核 cooldown next_retry_at={int(until)}", fields])
+        with self.assertRaises(CR.ProbeError) as failure:
+            CR._exec_result(*CC._reply(reply, "exec"), {})
+        return failure.exception
+
+    def test_launch_budget_wait_restarts_same_round_after_reopen(self):
+        self.enterContext(mock.patch.object(CC, "MIN_INTERVAL", 0))
+        cmd = self._cold_launch()
+        host, oid = self.daemon, cmd["op_id"]
+        deadline = self._launch_card()["launch_deadline"]
+        faults = [self._kernel_block(self.now + n) for n in (40, 60)]
+        with mock.patch.object(CR, "exec_remote", side_effect=[*faults, dict(pid=43, guard_version=1, guard_pid=44)]) as remote:
+            current = cmd
+            for seq, delay in enumerate((40, 20)):
+                ack = host.handle_command(current)
+                self.assertEqual((ack["exec_state"], ack["probe_wait_s"]), ("not_sent", delay))
+                card = self._launch_card()
+                self.assertEqual(card["launch_probe_next_at"], self.now + delay)
+                self.assertEqual((card["probe_error_count"], card["launch_lost_count"], card["launch_probe_count"]), (0, 0, seq+1))
+                self.assertEqual(card["launch_deadline"], deadline)
+                host.state = CH.ProviderLocalState(self.tmp / "host.json", self.pid)
+                AG._PROV_HUBS.clear()
+                self.assertIsNone(host.state.get_inflight(oid))
+                self.now += delay - 1
+                host._probe_due_launches()
+                self.assertFalse(AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"])
+                self.assertEqual(remote.call_count, seq + 1)
+                current = self._poll_launch(1)
+                self.assertEqual(current["op_id"], oid)
+                pl = current["payload"]
+                self.assertEqual((pl["launch_retry"], pl["launch_probe_seq"], pl["probe_only"]), (0, seq + 1, False))
+                self.assertEqual(pl["launch_budget_s"], deadline - self.now)
+                for key in ("session_name", "instance_id", "endpoint", "host_id", "lease_id", "attempt_id"):
+                    self.assertEqual(pl[key], cmd["payload"][key])
+            self.assertTrue(host.handle_command(current)["ok"])
+            self.assertTrue(host.handle_command(cmd)["ok"])
+            self.assertEqual([call.args[2] for call in remote.call_args_list], ["launch_detached"] * 3)
+        self.assertTrue(self._launch_card()["process_started"])
+
+    def test_long_budget_wait_cannot_extend_launch_or_probe(self):
+        cmd = self._cold_launch()
+        self._change_launch(lambda c, g, v: v.update(launch_unverified=True))
+        fault = self._kernel_block(self.now+474, "create_limit_600s")
+        with mock.patch.object(CR, "exec_remote", side_effect=fault) as remote:
+            ack = self.daemon.handle_command(cmd)
+            self.assertEqual((ack["probe_wait_s"], ack["create_count_600s"]), (474, 4))
+            self.now += 474
+            self.daemon.send_heartbeat()
+            CLP.colab_grab_tick(self.pid, t=self.now)
+            self.daemon._probe_due_launches()
+            self.assertFalse(AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"])
+            remote.assert_called_once()
+        card = CLP.get_pool(self.pid)["provider_state"]["grab"]["warm_cards"][self.name]
+        self.assertEqual((card["state"], card["launch_probe_code"]), ("reconcile_hold", "before_exec"))
+        self.assertTrue(card["launch_unverified"])
+        self.assertEqual((card["launch_retry"], card["launch_lost_count"]), (0, 0))
+
+    def test_budget_wait_ack_replay_does_not_shift_or_upgrade(self):
+        self.enterContext(mock.patch.object(CC, "MIN_INTERVAL", 0))
+        cmd = self._cold_launch()
+        host = self.daemon
+        until = self.now + 25
+        fault = self._kernel_block(until)
+        with mock.patch.object(CR, "exec_remote", side_effect=fault) as remote:
+            with mock.patch.object(AG, "_provider_write_outbox_snapshot", side_effect=OSError("合成写入失败")):
+                with self.assertRaises(OSError):
+                    host.handle_command(cmd)
+            host.state = CH.ProviderLocalState(self.tmp / "host.json", self.pid)
+            _, ack = host.state.pending_ack_items()[0]
+            self.now += 3
+            host._flush_pending_acks()
+            self.assertFalse(host.state.pending_ack_items())
+            card = self._launch_card()
+            self.assertEqual((card["launch_probe_next_at"], card["launch_probe_count"]), (until, 1))
+            self.assertEqual(card["last_probe_error"], "控制内核阻断")
+            self.assertTrue(CLP.handle_provider_ack(self.pid, ack, provider_id="p1", t=self.now)["ignored"])
+            self.assertIsNone(CLP.materialize_provider_command(self.pid, cmd, t=self.now))
+            fresh = self._poll_launch(22)
+            for change in (dict(probe_only=True), dict(endpoint="other"), dict(launch_probe_seq=2), dict(launch_retry=1)):
+                stale = dict(fresh, payload=dict(fresh["payload"], **change))
+                self.assertFalse(host.handle_command(stale)["ok"])
+            remote.assert_called_once()
+            self.assertEqual(self._launch_card()["launch_probe_count"], 1)
+
+    def test_budget_on_readonly_probe_cannot_replay_submitted_launch(self):
+        cmd = self._cold_launch()
+        pl = cmd["payload"]
+        status = dict(guard_version=1, instance_id=pl["instance_id"], vm_launch_op_id=cmd["op_id"],
+                      agent_pid=42, agent_starttime=123)
+        fields = dict(probe_stage="execute", probe_cause="connection_failed", exec_state="submitted_unknown")
+        with self.assertRaises(CR.ProbeError) as failure:
+            CR._exec_result(*CC._reply(json.dumps(["connection reset", fields]), "exec"), {})
+        faults = [failure.exception, self._kernel_block(self.now+50), status, dict(alive=True)]
+        with mock.patch.object(CR, "exec_remote", side_effect=faults) as remote:
+            self.assertEqual(self.daemon.handle_command(cmd)["exec_state"], "submitted_unknown")
+            probe = self._poll_launch()
+            self.assertTrue(probe["payload"]["probe_only"])
+            ack = self.daemon.handle_command(probe)
+            self.assertEqual((ack["exec_state"], ack["reconciled"]), ("not_sent", True))
+            self.daemon.state = CH.ProviderLocalState(self.tmp / "host.json", self.pid)
+            self.now += 44
+            self.daemon._probe_due_launches()
+            self.assertEqual(remote.call_count, 2)
+            follow = self._poll_launch(1)
+            self.assertTrue(follow["payload"]["probe_only"])
+            self.assertNotIn("agent_token", follow["payload"])
+            self.assertTrue(self.daemon.handle_command(follow)["ok"])
+            self.assertEqual([c.args[2] for c in remote.call_args_list],
+                             ["launch_detached", "guard_status", "guard_status", "launch_check"])
+
+    def test_old_kernel_ack_without_exec_state_stays_readonly(self):
+        cmd = self._cold_launch()
+        result = self._launch_reply(cmd, "probe_error", probe_stage="kernel_budget",
+                                    probe_cause="cooldown", probe_wait_s=40)
+        self.assertEqual((result["action"], result["retry_at"]), ("probe_retry", self.now + 40))
+        self.assertIsNone(self._launch_card()["exec_state"])
+        follow = self._poll_launch(40)
+        self.assertTrue(follow["payload"]["probe_only"])
+        self.assertNotIn("agent_token", follow["payload"])
 
     def test_launch_probe_respects_kernel_cooldown_and_pending_ack(self):
         cmd = self._cold_launch()

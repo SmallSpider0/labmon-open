@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any, Mapping, Sequence
 
 from ..i18n import notice
+from .. import colab_cli as CC
 from .. import fleetgrab as FG
 from .. import lease as LS
 from .. import store as DB
@@ -528,19 +529,40 @@ def launch_unstarted(body, expected):
 
 
 def launch_action(body):
-    """只有执行前失败或明确丢失可重启。只读复核不消耗启动次数。"""
-    if body.get("ok") or body.get("error_kind") not in ("probe_error", "lost"):
+    """预算等待沿用原启动轮次。复探自身未发出也不能证明启动未发出。"""
+    kind = body.get("error_kind")
+    if body.get("ok") or kind not in ("probe_error", "lost"):
         return None
-    if body.get("retryable") is True:
-        count = body.get("launch_retry", 0)
-        return "launch_retry" if type(count) is int and 0 <= count < LAUNCH_RETRY_LIMIT else None
-    return "probe_retry" if body.get("error_kind") == "probe_error" else None
+    if body.get("retryable") is not True:
+        return "probe_retry" if kind == "probe_error" else None
+    if kind == "probe_error":
+        if body.get("reconciled") or body.get("exec_state") == "submitted_unknown":
+            return "probe_retry"
+        if CC.kernel_budget_wait(body):
+            return "budget_wait"
+        if body.get("probe_stage") in ("kernel_budget", "kernel_create") or body.get("probe_wait_s"):
+            return "probe_retry"
+    count = body.get("launch_retry", 0)
+    return "launch_retry" if type(count) is int and 0 <= count < LAUNCH_RETRY_LIMIT else None
 
 
-def launch_ack_matches(payload, body):
+def launch_ack_matches(payload, body, *, resume=False):
     keys = ("session_name", "instance_id", "endpoint", "host_id", "pool_id")
-    return (body.get("launch_retry", 0) == payload.get("launch_retry", 0)
-            and all(not body.get(k) or body[k] == payload.get(k) for k in keys))
+    if body.get("launch_retry", 0) != payload.get("launch_retry", 0):
+        return False
+    if launch_action(body) == "budget_wait":
+        # 看板只收原指令本序号的回执，供给端只执行重签的下一序号。
+        seq = body.get("launch_probe_seq")
+        return (type(seq) is int and payload.get("launch_probe_seq", 0) == seq + int(resume)
+                and not payload.get("probe_only") and bool(payload.get("project"))
+                and all(body.get(k) and body[k] == payload.get(k) for k in keys))
+    return all(not body.get(k) or body[k] == payload.get(k) for k in keys)
+
+
+def launch_retry_at(body, action, now):
+    """预算等待采用供给端返回的剩余秒数，普通启动重试沿用固定退避。"""
+    wait = body.get("probe_wait_s") if action == "budget_wait" else None
+    return now + (wait if type(wait) in (int, float) and wait > 0 else LAUNCH_BACKOFF_S)
 
 
 def launch_followup(cmd, body, now, decision=None):
@@ -548,11 +570,11 @@ def launch_followup(cmd, body, now, decision=None):
     payload = cmd["payload"]
     count = payload.get("launch_retry", 0)
     if decision is None:
-        decision = dict(action=launch_action(body))
+        decision = dict(action=launch_action(body), launch_probe_seq=body.get("launch_probe_seq", 0))
     if not launch_ack_matches(payload, body) or decision.get("ignored"):
         return cmd
     action = decision.get("action")
-    if action not in ("probe_retry", "launch_retry"):
+    if action not in ("probe_retry", "launch_retry", "budget_wait"):
         return None
     retry = action == "launch_retry"
     if retry and not all(body.get(k) for k in ("session_name", "instance_id")):
@@ -560,8 +582,8 @@ def launch_followup(cmd, body, now, decision=None):
     seq = decision.get("launch_probe_seq", 0) + 1
     if not retry and payload.get("launch_probe_seq", 0) >= seq:
         return cmd
-    updated = dict(cmd, retry_at=decision.get("retry_at", now + LAUNCH_BACKOFF_S),
-                   payload=dict(payload, probe_only=not retry, launch_retry=count + int(retry),
+    updated = dict(cmd, retry_at=decision.get("retry_at") or launch_retry_at(body, action, now),
+                   payload=dict(payload, probe_only=action == "probe_retry", launch_retry=count + int(retry),
                                 launch_probe_seq=0 if retry else seq))
     updated.pop("picked_at", None)
     return updated
@@ -578,8 +600,13 @@ def _command_matches_card(card, payload):
 
 
 def _launch_open(card, payload, now):
+    due = card.get("launch_probe_next_at")
+    if due and not (card.get("launch_probe_code") == "before_exec" and now >= due
+                    and card.get("launch_claimed") == card.get("launch_op_id")):
+        return False
     return (card.get("state") == "launching" and now < (card.get("launch_deadline") or 0)
-            and not card.get("process_started") and not card.get("launch_probe_next_at")
+            and not card.get("process_started")
+            and payload.get("launch_probe_seq", 0) == card.get("launch_probe_seq", 0) + int(bool(due))
             and payload.get("launch_retry", 0) == card.get("launch_retry", payload.get("launch_retry", 0)))
 
 
@@ -633,7 +660,9 @@ def _launch_admitted(pid, oid, sname, payload, now, defer, *, claim=False):
             if claim:
                 card.pop("prev_instance_id", None)
                 card.pop("launch_probe_code", None)
+                card.pop("launch_probe_next_at", None)
                 card.update(launch_claimed=oid, launch_retry=payload.get("launch_retry", 0),
+                            launch_probe_seq=payload.get("launch_probe_seq", 0),
                             launch_control_gen=payload.get("control_gen"))
                 _save_grab_in_tx(conn, pid, ps, grab, now)
             return True

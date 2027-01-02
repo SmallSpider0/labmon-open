@@ -134,15 +134,17 @@ class RuntimeTest(SmallTest):
         self.assertEqual((len(r.attempts), r.create_failures, r.create_after), (3, 0, 0))
         self.assertEqual(self.events, [("POST", ""), ("GET", "status"), ("POST", ""), ("DELETE", "owned"), ("POST", "")])
 
-    def test_budget_diagnostics_reach_relay_without_changing_retry(self):
+    def test_budget_blocks_before_execute_and_reaches_relay(self):
         def blocked(cause, short, long, retry_at):
+            self.rt.execute.reset_mock()
             with self.assertRaises(L.Blocked) as caught:
                 self.execute(False)
+            self.rt.execute.assert_not_called()
             data = json.dumps([K._error(caught.exception), self.rt.probe])
             with self.assertRaises(relay.ProbeError) as failure:
                 relay._exec_result(*CC._reply(data, "exec"), {})
             exc = failure.exception
-            self.assertFalse(exc.before_exec)
+            self.assertTrue(exc.before_exec)
             self.assertEqual((exc.kind, exc.next_retry_at), ("kernel_blocked", retry_at))
             self.assertEqual(exc.diagnostics("execute"), dict(probe_stage="kernel_budget", probe_cause=cause,
                              exec_state="not_sent", create_count_60s=short, create_count_600s=long))

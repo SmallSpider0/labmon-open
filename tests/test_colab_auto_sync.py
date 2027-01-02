@@ -7,7 +7,7 @@ import time
 import tempfile
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -20,6 +20,60 @@ from tests._worker_bundle import worker_bundle
 from tests.sizes import SmallTest, MediumTest
 from tests.test_colab_drive import FakeDriveState, _make_drive_opener
 from tests.test_colab_warm_reuse import _register_online_pool_card, _setup_pool_env
+
+
+@contextmanager
+def cold_kernels(case, host, job):
+    """只替换外部传输和远端执行，按真实入口分类、租用、创建和退役。"""
+    from labmon import colab_cli as cli, colab_host, colab_kernel as kernel, colab_kernel_runtime as runtime
+    from tests.test_colab_kernel_runtime import response
+
+    events = []
+    info = SimpleNamespace(url="https://demo.invalid", token="synthetic")
+    row = SimpleNamespace(endpoint=job["endpoint"], runtime_proxy_info=info)
+    native = SimpleNamespace(endpoint=row.endpoint, kernel_id="notebook")
+    state = SimpleNamespace(store=SimpleNamespace(list=lambda: {"original": native}))
+
+    def fetch(method, kid="", **kwargs):
+        if method == "POST":
+            events.append(method)
+            return response(201, "control-" + str(events.count(method)))
+        events.append(method + " " + kid)
+        return response(204)
+
+    def execute(source, idle):
+        case.assertNotIn("tok-valid-1", source)
+        if "_labmon_drive_exec" in source:
+            case.assertIn(CD.sync_script_info()[1], source)
+            case.assertIn(".labmon_env_", source)
+            events.append("drive_sync")
+            result = dict(ok=True, marker="SYNC_IN_OK", cwd_rel=".")
+        else:
+            case.assertIn("launch_detached", source)
+            events.append("launch_detached")
+            result = dict(pid=43, guard_version=1, guard_pid=44)
+        return CR._BEGIN_MARK + json.dumps(result) + CR._END_MARK
+
+    def call(runner, interp, request, deadline, env):
+        case.assertEqual(request["endpoint"], row.endpoint)
+        case.assertFalse(request["reuse"])
+        if request["action"] == "upload_env":
+            return 0, json.dumps(["ok", ""]), ""
+        case.assertEqual(request["action"], "exec")
+        value = kernel._run(dict(request, budget=60), None)
+        return 0, json.dumps(["ok", value]), ""
+
+    sessions = [dict(name=case.live[0][0], endpoint=row.endpoint, accel="T4")]
+    with patch.object(host, "runner", cli.transport), patch.object(cli, "_assignment_call", call), \
+            patch.object(cli, "assignment_python", return_value=Path("synthetic")), \
+            patch.object(CD.EP, "find_colab_bin", return_value="colab"), \
+            patch.object(colab_host, "list_colab_sessions", return_value=(sessions, None, None)), \
+            patch.object(runtime, "assignments", return_value=(state, [row])), \
+            patch.object(runtime.Runtime, "_fetch", side_effect=fetch), patch.object(runtime.Runtime, "connect") as connect, \
+            patch.object(runtime.Runtime, "execute", side_effect=execute):
+        yield events
+    case.assertEqual([c.args[0] for c in connect.call_args_list], ["control-1", "control-2"])
+    case.assertEqual(native.kernel_id, "notebook")
 
 
 class SyncContract(SmallTest):
