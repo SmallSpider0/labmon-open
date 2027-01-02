@@ -1303,7 +1303,7 @@ class ColabPoolSmallUnitTest(SmallTest):
         from labmon.colab_pool.provider import launch_followup
         identity = dict(session_name="demo", instance_id="vm")
         cmd = dict(op="launch_worker", op_id="first", payload=identity)
-        ack = dict(identity, error_kind="probe_error", retryable=True)
+        ack = dict(identity, error_kind="probe_error", retryable=True, exec_state="not_sent", probe_stage="upload_env")
         first = launch_followup(cmd, ack, T0)
         self.assertEqual(first["retry_at"], T0+5)
         self.assertIs(launch_followup(first, ack, T0+1), first)

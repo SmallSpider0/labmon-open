@@ -214,10 +214,24 @@ class AutoSync:
         with self.lock:
             return self._has_pending_work_locked(now=now)
 
+    def _active_on(self, name):
+        return any((key[0] if isinstance(key, tuple) else key) == name for key in self.active)
+
+    def blocks_launch_check(self, name):
+        """仅已完成输入准备、等看板收回执的计划不再占用实例。"""
+        with self.lock:
+            if self._active_on(name):
+                return True
+            if not self.current:
+                return False
+            local = self.host.state.managed_sessions().get(name, {})
+            return any(job.get("drive_stage") != "preparing" or not _saved_receipt(local, job)
+                       for job in self.current.values() if job.get("session_name") == name)
+
     def blocks_delivery_check(self, name):
         # 单槽接管整机；共享槽在同步执行或短时收尾确认期间跳过交付巡检，保留并发 legacy 槽抢救能力。
         with self.lock:
-            if name in self.current or any((key[0] if isinstance(key, tuple) else key) == name for key in self.active):
+            if name in self.current or self._active_on(name):
                 return True
             shared = [(key, job) for key, job in self.current.items() if isinstance(key, tuple) and key[0] == name]
             if not shared:

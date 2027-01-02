@@ -19,7 +19,7 @@ from .attempts import (
     unstarted_job, settle_unstarted, start_excluded, _occupied_pool_slots_in_conn, _enter_releasing_in_tx, _next_queued_job_in_conn, stop_recovered,
 )
 from .leases import (
-    launch_conflict, inspect_recovery_cancel, recovery_allowed, _running_lease_matches, cancel_unsent_append, confirm_running, consume_terminals, _commit_launching_card_running_in_tx, _ephemeral_matches_launch_card,
+    inspect_recovery_cancel, recovery_allowed, _running_lease_matches, cancel_unsent_append, confirm_running, consume_terminals, _commit_launching_card_running_in_tx, _ephemeral_matches_launch_card,
     _mark_card_resetting_in_tx, _reserve_warm_card_launch_in_tx,
 )
 from .pools import _POOL_SELECT
@@ -40,7 +40,7 @@ from .guard import (
     delivery_expired, enter_result_rescue, freeze_card, hold_expired_result, may_have_started,
     recover_cancelled_stops_in_tx, recover_idle_holds_in_tx, reset_requests_release, result_release_decision, supply_blocked,
 )
-from .provider import queue_launch_probe, _ensure_lease_owner_checked_in_tx, _advance_sample_watermark_in_tx, _sample_fresh_for_destructive
+from .provider import launch_conflict, queue_launch_probe, _ensure_lease_owner_checked_in_tx, _advance_sample_watermark_in_tx, _sample_fresh_for_destructive
 
 
 @dataclass(frozen=True)
@@ -202,8 +202,10 @@ def confirm_missing_sessions(grab, heartbeat, requested):
 def _discard_conflicting_proofs(warm, sessions):
     changed = False
     for card in warm.values():
-        if card.get("launch_probe_pending") and launch_conflict(card, sessions):
-            card.pop("launch_probe_pending")
+        if (card.get("launch_probe_pending") or card.get("launch_probe_prior")) and launch_conflict(card, sessions):
+            card.pop("launch_probe_pending", None)
+            if card.pop("launch_probe_prior", None):
+                card["launch_unverified"] = True
             changed = True
     return changed
 

@@ -16,7 +16,7 @@ from .card_lifecycle import (
 )
 from .model import (
     LIVE_SESSION_STATUSES, GRAB_LAUNCH_FAIL_TRIP, _card_end, _json_loads_dict, _queue_cancel_in_tx, card_slots, effective_idle_release_s, is_pool_owned_session,
-    idle_session, managed_unconfirmed_cards, reconciled_sessions, session_changes_blocked, stop_kind,
+    idle_session, managed_unconfirmed_cards, reconciled_sessions, session_changes_blocked, stop_kind, web_binding,
 )
 
 CHANNEL_HOLDS = card_lifecycle.CHANNEL_HOLDS
@@ -434,10 +434,27 @@ def _offline_idle(card, session, occupied, now):
     return _inactive_agent(card, load_json(ephemeral._file(hid), None))
 
 
+def unused_launch_agent(rec):
+    """预注册退役前与网页卡再次接单前，都不得有真实同步、任务或租约。"""
+    blocked = ("jobs", "lost_jobs", "unmatched_running", "attempt_id", "pool_job_id", "pool_lease", "lease_id",
+               "active_slots", "active_attempt_ids", "want_stop", "release_pending")
+    return (rec.get("synced_once") is False and not any(rec.get(k) for k in blocked)
+            and not any(g.get("mem_used") for g in rec.get("gpus") or ()))
+
+
+def _retired_web_launch(card, rec):
+    """回排后网页清单恢复前代空绑定，临时机文件仍指向刚退役的预注册。"""
+    retired = card.get("launch_probe_retired") or {}
+    return (card.get("state") == "warm_idle" and web_binding(card.get("session_name"), card)
+            and rec.get("host_id") == card["host_id"] and rec.get("closing") is True
+            and rec.get("state") == "down" and unused_launch_agent(rec)
+            and all(retired.get(k) and retired[k] == rec.get(k) for k in ("instance_id", "expected_launch_op_id")))
+
+
 def _inactive_agent(card, rec):
     if not rec:
         return True
-    return (rec.get("instance_id") == card["instance_id"] and rec.get("state") != "releasing"
+    return ((rec.get("instance_id") == card["instance_id"] or _retired_web_launch(card, rec)) and rec.get("state") != "releasing"
             and not _vm_stopping(card, rec) and not rec.get("unmatched_running")
             and not any(j.get("status") == "running" for j in rec.get("jobs") or ())
             and not any(g.get("mem_used") for g in rec.get("gpus") or ()))

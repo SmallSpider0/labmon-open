@@ -3462,7 +3462,11 @@ class WebRelaunch(MediumTest):
         launch, = AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"]
         self.assertEqual(launch["op_id"], reserved["launch_op_id"])
         self.assertEqual(launch["payload"]["prev_instance_id"], self.idle["instance_id"])
-        self.assertTrue(model.session_conflict(self.saved_card(), self.idle))
+        claimed = self.saved_card()
+        self.assertFalse(model.session_conflict(claimed, self.idle))
+        self.assertTrue(model.session_conflict(claimed, dict(self.idle, local_busy=True)))
+        self.assertTrue(model.session_conflict(claimed, dict(self.idle, name=self.name)))
+        self.assertTrue(model.session_conflict(dict(claimed, process_started=True), self.idle))
         self.assertTrue(self.beat(instance_id=job["instance_id"], local_busy=True)["reconcile_accepted"])
 
     def test_conflicting_heartbeat(self):

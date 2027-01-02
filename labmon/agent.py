@@ -3365,6 +3365,7 @@ def provider_record_heartbeat(
                 "attempt_id": str(item.get("attempt_id") or "")[:80] or None,
                 "lease_gen": item.get("lease_gen") if type(item.get("lease_gen")) is int else None,
                 "local_busy": item.get("local_busy") if isinstance(item.get("local_busy"), bool) else None,
+                "local_launch_op_id": str(item.get("local_launch_op_id") or "")[:80] or None,
                 "guard_state": str(item.get("guard_state") or "")[:20],
                 "adopted": bool(item.get("adopted")),
                 "host_id": str(item.get("host_id") or "")[:64] or None,
