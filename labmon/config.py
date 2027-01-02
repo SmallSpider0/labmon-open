@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from dataclasses import dataclass
 import datetime
 import difflib
 from .worker.osutil import lock_file, unlock_file
@@ -25,7 +26,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, ParamSpec, Protocol, Sequence, TypeGuard, TypedDict, TypeVar, cast
 from urllib.parse import urlsplit
 
-from . import storage
+from . import storage, util
 from .records import log_events
 from .storage import mount_roots, public_root as public_resource_root, shared_mount_for, shared_mounts  # noqa: F401 — 共享挂载查询沿用原入口
 from .state import file_sig, state_root, write_atomic
@@ -2105,6 +2106,46 @@ def _loopback(addr: str) -> bool:
     return ipaddress.IPv4Address(addr).is_loopback
 
 
+def _sched_config() -> dict:
+    hf = hosts_file()
+    return (_read_toml(hf).get("sched") or {}) if hf.exists() else {}
+
+
+def _active_ovr(d: dict, kind: str, now: float) -> dict:
+    return {p: u for p, u in _sched_ovr(d, kind) if u is not False and (u is None or u > now)}
+
+
+@dataclass(frozen=True)
+class ProjectPauses:
+    """一次选单只读一次配置。单池暂停不下发给普通主机。"""
+
+    global_projects: dict[str, float | None]
+    pools: dict[tuple[str, str], float | None]
+
+    def reason(self, pool: str, project: str) -> str | None:
+        if project in self.global_projects:
+            return "项目已暂停"
+        if (pool, project) in self.pools:
+            return "项目在本池已暂停"
+        return None
+
+
+def project_pauses(t: float | None = None) -> ProjectPauses:
+    d = _sched_config()
+    now = util.now() if t is None else t
+    local = {_pool_pause_target(k): u for k, u in _active_ovr(d, "colab_pause", now).items()}
+    return ProjectPauses(_active_ovr(d, "pause", now), local)
+
+
+def _pool_pause_target(key: str) -> tuple[str, str]:
+    pool, _, project = key.rpartition(":")
+    return pool, project
+
+
+def pool_pause_key(pool: str, project: str) -> str:
+    return f"{pool}:{project}"
+
+
 def sched(t: float | None = None) -> dict:
     """调度设置：用户级主机清单的 [sched]（不放项目的 monitor.toml：项目不能自己给自己提优先级）。看板原样写给各主机的 worker（sched.json），
     缺省值在 worker：half_life_h（项目之间比的 GPU 用量的半衰期，小时）、wait_cap_min（卡在资源上等这么久就不再被越过，只许回填）、
@@ -2112,8 +2153,7 @@ def sched(t: float | None = None) -> dict:
     [sched.pause]、[sched.focus] 是项目级的暂停与优先（所有主机，含之后加入的，#96）：一个项目一行，值是到期时刻（labmon 写的带年份）或 true（无期限），
     下发成 {项目: 到期 epoch 秒 | None}；已到期的（t 缺省现在）与认不出的不下发。
     [sched.target_pause] 按池入口或主机 ID 索引，由 overview._worker_pauses 选出每台的有效规则。"""
-    hf = hosts_file()
-    d = (_read_toml(hf).get("sched") or {}) if hf.exists() else {}
+    d = _sched_config()
     ok = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
     w = {str(k): v for k, v in (d.get("weight") or {}).items() if ok(v)}
     out = {**{k: d[k] for k in ("half_life_h", "wait_cap_min") if ok(d.get(k))}, **({"weight": w} if w else {})}
@@ -2122,7 +2162,7 @@ def sched(t: float | None = None) -> dict:
     if rules:
         out["target_pause"] = rules
     for kind in SCHED_OVR:
-        o = {p: u for p, u in _sched_ovr(d, kind) if u is not False and (u is None or u > now)}
+        o = _active_ovr(d, kind, now)
         if o:
             out[kind] = o
     return out
@@ -2251,30 +2291,38 @@ def pause_by(d: dict | None = None) -> dict[str, str]:
     """项目级暂停是谁下的（#16）：主机清单 [sched.pause_by]，{项目: 账号名}；看板随 [sched.pause] 一起写、一起删，worker 不读。
     没有这一行的暂停（手写的、#16 之前下的）当管理员下的：普通用户撤不掉（users.need_pause）。"""
     if d is None:
-        hf = hosts_file()
-        d = (_read_toml(hf).get("sched") or {}) if hf.exists() else {}
+        d = _sched_config()
     v = d.get("pause_by")
     return {str(p): str(b) for p, b in v.items() if isinstance(b, str)} if isinstance(v, dict) else {}
 
 
+def _sched_until(kind: str, until: float | None) -> float | None:
+    """暂停落盘精确到秒，向上取整，避免提前恢复付费抢卡。"""
+    check_future(until)
+    return math.ceil(until) if kind == "pause" and until is not None else until
+
+
 @_hosts_edit
-def set_sched_ovr(kind: str, project: str, on: bool, until: float | None = None, by: str | None = None) -> str:
+def set_sched_ovr(kind: str, project: str, on: bool, until: float | None = None, by: str | None = None,
+                  *, host: str | None = None) -> str:
     """项目级的暂停（kind pause）、优先（focus）：加（on，until 为到期，None 无期限；已经过去的拒绝）或撤，写主机清单 [sched.<kind>] 里这一行。
     暂停另在同一次写入里记 by（谁下的，[sched.pause_by]；撤的时候一起删，#16）。
-    看板下一轮随 sched.json 写给各在用主机，之后加入的主机也有（#96）；命令行不带 --host 的 pause / focus 与页面调度卡都经它。返回说明。"""
-    if kind not in SCHED_OVR:
+    全局指令随 sched.json 写给各在用主机。host 仅接收已核权的 Colab 池，单池暂停由看板直接执行。"""
+    if kind not in SCHED_OVR or (host and kind != "pause"):
         raise ConfigError(f"不认识的项目级指令 {kind}")
     who = {"pause_by": by if on else None} if kind == "pause" else None
+    sec, key = ("colab_pause", pool_pause_key(host, project)) if host else (kind, project)
+    scope = host or "所有主机"
+    event: dict[str, Any] = {"kind": "override", "act": "add" if on else "rm", "okind": kind, "target": project, "host": host}
     if on:
-        check_future(until)
+        until = _sched_until(kind, until)
         what = sched_ovr_text(kind, project, until)
-        _sched_set(kind, project, fmt_time(until, year=True) if until else True, f"临时指令：{what}（所有主机）",
-                   {"kind": "override", "act": "add", "okind": kind, "target": project, "until": round(until) if until else None}, who)
-        return f"{what}：所有主机（含之后加入的）约 1 分钟内生效"
-    if not _sched_set(kind, project, None, f"撤销临时指令：{SCHED_OVR[kind]} {project}（所有主机）",
-                      {"kind": "override", "act": "rm", "okind": kind, "target": project}, who):
-        return f"{project} 本来就没有{SCHED_OVR[kind]}（所有主机的）"
-    return f"撤销 {project} 的{SCHED_OVR[kind]}：所有主机约 1 分钟内生效"
+        event["until"] = round(until) if until else None
+        _sched_set(sec, key, fmt_time(until, year=True, sec=kind == "pause") if until else True, f"临时指令：{what}（{scope}）", event, who)
+        return f"{what}（{host}）" if host else f"{what}：所有主机（含之后加入的）约 1 分钟内生效"
+    if not _sched_set(sec, key, None, f"撤销临时指令：{SCHED_OVR[kind]} {project}（{scope}）", event, who):
+        return f"{project} 本来就没有{SCHED_OVR[kind]}（{scope}的）"
+    return f"撤销 {project} 的{SCHED_OVR[kind]}：" + (host or "所有主机约 1 分钟内生效")
 
 
 def _target_pauses(d: dict) -> list[dict]:
@@ -2311,18 +2359,20 @@ def expire_sched(t: float | None = None) -> list[str]:
     """删掉主机清单里已到期的目标暂停、项目暂停与优先，各记一条到期记录；看板每轮采集调一次。
     worker 自己也跳过过期的（看板没开时照样到期），这里只是清掉那行、记一笔。认不出的手写值不动（sched 不下发）。返回删了的说明。"""
     t = time.time() if t is None else t
-    hf = hosts_file()
-    d = (_read_toml(hf).get("sched") or {}) if hf.exists() else {}
+    d = _sched_config()
     out = []
     for r in _target_pauses(d):
         if r["until"] is not None and r["until"] <= t:
             out.append(set_target_pause(r["target"], "expire", until=r["until"]))
-    for kind in SCHED_OVR:
-        for p, u in _sched_ovr(d, kind):
+    for sec in (*SCHED_OVR, "colab_pause"):
+        kind = "pause" if sec == "colab_pause" else sec
+        for key, u in _sched_ovr(d, sec):
             if u and u <= t:
+                host, p = _pool_pause_target(key) if sec == "colab_pause" else (None, key)
                 what = f"{SCHED_OVR[kind]} {p}，到 {fmt_time(u)}"
-                _sched_set(kind, p, None, f"临时指令到期：{what}（所有主机）",
-                           {"kind": "override", "act": "expire", "okind": kind, "target": p, "until": round(u)}, {"pause_by": None} if kind == "pause" else None)
+                _sched_set(sec, key, None, f"临时指令到期：{what}（{host or '所有主机'}）",
+                           {"kind": "override", "act": "expire", "okind": kind, "target": p, "host": host, "until": round(u)},
+                           {"pause_by": None} if kind == "pause" else None)
                 out.append(what)
     return out
 

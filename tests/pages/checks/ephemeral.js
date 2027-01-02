@@ -2338,6 +2338,9 @@ module.exports = function register(ctx) {
     const calc = gp => run(C, `colabGrabNextInfo(${JSON.stringify(gp)}, ${now})`);
     const baseTargets = [{accel: "A100", high_mem: true}, {accel: "L4", high_mem: false}];
 
+    const paused = {status: "waiting", project_paused: true, next_retry_at: now + 60};
+    ok(calc({targets: baseTargets, tasks: [paused], tier_cool: {L4: now + 60}}) === null,
+      "项目暂停时旧重试和档位冷却不应产生试抢倒计时");
     // 1. 同时存在 next_retry_at=null（已就绪）与 next_retry_at=now+600（退避中）：绝不被退避任务推迟
     const rNullMix = calc({
       targets: baseTargets,

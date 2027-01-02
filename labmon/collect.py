@@ -48,7 +48,7 @@ from . import users as U
 from . import util
 from . import web_assets as _web
 from .caps import HostCaps, caps_of_entry, host_caps, supports
-from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_PAD_S, STALE_S, ConfigError, effective_group_color, effective_project_color, fleet_server_for_host, fmt_dur, fmt_time, home_key, host_pool, host_quiet_offline, hosts_file, is_shared_host, norm_host_short, parse_time, pick_color, pools, reg_key, sched, stale_limit, user_hosts, with_queues, worker_on
+from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_PAD_S, STALE_S, ConfigError, effective_group_color, effective_project_color, fleet_server_for_host, fmt_dur, fmt_time, home_key, host_pool, host_quiet_offline, hosts_file, is_shared_host, norm_host_short, parse_time, pick_color, pools, project_pauses, reg_key, sched, stale_limit, user_hosts, with_queues, worker_on
 from .fleet import state_file as fleet_state_file, worker_fresh
 from .health import LEASE_WARN_H, job_needs_gpu, lease_end, link_step, status_active_projects, tmp_space_notice
 from ._probe_sample import PROBE_TIMEOUT, host_sample as _host_sample
@@ -5603,7 +5603,7 @@ def _idle_inputs(cfg: dict, probes: dict, glob: dict, out: Path, t: float) -> tu
     files.extend(Path(g["done_when"]["file"]) for g in cfg["groups"] if g.get("done_when"))
     return (PJ.ver_of(repr((cfg, samples, workers))), effective_project_color(cfg, glob.get("colors")),
             tuple(file_sig(path) for path in files), U.perm_sig(), DK.owners_sig(), st_wait,
-            pool_cache.project_sig(DB, pid), DB.project_events_sig(pid, list(hosts)), DB.usage_rev())
+            pool_cache.project_sig(DB, pid, project_pauses()), DB.project_events_sig(pid, list(hosts)), DB.usage_rev())
 
 
 def _reuse_idle(old: _IdleStamp, cfg: dict, out: Path, glob: dict, t: float, interval: float) -> dict | None:

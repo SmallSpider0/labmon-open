@@ -495,6 +495,7 @@ function colabGrabTripKindText(task) {
 
 /** @param {string} st @param {any} [task] */
 function colabGrabStatusMeta(st, task = null) {
+  if (task?.project_paused) return {label: t("colab.grab_st_paused"), cls: "b-mute"};
   if (st === "needs_reconcile" && task?.reconciling_quiet) {
     return {label: t("colab.grab_st_reconciling_quiet"), cls: "b-mute"};
   }
@@ -504,6 +505,8 @@ function colabGrabStatusMeta(st, task = null) {
   const hit = COLAB_GRAB_STATUS[String(st || "")];
   return hit ? {label: t(hit.key), cls: hit.cls} : {label: String(st || t("colab.share_unknown_badge")), cls: "b-mute"};
 }
+
+const colabGrabWaiting = task => task?.status === "waiting" && !task.project_paused;
 
 function colabGrabTaskNeedsAttention(task) {
   return task?.attention?.required === true;
@@ -1410,7 +1413,7 @@ function colabGrabNextInfo(gp, now, pool = null) {
   const rlAt = colabGrabInRateLimit(gp, now) ? Number(gp.rate_limit_until) : null;
   const tierCool = gp.tier_cool && typeof gp.tier_cool === "object" ? gp.tier_cool : {};
   const ineligSet = _colabIneligibleSet(gp.ineligible_tiers);
-  const waitingTasks = tasks.filter(t => t && t.status === "waiting");
+  const waitingTasks = tasks.filter(colabGrabWaiting);
   if (tasks.length && !waitingTasks.length) return null;
   const coolVals = Object.entries(tierCool)
     .filter(([tk, v]) => !ineligSet.has(tk) && typeof v === "number" && Number.isFinite(v) && v > now)
@@ -5821,7 +5824,7 @@ function colabGrabProgressSec(p, now) {
     }
   }
   // 首枪就绪也要启用秒钟，保留原文案。抢救窗与无任务的冷却不触发补读。
-  const waiting = activeTasks.some(t => t?.status === "waiting") && p.provider_online !== false;
+  const waiting = activeTasks.some(colabGrabWaiting) && p.provider_online !== false;
   const timed = nextInfo?.targetAt || nextInfo?.kind === "immediate";
   const clock = timed ? ` data-cgrab-cd="${esc(String(nextInfo.targetAt ?? 0))}" data-cgrab-lbl="${esc(nextInfo.label)}"${nextInfo.kind ? ` data-cgrab-kind="${esc(nextInfo.kind)}"` : ""}${waiting ? " data-cgrab-wait" : ""}` : "";
   const cdHtml = nextInfo

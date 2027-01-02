@@ -160,8 +160,9 @@
 <a id="c109"></a>
 ### 109. 目标暂停、项目级暂停/优先、单次暂停与暂停权限核对
 
-- **唯一实现（全量）**：`config.set_target_pause` / `worker.pure.target_pause_hit`、 `config.set_sched_ovr` / `pause_by` / `expire_sched`、`workerctl.override_each`、`projects.host_ovr`、`users.pause_ok` / `need_pause`、worker `sched_ovr` / `load_overrides`（`once`、`ONCE_HOLD_S`）；页面 `schedFlagSpec` / `schedBtns` / `schedRowControls` / `flagTip`（overview_js/sched.js）
+- **唯一实现（全量）**：`config.set_target_pause` / `worker.pure.target_pause_hit`、 `config.set_sched_ovr` / `project_pauses` / `pause_by` / `expire_sched`、`workerctl.override_each`、`projects.host_ovr`、`users.pause_ok` / `need_pause`、worker `sched_ovr` / `load_overrides`（`once`、`ONCE_HOLD_S`）；页面 `schedFlagSpec` / `schedBtns` / `schedRowControls` / `flagTip`（overview_js/sched.js）
 - **口径**：**目标暂停、项目级暂停/优先、单次暂停与暂停权限核对**：管理员池与主机暂停经 `api.target_override` → `config.set_target_pause` 复用 `_sched_set`、`pause_by`（键前缀 `target:`）和 `expire_sched`。仅 `overview._worker_pauses` 按成员与代领范围分发，`worker.common.sched_ovr` 并入指令。`worker.pure.target_pause_hit` 统一判准入与推演恢复时刻，`target_pause_view` 裁剪名单。全局暂停/优先落盘至 `[sched.pause]`/`[sched.focus]` 并记下达人 `by`；单机操作记入该机 `overrides.json`（普通用户带 `expect_by` 锁内二次核对）。`focus` 对项目主人与管理员开放且仅在同一人名下项目间生效；`pause --now` 生成限时 `once` 指令仅停一次；过期项由 `expire_sched` 每轮清理。
+- **Colab 项目暂停**。`queuectl.expand_override_hosts` 经 `need_pool_member` 核实成员和池是否存在。单池暂停与下达人分别写入 `[sched.colab_pause]` 和 `[sched.pause_by]`，键为 `colab:<池主>:<项目>`，不下发给普通主机。`project_pauses` 与 `sched` 共用 `_active_ovr` 过滤到期指令，`ProjectPauses.reason` 合并全局和单池限制。
 
 <a id="c110"></a>
 ### 110. 看板写给 worker 的文件下发通道

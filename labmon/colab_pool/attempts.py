@@ -13,6 +13,7 @@ from .. import lease as LS
 from .. import projects as PJ
 from .. import store as DB
 from .. import util
+from ..config import project_pauses
 from ..ephemeral_fields import EphemeralError, _fnum
 from ..state import load_json
 from ..worker import pure as WP
@@ -482,6 +483,8 @@ def record_attempt_start(
         _require_project_active(project)
         _expire_stale_leases_committed(pid, now)
         with DB.colab_write_tx("记录 Colab 池任务启动") as conn:
+            if why := project_pauses(now).reason(pid, project):
+                raise ColabPoolError(409, why)
             qrow = conn.execute(
                 "SELECT queue_id FROM colab_queues WHERE pool_id = ? AND project = ? AND jobs_name = ?",
                 (pid, project, jobs_name),
@@ -1590,7 +1593,7 @@ def _job_schedulable_in_conn(
     job = _row_to_sched_job(row, pid)
     if DP.plan_for(job, DP.policy(conn, pid, now)) is None:
         return None
-    if _is_project_archived(job["project"]):
+    if _is_project_archived(job["project"]) or project_pauses(now).reason(pid, job["project"]):
         return None
     if job["submitted_by"] and not _is_member_in_conn(conn, pid, job["submitted_by"]):
         return None
@@ -1686,7 +1689,7 @@ def current_release_permit_in_conn(conn, pid, grab, card, now, idle_s, board_job
 
 
 def _load_queue_in_conn(conn, pid, grab, eff_now, board_jobs, history, context, *, replace,
-                        targets=None, exclude_task_id=None, check_cu_budget=True, fairness=None, provider_state=None):
+                        targets=None, exclude_task_id=None, check_cu_budget=True, fairness=None, provider_state=None, pause_at=None):
     """只加载不随选卡变化的条件。清单占用、在途自占和余额在取队首时判断。"""
     rows = conn.execute(
         "SELECT j.job_id, j.queue_id, j.project, q.jobs_name, j.name, j.line, j.cmd, j.submitted_by, "
@@ -1745,6 +1748,7 @@ def _load_queue_in_conn(conn, pid, grab, eff_now, board_jobs, history, context, 
             context.budget.reserved = _reserved_cu_in_conn(
                 conn, pid, eff_now, grab=grab, exclude_task_ids=excl_tids, budget=context.budget)
     archived = PJ.archived()
+    pauses = project_pauses(eff_now if pause_at is None else pause_at)
     for r in rows:
         job = _row_to_sched_job(r, pid)
         jid, qid, project = job["job_id"], job["queue_id"], job["project"]
@@ -1752,7 +1756,8 @@ def _load_queue_in_conn(conn, pid, grab, eff_now, board_jobs, history, context, 
         estimate_job(job, history)
         timeout, max_cu = _effective_job_limits(job["hints"], default_timeout_min=def_tm, default_max_cu=def_cu)
         job["targets"], job["target_block_reason"] = job_targets(job["hints"], targets)
-        eligible = (DP.plan_for(job, policy) is not None and jid not in excl and user in weights
+        job["pause_reason"] = pauses.reason(pid, project)
+        eligible = (not job["pause_reason"] and DP.plan_for(job, policy) is not None and jid not in excl and user in weights
                     and project not in archived and _job_matches_card(job, None)
                     and _deps_satisfied_for_job(qid, project, job["hints"], *context.deps, board_jobs=board_jobs))
         job.update(eligible=eligible, timeout_min=timeout, member_weight=weights.get(user, 1.0),
@@ -1778,6 +1783,7 @@ def _queue_plan_in_conn(
     now: float | None = None,
     held_cu: float = 0.0,
     forecast: _Forecast | None = None,
+    pause_at: float | None = None,
     fairness: Mapping[str, Any] | None = None,
     include_blocked: bool = False,
     context: _QueueRound | None = None,
@@ -1792,7 +1798,7 @@ def _queue_plan_in_conn(
     if not ctx.loaded:
         _load_queue_in_conn(conn, pid, grab, eff_now, board_jobs, history, ctx, targets=targets,
                             replace=context is not None or not include_inflight_grabs, exclude_task_id=exclude_task_id,
-                            check_cu_budget=check_cu_budget, fairness=fairness, provider_state=provider_state)
+                            check_cu_budget=check_cu_budget, fairness=fairness, provider_state=provider_state, pause_at=pause_at)
     if not ctx.jobs:
         return []
     q_busy = ctx.busy.copy()

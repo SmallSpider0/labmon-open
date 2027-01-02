@@ -96,7 +96,7 @@
   ["POST", "/api/hosts/external/([^/]+)/(test|key|token)", "project", false, false, "ext_host", false],
   ["POST", "/api/override/target-(pause|resume)", "admin", true, true, null, false],
   ["POST", "/api/override/crash-hold/(extend|release)", "project", false, false, "override", false],
-  ["POST", "/api/override/(pause|resume|focus|unfocus)", "project", false, false, "override", false],
+  ["POST", "/api/override/(pause|resume|unpause|focus|unfocus)", "project", false, false, "override", false],
   ["POST", "/api/override/(drain|undrain)", ["admin", "project", "account"], false, false, "drain", false],
   ["POST", "/api/borrow", "admin", true, false, null, true],
   ["GET", "/api/host/maint", "admin", true, true, null, false],

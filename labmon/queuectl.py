@@ -787,12 +787,25 @@ def resolve_pool_target(who: U.Ident | None, project: str, hid: str, *,
     raise QueueError(404, f"未配置算力池 {hid}")
 
 
+def _override_entries(who, host_ids, verb):
+    """只展开共有池。原生队列按成员权限解析为已登记的 Colab 池。"""
+    from . import colabpool as CLP
+    for hid in host_ids:
+        if CLP.is_colab_pool_entry(hid):
+            if verb not in ("pause", "resume"):
+                raise QueueError(400, "Colab 池仅支持项目暂停与恢复")
+            hid = _call_colab_pool(CLP.need_pool_member, hid, who, require_existing=True)
+        yield hid
+
+
 def expand_override_hosts(who: U.Ident | None, project: str, host_ids: list[str], *,
                           verb: str, snap: dict | None = None) -> tuple[list[str], set[str], dict[str, str]]:
     """展开 pause/resume/focus/unfocus 的 --host 列表（唯一实现，#902）：返回 (展开后的主机列表, 退池/孤儿池收尾宿主机集合, 来源池映射 {host: pool_id})。
     仅 pause / resume 对算力池入口走 resolve_pool_target(..., allow_orphan_running=True, allow_orphan_paused=(verb == 'resume'))
     纳入退池与孤儿池在跑及暂停收尾宿主机，并记录每台由池入口展开的主机来源池（同时显式点名为单机时不标池）；
     focus / unfocus 沿用 config.expand_pool_hosts，不对已删孤儿池开放。"""
+    verb = "resume" if verb == "unpause" else verb
+    host_ids = list(_override_entries(who, host_ids, verb))
     if verb not in ("pause", "resume"):
         try:
             return CF.expand_pool_hosts(host_ids, who=who), set(), {}
@@ -1394,6 +1407,8 @@ def _format_ls_queues(project: str, queues_out: list[dict], *, show_all: bool = 
                 lines_out.append(f"[{q['host']}{tag}] {q['root']}/{q['jobs']}  " + i18n.t("cli.joint_counts", lang, **c))
             else:
                 lines_out.append(f"[{q['host']}{tag}] {q['root']}/{q['jobs']}（共 {c['total']}：待跑 {c['pending']} / 在跑 {c['running']} / {done} / 失败 {c['failed']}{vtxt}）")
+            if q.get("paused"):
+                lines_out.append(f"  {q['paused']}")
             if q.get("gpu"):
                 lines_out.append(f"  默认 gpu={q['gpu']}")
             if q.get("error"):

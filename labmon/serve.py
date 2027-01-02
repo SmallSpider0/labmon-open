@@ -2627,7 +2627,7 @@ class Handler(BaseHTTPRequestHandler):
         if body is None:
             return False
         verb = path.rsplit("/", 1)[-1]
-        pid, pause, hosts = _str_field(body, "target"), verb in ("pause", "resume"), _strings(body, "hosts")
+        pid, pause, hosts = _str_field(body, "target"), verb in ("pause", "resume", "unpause"), _strings(body, "hosts")
         U.need_project(who, pid)
         draining_hosts: set[str] = set()
         if hosts:
@@ -2636,7 +2636,7 @@ class Handler(BaseHTTPRequestHandler):
             except QCTL.QueueError as e:
                 raise U.Denied(e.code, e.msg) from e
         for h in hosts:
-            if h not in draining_hosts:
+            if h not in draining_hosts and not CLP.is_colab_pool_entry(h):
                 U.need_host(who, h, write=True)
 
         def guard(host: str | None = None) -> None:
@@ -6034,7 +6034,7 @@ ROUTES = [
     _R("POST", EXT_HOST_ACT.pattern, "project", own="ext_host", handler="_api_hosts_external_act"),
     _R("POST", r"/api/override/target-(pause|resume)", "admin", admin=True, lan=True, handler="_api_target_override"),
     _R("POST", r"/api/override/crash-hold/(extend|release)", "project", own="override", handler="_api_crash_hold"),
-    _R("POST", r"/api/override/(pause|resume|focus|unfocus)", "project", own="override", handler="_api_override"),   # 暂停与优先（#16、#535）：项目主人可操作自己项目（focus 仅同人名下排前）
+    _R("POST", r"/api/override/(pause|resume|unpause|focus|unfocus)", "project", own="override", handler="_api_override"),   # 暂停与优先（#16、#535）：项目主人可操作自己项目（focus 仅同人名下排前）
     _R("POST", r"/api/override/(drain|undrain)", ("admin", "project", U.ACCOUNT), own="drain", handler="_api_override"),
     _R("POST", r"/api/borrow", "admin", admin=True, ops=True, handler="_api_borrow"),                     # 借用：会 ssh 到组内服务器
     _R("GET", r"/api/host/maint", "admin", admin=True, lan=True, handler="_get_host_maint"),

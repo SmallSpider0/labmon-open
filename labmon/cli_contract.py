@@ -5,7 +5,7 @@ import json
 import re
 import unicodedata
 
-OVR = {"pause": ("add", "pause"), "resume": ("rm", "pause"), "focus": ("add", "focus"), "unfocus": ("rm", "focus"),
+OVR = {"pause": ("add", "pause"), "resume": ("rm", "pause"), "unpause": ("rm", "pause"), "focus": ("add", "focus"), "unfocus": ("rm", "focus"),
        "drain": ("add", "drain"), "undrain": ("rm", "drain")}
 WORKER_ACTS = ("start", "stop", "status", "add", "rm", "limit", "fit", "clean", "reset-hist")
 JOB_BAD_RC = 4        # wait --job 都有了结果、但不全是成功（失败、作废、找不到、不会再跑）的退出码；1 是新告警，2、3 已被参数错、配置错占着
