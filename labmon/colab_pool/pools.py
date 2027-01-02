@@ -437,6 +437,8 @@ _PRIVATE_PROBE = {*launch_diagnostics({}), "last_probe_error", "last_probe_error
 
 def project_launch_card(card, owner):
     """热卡详情直接复制快照，按查看者裁剪，池主也要复核历史字段。"""
+    for key in ("launch_probe_prior", "launch_probe_pending", "launch_probe_retired"):
+        card.pop(key, None)
     if not owner:
         for key in list(card):
             if key.startswith("launch_probe_") or key in _PRIVATE_PROBE:
@@ -455,7 +457,6 @@ def _hide_launch_internal(state):
     supply.pop("launch_alerts", None)
     supply.pop("alerted_at", None)
     for card in (grab.get("warm_cards") or {}).values():
-        card.pop("launch_probe_pending", None)
         project_launch_card(card, True)
 
 

@@ -37,6 +37,22 @@ class LedgerTest(SmallTest):
             self.assertEqual(book.path.parent.stat().st_mode & 0o777, 0o700)
         self.assertNotIn("fixture-a", str(book.path.name) + book.path.read_text())
 
+    def test_read_only_launch_budget(self):
+        self.assertEqual(L.creation_wait("fixture-a"), 0)
+        for moment in (1000, 1001):
+            self.clock.set(moment)
+            with L.locked(self.key) as book:
+                gen = book.intent().generation
+                book.clear(gen)
+                self.assertIsNone(L.creation_wait("fixture-a"))
+        original = book.path.read_bytes()
+        self.assertEqual(L.creation_wait("fixture-a"), 59)
+        self.clock.set(1060)
+        self.assertEqual(L.creation_wait("fixture-a"), 0)
+        self.assertEqual(book.path.read_bytes(), original)
+        book.path.write_text("损坏")
+        self.assertIsNone(L.creation_wait("fixture-a"))
+
     def test_orphan_intent_and_late_completion(self):
         with L.locked(self.key) as stale:
             r = stale.intent()

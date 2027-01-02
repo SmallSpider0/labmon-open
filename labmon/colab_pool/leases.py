@@ -38,8 +38,8 @@ from .billing import (
 )
 from .ownership import is_colab_pool_id
 from .model import (
-    GRAB_TERMINAL, stop_kind, effective_idle_release_s, web_binding, web_sample_ready, reconciled_sessions, session_conflict,
-    rollback_instance, idle_session, session_changes_blocked, _pool_effective_targets, _session_matches_targets, job_targets, queued_targets, _grab_already_delivered, _is_cpu_only_hints, INFLIGHT_GRAB_STATES,
+    GRAB_TERMINAL, stop_kind, effective_idle_release_s, web_binding, reconciled_sessions,
+    rollback_instance, _pool_effective_targets, _session_matches_targets, job_targets, queued_targets, _grab_already_delivered, _is_cpu_only_hints, INFLIGHT_GRAB_STATES,
     slot_resources, card_slots, slot_items, remove_cleaned_slot, _card_submitter, ColabPoolError, GRAB_LAUNCH_GRACE_S, _ACCEL_CANON, _json_dumps, _json_loads_dict, _mapping_or_empty,
     _new_host_id_for_session, _norm_colab_grab, _provider_row,
     _queue_cancel_in_tx, _queue_outbox_in_tx, _record_processed_op, _save_grab_in_tx, canonical_pool_id,
@@ -53,7 +53,7 @@ from .guard import (
     freeze_card, _vm_stopping, hold_expired_result, reconcile_guard_report_in_tx, rescue_notice, result_release_decision, supply_blocked,
 )
 from .model import _notify_colab_grab
-from .provider import launch_probe_allowed, launch_unstarted, _ensure_lease_owner_checked_in_tx, flush_pool_side_effects, is_pool_dispatch_frozen, is_pool_lease_frozen
+from .provider import launch_proved, unstarted_ready, _ensure_lease_owner_checked_in_tx, flush_pool_side_effects, is_pool_dispatch_frozen, is_pool_lease_frozen
 
 
 def _superseded_grabs(
@@ -557,6 +557,7 @@ def _commit_launching_card_running_in_tx(
         return {"launched": False, "aborted": True, "reason": "缺少启动预留任务信息", "session_name": sname}
 
     card.pop("launch_probe_pending", None)
+    card.pop("launch_probe_prior", None)
     refine_adopted_birth(card, session_born_at(ep_rec or {}, now))
     jid = int(pj["job_id"])
     aid = str(pj.get("attempt_id") or f"att-{uuid.uuid4().hex[:12]}")
@@ -702,140 +703,24 @@ def _ephemeral_matches_launch_card(ep_rec: Mapping[str, Any] | None, card: Mappi
     return bool(c_lop and e_lop and e_lop == c_lop)
 
 
-def launch_proved(pid, card, body, now):
-    gen = body.get("control_gen")
-    return (type(gen) is int and gen > 0 and type(card.get("launch_control_gen")) is int
-            and gen == card["launch_control_gen"] and body.get("error_kind") == "lost"
-            and body.get("pool_id") == pid and body.get("reconciled") is True and body.get("ok") is False
-            and type(body.get("launch_probe_seq")) is int and body["launch_probe_seq"] > 0
-            and type(body.get("launch_retry")) is int and body["launch_retry"] == card.get("launch_retry")
-            and launch_unstarted(body, card) and _original_launch(card, body, now))
-
-
-def _original_launch(card, body, now):
-    keys = ("host_id", "instance_id", "endpoint", "session_name")
-    return (launch_probe_allowed(card, now, settling=True)
-            and all(body.get(k) and body[k] == card.get(k) for k in keys)
-            and body.get("op_id") == card["launch_op_id"] == card.get("vm_launch_op_id")
-            and card.get("attempt_id") == card.get("vm_init_attempt_id")
-            and not any(card.get(k) for k in ("launch_unverified", "missing_since")))
-
-
-def _launch_channel_clear(pid, card, rec):
-    from .. import agent, ephemeral
-    blocked = ("released", "revoked", "token_revoked", "stop_by", "stop_at", "jobs", "lost_jobs", "unmatched_running",
-               "attempt_id", "pool_job_id", "pool_lease", "lease_id", "active_slots", "active_attempt_ids")
-    return (isinstance(rec, dict) and ephemeral._is_agent_rec(rec) and rec.get("synced_once") is False and rec.get("colab_pool") == pid
-            and rec.get("expected_launch_op_id") == card["launch_op_id"] and rec.get("state") in ("online", "down")
-            and all(rec.get(k) == card.get(k) for k in ("host_id", "instance_id", "project"))
-            and not any(rec.get(k) for k in blocked) and not _vm_stopping(card, rec)
-            and not any(g.get("mem_used") for g in rec.get("gpus") or ())
-            and not ephemeral._channel_blocked(agent._chan(card["host_id"]), card["instance_id"]))
-
-
-def _launch_session_clear(pid, grab, card, now):
-    """只有暂缺可用观察、切主或其他操作在途返回 None。原会话冲突直接拒绝。"""
-    from .. import agent
-    name, oid = card["session_name"], card["launch_op_id"]
-    if not _recovery_owned(name, card, grab, pid):
+def settle_unstarted_launch(conn, pid, grab, card, rec, now, events, body) -> bool | None:
+    """在临时机锁和写事务中消费原证明。None 暂存，False 拒绝，True 已解绑，保留排队行。"""
+    if card["state"] != "reconcile_hold" or not launch_proved(pid, card, body, now) or body["launch_probe_seq"] != card.get("launch_probe_seq"):
         return False
-    status = agent.provider_status(pid, t=now, strict_read=True)
-    inflight = set(status.get("inflight_ops") or ())
-    # 清单尚未对账时也不能忽略原卡已出现的执行或身份冲突。
-    if launch_conflict(card, status.get("sessions") or ()):
-        return False
-    if not web_sample_ready(pid, grab, status):
-        return None
-    live = reconciled_sessions(status, grab["warm_cards"]) or {}
-    idle = _original_session(card, live.get(name, {}), oid in inflight)
-    if idle is not True:
-        return idle
-    if (not LS.primary() or grab.get("lease_frozen") or grab.get("lease_owner") != LS.ident()
-            or inflight - {oid} or session_changes_blocked(status, grab, pid)):
-        return None
-    return True
-
-
-def launch_conflict(card, sessions):
-    """原端点或原名称一旦出现竞争证据，后续空闲清单不能让旧证明重新生效。"""
-    for item in sessions:
-        if not isinstance(item, Mapping):
-            continue
-        if item.get("name") != card["session_name"] and item.get("endpoint") != card["endpoint"]:
-            continue
-        if (session_conflict(card, item) or item.get("host_id") not in (None, card["host_id"])
-                or any(item.get(k) for k in ("attempt_id", "guard_state", "remote_pid", "lease_id", "lease_gen",
-                                              "active_slots", "active_attempt_ids", "stop_requested", "release_claimed"))):
-            return True
-    return False
-
-
-def _original_session(card, item, probing):
-    # 复探从在途移入待发回执时仍会报忙。只有同号在途可由本次回执结清，否则等明确空闲。
-    busy = item.get("local_busy")
-    if busy is None or (busy is True and not probing):
-        return None
-    if probing and busy is True:
-        item = dict(item, local_busy=False)
-    return idle_session(card, item) and item.get("instance_id") in (None, card["instance_id"])
-
-
-def _pending_launch_matches(conn, pid, card):
-    pj = _mapping_or_empty(card.get("pending_job"))
-    keys = ("job_id", "attempt_id", "lease_id", "lease_gen", "project", "submitted_by", "jobs_name", "job_name")
-    if not all(card.get(k) and type(card[k]) is type(pj.get(k)) and card[k] == pj[k] for k in keys):
-        return False
-    row = conn.execute("""SELECT j.queue_id,j.line,j.cmd,j.name,q.jobs_name FROM colab_jobs j
-        JOIN colab_queues q ON j.queue_id=q.queue_id WHERE j.pool_id=? AND j.job_id=? AND j.project=?
-        AND j.submitted_by=? AND j.status='queued' AND j.current_attempt_id IS NULL""",
-        (pid, card["job_id"], card["project"], card["submitted_by"])).fetchone()
-    return (row and tuple(row) == tuple(pj.get(k) for k in ("queue_id", "line", "cmd", "job_name", "jobs_name"))
-            and _is_member_in_conn(conn, pid, card["submitted_by"]) and not _is_project_archived(card["project"]))
-
-
-def _reservation_clear(conn, pid, card, now):
-    if not _pending_launch_matches(conn, pid, card):
-        return False
-    hid, iid = card["host_id"], card["instance_id"]
-    if conn.execute("""SELECT 1 FROM colab_attempts WHERE attempt_id=? OR
-            (status IN ('running','stopping') AND (host_id=? OR instance_id=? OR job_id=?)) LIMIT 1""",
-            (card["attempt_id"], hid, iid, card["job_id"])).fetchone():
-        return False
-    row = conn.execute("""SELECT meta_json FROM colab_leases WHERE pool_id=? AND lease_id=? AND host_id=?
-            AND instance_id=? AND holder=? AND project=? AND job_id IS NULL AND attempt_id IS NULL
-            AND state='active' AND released_at IS NULL AND (expires_at IS NULL OR expires_at>?)
-            AND NOT EXISTS (SELECT 1 FROM colab_leases WHERE lease_id<>? AND (host_id=? OR instance_id=?)
-                            AND state IN ('active','releasing'))""",
-            (pid, card["lease_id"], hid, iid, card["submitted_by"], card["project"], now, card["lease_id"], hid, iid)).fetchone()
-    meta = _json_loads_dict(row[0]) if row else {}
-    return (meta.get("reserved") is True and meta.get("reserved_job_id") == card["job_id"]
-            and meta.get("reserved_attempt_id") == card["attempt_id"]
-            and type(meta.get("lease_gen")) is int and type(card.get("lease_gen")) is int
-            and meta.get("prev_instance_id") and meta["prev_instance_id"] == card["pending_job"].get("prev_instance_id")
-            and all(meta.get(k) == card[k] for k in ("session_name", "endpoint", "launch_op_id", "lease_gen"))
-            and DP.unstarted_plan(conn, pid, card, meta))
-
-
-def settle_unstarted_launch(conn, pid, grab, card, rec, now, events) -> bool | None:
-    """仅 None 表示可暂存证明。False 终止本次核验，True 已结转，均不改队列行。"""
-    if not _launch_channel_clear(pid, card, rec):
-        return False
-    if not _reservation_clear(conn, pid, card, now):
-        return False
-    decision = transition(card, "launch_unstarted", now=now, evidence=dict(idle_verified=True, reservation_verified=True))
-    if not decision.allowed:
-        return False
-    ready = _launch_session_clear(pid, grab, card, now)
-    if ready is not True:
-        return ready
+    decision = unstarted_ready(conn, pid, grab, card, rec, now)
+    if not decision:
+        return decision
     conn.execute("UPDATE colab_leases SET state='released',released_at=? WHERE pool_id=? AND lease_id=? AND state='active'",
                  (now, pid, card["lease_id"]))
     oid = card["launch_op_id"]
     _queue_cancel_in_tx(grab, oid)
+    if web_binding(card["session_name"], card):
+        card["launch_probe_retired"] = dict(instance_id=card["instance_id"], expected_launch_op_id=oid)
     card["prev_instance_id"] = card["pending_job"].get("prev_instance_id")
     rollback_instance(card)
     DP.clear(card)
     for key in ("pending_job", "launch_op_id", "launch_claimed", "launch_deadline", "launch_control_gen",
+                "launch_probe_pending", "launch_probe_prior", "launch_probe_next_at",
                 "vm_launch_op_id", "vm_init_attempt_id", "launch_retry", "process_started", "lease_gen", "lease_id",
                 "hold_from", "reconcile_reason", "assigned_at", "project", "submitted_by", "job_name", "jobs_name"):
         card.pop(key, None)

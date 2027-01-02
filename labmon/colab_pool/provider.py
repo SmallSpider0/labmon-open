@@ -12,15 +12,15 @@ from .. import util
 from ..records import log_events
 
 from . import dispatch_queue
-from .card_lifecycle import allows_evidence
+from .card_lifecycle import allows_evidence, transition
 from .guard import (
-    verified_cancel,
+    verified_cancel, _recovery_owned, _vm_stopping, unused_launch_agent,
     _occupied_identities, freeze_card, guard_view, may_have_started, provider_health,
     release_permit, rescue_notice, supply_blocked,
 )
-from .attempts import confirm_instance_stopped, current_release_permit_in_conn, _prefetch_board_deps_for_pool
+from .attempts import _is_project_archived, confirm_instance_stopped, current_release_permit_in_conn, _prefetch_board_deps_for_pool
 from .model import (
-    LIVE_SESSION_STATUSES, reconciled_sessions,
+    LIVE_SESSION_STATUSES, reconciled_sessions, idle_session, web_sample_ready,
     valid_endpoint, _queue_outbox_in_tx, GRAB_TERMINAL, rollback_instance, manual_stop_conflict, session_changes_blocked, session_conflict, stop_kind,
     _grab_already_delivered, _withdraw_unclaimed, _session_matches_targets, card_slots, slot_items, GRAB_LAUNCH_FAIL_TRIP, _has_provider_baseline, _json_loads_dict, _mapping_or_empty, _mem_watermark,
     _merge_provider_baseline, _norm_colab_grab, _notify_colab_grab, _persisted_provider_watermark,
@@ -30,7 +30,7 @@ from .model import (
 )
 from .billing import _reserve_cu_check_in_conn
 from .schedule import _QueueRound, card_born_at, fits_lifetime, packing_history
-from .pools import _POOL_SELECT, _pool_grab
+from .pools import _POOL_SELECT, _is_member_in_conn, _pool_grab
 
 
 def public_assignment(pool, heartbeat):
@@ -514,36 +514,50 @@ def queue_launch_probe(pid, grab, card, now):
     return True
 
 
+def _execution_evidence(body):
+    conflict = ("alive", "online", "pid", "process_started", "remote_pid", "guard_pid", "agent_pid", "guard_state", "guard_version",
+                "active_slots", "active_attempt_ids", "compute_state", "result_state", "slot_states")
+    return any(body.get(k) for k in conflict)
+
+
 def launch_unstarted(body, expected):
     """供给端和看板共用。只接受完整的未执行证明，不从丢失或旧版本字段推断。"""
     proof = body.get("unstarted")
     keys = ("attempt_id", "lease_id", "lease_gen")
-    conflict = ("alive", "online", "pid", "process_started", "remote_pid", "guard_pid", "agent_pid", "guard_state", "guard_version",
-                "active_slots", "active_attempt_ids", "compute_state", "result_state", "slot_states")
     return (body.get("guard_missing") is True and isinstance(proof, dict)
-            and not any(body.get(k) for k in conflict)
+            and not _execution_evidence(body)
             and all(proof.get(k) is True for k in ("no_entry", "no_compute", "no_output"))
             and type(proof.get("lease_gen")) is int and proof["lease_gen"] > 0
             and all(expected.get(k) and proof.get(k) == expected[k] for k in keys)
             and all(k not in body or (type(body[k]) is type(proof[k]) and body[k] == proof[k]) for k in keys))
 
 
-def launch_action(body):
-    """预算等待沿用原启动轮次。复探自身未发出也不能证明启动未发出。"""
+def _launch_retry_available(body, proved):
+    count = body.get("launch_retry", 0)
+    if body.get("error_kind") == "lost":
+        wait = body.get("probe_wait_s")
+        if not proved or type(wait) not in (int, float) or not 0 <= wait < float("inf"):
+            return False
+    return type(count) is int and 0 <= count < LAUNCH_RETRY_LIMIT
+
+
+def launch_action(body, *, proved=False, card=None):
+    """丢失进程只接受已核实的原轮证明。复探自身未发出不能证明启动未发出。"""
     kind = body.get("error_kind")
-    if body.get("ok") or kind not in ("probe_error", "lost"):
+    if body.get("ok") or kind not in ("probe_error", "lost") or _execution_evidence(body):
         return None
     if body.get("retryable") is not True:
         return "probe_retry" if kind == "probe_error" else None
     if kind == "probe_error":
-        if body.get("reconciled") or body.get("exec_state") == "submitted_unknown":
+        if body.get("reconciled") or body.get("exec_state") != "not_sent":
             return "probe_retry"
         if CC.kernel_budget_wait(body):
             return "budget_wait"
-        if body.get("probe_stage") in ("kernel_budget", "kernel_create") or body.get("probe_wait_s"):
+        if body.get("probe_stage") != "upload_env" or body.get("probe_wait_s"):
             return "probe_retry"
-    count = body.get("launch_retry", 0)
-    return "launch_retry" if type(count) is int and 0 <= count < LAUNCH_RETRY_LIMIT else None
+    if card and card.get("launch_unverified"):
+        return None
+    return "launch_retry" if _launch_retry_available(body, proved) else None
 
 
 def launch_ack_matches(payload, body, *, resume=False):
@@ -560,8 +574,10 @@ def launch_ack_matches(payload, body, *, resume=False):
 
 
 def launch_retry_at(body, action, now):
-    """预算等待采用供给端返回的剩余秒数，普通启动重试沿用固定退避。"""
-    wait = body.get("probe_wait_s") if action == "budget_wait" else None
+    """跨轮启动同时遵守固定退避和控制内核创建预算。"""
+    wait = body.get("probe_wait_s")
+    if action == "launch_retry" and type(wait) in (int, float):
+        return now + max(LAUNCH_BACKOFF_S, wait)
     return now + (wait if type(wait) in (int, float) and wait > 0 else LAUNCH_BACKOFF_S)
 
 
@@ -601,13 +617,21 @@ def _command_matches_card(card, payload):
 
 def _launch_open(card, payload, now):
     due = card.get("launch_probe_next_at")
-    if due and not (card.get("launch_probe_code") == "before_exec" and now >= due
-                    and card.get("launch_claimed") == card.get("launch_op_id")):
+    if (card.get("state") != "launching" or now >= (card.get("launch_deadline") or 0)
+            or card.get("process_started") or card.get("launch_unverified")):
         return False
-    return (card.get("state") == "launching" and now < (card.get("launch_deadline") or 0)
-            and not card.get("process_started")
-            and payload.get("launch_probe_seq", 0) == card.get("launch_probe_seq", 0) + int(bool(due))
-            and payload.get("launch_retry", 0) == card.get("launch_retry", payload.get("launch_retry", 0)))
+    retry = card.get("launch_retry", payload.get("launch_retry", 0))
+    seq = card.get("launch_probe_seq", 0)
+    if due:
+        if now < due or card.get("launch_claimed") != card.get("launch_op_id"):
+            return False
+        if card.get("launch_probe_code") == "before_exec":
+            seq += 1
+        elif card.get("launch_probe_code") == "lost" and card.get("launch_probe_pending"):
+            retry, seq = retry + 1, 0
+        else:
+            return False
+    return payload.get("launch_probe_seq", 0) == seq and payload.get("launch_retry", 0) == retry
 
 
 def _materialize_launch(card, pid, oid, payload, now):
@@ -626,6 +650,171 @@ def _materialize_launch(card, pid, oid, payload, now):
     return True
 
 
+def launch_proved(pid, card, body, now):
+    gen = body.get("control_gen")
+    if not (type(gen) is int and gen > 0 and type(card.get("launch_control_gen")) is int
+            and gen == card["launch_control_gen"] and body.get("pool_id") == pid and body.get("ok") is False
+            and type(body.get("launch_probe_seq")) is int and type(body.get("launch_retry")) is int
+            and body["launch_retry"] == card.get("launch_retry") and _original_launch(card, body, now)):
+        return False
+    if launch_action(body) == "budget_wait":
+        return _prior_unstarted(card, body)
+    return (body.get("error_kind") == "lost" and body.get("reconciled") is True
+            and body["launch_probe_seq"] > 0 and launch_unstarted(body, card))
+
+
+def _prior_unstarted(card, body):
+    """只串联本预约已核实的上一轮和本轮原启动的未发送回执。"""
+    prior = card.get("launch_probe_prior")
+    keys = ("pool_id", "op_id", "endpoint", "session_name", "host_id", "instance_id")
+    return (bool(prior) and body["launch_probe_seq"] == card.get("launch_probe_seq", 0)
+            and all(body.get(k, card[k]) == card[k] for k in ("attempt_id", "lease_id", "lease_gen"))
+            and prior["launch_retry"] + 1 == body["launch_retry"] and prior["control_gen"] < body["control_gen"]
+            and all(prior[k] == body[k] for k in keys)
+            and prior["job_id"] == card.get("job_id") and prior["launch_deadline"] == card["launch_deadline"]
+            and launch_unstarted(prior, card))
+
+
+def _original_launch(card, body, now):
+    keys = ("host_id", "instance_id", "endpoint", "session_name")
+    return (launch_probe_allowed(card, now, settling=True)
+            and all(body.get(k) and body[k] == card.get(k) for k in keys)
+            and body.get("op_id") == card["launch_op_id"] == card.get("vm_launch_op_id")
+            and card.get("attempt_id") == card.get("vm_init_attempt_id")
+            and not any(card.get(k) for k in ("launch_unverified", "missing_since")))
+
+
+def _launch_channel_clear(pid, card, rec):
+    from .. import agent, ephemeral
+    blocked = ("released", "revoked", "token_revoked", "stop_by", "stop_at")
+    return (isinstance(rec, dict) and ephemeral._is_agent_rec(rec) and unused_launch_agent(rec) and rec.get("colab_pool") == pid
+            and rec.get("expected_launch_op_id") == card["launch_op_id"] and rec.get("state") in ("online", "down")
+            and all(rec.get(k) == card.get(k) for k in ("host_id", "instance_id", "project"))
+            and not any(rec.get(k) for k in blocked) and not _vm_stopping(card, rec)
+            and not ephemeral._channel_blocked(agent._chan(card["host_id"]), card["instance_id"]))
+
+
+def _launch_session_clear(pid, grab, card, now):
+    """只有暂缺可用观察、切主或其他操作在途返回 None。原会话冲突直接拒绝。"""
+    from .. import agent
+    name, oid = card["session_name"], card["launch_op_id"]
+    if not _recovery_owned(name, card, grab, pid):
+        return False
+    status = agent.provider_status(pid, t=now, strict_read=True)
+    inflight = set(status.get("inflight_ops") or ())
+    # 清单尚未对账时也不能忽略原卡已出现的执行或身份冲突。
+    if launch_conflict(card, status.get("sessions") or ()):
+        return False
+    if not web_sample_ready(pid, grab, status):
+        return None
+    live = reconciled_sessions(status, grab["warm_cards"]) or {}
+    idle = _original_session(card, live.get(name, {}), oid in inflight)
+    if idle is not True:
+        return idle
+    if (not LS.primary() or grab.get("lease_frozen") or grab.get("lease_owner") != LS.ident()
+            or inflight - {oid} or session_changes_blocked(status, grab, pid)):
+        return None
+    return True
+
+
+def launch_conflict(card, sessions):
+    """原端点或原名称一旦出现竞争证据，后续空闲清单不能让旧证明重新生效。"""
+    for item in sessions:
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("name") != card["session_name"] and item.get("endpoint") != card["endpoint"]:
+            continue
+        if (session_conflict(card, item) or item.get("host_id") not in (None, card["host_id"])
+                or any(item.get(k) for k in ("attempt_id", "guard_state", "remote_pid", "lease_id", "lease_gen",
+                                              "active_slots", "active_attempt_ids", "stop_requested", "release_claimed"))):
+            return True
+    return False
+
+
+def _original_session(card, item, probing):
+    # 复探从在途移入待发回执时仍会报忙。只有同号在途可由本次回执结清，否则等明确空闲。
+    if item.get("local_busy") is True and probing and item.get("local_launch_op_id") == card["launch_op_id"]:
+        item = dict(item, local_busy=False)
+    if item.get("local_busy") is not False:
+        return None
+    return idle_session(card, item) and not session_conflict(card, item)
+
+
+def _pending_launch_matches(conn, pid, card):
+    pj = _mapping_or_empty(card.get("pending_job"))
+    keys = ("job_id", "attempt_id", "lease_id", "lease_gen", "project", "submitted_by", "jobs_name", "job_name")
+    if not all(card.get(k) and type(card[k]) is type(pj.get(k)) and card[k] == pj[k] for k in keys):
+        return False
+    row = conn.execute("""SELECT j.queue_id,j.line,j.cmd,j.name,q.jobs_name FROM colab_jobs j
+        JOIN colab_queues q ON j.queue_id=q.queue_id WHERE j.pool_id=? AND j.job_id=? AND j.project=?
+        AND j.submitted_by=? AND j.status='queued' AND j.current_attempt_id IS NULL""",
+        (pid, card["job_id"], card["project"], card["submitted_by"])).fetchone()
+    return (row and tuple(row) == tuple(pj.get(k) for k in ("queue_id", "line", "cmd", "job_name", "jobs_name"))
+            and _is_member_in_conn(conn, pid, card["submitted_by"]) and not _is_project_archived(card["project"]))
+
+
+def _reservation_clear(conn, pid, card, now):
+    from .drive_plan import unstarted_plan
+    if not _pending_launch_matches(conn, pid, card):
+        return False
+    hid, iid = card["host_id"], card["instance_id"]
+    if conn.execute("""SELECT 1 FROM colab_attempts WHERE attempt_id=? OR
+            (status IN ('running','stopping') AND (host_id=? OR instance_id=? OR job_id=?)) LIMIT 1""",
+            (card["attempt_id"], hid, iid, card["job_id"])).fetchone():
+        return False
+    row = conn.execute("""SELECT meta_json FROM colab_leases WHERE pool_id=? AND lease_id=? AND host_id=?
+            AND instance_id=? AND holder=? AND project=? AND job_id IS NULL AND attempt_id IS NULL
+            AND state='active' AND released_at IS NULL AND (expires_at IS NULL OR expires_at>?)
+            AND NOT EXISTS (SELECT 1 FROM colab_leases WHERE lease_id<>? AND (host_id=? OR instance_id=?)
+                            AND state IN ('active','releasing'))""",
+            (pid, card["lease_id"], hid, iid, card["submitted_by"], card["project"], now, card["lease_id"], hid, iid)).fetchone()
+    meta = _json_loads_dict(row[0]) if row else {}
+    return (meta.get("reserved") is True and meta.get("reserved_job_id") == card["job_id"]
+            and meta.get("reserved_attempt_id") == card["attempt_id"]
+            and type(meta.get("lease_gen")) is int and type(card.get("lease_gen")) is int
+            and meta.get("prev_instance_id") and meta["prev_instance_id"] == card["pending_job"].get("prev_instance_id")
+            and all(meta.get(k) == card[k] for k in ("session_name", "endpoint", "launch_op_id", "lease_gen"))
+            and unstarted_plan(conn, pid, card, meta))
+
+
+def unstarted_ready(conn, pid, grab, card, rec, now):
+    """重试与结转共用原预约的通道、任务、租约、交付和会话核验。"""
+    if not _launch_channel_clear(pid, card, rec) or not _reservation_clear(conn, pid, card, now):
+        return False
+    candidate = card
+    if card["state"] == "launching":
+        candidate = dict(card)
+        freeze_card(candidate, "launch_failed", "", now=now)
+    decision = transition(candidate, "launch_unstarted", now=now, evidence=dict(idle_verified=True, reservation_verified=True))
+    if not decision.allowed:
+        return False
+    ready = _launch_session_clear(pid, grab, card, now)
+    return decision if ready is True else ready
+
+
+def _retry_still_safe(conn, pid, grab, card, now):
+    pending = card.get("launch_probe_pending")
+    if not pending:
+        return True
+    from .. import ephemeral
+    rec = ephemeral.load_json(ephemeral._file(card["host_id"]), None)
+    return (pending["launch_probe_seq"] == card.get("launch_probe_seq")
+            and pending["launch_deadline"] == card.get("launch_deadline") and pending["job_id"] == card.get("job_id")
+            and launch_proved(pid, card, pending, now) and bool(unstarted_ready(conn, pid, grab, card, rec, now)))
+
+
+def _claim_launch(card, oid, payload):
+    # 领取前保留上轮完整证明，避免等待预算时过期却已丢失结转依据。
+    pending = card.pop("launch_probe_pending", None)
+    if pending and pending.get("unstarted"):
+        card["launch_probe_prior"] = pending
+    card.pop("prev_instance_id", None)
+    card.pop("launch_probe_code", None)
+    card.pop("launch_probe_next_at", None)
+    card.update(launch_claimed=oid, launch_retry=payload.get("launch_retry", 0),
+                launch_probe_seq=payload.get("launch_probe_seq", 0), launch_control_gen=payload.get("control_gen"))
+
+
 def _launch_admitted(pid, oid, sname, payload, now, defer, *, claim=False):
     """冷启签发前与返回前复核预约，未执行的禁用实例冻结复核。"""
     event = None
@@ -637,7 +826,8 @@ def _launch_admitted(pid, oid, sname, payload, now, defer, *, claim=False):
         card = grab["warm_cards"].get(sname)
         if (not card or grab["lease_frozen"] or not _launch_open(card, payload, now)
                 or card.get("launch_op_id") != oid or card.get("instance_id") != payload.get("instance_id")
-                or not _command_matches_card(card, payload) or not is_pool_owned_session(sname, grab, pool_id=pid)):
+                or not _command_matches_card(card, payload) or not is_pool_owned_session(sname, grab, pool_id=pid)
+                or not _retry_still_safe(conn, pid, grab, card, now)):
             return False
         targets = queued_targets(conn, pid, card["job_id"], _pool_effective_targets(pool, grab))
         if not _session_matches_targets(card, targets):
@@ -658,12 +848,7 @@ def _launch_admitted(pid, oid, sname, payload, now, defer, *, claim=False):
         elif _provider_admitted(conn, pid, now, ps, card.get("submitted_by"), defer, card=card):
             payload["idle_release_s"] = pool[8]
             if claim:
-                card.pop("prev_instance_id", None)
-                card.pop("launch_probe_code", None)
-                card.pop("launch_probe_next_at", None)
-                card.update(launch_claimed=oid, launch_retry=payload.get("launch_retry", 0),
-                            launch_probe_seq=payload.get("launch_probe_seq", 0),
-                            launch_control_gen=payload.get("control_gen"))
+                _claim_launch(card, oid, payload)
                 _save_grab_in_tx(conn, pid, ps, grab, now)
             return True
     if event:

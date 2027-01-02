@@ -1648,12 +1648,17 @@ def idle_session(card, item):
 
 
 def _previous_web_session(card, item):
-    """仅供未领取的网页卡冷启识别上一代清单，不适用于指令、回执或已启动实例。"""
-    return (item.get("name") == "?" and card.get("state") == "launching"
-            and web_binding(card.get("session_name"), card)
-            and card.get("launch_op_id") and card.get("launch_claimed") != card["launch_op_id"]
-            and not card.get("process_started") and not card.get("agent_launched")
-            and item["instance_id"] == card.get("prev_instance_id") and idle_session(card, item))
+    """仅识别原预约的网页清单。前代不匹配任何控制指令或已启动实例。"""
+    oid = card.get("launch_op_id")
+    if not (oid and DB.launch_reserved(card) and item.get("name") == "?" and web_binding(card.get("session_name"), card)
+            and not card.get("process_started") and not card.get("agent_launched")):
+        return False
+    previous = card.get("prev_instance_id")
+    if card.get("launch_claimed") == oid:
+        previous = _mapping_or_empty(card.get("pending_job")).get("prev_instance_id")
+        if item.get("local_busy") is True and item.get("local_launch_op_id") == oid:
+            item = dict(item, local_busy=False)
+    return bool(previous and item.get("instance_id") == previous and idle_session(card, item))
 
 
 def session_conflict(card, item):

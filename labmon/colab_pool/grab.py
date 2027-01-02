@@ -33,7 +33,7 @@ from .attempts import (
 from .billing import _effective_job_limits, _pool_defaults_in_conn, _pstate_balance_hwm_t, _reserve_cu_check_in_conn
 from .budgets import check_cu_budgets
 from .leases import (
-    launch_proved, settle_unstarted_launch, inspect_recovery_cancel, recovery_allowed, reserve_packed_in_tx, _commit_launching_card_running_in_tx, _dispatch_reserved_pool_lease_start, _ephemeral_matches_launch_card,
+    settle_unstarted_launch, inspect_recovery_cancel, recovery_allowed, reserve_packed_in_tx, _commit_launching_card_running_in_tx, _dispatch_reserved_pool_lease_start, _ephemeral_matches_launch_card,
     _reconcile_ephemeral_terminal_jobs, _reserve_online_warm_card_reuse_in_tx, _reserve_warm_card_launch_in_tx,
 )
 from .model import (
@@ -57,7 +57,7 @@ from .pools import (
     need_pool_owner, need_card_release, save_drive_summary,
 )
 from .provider import (
-    public_assignment, launch_action, launch_probe_allowed, launch_probe_delay, launch_retry_at, _sample_order,
+    launch_proved, unstarted_ready, public_assignment, launch_action, launch_probe_allowed, launch_probe_delay, launch_retry_at, _sample_order,
     _advance_sample_watermark_in_tx, _ensure_lease_owner_checked_in_tx, flush_pool_side_effects,
     is_pool_dispatch_frozen, is_pool_lease_frozen,
 )
@@ -1660,27 +1660,25 @@ def _record_launch_failure(card, body, code, detail, now, action):
     _record_probe_error(card, detail, now, count=action != "budget_wait")
 
 
-def _retry_launch(card, body, code, now, out, proved, action):
-    if not body.get("can_retry_launch") or card["state"] != "launching" or card.get("process_started"):
+def _retry_launch(card, body, now, out, proved, action):
+    if (not body.get("can_retry_launch") or card["state"] != "launching"
+            or card.get("process_started") or card.get("launch_unverified")):
         return False
-    deadline = card.get("launch_deadline") or 0
+    if action not in ("budget_wait", "launch_retry"):
+        return False
     retry_at = launch_retry_at(body, action, now)
-    if action == "budget_wait" and card.get("launch_claimed") == card["launch_op_id"]:
-        # 未发送的启动沿用本轮和原截止，只推进回执序号。到期由看板重签。
-        out["retry_at"] = retry_at
-        if retry_at >= deadline:
+    if retry_at >= (card.get("launch_deadline") or 0):
+        return False
+    if action == "budget_wait" or proved:
+        if card.get("launch_claimed") != card["launch_op_id"]:
             return False
         card["launch_probe_next_at"] = retry_at
-        out["action"] = action
-        return True
-    if action != "launch_retry" or retry_at >= deadline:
-        return False
-    # 同一次预约的每轮执行都要可排除，末轮的证明不能替前一轮背书。
-    if code == "lost" and not proved:
-        card["launch_unverified"] = True
-    card.pop("launch_claimed", None)
-    card.update(launch_retry=body.get("launch_retry", 0) + 1)
-    card.pop("launch_probe_seq", None)
+        if proved:
+            card["launch_probe_pending"] = _launch_proof(card, body)
+    else:
+        card.pop("launch_claimed", None)
+        card.update(launch_retry=body.get("launch_retry", 0) + 1)
+        card.pop("launch_probe_seq", None)
     out.update(action=action, retry_at=retry_at)
     return True
 
@@ -1689,9 +1687,9 @@ def _launch_failure(card, body, code, now, out, proved):
     """启动截止只撤回执行权限。隔离后仍接收原进程的只读证据。"""
     body, detail = _launch_error_detail(body, code, out)
     deadline = card.get("launch_deadline") or 0
-    action = launch_action(body)
+    action = launch_action(body, proved=proved, card=card)
     _record_launch_failure(card, body, code, detail, now, action)
-    if _retry_launch(card, body, code, now, out, proved, action):
+    if _retry_launch(card, body, now, out, proved, action):
         return
     if card["state"] == "launching" and now >= deadline:
         freeze_card(card, "launch_failed", "Agent 启动失败，待核对实例和任务", now=now)
@@ -1760,7 +1758,7 @@ def _retry_unstarted_launches(pid, grab, t):
     """巡检事务外再取临时机锁。锁内重读预约并核对候选证明。"""
     for name, card in grab["warm_cards"].items():
         pending = card.get("launch_probe_pending")
-        if pending and LS.primary():
+        if pending and card.get("state") == "reconcile_hold" and LS.primary():
             now = util.now() if t is None else float(t)
             _handle_launch_worker_ack(pid, pending["op_id"], pending, now, pending_name=name)
 
@@ -1768,10 +1766,15 @@ def _retry_unstarted_launches(pid, grab, t):
 def _launch_proof(card, body):
     """仅保存通过校验的原始身份和证明字段，不存整份回执或执行参数。"""
     keys = ("pool_id", "session_name", "endpoint", "host_id", "instance_id", "op_id", "control_gen",
-            "launch_retry", "launch_probe_seq", "guard_missing", "error_kind", "ok", "reconciled")
+            "launch_retry", "launch_probe_seq", "error_kind", "ok")
     proof = ("attempt_id", "lease_id", "lease_gen", "no_entry", "no_compute", "no_output")
-    return dict({k: body[k] for k in keys}, unstarted={k: body["unstarted"][k] for k in proof},
-                launch_deadline=card["launch_deadline"], job_id=card.get("job_id"))
+    saved = dict(launch_deadline=card["launch_deadline"], job_id=card.get("job_id"))
+    if launch_action(body) == "budget_wait":
+        keys += ("retryable", "probe_stage", "probe_cause", "exec_state")
+    else:
+        keys += ("guard_missing", "reconciled")
+        saved["unstarted"] = {k: body["unstarted"][k] for k in proof}
+    return {**saved, **{k: body[k] for k in keys}}
 
 
 def _cached_launch_result(entry, body):
@@ -1803,6 +1806,14 @@ def _launch_result_in_tx(conn, pid, owner, grab, op_id, body, now, events, pendi
     return _apply_launch_receipt(conn, pid, grab, card, rec, body, entry, now, events, proved)
 
 
+def _proof_retry(conn, pid, grab, card, rec, body, now, proved):
+    if not proved:
+        card.pop("launch_probe_prior", None)
+    elif body.get("can_retry_launch") and card["state"] == "launching":
+        return dict(body, can_retry_launch=bool(unstarted_ready(conn, pid, grab, card, rec, now)))
+    return body
+
+
 def _apply_launch_receipt(conn, pid, grab, card, rec, body, entry, now, events, proved):
     pending = card.get("launch_probe_pending")
     if grab.get("lease_frozen"):
@@ -1813,12 +1824,13 @@ def _apply_launch_receipt(conn, pid, grab, card, rec, body, entry, now, events, 
                 return {"action": "held"}
             return {"ignored": True}
         body = dict(body, can_retry_launch=False)
-    if pending and proved and pending["launch_probe_seq"] == body["launch_probe_seq"]:
+    if pending and proved and card["state"] == "reconcile_hold" and pending["launch_probe_seq"] == body["launch_probe_seq"]:
         return _resume_launch_proof(conn, pid, grab, card, rec, now, events, body)
     oid = card["launch_op_id"]
     out, evidence = _launch_receipt(card, body, entry, proved)
     if evidence:
         card.pop("launch_probe_pending", None)
+        body = _proof_retry(conn, pid, grab, card, rec, body, now, proved)
         _apply_launch_evidence(conn, pid, grab, card, body, now, out, proved)
         if proved and out.get("action") == "held":
             _settle_launch_proof(conn, pid, grab, card, rec, now, events, body, out)
@@ -1832,7 +1844,7 @@ def _record_launch_result(grab, oid, out, evidence, now):
 
 
 def _settle_launch_proof(conn, pid, grab, card, rec, now, events, body, out):
-    settled = settle_unstarted_launch(conn, pid, grab, card, rec, now, events)
+    settled = settle_unstarted_launch(conn, pid, grab, card, rec, now, events, body)
     if settled is None:
         card["launch_probe_pending"] = _launch_proof(card, body)
     elif settled:
@@ -1843,7 +1855,7 @@ def _resume_launch_proof(conn, pid, grab, card, rec, now, events, body):
     """重验不推进探测轮次。即使去重记录已滚出，也只消费原预约上这一份证明。"""
     pending = card.pop("launch_probe_pending")
     if (pending != _launch_proof(card, body) or pending["launch_probe_seq"] != card.get("launch_probe_seq")
-            or card.get("launch_probe_code") != "lost" or not launch_proved(pid, card, pending, now)):
+            or card.get("launch_probe_code") != _launch_evidence(pending) or not launch_proved(pid, card, pending, now)):
         return {"action": "held"}
     out, evidence = _launch_receipt(card, pending, {}, True)
     out["action"] = "held"
@@ -1862,7 +1874,7 @@ def _handle_launch_worker_ack(pid, op_id, body, now, *, pending_name=None):
 
     events = []
     # 与首次同步同序加锁，事务提交后仍在临时机锁内退役预注册，杜绝旧通道补写。
-    proving = body.get("unstarted")
+    proving = body.get("unstarted") or launch_action(body) == "budget_wait"
     with EP._locked() if proving else nullcontext():
         out = _commit_launch_ack(pid, op_id, body, now, events, pending_name)
         if proving and out.get("action") == "requeued":

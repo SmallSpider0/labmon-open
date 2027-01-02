@@ -225,6 +225,24 @@ class Ledger:
         return self.change(generation, "empty", kernel_id="", delete_after=0, delete_failures=0)
 
 
+def creation_wait(endpoint):
+    """复探后只读预算，不登记创建，也不恢复未决内核。读不到台账时不授权重试。"""
+    try:
+        key = digest(endpoint)
+        with _lock(key, False):
+            book = Ledger(key, "")
+            if book.record.state not in ("empty", "ready"):
+                return None
+            book.budget()
+            return 0
+    except Blocked as exc:
+        if exc.reason == "cooldown":
+            return max(0, exc.next_retry_at - util.now())
+    except OSError:
+        pass
+    return None
+
+
 @contextlib.contextmanager
 def locked(key, *, wait=True, operation=""):
     if not re.fullmatch("[a-f0-9]{24}", key):
