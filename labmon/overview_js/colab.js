@@ -863,6 +863,16 @@ function colabHasMembersEntry(p) {
  * @param {any} x
  */
 function colabWaitStateMeta(x) {
+  const rs = x?.reservation_state;
+  if (rs === "cancel_pending") {
+    return {code: "cancel_pending", label: t("colab.wait_cancel_pending_lbl"), tone: "warn", why: x.reservation_reason || x.why || t("colab.wait_cancel_pending_why")};
+  }
+  if (rs === "reconcile_hold") {
+    return {code: "reconcile_hold", label: t("colab.wait_hold_lbl"), tone: "warn", why: x.reservation_reason || x.why || t("colab.wait_hold_why")};
+  }
+  if (rs === "running_confirmed") {
+    return {code: "running_confirmed", label: t("colab.wait_running_lbl"), tone: "acc", why: x.reservation_reason || x.why || t("colab.wait_running_why")};
+  }
   if (x?.drive_stage === "preparing") {
     return {code: "preparing", label: t("colab.wait_prep_lbl"), tone: "acc", why: x.why || t("colab.wait_prep_why")};
   }
@@ -870,7 +880,10 @@ function colabWaitStateMeta(x) {
   if (dbm) {
     return {code: dbm.code, label: dbm.label, tone: dbm.tone, why: dbm.text};
   }
-  if (x?.locked) return {code: "launching", label: t("colab.wait_lock_lbl"), tone: "warn", why: x.lock_reason || x.why || t("colab.wait_lock_why")};
+  if (rs === "launching") {
+    return {code: "launching", label: t("colab.wait_launching_lbl"), tone: "warn", why: x.reservation_reason || x.lock_reason || x.why || t("colab.wait_launching_why")};
+  }
+  if (rs === "reserved" || x?.locked) return {code: rs === "reserved" ? "reserved" : "launching", label: t("colab.wait_lock_lbl"), tone: "warn", why: x.reservation_reason || x.lock_reason || x.why || t("colab.wait_lock_why")};
   if (x?.status === "launching") return {code: "launching", label: t("colab.wait_launch_lbl"), tone: "warn", why: x.why || t("colab.wait_launch_why")};
   if (!x?.other && x?.budget_block_reason) return {code: "budget", label: t("colab.wait_budget_lbl"), tone: "bad", why: x.budget_block_reason};
   if (x?.eta_state === "blocked") return {code: "blocked", label: t("colab.wait_blocked_lbl"), tone: "mute", why: x.why || t("colab.wait_blocked_why")};
@@ -885,9 +898,13 @@ function colabWaitStateMeta(x) {
  * @param {any} x
  */
 function colabWaitingRankHtml(x) {
+  const rs = x?.reservation_state;
+  if (rs === "cancel_pending") return `<span class="badge b-warn tag-sm">${esc(t("colab.wait_cancel_pending_short"))}</span>`;
+  if (rs === "reconcile_hold") return `<span class="badge b-warn tag-sm">${esc(t("colab.wait_hold_short"))}</span>`;
+  if (rs === "running_confirmed") return `<span class="badge b-acc tag-sm">${esc(t("colab.wait_running_short"))}</span>`;
   if (x?.drive_stage === "preparing") return `<span class="badge b-acc tag-sm">${esc(t("colab.wait_prep_short"))}</span>`;
   if (x?.drive_block_reason) return `<span class="badge b-warn tag-sm">${esc(t("colab.wait_sync_block_short"))}</span>`;
-  if (x?.locked) return `<span class="badge b-warn tag-sm">${esc(t("colab.wait_lock_short"))}</span>`;
+  if (rs === "launching" || rs === "reserved" || x?.locked) return `<span class="badge b-warn tag-sm">${esc(t("colab.wait_lock_short"))}</span>`;
   if (typeof x?.fair_rank === "number" && Number.isFinite(x.fair_rank)) {
     const rm = colabRankReasonMeta(x.rank_reason);
     return `<span class="colab-rank-cell"><b class="num">#${x.fair_rank}</b>${rm ? `<span class="badge b-${rm.tone} tag-sm colab-rank-tag">${esc(rm.label)}</span>` : ""}</span>`;
@@ -949,6 +966,16 @@ function colabDeadlineHtml(x) {
  */
 function colabWaitingEtaCell(x, now) {
   const risk = colabDeadlineHtml(x);
+  const rs = x?.reservation_state;
+  if (rs === "cancel_pending") {
+    return `<td class="sm nw num" ${tip(x.reservation_reason || x.why || t("colab.wait_cancel_pending_why"))}><span class="badge b-warn tag-sm">${esc(t("colab.wait_cancel_pending_lbl"))}</span></td>`;
+  }
+  if (rs === "reconcile_hold") {
+    return `<td class="sm nw num" ${tip(x.reservation_reason || x.why || t("colab.wait_hold_why"))}><span class="badge b-warn tag-sm">${esc(t("colab.wait_hold_eta"))}</span></td>`;
+  }
+  if (rs === "running_confirmed") {
+    return `<td class="sm nw num" ${tip(x.reservation_reason || x.why || t("colab.wait_running_why"))}><span class="badge b-acc tag-sm">${esc(t("colab.wait_running_lbl"))}</span></td>`;
+  }
   if (x?.drive_stage === "preparing") {
     return `<td class="sm nw num" ${tip(x.why || t("colab.wait_prep_why"))}><span class="badge b-acc tag-sm">${esc(t("colab.wait_prep_lbl"))}</span></td>`;
   }
@@ -956,8 +983,11 @@ function colabWaitingEtaCell(x, now) {
   if (dbm) {
     return `<td class="sm nw num" ${tip(dbm.text)}><span class="mut">${esc(t("colab.wait_sync_wait"))}</span></td>`;
   }
-  if (x?.locked) {
-    return `<td class="sm nw num" ${tip(x.lock_reason || t("colab.wait_lock_why"))}><span class="badge b-warn tag-sm">${esc(t("colab.wait_lock_soon"))}</span></td>`;
+  if (rs === "launching") {
+    return `<td class="sm nw num" ${tip(x.reservation_reason || x.lock_reason || x.why || t("colab.wait_launching_why"))}><span class="badge b-warn tag-sm">${esc(t("colab.wait_launching_lbl"))}</span></td>`;
+  }
+  if (rs === "reserved" || x?.locked) {
+    return `<td class="sm nw num" ${tip(x.reservation_reason || x.lock_reason || t("colab.wait_lock_why"))}><span class="badge b-warn tag-sm">${esc(t("colab.wait_lock_soon"))}</span></td>`;
   }
   if (!x?.other && x?.budget_block_reason) return `<td class="sm num">${risk}</td>`;
   if (x?.eta_state === "estimated" && typeof x.est_start_ts === "number" && Number.isFinite(x.est_start_ts)) {
@@ -996,7 +1026,16 @@ function colabWaitingEtaCell(x, now) {
 function colabRankTip(x, now) {
   const lines = [];
   const rm = colabRankReasonMeta(x?.rank_reason);
-  if (x?.locked) {
+  const rs = x?.reservation_state;
+  if (rs === "cancel_pending") {
+    lines.push(t("colab.rank_tip_cancel_pending", {rank: x.pool_rank ?? 1}));
+  } else if (rs === "reconcile_hold") {
+    lines.push(t("colab.rank_tip_hold", {rank: x.pool_rank ?? 1}));
+  } else if (rs === "running_confirmed") {
+    lines.push(t("colab.rank_tip_running"));
+  } else if (rs === "launching") {
+    lines.push(t("colab.rank_tip_launching", {rank: x.pool_rank ?? 1}));
+  } else if (rs === "reserved" || x?.locked) {
     lines.push(t("colab.rank_tip_lock", {rank: x.pool_rank ?? 1}));
   } else if (typeof x?.fair_rank === "number" && Number.isFinite(x.fair_rank)) {
     lines.push(t("colab.rank_tip_fair", {rank: x.fair_rank, lbl: rm ? ` · ${rm.label}` : ""}));
@@ -1730,6 +1769,45 @@ function colabGrabAttTitle(att) {
 function colabWaitingAction(p, d, op) {
   const row = colabQueueView(p).items.find(x => x.project === d.proj && x.queue === d.jobs && x.name === d.job);
   return colabAllowed(row, op) && (op !== "remove" || (row.actions.remove.confirm && String(row.job_id) === d.jid));
+}
+
+// 撤单预约按钮唯一实现：等待行与热卡共用，必须携带原 job_id，且以服务端 actions.cancel_reservation 为准。
+function colabCancelResBtn(pid, item, src = "wait") {
+  const act = item?.actions?.cancel_reservation;
+  if (!LIVE || !act?.visible) return "";
+  const proj = String(item.project || (src === "card" ? item.current_project : "") || "");
+  const jobs = String((src === "card" ? (item.jobs_name || item.current_jobs) : item.queue) || "");
+  const job = String((src === "card" ? (item.job_name || item.current_job) : item.name) || "");
+  const jid = item.job_id != null && Number.isInteger(Number(item.job_id)) && Number(item.job_id) > 0 ? String(item.job_id) : "";
+  if (!pid || !proj || !jobs || !job || !jid) return "";
+  const isPending = act.reason_code === "cancel_pending" || item.reservation_state === "cancel_pending";
+  if (colabAllowed(item, "cancel_reservation") && act.confirm) {
+    const attrs = `data-cp-act="q-cancel-res" data-cpid="${esc(pid)}" data-proj="${esc(proj)}" data-jobs="${esc(jobs)}" data-job="${esc(job)}" data-jid="${esc(jid)}"`;
+    return colabConfirmBtn(
+      colabJobKey("q-cancel-res", pid, proj, jobs, job, jid),
+      attrs,
+      t("colab.act_cancel_res"),
+      t("colab.act_cancel_res_confirm", {proj, name: job}),
+    );
+  }
+  const lbl = t(isPending ? "colab.act_cancel_pending" : "colab.act_cancel_res");
+  const rsn = act.reason || (isPending ? t("colab.wait_cancel_pending_why") : "");
+  return `<button type="button" class="btn mini-btn"${isPending ? "" : " dz"} disabled${rsn ? ` ${tip(rsn)}` : ""}>${esc(lbl)}</button>`;
+}
+
+// 撤单提交前复核等待行或热卡上的原任务编号与最新资格。
+function colabCancelResTarget(p, d) {
+  const qHit = colabQueueView(p).items.find(x =>
+    x.project === d.proj && x.queue === d.jobs && x.name === d.job && String(x.job_id) === d.jid);
+  const cHit = (p.warm_cards || []).find(c =>
+    (c.project || c.current_project) === d.proj
+    && (c.jobs_name || c.current_jobs) === d.jobs
+    && (c.job_name || c.current_job) === d.job
+    && String(c.job_id) === d.jid);
+  const row = qHit && colabAllowed(qHit, "cancel_reservation") && qHit.actions?.cancel_reservation?.confirm
+    ? qHit
+    : (cHit && colabAllowed(cHit, "cancel_reservation") && cHit.actions?.cancel_reservation?.confirm ? cHit : null);
+  return row;
 }
 
 /**
@@ -3108,6 +3186,12 @@ function colabRacksSec(p, liveEntries, now) {
       ? `<span class="badge b-warn tag-sm">${esc(t("colab.rack_st_accepting"))}</span>`
       : isRecCancel
       ? `<span class="badge b-warn tag-sm">${esc(t("colab.rack_rec_cancel_badge"))}</span>`
+      : wc?.reservation_state === "cancel_pending"
+      ? `<span class="badge b-warn tag-sm">${esc(t("colab.wait_cancel_pending_short"))}</span>`
+      : wc?.reservation_state === "running_confirmed"
+      ? `<span class="badge b-acc tag-sm">${esc(t("colab.wait_running_short"))}</span>`
+      : wc?.reservation_state === "reconcile_hold"
+      ? `<span class="badge b-warn tag-sm">${esc(t("colab.wait_hold_short"))}</span>`
       : wc?.state === "reconcile_hold"
       ? `<span class="badge b-warn tag-sm">${esc(t("colab.supply_reconciling_badge"))}</span>`
       : wc?.state === "resetting"
@@ -3191,6 +3275,7 @@ function colabRacksSec(p, liveEntries, now) {
     }
     const {ltBtn, stopKeepBtn, canPoolKill, relBtn: taskRelease} = colabRackActions(p, hid,
       {qProj, qJobs, qJob, qAid, isManaged, actions: wc?.actions, curJ, h});
+    const cancelResBtn = !shared && isManaged ? colabCancelResBtn(p.pool_id, {...wc, project: qProj, jobs_name: qJobs, job_name: qJob}, "card") : "";
     let relBtn = taskRelease;
     const wSpec = colabWarmReleaseSpec(p, wc, hid, label);
     if (wSpec) {
@@ -3201,7 +3286,7 @@ function colabRacksSec(p, liveEntries, now) {
         [wSpec.menuItem],
         {subPops: [wSpec.subPop]},
       );
-    } else if (!relBtn && !canPoolKill && LIVE && wc?.actions?.release?.visible && wc.actions.release.reason) {
+    } else if (!relBtn && !canPoolKill && !cancelResBtn && LIVE && wc?.actions?.release?.visible && wc.actions.release.reason) {
       // 禁用结论来自服务端，徽标与按钮沿用同一种状态配色。
       const muted = isResetting || wc.state === "draining_release";
       const key = isDriveExpired ? "rack_expired_lbl" : isRescuing ? "rack_rescuing_btn"
@@ -3257,6 +3342,9 @@ function colabRacksSec(p, liveEntries, now) {
         const diag = colabLaunchHoldDiag(wc, now);
         guardParts.push(`<span class="colab-guard-item ${wc.launch_hold_billing === true ? "is-bad" : "is-warn"}" ${tip(diag.tip)}>${esc(diag.parts.join(" · "))}</span>`);
       }
+      if ((wc?.reservation_state === "cancel_pending" || wc?.reservation_state === "running_confirmed") && wc?.reservation_reason) {
+        guardParts.push(`<span class="colab-guard-item ${wc.reservation_state === "running_confirmed" ? "is-acc" : "is-warn"}">${esc(wc.reservation_reason)}</span>`);
+      }
       if (isRecCancel && !isDriveExpired && !isRescuing) {
         const ready = rec.phase === "cancel_verified" && !rec.blocked_by;
         const recMsg = ready ? t("colab.rack_rec_cancel_ready") : t("colab.rack_rec_cancel_wait");
@@ -3309,7 +3397,7 @@ function colabRacksSec(p, liveEntries, now) {
       : (qUser ? t("colab.rack_user_lbl", {user: qUser}) : hid);
     const ftActs = shared
       ? (canOpenHost ? `<a class="sm colab-host-det" href="${esc(dhHost)}" data-drw="${esc(dhHost)}">${esc(t("colab.rack_detail_link"))}</a>` : "")
-      : `${ltBtn}${stopKeepBtn}${relBtn}`;
+      : `${ltBtn}${cancelResBtn}${stopKeepBtn}${relBtn}`;
     cards.push(`<div class="prc">
       <div${hdAttrs}><span class="prc-title"><span class="cdot" style="background:${dotBg}"></span><b class="prc-nm" title="${esc(label)}">${esc(label)}</b></span><span class="prc-meta"><span class="prc-sp num">${esc(specTxt)}</span>${webTag}${reuseBadge}${stBadge}</span></div>
       ${slotHtml}
@@ -4647,7 +4735,9 @@ function colabQueueSec(p, hostsById, now = (D?.generated || Date.now() / 1000)) 
   const qMeta = qv.hasMore || total > items.length
     ? {truncatedPools: [{id: p.pool_id, label: p.label, shown: items.length, total, canLoadMore: LIVE, loading: qv.loading, err: qv.err, pageSize: COLAB_Q_PAGE}]}
     : null;
-  const launchingN = items.filter(x => x.status === "launching").length;
+  const launchingN = items.filter(x =>
+    ["reserved", "launching", "reconcile_hold", "cancel_pending"].includes(x.reservation_state)
+    || (!x.reservation_state && x.status === "launching")).length;
   const cntTxt = launchingN ? t("colab.q_cnt_launch", {total, launch: launchingN}) : t("colab.q_cnt", {total});
   return `<div class="pq-sec">
     <div class="pq-hd"><span class="sub" style="margin:0">${esc(t("colab.q_title"))}</span>${helpTip("colab_queue")}<span class="badge b-mute pq-cnt num">${esc(cntTxt)}</span>${etaChip ? `<span class="sp"></span>${etaChip}` : ""}</div>
@@ -8845,10 +8935,12 @@ async function colabPoolAct(act, d = {}) {
   const poolObj = colabPoolsList().find(x => x.pool_id === pid);
   if (!LIVE || !poolObj?.actions) return;
   try {
-    if (["kill-keep", "release", "q-rm"].includes(act)) {
+    if (["kill-keep", "release", "q-rm", "q-cancel-res"].includes(act)) {
       if (!d.proj || !d.jobs || !d.job) return;
       if (act === "q-rm") {
         if (!colabWaitingAction(poolObj, d, "remove")) return;
+      } else if (act === "q-cancel-res") {
+        if (!colabCancelResTarget(poolObj, d)) return;
       } else {
         const op = act === "release" ? "stop_release" : "stop";
         const job = (poolObj.warm_cards || []).flatMap(c => [...(c.slots || []), c]).find(c =>
@@ -8856,7 +8948,7 @@ async function colabPoolAct(act, d = {}) {
           && c.actions?.[op]);
         if (!colabAllowed(job, op) || !job.actions[op].confirm) return;
       }
-      const id = act === "q-rm" ? d.jid : d.managed === "1" && d.aid;
+      const id = (act === "q-rm" || act === "q-cancel-res") ? d.jid : d.managed === "1" && d.aid;
       if (!id) return;
       if (!colabConfirmed(colabJobKey(act, pid, d.proj, d.jobs, d.job, id), d.cpYes)) return;
       render(false);
@@ -9071,6 +9163,23 @@ async function colabPoolAct(act, d = {}) {
     } else if (act === "q-rm") {
       await colabPost("api/queue/rm", {project: d.proj, host: pid, jobs: d.jobs, job: d.job, job_id: Number(d.jid)}, t("colab.act_cancel_q"));
       cmsg(t("colab.msg_q_cancelled", {job: d.job}));
+    } else if (act === "q-cancel-res") {
+      const res = await colabPost("api/queue/rm", {
+        project: d.proj,
+        host: pid,
+        jobs: d.jobs,
+        names: [d.job],
+        job_id: Number(d.jid),
+        cancel_reservation: true,
+      }, t("colab.act_cancel_res"));
+      const fallback = res?.result === "removed"
+        ? t("colab.msg_res_removed", {job: d.job})
+        : res?.result === "cancel_pending"
+        ? t("colab.msg_res_pending")
+        : res?.result === "running_confirmed"
+        ? t("colab.msg_res_running")
+        : t("colab.msg_res_review");
+      cmsg(res?.reason || fallback);
     }
     poll();
   } catch (e) {

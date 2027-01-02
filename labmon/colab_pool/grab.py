@@ -19,7 +19,7 @@ from .. import util
 from ..records import log_events
 from ..state import load_json
 
-from . import budgets, dispatch_queue, recovery
+from . import budgets, dispatch_queue, recovery, reservations as R
 from .grab_policy import (
     Change, HARD_REASONS, _limited_streak, _try_count, account_blocked, allocate, backoff_stage,
     needs_shorter_retry, new_failure_kind, record_retry, recoverable_trip, schedule_retry, web_inflight_block,
@@ -33,7 +33,7 @@ from .attempts import (
 from .billing import _effective_job_limits, _pool_defaults_in_conn, _pstate_balance_hwm_t, _reserve_cu_check_in_conn
 from .budgets import check_cu_budgets
 from .leases import (
-    settle_unstarted_launch, inspect_recovery_cancel, recovery_allowed, reserve_packed_in_tx, _commit_launching_card_running_in_tx, _dispatch_reserved_pool_lease_start, _ephemeral_matches_launch_card,
+    cancel_launch_in_tx, launch_write_tx, settle_unstarted_launch, inspect_recovery_cancel, recovery_allowed, reserve_packed_in_tx, _commit_launching_card_running_in_tx, _dispatch_reserved_pool_lease_start, _ephemeral_matches_launch_card,
     _reconcile_ephemeral_terminal_jobs, _reserve_online_warm_card_reuse_in_tx, _reserve_warm_card_launch_in_tx,
 )
 from .model import (
@@ -57,7 +57,7 @@ from .pools import (
     need_pool_owner, need_card_release, save_drive_summary,
 )
 from .provider import (
-    launch_proved, unstarted_ready, public_assignment, launch_action, launch_probe_allowed, launch_probe_delay, launch_retry_at, _sample_order,
+    launch_not_sent, launch_proved, unstarted_ready, public_assignment, launch_action, launch_probe_allowed, launch_probe_delay, launch_retry_at, _sample_order,
     _advance_sample_watermark_in_tx, _ensure_lease_owner_checked_in_tx, flush_pool_side_effects,
     is_pool_dispatch_frozen, is_pool_lease_frozen,
 )
@@ -1723,7 +1723,7 @@ def _apply_launch_evidence(conn, pid, grab, card, body, now, out, proved):
         if type(body.get("pid")) is int and body["pid"] > 1:
             card["remote_pid"] = body["pid"]
         out["awaiting_online"] = True
-    elif code == "reclaimed" and not _reclaimed_but_live(pid, card, now):
+    elif code == "reclaimed" and not card.get("launch_cancel") and not _reclaimed_but_live(pid, card, now):
         _remove_warm_card(conn, grab, name, now)
         grab.get("adopted_sessions", {}).pop(name, None)
         _queue_cleanup_in_tx(grab, hid, iid, now)
@@ -1744,6 +1744,8 @@ def _launch_receipt(card, body, entry, proved):
     evidence = "unstarted" if proved else code
     if evidence in seen:
         # 业务已提交但发件箱写失败，沿用原定时间补写，不再次推进轮次。
+        if card.get("launch_cancel") and cached.get("action") in ("launch_retry", "budget_wait"):
+            return dict(cached, action="held", idempotent_replay=True), ()
         return dict(cached, idempotent_replay=True), ()
     if retry != card.get("launch_retry", retry) or seq < card.get("launch_probe_seq", 0):
         return {"ignored": True}, ()
@@ -1758,9 +1760,27 @@ def _retry_unstarted_launches(pid, grab, t):
     """巡检事务外再取临时机锁。锁内重读预约并核对候选证明。"""
     for name, card in grab["warm_cards"].items():
         pending = card.get("launch_probe_pending")
-        if pending and card.get("state") == "reconcile_hold" and LS.primary():
+        if (card.get("launch_cancel") and not pending and LS.primary()
+                and (not card.get("launch_claimed") or card.get("launch_not_sent"))):
+            _retry_cancel(pid, name, card, util.now() if t is None else float(t))
+        elif pending and card.get("state") == "reconcile_hold" and LS.primary():
             now = util.now() if t is None else float(t)
             _handle_launch_worker_ack(pid, pending["op_id"], pending, now, pending_name=name)
+
+
+def _retry_cancel(pid, name, original, now):
+    """准备中写入已结束或原轮明确未发送时，重验撤单。"""
+    with launch_write_tx("复核未投递的撤单预约", now) as (conn, channels):
+        pool = conn.execute(f"{_POOL_SELECT} WHERE pool_id=?", (pid,)).fetchone()
+        if not pool:
+            return
+        state, grab = _pool_grab(pool)
+        card = grab["warm_cards"].get(name)
+        if not card or card.get("launch_cancel") != original["launch_cancel"]:
+            return
+        result = cancel_launch_in_tx(conn, pid, grab, card, now, channels, source="queue")
+        if result in ("removed", "running_confirmed"):
+            _save_grab_in_tx(conn, pid, state, grab, now)
 
 
 def _launch_proof(card, body):
@@ -1831,7 +1851,11 @@ def _apply_launch_receipt(conn, pid, grab, card, rec, body, entry, now, events, 
     if evidence:
         card.pop("launch_probe_pending", None)
         body = _proof_retry(conn, pid, grab, card, rec, body, now, proved)
+        unsent = launch_not_sent(pid, card, body, now)
+        card.pop("launch_not_sent", None)
         _apply_launch_evidence(conn, pid, grab, card, body, now, out, proved)
+        if unsent:
+            card["launch_not_sent"] = R.identity(pid, card)
         if proved and out.get("action") == "held":
             _settle_launch_proof(conn, pid, grab, card, rec, now, events, body, out)
         _record_launch_result(grab, oid, out, evidence, now)
@@ -1844,11 +1868,12 @@ def _record_launch_result(grab, oid, out, evidence, now):
 
 
 def _settle_launch_proof(conn, pid, grab, card, rec, now, events, body, out):
-    settled = settle_unstarted_launch(conn, pid, grab, card, rec, now, events, body)
+    cancel = bool(card.get("launch_cancel"))
+    settled = settle_unstarted_launch(conn, pid, grab, card, rec, now, events, body, cancel=cancel)
     if settled is None:
         card["launch_probe_pending"] = _launch_proof(card, body)
     elif settled:
-        out.update(action="requeued", releasing=card["state"] == "releasing")
+        out.update(action="removed" if cancel else "requeued", releasing=card["state"] == "releasing")
 
 
 def _resume_launch_proof(conn, pid, grab, card, rec, now, events, body):
@@ -1862,7 +1887,7 @@ def _resume_launch_proof(conn, pid, grab, card, rec, now, events, body):
     _settle_launch_proof(conn, pid, grab, card, rec, now, events, pending, out)
     if card.get("launch_probe_pending"):
         return dict(out, idempotent_replay=True)
-    if out["action"] == "requeued":
+    if out["action"] in ("requeued", "removed"):
         _record_launch_result(grab, pending["op_id"], out, evidence, now)
     return out
 
@@ -1877,7 +1902,7 @@ def _handle_launch_worker_ack(pid, op_id, body, now, *, pending_name=None):
     proving = body.get("unstarted") or launch_action(body) == "budget_wait"
     with EP._locked() if proving else nullcontext():
         out = _commit_launch_ack(pid, op_id, body, now, events, pending_name)
-        if proving and out.get("action") == "requeued":
+        if proving and out.get("action") in ("requeued", "removed") and not out.get("idempotent_replay"):
             EP.retire_unstarted_unlocked(out["host_id"], out["instance_id"], now)
 
     if out.get("launched") and out.get("host_id") and out.get("attempt_id"):
@@ -2070,6 +2095,9 @@ def _handle_keepalive_ack(pid: str, op_id: str, body: Mapping[str, Any], now: fl
             if id_mismatch:
                 out["ignored_instance_mismatch"] = True
                 out["action"] = "ignored_instance_mismatch"
+            elif card.get("launch_cancel") and ka_status in ("reclaimed", "process_dead"):
+                # 单次保活回执不能取代连续可信清单。
+                out.update(action="held")
             elif ka_status == "probe_error" or (ka_status == "reclaimed" and _reclaimed_but_live(pid, card, now)):
                 # 网络/代理/API 探测瞬断：绝不停掉正在训练的实例，仅记录观测与计数等待退避复核
                 _record_probe_error(card, "probe_error" if ka_status == "reclaimed" else detail or err_kind, now)

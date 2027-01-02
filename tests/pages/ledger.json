@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "total": 706,
+  "total": 707,
   "groups": {
     "announcements": {
       "domain": "全站公告横幅与管理抽屉",
@@ -72,7 +72,7 @@
     },
     "overview": {
       "domain": "工作台路由、抽屉与总览业务回归",
-      "count": 303
+      "count": 304
     },
     "per_host": {
       "domain": "清单单机并发上限提示与调并发",
@@ -2625,6 +2625,11 @@
       "id": "overview:427c13235f",
       "g": "overview",
       "n": "C-11 仅开启自动抢卡且无常驻托管续租/拉起时首页仍展示平台登录失效提示（双语）"
+    },
+    {
+      "id": "overview:4ab3f55a0d",
+      "g": "overview",
+      "n": "#2238 PR-4：冷启动预约隔离待核对、撤单核验中、已启动待确认停单与 cancel_reservation 交互"
     },
     {
       "id": "per_host:9aa1358453",

@@ -36,7 +36,7 @@
                                                             服务器端队列执行器（见 workerctl.py；start、stop、limit 要 admin 令牌）
     labmon queue ls --project P [--host H] [--jobs J] [--root R] [--json]  查看已登记队列及任务行状态（只读）
     labmon queue add <host|pool> <jobs> --project P (--line "..." ... | --stdin) [--root R] [--before job] [--json]  按顺序追加任务行（大批次自动分块，每块原子写入）
-    labmon queue rm <host|pool> <jobs> --project P --job name [--job name2 ...] [--cascade-after] [--dry-run] [--root R]  受控原子移除未跑/失败任务行并清理残留状态标记（禁删运行中）
+    labmon queue rm <host|pool> <jobs> --project P --job name [--job name2 ...] [--cancel-reservation] [--cascade-after] [--dry-run] [--root R]  受控原子移除未跑/失败任务行并清理残留状态标记（禁删运行中）
     labmon queue move --project P --from <host|pool>:<jobs> --to <host|pool>:<jobs> --job name [...] [--from-root R] [--to-root R] [--before job]  同项目跨清单安全挪行或同清单内原子重排（省 --before 置尾）
     labmon queue par <host|pool> <jobs> [N] [--per-host M] [--project P] [--root R] [--json]  原子调整已登记清单头部并行数（# labmon: par=N，含窗口死锁校验）
     labmon queue new <host|pool|pool:<id>|domain|colab:池主> <jobs> [--pools auto|A,B] [--gpu L4,A100] [--env-from <existing_queue>] [--par N] [--per-host M] [--root R] [--project P] [--stop boundary|term] [--json]  受控新建清单与配套 .env 并自动完成 worker add 登记
@@ -1580,12 +1580,13 @@ def _queue_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--before", help="插在指定未跑任务名之前")
     p_add.add_argument("--json", action="store_true", help="输出 JSON，大批次合并为一份结果")
 
-    p_rm = sub.add_parser("rm", help=i18n.cli("queue_rm"))
+    p_rm = sub.add_parser("rm", allow_abbrev=False, help=i18n.cli("queue_rm"))
     p_rm.add_argument("host", help="目标主机 id 或共有池入口")
     p_rm.add_argument("jobs", help="清单文件名（相对 root）")
     p_rm.add_argument("--project", help="项目 id（缺省取当前目录 monitor.toml 的 id）")
     p_rm.add_argument("-c", "--config", help="项目配置文件（缺省 monitor.toml）")
     p_rm.add_argument("--job", action="append", dest="job_names", required=True, help="要移除的任务名（可多次指定）")
+    p_rm.add_argument("--cancel-reservation", action="store_true", help="取消单个 Colab 冷启动预约，核实未运行后移除")
     p_rm.add_argument("--cascade-after", action="store_true", dest="cascade_after", help="在远端锁内级联移除同清单未完成的 after= 传递下游（不含 afterany= 与已完成 .done）")
     p_rm.add_argument("--dry-run", action="store_true", dest="dry_run", help="仅预览将移除的任务与状态标记，不写盘、不记审计")
     p_rm.add_argument("--force", action="store_true",
@@ -1836,6 +1837,39 @@ def _queue_add(a: argparse.Namespace, ap: argparse.ArgumentParser, pid: str) -> 
     return _queue_output(a, queue_add_summary(parts, fields, fmt_time))
 
 
+def _queue_cancel_id(a, pid, body):
+    params = dict(project=pid, host=a.host, jobs=a.jobs, all=1)
+    if a.root:
+        params["root"] = a.root
+    listing = _call("GET", "/api/queue/ls?" + urlencode(params))
+    if isinstance(listing, int):
+        return listing
+    ids = [r["job_id"] for q in listing["queues"] if q.get("backend") == "colab_pool"
+           for r in q["rows"] if r["name"] == a.job_names[0] and r.get("job_id")]
+    if len(ids) != 1:
+        print("[labmon] 未找到唯一的 Colab 任务，请核对池、清单和任务名", file=sys.stderr)
+        return 3
+    body["job_id"] = ids[0]
+    return None
+
+
+def _queue_remove(a, ap, pid):
+    body = dict(project=pid, host=a.host, jobs=a.jobs, names=a.job_names)
+    for key in ("cascade_after", "dry_run", "force", "root", "cancel_reservation"):
+        if value := getattr(a, key):
+            body[key] = value
+    if a.cancel_reservation:
+        if len(a.job_names) != 1 or a.cascade_after or a.dry_run or a.force:
+            ap.error("取消预约仅支持单个任务，不能与 --cascade-after、--dry-run 或 --force 合用")
+        if error := _queue_cancel_id(a, pid, body):
+            return error
+    result = _call("POST", "/api/queue/rm", body)
+    code = _queue_output(a, result)
+    if isinstance(result, dict) and result.get("result") in ("running_confirmed", "review_required"):
+        return 3
+    return code
+
+
 def cmd_queue(argv: list[str]) -> int:
     """受控队列操作命令行（#304、#336、#340、#409）：labmon queue ls|add|rm|move|par|new|kill|retry，经看板 /api/queue/* 原子校验与读写/受控终止/重跑。"""
     ap = _queue_parser()
@@ -1860,15 +1894,7 @@ def cmd_queue(argv: list[str]) -> int:
         return _queue_add(a, ap, pid)
 
     if a.sub == "rm":
-        body = {
-            "project": pid, "host": a.host, "jobs": a.jobs, "names": a.job_names,
-            **({"cascade_after": True} if a.cascade_after else {}),
-            **({"dry_run": True} if a.dry_run else {}),
-            **({"force": True} if a.force else {}),
-            **({"root": a.root} if a.root else {}),
-        }
-        r = _call("POST", "/api/queue/rm", body)
-        return _queue_output(a, r)
+        return _queue_remove(a, ap, pid)
 
     if a.sub == "move":
         try:

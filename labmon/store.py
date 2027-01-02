@@ -1448,17 +1448,23 @@ def launch_reserved(card):
     return card.get("state") == "launching" or (card.get("state") == "reconcile_hold" and card.get("pending_job") is not None)
 
 
-def launching_job_ids(grab: Mapping[str, Any]) -> set[int]:
-    """返回当前所有处于 launching 启动中热卡预占的 job_id 集合。"""
-    out: set[int] = set()
+def launching_jobs(grab):
+    """按原任务编号索引预约，隔离中的原预约继续占槽。"""
+    out = {}
     for card in (grab.get("warm_cards") or {}).values():
         if isinstance(card, Mapping) and launch_reserved(card):
             pj = card.get("pending_job")
-            if isinstance(pj, Mapping) and isinstance(pj.get("job_id"), int):
-                out.add(int(pj["job_id"]))
-            elif isinstance(card.get("job_id"), int):
-                out.add(int(card["job_id"]))
+            jid = pj.get("job_id") if isinstance(pj, Mapping) else None
+            if not isinstance(jid, int):
+                jid = card.get("job_id")
+            if isinstance(jid, int):
+                out[jid] = card
     return out
+
+
+def launching_job_ids(grab: Mapping[str, Any]) -> set[int]:
+    """返回当前所有处于启动预留中的任务编号。"""
+    return set(launching_jobs(grab))
 
 
 def reserved_colab_job_ids(grab: Mapping[str, Any]) -> set[int]:

@@ -32,7 +32,7 @@ from .ownership import is_colab_pool_id
 from .model import (
     GRAB_TERMINAL, effective_idle_release_s, _new_host_id_for_session, _refresh_unsubmitted_task_targets,
     COLAB_ACCEL_SPECS, POOL_CU_LIMITS, _is_cpu_only_hints, _ACCEL_CANON,
-    slot_items, card_slots, slot_resources, ColabPoolError, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
+    slot_items, card_slots, slot_resources, ColabPoolError, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict,
     _pending_submission, _concurrency_summary, _card_attempt_id, _card_attempts, _card_submitter, _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
     _provider_row, canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_entry,
     CREATE_CONFLICTS, manual_endpoint_short, valid_endpoint, web_replacement_task,
@@ -43,7 +43,8 @@ from .pools import (
     _POOL_SELECT, _is_member_in_conn, ensure_migrated, is_owner, _list_pools_for_user, need_card_release, need_pool_member, need_pool_owner, need_pool_read, pool_host_summary,
     get_pool, user_pool_ids, _pool_usage_fields,
 )
-from .queue import checked_kill_target, matches_stop_target, need_slot_stop, _check_queue_cycle, _load_queue_rows_in_conn
+from . import reservations as R
+from .queue import reservation_fields, _action, _queue_denial, waiting_actions, checked_kill_target, matches_stop_target, need_slot_stop, _check_queue_cycle, _load_queue_rows_in_conn
 
 if TYPE_CHECKING:
     from ..config import Actor
@@ -1106,7 +1107,7 @@ def _pool_waiting_preview(
     for job in plan:
         key = job["submitted_by"].lower()
         queued_by_user[key] = queued_by_user.get(key, 0) + 1
-    pending_jids = _launching_job_ids(grab)
+    reservations = DB.launching_jobs(grab)
     preparing = {c.get("job_id") for c in (grab.get("warm_cards") or {}).values() if c.get("drive_stage") == "preparing"}
     grab_by_job: dict[int, Mapping[str, Any]] = {}
     for t_item in grab.get("tasks") or []:
@@ -1122,16 +1123,15 @@ def _pool_waiting_preview(
         visible = _can_view_all_jobs(pid, viewer) or sub_by.lower() == (_actor_name(viewer) or "").lower()
         gt = grab_by_job.get(jid_i)
         gt_st = str(gt.get("status") or "") if gt is not None else ""
-        is_reserved = jid_i in pending_jids
+        is_reserved = jid_i in reservations
         is_launching = is_reserved or gt_st in ("submitting", "running")
         accel = str(hints.get("gpu") or hints.get("accel") or (gt.get("accel") if gt else "") or "")
         mismatch = (visible and not is_launching and gt_st not in ("paused", "tripped") and job["eta_state"] == "waiting_grab"
                     and idle_models and None not in idle_models and job.get("targets")
                     and idle_models.isdisjoint(t["accel"] for t in job["targets"]))
-        if jid_i in preparing:
-            why = "正在准备本次输入与断点"
-        elif is_reserved:
-            why = "任务正在启动预留中，即将上卡"
+        fields = reservation_fields(reservations.get(jid_i))
+        if is_reserved:
+            why = fields["reservation_reason"]
         elif is_launching:
             why = "正在申请新 Colab 实例"
         elif visible and job.get("target_block_reason"):
@@ -1166,8 +1166,8 @@ def _pool_waiting_preview(
             "user": str(sub_by or ""),
             "status": "launching" if is_launching else "queued",
             "state": "launching" if is_launching else "wait",
-            "locked": is_reserved,
-            "lock_reason": "任务正在启动预留中，暂不可调整或取消" if is_reserved else None,
+            **fields, "locked": is_reserved,
+            "lock_reason": "已预约，暂不可移动或重排" if is_reserved else None,
             "pool_id": pid,
             "pool_label": label,
             "pool_rank": offset + len(items) + 1,
@@ -1182,7 +1182,7 @@ def _pool_waiting_preview(
             "since": job["created_at"] or None,
             "why": why,
         })
-    _waiting_actions(pid, viewer, items)
+    _waiting_actions(conn, pid, viewer, items, reservations)
     return items, len(plan), queued_by_user
 
 
@@ -1590,11 +1590,6 @@ def _pool_warm_cards_preview(
     return out
 
 
-def _action(reason=None, *, confirm=False, visible=True):
-    """只描述新动作。已受理请求的幂等重放不再给出第二个入口。"""
-    return dict(allowed=reason is None, reason=reason, confirm=confirm, visible=visible)
-
-
 def _write_denial(pid, who, guard, *, account=False):
     from .. import lease, users
     if not isinstance(who, users.Ident):
@@ -1656,33 +1651,16 @@ def _manual_actions(conn, pid, who, grab, status, now, item, denial):
                            stop=_action(_checked(denial, verify, True), confirm=True, visible=not denial))
 
 
-def _queue_denial(pid, who, project, release=False):
-    from .. import lease, users
-    if not project or not isinstance(who, users.Ident):
-        return "没有可操作的任务"
-    try:
-        users._require_scope(who, "project")
-        if not lease.primary():
-            return "备用看板仅可查看，请切换到主看板"
-        users.need_queue_host_manage(who, pid, release=release)
-        (need_card_release if release else need_pool_member)(pid, who)
-        users.need_project(who, project)
-    except (users.Denied, ColabPoolError) as exc:
-        return exc.msg
-    return None
-
-
-def _waiting_actions(pid, who, items):
+def _waiting_actions(conn, pid, who, items, reservations):
     """按项目复用鉴权，启动预留与写事务共用 _launching_job_ids。"""
     decisions = {}
     for item in items:
         project = item.get("project")
         if project not in decisions:
             decisions[project] = _queue_denial(pid, who, project)
-        denial = decisions[project]
-        why = denial or item["lock_reason"]
-        item["actions"] = dict(move=_action(why, visible=not denial),
-                               remove=_action(why, confirm=True, visible=not denial))
+        card = reservations.get(item.get("job_id"))
+        blocked = bool(card and R.has_dependents(conn, card))
+        item["actions"] = waiting_actions(decisions[project], who, item["user"], item["reservation_state"], blocked=blocked)
 
 
 def _stop_denial(conn, pid, who, grab, item, release):
@@ -1690,6 +1668,8 @@ def _stop_denial(conn, pid, who, grab, item, release):
     project, jobs, name, aid = (item.get(k) for k in ("project", "jobs_name", "job_name", "attempt_id"))
     if not all((project, jobs, name, aid)) or conn is None:
         return "没有可操作的运行任务"
+    if item.get("reservation_state") in ("reserved", "launching", "reconcile_hold", "cancel_pending"):
+        return "撤单核验中" if item["reservation_state"] == "cancel_pending" else "尚未确认运行，请取消预约"
     denial = _queue_denial(pid, who, project, release)
     if denial:
         return denial
@@ -1705,6 +1685,12 @@ def _stop_denial(conn, pid, who, grab, item, release):
 
 def _project_stops(conn, pid, who, grab, cards):
     for card in cards:
+        vm = grab["warm_cards"].get(card.get("session_name"))
+        if vm and DB.launch_reserved(vm):
+            denial = _queue_denial(pid, who, card.get("project"))
+            actions = waiting_actions(denial, who, vm.get("submitted_by") or "", card["reservation_state"],
+                                      blocked=bool(conn and not denial and R.has_dependents(conn, vm)))
+            card["actions"]["cancel_reservation"] = actions["cancel_reservation"]
         slots = card.get("slots", [])
         single = len(slots) <= 1
         for item in slots:
@@ -1727,6 +1713,15 @@ def _project_launch(item, card, holds):
         item.update(holds.get(name, {}))
 
 
+def _project_reservation(item, card):
+    if card and DB.launch_reserved(card):
+        item.update(reservation_fields(card))
+        if item.get("project"):
+            item["job_id"] = card.get("job_id")
+    elif card and card.get("cancel_running") and card["cancel_running"] == item.get("attempt_id"):
+        item.update(reservation_fields(None, running=True))
+
+
 def _warm_actions(conn, pid, who, grab, status, cards, now):
     denial = _write_denial(pid, who, need_card_release)
     owner_view = is_owner(pid, who)
@@ -1734,6 +1729,7 @@ def _warm_actions(conn, pid, who, grab, status, cards, now):
     for item in cards:
         name = item.get("session_name")
         card = grab["warm_cards"].get(name)
+        _project_reservation(item, card)
         if holds is not None:
             _project_launch(item, card, holds)
         if card and recovery.cancelled(card.get("recovery")):

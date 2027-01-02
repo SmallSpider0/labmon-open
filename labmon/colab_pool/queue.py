@@ -14,7 +14,8 @@ from ..state import load_json
 from ..worker import ops as WOPS
 from ..worker import pure as WP
 
-from . import drive_plan as DP
+from . import drive_plan as DP, reservations as R
+from .reservations import _reindex_positions
 from .attempts import (
     _mark_card_resetting_in_tx, stopping_lease, _build_kill_stages, _enter_releasing_in_tx, _online_pool_agent_host, _require_project_active,
     _LogSource, _read_live_tail, save_before_stop, _set_attempt_kill_stage_in_tx, record_attempt_finish,
@@ -31,7 +32,7 @@ from .pools import (
     _POOL_SELECT, _ensure_pool_row_in_tx, _is_member_in_conn, _pool_grab, _require_member_in_tx,
     ensure_migrated, need_pool_member, need_card_release, is_owner, user_pool_ids,
 )
-from .leases import current_idle_policy, reconcile_reset_ack, settle_start_stop
+from .leases import cancel_launch_in_tx, launch_write_tx, current_idle_policy, reconcile_reset_ack, settle_start_stop
 from .provider import flush_pool_side_effects
 
 if TYPE_CHECKING:
@@ -187,6 +188,62 @@ def _load_queue_rows_in_conn(conn: sqlite3.Connection, queue_id: int) -> list[di
     return out
 
 
+def _queue_display(conn, pid, project, jlist, who):
+    rows_out: list[dict[str, Any]] = []
+    counts = {"total": len(jlist), "pending": 0, "running": 0, "done": 0, "failed": 0, "verify": 0}
+    for idx, jr in enumerate(jlist, start=1):
+        st = jr["status"]
+        if st == "queued":
+            st_disp = "pending"
+            counts["pending"] += 1
+        elif st in ("running", "stopping"):
+            st_disp = "running"
+            counts["running"] += 1
+        elif st == "done":
+            st_disp = "done"
+            counts["done"] += 1
+        elif st in ("failed", "killed"):
+            st_disp = "failed"
+            counts["failed"] += 1
+        else:
+            st_disp = "verify"
+            counts["verify"] += 1
+        rows_out.append({
+            "lineno": idx, "job_id": jr["job_id"],
+            "name": jr["name"],
+            "gpu": "CPU" if _is_cpu_only_hints(jr["hints"]) else jr["hints"].get("gpu"),
+            "vram": jr["hints"].get("vram"),
+            "line": jr["line"],
+            "raw": jr["line"],
+            "status": st_disp,
+            "raw_status": st,
+            "host": jr["host"],
+            "submitted_by": jr["submitted_by"],
+            "attempt_id": jr["attempt_id"],
+            "rc": jr["rc"],
+            **({"kill_stage": jr["kill_stage"], "kill_stages": jr["kill_stages"]} if jr.get("kill_stage") else {}),
+            **({"stop_op_id": jr["stop_op_id"]} if jr.get("stop_op_id") else {}),
+        })
+    _project_queue_rows(conn, pid, project, jlist, who, rows_out)
+    return rows_out, counts
+
+
+def _project_queue_rows(conn, pid, project, jlist, who, rows_out):
+    prow = _provider_row(conn, pid)
+    grab = _norm_colab_grab(_json_loads_dict(prow[0] if prow else "{}").get("grab"))
+    cards = DB.launching_jobs(grab)
+    running = {c["cancel_running"] for c in grab["warm_cards"].values() if c.get("cancel_running")}
+    denial = _queue_denial(pid, who, project)
+    for row in rows_out:
+        if row["raw_status"] == "queued":
+            card = cards.get(row["job_id"])
+            row.update(reservation_fields(card))
+            row["actions"] = waiting_actions(denial, who, row["submitted_by"], row["reservation_state"],
+                                             blocked=bool(card and R.downstream(jlist, project, [row["name"]])))
+        elif row["raw_status"] == "running" and row["attempt_id"] in running:
+            row.update(reservation_fields(None, running=True))
+
+
 def queue_ls(
     who: Actor | None,
     project: str,
@@ -234,41 +291,7 @@ def queue_ls(
             if norm_r and WP.path_key(str(qroot)) != WP.path_key(norm_r):
                 continue
             jlist = _load_queue_rows_in_conn(conn, int(qid))
-            rows_out: list[dict[str, Any]] = []
-            counts = {"total": len(jlist), "pending": 0, "running": 0, "done": 0, "failed": 0, "verify": 0}
-            for idx, jr in enumerate(jlist, start=1):
-                st = jr["status"]
-                if st == "queued":
-                    st_disp = "pending"
-                    counts["pending"] += 1
-                elif st in ("running", "stopping"):
-                    st_disp = "running"
-                    counts["running"] += 1
-                elif st == "done":
-                    st_disp = "done"
-                    counts["done"] += 1
-                elif st in ("failed", "killed"):
-                    st_disp = "failed"
-                    counts["failed"] += 1
-                else:
-                    st_disp = "verify"
-                    counts["verify"] += 1
-                rows_out.append({
-                    "lineno": idx, "job_id": jr["job_id"],
-                    "name": jr["name"],
-                    "gpu": "CPU" if _is_cpu_only_hints(jr["hints"]) else jr["hints"].get("gpu"),
-                    "vram": jr["hints"].get("vram"),
-                    "line": jr["line"],
-                    "raw": jr["line"],
-                    "status": st_disp,
-                    "raw_status": st,
-                    "host": jr["host"],
-                    "submitted_by": jr["submitted_by"],
-                    "attempt_id": jr["attempt_id"],
-                    "rc": jr["rc"],
-                    **({"kill_stage": jr["kill_stage"], "kill_stages": jr["kill_stages"]} if jr.get("kill_stage") else {}),
-                    **({"stop_op_id": jr["stop_op_id"]} if jr.get("stop_op_id") else {}),
-                })
+            rows_out, counts = _queue_display(conn, pids, project, jlist, who)
             out.append({
                 "host": pids,
                 "root": str(qroot),
@@ -296,11 +319,6 @@ def _get_queue_in_conn(conn: sqlite3.Connection, pool_id: str, project: str, job
             f"Colab 池 {pool_id} 中尚未建队列 {nj}（项目 {project}）；请先执行：labmon queue new {pool_id} {nj} --project {project}",
         )
     return int(row[0]), str(row[1]), int(row[2])
-
-
-def _reindex_positions(conn: sqlite3.Connection, queue_id: int, ordered_ids: Sequence[int]) -> None:
-    for idx, jid in enumerate(ordered_ids, start=1):
-        conn.execute("UPDATE colab_jobs SET pos = ? WHERE job_id = ?", (idx * 10, jid))
 
 
 def _target_blocks(conn, pid, rows):
@@ -422,17 +440,168 @@ def queue_add(
     }
 
 
-def _preserve_delivery_ids(conn, ids):
-    """只从尚存的外键补齐旧版自动同步计划。旧库和备份均升级后可删。"""
-    qs = ",".join("?" for _ in ids)
-    rows = conn.execute(f"""SELECT attempt_id,job_id,meta_json FROM colab_attempts
-                            WHERE job_id IN ({qs}) AND meta_json NOT LIKE '%"origin_job_id"%'""", ids)
-    updates = []
-    for aid, jid, raw in rows:
-        meta = _json_loads_dict(raw)
-        if (meta.get("drive_plan") or {}).get("mode") == "auto":
-            updates.append((_json_dumps(dict(meta, origin_job_id=jid)), aid))
-    conn.executemany("UPDATE colab_attempts SET meta_json=? WHERE attempt_id=?", updates)
+def _action(reason=None, *, confirm=False, visible=True):
+    """只描述新动作。已受理请求的幂等重放不再给出第二个入口。"""
+    return dict(allowed=reason is None, reason=reason, confirm=confirm, visible=visible)
+
+
+def _queue_denial(pid, who, project, release=False):
+    from .. import lease, users
+    if not project or not isinstance(who, users.Ident):
+        return "没有可操作的任务"
+    try:
+        users._require_scope(who, "project")
+        if not lease.primary():
+            return "备用看板仅可查看，请切换到主看板"
+        users.need_queue_host_manage(who, pid, release=release)
+        (need_card_release if release else need_pool_member)(pid, who)
+        users.need_project(who, project)
+    except (users.Denied, ColabPoolError) as exc:
+        return exc.msg
+    return None
+
+
+_CANCEL_HINT = "任务正在启动实例中，不能直接移除，请用 labmon queue rm --cancel-reservation 申请撤单"
+_CHANGED = "排队任务已变化，请刷新后重新确认"
+_CANCEL_MESSAGES = {
+    "removed": "已取消预约并移除任务",
+    "cancel_pending": "已停止后续启动，正在核验原任务是否运行",
+    "provider_offline": "已停止后续启动。供给端离线，暂时无法确认原任务是否运行",
+    "running_confirmed": "任务已启动，未移除。如需停单，请确认后使用 labmon queue kill",
+    "review_required": "预约身份、执行或结果证据待核对，已停止后续启动并保留隔离",
+    "lease_frozen": "主备切换中，已停止后续启动，等待解冻后核验",
+    "identity_conflict": "实例身份冲突，已停止后续启动并保留隔离",
+    "launch_unverified": "原启动结果无法核实，已停止后续启动并保留隔离",
+    "result_protected": "任务结果仍需保护，已停止后续启动并保留隔离",
+}
+
+
+def _cancel_denial(who, submitter):
+    if who is not None and getattr(who, "role", None) != "admin" and (_actor_name(who) or "").lower() != submitter.lower():
+        return "普通成员只能取消自己提交的预约"
+    return None
+
+
+def reservation_fields(card, *, running=False):
+    if running:
+        state, reason = "running_confirmed", _CANCEL_MESSAGES["running_confirmed"]
+    elif not card:
+        state, reason = "queued", None
+    elif card.get("launch_cancel"):
+        state, reason = "cancel_pending", "撤单核验中，已停止后续启动"
+    elif card.get("state") == "reconcile_hold":
+        state, reason = "reconcile_hold", "冷启动待核对"
+    elif any(card.get(k) for k in ("launch_claimed", "launch_retry", "launch_control_gen", "process_started")):
+        state, reason = "launching", "冷启动中"
+    else:
+        state = "reserved"
+        reason = "正在准备本次输入与断点" if card.get("drive_stage") == "preparing" else "已预约，即将上卡"
+    return dict(reservation_state=state, reservation_reason=reason)
+
+
+def _cancel_action(why, state, blocked):
+    visible = not why
+    code = "forbidden" if why else None
+    if visible and state == "cancel_pending":
+        why, code = "撤单核验中", "cancel_pending"
+    elif visible and blocked:
+        why, code = "请先处理依赖该任务的下游任务", "has_dependents"
+    action = _action(why, confirm=True, visible=visible)
+    if code:
+        action["reason_code"] = code
+    return action
+
+
+def waiting_actions(denial, who, submitter, state, *, blocked=False):
+    reserved = state != "queued"
+    move = "已预约，暂不可移动或重排" if reserved else None
+    remove = "已预约，请取消预约并移除" if reserved else None
+    actions = dict(move=_action(denial or move, visible=not denial),
+                   remove=_action(denial or remove, confirm=True, visible=not denial))
+    if reserved:
+        actions["cancel_reservation"] = _cancel_action(denial or _cancel_denial(who, submitter), state, blocked)
+    for op in ("move", "remove"):
+        if denial or reserved:
+            actions[op]["reason_code"] = "forbidden" if denial else "reserved"
+    return actions
+
+
+def _review_reason(grab, jid):
+    if grab.get("lease_frozen"):
+        return "lease_frozen"
+    card = DB.launching_jobs(grab).get(jid, {})
+    for code in ("identity_conflict", "launch_unverified"):
+        if card.get(code):
+            return code
+    return "result_protected" if card.get("result_state") != "unknown" else "review_required"
+
+
+def _cancel_feedback(result, pid, grab, now, jid):
+    from .. import agent
+    code = result
+    if result == "review_required":
+        code = _review_reason(grab, jid)
+    elif result == "cancel_pending" and not agent.provider_status(pid, t=now).get("online"):
+        code = "provider_offline"
+    msg = _CANCEL_MESSAGES[code]
+    return dict(result=result, reason_code=code, reason=msg, out=f"[labmon] {msg}\n")
+
+
+def _check_removed(conn, pid, project, jid, qid, name, who):
+    prior = conn.execute("""SELECT holder FROM colab_leases WHERE pool_id=? AND project=? AND state='released'
+                AND json_extract(meta_json,'$.reserved_job_id')=? AND json_extract(meta_json,'$.cancel_queue')=?
+                AND json_extract(meta_json,'$.cancel_name')=?""", (pid, project, jid, qid, name)).fetchone()
+    if not prior or _cancel_denial(who, prior[0]):
+        raise ColabPoolError(409, _CHANGED)
+
+
+def _cancel_one(conn, channels, pid, who, project, nj, name, jid, now):
+    qid, root, _ = _get_queue_in_conn(conn, pid, project, nj)
+    rows = _load_queue_rows_in_conn(conn, qid)
+    target = next((r for r in rows if r["name"] == name), None)
+    pool = conn.execute(f"{_POOL_SELECT} WHERE pool_id=?", (pid,)).fetchone()
+    state, grab = _pool_grab(pool)
+    remaining = len(rows)
+    if not target:
+        _check_removed(conn, pid, project, jid, qid, name, who)
+        result = "removed"
+    elif target["job_id"] != jid:
+        raise ColabPoolError(409, _CHANGED)
+    elif denial := _cancel_denial(who, target["submitted_by"]):
+        raise ColabPoolError(403, denial)
+    elif target["status"] == "running":
+        result = "running_confirmed"
+    else:
+        card = DB.launching_jobs(grab).get(jid)
+        if not card or not card.get("pending_job") or target["status"] != "queued":
+            raise ColabPoolError(409, _CHANGED)
+        if (card.get("launch_cancel") or {}).get("source", "queue") != "queue":
+            raise ColabPoolError(409, "成员撤权已受理，等待核验原预约")
+        if R.downstream(rows, project, [name]):
+            raise ColabPoolError(409, "仍有未完成任务通过 after= 依赖该任务，请先处理下游任务")
+        result = cancel_launch_in_tx(conn, pid, grab, card, now, channels, source="queue")
+        _save_grab_in_tx(conn, pid, state, grab, now)
+        remaining -= int(result == "removed")
+    return dict(ok=True, host=pid, root=root, jobs=nj, project=project, job_id=jid, backend="colab_pool",
+                removed=[name] if result == "removed" else [], cascaded=[], dry_run=False, remaining=remaining,
+                **_cancel_feedback(result, pid, grab, now, jid))
+
+
+def _cancel_reservation(pid, who, project, nj, names, job_id, now):
+    from .. import users
+    if type(job_id) is not int or job_id <= 0:
+        raise ColabPoolError(400, "取消预约须提供原任务 job_id 正整数")
+    if isinstance(who, users.Ident):
+        if reason := _queue_denial(pid, who, project):
+            raise ColabPoolError(403, reason)
+    with launch_write_tx("取消 Colab 冷启动预约", now) as (conn, channels):
+        _require_member_in_tx(conn, pid, who)
+        res = _cancel_one(conn, channels, pid, who, project, nj, names[0], job_id, now)
+    flush_pool_side_effects(pid, t=now)
+    log_events([dict(kind="queue_edit", host=pid, project=project, action="rm", actor=_actor_name(who),
+                     queue=f"{res['root']}/{nj}", jobs=names, msg=res["reason"])])
+    FG.notify_grab_wake()
+    return res
 
 
 def queue_rm(
@@ -443,6 +612,7 @@ def queue_rm(
     job_names: list[str],
     *,
     job_id: int | None = None,
+    cancel_reservation: bool = False,
     cascade_after: bool = False,
     dry_run: bool = False,
     force: bool = False,
@@ -467,6 +637,11 @@ def queue_rm(
     now = util.now() if t is None else float(t)
     actor = _actor_name(who) or _canonical_user(colab_pool_owner(pid) or "")
 
+    if cancel_reservation:
+        if len(job_names) != 1 or cascade_after or dry_run or force:
+            raise ColabPoolError(400, "取消预约仅支持单个任务，不能与 --cascade-after、--dry-run 或 --force 合用")
+        return _cancel_reservation(pid, who, project, nj, clean_names, job_id, now)
+
     with DB.colab_write_tx("从 Colab 池队列移除任务") as conn:
         _require_member_in_tx(conn, pid, who)
         qid, qroot, _par = _get_queue_in_conn(conn, pid, project, nj)
@@ -481,11 +656,12 @@ def queue_rm(
             if len(clean_names) != 1 or target["job_id"] != job_id or target["status"] != "queued":
                 raise ColabPoolError(409, "排队任务已变化，请刷新后重新确认")
 
-        # 唯一实现：复用 worker.pure.after_closure 计算同队列未完成强依赖（after=）下游，严格排除 afterany=
-        parsed_rows = [(i, r["name"], r["cmd"], r["line"]) for i, r in enumerate(existing)]
-        done_names = {r["name"] for r in existing if r["status"] == "done"}
-        downstream = WP.after_closure(parsed_rows, project, clean_names, done=done_names)
-
+        downstream = R.downstream(existing, project, clean_names)
+        prow = _provider_row(conn, pid)
+        grab = _norm_colab_grab(_json_loads_dict(prow[0] if prow else "{}").get("grab"))
+        reserved = _launching_job_ids(grab)
+        if any(by_name[n]["job_id"] in reserved for n in clean_names + (list(downstream) if cascade_after else [])):
+            raise ColabPoolError(409, _CANCEL_HINT)
         if downstream and not cascade_after:
             raise ColabPoolError(
                 409,
@@ -500,25 +676,12 @@ def queue_rm(
         busy_hit = [n for n in ordered_targets if by_name[n]["status"] in ("running", "stopping")]
         if busy_hit:
             raise ColabPoolError(409, f"任务正在运行或停止确认中，不能直接移除：{'、'.join(busy_hit)}（请先等待停止确认）")
-        # 禁止移除已进入 launching 启动预留的任务，避免删除后同名重建导致阶段 B 错绑
-        prow_g = _provider_row(conn, pid)
-        grab_g = _norm_colab_grab(_json_loads_dict(prow_g[0] if prow_g else "{}").get("grab"))
-        launching_jids = _launching_job_ids(grab_g)
-        launch_hit = [n for n in ordered_targets if int(by_name[n]["job_id"]) in launching_jids]
-        if launch_hit:
-            raise ColabPoolError(409, f"任务正在启动实例中，不能直接移除：{'、'.join(launch_hit)}（请等待实例上线后再终止）")
         if not force:
             verify_hit = [n for n in ordered_targets if by_name[n]["status"] == "verify"]
             if verify_hit:
                 raise ColabPoolError(409, f"任务处于待核验状态：{'、'.join(verify_hit)}（核对后可加 --force 移除）")
         if not dry_run:
-            # 物理删除 colab_jobs 行；colab_attempts.job_id 为 ON DELETE SET NULL，执行历史与未结算账本完整保留
-            qs = ",".join("?" for _ in ordered_targets)
-            _preserve_delivery_ids(conn, [by_name[n]["job_id"] for n in ordered_targets])
-            conn.execute(f"DELETE FROM colab_jobs WHERE queue_id = ? AND name IN ({qs})", [qid, *ordered_targets])
-            rem_ids = [r["job_id"] for r in existing if r["name"] not in targets]
-            _reindex_positions(conn, qid, rem_ids)
-            conn.execute("UPDATE colab_queues SET updated_at = ? WHERE queue_id = ?", (now, qid))
+            R.delete_rows(conn, qid, existing, {by_name[n]["job_id"] for n in ordered_targets}, now)
             DB.colab_bump_gen(conn, pool_id=pid)
         remaining = len(existing) - len(ordered_targets)
 
@@ -877,6 +1040,9 @@ def _find_kill_target_in_tx(
     if not killable:
         st = rows[0][1]
         if st == "queued":
+            prow = _provider_row(conn, pid)
+            if prow and rows[0][0] in _launching_job_ids(_norm_colab_grab(_json_loads_dict(prow[0]).get("grab"))):
+                raise ColabPoolError(409, _CANCEL_HINT)
             raise ColabPoolError(409, f"任务 {jname} 尚未开跑（queued），请改用 labmon queue rm 移除")
         raise ColabPoolError(409, f"任务 {jname} 当前状态为 {st}，无需终止")
     if len(killable) > 1:

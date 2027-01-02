@@ -174,6 +174,7 @@
   "tip_colab_grab_progress_p2": "未收到开卡结果时先确认是否已开卡，不重复申请；等待满 20 分钟会引导网页开卡。",
   "tip_colab_queue_def": "多人按近 7 天本池 CU ÷ 权重排队，等满 30 分钟优先。",
   "tip_colab_queue_p1": "任务里写 # gpu= 或 # vram= 可指定机型或显存需求。",
+  "tip_colab_queue_p2": "冷启动预约点「取消预约并移除」安全撤单；已启动须确认停单。",
   "tip_colab_weights_def": "权重越高排队优先级份额越大，调整不打断在跑任务。",
   "tip_colab_weights_p1": "仅作用于本 Colab 池，不影响实验室固定算力池。",
   "tip_colab_cap_def": "安全上限与自动探测的账号并发上限取较小值。",

@@ -4710,9 +4710,12 @@ class Handler(BaseHTTPRequestHandler):
         job_id = body.get("job_id")
         if job_id is not None and type(job_id) is not int:
             raise U.Denied(400, "job_id 须为整数")
+        cancel = _queue_bool(body, "cancel_reservation")
+        if cancel and (job_id is None or job_id <= 0):
+            raise U.Denied(400, "取消预约须提供原任务 job_id 正整数")
         res = QCTL.rm_jobs(
             who, proj.strip(), host.strip(), jobs.strip(),
-            jnames, job_id=job_id, cascade_after=cascade_after, dry_run=dry_run, force=force,  # pyright: ignore[reportGeneralTypeIssues]  未传任务名时由 rm_jobs 校验
+            jnames, job_id=job_id, cancel_reservation=cancel, cascade_after=cascade_after, dry_run=dry_run, force=force,  # pyright: ignore[reportGeneralTypeIssues]  未传任务名时由 rm_jobs 校验
             root=_str_field(body, "root").strip() or None, snap=snapshot(),
         )
         if not dry_run:

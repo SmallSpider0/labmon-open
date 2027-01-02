@@ -437,7 +437,10 @@ _PRIVATE_PROBE = {*launch_diagnostics({}), "last_probe_error", "last_probe_error
 
 def project_launch_card(card, owner):
     """热卡详情直接复制快照，按查看者裁剪，池主也要复核历史字段。"""
-    for key in ("launch_probe_prior", "launch_probe_pending", "launch_probe_retired"):
+    if isinstance(card.get("pending_job"), dict):
+        card["pending_job"] = {k: v for k, v in card["pending_job"].items() if k not in ("line", "cmd")}
+    for key in ("launch_probe_prior", "launch_probe_pending", "launch_probe_retired", "launch_cancel",
+                "launch_not_sent", "cancel_running", "prepare_dispatched", "prepared_launch"):
         card.pop(key, None)
     if not owner:
         for key in list(card):

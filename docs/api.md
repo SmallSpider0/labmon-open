@@ -398,6 +398,15 @@ k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超
 - 供给端用 `probe_wait_s` 返回下次可创建内核的剩余秒数。重试须同时满足创建预算和退避，赶不上原截止或重试已满时转入隔离。仅启动超时或失败隔离可凭证明解除预约。其他操作在途、切主冻结或供给清单暂未对账时，原卡保留证明，结束远端探测。巡检和同回执重放只在原复核窗口内重验，不增加探测次数。证明绑定原池、会话、端点、主机、实例、任务、启动编号、控制代次、启动轮次、探测序号、尝试和租约代次。
 - 看板与首次同步互斥，重查同代身份、在线空闲清单、预注册和通道、排队行、独占预留及 Drive 绑定。出现执行、停机、撤权或交付风险即放弃该证明。仅输入准备时的初始 `unknown` 可免交付。通过后事务内释放预留、撤单、解除预约和公共输入引用，保留原排位，结果为 `requeued`，卡回待命。连续三次预约确认未执行或实例到期走受管停卡。领取时再查占用，停卡前供给端按原证明复探，确认停卡前仍计容量。
 
+**预约撤单与队列动作契约**。`POST /api/queue/rm` 支持单任务冷启动预约撤单（CLI：`labmon queue rm <host> <jobs> --project <p> --job <name> --cancel-reservation`），请求带 `cancel_reservation: true`、`names: [<name>]` 与正整数 `job_id`（严禁与 `cascade_after`/`dry_run`/`force` 或多任务混用）。普通 `queue rm` 与 `queue kill` 遇预约任务均返回 HTTP 409 并提示改用 `queue rm --cancel-reservation`；普通无预约 `queued` 任务的 `queue kill` 仍提示改用 `queue rm`。HTTP 200 返回 `{ok:true, backend:"colab_pool", project, host, jobs, root, job_id, cascaded:[], dry_run:false, remaining, removed, result, reason_code, reason, out}`：
+
+- `result="removed"`（`reason_code="removed"`，`removed=[name]`）：确定未投递或已通过完整未启动证明（复用 `leases.settle_unstarted_launch`）原子释放预约、租约、公共引用并删行；
+- `result="cancel_pending"`（`reason_code` 为 `"cancel_pending"` 或 `"provider_offline"`，`removed=[]`）：已投递结果未知，写入持久撤单意图（绑定原 `job_id`、启动操作、实例、尝试与租约代次），停止后续执行性启动与重试，保留同号只读核验、原行与占槽；
+- `result="running_confirmed"`（`reason_code="running_confirmed"`，`removed=[]`）：远端真实首次同步优先提交运行态并结束撤单意图，绝不静默杀进程，由用户另行确认 `queue kill`；
+- `result="review_required"`（`reason_code` 为 `"review_required"` / `"lease_frozen"` / `"identity_conflict"` / `"launch_unverified"` / `"result_protected"`，`removed=[]`）：证据不足、冻结或结果受保护，保留撤单意图与隔离。
+
+队列行、等待项与热卡统一透出 `reservation_state`（`"queued"` / `"reserved"` / `"launching"` / `"reconcile_hold"` / `"cancel_pending"` / `"running_confirmed"`）、`reservation_reason` 与 `actions.{move,remove,cancel_reservation}`（禁用原因码含 `reserved`/`forbidden`/`cancel_pending`/`has_dependents`；公共池缓存不保存用户动作）。类型见 `labmon/types/api.d.ts` 中的 `ColabCancelReservationRequest`、`ColabCancelReservationResult`、`ColabReservationState`、`ColabWaitingActions` 与 `ColabQueueRow`。退池、移出与删号共用撤权事务处理冷启动预约：确定未投递或已证明未启动即复用 `leases.settle_unstarted_launch` 结转为 `killed`，结果未知挂同构撤单意图（来源 `leave`/`revoked`）禁重试并保留只读核验，真同步先到按运行态保留不自动停机，Drive 已下发准备许可时先收回许可再等新空闲采样。
+
 托管 Colab 池通过四层独立机制协同防断网空烧与保护未交付结果，沿用既有公开路由，不新增公开 HTTP 端点。主节点以 5 秒轻量节拍监督供给端健康；仅在状态摘要跃迁时写回并更新 `DB.colab_sig()` 使页面缓存失效。
 
 - **阈值与默认参数**：

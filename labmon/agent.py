@@ -27,7 +27,7 @@ import subprocess
 import threading
 import time
 import weakref
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, Mapping, Sequence, TypeGuard, cast
@@ -292,7 +292,7 @@ def issue_ephemeral_token(
     instance_id: str,
     by: str,
     ttl_s: float = EPHEMERAL_TOKEN_TTL_S,
-    handoff: tuple[str, int] | None = None,
+    handoff: AbstractContextManager[tuple[str, int]] | None = None,
     t: float | None = None,
 ) -> tuple[str, dict]:
     """为临时 Colab Agent 实例颁发绑定 (host_id, instance_id, project) 的受限临时 Agent 令牌（仅存 SHA-256 哈希）。"""
@@ -317,10 +317,11 @@ def issue_ephemeral_token(
         "instance_id": str(instance_id),
         "expires_at": exp,
     }
-    with _edit_tokens() as d:
+    # 交接先核对并锁住原实例和通道，令牌落盘后才更新通道，返回前释放全部锁。
+    with handoff or nullcontext() as binding, _edit_tokens() as d:
         _check_not_prepared(d, hid)
-        if handoff:
-            op, generation = handoff
+        if binding:
+            op, generation = binding
             if not handoff_available(d["tokens"], hid, project, instance_id, op, t, before=generation):
                 raise U.Denied(409, "实例已有其他有效凭据")
             rec.update(handoff_op=op, handoff_generation=generation)
@@ -331,7 +332,7 @@ def issue_ephemeral_token(
                 continue
             # 普通重投保留同实例有效令牌。重探已证实原进程退出，在同一把锁下替换旧交接令牌。
             if (
-                not handoff and v.get("kind") == "ephemeral"
+                not binding and v.get("kind") == "ephemeral"
                 and str(v.get("instance_id") or "") == str(instance_id)
                 and float(v.get("expires_at") or 0) > t
             ):

@@ -7896,4 +7896,47 @@ module.exports = function register(ctx) {
     const hRow = run(C, `colabDriveResRow(${JSON.stringify(memPool)})`);
     ok(!hRow.includes("待升级供给端"), "成员存储行不应误报升级");
   });
+  ta("overview", "#2238 PR-4：冷启动预约隔离待核对、撤单核验中、已启动待确认停单与 cancel_reservation 交互", async () => {
+    const ownerMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, ops: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project"]};
+    const snap = JSON.parse(JSON.stringify(J("overview_colab_supply.json")));
+    const calls = [];
+    let nextRes = {ok: true, backend: "colab_pool", host: "colab:cancel", project: "proj-a", root: "/colab:cancel/proj-a", jobs: "colab.txt", job_id: 8201, remaining: 2, removed: [], cascaded: [], dry_run: false, result: "cancel_pending", reason_code: "cancel_pending", reason: "已停止后续启动，正在核验原任务是否运行", out: "[labmon] 已停止后续启动，正在核验原任务是否运行\n"};
+    const C = mkCtx(ovSrc, snap, {
+      hash: "#/colab/mine/colab%3Acancel", filename: "overview.js", me: ownerMe,
+      fetch: async (u, o) => {
+        if (String(u) === "api/queue/rm") {
+          calls.push(JSON.parse(o?.body || "{}"));
+          return {ok: true, status: 200, json: async () => structuredClone(nextRes)};
+        }
+        return {ok: true, status: 200, json: async () => structuredClone(snap)};
+      },
+    });
+    const html = page(C, "#/colab/mine/colab%3Acancel");
+    clean(html, "#2238 overview_colab_supply #/colab/mine/colab:cancel");
+    has(html, "冷启动待核对", "隔离预约等待行应显示冷启动待核对");
+    has(html, "撤单核验中", "撤单核验行与热卡应显示撤单核验中");
+    has(html, "待确认停单", "已启动热卡应显示待确认停单");
+    has(html, "取消预约并移除", "可撤单预约应显示取消预约并移除按钮");
+    ok(!html.includes("即将上卡"), "冷启动隔离与撤单核验不得再误显示即将上卡");
+    has(html, 'data-cp-act="q-cancel-res" data-cpid="colab:cancel" data-proj="proj-a" data-jobs="colab.txt" data-job="hold_demo" data-jid="8201"');
+    ok(!html.includes('data-cp-act="q-cancel-res" data-cpid="colab:cancel" data-proj="proj-a" data-jobs="colab.txt" data-job="cancel_demo"'), "撤单核验中不得渲染可点击撤单按钮");
+    const dHold = {cpid: "colab:cancel", proj: "proj-a", jobs: "colab.txt", job: "hold_demo", jid: "8201"};
+    await run(C, `colabPoolAct("q-cancel-res", ${JSON.stringify(dHold)})`);
+    ok(calls.length === 0, "撤单首击不得直接发请求");
+    await run(C, `colabPoolAct("q-cancel-res", ${JSON.stringify({...dHold, cpYes: "1"})})`);
+    ok(calls.length === 1 && calls[0].cancel_reservation === true && calls[0].job_id === 8201 && calls[0].names[0] === "hold_demo", "撤单确认后须带原 job_id 与 cancel_reservation:true");
+    has(el(C, "view").innerHTML, "已停止后续启动，正在核验原任务是否运行");
+    const CEn = mkCtx(ovSrc, JSON.parse(JSON.stringify(J("overview_colab_supply.json"))), {hash: "#/colab/mine/colab%3Acancel", filename: "overview.js", me: {...ownerMe, lang: "en", resolved_lang: "en"}});
+    const htmlEn = page(CEn, "#/colab/mine/colab%3Acancel");
+    has(htmlEn, "Startup hold");
+    has(htmlEn, "Cancel reservation");
+    has(htmlEn, "Cancelling");
+    has(htmlEn, "Confirm stop");
+    ok(!htmlEn.includes("Starting soon"), "英文版隔离与撤单核验不得误显示 Starting soon");
+    // 旧身份失效后不得沿用确认框提交
+    snap.colab_pools.find(p => p.pool_id === "colab:cancel").waiting[0].job_id = 9999;
+    run(C, 'D.colab_pools.find(p => p.pool_id === "colab:cancel").waiting[0].job_id = 9999; D.colab_pools.find(p => p.pool_id === "colab:cancel").warm_cards[0].job_id = 9999;');
+    await run(C, `colabPoolAct("q-cancel-res", ${JSON.stringify({...dHold, cpYes: "1"})})`);
+    ok(calls.length === 1, "同名重建更换 job_id 后旧确认不得提交");
+  });
 };

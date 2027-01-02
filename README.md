@@ -99,7 +99,7 @@ labmon colab drive ls colab:maple --public --category datasets --json
 labmon colab drive push colab:bay --public datasets/orbit-v2 ./orbit-v2
 labmon colab drive submissions colab:bay --json | publish colab:bay datasets/orbit-v2 --from mira
 labmon colab drive ls|push|fetch colab:<池主> …
-labmon queue new colab:<你的账号> jobs.txt     # 已有队列用 labmon queue add
+labmon queue new colab:<你的账号> jobs.txt     # 已有队列用 labmon queue add；冷启动预约撤单用 queue rm --cancel-reservation
 labmon colab keepalive -s <会话> --pid N [--project P --host-id H] | stop -s <会话> | sync | drive-cleanup | cleanup <host_id> | relay …
 ```
 

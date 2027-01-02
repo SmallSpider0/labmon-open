@@ -1361,6 +1361,8 @@ def _call_colab_pool(fn, *args, **kwargs):
 
 
 def queue_note(row, lang):
+    if row.get("reservation_state") and row.get("reservation_reason"):
+        return row["reservation_reason"]
     move = row.get("migration")
     if move:
         from .worker.runtime import migration_message
@@ -1676,15 +1678,17 @@ def _forced_details(forced: list[dict]) -> str:
 
 
 def rm_jobs(who: U.Ident | None, project: str, host: str, jobs: str, job_names: list[str], *,
-            job_id: int | None = None, cascade_after: bool = False, dry_run: bool = False, force: bool = False,
+            job_id: int | None = None, cancel_reservation: bool = False, cascade_after: bool = False, dry_run: bool = False, force: bool = False,
             root: str | None = None, snap: dict | None = None, ssh_fn: CF.SshRunner | None = None) -> dict:
     """在清单锁内移除任务，可级联、预览或作废共享清单的失联认领。"""
     from . import colabpool as CLP
     if host and CLP.is_colab_pool_entry(host):
         return _call_colab_pool(
             CLP.queue_rm, who, project, host, jobs, job_names,
-            job_id=job_id, cascade_after=cascade_after, dry_run=dry_run, force=force,
+            job_id=job_id, cancel_reservation=cancel_reservation, cascade_after=cascade_after, dry_run=dry_run, force=force,
         )
+    if cancel_reservation:
+        raise QueueError(400, "取消预约仅适用于 Colab 池")
     if not dry_run:
         try:
             LS.need("修改队列清单")
