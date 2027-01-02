@@ -105,6 +105,9 @@ def slot_main(argv):
             sys.stderr.flush()
             if _OS.is_windows():
                 return subprocess.call(cmd)
+            apply = _OS.job_nofile()
+            if apply:
+                apply()
             os.execvp(cmd[0], cmd)
         if _C.time.time() - last >= 60:
             up = _C.alive(_C.read_pid(wpid), ("labmon_worker",))
