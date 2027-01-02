@@ -1782,9 +1782,9 @@ function colabCancelResBtn(pid, item, src = "wait") {
   if (!pid || !proj || !jobs || !job || !jid) return "";
   const isPending = act.reason_code === "cancel_pending" || item.reservation_state === "cancel_pending";
   if (colabAllowed(item, "cancel_reservation") && act.confirm) {
-    const attrs = `data-cp-act="q-cancel-res" data-cpid="${esc(pid)}" data-proj="${esc(proj)}" data-jobs="${esc(jobs)}" data-job="${esc(job)}" data-jid="${esc(jid)}"`;
+    const attrs = `data-cp-act="q-cancel-res" data-cp-src="${esc(src)}" data-cpid="${esc(pid)}" data-proj="${esc(proj)}" data-jobs="${esc(jobs)}" data-job="${esc(job)}" data-jid="${esc(jid)}"`;
     return colabConfirmBtn(
-      colabJobKey("q-cancel-res", pid, proj, jobs, job, jid),
+      colabJobKey("q-cancel-res", pid, proj, jobs, job, `${src}:${jid}`),
       attrs,
       t("colab.act_cancel_res"),
       t("colab.act_cancel_res_confirm", {proj, name: job}),
@@ -8948,7 +8948,9 @@ async function colabPoolAct(act, d = {}) {
           && c.actions?.[op]);
         if (!colabAllowed(job, op) || !job.actions[op].confirm) return;
       }
-      const id = (act === "q-rm" || act === "q-cancel-res") ? d.jid : d.managed === "1" && d.aid;
+      const id = act === "q-cancel-res"
+        ? `${d.cpSrc === "card" ? "card" : "wait"}:${d.jid}`
+        : (act === "q-rm" ? d.jid : d.managed === "1" && d.aid);
       if (!id) return;
       if (!colabConfirmed(colabJobKey(act, pid, d.proj, d.jobs, d.job, id), d.cpYes)) return;
       render(false);
