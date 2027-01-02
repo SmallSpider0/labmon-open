@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -166,6 +167,67 @@ class TaskEnvPureTest(SmallTest):
         self.assertNotIn("labmon_public", env)
         self.assertEqual(env["LABMON_PUBLIC"], "")
         self.assertEqual(env["PATH"], "/usr/bin")
+
+
+class JobNofileTest(SmallTest):
+    def test_soft_limit_and_existing_callback(self):
+        for soft, hard, expected in (
+            (1024, 1048576, 65536), (1024, 4096, 4096), (1024, -1, 65536),
+            (131072, 1048576, None), (-1, -1, None), (1024, 1024, None),
+        ):
+            r = mock.Mock(RLIM_INFINITY=-1)
+            r.getrlimit.return_value = soft, hard
+            before = mock.Mock()
+            with self.subTest(soft=soft, hard=hard), mock.patch.dict(sys.modules, resource=r):
+                callback = WOS.job_nofile(before)
+                r.setrlimit.assert_not_called()
+                callback()
+                before.assert_called_once_with()
+                if expected is None:
+                    r.setrlimit.assert_not_called()
+                else:
+                    r.setrlimit.assert_called_once_with(r.RLIMIT_NOFILE, (expected, hard))
+
+    def test_unavailable_or_denied(self):
+        with mock.patch.dict(sys.modules, resource=None):
+            self.assertIsNone(WOS.job_nofile())
+        for method in ("getrlimit", "setrlimit"):
+            for error in (ValueError, OSError):
+                r = mock.Mock(RLIM_INFINITY=-1)
+                r.getrlimit.return_value = 1024, 4096
+                getattr(r, method).side_effect = error
+                before = mock.Mock()
+                with self.subTest(method=method, error=error), mock.patch.dict(sys.modules, resource=r):
+                    WOS.job_nofile(before)()
+                    before.assert_called_once_with()
+                    getattr(r, method).assert_called_once()
+
+
+class JobNofileProcessTest(LargeTest):
+    @unittest.skipUnless(os.name == "posix", "仅 POSIX 支持作业文件描述符上限")
+    def test_job_inherits_limit_without_changing_worker(self):
+        try:
+            import resource
+        except ImportError:
+            self.skipTest("缺少 resource")
+        hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+        if hard != resource.RLIM_INFINITY and hard <= 1024:
+            self.skipTest("硬上限不足")
+        # 在隔离的父进程中模拟低上限，测试进程自身的限制不变。
+        code = """
+import resource as r, subprocess, sys
+from labmon.worker import osutil
+key = r.RLIMIT_NOFILE
+hard = r.getrlimit(key)[1]
+r.setrlimit(key, (1024, hard))
+cmd = [sys.executable, "-c", "import resource as r; print(*r.getrlimit(r.RLIMIT_NOFILE))"]
+subprocess.run(cmd, check=True, **osutil.job_popen_kwargs())
+print(*r.getrlimit(key))
+"""
+        output = subprocess.check_output([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1],
+                                         text=True, timeout=15)
+        expected = 65536 if hard == resource.RLIM_INFINITY else min(hard, 65536)
+        self.assertEqual(output.splitlines(), [f"{expected} {hard}", f"1024 {hard}"])
 
 
 class WorkerTaskEnvTest(LargeTest):
@@ -506,8 +568,10 @@ class SlotTaskEnvTest(LargeTest):
         with mock.patch.dict(os.environ, LABMON_PROJ="", QUEUE_ROOT=""), \
              mock.patch.object(WC, "read", return_value=json.dumps(grant)), \
              mock.patch.object(WOS, "is_windows", return_value=False), \
+             mock.patch.object(WOS, "job_nofile") as prepare, \
              mock.patch.object(WCli.os, "execvp", side_effect=fake_execvp), self.assertRaises(SystemExit):
             WCli.slot_main(["--host", "demo", "--project", "demo", "--name", "demo", "--", "echo", "ok"])
+        prepare.return_value.assert_called_once_with()
 
 
 class ManagedTaskDirsTest(MediumTest):

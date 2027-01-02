@@ -1142,6 +1142,31 @@ def daemon_popen_kwargs():
     return {"start_new_session": True, "close_fds": True}
 
 
+def job_nofile(preexec=None):
+    """父进程准备参数，只有作业进程提高软上限，避免 fork 后导入模块。"""
+    try:
+        import resource as r
+        limit = r.RLIMIT_NOFILE
+        soft, hard = r.getrlimit(limit)
+    except (ImportError, OSError, ValueError):
+        return preexec
+    target = 65536
+    if hard != r.RLIM_INFINITY:
+        target = min(hard, target)
+    if soft == r.RLIM_INFINITY or soft >= target:
+        return preexec
+    limits = (target, hard)
+
+    def apply():
+        if preexec:
+            preexec()
+        try:
+            r.setrlimit(limit, limits)
+        except (OSError, ValueError):
+            pass
+    return apply
+
+
 def job_popen_kwargs(*, preexec=None, nice_inc=0, suspended=False):
     """启动清单任务时的 subprocess.Popen 平台参数（跨平台唯一实现）。
     Windows 上将 cpu_only_nice / LABMON_LOW_PRIORITY=1 统一映射为 BELOW_NORMAL_PRIORITY_CLASS，
@@ -1153,7 +1178,7 @@ def job_popen_kwargs(*, preexec=None, nice_inc=0, suspended=False):
         if suspended:
             flags |= CREATE_SUSPENDED
         return {"creationflags": flags}
-    return {"start_new_session": True, "preexec_fn": preexec}
+    return {"start_new_session": True, "preexec_fn": job_nofile(preexec)}
 
 
 def set_low_priority():
