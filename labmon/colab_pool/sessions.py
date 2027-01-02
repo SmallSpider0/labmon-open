@@ -122,6 +122,22 @@ def _merge_live_sessions(
     return seen_names, live_list, changed
 
 
+def _can_confirm_missing(card, grab, sample, provider_epoch, conn, pid, now):
+    if card.get("launch_cancel"):
+        from .. import ephemeral as EP
+        from .provider import _reservation_clear
+        if _ephemeral_matches_launch_card(load_json(EP._file(card["host_id"]), None), card):
+            return False
+        if (not conn or grab.get("lease_frozen") or grab.get("lease_owner") != LS.ident()
+                or card.get("identity_conflict") or card.get("result_state") != "unknown"
+                or not _reservation_clear(conn, pid, card, now, check_plan=False)):
+            return False
+    baseline = card.get("created_prov_base")
+    return not isinstance(baseline, Mapping) or not _is_sample_before_provider_baseline(
+        baseline, provider_epoch=provider_epoch, boot_id=sample.boot_id, sample_seq=sample.sample_seq,
+        observed_at=sample.observed_at)
+
+
 def _collect_missing_cards(
     sample: _SessionSample,
     pid: str | None,
@@ -131,7 +147,7 @@ def _collect_missing_cards(
     seen_names: set[str],
     adopted_map: dict[str, Any],
     gone_cards: list[dict[str, Any]],
-    provider_epoch: int,
+    provider_epoch: int, conn=None,
 ) -> bool:
     """只处理可信的新快照。释放中要求严格晚于停卡基线，其余会话等缺失确认。"""
     changed = False
@@ -141,14 +157,7 @@ def _collect_missing_cards(
             warm.pop(gone, None)
             changed = True
             continue
-        # 按供给侧同源基线判断快照是否早于热卡诞生（绝不拿 observed_at 与看板 created_at 跨机比较）
-        c_born_base = c.get("created_prov_base")
-        if isinstance(c_born_base, Mapping) and _is_sample_before_provider_baseline(
-            c_born_base, provider_epoch=provider_epoch,
-            boot_id=sample.boot_id,
-            sample_seq=sample.sample_seq,
-            observed_at=sample.observed_at,
-        ):
+        if not _can_confirm_missing(c, grab, sample, provider_epoch, conn, pid, now):
             continue
         if c.get("state") == "releasing":
             # 铁律 1 + P1-2：releasing 热卡仅在严格晚于停卡供给侧同源基线 release_prov_base 的有效空快照才允许确认消失释放容量
@@ -285,12 +294,12 @@ def _sync_warm_cards_from_sessions(
             seen_names.update(k for k, c in warm.items() if c.get("state") == "releasing")
         elif conn is not None and orphan_context and pid and from_reconciled:
             changed |= _reconcile_orphans(conn, pid, grab, sessions, sample, now, *orphan_context)
-        if _collect_missing_cards(sample, pid, grab, now, warm, seen_names, adopted_map, gone_cards, provider_epoch):
+        if _collect_missing_cards(sample, pid, grab, now, warm, seen_names, adopted_map, gone_cards, provider_epoch, conn):
             changed = True
             if conn is not None:
                 from .sync import record_lost
                 for lost in gone_cards:
-                    record_lost(conn, lost, now)
+                    record_lost(conn, lost, now, grab=grab, pid=pid)
                     if events is not None:
                         stop_recovered(pid, lost, events)
     # 仅在已有实质变更时将水位线随事务落盘；稳定在线心跳零变化时仅更新进程内水位线缓存，零 SQLite 写盘

@@ -8,9 +8,10 @@ from .. import lease as LS, store as DB, util
 from ..records import log_events
 from . import sharing, sync, recovery
 from .attempts import stopping_lease
-from .leases import _mark_card_resetting_in_tx, may_have_started, settle_unstarted
+from .leases import launch_write_tx, cancel_launch_in_tx, _mark_card_resetting_in_tx, may_have_started, settle_unstarted
 from .model import (slot_items, ColabPoolError, USER_ID_RE, _actor_name, _canonical_user, _card_attempts, _card_submitter,
                     _find_legacy_file, _provider_sample_baseline, _save_grab_in_tx, colab_pool_id, colab_pool_owner)
+from .provider import flush_pool_side_effects
 from .pools import (_POOL_SELECT, _ensure_pool_row_in_tx, _pool_grab, _pool_unfinished_reason_in_conn,
                     _require_member_in_tx, _row_to_pool, ensure_migrated, is_owner, need_pool_member, need_pool_owner)
 
@@ -29,10 +30,11 @@ def leave_pool(pool_id, *, who):
     pid = need_leave(pool_id, who)
     name = _actor_name(who) or ""
     now = util.now()
-    with DB.colab_write_tx("退出 Colab 池") as conn:
+    with launch_write_tx("退出 Colab 池", now) as (conn, channels):
         _require_member_in_tx(conn, pid, who)
-        _, targets, revoked = _revoke_member_in_tx(conn, pid, name.lower(), now)
+        _, targets, revoked = _revoke_member_in_tx(conn, pid, name.lower(), now, channels, source="leave")
     _finish_revocation(revoked)
+    flush_pool_side_effects(pid, t=now)
     _notify_stop_targets(targets, actor=name, now=now)
     log_events([{"kind": "pool", "host": pid, "who": name, "msg": "已退出 Colab 池"}])
     return {"ok": True}
@@ -43,9 +45,10 @@ def _revoke_member_in_tx(
     pool_id: str,
     target_lower: str,
     now: float,
+    channels: list, *, source="revoked",
 ) -> tuple[bool, list[tuple[str, str | None, str | None]], list[dict]]:
     """在写事务内原子撤权并处置该成员在池内的全部任务（P1-02）：
-    - queued/verify 立即标为 killed（不再可领跑、不阻挡项目归档）；
+    - 普通 queued/verify 立即标为 killed，冷启预约只在核验后结转；
     - 输入准备中直接结束尝试并撤销预约，其余运行任务转为 stopping，返回待通知停机的实例清单。"""
     cur = conn.execute(
         "DELETE FROM colab_pool_members WHERE pool_id = ? AND LOWER(user) = ? AND role != 'owner'",
@@ -55,48 +58,34 @@ def _revoke_member_in_tx(
     if removed:
         sharing.set_share_target_in_tx(conn, pool_id, target_lower, None, now, leaving=True)
     # 取消该成员待跑/待核验任务，并清除已处于 stopping 任务的 requeue 标记防退出后回排队
+    prow_rm = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pool_id,)).fetchone()
+    pstate_rm, grab_rm = _pool_grab(prow_rm) if prow_rm else ({}, {"warm_cards": {}})
+    # 冷启没有正式尝试。先保留预约原行，核实未执行后再结转为 killed。
+    reserved = DB.launching_jobs(grab_rm)
+    skip = ",".join("?" for _ in reserved) or "0"
     c_q = conn.execute(
         "UPDATE colab_jobs SET status = 'killed', rc = 143, end_ts = ?, requeue_on_stop = 0, "
         "last_line = COALESCE(last_line, '成员已移出 Colab 池，待跑任务已自动取消'), updated_at = ? "
-        "WHERE pool_id = ? AND LOWER(submitted_by) = ? AND status IN ('queued', 'verify')",
-        (now, now, pool_id, target_lower),
+        "WHERE pool_id = ? AND LOWER(submitted_by) = ? AND status IN ('queued', 'verify')"
+        f" AND job_id NOT IN ({skip})", (now, now, pool_id, target_lower, *reserved),
     )
     c_sp = conn.execute(
         "UPDATE colab_jobs SET requeue_on_stop = 0, updated_at = ? "
         "WHERE pool_id = ? AND LOWER(submitted_by) = ? AND status = 'stopping' AND requeue_on_stop != 0",
         (now, pool_id, target_lower),
     )
-    # 正在跑的任务进入 stopping 中间态，保留租约释放追踪
-    running_rows = conn.execute(
-        "SELECT j.job_id, j.current_attempt_id, j.last_host, a.instance_id "
-        "FROM colab_jobs j LEFT JOIN colab_attempts a ON j.current_attempt_id = a.attempt_id "
-        "WHERE j.pool_id = ? AND LOWER(j.submitted_by) = ? AND j.status = 'running'",
-        (pool_id, target_lower),
-    ).fetchall()
-    stop_targets: list[tuple[str, str | None, str | None]] = []
-    for jid, aid, lhost, inst_id in running_rows:
-        conn.execute(
-            "UPDATE colab_jobs SET status = 'stopping', requeue_on_stop = 0, updated_at = ? "
-            "WHERE job_id = ? AND status = 'running'",
-            (now, int(jid)),
-        )
-        if aid:
-            conn.execute(
-                "UPDATE colab_attempts SET status = 'stopping' WHERE attempt_id = ? AND status = 'running'",
-                (str(aid),),
-            )
-            stopping_lease(conn, aid, now)
-        if lhost:
-            stop_targets.append((str(lhost), str(inst_id) if inst_id else None, str(aid) if aid else None))
+    stop_targets = _stop_running(conn, pool_id, target_lower, now)
     # 若被移除成员有处于 start_pending 的已预约热卡，未发启动时撤销准备，已发启动时重置
     revoked = []
-    prow_rm = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pool_id,)).fetchone()
     if prow_rm is not None:
-        pstate_rm, grab_rm = _pool_grab(prow_rm)
         revoked_aids = {str(a) for _, _, a in stop_targets if a}
         grab_changed_rm = (pstate_rm.get("member_weights") or {}).pop(target_lower, None) is not None
         revoked = recovery.cancel_for_member(grab_rm, target_lower, now, _provider_sample_baseline(pool_id, grab_rm))
         grab_changed_rm |= bool(revoked)
+        for card in reserved.values():
+            if (card.get("pending_job") or {}).get("submitted_by", "").lower() == target_lower:
+                cancel_launch_in_tx(conn, pool_id, grab_rm, card, now, channels, source=source)
+                grab_changed_rm = True
         cards = (grab_rm.get("warm_cards") or {}).values()
         attempts = _card_attempts(conn, pool_id, cards)
         for name, card in list(slot_items(grab_rm)):
@@ -134,6 +123,32 @@ def _revoke_member_in_tx(
     return removed, stop_targets, revoked
 
 
+def _stop_running(conn, pool_id, target_lower, now):
+    # 正在跑的任务进入 stopping 中间态，保留租约释放追踪
+    running_rows = conn.execute(
+        "SELECT j.job_id, j.current_attempt_id, j.last_host, a.instance_id "
+        "FROM colab_jobs j LEFT JOIN colab_attempts a ON j.current_attempt_id = a.attempt_id "
+        "WHERE j.pool_id = ? AND LOWER(j.submitted_by) = ? AND j.status = 'running'",
+        (pool_id, target_lower),
+    ).fetchall()
+    stop_targets: list[tuple[str, str | None, str | None]] = []
+    for jid, aid, lhost, inst_id in running_rows:
+        conn.execute(
+            "UPDATE colab_jobs SET status = 'stopping', requeue_on_stop = 0, updated_at = ? "
+            "WHERE job_id = ? AND status = 'running'",
+            (now, int(jid)),
+        )
+        if aid:
+            conn.execute(
+                "UPDATE colab_attempts SET status = 'stopping' WHERE attempt_id = ? AND status = 'running'",
+                (str(aid),),
+            )
+            stopping_lease(conn, aid, now)
+        if lhost:
+            stop_targets.append((str(lhost), str(inst_id) if inst_id else None, str(aid) if aid else None))
+    return stop_targets
+
+
 def _finish_revocation(revoked):
     from .. import ephemeral, fleetgrab
     if revoked:
@@ -167,13 +182,14 @@ def remove_member(pool_id: str, member: str, *, who: Actor | str | None, t: floa
     now = util.now() if t is None else float(t)
     actor = _actor_name(who) or _canonical_user(owner)
 
-    with DB.colab_write_tx("移除 Colab 池成员") as conn:
+    with launch_write_tx("移除 Colab 池成员", now) as (conn, channels):
         _ensure_pool_row_in_tx(conn, owner, t=now)
-        _removed, stop_targets, revoked = _revoke_member_in_tx(conn, pid, target.lower(), now)
+        _removed, stop_targets, revoked = _revoke_member_in_tx(conn, pid, target.lower(), now, channels)
         row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
         assert row is not None
         res = _row_to_pool(conn, row, for_viewer=who)
     _finish_revocation(revoked)
+    flush_pool_side_effects(pid, t=now)
     _notify_stop_targets(stop_targets, actor=actor, now=now)
     log_events([{"kind": "pool", "host": pid, "who": actor, "msg": f"{actor} 将 {target} 移出 Colab 池 {pid}"}])
     return res
@@ -187,7 +203,7 @@ def remove_user_memberships(user: str) -> None:
     pid = colab_pool_id(uname)
     now = util.now()
     stop_targets: list[tuple[str, str | None, str | None]] = []
-    with DB.colab_write_tx("清理已删用户的 Colab 池成员授权") as conn:
+    with launch_write_tx("清理已删用户的 Colab 池成员授权", now) as (conn, channels):
         # 锁内二次核对自有池无未完成任务或活跃租约
         blk = _pool_unfinished_reason_in_conn(conn, pid, now)
         if blk:
@@ -199,7 +215,7 @@ def remove_user_memberships(user: str) -> None:
         ).fetchall()
         revoked = []
         for (opid,) in other_pools:
-            _rem, st, pending = _revoke_member_in_tx(conn, str(opid), uname.lower(), now)
+            _rem, st, pending = _revoke_member_in_tx(conn, str(opid), uname.lower(), now, channels)
             revoked.extend(pending)
             stop_targets.extend(st)
         conn.execute("DELETE FROM account_google WHERE user=?", (uname,))
@@ -218,6 +234,8 @@ def remove_user_memberships(user: str) -> None:
         conn.execute("DELETE FROM colab_pools WHERE pool_id = ?", (pid,))
         DB.colab_bump_gen(conn, pool_id=pid)
     _finish_revocation(revoked)
+    for (opid,) in other_pools:
+        flush_pool_side_effects(str(opid), t=now)
     from .. import agent
     if agent.provider_token_info(pid):
         agent.revoke_provider_token(pid, by=uname)

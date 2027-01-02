@@ -1124,27 +1124,35 @@ def retry_handoff(who, proof):
     return {"agent_token": saved[1]}
 
 
-def resume_recovered_agent(who, pid, request, proof, now):
-    """清理结算提交后才签普通实例令牌。复用原记录，绝不重新注册或清除停止意图。"""
+@contextmanager
+def _handoff_channel(pid, request, now):
+    """和撤权同序，先锁临时机再读池。持通道锁期间只签发令牌，不进入池事务。"""
     from . import agent, users
-    LS.need("恢复原临时实例通道")
     hid, iid = request["host_id"], request["instance_id"]
-    _need_handoff(pid, request)
     with _locked():
+        _need_handoff(pid, request)
         if not recovery_available(pid, request, now):
             raise users.Denied(409, "实例身份或通道已变化")
         ch = agent._chan(hid)
         with ch.cond:
             if _channel_blocked(ch, iid):
                 raise users.Denied(409, "原通道已停止或换代")
-            raw, _ = agent.issue_ephemeral_token(hid, project=request["project"], instance_id=iid,
-                                                 by=request["submitted_by"], t=now,
-                                                 handoff=(request["recovery_op_id"], request["generation"]))
+            yield request["recovery_op_id"], request["generation"]
             ch.instance_id = iid
             ch.status_verified = ch.probe_verified = False
-        with _RECOVERY_LOCK:
-            if who.token_hash in _RECOVERY:
-                _HANDOFF[who.token_hash] = (proof.copy(), raw)
+
+
+def resume_recovered_agent(who, pid, request, proof, now):
+    """清理结算提交后才签普通实例令牌。复用原记录，绝不重新注册或清除停止意图。"""
+    from . import agent
+    LS.need("恢复原临时实例通道")
+    raw, _ = agent.issue_ephemeral_token(
+        request["host_id"], project=request["project"], instance_id=request["instance_id"],
+        by=request["submitted_by"], t=now, handoff=_handoff_channel(pid, request, now),
+    )
+    with _RECOVERY_LOCK:
+        if who.token_hash in _RECOVERY:
+            _HANDOFF[who.token_hash] = (proof.copy(), raw)
     _need_handoff(pid, request)
     return {"agent_token": raw}
 

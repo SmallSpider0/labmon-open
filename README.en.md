@@ -119,7 +119,7 @@ labmon colab drive publish colab:bay datasets/orbit-v2 --from mira            # 
 labmon colab drive ls|push|fetch colab:<owner> …                                # Browse, push lightweight source, or fetch outputs/logs
 labmon update                                                # Legacy labmon colab launch is retired; upgrade and install daemon
 labmon colab host install --pool colab:<your-user>
-labmon queue new colab:<your-user> jobs.txt                     # Or append via labmon queue add colab:<your-user> jobs.txt
+labmon queue new colab:<your-user> jobs.txt                     # Or append via labmon queue add; cancel cold-start reservations via queue rm --cancel-reservation
 labmon colab keepalive -s <session> --pid N [--project P --host-id H] | stop -s <session> | sync | drive-cleanup | cleanup <host_id> | relay …
 ```
 

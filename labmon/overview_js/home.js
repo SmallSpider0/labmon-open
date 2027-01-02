@@ -5030,18 +5030,27 @@ function waitTaskCell(x, opts = {}) {
   const pHtml = pLbl
     ? (pLink ? `<a class="w-proj sm" href="#/p/${encodeURIComponent(pLink)}">${esc(pLbl)}</a>` : `<span class="w-proj sm mut">${esc(pLbl)}</span>`)
     : "";
-  const canCpAct = !!(x.colab_actions && LIVE && x.actions?.move?.visible && x.actions?.remove?.visible && x.actions.remove.confirm && typeof colabConfirmBtn === "function" && typeof colabJobKey === "function");
+  const hasCancelRes = !!(x.colab_actions && LIVE && x.actions?.cancel_reservation?.visible && x.job_id != null && typeof colabCancelResBtn === "function");
+  const canCpAct = !!(hasCancelRes || (x.colab_actions && LIVE && x.actions?.move?.visible && x.actions?.remove?.visible && x.actions.remove.confirm && typeof colabConfirmBtn === "function" && typeof colabJobKey === "function"));
   let cpBtns = "";
   if (canCpAct) {
-    const locked = !colabAllowed(x, "remove");
-    const lockTip = locked ? tip(x.actions.remove.reason || t("member.home_wait_lock_reason")) : "";
     const firstBefore = opts.firstByQueue?.get(`${x.project}|${x.queue}`) || "";
     const alreadyTop = !firstBefore || firstBefore === x.name;
     const topDis = !colabAllowed(x, "move") || alreadyTop;
-    const topTip = x.actions.move.reason ? tip(x.actions.move.reason) : (alreadyTop ? tip(t("member.home_wait_already_top")) : "");
-    const cancel = colabConfirmBtn(colabJobKey("q-rm", x.pool_id, x.project, x.queue, x.name, String(x.job_id)),
-      `data-cp-act="q-rm" data-cpid="${esc(x.pool_id)}" data-proj="${esc(x.project)}" data-jobs="${esc(x.queue)}" data-job="${esc(x.name)}" data-jid="${esc(x.job_id)}"${locked ? " disabled" : ""}${lockTip ? ` ${lockTip}` : ""}`, t("member.home_wait_cancel_btn"), t("member.home_wait_cancel_confirm", {proj: x.project, name: x.name}));
-    cpBtns = `<span class="w-acts"><button type="button" class="btn mini-btn" data-cp-act="q-top" data-cpid="${esc(x.pool_id)}" data-proj="${esc(x.project)}" data-jobs="${esc(x.queue)}" data-job="${esc(x.name)}" data-before="${esc(firstBefore)}"${topDis ? " disabled" : ""}${topTip ? ` ${topTip}` : ""}>${esc(t("member.home_wait_top_btn"))}</button>${cancel}</span>`;
+    const topTip = x.actions?.move?.reason ? tip(x.actions.move.reason) : (alreadyTop ? tip(t("member.home_wait_already_top")) : "");
+    const topBtn = x.actions?.move?.visible
+      ? `<button type="button" class="btn mini-btn" data-cp-act="q-top" data-cpid="${esc(x.pool_id)}" data-proj="${esc(x.project)}" data-jobs="${esc(x.queue)}" data-job="${esc(x.name)}" data-before="${esc(firstBefore)}"${topDis ? " disabled" : ""}${topTip ? ` ${topTip}` : ""}>${esc(t("member.home_wait_top_btn"))}</button>`
+      : "";
+    let cancel = "";
+    if (hasCancelRes) {
+      cancel = colabCancelResBtn(x.pool_id, x, "wait");
+    } else {
+      const locked = !colabAllowed(x, "remove");
+      const lockTip = locked ? tip(x.actions.remove.reason || t("member.home_wait_lock_reason")) : "";
+      cancel = colabConfirmBtn(colabJobKey("q-rm", x.pool_id, x.project, x.queue, x.name, String(x.job_id)),
+        `data-cp-act="q-rm" data-cpid="${esc(x.pool_id)}" data-proj="${esc(x.project)}" data-jobs="${esc(x.queue)}" data-job="${esc(x.name)}" data-jid="${esc(x.job_id)}"${locked ? " disabled" : ""}${lockTip ? ` ${lockTip}` : ""}`, t("member.home_wait_cancel_btn"), t("member.home_wait_cancel_confirm", {proj: x.project, name: x.name}));
+    }
+    cpBtns = `<span class="w-acts">${topBtn}${cancel}</span>`;
   }
   return `<td ${tp}><div class="w-task"><div class="w-task-main"><span class="dot" style="background:${color(x.project)}"></span>${pHtml}<span class="w-nm">${esc(x.name)}</span>${caps}${gpuTag}${jBadge}${cpBtns}</div></div></td>`;
 }
@@ -5094,7 +5103,7 @@ function waitingTable(w, showHost, foldOrOpts = false) {
   }
   const firstByQueue = new Map();
   for (const x of jobs) {
-    if (!x.locked && x.project && x.queue && x.name && x.status !== "launching") {
+    if (!x.locked && x.project && x.queue && x.name && x.status !== "launching" && (!x.reservation_state || x.reservation_state === "queued")) {
       const qk = `${x.project}|${x.queue}`;
       if (!firstByQueue.has(qk)) firstByQueue.set(qk, x.name);
     }

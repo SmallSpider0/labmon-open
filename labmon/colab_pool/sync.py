@@ -107,7 +107,7 @@ def _assignment(conn, pid, card, shares, now):
     def reject(reason):
         logging.getLogger(__name__).debug("同步未授权 reason=%s", reason)
 
-    if card.get("identity_conflict") or card_lifecycle.cancelled(card.get("recovery")) or not card.get("attempt_id"):
+    if card.get("launch_cancel") or card.get("identity_conflict") or card_lifecycle.cancelled(card.get("recovery")) or not card.get("attempt_id"):
         return reject("identity_mismatch")
     stage = card.get("drive_stage", "running")
     if (card.get("sync_mode") != "auto" or card["state"] in ("warm_idle", "releasing")
@@ -166,6 +166,7 @@ def _prepared(card, grab, receipt, now, key=None):
     if key:
         payload["public_key"] = key
     card.update(drive_stage="ready")
+    card.pop("prepare_dispatched", None)
     card.pop("prepare_until", None)
     if hot:
         card["start_deadline"] = now+120
@@ -615,6 +616,16 @@ def _settled(item, plan, cancellations):
     return plan.get("drive_stage") != "preparing"
 
 
+def _withdraw_prepare(card, hb):
+    """有过下发的计划先收回许可，再等下一份空闲采样。不能用派发前的采样证明写入已结束。"""
+    intent = card.get("launch_cancel")
+    if (not intent or card.get("drive_stage") != "preparing" or not card.get("prepare_dispatched", True)
+            or "withdrawn" in intent):
+        return False
+    intent["withdrawn"] = model._norm_provider_baseline(hb)
+    return True
+
+
 def exchange(conn, pid, grab, hb, body, now, jobs, events=None, *, deferred=None, acknowledged=None):
     """跳过返回 None，完成则返回是否改动池状态。暂不能核对的尝试不视为撤销。"""
     if (not hb.get("sync_protocol") or grab.get("lease_frozen")
@@ -647,6 +658,7 @@ def exchange(conn, pid, grab, hb, body, now, jobs, events=None, *, deferred=None
                 if pending and pending.get("attempt_id"):
                     deferred.add(pending["attempt_id"])
             continue
+        changed |= _withdraw_prepare(card, hb)
         if card.get("hold_from") == "cancel_prepare":
             continue
         if card.get("drive_stage") == "expired" or card_lifecycle.cancelled(card.get("recovery")):
@@ -685,6 +697,9 @@ def exchange(conn, pid, grab, hb, body, now, jobs, events=None, *, deferred=None
                 changed |= _verified(conn, card, item, now)
                 job["verified"] = card.get("drive_verified", False)
         else:
+            if job["drive_stage"] == "preparing" and card.get("prepare_dispatched") is False:
+                card["prepare_dispatched"] = True
+                changed = True
             jobs.append(job)
     deferred.intersection_update(r["attempt_id"] for r in receipts)
     if acknowledged is not None:
@@ -742,7 +757,7 @@ def cancel_preparation(conn, pid, card, now, *, stopped=False, vm=None):
 
 
 def inspect_delivery(conn, pid, card, now, *, vm=None):
-    if card.get("sync_mode") != "auto":
+    if card.get("launch_cancel") or card.get("sync_mode") != "auto":
         return False
     if card.get("drive_stage") == "preparing":
         if card.get("prepare_failed") or not _assignment(conn, pid, card, DP.bindings(conn, pid), now):
@@ -756,7 +771,13 @@ def inspect_delivery(conn, pid, card, now, *, vm=None):
     return False
 
 
-def record_lost(conn, card, now):
+def record_lost(conn, card, now, *, grab=None, pid=None):
     """移除热卡和结转该实例的计算、租约、交付共用调用方的事务。"""
     if isinstance(card, dict):
+        if card.get("launch_cancel"):
+            from . import reservations
+            from .model import _queue_cancel_in_tx
+            if not (grab and reservations.finish(conn, pid, card, now, lost=True)):
+                raise ColabPoolError(409, "撤单身份已变化，保留隔离")
+            _queue_cancel_in_tx(grab, card["launch_op_id"])
         settle_stopped_in_tx(conn, card.get("host_id"), card.get("instance_id"), now, removed=card)

@@ -16,7 +16,7 @@ from .. import store as DB
 from .. import util
 from ..records import log_events
 
-from . import drive_plan as DP
+from . import drive_plan as DP, reservations as R
 from .card_lifecycle import START_FIELDS, pending_cancel, transition
 from . import dispatch_queue, recovery, sync
 from .slot_reap import (
@@ -53,7 +53,7 @@ from .guard import (
     freeze_card, _vm_stopping, hold_expired_result, reconcile_guard_report_in_tx, rescue_notice, result_release_decision, supply_blocked,
 )
 from .model import _notify_colab_grab
-from .provider import launch_proved, unstarted_ready, _ensure_lease_owner_checked_in_tx, flush_pool_side_effects, is_pool_dispatch_frozen, is_pool_lease_frozen
+from .provider import _reservation_clear, launch_proved, unstarted_ready, _ensure_lease_owner_checked_in_tx, flush_pool_side_effects, is_pool_dispatch_frozen, is_pool_lease_frozen
 
 
 def _superseded_grabs(
@@ -92,7 +92,7 @@ def _absorb_grabs_in_tx(
             gt["updated_at"] = ts
             gt["rev"] = int(gt.get("rev") or 0) + 1
             gt["last_note"] = f"已由在线热卡 {sname} 原地复用接手，自动取消抢卡意图" if online else f"已收编改绑热卡 {sname}，自动取消抢卡意图"
-        elif st in ("submitting", "running"):
+        elif st in ("submitting", "running", "needs_reconcile") and not gt.get("cancel_requested"):
             att_old = gt.get("attempt") if isinstance(gt.get("attempt"), dict) else None
             old_op_id = str(att_old.get("op_id") or "").strip() if att_old else ""
             if old_op_id:
@@ -299,6 +299,7 @@ def _begin_cold_launch(card, sname):
     if web_binding(sname, card) and card.get("instance_id"):
         card["prev_instance_id"] = card["instance_id"]
     card.pop("agent_launched", None)
+    card.pop("cancel_running", None)
 
 
 def _reserve_warm_card_launch_in_tx(
@@ -535,37 +536,7 @@ def _bind_launched_attempt_in_tx(
     return _bind_active_attempt_in_tx(conn, attempt, now, att_meta_d, reuse_lid, None)
 
 
-def _commit_launching_card_running_in_tx(
-    conn: sqlite3.Connection,
-    pid: str,
-    owner: str,
-    sname: str,
-    card: dict[str, Any],
-    grab: dict[str, Any],
-    op_id: str,
-    now: float,
-    ep_rec: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """阶段 B 单事务原子提交：按精确 job_id + launch_op_id + instance_id 校验并同事务提交 job=running、attempt、lease、card=busy 与 processed_ops（P0-01/P1-N01/P1-N02）。"""
-    ts = round(now)
-    hid = str(card.get("host_id") or "")
-    iid = str(card.get("instance_id") or "") or None
-    if card.get("drive_stage") == "preparing":
-        return {"launched": False, "aborted": True, "reason": "尚未完成输入准备"}
-    pj = card.get("pending_job") if isinstance(card.get("pending_job"), Mapping) else None
-    if not isinstance(pj, Mapping) or not isinstance(pj.get("job_id"), int):
-        return {"launched": False, "aborted": True, "reason": "缺少启动预留任务信息", "session_name": sname}
-
-    card.pop("launch_probe_pending", None)
-    card.pop("launch_probe_prior", None)
-    refine_adopted_birth(card, session_born_at(ep_rec or {}, now))
-    jid = int(pj["job_id"])
-    aid = str(pj.get("attempt_id") or f"att-{uuid.uuid4().hex[:12]}")
-    sub = _card_submitter(card) or owner
-    proj = str(pj.get("project") or "")
-    jobs_name = str(pj.get("jobs_name") or "")
-    job_name = str(pj.get("job_name") or "")
-
+def _recover_launched(conn, card, grab, sname, hid, iid, op_id, aid, sub, jid, job_name, ts):
     # 幂等恢复：若前一次已创建同 attempt_id（如崩溃重放），直接修复 card=busy 绝不误走失败回滚
     existing_att = conn.execute(
         "SELECT submitted_by FROM colab_attempts WHERE attempt_id = ?",
@@ -595,6 +566,66 @@ def _commit_launching_card_running_in_tx(
         _record_processed_op(grab, op_id, "launch_worker", out_idem, ts)
         return out_idem
 
+    return None
+
+
+def _abort_launch(conn, card, grab, pid, hid, iid, sname, op_id, abort_why, now):
+    ts = round(now)
+    conn.execute(
+        "UPDATE colab_leases SET state = 'released', released_at = COALESCE(released_at, ?) "
+        "WHERE pool_id = ? AND host_id = ? AND job_id IS NULL AND state = 'active'",
+        (now, pid, hid),
+    )
+    card["state"] = "warm_idle"
+    refresh_idle_agent(card, now)
+    card["idle_since"] = float(card.get("first_idle_at") or card.get("created_at") or now)
+    card["job_id"] = None
+    card["attempt_id"] = None
+    card.pop("pending_job", None)
+    card.pop("launch_deadline", None)
+    card.pop("launch_op_id", None)
+    card.pop("process_started", None)
+    out_ab = {"launched": False, "aborted": True, "reason": abort_why, "session_name": sname, "host_id": hid, "instance_id": iid}
+    _record_processed_op(grab, op_id, "launch_worker", out_ab, ts)
+    return out_ab
+
+
+def _commit_launching_card_running_in_tx(
+    conn: sqlite3.Connection,
+    pid: str,
+    owner: str,
+    sname: str,
+    card: dict[str, Any],
+    grab: dict[str, Any],
+    op_id: str,
+    now: float,
+    ep_rec: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """阶段 B 单事务原子提交：按精确 job_id + launch_op_id + instance_id 校验并同事务提交 job=running、attempt、lease、card=busy 与 processed_ops（P0-01/P1-N01/P1-N02）。"""
+    ts = round(now)
+    hid = str(card.get("host_id") or "")
+    iid = str(card.get("instance_id") or "") or None
+    if card.get("drive_stage") == "preparing":
+        return {"launched": False, "aborted": not card.get("launch_cancel"), "reason": "尚未完成输入准备"}
+    pj = card.get("pending_job") if isinstance(card.get("pending_job"), Mapping) else None
+    if not isinstance(pj, Mapping) or not isinstance(pj.get("job_id"), int):
+        return {"launched": False, "aborted": True, "reason": "缺少启动预留任务信息", "session_name": sname}
+
+    card.pop("launch_probe_pending", None)
+    card.pop("launch_probe_prior", None)
+    refine_adopted_birth(card, session_born_at(ep_rec or {}, now))
+    jid = int(pj["job_id"])
+    aid = str(pj.get("attempt_id") or f"att-{uuid.uuid4().hex[:12]}")
+    sub = _card_submitter(card) or owner
+    proj = str(pj.get("project") or "")
+    jobs_name = str(pj.get("jobs_name") or "")
+    job_name = str(pj.get("job_name") or "")
+
+    if card.get("launch_cancel") and (card.get("identity_conflict") or not _reservation_clear(conn, pid, card, now, check_plan=False)):
+        return {"launched": False, "reason": "原撤单身份已变化，保留隔离"}
+    if out := _recover_launched(conn, card, grab, sname, hid, iid, op_id, aid, sub, jid, job_name, ts):
+        return out
+
     # 严格按精确 job_id 校验（绝不按 (project, jobs_name, job_name) 重查防同名删建错绑）
     jrow = conn.execute(
         "SELECT job_id, submitted_by, status, hints_json FROM colab_jobs WHERE job_id = ? AND pool_id = ?",
@@ -612,9 +643,9 @@ def _commit_launching_card_running_in_tx(
         abort_why = f"预留任务 job_id={jid} 已不存在"
     elif str(jrow[2]) != "queued":
         abort_why = f"预留任务 job_id={jid} 当前状态为 {jrow[2]}，不能启动"
-    elif _is_project_archived(proj):
+    elif not card.get("launch_cancel") and _is_project_archived(proj):
         abort_why = f"项目 {proj} 已归档"
-    elif sub and not _is_member_in_conn(conn, pid, sub):
+    elif not card.get("launch_cancel") and sub and not _is_member_in_conn(conn, pid, sub):
         abort_why = f"提交者 {sub} 已不在池 {pid} 中"
 
     reuse_lid: str | None = None
@@ -629,23 +660,9 @@ def _commit_launching_card_running_in_tx(
             abort_why = exc.msg
 
     if abort_why is not None:
-        conn.execute(
-            "UPDATE colab_leases SET state = 'released', released_at = COALESCE(released_at, ?) "
-            "WHERE pool_id = ? AND host_id = ? AND job_id IS NULL AND state = 'active'",
-            (now, pid, hid),
-        )
-        card["state"] = "warm_idle"
-        refresh_idle_agent(card, now)
-        card["idle_since"] = float(card.get("first_idle_at") or card.get("created_at") or now)
-        card["job_id"] = None
-        card["attempt_id"] = None
-        card.pop("pending_job", None)
-        card.pop("launch_deadline", None)
-        card.pop("launch_op_id", None)
-        card.pop("process_started", None)
-        out_ab = {"launched": False, "aborted": True, "reason": abort_why, "session_name": sname, "host_id": hid, "instance_id": iid}
-        _record_processed_op(grab, op_id, "launch_worker", out_ab, ts)
-        return out_ab
+        if card.get("launch_cancel"):
+            return {"launched": False, "reason": "原租约待核对，保留隔离"}
+        return _abort_launch(conn, card, grab, pid, hid, iid, sname, op_id, abort_why, now)
 
     if not _claim_queued_job_in_tx(conn, aid, hid, jid, now):
         return {"launched": False, "aborted": True, "reason": "任务状态已变更", "session_name": sname}
@@ -653,6 +670,9 @@ def _commit_launching_card_running_in_tx(
     attempt = _Attempt(pid, aid, jid, proj, jobs_name, job_name, hid, iid, sub)
     lid = _bind_launched_attempt_in_tx(conn, attempt, card, now, sname, op_id, dict(pj, hints=j_hints), eff_tm, max_cu_v, reuse_lid)
 
+    if card.pop("launch_cancel", None):
+        card["cancel_running"] = aid
+    card.pop("launch_not_sent", None)
     card["state"] = "busy"
     card.pop("recovery_keep", None)
     card.pop("hold_from", None)
@@ -703,13 +723,89 @@ def _ephemeral_matches_launch_card(ep_rec: Mapping[str, Any] | None, card: Mappi
     return bool(c_lop and e_lop and e_lop == c_lop)
 
 
-def settle_unstarted_launch(conn, pid, grab, card, rec, now, events, body) -> bool | None:
-    """在临时机锁和写事务中消费原证明。None 暂存，False 拒绝，True 已解绑，保留排队行。"""
-    if card["state"] != "reconcile_hold" or not launch_proved(pid, card, body, now) or body["launch_probe_seq"] != card.get("launch_probe_seq"):
+@contextmanager
+def launch_write_tx(action, now):
+    """先锁临时机再写池。提交成功才退役原预注册，回滚时保留同步通道。"""
+    from .. import ephemeral as EP
+    channels = []
+    with EP._locked():
+        with DB.colab_write_tx(action) as conn:
+            yield conn, channels
+        for hid, iid, binding in channels:
+            if not binding:
+                EP.retire_unstarted_unlocked(hid, iid, now)
+    for hid, iid, binding in channels:
+        if binding:
+            EP.sync_pool_attempt_binding(hid, iid, job_id=binding["job_id"], attempt_id=binding["attempt_id"],
+                                         materialized_job=binding["job_name"])
+
+
+def _mark_launch_cancel(pid, card, source, now):
+    if not card.get("launch_cancel") and card.get("launch_claimed") and not card.get("launch_probe_pending"):
+        card["launch_probe_next_at"] = now
+    intent = card.setdefault("launch_cancel", dict(identity=R.identity(pid, card), source=source))
+    if source != "queue":
+        intent["source"] = source
+    if not R.matches(pid, card):
         return False
-    decision = unstarted_ready(conn, pid, grab, card, rec, now)
+    if card["state"] == "launching":
+        freeze_card(card, "launch_failed", "撤单核验中，保留原预约", now=now)
+    return True
+
+
+def cancel_launch_in_tx(conn, pid, grab, card, now, channels, *, source):
+    """只受理原预约。待核期间保留占槽和同号只读核验。"""
+    from .. import ephemeral as EP
+    if not _mark_launch_cancel(pid, card, source, now):
+        return "review_required"
+    if grab.get("lease_frozen") or grab.get("lease_owner") != LS.ident():
+        return "review_required"
+    hid, iid = card["host_id"], card["instance_id"]
+    rec = EP._read_release_rec(hid, strict_read=True)
+    if _ephemeral_matches_launch_card(rec, card):
+        out = _commit_launching_card_running_in_tx(conn, pid, colab_pool_owner(pid), card["session_name"],
+                                                    card, grab, card["launch_op_id"], now, rec)
+        if not out.get("launched"):
+            return "review_required"
+        channels.append((hid, iid, out))
+        return "running_confirmed"
+    body = card.get("launch_probe_pending")
+    if settle_unstarted_launch(conn, pid, grab, card, rec, now, [], body, cancel=True):
+        if rec:
+            channels.append((hid, iid, None))
+        return "removed"
+    if (card.get("identity_conflict") or card.get("launch_unverified") or card.get("result_state") != "unknown"
+            or not _reservation_clear(conn, pid, card, now, check_plan=False)):
+        return "review_required"
+    return "cancel_pending"
+
+
+def _settlement_proved(pid, card, body, now, cancel):
+    if not body:
+        return cancel
+    return (launch_proved(pid, card, body, now) and body["launch_probe_seq"] == card.get("launch_probe_seq")
+            and body.get("job_id", card["job_id"]) == card["job_id"]
+            and body.get("launch_deadline", card["launch_deadline"]) == card["launch_deadline"])
+
+
+def settle_unstarted_launch(conn, pid, grab, card, rec, now, events, body, *, cancel=False) -> bool | None:
+    """临时机锁内结转原预约。None 等待重验，False 保持隔离。普通恢复保留排队行。"""
+    if card["state"] != "reconcile_hold" or cancel != bool(card.get("launch_cancel")):
+        return False
+    if not _settlement_proved(pid, card, body, now, cancel):
+        return False
+    decision = unstarted_ready(conn, pid, grab, card, rec, now, unsent=not body)
     if not decision:
         return decision
+    if cancel and not R.finish(conn, pid, card, now):
+        return None
+    if cancel:
+        jid = card["job_id"]
+        replaced = _superseded_grabs(grab, set(), jid)
+        unpolled = _replaceable_grab_task_ids_for_job(pid, grab, jid)
+        _absorb_grabs_in_tx(grab, now, replaced, card["session_name"], unpolled, online=False)
+        card.pop("launch_cancel")
+        card.pop("launch_not_sent", None)
     conn.execute("UPDATE colab_leases SET state='released',released_at=? WHERE pool_id=? AND lease_id=? AND state='active'",
                  (now, pid, card["lease_id"]))
     oid = card["launch_op_id"]
@@ -725,10 +821,10 @@ def settle_unstarted_launch(conn, pid, grab, card, rec, now, events, body) -> bo
                 "hold_from", "reconcile_reason", "assigned_at", "project", "submitted_by", "job_name", "jobs_name"):
         card.pop(key, None)
     card.update(state=decision.state, job_id=None, attempt_id=None, result_state="not_required",
-                unstarted_count=card.get("unstarted_count", 0) + 1,
+                unstarted_count=card.get("unstarted_count", 0) + int(not cancel),
                 idle_since=card.get("first_idle_at") or card.get("created_at") or now)
     events.append(dict(kind="grab", host=pid, msg=f"热卡 {card['session_name']} {decision.message}"))
-    if _enter_releasing_in_tx(pid, colab_pool_owner(pid), card["session_name"], card, grab, now,
+    if not cancel and _enter_releasing_in_tx(pid, colab_pool_owner(pid), card["session_name"], card, grab, now,
                               reason="冷启动连续失败或实例已到期", events=events):
         # 停卡领取可能延后。只留核对原证明的编号，供给端在停卡前重查。
         card["unstarted_op_id"] = oid

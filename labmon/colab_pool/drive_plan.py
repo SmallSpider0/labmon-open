@@ -152,7 +152,7 @@ def public_usage(conn, pid, binding):
 
 def clear(card):
     for key in ("sync_mode", "drive_stage", "drive_verified", "delivery_until", "prepare_until", "previous_lease_id",
-                "prepared_launch", "require_drive_sync", "prepare_failed"):
+                "prepared_launch", "require_drive_sync", "prepare_failed", "prepare_dispatched"):
         card.pop(key, None)
 
 
@@ -162,6 +162,8 @@ def reserve(card, plan, now, *, hot, conn, pid):
     for key in ("prepare_until", "delivery_until", "drive_stage", "drive_verified"):
         card.pop(key, None)
     if mode == "auto":
+        if not hot:
+            card["prepare_dispatched"] = False
         budget = 300
         if plan.get("public"):
             budget = DS.PUBLIC_PREPARE_S
@@ -214,7 +216,9 @@ def unstarted_plan(conn, pid, card, meta):
     if (not isinstance(plan, dict) or plan.get("mode") != mode or meta.get("drive_result")
             or card.get("require_drive_sync") is not (mode in ("auto", "legacy"))):
         return False
-    return mode in ("off", "unavailable", "legacy") or (mode == "auto" and _bound_plan(conn, pid, card, plan))
+    # 撤权已撤销目录授权。结清未执行预约不再访问 Drive，仍核原计划、结果和预约身份。
+    revoked = (card.get("launch_cancel") or {}).get("source") in ("leave", "revoked")
+    return mode in ("off", "unavailable", "legacy") or (mode == "auto" and (revoked or _bound_plan(conn, pid, card, plan)))
 
 
 def _bound_plan(conn, pid, card, plan):

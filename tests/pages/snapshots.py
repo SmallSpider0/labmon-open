@@ -4102,7 +4102,39 @@ def overview_colab_supply():
         d["_colab_host"][pid] = dict(common, ok=True, targets=targets, grab=dict(progress, history=[]),
                                      provider=dict(info, last_valid_heartbeat_at=NOW-age, age_s=age, sessions=[]))
         d["_colab_series"][pid] = {k: colab_pool_series(pid, k, members=("boss",)) for k in ("24h", "7d", "30d")}
+    _launch_cancel_preview(d)
     return d
+
+
+def _launch_cancel_preview(d):
+    """沿用 colab_supply 的预览入口，独立展示预约核对和撤单进度。"""
+    from labmon.colab_pool.queue import reservation_fields, waiting_actions
+    pid = "colab:cancel"
+    pool = copy.deepcopy(d["colab_pools"][-1])
+    info = pool["provider_info"]
+    info.pop("stats_health", None)
+    pool.pop("stats_health", None)
+    pool.update(pool_id=pid, label="冷启动撤单演示池", active=3, active_leases=3, queues_count=1,
+                warm_cards_count=3, job_counts=dict(queued=2, running=1), max_concurrent=3, effective_cap=3, waiting_total=2)
+    for rank, name in enumerate(("hold_demo", "cancel_demo", "running_demo"), 1):
+        running = rank == 3
+        fields = reservation_fields(dict(state="reconcile_hold", launch_cancel=rank == 2), running=running)
+        actions = dict(release=_action("实例正在使用", confirm=True), stop=_action(None if running else "尚未确认运行", confirm=True))
+        jid = 8200 + rank
+        if not running:
+            waiting = waiting_actions(None, None, "boss", fields["reservation_state"])
+            actions["cancel_reservation"] = waiting["cancel_reservation"]
+            pool["waiting"].append(dict(job_id=jid, name=name, user="boss", project="proj-a", queue="colab.txt",
+                                        pool_id=pid, pool_label=pool["label"], pool_rank=rank, status="launching", state="launching",
+                                        locked=True, lock_reason=waiting["move"]["reason"], why=fields["reservation_reason"],
+                                        accel="L4", gpu_n=1, since=NOW-360, actions=waiting, **fields))
+        pool["warm_cards"].append(dict(job_id=jid, host_id=f"colab-cancel-{rank}", session_name=f"labmon-pool-boss-demo{rank}",
+                                       instance_id=f"inst-demo-{rank}", attempt_id=f"att-demo-{rank}", accel="L4",
+                                       project="proj-a", jobs_name="colab.txt", job_name=name, submitted_by="boss",
+                                       state="busy" if running else "reconcile_hold", started_at=NOW-180, actions=actions,
+                                       **({} if running else dict(hold_from="launch_timeout")), **fields))
+    d["colab_pools"].append(pool)
+    d["_colab_host"][pid] = dict(pool, ok=True, provider=info, targets=pool["effective_targets"], grab=pool["grab_progress"])
 
 
 def overview_colab_invite(*, shared=True):

@@ -417,7 +417,7 @@ const HELP_TIPS = {
   colab_queue: {
     get title() { return t("common.htip_t_colab_queue"); },
     get def() { return t("help.tip_colab_queue_def"); },
-    get pts() { return [t("help.tip_colab_queue_p1")]; },
+    get pts() { return [t("help.tip_colab_queue_p1"), t("help.tip_colab_queue_p2")]; },
     sec: "standalone",
     deep: "colab",
   },

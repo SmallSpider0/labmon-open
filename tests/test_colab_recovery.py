@@ -1,6 +1,7 @@
 """托管热卡失联后的同实例恢复。全部身份和会话均为离线合成。"""
 import json
 import math
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 from labmon import agent, colabpool as pool, ephemeral, store, users
@@ -583,6 +584,47 @@ class RevokedRecovery(RecoveryBase):
     def remove(self):
         pool.remove_member(self.pid, self.member.name, who=self.owner, t=self.now)
         return self.saved_card()["recovery"]
+
+    def test_concurrent_revocation_after_token_write(self):
+        """签发完成、回包缓存尚未写入时，另一线程能检查通道并撤权。"""
+        proof = self.cleaned()
+        issue = agent.issue_ephemeral_token
+
+        def revoke():
+            self.assertFalse(agent.is_online(self.name, t=self.now))
+            return self.remove()
+
+        def issue_then_revoke(*args, **kwargs):
+            result = issue(*args, **kwargs)
+            progress = worker.submit(revoke).result(timeout=5)
+            self.assertEqual(progress["cancel_from"], "handoff_pending")
+            return result
+
+        with ThreadPoolExecutor(max_workers=1) as worker, patch.object(agent, "issue_ephemeral_token", issue_then_revoke):
+            with self.assertRaises(users.Denied):
+                self.sync(proof)
+        self.assertIsNone(agent.token_info(self.name))
+        self.assertFalse(ephemeral._RECOVERY or ephemeral._HANDOFF)
+        self.check_state("killed", "released")
+
+    def test_failed_handoff_write_preserves_channel(self):
+        """签发失败时保留原通道，已提交的清理结算仍可撤权。"""
+        proof = self.cleaned()
+        ch = agent._chan(self.name)
+        ch.status_verified = ch.probe_verified = True
+
+        def fail_write(path, *args, **kwargs):
+            self.assertEqual(path, agent.token_path())
+            self.assertTrue(ephemeral._LOCK.locked())
+            raise OSError("模拟令牌写入失败")
+
+        with patch.object(agent, "write_atomic", fail_write), self.assertRaises(agent.TokenStoreError):
+            self.sync(proof)
+        self.assertTrue(ch.status_verified and ch.probe_verified)
+        self.assertIsNone(agent.token_info(self.name))
+        self.assertFalse(ephemeral._HANDOFF)
+        self.assertEqual(self.remove()["cancel_from"], "handoff_pending")
+        self.check_state("killed", "released")
 
     def test_before_probe_and_repeat(self):
         self.transaction(lambda conn, grab, card: recovery.begin(card, self.now))

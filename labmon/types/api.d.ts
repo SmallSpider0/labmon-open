@@ -813,7 +813,7 @@ export interface ColabManualStopResponse {
 
 /** 实时视图提供动作。离线旧快照缺失时只读。 */
 export interface ColabAction {
-  readonly reason_code?: "owner_only";
+  readonly reason_code?: "owner_only" | "reserved" | "forbidden" | "cancel_pending" | "has_dependents";
   readonly allowed: boolean;
   readonly reason: string | null;
   readonly confirm: boolean;
@@ -852,7 +852,55 @@ export type ColabProbeCause = "cooldown" | "busy" | "create_unknown" | "delete_p
   | "timeout" | "connection_failed" | "execution_error" | "identity_conflict" | "invalid_reply"
   | "missing_record" | "unverified" | "auth" | "proxy" | "offline" | "limited" | "reclaimed" | "other";
 
-export interface ColabWarmCardItem {
+/** 预约仍占用队列名额。仅首次同步成功后进入 running_confirmed。 */
+export type ColabReservationState = "queued" | "reserved" | "launching" | "reconcile_hold" | "cancel_pending" | "running_confirmed";
+export interface ColabReservationFields {
+  readonly reservation_state?: ColabReservationState;
+  readonly reservation_reason?: string | null;
+}
+export type ColabWaitingActions = ColabActions<"move" | "remove" | "cancel_reservation">;
+export interface ColabQueueRow extends ColabReservationFields {
+  readonly job_id: number;
+  readonly name: string;
+  readonly submitted_by: string;
+  readonly status: "pending" | "running" | "done" | "failed" | "verify";
+  readonly raw_status: "queued" | "running" | "stopping" | "done" | "failed" | "killed" | "verify";
+  readonly attempt_id: string | null;
+  readonly actions?: ColabWaitingActions;
+}
+
+/** POST /api/queue/rm 单任务预约撤单。 */
+export interface ColabCancelReservationRequest {
+  readonly project: string;
+  readonly host: string;
+  readonly jobs: string;
+  readonly names: readonly [string];
+  readonly job_id: number;
+  readonly cancel_reservation: true;
+  readonly root?: string;
+}
+export type ColabCancelReservationResult = {
+  readonly ok: true;
+  readonly backend: "colab_pool";
+  readonly project: string;
+  readonly host: string;
+  readonly jobs: string;
+  readonly root: string;
+  readonly job_id: number;
+  readonly cascaded: readonly [];
+  readonly dry_run: false;
+  readonly remaining: number;
+  readonly reason: string;
+  readonly out: string;
+} & (
+  | { readonly result: "removed"; readonly reason_code: "removed"; readonly removed: readonly [string] }
+  | { readonly result: "cancel_pending"; readonly reason_code: "cancel_pending" | "provider_offline"; readonly removed: readonly [] }
+  | { readonly result: "running_confirmed"; readonly reason_code: "running_confirmed"; readonly removed: readonly [] }
+  | { readonly result: "review_required"; readonly reason_code: "review_required" | "lease_frozen" | "identity_conflict" | "launch_unverified" | "result_protected"; readonly removed: readonly [] }
+);
+
+export interface ColabWarmCardItem extends ColabReservationFields {
+  readonly job_id?: number | null;
   /** 仅池主可见。执行状态只描述本次调用，不能单独授权重试。 */
   readonly probe_stage?: ColabProbeStage | null;
   readonly probe_cause?: ColabProbeCause | null;
@@ -867,7 +915,7 @@ export interface ColabWarmCardItem {
   readonly launch_probe_count?: number | null;
   readonly launch_lost_count?: number | null;
   readonly probe_error_count?: number | null;
-  readonly actions?: ColabActions<"release" | "stop" | "stop_release">;
+  readonly actions?: ColabActions<"release" | "stop" | "stop_release" | "cancel_reservation">;
   readonly host_id?: string | null;
   readonly instance_id?: string | null;
   readonly metrics?: ColabLiveMetrics | null;
@@ -909,9 +957,10 @@ export interface ColabWarmCardItem {
   readonly [key: string]: unknown;
 }
 
-export interface ColabWaitingItem {
-  readonly actions?: ColabActions<"move" | "remove">;
-  job_id: number;
+export interface ColabWaitingItem extends ColabReservationFields {
+  readonly actions?: ColabWaitingActions;
+  /** 他人的隐藏任务不提供编号。 */
+  job_id?: number;
   project: string | null;
   queue: string | null;
   name: string | null;
