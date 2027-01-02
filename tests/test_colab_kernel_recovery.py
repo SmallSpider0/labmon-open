@@ -48,6 +48,20 @@ class RecoveryTest(AssignmentFixture, LargeTest):
         self.assertEqual(self.events.read_text().splitlines(), ["PUT env", "DELETE env"])
         self.assertNotIn("synthetic", book.path.read_text())
 
+    def test_budget_reaches_parent_process(self):
+        from labmon import colab_relay as relay
+        with L.locked(L.digest("web-a")) as book:
+            for _ in range(2):
+                r = book.intent()
+                book.change(r.generation, "starting", kernel_id="managed")
+                book.clear(r.generation)
+        with self.assertRaises(relay.ProbeError) as failure:
+            relay._exec_result(*self.call("exec", source="probe", entry="launch_detached"), {})
+        self.assertEqual(failure.exception.diagnostics("execute"),
+                         dict(probe_stage="kernel_budget", probe_cause="create_limit_60s",
+                              create_count_60s=2, create_count_600s=2, exec_state="not_sent"))
+        self.assertFalse(self.events.exists())
+
     def test_late_response_never_creates_twice(self):
         result = self.call("exec", source="late", timeout=2, entry="guard_status")
         self.assertEqual(result[-1], "timeout")
@@ -60,6 +74,8 @@ class RecoveryTest(AssignmentFixture, LargeTest):
             result = self.call("exec", source="slow_handshake", timeout=6, entry="guard_inspect")
         self.assertEqual(result, (1, "", "timeout"))
         compensate.assert_not_called()
+        self.assertEqual(result[-1].probe["probe_stage"], "ws_connect")
+        self.assertEqual(result[-1].probe["exec_state"], "not_sent")
         self.assertEqual(self.events.read_text().splitlines(),
                          ["POST /api/kernels", "disconnect", "DELETE /api/kernels/control"])
         with L.locked(L.digest("web-a")) as book:

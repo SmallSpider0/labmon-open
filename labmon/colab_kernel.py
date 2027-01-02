@@ -59,6 +59,7 @@ def acquire_kernel(book, rt, reuse):
         book.budget()
         if not retire_kernel(book, rt, r.generation):
             raise ledger.Blocked("delete_pending", book.record.delete_after)
+    rt.probe["probe_stage"] = "kernel_budget"
     created = rt.create_once(book)
     rt.connect(created.kernel_id)
     book.change(created.generation, "leased")
@@ -82,11 +83,17 @@ def _finish(book, rt, success, reuse):
 
 
 def execute_managed(rt, source, idle, *, reuse, publish=None, operation=""):
+    rt.probe.clear()
+    rt.probe.update(probe_stage="kernel_budget", exec_state="not_sent")
     with ledger.locked(rt.key, operation=operation) as book:
         try:
             acquire_kernel(book, rt, reuse)
+            rt.probe["probe_stage"] = "execute"
             result = rt.execute(source, idle)
-        except BaseException:
+        except BaseException as exc:
+            rt.probe.setdefault("probe_cause", runtime.failure_cause(exc))
+            counts = exc.counts if isinstance(exc, ledger.Blocked) else None
+            rt.probe.update(counts or book.create_counts(util.now()))
             _finish(book, rt, False, reuse)
             raise
         # 先传回完整结果。即使关闭通道或清理卡住，父进程也不应重放业务。
@@ -140,12 +147,16 @@ def cleanup_due(clean, *, key="", wait=0, operation=""):
         thread.join(max(0, until - time.monotonic()))
 
 
-def _run(p, publish):
+def _run(p, publish, probe=None):
     budget = p["budget"]
     deadline = util.monotonic() + budget
+    if probe is None:
+        probe = {}
+    probe.update(probe_stage="sessions", exec_state="not_sent")
     state, rows = runtime.assignments(p["config"], p["auth"])
     if p["action"] not in ("exec", "cleanup"):
         return runtime.assignment_action(state, rows, p)
+    probe["probe_stage"] = "ownership"
     row = runtime.resolve_assignment(state, rows, p["endpoint"], p["name"], p.get("key", ""))
     if row is None:
         return None
@@ -158,6 +169,7 @@ def _run(p, publish):
             book.verify(p["generation"])
             reconcile_endpoint(book, rt)
         return ""
+    rt.probe = probe
     return execute_managed(rt, p["source"], p["idle"], reuse=p["reuse"], publish=publish, operation=p["operation"])
 
 
@@ -185,7 +197,9 @@ def child_main(fd):
                 sent = True
 
         try:
-            result = _run(json.load(sys.stdin), publish)
+            probe = {}
+            result = _run(json.load(sys.stdin), publish, probe)
             publish("" if result is None else result, "missing" if result is None else "ok")
         except BaseException as exc:
-            publish("", _error(exc))
+            probe.setdefault("probe_cause", runtime.failure_cause(exc))
+            publish(probe, _error(exc))

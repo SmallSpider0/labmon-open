@@ -104,6 +104,27 @@ class ProbeError(RuntimeError):
         self.env_removed = False
         self.before_exec = before_exec
         self.next_retry_at = CC.kernel_retry(message) or 0.0
+        self.probe = getattr(message, "probe", None) or CC.kernel_probe(message)
+
+    def diagnostics(self, stage):
+        if self.probe:
+            return CC.probe_fields(self.probe)
+        state = "submitted_unknown"
+        cause = self.kind
+        if self.before_exec:
+            stage, state = "upload_env", "not_sent"
+        elif cause == "guard_reply_invalid":
+            stage, cause, state = "parse_reply", "invalid_reply", "reply_received"
+        elif cause in ("stop_endpoint", "stop_missing", "unverified"):
+            stage, state = "sessions" if cause == "unverified" else "ownership", "not_sent"
+            cause = "identity_conflict" if cause == "stop_endpoint" else "unverified"
+        elif cause in ("stop_identity", "stop_changed"):
+            cause, state = "identity_conflict", "reply_received"
+        elif cause in ("guard_request_invalid", "guard_state_unknown", "stop_guard_version"):
+            cause, state = "invalid_reply", "reply_received"
+        elif cause == "other":
+            cause = "execution_error"
+        return CC.probe_fields(dict(probe_stage=stage, probe_cause=cause, exec_state=state))
 
 
 def _code_names(code: types.CodeType) -> list[str]:
@@ -324,7 +345,9 @@ def _exec_result(rc, out, err, env):
         detail = err + "\n" + out
         timed_out = err.strip() == "timeout" or "no message from the kernel" in detail.lower()
         kind = "timeout" if timed_out else CC.classify_error(detail, command="exec")
-        raise ProbeError(f"colab exec 退出码 {rc}，" + CC.failure_summary(detail, kind), kind)
+        failure = ProbeError(f"colab exec 退出码 {rc}，" + CC.failure_summary(detail, kind), kind)
+        failure.probe = getattr(err, "probe", {})
+        raise failure
     result = parse_marked_json(out + "\n" + err)
     if env and any(value and value in str(result) for k, value in env.items() if k.endswith("_TOKEN")):
         raise ProbeError("远端返回含敏感信息，已丢弃")

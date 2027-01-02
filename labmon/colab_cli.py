@@ -753,6 +753,20 @@ def summary_kind(clean: str) -> str:
     return next((k for k, msg in _MESSAGES.items() if clean.startswith(msg)), "")
 
 
+def _probe_summary(clean, kind, label):
+    """重放回执时只从固定词表重建阶段和原因。"""
+    if kind == "kernel_blocked" or "控制内核阻断" in clean or _KERNEL_STATUS.fullmatch(clean):
+        return "控制内核阻断"
+    stage = re.search(r"colab (?:upload|exec)(?: 退出码 -?[0-9]{1,3}\b)?", clean)
+    if stage:
+        cause = next((msg for msg in (*_MESSAGES.values(), _LEGACY_TRANSIENT_PREFIX) if msg in clean),
+                     "超时" if "超时" in clean else "调用失败")
+        if cause == _LEGACY_TRANSIENT_PREFIX:
+            cause = _MESSAGES["transient"]
+        return f"{label}（{stage[0]} {cause}）"
+    return "启动前未能复核会话身份" if "启动前未能复核会话身份" in clean else label
+
+
 def failure_summary(detail: str, kind: str = "", *, command: str = "", http_code: object = None) -> str:
     """只输出固定诊断、已知异常名与错误码，避免回显 URL、命令、凭据或远端原文。"""
     clean = strip_traceback_frames(detail)
@@ -778,16 +792,8 @@ def failure_summary(detail: str, kind: str = "", *, command: str = "", http_code
             "lost": "未收到本次操作结果", "config": "启动参数不完整",
             "forbidden": "操作未获授权", "probe_error": "远端进程探测失败", "ambiguous": "存在未命名会话，无法确认释卡",
         }.get(kind) or diagnostic(clean)
-    if kind == "probe_error":
-        # 回执可能重放，只从固定词表重建阶段和原因，永不拼接异常原文。
-        stage = re.search(r"colab (?:upload|exec)(?: 退出码 -?[0-9]{1,3}\b)?", clean)
-        if stage:
-            cause = next((msg for msg in (*_MESSAGES.values(), _LEGACY_TRANSIENT_PREFIX) if msg in clean), "超时" if "超时" in clean else "调用失败")
-            if cause == _LEGACY_TRANSIENT_PREFIX:
-                cause = _MESSAGES["transient"]
-            label = f"{label}（{stage[0]} {cause}）"
-        elif "启动前未能复核会话身份" in clean:
-            label = "启动前未能复核会话身份"
+    if kind in ("probe_error", "kernel_blocked"):
+        label = _probe_summary(clean, kind, label)
     for reason in ("仍存在于活跃列表中", "远端返回结果须为 JSON 对象", "远端输出缺少结果标记", "远端输出不完整", "远端 JSON 解析失败",
                    "远端返回含敏感信息", "启动参数含敏感信息", "无法解析 colab usage 输出", "复核 sessions 失败"):
         if reason in clean:
@@ -1248,7 +1254,47 @@ def cleanup_due(colab_bin, config, auth, *, wait=0, runner=None, key="", python=
     colab_kernel.cleanup_due(clean, key=key, wait=wait, operation=operation)
 
 
-_KERNEL_STATUS = re.compile(r"控制内核 (cooldown|busy|create_unknown|delete_pending|corrupt|transient|stale|endpoint) next_retry_at=(\d{1,12})")
+_BLOCKED = ("cooldown", "busy", "create_unknown", "delete_pending", "corrupt", "transient", "stale", "endpoint")
+_KERNEL_STATUS = re.compile(r"控制内核 (" + "|".join(_BLOCKED) + r") next_retry_at=(\d{1,12})")
+_PROBE_ENUMS = {
+    "probe_stage": ("sessions", "ownership", "upload_env", "kernel_budget", "kernel_create", "kernel_attach",
+                    "ws_connect", "execute", "guard_status", "launch_check", "parse_reply"),
+    "probe_cause": (*_BLOCKED, "create_limit_60s", "create_limit_600s", "kernel_blocked", "timeout",
+                    "connection_failed", "execution_error", "identity_conflict", "invalid_reply", "missing_record", "unverified",
+                    "auth", "proxy", "offline", "limited", "reclaimed", "other"),
+    "exec_state": ("not_sent", "submitted_unknown", "reply_received"),
+}
+
+
+def probe_fields(raw):
+    """子进程、供给回执和旧快照共用。只取固定枚举与台账最多四条创建记录的计数。"""
+    data = raw if isinstance(raw, Mapping) else {}
+    fields = {}
+    for key, choices in _PROBE_ENUMS.items():
+        value = data.get(key)
+        fields[key] = value if type(value) is str and value in choices else None
+    for key in ("create_count_60s", "create_count_600s"):
+        value = data.get(key)
+        fields[key] = value if type(value) is int and 0 <= value <= 4 else None
+    return fields
+
+
+class _KernelFailure(str):
+    """保持 runner 的三元组与原有退避判定，诊断不拼进错误文本。"""
+
+    probe: dict
+
+    def __new__(cls, text, fields):
+        obj = super().__new__(cls, text)
+        obj.probe = probe_fields(fields)
+        return obj
+
+
+def kernel_probe(detail):
+    match = _KERNEL_STATUS.fullmatch(detail.strip())
+    if match:
+        return dict(probe_stage="kernel_budget", probe_cause=match[1], exec_state="not_sent")
+    return {}
 
 
 def kernel_retry(detail):
@@ -1265,10 +1311,15 @@ def _reply(out, action):
     if status == "ok" and isinstance(value, str):
         return 0, value, ""
     if status == "missing":
-        return 1, "", _MESSAGES["reclaimed"]
-    if status in ("timeout", "connection reset") or _KERNEL_STATUS.fullmatch(status):
+        status = _MESSAGES["reclaimed"]
+        if action == "exec":
+            status = _KernelFailure(status, dict(probe_stage="ownership", probe_cause="reclaimed", exec_state="not_sent"))
         return 1, "", status
-    return 1, "", failure_summary(str(status), command=action)
+    if status not in ("timeout", "connection reset") and not _KERNEL_STATUS.fullmatch(status):
+        status = failure_summary(str(status), command=action)
+    if action == "exec" and isinstance(value, dict):
+        status = _KernelFailure(status, value)
+    return 1, "", status
 
 
 def _assignment_result(runner, interp, p, deadline, env):

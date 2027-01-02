@@ -390,6 +390,8 @@ k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超
 - 执行结果未知时保留在途记录。看板与守护按 5、15、30、60 秒退避，此后每 120 秒核对一次，遵守控制内核冷却，最晚到启动截止后 15 分钟。只读 `probe_only` 绑定原池、会话、端点、主机、实例和启动编号，不带启动令牌。看板停投时守护仍按期核对。
 - 同一启动轮次按 `launch_probe_seq` 和证据去重。主机详情的 `last_probe_error` 和 `last_probe_error_at` 保留脱敏短因与时间。原实例首次真实同步优先确认运行。回收结论与在线端点冲突时继续只读核对。单独 `lost` 或 `guard_missing` 保留预约。
 - 池主机详情和总览的 `warm_cards[]` 在冷启动与隔离期间仅向池主按已有证据返回首次回执 `launch_probe_since`、末次回执 `launch_probe_at` 与结论 `launch_probe_code`、累计有效回执数 `launch_probe_count`（含初次）、下次复核 `launch_probe_next_at`（空或缺省表示未排定）、首错 `launch_probe_first_error_at` 与 `launch_probe_first_error_code`。时间均为 Unix 秒。
+- 池主可见首错 `launch_probe_first_stage`、`launch_probe_first_cause` 和最近一次非 `lost` 失败的 `probe_stage`、`probe_cause`、`exec_state`、`create_count_60s`、`create_count_600s`。枚举见 [ColabWarmCardItem](../labmon/types/api.d.ts)，创建计数为 0–4 的整数。旧供给端缺项或非法值为 `null`。执行状态仅描述该次调用，不授权重试。管理诊断同样只向池主返回这些字段。
+- `launch_lost_count` 单计 `lost`，保留上次探测错误。`probe_error_count` 统计其余失败，沿用保活错误计数。旧快照的历史混合计数无法拆分，下一次冷启动重新累计。预登记事件表示等待首次同步。
 - `reconcile_hold` 且 `hold_from` 为 `launch_timeout` 或 `launch_failed` 时，`launch_probe_hold_at` 为隔离起点，旧卡用启动截止时间估算。`launch_hold_billing=true` 表示已核对清单仍见原实例活跃，按持续计费提示，`null` 表示待核实。隔离外省略该字段。暂存证明和推送去重键不返回。
 - 启动先建实例守护目录再打开一次性环境。执行回包丢失后，供给端须确认已删除该环境，复核原端点仍在线、守护目录从未创建、GPU 无计算进程且显存归零、本次输出与断点目录无产物，才可随 `lost` 返回原启动 `control_gen` 和 `unstarted`。其中 `no_entry`、`no_compute`、`no_output` 须均为真，`attempt_id`、`lease_id`、`lease_gen` 须匹配。旧端或证据不全继续隔离。
 - 仅启动超时或失败隔离可用此证明。其他操作在途、切主冻结或供给清单暂未对账时，原卡保留证明，结束远端探测。巡检和同回执重放只在原复核窗口内重验，不增加探测次数。证明绑定原池、会话、端点、主机、实例、任务、启动编号、控制代次、启动轮次、探测序号、尝试和租约代次。

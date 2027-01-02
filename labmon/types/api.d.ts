@@ -845,7 +845,25 @@ export interface ColabManualSessionItem {
   readonly [key: string]: unknown;
 }
 
+export type ColabProbeStage = "sessions" | "ownership" | "upload_env" | "kernel_budget" | "kernel_create"
+  | "kernel_attach" | "ws_connect" | "execute" | "guard_status" | "launch_check" | "parse_reply";
+export type ColabProbeCause = "cooldown" | "busy" | "create_unknown" | "delete_pending" | "corrupt"
+  | "transient" | "stale" | "endpoint" | "create_limit_60s" | "create_limit_600s" | "kernel_blocked"
+  | "timeout" | "connection_failed" | "execution_error" | "identity_conflict" | "invalid_reply"
+  | "missing_record" | "unverified" | "auth" | "proxy" | "offline" | "limited" | "reclaimed" | "other";
+
 export interface ColabWarmCardItem {
+  /** 仅池主可见。执行状态只描述本次调用，不作为允许重试的证明。 */
+  readonly probe_stage?: ColabProbeStage | null;
+  readonly probe_cause?: ColabProbeCause | null;
+  readonly exec_state?: "not_sent" | "submitted_unknown" | "reply_received" | null;
+  readonly create_count_60s?: number | null;
+  readonly create_count_600s?: number | null;
+  readonly launch_probe_first_stage?: ColabProbeStage | null;
+  readonly launch_probe_first_cause?: ColabProbeCause | null;
+  readonly launch_probe_count?: number | null;
+  readonly launch_lost_count?: number | null;
+  readonly probe_error_count?: number | null;
   readonly actions?: ColabActions<"release" | "stop" | "stop_release">;
   readonly host_id?: string | null;
   readonly instance_id?: string | null;

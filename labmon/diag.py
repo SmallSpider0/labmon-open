@@ -128,7 +128,7 @@ def _pool_states():
             yield row[0], row[1], pool_data._pool_grab(row)[1]
 
 
-def _pools(now, name, limit, abnormal):
+def _pools(now, name, limit, abnormal, viewer):
     rows = []
     for pid, owner, grab in _pool_states():
         cards = []
@@ -136,7 +136,7 @@ def _pools(now, name, limit, abnormal):
             if c.get("state") in ("released", "closed", "ended"):
                 continue
             receipts = _receipts(grab, session, c) if c.get("last_probe_error_at") else {}
-            cards.append(_card(c, now, name, receipts))
+            cards.append(_card(c, now, name, receipts, owner=bool(viewer and pool_data.is_owner(pid, viewer))))
         health = guard.provider_health(agent.provider_status(pid, t=now), now=now)
         bad = [c for c in cards if c["abnormal"]]
         tasks = grab["tasks"]
@@ -154,7 +154,7 @@ def _pools(now, name, limit, abnormal):
 def _probe_failed(c, receipts):
     if not c.get("last_probe_error"):
         return False
-    # 启动重试只记短因，保活失败才记时间。进入 busy 后 process_started 已清除。
+    # 旧启动回执可能只有短因。进入 busy 后 process_started 已清除。
     failed_at = c.get("last_probe_error_at")
     if not failed_at:
         return store.launch_reserved(c) and not c.get("process_started")
@@ -169,7 +169,7 @@ def _probe_failed(c, receipts):
     return True
 
 
-def _card(c, now, name, receipts):
+def _card(c, now, name, receipts, *, owner=False):
     error = _tail(c.get("last_stop_error") or c.get("last_probe_error") or c.get("last_error"))
     fields = guard.guard_fields(c)
     status = c.get("state")
@@ -189,7 +189,8 @@ def _card(c, now, name, receipts):
     return dict(host=name("h", c.get("host_id")), instance=name("i", c.get("instance_id")),
                 state=_code(c.get("state")), guard_reason=fields.get("guard_reason"),
                 stalled_s=round(max(0, now - since)) if bad and since else None, error=error,
-                abnormal=bad, launch_overdue=late, release_overdue=releasing)
+                abnormal=bad, launch_overdue=late, release_overdue=releasing,
+                **(pool_data.launch_diagnostics(c) if owner and c.get("launch_op_id") else {}))
 
 
 def _events(since, name, limit, hid=None):
@@ -225,7 +226,7 @@ def _collectors(board, name, limit):
 
 
 @store.without_imports()
-def system_diag(sections="", only_abnormal=True, limit=20, since_s=3600, redact=False, *, board=None, live_snapshot=state.snapshot):
+def system_diag(sections="", only_abnormal=True, limit=20, since_s=3600, redact=False, *, board=None, live_snapshot=state.snapshot, viewer=None):
     _limit(limit)
     wanted = set(filter(None, sections.split(",")))
     if wanted.difference(SECTIONS) or since_s < 0:
@@ -239,7 +240,7 @@ def system_diag(sections="", only_abnormal=True, limit=20, since_s=3600, redact=
     entries = snap.get("hosts") or []
     maint = config.maintenance_hosts(hosts=entries)
     hosts = [_host(h, maint, now, snap.get("generated"), name) for h in entries]
-    pools = _pools(now, name, limit, only_abnormal)
+    pools = _pools(now, name, limit, only_abnormal, viewer)
     summary = dict(rss_mb=base["rss_mb"], threads=len(base["threads"]), generated=snap.get("generated"),
                    db_bytes=db["db_bytes"], wal_bytes=db["wal_bytes"], projects=len(snap.get("projects") or []))
     anomalies = []
@@ -275,7 +276,7 @@ def system_diag(sections="", only_abnormal=True, limit=20, since_s=3600, redact=
 
 
 @store.without_imports()
-def host_diag(hid, redact=False, limit=20):
+def host_diag(hid, redact=False, limit=20, *, viewer=None):
     _limit(limit)
     name = _names(redact)
     snap = state.snapshot()
@@ -299,11 +300,11 @@ def host_diag(hid, redact=False, limit=20):
         row["probe"] = _numbers(live.get("probe") or {}, "t")
         if live.get("last_sync"):
             row["agent"]["heartbeat_age_s"] = round(now - live["last_sync"], 1)
-    for _, _, grab in _pool_states():
+    for pid, _, grab in _pool_states():
         for session, c in grab["warm_cards"].items():
             if c.get("host_id") == hid:
                 receipts = _receipts(grab, session, c)
-                row["instance"] = _card(c, now, name, receipts)
+                row["instance"] = _card(c, now, name, receipts, owner=bool(viewer and pool_data.is_owner(pid, viewer)))
                 row["probe_error"] = _tail(c.get("last_probe_error")) or row["probe_error"]
                 for key, op in receipts.items():
                     result = op.get("result") or {}

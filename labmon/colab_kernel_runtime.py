@@ -105,9 +105,11 @@ def _message(client, receive, request_id, idle, deadline):
     raise ConnectionError()
 
 
-def execute_request(client, source, idle, deadline):
+def execute_request(client, source, idle, deadline, *, probe=None):
     """Jupyter 为每次 execute 分配新消息 ID。无关消息也不得刷新空闲计时。"""
     code = f"exec({source!r}, {{'__name__': '__main__'}})"
+    if probe is not None:
+        probe["exec_state"] = "submitted_unknown"
     request_id = client.execute(code, allow_stdin=False, store_history=False)
     if not request_id:
         raise ValueError()
@@ -122,13 +124,26 @@ def execute_request(client, source, idle, deadline):
         if kind == "status" and content["execution_state"] == "idle":
             break
     reply = _message(client, client.get_shell_msg, request_id, idle, deadline)
+    if probe is not None:
+        probe["exec_state"] = "reply_received"
     if reply["header"]["msg_type"] != "execute_reply" or reply["content"]["status"] != "ok":
         raise RuntimeError()
     return "".join(output)
 
 
+def failure_cause(exc):
+    if isinstance(exc, ledger.Blocked):
+        return exc.probe_cause
+    if isinstance(exc, TimeoutError) or type(exc).__name__ in ("ReadTimeout", "ConnectTimeout", "WebSocketTimeoutException"):
+        return "timeout"
+    if isinstance(exc, ConnectionError) or type(exc).__name__ in ("ConnectionError", "SSLError", "ProxyError"):
+        return "connection_failed"
+    return "execution_error"
+
+
 class Runtime:
     def __init__(self, row, deadline, *, native=(), cleanup_deadline=None):
+        self.probe = {}
         self.native = native
         self.key = ledger.digest(row.endpoint)
         info = row.runtime_proxy_info
@@ -174,6 +189,7 @@ class Runtime:
         with ledger.creation_slot():
             self.remaining()
             gen = book.intent().generation
+            self.probe["probe_stage"] = "kernel_create"
             try:
                 response = self._fetch("POST", json={"name": "python3", "path": None})
                 if response.status_code in (400, 401, 403, 429):
@@ -190,6 +206,7 @@ class Runtime:
             return book.change(gen, "starting", kernel_id=kid)
 
     def attach_only(self, kid):
+        self.probe["probe_stage"] = "kernel_attach"
         if not ledger.valid_id(kid) or kid in self.native:
             return "transient"
         try:
@@ -199,11 +216,12 @@ class Runtime:
             if response.status_code == 200 and response.json()["id"] == kid:
                 self.connect(kid)
                 return "ready"
-        except Exception:
-            pass
+        except Exception as exc:
+            self.probe["probe_cause"] = failure_cause(exc)
         return "transient"
 
     def connect(self, kid):
+        self.probe["probe_stage"] = "ws_connect"
         # 直接连接 channels。KernelClient.start 在 GET 404 后会自动 POST。
         self.remaining()
         ws = import_module("jupyter_kernel_client.wsclient")
@@ -216,7 +234,7 @@ class Runtime:
 
     def execute(self, source, idle):
         self.remaining()
-        text = execute_request(self.client, source, idle, self.deadline)
+        text = execute_request(self.client, source, idle, self.deadline, probe=self.probe)
         if self.token in text or self.url in text or "colab-runtime-proxy-token" in text.lower():
             raise ValueError()
         return text
